@@ -24,6 +24,9 @@ void
 JobStateListener::JobStarted(BJob* job)
 {
 	printf("%s ...\n", job->Title().String());
+	// show what is running even when stdout is a pipe or a file, where it
+	// would otherwise sit in the buffer while a long job runs
+	fflush(stdout);
 }
 
 

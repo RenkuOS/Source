@@ -33,6 +33,7 @@
 
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
+	fFontSettingsLoadStatus(B_NO_INIT),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -76,6 +77,7 @@ DesktopSettingsPrivate::_SetDefaults()
 		// look of the separator (R5: (0, 1, 2), default 0)
 	fMenuInfo.click_to_open = true; // always true
 	fMenuInfo.triggers_always_shown = false;
+	fMenuInfo.zsnake = false;
 
 	fWorkspacesColumns = 2;
 	fWorkspacesRows = 2;
@@ -86,6 +88,15 @@ DesktopSettingsPrivate::_SetDefaults()
 		sizeof(rgb_color) * kColorWhichCount);
 
 	gSubpixelAntialiasing = true;
+	fCompositedDesktop = COMPOSITED_DESKTOP_DEFAULT;
+	fCompositedShadows = COMPOSITED_SHADOWS_DEFAULT;
+	fCompositedRoundedCorners = COMPOSITED_ROUNDED_CORNERS_DEFAULT;
+	fCompositedDragTransparency = COMPOSITED_DRAG_TRANSPARENCY_DEFAULT;
+	fCompositedWobblyWindows = COMPOSITED_WOBBLY_WINDOWS_DEFAULT;
+	fCompositedWobbliness = COMPOSITED_WOBBLINESS_DEFAULT;
+	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
+	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
+	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -192,6 +203,7 @@ DesktopSettingsPrivate::_Load()
 				gDefaultHintingMode = hinting;
 
 			gFontManager->Unlock();
+			fFontSettingsLoadStatus = B_OK;
 		} else
 			fFontSettingsLoadStatus = EWOULDBLOCK;
 	} else
@@ -267,6 +279,10 @@ DesktopSettingsPrivate::_Load()
 				fMenuInfo.triggers_always_shown = triggersAlwaysShown;
 			}
 
+			bool zsnake;
+			if (settings.FindBool("zsnake", &zsnake) == B_OK)
+				fMenuInfo.zsnake = zsnake;
+
 			// scrollbars
 			bool proportional;
 			if (settings.FindBool("proportional", &proportional) == B_OK)
@@ -288,6 +304,54 @@ DesktopSettingsPrivate::_Load()
 			bool subpix;
 			if (settings.FindBool("subpixel antialiasing", &subpix) == B_OK)
 				gSubpixelAntialiasing = subpix;
+
+			bool composited;
+			if (settings.FindBool("composited desktop", &composited) == B_OK)
+				fCompositedDesktop = composited;
+
+			bool shadows;
+			if (settings.FindBool("composited shadows", &shadows) == B_OK)
+				fCompositedShadows = shadows;
+
+			bool rounded;
+			if (settings.FindBool("composited rounded corners", &rounded)
+					== B_OK) {
+				fCompositedRoundedCorners = rounded;
+			}
+
+			bool dragTransparency;
+			if (settings.FindBool("composited drag transparency",
+					&dragTransparency) == B_OK) {
+				fCompositedDragTransparency = dragTransparency;
+			}
+
+			bool wobbly;
+			if (settings.FindBool("composited wobbly windows", &wobbly)
+					== B_OK) {
+				fCompositedWobblyWindows = wobbly;
+			}
+
+			int8 wobbliness;
+			if (settings.FindInt8("composited wobbliness", &wobbliness)
+					== B_OK && wobbliness >= 0 && wobbliness <= 100) {
+				fCompositedWobbliness = wobbliness;
+			}
+
+			int8 glass;
+			if (settings.FindInt8("composited glass", &glass) == B_OK
+				&& glass >= 0 && glass <= 2) {
+				fCompositedGlass = glass;
+			}
+
+			int8 glassOpacity;
+			if (settings.FindInt8("composited glass opacity", &glassOpacity)
+					== B_OK && glassOpacity >= 0 && glassOpacity <= 100) {
+				fCompositedGlassOpacity = glassOpacity;
+			}
+
+			bool lamp;
+			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
+				fCompositedLampEffect = lamp;
 
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
@@ -445,6 +509,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddBool("click to open", fMenuInfo.click_to_open);
 			settings.AddBool("triggers always shown",
 				fMenuInfo.triggers_always_shown);
+			settings.AddBool("zsnake", fMenuInfo.zsnake);
 
 			settings.AddBool("proportional", fScrollBarInfo.proportional);
 			settings.AddBool("double arrows", fScrollBarInfo.double_arrows);
@@ -452,6 +517,19 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddInt32("min knob size", fScrollBarInfo.min_knob_size);
 
 			settings.AddBool("subpixel antialiasing", gSubpixelAntialiasing);
+			settings.AddBool("composited desktop", fCompositedDesktop);
+			settings.AddBool("composited shadows", fCompositedShadows);
+			settings.AddBool("composited rounded corners",
+				fCompositedRoundedCorners);
+			settings.AddBool("composited drag transparency",
+				fCompositedDragTransparency);
+			settings.AddBool("composited wobbly windows",
+				fCompositedWobblyWindows);
+			settings.AddInt8("composited wobbliness", fCompositedWobbliness);
+			settings.AddInt8("composited glass", fCompositedGlass);
+			settings.AddInt8("composited glass opacity",
+				fCompositedGlassOpacity);
+			settings.AddBool("composited lamp effect", fCompositedLampEffect);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -741,6 +819,141 @@ DesktopSettingsPrivate::UIColor(color_which which) const
 
 
 void
+DesktopSettingsPrivate::SetCompositedDesktop(bool composited)
+{
+	fCompositedDesktop = composited;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedDesktop() const
+{
+	return fCompositedDesktop;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedShadows(bool shadows)
+{
+	fCompositedShadows = shadows;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedShadows() const
+{
+	return fCompositedShadows;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedRoundedCorners(bool rounded)
+{
+	fCompositedRoundedCorners = rounded;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedRoundedCorners() const
+{
+	return fCompositedRoundedCorners;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedDragTransparency(bool transparent)
+{
+	fCompositedDragTransparency = transparent;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedDragTransparency() const
+{
+	return fCompositedDragTransparency;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedWobblyWindows(bool wobbly)
+{
+	fCompositedWobblyWindows = wobbly;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedWobblyWindows() const
+{
+	return fCompositedWobblyWindows;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedWobbliness(uint8 wobbliness)
+{
+	fCompositedWobbliness = wobbliness;
+	Save(kAppearanceSettings);
+}
+
+
+uint8
+DesktopSettingsPrivate::CompositedWobbliness() const
+{
+	return fCompositedWobbliness;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedGlass(uint8 glass)
+{
+	fCompositedGlass = glass;
+	Save(kAppearanceSettings);
+}
+
+
+uint8
+DesktopSettingsPrivate::CompositedGlass() const
+{
+	return fCompositedGlass;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedGlassOpacity(uint8 opacity)
+{
+	fCompositedGlassOpacity = opacity;
+	Save(kAppearanceSettings);
+}
+
+
+uint8
+DesktopSettingsPrivate::CompositedGlassOpacity() const
+{
+	return fCompositedGlassOpacity;
+}
+
+
+void
+DesktopSettingsPrivate::SetCompositedLampEffect(bool lamp)
+{
+	fCompositedLampEffect = lamp;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedLampEffect() const
+{
+	return fCompositedLampEffect;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -824,7 +1037,8 @@ DesktopSettingsPrivate::_ValidateWorkspacesLayout(int32& columns,
 	if (rows < 1)
 		rows = 1;
 
-	if (columns * rows > kMaxWorkspaces) {
+	if (columns > kMaxWorkspaces || rows > kMaxWorkspaces
+		|| columns * rows > kMaxWorkspaces) {
 		// Revert to defaults in case of invalid settings
 		columns = 2;
 		rows = 2;
@@ -942,6 +1156,69 @@ DesktopSettings::UIColor(color_which which) const
 
 
 bool
+DesktopSettings::CompositedDesktop() const
+{
+	return fSettings->CompositedDesktop();
+}
+
+
+bool
+DesktopSettings::CompositedShadows() const
+{
+	return fSettings->CompositedShadows();
+}
+
+
+bool
+DesktopSettings::CompositedRoundedCorners() const
+{
+	return fSettings->CompositedRoundedCorners();
+}
+
+
+bool
+DesktopSettings::CompositedDragTransparency() const
+{
+	return fSettings->CompositedDragTransparency();
+}
+
+
+bool
+DesktopSettings::CompositedWobblyWindows() const
+{
+	return fSettings->CompositedWobblyWindows();
+}
+
+
+uint8
+DesktopSettings::CompositedWobbliness() const
+{
+	return fSettings->CompositedWobbliness();
+}
+
+
+uint8
+DesktopSettings::CompositedGlass() const
+{
+	return fSettings->CompositedGlass();
+}
+
+
+uint8
+DesktopSettings::CompositedGlassOpacity() const
+{
+	return fSettings->CompositedGlassOpacity();
+}
+
+
+bool
+DesktopSettings::CompositedLampEffect() const
+{
+	return fSettings->CompositedLampEffect();
+}
+
+
+bool
 DesktopSettings::SubpixelAntialiasing() const
 {
 	return fSettings->SubpixelAntialiasing();
@@ -982,7 +1259,8 @@ DesktopSettings::ControlLook() const
 LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 	:
 	DesktopSettings(desktop),
-	fDesktop(desktop)
+	fDesktop(desktop),
+	fFontsChanged(false)
 {
 #if DEBUG
 	if (desktop->fWindowLock.IsReadLocked())
@@ -996,6 +1274,11 @@ LockedDesktopSettings::LockedDesktopSettings(Desktop* desktop)
 LockedDesktopSettings::~LockedDesktopSettings()
 {
 	fDesktop->UnlockAllWindows();
+
+	// Not while holding the lock: a window whose port is full can only drain
+	// it once it gets the lock itself.
+	if (fFontsChanged)
+		fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
 }
 
 
@@ -1010,7 +1293,7 @@ void
 LockedDesktopSettings::SetDefaultBoldFont(const ServerFont &font)
 {
 	fSettings->SetDefaultBoldFont(font);
-	fDesktop->BroadcastToAllWindows(AS_SYSTEM_FONT_CHANGED);
+	fFontsChanged = true;
 }
 
 
@@ -1067,6 +1350,69 @@ void
 LockedDesktopSettings::SetUIColors(const BMessage& colors, bool* changed)
 {
 	fSettings->SetUIColors(colors, &changed[0]);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedDesktop(bool composited)
+{
+	fSettings->SetCompositedDesktop(composited);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedShadows(bool shadows)
+{
+	fSettings->SetCompositedShadows(shadows);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedRoundedCorners(bool rounded)
+{
+	fSettings->SetCompositedRoundedCorners(rounded);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedDragTransparency(bool transparent)
+{
+	fSettings->SetCompositedDragTransparency(transparent);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedWobblyWindows(bool wobbly)
+{
+	fSettings->SetCompositedWobblyWindows(wobbly);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedWobbliness(uint8 wobbliness)
+{
+	fSettings->SetCompositedWobbliness(wobbliness);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedGlass(uint8 glass)
+{
+	fSettings->SetCompositedGlass(glass);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedGlassOpacity(uint8 opacity)
+{
+	fSettings->SetCompositedGlassOpacity(opacity);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
+{
+	fSettings->SetCompositedLampEffect(lamp);
 }
 
 

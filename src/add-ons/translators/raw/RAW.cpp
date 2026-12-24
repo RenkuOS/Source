@@ -37,6 +37,7 @@
 
 
 static const uint32 kImageBufferCount = 10;
+static const uint32 kMaxIFDDepth = 8;
 static const uint32 kDecodeBufferCount = 2048;
 
 const double xyz_rgb[3][3] = {			/* XYZ from RGB */
@@ -114,6 +115,7 @@ DCRaw::DCRaw(BPositionIO& stream)
 	:
 	fRead(stream),
 	fNumImages(0),
+	fIFDDepth(0),
 	fRawIndex(-1),
 	fThumbIndex(-1),
 	fDNGVersion(0),
@@ -180,7 +182,7 @@ DCRaw::~DCRaw()
 int32
 DCRaw::_AllocateImage()
 {
-	if (fNumImages + 1 == kImageBufferCount)
+	if (fNumImages + 1 >= kImageBufferCount)
 		throw (status_t)B_ERROR;
 
 	return fNumImages++;
@@ -513,7 +515,7 @@ DCRaw::_ParseManufacturerTag(off_t baseOffset)
 			fUniqueID = fRead.Next<uint32>();
 		if (tag.tag == 0x11) {
 			if (_ParseTIFFImageFileDirectory(baseOffset, fRead.Next<uint32>())
-					== B_OK)
+					== B_OK && fNumImages < kImageBufferCount)
 				fNumImages++;
 		}
 		if (tag.tag == 0x14 && tag.length == 2560 && tag.type == 7) {
@@ -2231,6 +2233,7 @@ DCRaw::_LosslessJPEGInit(struct jhead* jh, bool infoOnly)
 		jh->huff[i] = fFreeDecode;
 	}
 
+	jh->clrs = 0;
 	jh->restart = INT_MAX;
 
 	uchar data[0x10000], *dp;
@@ -2242,13 +2245,15 @@ DCRaw::_LosslessJPEGInit(struct jhead* jh, bool infoOnly)
 		fRead(data, 4);
 		tag = data[0] << 8 | data[1];
 		len = (data[2] << 8 | data[3]) - 2;
-		if (tag <= 0xff00)
+		if (tag <= 0xff00 || len < 0)
 			return B_ERROR;
 
 		fRead(data, len);
 		switch (tag) {
 			case 0xffc0:
 			case 0xffc3:
+				if (len < 6 || len < 6 + 3 * data[5])
+					return B_ERROR;
 				jh->bits = data[0];
 				jh->high = data[1] << 8 | data[2];
 				jh->wide = data[3] << 8 | data[4];
@@ -2268,6 +2273,12 @@ DCRaw::_LosslessJPEGInit(struct jhead* jh, bool infoOnly)
 				break;
 		}
 	} while (tag != 0xffda);
+
+	// A scan without a supported frame has no image dimensions.
+	if (jh->clrs == 0 || jh->clrs > 4 || jh->wide == 0 || jh->high == 0
+		|| jh->bits == 0 || jh->bits > 16) {
+		return B_ERROR;
+	}
 
 	if (infoOnly)
 		return B_OK;
@@ -2849,6 +2860,10 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 		}
 	}
 
+	// guard against too many images and self-referencing IFDs
+	if (fNumImages >= kImageBufferCount || fIFDDepth >= kMaxIFDDepth)
+		return B_BAD_DATA;
+
 	fRead.Seek(baseOffset + offset, SEEK_SET);
 
 	uint16 tags;
@@ -2857,6 +2872,7 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 		return B_BAD_DATA;
 
 	image_data_info& image = fImages[fNumImages];
+	fIFDDepth++;
 
 	while (tags--) {
 		off_t nextOffset;
@@ -2997,7 +3013,8 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 					off_t nextOffset = fRead.Position() + sizeof(uint32);
 
 					fRead.Seek(fRead.Next<uint32>() + baseOffset, SEEK_SET);
-					if (_ParseTIFFImageFileDirectory(baseOffset) != B_OK)
+					if (_ParseTIFFImageFileDirectory(baseOffset) != B_OK
+						|| fNumImages >= kImageBufferCount)
 						break;
 
 					fNumImages++;
@@ -3328,6 +3345,7 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset, uint32 offset)
 		}
 	}
 
+	fIFDDepth--;
 	return B_OK;
 }
 
@@ -3345,6 +3363,8 @@ DCRaw::_ParseTIFFImageFileDirectory(off_t baseOffset)
 		if (status < B_OK)
 			return status;
 
+		if (fNumImages >= kImageBufferCount)
+			break;
 		fNumImages++;
 	}
 
@@ -3381,11 +3401,10 @@ DCRaw::_ParseTIFF(off_t baseOffset)
 		fRead.Seek(_Thumb().data_offset, SEEK_SET);
 
 		jhead jh;
-		if (_LosslessJPEGInit(&jh, true)) {
+		if (_LosslessJPEGInit(&jh, true) == B_OK) {
 			_Thumb().bits_per_sample = jh.bits;
 			_Thumb().width = jh.wide;
 			_Thumb().height = jh.high;
-			_Thumb().bits_per_sample = 16;
 		}
 	}
 

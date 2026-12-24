@@ -151,6 +151,13 @@
 	while the distance of the initial TextRect() from the view Bounds()
 	is not retained.
 
+	Text with no color of its own is drawn in the UI color
+	\c B_DOCUMENT_TEXT_COLOR, and follows it when the colors change. To give
+	text this color, pass \c B_DOCUMENT_TEXT_COLOR with an alpha of 1; alpha
+	isn't used to draw text, and 1 tells it from the same color given
+	explicitly. GetFontAndColor() and RunArray() return it with alpha 1, and
+	flattened run arrays store it as a plain color.
+
 	TextRect() can be wider or narrower than the view and it can be taller
 	or shorter. As you type, delete, cut, and paste the width and height of
 	the text rect may change. If word-wrap is on, TextRect() width will

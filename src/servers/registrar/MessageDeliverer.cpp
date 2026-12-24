@@ -654,6 +654,13 @@ MessageDeliverer::DeliverMessage(const void *messageData, int32 messageSize,
 		if (!port)
 			return B_NO_MEMORY;
 
+		// Send the messages queued for the port first: the deliverer thread
+		// only retries every kRetryDelay, so once a port had been full, all
+		// further messages would otherwise wait for it, even after the
+		// target has caught up.
+		if (!port->IsEmpty())
+			_SendQueuedMessages(port);
+
 		// try sending the message, if there are no queued messages yet
 		if (port->IsEmpty()) {
 			status_t error = BMessage::Private::SendFlattenedMessage((void*)messageData,
@@ -745,6 +752,37 @@ MessageDeliverer::_SendMessage(Message *message, port_id portID, int32 token)
 }
 
 
+/*!	\brief Sends the messages queued for a port, oldest first, until the
+		   port is full again.
+
+	Timed out messages are dropped first.
+
+	\note The object must be locked when this method is invoked.
+
+	\return
+	- \c B_OK, if all queued messages have been sent,
+	- \c B_WOULD_BLOCK, if the port is still full,
+	- another error code, if sending failed otherwise (the port is probably
+	  gone).
+*/
+status_t
+MessageDeliverer::_SendQueuedMessages(TargetPort *port)
+{
+	port->DropTimedOutMessages();
+
+	int32 token;
+	while (Message *message = port->PeekMessage(token)) {
+		status_t error = _SendMessage(message, port->PortID(), token);
+		if (error != B_OK)
+			return error;
+
+		port->PopMessage();
+	}
+
+	return B_OK;
+}
+
+
 int32
 MessageDeliverer::_DelivererThreadEntry(void *data)
 {
@@ -765,33 +803,11 @@ MessageDeliverer::_DelivererThread()
 		for (TargetPortMap::iterator it = fTargetPorts->begin();
 			 it != fTargetPorts->end();) {
 			TargetPort *port = it->second;
-			bool portError = false;
 
-			port->DropTimedOutMessages();
-
-			// try sending all messages
-			int32 token;
-			while (Message *message = port->PeekMessage(token)) {
-				status_t error = B_OK;
-//				if (message->TimeoutTime() > system_time()) {
-					error = _SendMessage(message, port->PortID(), token);
-//				} else {
-//					// timeout, drop message
-//					PRINT("MessageDeliverer::_DelivererThread(): port %ld, "
-//						"message %p timed out\n", port->PortID(), message);
-//				}
-
-				if (error == B_OK) {
-					port->PopMessage();
-				} else if (error == B_WOULD_BLOCK) {
-					// no luck yet -- port is still full
-					break;
-				} else {
-					// unexpected error -- probably the port is gone
-					portError = true;
-					break;
-				}
-			}
+			// try sending all messages; any error but a full port probably
+			// means that the port is gone
+			status_t error = _SendQueuedMessages(port);
+			bool portError = error != B_OK && error != B_WOULD_BLOCK;
 
 			// next port
 			if (portError || port->IsEmpty()) {

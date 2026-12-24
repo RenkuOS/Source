@@ -104,6 +104,26 @@ arch_thread_dump_info(void *info)
 extern "C" void _eret_with_iframe(iframe *frame, uint64 kernelStackTop);
 
 
+/*!	Arms EL0 software step on this CPU only for a thread the debugger is
+	single-stepping, since MDSCR_EL1 is per CPU. Call it with interrupts
+	disabled on every return to EL0, so the thread cannot move to another
+	CPU before the eret.
+*/
+void
+arm64_sync_user_single_step(Thread* thread)
+{
+	bool singleStep = (atomic_get(&thread->debug_info.flags)
+		& B_THREAD_DEBUG_SINGLE_STEP) != 0;
+	arch_cpu_info& cpu = thread->cpu->arch;
+	if (cpu.user_single_step != singleStep) {
+		// only SS is ours; leave the other bits as the firmware set them
+		uint64 mdscr = READ_SPECIALREG(MDSCR_EL1) & ~DBG_MDSCR_SS;
+		WRITE_SPECIALREG(MDSCR_EL1, singleStep ? mdscr | DBG_MDSCR_SS : mdscr);
+		cpu.user_single_step = singleStep;
+	}
+}
+
+
 status_t
 arch_thread_enter_userspace(Thread *thread, addr_t entry,
 	void *arg1, void *arg2)
@@ -131,6 +151,9 @@ arch_thread_enter_userspace(Thread *thread, addr_t entry,
 
 	thread->arch_info.iframes.index = 0;
 
+	// interrupts stay disabled until the eret
+	disable_interrupts();
+	arm64_sync_user_single_step(thread);
 	_eret_with_iframe(&frame, thread->kernel_stack_top - 1);
 	return B_ERROR;
 }
@@ -191,6 +214,11 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 
 	uint8* userStack = get_signal_stack(thread, frame, sa,
 		sizeof(*signalFrameData));
+	// The stack pointer comes from userland, and user_memcpy() also copies
+	// to kernel addresses, so the frame must be checked to be in userland.
+	if (!is_user_address_range(userStack, sizeof(*signalFrameData)))
+		return B_BAD_ADDRESS;
+
 	status_t res = user_memcpy(userStack, signalFrameData,
 		sizeof(*signalFrameData));
 	if (res < B_OK)
@@ -198,9 +226,11 @@ arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 
 	addr_t commpageAddr = (addr_t)thread->team->commpage_address;
 	addr_t signalHandlerAddr;
-	ASSERT(user_memcpy(&signalHandlerAddr,
+	res = user_memcpy(&signalHandlerAddr,
 		&((addr_t*)commpageAddr)[COMMPAGE_ENTRY_ARM64_SIGNAL_HANDLER],
-		sizeof(signalHandlerAddr)) >= B_OK);
+		sizeof(signalHandlerAddr));
+	if (res < B_OK)
+		return res;
 	signalHandlerAddr += commpageAddr;
 
 	frame->lr = frame->elr;
@@ -225,7 +255,14 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	frame->fp = signalFrameData->context.uc_mcontext.x[29];
 	frame->lr = signalFrameData->context.uc_mcontext.lr;
 	frame->elr = signalFrameData->context.uc_mcontext.elr;
-	frame->spsr = signalFrameData->context.uc_mcontext.spsr;
+	// Only the condition flags are taken from userland. ERET restores PSTATE
+	// from SPSR_EL1, including the Exception level and the interrupt masks
+	// (Arm ARM DDI 0487D.a, D1-2179), so a user value could return to EL1 or
+	// run EL0 with interrupts masked. The rest keeps the EL0 state this
+	// syscall was entered with.
+	const uint64 userFlags = PSR_N | PSR_Z | PSR_C | PSR_V;
+	frame->spsr = (frame->spsr & ~userFlags)
+		| (signalFrameData->context.uc_mcontext.spsr & userFlags);
 	frame->sp = signalFrameData->context.uc_mcontext.sp;
 	memcpy(frame->fpu.regs, signalFrameData->context.uc_mcontext.fp_q,
 		sizeof(signalFrameData->context.uc_mcontext.fp_q));
@@ -248,5 +285,10 @@ arch_store_fork_frame(struct arch_fork_arg *arg)
 void
 arch_restore_fork_frame(struct arch_fork_arg *arg)
 {
-	_eret_with_iframe(&arg->frame, thread_get_current_thread()->kernel_stack_top - 1);
+	Thread* thread = thread_get_current_thread();
+
+	// interrupts stay disabled until the eret
+	disable_interrupts();
+	arm64_sync_user_single_step(thread);
+	_eret_with_iframe(&arg->frame, thread->kernel_stack_top - 1);
 }

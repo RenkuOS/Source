@@ -31,6 +31,8 @@ public:
 			status_t	EnqueueRequest(CallbackRequest* request,
 							Connection* connection);
 
+			bool		IsFromServer(const PeerAddress& address);
+
 private:
 			CallbackServer* fCBServer;
 			Server*		fServer;

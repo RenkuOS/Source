@@ -472,6 +472,7 @@ BTabView::BTabView(BMessage* archive)
 	else
 		fTabWidthSetting = B_WIDTH_AS_USUAL;
 
+	fFontTabHeight = false;
 	if (archive->FindFloat("_high", &fTabHeight) != B_OK) {
 		font_height fh;
 		GetFontHeight(&fh);
@@ -491,6 +492,11 @@ BTabView::BTabView(BMessage* archive)
 	BMessage tabMsg;
 
 	if (BUnarchiver::IsArchiveManaged(archive)) {
+		// This makes a container view that AllUnarchived() replaces with the
+		// archived one. The unarchiver does not call it when unarchiving
+		// fails, but instantiate_object() returns the tab view anyway.
+		_InitContainerView(Flags() & B_SUPPORTS_LAYOUT);
+
 		int32 tabCount;
 		archive->GetInfo("_l_items", NULL, &tabCount);
 		for (int32 i = 0; i < tabCount; i++) {
@@ -570,12 +576,24 @@ BTabView::Archive(BMessage* archive, bool deep) const
 status_t
 BTabView::AllUnarchived(const BMessage* archive)
 {
-	status_t err = BView::AllUnarchived(archive);
-	if (err != B_OK)
-		return err;
+	// Remove the container view the archive constructor made, and the
+	// layout it may have made for it, so that the archived ones are used.
+	if (fContainerView != NULL) {
+		RemoveChild(fContainerView);
+		delete fContainerView;
+		fContainerView = NULL;
+	}
+	if (GetLayout() != NULL)
+		BView::SetLayout(NULL);
 
+	status_t err = BView::AllUnarchived(archive);
+
+	// Make the container view even when this fails: instantiate_object()
+	// returns the tab view anyway, and most methods use it.
 	fContainerView = ChildAt(0);
 	_InitContainerView(Flags() & B_SUPPORTS_LAYOUT);
+	if (err != B_OK)
+		return err;
 
 	BUnarchiver unarchiver(archive);
 
@@ -585,18 +603,64 @@ BTabView::AllUnarchived(const BMessage* archive)
 		BTab* tab;
 		err = unarchiver.FindObject("_l_items", i, tab);
 		if (err == B_OK && tab) {
+			// The archive may come from another team: it may name a tab that
+			// is already in this or another tab view.
+			if (BTab::Private(tab).TabView() != NULL) {
+				err = B_BAD_DATA;
+				break;
+			}
+
 			BView* view;
 			if ((err = unarchiver.FindObject("_view_list", i,
 				BUnarchiver::B_DONT_ASSUME_OWNERSHIP, view)) != B_OK)
 				break;
 
+			// The view may be this tab view or one above it, a child of
+			// another view, or the view of another tab.
+			bool valid = true;
+			if (view != NULL) {
+				valid = view->Parent() == NULL
+					|| view->Parent() == fContainerView;
+				for (BView* parent = this; valid && parent != NULL;
+						parent = parent->Parent()) {
+					valid = parent != view;
+				}
+				for (int32 j = 0; valid && j < fTabList->CountItems(); j++)
+					valid = ((BTab*)fTabList->ItemAt(j))->View() != view;
+			}
+			if (!valid) {
+				delete tab;
+				err = B_BAD_DATA;
+				break;
+			}
+
 			tab->SetView(view);
 			fTabList->AddItem(tab);
+			BTab::Private(tab).SetTabView(this);
+			// The tab deletes its view: when unarchiving fails, the
+			// unarchiver must not delete it too.
+			unarchiver.AssumeOwnership(view);
 		}
 	}
 
-	if (err == B_OK)
-		Select(fSelection);
+	if (err != B_OK)
+		return err;
+
+	// The archived container view has as its children the views it held: all
+	// views of the tabs with a layout, else the selected one. Add them to it
+	// now, before its AllUnarchived() runs: BView::AllUnarchived() refuses a
+	// view that a tab owns unless it is already its child. Select() does not
+	// add the selected view, as fSelection already has the archived value.
+	bool layouted = (Flags() & B_SUPPORTS_LAYOUT) != 0;
+	for (int32 i = 0; i < CountTabs(); i++) {
+		BTab* tab = TabAt(i);
+		if (tab->View() != NULL && tab->View()->Parent() == NULL
+			&& (layouted || i == fSelection)) {
+			fContainerView->AddChild(tab->View());
+		}
+	}
+
+	Select(fSelection);
 
 	return err;
 }
@@ -658,6 +722,15 @@ void
 BTabView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
+		case B_FONTS_UPDATED:
+		case B_CONTROL_LOOK_UPDATED:
+			if (fFontTabHeight) {
+				_UpdateFontTabHeight();
+				_LayoutContainerView(GetLayout() != NULL);
+			}
+			BView::MessageReceived(message);
+			break;
+
 		case B_GET_PROPERTY:
 		case B_SET_PROPERTY:
 		{
@@ -1299,6 +1372,8 @@ BTabView::TabWidth() const
 void
 BTabView::SetTabHeight(float height)
 {
+	fFontTabHeight = false;
+
 	if (fTabHeight == height)
 		return;
 
@@ -1408,13 +1483,24 @@ BTabView::_InitObject(bool layouted, button_width width)
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 	SetLowUIColor(B_PANEL_BACKGROUND_COLOR);
 
-	font_height fh;
-	GetFontHeight(&fh);
-	fTabHeight = ceilf(fh.ascent + fh.descent + fh.leading +
-		(be_control_look->DefaultLabelSpacing() * 1.3f));
+	_UpdateFontTabHeight();
 
 	fContainerView = NULL;
 	_InitContainerView(layouted);
+}
+
+
+/*!	Sets the height the tabs have unless someone calls SetTabHeight(), which
+	follows the view's font from then on.
+*/
+void
+BTabView::_UpdateFontTabHeight()
+{
+	font_height fh;
+	GetFontHeight(&fh);
+	fTabHeight = ceilf(fh.ascent + fh.descent + fh.leading
+		+ (be_control_look->DefaultLabelSpacing() * 1.3f));
+	fFontTabHeight = true;
 }
 
 

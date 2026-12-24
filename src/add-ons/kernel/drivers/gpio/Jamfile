@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers gpio ;
+
+SubInclude HAIKU_TOP src add-ons kernel drivers gpio baytrail_gpio ;
+SubInclude HAIKU_TOP src add-ons kernel drivers gpio mars_status_led ;

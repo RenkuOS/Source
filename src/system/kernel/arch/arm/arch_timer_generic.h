@@ -15,6 +15,7 @@ public:
 	void SetTimeout(bigtime_t timeout);
 	void Clear();
 	bigtime_t Time();
+	status_t PerCpuInit();
 
 	static status_t Init() {
 		ARMGenericTimer *timer = new(std::nothrow) ARMGenericTimer();

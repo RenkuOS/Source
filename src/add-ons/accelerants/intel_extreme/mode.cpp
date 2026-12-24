@@ -17,6 +17,7 @@
 
 #include <Debug.h>
 
+#include <accelerant_ext.h>
 #include <create_display_modes.h>
 #include <ddc.h>
 #include <edid.h>
@@ -127,8 +128,9 @@ sanitize_display_mode(display_mode& mode)
 // #pragma mark -
 
 
+//! hStart: first frame buffer column the plane scans (the half it shows in combine mode)
 static void
-set_frame_buffer_registers(uint32 offset)
+set_frame_buffer_registers(uint32 offset, uint32 hStart)
 {
 	intel_shared_info &sharedInfo = *gInfo->shared_info;
 	display_mode &mode = sharedInfo.current_mode;
@@ -140,23 +142,19 @@ set_frame_buffer_registers(uint32 offset)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SER5)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SOC0)) {
+		// From Skylake on, the planes have no linear offset register any more,
+		// only PLANE_OFFSET with x and y (PLANE_SURF needs 4K alignment).
 		if (sharedInfo.device_type.InGroup(INTEL_GROUP_HAS)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_VLV)
-			|| sharedInfo.device_type.InGroup(INTEL_GROUP_CHV)) {
-//			|| sharedInfo.device_type.InGroup(INTEL_GROUP_SKY)) {
-			uint32 offsetValue = ((uint32)mode.v_display_start << 16)
-				| (uint32)mode.h_display_start;
-			TRACE("%s: writing OFFSET_HAS-style register at +0x%" B_PRIx32
-				": 0x%08" B_PRIx32 " (v_display_start=%d, "
-				"h_display_start=%d)\n", __func__, offset, offsetValue,
-				mode.v_display_start, mode.h_display_start);
+			|| sharedInfo.device_type.InGroup(INTEL_GROUP_CHV)
+			|| sharedInfo.device_type.InGroup(INTEL_GROUP_BDW)
+			|| sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)) {
+			uint32 offsetValue = ((uint32)mode.v_display_start << 16) | hStart;
 			write32(INTEL_DISPLAY_A_OFFSET_HAS + offset, offsetValue);
 			read32(INTEL_DISPLAY_A_OFFSET_HAS + offset);
 		} else {
 			uint32 baseValue = mode.v_display_start * sharedInfo.bytes_per_row
-				+ mode.h_display_start * bytes_per_pixel;
-			TRACE("%s: writing legacy BASE-style register at +0x%" B_PRIx32
-				": 0x%08" B_PRIx32 "\n", __func__, offset, baseValue);
+				+ hStart * bytes_per_pixel;
 			write32(INTEL_DISPLAY_A_BASE + offset, baseValue);
 			read32(INTEL_DISPLAY_A_BASE + offset);
 		}
@@ -165,7 +163,7 @@ set_frame_buffer_registers(uint32 offset)
 	} else {
 		write32(INTEL_DISPLAY_A_BASE + offset, sharedInfo.frame_buffer_offset
 			+ mode.v_display_start * sharedInfo.bytes_per_row
-			+ mode.h_display_start * bytes_per_pixel);
+			+ hStart * bytes_per_pixel);
 		read32(INTEL_DISPLAY_A_BASE + offset);
 	}
 }
@@ -174,10 +172,52 @@ set_frame_buffer_registers(uint32 offset)
 void
 set_frame_buffer_base()
 {
-	// TODO we always set both displays to the same address. When we support
-	// multiple framebuffers, they should get different addresses here.
-	set_frame_buffer_registers(0);
-	set_frame_buffer_registers(INTEL_DISPLAY_OFFSET);
+	// In combine mode each pipe scans its half of the frame buffer, otherwise both clone it
+	const uint16 hStart = gInfo->shared_info->current_mode.h_display_start;
+	set_frame_buffer_registers(0, hStart + pipe_x_offset(0));
+	set_frame_buffer_registers(INTEL_DISPLAY_OFFSET, hStart + pipe_x_offset(1));
+}
+
+
+//! The connected port driven by the given pipe, if any
+static Port*
+port_on_pipe(pipe_index pipe)
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		Port* port = gInfo->ports[i];
+		if (port != NULL && port->GetPipe() != NULL && port->GetPipe()->Index() == pipe)
+			return port;
+	}
+	return NULL;
+}
+
+
+//! Two screens on pipes A and B that can show the two halves of a twice as wide frame buffer
+static bool
+combine_capable()
+{
+	// shortcut: only Alder Lake's pipes A+B are set up for this (Phase B DBUF split)
+	return gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ALD)
+		&& port_on_pipe(INTEL_PIPE_A) != NULL && port_on_pipe(INTEL_PIPE_B) != NULL;
+}
+
+
+//! Horizontal combine of the Screen preferences: the desktop spans both screens side by side
+bool
+is_combine_mode(const display_mode& mode)
+{
+	return mode.virtual_width == 2 * mode.timing.h_display && combine_capable();
+}
+
+
+//! First frame buffer column pipe A (0) or B (1) shows, relative to the display start
+uint16
+pipe_x_offset(uint32 pipe)
+{
+	const display_mode& mode = gInfo->shared_info->current_mode;
+	if (!is_combine_mode(mode))
+		return 0;
+	return (pipe == 1) != gInfo->swap_heads ? mode.timing.h_display : 0;
 }
 
 
@@ -196,6 +236,120 @@ limit_modes_for_gen3_lvds(display_mode* mode)
 	return true;
 }
 
+
+// Scaled modes offered in addition to the EDID ones on a high-DPI internal
+// panel. The port runs the panel at its native timing and the panel fitter
+// scales, so these timings are only nominal.
+static const uint32 kScaledModeFlags = B_8_BIT_DAC | B_HARDWARE_CURSOR
+	| B_PARALLEL_ACCESS | B_DPMS | B_SUPPORTS_OVERLAYS | B_SCROLL;
+
+static const display_mode kScaledHighDPIModes[] = {
+	{{241500, 2560, 2608, 2640, 2720, 1440, 1443, 1448, 1481,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2560, 1440, 0, 0,
+		kScaledModeFlags},
+	{{268500, 2560, 2608, 2640, 2720, 1600, 1603, 1609, 1646,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2560, 1600, 0, 0,
+		kScaledModeFlags},
+	{{162000, 2048, 2074, 2154, 2250, 1152, 1155, 1160, 1200,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2048, 1152, 0, 0,
+		kScaledModeFlags},
+	{{198000, 2304, 2336, 2368, 2440, 1296, 1299, 1304, 1350,
+		B_POSITIVE_HSYNC | B_POSITIVE_VSYNC}, B_RGB32, 2304, 1296, 0, 0,
+		kScaledModeFlags},
+};
+
+
+/*!	Returns whether the EDID the mode list is built from is that of a
+	high-DPI internal panel. Only then is a smaller mode scaled by the panel
+	fitter; an external monitor would be sent the nominal timings directly.
+	\a edidPort is the port the EDID was read from, or NULL for the EDID the
+	VESA BIOS gave at boot.
+*/
+static bool
+edid_is_high_dpi_internal_panel(Port* edidPort)
+{
+	if (!gInfo->has_edid)
+		return false;
+
+	// The first detailed timing is the preferred, native one.
+	const edid1_detailed_timing* native = NULL;
+	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
+		const edid1_detailed_monitor& monitor
+			= gInfo->edid_info.detailed_monitor[i];
+		if (monitor.monitor_desc_type == EDID1_IS_DETAILED_TIMING) {
+			native = &monitor.data.detailed_timing;
+			break;
+		}
+	}
+	if (native == NULL || native->h_active < 3000)
+		return false;
+
+	// Ask the port, as its SetDisplayMode() does before it scales: the VBT
+	// panel timing can be a placeholder (1366x768 on a Dell XPS 15 9560 with
+	// a 3840x2160 panel).
+	if (edidPort != NULL)
+		return edidPort->IsInternalPanel();
+
+	// Without the port, the EDID is the panel's if the VBT has its size.
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	return gInfo->shared_info->got_vbt
+		&& native->h_active == panel.h_display
+		&& native->v_active == panel.v_display;
+}
+
+
+/*!	Returns whether \a panelPort is the only display. The mode set gives
+	every port in gInfo->ports (the ones found connected) the same mode, and
+	only the panel scales a smaller one; a monitor next to it would be sent
+	the nominal timings. Without the port, allow at most one display.
+*/
+static bool
+is_only_display(Port* panelPort)
+{
+	uint32 count = 0;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] == NULL)
+			continue;
+		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
+			return false;
+	}
+	return true;
+}
+
+
+//! Lowest pixel clock limit (kHz) of the connected ports' sink paths, 0 if none
+static uint32
+max_port_pixel_clock()
+{
+	uint32 limit = 0;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		uint32 portLimit = gInfo->ports[i] != NULL ? gInfo->ports[i]->MaxPixelClock() : 0;
+		if (portLimit != 0 && (limit == 0 || portLimit < limit))
+			limit = portLimit;
+	}
+	return limit;
+}
+
+
+//! Whether all connected ports have a PLL setting for the pixel clock (kHz)
+static bool
+ports_support_pixel_clock(uint32 pixelClock)
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && !gInfo->ports[i]->SupportsPixelClock(pixelClock))
+			return false;
+	}
+	return true;
+}
+
+
+static bool
+limit_modes_for_ports(display_mode* mode)
+{
+	uint32 limit = max_port_pixel_clock();
+	return limit == 0 || mode->timing.pixel_clock <= limit;
+}
+
 /*!	Creates the initial mode list of the primary accelerant.
 	It's called from intel_init_accelerant().
 */
@@ -204,6 +358,8 @@ create_mode_list(void)
 {
 	CALLED();
 
+	Port* edidPort = NULL;
+
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		if (gInfo->ports[i] == NULL)
 			continue;
@@ -211,6 +367,7 @@ create_mode_list(void)
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
 		if (status == B_OK) {
 			gInfo->has_edid = true;
+			edidPort = gInfo->ports[i];
 			break;
 		}
 	}
@@ -264,13 +421,46 @@ create_mode_list(void)
 			supportedSpaces, colorSpaceCount, limitModes, &list, &count);
 	} else {
 		// Otherwise return the 'real' list of modes
+		const display_mode* scaledModes = NULL;
+		uint32 scaledModeCount = 0;
+		if (edid_is_high_dpi_internal_panel(edidPort)
+			&& is_only_display(edidPort)) {
+			scaledModes = kScaledHighDPIModes;
+			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
+		}
+
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
-			gInfo->has_edid ? &gInfo->edid_info : NULL, NULL, 0,
-			supportedSpaces, colorSpaceCount, NULL, &list, &count);
+			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
+			scaledModeCount, supportedSpaces, colorSpaceCount,
+			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list,
+			&count);
 	}
 
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
+
+	if (combine_capable()) {
+		// Offer every mode a second time with both screens side by side (same timing on both).
+		// shortcut: the list is built from the first screen's EDID only, like clone mode
+		size_t size = (2 * count * sizeof(display_mode) + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+		display_mode* combined;
+		area_id area = create_area("intel extreme modes", (void**)&combined, B_ANY_ADDRESS,
+			size, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+		if (area >= B_OK) {
+			memcpy(combined, list, count * sizeof(display_mode));
+			for (uint32 i = 0; i < count; i++) {
+				combined[count + i] = list[i];
+				combined[count + i].virtual_width = 2 * list[i].timing.h_display;
+				combined[count + i].flags |= B_SCROLL;
+			}
+			delete_area(gInfo->mode_list_area);
+			gInfo->mode_list_area = area;
+			list = combined;
+			TRACE("%s: added %" B_PRIu32 " combine modes\n", __func__, count);
+			count *= 2;
+		} else
+			ERROR("%s: no memory for the combine modes\n", __func__);
+	}
 
 	gInfo->mode_list = list;
 	gInfo->shared_info->mode_list_area = gInfo->mode_list_area;
@@ -313,11 +503,65 @@ intel_get_mode_list(display_mode* modeList)
 }
 
 
+/*!	The Screen preferences' multi-monitor settings tunnel (preferences/screen/multimon.cpp),
+	as in the nvidia accelerant. Returns false if this is a normal mode proposal.
+*/
+static bool
+handle_multimon_tunnel(display_mode* target, const display_mode* low,
+	const display_mode* high, status_t& result)
+{
+	// TestMultiMonSupport(): only answered with two screens, which shows the combine options
+	if ((target->timing.flags & RADEON_MODE_MULTIMON_REQUEST) != 0
+		&& (target->timing.flags & RADEON_MODE_MULTIMON_REPLY) == 0) {
+		if (!combine_capable())
+			return false;
+		target->timing.flags &= ~RADEON_MODE_MULTIMON_REQUEST;
+		target->timing.flags |= RADEON_MODE_MULTIMON_REPLY;
+		result = B_OK;
+		return true;
+	}
+
+	if (target->space != 0 || low->space != 0 || high->space != 0
+		|| low->virtual_width != 0xffff || low->virtual_height != 0xffff
+		|| high->virtual_width != 0 || high->virtual_height != 0
+		|| target->timing.pixel_clock != 0
+		|| low->timing.pixel_clock != 'TKTK' || high->timing.pixel_clock != 'KTKT')
+		return false;
+
+	result = B_ERROR;
+	if (!combine_capable() || target->h_display_start != ms_swap)
+		return true;
+		// ms_use_laptop_panel and ms_tv_standard make no sense here
+
+	switch (target->v_display_start) {
+		case 0:
+			target->timing.flags = gInfo->swap_heads ? 1 : 0;
+			result = B_OK;
+			break;
+		case 1:
+		{
+			gInfo->swap_heads = target->timing.flags != 0;
+			TRACE("%s: swap displays: %d\n", __func__, gInfo->swap_heads);
+			// only which half each pipe scans changes; the mode and frame buffer stay
+			Autolock locker(gInfo->shared_info->accelerant_lock);
+			set_frame_buffer_base();
+			result = B_OK;
+			break;
+		}
+	}
+	return true;
+}
+
+
 status_t
 intel_propose_display_mode(display_mode* target, const display_mode* low,
 	const display_mode* high)
 {
 	CALLED();
+
+	status_t tunnelResult;
+	if (handle_multimon_tunnel(target, low, high, tunnelResult))
+		return tunnelResult;
 
 	display_mode mode = *target;
 
@@ -337,6 +581,32 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	// (most) modeflags are outputs from us (the driver). So we should
 	// set them depending on the mode and the current hardware config
 	target->flags |= B_SCROLL;
+
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ALD)
+		&& target->virtual_width == 2 * target->timing.h_display && !is_combine_mode(*target)) {
+		TRACE("%s: combine mode needs screens on pipes A and B\n", __func__);
+		return B_BAD_VALUE;
+	}
+	if (target->virtual_height == 2 * target->timing.v_display
+		&& target->virtual_width == target->timing.h_display && combine_capable()) {
+		TRACE("%s: vertical combine is not supported\n", __func__);
+		return B_BAD_VALUE;
+	}
+
+	// e.g. a DP++ adaptor's TMDS clock limit or a DP link's bandwidth
+	uint32 maxPixelClock = max_port_pixel_clock();
+	if (maxPixelClock != 0 && target->timing.pixel_clock > maxPixelClock) {
+		TRACE("%s: pixel clock %" B_PRIu32 " kHz above the port limit of %" B_PRIu32 " kHz\n",
+			__func__, target->timing.pixel_clock, maxPixelClock);
+		return B_BAD_VALUE;
+	}
+
+	// e.g. a TMDS clock the combo PHY's PLL has no dividers for
+	if (!ports_support_pixel_clock(target->timing.pixel_clock)) {
+		TRACE("%s: no PLL setting for a pixel clock of %" B_PRIu32 " kHz\n", __func__,
+			target->timing.pixel_clock);
+		return B_BAD_VALUE;
+	}
 
 	return is_display_mode_within_bounds(*target, *low, *high)
 		? B_OK : B_BAD_VALUE;
@@ -495,6 +765,14 @@ intel_set_display_mode(display_mode* mode)
 			ERROR("%s: Unable to set display mode!\n", __func__);
 	}
 
+	// Valleyview: the panel has pipe A without a port of its own; it shows
+	// nothing while a monitor runs on another pipe. Its backlight stays on:
+	// a duty cycle of 0 outlives a crash and a warm restart.
+	if (sharedInfo.device_type.InGroup(INTEL_GROUP_VLV) && gInfo->port_count > 0
+		&& port_on_pipe(INTEL_PIPE_A) == NULL) {
+		gInfo->pipes[0]->Enable(false);
+	}
+
 	TRACE("%s: Port configuration completed successfully!\n", __func__);
 
 	// We set the same color mode across all pipes
@@ -536,6 +814,9 @@ intel_set_display_mode(display_mode* mode)
 	set_frame_buffer_base();
 		// triggers writing back double-buffered registers
 		// which is INTEL_DISPLAY_X_BYTES_PER_ROW only apparantly
+
+	if (sharedInfo.device_type.InGroup(INTEL_GROUP_VLV))
+		vlv_update_cursor_b();
 
 	// Second register dump
 	//dump_registers();
@@ -607,7 +888,7 @@ intel_get_backlight_register(bool period)
 			return PCH_SOUTH_BLC_PWM_PERIOD;
 		else
 			return PCH_SOUTH_BLC_PWM_DUTY_CYCLE;
-	} else if (gInfo->shared_info->pch_info >= INTEL_PCH_SPT)
+	} else if (gInfo->shared_info->pch_info >= INTEL_PCH_LPT)
 		return BLC_PWM_PCH_CTL2;
 
 	if (gInfo->shared_info->pch_info == INTEL_PCH_NONE)
@@ -622,6 +903,155 @@ intel_get_backlight_register(bool period)
 }
 
 
+static const bigtime_t kMonitorCommandInterval = 50000;
+	// DDC/CI: what a monitor needs between two commands
+static const bigtime_t kMonitorBrightnessLifetime = 2000000;
+	// how long the monitor's answer, or its silence, is taken for granted
+
+static i2c_bus sMonitorBus;
+static status_t sMonitorBusStatus = B_NO_INIT;
+static bigtime_t sMonitorCommandTime = 0;
+static status_t sMonitorBrightnessStatus = B_NO_INIT;
+static bigtime_t sMonitorBrightnessTime = 0;
+static uint16 sMonitorBrightness = 0;
+static uint16 sMonitorMaxBrightness = 0;
+
+
+/*!	Without a built-in panel, the brightness is the monitor's own, set over DDC/CI.
+	Sets up the channel to the first monitor that can have one.
+*/
+static status_t
+init_monitor_bus()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsInternalPanel())
+			return B_UNSUPPORTED;
+	}
+
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		Port* port = gInfo->ports[i];
+		// only the DDC pins of a TMDS sink (HDMI, DVI): DDC/CI over a DisplayPort AUX
+		// channel is untested
+		if (port == NULL || (port->Type() != INTEL_PORT_TYPE_DVI
+				&& port->Type() != INTEL_PORT_TYPE_HDMI)) {
+			continue;
+		}
+		if (port->SetupI2c(&sMonitorBus) == B_OK && sMonitorBus.send_receive == NULL)
+			return B_OK;
+	}
+	return B_UNSUPPORTED;
+}
+
+
+static void
+wait_for_monitor()
+{
+	bigtime_t wait = sMonitorCommandTime + kMonitorCommandInterval - system_time();
+	if (wait > 0)
+		snooze(wait);
+}
+
+
+/*!	Asks the monitor for its brightness, unless its last answer is recent.
+	The caller holds the accelerant lock.
+*/
+static status_t
+update_monitor_brightness()
+{
+	if (sMonitorBusStatus == B_NO_INIT)
+		sMonitorBusStatus = init_monitor_bus();
+	if (sMonitorBusStatus != B_OK)
+		return sMonitorBusStatus;
+
+	if (sMonitorBrightnessStatus != B_NO_INIT
+		&& system_time() - sMonitorBrightnessTime < kMonitorBrightnessLifetime) {
+		return sMonitorBrightnessStatus;
+	}
+
+	uint16 value = 0;
+	uint16 maximum = 0;
+	wait_for_monitor();
+	status_t status = ddc2_get_vcp_feature(&sMonitorBus, DDC_VCP_LUMINANCE, &value, &maximum);
+	sMonitorCommandTime = system_time();
+	if (status == B_OK && maximum == 0)
+		status = B_BAD_DATA;
+
+	if (status == B_OK) {
+		sMonitorBrightness = std::min(value, maximum);
+		sMonitorMaxBrightness = maximum;
+	} else if (sMonitorBrightnessStatus == B_OK) {
+		// a monitor that has answered keeps the brightness, at its last known value
+		status = B_OK;
+	}
+	if (status != sMonitorBrightnessStatus) {
+		if (status == B_OK) {
+			TRACE("%s: the monitor's brightness is %u of %u (DDC/CI)\n", __func__, value,
+				maximum);
+		} else {
+			TRACE("%s: the monitor gives no brightness over DDC/CI: %s\n", __func__,
+				strerror(status));
+		}
+	}
+	sMonitorBrightnessStatus = status;
+	sMonitorBrightnessTime = system_time();
+	return status;
+}
+
+
+//! The caller holds the accelerant lock, and update_monitor_brightness() succeeded.
+static status_t
+set_monitor_brightness(float brightness)
+{
+	uint16 value = (uint16)(brightness * sMonitorMaxBrightness + 0.5f);
+	if (value == sMonitorBrightness)
+		return B_OK;
+
+	wait_for_monitor();
+	status_t status = ddc2_set_vcp_feature(&sMonitorBus, DDC_VCP_LUMINANCE, value);
+	sMonitorCommandTime = system_time();
+	if (status != B_OK)
+		return status;
+
+	sMonitorBrightness = value;
+	sMonitorBrightnessTime = sMonitorCommandTime;
+	return B_OK;
+}
+
+
+// On Lynx Point (Haswell) PCH, firmware such as Apple EFI may leave backlight
+// PWM driven by the CPU registers with BLM_PCH_OVERRIDE_ENABLE cleared, in
+// which case writes to BLC_PWM_PCH_CTL2 are ignored by the hardware. Hand off
+// the current CPU duty cycle to the PCH override register and disable the CPU
+// PWM enable bit so native PCH backlight control takes effect.
+static void
+intel_lpt_ensure_pch_override()
+{
+	if (gInfo->shared_info->pch_info != INTEL_PCH_LPT)
+		return;
+
+	uint32 pchCtl1 = read32(BLC_PWM_PCH_CTL1);
+	uint32 cpuCtl2 = read32(PCH_BLC_PWM_CTL2);
+	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
+		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
+		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
+		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		uint32 pchPeriod = pchCtl2 >> 16;
+		if (pchPeriod == 0)
+			return;
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		if (cpuDuty > pchPeriod)
+			cpuDuty = pchPeriod;
+		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
+			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
+			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
+			pchCtl1, pchCtl2, cpuCtl2, cpuDuty);
+		write32(BLC_PWM_PCH_CTL2, (pchCtl2 & 0xffff0000) | cpuDuty);
+		write32(BLC_PWM_PCH_CTL1, pchCtl1 | BLM_PCH_OVERRIDE_ENABLE);
+		write32(PCH_BLC_PWM_CTL2, cpuCtl2 & ~BLM_CPU_PWM_ENABLE);
+	}
+}
+
+
 status_t
 intel_set_brightness(float brightness)
 {
@@ -629,6 +1059,14 @@ intel_set_brightness(float brightness)
 
 	if (brightness < 0 || brightness > 1)
 		return B_BAD_VALUE;
+
+	{
+		Autolock locker(gInfo->shared_info->accelerant_lock);
+		if (update_monitor_brightness() == B_OK)
+			return set_monitor_brightness(brightness);
+	}
+
+	intel_lpt_ensure_pch_override();
 
 	// The "duty cycle" is a proportion of the period (0 = backlight off,
 	// period = maximum brightness).
@@ -639,13 +1077,17 @@ intel_set_brightness(float brightness)
 
 	if (gInfo->shared_info->pch_info >= INTEL_PCH_CNP) {
 		uint32_t period = read32(intel_get_backlight_register(true));
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness);
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
 
 		write32(intel_get_backlight_register(false), duty);
-	} else 	if (gInfo->shared_info->pch_info >= INTEL_PCH_SPT) {
+	} else if (gInfo->shared_info->pch_info >= INTEL_PCH_LPT) {
 		uint32_t period = read32(intel_get_backlight_register(true)) >> 16;
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness) & 0xffff;
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
@@ -706,6 +1148,16 @@ intel_get_brightness(float* brightness)
 	if (brightness == NULL)
 		return B_BAD_VALUE;
 
+	{
+		Autolock locker(gInfo->shared_info->accelerant_lock);
+		if (update_monitor_brightness() == B_OK) {
+			*brightness = (float)sMonitorBrightness / sMonitorMaxBrightness;
+			return B_OK;
+		}
+	}
+
+	intel_lpt_ensure_pch_override();
+
 	uint32_t duty;
 	uint32_t period;
 
@@ -737,6 +1189,9 @@ intel_get_brightness(float* brightness)
 			duty >>= 1;
 		}
 	}
+	if (period == 0)
+		return B_UNSUPPORTED;
+
 	*brightness = (float)duty / period;
 
 	return B_OK;
@@ -791,8 +1246,10 @@ intel_move_display(uint16 horizontalStart, uint16 verticalStart)
 	Autolock locker(sharedInfo.accelerant_lock);
 
 	display_mode &mode = sharedInfo.current_mode;
+	const uint32 width = is_combine_mode(mode) ? 2 * mode.timing.h_display
+		: mode.timing.h_display;
 
-	if (horizontalStart + mode.timing.h_display > mode.virtual_width
+	if (horizontalStart + width > mode.virtual_width
 		|| verticalStart + mode.timing.v_display > mode.virtual_height)
 		return B_BAD_VALUE;
 

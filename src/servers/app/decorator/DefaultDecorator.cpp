@@ -24,8 +24,10 @@
 #include <algorithm>
 #include <cmath>
 #include <new>
+#include <typeinfo>
 #include <stdio.h>
 
+#include <AffineTransform.h>
 #include <Autolock.h>
 #include <Debug.h>
 #include <GradientLinear.h>
@@ -36,12 +38,16 @@
 #include <WindowPrivate.h>
 
 #include "BitmapDrawingEngine.h"
+#include "Desktop.h"
 #include "DesktopSettings.h"
 #include "DrawingEngine.h"
 #include "DrawState.h"
 #include "FontManager.h"
 #include "PatternHandler.h"
+#include "RoundedDecorator.h"
+#include "SATDecorator.h"
 #include "ServerBitmap.h"
+#include "WindowShape.h"
 
 
 //#define DEBUG_DECORATOR
@@ -67,6 +73,10 @@ blend_color_value(uint8 a, uint8 b, float position)
 
 
 //	#pragma mark -
+
+
+static const int32 kFrameCornerRadius = 6;
+static const int32 kTabCornerRadius = 5;
 
 
 // TODO: get rid of DesktopSettings here, and introduce private accessor
@@ -188,7 +198,117 @@ DefaultDecorator::UpdateColors(DesktopSettings& settings)
 }
 
 
+bool
+DefaultDecorator::HasRoundedCorners() const
+{
+	// Without a compositor to cut them off, corners stay as they always were.
+	if (!RoundedDecorator::IsActive(
+			const_cast<DefaultDecorator*>(this)->GetDesktop())) {
+		return false;
+	}
+
+	return typeid(*this) == typeid(DefaultDecorator)
+		|| typeid(*this) == typeid(SATDecorator);
+}
+
+
+void
+DefaultDecorator::GetRoundedShape(std::vector<ShapeRect>& shape) const
+{
+	GetShape(shape);
+	RoundedDecorator::RoundShape(shape, fTopTab->look, fTopTab->flags,
+		const_cast<DefaultDecorator*>(this)->GetDesktop(), kFrameCornerRadius,
+		kTabCornerRadius);
+}
+
+
 // #pragma mark - Protected methods
+
+
+void
+DefaultDecorator::_StrokeCorner(BPoint leftTop, int32 radius,
+	WindowShape::corner_kind kind, rgb_color color)
+{
+	if (HasRoundedCorners()) {
+		RoundedDecorator::StrokeCorner(fDrawingEngine, leftTop, radius, kind,
+			color);
+	}
+}
+
+
+void
+DefaultDecorator::_DrawFrameCorners(BRect rect)
+{
+	if (!HasRoundedCorners())
+		return;
+
+	std::vector<ShapeRect> shape;
+	GetRoundedShape(shape);
+	const ShapeRect& frame = shape[0];
+	const BRect& border = frame.rect;
+
+	ComponentColors top;
+	_GetComponentColors(COMPONENT_TOP_BORDER, top, fTopTab);
+	ComponentColors bottom;
+	_GetComponentColors(COMPONENT_BOTTOM_BORDER, bottom, fTopTab);
+
+	const int32 leftTop = (int32)frame.leftTop;
+	const int32 rightTop = (int32)frame.rightTop;
+	const int32 leftBottom = (int32)frame.leftBottom;
+	const int32 rightBottom = (int32)frame.rightBottom;
+
+	_StrokeCorner(border.LeftTop(), leftTop, WindowShape::LEFT_TOP, top[0]);
+	_StrokeCorner(BPoint(border.right - rightTop + 1, border.top), rightTop,
+		WindowShape::RIGHT_TOP, bottom[5]);
+	_StrokeCorner(BPoint(border.left, border.bottom - leftBottom + 1),
+		leftBottom, WindowShape::LEFT_BOTTOM, bottom[5]);
+	_StrokeCorner(BPoint(border.right - rightBottom + 1,
+			border.bottom - rightBottom + 1), rightBottom,
+		WindowShape::RIGHT_BOTTOM, bottom[5]);
+}
+
+
+/*!	The bottom row of each tab lies on the outer line of the frame. When
+	the border is scaled up for a large font, that line is several pixels
+	thick: carry the tabs on over the rest of it, so that the frame does not
+	show through below them. The tabs at the back stop a row short, above
+	the frame's line, and get the grey line below the frame instead.
+*/
+void
+DefaultDecorator::_DrawTabFoot(int32 rows, const rgb_color& grey)
+{
+	if (rows <= 1 || fTopTab == NULL || fTopTab->look == kLeftTitledWindowLook)
+		return;
+
+	// stacked windows have a tab for each window
+	for (int32 i = 0; i < fTabList.CountItems(); i++) {
+		Decorator::Tab* tab = fTabList.ItemAt(i);
+		const BRect& tabRect = tab->tabRect;
+		if (!tabRect.IsValid())
+			continue;
+
+		ComponentColors colors;
+		_GetComponentColors(COMPONENT_TAB, colors, tab);
+
+		const BRect foot(tabRect.left, tabRect.bottom + 1, tabRect.right,
+			tabRect.bottom + rows - 1);
+		if (tab != fTopTab) {
+			fDrawingEngine->FillRect(foot, grey);
+			continue;
+		}
+
+		fDrawingEngine->FillRect(BRect(foot.left + 2, foot.top,
+			foot.right - 2, foot.bottom), colors[COLOR_TAB]);
+		fDrawingEngine->StrokeLine(foot.LeftTop(), foot.LeftBottom(),
+			colors[COLOR_TAB_FRAME_LIGHT]);
+		fDrawingEngine->StrokeLine(BPoint(foot.left + 1, foot.top),
+			BPoint(foot.left + 1, foot.bottom), colors[COLOR_TAB_BEVEL]);
+		fDrawingEngine->StrokeLine(BPoint(foot.right - 1, foot.top),
+			BPoint(foot.right - 1, foot.bottom), colors[COLOR_TAB_SHADOW]);
+		fDrawingEngine->StrokeLine(foot.RightTop(), foot.RightBottom(),
+			colors[COLOR_TAB_FRAME_DARK]);
+	}
+}
 
 
 void
@@ -229,13 +349,17 @@ DefaultDecorator::_DrawFrame(BRect rect)
 						colors[colorsIndex]);
 				}
 				if (fTitleBarRect.IsValid()) {
-					// grey along the bottom of the tab
+					// the tab covers the outer line of the frame
+					const int outer = (int)ceilf(fBorderWidth / 5.0f);
+					_DrawTabFoot(outer, colors[2]);
+
+					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
-					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
-					for (int i = 1; i <= overdraw; i++) {
+					const int overdraw = outer;
+					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
-							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.right, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
 				}
@@ -298,13 +422,17 @@ DefaultDecorator::_DrawFrame(BRect rect)
 						colors[colorsIndex * 2]);
 				}
 				if (fTitleBarRect.IsValid() && fTopTab->look != kLeftTitledWindowLook) {
-					// grey along the bottom of the tab
+					// the tab covers the outer line of the frame
+					const int outer = (int)ceilf(fBorderWidth / 3.0f);
+					_DrawTabFoot(outer, colors[2]);
+
+					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
-					for (int i = 1; i <= overdraw; i++) {
+					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
-							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.right, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
 				}
@@ -375,6 +503,8 @@ DefaultDecorator::_DrawFrame(BRect rect)
 			// don't draw a border frame
 			break;
 	}
+
+	_DrawFrameCorners(rect);
 
 	// Draw the resize knob if we're supposed to
 	if (!(fTopTab->flags & B_NOT_RESIZABLE)) {
@@ -551,6 +681,19 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 		gradient.SetEnd(tabRect.RightTop());
 		fDrawingEngine->FillRect(BRect(tabRect.left + 2, tabRect.top + 2,
 			tabRect.right, tabRect.bottom - 2), gradient);
+	}
+
+	// The compositor cuts off the corners, the border follows them.
+	_StrokeCorner(tabRect.LeftTop(), kTabCornerRadius, WindowShape::LEFT_TOP,
+		colors[COLOR_TAB_FRAME_LIGHT]);
+	if (tab->look != kLeftTitledWindowLook) {
+		_StrokeCorner(BPoint(tabRect.right - kTabCornerRadius + 1, tabRect.top),
+			kTabCornerRadius, WindowShape::RIGHT_TOP,
+			colors[COLOR_TAB_FRAME_DARK]);
+	} else {
+		_StrokeCorner(BPoint(tabRect.left, tabRect.bottom - kTabCornerRadius + 1),
+			kTabCornerRadius, WindowShape::LEFT_BOTTOM,
+			colors[COLOR_TAB_FRAME_DARK]);
 	}
 
 	_DrawTitle(tab, tabRect);

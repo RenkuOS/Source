@@ -27,6 +27,7 @@ DoCatalogs Printers :
 	x-vnd.Be-PRNT
 	:
 	AddPrinterDialog.cpp
+	Globals.cpp
 	JobListView.cpp
 	PrinterListView.cpp
 	PrintersWindow.cpp

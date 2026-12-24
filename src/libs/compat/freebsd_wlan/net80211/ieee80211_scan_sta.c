@@ -491,13 +491,12 @@ add_channels(struct ieee80211vap *vap,
 			break;
 
 		c = ieee80211_find_channel(ic, freq[i], modeflags);
+		if (c == NULL && mode == IEEE80211_MODE_AUTO)
+			c = ieee80211_find_channel(ic, freq[i],
+			    IEEE80211_CHAN_G);
 		if (c == NULL || isexcluded(vap, c))
 			continue;
-		if (mode == IEEE80211_MODE_AUTO) {
-			KASSERT(IEEE80211_IS_CHAN_B(c),
-			    ("%s: wrong channel for 'auto' mode %u / %u\n",
-			    __func__, c->ic_freq, c->ic_flags));
-
+		if (mode == IEEE80211_MODE_AUTO && IEEE80211_IS_CHAN_B(c)) {
 			/*
 			 * XXX special-case 11b/g channels so we select
 			 *     the g channel if both are present.
@@ -804,7 +803,71 @@ demote11b(struct ieee80211vap *vap, struct ieee80211_channel *chan)
 }
 
 static int
-maxrate(const struct ieee80211_scan_entry *se)
+vht_maxrate(const struct ieee80211vap *vap,
+    const struct ieee80211_scan_entry *se)
+{
+	/* 1SS LGI max rate in 500 kbps units for MCS 7 / 8 / 9. */
+	static const int base20[3] = { 130, 156, 156 };
+	static const int base40[3] = { 270, 324, 360 };
+	static const int base80[3] = { 585, 702, 780 };
+	const uint8_t *vhtcap = se->se_ies.vhtcap_ie;
+	const uint8_t *vhtop = se->se_ies.vhtopmode_ie;
+	uint32_t capinfo;
+	uint16_t rxmap;
+	int best, nss, code, width, rate;
+
+	if ((vap->iv_vht_flags & IEEE80211_FVHT_VHT) == 0 ||
+	    vhtcap == NULL || vhtcap[1] < sizeof(struct ieee80211_vht_cap) ||
+	    !IEEE80211_IS_CHAN_5GHZ(se->se_chan))
+		return 0;
+
+	capinfo = le32dec(vhtcap + 2);
+	rxmap = le16dec(vhtcap + 6);
+	width = 20;
+	if (se->se_ies.htcap_ie != NULL &&
+	    (vap->iv_vht_flags & IEEE80211_FVHT_USEVHT40) != 0) {
+		const struct ieee80211_ie_htcap *htcap =
+		    (const struct ieee80211_ie_htcap *)se->se_ies.htcap_ie;
+		if ((le16dec(&htcap->hc_cap) & IEEE80211_HTCAP_CHWIDTH40) != 0)
+			width = 40;
+	}
+	if (vhtop != NULL && vhtop[1] >= 1) {
+		uint8_t cw = vhtop[2];
+		if ((cw == IEEE80211_VHT_CHANWIDTH_160MHZ ||
+		    cw == IEEE80211_VHT_CHANWIDTH_80P80MHZ) &&
+		    (vap->iv_vht_flags & IEEE80211_FVHT_USEVHT160) != 0)
+			width = 160;
+		else if (cw >= IEEE80211_VHT_CHANWIDTH_80MHZ &&
+		    (vap->iv_vht_flags & IEEE80211_FVHT_USEVHT80) != 0)
+			width = 80;
+	}
+
+	best = 0;
+	for (nss = 1; nss <= 8; nss++) {
+		code = (rxmap >> ((nss - 1) * 2)) & 0x3;
+		if (code == IEEE80211_VHT_MCS_NOT_SUPPORTED)
+			continue;
+		if (width == 160) {
+			rate = nss * base80[code] * 2;
+			if ((capinfo & IEEE80211_VHTCAP_SHORT_GI_160) != 0)
+				rate = (rate * 10) / 9;
+		} else if (width == 80) {
+			rate = nss * base80[code];
+			if ((capinfo & IEEE80211_VHTCAP_SHORT_GI_80) != 0)
+				rate = (rate * 10) / 9;
+		} else if (width == 40) {
+			rate = nss * base40[code];
+		} else {
+			rate = nss * base20[code];
+		}
+		if (rate > best)
+			best = rate;
+	}
+	return best;
+}
+
+static int
+maxrate(const struct ieee80211vap *vap, const struct ieee80211_scan_entry *se)
 {
 	const struct ieee80211_ie_htcap *htcap =
 	    (const struct ieee80211_ie_htcap *) se->se_ies.htcap_ie;
@@ -842,6 +905,9 @@ maxrate(const struct ieee80211_scan_entry *se)
 				rmax = ieee80211_htrates[i].ht20_rate_800ns;
 		}
 	}
+	r = vht_maxrate(vap, se);
+	if (r > rmax)
+		rmax = r;
 	for (i = 0; i < se->se_rates[1]; i++) {
 		r = se->se_rates[2+i] & IEEE80211_RATE_VAL;
 		if (r > rmax)
@@ -866,7 +932,8 @@ maxrate(const struct ieee80211_scan_entry *se)
  * best?  Right now it just compares frequency band and RSSI.
  */
 static int
-sta_compare(const struct sta_entry *a, const struct sta_entry *b)
+sta_compare(const struct ieee80211vap *vap, const struct sta_entry *a,
+    const struct sta_entry *b)
 {
 #define	PREFER(_a,_b,_what) do {			\
 	if (((_a) ^ (_b)) & (_what))			\
@@ -897,8 +964,8 @@ sta_compare(const struct sta_entry *a, const struct sta_entry *b)
 	rssib = MIN(b->base.se_rssi, STA_RSSI_MAX);
 	if (abs(rssib - rssia) < 5) {
 		/* best/max rate preferred if signal level close enough XXX */
-		maxa = maxrate(&a->base);
-		maxb = maxrate(&b->base);
+		maxa = maxrate(vap, &a->base);
+		maxb = maxrate(vap, &b->base);
 		if (maxa != maxb)
 			return maxa - maxb;
 		/* XXX use freq for channel preference */
@@ -1240,7 +1307,7 @@ select_bss(struct ieee80211_scan_state *ss, struct ieee80211vap *vap, int debug)
 		if (match_bss(vap, ss, se, debug) == 0) {
 			if (selbs == NULL)
 				selbs = se;
-			else if (sta_compare(se, selbs) > 0)
+			else if (sta_compare(vap, se, selbs) > 0)
 				selbs = se;
 		}
 	}

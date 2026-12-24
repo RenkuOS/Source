@@ -16,11 +16,14 @@
 
 #include <string.h>
 
+#include <KernelExport.h>
+
 #include <cpufreq.h>
 #include <cpuidle.h>
 
 #include <boot/kernel_args.h>
 #include <kscheduler.h>
+#include <team.h>
 #include <thread_types.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
@@ -35,6 +38,7 @@ static cpu_topology_node sCPUTopology;
 
 static cpufreq_module_info* sCPUPerformanceModule;
 static cpuidle_module_info* sCPUIdleModule;
+static int32 sDeepIdleBlocks;
 
 static spinlock sSetCpuLock;
 
@@ -344,10 +348,62 @@ cpu_idle(void)
 		panic("cpu_idle() called with interrupts disabled.");
 #endif
 
-	if (sCPUIdleModule != NULL)
+	if (sCPUIdleModule != NULL && !cpu_deep_idle_blocked())
 		sCPUIdleModule->cpuidle_idle();
 	else
 		arch_cpu_idle();
+}
+
+
+static void
+wake_up_cpu(void* /*cookie*/, int /*cpu*/)
+{
+	// Nothing to do: receiving the call is what takes the CPU out of its
+	// idle state, or out of the preparation for it.
+}
+
+
+/*!	Keeps all CPUs out of the C-states that the cpuidle module offers, and
+	only allows the shallow arch_cpu_idle() (HLT), until
+	cpu_unblock_deep_idle() is called. Calls nest.
+
+	Needed on Intel Bay Trail and Cherry Trail: the P-Unit talks to the PMIC
+	over a shared I2C bus to enter C6 or C7. While a driver holds the P-Unit
+	semaphore of that bus, a CPU entering such a state hangs the SoC.
+
+	The check in cpu_idle() runs with interrupts enabled, so it only saves
+	work. A CPU can pass it, take the interrupt of call_all_cpus_sync() and
+	still enter a deep state; the cpuidle module therefore has to call
+	cpu_deep_idle_blocked() again where nothing can interrupt it any more,
+	right before it enters the state.
+
+	Returns when every CPU has left any state it was in.
+*/
+void
+cpu_block_deep_idle(void)
+{
+	atomic_add(&sDeepIdleBlocks, 1);
+	call_all_cpus_sync(&wake_up_cpu, NULL);
+}
+
+
+void
+cpu_unblock_deep_idle(void)
+{
+	atomic_add(&sDeepIdleBlocks, -1);
+}
+
+
+/*!	For the cpuidle modules: whether they must stay out of deep C-states.
+	The count is incremented before cpu_block_deep_idle() interrupts the
+	CPUs, so a module that calls this with interrupts disabled, or after it
+	has made sure that an interrupt takes it out of its preparation, sees
+	every block that cpu_block_deep_idle() waits for.
+*/
+bool
+cpu_deep_idle_blocked(void)
+{
+	return atomic_get(&sDeepIdleBlocks) != 0;
 }
 
 
@@ -384,10 +440,18 @@ _user_cpu_enabled(int32 cpu)
 status_t
 _user_set_cpu_enabled(int32 cpu, bool enabled)
 {
+	if (geteuid() != 0 || team_current_is_jailed())
+		return B_PERMISSION_DENIED;
+
+	return cpu_set_enabled(cpu, enabled);
+}
+
+
+status_t
+cpu_set_enabled(int32 cpu, bool enabled)
+{
 	int32 i, count;
 
-	if (geteuid() != 0)
-		return B_PERMISSION_DENIED;
 	if (cpu < 0 || cpu >= smp_get_num_cpus())
 		return B_BAD_VALUE;
 

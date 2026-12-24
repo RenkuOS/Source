@@ -7,9 +7,14 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src servers app ] ;
 UnitTestLib app_server_unit_tests.so :
 	AppServerUnitTestAddOn.cpp
 
+	GlassBlur.cpp
 	IntPoint.cpp
 	IntRect.cpp
+	GlassBlurTest.cpp
+	ScreenRotationTest.cpp
 	SimpleTransformTest.cpp
+	WindowLamp.cpp
+	WindowLampTest.cpp
 
 	: be [ TargetLibstdc++ ]
 	;

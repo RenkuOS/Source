@@ -24,6 +24,9 @@
 
 #define SYNC_SUPPORT_RELOAD			5
 
+#define USB_DISK_SENSE_SIZE			18
+#define USB_DISK_MAX_RAW_TRANSFER	(256 * 1024)
+
 struct IOScheduler;
 typedef struct device_lun_s device_lun;
 
@@ -51,15 +54,25 @@ typedef struct disk_device_s {
 	bool		tur_supported;
 	bool		is_atapi;
 	bool		is_ufi;
+	bool		pass_through;	// running a B_RAW_DEVICE_COMMAND
+	bigtime_t	command_timeout;	// for each transfer stage
 
 	// used to store callback information
 	sem_id		notify;
 	status_t	status;
 	size_t		actual_length;
 
+	// the command block wrapper, while a data stage is queued behind it
+	status_t	command_status;
+	size_t		command_length;
+	bool		command_done;
+
 	// used to store interrupt result
 	unsigned char interruptBuffer[2];
 	sem_id interruptLock;
+	// how the last status interrupt transfer ended (callback_interrupt())
+	status_t	interruptStatus;
+	size_t		interruptLength;
 
 	// logical units of this device
 	uint8		lun_count;
@@ -85,10 +98,17 @@ struct device_lun_s {
 	uint8		device_type;
 	bool		removable;
 	bool		write_protected;
+	status_t	last_media_status;	// last B_GET_MEDIA_STATUS result
 
 	char		vendor_name[8];
 	char		product_name[16];
 	char		product_revision[4];
+
+	// outcome of the most recent command other than REQUEST SENSE, kept for
+	// B_RAW_DEVICE_COMMAND; protected by the device's io_lock
+	uint8		last_csw_status;
+	bool		last_sense_valid;
+	uint8		last_sense[USB_DISK_SENSE_SIZE];
 };
 
 

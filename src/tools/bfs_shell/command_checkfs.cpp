@@ -80,7 +80,9 @@ command_checkfs(int argc, const char* const* argv)
 				fssh_dprintf("\n");
 			}
 
-			if ((result.mode & (S_INDEX_DIR | 0777)) == S_INDEX_DIR)
+			if ((result.errors & BFS_COULD_NOT_OPEN) != 0) {
+				// its type is unknown, so it is not counted
+			} else if ((result.mode & (S_INDEX_DIR | 0777)) == S_INDEX_DIR)
 				indices++;
 			else if (result.mode & S_ATTR_DIR)
 				attributeDirectories++;
@@ -130,6 +132,20 @@ command_checkfs(int argc, const char* const* argv)
 		result.stats.double_indirect_block_runs,
 		result.stats.double_indirect_array_blocks,
 		result.stats.blocks_in_double_indirect * result.stats.block_size);
+
+	if (result.status != B_OK && result.status != B_ENTRY_NOT_FOUND) {
+		if (result.pass == BFS_CHECK_PASS_BITMAP) {
+			fssh_dprintf("\nThe check could not be completed: %s\n"
+				"The number of blocks that could be freed is not known%s.\n",
+				fssh_strerror(result.status),
+				checkOnly ? "" : ", and the block bitmap was not "
+					"repaired completely");
+		} else {
+			fssh_dprintf("\nThe broken indices could not be rebuilt "
+				"completely: %s\nThey may lack some entries.\n",
+				fssh_strerror(result.status));
+		}
+	}
 
 	if (result.status == B_ENTRY_NOT_FOUND)
 		result.status = B_OK;

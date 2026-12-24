@@ -14,6 +14,8 @@
 #include <new>
 
 #include <cstdio>
+#include <locale.h>
+#include <time.h>
 
 using namespace BPrivate::Network;
 
@@ -47,6 +49,38 @@ static const std::list<std::pair<BHttpTimeFormat, const char*>> kDateFormats = {
 	// asctime
 	{BHttpTimeFormat::AscTime, "%a %b %e %H:%M:%S %Y"},
 };
+
+
+namespace {
+
+// HTTP dates use English day and month names (RFC 9110 section 5.6.7), but
+// strptime() and strftime() use the locale's. Switch the calling thread to
+// the POSIX locale while one runs; other threads are not affected.
+class PosixLocale {
+public:
+	PosixLocale()
+		:
+		fLocale(newlocale(LC_ALL_MASK, "POSIX", (locale_t)0)),
+		fPrevious((locale_t)0)
+	{
+		if (fLocale != (locale_t)0)
+			fPrevious = uselocale(fLocale);
+	}
+
+	~PosixLocale()
+	{
+		if (fLocale != (locale_t)0) {
+			uselocale(fPrevious);
+			freelocale(fLocale);
+		}
+	}
+
+private:
+	locale_t	fLocale;
+	locale_t	fPrevious;
+};
+
+} // namespace
 
 
 // #pragma mark BHttpTime::InvalidInput
@@ -165,6 +199,7 @@ BHttpTime::ToString(BHttpTimeFormat outputFormat) const
 	expirationTm.tm_yday = 0;
 	expirationTm.tm_isdst = 0;
 
+	PosixLocale posixLocale;
 	for (auto& [format, formatString]: kDateFormats) {
 		if (format != outputFormat)
 			continue;
@@ -190,6 +225,7 @@ BHttpTime::_Parse(const BString& dateString)
 	if (dateString.Length() < 4)
 		throw InvalidInput(__PRETTY_FUNCTION__, dateString);
 
+	PosixLocale posixLocale;
 	struct tm expireTime = {};
 
 	bool found = false;

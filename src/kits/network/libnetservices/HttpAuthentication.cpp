@@ -11,6 +11,7 @@
 
 #include <stdlib.h>
 #include <stdio.h>
+#include <unistd.h>
 
 #include <AutoLocker.h>
 
@@ -35,8 +36,25 @@ extern "C" {
 #define MD5_DIGEST_LENGTH 16
 #endif
 
+// A client nonce: 16 random bytes in hex (RFC 7616 section 3.4: it must not
+// be predictable). Empty if no random bytes could be had.
+static BString
+make_cnonce()
+{
+	uint8 bytes[16];
+	if (getentropy(bytes, sizeof(bytes)) != 0)
+		return BString();
+
+	BString cnonce;
+	for (size_t i = 0; i < sizeof(bytes); i++)
+		cnonce << "0123456789abcdef"[bytes[i] >> 4]
+			<< "0123456789abcdef"[bytes[i] & 0xf];
+	return cnonce;
+}
+
+
 static const char* kBase64Symbols
-	= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 
 BHttpAuthentication::BHttpAuthentication()
@@ -140,6 +158,9 @@ BHttpAuthentication::Initialize(const BString& wwwAuthenticate)
 
 	fAuthenticationMethod = B_HTTP_AUTHENTICATION_NONE;
 	fDigestQop = B_HTTP_QOP_NONE;
+	// A new challenge has a new nonce: start a new client nonce and count.
+	fDigestCnonce.Truncate(0);
+	fDigestNc = 0;
 
 	if (wwwAuthenticate.Length() == 0)
 		return B_BAD_VALUE;
@@ -293,14 +314,25 @@ BHttpAuthentication::Authorization(const BUrl& url, const BString& method) const
 			if (fDigestOpaque.Length() > 0)
 				authorizationString << ", opaque=\"" << fDigestOpaque << "\"";
 
+			// The request target: the path and the query (RFC 7616 section
+			// 3.4), sent with or without qop.
+			BString uri = url.Path();
+			if (uri.IsEmpty())
+				uri = "/";
+			if (url.HasRequest())
+				uri << '?' << url.Request();
+			authorizationString << ", uri=\"" << uri << "\"";
+
 			if (fDigestQop != B_HTTP_QOP_NONE) {
 				if (fDigestCnonce.Length() == 0) {
-					fDigestCnonce = _H(fDigestOpaque);
-					//fDigestCnonce = "03c6790a055cbbac";
+					fDigestCnonce = make_cnonce();
 					fDigestNc = 0;
+					if (fDigestCnonce.Length() == 0) {
+						// Better no credentials than a predictable cnonce.
+						return BString();
+					}
 				}
 
-				authorizationString << ", uri=\"" << url.Path() << "\"";
 				authorizationString << ", qop=auth, cnonce=\"" << fDigestCnonce
 					<< "\"";
 
@@ -311,7 +343,7 @@ BHttpAuthentication::Authorization(const BUrl& url, const BString& method) const
 			}
 
 			authorizationString << ", response=\""
-				<< _DigestResponse(url.Path(), method) << "\"";
+				<< _DigestResponse(uri, method) << "\"";
 			break;
 	}
 
@@ -331,7 +363,7 @@ BHttpAuthentication::Base64Encode(const BString& string)
 	while (tmpString.Length()) {
 		char in[3] = { 0, 0, 0 };
 		char out[4] = { 0, 0, 0, 0 };
-		int8 remaining = tmpString.Length();
+		int32 remaining = tmpString.Length();
 
 		tmpString.MoveInto(in, 0, 3);
 
@@ -382,8 +414,13 @@ BHttpAuthentication::Base64Decode(const BString& string)
 		for (int i = 0; i < 4; i++) {
 			if (in[i] == '=')
 				in[i] = 0;
-			else
-				in[i] = base64Reverse.FindFirst(in[i], 0);
+			else {
+				int32 index = base64Reverse.FindFirst(in[i], 0);
+				if (index < 0)
+					return BString();
+						// not a base64 character
+				in[i] = index;
+			}
 		}
 
 		out[0] = (in[0] << 2) | ((in[1] & 0x30) >> 4);
@@ -431,12 +468,16 @@ BHttpAuthentication::_DigestResponse(const BString& uri, const BString& method) 
 	PRINT(("HttpAuth: > H(A1)     = %s\n", _H(A1).String()));
 	PRINT(("HttpAuth: > H(A2)     = %s\n", _H(A2).String()));
 
-	char strNc[9];
-	snprintf(strNc, 9, "%08x", fDigestNc);
-
 	BString secretResp;
-	secretResp << fDigestNonce << ':' << strNc << ':' << fDigestCnonce
-		<< ":auth:" << _H(A2);
+	if (fDigestQop != B_HTTP_QOP_NONE) {
+		char strNc[9];
+		snprintf(strNc, 9, "%08x", fDigestNc);
+		secretResp << fDigestNonce << ':' << strNc << ':' << fDigestCnonce
+			<< ":auth:" << _H(A2);
+	} else {
+		// Without qop, the RFC 2069 form (RFC 2617 section 3.2.2.1).
+		secretResp << fDigestNonce << ':' << _H(A2);
+	}
 
 	PRINT(("HttpAuth: > R2        = %s\n", secretResp.String()));
 

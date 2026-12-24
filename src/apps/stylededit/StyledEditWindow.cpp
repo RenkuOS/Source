@@ -111,6 +111,11 @@ StyledEditWindow::Quit()
 {
 	_SwitchNodeMonitor(false);
 
+	// The Find and Replace windows work on this document only. They may
+	// have quit already, so do not touch them directly.
+	fFindWindowMessenger.SendMessage(B_QUIT_REQUESTED);
+	fReplaceWindowMessenger.SendMessage(B_QUIT_REQUESTED);
+
 	_SaveAttrs();
 	if (StyledEditApp* app = dynamic_cast<StyledEditApp*>(be_app))
 		app->CloseDocument();
@@ -242,6 +247,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 
 				fFindWindow = new FindWindow(findWindowFrame, this,
 					&fStringToFind, fCaseSensitive, fWrapAround, fBackSearch);
+				fFindWindowMessenger = BMessenger(fFindWindow);
 				fFindWindow->Show();
 
 			} else if (fFindWindow->IsHidden())
@@ -291,6 +297,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 				fReplaceWindow = new ReplaceWindow(replaceWindowFrame, this,
 					&fStringToFind, &fReplaceString, fCaseSensitive,
 					fWrapAround, fBackSearch);
+				fReplaceWindowMessenger = BMessenger(fReplaceWindow);
 				fReplaceWindow->Show();
 
 			} else if (fReplaceWindow->IsHidden())
@@ -327,8 +334,7 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			message->FindString("FindText", &fStringToFind);
 			message->FindString("ReplaceText", &fReplaceString);
 
-			bool allWindows;
-			message->FindBool("allwindows", &allWindows);
+			bool allWindows = message->GetBool("allwindows", false);
 
 			fFindAgainItem->SetEnabled(true);
 			fReplaceSameItem->SetEnabled(true);
@@ -511,13 +517,11 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			if (message->FindData("color", B_RGB_COLOR_TYPE,
 					(const void**)&color, &colorLength) == B_OK
 				&& colorLength == sizeof(rgb_color)) {
-				/*
-				 * TODO: Ideally, when selecting the default color,
-				 * you wouldn't naively apply it; it shouldn't lose its nature.
-				 * When reloaded with a different default color, it should
-				 * reflect that different choice.
-				 */
-				_SetFontColor(color);
+				// The default color is the theme's, and BTextView keeps text
+				// in it following the theme when it is given alpha 1.
+				rgb_color uiColor = ui_color(B_DOCUMENT_TEXT_COLOR);
+				uiColor.alpha = 1;
+				_SetFontColor(message->GetBool("default") ? &uiColor : color);
 			}
 			break;
 		}
@@ -694,6 +698,9 @@ StyledEditWindow::MessageReceived(BMessage* message)
 void
 StyledEditWindow::MenusBeginning()
 {
+	// the default color is the theme's, which can change
+	fDefaultFontColorItem->SetColor(ui_color(B_DOCUMENT_TEXT_COLOR));
+
 	// update the font menu
 	// unselect the old values
 	if (fCurrentFontItem != NULL) {
@@ -724,10 +731,11 @@ StyledEditWindow::MenusBeginning()
 	rgb_color color = ui_color(B_DOCUMENT_TEXT_COLOR);
 	bool sameColor;
 	fTextView->GetFontAndColor(&font, &sameProperties, &color, &sameColor);
+	const bool themeColor = color.alpha == 1;
 	color.alpha = 255;
 
 	if (sameColor) {
-		if (fDefaultFontColorItem->Color() == color)
+		if (themeColor)
 			fDefaultFontColorItem->SetMarked(true);
 		else {
 			for (int i = 0; i < fFontColorMenu->CountItems(); i++) {
@@ -828,14 +836,46 @@ StyledEditWindow::Save(BMessage* message)
 	BDirectory dir(&dirRef);
 	BEntry entry(&dir, name);
 
+	// The entry the user chose in the save panel may be a symbolic link (the
+	// panel asked whether to replace it). Replace the link itself: write a
+	// new file next to it and move that over the link. Opening the link
+	// would follow it and overwrite the file it points to.
+	// A plain "Save" has no such confirmation. If the document's own name
+	// has become a link in the meantime, the link is followed, as it was
+	// before links were replaced at all.
+	const bool replaceLink = message != fSaveMessage
+		&& entry.InitCheck() == B_OK && entry.IsSymLink();
+	bool tempCreated = false;
+
 	status_t status = B_ERROR;
 	if (dir.InitCheck() == B_OK && entry.InitCheck() == B_OK) {
 		struct stat st;
-		BFile file(&entry, B_READ_WRITE | B_CREATE_FILE);
+		BFile file;
+		if (replaceLink) {
+			// The new file must be one that is created here: an entry that
+			// already has the name is not ours to erase or to remove, and if
+			// it is a link, opening it would follow it as well.
+			for (int32 i = 0; i < 100; i++) {
+				BString tempName;
+				tempName.SetToFormat(".StyledEdit-save-%" B_PRId32 "-%"
+					B_PRId32, find_thread(NULL), i);
+				status = entry.SetTo(&dir, tempName.String());
+				if (status != B_OK)
+					break;
+				status = file.SetTo(&entry, B_READ_WRITE | B_CREATE_FILE
+					| B_FAIL_IF_EXISTS);
+				if (status != B_FILE_EXISTS)
+					break;
+			}
+			tempCreated = status == B_OK;
+		} else
+			file.SetTo(&entry, B_READ_WRITE | B_CREATE_FILE);
+
 		if (file.InitCheck() == B_OK
 			&& (status = file.GetStat(&st)) == B_OK) {
 			// check the file permissions
-			if (!((getuid() == st.st_uid && (S_IWUSR & st.st_mode))
+			if (!replaceLink
+				&& !((getuid() == st.st_uid && (S_IWUSR & st.st_mode))
 				|| (getgid() == st.st_gid && (S_IWGRP & st.st_mode))
 				|| (S_IWOTH & st.st_mode))) {
 				BString alertText = B_TRANSLATE("This file is marked read-only."
@@ -854,6 +894,12 @@ StyledEditWindow::Save(BMessage* message)
 			}
 
 			status = fTextView->WriteStyledEditFile(&file);
+		}
+		if (tempCreated) {
+			if (status == B_OK)
+				status = entry.Rename(name, true);
+			if (status != B_OK)
+				entry.Remove();
 		}
 	}
 
@@ -1082,23 +1128,19 @@ void
 StyledEditWindow::SearchAllWindows(BString find, BString replace,
 	bool caseSensitive)
 {
-	int32 numWindows;
-	numWindows = be_app->CountWindows();
+	BMessage message(MSG_REPLACE_ALL);
+	message.AddString("FindText", find);
+	message.AddString("ReplaceText", replace);
+	message.AddBool("casesens", caseSensitive);
 
-	BMessage* message;
-	message= new BMessage(MSG_REPLACE_ALL);
-	message->AddString("FindText", find);
-	message->AddString("ReplaceText", replace);
-	message->AddBool("casesens", caseSensitive);
-
-	while (numWindows >= 0) {
-		StyledEditWindow* window = dynamic_cast<StyledEditWindow *>(
-			be_app->WindowAt(numWindows));
+	for (int32 i = be_app->CountWindows() - 1; i >= 0; i--) {
+		StyledEditWindow* window = dynamic_cast<StyledEditWindow*>(
+			be_app->WindowAt(i));
+		if (window == NULL)
+			continue;
 
 		BMessenger messenger(window);
-		messenger.SendMessage(message);
-
-		numWindows--;
+		messenger.SendMessage(&message);
 	}
 }
 

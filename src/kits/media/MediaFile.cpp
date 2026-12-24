@@ -376,7 +376,20 @@ BMediaFile::CloseFile()
 	if (fWriter == NULL)
 		return B_NO_INIT;
 
-	return fWriter->Close();
+	// Write out what the encoders still hold, for tracks whose Flush() was
+	// not called (a second Flush() does nothing).
+	status_t status = B_OK;
+	for (int32 i = 0; i < fTrackNum; i++) {
+		BMediaTrack* track = fTrackList[i];
+		if (track == NULL || track->fEncoder == NULL)
+			continue;
+		status_t flushStatus = track->fEncoder->Flush();
+		if (status == B_OK)
+			status = flushStatus;
+	}
+
+	status_t closeStatus = fWriter->Close();
+	return closeStatus != B_OK ? closeStatus : status;
 }
 
 // This is for controlling file format parameters

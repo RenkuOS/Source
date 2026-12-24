@@ -17,6 +17,7 @@
 #include <StringForSize.h>
 
 #include "SystemInfo.h"
+#include "SystemInfoHandler.h"
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "DataSource"
@@ -91,6 +92,16 @@ DataSource::Copy() const
 DataSource*
 DataSource::CopyForCPU(int32 cpu) const
 {
+	return Copy();
+}
+
+
+DataSource*
+DataSource::CopyForInstance(int32 instance) const
+{
+	if (PerCPU())
+		return CopyForCPU(instance);
+
 	return Copy();
 }
 
@@ -227,6 +238,23 @@ bool
 DataSource::Primary() const
 {
 	return false;
+}
+
+
+int32
+DataSource::CountInstances() const
+{
+	if (PerCPU())
+		return SystemInfo().CPUCount();
+
+	return 1;
+}
+
+
+int32
+DataSource::Instance() const
+{
+	return CPU();
 }
 
 
@@ -951,12 +979,32 @@ CPUFrequencyDataSource::_SetCPU(int32 cpu)
 //	#pragma mark -
 
 
-ThermalDataSource::ThermalDataSource()
+ThermalDataSource::ThermalDataSource(int32 sensor)
+	:
+	fSensor(sensor)
 {
 	fMinimum = 0;
 	fMaximum = 100000000LL;
 
-	fColor = (rgb_color){200, 150, 0, 0};
+	const rgb_color kColors[] = {
+		{200, 150, 0},
+		{200, 0, 200},
+		{0, 200, 200},
+		{80, 80, 80},
+		{255, 0, 0},
+		{0, 255, 0},
+		{0, 0, 255},
+		{0, 150, 230},
+		{120, 200, 60},
+		{150, 80, 0}
+	};
+	fColor = kColors[sensor % B_COUNT_OF(kColors)];
+
+	fLabel = SystemInfoHandler::ThermalSensorName(sensor);
+	if (SystemInfoHandler::CountThermalSensors() > 1)
+		fShortLabel.SetToFormat(B_TRANSLATE("Temp %d"), (int)sensor + 1);
+	else
+		fShortLabel = B_TRANSLATE("Temp");
 }
 
 
@@ -968,7 +1016,14 @@ ThermalDataSource::~ThermalDataSource()
 DataSource*
 ThermalDataSource::Copy() const
 {
-	return new ThermalDataSource();
+	return new ThermalDataSource(fSensor);
+}
+
+
+DataSource*
+ThermalDataSource::CopyForInstance(int32 instance) const
+{
+	return new ThermalDataSource(instance);
 }
 
 
@@ -989,14 +1044,14 @@ ThermalDataSource::Name() const
 const char*
 ThermalDataSource::Label() const
 {
-	return fLabel;
+	return fLabel.String();
 }
 
 
 const char*
 ThermalDataSource::ShortLabel() const
 {
-	return B_TRANSLATE("Temp");
+	return fShortLabel.String();
 }
 
 
@@ -1012,9 +1067,7 @@ ThermalDataSource::Print(BString& text, int64 value) const
 int64
 ThermalDataSource::NextValue(SystemInfo& info)
 {
-	fLabel = info.ThermalZone();
-
-	float temperature = info.Temperature();
+	float temperature = info.Temperature(fSensor);
 	if (isnan(temperature))
 		return 0;
 
@@ -1027,6 +1080,22 @@ ThermalDataSource::NextValue(SystemInfo& info)
 }
 
 
+/*!	One instance per sensor; a single one when there is no sensor at all, so
+	that the source can still be shown, saying so.
+*/
+int32
+ThermalDataSource::CountInstances() const
+{
+	int32 count = SystemInfoHandler::CountThermalSensors();
+	return count > 0 ? count : 1;
+}
+
+
+int32
+ThermalDataSource::Instance() const
+{
+	return fSensor;
+}
 
 
 //	#pragma mark -

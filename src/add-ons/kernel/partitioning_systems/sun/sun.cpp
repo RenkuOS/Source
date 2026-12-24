@@ -138,6 +138,8 @@ sun_scan_partition(int fd, partition_data *partition, void *cookie)
 	partition->flags |= B_PARTITION_PARTITIONING_SYSTEM
 						| B_PARTITION_READ_ONLY;
 	partition->content_size = partition->size;
+	if (partition->size < 0)
+		return B_BAD_DATA;
 
 	off_t headCount = B_BENDIAN_TO_HOST_INT16(vtoc->heads);
 	off_t sectorsPerTrack = B_BENDIAN_TO_HOST_INT16(vtoc->sectorsPerTrack);
@@ -153,14 +155,27 @@ sun_scan_partition(int fd, partition_data *partition, void *cookie)
 		if (type == 0 || type == 5)
 			continue;
 
-		off_t start = B_BENDIAN_TO_HOST_INT32(
-			vtoc->partitions[i].startCylinder) * cylinderSize;
-		off_t size = B_BENDIAN_TO_HOST_INT32(vtoc->partitions[i].sectorCount)
-			* kSectorSize;
-		TRACE(("Part %d type %d start %" B_PRIdOFF " size %" B_PRIdOFF "\n", i,
+		// Compute the range in unsigned 64 bit arithmetic, and skip entries
+		// that would overflow or do not fit inside this partition.
+		uint64 startCylinder = B_BENDIAN_TO_HOST_INT32(
+			vtoc->partitions[i].startCylinder);
+		uint64 size = (uint64)B_BENDIAN_TO_HOST_INT32(
+			vtoc->partitions[i].sectorCount) * kSectorSize;
+		if (cylinderSize > 0
+			&& startCylinder > (uint64)partition->size / cylinderSize) {
+			TRACE(("sun: child partition %d starts beyond the end\n", i));
+			continue;
+		}
+		uint64 start = startCylinder * cylinderSize;
+		if (start > (uint64)partition->size
+			|| size > (uint64)partition->size - start) {
+			TRACE(("sun: child partition %d exceeds existing space\n", i));
+			continue;
+		}
+		TRACE(("Part %d type %d start %" B_PRIu64 " size %" B_PRIu64 "\n", i,
 			type, start, size));
 		partition_data *child = create_child_partition(partition->id, i,
-			start, size, -1);
+			partition->offset + start, size, -1);
 		if (child == NULL) {
 			TRACE(("sun: Creating child at index %d failed\n", i));
 			return B_ERROR;

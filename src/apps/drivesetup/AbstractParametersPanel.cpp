@@ -16,11 +16,15 @@
 
 #include <Button.h>
 #include <Catalog.h>
+#include <Control.h>
 #include <DiskSystemAddOn.h>
 #include <DiskSystemAddOnManager.h>
 #include <GroupLayout.h>
+#include <Menu.h>
+#include <MenuField.h>
 #include <MessageFilter.h>
 #include <String.h>
+#include <TextView.h>
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -51,6 +55,10 @@ public:
 			case B_KEY_DOWN:
 			case B_UNMAPPED_KEY_DOWN: {
 				uint32 key;
+				// While a pop-up menu is open, its menu bar has the focus:
+				// leave the key to it, so Escape only closes the menu.
+				if (dynamic_cast<BMenu*>(*target) != NULL)
+					break;
 				if (message->FindInt32("raw_char", (int32*)&key) >= B_OK) {
 					if (key == B_ESCAPE) {
 						result = B_SKIP_MESSAGE;
@@ -70,6 +78,31 @@ private:
 };
 
 
+static bool
+focus_first_control(BView* parent)
+{
+	for (int32 i = 0; BView* child = parent->ChildAt(i); i++) {
+		if (child->IsHidden(child))
+			continue;
+
+		BControl* control = dynamic_cast<BControl*>(child);
+		BMenuField* menuField = dynamic_cast<BMenuField*>(child);
+		if ((control != NULL && !control->IsEnabled())
+			|| (menuField != NULL && !menuField->IsEnabled())) {
+			continue;
+		}
+
+		if ((child->Flags() & B_NAVIGABLE) != 0) {
+			child->MakeFocus(true);
+			return true;
+		}
+		if (focus_first_control(child))
+			return true;
+	}
+	return false;
+}
+
+
 // #pragma mark -
 
 
@@ -81,6 +114,7 @@ AbstractParametersPanel::AbstractParametersPanel(BWindow* window)
 	fOkButton(new BButton(B_TRANSLATE("OK"), new BMessage(kMsgOk))),
 	fReturnStatus(B_CANCELED),
 	fEditor(NULL),
+	fInitialFocus(NULL),
 	fEscapeFilter(new EscapeFilter(this)),
 	fExitSemaphore(create_sem(0, "AbstractParametersPanel exit")),
 	fWindow(window)
@@ -214,6 +248,22 @@ AbstractParametersPanel::Go(BString& parameters, BMessage& storage)
 		Show();
 		if (!Lock())
 			return B_CANCELED;
+
+		// Give the keyboard a starting point: without a focused control,
+		// typing does nothing until the first Tab.
+		if (CurrentFocus() == NULL) {
+			if (fInitialFocus != NULL) {
+				fInitialFocus->MakeFocus(true);
+			} else {
+				for (int32 i = 0; BView* child = ChildAt(i); i++) {
+					if (focus_first_control(child))
+						break;
+				}
+			}
+			// typing replaces a preset value, as after a Tab
+			if (BTextView* textView = dynamic_cast<BTextView*>(CurrentFocus()))
+				textView->SelectAll();
+		}
 
 		// center the panel above the parent window
 		CenterIn(fWindow->Frame());

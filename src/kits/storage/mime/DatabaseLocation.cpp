@@ -53,6 +53,16 @@ DatabaseLocation::AddDirectory(const BString& directory)
 }
 
 
+BString
+DatabaseLocation::WritablePathForType(const char* type) const
+{
+	BString normalizedType = _NormalizeType(type);
+	if (normalizedType.IsEmpty())
+		return BString();
+	return _TypeToFilename(&normalizedType, 0);
+}
+
+
 /*!	Opens a BNode on the given type, failing if the type has no
 	corresponding file in the database.
 
@@ -219,7 +229,10 @@ DatabaseLocation::ReadMessageAttribute(const char* type, const char* attribute,
 	if (bytesRead != info.size)
 		return bytesRead < 0 ? (status_t)bytesRead : (status_t)B_FILE_ERROR;
 
-	return _message.Unflatten((const char*)buffer);
+	if (info.size < (off_t)sizeof(uint32))
+		return B_BAD_DATA;
+
+	return _message.Unflatten(buffer, info.size);
 }
 
 
@@ -358,11 +371,14 @@ DatabaseLocation::GetAppHint(const char* type, entry_ref& _ref)
 
 	char path[B_PATH_NAME_LENGTH];
 	BEntry entry;
-	ssize_t status = ReadAttribute(type, kAppHintAttr, path, B_PATH_NAME_LENGTH,
-		kAppHintType);
+	// leave room for the terminating NUL, the attribute might lack it
+	ssize_t status = ReadAttribute(type, kAppHintAttr, path,
+		B_PATH_NAME_LENGTH - 1, kAppHintType);
 
-	if (status >= B_OK)
+	if (status >= B_OK) {
+		path[status] = '\0';
 		status = entry.SetTo(path);
+	}
 	if (status == B_OK)
 		status = entry.GetRef(&_ref);
 
@@ -422,10 +438,14 @@ DatabaseLocation::GetAttributesInfo(const char* type, BMessage& _info)
 status_t
 DatabaseLocation::GetShortDescription(const char* type, char* description)
 {
+	// leave room for the terminating NUL, the attribute might lack it
 	ssize_t result = ReadAttribute(type, kShortDescriptionAttr, description,
-		B_MIME_TYPE_LENGTH, kShortDescriptionType);
+		B_MIME_TYPE_LENGTH - 1, kShortDescriptionType);
+	if (result < 0)
+		return result;
 
-	return result >= 0 ? B_OK : result;
+	description[result] = '\0';
+	return B_OK;
 }
 
 
@@ -447,10 +467,14 @@ DatabaseLocation::GetShortDescription(const char* type, char* description)
 status_t
 DatabaseLocation::GetLongDescription(const char* type, char* description)
 {
+	// leave room for the terminating NUL, the attribute might lack it
 	ssize_t result = ReadAttribute(type, kLongDescriptionAttr, description,
-		B_MIME_TYPE_LENGTH, kLongDescriptionType);
+		B_MIME_TYPE_LENGTH - 1, kLongDescriptionType);
+	if (result < 0)
+		return result;
 
-	return result >= 0 ? B_OK : result;
+	description[result] = '\0';
+	return B_OK;
 }
 
 
@@ -687,10 +711,14 @@ DatabaseLocation::GetPreferredApp(const char* type, char* signature,
 {
 	// Since B_OPEN is the currently the only app_verb, it is essentially
 	// ignored
+	// leave room for the terminating NUL, the attribute might lack it
 	ssize_t result = ReadAttribute(type, kPreferredAppAttr, signature,
-		B_MIME_TYPE_LENGTH, kPreferredAppType);
+		B_MIME_TYPE_LENGTH - 1, kPreferredAppType);
+	if (result < 0)
+		return result;
 
-	return result >= 0 ? B_OK : result;
+	signature[result] = '\0';
+	return B_OK;
 }
 
 
@@ -738,19 +766,39 @@ DatabaseLocation::IsInstalled(const char* type)
 
 
 BString
-DatabaseLocation::_TypeToFilename(const char* type, int32 index) const
+DatabaseLocation::_NormalizeType(const BString& type)
+{
+	BString normalizedType(type);
+	normalizedType.ToLower();
+
+	if (normalizedType.ByteAt(0) == '.'
+			|| normalizedType.FindFirst('/') != normalizedType.FindLast('/')
+			|| normalizedType.FindFirst("/.") >= 0) {
+		return BString();
+	}
+
+	return normalizedType;
+}
+
+
+BString
+DatabaseLocation::_TypeToFilename(const BString* normalizedType, int32 index) const
 {
 	BString path = fDirectories.StringAt(index);
-	return path << '/' << BString(type).ToLower();
+	return path << '/' << *normalizedType;
 }
 
 
 status_t
 DatabaseLocation::_OpenType(const char* type, BNode& _node, int32& _index) const
 {
+	BString normalizedType = _NormalizeType(type);
+	if (normalizedType.IsEmpty())
+		return B_BAD_VALUE;
+
 	int32 count = fDirectories.CountStrings();
 	for (int32 i = 0; i < count; i++) {
-		status_t result = _node.SetTo(_TypeToFilename(type, i));
+		status_t result = _node.SetTo(_TypeToFilename(&normalizedType, i));
 		attr_info attrInfo;
 		if (result == B_OK && _node.GetAttrInfo(kTypeAttr, &attrInfo) == B_OK) {
 			_index = i;
@@ -765,13 +813,17 @@ DatabaseLocation::_OpenType(const char* type, BNode& _node, int32& _index) const
 status_t
 DatabaseLocation::_CreateTypeNode(const char* type, BNode& _node) const
 {
-	const char* slash = strchr(type, '/');
-	BString superTypeName;
-	if (slash != NULL)
-		superTypeName.SetTo(type, slash - type);
-	else
-		superTypeName = type;
-	superTypeName.ToLower();
+	BString normalizedType = _NormalizeType(type);
+	if (normalizedType.IsEmpty())
+		return B_BAD_VALUE;
+
+	BStringList components;
+	normalizedType.Split("/", true, components);
+
+	BString superTypeName = components.StringAt(0);
+	BString subTypeName;
+	if (components.CountStrings() > 1)
+		subTypeName = components.StringAt(1);
 
 	// open/create the directory for the supertype
 	BDirectory parent(WritableDirectory());
@@ -790,15 +842,15 @@ DatabaseLocation::_CreateTypeNode(const char* type, BNode& _node) const
 
 	// create the subtype
 	BFile subTypeFile;
-	if (slash != NULL) {
-		result = superTypeDirectory.CreateFile(BString(slash + 1).ToLower(),
+	if (!subTypeName.IsEmpty()) {
+		result = superTypeDirectory.CreateFile(subTypeName,
 			&subTypeFile);
 		if (result != B_OK)
 			return result;
 	}
 
 	// assign the result
-	if (slash != NULL)
+	if (!subTypeName.IsEmpty())
 		_node = subTypeFile;
 	else
 		_node = superTypeDirectory;

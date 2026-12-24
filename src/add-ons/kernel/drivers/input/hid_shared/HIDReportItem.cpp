@@ -20,7 +20,8 @@ HIDReportItem::HIDReportItem(HIDReport *report, uint32 bitOffset,
 	:	fReport(report),
 		fByteOffset(bitOffset / 8),
 		fShift(bitOffset % 8),
-		fMask(~(0xffffffff << bitLength)),
+		fMask(bitLength >= 32 ? 0xffffffff : ~(0xffffffff << bitLength)),
+			// shifting a 32 bit value by 32 is undefined
 		fBitCount(bitLength),
 		fByteCount((fShift + fBitCount + 7) / 8),
 		fHasData(hasData),
@@ -28,10 +29,28 @@ HIDReportItem::HIDReportItem(HIDReport *report, uint32 bitOffset,
 		fRelative(isRelative),
 		fMinimum(minimum),
 		fMaximum(maximum),
+		fPhysicalMinimum(0),
+		fPhysicalMaximum(0),
+		fUnitExponent(0),
+		fUnit(0),
 		fUsage(usage),
 		fData(0),
 		fValid(false)
 {
+}
+
+
+/*!	Sets the physical range of the item, and its unit (HID 1.11, section
+	6.2.2.7). They are only kept, the data is not scaled to them.
+*/
+void
+HIDReportItem::SetPhysical(int32 minimum, int32 maximum, uint8 unitExponent,
+	uint32 unit)
+{
+	fPhysicalMinimum = minimum;
+	fPhysicalMaximum = maximum;
+	fUnitExponent = unitExponent;
+	fUnit = unit;
 }
 
 
@@ -56,16 +75,21 @@ HIDReportItem::UsageID()
 status_t
 HIDReportItem::Extract()
 {
-	// The specs restrict items to span at most across 4 bytes, which means
-	// that we can always just byte-align, copy four bytes and then shift and
-	// mask as needed.
+	// Items are at most 32 bits long, but with a bit shift they can span up
+	// to 5 bytes, so copy into a 64 bit value and then shift and mask as
+	// needed.
 	uint8 *report = fReport->CurrentReport();
 	if (report == NULL)
 		return B_NO_INIT;
 
-	memcpy(&fData, report + fByteOffset, fByteCount);
-	fData >>= fShift;
-	fData &= fMask;
+	// the device may have sent less than the report descriptor declares
+	if (fByteCount > sizeof(uint64)
+		|| (uint64)fByteOffset + fByteCount > fReport->CurrentReportLength())
+		return B_BAD_DATA;
+
+	uint64 value = 0;
+	memcpy(&value, report + fByteOffset, fByteCount);
+	fData = (uint32)(value >> fShift) & fMask;
 
 	if (Signed()) {
 		// sign extend if needed.
@@ -88,12 +112,17 @@ HIDReportItem::Insert()
 	if (report == NULL)
 		return B_NO_INIT;
 
-	uint32 value;
+	if (fByteCount > sizeof(uint64)
+		|| (uint64)fByteOffset + fByteCount > fReport->CurrentReportLength())
+		return B_BAD_DATA;
+
+	// see Extract() for why this needs 64 bits
+	uint64 value = 0;
 	memcpy(&value, report + fByteOffset, fByteCount);
-	value &= ~(fMask << fShift);
+	value &= ~((uint64)fMask << fShift);
 
 	if (fValid)
-		value |= (fData & fMask) << fShift;
+		value |= (uint64)(fData & fMask) << fShift;
 
 	memcpy(report + fByteOffset, &value, fByteCount);
 	return B_OK;
@@ -118,6 +147,10 @@ HIDReportItem::SetData(uint32 data)
 uint32
 HIDReportItem::ScaledData(uint8 scaleToBits, bool toBeSigned)
 {
+	// a zero or oversized bit count would make the loop below never end
+	if (fBitCount == 0 || fBitCount > 32)
+		return 0;
+
 	uint32 source;
 	if (Signed() != toBeSigned) {
 		if (toBeSigned)
@@ -155,8 +188,11 @@ HIDReportItem::ScaledRangeData(uint32 minimum, uint32 maximum)
 	else
 		zeroBasedData = fData - fMinimum;
 
-	return zeroBasedData * (maximum - minimum + 1) / (fMaximum - fMinimum + 1)
-		+ minimum;
+	// in 64 bits, so that a full 32 bit range can't wrap to 0
+	uint64 sourceRange = (uint64)(fMaximum - fMinimum) + 1;
+	uint64 targetRange = (uint64)(maximum - minimum) + 1;
+
+	return (uint32)(zeroBasedData * targetRange / sourceRange + minimum);
 }
 
 

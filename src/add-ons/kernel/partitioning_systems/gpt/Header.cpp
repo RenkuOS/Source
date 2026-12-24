@@ -33,15 +33,22 @@
 #include "utility.h"
 
 
-#define TRACE_EFI_GPT
+//#define TRACE_EFI_GPT
+#ifndef _KERNEL_MODE
+#	define dprintf printf
+#endif
 #ifdef TRACE_EFI_GPT
-#	ifndef _KERNEL_MODE
-#		define dprintf printf
-#	endif
 #	define TRACE(x) dprintf x
 #else
 #	define TRACE(x) ;
 #endif
+
+
+// Limits for the partition entry array, to reject corrupt or hostile
+// headers before allocating and reading the array.
+static const uint32 kMaxEntrySize = 4096;
+static const uint32 kMaxEntryCount = 1024;
+static const uint64 kMaxEntryArraySize = 1024 * 1024;
 
 
 namespace EFI {
@@ -52,7 +59,8 @@ Header::Header(int fd, uint64 lastBlock, uint32 blockSize)
 	fBlockSize(blockSize),
 	fStatus(B_NO_INIT),
 	fEntries(NULL),
-	fDirty(false)
+	fDirty(false),
+	fBackupOnly(false)
 {
 	// TODO: check the correctness of the protective MBR and warn if invalid
 
@@ -61,7 +69,7 @@ Header::Header(int fd, uint64 lastBlock, uint32 blockSize)
 	fStatus = _Read(fd, (uint64)EFI_HEADER_LOCATION * blockSize,
 		&fHeader, sizeof(gpt_table_header));
 	if (fStatus == B_OK) {
-		if (!_IsHeaderValid(fHeader, EFI_HEADER_LOCATION))
+		if (!_IsHeaderValid(fHeader, EFI_HEADER_LOCATION, blockSize))
 			fStatus = B_BAD_DATA;
 	}
 
@@ -75,7 +83,7 @@ Header::Header(int fd, uint64 lastBlock, uint32 blockSize)
 	status_t status = _Read(fd, lastBlock * blockSize, &fBackupHeader,
 		sizeof(gpt_table_header));
 	if (status == B_OK) {
-		if (!_IsHeaderValid(fBackupHeader, lastBlock))
+		if (!_IsHeaderValid(fBackupHeader, lastBlock, blockSize))
 			status = B_BAD_DATA;
 	}
 
@@ -84,12 +92,18 @@ Header::Header(int fd, uint64 lastBlock, uint32 blockSize)
 		return;
 
 	if (fStatus != B_OK) {
-		// Recreate primary header from the backup
+		// Use the backup table, and keep it the only one: on some machines
+		// the start of the disk belongs to something else (on NVIDIA Tegra
+		// systems, what the chip boots from), and a GPT is only kept at the
+		// end of the disk. So the primary header is never written back.
 		fHeader = fBackupHeader;
 		fHeader.SetAbsoluteBlock(EFI_HEADER_LOCATION);
 		fHeader.SetEntriesBlock(EFI_PARTITION_ENTRIES_BLOCK);
 		fHeader.SetAlternateBlock(lastBlock);
 		fDirty = true;
+		fBackupOnly = true;
+		dprintf("gpt: only the backup table at block %" B_PRIu64 " is valid, "
+			"the start of the disk will not be written\n", lastBlock);
 	} else if (status != B_OK) {
 		// Recreate backup header from primary
 		_SetBackupHeaderFromPrimary(lastBlock);
@@ -138,7 +152,8 @@ Header::Header(uint64 lastBlock, uint32 blockSize)
 	fBlockSize(blockSize),
 	fStatus(B_NO_INIT),
 	fEntries(NULL),
-	fDirty(true)
+	fDirty(true),
+	fBackupOnly(false)
 {
 	TRACE(("EFI::Header: Initialize GPT, block size %" B_PRIu32 "\n",
 		blockSize));
@@ -210,11 +225,13 @@ Header::WriteEntry(int fd, uint32 entryIndex)
 {
 	off_t entryOffset = entryIndex * fHeader.EntrySize();
 
-	status_t status = _Write(fd,
-		fHeader.EntriesBlock() * fBlockSize + entryOffset,
-		fEntries + entryOffset, fHeader.EntrySize());
-	if (status != B_OK)
-		return status;
+	status_t status = B_OK;
+	if (!fBackupOnly) {
+		status = _Write(fd, fHeader.EntriesBlock() * fBlockSize + entryOffset,
+			fEntries + entryOffset, fHeader.EntrySize());
+		if (status != B_OK)
+			return status;
+	}
 
 	// Update header, too -- the entries CRC changed
 	status = _WriteHeader(fd);
@@ -233,6 +250,9 @@ Header::WriteEntry(int fd, uint32 entryIndex)
 status_t
 Header::Write(int fd)
 {
+	if (fBackupOnly)
+		return B_NOT_ALLOWED;
+
 	// Try to write the protective MBR
 	PartitionMap partitionMap;
 	PrimaryPartition *partition = NULL;
@@ -277,10 +297,12 @@ Header::_WriteHeader(int fd)
 {
 	_UpdateCRC();
 
-	status_t status = _Write(fd, fHeader.AbsoluteBlock() * fBlockSize,
-		&fHeader, sizeof(gpt_table_header));
-	if (status != B_OK)
-		return status;
+	if (!fBackupOnly) {
+		status_t status = _Write(fd, fHeader.AbsoluteBlock() * fBlockSize,
+			&fHeader, sizeof(gpt_table_header));
+		if (status != B_OK)
+			return status;
+	}
 
 	return _Write(fd, fBackupHeader.AbsoluteBlock() * fBlockSize,
 		&fBackupHeader, sizeof(gpt_table_header));
@@ -332,11 +354,44 @@ Header::_Read(int fd, off_t offset, void* data, size_t size) const
 
 
 bool
-Header::_IsHeaderValid(gpt_table_header& header, uint64 block)
+Header::_IsHeaderValid(gpt_table_header& header, uint64 block,
+	uint32 blockSize)
 {
-	return !memcmp(header.header, EFI_PARTITION_HEADER, sizeof(header.header))
-		&& _ValidateHeaderCRC(header)
-		&& header.AbsoluteBlock() == block;
+	if (memcmp(header.header, EFI_PARTITION_HEADER, sizeof(header.header))
+		|| !_ValidateHeaderCRC(header)
+		|| header.AbsoluteBlock() != block)
+		return false;
+
+	// Check the partition entry array, as its size is used for allocating
+	// memory and its entries are accessed with the entry size as stride.
+	uint32 entrySize = header.EntrySize();
+	uint32 entryCount = header.EntryCount();
+	if (entrySize < sizeof(gpt_partition_entry) || entrySize > kMaxEntrySize
+		|| entrySize % 8 != 0 || entryCount > kMaxEntryCount) {
+		TRACE(("gpt: invalid entry size %" B_PRIu32 " or count %" B_PRIu32
+			"\n", entrySize, entryCount));
+		return false;
+	}
+
+	uint64 arraySize = (uint64)entrySize * entryCount;
+	if (arraySize > kMaxEntryArraySize || blockSize == 0)
+		return false;
+
+	// The entries must neither include the header itself nor overlap the
+	// usable area of the disk.
+	uint64 entriesBlock = header.EntriesBlock();
+	uint64 entryBlocks = (arraySize + blockSize - 1) / blockSize;
+	if (entriesBlock > ~(uint64)0 - entryBlocks)
+		return false;
+	uint64 entriesEnd = entriesBlock + entryBlocks;
+	if ((entriesBlock <= block && entriesEnd > block)
+		|| (entriesBlock <= header.LastUsableBlock()
+			&& entriesEnd > header.FirstUsableBlock())) {
+		TRACE(("gpt: partition entries overlap the header or usable area\n"));
+		return false;
+	}
+
+	return true;
 }
 
 

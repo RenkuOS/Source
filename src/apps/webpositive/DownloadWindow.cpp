@@ -358,6 +358,14 @@ DownloadWindow::SetMinimizeOnClose(bool minimize)
 }
 
 
+void
+DownloadWindow::RemoveFinishedDownloads()
+{
+	// Caller must hold the window lock.
+	_RemoveFinishedDownloads();
+}
+
+
 // #pragma mark - private
 
 

@@ -1,0 +1,43 @@
+# Copyright 2026 Akakor. All rights reserved.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+#
+# Firmware for the Intel Wireless 8260 and 8265 Bluetooth controllers (USB
+# 8087:0a2b), which h2generic loads when the controller starts in its
+# bootloader. From linux-firmware, pinned to the same commit as the Atheros
+# firmware and checked against their SHA-256.
+local intelBluetoothFirmwarePackage = intel_bluetooth_firmwares.hpkg ;
+HaikuPackage $(intelBluetoothFirmwarePackage) ;
+
+local commit = a1ebb5ad7eae3caca60b8b3db5792cf43339ba58 ;
+local linuxFirmware
+	= https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$(commit) ;
+
+# 8260: ibt-11-5, 8265: ibt-12-16.
+local firmwareFiles =
+	[ DownloadFile ibt-11-5.sfi
+		: $(linuxFirmware)/intel/ibt-11-5.sfi
+		:
+		: 62e0ffb26d8f04adb5b9a2838ec7c60840bdabb38c024a98b905b991ed08e000 ]
+	[ DownloadFile ibt-11-5.ddc
+		: $(linuxFirmware)/intel/ibt-11-5.ddc
+		:
+		: 9e57302abc15ac991b71350705c4b5060f69c7111813bc5034704f6edea30872 ]
+	[ DownloadFile ibt-12-16.sfi
+		: $(linuxFirmware)/intel/ibt-12-16.sfi
+		:
+		: 75b8b8cc10abd616a96066bce9ce62be80ebc293d6a4e9a0a11c3ecc5d3ca373 ]
+	[ DownloadFile ibt-12-16.ddc
+		: $(linuxFirmware)/intel/ibt-12-16.ddc
+		:
+		: 3ca252ad20e8f76d6d906536bf9e5abe6654c657183584a48e90a0dcf40ac4d5 ]
+	;
+local licenseFile = [ DownloadFile LICENCE.ibt_firmware.txt
+	: $(linuxFirmware)/LICENSES/LICENCE.ibt_firmware
+	:
+	: 5181b0b51efc79d5acb2c9bb92042878fdbad97a92114d4ab5e32e2b5b52fce4 ] ;
+
+AddFilesToPackage data firmware h2generic : $(firmwareFiles) ;
+AddFilesToPackage data licenses : $(licenseFile) : "Intel Bluetooth (firmware)" ;
+
+BuildHaikuPackage $(intelBluetoothFirmwarePackage) : intel_bluetooth_firmwares ;

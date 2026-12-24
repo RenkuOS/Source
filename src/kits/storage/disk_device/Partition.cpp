@@ -837,6 +837,23 @@ BPartition::ValidateResize(off_t* size) const
 		if (error != B_OK)
 			return error;
 
+		if (contentSize < *size) {
+			// The content can't fill the size (a file system can only grow
+			// so far): don't make the partition bigger than its content can
+			// use. The parent may round the size down below the content's;
+			// then the content has to fit the rounded size.
+			*size = contentSize;
+			error = parent->fDelegate->ValidateResizeChild(fDelegate, size);
+			if (error != B_OK)
+				return error;
+			if (contentSize > *size) {
+				contentSize = *size;
+				error = fDelegate->ValidateResize(&contentSize);
+				if (error != B_OK)
+					return error;
+			}
+		}
+
 		if (contentSize > *size)
 			return B_BAD_VALUE;
 	}

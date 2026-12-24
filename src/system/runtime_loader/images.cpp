@@ -273,22 +273,28 @@ delete_image(image_t* image)
 void
 put_image(image_t* image)
 {
-	// If all references to the image are gone, add it to the disposable list
-	// and remove all dependencies
-
+	// If all references to the image are gone, move it to the disposable list.
+	// Dependencies are released by put_image_dependencies() after the image's
+	// termination functions have run so they stay mapped during teardown.
 	if (atomic_add(&image->ref_count, -1) == 1) {
 		dequeue_image(&sLoadedImages, image);
 		enqueue_image(&sDisposableImages, image);
 		sLoadedImageCount--;
+	}
+}
 
-		// If the image wasn't fully loaded, its NEEDED may be incomplete.
-		if (image->needed == NULL)
-			image->num_needed = 0;
-		for (size_t i = 0; i < image->num_needed; i++) {
-			if (image->needed[i] == NULL)
-				continue;
-			put_image(image->needed[i]);
-		}
+
+void
+put_image_dependencies(image_t* image)
+{
+	// If the image wasn't fully loaded, its NEEDED may be incomplete.
+	if (image->needed == NULL)
+		return;
+
+	for (size_t i = 0; i < image->num_needed; i++) {
+		if (image->needed[i] == NULL)
+			continue;
+		put_image(image->needed[i]);
 	}
 }
 
@@ -308,7 +314,6 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 	addr_t reservedAddress = 0;
 	addr_t loadAddress;
 	size_t reservedSize = 0;
-	size_t length = 0;
 	uint32 addressSpecifier = B_RANDOMIZED_ANY_ADDRESS;
 
 	for (uint32 i = 0; i < image->num_regions; i++) {
@@ -327,19 +332,21 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 			addressSpecifier = regionAddressSpecifier;
 		}
 
-		length += TO_PAGE_SIZE(image->regions[i].vmsize
-			+ (loadAddress % B_PAGE_SIZE));
+		// Reject an unreasonable amount of unused space before a region: more
+		// than twice MAX_PAGE_SIZE after the end of the regions before it.
+		// Aligning a segment to the linker's maximum page size leaves up to
+		// that much, before each of lld's usually four segments; the factor
+		// two is the margin this check has always allowed. The region for a
+		// segment's bss directly follows the segment's, so needs none.
+		if (i > 0 && loadAddress
+				> reservedAddress + reservedSize + MAX_PAGE_SIZE * 2)
+			return B_BAD_DATA;
 
 		size_t size = TO_PAGE_SIZE(loadAddress + image->regions[i].vmsize)
 			- reservedAddress;
 		if (size > reservedSize)
 			reservedSize = size;
 	}
-
-	// Check whether the segments have an unreasonable amount of unused space
-	// inbetween.
-	if (reservedSize > length + MAX_PAGE_SIZE * 2)
-		return B_BAD_DATA;
 
 	// reserve that space and allocate the areas from that one
 	if (_kern_reserve_address_range(&reservedAddress, addressSpecifier,
@@ -541,6 +548,12 @@ register_image(image_t* image, int fd, const char* path)
 	info.text_delta = image->regions[0].delta;
 	info.symbol_table = image->syms;
 	info.symbol_hash = image->symhash;
+
+	info.gnuhash.buckets = image->gnuhash.buckets;
+	if (info.gnuhash.buckets != NULL) {
+		info.gnuhash.bucket_count = image->gnuhash.bucket_count;
+		info.gnuhash.chain0 = image->gnuhash.chain0;
+	}
 	info.string_table = image->strtab;
 	image->id = _kern_register_image(&info, sizeof(info));
 }

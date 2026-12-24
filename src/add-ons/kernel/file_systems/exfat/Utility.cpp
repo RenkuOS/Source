@@ -22,8 +22,11 @@ get_volume_name(struct exfat_entry* entry, char* name, size_t length)
 	if (entry->type == EXFAT_ENTRY_TYPE_NOT_IN_USE)
 		strlcpy(name, "", length);
 	else if (entry->type == EXFAT_ENTRY_TYPE_LABEL) {
+		// the label has room for 11 code units only
+		size_t codeUnitCount = min_c((size_t)entry->volume_label.length,
+			sizeof(entry->volume_label.name) / sizeof(uint16));
 		ssize_t utf8Length = utf16le_to_utf8(entry->volume_label.name,
-			entry->volume_label.length, name, length);
+			codeUnitCount, name, length);
 		if (utf8Length < 0)
 			return (status_t)utf8Length;
 	} else

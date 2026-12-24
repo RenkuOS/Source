@@ -113,6 +113,8 @@ public:
 			void				GetNullStyle(const BFont** font,
 									const rgb_color** color) const;
 
+			bool				SetUIColor(const rgb_color& color);
+
 			void				GetStyle(int32 inOffset, BFont* outFont,
 									rgb_color* outColor) const;
 			void				ContinuousGetStyle(BFont*, uint32*,

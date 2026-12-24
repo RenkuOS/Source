@@ -39,6 +39,7 @@ static struct option const kLogLongOptions[] = {
 	{"system", no_argument, 0, 's'},
 	{"event", required_argument, 0, 'e'},
 	{"limit", required_argument, 0, 'l'},
+	{"system-time", no_argument, 0, 't'},
 	{NULL}
 };
 
@@ -47,7 +48,7 @@ static const char *kProgramName = __progname;
 
 
 static void
-print_log(const BMessage& log)
+print_log(const BMessage& log, bool systemTime)
 {
 	time_t now = time(NULL);
 	bigtime_t runtime = system_time();
@@ -63,6 +64,11 @@ print_log(const BMessage& log)
 			|| item.FindString("message", &message) != B_OK)
 			break;
 
+		if (systemTime) {
+			printf("%" B_PRIu64 " %s\n", when, message);
+			continue;
+		}
+
 		time_t at = now - (runtime - when) / 1000000l;
 		struct tm tm;
 		localtime_r(&at, &tm);
@@ -76,12 +82,14 @@ print_log(const BMessage& log)
 static void
 log_usage(int status)
 {
-	fprintf(stderr, "Usage: %s log [-rusel] [<job-name>]\n"
+	fprintf(stderr, "Usage: %s log [-ruselt] [<job-name>]\n"
 		"Where the following options are allowed:\n"
 		"  -u --user       List only user log entries\n"
 		"  -s --system     List only system log entries\n"
 		"  -e --event      Filter by event name (partial names accepted)\n"
 		"  -l --limit <n>  Limit output to <n> events\n"
+		"  -t --system-time  Print the time of an event as system_time(),\n"
+		"                  in microseconds since boot\n"
 		"<job-name>, if given, filters the jobs by name.\n",
 		kProgramName);
 
@@ -98,10 +106,11 @@ get_log(int argCount, char** args)
 	int32 limit = 0;
 	const char* event = NULL;
 	const char* job = NULL;
+	bool systemTime = false;
 
 	optind = 0;
 	int c;
-	while ((c = getopt_long(argCount, args, "hruse:l:", kLogLongOptions, NULL))
+	while ((c = getopt_long(argCount, args, "hruse:l:t", kLogLongOptions, NULL))
 			!= -1) {
 		switch (c) {
 			case 0:
@@ -123,6 +132,9 @@ get_log(int argCount, char** args)
 				break;
 			case 'l':
 				limit = strtol(optarg, NULL, 0);
+				break;
+			case 't':
+				systemTime = true;
 				break;
 		}
 	}
@@ -156,13 +168,13 @@ get_log(int argCount, char** args)
 		return;
 	}
 
-	print_log(info);
+	print_log(info, systemTime);
 
 	BMessage user;
 	if (info.FindMessage("user", &user) == B_OK) {
 		if (user.HasMessage("item"))
 			puts("User log:");
-		print_log(user);
+		print_log(user, systemTime);
 	}
 }
 

@@ -49,6 +49,11 @@ enum team_state {
 	// team has executed exec*()
 #define	TEAM_FLAG_DUMP_CORE	0x02
 	// a core dump is in progress
+#define	TEAM_FLAG_OOM_PROTECTED	0x04
+	// runs a system server; the OOM killer leaves it alone
+
+#define	TEAM_DYING_RESERVE_SPENT	(1 << 30)
+	// in Team::dying_reserve_pages
 
 typedef enum job_control_state {
 	JOB_CONTROL_STATE_NONE,
@@ -63,6 +68,7 @@ struct image;					// defined in image.c
 struct io_context;
 struct realtime_sem_context;	// defined in realtime_sem.cpp
 struct select_info;
+struct team_arg;				// defined in team.cpp
 struct user_thread;				// defined in libroot/user_thread.h
 struct VMAddressSpace;
 struct user_mutex_context;		// defined in user_mutex.cpp
@@ -316,6 +322,9 @@ struct Thread : TeamThreadIteratorEntry<thread_id>, KernelReferenceable {
 		// usually allocated at the safe side of the stack
 	int				kernel_errno;
 		// kernel "errno" differs from its userspace alter ego
+	int32			foreign_address_space_locks;
+		// locks this thread holds on other teams' address spaces; only
+		// modified by the thread itself
 
 	// user_time, kernel_time, and last_time are only written by the thread
 	// itself, so they can be read by the thread without lock. Holding the
@@ -424,6 +433,12 @@ private:
 			UserTimerList		fUserTimers;			// protected by fLock
 			ThreadTimeUserTimerList fCPUTimeUserTimers;
 									// protected by time_lock
+
+public:
+	int32			preemption_disabled;
+		// > 0: the thread is not preempted (it stays on its CPU); only the
+		// thread itself changes it. It must not block or exit meanwhile.
+		// (At the end, so that the other members keep their offsets.)
 };
 
 
@@ -450,11 +465,22 @@ struct Team : TeamThreadIteratorEntry<team_id>, KernelReferenceable,
 	int				num_threads;	// number of threads in this team
 	int				state;			// current team state, see above
 	int32			flags;
+	int64			scheduler_child_burst;
+		// average CPU burst of the threads and teams this team started that
+		// have exited; the scheduler starts new ones from it
+		// (scheduler_on_thread_exit())
+	int32			dying_reserve_pages;
+		// pages its dying threads took from the user page reserve, with
+		// TEAM_DYING_RESERVE_SPENT set once they may take no more
 	struct io_context *io_context;
 	struct user_mutex_context *user_mutex_context;
 	struct realtime_sem_context	*realtime_sem_context;
 	struct xsi_sem_context *xsi_sem_context;
 	struct team_death_entry *death_entry;	// protected by fLock
+	struct team_arg *exec_args;	// protected by fLock
+	char			*executable_path;
+		// normalized path of the executable, NULL if unknown; for the OOM
+		// killer, which can't look at images. Protected by fLock.
 	ThreadDeathEntryList	dead_threads;
 
 	// protected by the team's fLock
@@ -634,7 +660,8 @@ private:
 			BKernel::PendingSignals	fPendingSignals;
 									// protected by signal_lock
 			struct sigaction 	fSignalActions[MAX_SIGNAL_NUMBER];
-									// indexed signal - 1, protected by fLock
+									// indexed signal - 1, protected by
+									// signal_lock
 
 			UserTimerList		fUserTimers;			// protected by fLock
 			TeamTimeUserTimerList fCPUTimeUserTimers;
@@ -645,6 +672,16 @@ private:
 
 			ConditionVariable*	fCoreDumpCondition;
 									// protected by fLock
+
+public:
+	// B_SYSCALL_GROUP_* the team may still use (see restrict_syscalls());
+	// only ever shrinks. Last, so that adding it moves no other member for
+	// modules built against the previous layout.
+	int32			syscall_groups;
+
+	// -1, or the ID of the jail this team belongs to. Set exactly once by
+	// enter_team_jail() and inherited by new teams. Accessed atomically.
+	int32			jail;
 };
 
 
@@ -864,5 +901,8 @@ using BKernel::ProcessGroupList;
 #endif
 #define	THREAD_FLAGS_OLD_SIGMASK			0x4000
 	// the thread has an old sigmask to be restored
+#define	THREAD_FLAGS_SYSCALL_FILTERED		0x8000
+	// the team has given up syscalls (restrict_syscalls()); every syscall
+	// goes through syscall_filter_check() first
 
 #endif	/* _KERNEL_THREAD_TYPES_H */

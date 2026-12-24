@@ -31,8 +31,12 @@
 #endif
 #include "efi_platform.h"
 #include "load_options.h"
+#include "../../loader/load_driver_settings.h"
 #include "mmu.h"
 #include "quirks.h"
+#ifdef __aarch64__
+#	include "arch/arm64/pinephone_display.h"
+#endif
 #include "serial.h"
 #include "smp.h"
 #include "timer.h"
@@ -46,6 +50,8 @@ const efi_system_table		*kSystemTable;
 const efi_boot_services		*kBootServices;
 const efi_runtime_services	*kRuntimeServices;
 efi_handle kImage;
+
+bool gIsHybridPlatform = false;
 
 
 static uint32 sBootOptions;
@@ -177,6 +183,23 @@ get_kernel_regions(addr_range& text, addr_range& data)
 extern "C" void
 platform_start_kernel(void)
 {
+#ifdef __aarch64__
+	// The PinePhone's UART is on the headphone jack and needs a special
+	// cable; until app_server takes over, show the kernel's output on the
+	// panel the loader brought up. Without a keyboard nobody can answer
+	// the pager's "Press key to continue".
+	if (pinephone_display_active()) {
+		add_safe_mode_settings("debug_screen true\n"
+			"disable_onscreen_paging true\n");
+	}
+#endif
+
+#ifdef KERNEL_FIXUP_FOR_LONG_MODE
+	// This is a 32-bit loader, if it is to start a 64-bit kernel it has to
+	// switch to long mode itself.
+	gIsHybridPlatform = gKernelArgs.kernel_image->elf_class == ELFCLASS64;
+#endif
+
 	smp_init_other_cpus();
 #ifdef _BOOT_FDT_SUPPORT
 	dtb_set_kernel_args();
@@ -210,6 +233,10 @@ platform_start_kernel(void)
 	// Apply any weird EFI quirks
 	quirks_init();
 
+#ifdef __aarch64__
+	pinephone_display_starting_kernel();
+#endif
+
 	// Begin architecture-centric kernel entry.
 	arch_start_kernel(kernelEntry);
 
@@ -235,6 +262,11 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 {
 	stage2_args args;
 	memset(&args, 0, sizeof(stage2_args));
+	// The default heap of 1.5 MB holds the packagefs tree of one system
+	// package only, so the boot menu could not list a second installation.
+	// The heap is not released before the kernel starts and stays
+	// allocated, so do not make it larger than needed.
+	args.heap_size = 4 * 1024 * 1024;
 
 	kImage = image;
 	kSystemTable = systemTable;

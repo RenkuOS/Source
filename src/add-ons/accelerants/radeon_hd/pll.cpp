@@ -150,6 +150,21 @@ pll_limit_probe(pll_info* pll)
 	pll->pllInMax = B_LENDIAN_TO_HOST_INT16(
 		firmwareInfo->info.usMaxPixelClockPLL_Input) * 10;
 
+	// Ensure reference divider stays inside the window the card reports
+	if (pll->pllInMin > 0 && pll->pllInMax > 0) {
+		uint32 minRefDiv = (pll->referenceFreq + pll->pllInMax - 1) / pll->pllInMax;
+		uint32 maxRefDiv = pll->referenceFreq / pll->pllInMin;
+		if (minRefDiv > pll->minRefDiv)
+			pll->minRefDiv = minRefDiv;
+		if (maxRefDiv > 0 && maxRefDiv < pll->maxRefDiv)
+			pll->maxRefDiv = maxRefDiv;
+		if (pll->maxRefDiv < pll->minRefDiv) {
+			// No divider satisfies the window; keep the default.
+			pll->minRefDiv = REF_DIV_MIN;
+			pll->maxRefDiv = REF_DIV_LIMIT;
+		}
+	}
+
 	TRACE("%s: referenceFreq: %" B_PRIu32 "; pllOutMin: %" B_PRIu32 "; "
 		" pllOutMax: %" B_PRIu32 "; pllInMin: %" B_PRIu32 ";"
 		"pllInMax: %" B_PRIu32 "\n", __func__, pll->referenceFreq,
@@ -176,7 +191,7 @@ pll_ppll_ss_probe(pll_info* pll, uint32 ssID)
 	}
 
 	struct _ATOM_SPREAD_SPECTRUM_INFO *ss_info
-		= (struct _ATOM_SPREAD_SPECTRUM_INFO*)((uint16*)gAtomContext->bios
+		= (struct _ATOM_SPREAD_SPECTRUM_INFO*)(gAtomContext->bios
 		+ headerOffset);
 
 	int indices = (headerSize - sizeof(ATOM_COMMON_TABLE_HEADER))
@@ -226,7 +241,7 @@ pll_asic_ss_probe(pll_info* pll, uint32 ssID)
 	};
 
 	union asicSSInfo *ss_info
-		= (union asicSSInfo*)((uint16*)gAtomContext->bios + headerOffset);
+		= (union asicSSInfo*)(gAtomContext->bios + headerOffset);
 
 	int i;
 	int indices;
@@ -354,12 +369,12 @@ pll_compute_post_divider(pll_info* pll)
 		if ((pll->flags & PLL_IS_LCD) != 0)
 			vco = pll->lcdPllOutMin;
 		else
-			vco = pll->pllOutMax;
+			vco = pll->pllOutMin;
 	} else {
 		if ((pll->flags & PLL_IS_LCD) != 0)
 			vco = pll->lcdPllOutMax;
 		else
-			vco = pll->pllOutMin;
+			vco = pll->pllOutMax;
 	}
 
 	TRACE("%s: vco = %" B_PRIu32 "\n", __func__, vco);
@@ -439,6 +454,16 @@ pll_compute(pll_info* pll)
 		TRACE("%s: performing fractional feedback calculations\n", __func__);
 
 		while (pll->referenceDiv <= pll->maxRefDiv) {
+			// Skip reference dividers that put the PLL input beyond the
+			// window the card supports.
+			if (pll->pllInMin > 0 && pll->pllInMax > 0) {
+				uint32 pllIn = pll->referenceFreq / pll->referenceDiv;
+				if (pllIn < pll->pllInMin || pllIn > pll->pllInMax) {
+					pll->referenceDiv++;
+					continue;
+				}
+			}
+
 			// get feedback divider
 			uint32 retroEncabulator = pll->postDiv * pll->referenceDiv;
 
@@ -481,6 +506,9 @@ pll_compute(pll_info* pll)
 				pll->referenceDiv++;
 		}
 	}
+
+	if (pll->referenceDiv > pll->maxRefDiv)
+		pll->referenceDiv = pll->maxRefDiv;
 
 	if (pll->referenceDiv == 0 || pll->postDiv == 0) {
 		TRACE("%s: Caught division by zero of post or reference divider\n",
@@ -801,6 +829,13 @@ pll_set(display_mode* mode, uint8 crtcID)
 	pll_compute(pll);
 		// compute dividers and spread spectrum
 
+	// On DisplayPort the dividers target the link clock, so pll_compute()
+	// may have replaced the pixel clock with a link-derived one. The
+	// SetPixelClock table needs the mode's pixel clock there.
+	if (encoderMode == ATOM_ENCODER_MODE_DP
+		|| encoderMode == ATOM_ENCODER_MODE_DP_MST)
+		pll->pixelClock = mode->timing.pixel_clock;
+
 	uint8 tableMajor;
 	uint8 tableMinor;
 
@@ -973,8 +1008,8 @@ pll_set(display_mode* mode, uint8 crtcID)
 			args.v7.ucPpll = pll->id;
 			break;
 		default:
-			TRACE("%s: ERROR: table version %" B_PRIu8 ".%" B_PRIu8 " TODO\n",
-				__func__, tableMajor, tableMinor);
+			ERROR("%s: unsupported SetPixelClock table version %" B_PRIu8
+				".%" B_PRIu8 "\n", __func__, tableMajor, tableMinor);
 			return B_ERROR;
 	}
 
@@ -1129,7 +1164,11 @@ pll_external_init()
 {
 	radeon_shared_info &info = *gInfo->shared_info;
 
-	if (info.dceMajor >= 12) {
+	uint32 dceVersion = (info.dceMajor * 100) + info.dceMinor;
+
+	// DCE 11.2 (Polaris) and later set the display clocks with SetDCEClock,
+	// as amdgpu's DCE 11.2 clock manager does
+	if (dceVersion >= 1102) {
 		pll_set_dce(gInfo->displayClockFrequency,
 			DCE_CLOCK_TYPE_DISPCLK, ATOM_GCK_DFS);
 		pll_set_dce(gInfo->displayClockFrequency,
@@ -1245,7 +1284,7 @@ pll_next_available()
 
 
 status_t
-pll_pick(uint32 connectorIndex)
+pll_pick(uint32 connectorIndex, uint8 crtcID)
 {
 	pll_info* pll = &gConnector[connectorIndex]->encoder.pll;
 	radeon_shared_info &info = *gInfo->shared_info;
@@ -1257,8 +1296,9 @@ pll_pick(uint32 connectorIndex)
 	pll->id = ATOM_PPLL_INVALID;
 
 	// DCE 6.1 APU, UNIPHYA requires PLL2
-	if (gConnector[connectorIndex]->encoder.objectID
-		== ENCODER_OBJECT_ID_INTERNAL_UNIPHY && !linkB) {
+	if (dceVersion == 601
+		&& gConnector[connectorIndex]->encoder.objectID
+			== ENCODER_OBJECT_ID_INTERNAL_UNIPHY && !linkB) {
 		pll->id = ATOM_PPLL2;
 		return B_OK;
 	}
@@ -1291,7 +1331,8 @@ pll_pick(uint32 connectorIndex)
 		return B_OK;
 	}
 
-	// TODO: Should return the CRTCID here.
-	pll->id = ATOM_PPLL1;
+	// Before DCE 4, the AtomBIOS tables only work with PPLL1 on CRTC 0 and
+	// PPLL2 on CRTC 1 (see Linux's radeon_atom_pick_pll()).
+	pll->id = crtcID == 0 ? ATOM_PPLL1 : ATOM_PPLL2;
 	return B_OK;
 }

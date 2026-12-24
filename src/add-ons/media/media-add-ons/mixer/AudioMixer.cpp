@@ -27,6 +27,7 @@
 #include "MixerCore.h"
 #include "MixerInput.h"
 #include "MixerOutput.h"
+#include "MixerSettings.h"
 #include "MixerUtils.h"
 
 
@@ -80,6 +81,14 @@
 #define PARAM_IS_GAIN(id)					(((id) & 0xf) == 0x8)
 #define PARAM_IS_BALANCE(id)				(((id) & 0xf) == 0x9)
 
+// The outputs other than the first one have their own parameter types, as
+// their ids would collide with the input ids.
+#define PARAM_OUT_MUTE(id)					(((id) << 16) | 0xb)
+#define PARAM_OUT_GAIN(id)					(((id) << 16) | 0xc)
+#define PARAM_OUT_STR(id, n)				(((id) << 16) | ((n) << 10) | 0xd)
+#define PARAM_IS_OUT_MUTE(id)				(((id) & 0xf) == 0xb)
+#define PARAM_IS_OUT_GAIN(id)				(((id) & 0xf) == 0xc)
+
 #define FORMAT_USER_DATA_TYPE 		0x7294a8f3
 #define FORMAT_USER_DATA_MAGIC_1	0xc84173bd
 #define FORMAT_USER_DATA_MAGIC_2	0x4af62b7d
@@ -102,12 +111,12 @@ AudioMixer::AudioMixer(BMediaAddOn *addOn, bool isSystemMixer)
 	fAddOn(addOn),
 	fCore(new MixerCore(this)),
 	fWeb(NULL),
-	fBufferGroup(NULL),
 	fDownstreamLatency(1),
 	fInternalLatency(1),
 	fAutoStop(false),
 	fLastLateNotification(0),
-	fLastLateness(0)
+	fLastLateness(0),
+	fNextFirstID(-1)
 {
 	BMediaNode::AddNodeKind(B_SYSTEM_MIXER);
 
@@ -146,15 +155,16 @@ AudioMixer::~AudioMixer()
 	// stop the mixer
 	fCore->Lock();
 	fCore->Stop();
+	for (int32 i = 0; MixerOutput* output = fCore->OutputAt(i); i++)
+		delete output->BufferGroup();
 	fCore->Unlock();
 
 	// disconnect all nodes from the mixer
 	// XXX todo
 
 	delete fCore;
-	delete fBufferGroup;
 
-	DEBUG_ONLY(fCore = 0; fBufferGroup = 0; fWeb = 0);
+	DEBUG_ONLY(fCore = 0; fWeb = 0);
 }
 
 
@@ -395,12 +405,34 @@ AudioMixer::GetLatencyFor(const media_destination &for_whom,
 }
 
 
+/*!	The output whose device runs the mix: the first output, or while that
+	one is detached (MixerCore::DetachFirstOutput()), another connected
+	output on the same clock.
+*/
+MixerOutput*
+AudioMixer::_ClockOutput()
+{
+	if (!fCore->FirstOutputDetached())
+		return fCore->Output();
+
+	for (int32 i = 0; MixerOutput* output = fCore->OutputAt(i); i++) {
+		if (output != fCore->Output() && output->SharesClock()
+			&& output->MediaOutput().destination != media_destination::null)
+			return output;
+	}
+	return NULL;
+}
+
+
 void
 AudioMixer::_AutoStart()
 {
-	MixerOutput* mixerOutput = fCore->Output();
-	if (mixerOutput == NULL)
+	MixerOutput* mixerOutput = _ClockOutput();
+	if (mixerOutput == NULL) {
+		if (fCore->Output() != NULL)
+			fCore->Start();
 		return;
+	}
 
 	BMediaRoster* roster = BMediaRoster::Roster();
 	media_node_id outputID = roster->NodeIDFor(mixerOutput->MediaOutput().destination.port);
@@ -436,7 +468,7 @@ AudioMixer::_AutoStop()
 {
 	fCore->Stop();
 
-	MixerOutput* mixerOutput = fCore->Output();
+	MixerOutput* mixerOutput = _ClockOutput();
 	if (mixerOutput == NULL)
 		return;
 
@@ -449,6 +481,67 @@ AudioMixer::_AutoStop()
 	roster->StopNode(output, 0, true);
 
 	roster->ReleaseNode(output);
+}
+
+
+/*!	Connects an output other than the first one. It gets the mix of the same
+	cycle as the first output, so the latency we publish has to cover its
+	consumer as well.
+*/
+void
+AudioMixer::_ConnectOtherOutput(MixerOutput* output,
+	const media_destination& destination, char* name)
+{
+	if (strlen(name) == 0)
+		strcpy(name, output->MediaOutput().name);
+
+	bigtime_t latency = 0;
+	media_node_id timeSource = -1;
+	FindLatencyFor(destination, &latency, &timeSource);
+
+	fCore->Lock();
+
+	// The destination can have changed since PrepareToConnect()
+	output->MediaOutput().destination = destination;
+	output->SetSharesClock(fCore->TimeSource() != NULL
+		&& timeSource == fCore->TimeSource()->ID());
+
+	bool latencyChanged = latency > fDownstreamLatency;
+	if (latencyChanged) {
+		fDownstreamLatency = latency;
+		SetEventLatency(fDownstreamLatency + fInternalLatency);
+		fCore->SetTimingInfo(fCore->TimeSource(), fDownstreamLatency);
+		_GrowBufferGroups();
+	}
+
+	if (output->BufferGroup() == NULL) {
+		BBufferGroup* group = NULL;
+		if (CreateBufferGroup(output, &group) != B_OK) {
+			fCore->Unlock();
+			return;
+		}
+		output->SetBufferGroup(group);
+	}
+
+	fCore->EnableOutput(output, true);
+	fCore->Unlock();
+
+	if (latencyChanged)
+		PublishEventLatencyChange();
+
+	UpdateParameterWeb();
+}
+
+
+MixerOutput*
+AudioMixer::_OtherOutput(int32 id)
+{
+	for (int32 i = 0; MixerOutput* output = fCore->OutputAt(i); i++) {
+		if (output != fCore->Output()
+			&& output->MediaOutput().source.id == id)
+			return output;
+	}
+	return NULL;
 }
 
 
@@ -650,6 +743,13 @@ AudioMixer::FormatChangeRequested(const media_source &source,
 		ERROR("AudioMixer::FormatChangeRequested: no output\n");
 		goto err;
 	}
+	if (fCore->FindOutput(source) != NULL
+		&& source != output->MediaOutput().source) {
+		// the other outputs follow the first one's format
+		ERROR("AudioMixer::FormatChangeRequested: not the first output\n");
+		status = B_NOT_ALLOWED;
+		goto err;
+	}
 	if (source != output->MediaOutput().source) {
 		ERROR("AudioMixer::FormatChangeRequested: wrong output source\n");
 		goto err;
@@ -705,13 +805,10 @@ AudioMixer::FormatChangeRequested(const media_source &source,
 	// apply format change
 	fCore->OutputFormatChanged(io_format->u.raw_audio);
 
-	status = CreateBufferGroup(&group);
-	if (status != B_OK)
-		return status;
-	else {
-		delete fBufferGroup;
-		fBufferGroup = group;
-		fCore->SetOutputBufferGroup(fBufferGroup);
+	status = CreateBufferGroup(output, &group);
+	if (status == B_OK) {
+		delete output->BufferGroup();
+		output->SetBufferGroup(group);
 	}
 
 err:
@@ -725,21 +822,32 @@ AudioMixer::GetNextOutput(int32 *cookie, media_output *out_output)
 {
 	TRACE("AudioMixer::GetNextOutput\n");
 
-	if (*cookie != 0)
-		return B_BAD_INDEX;
-
 	fCore->Lock();
-	MixerOutput *output = fCore->Output();
-	if (output) {
-		*out_output = output->MediaOutput();
-	} else {
+
+	// our 0th output is always a free one; every connection made to it
+	// becomes another output with its own id
+	if (*cookie == 0) {
 		out_output->node = Node();
 		out_output->source.port = ControlPort();
 		out_output->source.id = 0;
 		out_output->destination = media_destination::null;
 		out_output->format.Clear();
 		out_output->format.type = B_MEDIA_RAW_AUDIO;
-		strcpy(out_output->name, "Mixer Output");
+		// The same name whether or not anything is connected yet, so the
+		// jack to connect from is always the one called "Free Output"; the
+		// connections made from it are "Mixer Output", "Mixer Output 2"...
+		strcpy(out_output->name, "Free Output");
+	} else {
+		// the other outputs are the currently connected ones; a detached
+		// first output (always at index 0) is not connected
+		if (*cookie == 1 && fCore->FirstOutputDetached())
+			*cookie += 1;
+		MixerOutput *output = fCore->OutputAt(*cookie - 1);
+		if (output == NULL) {
+			fCore->Unlock();
+			return B_BAD_INDEX;
+		}
+		*out_output = output->MediaOutput();
 	}
 	fCore->Unlock();
 
@@ -762,24 +870,32 @@ AudioMixer::SetBufferGroup(const media_source &for_source,
 {
 	TRACE("AudioMixer::SetBufferGroup\n");
 	// the downstream consumer (soundcard) node asks us to use another
-	// BBufferGroup (might be NULL). We only have one output (id 0)
-	if (for_source.port != ControlPort() || for_source.id != 0)
+	// BBufferGroup (might be NULL) for one of our outputs
+	if (for_source.port != ControlPort())
 		return B_MEDIA_BAD_SOURCE;
 
-	if (newGroup == fBufferGroup) {
+	fCore->Lock();
+	MixerOutput* output = fCore->FindOutput(for_source);
+	if (output == NULL) {
+		fCore->Unlock();
+		return B_MEDIA_BAD_SOURCE;
+	}
+
+	if (newGroup == output->BufferGroup()) {
 		// we're already using this buffergroup
+		fCore->Unlock();
 		return B_OK;
 	}
 
-	fCore->Lock();
 	if (!newGroup) {
-		status_t status = CreateBufferGroup(&newGroup);
-		if (status != B_OK)
+		status_t status = CreateBufferGroup(output, &newGroup);
+		if (status != B_OK) {
+			fCore->Unlock();
 			return status;
+		}
 	}
-	fCore->SetOutputBufferGroup(newGroup);
-	delete fBufferGroup;
-	fBufferGroup = newGroup;
+	delete output->BufferGroup();
+	output->SetBufferGroup(newGroup);
 	fCore->Unlock();
 
 	return B_OK;
@@ -802,11 +918,21 @@ void
 AudioMixer::LatencyChanged(const media_source& source,
 	const media_destination& destination, bigtime_t new_latency, uint32 flags)
 {
-	if (source.port != ControlPort() || source.id != 0) {
+	fCore->Lock();
+	MixerOutput* output = fCore->FindOutput(source);
+	bool isFirst = output != NULL && output == fCore->Output();
+	fCore->Unlock();
+
+	if (source.port != ControlPort() || output == NULL) {
 		ERROR("AudioMixer::LatencyChanged: received but has wrong source "
 			"%ld/%ld\n", source.port, source.id);
 		return;
 	}
+
+	// All outputs are sent at the same time, so the latency has to cover
+	// the slowest; only the first output may lower it.
+	if (!isFirst && new_latency <= fDownstreamLatency)
+		return;
 
 	TRACE("AudioMixer::LatencyChanged: downstream latency from %ld/%ld to "
 		"%ld/%ld changed from %lld to %lld\n", source.port, source.id,
@@ -824,11 +950,9 @@ AudioMixer::LatencyChanged(const media_source& source,
 	fDownstreamLatency = new_latency;
 	SetEventLatency(fDownstreamLatency + fInternalLatency);
 
-	// XXX we might need to create more buffers, to span a larger downstream
-	// latency
-
 	fCore->Lock();
 	fCore->SetTimingInfo(TimeSource(), fDownstreamLatency);
+	_GrowBufferGroups();
 	PublishEventLatencyChange();
 	fCore->Unlock();
 }
@@ -864,13 +988,36 @@ AudioMixer::PrepareToConnect(const media_source &what,
 		return B_MEDIA_BAD_FORMAT;
 	}
 
+	// Ask before locking the core, so the mix thread is not held up
+	bigtime_t latency;
+	media_node_id timeSource;
+	status_t latencyStatus = FindLatencyFor(where, &latency, &timeSource);
+	media_node systemTimeSource;
+	if (BMediaRoster::Roster()->GetTimeSource(&systemTimeSource) != B_OK)
+		systemTimeSource = media_node::null;
+
 	fCore->Lock();
 
-	// are we already connected?
-	if (fCore->Output() != 0) {
-		fCore->Unlock();
-		ERROR("AudioMixer::PrepareToConnect: already connected\n");
-		return B_MEDIA_ALREADY_CONNECTED;
+	MixerOutput* first = fCore->Output();
+	bool sameClock = latencyStatus == B_OK && fCore->TimeSource() != NULL
+		&& timeSource == fCore->TimeSource()->ID();
+	// A detached first output gives its place to the next output on its
+	// clock, or on the system time source: media_server moves that one
+	// first when the default output changes to another device.
+	bool takesFirst = first != NULL && fCore->FirstOutputDetached()
+		&& fNextFirstID < 0 && latencyStatus == B_OK
+		&& (sameClock || timeSource == systemTimeSource.node);
+	if (first != NULL && !takesFirst) {
+		// Another output gets the same mix at the same time, so it must run
+		// on the same clock: another channel of the same device, or a node
+		// that follows the default time source such as BMediaRecorder. A
+		// second sound card has its own clock and would drift.
+		if (!sameClock) {
+			fCore->Unlock();
+			ERROR("AudioMixer::PrepareToConnect: destination is not on our "
+				"time source\n");
+			return B_MEDIA_BAD_DESTINATION;
+		}
 	}
 
 	// It is possible that another mixer is connecting.
@@ -879,7 +1026,7 @@ AudioMixer::PrepareToConnect(const media_source &what,
 	// b) the output format of the system audio mixer
 	// c) the input format of the system DAC device
 	// d) if everything failes, keep the wildcard
-	if (format->u.raw_audio.channel_count == 0
+	if (first == NULL && format->u.raw_audio.channel_count == 0
 		&& format->u.raw_audio.frame_rate < 1
 		&& format->user_data_type == FORMAT_USER_DATA_TYPE
 		&& *(uint32 *)&format->user_data[0] == FORMAT_USER_DATA_MAGIC_1
@@ -921,12 +1068,55 @@ AudioMixer::PrepareToConnect(const media_source &what,
 
 	/* set source and suggest a name */
 	*out_source = what;
-	strcpy(out_name, "Mixer Output");
+	out_source->id = fCore->CreateOutputID();
+	if (first == NULL || takesFirst)
+		strcpy(out_name, "Mixer Output");
+	else {
+		// The ids also count failed format attempts, so the label takes the
+		// smallest number not in use: the second output is "Mixer Output 2".
+		for (int32 number = 2; ; number++) {
+			snprintf(out_name, B_MEDIA_NAME_LENGTH, "Mixer Output %" B_PRId32,
+				number);
+			int32 i = 0;
+			while (MixerOutput* other = fCore->OutputAt(i)) {
+				if (strcmp(other->MediaOutput().name, out_name) == 0)
+					break;
+				i++;
+			}
+			if (fCore->OutputAt(i) == NULL)
+				break;
+		}
+	}
 
 	/* remove wildcards */
+	if (first != NULL) {
+		const media_multi_audio_format& mix
+			= first->MediaOutput().format.u.raw_audio;
+		if (format->u.raw_audio.buffer_size
+				== media_raw_audio_format::wildcard.buffer_size) {
+			media_format frames = *format;
+			frames.SpecializeTo(&fDefaultFormat);
+			format->u.raw_audio.buffer_size = frames_per_buffer(mix)
+				* bytes_per_frame(frames.u.raw_audio);
+		}
+	}
 	format->SpecializeTo(&fDefaultFormat);
 
 	PRINT_FORMAT("AudioMixer::PrepareToConnect: final format", *format);
+
+	if (first != NULL && sameClock) {
+		// it is mixed in the same cycle as the first output
+		const media_multi_audio_format& mix
+			= first->MediaOutput().format.u.raw_audio;
+		if (format->u.raw_audio.frame_rate != mix.frame_rate
+			|| frames_per_buffer(format->u.raw_audio)
+				!= frames_per_buffer(mix)) {
+			fCore->Unlock();
+			ERROR("AudioMixer::PrepareToConnect: frame rate or buffer length "
+				"differs from the first output\n");
+			return B_MEDIA_BAD_FORMAT;
+		}
+	}
 
 	/* add output to core */
 	media_output output;
@@ -936,8 +1126,10 @@ AudioMixer::PrepareToConnect(const media_source &what,
 	output.format = *format;
 	strcpy(output.name, out_name);
 
-	fCore->EnableOutput(false);
+	// it stays disabled until Connect()
 	fCore->AddOutput(output);
+	if (takesFirst)
+		fNextFirstID = out_source->id;
 
 	fCore->Unlock();
 	return B_OK;
@@ -950,13 +1142,19 @@ AudioMixer::Connect(status_t error, const media_source &source,
 {
 	TRACE("AudioMixer::Connect\n");
 
+	bool takesFirst = source.id == fNextFirstID;
+	if (takesFirst)
+		fNextFirstID = -1;
+
 	fCore->Lock();
 	// are we still connected?
-	if (fCore->Output() == 0) {
+	MixerOutput* output = fCore->FindOutput(source);
+	if (output == NULL) {
 		fCore->Unlock();
 		ERROR("AudioMixer::Connect: no longer connected\n");
 		return;
 	}
+	bool isFirst = output == fCore->Output();
 	fCore->Unlock();
 
 	if (error != B_OK) {
@@ -964,8 +1162,28 @@ AudioMixer::Connect(status_t error, const media_source &source,
 		ERROR("AudioMixer::Connect failed with error 0x%08lX, removing "
 			"connection\n", error);
 		fCore->Lock();
-		fCore->RemoveOutput();
+		delete output->BufferGroup();
+		fCore->RemoveOutput(source);
+		if (fCore->FirstOutputDetached() && fCore->CountOutputs() == 1) {
+			// the outputs it kept going for have gone in the meantime
+			fCore->RemoveOutput(fCore->Output()->MediaOutput().source);
+			fCore->SetTimingInfo(NULL, 0);
+		}
 		fCore->Unlock();
+		return;
+	}
+
+	if (takesFirst) {
+		fCore->Lock();
+		if (fCore->FirstOutputDetached()) {
+			fCore->ReplaceFirstOutput(output);
+			isFirst = true;
+		}
+		fCore->Unlock();
+	}
+
+	if (!isFirst) {
+		_ConnectOtherOutput(output, dest, io_name);
 		return;
 	}
 
@@ -1015,34 +1233,48 @@ AudioMixer::Connect(status_t error, const media_source &source,
 
 	fCore->Lock();
 
+	// The other outputs that are left from an earlier first output only
+	// get the mix again if they run on the new time source. The mix thread
+	// does not run until this output is enabled below, so asking their
+	// consumers under the lock holds nothing up.
+	for (int32 i = 0; MixerOutput* other = fCore->OutputAt(i); i++) {
+		if (other == output)
+			continue;
+		bigtime_t latency;
+		media_node_id timeSource;
+		other->SetSharesClock(FindLatencyFor(other->MediaOutput().destination,
+				&latency, &timeSource) == B_OK
+			&& timeSource == timesourceID);
+	}
+
 	// Set up the buffer group for our connection, as long as nobody handed
 	// us a buffer group (via SetBufferGroup()) prior to this.  That can
 	// happen, for example, if the consumer calls SetOutputBuffersFor() on
 	// us from within its Connected() method.
-	if (fBufferGroup == NULL) {
+	if (output->BufferGroup() == NULL) {
 		BBufferGroup *group = NULL;
-		if (CreateBufferGroup(&group) != B_OK)
+		if (CreateBufferGroup(output, &group) != B_OK) {
+			fCore->Unlock();
 			return;
-		fBufferGroup = group;
+		}
+		output->SetBufferGroup(group);
 	}
 
-	ASSERT(fCore->Output() != 0);
+	ASSERT(fCore->Output() == output);
 
 	// our source should still be valid, too
-	ASSERT(fCore->Output()->MediaOutput().source.id == 0);
-	ASSERT(fCore->Output()->MediaOutput().source.port == ControlPort());
+	ASSERT(output->MediaOutput().source.port == ControlPort());
 
 	// BBufferConsumer::Connected() may return a different input for the
 	// newly created connection. The destination can have changed since
 	// AudioMixer::PrepareToConnect() and we need to update it.
-	fCore->Output()->MediaOutput().destination = dest;
+	output->MediaOutput().destination = dest;
 
-	fCore->EnableOutput(true);
 	fCore->SetTimingInfo(newTimeSource != NULL ? newTimeSource : TimeSource(),
 		fDownstreamLatency);
-	fCore->SetOutputBufferGroup(fBufferGroup);
+	fCore->EnableOutput(output, true);
 
-	fCore->Settings()->LoadConnectionSettings(fCore->Output());
+	fCore->Settings()->LoadConnectionSettings(output);
 	if (fAutoStop && fCore->CountInputs() > 0)
 		_AutoStart();
 
@@ -1068,15 +1300,33 @@ AudioMixer::Disconnect(const media_source& what, const media_destination& where)
 	fCore->Lock();
 
 	// Make sure that our connection is the one being disconnected
-	MixerOutput* output = fCore->Output();
+	MixerOutput* output = fCore->FindOutput(what);
 	if (!output
 		|| output->MediaOutput().node != Node()
-		|| output->MediaOutput().source != what
 		|| output->MediaOutput().destination != where) {
 		ERROR("AudioMixer::Disconnect can't disconnect (wrong connection)\n");
 		fCore->Unlock();
 		return;
 	}
+
+	BBufferGroup* group = output->BufferGroup();
+	bool detached = fCore->FirstOutputDetached();
+	int32 connected = fCore->CountOutputs() - (detached ? 1 : 0);
+	if (connected > 1) {
+		// The other outputs keep the mix. The first output's place stays
+		// with its time source, format, master gain and mute, so they go on
+		// as before, and the next connection to it takes it over.
+		if (output == fCore->Output())
+			fCore->DetachFirstOutput();
+		else
+			fCore->RemoveOutput(what);
+		delete group;
+		fCore->Unlock();
+		UpdateParameterWeb();
+		return;
+	}
+
+	// The last output: the mixer stops, as it always did.
 
 	// Switch our prefered format back to default
 	// frame rate and channel count.
@@ -1086,13 +1336,13 @@ AudioMixer::Disconnect(const media_source& what, const media_destination& where)
 	if (fAutoStop)
 		_AutoStop();
 
-	fCore->RemoveOutput();
+	if (detached)
+		fCore->RemoveOutput(fCore->Output()->MediaOutput().source);
+	fCore->RemoveOutput(what);
 	fCore->SetTimingInfo(NULL, 0);
 
 	// destroy buffer group
-	delete fBufferGroup;
-	fBufferGroup = NULL;
-	fCore->SetOutputBufferGroup(0);
+	delete group;
 
 	fCore->Unlock();
 	EventQueue()->FlushEvents(0, BTimedEventQueue::B_ALWAYS);
@@ -1111,8 +1361,11 @@ AudioMixer::LateNoticeReceived(const media_source& what, bigtime_t howMuch,
 	ERROR("AudioMixer::LateNoticeReceived, %lld too late at %lld\n", howMuch,
 		performanceTime);
 
-	if (what == fCore->Output()->MediaOutput().source
-		&& RunMode() == B_INCREASE_LATENCY) {
+	fCore->Lock();
+	bool isOurs = fCore->FindOutput(what) != NULL;
+	fCore->Unlock();
+
+	if (isOurs && RunMode() == B_INCREASE_LATENCY) {
 		// We need to ignore subsequent notices whose arrival time here
 		// lies within the last lateness, because queued-up buffers will all be 'late'
 		if (performanceTime < fLastLateNotification)
@@ -1140,12 +1393,13 @@ void
 AudioMixer::EnableOutput(const media_source& what, bool enabled,
 	int32 */*deprecated*/)
 {
-	// we only have one output
-	if (what.id != 0 || what.port != ControlPort())
+	if (what.port != ControlPort())
 		return;
 
 	fCore->Lock();
-	fCore->EnableOutput(enabled);
+	MixerOutput* output = fCore->FindOutput(what);
+	if (output != NULL)
+		fCore->EnableOutput(output, enabled);
 	fCore->Unlock();
 }
 
@@ -1272,22 +1526,95 @@ AudioMixer::PublishEventLatencyChange()
 }
 
 
-status_t
-AudioMixer::CreateBufferGroup(BBufferGroup** buffer) const
+int32
+AudioMixer::_BufferCount(MixerOutput* output) const
 {
-	// allocate enough buffers to span our downstream latency
-	// (plus one for rounding up), plus one extra
-	int32 count = int32(fDownstreamLatency / BufferDuration()) + 2;
+	// The group is for \a output: its own buffer size (outputs share the
+	// first one's frame rate and buffer length, but may have fewer channels).
+	fCore->Lock();
+	media_multi_audio_format format
+		= output->MediaOutput().format.u.raw_audio;
+	fCore->Unlock();
 
-	TRACE("AudioMixer::CreateBufferGroup: fDownstreamLatency %lld, "
+	// Every buffer is out from the moment the mix thread starts on it until
+	// the consumer is done with it: MixAheadTime() plus the downstream
+	// latency before it plays, and up to one more buffer period at the
+	// consumer (a sound card copies it out at its next buffer exchange).
+	// Allocate for all of those, rounded up, plus the one being mixed. With
+	// short buffers that is several more than the downstream latency alone
+	// spans, and a group that runs dry makes RequestBuffer() fail and the
+	// mixer skip that buffer.
+	bigtime_t duration = BufferDuration();
+	if (duration <= 0)
+		duration = buffer_duration(format);
+	bigtime_t outstanding = MixerCore::MixAheadTime(format)
+		+ fDownstreamLatency + duration;
+	int32 count = duration > 0
+		? int32((outstanding + duration - 1) / duration) + 1 : 3;
+
+	TRACE("AudioMixer::_BufferCount: fDownstreamLatency %lld, "
 		"BufferDuration %lld, buffer count = %ld\n", fDownstreamLatency,
-		BufferDuration(), count);
+		duration, count);
 
 	if (count < 3)
 		count = 3;
+	return count;
+}
+
+
+/*!	Adds buffers to the groups of the connected outputs until each has as
+	many as _BufferCount() asks for now. Called with the core locked, after
+	the downstream latency went up: all outputs are sent that much earlier,
+	so more of their buffers are out at once. The groups stay, as their
+	buffers may be queued at the consumers.
+*/
+void
+AudioMixer::_GrowBufferGroups()
+{
+	for (int32 i = 0; MixerOutput* output = fCore->OutputAt(i); i++) {
+		int32 count = _BufferCount(output);
+		BBufferGroup* group = output->BufferGroup();
+		int32 have = 0;
+		if (group == NULL || group->CountBuffers(&have) != B_OK
+			|| have >= count) {
+			continue;
+		}
+
+		// as BBufferGroup(size, count) does: one area, which every
+		// buffer clones
+		size_t size = output->MediaOutput().format.u.raw_audio.buffer_size;
+		size_t allocSize = (size + 63) & ~63;
+		size_t areaSize = (allocSize * (count - have) + B_PAGE_SIZE - 1)
+			& ~(B_PAGE_SIZE - 1);
+		void* address;
+		area_id area = create_area("mixer buffers area", &address,
+			B_ANY_ADDRESS, areaSize, B_NO_LOCK,
+			B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+		if (area < 0) {
+			ERROR("AudioMixer::_GrowBufferGroups: no area\n");
+			continue;
+		}
+
+		buffer_clone_info info;
+		info.area = area;
+		info.size = size;
+		for (int32 j = 0; j < count - have; j++) {
+			info.offset = j * allocSize;
+			if (group->AddBuffer(info) != B_OK)
+				break;
+		}
+		delete_area(area);
+	}
+}
+
+
+status_t
+AudioMixer::CreateBufferGroup(MixerOutput* output, BBufferGroup** buffer) const
+{
+	int32 count = _BufferCount(output);
 
 	fCore->Lock();
-	uint32 size = fCore->Output()->MediaOutput().format.u.raw_audio.buffer_size;
+	uint32 size = output->MediaOutput().format.u.raw_audio.buffer_size;
 	fCore->Unlock();
 
 	TRACE("AudioMixer: allocating %ld buffers of %ld bytes each\n",
@@ -1399,9 +1726,33 @@ AudioMixer::GetParameterValue(int32 id, bigtime_t *last_change, void *value,
 				*ioSize = sizeof(int32);
 				static_cast<int32 *>(value)[0] = fCore->Settings()->RefuseInputFormatChange();
 				break;
+			case 100:	// what a one-channel output plays
+				*ioSize = sizeof(int32);
+				static_cast<int32 *>(value)[0] = fCore->Settings()->MonoOutputSource();
+				break;
 			default:
 				ERROR("unhandled ETC 0x%08lx\n", id);
 				break;
+		}
+	} else if (PARAM_IS_OUT_MUTE(id) || PARAM_IS_OUT_GAIN(id)) {
+		// one of the other outputs
+		MixerOutput *output = _OtherOutput(param);
+		if (output == NULL)
+			goto err;
+		if (PARAM_IS_OUT_MUTE(id)) {
+			if (*ioSize < sizeof(int32))
+				goto err;
+			*ioSize = sizeof(int32);
+			static_cast<int32 *>(value)[0] = output->IsMuted();
+		} else {
+			int count = output->GetOutputChannelCount();
+			if (*ioSize < count * sizeof(float))
+				goto err;
+			*ioSize = count * sizeof(float);
+			for (int channel = 0; channel < count; channel++) {
+				static_cast<float *>(value)[channel]
+					= GAIN_TO_DB(output->GetOutputChannelGain(channel));
+			}
 		}
 	} else if (param == 0) {
 		MixerOutput *output = fCore->Output();
@@ -1621,9 +1972,38 @@ AudioMixer::SetParameterValue(int32 id, bigtime_t when, const void *value,
 					goto err;
 				fCore->Settings()->SetRefuseInputFormatChange(static_cast<const int32 *>(value)[0]);
 				break;
+			case 100:	// what a one-channel output plays
+						// (MONO_OUTPUT_SUM, _LEFT or _RIGHT)
+				if (size != sizeof(int32))
+					goto err;
+				fCore->Settings()->SetMonoOutputSource(static_cast<const int32 *>(value)[0]);
+				for (int32 i = 0; MixerOutput* output = fCore->OutputAt(i);
+						i++) {
+					output->UpdateMonoSources();
+				}
+				break;
 			default:
 				ERROR("unhandled ETC 0x%08lx\n", id);
 				break;
+		}
+	} else if (PARAM_IS_OUT_MUTE(id) || PARAM_IS_OUT_GAIN(id)) {
+		// One of the other outputs. These are not saved, as their
+		// connections are not either.
+		MixerOutput *output = _OtherOutput(param);
+		if (output == NULL)
+			goto err;
+		if (PARAM_IS_OUT_MUTE(id)) {
+			if (size != sizeof(int32))
+				goto err;
+			output->SetMuted(static_cast<const int32 *>(value)[0]);
+		} else {
+			int count = output->GetOutputChannelCount();
+			if (size < count * sizeof(float))
+				goto err;
+			for (int channel = 0; channel < count; channel++) {
+				output->SetOutputChannelGain(channel,
+					DB_TO_GAIN(static_cast<const float *>(value)[channel]));
+			}
 		}
 	} else if (param == 0) {
 		MixerOutput *output = fCore->Output();
@@ -1864,6 +2244,27 @@ AudioMixer::UpdateParameterWeb()
 			B_TRANSLATE("To output"), B_WEB_BUFFER_OUTPUT);
 	}
 
+	// The other outputs follow the master output's gain and mute, and have
+	// their own on top. They come after it, as the master gain must be the
+	// first one in the web (Deskbar and setvolume use that).
+	for (int32 i = 0; MixerOutput* other = fCore->OutputAt(i); i++) {
+		if (other == out)
+			continue;
+		int32 id = other->MediaOutput().source.id;
+		group = top->MakeGroup("");
+		group->MakeNullParameter(PARAM_OUT_STR(id, 1), B_MEDIA_RAW_AUDIO,
+			other->MediaOutput().name, B_WEB_BUFFER_INPUT);
+		group->MakeNullParameter(PARAM_OUT_STR(id, 2), B_MEDIA_RAW_AUDIO,
+			StringForFormat(buf, other), B_GENERIC);
+		group->MakeDiscreteParameter(PARAM_OUT_MUTE(id), B_MEDIA_RAW_AUDIO,
+			B_TRANSLATE("Mute"), B_MUTE);
+		group->MakeContinuousParameter(PARAM_OUT_GAIN(id), B_MEDIA_RAW_AUDIO,
+			B_TRANSLATE("Gain"), B_GAIN, B_TRANSLATE("dB"), DB_MIN, DB_MAX,
+			0.1)->SetChannelCount(other->GetOutputChannelCount());
+		group->MakeNullParameter(PARAM_OUT_STR(id, 3), B_MEDIA_RAW_AUDIO,
+			B_TRANSLATE("To output"), B_WEB_BUFFER_OUTPUT);
+	}
+
 	for (int i = 0; (in = fCore->Input(i)); i++) {
 		group = top->MakeGroup("");
 		group->MakeNullParameter(PARAM_STR1(in->ID()), B_MEDIA_RAW_AUDIO,
@@ -1997,6 +2398,14 @@ AudioMixer::UpdateParameterWeb()
 		B_TRANSLATE("Resampling algorithm:"), B_INPUT_MUX);
 	dp->AddItem(0, B_TRANSLATE("Low quality (drop/repeat samples)"));
 	dp->AddItem(2, B_TRANSLATE("High quality (linear interpolation)"));
+
+	// Always here, so Media preferences can set it before it picks a
+	// one-channel output. Its id, PARAM_ETC(100), is used there.
+	dp = group->MakeDiscreteParameter(PARAM_ETC(100), B_MEDIA_RAW_AUDIO,
+		B_TRANSLATE("Single-channel output plays:"), B_INPUT_MUX);
+	dp->AddItem(MONO_OUTPUT_SUM, B_TRANSLATE("Left and right, mixed"));
+	dp->AddItem(MONO_OUTPUT_LEFT, B_TRANSLATE("Left channel"));
+	dp->AddItem(MONO_OUTPUT_RIGHT, B_TRANSLATE("Right channel"));
 
 	// Note: The following code is outcommented on purpose
 	// and is about to be modified at a later point

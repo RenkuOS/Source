@@ -6,6 +6,7 @@
 
 
 #include "h2generic.h"
+#include "h2flow.h"
 
 #include <kernel.h>
 #include <malloc.h>
@@ -15,15 +16,18 @@
 #include <KernelExport.h>
 #include <ByteOrder.h>
 #include <Drivers.h>
+#include <driver_settings.h>
 #include <StackOrHeapArray.h>
 
 #include <btModules.h>
 
+#include <bluetooth/HCI/btHCI_command.h>
 #include "bluetooth/HCI/btHCI_transport.h"
 #include "h2cfg.h"
 #include "h2debug.h"
 #include "h2intel.h"
 #include "h2transactions.h"
+#include "h2upper.h"
 #include "h2util.h"
 #include "snet_buffer.h"
 
@@ -276,18 +280,12 @@ device_added(usb_device dev, void** cookie)
 		goto bail;
 	}
 
-	// TODO: Do this only when sco is needed
-	if (config->interface_count > 1 && config->interface[1].alt_count > 5) {
-		interface = &config->interface[1].alt[5];
-		err = usb->set_alt_interface(new_bt_dev->dev, interface);
-
-		if (err != B_OK) {
-			ERROR("%s: set_alt_interface() error on interface 1, alt 2.\n", __func__);
-			new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
-		}
-	} else {
-		new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
-	}
+	// SCO needs an alternate setting of interface 1 with bandwidth and a
+	// never ending stream of isochronous transfers. Nothing in the stack sets
+	// up SCO links yet, and requeuing that stream when the device is opened
+	// again stalled the whole EHCI controller, so interface 1 stays at its
+	// zero bandwidth setting.
+	new_bt_dev->driver_info |= BT_SCO_NOT_WORKING;
 
 	// call set_configuration() only after calling set_alt_interface()
 	err = usb->set_configuration(dev, config);
@@ -425,6 +423,9 @@ device_removed(void* cookie)
 	if (!TEST_AND_CLEAR(&bdev->state, RUNNING))
 		ERROR("%s: wasnt running?\n", __func__);
 
+	// the resend and recovery threads queue nothing more
+	bdev->connected = false;
+
 	TRACE("%s: Cancelling queues...\n", __func__);
 	if (bdev->intr_in_ep != NULL)
 		usb->cancel_queued_transfers(bdev->intr_in_ep->handle);
@@ -481,25 +482,28 @@ submit_nbuffer(hci_id hid, net_buffer* nbuf)
 				break;
 			case BT_COMMAND:
 			{
-				snet_buffer* snbuf = snb_fetch(&bdev->snetBufferRecycleTrash, nbuf->size);
+				snet_buffer* snbuf = trash_fetch(bdev, nbuf->size);
 				if (snbuf == NULL)
 					return B_NO_MEMORY;
 
 				BStackOrHeapArray<uint8, 512> data(nbuf->size);
 				if (!data.IsValid()) {
-					snb_park(&bdev->snetBufferRecycleTrash, snbuf);
+					trash_park(bdev, snbuf);
 					return B_NO_MEMORY;
 				}
 
 				nb->read(nbuf, 0, data, nbuf->size);
 				snb_put(snbuf, data, nbuf->size);
 
-				return submit_tx_command(bdev, snbuf);
+				return send_command(hid, snbuf);
 				break;
 			}
 
 			case BT_ACL:
-				return submit_tx_acl(bdev, nbuf);
+				// through the queue: one transfer at a time, only when the
+				// controller has room and not while a link is secured.
+				// Straight to the USB stack, none of that ever applied.
+				return send_packet(hid, BT_ACL, nbuf);
 			break;
 
 			default:
@@ -560,6 +564,7 @@ device_open(const char* name, uint32 flags, void **cookie)
 	}
 
 	// TX structures
+	mutex_init(&bdev->txLock, "h2generic tx");
 	for (i = 0; i < BT_DRIVER_TXCOVERAGE; i++) {
 		list_init(&bdev->nbuffersTx[i]);
 		bdev->nbuffersPendingTx[i] = 0;
@@ -577,6 +582,9 @@ device_open(const char* name, uint32 flags, void **cookie)
 	init_room(&bdev->scoRoom);
 
 	list_init(&bdev->snetBufferRecycleTrash);
+	mutex_init(&bdev->trashLock, "h2generic command buffers");
+
+	acl_flow_init(bdev);
 
 	// Allocate set and register the HCI device
 	if (btDevices != NULL) {
@@ -620,6 +628,30 @@ device_close(void* cookie)
 	if (bdev == NULL)
 		panic("bad cookie");
 
+	// Nothing may queue a transfer once they are cancelled: the stack stops
+	// sending to the device first, then the TX thread and the resend and
+	// recovery threads stop, then the transfers go. The other way round,
+	// the thread or a completion queued transfers on cancelled endpoints,
+	// that completed on a device already freed.
+	atomic_set(&bdev->txQuit, 1);
+	// the device goes with UnregisterDriver(): forgotten before, as the
+	// events still coming in set its MTU and the room for ACL packets. They
+	// do it under the flow lock, so none of them still writes to it once
+	// it is forgotten here.
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
+	bdev->ndev = NULL;
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
+	if (btDevices != NULL)
+		btDevices->UnregisterDriver(bdev->hdev);
+	acl_flow_uninit(bdev);
+	helper_threads_stop(bdev);
+
+	// the commands on the control endpoint too
+	if (bdev->dev != 0)
+		usb->cancel_queued_requests(bdev->dev);
+
 	// Clean queues
 
 	if (bdev->connected == true) {
@@ -642,6 +674,7 @@ device_close(void* cookie)
 	}
 
 	// TX
+	mutex_lock(&bdev->txLock);
 	for (i = 0; i < BT_DRIVER_TXCOVERAGE; i++) {
 		if (i == BT_COMMAND) {
 			while ((item = list_remove_head_item(&bdev->nbuffersTx[i])) != NULL)
@@ -651,6 +684,7 @@ device_close(void* cookie)
 				nb_destroy((net_buffer*)item);
 		}
 	}
+	mutex_destroy(&bdev->txLock);
 	// RX
 	for (i = 0; i < BT_DRIVER_RXCOVERAGE; i++) {
 		nb_destroy(bdev->nbufferRx[i]);
@@ -661,12 +695,8 @@ device_close(void* cookie)
 	purge_room(&bdev->aclRoom);
 	purge_room(&bdev->scoRoom);
 
-	// Device no longer in our Stack
-	if (btDevices != NULL)
-		btDevices->UnregisterDriver(bdev->hdev);
-
 	// unSet RUNNING
-	if (TEST_AND_CLEAR(&bdev->state, RUNNING)) {
+	if (!TEST_AND_CLEAR(&bdev->state, RUNNING)) {
 		ERROR("%s: %s not running?\n", __func__, bdev->name);
 		return B_ERROR;
 	}
@@ -720,24 +750,42 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 
 	switch (msg) {
 		case ISSUE_BT_COMMAND: {
-			if (size == 0) {
+			// an HCI command is its header and at most 255 bytes of
+			// parameters: the size comes from userland, and goes on the stack
+			if (size < HCI_COMMAND_HDR_SIZE
+				|| size > HCI_COMMAND_HDR_SIZE + 255) {
 				TRACE("%s: Invalid size control\n", __func__);
 				err = B_BAD_VALUE;
 				break;
 			}
 
 			void* _params = alloca(size);
-			if (user_memcpy(_params, params, size) != B_OK)
-				return B_BAD_ADDRESS;
+			if (user_memcpy(_params, params, size) != B_OK) {
+				err = B_BAD_ADDRESS;
+				break;
+			}
+
+			// a controller would wait for the parameters the header promises
+			if (((hci_command_header*)_params)->clen
+					!= size - HCI_COMMAND_HDR_SIZE) {
+				TRACE("%s: Invalid command length\n", __func__);
+				err = B_BAD_VALUE;
+				break;
+			}
 
 			// TODO: Reuse from some TXcompleted queue
 			// snbuf = snb_create(size);
-			snbuf = snb_fetch(&bdev->snetBufferRecycleTrash, size);
+			snbuf = trash_fetch(bdev, size);
+			if (snbuf == NULL) {
+				err = B_NO_MEMORY;
+				break;
+			}
 			snb_put(snbuf, _params, size);
 
-			err = submit_tx_command(bdev, snbuf);
+			// through the queue: one at a time, as the controller takes them
+			err = send_command(bdev->hdev, snbuf);
 			if (err != B_OK)
-				ERROR("%s: Queing failed at submit_tx_command()\n", __func__);
+				ERROR("%s: Queing failed at send_command()\n", __func__);
 			else
 				TRACE("%s: command launched\n", __func__);
 			break;
@@ -865,6 +913,13 @@ init_driver(void)
 		ERROR("%s: cannot get module '%s'\n", __func__,
 			BT_CORE_DATA_MODULE_NAME);
 		return B_ERROR;
+	}
+
+	void* settings = load_driver_settings("h2generic");
+	if (settings != NULL) {
+		gDiagnostics = get_driver_boolean_parameter(settings, "diagnostics",
+			false, true);
+		unload_driver_settings(settings);
 	}
 
 	// BT devices MODULE INITS

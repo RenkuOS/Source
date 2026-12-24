@@ -272,7 +272,8 @@ identify_tga_header(BPositionIO *inSource, translator_info *outInfo,
 		fileheader.imagetype > 11)
 		return B_NO_TRANSLATOR;
 	if ((fileheader.colormaptype == TGA_NO_COLORMAP &&
-		fileheader.imagetype == TGA_NOCOMP_COLORMAP) ||
+		(fileheader.imagetype == TGA_NOCOMP_COLORMAP ||
+			fileheader.imagetype == TGA_RLE_COLORMAP)) ||
 		(fileheader.colormaptype == TGA_COLORMAP &&
 			fileheader.imagetype != TGA_NOCOMP_COLORMAP &&
 			fileheader.imagetype != TGA_RLE_COLORMAP))
@@ -2130,8 +2131,18 @@ TGATranslator::translate_from_tga(BPositionIO *inSource, uint32 outType,
 			nentrybytes = mapspec.entrysize / 8;
 			if (mapspec.entrysize % 8)
 				nentrybytes++;
-			ptgapalette = new(std::nothrow) uint8[nentrybytes * mapspec.length];
-			inSource->Read(ptgapalette, nentrybytes * mapspec.length);
+			// always allocate room for 256 entries, so that any 8 bit
+			// index stays inside the palette
+			uint32 nentries = mapspec.length > 256 ? mapspec.length : 256;
+			ptgapalette = new(std::nothrow) uint8[nentrybytes * nentries];
+			if (ptgapalette == NULL)
+				return B_NO_MEMORY;
+			memset(ptgapalette, 0, nentrybytes * nentries);
+			ssize_t palsize = nentrybytes * mapspec.length;
+			if (inSource->Read(ptgapalette, palsize) != palsize) {
+				delete[] ptgapalette;
+				return B_NO_TRANSLATOR;
+			}
 		}
 
 		bitsHeader.rowBytes = imagespec.width * 4;

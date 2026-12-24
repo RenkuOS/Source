@@ -130,6 +130,9 @@
 #	include <boot_item.h>
 #	include <kernel.h>
 #	include <vm/vm.h>
+#	if defined(__HAIKU_ARCH_ARM) || defined(__HAIKU_ARCH_ARM64)
+#		include <boot/addr_range.h>
+#	endif
 #endif
 
 __BEGIN_DECLS
@@ -179,6 +182,7 @@ ACPI_MODULE_NAME("Haiku ACPI Module")
 extern pci_module_info *gPCIManager;
 extern dpc_module_info *gDPC;
 extern void *gDPCHandle;
+extern void *gNotifyDPCHandle;
 #endif
 
 extern FILE *AcpiGbl_DebugFile;
@@ -501,7 +505,28 @@ AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS where, ACPI_SIZE length)
 	// physical memory mapped twice with different attributes. On many arches,
 	// this is invalid. So we stick with the default type where possible.
 #if defined(__HAIKU_ARCH_ARM) || defined(__HAIKU_ARCH_ARM64)
-	const uint32 memoryType = B_WRITE_BACK_MEMORY;
+	// Only RAM (the ACPI tables, and memory operation regions in RAM) can be
+	// mapped cacheable. Operation regions also point at device registers
+	// (e.g. PCIe configuration space on the Raspberry Pi 4); accessing those
+	// through a cacheable mapping results in external aborts (SError).
+	// The boot loader passes the firmware's list of cacheable memory; without
+	// it, keep the previous behaviour of mapping everything cacheable.
+	uint32 memoryType = B_WRITE_BACK_MEMORY;
+	size_t rangesSize;
+	const addr_range* ranges = (const addr_range*)get_boot_item(
+		"CACHEABLE_MEMORY_RANGES", &rangesSize);
+	if (ranges != NULL) {
+		memoryType = B_UNCACHED_MEMORY;
+		const uint64 start = where;
+		const uint64 end = start + length;
+		for (size_t i = 0; i < rangesSize / sizeof(addr_range); i++) {
+			if (start >= ranges[i].start
+				&& end <= ranges[i].start + ranges[i].size) {
+				memoryType = B_WRITE_BACK_MEMORY;
+				break;
+			}
+		}
+	}
 #else
 	const uint32 memoryType = 0;
 #endif
@@ -837,23 +862,35 @@ AcpiOsExecute(ACPI_EXECUTE_TYPE type, ACPI_OSD_EXEC_CALLBACK  function,
 		void *context)
 {
 	DEBUG_FUNCTION();
-/* TODO: Prioritize urgent?
-	switch (type) {
-		case OSL_GLOBAL_LOCK_HANDLER:
-		case OSL_NOTIFY_HANDLER:
-		case OSL_GPE_HANDLER:
-		case OSL_DEBUGGER_THREAD:
-		case OSL_EC_POLL_HANDLER:
-		case OSL_EC_BURST_HANDLER:
-			break;
-	}
-*/
 
-	if (gDPC->queue_dpc(gDPCHandle, function, context) != B_OK) {
+	// Notify handlers run on their own queue: they are mostly queued by
+	// methods that themselves run on acpi_task (GPE methods and EC _Qxx
+	// methods), which would otherwise hold back their own notifications.
+	// ACPICA also queues the re-enabling of a GPE as OSL_NOTIFY_HANDLER,
+	// so that it runs after the notifications of the GPE method.
+	void* queue = type == OSL_NOTIFY_HANDLER ? gNotifyDPCHandle : gDPCHandle;
+
+	// Report a full queue once until a request gets through it again, as
+	// this may be called for every event of a busy GPE, in interrupt context.
+	static int32 sQueueFull[2] = { 0, 0 };
+	int32* queueFull = &sQueueFull[queue == gNotifyDPCHandle ? 1 : 0];
+
+	status_t status = gDPC->queue_dpc(queue, function, context);
+	if (status != B_OK) {
 		DEBUG_FUNCTION_F("Serious failure in AcpiOsExecute! function: %p",
 			function);
-		return AE_BAD_PARAMETER;
+		if (status != B_NO_MEMORY)
+			return AE_BAD_PARAMETER;
+
+		if (atomic_get_and_set(queueFull, 1) == 0) {
+			dprintf("acpi: %s queue full, dropping deferred calls\n",
+				queue == gNotifyDPCHandle ? "notify" : "task");
+		}
+		return AE_NO_MEMORY;
 	}
+
+	if (atomic_get(queueFull) != 0)
+		atomic_set(queueFull, 0);
 	return AE_OK;
 }
 

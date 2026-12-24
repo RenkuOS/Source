@@ -12,6 +12,7 @@
 #include <HttpAuthentication.h>
 #include <NetworkCookieJar.h>
 #include <Referenceable.h>
+#include <StringList.h>
 
 
 namespace BPrivate {
@@ -31,6 +32,9 @@ public:
 									const BHttpAuthentication& authentication);
 			void				SetProxy(BString host, uint16 port);
 			void				AddCertificateException(const BCertificate& certificate);
+									// for any host; prefer the BUrl version
+			void				AddCertificateException(const BCertificate& certificate,
+									const BUrl& url);
 
 	// Context accessors
 			BNetworkCookieJar&	GetCookieJar();
@@ -39,15 +43,25 @@ public:
 			BString				GetProxyHost();
 			uint16				GetProxyPort();
 			bool				HasCertificateException(const BCertificate& certificate);
+									// for any host; prefer the BUrl version
+			bool				HasCertificateException(const BCertificate& certificate,
+									const BUrl& url);
 
 private:
 			class 				BHttpAuthenticationMap;
+
+			void				_AddCertificateException(
+									const BCertificate& certificate,
+									const BString& origin);
 
 private:
 			BNetworkCookieJar	fCookieJar;
 			BHttpAuthenticationMap* fAuthenticationMap;
 			typedef BObjectList<const BCertificate, true> BCertificateSet;
 			BCertificateSet		fCertificates;
+			BStringList			fCertificateOrigins;
+									// per certificate: the origin it was
+									// accepted for, or empty for any
 
 			BString				fProxyHost;
 			uint16				fProxyPort;

@@ -15,6 +15,7 @@
 #include "driver.h"
 #include "device.h"
 #include "lock.h"
+#include "render_node.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -171,10 +172,17 @@ const struct supported_device {
 	// Codename: Evergreen
 	// Process: 40 nm
 	//  Cedar
-	{0x68e1, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 5430"},
-	{0x68f9, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 5450"},
 	{0x68e0, 4, 0, RADEON_CEDAR, CHIP_IGP, "Radeon HD 5470"},
+	{0x68e1, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 5430"},
 	{0x68e4, 4, 0, RADEON_CEDAR, CHIP_MOBILE, "Radeon HD 6370"},
+	{0x68e5, 4, 0, RADEON_CEDAR, CHIP_MOBILE, "Radeon HD 6300M"},
+	{0x68e8, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD Cedar"},
+	{0x68e9, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD Cedar"},
+	{0x68f1, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 5450"},
+	{0x68f2, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD Cedar"},
+	{0x68f8, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 7300"},
+	{0x68f9, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 5450"},
+	{0x68fe, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD Cedar"},
 	//  Redwood
 	{0x68da, 4, 0, RADEON_REDWOOD, CHIP_STD, "Radeon HD 5500"},
 	{0x68d9, 4, 0, RADEON_REDWOOD, CHIP_STD, "Radeon HD 5570"},
@@ -244,7 +252,7 @@ const struct supported_device {
 	{0x6770, 5, 0, RADEON_CAICOS, CHIP_STD, "Radeon HD 6400"},
 	{0x6778, 5, 0, RADEON_CAICOS, CHIP_STD, "Radeon HD 7470/8470"},
 	{0x6779, 5, 0, RADEON_CAICOS, CHIP_STD, "Radeon HD 6450/7450/8450"},
-	{0x68fa, 5, 0, RADEON_CAICOS, CHIP_STD, "Radeon HD 7350"},
+	{0x68fa, 4, 0, RADEON_CEDAR, CHIP_STD, "Radeon HD 7350/8350"},
 	{0x677b, 5, 0, RADEON_CAICOS, CHIP_STD, "Radeon HD 7400"},
 	{0x6772, 5, 0, RADEON_CAICOS, CHIP_APU, "Radeon HD 7400A"},
 	{0x6771, 5, 0, RADEON_CAICOS, CHIP_STD, "Radeon HD 8490"},
@@ -270,10 +278,8 @@ const struct supported_device {
 #endif
 	//  Barts
 	{0x673e, 5, 0, RADEON_BARTS, CHIP_STD, "Radeon HD 6790"},
-#if 0
-	// Not working: #8765
+	// Haiku #8765 (2012) no longer reproduces; verified on an HD 6850.
 	{0x6739, 5, 0, RADEON_BARTS, CHIP_STD, "Radeon HD 6850"},
-#endif
 	{0x6738, 5, 0, RADEON_BARTS, CHIP_STD, "Radeon HD 6870"},
 	//  Cayman
 	{0x6700, 5, 0, RADEON_CAYMAN, CHIP_STD, "Radeon HD Cayman"},
@@ -415,31 +421,31 @@ const struct supported_device {
 	// Introduced: Late 2013
 	// Codename: Sea Islands
 	// Process: 28 nm
-	//  Kaveri DCE 8.1
-	{0x1304, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1305, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1306, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1307, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1308, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1309, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R7 Series"},
-	{0x130a, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R6 Series"},
-	{0x130b, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R4 Series"},
-	{0x130c, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R7 Series"},
-	{0x130d, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R6 Series"},
-	{0x130e, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R5 Series"},
-	{0x130f, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R7 Series"},
-	{0x1310, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1311, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1312, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1313, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R7 Series"},
-	{0x1314, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1315, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R5 Series"},
-	{0x1316, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R5 Series"},
-	{0x1317, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon HD Kaveri"},
-	{0x1318, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R5 Series"},
-	{0x131b, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R5 Series"},
-	{0x131c, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R7 Series"},
-	{0x131d, 8, 1, RADEON_KAVERI, CHIP_STD, "Radeon R6 Series"},
+	//  Kaveri DCE 8.1 — APU (uses UMA, no dedicated VRAM)
+	{0x1304, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1305, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1306, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1307, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1308, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1309, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R7 Series"},
+	{0x130a, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R6 Series"},
+	{0x130b, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R4 Series"},
+	{0x130c, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R7 Series"},
+	{0x130d, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R6 Series"},
+	{0x130e, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R5 Series"},
+	{0x130f, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R7 Series"},
+	{0x1310, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1311, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1312, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1313, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R7 Series"},
+	{0x1314, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1315, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R5 Series"},
+	{0x1316, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R5 Series"},
+	{0x1317, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon HD Kaveri"},
+	{0x1318, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R5 Series"},
+	{0x131b, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R5 Series"},
+	{0x131c, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R7 Series"},
+	{0x131d, 8, 1, RADEON_KAVERI, CHIP_APU, "Radeon R6 Series"},
 	//  Bonaire DCE 8.2
 	{0x6640, 8, 2, RADEON_BONAIRE, CHIP_MOBILE, "Radeon R9 380"},
 	{0x6641, 8, 2, RADEON_BONAIRE, CHIP_MOBILE, "Radeon HD 8930M"},
@@ -452,43 +458,43 @@ const struct supported_device {
 	{0x665c, 8, 2, RADEON_BONAIRE, CHIP_STD, "Radeon HD 7790"},
 	{0x665d, 8, 2, RADEON_BONAIRE, CHIP_STD, "Radeon R7 200"},
 	{0x665f, 8, 2, RADEON_BONAIRE, CHIP_STD, "Radeon R7 300"},
-	//  Kabini DCE 8.3
+	//  Kabini DCE 8.3 — APU (uses UMA, no dedicated VRAM)
 #if 0
 	// Not working: #10939
-	{0x9830, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8400"},
-	{0x9831, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8400"},
+	{0x9830, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8400"},
+	{0x9831, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8400"},
 #endif
-	{0x9832, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8330"},
-	{0x9833, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8330"},
-	{0x9834, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8210"},
-	{0x9835, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8210"},
-	{0x9836, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8280"},
-	{0x9837, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8280"},
-	{0x9838, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8240"},
-	{0x9839, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8180"},
-	{0x983a, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD Kabini"},
-	{0x983b, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD Kabini"},
-	{0x983c, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD Kabini"},
-	{0x983d, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD 8250"},
-	{0x983e, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD Kabini"},
-	{0x983f, 8, 3, RADEON_KABINI, CHIP_STD, "Radeon HD Kabini"},
-	//  Mullins DCE 8.3
-	{0x9850, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R3"},
-	{0x9851, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R2"},
-	{0x9852, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R2"},
-	{0x9853, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R2"},
-	{0x9854, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R2"},
-	{0x9855, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R3"},
-	{0x9856, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R2"},
-	{0x9857, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD R2"},
-	{0x9858, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x9859, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x985a, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x985b, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x985c, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x985d, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x985e, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
-	{0x985f, 8, 3, RADEON_MULLINS, CHIP_STD, "Radeon HD Mullins"},
+	{0x9832, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8330"},
+	{0x9833, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8330"},
+	{0x9834, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8210"},
+	{0x9835, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8210"},
+	{0x9836, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8280"},
+	{0x9837, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8280"},
+	{0x9838, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8240"},
+	{0x9839, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8180"},
+	{0x983a, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD Kabini"},
+	{0x983b, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD Kabini"},
+	{0x983c, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD Kabini"},
+	{0x983d, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD 8250"},
+	{0x983e, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD Kabini"},
+	{0x983f, 8, 3, RADEON_KABINI, CHIP_APU, "Radeon HD Kabini"},
+	//  Mullins DCE 8.3 — APU (uses UMA, no dedicated VRAM)
+	{0x9850, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R3"},
+	{0x9851, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R2"},
+	{0x9852, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R2"},
+	{0x9853, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R2"},
+	{0x9854, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R2"},
+	{0x9855, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R3"},
+	{0x9856, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R2"},
+	{0x9857, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD R2"},
+	{0x9858, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x9859, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x985a, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x985b, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x985c, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x985d, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x985e, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
+	{0x985f, 8, 3, RADEON_MULLINS, CHIP_APU, "Radeon HD Mullins"},
 	//  Hawaii DCE 8.5
 	{0x67a0, 8, 5, RADEON_HAWAII, CHIP_STD, "Radeon FirePro W9100"},
 	{0x67a1, 8, 5, RADEON_HAWAII, CHIP_STD, "Radeon FirePro W8100"},
@@ -504,6 +510,10 @@ const struct supported_device {
 	{0x67be, 8, 5, RADEON_HAWAII, CHIP_STD, "Radeon HD Hawaii"},
 
 	// WARN: DCE versions below here get sketchy
+
+	// Stoney Ridge, DCE 11.1: tested on an AMD A4-9120C Chromebook
+	// (1002:98e4), the rest of DCE 10 and 11 below isn't yet
+	{0x98e4, 11, 1, RADEON_STONEY, CHIP_APU, "Radeon HD Stoney Ridge"},
 
 #if 0 /* disabled for R1/beta5 */
 	// Introduced: 2014
@@ -534,8 +544,6 @@ const struct supported_device {
 	{0x9875, 11, 0, RADEON_CARRIZO, CHIP_APU, "Radeon HD Carrizo"},
 	{0x9876, 11, 0, RADEON_CARRIZO, CHIP_APU, "Radeon HD Carrizo"},
 	{0x9877, 11, 0, RADEON_CARRIZO, CHIP_APU, "Radeon HD Carrizo"},
-	// Stoney Ridge 11.1?
-	{0x98e4, 11, 1, RADEON_STONEY, CHIP_APU, "Radeon HD Stoney Ridge"},
 
 	// Introduced: 2016
 	// Codename: Artic Islands / Polaris
@@ -667,6 +675,9 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 
 char* gDeviceNames[MAX_CARDS + 1];
 radeon_info* gDeviceInfo[MAX_CARDS];
+char* gRenderNodeNames[MAX_CARDS];
+	// indexed like gDeviceInfo, NULL if the card has no render node
+static const char* sPublishedNames[2 * MAX_CARDS + 1];
 pci_module_info* gPCI;
 mutex gLock;
 
@@ -796,7 +807,7 @@ extern "C" const char**
 publish_devices(void)
 {
 	TRACE("%s\n", __func__);
-	return (const char**)gDeviceNames;
+	return sPublishedNames;
 }
 
 
@@ -837,6 +848,7 @@ init_driver(void)
 	// find devices
 
 	int32 found = 0;
+	int32 renderNodes = 0;
 
 	for (int32 cookie = 0; found < MAX_CARDS;) {
 		pci_info* info = (pci_info*)malloc(sizeof(pci_info));
@@ -895,10 +907,28 @@ init_driver(void)
 		ERROR("%s: GPU(%" B_PRId32 ") %s, revision = 0x%x\n", __func__, found,
 			kSupportedDevices[type].deviceName, info->revision);
 
+		// The render node lives outside /dev/graphics, which app_server
+		// scans for display devices.
+		if (radeon_gpu_has_render_node(*gDeviceInfo[found])) {
+			sprintf(name, "gpu/radeon_hd/%" B_PRId32, renderNodes);
+			gRenderNodeNames[found] = strdup(name);
+			if (gRenderNodeNames[found] != NULL)
+				renderNodes++;
+		}
+
 		found++;
 	}
 
 	gDeviceNames[found] = NULL;
+
+	int32 published = 0;
+	for (int32 i = 0; i < found; i++)
+		sPublishedNames[published++] = gDeviceNames[i];
+	for (int32 i = 0; i < found; i++) {
+		if (gRenderNodeNames[i] != NULL)
+			sPublishedNames[published++] = gRenderNodeNames[i];
+	}
+	sPublishedNames[published] = NULL;
 
 	if (found == 0) {
 		mutex_destroy(&gLock);
@@ -917,12 +947,17 @@ uninit_driver(void)
 {
 	TRACE("%s\n", __func__);
 
+	for (int32 index = 0; gDeviceNames[index] != NULL; index++)
+		radeon_gpu_uninit_engine(*gDeviceInfo[index]);
+
 	mutex_destroy(&gLock);
 
 	// free device related structures
 	char* name;
 	for (int32 index = 0; (name = gDeviceNames[index]) != NULL; index++) {
 		free(gDeviceInfo[index]);
+		free(gRenderNodeNames[index]);
+		gRenderNodeNames[index] = NULL;
 		free(name);
 	}
 
@@ -940,6 +975,9 @@ find_device(const char* name)
 	for (index = 0; gDeviceNames[index] != NULL; index++) {
 		if (!strcmp(name, gDeviceNames[index]))
 			return &gDeviceHooks;
+		if (gRenderNodeNames[index] != NULL
+			&& !strcmp(name, gRenderNodeNames[index]))
+			return &gRenderNodeHooks;
 	}
 
 	ERROR("%s: %s wasn't found!\n", __func__, name);

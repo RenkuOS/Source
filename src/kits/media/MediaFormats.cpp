@@ -29,15 +29,39 @@ static BObjectList<meta_format> sFormats;
 static bigtime_t sLastFormatsUpdate;
 
 
+// Whether a file of the given format can hold what an encoder writing the
+// given format produces. A file format that declares neither kind of encoded
+// data is not filtered, as before.
+static bool
+file_format_takes(const media_file_format* fileFormat,
+	const media_format& encoderOutput)
+{
+	if (fileFormat == NULL)
+		return true;
+
+	const uint32 kinds = media_file_format::B_KNOWS_ENCODED_AUDIO
+		| media_file_format::B_KNOWS_ENCODED_VIDEO;
+	if ((fileFormat->capabilities & kinds) == 0)
+		return true;
+
+	switch (encoderOutput.type) {
+		case B_MEDIA_ENCODED_AUDIO:
+			return (fileFormat->capabilities
+				& media_file_format::B_KNOWS_ENCODED_AUDIO) != 0;
+		case B_MEDIA_ENCODED_VIDEO:
+			return (fileFormat->capabilities
+				& media_file_format::B_KNOWS_ENCODED_VIDEO) != 0;
+		default:
+			return true;
+	}
+}
+
+
 status_t
 get_next_encoder(int32* cookie, const media_file_format* fileFormat,
 	const media_format* inputFormat, media_format* _outputFormat,
 	media_codec_info* _codecInfo)
 {
-	// TODO: If fileFormat is provided (existing apps also pass NULL),
-	// we could at least check fileFormat->capabilities against
-	// outputFormat->type without even contacting the server.
-
 	if (cookie == NULL || inputFormat == NULL || _codecInfo == NULL)
 		return B_BAD_VALUE;
 
@@ -62,6 +86,9 @@ get_next_encoder(int32* cookie, const media_file_format* fileFormat,
 			continue;
 		}
 
+		if (!file_format_takes(fileFormat, candidateOutputFormat))
+			continue;
+
 		if (!candidateInputFormat.Matches(inputFormat))
 			continue;
 
@@ -82,10 +109,6 @@ get_next_encoder(int32* cookie, const media_file_format* fileFormat,
 	media_codec_info* _codecInfo, media_format* _acceptedInputFormat,
 	media_format* _acceptedOutputFormat)
 {
-	// TODO: If fileFormat is provided (existing apps also pass NULL),
-	// we could at least check fileFormat->capabilities against
-	// outputFormat->type without even contacting the server.
-
 	if (cookie == NULL || inputFormat == NULL || outputFormat == NULL
 		|| _codecInfo == NULL) {
 		return B_BAD_VALUE;
@@ -111,6 +134,9 @@ get_next_encoder(int32* cookie, const media_file_format* fileFormat,
 			&& fileFormat->family != candidateFormatFamily) {
 			continue;
 		}
+
+		if (!file_format_takes(fileFormat, candidateOutputFormat))
+			continue;
 
 		if (!candidateInputFormat.Matches(inputFormat)
 			|| !candidateOutputFormat.Matches(outputFormat)) {
@@ -391,21 +417,28 @@ update_media_formats()
 	for (; index < sFormats.CountItems() && index < count; index++) {
 		meta_format* item = sFormats.ItemAt(index);
 
-		const meta_format* newItem;
+		// the data in the message is not aligned
+		const void* newItem;
 		ssize_t size;
 		if (reply.FindData("formats", MEDIA_META_FORMAT_TYPE, index,
-				(const void**)&newItem, &size) == B_OK)
-			*item = *newItem;
+				&newItem, &size) == B_OK && size == sizeof(meta_format)) {
+			char buffer[sizeof(meta_format)] __attribute__((aligned(8)));
+			memcpy(buffer, newItem, sizeof(meta_format));
+			*item = *(const meta_format*)buffer;
+		}
 	}
 
 	// allocate additional formats
 
 	for (; index < count; index++) {
-		const meta_format* newItem;
+		const void* newItem;
 		ssize_t size;
 		if (reply.FindData("formats", MEDIA_META_FORMAT_TYPE, index,
-				(const void**)&newItem, &size) == B_OK)
-			sFormats.AddItem(new meta_format(*newItem));
+				&newItem, &size) == B_OK && size == sizeof(meta_format)) {
+			char buffer[sizeof(meta_format)] __attribute__((aligned(8)));
+			memcpy(buffer, newItem, sizeof(meta_format));
+			sFormats.AddItem(new meta_format(*(const meta_format*)buffer));
+		}
 	}
 
 	// remove no longer used formats

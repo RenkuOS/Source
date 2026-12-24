@@ -319,12 +319,12 @@ CASE_UTF8_3BYTE,
 CASE_UTF8_3BYTE,
 CASE_UTF8_3BYTE,
 /*      0xf0		0xf1		0xf2		0xf3	*/
-CASE_UTF8_3BYTE,
-CASE_UTF8_3BYTE,
-CASE_UTF8_3BYTE,
-CASE_UTF8_3BYTE,
+CASE_UTF8_4BYTE,
+CASE_UTF8_4BYTE,
+CASE_UTF8_4BYTE,
+CASE_UTF8_4BYTE,
 /*      0xf4		0xf5		0xf6		0xf7	*/
-CASE_UTF8_3BYTE,
+CASE_UTF8_4BYTE,
 CASE_UTF8_3BYTE,
 CASE_UTF8_3BYTE,
 CASE_UTF8_3BYTE,
@@ -3604,7 +3604,7 @@ CASE_SJIS_INSTRING,
 
 /* DEC Special Graphic Character Set - mix of xterm
    definitions and ncurses extended characters (ACS_)  */
-const char* gLineDrawGraphSet[96] =
+const char* gLineDrawCharacterSet[96] =
 {
 //	SP		!		"		#
 NULL,

@@ -1665,7 +1665,7 @@ prepend_data(net_buffer* buffer, const void* data, size_t size)
 		} else
 			memcpy(contiguousBuffer, data, size);
 	} else
-		write_data(buffer, 0, data, size);
+		return write_data(buffer, 0, data, size);
 
 	//dprintf(" prepend result:\n");
 	//dump_buffer(buffer);
@@ -1789,7 +1789,7 @@ append_data(net_buffer* buffer, const void* data, size_t size)
 		} else
 			memcpy(contiguousBuffer, data, size);
 	} else
-		write_data(buffer, used, data, size);
+		return write_data(buffer, used, data, size);
 
 	return B_OK;
 }
@@ -1960,6 +1960,24 @@ append_cloned_data(net_buffer* _buffer, net_buffer* _source, uint32 offset,
 	}
 
 	size_t sizeAppended = 0;
+
+	// create_buffer() pre-adds an empty initial data_node, so
+	// buffer->buffers.IsEmpty() below was always false in clone_buffer() and
+	// cloned packets (raw sockets, multicast) lost their stored IPv6 header.
+	// Drop that unused placeholder node so the first cloned node takes over
+	// stored_header_length and DATA_NODE_STORED_HEADER.
+	if (buffer->size == 0 && offset == 0 && bytes > 0
+		&& source->stored_header_length > 0
+		&& node == source->buffers.First()
+		&& (node->flags & DATA_NODE_STORED_HEADER) != 0) {
+		data_node* first = buffer->buffers.First();
+		if (first != NULL && first->used == 0
+			&& (first->flags & DATA_NODE_STORED_HEADER) == 0
+			&& buffer->buffers.GetNext(first) == NULL) {
+			buffer->buffers.Remove(first);
+			remove_data_node(first);
+		}
+	}
 
 	while (node != NULL && bytes > 0) {
 		data_node* clone = add_data_node(buffer, node->header);

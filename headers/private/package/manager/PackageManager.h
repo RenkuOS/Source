@@ -15,6 +15,7 @@
 
 #include <Directory.h>
 #include <ObjectList.h>
+#include <StringList.h>
 #include <package/Context.h>
 #include <package/PackageDefs.h>
 #include <package/PackageRoster.h>
@@ -98,13 +99,23 @@ public:
 									int packageCount);
 			void				Uninstall(const BSolverPackageSpecifierList&
 									packages);
+			void				Autoremove();
 			void				Update(const char* const* packages,
 									int packageCount);
 			void				Update(const BSolverPackageSpecifierList&
 									packages);
 			void				FullSync();
+			void				FullSync(bool reinstall);
+			void				Reinstall(const char* const* packages,
+									int packageCount);
 
 			void				VerifyInstallation();
+
+			void				SetAutoInstalled(const char* const* packages,
+									int packageCount, bool autoInstalled);
+			void				SetHeld(const char* const* packages,
+									int packageCount, bool held);
+			void				GetHeldPackages(BStringList& _packages);
 
 
 	virtual	status_t			DownloadPackage(const BString& fileURL,
@@ -125,12 +136,17 @@ protected:
 private:
 			void				_HandleProblems();
 			void				_AnalyzeResult();
+			void				_AddReinstalls(
+									const BStringList* names = NULL,
+									BStringList* added = NULL);
 			void				_ConfirmChanges(bool fromMostSpecific = false);
 			void				_ApplyPackageChanges(
-									bool fromMostSpecific = false);
+									bool fromMostSpecific = false,
+									bool optionalReinstalls = true);
 			void				_PreparePackageChanges(
 									InstalledRepository&
-										installationRepository);
+										installationRepository,
+									bool optionalReinstalls);
 			void				_CommitPackageChanges(Transaction& transaction);
 
 			void				_ClonePackageFile(
@@ -139,6 +155,26 @@ private:
 							 		const BEntry& entry);
 			int32				_FindBasePackage(const PackageList& packages,
 									const BPackageInfo& info);
+
+			void				_UninstallPackages(PackageList& packages);
+			void				_CheckSystemPackagesKept(
+									const PackageList& packages,
+									int32 requestedCount);
+			void				_AddOrphanedPackages(PackageList& packages);
+			void				_GetPackageNames(
+									const BSolverPackageSpecifierList& packages,
+									BStringList& _names);
+			void				_UpdateAutoInstalledPackages(
+									const BStringList& requestedPackages,
+									const BStringList& installedPackages);
+			void				_ReadPackageNames(
+									BPackageInstallationLocation location,
+									const char* fileName,
+									BStringList& _packages);
+			status_t			_WritePackageNames(
+									BPackageInstallationLocation location,
+									const char* fileName,
+									const BStringList& packages);
 
 			void				_AddInstalledRepository(
 									InstalledRepository* repository);
@@ -167,6 +203,7 @@ protected:
 			RemoteRepositoryList fOtherRepositories;
 			MiscLocalRepository* fLocalRepository;
 			TransactionList		fTransactions;
+			BStringList			fHeldPackages;
 
 			// must be set by the derived class
 			InstallationInterface* fInstallationInterface;

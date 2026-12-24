@@ -21,6 +21,8 @@ class BBufferGroup;
 class MixerInput;
 class MixerOutput;
 class Resampler;
+struct chan_info;
+template<class value> class RtList;
 
 
 // The number of "enum media_multi_channels" types from MediaDefs.h
@@ -44,16 +46,33 @@ public:
 	// the audio mixer node using SetOutputAttenuation()
 			void				SetOutputAttenuation(float gain);
 			MixerInput*			AddInput(const media_input& input);
+
+	// The mix goes to every output. The first output connected sets the
+	// time source, frame rate and buffer length (Output()); the others
+	// only receive the mix while they match it. A new output is disabled
+	// until EnableOutput().
 			MixerOutput*		AddOutput(const media_output& output);
 
 			bool				RemoveInput(int32 inputID);
-			bool				RemoveOutput();
+			bool				RemoveOutput(const media_source& source);
+
+	// When the first output is disconnected while others stay, it is kept
+	// without a connection, so the mix goes on with its time source, format,
+	// master gain and mute; it gets no buffers. The next first output takes
+	// its place (ReplaceFirstOutput()).
+			void				DetachFirstOutput();
+			bool				FirstOutputDetached();
+			void				ReplaceFirstOutput(MixerOutput* output);
 			int32				CreateInputID();
+			int32				CreateOutputID();
 			int32				CountInputs() { return fInputs->CountItems(); }
 
 	// index = 0 to count-1, NOT inputID
 			MixerInput*			Input(int index);
 			MixerOutput*		Output();
+			int32				CountOutputs();
+			MixerOutput*		OutputAt(int32 index);
+			MixerOutput*		FindOutput(const media_source& source);
 
 			bool				Lock();
 			bool				LockWithTimeout(bigtime_t timeout);
@@ -68,32 +87,47 @@ public:
 			void				OutputFormatChanged(
 									const media_multi_audio_format& format);
 
-			void				SetOutputBufferGroup(BBufferGroup* group);
 			void				SetTimingInfo(BTimeSource* timeSource,
 									bigtime_t downstreamLatency);
 			BTimeSource*		TimeSource() const { return fTimeSource; }
-			void				EnableOutput(bool enabled);
+			void				EnableOutput(MixerOutput* output,
+									bool enabled);
 
 			bool				Start();
 			bool				Stop();
 
 			uint32				OutputChannelCount();
 
+	// How long before a buffer plays the mix thread starts on it, on top of
+	// the downstream latency.
+	static	bigtime_t			MixAheadTime(
+									const media_multi_audio_format& format);
+
 private:
 			void				_StartMixThread();
 			void				_StopMixThread();
 
-			void				_UpdateResamplers(
-									const media_multi_audio_format& format);
 			void				_ApplyOutputFormat();
+			bool				_CanMixTo(MixerOutput* output);
+			float				_OutputChannelGain(MixerOutput* output,
+									int channel);
+			void				_MixOutput(MixerOutput* output,
+									RtList<chan_info>* inputChanInfos,
+									bool silent, bigtime_t eventTime,
+									bigtime_t bufferRequestTimeout,
+									uint64 bufferIndex);
 	static	int32				_MixThreadEntry(void* arg);
 			void				_MixThread();
 
 private:
 			BLocker*			fLocker;
 			BList*				fInputs;
+			BList*				fOutputs;
 			MixerOutput*		fOutput;
+									// the first output, which the mix
+									// follows; also in fOutputs
 			int32				fNextInputID;
+			int32				fNextOutputID;
 			bool				fRunning;
 									// true = the mix thread is running
 
@@ -101,21 +135,12 @@ private:
 									// true = mix thread should be
 									// started of it is not running
 
-			bool				fOutputEnabled;
-									// true = mix thread should be
-									// started of it is not running
-
-			Resampler**			fResampler; // array
-			float*				fMixBuffer;
 			int32				fMixBufferFrameRate;
 			int32				fMixBufferFrameCount;
-			int32				fMixBufferChannelCount;
-			int32*				fMixBufferChannelTypes; //array
 			bool				fDoubleRateMixing;
 			bigtime_t			fDownstreamLatency;
 			MixerSettings*		fSettings;
 			AudioMixer*			fNode;
-			BBufferGroup*		fBufferGroup;
 			BTimeSource*		fTimeSource;
 			thread_id			fMixThread;
 			sem_id				fMixThreadWaitSem;

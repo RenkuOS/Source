@@ -8,13 +8,66 @@
 
 #include "Device.h"
 
+#include <AutoLock.h>
 #include <kernel.h>
 #include <usb/USB_audio.h>
 
 #include "Driver.h"
 #include "Settings.h"
 
+#include <usb_ioctl.h>
 
+
+// Does this device have ANY isochronous endpoint?
+//
+// The driver registers as a wildcard (register_driver() with a
+// supportDescriptorCount of 0, which USB3.h documents as "notify me about any
+// device"), so the constructor below runs for every device on the bus: hubs,
+// root hubs and keyboards included. This is how it avoids sending requests
+// meant for audio devices to all of those.
+static bool
+has_isochronous_endpoint(usb_device device)
+{
+	const usb_device_descriptor* deviceDescriptor
+		= gUSBModule->get_device_descriptor(device);
+	if (deviceDescriptor == NULL)
+		return false;
+
+	// Bounded by num_configurations rather than looping until NULL: a stack that
+	// never returned NULL would spin inside the device_added hook forever.
+	for (uint8 configIndex = 0;
+			configIndex < deviceDescriptor->num_configurations; configIndex++) {
+		const usb_configuration_info* config
+			= gUSBModule->get_nth_configuration(device, configIndex);
+		if (config == NULL)
+			continue;
+
+		for (size_t i = 0; i < config->interface_count; i++) {
+			const usb_interface_list* interfaceList = &config->interface[i];
+
+			// Every ALTERNATE, not just the active one. An audio or video
+			// streaming interface parks on alt 0 with no endpoints at all and
+			// exposes its isochronous endpoint only on a higher alternate, so
+			// checking `active` alone would miss precisely the devices this
+			// is for.
+			for (size_t j = 0; j < interfaceList->alt_count; j++) {
+				const usb_interface_info* interface = &interfaceList->alt[j];
+				for (size_t k = 0; k < interface->endpoint_count; k++) {
+					const usb_endpoint_descriptor* endpoint
+						= interface->endpoint[k].descr;
+					if (endpoint == NULL)
+						continue;
+					if ((endpoint->attributes & USB_ENDPOINT_ATTR_MASK)
+							== USB_ENDPOINT_ATTR_ISOCHRONOUS) {
+						return true;
+					}
+				}
+			}
+		}
+	}
+
+	return false;
+}
 
 
 Device::Device(usb_device device)
@@ -22,7 +75,9 @@ Device::Device(usb_device device)
 	fStatus(B_ERROR),
 	fOpen(false),
 	fRemoved(false),
+	fGainsInitialized(false),
 	fDevice(device),
+	fHighSpeed(false),
 	fNonBlocking(false),
 	fAudioControl(this),
 	fFeedbackFrames(0),
@@ -33,6 +88,10 @@ Device::Device(usb_device device)
 	fFeedbackRingTail(0),
 	fBuffersReadySem(-1)
 {
+	// First, so that the destructor can always destroy it, whichever of the
+	// early returns below the constructor takes.
+	mutex_init(&fStreamLock, DRIVER_NAME " streams");
+
 	fProductName[0] = '\0';
 	fInstanceIndex = 0;
 
@@ -48,7 +107,7 @@ Device::Device(usb_device device)
 	fProductID = deviceDescriptor->product_id;
 	fUSBVersion = deviceDescriptor->usb_version;
 
-	_ReadProductName();
+	fHighSpeed = _DetectHighSpeed(deviceDescriptor);
 
 	// UAC1 (full-speed) and UAC2 (high-speed) are both handled: the class-
 	// specific descriptor layout is selected per entity by the AudioControl
@@ -65,6 +124,14 @@ Device::Device(usb_device device)
 	if (_SetupEndpoints() != B_OK)
 		return;
 
+	// Only now that the device has proven to be audio. This constructor runs
+	// for EVERY device on the bus (the driver registers as a wildcard), and
+	// _SetupEndpoints() sends nothing to a device without audio interfaces --
+	// the name lookup, which ran before it until 2026-10-02, sent a string
+	// descriptor request to every hub and keyboard, and some refused it (three
+	// STALLs on xHCI and UHCI errors on a wireless keyboard, each boot).
+	_ReadProductName();
+
 	// must be set in derived class constructor
 	fStatus = B_OK;
 }
@@ -80,6 +147,8 @@ Device::~Device()
 
 	if (fBuffersReadySem > B_OK)
 		delete_sem(fBuffersReadySem);
+
+	mutex_destroy(&fStreamLock);
 }
 
 
@@ -151,6 +220,91 @@ Device::_ReadLangIds(uint16* langs, uint32 maxCount)
 		langs[count++] = raw[i] | ((uint16)raw[i + 1] << 8);
 
 	return count;
+}
+
+
+/*	Decide whether the device runs at high speed. bcdUSB is NOT that: it is the
+	spec revision the device claims, and many full-speed devices claim 2.0.
+	This driver used "bcdUSB >= 0x0200" as "high speed" everywhere, so such a
+	device got microframe-sized packets (1/8 of the data per 1 ms frame) and
+	ASAP queueing instead of frame chaining. Measured 2026-09-30 with the Samson
+	StudioGT monitors (17a0:0210, bcdUSB 2.0, full speed): a 30 s tone rendered
+	172,872 of 1,323,000 frames on xHCI and 648,270 on UHCI, zero errors
+	logged, audibly chopped.
+
+	The bus manager knows the speed the device is connected at; ask it first
+	(USB_IOCTL_GET_DEVICE_SPEED, headers/private/drivers/usb_ioctl.h). That
+	sends nothing to the device. A bus manager without the query answers
+	B_DEV_INVALID_IOCTL, and then the standard descriptors decide, in order of
+	certainty:
+	 1. bcdUSB < 2.0: the device cannot do high speed.
+	 2. bMaxPacketSize0 != 64: USB 2.0 9.6.1 requires exactly 64 at high speed.
+	 3. GET_DESCRIPTOR(DEVICE_QUALIFIER) fails: a full-speed-only device that
+	    reports 2.0 must answer that request with a Request Error (9.6.2).
+	 4. Otherwise assume high speed. This misjudges a high-speed-capable
+	    device connected at full speed (e.g. on a UHCI/OHCI port), which only
+	    the bus manager can tell apart.
+
+	SuperSpeed devices encode bMaxPacketSize0 as an exponent (9 = 512 bytes)
+	and are serviced in 125 us intervals like high speed, so they take the
+	high-speed path.
+
+	The constructor runs for EVERY device on the bus (the driver registers as
+	a wildcard), so nothing is sent to a device without an isochronous
+	endpoint: without that check, the qualifier request went to every root
+	hub, hub and keyboard. */
+bool
+Device::_DetectHighSpeed(const usb_device_descriptor* descriptor)
+{
+	uint32 speed = (uint32)fDevice;
+	if (gUSBModule->usb_ioctl(USB_IOCTL_GET_DEVICE_SPEED, &speed,
+			sizeof(speed)) == B_OK) {
+		// 0 low, 1 full, 2 high, 3+ SuperSpeed (see the header).
+		bool highSpeed = speed >= 2;
+		if (!highSpeed && descriptor->usb_version >= 0x0200
+				&& has_isochronous_endpoint(fDevice)) {
+			dprintf("usb_audio: %04x:%04x reports USB %d.%d but is connected"
+				" at %s speed -- running it as full speed\n", fVendorID,
+				fProductID, fUSBVersion >> 8, (fUSBVersion >> 4) & 0xf,
+				speed == 0 ? "low" : "full");
+		}
+		return highSpeed;
+	}
+
+	if (descriptor->usb_version < 0x0200)
+		return false;
+
+	if (descriptor->usb_version >= 0x0300
+		&& descriptor->max_packet_size_0 == 9)
+		return true;
+
+	if (!has_isochronous_endpoint(fDevice))
+		return false;
+
+	if (descriptor->max_packet_size_0 != 64) {
+		dprintf("usb_audio: %04x:%04x reports USB %d.%d but its control "
+			"endpoint is %u bytes -- running it as full speed\n",
+			fVendorID, fProductID, fUSBVersion >> 8, (fUSBVersion >> 4) & 0xf,
+			(unsigned)descriptor->max_packet_size_0);
+		return false;
+	}
+
+	// USB_DESCRIPTOR_DEVICE_QUALIFIER is not defined in USB_spec.h.
+	const uint8 kDeviceQualifierDescriptor = 0x06;
+	uint8 qualifier[10];
+	size_t actualLength = 0;
+	status_t status = gUSBModule->get_descriptor(fDevice,
+		kDeviceQualifierDescriptor, 0, 0, qualifier, sizeof(qualifier),
+		&actualLength);
+	if (status != B_OK || actualLength < 2) {
+		dprintf("usb_audio: %04x:%04x reports USB %d.%d but has no device "
+			"qualifier (%s) -- running it as full speed\n",
+			fVendorID, fProductID, fUSBVersion >> 8, (fUSBVersion >> 4) & 0xf,
+			strerror(status));
+		return false;
+	}
+
+	return true;
 }
 
 
@@ -252,6 +406,17 @@ Device::Open(uint32 flags)
 	if (fRemoved)
 		return B_ERROR;
 
+	// Unmute and open the hardware audio path (some devices power up muted;
+	// see InitHardwareGains) at the first open after an attach. Until
+	// 2026-10-02 this ran in _SetupEndpoints(), i.e. inside device_added and
+	// so inside the legacy driver load, where every request a device answers
+	// slowly holds up the loading of every other driver: seven STALLed volume
+	// and qualifier requests on xHCI once delayed PS/2 input by 36 s at boot.
+	if (!fGainsInitialized) {
+		fAudioControl.InitHardwareGains();
+		fGainsInitialized = true;
+	}
+
 	status_t result = StartDevice();
 	if (result != B_OK)
 		return result;
@@ -321,32 +486,38 @@ Device::Control(uint32 op, void* buffer, size_t length)
 	if (fRemoved && op != B_MULTI_BUFFER_EXCHANGE)
 		return B_DEV_NOT_READY;
 
+	// The requests that rebuild, stop or read the geometry of the streams'
+	// buffers are serialised with each other and with the buffer exchange,
+	// which takes fStreamLock itself (around everything but its wait). See
+	// fStreamLock. Mix and description requests do not touch the streams.
+	const bool lockStreams = op == B_MULTI_SET_GLOBAL_FORMAT
+		|| op == B_MULTI_GET_GLOBAL_FORMAT
+		|| op == B_MULTI_SET_ENABLED_CHANNELS
+		|| op == B_MULTI_GET_BUFFERS
+		|| op == B_MULTI_SET_BUFFERS
+		|| op == B_MULTI_GET_BUFFER_FRAMES
+		|| op == B_MULTI_BUFFER_FORCE_STOP;
+	MutexLocker streamLocker(&fStreamLock, false, lockStreams);
+
 	switch (op) {
 		case B_MULTI_GET_DESCRIPTION:
 		{
+			// _MultiGetDescription() copies the channel entries straight to
+			// the caller's array, as many as it asked for, so that array
+			// must be in user space.
 			multi_description description;
-			multi_channel_info channels[16];
-			multi_channel_info* originalChannels;
-
 			if (user_memcpy(&description, buffer, sizeof(multi_description))
 					!= B_OK)
 				return B_BAD_ADDRESS;
-
-			originalChannels = description.channels;
-			description.channels = channels;
-			if (description.request_channel_count > 16)
-				description.request_channel_count = 16;
+			if (description.request_channel_count > 0
+					&& !IS_USER_ADDRESS(description.channels))
+				return B_BAD_ADDRESS;
 
 			status_t status = _MultiGetDescription(&description);
 			if (status != B_OK)
 				return status;
 
-			description.channels = originalChannels;
-			if (user_memcpy(buffer, &description, sizeof(multi_description))
-					!= B_OK)
-				return B_BAD_ADDRESS;
-			return user_memcpy(originalChannels, channels,
-				sizeof(multi_channel_info) * description.request_channel_count);
+			return user_memcpy(buffer, &description, sizeof(multi_description));
 		}
 		case B_MULTI_GET_EVENT_INFO:
 			TRACE(ERR, "B_MULTI_GET_EVENT_INFO n/i\n");
@@ -361,58 +532,43 @@ Device::Control(uint32 op, void* buffer, size_t length)
 			return B_ERROR;
 
 		case B_MULTI_GET_ENABLED_CHANNELS:
+		case B_MULTI_SET_ENABLED_CHANNELS:
 		{
 			multi_channel_enable enable;
-			uint32 enable_bits;
-			uchar* orig_enable_bits;
-
 			if (user_memcpy(&enable, buffer, sizeof(enable)) != B_OK
 					|| !IS_USER_ADDRESS(enable.enable_bits)) {
 				return B_BAD_ADDRESS;
 			}
 
-			orig_enable_bits = enable.enable_bits;
-			enable.enable_bits = (uchar*)&enable_bits;
-			status_t status = _MultiGetEnabledChannels(&enable);
-			if (status != B_OK)
-				return status;
+			// The streams set or test one bit per channel, numbered across
+			// all of them, and the caller's array holds a bit for each of
+			// those channels. Bounce through a buffer of that size: a fixed
+			// one is overrun on a device with more channels than it holds.
+			size_t size = _EnableBitsSize();
+			uchar* bits = (uchar*)calloc(1, max_c(size, 1));
+			if (bits == NULL)
+				return B_NO_MEMORY;
 
-			enable.enable_bits = orig_enable_bits;
-			if (user_memcpy(enable.enable_bits, &enable_bits,
-					sizeof(enable_bits)) != B_OK
-				|| user_memcpy(buffer, &enable,
-					sizeof(multi_channel_enable)) != B_OK) {
-				return B_BAD_ADDRESS;
+			uchar* userBits = enable.enable_bits;
+			status_t status = B_OK;
+			if (op == B_MULTI_SET_ENABLED_CHANNELS
+					&& user_memcpy(bits, userBits, size) != B_OK)
+				status = B_BAD_ADDRESS;
+
+			if (status == B_OK) {
+				enable.enable_bits = bits;
+				status = op == B_MULTI_GET_ENABLED_CHANNELS
+					? _MultiGetEnabledChannels(&enable)
+					: _MultiSetEnabledChannels(&enable);
+				enable.enable_bits = userBits;
 			}
 
-			return B_OK;
-		}
-		case B_MULTI_SET_ENABLED_CHANNELS:
-		{
-			multi_channel_enable enable;
-			uint32 enable_bits;
-			uchar* orig_enable_bits;
+			if (status == B_OK && (user_memcpy(userBits, bits, size) != B_OK
+					|| user_memcpy(buffer, &enable, sizeof(enable)) != B_OK))
+				status = B_BAD_ADDRESS;
 
-			if (user_memcpy(&enable, buffer, sizeof(enable)) != B_OK
-				|| !IS_USER_ADDRESS(enable.enable_bits)) {
-				return B_BAD_ADDRESS;
-			}
-
-			orig_enable_bits = enable.enable_bits;
-			enable.enable_bits = (uchar*)&enable_bits;
-			status_t status = _MultiSetEnabledChannels(&enable);
-			if (status != B_OK)
-				return status;
-
-			enable.enable_bits = orig_enable_bits;
-			if (user_memcpy(enable.enable_bits, &enable_bits,
-					sizeof(enable_bits)) < B_OK
-				|| user_memcpy(buffer, &enable, sizeof(multi_channel_enable))
-					< B_OK) {
-				return B_BAD_ADDRESS;
-			}
-
-			return B_OK;
+			free(bits);
+			return status;
 		}
 		case B_MULTI_GET_GLOBAL_FORMAT:
 		{
@@ -452,11 +608,23 @@ Device::Control(uint32 op, void* buffer, size_t length)
 			if (user_memcpy(&info, buffer, sizeof(multi_mix_value_info)) != B_OK)
 				return B_BAD_ADDRESS;
 
+			// The count sizes the buffer below and comes straight from
+			// userland, as does the array pointer.
+			if (info.item_count < 0 || info.item_count > kMaxMixValues)
+				return B_BAD_VALUE;
+			if (!IS_USER_ADDRESS(info.values))
+				return B_BAD_ADDRESS;
+
 			multi_mix_value* originalValues = info.values;
 			size_t mixValueSize = info.item_count * sizeof(multi_mix_value);
-			multi_mix_value* values = (multi_mix_value*)alloca(mixValueSize);
-			if (user_memcpy(values, info.values, mixValueSize) != B_OK)
+			multi_mix_value* values
+				= (multi_mix_value*)malloc(max_c(mixValueSize, 1));
+			if (values == NULL)
+				return B_NO_MEMORY;
+			if (user_memcpy(values, info.values, mixValueSize) != B_OK) {
+				free(values);
 				return B_BAD_ADDRESS;
+			}
 			info.values = values;
 
 			status_t status;
@@ -464,10 +632,11 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				status = _MultiGetMix(&info);
 			else
 				status = _MultiSetMix(&info);
-			if (status != B_OK)
-				return status;
 			// the multi_mix_value_info is not modified
-			return user_memcpy(originalValues, values, mixValueSize);
+			if (status == B_OK)
+				status = user_memcpy(originalValues, values, mixValueSize);
+			free(values);
+			return status;
 		}
 
 		case B_MULTI_LIST_MIX_CHANNELS:
@@ -486,9 +655,15 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 
+			// The count sizes the buffer and comes from userland; the
+			// listing writes no more than that many.
+			if (info.control_count < 0 || info.control_count > kMaxMixControls)
+				return B_BAD_VALUE;
+			int32 userCount = info.control_count;
 			original_controls = info.controls;
-			allocSize = sizeof(multi_mix_control) * info.control_count;
-			controls = (multi_mix_control *)malloc(allocSize);
+			allocSize = sizeof(multi_mix_control) * userCount;
+			controls = (multi_mix_control *)calloc(max_c(userCount, 1),
+				sizeof(multi_mix_control));
 			if (controls == NULL)
 				return B_NO_MEMORY;
 
@@ -505,8 +680,13 @@ Device::Control(uint32 op, void* buffer, size_t length)
 				return status;
 			}
 
+			if (info.control_count < 0 || info.control_count > userCount) {
+				free(controls);
+				return B_BAD_VALUE;
+			}
 			info.controls = original_controls;
-			status = user_memcpy(info.controls, controls, allocSize);
+			status = user_memcpy(info.controls, controls,
+				sizeof(multi_mix_control) * info.control_count);
 			if (status == B_OK) {
 				status = user_memcpy(buffer, &info,
 					sizeof(multi_mix_control_info));
@@ -519,6 +699,28 @@ Device::Control(uint32 op, void* buffer, size_t length)
 		case B_MULTI_LIST_MIX_CONNECTIONS:
 			TRACE(ERR, "B_MULTI_LIST_MIX_CONNECTIONS n/i\n");
 			return B_ERROR;
+
+		case B_MULTI_GET_BUFFER_FRAMES:
+		{
+			multi_buffer_frames query;
+			if (length < sizeof(query)
+				|| user_memcpy(&query, buffer, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			query.playback_frames = 0;
+			query.record_frames = 0;
+			for (int i = 0; i < fStreams.Count(); i++) {
+				uint32 frames = fStreams[i]->BufferFramesFor(
+					query.request_frames);
+				if (fStreams[i]->IsInput()) {
+					if (query.record_frames == 0)
+						query.record_frames = frames;
+				} else if (query.playback_frames == 0)
+					query.playback_frames = frames;
+			}
+			if (user_memcpy(buffer, &query, sizeof(query)) != B_OK)
+				return B_BAD_ADDRESS;
+			return B_OK;
+		}
 
 		case B_MULTI_GET_BUFFERS:
 			// Fill out the struct for the first time; doesn't start anything.
@@ -577,10 +779,10 @@ Device::Control(uint32 op, void* buffer, size_t length)
 
 		case B_MULTI_SET_BUFFERS:
 		{
-			// Our client (the multi_audio media add-on) clones our buffer
-			// areas into its team and tells us its base addresses here
+			// A client that clones our buffer areas into its team (the
+			// stock multi_audio add-on does not) tells us its addresses here
 			// (informational - the client reads/writes the pages through its
-			// clone; the driver reads them through the original area VA).
+			// clone; the driver accesses them through its kernel clone).
 			// The layout inside the area is unchanged - we only need
 			// buffer[0][0].base per direction.
 			multi_buffer_list list;
@@ -767,6 +969,17 @@ Device::CompareAndReattach(usb_device device)
 	if (result != B_OK)
 		return result;
 
+	// The replugged device was power cycled, so its gains are back at their
+	// power-up state. Program them now, while fRemoved still keeps the media
+	// node from restarting the streams, rather than in the Open() below.
+	// Only a device that was open gets this here; one that was not is
+	// programmed by its next Open().
+	fGainsInitialized = false;
+	if (fOpen) {
+		fAudioControl.InitHardwareGains();
+		fGainsInitialized = true;
+	}
+
 	// Every stream now holds the new device's endpoint handles; let the next
 	// buffer exchange start them. OnReattach() has already un-parked them.
 	// Open() below refuses a removed device, so this must come first.
@@ -846,7 +1059,7 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 		USBTerminal.PushBack(fAudioControl.Find(fStreams[i]->TerminalLink()));
 
 		fAudioControl.GetChannelsDescription(Channels, &Description, USBTerminal,
-			fStreams[i]->IsInput());
+			fStreams[i]->IsInput(), fStreams[i]->ChannelCount());
 		fStreams[i]->GetFormatsAndRates(&Description);
 	}
 
@@ -880,7 +1093,14 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 					Description.input_rates, Description.output_rates);
 			}
 			Description.input_rates = common;
-			Description.output_rates = common;
+			// B_SR_SAME_AS_INPUT: the hmulti add-on then offers ONE "Input &
+			// Output" rate and sets both halves to it (MultiAudioNode.cpp; the
+			// stock ice1712 driver does the same). Without it the add-on keeps
+			// two rates, and a mismatch is still one click away: seen on the
+			// RMX2 2026-11-05, "Rate mismatch on shared clock 41: in 44100 /
+			// out 96000". The two SET_GLOBAL_FORMAT calls of a change (output,
+			// then input) are mismatched in between; the second one settles it.
+			Description.output_rates = common | B_SR_SAME_AS_INPUT;
 		} else {
 			// No rate both can do. Leave the lists alone rather than
 			// advertising nothing at all -- a device like that is already
@@ -890,6 +1110,15 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 				"%#010x); leaving both lists as they are.\n",
 				Description.input_rates, Description.output_rates);
 		}
+	} else if (Description.input_rates != 0
+			&& Description.input_rates == Description.output_rates
+			&& (Description.input_rates & (Description.input_rates - 1)) == 0) {
+		// One rate, the same both ways (UAC1 has no clock descriptors, so
+		// _SharedClockId() cannot tell): whatever the clocks, both halves can
+		// only ever run at that rate, so one "Input & Output" control is
+		// exact and there is nothing to mismatch. The DDJ-SR (24-bit) and the
+		// Hercules RMX (16-bit) are 44.1 kHz only in both directions.
+		Description.output_rates |= B_SR_SAME_AS_INPUT;
 	}
 
 	// Description.request_channel_count = channels + bus_channels;
@@ -900,9 +1129,13 @@ Device::_MultiGetDescription(multi_description* multiDescription)
 			sizeof(multi_description)) != B_OK)
 		return B_BAD_ADDRESS;
 
-	if (user_memcpy(multiDescription->channels,
-			&Channels[0], sizeof(multi_channel_info) * min_c(Channels.Count(),
-			Description.request_channel_count)) != B_OK)
+	// Hand out as many entries as the caller has room for. The counts above
+	// still describe every channel, so a caller that asked for too few can
+	// see that and ask again.
+	int32 copyCount = min_c(Channels.Count(),
+		max_c(Description.request_channel_count, 0));
+	if (copyCount > 0 && user_memcpy(Description.channels, &Channels[0],
+			sizeof(multi_channel_info) * copyCount) != B_OK)
 		return B_BAD_ADDRESS;
 
 	return B_OK;
@@ -947,6 +1180,23 @@ Device::TraceMultiDescription(multi_description* Description,
 
 	TRACE(API, "request_channel_count:%d\n\n",
 		Description->request_channel_count);
+}
+
+
+// Bytes in a multi_channel_enable bitmap for this device: one bit for each
+// channel of each stream, numbered in stream order, as
+// Stream::GetEnabledChannels() and SetEnabledChannels() count them.
+size_t
+Device::_EnableBitsSize()
+{
+	size_t channels = 0;
+	for (int i = 0; i < fStreams.Count(); i++) {
+		AudioChannelCluster* cluster = fStreams[i]->ChannelCluster();
+		if (cluster != NULL)
+			channels += cluster->ChannelsCount();
+	}
+
+	return (channels + 7) / 8;
 }
 
 
@@ -1029,6 +1279,58 @@ Device::_SharedClockId()
 	}
 
 	return shared;
+}
+
+
+// Arm every stream of a fresh run before any of them starts (UAC2 only; see
+// Stream::_ArmClockAndActivate). All streaming interfaces go to alternate 0,
+// each clock is programmed once, then every interface gets its active
+// alternate, and only after that do the streams queue transfers. No interface
+// is switched while a stream of the device is running.
+void
+Device::_ArmStreams()
+{
+	if (fAudioControl.SpecReleaseNumber() < 0x200)
+		return;
+
+	const int count = fStreams.Count();
+	if (count == 0)
+		return;
+
+	bool arm[count];
+	for (int i = 0; i < count; i++) {
+		arm[i] = !(gSkipInputStreams && fStreams[i]->IsInput())
+			&& fStreams[i]->ReadyToStart();
+	}
+
+	for (int i = 0; i < count; i++) {
+		if (arm[i])
+			fStreams[i]->ParkAlternate();
+	}
+
+	uint8 programmed[count];
+	int programmedCount = 0;
+	for (int i = 0; i < count; i++) {
+		if (!arm[i])
+			continue;
+		uint8 clockId = fAudioControl.ClockSourceIdForTerminal(
+			fStreams[i]->TerminalLink());
+		bool done = false;
+		for (int j = 0; j < programmedCount; j++)
+			done = done || programmed[j] == clockId;
+		if (done)
+			continue;
+		// A stream without a clock (clockId 0) gets its own attempt, which
+		// logs why it fails, as it did when each stream armed itself.
+		if (clockId != 0)
+			programmed[programmedCount++] = clockId;
+		fStreams[i]->ProgramClock();
+	}
+
+	for (int i = 0; i < count; i++) {
+		if (arm[i] && fStreams[i]->ActivateAlternate() == B_OK)
+			fStreams[i]->SetArmed();
+	}
 }
 
 
@@ -1212,6 +1514,16 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 	if (fRemoved)
 		return B_CANCELED;
 
+	// Released for the wait below, and taken again for the report after it.
+	MutexLocker streamLocker(&fStreamLock);
+
+	// A stream the transfer-error cap stopped gets a few more chances (see
+	// Stream::RetryAfterErrorPark()). This comes before the arming below, so
+	// that a retried stream with nothing else running is armed like any fresh
+	// run.
+	for (int i = 0; i < fStreams.Count(); i++)
+		fStreams[i]->RetryAfterErrorPark();
+
 	// A fresh run starts when no stream is running (the first exchange after
 	// open, a force-stop or a format change). Drop whatever the previous run
 	// left behind before starting: ready-buffer tokens released after its
@@ -1227,6 +1539,8 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 			;
 		atomic_set(&fFeedbackRingHead, 0);
 		atomic_set(&fFeedbackRingTail, 0);
+
+		_ArmStreams();
 	}
 
 	for (int i = 0; i < fStreams.Count(); i++) {
@@ -1278,8 +1592,27 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 			TRACE(ERR, "Buffer exchange with no running stream; every stream is "
 				"parked or failed to start.\n");
 		}
+
+		// The media node stops its output thread on B_DEV_NOT_READY, and
+		// then nothing would ever call us to retry a stream that is waiting
+		// for one. So wait for the retry instead (no longer than the
+		// completion wait below can take) and report a transient error: the
+		// node tolerates many of those in a row, and calls again.
+		bigtime_t retryIn = B_INFINITE_TIMEOUT;
+		for (int i = 0; i < fStreams.Count(); i++) {
+			bigtime_t streamRetryIn = fStreams[i]->ErrorParkRetryIn();
+			if (streamRetryIn < retryIn)
+				retryIn = streamRetryIn;
+		}
+		if (retryIn != B_INFINITE_TIMEOUT) {
+			streamLocker.Unlock();
+			snooze(max_c(retryIn, 1000));
+			return B_TIMED_OUT;
+		}
 		return B_DEV_NOT_READY;
 	}
+
+	streamLocker.Unlock();
 
 	// Bounded wait instead of forever, so a completion stall shows up in the
 	// syslog (and the media node gets an error instead of a wedged thread).
@@ -1305,6 +1638,7 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 	if (fRemoved)
 		return B_CANCELED;
 
+	streamLocker.Lock();
 	status = B_ERROR;
 	for (int i = 0; i < fStreams.Count(); i++) {
 		if (fStreams[i]->ExchangeBuffer(&Info)) {
@@ -1312,6 +1646,7 @@ Device::_MultiBufferExchange(multi_buffer_info* multiInfo)
 			break;
 		}
 	}
+	streamLocker.Unlock();
 
 	if (status != B_OK) {
 		TRACE(ERR, "Error processing buffers:%08x.\n", status);
@@ -1363,7 +1698,7 @@ Device::TraceListMixControls(multi_mix_control_info* Info)
 	TRACE(MIX, "control_count:%d\n.", Info->control_count);
 
 	int32 i = 0;
-	while (Info->controls[i].id > 0) {
+	while (i < Info->control_count && Info->controls[i].id > 0) {
 		multi_mix_control &c = Info->controls[i];
 		TRACE(MIX, "id:%#08x\n",		c.id);
 		TRACE(MIX, "flags:%#08x\n",	c.flags);
@@ -1483,9 +1818,8 @@ Device::_SetupEndpoints()
 			fStreams[i]->OnSetConfiguration(fDevice, config);
 		}
 
-		// Unmute and open the hardware audio path; some devices power up
-		// muted (see InitHardwareGains). Done on replug too.
-		fAudioControl.InitHardwareGains();
+		// The hardware gains are initialised at the first open, not here --
+		// see Device::Open().
 
 		return B_OK;
 	}

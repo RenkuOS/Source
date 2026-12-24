@@ -6,6 +6,8 @@
 
 #include "ShortAttribute.h"
 
+#include "Utility.h"
+
 
 ShortAttribute::ShortAttribute(Inode* inode)
 	:
@@ -35,6 +37,20 @@ ShortAttribute::AShortFormEntry*
 ShortAttribute::_FirstEntry()
 {
 	return (AShortFormEntry*) ((char*) fHeader + sizeof(AShortFormHeader));
+}
+
+
+/*!	Checks that the whole entry lies inside the attribute fork, which
+	ends with the inode.
+*/
+bool
+ShortAttribute::_EntryFits(AShortFormEntry* entry)
+{
+	char* forkEnd = fInode->Buffer() + fInode->GetVolume()->InodeSize();
+	if ((char*)entry + offsetof(AShortFormEntry, nameval) > forkEnd)
+		return false;
+	return (char*)entry + offsetof(AShortFormEntry, nameval)
+		+ _DataLength(entry) <= forkEnd;
 }
 
 
@@ -81,7 +97,7 @@ ShortAttribute::Stat(attr_cookie* cookie, struct stat& stat)
 
 	// We have valid attribute entry to stat
 	stat.st_type = B_XATTR_TYPE;
-	stat.st_size = _DataLength(fEntry);
+	stat.st_size = fEntry->valuelen;
 
 	return B_OK;
 }
@@ -105,15 +121,22 @@ ShortAttribute::Read(attr_cookie* cookie, off_t pos, uint8* buffer, size_t* leng
 	if (status != B_OK)
 		return status;
 
+	if (pos >= fEntry->valuelen) {
+		*length = 0;
+		return B_OK;
+	}
+
 	if (pos + *length > fEntry->valuelen)
 		lengthToRead = fEntry->valuelen - pos;
 	else
 		lengthToRead = *length;
 
-	char* ptrToOffset = (char*) fHeader + sizeof(AShortFormHeader)
-		+ 3 * sizeof(uint8) + fEntry->namelen;
+	// The value follows the name of the entry Lookup() found
+	char* ptrToOffset = (char*)fEntry + 3 * sizeof(uint8) + fEntry->namelen
+		+ pos;
 
-	memcpy(buffer, ptrToOffset, lengthToRead);
+	if (user_memcpy(buffer, ptrToOffset, lengthToRead) != B_OK)
+		return B_BAD_ADDRESS;
 
 	*length = lengthToRead;
 
@@ -129,7 +152,12 @@ ShortAttribute::GetNext(char* name, size_t* nameLength)
 	AShortFormEntry* entry = _FirstEntry();
 	uint16 curOffset = 1;
 	for (int i = 0; i < fHeader->count; i++) {
+		if (!_EntryFits(entry))
+			return B_BAD_DATA;
+
 		if (curOffset > fLastEntryOffset) {
+			if ((size_t)entry->namelen + 1 > *nameLength)
+				return B_BUFFER_OVERFLOW;
 
 			fLastEntryOffset = curOffset;
 
@@ -141,8 +169,9 @@ ShortAttribute::GetNext(char* name, size_t* nameLength)
 			TRACE("Entry found name : %s, namelength : %ld", name, *nameLength);
 			return B_OK;
 		}
-		entry = (AShortFormEntry*)((char*)entry + 3 * sizeof(uint8) + _DataLength(entry));
-		curOffset += 3 * sizeof(uint8) + _DataLength(entry);
+		uint32 entrySize = 3 * sizeof(uint8) + _DataLength(entry);
+		entry = (AShortFormEntry*)((char*)entry + entrySize);
+		curOffset += entrySize;
 	}
 
 	return B_ENTRY_NOT_FOUND;
@@ -156,12 +185,11 @@ ShortAttribute::Lookup(const char* name, size_t* nameLength)
 
 	AShortFormEntry* entry = _FirstEntry();
 
-	int status;
-
 	for (int i = 0; i < fHeader->count; i++) {
-		char* PtrToOffset = (char*)entry + 3 * sizeof(uint8);
-		status = strncmp(name, PtrToOffset, *nameLength);
-		if (status == 0) {
+		if (!_EntryFits(entry))
+			return B_BAD_DATA;
+		char* ptrToOffset = (char*)entry + 3 * sizeof(uint8);
+		if (xfs_name_comp(name, *nameLength, ptrToOffset, entry->namelen)) {
 			fEntry = entry;
 			return B_OK;
 		}

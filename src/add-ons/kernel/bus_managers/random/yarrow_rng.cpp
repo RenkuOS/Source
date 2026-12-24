@@ -10,6 +10,7 @@
 
 #include <stdlib.h>
 #include <thread.h>
+#include <util/Random.h>
 
 
 //#define TRACE_DRIVER
@@ -149,6 +150,15 @@ reseed(ch_randgen *prandgen, const uint32 initTimes)
 	OCTET x, y;
 
 	x.Q[0] = 0;
+
+	// Seed values from the CPU's random number instructions first, if it has
+	// working ones: unlike the timing below, they are real entropy.
+	for (i = 4 * initTimes; i; i--) {
+		uint64 value;
+		if (!hardware_random_value(&value))
+			break;
+		chseed(prandgen, value);
+	}
 
 	for (j = initTimes; j; j--) {
 		for (i = NK * initTimes; i; i--) {
@@ -295,6 +305,15 @@ yarrow_init()
 	sRandomEnv = new_chrand(8);
 	if (sRandomEnv == NULL)
 		return B_NO_MEMORY;
+
+	// The kernel's secure_get_random() has no generator of its own.
+	for (int i = 0; i < 4; i++)
+		secure_random_add_entropy(chrand(sRandomEnv));
+
+	uint64 value;
+	dprintf("random: %s\n", hardware_random_value(&value)
+		? "seeded from the CPU's random number instructions"
+		: "no CPU random number instructions, seeded from timing only");
 	return B_OK;
 }
 
@@ -319,6 +338,7 @@ yarrow_rng_read(void* cookie, void *_buffer, size_t *_numBytes)
 	if (sRandomCount >= NK/8) {
 		sRandomCount = 0;
 		reseed(sRandomEnv, 1);
+		secure_random_add_entropy(chrand(sRandomEnv));
 	}
 
 	/* ToDo: Yes, i know this is not the way we should do it. What we really should do is
@@ -365,4 +385,5 @@ yarrow_enqueue_randomness(const uint64 value)
 {
 	CALLED();
 	chseed(sRandomEnv, value);
+	secure_random_add_entropy(value);
 }

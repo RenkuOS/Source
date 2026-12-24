@@ -41,6 +41,12 @@ class XHCIRootHub;
 // Maximum number of deferred endpoint recovery requests queued at once.
 #define XHCI_MAX_RECOVERY_REQUESTS	32
 
+// How many transfers in a row may halt an endpoint with an error other than
+// a stall and have it reset at once; after that, only when the last reset
+// is XHCI_HALT_RECOVERY_INTERVAL ago. See _MayRecoverHaltedEndpoint().
+#define XHCI_MAX_HALT_RECOVERIES	3
+#define XHCI_HALT_RECOVERY_INTERVAL	50000
+
 
 struct xhci_td : public DoublyLinkedListLinkImpl<xhci_td> {
 	xhci_trb*	trbs;
@@ -86,12 +92,19 @@ struct xhci_endpoint {
 	phys_addr_t		lastFailedTrb;
 	uint32			failureCount;
 	uint32			validationCount;
+
+	// Transfers in a row that halted on a transaction error or babble, and
+	// when the last of them was reset; finisher thread only.
+	uint8			halt_errors;
+	bigtime_t		last_halt_recovery;
 };
 
 
 struct xhci_device {
 	uint8 slot;
 	uint8 address;
+	uint8 rh_port;	// root hub port the device is reached through
+	uint32 route;	// route string, see xhci_child_route()
 	area_id trb_area;
 	phys_addr_t trb_addr;
 	struct xhci_trb *trbs; // [XHCI_MAX_ENDPOINTS - 1][XHCI_ENDPOINT_RING_SIZE]
@@ -103,6 +116,9 @@ struct xhci_device {
 	area_id device_ctx_area;
 	phys_addr_t device_ctx_addr;
 	struct xhci_device_ctx *device_ctx;
+
+	// A recovery command for this device timed out; finisher thread only.
+	bool recovery_timed_out;
 
 	xhci_endpoint endpoints[XHCI_MAX_ENDPOINTS - 1];
 };
@@ -133,7 +149,7 @@ public:
 
 	virtual	Device *			AllocateDevice(Hub *parent,
 									int8 hubAddress, uint8 hubPort,
-									usb_speed speed);
+									uint8 parentPort, usb_speed speed);
 	virtual	void				FreeDevice(Device *device);
 
 			// Port operations for root hub
@@ -149,6 +165,7 @@ private:
 			// Controller resets
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
+			bool				_ControllerGone();
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);
@@ -164,6 +181,8 @@ private:
 									usb_speed speed, uint8 maxBurst,
 									uint16 bytesPerInterval);
 			uint8				_GetEndpointState(xhci_endpoint* ep);
+			bool				_MayRecoverHaltedEndpoint(
+									xhci_endpoint* endpoint);
 			void				_RecoverHaltedEndpoint(xhci_endpoint* ep);
 
 			status_t			_InsertEndpointForPipe(Pipe *pipe);
@@ -240,7 +259,8 @@ private:
 			// Operational register functions
 	inline	void				WriteOpReg(uint32 reg, uint32 value);
 	inline	uint32				ReadOpReg(uint32 reg);
-	inline	status_t			WaitOpBits(uint32 reg, uint32 mask, uint32 expected);
+	inline	status_t			WaitOpBits(uint32 reg, uint32 mask, uint32 expected,
+									bigtime_t timeout = 250000);
 
 			// Capability register functions
 	inline	uint32				ReadCapReg32(uint32 reg);
@@ -296,6 +316,8 @@ private:
 
 			sem_id				fCmdCompSem;
 			bool				fStopThreads;
+			int32				fGone;
+				// the controller has disappeared from the bus
 
 			// Root Hub
 			XHCIRootHub *		fRootHub;
@@ -304,6 +326,8 @@ private:
 			uint8				fPortCount;
 			uint8				fSlotCount;
 			usb_speed			fPortSpeeds[XHCI_MAX_PORTS];
+			bool				fPortGoneChange[XHCI_MAX_PORTS];
+				// a disconnect still to be reported after the controller left
 
 			// Scratchpad
 			uint32				fScratchpadCount;

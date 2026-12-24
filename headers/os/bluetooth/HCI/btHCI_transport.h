@@ -130,7 +130,8 @@ struct bluetooth_device : DoublyLinkedListLinkImpl<bluetooth_device> {
 	bt_hci_device_information*	info;
 	bt_hci_transport_hooks*		hooks;
 	uint16						mtu;
-
+	int32						aclRoom;
+		// ACL packets the driver still takes, -1: no limit
 };
 #else
 struct bluetooth_device;

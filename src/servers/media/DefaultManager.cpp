@@ -27,7 +27,12 @@
  */
 
 
-#define MAX_NODE_INFOS 10
+// This listed 10 live physical nodes at most, and a device found after the
+// tenth was invisible here. A device republished under a new name gets a new
+// node and the old one lives on (the FA-101 makes one per channel count
+// change), so a machine had 11 physical outputs, the newest FA-101 the
+// eleventh, and the default stayed on HD Audio.
+#define MAX_NODE_INFOS 64
 #define MAX_INPUT_INFOS 10
 
 const uint32 kMsgHeader = 'sepx';
@@ -58,6 +63,7 @@ DefaultManager::DefaultManager()
 	fTimeSource(-1),
 	fAudioMixer(-1),
 	fPhysicalAudioOutInputID(0),
+	fMsgListLock("default manager saved defaults"),
 	fRescanThread(-1),
 	fRescanRequested(0),
 	fRescanLock("rescan default manager"),
@@ -66,6 +72,20 @@ DefaultManager::DefaultManager()
 	strcpy(fPhysicalAudioOutInputName, "default");
 	for (int32 i = 0; i < 4; i++)
 		fUsingFallback[i] = false;
+	fAbsentCount = 0;
+	fPendingPresenceCount = 0;
+	fAudioOutAwayFrom = -1;
+	fAudioOutAwayInputID = 0;
+	fAudioOutAwayInputName[0] = '\0';
+	fAudioOutAwayWasFallback = false;
+	fAudioInAwayFrom = -1;
+	fAudioInAwayWasFallback = false;
+	fAudioOutPluggedIn = -1;
+	fAudioOutBefore = -1;
+	fAudioOutBeforeInputID = 0;
+	fAudioOutBeforeInputName[0] = '\0';
+	fAudioOutBeforeWasFallback = false;
+	fAudioOutDeclined = -1;
 	fBeginHeader[0] = 0xab00150b;
 	fBeginHeader[1] = 0x18723462;
 	fBeginHeader[2] = 0x00000002;
@@ -162,17 +182,32 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		kMsgTypeAudioIn, kMsgTypeAudioOut};
 	media_node_id media_node_ids[] = {fPhysicalVideoIn, fPhysicalVideoOut,
 		fPhysicalAudioIn, fPhysicalAudioOut};
+	int32 audioOutInputID = fPhysicalAudioOutInputID;
+	bool audioOutFallback = fUsingFallback[_TypeIndex(kMsgTypeAudioOut)];
+
+	// A device that took the sound over when it was plugged in is not the
+	// choice to keep: save the output it took the sound from, so that a
+	// boot without the device uses that one again.
+	if (fAudioOutPluggedIn >= 0 && fPhysicalAudioOut == fAudioOutPluggedIn
+		&& fAudioOutBefore >= 0) {
+		media_node_ids[3] = fAudioOutBefore;
+		audioOutInputID = fAudioOutBeforeInputID;
+		audioOutFallback = fAudioOutBeforeWasFallback;
+	}
+
 	for (uint32 i = 0; i < sizeof(default_types) / sizeof(default_types[0]);
 		i++) {
+		bool usingFallback = default_types[i] == kMsgTypeAudioOut
+			? audioOutFallback : fUsingFallback[_TypeIndex(default_types[i])];
 
 		// A fallback must not replace the saved preference, or one
 		// boot without the device forgets it for good -- and neither must
 		// having found no node at all, which this used to skip. Write back
 		// what was loaded instead.
-		BMessage* saved = _SavedDefault(default_types[i]);
-		if (saved != NULL && (media_node_ids[i] == -1
-				|| fUsingFallback[_TypeIndex(default_types[i])])) {
-			list.AddItem(new BMessage(*saved));
+		BMessage saved;
+		if (_SavedDefault(default_types[i], &saved)
+			&& (media_node_ids[i] == -1 || usingFallback)) {
+			list.AddItem(new BMessage(saved));
 			continue;
 		}
 
@@ -199,7 +234,7 @@ DefaultManager::SaveState(NodeManager *node_manager)
 		settings->AddInt32(kDefaultManagerAddon, info.addon);
 		settings->AddInt32(kDefaultManagerFlavorId, info.flavor_id);
 		settings->AddInt32(kDefaultManagerInput,
-			default_types[i] == kMsgTypeAudioOut ? fPhysicalAudioOutInputID : 0);
+			default_types[i] == kMsgTypeAudioOut ? audioOutInputID : 0);
 		settings->AddString(kDefaultManagerFlavorName, info.name);
 		settings->AddString(kDefaultManagerPath, path.Path());
 
@@ -227,10 +262,19 @@ DefaultManager::SaveState(NodeManager *node_manager)
 			return B_ERROR;
 		if (settings->Flatten(&file) < B_OK)
 			return B_ERROR;
-		delete settings;
 	}
 	if (file.Write(fEndHeader, sizeof(uint32)*3) < (int32)sizeof(uint32)*3)
 		return B_ERROR;
+
+	// What was written is the preference from now on. It was only read at
+	// start, so a default chosen later in Media was not known as saved: an
+	// output standing in for it was then taken for the saved one "present
+	// again", and the chosen one was never gone back to.
+	BAutolock locker(fMsgListLock);
+	for (int32 i = 0; i < fMsgList.CountItems(); i++)
+		delete (BMessage*)fMsgList.ItemAt(i);
+	fMsgList.MakeEmpty();
+	fMsgList.AddList(&list);
 
 	return B_OK;
 }
@@ -253,6 +297,7 @@ DefaultManager::Set(media_node_id node_id, const char *input_name,
 		case AUDIO_INPUT:
 			fPhysicalAudioIn = node_id;
 			fUsingFallback[_TypeIndex(kMsgTypeAudioIn)] = false;
+			fAudioInAwayFrom = -1;
 			return B_OK;
 		case VIDEO_OUTPUT:
 			fPhysicalVideoOut = node_id;
@@ -264,8 +309,22 @@ DefaultManager::Set(media_node_id node_id, const char *input_name,
 			if (fPhysicalAudioOut == node_id && fPhysicalAudioOutInputID == input_id)
 				return B_OK;
 
+			// Another output chosen while a plugged in device has the sound:
+			// that device no longer takes the sound over when it comes back
+			// (a short drop of a USB device looks the same as a replug),
+			// until it is chosen again.
+			if (fAudioOutPluggedIn >= 0 && node_id != fAudioOutPluggedIn)
+				fAudioOutDeclined = fAudioOutPluggedIn;
+			if (node_id == fAudioOutDeclined)
+				fAudioOutDeclined = -1;
+
 			fPhysicalAudioOut = node_id;
 			fUsingFallback[_TypeIndex(kMsgTypeAudioOut)] = false;
+			fAudioOutAwayFrom = -1;
+			// A choice in the Media preferences is final: unplugging a
+			// device does not bring back what was used before it.
+			fAudioOutPluggedIn = -1;
+			fAudioOutBefore = -1;
 			fPhysicalAudioOutInputID = input_id;
 			strcpy(fPhysicalAudioOutInputName,
 				input_name ? input_name : "<null>");
@@ -392,11 +451,28 @@ DefaultManager::_RescanThread()
 	BAutolock locker(fRescanLock);
 
 	while (atomic_and(&fRescanRequested, 0) != 0) {
+		// Devices that went away or came back since the last pass.
+		PendingPresence pending[kMaxAbsentNodes];
+		int32 pendingCount = fPendingPresenceCount;
+		memcpy(pending, fPendingPresence, sizeof(PendingPresence) * pendingCount);
+		fPendingPresenceCount = 0;
+
 		locker.Unlock();
+
+		for (int32 i = 0; i < pendingCount; i++)
+			_HandlePresence(pending[i].node, pending[i].present,
+				pending[i].pluggedIn);
 
 		// We do not search for the system time source,
 		// it should already exist
 		ASSERT(fSystemTimeSource != -1);
+
+		// A video node whose device was unplugged is released by
+		// media_addon_server; the default must not keep pointing to it, or
+		// the device would never become the default again when it comes
+		// back, as this only looks for a new one while there is none.
+		_ForgetGoneNode(&fPhysicalVideoOut);
+		_ForgetGoneNode(&fPhysicalVideoIn);
 
 		if (fPhysicalVideoOut == -1) {
 			_FindPhysical(&fPhysicalVideoOut, kMsgTypeVideoOut, false,
@@ -416,6 +492,29 @@ DefaultManager::_RescanThread()
 		if (fPhysicalAudioIn == -1)
 			_FindPhysical(&fPhysicalAudioIn, kMsgTypeAudioIn, true,
 				B_MEDIA_RAW_AUDIO);
+
+		// A default that only stands in for an absent saved device goes
+		// back to that device once it has a node, e.g. a USB sound card
+		// plugged in after the media services started. The mixer is
+		// reconnected to the new output below, live.
+		if (fPhysicalAudioOut != -1
+			&& fUsingFallback[_TypeIndex(kMsgTypeAudioOut)]) {
+			media_node_id saved = fPhysicalAudioOut;
+			_FindPhysical(&saved, kMsgTypeAudioOut, false, B_MEDIA_RAW_AUDIO,
+				true);
+			if (saved != fPhysicalAudioOut) {
+				fPhysicalAudioOut = saved;
+				fMixerConnected = false;
+			}
+		}
+		if (fPhysicalAudioIn != -1
+			&& fUsingFallback[_TypeIndex(kMsgTypeAudioIn)]) {
+			media_node_id saved = fPhysicalAudioIn;
+			_FindPhysical(&saved, kMsgTypeAudioIn, true, B_MEDIA_RAW_AUDIO,
+				true);
+			fPhysicalAudioIn = saved;
+		}
+
 		if (fAudioMixer == -1)
 			_FindAudioMixer();
 
@@ -455,7 +554,7 @@ DefaultManager::_RescanThread()
 
 void
 DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
-	bool isInput, media_type type)
+	bool isInput, media_type type, bool savedOnly, bool quiet)
 {
 	live_node_info info[MAX_NODE_INFOS];
 	media_format format;
@@ -471,7 +570,8 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 	// broke out only on a type match, so with no entry saved for THIS type it
 	// was left pointing at another type's entry, with msgDninfo never filled
 	// in -- and the uninitialised name then matched no device at all.
-	BMessage *msg = _SavedDefault(default_type);
+	BMessage savedMsg;
+	BMessage *msg = _SavedDefault(default_type, &savedMsg) ? &savedMsg : NULL;
 	if (msg != NULL) {
 		const char *name = NULL;
 		const char *path = NULL;
@@ -487,7 +587,8 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 			strlcpy(msgDninfo.name, name, sizeof(msgDninfo.name));
 		if (path)
 			msgPath = BPath(path);
-	}
+	} else if (savedOnly)
+		return;
 
 	format.type = type;
 	count = MAX_NODE_INFOS;
@@ -516,17 +617,30 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 	// name carries the instance suffix -- "#2" -- that tells identical
 	// devices apart); else the first real device, as when nothing is saved,
 	// marked as a fallback so SaveState() keeps the preference.
+	//
+	// And between those two, the same name from an add-on with the same file
+	// name in another directory. The add-on's path is where it was installed,
+	// not what it is: when an update moved hmulti_audio.media_addon from
+	// system non-packaged into its package, the device saved as the default
+	// was "not present" at every boot until it was picked again.
 	media_node_id exactMatch = -1;
 	media_node_id nameMatch = -1;
 	int32 nameMatchIndex = -1;
+	media_node_id leafMatch = -1;
+	int32 leafMatchIndex = -1;
 	int32 firstReal = -1;
 
 	for (int i = 0; i < count; i++) {
+		// An unplugged device keeps its node until it comes back; it can be
+		// neither restored nor stood in with.
+		if (_IsAbsent(info[i].node.node))
+			continue;
 		if (isAudio) {
 			if (isInput) {
 				if (0 == strcmp(info[i].name, "None In")) {
 					// we keep the Null audio driver if none else matchs
-					*id = info[i].node.node;
+					if (!savedOnly)
+						*id = info[i].node.node;
 					continue;
 				}
 				// skip the Firewire audio driver
@@ -535,9 +649,11 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 			} else {
 				if (0 == strcmp(info[i].name, "None Out")) {
 					// we keep the Null audio driver if none else matchs
-					*id = info[i].node.node;
-					if (msg)
-						fPhysicalAudioOutInputID = input_id;
+					if (!savedOnly) {
+						*id = info[i].node.node;
+						if (msg)
+							fPhysicalAudioOutInputID = input_id;
+					}
 					continue;
 				}
 				// skip the Firewire audio driver
@@ -555,17 +671,31 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 
 		dormant_node_info dninfo;
 		if (fRoster->GetDormantNodeFor(info[i].node, &dninfo) != B_OK) {
-			ERROR("Couldn't GetDormantNodeFor\n");
+			syslog(LOG_DEBUG, "media_server: no dormant node for \"%s\"\n",
+				info[i].name);
 			continue;
 		}
-		if (strcmp(dninfo.name, msgDninfo.name) != 0) {
-			ERROR("Doesn't match name\n");
+		if (strcmp(dninfo.name, msgDninfo.name) != 0)
 			continue;
-		}
 		BPath path;
-		if (gDormantNodeManager->FindAddOnPath(&path, dninfo.addon) != B_OK
-			|| path != msgPath) {
-			ERROR("Doesn't match : path\n");
+		if (gDormantNodeManager->FindAddOnPath(&path, dninfo.addon) != B_OK) {
+			syslog(LOG_DEBUG, "media_server: no add-on path for \"%s\"\n",
+				info[i].name);
+			continue;
+		}
+		if (path != msgPath) {
+			const char* leaf = path.Leaf();
+			const char* savedLeaf = msgPath.Leaf();
+			if (leaf != NULL && savedLeaf != NULL
+				&& strcmp(leaf, savedLeaf) == 0) {
+				if (leafMatch < 0) {
+					leafMatch = info[i].node.node;
+					leafMatchIndex = i;
+				}
+			} else {
+				syslog(LOG_DEBUG, "media_server: \"%s\" is from %s, not %s\n",
+					info[i].name, path.Path(), msgPath.Path());
+			}
 			continue;
 		}
 		if (dninfo.flavor_id == msgDninfo.flavor_id) {
@@ -578,11 +708,27 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 		}
 	}
 
+	if (exactMatch < 0 && nameMatch < 0 && leafMatch >= 0) {
+		nameMatch = leafMatch;
+		nameMatchIndex = leafMatchIndex;
+		BPath path;
+		dormant_node_info dninfo;
+		if (fRoster->GetDormantNodeFor(info[leafMatchIndex].node, &dninfo)
+				== B_OK
+			&& gDormantNodeManager->FindAddOnPath(&path, dninfo.addon)
+				== B_OK) {
+			syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" restored"
+				" from %s; it was saved from %s\n", isAudio ? "audio" : "video",
+				isInput ? "input" : "output", info[leafMatchIndex].name,
+				path.Path(), msgPath.Path());
+		}
+	}
+
 	const int32 typeIndex = _TypeIndex(default_type);
 
 	if (msg != NULL && (exactMatch >= 0 || nameMatch >= 0)) {
 		*id = exactMatch >= 0 ? exactMatch : nameMatch;
-		if (exactMatch < 0) {
+		if (exactMatch < 0 && nameMatch != leafMatch) {
 			syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" restored by"
 				" name; its flavor id moved from %" B_PRId32 "\n",
 				isAudio ? "audio" : "video", isInput ? "input" : "output",
@@ -591,12 +737,17 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 		if (isAudio && !isInput)
 			fPhysicalAudioOutInputID = input_id;
 		fUsingFallback[typeIndex] = false;
+		if (savedOnly) {
+			syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" is present"
+				" again; using it\n", isAudio ? "audio" : "video",
+				isInput ? "input" : "output", msgDninfo.name);
+		}
 		TRACE("Default physical %s %s restored!\n",
 			isAudio ? "audio" : "video", isInput ? "input" : "output");
 		return;
 	}
 
-	if (firstReal < 0) {
+	if (savedOnly || firstReal < 0) {
 		// Only "None" (if anything) was found; *id already says so.
 		return;
 	}
@@ -605,13 +756,15 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 	if (msg != NULL) {
 		// The saved device is not here. Use the first real one for this
 		// session, but keep the preference: the next start with the device
-		// present restores it. (Switching back when it is plugged in later
-		// needs the mixer rewired live, which this server cannot do.)
+		// present restores it, and so does _RescanThread() once it is
+		// plugged in.
 		fUsingFallback[typeIndex] = true;
-		syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" not present;"
-			" using \"%s\" until it is\n", isAudio ? "audio" : "video",
-			isInput ? "input" : "output", msgDninfo.name,
-			info[firstReal].name);
+		if (!quiet) {
+			syslog(LOG_NOTICE, "media_server: default %s %s \"%s\" not present;"
+				" using \"%s\" until it is\n", isAudio ? "audio" : "video",
+				isInput ? "input" : "output", msgDninfo.name,
+				info[firstReal].name);
+		}
 	} else
 		fUsingFallback[typeIndex] = false;
 	TRACE("Default physical %s %s \"%s\" created!\n",
@@ -633,18 +786,264 @@ DefaultManager::_TypeIndex(uint32 defaultType)
 }
 
 
-/*!	The saved default of \a defaultType as loaded at start, or NULL. */
-BMessage*
-DefaultManager::_SavedDefault(uint32 defaultType) const
+/*!	Copies the saved default of \a defaultType into \a _saved: a copy, as
+	SaveState() replaces the list while a rescan reads it.
+*/
+bool
+DefaultManager::_SavedDefault(uint32 defaultType, BMessage* _saved) const
 {
+	BAutolock locker(fMsgListLock);
 	for (int32 i = 0; i < fMsgList.CountItems(); i++) {
 		BMessage* msg = (BMessage*)fMsgList.ItemAt(i);
 		int32 msgType;
 		if (msg->FindInt32(kDefaultManagerType, &msgType) == B_OK
-			&& (uint32)msgType == defaultType)
-			return msg;
+			&& (uint32)msgType == defaultType) {
+			*_saved = *msg;
+			return true;
+		}
 	}
-	return NULL;
+	return false;
+}
+
+
+bool
+DefaultManager::_IsAbsent(media_node_id node) const
+{
+	for (int32 i = 0; i < fAbsentCount; i++) {
+		if (fAbsentNodes[i] == node)
+			return true;
+	}
+	return false;
+}
+
+
+void
+DefaultManager::_SetAbsent(media_node_id node, bool absent)
+{
+	for (int32 i = 0; i < fAbsentCount; i++) {
+		if (fAbsentNodes[i] == node) {
+			if (!absent)
+				fAbsentNodes[i] = fAbsentNodes[--fAbsentCount];
+			return;
+		}
+	}
+	if (absent && fAbsentCount < kMaxAbsentNodes)
+		fAbsentNodes[fAbsentCount++] = node;
+}
+
+
+/*!	\a node's device was unplugged, or came back.
+
+	multi_audio keeps the node of an unplugged USB device, so that the mixer
+	and every application connected to it survive a replug (MultiAudioNode::
+	_EnterDeviceGone()). Until now nothing moved the defaults off it, and
+	everything played into silence until the device was plugged in again.
+
+	When the default audio output goes, the mixer is moved, live, to the
+	saved device if that is here, else to the first other real one -- as at
+	start without the saved device -- and the saved preference is kept. When
+	it comes back, the mixer goes back to it, on the same channel, unless the
+	user has chosen another output in between. The default input does the
+	same; there is no connection to move for it.
+
+	Runs in the rescan thread, like _FindPhysical(): the roster calls made
+	here are answered by this server's own looper, which may be waiting for
+	the NodeManager lock its caller holds.
+*/
+void
+DefaultManager::_HandlePresence(media_node_id node, bool present,
+	bool pluggedIn)
+{
+	// A device plugged in for the first time was never absent; it is
+	// handled all the same.
+	if (present == !_IsAbsent(node) && !(present && pluggedIn))
+		return;
+	_SetAbsent(node, !present);
+
+	if (fRoster == NULL)
+		fRoster = BMediaRoster::Roster();
+
+	live_node_info info;
+	const char* name = "?";
+	uint64 kinds = 0;
+	media_node clone;
+	if (fRoster->GetNodeFor(node, &clone) == B_OK) {
+		if (fRoster->GetLiveNodeInfo(clone, &info) == B_OK) {
+			name = info.name;
+			kinds = info.node.kind;
+		}
+		fRoster->ReleaseNode(clone);
+	}
+
+	const int32 outIndex = _TypeIndex(kMsgTypeAudioOut);
+	const int32 inIndex = _TypeIndex(kMsgTypeAudioIn);
+
+	if (!present) {
+		if (node == fPhysicalAudioOut && node == fAudioOutPluggedIn
+			&& fAudioOutBefore >= 0 && !_IsAbsent(fAudioOutBefore)) {
+			// The device took the sound over when it was plugged in: the
+			// sound goes back to the output used before, which is the
+			// default again. Plugged in again, the device takes it over
+			// again (below).
+			fPhysicalAudioOut = fAudioOutBefore;
+			fPhysicalAudioOutInputID = fAudioOutBeforeInputID;
+			strlcpy(fPhysicalAudioOutInputName, fAudioOutBeforeInputName,
+				sizeof(fPhysicalAudioOutInputName));
+			fUsingFallback[outIndex] = fAudioOutBeforeWasFallback;
+			fAudioOutPluggedIn = -1;
+			fAudioOutBefore = -1;
+			fMixerConnected = false;
+			syslog(LOG_NOTICE, "media_server: \"%s\" was unplugged; the"
+				" sound goes back to node %" B_PRId32 "\n", name,
+				fPhysicalAudioOut);
+		} else if (node == fPhysicalAudioOut) {
+			media_node_id standIn = -1;
+			int32 savedInputID = fPhysicalAudioOutInputID;
+			bool wasFallback = fUsingFallback[outIndex];
+			// A stand-in plays on its first channel unless it is the saved
+			// device, whose channel _FindPhysical() sets.
+			fPhysicalAudioOutInputID = 0;
+			_FindPhysical(&standIn, kMsgTypeAudioOut, false, B_MEDIA_RAW_AUDIO,
+				false, true);
+			if (standIn >= 0 && standIn != node) {
+				if (fAudioOutAwayFrom < 0) {
+					fAudioOutAwayFrom = node;
+					fAudioOutAwayInputID = savedInputID;
+					strlcpy(fAudioOutAwayInputName, fPhysicalAudioOutInputName,
+						sizeof(fAudioOutAwayInputName));
+					fAudioOutAwayWasFallback = wasFallback;
+				}
+				fPhysicalAudioOut = standIn;
+				// Keep the saved preference whatever _FindPhysical() decided.
+				fUsingFallback[outIndex] = true;
+				fMixerConnected = false;
+				syslog(LOG_NOTICE, "media_server: default audio output \"%s\""
+					" went away; using node %" B_PRId32 " until it is back\n",
+					name, standIn);
+			} else {
+				fPhysicalAudioOutInputID = savedInputID;
+				fUsingFallback[outIndex] = wasFallback;
+				syslog(LOG_NOTICE, "media_server: default audio output \"%s\""
+					" went away; no other output to use\n", name);
+			}
+		}
+		if (node == fPhysicalAudioIn) {
+			media_node_id standIn = -1;
+			bool wasFallback = fUsingFallback[inIndex];
+			_FindPhysical(&standIn, kMsgTypeAudioIn, true, B_MEDIA_RAW_AUDIO,
+				false, true);
+			if (standIn >= 0 && standIn != node) {
+				if (fAudioInAwayFrom < 0) {
+					fAudioInAwayFrom = node;
+					fAudioInAwayWasFallback = wasFallback;
+				}
+				fPhysicalAudioIn = standIn;
+				fUsingFallback[inIndex] = true;
+				syslog(LOG_NOTICE, "media_server: default audio input \"%s\""
+					" went away; using node %" B_PRId32 " until it is back\n",
+					name, standIn);
+			} else
+				fUsingFallback[inIndex] = wasFallback;
+		}
+	} else {
+		if (node == fAudioOutAwayFrom) {
+			fPhysicalAudioOut = node;
+			fPhysicalAudioOutInputID = fAudioOutAwayInputID;
+			strlcpy(fPhysicalAudioOutInputName, fAudioOutAwayInputName,
+				sizeof(fPhysicalAudioOutInputName));
+			fUsingFallback[outIndex] = fAudioOutAwayWasFallback;
+			fAudioOutAwayFrom = -1;
+			fMixerConnected = false;
+			syslog(LOG_NOTICE, "media_server: default audio output \"%s\" is"
+				" back; using it\n", name);
+		}
+		if (node == fAudioInAwayFrom) {
+			fPhysicalAudioIn = node;
+			fUsingFallback[inIndex] = fAudioInAwayWasFallback;
+			fAudioInAwayFrom = -1;
+			syslog(LOG_NOTICE, "media_server: default audio input \"%s\" is"
+				" back; using it\n", name);
+		}
+
+		// An output that is plugged in takes the sound when the output
+		// chosen in the Media preferences is not there: nothing was chosen,
+		// a stand-in plays, or the chosen device is gone. When the chosen
+		// output is present it keeps the sound, so that a device plugged in
+		// to be used by one application (a DJ controller, a recording
+		// interface) does not take the system's sound as well. The device
+		// becomes the default output; the saved preference stays the output
+		// it took the sound from (SaveState()), and unplugged again, the
+		// sound goes back there (above). A device for which another output
+		// was chosen meanwhile is left alone.
+		if (pluggedIn && (kinds & B_PHYSICAL_OUTPUT) != 0
+			&& (kinds & B_BUFFER_CONSUMER) != 0 && node != fAudioOutDeclined
+			&& (fPhysicalAudioOut < 0 || fUsingFallback[outIndex]
+				|| _IsAbsent(fPhysicalAudioOut))) {
+			// Remember the output in use, unless it is a device that was
+			// plugged in itself: then the one before it stays the one to go
+			// back to.
+			if (fPhysicalAudioOut >= 0 && fPhysicalAudioOut != node
+				&& fPhysicalAudioOut != fAudioOutPluggedIn
+				&& !_IsAbsent(fPhysicalAudioOut)) {
+				fAudioOutBefore = fPhysicalAudioOut;
+				fAudioOutBeforeInputID = fPhysicalAudioOutInputID;
+				strlcpy(fAudioOutBeforeInputName, fPhysicalAudioOutInputName,
+					sizeof(fAudioOutBeforeInputName));
+				fAudioOutBeforeWasFallback = fUsingFallback[outIndex];
+			}
+			fAudioOutPluggedIn = node;
+			fPhysicalAudioOut = node;
+			fPhysicalAudioOutInputID = 0;
+			fPhysicalAudioOutInputName[0] = '\0';
+			fUsingFallback[outIndex] = false;
+			fAudioOutAwayFrom = -1;
+			fMixerConnected = false;
+			syslog(LOG_NOTICE, "media_server: \"%s\" was plugged in; the"
+				" sound goes there\n", name);
+		}
+	}
+	// The rest of this pass of _RescanThread() reconnects the mixer, and
+	// restores a saved default that was absent at start and has this node.
+}
+
+
+/*!	Sets \a id to -1 if the node it names is not registered anymore. */
+void
+DefaultManager::_ForgetGoneNode(volatile media_node_id* id)
+{
+	if (*id < 0)
+		return;
+
+	if (fRoster == NULL)
+		fRoster = BMediaRoster::Roster();
+
+	media_node clone;
+	if (fRoster->GetNodeFor(*id, &clone) == B_OK) {
+		fRoster->ReleaseNode(clone);
+		return;
+	}
+
+	syslog(LOG_NOTICE, "media_server: default video node %" B_PRId32
+		" is gone\n", *id);
+	*id = -1;
+}
+
+
+/*!	Called from the notification thread when a node reports that
+	its device went away or came back. Queues it for _HandlePresence().
+*/
+void
+DefaultManager::DevicePresenceChanged(media_node_id node, bool present,
+	bool pluggedIn)
+{
+	BAutolock locker(fRescanLock);
+	if (fPendingPresenceCount < kMaxAbsentNodes) {
+		fPendingPresence[fPendingPresenceCount].node = node;
+		fPendingPresence[fPendingPresenceCount].present = present;
+		fPendingPresence[fPendingPresenceCount].pluggedIn = pluggedIn;
+		fPendingPresenceCount++;
+	}
+	Rescan();
 }
 
 
@@ -740,10 +1139,15 @@ DefaultManager::_ConnectMixerToOutput()
 	if (fPhysicalAudioOutFromMixer.node != media_node::null) {
 		// Disconnect the old output. (The mixer should be in auto-stop mode,
 		// and stop the output on its own.)
+		// The old output may be gone already (its node released, which
+		// disconnected it): that must not keep the mixer from the new one.
 		status_t status = fRoster->Disconnect(fMixerToPhysicalAudioOut,
 			fPhysicalAudioOutFromMixer);
-		if (status != B_OK)
-			return status;
+		if (status != B_OK) {
+			syslog(LOG_NOTICE, "media_server: disconnecting the mixer from the"
+				" old output failed (%s); connecting it to the new one anyway\n",
+				strerror(status));
+		}
 
 		fMixerToPhysicalAudioOut.node = media_node::null;
 		fPhysicalAudioOutFromMixer.node = media_node::null;
@@ -800,10 +1204,16 @@ DefaultManager::_ConnectMixerToOutput()
 		goto finish;
 	}
 
+	// Without the chosen input among the free ones, this went on with the
+	// last one it looked at -- for the FA-101 at 192 kHz, which has three
+	// outputs where the other rates have five, its jacks 5/6. The first is
+	// the one a device's main outputs are on.
+	input = inputs[0];
 	for (int32 i = 0; i < count; i++) {
-		input = inputs[i];
-		if (input.destination.id == fPhysicalAudioOutInputID)
+		if (inputs[i].destination.id == fPhysicalAudioOutInputID) {
+			input = inputs[i];
 			break;
+		}
 	}
 
 	for (int i = 0; i < 6; i++) {

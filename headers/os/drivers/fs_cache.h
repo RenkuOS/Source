@@ -59,6 +59,7 @@ extern bool cache_has_block_in_transaction(void* cache, int32 id, off_t blockNum
 extern void block_cache_delete(void *cache, bool allowWrites);
 extern void *block_cache_create(int fd, off_t numBlocks, size_t blockSize,
 					bool readOnly);
+extern status_t block_cache_set_num_blocks(void *cache, off_t numBlocks);
 extern status_t block_cache_sync(void *cache);
 extern status_t block_cache_sync_etc(void *cache, off_t blockNumber,
 					size_t numBlocks);
@@ -87,6 +88,7 @@ extern void file_cache_enable(void *cacheRef);
 extern bool file_cache_is_enabled(void *cacheRef);
 extern status_t file_cache_disable(void *cacheRef);
 extern status_t file_cache_set_size(void *cacheRef, off_t size);
+extern void file_cache_set_write_throttled(void *cacheRef, bool throttled);
 extern status_t file_cache_sync(void *cache);
 
 extern status_t file_cache_read(void *cacheRef, void *cookie, off_t offset,

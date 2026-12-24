@@ -57,6 +57,17 @@ local muslSources =
 	strtok_r.c
 	;
 
+# arm64 has its own memmove (posix/string/arch/arm64/memcpy.S), strcmp and
+# strncmp.
+local memmoveSource = memmove.c ;
+local strcmpSource = strcmp.c ;
+local strncmpSource = strncmp.c ;
+if $(TARGET_ARCH) = arm64 {
+	memmoveSource = ;
+	strcmpSource = ;
+	strncmpSource = ;
+}
+
 SourceHdrs $(muslSources) :
 	[ FDirName $(posixSources) musl include ]
 	[ FDirName $(posixSources) musl internal ]
@@ -124,14 +135,14 @@ KernelMergeObject kernel_lib_posix.o :
 	memchr.c
 	memcmp.c
 	memmem.c
-	memmove.c
+	$(memmoveSource)
 	stpcpy.c
 	strcasecmp.c
 	strcasestr.c
 	strcat.c
 	strchr.c
 	strchrnul.c
-	strcmp.c
+	$(strcmpSource)
 	strcpy.c
 	strcspn.c
 	strdup.cpp
@@ -140,7 +151,7 @@ KernelMergeObject kernel_lib_posix.o :
 	strlcpy.c
 	strlen.c
 	strncat.c
-	strncmp.c
+	$(strncmpSource)
 	strncpy.cpp
 	strndup.cpp
 	strnlen.c

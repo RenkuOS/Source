@@ -52,6 +52,10 @@ private:
 #endif
 			status_t			_Reset();
 			status_t			_SetPower(uint8 power);
+			void				_WaitForResetResponse();
+			status_t			_FetchFeatureReport(HIDReport* report);
+			status_t			_FetchInput();
+	static	status_t			_InputThread(void* cookie);
 			status_t			_WriteReport(uint8 type, uint8 id, void *data,
 									size_t reportSize);
 			status_t			_FetchBuffer(uint8* cmd, size_t cmdLength,
@@ -87,6 +91,9 @@ private:
 
 			i2c_device_interface*	fI2C;
 			i2c_device				fI2CCookie;
+
+			thread_id			fInputThread;
+			int32				fStopInput;
 	
 };
 

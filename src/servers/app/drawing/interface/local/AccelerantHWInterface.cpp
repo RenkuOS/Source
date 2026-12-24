@@ -16,11 +16,13 @@
 
 #include "AccelerantHWInterface.h"
 
+#include <algorithm>
 #include <new>
 
 #include <dirent.h>
 #include <edid.h>
 #include <driver_settings.h>
+#include <fcntl.h>
 #include <graphic_driver.h>
 #include <image.h>
 #include <safemode_defs.h>
@@ -33,6 +35,7 @@
 #include <unistd.h>
 
 #include <Accelerant.h>
+#include <Autolock.h>
 #include <Cursor.h>
 #include <Directory.h>
 #include <FindDirectory.h>
@@ -42,8 +45,10 @@
 #include <StringList.h>
 
 #include "AccelerantBuffer.h"
+#include "CompositionLayers.h"
 #include "MallocBuffer.h"
 #include "Overlay.h"
+#include "PresentPacing.h"
 #include "RGBColor.h"
 #include "ServerConfig.h"
 #include "ServerCursor.h"
@@ -120,6 +125,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccSetCursorBitmap(NULL),
 	fAccMoveCursor(NULL),
 	fAccShowCursor(NULL),
+	fAccMoveDisplay(NULL),
 
 	// dpms hooks
 	fAccDPMSCapabilities(NULL),
@@ -129,6 +135,18 @@ AccelerantHWInterface::AccelerantHWInterface()
 	// brightness hooks
 	fAccSetBrightness(NULL),
 	fAccGetBrightness(NULL),
+
+	fAccUpdateConnectedDisplays(NULL),
+	fAccFlushRegion(NULL),
+	fAccSetDamageReporting(NULL),
+	fDamageReportingLock("damage reporting"),
+	fDamageReportingRequested(false),
+	fHasBackBuffer(false),
+	fAccGetPresentFeedback(NULL),
+	fDisplayThread(-1),
+	fDisplayQuitSem(-1),
+	fInternalPanelOn(true),
+	fModeSetPending(false),
 
 	// overlay hooks
 	fAccOverlayCount(NULL),
@@ -141,6 +159,11 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccReleaseOverlay(NULL),
 	fAccConfigureOverlay(NULL),
 
+	// composition layer hooks
+	fAccGetLayerCapabilities(NULL),
+	fAccValidateLayerBuffer(NULL),
+	fAccCommitLayers(NULL),
+
 	fModeCount(0),
 	fModeList(NULL),
 
@@ -148,6 +171,14 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fFrontBuffer(new (nothrow) AccelerantBuffer()),
 
 	fInitialModeSwitch(true),
+
+	fFlipLock("page flipping"),
+	fPageFlippingWanted(false),
+	fHasSecondPage(false),
+	fFlipping(false),
+	fShownPage(0),
+	fWritePage(0),
+	fKDLDepth(32),
 
 	fRetraceSemaphore(-1),
 
@@ -164,6 +195,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	//fSyncToken.counter = 0;
 	//fSyncToken.engine_id = 0;
 	memset(&fSyncToken, 0, sizeof(sync_token));
+	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
 }
 
 
@@ -201,6 +233,21 @@ AccelerantHWInterface::Initialize()
 
 			close(fCardFD);
 			// _OpenAccelerant() failed, try to open next graphics card
+		}
+
+		if (fCardFD >= 0 && fAccUpdateConnectedDisplays != NULL)
+			fDisplayQuitSem = create_sem(0, "display changes quit");
+		if (fDisplayQuitSem >= 0) {
+			fDisplayThread = spawn_thread(_DisplayThread, "display changes",
+				B_LOW_PRIORITY, this);
+			if (fDisplayThread < 0) {
+				delete_sem(fDisplayQuitSem);
+				fDisplayQuitSem = -1;
+			} else {
+				resume_thread(fDisplayThread);
+				syslog(LOG_INFO, "app_server: asks the accelerant for display "
+					"changes\n");
+			}
 		}
 
 		return fCardFD >= 0 ? B_OK : fCardFD;
@@ -266,18 +313,21 @@ AccelerantHWInterface::_OpenGraphicsDevice(int deviceNumber)
 	int count = 0;
 	if (!use_fail_safe_video_mode()) {
 		char path[PATH_MAX];
+		// close-on-exec: app_server launches input_server, which would
+		// otherwise inherit the device and keep it open after app_server
+		// is gone
 		if (_RecursiveScan("/dev/graphics/", deviceNumber, count, path))
-			device = open(path, B_READ_WRITE);
+			device = open(path, B_READ_WRITE | O_CLOEXEC);
 	}
 
 	// Open VESA or Framebuffer driver if we were not able to get a better one.
 	if (device == -1 && count < deviceNumber) {
-		device = open("/dev/graphics/vesa", B_READ_WRITE);
+		device = open("/dev/graphics/vesa", B_READ_WRITE | O_CLOEXEC);
 		if (device > 0) {
 			// store the device, so that we can access the planar blitter
 			fVGADevice = device;
 		} else {
-			device = open("/dev/graphics/framebuffer", B_READ_WRITE);
+			device = open("/dev/graphics/framebuffer", B_READ_WRITE | O_CLOEXEC);
 		}
 
 		if (device < 0)
@@ -398,6 +448,7 @@ AccelerantHWInterface::_SetupDefaultHooks()
 		= (set_cursor_bitmap)fAccelerantHook(B_SET_CURSOR_BITMAP, NULL);
 	fAccMoveCursor = (move_cursor)fAccelerantHook(B_MOVE_CURSOR, NULL);
 	fAccShowCursor = (show_cursor)fAccelerantHook(B_SHOW_CURSOR, NULL);
+	fAccMoveDisplay = (move_display_area)fAccelerantHook(B_MOVE_DISPLAY, NULL);
 
 	// dpms
 	fAccDPMSCapabilities
@@ -408,6 +459,19 @@ AccelerantHWInterface::_SetupDefaultHooks()
 	// brightness
 	fAccGetBrightness = (get_brightness)fAccelerantHook(B_GET_BRIGHTNESS, NULL);
 	fAccSetBrightness = (set_brightness)fAccelerantHook(B_SET_BRIGHTNESS, NULL);
+	fAccUpdateConnectedDisplays = (update_connected_displays)fAccelerantHook(
+		B_UPDATE_CONNECTED_DISPLAYS, NULL);
+	fAccGetPresentFeedback
+		= (accelerant_get_present_feedback)fAccelerantHook(
+			B_ACCELERANT_GET_PRESENT_FEEDBACK, NULL);
+
+	// damage reporting
+	fAccFlushRegion = (accelerant_flush_region)fAccelerantHook(
+		B_ACCELERANT_FLUSH_REGION, NULL);
+	fAccSetDamageReporting = (accelerant_set_damage_reporting)fAccelerantHook(
+		B_ACCELERANT_SET_DAMAGE_REPORTING, NULL);
+	if (fAccFlushRegion == NULL)
+		fAccSetDamageReporting = NULL;
 
 	return B_OK;
 }
@@ -434,12 +498,49 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
 		= (release_overlay)fAccelerantHook(B_RELEASE_OVERLAY, NULL);
 	fAccConfigureOverlay
 		= (configure_overlay)fAccelerantHook(B_CONFIGURE_OVERLAY, NULL);
+
+	// composition layers (require all three hooks and max_layers > 0)
+	fAccGetLayerCapabilities
+		= (accelerant_get_layer_capabilities)fAccelerantHook(
+			B_ACCELERANT_GET_LAYER_CAPABILITIES, NULL);
+	fAccValidateLayerBuffer
+		= (accelerant_validate_layer_buffer)fAccelerantHook(
+			B_ACCELERANT_VALIDATE_LAYER_BUFFER, NULL);
+	fAccCommitLayers = (accelerant_commit_layers)fAccelerantHook(
+		B_ACCELERANT_COMMIT_LAYERS, NULL);
+	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
+	if (composition_layers_hooks_usable(fAccGetLayerCapabilities != NULL,
+			fAccValidateLayerBuffer != NULL, fAccCommitLayers != NULL)) {
+		accelerant_layer_capabilities caps;
+		memset(&caps, 0, sizeof(caps));
+		caps.size = sizeof(caps);
+		if (fAccGetLayerCapabilities(&caps) == B_OK && caps.max_layers > 0) {
+			fLayerCaps = caps;
+		} else {
+			fAccGetLayerCapabilities = NULL;
+			fAccValidateLayerBuffer = NULL;
+			fAccCommitLayers = NULL;
+		}
+	} else {
+		fAccGetLayerCapabilities = NULL;
+		fAccValidateLayerBuffer = NULL;
+		fAccCommitLayers = NULL;
+	}
 }
 
 
 status_t
 AccelerantHWInterface::Shutdown()
 {
+	if (fDisplayThread >= 0) {
+		delete_sem(fDisplayQuitSem);
+			// wakes the thread at once and makes it stop
+		fDisplayQuitSem = -1;
+		status_t result;
+		wait_for_thread(fDisplayThread, &result);
+		fDisplayThread = -1;
+	}
+
 	if (fAccelerantHook != NULL) {
 		uninit_accelerant uninitAccelerant
 			= (uninit_accelerant)fAccelerantHook(B_UNINIT_ACCELERANT, NULL);
@@ -553,7 +654,8 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	// error.
 
 	// prevent from doing the unnecessary
-	if (fModeCount > 0 && fFrontBuffer.IsSet() && fDisplayMode == mode) {
+	if (fModeCount > 0 && fFrontBuffer.IsSet() && fDisplayMode == mode
+		&& !fModeSetPending) {
 		// TODO: better comparison of display modes
 		return B_OK;
 	}
@@ -563,6 +665,10 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	if (!_IsValidMode(mode))
 		return B_BAD_VALUE;
 
+	// the rotated copy to the screen only knows 32 bit pixels
+	if (fRotation != 0 && mode.space != B_RGB32 && mode.space != B_RGBA32)
+		return B_NOT_SUPPORTED;
+
 	if (!fFrontBuffer.IsSet())
 		return B_NO_INIT;
 
@@ -571,9 +677,27 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 
 	display_mode newMode = mode;
 
+	// Room for a second page below the first, to flip to. One row more
+	// than two pages, so that no driver takes it for two screens on top of
+	// each other.
+	bool secondPage = fPageFlippingWanted && fAccMoveDisplay != NULL
+		&& mode.virtual_height == mode.timing.v_display;
+	if (secondPage)
+		newMode.virtual_height = mode.timing.v_display * 2 + 1;
+
 	status_t status = B_ERROR;
-	if (!use_fail_safe_video_mode() || !fInitialModeSwitch)
+	if (!use_fail_safe_video_mode() || !fInitialModeSwitch) {
 		status = fAccSetDisplayMode(&newMode);
+		if (status != B_OK && secondPage) {
+			newMode = mode;
+			secondPage = false;
+			status = fAccSetDisplayMode(&newMode);
+		}
+	}
+	if (status == B_OK)
+		fModeSetPending = false;
+	if (status != B_OK)
+		secondPage = false;
 	if (status != B_OK) {
 		ATRACE(("setting display mode failed\n"));
 		if (!fInitialModeSwitch)
@@ -609,6 +733,12 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 		}
 	}
 
+	// The rest of app_server sees a page.
+	fHasSecondPage = secondPage
+		&& newMode.virtual_height >= newMode.timing.v_display * 2;
+	if (secondPage)
+		newMode.virtual_height = newMode.timing.v_display;
+
 	fDisplayMode = newMode;
 	fInitialModeSwitch = false;
 
@@ -626,6 +756,7 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 		/ fFrontBuffer->Width()) << 3;
 	if (fDisplayMode.space == B_RGB15)
 		depth = 15;
+	fKDLDepth = depth;
 
 	_kern_frame_buffer_update((addr_t)fFrameBufferConfig.frame_buffer,
 		fFrontBuffer->Width(), fFrontBuffer->Height(),
@@ -634,29 +765,9 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 
 	_UpdateHooksAfterModeChange();
 
-	// update backbuffer if necessary
-	if (!fBackBuffer.IsSet()
-		|| fBackBuffer->Width() != fFrontBuffer->Width()
-		|| fBackBuffer->Height() != fFrontBuffer->Height()
-		|| (fFrontBuffer->ColorSpace() == B_RGB32 && fBackBuffer.IsSet())) {
-		// NOTE: backbuffer is always B_RGBA32, this simplifies the
-		// drawing backend implementation tremendously for the time
-		// being. The color space conversion is handled in CopyBackToFront()
-
-		fBackBuffer.Unset();
-
-		fBackBuffer.SetTo(new(nothrow) MallocBuffer(
-			fFrontBuffer->Width(), fFrontBuffer->Height()));
-
-		status = fBackBuffer.IsSet()
-			? fBackBuffer->InitCheck() : B_NO_MEMORY;
-		if (status < B_OK) {
-			fBackBuffer.Unset();
-			return status;
-		}
-		// clear out backbuffer, alpha is 255 this way
-		memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
-	}
+	status = _UpdateBackBuffer();
+	if (status != B_OK)
+		return status;
 
 	// update color palette configuration if necessary
 	if (fDisplayMode.space == B_CMAP8)
@@ -664,10 +775,69 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 	else if (fDisplayMode.space == B_GRAY8)
 		_SetGrayscalePalette();
 
+	// Frames go to the second page first; it starts out empty.
+	fSecondPage.Unset();
+	if (fHasSecondPage)
+		fSecondPage.SetTo(new(nothrow) AccelerantBuffer(*fFrontBuffer.Get(), true));
+	fHasSecondPage = fSecondPage.IsSet();
+	fFlipping = fHasSecondPage && fPageFlippingWanted;
+	if (fPageFlippingWanted) {
+		debug_printf("app_server: %s\n", fFlipping
+			? "flipping between two pages" : "no second page to flip to");
+	}
+	fShownPage = 0;
+	fWritePage = 0;
+	fPageBehind.Set(_DrawingBounds());
+
 	// notify all listeners about the mode change
 	_NotifyFrameBufferChanged();
 
 	return status;
+}
+
+
+/*!	Turns what is drawn by \a degrees clockwise on its way to the screen.
+	The display mode stays the same, the drawing buffer is as wide as the
+	screen is high for 90 and 270. A rotated screen has a software cursor and
+	no overlays.
+*/
+status_t
+AccelerantHWInterface::SetRotation(int32 degrees)
+{
+	if (!IsValidRotation(degrees))
+		return B_BAD_VALUE;
+
+	{
+		AutoWriteLocker _(this);
+
+		if (degrees == fRotation)
+			return B_OK;
+
+		if (degrees != 0 && fFrontBuffer->ColorSpace() != B_RGB32
+			&& fFrontBuffer->ColorSpace() != B_RGBA32) {
+			return B_NOT_SUPPORTED;
+		}
+
+		int32 previous = fRotation;
+		fRotation = degrees;
+		status_t status = _UpdateBackBuffer();
+		if (status != B_OK) {
+			// The back buffer has been replaced, by a blank one
+			fRotation = previous;
+			_UpdateBackBuffer();
+			_NotifyFrameBufferChanged();
+			return status;
+		}
+
+		_NotifyFrameBufferChanged();
+	}
+
+	// switches between the hardware and the software cursor
+	ServerCursorReference cursor = Cursor();
+	if (cursor.IsSet())
+		SetCursor(cursor.Get());
+
+	return B_OK;
 }
 
 
@@ -678,6 +848,47 @@ AccelerantHWInterface::GetMode(display_mode* mode)
 		*mode = fDisplayMode;
 		UnlockParallelAccess();
 	}
+}
+
+
+/*!	Asks the accelerant once a second whether a display was connected or
+	disconnected, and tells the screen's owner when one was.
+*/
+/*static*/ status_t
+AccelerantHWInterface::_DisplayThread(void* data)
+{
+	AccelerantHWInterface* interface = (AccelerantHWInterface*)data;
+	for (;;) {
+		status_t status = acquire_sem_etc(interface->fDisplayQuitSem, 1,
+			B_RELATIVE_TIMEOUT, 1000000);
+		// B_INTERRUPTED: a signal, for example from a debugger attaching
+		if (status != B_TIMED_OUT && status != B_INTERRUPTED)
+			break;
+
+		bool changed;
+		{
+			AutoWriteLocker _(interface);
+			bool panelOn = true;
+			changed = interface->fAccUpdateConnectedDisplays(&panelOn);
+			if (changed) {
+				interface->_UpdateModeList();
+				// The accelerant programs a new port only in a mode set,
+				// also when the new display gets the mode already set.
+				interface->fModeSetPending = true;
+			}
+			if (panelOn != interface->fInternalPanelOn) {
+				// also at boot, when a monitor shows the picture from the start
+				interface->fInternalPanelOn = panelOn;
+				changed = true;
+			}
+		}
+
+		if (changed) {
+			syslog(LOG_INFO, "app_server: the connected displays changed\n");
+			interface->_NotifyDisplaysChanged();
+		}
+	}
+	return B_OK;
 }
 
 
@@ -698,6 +909,55 @@ AccelerantHWInterface::_UpdateModeList()
 		return B_ERROR;
 	}
 
+	return B_OK;
+}
+
+
+/*!	The back buffer is as large as the screen, turned by the rotation. It is
+	always B_RGBA32, which keeps the drawing backend simple; _CopyToFront()
+	converts it to the front buffer's color space.
+*/
+/*!	The bounds of what is drawn into: the back buffer if there is one. On a
+	screen turned by 90 or 270 degrees it has the front buffer's width and
+	height swapped.
+*/
+BRect
+AccelerantHWInterface::_DrawingBounds() const
+{
+	if (fBackBuffer.IsSet())
+		return (BRect)fBackBuffer->Bounds();
+	return (BRect)fFrontBuffer->Bounds();
+}
+
+
+status_t
+AccelerantHWInterface::_UpdateBackBuffer()
+{
+	uint32 width = fFrontBuffer->Width();
+	uint32 height = fFrontBuffer->Height();
+	if (fRotation == 90 || fRotation == 270)
+		std::swap(width, height);
+
+	if (fBackBuffer.IsSet() && fBackBuffer->Width() == width
+		&& fBackBuffer->Height() == height
+		&& fFrontBuffer->ColorSpace() != B_RGB32) {
+		return B_OK;
+	}
+
+	fBackBuffer.Unset();
+
+	fBackBuffer.SetTo(new(nothrow) MallocBuffer(width, height));
+
+	status_t status = fBackBuffer.IsSet()
+		? fBackBuffer->InitCheck() : B_NO_MEMORY;
+	if (status < B_OK) {
+		fBackBuffer.Unset();
+		_SetHasBackBuffer(false);
+		return status;
+	}
+	// clear out backbuffer, alpha is 255 this way
+	memset(fBackBuffer->Bits(), 255, fBackBuffer->BitsLength());
+	_SetHasBackBuffer(true);
 	return B_OK;
 }
 
@@ -1003,6 +1263,22 @@ AccelerantHWInterface::WaitForRetrace(bigtime_t timeout)
 
 
 status_t
+AccelerantHWInterface::GetPresentFeedback(
+	accelerant_present_feedback* feedback)
+{
+	if (fAccGetPresentFeedback == NULL)
+		return B_NOT_SUPPORTED;
+	if (feedback == NULL
+		|| !present_feedback_size_valid(feedback->size,
+			sizeof(accelerant_present_feedback))) {
+		return B_BAD_VALUE;
+	}
+
+	return fAccGetPresentFeedback(feedback);
+}
+
+
+status_t
 AccelerantHWInterface::SetDPMSMode(uint32 state)
 {
 	AutoWriteLocker _(this);
@@ -1103,6 +1379,10 @@ AccelerantHWInterface::AcquireOverlayChannel()
 		|| fAccReleaseOverlay == NULL)
 		return NULL;
 
+	// an overlay is put on the screen as it is, not turned
+	if (fRotation != 0)
+		return NULL;
+
 	// The current display mode only matters at the time we're planning on
 	// showing the overlay channel on screen - that's why we can't use
 	// the B_OVERLAY_COUNT hook.
@@ -1160,6 +1440,10 @@ AccelerantHWInterface::CheckOverlayRestrictions(int32 width, int32 height,
 		|| fAccReleaseOverlayBuffer == NULL)
 		return false;
 
+	// an overlay is put on the screen as it is, not turned
+	if (fRotation != 0)
+		return false;
+
 	// Note: we can't really check the size of the overlay upfront - we
 	// must assume fAccAllocateOverlayBuffer() will fail in that case.
 	if (width < 0 || width > 65535 || height < 0 || height > 65535)
@@ -1204,6 +1488,12 @@ AccelerantHWInterface::FreeOverlayBuffer(const overlay_buffer* buffer)
 void
 AccelerantHWInterface::ConfigureOverlay(Overlay* overlay)
 {
+	// One from before the screen was rotated would be in the wrong place.
+	if (fRotation != 0) {
+		HideOverlay(overlay);
+		return;
+	}
+
 	// TODO: this only needs to be done on mode changes!
 	overlay->SetColorSpace(fDisplayMode.space);
 
@@ -1220,6 +1510,247 @@ AccelerantHWInterface::HideOverlay(Overlay* overlay)
 }
 
 
+status_t
+AccelerantHWInterface::GetLayerCapabilities(
+	accelerant_layer_capabilities* caps)
+{
+	AutoReadLocker _(this);
+
+	if (fAccGetLayerCapabilities == NULL || fLayerCaps.max_layers == 0)
+		return B_NOT_SUPPORTED;
+	if (caps == NULL || caps->size < sizeof(accelerant_layer_capabilities))
+		return B_BAD_VALUE;
+
+	caps->max_layers = fLayerCaps.max_layers;
+	caps->flags = fLayerCaps.flags;
+	return B_OK;
+}
+
+
+status_t
+AccelerantHWInterface::ValidateLayerBuffer(accelerant_buffer_handle buffer,
+	team_id ownerTeam)
+{
+	AutoReadLocker _(this);
+
+	if (fAccValidateLayerBuffer == NULL || fLayerCaps.max_layers == 0)
+		return B_NOT_SUPPORTED;
+	if (buffer == 0 || ownerTeam < 0)
+		return B_BAD_VALUE;
+
+	return fAccValidateLayerBuffer(buffer, ownerTeam);
+}
+
+
+struct layer_commit_context {
+	accelerant_validate_layer_buffer	validateHook;
+	accelerant_commit_layers			commitHook;
+	accelerant_layer*					validatedLayers;
+	fill_rect_params*					validatedClips;
+	uint32								totalClips;
+};
+
+
+static int32_t
+validate_layer_adapter(uint64_t buffer, int32_t team, void* cookie)
+{
+	layer_commit_context* context = (layer_commit_context*)cookie;
+	if (team < 0)
+		return B_BAD_VALUE;
+	return context->validateHook((accelerant_buffer_handle)buffer,
+		(team_id)team);
+}
+
+
+static int32_t
+commit_layers_adapter(const composition_layer_desc* validatedDescs,
+	uint32_t count, uint64_t* sequence, void* cookie)
+{
+	layer_commit_context* context = (layer_commit_context*)cookie;
+	uint64 driverSeq = 0;
+	uint64* driverSeqPtr = sequence != NULL ? &driverSeq : NULL;
+
+	if (count == 0) {
+		status_t status = context->commitHook(NULL, 0, driverSeqPtr);
+		if (status == B_OK && sequence != NULL)
+			*sequence = driverSeq;
+		return status;
+	}
+
+	// Populate the driver-facing accelerant_layer array strictly from the
+	// already-validated local snapshot so caller memory cannot mutate between
+	// validation and commit (TOCTOU).
+	uint32 clipOffset = 0;
+	for (uint32 i = 0; i < count; i++) {
+		const composition_layer_desc& src = validatedDescs[i];
+		accelerant_layer& dst = context->validatedLayers[i];
+		memset(&dst, 0, sizeof(dst));
+		dst.size = sizeof(accelerant_layer);
+		dst.buffer = src.buffer;
+		dst.source.left = src.source.left;
+		dst.source.top = src.source.top;
+		dst.source.right = src.source.right;
+		dst.source.bottom = src.source.bottom;
+		dst.destination.left = src.destination.left;
+		dst.destination.top = src.destination.top;
+		dst.destination.right = src.destination.right;
+		dst.destination.bottom = src.destination.bottom;
+		dst.visible_count = src.visible_count;
+		dst.z_order = src.z_order;
+		dst.alpha = src.alpha;
+		dst.flags = src.flags;
+
+		if (src.visible_count > 0) {
+			if (clipOffset > context->totalClips
+				|| src.visible_count > context->totalClips - clipOffset) {
+				return B_BAD_VALUE;
+			}
+			fill_rect_params* clipDst = &context->validatedClips[clipOffset];
+			for (uint32 c = 0; c < src.visible_count; c++) {
+				clipDst[c].left = src.visible[c].left;
+				clipDst[c].top = src.visible[c].top;
+				clipDst[c].right = src.visible[c].right;
+				clipDst[c].bottom = src.visible[c].bottom;
+			}
+			dst.visible = clipDst;
+			clipOffset += src.visible_count;
+		}
+	}
+
+	status_t status = context->commitHook(context->validatedLayers, count,
+		driverSeqPtr);
+	if (status == B_OK && sequence != NULL)
+		*sequence = driverSeq;
+	return status;
+}
+
+
+status_t
+AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
+	const team_id* ownerTeams, uint32 count, uint64* _sequence)
+{
+	AutoWriteLocker _(this);
+
+	composition_layer_caps caps;
+	caps.max_layers = fLayerCaps.max_layers;
+	caps.flags = fLayerCaps.flags;
+
+	if (fAccCommitLayers == NULL || fAccValidateLayerBuffer == NULL
+		|| caps.max_layers == 0) {
+		return B_NOT_SUPPORTED;
+	}
+
+	layer_commit_context context;
+	context.validateHook = fAccValidateLayerBuffer;
+	context.commitHook = fAccCommitLayers;
+	context.validatedLayers = NULL;
+	context.validatedClips = NULL;
+	context.totalClips = 0;
+
+	uint64_t sequence = 0;
+	uint64_t* sequencePtr = _sequence != NULL ? &sequence : NULL;
+
+	if (count == 0 || count > caps.max_layers
+		|| layers == NULL || ownerTeams == NULL) {
+		status_t status = composition_layers_commit(&caps, 0, 0,
+			sizeof(accelerant_layer), NULL, NULL, count,
+			validate_layer_adapter, commit_layers_adapter, &context,
+			sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
+		if (status == B_OK && _sequence != NULL)
+			*_sequence = sequence;
+		return status;
+	}
+
+	RenderingBuffer* front = FrontBuffer();
+	if (front == NULL)
+		return B_NO_INIT;
+
+	// Snapshot caller descriptors, owner teams, and clip pointers once into
+	// private buffers before validating and committing (no double-fetch).
+	ArrayDeleter<composition_layer_desc> descs(
+		new(nothrow) composition_layer_desc[count]);
+	ArrayDeleter<int32_t> teams(new(nothrow) int32_t[count]);
+	ArrayDeleter<const fill_rect_params*> rawVisible(
+		new(nothrow) const fill_rect_params*[count]);
+	ArrayDeleter<accelerant_layer> validatedLayers(
+		new(nothrow) accelerant_layer[count]);
+	if (!descs.IsSet() || !teams.IsSet() || !rawVisible.IsSet()
+		|| !validatedLayers.IsSet()) {
+		return B_NO_MEMORY;
+	}
+
+	uint32 totalClips = 0;
+	for (uint32 i = 0; i < count; i++) {
+		const accelerant_layer& src = layers[i];
+		composition_layer_desc& dst = descs[i];
+		memset(&dst, 0, sizeof(dst));
+		dst.size = src.size;
+		dst.buffer = src.buffer;
+		dst.source.left = src.source.left;
+		dst.source.top = src.source.top;
+		dst.source.right = src.source.right;
+		dst.source.bottom = src.source.bottom;
+		dst.destination.left = src.destination.left;
+		dst.destination.top = src.destination.top;
+		dst.destination.right = src.destination.right;
+		dst.destination.bottom = src.destination.bottom;
+		dst.visible_count = src.visible_count;
+		dst.z_order = src.z_order;
+		dst.alpha = src.alpha;
+		dst.flags = src.flags;
+		teams[i] = (int32_t)ownerTeams[i];
+		rawVisible[i] = src.visible;
+
+		if (dst.visible_count > 0
+			&& dst.visible_count <= RENKU_LAYER_MAX_CLIP_RECTS
+			&& rawVisible[i] != NULL) {
+			if (dst.visible_count > (~(uint32)0) - totalClips)
+				return B_BAD_VALUE;
+			totalClips += dst.visible_count;
+		}
+	}
+
+	ArrayDeleter<composition_rect> snapClips;
+	ArrayDeleter<fill_rect_params> validatedClips;
+	if (totalClips > 0) {
+		snapClips.SetTo(new(nothrow) composition_rect[totalClips]);
+		validatedClips.SetTo(new(nothrow) fill_rect_params[totalClips]);
+		if (!snapClips.IsSet() || !validatedClips.IsSet())
+			return B_NO_MEMORY;
+	}
+
+	uint32 clipOffset = 0;
+	for (uint32 i = 0; i < count; i++) {
+		composition_layer_desc& dst = descs[i];
+		if (dst.visible_count > 0
+			&& dst.visible_count <= RENKU_LAYER_MAX_CLIP_RECTS
+			&& rawVisible[i] != NULL) {
+			composition_rect* clipDst = &snapClips[clipOffset];
+			for (uint32 c = 0; c < dst.visible_count; c++) {
+				clipDst[c].left = rawVisible[i][c].left;
+				clipDst[c].top = rawVisible[i][c].top;
+				clipDst[c].right = rawVisible[i][c].right;
+				clipDst[c].bottom = rawVisible[i][c].bottom;
+			}
+			dst.visible = clipDst;
+			clipOffset += dst.visible_count;
+		}
+	}
+
+	context.validatedLayers = validatedLayers.Get();
+	context.validatedClips = validatedClips.Get();
+	context.totalClips = totalClips;
+
+	status_t status = composition_layers_commit(&caps, front->Width(),
+		front->Height(), sizeof(accelerant_layer), descs.Get(), teams.Get(),
+		count, validate_layer_adapter, commit_layers_adapter, &context,
+		sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
+	if (status == B_OK && _sequence != NULL)
+		*_sequence = sequence;
+	return status;
+}
+
+
 // #pragma mark - cursor
 
 
@@ -1232,7 +1763,8 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
 
 	bool cursorSet = false;
 
-	if (fAccSetCursorBitmap != NULL) {
+	// The hardware cursor would be put on the screen as it is, not turned.
+	if (fRotation == 0 && fAccSetCursorBitmap != NULL) {
 		// Bitmap cursor
 		// TODO are x and y switched for this, too?
 		uint16 xHotSpot = (uint16)cursor->GetHotSpot().x;
@@ -1247,7 +1779,8 @@ AccelerantHWInterface::SetCursor(ServerCursor* cursor)
 			cursor->Bits()) == B_OK;
 	}
 
-	if (!cursorSet && cursor->CursorData() != NULL && fAccSetCursorShape != NULL) {
+	if (fRotation == 0 && !cursorSet && cursor->CursorData() != NULL
+		&& fAccSetCursorShape != NULL) {
 		// BeOS BCursor, 16x16 monochrome
 		uint8 size = cursor->CursorData()[0];
 		// CursorData()[1] is color depth (always monochrome)
@@ -1354,7 +1887,127 @@ AccelerantHWInterface::MoveCursorTo(float x, float y)
 RenderingBuffer*
 AccelerantHWInterface::FrontBuffer() const
 {
+	if (fFlipping && fWritePage == 1)
+		return fSecondPage.Get();
 	return fFrontBuffer.Get();
+}
+
+
+/*!	Outside of a frame, such as for the cursor, only the page last flipped
+	to is updated: the other one may still be on the screen until the next
+	retrace, and must not get the newer pixels before the rest of them. It
+	gets them with the next frame. The object must be locked.
+*/
+status_t
+AccelerantHWInterface::CopyBackToFront(const BRect& frame)
+{
+	if (!fFlipping)
+		return HWInterface::CopyBackToFront(frame);
+
+	// The cursor code holds the overlays lock when it gets here.
+	BAutolock overlays(fFloatingOverlaysLock);
+	BAutolock _(fFlipLock);
+	fWritePage = fShownPage;
+	fPageBehind.Include(frame);
+	return HWInterface::CopyBackToFront(frame);
+}
+
+
+/*!	Copies the frame to the hidden page, together with what that page missed
+	of the last one, and flips to it. The driver shows it from the next
+	retrace on, so nothing is ever copied to the page being scanned out: the
+	caller waits for a retrace between frames. The object must be locked.
+*/
+status_t
+AccelerantHWInterface::PresentRegion(const BRegion& region)
+{
+	// in the order the cursor code takes them
+	BAutolock overlays(fFloatingOverlaysLock);
+	BAutolock _(fFlipLock);
+	BRegion frame(region);
+	_TakeCursorDamage(frame);
+	if (!fFlipping)
+		return InvalidateRegion(frame);
+
+	int32 page = 1 - fShownPage;
+	BRegion update(frame);
+	update.Include(&fPageBehind);
+
+	fWritePage = page;
+	for (int32 i = 0; i < update.CountRects(); i++)
+		HWInterface::CopyBackToFront(update.RectAt(i));
+
+	status_t status = fAccMoveDisplay(0, page * fDisplayMode.virtual_height);
+	if (status != B_OK) {
+		// Back to copying to the page that is shown.
+		fFlipping = false;
+		fWritePage = fShownPage;
+		for (int32 i = 0; i < update.CountRects(); i++)
+			HWInterface::CopyBackToFront(update.RectAt(i));
+		return status;
+	}
+
+	fShownPage = page;
+	fPageBehind = frame;
+
+	// The on-screen KDL draws where the screen is.
+	RenderingBuffer* shown = FrontBuffer();
+	_kern_frame_buffer_update((addr_t)shown->Bits(), shown->Width(),
+		shown->Height(), fKDLDepth, shown->BytesPerRow());
+	return B_OK;
+}
+
+
+/*!	Page flipping is used while there is a compositor that waits for the
+	retrace between frames. It is paused while an application has the screen,
+	which then draws to the first page.
+*/
+void
+AccelerantHWInterface::SetPageFlipping(bool enable)
+{
+	if (!enable) {
+		if (!LockParallelAccess())
+			return;
+		{
+			BAutolock overlays(fFloatingOverlaysLock);
+			BAutolock _(fFlipLock);
+			fPageFlippingWanted = false;
+			if (fFlipping) {
+				fFlipping = false;
+				if (fShownPage != 0) {
+					fWritePage = 0;
+					HWInterface::CopyBackToFront(_DrawingBounds());
+					fAccMoveDisplay(0, 0);
+					fShownPage = 0;
+					_kern_frame_buffer_update(
+						(addr_t)fFrontBuffer->Bits(), fFrontBuffer->Width(),
+						fFrontBuffer->Height(), fKDLDepth,
+						fFrontBuffer->BytesPerRow());
+				}
+				fWritePage = 0;
+			}
+		}
+		UnlockParallelAccess();
+		return;
+	}
+
+	if (!WriteLock())
+		return;
+	fPageFlippingWanted = true;
+	bool needsMode = !fHasSecondPage;
+	display_mode mode = fDisplayMode;
+	if (needsMode) {
+		// so that the same mode isn't skipped as unchanged
+		fDisplayMode.virtual_height = 0;
+	} else {
+		fFlipping = true;
+		fPageBehind.Set(_DrawingBounds());
+	}
+	WriteUnlock();
+
+	// The same mode again, with room for the second page.
+	if (needsMode)
+		SetMode(mode);
 }
 
 
@@ -1376,6 +2029,61 @@ void
 AccelerantHWInterface::_CopyBackToFront(/*const*/ BRegion& region)
 {
 	return HWInterface::_CopyBackToFront(region);
+}
+
+
+void
+AccelerantHWInterface::SetDamageReporting(bool complete)
+{
+	BAutolock _(fDamageReportingLock);
+	fDamageReportingRequested = complete;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_SetHasBackBuffer(bool hasBackBuffer)
+{
+	BAutolock _(fDamageReportingLock);
+	if (fHasBackBuffer == hasBackBuffer)
+		return;
+
+	fHasBackBuffer = hasBackBuffer;
+	_ApplyDamageReportingLocked();
+}
+
+
+void
+AccelerantHWInterface::_ApplyDamageReportingLocked()
+{
+	// Without a back buffer, drawing writes the front buffer directly and
+	// _CopyToFront() never runs.
+	if (fAccSetDamageReporting != NULL)
+		fAccSetDamageReporting(fDamageReportingRequested && fHasBackBuffer);
+}
+
+
+void
+AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
+	int32 right, int32 bottom) const
+{
+	if (fAccFlushRegion == NULL)
+		return;
+
+	// fill_rect_params are 16 bit and constrained to the virtual screen
+	RenderingBuffer* front = FrontBuffer();
+	int32 maxX = std::min((int32)front->Width() - 1, (int32)UINT16_MAX);
+	int32 maxY = std::min((int32)front->Height() - 1, (int32)UINT16_MAX);
+	left = std::max(left, (int32)0);
+	top = std::max(top, (int32)0);
+	right = std::min(right, maxX);
+	bottom = std::min(bottom, maxY);
+	if (left > right || top > bottom)
+		return;
+
+	fill_rect_params rect = { (uint16)left, (uint16)top, (uint16)right,
+		(uint16)bottom };
+	fAccFlushRegion(&rect, 1);
 }
 
 

@@ -21,10 +21,16 @@ void arch_smp_register_cpu(platform_cpu_info** cpu);
 platform_cpu_info* arch_smp_find_cpu(uint32 phandle);
 #elif defined(__ARM__)
 struct platform_cpu_info {
-	uint32 id;
+	uint32 id;		// MPIDR affinity, from the device tree
+	bool psci;		// enable-method = "psci"
 };
 
 void arch_smp_register_cpu(platform_cpu_info** cpu);
+void arch_smp_set_psci_method(const char* method);
+void arch_smp_set_tegra20(addr_t flowController);
+uint32 arch_smp_start_other_cpus(void* trampolinePage, uint32 ttbr,
+	addr_t kernelEntry, addr_t virtKernelArgs);
+void arch_smp_release_other_cpus(void* trampolinePage);
 #elif defined(__aarch64__)
 struct platform_cpu_info {
 	uint32 id;

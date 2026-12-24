@@ -10,6 +10,7 @@
 
 #include <net_buffer.h>
 #include <net_datalink.h>
+#include <net_policy.h>
 #include <net_protocol.h>
 #include <net_stack.h>
 
@@ -20,6 +21,7 @@
 
 #include <AutoDeleter.h>
 #include <KernelExport.h>
+#include <team.h>
 
 #include <NetBufferUtilities.h>
 #include <NetUtilities.h>
@@ -31,6 +33,7 @@
 #include <new>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <utility>
 
 
@@ -265,6 +268,10 @@ net_buffer_module_info *gBufferModule;
 net_datalink_module_info *gDatalinkModule;
 net_stack_module_info *gStackModule;
 net_socket_module_info *gSocketModule;
+static net_policy_module_info *sPolicyModule;
+	// NULL without a connection policy
+#define UDP_POLICY_WAIT		2000000		// 2 secs
+	// how long a sending program waits for the policy's answer
 
 
 // #pragma mark -
@@ -385,9 +392,16 @@ UdpDomainSupport::ConnectEndpoint(UdpEndpoint *endpoint,
 		if (routeToDestination) {
 			// stay bound to current local port, if any.
 			uint16 port = endpoint->LocalAddress().Port();
-			status = endpoint->LocalAddress().SetTo(
-				routeToDestination->interface_address->local);
+			net_interface_address* sourceAddress
+				= gDatalinkModule->select_source_address(routeToDestination,
+					address);
+			const sockaddr* source = sourceAddress != NULL
+				? sourceAddress->local
+				: routeToDestination->interface_address->local;
+			status = endpoint->LocalAddress().SetTo(source);
 			endpoint->LocalAddress().SetPort(port);
+			if (sourceAddress != NULL)
+				gDatalinkModule->put_interface_address(sourceAddress);
 			gDatalinkModule->put_route(fDomain, routeToDestination);
 			if (status < B_OK)
 				return status;
@@ -445,6 +459,11 @@ UdpDomainSupport::_BindEndpoint(UdpEndpoint *endpoint,
 status_t
 UdpDomainSupport::_Bind(UdpEndpoint *endpoint, const sockaddr *address)
 {
+	// ports below 1024 are for root, as for TCP (airos-works/haiku#130)
+	uint16 port = ntohs(AddressModule()->get_port(address));
+	if (port != 0 && port < 1024 && geteuid() != 0)
+		return B_PERMISSION_DENIED;
+
 	int socketOptions = endpoint->Socket()->options;
 
 	EndpointTable::Iterator it = fActiveEndpoints.GetIterator();
@@ -473,8 +492,22 @@ UdpDomainSupport::_Bind(UdpEndpoint *endpoint, const sockaddr *address)
 				|| (socketOptions & (SO_REUSEADDR | SO_REUSEPORT)) == 0)
 				return EADDRINUSE;
 
-			// if both addresses are the same, SO_REUSEPORT is required:
+			// if both addresses are the same, SO_REUSEPORT is required --
+			// unless the other endpoint is connected, and we are not
+			// connected to the same peer: an incoming datagram goes to the
+			// endpoint that matches its source first, so the other endpoint
+			// keeps getting all of its peer's datagrams. This is how a server
+			// hands a connected socket to a client and binds a fresh one for
+			// the next (iperf3 does this for parallel streams). Two endpoints
+			// connected to the same peer from the same address would take
+			// each other's datagrams, so that still needs SO_REUSEPORT.
+			const bool otherConnected
+				= !otherEndpoint->PeerAddress().IsEmpty(true);
+			const bool samePeer = otherConnected
+				&& otherEndpoint->PeerAddress().EqualTo(
+					*endpoint->PeerAddress(), true);
 			if (otherEndpoint->LocalAddress().EqualTo(address, false)
+				&& (!otherConnected || samePeer)
 				&& ((otherEndpoint->Socket()->options & SO_REUSEPORT) == 0
 					|| (socketOptions & SO_REUSEPORT) == 0))
 				return EADDRINUSE;
@@ -626,7 +659,21 @@ UdpDomainSupport::_DemuxUnicast(net_buffer* buffer)
 		return B_NAME_NOT_FOUND;
 	}
 
-	endpoint->StoreData(buffer);
+	if (sPolicyModule != NULL) {
+		net_socket* socket = endpoint->Socket();
+		if (sPolicyModule->check_inbound(socket,
+				gSocketModule->get_owner(socket), buffer) != NET_POLICY_ALLOW) {
+			// refused, or not decided yet: dropped (the sender tries again)
+			gBufferModule->free(buffer);
+			return B_OK;
+		}
+	}
+
+	// A unicast datagram has a single recipient: hand the buffer itself to
+	// the socket instead of a clone. Enqueue() only takes it on success.
+	if (endpoint->Enqueue(buffer) != B_OK)
+		gBufferModule->free(buffer);
+
 	return B_OK;
 }
 
@@ -753,6 +800,10 @@ UdpEndpointManager::ReceiveData(net_buffer *buffer)
 		return status;
 	}
 
+	// On success, a unicast buffer belongs to the socket queue and may
+	// already have been read and freed, so decide this before the demux.
+	const bool broadcast = (buffer->msg_flags & MSG_BCAST) != 0;
+
 	status = domainSupport->DemuxIncomingBuffer(buffer);
 	if (status != B_OK) {
 		TRACE_EPM("  ReceiveData(): no endpoint.");
@@ -762,7 +813,9 @@ UdpEndpointManager::ReceiveData(net_buffer *buffer)
 		return B_ERROR;
 	}
 
-	gBufferModule->free(buffer);
+	// Broadcast delivery cloned the buffer for each socket.
+	if (broadcast)
+		gBufferModule->free(buffer);
 	return B_OK;
 }
 
@@ -793,7 +846,12 @@ UdpEndpointManager::ReceiveError(status_t error, net_buffer* buffer)
 		return B_BAD_VALUE;
 	}
 
-	net_domain* domain = buffer->interface_address->domain;
+	// The interface address may be NULL here (for example for errors
+	// caused by broadcast or multicast packets), so use the domain we
+	// already found the domain support for.
+	net_domain* domain = domainSupport->Domain();
+	if (domain == NULL)
+		return B_ERROR;
 	net_address_module_info* addressModule = domain->address_module;
 
 	SocketAddress source(addressModule, buffer->source);
@@ -836,14 +894,21 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 		destination.AsString(true).Data());
 
 	uint16 udpLength = ntohs(header.udp_length);
-	if (udpLength > buffer->size) {
-		TRACE_EPM("  Deframe(): buffer is too short, expected %hu.",
-			udpLength);
+	if (udpLength < sizeof(udp_header) || udpLength > buffer->size) {
+		TRACE_EPM("  Deframe(): bad length %hu (buffer size %"
+			B_PRIu32 ").", udpLength, buffer->size);
 		return B_MISMATCHED_VALUES;
 	}
 
 	if (buffer->size > udpLength)
 		gBufferModule->trim(buffer, udpLength);
+
+	if (header.udp_checksum == 0 && domain->family == AF_INET6) {
+		// RFC 8200 section 8.1: unlike IPv4, UDP checksums are not optional
+		// in IPv6; packets with a zero checksum must be discarded.
+		TRACE_EPM("  Deframe(): dropping zero-checksum IPv6 UDP packet.");
+		return B_BAD_DATA;
+	}
 
 	if (header.udp_checksum != 0 && (buffer->buffer_flags & NET_BUFFER_L4_CHECKSUM_VALID) == 0) {
 		// check UDP-checksum (simulating a so-called "pseudo-header"):
@@ -855,10 +920,8 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 		}
 	}
 
-	bufferHeader.Remove();
-		// remove UDP-header from buffer before passing it on
-
-	return B_OK;
+	// remove UDP-header from buffer before passing it on
+	return gBufferModule->remove_header(buffer, sizeof(udp_header));
 }
 
 
@@ -1029,6 +1092,7 @@ status_t
 UdpEndpoint::Close()
 {
 	TRACE_EP("Close()");
+	MutexLocker _(fLock);
 	fSocket->error = EBADF;
 	WakeAll();
 	return B_OK;
@@ -1061,6 +1125,26 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 	fSocket->error = 0;
 	if (status != B_OK)
 		return status;
+
+	if (sPolicyModule != NULL) {
+		// A program sending waits a little for the answer: one the decider
+		// knows at once then costs no lost datagram (a DNS query lost would
+		// cost seconds until the resolver asks again).
+		switch (sPolicyModule->check_outbound(fSocket,
+				team_get_current_team_id(), buffer->source,
+				buffer->destination,
+				gStackModule->is_syscall() ? UDP_POLICY_WAIT : 0)) {
+			case NET_POLICY_ALLOW:
+				break;
+			case NET_POLICY_DENY:
+				return B_NOT_ALLOWED;
+			case NET_POLICY_PENDING:
+				// not decided yet: dropped as if lost on the way, and
+				// asked about again when the program sends again
+				gBufferModule->free(buffer);
+				return B_OK;
+		}
+	}
 
 	buffer->protocol = IPPROTO_UDP;
 
@@ -1100,6 +1184,15 @@ UdpEndpoint::SendData(net_buffer *buffer)
 	fSocket->error = 0;
 	if (status != B_OK)
 		return status;
+
+	// As in Connect(), consider destination address INADDR_ANY as
+	// INADDR_LOOPBACK (Linux does the same).
+	const uint16 port = AddressModule()->get_port(buffer->destination);
+	if (port != 0
+		&& AddressModule()->is_empty_address(buffer->destination, false)) {
+		AddressModule()->get_loopback_address(buffer->destination);
+		AddressModule()->set_port(buffer->destination, port);
+	}
 
 	return gDatalinkModule->send_data(this, NULL, buffer);
 }
@@ -1163,6 +1256,23 @@ UdpEndpoint::DeliverData(net_buffer *_buffer)
 {
 	TRACE_EP("DeliverData(%p [%" B_PRIu32 " bytes])", _buffer, _buffer->size);
 
+	// The network layer hands a multicast datagram to every socket that
+	// joined its group on the interface, as it knows nothing of ports. The
+	// datagram is for this socket only if it is bound to the port the
+	// datagram was sent to, and either to the group's address or to none.
+	{
+		NetBufferHeaderReader<udp_header> bufferHeader(_buffer);
+		if (bufferHeader.Status() != B_OK)
+			return bufferHeader.Status();
+
+		if (!IsActive()
+			|| LocalAddress().Port() != bufferHeader.Data().destination_port
+			|| (!LocalAddress().IsEmpty(false)
+				&& !LocalAddress().EqualTo(_buffer->destination, false))) {
+			return B_OK;
+		}
+	}
+
 	net_buffer *buffer = gBufferModule->clone(_buffer, false);
 	if (buffer == NULL)
 		return B_NO_MEMORY;
@@ -1191,11 +1301,18 @@ UdpEndpoint::Dump() const
 
 // #pragma mark - protocol interface
 
+static const size_t kDefaultReceiveBufferSize = 128 * 1024;
+
 
 net_protocol *
 udp_init_protocol(net_socket *socket)
 {
 	socket->protocol = IPPROTO_UDP;
+	// The generic 64 KB default holds a single large datagram: anything that
+	// arrives before the reader picked it up is dropped. Linux defaults to
+	// about 208 KB for the same reason.
+	if (socket->receive.buffer_size < kDefaultReceiveBufferSize)
+		socket->receive.buffer_size = kDefaultReceiveBufferSize;
 
 	UdpEndpoint *endpoint = new (std::nothrow) UdpEndpoint(socket);
 	if (endpoint == NULL || endpoint->InitCheck() < B_OK) {
@@ -1232,7 +1349,14 @@ udp_close(net_protocol *protocol)
 status_t
 udp_free(net_protocol *protocol)
 {
-	return ((UdpEndpoint *)protocol)->Free();
+	status_t status = ((UdpEndpoint *)protocol)->Free();
+
+	// Let the network layer drop what it keeps for the socket, such as its
+	// multicast groups: the protocols are uninitialized from the top, so
+	// this endpoint is gone before the layer below is.
+	protocol->next->module->free(protocol->next);
+
+	return status;
 }
 
 
@@ -1402,6 +1526,7 @@ udp_error_received(net_error error, net_error_data* errorData, net_buffer* buffe
 			notifyError = EMSGSIZE;
 			break;
 		case B_NET_ERROR_PARAMETER_PROBLEM:
+		case B_NET_ERROR_UNREACH_BEYONDSCOPE:
 			notifyError = ENOPROTOOPT;
 			break;
 
@@ -1431,7 +1556,7 @@ udp_process_ancillary_data_no_container(net_protocol *protocol,
 	net_buffer* buffer, void *data, size_t dataSize)
 {
 	return protocol->next->module->process_ancillary_data_no_container(
-		protocol, buffer, data, dataSize);
+		protocol->next, buffer, data, dataSize);
 }
 
 
@@ -1491,6 +1616,11 @@ init_udp()
 	if (status < B_OK)
 		goto err1;
 
+	if (get_module(NET_POLICY_MODULE_NAME, (module_info**)&sPolicyModule)
+			!= B_OK) {
+		sPolicyModule = NULL;
+	}
+
 	add_debugger_command("udp_endpoints", UdpEndpointManager::DumpEndpoints,
 		"lists all open UDP endpoints");
 
@@ -1512,6 +1642,8 @@ uninit_udp()
 	TRACE_EPM("uninit_udp()");
 	remove_debugger_command("udp_endpoints",
 		UdpEndpointManager::DumpEndpoints);
+	if (sPolicyModule != NULL)
+		put_module(NET_POLICY_MODULE_NAME);
 	delete sUdpEndpointManager;
 	return B_OK;
 }

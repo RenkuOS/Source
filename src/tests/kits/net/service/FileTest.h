@@ -18,11 +18,12 @@
 #include "TestServer.h"
 
 
-class FileTest : public BThreadedTestCase {
+class ServiceFileTest : public BThreadedTestCase {
 public:
-						FileTest() {};
+						ServiceFileTest() {};
 
 			void		StopTest();
+			void		EncodedPathTest();
 
 	static	void		AddTests(BTestSuite& suite);
 };

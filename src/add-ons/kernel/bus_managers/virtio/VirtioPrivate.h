@@ -69,7 +69,7 @@ public:
 
 			void*				DriverCookie() { return fDriverCookie; }
 
-			status_t			SetupQueue(uint16 queueNumber,
+			status_t			SetupQueue(uint16 queueNumber, uint16 ringSize,
 									phys_addr_t physAddr, phys_addr_t phyAvail,
 									phys_addr_t phyUsed);
 			void				NotifyQueue(uint16 queueNumber);

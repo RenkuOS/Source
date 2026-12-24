@@ -80,6 +80,8 @@ DirectoryIterator::Init(Inode* inode)
 
 		if (status == B_OK)
 			return treeDir;
+
+		delete treeDir;
 	}
 
 	// Invalid format return NULL

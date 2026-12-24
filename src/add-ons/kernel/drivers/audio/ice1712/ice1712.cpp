@@ -25,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <kernel.h>
+
 static status_t ice1712Settings_load(ice1712 *card);
 status_t ice1712Settings_apply(ice1712 *card);
 static int32 ice1712HW_interrupt(void *arg);
@@ -551,104 +553,57 @@ ice1712Audio_free(void *cookie)
 }
 
 
+#define cookie_type ice1712
+#define get_description ice1712Get_Description
+#define get_enabled_channels ice1712Get_Channel
+#define get_global_format ice1712Get_Format
+#define set_global_format ice1712Set_Format
+#define list_mix_channels ice1712Get_MixValueChannel
+#define list_mix_controls ice1712Get_MixValueControls
+#define list_mix_connections ice1712Get_MixValueConnections
+#define get_mix ice1712Get_MixValue
+#define set_mix ice1712Set_MixValue
+#define get_buffers ice1712Buffer_Get
+#define buffer_exchange ice1712Buffer_Exchange
+#define buffer_force_stop ice1712Buffer_Stop
+#include "../generic/multi.c"
+
+
+/*!	The arguments are copied in and out by ../generic/multi.c, apart from
+	B_MULTI_SET_ENABLED_CHANNELS, which it does not pass on: it selects the
+	clock source here.
+*/
 static status_t
 ice1712Audio_control(void *cookie, uint32 op, void *arg, size_t len)
 {
 	switch (op) {
-		case B_MULTI_GET_DESCRIPTION :
-			ITRACE("B_MULTI_GET_DESCRIPTION\n");
-			return ice1712Get_Description((ice1712 *)cookie,
-				(multi_description*)arg);
-		case B_MULTI_GET_EVENT_INFO :
-			ITRACE("B_MULTI_GET_EVENT_INFO\n");
-			return B_ERROR;
-		case B_MULTI_SET_EVENT_INFO :
-			ITRACE("B_MULTI_SET_EVENT_INFO\n");
-			return B_ERROR;
-		case B_MULTI_GET_EVENT :
-			ITRACE("B_MULTI_GET_EVENT\n");
-			return B_ERROR;
-		case B_MULTI_GET_ENABLED_CHANNELS :
-			ITRACE("B_MULTI_GET_ENABLED_CHANNELS\n");
-			return ice1712Get_Channel((ice1712*)cookie,
-				(multi_channel_enable*)arg);
-		case B_MULTI_SET_ENABLED_CHANNELS :
+		case B_MULTI_SET_ENABLED_CHANNELS:
+		{
 			ITRACE("B_MULTI_SET_ENABLED_CHANNELS\n");
-			return ice1712Set_Channel((ice1712*)cookie,
-				(multi_channel_enable*)arg);
-		case B_MULTI_GET_GLOBAL_FORMAT :
-			ITRACE("B_MULTI_GET_GLOBAL_FORMAT\n");
-			return ice1712Get_Format((ice1712*)cookie,
-				(multi_format_info *)arg);
-		case B_MULTI_SET_GLOBAL_FORMAT :
-			ITRACE("B_MULTI_SET_GLOBAL_FORMAT\n");
-			return ice1712Set_Format((ice1712*)cookie,
-				(multi_format_info *)arg);
-		case B_MULTI_GET_CHANNEL_FORMATS :
-			ITRACE("B_MULTI_GET_CHANNEL_FORMATS\n");
-			return B_ERROR;
-		case B_MULTI_SET_CHANNEL_FORMATS :
-			ITRACE("B_MULTI_SET_CHANNEL_FORMATS\n");
-			return B_ERROR;
-		case B_MULTI_GET_MIX :
-			ITRACE("B_MULTI_GET_MIX\n");
-			return ice1712Get_MixValue((ice1712*)cookie,
-				(multi_mix_value_info *)arg);
-		case B_MULTI_SET_MIX :
-			ITRACE("B_MULTI_SET_MIX\n");
-			return ice1712Set_MixValue((ice1712*)cookie,
-				(multi_mix_value_info *)arg);
-		case B_MULTI_LIST_MIX_CHANNELS :
-			ITRACE("B_MULTI_LIST_MIX_CHANNELS\n");
-			return ice1712Get_MixValueChannel((ice1712*)cookie,
-				(multi_mix_channel_info *)arg);
-		case B_MULTI_LIST_MIX_CONTROLS :
-			ITRACE("B_MULTI_LIST_MIX_CONTROLS\n");
-			return ice1712Get_MixValueControls((ice1712*)cookie,
-				(multi_mix_control_info *)arg);
-		case B_MULTI_LIST_MIX_CONNECTIONS :
-			ITRACE("B_MULTI_LIST_MIX_CONNECTIONS\n");
-			return ice1712Get_MixValueConnections((ice1712*)cookie,
-				(multi_mix_connection_info *)arg);
-		case B_MULTI_GET_BUFFERS :
-			ITRACE("B_MULTI_GET_BUFFERS\n");
-			return ice1712Buffer_Get((ice1712*)cookie,
-				(multi_buffer_list*)arg);
-		case B_MULTI_SET_BUFFERS :
-			ITRACE("B_MULTI_SET_BUFFERS\n");
-			return B_ERROR;
-		case B_MULTI_SET_START_TIME :
-			ITRACE("B_MULTI_SET_START_TIME\n");
-			return B_ERROR;
-		case B_MULTI_BUFFER_EXCHANGE :
-//			ITRACE("B_MULTI_BUFFER_EXCHANGE\n");
-			return ice1712Buffer_Exchange((ice1712*)cookie,
-				(multi_buffer_info *)arg);
-		case B_MULTI_BUFFER_FORCE_STOP :
-			ITRACE("B_MULTI_BUFFER_FORCE_STOP\n");
-			return ice1712Buffer_Stop((ice1712*)cookie);
-		case B_MULTI_LIST_EXTENSIONS :
-			ITRACE("B_MULTI_LIST_EXTENSIONS\n");
-			return B_ERROR;
-		case B_MULTI_GET_EXTENSION :
-			ITRACE("B_MULTI_GET_EXTENSION\n");
-			return B_ERROR;
-		case B_MULTI_SET_EXTENSION :
-			ITRACE("B_MULTI_SET_EXTENSION\n");
-			return B_ERROR;
-		case B_MULTI_LIST_MODES :
-			ITRACE("B_MULTI_LIST_MODES\n");
-			return B_ERROR;
-		case B_MULTI_GET_MODE :
-			ITRACE("B_MULTI_GET_MODE\n");
-			return B_ERROR;
-		case B_MULTI_SET_MODE :
-			ITRACE("B_MULTI_SET_MODE\n");
+			multi_channel_enable enable;
+			uint32 enableBits = 0;
+				// all channels of the card fit in it
+			if (user_memcpy(&enable, arg, sizeof(enable)) != B_OK
+				|| !IS_USER_ADDRESS(enable.enable_bits)
+				|| user_memcpy(&enableBits, enable.enable_bits,
+					sizeof(enableBits)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			enable.enable_bits = (uchar*)&enableBits;
+			return ice1712Set_Channel((ice1712*)cookie, &enable);
+		}
+
+		case B_MULTI_LIST_EXTENSIONS:
+		case B_MULTI_GET_EXTENSION:
+		case B_MULTI_SET_EXTENSION:
+		case B_MULTI_LIST_MODES:
+		case B_MULTI_GET_MODE:
+		case B_MULTI_SET_MODE:
 			return B_ERROR;
 
-		default :
-			ITRACE("ERROR: unknown multi_control %#x\n", (int)op);
-			return B_ERROR;
+		default:
+			return multi_audio_control_generic((ice1712*)cookie, op, arg,
+				len);
 	}
 }
 

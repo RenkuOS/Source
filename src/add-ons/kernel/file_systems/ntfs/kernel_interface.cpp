@@ -93,14 +93,21 @@ fs_scan_partition(int fd, partition_data* partition, void* _cookie)
 	identify_cookie *cookie = (identify_cookie*)_cookie;
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_FILE_SYSTEM;
-	partition->content_size = sle64_to_cpu(cookie->boot.number_of_sectors)
-		* le16_to_cpu(cookie->boot.bpb.bytes_per_sector);
-	partition->block_size = le16_to_cpu(cookie->boot.bpb.bytes_per_sector);
+	uint64 sectors = sle64_to_cpu(cookie->boot.number_of_sectors);
+	uint64 bytesPerSector = le16_to_cpu(cookie->boot.bpb.bytes_per_sector);
+	if (bytesPerSector == 0
+		|| sectors > ((((uint64)1 << 63) - 1) / bytesPerSector))
+		return B_BAD_DATA;
+	partition->content_size = (off_t)(sectors * bytesPerSector);
+	partition->block_size = bytesPerSector;
 
 	// get volume name
 	ntfs_volume* ntVolume;
 	char path[B_PATH_NAME_LENGTH];
-	if (ioctl(fd, B_GET_PATH_FOR_DEVICE, path) != 0) {
+	status_t pathStatus = ioctl(fd, B_GET_PATH_FOR_DEVICE, path);
+	if (pathStatus < B_OK)
+		return pathStatus;
+	if (pathStatus > B_OK) {
 		ntVolume = utils_mount_volume(path, NTFS_MNT_RDONLY | NTFS_MNT_RECOVER);
 		if (ntVolume == NULL)
 			return errno ? errno : B_ERROR;
@@ -137,7 +144,8 @@ fs_initialize(int fd, partition_id partitionID, const char* name,
 	update_disk_device_job_progress(job, 0);
 
 	char path[B_PATH_NAME_LENGTH];
-	if (ioctl(fd, B_GET_PATH_FOR_DEVICE, path) == 0)
+	status_t pathStatus = ioctl(fd, B_GET_PATH_FOR_DEVICE, path);
+	if (pathStatus <= B_OK)
 		return B_BAD_VALUE;
 
 	status_t result = mkntfs_main(path, name);
@@ -160,10 +168,11 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	CALLED();
 
 	volume* volume = new struct volume;
+	ObjectDeleter<struct volume> volumeDeleter(volume);
 	vnode* root = new vnode;
+	ObjectDeleter<vnode> rootDeleter(root);
 	if (volume == NULL || root == NULL)
 		return B_NO_MEMORY;
-	ObjectDeleter<struct volume> volumeDeleter(volume);
 
 	volume->fs_info_flags = B_FS_IS_PERSISTENT;
 
@@ -197,22 +206,29 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	dev_t deviceID;
 	ino_t nodeID;
 	status_t status = vfs_get_mount_point(_volume->id, &deviceID, &nodeID);
-	char* mountpoint;
+	char* mountpoint = NULL;
 	if (status == B_OK) {
 		mountpoint = (char*)malloc(PATH_MAX);
-		status = vfs_entry_ref_to_path(deviceID, nodeID, NULL, true,
-			mountpoint, PATH_MAX);
-		if (status == B_OK) {
-			char* reallocated = (char*)realloc(mountpoint, strlen(mountpoint) + 1);
-			if (reallocated != NULL)
-				mountpoint = reallocated;
-		} else {
-			free(mountpoint);
-			mountpoint = NULL;
+		if (mountpoint != NULL) {
+			status = vfs_entry_ref_to_path(deviceID, nodeID, NULL, true,
+				mountpoint, PATH_MAX);
+			if (status == B_OK) {
+				char* reallocated = (char*)realloc(mountpoint,
+					strlen(mountpoint) + 1);
+				if (reallocated != NULL)
+					mountpoint = reallocated;
+			} else {
+				free(mountpoint);
+				mountpoint = NULL;
+			}
 		}
 	}
-	if (status != B_OK)
+	if (mountpoint == NULL)
 		mountpoint = strdup("");
+	if (mountpoint == NULL) {
+		ntfs_umount(volume->ntfs, true);
+		return B_NO_MEMORY;
+	}
 
 	// TODO: uid/gid mapping and real permissions
 
@@ -243,6 +259,7 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 		return status;
 	}
 
+	rootDeleter.Detach();
 	volumeDeleter.Detach();
 
 	_volume->private_volume = volume;
@@ -339,6 +356,13 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 	struct stat statbuf;
 	if (ntfs_fuse_getstat(&volume->lowntfs, NULL, ni, &statbuf) != 0)
 		return errno;
+
+	if (parent == (ino_t)-1
+		&& (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) != 0) {
+		MFT_REF parentRef = ntfs_mft_get_parent_ref(ni);
+		if (parentRef != ERR_MREF(-1))
+			parent = MREF(parentRef);
+	}
 
 	node->inode = nid;
 	node->parent_inode = parent;
@@ -447,9 +471,11 @@ ntfs_haiku_put_close_state(struct lowntfs_context *ctx, u64 ino, u64 ghost)
 		return;
 
 	node->lowntfs_ghost = ghost;
-	if ((node->lowntfs_close_state & CLOSE_GHOST) != 0) {
+	if ((node->lowntfs_close_state & (CLOSE_GHOST | CLOSE_UNLINKED)) != 0) {
 		fs_volume* _volume = (fs_volume*)ctx->haiku_fs_volume;
 		entry_cache_remove(_volume->id, node->parent_inode, node->name);
+		if ((node->mode & S_IFDIR) != 0)
+			entry_cache_remove(_volume->id, node->inode, "..");
 		notify_entry_removed(_volume->id, node->parent_inode, node->name, node->inode);
 		remove_vnode(_volume, node->inode);
 	}
@@ -649,7 +675,7 @@ fs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat, uint
 	const uid_t euid = geteuid();
 
 	const bool isOwnerOrRoot = (euid == 0 || euid == (uid_t)node->uid);
-	const bool hasWriteAccess = fs_access(_volume, _node, W_OK);
+	const bool hasWriteAccess = fs_access(_volume, _node, W_OK) == B_OK;
 
 	if ((mask & B_STAT_SIZE) != 0 && node->size != stat->st_size) {
 		if ((node->mode & S_IFDIR) != 0)
@@ -1135,13 +1161,7 @@ static status_t
 fs_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 {
 	CALLED();
-	ino_t directory_inode = ((vnode*)_directory->private_node)->inode;
-	status_t status = fs_generic_unlink(_volume, _directory, name, RM_DIR);
-	if (status != B_OK)
-		return status;
-
-	entry_cache_remove(_volume->id, directory_inode, "..");
-	return B_OK;
+	return fs_generic_unlink(_volume, _directory, name, RM_DIR);
 }
 
 

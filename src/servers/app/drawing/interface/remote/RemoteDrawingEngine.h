@@ -35,7 +35,8 @@ public:
 
 	// for screen shots
 	virtual	status_t			ReadBitmap(ServerBitmap* bitmap,
-									bool drawCursor, BRect bounds);
+									bool drawCursor, BRect bounds,
+									bool preferBackBuffer = false);
 
 	// clipping for all drawing functions, passing a NULL region
 	// will remove any clipping (drawing allowed everywhere)

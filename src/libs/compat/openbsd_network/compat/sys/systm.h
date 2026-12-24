@@ -24,6 +24,23 @@ explicit_bzero(void *buf, size_t len)
 }
 
 
+/*
+ * The OpenBSD net80211 ioctls are only reached through the Haiku glue in
+ * openbsd_wlan, which copies the user data itself and then passes requests
+ * whose buffers are all in kernel memory. The FreeBSD copyin()/copyout()
+ * refuse kernel addresses, so copy directly here.
+ */
+static inline int
+obsd_kernel_copy(const void *src, void *dst, size_t len)
+{
+	memcpy(dst, src, len);
+	return 0;
+}
+
+#define copyin(src, dst, len)	obsd_kernel_copy((src), (dst), (len))
+#define copyout(src, dst, len)	obsd_kernel_copy((src), (dst), (len))
+
+
 #define tsleep(identifier, priority, wmesg, timeout) \
 	msleep(identifier, &Giant, priority, wmesg, timeout)
 #define tsleep_nsec(identifier, priority, wmesg, nsecs) \

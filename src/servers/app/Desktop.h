@@ -50,8 +50,10 @@ class BMessage;
 
 class DecorAddOn;
 class DrawingEngine;
+class Compositor;
 class HWInterface;
 class ServerApp;
+class ServerBitmap;
 class Window;
 class WorkspacesView;
 struct server_read_only_memory;
@@ -82,6 +84,7 @@ public:
 
 			void				BroadcastToAllApps(int32 code);
 			void				BroadcastToAllWindows(int32 code);
+			void				SendMessageToAllClients(BMessage* message);
 
 			int32				GetAllWindowTargets(DelayedMessage& message);
 			int32				GetAllAppTargets(DelayedMessage& message);
@@ -130,11 +133,18 @@ public:
 			void				RevertScreenModes(uint32 workspaces);
 
 			status_t			SetBrightness(int32 id, float brightness);
+			status_t			SetScreenRotation(int32 id, int32 degrees);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
 			status_t			LockDirectScreen(team_id team);
 			status_t			UnlockDirectScreen(team_id team);
+			bool				IsDirectScreenLocked() const
+									{ return fDirectScreenTeam != -1; }
+			bool				HasDirectFrontBufferAccess();
+	// A window started (+1) or stopped (-1) drawing to the front buffer
+	// itself, which app_server then can't report to the driver.
+			void				FrontBufferWritersChanged(int32 delta);
 
 			const ::VirtualScreen& VirtualScreen() const
 									{ return fVirtualScreen; }
@@ -142,6 +152,11 @@ public:
 									{ return fVirtualScreen.DrawingEngine(); }
 			::HWInterface*		HWInterface() const
 									{ return fVirtualScreen.HWInterface(); }
+
+			// NULL if windows draw directly to the screen.
+			Compositor*			GetCompositor() const
+									{ return fCompositor.Get(); }
+			rgb_color			CurrentBackgroundColor();
 
 			void				RebuildAndRedrawAfterWindowChange(
 									Window* window, BRegion& dirty);
@@ -152,6 +167,7 @@ public:
 	virtual	void				ScreenRemoved(Screen* screen) {}
 	virtual	void				ScreenAdded(Screen* screen) {}
 	virtual	void				ScreenChanged(Screen* screen);
+	virtual	void				DisplaysChanged(Screen* screen);
 	virtual	bool				ReleaseScreen(Screen* screen) { return false; }
 
 	// Workspace methods
@@ -226,6 +242,8 @@ public:
 			Window*				MouseEventWindow() const
 									{ return fMouseEventWindow; }
 			void				SetMouseEventWindow(Window* window);
+			status_t			BeginWindowDrag(int32 clientToken,
+									team_id team);
 
 			void				SetViewUnderMouse(const Window* window,
 									int32 viewToken);
@@ -245,6 +263,8 @@ public:
 									{ return MarkDirty(region, region); }
 			void				Redraw();
 			void				RedrawBackground();
+			void				WindowShapesChanged();
+			void				RoundedCornersChanged();
 
 			bool				ReloadDecor(DecorAddOn* oldDecor);
 
@@ -263,6 +283,12 @@ public:
 									BPrivate::LinkSender& sender);
 			void				WriteWindowOrder(int32 workspace,
 									BPrivate::LinkSender& sender);
+			// While at least one application asks for it, hidden windows and
+			// windows on other workspaces keep their last picture.
+			void				KeepWindowPreviews(bool keep);
+			status_t			GetWindowPreview(int32 windowToken,
+									ServerBitmap* bitmap, uint32 flags,
+									BRect& used);
 
 			//! The window lock must be held when accessing a window list!
 			WindowList&			CurrentWindows();
@@ -275,6 +301,7 @@ private:
 			WindowList&			_Windows(int32 index);
 
 			void				_FlushPendingColors();
+			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();
 			void				_GetLooperName(char* name, size_t size);
@@ -309,6 +336,8 @@ private:
 			bool				_CheckSendFakeMouseMoved(
 									const Window* lastWindowUnderMouse);
 			void				_SendFakeMouseMoved(Window* window = NULL);
+			bool				_DeskbarPointFor(const Window* window,
+									BPoint& point);
 
 			Screen*				_DetermineScreenFor(BRect frame);
 			void				_RebuildClippingForAllWindows(
@@ -316,6 +345,7 @@ private:
 			void				_TriggerWindowRedrawing(
 									BRegion& dirtyRegion, BRegion& exposeRegion);
 			void				_SetBackground(BRegion& background);
+			bool				_IsSafeMode() const;
 
 			status_t			_ActivateApp(team_id team);
 
@@ -323,7 +353,7 @@ private:
 			void				_ResumeDirectFrameBufferAccess();
 
 			void				_ScreenChanged(Screen* screen);
-			void				_SetCurrentWorkspaceConfiguration();
+			uint32				_SetCurrentWorkspaceConfiguration();
 			void				_SetWorkspace(int32 index,
 									bool moveFocusWindow = false);
 
@@ -351,6 +381,8 @@ private:
 			MultiLocker			fScreenLock;
 			BLocker				fDirectScreenLock;
 			team_id				fDirectScreenTeam;
+			int32				fFrontBufferWriters;
+			BLocker				fDamageReportingLock;
 			int32				fCurrentWorkspace;
 			int32				fPreviousWorkspace;
 
@@ -377,6 +409,7 @@ private:
 			int32				fViewUnderMouse;
 			BPoint				fLastMousePosition;
 			int32				fLastMouseButtons;
+			bigtime_t			fLastMouseDownTime;
 
 			Window*				fFocus;
 			Window*				fFront;
@@ -385,6 +418,10 @@ private:
 			StackAndTile		fStackAndTile;
 
 			BMessage			fPendingColors;
+
+			ObjectDeleter<Compositor>
+								fCompositor;
+			int32				fKeepWindowPreviews;
 };
 
 #endif	// DESKTOP_H

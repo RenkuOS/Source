@@ -6,11 +6,35 @@ UsePrivateHeaders graphics kernel ;
 UsePrivateHeaders shared ;
 UsePrivateKernelHeaders ;
 
+# The render node's RADEON_GPU_DEBUG_* ioctls (radeon_gpu.h), which
+# gpunodetest uses, are only built if RADEON_GPU_DEBUG_IOCTLS is set, e.g.
+# "RADEON_GPU_DEBUG_IOCTLS = 1 ;" in UserBuildConfig. For development only.
+if $(RADEON_GPU_DEBUG_IOCTLS) {
+	SubDirC++Flags [ FDefines RADEON_GPU_DEBUG_IOCTLS ] ;
+}
+
+# The gfx engine bring-up (gfx8/, moved from gfx8test) and the AMD register
+# headers it uses (gfx8/amd/, unchanged from Linux).
+SubDirHdrs $(SUBDIR) gfx8 amd ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) gfx8 ] ;
+
 KernelAddon radeon_hd :
 	driver.cpp
 	device.cpp
 	radeon_hd.cpp
+	render_node.cpp
 	sensors.cpp
+	VramAllocator.cpp
+
+	# gfx8
+	Engine.cpp
+	Fence.cpp
+	GfxRing.cpp
+	Gmc.cpp
+	Gpu.cpp
+	GpuVm.cpp
+	IhRing.cpp
+	Smu8.cpp
 	: libgraphicscommon.a
 ;
 

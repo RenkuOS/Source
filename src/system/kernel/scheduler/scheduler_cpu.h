@@ -36,7 +36,7 @@ class PackageEntry;
 
 // The run queues. Holds the threads ready to run ordered by priority.
 // One queue per schedulable target per core. Additionally, each
-// logical processor has its sPinnedRunQueues used for scheduling
+// logical processor has a run queue (in CPUEntry) used for scheduling
 // pinned threads.
 class ThreadRunQueue : public RunQueue<ThreadData, THREAD_MAX_SET_PRIORITY> {
 public:
@@ -151,12 +151,14 @@ public:
 											int32 priority);
 						void			Remove(ThreadData* thread);
 						ThreadData*		PeekThread() const;
+						ThreadData*		PeekThread(int32 cpu) const;
 
 	inline				bigtime_t		GetActiveTime() const;
 	inline				void			IncreaseActiveTime(
 											bigtime_t activeTime);
 
 	inline				int32			GetLoad() const;
+	inline				int32			GetUncappedLoad() const;
 	inline				uint32			LoadMeasurementEpoch() const
 											{ return fLoadMeasurementEpoch; }
 
@@ -400,8 +402,26 @@ CoreEntry::GetLoad() const
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	ASSERT(fCPUCount > 0);
-	return std::min(fLoad / fCPUCount, kMaxLoad);
+	// (a thread still running on the core's last CPU while that is being
+	// disabled can ask, when it is rescheduled)
+	if (fCPUCount <= 0)
+		return 0;
+	return fLoad / fCPUCount;
+}
+
+
+// the load of the threads assigned to this core, even beyond what its CPUs
+// can take: tells two busy threads on a core from one
+inline int32
+CoreEntry::GetUncappedLoad() const
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	// (a thread still running on the core's last CPU while that is being
+	// disabled can ask, when it is rescheduled)
+	if (fCPUCount <= 0)
+		return 0;
+	return fLoad / fCPUCount;
 }
 
 

@@ -79,7 +79,12 @@ BBitmapStream::ReadAt(off_t pos, void* buffer, size_t size)
 		toRead = sizeof(TranslatorBitmap) - pos;
 		source = (reinterpret_cast<uint8 *>(fBigEndianHeader)) + pos;
 	} else {
-		toRead = fSize - pos;
+		off_t end = (off_t)sizeof(TranslatorBitmap) + fBitmap->BitsLength();
+		if (end > (off_t)fSize)
+			end = fSize;
+		if (pos >= end)
+			return 0;
+		toRead = end - pos;
 		source = (reinterpret_cast<uint8 *>(fBitmap->Bits())) + pos -
 			sizeof(TranslatorBitmap);
 	}
@@ -113,7 +118,13 @@ BBitmapStream::WriteAt(off_t pos, const void* data, size_t size)
 			if (fBitmap == NULL || !fBitmap->IsValid())
 				return B_ERROR;
 
-			toWrite = fHeader.dataSize - pos + sizeof(TranslatorBitmap);
+			// Never write past the bitmap, even if the header claims
+			// more data than it holds.
+			off_t dataEnd = fHeader.dataSize;
+			if (dataEnd > (off_t)fBitmap->BitsLength())
+				dataEnd = fBitmap->BitsLength();
+			off_t offset = pos - (off_t)sizeof(TranslatorBitmap);
+			toWrite = offset < dataEnd ? (size_t)(dataEnd - offset) : 0;
 			dest = (reinterpret_cast<uint8 *> (fBitmap->Bits())) +
 				pos - sizeof(TranslatorBitmap);
 		}
@@ -148,7 +159,7 @@ BBitmapStream::WriteAt(off_t pos, const void* data, size_t size)
 			}
 			if (fBitmap == NULL) {
 				if (fHeader.bounds.left > 0.0 || fHeader.bounds.top > 0.0)
-					DEBUGGER("non-origin bounds!");
+					return B_BAD_VALUE;
 				fBitmap = new (std::nothrow )BBitmap(fHeader.bounds,
 					0, fHeader.colors, fHeader.rowBytes);
 				if (fBitmap == NULL)

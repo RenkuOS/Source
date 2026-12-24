@@ -11,6 +11,8 @@
 #include <pthread.h>
 #include <string.h>
 
+#include <SupportDefs.h>
+
 
 namespace BPrivate {
 namespace Libroot {
@@ -48,20 +50,35 @@ LoadFunctions()
 }
 
 
+/*!	Stores \a value in \a address with release semantics. The __atomic
+	builtins are not available with gcc2, atomic_set() and atomic_set64() are
+	(and use them where they exist).
+*/
+static inline void
+publish_pointer(void* address, const void* value)
+{
+#if B_HAIKU_32_BIT
+	atomic_set((int32*)address, (int32)(addr_t)value);
+#else
+	atomic_set64((int64*)address, (int64)(addr_t)value);
+#endif
+}
+
+
 static void
 LoadBackend()
 {
-	LocaleBackend::CreateBackend(gGlobalLocaleBackend);
-	if (gGlobalLocaleBackend != NULL) {
-		gGlobalLocaleBackend->Initialize(&gGlobalLocaleDataBridge);
+	// Other threads use gGlobalLocaleBackend as soon as it is set without
+	// going through the pthread_once(), so publish it only once it is
+	// initialized.
+	LocaleBackend* backend;
+	LocaleBackend::CreateBackend(backend);
+	if (backend != NULL) {
+		backend->Initialize(&gGlobalLocaleDataBridge);
+		publish_pointer(&gGlobalLocaleBackend, backend);
 	}
 }
 
-
-
-LocaleBackend::LocaleBackend()
-{
-}
 
 
 LocaleBackend::~LocaleBackend()
@@ -72,9 +89,8 @@ LocaleBackend::~LocaleBackend()
 status_t
 LocaleBackend::LoadBackend()
 {
-	if (gGlobalLocaleBackend == NULL) {
+	if (gGlobalLocaleBackend == NULL)
 		pthread_once(&sBackendInitOnce, &BPrivate::Libroot::LoadBackend);
-	}
 
 	return gGlobalLocaleBackend != NULL ? B_OK : B_ERROR;
 }
@@ -83,9 +99,8 @@ LocaleBackend::LoadBackend()
 status_t
 LocaleBackend::CreateBackend(LocaleBackend*& backendOut)
 {
-	if (sCreateInstanceFunc == NULL) {
+	if (sCreateInstanceFunc == NULL)
 		pthread_once(&sFunctionsInitOnce, &BPrivate::Libroot::LoadFunctions);
-	}
 
 	if (sCreateInstanceFunc != NULL) {
 		backendOut = sCreateInstanceFunc();
@@ -100,13 +115,13 @@ LocaleBackend::CreateBackend(LocaleBackend*& backendOut)
 void
 LocaleBackend::DestroyBackend(LocaleBackend* instance)
 {
-	if (sDestroyInstanceFunc != NULL) {
+	if (sDestroyInstanceFunc != NULL)
 		sDestroyInstanceFunc(instance);
-	}
 }
 
 
-LocaleBackendData* GetCurrentLocaleInfo()
+LocaleBackendData*
+GetCurrentLocaleInfo()
 {
 	return GetCurrentThreadLocale()->threadLocaleInfo;
 }
@@ -119,14 +134,16 @@ SetCurrentLocaleInfo(LocaleBackendData* newLocale)
 }
 
 
-LocaleBackend* GetCurrentLocaleBackend()
+LocaleBackend*
+GetCurrentLocaleBackend()
 {
 	LocaleBackendData* info = GetCurrentThreadLocale()->threadLocaleInfo;
-	if (info != NULL && info->backend != NULL) {
+	if (info != NULL && info->backend != NULL)
 		return info->backend;
-	}
+
 	return gGlobalLocaleBackend;
 }
+
 
 }	// namespace Libroot
 }	// namespace BPrivate

@@ -239,7 +239,8 @@ static void ntfs_best_match(struct COMPRESS_CONTEXT *pctx, const int i,
 out:
 	/* Return the longest match we were able to find.  */
 	pctx->size = best_len;
-	pctx->rel = best_matchptr - strptr; /* given as a negative number! */
+	pctx->rel =
+		(int)(best_matchptr - strptr); /* given as a negative number! */
 }
 
 /*
@@ -459,7 +460,8 @@ static unsigned int ntfs_compress_block(const char *inbuf, const int bufsize,
  * @cb_start is a pointer to the compression block which needs decompressing
  * and @cb_size is the size of @cb_start in bytes (8-64kiB).
  *
- * Return 0 if success or -EOVERFLOW on error in the compressed stream.
+ * Return 0 on success.  On error in the compressed stream, set errno to
+ * EOVERFLOW and return -1.
  */
 static int ntfs_decompress(u8 *dest, const u32 dest_size,
 		u8 *const cb_start, const u32 cb_size)
@@ -479,153 +481,211 @@ static int ntfs_decompress(u8 *dest, const u32 dest_size,
 	/* Variables for tag and token parsing. */
 	u8 tag;			/* Current tag. */
 	int token;		/* Loop counter for the eight tokens in tag. */
+	u16 hdr;		/* Current sub-block header. */
 
 	ntfs_log_trace("Entering, cb_size = 0x%x.\n", (unsigned)cb_size);
 do_next_sb:
-	ntfs_log_debug("Beginning sub-block at offset = %d in the cb.\n",
-			(int)(cb - cb_start));
-	/*
-	 * Have we reached the end of the compression block or the end of the
-	 * decompressed data?  The latter can happen for example if the current
-	 * position in the compression block is one byte before its end so the
-	 * first two checks do not detect it.
-	 */
-	if (cb == cb_end || !le16_to_cpup((le16*)cb) || dest == dest_end) {
-		if (dest_end > dest)
-			memset(dest, 0, dest_end - dest);
-		ntfs_log_debug("Completed. Returning success (0).\n");
-		return 0;
-	}
-	/* Setup offset for the current sub-block destination. */
-	dest_sb_start = dest;
-	dest_sb_end = dest + NTFS_SB_SIZE;
-	/* Check that we are still within allowed boundaries. */
-	if (dest_sb_end > dest_end)
-		goto return_overflow;
-	/* Does the minimum size of a compressed sb overflow valid range? */
-	if (cb + 6 > cb_end)
-		goto return_overflow;
-	/* Setup the current sub-block source pointers and validate range. */
-	cb_sb_start = cb;
-	cb_sb_end = cb_sb_start + (le16_to_cpup((le16*)cb) & NTFS_SB_SIZE_MASK)
-			+ 3;
-	if (cb_sb_end > cb_end)
-		goto return_overflow;
-	/* Now, we are ready to process the current sub-block (sb). */
-	if (!(le16_to_cpup((le16*)cb) & NTFS_SB_IS_COMPRESSED)) {
-		ntfs_log_debug("Found uncompressed sub-block.\n");
-		/* This sb is not compressed, just copy it into destination. */
-		/* Advance source position to first data byte. */
-		cb += 2;
-		/* An uncompressed sb must be full size. */
-		if (cb_sb_end - cb != NTFS_SB_SIZE)
+	{
+		ntfs_log_debug("Beginning sub-block at offset = %d in the "
+				"cb.\n",
+				(int)(cb - cb_start));
+		/*
+		 * Have we reached the end of the compression block or the end
+		 * of the decompressed data?
+		 *
+		 * Check dest == dest_end before reading the next two-byte sub-
+		 * block header.  The compressed pointer can legally be near the
+		 * end of the buffer when the requested output has already been
+		 * produced.
+		 */
+		if (cb == cb_end || dest == dest_end)
+			goto complete;
+		/* A sub-block header is two bytes. */
+		if ((size_t)(cb_end - cb) < 2)
 			goto return_overflow;
-		/* Copy the block and advance the source position. */
-		memcpy(dest, cb, NTFS_SB_SIZE);
-		cb += NTFS_SB_SIZE;
-		/* Advance destination position to next sub-block. */
-		dest += NTFS_SB_SIZE;
-		goto do_next_sb;
-	}
-	ntfs_log_debug("Found compressed sub-block.\n");
-	/* This sb is compressed, decompress it into destination. */
-	/* Forward to the first tag in the sub-block. */
-	cb += 2;
+		hdr = le16_to_cpup((le16*)cb);
+		if (!hdr)
+			goto complete;
+		/* Setup offset for the current sub-block destination. */
+		dest_sb_start = dest;
+		dest_sb_end = dest + NTFS_SB_SIZE;
+		/* Check that we are still within allowed boundaries. */
+		if (dest_sb_end > dest_end)
+			goto return_overflow;
+		/* Does the minimum size of a compressed sb overflow valid
+		 * range? */
+		if ((size_t)(cb_end - cb) < 6)
+			goto return_overflow;
+		/* Setup the current sub-block source pointers and validate
+		 * range. */
+		cb_sb_start = cb;
+		cb_sb_end = cb_sb_start + (hdr & NTFS_SB_SIZE_MASK) + 3;
+		if (cb_sb_end > cb_end)
+			goto return_overflow;
+		/* Now, we are ready to process the current sub-block (sb). */
+		if (!(hdr & NTFS_SB_IS_COMPRESSED)) {
+			ntfs_log_debug("Found uncompressed sub-block.\n");
+			/* This sb is not compressed, just copy it into
+			 * destination. */
+			/* Advance source position to first data byte. */
+			cb += 2;
+			/* An uncompressed sb must be full size. */
+			if (cb_sb_end - cb != NTFS_SB_SIZE)
+				goto return_overflow;
+			/* Copy the block and advance the source position. */
+			memcpy(dest, cb, NTFS_SB_SIZE);
+			cb += NTFS_SB_SIZE;
+			/* Advance destination position to next sub-block. */
+			dest += NTFS_SB_SIZE;
+			goto do_next_sb;
+		}
+		ntfs_log_debug("Found compressed sub-block.\n");
+		/* This sb is compressed, decompress it into destination. */
+		/* Forward to the first tag in the sub-block. */
+		cb += 2;
 do_next_tag:
-	if (cb == cb_sb_end) {
-		/* Check if the decompressed sub-block was not full-length. */
-		if (dest < dest_sb_end) {
-			int nr_bytes = dest_sb_end - dest;
-
-			ntfs_log_debug("Filling incomplete sub-block with zeroes.\n");
-			/* Zero remainder and update destination position. */
-			memset(dest, 0, nr_bytes);
-			dest += nr_bytes;
-		}
-		/* We have finished the current sub-block. */
-		goto do_next_sb;
-	}
-	/* Check we are still in range. */
-	if (cb > cb_sb_end || dest > dest_sb_end)
-		goto return_overflow;
-	/* Get the next tag and advance to first token. */
-	tag = *cb++;
-	/* Parse the eight tokens described by the tag. */
-	for (token = 0; token < 8; token++, tag >>= 1) {
-		u16 lg, pt, length, max_non_overlap;
-		register u16 i;
-		u8 *dest_back_addr;
-
-		/* Check if we are done / still in range. */
-		if (cb >= cb_sb_end || dest > dest_sb_end)
-			break;
-		/* Determine token type and parse appropriately.*/
-		if ((tag & NTFS_TOKEN_MASK) == NTFS_SYMBOL_TOKEN) {
+		{
+			/* Check we are still in range. */
+			if (cb > cb_sb_end || dest > dest_sb_end)
+				goto return_overflow;
 			/*
-			 * We have a symbol token, copy the symbol across, and
-			 * advance the source and destination positions.
+			 * Finish this compressed sub-block when either its
+			 * compressed input is exhausted or its 4 KiB output
+			 * slot is full.  If output becomes full first, skip the
+			 * remaining compressed bytes in this sub-block instead
+			 * of interpreting them as more tags/tokens.
 			 */
-			*dest++ = *cb++;
-			/* Continue with the next token. */
-			continue;
+			if (cb == cb_sb_end || dest == dest_sb_end)
+				goto finish_compressed_sb;
+			/* Get the next tag and advance to first token. */
+			tag = *cb++;
+			/* Parse the eight tokens described by the tag. */
+			for (token = 0; token < 8; token++, tag >>= 1) {
+				u16 lg, pt, length, max_non_overlap;
+				register u16 i;
+				u8 *dest_back_addr;
+
+				/* Check if we are done / still in range. */
+				if (cb > cb_sb_end || dest > dest_sb_end)
+					goto return_overflow;
+				if (cb == cb_sb_end || dest == dest_sb_end)
+					goto finish_compressed_sb;
+				/* Determine token type and parse
+				 * appropriately. */
+				if ((tag & NTFS_TOKEN_MASK) ==
+						NTFS_SYMBOL_TOKEN)
+				{
+					/*
+					 * We have a symbol token, copy the
+					 * symbol across, and advance the source
+					 * and destination positions.
+					 */
+					*dest++ = *cb++;
+					/* Continue with the next token. */
+					continue;
+				}
+				/*
+				 * We have a phrase token. Make sure it is not
+				 * the first token in the sb as this is illegal
+				 * and would confuse the code below.
+				 */
+				if (dest == dest_sb_start)
+					goto return_overflow;
+				/*
+				 * A phrase token is a two-byte compressed word.
+				 * The generic token check above only proves
+				 * that at least one byte remains, which is
+				 * enough for a symbol token but not for a
+				 * phrase token.
+				 */
+				if ((size_t)(cb_sb_end - cb) < 2)
+					goto return_overflow;
+				/*
+				 * Determine the number of bytes to go back (p)
+				 * and the number of bytes to copy (l). We use
+				 * an optimized algorithm in which we first
+				 * calculate log2(current destination position
+				 * in sb), which allows determination of l and p
+				 * in O(1) rather than O(n). We just need an
+				 * arch-optimized log2() function now.
+				 */
+				lg = 0;
+				for (i = dest - dest_sb_start - 1; i >= 0x10;
+						i >>= 1)
+				{
+					lg++;
+				}
+				/* Get the phrase token into i. */
+				pt = le16_to_cpup((le16*)cb);
+				/*
+				 * Calculate starting position of the byte
+				 * sequence in the destination using the fact
+				 * that p = (pt >> (12 - lg)) + 1 and make sure
+				 * we don't go too far back.
+				 */
+				dest_back_addr = dest - (pt >> (12 - lg)) - 1;
+				if (dest_back_addr < dest_sb_start)
+					goto return_overflow;
+				/* Now calculate the length of the byte
+				 * sequence. */
+				length = (pt & (0xfff >> lg)) + 3;
+				/* Verify destination is in range. */
+				if (dest + length > dest_sb_end)
+					goto return_overflow;
+				/* The number of non-overlapping bytes. */
+				max_non_overlap = dest - dest_back_addr;
+				if (length <= max_non_overlap) {
+					/* The byte sequence doesn't overlap,
+					 * just copy it. */
+					memcpy(dest, dest_back_addr, length);
+					/* Advance destination pointer. */
+					dest += length;
+				} else {
+					/*
+					 * The byte sequence does overlap, copy
+					 * non-overlapping part and then do a
+					 * slow byte by byte copy for the
+					 * overlapping part. Also, advance the
+					 * destination pointer.
+					 */
+					memcpy(dest, dest_back_addr,
+						max_non_overlap);
+					dest += max_non_overlap;
+					dest_back_addr += max_non_overlap;
+					length -= max_non_overlap;
+					while (length--)
+						*dest++ = *dest_back_addr++;
+				}
+				/* Advance source position and continue with the
+				 * next token. */
+				cb += 2;
+			}
+			/* No tokens left in the current tag. Continue with the
+			 * next tag. */
+			goto do_next_tag;
 		}
-		/*
-		 * We have a phrase token. Make sure it is not the first tag in
-		 * the sb as this is illegal and would confuse the code below.
-		 */
-		if (dest == dest_sb_start)
-			goto return_overflow;
-		/*
-		 * Determine the number of bytes to go back (p) and the number
-		 * of bytes to copy (l). We use an optimized algorithm in which
-		 * we first calculate log2(current destination position in sb),
-		 * which allows determination of l and p in O(1) rather than
-		 * O(n). We just need an arch-optimized log2() function now.
-		 */
-		lg = 0;
-		for (i = dest - dest_sb_start - 1; i >= 0x10; i >>= 1)
-			lg++;
-		/* Get the phrase token into i. */
-		pt = le16_to_cpup((le16*)cb);
-		/*
-		 * Calculate starting position of the byte sequence in
-		 * the destination using the fact that p = (pt >> (12 - lg)) + 1
-		 * and make sure we don't go too far back.
-		 */
-		dest_back_addr = dest - (pt >> (12 - lg)) - 1;
-		if (dest_back_addr < dest_sb_start)
-			goto return_overflow;
-		/* Now calculate the length of the byte sequence. */
-		length = (pt & (0xfff >> lg)) + 3;
-		/* Verify destination is in range. */
-		if (dest + length > dest_sb_end)
-			goto return_overflow;
-		/* The number of non-overlapping bytes. */
-		max_non_overlap = dest - dest_back_addr;
-		if (length <= max_non_overlap) {
-			/* The byte sequence doesn't overlap, just copy it. */
-			memcpy(dest, dest_back_addr, length);
-			/* Advance destination pointer. */
-			dest += length;
-		} else {
-			/*
-			 * The byte sequence does overlap, copy non-overlapping
-			 * part and then do a slow byte by byte copy for the
-			 * overlapping part. Also, advance the destination
-			 * pointer.
-			 */
-			memcpy(dest, dest_back_addr, max_non_overlap);
-			dest += max_non_overlap;
-			dest_back_addr += max_non_overlap;
-			length -= max_non_overlap;
-			while (length--)
-				*dest++ = *dest_back_addr++;
-		}
-		/* Advance source position and continue with the next token. */
-		cb += 2;
 	}
-	/* No tokens left in the current tag. Continue with the next tag. */
-	goto do_next_tag;
+finish_compressed_sb:
+	/* Check if the decompressed sub-block was not full-length. */
+	if (dest < dest_sb_end) {
+		size_t nr_bytes = dest_sb_end - dest;
+
+		ntfs_log_debug("Filling incomplete sub-block with zeroes.\n");
+		/* Zero remainder and update destination position. */
+		memset(dest, 0, nr_bytes);
+		dest += nr_bytes;
+	}
+	/*
+	 * If the output sub-block filled before the compressed sub-block input
+	 * was exhausted, skip the remaining compressed bytes in this sub-block.
+	 */
+	cb = cb_sb_end;
+	goto do_next_sb;
+complete:
+	if (dest_end > dest)
+		memset(dest, 0, dest_end - dest);
+	ntfs_log_debug("Completed. Returning success (0).\n");
+	return 0;
 return_overflow:
 	errno = EOVERFLOW;
 	ntfs_log_perror("Failed to decompress file");
@@ -708,8 +768,12 @@ restart:
  */
 s64 ntfs_compressed_attr_pread(ntfs_attr *na, s64 pos, s64 count, void *b)
 {
-	s64 br, to_read, ofs, total, total2;
+	s64 total;
+	s64 total2;
+	s64 br;
 	u64 cb_size_mask;
+	u32 ofs;
+	u32 to_read;
 	VCN start_vcn, vcn, end_vcn;
 	ntfs_volume *vol;
 	runlist_element *rl;
@@ -718,20 +782,25 @@ s64 ntfs_compressed_attr_pread(ntfs_attr *na, s64 pos, s64 count, void *b)
 	int err;
 	ATTR_FLAGS data_flags;
 	FILE_ATTR_FLAGS compression;
-	unsigned int nr_cbs, cb_clusters;
+	unsigned int cb_clusters;
+	s64 nr_cbs;
 
-	ntfs_log_trace("Entering for inode 0x%llx, attr 0x%x, pos 0x%llx, count 0x%llx.\n",
-			(unsigned long long)na->ni->mft_no, le32_to_cpu(na->type),
-			(long long)pos, (long long)count);
-	data_flags = na->data_flags;
-	compression = na->ni->flags & FILE_ATTR_COMPRESSED;
+	ntfs_log_trace("Entering for inode 0x%llx, attr 0x%lx, pos 0x%llx, "
+		"count 0x%llx.\n",
+		(unsigned long long) ((na && na->ni) ? na->ni->mft_no : 0),
+		(unsigned long) (na ? le32_to_cpu(na->type) : 0),
+		(long long) pos,
+		(long long) count);
+
 	if (!na || !na->ni || !na->ni->vol || !b
-			|| ((data_flags & ATTR_COMPRESSION_MASK)
+			|| ((na->data_flags & ATTR_COMPRESSION_MASK)
 				!= ATTR_IS_COMPRESSED)
 			|| pos < 0 || count < 0) {
 		errno = EINVAL;
 		return -1;
 	}
+	data_flags = na->data_flags;
+	compression = na->ni->flags & FILE_ATTR_COMPRESSED;
 	/*
 	 * Encrypted attributes are not supported.  We return access denied,
 	 * which is what Windows NT4 does, too.
@@ -791,7 +860,7 @@ s64 ntfs_compressed_attr_pread(ntfs_attr *na, s64 pos, s64 count, void *b)
 	 */
 	start_vcn = (pos & ~cb_size_mask) >> vol->cluster_size_bits;
 	/* Offset in the uncompressed cb at which to start reading data. */
-	ofs = pos & cb_size_mask;
+	ofs = (u32)(pos & cb_size_mask);
 	/*
 	 * The first vcn in the cb after the last cb which we need to
 	 * decompress.
@@ -822,7 +891,7 @@ do_next_cb:
 	if (rl->lcn == LCN_HOLE) {
 		/* Sparse cb, zero out destination range overlapping the cb. */
 		ntfs_log_debug("Found sparse compression block.\n");
-		to_read = min(count, cb_size - ofs);
+		to_read = (u32)min(count, cb_size - ofs);
 		memset(b, 0, to_read);
 		ofs = 0;
 		total += to_read;
@@ -843,7 +912,7 @@ do_next_cb:
 		 * NOTE: we have to modify data_size and initialized_size
 		 * temporarily as well...
 		 */
-		to_read = min(count, cb_size - ofs);
+		to_read = (u32)min(count, cb_size - ofs);
 		ofs += vcn << vol->cluster_size_bits;
 		NAttrClearCompressed(na);
 		na->data_flags &= ~ATTR_COMPRESSION_MASK;
@@ -945,7 +1014,7 @@ do_next_cb:
 			*(u16*)cb_pos = 0;
 		ntfs_log_debug("Successfully read the compression block.\n");
 		/* Do not decompress beyond the requested block */
-		to_read = min(count, cb_size - ofs);
+		to_read = (u32)min(count, cb_size - ofs);
 		decompsz = ((ofs + to_read - 1) | (NTFS_SB_SIZE - 1)) + 1;
 		if (ntfs_decompress(dest, decompsz, cb, cb_size) < 0) {
 			err = errno;
@@ -981,8 +1050,8 @@ do_next_cb:
 static u32 read_clusters(ntfs_volume *vol, const runlist_element *rl,
 			s64 offs, u32 to_read, char *inbuf)
 {
-	u32 count;
-	int xgot;
+	s64 count;
+	s64 xgot;
 	u32 got;
 	s64 xpos;
 	BOOL first;
@@ -992,7 +1061,7 @@ static u32 read_clusters(ntfs_volume *vol, const runlist_element *rl,
 	got = 0;
 	xrl = rl;
 	xinbuf = inbuf;
-	first = TRUE;
+	first = FALSE;
 	do {
 		count = xrl->length << vol->cluster_size_bits;
 		xpos = xrl->lcn << vol->cluster_size_bits;
@@ -1003,7 +1072,7 @@ static u32 read_clusters(ntfs_volume *vol, const runlist_element *rl,
 		if ((to_read - got) < count)
 			count = to_read - got;
 		xgot = ntfs_pread(vol->dev, xpos, count, xinbuf);
-		if (xgot == (int)count) {
+		if (xgot == count) {
 			got += count;
 			xpos += count;
 			xinbuf += count;
@@ -1023,9 +1092,10 @@ static u32 read_clusters(ntfs_volume *vol, const runlist_element *rl,
 static s32 write_clusters(ntfs_volume *vol, const runlist_element *rl,
 			s64 offs, s32 to_write, const char *outbuf)
 {
-	s32 count;
-	s32 put, xput;
+	s64 count;
 	s64 xpos;
+	s64 xput;
+	s32 put;
 	BOOL first;
 	const char *xoutbuf;
 	const runlist_element *xrl;
@@ -1230,17 +1300,17 @@ static BOOL valid_compressed_run(ntfs_attr *na, runlist_element *rl,
  */
 
 static int ntfs_compress_overwr_free(ntfs_attr *na, runlist_element *rl,
-			s32 usedcnt, s32 freecnt, VCN *update_from)
+			s64 usedcnt, s64 freecnt, VCN *update_from)
 {
 	BOOL beginhole;
 	BOOL mergeholes;
-	s32 oldlength;
-	s32 freelength;
+	s64 oldlength;
+	s64 freelength;
 	s64 freelcn;
 	s64 freevcn;
 	runlist_element *freerl;
 	ntfs_volume *vol;
-	s32 carry;
+	s64 carry;
 	int res;
 
 	vol = na->ni->vol;
@@ -1264,7 +1334,7 @@ static int ntfs_compress_overwr_free(ntfs_attr *na, runlist_element *rl,
 		freerl = ++rl;
 	}
 	if (!mergeholes && (usedcnt || beginhole)) {
-		s32 freed;
+		s64 freed;
 		runlist_element *frl;
 		runlist_element *erl;
 		int holes = 0;
@@ -1347,7 +1417,8 @@ static int ntfs_compress_overwr_free(ntfs_attr *na, runlist_element *rl,
 					} while (erl-- != freerl);
 					freerl[1].lcn = freelcn + freecnt;
 					freerl[1].vcn = freevcn + freecnt;
-					freerl[1].length = oldlength - usedcnt - freecnt;
+					freerl[1].length =
+						oldlength - usedcnt - freecnt;
 				} else {
 					do {
 						erl[1] = *erl;
@@ -1388,7 +1459,7 @@ static int ntfs_compress_overwr_free(ntfs_attr *na, runlist_element *rl,
 			break;
 		}
 	} else {
-		s32 freed;
+		s64 freed;
 		runlist_element *frl;
 		runlist_element *xrl;
 
@@ -1424,7 +1495,7 @@ static int ntfs_compress_overwr_free(ntfs_attr *na, runlist_element *rl,
 			*++xrl = *frl++;
 		}
 		*++xrl = *frl; /* terminator */
-	na->compressed_size -= freed << vol->cluster_size_bits;
+		na->compressed_size -= freed << vol->cluster_size_bits;
 	}
 	return (res);
 }
@@ -1445,12 +1516,12 @@ static int ntfs_compress_free(ntfs_attr *na, runlist_element *rl,
 				s64 used, s64 reserved, BOOL appending,
 				VCN *update_from)
 {
-	s32 freecnt;
-	s32 usedcnt;
+	s64 freecnt;
+	s64 usedcnt;
 	int res;
 	s64 freelcn;
 	s64 freevcn;
-	s32 freelength;
+	s64 freelength;
 	BOOL mergeholes;
 	BOOL beginhole;
 	ntfs_volume *vol;
@@ -1490,7 +1561,7 @@ static int ntfs_compress_free(ntfs_attr *na, runlist_element *rl,
 						&& rl[0].vcn
 						&& (rl[-1].lcn == LCN_HOLE);
 				if (mergeholes) {
-					s32 carry;
+					s64 carry;
 
 				/* shorten the runs which have free space */
 					carry = freecnt;
@@ -1502,7 +1573,7 @@ static int ntfs_compress_free(ntfs_attr *na, runlist_element *rl,
 					freerl->length = carry;
 					freerl = rl;
 				} else {
-					rl->length = usedcnt; /* can be zero ? */
+					rl->length = usedcnt;/* can be zero ? */
 					freerl = ++rl;
 				}
 				if ((freelength > 0)
@@ -1697,7 +1768,8 @@ s64 ntfs_compressed_pwrite(ntfs_attr *na, runlist_element *wrl, s64 wpos,
 	if ((*update_from < 0)
 	    || (compressed_part < 0)
 	    || (compressed_part > (int)na->compression_block_clusters)) {
-		ntfs_log_error("Bad update vcn or compressed_part %d for compressed write\n",
+		ntfs_log_error("Bad update vcn or compressed_part %d for "
+			"compressed write\n",
 			compressed_part);
 		errno = EIO;
 		return (-1);
@@ -1759,7 +1831,8 @@ s64 ntfs_compressed_pwrite(ntfs_attr *na, runlist_element *wrl, s64 wpos,
 		while (brl->vcn && (brl->vcn > start_vcn)) {
 			/* jumping back a hole means big trouble */
 			if (brl->lcn == (LCN)LCN_HOLE) {
-				ntfs_log_error("jump back over a hole when appending\n");
+				ntfs_log_error("jump back over a hole when "
+						"appending\n");
 				fail = TRUE;
 				errno = EIO;
 			}
@@ -1790,15 +1863,15 @@ s64 ntfs_compressed_pwrite(ntfs_attr *na, runlist_element *wrl, s64 wpos,
 			if (!ntfs_read_append(na, brl, roffs, compsz,
 					(s32)(offs - roffs), appending,
 					outbuf, to_write, b)) {
-				written = ntfs_flush(na, brl, roffs,
-					outbuf, to_flush, compress, appending,
+				written = ntfs_flush(na, brl, roffs, outbuf,
+					(s32)to_flush, compress, appending,
 					update_from);
 				if (written >= 0) {
 					written = to_write;
 					done = TRUE;
 				}
 			}
-		free(outbuf);
+			free(outbuf);
 		}
 	} else {
 		if (compress && !fail) {
@@ -1811,13 +1884,14 @@ s64 ntfs_compressed_pwrite(ntfs_attr *na, runlist_element *wrl, s64 wpos,
 				to_read = offs - roffs;
 				if (to_read)
 					got = read_clusters(vol, brl, roffs,
-							to_read, inbuf);
+							(u32)to_read, inbuf);
 				else
 					got = 0;
 				if (got == to_read) {
 					memcpy(&inbuf[to_read],b,to_write);
 					written = ntfs_comp_set(na, brl, roffs,
-						to_read + to_write, inbuf);
+						(u32)(to_read + to_write),
+						inbuf);
 				/*
 				 * if compression was not successful,
 				 * only write the part which was requested
@@ -1846,7 +1920,8 @@ s64 ntfs_compressed_pwrite(ntfs_attr *na, runlist_element *wrl, s64 wpos,
 			if ((wpos + rounded)
 			    > ((wrl->lcn + wrl->length)
 				 << vol->cluster_size_bits)) {
-				ntfs_log_error("writing on unallocated clusters\n");
+				ntfs_log_error("writing on unallocated "
+						"clusters\n");
 				errno = EIO;
 			} else {
 				written = ntfs_pwrite(vol->dev, wpos,
@@ -1922,7 +1997,8 @@ int ntfs_compressed_close(ntfs_attr *na, runlist_element *wrl, s64 offs,
 		fail = FALSE;
 		while (brl->vcn && (brl->vcn > start_vcn)) {
 			if (brl->lcn == (LCN)LCN_HOLE) {
-				ntfs_log_error("jump back over a hole when closing\n");
+				ntfs_log_error("jump back over a hole when "
+						"closing\n");
 				fail = TRUE;
 				errno = EIO;
 			}
@@ -1933,16 +2009,17 @@ int ntfs_compressed_close(ntfs_attr *na, runlist_element *wrl, s64 offs,
 			roffs = (start_vcn - brl->vcn)
 						<< vol->cluster_size_bits;
 			if (to_read) {
-				got = read_clusters(vol, brl, roffs, to_read,
-						 inbuf);
+				got = read_clusters(vol, brl, roffs,
+						(u32)to_read, inbuf);
 				if (got == to_read) {
 					written = ntfs_comp_set(na, brl, roffs,
-							to_read, inbuf);
+							(u32)to_read, inbuf);
 					if ((written >= 0)
 					/* free the unused clusters */
 					    && !ntfs_compress_free(na,brl,
-							written + roffs,
-							na->compression_block_size + roffs,
+							written + roffs, na->
+							compression_block_size +
+							roffs,
 							TRUE, update_from)) {
 						done = TRUE;
 					} else

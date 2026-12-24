@@ -1,6 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel drivers audio sb16 ;
 
 UsePrivateHeaders audio ;
+UsePrivateKernelHeaders ;
 
 KernelAddon sb16 :
 	driver.c

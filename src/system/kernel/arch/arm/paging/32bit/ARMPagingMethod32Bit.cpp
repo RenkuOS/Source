@@ -184,6 +184,7 @@ ARMPagingMethod32Bit::PhysicalPageSlotPool::Map(phys_addr_t physicalAddress,
 		| ARM_MMU_L2_TYPE_SMALLNEW
 		| ARM_MMU_L2_FLAG_B | ARM_MMU_L2_FLAG_C
 		| ARM_MMU_L2_FLAG_HAIKU_KERNEL_RW | ARM_MMU_L2_FLAG_XN;
+	arm_clean_dcache_range(&pte, sizeof(pte));
 
 	arch_cpu_invalidate_TLB_page(virtualAddress);
 }
@@ -226,6 +227,7 @@ ARMPagingMethod32Bit::PhysicalPageSlotPool::AllocatePool(
 
 	// prepare the page table
 	memset(data, 0, B_PAGE_SIZE);
+	arm_clean_dcache_range(data, B_PAGE_SIZE);
 
 	// get the page table's physical address
 	phys_addr_t physicalTable;
@@ -387,6 +389,7 @@ ARMPagingMethod32Bit::MapEarly(kernel_args* args, addr_t virtualAddress,
 
 		// zero it out in it's new mapping
 		memset((void*)pgtable_virt, 0, B_PAGE_SIZE);
+		arm_clean_dcache_range((void*)pgtable_virt, B_PAGE_SIZE);
 
 		// put it in the pgdir
 		e = &fKernelVirtualPageDirectory[index];
@@ -487,8 +490,8 @@ ARMPagingMethod32Bit::PutPageTableInPageDir(page_directory_entry* entry,
 	dsb();
 
 	*entry = (pgtablePhysical & ARM_PDE_ADDRESS_MASK) | ARM_MMU_L1_TYPE_COARSE | attributes;
+	arm_clean_dcache_range(entry, sizeof(*entry));
 
-	dsb();
 	isb();
 }
 
@@ -506,8 +509,8 @@ ARMPagingMethod32Bit::PutPageTableEntryInTable(page_table_entry* entry,
 
 	// put it in the page table
 	*(volatile page_table_entry*)entry = page;
+	arm_clean_dcache_range(entry, sizeof(*entry));
 
-	dsb();
 	isb();
 }
 
@@ -526,7 +529,10 @@ ARMPagingMethod32Bit::_EarlyPreparePageTables(page_table_entry* pageTables,
 	addr_t address, size_t size)
 {
 	ARMPagingMethod32Bit* method = ARMPagingMethod32Bit::Method();
-	memset(pageTables, 0, 256 * (size / (B_PAGE_SIZE * 256)));
+	size_t tablesSize = 256 * sizeof(page_table_entry)
+		* (size / (B_PAGE_SIZE * 256));
+	memset(pageTables, 0, tablesSize);
+	arm_clean_dcache_range(pageTables, tablesSize);
 
 	// put the array of pgtables directly into the kernel pagedir
 	// these will be wired and kept mapped into virtual space to be easy to get

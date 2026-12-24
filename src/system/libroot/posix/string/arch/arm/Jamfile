@@ -13,8 +13,8 @@ for architectureObject in [ MultiArchSubDirSetup arm ] {
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) generic ] ;
 
 		MergeObject <$(architecture)>posix_string_arch_$(TARGET_ARCH).o :
-			memcpy.S
-			generic_memset.c
+			arch_memcpy.S
+			arch_aeabi_memcpy.c
 			;
 	}
 }

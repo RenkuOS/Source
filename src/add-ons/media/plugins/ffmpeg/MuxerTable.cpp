@@ -160,7 +160,7 @@ const media_file_format gMuxerTable[] = {
 		{ 0 }
 	},
 	{
-		media_file_format::B_READABLE
+		media_file_format::B_WRITABLE | media_file_format::B_READABLE
 			| media_file_format::B_KNOWS_RAW_AUDIO
 			| media_file_format::B_KNOWS_ENCODED_AUDIO,
 		{ 0 },
@@ -262,7 +262,6 @@ const media_file_format gMuxerTable[] = {
 // for it specifically.
 	{
 		media_file_format::B_WRITABLE | media_file_format::B_READABLE
-			| media_file_format::B_KNOWS_ENCODED_VIDEO
 			| media_file_format::B_KNOWS_ENCODED_AUDIO,
 		{ 0 },
 		B_MISC_FORMAT_FAMILY,

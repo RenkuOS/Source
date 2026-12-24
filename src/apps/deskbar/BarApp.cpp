@@ -154,6 +154,11 @@ TBarApp::TBarApp()
 
 TBarApp::~TBarApp()
 {
+	// Its thread would otherwise still be preloading icons, through
+	// libbe's MIME database, while exit() destroys that database's static
+	// objects: a double free in Deskbar as the system shuts down.
+	StopIconPreloader();
+
 	be_roster->StopWatching(this);
 
 	int32 teamCount = sBarTeamInfoList.CountItems();

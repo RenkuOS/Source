@@ -40,6 +40,8 @@
 #include <String.h>
 #include <TypeConstants.h>
 #include <View.h>
+#include <usb/USB_hid.h>
+#include <usb/USB_hid_page_consumer.h>
 
 #include "AudioProducer.h"
 #include "ControllerObserver.h"
@@ -411,6 +413,10 @@ MainWin::~MainWin()
 	fController->PostMessage(B_QUIT_REQUESTED);
 	status_t exitValue;
 	wait_for_thread(controllerThread, &exitValue);
+
+	// Nothing can notify the observers anymore
+	delete fControllerObserver;
+	delete fPlaylistObserver;
 }
 
 
@@ -521,6 +527,9 @@ MainWin::DispatchMessage(BMessage* msg, BHandler* handler)
 			return;
 		}
 	}
+
+	if (msg->what == B_UNMAPPED_KEY_DOWN && _MediaKeyDown(msg))
+		return;
 
 	BWindow::DispatchMessage(msg, handler);
 }
@@ -2354,6 +2363,42 @@ MainWin::_ShowContextMenu(const BPoint& screenPoint)
 	BRect rect(screenPoint.x - 5, screenPoint.y - 5, screenPoint.x + 5,
 		screenPoint.y + 5);
 	menu->Go(screenPoint, true, true, rect, true);
+}
+
+
+/*!	Handles the play/pause, stop and track keys of multimedia keyboards,
+	which come as unmapped keys with their HID consumer usage.
+	Returns true if \a msg was one of them.
+*/
+bool
+MainWin::_MediaKeyDown(BMessage* msg)
+{
+	uint32 key = msg->FindInt32("key");
+	if ((key >> 16) != B_HID_USAGE_PAGE_CONSUMER)
+		return false;
+
+	switch (key & 0xffff) {
+		case B_HID_UID_CON_PLAY_PAUSE:
+			fController->TogglePlaying();
+			return true;
+		case B_HID_UID_CON_PLAY:
+			fController->Play();
+			return true;
+		case B_HID_UID_CON_PAUSE:
+			fController->Pause();
+			return true;
+		case B_HID_UID_CON_STOP:
+			fController->Stop();
+			return true;
+		case B_HID_UID_CON_SCAN_NEXT_TRACK:
+			fControls->SkipForward();
+			return true;
+		case B_HID_UID_CON_SCAN_PREVIOUS_TRACK:
+			fControls->SkipBackward();
+			return true;
+	}
+
+	return false;
 }
 
 

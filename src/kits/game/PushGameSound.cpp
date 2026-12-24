@@ -51,6 +51,11 @@ BPushGameSound::BPushGameSound(BGameSoundDevice * device)
 
 BPushGameSound::~BPushGameSound()
 {
+	// Stop playback before destroying fBuffer and fPageLocked so any
+	// in-flight GameProducer FillBuffer() call finishes first.
+	if (InitCheck() == B_OK)
+		BStreamingGameSound::StopPlaying();
+
 	delete [] fBuffer;
 	delete fPageLocked;
 }

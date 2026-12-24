@@ -122,13 +122,21 @@ parse_fields(BPositionIO& input, size_t maxSize)
 			while (isspace(buffer[end]) && fieldStart < end - 1)
 				end--;
 
-			char* start = &buffer[fieldStart];
+			// rfc2047_to_utf8() may replace the buffer, so pass it a copy
+			// allocated with malloc()
 			size_t sourceLength = end + 1 - fieldStart;
+			char* start = (char*)malloc(sourceLength + 1);
+			if (start == NULL)
+				break;
+			memcpy(start, &buffer[fieldStart], sourceLength);
+			start[sourceLength] = '\0';
+
 			size_t length = rfc2047_to_utf8(&start, &sourceLength,
 				sourceLength);
 			start[length] = '\0';
 
 			header.AddString(gDefaultFields[fieldIndex].rfc_name, start);
+			free(start);
 			target = NULL;
 		}
 	}

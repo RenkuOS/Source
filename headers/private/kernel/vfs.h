@@ -53,6 +53,8 @@ typedef struct io_context {
 	int32		ref_count;
 	uint32		table_size;
 	uint32		num_used_fds;
+	uint32		first_free_fd;
+		// all slots below it are in use; may be lower than the first free one
 	struct file_descriptor **fds;
 	struct select_info **select_infos;
 	uint8		*fds_close_on_exec;
@@ -122,6 +124,7 @@ status_t	vfs_stat_vnode(struct vnode *vnode, struct stat *stat);
 status_t	vfs_stat_node_ref(dev_t device, ino_t inode, struct stat *stat);
 status_t	vfs_get_vnode_name(struct vnode *vnode, char *name,
 				size_t nameSize);
+status_t	vfs_check_watch_visible(dev_t device, ino_t node, bool kernel);
 status_t	vfs_entry_ref_to_path(dev_t device, ino_t inode, const char *leaf,
 				bool kernel, char *path, size_t pathLength);
 status_t	vfs_get_cwd(dev_t *_mountID, ino_t *_vnodeID);

@@ -161,7 +161,8 @@
 SYMBOL(isr_array):
 	// Exceptions (0-19) and reserved interrupts (20-31).
 	DEFINE_ISR(0)
-	DEFINE_ISR(1)
+	.align 16
+	jmp		debug_exception_entry
 	DEFINE_ISR(2)
 	DEFINE_ISR(3)
 	DEFINE_ISR(4)
@@ -199,6 +200,92 @@ SYMBOL(isr_array):
 		DEFINE_ISR(.Lintr)
 		.Lintr = .Lintr+1
 	.endr
+
+
+// The debug exception (1) starts on a stack of its own (IST 2), because it can
+// arrive before the stack pointer is a kernel stack. Loading SS (mov or pop)
+// holds a debug exception, such as a data watchpoint hit, until after the next
+// instruction. When that instruction enters the kernel (syscall, sysenter, an
+// "int n", or one that faults), the exception is delivered at the first
+// instruction of that entry: in kernel mode, but before the entry could
+// swapgs, and for syscall still on the user's stack. Without a stack of its
+// own the CPU would push the frame on the user's stack, and in any case the
+// handler would run with the user's GS.
+//
+// That stack is per CPU, and the handler can block, so leave it at once:
+//  - From userland, continue on the thread's kernel stack, where the frame
+//    would have gone without an IST stack.
+//  - In kernel mode with the user's GS base, nothing can be handled yet: the
+//    exception belongs to the instruction before the entry. Drop it and
+//    return there. The GS base tells this apart from any kernel code: the
+//    kernel's is a kernel address (bit 63 set), and userland cannot set one
+//    (THREAD_SET_GS_BASE refuses it, and FSGSBASE is not enabled).
+//  - In any other kernel code, continue on the interrupted stack.
+STATIC_FUNCTION(debug_exception_entry):
+	ASM_CLAC
+	push	%rax
+	push	%rcx
+	// The hardware frame is at 16(%rsp): RIP, CS, RFLAGS, RSP, SS.
+
+	testl	$3, 24(%rsp)
+	jnz		.Ldebug_from_user
+
+	// rdmsr returns the high half in %edx: bit 63 is its sign bit. pop
+	// leaves the flags alone.
+	push	%rdx
+	movl	$IA32_MSR_GS_BASE, %ecx
+	rdmsr
+	testl	%edx, %edx
+	pop		%rdx
+	jns		.Ldebug_with_user_gs
+
+	// Kernel code: continue on the interrupted stack.
+	movq	40(%rsp), %rax
+	jmp		.Ldebug_switch_stack
+
+.Ldebug_from_user:
+	swapgs
+	lfence
+	movq	%gs:ARCH_THREAD_syscall_rsp, %rax
+	swapgs
+
+.Ldebug_switch_stack:
+	// Copy the hardware frame to the new stack, 16-byte aligned as the CPU
+	// does, restore RAX and RCX, and go on like any other interrupt.
+	andq	$~15, %rax
+	subq	$40, %rax
+	movq	16(%rsp), %rcx
+	movq	%rcx, 0(%rax)
+	movq	24(%rsp), %rcx
+	movq	%rcx, 8(%rax)
+	movq	32(%rsp), %rcx
+	movq	%rcx, 16(%rax)
+	movq	40(%rsp), %rcx
+	movq	%rcx, 24(%rax)
+	movq	48(%rsp), %rcx
+	movq	%rcx, 32(%rax)
+	movq	8(%rsp), %rcx
+	movq	%rcx, -8(%rax)
+	movq	(%rsp), %rcx
+	leaq	-8(%rax), %rsp
+	pop		%rax
+	push	$0
+	push	$1
+	jmp		intr_bottom
+
+.Ldebug_with_user_gs:
+	// SYSENTER keeps TF, so a single step would trap again at the next
+	// instruction (SYSCALL clears it through IA32_MSR_FMASK). RF keeps an
+	// instruction breakpoint on the entry from raising the exception again.
+	andq	$~X86_EFLAGS_TRAP, 32(%rsp)
+	orq		$X86_EFLAGS_RESUME, 32(%rsp)
+	// Clear the status of the exception we drop.
+	movq	$0xffff0ff0, %rax
+	movq	%rax, %dr6
+	pop		%rcx
+	pop		%rax
+	iretq
+FUNCTION_END(debug_exception_entry)
 
 
 // Common interrupt handling code.
@@ -279,10 +366,21 @@ STATIC_FUNCTION(intr_bottom_user):
 	CODEPATCH_END(ALTCODEPATCH_TAG_XSAVE)
 	movq	%rdi, IFRAME_fpu(%rbp)
 
-	// Set the RF (resume flag) in RFLAGS. This prevents an instruction
-	// breakpoint on the instruction we're returning to to trigger a debug
-	// exception.
+	// Set the RF (resume flag) in RFLAGS for a fault. This prevents an
+	// instruction breakpoint on the instruction we're returning to to trigger
+	// a debug exception. Not where the thread returns to the next instruction,
+	// which RF would make skip a breakpoint: after a hardware interrupt
+	// (vectors 32 and up) or an NMI (2), which come between two instructions,
+	// and after the traps #BP (3, int3) and #OF (4, into). A debug exception
+	// (1) sets RF itself, if an instruction breakpoint raised it.
+	movq	IFRAME_vector(%rbp), %rax
+	cmpq	$32, %rax
+	jae		2f
+	subq	$1, %rax
+	cmpq	$3, %rax
+	jbe		2f
 	orq		$X86_EFLAGS_RESUME, IFRAME_flags(%rbp)
+2:
 
 	STOP_USER_DEBUGGING()
 	UPDATE_THREAD_USER_TIME()
@@ -357,6 +455,14 @@ STATIC_FUNCTION(intr_bottom_user):
 	// them after.
 	sti
 	call	thread_at_kernel_exit
+	// The thread was interrupted in userland, not in a syscall: there is
+	// nothing to restart. handle_signals() still asks for it when it takes
+	// the thread for one in sigsuspend() (it may be just before restarting
+	// it), and a flag left behind rewinds whatever comes next, the next
+	// syscall (run twice) or a signal frame's instruction pointer (two bytes
+	// into the instruction before it).
+	lock
+	andl	$~THREAD_FLAGS_RESTART_SYSCALL, THREAD_flags(%r12)
 	jmp		.Lkernel_exit_work_done
 FUNCTION_END(intr_bottom_user)
 
@@ -417,6 +523,10 @@ FUNCTION(x86_64_syscall_entry):
 	ja		.Lsyscall_stack_args
 
 .Lperform_syscall:
+	testl	$THREAD_FLAGS_SYSCALL_FILTERED, THREAD_flags(%r12)
+	jnz		.Lsyscall_filter
+
+.Lsyscall_filter_done:
 	testl	$THREAD_FLAGS_DEBUGGER_INSTALLED, THREAD_flags(%r12)
 	jnz		.Lpre_syscall_debug
 
@@ -482,6 +592,31 @@ FUNCTION(x86_64_syscall_entry):
 	swapgs
 	sysretq
 
+.Lsyscall_filter:
+	// The team has restricted its syscalls (restrict_syscalls()).
+	// syscall_filter_check() takes a block of arguments, like
+	// user_debug_pre_syscall below, and returns B_OK or the error to return
+	// instead of making the call.
+	push	IFRAME_r9(%rbp)
+	push	IFRAME_r8(%rbp)
+	push	IFRAME_r10(%rbp)
+	push	IFRAME_dx(%rbp)
+	push	IFRAME_si(%rbp)
+	push	IFRAME_di(%rbp)
+	movq	%r14, %rdi				// syscall number
+	movq	%rsp, %rsi
+	push	%rax					// syscall table entry
+	subq	$8, %rsp
+	call	syscall_filter_check
+	addq	$8, %rsp
+	movslq	%eax, %rdx
+	pop		%rax
+	addq	$48, %rsp
+	testq	%rdx, %rdx
+	jz		.Lsyscall_filter_done
+	movq	%rdx, IFRAME_ax(%rbp)
+	jmp		.Lsyscall_return
+
 .Lpre_syscall_debug:
 	// user_debug_pre_syscall expects a pointer to a block of arguments, need
 	// to push the register arguments onto the stack.
@@ -541,6 +676,12 @@ FUNCTION(x86_64_syscall_entry):
 	// On this return path it is possible that the frame has been modified,
 	// for example to execute a signal handler. In this case it is safer to
 	// return via IRET.
+	// Back from a signal handler, the interrupted code gets the FPU state
+	// arch_restore_signal_frame() restored, as on the fast path, also when
+	// there was more to do on the way out: cleared registers would be lost
+	// ones when the signal had interrupted it rather than a syscall.
+	cmpq	$SYSCALL_RESTORE_SIGNAL_FRAME, %r14
+	je		.Lrestore_fpu
 	CLEAR_FPU_STATE()
 	jmp .Liret
 
@@ -602,6 +743,18 @@ FUNCTION(x86_64_syscall_entry):
 	movq	%rbp, %rsp
 	jmp		.Lsyscall_return
 FUNCTION_END(x86_64_syscall_entry)
+
+
+/*!	SYSCALL from 32-bit code in a kernel without ia32 support (CSTAR, see
+	init_syscall_registers()). The CPU enters it in kernel mode, but still on
+	the user stack and with the user GS base, so it must use neither. It
+	returns to the caller at once with SYSRET in 32-bit operand size, which
+	takes the return EIP from ECX and RFLAGS from R11, where SYSCALL put them.
+	Interrupts are masked on entry (IA32_MSR_FMASK).
+*/
+FUNCTION(x86_64_syscall32_unsupported):
+	sysretl
+FUNCTION_END(x86_64_syscall32_unsupported)
 
 
 /*!	\fn void x86_return_to_userland(iframe* frame)

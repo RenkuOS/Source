@@ -34,6 +34,7 @@ class MediaWindow;
 
 const uint32 ML_RESTART_MEDIA_SERVER = 'resr';
 const uint32 ML_DEFAULT_CHANNEL_CHANGED = 'chch';
+const uint32 ML_UPDATE_DEFAULTS = 'updf';
 
 
 class NodeMenuItem : public BMenuItem
@@ -78,6 +79,7 @@ public:
 			void				AddInputNodes(NodeList& nodes);
 			void				AddOutputNodes(NodeList& nodes);
 
+	// Show info as the default; they do not change the server's default.
 	virtual	void				SetDefaultInput(const dormant_node_info* info);
 	virtual	void				SetDefaultOutput(const dormant_node_info* info);
 
@@ -92,10 +94,20 @@ protected:
 
 			BButton*			MakeRestartButton();
 
+	// Make info the server's default, when the user chose it in the menu.
+	virtual	status_t			_ChangeDefaultInput(
+									const dormant_node_info* info);
+	virtual	status_t			_ChangeDefaultOutput(
+									const dormant_node_info* info);
+
+			status_t			_GetNode(const dormant_node_info* info,
+									media_node* node);
 			void				_EmptyMenu(BMenu* menu);
 			MediaWindow*		_MediaWindow() const;
 
 private:
+			void				_ChangeFailed(const dormant_node_info* info,
+									status_t status);
 			void				_PopulateMenu(BMenu* menu, NodeList& nodes,
 									const BMessage& message);
 			NodeMenuItem*		_FindNodeItem(BMenu* menu,
@@ -120,10 +132,19 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	void				AttachedToWindow();
 
+protected:
+	virtual	status_t			_ChangeDefaultInput(
+									const dormant_node_info* info);
+	virtual	status_t			_ChangeDefaultOutput(
+									const dormant_node_info* info);
+
 private:
 			BMenuField*			_MakeChannelMenu();
 			BCheckBox*			_MakeVolumeCheckBox();
+			BCheckBox*			_MakeSingleChannelsCheckBox();
+			BMenuField*			_MakeMonoMenu();
 			void				_FillChannelMenu(const dormant_node_info* info);
+			void				_UpdateMonoMenu();
 
 			void				_ShowDeskbarVolumeControl();
 			void				_HideDeskbarVolumeControl();
@@ -132,6 +153,14 @@ private:
 
 			BMenu*				fChannelMenu;
 			BCheckBox* 			fVolumeCheckBox;
+
+			// One-channel outputs are listed when this is on,
+			// and the mixer's mono output setting is shown with them.
+			BCheckBox*			fSingleChannelsCheckBox;
+			BMenu*				fMonoMenu;
+			BMenuField*			fMonoMenuField;
+			dormant_node_info	fChannelNodeInfo;
+			bool				fHasChannelNode;
 };
 
 
@@ -142,6 +171,12 @@ public:
 
 	virtual	void				SetDefaultInput(const dormant_node_info* info);
 	virtual	void				SetDefaultOutput(const dormant_node_info* info);
+
+protected:
+	virtual	status_t			_ChangeDefaultInput(
+									const dormant_node_info* info);
+	virtual	status_t			_ChangeDefaultOutput(
+									const dormant_node_info* info);
 };
 
 #endif

@@ -9,6 +9,7 @@
 
 #include <Bitmap.h>
 #include <BufferConsumer.h>
+#include <DataIO.h>
 #include <MediaEventLooper.h>
 #include <MediaNode.h>
 #include <TimedEventQueue.h>
@@ -23,17 +24,25 @@ typedef struct {
 	uint32		imageFormat;
 	int32		translator;
 	int32		uploadClient;
+	int32		photoWidth;
+		// the width pictures are scaled down to, or 0
 	bool		passiveFtp;
 	char		fileNameText[64];
 	char		serverText[64];
 	char		loginText[64];
 	char		passwordText[64];
 	char		directoryText[64];
+		// on the server
+	char		localDirectoryText[B_PATH_NAME_LENGTH];
+		// where the pictures are kept
 } ftp_msg_info;
 
 #define FTP_INFO 0x60000001
+	// capture a picture with the next frame, besides the timed ones
+#define CAPTURE_NOW 0x60000002
 
 class BStringView;
+class WebStreamServer;
 
 
 
@@ -43,6 +52,8 @@ public:
 									BStringView* statusLine, BMediaAddOn *addon,
 									const uint32 internalId);
 								~VideoConsumer();
+
+			void				SetStreamServer(WebStreamServer* server);
 
 /*	BMediaNode */
 public:
@@ -115,12 +126,16 @@ public:
 	static 	status_t 			FtpRun(void* data);
 
 			void 				FtpThread();
+	static	status_t			_StreamRun(void* data);
+			void				_EncodeStreamFrame();
+			void				_WaitForStreamFrame();
 
 			void 				UpdateFtpStatus(const char* status);
 
-			status_t 			LocalSave(char* filename, BBitmap* bitmap);
+			status_t 			LocalSave(const char* filename, BBitmap* bitmap);
 
-			status_t 			FtpSave(char* filename);
+			status_t 			FtpSave(const char* localPath,
+									const char* remoteName);
 
 private:
 			BStringView*		fStatusLine;
@@ -142,19 +157,31 @@ private:
 			BBuffer*			fBufferMap[3];
 
 			BBitmap*			fFtpBitmap;
+
+			WebStreamServer*	fStreamServer;
+			BBitmap*			fStreamBitmap;
+			BBitmap*			fStreamScaled;
+			BMallocIO			fStreamOutput;
+			thread_id			fStreamThread;
+			volatile bool		fStreamEncoding;
+			bigtime_t			fLastStreamFrame;
 			volatile bool		fTimeToFtp;
+			volatile bool		fCaptureRequested;
+			bool				fCaptureIsManual;
 			volatile bool		fFtpComplete;
 
 			bigtime_t			fRate;
 			uint32				fImageFormat;
 			int32				fTranslator;
 			int32				fUploadClient;
+			int32				fPhotoWidth;
 			bool				fPassiveFtp;
 			char				fFileNameText[64];
 			char				fServerText[64];
 			char				fLoginText[64];
 			char				fPasswordText[64];
 			char				fDirectoryText[64];
+			char				fLocalDirectoryText[B_PATH_NAME_LENGTH];
 };
 
 #endif	// VIDEO_CONSUMER_H

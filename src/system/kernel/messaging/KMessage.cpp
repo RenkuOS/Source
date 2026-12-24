@@ -6,19 +6,19 @@
 
 #include <util/KMessage.h>
 
+#include <new>
 #include <stdlib.h>
 #include <string.h>
 
 #include <ByteOrder.h>
-#include <Debug.h>
 #include <KernelExport.h>
 #include <TypeConstants.h>
 
 
-#if defined(_BOOT_MODE) || defined(_LOADER_MODE)
-#	include <util/kernel_cpp.h>
+#if defined(_KERNEL_MODE)
+#	include <debug.h>
 #else
-#	include <new>
+#	include <Debug.h>
 #endif
 
 
@@ -901,9 +901,12 @@ KMessage::_InitFromBuffer(bool sizeFromBuffer)
 		int32 fieldSize =  fieldHeader->headerSize;
 		if (fieldHeader->HasFixedElementSize()) {
 			// fixed element size
-			int32 dataSize = fieldHeader->elementSize
+			int64 dataSize = (int64)fieldHeader->elementSize
 				* fieldHeader->elementCount;
-			fieldSize = (uint8*)fieldHeader->Data() + dataSize - data;
+			if ((uint8*)fieldHeader->Data() - data + dataSize
+					> fieldHeader->fieldSize) {
+				return B_BAD_DATA;
+			}
 		} else {
 			// non-fixed element size
 			FieldValueHeader* valueHeader
@@ -915,7 +918,7 @@ KMessage::_InitFromBuffer(bool sizeFromBuffer)
 					return B_BAD_DATA;
 				uint8* value = (uint8*)valueHeader->Data();
 				remainingBytes = (uint8*)fBuffer + header->size - (uint8*)value;
-				if (remainingBytes < valueHeader->size)
+				if (valueHeader->size < 0 || remainingBytes < valueHeader->size)
 					return B_BAD_DATA;
 				fieldSize = value + valueHeader->size - data;
 				valueHeader = valueHeader->NextFieldValueHeader();
@@ -986,11 +989,11 @@ KMessage::_AllocateSpace(int32 size, bool alignAddress, bool alignSize,
 		if (newSize > fBufferCapacity) {
 			// if we don't own the buffer, we can't resize it
 			if (!(fFlags & KMESSAGE_OWNS_BUFFER)) {
-#if defined(_KERNEL_MODE) && 0
+#if defined(_KERNEL_MODE)
 				// optional debugging to find insufficiently sized KMessage
 				// buffers (e.g. for in-kernel notifications)
-				panic("KMessage: out of space: available: %" B_PRId32
-					", needed: %" B_PRId32 "\n", fBufferCapacity, newSize);
+				KDEBUG_ONLY(panic("KMessage: out of space: available: %" B_PRId32
+					", needed: %" B_PRId32 "\n", fBufferCapacity, newSize));
 #endif
 				return B_BUFFER_OVERFLOW;
 			}

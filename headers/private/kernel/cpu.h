@@ -56,6 +56,8 @@ typedef struct CACHE_LINE_ALIGN cpu_ent {
 	// used to force a reschedule at quantum expiration time
 	bool			preempted;
 	uint8			reschedule_disabled;
+		// > 0 while interrupt handlers run (io_interrupt_handler()); the
+		// preemption count of NVMM is Thread::preemption_disabled (#148)
 	timer			quantum_timer;
 
 	// keeping track of CPU activity
@@ -122,6 +124,10 @@ status_t decrease_cpu_performance(int delta);
 void cpu_idle(void);
 void cpu_wait(int32* variable, int32 test);
 
+void cpu_block_deep_idle(void);
+void cpu_unblock_deep_idle(void);
+bool cpu_deep_idle_blocked(void);
+
 
 static inline void
 cpu_pause(void)
@@ -133,6 +139,8 @@ cpu_pause(void)
 void _user_clear_caches(void *address, size_t length, uint32 flags);
 bool _user_cpu_enabled(int32 cpu);
 status_t _user_set_cpu_enabled(int32 cpu, bool enabled);
+
+status_t cpu_set_enabled(int32 cpu, bool enabled);
 
 #ifdef __cplusplus
 }

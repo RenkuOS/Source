@@ -74,6 +74,14 @@ platform_start_kernel(void)
 	smp_boot_other_cpus();
 	*/
 
+	// Early VM allocations grow each range up to the next reservation.
+	sort_address_ranges(gKernelArgs.physical_memory_range,
+		gKernelArgs.num_physical_memory_ranges);
+	sort_address_ranges(gKernelArgs.physical_allocated_range,
+		gKernelArgs.num_physical_allocated_ranges);
+	sort_address_ranges(gKernelArgs.virtual_allocated_range,
+		gKernelArgs.num_virtual_allocated_ranges);
+
 	status_t error = arch_start_kernel(&gKernelArgs, kernelEntry, stackTop);
 
 	panic("Kernel returned! Return value: %" B_PRId32 "\n", error);
@@ -132,7 +140,8 @@ start(void *openFirmwareEntry)
 	// Initialize and take over MMU and set the OpenFirmware callbacks - it
 	// will ask us for memory after that instead of maintaining it itself
 	// (the kernel will need to adjust the callback later on as well)
-	arch_mmu_init();
+	if (arch_mmu_init() != B_OK)
+		of_exit();
 
 	if (boot_arch_cpu_init() != B_OK)
 		of_exit();

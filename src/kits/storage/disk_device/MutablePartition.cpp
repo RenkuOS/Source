@@ -172,6 +172,14 @@ BMutablePartition::VolumeID() const
 }
 
 
+// ID
+partition_id
+BMutablePartition::ID() const
+{
+	return fData->id;
+}
+
+
 // SetVolumeID
 void
 BMutablePartition::SetVolumeID(dev_t volumeID)

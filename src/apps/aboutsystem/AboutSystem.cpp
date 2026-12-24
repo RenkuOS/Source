@@ -128,6 +128,16 @@ static const char* kIntelFirmware = B_TRANSLATE_MARK("Intel WiFi Firmware");
 static const char* kMarvellFirmware = B_TRANSLATE_MARK("Marvell (firmware)");
 static const char* kRalinkFirmware = B_TRANSLATE_MARK("Ralink WiFi Firmware");
 #endif
+#if defined(__i386__) || defined(__x86_64__) || defined(__riscv)
+static const char* kBroadcomFirmware
+	= B_TRANSLATE_MARK("Broadcom (bcm43xx firmware)");
+#endif
+#ifdef __aarch64__
+static const char* kCypressFirmware
+	= B_TRANSLATE_MARK("Cypress (wireless firmware)");
+static const char* kSynapticsFirmware
+	= B_TRANSLATE_MARK("Synaptics (wireless firmware)");
+#endif
 
 
 //	#pragma mark - TranslationComparator function
@@ -1027,8 +1037,10 @@ SysInfoView::_GetABIVersion()
 			abiVersion = versionInfo.short_info;
 	}
 
+	// libbe.so carries no release name on development builds, so show only
+	// the ABI then
 	if (abiVersion.IsEmpty())
-		abiVersion = B_TRANSLATE("Unknown");
+		return B_HAIKU_ABI_NAME;
 
 	abiVersion << " (" << B_HAIKU_ABI_NAME << ")";
 
@@ -1095,6 +1107,8 @@ SysInfoView::_GetCPUInfo()
 	enum cpu_platform platform = B_CPU_UNKNOWN;
 	enum cpu_vendor cpuVendor = B_CPU_VENDOR_UNKNOWN;
 	uint32 cpuModel = 0;
+	uint32 isaLevel = 0;
+	bool coreFound = false;
 
 	for (uint32 i = 0; i < topologyNodeCount; i++) {
 		switch (topology[i].type) {
@@ -1104,10 +1118,14 @@ SysInfoView::_GetCPUInfo()
 
 			case B_TOPOLOGY_PACKAGE:
 				cpuVendor = topology[i].data.package.vendor;
+				isaLevel = topology[i].data.package.isa_level;
 				break;
 
 			case B_TOPOLOGY_CORE:
-				cpuModel = topology[i].data.core.model;
+				// the first core's: cores may differ (big.LITTLE)
+				if (!coreFound)
+					cpuModel = topology[i].data.core.model;
+				coreFound = true;
 				break;
 
 			default:
@@ -1117,10 +1135,21 @@ SysInfoView::_GetCPUInfo()
 
 	delete[] topology;
 
+	const char* vendor = get_cpu_vendor_string(cpuVendor);
+	const char* model = get_cpu_model_string(platform, cpuVendor, cpuModel);
+
 	BString cpuType;
-	cpuType << get_cpu_vendor_string(cpuVendor) << " "
-		<< get_cpu_model_string(platform, cpuVendor, cpuModel)
-		<< " @ " << _GetCPUFrequency();
+	if (vendor != NULL)
+		cpuType << vendor << " ";
+	cpuType << (model != NULL ? model : B_TRANSLATE("Unknown"));
+
+	const char* isa = get_cpu_isa_string(platform, isaLevel);
+	if (isa != NULL)
+		cpuType << " · " << isa;
+
+	BString frequency = _GetCPUFrequency();
+	if (!frequency.IsEmpty())
+		cpuType << " @ " << frequency;
 
 	return cpuType;
 }
@@ -1132,6 +1161,10 @@ SysInfoView::_GetCPUFrequency()
 	BString clockSpeed;
 
 	long int frequency = get_rounded_cpu_speed();
+	if (frequency <= 0) {
+		// unknown, e.g. on arm64, which has no register for the core clock
+		return clockSpeed;
+	}
 	if (frequency < 1000) {
 		clockSpeed.SetToFormat(B_TRANSLATE_COMMENT("%ld MHz",
 			"750 Mhz (CPU clock speed)"), frequency);
@@ -1601,10 +1634,8 @@ AboutView::_CreateCreditsView()
 	int32 year = tm->tm_year + 1900;
 	if (year < 2008)
 		year = 2008;
-	BString text;
-	text.SetToFormat(
-		B_TRANSLATE(COPYRIGHT_STRING "2001-%" B_PRId32 " The RenkuOS authors. "),
-		year);
+	BString text(
+		B_TRANSLATE(COPYRIGHT_STRING "2026-present The RenkuOS authors. "));
 
 	fCreditsView->SetFontAndColor(be_plain_font, B_FONT_ALL, &fTextColor);
 	fCreditsView->Insert(text.String());
@@ -1646,6 +1677,12 @@ AboutView::_CreateCreditsView()
 
 	fCreditsView->SetFontAndColor(be_plain_font, B_FONT_ALL, &fTextColor);
 	fCreditsView->Insert(kRenkuOSCurrentMaintainers);
+
+	fCreditsView->SetFontAndColor(&font, B_FONT_ALL, &fHaikuOrangeColor);
+	fCreditsView->Insert(B_TRANSLATE("RenkuOS current contributors:\n"));
+
+	fCreditsView->SetFontAndColor(be_plain_font, B_FONT_ALL, &fTextColor);
+	fCreditsView->Insert(kRenkuOSCurrentContributors);
 
 	fCreditsView->SetFontAndColor(&font, B_FONT_ALL, &fHaikuOrangeColor);
 	fCreditsView->Insert(B_TRANSLATE("Haiku maintainers:\n"));
@@ -2067,6 +2104,30 @@ AboutView::_CreateCreditsView()
 		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING "2007 "
 			"Ralink Technology Corporation. All rights reserved."))
 		.SetLicense(kRalinkFirmware));
+#endif
+
+#if defined(__i386__) || defined(__x86_64__) || defined(__riscv)
+	// Broadcom BCM43xx microcode
+	_AddPackageCredit(PackageCredit("Broadcom BCM43xx microcode")
+		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING
+			"Broadcom Corporation. All rights reserved."))
+		.SetLicense(kBroadcomFirmware)
+		.SetURL("https://git.kernel.org/pub/scm/linux/kernel/git/firmware/"
+			"linux-firmware.git"));
+#endif
+
+#ifdef __aarch64__
+	// Raspberry Pi 4 / Pi 400 Wi-Fi firmware
+	_AddPackageCredit(PackageCredit("Cypress CYW43455 Wi-Fi firmware")
+		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING
+			"Cypress Semiconductor Corporation. All rights reserved."))
+		.SetLicense(kCypressFirmware)
+		.SetURL("https://github.com/RPi-Distro/firmware-nonfree"));
+	_AddPackageCredit(PackageCredit("Synaptics BCM43456 Wi-Fi firmware")
+		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING
+			"Synaptics Incorporated. All rights reserved."))
+		.SetLicense(kSynapticsFirmware)
+		.SetURL("https://github.com/RPi-Distro/firmware-nonfree"));
 #endif
 
 	// Gutenprint

@@ -182,13 +182,14 @@ operator==(tcp_sequence a, tcp_sequence b)
 
 #define TCP_CONNECTION_TIMEOUT			75000000	// 75 secs
 #define TCP_DELAYED_ACKNOWLEDGE_TIMEOUT	100000		// 100 msecs
+#define TCP_LOCAL_DELAYED_ACKNOWLEDGE_TIMEOUT	500	// 500 usecs
 #define TCP_DEFAULT_MAX_SEGMENT_SIZE	536
 #define TCP_MAX_WINDOW					65535
 #define TCP_MAX_SEGMENT_LIFETIME		60000000	// 60 secs
 #define TCP_PERSIST_TIMEOUT				1000000		// 1 sec
 
 // Minimum retransmit timeout (consider delayed ack)
-#define TCP_MIN_RETRANSMIT_TIMEOUT		200000		// 200 msecs
+#define TCP_MIN_RETRANSMIT_TIMEOUT		500000		// 500 milliseconds
 // Maximum retransmit timeout (per RFC6298)
 #define TCP_MAX_RETRANSMIT_TIMEOUT		60000000	// 60 secs
 // New value for timeout in case of lost SYN (RFC 6298)
@@ -204,6 +205,11 @@ operator==(tcp_sequence a, tcp_sequence b)
 // default of 5 backs off from the first attempt: its last retransmission is
 // at 31 seconds and it gives up at 63.
 #define TCP_MAX_SYN_ACKNOWLEDGE_RETRANSMITS	8
+// How often a connect() the connection policy has not decided yet asks again:
+// after 10 ms, then twice as long each time up to every 0.25 secs. Its SYN is
+// held back meanwhile, as if it had been lost.
+#define TCP_POLICY_RECHECK_FIRST		10000		// 10 msecs
+#define TCP_POLICY_RECHECK_TIMEOUT		250000		// 0.25 secs
 
 struct tcp_sack {
 	uint32 left_edge;
@@ -295,6 +301,8 @@ enum tcp_segment_action {
 	IMMEDIATE_ACKNOWLEDGE	= (1 << 3),
 	SEND_QUEUED				= (1 << 4),
 	DELETED_ENDPOINT		= (1 << 5),
+	REDISPATCH				= (1 << 6),
+		// the endpoint retired, look up the segment's endpoint again
 };
 
 
@@ -302,6 +310,8 @@ extern net_buffer_module_info* gBufferModule;
 extern net_datalink_module_info* gDatalinkModule;
 extern net_socket_module_info* gSocketModule;
 extern net_stack_module_info* gStackModule;
+extern struct net_policy_module_info* gPolicyModule;
+	// NULL without a connection policy
 
 
 EndpointManager* get_endpoint_manager(net_domain* domain);

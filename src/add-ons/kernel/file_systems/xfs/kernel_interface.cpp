@@ -174,7 +174,7 @@ xfs_put_vnode(fs_volume *_volume, fs_vnode *_node, bool reenter)
 static bool
 xfs_can_page(fs_volume *_volume, fs_vnode *_node, void *_cookie)
 {
-	return B_NOT_SUPPORTED;
+	return false;
 }
 
 
@@ -226,14 +226,15 @@ xfs_lookup(fs_volume *_volume, fs_vnode *_directory, const char *name,
 
 	status = iterator->Lookup(name, strlen(name), (xfs_ino_t*)_vnodeID);
 	if (status != B_OK) {
+		if (status == B_ENTRY_NOT_FOUND)
+			entry_cache_add_missing(volume->ID(), directory->ID(), name);
 		delete iterator;
 		return status;
 	}
+	delete iterator;
 
-	TRACE("XFS_LOOKUP: ID: (%ld)\n", *_vnodeID);
-	status = get_vnode(volume->FSVolume(), *_vnodeID, NULL);
-	TRACE("get_vnode status: (%d)\n", status);
-	return status;
+	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
+	return get_vnode(volume->FSVolume(), *_vnodeID, NULL);
 }
 
 
@@ -522,12 +523,16 @@ xfs_read_attr_dir(fs_volume *_volume, fs_vnode *_node,
 	TRACE("%s()\n", __FUNCTION__);
 	Attribute* iterator = (Attribute*)_cookie;
 
-	size_t length = bufferSize;
+	*_num = 0;
+
+	// Only the room after the dirent header is left for the name
+	if (bufferSize <= offsetof(struct dirent, d_name))
+		return B_BUFFER_OVERFLOW;
+
+	size_t length = bufferSize - offsetof(struct dirent, d_name);
 	status_t status = iterator->GetNext(dirent->d_name, &length);
-	if (status == B_ENTRY_NOT_FOUND) {
-		*_num = 0;
+	if (status == B_ENTRY_NOT_FOUND)
 		return B_OK;
-	}
 
 	if (status != B_OK)
 		return status;
@@ -536,7 +541,8 @@ xfs_read_attr_dir(fs_volume *_volume, fs_vnode *_node,
 	Inode* inode = (Inode*)_node->private_node;
 	dirent->d_dev = volume->ID();
 	dirent->d_ino = inode->ID();
-	dirent->d_reclen = offsetof(struct dirent, d_name) + length + 1;
+	// length includes the terminating null byte
+	dirent->d_reclen = offsetof(struct dirent, d_name) + length;
 	*_num = 1;
 
 	return B_OK;

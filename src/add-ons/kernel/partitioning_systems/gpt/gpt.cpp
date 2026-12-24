@@ -32,7 +32,7 @@
 #include "utility.h"
 
 
-#define TRACE_EFI_GPT
+//#define TRACE_EFI_GPT
 #ifdef TRACE_EFI_GPT
 #	define TRACE(x) dprintf x
 #else
@@ -113,6 +113,9 @@ efi_gpt_scan_partition(int fd, partition_data* partition, void* _cookie)
 	// scan all children
 
 	uint32 index = 0;
+	if (partition->block_size == 0 || partition->size < 0)
+		return B_BAD_DATA;
+	uint64 partitionBlocks = (uint64)partition->size / partition->block_size;
 
 	for (uint32 i = 0; i < header->EntryCount(); i++) {
 		const gpt_partition_entry& entry = header->EntryAt(i);
@@ -120,14 +123,16 @@ efi_gpt_scan_partition(int fd, partition_data* partition, void* _cookie)
 		if (entry.partition_type == kEmptyGUID)
 			continue;
 
-		if (entry.EndBlock() * partition->block_size
-				> (uint64)partition->size) {
+		// Compare block numbers rather than byte offsets, so that huge
+		// values cannot overflow.
+		if (entry.EndBlock() < entry.StartBlock()
+			|| entry.EndBlock() >= partitionBlocks) {
 			TRACE(("efi_gpt: child partition exceeds existing space (ends at "
 				"block %" B_PRIu64 ")\n", entry.EndBlock()));
 			continue;
 		}
 
-		if (entry.StartBlock() * partition->block_size == 0) {
+		if (entry.StartBlock() == 0) {
 			TRACE(("efi_gpt: child partition starts at 0 (recursive entry)\n"));
 			continue;
 		}
@@ -259,6 +264,19 @@ efi_gpt_validate_resize_child(partition_data* partition, partition_data* child,
 	// the parent
 	if (child->offset + newSize > partition->offset + partition->size)
 		newSize = partition->offset + partition->size - child->offset;
+
+	// nor past the last usable block: on a disk that has grown since the
+	// table was written, the backup table lies before the disk's end
+	EFI::Header* header = (EFI::Header*)partition->content_cookie;
+	if (header != NULL) {
+		// the last usable block is still usable
+		off_t usableEnd = partition->offset
+			+ ((off_t)header->LastUsableBlock() + 1) * partition->block_size;
+		if (child->offset + newSize > usableEnd)
+			newSize = usableEnd - child->offset;
+		if (newSize < child->size)
+			newSize = child->size;
+	}
 
 	// make sure that the child doesn't overlap any sibling partitions
 	off_t newEnd = child->offset + newSize;

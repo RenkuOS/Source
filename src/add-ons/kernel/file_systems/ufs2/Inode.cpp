@@ -92,44 +92,50 @@ Inode::InitCheck()
 }
 
 
+/*!	Reads from the device with read_pos(), so \a buffer must be kernel
+	memory.
+*/
 status_t
 Inode::ReadAt(off_t file_offset, uint8* buffer, size_t* _length)
 {
 	int fd = fVolume->Device();
-	ufs2_super_block super_block = fVolume->SuperBlock();
-	int32_t blockSize = super_block.fs_bsize;
-	off_t pos;
+	int32_t blockSize = fVolume->SuperBlock().fs_bsize;
 	int64_t size = Size();
-	off_t startBlockNumber = file_offset / blockSize;
-	off_t endBlockNumber = (file_offset + *_length) / blockSize;
-	off_t blockOffset = file_offset % blockSize;
-	ssize_t length = 0;
 	if (size <= file_offset || size < 0 || file_offset < 0) {
 		*_length = 0;
 		return B_OK;
 	}
 	if ((int64_t) *_length > size - file_offset)
 		*_length = size - file_offset;
-	if (startBlockNumber != endBlockNumber) {
-		ssize_t remainingLength = blockSize - blockOffset;
-		for (; startBlockNumber <= endBlockNumber; startBlockNumber++) {
-			//code for reading multiple blocks
-			pos = FindBlock(startBlockNumber, blockOffset);
-			if (remainingLength > (int64_t) *_length - length)
-				remainingLength = *_length - length;
-			length += read_pos(fd, pos, buffer + length, remainingLength);
-			blockOffset = 0;
-			remainingLength = *_length - length;
-			remainingLength = blockSize;
-		}
-		*_length = length;
-		return B_OK;
-	}
-	pos = FindBlock(startBlockNumber, blockOffset);
-	length = read_pos(fd, pos, buffer, *_length);
-	*_length = length;
-	return B_OK;
 
+	// read block by block, and never add an error code to the length
+	size_t length = 0;
+	status_t status = B_OK;
+	while (length < *_length) {
+		off_t position = file_offset + length;
+		off_t blockOffset = position % blockSize;
+		off_t pos = FindBlock(position / blockSize, blockOffset);
+		if (pos < 0) {
+			status = B_BAD_DATA;
+			break;
+		}
+
+		size_t toRead = min_c((size_t)(blockSize - blockOffset),
+			*_length - length);
+		ssize_t bytesRead = read_pos(fd, pos, buffer + length, toRead);
+		if (bytesRead < 0) {
+			status = bytesRead;
+			break;
+		}
+		length += bytesRead;
+		if ((size_t)bytesRead < toRead)
+			break;
+	}
+
+	*_length = length;
+	if (length == 0)
+		return status;
+	return B_OK;
 }
 
 
@@ -229,7 +235,27 @@ Inode::FindBlock(off_t blockNumber, off_t blockOffset)
 status_t
 Inode::ReadLink(char* buffer, size_t *_bufferSize)
 {
-	strlcpy(buffer, fNode.symlinkpath, *_bufferSize);
+	off_t size = Size();
+	if (size < 0)
+		return B_BAD_DATA;
+
+	// the link is not null terminated, and only short links are stored in
+	// the inode itself
+	size_t length = min_c((uint64)size, (uint64)*_bufferSize);
+	if (size < (off_t)sizeof(fNode.symlinkpath))
+		memcpy(buffer, fNode.symlinkpath, length);
+	else {
+		size_t wanted = length;
+		status_t status = ReadAt(0, (uint8*)buffer, &length);
+		if (status != B_OK)
+			return status;
+		// the caller copies out as much as we report, so a short read must
+		// not leave unread bytes in the buffer
+		if (length < wanted)
+			return B_BAD_DATA;
+	}
+
+	*_bufferSize = size;
 	return B_OK;
 }
 

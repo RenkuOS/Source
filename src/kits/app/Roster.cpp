@@ -1684,10 +1684,20 @@ BRoster::_IsAppRegistered(const entry_ref* ref, team_id team,
 				error = B_ERROR;
 			}
 
-			if (error == B_OK && preRegistered)
-				*preRegistered = isPreRegistered;
-			if (error == B_OK && info)
-				error = find_message_app_info(&reply, info);
+			if (error == B_OK) {
+				if (info != NULL) {
+					error = find_message_app_info(&reply, info);
+					if (error == B_OK && isPreRegistered) {
+						port_info portInfo;
+						isPreRegistered =
+							get_port_info(info->port, &portInfo) == B_OK && portInfo.team == team;
+						if (!isPreRegistered)
+							_RemoveApp(team);
+					}
+				}
+				if (preRegistered != NULL)
+					*preRegistered = isPreRegistered;
+			}
 		} else if (reply.FindInt32("error", &error) != B_OK)
 			error = B_ERROR;
 	}
@@ -1934,9 +1944,14 @@ BRoster::_LaunchApp(const char* mimeType, const entry_ref* ref,
 		if (error != B_OK)
 			return error;
 
-		// pre-register the app (but ignore scipts)
+		// pre-register the app (but ignore scripts or link to scripts)
 		app_info appInfo;
-		bool isScript = wasDocument && docRef != NULL && *docRef == appRef;
+		bool isScript = false;
+		if (wasDocument && docRef != NULL) {
+			BEntry appEntry(&appRef, true);
+			entry_ref ref;
+			isScript = *docRef == appRef || (appEntry.GetRef(&ref) == B_OK && *docRef == ref);
+		}
 		if (!isScript && !fNoRegistrar) {
 			error = _AddApplication(signature, &appRef, appFlags, -1, -1, -1,
 				false, &appToken, &team);

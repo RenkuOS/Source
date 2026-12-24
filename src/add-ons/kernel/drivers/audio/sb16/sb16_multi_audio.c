@@ -1,5 +1,7 @@
 #include "driver.h"
 
+#include <kernel.h>
+
 multi_channel_info chans[] = {
 	{  0, B_MULTI_OUTPUT_CHANNEL, 	B_CHANNEL_LEFT | B_CHANNEL_STEREO_BUS, 0 },
 	{  1, B_MULTI_OUTPUT_CHANNEL, 	B_CHANNEL_RIGHT | B_CHANNEL_STEREO_BUS, 0 },
@@ -143,6 +145,25 @@ list_mix_channels(sb16_dev_t* dev, multi_mix_channel_info *data)
 	return B_ERROR;
 }
 
+/*!	Writes a descriptor to a row of the caller's buffer list. */
+static status_t
+set_buffer_desc(buffer_desc* row, int32 index, char* base, uint32 stride)
+{
+	buffer_desc desc;
+	desc.base = base;
+	desc.stride = stride;
+	if (row == NULL || !IS_USER_ADDRESS(row + index)
+		|| user_memcpy(row + index, &desc, sizeof(desc)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+/*!	The ioctls come through ../generic/multi.c, which copies the arguments
+	in and out: the functions here get kernel copies, except for the rows of
+	the buffer list and the buffer_exchange() argument, which are the
+	caller's.
+*/
 static status_t
 get_buffers(sb16_dev_t* dev, multi_buffer_list* data)
 {
@@ -181,6 +202,14 @@ get_buffers(sb16_dev_t* dev, multi_buffer_list* data)
 
 	data->flags = 0;
 
+	/* the channels are the card's: two each way */
+	if (data->request_playback_channels < 1
+		|| data->request_playback_channels > 2)
+		data->request_playback_channels = 2;
+	if (data->request_record_channels < 1
+		|| data->request_record_channels > 2)
+		data->request_record_channels = 2;
+
 	/* Copy the requested settings into the streams */
 	dev->playback_stream.num_buffers = data->request_playback_buffers;
 	dev->playback_stream.num_channels = data->request_playback_channels;
@@ -205,10 +234,12 @@ get_buffers(sb16_dev_t* dev, multi_buffer_list* data)
 
 	for (bidx=0; bidx < data->return_playback_buffers; bidx++) {
 		for (cidx=0; cidx < data->return_playback_channels; cidx++) {
-			data->playback_buffers[bidx][cidx].base
-				= (char*)dev->playback_stream.buffers[bidx] + (playback_sample_size * cidx);
-			data->playback_buffers[bidx][cidx].stride
-				= playback_sample_size * data->return_playback_channels;
+			rc = set_buffer_desc(data->playback_buffers[bidx], cidx,
+				(char*)dev->playback_stream.buffers[bidx]
+					+ (playback_sample_size * cidx),
+				playback_sample_size * data->return_playback_channels);
+			if (rc != B_OK)
+				return rc;
 		}
 	}
 
@@ -218,10 +249,12 @@ get_buffers(sb16_dev_t* dev, multi_buffer_list* data)
 
 	for (bidx=0; bidx < data->return_record_buffers; bidx++) {
 		for (cidx=0; cidx < data->return_record_channels; cidx++) {
-			data->record_buffers[bidx][cidx].base
-				= (char*)dev->record_stream.buffers[bidx] + (record_sample_size * cidx);
-			data->record_buffers[bidx][cidx].stride
-				= record_sample_size * data->return_record_channels;
+			rc = set_buffer_desc(data->record_buffers[bidx], cidx,
+				(char*)dev->record_stream.buffers[bidx]
+					+ (record_sample_size * cidx),
+				record_sample_size * data->return_record_channels);
+			if (rc != B_OK)
+				return rc;
 		}
 	}
 
@@ -234,6 +267,11 @@ buffer_exchange(sb16_dev_t* dev, multi_buffer_info* data)
 	static int debug_buffers_exchanged = 0;
 	cpu_status status;
 	status_t rc;
+	multi_buffer_info info;
+
+	if (!IS_USER_ADDRESS(data)
+		|| user_memcpy(&info, data, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
 
 	if (!dev->playback_stream.running)
 		sb16_stream_start(dev, &dev->playback_stream);
@@ -249,9 +287,9 @@ buffer_exchange(sb16_dev_t* dev, multi_buffer_info* data)
 	status = disable_interrupts();
 	acquire_spinlock(&dev->playback_stream.lock);
 
-	data->playback_buffer_cycle = dev->playback_stream.buffer_cycle;
-	data->played_real_time = dev->playback_stream.real_time;
-	data->played_frames_count = dev->playback_stream.frames_count;
+	info.playback_buffer_cycle = dev->playback_stream.buffer_cycle;
+	info.played_real_time = dev->playback_stream.real_time;
+	info.played_frames_count = dev->playback_stream.frames_count;
 
 	release_spinlock(&dev->playback_stream.lock);
 	restore_interrupts(status);
@@ -260,6 +298,9 @@ buffer_exchange(sb16_dev_t* dev, multi_buffer_info* data)
 	if (((debug_buffers_exchanged % 100) == 1) && (debug_buffers_exchanged < 1111)) {
 		dprintf("%s: %d buffers processed\n", __func__, debug_buffers_exchanged);
 	}
+
+	if (user_memcpy(data, &info, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
 
 	return B_OK;
 }
@@ -276,31 +317,26 @@ buffer_force_stop(sb16_dev_t* dev)
 	return B_OK;
 }
 
+static status_t
+get_mix(sb16_dev_t* dev, multi_mix_value_info* data)
+{
+	return B_ERROR;
+}
+
+
+static status_t
+set_mix(sb16_dev_t* dev, multi_mix_value_info* data)
+{
+	return B_ERROR;
+}
+
+
+#define cookie_type sb16_dev_t
+#include "../generic/multi.c"
+
+
 status_t
 multi_audio_control(void* cookie, uint32 op, void* arg, size_t len)
 {
-	switch(op) {
-		case B_MULTI_GET_DESCRIPTION:			return get_description(cookie, arg);
-		case B_MULTI_GET_EVENT_INFO:			return B_ERROR;
-		case B_MULTI_SET_EVENT_INFO:			return B_ERROR;
-		case B_MULTI_GET_EVENT:					return B_ERROR;
-		case B_MULTI_GET_ENABLED_CHANNELS:		return get_enabled_channels(cookie, arg);
-		case B_MULTI_SET_ENABLED_CHANNELS:		return B_OK;
-		case B_MULTI_GET_GLOBAL_FORMAT:			return get_global_format(cookie, arg);
-		case B_MULTI_SET_GLOBAL_FORMAT:			return set_global_format(cookie, arg);
-		case B_MULTI_GET_CHANNEL_FORMATS:		return B_ERROR;
-		case B_MULTI_SET_CHANNEL_FORMATS:		return B_ERROR;
-		case B_MULTI_GET_MIX:					return B_ERROR;
-		case B_MULTI_SET_MIX:					return B_ERROR;
-		case B_MULTI_LIST_MIX_CHANNELS:			return list_mix_channels(cookie, arg);
-		case B_MULTI_LIST_MIX_CONTROLS:			return list_mix_controls(cookie, arg);
-		case B_MULTI_LIST_MIX_CONNECTIONS:		return list_mix_connections(cookie, arg);
-		case B_MULTI_GET_BUFFERS:				return get_buffers(cookie, arg);
-		case B_MULTI_SET_BUFFERS:				return B_ERROR;
-		case B_MULTI_SET_START_TIME:			return B_ERROR;
-		case B_MULTI_BUFFER_EXCHANGE:			return buffer_exchange(cookie, arg);
-		case B_MULTI_BUFFER_FORCE_STOP:			return buffer_force_stop(cookie);
-	}
-
-	return B_BAD_VALUE;
+	return multi_audio_control_generic((sb16_dev_t*)cookie, op, arg, len);
 }

@@ -126,9 +126,11 @@ class SGIImage {
 			status_t			_WriteChar(int8 n) const;
 
 			ssize_t				_ReadRLE8(uint8* row, int32 numPixels) const;
-			ssize_t				_ReadRLE8(uint8* row, uint8* rleBuffer, int32 numPixels) const;
+			ssize_t				_ReadRLE8(uint8* row, uint8* rleBuffer,
+									int32 rleLength, int32 numPixels) const;
 			ssize_t				_ReadRLE16(uint16* row, int32 numPixels) const;
-			ssize_t				_ReadRLE16(uint16* row, uint16* rleBuffer, int32 numPixels) const;
+			ssize_t				_ReadRLE16(uint16* row, uint16* rleBuffer,
+									int32 rleLength, int32 numPixels) const;
 			ssize_t				_WriteRLE8(uint8* row, int32 numPixels) const;
 			ssize_t				_WriteRLE16(uint16* row, int32 numPixels) const;
 

@@ -72,6 +72,9 @@ private:
 			status_t	_NegotiateAudioOutputFormat(media_format* inOutFormat);
 
 			status_t	_NegotiateVideoOutputFormat(media_format* inOutFormat);
+			const AVCodec* _VideoCodec() const;
+			status_t	_AllocateCodecContext(const AVCodec* codec);
+			status_t	_OpenVideoCodec();
 
 			status_t	_DecodeAudio(void* outBuffer, int64* outFrameCount,
 							media_header* mediaHeader,
@@ -88,7 +91,10 @@ private:
 			void		_MoveAudioFramesToRawDecodedAudioAndUpdateStartTimes();
 			status_t	_DecodeNextAudioFrameChunk();
 			status_t	_DecodeSomeAudioFramesIntoEmptyDecodedDataBuffer();
+			status_t	_FlushAudioFramesFromDecoderBuffer();
 			void		_UpdateMediaHeaderForAudioFrame();
+
+			void		_SetExtraData(const void* data, size_t size);
 
 			status_t	_DecodeNextVideoFrame();
 			void		_ApplyEssentialVideoContainerPropertiesToContext();
@@ -99,6 +105,11 @@ private:
 			status_t	_FlushOneVideoFrameFromDecoderBuffer();
 			void		_UpdateMediaHeaderForVideoFrame();
 			status_t	_DeinterlaceAndColorConvertVideoFrame();
+#if USE_SWS_FOR_COLOR_SPACE_CONVERSION
+			SwsContext*	_CreateSwsContext(int width, int height,
+							AVPixelFormat format);
+			status_t	_ScaleFrameThreaded(int width, int height);
+#endif
 
 			// video deinterlace filter graph
 			status_t	_InitFilterGraph(enum AVPixelFormat pixfmt,
@@ -118,10 +129,17 @@ private:
 
 			// FFmpeg related members
 			const AVCodec*		fCodec;
+			const AVCodec*		fContextCodec;
+									// fCodec, or the hardware decoder tried
+									// in its place
 			AVCodecContext*		fCodecContext;
 			SwrContext*			fResampleContext;
 			uint8_t*			fDecodedData;
 			size_t				fDecodedDataSizeInBytes;
+			uint8_t*			fConvertTarget;
+									// the caller's buffer while decoding a
+									// video frame in _DecodeVideo()
+			bool				fConvertedToTarget;
 			AVFrame*			fPostProcessedDecodedPicture;
 			AVFrame*			fRawDecodedPicture;
 			AVFrame*			fRawDecodedAudio;
@@ -138,6 +156,10 @@ private:
 			int					fBlockAlign;
 
 			color_space			fOutputColorSpace;
+			int32				fOutputWidth;
+			int32				fOutputHeight;
+									// video only: set on first frame
+
 			int32				fOutputFrameCount;
 			float				fOutputFrameRate;
 									// only for audio streams
@@ -146,6 +168,15 @@ private:
 			int					fInputFrameSize;
 									// sample size * channel count
 									// or just sample size for planar formats
+			int					fOutputChannelCount;
+			AVSampleFormat		fOutputSampleFormat;
+									// of the decoded audio frames, as
+									// negotiated; the channel count is 0
+									// until then
+			AVPixelFormat		fDecodedPixelFormat;
+									// of the decoded video frames, taken
+									// from the first one with fOutputWidth
+									// and fOutputHeight
 
 			uint8_t*			fChunkBuffer;
 			size_t				fChunkBufferSize;

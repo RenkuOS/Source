@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators jxl ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+# libjxl's own headers, the version of the HaikuPorts libjxl package
+SubDirSysHdrs [ FDirName $(HAIKU_TOP) headers private third_party jxl ] ;
+
+AddResources JXLTranslator : JXLTranslator.rdef ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		Translator [ MultiArchDefaultGristFiles JXLTranslator ] :
+			JXLMain.cpp
+			JXLTranslator.cpp
+			ConfigView.cpp
+			: be translation [ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+				[ BuildFeatureAttribute libjxl : library ]
+				[ TargetLibsupc++ ] localestub
+			: true
+		;
+	}
+}
+
+DoCatalogs JXLTranslator :
+	x-vnd.Haiku-JXLTranslator
+	:
+	JXLMain.cpp
+	ConfigView.cpp
+	JXLTranslator.cpp
+;

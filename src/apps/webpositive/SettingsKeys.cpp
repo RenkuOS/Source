@@ -20,6 +20,8 @@ const char* kSettingsKeyAutoHideInterfaceInFullscreenMode
 	= "auto hide interface in full screen mode";
 const char* kSettingsKeyAutoHidePointer = "auto hide pointer";
 const char* kSettingsKeyShowHomeButton = "show home button";
+const char* kSettingsKeyRemoveFinishedDownloadsOnExit
+	= "remove finished downloads on exit";
 
 const char* kSettingsKeyNewWindowPolicy = "new window policy";
 const char* kSettingsKeyNewTabPolicy = "new tab policy";

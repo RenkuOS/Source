@@ -91,6 +91,16 @@ ARMGenericTimer::ARMGenericTimer()
 }
 
 
+status_t
+ARMGenericTimer::PerCpuInit()
+{
+	// the timer and its interrupt (a PPI) are banked per CPU
+	Clear();
+	InterruptController::Get()->EnableInterrupt(TIMER_IRQ);
+	return B_OK;
+}
+
+
 bool
 ARMGenericTimer::IsAvailable()
 {

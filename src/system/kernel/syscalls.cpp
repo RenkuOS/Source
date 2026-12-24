@@ -43,6 +43,7 @@
 #include <safemode.h>
 #include <sem.h>
 #include <sys/resource.h>
+#include <syscall_filter.h>
 #include <system_profiler.h>
 #include <thread.h>
 #include <tracing.h>
@@ -74,7 +75,9 @@ struct generic_syscall : DoublyLinkedListLinkImpl<generic_syscall> {
 typedef DoublyLinkedList<generic_syscall> GenericSyscallList;
 
 
-static mutex sGenericSyscallLock = MUTEX_INITIALIZER("generic syscall");
+// Read locked while looking up and releasing a syscall, so that calls from
+// different threads don't wait for each other. Write locked to add or remove one.
+static rw_lock sGenericSyscallLock = RW_LOCK_INITIALIZER("generic syscall");
 static GenericSyscallList sGenericSyscalls;
 
 
@@ -91,7 +94,9 @@ static int dump_syscall_tracing(int argc, char** argv);
 static generic_syscall*
 find_generic_syscall(const char* subsystem)
 {
-	ASSERT_LOCKED_MUTEX(&sGenericSyscallLock);
+	// Held for reading by _user_generic_syscall() and for writing by
+	// register/unregister_generic_syscall(); the read assert accepts both.
+	ASSERT_READ_LOCKED_RW_LOCK(&sGenericSyscallLock);
 
 	GenericSyscallList::Iterator iterator = sGenericSyscalls.GetIterator();
 
@@ -122,7 +127,13 @@ _user_generic_syscall(const char* userSubsystem, uint32 function,
 
 	//dprintf("generic_syscall(subsystem = \"%s\", function = %lu)\n", subsystem, function);
 
-	MutexLocker locker(sGenericSyscallLock);
+	if ((thread_get_current_thread()->flags & THREAD_FLAGS_SYSCALL_FILTERED)
+			!= 0
+		&& !syscall_filter_allows_generic_syscall(subsystem, function)) {
+		return B_NOT_ALLOWED;
+	}
+
+	ReadLocker locker(sGenericSyscallLock);
 
 	generic_syscall* syscall = find_generic_syscall(subsystem);
 	if (syscall == NULL)
@@ -154,7 +165,7 @@ _user_generic_syscall(const char* userSubsystem, uint32 function,
 		generic_syscall* next;
 
 		if (syscall->valid) {
-			syscall->use_count++;
+			atomic_add(&syscall->use_count, 1);
 			locker.Unlock();
 
 			status_t status
@@ -162,7 +173,9 @@ _user_generic_syscall(const char* userSubsystem, uint32 function,
 
 			locker.Lock();
 
-			if (--syscall->use_count == 0)
+			// unregister_generic_syscall() holds the write lock while it checks
+			// use_count and starts to wait, so this can't slip in between
+			if (atomic_add(&syscall->use_count, -1) == 1)
 				syscall->unused_condition.NotifyAll();
 
 			if (status != B_BAD_HANDLER)
@@ -196,6 +209,17 @@ syscall_dispatcher(uint32 callIndex, void* args, uint64* _returnValue)
 {
 //	dprintf("syscall_dispatcher: thread 0x%x call 0x%x, arg0 0x%x, arg1 0x%x arg2 0x%x arg3 0x%x arg4 0x%x\n",
 //		thread_get_current_thread_id(), call_num, arg0, arg1, arg2, arg3, arg4);
+
+	// The x86_64 entries check in assembly and do not come through here; the
+	// architectures that do pass one 64 bit slot per argument.
+	if ((thread_get_current_thread()->flags & THREAD_FLAGS_SYSCALL_FILTERED)
+			!= 0) {
+		status_t status = syscall_filter_check(callIndex, (const uint64*)args);
+		if (status != B_OK) {
+			*_returnValue = (uint64)status;
+			return B_HANDLED_INTERRUPT;
+		}
+	}
 
 	user_debug_pre_syscall(callIndex, args);
 
@@ -245,7 +269,7 @@ register_generic_syscall(const char* subsystem, syscall_hook hook,
 	if (hook == NULL)
 		return B_BAD_VALUE;
 
-	MutexLocker _(sGenericSyscallLock);
+	WriteLocker _(sGenericSyscallLock);
 
 	generic_syscall* previous = find_generic_syscall(subsystem);
 	if (previous != NULL) {
@@ -285,7 +309,7 @@ unregister_generic_syscall(const char* subsystem, uint32 version)
 	// TODO: we should only remove the syscall with the matching version
 
 	while (true) {
-		MutexLocker locker(sGenericSyscallLock);
+		WriteLocker locker(sGenericSyscallLock);
 
 		generic_syscall* syscall = find_generic_syscall(subsystem);
 		if (syscall == NULL)
@@ -293,7 +317,7 @@ unregister_generic_syscall(const char* subsystem, uint32 version)
 
 		syscall->valid = false;
 
-		if (syscall->use_count != 0) {
+		if (atomic_get(&syscall->use_count) != 0) {
 			// Wait until the syscall isn't in use anymore
 			ConditionVariableEntry entry;
 			syscall->unused_condition.Add(&entry);

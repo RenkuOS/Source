@@ -78,6 +78,8 @@ BNetAddress::BNetAddress(const BNetAddress& other)
 
 
 BNetAddress::BNetAddress(BMessage* archive)
+	:
+	fInit(B_NO_INIT)
 {
 	int16 int16value;
 	if (archive->FindInt16("bnaddr_family", &int16value) != B_OK)
@@ -274,6 +276,10 @@ status_t BNetAddress::Archive(BMessage* into, bool deep) const
 	if (fInit != B_OK)
 		return B_NO_INIT;
 
+	// The class name lets Instantiate() accept the archive.
+	if (BArchivable::Archive(into, deep) != B_OK)
+		return B_ERROR;
+
 	if (into->AddInt16("bnaddr_family", fFamily) != B_OK)
 		return B_ERROR;
 
@@ -460,7 +466,8 @@ BNetAddress::SetTo(const char* hostname, const char* protocol,
 	if (serviceEntry == NULL)
 		return B_ERROR;
 
-	return SetTo(hostname, serviceEntry->s_port);
+	// s_port is in network byte order, SetTo() takes it in host order
+	return SetTo(hostname, ntohs(serviceEntry->s_port));
 }
 
 

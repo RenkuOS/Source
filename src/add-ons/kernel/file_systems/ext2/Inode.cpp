@@ -1037,6 +1037,12 @@ bool
 Inode::VerifyExtentChecksum(ext2_extent_stream* stream)
 {
 	if (fVolume->HasMetaGroupChecksumFeature()) {
+		// MaxEntries() comes from the disk: the checksummed entries and the
+		// tail must stay within the block
+		if (_ExtentLength(stream) + sizeof(struct ext2_extent_tail)
+				> fVolume->BlockSize()) {
+			return false;
+		}
 		uint32 checksum = _ExtentChecksum(stream);
 		struct ext2_extent_tail *tail = (struct ext2_extent_tail *)
 			((uint8*)stream + _ExtentLength(stream));

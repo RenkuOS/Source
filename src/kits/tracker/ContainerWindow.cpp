@@ -54,6 +54,7 @@ All rights reserved.
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <StackOrHeapArray.h>
 #include <UnicodeChar.h>
 #include <Volume.h>
 #include <VolumeRoster.h>
@@ -954,11 +955,11 @@ BContainerWindow::SwitchDirectory(const entry_ref* ref)
 	WindowStateNodeOpener opener(this, false);
 	opener.SetTo(&entry, false);
 
-	// Redraw the background image or erase it
-	UpdateBackgroundImage();
-
 	// Update pose view and set directory type
 	PoseView()->SwitchDir(ref, opener.StreamNode());
+
+	// Redraw the background image or erase it
+	UpdateBackgroundImage();
 
 	if (wasInTrash ^ (TargetModel()->IsTrash() || TargetModel()->InTrash())
 		|| wasRoot != TargetModel()->IsRoot() || wasVolume != TargetModel()->IsVolume()) {
@@ -1035,6 +1036,10 @@ BContainerWindow::UpdateBackgroundImage()
 		// The default image will still work though.
 		fBackgroundImage = BackgroundImage::Refresh(fBackgroundImage, opener.Node(),
 			isDesktop, PoseView());
+	} else if (fBackgroundImage != NULL) {
+		fBackgroundImage->Remove();
+		delete fBackgroundImage;
+		fBackgroundImage = NULL;
 	}
 
 	// look for default background image info
@@ -3376,7 +3381,14 @@ BMenu*
 BContainerWindow::AddMimeMenu(const BMimeType& mimeType, bool isSuperType,
 	BMenu* menu, int32 start)
 {
-	AutoLock<BLooper> _(menu->Looper());
+	// Lock the window explicitly rather than the menu's looper: when
+	// the Attributes menu is detached from the menu bar (icon view)
+	// the menu has no looper at all and the old guard silently
+	// degraded to a no-op in exactly the configuration where the
+	// rebuild is most fragile (#294). The window lock is recursive,
+	// so this is free on the window thread and correct everywhere
+	// else.
+	AutoLock<BLooper> _(this);
 
 	if (!mimeType.IsValid())
 		return NULL;
@@ -3554,17 +3566,33 @@ BContainerWindow::AddMimeTypesToMenu(BMenu* menu)
 	if (menu == NULL)
 		return;
 
-	// Remove old mime type menus
-	int32 start = menu->CountItems();
-	while (start > 0 && menu->ItemAt(start - 1)->Submenu() != NULL) {
-		delete menu->RemoveItem(start - 1);
-		start--;
+	// Remove old mime type menus. The items are identified by their
+	// message rather than by position: the previous trailing-submenu
+	// scan depended on ordering assumptions that the promote step
+	// below deliberately breaks, and on no other code ever adding a
+	// submenu item to this menu; identifying by tag is robust against
+	// both (#294). Iterating backwards keeps the indices valid while
+	// removing.
+	for (int32 index = menu->CountItems() - 1; index >= 0; index--) {
+		BMenuItem* item = menu->ItemAt(index);
+		if (item == NULL)
+			continue;
+		BMessage* itemMessage = item->Message();
+		if (itemMessage != NULL && itemMessage->what == kMIMETypeItem)
+			delete menu->RemoveItem(index);
 	}
 
-	// Add a separator item if there is none yet
-	if (start > 0
-		&& dynamic_cast<BSeparatorItem*>(menu->ItemAt(start - 1)) == NULL)
-		menu->AddSeparatorItem();
+	// Drop a trailing separator left over from the previous build, so
+	// the section boundary is rebuilt exactly once below.
+	if (menu->CountItems() > 0) {
+		BMenuItem* last = menu->ItemAt(menu->CountItems() - 1);
+		if (dynamic_cast<BSeparatorItem*>(last) != NULL) {
+			menu->RemoveItem(last);
+			delete last;
+		}
+	}
+
+	int32 start = menu->CountItems();
 
 	// Add MIME type in case we're a default query type window
 	BPath path;
@@ -3583,6 +3611,11 @@ BContainerWindow::AddMimeTypesToMenu(BMenu* menu)
 	// Add MIME type menus
 
 	int32 typeCount = PoseView()->CountMimeTypes();
+
+	if (typeCount > 0 && start > 0)
+		menu->AddSeparatorItem();
+
+	start = menu->CountItems();
 
 	for (int32 index = 0; index < typeCount; index++) {
 		BMimeType mimeType(PoseView()->MimeTypeAt(index));
@@ -3627,8 +3660,15 @@ BContainerWindow::AddMimeTypesToMenu(BMenu* menu)
 				}
 			}
 
-			menu->RemoveItem(superMenu->Superitem());
-			delete superMenu->Superitem();
+			// capture the superitem before removing it: the link
+			// back from the submenu is not guaranteed to survive
+			// the removal, in which case the second lookup would
+			// return NULL and leak the item
+			BMenuItem* superItem = superMenu->Superitem();
+			if (superItem != NULL) {
+				menu->RemoveItem(superItem);
+				delete superItem;
+			}
 		}
 	}
 
@@ -3876,12 +3916,13 @@ BContainerWindow::RestoreWindowState(AttributeStreamNode* node)
 	// restore window decor settings
 	int32 size = node->Contains(kAttrWindowDecor, B_RAW_TYPE);
 	if (size > 0) {
-		char buffer[size];
-		if (((fOpenFlags & kRestoreDecor) != 0)
+		// the size comes from the attribute: not on the stack
+		BStackOrHeapArray<char, 1024> buffer(size);
+		if (buffer.IsValid() && ((fOpenFlags & kRestoreDecor) != 0)
 			&& node->Read(kAttrWindowDecor, 0, B_RAW_TYPE, size, buffer)
 				== size) {
 			BMessage decorSettings;
-			if (decorSettings.Unflatten(buffer) == B_OK)
+			if (decorSettings.Unflatten(buffer, size) == B_OK)
 				SetDecoratorSettings(decorSettings);
 		}
 	}

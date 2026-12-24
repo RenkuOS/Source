@@ -70,11 +70,17 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	fBouncePhysical(0),
 	fTransferModeSelected(false),
 	fDataMode(kDataModePio),
+	fSdioAdmaFailed(false),
+	fLastAdmaError(0),
 	fStopMode(kStopModeSingle),
+	fReportsTransferComplete(false),
 	fReference(NULL),
 	fUseDataTransferMode(false),
 	fDataTransferMode(0),
-	fSelectedRca(0)
+	fSelectedRca(0),
+	fCardInterruptHandler(NULL),
+	fCardInterruptCookie(NULL),
+	fCardInterruptLock(B_SPINLOCK_INITIALIZER)
 {
 	const bool haveIrq = irq != 0 && irq != 0xff;
 	if (!haveIrq) {
@@ -103,12 +109,15 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	} else
 		fStatus = B_OK;
 
-	// Memory for DMA: page 0 holds the ADMA2 descriptor table, page 1 is a
-	// bounce buffer used by the transfer self test and by ReadData(). It has
-	// to be physically contiguous, and below 4GB since we use the 32-bit
+	// Memory for DMA: page 0 holds the ADMA2 descriptor table, the rest is a
+	// bounce buffer used by the transfer self test, by ReadData() and by SDIO
+	// transfers, which may be as large as MMC_MAX_TRANSFER_SIZE bytes (the
+	// whole receive FIFO of the RTL8723BS in one CMD53). It has to be
+	// physically contiguous, and below 4GB since we use the 32-bit
 	// descriptor format and the 32-bit SDMA address register.
+	const size_t dmaSize = B_PAGE_SIZE + MMC_MAX_TRANSFER_SIZE;
 	fDmaArea = create_area("sdhci dma", (void**)&fDmaDescriptors,
-		B_ANY_KERNEL_ADDRESS, 2 * B_PAGE_SIZE, B_32_BIT_CONTIGUOUS,
+		B_ANY_KERNEL_ADDRESS, dmaSize, B_32_BIT_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 	if (fDmaArea < 0) {
 		ERROR("Could not allocate DMA memory\n");
@@ -117,7 +126,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	}
 
 	physical_entry entry;
-	fStatus = get_memory_map(fDmaDescriptors, 2 * B_PAGE_SIZE, &entry, 1);
+	fStatus = get_memory_map(fDmaDescriptors, dmaSize, &entry, 1);
 	if (fStatus != B_OK) {
 		ERROR("Could not get physical address of DMA memory\n");
 		return;
@@ -280,6 +289,19 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	// Note that this should normally never happen: the command line is busy
 	// only during command execution, and we don't leave this function with a
 	// command running.
+	// After a command timed out, the controller can keep the inhibit bit set
+	// for a short moment after the reset of the command line, and some
+	// controllers (NVIDIA Tegra) still show it busy for a moment after the
+	// previous command ended. Give it 50ms before reporting busy: the SDIO
+	// probe (CMD5) comes right after CMD8, which times out on SDIO cards, and
+	// was lost that way. Poll often, the usual wait is a few microseconds.
+	if (fRegisters->present_state.CommandInhibit()) {
+		bigtime_t deadline = system_time() + 50000;
+		while (fRegisters->present_state.CommandInhibit()
+			&& system_time() < deadline) {
+			snooze(50);
+		}
+	}
 	if (fRegisters->present_state.CommandInhibit()) {
 		TRACE_ALWAYS("Command execution impossible, command inhibit\n");
 		return B_BUSY;
@@ -295,6 +317,8 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 			replyType = Command::kNoReplyType;
 			break;
 		case SD_APP_CMD:
+		case SDIO_IO_RW_DIRECT:
+			// R5 has the size and checks of R1
 		case SD_ERASE_WR_BLK_START:
 		case SD_ERASE_WR_BLK_END:
 		case SEND_STATUS:
@@ -312,6 +336,9 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 			break;
 		case MMC_SEND_OP_COND:
 		case SD_SEND_OP_COND: // SD Application command
+		case SDIO_IO_SEND_OP_COND:
+			// R4, the reply to the SDIO command, has the same format as R3:
+			// 48 bits, no CRC and no command index
 			replyType = Command::kR3Type;
 			break;
 
@@ -351,6 +378,7 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 		case SD_WRITE_SINGLE_BLOCK:
 		case SD_WRITE_MULTIPLE_BLOCKS:
 		case MMC_SEND_TUNING_BLOCK:
+		case SDIO_IO_RW_EXTENDED:
 			if (!fUseDataTransferMode) {
 				ERROR("Data command %d sent outside of the data transfer code\n",
 					command);
@@ -427,6 +455,28 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 
 	TRACE("Command response available\n");
 
+	// A data error that comes in while a command without a data phase runs
+	// belongs to a transfer that was given up on after an error (the card
+	// goes on sending for a moment). It says nothing about this command,
+	// which completed: Linux ignores such an interrupt too ("got data
+	// interrupt even though no data operation was in progress"). Failing
+	// the command made the driver lose the answer of a good CMD52.
+	const uint32 kCommandErrorBits = SDHCI_INT_COMMAND_TIMEOUT
+		| SDHCI_INT_COMMAND_CRC | SDHCI_INT_COMMAND_END_BIT
+		| SDHCI_INT_COMMAND_INDEX;
+	if (!dataCommand && (fCommandResult & SDHCI_INT_ERROR) != 0
+		&& (fCommandResult & SDHCI_INT_CMD_CMP) != 0
+		&& (fCommandResult & kCommandErrorBits) == 0) {
+		static int32 sStaleLogCount = 0;
+		if (atomic_add(&sStaleLogCount, 1) < 20) {
+			ERROR("command %d: ignoring stale data error %08" B_PRIx32 "\n",
+				command, fCommandResult);
+		}
+		fRegisters->interrupt_status = fCommandResult & kClearableStatusBits;
+		fRegisters->software_reset.ResetDataLine();
+		fCommandResult &= ~(SDHCI_INT_ERROR | kDataErrorBits);
+	}
+
 	if (fCommandResult & SDHCI_INT_ERROR) {
 		// TODO is it a good idea to clear interrupts here from outside the interrupt handler?
 		// Write-1-to-clear register: write only the bits to acknowledge. A
@@ -453,11 +503,24 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 		return B_ERROR;
 	}
 
+	// The command line can still be marked busy for a moment after the
+	// response arrived, for example when a write starts sending its data
+	// right away (seen on NVIDIA Tegra)
+	bigtime_t stallDeadline = system_time() + 10000;
+	while (fRegisters->present_state.CommandInhibit()
+		&& system_time() < stallDeadline) {
+		snooze(50);
+	}
 	if (fRegisters->present_state.CommandInhibit()) {
-		TRACE("Command execution failed, card stalled\n");
-		// Clear the stall
-		fRegisters->software_reset.ResetCommandLine();
-		return B_ERROR;
+		ERROR("command %d: command line still busy, state %08" B_PRIx32 "\n",
+			command, fRegisters->present_state.Bits());
+		if (!dataCommand) {
+			// Clear the stall
+			fRegisters->software_reset.ResetCommandLine();
+			return B_ERROR;
+		}
+		// A data transfer is running, the data transfer code waits for its
+		// end and handles errors
 	}
 
 	switch (replyType & Command::kReplySizeMask) {
@@ -719,11 +782,14 @@ SdhciBus::_LogCardStatus(const char* when, uint32 status)
 void
 SdhciBus::_AbortTransfer(const char* reason)
 {
-	ERROR("abort (%s): state %08" B_PRIx32 ", int status %08" B_PRIx32
-		", adma error %02x, auto cmd error %04x, host control %02x\n", reason,
-		fRegisters->present_state.Bits(), fRegisters->interrupt_status,
-		fRegisters->adma_error_status, fRegisters->auto_cmd12_error_status,
-		fRegisters->host_control.Bits());
+	static int32 sAbortLogCount = 0;
+	if (atomic_add(&sAbortLogCount, 1) < 100) {
+		ERROR("abort (%s): state %08" B_PRIx32 ", int status %08" B_PRIx32
+			", adma error %02x, auto cmd error %04x, host control %02x\n", reason,
+			fRegisters->present_state.Bits(), fRegisters->interrupt_status,
+			fRegisters->adma_error_status, fRegisters->auto_cmd12_error_status,
+			fRegisters->host_control.Bits());
+	}
 
 	// Stop the controller side of the transfer
 	fRegisters->software_reset.ResetCommandAndDataLines();
@@ -735,7 +801,52 @@ SdhciBus::_AbortTransfer(const char* reason)
 	uint32 response = 0;
 	status_t status;
 	bool needStop = true;
-	if (fSelectedRca != 0) {
+	if (fCardType == CARD_TYPE_SDIO) {
+		// The card does not know about an error the host saw (a data CRC
+		// error, for example) and goes on sending the remaining blocks of a
+		// read. A command sent meanwhile is not seen correctly, and the card
+		// and host lose step. Wait until the card let go of DAT[3:0]
+		// (present state bits 23:20) first.
+		// Only DAT0 (present state bit 20) tells that the card stopped
+		// sending: DAT1 is also the card interrupt line in 4 bit mode and is
+		// low whenever the card has something to report. Intel erratum
+		// VLT7 asks for 128us between an error interrupt and a software
+		// reset.
+		const uint32 kData0Level = 1 << 20;
+		bigtime_t deadline = system_time() + 5000;
+		spin(150);
+		while ((fRegisters->present_state.Bits() & kData0Level) == 0
+				&& system_time() < deadline) {
+			spin(10);
+		}
+		fRegisters->software_reset.ResetCommandAndDataLines();
+		fRegisters->interrupt_status = kClearableStatusBits;
+
+		// The controller must be out of the transfer: after the abort a
+		// next command (a CMD52) was seen to fail with the data inhibit and
+		// read transfer active bits (0x202) still set. Reset again until
+		// they are clear.
+		const uint32 kTransferBits = (1 << 1) | (1 << 2) | (1 << 9) | (1 << 8);
+		for (int attempt = 0; attempt < 3
+				&& (fRegisters->present_state.Bits() & kTransferBits) != 0;
+				attempt++) {
+			spin(150);
+			fRegisters->software_reset.ResetCommandAndDataLines();
+			fRegisters->interrupt_status = kClearableStatusBits;
+		}
+		static int32 sDirtyLogCount = 0;
+		if ((fRegisters->present_state.Bits() & kTransferBits) != 0
+				&& atomic_add(&sDirtyLogCount, 1) < 20) {
+			ERROR("abort: transfer state %08" B_PRIx32 " after reset\n",
+				fRegisters->present_state.Bits());
+		}
+
+		// No command to the card: like Linux, only the host lines are
+		// reset. An I/O abort (CCCR 06h) stopped the RTL8723BS in the
+		// middle of a receive request, after which it received nothing
+		// any more.
+		needStop = false;
+	} else if (fSelectedRca != 0) {
 		status = ExecuteCommand(SEND_STATUS, (uint32)fSelectedRca << 16,
 			&response);
 		if (status == B_OK) {
@@ -776,10 +887,17 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	phys_addr_t physical, uint8* buffer, bigtime_t timeout)
 {
 	const bool multi = command == SD_READ_MULTIPLE_BLOCKS
-		|| command == SD_WRITE_MULTIPLE_BLOCKS;
+		|| command == SD_WRITE_MULTIPLE_BLOCKS
+		|| (command == SDIO_IO_RW_EXTENDED && blockCount > 1);
 	const size_t length = (size_t)blockCount * blockSize;
 
-	if (blockSize == 0 || blockSize > kBlockSize || (blockSize % 4) != 0
+	// The buffer data port is 32 bits wide. A byte mode CMD53 may move any
+	// size from 1 to 512 bytes: by PIO, the last word is read or written
+	// whole, and the controller moves only blockSize bytes on the bus.
+	const bool partialWord = (blockSize % 4) != 0;
+	if (blockSize == 0 || blockSize > kBlockSize
+		|| (partialWord && (command != SDIO_IO_RW_EXTENDED
+			|| dataMode != kDataModePio))
 		|| blockCount == 0 || blockCount > 0xffff) {
 		return B_BAD_VALUE;
 	}
@@ -873,7 +991,14 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		return status;
 	}
 
-	if ((response & kCardStatusErrorBits) != 0)
+	if (command == SDIO_IO_RW_EXTENDED) {
+		// R5: COM_CRC_ERROR, ILLEGAL_COMMAND, ERROR, FUNCTION_NUMBER and
+		// OUT_OF_RANGE in bits 15:8
+		if ((response & 0xCB00) != 0) {
+			ERROR("CMD53 %08" B_PRIx32 " failed, R5 flags %02" B_PRIx32 "\n",
+				argument, (response >> 8) & 0xFF);
+		}
+	} else if ((response & kCardStatusErrorBits) != 0)
 		_LogCardStatus("in response to the data command", response);
 
 	uint32 intStatus = 0;
@@ -881,7 +1006,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	if (dataMode == kDataModePio) {
 		const uint32 readyBit = isWrite
 			? SDHCI_INT_BUF_WRITE_READY : SDHCI_INT_BUF_READ_READY;
-		const uint32 wordCount = blockSize / 4;
+		const uint32 wordCount = (blockSize + 3) / 4;
 		uint32 words[kBlockSize / 4];
 
 		// Present state: buffer write enable (bit 10), buffer read enable
@@ -889,8 +1014,17 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		// cannot be lost by a status acknowledge, so check both.
 		const uint32 bufferEnableBit = isWrite ? (1 << 10) : (1 << 11);
 
+		// A multi-block CMD53 is read as fast as the blocks come: a reader
+		// that comes late lets the controller stop SDCLK between the blocks,
+		// and under load the RTL8723BS then answered with data CRC and end
+		// bit errors (int status 0x00608000). A block of 512 bytes takes
+		// about 160us on a single data line at 25MHz, so spin up to 2ms.
+		const bool spinForBlocks = command == SDIO_IO_RW_EXTENDED
+			&& blockCount > 1;
+
 		for (uint32 block = 0; block < blockCount; block++) {
 			bigtime_t deadline = system_time() + timeout;
+			bigtime_t spinUntil = spinForBlocks ? system_time() + 2000 : 0;
 			bigtime_t delay = 5;
 			while (true) {
 				uint32 live = fRegisters->interrupt_status;
@@ -903,9 +1037,14 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				if ((live & readyBit) != 0
 					|| (fRegisters->present_state.Bits() & bufferEnableBit) != 0)
 					break;
-				if (system_time() >= deadline) {
+				bigtime_t now = system_time();
+				if (now >= deadline) {
 					status = B_TIMED_OUT;
 					break;
+				}
+				if (now < spinUntil) {
+					spin(1);
+					continue;
 				}
 				snooze(delay);
 				if (delay < 1000)
@@ -918,9 +1057,12 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 
 			size_t offset = (size_t)block * blockSize;
 			if (isWrite) {
-				if (buffer != NULL)
+				if (buffer != NULL) {
+					// A byte mode CMD53 can end inside a word: clear
+					// the bytes behind the block before copying.
+					words[wordCount - 1] = 0;
 					memcpy(words, buffer + offset, blockSize);
-				else
+				} else
 					vm_memcpy_from_physical(words, physical + offset, blockSize,
 						false);
 				for (uint32 i = 0; i < wordCount; i++)
@@ -944,7 +1086,9 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		// and cannot be lost. SDMA stops at each buffer boundary, writing the
 		// address register again lets it continue.
 		static int32 sFallbackLogCount = 0;
-		bigtime_t deadline = system_time() + timeout;
+		bigtime_t start = system_time();
+		bigtime_t deadline = start + timeout;
+		bool sawDataLineBusy = false;
 		while (true) {
 			uint32 live = fRegisters->interrupt_status;
 			uint32 recorded = fCommandResult;
@@ -954,28 +1098,47 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				status = B_IO_ERROR;
 				break;
 			}
-			if ((intStatus & SDHCI_INT_TRANS_CMP) != 0)
+			if ((intStatus & SDHCI_INT_TRANS_CMP) != 0) {
+				fReportsTransferComplete = true;
 				break;
+			}
 			if ((live & SDHCI_INT_DMA) != 0) {
 				fRegisters->interrupt_status = SDHCI_INT_DMA;
 				fRegisters->system_address = fRegisters->system_address;
 				continue;
 			}
-			if (!fRegisters->present_state.DataInhibit()) {
+			if (fRegisters->present_state.DataInhibit())
+				sawDataLineBusy = true;
+			else if (sawDataLineBusy || system_time() - start > 250000) {
 				// The controller sets the status bit and releases the data
 				// line together, so the bit may simply have arrived between
 				// the two register reads above. Check once more.
+				// Only once the data line was seen busy, though: for a read,
+				// it only becomes busy when the device starts sending, and
+				// a read taken as done before that left the data of the
+				// previous transfer in the buffer (seen on the Toshiba AC100
+				// eMMC: the backup GPT read returned the primary header).
 				uint32 again = fRegisters->interrupt_status | fCommandResult;
 				if ((again & kDataErrorBits) != 0) {
 					status = B_IO_ERROR;
 					break;
 				}
-				if ((again & SDHCI_INT_TRANS_CMP) != 0)
+				if ((again & SDHCI_INT_TRANS_CMP) != 0) {
+					fReportsTransferComplete = true;
 					break;
+				}
+				if (!sawDataLineBusy && fReportsTransferComplete) {
+					// This controller does report the end of its transfers,
+					// and there was no sign of this one at all: the buffer
+					// would hold old data.
+					status = B_TIMED_OUT;
+					break;
+				}
 				if (atomic_add(&sFallbackLogCount, 1) < 5) {
-					TRACE("transfer end detected from the data line state, "
-						"transfer complete status not seen (command %u)\n",
-						command);
+					TRACE_ALWAYS("transfer end detected from the data line "
+						"state, transfer complete status not seen (command "
+						"%u, %s)\n", command,
+						sawDataLineBusy ? "line was busy" : "after 250ms");
 				}
 				break;
 			}
@@ -1000,6 +1163,10 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		}
 	}
 
+	fLastAdmaError = 0;
+	if (status != B_OK && (intStatus & SDHCI_INT_ADMA_ERROR) != 0)
+		fLastAdmaError = fRegisters->adma_error_status | 0x100;
+
 	if (status != B_OK) {
 		ERROR("transfer failed: command %u, argument %" B_PRIx32 ", %" B_PRIu32
 			" blocks, %s/%s: %s, int status %08" B_PRIx32 ", state %08" B_PRIx32
@@ -1018,6 +1185,15 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	if (_WaitDataLineIdle(timeout) != B_OK) {
 		_AbortTransfer("data line stuck busy after transfer");
 		return B_TIMED_OUT;
+	}
+
+	// ExecuteCommand() leaves a command line that stays busy alone while the
+	// data moves. Now that the transfer is over it must be free, or the next
+	// command would only wait for it and fail.
+	if (fRegisters->present_state.CommandInhibit()) {
+		ERROR("command %u: command line still busy after the transfer, "
+			"resetting it\n", command);
+		fRegisters->software_reset.ResetCommandLine();
 	}
 
 	fRegisters->interrupt_status = kDataStatusBits;
@@ -1062,6 +1238,50 @@ SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	uint8 command = isWrite ? SD_WRITE_MULTIPLE_BLOCKS : SD_READ_MULTIPLE_BLOCKS;
 	return _TransferChunk(command, argument, blockCount, kBlockSize, isWrite,
 		dataMode, stopMode, physical, buffer, timeout);
+}
+
+
+/*!	Brings the device and the controller back to step, when the data read
+	may be that of an earlier command: a device stuck sending data (in the
+	data state, as after a read whose end it did not get) is stopped, and
+	data left in the controller's buffer is thrown away.
+	Seen on the Toshiba AC100 eMMC, after a battery that ran out while the
+	system wrote: every read returned the data of the previous one, with
+	any transfer method, while U-Boot read the device correctly.
+*/
+void
+SdhciBus::_ResyncDevice(const char* when)
+{
+	uint32 present = fRegisters->present_state.Bits();
+	uint32 cardStatus = 0;
+	if (fSelectedRca != 0) {
+		status_t status = ExecuteCommand(SEND_STATUS,
+			(uint32)fSelectedRca << 16, &cardStatus);
+		uint32 state = (cardStatus >> 9) & 0xf;
+		TRACE_ALWAYS("%s: present state %08" B_PRIx32 ", card status %08"
+			B_PRIx32 " (state %" B_PRIu32 ")%s\n", when, present, cardStatus,
+			state, status != B_OK ? ", CMD13 failed" : "");
+
+		// 5: data, 6: receive data. CMD12 is harmless in the transfer state.
+		if (status != B_OK || state == 5 || state == 6) {
+			uint32 response;
+			ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
+			TRACE_ALWAYS("%s: stop transmission sent\n", when);
+		}
+	}
+
+	// data the controller still holds for the driver to read
+	uint32 drained = 0;
+	while ((fRegisters->present_state.Bits() & (1 << 11)) != 0
+		&& drained < 64 * 1024) {
+		(void)fRegisters->buffer_data_port;
+		drained += 4;
+	}
+	if (drained > 0)
+		TRACE_ALWAYS("%s: %" B_PRIu32 " stale bytes drained\n", when, drained);
+
+	fRegisters->software_reset.ResetDataLine();
+	fRegisters->interrupt_status = kClearableStatusBits;
 }
 
 
@@ -1130,13 +1350,35 @@ SdhciBus::_SelectTransferMode()
 	uint8* reference = (uint8*)malloc(testLength);
 	bool haveReference = false;
 
+	_ResyncDevice("before the transfer self-test");
+
 	if (reference != NULL) {
-		status_t status = B_OK;
-		for (uint32 i = 0; i < 2 && status == B_OK; i++) {
-			status = _TransferChunk(SD_READ_SINGLE_BLOCK, i * step, 1,
-				kBlockSize, false, kDataModePio, kStopModeSingle, 0,
-				reference + i * kBlockSize, kSelfTestTimeout);
+		// A device out of step returns the data of the previous read: read
+		// the reference twice, and resync until both reads agree
+		uint8* again = (uint8*)malloc(testLength);
+		status_t status = B_ERROR;
+		for (int attempt = 0; attempt < 4; attempt++) {
+			status = B_OK;
+			for (uint32 i = 0; i < 2 && status == B_OK; i++) {
+				status = _TransferChunk(SD_READ_SINGLE_BLOCK, i * step, 1,
+					kBlockSize, false, kDataModePio, kStopModeSingle, 0,
+					reference + i * kBlockSize, kSelfTestTimeout);
+			}
+			for (uint32 i = 0; i < 2 && status == B_OK && again != NULL;
+					i++) {
+				status = _TransferChunk(SD_READ_SINGLE_BLOCK, i * step, 1,
+					kBlockSize, false, kDataModePio, kStopModeSingle, 0,
+					again + i * kBlockSize, kSelfTestTimeout);
+			}
+			if (status == B_OK && (again == NULL
+					|| memcmp(again, reference, testLength) == 0))
+				break;
+			ERROR("reference reads disagree (attempt %d): %s\n", attempt + 1,
+				status == B_OK ? "data out of step" : strerror(status));
+			_ResyncDevice("reference reads disagree");
+			status = B_ERROR;
 		}
+		free(again);
 		haveReference = status == B_OK;
 		if (haveReference) {
 			TRACE("reference read OK:%s%s\n",
@@ -1353,6 +1595,13 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 {
 	if (timing < MMC_TIMING_LEGACY || timing > MMC_TIMING_HS400)
 		return B_BAD_VALUE;
+	// The bus manager switches SD memory cards with the SCR and the CMD6
+	// switch status, which ExecuteCommand() and ReadData() cannot read yet:
+	// such cards stay at the legacy timing.
+	if (timing != MMC_TIMING_LEGACY && !_IsMMC()
+		&& fCardType != CARD_TYPE_SDIO) {
+		return B_NOT_SUPPORTED;
+	}
 	const char* name = mmc_timing_name(timing);
 
 	int kilohertz = 52000;
@@ -1477,6 +1726,12 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 	// We can only read complete sectors
 	ASSERT(length % kBlockSize == 0);
 
+	// The command argument is 32 bits: in bytes or in sectors, the end of
+	// the transfer must fit in it, or the address would wrap around.
+	const off_t unit = offsetAsSectors ? kBlockSize : 1;
+	if (offset < 0 || (uint64)(offset + length) / unit > ((uint64)1 << 32))
+		return B_BAD_VALUE;
+
 	_SelectTransferMode();
 
 	const generic_io_vec* vecs = operation->Vecs();
@@ -1537,6 +1792,74 @@ SdhciBus::ReadData(uint8_t command, uint32_t argument, void* buffer,
 
 	memcpy(buffer, fBounceBuffer, length);
 	return B_OK;
+}
+
+
+/*!	Executes an SDIO CMD53 with its data phase, through the bounce buffer:
+	by ADMA2 for more than one block, by PIO otherwise. The transfer mode
+	self test, which reads blocks of a memory card, is not used for SDIO.
+*/
+status_t
+SdhciBus::TransferIO(uint32 argument, bool isWrite, void* buffer,
+	uint32 blockCount, uint32 blockSize)
+{
+	const size_t length = (size_t)blockCount * blockSize;
+	if (buffer == NULL || length == 0 || length > MMC_MAX_TRANSFER_SIZE)
+		return B_BAD_VALUE;
+
+	if (isWrite)
+		memcpy(fBounceBuffer, buffer, length);
+
+	// Multi-block transfers use ADMA2 as on Linux, so that the controller
+	// never has to stop SDCLK between blocks for a late PIO reader. After
+	// an ADMA error, PIO is used for the rest of the session.
+	int dataMode = kDataModePio;
+	if (blockCount > 1 && !fSdioAdmaFailed
+		&& fRegisters->capabilities.AdvancedDMA())
+		dataMode = kDataModeAdma2;
+
+	status_t status = _TransferChunk(SDIO_IO_RW_EXTENDED, argument,
+		blockCount, blockSize, isWrite, dataMode, kStopModeSingle,
+		fBouncePhysical, dataMode == kDataModePio ? fBounceBuffer : NULL,
+		kTransferTimeout);
+	if (status != B_OK && dataMode == kDataModeAdma2
+		&& fLastAdmaError != 0) {
+		fSdioAdmaFailed = true;
+		ERROR("SDIO: ADMA error %02" B_PRIx32 ", using PIO from now on\n",
+			fLastAdmaError);
+	}
+	if (status != B_OK) {
+		TRACE("CMD53 %08" B_PRIx32 " (%" B_PRIu32 " x %" B_PRIu32 ") failed: "
+			"%s\n", argument, blockCount, blockSize, strerror(status));
+		return status;
+	}
+
+	if (!isWrite)
+		memcpy(buffer, fBounceBuffer, length);
+	return B_OK;
+}
+
+
+void
+SdhciBus::SetCardInterrupt(void (*handler)(void*), void* cookie)
+{
+	// Mask the interrupt before the handler goes away. The interrupt
+	// handler calls it with fCardInterruptLock held, so once the lock was
+	// taken here, it does not run on any CPU and will not be called again.
+	if (handler == NULL) {
+		fRegisters->interrupt_signal_enable &= ~SDHCI_INT_CARD_STATUS;
+		fRegisters->interrupt_status_enable &= ~SDHCI_INT_CARD_STATUS;
+	}
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&fCardInterruptLock);
+	fCardInterruptHandler = handler;
+	fCardInterruptCookie = cookie;
+	release_spinlock(&fCardInterruptLock);
+	restore_interrupts(state);
+
+	if (handler != NULL)
+		EnableInterrupts(SDHCI_INT_CARD_STATUS);
 }
 
 
@@ -1715,6 +2038,21 @@ SdhciBus::HandleInterrupt()
 
 		fRegisters->interrupt_status = SDHCI_INT_CARD_INS;
 		TRACE("Card presence interrupt handled\n");
+	}
+
+	// SDIO card interrupt. It is level triggered in the card: mask it until
+	// the function driver has cleared the source and enables it again.
+	if ((intmask & SDHCI_INT_CARD_STATUS) != 0) {
+		fRegisters->interrupt_signal_enable &= ~SDHCI_INT_CARD_STATUS;
+		fRegisters->interrupt_status_enable &= ~SDHCI_INT_CARD_STATUS;
+		// HandleInterrupt() also runs in the poller thread of a controller
+		// without a usable IRQ, with interrupts enabled.
+		cpu_status state = disable_interrupts();
+		acquire_spinlock(&fCardInterruptLock);
+		if (fCardInterruptHandler != NULL)
+			fCardInterruptHandler(fCardInterruptCookie);
+		release_spinlock(&fCardInterruptLock);
+		restore_interrupts(state);
 	}
 
 	// handling command interrupt
@@ -1987,6 +2325,23 @@ set_timing(void* controller, int timing, uint32_t flags)
 {
 	SdhciBus* bus = (SdhciBus*)controller;
 	return bus->SetTiming(timing, flags);
+}
+
+
+status_t
+transfer_io(void* controller, uint32_t argument, bool isWrite, void* buffer,
+	uint32_t blockCount, uint32_t blockSize)
+{
+	SdhciBus* bus = (SdhciBus*)controller;
+	return bus->TransferIO(argument, isWrite, buffer, blockCount, blockSize);
+}
+
+
+void
+set_card_interrupt(void* controller, void (*handler)(void*), void* cookie)
+{
+	SdhciBus* bus = (SdhciBus*)controller;
+	bus->SetCardInterrupt(handler, cookie);
 }
 
 

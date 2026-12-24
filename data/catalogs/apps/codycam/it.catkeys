@@ -63,7 +63,7 @@ upload client name expected	CodyCam		nome del client di trasmissione non indicat
 Every 15 seconds	CodyCam		Ogni 15 secondi
 Error getting initial latency for the capture node	CodyCam		Calcolo della latenza iniziale per il nodo di cattura non riuscito
 password	CodyCam		password
-Local	CodyCam		Localizzazione
+Local	CodyCam		Locale
 Stop video	CodyCam		Arresta il video
 Last Capture: 	VideoConsumer.cpp		Ultima Cattura: 
 Rate:	CodyCam		Fotogrammi per secondo:
@@ -86,3 +86,15 @@ Logging in…	VideoConsumer.cpp		Autenticazione…
 CodyCam	System name		Utility CodyCam
 Error writing output file	VideoConsumer.cpp		Errore di scrittura del file di uscita
 Capture controls	CodyCam		Controlli di cattura
+No camera found.\n\nConnect a webcam and choose "Try again". If it is already connected, restarting the media services in the Media preferences can help.	CodyCam		Nessuna webcam trovata.\n\nCollega una webcam e scegli "Riprova". Se è già collegata, può aiutare riavviare i servizi media dalle preferenze Media.
+No camera found	CodyCam		Nessuna webcam trovata
+Take picture now	CodyCam		Scatta ora
+Camera	CodyCam		Webcam
+Resolution	CodyCam		Risoluzione
+Media preferences…	CodyCam		Preferenze Media…
+Try again	CodyCam		Riprova
+Folder:	CodyCam		Salva in:
+picture folder expected	CodyCam		attesa la cartella delle foto
+camera name expected	CodyCam		atteso il nome della webcam
+Cannot create the folder %s	VideoConsumer.cpp		Impossibile creare la cartella %s
+Saved %s	VideoConsumer.cpp		Salvata %s

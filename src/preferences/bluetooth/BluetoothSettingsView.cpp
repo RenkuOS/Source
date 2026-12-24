@@ -202,9 +202,14 @@ BluetoothSettingsView::MessageReceived(BMessage* message)
 
 			BString friendlyName = fFriendlyName->Text();
 
-			BMenuItem* item = fLocalDevicesMenu->FindItem(ActiveLocalDevice->GetFriendlyName());
-			item->SetLabel(friendlyName);
-			item->SetMarked(true);
+			// Look the item up by its device, not by its label: the name the
+			// controller reports now does not have to be the one the menu
+			// was built with, for instance after the dongle was replugged.
+			BMenuItem* item = _LocalDeviceItem(ActiveLocalDevice);
+			if (item != NULL) {
+				item->SetLabel(friendlyName);
+				item->SetMarked(true);
+			}
 
 			ActiveLocalDevice->SetFriendlyName(friendlyName);
 
@@ -284,6 +289,24 @@ BluetoothSettingsView::_BuildLocalDevicesMenu()
 		}
 	}
 }
+
+BMenuItem*
+BluetoothSettingsView::_LocalDeviceItem(LocalDevice* lDevice)
+{
+	for (int32 i = 0; i < fLocalDevicesMenu->CountItems(); i++) {
+		BMenuItem* item = fLocalDevicesMenu->ItemAt(i);
+		LocalDevice* itemDevice;
+		if (item->Message() != NULL
+			&& item->Message()->FindPointer("LocalDevice",
+				(void**)&itemDevice) == B_OK
+			&& itemDevice == lDevice) {
+			return item;
+		}
+	}
+
+	return NULL;
+}
+
 
 void
 BluetoothSettingsView::_MarkLocalDevice(LocalDevice* lDevice)

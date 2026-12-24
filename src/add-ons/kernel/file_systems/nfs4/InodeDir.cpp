@@ -184,7 +184,10 @@ Inode::ReadDirUp(struct dirent* de, uint32 pos, uint32 size)
 			if (result != B_OK)
 				return result;
 
-			fileId = values[0].fData.fValue64;
+			if (count == 0 || values[0].fAttribute != FATTR4_FILEID)
+				fileId = fFileSystem->AllocFileId();
+			else
+				fileId = values[0].fData.fValue64;
 			delete[] values;
 		} else
 			fileId = fFileSystem->AllocFileId();

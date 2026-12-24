@@ -24,6 +24,7 @@ system_time(void)
 {
 	uint64 timeBase = __ppc_get_time_base();
 
-	uint32 cv = *sConversionFactor;
+	// The kernel can request a timestamp before arch_rtc_init().
+	uint32 cv = sConversionFactor ? *sConversionFactor : 0;
 	return (timeBase >> 32) * cv + (((timeBase & 0xffffffff) * cv) >> 32);
 }

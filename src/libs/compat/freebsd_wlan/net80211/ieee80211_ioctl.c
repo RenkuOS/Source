@@ -234,7 +234,52 @@ ieee80211_ioctl_getstastats(struct ieee80211vap *vap, struct ieee80211req *ireq)
 struct scanreq {
 	struct ieee80211req_scan_result *sr;
 	size_t space;
+	const struct ieee80211_scan_state *ss;
+	const struct ieee80211vap *vap;
+	int matchpass;		/* 1: only wanted SSIDs, 0: only the rest */
 };
+
+static int
+scan_entry_ssid_is(const struct ieee80211_scan_entry *se,
+    const uint8_t *ssid, int len)
+{
+	return len > 0 && len == se->se_ssid[1] &&
+	    memcmp(ssid, se->se_ssid + 2, len) == 0;
+}
+
+/*
+ * Whether this entry carries an SSID the reader wants: one from the last
+ * scan request, the vap's desired SSID, or the SSID of the BSS it is
+ * associated with. Those are returned first, so that a reader with a
+ * buffer too small for a crowded scan cache (wpa_supplicant uses 24 KB)
+ * still sees its networks. The vap's own SSIDs matter because any program
+ * may start a wildcard scan, which clears the requested SSIDs; if the
+ * current BSS then falls outside wpa_supplicant's buffer in two scans,
+ * wpa_supplicant forgets it and roams away.
+ */
+static int
+scan_entry_wanted(const struct scanreq *req,
+    const struct ieee80211_scan_entry *se)
+{
+	const struct ieee80211_scan_state *ss = req->ss;
+	const struct ieee80211vap *vap = req->vap;
+	int i;
+
+	for (i = 0; i < ss->ss_nssid; i++) {
+		if (scan_entry_ssid_is(se, ss->ss_ssid[i].ssid,
+		    ss->ss_ssid[i].len))
+			return 1;
+	}
+	for (i = 0; i < vap->iv_des_nssid; i++) {
+		if (scan_entry_ssid_is(se, vap->iv_des_ssid[i].ssid,
+		    vap->iv_des_ssid[i].len))
+			return 1;
+	}
+	if (vap->iv_bss != NULL && scan_entry_ssid_is(se,
+	    vap->iv_bss->ni_essid, vap->iv_bss->ni_esslen))
+		return 1;
+	return 0;
+}
 
 static size_t
 scan_space(const struct ieee80211_scan_entry *se, int *ielen)
@@ -268,6 +313,9 @@ get_scan_result(void *arg, const struct ieee80211_scan_entry *se)
 	struct ieee80211req_scan_result *sr;
 	int ielen, len, nr, nxr;
 	uint8_t *cp;
+
+	if (scan_entry_wanted(req, se) != req->matchpass)
+		return;
 
 	len = scan_space(se, &ielen);
 	if (len > req->space)
@@ -337,6 +385,11 @@ ieee80211_ioctl_getscanresults(struct ieee80211vap *vap,
 		if (p == NULL)
 			return ENOMEM;
 		req.sr = p;
+		req.ss = vap->iv_ic->ic_scan;
+		req.vap = vap;
+		req.matchpass = 1;
+		ieee80211_scan_iterate(vap, get_scan_result, &req);
+		req.matchpass = 0;
 		ieee80211_scan_iterate(vap, get_scan_result, &req);
 		ireq->i_len = space - req.space;
 		error = copyout(p, ireq->i_data, ireq->i_len);
@@ -469,8 +522,8 @@ getstainfo_common(struct ieee80211vap *vap, struct ieee80211req *ireq,
 		    &req);
 	} else
 		get_sta_space(&req, ni);
-	if (req.space > ireq->i_len)
-		req.space = ireq->i_len;
+	if (req.space > ireq->i_len - off)
+		req.space = ireq->i_len - off;
 	if (req.space > 0) {
 		space = req.space;
 		/* XXX IEEE80211_M_WAITOK after driver lock released */

@@ -22,6 +22,7 @@
 #include <arch_mmu.h>
 #include <kernel.h>
 
+#include "machine.h"
 #include "support.h"
 
 
@@ -32,6 +33,8 @@
 //		11 - read only
 #define PAGE_READ_ONLY	0x01
 #define PAGE_READ_WRITE	0x02
+
+#define EXCEPTION_VECTOR_SIZE (2 * B_PAGE_SIZE)
 
 // NULL is actually a possible physical address...
 //#define PHYSINVAL ((void *)-1)
@@ -188,17 +191,36 @@ is_physical_allocated(void *address, size_t size)
 
 
 static bool
-is_physical_memory(void *address, size_t size)
+is_physical_memory(void *address, size_t size = 1)
 {
 	return is_address_range_covered(gKernelArgs.physical_memory_range,
 		gKernelArgs.num_physical_memory_ranges, (addr_t)address, size);
 }
 
 
-static bool
-is_physical_memory(void *address)
+static status_t
+reserve_firmware_memory(void* address, size_t size)
 {
-	return is_physical_memory(address, 1);
+	// A translation can start outside RAM and still cover RAM pages.
+	// Reserve just the RAM that map_range() will map, including partial pages.
+	uint64 start = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
+	uint64 end = start + ROUNDUP((uint64)size, B_PAGE_SIZE);
+	if (end > (uint64)UINT32_MAX + 1 || size > UINT32_MAX - (B_PAGE_SIZE - 1))
+		return B_BAD_VALUE;
+
+	for (uint32 i = 0; i < gKernelArgs.num_physical_memory_ranges; i++) {
+		const addr_range& range = gKernelArgs.physical_memory_range[i];
+		uint64 base = max_c(start, range.start);
+		uint64 limit = min_c(end, range.start + range.size);
+		if (base >= limit)
+			continue;
+
+		status_t error = insert_physical_allocated_range(base, limit - base);
+		if (error != B_OK)
+			return error;
+	}
+
+	return B_OK;
 }
 
 
@@ -206,6 +228,10 @@ static void
 fill_page_table_entry(page_table_entry *entry, uint32 virtualSegmentID,
 	void *virtualAddress, void *physicalAddress, uint8 mode, bool secondaryHash)
 {
+	// With Ks=0 and Kp=1, PP=0 gives supervisor-only access.
+	if ((addr_t)virtualAddress >= KERNEL_BASE)
+		mode &= ~0x3;
+
 	// lower 32 bit - set at once
 	((uint32 *)entry)[1]
 		= (((uint32)physicalAddress / B_PAGE_SIZE) << 12) | mode;
@@ -281,6 +307,46 @@ map_range(void *virtualAddress, void *physicalAddress, size_t size, uint8 mode)
 }
 
 
+static bool
+is_openbios_mac()
+{
+	const uint32 flags = MACHINE_MAC | MACHINE_QEMU;
+	return (gMachine & flags) == flags;
+}
+
+
+static status_t
+map_openbios_devices()
+{
+	// OpenBIOS accesses the SCC and ATA registers through the MacIO PCI BAR,
+	// but doesn't include that range in the MMU translations property.
+	intptr_t node = of_finddevice("mac-io");
+	uint32 bar[5];
+	if (node == OF_FAILED || of_getprop(node, "assigned-addresses", bar,
+			sizeof(bar)) != sizeof(bar) || bar[1] != 0 || bar[3] != 0) {
+		return B_ERROR;
+	}
+
+	addr_t base = bar[2];
+	size_t size = bar[4];
+	uint64 freeBase;
+	if (size == 0 || base + size < base || (base | size) % B_PAGE_SIZE != 0
+		|| !get_free_address_range(gKernelArgs.physical_memory_range,
+			gKernelArgs.num_physical_memory_ranges, base, size, &freeBase)
+		|| freeBase != base
+		|| is_virtual_allocated((void*)base, size)
+		|| insert_virtual_allocated_range(base, size) != B_OK
+		|| insert_virtual_range_to_keep((void*)base, size) != B_OK) {
+		return B_ERROR;
+	}
+
+	const uint8 mode = 0x20 | 0x08 | PAGE_READ_WRITE;
+		// Cache-inhibited, guarded I/O.
+	map_range((void*)base, (void*)base, size, mode);
+	return B_OK;
+}
+
+
 static status_t
 find_allocated_ranges(void *oldPageTable, void *pageTable,
 	page_table_entry_group **_physicalPageTable, void **_exceptionHandlers)
@@ -311,20 +377,24 @@ find_allocated_ranges(void *oldPageTable, void *pageTable,
 	}
 	length = length / sizeof(struct translation_map);
 	uint32 total = 0;
+	bool identityCode = false;
+	bool identityStack = false;
 	dprintf("found %d translations\n", length);
 
 	for (int i = 0; i < length; i++) {
 		struct translation_map *map = &translations[i];
 		bool keepRange = true;
+		if (map->virtual_address == map->physical_address) {
+			addr_t base = (addr_t)map->virtual_address;
+			identityCode |= (addr_t)&arch_mmu_init - base < (size_t)map->length;
+			identityStack |= (addr_t)&translations - base < (size_t)map->length;
+		}
 		TRACE("%i: map: %p, length %d -> physical: %p, mode %d\n", i,
 			map->virtual_address, map->length,
 			map->physical_address, map->mode);
 
-		// insert range in physical allocated, if it points to physical memory
-
-		if (is_physical_memory(map->physical_address)
-			&& insert_physical_allocated_range((addr_t)map->physical_address,
-				map->length) != B_OK) {
+		if (reserve_firmware_memory(map->physical_address, map->length)
+			!= B_OK) {
 			dprintf("cannot map physical allocated range "
 				"(num ranges = %" B_PRIu32 ")!\n",
 				gKernelArgs.num_physical_allocated_ranges);
@@ -339,14 +409,8 @@ find_allocated_ranges(void *oldPageTable, void *pageTable,
 			keepRange = false;
 				// we keep it explicitely anyway
 		}
-		if ((addr_t)map->physical_address <= 0x100
-			&& (addr_t)map->physical_address + map->length >= 0x1000) {
-			dprintf("%i: found exception handlers at va %p\n", i,
-				map->virtual_address);
+		if (map->physical_address == NULL)
 			*_exceptionHandlers = map->virtual_address;
-			keepRange = false;
-				// we keep it explicitely anyway
-		}
 		if (map->virtual_address == oldPageTable)
 			keepRange = false;
 
@@ -381,6 +445,39 @@ find_allocated_ranges(void *oldPageTable, void *pageTable,
 		total += map->length;
 	}
 	dprintf("total size kept: %" B_PRIu32 "\n", total);
+
+	if (is_openbios_mac() && (!identityCode || !identityStack))
+		return B_ERROR;
+
+	// OpenBIOS derives its allocator base from SDR1. Reserve fresh storage
+	// below the new hash table, keeping the old heap and its pointers intact.
+	if (is_openbios_mac() && *_physicalPageTable != oldPageTable) {
+		bool found = false;
+		for (int i = 0; i < length; i++) {
+			const translation_map& map = translations[i];
+			addr_t base = (addr_t)map.physical_address;
+			size_t size = (addr_t)oldPageTable - base;
+			if (base >= (addr_t)oldPageTable || size > (size_t)map.length)
+				continue;
+
+			addr_t heap = (addr_t)*_physicalPageTable - size;
+			if (size > (addr_t)*_physicalPageTable
+				|| is_virtual_allocated((void*)heap, size)
+				|| !is_physical_memory((void*)heap, size)
+				|| is_physical_allocated((void*)heap, size)
+				|| of_claim((void*)heap, size, 0) != (void*)heap
+				|| insert_physical_allocated_range(heap, size) != B_OK
+				|| insert_virtual_allocated_range(heap, size) != B_OK) {
+				return B_ERROR;
+			}
+			memset((void*)heap, 0, size);
+			map_range((void*)heap, (void*)heap, size, PAGE_READ_WRITE);
+			found = true;
+			break;
+		}
+		if (!found)
+			return B_ERROR;
+	}
 
 	// remove the boot loader code from the virtual ranges to keep in the
 	// kernel
@@ -576,11 +673,7 @@ map_callback(struct of_arguments *args)
 	int mode = args->Argument(3);
 	intptr_t &error = args->ReturnValue(0);
 
-	// insert range in physical allocated if needed
-
-	if (is_physical_memory(physicalAddress)
-		&& insert_physical_allocated_range((addr_t)physicalAddress, length)
-			!= B_OK) {
+	if (reserve_firmware_memory(physicalAddress, length) != B_OK) {
 		error = -1;
 		return OF_FAILED;
 	}
@@ -614,14 +707,9 @@ unmap_callback(struct of_arguments *args)
 }
 
 
-static int
-translate_callback(struct of_arguments *args)
+static page_table_entry*
+lookup_page(addr_t virtualAddress)
 {
-	addr_t virtualAddress = (addr_t)args->Argument(0);
-	intptr_t &error = args->ReturnValue(0);
-	intptr_t &physicalAddress = args->ReturnValue(1);
-	intptr_t &mode = args->ReturnValue(2);
-
 	// Find page table entry for this address
 
 	uint32 virtualSegmentID
@@ -639,7 +727,7 @@ translate_callback(struct of_arguments *args)
 			&& entry->virtual_segment_id == virtualSegmentID
 			&& entry->secondary_hash == false
 			&& entry->abbr_page_index == ((virtualAddress >> 22) & 0x3f))
-			goto success;
+			return entry;
 	}
 
 	hash = page_table_entry::SecondaryHash(hash);
@@ -652,15 +740,27 @@ translate_callback(struct of_arguments *args)
 			&& entry->virtual_segment_id == virtualSegmentID
 			&& entry->secondary_hash == true
 			&& entry->abbr_page_index == ((virtualAddress >> 22) & 0x3f))
-			goto success;
+			return entry;
 	}
 
-	// could not find the translation
-	error = B_ENTRY_NOT_FOUND;
-	return OF_FAILED;
+	return NULL;
+}
 
-success:
-	// we found the entry in question
+
+static int
+translate_callback(struct of_arguments *args)
+{
+	addr_t virtualAddress = (addr_t)args->Argument(0);
+	intptr_t &error = args->ReturnValue(0);
+	intptr_t &physicalAddress = args->ReturnValue(1);
+	intptr_t &mode = args->ReturnValue(2);
+
+	page_table_entry* entry = lookup_page(virtualAddress);
+	if (entry == NULL) {
+		error = B_ENTRY_NOT_FOUND;
+		return OF_FAILED;
+	}
+
 	physicalAddress = (int)(entry->physical_page_number * B_PAGE_SIZE);
 	mode = (entry->write_through << 6)		// WIMGxPP
 		| (entry->caching_inhibited << 5)
@@ -724,6 +824,45 @@ arch_set_callback(void)
 	}
 	TRACE("old callback = %p; new callback = %p\n", oldCallback, callback);
 
+	return B_OK;
+}
+
+
+static status_t
+map_exception_vectors(void* handlers)
+{
+	// Firmware may map all, part or none of the vector area. Check each
+	// page before extending the mapping, even for split translations.
+	addr_t base = (addr_t)handlers;
+	if (base % B_PAGE_SIZE != 0 || base + EXCEPTION_VECTOR_SIZE < base)
+		return B_ERROR;
+
+	for (addr_t offset = 0; offset < EXCEPTION_VECTOR_SIZE;
+			offset += B_PAGE_SIZE) {
+		page_table_entry* entry = lookup_page(base + offset);
+		if (entry != NULL) {
+			if (entry->physical_page_number != offset / B_PAGE_SIZE)
+				return B_ERROR;
+		} else if (is_virtual_allocated((void*)(base + offset), B_PAGE_SIZE)
+			|| is_physical_allocated((void*)offset, B_PAGE_SIZE)
+			|| !is_physical_memory((void*)offset, B_PAGE_SIZE)) {
+			return B_ERROR;
+		}
+	}
+
+	// The kernel creates its own area for the vectors.
+	if (insert_physical_allocated_range(0, EXCEPTION_VECTOR_SIZE) != B_OK
+		|| insert_virtual_allocated_range(base, EXCEPTION_VECTOR_SIZE) != B_OK
+		|| remove_virtual_range_to_keep(handlers, EXCEPTION_VECTOR_SIZE)
+			!= B_OK) {
+		return B_ERROR;
+	}
+
+	for (addr_t offset = 0; offset < EXCEPTION_VECTOR_SIZE;
+			offset += B_PAGE_SIZE) {
+		if (lookup_page(base + offset) == NULL)
+			map_page((void*)(base + offset), (void*)offset, PAGE_READ_WRITE);
+	}
 	return B_OK;
 }
 
@@ -826,19 +965,24 @@ arch_mmu_init(void)
 	// until we're about to take over the page table - we're mapping
 	// pages into our table using these values
 
-	for (int32 i = 0; i < 16; i++)
+	for (int32 i = 0; i < 16; i++) {
 		sSegments[i].virtual_segment_id = i;
+		sSegments[i].user_protection_key = 1;
+	}
 
 	// find already allocated ranges of physical memory
 	// and the virtual address space
 
 	page_table_entry_group *physicalTable = NULL;
-	void *exceptionHandlers = (void *)-1;
+	void *exceptionHandlers = NULL;
 	if (find_allocated_ranges(oldTable, table, &physicalTable,
 			&exceptionHandlers) != B_OK) {
 		dprintf("Error: find_allocated_ranges() failed\n");
 		return B_ERROR;
 	}
+
+	if (map_exception_vectors(exceptionHandlers) != B_OK)
+		return B_ERROR;
 
 #if 0
 	block_address_translation bats[8];
@@ -876,16 +1020,17 @@ arch_mmu_init(void)
 		physicalTable = table;
 	}
 
-	if (exceptionHandlers == (void *)-1) {
-		// TODO: create mapping for the exception handlers
-		dprintf("Error: no mapping for the exception handlers!\n");
-	}
+	if (is_openbios_mac() && map_openbios_devices() != B_OK)
+		return B_ERROR;
 
 	// Set the Open Firmware memory callback. From now on the Open Firmware
 	// will ask us for memory.
 	arch_set_callback();
 
-	// set up new page table and turn on translation again
+	// OpenBIOS uses different segment IDs. Its identity-mapped loader and
+	// stack can run in real mode while we replace both the IDs and SDR1.
+	if (is_openbios_mac())
+		set_msr(MSR_FP_AVAILABLE | MSR_MACHINE_CHECK_ENABLED);
 
 	for (uint32 i = 0; i < 16; i++) {
 		ppc_set_segment_register((void *)(i * 0x10000000), sSegments[i]);
@@ -919,7 +1064,7 @@ arch_mmu_init(void)
 	gKernelArgs.arch_args.page_table.size = tableSize;
 
 	gKernelArgs.arch_args.exception_handlers.start = (addr_t)exceptionHandlers;
-	gKernelArgs.arch_args.exception_handlers.size = B_PAGE_SIZE;
+	gKernelArgs.arch_args.exception_handlers.size = EXCEPTION_VECTOR_SIZE;
 
 	return B_OK;
 }

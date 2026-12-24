@@ -350,6 +350,12 @@ struct hci_ev_simple_pairing_complete {
 
 #define HCI_EVENT_ENHANCED_FLUSH_COMPLETE			0x39
 
+#define HCI_EVENT_USER_PASSKEY_NOTIFICATION			0x3B
+struct hci_ev_user_passkey_notification {
+	bdaddr_t	bdaddr;
+	uint32		passkey;
+} __attribute__((packed));
+
 #define HCI_EVENT_KEYPRESS_NOTIFICATION				0x3C
 
 #define HCI_EVENT_REMOTE_HOST_SUPPORTED_FEATURES_NOTIFICATION	0x3D

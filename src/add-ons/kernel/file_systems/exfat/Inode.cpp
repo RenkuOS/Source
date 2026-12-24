@@ -73,7 +73,7 @@ Inode::Inode(Volume* volume, ino_t ino)
 
 	if (fInitStatus == B_OK && ID() != 1) {
 		fInitStatus = UpdateNodeFromDisk();
-		if (!IsDirectory() && !IsSymLink()) {
+		if (fInitStatus == B_OK && !IsDirectory() && !IsSymLink()) {
 			fCache = file_cache_create(fVolume->ID(), ID(), Size());
 			fMap = file_map_create(fVolume->ID(), ID(), Size());
 		}
@@ -117,8 +117,7 @@ status_t
 Inode::UpdateNodeFromDisk()
 {
 	DirectoryIterator iterator(this);
-	iterator.LookupEntry(this);
-	return B_OK;
+	return iterator.LookupEntry(this);
 }
 
 
@@ -127,7 +126,16 @@ Inode::NextCluster(cluster_t cluster) const
 {
 	if (!IsContiguous() || IsDirectory())
 		return GetVolume()->NextCluster(cluster);
-	return cluster + 1;
+
+	uint64 endCluster = (uint64)GetVolume()->SuperBlock().ClusterCount()
+		+ EXFAT_FIRST_DATA_CLUSTER;
+	if (cluster < EXFAT_FIRST_DATA_CLUSTER || (uint64)cluster >= endCluster)
+		return EXFAT_CLUSTER_END;
+
+	cluster_t next = cluster + 1;
+	if ((uint64)next >= endCluster)
+		return EXFAT_CLUSTER_END;
+	return next;
 }
 
 

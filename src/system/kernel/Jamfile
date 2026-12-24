@@ -34,6 +34,7 @@ KernelMergeObject kernel_core.o :
 	heap.cpp
 	image.cpp
 	interrupts.cpp
+	s2idle.cpp
 	kernel_daemon.cpp
 	linkhack.c
 	listeners.cpp
@@ -47,6 +48,7 @@ KernelMergeObject kernel_core.o :
 	signal.cpp
 	system_info.cpp
 	smp.cpp
+	syscall_filter.cpp
 	syscalls.cpp
 	team.cpp
 	thread.cpp
@@ -121,7 +123,7 @@ KernelLd kernel_$(TARGET_ARCH) :
 	: $(HAIKU_TOP)/src/system/ldscripts/$(TARGET_ARCH)/kernel.ld
 	: --orphan-handling=warn -L $(HAIKU_TOP)/src/system/ldscripts/common/
 	  -Bdynamic -export-dynamic -dynamic-linker /foo/bar
-	  $(TARGET_KERNEL_PIC_LINKFLAGS) --no-undefined
+	  $(TARGET_KERNEL_PIC_LINKFLAGS) --no-undefined --hash-style=sysv
 	:
 ;
 

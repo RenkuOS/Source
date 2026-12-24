@@ -19,6 +19,9 @@
 #include "KeyboardProtocolHandler.h"
 #include "MouseProtocolHandler.h"
 #include "TabletProtocolHandler.h"
+#ifdef HID_TOUCHPAD_PROTOCOL_HANDLER
+#	include "TouchpadProtocolHandler.h"
+#endif
 
 
 ProtocolHandler::ProtocolHandler(HIDDevice *device, const char *basePath,
@@ -96,6 +99,14 @@ ProtocolHandler::AddHandlers(HIDDevice &device, ProtocolHandler *&handlerList,
 		KeyboardProtocolHandler::AddHandlers(device, *collection, handlerList);
 		JoystickProtocolHandler::AddHandlers(device, *collection, handlerList);
 		MouseProtocolHandler::AddHandlers(device, *collection, handlerList);
+#ifdef HID_TOUCHPAD_PROTOCOL_HANDLER
+		// A touchpad is a digitizer too; the tablet handler would follow only
+		// one of its contacts.
+		if (TouchpadProtocolHandler::AddHandlers(device, *collection,
+				handlerList)) {
+			continue;
+		}
+#endif
 		TabletProtocolHandler::AddHandlers(device, *collection, handlerList);
 	}
 

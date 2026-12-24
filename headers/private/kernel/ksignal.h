@@ -207,6 +207,7 @@ extern "C" {
 
 void handle_signals(Thread* thread);
 bool is_team_signal_blocked(Team* team, int signal);
+bool is_stop_signal_pending(Thread* thread);
 void signal_get_user_stack(addr_t address, stack_t* stack);
 
 status_t send_signal_to_thread_locked(Thread* thread, uint32 signalNumber,
@@ -215,6 +216,7 @@ status_t send_signal_to_thread(Thread* thread, const Signal& signal,
 	uint32 flags);
 status_t send_signal_to_thread_id(thread_id threadID, const Signal& signal,
 	uint32 flags);
+status_t send_signal_to_thread_forced(Thread* thread, const Signal& signal);
 
 status_t send_signal_to_team_locked(Team* team, uint32 signalNumber,
 	Signal* signal, uint32 flags);

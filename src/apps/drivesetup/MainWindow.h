@@ -1,5 +1,5 @@
 /*
- * Copyright 2002-2013 Haiku Inc. All rights reserved.
+ * Copyright 2002-2026, Haiku Inc. All rights reserved.
  * Distributed under the terms of the MIT license.
  *
  * Authors:
@@ -42,6 +42,7 @@ public:
 	virtual						~MainWindow();
 
 	// BWindow interface
+	virtual	thread_id			Run();
 	virtual	bool				QuitRequested();
 	virtual	void				MessageReceived(BMessage* message);
 
@@ -95,6 +96,8 @@ private:
 									partition_id selectedPartition);
 			void				_ChangeParameters(BDiskDevice* disk,
 									partition_id selectedPartition);
+			void				_Resize(BDiskDevice* disk,
+									partition_id selectedPartition);
 			float				_ColumnListViewHeight(BColumnListView* list,
 									BRow* currentRow);
 			void				_UpdateWindowZoomLimits();
@@ -125,6 +128,7 @@ private:
 
 			BMenuItem*			fCreateMenuItem;
 			BMenuItem*			fChangeMenuItem;
+			BMenuItem*			fResizeMenuItem;
 			BMenuItem*			fDeleteMenuItem;
 			BMenuItem*			fMountMenuItem;
 			BMenuItem*			fUnmountMenuItem;
@@ -134,6 +138,7 @@ private:
 			BMenu*				fFormatContextMenuItem;
 			BMenuItem*			fCreateContextMenuItem;
 			BMenuItem*			fChangeContextMenuItem;
+			BMenuItem*			fResizeContextMenuItem;
 			BMenuItem*			fDeleteContextMenuItem;
 			BMenuItem*			fMountContextMenuItem;
 			BMenuItem*			fUnmountContextMenuItem;

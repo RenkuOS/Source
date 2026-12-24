@@ -2,11 +2,11 @@ SubDir HAIKU_TOP src libs compat freebsd_network ;
 
 UseHeaders [ FDirName $(SUBDIR) ] : true ;
 UseHeaders [ FDirName $(SUBDIR) compat ] : true ;
-UsePrivateHeaders net ;
+UsePrivateHeaders drivers net ;
 UsePrivateKernelHeaders ;
 UseHeaders $(HAIKU_PRIVATE_KERNEL_HEADERS) : true ;
 
-SubDirCcFlags [ FDefines _KERNEL=1 ] ;
+SubDirCcFlags [ FDefines _KERNEL=1 ] -Wno-error=incompatible-pointer-types ;
 SubDirC++Flags [ FDefines _KERNEL=1 ] ;
 
 KernelStaticLibrary libfreebsd_network.a :
@@ -58,6 +58,10 @@ KernelStaticLibrary freebsd_usb.a :
 	usb_ethernet.c
 	usb.cpp
 	usb_util.c
+	;
+
+KernelStaticLibrary freebsd_sdio.a :
+	sdio.cpp
 	;
 
 SEARCH_SOURCE += [ FDirName $(SUBDIR) dev mii ] ;

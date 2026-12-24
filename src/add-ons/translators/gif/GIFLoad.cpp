@@ -284,6 +284,14 @@ GIFLoad::ReadGIFImageHeader()
 		fHeight = localHeight;
 	}
 
+	if (fWidth <= 0 || fHeight <= 0) {
+		if (debug) {
+			syslog(LOG_ERR, "GIFLoad::ReadGIFImageHeader() - "
+				"Invalid image dimensions %d x %d\n", fWidth, fHeight);
+		}
+		return false;
+	}
+
 	fScanLine = (uint32*)malloc(fWidth * 4);
 	if (fScanLine == NULL) {
 		if (debug) {
@@ -346,6 +354,15 @@ GIFLoad::ReadGIFImageData()
 	unsigned char codeSize;
 	if (fInput->Read(&codeSize, 1) < 1)
 		return false;
+
+	// the first code must still fit into LZ_MAX_BITS bits
+	if (codeSize >= LZ_MAX_BITS) {
+		if (debug) {
+			syslog(LOG_ERR, "GIFLoad::ReadGIFImageData() - "
+				"Invalid code size %d\n", codeSize);
+		}
+		return false;
+	}
 
 	if (codeSize > fPalette->size_in_bits) {
 		if (debug) {
@@ -413,7 +430,9 @@ GIFLoad::ReadGIFImageData()
 			//memcpy(newEntry + fOldCodeLength, fTable[fNewCode], 1);
 			newEntry[fOldCodeLength] = fTable[fNewCode][0];
 		} else {
-			// does not exist in table
+			// does not exist in table, only valid for the next free code
+			if (fNewCode != fNextCode)
+				goto bad_end;
 
 			//memcpy(newEntry, fOldCode, fOldCodeLength);
 			for (unsigned int x = 0; x < fOldCodeLength; x++)

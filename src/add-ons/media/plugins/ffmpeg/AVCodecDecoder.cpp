@@ -18,6 +18,8 @@
 #include <new>
 
 #include <assert.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <Bitmap.h>
@@ -26,6 +28,10 @@
 #include <String.h>
 
 #include "Utilities.h"
+
+extern "C" {
+	#include <libavutil/opt.h>
+}
 
 
 #undef TRACE
@@ -87,10 +93,13 @@ AVCodecDecoder::AVCodecDecoder()
 	fFrame(0),
 	fIsAudio(false),
 	fCodec(NULL),
+	fContextCodec(NULL),
 	fCodecContext(NULL),
 	fResampleContext(NULL),
 	fDecodedData(NULL),
 	fDecodedDataSizeInBytes(0),
+	fConvertTarget(NULL),
+	fConvertedToTarget(false),
 	fPostProcessedDecodedPicture(av_frame_alloc()),
 	fRawDecodedPicture(av_frame_alloc()),
 	fRawDecodedAudio(av_frame_alloc()),
@@ -108,10 +117,15 @@ AVCodecDecoder::AVCodecDecoder()
 	fBlockAlign(0),
 
 	fOutputColorSpace(B_NO_COLOR_SPACE),
+	fOutputWidth(0),
+	fOutputHeight(0),
 	fOutputFrameCount(0),
 	fOutputFrameRate(1.0),
 	fOutputFrameSize(0),
 	fInputFrameSize(0),
+	fOutputChannelCount(0),
+	fOutputSampleFormat(AV_SAMPLE_FMT_NONE),
+	fDecodedPixelFormat(AV_PIX_FMT_NONE),
 
 	fChunkBuffer(NULL),
 	fChunkBufferSize(0),
@@ -148,7 +162,8 @@ AVCodecDecoder::~AVCodecDecoder()
 
 	av_frame_free(&fPostProcessedDecodedPicture);
 	av_frame_free(&fRawDecodedPicture);
-	av_free(fRawDecodedAudio->opaque);
+	if (fRawDecodedAudio != NULL)
+		av_free(fRawDecodedAudio->opaque);
 	av_frame_free(&fRawDecodedAudio);
 	if (fCodecContext != NULL) {
 		fCodecContext->extradata = NULL;
@@ -164,7 +179,7 @@ AVCodecDecoder::~AVCodecDecoder()
 		sws_freeContext(fSwsContext);
 #endif
 
-	delete[] fExtraData;
+	av_free(fExtraData);
 
 	av_packet_free(&fTempPacket);
 }
@@ -173,8 +188,11 @@ AVCodecDecoder::~AVCodecDecoder()
 void
 AVCodecDecoder::GetCodecInfo(media_codec_info* mci)
 {
-	snprintf(mci->short_name, 32, "%s", fCodec->name);
-	snprintf(mci->pretty_name, 96, "%s", fCodec->long_name);
+	// the decoder really in use, which may be the hardware one
+	const AVCodec* codec = fCodecInitDone && fContextCodec != NULL
+		? fContextCodec : fCodec;
+	snprintf(mci->short_name, 32, "%s", codec->name);
+	snprintf(mci->pretty_name, 96, "%s", codec->long_name);
 	mci->id = 0;
 	mci->sub_id = fCodec->id;
 }
@@ -187,6 +205,11 @@ AVCodecDecoder::Setup(media_format* ioEncodedFormat, const void* infoBuffer,
 	if (ioEncodedFormat->type != B_MEDIA_ENCODED_AUDIO
 		&& ioEncodedFormat->type != B_MEDIA_ENCODED_VIDEO)
 		return B_ERROR;
+
+	// Frames are allocated in the constructor, which can't report errors.
+	if (fPostProcessedDecodedPicture == NULL || fRawDecodedPicture == NULL
+			|| fRawDecodedAudio == NULL || fDecodedDataBuffer == NULL)
+	return B_NO_MEMORY;
 
 	fIsAudio = (ioEncodedFormat->type == B_MEDIA_ENCODED_AUDIO);
 	TRACE("[%c] AVCodecDecoder::Setup()\n", fIsAudio ? 'a' : 'v');
@@ -230,6 +253,13 @@ AVCodecDecoder::Setup(media_format* ioEncodedFormat, const void* infoBuffer,
 				fBlockAlign = waveFormatData->block_align;
 				TRACE("  found block align: %d\n", fBlockAlign);
 				fExtraDataSize = waveFormatData->extra_size;
+				// The extra data follows the wave_format_ex and must be
+				// within the info buffer.
+				if ((size_t)fExtraDataSize
+						> infoSize - sizeof(wave_format_ex)) {
+					TRACE("  extra size larger than the info buffer\n");
+					return B_BAD_DATA;
+				}
 				// skip the wave_format_ex from the extra data.
 				extraData = waveFormatData + 1;
 			}
@@ -243,12 +273,7 @@ AVCodecDecoder::Setup(media_format* ioEncodedFormat, const void* infoBuffer,
 		}
 		if (extraData != NULL && fExtraDataSize > 0) {
 			TRACE("AVCodecDecoder: extra data size %ld\n", infoSize);
-			delete[] fExtraData;
-			fExtraData = new(std::nothrow) char[fExtraDataSize];
-			if (fExtraData != NULL)
-				memcpy(fExtraData, infoBuffer, fExtraDataSize);
-			else
-				fExtraDataSize = 0;
+			_SetExtraData(extraData, fExtraDataSize);
 		}
 
 		fInputFormat = *ioEncodedFormat;
@@ -304,15 +329,10 @@ AVCodecDecoder::NegotiateOutputFormat(media_format* inOutFormat)
 		avcodec_free_context(&fCodecContext);
 	}
 
-	fCodecContext = avcodec_alloc_context3(fCodec);
 	fCodecInitDone = false;
-
-	system_info info;
-	get_system_info(&info);
-
-	fCodecContext->err_recognition = AV_EF_CAREFUL;
-	fCodecContext->error_concealment = 3;
-	fCodecContext->thread_count = info.cpu_count;
+	status_t status = _AllocateCodecContext(fIsAudio ? fCodec : _VideoCodec());
+	if (status != B_OK)
+		return status;
 
 	if (fIsAudio)
 		return _NegotiateAudioOutputFormat(inOutFormat);
@@ -341,6 +361,75 @@ AVCodecDecoder::Decode(void* outBuffer, int64* outFrameCount,
 // #pragma mark -
 
 
+/*!	The decoder for a video stream: the WAVE511 of the StarFive JH7110 for
+	H.264 when FFmpeg was built with it, otherwise fCodec. The hardware
+	decoder only opens when the VPU is there and free, so _OpenVideoCodec()
+	falls back to fCodec. WAVE511_DISABLE=1 in the environment skips it.
+*/
+const AVCodec*
+AVCodecDecoder::_VideoCodec() const
+{
+	if (fCodec->id != AV_CODEC_ID_H264)
+		return fCodec;
+	const char* disable = getenv("WAVE511_DISABLE");
+	if (disable != NULL && strcmp(disable, "0") != 0)
+		return fCodec;
+	const AVCodec* hardware = avcodec_find_decoder_by_name("h264_wave511");
+	return hardware != NULL ? hardware : fCodec;
+}
+
+
+status_t
+AVCodecDecoder::_AllocateCodecContext(const AVCodec* codec)
+{
+	fCodecContext = avcodec_alloc_context3(codec);
+	if (fCodecContext == NULL)
+		return B_NO_MEMORY;
+	fContextCodec = codec;
+
+	// The AVFormatReader hands over pts/dts/duration in microseconds
+	fCodecContext->pkt_timebase = av_make_q(1, 1000000);
+
+	system_info info;
+	get_system_info(&info);
+
+	fCodecContext->err_recognition = AV_EF_CAREFUL;
+	fCodecContext->error_concealment = 3;
+	fCodecContext->thread_count = info.cpu_count;
+	return B_OK;
+}
+
+
+/*!	Opens fCodecContext; when that was the hardware decoder and it cannot
+	open (busy, no driver, no firmware, a stream it does not support), the
+	context is made again for the software decoder.
+*/
+status_t
+AVCodecDecoder::_OpenVideoCodec()
+{
+	if (avcodec_open2(fCodecContext, fContextCodec, NULL) >= 0) {
+		if (fContextCodec != fCodec) {
+			TRACE("AVCodecDecoder: %s instead of %s\n", fContextCodec->name,
+				fCodec->name);
+		}
+		return B_OK;
+	}
+	if (fContextCodec == fCodec)
+		return B_ERROR;
+
+	fCodecContext->extradata = NULL;
+		// fExtraData, which is ours
+	avcodec_free_context(&fCodecContext);
+	status_t status = _AllocateCodecContext(fCodec);
+	if (status != B_OK)
+		return status;
+	_ApplyEssentialVideoContainerPropertiesToContext();
+	if (avcodec_open2(fCodecContext, fCodec, NULL) < 0)
+		return B_ERROR;
+	return B_OK;
+}
+
+
 void
 AVCodecDecoder::_ResetTempPacket()
 {
@@ -362,6 +451,18 @@ static void
 set_channel_count(AVCodecContext* context, int count)
 {
 	context->ch_layout.nb_channels = count;
+}
+
+
+/*!	Returns whether a decoded audio frame has the negotiated channel count
+	and sample format, that the output buffer sizes are based on.
+*/
+static bool
+audio_frame_matches(const AVFrame* frame, int channelCount,
+	AVSampleFormat sampleFormat)
+{
+	return frame->ch_layout.nb_channels == channelCount
+		&& frame->format == sampleFormat;
 }
 
 
@@ -391,11 +492,24 @@ AVCodecDecoder::_NegotiateAudioOutputFormat(media_format* inOutFormat)
 	fDecodedDataBufferOffset = 0;
 	fDecodedDataBufferSize = 0;
 
+	// The output sizes are negotiated anew; fDecodedData is allocated for
+	// them on the next decode.
+	fOutputChannelCount = 0;
+	free(fDecodedData);
+	fDecodedData = NULL;
+	fDecodedDataSizeInBytes = 0;
+	fRawDecodedAudio->linesize[0] = 0;
+
 	_ResetTempPacket();
 
 	status_t statusOfDecodingFirstFrameChunk = _DecodeNextAudioFrameChunk();
 	if (statusOfDecodingFirstFrameChunk != B_OK) {
 		TRACE("[a] decoding first audio frame chunk failed\n");
+		return B_ERROR;
+	}
+
+	if (get_channel_count(fCodecContext) < 1) {
+		TRACE("[a] no channels\n");
 		return B_ERROR;
 	}
 
@@ -428,6 +542,11 @@ AVCodecDecoder::_NegotiateAudioOutputFormat(media_format* inOutFormat)
 	// Initialize variables needed to manage decoding as much audio frames as
 	// needed to fill the buffer_size.
 	fOutputFrameSize = sampleSize * outputAudioFormat.channel_count;
+	if (fOutputFrameSize <= 0
+		|| outputAudioFormat.buffer_size < (size_t)fOutputFrameSize) {
+		TRACE("  invalid output frame size\n");
+		return B_ERROR;
+	}
 	fOutputFrameCount = outputAudioFormat.buffer_size / fOutputFrameSize;
 	fOutputFrameRate = outputAudioFormat.frame_rate;
 	if (av_sample_fmt_is_planar(fCodecContext->sample_fmt))
@@ -440,8 +559,20 @@ AVCodecDecoder::_NegotiateAudioOutputFormat(media_format* inOutFormat)
 	if (fRawDecodedAudio->opaque == NULL)
 		return B_NO_MEMORY;
 
+	// From now on, decoded frames must keep this layout, or they would not
+	// fit the buffers sized for it.
+	fOutputChannelCount = outputAudioFormat.channel_count;
+	fOutputSampleFormat = fCodecContext->sample_fmt;
+	if (fDecodedDataBufferSize > 0
+		&& !audio_frame_matches(fDecodedDataBuffer, fOutputChannelCount,
+			fOutputSampleFormat)) {
+		TRACE("  first audio frame does not match the codec context\n");
+		return B_ERROR;
+	}
+
+	// sets the passed pointer to NULL
+	swr_free(&fResampleContext);
 	if (av_sample_fmt_is_planar(fCodecContext->sample_fmt)) {
-		fResampleContext = NULL;
 		swr_alloc_set_opts2(&fResampleContext,
 			&fCodecContext->ch_layout,
 			fCodecContext->request_sample_fmt,
@@ -478,7 +609,7 @@ AVCodecDecoder::_NegotiateVideoOutputFormat(media_format* inOutFormat)
 		// to _DecodeNextVideoFrame() will update the essential video format
 		// properties accordingly regardless of the settings here.
 
-	if (avcodec_open2(fCodecContext, fCodec, NULL) < 0) {
+	if (_OpenVideoCodec() != B_OK) {
 		TRACE("avcodec_open() failed to init codec!\n");
 		return B_ERROR;
 	}
@@ -504,9 +635,18 @@ AVCodecDecoder::_NegotiateVideoOutputFormat(media_format* inOutFormat)
 	fFormatConversionFunc = 0;
 #endif
 
+	fOutputWidth = 0;
+	fOutputHeight = 0;
+
 	free(fChunkBuffer);
 	fChunkBuffer = NULL;
 	fChunkBufferSize = 0;
+
+	// The first decoded frame sets the frame size and fDecodedData anew.
+	fDecodedPixelFormat = AV_PIX_FMT_NONE;
+	free(fDecodedData);
+	fDecodedData = NULL;
+	fDecodedDataSizeInBytes = 0;
 
 	_ResetTempPacket();
 
@@ -613,6 +753,10 @@ AVCodecDecoder::_DecodeAudio(void* outBuffer, int64* outFrameCount,
 	TRACE_AUDIO("AVCodecDecoder::_DecodeAudio(audio start_time %.6fs)\n",
 		mediaHeader->start_time / 1000000.0);
 
+	// The output format was not negotiated successfully
+	if (fOutputChannelCount == 0)
+		return B_NO_INIT;
+
 	status_t audioDecodingStatus
 		= fDecodedDataSizeInBytes > 0 ? B_OK : _DecodeNextAudioFrame();
 
@@ -650,15 +794,25 @@ status_t
 AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	media_header* mediaHeader, media_decode_info* info)
 {
-	status_t videoDecodingStatus
-		= fDecodedDataSizeInBytes > 0 ? B_OK : _DecodeNextVideoFrame();
+	// A frame decoded now can be converted straight into outBuffer, which
+	// saves a copy of the whole picture (about 11 ms for 1080p on a JH7110);
+	// the one decoded while negotiating the format is in fDecodedData.
+	bool decodeNow = fDecodedDataSizeInBytes == 0;
+	status_t videoDecodingStatus = B_OK;
+	if (decodeNow) {
+		fConvertTarget = static_cast<uint8_t*>(outBuffer);
+		fConvertedToTarget = false;
+		videoDecodingStatus = _DecodeNextVideoFrame();
+		fConvertTarget = NULL;
+	}
 
 	if (videoDecodingStatus != B_OK)
 		return videoDecodingStatus;
 
 	*outFrameCount = 1;
 	*mediaHeader = fHeader;
-	memcpy(outBuffer, fDecodedData, mediaHeader->size_used);
+	if (!decodeNow || !fConvertedToTarget)
+		memcpy(outBuffer, fDecodedData, mediaHeader->size_used);
 
 	fDecodedDataSizeInBytes = 0;
 
@@ -822,9 +976,11 @@ AVCodecDecoder::_ApplyEssentialAudioContainerPropertiesToContext()
 	// the infoBuffer passed to GetStreamInfo(). I think this may be why
 	// the code below was added.
 	if (fInputFormat.MetaDataSize() > 0) {
-		fCodecContext->extradata = static_cast<uint8_t*>(
-			const_cast<void*>(fInputFormat.MetaData()));
-		fCodecContext->extradata_size = fInputFormat.MetaDataSize();
+		// FFmpeg needs zeroed padding after the extra data, which the meta
+		// data does not have, so give it a padded copy.
+		_SetExtraData(fInputFormat.MetaData(), fInputFormat.MetaDataSize());
+		fCodecContext->extradata = reinterpret_cast<uint8_t*>(fExtraData);
+		fCodecContext->extradata_size = fExtraDataSize;
 	}
 
 	TRACE("  bit_rate %" PRId64 ", sample_rate %d, channels %d, block_align %d, "
@@ -834,6 +990,32 @@ AVCodecDecoder::_ApplyEssentialAudioContainerPropertiesToContext()
 		fCodecContext->ch_layout.nb_channels,
 		fCodecContext->block_align,
 		fCodecContext->extradata_size);
+}
+
+
+/*!	\brief Replaces fExtraData with a copy of the given data followed by
+		AV_INPUT_BUFFER_PADDING_SIZE zeroed bytes, as FFmpeg requires.
+
+	On failure fExtraData is NULL and fExtraDataSize is 0.
+*/
+void
+AVCodecDecoder::_SetExtraData(const void* data, size_t size)
+{
+	av_free(fExtraData);
+	fExtraData = NULL;
+	fExtraDataSize = 0;
+
+	if (data == NULL || size == 0
+		|| size > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
+		return;
+
+	fExtraData = static_cast<char*>(
+		av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE));
+	if (fExtraData == NULL)
+		return;
+
+	memcpy(fExtraData, data, size);
+	fExtraDataSize = size;
 }
 
 
@@ -947,7 +1129,7 @@ AVCodecDecoder::_MoveAudioFramesToRawDecodedAudioAndUpdateStartTimes()
 	// Some decoders do not support format conversion on themselves, or use
 	// "planar" audio (each channel separated instead of interleaved samples).
 	// In that case, we use swresample to convert the data
-	if (av_sample_fmt_is_planar(fCodecContext->sample_fmt)) {
+	if (av_sample_fmt_is_planar(fOutputSampleFormat)) {
 #if 0
 		const uint8_t* ptr[8];
 		for (int i = 0; i < 8; i++) {
@@ -976,8 +1158,8 @@ AVCodecDecoder::_MoveAudioFramesToRawDecodedAudioAndUpdateStartTimes()
 		uintptr_t out = (uintptr_t)fRawDecodedAudio->data[0];
 		int32 offset = fDecodedDataBufferOffset;
 		for (int i = 0; i < frames; i++) {
-			for (int j = 0; j < get_channel_count(fCodecContext); j++) {
-				memcpy((void*)out, fDecodedDataBuffer->data[j]
+			for (int j = 0; j < fOutputChannelCount; j++) {
+				memcpy((void*)out, fDecodedDataBuffer->extended_data[j]
 					+ offset, fInputFrameSize);
 				out += fInputFrameSize;
 			}
@@ -1062,11 +1244,15 @@ AVCodecDecoder::_DecodeNextAudioFrameChunk()
 	while (fDecodedDataBufferSize == 0) {
 		status_t loadingChunkStatus
 			= _LoadNextChunkIfNeededAndAssignStartTime();
+		if (loadingChunkStatus == B_LAST_BUFFER_ERROR)
+			return _FlushAudioFramesFromDecoderBuffer();
 		if (loadingChunkStatus != B_OK)
 			return loadingChunkStatus;
 
 		status_t decodingStatus
 			= _DecodeSomeAudioFramesIntoEmptyDecodedDataBuffer();
+		if (decodingStatus == B_MISMATCHED_VALUES)
+			return decodingStatus;
 		if (decodingStatus != B_OK) {
 			// Assume the audio decoded until now is broken so replace it with
 			// some silence.
@@ -1088,6 +1274,48 @@ AVCodecDecoder::_DecodeNextAudioFrameChunk()
 		fAudioDecodeError = false;
 	}
 
+	return B_OK;
+}
+
+
+/*!	\brief Gets the audio frames the decoder still holds once there are no
+		more chunks, and stores the next of them in the fDecodedDataBuffer.
+
+	Some decoders hold decoded frames back, frame-threaded ones (FLAC, for
+	example) at least one per thread. Without this, the end of the stream
+	would be lost.
+
+	\returns B_OK One more chunk of audio frames is in fDecodedDataBuffer.
+	\returns B_LAST_BUFFER_ERROR The decoder holds no more audio frames.
+*/
+status_t
+AVCodecDecoder::_FlushAudioFramesFromDecoderBuffer()
+{
+	assert(fDecodedDataBufferSize == 0);
+
+	// Tell the decoder that no more data follows. After the first time,
+	// this fails with AVERROR_EOF, which changes nothing.
+	avcodec_send_packet(fCodecContext, NULL);
+
+	av_frame_unref(fDecodedDataBuffer);
+	fDecodedDataBufferOffset = 0;
+
+	if (avcodec_receive_frame(fCodecContext, fDecodedDataBuffer) != 0
+		|| fDecodedDataBuffer->nb_samples <= 0) {
+		return B_LAST_BUFFER_ERROR;
+	}
+
+	// a frame held back by the decoder is checked like any other
+	if (fOutputChannelCount > 0
+		&& !audio_frame_matches(fDecodedDataBuffer, fOutputChannelCount,
+			fOutputSampleFormat)) {
+		fprintf(stderr, "AVCodecDecoder: audio format changed while "
+			"draining, stopping\n");
+		av_frame_unref(fDecodedDataBuffer);
+		return B_LAST_BUFFER_ERROR;
+	}
+
+	fDecodedDataBufferSize = fDecodedDataBuffer->nb_samples;
 	return B_OK;
 }
 
@@ -1153,7 +1381,20 @@ AVCodecDecoder::_DecodeSomeAudioFramesIntoEmptyDecodedDataBuffer()
 	if (fDecodedDataBufferSize < 0)
 		fDecodedDataBufferSize = 0;
 
-	if (error == 0)
+	// A change of the channel count or sample format would overrun the
+	// buffers sized for the negotiated output format.
+	if (fDecodedDataBufferSize > 0 && fOutputChannelCount > 0
+		&& !audio_frame_matches(fDecodedDataBuffer, fOutputChannelCount,
+			fOutputSampleFormat)) {
+		fprintf(stderr, "AVCodecDecoder: audio format changed while "
+			"decoding, stopping\n");
+		fDecodedDataBufferSize = 0;
+		return B_MISMATCHED_VALUES;
+	}
+
+	// Don't return an error for EAGAIN (just like we do above)
+	// The caller will loop and feed the next chunk
+	if (error == 0 || error == AVERROR(EAGAIN))
 		return B_OK;
 	else
 		return B_ERROR;
@@ -1497,6 +1738,30 @@ AVCodecDecoder::_CopyChunkToChunkBufferAndAddPadding(const void* chunk,
 status_t
 AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 {
+	// TODO: we should support size changes
+	// fDecodedData, the color conversion and the caller's buffer are all
+	// sized for the first frame: a later frame must have its size and format.
+	if (fOutputWidth == 0 || fOutputHeight == 0) {
+		if (fRawDecodedPicture->width <= 0 || fRawDecodedPicture->height <= 0)
+			return B_BAD_DATA;
+		fOutputWidth = fRawDecodedPicture->width;
+		fOutputHeight = fRawDecodedPicture->height;
+		fDecodedPixelFormat
+			= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+	} else if (fRawDecodedPicture->width != fOutputWidth
+		|| fRawDecodedPicture->height != fOutputHeight) {
+		fprintf(stderr,
+			"AVCodecDecoder: video size changed from %dx%d to "
+			"%dx%d mid-stream, not supported\n", (int)fOutputWidth,
+			(int)fOutputHeight, fRawDecodedPicture->width,
+			fRawDecodedPicture->height);
+		return B_LAST_BUFFER_ERROR;
+	} else if (fRawDecodedPicture->format != fDecodedPixelFormat) {
+		fprintf(stderr, "AVCodecDecoder: video pixel format changed "
+			"mid-stream, not supported\n");
+		return B_LAST_BUFFER_ERROR;
+	}
+
 	_UpdateMediaHeaderForVideoFrame();
 	status_t postProcessStatus = _DeinterlaceAndColorConvertVideoFrame();
 	if (postProcessStatus != B_OK)
@@ -1644,27 +1909,25 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 
 		if (av_image_alloc(deinterlacedPicture.data,
 				deinterlacedPicture.linesize, displayWidth, displayHeight,
-				fCodecContext->pix_fmt, 1) < 0)
+				fDecodedPixelFormat, 1) < 0)
 			return B_NO_MEMORY;
 
 		// deinterlace implemented using avfilter
 		_ProcessFilterGraph(&deinterlacedPicture, &rawPicture,
-			fCodecContext->pix_fmt, displayWidth, displayHeight);
+			fDecodedPixelFormat, displayWidth, displayHeight);
 		useDeinterlacedPicture = true;
 	}
 
 	// Some decoders do not set pix_fmt until they have decoded 1 frame
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 	if (fSwsContext == NULL) {
-		fSwsContext = sws_getContext(displayWidth, displayHeight,
-			fCodecContext->pix_fmt, displayWidth, displayHeight,
-			colorspace_to_pixfmt(fOutputColorSpace),
-			SWS_FAST_BILINEAR, NULL, NULL, NULL);
+		fSwsContext = _CreateSwsContext(displayWidth, displayHeight,
+			fDecodedPixelFormat);
 	}
 #else
 	if (fFormatConversionFunc == NULL) {
 		fFormatConversionFunc = resolve_colorspace(fOutputColorSpace,
-			fCodecContext->pix_fmt, displayWidth, displayHeight);
+			fDecodedPixelFormat, displayWidth, displayHeight);
 	}
 #endif
 
@@ -1675,12 +1938,31 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		posix_memalign(reinterpret_cast<void**>(&fDecodedData),
 			kOptimalAlignmentForColorConversion, fDecodedDataSizeInBytes + 63);
 	}
-	if (fDecodedData == NULL)
+	if (fDecodedData == NULL) {
+		if (useDeinterlacedPicture)
+			av_freep(&deinterlacedPicture.data[0]);
 		return B_NO_MEMORY;
+	}
 
-	fPostProcessedDecodedPicture->data[0] = fDecodedData;
-	fPostProcessedDecodedPicture->linesize[0]
-		= fHeader.u.raw_video.bytes_per_row;
+	// The converters work on blocks of up to 64 bytes, so the last block of
+	// a row can spill into the next row unless the rows are a multiple of
+	// them, with no padding. Only then can the conversion go into the
+	// caller's buffer (aligned to 64 bytes too; fDecodedData has that
+	// alignment and 63 more bytes), and only then can it be split between
+	// threads: otherwise the last row of one slice could spill into the
+	// first row of the next while another thread writes it.
+	uint8_t* target = fDecodedData;
+	uint32 bytesPerRow = fHeader.u.raw_video.bytes_per_row;
+	bool wholeBlockRows = bytesPerRow == (uint32)displayWidth * 4
+		&& bytesPerRow % 64 == 0;
+	if (fConvertTarget != NULL && !useDeinterlacedPicture
+		&& fOutputColorSpace == B_RGB32
+		&& ((addr_t)fConvertTarget & 63) == 0 && wholeBlockRows) {
+		target = fConvertTarget;
+	}
+
+	fPostProcessedDecodedPicture->data[0] = target;
+	fPostProcessedDecodedPicture->linesize[0] = bytesPerRow;
 
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
 	if (fSwsContext != NULL) {
@@ -1713,10 +1995,13 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 #endif
 		} else {
 #if USE_SWS_FOR_COLOR_SPACE_CONVERSION
-			sws_scale(fSwsContext, fRawDecodedPicture->data,
-				fRawDecodedPicture->linesize, 0, displayHeight,
-				fPostProcessedDecodedPicture->data,
-				fPostProcessedDecodedPicture->linesize);
+			if (!wholeBlockRows
+				|| _ScaleFrameThreaded(displayWidth, displayHeight) != B_OK) {
+				sws_scale(fSwsContext, fRawDecodedPicture->data,
+					fRawDecodedPicture->linesize, 0, displayHeight,
+					fPostProcessedDecodedPicture->data,
+					fPostProcessedDecodedPicture->linesize);
+			}
 #else
 			(*fFormatConversionFunc)(fRawDecodedPicture,
 				fPostProcessedDecodedPicture, displayWidth, displayHeight);
@@ -1727,8 +2012,94 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED)
 		av_freep(&deinterlacedPicture.data[0]);
 
+	fConvertedToTarget = target != fDecodedData;
 	return B_OK;
 }
+
+
+#if USE_SWS_FOR_COLOR_SPACE_CONVERSION
+static const int kMaxConversionThreads = 8;
+
+
+/*!	\brief Creates the color conversion context, with one slice thread per
+	CPU, up to kMaxConversionThreads.
+
+	The conversion to RGB is the most expensive part of decoding at high
+	resolutions (a 1080p frame takes about 25 ms on one core of a JH7110),
+	and libswscale splits it into horizontal slices when it has threads.
+	Those are only used through sws_scale_frame(), see _ScaleFrameThreaded().
+	The decoder has its own threads too, so many cores gain little from more
+	conversion threads.
+*/
+SwsContext*
+AVCodecDecoder::_CreateSwsContext(int width, int height, AVPixelFormat format)
+{
+	AVPixelFormat outputFormat = colorspace_to_pixfmt(fOutputColorSpace);
+
+	system_info info;
+	get_system_info(&info);
+
+	SwsContext* context = sws_alloc_context();
+	if (context != NULL) {
+		av_opt_set_int(context, "srcw", width, 0);
+		av_opt_set_int(context, "srch", height, 0);
+		av_opt_set_int(context, "src_format", format, 0);
+		av_opt_set_int(context, "dstw", width, 0);
+		av_opt_set_int(context, "dsth", height, 0);
+		av_opt_set_int(context, "dst_format", outputFormat, 0);
+		av_opt_set_int(context, "sws_flags", SWS_FAST_BILINEAR, 0);
+		av_opt_set_int(context, "threads",
+			min_c((int)info.cpu_count, kMaxConversionThreads), 0);
+		if (sws_init_context(context, NULL, NULL) >= 0)
+			return context;
+		sws_freeContext(context);
+	}
+
+	return sws_getContext(width, height, format, width, height, outputFormat,
+		SWS_FAST_BILINEAR, NULL, NULL, NULL);
+}
+
+
+static void
+dont_free_buffer(void* opaque, uint8_t* data)
+{
+}
+
+
+/*!	\brief Converts fRawDecodedPicture into fPostProcessedDecodedPicture with
+	sws_scale_frame(), which uses the slice threads of fSwsContext (plain
+	sws_scale() runs on one thread only).
+
+	\returns B_OK if the frame was converted, an error if the caller should
+		convert it with sws_scale() instead.
+*/
+status_t
+AVCodecDecoder::_ScaleFrameThreaded(int width, int height)
+{
+	AVFrame* output = av_frame_alloc();
+	if (output == NULL)
+		return B_NO_MEMORY;
+
+	// sws_scale_frame() wants a reference counted destination; the buffer
+	// stays ours, so the reference does not free it
+	output->buf[0] = av_buffer_create(fPostProcessedDecodedPicture->data[0],
+		fHeader.size_used, dont_free_buffer, NULL, 0);
+	if (output->buf[0] == NULL) {
+		av_frame_free(&output);
+		return B_NO_MEMORY;
+	}
+	output->data[0] = fPostProcessedDecodedPicture->data[0];
+	output->linesize[0] = fPostProcessedDecodedPicture->linesize[0];
+	output->width = width;
+	output->height = height;
+	output->format = colorspace_to_pixfmt(fOutputColorSpace);
+
+	int result = sws_scale_frame(fSwsContext, output, fRawDecodedPicture);
+	av_frame_free(&output);
+
+	return result < 0 ? B_ERROR : B_OK;
+}
+#endif
 
 
 /*! \brief Init the deinterlace filter graph.

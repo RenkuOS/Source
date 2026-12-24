@@ -117,6 +117,12 @@ UnixBufferQueue::UnixBufferQueue(size_t capacity, UnixFifoType type)
 	fCapacity(capacity),
 	fType(type)
 {
+	// the capacity may come from a socket option, so keep it within the
+	// same limits SetBufferCapacity() uses
+	if (fCapacity > UNIX_FIFO_MAXIMAL_CAPACITY)
+		fCapacity = UNIX_FIFO_MAXIMAL_CAPACITY;
+	else if (fCapacity < UNIX_FIFO_MINIMAL_CAPACITY)
+		fCapacity = UNIX_FIFO_MINIMAL_CAPACITY;
 }
 
 

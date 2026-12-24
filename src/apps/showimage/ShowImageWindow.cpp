@@ -127,15 +127,19 @@ ShowImageWindow::ShowImageWindow(BRect frame, const entry_ref& ref,
 	fBrowseMenu(NULL),
 	fGoToPageMenu(NULL),
 	fSlideShowDelayMenu(NULL),
+	fSaveAsMenu(NULL),
 	fToolBar(NULL),
 	fImageView(NULL),
 	fStatusView(NULL),
 	fProgressWindow(new ProgressWindow()),
+	fPreloadForward(true),
 	fModified(false),
 	fFullScreen(false),
 	fShowCaption(true),
 	fShowToolBar(true),
 	fPrintSettings(NULL),
+	fFullWidth(0),
+	fFullHeight(0),
 	fSlideShowRunner(NULL),
 	fSlideShowDelay(kDefaultSlideShowDelay)
 {
@@ -299,6 +303,7 @@ ShowImageWindow::~ShowImageWindow()
 	fProgressWindow->Quit();
 
 	_StopSlideShow();
+	delete fPrintSettings;
 }
 
 
@@ -385,7 +390,7 @@ ShowImageWindow::_BuildViewMenu(BMenu* menu, bool popupMenu)
 void
 ShowImageWindow::_UpdateOpenWithMenu(BMenu* menu)
 {
-	update_supporting_apps_menu(menu, fMimeType, MSG_OPEN_WITH, this);
+	update_supporting_apps_menu(menu, &fMimeType, MSG_OPEN_WITH, this);
 }
 
 
@@ -430,6 +435,7 @@ ShowImageWindow::_AddMenus(BMenuBar* bar)
 		// Fill Save As submenu with all types that can be converted
 		// to from the Be bitmap image format
 	menu->AddItem(menuSaveAs);
+	fSaveAsMenu = menuSaveAs;
 	_AddItemMenu(menu, B_TRANSLATE("Move to Trash"), kMsgDeleteCurrentFile, 'T', 0, this);
 	_AddItemMenu(menu, B_TRANSLATE("Use as background" B_UTF8_ELLIPSIS),
 		MSG_DESKTOP_BACKGROUND, 0, 0, this);
@@ -675,6 +681,13 @@ ShowImageWindow::MessageReceived(BMessage* message)
 				break;
 			}
 
+			// the size of the picture, if the bitmap is a reduced image of it
+			fFullWidth = message->GetInt32("fullWidth", 0);
+			fFullHeight = message->GetInt32("fullHeight", 0);
+			if (fSaveAsMenu != NULL)
+				fSaveAsMenu->SetEnabled(fFullWidth == 0);
+					// saving would write the reduced image, not the picture
+
 			fImageType = message->FindString("type");
 			fNavigator.SetTo(ref, page, pageCount);
 
@@ -685,12 +698,14 @@ ShowImageWindow::MessageReceived(BMessage* message)
 				Show();
 			}
 
-			fMimeType = new BMimeType(message->FindString("mime"));
+			fMimeType.SetTo(message->FindString("mime"));
 			_UpdateOpenWithMenu(fOpenWithMenu);
 			_UpdateRatingMenu();
 			// Set width and height attributes of the currently showed file.
 			// This should only be a temporary solution.
 			_SaveWidthAndHeight();
+
+			_PreloadNeighbours();
 			break;
 		}
 
@@ -810,7 +825,8 @@ ShowImageWindow::MessageReceived(BMessage* message)
 			// can update the state of the appropriate menu items
 			bool enable;
 			if (message->FindBool("has_selection", &enable) == B_OK) {
-				_EnableMenuItem(fBar, B_COPY, enable);
+				_EnableMenuItem(fBar, B_COPY, enable && fFullWidth == 0);
+						// the view does not copy a reduced image
 				_EnableMenuItem(fBar, MSG_CLEAR_SELECT, enable);
 			}
 			break;
@@ -1150,6 +1166,15 @@ ShowImageWindow::_UpdateStatusText(const BMessage* message)
 		fNumberFormat.Format(width, bounds.IntegerWidth() + 1);
 		fNumberFormat.Format(height, bounds.IntegerHeight() + 1);
 		frameText.SetToFormat("%s × %s", width.String(), height.String());
+		int32 fullWidthValue, fullHeightValue;
+		if (_FullImageSize(fullWidthValue, fullHeightValue)) {
+			BString fullWidth, fullHeight;
+			fNumberFormat.Format(fullWidth, fullWidthValue);
+			fNumberFormat.Format(fullHeight, fullHeightValue);
+			frameText.SetToFormat(B_TRANSLATE("%s × %s, reduced from %s × %s"),
+				width.String(), height.String(), fullWidth.String(),
+				fullHeight.String());
+		}
 	}
 
 	BString currentPage, pageCount, pages;
@@ -1161,6 +1186,43 @@ ShowImageWindow::_UpdateStatusText(const BMessage* message)
 
 	fStatusView->Update(fNavigator.CurrentRef(), frameText, pages, fImageType,
 		fImageView->Zoom());
+}
+
+
+/*!	If the bitmap is a reduced image of the picture, returns the size of the
+	picture, in the orientation the bitmap currently has (it may have been
+	rotated since it was loaded). Otherwise leaves \a width and \a height
+	unchanged and returns false.
+*/
+bool
+ShowImageWindow::_FullImageSize(int32& width, int32& height) const
+{
+	if (fFullWidth <= 0 || fFullHeight <= 0 || fImageView->Bitmap() == NULL)
+		return false;
+
+	BRect bounds = fImageView->Bitmap()->Bounds();
+	int64 bitmapWidth = bounds.IntegerWidth() + 1;
+	int64 bitmapHeight = bounds.IntegerHeight() + 1;
+
+	// The bitmap is scaled by the same factor in both directions, so the
+	// pairing of sides with the closer ratios tells whether it was rotated.
+	int64 sameDifference = bitmapWidth * fFullHeight
+		- bitmapHeight * fFullWidth;
+	int64 swappedDifference = bitmapWidth * fFullWidth
+		- bitmapHeight * fFullHeight;
+	if (sameDifference < 0)
+		sameDifference = -sameDifference;
+	if (swappedDifference < 0)
+		swappedDifference = -swappedDifference;
+
+	if (swappedDifference < sameDifference) {
+		width = fFullHeight;
+		height = fFullWidth;
+	} else {
+		width = fFullWidth;
+		height = fFullHeight;
+	}
+	return true;
 }
 
 
@@ -1332,17 +1394,26 @@ ShowImageWindow::_LoadImage(bool forward)
 
 	fProgressWindow->Start(this);
 
+	// The neighbours are preloaded once this image is shown, so that they
+	// do not compete with it for the disk.
+	fPreloadForward = forward;
+
+	return B_OK;
+}
+
+
+void
+ShowImageWindow::_PreloadNeighbours()
+{
 	// Preload previous/next images - two in the navigation direction, one
 	// in the opposite direction.
 
 	entry_ref nextRef = fNavigator.CurrentRef();
-	if (_PreloadImage(forward, nextRef))
-		_PreloadImage(forward, nextRef);
+	if (_PreloadImage(fPreloadForward, nextRef))
+		_PreloadImage(fPreloadForward, nextRef);
 
 	entry_ref previousRef = fNavigator.CurrentRef();
-	_PreloadImage(!forward, previousRef);
-
-	return B_OK;
+	_PreloadImage(!fPreloadForward, previousRef);
 }
 
 
@@ -1628,6 +1699,7 @@ ShowImageWindow::_SaveWidthAndHeight()
 	BRect bounds = fImageView->Bitmap()->Bounds();
 	int32 width = bounds.IntegerWidth() + 1;
 	int32 height = bounds.IntegerHeight() + 1;
+	_FullImageSize(width, height);
 
 	BNode node(&fNavigator.CurrentRef());
 	if (node.InitCheck() != B_OK)

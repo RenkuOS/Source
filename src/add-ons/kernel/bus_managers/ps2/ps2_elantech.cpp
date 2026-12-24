@@ -1482,6 +1482,8 @@ elantech_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
 
 		case MS_READ_TOUCHPAD:
 			TRACE("ELANTECH: MS_READ_TOUCHPAD get event\n");
+			// all of it is copied out, don't leak kernel stack contents
+			memset(&read, 0, sizeof(read));
 			if (user_memcpy(&read.timeout, &(((touchpad_read*)buffer)->timeout),
 					sizeof(bigtime_t)) != B_OK)
 				return B_BAD_ADDRESS;

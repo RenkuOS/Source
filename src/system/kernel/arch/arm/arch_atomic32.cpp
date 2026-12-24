@@ -15,6 +15,62 @@
 
 #ifdef ATOMIC_FUNCS_ARE_SYSCALLS
 
+#if defined(__ARM_ARCH) && __ARM_ARCH >= 7
+
+/*
+ * ARMv7 has exclusive load/store instructions, so these do not need to disable
+ * interrupts. That matters: user_mutex.cpp runs them on user memory inside
+ * user_access(), and a page fault (e.g. on a copy-on-write page after fork())
+ * taken with interrupts disabled cannot be resolved and would make the operation
+ * fail (user_access() returns false).
+ */
+
+void
+atomic_set(int32 *value, int32 newValue)
+{
+	__atomic_store_n(value, newValue, __ATOMIC_SEQ_CST);
+}
+
+int32
+atomic_get_and_set(int32 *value, int32 newValue)
+{
+	return __atomic_exchange_n(value, newValue, __ATOMIC_SEQ_CST);
+}
+
+int32
+atomic_test_and_set(int32 *value, int32 newValue, int32 testAgainst)
+{
+	__atomic_compare_exchange_n(value, &testAgainst, newValue, false,
+		__ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return testAgainst;
+}
+
+int32
+atomic_add(int32 *value, int32 addValue)
+{
+	return __atomic_fetch_add(value, addValue, __ATOMIC_SEQ_CST);
+}
+
+int32
+atomic_and(int32 *value, int32 andValue)
+{
+	return __atomic_fetch_and(value, andValue, __ATOMIC_SEQ_CST);
+}
+
+int32
+atomic_or(int32 *value, int32 orValue)
+{
+	return __atomic_fetch_or(value, orValue, __ATOMIC_SEQ_CST);
+}
+
+int32
+atomic_get(int32 *value)
+{
+	return __atomic_load_n(value, __ATOMIC_SEQ_CST);
+}
+
+#else	// __ARM_ARCH < 7
+
 /*
  * NOTE: These functions are _intentionally_ not using spinlocks, unlike
  * the 64 bit versions. The reason for this is that they are used by the
@@ -89,6 +145,8 @@ atomic_get(int32 *value)
 	int32 oldValue = *value;
 	return oldValue;
 }
+
+#endif	// __ARM_ARCH < 7
 
 void
 _user_atomic_set(int32 *value, int32 newValue)

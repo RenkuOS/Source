@@ -29,8 +29,12 @@
 
 #include "NotificationManager.h"
 
+#include <new>
+#include <string.h>
+
 #include <Autolock.h>
 #include <Locker.h>
+#include <MediaNode.h>
 #include <Message.h>
 #include <OS.h>
 
@@ -86,9 +90,13 @@ NotificationManager::RequestNotifications(BMessage *msg)
 	msg->FindMessenger(NOTIFICATION_PARAM_MESSENGER, &messenger);
 	msg->FindInt32(NOTIFICATION_PARAM_TEAM, &team);
 	msg->FindInt32(NOTIFICATION_PARAM_WHAT, &what);
-	msg->FindData("node", B_RAW_TYPE, reinterpret_cast<const void **>(&node),
-		&nodeSize);
+	const void* nodeData;
+	media_node nodeCopy;
+	msg->FindData("node", B_RAW_TYPE, &nodeData, &nodeSize);
 	ASSERT(nodeSize == sizeof(media_node));
+	// the data in the message is not aligned
+	memcpy((void*)&nodeCopy, nodeData, sizeof(nodeCopy));
+	node = &nodeCopy;
 
 	Notification n;
 	n.messenger = messenger;
@@ -122,9 +130,13 @@ NotificationManager::CancelNotifications(BMessage *msg)
 	msg->FindMessenger(NOTIFICATION_PARAM_MESSENGER, &messenger);
 	msg->FindInt32(NOTIFICATION_PARAM_TEAM, &team);
 	msg->FindInt32(NOTIFICATION_PARAM_WHAT, &what);
-	msg->FindData("node", B_RAW_TYPE, reinterpret_cast<const void **>(&node),
-		&nodeSize);
+	const void* nodeData;
+	media_node nodeCopy;
+	msg->FindData("node", B_RAW_TYPE, &nodeData, &nodeSize);
 	ASSERT(nodeSize == sizeof(media_node));
+	// the data in the message is not aligned
+	memcpy((void*)&nodeCopy, nodeData, sizeof(nodeCopy));
+	node = &nodeCopy;
 
 	TRACE("NotificationManager::CancelNotifications node %ld, team %ld, what "
 		"%#lx\n", node->node, team, what);
@@ -173,9 +185,6 @@ NotificationManager::CancelNotifications(BMessage *msg)
 void
 NotificationManager::SendNotifications(BMessage *msg)
 {
-	const media_source *source;
-	const media_destination *destination;
-	const media_node *node;
 	ssize_t size;
 	int32 what;
 
@@ -185,10 +194,36 @@ NotificationManager::SendNotifications(BMessage *msg)
 
 	TRACE("NotificationManager::SendNotifications what %#lx\n", what);
 
-	BAutolock _(fLocker);
+	// A physical node whose device was unplugged or came back (multi_audio's
+	// _ReportDevicePresence()). The default devices follow it. Only queued
+	// here: DefaultManager handles it on its rescan thread.
+	if (what == BMediaNode::B_NODE_IN_DISTRESS) {
+		bool present;
+		int32 nodeID;
+		if (msg->FindBool("device_present", &present) == B_OK
+			&& msg->FindInt32("be:node_id", &nodeID) == B_OK) {
+			gNodeManager->DevicePresenceChanged(nodeID, present,
+				msg->GetBool("plugged_in", false));
+		}
+	}
+
+	// Collect the receivers under the lock, send without it. Each send may
+	// take TIMEOUT when a receiver does not read its port, and CleanupTeam(),
+	// which the main thread calls whenever a team quits, needs the same lock:
+	// one stuck receiver used to stall the whole media_server, quit included.
+	fLocker.Lock();
+	int32 capacity = fNotificationList.CountItems();
+	BMessenger* receivers = new(std::nothrow) BMessenger[capacity];
+	if (receivers == NULL) {
+		fLocker.Unlock();
+		ERROR("NotificationManager::SendNotifications: out of memory\n");
+		return;
+	}
+	int32 count = 0;
 
 	Notification *n;
-	for (fNotificationList.Rewind(); fNotificationList.GetNext(&n); ) {
+	for (fNotificationList.Rewind(); fNotificationList.GetNext(&n)
+			&& count < capacity; ) {
 		if (n->what != B_MEDIA_WILDCARD && n->what != what)
 			continue;
 		
@@ -210,30 +245,51 @@ NotificationManager::SendNotifications(BMessage *msg)
 			case B_MEDIA_PARAMETER_CHANGED:
 			case B_MEDIA_NODE_STOPPED:
 			case B_MEDIA_WEB_CHANGED:
-				msg->FindData("node", B_RAW_TYPE,
-					reinterpret_cast<const void **>(&node), &size);
-				ASSERT(size == sizeof(media_node));
-				if (n->node != *node)
+			{
+				// the data in the message is not aligned
+				const void* data;
+				media_node nodeCopy;
+				if (msg->FindData("node", B_RAW_TYPE, &data, &size) != B_OK
+					|| size != sizeof(media_node))
 					continue;
+				memcpy((void*)&nodeCopy, data, sizeof(nodeCopy));
+				if (n->node != nodeCopy)
+					continue;
+			}
 				break;
 
 			case B_MEDIA_FORMAT_CHANGED:
-				msg->FindData("source", B_RAW_TYPE,
-					reinterpret_cast<const void **>(&source), &size);
-				ASSERT(size == sizeof(media_source));
-				msg->FindData("destination", B_RAW_TYPE,
-					reinterpret_cast<const void **>(&destination), &size);
-				ASSERT(size == sizeof(media_destination));
-
-				if (n->node.port != source->port
-					&& n->node.port != destination->port)
+			{
+				// the data in the message is not aligned
+				const void* data;
+				media_source sourceCopy;
+				media_destination destinationCopy;
+				if (msg->FindData("source", B_RAW_TYPE, &data, &size) != B_OK
+					|| size != sizeof(media_source))
 					continue;
+				memcpy((void*)&sourceCopy, data, sizeof(sourceCopy));
+				if (msg->FindData("destination", B_RAW_TYPE, &data, &size)
+						!= B_OK
+					|| size != sizeof(media_destination))
+					continue;
+				memcpy((void*)&destinationCopy, data, sizeof(destinationCopy));
+
+				if (n->node.port != sourceCopy.port
+					&& n->node.port != destinationCopy.port)
+					continue;
+			}
 				break;
 		}
 
-		TRACE("NotificationManager::SendNotifications sending\n");
-		n->messenger.SendMessage(msg, static_cast<BHandler *>(NULL), TIMEOUT);
+		receivers[count++] = n->messenger;
 	}
+	fLocker.Unlock();
+
+	for (int32 i = 0; i < count; i++) {
+		TRACE("NotificationManager::SendNotifications sending\n");
+		receivers[i].SendMessage(msg, static_cast<BHandler *>(NULL), TIMEOUT);
+	}
+	delete[] receivers;
 }
 	
 

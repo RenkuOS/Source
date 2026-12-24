@@ -183,13 +183,38 @@ MediaListItem::DrawItem(BView* owner, BRect frame, bool complete)
 }
 
 
+/*!	Where an item goes: the audio settings, the audio mixer, the audio
+	nodes, MIDI, then the video settings and the video nodes.
+*/
+static int32
+sort_rank(MediaListItem* item)
+{
+	if (dynamic_cast<AudioMixerListItem*>(item) != NULL)
+		return 1;
+	if (dynamic_cast<MidiListItem*>(item) != NULL)
+		return 3;
+
+	if (NodeListItem* node = dynamic_cast<NodeListItem*>(item))
+		return node->Type() == MediaListItem::VIDEO_TYPE ? 6 : 2;
+	if (DeviceListItem* device = dynamic_cast<DeviceListItem*>(item))
+		return device->Type() == MediaListItem::VIDEO_TYPE ? 4 : 0;
+	return 0;
+}
+
+
 int
 MediaListItem::Compare(const void* itemOne, const void* itemTwo)
 {
 	MediaListItem* firstItem = *(MediaListItem**)itemOne;
 	MediaListItem* secondItem = *(MediaListItem**)itemTwo;
 
-	return firstItem->CompareWith(secondItem);
+	// The comparators of the items do not order video nodes consistently
+	// (they ended up among the audio ones): sort by section, then by label
+	int32 firstRank = sort_rank(firstItem);
+	int32 secondRank = sort_rank(secondItem);
+	if (firstRank != secondRank)
+		return firstRank - secondRank;
+	return strcmp(firstItem->Label(), secondItem->Label());
 }
 
 

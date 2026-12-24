@@ -89,6 +89,30 @@ VMArea::Wire(VMAreaWiredRange* range)
 }
 
 
+/*!	Moves this area's wired ranges that begin at or after \a base to \a to,
+	with their waiters. Used when the area is split at \a base.
+	Both areas' top caches must be locked.
+*/
+void
+VMArea::TransferWiredRanges(VMArea* to, addr_t base)
+{
+	VMAreaWiredRangeList kept;
+	while (VMAreaWiredRange* range = fWiredRanges.RemoveHead()) {
+		// The caller waited for ranges in the cut, so none crosses it.
+		ASSERT(range->base >= base || range->base + range->size <= base);
+
+		if (range->base >= base) {
+			range->area = to;
+			to->fWiredRanges.Add(range);
+		} else
+			kept.Add(range);
+	}
+
+	while (VMAreaWiredRange* range = kept.RemoveHead())
+		fWiredRanges.Add(range);
+}
+
+
 /*!	Removes the given wired range from this area.
 	Must balance a previous Wire() call.
 	The area's top cache must be locked.
@@ -116,7 +140,9 @@ VMArea::Unwire(VMAreaWiredRange* range)
 
 	Must balance a previous Wire() call. The first implicit range with matching
 	\a base, \a size, and \a writable attributes is removed and returned. It's
-	waiters are woken up as well.
+	waiters are woken up as well. A range that lock_memory_etc() is still
+	wiring is skipped: it belongs to another thread's lock_memory_etc() of the
+	same range, which still uses it. The caller's own range is complete.
 	The area's top cache must be locked.
 */
 VMAreaWiredRange*
@@ -124,8 +150,8 @@ VMArea::Unwire(addr_t base, size_t size, bool writable)
 {
 	for (VMAreaWiredRangeList::ConstIterator it = fWiredRanges.GetIterator();
 			VMAreaWiredRange* range = it.Next();) {
-		if (range->implicit && range->base == base && range->size == size
-				&& range->writable == writable) {
+		if (range->implicit && !range->wiringInProgress && range->base == base
+				&& range->size == size && range->writable == writable) {
 			Unwire(range);
 			return range;
 		}

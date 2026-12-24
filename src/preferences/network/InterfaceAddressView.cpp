@@ -12,6 +12,9 @@
 
 #include <stdio.h>
 
+#include <arpa/inet.h>
+
+#include <Alert.h>
 #include <Button.h>
 #include <Catalog.h>
 #include <ControlLook.h>
@@ -35,6 +38,59 @@ const uint32 kModeAuto = 'iato';
 const uint32 kModeStatic = 'istc';
 const uint32 kModeDisabled = 'ioff';
 const uint32 kMsgApply = 'aply';
+
+
+static bool
+valid_address_text(int family, const char* text, BNetworkAddress* result)
+{
+	BString string(text);
+	string.Trim();
+	if (string.IsEmpty())
+		return false;
+
+	BNetworkAddress address;
+	if (address.SetTo(family, string.String(), (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) != B_OK || address.IsEmpty())
+		return false;
+
+	if (result != NULL)
+		*result = address;
+	return true;
+}
+
+
+static bool
+valid_ipv4_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET)
+		return false;
+
+	const sockaddr_in& in = (const sockaddr_in&)mask.SockAddr();
+	uint32 inverse = ~ntohl(in.sin_addr.s_addr);
+	return (inverse & (inverse + 1)) == 0;
+}
+
+
+static bool
+valid_ipv6_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET6)
+		return false;
+
+	const sockaddr_in6& in6 = (const sockaddr_in6&)mask.SockAddr();
+	bool zero = false;
+	for (int i = 0; i < 16; i++) {
+		uint8 byte = in6.sin6_addr.s6_addr[i];
+		for (int bit = 7; bit >= 0; bit--) {
+			bool one = (byte & (1 << bit)) != 0;
+			if (one && zero)
+				return false;
+			if (!one)
+				zero = true;
+		}
+	}
+	return true;
+}
 
 
 // #pragma mark - InterfaceAddressView
@@ -88,6 +144,7 @@ InterfaceAddressView::InterfaceAddressView(int family,
 		"The netmask defines your local network"));
 	fNetmaskField->TextView()->SetExplicitMinSize(
 		BSize(minimumWidth, B_SIZE_UNSET));
+	fNetmaskField->SetAllowEmpty(false);
 	fGatewayField = new IPAddressControl(fFamily, B_TRANSLATE("Gateway:"),
 		NULL);
 	fGatewayField->SetToolTip(B_TRANSLATE("Your gateway to the internet"));
@@ -241,8 +298,18 @@ InterfaceAddressView::_UpdateFields()
 	BNetworkAddress gateway;
 	if (fInterface.GetDefaultGateway(fFamily, gateway) == B_OK)
 		fGatewayField->SetText(gateway.ToString());
-	else
-		fGatewayField->SetText(NULL);
+	else {
+		// Taking the interface down removes its default route, but the
+		// saved configuration may still have a static gateway.
+		BNetworkInterfaceSettings settings(interfaceSettings);
+		int32 savedIndex = settings.FindFirstAddress(fFamily);
+		if (savedIndex >= 0
+			&& !settings.AddressAt(savedIndex).Gateway().IsEmpty()) {
+			fGatewayField->SetText(
+				settings.AddressAt(savedIndex).Gateway().ToString());
+		} else
+			fGatewayField->SetText(NULL);
+	}
 }
 
 
@@ -270,6 +337,14 @@ InterfaceAddressView::_SetModeField(uint32 mode)
 void
 InterfaceAddressView::_UpdateSettings()
 {
+	if (_Mode() == kModeStatic && !_ValidateStaticFields()) {
+		BAlert* alert = new BAlert(B_TRANSLATE("Invalid network settings"),
+			B_TRANSLATE("The static address, netmask, or gateway is invalid. "
+				"Please correct the highlighted fields."), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+		return;
+	}
+
 	BMessage interface;
 	fSettings.GetInterface(fInterface.Name(), interface);
 	BNetworkInterfaceSettings settings(interface);
@@ -292,12 +367,47 @@ InterfaceAddressView::_UpdateSettings()
 
 	interface.MakeEmpty();
 
-	// TODO: better error reporting!
 	status_t status = settings.GetMessage(interface);
 	if (status == B_OK)
-		fSettings.AddInterface(interface);
-	else
-		fprintf(stderr, "Could not add interface: %s\n", strerror(status));
+		status = fSettings.AddInterface(interface);
+
+	if (status != B_OK) {
+		BString text;
+		text.SetToFormat(B_TRANSLATE("Could not save the network settings: %s"),
+			strerror(status));
+		BAlert* alert = new BAlert(B_TRANSLATE("Network settings error"),
+			text.String(), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+	}
+}
+
+
+bool
+InterfaceAddressView::_ValidateStaticFields()
+{
+	BNetworkAddress mask;
+	bool validAddress = valid_address_text(fFamily, fAddressField->Text(),
+		NULL);
+	bool validMask = valid_address_text(fFamily, fNetmaskField->Text(), &mask);
+	if (validMask) {
+		if (fFamily == AF_INET)
+			validMask = valid_ipv4_netmask(mask);
+		else if (fFamily == AF_INET6)
+			validMask = valid_ipv6_netmask(mask);
+	}
+
+	bool validGateway = true;
+	BString gatewayText(fGatewayField->Text());
+	gatewayText.Trim();
+	if (!gatewayText.IsEmpty()) {
+		validGateway = valid_address_text(fFamily, gatewayText.String(),
+			NULL);
+	}
+
+	fAddressField->MarkAsInvalid(!validAddress);
+	fNetmaskField->MarkAsInvalid(!validMask);
+	fGatewayField->MarkAsInvalid(!validGateway);
+	return validAddress && validMask && validGateway;
 }
 
 

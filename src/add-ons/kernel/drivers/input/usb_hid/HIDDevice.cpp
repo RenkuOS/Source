@@ -7,6 +7,7 @@
 //!	Driver for USB Human Interface Devices.
 
 
+#include "AppleTouchpadProtocolHandler.h"
 #include "Driver.h"
 #include "HIDDevice.h"
 #include "HIDReport.h"
@@ -27,8 +28,13 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 	size_t interfaceIndex, int32 quirkyIndex)
 	:	fStatus(B_NO_INIT),
 		fDevice(device),
+		fInterruptPipe(0),
 		fInterfaceIndex(interfaceIndex),
+		fEndpointAddress(0),
 		fTransferScheduled(0),
+		fRetryDelay(0),
+		fFirstError(0),
+		fResetSent(false),
 		fTransferBufferSize(0),
 		fTransferBuffer(NULL),
 		fParentCookie(-1),
@@ -36,13 +42,71 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fRemoved(false),
 		fParser(this),
 		fProtocolHandlerCount(0),
-		fProtocolHandlerList(NULL)
+		fProtocolHandlerList(NULL),
+		fAppleTouchpadHandler(NULL)
 {
 	uint8 *reportDescriptor = NULL;
 	size_t descriptorLength = 0;
 
 	const usb_device_descriptor *deviceDescriptor
 		= gUSBModule->get_device_descriptor(device);
+
+	// Check for an Apple Wellspring raw multitouch trackpad interface before
+	// requesting the HID report descriptor, since its raw packets do not use
+	// the vendor descriptor's report ID.
+	usb_interface_info *activeInterface
+		= config->interface[interfaceIndex].active;
+	for (size_t i = 0; i < activeInterface->endpoint_count; i++) {
+		usb_endpoint_descriptor *descriptor
+			= activeInterface->endpoint[i].descr;
+		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN)
+			&& (descriptor->attributes & USB_ENDPOINT_ATTR_MASK)
+				== USB_ENDPOINT_ATTR_INTERRUPT) {
+			fEndpointAddress = descriptor->endpoint_address;
+			fInterruptPipe = activeInterface->endpoint[i].handle;
+			break;
+		}
+	}
+
+	const wellspring_config *wellspringConfig = fInterruptPipe != 0
+		? AppleTouchpadProtocolHandler::Match(deviceDescriptor->vendor_id,
+			deviceDescriptor->product_id, fEndpointAddress)
+		: NULL;
+	if (wellspringConfig != NULL) {
+		if (AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+				*wellspringConfig, true) == B_OK) {
+			fTransferBufferSize
+				= AppleTouchpadProtocolHandler::PacketSize(*wellspringConfig);
+			fTransferBuffer = (uint8 *)malloc(fTransferBufferSize);
+			if (fTransferBuffer == NULL) {
+				TRACE_ALWAYS("failed to allocate wellspring transfer buffer\n");
+				AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+					*wellspringConfig, false);
+				fStatus = B_NO_MEMORY;
+				return;
+			}
+
+			fAppleTouchpadHandler = new(std::nothrow)
+				AppleTouchpadProtocolHandler(this, device, *wellspringConfig);
+			if (fAppleTouchpadHandler == NULL
+				|| fAppleTouchpadHandler->InitCheck() != B_OK) {
+				if (fAppleTouchpadHandler != NULL)
+					delete fAppleTouchpadHandler;
+				else {
+					AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+						*wellspringConfig, false);
+				}
+				fAppleTouchpadHandler = NULL;
+				fStatus = B_NO_MEMORY;
+				return;
+			}
+
+			fProtocolHandlerList = fAppleTouchpadHandler;
+			fProtocolHandlerCount = 1;
+			fStatus = B_OK;
+			return;
+		}
+	}
 
 	HIDWriter descriptorWriter;
 	bool hasFixedDescriptor = false;
@@ -117,11 +181,21 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 			return;
 		}
 
-		status_t result = gUSBModule->send_request(device,
-			USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_STANDARD,
-			USB_REQUEST_GET_DESCRIPTOR,
-			B_USB_HID_DESCRIPTOR_REPORT << 8, interfaceIndex, descriptorLength,
-			reportDescriptor, &descriptorLength);
+		// A device that just came up may not answer at once, as a keyboard
+		// behind a hub on a Teclast X98 Air III does; Linux's
+		// hid_get_class_descriptor() tries 4 times as well.
+		const size_t requestLength = descriptorLength;
+		status_t result = B_ERROR;
+		for (int32 attempt = 0; attempt < 4 && result != B_OK; attempt++) {
+			if (attempt > 0)
+				snooze(50000);
+			descriptorLength = requestLength;
+			result = gUSBModule->send_request(device,
+				USB_REQTYPE_INTERFACE_IN | USB_REQTYPE_STANDARD,
+				USB_REQUEST_GET_DESCRIPTOR,
+				B_USB_HID_DESCRIPTOR_REPORT << 8, interfaceIndex,
+				requestLength, reportDescriptor, &descriptorLength);
+		}
 
 		TRACE("get report descriptor: result: 0x%08" B_PRIx32 "; length: %"
 			B_PRIuSIZE "\n", result, descriptorLength);
@@ -163,19 +237,7 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fParser.ReportAt(HID_REPORT_TYPE_ANY, i)->PrintToStream();
 #endif
 
-	// find the interrupt in pipe
-	usb_interface_info *interface = config->interface[interfaceIndex].active;
-	for (size_t i = 0; i < interface->endpoint_count; i++) {
-		usb_endpoint_descriptor *descriptor = interface->endpoint[i].descr;
-		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN)
-			&& (descriptor->attributes & USB_ENDPOINT_ATTR_MASK)
-				== USB_ENDPOINT_ATTR_INTERRUPT) {
-			fEndpointAddress = descriptor->endpoint_address;
-			fInterruptPipe = interface->endpoint[i].handle;
-			break;
-		}
-	}
-
+	// fInterruptPipe was already located above; verify it was found.
 	if (fInterruptPipe == 0) {
 		TRACE_ALWAYS("didn't find a suitable interrupt pipe\n");
 		return;
@@ -273,6 +335,29 @@ HIDDevice::MaybeScheduleTransfer(HIDReport*)
 		return B_OK;
 	}
 
+	// After a failed transfer, wait before the next one, longer each time,
+	// as Linux's usbhid does (13 ms doubling up to 100 ms): a device that
+	// glitched on the bus, often behind a hub, gets time to recover.
+	if (fRetryDelay > 0)
+		snooze(fRetryDelay);
+
+	// Errors for a second: the device itself does not answer any more (a
+	// keyboard behind a hub on a Teclast X98 Air III does that). Reset its
+	// port, as Linux's usbhid does; it then comes back as a new device, as
+	// after unplugging it.
+	if (fFirstError != 0 && system_time() - fFirstError >= 1000000
+		&& !fResetSent) {
+		usb_device hub;
+		uint8 port;
+		if (gUSBModule->get_device_parent(fDevice, &hub, &port) == B_OK) {
+			TRACE_ALWAYS("no report for a second, resetting the device\n");
+			fResetSent = true;
+			gUSBModule->reset_port(hub, port);
+			atomic_set(&fTransferScheduled, 0);
+			return B_DEV_NOT_READY;
+		}
+	}
+
 	TRACE("scheduling interrupt transfer of %lu bytes\n", fTransferBufferSize);
 	status_t result = gUSBModule->queue_interrupt(fInterruptPipe,
 		fTransferBuffer, fTransferBufferSize, _TransferCallback, this);
@@ -341,6 +426,22 @@ HIDDevice::_TransferCallback(void *cookie, status_t status, void *data,
 		return;
 	}
 
+	if (status == B_OK) {
+		device->fRetryDelay = 0;
+		device->fFirstError = 0;
+	} else if (status != B_CANCELED) {
+		device->fRetryDelay = device->fRetryDelay == 0
+			? 13000 : min_c(device->fRetryDelay * 2, 100000);
+		if (device->fFirstError == 0)
+			device->fFirstError = system_time();
+	}
+
 	atomic_set(&device->fTransferScheduled, 0);
-	device->fParser.SetReport(status, device->fTransferBuffer, actualLength);
+	if (device->fAppleTouchpadHandler != NULL) {
+		device->fAppleTouchpadHandler->HandlePacket(status,
+			device->fTransferBuffer, actualLength);
+	} else {
+		device->fParser.SetReport(status, device->fTransferBuffer,
+			actualLength);
+	}
 }

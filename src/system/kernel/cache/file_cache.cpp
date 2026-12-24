@@ -15,6 +15,7 @@
 #include <fs_cache.h>
 
 #include <condition_variable.h>
+#include <driver_settings.h>
 #include <file_cache.h>
 #include <generic_syscall.h>
 #include <low_resource_manager.h>
@@ -52,6 +53,9 @@ struct file_cache_ref {
 		//	write vs. read)
 	int32			last_access_index;
 	uint16			disabled_count;
+	bool			write_throttled;
+		// writes wait for the modified page quota, see
+		// file_cache_set_write_throttled()
 
 	inline void SetLastAccess(int32 index, off_t access, bool isWrite)
 	{
@@ -351,10 +355,14 @@ read_pages_and_clear_partial(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset, vecs, count,
 		flags, _numBytes);
 
+	// The file may have been shortened meanwhile, even to before the offset.
+	// Nothing of what we have belongs to it then.
+	const off_t fileSize = ref->cache->virtual_end;
 	generic_size_t bytesEnd = *_numBytes;
-
-	if (offset + (off_t)bytesEnd > ref->cache->virtual_end)
-		bytesEnd = ref->cache->virtual_end - offset;
+	if (offset >= fileSize)
+		bytesEnd = 0;
+	else if (offset + (off_t)bytesEnd > fileSize)
+		bytesEnd = fileSize - offset;
 
 	if (status == B_OK && bytesEnd < bytesUntouched) {
 		// Clear out any leftovers that were not touched by the above read.
@@ -504,6 +512,16 @@ read_from_file(file_cache_ref* ref, void* cookie, off_t offset,
 	status_t status = vfs_read_pages(ref->vnode, cookie, offset + pageOffset,
 		&vec, 1, 0, &toRead);
 
+	if (status == B_OK && toRead < bufferSize) {
+		// The file got shorter since the size of the request was checked.
+		// Clear what was not read, like read_into_cache() does.
+		void* rest = (void*)(buffer + toRead);
+		if (IS_USER_ADDRESS(buffer))
+			status = user_memset(rest, 0, bufferSize - toRead);
+		else
+			memset(rest, 0, bufferSize - toRead);
+	}
+
 	if (status == B_OK)
 		reserve_pages(ref, reservation, reservePages, false);
 
@@ -570,6 +588,12 @@ write_to_cache(file_cache_ref* ref, void* cookie, off_t offset,
 
 		status = vfs_read_pages(ref->vnode, cookie, offset, &readVec, 1,
 			B_PHYSICAL_IO_REQUEST, &bytesRead);
+
+		if (status == B_OK && bytesRead < B_PAGE_SIZE) {
+			// the space beyond the file size needs to be cleaned
+			vm_memset_physical(vecs[0].base + bytesRead, 0,
+				B_PAGE_SIZE - bytesRead);
+		}
 	}
 
 	size_t lastPageOffset = (pageOffset + bufferSize) % B_PAGE_SIZE;
@@ -813,6 +837,11 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 		if (lastOffset > startOffset) {
 			// don't return the error, but treat this as a partial read/write
 			*_size = lastOffset - startOffset;
+
+			// unless cache_io() can retry the rest: a fault on the buffer
+			// may have failed only because it could not wait for a page
+			if (error == B_BUSY || error == B_BAD_ADDRESS)
+				return error;
 			return B_OK;
 		}
 
@@ -834,7 +863,7 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 			} else
 				function = doWrite ? write_to_cache : read_into_cache;
 
-			if (doWrite) {
+			if (doWrite && ref->write_throttled) {
 				// Make sure there's enough space in the modified queue for the
 				// next set of pages. The situation can change while we have locks
 				// released, but since the modified quota is "best effort" anyway
@@ -846,6 +875,18 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 					if (page == NULL || page->State() != PAGE_STATE_MODIFIED)
 						toModified++;
 				}
+
+				// The wait unlocks the cache. Write the pages we found missing
+				// so far first: a page fault through a mapping of the file
+				// could insert a page among them meanwhile, and
+				// write_to_cache() would then insert a second page at that
+				// offset.
+				status = satisfy_cache_io(ref, cookie, function, offset,
+					buffer, useBuffer, pageOffset, bytesLeft, reservePages,
+					lastOffset, lastBuffer, lastPageOffset, lastLeft,
+					lastReservedPages, &reservation);
+				if (status != B_OK)
+					return partial(status);
 
 				locker.Unlock();
 				status = modifiedQueue->WaitIfOverQuota(toModified, 0, B_CAN_INTERRUPT);
@@ -992,17 +1033,18 @@ static status_t
 cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 	size_t* _size, bool doWrite)
 {
-	size_t originalSize = *_size;
+	const size_t originalSize = *_size;
 
 	thread_get_current_thread()->page_fault_waits_allowed--;
 	status_t status = do_cache_io(ref, cookie, offset, buffer, _size, doWrite);
 	thread_get_current_thread()->page_fault_waits_allowed++;
 
-	if (status == B_BUSY) {
-		// This likely means that fault handler would've needed to wait for a page,
-		// but we can't allow that here because it could be one of our pages that
-		// it would've waited on, which would cause a deadlock.
-		// Call memset so that all pages are faulted in, and retry.
+	if (status == B_BUSY || status == B_BAD_ADDRESS) {
+		// This likely (B_BUSY) means, or could (B_BAD_ADDRESS) mean, that the
+		// fault handler would've needed to wait for a page, but we can't allow
+		// that here because it could be one of our pages that it would've
+		// waited on, which would cause a deadlock. So, we temporarily lock
+		// the memory before retrying.
 		off_t retryOffset = offset;
 		addr_t retryBuffer = buffer;
 		size_t retrySize = originalSize;
@@ -1010,19 +1052,55 @@ cache_io(void* ref, void* cookie, off_t offset, addr_t buffer,
 			retryOffset += *_size;
 			retryBuffer += *_size;
 			retrySize -= *_size;
-		}
-		if (IS_USER_ADDRESS(buffer)) {
-			status = user_memset((void*)retryBuffer, 0, retrySize);
 		} else {
-			memset((void*)retryBuffer, 0, retrySize);
-			status = B_OK;
+			*_size = 0;
 		}
-		if (status == B_OK) {
+
+		// Lock and retry one chunk at a time, the same size do_cache_io()
+		// works in: wired pages can't be paged out, so wiring all of a large
+		// request at once could take every free page and leave us waiting
+		// for one that never comes.
+		const uint32 lockFlags = doWrite ? 0 : B_READ_DEVICE;
+		const size_t kMaxRetryChunk = MAX_IO_VECS * B_PAGE_SIZE;
+
+		status = B_OK;
+		while (retrySize > 0) {
+			const size_t lockSize = min_c(retrySize, kMaxRetryChunk);
+			status = lock_memory((void*)retryBuffer, lockSize, lockFlags);
+			if (status != B_OK) {
+				if (status != B_NO_MEMORY) {
+					// The buffer cannot be used (e.g. it is read-only, and we
+					// are reading). Report that like any other bad buffer.
+					status = B_BAD_ADDRESS;
+				}
+				break;
+			}
+
+			size_t chunkDone = lockSize;
 			thread_get_current_thread()->page_fault_waits_allowed--;
-			status = do_cache_io(ref, cookie, retryOffset, retryBuffer, &retrySize, doWrite);
-			*_size += retrySize;
+			status = do_cache_io(ref, cookie, retryOffset, retryBuffer, &chunkDone,
+				doWrite);
 			thread_get_current_thread()->page_fault_waits_allowed++;
+
+			unlock_memory((void*)retryBuffer, lockSize, lockFlags);
+
+			if (status != B_OK && chunkDone == lockSize) {
+				// do_cache_io() leaves the size alone when it made no progress
+				chunkDone = 0;
+			}
+
+			*_size += chunkDone;
+			retryOffset += chunkDone;
+			retryBuffer += chunkDone;
+			retrySize -= chunkDone;
+
+			// stop on an error or a short transfer (end of file)
+			if (status != B_OK || chunkDone < lockSize)
+				break;
 		}
+
+		if (status != B_OK && *_size != 0)
+			return B_OK;
 	}
 
 	return status;
@@ -1234,12 +1312,25 @@ cache_node_launched(size_t argCount, char*  const* args)
 extern "C" status_t
 file_cache_init_post_boot_device(void)
 {
-	// ToDo: get cache module out of driver settings
+	// A cache module (as file_cache/launch_speedup/v1, which no image
+	// includes) is only looked for when the kernel settings name one, with
+	// "file_cache_module <name>"
+	void* handle = load_driver_settings("kernel");
+	if (handle == NULL)
+		return B_OK;
 
-	if (get_module("file_cache/launch_speedup/v1",
-			(module_info**)&sCacheModule) == B_OK) {
-		dprintf("** opened launch speedup: %" B_PRId64 "\n", system_time());
+	// Like CACHE_SET_MODULE, only accept a cache module: any other module
+	// would be called through the cache hooks
+	const char* name = get_driver_parameter(handle, "file_cache_module", NULL,
+		NULL);
+	if (name != NULL) {
+		if (strncmp(name, CACHE_MODULES_NAME, strlen(CACHE_MODULES_NAME)) != 0)
+			dprintf("file_cache: %s is not a cache module\n", name);
+		else if (get_module(name, (module_info**)&sCacheModule) == B_OK)
+			dprintf("file_cache: using cache module %s\n", name);
 	}
+
+	unload_driver_settings(handle);
 	return B_OK;
 }
 
@@ -1282,6 +1373,7 @@ file_cache_create(dev_t mountID, ino_t vnodeID, off_t size)
 	memset(ref->last_access, 0, sizeof(ref->last_access));
 	ref->last_access_index = 0;
 	ref->disabled_count = 0;
+	ref->write_throttled = true;
 
 	// TODO: delay VMCache creation until data is
 	//	requested/written for the first time? Listing lots of
@@ -1400,6 +1492,32 @@ file_cache_set_size(void* _cacheRef, off_t newSize)
 		// Note, the priority doesn't really matter, since this cache doesn't
 		// reserve any memory.
 	return status;
+}
+
+
+/*!	Sets whether file_cache_write() waits until the device has few enough
+	modified pages before it adds to them (the default), or never does.
+
+	The wait is for the page writer, which needs what the file system's
+	write hooks need for every file it writes back: in most file systems a
+	lock of the node. A file system that calls file_cache_write() with such
+	a lock held, of any node that may have modified pages, cannot wait: the
+	page writer would wait for the lock in turn, and neither would get
+	anywhere. If it cannot avoid that for some of its files (those it writes
+	in a transaction that has locked other nodes, say), it turns the wait
+	off for them. Their writes are then not held back when the device cannot
+	keep up, so this is for files that are written rarely, or in small
+	amounts.
+*/
+extern "C" void
+file_cache_set_write_throttled(void* _cacheRef, bool throttled)
+{
+	file_cache_ref* ref = (file_cache_ref*)_cacheRef;
+	if (ref == NULL)
+		return;
+
+	AutoLocker<VMCache> _(ref->cache);
+	ref->write_throttled = throttled;
 }
 
 

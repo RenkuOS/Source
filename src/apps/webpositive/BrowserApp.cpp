@@ -46,6 +46,7 @@
 #include "BrowserWindow.h"
 #include "BrowsingHistory.h"
 #include "DownloadWindow.h"
+#include "SettingsKeys.h"
 #include "SettingsMessage.h"
 #include "SettingsWindow.h"
 #include "ConsoleWindow.h"
@@ -314,6 +315,9 @@ BrowserApp::MessageReceived(BMessage* message)
 		// Accessing the default instance will load the history from disk.
 		BrowsingHistory::DefaultInstance();
 		break;
+	case MSG_SAVE_BROWSING_HISTORY:
+		BrowsingHistory::DefaultInstance()->SaveIfNeeded();
+		break;
 	case B_SILENT_RELAUNCH:
 		_CreateNewPage("");
 		break;
@@ -450,6 +454,10 @@ BrowserApp::QuitRequested()
 
 	fSettings->SetValue("window frame", fLastWindowFrame);
 	if (fDownloadWindow->Lock()) {
+		if (fSettings->GetValue(kSettingsKeyRemoveFinishedDownloadsOnExit,
+				false)) {
+			fDownloadWindow->RemoveFinishedDownloads();
+		}
 		fSettings->SetValue("downloads window frame", fDownloadWindow->Frame());
 		fSettings->SetValue("show downloads", !fDownloadWindow->IsHidden());
 		fDownloadWindow->Unlock();

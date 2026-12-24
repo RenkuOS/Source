@@ -10,7 +10,7 @@
 
 
 #include <disk_device_manager.h>
-#include <Vector.h>
+#include <util/Vector.h>
 
 
 struct user_partition_data;
@@ -54,6 +54,7 @@ public:
 	virtual status_t PublishDevice();
 	virtual status_t UnpublishDevice();
 	virtual status_t RepublishDevice();
+			status_t PublishSize();
 	bool IsPublished() const;
 
 	void SetBusy(bool busy);

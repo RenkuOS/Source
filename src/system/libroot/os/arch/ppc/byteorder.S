@@ -21,7 +21,9 @@ FUNCTION(__swap_int16):
  *					   r3
  */
 FUNCTION(__swap_int32):
-		lwbrx	%r4, 0, %r3		// Load and inverse r3 into r4
+		rotlwi	%r4, %r3, 8
+		rlwimi	%r4, %r3, 24, 0, 7
+		rlwimi	%r4, %r3, 24, 16, 23
 		mr		%r3, %r4
 		blr
 
@@ -30,10 +32,13 @@ FUNCTION(__swap_int32):
  *					   r3/r4
  */
 FUNCTION(__swap_int64):
-		lwbrx	%r5, 0, %r3
-		mr		%r3, %r5
-		lwbrx	%r5, 0, %r4
-		mr		%r4, %r5		// copy lower 32 bits
+		rotlwi	%r5, %r3, 8
+		rlwimi	%r5, %r3, 24, 0, 7
+		rlwimi	%r5, %r3, 24, 16, 23
+		rotlwi	%r3, %r4, 8
+		rlwimi	%r3, %r4, 24, 0, 7
+		rlwimi	%r3, %r4, 24, 16, 23
+		mr		%r4, %r5
 		blr
 
 

@@ -8,6 +8,9 @@
 
 #include <Catalog.h>
 
+#include <new>
+#include <stdint.h>
+
 #include "BaseTranslator.h"
 
 #undef B_TRANSLATION_CONTEXT
@@ -18,6 +21,7 @@ PSDLoader::PSDLoader(BPositionIO *src)
 {
 	fLoaded = false;
 	fStream = src;
+	fTransparentIndex = 256;
 
 	fStream->Seek(0, SEEK_END);
 	fStreamSize = fStream->Position();
@@ -88,10 +92,15 @@ PSDLoader::IsSupported(void)
 	if (fVersion != PSD_FILE && fVersion != PSB_FILE)
 		return false;
 
-	if (fChannels < 0 || fChannels > PSD_MAX_CHANNELS)
+	if (fChannels < 1 || fChannels > PSD_MAX_CHANNELS)
 		return false;
 
-	if (fDepth > 16)
+	if (fDepth != 1 && fDepth != 8 && fDepth != 16)
+		return false;
+
+	// reject dimensions whose B_RGBA32 data size does not fit in int32
+	if (fWidth <= 0 || fHeight <= 0
+		|| (int64)fWidth * 4 * fHeight > INT32_MAX)
 		return false;
 
 	if (_ColorFormat() == PSD_COLOR_FORMAT_UNSUPPORTED)
@@ -192,21 +201,35 @@ PSDLoader::Decode(BPositionIO *target)
 	if (!IsSupported())
 		return B_NO_TRANSLATOR;
 
-	fStreamBuffer = new uint8[fStreamSize];
+	fStreamBuffer = new(std::nothrow) uint8[fStreamSize];
+	if (fStreamBuffer == NULL)
+		return B_NO_MEMORY;
 	fStream->Seek(0, SEEK_SET);
-	fStream->Read(fStreamBuffer, fStreamSize);
+	if (fStream->Read(fStreamBuffer, fStreamSize) != (ssize_t)fStreamSize) {
+		delete[] fStreamBuffer;
+		return B_NO_TRANSLATOR;
+	}
 
 	int32 depthBytes = fDepth / 8;
 	int32 rowBytes = (fWidth * fDepth) / 8;
 	int32 channelBytes = rowBytes * fHeight;
 
+	status_t status = B_OK;
 	uint8 *imageData[PSD_MAX_CHANNELS];
-	for (int i = 0; i < fChannels; i++)
-		imageData[i] = new uint8[channelBytes];
+	for (int i = 0; i < fChannels; i++) {
+		imageData[i] = new(std::nothrow) uint8[channelBytes];
+		if (imageData[i] == NULL)
+			status = B_NO_MEMORY;
+	}
 
-	switch (fCompression) {
+	switch (status != B_OK ? -1 : fCompression) {
 		case PSD_COMPRESSED_RAW:
 		{
+			if (fStreamPos > fStreamSize || (uint64)channelBytes * fChannels
+					> fStreamSize - fStreamPos) {
+				status = B_NO_TRANSLATOR;
+				break;
+			}
 			for (int channelIdx = 0; channelIdx < fChannels; channelIdx++) {
 				uint8 *ptr = imageData[channelIdx];
 				for (int i = 0; i < channelBytes; i++, ptr++)
@@ -217,29 +240,47 @@ PSDLoader::Decode(BPositionIO *target)
 		case PSD_COMPRESSED_RLE:
 		{
 			if (fVersion == PSD_FILE)
-				fStreamPos += fHeight * fChannels * 2;
+				fStreamPos += (size_t)fHeight * fChannels * 2;
 			else if (fVersion == PSB_FILE)
-				fStreamPos += fHeight * fChannels * 4;
+				fStreamPos += (size_t)fHeight * fChannels * 4;
 
-			for (int channelIdx = 0; channelIdx < fChannels; channelIdx++) {
+			for (int channelIdx = 0; channelIdx < fChannels
+					&& status == B_OK; channelIdx++) {
 				uint8 *ptr = imageData[channelIdx];
 				// Read the RLE data.
 				int count = 0;
 				while (count < channelBytes) {
+					if (fStreamPos >= fStreamSize) {
+						status = B_NO_TRANSLATOR;
+						break;
+					}
 					uint8 len = (uint8)fStreamBuffer[fStreamPos++];
 					if (len == 128) {
 						continue;
 					} else if (len < 128) {
 						len++;
+						if (len > channelBytes - count
+							|| len > fStreamSize - fStreamPos) {
+							status = B_NO_TRANSLATOR;
+							break;
+						}
 						count += len;
 						while (len) {
 							*ptr++ = (int8)fStreamBuffer[fStreamPos++];
 							len--;
 						}
 					} else if (len > 128) {
+						if (fStreamPos >= fStreamSize) {
+							status = B_NO_TRANSLATOR;
+							break;
+						}
 						int8 val = (int8)fStreamBuffer[fStreamPos++];
 						len ^= 255;
 						len += 2;
+						if (len > channelBytes - count) {
+							status = B_NO_TRANSLATOR;
+							break;
+						}
 						count += len;
 						while (len) {
 							*ptr++ = val;
@@ -251,13 +292,18 @@ PSDLoader::Decode(BPositionIO *target)
 			break;
 		}
 		default:
-			delete[] fStreamBuffer;
-			for (int i = 0; i < fChannels; i++)
-				delete[] imageData[i];
-			return 	B_NO_TRANSLATOR;
+			if (status == B_OK)
+				status = B_NO_TRANSLATOR;
+			break;
 	}
 
 	delete[] fStreamBuffer;
+
+	if (status != B_OK) {
+		for (int i = 0; i < fChannels; i++)
+			delete[] imageData[i];
+		return status;
+	}
 
 	TranslatorBitmap bitsHeader;
 	bitsHeader.magic = B_TRANSLATOR_BITMAP;
@@ -285,7 +331,12 @@ PSDLoader::Decode(BPositionIO *target)
 
 	target->Write(&bitsHeader, sizeof(TranslatorBitmap));
 
-	uint8 *lineData = new uint8[fWidth * sizeof(uint32)];
+	uint8 *lineData = new(std::nothrow) uint8[fWidth * sizeof(uint32)];
+	if (lineData == NULL) {
+		for (int i = 0; i < fChannels; i++)
+			delete[] imageData[i];
+		return B_NO_MEMORY;
+	}
 
 	switch (colorFormat) {
 		case PSD_COLOR_FORMAT_BITMAP:
@@ -300,9 +351,18 @@ PSDLoader::Decode(BPositionIO *target)
 		{
 			int32 paletteSize = fColorModeDataSize / 3;
 
-			uint8 *colorData = new uint8[fColorModeDataSize];
+			uint8 *colorData = new(std::nothrow) uint8[fColorModeDataSize];
+			if (colorData == NULL) {
+				status = B_NO_MEMORY;
+				break;
+			}
 			fStream->Seek(fColorModeDataPos, SEEK_SET);
-			fStream->Read(colorData, fColorModeDataSize);
+			if (fStream->Read(colorData, fColorModeDataSize)
+					!= (ssize_t)fColorModeDataSize) {
+				delete[] colorData;
+				status = B_NO_TRANSLATOR;
+				break;
+			}
 
 			if (_ParseImageResources() != B_OK)
 				fTransparentIndex = 256;
@@ -315,9 +375,12 @@ PSDLoader::Decode(BPositionIO *target)
 				uint8 *ptr = lineData;
 				for (int w = 0; w < fWidth; w++) {
 					uint8 colorIndex = imageData[0][index];
-					ptr[0] = bluePalette[colorIndex];
-					ptr[1] = greenPalette[colorIndex];
-					ptr[2] = redPalette[colorIndex];
+					if (colorIndex < paletteSize) {
+						ptr[0] = bluePalette[colorIndex];
+						ptr[1] = greenPalette[colorIndex];
+						ptr[2] = redPalette[colorIndex];
+					} else
+						ptr[0] = ptr[1] = ptr[2] = 0;
 					ptr[3] = colorIndex == fTransparentIndex ? 0 : 255;
 
 					ptr += sizeof(uint32);
@@ -457,14 +520,14 @@ PSDLoader::Decode(BPositionIO *target)
 	for (int i = 0; i < fChannels; i++)
 		delete[] imageData[i];
 
-	return B_OK;
+	return status;
 }
 
 
 int64
 PSDLoader::_GetInt64FromStream(BPositionIO *in)
 {
-	int64 ret;
+	int64 ret = 0;
 	in->Read(&ret, sizeof(int64));
 	return B_BENDIAN_TO_HOST_INT64(ret);
 }
@@ -473,7 +536,7 @@ PSDLoader::_GetInt64FromStream(BPositionIO *in)
 int32
 PSDLoader::_GetInt32FromStream(BPositionIO *in)
 {
-	int32 ret;
+	int32 ret = 0;
 	in->Read(&ret, sizeof(int32));
 	return B_BENDIAN_TO_HOST_INT32(ret);
 }
@@ -482,7 +545,7 @@ PSDLoader::_GetInt32FromStream(BPositionIO *in)
 int16
 PSDLoader::_GetInt16FromStream(BPositionIO *in)
 {
-	int16 ret;
+	int16 ret = 0;
 	in->Read(&ret, sizeof(int16));
 	return B_BENDIAN_TO_HOST_INT16(ret);
 }
@@ -491,7 +554,7 @@ PSDLoader::_GetInt16FromStream(BPositionIO *in)
 int8
 PSDLoader::_GetInt8FromStream(BPositionIO *in)
 {
-	int8 ret;
+	int8 ret = 0;
 	in->Read(&ret, sizeof(int8));
 	return ret;
 }
@@ -500,7 +563,7 @@ PSDLoader::_GetInt8FromStream(BPositionIO *in)
 uint8
 PSDLoader::_GetUInt8FromStream(BPositionIO *in)
 {
-	uint8 ret;
+	uint8 ret = 0;
 	in->Read(&ret, sizeof(uint8));
 	return ret;
 }
@@ -532,6 +595,9 @@ PSDLoader::_ParseImageResources(void)
 		BString resName, name;
 		int nameLength = 0;
 		while (true) {
+			if (nameLength >= 256
+				|| fStream->Position() >= (off_t)fStreamSize)
+				return B_ERROR;
 			int charData = _GetUInt8FromStream(fStream);
 			nameLength++;
 			if (charData == 0) {

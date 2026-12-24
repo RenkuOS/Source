@@ -718,6 +718,7 @@ void x86_init_fpu();
 bool x86_check_feature(uint32 feature, enum x86_feature_type type);
 bool x86_use_pat();
 void* x86_get_double_fault_stack(int32 cpu, size_t* _size);
+void* x86_get_debug_exception_stack(int32 cpu, size_t* _size);
 int32 x86_double_fault_get_cpu(void);
 
 void x86_invalid_exception(iframe* frame);
@@ -750,6 +751,20 @@ static inline void
 arch_cpu_idle(void)
 {
 	gCpuIdleFunc();
+}
+
+
+/*!	Waits for an interrupt with interrupts disabled: returns once one is
+	pending (it is handled when interrupts are enabled again). For suspend
+	to idle (s2idle.cpp), which must not miss the wake-up between deciding
+	to wait and waiting.
+*/
+static inline void
+arch_cpu_wait_for_interrupt(void)
+{
+	// STI takes effect after the next instruction: no interrupt comes in
+	// between, and HLT ends on the first one, which is handled right away
+	asm volatile("sti; hlt; cli" : : : "memory");
 }
 
 

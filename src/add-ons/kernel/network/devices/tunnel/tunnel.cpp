@@ -46,6 +46,10 @@ struct tunnel_device : net_device {
 	net_fifo			send_queue, receive_queue;
 
 	int32				open_count;
+	int32				ref_count;
+		// one for the stack, one for an open device file
+	int32				detached;
+		// the interface is gone; an open device file only gets errors
 
 	mutex				select_lock;
 	select_sync_pool*	select_pool;
@@ -80,6 +84,37 @@ find_tunnel_device(const char* name)
 }
 
 
+static void
+remove_tunnel_device(tunnel_device* device)
+{
+	MutexLocker devicesLocker(gDevicesLock);
+	for (size_t i = 0; i < B_COUNT_OF(gDevices); i++) {
+		if (gDevices[i] == device) {
+			gDevices[i] = NULL;
+			return;
+		}
+	}
+}
+
+
+/*!	Releases a reference to \a device and deletes it with the last one.
+	The network stack holds a reference until tunnel_uninit(), and an open
+	device file holds one until tunnel_free(), which can come later: an
+	interface can be deleted while its device file is still open.
+*/
+static void
+put_tunnel_device(tunnel_device* device)
+{
+	if (atomic_add(&device->ref_count, -1) != 1)
+		return;
+
+	gStackModule->uninit_fifo(&device->send_queue);
+	gStackModule->uninit_fifo(&device->receive_queue);
+	mutex_destroy(&device->select_lock);
+	delete device;
+}
+
+
 //	#pragma mark - devfs device
 
 
@@ -100,11 +135,14 @@ tunnel_open(const char* name, uint32 flags, void** _cookie)
 		return EBUSY;
 
 	tunnel_cookie* cookie = new(std::nothrow) tunnel_cookie;
-	if (cookie == NULL)
+	if (cookie == NULL) {
+		atomic_and(&device->open_count, 0);
 		return B_NO_MEMORY;
+	}
 
 	cookie->device = device;
 	cookie->flags = flags;
+	atomic_add(&device->ref_count, 1);
 
 	*_cookie = cookie;
 	return B_OK;
@@ -127,8 +165,10 @@ status_t
 tunnel_free(void* _cookie)
 {
 	tunnel_cookie* cookie = (tunnel_cookie*)_cookie;
-	atomic_and(&cookie->device->open_count, 0);
+	tunnel_device* device = cookie->device;
+	atomic_and(&device->open_count, 0);
 	delete cookie;
+	put_tunnel_device(device);
 	return B_OK;
 }
 
@@ -156,16 +196,21 @@ tunnel_read(void* _cookie, off_t position, void* data, size_t* _length)
 {
 	tunnel_cookie* cookie = (tunnel_cookie*)_cookie;
 
+	if (atomic_get(&cookie->device->detached) != 0)
+		return ENXIO;
+
 	net_buffer* buffer = NULL;
 	status_t status = gStackModule->fifo_dequeue_buffer(
 		&cookie->device->send_queue, 0, B_INFINITE_TIMEOUT, &buffer);
 	if (status != B_OK)
-		return status;
+		return atomic_get(&cookie->device->detached) != 0 ? ENXIO : status;
 
 	const size_t length = min_c(*_length, buffer->size);
 	status = gBufferModule->read(buffer, 0, data, length);
-	if (status != B_OK)
+	if (status != B_OK) {
+		gBufferModule->free(buffer);
 		return status;
+	}
 	*_length = length;
 
 	gBufferModule->free(buffer);
@@ -177,6 +222,9 @@ status_t
 tunnel_write(void* _cookie, off_t position, const void* data, size_t* _length)
 {
 	tunnel_cookie* cookie = (tunnel_cookie*)_cookie;
+
+	if (atomic_get(&cookie->device->detached) != 0)
+		return ENXIO;
 
 	net_buffer* buffer = gBufferModule->create(256);
 	if (buffer == NULL)
@@ -241,7 +289,8 @@ tunnel_select(void* _cookie, uint8 event, uint32 ref, selectsync* sync)
 	selectLocker.Unlock();
 
 	MutexLocker fifoLocker(cookie->device->send_queue.lock);
-	if (event == B_SELECT_READ && cookie->device->send_queue.current_bytes != 0)
+	if (event == B_SELECT_READ && (cookie->device->send_queue.current_bytes != 0
+			|| atomic_get(&cookie->device->detached) != 0))
 		notify_select_event(sync, event);
 	if (event == B_SELECT_WRITE)
 		notify_select_event(sync, event);
@@ -312,6 +361,7 @@ tunnel_init(const char* name, net_device** _device)
 
 	memset(device, 0, sizeof(tunnel_device));
 	strcpy(device->name, name);
+	device->ref_count = 1;
 
 	device->mtu = ETHER_MAX_FRAME_SIZE;
 	device->media = IFM_ACTIVE;
@@ -336,6 +386,7 @@ tunnel_init(const char* name, net_device** _device)
 	status_t status = gStackModule->init_fifo(&device->send_queue,
 		"tunnel send queue", TUNNEL_QUEUE_MAX);
 	if (status != B_OK) {
+		remove_tunnel_device(device);
 		delete device;
 		return status;
 	}
@@ -344,6 +395,7 @@ tunnel_init(const char* name, net_device** _device)
 		"tunnel receive queue", TUNNEL_QUEUE_MAX);
 	if (status != B_OK) {
 		gStackModule->uninit_fifo(&device->send_queue);
+		remove_tunnel_device(device);
 		delete device;
 		return status;
 	}
@@ -354,6 +406,8 @@ tunnel_init(const char* name, net_device** _device)
 	if (status != B_OK) {
 		gStackModule->uninit_fifo(&device->send_queue);
 		gStackModule->uninit_fifo(&device->receive_queue);
+		mutex_destroy(&device->select_lock);
+		remove_tunnel_device(device);
 		delete device;
 		return status;
 	}
@@ -368,25 +422,25 @@ tunnel_uninit(net_device* _device)
 {
 	tunnel_device* device = (tunnel_device*)_device;
 
-	MutexLocker devicesLocker(gDevicesLock);
-	if (atomic_get(&device->open_count) != 0)
-		return EBUSY;
+	// The stack ignores a failure here and puts the module, so this must
+	// not fail when the device file is still open. Once the device is out
+	// of the array, tunnel_open() cannot find it any more.
+	remove_tunnel_device(device);
 
-	for (size_t i = 0; i < B_COUNT_OF(gDevices); i++) {
-		if (gDevices[i] != device)
-			continue;
-
-		gDevices[i] = NULL;
-		break;
-	}
+	// An open device file stays connected and keeps its reference: it gets
+	// ENXIO from then on, and the device goes with its tunnel_free().
 	status_t status = devfs_unpublish_device(device->name, false);
 	if (status != B_OK)
 		panic("devfs_unpublish_device failed: %" B_PRId32, status);
 
-	gStackModule->uninit_fifo(&device->send_queue);
-	gStackModule->uninit_fifo(&device->receive_queue);
-	mutex_destroy(&device->select_lock);
-	delete device;
+	// Wake a reader in tunnel_read() and threads in select().
+	atomic_set(&device->detached, 1);
+	release_sem_etc(device->send_queue.notify, B_INTERRUPTED, B_RELEASE_ALL);
+	MutexLocker selectLocker(device->select_lock);
+	notify_select_event_pool(device->select_pool, B_SELECT_READ);
+	selectLocker.Unlock();
+
+	put_tunnel_device(device);
 	return B_OK;
 }
 
@@ -490,7 +544,9 @@ tunnel_remove_multicast(net_device* device, const sockaddr* address)
 net_device_module_info sTunModule = {
 	{
 		"network/devices/tunnel/v1",
-		0,
+		// devfs calls the device hooks of an open device file even after
+		// the stack has put this module (see tunnel_uninit()).
+		B_KEEP_LOADED,
 		NULL
 	},
 	tunnel_init,

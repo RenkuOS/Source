@@ -155,14 +155,20 @@ InstallPackageProcess::RunInternal()
 		PackageManager(static_cast<BPackageInstallationLocation>(InstallLocation()));
 	ObjectDeleter<PackageManager> solverDeleter(packageManager);
 
+	// Cancellation and error handling restore this state.
+	const PackageState state = PackageUtils::State(FindPackageByName(fPackageName));
 	SetPackageState(fPackageName, PENDING);
 
 	packageManager->Init(BPackageManager::B_ADD_INSTALLED_REPOSITORIES
 		| BPackageManager::B_ADD_REMOTE_REPOSITORIES | BPackageManager::B_REFRESH_REPOSITORIES);
 
-
+	// SetPackageState() replaces the package in the model.
 	PackageInfoRef package = FindPackageByName(fPackageName);
-	PackageState state = PackageUtils::State(package);
+
+	if (!package.IsSet()) {
+		HDERROR("installing, but the package [%s] is not present", fPackageName.String());
+		return B_ENTRY_NOT_FOUND;
+	}
 
 	packageManager->SetCurrentActionPackage(package, true);
 	packageManager->AddProgressListener(this);
@@ -195,6 +201,16 @@ InstallPackageProcess::RunInternal()
 	} catch (BNothingToDoException& ex) {
 		HDINFO("Nothing to do while installing package %s: %s", packageNameString,
 			ex.Message().String());
+		// The request was already satisfied. Go back to what the model said
+		// before: it follows the package daemon, so a package installed by
+		// someone else while we are open is ACTIVATED there already. If the
+		// model had not heard of the installation, the state stays as it was
+		// until the next update of the model.
+		// The daemon may also have reported the installation after the state
+		// was saved, while the repositories were refreshed. The model is then
+		// no longer PENDING and already right: leave it alone.
+		if (PackageUtils::State(FindPackageByName(fPackageName)) == PENDING)
+			SetPackageState(fPackageName, state);
 		return B_OK;
 	} catch (BException& ex) {
 		HDERROR("Exception occurred while installing package %s: %s", packageNameString,

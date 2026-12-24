@@ -59,9 +59,30 @@ malloc_arc4random_buf(void *_buf, size_t nbytes)
 #define arc4random_buf malloc_arc4random_buf
 
 
+/* issetugid() lives in libbsd; same check, so a set-ID process ignores
+ * MALLOC_OPTIONS. */
+static int
+malloc_issetugid()
+{
+	uid_t realUser, effectiveUser, savedUser;
+	gid_t realGroup, effectiveGroup, savedGroup;
+
+	if (getresuid(&realUser, &effectiveUser, &savedUser) != 0
+		|| getresgid(&realGroup, &effectiveGroup, &savedGroup) != 0) {
+		return 1;
+	}
+	return realUser != effectiveUser || realUser != savedUser
+		|| realGroup != effectiveGroup || realGroup != savedGroup;
+}
+#define issetugid malloc_issetugid
+
+
 static uint32_t
 malloc_arc4random_uniform(uint32_t upper_bound)
 {
+	// OpenBSD's returns 0 for an upper bound below 2; malloc relies on it.
+	if (upper_bound < 2)
+		return 0;
 	return (malloc_arc4random() % upper_bound);
 }
 #define arc4random_uniform malloc_arc4random_uniform
@@ -95,6 +116,26 @@ mimmutable(void* address, size_t length)
 
 
 /* memory mapping */
+
+
+/*!	Like malloc_mmap(), but does not zero pages that the pages allocator
+	recycled. \a cleared is set to whether the pages are known to be zero.
+*/
+static void*
+malloc_mmap_uncleared(size_t length, int flags, uint8* cleared)
+{
+	void* address = NULL;
+	status_t status;
+
+	length = (length + (B_PAGE_SIZE - 1)) & ~(B_PAGE_SIZE - 1);
+
+	status = __allocate_pages(&address, length, flags, cleared);
+	if (status != B_OK) {
+		__set_errno(status);
+		return MAP_FAILED;
+	}
+	return address;
+}
 
 
 static void*
@@ -161,7 +202,11 @@ valloc(size_t size)
 /* malloc implementation */
 
 #define _MALLOC_MUTEXES 32
-static mutex sMallocMutexes[_MALLOC_MUTEXES];
+// One lock per cache line: packed, every pool's lock/unlock bounces the line
+// between the cores of the other pools. 128 bytes covers Apple's line size.
+static struct {
+	mutex lock;
+} __attribute__((aligned(128))) sMallocMutexes[_MALLOC_MUTEXES];
 static pthread_once_t sThreadedMallocInitOnce = PTHREAD_ONCE_INIT;
 
 static int32 sNextMallocThreadID = 1;
@@ -173,14 +218,14 @@ static void _malloc_init(int from_rthreads);
 static inline void
 _MALLOC_LOCK(int32 index)
 {
-	mutex_lock(&sMallocMutexes[index]);
+	mutex_lock(&sMallocMutexes[index].lock);
 }
 
 
 static inline void
 _MALLOC_UNLOCK(int32 index)
 {
-	mutex_unlock(&sMallocMutexes[index]);
+	mutex_unlock(&sMallocMutexes[index].lock);
 }
 
 
@@ -189,7 +234,7 @@ init_threaded_malloc()
 {
 	u_int i;
 	for (i = 2; i < _MALLOC_MUTEXES; i++)
-		mutex_init(&sMallocMutexes[i], "heap mutex");
+		mutex_init(&sMallocMutexes[i].lock, "heap mutex");
 
 	_MALLOC_LOCK(0);
 	_malloc_init(1);
@@ -202,8 +247,8 @@ __init_heap()
 {
 	tls_set(TLS_MALLOC_SLOT, (void*)0);
 	__init_pages_allocator();
-	mutex_init(&sMallocMutexes[0], "heap mutex");
-	mutex_init(&sMallocMutexes[1], "heap mutex");
+	mutex_init(&sMallocMutexes[0].lock, "heap mutex");
+	mutex_init(&sMallocMutexes[1].lock, "heap mutex");
 	_malloc_init(0);
 	return B_OK;
 }
@@ -244,9 +289,13 @@ __heap_thread_exit()
 void
 __heap_before_fork()
 {
-	u_int i;
-	u_int nmutexes = mopts_nmutexes();
-	for (i = 0; i < nmutexes; i++)
+	u_int i, nmutexes;
+
+	// Lock mutex 0 before counting: init_threaded_malloc() switches the
+	// heap to threaded mode (and so changes the count) only while holding it.
+	_MALLOC_LOCK(0);
+	nmutexes = mopts_nmutexes();
+	for (i = 1; i < nmutexes; i++)
 		_MALLOC_LOCK(i);
 
 	__pages_allocator_before_fork();
@@ -259,7 +308,7 @@ __heap_after_fork_child()
 	u_int i;
 	u_int nmutexes = mopts_nmutexes();
 	for (i = 0; i < nmutexes; i++)
-		mutex_init(&sMallocMutexes[i], "heap mutex");
+		mutex_init(&sMallocMutexes[i].lock, "heap mutex");
 
 	__pages_allocator_after_fork(0);
 }

@@ -100,7 +100,7 @@ static void
 ps2_packet_to_movement(standard_mouse_cookie* cookie, uint8 packet[],
 	mouse_movement* pos)
 {
-	int buttons = packet[0] & 7;
+	int buttons = (packet[0] & 7) | cookie->dev->extra_buttons;
 	int xDelta = ((packet[0] & 0x10) ? ~0xff : 0) | packet[1];
 	int yDelta = ((packet[0] & 0x20) ? ~0xff : 0) | packet[2];
 	int xDeltaWheel = 0;
@@ -196,7 +196,7 @@ standard_mouse_read_event(standard_mouse_cookie* cookie,
 //	#pragma mark - Interrupt handler functions
 
 
-void
+static void
 standard_mouse_disconnect(ps2_dev* dev)
 {
 	// the mouse device might not be opened at this point
@@ -212,7 +212,7 @@ standard_mouse_disconnect(ps2_dev* dev)
 	by read() operations. The full data is obtained using 3 consecutive
 	calls to the handler, each holds a different byte on the data port.
 */
-int32
+static int32
 standard_mouse_handle_int(ps2_dev* dev)
 {
 	standard_mouse_cookie* cookie = (standard_mouse_cookie*)dev->cookie;
@@ -237,7 +237,10 @@ standard_mouse_handle_int(ps2_dev* dev)
 
 	cookie->buffer[cookie->packet_index++] = data;
 
-	if (cookie->packet_index != dev->packet_size) {
+	// dev->packet_size may shrink while a packet is assembled (when the
+	// device is probed again): end the packet then rather than running past
+	// cookie->buffer
+	if (cookie->packet_index < dev->packet_size) {
 		// packet not yet complete
 		return B_HANDLED_INTERRUPT;
 	}
@@ -413,11 +416,14 @@ standard_mouse_close(void* _cookie)
 	ps2_dev_command_timeout(cookie->dev, PS2_CMD_DISABLE, NULL, 0, NULL, 0,
 		150000);
 
-	delete_packet_buffer(cookie->standard_mouse_buffer);
-	delete_sem(cookie->standard_mouse_sem);
-
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
+	// Stop the interrupt handler from using the buffer and semaphore
+	// before they are deleted.
 	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
+
+	delete_packet_buffer(cookie->standard_mouse_buffer);
+	cookie->standard_mouse_buffer = NULL;
+	delete_sem(cookie->standard_mouse_sem);
 
 	TRACE("ps2: standard_mouse_close %s done\n", cookie->dev->name);
 	return B_OK;

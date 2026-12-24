@@ -519,9 +519,10 @@ BrowserWindow::BrowserWindow(BRect frame, SettingsMessage* appSettings, const BS
 	fForwardButton->SetIcon(202);
 	fForwardButton->TrimIcon();
 
+	// Stop while the page loads, Reload otherwise.
 	fStopButton = new BIconButton("Stop", NULL, new BMessage(STOP));
-	fStopButton->SetIcon(204);
-	fStopButton->TrimIcon();
+	fStopButtonStops = true;
+	_UpdateStopReloadButton(false);
 
 	fHomeButton = new BIconButton("Home", NULL, new BMessage(HOME));
 	fHomeButton->SetIcon(206);
@@ -707,6 +708,26 @@ BrowserWindow::~BrowserWindow()
 void
 BrowserWindow::DispatchMessage(BMessage* message, BHandler* target)
 {
+	if (_IsShutDown()) {
+		// QuitRequested() has already shut down all tabs, and the window only
+		// waits for its _QUIT_ message. Input events that were queued before
+		// that have no page to act on anymore: drop them.
+		switch (message->what) {
+			case B_KEY_DOWN:
+			case B_UNMAPPED_KEY_DOWN:
+			case B_KEY_UP:
+			case B_UNMAPPED_KEY_UP:
+			case B_MODIFIERS_CHANGED:
+			case B_MOUSE_DOWN:
+			case B_MOUSE_UP:
+			case B_MOUSE_MOVED:
+			case B_MOUSE_WHEEL_CHANGED:
+				return;
+		}
+		BWebWindow::DispatchMessage(message, target);
+		return;
+	}
+
 	const char* bytes;
 	int32 modifierKeys;
 	if ((message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)
@@ -810,6 +831,13 @@ BrowserWindow::DispatchMessage(BMessage* message, BHandler* target)
 void
 BrowserWindow::MessageReceived(BMessage* message)
 {
+	if (_IsShutDown()) {
+		// Commands posted before QuitRequested() shut down all tabs would act
+		// on a current web view that no longer exists.
+		BWebWindow::MessageReceived(message);
+		return;
+	}
+
 	switch (message->what) {
 		case OPEN_LOCATION:
 			_ShowInterface(true);
@@ -1579,6 +1607,10 @@ BrowserWindow::LoadProgress(float progress, BWebView* view)
 	else if (progress == 100 && !fLoadingProgressBar->IsHidden())
 		_ShowProgressBar(false);
 	fLoadingProgressBar->SetTo(progress);
+
+	// WebKit reports "can stop" only when notifications are resent, not when
+	// a load starts.
+	_UpdateStopReloadButton(progress < 100);
 }
 
 
@@ -1594,6 +1626,7 @@ BrowserWindow::LoadFailed(const BString& url, BWebView* view)
 	view->WebPage()->SetStatusMessage(status);
 	if (!fLoadingProgressBar->IsHidden())
 		fLoadingProgressBar->Hide();
+	_UpdateStopReloadButton(false);
 }
 
 
@@ -1786,7 +1819,7 @@ BrowserWindow::NavigationCapabilitiesChanged(bool canGoBackward,
 
 	fBackButton->SetEnabled(canGoBackward);
 	fForwardButton->SetEnabled(canGoForward);
-	fStopButton->SetEnabled(canStop);
+	_UpdateStopReloadButton(canStop);
 
 	fBackMenuItem->SetEnabled(canGoBackward);
 	fForwardMenuItem->SetEnabled(canGoForward);
@@ -1896,6 +1929,13 @@ BrowserWindow::_TabGroupShouldBeVisible() const
 }
 
 
+bool
+BrowserWindow::_IsShutDown() const
+{
+	return CurrentWebView() == NULL && fTabManager->CountTabs() == 0;
+}
+
+
 void
 BrowserWindow::_ShutdownTab(int32 index)
 {
@@ -1914,6 +1954,21 @@ void
 BrowserWindow::_TabChanged(int32 index)
 {
 	SetCurrentWebView(dynamic_cast<BWebView*>(fTabManager->ViewForTab(index)));
+}
+
+
+void
+BrowserWindow::_UpdateStopReloadButton(bool canStop)
+{
+	if (canStop == fStopButtonStops)
+		return;
+
+	fStopButtonStops = canStop;
+	fStopButton->SetIcon(canStop ? 204 : 205);
+	fStopButton->TrimIcon();
+	fStopButton->SetMessage(new BMessage(canStop ? STOP : RELOAD));
+	fStopButton->Invalidate();
+		// SetIcon() does not redraw the button.
 }
 
 

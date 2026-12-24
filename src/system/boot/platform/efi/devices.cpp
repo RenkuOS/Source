@@ -127,12 +127,23 @@ device_contains_partition(EfiDevice *device, boot::Partition *partition)
 		uint32 blockSize = device->BlockSize();
 		gpt_table_header *deviceHeader =
 			(gpt_table_header*)malloc(blockSize);
-		ssize_t bytesRead = device->ReadAt(NULL, blockSize, deviceHeader,
-			blockSize);
+		// With only the backup table (the start of the disk belongs to
+		// something else, as on NVIDIA Tegra systems), compare with that
+		// one: the header in memory was rebuilt from it.
+		const gpt_table_header& tableHeader = header->TableHeader();
+		uint64 headerBlock = header->IsBackupOnly()
+			? tableHeader.alternate_block : 1;
+		ssize_t bytesRead = device->ReadAt(NULL, headerBlock * blockSize,
+			deviceHeader, blockSize);
 		if (bytesRead != (ssize_t)blockSize)
 			return false;
 
-		if (memcmp(deviceHeader, &header->TableHeader(),
+		if (header->IsBackupOnly()) {
+			if (memcmp(&deviceHeader->disk_guid, &tableHeader.disk_guid,
+					sizeof(guid_t)) != 0
+				|| deviceHeader->entries_crc != tableHeader.entries_crc)
+				return false;
+		} else if (memcmp(deviceHeader, &tableHeader,
 				sizeof(gpt_table_header)) != 0)
 			return false;
 

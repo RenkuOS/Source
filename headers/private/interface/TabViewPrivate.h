@@ -22,6 +22,8 @@ public:
 
 			void				SetTabView(BTabView* tabView)
 									{ fTab->fTabView = tabView; }
+			BTabView*			TabView() const
+									{ return fTab->fTabView; }
 
 private:
 			BTab* fTab;

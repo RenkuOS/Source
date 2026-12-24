@@ -41,6 +41,7 @@ public:
 									bool isFake);
 
 	virtual	void				ModifiersChanged(int32 modifiers);
+	virtual	bool				BeginDrag(BPoint where);
 
 protected:
 	virtual bool				AlterDeltaForSnap(Window* window, BPoint& delta,

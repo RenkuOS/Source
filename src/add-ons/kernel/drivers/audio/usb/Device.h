@@ -8,6 +8,8 @@
 #define _USB_AUDIO_DEVICE_H_
 
 
+#include <lock.h>
+
 #include "AudioControlInterface.h"
 #include "Stream.h"
 
@@ -98,6 +100,8 @@ public:
 private:
 			status_t		_SetupEndpoints();
 			void			_ReadProductName();
+			bool			_DetectHighSpeed(
+								const usb_device_descriptor* descriptor);
 			bool			_FetchStringAscii(uint8 index, uint16 langId,
 								char* out, size_t outSize);
 			uint32			_ReadLangIds(uint16* langs, uint32 maxCount);
@@ -114,8 +118,14 @@ private:
 			status_t		fStatus;
 			bool			fOpen;
 			bool			fRemoved;
+			// Whether InitHardwareGains() has run since the device was
+			// attached or reattached; see Open().
+			bool			fGainsInitialized;
 			usb_device		fDevice;
 			uint16			fUSBVersion;
+			// The speed the device actually runs at, NOT bcdUSB: plenty of
+			// full-speed devices report USB 2.0. See _DetectHighSpeed().
+			bool			fHighSpeed;
 			uint16			fVendorID;
 			uint16			fProductID;
 			// Cached product string and per-model instance index; see the
@@ -145,12 +155,14 @@ private:
 
 // protected:
 			status_t		_MultiGetDescription(multi_description* Description);
+			size_t			_EnableBitsSize();
 			status_t		_MultiGetEnabledChannels(multi_channel_enable* Enable);
 			status_t		_MultiSetEnabledChannels(multi_channel_enable* Enable);
 			status_t		_MultiGetBuffers(multi_buffer_list* List);
 			status_t		_MultiGetGlobalFormat(multi_format_info* Format);
 			status_t		_MultiSetGlobalFormat(multi_format_info* Format);
 			uint8			_SharedClockId();
+			void			_ArmStreams();
 			status_t		_MultiGetMix(multi_mix_value_info* Info);
 			status_t		_MultiSetMix(multi_mix_value_info* Info);
 			status_t		_MultiListMixControls(multi_mix_control_info* Info);
@@ -158,6 +170,19 @@ private:
 			status_t		_MultiBufferForceStop();
 
 			sem_id			fBuffersReadySem;
+
+			// Serialises everything that starts, stops, rebuilds or reads the
+			// geometry of a stream's buffers: B_MULTI_SET_GLOBAL_FORMAT,
+			// GET_BUFFERS, SET_BUFFERS, SET_ENABLED_CHANNELS, the buffer-frames
+			// query, FORCE_STOP, and the buffer exchange's start and report
+			// steps. Never held across the exchange's wait for a completion.
+			//
+			// Without it, a format change on one thread rebuilt the buffers
+			// while Stream::_Start() on the exchange thread was copying into
+			// them: its loop had checked i < fBufferCount against the old
+			// geometry, and the copy ran one slot past the end of both new
+			// areas (KDL, RenkuOS usb_audio on HaikuBox, 2026-12-01).
+			mutex			fStreamLock;
 
 };
 

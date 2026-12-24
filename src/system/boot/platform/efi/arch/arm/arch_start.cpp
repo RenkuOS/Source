@@ -15,6 +15,7 @@
 #include "mmu.h"
 #include "serial.h"
 #include "smp.h"
+#include "arch_smp.h"
 
 //#define TRACE_ARCH_START
 #ifdef TRACE_ARCH_START
@@ -28,6 +29,7 @@
 
 
 extern "C" void clean_dcache_all(void);
+extern void arch_quiesce_usb(void);
 extern "C" void invalidate_icache_all(void);
 
 extern "C" typedef void (*arch_enter_kernel_t)(uint32_t, addr_t, addr_t, addr_t);
@@ -176,6 +178,7 @@ arch_start_kernel(addr_t kernelEntry)
 	// they only needed to know about the maximum address, not any specific
 	// entry.
 
+	arch_quiesce_usb();
 	dprintf("Calling ExitBootServices. So long, EFI!\n");
 	serial_disable();
 
@@ -202,12 +205,18 @@ arch_start_kernel(addr_t kernelEntry)
 	serial_init();
 	serial_enable();
 
+	// The other CPUs wait on the trampoline until the kernel arguments are in
+	// place; only those that came up are counted.
+	gKernelArgs.num_cpus = arch_smp_start_other_cpus(trampolinePage,
+		final_ttbr0, kernelEntry, virtKernelArgs);
+
 	// Copy final kernel args
 	// This should be the last step before jumping to the kernel
 	// as there are some fixups happening to kernel_args even in the last minute
 	memcpy((void *)kernelArgs, &gKernelArgs, sizeof(struct kernel_args));
 
-	//smp_boot_other_cpus(final_ttbr0, kernelEntry, (addr_t)&gKernelArgs);
+	clean_dcache_all();
+	arch_smp_release_other_cpus(trampolinePage);
 
 	TRACE("CPSR = 0x%08" B_PRIx32 "\n", cpu_read_CPSR());
 	TRACE("SCTLR = 0x%08" B_PRIx32 "\n", mmu_read_SCTLR());

@@ -127,6 +127,7 @@ public:
 			ssize_t				AvailableData() const;
 
 			void				WakeAll();
+									// the caller holds fLock
 			void				NotifyOne();
 
 protected:
@@ -149,6 +150,8 @@ protected:
 	typedef DoublyLinkedList<net_buffer, NetBufferLink> BufferList;
 
 			sem_id				fNotify;
+			int32				fWaiting;
+									// readers that will wait on fNotify
 			BufferList			fBuffers;
 			size_t				fCurrentBytes;
 	mutable	LockType			fLock;
@@ -163,7 +166,7 @@ protected:
 DECL_DATAGRAM_SOCKET(inline)::DatagramSocket(const char* name,
 	net_socket* socket)
 	:
-	ProtocolSocket(socket), fCurrentBytes(0)
+	ProtocolSocket(socket), fWaiting(0), fCurrentBytes(0)
 {
 	status_t status = LockingBase::Init(&fLock, name);
 	if (status != B_OK)
@@ -283,14 +286,19 @@ DECL_DATAGRAM_SOCKET(inline ssize_t)::AvailableData() const
 
 DECL_DATAGRAM_SOCKET(inline void)::WakeAll()
 {
-	release_sem_etc(fNotify, 0, B_RELEASE_ALL);
+	// Counts on fWaiting like _NotifyOneReader(): B_RELEASE_ALL would miss a
+	// reader that has unlocked fLock but is not blocked yet.
+	const int32 waiting = fWaiting;
+	fWaiting = 0;
+	if (waiting > 0)
+		release_sem_etc(fNotify, waiting, B_DO_NOT_RESCHEDULE);
 }
 
 
 DECL_DATAGRAM_SOCKET(inline void)::NotifyOne()
 {
-	release_sem_etc(fNotify, 1, B_RELEASE_IF_WAITING_ONLY
-		| B_DO_NOT_RESCHEDULE);
+	AutoLocker _(fLock);
+	_NotifyOneReader(false);
 }
 
 
@@ -347,10 +355,21 @@ DECL_DATAGRAM_SOCKET(inline void)::_Clear()
 
 DECL_DATAGRAM_SOCKET(inline status_t)::_Wait(bigtime_t timeout)
 {
+	// Counted while fLock is still held, so that a buffer queued right after
+	// the unlock releases the semaphore for us, though we are not blocked on
+	// it yet.
+	fWaiting++;
 	LockingBase::Unlock(&fLock);
 	status_t status = acquire_sem_etc(fNotify, 1, B_CAN_INTERRUPT
 		| (timeout != 0 ? B_ABSOLUTE_TIMEOUT : B_RELATIVE_TIMEOUT), timeout);
 	LockingBase::Lock(&fLock);
+
+	if (status != B_OK && fWaiting > 0) {
+		// Not woken (timeout, signal, or a non-blocking read): uncount
+		// ourselves. If fWaiting is 0, a release meant for us is already
+		// pending; it will wake a later reader once for nothing.
+		fWaiting--;
+	}
 
 	return status;
 }
@@ -358,8 +377,10 @@ DECL_DATAGRAM_SOCKET(inline status_t)::_Wait(bigtime_t timeout)
 
 DECL_DATAGRAM_SOCKET(inline void)::_NotifyOneReader(bool notifySocket)
 {
-	release_sem_etc(fNotify, 1, B_RELEASE_IF_WAITING_ONLY
-		| B_DO_NOT_RESCHEDULE);
+	if (fWaiting > 0) {
+		fWaiting--;
+		release_sem_etc(fNotify, 1, B_DO_NOT_RESCHEDULE);
+	}
 
 	if (notifySocket) {
 		ModuleBundle::Stack()->notify_socket(fSocket, B_SELECT_READ,

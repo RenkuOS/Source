@@ -152,7 +152,7 @@ LogoView::_Init()
 	else
 		fLogo = BTranslationUtils::GetBitmap(B_PNG_FORMAT, "logo_dark.png");
 #else
-	fLogo = BTranslationUtils::GetBitmap(B_PNG_FORMAT, "walter_logo.png");
+	fLogo = BTranslationUtils::GetBitmap(B_PNG_FORMAT, "renkuos_logo.png");
 #endif
 }
 
@@ -723,7 +723,7 @@ InstallerWindow::_LaunchBootManager()
 			BAlert* alert = new BAlert(
 				B_TRANSLATE("Failed to launch BootManager"),
 				B_TRANSLATE("BootManager, the application to configure the "
-					"Haiku boot menu, could not be launched."),
+					"RenkuOS boot menu, could not be launched."),
 				B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_STOP_ALERT);
 			alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
 			alert->Go();
@@ -825,22 +825,13 @@ InstallerWindow::_UpdateControls()
 		statusText.SetToFormat(B_TRANSLATE("Press the 'Begin' button to install "
 			"from '%1s' onto '%2s'."), srcItem->Name(), dstItem->Name());
 	} else if (srcItem != NULL) {
-		BString partitionRequiredHaiku = B_TRANSLATE(
-			"Haiku has to be installed on a partition that uses "
+		BString partitionRequired = B_TRANSLATE(
+			"RenkuOS has to be installed on a partition that uses "
 			"the Be File System, but there are currently no such "
 			"partitions available on your system.");
 
-		BString partitionRequiredDebranded = B_TRANSLATE(
-			"This operating system has to be installed on a partition "
-			"that uses the Be File System, but there are currently "
-			"no such partitions available on your system.");
-
 		if (!foundOneSuitableTarget) {
-#ifdef HAIKU_DISTRO_COMPATIBILITY_OFFICIAL
-			statusText.Append(partitionRequiredHaiku);
-#else
-			statusText.Append(partitionRequiredDebranded);
-#endif
+			statusText.Append(partitionRequired);
 			statusText.Append(" ");
 			statusText.Append(B_TRANSLATE(
 				"Click on 'Set up partitions" B_UTF8_ELLIPSIS

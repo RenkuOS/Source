@@ -23,6 +23,13 @@
 #define CPSR_T				0x20
 #define CPSR_F				0x40
 #define CPSR_I				0x80
+#define CPSR_E				0x200
+#define CPSR_IT_MASK		0x0600fc00	// Thumb If-Then state
+#define CPSR_GE_MASK		0x000f0000
+#define CPSR_FLAGS_MASK		0xf8000000	// N, Z, C, V, Q
+// the bits userland may set when returning from a signal handler
+#define CPSR_USER_MASK		(CPSR_FLAGS_MASK | CPSR_GE_MASK | CPSR_IT_MASK \
+	| CPSR_E | CPSR_T)
 
 #define SCTLR_HIGH_VECTORS	0x00002000
 

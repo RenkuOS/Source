@@ -8,6 +8,7 @@
 #include "BaseJob.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
@@ -198,11 +199,17 @@ BaseJob::ResolveSourceFiles()
 void
 BaseJob::_GetSourceFileEnvironment(const char* script, BStringList& environment)
 {
+	// Other launch_daemon threads spawn jobs at the same time. Without
+	// O_CLOEXEC they inherit the write end, and the read() below never sees
+	// EOF while such a job (a service, for example) keeps running.
 	int pipes[2];
-	if (pipe(&pipes[0]) != 0) {
+	if (pipe2(&pipes[0], O_CLOEXEC) != 0) {
 		// TODO: log error
 		return;
 	}
+
+	FileDescriptorCloser pipes0(pipes[0]);
+	FileDescriptorCloser pipes1(pipes[1]);
 
 	posix_spawn_file_actions_t fileActions;
 	int status = posix_spawn_file_actions_init(&fileActions);
@@ -238,33 +245,31 @@ BaseJob::_GetSourceFileEnvironment(const char* script, BStringList& environment)
 
 	// Retrieve environment from child
 
-	close(pipes[1]);
+	pipes1.Delete();
 
-	BString line;
+	BString lines;
 	char buffer[4096];
 	while (true) {
-		ssize_t bytesRead = read(pipes[0], buffer, sizeof(buffer) - 1);
-		if (bytesRead <= 0)
+		ssize_t bytesRead;
+		do {
+			bytesRead = read(pipes[0], buffer, sizeof(buffer));
+		} while (bytesRead < 0 && errno == EINTR);
+		if (bytesRead <= 0) {
+			if (bytesRead == 0 && !lines.IsEmpty())
+				_ParseExportVariable(environment, lines);
 			break;
+		}
+		lines.Append(buffer, bytesRead);
 
-		// Make sure the buffer is null terminated
-		buffer[bytesRead] = 0;
-
-		const char* chunk = buffer;
 		while (true) {
-			const char* separator = strchrnul(chunk, '\n');
-			line.Append(chunk, separator - chunk);
-
-			_ParseExportVariable(environment, line);
-			line.Truncate(0);
-
-			if (*separator == '\0')
+			int32 newline = lines.FindFirst('\n');
+			if (newline < 0)
 				break;
-			chunk = separator + 1;
+			BString line(lines, newline);
+			_ParseExportVariable(environment, line);
+			lines.Remove(0, newline + 1);
 		}
 	}
-
-	close(pipes[0]);
 }
 
 

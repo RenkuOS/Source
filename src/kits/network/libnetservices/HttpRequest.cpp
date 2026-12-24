@@ -13,6 +13,8 @@
 #include <HttpRequest.h>
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 
 #include <cstdlib>
@@ -28,12 +30,50 @@
 #include <Socket.h>
 #include <SecureSocket.h>
 #include <StackOrHeapArray.h>
+#include <StringList.h>
 #include <ZlibCompressionAlgorithm.h>
 
 using namespace BPrivate::Network;
 
 
 static const int32 kHttpBufferSize = 4096;
+
+// The most a response may send before the end of its header section: its
+// status line and fields are kept in memory.
+static const off_t kMaxResponseHeaderSize = 256 * 1024;
+
+
+// The Referer sent for a request to another URL: without user name,
+// password or fragment (RFC 9110 section 10.1.3).
+static BString
+referer_for(const BUrl& url)
+{
+	BUrl referer(url);
+	referer.SetUserName("");
+	referer.SetPassword("");
+	BString string = referer.UrlString();
+	if (referer.HasFragment())
+		string.Truncate(string.Length() - referer.Fragment().Length() - 1);
+	return string;
+}
+
+
+static int
+port_for(const BUrl& url)
+{
+	if (url.HasPort())
+		return url.Port();
+	return url.Protocol() == "https" ? 443 : 80;
+}
+
+
+// Same scheme, host and port (RFC 6454 section 4).
+static bool
+same_origin(const BUrl& a, const BUrl& b)
+{
+	return a.Protocol() == b.Protocol() && a.Host().ICompare(b.Host()) == 0
+		&& port_for(a) == port_for(b);
+}
 
 
 namespace BPrivate {
@@ -43,19 +83,45 @@ namespace BPrivate {
 		public:
 			CheckedSecureSocket(BHttpRequest* request);
 
+			status_t		Connect(const BNetworkAddress& peer,
+					bigtime_t timeout = B_INFINITE_TIMEOUT);
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
 
+			// Whether the TCP connection was made, so that a failed TLS
+			// handshake can be told from a host that can't be reached.
+			bool			TCPConnected() const { return fTCPConnected; }
+
 		private:
 			BHttpRequest*	fRequest;
+			bool			fTCPConnected;
 	};
 
 
 	CheckedSecureSocket::CheckedSecureSocket(BHttpRequest* request)
 		:
 		BSecureSocket(),
-		fRequest(request)
+		fRequest(request),
+		fTCPConnected(false)
 	{
+	}
+
+
+	// BSecureSocket::Connect(), noting when the TCP connection is up.
+	status_t
+	CheckedSecureSocket::Connect(const BNetworkAddress& peer,
+		bigtime_t timeout)
+	{
+		status_t status = InitCheck();
+		if (status != B_OK)
+			return status;
+
+		status = BSocket::Connect(peer, timeout);
+		if (status != B_OK)
+			return status;
+
+		fTCPConnected = true;
+		return _SetupConnect(peer.HostName().String());
 	}
 
 
@@ -109,6 +175,7 @@ BHttpRequest::BHttpRequest(const BUrl& url, BDataIO* output, bool ssl,
 	fHttpVersion(B_HTTP_11),
 	fResult(url),
 	fRequestStatus(kRequestInitialState),
+	fSendCredentials(true),
 	fOptHeaders(NULL),
 	fOptPostFields(NULL),
 	fOptInputData(NULL),
@@ -131,6 +198,7 @@ BHttpRequest::BHttpRequest(const BHttpRequest& other)
 	fHttpVersion(other.fHttpVersion),
 	fResult(other.fUrl),
 	fRequestStatus(kRequestInitialState),
+	fSendCredentials(true),
 	fOptHeaders(NULL),
 	fOptPostFields(NULL),
 	fOptInputData(NULL),
@@ -217,6 +285,15 @@ void
 BHttpRequest::SetStopOnError(bool stop)
 {
 	fOptStopOnError = stop;
+}
+
+
+/*!	Refuse to follow a redirect from https to plain http, at any hop.
+*/
+void
+BHttpRequest::SetRefuseDowngrade(bool refuse)
+{
+	fOptRefuseDowngrade = refuse;
 }
 
 
@@ -391,8 +468,27 @@ BHttpRequest::_ResetOptions()
 	fOptPostFields = NULL;
 	fOptSetCookies = true;
 	fOptDiscardData = false;
+	fOptStopOnError = false;
+	fOptRefuseDowngrade = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
+}
+
+
+// The host, path and query (and the scheme, through a proxy) go into the
+// request line and the Host field as they are. Parsing a URL string refuses
+// spaces, tabs, CR and LF, but the BUrl setters do not, so a URL built from
+// untrusted parts could add lines of its own to the request. Other control
+// characters are not allowed in a request line either (RFC 9112 section 3).
+static bool
+is_safe_in_request(const BString& string)
+{
+	for (int32 i = 0; i < string.Length(); i++) {
+		unsigned char c = string.ByteAt(i);
+		if (c <= 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
 }
 
 
@@ -402,6 +498,10 @@ BHttpRequest::_ProtocolLoop()
 	// Initialize the request redirection loop
 	int8 maxRedirs = fOptMaxRedirs;
 	bool newRequest;
+	bool credentialsSent = false;
+		// Retry with credentials only once after a 401 (per URL)
+	const BUrl originalUrl(fUrl);
+	fSendCredentials = true;
 
 	do {
 		newRequest = false;
@@ -410,13 +510,29 @@ BHttpRequest::_ProtocolLoop()
 		fHeaders.Clear();
 		_ResultHeaders().Clear();
 
+		if (!is_safe_in_request(fUrl.Host()) || !is_safe_in_request(fUrl.Path())
+			|| !is_safe_in_request(fUrl.Request())
+			|| !is_safe_in_request(fUrl.Protocol())) {
+			_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+				"URL with a space or control character: not sent.");
+			return B_BAD_VALUE;
+		}
+
 		BString host = fUrl.Host();
 		int port = fSSL ? 443 : 80;
 
-		if (fUrl.HasPort())
+		if (fUrl.HasPort()) {
 			port = fUrl.Port();
+			// BNetworkAddress would cut a larger port to 16 bits; this also
+			// covers a redirect to such a URL.
+			if (port < 0 || port > 65535) {
+				_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+					"Port out of range: %d.", port);
+				return B_BAD_VALUE;
+			}
+		}
 
-		if (fContext->UseProxy()) {
+		if (fContext->UseProxy() && !fSSL) {
 			host = fContext->GetProxyHost();
 			port = fContext->GetProxyPort();
 		}
@@ -438,7 +554,7 @@ BHttpRequest::_ProtocolLoop()
 
 		// Prepare the referer for the next request if needed
 		if (fOptAutoReferer)
-			fOptReferer = fUrl.UrlString();
+			fOptReferer = referer_for(fUrl);
 
 		switch (StatusCodeClass(fResult.StatusCode())) {
 			case B_HTTP_STATUS_CLASS_INFORMATIONAL:
@@ -459,10 +575,16 @@ BHttpRequest::_ProtocolLoop()
 				if (code == B_HTTP_STATUS_MOVED_PERMANENTLY
 					|| code == B_HTTP_STATUS_FOUND
 					|| code == B_HTTP_STATUS_SEE_OTHER
-					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT) {
+					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT
+					|| code == B_HTTP_STATUS_PERMANENT_REDIRECT) {
 					BString locationUrl = fHeaders["Location"];
 
 					fUrl = BUrl(fUrl, locationUrl);
+
+					// The user name and password given to this request are
+					// for the URL it was made for, not for wherever it is
+					// redirected to.
+					fSendCredentials = same_origin(fUrl, originalUrl);
 
 					// 302 and 303 redirections also convert POST requests to GET
 					// (and remove the posted form data)
@@ -479,12 +601,28 @@ BHttpRequest::_ProtocolLoop()
 
 					if (--maxRedirs > 0) {
 						newRequest = true;
+						credentialsSent = false;
+
+						if (fOptRefuseDowngrade && fSSL
+							&& fUrl.Protocol() != "https") {
+							_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+								"Refusing redirect from https to %s",
+								fUrl.UrlString().String());
+							return B_NOT_ALLOWED;
+						}
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
 							fSSL = true;
 						else if (fUrl.Protocol() == "http")
 							fSSL = false;
+
+						// No Referer from https to http (RFC 9110
+						// section 10.1.3)
+						if (fOptAutoReferer && !fSSL
+							&& fOptReferer.IStartsWith("https:")) {
+							fOptReferer = "";
+						}
 
 						_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT,
 							"Following: %s\n",
@@ -514,7 +652,8 @@ BHttpRequest::_ProtocolLoop()
 					}
 
 					newRequest = false;
-					if (fOptUsername.Length() > 0 && status == B_OK) {
+					if (fOptUsername.Length() > 0 && fSendCredentials
+						&& status == B_OK && !credentialsSent) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -526,6 +665,7 @@ BHttpRequest::_ProtocolLoop()
 						authentication->SetUserName(fOptUsername);
 						authentication->SetPassword(fOptPassword);
 						newRequest = true;
+						credentialsSent = true;
 					}
 				}
 				break;
@@ -550,32 +690,131 @@ BHttpRequest::_ProtocolLoop()
 }
 
 
+// The codings of all the fields called name, in order, lower-cased. Each
+// field is a comma-separated list, and coding names are case-insensitive
+// (RFC 9110 sections 5.3 and 8.4.1, RFC 9112 section 7).
+static void
+get_codings(const BHttpHeaders& headers, const char* name,
+	BStringList& codings)
+{
+	for (int32 i = 0; i < headers.CountHeaders(); i++) {
+		const BHttpHeader& header = headers.HeaderAt(i);
+		if (!header.NameIs(name))
+			continue;
+
+		BStringList list;
+		BString(header.Value()).Split(",", true, list);
+		for (int32 j = 0; j < list.CountStrings(); j++) {
+			BString coding(list.StringAt(j));
+			int32 parameters = coding.FindFirst(';');
+			if (parameters >= 0)
+				coding.Truncate(parameters);
+			coding.Trim().ToLower();
+			if (!coding.IsEmpty())
+				codings.Add(coding);
+		}
+	}
+}
+
+
+// Whether a failed Connect() is worth retrying with another address of the
+// host: the host could not be reached at this one. Errors after the TCP
+// connection is up, in the TLS handshake, are not (see _Connect()).
+static bool
+is_unreachable_error(status_t error)
+{
+	switch (error) {
+		case B_TIMED_OUT:
+		case ECONNREFUSED:
+		case ECONNRESET:
+		case ENETUNREACH:
+		case ENETDOWN:
+		case EHOSTUNREACH:
+		case EHOSTDOWN:
+		case EADDRNOTAVAIL:
+			return true;
+		default:
+			return false;
+	}
+}
+
+
+// Connects fSocket to fRemoteAddr. BNetworkAddress prefers IPv6, so when
+// the host cannot be reached there, this tries its first address of the
+// other family, usually IPv4: IPv6 may be configured without working (#1594).
+// fRemoteAddr is left at the address that was connected to.
+status_t
+BHttpRequest::_Connect()
+{
+	// Through an SSL proxy the proxy connects to the host, and needs its name.
+	bool canFallBack = !(fSSL && fContext->UseProxy())
+		&& !fRemoteAddr.HostName().IsEmpty();
+	BNetworkAddress address = fRemoteAddr;
+
+	while (true) {
+		delete fSocket;
+
+		if (fSSL) {
+			if (fContext->UseProxy()) {
+				BNetworkAddress proxy(fContext->GetProxyHost(),
+					fContext->GetProxyPort());
+				fSocket = new(std::nothrow)
+					BPrivate::CheckedProxySecureSocket(proxy, this);
+			} else
+				fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
+		} else
+			fSocket = new(std::nothrow) BSocket();
+
+		if (fSocket == NULL)
+			return B_NO_MEMORY;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s (%s) on port %d.",
+			fUrl.Authority().String(), address.ToString(false).String(),
+			address.Port());
+		status_t error = fSocket->Connect(address, fTimeout);
+		// The socket blocks, so B_WOULD_BLOCK means that the connection
+		// timed out (SetTimeout()).
+		if (error == B_WOULD_BLOCK)
+			error = B_TIMED_OUT;
+
+		if (error == B_OK) {
+			fRemoteAddr = address;
+			return B_OK;
+		}
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
+			strerror(error));
+
+		// Once the TCP connection was made the host can be reached: a TLS
+		// handshake that failed or stalled there would only do so again.
+		BPrivate::CheckedSecureSocket* secureSocket
+			= dynamic_cast<BPrivate::CheckedSecureSocket*>(fSocket);
+		bool connected = secureSocket != NULL && secureSocket->TCPConnected();
+
+		if (!canFallBack || fQuit || connected || !is_unreachable_error(error))
+			return error;
+		canFallBack = false;
+
+		// The host name is kept for TLS (server name and certificate).
+		int otherFamily = address.Family() == AF_INET6 ? AF_INET : AF_INET6;
+		BNetworkAddress other(otherFamily, fRemoteAddr.HostName().String(),
+			fRemoteAddr.Port());
+		if (other.InitCheck() != B_OK || other.Family() != otherFamily)
+			return error;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Trying %s instead.",
+			other.ToString(false).String());
+		address = other;
+	}
+}
+
+
 status_t
 BHttpRequest::_MakeRequest()
 {
-	delete fSocket;
-
-	if (fSSL) {
-		if (fContext->UseProxy()) {
-			BNetworkAddress proxy(fContext->GetProxyHost(), fContext->GetProxyPort());
-			fSocket = new(std::nothrow) BPrivate::CheckedProxySecureSocket(proxy, this);
-		} else
-			fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
-	} else
-		fSocket = new(std::nothrow) BSocket();
-
-	if (fSocket == NULL)
-		return B_NO_MEMORY;
-
-	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
-		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr);
-
-	if (connectError != B_OK) {
-		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
-			strerror(connectError));
+	status_t connectError = _Connect();
+	if (connectError != B_OK)
 		return connectError;
-	}
 
 	//! ProtocolHook:ConnectionOpened
 	if (fListener != NULL)
@@ -608,6 +847,7 @@ BHttpRequest::_MakeRequest()
 	off_t bytesTotal = 0;
 	size_t previousBufferSize = 0;
 	off_t bytesUnpacked = 0;
+	off_t headerBytesReceived = 0;
 	char* inputTempBuffer = new(std::nothrow) char[kHttpBufferSize];
 	ArrayDeleter<char> inputTempBufferDeleter(inputTempBuffer);
 	ssize_t inputTempSize = kHttpBufferSize;
@@ -622,7 +862,10 @@ BHttpRequest::_MakeRequest()
 			bytesRead = fSocket->Read(chunk, kHttpBufferSize);
 
 			if (bytesRead < 0) {
-				readError = bytesRead;
+				// The socket blocks, so B_WOULD_BLOCK means that nothing
+				// arrived within the timeout (SetTimeout()).
+				readError = bytesRead == B_WOULD_BLOCK
+					? B_TIMED_OUT : bytesRead;
 				break;
 			} else if (bytesRead == 0) {
 				// Check if we got the expected number of bytes.
@@ -635,6 +878,13 @@ BHttpRequest::_MakeRequest()
 					readError = B_IO_ERROR;
 					break;
 				}
+				// A chunked transfer must end with its last (0 size) chunk
+				// (RFC 9112 section 7.1); without it the data is truncated.
+				if (readByChunks
+					&& fRequestStatus < kRequestContentReceived) {
+					readError = B_IO_ERROR;
+					break;
+				}
 				receiveEnd = true;
 			}
 
@@ -643,6 +893,9 @@ BHttpRequest::_MakeRequest()
 			bytesRead = 0;
 
 		previousBufferSize = fInputBuffer.Size();
+
+		if (fRequestStatus < kRequestHeadersReceived && bytesRead > 0)
+			headerBytesReceived += bytesRead;
 
 		if (fRequestStatus < kRequestStatusReceived) {
 			_ParseStatus();
@@ -667,6 +920,16 @@ BHttpRequest::_MakeRequest()
 		if (fRequestStatus < kRequestHeadersReceived) {
 			_ParseHeaders();
 
+			// Checked once the data is parsed: the read that ends the header
+			// section may also hold the start of the body.
+			if (fRequestStatus < kRequestHeadersReceived
+				&& headerBytesReceived > kMaxResponseHeaderSize) {
+				_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+					"Response header section too large.");
+				readError = B_BAD_DATA;
+				break;
+			}
+
 			if (fRequestStatus >= kRequestHeadersReceived) {
 				_ResultHeaders() = fHeaders;
 
@@ -685,10 +948,24 @@ BHttpRequest::_MakeRequest()
 					fListener->HeadersReceived(this);
 
 
-				if (BString(fHeaders["Transfer-Encoding"]) == "chunked")
+				// The body is chunked if chunked is the last transfer coding
+				// (RFC 9112 section 6.3). Other codings are not asked for.
+				BStringList transferCodings;
+				get_codings(fHeaders, "Transfer-Encoding", transferCodings);
+				int32 transferCount = transferCodings.CountStrings();
+				if (transferCount > 0
+					&& transferCodings.StringAt(transferCount - 1) == "chunked")
 					readByChunks = true;
 
-				BString contentEncoding(fHeaders["Content-Encoding"]);
+				// Only one content coding can be undone. x-gzip is gzip
+				// (RFC 9110 section 8.4.1.3).
+				BStringList contentCodings;
+				get_codings(fHeaders, "Content-Encoding", contentCodings);
+				BString contentEncoding;
+				if (contentCodings.CountStrings() == 1)
+					contentEncoding = contentCodings.StringAt(0);
+				if (contentEncoding == "x-gzip")
+					contentEncoding = "gzip";
 				// We don't advertise "deflate" support (see above), but we
 				// still try to decompress it, if a server ever sends a deflate
 				// stream despite it not being in our Accept-Encoding list.
@@ -704,17 +981,21 @@ BHttpRequest::_MakeRequest()
 					decompressingStreamDeleter.SetTo(decompressingStream);
 				}
 
+				// With a Transfer-Encoding, Content-Length is to be ignored
+				// (RFC 9112 section 6.3): the body ends with the last chunk,
+				// or when the connection closes.
 				int32 index = fHeaders.HasHeader("Content-Length");
-				if (index != B_ERROR)
+				if (index != B_ERROR && transferCount == 0)
 					bytesTotal = atoll(fHeaders.HeaderAt(index).Value());
 				else
 					bytesTotal = -1;
 
 				if (fRequestMethod == B_HTTP_HEAD
-					|| fResult.StatusCode() == 204) {
-					// In the case of a HEAD request or if the server replies
-					// 204 ("no content"), we don't expect to receive anything
-					// more, and the socket will be closed.
+					|| fResult.StatusCode() == 204
+					|| fResult.StatusCode() == 304) {
+					// A response to a HEAD request, a 204 ("no content") and a
+					// 304 ("not modified") have no body, whatever their headers
+					// say (RFC 9112 section 6.3), and the socket will be closed.
 					receiveEnd = true;
 				}
 			}
@@ -763,7 +1044,18 @@ BHttpRequest::_MakeRequest()
 								chunkHeader.Length() - semiColonIndex);
 						}
 
-						chunkSize = strtol(chunkHeader.String(), NULL, 16);
+						// The size must be a hex number that leaves room
+						// for the closing CR+LF.
+						char* end = NULL;
+						errno = 0;
+						long size = strtol(chunkHeader.String(), &end, 16);
+						if (errno != 0 || end == chunkHeader.String()
+							|| size < 0 || size > (long)(SSIZE_MAX - 2)) {
+							readError = B_BAD_DATA;
+							break;
+						}
+
+						chunkSize = size;
 						if (chunkSize == 0)
 							fRequestStatus = kRequestContentReceived;
 
@@ -893,7 +1185,12 @@ BHttpRequest::_ParseStatus()
 	statusLine.CopyInto(statusCodeStr, 9, 3);
 	_SetResultStatusCode(atoi(statusCodeStr.String()));
 
-	statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	// The reason phrase is optional (RFC 9112 section 4): "HTTP/1.1 200"
+	// has none.
+	if (statusLine.Length() > 13)
+		statusLine.CopyInto(_ResultStatusText(), 13, statusLine.Length() - 13);
+	else
+		_ResultStatusText().Truncate(0);
 
 	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Status line received: Code %d (%s)",
 		atoi(statusCodeStr.String()), _ResultStatusText().String());
@@ -1008,14 +1305,16 @@ BHttpRequest::_SerializeHeaders()
 	if (fContext != NULL) {
 		BHttpAuthentication& authentication = fContext->GetAuthentication(fUrl);
 		if (authentication.Method() != B_HTTP_AUTHENTICATION_NONE) {
-			if (fOptUsername.Length() > 0) {
+			if (fOptUsername.Length() > 0 && fSendCredentials) {
 				authentication.SetUserName(fOptUsername);
 				authentication.SetPassword(fOptPassword);
 			}
 
 			BString request(fRequestMethod);
-			outputHeaders.AddHeader("Authorization",
-				authentication.Authorization(fUrl, request));
+			BString authorization
+				= authentication.Authorization(fUrl, request);
+			if (!authorization.IsEmpty())
+				outputHeaders.AddHeader("Authorization", authorization);
 		}
 	}
 
@@ -1134,7 +1433,8 @@ BHttpRequest::_SendPostData()
 								B_READ_ONLY);
 							char readBuffer[kHttpBufferSize];
 							ssize_t readSize;
-							off_t totalSize;
+							off_t totalSize = 0;
+							off_t sent = 0;
 
 							if (upFile.GetSize(&totalSize) != B_OK)
 								ASSERT(0);
@@ -1143,10 +1443,12 @@ BHttpRequest::_SendPostData()
 								sizeof(readBuffer));
 							while (readSize > 0) {
 								fSocket->Write(readBuffer, readSize);
+								sent += readSize;
+								if (fListener != NULL)
+									fListener->UploadProgress(this, sent,
+										std::max((off_t)0, totalSize));
 								readSize = upFile.Read(readBuffer,
 									sizeof(readBuffer));
-								fListener->UploadProgress(this, readSize,
-									std::max((off_t)0, totalSize));
 							}
 
 							break;
@@ -1229,13 +1531,14 @@ bool
 BHttpRequest::_CertificateVerificationFailed(BCertificate& certificate,
 	const char* message)
 {
-	if (fContext->HasCertificateException(certificate))
+	if (fContext->HasCertificateException(certificate, fUrl))
 		return true;
 
 	if (fListener != NULL
 		&& fListener->CertificateVerificationFailed(this, certificate, message)) {
 		// User asked us to continue anyway, let's add a temporary exception for this certificate
-		fContext->AddCertificateException(certificate);
+		// and this origin
+		fContext->AddCertificateException(certificate, fUrl);
 		return true;
 	}
 

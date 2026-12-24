@@ -849,6 +849,16 @@ put_route(struct net_domain* _domain, net_route* route)
 }
 
 
+static net_interface_address*
+datalink_select_source_address_stub(net_route* /*route*/,
+	const sockaddr* /*destination*/)
+{
+	// no source-address selection in the test harness; callers fall
+	// back to the route's interface address
+	return NULL;
+}
+
+
 net_datalink_module_info gNetDatalinkModule = {
 	{
 		NET_DATALINK_MODULE_NAME,
@@ -882,6 +892,7 @@ net_datalink_module_info gNetDatalinkModule = {
 	NULL, // register_route_info,
 	NULL, // unregister_route_info,
 	NULL, // update_route_info
+	datalink_select_source_address_stub
 };
 
 

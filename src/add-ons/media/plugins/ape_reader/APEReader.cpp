@@ -164,6 +164,10 @@ status_t
 TAPEReader::FindKeyFrame(void* cookie, uint32 flags, int64* frame,
 	bigtime_t* time)
 {
+	if (mDecomp->GetInfo(APE_DECOMPRESS_TOTAL_BLOCKS) <= 0
+		|| mDecomp->GetInfo(APE_DECOMPRESS_LENGTH_MS) <= 0)
+		return B_ERROR;
+
 	if (flags & B_MEDIA_SEEK_TO_FRAME) {
 		*time = *frame * 1000 /  mDecomp->GetInfo(APE_DECOMPRESS_TOTAL_BLOCKS)
 			* mDecomp->GetInfo(APE_DECOMPRESS_LENGTH_MS);
@@ -189,6 +193,8 @@ TAPEReader::Seek(void *cookie, uint32 flags, int64 *frame, bigtime_t *time)
 		aNewBlock = *frame;
 	} else if (flags & B_MEDIA_SEEK_TO_TIME) {
 		printf("Seek for time %lld\n", *time);
+		if (mDecomp->GetInfo(APE_DECOMPRESS_LENGTH_MS) <= 0)
+			return B_ERROR;
 		aNewBlock = (*time) / 1000 * mDecomp->GetInfo(APE_DECOMPRESS_TOTAL_BLOCKS)
 			/ mDecomp->GetInfo(APE_DECOMPRESS_LENGTH_MS);
 	} else
@@ -235,6 +241,14 @@ TAPEReader::Sniff(int32* oStreamCount)
 	if (mDecomp == NULL || nFunctionRetVal != ERROR_SUCCESS)
 		return B_ERROR;
 
+	// We can only describe 8 and 16 bit samples to the Media Kit, and need
+	// a valid frame size.
+	int bitsPerSample = mDecomp->GetInfo(APE_INFO_BITS_PER_SAMPLE);
+	if ((bitsPerSample != 8 && bitsPerSample != 16)
+		|| mDecomp->GetInfo(APE_INFO_CHANNELS) < 1
+		|| mDecomp->GetInfo(APE_INFO_BLOCK_ALIGN) < 1)
+		return B_ERROR;
+
 	// prepare about data
 	mDataSize = static_cast<int64>(mDecomp->GetInfo(APE_DECOMPRESS_TOTAL_BLOCKS))
 			*mDecomp->GetInfo(APE_INFO_BLOCK_ALIGN);
@@ -254,12 +268,14 @@ TAPEReader::Unset()
 	mPositionBridgeIO.SetPositionIO(NULL);
 	mSrcPIO = NULL;
 	delete mDecomp;
+	mDecomp = NULL;
 	// about data
 	mDataSize = 0;
 	mReadPos = 0;
 	mReadPosTotal = 0;
 	mPlayPos = 0;
 	delete [] mDecodedData;
+	mDecodedData = NULL;
 }
 
 

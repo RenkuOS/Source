@@ -65,7 +65,7 @@ public:
 			int32		SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
 			status_t	ErrorReceived(net_error error, net_error_data* errorData,
-							net_buffer* data);
+							tcp_sequence sequence);
 
 			void		Dump() const;
 
@@ -84,6 +84,7 @@ private:
 							bool isRetransmit);
 			status_t	_SendAcknowledge(bool force = false);
 			status_t	_SendReset(bool force = false);
+			void		_EnsureSendIsRetried();
 			status_t	_SendQueued(bool force = false);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
@@ -101,11 +102,13 @@ private:
 							net_buffer* buffer);
 			int32		_SegmentReceived(tcp_segment_header& segment,
 							net_buffer* buffer);
+			bool		_RetireForSynchronize(tcp_segment_header& segment);
 			int32		_Receive(tcp_segment_header& segment,
 							net_buffer* buffer);
 			void		_UpdateTimestamps(tcp_segment_header& segment,
 							size_t segmentLength);
 			void		_UpdateReceiveBuffer();
+			void		_UpdateSendBuffer(uint32 flightSize);
 			void		_MarkEstablished();
 			status_t	_WaitForEstablished(MutexLocker& lock,
 							bigtime_t timeout);
@@ -116,6 +119,7 @@ private:
 			status_t	_PrepareSendPath(const sockaddr* peer);
 			void		_Acknowledged(tcp_segment_header& segment);
 			bool		_Retransmit();
+			int			_CheckPolicy();
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
 			void		_ResetSlowStart();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
@@ -153,6 +157,10 @@ private:
 	tcp_sequence	fSendMax;
 	tcp_sequence	fSendUrgentOffset;
 	uint32			fSendWindow;
+	tcp_sequence	fSendWl1;
+		// sequence number of the segment that last updated fSendWindow
+	tcp_sequence	fSendWl2;
+		// acknowledgement number of that segment (RFC 9293, 3.10.7.4)
 	uint32			fSendMaxWindow;
 	uint32			fSendMaxSegmentSize;
 	uint32			fSendMaxSegments;
@@ -184,11 +192,15 @@ private:
 	tcp_sequence	fRoundTripStartSequence;
 	bigtime_t		fRetransmitTimeout;
 	uint32			fRetransmitInitialCount;
+	team_id			fPolicyTeam;
+		// who called connect(), for the connection policy
+	bigtime_t		fPolicyRecheck;
 
 	uint32			fReceivedTimestamp;
 
 	tcp_sequence	fReceiveSizingReference;
 	uint32			fReceiveSizingTimestamp;
+	uint32			fSendSizingTimestamp;
 
 	uint32			fCongestionWindow;
 	uint32			fSlowStartThreshold;

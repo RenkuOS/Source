@@ -8,7 +8,13 @@
 #define _AUDIO_CONTROL_INTERFACE_H_
 
 
+// Before <hmulti_audio.h>: that pulls in <Debug.h>, whose ASSERT the kernel's
+// <debug.h> (from <lock.h>, for Device::fStreamLock) would redefine, an error
+// under -Werror. In this order <Debug.h> keeps the kernel's definition.
+#include <lock.h>
+
 #include <USB3.h>
+#include <KernelExport.h>
 #include <hmulti_audio.h>
 #include <usb/USB_audio.h>
 #include <util/VectorMap.h>
@@ -278,7 +284,14 @@ public:
 			enum {
 				kLeftChannel = 0,
 				kRightChannel = 1,
-				kChannels = 18
+				// Spatial locations Haiku has a designation for (the
+				// gDesignations table); also the size of the mixer unit
+				// control matrix.
+				kChannels = 18,
+				// Channels one stream may carry, as in FreeBSD's uaudio(4)
+				// (UAUDIO_CHANNELS_MAX). Channels past kChannels have no
+				// spatial location; GetTerminalChannels() pairs them up.
+				kMaxStreamChannels = 64
 			};
 
 							AudioControlInterface(Device* device);
@@ -321,7 +334,7 @@ public:
 								Vector<multi_channel_info>& Channels,
 								multi_description* Description,
 								Vector<_AudioControl*>& USBTerminals,
-								bool isForInput);
+								bool isForInput, uint32 streamChannels = 0);
 			uint32			GetBusChannelsDescription(
 								Vector<multi_channel_info>& Channels,
 								multi_description* Description);
@@ -337,7 +350,8 @@ protected:
 			uint32			GetTerminalChannels(
 								Vector<multi_channel_info>& Channels,
 								AudioChannelCluster* cluster,
-								channel_kind kind, uint32 connectors = 0);
+								channel_kind kind, uint32 connectors = 0,
+								uint32 channelCount = 0);
 
 			void			_HarvestRecordFeatureUnits(_AudioControl* rootControl,
 								AudioControlsMap& Map);
@@ -369,6 +383,10 @@ protected:
 								const char* inputName, const char* name,
 								Vector<multi_mix_control>& Controls);
 			bool			_InitGainLimits(multi_mix_control& Control);
+			void			_CheckRawVolume(multi_mix_control& Control,
+								int16 current, int16 min, int16 max,
+								int16 resolution, float& currentGain);
+			float			_VolumeScale(int32 controlID) const;
 			uint8			_ActiveClockSelectorInput(ClockSelector* selector,
 								uint8 selectorId);
 
@@ -391,6 +409,28 @@ protected:
 			AudioControlsMap	fOutputTerminals;
 			// map to store output terminal and lookup them by control ID
 			AudioControlsMap	fInputTerminals;
+			// volume controls that report plain steps rather than 1/256 dB
+			Vector<int32>	fRawVolumeControls;
+
+			// Values the media node set through SetMix(), replayed by
+			// InitHardwareGains() after a reattach, so a device replugged
+			// while open keeps the user's gain instead of the power-up
+			// default. Fixed size: SetMix() must not allocate, and a device
+			// has only a handful of controls.
+			struct SavedMixValue {
+				int32		id;
+				int16		data;
+				uint16		length;
+			};
+	static	const int32		kMaxSavedMixValues = 32;
+
+			void			_SaveMixValue(int32 id, int16 data,
+								uint16 length);
+			void			_RestoreMixValues();
+
+			spinlock		fSavedMixLock;
+			SavedMixValue	fSavedMix[kMaxSavedMixValues];
+			int32			fSavedMixCount;
 };
 
 

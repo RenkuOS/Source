@@ -49,9 +49,11 @@
 #include <posix/xsi_message_queue.h>
 #include <posix/xsi_semaphore.h>
 #include <real_time_clock.h>
+#include <s2idle.h>
 #include <sem.h>
 #include <smp.h>
 #include <stack_protector.h>
+#include <syscall_filter.h>
 #include <system_profiler.h>
 #include <team.h>
 #include <timer.h>
@@ -101,7 +103,8 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		&& bootKernelArgs->kernel_args_size == kernel_args_size_v1) {
 		sKernelArgs.ucode_data = NULL;
 		sKernelArgs.ucode_data_size = 0;
-	} else if (bootKernelArgs->kernel_args_size != sizeof(kernel_args)
+	} else if ((bootKernelArgs->kernel_args_size != sizeof(kernel_args)
+			&& bootKernelArgs->kernel_args_size != kernel_args_size_v2)
 		|| bootKernelArgs->version != CURRENT_KERNEL_ARGS_VERSION) {
 		// This is something we cannot handle right now - release kernels
 		// should always be able to handle the kernel_args of earlier
@@ -199,6 +202,8 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		TRACE("init generic syscall\n");
 		generic_syscall_init();
 		smp_init_post_generic_syscalls();
+		TRACE("init syscall filter\n");
+		syscall_filter_init();
 		TRACE("init scheduler\n");
 		scheduler_init();
 		TRACE("init threads\n");
@@ -214,6 +219,7 @@ _start(kernel_args *bootKernelArgs, int currentCPU)
 		TRACE("init VM threads\n");
 		vm_init_post_thread(&sKernelArgs);
 		low_resource_manager_init_post_thread();
+		oom_killer_init();
 		TRACE("init DPC\n");
 		dpc_init();
 		TRACE("init VFS\n");
@@ -363,6 +369,7 @@ main2(void* /*unused*/)
 
 	TRACE("device_manager_init_post_modules\n");
 	device_manager_init_post_modules(&sKernelArgs);
+	s2idle_init();
 
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_7_RUN_BOOT_SCRIPT);
 	boot_splash_uninit();

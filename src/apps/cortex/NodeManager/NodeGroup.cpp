@@ -274,7 +274,7 @@ status_t NodeGroup::removeNode(
 
 	// remove it
 	ASSERT(m_nodes.size());
-	remove(
+	(void)remove(
 		m_nodes.begin(),
 		m_nodes.end(),
 		node);
@@ -730,7 +730,7 @@ void NodeGroup::MessageReceived(
 						"  no timeSourceNode!\n"));
 					break;
 				}
-				timeSource = *(media_node*)data;
+				memcpy((void*)&timeSource, data, sizeof(timeSource));
 
 				setTimeSource(timeSource);
 			}

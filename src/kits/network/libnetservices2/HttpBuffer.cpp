@@ -8,6 +8,8 @@
 
 #include "HttpBuffer.h"
 
+#include <algorithm>
+
 #include <DataIO.h>
 #include <NetServicesDefs.h>
 #include <String.h>
@@ -116,8 +118,10 @@ HttpBuffer::WriteTo(HttpTransferFunction func, std::optional<size_t> maxSize)
 std::optional<BString>
 HttpBuffer::GetNextLine()
 {
+
 	auto offset = fBuffer.cbegin() + fCurrentOffset;
-	auto result = std::search(offset, fBuffer.cend(), kNewLine.cbegin(), kNewLine.cend());
+	auto result = std::search(offset, fBuffer.cend(), kNewLine.cbegin(), kNewLine.cend(),
+		[](std::byte i, std::byte j) { return i == j;});
 	if (result == fBuffer.cend())
 		return std::nullopt;
 
@@ -135,6 +139,26 @@ size_t
 HttpBuffer::RemainingBytes() const noexcept
 {
 	return fBuffer.size() - fCurrentOffset;
+}
+
+
+/*!
+	\brief Get the number of bytes the buffer can hold.
+*/
+size_t
+HttpBuffer::Capacity() const noexcept
+{
+	return fBuffer.capacity();
+}
+
+
+/*!
+	\brief Make the buffer hold at least \a capacity bytes.
+*/
+void
+HttpBuffer::Reserve(size_t capacity)
+{
+	fBuffer.reserve(capacity);
 }
 
 
@@ -184,14 +208,16 @@ HttpBuffer::Data() const noexcept
 /*!
 	\brief Load data into the buffer
 
-	\exception BNetworkRequestError in case of a buffer overflow
+	The buffer grows if the data does not fit: request headers (with a long
+	URL, for example) may be longer than its initial capacity.
 */
 HttpBuffer&
 HttpBuffer::operator<<(const std::string_view& data)
 {
 	if (data.size() > (fBuffer.capacity() - fBuffer.size())) {
-		throw BNetworkRequestError(__PRETTY_FUNCTION__, BNetworkRequestError::ProtocolError,
-			"No capacity left in buffer to append data.");
+		// Grow geometrically, so that the appends that follow a long one do
+		// not each move the whole buffer.
+		fBuffer.reserve(std::max(fBuffer.capacity() * 2, fBuffer.size() + data.size()));
 	}
 
 	for (const auto& character: data)

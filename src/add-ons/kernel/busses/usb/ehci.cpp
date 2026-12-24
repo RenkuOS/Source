@@ -19,6 +19,11 @@
 #include "ehci.h"
 
 
+// How long the cleanup thread gathers unlinked queue heads before it asks the
+// controller whether it is done with them.
+static const bigtime_t kCleanupDelay = 2000;
+
+
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
 
 #define USB_MODULE_NAME	"ehci"
@@ -584,8 +589,13 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// create finisher service thread
+	// At xHCI's priority: the threads waiting for transfers are woken from
+	// here. Below the real-time priorities the scheduler lowers the
+	// effective priority of a thread that blocks before its quantum ends,
+	// as this one does after each batch, until busy threads of a lower
+	// priority keep it from running for a whole quantum.
 	fFinishThread = spawn_kernel_thread(FinishThread, "ehci finish thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fFinishThread);
 
 	// Create semaphore the isochronous finisher thread will wait for
@@ -597,14 +607,19 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// Create the isochronous finisher service thread
+	// Above the real-time threads of media applications (audio runs at up
+	// to 115, MIDI at 120), as xHCI's finisher: this thread runs the
+	// completions that queue the next isochronous transfers (streams
+	// requeue from their callback), and while it waits the endpoint has
+	// holes of several milliseconds that a camera fills with lost data.
 	fFinishIsochronousThread = spawn_kernel_thread(FinishIsochronousThread,
-		"ehci isochronous finish thread", B_URGENT_DISPLAY_PRIORITY,
+		"ehci isochronous finish thread", B_URGENT_PRIORITY - 1,
 		(void *)this);
 	resume_thread(fFinishIsochronousThread);
 
 	// create cleanup service thread
 	fCleanupThread = spawn_kernel_thread(CleanupThread, "ehci cleanup thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fCleanupThread);
 
 	// set up interrupts or interrupt polling now that the controller is ready
@@ -620,7 +635,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		// create and run the polling thread
 		TRACE_ALWAYS("enabling ehci polling\n");
 		fInterruptPollThread = spawn_kernel_thread(InterruptPollThread,
-			"ehci interrupt poll thread", B_NORMAL_PRIORITY, (void *)this);
+			"ehci interrupt poll thread", B_URGENT_PRIORITY, (void *)this);
 		resume_thread(fInterruptPollThread);
 	} else {
 		// Find the right interrupt vector, using MSIs if available.
@@ -758,9 +773,8 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 
 		sitdPhysicalBase += sizeof(sitd_entry);
 		itdPhysicalBase += sizeof(itd_entry);
-		if ((sitdPhysicalBase & 0x10) != 0 || (itdPhysicalBase & 0x10) != 0)
-			panic("physical base for entry %" B_PRId32 " not aligned on 32\n",
-				i);
+		if ((sitdPhysicalBase % 32) != 0 || (itdPhysicalBase % 32) != 0)
+			panic("physical base for entry %" B_PRId32 " not aligned on 32\n", i);
 	}
 
 	// build flat interrupt tree
@@ -1241,9 +1255,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 	packetSize /= isochronousData->packet_count;
 	uint16 currentFrame;
 
-	if (packetSize > pipe->MaxPacketSize()) {
-		TRACE_ERROR(
-			"isochronous packetSize is bigger than pipe MaxPacketSize\n");
+	// A high bandwidth endpoint moves up to three packets in a microframe:
+	// that is what one of its iTD transactions may carry.
+	const size_t maxTransactionSize
+		= pipe->MaxPacketSize() * (pipe->MaxBurst() + 1);
+	if (packetSize > maxTransactionSize) {
+		TRACE_ERROR("isochronous packetSize %" B_PRIuSIZE " is bigger than "
+			"the %" B_PRIuSIZE " bytes the pipe moves in a microframe\n",
+			packetSize, maxTransactionSize);
 		return B_BAD_VALUE;
 	}
 
@@ -1271,7 +1290,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				maxLength = length;
 		}
 		usePacketLengths = lengthSum == transfer->DataLength()
-			&& lengthSum > 0 && maxLength <= pipe->MaxPacketSize();
+			&& lengthSum > 0 && maxLength <= maxTransactionSize;
 	}
 
 	status_t result = transfer->InitKernelAccess();
@@ -1320,32 +1339,59 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 
 		// Chain off THIS pipe's previous transfer, not a controller-global
 		// anchor: see the iso_anchor comment in the header.
-		int32 anchor = GetIsoAnchor(pipe);
-		if (fFirstIsochronousTransfer != NULL && anchor != -1)
-			currentFrame = anchor;
-		else {
-			uint32 threshold = fThreshold;
-			TRACE("threshold: %" B_PRIu32 "\n", threshold);
+		//
+		// The frame a new transfer would start at: one frame more than the
+		// threshold, because the descriptors are linked after this read,
+		// and a controller that caches a whole frame (IST) had often fetched
+		// the first one's frame already, so its first packet never ran (a
+		// fifth of a microphone's transactions on an AC100, whose transfers
+		// are four packets).
+		uint32 frameIndex = ReadOpReg(EHCI_FRINDEX);
+		uint32 now = (frameIndex / 8) & (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+		uint32 firstFree = ((frameIndex + fThreshold) / 8 + 1)
+			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+		TRACE("threshold: %" B_PRIu32 "\n", fThreshold);
 
-			// find the first available frame with enough bandwidth.
-			// This should always be the case, as defining the starting frame
-			// number in the driver makes no sense for many reason, one of which
-			// is that frame numbers value are host controller specific, and the
-			// driver does not know which host controller is running.
-			currentFrame = ((ReadOpReg(EHCI_FRINDEX) + threshold) / 8)
+		int32 anchor = GetIsoAnchor(pipe);
+		if (anchor != -1 && fFirstIsochronousTransfer != NULL) {
+			// The anchor must not be before the frame a new transfer would
+			// start at. A transfer queued after its predecessor's last frame
+			// had passed was linked into frames the controller had left: its
+			// first descriptors stayed active, were not seen by the
+			// finisher, which only looks a few frames back, and ran a whole
+			// frame list later into the buffer of a transfer that was long
+			// finished.
+			// Frames are counted modulo the whole frame list, so a transfer
+			// queued up to a virtual frame list ahead (128 ms; a sound card
+			// keeps about 100 ms queued) is not mistaken for one whose
+			// frames have passed.
+			uint32 ahead = ((uint32)anchor - now)
 				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+			uint32 margin = (firstFree - now)
+				& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
+			if (ahead < margin || ahead >= EHCI_VFRAMELIST_ENTRIES_COUNT)
+				anchor = -1;
 		}
 
-		// Make sure that:
-		// 1. We are at least 5ms ahead the controller
-		// 2. We stay in the range 0-127
-		// 3. There is enough bandwidth in the first entry
-		currentFrame &= EHCI_VFRAMELIST_ENTRIES_COUNT - 1;
+		// find the first available frame with enough bandwidth.
+		// This should always be the case, as defining the starting frame
+		// number in the driver makes no sense for many reason, one of which
+		// is that frame numbers value are host controller specific, and the
+		// driver does not know which host controller is running.
+		if (fFirstIsochronousTransfer != NULL && anchor != -1)
+			currentFrame = anchor;
+		else
+			currentFrame = firstFree;
 	} else {
 		// Find out if the frame number specified has enough bandwidth,
 		// otherwise find the first next available frame with enough bandwidth
-		currentFrame = *isochronousData->starting_frame_number;
+		currentFrame = *isochronousData->starting_frame_number
+			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
 	}
+
+	// currentFrame counts frames modulo the whole frame list, so the anchor
+	// it leaves tells which turn of the controller the transfer belongs to;
+	// only the virtual frame list's tables are indexed modulo their size.
 
 	TRACE("isochronous starting frame=%d\n", currentFrame);
 
@@ -1359,7 +1405,16 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 		return B_NO_MEMORY;
 	}
 
-	memset(bufferLog, 0, dataLength);
+	// Only an OUT buffer needs clearing, so that nothing stale is sent where
+	// the caller's vectors fall short of the length. An IN buffer is never
+	// read beyond what the controller stored in it: for an IN transaction
+	// the controller writes the number of bytes it received into the
+	// length field, and ReadIsochronousDescriptorChain() copies only those.
+	// On ARM the pool is mapped uncached, where clearing cost about 5 ms per
+	// MB on an AC100: a webcam queues 92 KB transfers for 10 KB of data, and
+	// the memset was nine tenths of the time spent queuing them.
+	if (!directionIn)
+		memset(bufferLog, 0, dataLength);
 
 	// Copy the caller's payload into the bounce buffer before any descriptor
 	// goes live in the periodic schedule. The iTDs below point only at this
@@ -1443,10 +1498,18 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 				itd->token[i]);
 			dataLength -= length;
 			offset += length;
+			if (offset > 0xfff && pg < 6) {
+				// The packet runs into the next page, and the controller
+				// continues it at the next page pointer. That holds for the
+				// transfer's last packet as well: leaving its pointer unset
+				// sent the end of that packet to physical address 0, over
+				// whatever the kernel keeps there.
+				itd->buffer_phy[pg + 1]
+					= (currentPhy + B_PAGE_SIZE) & 0xfffff000;
+			}
 			if (dataLength > 0 && offset > 0xfff) {
 				offset -= B_PAGE_SIZE;
 				currentPhy += B_PAGE_SIZE;
-				itd->buffer_phy[pg + 1] = currentPhy & 0xfffff000;
 				pg++;
 			}
 			if (dataLength <= 0)
@@ -1459,8 +1522,7 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 			| EHCI_ITD_ADDRESS(pipe->DeviceAddress());
 		itd->buffer_phy[1] |= EHCI_ITD_MAXPACKETSIZE(pipe->MaxPacketSize())
 				| EHCI_ITD_DIR(directionIn);
-		itd->buffer_phy[2]
-			|= EHCI_ITD_MUL((pipe->MaxPacketSize() >> EHCI_ITD_MAXPACKETSIZE_LENGTH) + 1);
+		itd->buffer_phy[2] |= EHCI_ITD_MUL(pipe->MaxBurst() + 1);
 
 		TRACE("isochronous filled itd buffer_phy[0,1,2] 0x%" B_PRIx32 ", 0x%"
 			B_PRIx32 " 0x%" B_PRIx32 "\n",
@@ -1468,12 +1530,14 @@ EHCI::SubmitIsochronous(Transfer *transfer)
 
 		if (!LockIsochronous())
 			continue;
-		itd->frame = currentFrame;
-		LinkITDescriptors(itd, &fItdEntries[currentFrame]);
+		uint16 virtualFrame
+			= currentFrame & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+		itd->frame = virtualFrame;
+		LinkITDescriptors(itd, &fItdEntries[virtualFrame]);
 		UnlockIsochronous();
-		fFrameBandwidth[currentFrame] -= bandwidth;
+		fFrameBandwidth[virtualFrame] -= bandwidth;
 		currentFrame = (currentFrame + frameStride)
-			& (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+			& (EHCI_FRAMELIST_ENTRIES_COUNT - 1);
 		frameCount++;
 	}
 
@@ -2296,6 +2360,22 @@ EHCI::FinishTransfers()
 
 					transfer->transfer->TransferPipe()->SetDataToggle(
 						nextDataToggle);
+				} else if (transfer->data_descriptor != NULL) {
+					// The packets that went through before the error moved the
+					// toggle on the device too: the next transfer, with a queue
+					// head of its own, starts from the pipe's. Left behind, the
+					// device took its first packet for a repeated one and threw
+					// it away. A stall is different: clearing it resets both.
+					bool nextDataToggle = false;
+					size_t length = ReadActualLength(transfer->data_descriptor,
+						&nextDataToggle);
+					// what was sent; what came in was not copied out
+					if (!transfer->incoming)
+						actualLength = length;
+					if (callbackStatus != B_DEV_STALLED) {
+						transfer->transfer->TransferPipe()->SetDataToggle(
+							nextDataToggle);
+					}
 				}
 
 				if (callbackStatus == B_OK && transfer->transfer->IsFragmented()) {
@@ -2303,6 +2383,12 @@ EHCI::FinishTransfers()
 					transfer->transfer->AdvanceByFragment(actualLength);
 					if (transfer->transfer->FragmentLength() > 0) {
 						FreeDescriptorChain(transfer->data_descriptor);
+						// Should filling in the next fragment fail, the queue
+						// head must not point to the chain just freed: it is
+						// freed with the queue head.
+						transfer->queue_head->element_log
+							= transfer->queue_head->stray_log;
+						transfer->data_descriptor = NULL;
 						status_t result = FillQueueWithData(
 							transfer->transfer,
 							transfer->queue_head,
@@ -2337,7 +2423,10 @@ EHCI::FinishTransfers()
 			delete transfer->transfer;
 			delete transfer;
 			transfer = next;
-			release_sem(fCleanupSem);
+			// The cleanup thread waits for the next doorbell anyway: let it
+			// run when we are done rather than switching to it for every
+			// transfer.
+			release_sem_etc(fCleanupSem, 1, B_DO_NOT_RESCHEDULE);
 		}
 	}
 }
@@ -2354,29 +2443,53 @@ EHCI::CleanupThread(void *data)
 void
 EHCI::Cleanup()
 {
-	ehci_qh *lastFreeListHead = NULL;
-
 	while (!fStopThreads) {
 		if (acquire_sem(fCleanupSem) != B_OK)
 			continue;
 
-		ehci_qh *freeListHead = fFreeListHead;
-		if (freeListHead == lastFreeListHead)
+		// Every doorbell costs an interrupt and a round through this thread,
+		// and a stream of small transfers used to ring it once each. Wait a
+		// little so that the queue heads unlinked meanwhile go with this one;
+		// they are only memory waiting to be freed.
+		snooze(kCleanupDelay);
+		int32 pending = 0;
+		if (get_sem_count(fCleanupSem, &pending) == B_OK && pending > 0)
+			acquire_sem_etc(fCleanupSem, pending, B_RELATIVE_TIMEOUT, 0);
+
+		// Take the whole list. The last head of the previous round used to
+		// mark where the freed part began, but that queue head is freed
+		// memory: once a new queue head is allocated at the same address and
+		// unlinked in turn, the walk stopped there and lost everything
+		// unlinked before it.
+		ehci_qh *freeList = NULL;
+		if (Lock()) {
+			freeList = fFreeListHead;
+			fFreeListHead = NULL;
+			Unlock();
+		}
+		if (freeList == NULL)
 			continue;
 
 		// set the doorbell and wait for the host controller to notify us
 		WriteOpReg(EHCI_USBCMD, ReadOpReg(EHCI_USBCMD) | EHCI_USBCMD_INTONAAD);
-		if (acquire_sem(fAsyncAdvanceSem) != B_OK)
+		if (acquire_sem(fAsyncAdvanceSem) != B_OK) {
+			// the controller may still use them: put them back
+			ehci_qh *last = freeList;
+			while (last->next_log != NULL)
+				last = last->next_log;
+			if (Lock()) {
+				last->next_log = fFreeListHead;
+				fFreeListHead = freeList;
+				Unlock();
+			}
 			continue;
-
-		ehci_qh *current = freeListHead;
-		while (current != lastFreeListHead) {
-			ehci_qh *next = current->next_log;
-			FreeQueueHead(current);
-			current = next;
 		}
 
-		lastFreeListHead = freeListHead;
+		while (freeList != NULL) {
+			ehci_qh *next = freeList->next_log;
+			FreeQueueHead(freeList);
+			freeList = next;
+		}
 	}
 }
 
@@ -2633,7 +2746,12 @@ EHCI::InitQueueHead(ehci_qh *queueHead, Pipe *pipe)
 			return B_ERROR;
 	}
 
-	queueHead->endpoint_chars |= (3 << EHCI_QH_CHARS_RL_SHIFT)
+	// The NAK count reload must be 0 for full and low speed endpoints, which
+	// are reached through split transactions (EHCI 1.0, 3.6). Some
+	// controllers, like the ChipIdea core of the Tegra 2, halt the transfers
+	// right away otherwise.
+	uint32 nakReload = pipe->Speed() == USB_SPEED_HIGHSPEED ? 3 : 0;
+	queueHead->endpoint_chars |= (nakReload << EHCI_QH_CHARS_RL_SHIFT)
 		| (pipe->MaxPacketSize() << EHCI_QH_CHARS_MPL_SHIFT)
 		| (pipe->EndpointAddress() << EHCI_QH_CHARS_EPT_SHIFT)
 		| (pipe->DeviceAddress() << EHCI_QH_CHARS_DEV_SHIFT)
@@ -2658,7 +2776,11 @@ EHCI::FreeQueueHead(ehci_qh *queueHead)
 	if (!queueHead)
 		return;
 
-	FreeDescriptorChain(queueHead->element_log);
+	// Until a transfer is filled in, and when filling it in failed, the
+	// element is the stray descriptor itself: freeing it as a chain too would
+	// free it twice.
+	if (queueHead->element_log != queueHead->stray_log)
+		FreeDescriptorChain(queueHead->element_log);
 	FreeDescriptor(queueHead->stray_log);
 	fStack->FreeChunk(queueHead, (phys_addr_t)queueHead->this_phy,
 		sizeof(ehci_qh));
@@ -2810,6 +2932,7 @@ EHCI::FillQueueWithRequest(Transfer *transfer, ehci_qh *queueHead,
 			if (prepareKernelAccess) {
 				result = transfer->PrepareKernelAccess();
 				if (result != B_OK) {
+					FreeDescriptorChain(dataDescriptor);
 					FreeDescriptor(setupDescriptor);
 					FreeDescriptor(statusDescriptor);
 					return result;
@@ -2863,6 +2986,10 @@ EHCI::FillQueueWithData(Transfer *transfer, ehci_qh *queueHead,
 
 	if (result != B_OK)
 		return result;
+	if (firstDescriptor == NULL) {
+		// no data, so no descriptor: there is nothing to queue
+		return B_BAD_VALUE;
+	}
 
 	if (!directionIn) {
 		if (prepareKernelAccess) {
@@ -3381,6 +3508,9 @@ EHCI::GetIsoAnchor(Pipe *pipe)
 void
 EHCI::SetIsoAnchor(Pipe *pipe, int32 frame)
 {
+	// The frame counts modulo the whole frame list (see SubmitIsochronous()).
+	frame &= EHCI_FRAMELIST_ENTRIES_COUNT - 1;
+
 	int free = -1;
 	for (int i = 0; i < kIsoAnchorCount; i++) {
 		if (fIsoAnchors[i].pipe == pipe) {

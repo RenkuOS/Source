@@ -285,6 +285,8 @@ HTreeEntryIterator::BlocksNeededForNewEntry()
 	CachedBlock cached(fVolume);
 
 	const uint8* blockData = cached.SetTo(fBlockNum);
+	if (blockData == NULL)
+		return 0;
 	const HTreeEntry* entries = (const HTreeEntry*)blockData;
 	const HTreeCountLimit* countLimit =
 		(const HTreeCountLimit*)&entries[fFirstEntry];

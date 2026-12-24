@@ -131,6 +131,8 @@ Pattern::Sniff(Range range, const Data& data) const
 {
 	int32 firstStart = range.Start();
 	int32 lastStart = range.End();
+	if (firstStart < 0)
+		firstStart = 0;
 	int32 searchEnd = lastStart + fStringLength;
 	if ((size_t)searchEnd > data.length) {
 		// Don't search beyond the end of the stream

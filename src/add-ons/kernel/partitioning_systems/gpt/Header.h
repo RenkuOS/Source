@@ -26,6 +26,8 @@ public:
 
 			status_t			InitCheck() const;
 			bool				IsDirty() const;
+			bool				IsBackupOnly() const
+									{ return fBackupOnly; }
 
 			uint64				FirstUsableBlock() const
 									{ return fHeader.FirstUsableBlock(); }
@@ -38,7 +40,8 @@ public:
 									{ return fHeader.EntryCount(); }
 			gpt_partition_entry& EntryAt(int32 index) const
 									{ return *(gpt_partition_entry*)(fEntries
-										+ fHeader.EntrySize() * index); }
+										+ (size_t)fHeader.EntrySize()
+											* index); }
 
 #ifndef _BOOT_MODE
 			status_t			WriteEntry(int fd, uint32 entryIndex);
@@ -57,13 +60,13 @@ private:
 			status_t			_Read(int fd, off_t offset, void* data,
 									size_t size) const;
 			static bool			_IsHeaderValid(gpt_table_header& header,
-									uint64 block);
+									uint64 block, uint32 blockSize);
 			static bool			_ValidateHeaderCRC(gpt_table_header& header);
 			bool				_ValidateEntriesCRC() const;
 			void				_SetBackupHeaderFromPrimary(uint64 lastBlock);
 			size_t				_EntryArraySize() const
-									{ return fHeader.EntrySize()
-										* fHeader.EntryCount(); }
+									{ return (size_t)((uint64)fHeader
+										.EntrySize() * fHeader.EntryCount()); }
 
 			const char*			_PrintGUID(const guid_t& id);
 			void				_Dump(const gpt_table_header& header);
@@ -76,6 +79,9 @@ private:
 			gpt_table_header	fBackupHeader;
 			uint8*				fEntries;
 			bool				fDirty;
+			bool				fBackupOnly;
+				// only the backup table is valid: the start of the disk
+				// holds something else and is never written
 };
 
 

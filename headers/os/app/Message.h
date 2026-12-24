@@ -116,6 +116,7 @@ public:
 			status_t			Flatten(BDataIO* stream,
 									ssize_t* size = NULL) const;
 			status_t			Unflatten(const char* flatBuffer);
+			status_t			Unflatten(const void* flatBuffer, size_t flatBufferSize);
 			status_t			Unflatten(BDataIO* stream);
 
 	// Specifiers (scripting)
@@ -543,6 +544,8 @@ private:
 			status_t			_Dereference();
 
 			status_t			_ValidateMessage();
+			bool				_ValidateFieldData(
+									const field_header* field) const;
 
 			void				_UpdateOffsets(uint32 offset, int32 change);
 			status_t			_ResizeData(uint32 offset, int32 change);

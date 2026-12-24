@@ -53,6 +53,10 @@
 static const char* kPartitioningSystemPrefix = "partitioning_systems";
 static const char* kFileSystemPrefix = "file_systems";
 
+// Partitions nested deeper than this below their device are not scanned for
+// further content, so that crafted media cannot make us recurse endlessly.
+static const int32 kMaxPartitionNestingDepth = 8;
+
 
 // singleton instance
 KDiskDeviceManager* KDiskDeviceManager::sDefaultManager = NULL;
@@ -1399,6 +1403,18 @@ KDiskDeviceManager::_ScanPartition(KPartition* partition,
 		error = partition->PublishDevice();
 		if (error != B_OK)
 			return error;
+	}
+
+	// don't look for content in partitions that are nested too deeply
+	int32 depth = 0;
+	for (KPartition* parent = partition->Parent(); parent != NULL;
+			parent = parent->Parent()) {
+		depth++;
+	}
+	if (depth > kMaxPartitionNestingDepth) {
+		TRACE_ALWAYS("Partition %s is nested too deeply, not scanning it.\n",
+			partitionPath.Path());
+		return B_OK;
 	}
 
 	DiskSystemMap* diskSystems = restrictScan;

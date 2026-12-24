@@ -706,7 +706,7 @@ GraphicsDriver::_PrintJob(BFile* spoolFile)
 		_CleanupData();
 	}
 
-	if (success == false) {
+	if (success == false && !fTransport->IsCanceled()) {
 		BAlert *alert;
 		if (fTransport->CheckAbort())
 			alert = new BAlert("", fTransport->LastError().c_str(), "OK");

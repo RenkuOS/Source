@@ -53,7 +53,12 @@
 #define ACPI_EC_PATHID_GENERATOR "embedded_controller/path_id"
 
 
+static const uint32 kMaxEcInstances = 8;
+
 static acpi_ec_cookie* sEarlyEc = NULL;
+static mutex sEcListLock = MUTEX_INITIALIZER("acpi ec list");
+static acpi_ec_cookie* sEcInstances[kMaxEcInstances];
+static uint32 sEcInstanceCount = 0;
 
 
 uint8
@@ -321,6 +326,11 @@ embedded_controller_init_common(acpi_ec_cookie* sc)
 
 	sc->ec_suspending = FALSE;
 
+	mutex_lock(&sEcListLock);
+	if (sEcInstanceCount < kMaxEcInstances)
+		sEcInstances[sEcInstanceCount++] = sc;
+	mutex_unlock(&sEcListLock);
+
 	return B_OK;
 
 error:
@@ -343,9 +353,10 @@ embedded_controller_probe_ecdt()
 	if (ACPI_FAILURE(status))
 		return;
 
-	acpi_ec_cookie* sc = (acpi_ec_cookie*)malloc(sizeof(acpi_ec_cookie));
+	acpi_ec_cookie* sc = (acpi_ec_cookie*)calloc(1, sizeof(acpi_ec_cookie));
 	if (sc == NULL)
 		return;
+	memset((void*)sc, 0, sizeof(acpi_ec_cookie));
 
 	sc->ec_uid = ecdt->Uid;
 	sc->ec_gpehandle = NULL;
@@ -474,6 +485,19 @@ static void
 embedded_controller_uninit_driver(void* driverCookie)
 {
 	acpi_ec_cookie* sc = (struct acpi_ec_cookie*)driverCookie;
+	mutex_lock(&sEcListLock);
+	for (uint32 i = 0; i < sEcInstanceCount; i++) {
+		if (sEcInstances[i] == sc) {
+			sEcInstanceCount--;
+			for (uint32 j = i; j < sEcInstanceCount; j++)
+				sEcInstances[j] = sEcInstances[j + 1];
+			sEcInstances[sEcInstanceCount] = NULL;
+			break;
+		}
+	}
+	if (sEarlyEc == sc)
+		sEarlyEc = NULL;
+	mutex_unlock(&sEcListLock);
 	mutex_destroy(&sc->ec_lock);
 	free(sc);
 }
@@ -626,15 +650,31 @@ EcGpeQueryHandlerSub(struct acpi_ec_cookie *sc)
 }
 
 
+// How many queries EcGpeQueryHandler() runs before it lets the other work
+// on the ACPI task queue run.
+static const int32 kMaxQueriesPerRun = 16;
+
+
 static void
 EcGpeQueryHandler(void* context)
 {
 	struct acpi_ec_cookie* sc = (struct acpi_ec_cookie*)context;
 	int32 pending;
+	int32 queries = 0;
 
 	ASSERT(context != NULL);
 
 	do {
+		// An EC that raises events without pause would keep us here and
+		// starve the GPE methods queued behind us. Continue from a fresh
+		// queue entry instead; the pending count stays above zero, so
+		// EcGpeHandler() does not queue another one meanwhile.
+		if (++queries > kMaxQueriesPerRun
+			&& AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler, context)
+				== AE_OK) {
+			return;
+		}
+
 		// Read the current pending count
 		pending = atomic_get(&sc->ec_sci_pending);
 
@@ -644,7 +684,9 @@ EcGpeQueryHandler(void* context)
 		// Try to reset the pending count to zero. If this fails we
 		// know another GPE event has occurred while handling the
 		// current GPE event and need to loop.
-	} while (atomic_test_and_set(&sc->ec_sci_pending, 0, pending));
+		// atomic_test_and_set() returns the previous value, so the reset
+		// succeeded only if that value is the one we read above.
+	} while (atomic_test_and_set(&sc->ec_sci_pending, 0, pending) != pending);
 }
 
 
@@ -674,7 +716,8 @@ EcGpeHandler(acpi_handle gpeDevice, uint32 gpeNumber, void* context)
 		acpi_status status = AcpiOsExecute(OSL_GPE_HANDLER, EcGpeQueryHandler,
 			context);
 		if (status != AE_OK) {
-			dprintf("EcGpeHandler: queuing GPE query handler failed\n");
+			// AcpiOsExecute() reports a full queue; the next SCI retries.
+			TRACE("queuing GPE query handler failed\n");
 			atomic_add(&sc->ec_sci_pending, -1);
 		}
 	}
@@ -933,3 +976,125 @@ EcWrite(struct acpi_ec_cookie* sc, uint8 address, uint8 writeData)
 
 	return AE_OK;
 }
+
+
+static status_t
+acpi_ec_map_status(acpi_status acpiStatus)
+{
+	if (acpiStatus == AE_OK)
+		return B_OK;
+	if (acpiStatus == AE_NO_HARDWARE_RESPONSE || acpiStatus == AE_TIME)
+		return B_TIMED_OUT;
+	return B_IO_ERROR;
+}
+
+
+static acpi_ec_cookie*
+acpi_ec_find_locked(acpi_handle ecHandle)
+{
+	if (ecHandle == NULL)
+		return sEcInstanceCount > 0 ? sEcInstances[0] : NULL;
+
+	for (uint32 i = 0; i < sEcInstanceCount; i++) {
+		if (sEcInstances[i]->ec_handle == ecHandle)
+			return sEcInstances[i];
+	}
+	return NULL;
+}
+
+
+static status_t
+acpi_ec_module_acquire(acpi_handle ecHandle, acpi_ec_handle* _ec)
+{
+	if (_ec == NULL)
+		return B_BAD_VALUE;
+
+	mutex_lock(&sEcListLock);
+	acpi_ec_cookie* sc = acpi_ec_find_locked(ecHandle);
+	if (sc == NULL) {
+		mutex_unlock(&sEcListLock);
+		return B_DEV_NOT_READY;
+	}
+
+	status_t status = EcLock(sc);
+	if (status != B_OK) {
+		mutex_unlock(&sEcListLock);
+		return status;
+	}
+
+	*_ec = sc;
+	return B_OK;
+}
+
+
+static void
+acpi_ec_module_release(acpi_ec_handle ec)
+{
+	if (ec == NULL)
+		return;
+	EcUnlock(ec);
+	mutex_unlock(&sEcListLock);
+}
+
+
+static status_t
+acpi_ec_module_read_locked(acpi_ec_handle ec, uint8 address, uint8* value)
+{
+	if (ec == NULL || value == NULL)
+		return B_BAD_VALUE;
+	return acpi_ec_map_status(EcRead(ec, address, value));
+}
+
+
+static status_t
+acpi_ec_module_write_locked(acpi_ec_handle ec, uint8 address, uint8 value)
+{
+	if (ec == NULL)
+		return B_BAD_VALUE;
+	return acpi_ec_map_status(EcWrite(ec, address, value));
+}
+
+
+static status_t
+acpi_ec_module_read(acpi_handle ecHandle, uint8 address, uint8* value)
+{
+	if (value == NULL)
+		return B_BAD_VALUE;
+
+	acpi_ec_handle ec = NULL;
+	status_t status = acpi_ec_module_acquire(ecHandle, &ec);
+	if (status != B_OK)
+		return status;
+	status = acpi_ec_module_read_locked(ec, address, value);
+	acpi_ec_module_release(ec);
+	return status;
+}
+
+
+static status_t
+acpi_ec_module_write(acpi_handle ecHandle, uint8 address, uint8 value)
+{
+	acpi_ec_handle ec = NULL;
+	status_t status = acpi_ec_module_acquire(ecHandle, &ec);
+	if (status != B_OK)
+		return status;
+	status = acpi_ec_module_write_locked(ec, address, value);
+	acpi_ec_module_release(ec);
+	return status;
+}
+
+
+acpi_ec_module_info gAcpiEcModule = {
+	{
+		ACPI_EC_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	acpi_ec_module_acquire,
+	acpi_ec_module_release,
+	acpi_ec_module_read_locked,
+	acpi_ec_module_write_locked,
+	acpi_ec_module_read,
+	acpi_ec_module_write
+};

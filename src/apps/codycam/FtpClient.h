@@ -71,6 +71,7 @@ protected:
 			bool 				_GetReply(string& outString, int& outCode,
 									int& codeType);
 			bool 				_GetReplyLine(string& line);
+			bool 				_ReceiveByte(unsigned char& byte);
 			bool 				_OpenDataConnection();
 			bool 				_AcceptDataConnection();
 

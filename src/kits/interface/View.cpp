@@ -53,6 +53,7 @@
 #include <AppServerLink.h>
 #include <binary_compatibility/Interface.h>
 #include <binary_compatibility/Support.h>
+#include <InterfacePrivate.h>
 #include <MessagePrivate.h>
 #include <MessageUtils.h>
 #include <PortLink.h>
@@ -62,6 +63,7 @@
 #include <ToolTip.h>
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
+#include <UnarchivingPrivate.h>
 #include <ViewPrivate.h>
 
 using std::nothrow;
@@ -104,6 +106,39 @@ static property_info sViewPropInfo[] = {
 
 
 //	#pragma mark -
+
+
+static uint8
+system_font_source_of(const BFont* font)
+{
+	if (font == be_plain_font)
+		return BPrivate::kPlainSystemFont;
+	if (font == be_bold_font)
+		return BPrivate::kBoldSystemFont;
+	if (font == be_fixed_font)
+		return BPrivate::kFixedSystemFont;
+	if (font == BPrivate::menu_font())
+		return BPrivate::kMenuSystemFont;
+	return BPrivate::kNoSystemFont;
+}
+
+
+static const BFont*
+system_font_from(uint8 source)
+{
+	switch (source) {
+		case BPrivate::kPlainSystemFont:
+			return be_plain_font;
+		case BPrivate::kBoldSystemFont:
+			return be_bold_font;
+		case BPrivate::kFixedSystemFont:
+			return be_fixed_font;
+		case BPrivate::kMenuSystemFont:
+			return BPrivate::menu_font();
+		default:
+			return NULL;
+	}
+}
 
 
 static inline uint32
@@ -168,6 +203,9 @@ ViewState::ViewState()
 
 	font = *be_plain_font;
 	font_flags = font.Flags();
+	font_family_source = kPlainSystemFont;
+	font_size_source = kPlainSystemFont;
+	font_own_face = false;
 	font_aliasing = false;
 
 	parent_composite_transform.Reset();
@@ -182,6 +220,8 @@ ViewState::ViewState()
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
+
+	pushed_state = NULL;
 }
 
 
@@ -333,6 +373,17 @@ ViewState::UpdateFrom(BPrivate::PortLink &link)
 }
 
 }	// namespace BPrivate
+
+
+static void
+free_pushed_states(BPrivate::ViewState* state)
+{
+	while (state->pushed_state != NULL) {
+		BPrivate::ViewState* below = state->pushed_state;
+		state->pushed_state = below->pushed_state;
+		delete below;
+	}
+}
 
 
 //	#pragma mark -
@@ -722,12 +773,37 @@ BView::AllUnarchived(const BMessage* from)
 
 	for (int32 i = 0; err == B_OK && i < count; i++) {
 		BView* child;
-		err = unarchiver.FindObject<BView>("_views", i, child);
+		err = unarchiver.FindObject<BView>("_views", i,
+			BUnarchiver::B_DONT_ASSUME_OWNERSHIP, child);
+		if (err != B_OK)
+			break;
+
+		// BTabView::AllUnarchived() adds the views of its tabs to its
+		// container view before the container's AllUnarchived() runs.
+		if (child != NULL && child->fParent == this)
+			continue;
+
+		// The archive may come from another team: it may name no view, a
+		// view that has a parent, a view that another object owns (the view
+		// of a tab), or this view or one above it. _AddChild() cannot take
+		// some of them, and the others would be deleted twice.
+		if (child == NULL || child->fParent != NULL
+			|| BPrivate::Archiving::IsOwned(from, child)) {
+			err = B_BAD_DATA;
+			break;
+		}
+		for (BView* view = this; view != NULL; view = view->fParent) {
+			if (view == child)
+				err = B_BAD_DATA;
+		}
 		if (err == B_OK)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
+		if (err == B_OK)
+			unarchiver.AssumeOwnership(child);
 	}
 
-	if (err == B_OK) {
+	// Archive() adds the layout only to deep archives.
+	if (err == B_OK && from->HasInt32(kLayoutField)) {
 		BLayout*& layout = fLayoutData->fLayout;
 		err = unarchiver.FindObject(kLayoutField, layout);
 		if (err == B_OK && layout) {
@@ -784,6 +860,7 @@ BView::~BView()
 	SetName(NULL);
 
 	_RemoveCommArray();
+	free_pushed_states(fState);
 	delete fState;
 }
 
@@ -1826,7 +1903,31 @@ BView::PushState()
 
 	fOwner->fLink->StartMessage(AS_VIEW_PUSH_STATE);
 
-	fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
+	// Keep what is known of the state below for PopState(). The copy takes
+	// over the rest of the stack. Without it, PopState() asks app_server
+	// again, so the stack is dropped to keep it in step with app_server's.
+	BPrivate::ViewState* below = new(std::nothrow) BPrivate::ViewState(*fState);
+	if (below != NULL)
+		fState->pushed_state = below;
+	else
+		free_pushed_states(fState);
+
+	// The composite of the state below is the new parent composite, as in
+	// app_server's DrawState: TransformTo() then needs no round trip, which
+	// would wait for app_server to draw everything sent before it.
+	if (fState->IsValid(B_VIEW_PARENT_COMPOSITE_BIT)
+		&& fState->IsValid(B_VIEW_TRANSFORM_BIT)
+		&& fState->IsValid(B_VIEW_SCALE_BIT)
+		&& fState->IsValid(B_VIEW_ORIGIN_BIT)) {
+		fState->parent_composite_origin.x
+			+= fState->origin.x * fState->parent_composite_scale;
+		fState->parent_composite_origin.y
+			+= fState->origin.y * fState->parent_composite_scale;
+		fState->parent_composite_scale *= fState->scale;
+		fState->parent_composite_transform
+			= fState->parent_composite_transform * fState->transform;
+	} else
+		fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
 
 	// initialize origin, scale and transform, new states start "clean".
 	fState->valid_flags |= B_VIEW_SCALE_BIT | B_VIEW_ORIGIN_BIT
@@ -1845,8 +1946,35 @@ BView::PopState()
 	fOwner->fLink->StartMessage(AS_VIEW_POP_STATE);
 	_FlushIfNotInTransaction();
 
-	// invalidate all flags (except those that are not part of pop/push)
-	fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+	BPrivate::ViewState* below = fState->pushed_state;
+	if (below == NULL) {
+		// invalidate all flags (except those that are not part of pop/push)
+		fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+		return;
+	}
+
+	// app_server is back to the state below, as it was when it was pushed:
+	// go back to what was known of it then, except for what is not part of
+	// pop/push. The clipping region also depends on the view's frame.
+	rgb_color viewColor = fState->view_color;
+	color_which whichViewColor = fState->which_view_color;
+	float whichViewColorTint = fState->which_view_color_tint;
+	uint32 keptFlags = B_VIEW_VIEW_COLOR_BIT
+		| (fState->valid_flags & B_VIEW_WHICH_VIEW_COLOR_BIT);
+	uint32 archivingFlags = fState->archiving_flags;
+	BRect printRect = fState->print_rect;
+
+	*fState = *below;
+		// also takes below->pushed_state, the rest of the stack
+	delete below;
+
+	fState->view_color = viewColor;
+	fState->which_view_color = whichViewColor;
+	fState->which_view_color_tint = whichViewColorTint;
+	fState->valid_flags = (fState->valid_flags & ~(B_VIEW_CLIP_REGION_BIT
+		| B_VIEW_VIEW_COLOR_BIT | B_VIEW_WHICH_VIEW_COLOR_BIT)) | keptFlags;
+	fState->archiving_flags = archivingFlags;
+	fState->print_rect = printRect;
 }
 
 
@@ -2851,6 +2979,16 @@ BView::SetFont(const BFont* font, uint32 mask)
 {
 	if (!font || mask == 0)
 		return;
+
+	// Only a system font passed as such is followed from now on. A copy of one
+	// could be a font the application chose, and only an application can know.
+	const uint8 source = system_font_source_of(font);
+	if ((mask & B_FONT_FAMILY_AND_STYLE) != 0)
+		fState->font_family_source = source;
+	if ((mask & B_FONT_SIZE) != 0)
+		fState->font_size_source = source;
+	if ((mask & B_FONT_FACE) != 0)
+		fState->font_own_face = source == BPrivate::kNoSystemFont;
 
 	if (mask == B_FONT_ALL) {
 		fState->font = *font;
@@ -5075,8 +5213,13 @@ BView::_RemoveSelf()
 void
 BView::_RemoveLayoutItemsFromLayout(bool deleteItems)
 {
-	if (fParent == NULL || fParent->fLayoutData->fLayout == NULL)
+	// A view that is deleted takes its layout items with it, wherever it
+	// is: they point to it. A layout without a target view, or a layout
+	// from an archive, can have items for views without a parent.
+	if (!deleteItems
+		&& (fParent == NULL || fParent->fLayoutData->fLayout == NULL)) {
 		return;
+	}
 
 	int32 index = fLayoutData->fLayoutItems.CountItems();
 	while (index-- > 0) {
@@ -5503,6 +5646,7 @@ BView::MessageReceived(BMessage* message)
 			// prevent message repeats
 			case B_COLORS_UPDATED:
 			case B_FONTS_UPDATED:
+			case B_CONTROL_LOOK_UPDATED:
 				break;
 
 			case B_SCREEN_CHANGED:
@@ -5982,8 +6126,12 @@ BView::SetToolTip(const char* text)
 
 	if (BTextToolTip* tip = dynamic_cast<BTextToolTip*>(fToolTip))
 		tip->SetText(text);
-	else
-		SetToolTip(new BTextToolTip(text));
+	else {
+		BTextToolTip* textTip = new BTextToolTip(text);
+		SetToolTip(textTip);
+		textTip->ReleaseReference();
+			// SetToolTip() acquired the view's own reference
+	}
 }
 
 
@@ -6572,6 +6720,9 @@ BView::_Attach()
 		if (fState->which_low_color != B_NO_COLOR)
 			SetLowUIColor(fState->which_low_color,
 				fState->which_low_color_tint);
+
+		// The system fonts may have changed since this view was last attached.
+		_UpdateSystemFont();
 	}
 
 	AttachedToWindow();
@@ -6649,6 +6800,13 @@ BView::_Detach()
 {
 	DetachedFromWindow();
 	fAttached = false;
+
+	// app_server deletes the view with its state stack. Attached again, its
+	// current state is the only one, with nothing below it.
+	free_pushed_states(fState);
+	fState->parent_composite_transform.Reset();
+	fState->parent_composite_scale = 1.0f;
+	fState->parent_composite_origin.Set(0, 0);
 
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
@@ -6738,12 +6896,79 @@ BView::_DrawAfterChildren(BRect updateRect)
 void
 BView::_FontsUpdated(BMessage* message)
 {
+	_UpdateSystemFont();
+
+	// As in _ControlLookUpdated(): every view invalidates for itself, and does
+	// so before it's told.
+	InvalidateLayout(true);
+
 	MessageReceived(message);
 
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
 		child->_FontsUpdated(message);
 	}
+
+	Invalidate();
+}
+
+
+/*!	Brings the parts of the view's font that follow a system font up to date.
+	Goes through SetFont(), so that subclasses overriding it notice.
+*/
+void
+BView::_UpdateSystemFont()
+{
+	const BFont* familySource = system_font_from(fState->font_family_source);
+	const BFont* sizeSource = system_font_from(fState->font_size_source);
+	if (familySource == NULL && sizeSource == NULL)
+		return;
+
+	BFont current;
+	GetFont(&current);
+
+	if (familySource != NULL) {
+		// With a face of its own, the view's style isn't the system font's.
+		uint32 family = current.FamilyAndStyle();
+		uint32 systemFamily = familySource->FamilyAndStyle();
+		if (fState->font_own_face) {
+			family >>= 16;
+			systemFamily >>= 16;
+		}
+		if (family != systemFamily) {
+			const uint16 face = current.Face();
+			const bool ownFace = fState->font_own_face;
+			SetFont(familySource, B_FONT_FAMILY_AND_STYLE);
+			if (ownFace) {
+				BFont faceFont;
+				faceFont.SetFace(face);
+				SetFont(&faceFont, B_FONT_FACE);
+			}
+		}
+	}
+
+	if (sizeSource != NULL && current.Size() != sizeSource->Size())
+		SetFont(sizeSource, B_FONT_SIZE);
+}
+
+
+void
+BView::_ControlLookUpdated(BMessage* message)
+{
+	// A look can change the size of controls as well as how they are drawn.
+	// Invalidate before telling the view, so that it can already ask for the
+	// new sizes. A view whose layout is already invalid doesn't pass this on
+	// to its children, which is why every view does this for itself.
+	InvalidateLayout(true);
+
+	MessageReceived(message);
+
+	for (BView* child = fFirstChild; child != NULL;
+			child = child->fNextSibling) {
+		child->_ControlLookUpdated(message);
+	}
+
+	Invalidate();
 }
 
 

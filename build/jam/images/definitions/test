@@ -25,7 +25,7 @@ rule HaikuImageGetSystemLibs
 {
 	return
 		# libs with special grist
-		[ MultiArchDefaultGristFiles libroot.so : revisioned ]
+		[ MultiArchDefaultGristFiles libroot.so libroot_debug.so : revisioned ]
 		[ Libstdc++ForImage ]
 		# libs with standard grist
 		[ MultiArchDefaultGristFiles [ FFilterByBuildFeatures
@@ -42,7 +42,7 @@ rule HaikuImageGetSystemLibs
 			libgnu.so
 			libmail.so
 			libmedia.so
-			libmidi.so@fluidlite
+			libmidi.so
 			libmidi2.so
 			libnetwork.so
 			libpackage.so
@@ -69,14 +69,17 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	AVIFTranslator@libavif
 	BMPTranslator
 	GIFTranslator
+	HEICTranslator@!gcc2
 	HVIFTranslator
 	ICOTranslator
 	ICNSTranslator@libicns
 	JPEGTranslator@jpeg	JPEG2000Translator@jasper
+	JXLTranslator@libjxl
 	PCXTranslator
 	PNGTranslator@libpng
 	PPMTranslator
 	PSDTranslator
+	QOITranslator
 	RAWTranslator
 	RTFTranslator
 	SGITranslator

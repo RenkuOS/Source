@@ -17,6 +17,8 @@
 #include <string.h>
 #include "debug.h"
 
+#include <kernel.h>
+
 status_t ice1712Settings_apply(ice1712 *card);
 
 static void ice1712Buffer_Start(ice1712 *card);
@@ -1047,13 +1049,16 @@ status_t
 ice1712Get_MixValueConnections(ice1712 *card,
 	multi_mix_connection_info *data)
 {
-	data->actual_count = 0;
+	// data points to userland
+	int32 count = 0;
+	if (user_memcpy(&data->actual_count, &count, sizeof(count)) != B_OK)
+		return B_BAD_ADDRESS;
 	return B_OK;
 }
 
 
-status_t
-ice1712Buffer_Get(ice1712 *card, multi_buffer_list *data)
+static status_t
+fill_buffer_rows(ice1712 *card, multi_buffer_list *data)
 {
 	const size_t stride_o = MAX_DAC * SAMPLE_SIZE;
 	const size_t stride_i = MAX_ADC * SAMPLE_SIZE;
@@ -1182,5 +1187,61 @@ ice1712Buffer_Get(ice1712 *card, multi_buffer_list *data)
 
 	ice1712Buffer_Start(card);
 
+	return B_OK;
+}
+
+
+/*!	The rows of the buffer list are the caller's (the rest is copied by
+	../generic/multi.c): fill_buffer_rows() fills kernel ones, which are
+	copied to as many rows as the caller has.
+*/
+status_t
+ice1712Buffer_Get(ice1712 *card, multi_buffer_list *data)
+{
+	buffer_desc playback[SWAPPING_BUFFERS][MAX_DAC + 2];
+		// the DACs and S/PDIF
+	buffer_desc record[SWAPPING_BUFFERS][MAX_ADC + 4];
+		// the ADCs, S/PDIF and the digital mixer
+	buffer_desc* playbackRows[SWAPPING_BUFFERS];
+	buffer_desc* recordRows[SWAPPING_BUFFERS];
+	memset(playback, 0, sizeof(playback));
+	memset(record, 0, sizeof(record));
+	for (int i = 0; i < SWAPPING_BUFFERS; i++) {
+		playbackRows[i] = playback[i];
+		recordRows[i] = record[i];
+	}
+
+	buffer_desc** userPlayback = data->playback_buffers;
+	buffer_desc** userRecord = data->record_buffers;
+	data->playback_buffers = playbackRows;
+	data->record_buffers = recordRows;
+	status_t status = fill_buffer_rows(card, data);
+	data->playback_buffers = userPlayback;
+	data->record_buffers = userRecord;
+	if (status != B_OK)
+		return status;
+
+	if (data->return_playback_channels < 0
+		|| data->return_playback_channels > MAX_DAC + 2
+		|| data->return_record_channels < 0
+		|| data->return_record_channels > MAX_ADC + 4)
+		return B_ERROR;
+
+	for (int i = 0; i < SWAPPING_BUFFERS; i++) {
+		if (i < data->request_playback_buffers
+			&& (!IS_USER_ADDRESS(userPlayback[i])
+				|| user_memcpy(userPlayback[i], playback[i],
+					sizeof(buffer_desc) * data->return_playback_channels)
+					!= B_OK)) {
+			return B_BAD_ADDRESS;
+		}
+		if (i < data->request_record_buffers
+			&& (!IS_USER_ADDRESS(userRecord[i])
+				|| user_memcpy(userRecord[i], record[i],
+					sizeof(buffer_desc) * data->return_record_channels)
+					!= B_OK)) {
+			return B_BAD_ADDRESS;
+		}
+	}
 	return B_OK;
 }

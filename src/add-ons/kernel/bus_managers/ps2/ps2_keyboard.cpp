@@ -199,6 +199,7 @@ keyboard_handle_int(ps2_dev *dev)
 		else
 			emergencyKeyStatus &= ~EMERGENCY_SYS_REQ;
 	} else if (emergencyKeyStatus > EMERGENCY_SYS_REQ
+		&& (size_t)scancode < B_COUNT_OF(kUnshiftedKeymap)
 		&& debug_emergency_key_pressed(kUnshiftedKeymap[scancode])) {
 		static const int kKeys[] = {LEFT_ALT_KEY, RIGHT_ALT_KEY, SYS_REQ_KEY};
 
@@ -217,6 +218,10 @@ keyboard_handle_int(ps2_dev *dev)
 
 		return B_HANDLED_INTERRUPT;
 	}
+
+	// 0 isn't a key (an error or overrun code)
+	if (scancode == 0 || (size_t)scancode > B_COUNT_OF(kATKeycodeMap))
+		return B_HANDLED_INTERRUPT;
 
 	keyInfo.timestamp = dev->history[0].time;
 	keyInfo.keycode = kATKeycodeMap[scancode - 1];

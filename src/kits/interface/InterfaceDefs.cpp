@@ -36,7 +36,9 @@
 #include <Window.h>
 
 #include <ApplicationPrivate.h>
+#include <AppMisc.h>
 #include <AppServerLink.h>
+#include <BitmapPrivate.h>
 #include <ColorConversion.h>
 #include <DecorInfo.h>
 #include <DefaultColors.h>
@@ -207,7 +209,20 @@ static const char* kColorNames[kColorWhichCount] = {
 	NULL
 };
 
-static image_id sControlLookAddon = -1;
+// Every control look this team has used. They stay loaded until it quits: other
+// threads call be_control_look without any lock, so one of them could still be
+// in a method of a look that has just been replaced.
+struct ControlLookEntry {
+	BString				path;
+	image_id			addon;
+	BControlLook*		look;
+	ControlLookEntry*	next;
+};
+
+static ControlLookEntry* sControlLooks = NULL;
+
+// The menu font, as views can follow it the way they follow be_plain_font.
+static BFont sMenuFont;
 
 
 namespace BPrivate {
@@ -1134,6 +1149,26 @@ set_mouse_mode(mode_mouse mode)
 }
 
 
+/*!	Returns whether the desktop is built by a compositor, so that windows with
+	B_TRANSPARENT_WINDOW can be seen through. It asks app_server each time, but
+	the answer doesn't change while app_server runs, so it can be kept.
+*/
+extern "C" bool
+is_composited_desktop()
+{
+	bool composited = false;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_IS_DESKTOP_COMPOSITED);
+
+	int32 code;
+	if (link.FlushWithReply(code) == B_OK && code == B_OK)
+		link.Read<bool>(&composited);
+
+	return composited;
+}
+
+
 mode_mouse
 mouse_mode()
 {
@@ -1334,12 +1369,16 @@ ui_color(color_which which)
 
 
 rgb_color
-BPrivate::GetSystemColor(color_which colorConstant, bool darkVariant) {
-	if (darkVariant) {
-		return _kDefaultColorsDark[color_which_to_index(colorConstant)];
-	} else {
-		return _kDefaultColors[color_which_to_index(colorConstant)];
-	}
+BPrivate::GetSystemColor(color_which colorConstant, bool darkVariant)
+{
+	int32 index = color_which_to_index(colorConstant);
+	if (index < 0)
+		return B_TRANSPARENT_COLOR;
+
+	if (darkVariant)
+		return _kDefaultColorsDark[index];
+	else
+		return _kDefaultColors[index];
 }
 
 
@@ -1473,6 +1512,53 @@ shift_color(rgb_color color, float shift)
 }
 
 
+/*!	Returns the entry of the control look with the given add-on path, loading
+	it if this team hasn't used it yet. An empty path is the default look.
+	Returns \c NULL when the look can't be loaded.
+*/
+static ControlLookEntry*
+get_control_look_entry(const BString& path)
+{
+	for (ControlLookEntry* entry = sControlLooks; entry != NULL;
+			entry = entry->next) {
+		if (entry->path == path)
+			return entry;
+	}
+
+	image_id addon = -1;
+	BControlLook* look = NULL;
+	if (path.Length() > 0) {
+		BControlLook* (*instantiate)(image_id);
+
+		addon = load_add_on(path.String());
+		if (addon < 0)
+			return NULL;
+		if (get_image_symbol(addon, "instantiate_control_look",
+				B_SYMBOL_TYPE_TEXT, (void**)&instantiate) == B_OK) {
+			look = instantiate(addon);
+		}
+	} else
+		look = new(std::nothrow) HaikuControlLook();
+
+	ControlLookEntry* entry = NULL;
+	if (look != NULL)
+		entry = new(std::nothrow) ControlLookEntry;
+	if (entry == NULL) {
+		delete look;
+		if (addon >= 0)
+			unload_add_on(addon);
+		return NULL;
+	}
+
+	entry->path = path;
+	entry->addon = addon;
+	entry->look = look;
+	entry->next = sControlLooks;
+	sControlLooks = entry;
+	return entry;
+}
+
+
 extern "C" status_t
 _init_interface_kit_()
 {
@@ -1485,23 +1571,14 @@ _init_interface_kit_()
 		be_clipboard = new BClipboard(NULL);
 
 	BString path;
-	if (get_control_look(path) && path.Length() > 0) {
-		BControlLook* (*instantiate)(image_id);
-
-		sControlLookAddon = load_add_on(path.String());
-		if (sControlLookAddon >= 0
-			&& get_image_symbol(sControlLookAddon,
-				"instantiate_control_look",
-				B_SYMBOL_TYPE_TEXT, (void **)&instantiate) == B_OK) {
-			be_control_look = instantiate(sControlLookAddon);
-			if (be_control_look == NULL) {
-				unload_add_on(sControlLookAddon);
-				sControlLookAddon = -1;
-			}
-		}
-	}
-	if (be_control_look == NULL)
-		be_control_look = new HaikuControlLook();
+	ControlLookEntry* controlLook = NULL;
+	if (get_control_look(path))
+		controlLook = get_control_look_entry(path);
+	if (controlLook == NULL)
+		controlLook = get_control_look_entry(BString());
+	if (controlLook == NULL)
+		return B_NO_MEMORY;
+	be_control_look = controlLook->look;
 
 	_init_global_fonts_();
 
@@ -1515,6 +1592,10 @@ _init_interface_kit_()
 	status = get_menu_info(&BMenu::sMenuInfo);
 	if (status != B_OK)
 		return status;
+
+	sMenuFont.SetFamilyAndStyle(BMenu::sMenuInfo.f_family,
+		BMenu::sMenuInfo.f_style);
+	sMenuFont.SetSize(BMenu::sMenuInfo.font_size);
 
 	general_info.background_color = ui_color(B_PANEL_BACKGROUND_COLOR);
 	general_info.mark_color = ui_color(B_CONTROL_MARK_COLOR);
@@ -1536,15 +1617,17 @@ _fini_interface_kit_()
 	delete BPrivate::gWidthBuffer;
 	BPrivate::gWidthBuffer = NULL;
 
-	delete be_control_look;
 	be_control_look = NULL;
 
-	// Note: if we ever want to support live switching, we cannot just unload
-	// the old one since some thread might still be in a method of the object.
-	// maybe locking/unlocking all loopers around would ensure proper exit.
-	if (sControlLookAddon >= 0)
-		unload_add_on(sControlLookAddon);
-	sControlLookAddon = -1;
+	while (sControlLooks != NULL) {
+		ControlLookEntry* entry = sControlLooks;
+		sControlLooks = entry->next;
+
+		delete entry->look;
+		if (entry->addon >= 0)
+			unload_add_on(entry->addon);
+		delete entry;
+	}
 
 	// TODO: Anything else?
 
@@ -1655,6 +1738,84 @@ set_control_look(const BString& path)
 }
 
 
+/*!	\brief Private function which makes this team use the system's ControlLook.
+
+	Called by BApplication's thread, the only one that changes be_control_look
+	after the interface kit has been initialized. If the look can't be loaded,
+	the team keeps the one it has.
+
+	\return \c true if be_control_look has changed.
+*/
+bool
+update_control_look()
+{
+	// Servers without a GUI context get the message, too.
+	if (be_control_look == NULL)
+		return false;
+
+	BString path;
+	if (!get_control_look(path))
+		return false;
+
+	ControlLookEntry* entry = get_control_look_entry(path);
+	if (entry == NULL || entry->look == be_control_look)
+		return false;
+
+	be_control_look = entry->look;
+	return true;
+}
+
+
+const BFont*
+menu_font()
+{
+	return &sMenuFont;
+}
+
+
+static bool
+same_font(const BFont& first, const BFont& second)
+{
+	return first.FamilyAndStyle() == second.FamilyAndStyle()
+		&& first.Size() == second.Size();
+}
+
+
+/*!	\brief Private function which brings this team's system fonts up to date.
+
+	Called by BApplication's thread. Other threads may be reading the fonts
+	while they change, and would at worst use a mix of the two for one call.
+
+	\return \c true if any of them has changed.
+*/
+bool
+update_system_fonts()
+{
+	// Servers without a GUI context get the message, too.
+	if (_menu_info_ptr_ == NULL)
+		return false;
+
+	const BFont plain(*be_plain_font);
+	const BFont bold(*be_bold_font);
+	const BFont fixed(*be_fixed_font);
+	const BFont menu(sMenuFont);
+
+	_init_global_fonts_();
+
+	menu_info info;
+	if (get_menu_info(&info) == B_OK) {
+		*_menu_info_ptr_ = info;
+		sMenuFont.SetFamilyAndStyle(info.f_family, info.f_style);
+		sMenuFont.SetSize(info.font_size);
+	}
+
+	return !same_font(plain, *be_plain_font)
+		|| !same_font(bold, *be_bold_font)
+		|| !same_font(fixed, *be_fixed_font)
+		|| !same_font(menu, sMenuFont);
+}
+
+
 status_t
 get_application_order(int32 workspace, team_id** _applications,
 	int32* _count)
@@ -1709,6 +1870,90 @@ get_window_order(int32 workspace, int32** _tokens, int32* _count)
 	link.Read(*_tokens, count * sizeof(int32));
 	*_count = count;
 	return B_OK;
+}
+
+
+status_t
+begin_window_drag(BWindow* window)
+{
+	if (window == NULL)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+
+	link.StartMessage(AS_BEGIN_WINDOW_DRAG);
+	link.Attach<int32>(_get_object_token_(window));
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+
+	return code;
+}
+
+
+/*!	RenkuOS: copies what the compositor has of the window \a windowToken, its
+	contents without the decorator, into \a bitmap, scaled to fill it. Covered
+	and off-screen windows show their own contents.
+
+	\a flags can change that: with WINDOW_PREVIEW_DECORATOR, the tab and the
+	border are included, and what is beside the tab or cut off at a rounded
+	corner is transparent. With WINDOW_PREVIEW_FIT, the picture keeps its
+	aspect ratio and is never scaled up; it is drawn at the left top of the
+	bitmap, and the rest is left as it is. If \a _used isn't NULL, it is set
+	to the part of the bitmap that was drawn.
+
+	The bitmap must be B_RGB32 or B_RGBA32, and have a server side, as bitmaps
+	without B_BITMAP_NO_SERVER_LINK do: app_server writes the pixels into it
+	directly. Fails with B_NOT_SUPPORTED if the desktop isn't composited, with
+	B_BAD_VALUE if there is no such window, and with B_NOT_ALLOWED if the
+	window has nothing to show right now, as when it is hidden.
+*/
+status_t
+get_window_preview(int32 windowToken, BBitmap* bitmap, uint32 flags,
+	BRect* _used)
+{
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK)
+		return B_BAD_VALUE;
+
+	int32 bitmapToken = BBitmap::Private(bitmap).ServerToken();
+	if (bitmapToken < 0)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_WINDOW_PREVIEW);
+	link.Attach<int32>(windowToken);
+	link.Attach<int32>(bitmapToken);
+	link.Attach<uint32>(flags);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	if (code == B_OK && _used != NULL)
+		link.Read<BRect>(_used);
+	return code;
+}
+
+/*!	RenkuOS: with \a keep, windows keep their last picture when they are
+	hidden or leave the current workspace, so that get_window_preview() can
+	still show it, until this application takes it back or quits. Windows
+	that were hidden before have no picture until they are shown again. Each
+	kept picture costs the memory of the window's buffer.
+*/
+status_t
+keep_window_previews(bool keep)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_KEEP_WINDOW_PREVIEWS);
+	link.Attach<bool>(keep);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	return code;
 }
 
 

@@ -7,9 +7,11 @@
 #include "CookieTest.h"
 
 
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <ctime>
 
 #include <NetworkCookieJar.h>
 
@@ -274,6 +276,29 @@ CookieTest::DomainTest()
 }
 
 
+// The jar's URL iterator only returns cookies valid for the URL: no Secure
+// cookie for http, and no host-only cookie for a subdomain.
+void
+CookieTest::UrlIteratorMatchTest()
+{
+	BNetworkCookieJar jar;
+
+	CPPUNIT_ASSERT_EQUAL(B_OK, jar.AddCookie("sec=1; Secure",
+		BUrl("https://www.example.com/", true)));
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("https://www.example.com/", true),
+		"sec") != NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("http://www.example.com/", true),
+		"sec") == NULL);
+
+	CPPUNIT_ASSERT_EQUAL(B_OK, jar.AddCookie("host=1",
+		BUrl("http://example.com/", true)));
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("http://example.com/", true),
+		"host") != NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, BUrl("http://sub.example.com/", true),
+		"host") == NULL);
+}
+
+
 void
 CookieTest::PersistantTest()
 {
@@ -322,6 +347,19 @@ CookieTest::PersistantTest()
 
 	cookie = _GetCookie(jar, url, "013-2");
 	CPPUNIT_ASSERT(cookie == NULL);
+
+	// A flattened jar does not need a newline after its last cookie.
+	static const char flattenedCookie[] =
+		"www.example.com\tTRUE\t/\tFALSE\t1893456000\tname\tvalue";
+	BNetworkCookieJar flattenedJar;
+	CPPUNIT_ASSERT_EQUAL(B_OK,
+		flattenedJar.Unflatten(B_ANY_TYPE, flattenedCookie,
+			sizeof(flattenedCookie) - 1));
+	BUrl flattenedUrl("http://www.example.com/", true);
+	const BNetworkCookie* flattened
+		= _GetCookie(flattenedJar, flattenedUrl, "name");
+	CPPUNIT_ASSERT(flattened != NULL);
+	CPPUNIT_ASSERT_EQUAL(BString("value"), flattened->Value());
 }
 
 
@@ -553,7 +591,7 @@ CookieTest::PathMatchingTest()
 		{ "302-03=1; Path=\"/cookies/\"",
 			true, true, true, true, true },
 		{ "302-04=1; Path=\"/cookies/302\"",
-			true, false, true, true, true },
+			true, false, true, true, false },
 		{ "302-05=1; Path=\"/cookies/302/\"",
 			true, false, true, true, false },
 		{ "302-06=1; Path=\"/cookies/302/.\"",
@@ -652,6 +690,7 @@ CookieTest::DomainMatchingTest()
 		{ "304-21=1; Domain=\"\346\227\245\346\234\254\"", false },
 		{ "304-22=1; Domain=\"OPERA.COM\"", true },
 		{ "304-23=1; Domain=\"195.189.143.182\"", false },
+		{ "304-24=1; Domain=\"sub.testsuites.opera.com\"", false },
 	};
 
 	for (unsigned int i = 0; i < sizeof(tests) / sizeof(Test); i++)
@@ -662,6 +701,37 @@ CookieTest::DomainMatchingTest()
 		CPPUNIT_ASSERT_EQUAL(tests[i].shouldMatch,
 			cookie.IsValidForUrl(getter));
 	}
+}
+
+
+// RFC 6265 section 5.1.3: an IP address domain-matches only itself.
+void
+CookieTest::IpAddressDomainTest()
+{
+	BNetworkCookieJar jar;
+
+	// A server at 10.0.0.1 can't set a cookie for 0.0.1, which would be
+	// sent to every address ending in .0.0.1.
+	const BUrl server("http://10.0.0.1/", true);
+	CPPUNIT_ASSERT(jar.AddCookie("a=1; Domain=0.0.1", server) != B_OK);
+	CPPUNIT_ASSERT(jar.AddCookie("b=1; Domain=10.0.0.1", server) == B_OK);
+
+	// A cookie for the host 0.0.1 is not valid for 10.0.0.1, and the jar
+	// does not look for cookies of 0.0.1 when asked for 10.0.0.1.
+	const BUrl other("http://0.0.1/", true);
+	BNetworkCookie cookie("c=1; Domain=0.0.1", other);
+	CPPUNIT_ASSERT(cookie.IsValidForUrl(other));
+	CPPUNIT_ASSERT(!cookie.IsValidForUrl(server));
+
+	CPPUNIT_ASSERT(jar.AddCookie("c=1; Domain=0.0.1", other) == B_OK);
+	CPPUNIT_ASSERT(_GetCookie(jar, server, "c") == NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, server, "b") != NULL);
+	CPPUNIT_ASSERT(_GetCookie(jar, other, "c") != NULL);
+
+	// Host names still match their subdomains.
+	const BUrl name("http://www.example.com/", true);
+	BNetworkCookie named("d=1; Domain=example.com", name);
+	CPPUNIT_ASSERT(named.IsValidForUrl(BUrl("http://a.example.com/", true)));
 }
 
 
@@ -688,7 +758,7 @@ CookieTest::MaxAgeParsingTest()
 		{ "305-05=1; Max-Age=\"10000\"", false },
 		{ "305-06=1; Max-Age=\"-1\"", true },
 		{ "305-07=1; Max-Age=\"0.5\"", true },
-		//{ "305-08=1; Max-Age=\"9999999999999999999999999\"", false }, // broken
+		{ "305-08=1; Max-Age=\"9999999999999999999999999\"", false },
 		{ "305-09=1; Max-Age=\"-9999999999999999999999999\"", true },
 		{ "305-10=1; Max-Age=\"+10000\"", false },
 		{ "305-11=1; Max-Age=\"Fri, 13-Dec-1901 20:45:52\"", true },
@@ -708,6 +778,41 @@ CookieTest::MaxAgeParsingTest()
 		BNetworkCookie cookie(tests[i].cookieString, setter);
 		CPPUNIT_ASSERT_EQUAL(tests[i].expired, cookie.ShouldDeleteNow());
 	}
+}
+
+
+void
+CookieTest::ExpirationDateTest()
+{
+	BUrl url("http://www.example.com/", true);
+
+	// A session cookie has no expiration date.
+	BNetworkCookie session("name=value", url);
+	CPPUNIT_ASSERT(session.IsSessionCookie());
+	CPPUNIT_ASSERT_EQUAL((time_t)-1, session.ExpirationDate());
+
+	// The date is in UTC whatever the local time zone is.
+	const char* oldTZ = getenv("TZ");
+	BString savedTZ(oldTZ);
+	setenv("TZ", "EST5EDT", 1);
+	tzset();
+	BNetworkCookie dated("name=value; expires=Wed, 20-Feb-2013 20:00:00 GMT",
+		url);
+	time_t inEST = dated.ExpirationDate();
+	if (oldTZ != NULL)
+		setenv("TZ", savedTZ.String(), 1);
+	else
+		unsetenv("TZ");
+	tzset();
+	CPPUNIT_ASSERT_EQUAL((time_t)1361390400, inEST);
+
+	// After 2038, a 32-bit time_t gets the largest value it can hold.
+	BNetworkCookie late("name=value; expires=Sun, 01-Jan-2040 00:00:00 GMT",
+		url);
+	if (sizeof(time_t) == 4)
+		CPPUNIT_ASSERT_EQUAL((time_t)INT_MAX, late.ExpirationDate());
+	else
+		CPPUNIT_ASSERT_EQUAL((time_t)2208988800LL, late.ExpirationDate());
 }
 
 
@@ -739,16 +844,29 @@ CookieTest::ExplodeTest()
 		// Normal cookies
 		{ "name=value", "http://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
-		{ "name=value; domain=example.com; path=/; secure", "http://www.example.com/path/path",
+		{ "name=value; domain=example.com; path=/; secure", "https://www.example.com/path/path",
 			{  true,    "name",  "value",   "example.com",   "/"    ,   true,    false,   true,   BDateTime() } },
-		{ "name=value; httponly; secure", "http://www.example.com/path/path",
+		{ "name=value; httponly; secure", "https://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   true,    true,    true,   BDateTime() } },
 		{ "name=value; expires=Wed, 20-Feb-2013 20:00:00 UTC", "http://www.example.com/path/path",
 			{  true,    "name",  "value", "www.example.com", "/path",   false,   false,   false,
 				BDateTime(BDate(2013, 2, 20), BTime(20, 0, 0, 0)) } },
+		{ "name=value\n.evil=1", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value\t.evil=1", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value; path=/\nevil", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value; path=/\revil", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
+		{ "name=value; path=/\tevil", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
 		// Valid cookie with bad form
-		{ "name=  ;  domain   =example.com  ;path=/;  secure = yup  ; blahblah ;)", "http://www.example.com/path/path",
+		{ "name=  ;  domain   =example.com  ;path=/;  secure = yup  ; blahblah ;)", "https://www.example.com/path/path",
 			{  true,    "name",  "",   "example.com",   "/"    ,   true,    false,   true,   BDateTime() } },
+		// Secure cookie set over http (invalid)
+		{ "name=value; secure", "http://www.example.com/path/path",
+			{  false,   "name",  "value", "www.example.com", "/path",   true,    false,   true,   BDateTime() } },
 		// Invalid path
 		{ "name=value; path=invalid", "http://www.example.com/path/path",
 			{  false,    "name",  "value", "www.example.com", "/path",   false,   false,   true,   BDateTime() } },
@@ -784,10 +902,49 @@ CookieTest::ExplodeTest()
 		CPPUNIT_ASSERT(tests[i].expected.httponly == cookie.HttpOnly());
 		CPPUNIT_ASSERT(tests[i].expected.session == cookie.IsSessionCookie());
 
-		if (!cookie.IsSessionCookie())
-			CPPUNIT_ASSERT_EQUAL(tests[i].expected.expire.Time_t(),
-				cookie.ExpirationDate());
+		if (!cookie.IsSessionCookie()) {
+			// SetTime_t() works in UTC, as ExpirationDate() does.
+			BDateTime expiration;
+			expiration.SetTime_t(cookie.ExpirationDate());
+			CPPUNIT_ASSERT(tests[i].expected.expire == expiration);
+		}
 	}
+}
+
+
+// draft-ietf-httpbis-rfc6265bis-22, section 5.7, step 16: an insecure
+// connection must not replace or shadow a Secure cookie.
+void
+CookieTest::SecureOverwriteTest()
+{
+	BNetworkCookieJar jar;
+	const BUrl secureUrl("https://www.example.com/login", true);
+	const BUrl url("http://www.example.com/login", true);
+
+	CPPUNIT_ASSERT(jar.AddCookie("s=1; Secure; Path=/login", secureUrl)
+		== B_OK);
+
+	CPPUNIT_ASSERT(jar.AddCookie("s=2; Path=/login", url) == B_NOT_ALLOWED);
+	CPPUNIT_ASSERT(jar.AddCookie("s=3; Path=/login/en", url)
+		== B_NOT_ALLOWED);
+	CPPUNIT_ASSERT(jar.AddCookie("s=4; Domain=example.com; Path=/login", url)
+		== B_NOT_ALLOWED);
+
+	// Paths the Secure cookie does not cover, and other names, are allowed.
+	CPPUNIT_ASSERT(jar.AddCookie("s=5; Path=/", url) == B_OK);
+	CPPUNIT_ASSERT(jar.AddCookie("t=1; Path=/login", url) == B_OK);
+
+	int count = 0;
+	const BNetworkCookie* cookie;
+	for (BNetworkCookieJar::Iterator it = jar.GetIterator();
+			(cookie = it.Next()) != NULL;) {
+		count++;
+		if (cookie->Name() == "s" && cookie->Path() == "/login") {
+			CPPUNIT_ASSERT(cookie->Secure());
+			CPPUNIT_ASSERT_EQUAL(BString("1"), cookie->Value());
+		}
+	}
+	CPPUNIT_ASSERT_EQUAL(3, count);
 }
 
 
@@ -817,6 +974,8 @@ CookieTest::AddTests(BTestSuite& parent)
 	suite.addTest(new CppUnit::TestCaller<CookieTest>("CookieTest::DomainTest",
 		&CookieTest::DomainTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::UrlIteratorMatchTest", &CookieTest::UrlIteratorMatchTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::PersistantTest", &CookieTest::PersistantTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::OverwriteTest", &CookieTest::OverwriteTest));
@@ -830,9 +989,15 @@ CookieTest::AddTests(BTestSuite& parent)
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::DomainMatchingTest", &CookieTest::DomainMatchingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::IpAddressDomainTest", &CookieTest::IpAddressDomainTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::MaxAgeParsingTest", &CookieTest::MaxAgeParsingTest));
 	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::ExpirationDateTest", &CookieTest::ExpirationDateTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
 		"CookieTest::ExplodeTest", &CookieTest::ExplodeTest));
+	suite.addTest(new CppUnit::TestCaller<CookieTest>(
+		"CookieTest::SecureOverwriteTest", &CookieTest::SecureOverwriteTest));
 
 	parent.addTest("CookieTest", &suite);
 }

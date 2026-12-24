@@ -233,7 +233,7 @@ virtual	status_t						InitCheck();
 
 virtual	Device *						AllocateDevice(Hub *parent,
 											int8 hubAddress, uint8 hubPort,
-											usb_speed speed);
+											uint8 parentPort, usb_speed speed);
 virtual void							FreeDevice(Device *device);
 
 virtual	status_t						Start();
@@ -352,8 +352,6 @@ virtual	const char *					TypeName() const { return "pipe"; }
 		size_t							MaxPacketSize() const
 											{ return fMaxPacketSize; }
 		uint8							Interval() const { return fInterval; }
-
-		// SuperSpeed-only parameters
 		uint8							MaxBurst() const
 											{ return fMaxBurst; }
 		uint16							BytesPerInterval() const
@@ -672,6 +670,9 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 		status_t						ResetPort(uint8 index);
 		status_t						DisablePort(uint8 index);
 		status_t						PowerCyclePort(uint8 index);
+		void							RequestReenumerate(uint8 index);
+		void							RequestHubReset(Hub* child);
+		void							HubAnswering(Hub* child);
 
 		void							Explore(change_item **changeList);
 static	void							InterruptCallback(void *cookie,
@@ -702,6 +703,13 @@ private:
 		uint8							fPowerCycleAttempts[USB_MAX_PORT_COUNT];
 		bigtime_t						fIgnoredUntil[USB_MAX_PORT_COUNT];
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
+		uint8							fOverCurrentRepowers[USB_MAX_PORT_COUNT];
+		bool							fReenumerate[USB_MAX_PORT_COUNT];
+		uint8							fHubResets[USB_MAX_PORT_COUNT];
+		uint8							fStatusFailures;
+		uint8							fAnswerPasses;
+
+		bool							_PortPowered(int32 index) const;
 };
 
 

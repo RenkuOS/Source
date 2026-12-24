@@ -10,10 +10,14 @@
 #include "MixerOutput.h"
 
 #include <MediaNode.h>
+#include <RealtimeAlloc.h>
 
+#include "Interpolate.h"
 #include "MixerCore.h"
 #include "MixerDebug.h"
+#include "MixerSettings.h"
 #include "MixerUtils.h"
+#include "Resampler.h"
 
 
 MixerOutput::MixerOutput(MixerCore *core, const media_output &output)
@@ -23,7 +27,13 @@ MixerOutput::MixerOutput(MixerCore *core, const media_output &output)
 	fOutputChannelCount(0),
 	fOutputChannelInfo(0),
 	fOutputByteSwap(0),
-	fMuted(false)
+	fMuted(false),
+	fMixBuffer(NULL),
+	fResampler(NULL),
+	fResamplerCount(0),
+	fBufferGroup(NULL),
+	fEnabled(false),
+	fSharesClock(true)
 {
 	fix_multiaudio_format(&fOutput.format.u.raw_audio);
 	PRINT_OUTPUT("MixerOutput::MixerOutput", fOutput);
@@ -38,6 +48,9 @@ MixerOutput::~MixerOutput()
 {
 	delete fOutputChannelInfo;
 	delete fOutputByteSwap;
+	DeleteResamplers();
+	if (fMixBuffer != NULL)
+		rtm_free(fMixBuffer);
 }
 
 
@@ -134,29 +147,10 @@ MixerOutput::AssignDefaultSources()
 
 	// assign default sources for a few known setups,
 	// everything else is left unchanged (it already is 1:1)
-	if (count == 1 && mask & (B_CHANNEL_LEFT | B_CHANNEL_RIGHT)) {
-		// we have only one phycial output channel, and use it as a mix of
-		// left, right, rear-left, rear-right, center and sub
+	if (IsMonoSetup()) {
+		// we have only one phycial output channel
 		TRACE("AssignDefaultSources: 1 channel setup\n");
-		fOutputChannelInfo[0].source_count = 9;
-		fOutputChannelInfo[0].source_gain[0] = 1.0;
-		fOutputChannelInfo[0].source_type[0] = ChannelMaskToChannelType(B_CHANNEL_LEFT);
-		fOutputChannelInfo[0].source_gain[1] = 1.0;
-		fOutputChannelInfo[0].source_type[1] = ChannelMaskToChannelType(B_CHANNEL_RIGHT);
-		fOutputChannelInfo[0].source_gain[2] = 0.8;
-		fOutputChannelInfo[0].source_type[2] = ChannelMaskToChannelType(B_CHANNEL_REARLEFT);
-		fOutputChannelInfo[0].source_gain[3] = 0.8;
-		fOutputChannelInfo[0].source_type[3] = ChannelMaskToChannelType(B_CHANNEL_REARRIGHT);
-		fOutputChannelInfo[0].source_gain[4] = 0.7;
-		fOutputChannelInfo[0].source_type[4] = ChannelMaskToChannelType(B_CHANNEL_CENTER);
-		fOutputChannelInfo[0].source_gain[5] = 0.6;
-		fOutputChannelInfo[0].source_type[5] = ChannelMaskToChannelType(B_CHANNEL_SUB);
-		fOutputChannelInfo[0].source_gain[6] = 1.0;
-		fOutputChannelInfo[0].source_type[6] = ChannelMaskToChannelType(B_CHANNEL_MONO);
-		fOutputChannelInfo[0].source_gain[7] = 0.7;
-		fOutputChannelInfo[0].source_type[7] = ChannelMaskToChannelType(B_CHANNEL_SIDE_LEFT);
-		fOutputChannelInfo[0].source_gain[8] = 0.7;
-		fOutputChannelInfo[0].source_type[8] = ChannelMaskToChannelType(B_CHANNEL_SIDE_RIGHT);
+		AssignMonoSources();
 	} else if (count == 2 && mask == (B_CHANNEL_LEFT | B_CHANNEL_RIGHT)) {
 		// we have have two phycial output channels
 		TRACE("AssignDefaultSources: 2 channel setup\n");
@@ -308,6 +302,69 @@ MixerOutput::AssignDefaultSources()
 }
 
 
+bool
+MixerOutput::IsMonoSetup()
+{
+	return fOutputChannelCount == 1
+		&& (fOutput.format.u.raw_audio.channel_mask
+			& (B_CHANNEL_LEFT | B_CHANNEL_RIGHT)) != 0;
+}
+
+
+// A one-channel output plays the left channel of the 2 channel setup
+// above, its right channel, or their average (the default), as the
+// mixer's "Single-channel output plays" setting says. Mixing left and
+// right in at full gain each put centred stereo 6 dB above either
+// channel, which clipped on a multi_audio per-channel jack. The average
+// is never louder than the louder of the two channels.
+void
+MixerOutput::AssignMonoSources()
+{
+	static const struct {
+		uint32	mask;
+		float	left;
+		float	right;
+	} kSources[] = {
+		{ B_CHANNEL_LEFT,		1.0, 0.0 },
+		{ B_CHANNEL_RIGHT,		0.0, 1.0 },
+		{ B_CHANNEL_REARLEFT,	0.8, 0.0 },
+		{ B_CHANNEL_REARRIGHT,	0.0, 0.8 },
+		{ B_CHANNEL_CENTER,		0.7, 0.7 },
+		{ B_CHANNEL_SUB,		0.6, 0.6 },
+		{ B_CHANNEL_MONO,		1.0, 1.0 },
+		{ B_CHANNEL_SIDE_LEFT,	0.7, 0.0 },
+		{ B_CHANNEL_SIDE_RIGHT,	0.0, 0.7 }
+	};
+
+	int mode = fCore->Settings()->MonoOutputSource();
+	output_chan_info &info = fOutputChannelInfo[0];
+	info.source_count = 0;
+	for (size_t i = 0; i < sizeof(kSources) / sizeof(kSources[0]); i++) {
+		float gain;
+		if (mode == MONO_OUTPUT_LEFT)
+			gain = kSources[i].left;
+		else if (mode == MONO_OUTPUT_RIGHT)
+			gain = kSources[i].right;
+		else
+			gain = (kSources[i].left + kSources[i].right) / 2;
+		if (gain == 0.0)
+			continue;
+		info.source_type[info.source_count]
+			= ChannelMaskToChannelType(kSources[i].mask);
+		info.source_gain[info.source_count] = gain;
+		info.source_count++;
+	}
+}
+
+
+void
+MixerOutput::UpdateMonoSources()
+{
+	if (IsMonoSetup())
+		AssignMonoSources();
+}
+
+
 int
 MixerOutput::GetOutputChannelType(int channel)
 {
@@ -422,4 +479,70 @@ void
 MixerOutput::SetMuted(bool yesno)
 {
 	fMuted = yesno;
+}
+
+
+void
+MixerOutput::SetMixBufferFrameCount(int32 frameCount)
+{
+	if (fMixBuffer != NULL)
+		rtm_free(fMixBuffer);
+
+	fMixBuffer = (float*)rtm_alloc(NULL,
+		sizeof(float) * frameCount * fOutputChannelCount);
+	ASSERT(fMixBuffer != NULL);
+}
+
+
+void
+MixerOutput::UpdateResamplers()
+{
+	DeleteResamplers();
+
+	uint32 format = fOutput.format.u.raw_audio.format;
+	fResampler = new Resampler*[fOutputChannelCount];
+	for (int i = 0; i < fOutputChannelCount; i++) {
+		switch (fCore->Settings()->ResamplingAlgorithm()) {
+			case 2:
+				fResampler[i] = new Interpolate(
+					media_raw_audio_format::B_AUDIO_FLOAT, format);
+				break;
+			default:
+				fResampler[i] = new Resampler(
+					media_raw_audio_format::B_AUDIO_FLOAT, format);
+		}
+	}
+	fResamplerCount = fOutputChannelCount;
+}
+
+
+void
+MixerOutput::DeleteResamplers()
+{
+	for (int i = 0; i < fResamplerCount; i++)
+		delete fResampler[i];
+	delete[] fResampler;
+	fResampler = NULL;
+	fResamplerCount = 0;
+}
+
+
+void
+MixerOutput::SetBufferGroup(BBufferGroup *group)
+{
+	fBufferGroup = group;
+}
+
+
+void
+MixerOutput::SetEnabled(bool enabled)
+{
+	fEnabled = enabled;
+}
+
+
+void
+MixerOutput::SetSharesClock(bool shares)
+{
+	fSharesClock = shares;
 }

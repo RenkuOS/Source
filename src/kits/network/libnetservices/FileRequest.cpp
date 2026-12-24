@@ -7,8 +7,8 @@
  */
 
 
-#include <assert.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <Directory.h>
 #include <File.h>
@@ -46,17 +46,24 @@ BFileRequest::Result() const
 status_t
 BFileRequest::_ProtocolLoop()
 {
-	BNode node(fUrl.Path().String());
+	// The path of a file: URL is percent-encoded (RFC 8089, RFC 3986 section
+	// 2.1). Decode it, but leave "+" alone: it is not a space in a path.
+	BString path = BUrl::UrlDecode(fUrl.Path(), true);
+	if ((size_t)path.Length() != strlen(path.String()))
+		return B_BAD_VALUE;
+			// %00 would cut the path short
+
+	BNode node(path.String());
 
 	if (node.IsSymLink()) {
 		// Traverse the symlink and start over
-		BEntry entry(fUrl.Path().String(), true);
+		BEntry entry(path.String(), true);
 		node = BNode(&entry);
 	}
 
 	ssize_t transferredSize = 0;
 	if (node.IsFile()) {
-		BFile file(fUrl.Path().String(), B_READ_ONLY);
+		BFile file(path.String(), B_READ_ONLY);
 		status_t error = file.InitCheck();
 		if (error != B_OK)
 			return error;
@@ -64,7 +71,7 @@ BFileRequest::_ProtocolLoop()
 		BNodeInfo info(&file);
 		char mimeType[B_MIME_TYPE_LENGTH + 1];
 		if (info.GetType(mimeType) != B_OK)
-			update_mime_info(fUrl.Path().String(), false, true, false);
+			update_mime_info(path.String(), false, true, false);
 		if (info.GetType(mimeType) == B_OK)
 			fResult.SetContentType(mimeType);
 
@@ -117,12 +124,19 @@ BFileRequest::_ProtocolLoop()
 	node_ref ref;
 	status_t error = node.GetNodeRef(&ref);
 
-	// Stop here, and don't hit the assert below, if the file doesn't exist.
+	// Stop here if the file doesn't exist.
 	if (error != B_OK)
 		return error;
 
-	assert(node.IsDirectory());
+	// Only files and directories are served: reading a device or FIFO
+	// may never end (file:///dev/zero), and it has nothing to list.
+	if (!node.IsDirectory())
+		return B_NOT_SUPPORTED;
+
 	BDirectory directory(&ref);
+	error = directory.InitCheck();
+	if (error != B_OK)
+		return error;
 
 	fResult.SetContentType("application/x-ftp-directory; charset=utf-8");
 		// This tells WebKit to use its FTP directory rendering code.
@@ -146,7 +160,15 @@ BFileRequest::_ProtocolLoop()
 
 		char name[B_FILE_NAME_LENGTH];
 		BEntry entry;
-		while (!fQuit && directory.GetNextEntry(&entry) != B_ENTRY_NOT_FOUND) {
+		while (!fQuit) {
+			// Stop at the end of the directory; report a read error rather
+			// than pass a shortened listing off as complete.
+			error = directory.GetNextEntry(&entry);
+			if (error == B_ENTRY_NOT_FOUND)
+				break;
+			if (error != B_OK)
+				return error;
+
 			// We read directories using the EPLF (Easily Parsed List Format)
 			// This happens to be one of the formats that WebKit can understand,
 			// and it is not too hard to parse or generate.

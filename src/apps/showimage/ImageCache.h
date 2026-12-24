@@ -10,6 +10,8 @@
 #include <map>
 #include <set>
 
+#include <sys/stat.h>
+
 #include <Entry.h>
 #include <Locker.h>
 #include <String.h>
@@ -48,6 +50,14 @@ struct CacheEntry : DoublyLinkedListLinkImpl<CacheEntry> {
 	BitmapOwner*			bitmapOwner;
 	BString					type;
 	BString					mimeType;
+	int32					fullWidth;
+	int32					fullHeight;
+		// size of the picture if bitmap is a reduced image of it, else 0
+	ino_t					node;
+	off_t					size;
+	struct timespec			modified;
+		// the file the bitmap was read from, to notice a replaced or
+		// changed file
 };
 
 
@@ -66,6 +76,9 @@ private:
 
 			status_t			_RetrieveImage(QueueEntry* entry,
 									CacheEntry** _entry);
+			void				_AddToCache(CacheEntry* entry);
+			bool				_IsUpToDate(const CacheEntry* entry) const;
+			void				_RemoveFromCache(CacheEntry* entry);
 			void				_NotifyListeners(CacheEntry* entry,
 									QueueEntry* queueEntry);
 			void				_NotifyTarget(CacheEntry* entry,

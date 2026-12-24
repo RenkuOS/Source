@@ -17,6 +17,7 @@ class ExtendedLocalDeviceView;
 
 class BBox;
 class BMenuField;
+class BMenuItem;
 class BPopUpMenu;
 class BSlider;
 class BOptionPopUp;
@@ -35,6 +36,7 @@ private:
 			void				_BuildLocalDevicesMenu();
 			bool				_SetDeviceClass(uint8 major, uint8 minor,
 									uint16 service);
+			BMenuItem*			_LocalDeviceItem(LocalDevice* lDevice);
 			void				_MarkLocalDevice(LocalDevice* lDevice);
 			int					_GetClassForMenu();
 

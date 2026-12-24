@@ -341,9 +341,18 @@ struct usb_xfer {
 	int transferred_length;
 
 	struct task invoker;
+	struct timeout_task idle;
+	struct timeout_task unstall;
 	struct cv condition;
+	bool idling;
+	bool stalled;		// the driver asked to clear a stall
+	bool unstalling;	// submitted, waiting for the stall to be cleared
 };
 
+
+static void usbd_invoker(void* arg, int pending);
+static void usbd_unstall(void* arg, int pending);
+static void usbd_queue(struct usb_xfer* xfer);
 
 extern "C" usb_error_t
 usbd_transfer_setup(struct freebsd_usb_device* udev,
@@ -428,6 +437,11 @@ usbd_transfer_setup(struct freebsd_usb_device* udev,
 		xfer->in_progress = false;
 		xfer->transferred_length = 0;
 		cv_init(&xfer->condition, "FreeBSD USB transfer");
+		TIMEOUT_TASK_INIT(sUSBTaskqueue, &xfer->idle, 0, usbd_invoker, xfer);
+		xfer->idling = false;
+		TIMEOUT_TASK_INIT(sUSBTaskqueue, &xfer->unstall, 0, usbd_unstall, xfer);
+		xfer->stalled = false;
+		xfer->unstalling = false;
 
 		if (xfer->flags.proxy_buffer)
 			panic("not yet supported");
@@ -505,7 +519,11 @@ extern "C" void
 usbd_xfer_set_frame_data(struct usb_xfer* xfer,
 	usb_frcount_t frindex, void* ptr, usb_frlength_t len)
 {
-	KASSERT(frindex < uint32_t(xfer->nframes), ("frame index overflow"));
+	// against the frames there are, as FreeBSD does: a driver may set the
+	// data of a frame before the count, as run(4) does when it comes back
+	// from idling with no frames
+	KASSERT(frindex < uint32_t(xfer->max_frame_count),
+		("frame index overflow"));
 
 	xfer->frames[frindex].iov_base = ptr;
 	xfer->frames[frindex].iov_len = len;
@@ -590,7 +608,8 @@ usbd_m_copy_in(struct usb_page_cache* cache, usb_frlength_t dst_offset,
 extern "C" void
 usbd_xfer_set_stall(struct usb_xfer *xfer)
 {
-	// Not needed?
+	// as FreeBSD: the next submission clears the stall first
+	xfer->stalled = true;
 }
 
 
@@ -600,6 +619,7 @@ usbd_invoker(void* arg, int pending)
 	struct usb_xfer* xfer = (struct usb_xfer*)arg;
 	mtx_lock(xfer->mutex);
 	xfer->in_progress = false;
+	xfer->idling = false;
 	xfer->usb_state = (xfer->result == B_OK) ? USB_ST_TRANSFERRED : USB_ST_ERROR;
 	xfer->callback(xfer, map_usb_error(xfer->result));
 	mtx_unlock(xfer->mutex);
@@ -637,6 +657,41 @@ usbd_transfer_submit(struct usb_xfer* xfer)
 
 	xfer->transferred_length = 0;
 	xfer->in_progress = true;
+
+	size_t length = 0;
+	for (int i = 0; i < xfer->nframes; i++)
+		length += xfer->frames[i].iov_len;
+	if (xfer->type == UE_BULK && length == 0) {
+		// A driver submits no data to let the pipe idle for a while, as
+		// run(4) does when it is out of mbufs; FreeBSD only clears a stall
+		// then. There is nothing for the controller to do (EHCI cannot
+		// queue an empty transfer): complete it a little later, when the
+		// driver can try again.
+		xfer->result = B_OK;
+		xfer->idling = true;
+		taskqueue_enqueue_timeout(sUSBTaskqueue, &xfer->idle, hz / 10);
+		return;
+	}
+
+	if (xfer->stalled) {
+		// A driver asks for the stall of an endpoint to be cleared and
+		// submits again right away, as run(4) does after any error. Clearing
+		// it, as FreeBSD does, takes a request and a pause: without it the
+		// halted endpoint failed again at once, thousands of times a minute,
+		// and the Wi-Fi of a Toshiba AC100 stayed dead until a restart.
+		xfer->stalled = false;
+		xfer->unstalling = true;
+		taskqueue_enqueue_timeout(sUSBTaskqueue, &xfer->unstall, hz / 20);
+		return;
+	}
+
+	usbd_queue(xfer);
+}
+
+
+static void
+usbd_queue(struct usb_xfer* xfer)
+{
 	status_t status = B_NOT_SUPPORTED;
 	switch (xfer->type) {
 	case UE_BULK:
@@ -659,6 +714,23 @@ usbd_transfer_submit(struct usb_xfer* xfer)
 }
 
 
+/*!	The pause after a stall is over: clears it and queues the transfer, unless
+	it was stopped meanwhile (usbd_transfer_stop() completed it then).
+*/
+static void
+usbd_unstall(void* arg, int pending)
+{
+	struct usb_xfer* xfer = (struct usb_xfer*)arg;
+	mtx_lock(xfer->mutex);
+	if (xfer->unstalling) {
+		xfer->unstalling = false;
+		sUSB->clear_feature(xfer->pipe, USB_FEATURE_ENDPOINT_HALT);
+		usbd_queue(xfer);
+	}
+	mtx_unlock(xfer->mutex);
+}
+
+
 extern "C" void
 usbd_transfer_stop(struct usb_xfer* xfer)
 {
@@ -668,6 +740,30 @@ usbd_transfer_stop(struct usb_xfer* xfer)
 
 	if (!xfer->in_progress)
 		return;
+
+	if (xfer->idling) {
+		// nothing is queued: complete it as cancelled now, unless it is
+		// being completed already
+		u_int pending = 0;
+		if (taskqueue_cancel_timeout(sUSBTaskqueue, &xfer->idle, &pending) == 0
+			&& pending != 0) {
+			xfer->result = B_CANCELED;
+			TASK_INIT(&xfer->invoker, 0, usbd_invoker, xfer);
+			taskqueue_enqueue(sUSBTaskqueue, &xfer->invoker);
+		}
+		return;
+	}
+
+	if (xfer->unstalling) {
+		// waiting for its stall to be cleared, nothing queued yet; if
+		// usbd_unstall() runs anyway, it finds this and does nothing
+		xfer->unstalling = false;
+		taskqueue_cancel_timeout(sUSBTaskqueue, &xfer->unstall, NULL);
+		xfer->result = B_CANCELED;
+		TASK_INIT(&xfer->invoker, 0, usbd_invoker, xfer);
+		taskqueue_enqueue(sUSBTaskqueue, &xfer->invoker);
+		return;
+	}
 
 	// Unfortunately we have no way of cancelling just one transfer.
 	sUSB->cancel_queued_transfers(xfer->pipe);

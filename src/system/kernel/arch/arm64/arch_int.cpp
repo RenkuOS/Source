@@ -136,7 +136,7 @@ TableFromPa(phys_addr_t pa)
 
 
 static bool
-fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr)
+fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr, bool user)
 {
 	int tableBits = page_bits - 3;
 	uint64_t tableMask = (1UL << tableBits) - 1;
@@ -162,6 +162,14 @@ fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr)
 			asm("isb");
 			return true;
 		}
+		// An EL0 write to a page without EL0 access is a real fault
+		if (wr && user && (oldPte & kAttrAPUserAccess) == 0)
+			return false;
+		// Another CPU fixed the entry after our fault (set the access flag, or
+		// made a dirty-tracked page writable): retry the access
+		if (!wr || ((oldPte & kAttrAF) != 0 && (oldPte & kAttrSWDBM) != 0
+				&& (oldPte & kAttrAPReadOnly) == 0))
+			return true;
 		if (wr && (oldPte & kAttrSWDBM) != 0 && (oldPte & kAttrAPReadOnly) != 0) {
 			uint64_t newPte = oldPte & ~kAttrAPReadOnly;
             if ((uint64_t)atomic_test_and_set64((int64*)pte, newPte, oldPte) != oldPte)
@@ -173,7 +181,7 @@ fixup_entry(phys_addr_t ptPa, int level, addr_t va, bool wr)
 			return true;
 		}
 	} else if (level < 3 && type == kPteTypeL012Table) {
-		return fixup_entry(addr, level + 1, va, wr);
+		return fixup_entry(addr, level + 1, va, wr, user);
 	}
 
 	return false;
@@ -243,6 +251,9 @@ public:
 				frame->x[0] = thread_get_current_thread()->arch_info.old_x0;
 				frame->elr -= 4;
 			}
+
+			// interrupts stay disabled until the eret
+			arm64_sync_user_single_step(fThread);
 		}
 		arm64_pop_iframe(&fThread->arch_info.iframes);
 	}
@@ -259,9 +270,9 @@ do_sync_handler(iframe * frame)
 #endif
 
 	InterruptScope scope(frame);
-	debug_exception_type exceptionType;
-	uint32 signalNumber;
-	int32 signalCode;
+	debug_exception_type exceptionType = B_GENERAL_PROTECTION_FAULT;
+	uint32 signalNumber = SIGILL;
+	int32 signalCode = ILL_ILLOPC;
 	uint64 signalAddress = 0;
 
 	bool isUser = (frame->spsr & PSR_M_MASK) == PSR_M_EL0t;
@@ -303,7 +314,7 @@ do_sync_handler(iframe * frame)
 				case ISS_DATA_DFSC_AFF_L2:
 				case ISS_DATA_DFSC_AFF_L3:
 					known = true;
-					if (fixup_entry(ptPa, initialLevel, frame->far, false))
+					if (fixup_entry(ptPa, initialLevel, frame->far, false, isUser))
 						return;
 				break;
 
@@ -311,7 +322,7 @@ do_sync_handler(iframe * frame)
 				case ISS_DATA_DFSC_PF_L2:
 				case ISS_DATA_DFSC_PF_L3:
 					known = true;
-					if (write && fixup_entry(ptPa, initialLevel, frame->far, true))
+					if (write && fixup_entry(ptPa, initialLevel, frame->far, true, isUser))
 						return;
 				break;
 			}
@@ -357,6 +368,55 @@ do_sync_handler(iframe * frame)
 			break;
 		}
 
+		case EXCP_UNKNOWN:
+		case EXCP_ILL_STATE:
+		case EXCP_MSR:
+			// Undefined/unallocated instruction (e.g. a CPU feature probe
+			// like OpenSSL's, which relies on SIGILL), or a trapped system
+			// register access.
+			exceptionType = B_INVALID_OPCODE_EXCEPTION;
+			signalNumber = SIGILL;
+			signalCode = ILL_ILLOPC;
+			signalAddress = frame->elr;
+			break;
+		case EXCP_SP_ALIGN:
+			exceptionType = B_ALIGNMENT_EXCEPTION;
+			signalNumber = SIGBUS;
+			signalCode = BUS_ADRALN;
+			signalAddress = frame->sp;
+			break;
+		case EXCP_TRAP_FP:
+			exceptionType = B_FLOATING_POINT_EXCEPTION;
+			signalNumber = SIGFPE;
+			signalCode = FPE_FLTINV;
+			signalAddress = frame->elr;
+			break;
+
+		case EXCP_BRK:
+			if (isUser && (atomic_get(&thread_get_current_thread()->team
+					->debug_info.flags) & B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
+				// ELR still points at the BRK, as debuggers expect
+				enable_interrupts();
+				user_debug_breakpoint_hit(true);
+				return;
+			}
+			exceptionType = B_GENERAL_PROTECTION_FAULT;
+			signalNumber = SIGTRAP;
+			signalCode = TRAP_BRKPT;
+			signalAddress = frame->elr;
+			break;
+
+		case EXCP_SOFTSTP_EL0:
+			// Every return to EL0 syncs MDSCR_EL1.SS with the thread's flag,
+			// so this should not happen without the flag. If it does, it is
+			// a stale step: ignore it; MDSCR_EL1 is reset on the way out.
+			if ((atomic_get(&thread_get_current_thread()->debug_info.flags)
+					& B_THREAD_DEBUG_SINGLE_STEP) != 0) {
+				enable_interrupts();
+				user_debug_single_stepped();
+			}
+			return;
+
 		case EXCP_SVC64:
 		{
 			uint32 syscall = (frame->esr & 0xffff);
@@ -386,6 +446,14 @@ do_sync_handler(iframe * frame)
 			syscall_dispatcher(syscall, (void*)args, &frame->x[0]);
 			return;
 		}
+
+		default:
+			// Previously these fell through with signalNumber uninitialized.
+			exceptionType = B_GENERAL_PROTECTION_FAULT;
+			signalNumber = SIGILL;
+			signalCode = ILL_ILLOPC;
+			signalAddress = frame->elr;
+			break;
 	}
 
 	if (isUser) {

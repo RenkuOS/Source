@@ -16,16 +16,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <kernel.h>
 
 #include "device/power_managment.h"
+#include "thinkpad_charge.h"
 
 
 struct battery_driver_cookie {
 	device_node*				node;
 	acpi_device_module_info*	acpi;
 	acpi_device					acpi_cookie;
+	bool						absent;
 };
 
 
@@ -54,6 +57,8 @@ struct battery_device_cookie {
 #endif
 #define ERROR(x...) dprintf("acpi_battery: " x)
 
+#define ACPI_STA_DEVICE_PRESENT		0x01
+
 
 static device_manager_info *sDeviceManager;
 static ConditionVariable sBatteryCondition;
@@ -75,12 +80,54 @@ GetString(char* buffer, size_t length, acpi_object_type* pointer)
 }
 
 
+/*!	Returns whether the battery device is present, from its _STA method.
+	Firmware often declares battery devices for several board variants and
+	reports through _STA which one is fitted; the _BIX and _BST methods of the
+	others fail or read a fuel gauge that is not there, which can take long
+	(an I2C transfer that times out, for example). A device that is not
+	present, or whose _STA fails, is not asked again. An empty battery slot
+	(device present, battery not) is handled as before.
+*/
+static bool
+battery_present(battery_driver_cookie* cookie)
+{
+	if (cookie->absent)
+		return false;
+
+	acpi_object_type* object = NULL;
+	status_t status = cookie->acpi->get_object(cookie->acpi_cookie, "_STA",
+		&object);
+	if (status == B_ENTRY_NOT_FOUND) {
+		// no _STA: the battery is always present
+		return true;
+	}
+
+	uint64 sta = 0;
+	if (status == B_OK && object != NULL
+		&& object->object_type == ACPI_TYPE_INTEGER) {
+		sta = object->integer.integer;
+	}
+	free(object);
+
+	if ((sta & ACPI_STA_DEVICE_PRESENT) == 0) {
+		TRACE("battery device is not present\n");
+		cookie->absent = true;
+		return false;
+	}
+	return true;
+}
+
+
 status_t
 ReadBatteryStatus(battery_driver_cookie* cookie,
 	acpi_battery_info* batteryStatus)
 {
 	TRACE("ReadBatteryStatus\n");
+	memset(batteryStatus, 0, sizeof(acpi_battery_info));
+
 	status_t status = B_ERROR;
+	if (!battery_present(cookie))
+		return B_DEV_NOT_READY;
 
 	acpi_data buffer;
 	buffer.pointer = NULL;
@@ -132,6 +179,11 @@ ReadBatteryInfo(battery_driver_cookie* cookie,
 	acpi_extended_battery_info* batteryInfo)
 {
 	TRACE("ReadBatteryInfo\n");
+	memset(batteryInfo, 0, sizeof(acpi_extended_battery_info));
+
+	if (!battery_present(cookie))
+		return B_DEV_NOT_READY;
+
 	acpi_data buffer;
 	buffer.pointer = NULL;
 	buffer.length = ACPI_ALLOCATE_BUFFER;
@@ -416,6 +468,20 @@ acpi_battery_write(void* cookie, off_t position, const void* buffer,
 
 
 static status_t
+battery_acpi_path(battery_driver_cookie* cookie, char* path, size_t size)
+{
+	device_node* parent = sDeviceManager->get_parent_node(cookie->node);
+	const char* acpiPath;
+	status_t status = sDeviceManager->get_attr_string(parent,
+		ACPI_DEVICE_PATH_ITEM, &acpiPath, false);
+	if (status == B_OK)
+		strlcpy(path, acpiPath, size);
+	sDeviceManager->put_node(parent);
+	return status;
+}
+
+
+static status_t
 acpi_battery_control(void* _cookie, uint32 op, void* arg, size_t len)
 {
 	battery_device_cookie* device = (battery_device_cookie*)_cookie;
@@ -478,6 +544,45 @@ acpi_battery_control(void* _cookie, uint32 op, void* arg, size_t len)
 			atomic_set(&(device->stop_watching), 1);
 			sBatteryCondition.NotifyAll();
 			return B_OK;
+
+		case GET_BATTERY_CHARGE_THRESHOLDS: {
+			if (len < sizeof(acpi_battery_charge_thresholds))
+				return B_BAD_VALUE;
+
+			char path[255];
+			err = battery_acpi_path(device->driver_cookie, path, sizeof(path));
+			if (err != B_OK)
+				return B_NOT_SUPPORTED;
+
+			acpi_battery_charge_thresholds thresholds;
+			err = thinkpad_get_charge_thresholds(path, &thresholds);
+			if (err != B_OK)
+				return err;
+			if (!IS_USER_ADDRESS(arg)
+				|| user_memcpy(arg, &thresholds, sizeof(thresholds)) < B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			return B_OK;
+		}
+
+		case SET_BATTERY_CHARGE_THRESHOLDS: {
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			if (len < sizeof(acpi_battery_charge_thresholds))
+				return B_BAD_VALUE;
+
+			acpi_battery_charge_thresholds thresholds;
+			if (!IS_USER_ADDRESS(arg)
+				|| user_memcpy(&thresholds, arg, sizeof(thresholds)) < B_OK) {
+				return B_BAD_ADDRESS;
+			}
+
+			char path[255];
+			err = battery_acpi_path(device->driver_cookie, path, sizeof(path));
+			if (err != B_OK)
+				return B_NOT_SUPPORTED;
+			return thinkpad_set_charge_thresholds(path, &thresholds);
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -494,6 +599,28 @@ acpi_battery_free(void* cookie)
 
 
 //	#pragma mark - driver module API
+
+
+/*!	Returns whether the system has a PMIC whose own driver reports the
+	battery. On Bay Trail and Cherry Trail boards with an X-Powers AXP288
+	PMIC (INT33F4), the ACPI battery devices of the firmware read hardware
+	that is not fitted or not set up; the axp288 driver reads the fuel gauge
+	of the PMIC itself. Linux skips the ACPI battery devices on these boards
+	as well (acpi_quirk_skip_acpi_ac_and_battery()).
+*/
+static bool
+has_native_battery_pmic()
+{
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
+		return false;
+
+	char path[255];
+	bool found = acpi->get_device("INT33F4", 0, path, sizeof(path)) == B_OK;
+
+	put_module(B_ACPI_MODULE_NAME);
+	return found;
+}
 
 
 static float
@@ -521,6 +648,9 @@ acpi_battery_support(device_node *parent)
 	    || (strcmp(name, ACPI_NAME_BATTERY) && strcmp(name, "MSHW0146"))) {
 		return 0.0;
 	}
+
+	if (has_native_battery_pmic())
+		return 0.0;
 
 	return 0.6;
 }

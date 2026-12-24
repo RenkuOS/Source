@@ -704,7 +704,7 @@ ActivityView::SaveState(BMessage& state) const
 	for (int32 i = 0; i < fSources.CountItems(); i++) {
 		DataSource* source = fSources.ItemAt(i);
 
-		if (!source->PerCPU() || source->CPU() == 0)
+		if (source->Instance() == 0)
 			status = state.AddString("source", source->InternalName());
 		if (status != B_OK)
 			return status;
@@ -795,13 +795,9 @@ ActivityView::AddDataSource(const DataSource* source, const BMessage* state)
 		insert = fSources.CountItems();
 
 	// Generate DataHistory and ViewHistory objects for the source
-	// (one might need one history per CPU)
+	// (one might need one history per CPU or per sensor)
 
-	uint32 count = 1;
-	if (source->PerCPU()) {
-		SystemInfo info;
-		count = info.CPUCount();
-	}
+	uint32 count = source->CountInstances();
 
 	for (uint32 i = 0; i < count; i++) {
 		DataHistory* values = new(std::nothrow) DataHistory(10 * 60000000LL,
@@ -817,11 +813,7 @@ ActivityView::AddDataSource(const DataSource* source, const BMessage* state)
 
 		values->SetScale(_ScaleFor(source->ScaleType()));
 
-		DataSource* copy;
-		if (source->PerCPU())
-			copy = source->CopyForCPU(i);
-		else
-			copy = source->Copy();
+		DataSource* copy = source->CopyForInstance(i);
 
 		ListAddDeleter<DataSource> sourceDeleter(fSources, copy, insert);
 		if (sourceDeleter.Failed())

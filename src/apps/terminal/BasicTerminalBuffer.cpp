@@ -71,8 +71,13 @@ BasicTerminalBuffer::_HistoryLineAt(int32 index, TerminalLine* lineBuffer) const
 	if (index >= fHeight)
 		return NULL;
 
-	if (index < 0 && fHistory != NULL)
+	// A line above the screen is a history line. The alternate screen has
+	// no history, but the view can still be scrolled up from before it came.
+	if (index < 0) {
+		if (fHistory == NULL)
+			return NULL;
 		return fHistory->GetTerminalLineAt(-index - 1, lineBuffer);
+	}
 
 	return _LineAt(index + fHeight);
 }
@@ -173,7 +178,7 @@ BasicTerminalBuffer::Init(int32 width, int32 height, int32 historySize)
 			return error;
 	}
 
-	error = _ResetTabStops(fWidth);
+	error = SetDefaultTabStops(fWidth);
 	if (error != B_OK)
 		return error;
 
@@ -974,6 +979,20 @@ BasicTerminalBuffer::DeleteLines(int32 numLines)
 
 
 void
+BasicTerminalBuffer::SaveAttributes()
+{
+	fSavedAttributes = fAttributes;
+}
+
+
+void
+BasicTerminalBuffer::RestoreAttributes()
+{
+	fAttributes = fSavedAttributes;
+}
+
+
+void
 BasicTerminalBuffer::SaveCursor()
 {
 	fSavedCursors.push(fCursor);
@@ -1002,11 +1021,32 @@ BasicTerminalBuffer::SetScrollRegion(int32 top, int32 bottom)
 }
 
 
+int32
+BasicTerminalBuffer::GetScrollRegionTop()
+{
+	return fScrollTop;
+}
+
+
+int32
+BasicTerminalBuffer::GetScrollRegionBottom()
+{
+	return fScrollBottom;
+}
+
+
 void
 BasicTerminalBuffer::SetOriginMode(bool enabled)
 {
 	fOriginMode = enabled;
 	_SetCursor(0, 0, false);
+}
+
+
+bool
+BasicTerminalBuffer::IsOriginMode()
+{
+	return fOriginMode;
 }
 
 
@@ -1250,7 +1290,7 @@ BasicTerminalBuffer::_ResizeSimple(int32 width, int32 height,
 	fScreen = lines;
 
 	if (fWidth != width) {
-		status_t error = _ResetTabStops(width);
+		status_t error = SetDefaultTabStops(width);
 		if (error != B_OK)
 			return error;
 	}
@@ -1442,7 +1482,7 @@ BasicTerminalBuffer::_ResizeRewrap(int32 width, int32 height,
 	fHistory = history;
 
 	if (fWidth != width) {
-		status_t error = _ResetTabStops(width);
+		status_t error = SetDefaultTabStops(width);
 		if (error != B_OK)
 			return error;
 	}
@@ -1468,7 +1508,7 @@ BasicTerminalBuffer::_ResizeRewrap(int32 width, int32 height,
 
 
 status_t
-BasicTerminalBuffer::_ResetTabStops(int32 width)
+BasicTerminalBuffer::SetDefaultTabStops(int32 width)
 {
 	if (fTabStops != NULL)
 		delete[] fTabStops;
@@ -1694,6 +1734,8 @@ BasicTerminalBuffer::_PreviousChar(TermPos& pos, UTF8Char& c) const
 
 	TerminalLine* lineBuffer = ALLOC_LINE_ON_STACK(fWidth);
 	TerminalLine* line = _HistoryLineAt(pos.y, lineBuffer);
+	if (line == NULL && pos.x >= 0)
+		return false;
 
 	while (true) {
 		if (pos.x < 0) {

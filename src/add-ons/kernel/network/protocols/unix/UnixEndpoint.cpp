@@ -88,6 +88,10 @@ UnixEndpoint::_Bind(const struct sockaddr_un* address)
 		if (internalID < 0)
 			RETURN_ERROR(internalID);
 
+		// an explicitly chosen address may already be in use
+		if (gAddressManager.Lookup(UnixAddress(internalID)) != NULL)
+			RETURN_ERROR(EADDRINUSE);
+
 		status_t error = _Bind(internalID);
 		if (error != B_OK)
 			RETURN_ERROR(error);

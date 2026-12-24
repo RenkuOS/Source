@@ -204,6 +204,8 @@ private:
 			bool				fSelectionMode;
 			bool				fAnimateSelection;
 			bool				fHasSelection;
+			bool				fReducedImage;
+				// the bitmap is a reduced image of the picture
 			SelectionBox		fSelectionBox;
 			BRect				fCopyFromRect;
 				// the portion of the background bitmap the selection is made

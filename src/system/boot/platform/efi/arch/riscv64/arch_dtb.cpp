@@ -17,6 +17,7 @@ extern "C" {
 }
 
 #include "dtb.h"
+#include "efi_platform.h"
 
 
 uint32 gBootHart = 0;
@@ -33,7 +34,21 @@ arch_handle_fdt(const void* fdt, int node)
 		"device_type", NULL);
 
 	const char* name = fdt_get_name(fdt, node, NULL);
-	if (strcmp(name, "chosen") == 0) {
+	if (node == 0) {
+		// root node
+		int compatibleLen;
+		const char* compatible = (const char*)fdt_getprop(fdt, node,
+			"compatible", &compatibleLen);
+		if (compatible != NULL
+			&& dtb_has_fdt_string(compatible, compatibleLen, "starfive,jh7110")) {
+			// The JH7110 display controller reads memory behind the L2
+			// cache: draw through the uncached "system port" view of the DDR
+			// (0x4_4000_0000, the memory port at 0x4000_0000 plus this
+			// offset, JH7110 TRM table 2-4).
+			gFrameBufferAliasOffset = 0x400000000ULL;
+			dprintf("JH7110: frame buffer through the uncached DDR port\n");
+		}
+	} else if (strcmp(name, "chosen") == 0) {
 		if (uint32* prop = (uint32*)fdt_getprop(fdt, node, "boot-hartid", NULL))
 			gBootHart = fdt32_to_cpu(*prop);
 	} else if (strcmp(name, "cpus") == 0) {
@@ -46,6 +61,31 @@ arch_handle_fdt(const void* fdt, int node)
 			// TODO: improve incompatible CPU detection
 			if (!(fdt_getprop(fdt, node, "mmu-type", NULL) != NULL))
 				return;
+
+			// Skip harts whose base ISA has no F or D extension. The kernel
+			// needs both. Older JH7110 device trees, such as the one in the
+			// 2023 Milk-V Mars firmware, list the S7 monitor core (hart 0,
+			// rv64imac) as an "okay" cpu with an mmu-type. Starting it traps
+			// in OpenSBI right after ExitBootServices().
+			int isaLength;
+			const char* isa = (const char*)fdt_getprop(fdt, node, "riscv,isa",
+				&isaLength);
+			if (isa != NULL && isaLength > 4 && strncmp(isa, "rv64", 4) == 0) {
+				bool hasF = false;
+				bool hasD = false;
+				for (const char* c = isa + 4; c < isa + isaLength && *c != '\0'
+						&& *c != '_'; c++) {
+					if (*c == 'f' || *c == 'g')
+						hasF = true;
+					if (*c == 'd' || *c == 'g')
+						hasD = true;
+				}
+				if (!hasF || !hasD) {
+					dprintf("cpu %s: ISA \"%s\" has no F/D, skipped\n", name,
+						isa);
+					return;
+				}
+			}
 
 			platform_cpu_info* info;
 			arch_smp_register_cpu(&info);

@@ -86,6 +86,7 @@ private:
 	void _PutTargetPort(TargetPort *port);
 
 	status_t _SendMessage(Message *message, port_id portID, int32 token);
+	status_t _SendQueuedMessages(TargetPort *port);
 
 	static int32 _DelivererThreadEntry(void *data);
 	int32 _DelivererThread();

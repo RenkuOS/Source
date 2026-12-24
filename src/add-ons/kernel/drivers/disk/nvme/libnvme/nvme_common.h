@@ -166,7 +166,8 @@ extern ssize_t nvme_dev_get_blocklen(int fd);
 static inline unsigned long long nvme_time_nsec(void)
 {
 #ifdef __HAIKU__
-	return (unsigned long long)system_time();
+	// system_time() is in microseconds
+	return (unsigned long long)system_time() * 1000;
 #else
 	struct timespec ts;
 

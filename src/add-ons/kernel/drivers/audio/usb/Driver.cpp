@@ -38,8 +38,24 @@ usb_audio_device_added(usb_device device, void** cookie)
 		if (gDevices[i] == NULL)
 			continue;
 
-		if (gDevices[i]->CompareAndReattach(device) != B_OK)
+		status_t status = gDevices[i]->CompareAndReattach(device);
+		if (status == B_BAD_VALUE || status == B_BUSY) {
+			// another model, or a live unit of the same model
 			continue;
+		}
+
+		if (status != B_OK) {
+			// This is the device that was unplugged, but it did not answer
+			// the reattach (after quick replugs it may fail requests with
+			// CRC errors). Do not set it up a second time as a new device:
+			// the media node still holds the removed entry open and waits
+			// for it, so a new one would only show up as a duplicate next
+			// to it, with the old one never leaving. The entry stays removed
+			// and the next replug retries the reattach.
+			TRACE(ERR, "The device is plugged back, but reattaching entry %ld"
+				" failed: %#010" B_PRIx32 ".\n", i, status);
+			return status;
+		}
 
 		TRACE(INF, "The device is plugged back. Use entry at %ld.\n", i);
 		*cookie = gDevices[i];

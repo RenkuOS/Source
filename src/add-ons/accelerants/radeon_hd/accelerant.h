@@ -36,6 +36,13 @@ struct gpu_state {
 	uint32 d2crtcControl;
 };
 
+// Evergreen+ supports up to 6 CRTCs and uses different register addresses
+struct evergreen_gpu_state {
+	uint32 vgaRenderControl;
+	uint32 vgaHdpControl;
+	bool crtcEnabled[6];
+};
+
 
 struct fb_info {
 	bool		valid;
@@ -80,6 +87,14 @@ struct accelerant_info {
 	uint32			lvdsSpreadSpectrumID;
 
 	RingQueue*		ringQueue[RADEON_QUEUE_MAX]; // Ring buffer command processor
+
+	sem_id			retraceSemaphore;
+	thread_id		retraceThread;
+	volatile bool	retraceQuit;
+
+	bool			swapDisplays;
+		// Screen preferences "swap displays": with combined displays,
+		// display 0 shows the right half of the frame buffer
 };
 
 
@@ -181,6 +196,10 @@ typedef struct {
 	struct encoder_info encoder;
 	struct encoder_info encoderExternal;
 	dp_info		dpInfo;
+	bool		dualModeTMDS;
+		// DisplayPort connector whose sink answered on DDC but not on the
+		// AUX channel: an HDMI or DVI sink (dual-mode port, or a passive
+		// adapter). It is driven with TMDS, not as DisplayPort.
 	router_info	router;
 } connector_info;
 

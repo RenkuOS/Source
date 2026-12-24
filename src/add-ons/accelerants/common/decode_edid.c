@@ -96,14 +96,20 @@ decode_display(edid1_display *display, const edid1_display_raw *raw)
 
 
 static void
-decode_std_timing(edid1_std_timing *timing, const edid1_std_timing_raw *raw)
+decode_std_timing(edid1_std_timing *timing, const edid1_std_timing_raw *raw,
+	bool ratio0Is16x10)
 {
 	timing->h_size = (raw->timing.h_size + 31) * 8;
 	timing->ratio = raw->timing.ratio;
 
 	switch (raw->timing.ratio) {
 		case 0:
-			timing->v_size = timing->h_size;
+			// 16:10 since EDID 1.3, 1:1 before it (E-EDID A.2, table 3.19,
+			// note 2, p. 31)
+			if (ratio0Is16x10)
+				timing->v_size = timing->h_size * 10 / 16;
+			else
+				timing->v_size = timing->h_size;
 			break;
 
 		case 1:
@@ -191,7 +197,8 @@ copy_str(char *dest, const uint8 *src, size_t len)
 
 static void
 decode_detailed_monitor(edid1_detailed_monitor *monitor,
-	const edid1_detailed_monitor_raw *raw, bool enableExtra)
+	const edid1_detailed_monitor_raw *raw, bool enableExtra,
+	bool ratio0Is16x10)
 {
 	int i, j;
 
@@ -235,7 +242,7 @@ decode_detailed_monitor(edid1_detailed_monitor *monitor,
 				case EDID1_ADD_STD_TIMING:
 					for (j = 0; j < EDID1_NUM_EXTRA_STD_TIMING; ++j) {
 						decode_std_timing(&monitor->data.std_timing[j],
-							&raw->extra.data.std_timing[j]);
+							&raw->extra.data.std_timing[j], ratio0Is16x10);
 					}
 					break;
 			}
@@ -248,10 +255,26 @@ decode_detailed_monitor(edid1_detailed_monitor *monitor,
 }
 
 
+/*!	Returns whether a CTA data block is the HDMI vendor-specific data block:
+	tag 3, at least 5 bytes, and IEEE OUI 0x000C03 (HDMI 1.4a section 8.3.2
+	and table 8-15, pp. 146-147).
+*/
+static bool
+is_hdmi_vsdb(const cta_data_block *dataBlock)
+{
+	return dataBlock->tag_code == 3 && dataBlock->length >= 5
+		&& dataBlock->vendor_specific.ouinum0 == 0x03
+		&& dataBlock->vendor_specific.ouinum1 == 0x0c
+		&& dataBlock->vendor_specific.ouinum2 == 0x00;
+}
+
+
 static void
 decode_cta_block(edid1_info *edid, const cta_raw *raw)
 {
+	const uint8 *block = (const uint8 *)raw;
 	unsigned int i, j;
+	bool hdmiKept = false;
 
 	edid->cta_block.tag = raw->tag;
 	edid->cta_block.revision = raw->revision;
@@ -262,17 +285,43 @@ decode_cta_block(edid1_info *edid, const cta_raw *raw)
 	edid->cta_block.underscan = raw->underscan;
 	edid->cta_block.num_data_blocks = 0;
 
-	for (i = 4; i < raw->offset;) {
-		cta_data_block* block = (cta_data_block*)&((uint8*)raw)[i];
-		memcpy(&edid->cta_block.data_blocks[edid->cta_block.num_data_blocks++],
-			block, block->length + 1);
-		i += block->length + 1;
+	// Byte 2 is the offset of the first detailed timing descriptor. The
+	// data blocks lie between byte 4 and that offset, and the descriptors
+	// end before the checksum in byte 127. An offset of 0 means the block
+	// has neither (CEA-861-D section 7.5).
+	if (raw->offset < 4 || raw->offset > EDID1_BLOCK_SIZE - 1)
+		return;
+
+	// The data block collection exists from revision 3 on. Only 8 data
+	// blocks fit in edid1_info, whose layout drivers share with their
+	// kernel side. If the HDMI vendor block comes after the 8th, it takes
+	// the last slot, so edid_is_hdmi_sink() still finds it.
+	for (i = 4; raw->revision >= 3 && i < raw->offset;) {
+		const cta_data_block *dataBlock = (const cta_data_block *)&block[i];
+		unsigned int size = dataBlock->length + 1;
+		unsigned int count = edid->cta_block.num_data_blocks;
+		if (i + size > raw->offset)
+			break;
+		if (count < B_COUNT_OF(edid->cta_block.data_blocks)) {
+			memcpy(&edid->cta_block.data_blocks[count], dataBlock, size);
+			edid->cta_block.num_data_blocks++;
+			if (is_hdmi_vsdb(dataBlock))
+				hdmiKept = true;
+		} else if (!hdmiKept && is_hdmi_vsdb(dataBlock)) {
+			memcpy(&edid->cta_block.data_blocks[count - 1], dataBlock, size);
+			hdmiKept = true;
+		}
+		i += size;
 	}
 
-	for (i = raw->offset, j = 0; i + sizeof(edid1_detailed_timing_raw) - 1 < 128;
+	for (i = raw->offset, j = 0;
+		i + sizeof(edid1_detailed_timing_raw) <= EDID1_BLOCK_SIZE - 1
+			&& j < B_COUNT_OF(edid->cta_block.detailed_timing);
 		i += sizeof(edid1_detailed_timing_raw), j++) {
-		const edid1_detailed_timing_raw* timing =
-			(const edid1_detailed_timing_raw*)&((uint8*)raw)[i];
+		const edid1_detailed_timing_raw *timing
+			= (const edid1_detailed_timing_raw *)&block[i];
+		if (timing->pixel_clock == 0)
+			break;
 		decode_detailed_timing(&edid->cta_block.detailed_timing[j], timing);
 	}
 }
@@ -290,40 +339,101 @@ decode_displayid_block(edid1_info *edid, const displayid_raw *raw)
 //	#pragma mark -
 
 
-//!	Main function to decode edid data
+static bool
+block_checksum_ok(const uint8 *block)
+{
+	uint8 sum = 0;
+	int i;
+
+	for (i = 0; i < EDID1_BLOCK_SIZE; i++)
+		sum += block[i];
+
+	return sum == 0;
+}
+
+
+//!	Decodes the 128-byte base block only.
 void
 edid_decode(edid1_info *edid, const edid1_raw *raw)
 {
+	bool ratio0Is16x10;
 	int i;
 	memset(edid, 0, sizeof(edid1_info));
 
 	decode_vendor(&edid->vendor, &raw->vendor);
 	decode_version(&edid->version, &raw->version);
-	decode_display(&edid->display, &raw->display);	
+	decode_display(&edid->display, &raw->display);
 
 	edid->established_timing = raw->established_timing;
 
+	ratio0Is16x10 = edid->version.version > 1
+		|| (edid->version.version == 1 && edid->version.revision >= 3);
+
 	for (i = 0; i < EDID1_NUM_STD_TIMING; ++i) {
-		decode_std_timing(&edid->std_timing[i], &raw->std_timing[i]);
+		decode_std_timing(&edid->std_timing[i], &raw->std_timing[i],
+			ratio0Is16x10);
 	}
 
 	decode_detailed_monitor(edid->detailed_monitor, raw->detailed_monitor,
-		edid->version.version == 1 && edid->version.revision >= 1);
+		edid->version.version == 1 && edid->version.revision >= 1,
+		ratio0Is16x10);
 
 	edid->num_sections = raw->num_sections;
+}
 
-	for (i = 1; i < 1 + edid->num_sections; i++) {
-		cta_raw* cta = (cta_raw*)&raw[i];
-		switch (cta->tag) {
-			case 0x2:
-				decode_cta_block(edid, cta);
+
+/*!	Decodes the base block and the extension blocks that follow it in
+	\a raw. \a blockCount is the number of 128-byte blocks the buffer
+	holds, including the base block. Extension blocks beyond it, or with a
+	bad checksum, are skipped.
+*/
+void
+edid_decode_blocks(edid1_info *edid, const edid1_raw *raw, uint32 blockCount)
+{
+	uint32 i;
+
+	edid_decode(edid, raw);
+
+	for (i = 1; i < blockCount && i <= edid->num_sections; i++) {
+		const uint8 *block = (const uint8 *)&raw[i];
+		if (!block_checksum_ok(block))
+			continue;
+
+		switch (block[0]) {
+			case 0x02:
+				// HDMI capabilities are in the first CTA extension
+				// (HDMI 1.4a section 8.3.2, p. 146)
+				if (edid->cta_block.tag == 0)
+					decode_cta_block(edid, (const cta_raw *)block);
 				break;
 			case 0x70:
-				decode_displayid_block(edid, (displayid_raw*)&raw[i]);
-				break;
-			default:
-				//printf("edid_decode unknown tag 0x%x\n", cta->tag);
+				if (edid->displayid_block.tag == 0) {
+					decode_displayid_block(edid,
+						(const displayid_raw *)block);
+				}
 				break;
 		}
 	}
+}
+
+
+/*!	Returns whether the first CTA extension holds an HDMI vendor-specific
+	data block: tag 3, at least 5 bytes, and IEEE OUI 0x000C03 (HDMI 1.4a
+	section 8.3.2 and table 8-15, pp. 146-147). decode_cta_block() keeps
+	that block even when the extension has more data blocks than fit.
+*/
+bool
+edid_is_hdmi_sink(const edid1_info *edid)
+{
+	unsigned int i;
+
+	if (edid->cta_block.tag != 0x02)
+		return false;
+
+	for (i = 0; i < edid->cta_block.num_data_blocks; i++) {
+		if (is_hdmi_vsdb(&edid->cta_block.data_blocks[i]))
+			return true;
+	}
+
+	return false;
 }

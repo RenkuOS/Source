@@ -7,6 +7,7 @@ SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers audio echo generic DSP ;
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers audio echo generic ASIC ;
 
 UsePrivateSystemHeaders ;
+UsePrivateKernelHeaders ;
 UsePrivateHeaders kernel 			# For kernel_cpp.cpp
 	audio ;
 

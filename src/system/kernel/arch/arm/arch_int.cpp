@@ -19,9 +19,11 @@
 #include <arch/smp.h>
 #include <boot/kernel_args.h>
 #include <device_manager.h>
+#include <driver_settings.h>
 #include <kscheduler.h>
 #include <interrupt_controller.h>
 #include <ksyscalls.h>
+#include <signal.h>
 #include <smp.h>
 #include <syscall_numbers.h>
 #include <thread.h>
@@ -89,13 +91,21 @@ arch_int_disable_io_interrupt(int32 irq)
 }
 
 
+// "arm_spread_interrupts false" in the kernel settings keeps all device
+// interrupts on the boot CPU
+static bool sSpreadInterrupts = true;
+
+
 /* arch_int_*_interrupts() and friends are in arch_asm.S */
 
 int32
 arch_int_assign_to_cpu(int32 irq, int32 cpu)
 {
-	// Not yet supported.
-	return 0;
+	InterruptController *ic = InterruptController::Get();
+	if (ic == NULL || !sSpreadInterrupts)
+		return 0;
+
+	return ic->AssignToCpu(irq, cpu);
 }
 
 
@@ -118,7 +128,7 @@ print_iframe(const char *event, struct iframe *frame)
 }
 
 
-extern "C" void arm_vector_init(void);
+extern "C" void arm_vector_init(int32 cpu);
 
 
 status_t
@@ -130,12 +140,23 @@ arch_int_init(kernel_args *args)
 	memcpy((void*)USER_VECTOR_ADDR_HIGH, &_vectors_start, VECTORPAGE_SIZE);
 
 	// initialize stack for vectors
-	arm_vector_init();
+	arm_vector_init(0);
 
 	// enable high vectors
 	arm_set_sctlr(arm_get_sctlr() | SCTLR_HIGH_VECTORS);
 
 	return B_OK;
+}
+
+
+/*!	The exception setup of the other CPUs, once the boot CPU did
+	arch_int_init(): their own exception mode stacks, and the vector page.
+*/
+void
+arch_int_init_secondary_cpu(int32 cpu)
+{
+	arm_vector_init(cpu);
+	arm_set_sctlr(arm_get_sctlr() | SCTLR_HIGH_VECTORS);
 }
 
 
@@ -153,8 +174,12 @@ arch_int_init_post_vm(kernel_args *args)
 		panic("user vector page @ %p could not be created (%x)!",
 			sUserVectorPageAddress, sUserVectorPageArea);
 
+	// The GICv1 of Cortex-A9 MPCore (e.g. Tegra 2) is programmed the same way
+	// for everything the GICv2 driver uses
 	if (strncmp(args->arch_args.interrupt_controller.kind, INTC_KIND_GICV2,
-		sizeof(args->arch_args.interrupt_controller.kind)) == 0) {
+			sizeof(args->arch_args.interrupt_controller.kind)) == 0
+		|| strncmp(args->arch_args.interrupt_controller.kind, INTC_KIND_GICV1,
+			sizeof(args->arch_args.interrupt_controller.kind)) == 0) {
 		InterruptController *ic = new(std::nothrow) GICv2InterruptController(
 			args->arch_args.interrupt_controller.regs1.start,
 			args->arch_args.interrupt_controller.regs2.start);
@@ -181,6 +206,11 @@ arch_int_init_post_vm(kernel_args *args)
 	} else {
 		panic("No interrupt controllers found!\n");
 	}
+
+	void* settings = load_driver_settings("kernel");
+	sSpreadInterrupts = get_driver_boolean_parameter(settings,
+		"arm_spread_interrupts", true, true);
+	unload_driver_settings(settings);
 
 	return B_OK;
 }
@@ -224,13 +254,69 @@ private:
 };
 
 
+/*!	The VFP registers the exception entry saved below \a iframe, see
+	CALL_HANDLER_SAVING_VFP in arch_exceptions.S.
+*/
+static inline arch_fpu_context*
+arm_exception_fpu_context(struct iframe* iframe)
+{
+	return (arch_fpu_context*)(((addr_t)iframe - 264) & ~(addr_t)7);
+}
+
+static_assert(sizeof(arch_fpu_context) == 264,
+	"see EXCEPTION_FPU_AREA_SIZE in arch_exceptions.S");
+
+
+/*!	The kernel exit work before returning to userland: handles the pending
+	signals, setting up their frames on \a iframe.
+	Interrupts must be disabled; they still are on return.
+*/
+extern "C" void
+arm_kernel_exit_to_userland(Thread* thread, struct iframe* iframe,
+	arch_fpu_context* fpu)
+{
+	thread->arch_info.userFrame = iframe;
+	thread->arch_info.userFPU = fpu;
+	if ((thread->flags & (THREAD_FLAGS_SIGNALS_PENDING
+			| THREAD_FLAGS_DEBUG_THREAD
+			| THREAD_FLAGS_TRAP_FOR_CORE_DUMP)) != 0) {
+		enable_interrupts();
+		thread_at_kernel_exit();
+	} else
+		thread_at_kernel_exit_no_signals();
+	thread->arch_info.userFrame = NULL;
+	thread->arch_info.userFPU = NULL;
+}
+
+
 extern "C" void
 arch_arm_undefined(struct iframe *iframe)
 {
+	if ((iframe->spsr & CPSR_MODE_MASK) == CPSR_MODE_USR) {
+		// An instruction the CPU does not implement, e.g. a VFP register a
+		// VFPv3-D16 unit does not have: only the offending team has to go.
+		Thread* thread = thread_get_current_thread();
+		thread->arch_info.userFrame = iframe;
+		thread_at_kernel_entry(system_time());
+
+		enable_interrupts();
+
+		// the saved PC points behind the undefined instruction
+		Signal signal(SIGILL, ILL_ILLOPC, B_OK, thread->team->id);
+		signal.SetAddress((void*)(iframe->pc - 4));
+		send_signal_to_thread(thread, signal, 0);
+
+		disable_interrupts();
+		arm_kernel_exit_to_userland(thread, iframe,
+			arm_exception_fpu_context(iframe));
+		return;
+	}
+
 	print_iframe("Undefined Instruction", iframe);
 	IFrameScope scope(iframe); // push/pop iframe
 
-	panic("not handled!");
+	panic("undefined instruction in kernel mode at %#" B_PRIx32 "\n",
+		iframe->pc - 4);
 }
 
 
@@ -246,7 +332,18 @@ arch_arm_syscall(struct iframe *iframe)
 	uint32_t syscall = *(uint32_t *)(iframe->pc-4) & 0x00ffffff;
 	TRACE("syscall number: %d\n", syscall);
 
+	thread_get_current_thread()->arch_info.userFrame = iframe;
+	thread_get_current_thread()->arch_info.oldR0 = iframe->r0;
+	thread_get_current_thread()->arch_info.oldR1 = iframe->r1;
+	thread_at_kernel_entry(system_time());
+
+	enable_interrupts();
+
+	// The arguments past the fourth are on the user stack: copy them with
+	// interrupts enabled, since its page may need to be faulted in (after a
+	// fork(), or to set the access flag).
 	uint32_t args[20];
+	status_t argsStatus = B_OK;
 	if (syscall < kSyscallCount) {
 		TRACE("syscall(%s,%d)\n",
 			kExtendedSyscallInfos[syscall].name,
@@ -255,27 +352,21 @@ arch_arm_syscall(struct iframe *iframe)
 		int argSize = kSyscallInfos[syscall].parameter_size;
 		memcpy(args, &iframe->r0, std::min<int>(argSize, 4 * sizeof(uint32)));
 		if (argSize > 4 * sizeof(uint32)) {
-			status_t res = user_memcpy(&args[4], (void *)iframe->usr_sp,
+			argsStatus = user_memcpy(&args[4], (void *)iframe->usr_sp,
 				(argSize - 4 * sizeof(uint32)));
-			if (res < B_OK) {
+			if (argsStatus < B_OK)
 				dprintf("can't read syscall arguments on user stack\n");
-				iframe->r0 = res;
-				return;
-			}
 		}
 	}
 
-	thread_get_current_thread()->arch_info.userFrame = iframe;
-	thread_get_current_thread()->arch_info.oldR0 = iframe->r0;
-	thread_at_kernel_entry(system_time());
-
-	enable_interrupts();
-
-	uint64 returnValue = 0;
-	syscall_dispatcher(syscall, (void*)args, &returnValue);
+	uint64 returnValue = (uint64)(int64)argsStatus;
+	if (argsStatus == B_OK)
+		syscall_dispatcher(syscall, (void*)args, &returnValue);
 
 	TRACE("returning %" B_PRId64 "\n", returnValue);
-	iframe->r0 = returnValue;
+	// 64 bit results (system_time(), seek(), ...) come back in r0:r1
+	iframe->r0 = (uint32)returnValue;
+	iframe->r1 = (uint32)(returnValue >> 32);
 
 	disable_interrupts();
 	atomic_and(&thread_get_current_thread()->flags, ~THREAD_FLAGS_SYSCALL_RESTARTED);
@@ -290,6 +381,7 @@ arch_arm_syscall(struct iframe *iframe)
 		atomic_and(&thread_get_current_thread()->flags, ~THREAD_FLAGS_RESTART_SYSCALL);
 		atomic_or(&thread_get_current_thread()->flags, THREAD_FLAGS_SYSCALL_RESTARTED);
 		iframe->r0 = thread_get_current_thread()->arch_info.oldR0;
+		iframe->r1 = thread_get_current_thread()->arch_info.oldR1;
 		iframe->pc -= 4;
 	}
 
@@ -303,8 +395,13 @@ arch_arm_handle_access_flag_fault(addr_t far, uint32 fsr, bool isWrite, bool isE
 	VMAddressSpacePutter addressSpace;
 	if (IS_KERNEL_ADDRESS(far))
 		addressSpace.SetTo(VMAddressSpace::GetKernel());
-	else if (IS_USER_ADDRESS(far))
-		addressSpace.SetTo(VMAddressSpace::GetCurrent());
+	else if (IS_USER_ADDRESS(far)) {
+		// During early boot the current (idle) thread has no team yet, and
+		// VMAddressSpace::GetCurrent() would dereference it.
+		Thread* thread = thread_get_current_thread();
+		if (thread != NULL && thread->team != NULL)
+			addressSpace.SetTo(VMAddressSpace::GetCurrent());
+	}
 
 	if (!addressSpace.IsSet())
 		return false;
@@ -317,6 +414,8 @@ arch_arm_handle_access_flag_fault(addr_t far, uint32 fsr, bool isWrite, bool isE
 
 		map->QueryInterrupt(far, &physAddr, &pageFlags);
 
+		// another CPU may have unmapped the page meanwhile: then it is an
+		// ordinary page fault
 		if ((PAGE_PRESENT & pageFlags) == 0)
 			return false;
 
@@ -324,6 +423,10 @@ arch_arm_handle_access_flag_fault(addr_t far, uint32 fsr, bool isWrite, bool isE
 			map->SetFlags(far, PAGE_ACCESSED);
 			return true;
 		}
+
+		// the entry was fixed already, the TLB held the old one
+		arch_cpu_invalidate_TLB_page(far & ~(B_PAGE_SIZE - 1));
+		return true;
 	}
 
 	if (isWrite && ((fsr & (FSR_FS_MASK | FSR_LPAE_MASK)) == FSR_FS_PERMISSION_FAULT_L2)) {
@@ -337,6 +440,15 @@ arch_arm_handle_access_flag_fault(addr_t far, uint32 fsr, bool isWrite, bool isE
 
 		if (((pageFlags & B_KERNEL_WRITE_AREA) && ((pageFlags & PAGE_MODIFIED) == 0))) {
 			map->SetFlags(far, PAGE_MODIFIED);
+			return true;
+		}
+
+		// writable and dirty already: the TLB held the old, read only entry
+		bool userWritable = (pageFlags & B_WRITE_AREA) != 0;
+		if ((pageFlags & PAGE_MODIFIED) != 0
+			&& (pageFlags & B_KERNEL_WRITE_AREA) != 0
+			&& (userWritable || IS_KERNEL_ADDRESS(far))) {
+			arch_cpu_invalidate_TLB_page(far & ~(B_PAGE_SIZE - 1));
 			return true;
 		}
 	}
@@ -395,9 +507,23 @@ arch_arm_page_fault(struct iframe *frame, addr_t far, uint32 fsr, bool isWrite, 
 		panic("PXN violation trying to execute user-mapped address 0x%08" B_PRIxADDR " from kernel mode\n",
 			far);
 	} else if (!isExec && ((fsr & 0x060f) == FSR_FS_ALIGNMENT_FAULT)) {
-		panic("unhandled alignment exception\n");
-	} else if ((fsr & 0x060f) == FSR_FS_ACCESS_FLAG_FAULT) {
-		panic("unhandled access flag fault\n");
+		if (!isUser)
+			panic("unhandled alignment exception\n");
+
+		// e.g. a floating point load from an unaligned address, which ARM
+		// does not do: only the offending team has to go, as in Linux
+		thread->arch_info.userFrame = frame;
+		thread_at_kernel_entry(system_time());
+		enable_interrupts();
+
+		Signal signal(SIGBUS, BUS_ADRALN, B_OK, thread->team->id);
+		signal.SetAddress((void*)far);
+		send_signal_to_thread(thread, signal, 0);
+
+		disable_interrupts();
+		arm_kernel_exit_to_userland(thread, frame,
+			arm_exception_fpu_context(frame));
+		return;
 	} else if ((frame->spsr & CPSR_I) != 0) {
 		// interrupts disabled
 
@@ -430,6 +556,11 @@ arch_arm_page_fault(struct iframe *frame, addr_t far, uint32 fsr, bool isWrite, 
 		return;
 	}
 
+	if (isUser) {
+		thread->arch_info.userFrame = frame;
+		thread_at_kernel_entry(system_time());
+	}
+
 	enable_interrupts();
 
 	vm_page_fault(far, frame->pc, isWrite, isExec, isUser, &newip);
@@ -438,6 +569,13 @@ arch_arm_page_fault(struct iframe *frame, addr_t far, uint32 fsr, bool isWrite, 
 		// the page fault handler wants us to modify the iframe to set the
 		// IP the cpu will return to to be this ip
 		frame->pc = newip;
+	}
+
+	if (isUser) {
+		// e.g. deliver the SIGSEGV of an unresolved fault right away
+		disable_interrupts();
+		arm_kernel_exit_to_userland(thread, frame,
+			arm_exception_fpu_context(frame));
 	}
 }
 
@@ -468,6 +606,13 @@ arch_arm_irq(struct iframe *iframe)
 {
 	IFrameScope scope(iframe);
 
+	bool fromUser = (iframe->spsr & CPSR_MODE_MASK) == CPSR_MODE_USR;
+	if (fromUser) {
+		Thread* current = thread_get_current_thread();
+		current->arch_info.userFrame = iframe;
+		thread_at_kernel_entry(system_time());
+	}
+
 	InterruptController *ic = InterruptController::Get();
 	if (ic != NULL)
 		ic->HandleInterrupt();
@@ -489,6 +634,14 @@ arch_arm_irq(struct iframe *iframe)
 		scheduler_reschedule(B_THREAD_READY);
 		schedulerLocker.Unlock();
 		restore_interrupts(state);
+	} else
+		restore_interrupts(state);
+
+	if (fromUser) {
+		// signals sent to a thread running in userland are handled here
+		disable_interrupts();
+		arm_kernel_exit_to_userland(thread_get_current_thread(), iframe,
+			arm_exception_fpu_context(iframe));
 	}
 }
 

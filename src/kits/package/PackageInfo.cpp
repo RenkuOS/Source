@@ -18,8 +18,6 @@
 #include <Message.h>
 #include <package/hpkg/NoErrorOutput.h>
 #include <package/hpkg/PackageReader.h>
-#include <package/hpkg/v1/PackageInfoContentHandler.h>
-#include <package/hpkg/v1/PackageReader.h>
 #include <package/PackageInfoContentHandler.h>
 
 #include "PackageInfoParser.h"
@@ -27,6 +25,29 @@
 
 
 namespace BPackageKit {
+
+
+// The package name and version make up the package file name, which is used
+// as an entry name in the packages and transaction directories. They must
+// not contain a '/' or control characters.
+static bool
+is_valid_file_name_part(const BString& string)
+{
+	for (int32 i = 0; i < string.Length(); i++) {
+		uint8 c = (uint8)string.ByteAt(i);
+		if (c == '/' || c < 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
+static bool
+is_valid_entry_name(const BString& name)
+{
+	return !name.IsEmpty() && name != "." && name != ".."
+		&& is_valid_file_name_part(name);
+}
 
 
 const char* const BPackageInfo::kElementNames[B_PACKAGE_INFO_ENUM_COUNT] = {
@@ -352,6 +373,16 @@ BPackageInfo::InitCheck() const
 		|| fCopyrightList.IsEmpty() || fLicenseList.IsEmpty()
 		|| fProvidesList.IsEmpty())
 		return B_NO_INIT;
+
+	// the name, version and file name end up in file names
+	if (!is_valid_entry_name(fName)
+		|| !is_valid_file_name_part(fVersion.Major())
+		|| !is_valid_file_name_part(fVersion.Minor())
+		|| !is_valid_file_name_part(fVersion.Micro())
+		|| !is_valid_file_name_part(fVersion.PreRelease())
+		|| (!fFileName.IsEmpty() && !is_valid_entry_name(fFileName))) {
+		return B_BAD_DATA;
+	}
 
 	// check global writable files
 	int32 globalWritableFileCount = fGlobalWritableFileInfos.CountItems();
@@ -1177,30 +1208,16 @@ BPackageInfo::_ReadFromPackageFile(const PackageFileLocation& fileLocation)
 {
 	BHPKG::BNoErrorOutput errorOutput;
 
-	// try current package file format version
-	{
-		BHPKG::BPackageReader packageReader(&errorOutput);
-		status_t error = fileLocation.Path() != NULL
-			? packageReader.Init(fileLocation.Path())
-			: packageReader.Init(fileLocation.FD(), false);
-		if (error == B_OK) {
-			BPackageInfoContentHandler handler(*this);
-			return packageReader.ParseContent(&handler);
-		}
-
-		if (error != B_MISMATCHED_VALUES)
-			return error;
-	}
-
-	// try package file format version 1
-	BHPKG::V1::BPackageReader packageReader(&errorOutput);
+	// Only the current package file format is read. Version 1 packages
+	// cannot be activated by packagefs anyway.
+	BHPKG::BPackageReader packageReader(&errorOutput);
 	status_t error = fileLocation.Path() != NULL
 		? packageReader.Init(fileLocation.Path())
 		: packageReader.Init(fileLocation.FD(), false);
 	if (error != B_OK)
 		return error;
 
-	BHPKG::V1::BPackageInfoContentHandler handler(*this);
+	BPackageInfoContentHandler handler(*this);
 	return packageReader.ParseContent(&handler);
 }
 

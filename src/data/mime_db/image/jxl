@@ -1,0 +1,23 @@
+/*
+ * Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+
+resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
+
+resource(1, "META:TYPE") "image/jxl";
+
+/* a bare codestream, or the signature box of the ISO BMFF container */
+resource(2, "META:SNIFF_RULE") "0.70 (\"\\377\\012\" | \"\\000\\000\\000\\014JXL \\015\\012\\207\\012\")";
+
+resource(3, "META:S:DESC") #'MSDC' "JPEG XL image";
+
+resource(4, "META:L:DESC") #'MSDC' "JPEG XL image";
+
+resource(5, "META:PREF_APP") #'MIMS' "application/x-vnd.Haiku-ShowImage";
+
+resource(6, "META:EXTENS") message(234) {
+	"extensions" = "jxl",
+	"type" = "image/jxl"
+};

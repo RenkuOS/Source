@@ -97,6 +97,7 @@ class _BMethodAddOn_ {
 
 		status_t SetName(const char* name);
 		status_t SetIcon(const uchar* icon);
+		status_t SetVectorIcon(const uint8* data, size_t size);
 		status_t SetMenu(const BMenu* menu, const BMessenger& messenger);
 		status_t MethodActivated(bool activate);
 		status_t AddMethod();
@@ -105,8 +106,16 @@ class _BMethodAddOn_ {
 	private:
 		BInputServerMethod* fMethod;
 		char* fName;
+		BLocker fIconLock;
+			// for the two icons and the menu: a method may set them from
+			// any thread
 		uchar fIcon[16*16*1];
+		uint8* fVectorIcon;
+		size_t fVectorIconSize;
 		const BMenu* fMenu;
+		BMessage fMenuArchive;
+			// fMenu as it was archived in SetMenu(); the menu belongs to
+			// the method, so other threads only use this copy
 		BMessenger fMessenger;
 		int32 fCookie;
 };
@@ -150,6 +159,7 @@ class InputServer : public BApplication {
 		status_t EnqueueMethodMessage(BMessage* message);
 		status_t SetNextMethod(bool direction);
 		void SetActiveMethod(BInputServerMethod* method);
+		void MethodRemoved(BInputServerMethod* method);
 		const BMessenger* MethodReplicant();
 		void SetMethodReplicant(const BMessenger *replicant);
 		bool EventLoopRunning();
@@ -179,7 +189,7 @@ class InputServer : public BApplication {
 
 		static KeymapMethod gKeymapMethod;
 
-		BRect& ScreenFrame() { return fFrame; }
+		BRect ScreenFrame();
 
 	private:
 		typedef BApplication _inherited;
@@ -236,7 +246,17 @@ class InputServer : public BApplication {
 		::AddOnManager*	fAddOnManager;
 
 		BScreen			fScreen;
+		BLocker			fFrameLock;
+			// guards fFrame, fRotation and fMousePos, which the looper
+			// and the event thread both use; no other lock is taken while
+			// it is held
 		BRect			fFrame;
+		int32			fRotation;
+			// of the screen, in degrees clockwise
+		bool			fInternalPanelOn;
+			// false: ignore the touch screen of the dark built-in panel
+		bool			fTouchPressed;
+			// a touch on the built-in touch screen was delivered, not released
 
 		BLocker			fEventQueueLock;
 		EventList 		fEventQueue;

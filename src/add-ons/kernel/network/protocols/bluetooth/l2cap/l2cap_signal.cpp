@@ -3,7 +3,9 @@
  * All rights reserved. Distributed under the terms of the MIT License.
  */
 #include <KernelExport.h>
+#include <stdio.h>
 #include <string.h>
+#include <stdio.h>
 
 #include <net/if_dl.h>
 #include <net_datalink.h>
@@ -61,11 +63,20 @@ l2cap_handle_connection_req(HciConnection* conn, uint8 ident, net_buffer* buffer
 
 
 static void
-l2cap_handle_connection_rsp(L2capEndpoint* endpoint, uint8 ident, net_buffer* buffer)
+l2cap_handle_connection_rsp(L2capEndpoint* endpoint, uint8 ident, net_buffer* buffer,
+	bool& releaseIdent)
 {
 	NetBufferHeaderReader<l2cap_connection_rsp> command(buffer);
 	if (command.Status() != B_OK)
 		return;
+
+	// A pending response is followed by the final one, with the same ident
+	releaseIdent = le16toh(command->result) != l2cap_connection_rsp::RESULT_PENDING;
+
+	if (endpoint == NULL) {
+		ERROR("l2cap: connection response for an unknown ident %d\n", ident);
+		return;
+	}
 
 	l2cap_connection_rsp response;
 	response.dcid = le16toh(command->dcid);
@@ -86,10 +97,16 @@ parse_configuration_options(net_buffer* buffer, size_t offset, uint16 length,
 {
 	while (offset < length) {
 		l2cap_configuration_option option;
-		if (gBufferModule->read(buffer, offset, &option, sizeof(option)) != B_OK)
+		if (offset + sizeof(option) > length
+			|| gBufferModule->read(buffer, offset, &option, sizeof(option)) != B_OK)
+			break;
+
+		// the option must lie within this command
+		if (offset + sizeof(option) + option.length > length)
 			break;
 
 		l2cap_configuration_option_value value;
+		memset(&value, 0, sizeof(value));
 		if (gBufferModule->read(buffer, offset + sizeof(option), &value,
 				min_c(sizeof(value), option.length)) != B_OK) {
 			break;
@@ -100,16 +117,23 @@ parse_configuration_options(net_buffer* buffer, size_t offset, uint16 length,
 
 		switch (option.type) {
 			case l2cap_configuration_option::OPTION_MTU:
+				// a short option would leave the value partly unread
+				if (option.length < sizeof(value.mtu))
+					break;
 				options.mtu = le16toh(value.mtu);
 				options.mtu_set = true;
 				break;
 
 			case l2cap_configuration_option::OPTION_FLUSH_TIMEOUT:
+				if (option.length < sizeof(value.flush_timeout))
+					break;
 				options.flush_timeout = le16toh(value.flush_timeout);
 				options.flush_timeout_set = true;
 				break;
 
 			case l2cap_configuration_option::OPTION_QOS:
+				if (option.length < sizeof(value.qos))
+					break;
 				options.qos.flags = value.qos.flags;
 				options.qos.service_type = value.qos.service_type;
 				options.qos.token_rate = le32toh(value.qos.token_rate);
@@ -127,8 +151,10 @@ parse_configuration_options(net_buffer* buffer, size_t offset, uint16 length,
 				// Unknown option: we need to reject it.
 				if (options.rejected == NULL)
 					options.rejected = gBufferModule->create(128);
-				gBufferModule->append_cloned(options.rejected, buffer, offset,
-					sizeof(option) + option.length);
+				if (options.rejected != NULL) {
+					gBufferModule->append_cloned(options.rejected, buffer, offset,
+						sizeof(option) + option.length);
+				}
 			}
 		}
 
@@ -146,6 +172,11 @@ l2cap_handle_configuration_req(HciConnection* conn, uint8 ident, net_buffer* buf
 
 	const uint16 dcid = le16toh(command->dcid);
 	L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
+	if (endpoint != NULL && !endpoint->IsOnConnection(conn)) {
+		// channel IDs are global here: another link must not reach it
+		gSocketModule->release_socket(endpoint->socket);
+		endpoint = NULL;
+	}
 	if (endpoint == NULL) {
 		ERROR("l2cap: unexpected configuration req: channel does not exist (cid=%d)\n", dcid);
 		send_l2cap_command_reject(conn, ident,
@@ -163,6 +194,8 @@ l2cap_handle_configuration_req(HciConnection* conn, uint8 ident, net_buffer* buf
 		// Reject without doing anything else.
 		send_l2cap_configuration_rsp(conn, ident, endpoint->DestinationChannelID(), 0,
 			l2cap_configuration_rsp::RESULT_UNKNOWN_OPTION, options.rejected);
+		// the response got a clone of it
+		gBufferModule->free(options.rejected);
 		gSocketModule->release_socket(endpoint->socket);
 		return B_OK;
 	}
@@ -192,7 +225,9 @@ l2cap_handle_configuration_rsp(HciConnection* conn, L2capEndpoint* endpoint,
 	const uint16 scid = le16toh(command->scid);
 	const uint16 flags = le16toh(command->flags);
 	const uint16 result = le16toh(command->result);
-	releaseIdent = (flags & L2CAP_CFG_FLAG_CONTINUATION) == 0;
+	// a pending response is followed by the final one, with the same ident
+	releaseIdent = (flags & L2CAP_CFG_FLAG_CONTINUATION) == 0
+		&& result != l2cap_configuration_rsp::RESULT_PENDING;
 
 	// Read options (if any).
 	l2cap_config_options options = {};
@@ -200,15 +235,25 @@ l2cap_handle_configuration_rsp(HciConnection* conn, L2capEndpoint* endpoint,
 
 	if (options.rejected != NULL) {
 		// Reject without doing anything else.
+		gBufferModule->free(options.rejected);
 		send_l2cap_command_reject(conn, ident,
 			l2cap_command_reject::REJECTED_NOT_UNDERSTOOD, 0, 0, 0);
 		return B_OK;
 	}
 
+	// The ident's reference is released by our caller, after this. But an
+	// answer that makes the endpoint give up its configuration while the
+	// ident is still its own (a continued answer) releases it under the
+	// endpoint's lock, and closing the channel then drops its binding: the
+	// last two references of a child of a closed listener. Ours keeps the
+	// endpoint until the lock is dropped, as for the requests.
+	if (!gSocketModule->acquire_socket(endpoint->socket))
+		return B_ERROR;
 	endpoint->_HandleConfigurationRsp(ident, scid, flags, result,
 		options.mtu_set ? &options.mtu : NULL,
 		options.flush_timeout_set ? &options.flush_timeout : NULL,
 		options.qos_set ? &options.qos : NULL);
+	gSocketModule->release_socket(endpoint->socket);
 	return B_OK;
 }
 
@@ -222,6 +267,11 @@ l2cap_handle_disconnection_req(HciConnection* conn, uint8 ident, net_buffer* buf
 
 	const uint16 dcid = le16toh(command->dcid);
 	L2capEndpoint* endpoint = gL2capEndpointManager.GetForChannel(dcid);
+	if (endpoint != NULL && !endpoint->IsOnConnection(conn)) {
+		// channel IDs are global here: another link must not reach it
+		gSocketModule->release_socket(endpoint->socket);
+		endpoint = NULL;
+	}
 	if (endpoint == NULL) {
 		ERROR("l2cap: unexpected disconnection req: channel does not exist (cid=%d)\n", dcid);
 		send_l2cap_command_reject(conn, ident,
@@ -246,6 +296,11 @@ l2cap_handle_disconnection_rsp(L2capEndpoint* endpoint, uint8 ident, net_buffer*
 
 	const uint16 dcid = le16toh(command->dcid);
 	const uint16 scid = le16toh(command->scid);
+
+	if (endpoint == NULL) {
+		ERROR("l2cap: disconnection response for an unknown ident %d\n", ident);
+		return B_ERROR;
+	}
 
 	endpoint->_HandleDisconnectionRsp(ident, dcid, scid);
 	return B_OK;
@@ -285,8 +340,16 @@ l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
 	uint8 replyCode = 0;
 	switch (type) {
 		case l2cap_information_req::TYPE_CONNECTIONLESS_MTU:
+		case l2cap_information_req::TYPE_EXTENDED_FEATURES:
 			reply = make_l2cap_information_rsp(replyCode, type,
 				l2cap_information_rsp::RESULT_SUCCESS, L2CAP_MTU_DEFAULT);
+			break;
+
+		case l2cap_information_req::TYPE_FIXED_CHANNELS:
+			// none, as the extended features tell: not supported is the
+			// answer the specification expects
+			reply = make_l2cap_information_rsp(replyCode, type,
+				l2cap_information_rsp::RESULT_NOT_SUPPORTED, 0);
 			break;
 
 	    default:
@@ -295,6 +358,9 @@ l2cap_handle_info_req(HciConnection* conn, uint8 ident, net_buffer* buffer)
 				l2cap_information_rsp::RESULT_NOT_SUPPORTED, 0);
 			break;
 	}
+
+	if (reply == NULL)
+		return ENOMEM;
 
 	return send_l2cap_command(conn, replyCode, ident, reply);
 }
@@ -336,10 +402,38 @@ l2cap_handle_command_reject(L2capEndpoint* endpoint, uint8 ident, net_buffer* bu
 // #pragma mark - outgoing signals
 
 
+
+// with "trace true" in the bluetooth driver settings: every signaling command
+static void
+trace_signaling_command(const char* direction, uint8 code, uint8 ident,
+	net_buffer* buffer, size_t offset)
+{
+	if (!gL2capTrace)
+		return;
+
+	uint8 data[16];
+	size_t length = 0;
+	if (buffer->size > offset) {
+		length = min_c(sizeof(data), buffer->size - offset);
+		if (gBufferModule->read(buffer, offset, data, length) != B_OK)
+			length = 0;
+	}
+
+	char text[3 * sizeof(data) + 1];
+	text[0] = '\0';
+	for (size_t i = 0; i < length; i++)
+		snprintf(text + 3 * i, 4, " %02x", data[i]);
+
+	dprintf("l2cap: %s code %#x ident %u size %" B_PRIu32 ":%s\n", direction,
+		code, ident, buffer->size - (uint32)offset, text);
+}
+
+
 status_t
 send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* command)
 {
 	// TODO: Command timeouts (probably in L2capEndpoint.)
+	trace_signaling_command("out", code, ident, command, 0);
 	{
 		NetBufferPrepend<l2cap_command_header> header(command);
 		header->code = code;
@@ -351,10 +445,8 @@ send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* com
 		basicHeader->dcid = htole16(L2CAP_SIGNALING_CID);
 	}
 	command->type = conn->handle;
-	status_t status = btDevices->PostACL(conn->Hid, command);
-	if (status != B_OK)
-		gBufferModule->free(command);
-	return status;
+	// PostACL() frees the command if it fails
+	return btDevices->PostACL(conn->Hid, command);
 }
 
 
@@ -449,6 +541,8 @@ send_l2cap_disconnection_rsp(HciConnection* conn, uint8 ident, uint16 dcid, uint
 // #pragma mark - dispatcher
 
 
+
+
 status_t
 l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 {
@@ -459,12 +553,16 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 
 	while (buffer->size != 0) {
 		NetBufferHeaderReader<l2cap_command_header> commandHeader(buffer);
-		if (commandHeader.Status() != B_OK)
+		if (commandHeader.Status() != B_OK) {
+			gBufferModule->free(buffer);
 			return ENOBUFS;
+		}
 
 		const uint8 code = commandHeader->code;
 		const uint8 ident = commandHeader->ident;
 		const uint16 length = le16toh(commandHeader->length);
+		trace_signaling_command("in ", code, ident, buffer,
+			sizeof(l2cap_command_header));
 
 		L2capEndpoint* endpoint = NULL;
 		bool releaseIdent = false;
@@ -478,11 +576,11 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 			ERROR("%s: invalid L2CAP signaling command packet, code=%#x, "
 				"ident=%d, length=%d, buffer size=%" B_PRIu32 "\n", __func__,
 				code, ident, length, buffer->size);
-			if (releaseIdent) {
-				btCoreData->free_command_ident(connection, ident);
-				if (endpoint != NULL)
-					gSocketModule->release_socket(endpoint->socket);
-			}
+			if (releaseIdent
+				&& btCoreData->free_command_ident(connection, ident)
+				&& endpoint != NULL)
+				gSocketModule->release_socket(endpoint->socket);
+			gBufferModule->free(buffer);
 			return EMSGSIZE;
 		}
 
@@ -498,7 +596,7 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 				break;
 
 			case L2CAP_CONNECTION_RSP:
-				l2cap_handle_connection_rsp(endpoint, ident, buffer);
+				l2cap_handle_connection_rsp(endpoint, ident, buffer, releaseIdent);
 				break;
 
 			case L2CAP_CONFIGURATION_REQ:
@@ -543,12 +641,13 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 				break;
 		}
 
-		// Only release the ident if no more signals with it are expected.
-		if (releaseIdent) {
-			btCoreData->free_command_ident(connection, ident);
-			if (endpoint != NULL)
-				gSocketModule->release_socket(endpoint->socket);
-		}
+		// Only release the ident if no more signals with it are expected,
+		// and the socket reference only if the ident was still ours: the
+		// endpoint may have sent its request again from a timer, freeing it.
+		if (releaseIdent
+			&& btCoreData->free_command_ident(connection, ident)
+			&& endpoint != NULL)
+			gSocketModule->release_socket(endpoint->socket);
 
 		// Advance to the next command (if any.)
 		gBufferModule->remove_header(buffer, length);

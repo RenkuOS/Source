@@ -85,6 +85,8 @@ public:
 
 	void SelectAll(BPoseView* view);
 	void CheckAndUpdate(BPoint, const BColumn*, BPoseView*, bool visible);
+	// its text needs fitting again
+	void FontChanged();
 
 	uint32 AttrHash() const;
 	bool IsEditable() const;
@@ -97,6 +99,8 @@ public:
 	const char* Text(const BPoseView* view) const;
 		// returns the untruncated version of the text
 	float TextWidth(const BPoseView*) const;
+	int32 Lines() const;
+		// of the text as last measured by TextWidth() or CalcRect()
 	float PreferredWidth(const BPoseView*) const;
 	int Compare(const BTextWidget&, BPoseView*) const;
 		// used for sorting in PoseViews
@@ -108,8 +112,10 @@ public:
 	void SetMaxWidth(float maxWidth) { fMaxWidth = maxWidth; };
 
 private:
+	void _DrawLine(BPoseView*, BView* drawView, const char* line, BPoint location,
+		float lineWidth, BRect textRect, bool drawOutlines);
 	BRect CalcRectCommon(BPoint poseLoc, const BColumn*, const BPoseView*,
-		float width);
+		float width, int32 lines);
 
 	WidgetAttributeText* fText;
 	uint32 fAttrHash;

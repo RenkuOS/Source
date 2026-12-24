@@ -22,6 +22,9 @@ public:
 	virtual	status_t			WriteChunk(const void* chunkBuffer,
 									size_t chunkSize,
 									media_encode_info* encodeInfo) = 0;
+	virtual	status_t			AddTrackInfo(uint32 code, const void* data,
+									size_t size, uint32 flags)
+										{ return B_NOT_SUPPORTED; }
 };
 
 
@@ -77,9 +80,20 @@ public:
 									size_t chunkSize,
 									media_encode_info* encodeInfo);
 
+	// Passes track info to the writer of the encoder's stream, for example
+	// codec header data the file format needs in its header. The writer
+	// must get it before its CommitHeader().
+			status_t			WriteTrackInfo(uint32 code, const void* data,
+									size_t size, uint32 flags = 0);
+
 			void				SetChunkWriter(ChunkWriter* writer);
 
 	virtual status_t			Perform(perform_code code, void* data);
+
+	// Called after the last Encode(): writes out what the encoder still
+	// holds (a partial audio frame, delayed packets). Encode() may fail
+	// afterwards. Calling it more than once does nothing.
+	virtual	status_t			Flush();
 
 private:
 			ChunkWriter*		fChunkWriter;
@@ -92,7 +106,6 @@ private:
 	// FBC padding
 			uint32				fReserved[20];
 
-	virtual void				_ReservedEncoder1();
 	virtual void				_ReservedEncoder2();
 	virtual void				_ReservedEncoder3();
 	virtual void				_ReservedEncoder4();

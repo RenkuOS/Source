@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers sensor kionix_accel ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers i2c ;
+UsePrivateKernelHeaders ;
+
+KernelAddon kionix_accel :
+	kionix_accel.cpp
+	;

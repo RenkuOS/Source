@@ -64,6 +64,11 @@
 #define NVME_MODEL_NUMBER_CHARACTERS	40
 
 /*
+ * Number of characters in the firmware revision.
+ */
+#define NVME_FIRMWARE_REVISION_CHARACTERS	8
+
+/*
  * Indicates the maximum number of range sets that may be specified
  * in the dataset mangement command.
  */
@@ -1022,7 +1027,7 @@ struct __attribute__((packed)) nvme_ctrlr_data {
 	/*
 	 * Firmware revision.
 	 */
-	uint8_t			fr[8];
+	uint8_t			fr[NVME_FIRMWARE_REVISION_CHARACTERS];
 
 	/*
 	 * Recommended arbitration burst.

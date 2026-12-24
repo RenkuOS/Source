@@ -112,7 +112,9 @@ ARMPagingMethod32Bit::Method()
 ARMPagingMethod32Bit::SetPageTableEntry(page_table_entry* entry,
 	page_table_entry newEntry)
 {
-	return atomic_get_and_set((int32*)entry, newEntry);
+	page_table_entry oldEntry = atomic_get_and_set((int32*)entry, newEntry);
+	arm_clean_dcache_range(entry, sizeof(*entry));
+	return oldEntry;
 }
 
 
@@ -120,7 +122,9 @@ ARMPagingMethod32Bit::SetPageTableEntry(page_table_entry* entry,
 ARMPagingMethod32Bit::SetPageTableEntryFlags(page_table_entry* entry,
 	uint32 flags)
 {
-	return atomic_or((int32*)entry, flags);
+	page_table_entry oldEntry = atomic_or((int32*)entry, flags);
+	arm_clean_dcache_range(entry, sizeof(*entry));
+	return oldEntry;
 }
 
 
@@ -128,7 +132,10 @@ ARMPagingMethod32Bit::SetPageTableEntryFlags(page_table_entry* entry,
 ARMPagingMethod32Bit::TestAndSetPageTableEntry(page_table_entry* entry,
 	page_table_entry newEntry, page_table_entry oldEntry)
 {
-	return atomic_test_and_set((int32*)entry, newEntry, oldEntry);
+	page_table_entry previous = atomic_test_and_set((int32*)entry, newEntry,
+		oldEntry);
+	arm_clean_dcache_range(entry, sizeof(*entry));
+	return previous;
 }
 
 
@@ -142,7 +149,9 @@ ARMPagingMethod32Bit::ClearPageTableEntry(page_table_entry* entry)
 /*static*/ inline page_table_entry
 ARMPagingMethod32Bit::ClearPageTableEntryFlags(page_table_entry* entry, uint32 flags)
 {
-	return atomic_and((int32*)entry, ~flags);
+	page_table_entry oldEntry = atomic_and((int32*)entry, ~flags);
+	arm_clean_dcache_range(entry, sizeof(*entry));
+	return oldEntry;
 }
 
 
@@ -158,6 +167,7 @@ ARMPagingMethod32Bit::SetAndClearPageTableEntryFlags(page_table_entry* entry, ui
 			break;
 		originalValue = oldEntry;
 	}
+	arm_clean_dcache_range(entry, sizeof(*entry));
 
 	return originalValue;
 }
@@ -241,15 +251,16 @@ ARMPagingMethod32Bit::MemoryTypeToPageTableEntryFlags(uint32 memoryType)
 			// Strongly Ordered
 			return 0;
 		case B_WRITE_COMBINING_MEMORY:
-			// Shareable Device Memory
-			return ARM_MMU_L2_FLAG_B;
+			// Normal, Inner/Outer Non-cacheable (TEX remap type 4)
+			return ARM_MMU_L2_FLAG_TEX0;
 		case B_WRITE_THROUGH_MEMORY:
 			// Outer and Inner Write-Through, no Write-Allocate
 			return ARM_MMU_L2_FLAG_C;
 		case B_WRITE_PROTECTED_MEMORY:
 		case B_WRITE_BACK_MEMORY:
 		default:
-			// Outer and Inner Write-Back, no Write-Allocate
+			// Outer and Inner Write-Back, Write-Allocate (TEX remap type 3,
+			// see NMRR in the boot loader)
 			return ARM_MMU_L2_FLAG_B | ARM_MMU_L2_FLAG_C;
 	}
 }

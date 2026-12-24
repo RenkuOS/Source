@@ -33,8 +33,7 @@ using namespace BPrivate;
 StyledEditView::StyledEditView(BRect viewFrame, BRect textBounds,
 	BHandler* handler)
 	:
-	BTextView(viewFrame, "textview", textBounds, NULL,
-		&(fInitialColor = ui_color(B_DOCUMENT_TEXT_COLOR)),
+	BTextView(viewFrame, "textview", textBounds, NULL, NULL,
 		B_FOLLOW_ALL, B_FRAME_EVENTS | B_WILL_DRAW)
 {
 	SetViewUIColor(B_DOCUMENT_BACKGROUND_COLOR);
@@ -236,9 +235,9 @@ StyledEditView::_UpdateStatus()
 		}
 	}
 
-	BMessage* message = new BMessage(UPDATE_STATUS);
-	message->AddInt32("line", line + 1);
-	message->AddInt32("column", column);
-	message->AddString("encoding", fEncoding.String());
-	fMessenger->SendMessage(message);
+	BMessage message(UPDATE_STATUS);
+	message.AddInt32("line", line + 1);
+	message.AddInt32("column", column);
+	message.AddString("encoding", fEncoding.String());
+	fMessenger->SendMessage(&message);
 }

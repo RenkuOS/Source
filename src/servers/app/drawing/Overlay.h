@@ -57,6 +57,7 @@ class Overlay {
 	private:
 		void _FreeBuffer();
 		status_t _AllocateBuffer(ServerBitmap* bitmap);
+		void _UpdateClientData();
 
 		HWInterface&			fHWInterface;
 		const overlay_buffer*	fOverlayBuffer;

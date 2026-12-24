@@ -30,6 +30,7 @@
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 
 
@@ -1056,8 +1057,12 @@ BFont::GetStringWidths(const char* stringArray[], const int32 lengthArray[],
 		link.AttachString(stringArray[i], lengthArray[i]);
 
 	status_t status;
-	if (link.FlushWithReply(status) != B_OK || status != B_OK)
+	if (link.FlushWithReply(status) != B_OK || status != B_OK) {
+		// app_server cannot measure with this font (its size is not above
+		// 0): do not leave the caller's widths unset
+		memset(widthArray, 0, sizeof(float) * numStrings);
 		return;
+	}
 
 	link.Read(widthArray, sizeof(float) * numStrings);
 }

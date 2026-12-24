@@ -73,7 +73,10 @@ private:
 									const BActivationTransaction& transaction);
 			void				_ApplyChanges();
 			void				_CreateOldStateDirectory();
-			void				_RemovePackagesToDeactivate();
+			void				_RemovePackagesToDeactivate(bool all);
+			bool				_IsReplacedByFileName(Package* package);
+			void				_MovePackageToOldStateDirectory(
+									Package* package);
 			void				_AddPackagesToActivate();
 
 			void				_PreparePackageToActivate(Package* package);
@@ -81,6 +84,8 @@ private:
 									const BString& groupName);
 			void				_AddUser(Package* package, const BUser& user);
 			void				_AddGlobalWritableFiles(Package* package);
+			void				_WarnMissingWritableFile(Package* package,
+									const BGlobalWritableFileInfo& file);
 			void				_AddGlobalWritableFile(Package* package,
 									const BGlobalWritableFileInfo& file,
 									const BDirectory& rootDirectory,
@@ -97,7 +102,7 @@ private:
 			void				_RevertUserGroupChanges();
 
 			void				_RunPostInstallScripts();
-			void				_RunPreUninstallScripts();
+			void				_RunPreUninstallScripts(bool replacedOnly);
 			void				_RunPostOrPreScript(Package* package,
 									const BString& script,
 									bool postNotPre);
@@ -174,6 +179,7 @@ private:
 			BDirectory			fOldStateDirectory;
 			node_ref			fOldStateDirectoryRef;
 			BString				fOldStateDirectoryName;
+			int32				fOldStateDirectoryOperation;
 			node_ref			fTransactionDirectoryRef;
 			bool				fFirstBootProcessing;
 			BDirectory			fWritableFilesDirectory;

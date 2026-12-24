@@ -23,30 +23,11 @@ typedef uint16_t in_port_t;
 typedef uint32_t in_addr_t;
 
 
-#if __GNUC__ >= 4
-#	define __net_swap_int32(arg)	(uint32_t)__builtin_bswap32(arg)
-#	define __net_swap_int16(arg)	(uint16_t)__builtin_bswap16(arg)
-#else
-	extern unsigned long __swap_int32(unsigned long); /* private */
-	extern uint16_t __swap_int16(uint16_t);	/* private */
-#	define __net_swap_int32(arg)	__swap_int32(arg)
-#	define __net_swap_int16(arg)	__swap_int16(arg)
-#endif
-
 #ifndef htonl
-#	if BYTE_ORDER == LITTLE_ENDIAN
-#		define htonl(x) ((uint32_t)__net_swap_int32(x))
-#		define ntohl(x) ((uint32_t)__net_swap_int32(x))
-#		define htons(x) __net_swap_int16(x)
-#		define ntohs(x) __net_swap_int16(x)
-#	elif BYTE_ORDER == BIG_ENDIAN
-#		define htonl(x) (x)
-#		define ntohl(x) (x)
-#		define htons(x) (x)
-#		define ntohs(x) (x)
-#	else
-#		error Unknown byte order.
-#	endif
+#define htonl(x) htobe32(x)
+#define ntohl(x) be32toh(x)
+#define htons(x) htobe16(x)
+#define ntohs(x) be16toh(x)
 #endif
 
 

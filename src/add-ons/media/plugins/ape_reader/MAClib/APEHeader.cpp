@@ -5,6 +5,48 @@
 
 // TODO: should push and pop the file position
 
+// The largest frame size used by any known encoder is 73728 * 16 blocks; this
+// keeps the frame buffer size well inside an int.
+#define APE_MAX_BLOCKS_PER_FRAME (4 * 1024 * 1024)
+
+/*****************************************************************************************
+Reject header values the decoder cannot handle, before anything is allocated
+from them
+*****************************************************************************************/
+static int ValidateFileInfo(const APE_FILE_INFO * pInfo, int64 nWAVHeaderBytes,
+    int64 nFileSize)
+{
+    // the decoder only handles mono and stereo with 8, 16 or 24 bits
+    if (pInfo->nChannels < 1 || pInfo->nChannels > 2)
+        return ERROR_INVALID_INPUT_FILE;
+    if (pInfo->nBitsPerSample != 8 && pInfo->nBitsPerSample != 16
+        && pInfo->nBitsPerSample != 24)
+        return ERROR_INVALID_INPUT_FILE;
+    if (pInfo->nSampleRate <= 0)
+        return ERROR_INVALID_INPUT_FILE;
+
+    if (pInfo->nBlocksPerFrame <= 0
+        || pInfo->nBlocksPerFrame > APE_MAX_BLOCKS_PER_FRAME)
+        return ERROR_INVALID_INPUT_FILE;
+    if (pInfo->nTotalFrames < 0 || pInfo->nFinalFrameBlocks < 0
+        || pInfo->nFinalFrameBlocks > pInfo->nBlocksPerFrame)
+        return ERROR_INVALID_INPUT_FILE;
+    if (pInfo->nTotalFrames > 0
+        && (int64(pInfo->nTotalFrames) - 1) * pInfo->nBlocksPerFrame
+            + pInfo->nFinalFrameBlocks > INT32_MAX)
+        return ERROR_INVALID_INPUT_FILE;
+
+    // the seek table and the WAV header are read from the file, so they
+    // cannot be larger than it
+    if (pInfo->nSeekTableElements < 0
+        || int64(pInfo->nSeekTableElements) * 4 > nFileSize)
+        return ERROR_INVALID_INPUT_FILE;
+    if (nWAVHeaderBytes < 0 || nWAVHeaderBytes > nFileSize)
+        return ERROR_INVALID_INPUT_FILE;
+
+    return ERROR_SUCCESS;
+}
+
 CAPEHeader::CAPEHeader(CIO * pIO)
 {
     m_pIO = pIO;
@@ -196,6 +238,13 @@ int CAPEHeader::AnalyzeCurrent(APE_FILE_INFO * pInfo)
     pInfo->nDecompressedBitrate = (pInfo->nBlockAlign * pInfo->nSampleRate * 8) / 1000;
     pInfo->nSeekTableElements    = pInfo->spAPEDescriptor->nSeekTableBytes / 4;
 
+    int nRetVal = ValidateFileInfo(pInfo,
+        (APEHeader.nFormatFlags & MAC_FORMAT_FLAG_CREATE_WAV_HEADER)
+            ? 0 : int64(pInfo->spAPEDescriptor->nHeaderDataBytes),
+        m_pIO->GetSize());
+    if (nRetVal != ERROR_SUCCESS)
+        return nRetVal;
+
     // get the seek tables (really no reason to get the whole thing if there's extra)
     pInfo->spSeekByteTable.Assign(new uint32 [pInfo->nSeekTableElements], TRUE);
     if (pInfo->spSeekByteTable == NULL) { return ERROR_UNDEFINED; }
@@ -258,6 +307,13 @@ int CAPEHeader::AnalyzeOld(APE_FILE_INFO * pInfo)
     pInfo->nLengthMS            = int((double(pInfo->nTotalBlocks) * double(1000)) / double(pInfo->nSampleRate));
     pInfo->nAverageBitrate        = (pInfo->nLengthMS <= 0) ? 0 : int((double(pInfo->nAPETotalBytes) * double(8)) / double(pInfo->nLengthMS));
     pInfo->nDecompressedBitrate = (pInfo->nBlockAlign * pInfo->nSampleRate * 8) / 1000;
+
+    int nRetVal = ValidateFileInfo(pInfo,
+        (APEHeader.nFormatFlags & MAC_FORMAT_FLAG_CREATE_WAV_HEADER)
+            ? 0 : int64(APEHeader.nHeaderBytes),
+        m_pIO->GetSize());
+    if (nRetVal != ERROR_SUCCESS)
+        return nRetVal;
 
     // get the wave header
     if (!(APEHeader.nFormatFlags & MAC_FORMAT_FLAG_CREATE_WAV_HEADER))

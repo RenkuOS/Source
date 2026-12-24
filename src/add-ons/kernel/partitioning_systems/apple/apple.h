@@ -55,10 +55,21 @@ struct apple_partition_map {
 	int32	boot_code_checksum;
 	char	processor_type[16];
 
+	int32 MapBlockCount() { return B_BENDIAN_TO_HOST_INT32(map_block_count); }
 	int32 StartBlock() { return B_BENDIAN_TO_HOST_INT32(start); }
 	int32 BlockCount() { return B_BENDIAN_TO_HOST_INT32(size); }
-	uint64 Start(apple_driver_descriptor &descriptor) { return StartBlock() * descriptor.BlockSize(); }
-	uint64 Size(apple_driver_descriptor &descriptor) { return BlockCount() * descriptor.BlockSize(); }
+	// The on-disk values are treated as unsigned and multiplied in 64 bits,
+	// so that the results can neither overflow nor become negative.
+	uint64 Start(apple_driver_descriptor &descriptor)
+	{
+		return (uint64)(uint32)StartBlock()
+			* (uint16)descriptor.BlockSize();
+	}
+	uint64 Size(apple_driver_descriptor &descriptor)
+	{
+		return (uint64)(uint32)BlockCount()
+			* (uint16)descriptor.BlockSize();
+	}
 
 	bool HasValidSignature();
 };

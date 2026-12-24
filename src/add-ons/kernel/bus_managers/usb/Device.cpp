@@ -136,6 +136,23 @@ Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
 
 		usb_configuration_descriptor* configuration
 			= (usb_configuration_descriptor*)configData;
+
+		// The device may report a different length the second time; make
+		// sure the descriptor matches what was actually allocated and read.
+		if (configuration->total_length != configDescriptor.total_length) {
+			TRACE_ERROR("configuration %" B_PRId32 " total length changed "
+				"from %" B_PRIu16 " to %" B_PRIu16 ", correcting!\n", i,
+				configDescriptor.total_length, configuration->total_length);
+			configuration->total_length = configDescriptor.total_length;
+		}
+
+		if (configuration->number_interfaces == 0) {
+			TRACE_ERROR("configuration %" B_PRId32 " has no interfaces\n",
+				i);
+			free(configData);
+			return;
+		}
+
 		fConfigurations[i].descr = configuration;
 		fConfigurations[i].interface_count = configuration->number_interfaces;
 		fConfigurations[i].interface = (usb_interface_list*)malloc(
@@ -197,15 +214,38 @@ Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
 					TRACE("\tinterface:..........%d\n",
 						interfaceDescriptor->interface);
 
-					if (interfaceDescriptor->interface_number
-							>= fConfigurations[i].interface_count) {
-						interfaceDescriptor->interface_number
-							= fConfigurations[i].interface_count - 1;
-						TRACE_ERROR("Corrected invalid interface_number!\n");
+					// Interface numbers need not run from 0 to count - 1, so
+					// find the slot from the number: the alternates of one
+					// interface share a slot, and no slot mixes two.
+					uint8 interfaceNumber
+						= interfaceDescriptor->interface_number;
+					usb_interface_list* interfaceList = NULL;
+					usb_interface_list* list = fConfigurations[i].interface;
+					size_t count = fConfigurations[i].interface_count;
+					for (size_t j = 0; j < count; j++) {
+						if (list[j].alt_count > 0 && list[j].alt[0].descr
+								->interface_number == interfaceNumber) {
+							interfaceList = &list[j];
+							break;
+						}
 					}
-
-					usb_interface_list* interfaceList = &fConfigurations[i]
-						.interface[interfaceDescriptor->interface_number];
+					if (interfaceList == NULL && interfaceNumber < count
+						&& list[interfaceNumber].alt_count == 0) {
+						interfaceList = &list[interfaceNumber];
+					}
+					for (size_t j = 0; interfaceList == NULL && j < count;
+							j++) {
+						if (list[j].alt_count == 0)
+							interfaceList = &list[j];
+					}
+					if (interfaceList == NULL) {
+						// More interfaces than the configuration declares:
+						// drop it, and the endpoints that follow it.
+						TRACE_ERROR("no room for interface %" B_PRIu8
+							", ignoring!\n", interfaceNumber);
+						currentInterface = NULL;
+						break;
+					}
 
 					// Allocate this alternate
 					interfaceList->alt_count++;
@@ -640,14 +680,14 @@ Device::InitEndpoints(int32 interfaceIndex)
 				continue;
 			}
 
-			pipe->InitCommon(fDeviceAddress,
-				endpoint->descr->endpoint_address & 0x0f,
-				fSpeed, direction, endpoint->descr->max_packet_size,
-				endpoint->descr->interval, fHubAddress, fHubPort);
 			if (comp_descr != NULL) {
 				pipe->InitSuperSpeed(comp_descr->max_burst,
 					comp_descr->bytes_per_interval);
 			}
+			pipe->InitCommon(fDeviceAddress,
+				endpoint->descr->endpoint_address & 0x0f,
+				fSpeed, direction, endpoint->descr->max_packet_size,
+				endpoint->descr->interval, fHubAddress, fHubPort);
 			endpoint->handle = pipe->USBID();
 		}
 	}
@@ -711,7 +751,35 @@ Device::ClearEndpoints(int32 interfaceIndex)
 status_t
 Device::SetAltInterface(const usb_interface_info* interface)
 {
+	if (interface == NULL || interface->descr == NULL
+		|| fCurrentConfiguration == NULL)
+		return B_BAD_VALUE;
+
+	// Neither the interface number nor alternate_setting need match the
+	// position in our lists, so find the interface by its pointer: it must
+	// be one of the alternates of the current configuration.
+	usb_interface_list* interfaceList = NULL;
+	size_t interfaceIndex = 0;
+	size_t altIndex = 0;
+	addr_t address = (addr_t)interface;
+	for (size_t j = 0; j < fCurrentConfiguration->interface_count; j++) {
+		usb_interface_list* list = &fCurrentConfiguration->interface[j];
+		addr_t first = (addr_t)list->alt;
+		if (list->alt == NULL || address < first
+			|| (address - first) % sizeof(usb_interface_info) != 0
+			|| (address - first) / sizeof(usb_interface_info)
+				>= list->alt_count)
+			continue;
+		interfaceList = list;
+		interfaceIndex = j;
+		altIndex = (address - first) / sizeof(usb_interface_info);
+		break;
+	}
+	if (interfaceList == NULL)
+		return B_BAD_VALUE;
+
 	uint8 interfaceNumber = interface->descr->interface_number;
+
 	// Tell the device to set the alternate settings
 	status_t result = fDefaultPipe->SendRequest(
 		USB_REQTYPE_INTERFACE_OUT | USB_REQTYPE_STANDARD,
@@ -721,16 +789,13 @@ Device::SetAltInterface(const usb_interface_info* interface)
 		return result;
 
 	// Clear the no longer active endpoints
-	ClearEndpoints(interfaceNumber);
+	ClearEndpoints(interfaceIndex);
 
 	// Update the active pointer of the interface list
-	usb_interface_list* interfaceList
-		= &fCurrentConfiguration->interface[interfaceNumber];
-	interfaceList->active
-		= &interfaceList->alt[interface->descr->alternate_setting];
+	interfaceList->active = &interfaceList->alt[altIndex];
 
 	// Initialize the new endpoints
-	InitEndpoints(interfaceNumber);
+	InitEndpoints(interfaceIndex);
 	return result;
 }
 

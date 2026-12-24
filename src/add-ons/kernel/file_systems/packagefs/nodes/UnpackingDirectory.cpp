@@ -182,6 +182,13 @@ UnpackingDirectory::WillBeFirstPackageNode(PackageNode* packageNode) const
 void
 UnpackingDirectory::PrepareForRemoval()
 {
+	// VFSUninit() won't find the package directory anymore: give back now
+	// what VFSInit() took for it, a reference to its package and an open of
+	// the package file. Otherwise the package, with all its nodes, would
+	// stay as long as the volume is mounted.
+	if (IsKnownToVFS())
+		NodeUninitVFS(fPackageDirectories.Head(), fFlags);
+
 	fPackageDirectories.MakeEmpty();
 }
 

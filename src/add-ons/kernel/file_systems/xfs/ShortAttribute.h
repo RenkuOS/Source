@@ -44,6 +44,7 @@ private:
 			uint32				_DataLength(AShortFormEntry* entry);
 
 			AShortFormEntry*	_FirstEntry();
+			bool				_EntryFits(AShortFormEntry* entry);
 
 			Inode*				fInode;
 			const char*			fName;

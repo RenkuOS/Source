@@ -519,6 +519,13 @@ static const Translation kTranslations[] = {
 	"Kevin Adams\n" \
 	"\n"
 
+#define kRenkuOSCurrentContributors \
+	"Alan Shearer\n" \
+	"Ian Dumych\n" \
+	"Jimmy Shaka\n" \
+	"Michiel van Dijk\n" \
+	"\n"
+
 #define kCurrentMaintainers \
 	"Pascal R. G. Abresch\n" \
 	"Máximo Castañeda\n" \

@@ -300,7 +300,34 @@ BaseTranslator::identify_bits_header(BPositionIO *inSource,
 		header.colors != B_CMYA32 &&
 		header.colors != B_CMY24)
 		return B_NO_TRANSLATOR;
-	if (header.rowBytes * (header.bounds.Height() + 1) != header.dataSize)
+
+	// The bounds must be whole numbers in a range where floats are exact;
+	// the comparisons are written so that NaN fails them.
+	const float kMaxCoordinate = 1 << 24;
+	const float coordinates[4] = { header.bounds.left, header.bounds.top,
+		header.bounds.right, header.bounds.bottom };
+	for (int32 i = 0; i < 4; i++) {
+		if (!(coordinates[i] >= -kMaxCoordinate
+				&& coordinates[i] <= kMaxCoordinate)
+			|| (float)(int32)coordinates[i] != coordinates[i])
+			return B_NO_TRANSLATOR;
+	}
+	int64 width = (int64)header.bounds.right - (int64)header.bounds.left + 1;
+	int64 height = (int64)header.bounds.bottom - (int64)header.bounds.top + 1;
+	if (width < 1 || height < 1)
+		return B_NO_TRANSLATOR;
+
+	// A row must hold all of its pixels, and the rows the data
+	size_t pixelChunk;
+	size_t pixelsPerChunk;
+	if (get_pixel_size_for(header.colors, &pixelChunk, NULL,
+			&pixelsPerChunk) != B_OK || pixelChunk == 0 || pixelsPerChunk == 0)
+		return B_NO_TRANSLATOR;
+	uint64 minRowBytes = (width + pixelsPerChunk - 1) / pixelsPerChunk
+		* pixelChunk;
+	if (header.rowBytes < minRowBytes)
+		return B_NO_TRANSLATOR;
+	if ((uint64)header.rowBytes * height != header.dataSize)
 		return B_NO_TRANSLATOR;
 
 	if (outInfo) {

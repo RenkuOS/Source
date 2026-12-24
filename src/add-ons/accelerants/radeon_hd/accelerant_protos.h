@@ -24,12 +24,17 @@ void spin(bigtime_t delay);
 
 // general
 status_t radeon_init_accelerant(int fd);
+sem_id radeon_accelerant_retrace_semaphore(void);
+void radeon_retrace_init(void);
+void radeon_retrace_uninit(void);
 void radeon_uninit_accelerant(void);
 status_t radeon_get_accelerant_device_info(accelerant_device_info* di);
 
 // modes & constraints
 uint32 radeon_accelerant_mode_count(void);
 status_t radeon_get_mode_list(display_mode* dm);
+status_t radeon_propose_display_mode(display_mode* target,
+	const display_mode* low, const display_mode* high);
 status_t radeon_set_display_mode(display_mode* mode);
 status_t radeon_get_display_mode(display_mode* currentMode);
 status_t radeon_get_preferred_mode(display_mode* preferredMode);

@@ -246,6 +246,11 @@ class KPPPInterface : public KPPPLayer {
 		
 		status_t StackControl(uint32 op, void *data);
 			// stack routes ioctls to interface
+		status_t _ControlInterface(const ppp_control_info& control,
+			bool fromUser);
+			// one ppp_control_info, its pointers checked and copied
+		status_t _InterfaceControl(uint32 op, void *data, size_t length);
+			// the interface ops, on kernel memory only
 		status_t StackControlEachHandler(uint32 op, void *data);
 			// this calls StackControl() with the given parameters for each handler
 		

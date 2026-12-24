@@ -89,8 +89,14 @@ public:
 			// normally used after cloning a PackageFileHeapReader only
 			void				SetErrorOutput(BErrorOutput* errorOutput)
 									{ fErrorOutput = errorOutput; }
+#if defined(_BOOT_MODE)
+			void				SetFile(BPositionIO* file)
+									{ fFile = file;
+									  fCachedChunkIndex = kNoCachedChunk; }
+#else
 			void				SetFile(BPositionIO* file)
 									{ fFile = file; }
+#endif
 
 	// BAbstractBufferedDataReader
 	virtual	status_t			ReadDataToOutput(off_t offset,
@@ -101,6 +107,9 @@ public:
 #if defined(_KERNEL_MODE)
 	static	void*				sQuadChunkCache;
 	static	void*				sQuadChunkFallbackBuffer;
+#endif
+#if defined(_BOOT_MODE)
+	static	const size_t		kNoCachedChunk = ~(size_t)0;
 #endif
 
 protected:
@@ -127,6 +136,12 @@ protected:
 			uint64				fCompressedHeapSize;
 			uint64				fUncompressedHeapSize;
 			DecompressionAlgorithmOwner* fDecompressionAlgorithm;
+#if defined(_BOOT_MODE)
+			void*				fChunkBuffers;
+									// compressed and uncompressed chunk buffer
+			size_t				fCachedChunkIndex;
+									// chunk in the uncompressed buffer
+#endif
 };
 
 

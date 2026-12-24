@@ -68,6 +68,22 @@ enum {
 	B_MULTI_SET_MODE				/* set a new mode (int32 * arg) */
 };
 
+/* The buffer length, in frames, that a B_MULTI_GET_BUFFERS request of
+   request_frames would give at the current format, without changing
+   anything. A driver rounds a requested length to what its hardware can run
+   (usb_audio: whole milliseconds, capped by the host controller's schedule),
+   so a menu of nominal lengths would otherwise label most of them wrongly. A
+   driver that does not know the opcode fails it, and the caller goes on as
+   before. The value is the one Media-OS uses for the same request, so that
+   drivers and add-ons of either answer each other. */
+#define B_MULTI_GET_BUFFER_FRAMES	0x4d4f5301
+
+typedef struct multi_buffer_frames {
+	uint32	request_frames;		/* in: as for request_*_buffer_size */
+	uint32	playback_frames;	/* out: 0 if there is no playback stream */
+	uint32	record_frames;		/* out: 0 if there is no record stream */
+} multi_buffer_frames;
+
 /* sample rate values */
 /* various fixed sample rates we support (for hard-sync clocked values) */
 #define B_SR_8000 0x1

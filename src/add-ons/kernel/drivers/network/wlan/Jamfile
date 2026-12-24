@@ -1,8 +1,11 @@
 SubDir HAIKU_TOP src add-ons kernel drivers network wlan ;
 
+SubInclude HAIKU_TOP src add-ons kernel drivers network wlan broadcom43xxn ;
+
 # FreeBSD drivers
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan aironetwifi ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan atheroswifi ;
+SubInclude HAIKU_TOP src add-ons kernel drivers network wlan atheros10kwifi ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan broadcom43xx ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan iprowifi2100 ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan iprowifi2200 ;
@@ -14,6 +17,9 @@ SubInclude HAIKU_TOP src add-ons kernel drivers network wlan ralinkwifi ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan realtekwifi ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan realtekwifi8187 ;
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan zydwifi1211 ;
+
+# Native drivers
+SubInclude HAIKU_TOP src add-ons kernel drivers network wlan brcmfmac ;
 
 # OpenBSD drivers
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan iaxwifi200 ;

@@ -3,3 +3,11 @@ SubDir HAIKU_TOP src tests system libroot posix string ;
 SimpleTest compare_test
 	: compare_test.cpp
 ;
+
+SimpleTest memcpy_test
+	: memcpy_test.c
+;
+
+SimpleTest string_test
+	: string_test.c
+;

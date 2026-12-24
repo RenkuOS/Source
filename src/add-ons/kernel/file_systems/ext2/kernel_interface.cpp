@@ -15,6 +15,7 @@
 #include <fs_cache.h>
 #include <fs_info.h>
 #include <io_requests.h>
+#include <kernel.h>
 #include <NodeMonitor.h>
 #include <util/AutoLock.h>
 
@@ -75,11 +76,13 @@ ext2_scan_partition(int fd, partition_data *partition, void *_cookie)
 	partition->status = B_PARTITION_VALID;
 	partition->flags |= B_PARTITION_FILE_SYSTEM;
 	partition->content_size = cookie->super_block.NumBlocks(
-		(cookie->super_block.CompatibleFeatures()
+		(cookie->super_block.IncompatibleFeatures()
 			& EXT2_INCOMPATIBLE_FEATURE_64BIT) != 0)
 			<< cookie->super_block.BlockShift();
 	partition->block_size = 1UL << cookie->super_block.BlockShift();
-	partition->content_name = strdup(cookie->super_block.name);
+	// the on-disk name does not need to be null terminated
+	partition->content_name = strndup(cookie->super_block.name,
+		sizeof(cookie->super_block.name));
 	if (partition->content_name == NULL)
 		return B_NO_MEMORY;
 
@@ -150,7 +153,10 @@ ext2_read_fs_info(fs_volume* _volume, struct fs_info* info)
 	info->free_blocks = volume->NumFreeBlocks();
 
 	// Volume name
-	strlcpy(info->volume_name, volume->Name(), sizeof(info->volume_name));
+	// the on-disk name does not need to be null terminated
+	size_t nameLength = strnlen(volume->Name(), EXT2_VOLUME_NAME_LENGTH);
+	memcpy(info->volume_name, volume->Name(), nameLength);
+	info->volume_name[nameLength] = '\0';
 
 	// File system name
 	if (volume->HasExtentsFeature())
@@ -389,9 +395,12 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 		if (status != B_OK)
 			return status;
 
-		if (block > volume->NumBlocks()) {
-			panic("ext2_get_file_map() found block %" B_PRIu64 " for offset %"
+		// 'block' is 0 for sparse blocks
+		if (count == 0 || (block != 0 && (block >= volume->NumBlocks()
+				|| count > volume->NumBlocks() - block))) {
+			ERROR("ext2_get_file_map() found block %" B_PRIu64 " for offset %"
 				B_PRIdOFF "\n", block, offset);
+			return B_BAD_DATA;
 		}
 
 		off_t blockOffset = block << volume->BlockShift();
@@ -481,74 +490,62 @@ ext2_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 
 	Volume* volume = (Volume*)_volume->private_volume;
 	switch (cmd) {
-		case 56742:
-		{
-			TRACE("ioctl: Test the block allocator\n");
-			// Test the block allocator
-			TRACE("ioctl: Creating transaction\n");
-			Transaction transaction(volume->GetJournal());
-			TRACE("ioctl: Creating cached block\n");
-			CachedBlock cached(volume);
-			uint32 blocksPerGroup = volume->BlocksPerGroup();
-			uint32 blockSize  = volume->BlockSize();
-			uint32 firstBlock = volume->FirstDataBlock();
-			fsblock_t start = 0;
-			uint32 group = 0;
-			uint32 length;
-
-			TRACE("ioctl: blocks per group: %" B_PRIu32 ", block size: %"
-				B_PRIu32 ", first block: %" B_PRIu32 ", start: %" B_PRIu64
-				", group: %" B_PRIu32 "\n", blocksPerGroup,
-				blockSize, firstBlock, start, group);
-
-			while (volume->AllocateBlocks(transaction, 1, 2048, group, start,
-					length) == B_OK) {
-				TRACE("ioctl: Allocated blocks in group %" B_PRIu32 ": %"
-					B_PRIu64 "-%" B_PRIu64 "\n", group, start, start + length);
-				off_t blockNum = start + group * blocksPerGroup - firstBlock;
-
-				for (uint32 i = 0; i < length; ++i) {
-					uint8* block = cached.SetToWritable(transaction, blockNum);
-					memset(block, 0, blockSize);
-					blockNum++;
-				}
-
-				TRACE("ioctl: Blocks cleared\n");
-
-				transaction.Done();
-				transaction.Start(volume->GetJournal());
-			}
-
-			TRACE("ioctl: Done\n");
-
-			return B_OK;
-		}
-
 		case FIOSEEKDATA:
 		case FIOSEEKHOLE:
 		{
-			off_t* offset = (off_t*)buffer;
+			// lseek() passes a kernel buffer, while an ioctl() from userland
+			// passes a user buffer that must not be accessed directly
+			if (buffer == NULL)
+				return B_BAD_VALUE;
+			bool isUser = !IS_KERNEL_ADDRESS(buffer);
+
+			off_t offset;
+			if (isUser) {
+				if (!IS_USER_ADDRESS(buffer)
+					|| user_memcpy(&offset, buffer, sizeof(offset)) != B_OK) {
+					return B_BAD_ADDRESS;
+				}
+			} else
+				memcpy(&offset, buffer, sizeof(offset));
+
 			Inode* inode = (Inode*)_node->private_node;
 
-			if (*offset >= inode->Size())
+			if (offset < 0)
+				return B_BAD_VALUE;
+			if (offset >= inode->Size())
 				return ENXIO;
 
-			while (*offset < inode->Size()) {
+			status_t status = B_OK;
+			bool found = false;
+			while (offset < inode->Size()) {
 				fsblock_t block;
 				uint32 count = 1;
-				status_t status = inode->FindBlock(*offset, block, &count);
+				status = inode->FindBlock(offset, block, &count);
 				if (status != B_OK)
 					return status;
+				if (count == 0)
+					return B_BAD_DATA;
 				if ((block != 0 && cmd == FIOSEEKDATA)
 					|| (block == 0 && cmd == FIOSEEKHOLE)) {
-					return B_OK;
+					found = true;
+					break;
 				}
-				*offset += count * volume->BlockSize();
+				offset += (off_t)count * volume->BlockSize();
 			}
 
-			if (*offset > inode->Size())
-				*offset = inode->Size();
-			return cmd == FIOSEEKDATA ? ENXIO : B_OK;
+			if (!found) {
+				if (offset > inode->Size())
+					offset = inode->Size();
+				status = cmd == FIOSEEKDATA ? ENXIO : B_OK;
+			}
+
+			if (isUser) {
+				if (user_memcpy(buffer, &offset, sizeof(offset)) != B_OK)
+					return B_BAD_ADDRESS;
+			} else
+				memcpy(buffer, &offset, sizeof(offset));
+
+			return status;
 		}
 	}
 
@@ -1285,17 +1282,22 @@ ext2_read_link(fs_volume *_volume, fs_vnode *_node, char *buffer,
 	if (!inode->IsSymLink())
 		return B_BAD_VALUE;
 
+	if (inode->Size() < 0)
+		return B_BAD_DATA;
+
+	// never read more than fits into the buffer
+	size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
+		*_bufferSize);
+
 	if (inode->Size() > EXT2_SHORT_SYMLINK_LENGTH) {
+		if (!inode->HasFileCache())
+			return B_BAD_DATA;
 		status_t result = inode->ReadAt(0, reinterpret_cast<uint8*>(buffer),
-			_bufferSize);
+			&bytesToCopy);
 		if (result != B_OK)
 			return result;
-	} else {
-		size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
-			*_bufferSize);
-
+	} else
 		memcpy(buffer, inode->Node().symlink, bytesToCopy);
-	}
 
 	*_bufferSize = inode->Size();
 	return B_OK;
@@ -1551,17 +1553,25 @@ ext2_read_attr_dir(fs_volume* _volume, fs_vnode* _node,
 	Attribute attribute(inode);
 	TRACE("%s()\n", __FUNCTION__);
 
-	size_t length = bufferSize;
+	*_num = 0;
+
+	// there must be room for the dirent header and at least a one character
+	// name, including its terminating null byte
+	if (bufferSize < offsetof(struct dirent, d_name) + 2)
+		return B_BUFFER_OVERFLOW;
+
+	size_t length = bufferSize - offsetof(struct dirent, d_name);
 	status_t status = attribute.Find(index);
-	if (status == B_ENTRY_NOT_FOUND) {
-		*_num = 0;
+	if (status == B_ENTRY_NOT_FOUND)
 		return B_OK;
-	} else if (status != B_OK)
+	else if (status != B_OK)
 		return status;
 
 	status = attribute.GetName(dirent->d_name, &length);
+	if (status == ENOBUFS)
+		return B_BUFFER_OVERFLOW;
 	if (status != B_OK)
-		return B_OK;
+		return status;
 
 	Volume* volume = (Volume*)_volume->private_volume;
 

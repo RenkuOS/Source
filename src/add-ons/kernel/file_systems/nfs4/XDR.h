@@ -42,6 +42,7 @@ public:
 	inline	void			SetPosition(Position position);
 
 	inline	int				Size() const;
+			uint32			BytesLeft() const;
 
 			int32			GetInt();
 			uint32			GetUInt();
@@ -55,6 +56,8 @@ public:
 			const void*		GetOpaque(uint32* size);
 
 	inline	bool			IsEOF() const;
+
+	static	const uint32	kMaxStringLength = 65536;
 
 private:
 			bool			fEOF;

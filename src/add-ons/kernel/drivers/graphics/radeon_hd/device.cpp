@@ -97,6 +97,61 @@ getset_register(int argc, char** argv)
 #endif	// DEBUG_COMMANDS
 
 
+//	#pragma mark - Shared device state
+
+
+/*!	Takes a reference to the device's shared state (registers, frame
+	buffer, shared info), bringing it up on the first one. Used by the
+	display node and the render node alike.
+*/
+status_t
+radeon_hd_acquire_device(radeon_info& info)
+{
+	mutex_lock(&gLock);
+
+	if (info.open_count == 0) {
+		// This device hasn't been initialized yet, so we
+		// allocate needed resources and initialize the structure
+		info.init_status = radeon_hd_init(info);
+		if (info.init_status == B_OK) {
+#ifdef DEBUG_COMMANDS
+			add_debugger_command("radeonhd_reg", getset_register,
+				"dumps or sets the specified radeon_hd register");
+#endif
+		}
+	}
+
+	status_t status = info.init_status;
+	if (status == B_OK)
+		info.open_count++;
+	else
+		ERROR("%s: initialization failed!\n", __func__);
+
+	mutex_unlock(&gLock);
+
+	return status;
+}
+
+
+void
+radeon_hd_release_device(radeon_info& info)
+{
+	mutex_lock(&gLock);
+
+	if (info.open_count-- == 1) {
+		// release info structure
+		info.init_status = B_NO_INIT;
+		radeon_hd_uninit(info);
+
+#ifdef DEBUG_COMMANDS
+		remove_debugger_command("radeonhd_reg", getset_register);
+#endif
+	}
+
+	mutex_unlock(&gLock);
+}
+
+
 //	#pragma mark - Device Hooks
 
 
@@ -121,29 +176,11 @@ device_open(const char* name, uint32 /*flags*/, void** _cookie)
 
 	radeon_info* info = gDeviceInfo[id];
 
-	mutex_lock(&gLock);
-
-	if (info->open_count == 0) {
-		// This device hasn't been initialized yet, so we
-		// allocate needed resources and initialize the structure
-		info->init_status = radeon_hd_init(*info);
-		if (info->init_status == B_OK) {
-#ifdef DEBUG_COMMANDS
-			add_debugger_command("radeonhd_reg", getset_register,
-				"dumps or sets the specified radeon_hd register");
-#endif
-		}
-	}
-
-	if (info->init_status == B_OK) {
-		info->open_count++;
+	status_t status = radeon_hd_acquire_device(*info);
+	if (status == B_OK)
 		*_cookie = info;
-	} else
-		ERROR("%s: initialization failed!\n", __func__);
 
-	mutex_unlock(&gLock);
-
-	return info->init_status;
+	return status;
 }
 
 
@@ -160,19 +197,7 @@ device_free(void* data)
 {
 	struct radeon_info* info = (radeon_info*)data;
 
-	mutex_lock(&gLock);
-
-	if (info->open_count-- == 1) {
-		// release info structure
-		info->init_status = B_NO_INIT;
-		radeon_hd_uninit(*info);
-
-#ifdef DEBUG_COMMANDS
-        remove_debugger_command("radeonhd_reg", getset_register);
-#endif
-	}
-
-	mutex_unlock(&gLock);
+	radeon_hd_release_device(*info);
 	return B_OK;
 }
 

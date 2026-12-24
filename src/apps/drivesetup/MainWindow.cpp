@@ -1,5 +1,5 @@
 /*
- * Copyright 2002-2013 Haiku, Inc. All rights reserved.
+ * Copyright 2002-2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT license.
  *
  * Authors:
@@ -57,6 +57,7 @@
 #include "DiskView.h"
 #include "InitParametersPanel.h"
 #include "PartitionList.h"
+#include "ResizeParametersPanel.h"
 #include "Support.h"
 
 
@@ -71,6 +72,7 @@ enum {
 	MSG_FORMAT					= 'frmt',
 	MSG_CREATE					= 'crtp',
 	MSG_CHANGE					= 'chgp',
+	MSG_RESIZE					= 'rsiz',
 	MSG_INITIALIZE				= 'init',
 	MSG_DELETE					= 'delt',
 	MSG_EJECT					= 'ejct',
@@ -291,6 +293,67 @@ private:
 };
 
 
+/*!	Returns the size the partition would have if it took all of the free
+	space directly after it in its parent. The device must have been prepared
+	for modifications.
+*/
+static off_t
+size_with_free_space_after(BPartition* partition)
+{
+	BPartition* parent = partition->Parent();
+	off_t end = partition->Offset() + partition->Size();
+	if (parent == NULL)
+		return partition->Size();
+
+	BPartitioningInfo info;
+	if (parent->GetPartitioningInfo(&info) != B_OK)
+		return partition->Size();
+
+	// find the first free space at or after the end of the partition
+	off_t spaceOffset = -1;
+	off_t spaceSize = 0;
+	for (int32 i = 0; i < info.CountPartitionableSpaces(); i++) {
+		off_t offset;
+		off_t size;
+		if (info.GetPartitionableSpaceAt(i, &offset, &size) != B_OK)
+			continue;
+		if (offset >= end && (spaceOffset < 0 || offset < spaceOffset)) {
+			spaceOffset = offset;
+			spaceSize = size;
+		}
+	}
+	if (spaceOffset < 0)
+		return partition->Size();
+
+	// it only counts if no other partition lies in between
+	for (int32 i = 0; i < parent->CountChildren(); i++) {
+		BPartition* child = parent->ChildAt(i);
+		if (child != partition && child->Offset() >= end
+			&& child->Offset() < spaceOffset) {
+			return partition->Size();
+		}
+	}
+
+	return spaceOffset + spaceSize - partition->Offset();
+}
+
+
+/*!	Returns the smallest size ValidateResize() reports for the partition, or
+	its current size if it cannot shrink.
+*/
+static off_t
+minimum_resize_size(BPartition* partition)
+{
+	off_t size = 0;
+	if (partition->ValidateResize(&size) == B_OK && size > 0
+		&& size <= partition->Size()) {
+		return size;
+	}
+
+	return partition->Size();
+}
+
+
 // #pragma mark -
 
 
@@ -323,6 +386,8 @@ MainWindow::MainWindow()
 	fChangeMenuItem = new BMenuItem(
 		B_TRANSLATE("Change parameters" B_UTF8_ELLIPSIS),
 		new BMessage(MSG_CHANGE));
+	fResizeMenuItem = new BMenuItem(B_TRANSLATE("Resize" B_UTF8_ELLIPSIS),
+		new BMessage(MSG_RESIZE));
 	fDeleteMenuItem = new BMenuItem(B_TRANSLATE("Delete"),
 		new BMessage(MSG_DELETE), 'D');
 
@@ -369,6 +434,7 @@ MainWindow::MainWindow()
 	fPartitionMenu->AddItem(fFormatMenu);
 
 	fPartitionMenu->AddItem(fChangeMenuItem);
+	fPartitionMenu->AddItem(fResizeMenuItem);
 	fPartitionMenu->AddItem(fDeleteMenuItem);
 
 	fPartitionMenu->AddSeparatorItem();
@@ -410,6 +476,8 @@ MainWindow::MainWindow()
 	fChangeContextMenuItem = new BMenuItem(
 		B_TRANSLATE("Change parameters" B_UTF8_ELLIPSIS),
 		new BMessage(MSG_CHANGE));
+	fResizeContextMenuItem = new BMenuItem(
+		B_TRANSLATE("Resize" B_UTF8_ELLIPSIS), new BMessage(MSG_RESIZE));
 	fDeleteContextMenuItem = new BMenuItem(B_TRANSLATE("Delete"),
 		new BMessage(MSG_DELETE), 'D');
 	fMountContextMenuItem = new BMenuItem(B_TRANSLATE("Mount"),
@@ -423,6 +491,7 @@ MainWindow::MainWindow()
 	fContextMenu->AddItem(fCreateContextMenuItem);
 	fContextMenu->AddItem(fFormatContextMenuItem);
 	fContextMenu->AddItem(fChangeContextMenuItem);
+	fContextMenu->AddItem(fResizeContextMenuItem);
 	fContextMenu->AddItem(fDeleteContextMenuItem);
 	fContextMenu->AddSeparatorItem();
 	fContextMenu->AddItem(fMountContextMenuItem);
@@ -458,15 +527,24 @@ MainWindow::MainWindow()
 	BNode node(&info.ref);
 	if (BIconUtils::GetVectorIcon(&node, "BEOS:ICON", &icon) == B_OK)
 		fNotification->SetIcon(&icon);
+}
 
-	status_t status = fDiskDeviceRoster.StartWatching(BMessenger(this));
-	if (status != B_OK) {
+
+thread_id
+MainWindow::Run()
+{
+	thread_id thread = BWindow::Run();
+
+	status_t result = fDiskDeviceRoster.StartWatching(BMessenger(this));
+	if (result != B_OK) {
 		fprintf(stderr, "Failed to start watching for device changes: %s\n",
-			strerror(status));
+			strerror(result));
 	}
 
 	// visit all disks in the system and show their contents
+	LockLooper();
 	_ScanDrives();
+	UnlockLooper();
 
 	// If DeskBar isn't running, DriveSetup was probably started from Installer.
 	// Make sure to show on all workspaces, so the window doesn't disappear when using the
@@ -477,6 +555,8 @@ MainWindow::MainWindow()
 		SetFlags(Flags() | B_NOT_MINIMIZABLE);
 		SetWorkspaces(B_ALL_WORKSPACES);
 	}
+
+	return thread;
 }
 
 
@@ -526,6 +606,10 @@ MainWindow::MessageReceived(BMessage* message)
 
 		case MSG_CHANGE:
 			_ChangeParameters(fCurrentDisk, fCurrentPartitionID);
+			break;
+
+		case MSG_RESIZE:
+			_Resize(fCurrentDisk, fCurrentPartitionID);
 			break;
 
 		case MSG_DELETE:
@@ -596,16 +680,26 @@ MainWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_REFS_RECEIVED:
 		case MSG_REGISTER:
 		{
-			entry_ref entryRef;
-			message->FindRef("refs", &entryRef);
-			BEntry entry(&entryRef);
+			BEntry entry;
 			BPath path;
-			if (entry.GetPath(&path) == B_OK) {
-				RegisterFileDiskDevice(path.Path());
-				break;
+			entry_ref ref;
+			status_t result = B_ERROR;
+
+			int32 i = 0;
+			while (message->FindRef("refs", i++, &ref) == B_OK) {
+				entry.SetTo(&ref, true);
+				if (entry.GetPath(&path) == B_OK) {
+					result = RegisterFileDiskDevice(path.Path());
+					if (result == B_OK && message->what == MSG_REGISTER)
+						break; // out of while loop
+				}
 			}
+
+			if (result == B_OK || message->what != MSG_REGISTER)
+				break; // out of switch case
 
 			if (fRegisterFilePanel == NULL) {
 				fRegisterFilePanel = new(std::nothrow) BFilePanel(B_OPEN_PANEL,
@@ -630,9 +724,9 @@ MainWindow::MessageReceived(BMessage* message)
 		}
 		case MSG_WRITE:
 		{
-			entry_ref entryRef;
-			message->FindRef("refs", &entryRef);
-			BEntry entry(&entryRef);
+			entry_ref ref;
+			message->FindRef("refs", &ref);
+			BEntry entry(&ref);
 			BPath path;
 			if (entry.GetPath(&path) == B_OK) {
 				BMessage* msg = new BMessage();
@@ -687,9 +781,9 @@ MainWindow::MessageReceived(BMessage* message)
 		{
 			BMessage* msg = new BMessage();
 
-			entry_ref entryRef;
-			message->FindRef("directory", &entryRef);
-			BEntry entry(&entryRef);
+			entry_ref ref;
+			message->FindRef("directory", &ref);
+			BEntry entry(&ref);
 			BPath path;
 			entry.GetPath(&path);
 			msg->AddString("targetfolder", path.Path());
@@ -730,24 +824,6 @@ MainWindow::MessageReceived(BMessage* message)
 		case MSG_UPDATE_ZOOM_LIMITS:
 			_UpdateWindowZoomLimits();
 			break;
-
-		case B_REFS_RECEIVED:
-		{
-			entry_ref ref;
-			int32 i = 0;
-
-			while (message->FindRef("refs", i++, &ref) == B_OK) {
-				BEntry entry(&ref, true);
-				BPath path(&entry);
-				BNode node(&entry);
-
-				if (node.IsFile()) {
-					if (entry.GetPath(&path) == B_OK)
-						RegisterFileDiskDevice(path.Path());
-				}
-			}
-			break;
-		}
 
 		default:
 			BWindow::MessageReceived(message);
@@ -1349,6 +1425,15 @@ MainWindow::_UpdateMenus(BDiskDevice* disk,
 			fChangeMenuItem->SetEnabled(writable && canChangeParameters);
 			fChangeContextMenuItem->SetEnabled(writable && canChangeParameters);
 
+			bool canResize = false;
+			if (prepared && writable && !partition->IsDevice()) {
+				bool whileMounted = false;
+				canResize = partition->CanResize(NULL, &whileMounted)
+					&& (!partition->IsMounted() || whileMounted);
+			}
+			fResizeMenuItem->SetEnabled(canResize);
+			fResizeContextMenuItem->SetEnabled(canResize);
+
 			fDeleteMenuItem->SetEnabled(notMountedAndWritable
 				&& !partition->IsDevice());
 			fDeleteContextMenuItem->SetEnabled(notMountedAndWritable
@@ -1376,12 +1461,14 @@ MainWindow::_UpdateMenus(BDiskDevice* disk,
 		} else {
 			fDeleteMenuItem->SetEnabled(false);
 			fChangeMenuItem->SetEnabled(false);
+			fResizeMenuItem->SetEnabled(false);
 			fMountMenuItem->SetEnabled(false);
 			fFormatMenu->SetEnabled(false);
 			fDiskInitMenu->SetEnabled(false);
 
 			fDeleteContextMenuItem->SetEnabled(false);
 			fChangeContextMenuItem->SetEnabled(false);
+			fResizeContextMenuItem->SetEnabled(false);
 			fMountContextMenuItem->SetEnabled(false);
 			fFormatContextMenuItem->SetEnabled(false);
 		}
@@ -1397,10 +1484,12 @@ MainWindow::_UpdateMenus(BDiskDevice* disk,
 	if (selectedPartition < 0) {
 		fDeleteMenuItem->SetEnabled(false);
 		fChangeMenuItem->SetEnabled(false);
+		fResizeMenuItem->SetEnabled(false);
 		fMountMenuItem->SetEnabled(false);
 
 		fDeleteContextMenuItem->SetEnabled(false);
 		fChangeContextMenuItem->SetEnabled(false);
+		fResizeContextMenuItem->SetEnabled(false);
 		fMountContextMenuItem->SetEnabled(false);
 	}
 }
@@ -1602,9 +1691,10 @@ MainWindow::_Initialize(BDiskDevice* disk, partition_id selectedPartition,
 			BAlert* rawAlert = new BAlert("raw disk",
 				B_TRANSLATE("Formatting the whole disk leaves it without a "
 					"partition table, which EFI firmware cannot boot from.\n\n"
-					"Set the disk up for booting Haiku instead? That writes a "
-					"GUID partition table, a 64 MiB EFI system partition for "
-					"the boot loader, and gives the rest to Be File System.\n\n"
+					"Set the disk up for booting RenkuOS instead? That "
+					"writes a GUID partition table, a 64 MiB EFI system "
+					"partition for the boot loader, and gives the rest to Be "
+					"File System.\n\n"
 					"Either way, everything on the disk is lost."),
 				B_TRANSLATE("Set up for booting"),
 				B_TRANSLATE("Format the whole disk"), B_TRANSLATE("Cancel"),
@@ -1770,7 +1860,7 @@ MainWindow::_Initialize(BDiskDevice* disk, partition_id selectedPartition,
 			if (strcmp(diskSystem.PrettyName(), kPartitionTypeEFI) == 0
 				&& partition != NULL && partition->IsDevice()) {
 				BAlert* layoutAlert = new BAlert("boot layout",
-					B_TRANSLATE("Set this disk up for booting Haiku?\n\n"
+					B_TRANSLATE("Set this disk up for booting RenkuOS?\n\n"
 						"This creates a 64 MiB EFI system partition for the "
 						"boot loader, and gives the rest of the disk to a Be "
 						"File System partition to install onto.\n\n"
@@ -1931,7 +2021,7 @@ MainWindow::_CreateBootLayout(BDiskDevice* disk)
 	// Two passes over the same two partitions: create them, then format
 	// them. A partition cannot be given a file system before it exists.
 	const char* types[2] = { kEfiPartitionType, kPartitionTypeBFS };
-	const char* names[2] = { "EFI", "Haiku" };
+	const char* names[2] = { "EFI", "RenkuOS" };
 
 	for (int32 pass = 0; pass < 2; pass++) {
 		off_t wanted = pass == 0 ? kEfiPartitionSize : -1;
@@ -2010,7 +2100,7 @@ MainWindow::_CreateBootLayout(BDiskDevice* disk)
 		if (status != B_OK) {
 			_DisplayPartitionError(pass == 0
 				? B_TRANSLATE("Could not create the EFI system partition.")
-				: B_TRANSLATE("Could not create the Haiku partition."),
+				: B_TRANSLATE("Could not create the RenkuOS partition."),
 				NULL, status);
 			_ScanDrives();
 			return;
@@ -2034,7 +2124,7 @@ MainWindow::_CreateBootLayout(BDiskDevice* disk)
 			name = "EFI";
 		} else if (strcmp(child->Type(), kPartitionTypeBFS) == 0) {
 			diskSystem = kPartitionTypeBFS;
-			name = "Haiku";
+			name = "RenkuOS";
 		} else
 			continue;
 
@@ -2083,8 +2173,8 @@ MainWindow::_CreateBootLayout(BDiskDevice* disk)
 	}
 
 	_DisplayPartitionError(B_TRANSLATE("The disk is ready. The boot loader is "
-		"already on the EFI partition, so installing onto the Haiku partition "
-		"is all that is left."));
+		"already on the EFI partition, so installing onto the RenkuOS "
+		"partition is all that is left."));
 
 	_ScanDrives();
 }
@@ -2369,6 +2459,148 @@ MainWindow::_ChangeParameters(BDiskDevice* disk, partition_id selectedPartition)
 		_DisplayPartitionError(B_TRANSLATE("Failed to change the parameters "
 			"of the partition. No changes have been written to disk."), NULL,
 			status);
+		return;
+	}
+
+	_ScanDrives();
+	fDiskView->ForceUpdate();
+}
+
+
+void
+MainWindow::_Resize(BDiskDevice* disk, partition_id selectedPartition)
+{
+	if (disk == NULL || selectedPartition < 0) {
+		_DisplayPartitionError(B_TRANSLATE("You need to select a partition "
+			"entry from the list."));
+		return;
+	}
+
+	if (disk->IsReadOnly()) {
+		_DisplayPartitionError(B_TRANSLATE("The selected disk is read-only."));
+		return;
+	}
+
+	BPartition* partition = disk->FindDescendant(selectedPartition);
+	if (partition == NULL) {
+		_DisplayPartitionError(B_TRANSLATE("Unable to find the selected "
+			"partition by ID."));
+		return;
+	}
+
+	ModificationPreparer modificationPreparer(disk);
+	status_t status = modificationPreparer.ModificationStatus();
+	if (status != B_OK) {
+		_DisplayPartitionError(B_TRANSLATE("There was an error preparing the "
+			"disk for modifications."), NULL, status);
+		return;
+	}
+
+	bool whileMounted = false;
+	if (!partition->CanResize(NULL, &whileMounted)) {
+		_DisplayPartitionError(B_TRANSLATE("The partition %s cannot be "
+			"resized."), partition);
+		return;
+	}
+	if (partition->IsMounted() && !whileMounted) {
+		_DisplayPartitionError(B_TRANSLATE("The partition %s cannot be "
+			"resized while it is mounted. Unmount it first."), partition);
+		return;
+	}
+
+	off_t currentSize = partition->Size();
+
+	// If not even the current size is accepted, the disk systems cannot
+	// actually resize this partition
+	off_t validatedSize = currentSize;
+	status = partition->ValidateResize(&validatedSize);
+	if (status != B_OK) {
+		_DisplayPartitionError(B_TRANSLATE("The partition %s cannot be "
+			"resized."), partition, status);
+		return;
+	}
+
+	off_t minSize = minimum_resize_size(partition);
+	off_t maxSize = size_with_free_space_after(partition);
+
+	// Let the disk systems round the maximum down to what they support
+	off_t validatedMaxSize = maxSize;
+	if (partition->ValidateResize(&validatedMaxSize) == B_OK
+		&& validatedMaxSize >= currentSize && validatedMaxSize <= maxSize) {
+		maxSize = validatedMaxSize;
+	}
+
+	if (minSize >= maxSize) {
+		_DisplayPartitionError(B_TRANSLATE("There is no room to resize the "
+			"partition %s. To grow a partition, there must be free space "
+			"directly after it."), partition);
+		return;
+	}
+
+	ResizeParametersPanel* panel = new ResizeParametersPanel(this, partition,
+		minSize, maxSize);
+
+	off_t size = currentSize;
+	status = panel->Go(size);
+	if (status != B_OK) {
+		if (status != B_CANCELED) {
+			_DisplayPartitionError(B_TRANSLATE("The panel experienced a "
+				"problem!"), NULL, status);
+		}
+		return;
+	}
+
+	status = partition->ValidateResize(&size);
+	if (status != B_OK) {
+		_DisplayPartitionError(B_TRANSLATE("Validation of the new size "
+			"failed."), NULL, status);
+		return;
+	}
+	if (size == currentSize)
+		return;
+
+	// Warn the user one more time...
+	char oldSizeString[64];
+	char newSizeString[64];
+	BString name = partition->ContentName();
+	if (name.IsEmpty())
+		name = partition->Name();
+	BPath path;
+	if (name.IsEmpty() && partition->GetPath(&path) == B_OK)
+		name = path.Path();
+	// the sizes on their own line, so that they are never wrapped
+	BString text(B_TRANSLATE("Resize the partition \"%name%\"\n"
+		"from %oldSize% to %newSize%?\n\n"
+		"Resizing changes the partition and its file system on the disk. If "
+		"it is interrupted, data on the partition can be lost. Make sure you "
+		"have a backup before you continue."));
+	text.ReplaceFirst("%name%", name);
+	text.ReplaceFirst("%oldSize%",
+		string_for_size(currentSize, oldSizeString, sizeof(oldSizeString)));
+	text.ReplaceFirst("%newSize%",
+		string_for_size(size, newSizeString, sizeof(newSizeString)));
+
+	BAlert* alert = new BAlert("final notice", text.String(),
+		B_TRANSLATE("Cancel"), B_TRANSLATE("Resize"), NULL,
+		B_WIDTH_FROM_WIDEST, B_WARNING_ALERT);
+	alert->SetShortcut(0, B_ESCAPE);
+	int32 choice = alert->Go();
+
+	if (choice != 1)
+		return;
+
+	status = partition->Resize(size);
+	if (status != B_OK) {
+		_DisplayPartitionError(B_TRANSLATE("Could not resize the selected "
+			"partition."), NULL, status);
+		return;
+	}
+
+	status = modificationPreparer.CommitModifications();
+
+	if (status != B_OK) {
+		_DisplayPartitionError(B_TRANSLATE("Failed to resize the "
+			"partition."), NULL, status);
 		return;
 	}
 

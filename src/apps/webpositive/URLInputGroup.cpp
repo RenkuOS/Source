@@ -195,6 +195,11 @@ URLInputGroup::URLTextView::~URLTextView()
 void
 URLInputGroup::URLTextView::MessageReceived(BMessage* message)
 {
+	// Edits that don't come through KeyDown() (paste, cut, clear, drops)
+	// must lock the URL input as well, or a page load in progress
+	// replaces what the user entered.
+	BString previousText = Text();
+
 	switch (message->what) {
 		case MSG_CLEAR:
 			SetText("");
@@ -203,6 +208,13 @@ URLInputGroup::URLTextView::MessageReceived(BMessage* message)
 		default:
 			BTextView::MessageReceived(message);
 			break;
+	}
+
+	if (IsFocus() && !fURLInputGroup->IsURLInputLocked()
+		&& previousText != Text()) {
+		fURLInputGroup->MarkAsInvalid(false);
+		fURLInputGroup->Invalidate();
+		fURLInputGroup->LockURLInput();
 	}
 }
 

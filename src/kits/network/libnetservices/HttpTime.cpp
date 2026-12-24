@@ -46,8 +46,17 @@ static const char* kDateFormats[] = {
 	"%a, %d-%b-%Y %H:%M:%S GMT", // with 4-digit year
 	"%a, %d-%b-%Y %H:%M:%S UTC", // "UTC" timezone
 
-	// asctime
-	"%a %d %b %H:%M:%S %Y"
+	// asctime: "Sun Nov  6 08:49:37 1994"
+	"%a %b %e %H:%M:%S %Y"
+};
+
+// The kDateFormats entry that ToString() writes for each B_HTTP_TIME_FORMAT_*
+// value. A parsed format, by contrast, is the index of the entry that matched.
+static const int8 kOutputFormats[] = {
+	1,	// B_HTTP_TIME_FORMAT_RFC1123: "Sun, 06 Nov 1994 08:49:37 GMT"
+	1,	// B_HTTP_TIME_FORMAT_COOKIE: the same (RFC 6265 section 4.1.1)
+	3,	// B_HTTP_TIME_FORMAT_RFC1036: "Sunday, 06-Nov-94 08:49:37 GMT"
+	7	// B_HTTP_TIME_FORMAT_ASCTIME: "Sun Nov  6 08:49:37 1994"
 };
 
 
@@ -163,8 +172,14 @@ BHttpTime::ToString(int8 format)
 
 	if (format == B_HTTP_TIME_FORMAT_PARSED)
 		format = fDateFormat;
+	else if (format >= 0
+		&& format < (int8)(sizeof(kOutputFormats) / sizeof(kOutputFormats[0])))
+		format = kOutputFormats[format];
+	else
+		format = B_HTTP_TIME_FORMAT_PARSED;
 
-	if (format != B_HTTP_TIME_FORMAT_PARSED) {
+	if (format >= 0
+		&& format < (int8)(sizeof(kDateFormats) / sizeof(kDateFormats[0]))) {
 		static const uint16 kTimetToStringMaxLength = 128;
 		char expirationString[kTimetToStringMaxLength + 1];
 		size_t strLength;

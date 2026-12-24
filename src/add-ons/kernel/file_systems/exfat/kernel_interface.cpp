@@ -86,11 +86,18 @@ exfat_identify_partition(int fd, partition_data* partition, void** _cookie)
 	uint32 clusterSize = blockSize << superBlock.BlocksPerClusterShift();
 	uint64 rootDirectoryOffset = EXFAT_SUPER_BLOCK_OFFSET
 		+ (uint64)superBlock.FirstDataBlock() * blockSize
-		+ (rootDirCluster - 2) * clusterSize;
+		+ (uint64)(rootDirCluster - 2) * clusterSize;
 	struct exfat_entry entry;
 	size_t entrySize = sizeof(struct exfat_entry);
-	for (uint32 i = 0; read_pos(fd, rootDirectoryOffset + i * entrySize,
-			&entry, entrySize) == (ssize_t)entrySize; i++) {
+	// only look at the first cluster of the root directory
+	uint32 entryCount = clusterSize / entrySize;
+	for (uint32 i = 0; i < entryCount
+			&& read_pos(fd, rootDirectoryOffset + (uint64)i * entrySize,
+				&entry, entrySize) == (ssize_t)entrySize; i++) {
+		if (entry.type == 0) {
+			// end of directory
+			break;
+		}
 		if (entry.type == EXFAT_ENTRY_TYPE_NOT_IN_USE
 			|| entry.type == EXFAT_ENTRY_TYPE_LABEL) {
 			if (get_volume_name(&entry, cookie->name, sizeof(cookie->name))

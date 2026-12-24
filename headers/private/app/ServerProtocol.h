@@ -368,7 +368,57 @@ enum {
 	AS_VIEW_CLIP_TO_RECT,
 	AS_VIEW_CLIP_TO_SHAPE,
 
+	// Composited desktop, applies from the next start of app_server
+	AS_SET_COMPOSITED_DESKTOP,
+	AS_GET_COMPOSITED_DESKTOP,
+
+	// What the compositor adds to windows, applies right away
+	AS_SET_COMPOSITED_SHADOWS,
+	AS_GET_COMPOSITED_SHADOWS,
+	AS_SET_COMPOSITED_ROUNDED_CORNERS,
+	AS_GET_COMPOSITED_ROUNDED_CORNERS,
+	AS_SET_COMPOSITED_DRAG_TRANSPARENCY,
+	AS_GET_COMPOSITED_DRAG_TRANSPARENCY,
+
+	// Whether the desktop is composited right now
+	AS_IS_DESKTOP_COMPOSITED,
+	AS_SET_COMPOSITED_WOBBLY_WINDOWS,
+	AS_GET_COMPOSITED_WOBBLY_WINDOWS,
+	AS_SET_COMPOSITED_WOBBLINESS,
+	AS_GET_COMPOSITED_WOBBLINESS,
+
+	// Screen rotation, in degrees clockwise
+	AS_SCREEN_SET_ROTATION,
+	AS_SCREEN_GET_ROTATION,
+
+	// A window's contents from its compositor buffer, scaled into a bitmap
+	AS_GET_WINDOW_PREVIEW,
+	// Hidden windows and windows on other workspaces keep their last picture
+	AS_KEEP_WINDOW_PREVIEWS,
+	AS_SET_COMPOSITED_LAMP_EFFECT,
+	AS_GET_COMPOSITED_LAMP_EFFECT,
+	AS_SET_COMPOSITED_GLASS,
+	AS_GET_COMPOSITED_GLASS,
+	AS_SET_COMPOSITED_GLASS_OPACITY,
+	AS_GET_COMPOSITED_GLASS_OPACITY,
+
 	AS_LAST_CODE
+};
+
+// RenkuOS: screen observer codes. They have fixed values outside the
+// sequential range above, so that a client can try them on any app_server.
+// One that does not know them replies B_ERROR.
+enum {
+	AS_SCREEN_OBSERVER_START	= 'RSos',
+	AS_SCREEN_OBSERVER_STOP		= 'RSoe',
+	AS_SCREEN_OBSERVER_READ		= 'RSor',
+};
+
+// RenkuOS: lets a window that draws its own title bar hand the drag that
+// begins there over to app_server. Takes the window's client token (int32),
+// and replies B_OK if the window now follows the pointer.
+enum {
+	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
 // bitmap allocation flags

@@ -33,6 +33,8 @@ public:
 	bool			Check();
 
 private:
+	status_t		_CheckHeader(const ext2_extent_stream* stream,
+						bool inBlock, int32 depth) const;
 	status_t		_Check(ext2_extent_stream *stream, fileblock_t &block);
 	status_t		_CheckBlock(ext2_extent_stream *stream, fsblock_t block);
 

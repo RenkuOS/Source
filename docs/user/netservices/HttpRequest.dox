@@ -437,7 +437,9 @@ namespace Network {
 	\exception std::bad_alloc This exception may be raised if it is impossible to allocate memory.
 	\exception BUnsupportedProtocol This exception is raised when the protocol of the URL cannot be
 		handled.
-	\exception BInvalidUrl This exception is raised when the \a url is invalid.
+	\exception BInvalidUrl This exception is raised when the \a url is invalid, or when
+		its host, path or query holds a space or a control character (which could split the
+		request).
 
 	\since Haiku R1
 */
@@ -776,7 +778,9 @@ namespace Network {
 	\exception std::bad_alloc This exception may be raised if it is impossible to allocate memory.
 	\exception BUnsupportedProtocol This exception is raised when the protocol of the URL cannot be
 		handled.
-	\exception BInvalidUrl This exception is raised when the \a url is invalid.
+	\exception BInvalidUrl This exception is raised when the \a url is invalid, or when
+		its host, path or query holds a space or a control character (which could split the
+		request).
 
 	\since Haiku R1
 */

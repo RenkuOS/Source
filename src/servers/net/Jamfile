@@ -21,6 +21,9 @@ Application net_server :
 	AutoconfigClient.cpp
 	AutoconfigLooper.cpp
 	DHCPClient.cpp
+	DHCPv6Client.cpp
+	IPv6Dad.cpp
+	SLAACClient.cpp
 	Services.cpp
 
 	: be network bnetapi [ TargetLibstdc++ ] shared

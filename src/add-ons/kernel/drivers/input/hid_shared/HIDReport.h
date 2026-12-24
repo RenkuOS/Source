@@ -34,14 +34,25 @@ public:
 		HIDParser *				Parser() { return fParser; };
 		HIDDevice *				Device() { return fParser->Device(); };
 
-		void					AddMainItem(global_item_state &globalState,
+		status_t				AddMainItem(global_item_state &globalState,
 									local_item_state &localState,
 									main_item_data &mainData,
 									HIDCollection *collection);
 
 		void					SetReport(status_t status, uint8 *report,
 									size_t length);
+									// only stores, see NotifyListeners()
 		uint8 *					CurrentReport() { return fCurrentReport; };
+		size_t					CurrentReportLength()
+									{ return fCurrentReportLength; };
+		status_t				ReportStatus() { return fReportStatus; };
+		void					NotifyListeners();
+
+#ifdef USERLAND_HID
+	static	void				(*sNotifyHook)(HIDReport *report);
+									// called where the kernel wakes the
+									// listeners, so tests can see what they see
+#endif
 
 #ifndef USERLAND_HID
 		status_t				SendReport();
@@ -74,6 +85,7 @@ private:
 
 		status_t				fReportStatus;
 		uint8 *					fCurrentReport;
+		size_t					fCurrentReportLength;
 		int32					fBusyCount;
 
 		Vector<uint32>			fUsages;

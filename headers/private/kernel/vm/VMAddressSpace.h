@@ -41,14 +41,11 @@ public:
 
 			VMTranslationMap*	TranslationMap()	{ return fTranslationMap; }
 
-			status_t			ReadLock()
-									{ return rw_lock_read_lock(&fLock); }
-			void				ReadUnlock()
-									{ rw_lock_read_unlock(&fLock); }
-			status_t			WriteLock()
-									{ return rw_lock_write_lock(&fLock); }
-			void				WriteUnlock()
-									{ rw_lock_write_unlock(&fLock); }
+			status_t			ReadLock();
+			void				ReadUnlock();
+			status_t			WriteLock();
+			void				WriteUnlock();
+			bool				IsWriteLockedOnce() const;
 
 			int32				RefCount() const
 									{ return fRefCount; }
@@ -163,8 +160,12 @@ void
 VMAddressSpace::Put()
 {
 	team_id id = fID;
-	if (atomic_add(&fRefCount, -1) == 1)
-		_DeleteIfUnreferenced(id);
+	if (atomic_add(&fRefCount, -1) == 1) {
+		if (id >= 0)
+			_DeleteIfUnreferenced(id);
+		else
+			delete this;
+	}
 }
 
 

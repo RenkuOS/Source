@@ -63,15 +63,21 @@ add_to_message(TReadHelper& source, BMessage& target, tiff_tag& tag,
 			if (type != B_ANY_TYPE && type != B_STRING_TYPE)
 				return B_BAD_VALUE;
 
-			char* buffer = (char*)malloc(tag.length);
+			// EXIF data is never larger than 64 kB.
+			if (tag.length == 0 || tag.length > 65536)
+				return B_BAD_DATA;
+
+			char* buffer = (char*)malloc(tag.length + 1);
 			if (buffer == NULL)
 				return B_NO_MEMORY;
 
 			source(buffer, tag.length);
+			buffer[tag.length] = '\0';
 
 			// remove trailing spaces
 			int32 i = tag.length;
-			while ((--i > 0 && isspace(buffer[i])) || !buffer[i]) {
+			while (--i >= 0 && (isspace((unsigned char)buffer[i])
+					|| buffer[i] == '\0')) {
 				buffer[i] = '\0';
 			}
 
@@ -86,11 +92,15 @@ add_to_message(TReadHelper& source, BMessage& target, tiff_tag& tag,
 			if (type != B_ANY_TYPE && type != B_STRING_TYPE && type != B_RAW_TYPE)
 				return B_BAD_VALUE;
 
-			char* buffer = (char*)malloc(tag.length);
+			if (tag.length > 65536)
+				return B_BAD_DATA;
+
+			char* buffer = (char*)malloc(tag.length + 1);
 			if (buffer == NULL)
 				return B_NO_MEMORY;
 
 			source(buffer, tag.length);
+			buffer[tag.length] = '\0';
 
 			status_t status;
 			if (type == B_STRING_TYPE)

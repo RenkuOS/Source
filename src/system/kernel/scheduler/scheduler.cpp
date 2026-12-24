@@ -24,8 +24,10 @@
 #include <kscheduler.h>
 #include <listeners.h>
 #include <load_tracking.h>
+#include <safemode.h>
 #include <scheduler_defs.h>
 #include <smp.h>
+#include <team.h>
 #include <timer.h>
 #include <util/Random.h>
 
@@ -51,6 +53,7 @@ scheduler_mode_operations* gCurrentMode;
 
 bool gSingleCore;
 bool gTrackCoreLoad;
+bool gBurstScheduling;
 bool gTrackCPULoad;
 
 }	// namespace Scheduler
@@ -219,6 +222,65 @@ scheduler_set_thread_priority(Thread *thread, int32 priority)
 }
 
 
+/*!	Makes \a cpu run the scheduler, now if it is another CPU, and when the
+	current interrupt or system call returns if it is this one.
+*/
+static void
+request_reschedule(int32 cpu)
+{
+	if (cpu == smp_get_current_cpu()) {
+		gCPU[cpu].invoke_scheduler = true;
+	} else if (atomic_get_and_set(&gCPU[cpu].invoke_scheduler, true) != true) {
+		smp_send_ici(cpu, SMP_MSG_RESCHEDULE, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_ASYNC);
+	}
+}
+
+
+void
+scheduler_set_thread_affinity(Thread* thread, const CPUSet& mask)
+{
+	ASSERT(are_interrupts_enabled());
+
+	// The scheduler reads the mask more than once while it chooses a CPU
+	// for the thread (ChooseCoreAndCPU(), then _ChooseCPU()), with this lock
+	// held: a mask that changed in between left it with a core none of
+	// whose CPUs the thread may use, and a NULL CPU.
+	InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
+	SchedulerModeLocker modeLocker;
+
+	SCHEDULER_ENTER_FUNCTION();
+
+	thread->cpumask = mask;
+
+	ThreadData* threadData = thread->scheduler_data;
+	if (thread->state == B_THREAD_RUNNING) {
+		// A thread running on a CPU it may no longer use leaves it at once:
+		// reschedule() moves it. That may be another CPU of the same core.
+		if (thread->cpu == NULL || threadData->MayRunOn(thread->cpu->cpu_num))
+			return;
+
+		if (thread == thread_get_current_thread()) {
+			modeLocker.Unlock();
+			scheduler_reschedule(B_THREAD_READY);
+		} else
+			request_reschedule(thread->cpu->cpu_num);
+	} else if (thread->state == B_THREAD_READY && thread->pinned_to_cpu == 0
+		&& threadData->Core() != NULL && threadData->IsEnqueued()) {
+		// The thread waits in the run queue of a core. Only the CPU that was
+		// chosen for it has been told, and neither that CPU nor the core may
+		// be in the new mask: choose again. (A thread that is pinned stays
+		// where it is, and one that sleeps is placed when it wakes up.)
+		T(RemoveThread(thread));
+		NotifySchedulerListeners(&SchedulerListener::ThreadRemovedFromRunQueue,
+			thread);
+
+		if (threadData->Dequeue())
+			enqueue(thread, true);
+	}
+}
+
+
 void
 scheduler_reschedule_ici()
 {
@@ -290,9 +352,13 @@ scheduler_new_thread_entry(Thread* thread)
 static inline void
 switch_thread(Thread* fromThread, Thread* toThread)
 {
-	// notify the user debugger code
-	if ((fromThread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0)
+	// notify the user debugger code. A profiling timer the thread still has
+	// armed on this CPU must go with it even when the debugger has left
+	// meanwhile, or it fires in the context of the next thread here.
+	if ((fromThread->flags & THREAD_FLAGS_DEBUGGER_INSTALLED) != 0
+		|| fromThread->debug_info.profile.installed_timer != NULL) {
 		user_debug_thread_unscheduled(fromThread);
+	}
 
 	// stop CPU time based user timers
 	stop_cpu_timers(fromThread, toThread);
@@ -330,7 +396,7 @@ reschedule(int32 nextState)
 	ThreadData* oldThreadData = oldThread->scheduler_data;
 
 	CPUSet oldThreadMask;
-	bool useOldThreadMask, fetchedOldThreadMask = false;
+	bool useOldThreadMask = false;
 
 	oldThreadData->StopCPUTime();
 
@@ -351,9 +417,12 @@ reschedule(int32 nextState)
 		case B_THREAD_READY:
 			enqueueOldThread = true;
 
+			// A thread pinned to this CPU stays, whatever its mask says:
+			// it is moved when it is rescheduled after it has been
+			// unpinned.
 			oldThreadMask = oldThreadData->GetCPUMask();
-			useOldThreadMask = !oldThreadMask.IsEmpty();
-			fetchedOldThreadMask = true;
+			useOldThreadMask = !oldThreadMask.IsEmpty()
+				&& oldThread->pinned_to_cpu == 0;
 
 			if (!oldThreadData->IsIdle() && (!useOldThreadMask || oldThreadMask.GetBit(thisCPU))) {
 				oldThreadData->Continues();
@@ -401,12 +470,16 @@ reschedule(int32 nextState)
 		} else
 			nextThreadData = oldThreadData;
 	} else {
-		if (!fetchedOldThreadMask) {
-			oldThreadMask = oldThreadData->GetCPUMask();
-			useOldThreadMask = !oldThreadMask.IsEmpty();
-			fetchedOldThreadMask = true;
-		}
-		bool oldThreadShouldMigrate = useOldThreadMask && !oldThreadMask.GetBit(thisCPU);
+		// A thread that runs outside its CPU mask moves to a CPU of the mask,
+		// if it stays ready. One that is going to wait (or die) must not be
+		// put into a run queue: it would be run again before anything woke
+		// it up, and return from thread_block() with its wait still pending
+		// (#137). It is placed according to its mask when it wakes up.
+		// (It may go to another CPU of this core: the CPUs of a core share
+		// its run queue, and each leaves the threads it must not run to the
+		// others, see CoreEntry::PeekThread().)
+		bool oldThreadShouldMigrate = enqueueOldThread && useOldThreadMask
+			&& !oldThreadMask.GetBit(thisCPU);
 		if (oldThreadShouldMigrate)
 			enqueueOldThread = false;
 
@@ -485,16 +558,37 @@ scheduler_reschedule(int32 nextState)
 	ASSERT(!are_interrupts_enabled());
 	SCHEDULER_ENTER_FUNCTION();
 
+	Thread* thread = thread_get_current_thread();
 	if (!sSchedulerEnabled) {
-		Thread* thread = thread_get_current_thread();
 		if (thread != NULL && nextState != B_THREAD_READY)
-			panic("scheduler_reschedule_no_op() called in non-ready thread");
+			panic("scheduler_reschedule called in non-ready thread");
 		return;
 	}
 
-	if (thread_get_current_thread()->cpu->reschedule_disabled) {
+	// Interrupt handlers run with rescheduling disabled on their CPU
+	// (io_interrupt_handler()), so that a handler that wakes a thread does
+	// not switch threads in the middle of the interrupt; the switch happens
+	// when the interrupt returns. Nothing blocks there.
+	if (thread->cpu->reschedule_disabled) {
 		ASSERT(nextState == B_THREAD_READY);
 		return;
+	}
+
+	// A thread that has preemption disabled is not preempted, but it is
+	// still switched out when it blocks or exits: before, this returned for
+	// those too (the ASSERT is compiled out of release builds), so the thread
+	// went on as if it had been woken up (#148). The count used to be per
+	// CPU, and a CPU it was left on by mistake stopped switching for good.
+	if (thread->preemption_disabled > 0) {
+		if (nextState == B_THREAD_READY)
+			return;
+
+		static int32 sReported = 0;
+		if (atomic_add(&sReported, 1) < 8) {
+			dprintf("scheduler: thread %" B_PRId32 " (%s) leaves its CPU (state "
+				"%" B_PRId32 ") with preemption disabled\n", thread->id,
+				thread->name, nextState);
+		}
 	}
 
 	reschedule(nextState);
@@ -605,7 +699,21 @@ scheduler_set_cpu_enabled(int32 cpuID, bool enabled)
 	else
 		gCPUEnabled.ClearBitAtomic(cpuID);
 
-	if (!enabled) {
+	if (enabled) {
+		// Threads that may use no other CPU of the core can be waiting in
+		// its run queue, left there by the other CPUs since this one is in
+		// their mask again.
+		request_reschedule(cpuID);
+	} else {
+		// The threads in the run queue of the core stay there for its other
+		// CPUs. Those have to look: a thread may have been put there for
+		// this CPU, which no longer takes any, while the others are idle.
+		const CPUSet otherCPUs = core->CPUMask();
+		for (int32 i = 0; i < smp_get_num_cpus(); i++) {
+			if (otherCPUs.GetBit(i))
+				request_reschedule(i);
+		}
+
 		cpu->Stop();
 
 		// don't wait until the thread quantum ends
@@ -753,6 +861,12 @@ scheduler_init()
 	if (result != B_OK)
 		panic("scheduler_init: failed to initialize scheduler\n");
 
+	// "scheduler_burst false" in the kernel settings brings back the old
+	// penalty, one priority level per used-up quantum, cancelled by sleeping
+	gBurstScheduling = get_safemode_boolean("scheduler_burst", true);
+	dprintf("scheduler: burst-based priority penalty %s\n",
+		gBurstScheduling ? "on" : "off");
+
 	scheduler_set_operation_mode(SCHEDULER_MODE_LOW_LATENCY);
 
 	init_debug_commands();
@@ -764,6 +878,21 @@ scheduler_init()
 		"Analyzes scheduler tracing information for a given thread.\n"
 		"  <thread>  - ID of the thread.\n", 0);
 #endif
+}
+
+
+/*!	Folds an exiting thread's CPU bursts into the average its creator passes
+	on to the threads and teams it starts later (ThreadData::Init()).
+*/
+void
+scheduler_on_thread_exit(Thread* thread, Team* creator)
+{
+	if (!gBurstScheduling || creator == NULL)
+		return;
+
+	bigtime_t burst = thread->scheduler_data->BurstForInheritance();
+	int64 average = atomic_get64(&creator->scheduler_child_burst);
+	atomic_set64(&creator->scheduler_child_burst, (average * 3 + burst) / 4);
 }
 
 
@@ -844,7 +973,7 @@ _user_estimate_max_scheduling_latency(thread_id id)
 	ThreadData* threadData = thread->scheduler_data;
 	CoreEntry* core = threadData->Core();
 	if (core == NULL)
-		core = &gCoreEntries[get_random<int32>() % gCoreCount];
+		core = &gCoreEntries[get_random<uint32>() % (uint32)gCoreCount];
 
 	int32 threadCount = core->ThreadCount();
 	if (core->CPUCount() > 0)
@@ -864,6 +993,12 @@ _user_estimate_max_scheduling_latency(thread_id id)
 status_t
 _user_set_scheduler_mode(int32 mode)
 {
+	// The scheduler mode is system-wide, so a jail must not change it.
+	if (team_current_is_jailed())
+		return B_NOT_ALLOWED;
+	if (geteuid() != 0)
+		return B_PERMISSION_DENIED;
+
 	scheduler_mode schedulerMode = static_cast<scheduler_mode>(mode);
 	status_t error = scheduler_set_operation_mode(schedulerMode);
 	if (error == B_OK)
