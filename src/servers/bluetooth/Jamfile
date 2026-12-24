@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src servers bluetooth ;
 
-UsePrivateHeaders shared bluetooth net ;
+UsePrivateHeaders shared bluetooth net drivers ;
 
 # Bluetooth Low Energy (le/): pairing, GATT, HID over GATT; P-256 from the
 # vendored micro-ecc, AES-128 from the OpenBSD crypto the Wi-Fi drivers use
@@ -33,6 +33,7 @@ Application bluetooth_server
 	LEAttributeClient.cpp
 	LEBonds.cpp
 	LEDispatcher.cpp
+	LEHIDService.cpp
 	LELegacyPairingCrypto.cpp
 	LELog.cpp
 	LEManager.cpp

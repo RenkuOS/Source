@@ -34,6 +34,8 @@ static const bigtime_t kProgramWaitTimeout = 2000000;
 	// how long a program's scan or connection waits for the end of the
 	// cancelled accept list connection
 static const size_t kMaximumPDU = 1024;
+//! what is asked of a device for the ATT MTU: one LE packet of 251 bytes
+static const uint16 kATTMTU = 247;
 //! what a link asks for: 30 to 50 ms, no latency, 5 s supervision; the
 //! device may ask for its own afterwards (the kernel accepts it)
 static const uint16 kIntervalMin = 0x0018;
