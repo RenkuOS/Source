@@ -367,6 +367,11 @@ intel_xe_set_mode(intel_xe_info& info, uint32 index)
 			wanted.virtual_height, next))
 		return B_BAD_VALUE;
 
+	// The clone shows the native mode only; it comes back with it.
+	mutex_lock(&info.clone_lock);
+	xe_clone_disable(info);
+	mutex_unlock(&info.clone_lock);
+
 	// Black first, so the new stride never shows the old picture.
 	memset(info.fb, 0, (size_t)info.fb_pages * B_PAGE_SIZE);
 	memory_write_barrier();

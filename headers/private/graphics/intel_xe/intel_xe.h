@@ -76,6 +76,16 @@ enum {
 	//! in: uint32 index into intel_xe_shared_info::modes. Own mode only: the
 	//! panel keeps its timing, the pipe scaler fits the smaller plane.
 	INTEL_XE_SET_MODE,
+	//! in: uint32 INTEL_XE_CLONE_*. Confirms a trial of the HDMI clone (it
+	//! then stays on), or turns the clone off until the monitor is plugged
+	//! in again. B_BAD_VALUE if no trial is running (confirm) or the clone
+	//! is off.
+	INTEL_XE_CLONE_CONTROL,
+};
+
+enum {
+	INTEL_XE_CLONE_CONFIRM = 1,
+	INTEL_XE_CLONE_OFF = 2,
 };
 
 //! intel_xe_shared_info::external_hpd

@@ -103,6 +103,9 @@ struct intel_xe_info {
 	mutex			clone_lock;
 	int				clone_stage;		//!< 0: off
 	uint32			clone_surface;		//!< plane 1B's surface (GGTT)
+	bool			clone_blocked;		//!< no new try until a replug
+	bool			clone_trial;		//!< on in trial, not confirmed yet
+	bigtime_t		clone_trial_end;	//!< then it is rolled back
 };
 
 
@@ -128,6 +131,22 @@ enum arm_request {
 };
 
 extern const char* const kArmRequestNames[];
+
+//! The "hdmi" setting: what happens when an HDMI monitor is connected.
+enum hdmi_policy {
+	HDMI_OFF,		//!< nothing written (default)
+	HDMI_TRIAL,		//!< clone for 15 s unless confirmed; needs the HDMI arm
+					//!< file, consumed before the first write of a boot
+	HDMI_CLONE,		//!< clone, stays on
+};
+
+extern hdmi_policy gHdmiPolicy;
+extern bool gHdmiDebug;
+
+//! One-shot gate of "hdmi trial", renamed before the first port B write.
+#define INTEL_XE_HDMI_ARM_FILE	"/boot/home/config/settings/intel_xe_hdmi_arm"
+#define INTEL_XE_HDMI_ARM_FILE_USED \
+	"/boot/home/config/settings/intel_xe_hdmi_arm.used"
 
 //! Set by init_hardware() when the settings file enables the driver; the
 //! arm file is then neither required nor consumed.
@@ -162,6 +181,7 @@ uint32		intel_xe_dpms_capabilities(const intel_xe_info& info);
 // hotplug.cpp
 void		intel_xe_start_external_display(intel_xe_info& info);
 void		intel_xe_stop_external_display(intel_xe_info& info);
+status_t	intel_xe_clone_control(intel_xe_info& info, uint32 operation);
 
 // cx0.cpp: the C10 PHY of port B over its message bus
 bool		xe_phy_b_register(uint32 offset);

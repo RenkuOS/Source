@@ -18,6 +18,8 @@
 	  (default adopt; our own scanout only runs when one of the others is
 	  given).
 	  The arm file is ignored and left alone.
+	  "hdmi trial" or "hdmi clone" show an HDMI monitor as a clone of the
+	  panel (clone.cpp; default "hdmi off": nothing is written for it).
 	- Arm file (a one-shot gate for testing new builds): INTEL_XE_ARM_FILE
 	  exists. The first open of a boot renames it before any register
 	  access, so a hang or panic leaves the next boot on the framebuffer
@@ -52,6 +54,8 @@ mutex gLock = MUTEX_INITIALIZER("intel_xe");
 
 bool gEnabledBySettings;
 arm_request gSettingsRequest = ARM_ADOPT;
+hdmi_policy gHdmiPolicy = HDMI_OFF;
+bool gHdmiDebug;
 
 static char* sDeviceNames[2];
 const char* const kArmRequestNames[] = { "auto", "adopt", "takeover", "own" };
@@ -77,6 +81,18 @@ read_settings(arm_request* _request)
 		*_request = ARM_AUTO;
 	else if (strcmp(mode, "adopt") != 0)
 		TRACE("settings: unknown mode \"%s\", using adopt\n", mode);
+
+	// "hdmi off|trial|clone" (default off), "hdmi_debug" (default: on for
+	// the trial): see hdmi_policy
+	const char* hdmi = get_driver_parameter(handle, "hdmi", "off", "off");
+	if (strcmp(hdmi, "trial") == 0)
+		gHdmiPolicy = HDMI_TRIAL;
+	else if (strcmp(hdmi, "clone") == 0)
+		gHdmiPolicy = HDMI_CLONE;
+	else if (strcmp(hdmi, "off") != 0)
+		TRACE("settings: unknown hdmi \"%s\", using off\n", hdmi);
+	gHdmiDebug = get_driver_boolean_parameter(handle, "hdmi_debug",
+		gHdmiPolicy == HDMI_TRIAL, true);
 
 	unload_driver_settings(handle);
 	return enabled;
@@ -123,8 +139,10 @@ init_hardware(void)
 
 	gEnabledBySettings = read_settings(&gSettingsRequest);
 	if (gEnabledBySettings) {
-		TRACE("enabled by settings (mode %s)\n",
-			kArmRequestNames[gSettingsRequest]);
+		static const char* const kHdmi[] = { "off", "trial", "clone" };
+		TRACE("enabled by settings (mode %s, hdmi %s%s)\n",
+			kArmRequestNames[gSettingsRequest], kHdmi[gHdmiPolicy],
+			gHdmiDebug ? ", debug" : "");
 		return B_OK;
 	}
 

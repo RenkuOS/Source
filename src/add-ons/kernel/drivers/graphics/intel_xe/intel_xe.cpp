@@ -759,7 +759,10 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.clone_debug = false;
 	info.clone_stage = 0;
 	info.clone_surface = 0;
-
+	info.clone_blocked = false;
+	info.clone_trial = false;
+	info.clone_trial_end = 0;
+	info.clone_debug = gHdmiDebug;
 	info.shared = NULL;
 	info.taken_over = false;
 	info.blanked = false;
@@ -868,6 +871,9 @@ intel_xe_uninit(intel_xe_info& info)
 {
 	intel_xe_stop_external_display(info);
 		// before anything it reads is unmapped
+	mutex_lock(&info.clone_lock);
+	xe_clone_disable(info);
+	mutex_unlock(&info.clone_lock);
 
 	if (info.blanked && info.mmio_area >= 0)
 		intel_xe_set_dpms(info, B_DPMS_ON);
@@ -1169,6 +1175,10 @@ intel_xe_set_dpms(intel_xe_info& info, uint32 mode)
 			info.plane_blanked = true;
 		}
 		info.blanked = true;
+		mutex_lock(&info.clone_lock);
+		xe_clone_follow(info);
+			// the monitor goes dark with the panel
+		mutex_unlock(&info.clone_lock);
 		TRACE("dpms: blanked (backlight %s, plane %s)\n",
 			info.has_backlight ? "0" : "untouched",
 			info.plane_blanked ? "off" : "untouched");
@@ -1185,6 +1195,9 @@ intel_xe_set_dpms(intel_xe_info& info, uint32 mode)
 	if (info.has_backlight)
 		write_register(info, XE_BLC_PWM_DUTY1, info.unblank_duty);
 	info.blanked = false;
+	mutex_lock(&info.clone_lock);
+	xe_clone_follow(info);
+	mutex_unlock(&info.clone_lock);
 	TRACE("dpms: lit (backlight duty %" B_PRIu32 ")\n", info.unblank_duty);
 	return B_OK;
 }

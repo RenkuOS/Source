@@ -12,8 +12,9 @@
 	hotplug level of DDI B (SDEISR bit 17; it is meaningful only while the
 	firmware's HPD detection enable in SHOTPLUG_CTL_DDI is set, which is not
 	changed here), and the monitor's EDID over GMBUS (gmbus.cpp) when one is
-	connected. The result is kept in the shared info. The only register
-	writes are GMBUS0 and GMBUS1, through write_register(). Polling in the
+	connected. The result is kept in the shared info. Its own register
+	writes are GMBUS0 and GMBUS1, through write_register(); with the "hdmi"
+	setting it also turns the clone (clone.cpp) on and off. Polling in the
 	driver works with any app_server; the B_UPDATE_CONNECTED_DISPLAYS hook
 	is for when the displays shown change, which comes with lighting the
 	output.
@@ -27,9 +28,11 @@
 
 #include "driver.h"
 
+#include <fcntl.h>
 #include <string.h>
 
 #include <debug.h>
+#include <syscalls.h>
 
 #include "intel_xe_gmbus.h"
 #include "intel_xe_regs.h"
@@ -38,6 +41,7 @@
 #define HDMI_DDI				1		// DDI B
 #define POLL_INTERVAL			1000000
 #define EDID_RETRY_INTERVAL		5000000	// a monitor that is off NAKs
+#define TRIAL_DURATION			15000000
 
 
 static uint32
@@ -169,9 +173,109 @@ update_external_display(intel_xe_info& info)
 }
 
 
-/*!	Polls once a second until external_quit is deleted. It takes no lock:
-	it is the only writer of the external_* state, and the other register
-	writers (brightness, DPMS, modes) touch other registers.
+//	#pragma mark - clone policy
+
+
+//!	"hdmi trial" needs the HDMI arm file; it is renamed and synced before
+//!	the first port B write of a boot, so a hang leaves the next boot alone.
+static bool
+consume_hdmi_arm(void)
+{
+	static bool sConsumed;
+	if (sConsumed)
+		return true;
+	status_t status = _kern_rename(-1, INTEL_XE_HDMI_ARM_FILE, -1,
+		INTEL_XE_HDMI_ARM_FILE_USED);
+	if (status != B_OK) {
+		TRACE("clone: trial not armed (%s: %s)\n", INTEL_XE_HDMI_ARM_FILE,
+			strerror(status));
+		return false;
+	}
+	_kern_sync();
+	sConsumed = true;
+	TRACE("clone: HDMI arm file consumed, the next boot will not try\n");
+	return true;
+}
+
+
+/*!	The clone follows the monitor: on when one with an EDID is connected
+	(and the panel shows its native mode, lit), off when it goes away. A
+	failed enable, an expired trial or INTEL_XE_CLONE_OFF block new tries
+	until the monitor is plugged in again. Takes clone_lock only.
+*/
+static void
+update_clone(intel_xe_info& info)
+{
+	if (gHdmiPolicy == HDMI_OFF)
+		return;
+
+	mutex_lock(&info.clone_lock);
+	const intel_xe_shared_info& shared = *info.shared;
+	bool connected = shared.external_hpd == INTEL_XE_HPD_CONNECTED
+		&& shared.external_edid_blocks > 0;
+	if (!connected) {
+		if (info.clone_stage != 0) {
+			TRACE("clone: monitor gone\n");
+			xe_clone_disable(info);
+		}
+		info.clone_blocked = false;
+		info.clone_trial = false;
+	} else if (info.clone_stage == 0) {
+		if (!info.clone_blocked && info.mode_index == 0 && !info.blanked
+			&& (gHdmiPolicy != HDMI_TRIAL || consume_hdmi_arm())) {
+			if (xe_clone_enable(info) != B_OK)
+				info.clone_blocked = true;
+			else if (gHdmiPolicy == HDMI_TRIAL) {
+				info.clone_trial = true;
+				info.clone_trial_end = system_time() + TRIAL_DURATION;
+				TRACE("clone: trial, rolled back in %d s unless confirmed "
+					"(xe_hdmi_probe --confirm)\n", TRIAL_DURATION / 1000000);
+			}
+		} else if (gHdmiPolicy == HDMI_TRIAL && !info.clone_blocked
+			&& info.mode_index == 0 && !info.blanked) {
+			info.clone_blocked = true;
+				// not armed: do not ask again until a replug
+		}
+	} else {
+		if (info.clone_trial && system_time() >= info.clone_trial_end) {
+			TRACE("clone: trial over, not confirmed: rolling back\n");
+			xe_clone_disable(info);
+			info.clone_trial = false;
+			info.clone_blocked = true;
+		} else
+			xe_clone_follow(info);
+	}
+	mutex_unlock(&info.clone_lock);
+}
+
+
+//! INTEL_XE_CLONE_CONTROL: confirm a trial, or turn the clone off.
+status_t
+intel_xe_clone_control(intel_xe_info& info, uint32 operation)
+{
+	status_t status = B_BAD_VALUE;
+	mutex_lock(&info.clone_lock);
+	if (operation == INTEL_XE_CLONE_CONFIRM && info.clone_stage != 0
+		&& info.clone_trial) {
+		info.clone_trial = false;
+		TRACE("clone: trial confirmed, the clone stays on\n");
+		status = B_OK;
+	} else if (operation == INTEL_XE_CLONE_OFF && info.clone_stage != 0) {
+		TRACE("clone: turned off on request\n");
+		xe_clone_disable(info);
+		info.clone_trial = false;
+		info.clone_blocked = true;
+		status = B_OK;
+	}
+	mutex_unlock(&info.clone_lock);
+	return status;
+}
+
+
+/*!	Polls once a second until external_quit is deleted. The external_*
+	state has this thread as its only writer and needs no lock; the clone
+	takes clone_lock, never gLock (which is held while the thread is
+	stopped).
 */
 static status_t
 external_display_thread(void* data)
@@ -180,6 +284,7 @@ external_display_thread(void* data)
 	while (acquire_sem_etc(info.external_quit, 1, B_RELATIVE_TIMEOUT,
 			POLL_INTERVAL) == B_TIMED_OUT) {
 		update_external_display(info);
+		update_clone(info);
 	}
 	return B_OK;
 }

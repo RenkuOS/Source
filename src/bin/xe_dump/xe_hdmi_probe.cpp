@@ -24,6 +24,7 @@
 */
 
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -31,6 +32,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <graphic_driver.h>
+
+#include "intel_xe.h"
 #include "intel_xe_probe.h"
 #include "intel_xe_regs.h"
 
@@ -545,14 +549,66 @@ read_file(const char* path, uint8* buffer, size_t size, size_t& _length)
 }
 
 
+/*!	Sends INTEL_XE_CLONE_CONTROL to the intel_xe driver. Only while
+	app_server already runs on it: opening the device otherwise starts the
+	driver.
+*/
+static int
+clone_control(uint32 operation)
+{
+	DIR* dir = opendir("/dev/graphics");
+	if (dir == NULL) {
+		fprintf(stderr, "no /dev/graphics: %s\n", strerror(errno));
+		return 1;
+	}
+	int result = 1;
+	bool found = false;
+	while (struct dirent* entry = readdir(dir)) {
+		if (strncmp(entry->d_name, "intel_xe_", 9) != 0)
+			continue;
+		char path[B_PATH_NAME_LENGTH];
+		snprintf(path, sizeof(path), "/dev/graphics/%s", entry->d_name);
+		int fd = open(path, B_READ_WRITE);
+		if (fd < 0)
+			continue;
+		char signature[B_FILE_NAME_LENGTH];
+		if (ioctl(fd, B_GET_ACCELERANT_SIGNATURE, signature,
+				sizeof(signature)) == 0
+			&& strcmp(signature, INTEL_XE_ACCELERANT_NAME) == 0) {
+			found = true;
+			if (ioctl(fd, INTEL_XE_CLONE_CONTROL, &operation,
+					sizeof(operation)) == 0) {
+				printf("%s\n", operation == INTEL_XE_CLONE_CONFIRM
+					? "clone confirmed: it stays on"
+					: "clone turned off (until the monitor is plugged in again)");
+				result = 0;
+			} else {
+				fprintf(stderr, "%s\n", operation == INTEL_XE_CLONE_CONFIRM
+					? "no clone trial is running" : "the clone is off");
+			}
+		}
+		close(fd);
+		if (found)
+			break;
+	}
+	closedir(dir);
+	if (!found)
+		fprintf(stderr, "the intel_xe driver is not in /dev/graphics\n");
+	return result;
+}
+
+
 static void
 usage(const char* name)
 {
 	fprintf(stderr, "usage: %s [--read-edid] [--save-edid <file>]\n"
 		"       %s --vbt-file <file> [--edid-file <file>]\n"
+		"       %s --confirm | --clone-off\n"
 		"  --read-edid  read the EDID of the monitor on DDI B over GMBUS (the\n"
-		"               only option that writes registers: GMBUS0/GMBUS1)\n",
-		name, name);
+		"               only option that writes registers: GMBUS0/GMBUS1)\n"
+		"  --confirm    keep the HDMI clone of a trial on (\"hdmi trial\")\n"
+		"  --clone-off  turn the HDMI clone off until the next plug-in\n",
+		name, name, name);
 	exit(1);
 }
 
@@ -565,6 +621,10 @@ main(int argc, char** argv)
 	const char* vbtFile = NULL;
 	const char* edidFile = NULL;
 	for (int i = 1; i < argc; i++) {
+		if (argc == 2 && strcmp(argv[i], "--confirm") == 0)
+			return clone_control(INTEL_XE_CLONE_CONFIRM);
+		if (argc == 2 && strcmp(argv[i], "--clone-off") == 0)
+			return clone_control(INTEL_XE_CLONE_OFF);
 		if (strcmp(argv[i], "--read-edid") == 0)
 			readEdid = true;
 		else if (strcmp(argv[i], "--save-edid") == 0 && i + 1 < argc) {
