@@ -719,6 +719,50 @@ flush_gtt_writes(intel_info &info)
 }
 
 
+/*!	The firmware sets aside main memory for the graphics device, the "stolen"
+	memory. The aperture manager hands it out as already bound, but firmware
+	may have mapped only the part it uses itself. Check that the GTT maps all
+	of it linearly, and correct the entries that do not.
+*/
+static void
+map_stolen_memory(intel_info &info)
+{
+	int generation = info.type->Generation();
+	if (generation < 3 || generation > 7 || info.gtt_stolen_entries == 0)
+		return;
+
+	phys_addr_t base = get_pci_config(info.display,
+		INTEL_BASE_OF_STOLEN_MEMORY, 4) & INTEL_STOLEN_MEMORY_BASE_MASK;
+	if (base == 0) {
+		ERROR("no base of stolen memory, leaving the firmware's GTT "
+			"mapping as it is\n");
+		return;
+	}
+
+	size_t corrected = 0;
+	for (size_t i = 0; i < info.gtt_stolen_entries; i++) {
+		// The base register has 32 bits, so the address is below 4 GB. The
+		// other bits of a correct entry are the firmware's choice.
+		phys_addr_t address = base + ((phys_addr_t)i << GTT_PAGE_SHIFT);
+		uint32 entry = read32(info.gtt_base + i);
+		if ((entry & GTT_ENTRY_VALID) != 0
+			&& (entry & ~(uint32)(B_PAGE_SIZE - 1)) == address) {
+			continue;
+		}
+
+		set_gtt_entry(info, i << GTT_PAGE_SHIFT, address);
+		corrected++;
+	}
+
+	if (corrected != 0)
+		flush_gtt_writes(info);
+
+	TRACE("stolen memory at 0x%" B_PRIxPHYSADDR ": corrected %" B_PRIuSIZE
+		" of %" B_PRIuSIZE " GTT entries\n", base, corrected,
+		info.gtt_stolen_entries);
+}
+
+
 static void
 intel_unmap(intel_info &info)
 {
@@ -896,6 +940,8 @@ intel_create_aperture(uint8 bus, uint8 device, uint8 function, size_t size,
 			sInfo.gtt_physical_base | PAGE_TABLE_ENABLED);
 		read32(sInfo.registers + INTEL_PAGE_TABLE_CONTROL);
 	}
+
+	map_stolen_memory(sInfo);
 
 	if (sInfo.scratch_page != 0) {
 		for (size_t i = sInfo.gtt_stolen_entries; i < sInfo.gtt_entries; i++) {
