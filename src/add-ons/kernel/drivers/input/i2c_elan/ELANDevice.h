@@ -56,6 +56,7 @@ private:
 
 			status_t			_ReadReport(touchpad_movement* movement,
 									bigtime_t timeout);
+			bigtime_t			_NextBlindRead() const;
 			int					_ParseReport(const uint8* report,
 									touchpad_movement* movement);
 			void				_TrackPosition(touchpad_movement* movement,
@@ -98,6 +99,7 @@ private:
 			uint8				fReport[ELAN_MAX_REPORT_LENGTH];
 			uint8				fLastReport[ELAN_MAX_REPORT_LENGTH];
 			uint32				fBadReports;
+			bool				fLineSilent;
 
 			elan_finger			fFingers[ELAN_MAX_FINGERS];
 			elan_finger			fLastFingers[ELAN_MAX_FINGERS];

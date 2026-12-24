@@ -28,6 +28,10 @@ public:
 
 			bool				IsAsserted() const;
 
+			// Whether the line is an interrupt, whose edges can be missed.
+			bool				IsInterrupt() const
+									{ return fIrq >= 0; }
+
 			// For a line that is an interrupt rather than a GPIO pad: call
 			// BeginRead() before reading the input register, and EndRead()
 			// after it, whether the read worked or not.
