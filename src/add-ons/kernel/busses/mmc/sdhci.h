@@ -292,6 +292,10 @@ class PresentState {
 		bool CommandInhibit() { return fBits & (1 << 0); }
 		bool DataInhibit() { return fBits & (1 << 1); }
 
+		static const uint32_t kReadTransferActive = 1 << 9;
+		static const uint32_t kBufferWriteEnable = 1 << 10;
+		static const uint32_t kBufferReadEnable = 1 << 11;
+
 	private:
 		volatile uint32_t fBits;
 } __attribute__((packed));

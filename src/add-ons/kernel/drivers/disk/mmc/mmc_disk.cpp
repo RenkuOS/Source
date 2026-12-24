@@ -209,7 +209,7 @@ mmc_disk_register_device(device_node* node)
 	boots from (BCT, partition table, bootloader), then Android's recovery and
 	boot images and its partition table: no partition table can be written
 	there, and a write there may leave the machine unable to start from the
-	eMMC. Haiku lives from 16 MB on, so the first 16 MB are never written,
+	eMMC. RenkuOS lives from 16 MB on, so the first 16 MB are never written,
 	whatever asks for it. The settings can move the limit
 	("emmc_protect_mb 0" switches it off).
 */

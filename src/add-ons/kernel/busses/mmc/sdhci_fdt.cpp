@@ -1,6 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
- * Distributed under the terms of the MIT License.
+ * Copyright 2026, RenkuOS contributors.
  * SPDX-License-Identifier: MIT
  */
 
@@ -46,9 +45,10 @@
 #define TEGRA_CAR_SOURCE_MASK			(3U << 30)
 #define TEGRA_CAR_DIVIDER_MASK			0xff
 
-// Tegra 2's PLLP always runs at 216 MHz
+// the flags cell of a GPIO specifier
 #define GPIO_ACTIVE_LOW					1
 
+// Tegra 2's PLLP always runs at 216 MHz
 #define TEGRA20_PLLP_KHZ				216000
 // SDMMC module clock we set up: PLLP * 2 / (7 + 2) = 48 MHz
 #define TEGRA20_SDMMC_DIVIDER			7
@@ -166,82 +166,98 @@ tegra20_setup_clock(fdt_device_module_info* module, fdt_device* dev,
 }
 
 
-static tegra_gpio_interface* gTegraGPIO;
+/*!	A GPIO of the Tegra that belongs to this driver, with a reference to the
+	GPIO controller's module.
+*/
+struct tegra_pin {
+	tegra_gpio_interface*	gpio;	// NULL: no pin
+	uint32					number;
+	bool					activeLow;
+};
 
 
-static status_t
-get_tegra_gpio()
+static void
+release_pin(tegra_pin& pin)
 {
-	if (gTegraGPIO != NULL)
-		return B_OK;
-
-	status_t status = get_module(TEGRA_GPIO_MODULE_NAME,
-		(module_info**)&gTegraGPIO);
-	if (status != B_OK) {
-		gTegraGPIO = NULL;
-		ERROR("no Tegra GPIO controller: %s\n", strerror(status));
-	}
-	return status;
+	if (pin.gpio == NULL)
+		return;
+	pin.gpio->release(pin.number, "sdhci");
+	put_module(TEGRA_GPIO_MODULE_NAME);
+	pin.gpio = NULL;
 }
 
 
-/*!	Accesses the GPIO named by the device tree property \a name. If \a output
-	is true, the GPIO is driven to \a value, else it is made an input. Returns
-	the logical (active level corrected) state of the line.
+/*!	Acquires the GPIO named by the device tree property \a name. If \a output
+	is true, the GPIO is driven to its active level, else it is made an input.
+	Returns B_ENTRY_NOT_FOUND if the device has no such property.
 */
 static status_t
-tegra20_gpio(fdt_device_module_info* module, fdt_device* dev,
-	const char* name, bool output, bool value, bool* _active)
+acquire_pin(fdt_device_module_info* module, fdt_device* dev,
+	const char* name, bool output, tegra_pin& pin)
 {
+	pin.gpio = NULL;
+
 	int length;
 	const uint32* cells = (const uint32*)module->get_prop(dev, name, &length);
 	if (cells == NULL || length < 12)
 		return B_ENTRY_NOT_FOUND;
 
-	uint32 gpio = B_BENDIAN_TO_HOST_INT32(cells[1]);
-	bool activeLow = (B_BENDIAN_TO_HOST_INT32(cells[2]) & GPIO_ACTIVE_LOW) != 0;
+	pin.number = B_BENDIAN_TO_HOST_INT32(cells[1]);
+	pin.activeLow
+		= (B_BENDIAN_TO_HOST_INT32(cells[2]) & GPIO_ACTIVE_LOW) != 0;
 
-	status_t status = get_tegra_gpio();
-	if (status != B_OK)
-		return status;
+	tegra_gpio_interface* gpio;
+	status_t status = get_module(TEGRA_GPIO_MODULE_NAME, (module_info**)&gpio);
+	if (status == B_OK) {
+		status = gpio->acquire(pin.number, "sdhci");
+		if (status != B_OK)
+			put_module(TEGRA_GPIO_MODULE_NAME);
+	}
+	if (status == B_OK) {
+		pin.gpio = gpio;
+		if (output)
+			status = gpio->configure_output(pin.number, !pin.activeLow);
+		else
+			status = gpio->configure_input(pin.number);
+		if (status != B_OK)
+			release_pin(pin);
+	}
+	if (status != B_OK) {
+		ERROR("Tegra: cannot use pin %" B_PRIu32 " (%s): %s\n", pin.number,
+			name, strerror(status));
+	}
+	return status;
+}
 
-	status = gTegraGPIO->acquire(gpio, "sdhci");
-	if (status != B_OK)
-		return status;
 
-	if (output)
-		status = gTegraGPIO->configure_output(gpio, value != activeLow);
-	else
-		status = gTegraGPIO->configure_input(gpio);
-	if (status != B_OK)
-		return status;
-
-	if (_active != NULL)
-		*_active = gTegraGPIO->read(gpio) != activeLow;
-	return B_OK;
+static bool
+is_active(const tegra_pin& pin)
+{
+	return pin.gpio->read(pin.number) != pin.activeLow;
 }
 
 
 static status_t
 tegra20_init(fdt_device_module_info* module, fdt_device* dev,
-	SdhciQuirks& quirks)
+	SdhciQuirks& quirks, tegra_pin& powerPin)
 {
 	uint64 regBase = 0, regLength;
 	module->get_reg(dev, 0, &regBase, &regLength);
 
 	// The slot may be powered through a GPIO, which the firmware could have
-	// turned off when it was done with the card
-	bool powered;
-	if (tegra20_gpio(module, dev, "power-gpios", true, true, &powered)
-			== B_OK) {
+	// turned off when it was done with the card. The pin is kept as long as
+	// the bus.
+	if (acquire_pin(module, dev, "power-gpios", true, powerPin) == B_OK) {
 		TRACE_ALWAYS("Tegra %#" B_PRIx64 ": slot power on (%s)\n", regBase,
-			powered ? "on" : "off?");
+			is_active(powerPin) ? "on" : "off?");
 		snooze(10000);
 	}
 
 	status_t status = tegra20_setup_clock(module, dev, &quirks.baseClockKHz);
-	if (status != B_OK)
+	if (status != B_OK) {
+		release_pin(powerPin);
 		return status;
+	}
 
 	// From the "nvidia,tegra20-sdhci" quirks of Linux' sdhci-tegra.c
 	quirks.forceSpec200 = true;
@@ -254,11 +270,11 @@ tegra20_init(fdt_device_module_info* module, fdt_device* dev,
 	// Card detection is done through a GPIO on Tegra, not by the controller.
 	// TODO: use the "cd-gpios" GPIO for insertion and removal instead of
 	// assuming a card is present.
-	bool cardPresent;
-	if (tegra20_gpio(module, dev, "cd-gpios", false, false, &cardPresent)
-			== B_OK) {
+	tegra_pin cardDetect;
+	if (acquire_pin(module, dev, "cd-gpios", false, cardDetect) == B_OK) {
 		TRACE_ALWAYS("Tegra %#" B_PRIx64 ": card detect says %s\n", regBase,
-			cardPresent ? "inserted" : "not inserted");
+			is_active(cardDetect) ? "inserted" : "not inserted");
+		release_pin(cardDetect);
 	}
 	quirks.forceCardPresent = true;
 	return B_OK;
@@ -268,10 +284,25 @@ tegra20_init(fdt_device_module_info* module, fdt_device* dev,
 // #pragma mark -
 
 
+class SdhciFdtBus : public SdhciBus {
+public:
+								SdhciFdtBus(struct registers* registers,
+										uint8_t irq, const SdhciQuirks* quirks,
+										const tegra_pin& powerPin)
+									:
+									SdhciBus(registers, irq, false, quirks),
+									fPowerPin(powerPin)
+								{
+								}
+
+			tegra_pin			fPowerPin;
+};
+
+
 struct sdhci_fdt_compatible {
 	const char*	compatible;
 	status_t	(*init)(fdt_device_module_info* module, fdt_device* dev,
-					SdhciQuirks& quirks);
+					SdhciQuirks& quirks, tegra_pin& powerPin);
 };
 
 static const sdhci_fdt_compatible kSupportedControllers[] = {
@@ -341,7 +372,8 @@ init_bus_fdt(device_node* node, void** bus_cookie)
 	}
 
 	SdhciQuirks quirks = {};
-	status = controller->init(module, dev, quirks);
+	tegra_pin powerPin = {};
+	status = controller->init(module, dev, quirks, powerPin);
 	if (status != B_OK)
 		return status;
 
@@ -356,13 +388,15 @@ init_bus_fdt(device_node* node, void** bus_cookie)
 		(void**)&registers);
 	if (regsArea < B_OK) {
 		ERROR("Could not map registers\n");
+		release_pin(powerPin);
 		return regsArea;
 	}
 
 	TRACE("%s @ %#" B_PRIx64 ", IRQ %" B_PRIu64 "\n", controller->compatible,
 		regs, irq);
 
-	SdhciBus* bus = new(std::nothrow) SdhciBus(registers, irq, false, &quirks);
+	SdhciFdtBus* bus = new(std::nothrow) SdhciFdtBus(registers, irq, &quirks,
+		powerPin);
 
 	status = B_NO_MEMORY;
 	if (bus != NULL)
@@ -373,11 +407,23 @@ init_bus_fdt(device_node* node, void** bus_cookie)
 			delete bus;
 		else
 			delete_area(regsArea);
+		release_pin(powerPin);
 		return status;
 	}
 
-	*bus_cookie = bus;
+	// the hooks shared with the other buses expect an SdhciBus
+	*bus_cookie = static_cast<SdhciBus*>(bus);
 	return B_OK;
+}
+
+
+static void
+uninit_bus_fdt(void* cookie)
+{
+	SdhciFdtBus* bus = static_cast<SdhciFdtBus*>((SdhciBus*)cookie);
+	tegra_pin powerPin = bus->fPowerPin;
+	delete bus;
+	release_pin(powerPin);
 }
 
 
@@ -436,7 +482,7 @@ mmc_bus_interface gSDHCIFDTDeviceModule = {
 		},
 
 		.init_driver = init_bus_fdt,
-		.uninit_driver = uninit_bus,
+		.uninit_driver = uninit_bus_fdt,
 		.device_removed = bus_removed,
 	},
 

@@ -57,6 +57,10 @@ sdhci_generic_interrupt(void* data)
 }
 
 
+// the ADMA2 descriptor table and, after it, the bounce buffer
+static const size_t kDmaAreaSize = B_PAGE_SIZE + MMC_MAX_TRANSFER_SIZE;
+
+
 SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
 	const SdhciQuirks* quirks)
 	:
@@ -121,7 +125,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
 	// whole receive FIFO of the RTL8723BS in one CMD53). It has to be
 	// physically contiguous, and below 4GB since we use the 32-bit
 	// descriptor format and the 32-bit SDMA address register.
-	const size_t dmaSize = B_PAGE_SIZE + MMC_MAX_TRANSFER_SIZE;
+	const size_t dmaSize = kDmaAreaSize;
 	fDmaArea = create_area("sdhci dma", (void**)&fDmaDescriptors,
 		B_ANY_KERNEL_ADDRESS, dmaSize, B_32_BIT_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
@@ -1155,7 +1159,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 	// makes sure the descriptors are in memory before the transfer starts.
 	const bool cachedBuffer = dataMode != kDataModePio
 		&& (vecs != NULL || physical < fDmaDescriptorsPhysical
-			|| physical >= fDmaDescriptorsPhysical + 2 * B_PAGE_SIZE);
+			|| physical >= fDmaDescriptorsPhysical + kDmaAreaSize);
 	if (cachedBuffer) {
 		if (vecs != NULL) {
 			for (uint32 i = 0; i < vecCount; i++)
@@ -1207,7 +1211,9 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		// Present state: buffer write enable (bit 10), buffer read enable
 		// (bit 11). They say the same as the buffer ready status bits, but
 		// cannot be lost by a status acknowledge, so check both.
-		const uint32 bufferEnableBit = isWrite ? (1 << 10) : (1 << 11);
+		const uint32 bufferEnableBit = isWrite
+			? (uint32)PresentState::kBufferWriteEnable
+			: (uint32)PresentState::kBufferReadEnable;
 
 		// A multi-block CMD53 is read as fast as the blocks come: a reader
 		// that comes late lets the controller stop SDCLK between the blocks,
@@ -1237,7 +1243,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				uint32 present = fRegisters->present_state.Bits();
 				bool bufferEnabled = (present & bufferEnableBit) != 0
 					&& (isWrite || !fQuirks.earlyBufferReadEnable
-						|| (present & (1 << 9)) == 0);
+						|| (present & PresentState::kReadTransferActive) == 0);
 				if ((live & readyBit) != 0 || bufferEnabled)
 					break;
 				bigtime_t now = system_time();
@@ -1486,7 +1492,8 @@ SdhciBus::_ResyncDevice(const char* when)
 
 	// data the controller still holds for the driver to read
 	uint32 drained = 0;
-	while ((fRegisters->present_state.Bits() & (1 << 11)) != 0
+	while ((fRegisters->present_state.Bits()
+				& PresentState::kBufferReadEnable) != 0
 		&& drained < 64 * 1024) {
 		(void)fRegisters->buffer_data_port;
 		drained += 4;
