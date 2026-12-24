@@ -45,6 +45,7 @@ struct ServerRemoteDevice
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
 							announced(false),
+							removed(false),
 							services_running(0)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
@@ -80,6 +81,8 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	bool				announced;
 		// the user was told that the device is connected
+	bool				removed;
+		// the user removed the device: it leaves the list with its link
 	int32				services_running;
 		// a services thread reads the records of the device now
 };

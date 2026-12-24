@@ -150,6 +150,8 @@ AskPairing(const ServerRemoteDevice* device, const BString& text,
 		B_TRANSLATE("Cancel"), B_TRANSLATE("Pair"), NULL, B_WIDTH_AS_USUAL,
 		B_IDEA_ALERT);
 	alert->SetShortcut(0, B_ESCAPE);
+	// the window can come up while the user types: Enter must not pair
+	alert->SetDefaultButton(alert->ButtonAt(0));
 
 	BMessage* message = new BMessage(kMsgPairingConfirmation);
 	message->AddInt32("hci_id", hciId);

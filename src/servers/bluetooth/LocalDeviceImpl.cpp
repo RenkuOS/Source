@@ -189,7 +189,7 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 LocalDeviceImpl::~LocalDeviceImpl()
 {
 	// the links of a controller that goes away are gone with it
-	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
+	for (int32 i = fRemoteDevicesList.CountItems() - 1; i >= 0; i--) {
 		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
 		if (rd->conn_state != RemoteDevice::DISCONNECTED)
 			_LinkDown(rd);
@@ -364,8 +364,16 @@ LocalDeviceImpl::AddRemoteDevice(ServerRemoteDevice* rd)
 void
 LocalDeviceImpl::RemoveRemoteDevice(ServerRemoteDevice* rd)
 {
-	while (fRemoteDevicesList.RemoveItem(rd))
-		;
+	if (rd->conn_state == RemoteDevice::CONNECTED) {
+		// _LinkDown() takes it off the list: the watchers and the services
+		// have to hear that the link is gone
+		rd->removed = true;
+	} else {
+		rd->removed = false;
+		while (fRemoteDevicesList.RemoveItem(rd))
+			;
+	}
+
 	if (fDevices != NULL) {
 		fDevices->Remove(rd->bdaddr);
 		fDevices->Flush();
@@ -425,6 +433,9 @@ LocalDeviceImpl::_LinkDown(ServerRemoteDevice* rd)
 	notice.AddUInt8("status", BT_OK);
 	notice.AddData("bdaddr", B_ANY_TYPE, &rd->bdaddr, sizeof(bdaddr_t));
 	((BluetoothServer*)be_app)->NotifyWatchers(&notice);
+
+	if (rd->removed)
+		RemoveRemoteDevice(rd);
 }
 
 
@@ -2161,6 +2172,10 @@ LocalDeviceImpl::_InitStepDone(uint16 opcode, uint8 status,
 			->lmp_version;
 	}
 
+	// the reset drops the commands sent before it: nobody answers them now
+	if (fInitStep == kInitReset)
+		FailPendingRequests();
+
 	// a step that failed was reported: the next ones are still worth it
 	fInitStep++;
 	fInitTries = 0;
@@ -2549,7 +2564,7 @@ LocalDeviceImpl::HardwareError(struct hci_ev_hardware_error* event)
 	// again. The kernel drops its links when the reset completes.
 	syslog(LOG_WARNING, "bluetooth_server: hardware error %#x of the "
 		"controller, resetting it\n", event->hardware_code);
-	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
+	for (int32 i = fRemoteDevicesList.CountItems() - 1; i >= 0; i--) {
 		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
 		if (rd->conn_state != RemoteDevice::DISCONNECTED)
 			_LinkDown(rd);

@@ -1035,9 +1035,10 @@ BluetoothServer::LocateDelegateFromMessage(BMessage* message)
 
 
 /*!	Whether there is a link to \a address; \a bonded tells whether we have
-	the key of the device, \a encrypted whether the link is encrypted. With
-	\a authenticate, the link of a bonded device that is not encrypted is
-	authenticated, which turns the encryption on.
+	the key of the device, \a encrypted whether the link is encrypted, with a
+	key known to be long enough. With \a authenticate, the link of a bonded
+	device that is not encrypted is authenticated, which turns the
+	encryption on.
 */
 bool
 BluetoothServer::LinkSecurity(const bdaddr_t& address, bool& bonded,
@@ -1055,8 +1056,8 @@ BluetoothServer::LinkSecurity(const bdaddr_t& address, bool& bonded,
 
 		bonded = device->Bonds() != NULL
 			&& device->Bonds()->IsBonded(address);
-		encrypted = rd->encryption_enabled != 0;
-		if (authenticate && bonded && !encrypted)
+		encrypted = rd->encryption_enabled != 0 && rd->keySizeChecked;
+		if (authenticate && bonded && rd->encryption_enabled == 0)
 			device->Authenticate(rd->handle, true);
 		return true;
 	}

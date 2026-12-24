@@ -21,14 +21,14 @@
 #include "DeviceCache.h"
 #include "DeviceManager.h"
 #include "KeyVault.h"
-
-class SDPClient;
 #include "HCIDelegate.h"
 #include "LocalDeviceImpl.h"
 #include "SDPServer.h"
 #include "SDPClient.h"
 
 #include <PortListener.h>
+
+class SDPClient;
 
 #define BT "bluetooth_server: "
 
