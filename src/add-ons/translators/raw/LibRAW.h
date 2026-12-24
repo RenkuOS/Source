@@ -1,5 +1,6 @@
 /*
  * Copyright 2021, Jérôme Duval, jerome.duval@gmail.com.
+ * Modifications Copyright 2026 Akakor.
  * Distributed under the terms of the MIT License.
  */
 #ifndef LIBRAW_H
@@ -8,6 +9,8 @@
 
 #include <DataIO.h>
 #include <SupportDefs.h>
+
+#include <AutoDeleter.h>
 
 #include <libraw/libraw_const.h>
 
@@ -92,8 +95,8 @@ private:
 			monitor_hook		fProgressMonitor;
 			void*				fProgressData;
 
-			LibRaw*				fRaw;
-			LibRaw_haiku_datastream* fDatastream;
+			ObjectDeleter<LibRaw_haiku_datastream> fDatastream;
+			ObjectDeleter<LibRaw> fRaw;
 };
 
 
