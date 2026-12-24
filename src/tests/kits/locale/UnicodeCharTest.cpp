@@ -16,6 +16,7 @@ class UnicodeCharTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(AsciiChar_UnicodeChar_ReturnsCorrectProperties);
 	CPPUNIT_TEST(ISO8859Char_UnicodeChar_ReturnsCorrectProperties);
 	CPPUNIT_TEST(UTF8Char_UnicodeChar_ReturnsCorrectProperties);
+	CPPUNIT_TEST(InvalidCodePoint_ToUTF8_WritesReplacementChar);
 	CPPUNIT_TEST_SUITE_END();
 
 	struct Result {
@@ -139,6 +140,21 @@ public:
 		for (int i = 0; utf8chars[i] != 0; i++) {
 			_TestChar(BUnicodeChar::FromUTF8(utf8chars[i]), results[i]);
 		}
+	}
+
+	void InvalidCodePoint_ToUTF8_WritesReplacementChar()
+	{
+		const uint32 chars[] = { 0xd800, 0xdbff, 0xdc00, 0xdfff, 0x110000 };
+
+		for (size_t i = 0; i < B_COUNT_OF(chars); i++) {
+			char text[16];
+			_ToString(chars[i], text);
+			CPPUNIT_ASSERT_EQUAL(BString("\xef\xbf\xbd"), BString(text));
+		}
+
+		char text[16];
+		_ToString(0x10ffff, text);
+		CPPUNIT_ASSERT_EQUAL(BString("\xf4\x8f\xbf\xbf"), BString(text));
 	}
 };
 
