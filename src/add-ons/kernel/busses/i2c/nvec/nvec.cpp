@@ -869,7 +869,7 @@ release_repeating_key(nvec_device* device)
 }
 
 
-/*!	The backlight keys (Fn + F4 and F5) change the duty cycle of the PWM
+/*!	The backlight keys (Fn + F6 and F7) change the duty cycle of the PWM
 	driving the backlight, if the firmware left it running. The display
 	driver sets it too (the brightness of the Screen preferences, and the
 	backlight off while the screen sleeps), so the keys start from what the
@@ -914,25 +914,24 @@ set_lid_closed(nvec_device* device, bool closed)
 	device->lidClosed = closed;
 	TRACE_ALWAYS("lid %s\n", closed ? "closed" : "open");
 
-	{
-		// tell the power_daemon
-		MutexLocker locker(device->powerButtonLock);
-		device->lidChanged = true;
-		if (device->lidSelectPool != NULL)
-			notify_select_event_pool(device->lidSelectPool, B_SELECT_READ);
-	}
-
-	if (device->pwm == NULL)
-		return;
 	// Only the enable bit: the duty belongs to the display driver, which sets
 	// it to 0 while the screen sleeps. Saving and restoring the whole
 	// register, a screen that went to sleep with the lid closed woke up with
 	// the backlight off.
-	if (closed) {
-		device->lidPwm = *device->pwm & TEGRA_PWM_ENABLE;
-		*device->pwm &= ~TEGRA_PWM_ENABLE;
-	} else
-		*device->pwm |= device->lidPwm;
+	if (device->pwm != NULL) {
+		if (closed) {
+			device->lidPwm = *device->pwm & TEGRA_PWM_ENABLE;
+			*device->pwm &= ~TEGRA_PWM_ENABLE;
+		} else
+			*device->pwm |= device->lidPwm;
+	}
+
+	// Tell the power_daemon, now that the register is written: it may have the
+	// display driver change the duty at once.
+	MutexLocker locker(device->powerButtonLock);
+	device->lidChanged = true;
+	if (device->lidSelectPool != NULL)
+		notify_select_event_pool(device->lidSelectPool, B_SELECT_READ);
 }
 
 
@@ -1065,8 +1064,8 @@ handle_scan_code(nvec_device* device, uint8 code)
 	// the backlight keys (Fn + the sun keys) come as F7 and F6 on the AC100
 	// (e0 39 and e0 3a on other NVEC keyboards); without a backlight to
 	// change they are keys like the others
-	if (device->pwm != NULL && (scancode == 0x41 || scancode == 0x40 || scancode == 0xb9
-		|| scancode == 0xba)) {
+	if (device->pwm != NULL && (scancode == 0x41 || scancode == 0x40
+			|| scancode == 0xb9 || scancode == 0xba)) {
 		if (down) {
 			change_backlight(device,
 				scancode == 0x41 || scancode == 0xb9 ? 1 : -1);
@@ -1792,8 +1791,9 @@ rx_thread(void* data)
 				// the bits that changed, it says nothing of the lid: the
 				// next system status does.
 				if (message.size >= 6
-					&& (message_uint16(&message) & PWR_BUTTON) == 0)
+					&& (message_uint16(&message) & PWR_BUTTON) == 0) {
 					set_lid_closed(device, (message.data[4] & LID_SWITCH) != 0);
+				}
 				break;
 
 			case NVEC_SYS:
@@ -1805,7 +1805,6 @@ rx_thread(void* data)
 					// no event comes for a lid closed since before the start,
 					// and one may get lost
 					set_lid_closed(device, (message.data[6] & LID_SWITCH) != 0);
-					break;
 				}
 				break;
 
