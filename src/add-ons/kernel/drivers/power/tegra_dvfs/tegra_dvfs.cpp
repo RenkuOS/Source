@@ -78,18 +78,6 @@
 #define CAR_PLLP_BASE				0xa0
 #define CAR_PLLX_BASE				0xe0
 #define CAR_CLK_SOURCE_EMC			0x19c
-#define CAR_CLK_OUT_ENB_H			0x14
-#define CAR_CLK_ENB_FUSE			(1 << 7)
-
-#define TEGRA20_APB_MISC_BASE		0x70000000
-#define APB_MISC_GP_HIDREV			0x804
-
-#define TEGRA20_FUSE_BASE			0x7000f000
-	// the fuse registers start at 0x7000f800, past the first page
-#define FUSE_SKU_INFO				0x910
-#define FUSE_SPARE_BIT				0xa00
-
-#define OSCILLATOR_KHZ				12000
 
 #define TRACE_ALWAYS(x...)			dprintf("tegra_dvfs: " x)
 
@@ -138,25 +126,6 @@ static uint32
 dvm_millivolts(uint8 value)
 {
 	return 725 + (value & 0x1f) * 25;
-}
-
-
-/*!	The output of a PLL in kHz: oscillator * N / (M * 2^P), or nothing when
-	it is off.
-*/
-static uint32
-pll_khz(uint32 base)
-{
-	if ((base & (1U << 30)) == 0)
-		return 0;
-	if ((base & (1U << 31)) != 0)
-		return OSCILLATOR_KHZ;
-	uint32 m = base & 0x1f;
-	uint32 n = (base >> 8) & 0x3ff;
-	uint32 p = (base >> 20) & 0x7;
-	if (m == 0)
-		return 0;
-	return (uint64)OSCILLATOR_KHZ * n / m >> p;
 }
 
 
@@ -235,99 +204,14 @@ report_clocks(char* buffer, size_t size, size_t length)
 	length = append(buffer, size, length, "pllx %" B_PRIu32 " kHz (%#010"
 		B_PRIx32 ")\npllc %" B_PRIu32 " kHz (%#010" B_PRIx32 ")\npllm %"
 		B_PRIu32 " kHz (%#010" B_PRIx32 ")\npllp %" B_PRIu32 " kHz (%#010"
-		B_PRIx32 ")\n", pll_khz(pllx), pllx, pll_khz(pllc), pllc,
-		pll_khz(pllm), pllm, pll_khz(pllp), pllp);
+		B_PRIx32 ")\n", tegra20_pll_khz(pllx), pllx, tegra20_pll_khz(pllc),
+		pllc, tegra20_pll_khz(pllm), pllm, tegra20_pll_khz(pllp), pllp);
 	length = append(buffer, size, length, "cclk policy %#010" B_PRIx32
 		" divider %#010" B_PRIx32 "\nsclk policy %#010" B_PRIx32
 		" divider %#010" B_PRIx32 " system rate %#010" B_PRIx32 "\nemc "
 		"source %#010" B_PRIx32 "\n", cclk, cclkDivider, sclk, sclkDivider,
 		systemRate, emc);
 	return length;
-}
-
-
-/*!	A run of spare fuse bits, the most significant first, ORed with its
-	redundant copy, as Linux reads the speedo values.
-*/
-static uint32
-read_speedo(volatile uint32* spare, int32 msb, int32 lsb, int32 redundant)
-{
-	uint32 value = 0;
-	for (int32 i = msb; i >= lsb; i--)
-		value = (value << 1) | ((spare[i] | spare[i + redundant]) & 1);
-	return value * 4;
-}
-
-
-/*!	The chip revision, the SKU and the speedo values in the fuses tell which
-	voltages this particular chip needs, as in Linux' speedo-tegra20.c.
-*/
-static size_t
-report_fuses(char* buffer, size_t size, size_t length)
-{
-	void* address;
-	area_id carArea = map_physical_memory("tegra car", TEGRA20_CAR_BASE,
-		B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &address);
-	if (carArea < B_OK)
-		return length;
-	uint32 enable = ((volatile uint32*)address)[CAR_CLK_OUT_ENB_H / 4];
-	delete_area(carArea);
-	if ((enable & CAR_CLK_ENB_FUSE) == 0) {
-		return append(buffer, size, length, "fuses: clock off (%#010"
-			B_PRIx32 "), not read\n", enable);
-	}
-
-	area_id miscArea = map_physical_memory("tegra apb misc",
-		TEGRA20_APB_MISC_BASE, B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
-		B_KERNEL_READ_AREA, &address);
-	if (miscArea < B_OK)
-		return length;
-	uint32 chipID = ((volatile uint32*)address)[APB_MISC_GP_HIDREV / 4];
-	delete_area(miscArea);
-
-	area_id fuseArea = map_physical_memory("tegra fuse", TEGRA20_FUSE_BASE,
-		B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA, &address);
-	if (fuseArea < B_OK)
-		return length;
-	volatile uint32* fuse = (volatile uint32*)address;
-	uint32 sku = fuse[FUSE_SKU_INFO / 4];
-	volatile uint32* spare = fuse + FUSE_SPARE_BIT / 4;
-	uint32 cpuSpeedo = read_speedo(spare, 29, 20, 10);
-	uint32 socSpeedo = read_speedo(spare, 47, 40, 8);
-	bool a03p = (spare[18] | spare[19]) & 1;
-	delete_area(fuseArea);
-
-	// Linux' revisions: 1 = A01, 2 = A02, 3 = A03, 4 = A03p, 5 = A04
-	uint32 minor = (chipID >> 16) & 0xf;
-	uint32 revision = minor <= 2 ? minor : minor == 3 ? (a03p ? 4 : 3) : 5;
-	uint32 speedoID;
-	if (revision <= 2)
-		speedoID = 0;
-	else if (sku != 20 && sku != 23 && sku != 24 && sku != 27 && sku != 28)
-		speedoID = 1;
-	else
-		speedoID = 2;
-
-	static const uint32 kCPUProcessSpeedos[3][3] = {
-		{ 315, 366, 420 }, { 303, 368, 419 }, { 316, 331, 383 } };
-	static const uint32 kSoCProcessSpeedos[3][3] = {
-		{ 165, 195, 224 }, { 165, 195, 224 }, { 165, 195, 224 } };
-	uint32 cpuProcess = 0;
-	while (cpuProcess < 3
-		&& cpuSpeedo > kCPUProcessSpeedos[speedoID][cpuProcess]) {
-		cpuProcess++;
-	}
-	uint32 socProcess = 0;
-	while (socProcess < 3
-		&& socSpeedo > kSoCProcessSpeedos[speedoID][socProcess]) {
-		socProcess++;
-	}
-
-	return append(buffer, size, length, "chip id %#010" B_PRIx32 " (revision "
-		"%" B_PRIu32 "), sku %" B_PRIu32 "\nspeedo id %" B_PRIu32 ", cpu "
-		"speedo %" B_PRIu32 " (process %" B_PRIu32 "), soc speedo %" B_PRIu32
-		" (process %" B_PRIu32 ")\n", chipID, revision, sku, speedoID,
-		cpuSpeedo, cpuProcess, socSpeedo, socProcess);
 }
 
 
@@ -554,7 +438,6 @@ tegra_dvfs_read(void* cookie, off_t position, void* buffer, size_t* _length)
 	char text[2048];
 	size_t textLength = report_pmic(text, sizeof(text), 0);
 	textLength = report_clocks(text, sizeof(text), textLength);
-	textLength = report_fuses(text, sizeof(text), textLength);
 	textLength = report_cpufreq(text, sizeof(text), textLength);
 	if (textLength >= sizeof(text))
 		textLength = sizeof(text) - 1;
@@ -601,7 +484,7 @@ set_system_clock(uint32 mhz)
 	volatile uint32* car = (volatile uint32*)address;
 
 	if ((car[CAR_PLLC_BASE / 4] & (1U << 30)) == 0
-		|| pll_khz(car[CAR_PLLC_BASE / 4]) != 600000) {
+		|| tegra20_pll_khz(car[CAR_PLLC_BASE / 4]) != 600000) {
 		delete_area(area);
 		return B_NOT_SUPPORTED;
 	}
@@ -646,8 +529,10 @@ tegra_dvfs_write(void* cookie, off_t position, const void* buffer,
 
 	char command[32];
 	size_t length = min_c(*_length, sizeof(command) - 1);
-	if (user_memcpy(command, buffer, length) != B_OK)
+	if (user_memcpy(command, buffer, length) != B_OK) {
+		*_length = 0;
 		return B_BAD_ADDRESS;
+	}
 	command[length] = '\0';
 
 	char* value = strchr(command, ' ');
