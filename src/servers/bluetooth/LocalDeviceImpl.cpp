@@ -10,6 +10,7 @@
 #include "CommandManager.h"
 #include "Debug.h"
 #include "LocalDeviceImpl.h"
+#include "LEManager.h"
 #include "Notifications.h"
 #include "bluetooth/HCI/btHCI_command.h"
 
@@ -596,6 +597,11 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 */
 	BMessage* request = NULL;
 	int32 eventIndexLocation;
+
+	// LE links, their encryption and pairing are the LE manager's; it only
+	// looks, the events go on as before
+	if (LEManager::Default() != NULL)
+		LEManager::Default()->HandleEvent(GetID(), event);
 
 	// Some links report a change of the slots used in every few packets:
 	// nothing to do about it, but do not flood the log
