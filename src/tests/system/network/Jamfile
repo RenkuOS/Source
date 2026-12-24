@@ -25,6 +25,10 @@ SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest if_nameindex : if_nameindex.c : $(TARGET_NETWORK_LIBS) ;
+ObjectSysHdrs getifaddrs_device_count_test.c
+	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
+SimpleTest getifaddrs_device_count_test : getifaddrs_device_count_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv6_bind_foreign_address_test
 	: ipv6_bind_foreign_address_test.c : $(TARGET_NETWORK_LIBS) ;
 
