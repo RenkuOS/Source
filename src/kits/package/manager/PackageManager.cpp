@@ -1226,6 +1226,10 @@ retryDownload:
 						package->Info().Name().String());
 					if (!skippedReinstalls.Add(installed->Info().FileName()))
 						throw std::bad_alloc();
+					// drop it from the repository's changes, which the
+					// progress handler lists, too
+					packagesToActivate.RemoveItemAt(i--);
+					packagesToDeactivate.RemoveItem(installed);
 					continue;
 				}
 

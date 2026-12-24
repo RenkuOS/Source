@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		A telepítés folyamatban…
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		A telepítőablak bezárása előtt kérlek zárd be a Lemezkezelő ablakot!
 No optional packages available.	PackagesView		Nincsenek választható csomagok.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Ezt az operációs rendszert olyan partícióra kell telepíteni, amely a Be fájlrendszert használja, de jelenleg nincsenek ilyen partíciók a rendszeren.
 The mount point could not be retrieved.	InstallProgress		A csatolási pontot nem lehet meghatározni.
 <none>	InstallerWindow	No partition available	<nincs>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		A telepítés befejeződött. A rendszerindító szektor a lemezre ("%s") lett írva. Nyomd meg az "Újraindítás" gombot a számítógép újraindításához, vagy válassz új lemezt egy újabb telepítéshez.

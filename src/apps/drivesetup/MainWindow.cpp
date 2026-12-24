@@ -1691,9 +1691,10 @@ MainWindow::_Initialize(BDiskDevice* disk, partition_id selectedPartition,
 			BAlert* rawAlert = new BAlert("raw disk",
 				B_TRANSLATE("Formatting the whole disk leaves it without a "
 					"partition table, which EFI firmware cannot boot from.\n\n"
-					"Set the disk up for booting Haiku instead? That writes a "
-					"GUID partition table, a 64 MiB EFI system partition for "
-					"the boot loader, and gives the rest to Be File System.\n\n"
+					"Set the disk up for booting RenkuOS instead? That "
+					"writes a GUID partition table, a 64 MiB EFI system "
+					"partition for the boot loader, and gives the rest to Be "
+					"File System.\n\n"
 					"Either way, everything on the disk is lost."),
 				B_TRANSLATE("Set up for booting"),
 				B_TRANSLATE("Format the whole disk"), B_TRANSLATE("Cancel"),
@@ -1859,7 +1860,7 @@ MainWindow::_Initialize(BDiskDevice* disk, partition_id selectedPartition,
 			if (strcmp(diskSystem.PrettyName(), kPartitionTypeEFI) == 0
 				&& partition != NULL && partition->IsDevice()) {
 				BAlert* layoutAlert = new BAlert("boot layout",
-					B_TRANSLATE("Set this disk up for booting Haiku?\n\n"
+					B_TRANSLATE("Set this disk up for booting RenkuOS?\n\n"
 						"This creates a 64 MiB EFI system partition for the "
 						"boot loader, and gives the rest of the disk to a Be "
 						"File System partition to install onto.\n\n"
@@ -2099,7 +2100,7 @@ MainWindow::_CreateBootLayout(BDiskDevice* disk)
 		if (status != B_OK) {
 			_DisplayPartitionError(pass == 0
 				? B_TRANSLATE("Could not create the EFI system partition.")
-				: B_TRANSLATE("Could not create the Haiku partition."),
+				: B_TRANSLATE("Could not create the RenkuOS partition."),
 				NULL, status);
 			_ScanDrives();
 			return;
@@ -2172,8 +2173,8 @@ MainWindow::_CreateBootLayout(BDiskDevice* disk)
 	}
 
 	_DisplayPartitionError(B_TRANSLATE("The disk is ready. The boot loader is "
-		"already on the EFI partition, so installing onto the Haiku partition "
-		"is all that is left."));
+		"already on the EFI partition, so installing onto the RenkuOS "
+		"partition is all that is left."));
 
 	_ScanDrives();
 }
