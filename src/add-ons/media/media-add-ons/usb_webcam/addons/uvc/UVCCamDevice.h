@@ -31,6 +31,8 @@ public:
 									uint32 &height);
 	virtual status_t			PreferredVideoFrame(uint32 &width,
 									uint32 &height);
+	virtual void				SetFrameRate(float framesPerSecond);
+	virtual float				FrameRate() const;
 	virtual void				AddParameters(BParameterGroup *group,
 									int32 &index);
 	virtual status_t			GetParameterValue(int32 id,
@@ -49,6 +51,10 @@ private:
 									const usbvc_class_descriptor* descriptor,
 									size_t len);
 			status_t			_ProbeCommitFormat();
+			uint32				_WantedFrameInterval() const;
+			uint32				_SelectFrameInterval(
+									const usb_video_frame_descriptor*
+										descriptor);
 			status_t			_SelectBestAlternate();
 			status_t			_SelectIdleAlternate();
 			bool				_CanDecodeMJPEG();
@@ -90,6 +96,7 @@ private:
 			uint32				fFormatIndex;
 			uint32				fFrameIndex;
 			uint32				fFrameInterval;
+			float				fRequestedFrameRate;
 			uint32				fPreferredWidth;
 			uint32				fPreferredHeight;
 				// the size chosen through the resolution parameter, used

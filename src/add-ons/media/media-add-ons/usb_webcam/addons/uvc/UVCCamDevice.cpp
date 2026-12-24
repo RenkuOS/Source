@@ -79,6 +79,7 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 	fFormatIndex(1),
 	fFrameIndex(1),
 	fFrameInterval(333333),
+	fRequestedFrameRate(0),
 	fPreferredWidth(0),
 	fPreferredHeight(0),
 	fResolutionChange(0),
@@ -170,6 +171,10 @@ UVCCamDevice::UVCCamDevice(CamDeviceAddon& _addon, BUSBDevice* _device)
 
 UVCCamDevice::~UVCCamDevice()
 {
+	for (int32 i = fUncompressedFrames.CountItems() - 1; i >= 0; i--)
+		free(fUncompressedFrames.ItemAt(i));
+	for (int32 i = fMJPEGFrames.CountItems() - 1; i >= 0; i--)
+		free(fMJPEGFrames.ItemAt(i));
 	free(fHeaderDescriptor);
 }
 
@@ -246,13 +251,32 @@ UVCCamDevice::_ParseVideoStreaming(const usbvc_class_descriptor* _descriptor,
 		{
 			const usb_video_frame_descriptor* descriptor
 				= (const usb_video_frame_descriptor*)_descriptor;
+			// the fixed part must be complete, and a continuous interval
+			// range needs the three uint32 bounds behind it; everything
+			// after the copy below trusts descriptor->length
+			if (descriptor->length
+					< offsetof(usb_video_frame_descriptor, continuous)
+				|| (descriptor->frame_interval_type == 0
+					&& descriptor->length
+						< offsetof(usb_video_frame_descriptor, continuous)
+							+ sizeof(descriptor->continuous))) {
+				fprintf(stderr, "ignoring frame descriptor with bad "
+					"length %u\n", descriptor->length);
+				break;
+			}
+			// a whole copy: the struct ends in a variable list of frame
+			// intervals, which a copy of the struct alone would cut off
+			usb_video_frame_descriptor* copy
+				= (usb_video_frame_descriptor*)malloc(descriptor->length);
+			if (copy == NULL)
+				break;
+			memcpy(copy, descriptor, descriptor->length);
 			if (_descriptor->descriptorSubtype == USB_VIDEO_VS_FRAME_UNCOMPRESSED) {
 				printf("VS_FRAME_UNCOMPRESSED:");
-				fUncompressedFrames.AddItem(
-					new usb_video_frame_descriptor(*descriptor));
+				fUncompressedFrames.AddItem(copy);
 			} else {
 				printf("VS_FRAME_MJPEG:");
-				fMJPEGFrames.AddItem(new usb_video_frame_descriptor(*descriptor));
+				fMJPEGFrames.AddItem(copy);
 			}
 			printf("\tbFrameIdx=%d,stillsupported=%s,"
 				"fixedframerate=%s\n", descriptor->frame_index,
@@ -269,9 +293,19 @@ UVCCamDevice::_ParseVideoStreaming(const usbvc_class_descriptor* _descriptor,
 					descriptor->continuous.min_frame_interval,
 					descriptor->continuous.max_frame_interval,
 					descriptor->continuous.frame_interval_step);
-			} else for (uint8 i = 0; i < descriptor->frame_interval_type; i++) {
-				printf("\tdiscrete frame interval: %" B_PRIu32 "\n",
-					descriptor->discrete_frame_intervals[i]);
+			} else {
+				// trust length over the claimed interval count, as
+				// _SelectFrameInterval() does
+				uint8 count = descriptor->frame_interval_type;
+				size_t room = (descriptor->length
+					- offsetof(usb_video_frame_descriptor, continuous))
+						/ sizeof(uint32);
+				if (count > room)
+					count = (uint8)room;
+				for (uint8 i = 0; i < count; i++) {
+					printf("\tdiscrete frame interval: %" B_PRIu32 "\n",
+						descriptor->discrete_frame_intervals[i]);
+				}
 			}
 			break;
 		}
@@ -607,10 +641,6 @@ find_frame(const BList& frames, uint32 width, uint32 height)
 // from the first parameter id). Its values are width << 16 | height.
 static const int32 kResolutionParameter = 32;
 
-// The time between the frames the producer sends, in the 100 ns units of
-// UVC: 5 frames per second (FIELD_RATE in Producer.cpp).
-static const uint32 kProducerFrameInterval = 2000000;
-
 
 static int32
 resolution_value(uint32 width, uint32 height)
@@ -743,15 +773,19 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 		mjpeg = find_frame(fMJPEGFrames, width, height);
 
 	// Uncompressed frames need no decoding: they are taken unless the camera
-	// sends this size as MJPEG only, or as uncompressed frames too slowly for
-	// the producer, which sends at most kProducerFrameInterval apart. A
-	// faster MJPEG stream gives it nothing more.
+	// sends this size as MJPEG only, or cannot send it uncompressed at the
+	// rate the consumer asked for (without a wish, at its fastest) while
+	// MJPEG comes closer to it.
 	const usb_video_frame_descriptor* descriptor = uncompressed;
-	if (mjpeg != NULL && (uncompressed == NULL
-			|| (uncompressed->default_frame_interval > kProducerFrameInterval
-				&& mjpeg->default_frame_interval
-					< uncompressed->default_frame_interval))) {
-		descriptor = mjpeg;
+	if (mjpeg != NULL) {
+		if (uncompressed == NULL) {
+			descriptor = mjpeg;
+		} else {
+			uint32 bestUncompressed = _SelectFrameInterval(uncompressed);
+			if (bestUncompressed > _WantedFrameInterval()
+				&& _SelectFrameInterval(mjpeg) < bestUncompressed)
+				descriptor = mjpeg;
+		}
 	}
 	if (descriptor == NULL) {
 		fprintf(stderr, "UVCCamDevice::AcceptVideoFrame() Invalid frame"
@@ -759,14 +793,85 @@ UVCCamDevice::AcceptVideoFrame(uint32& width, uint32& height)
 		return B_ERROR;
 	}
 
-	// The camera counts its frames from 1, and may not reach 30 frames per
-	// second at every size: ask for the rate it suggests.
+	// The camera counts its frames from 1.
 	fCompressed = descriptor == mjpeg;
 	fFormatIndex = fCompressed ? fMJPEGFormatIndex : fUncompressedFormatIndex;
 	fFrameIndex = descriptor->frame_index;
-	fFrameInterval = descriptor->default_frame_interval;
+	fFrameInterval = _SelectFrameInterval(descriptor);
 	SetVideoFrame(BRect(0, 0, width - 1, height - 1));
 	return B_OK;
+}
+
+
+/*!	The frame interval of the rate the consumer asked for, in the 100 ns
+	units of UVC, or 0 without a wish.
+*/
+uint32
+UVCCamDevice::_WantedFrameInterval() const
+{
+	if (fRequestedFrameRate <= 0)
+		return 0;
+	// a rate below ~0.0024 fps would overflow the uint32
+	double interval = 10000000.0 / fRequestedFrameRate + 0.5;
+	if (interval >= 4294967295.0)
+		return 4294967295u;
+	return (uint32)interval;
+}
+
+
+/*!	The interval closest to the rate the consumer asked for, of the ones the
+	frame offers; without a wish, its fastest. The probe can still move it:
+	the device answers with what it will really do.
+*/
+uint32
+UVCCamDevice::_SelectFrameInterval(
+	const usb_video_frame_descriptor* descriptor)
+{
+	uint32 wanted = _WantedFrameInterval();
+
+	if (descriptor->frame_interval_type == 0) {
+		// a continuous range
+		uint32 interval = wanted;
+		if (interval == 0 || interval < descriptor->continuous.min_frame_interval)
+			interval = descriptor->continuous.min_frame_interval;
+		if (interval > descriptor->continuous.max_frame_interval)
+			interval = descriptor->continuous.max_frame_interval;
+		return interval;
+	}
+
+	// discrete intervals: the fastest, or the nearest to the wish
+	// (_ParseVideoStreaming() made sure length covers the fixed part)
+	uint8 count = descriptor->frame_interval_type;
+	size_t room = (descriptor->length
+		- offsetof(usb_video_frame_descriptor, continuous)) / sizeof(uint32);
+	if (count > room)
+		count = (uint8)room;
+	if (count == 0)
+		return descriptor->default_frame_interval;
+	uint32 best = descriptor->discrete_frame_intervals[0];
+	for (uint8 i = 1; i < count; i++) {
+		uint32 interval = descriptor->discrete_frame_intervals[i];
+		if (wanted == 0 ? interval < best
+				: llabs((int64)interval - wanted) < llabs((int64)best - wanted))
+			best = interval;
+	}
+	return best;
+}
+
+
+void
+UVCCamDevice::SetFrameRate(float framesPerSecond)
+{
+	fRequestedFrameRate = framesPerSecond;
+}
+
+
+float
+UVCCamDevice::FrameRate() const
+{
+	if (fFrameInterval == 0)
+		return 0;
+	return 10000000.0f / fFrameInterval;
 }
 
 
@@ -809,8 +914,8 @@ UVCCamDevice::_ProbeCommitFormat()
 		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT, USB_VIDEO_RC_SET_CUR,
 		USB_VIDEO_VS_PROBE_CONTROL << 8, fStreamingIndex, length, &request);
 	if (actualLength != length) {
-		fprintf(stderr, "UVCCamDevice::_ProbeFormat() SET_CUR ProbeControl1"
-			" failed %ld\n", actualLength);
+		fprintf(stderr, "UVCCamDevice::_ProbeCommitFormat() SET_CUR"
+			" ProbeControl failed %" B_PRIuSIZE "\n", actualLength);
 		return B_ERROR;
 	}
 
@@ -832,9 +937,29 @@ UVCCamDevice::_ProbeCommitFormat()
 
 	usb_video_probe_and_commit_controls response;
 	memset(&response, 0, sizeof(response));
-	actualLength = fDevice->ControlTransfer(
+	ssize_t received = fDevice->ControlTransfer(
 		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_IN, USB_VIDEO_RC_GET_CUR,
 		USB_VIDEO_VS_PROBE_CONTROL << 8, fStreamingIndex, length, &response);
+	// a UVC 1.1 device may still answer with the 26 byte layout of UVC 1.0
+	if (received < 26) {
+		fprintf(stderr, "UVCCamDevice::_ProbeCommitFormat() GET_CUR"
+			" ProbeControl failed %" B_PRIdSSIZE "\n", received);
+		return B_ERROR;
+	}
+
+	// What the device answers is what it will do: commit that, and keep the
+	// frame interval it chose. But a device answering with another format
+	// than the negotiated one would be decoded as the negotiated one;
+	// commit the request then, which is what this driver always did.
+	const usb_video_probe_and_commit_controls* commit = &response;
+	if (response.format_index != fFormatIndex
+		|| response.frame_index != fFrameIndex) {
+		fprintf(stderr, "UVCCamDevice::_ProbeCommitFormat() device moved to"
+			" format %d frame %d, committing the request\n",
+			response.format_index, response.frame_index);
+		commit = &request;
+	} else if (response.frame_interval != 0)
+		fFrameInterval = response.frame_interval;
 
 	/*
 	actualLength = fDevice->ControlTransfer(
@@ -849,10 +974,11 @@ UVCCamDevice::_ProbeCommitFormat()
 
 	actualLength = fDevice->ControlTransfer(
 		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT, USB_VIDEO_RC_SET_CUR,
-		USB_VIDEO_VS_COMMIT_CONTROL << 8, fStreamingIndex, length, &request);
+		USB_VIDEO_VS_COMMIT_CONTROL << 8, fStreamingIndex, length,
+		(void*)commit);
 	if (actualLength != length) {
-		fprintf(stderr, "UVCCamDevice::_ProbeFormat() SetCur CommitControl"
-			" failed\n");
+		fprintf(stderr, "UVCCamDevice::_ProbeCommitFormat() SetCur"
+			" CommitControl failed\n");
 		return B_ERROR;
 	}
 

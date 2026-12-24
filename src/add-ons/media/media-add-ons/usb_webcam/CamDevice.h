@@ -64,6 +64,13 @@ class CamDevice {
 	virtual status_t	SuggestVideoFrame(uint32 &width, uint32 &height);
 	virtual status_t	AcceptVideoFrame(uint32 &width, uint32 &height);
 	virtual status_t	PreferredVideoFrame(uint32 &width, uint32 &height);
+	// the frame rate the consumer asked for, 0 for the fastest the device
+	// offers; set before AcceptVideoFrame(), which decides what the device
+	// will really do
+	virtual void		SetFrameRate(float framesPerSecond) {};
+	// frames per second AcceptVideoFrame() chose, 0 when the device has
+	// no say in it
+	virtual float		FrameRate() const { return 0; };
 	virtual status_t	SetVideoFrame(BRect rect);
 	virtual BRect		VideoFrame() const { return fVideoFrame; };
 	virtual status_t	SetScale(float scale);
