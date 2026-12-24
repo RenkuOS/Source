@@ -249,6 +249,7 @@ struct tegra_dc_device {
 	}					overlay_buffers[MAX_OVERLAY_BUFFERS];
 	bool				overlay_ready;	// filters, CSC and blending set
 	int32				shown_overlay;	// index of the buffer, or -1
+	int32				shown_hdmi_video;	// the same, on the HDMI screen
 };
 
 
@@ -986,6 +987,8 @@ free_overlay_buffer(int32 slot)
 	}
 
 	hdmi_release_buffer(sDevice.overlay_buffers[slot].physical);
+	if (sDevice.shown_hdmi_video == slot)
+		sDevice.shown_hdmi_video = -1;
 
 	delete_area(sDevice.overlay_buffers[slot].area);
 	sDevice.overlay_buffers[slot].area = -1;
@@ -1134,9 +1137,15 @@ configure_overlay(const tegra_dc_overlay_config& config, void* owner)
 static status_t
 set_hdmi_video(const tegra_dc_hdmi_video& config, void* owner)
 {
+	// one at a time: only who shows a video may replace it or stop it
+	int32 shown = sDevice.shown_hdmi_video;
+	if (shown >= 0 && sDevice.overlay_buffers[shown].owner != owner)
+		return B_BUSY;
+
 	hdmi_video video = {};
 	if (!config.enable) {
 		hdmi_set_video(video);
+		sDevice.shown_hdmi_video = -1;
 		return B_OK;
 	}
 
@@ -1177,6 +1186,7 @@ set_hdmi_video(const tegra_dc_hdmi_video& config, void* owner)
 	video.width = config.width;
 	video.height = config.height;
 	hdmi_set_video(video);
+	sDevice.shown_hdmi_video = slot;
 	return B_OK;
 }
 
@@ -1358,7 +1368,8 @@ init_device()
 
 	// An external screen shows the same frame buffer
 	status = hdmi_start(SCANOUT_BASE, PANEL_WIDTH, PANEL_HEIGHT,
-		depth32 ? COLOR_DEPTH_B8G8R8A8 : COLOR_DEPTH_B5G6R5, info.bytes_per_row);
+		depth32 ? COLOR_DEPTH_B8G8R8A8 : COLOR_DEPTH_B5G6R5,
+		info.bytes_per_row);
 	if (status != B_OK)
 		ERROR("no HDMI output: %s\n", strerror(status));
 
@@ -1702,6 +1713,7 @@ init_driver(void)
 	sDevice.panel_power_pin = -1;
 	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++)
 		sDevice.overlay_buffers[i].area = -1;
+	sDevice.shown_hdmi_video = -1;
 	sDevice.shown_overlay = -1;
 	mutex_init(&sDevice.lock, "tegra_dc");
 	return B_OK;
