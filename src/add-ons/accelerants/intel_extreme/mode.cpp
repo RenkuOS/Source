@@ -142,14 +142,13 @@ set_frame_buffer_registers(uint32 offset, uint32 hStart)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SER5)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SOC0)) {
-		// Alder Lake's PLANE_OFFSET is the same x/y register (PLANE_SURF needs 4K alignment)
+		// From Skylake on, the planes have no linear offset register any more,
+		// only PLANE_OFFSET with x and y (PLANE_SURF needs 4K alignment).
 		if (sharedInfo.device_type.InGroup(INTEL_GROUP_HAS)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_VLV)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_CHV)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_BDW)
-//			|| sharedInfo.device_type.InGroup(INTEL_GROUP_SKY)
-			|| sharedInfo.device_type.InGroup(INTEL_GROUP_KBY)
-			|| sharedInfo.device_type.InGroup(INTEL_GROUP_ALD)) {
+			|| sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)) {
 			uint32 offsetValue = ((uint32)mode.v_display_start << 16) | hStart;
 			write32(INTEL_DISPLAY_A_OFFSET_HAS + offset, offsetValue);
 			read32(INTEL_DISPLAY_A_OFFSET_HAS + offset);
