@@ -155,8 +155,9 @@ LEManager::_ReadFixed(int descriptor, uint16 cid)
 
 /*!	A PDU for a link nobody serves: what the kernel would have answered
 	(ATT requests are not supported, indications confirmed, a pairing not
-	supported). A Security Request of a bonded device starts serving it,
-	encrypted with its bond.
+	supported). A Security Request of a device starts serving it:
+	encrypted with its bond, or, as the device and not the user asked,
+	paired after the user agrees.
 */
 void
 LEManager::_Unserved(LELink* link, uint16 cid, const uint8* pdu,
@@ -194,11 +195,9 @@ LEManager::_Unserved(LELink* link, uint16 cid, const uint8* pdu,
 		SMPClearSecret(bond.ltk, sizeof(bond.ltk));
 		LOG(LE_LOG_INFO, "Security Request from %s (AuthReq 0x%02x)%s",
 			address, length > 1 ? pdu[1] : 0,
-			bonded ? "" : ": not bonded, not taken up");
-		if (bonded) {
-			link->asked = true;
-			_StartWorker(link, true, "le security request");
-		}
+			bonded ? "" : ": not bonded, asking the user");
+		link->asked = true;
+		_StartWorker(link, true, "le security request");
 	}
 
 	if (answerLength > 0) {

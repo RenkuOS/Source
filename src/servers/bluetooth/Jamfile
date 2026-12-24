@@ -37,6 +37,7 @@ Application bluetooth_server
 	LEManager.cpp
 	LELinkService.cpp
 	LEP256.c
+	LEPairing.cpp
 	LESMPChannel.cpp
 	LESMPInitiator.cpp
 	LESecureConnectionsCrypto.cpp

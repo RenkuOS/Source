@@ -80,7 +80,8 @@ LEManager::_WorkerDone()
 
 
 /*!	A link that came up without the user asking: a bonded device that came
-	back is encrypted with its key and served.
+	back is encrypted with its key and served; a device that asked for
+	security (a Security Request) is paired after the user agrees.
 */
 void
 LEManager::_Serve(LELink* link, bool asked)
@@ -88,7 +89,8 @@ LEManager::_Serve(LELink* link, bool asked)
 	status_t status = _Attach(link);
 	if (status == B_OK)
 		status = _SecureWithBond(link);
-	(void)asked;
+	if (status == B_ENTRY_NOT_FOUND && asked)
+		status = _PairForDevice(link);
 
 	if (status == B_OK)
 		_RunLink(link, NULL, 0, NULL);

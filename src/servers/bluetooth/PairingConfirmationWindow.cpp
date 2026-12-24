@@ -36,13 +36,15 @@ static const bigtime_t kAnswerTimeout = 30000000;
 
 
 PairingConfirmationWindow::PairingConfirmationWindow(hci_id hid,
-	bdaddr_t address, uint32 passkey, const char* name, bool showCode)
+	bdaddr_t address, uint32 passkey, const char* name, bool showCode,
+	const char* question, int32 requestID)
 	:
 	BWindow(BRect(700, 200, 1000, 400), B_TRANSLATE("Bluetooth pairing"),
 		B_FLOATING_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
 		B_NOT_ZOOMABLE | B_NOT_RESIZABLE | B_AUTO_UPDATE_SIZE_LIMITS),
 	fHid(hid),
 	fAddress(address),
+	fRequestID(requestID),
 	fAnswered(false),
 	fTimeout(NULL)
 {
@@ -61,7 +63,9 @@ PairingConfirmationWindow::PairingConfirmationWindow(hci_id hid,
 		device = bdaddrUtils::ToString(address);
 
 	BString message;
-	if (showCode)
+	if (question != NULL)
+		message = question;
+	else if (showCode)
 		message = B_TRANSLATE("Pair with this device if it shows the same "
 			"code:");
 	else
@@ -152,5 +156,7 @@ PairingConfirmationWindow::_Answer(bool accept)
 	reply.AddInt32("hci_id", fHid);
 	reply.AddData("bdaddr", B_ANY_TYPE, &fAddress, sizeof(bdaddr_t));
 	reply.AddBool("accept", accept);
+	if (fRequestID >= 0)
+		reply.AddInt32("request_id", fRequestID);
 	be_app->PostMessage(&reply);
 }

@@ -310,6 +310,16 @@ void BluetoothServer::MessageReceived(BMessage* message)
 
 		case kMsgUserConfirmationReply:
 		{
+			// a question of an LE pairing has an id
+			int32 requestID;
+			bool answer;
+			if (message->FindInt32("request_id", &requestID) == B_OK) {
+				if (fLEManager != NULL
+					&& message->FindBool("accept", &answer) == B_OK)
+					fLEManager->ConfirmationReply(requestID, answer);
+				return;
+			}
+
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
 			const bdaddr_t* address;
 			ssize_t size;
@@ -353,6 +363,15 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			}
 			return;
 		}
+
+		case BT_MSG_LE_PAIR:
+			if (fLEManager == NULL) {
+				reply.AddInt32("status", B_NOT_SUPPORTED);
+				message->SendReply(&reply);
+				return;
+			}
+			fLEManager->Pair(DetachCurrentMessage());
+			return;
 
 		case BT_MSG_COUNT_LOCAL_DEVICES:
 			status = HandleLocalDevicesCount(message, &reply);

@@ -64,6 +64,11 @@ LEManager::LEManager()
 	fDispatcher(-1),
 	fQuitting(false),
 	fStopped(false),
+	fConnectingHid(-1),
+	fConnected(-1),
+	fConnectedLink(NULL),
+	fConnectStatus(kNoStatus),
+	fConnectIssued(false),
 	fInitiating(false),
 	fAutoConnecting(false),
 	fRestartAutoConnect(false),
@@ -73,9 +78,12 @@ LEManager::LEManager()
 	fProgramWaiting(false),
 	fProgramWaitingHid(-1),
 	fProgramWaitGeneration(0),
-	fControllers(2)
+	fControllers(2),
+	fQuestions(2),
+	fNextQuestion(1)
 {
 	fWakeUp[0] = fWakeUp[1] = -1;
+	memset(&fConnectingAddress, 0, sizeof(fConnectingAddress));
 	sDefault = this;
 }
 
@@ -101,7 +109,8 @@ LEManager::Start()
 {
 	fBonds.Load();
 
-	if (pipe(fWakeUp) != 0)
+	fConnected = create_sem(0, "le connection");
+	if (fConnected < 0 || pipe(fWakeUp) != 0)
 		return B_NO_MEMORY;
 
 	fATTSocket = BindFixedChannel(L2CAP_CID_ATT);
@@ -168,12 +177,16 @@ LEManager::Stop()
 	}
 
 	// the workers end with their links: their sockets see the other end
-	// close
+	// close, a connection attempt and a question to the user end at once
 	fLock.Lock();
 	for (int32 i = 0; i < fLinks.CountItems(); i++) {
 		CloseEnd(fLinks.ItemAt(i)->smp[1]);
 		CloseEnd(fLinks.ItemAt(i)->att[1]);
 	}
+	for (int32 i = 0; i < fQuestions.CountItems(); i++)
+		release_sem(fQuestions.ItemAt(i)->answered);
+	if (fConnected >= 0)
+		release_sem(fConnected);
 	fLock.Unlock();
 
 	// what they wait for is bounded (the SMP timeout, the encryption
@@ -210,6 +223,9 @@ LEManager::Stop()
 	CloseEnd(fSMPSocket);
 	CloseEnd(fWakeUp[0]);
 	CloseEnd(fWakeUp[1]);
+	if (fConnected >= 0)
+		delete_sem(fConnected);
+	fConnected = -1;
 	fStopped = true;
 	return true;
 }
@@ -348,7 +364,12 @@ LEManager::HandleEvent(hci_id hid, const struct hci_event_header* event)
 				fInitiating = false;
 				fAutoConnecting = false;
 				_InitiatingEnded();
-				if (fProgramConnecting) {
+				if (fConnectIssued && fConnectingHid == hid
+					&& fConnectedLink == NULL) {
+					// the pairing's own
+					fConnectStatus = data[0];
+					release_sem(fConnected);
+				} else if (fProgramConnecting) {
 					fProgramConnecting = false;
 					locker.Unlock();
 					_ResumeAutoConnect(hid);
@@ -431,6 +452,9 @@ LEManager::_LinkUp(hci_id hid, const uint8* complete, bool enhanced)
 	LEAddressString(event->peer_address.b, address);
 
 	BAutolock locker(fLock);
+	bool ours = fConnectIssued && fConnectingHid == hid
+		&& fConnectedLink == NULL
+		&& bdaddrUtils::Compare(fConnectingAddress, event->peer_address);
 	// the end of an LE Create Connection, whatever it was (a peripheral
 	// link would not be, but this side does not advertise)
 	bool wasAutoConnecting = fAutoConnecting;
@@ -448,6 +472,12 @@ LEManager::_LinkUp(hci_id hid, const uint8* complete, bool enhanced)
 		LOG(LE_LOG_INFO, "LE connection %s: status 0x%02x%s", address,
 			event->status, event->status == kUnknownConnection
 				? " (cancelled)" : "");
+		if (fConnectIssued && fConnectingHid == hid && fConnectedLink == NULL
+			&& (ours || event->status == kUnknownConnection)) {
+			// the pairing's own attempt ended
+			fConnectStatus = event->status;
+			release_sem(fConnected);
+		}
 		locker.Unlock();
 		if (resume)
 			_ResumeAutoConnect(hid);
@@ -469,6 +499,15 @@ LEManager::_LinkUp(hci_id hid, const uint8* complete, bool enhanced)
 	LOG(LE_LOG_INFO, "LE link %#x to %s (%s), interval %.2f ms", handle,
 		address, link->addressType != 0 ? "random" : "public",
 		B_LENDIAN_TO_HOST_INT16(event->interval) * 1.25);
+
+	if (ours) {
+		// the pairing's; it resumes the bonded devices' connection
+		link->references++;
+		fConnectedLink = link;
+		fConnectStatus = BT_OK;
+		release_sem(fConnected);
+		return;
+	}
 
 	LEBond bond;
 	if (link->role == 0 && fBonds.Find(link->address, link->addressType, bond)
@@ -610,7 +649,7 @@ LEManager::_StartAutoConnect(hci_id hid)
 	{
 		BAutolock locker(fLock);
 		if (fAutoConnecting || fInitiating || fAutoConnectPauses > 0
-			|| fQuitting)
+			|| fConnectingHid >= 0 || fQuitting)
 			return;
 		for (int32 i = 0; i < fBonds.Count(); i++) {
 			LEBond* bond = new(std::nothrow) LEBond;

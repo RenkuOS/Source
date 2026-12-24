@@ -23,7 +23,9 @@
 	Bluetooth::LELog(level, "manager", format, ##args)
 
 
+static const bigtime_t kConnectTimeout = 10000000;
 static const bigtime_t kEncryptTimeout = 10000000;
+static const bigtime_t kCancelTimeout = 2000000;
 static const bigtime_t kStopTimeout = 35000000;
 	// longer than anything a worker waits for: the SMP timeout is 30 s
 static const bigtime_t kListenerTimeout = 1000000;

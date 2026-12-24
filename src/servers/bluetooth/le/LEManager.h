@@ -21,6 +21,7 @@
 
 
 struct LELink;
+namespace Bluetooth { struct LESMPResult; }
 
 
 // to the looper: a program's command that waited for the controller may go
@@ -28,8 +29,9 @@ struct LELink;
 static const uint32 kMsgLEControllerFree = 'leFr';
 
 
-/*!	The LE links of bluetooth_server: the bonds, encrypting the link again
-	when a bonded device comes back, and what runs on a secured link.
+/*!	The LE links of bluetooth_server: pairing (SMP over the fixed channel
+	6), the bonds, encrypting the link again when a bonded device comes
+	back, and what runs on a secured link.
 
 	The kernel gives the fixed channels of all LE links to one socket each
 	(ATT and SMP, <bluetooth/L2CAP/btL2CAP.h>). A thread here reads them and
@@ -75,6 +77,17 @@ public:
 			bool				ControllerFree(int32 generation,
 									bool timedOut);
 
+	// from the looper
+			void				Pair(BMessage* request);
+				// takes the (detached) request
+			void				ConfirmationReply(int32 id, bool accept);
+				// the answer to the question id (Confirm())
+
+	// for the workers
+			bool				Confirm(hci_id hid, const bdaddr_t& address,
+									uint32 value, bool showCode,
+									const char* question, bigtime_t deadline);
+
 private:
 	static	status_t			_DispatcherThread(void* data);
 			void				_Dispatch();
@@ -83,7 +96,17 @@ private:
 									const uint8* pdu, size_t length);
 			void				_WakeUp();
 
+	static	status_t			_PairThread(void* data);
 	static	status_t			_ServeThread(void* data);
+			status_t			_Pair(BMessage* request);
+			status_t			_PairForDevice(LELink* link);
+			status_t			_Secure(LELink* link,
+									const Bluetooth::LESMPResult& outcome,
+									bool& _bonded);
+			status_t			_ReceiveKeys(LELink* link, uint8 keys,
+									LEBond& bond);
+			status_t			_Connect(hci_id hid, const bdaddr_t& address,
+									uint8 type, LELink** _link);
 			void				_Serve(LELink* link, bool asked);
 			status_t			_Encrypt(LELink* link, const uint8 ltk[16],
 									uint16 ediv, const uint8 rand[8]);
@@ -128,6 +151,14 @@ private:
 			bool				fQuitting;
 			bool				fStopped;
 
+			// one connection attempt at a time on a controller
+			hci_id				fConnectingHid;
+			bdaddr_t			fConnectingAddress;
+			sem_id				fConnected;
+			LELink*				fConnectedLink;
+			uint8				fConnectStatus;
+			bool				fConnectIssued;
+				// our LE Create Connection is out
 			bool				fInitiating;
 				// the controller has an LE Create Connection pending, as
 				// its events tell (Command Status, LE Connection Complete)
@@ -154,6 +185,15 @@ private:
 				bool			addressKnown;
 			};
 			BObjectList<Controller> fControllers;
+
+			// a question to the user, answered by its window
+			struct Question {
+				int32			id;
+				sem_id			answered;
+				bool			accept;
+			};
+			BObjectList<Question> fQuestions;
+			int32				fNextQuestion;
 
 			BList				fWorkers;
 				// the thread_ids of the threads serving links
