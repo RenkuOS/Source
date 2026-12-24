@@ -49,6 +49,8 @@ typedef PortListener<struct hci_event_header,
 	24					// Some devices have sent chunks of 24 events(inquiry result)
 	> BluetoothPortListener;
 
+class LEManager;
+
 class BluetoothServer : public BApplication
 {
 public:
@@ -112,6 +114,7 @@ private:
 
 	// Notification system
 	BluetoothPortListener*	fEventListener2;
+	LEManager*				fLEManager;
 	
 	DeviceManager*			fDeviceManager;
 	
