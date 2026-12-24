@@ -473,6 +473,51 @@ set_timing(const firmware_timing& timing, const frame_buffer& buffer,
 }
 
 
+/*!	The frame buffer a mode needs. */
+static size_t
+mode_buffer_size(const firmware_timing& timing)
+{
+	return (size_t)timing.hdisplay * timing.vdisplay * 4;
+}
+
+
+/*!	Makes the frame buffer once, at the takeover, for the largest mode, so
+	that a mode change needs no other one: memory below 1 GB gets
+	fragmented, and a large contiguous buffer may not be there later.
+	With less memory it is smaller, down to the smallest mode's, so that
+	HDMI0 shows a picture (also after a driver that showed one is gone,
+	when the firmware no longer shows the boot frame buffer).
+	A mode's size: one page.
+	Returns the first mode that fits.
+*/
+static status_t
+create_mode_buffer(display_info& info, uint32& _first)
+{
+	size_t largest = 0, smallest = ~(size_t)0;
+	for (uint32 i = 0; i < info.mode_count; i++) {
+		size_t size = mode_buffer_size(info.timings[i]);
+		largest = max_c(largest, size);
+		smallest = min_c(smallest, size);
+	}
+	size_t preferred = mode_buffer_size(info.timings[0]);
+	const size_t sizes[] = { largest, preferred, smallest };
+	status_t status = B_NO_MEMORY;
+	for (size_t i = 0; i < B_COUNT_OF(sizes) && status != B_OK; i++) {
+		if (i == 0 || sizes[i] < sizes[i - 1])
+			status = create_buffer(info.buffer, sizes[i]);
+	}
+	if (status != B_OK)
+		return status;
+	_first = 0;
+	while (mode_buffer_size(info.timings[_first]) > info.buffer.size)
+		_first++;
+	INFO("frame buffer of %" B_PRIuSIZE " bytes, starting at %ux%u\n",
+		info.buffer.size, info.timings[_first].hdisplay,
+		info.timings[_first].vdisplay);
+	return B_OK;
+}
+
+
 /*!	The current mode as the accelerant and the console see it; set_timing()
 	turned HDMI0 on.
 */
@@ -611,16 +656,15 @@ take_over(display_info& info)
 		mode.virtual_height = timing.vdisplay;
 		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS;
 	}
-	const firmware_timing& timing = info.timings[0];
-	uint32 width = timing.hdisplay;
-	uint32 height = timing.vdisplay;
-
-	status_t status = create_buffer(info.buffer, (size_t)width * height * 4);
+	uint32 first;
+	status_t status = create_mode_buffer(info, first);
 	if (status != B_OK) {
-		ERROR("no frame buffer for %" B_PRIu32 "x%" B_PRIu32 ": %s\n", width,
-			height, strerror(status));
+		ERROR("no frame buffer for any mode: %s\n", strerror(status));
 		return status;
 	}
+	const firmware_timing& timing = info.timings[first];
+	uint32 width = timing.hdisplay;
+	uint32 height = timing.vdisplay;
 
 	// Show the plane over the current mode first: its display list has to
 	// change, or firmware KMS is off and the boot frame buffer stays.
@@ -655,7 +699,7 @@ take_over(display_info& info)
 	// plane is all there is, so the driver stays even if a check fails.
 	set_timing(timing, info.buffer, false);
 	info.shown = true;
-	update_mode(info, 0);
+	update_mode(info, first);
 	return B_OK;
 }
 
