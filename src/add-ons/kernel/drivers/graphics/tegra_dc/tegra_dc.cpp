@@ -45,6 +45,7 @@
 #include <gpio/tegra.h>
 #include <libfdt.h>
 
+#include "dc_registers.h"
 #include "hdmi.h"
 #include "tegra_dc_info.h"
 
@@ -77,8 +78,6 @@ extern void* gFDT;
 #define PWM_DUTY_SHIFT				16
 #define PWM_DUTY_MASK				(0x1ffu << 16)	// 0 - 256
 
-#define TEGRA20_DC_A_BASE			0x54200000
-#define TEGRA20_DC_SIZE				0x10000
 #define TEGRA20_DC_A_INTERRUPT		(32 + 73)
 
 // The memory the firmware reserved for its frame buffer. The kernel keeps
@@ -93,115 +92,9 @@ extern void* gFDT;
 #define PANEL_WIDTH					1024
 #define PANEL_HEIGHT				600
 
-// Display controller registers, word offsets (TRM 29.7 - 29.15)
-#define DC_CMD_INT_STATUS			0x037
-#define DC_CMD_INT_MASK				0x038
-#define DC_CMD_INT_ENABLE			0x039
-#define DC_CMD_INT_TYPE				0x03a
-#define DC_CMD_INT_POLARITY			0x03b
-#define DC_CMD_STATE_CONTROL		0x041
-#define DC_DISP_MEM_HIGH_PRIORITY	0x403
-#define DC_DISP_MEM_HIGH_PRIORITY_TIMER	0x404
-#define DC_DISP_SYNC_WIDTH			0x407
-#define DC_DISP_BACK_PORCH			0x408
-#define DC_DISP_DISP_ACTIVE			0x409
-#define DC_DISP_FRONT_PORCH			0x40a
-#define DC_DISP_DISP_CLOCK_CONTROL	0x42e
-#define DC_DISP_DATA_ENABLE_OPTIONS	0x432
-
-#define INT_V_BLANK					(1u << 2)
-
-#define STATE_GENERAL_ACT_REQ		(1u << 0)
-#define STATE_WIN_A_ACT_REQ			(1u << 1)
-#define STATE_WIN_B_ACT_REQ			(1u << 2)
-#define STATE_WIN_C_ACT_REQ			(1u << 3)
-#define STATE_GENERAL_UPDATE		(1u << 8)
-#define STATE_WIN_A_UPDATE			(1u << 9)
-#define STATE_WIN_B_UPDATE			(1u << 10)
-#define STATE_WIN_C_UPDATE			(1u << 11)
-
-// The window registers (TRM 29.10 - 29.15) are those of the window that
-// DC_CMD_DISPLAY_WINDOW_HEADER selects. The per window apertures Linux uses
-// (0xa00, 0xc00, 0xe00) are not separate windows on the AC100: they all
-// reach the selected one.
-#define DC_CMD_DISPLAY_WINDOW_HEADER	0x042
-#define WINDOW_A_SELECT				(1u << 4)
-#define WINDOW_B_SELECT				(1u << 5)
-#define WINDOW_C_SELECT				(1u << 6)
-
-// Window B/C scaling filters and color space conversion (TRM 29.12)
-#define WINC_H_FILTER_P00			0x601
-#define WINC_CSC_YOF				0x611
-#define WINC_CSC_KYRGB				0x612
-#define WINC_CSC_KUR				0x613
-#define WINC_CSC_KVR				0x614
-#define WINC_CSC_KUG				0x615
-#define WINC_CSC_KVG				0x616
-#define WINC_CSC_KUB				0x617
-#define WINC_CSC_KVB				0x618
-#define WINC_V_FILTER_P00			0x619
-
-#define DC_DISP_COLOR_KEY0_LOWER	0x436
-#define DC_DISP_COLOR_KEY0_UPPER	0x437
-
-#define WIN_OPTIONS					0x700
-#define WIN_BYTE_SWAP				0x701
-#define WIN_COLOR_DEPTH				0x703
-#define WIN_POSITION				0x704
-#define WIN_SIZE					0x705
-#define WIN_PRESCALED_SIZE			0x706
-#define WIN_H_INITIAL_DDA			0x707
-#define WIN_V_INITIAL_DDA			0x708
-#define WIN_DDA_INCREMENT			0x709
-#define WIN_LINE_STRIDE				0x70a
-#define WIN_BUF_STRIDE				0x70b
-#define WIN_BUFFER_ADDR_MODE		0x70d
-#define WIN_BLEND_NOKEY				0x70f
-#define WIN_BLEND_1WIN				0x710
-#define WIN_BLEND_2WIN_X			0x711	// A: with B, C: with A
-#define WIN_BLEND_2WIN_Y			0x712	// A: with C, C: with B
-#define WIN_BLEND_3WIN				0x713
-#define WINBUF_START_ADDR			0x800
-#define WINBUF_ADDR_H_OFFSET		0x806
-#define WINBUF_ADDR_V_OFFSET		0x808
-
-#define DDA_INCREMENT_1_TO_1		0x10001000
-
-// Blend control (TRM 29.10.18 - 29.10.21)
-#define BLEND_WEIGHT1(x)			((uint32)(x) << 16)
-#define BLEND_WEIGHT0(x)			((uint32)(x) << 8)
-#define BLEND_CONTROL_FIX			(0u << 2)
-#define BLEND_CONTROL_ALPHA			(1u << 2)
-#define BLEND_CONTROL_DEPENDENT		(2u << 2)
-
-#define BLEND_CKEY0					1u
-
-#define WIN_OPTIONS_COLOR_EXPAND	(1u << 6)
-#define WIN_OPTIONS_H_FILTER		(1u << 8)
-#define WIN_OPTIONS_V_FILTER		(1u << 10)
-#define WIN_OPTIONS_CSC				(1u << 18)
-#define WIN_OPTIONS_ENABLE			(1u << 30)
-
-#define COLOR_DEPTH_YCbCr422		16
-#define BYTE_SWAP_SWAP2				1
-
-// Largest downscaling, in source pixels for each one on screen
-#define MAX_H_SCALE_2_BYTES			8
-#define MAX_H_SCALE_4_BYTES			4
-#define MAX_V_SCALE					15
-
-// what WIN_LINE_STRIDE holds
-#define MAX_BYTES_PER_ROW			0xffff
-// what WIN_PRESCALED_SIZE holds, bytes and lines
-#define MAX_PRESCALED_WIDTH			0x7fff
-#define MAX_PRESCALED_HEIGHT		0x1fff
-
 #define MAX_OVERLAY_BUFFERS			16
 #define MAX_OVERLAY_BUFFER_SIZE		(16 * 1024 * 1024)
 #define MAX_OVERLAY_MEMORY			(64 * 1024 * 1024)
-
-#define COLOR_DEPTH_B5G6R5			6
-#define COLOR_DEPTH_B8G8R8A8		12
 
 // The pixel clock: PLL_P divided by the shift clock divider
 #define PLL_P_KHZ					216000
@@ -302,9 +195,9 @@ read_timing(display_timing& timing)
 {
 	uint32 syncWidth = read_dc(DC_DISP_SYNC_WIDTH);
 	uint32 backPorch = read_dc(DC_DISP_BACK_PORCH);
-	uint32 active = read_dc(DC_DISP_DISP_ACTIVE);
+	uint32 active = read_dc(DC_DISP_ACTIVE);
 	uint32 frontPorch = read_dc(DC_DISP_FRONT_PORCH);
-	uint32 clockControl = read_dc(DC_DISP_DISP_CLOCK_CONTROL);
+	uint32 clockControl = read_dc(DC_DISP_CLOCK_CONTROL);
 
 	timing.h_display = active & 0xffff;
 	timing.h_sync_start = timing.h_display + (frontPorch & 0xffff) + 1;
