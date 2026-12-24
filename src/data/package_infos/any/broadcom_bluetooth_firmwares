@@ -1,0 +1,15 @@
+name			broadcom_bluetooth_firmwares
+version			20240104-1
+architecture	any
+summary			"Patch file for the Raspberry Pi 4's Bluetooth controller"
+description		"The patch file (BCM4345C0.hcd) of the Broadcom/Cypress BCM4345C0 Bluetooth controller of the Raspberry Pi 4, which the h4bcm driver loads when the controller is opened. Without it the controller runs its ROM code. The file comes from Raspberry Pi's bluez-firmware."
+
+packager		"The Haiku build system"
+vendor			"Haiku Project"
+
+copyrights		"Cypress Semiconductor Corporation"
+licenses		"Cypress (wireless firmware)"
+
+provides {
+	broadcom_bluetooth_firmwares = 20240104
+}

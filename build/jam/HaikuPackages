@@ -27,6 +27,10 @@ if $(HAIKU_BUILD_TYPE) = regular {
 	if $(TARGET_ARCH) = x86_64 {
 		packages += Atheros10kWifiFirmwares ;
 	}
+	# the Raspberry Pi 4's Bluetooth controller (h4bcm), optional
+	if $(TARGET_ARCH) = arm64 {
+		packages += BroadcomBluetoothFirmwares ;
+	}
 	packages += IntelBluetoothFirmwares ;
 	packages += MediatekWifiFirmwares ;
 	packages += RealtekRtw88WifiFirmwares ;
