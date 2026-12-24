@@ -39,6 +39,7 @@
 #include <graphic_driver.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <team.h>
 #include <vm/vm.h>
 
 #include <gpio/tegra.h>
@@ -179,6 +180,7 @@ extern void* gFDT;
 #define WIN_OPTIONS_H_FILTER		(1u << 8)
 #define WIN_OPTIONS_V_FILTER		(1u << 10)
 #define WIN_OPTIONS_CSC				(1u << 18)
+#define WIN_OPTIONS_ENABLE			(1u << 30)
 
 #define COLOR_DEPTH_YCbCr422		16
 #define BYTE_SWAP_SWAP2				1
@@ -195,7 +197,8 @@ extern void* gFDT;
 #define MAX_PRESCALED_HEIGHT		0x1fff
 
 #define MAX_OVERLAY_BUFFERS			16
-#define WIN_OPTIONS_ENABLE			(1u << 30)
+#define MAX_OVERLAY_BUFFER_SIZE		(16 * 1024 * 1024)
+#define MAX_OVERLAY_MEMORY			(64 * 1024 * 1024)
 
 #define COLOR_DEPTH_B5G6R5			6
 #define COLOR_DEPTH_B8G8R8A8		12
@@ -806,19 +809,20 @@ load_cursor_image(const tegra_dc_cursor_bitmap& cursor)
 static status_t
 allocate_overlay_buffer(tegra_dc_overlay_buffer& buffer, void* owner)
 {
-	int32 slot = -1;
-	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
-		if (sDevice.overlay_buffers[i].area < 0) {
-			slot = i;
-			break;
-		}
-	}
-	if (slot < 0)
-		return B_NO_MEMORY;
-	if (buffer.size == 0 || buffer.size > 16 * 1024 * 1024)
+	if (buffer.size == 0 || buffer.size > MAX_OVERLAY_BUFFER_SIZE)
 		return B_BAD_VALUE;
 
 	uint32 size = (buffer.size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+	int32 slot = -1;
+	uint32 allocated = 0;
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
+		if (sDevice.overlay_buffers[i].area >= 0)
+			allocated += sDevice.overlay_buffers[i].size;
+		else if (slot < 0)
+			slot = i;
+	}
+	if (slot < 0 || allocated + size > MAX_OVERLAY_MEMORY)
+		return B_NO_MEMORY;
 	void* address;
 	area_id area = create_area("tegra_dc overlay", &address,
 		B_ANY_KERNEL_ADDRESS, size, B_32_BIT_CONTIGUOUS,
@@ -864,12 +868,17 @@ allocate_overlay_buffer(tegra_dc_overlay_buffer& buffer, void* owner)
 }
 
 
+/*!	Only finds the buffers of \a owner, the open file: no one may show or
+	free those of others.
+*/
 static int32
-find_overlay_buffer(area_id handle)
+find_overlay_buffer(area_id handle, void* owner)
 {
 	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
-		if (handle >= 0 && sDevice.overlay_buffers[i].area == handle)
+		if (handle >= 0 && sDevice.overlay_buffers[i].area == handle
+			&& sDevice.overlay_buffers[i].owner == owner) {
 			return i;
+		}
 	}
 	return -1;
 }
@@ -985,17 +994,20 @@ free_overlay_buffer(int32 slot)
 
 
 static status_t
-configure_overlay(const tegra_dc_overlay_config& config)
+configure_overlay(const tegra_dc_overlay_config& config, void* owner)
 {
 	if (!sDevice.overlay_ready)
 		setup_overlay_window();
 
 	if (!config.enable) {
+		int32 shown = sDevice.shown_overlay;
+		if (shown >= 0 && sDevice.overlay_buffers[shown].owner != owner)
+			return B_NOT_ALLOWED;
 		hide_overlay();
 		return B_OK;
 	}
 
-	int32 slot = find_overlay_buffer(config.handle);
+	int32 slot = find_overlay_buffer(config.handle, owner);
 	if (slot < 0)
 		return B_BAD_VALUE;
 
@@ -1032,6 +1044,8 @@ configure_overlay(const tegra_dc_overlay_config& config)
 		|| config.y + config.height > PANEL_HEIGHT
 		|| (config.bytes_per_row & 7) != 0
 		|| config.bytes_per_row > MAX_BYTES_PER_ROW
+		|| config.source_height > MAX_PRESCALED_HEIGHT
+		|| (uint64)config.source_width * bytesPerPixel > MAX_PRESCALED_WIDTH
 		|| (sourceX + config.source_width) * bytesPerPixel
 			> config.bytes_per_row
 		|| (uint64)(config.source_y + config.source_height)
@@ -1118,7 +1132,7 @@ configure_overlay(const tegra_dc_overlay_config& config)
 	space conversion as the panel's.
 */
 static status_t
-set_hdmi_video(const tegra_dc_hdmi_video& config)
+set_hdmi_video(const tegra_dc_hdmi_video& config, void* owner)
 {
 	hdmi_video video = {};
 	if (!config.enable) {
@@ -1126,7 +1140,7 @@ set_hdmi_video(const tegra_dc_hdmi_video& config)
 		return B_OK;
 	}
 
-	int32 slot = find_overlay_buffer(config.handle);
+	int32 slot = find_overlay_buffer(config.handle, owner);
 	if (slot < 0 || config.width < 2 || config.height < 2)
 		return B_BAD_VALUE;
 
@@ -1519,7 +1533,16 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			status_t status = allocate_overlay_buffer(overlayBuffer, cookie);
 			if (status != B_OK)
 				return status;
-			return user_memcpy(buffer, &overlayBuffer, sizeof(overlayBuffer));
+			status = user_memcpy(buffer, &overlayBuffer,
+				sizeof(overlayBuffer));
+			if (status != B_OK) {
+				// the caller does not know of it
+				vm_delete_area(team_get_current_team_id(), overlayBuffer.area,
+					true);
+				free_overlay_buffer(find_overlay_buffer(overlayBuffer.handle,
+					cookie));
+			}
+			return status;
 		}
 
 		case TEGRA_DC_RELEASE_OVERLAY_BUFFER:
@@ -1530,7 +1553,7 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			MutexLocker locker(sDevice.lock);
-			int32 slot = find_overlay_buffer(handle);
+			int32 slot = find_overlay_buffer(handle, cookie);
 			if (slot < 0)
 				return B_BAD_VALUE;
 			free_overlay_buffer(slot);
@@ -1545,7 +1568,7 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			MutexLocker locker(sDevice.lock);
-			return configure_overlay(config);
+			return configure_overlay(config, cookie);
 		}
 
 		case TEGRA_DC_GET_HDMI_STATUS:
@@ -1569,7 +1592,7 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			MutexLocker locker(sDevice.lock);
-			status_t status = set_hdmi_video(config);
+			status_t status = set_hdmi_video(config, cookie);
 			locker.Unlock();
 			// then the caller may draw into the buffer shown before
 			if (status == B_OK)
