@@ -270,8 +270,8 @@ private:
 				// WriteAt(): held exclusively by a write that grows the file
 				// (across the growth, zeroing the gap and its own data),
 				// shared by all others and by ReadFileAt(), exclusively by
-				// bfs_write_stat() for a size change; always taken before the
-				// transaction and fLock
+				// bfs_write_stat() for a size change and by bfs_open() with
+				// O_TRUNC; always taken before the transaction and fLock
 			Volume*				fVolume;
 			ino_t				fID;
 			BPlusTree*			fTree;
