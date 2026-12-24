@@ -201,6 +201,7 @@ struct nvec_device {
 	sem_id				requestSem;
 	bool				requestWaiting;	// these are under the lock above
 	uint32				requestIndex;	// its number in txMessages
+	int32				requestTimeouts;	// in a row, see start_touchpad()
 	nvec_msg			reply;
 
 	// keyboard
@@ -1487,6 +1488,8 @@ ec_request(nvec_device* device, const uint8* request, uint32 size,
 	nvec_msg* reply)
 {
 	MutexLocker locker(device->requestLock);
+	if (device->requestTimeouts >= 2)
+		return B_TIMED_OUT;
 	while (acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT, 0)
 			== B_OK) {
 	}
@@ -1508,6 +1511,10 @@ ec_request(nvec_device* device, const uint8* request, uint32 size,
 			device->requestWaiting = false;
 	} while (status == B_TIMED_OUT && sending);
 
+	if (status == B_TIMED_OUT)
+		device->requestTimeouts++;
+	else
+		device->requestTimeouts = 0;
 	if (status == B_OK && reply != NULL)
 		*reply = device->reply;
 	return status;
@@ -1635,11 +1642,15 @@ setup_absolute_mode(nvec_device* device)
 
 	if (elantech_query(device, 0x00, answer) != B_OK)
 		return B_ERROR;
-	// The AC100's touchpad answers 1134 x 378, but its positions go up to
-	// twice that (2252 x 743 were seen, at any resolution): with the range
-	// it tells, half of the pad pinned the pointer to the edge.
-	uint32 xMax = ((answer[0] & 0x0f) << 8 | answer[1]) * 2;
-	uint32 yMax = ((answer[0] & 0xf0) << 4 | answer[2]) * 2;
+	uint32 xMax = (answer[0] & 0x0f) << 8 | answer[1];
+	uint32 yMax = (answer[0] & 0xf0) << 4 | answer[2];
+	if (version == 0x150500) {
+		// The AC100's touchpad answers 1134 x 378, but its positions go up to
+		// twice that (2252 x 743 were seen, at any resolution): with the range
+		// it tells, half of the pad pinned the pointer to the edge.
+		xMax *= 2;
+		yMax *= 2;
+	}
 	if (xMax == 0 || yMax == 0)
 		return B_ERROR;
 
@@ -1678,6 +1689,8 @@ setup_absolute_mode(nvec_device* device)
 	stream, reset it, set it up and enable it, then have the EC stream its
 	bytes to us (streaming first left it silent after a warm boot). The
 	requests wait for their replies, so this cannot run in the rx thread.
+	An EC that does not answer takes seconds for each: after two of them in a
+	row the others are not sent, as the start of the system waits for this.
 */
 static void
 start_touchpad(nvec_device* device)
@@ -1685,6 +1698,7 @@ start_touchpad(nvec_device* device)
 	static const uint8 kStopStream[] = { NVEC_PS2, PS2_CANCEL_AUTO_RECEIVE };
 
 	device->settingUp = true;
+	device->requestTimeouts = 0;
 	ec_request(device, kStopStream, sizeof(kStopStream), NULL);
 	uint8 answer[2];
 	touchpad_command(device, 0xff, answer, 2);
@@ -1715,6 +1729,8 @@ start_touchpad(nvec_device* device)
 	const uint8 stream[] = { NVEC_PS2, PS2_AUTO_RECEIVE_N,
 		(uint8)(absolute ? 6 : 3) };
 	ec_request(device, stream, sizeof(stream), NULL);
+	if (device->requestTimeouts >= 2)
+		TRACE_ALWAYS("the EC does not answer, touchpad not set up\n");
 	device->settingUp = false;
 }
 
@@ -2311,8 +2327,9 @@ nvec_register_child_devices(void* cookie)
 	status_t status = gDeviceManager->publish_device(device->node,
 		"input/keyboard/nvec/0", NVEC_DEVICE_MODULE_NAME);
 	if (status == B_OK) {
-		// the input server and the Input preferences take what is under
-		// "touchpad" for one
+		// The input server and the Input preferences take what is under
+		// "touchpad" for one. A mouse never becomes one later: only a
+		// touchpad in absolute mode is set up again by poll_thread().
 		status = gDeviceManager->publish_device(device->node,
 			device->specs.areaEndX != 0
 				? "input/touchpad/nvec/0" : "input/mouse/nvec/0",
