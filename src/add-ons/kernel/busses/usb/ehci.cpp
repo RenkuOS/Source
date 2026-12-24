@@ -17,6 +17,7 @@
 #include <USB3.h>
 #include <KernelExport.h>
 #include <debug.h>
+#include <util/AutoLock.h>
 
 #include "ehci.h"
 
@@ -174,6 +175,14 @@ static const uint32 kTegra20UTMITimings[4][6] = {
 	{ 0x02, 0x2f, 0x04, 0x76, 0x7530, 5 },
 	{ 0x04, 0x66, 0x09, 0xfe, 0xfde8, 9 },
 };
+
+
+// The controllers share the pads, the pin multiplexer, clocks and the AHB
+// settings: one is set up at a time. The registers for pins and the AHB have
+// no variants that change single bits, unlike those for clocks and resets, and
+// tegra_audio changes pins in two of them (TRISTATE_A, PIN_MUX_CTL_C). It
+// starts on first use, long after the controllers are set up at boot.
+static mutex sTegraSetupLock = MUTEX_INITIALIZER("tegra usb setup");
 
 
 static inline void
@@ -356,7 +365,8 @@ tegra20_ulpi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	// The link clock: PLLP_OUT4 at 24 MHz (216 / 9) out of the CDEV2 pad.
 	// The boot firmware may run the system clock from PLLP_OUT4 (108 MHz):
 	// move it to PLLP_OUT3 (72 MHz, left as it is) first, as Linux moves it
-	// away (to PLLC_OUT1) before setting PLLP_OUT4 to 24 MHz.
+	// away (to PLLC_OUT1) before setting PLLP_OUT4 to 24 MHz. No other driver
+	// uses PLLP_OUT4 or depends on the rate of the system clock.
 	uint32 sclk = car[TEGRA_CAR_SCLK_BURST_POLICY / 4];
 	uint32 newSclk = sclk;
 	for (int shift = 0; shift < 16; shift += 4) {
@@ -403,7 +413,9 @@ tegra20_ulpi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	car[TEGRA_CAR_RST_DEV_CLR(bank) / 4] = bit;
 	spin(2);
 
-	// Hold the PHY in reset while its clock starts
+	// Hold the PHY in reset while its clock starts. The pin is not taken from
+	// the tegra_gpio module, which may not be there yet: this is a boot module,
+	// that one need not be. The registers used here change a single pin.
 	uint32 gpioBit = 0;
 	if (resetGPIO >= 0) {
 		gpioBit = 1U << (resetGPIO % 8);
@@ -440,16 +452,22 @@ tegra20_ulpi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	// Talk to the PHY: its IDs, then the VBUS fix-up Linux applies (VBUS is
 	// floating: use the external VBUS indicator)
 	volatile uint32* view = USB_REG(TEGRA_USB_ULPI_VIEWPORT);
-	int32 id[4];
-	for (int i = 0; i < 4; i++)
-		id[i] = tegra_ulpi_read(view, i);
-	status_t status = tegra_ulpi_write(view, 0x08, 0x40);
+	status_t status = B_OK;
+	uint8 id[4] = {};
+	for (int i = 0; i < 4 && status == B_OK; i++) {
+		int32 value = tegra_ulpi_read(view, i);
+		if (value < 0)
+			status = value;
+		else
+			id[i] = value;
+	}
+	if (status == B_OK)
+		status = tegra_ulpi_write(view, 0x08, 0x40);
 	if (status == B_OK)
 		status = tegra_ulpi_write(view, 0x0b, 0x80);
 	if (status != B_OK) {
-		TRACE_MODULE_ERROR("ULPI PHY %02" B_PRIx32 "%02" B_PRIx32 ":%02"
-			B_PRIx32 "%02" B_PRIx32 ": setup failed: %s\n", id[1], id[0],
-			id[3], id[2], strerror(status));
+		TRACE_MODULE_ERROR("ULPI PHY %02x%02x:%02x%02x: setup failed: %s\n",
+			id[1], id[0], id[3], id[2], strerror(status));
 	}
 
 	*USB_REG(TEGRA_USB_SUSP_CTRL) |= USB_SUSP_CLR;
@@ -493,6 +511,8 @@ tegra20_utmi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 		&length);
 	if (phyType == NULL)
 		return B_OK;
+
+	MutexLocker locker(sTegraSetupLock);
 
 	const uint32* clocks = (const uint32*)fdt->get_prop(fdtDevice, "clocks",
 		&length);
@@ -540,12 +560,11 @@ tegra20_utmi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	// Reset the controller, with its clock running. The reset of the first
 	// one also resets the shared pads: once a PHY uses them, it would take
 	// the other controller's away.
-	static int32 sPadsInUse = 0;
+	static bool sPadsInUse = false;
 	uint32 bank = clock / 32;
 	uint32 bit = 1U << (clock % 32);
 	car[TEGRA_CAR_CLK_ENB_SET(bank) / 4] = bit;
-	if (atomic_get_and_set(&sPadsInUse, 1) == 0
-		|| clock != TEGRA_CLOCK_USBD) {
+	if (!sPadsInUse || clock != TEGRA_CLOCK_USBD) {
 		car[TEGRA_CAR_RST_DEV_SET(bank) / 4] = bit;
 		spin(2);
 		car[TEGRA_CAR_RST_DEV_CLR(bank) / 4] = bit;
@@ -596,6 +615,7 @@ tegra20_utmi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	bool valid = (*USB_REG(TEGRA_USB_SUSP_CTRL) & USB_PHY_CLK_VALID) != 0;
 
 	if (valid) {
+		sPadsInUse = true;
 		*USB_REG(TEGRA_USB_ICUSB_CTRL) &= ~IC_ENB1;
 
 		// UTMI parallel interface
