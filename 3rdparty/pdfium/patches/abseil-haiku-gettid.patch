@@ -1,3 +1,10 @@
+SPDX-License-Identifier: MIT
+
+Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+	distro/pdfium/patches/abseil-haiku-gettid.patch
+	Changed: only the comments in the added lines.
+Ported-from-license: MIT
+
 diff --git a/absl/base/internal/sysinfo.cc b/absl/base/internal/sysinfo.cc
 index 19fef81..45f3842 100644
 --- a/absl/base/internal/sysinfo.cc

@@ -1,3 +1,10 @@
+SPDX-License-Identifier: MIT
+
+Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+	distro/pdfium/patches/build-gcc13-c2x.patch
+	Changed: only the comments in the added lines.
+Ported-from-license: MIT
+
 diff --git a/config/compiler/BUILD.gn b/config/compiler/BUILD.gn
 index 91780b4..ec86415 100644
 --- a/config/compiler/BUILD.gn

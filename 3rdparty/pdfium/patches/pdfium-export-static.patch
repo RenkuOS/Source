@@ -1,4 +1,5 @@
 SPDX-License-Identifier: MIT
+Copyright 2026 Akakor
 
 Keep the public functions visible in the static library as well: RenkuOS links
 it into libpdfium.so, and a hidden function cannot be exported from there.

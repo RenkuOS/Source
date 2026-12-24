@@ -3,6 +3,10 @@
 # Copyright 2026 R5 Operating System Contributors
 # Modifications Copyright 2026 Akakor
 #
+# Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+#	distro/pdfium/{pins,fetch-pdfium,build-pdfium,pack-pdfium}.sh
+# Ported-from-license: MIT
+#
 # Builds pdfium_devel, a package with PDFium as a static library and its public
 # headers, for the PDF translator. See README.md.
 #
