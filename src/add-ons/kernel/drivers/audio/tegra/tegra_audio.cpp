@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, RenkuOS contributors. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -257,7 +257,7 @@ struct tegra_audio {
 	int32					playing;	// the buffer the DMA is reading
 	int64					framesPlayed;
 	bigtime_t				realTime;
-	uint32					i2sSourceAtBoot;
+	bool					clocksEnabled;
 
 	area_id					gpioArea;
 	volatile uint8*			gpioPort;	// the registers of port W
@@ -718,9 +718,10 @@ setup_clocks(tegra_audio* audio)
 	// I2S1 from PLL A out 0, divided by 8; only the source and the divisor
 	// are ours to change, the other bits keep their reset values
 	set_clock(audio, CLOCK_I2S1, true);
-	audio->i2sSourceAtBoot = read32(audio->car, CAR_CLK_SOURCE_I2S1);
+	audio->clocksEnabled = true;
+	uint32 i2sSource = read32(audio->car, CAR_CLK_SOURCE_I2S1);
 	write32(audio->car, CAR_CLK_SOURCE_I2S1,
-		i2s_clock_source(audio->i2sSourceAtBoot, 0, 8));
+		i2s_clock_source(i2sSource, 0, 8));
 	set_reset(audio, CLOCK_I2S1, true);
 	spin(10);
 	set_reset(audio, CLOCK_I2S1, false);
@@ -736,7 +737,7 @@ setup_clocks(tegra_audio* audio)
 		"), out %#" B_PRIx32 ", I2S1 %#" B_PRIx32 " -> %#" B_PRIx32 "\n",
 		pllpOutA, read32(audio->car, CAR_PLLP_OUTA), base,
 		read32(audio->car, CAR_PLLA_BASE), read32(audio->car, CAR_PLLA_MISC),
-		read32(audio->car, CAR_PLLA_OUT), audio->i2sSourceAtBoot,
+		read32(audio->car, CAR_PLLA_OUT), i2sSource,
 		read32(audio->car, CAR_CLK_SOURCE_I2S1));
 	return (read32(audio->car, CAR_PLLA_BASE) & PLL_BASE_LOCK) != 0
 		? B_OK : B_TIMED_OUT;
@@ -993,6 +994,10 @@ start_playback(tegra_audio* audio)
 	audio->i2sBuffersDone = 0;
 	audio->framesPlayed = 0;
 	audio->realTime = system_time();
+	// what is left of a stream that was stopped would be taken for its buffers
+	while (acquire_sem_etc(audio->bufferReadySem, 1, B_RELATIVE_TIMEOUT, 0)
+			== B_OK) {
+	}
 
 	write32(audio->dma, APBDMA_GENERAL, APBDMA_GENERAL_ENABLE);
 	write32(audio->dma, APBDMA_IRQ_MASK_SET, 1U << APBDMA_CHANNEL);
@@ -1190,9 +1195,11 @@ get_description(tegra_audio* audio, multi_description* data)
 	int32 requested = description.request_channel_count;
 	if (user_memcpy(data, &description, sizeof(description)) != B_OK)
 		return B_BAD_ADDRESS;
+	// user_memcpy() takes kernel addresses, too
 	if (requested >= (int32)B_COUNT_OF(sChannels)
-		&& user_memcpy(description.channels, sChannels, sizeof(sChannels))
-			!= B_OK) {
+		&& (!IS_USER_ADDRESS(description.channels)
+			|| user_memcpy(description.channels, sChannels, sizeof(sChannels))
+				!= B_OK)) {
 		return B_BAD_ADDRESS;
 	}
 	return B_OK;
@@ -1207,8 +1214,10 @@ get_enabled_channels(tegra_audio* audio, multi_channel_enable* data)
 		return B_BAD_ADDRESS;
 	if (enable.enable_bits != NULL) {
 		uchar bits = 0xf;
-		if (user_memcpy(enable.enable_bits, &bits, 1) != B_OK)
+		if (!IS_USER_ADDRESS(enable.enable_bits)
+			|| user_memcpy(enable.enable_bits, &bits, 1) != B_OK) {
 			return B_BAD_ADDRESS;
+		}
 	}
 	enable.lock_source = B_MULTI_LOCK_INTERNAL;
 	return user_memcpy(data, &enable, sizeof(enable));
@@ -1538,7 +1547,8 @@ get_buffers(tegra_audio* audio, multi_buffer_list* data)
 		buffer_desc** buffers = i < BUFFER_COUNT
 			? list.playback_buffers : list.record_buffers;
 		buffer_desc* userDescs;
-		if (user_memcpy(&userDescs, &buffers[i % BUFFER_COUNT],
+		if (!IS_USER_ADDRESS(buffers)
+			|| user_memcpy(&userDescs, &buffers[i % BUFFER_COUNT],
 				sizeof(userDescs)) != B_OK
 			|| !IS_USER_ADDRESS(userDescs)
 			|| user_memcpy(userDescs, descs, sizeof(descs)) != B_OK) {
@@ -1789,14 +1799,22 @@ tegra_audio_register_device(device_node* parent)
 
 
 static void
+stop_jack_thread(tegra_audio* audio)
+{
+	if (audio->jackThread < B_OK)
+		return;
+	audio->quitJackThread = true;
+	if (audio->jackSem >= B_OK)
+		release_sem(audio->jackSem);
+	wait_for_thread(audio->jackThread, NULL);
+	audio->jackThread = -1;
+}
+
+
+static void
 tegra_audio_free_resources(tegra_audio* audio)
 {
-	if (audio->jackThread >= B_OK) {
-		audio->quitJackThread = true;
-		if (audio->jackSem >= B_OK)
-			release_sem(audio->jackSem);
-		wait_for_thread(audio->jackThread, NULL);
-	}
+	stop_jack_thread(audio);
 	stop_jack_interrupts(audio);
 	if (audio->jackSem >= B_OK)
 		delete_sem(audio->jackSem);
@@ -1813,6 +1831,12 @@ tegra_audio_free_resources(tegra_audio* audio)
 	if (audio->recordInterruptInstalled) {
 		remove_io_interrupt_handler(RECORD_DMA_CHANNEL_IRQ,
 			record_dma_interrupt, audio);
+	}
+	if (audio->clocksEnabled) {
+		// the DMA controller's clock and PLL A are not only ours
+		set_clock(audio, CLOCK_SPDIF, false);
+		set_clock(audio, CLOCK_CDEV1, false);
+		set_clock(audio, CLOCK_I2S1, false);
 	}
 	if (audio->bufferArea >= B_OK)
 		delete_area(audio->bufferArea);
@@ -1967,7 +1991,11 @@ static void
 tegra_audio_uninit_driver(void* cookie)
 {
 	tegra_audio* audio = (tegra_audio*)cookie;
-	stop_playback(audio);
+	stop_jack_thread(audio);
+	{
+		MutexLocker locker(audio->lock);
+		stop_playback(audio);
+	}
 	tegra_audio_free_resources(audio);
 }
 
