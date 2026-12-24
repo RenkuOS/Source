@@ -213,6 +213,19 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_PS_WIN_POS(ctrl)			((ctrl) - 0x10)
 #define XE_PS_WIN_SZ(ctrl)			((ctrl) - 0x0c)
 #define XE_PS_SCALER_EN				(1u << 31)
+#define XE_PS_1A_VPHASE				0x68188
+#define XE_PS_1A_HPHASE				0x68194
+#define XE_PS_PHASE_MASK			(0x7fffu << 1)	// u2.13
+#define XE_PS_PHASE_TRIP			(1u << 0)
+
+// Scanline counter, underrun interrupt bits (intel_display_regs.h)
+#define XE_PIPEDSL					0x70000
+#define XE_PIPEDSL_LINE_MASK		0x000fffffu
+#define XE_DE_PIPE_ISR_A			0x44400
+#define XE_DE_PIPE_IMR_A			0x44404
+#define XE_DE_PIPE_IIR_A			0x44408
+#define XE_DE_PIPE_FIFO_UNDERRUN	(1u << 31)
+#define XE_BOTTOM_COLOR_A			0x70034	// intel_color_regs.h
 
 // FBC and PSR, transcoder/FBC instance A (intel_fbc_regs.h, intel_psr_regs.h)
 #define XE_FBC_A_CONTROL			0x43208

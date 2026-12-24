@@ -197,6 +197,18 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return status;
 		}
 
+		case INTEL_XE_SET_MODE:
+		{
+			uint32 index;
+			if (length < sizeof(uint32)
+				|| user_memcpy(&index, buffer, sizeof(uint32)) != B_OK)
+				return B_BAD_ADDRESS;
+			mutex_lock(&gLock);
+			status_t status = intel_xe_set_mode(*info, index);
+			mutex_unlock(&gLock);
+			return status;
+		}
+
 		case INTEL_XE_GET_DPMS:
 		{
 			uint32 mode = info->blanked ? B_DPMS_OFF : B_DPMS_ON;

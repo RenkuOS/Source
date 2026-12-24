@@ -78,6 +78,11 @@ struct intel_xe_info {
 	bool			has_backlight;
 	uint32			pwm_frequency;
 
+	// scaled modes (own mode): index into the modes in the shared info
+	uint32			mode_index;
+	uint32			mode_count;
+	display_mode	modes[INTEL_XE_MAX_MODES];
+
 	// soft blank (DPMS off): backlight duty 0, plane 1 off in own mode
 	bool			blanked;
 	bool			plane_blanked;
@@ -112,6 +117,21 @@ status_t	intel_xe_set_brightness(intel_xe_info& info, uint32 perMille);
 status_t	intel_xe_get_brightness(intel_xe_info& info, uint32* _perMille);
 status_t	intel_xe_draw_test_pattern(intel_xe_info& info, uint32 target);
 status_t	intel_xe_set_dpms(intel_xe_info& info, uint32 mode);
+
+// register access shared by intel_xe.cpp and scaler.cpp
+static inline uint32
+read32(const intel_xe_info& info, uint32 offset)
+{
+	return *(volatile uint32*)(info.mmio + offset);
+}
+
+status_t	write_register(intel_xe_info& info, uint32 offset, uint32 value);
+void		wait_for_vblank(const intel_xe_info& info);
+
+// scaler.cpp
+void		intel_xe_build_modes(intel_xe_info& info);
+status_t	intel_xe_set_mode(intel_xe_info& info, uint32 index);
+status_t	intel_xe_restore_native_mode(intel_xe_info& info);
 uint32		intel_xe_dpms_capabilities(const intel_xe_info& info);
 
 

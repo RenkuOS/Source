@@ -22,7 +22,7 @@
 
 
 #define INTEL_XE_ACCELERANT_NAME	"intel_xe.accelerant"
-#define INTEL_XE_ABI_VERSION		4
+#define INTEL_XE_ABI_VERSION		5
 
 //! One-shot arm file: without it the driver publishes no device.
 #define INTEL_XE_ARM_FILE			"/boot/home/config/settings/intel_xe_arm"
@@ -73,7 +73,13 @@ enum {
 	INTEL_XE_SET_DPMS,
 	//! out: uint32 B_DPMS_ON or B_DPMS_OFF
 	INTEL_XE_GET_DPMS,
+	//! in: uint32 index into intel_xe_shared_info::modes. Own mode only: the
+	//! panel keeps its timing, the pipe scaler fits the smaller plane.
+	INTEL_XE_SET_MODE,
 };
+
+//! Modes the driver offers: the native one first, then scaled ones.
+#define INTEL_XE_MAX_MODES			8
 
 enum {
 	INTEL_XE_PATTERN_OUR_BUFFER = 0,		//!< ours; only when taken over
@@ -102,6 +108,10 @@ typedef struct {
 	uint64			free_pte;			//!< value of unused GGTT entries
 	uint32			frame_buffer_size;
 	uint64			frame_buffer_physical;	//!< CPU address (BAR2 window)
+
+	uint32			mode_index;			//!< current entry of modes
+	uint32			hw_mode_count;		//!< 1 unless the scaler can be used
+	display_mode	modes[INTEL_XE_MAX_MODES];
 } intel_xe_shared_info;
 
 

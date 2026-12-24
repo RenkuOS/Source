@@ -5,9 +5,10 @@
  */
 
 
-/*!	One mode only: the one the firmware runs. Setting a mode accepts any
-	request of the same size and color space (this driver cannot change the
-	timing) and touches nothing.
+/*!	The firmware's mode, and in own mode the scaled modes the driver offers
+	(the panel timing never changes; the pipe scaler fits a smaller plane).
+	Setting a mode accepts any request of the same size and color space as
+	one of them.
 */
 
 
@@ -37,9 +38,15 @@ intel_xe_create_mode_list(void)
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
 
-	gInfo->mode_list[0] = gInfo->shared_info->current_mode;
-	gInfo->shared_info->mode_list_area = gInfo->mode_list_area;
-	gInfo->shared_info->mode_count = 1;
+	intel_xe_shared_info& shared = *gInfo->shared_info;
+	uint32 count = shared.hw_mode_count;
+	if (count == 0 || count > INTEL_XE_MAX_MODES) {
+		gInfo->mode_list[0] = shared.current_mode;
+		count = 1;
+	} else
+		memcpy(gInfo->mode_list, shared.modes, count * sizeof(display_mode));
+	shared.mode_list_area = gInfo->mode_list_area;
+	shared.mode_count = count;
 	return B_OK;
 }
 
@@ -63,8 +70,20 @@ intel_xe_get_mode_list(display_mode* modeList)
 status_t
 intel_xe_set_display_mode(display_mode* mode)
 {
-	if (mode != NULL && same_layout(*mode, gInfo->shared_info->current_mode))
+	if (mode == NULL)
+		return B_BAD_VALUE;
+	if (same_layout(*mode, gInfo->shared_info->current_mode))
 		return B_OK;
+
+	uint32 count = gInfo->shared_info->mode_count;
+	for (uint32 index = 0; index < count; index++) {
+		if (!same_layout(*mode, gInfo->mode_list[index]))
+			continue;
+		if (ioctl(gInfo->device, INTEL_XE_SET_MODE, &index, sizeof(index))
+				!= 0)
+			return errno;
+		return B_OK;
+	}
 	return B_UNSUPPORTED;
 }
 

@@ -32,7 +32,9 @@
 	moves plane 1 of pipe A to a buffer it owns in stolen memory; in adopt
 	mode it uses the firmware's buffer as is. The only register writes are
 	PLANE_SURF and PLANE_CTL of that plane (in our own scanout only; the
-	latter to blank) and the backlight PWM duty; see write_register(). GGTT entries are written only in takeover
+	latter to blank), in own mode also the pipe source size, plane size and
+	stride and pipe scaler 1 for scaled modes (scaler.cpp), and the
+	backlight PWM duty; see write_register(). GGTT entries are written only in takeover
 	mode and only inside the range we allocated; see write_pte(). Unused
 	GGTT entries hold whatever value the firmware uses for them (0 or a
 	scratch page entry, as xe_ggtt_clear() does); we learn it by sampling
@@ -118,20 +120,38 @@ StolenAllocator::Reset()
 //	#pragma mark - hardware access
 
 
-static inline uint32
-read32(const intel_xe_info& info, uint32 offset)
+//!	Registers only our own scanout may write: re-pointing and blanking the
+//!	plane, and (own mode only) the scaled modes of scaler.cpp.
+static bool
+own_scanout_register(const intel_xe_info& info, uint32 offset)
 {
-	return *(volatile uint32*)(info.mmio + offset);
+	if (info.scanout_mode != INTEL_XE_SCANOUT_TAKEOVER)
+		return false;
+	if (offset == XE_PLANE_SURF_1 || offset == XE_PLANE_CTL_1)
+		return true;
+	if (!info.policy_range)
+		return false;
+	switch (offset) {
+		case XE_PIPE_SRC:
+		case XE_PLANE_SIZE_1:
+		case XE_PLANE_STRIDE_1:
+		case XE_PS_1A_CTRL:
+		case XE_PS_1A_VPHASE:
+		case XE_PS_1A_HPHASE:
+		case XE_PS_WIN_POS(XE_PS_1A_CTRL):
+		case XE_PS_WIN_SZ(XE_PS_1A_CTRL):
+			return true;
+	}
+	return false;
 }
 
 
 //!	The only register writes of the driver go through here.
-static status_t
+status_t
 write_register(intel_xe_info& info, uint32 offset, uint32 value)
 {
 	bool allowed = offset == XE_BLC_PWM_DUTY1
-		|| ((offset == XE_PLANE_SURF_1 || offset == XE_PLANE_CTL_1)
-			&& info.scanout_mode == INTEL_XE_SCANOUT_TAKEOVER);
+		|| own_scanout_register(info, offset);
 	if (!allowed) {
 		TRACE("BUG: write to register 0x%" B_PRIx32 " is not allowed\n",
 			offset);
@@ -728,6 +748,8 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.blanked = false;
 	info.plane_blanked = false;
 	info.unblank_duty = 0;
+	info.mode_index = 0;
+	info.mode_count = 0;
 	info.scanout_mode = INTEL_XE_SCANOUT_ADOPT;
 	info.free_pte = 0;
 	info.saved_ptes = NULL;
@@ -800,6 +822,8 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 		= (takeover ? info.fb_pages : info.gop_pages) * B_PAGE_SIZE;
 	shared.frame_buffer_physical = info.bar2_base + shared.stolen_offset;
 
+	intel_xe_build_modes(info);
+
 	if (takeover && info.policy_range) {
 		TRACE("ready (own): our surface GGTT 0x%08" B_PRIx32 " (claimed by "
 			"policy) -> stolen 0x%" B_PRIx64 " (%" B_PRIu32 " pages), not yet "
@@ -827,6 +851,9 @@ intel_xe_uninit(intel_xe_info& info)
 	if (info.blanked && info.mmio_area >= 0)
 		intel_xe_set_dpms(info, B_DPMS_ON);
 		// never leave the panel dark for the framebuffer driver
+	if (info.taken_over && info.mode_index != 0
+		&& intel_xe_restore_native_mode(info) != B_OK)
+		TRACE("could not restore the native mode\n");
 
 	if (info.taken_over) {
 		write_register(info, XE_PLANE_SURF_1, info.gop_plane_surf);
@@ -973,7 +1000,10 @@ intel_xe_takeover(intel_xe_info& info)
 	info.fb_area = -1;
 	info.scanout_mode = INTEL_XE_SCANOUT_ADOPT;
 	forget_own_buffer(info);
-	return map_scanout_buffer(info);
+	status = map_scanout_buffer(info);
+	if (status == B_OK)
+		intel_xe_build_modes(info);
+	return status;
 }
 
 
@@ -1077,7 +1107,7 @@ intel_xe_dpms_capabilities(const intel_xe_info& info)
 
 
 //!	Waits until the pipe's frame counter has moved on (a vblank passed).
-static void
+void
 wait_for_vblank(const intel_xe_info& info)
 {
 	uint32 start = read32(info, XE_PIPE_FRMCOUNT);
