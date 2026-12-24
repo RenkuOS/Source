@@ -90,6 +90,23 @@ typedef struct {
 	uint32	plane_surface;		//!< GGTT offset of the frame buffer
 } xe_hdmi_input;
 
+#define XE_WM_LEVELS	6
+
+//! One pipe for the watermark plan: plane 1 linear XRGB8888, unscaled.
+typedef struct {
+	bool	active;
+	uint32	pixel_clock;		//!< kHz
+	uint32	h_total;
+	uint32	plane_width;		//!< pixels
+} xe_wm_pipe;
+
+//! Watermarks and display buffer allocation for pipes A and B.
+typedef struct {
+	xe_wm_pipe pipes[2];		//!< A, B
+	uint16	latency[XE_WM_LEVELS];	//!< us, MTL_LATENCY_LP0..LP5 as read
+	uint16	sagv_block_time;	//!< us, MTL_LATENCY_SAGV; 0 if unknown
+} xe_wm_input;
+
 
 enum {
 	XE_BRINGUP_FINAL = 0,		//!< steady-state MMIO value, comparable
@@ -127,6 +144,7 @@ enum {
 	XE_STAGE_VRR,
 	XE_STAGE_INFOFRAME,
 	XE_STAGE_DBUF,
+	XE_STAGE_WATERMARKS,
 	XE_STAGE_COUNT
 };
 
@@ -147,6 +165,9 @@ typedef struct {
 	uint32		c10_port_clock;		//!< kHz, recomputed from the C10 table
 	uint32		vrr_guardband;		//!< lines (HDMI)
 	uint8		avi[17];			//!< HDMI: AVI infoframe HB0-2, PB0-13
+	uint16		wm_latency[XE_WM_LEVELS];	//!< us, after Linux's adjustment
+	uint16		wm_level[2];		//!< highest enabled level per pipe
+	uint16		cursor_blocks[2];	//!< DDB blocks kept for each cursor
 	const char*	error;				//!< set if the input cannot be handled
 } xe_bringup_plan;
 
@@ -159,6 +180,8 @@ const char*	xe_bringup_stage_name(uint32 stage);
 bool		xe_bringup_compute(const xe_bringup_input* input,
 				xe_bringup_plan* plan);
 bool		xe_bringup_compute_hdmi(const xe_hdmi_input* input,
+				xe_bringup_plan* plan);
+bool		xe_bringup_compute_watermarks(const xe_wm_input* input,
 				xe_bringup_plan* plan);
 
 #ifdef __cplusplus

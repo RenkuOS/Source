@@ -444,7 +444,7 @@ xe_bringup_stage_name(uint32 stage)
 	static const char* const kNames[XE_STAGE_COUNT] = {
 		"CDCLK", "PMDEMAND", "PPS", "PLL/PHY", "transcoder", "link",
 		"panel power", "pipe", "plane", "backlight", "power", "VRR",
-		"infoframe", "DBUF"
+		"infoframe", "DBUF", "watermarks"
 	};
 	return stage < XE_STAGE_COUNT ? kNames[stage] : "?";
 }
@@ -1074,5 +1074,285 @@ xe_bringup_compute_hdmi(const xe_hdmi_input* input, xe_bringup_plan* _plan)
 		"MBUS_CTL (not joined, 2x2 hashing)",
 		XE_MBUS_JOIN | XE_MBUS_HASHING_MODE_1x4);
 
+	return !plan.overflow;
+}
+
+
+//	#pragma mark - watermarks and display buffer (pipes A and B)
+
+
+#define WM_BLOCK_SIZE		512		// bytes per DDB block (not Yf, cpp 4)
+#define WM_CPP				4		// XRGB8888
+#define WM_CURSOR_WIDTH		256		// mode_config.cursor_width
+#define WM_MAX_LINES		255		// display >= 13
+#define WM_REJECTED			0xffff
+#define DBUF_SIZE			4096	// XE_LPDP_FEATURES: 4 slices
+#define DBUF_SLICE_SIZE		(DBUF_SIZE / 4)
+#define PLANE_WM_ENABLE		(1u << 31)
+#define PLANE_WM_AUTO_MIN	(1u << 29)
+#define PLANE_AUTO_MIN_DBUF	(1u << 31)
+
+
+struct wm_level {
+	bool	enable;
+	bool	auto_min;
+	uint32	blocks;
+	uint32	lines;
+	uint32	min_ddb;	//!< WM_REJECTED if the level cannot be used
+};
+
+struct wm_params {
+	uint32	pixel_rate;		//!< kHz
+	uint32	h_total;
+	uint32	bytes_per_line;
+	uint32	blocks_per_line;	//!< linear: whole blocks, + 1
+	uint32	linetime_us;
+};
+
+
+static uint64
+div_round_up(uint64 value, uint64 divisor)
+{
+	return (value + divisor - 1) / divisor;
+}
+
+
+//! skl_compute_wm_params() for a linear plane of \a width pixels.
+static wm_params
+compute_wm_params(uint32 pixelRate, uint32 hTotal, uint32 width)
+{
+	wm_params p;
+	p.pixel_rate = pixelRate;
+	p.h_total = hTotal;
+	p.bytes_per_line = width * WM_CPP;
+	p.blocks_per_line
+		= (uint32)div_round_up(p.bytes_per_line, WM_BLOCK_SIZE) + 1;
+	p.linetime_us = (uint32)div_round_up((uint64)hTotal * 1000, pixelRate);
+	return p;
+}
+
+
+/*!	skl_compute_plane_wm() for display version 30 (16.16 fixed point as
+	there: method 1 bytes over the latency, method 2 whole lines).
+*/
+static void
+compute_wm_level(const wm_params& p, uint32 latency, bool autoMin,
+	const wm_level& previous, wm_level& result)
+{
+	memset(&result, 0, sizeof(result));
+	if (latency == 0) {
+		result.min_ddb = WM_REJECTED;
+		return;
+	}
+	uint64 method1 = div_round_up((uint64)latency * p.pixel_rate * WM_CPP
+		<< 16, 1000 * WM_BLOCK_SIZE) + (1 << 16);
+	uint64 method2 = div_round_up((uint64)latency * p.pixel_rate,
+		(uint64)p.h_total * 1000) * ((uint64)p.blocks_per_line << 16);
+	uint64 selected;
+	if (WM_CPP * p.h_total / WM_BLOCK_SIZE < 1
+		&& p.bytes_per_line / WM_BLOCK_SIZE < 1)
+		selected = method2;
+	else if (latency >= p.linetime_us)
+		selected = method2;
+	else
+		selected = method1;
+
+	uint32 blocks = (uint32)div_round_up(selected, 1 << 16);
+	if (blocks < p.blocks_per_line)
+		blocks = p.blocks_per_line;
+	uint32 lines = (uint32)div_round_up(selected,
+		(uint64)p.blocks_per_line << 16);
+	if (blocks < previous.blocks)
+		blocks = previous.blocks;
+	if (lines < previous.lines)
+		lines = previous.lines;
+	uint32 minDdb = blocks + (blocks + 9) / 10;
+	if (lines > WM_MAX_LINES) {
+		result.min_ddb = WM_REJECTED;
+		return;
+	}
+	result.enable = true;
+	result.auto_min = autoMin;
+	result.blocks = blocks;
+	result.lines = lines;
+	result.min_ddb = (minDdb > blocks ? minDdb : blocks) + 1;
+}
+
+
+//! skl_compute_transition_wm() with IPC enabled, display >= 11.
+static void
+compute_transition_wm(const wm_level& wm0, wm_level& result)
+{
+	memset(&result, 0, sizeof(result));
+	if (!wm0.enable)
+		return;
+	uint32 blocks = (wm0.blocks - 1) + 4 + 10 + 1;
+		// trans_min 4, trans_amount 10
+	result.enable = true;
+	result.blocks = blocks;
+	result.min_ddb = wm0.min_ddb > blocks + 1 ? wm0.min_ddb : blocks + 1;
+}
+
+
+static uint32
+wm_register(const wm_level& level)
+{
+	if (!level.enable && level.blocks == 0 && level.lines == 0)
+		return 0;
+	return (level.enable ? PLANE_WM_ENABLE : 0)
+		| (level.auto_min ? PLANE_WM_AUTO_MIN : 0)
+		| ((level.lines & 0x1fff) << 14) | (level.blocks & 0x1fff);
+}
+
+
+//! skl_check_wm_level(): a level whose blocks do not fit is cleared.
+static void
+check_wm_level(wm_level& level, uint32 ddbSize)
+{
+	if (level.min_ddb > ddbSize)
+		memset(&level, 0, sizeof(level));
+}
+
+
+/*!	Watermarks and DDB allocation for plane 1 (and the cursor's reserved
+	blocks) of pipes A and B, after Linux v7.4 skl_watermark.c:
+	skl_setup_wm_latency() (WaWmMemoryReadLatency: +6 us when level 0
+	reads 0), skl_compute_wm_params(), skl_compute_plane_wm(),
+	skl_compute_transition_wm(), tgl_compute_sagv_wm(),
+	skl_cursor_allocation(), the slice choice of adlp_allowed_dbufs,
+	skl_crtc_allocate_ddb() and skl_crtc_allocate_plane_ddb(); register
+	values as skl_write_plane_wm() and xe3_plane_min_ddb_reg_val(). Not
+	ported: skl_wm_check_vblank() (it disables levels whose prefill does
+	not fit the vblank) and MBUS joining for a single pipe.
+*/
+bool
+xe_bringup_compute_watermarks(const xe_wm_input* input, xe_bringup_plan* _plan)
+{
+	xe_bringup_plan& plan = *_plan;
+	memset(&plan, 0, sizeof(plan));
+	const xe_wm_input& in = *input;
+
+	if (!in.pipes[0].active || !in.pipes[1].active) {
+		plan.error = "watermarks are planned for pipes A and B together";
+		return false;
+	}
+
+	// skl_setup_wm_latency(): sanitize, monotonic, read latency
+	uint16* latency = plan.wm_latency;
+	memcpy(latency, in.latency, sizeof(plan.wm_latency));
+	int level = 1;
+	while (level < XE_WM_LEVELS && latency[level] != 0)
+		level++;
+	for (level++; level < XE_WM_LEVELS; level++)
+		latency[level] = 0;
+	for (level = 1; level < XE_WM_LEVELS && latency[level] != 0; level++) {
+		if (latency[level] < latency[level - 1])
+			latency[level] = latency[level - 1];
+	}
+	if (latency[0] == 0) {
+		latency[0] += 6;
+		for (level = 1; level < XE_WM_LEVELS && latency[level] != 0; level++)
+			latency[level] += 6;
+	}
+
+	for (int pipe = 0; pipe < 2; pipe++) {
+		const xe_wm_pipe& p = in.pipes[pipe];
+		uint32 base = pipe * XE_PIPE_STRIDE;
+		if (p.pixel_clock == 0 || p.h_total == 0 || p.plane_width == 0) {
+			plan.error = "incomplete pipe description";
+			return false;
+		}
+
+		// plane 1 levels, transition and SAGV watermarks
+		wm_params params = compute_wm_params(p.pixel_clock, p.h_total,
+			p.plane_width);
+		wm_level levels[XE_WM_LEVELS];
+		memset(levels, 0, sizeof(levels));
+		for (level = 0; level < XE_WM_LEVELS; level++) {
+			wm_level previous = levels[level > 0 ? level - 1 : 0];
+			compute_wm_level(params, latency[level], level == 0, previous,
+				levels[level]);
+		}
+		wm_level trans, sagv, sagvTrans;
+		compute_transition_wm(levels[0], trans);
+		compute_wm_level(params, in.sagv_block_time != 0
+			? in.sagv_block_time + latency[0] : 0, true, levels[0], sagv);
+		compute_transition_wm(sagv, sagvTrans);
+
+		// cursor: fixed reservation from a 256 pixel ARGB cursor
+		wm_params cursorParams = compute_wm_params(p.pixel_clock, p.h_total,
+			WM_CURSOR_WIDTH);
+		wm_level cursor;
+		memset(&cursor, 0, sizeof(cursor));
+		uint32 cursorBlocks = 0;
+		for (level = 0; level < XE_WM_LEVELS; level++) {
+			wm_level previous = cursor;
+			compute_wm_level(cursorParams, latency[level], false, previous,
+				cursor);
+			if (cursor.min_ddb == WM_REJECTED)
+				break;
+			cursorBlocks = cursor.min_ddb;
+		}
+		if (cursorBlocks < 8)
+			cursorBlocks = 8;		// two active pipes
+		plan.cursor_blocks[pipe] = cursorBlocks;
+
+		// pipe A on slices 1+2, pipe B on 3+4: each pipe has its two
+		// slices to itself, offsets relative to its first slice (MBUS)
+		uint32 start = 0, end = 2 * DBUF_SLICE_SIZE;
+		uint32 size = end - start - cursorBlocks;
+
+		// the highest level whose blocks fit, the rest to plane 1
+		for (level = XE_WM_LEVELS - 1; level >= 0; level--) {
+			if (levels[level].min_ddb != WM_REJECTED
+				&& levels[level].min_ddb <= size)
+				break;
+		}
+		if (level < 0) {
+			plan.error = "the mode exceeds the display buffer";
+			return false;
+		}
+		plan.wm_level[pipe] = level;
+		uint32 planeEnd = end - cursorBlocks;
+		uint32 planeSize = planeEnd - start;
+		for (int l = level + 1; l < XE_WM_LEVELS; l++) {
+			check_wm_level(levels[l], planeSize);
+			if (!levels[l].enable) {
+				// skl_need_wm_copy_wa(): keep disabled levels sane
+				levels[l].blocks = levels[l - 1].blocks;
+				levels[l].lines = levels[l - 1].lines;
+			}
+		}
+		check_wm_level(trans, planeSize);
+		check_wm_level(sagv, planeSize);
+		check_wm_level(sagvTrans, planeSize);
+
+		static const char* const kLevelNames[XE_WM_LEVELS] = {
+			"PLANE_WM_1 level 0", "PLANE_WM_1 level 1", "PLANE_WM_1 level 2",
+			"PLANE_WM_1 level 3", "PLANE_WM_1 level 4", "PLANE_WM_1 level 5"
+		};
+		for (level = 0; level < XE_WM_LEVELS; level++) {
+			add_final(plan, XE_STAGE_WATERMARKS, XE_PLANE_WM_1(level) + base,
+				wm_register(levels[level]), kLevelNames[level]);
+		}
+		add_final(plan, XE_STAGE_WATERMARKS, XE_PLANE_WM_TRANS_1 + base,
+			wm_register(trans), "PLANE_WM_TRANS_1");
+		const char* sagvNote = in.sagv_block_time == 0
+			? "the SAGV block time (MTL_LATENCY_SAGV) was not known" : NULL;
+		add_final(plan, XE_STAGE_WATERMARKS, XE_PLANE_WM_SAGV_1 + base,
+			wm_register(sagv), "PLANE_WM_SAGV_1", ALL, 0, sagvNote);
+		add_final(plan, XE_STAGE_WATERMARKS, XE_PLANE_WM_SAGV_TRANS_1 + base,
+			wm_register(sagvTrans), "PLANE_WM_SAGV_TRANS_1", ALL, 0, sagvNote);
+		add_final(plan, XE_STAGE_DBUF, XE_PLANE_BUF_CFG_1 + base,
+			((planeEnd - 1) << 16) | start, "PLANE_BUF_CFG_1 (end-1 << 16 | "
+			"start)");
+		uint32 minDdb = levels[0].min_ddb, interim = sagv.min_ddb;
+		add_final(plan, XE_STAGE_DBUF, XE_PLANE_MIN_BUF_CFG_1 + base,
+			(minDdb != 0 || interim != 0 ? PLANE_AUTO_MIN_DBUF : 0)
+				| (minDdb << 16) | interim,
+			"PLANE_MIN_BUF_CFG_1 (minimum, interim blocks)", ALL, 0, sagvNote);
+		add_final(plan, XE_STAGE_DBUF, XE_CUR_BUF_CFG_A + base,
+			((end - 1) << 16) | planeEnd, "CUR_BUF_CFG (reserved blocks)");
+	}
 	return !plan.overflow;
 }

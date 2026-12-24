@@ -16,6 +16,7 @@
 		[--bpp 18|24|30] [--ssc on|off] [--panel <n>]
 	       xe_rehearse --hdmi --edid <file> [--reference <file>]
 		[--audio on|off] [--range full|limited] [--layout extend|single]
+		[--latency <l0>,...,<l5>[,<SAGV block time>]]
 
 	--hdmi plans an HDMI monitor on DDI B / pipe B next to the panel
 	(xe_bringup_compute_hdmi()) from its EDID file (xe_hdmi_probe
@@ -381,7 +382,8 @@ usage(const char* name)
 		"[--link <kHz>,<lanes>] [--bpp 18|24|30] [--ssc on|off] "
 		"[--panel <n>]\n"
 		"       %s --hdmi --edid <file> [--reference <file>] "
-		"[--audio on|off] [--range full|limited] [--layout extend|single]\n",
+		"[--audio on|off] [--range full|limited] [--layout extend|single]\n"
+		"       [--latency <l0>,...,<l5>[,<SAGV block time>]] (us)\n",
 		name, name);
 	exit(1);
 }
@@ -540,7 +542,8 @@ parse_cta(const uint8* edid, size_t length, bool& _hdmi, bool& _audio)
 
 static int
 rehearse_hdmi(const char* edidPath, const char* referencePath, bool audio,
-	bool limitedRange, bool extend)
+	bool limitedRange, bool extend, const uint16* latency,
+	uint16 sagvBlockTime)
 {
 	if (referencePath != NULL) {
 		if (!load_reference(referencePath)) {
@@ -650,31 +653,69 @@ rehearse_hdmi(const char* edidPath, const char* referencePath, bool audio,
 	counts c;
 	report(*plan, c);
 
-	printf("\n== Not computed: plane 1 watermarks and DDB allocation "
-		"(skl_watermark.c; latencies 0x45780-0x4578c)\n");
-	static const struct { const char* name; uint32 offset; } kWm[] = {
-		{ "PLANE_WM_1_A level 0", XE_PLANE_WM_1(0) },
-		{ "PLANE_WM_1_A level 1", XE_PLANE_WM_1(1) },
-		{ "PLANE_WM_TRANS_1_A", XE_PLANE_WM_TRANS_1 },
-		{ "PLANE_BUF_CFG_1_A", XE_PLANE_BUF_CFG_1 },
-		{ "PLANE_WM_1_B level 0", XE_PLANE_WM_1(0) + XE_PIPE_STRIDE },
-		{ "PLANE_WM_1_B level 1", XE_PLANE_WM_1(1) + XE_PIPE_STRIDE },
-		{ "PLANE_WM_TRANS_1_B", XE_PLANE_WM_TRANS_1 + XE_PIPE_STRIDE },
-		{ "PLANE_BUF_CFG_1_B", XE_PLANE_BUF_CFG_1 + XE_PIPE_STRIDE },
-		{ "MTL_LATENCY_LP0_LP1", XE_MTL_LATENCY_LP0_LP1 },
-		{ "MTL_LATENCY_LP2_LP3", XE_MTL_LATENCY_LP2_LP3 },
-		{ "MTL_LATENCY_LP4_LP5", XE_MTL_LATENCY_LP4_LP5 },
-	};
-	for (size_t i = 0; i < B_COUNT_OF(kWm); i++) {
-		uint32 value;
-		if (live(kWm[i].offset, value)) {
-			printf("  %-22s 0x%06" B_PRIx32 " 0x%08" B_PRIx32 "\n",
-				kWm[i].name, kWm[i].offset, value);
-		} else {
-			printf("  %-22s 0x%06" B_PRIx32 " (not read)\n", kWm[i].name,
-				kWm[i].offset);
+	// --- watermarks and display buffer for pipes A and B
+	xe_wm_input wm;
+	memset(&wm, 0, sizeof(wm));
+	wm.pipes[0].active = in.other_pixel_clock != 0;
+	wm.pipes[0].pixel_clock = in.other_pixel_clock;
+	wm.pipes[0].h_total = panel.h_total;
+	wm.pipes[0].plane_width = panel.h_display;
+	wm.pipes[1].active = true;
+	wm.pipes[1].pixel_clock = t.pixel_clock;
+	wm.pipes[1].h_total = t.h_total;
+	wm.pipes[1].plane_width = in.plane_width;
+	const char* latencySource = "--latency";
+	bool haveLatencies = true;
+	if (latency != NULL)
+		memcpy(&wm.latency, latency, sizeof(wm.latency));
+	else {
+		static const uint32 kLatencyRegs[] = { XE_MTL_LATENCY_LP0_LP1,
+			XE_MTL_LATENCY_LP2_LP3, XE_MTL_LATENCY_LP4_LP5 };
+		latencySource = "MTL_LATENCY_LP0..LP5";
+		for (int i = 0; i < 3; i++) {
+			uint32 value;
+			if (!live(kLatencyRegs[i], value)) {
+				latencySource = "not readable: give --latency";
+				haveLatencies = false;
+			}
+			wm.latency[i * 2] = value & 0x1fff;
+			wm.latency[i * 2 + 1] = (value >> 16) & 0x1fff;
 		}
 	}
+	uint32 sagvValue;
+	if (latency != NULL)
+		wm.sagv_block_time = sagvBlockTime;
+	else if (live(XE_MTL_LATENCY_SAGV, sagvValue))
+		wm.sagv_block_time = sagvValue & 0x1fff;
+	printf("\n== Watermarks: inputs\n");
+	printf("  latencies          %u %u %u %u %u %u us, SAGV block time %u us "
+		"(%s)\n", wm.latency[0], wm.latency[1], wm.latency[2], wm.latency[3],
+		wm.latency[4], wm.latency[5], wm.sagv_block_time, latencySource);
+	printf("  pipe A             %" B_PRIu32 " kHz, htotal %" B_PRIu32 ", plane "
+		"%" B_PRIu32 " wide; pipe B %" B_PRIu32 " kHz, htotal %" B_PRIu32
+		", plane %" B_PRIu32 " wide (linear XRGB8888)\n",
+		wm.pipes[0].pixel_clock, wm.pipes[0].h_total, wm.pipes[0].plane_width,
+		wm.pipes[1].pixel_clock, wm.pipes[1].h_total, wm.pipes[1].plane_width);
+	counts wmCounts;
+	memset(&wmCounts, 0, sizeof(wmCounts));
+	if (!haveLatencies)
+		printf("  not computed: the latencies are not known\n");
+	else if (!xe_bringup_compute_watermarks(&wm, plan)) {
+		printf("  not computed: %s\n", plan->error != NULL ? plan->error
+			: "plan too long");
+	} else {
+		printf("  adjusted latency   %u %u %u %u %u %u us (WaWmMemoryReadLatency)"
+			"\n  highest level      pipe A %u, pipe B %u; cursor reserves %u / "
+			"%u blocks\n", plan->wm_latency[0], plan->wm_latency[1],
+			plan->wm_latency[2], plan->wm_latency[3], plan->wm_latency[4],
+			plan->wm_latency[5], plan->wm_level[0], plan->wm_level[1],
+			plan->cursor_blocks[0], plan->cursor_blocks[1]);
+		report(*plan, wmCounts);
+	}
+	c.match += wmCounts.match;
+	c.explained += wmCounts.explained;
+	c.differ += wmCounts.differ;
+	c.unread += wmCounts.unread;
 
 	printf("\n== Summary\n");
 	printf("  compared registers: %" B_PRIu32 " match, %" B_PRIu32
@@ -685,6 +726,7 @@ rehearse_hdmi(const char* edidPath, const char* referencePath, bool audio,
 	printf("  nothing was written (no MMIO, message-bus or GMBUS writes)\n");
 	free(plan);
 	free(sReference);
+	sReference = NULL;
 	return c.differ == 0 ? 0 : 3;
 }
 
@@ -696,6 +738,9 @@ main(int argc, char** argv)
 	int forcedRate = 0, forcedLanes = 0, forcedBpp = 0, forcedSsc = -1;
 	int forcedPanel = -1;
 	bool hdmi = false, audio = false, limitedRange = false, extend = true;
+	bool haveLatency = false;
+	uint16 latency[XE_WM_LEVELS] = {};
+	uint16 sagvBlockTime = 0;
 	const char* edidPath = NULL;
 	const char* referencePath = NULL;
 	for (int i = 1; i < argc; i++) {
@@ -707,7 +752,17 @@ main(int argc, char** argv)
 			referencePath = argv[++i];
 		else if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc)
 			audio = strcmp(argv[++i], "on") == 0;
-		else if (strcmp(argv[i], "--range") == 0 && i + 1 < argc)
+		else if (strcmp(argv[i], "--latency") == 0 && i + 1 < argc) {
+			unsigned int l[7] = {};
+			int count = sscanf(argv[++i], "%u,%u,%u,%u,%u,%u,%u", &l[0], &l[1],
+				&l[2], &l[3], &l[4], &l[5], &l[6]);
+			if (count < XE_WM_LEVELS)
+				usage(argv[0]);
+			for (int level = 0; level < XE_WM_LEVELS; level++)
+				latency[level] = (uint16)l[level];
+			sagvBlockTime = (uint16)l[6];
+			haveLatency = true;
+		} else if (strcmp(argv[i], "--range") == 0 && i + 1 < argc)
 			limitedRange = strcmp(argv[++i], "limited") == 0;
 		else if (strcmp(argv[i], "--layout") == 0 && i + 1 < argc)
 			extend = strcmp(argv[++i], "single") != 0;
@@ -730,7 +785,7 @@ main(int argc, char** argv)
 		if (edidPath == NULL)
 			usage(argv[0]);
 		return rehearse_hdmi(edidPath, referencePath, audio, limitedRange,
-			extend);
+			extend, haveLatency ? latency : NULL, sagvBlockTime);
 	}
 	if (edidPath != NULL || referencePath != NULL)
 		usage(argv[0]);
