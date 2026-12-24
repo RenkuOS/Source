@@ -514,6 +514,32 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_CX0_TX_CONTROL(tx, c)	(0x400 + ((tx) - 1) * 0x200 + (c))
 #define XE_CX0_DISABLE_SINGLE_TX	(1u << 6)
 
+// Transcoder and pipe extras of the enable sequence (intel_display_regs.h,
+// skl_watermark_regs.h, skl_universal_plane_regs.h)
+#define XE_TRANS_MULT				0x6002c	// transcoder A
+#define XE_CHICKEN_TRANS_A			0x420c0	// B +4
+#define XE_CHICKEN_FRAME_START_DELAY_MASK	(3u << 27)
+#define XE_CHICKEN_FECSTALL_DIS		(1u << 23)
+#define XE_CHICKEN_DSC_INSERT_SF_AT_EOL	(1u << 4)
+#define XE_PIPE_CHICKEN_A			0x70038
+#define XE_PIXEL_ROUNDING_TRUNC_FB_PASSTHRU	(1u << 15)
+#define XE_PER_PIXEL_ALPHA_BYPASS_EN	(1u << 7)
+#define XE_WM_LINETIME_A			0x45270	// B +4
+#define XE_PIPE_MBUS_DBOX_CTL_A		0x7003c
+#define XE_MBUS_DBOX_B2B_MAX(x)		((uint32)(x) << 20)
+#define XE_MBUS_DBOX_B2B_DELAY(x)	((uint32)(x) << 17)
+#define XE_MBUS_DBOX_REGULATE_B2B	(1u << 16)
+#define XE_MBUS_DBOX_B_CREDIT(x)	((uint32)(x) << 8)
+#define XE_MBUS_DBOX_I_CREDIT(x)	((uint32)(x) << 5)
+#define XE_MBUS_DBOX_A_CREDIT(x)	((uint32)(x))
+#define XE_PLANE_KEYVAL_1			0x70194
+#define XE_PLANE_KEYMSK_1			0x70198
+#define XE_PLANE_KEYMAX_1			0x701a0
+#define XE_PLANE_COLOR_CTL_1		0x701cc
+#define XE_PLANE_COLOR_GAMMA_DISABLE	(1u << 13)
+#define XE_PS_VPHASE(ctrl)			((ctrl) + 0x08)
+#define XE_PS_HPHASE(ctrl)			((ctrl) + 0x14)
+
 // C10 PHY registers (message bus addresses, intel_cx0_phy_regs.h)
 #define XE_C10_VDR_PLL(i)			(0xc00 + (i))
 #define XE_C10_VDR_CMN(i)			(0xc20 + (i))

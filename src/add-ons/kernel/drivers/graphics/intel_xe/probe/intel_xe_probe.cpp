@@ -280,6 +280,24 @@ build_display_list(allowed_reg* list, size_t max)
 	}
 	ADD(XE_PORT_BUF_CTL2_B, XE_GATE_PW1 | XE_GATE_PICA_FLAG);
 	ADD(XE_PORT_BUF_CTL3_B, XE_GATE_PW1 | XE_GATE_PICA_FLAG);
+
+	// For the HDMI clone: pipe B's scaler phases, the transcoder and pipe
+	// extras of the enable sequence, and plane 1B's colour and key registers
+	// (plane 1A's colour and pipe A's MBUS credits for comparison).
+	ADD(XE_PS_VPHASE(XE_PS_1B_CTRL), XE_GATE_PW_B);
+	ADD(XE_PS_HPHASE(XE_PS_1B_CTRL), XE_GATE_PW_B);
+	ADD(XE_TRANS_MULT + XE_TRANS_STRIDE, XE_GATE_PW1);
+	ADD(XE_CHICKEN_TRANS_A + 4, XE_GATE_PW1);
+	ADD(XE_WM_LINETIME_A, XE_GATE_PW1);
+	ADD(XE_WM_LINETIME_A + 4, XE_GATE_PW1);
+	ADD(XE_PIPE_CHICKEN_A + XE_PIPE_STRIDE, XE_GATE_PW_B);
+	ADD(XE_PIPE_MBUS_DBOX_CTL_A, XE_GATE_PW_A);
+	ADD(XE_PIPE_MBUS_DBOX_CTL_A + XE_PIPE_STRIDE, XE_GATE_PW_B);
+	ADD(XE_PLANE_COLOR_CTL_1, XE_GATE_PW_A);
+	ADD(XE_PLANE_COLOR_CTL_1 + XE_PIPE_STRIDE, XE_GATE_PW_B);
+	ADD(XE_PLANE_KEYVAL_1 + XE_PIPE_STRIDE, XE_GATE_PW_B);
+	ADD(XE_PLANE_KEYMSK_1 + XE_PIPE_STRIDE, XE_GATE_PW_B);
+	ADD(XE_PLANE_KEYMAX_1 + XE_PIPE_STRIDE, XE_GATE_PW_B);
 #undef ADD
 
 	if (dropped > 0) {

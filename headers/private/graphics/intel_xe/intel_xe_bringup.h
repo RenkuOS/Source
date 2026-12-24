@@ -83,8 +83,8 @@ typedef struct {
 	uint32	other_port_clock;	//!< kHz, DDI A's port clock
 	uint32	cdclk_reference;	//!< kHz, from DSSM
 
-	uint32	plane_width;
-	uint32	plane_height;
+	uint32	plane_width;		//!< source; other than the mode: scaled
+	uint32	plane_height;		//!< (aspect kept, centred: the clone)
 	uint32	plane_stride;		//!< bytes
 	uint32	plane_x;			//!< first column (extended desktop)
 	uint32	plane_surface;		//!< GGTT offset of the frame buffer
@@ -164,6 +164,10 @@ typedef struct {
 	xe_pps_delays pps;				//!< final delays as programmed
 	uint32		c10_port_clock;		//!< kHz, recomputed from the C10 table
 	uint32		vrr_guardband;		//!< lines (HDMI)
+	uint32		pipe_pixel_rate;	//!< kHz, HDMI pipe, after scaling
+	uint32		scaler_window_x, scaler_window_y;	//!< HDMI pipe scaler
+	uint32		scaler_window_width, scaler_window_height;
+	uint32		scaler_hphase, scaler_vphase;
 	uint8		avi[17];			//!< HDMI: AVI infoframe HB0-2, PB0-13
 	uint16		wm_latency[XE_WM_LEVELS];	//!< us, after Linux's adjustment
 	uint16		wm_level[2];		//!< highest enabled level per pipe
@@ -183,6 +187,14 @@ bool		xe_bringup_compute_hdmi(const xe_hdmi_input* input,
 				xe_bringup_plan* plan);
 bool		xe_bringup_compute_watermarks(const xe_wm_input* input,
 				xe_bringup_plan* plan);
+
+// EDID (xe_rehearse and the driver's HDMI clone)
+bool		xe_bringup_parse_dtd(const uint8* dtd, bool vbtLayout,
+				xe_bringup_timing* timing);
+void		xe_bringup_parse_cta(const uint8* edid, uint32 length, bool* _hdmi,
+				bool* _audio, uint32* _maxTmds);
+void		xe_bringup_match_vic(const xe_bringup_timing* timing, uint8* _vic,
+				uint8* _aspect);
 
 #ifdef __cplusplus
 }
