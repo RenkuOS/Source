@@ -86,6 +86,9 @@ enum {
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
+	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
+	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
+	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
 
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
@@ -346,6 +349,47 @@ typedef struct {
 
 typedef status_t (*accelerant_get_present_feedback)(
 	accelerant_present_feedback* feedback);
+
+typedef uint64 accelerant_buffer_handle;
+	/* Opaque handle issued by the driver's client library; 0 is invalid. */
+
+enum {
+	B_ACCELERANT_LAYER_CAP_ALPHA		= 0x01,	/* per-layer alpha */
+	B_ACCELERANT_LAYER_CAP_SCALING		= 0x02,	/* source != dest size */
+	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04	/* visible clip rects */
+};
+
+typedef struct {
+	uint32	size;					/* sizeof(accelerant_layer_capabilities) */
+	uint32	max_layers;
+	uint32	flags;					/* B_ACCELERANT_LAYER_CAP_* */
+} accelerant_layer_capabilities;
+	/* Versioned by size: callers set size = sizeof(*caps); drivers must check
+	   size before reading or writing fields added in future revisions. */
+
+typedef struct {
+	uint32						size;		/* sizeof(accelerant_layer) */
+	accelerant_buffer_handle	buffer;
+	fill_rect_params			source;		/* inclusive, in buffer pixels */
+	fill_rect_params			destination;/* inclusive, in screen pixels */
+	const fill_rect_params*		visible;	/* optional clip rects */
+	uint32						visible_count;
+	uint32						z_order;	/* above the frame buffer */
+	uint8						alpha;		/* 255 = opaque */
+	uint32						flags;
+} accelerant_layer;
+	/* Versioned by size (no reserved fields): callers set size = sizeof(*layer);
+	   drivers must check size before accessing fields from newer revisions and
+	   ignore trailing bytes beyond the revision they understand. */
+
+typedef status_t (*accelerant_get_layer_capabilities)(
+	accelerant_layer_capabilities* caps);
+typedef status_t (*accelerant_validate_layer_buffer)(
+	accelerant_buffer_handle buffer, team_id team);
+	/* Returns B_OK only if the driver issued this handle to team. */
+typedef status_t (*accelerant_commit_layers)(const accelerant_layer* layers,
+	uint32 count, uint64* _sequence);
+	/* Atomically replaces the active layer set; count == 0 clears all. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);
