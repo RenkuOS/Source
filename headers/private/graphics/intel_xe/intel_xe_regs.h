@@ -416,6 +416,10 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_TRANS_VRR_VSYNC			0x60078
 #define XE_VRR_VSYNC_END_SHIFT		16
 
+// Transcoder clock source, transcoder A (B +4) (intel_display_regs.h)
+#define XE_TRANS_CLK_SEL_A			0x46140
+#define XE_TRANS_CLK_SEL_PORT(phy)	(((phy) + 1u) << 28)	// display >= 13
+
 // Transcoder: DDI function 2, infoframes (intel_display_regs.h)
 #define XE_TRANS_DDI_FUNC_CTL2		0x60404
 #define XE_VIDEO_DIP_CTL			0x60200	// HSW_TVIDEO_DIP_CTL

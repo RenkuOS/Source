@@ -645,6 +645,9 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 		| (t.positive_vsync ? XE_TRANS_DDI_PVSYNC : 0)
 		| (t.positive_hsync ? XE_TRANS_DDI_PHSYNC : 0)
 		| ((in.lanes - 1) << 1);
+	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_CLK_SEL_A,
+		XE_TRANS_CLK_SEL_PORT(0), "TRANS_CLK_SEL (PHY A)");
+		// intel_ddi_enable_transcoder_clock()
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_DDI_FUNC_CTL, ddiFunction,
 		"TRANS_DDI_FUNC_CTL");
 	// MSA MISC0: synchronous clock, bpc in bits 7:5 (DP specification)
@@ -975,6 +978,9 @@ xe_bringup_compute_hdmi(const xe_hdmi_input* input, xe_bringup_plan* _plan)
 		| (t.positive_hsync ? XE_TRANS_DDI_PHSYNC : 0)
 		| (3u << 1);
 		// HDMI (or DVI without an HDMI VSDB), 4 lanes, no scrambling
+	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_CLK_SEL_A + 4,
+		XE_TRANS_CLK_SEL_PORT(1), "TRANS_CLK_SEL_B (PHY B)");
+		// intel_ddi_enable_transcoder_clock()
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_DDI_FUNC_CTL + trans,
 		ddiFunction, "TRANS_DDI_FUNC_CTL_B");
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_DDI_FUNC_CTL2 + trans, 0,
