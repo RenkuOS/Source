@@ -114,6 +114,8 @@ static BMessenger sServer;
 static BLooper* sForwarder = NULL;
 static bool sConnecting = false;
 static uint16 sConnectionHandle = kNoHandle;
+static sem_id sPairDone = -1;
+static status_t sPairStatus = B_ERROR;
 
 
 static uint16
@@ -1526,6 +1528,109 @@ FindTransport(const char* directory, char* path, size_t size, int depth)
 	port the direct mode reads the kernel's events from: the rest of the
 	tool sees no difference.
 */
+// #pragma mark - -p
+
+
+static const char*
+PairingStageName(int32 stage)
+{
+	static const char* kNames[] = { "connected", "bond lookup", "SMP",
+		"SMP channel", "Pairing Request sent", "Pairing Response received",
+		"confirm values", "random values", "encrypting", "keys", "saving",
+		"HID", "done", "cleanup" };
+	return stage >= 0 && stage < (int32)(sizeof(kNames) / sizeof(kNames[0]))
+		? kNames[stage] : "?";
+}
+
+
+static const char*
+PairingMethodName(int32 method)
+{
+	switch (method) {
+		case 0:
+			return "Just Works";
+		case 1:
+			return "Numeric Comparison";
+		case 2:
+			return "Passkey Entry, shown here, typed on the device";
+		case 3:
+			return "Passkey Entry, shown on the device, typed here";
+		case 4:
+			return "Passkey Entry, typed on both";
+	}
+	return "none";
+}
+
+
+//! what bluetooth_server tells of a pairing (BT_MSG_LE_PAIR), printed
+static void
+PrintPairing(BMessage* message)
+{
+	if (message->what == BT_MSG_LE_PAIR_PROGRESS) {
+		int32 passkey;
+		if (message->FindInt32("passkey", &passkey) == B_OK) {
+			// a Logitech left/right click sequence is for its Bolt
+			// receiver (HID++), not for Bluetooth pairing
+			printf("PASSKEY: type %06" B_PRId32 " on the device, then "
+				"Enter\n", passkey);
+		} else {
+			printf("pairing: %s\n",
+				PairingStageName(message->GetInt32("stage", -1)));
+		}
+		return;
+	}
+	if (message->what == BT_MSG_LE_HID_REPORT) {
+		const void* data;
+		ssize_t size;
+		if (message->FindData("report", B_RAW_TYPE, &data, &size) != B_OK)
+			return;
+		printf("[%5.1fs] input report %u:",
+			(system_time() - sScanStart) / 1000000.0,
+			message->GetUInt8("report_id", 0));
+		for (ssize_t i = 0; i < size; i++)
+			printf(" %02x", ((const uint8*)data)[i]);
+		printf("\n");
+		return;
+	}
+
+	// BT_MSG_LE_PAIR_RESULT
+	sPairStatus = message->GetInt32("status", B_ERROR);
+	printf("pairing: %s", strerror(sPairStatus));
+	const char* detail;
+	if (message->FindString("detail", &detail) == B_OK && detail[0] != '\0')
+		printf(" (%s)", detail);
+	printf("\n");
+	const void* data;
+	ssize_t size;
+	if (message->FindData("pairing_response", B_RAW_TYPE, &data, &size)
+			== B_OK && size == 7) {
+		const uint8* response = (const uint8*)data;
+		printf("the device's Pairing Response:");
+		for (int i = 0; i < 7; i++)
+			printf(" %02x", response[i]);
+		printf("\n");
+		if (response[0] == 0x02) {
+			printf("    IO capability %u %s, OOB data %s\n", response[1],
+				IOCapabilityName(response[1]),
+				response[2] != 0 ? "present" : "none");
+			PrintAuthReq(response[3]);
+			printf("    maximum key size %u\n", response[4]);
+			PrintKeyDistribution("initiator", response[5]);
+			PrintKeyDistribution("responder", response[6]);
+		}
+	}
+	printf("method %s, Secure Connections %s, authenticated %s, bonded %s\n",
+		PairingMethodName(message->GetInt32("method", -1)),
+		message->GetBool("secure_connections", false) ? "yes" : "no",
+		message->GetBool("authenticated", false) ? "yes" : "no",
+		message->GetBool("bonded", false) ? "yes" : "no");
+	int32 hid;
+	if (message->FindInt32("hid", &hid) == B_OK)
+		printf("HID over GATT: %s\n", strerror(hid));
+	release_sem(sPairDone);
+}
+
+
 class EventForwarder : public BLooper {
 public:
 	EventForwarder()
@@ -1536,6 +1641,13 @@ public:
 
 	virtual void MessageReceived(BMessage* message)
 	{
+		if (message->what == BT_MSG_LE_PAIR_PROGRESS
+			|| message->what == BT_MSG_LE_PAIR_RESULT
+			|| message->what == BT_MSG_LE_HID_REPORT) {
+			PrintPairing(message);
+			return;
+		}
+
 		const void* event;
 		ssize_t size;
 		int32 hid;
@@ -1593,11 +1705,69 @@ StopServerMode()
 }
 
 
+/*!	Asks bluetooth_server to pair with the device (BT_MSG_LE_PAIR): it
+	connects, pairs, bonds and sets up HID over GATT, and keeps the link;
+	the input reports are printed for \a seconds. Legacy pairing only with
+	\a allowLegacy.
+*/
+static int
+PairThroughServer(const bdaddr_t& address, uint8 type, int seconds,
+	bool allowLegacy)
+{
+	if (!sServerMode) {
+		fprintf(stderr, "-p: pairing goes through bluetooth_server, which "
+			"does not run\n");
+		return 1;
+	}
+	sPairDone = create_sem(0, "pairing done");
+	sScanStart = system_time();
+
+	BMessage request(BT_MSG_LE_PAIR);
+	request.AddInt32("hci_id", sHid);
+	request.AddData("address", B_ANY_TYPE, &address, sizeof(address));
+	request.AddUInt8("address_type", type);
+	request.AddMessenger("listener", BMessenger(sForwarder));
+	request.AddInt32("report_seconds", seconds);
+	request.AddBool("allow_legacy", allowLegacy);
+	BMessage reply;
+	status_t status = sServer.SendMessage(&request, &reply,
+		B_INFINITE_TIMEOUT, kServerTimeout);
+	if (status == B_OK)
+		status = reply.GetInt32("status", B_ERROR);
+	if (status != B_OK) {
+		fprintf(stderr, "-p: bluetooth_server: %s\n", strerror(status));
+		return 1;
+	}
+	char text[18];
+	FormatAddress(address, text, sizeof(text));
+	printf("pairing with %s through bluetooth_server: answer its window if "
+		"it shows one\n", text);
+
+	// the user may have to answer a window: up to two minutes
+	bigtime_t deadline = system_time() + 120000000;
+	while (sQuit == 0 && system_time() < deadline
+		&& acquire_sem_etc(sPairDone, 1, B_RELATIVE_TIMEOUT, kPollInterval)
+			!= B_OK)
+		;
+	if (sPairStatus != B_OK)
+		return 1;
+
+	printf("input reports for %d s: move the mouse (Ctrl-C stops)\n",
+		seconds);
+	deadline = system_time() + (bigtime_t)seconds * 1000000;
+	while (sQuit == 0 && system_time() < deadline)
+		snooze(kPollInterval);
+	printf("done; bluetooth_server keeps the link and the device\n");
+	return 0;
+}
+
+
 static void
 Usage()
 {
 	fprintf(stderr, "usage: bt_le_probe [-d device] [-t seconds] "
-		"[-s passive|active|both|none] [-r] [-c address public|random [-w seconds]]\n"
+		"[-s passive|active|both|none] [-r]\n"
+		"       [-c|-p address public|random [-w seconds] [-l]]\n"
 		"  -d  HCI transport device (default: the first in /dev/bluetooth/h2);\n"
 		"      bluetooth_server must not run\n"
 		"  -t  seconds per scan (default 20)\n"
@@ -1606,6 +1776,10 @@ Usage()
 		"  -c  connect to a device, read its LE features and ATT MTU, log\n"
 		"      what it sends on ATT and SMP (unanswered) for -w seconds\n"
 		"      (default 30), and disconnect\n"
+		"  -p  pair through bluetooth_server (bond, HID over GATT; the server\n"
+		"      keeps the link) and print the input reports for -w seconds\n"
+		"  -l  with -p: allow legacy pairing with a device without Secure\n"
+		"      Connections (weaker; its Just Works is asked about again)\n"
 		"With bluetooth_server running, the commands and events go through\n"
 		"it; without it, the tool opens the controller itself.\n");
 }
@@ -1623,13 +1797,21 @@ main(int argc, char** argv)
 	bool active = true;
 	bool restoreOnly = false;
 	const char* connectTo = NULL;
+	const char* pairWith = NULL;
 	int waitSeconds = 30;
+	bool allowLegacy = false;
 
 	int option;
-	while ((option = getopt(argc, argv, "d:t:s:rc:w:h")) != -1) {
+	while ((option = getopt(argc, argv, "d:t:s:rc:p:w:lh")) != -1) {
 		switch (option) {
+			case 'l':
+				allowLegacy = true;
+				break;
 			case 'c':
 				connectTo = optarg;
+				break;
+			case 'p':
+				pairWith = optarg;
 				break;
 			case 'w':
 				waitSeconds = atoi(optarg);
@@ -1669,6 +1851,8 @@ main(int argc, char** argv)
 
 	bdaddr_t connectAddress;
 	uint8 connectType = HCI_LE_ADDRESS_PUBLIC;
+	if (pairWith != NULL && connectTo == NULL)
+		connectTo = pairWith;
 	if (connectTo != NULL) {
 		const char* type = optind < argc ? argv[optind] : "";
 		if (strcmp(type, "random") == 0 || strcmp(type, "1") == 0)
@@ -1703,6 +1887,9 @@ main(int argc, char** argv)
 	int result = 0;
 	if (restoreOnly)
 		Restore(true);
+	else if (pairWith != NULL)
+		result = PairThroughServer(connectAddress, connectType, waitSeconds,
+			allowLegacy);
 	else if (connectTo != NULL) {
 		if (ReadInformation() && sQuit == 0 && EnableLeEvents() && sQuit == 0
 			&& Connect(connectAddress, connectType)) {
