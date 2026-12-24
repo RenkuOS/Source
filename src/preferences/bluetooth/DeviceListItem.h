@@ -30,6 +30,8 @@ class DeviceListItem : public BListItem
 		static int 		Compare(const void* firstArg, const void* secondArg);
 		void 			SetDevice(RemoteDevice* bDevice);
 		RemoteDevice* 	Device() const;
+		// the devices of a search belong to it, the others to their row
+		void			SetOwnsDevice(bool owns) { fOwnsDevice = owns; }
 		// whether the device told its name; UpdateName() takes the one it
 		// told meanwhile (to a search, say), without asking it again
 		bool			HasName() const { return !fName.IsEmpty(); }
@@ -51,6 +53,7 @@ class DeviceListItem : public BListItem
 		void			_UpdateKind();
 
 		RemoteDevice*	fDevice;
+		bool			fOwnsDevice;
 		bdaddr_t		fAddress;
 		DeviceClass		fClass;
 		device_kind		fKind;

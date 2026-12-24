@@ -90,6 +90,8 @@ BluetoothSettings::SaveSettings()
 	fSettingsMessage.SetValue("InquiryTime", fCurrentSettings.inquirytime);
 	if (!fLocalName.IsEmpty())
 		fSettingsMessage.SetValue("Name", fLocalName.String());
+	else
+		fSettingsMessage.RemoveName("Name");
 
 	fSettingsMessage.Save();
 }

@@ -124,8 +124,9 @@ InquiryPanel::InquiryPanel(BRect frame, LocalDevice* lDevice)
  	fScanning(false),
  	fRetrieving(false),
  	fScanCount(0),
-	fLocalDevice(lDevice)
-
+	fLocalDevice(lDevice),
+	fDiscoveryAgent(NULL),
+	fDiscoveryListener(NULL)
 {
 	fScanProgress = new BStatusBar("status", B_TRANSLATE("Scanning progress:"), "");
 	activeColor = fScanProgress->BarColor();
@@ -473,7 +474,7 @@ InquiryPanel::QuitRequested(void)
 	if (fScanning)
 		fDiscoveryAgent->CancelInquiry(fDiscoveryListener);
 
-	if (fDiscoveryListener->Lock())
+	if (fDiscoveryListener != NULL && fDiscoveryListener->Lock())
 		fDiscoveryListener->Quit();
 
 	return true;

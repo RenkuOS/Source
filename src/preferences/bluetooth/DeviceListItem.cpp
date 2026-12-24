@@ -27,6 +27,7 @@ DeviceListItem::DeviceListItem(RemoteDevice* bDevice)
 	:
 	BListItem(),
 	fDevice(bDevice),
+	fOwnsDevice(false),
 	fAudioSink(false),
 	fConnectionState(RemoteDevice::DISCONNECTED),
 	fShowAddress(false)
@@ -112,7 +113,8 @@ DeviceListItem::SetServices(const BMessage& info)
 
 DeviceListItem::~DeviceListItem()
 {
-
+	if (fOwnsDevice)
+		delete fDevice;
 }
 
 

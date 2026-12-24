@@ -143,6 +143,7 @@ RemoteDevicesView::AddRemoteDevice(BMessage* device)
 	RemoteDevice* rd = RemoteDevice::ParseRemoteDevice(ActiveLocalDevice, device);
 
 	DeviceListItem* deviceItem = new DeviceListItem(rd);
+	deviceItem->SetOwnsDevice(true);
 	deviceItem->SetConnectionState(rd->GetConnectionState());
 
 	BMessage message(kMsgAddToRemoteList);
@@ -164,6 +165,7 @@ RemoteDevicesView::LoadRemoteDevices()
 		RemoteDevice* remote = rdList.ItemAt(i);
 
 		DeviceListItem* deviceItem = new DeviceListItem(remote);
+		deviceItem->SetOwnsDevice(true);
 		deviceItem->SetConnectionState(remote->GetConnectionState());
 
 		BMessage message(kMsgAddToRemoteList);
@@ -227,12 +229,13 @@ RemoteDevicesView::MessageReceived(BMessage* message)
 				remote = dynamic_cast<RemoteDevice*>(device->Device());
 
 			fDeviceList->RemoveItem(fDeviceList->CurrentSelection(0));
+			if (device != NULL && device == fConnectingDeviceItem)
+				fConnectingDeviceItem = NULL;
 
-			if (remote == NULL)
-				break;
+			if (remote != NULL)
+				remote->Disconnect(true);
 
-			remote->Disconnect(true);
-
+			delete device;
 			break;
 		}
 
