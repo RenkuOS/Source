@@ -281,6 +281,7 @@ struct nvec_device {
 	// battery and power supply, polled
 	spinlock			batteryLock;
 	uint32				batteryValues;	// a bit for each BAT_* value we got
+	int32				detailRequests;	// repeated ones for this battery
 	bool				batteryPresent;
 	uint32				batteryState;
 	uint32				batteryPercent;
@@ -1330,6 +1331,9 @@ static const uint8 kDetails[] = { BAT_LAST_FULL_CHARGE_CAPACITY,
 	BAT_TYPE };
 
 
+/*!	Queues all of them for a new battery: tx_thread() sends one at a time and
+	waits for its answer.
+*/
 static void
 request_battery_details(nvec_device* device)
 {
@@ -1341,13 +1345,14 @@ request_battery_details(nvec_device* device)
 
 
 /*!	The EC's answers are often incomplete: asks for one of the details that
-	did not come yet. Returns whether there was one.
+	did not come yet.
 */
-static bool
+static void
 request_missing_detail(nvec_device* device)
 {
 	InterruptsSpinLocker locker(device->batteryLock);
-	bool present = device->batteryPresent;
+	// some batteries may not have all of them: not for ever
+	bool present = device->batteryPresent && device->detailRequests < 60;
 	uint32 values = device->batteryValues;
 	locker.Unlock();
 
@@ -1355,10 +1360,10 @@ request_missing_detail(nvec_device* device)
 		if ((values & (1 << kDetails[i])) == 0) {
 			uint8 request[] = { NVEC_BAT, kDetails[i] };
 			nvec_write(device, request, sizeof(request));
-			return true;
+			atomic_add(&device->detailRequests, 1);
+			return;
 		}
 	}
-	return false;
 }
 
 
@@ -1394,8 +1399,10 @@ handle_battery_message(nvec_device* device, const nvec_msg* message)
 			uint8 status = message->data[4];
 			bool present = (status & 1) != 0;
 			requestDetails = present && !device->batteryPresent;
-			if (requestDetails)
+			if (requestDetails) {
 				device->batteryValues = 0;
+				device->detailRequests = 0;
+			}
 			device->batteryPresent = present;
 			switch ((status >> 1) & 3) {
 				case 0:
@@ -1546,7 +1553,6 @@ poll_thread(void* data)
 	static const uint8 kBatteryValues[] = { BAT_SLOT_STATUS, BAT_VOLTAGE,
 		BAT_CURRENT, BAT_CAPACITY_REMAINING };
 	uint32 next = 0;
-	int32 detailRequests = 0;
 	uint32 lastEvents = 0;
 	int32 quietRounds = 0;
 	int32 reenabled = 0;
@@ -1579,9 +1585,7 @@ poll_thread(void* data)
 			nvec_write(device, request, sizeof(request));
 			snooze(100000);
 
-			// some batteries may not have all of them: not for ever
-			if (detailRequests < 60 && request_missing_detail(device))
-				detailRequests++;
+			request_missing_detail(device);
 		}
 
 		for (int32 i = 0; i < 50 && !device->stopping; i++) {
@@ -2249,7 +2253,7 @@ read_touchpad(nvec_device* device, void* buffer)
 
 /*!	Looks like an ACPI battery to PowerStatus. */
 static status_t
-battery_control(nvec_device* device, uint32 op, void* buffer)
+battery_control(nvec_device* device, uint32 op, void* buffer, size_t length)
 {
 	if (!IS_USER_ADDRESS(buffer))
 		return B_BAD_ADDRESS;
@@ -2258,12 +2262,16 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 		case IDENTIFY_DEVICE:
 		{
 			uint32 magic = kMagicACPIBatteryID;
+			if (length < sizeof(magic))
+				return B_BAD_VALUE;
 			return user_memcpy(buffer, &magic, sizeof(magic));
 		}
 
 		case GET_BATTERY_INFO:
 		{
 			acpi_battery_info info = {};
+			if (length < sizeof(info))
+				return B_BAD_VALUE;
 			InterruptsSpinLocker locker(device->batteryLock);
 			if (device->batteryPresent) {
 				info.state = device->batteryState;
@@ -2289,8 +2297,16 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 		case GET_EXTENDED_BATTERY_INFO:
 		{
 			acpi_extended_battery_info info = {};
+			if (length < sizeof(info))
+				return B_BAD_VALUE;
 			InterruptsSpinLocker locker(device->batteryLock);
 			info.power_unit = ACPI_BATTERY_UNIT_MA;
+			info.revision = ACPI_BATTERY_REVISION_BIF;
+			if (!device->batteryPresent) {
+				// what is known is of the battery that was taken out
+				locker.Unlock();
+				return user_memcpy(buffer, &info, sizeof(info));
+			}
 			info.design_capacity = device->design;
 			info.last_full_charge = device->lastFull != 0 ? device->lastFull
 				: device->design;
@@ -2305,7 +2321,6 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 			strlcpy(info.type, device->type, sizeof(info.type));
 			strlcpy(info.oem_info, device->manufacturer,
 				sizeof(info.oem_info));
-			info.revision = ACPI_BATTERY_REVISION_BIF;
 			locker.Unlock();
 			return user_memcpy(buffer, &info, sizeof(info));
 		}
@@ -2321,7 +2336,7 @@ nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 	nvec_device* device = handle->device;
 
 	if (handle->kind == NVEC_BATTERY)
-		return battery_control(device, op, buffer);
+		return battery_control(device, op, buffer, length);
 
 	if (handle->kind == NVEC_KEYBOARD) {
 		switch (op) {
