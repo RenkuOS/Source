@@ -83,19 +83,45 @@ namespace BPrivate {
 		public:
 			CheckedSecureSocket(BHttpRequest* request);
 
+			status_t		Connect(const BNetworkAddress& peer,
+					bigtime_t timeout = B_INFINITE_TIMEOUT);
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
 
+			// Whether the TCP connection was made, so that a failed TLS
+			// handshake can be told from a host that can't be reached.
+			bool			TCPConnected() const { return fTCPConnected; }
+
 		private:
 			BHttpRequest*	fRequest;
+			bool			fTCPConnected;
 	};
 
 
 	CheckedSecureSocket::CheckedSecureSocket(BHttpRequest* request)
 		:
 		BSecureSocket(),
-		fRequest(request)
+		fRequest(request),
+		fTCPConnected(false)
 	{
+	}
+
+
+	// BSecureSocket::Connect(), noting when the TCP connection is up.
+	status_t
+	CheckedSecureSocket::Connect(const BNetworkAddress& peer,
+		bigtime_t timeout)
+	{
+		status_t status = InitCheck();
+		if (status != B_OK)
+			return status;
+
+		status = BSocket::Connect(peer, timeout);
+		if (status != B_OK)
+			return status;
+
+		fTCPConnected = true;
+		return _SetupConnect(peer.HostName().String());
 	}
 
 
@@ -691,32 +717,104 @@ get_codings(const BHttpHeaders& headers, const char* name,
 }
 
 
+// Whether a failed Connect() is worth retrying with another address of the
+// host: the host could not be reached at this one. Errors after the TCP
+// connection is up, in the TLS handshake, are not (see _Connect()).
+static bool
+is_unreachable_error(status_t error)
+{
+	switch (error) {
+		case B_TIMED_OUT:
+		case ECONNREFUSED:
+		case ECONNRESET:
+		case ENETUNREACH:
+		case ENETDOWN:
+		case EHOSTUNREACH:
+		case EHOSTDOWN:
+		case EADDRNOTAVAIL:
+			return true;
+		default:
+			return false;
+	}
+}
+
+
+// Connects fSocket to fRemoteAddr. BNetworkAddress prefers IPv6, so when
+// the host cannot be reached there, this tries its first address of the
+// other family, usually IPv4: IPv6 may be configured without working (#1594).
+// fRemoteAddr is left at the address that was connected to.
+status_t
+BHttpRequest::_Connect()
+{
+	// Through an SSL proxy the proxy connects to the host, and needs its name.
+	bool canFallBack = !(fSSL && fContext->UseProxy())
+		&& !fRemoteAddr.HostName().IsEmpty();
+	BNetworkAddress address = fRemoteAddr;
+
+	while (true) {
+		delete fSocket;
+
+		if (fSSL) {
+			if (fContext->UseProxy()) {
+				BNetworkAddress proxy(fContext->GetProxyHost(),
+					fContext->GetProxyPort());
+				fSocket = new(std::nothrow)
+					BPrivate::CheckedProxySecureSocket(proxy, this);
+			} else
+				fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
+		} else
+			fSocket = new(std::nothrow) BSocket();
+
+		if (fSocket == NULL)
+			return B_NO_MEMORY;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s (%s) on port %d.",
+			fUrl.Authority().String(), address.ToString(false).String(),
+			address.Port());
+		status_t error = fSocket->Connect(address, fTimeout);
+		// The socket blocks, so B_WOULD_BLOCK means that the connection
+		// timed out (SetTimeout()).
+		if (error == B_WOULD_BLOCK)
+			error = B_TIMED_OUT;
+
+		if (error == B_OK) {
+			fRemoteAddr = address;
+			return B_OK;
+		}
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
+			strerror(error));
+
+		// Once the TCP connection was made the host can be reached: a TLS
+		// handshake that failed or stalled there would only do so again.
+		BPrivate::CheckedSecureSocket* secureSocket
+			= dynamic_cast<BPrivate::CheckedSecureSocket*>(fSocket);
+		bool connected = secureSocket != NULL && secureSocket->TCPConnected();
+
+		if (!canFallBack || fQuit || connected || !is_unreachable_error(error))
+			return error;
+		canFallBack = false;
+
+		// The host name is kept for TLS (server name and certificate).
+		int otherFamily = address.Family() == AF_INET6 ? AF_INET : AF_INET6;
+		BNetworkAddress other(otherFamily, fRemoteAddr.HostName().String(),
+			fRemoteAddr.Port());
+		if (other.InitCheck() != B_OK || other.Family() != otherFamily)
+			return error;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Trying %s instead.",
+			other.ToString(false).String());
+		address = other;
+	}
+}
+
+
 status_t
 BHttpRequest::_MakeRequest()
 {
-	delete fSocket;
-
-	if (fSSL) {
-		if (fContext->UseProxy()) {
-			BNetworkAddress proxy(fContext->GetProxyHost(), fContext->GetProxyPort());
-			fSocket = new(std::nothrow) BPrivate::CheckedProxySecureSocket(proxy, this);
-		} else
-			fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
-	} else
-		fSocket = new(std::nothrow) BSocket();
-
-	if (fSocket == NULL)
-		return B_NO_MEMORY;
-
-	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
-		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
-
-	if (connectError != B_OK) {
-		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
-			strerror(connectError));
+	status_t connectError = _Connect();
+	if (connectError != B_OK)
 		return connectError;
-	}
 
 	//! ProtocolHook:ConnectionOpened
 	if (fListener != NULL)
