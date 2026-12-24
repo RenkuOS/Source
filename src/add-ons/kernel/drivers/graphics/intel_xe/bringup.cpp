@@ -1220,7 +1220,10 @@ xe_bringup_compute_hdmi(const xe_hdmi_input* input, xe_bringup_plan* _plan)
 		XE_TRANS_PUSH_EN | XE_TRANS_PUSH_PSR_PR_EN, "TRANS_PUSH_B");
 	add_final(plan, XE_STAGE_VRR, XE_TRANS_VRR_CTL + trans,
 		XE_VRR_CTL_ENABLE | XE_VRR_CTL_FLIP_LINE_EN | plan.vrr_guardband,
-		"TRANS_VRR_CTL_B");
+		"TRANS_VRR_CTL_B", ALL, 1u << 26,
+		"bit 26 is not defined in Linux v7.4 (reserved in Intel's DG1 "
+		"reference); written as 0, as Linux writes it, it reads back 1 "
+		"while the timing generator runs (seen on the test machine)");
 
 	// --- infoframes: AVI only (Linux also sends GCP and SPD)
 	if (in.hdmi_sink) {
@@ -1287,7 +1290,9 @@ xe_bringup_compute_hdmi(const xe_hdmi_input* input, xe_bringup_plan* _plan)
 		XE_MBUS_DBOX_I_CREDIT(2) | XE_MBUS_DBOX_B2B_MAX(16)
 			| XE_MBUS_DBOX_B2B_DELAY(1) | XE_MBUS_DBOX_REGULATE_B2B
 			| XE_MBUS_DBOX_A_CREDIT(8) | XE_MBUS_DBOX_B_CREDIT(0xa),
-		"PIPE_MBUS_DBOX_CTL_B");
+		"PIPE_MBUS_DBOX_CTL_B", ALL, 0xb0000000u,
+		"bits 31, 29 and 28 are not defined in Linux v7.4; written as 0, as "
+		"Linux writes them, they read back 1 (seen on the test machine)");
 		// pipe_mbus_dbox_ctl() for display >= 14, MBUS not joined
 	if (in.limited_range) {
 		add(plan, XE_BRINGUP_SEQUENCE, XE_STAGE_PIPE,
@@ -1623,4 +1628,70 @@ xe_bringup_compute_watermarks(const xe_wm_input* input, xe_bringup_plan* _plan)
 			((end - 1) << 16) | planeEnd, "CUR_BUF_CFG (reserved blocks)");
 	}
 	return !plan.overflow;
+}
+
+
+//	#pragma mark - kept watermarks
+
+
+#define PLANE_WM_LINES(v)	(((v) >> 14) & 0x1fff)
+#define PLANE_WM_BLOCKS(v)	((v) & 0x1fff)
+
+
+/*!	Whether the watermarks and buffer that plane 1 of \a pipe has now (the
+	firmware's, kept because intel_xe does not write pipe A) are safe next
+	to the planned ones of \a wmPlan: every level enabled now must be
+	enabled in the plan with at least the planned blocks and lines (a
+	higher watermark is the more conservative one; a level the plan cannot
+	fit must not be in use), the same for the SAGV watermark, and the
+	plane's buffer must lie inside the pipe's two slices and hold the
+	highest level in use with Linux's margin (blocks + 10 % + 1). Levels
+	disabled now are safe: the hardware enters a level only when every
+	enabled plane has it enabled. Only plane 1 is judged; the cursor and
+	the other planes must be off.
+*/
+extern "C" bool
+xe_bringup_check_kept_watermarks(const xe_bringup_plan* wmPlan, uint32 pipe,
+	uint32 (*read)(void* cookie, uint32 offset), void* cookie,
+	const char** _reason)
+{
+	uint32 base = pipe * XE_PIPE_STRIDE;
+	uint32 highestBlocks = 0;
+	for (int level = -1; level < XE_WM_LEVELS; level++) {
+		// level -1: the SAGV watermark
+		uint32 offset = level < 0 ? XE_PLANE_WM_SAGV_1 + base
+			: XE_PLANE_WM_1(level) + base;
+		uint32 live = read(cookie, offset);
+		if ((live & PLANE_WM_ENABLE) == 0)
+			continue;
+		uint32 planned = 0;
+		for (uint32 i = 0; i < wmPlan->count; i++) {
+			if (wmPlan->steps[i].offset == offset)
+				planned = wmPlan->steps[i].value;
+		}
+		if ((planned & PLANE_WM_ENABLE) == 0) {
+			*_reason = "a watermark level in use does not fit the plan";
+			return false;
+		}
+		if (PLANE_WM_BLOCKS(live) < PLANE_WM_BLOCKS(planned)
+			|| PLANE_WM_LINES(live) < PLANE_WM_LINES(planned)) {
+			*_reason = "a watermark in use is lower than planned";
+			return false;
+		}
+		if (PLANE_WM_BLOCKS(live) > highestBlocks)
+			highestBlocks = PLANE_WM_BLOCKS(live);
+	}
+
+	uint32 buffer = read(cookie, XE_PLANE_BUF_CFG_1 + base);
+	uint32 start = buffer & 0x1fff, end = ((buffer >> 16) & 0x1fff) + 1;
+	if (buffer == 0 || end <= start || end > 2 * DBUF_SLICE_SIZE) {
+		*_reason = "the plane's buffer is not inside the pipe's slices";
+		return false;
+	}
+	if (end - start < highestBlocks + (highestBlocks + 9) / 10 + 1) {
+		*_reason = "the plane's buffer is too small for its watermarks";
+		return false;
+	}
+	*_reason = NULL;
+	return true;
 }

@@ -187,6 +187,9 @@ bool		xe_bringup_compute_hdmi(const xe_hdmi_input* input,
 				xe_bringup_plan* plan);
 bool		xe_bringup_compute_watermarks(const xe_wm_input* input,
 				xe_bringup_plan* plan);
+bool		xe_bringup_check_kept_watermarks(const xe_bringup_plan* wmPlan,
+				uint32 pipe, uint32 (*read)(void* cookie, uint32 offset),
+				void* cookie, const char** _reason);
 
 // EDID (xe_rehearse and the driver's HDMI clone)
 bool		xe_bringup_parse_dtd(const uint8* dtd, bool vbtLayout,

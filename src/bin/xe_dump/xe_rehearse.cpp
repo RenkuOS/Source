@@ -374,6 +374,17 @@ read_probe(int& fd)
 //	#pragma mark - HDMI
 
 
+#define ALL_BITS	0xffffffffu
+
+
+//! live() as a callback; unread registers read as 0.
+static uint32
+live_register(void*, uint32 offset)
+{
+	return live_or_zero(offset);
+}
+
+
 //! intel_reg output: lines with "(0x<offset>): 0x<value>".
 static bool
 load_reference(const char* path)
@@ -592,6 +603,23 @@ rehearse_hdmi(const char* edidPath, const char* referencePath, bool audio,
 			plan->wm_latency[2], plan->wm_latency[3], plan->wm_latency[4],
 			plan->wm_latency[5], plan->wm_level[0], plan->wm_level[1],
 			plan->cursor_blocks[0], plan->cursor_blocks[1]);
+		// pipe A is not written by intel_xe: its firmware watermarks are
+		// kept, compared here by the rule the driver refuses the clone with
+		const char* reason;
+		bool kept = xe_bringup_check_kept_watermarks(plan, 0,
+			live_register, NULL, &reason);
+		printf("  pipe A kept        %s\n", kept ? "the firmware's watermarks "
+			"and buffer suffice next to pipe B (intel_xe keeps them)"
+			: reason);
+		for (uint32 i = 0; kept && i < plan->count; i++) {
+			xe_bringup_step& step = plan->steps[i];
+			if (step.offset < XE_PIPE_STRIDE + 0x70000) {
+				step.expected_diff = ALL_BITS;
+				step.note = "pipe A is not written: the firmware's "
+					"watermarks and buffer are kept, and they suffice (levels in "
+					"use at least as high as planned, buffer inside slices 1+2)";
+			}
+		}
 		report(*plan, wmCounts);
 	}
 	c.match += wmCounts.match;

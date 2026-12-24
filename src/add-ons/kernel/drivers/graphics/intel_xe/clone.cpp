@@ -151,6 +151,13 @@ write_planned(intel_xe_info& info, const xe_bringup_plan& plan,
 //	#pragma mark - inputs and refusal
 
 
+static uint32
+read_register(void* cookie, uint32 offset)
+{
+	return read32(*(intel_xe_info*)cookie, offset);
+}
+
+
 //! CDCLK from the PLL ratio and the squash waveform (CD2X divider 1).
 static uint32
 live_cdclk(const intel_xe_info& info)
@@ -279,6 +286,20 @@ prepare(intel_xe_info& info, xe_bringup_plan& plan, xe_bringup_plan& wmPlan,
 	if (!xe_bringup_compute_watermarks(&wm, &wmPlan)) {
 		REFUSE("no watermarks: %s\n", wmPlan.error != NULL ? wmPlan.error
 			: "too long");
+	}
+
+	// pipe A keeps the firmware's watermarks and buffer: they must be safe
+	// next to pipe B (the planned ones are what Linux would program)
+	const char* reason;
+	if (!xe_bringup_check_kept_watermarks(&wmPlan, 0, read_register, &info,
+			&reason))
+		REFUSE("pipe A's watermarks: %s\n", reason);
+	if ((read32(info, XE_CUR_CTL_A) & XE_CUR_MODE_MASK) != 0)
+		REFUSE("pipe A's cursor is on (it has no display buffer)\n");
+	for (uint32 plane = 1; plane < XE_PIPE_PLANES; plane++) {
+		if ((read32(info, XE_PLANE_CTL_1 + plane * XE_PLANE_STRIDE_N)
+				& XE_PLANE_CTL_ENABLE) != 0)
+			REFUSE("pipe A has more than plane 1 on\n");
 	}
 
 	// power, DC states, display buffer, MBUS
