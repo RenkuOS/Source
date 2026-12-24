@@ -7,8 +7,8 @@
 
 /*!	Tests the parts of the bcm2711_v3d driver that are plain computations:
 	page table entries, mapping and unmapping runs of pages, the first-fit
-	search for GPU address space and the decoding of MMU faults
-	(v3d_mmu.h).
+	search for GPU address space, the decoding of MMU faults (v3d_mmu.h)
+	and of the board revision (v3d_board.h).
 
 	Builds for RenkuOS (jam bcm2711_v3d_test) and on any host:
 	  c++ -std=c++17 -g -fsanitize=address,undefined \
@@ -41,6 +41,7 @@ enum {
 #	include <SupportDefs.h>
 #endif
 
+#include "v3d_board.h"
 #include "v3d_registers.h"
 #include "v3d_mmu.h"
 
@@ -177,6 +178,23 @@ test_faults()
 }
 
 
+static void
+test_board()
+{
+	// new-style codes: Pi 4 B, Pi 400, CM4 (BCM2711)
+	CHECK(v3d_board_is_bcm2711(0xc03111));
+	CHECK(v3d_board_is_bcm2711(0xc03130));
+	CHECK(v3d_board_is_bcm2711(0xb03140));
+	// Pi 3 B (BCM2837), Pi 5 (BCM2712)
+	CHECK(!v3d_board_is_bcm2711(0xa02082));
+	CHECK(!v3d_board_is_bcm2711(0xc04170));
+	// an old-style code, and a processor field of 3 without the new-style bit
+	CHECK(!v3d_board_is_bcm2711(0x0010));
+	CHECK(!v3d_board_is_bcm2711(0x003111));
+	CHECK(!v3d_board_is_bcm2711(0));
+}
+
+
 int
 main()
 {
@@ -184,6 +202,7 @@ main()
 	test_map_runs();
 	test_find_free_pages();
 	test_faults();
+	test_board();
 
 	printf("%d checks, %d failed\n", sChecks, sFailures);
 	return sFailures == 0 ? 0 : 1;
