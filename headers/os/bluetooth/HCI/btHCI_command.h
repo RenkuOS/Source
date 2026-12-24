@@ -453,6 +453,8 @@ struct hci_command_header {
 		#define HCI_LE_EVENT_MASK_DEFAULT			0x000000000000001FULL
 		#define HCI_LE_EVENT_MASK_CONN_COMPLETE		(1ULL << 0)
 		#define HCI_LE_EVENT_MASK_ADVERTISING_REPORT	(1ULL << 1)
+		#define HCI_LE_EVENT_MASK_CONN_UPDATE_COMPLETE	(1ULL << 2)
+		#define HCI_LE_EVENT_MASK_READ_REMOTE_FEATURES	(1ULL << 3)
 		#define HCI_LE_EVENT_MASK_ENHANCED_CONN_COMPLETE	(1ULL << 9)
 
 	#define OCF_LE_READ_BUFFER_SIZE		0x0002
@@ -538,6 +540,11 @@ struct hci_command_header {
 		uint16		supervision_timeout;	/* 10 ms units */
 		uint16		min_ce_length;
 		uint16		max_ce_length;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_REMOTE_FEATURES	0x0016
+	struct hci_cp_le_read_remote_features {
+		uint16		handle;
 	} __attribute__ ((packed));
 
 	#define OCF_LE_READ_SUPPORTED_STATES	0x001C

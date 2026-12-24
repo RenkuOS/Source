@@ -408,6 +408,13 @@ struct hci_ev_le_advertising_info {
 	#define HCI_LE_ADDRESS_PUBLIC_IDENTITY	0x02
 	#define HCI_LE_ADDRESS_RANDOM_IDENTITY	0x03
 
+#define HCI_LE_SUBEVENT_READ_REMOTE_FEATURES_COMPLETE	0x04
+struct hci_ev_le_read_remote_features_complete {
+	uint8		status;
+	uint16		handle;
+	uint8		features[8];
+} __attribute__ ((packed));
+
 #define HCI_LE_SUBEVENT_ENHANCED_CONN_COMPLETE		0x0A
 struct hci_ev_le_enhanced_conn_complete {
 	uint8		status;
