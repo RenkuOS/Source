@@ -943,6 +943,11 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 	int32 dataWritten = inode->DataWritten();
 	bool flushed;
 	status = volume->GetJournal(inode->BlockNumber())->FlushLog(&flushed);
+	if (status == B_OK && volume->GetJournal(0)->Failed()) {
+		// The journal failed in this flush: FlushLog() still returns B_OK
+		// then, so that the volume can be unmounted
+		return B_IO_ERROR;
+	}
 	if (status == B_OK && !flushed && !inode->DataSynced(dataWritten)) {
 		if (ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE) == 0)
 			flushed = true;
