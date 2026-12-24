@@ -39,6 +39,7 @@
 #include <frame_buffer_console.h>
 #include <kernel.h>
 #include <lock.h>
+#include <team.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -94,6 +95,11 @@ static const uint32 kHvsUsed = 0x6c;
 
 static const bigtime_t kPlaneTimeout = 150000;
 static const bigtime_t kTimingTimeout = 500000;
+
+// the retrace thread reads the frame count from this long before a frame
+// is due, this often
+static const bigtime_t kRetraceMargin = 1500;
+static const bigtime_t kRetracePoll = 250;
 
 
 struct firmware_plane {
@@ -151,9 +157,14 @@ struct display_info {
 	firmware_timing		timings[BCM2711_DISPLAY_MAX_MODES];
 	uint32				mode_count;
 	uint32				current_mode;
+	uint32				virtual_height;
+	uint32				display_start;
 		// the shared info has copies for the accelerant: userland can map it
 		// writable, so the driver never reads anything back from it
 	cursor_info			cursor;
+	sem_id				retrace_sem;
+	thread_id			retrace_thread;
+	bool				retrace_quit;
 };
 
 
@@ -165,6 +176,7 @@ static area_id sHvsArea = -1;
 static volatile uint32* sHvs;
 static mutex sLock = MUTEX_INITIALIZER(DEVICE_NAME);
 static display_info sInfo = { false, -1, NULL, { -1, NULL, 0, 0 } };
+	// retrace_sem and retrace_thread start out as 0: not there
 
 
 //	#pragma mark - compositor (read only)
@@ -598,11 +610,14 @@ set_timing(const firmware_timing& timing, const frame_buffer& buffer,
 }
 
 
-/*!	The frame buffer a mode needs. */
+/*!	The frame buffer a mode needs, with a second page and a row to flip
+	to or without.
+*/
 static size_t
-mode_buffer_size(const firmware_timing& timing)
+mode_buffer_size(const firmware_timing& timing, bool flipping)
 {
-	return (size_t)timing.hdisplay * timing.vdisplay * 4;
+	return (size_t)timing.hdisplay
+		* (flipping ? 2u * timing.vdisplay + 1 : timing.vdisplay) * 4;
 }
 
 
@@ -612,7 +627,7 @@ mode_buffer_size(const firmware_timing& timing)
 	With less memory it is smaller, down to the smallest mode's, so that
 	HDMI0 shows a picture (also after a driver that showed one is gone,
 	when the firmware no longer shows the boot frame buffer).
-	A mode's size: one page.
+	A mode's size: two pages and a row.
 	Returns the first mode that fits.
 */
 static status_t
@@ -620,12 +635,12 @@ create_mode_buffer(display_info& info, uint32& _first)
 {
 	size_t largest = 0, smallest = ~(size_t)0;
 	for (uint32 i = 0; i < info.mode_count; i++) {
-		size_t size = mode_buffer_size(info.timings[i]);
-		largest = max_c(largest, size);
-		smallest = min_c(smallest, size);
+		largest = max_c(largest, mode_buffer_size(info.timings[i], true));
+		smallest = min_c(smallest, mode_buffer_size(info.timings[i], false));
 	}
-	size_t preferred = mode_buffer_size(info.timings[0]);
-	const size_t sizes[] = { largest, preferred, smallest };
+	size_t preferred = mode_buffer_size(info.timings[0], true);
+	size_t single = mode_buffer_size(info.timings[0], false);
+	const size_t sizes[] = { largest, preferred, single, smallest };
 	status_t status = B_NO_MEMORY;
 	for (size_t i = 0; i < B_COUNT_OF(sizes) && status != B_OK; i++) {
 		if (i == 0 || sizes[i] < sizes[i - 1])
@@ -634,7 +649,7 @@ create_mode_buffer(display_info& info, uint32& _first)
 	if (status != B_OK)
 		return status;
 	_first = 0;
-	while (mode_buffer_size(info.timings[_first]) > info.buffer.size)
+	while (mode_buffer_size(info.timings[_first], false) > info.buffer.size)
 		_first++;
 	INFO("frame buffer of %" B_PRIuSIZE " bytes, starting at %ux%u\n",
 		info.buffer.size, info.timings[_first].hdisplay,
@@ -647,13 +662,15 @@ create_mode_buffer(display_info& info, uint32& _first)
 	turned HDMI0 on.
 */
 static void
-update_mode(display_info& info, uint32 index)
+update_mode(display_info& info, uint32 index, uint32 virtualHeight)
 {
 	const firmware_timing& timing = info.timings[index];
 	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
 	sharedInfo.dpms_mode = B_DPMS_ON;
 	info.current_mode = index;
 	sharedInfo.current_mode = index;
+	info.virtual_height = sharedInfo.virtual_height = virtualHeight;
+	info.display_start = sharedInfo.display_start = 0;
 	sharedInfo.bytes_per_row = timing.hdisplay * 4;
 	sharedInfo.frame_buffer_size = info.buffer.size;
 	frame_buffer_update((addr_t)info.buffer.address, timing.hdisplay,
@@ -661,36 +678,67 @@ update_mode(display_info& info, uint32 index)
 }
 
 
-/*!	Switches HDMI0 to the mode \a index. The buffer is replaced by a larger
-	one if the mode needs it; if the mode does not come up, the previous one
-	is set again.
+/*!	Shows the page of the frame buffer that starts at the display start. */
+static status_t
+show_page(display_info& info)
+{
+	const firmware_timing& timing = info.timings[info.current_mode];
+	return show_plane(info.buffer.physical
+			+ (phys_addr_t)info.display_start * timing.hdisplay * 4,
+		timing.hdisplay, timing.vdisplay, timing.hdisplay, timing.vdisplay);
+}
+
+
+/*!	Switches HDMI0 to the mode \a index with \a virtualHeight rows of frame
+	buffer: up to two pages and a row, to flip between. The buffer is
+	replaced by a larger one if the mode needs it; if the mode does not
+	come up, the previous one is set again. Only the rows changing needs no
+	new timing: the page shown is kept, moved to the top.
 */
 static status_t
-change_mode(display_info& info, uint32 index)
+change_mode(display_info& info, uint32 index, uint32 virtualHeight)
 {
 	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
 	if (index >= info.mode_count)
 		return B_BAD_VALUE;
-	if (index == info.current_mode)
+	const firmware_timing& timing = info.timings[index];
+	if (virtualHeight < timing.vdisplay
+		|| virtualHeight > 2u * timing.vdisplay + 1) {
+		return B_BAD_VALUE;
+	}
+	bool sameTiming = index == info.current_mode;
+	if (sameTiming && virtualHeight == info.virtual_height)
 		return B_OK;
 
-	const firmware_timing& timing = info.timings[index];
-	size_t size = (size_t)timing.hdisplay * timing.vdisplay * 4;
+	size_t pageSize = (size_t)timing.hdisplay * timing.vdisplay * 4;
+	size_t size = (size_t)timing.hdisplay * virtualHeight * 4;
 	frame_buffer buffer = info.buffer;
 	if (size > info.buffer.size) {
 		status_t status = create_buffer(buffer, size);
 		if (status != B_OK) {
 			ERROR("no frame buffer for %ux%u: %s\n", timing.hdisplay,
-				timing.vdisplay, strerror(status));
+				virtualHeight, strerror(status));
 			return status;
 		}
 	}
 
-	status_t status = set_timing(timing, buffer,
-		buffer.area == info.buffer.area);
+	status_t status;
+	if (sameTiming) {
+		uint8* shown = info.buffer.address + pageSize / timing.vdisplay
+			* info.display_start;
+		if (buffer.address != shown)
+			memmove(buffer.address, shown, pageSize);
+		status = show_plane(buffer.physical, timing.hdisplay,
+			timing.vdisplay, timing.hdisplay, timing.vdisplay);
+	} else {
+		status = set_timing(timing, buffer, buffer.area == info.buffer.area);
+		if (status != B_OK) {
+			set_timing(info.timings[info.current_mode], info.buffer, false);
+			show_page(info);
+			update_cursor(info, true);
+		}
+	}
 	if (status != B_OK) {
-		set_timing(info.timings[info.current_mode], info.buffer, false);
-		update_cursor(info, true);
 		if (buffer.area != info.buffer.area) {
 			wait_frames(hdmi0_channel(), 2);
 			delete_area(buffer.area);
@@ -703,13 +751,113 @@ change_mode(display_info& info, uint32 index)
 		// buffer for a frame. A clone in a team keeps its pages.
 		frame_buffer old = info.buffer;
 		info.buffer = buffer;
-		update_mode(info, index);
+		update_mode(info, index, virtualHeight);
 		sharedInfo.frame_buffer_generation++;
 		wait_frames(hdmi0_channel(), 2);
 		delete_area(old.area);
 	} else
-		update_mode(info, index);
+		update_mode(info, index, virtualHeight);
 	update_cursor(info, true);
+	return B_OK;
+}
+
+
+/*!	Flips: the firmware shows the page from the next frame on. */
+static status_t
+move_display(display_info& info, uint32 column, uint32 row)
+{
+	const firmware_timing& timing = info.timings[info.current_mode];
+	if (column != 0 || row > info.virtual_height - timing.vdisplay)
+		return B_BAD_VALUE;
+	if (row == info.display_start)
+		return B_OK;
+	uint32 previous = info.display_start;
+	info.display_start = row;
+	status_t status = show_page(info);
+	if (status != B_OK) {
+		info.display_start = previous;
+		return status;
+	}
+	info.shared_info->display_start = row;
+	return B_OK;
+}
+
+
+//	#pragma mark - retrace
+
+
+/*!	Releases the threads waiting on the retrace semaphore at the end of
+	every frame of HDMI0. The firmware has the compositor's interrupt, but
+	the compositor counts the frames of a channel, and the count goes up at
+	the end of a frame: it is read from shortly before a frame is due until
+	it changes. Without a frame (output off, mode change) the waiting
+	threads are released on time anyway.
+*/
+static int32
+retrace_thread(void* data)
+{
+	display_info& info = *(display_info*)data;
+	bigtime_t due = 0;
+		// when the next frame ends; 0 while that is not known
+	while (!info.retrace_quit) {
+		const firmware_timing& timing = info.timings[info.current_mode];
+		bigtime_t period = (bigtime_t)timing.htotal * timing.vtotal * 1000
+			/ timing.clock;
+		if (due != 0)
+			snooze_until(due - kRetraceMargin, B_SYSTEM_TIMEBASE);
+
+		// around the time it is due, or for a frame to find it again
+		bigtime_t limit = (due != 0 ? due : system_time() + period)
+			+ kRetraceMargin;
+		bigtime_t poll = due != 0 ? kRetracePoll : 4 * kRetracePoll;
+		int32 channel = hdmi0_channel();
+		bool seen = false;
+		if (channel >= 0) {
+			uint32 count = frame_count(channel);
+			while (!seen && system_time() < limit) {
+				snooze(poll);
+				seen = frame_count(channel) != count;
+			}
+		} else
+			snooze(period);
+		due = seen ? system_time() + period : 0;
+
+		int32 waiting;
+		sem_id sem = info.retrace_sem;
+		if (get_sem_count(sem, &waiting) == B_OK && waiting < 0)
+			release_sem_etc(sem, -waiting, B_DO_NOT_RESCHEDULE);
+	}
+	return 0;
+}
+
+
+/*!	The retrace semaphore, owned by the caller's team (app_server's, which
+	asks first): a team cannot acquire the kernel's semaphores. It is made
+	again if its team is gone.
+*/
+static status_t
+retrace_semaphore(display_info& info, sem_id& _sem)
+{
+	sem_info semInfo;
+	if (info.retrace_sem <= 0
+		|| get_sem_info(info.retrace_sem, &semInfo) != B_OK) {
+		sem_id sem = create_sem(0, "bcm2711 display retrace");
+		if (sem < 0)
+			return sem;
+		set_sem_owner(sem, team_get_current_team_id());
+		info.retrace_sem = sem;
+	}
+	if (info.retrace_thread <= 0) {
+		info.retrace_thread = spawn_kernel_thread(retrace_thread,
+			"bcm2711 display retrace", B_REAL_TIME_DISPLAY_PRIORITY, &info);
+		if (info.retrace_thread < 0) {
+			status_t status = info.retrace_thread;
+			info.retrace_thread = 0;
+			return status;
+		}
+		resume_thread(info.retrace_thread);
+	}
+	_sem = info.retrace_sem;
 	return B_OK;
 }
 
@@ -729,9 +877,7 @@ change_power(display_info& info, uint32 mode)
 	if (status != B_OK)
 		return status;
 	if (mode == B_DPMS_ON) {
-		const firmware_timing& timing = info.timings[info.current_mode];
-		show_plane(info.buffer.physical, timing.hdisplay, timing.vdisplay,
-			timing.hdisplay, timing.vdisplay);
+		show_page(info);
 		update_cursor(info, true);
 	}
 	info.shared_info->dpms_mode = mode == B_DPMS_ON ? B_DPMS_ON : B_DPMS_OFF;
@@ -783,7 +929,7 @@ take_over(display_info& info)
 		mode.virtual_width = timing.hdisplay;
 		mode.virtual_height = timing.vdisplay;
 		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS
-			| B_HARDWARE_CURSOR;
+			| B_HARDWARE_CURSOR | B_SCROLL;
 	}
 	uint32 first;
 	status_t status = create_mode_buffer(info, first);
@@ -828,7 +974,7 @@ take_over(display_info& info)
 	// plane is all there is, so the driver stays even if a check fails.
 	set_timing(timing, info.buffer, false);
 	info.shown = true;
-	update_mode(info, first);
+	update_mode(info, first, timing.vdisplay);
 	return B_OK;
 }
 
@@ -919,15 +1065,40 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 		}
 
 		case BCM2711_DISPLAY_SET_DISPLAY_MODE:
+		{
+			bcm2711_display_set_mode mode;
+			if (user_memcpy(&mode, buffer, sizeof(mode)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			return change_mode(*info, mode.index, mode.virtual_height);
+		}
+
 		case BCM2711_DISPLAY_SET_DPMS_MODE:
 		{
 			uint32 value;
 			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
 				return B_BAD_ADDRESS;
 			MutexLocker locker(sLock);
-			if (op == BCM2711_DISPLAY_SET_DPMS_MODE)
-				return change_power(*info, value);
-			return change_mode(*info, value);
+			return change_power(*info, value);
+		}
+
+		case BCM2711_DISPLAY_MOVE_DISPLAY:
+		{
+			uint16 start[2];
+			if (user_memcpy(start, buffer, sizeof(start)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			return move_display(*info, start[0], start[1]);
+		}
+
+		case BCM2711_DISPLAY_GET_RETRACE_SEMAPHORE:
+		{
+			MutexLocker locker(sLock);
+			sem_id sem;
+			status_t status = retrace_semaphore(*info, sem);
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &sem, sizeof(sem));
 		}
 
 		case BCM2711_DISPLAY_SET_CURSOR_BITMAP:
@@ -1024,6 +1195,13 @@ init_driver(void)
 extern "C" void
 uninit_driver(void)
 {
+	if (sInfo.retrace_thread > 0) {
+		sInfo.retrace_quit = true;
+		status_t result;
+		wait_for_thread(sInfo.retrace_thread, &result);
+	}
+	if (sInfo.retrace_sem > 0)
+		delete_sem(sInfo.retrace_sem);
 	if (sInfo.shown) {
 		// The firmware has nothing else to show; the screen stays black
 		// until the next driver or reboot.
