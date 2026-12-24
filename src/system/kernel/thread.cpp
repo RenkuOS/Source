@@ -2645,6 +2645,44 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 }
 
 
+/*!	Resumes the thread with the given ID, if it is suspended or about to
+	suspend itself: suspend_thread() only makes a stop signal pending, which
+	the thread may not have handled yet. Unlike resume_thread() this leaves a
+	thread that is running or waiting alone.
+*/
+static void
+resume_thread_if_suspended(thread_id id)
+{
+	Thread* thread = Thread::Get(id);
+	if (thread == NULL)
+		return;
+	BReference<Thread> threadReference(thread, true);
+
+	{
+		// On its way from a pending stop signal to being suspended the thread
+		// is in one of the states checked here at any time, if they are looked
+		// at with the signal lock held: handle_signals() sets going_to_suspend
+		// before it releases the lock it has dequeued the signal with.
+		InterruptsReadSpinLocker teamLocker(thread->team_lock);
+		SpinLocker signalLocker(thread->team->signal_lock);
+		SpinLocker schedulerLocker(thread->scheduler_lock);
+
+		const bool suspended = thread->state == B_THREAD_SUSPENDED
+			|| thread->going_to_suspend;
+		schedulerLocker.Unlock();
+
+		if (!suspended && !is_stop_signal_pending(thread))
+			return;
+
+		// This is what resume_thread() does. The signal is not queued, so
+		// that a pending stop signal is handled first.
+		send_signal_to_thread_locked(thread, SIGNAL_CONTINUE_THREAD, NULL, 0);
+	}
+
+	scheduler_reschedule_if_necessary();
+}
+
+
 status_t
 wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 	status_t *_returnCode)
@@ -2717,8 +2755,12 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	// we need to wait for the death of the thread
 
-	resume_thread(id);
-		// make sure we don't wait forever on a suspended thread
+	// Make sure we don't wait forever on a suspended thread. Only resume it if
+	// it is suspended: resuming a running thread makes the next wait in its
+	// current syscall fail with B_INTERRUPTED, and the syscall is not
+	// restarted, so a thread writing to a pipe while another thread joined
+	// it got a short write or EINTR.
+	resume_thread_if_suspended(id);
 
 	status_t status = acquire_sem_etc(exitSem, 1, flags, timeout);
 
