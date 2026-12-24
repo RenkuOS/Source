@@ -135,8 +135,10 @@ VMTranslationMap::UnmapArea(VMArea* area, bool deletingAddressSpace,
 			// Transfer the accessed/dirty flags to the page.
 			if ((flags & PAGE_ACCESSED) != 0)
 				page->accessed = true;
-			if ((flags & PAGE_MODIFIED) != 0)
+			if ((flags & PAGE_MODIFIED) != 0) {
 				page->modified = true;
+				page->swap_refused = false;
+			}
 
 			if (pageFullyUnmapped) {
 				DEBUG_PAGE_ACCESS_START(page);
@@ -235,6 +237,8 @@ VMTranslationMap::PageUnmapped(VMArea* area, page_num_t pageNumber,
 	// transfer the accessed/dirty flags to the page
 	page->accessed |= accessed;
 	page->modified |= modified;
+	if (modified)
+		page->swap_refused = false;
 
 	// remove the mapping object/decrement the wired_count of the page
 	vm_page_mapping* mapping = NULL;

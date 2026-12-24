@@ -98,6 +98,9 @@ struct swap_file : DoublyLinkedListLinkImpl<swap_file> {
 	radix_bitmap*	bmp;
 	swap_discard_hook discard;
 		// told about freed slots, if the device asked for it
+	bool			refuses;
+		// has refused a page (B_SWAP_PAGE_REFUSED): pages marked
+		// swap_refused don't go here, others still do, see WriteAsync()
 };
 
 struct swap_hash_key {
@@ -264,8 +267,11 @@ dump_swap_info(int argc, char** argv)
 }
 
 
+/*!	\param skipRefusing Allocate only from swap files that never refused a
+		page; then SWAP_SLOT_NONE means there is no such room.
+*/
 static swap_addr_t
-swap_slot_alloc(uint32 count)
+swap_slot_alloc(uint32 count, bool skipRefusing = false)
 {
 	mutex_lock(&sSwapFileListLock);
 
@@ -283,6 +289,23 @@ swap_slot_alloc(uint32 count)
 	}
 
 	swap_addr_t j, addr = SWAP_SLOT_NONE;
+	if (skipRefusing) {
+		// (leaves sSwapFileAlloc alone, which keeps pointing at the first
+		// choice for other pages)
+		for (SwapFileList::Iterator it = sSwapFileList.GetIterator();
+				swap_file* swapFile = it.Next();) {
+			if (swapFile->refuses)
+				continue;
+			addr = radix_bitmap_alloc(swapFile->bmp, count);
+			if (addr != SWAP_SLOT_NONE) {
+				addr += swapFile->first_slot;
+				break;
+			}
+		}
+		mutex_unlock(&sSwapFileListLock);
+		return addr;
+	}
+
 	for (j = 0; j < sSwapFileCount; j++) {
 		if (sSwapFileAlloc == NULL)
 			sSwapFileAlloc = sSwapFileList.First();
@@ -330,6 +353,14 @@ find_swap_file(swap_addr_t slotIndex)
 	panic("find_swap_file(): can't find swap file for slot %" B_PRIu32 "\n",
 		slotIndex);
 	return NULL;
+}
+
+
+static bool
+swap_slot_refuses(swap_addr_t slotIndex)
+{
+	MutexLocker locker(sSwapFileListLock);
+	return find_swap_file(slotIndex)->refuses;
 }
 
 
@@ -426,6 +457,11 @@ public:
 	virtual void IOFinished(status_t status, bool partialTransfer,
 		generic_size_t bytesTransferred)
 	{
+		if (status == B_SWAP_PAGE_REFUSED) {
+			MutexLocker locker(sSwapFileListLock);
+			find_swap_file(fSlotIndex)->refuses = true;
+		}
+
 		if (fNewSlot) {
 			if (status == B_OK) {
 				fCache->_SwapBlockBuild(fPageIndex, fSlotIndex, 1);
@@ -948,7 +984,7 @@ VMAnonymousCache::Write(off_t offset, const generic_io_vec* vecs, size_t count,
 		if (reserved != difference) {
 			swap_space_unreserve(reserved);
 			_ReleaseUnusedSwapReservation();
-			return B_ERROR;
+			return B_NO_MEMORY;
 		}
 
 		fReservedSwapSize += reserved;
@@ -1028,23 +1064,46 @@ VMAnonymousCache::WriteAsync(off_t offset, const generic_io_vec* vecs,
 	ASSERT(numBytes <= B_PAGE_SIZE);
 
 	page_num_t pageIndex = offset >> PAGE_SHIFT;
+	AutoLocker<VMCache> locker(this);
+
+	// A page a swap device refused goes to a swap file that never refused
+	// one, or stays in RAM. A slot it still has on a refusing device only
+	// holds an older version of it.
+	vm_page* page = LookupPage(offset);
+	const bool skipRefusing = page != NULL && page->swap_refused;
 	swap_addr_t slotIndex = _SwapBlockGetAddress(pageIndex);
+	if (skipRefusing && slotIndex != SWAP_SLOT_NONE
+		&& swap_slot_refuses(slotIndex)) {
+		swap_slot_dealloc(slotIndex, 1);
+		_SwapBlockFree(pageIndex, 1);
+		fAllocatedSwapSize -= B_PAGE_SIZE;
+		slotIndex = SWAP_SLOT_NONE;
+	}
 	bool newSlot = slotIndex == SWAP_SLOT_NONE;
 
 	// If the page doesn't have any swap space yet, allocate it.
 	if (newSlot) {
-		AutoLocker<VMCache> locker(this);
 		if ((fAllocatedSwapSize + B_PAGE_SIZE) > fReservedSwapSize) {
 			if (swap_space_reserve(B_PAGE_SIZE) != B_PAGE_SIZE) {
-				_callback->IOFinished(B_ERROR, true, 0);
-				return B_ERROR;
+				// no swap space left: the page stays in RAM
+				locker.Unlock();
+				_callback->IOFinished(B_NO_MEMORY, true, 0);
+				return B_NO_MEMORY;
 			}
 			fReservedSwapSize += B_PAGE_SIZE;
 		}
 
 		fAllocatedSwapSize += B_PAGE_SIZE;
-		slotIndex = swap_slot_alloc(1);
+		slotIndex = swap_slot_alloc(1, skipRefusing);
+		if (slotIndex == SWAP_SLOT_NONE) {
+			fAllocatedSwapSize -= B_PAGE_SIZE;
+			_ReleaseUnusedSwapReservation();
+			locker.Unlock();
+			_callback->IOFinished(B_SWAP_PAGE_REFUSED, true, 0);
+			return B_SWAP_PAGE_REFUSED;
+		}
 	}
+	locker.Unlock();
 
 	// create our callback
 	WriteCallback* callback = (flags & B_VIP_IO_REQUEST) != 0
@@ -1581,6 +1640,7 @@ swap_file_add(const char* path)
 	swap->fd = fd;
 	swap->vnode = node;
 	swap->cookie = descriptor->cookie;
+	swap->refuses = false;
 	swap->discard = swap_discard_hook();
 	if (ioctl(fd, B_GET_SWAP_DISCARD_HOOK, &swap->discard,
 			sizeof(swap->discard)) != 0) {

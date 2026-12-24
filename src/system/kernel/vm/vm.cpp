@@ -3852,6 +3852,8 @@ vm_clear_page_mapping_accessed_flags(struct vm_page *page)
 		}
 
 		page->modified |= modified;
+		if (modified)
+			page->swap_refused = false;
 	}
 
 
@@ -3891,9 +3893,13 @@ vm_remove_all_page_mappings_if_unaccessed(struct vm_page *page)
 		if (map->ClearAccessedAndModified(area, address, true, modified)) {
 			page->accessed = true;
 			page->modified |= modified;
+			if (modified)
+				page->swap_refused = false;
 			return vm_clear_page_mapping_accessed_flags(page);
 		}
 		page->modified |= modified;
+		if (modified)
+			page->swap_refused = false;
 	}
 
 	return 0;
@@ -5749,6 +5755,7 @@ lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 				// page whose data is also in swap could be dropped after the
 				// I/O, and the old data read back from swap.
 				page->modified = true;
+				page->swap_refused = false;
 			}
 		}
 
@@ -5903,6 +5910,7 @@ unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 				// DMA writes to physical memory likely won't have marked
 				// pages as modified, so we need to do that here.
 				page->modified = true;
+				page->swap_refused = false;
 			}
 		}
 

@@ -174,6 +174,20 @@ private:
 };
 
 
+/*!	Whether a page that could not be written says something about its
+	device. A short write doesn't: the file was cut after we took its pages.
+	Nor does a page a swap device refused (B_SWAP_PAGE_REFUSED), or one that
+	could not be written for lack of memory: those stay in RAM, and the
+	device works.
+*/
+static inline bool
+device_failed(status_t status)
+{
+	return status != B_PARTIAL_WRITE && status != B_SWAP_PAGE_REFUSED
+		&& status != B_NO_MEMORY;
+}
+
+
 PageWriteWrapper::PageWriteWrapper()
 	:
 	fIsActive(false)
@@ -260,6 +274,11 @@ PageWriteWrapper::Done(status_t result)
 
 	fPage->busy = false;
 		// Set unbusy and notify later by hand.
+
+	if (result == B_SWAP_PAGE_REFUSED)
+		fPage->swap_refused = true;
+	else if (result == B_OK)
+		fPage->swap_refused = false;
 
 	bool success = true;
 
@@ -471,10 +490,8 @@ PageWriterRun::AddPage(vm_page* page)
 
 
 /*!	Writes all pages previously added.
-	\param _failedPages Set to the number of pages whose write failed. Pages
-		of a short write are not counted: the file was cut after we took them.
-		Nor are pages a swap device refused (B_SWAP_PAGE_REFUSED): they stay
-		in RAM, and the device works.
+	\param _failedPages Set to the number of pages whose write failed in a
+		way that says something about the device, see device_failed().
 	\param _error Set to the error of the last such page.
 	\return The number of pages that could not be written or otherwise handled.
 */
@@ -508,8 +525,7 @@ PageWriterRun::Go(uint32& _failedPages, status_t& _error)
 		for (uint32 j = 0; j < transfer.PageCount(); j++) {
 			if (!fWrappers[wrapperIndex++].Done(status)) {
 				unwrittenPages++;
-				if (status != B_PARTIAL_WRITE
-					&& status != B_SWAP_PAGE_REFUSED) {
+				if (device_failed(status)) {
 					_failedPages++;
 					_error = status;
 				}
@@ -973,11 +989,7 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 		cache->Lock();
 
 		for (int32 i = 0; i < usedWrappers; i++) {
-			// (a short write is no error of the disk: the file was cut after we
-			// took its pages, and those behind its new end are about to go; a
-			// page a swap device refused stays in RAM)
-			if (!wrappers[i]->Done(status) && status != B_PARTIAL_WRITE
-				&& status != B_SWAP_PAGE_REFUSED) {
+			if (!wrappers[i]->Done(status) && device_failed(status)) {
 				failedPages++;
 				error = status;
 			}
