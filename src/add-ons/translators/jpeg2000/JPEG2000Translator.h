@@ -151,6 +151,14 @@ private:
 	status_t Compress(BPositionIO* in, BPositionIO* out);
 	status_t Decompress(BPositionIO* in, BPositionIO* out);
 
+	typedef status_t (JP2Translator::*TranslateMethod)(BPositionIO* in,
+		BPositionIO* out);
+	struct Translation;
+
+	static void* _TranslationThread(void* data);
+	status_t _RunWithLargeStack(TranslateMethod method, BPositionIO* in,
+		BPositionIO* out);
+
 	status_t PopulateInfoFromFormat(translator_info* info,
 		uint32 formatType, translator_id id = 0);
 	status_t PopulateInfoFromFormat(translator_info* info,
