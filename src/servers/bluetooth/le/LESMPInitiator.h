@@ -70,6 +70,10 @@ struct LESMPOptions {
 		// ask for an authenticated (MITM protected) pairing
 	bool	secureConnections;
 		// offer LE Secure Connections; used when the peer offers it too
+	bool	allowLegacy;
+		// with secureConnections: pair with legacy pairing when the peer
+		// does not offer Secure Connections. The bit is not protected, so
+		// an attacker can strip it: only when the user agreed to that
 	uint8	responderKeys;
 		// keys asked of the responder; the encryption key is derived, not
 		// sent, with Secure Connections
@@ -79,6 +83,7 @@ struct LESMPOptions {
 		ioCapability(LE_SMP_IO_NO_INPUT_NO_OUTPUT),
 		mitm(false),
 		secureConnections(true),
+		allowLegacy(false),
 		responderKeys(LE_SMP_KEY_ENCRYPTION | LE_SMP_KEY_IDENTITY)
 	{
 	}
@@ -95,6 +100,10 @@ public:
 	// up at deadline (system_time() base); answer before it.
 	virtual	bool		Confirm(LESMPMethod method, uint32 value,
 							bigtime_t deadline) = 0;
+	// Legacy Just Works: anyone who records the pairing can decrypt the
+	// link. Whether the user accepts that; never by default.
+	virtual	bool		ConfirmUnprotected(bigtime_t deadline)
+							{ return false; }
 	// Passkey Entry with this side showing the number: show it until
 	// Finished().
 	virtual	void		DisplayPasskey(uint32 passkey) = 0;
@@ -127,13 +136,18 @@ struct LESMPResult {
 		// SMP reason of a failed pairing, 0 when there was none
 	bool		remoteReason;
 		// the peer sent it (else this side did)
+	uint8		response[7];
+		// the device's Pairing Response as it came, all zero before it
+		// (RenkuOS: for the log and the requester)
 };
 
 // Pairs as the initiator (central) over a connected SMP fixed-channel socket:
 // feature exchange, then LE Secure Connections when both sides offer it
 // (P-256 public keys, Just Works, Numeric Comparison or Passkey Entry, the
-// DHKey checks), else legacy pairing (Just Works or Passkey Entry). The
-// addresses are those the link was created with, in wire order.
+// DHKey checks), else legacy pairing (Just Works or Passkey Entry) when
+// options allow it. Only 128-bit keys are taken: the key size is not
+// protected by the pairing. The addresses are those the link was created
+// with, in wire order.
 //
 // Returns B_OK with the key to encrypt with, B_CANCELED when the user
 // declined, B_PERMISSION_DENIED when the peer refused (result.reason says
