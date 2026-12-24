@@ -10,6 +10,7 @@
 
 
 class AllocationGroup;
+class CheckVisitor;
 class Inode;
 class Transaction;
 class Volume;
@@ -102,6 +103,8 @@ private:
 			status_t		_TrimNext(fs_trim_data& trimData, uint32 maxRanges,
 								uint64 offset, uint64 size, bool force,
 								uint64& trimmedSize);
+			void			_NoteCheckChange(block_run run);
+			::CheckVisitor*	_CheckingThreadVisitor() const;
 
 			void			_SaveUsedBlocks();
 			void			_SetUsedBlocks(off_t usedBlocks);
