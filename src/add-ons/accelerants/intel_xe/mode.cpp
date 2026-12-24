@@ -109,21 +109,31 @@ intel_xe_get_pixel_clock_limits(display_mode* mode, uint32* _low,
 uint32
 intel_xe_dpms_capabilities(void)
 {
-	return B_DPMS_ON;
+	return gInfo->shared_info->dpms_capabilities;
 }
 
 
 uint32
 intel_xe_dpms_mode(void)
 {
-	return B_DPMS_ON;
+	uint32 mode;
+	if (ioctl(gInfo->device, INTEL_XE_GET_DPMS, &mode, sizeof(mode)) != 0)
+		return B_DPMS_ON;
+	return mode;
 }
 
 
+//!	Soft blank: the driver dims the backlight (and in own mode disables the
+//!	plane); every mode other than B_DPMS_ON blanks.
 status_t
 intel_xe_set_dpms_mode(uint32 dpmsFlags)
 {
-	return dpmsFlags == B_DPMS_ON ? B_OK : B_NOT_SUPPORTED;
+	if ((dpmsFlags & intel_xe_dpms_capabilities()) == 0)
+		return B_NOT_SUPPORTED;
+	if (ioctl(gInfo->device, INTEL_XE_SET_DPMS, &dpmsFlags,
+			sizeof(dpmsFlags)) != 0)
+		return errno;
+	return B_OK;
 }
 
 

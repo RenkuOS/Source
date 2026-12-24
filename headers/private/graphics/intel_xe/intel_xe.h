@@ -22,7 +22,7 @@
 
 
 #define INTEL_XE_ACCELERANT_NAME	"intel_xe.accelerant"
-#define INTEL_XE_ABI_VERSION		3
+#define INTEL_XE_ABI_VERSION		4
 
 //! One-shot arm file: without it the driver publishes no device.
 #define INTEL_XE_ARM_FILE			"/boot/home/config/settings/intel_xe_arm"
@@ -68,6 +68,11 @@ enum {
 	//! in: uint32 INTEL_XE_PATTERN_*. Draws colour bars into memory only
 	//! (no register access), to show which buffer is scanned out.
 	INTEL_XE_DRAW_TEST_PATTERN,
+	//! in: uint32 B_DPMS_*. Anything but B_DPMS_ON blanks: backlight duty 0,
+	//! and in own mode plane 1 disabled. Nothing else is touched.
+	INTEL_XE_SET_DPMS,
+	//! out: uint32 B_DPMS_ON or B_DPMS_OFF
+	INTEL_XE_GET_DPMS,
 };
 
 enum {
@@ -88,6 +93,7 @@ typedef struct {
 	bool			taken_over;
 	bool			has_backlight;
 	uint16			_reserved;
+	uint32			dpms_capabilities;	//!< B_DPMS_* the driver can do
 
 	uint32			pwm_frequency;		//!< BLC_PWM_FREQ1 at open
 	uint32			gop_ggtt_offset;	//!< firmware surface

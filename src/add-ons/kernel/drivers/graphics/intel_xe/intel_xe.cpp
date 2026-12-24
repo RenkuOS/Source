@@ -31,8 +31,8 @@
 	PHY, PLL, link, transcoder, pipe, plane format). In takeover mode it only
 	moves plane 1 of pipe A to a buffer it owns in stolen memory; in adopt
 	mode it uses the firmware's buffer as is. The only register writes are
-	PLANE_SURF of that plane (takeover mode only) and the backlight PWM
-	duty; see write_register(). GGTT entries are written only in takeover
+	PLANE_SURF and PLANE_CTL of that plane (in our own scanout only; the
+	latter to blank) and the backlight PWM duty; see write_register(). GGTT entries are written only in takeover
 	mode and only inside the range we allocated; see write_pte(). Unused
 	GGTT entries hold whatever value the firmware uses for them (0 or a
 	scratch page entry, as xe_ggtt_clear() does); we learn it by sampling
@@ -130,7 +130,7 @@ static status_t
 write_register(intel_xe_info& info, uint32 offset, uint32 value)
 {
 	bool allowed = offset == XE_BLC_PWM_DUTY1
-		|| (offset == XE_PLANE_SURF_1
+		|| ((offset == XE_PLANE_SURF_1 || offset == XE_PLANE_CTL_1)
 			&& info.scanout_mode == INTEL_XE_SCANOUT_TAKEOVER);
 	if (!allowed) {
 		TRACE("BUG: write to register 0x%" B_PRIx32 " is not allowed\n",
@@ -695,6 +695,7 @@ map_scanout_buffer(intel_xe_info& info)
 		shared.stolen_offset = (uint32)stolen;
 		shared.frame_buffer_size = pages * B_PAGE_SIZE;
 		shared.frame_buffer_physical = info.bar2_base + stolen;
+		shared.dpms_capabilities = intel_xe_dpms_capabilities(info);
 	}
 	return B_OK;
 }
@@ -724,6 +725,9 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.shared_area = -1;
 	info.shared = NULL;
 	info.taken_over = false;
+	info.blanked = false;
+	info.plane_blanked = false;
+	info.unblank_duty = 0;
 	info.scanout_mode = INTEL_XE_SCANOUT_ADOPT;
 	info.free_pte = 0;
 	info.saved_ptes = NULL;
@@ -786,6 +790,7 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	shared.bytes_per_row = bytesPerRow;
 	shared.scanout_mode = info.scanout_mode;
 	shared.has_backlight = info.has_backlight;
+	shared.dpms_capabilities = intel_xe_dpms_capabilities(info);
 	shared.pwm_frequency = info.pwm_frequency;
 	shared.gop_ggtt_offset = info.gop_ggtt;
 	shared.ggtt_offset = takeover ? info.fb_ggtt : info.gop_ggtt;
@@ -819,6 +824,10 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 void
 intel_xe_uninit(intel_xe_info& info)
 {
+	if (info.blanked && info.mmio_area >= 0)
+		intel_xe_set_dpms(info, B_DPMS_ON);
+		// never leave the panel dark for the framebuffer driver
+
 	if (info.taken_over) {
 		write_register(info, XE_PLANE_SURF_1, info.gop_plane_surf);
 		bool restored = wait_for_live_surface(info, info.gop_ggtt);
@@ -1032,6 +1041,11 @@ intel_xe_set_brightness(intel_xe_info& info, uint32 perMille)
 	uint32 duty = (uint32)((uint64)info.pwm_frequency * perMille / 1000);
 	if (duty == 0)
 		duty = 1;
+	if (info.blanked) {
+		// applied on unblank; the floor only matters while lit
+		info.unblank_duty = duty;
+		return B_OK;
+	}
 	return write_register(info, XE_BLC_PWM_DUTY1, duty);
 }
 
@@ -1041,9 +1055,85 @@ intel_xe_get_brightness(intel_xe_info& info, uint32* _perMille)
 {
 	if (!info.has_backlight)
 		return B_NOT_SUPPORTED;
-	uint32 duty = read32(info, XE_BLC_PWM_DUTY1);
+	uint32 duty = info.blanked ? info.unblank_duty
+		: read32(info, XE_BLC_PWM_DUTY1);
 	if (duty > info.pwm_frequency)
 		duty = info.pwm_frequency;
 	*_perMille = (uint32)((uint64)duty * 1000 / info.pwm_frequency);
+	return B_OK;
+}
+
+
+//	#pragma mark - soft blank
+
+
+uint32
+intel_xe_dpms_capabilities(const intel_xe_info& info)
+{
+	if (!info.has_backlight && info.scanout_mode != INTEL_XE_SCANOUT_TAKEOVER)
+		return B_DPMS_ON;
+	return B_DPMS_ON | B_DPMS_STAND_BY | B_DPMS_SUSPEND | B_DPMS_OFF;
+}
+
+
+//!	Waits until the pipe's frame counter has moved on (a vblank passed).
+static void
+wait_for_vblank(const intel_xe_info& info)
+{
+	uint32 start = read32(info, XE_PIPE_FRMCOUNT);
+	bigtime_t timeout = system_time() + LATCH_TIMEOUT;
+	while (read32(info, XE_PIPE_FRMCOUNT) == start && system_time() < timeout)
+		snooze(1000);
+}
+
+
+/*!	Soft blank: B_DPMS_ON lights the panel, anything else blanks it. The
+	panel, link, transcoder and pipe keep running: blanking sets the
+	backlight duty to 0 and, when we scan out our own buffer, disables
+	plane 1 (the pipe then shows its background colour); in adopt mode the
+	firmware's plane is left alone. Unblanking restores the plane first and
+	the backlight one frame later, so no stale frame is lit.
+*/
+status_t
+intel_xe_set_dpms(intel_xe_info& info, uint32 mode)
+{
+	bool blank = mode != B_DPMS_ON;
+	if (blank == info.blanked)
+		return B_OK;
+	if (blank && intel_xe_dpms_capabilities(info) == B_DPMS_ON)
+		return B_NOT_SUPPORTED;
+
+	if (blank) {
+		if (info.has_backlight) {
+			info.unblank_duty = read32(info, XE_BLC_PWM_DUTY1);
+			write_register(info, XE_BLC_PWM_DUTY1, 0);
+		}
+		if (info.taken_over) {
+			uint32 control = read32(info, XE_PLANE_CTL_1);
+			write_register(info, XE_PLANE_CTL_1,
+				control & ~XE_PLANE_CTL_ENABLE);
+			write_register(info, XE_PLANE_SURF_1,
+				read32(info, XE_PLANE_SURF_1));
+				// the PLANE_SURF write arms the update
+			info.plane_blanked = true;
+		}
+		info.blanked = true;
+		TRACE("dpms: blanked (backlight %s, plane %s)\n",
+			info.has_backlight ? "0" : "untouched",
+			info.plane_blanked ? "off" : "untouched");
+		return B_OK;
+	}
+
+	if (info.plane_blanked) {
+		uint32 control = read32(info, XE_PLANE_CTL_1);
+		write_register(info, XE_PLANE_CTL_1, control | XE_PLANE_CTL_ENABLE);
+		write_register(info, XE_PLANE_SURF_1, read32(info, XE_PLANE_SURF_1));
+		wait_for_vblank(info);
+		info.plane_blanked = false;
+	}
+	if (info.has_backlight)
+		write_register(info, XE_BLC_PWM_DUTY1, info.unblank_duty);
+	info.blanked = false;
+	TRACE("dpms: lit (backlight duty %" B_PRIu32 ")\n", info.unblank_duty);
 	return B_OK;
 }

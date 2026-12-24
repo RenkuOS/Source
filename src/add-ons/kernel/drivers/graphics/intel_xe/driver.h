@@ -77,6 +77,11 @@ struct intel_xe_info {
 
 	bool			has_backlight;
 	uint32			pwm_frequency;
+
+	// soft blank (DPMS off): backlight duty 0, plane 1 off in own mode
+	bool			blanked;
+	bool			plane_blanked;
+	uint32			unblank_duty;		//!< duty to restore on unblank
 };
 
 
@@ -106,6 +111,8 @@ status_t	intel_xe_takeover(intel_xe_info& info);
 status_t	intel_xe_set_brightness(intel_xe_info& info, uint32 perMille);
 status_t	intel_xe_get_brightness(intel_xe_info& info, uint32* _perMille);
 status_t	intel_xe_draw_test_pattern(intel_xe_info& info, uint32 target);
+status_t	intel_xe_set_dpms(intel_xe_info& info, uint32 mode);
+uint32		intel_xe_dpms_capabilities(const intel_xe_info& info);
 
 
 #endif	/* INTEL_XE_DRIVER_H */
