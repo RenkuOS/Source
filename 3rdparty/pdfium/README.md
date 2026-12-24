@@ -1,9 +1,10 @@
 <!-- SPDX-License-Identifier: MIT -->
-# PDFium for the PDF translator
+# PDFium for the PDF translator and printer
 
 `build-pdfium.sh` builds `pdfium_devel`, a package with
 [PDFium](https://pdfium.googlesource.com/pdfium/) as a static library and its
-headers. The PDF translator links it; the package is not in the image. PDFium
+headers. The build links it into `libpdfium.so`, which is in the image once for
+the PDF translator and the "Save as PDF" printer; the package is not. PDFium
 is too large to be in this tree (about 200,000 lines, without what it depends
 on), and no package repository has it.
 
