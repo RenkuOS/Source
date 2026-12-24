@@ -2582,6 +2582,22 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 }
 
 
+/*!	Frees the cluster of a directory that could not be created. Its blocks may still be dirty in the
+	block cache, and must not be written once the cluster belongs to another file.
+*/
+static void
+free_directory_cluster(mount* bsdVolume, u_long cluster)
+{
+	msdosfsmount* fatVolume = reinterpret_cast<msdosfsmount*>(bsdVolume->mnt_data);
+
+	off_t startBlock = cntobn(fatVolume, cluster);
+		// as off_t, since BLOCK_TO_SECTOR would overflow with a 32 bit value
+	block_cache_discard(bsdVolume->mnt_cache, BLOCK_TO_SECTOR(fatVolume, startBlock),
+		SECTORS_PER_CLUSTER(fatVolume));
+	clusterfree(fatVolume, cluster);
+}
+
+
 static status_t
 dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 {
@@ -2655,7 +2671,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	off_t startBlock = cntobn(fatVolume, newCluster);
 	buf* newData = getblk(fatVolume->pm_devvp, startBlock, fatVolume->pm_bpcluster, 0, 0, 0);
 	if (newData == NULL) {
-		clusterfree(fatVolume, newCluster);
+		free_directory_cluster(bsdVolume, newCluster);
 		RETURN_ERROR(B_ERROR);
 	}
 	// clear out rest of cluster to keep scandisk happy
@@ -2689,7 +2705,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	if (DOINGASYNC(bsdParent) == true) {
 		bdwrite(newData);
 	} else if ((status = B_FROM_POSIX_ERROR(bwrite(newData))) != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		free_directory_cluster(bsdVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 
@@ -2699,7 +2715,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	if (status == B_OK && is_shortname_legal(newEntry.de_Name) == false)
 		status = B_UNSUPPORTED;
 	if (status != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		free_directory_cluster(bsdVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 
@@ -2718,7 +2734,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	status = B_FROM_POSIX_ERROR(createde(&newEntry, fatParent, NULL, bsdName.Data()));
 	rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
 	if (status != B_OK) {
-		clusterfree(fatVolume, newCluster);
+		free_directory_cluster(bsdVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 
@@ -2728,7 +2744,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 	if (status != B_OK) {
 		fatParent->de_fndoffset = createdOffset;
 		if (removede(fatParent, &newEntry) == 0)
-			clusterfree(fatVolume, newCluster);
+			free_directory_cluster(bsdVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 	vnode* bsdNode;
@@ -2737,7 +2753,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 		remove_from_vcache(bsdVolume, inode);
 		fatParent->de_fndoffset = createdOffset;
 		if (removede(fatParent, &newEntry) == 0)
-			clusterfree(fatVolume, newCluster);
+			free_directory_cluster(bsdVolume, newCluster);
 		RETURN_ERROR(status);
 	}
 	// parent ino is not accessible in _dosfs_read_vnode
