@@ -36,10 +36,22 @@ public:
 			status_t			Flush(char* output, size_t& outputLength);
 
 private:
+			status_t			_Decode(const char*& source,
+									const char* sourceLimit, char*& target,
+									const char* targetLimit, bool flush);
+
+private:
 			BString				fName;
 
 			UConverter*			fUtf8Converter;
 			UConverter*			fConverter;
+
+			// UTF-16 pivot between fConverter and fUtf8Converter, kept
+			// across Decode() calls so that a stream can be decoded in
+			// chunks
+			uint16				fPivot[256];
+			int32				fPivotSource;
+			int32				fPivotTarget;
 };
 
 

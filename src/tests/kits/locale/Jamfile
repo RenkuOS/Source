@@ -58,6 +58,7 @@ UnitTestLib liblocaletest.so :
 	NumberFormatTest.cpp
 	RelativeDateTimeFormatTest.cpp
 	StringFormatTest.cpp
+	TextEncodingTest.cpp
 	TimeFormatTest.cpp
 	TimeZoneTest.cpp
 	UnicodeCharTest.cpp

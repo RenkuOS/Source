@@ -19,7 +19,9 @@ BTextEncoding::BTextEncoding(BString name)
 	:
 	fName(name),
 	fUtf8Converter(NULL),
-	fConverter(NULL)
+	fConverter(NULL),
+	fPivotSource(0),
+	fPivotTarget(0)
 {
 }
 
@@ -27,7 +29,9 @@ BTextEncoding::BTextEncoding(BString name)
 BTextEncoding::BTextEncoding(const char* data, size_t length)
 	:
 	fUtf8Converter(NULL),
-	fConverter(NULL)
+	fConverter(NULL),
+	fPivotSource(0),
+	fPivotTarget(0)
 {
 	UErrorCode error = U_ZERO_ERROR;
 
@@ -84,19 +88,21 @@ BTextEncoding::Decode(const char* input, size_t& inputLength, char* output,
 	if (fConverter == NULL)
 		fConverter = ucnv_open(fName.String(), &error);
 
-	ucnv_convertEx(fUtf8Converter, fConverter, &target, output + outputLength,
-		&base, input + inputLength, NULL, NULL, NULL, NULL, FALSE, TRUE,
-		&error);
+	if (!U_SUCCESS(error)) {
+		inputLength = outputLength = 0;
+		return B_ERROR;
+	}
 
-	// inputLength is set to the number of bytes consumed. We may not use all of
-	// the input data (for example if it is cut in the middle of an utf-8 char).
+	// The input may end in the middle of a character, or in a shift state:
+	// the converter keeps that state for the next call, and Flush() ends
+	// the stream.
+	status_t status = _Decode(base, input + inputLength, target,
+		output + outputLength, false);
+
 	inputLength = base - input;
 	outputLength = target - output;
 
-	if (!U_SUCCESS(error))
-		return B_ERROR;
-
-	return B_OK;
+	return status;
 }
 
 
@@ -145,22 +151,19 @@ BTextEncoding::Flush(char* output, size_t& outputLength)
 {
 	char* target = output;
 
-	if (fName == "UTF-8")
+	if (fName == "UTF-8" || fUtf8Converter == NULL || fConverter == NULL) {
+		// nothing was decoded, so nothing is pending
+		outputLength = 0;
 		return B_OK;
+	}
 
-	if (fUtf8Converter == NULL || fConverter == NULL)
-		return B_NO_INIT;
+	const char* source = "";
+	status_t status = _Decode(source, source, target, output + outputLength,
+		true);
 
-	UErrorCode error = U_ZERO_ERROR;
+	outputLength = target - output;
 
-	ucnv_convertEx(fConverter, fUtf8Converter, &target, output + outputLength,
-		NULL, NULL, NULL, NULL, NULL, NULL, FALSE, TRUE,
-		&error);
-
-	if (!U_SUCCESS(error))
-		return B_ERROR;
-
-	return B_OK;
+	return status;
 }
 
 
@@ -168,6 +171,31 @@ BString
 BTextEncoding::GetName()
 {
 	return fName;
+}
+
+
+status_t
+BTextEncoding::_Decode(const char*& source, const char* sourceLimit,
+	char*& target, const char* targetLimit, bool flush)
+{
+	UErrorCode error = U_ZERO_ERROR;
+	UChar* pivot = (UChar*)fPivot;
+	UChar* pivotSource = pivot + fPivotSource;
+	UChar* pivotTarget = pivot + fPivotTarget;
+
+	ucnv_convertEx(fUtf8Converter, fConverter, &target, targetLimit,
+		&source, sourceLimit, pivot, &pivotSource, &pivotTarget,
+		pivot + B_COUNT_OF(fPivot), FALSE, flush, &error);
+
+	fPivotSource = pivotSource - pivot;
+	fPivotTarget = pivotTarget - pivot;
+
+	// On a buffer overflow, what did not fit stays in the pivot buffer and
+	// comes out with the next call.
+	if (!U_SUCCESS(error) && error != U_BUFFER_OVERFLOW_ERROR)
+		return B_ERROR;
+
+	return B_OK;
 }
 
 
