@@ -156,6 +156,9 @@ private:
 				// a redo action will put us in a clean state
 			bool				fClean;		// we are in a clean state
 
+			bool				fIsConverted;
+				// the text was made from a file of another format
+
 			bool				fCaseSensitive;
 			bool				fWrapAround;
 			bool				fBackSearch;
