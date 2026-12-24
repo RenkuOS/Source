@@ -15,3 +15,14 @@ SimpleTest bcm2711_v3d_test :
 SimpleTest v3d_out_syncs_test :
 	v3d_out_syncs_test.cpp
 ;
+
+# v3d_probe: one TFU job through the driver, on the Raspberry Pi 4 itself
+SimpleTest v3d_probe :
+	v3d_probe.cpp
+;
+
+# v3d_limits_test: requests the driver must refuse, and its limits, on the
+# Raspberry Pi 4 itself
+SimpleTest v3d_limits_test :
+	v3d_limits_test.cpp
+;
