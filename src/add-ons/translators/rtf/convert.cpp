@@ -586,6 +586,10 @@ convert_to_stxt(RTF::Header &header, BDataIO &target)
 
 	BPrivate::MemoryDeleter _(flattenedRuns);
 
+	// The styles are optional, and Write() may refuse a NULL buffer.
+	if (flattenedRuns == NULL)
+		return B_OK;
+
 	// put out styles
 
 	TranslatorStyledTextStyleHeader styleHeader;
