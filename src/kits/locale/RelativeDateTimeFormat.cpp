@@ -50,26 +50,35 @@ static const UCalendarDateFields kTimeUnitToICUDateField[] = {
 };
 
 
+static status_t
+_CreateFormatter(const BLanguage& language,
+	RelativeDateTimeFormatter*& formatter, GregorianCalendar*& calendar)
+{
+	calendar = NULL;
+	Locale icuLocale(language.Code());
+	UErrorCode icuStatus = U_ZERO_ERROR;
+
+	formatter = new RelativeDateTimeFormatter(icuLocale, icuStatus);
+	if (formatter == NULL)
+		return B_NO_MEMORY;
+
+	calendar = new GregorianCalendar(icuStatus);
+	if (calendar == NULL)
+		return B_NO_MEMORY;
+
+	if (!U_SUCCESS(icuStatus))
+		return B_ERROR;
+
+	return B_OK;
+}
+
+
 BRelativeDateTimeFormat::BRelativeDateTimeFormat()
 	: Inherited()
 {
-	Locale icuLocale(fLanguage.Code());
-	UErrorCode icuStatus = U_ZERO_ERROR;
-
-	fFormatter = new RelativeDateTimeFormatter(icuLocale, icuStatus);
-	if (fFormatter == NULL) {
-		fInitStatus = B_NO_MEMORY;
-		return;
-	}
-
-	fCalendar = new GregorianCalendar(icuStatus);
-	if (fCalendar == NULL) {
-		fInitStatus = B_NO_MEMORY;
-		return;
-	}
-
-	if (!U_SUCCESS(icuStatus))
-		fInitStatus = B_ERROR;
+	status_t status = _CreateFormatter(fLanguage, fFormatter, fCalendar);
+	if (status != B_OK)
+		fInitStatus = status;
 }
 
 
@@ -77,23 +86,9 @@ BRelativeDateTimeFormat::BRelativeDateTimeFormat(const BLanguage& language,
 	const BFormattingConventions& conventions)
 	: Inherited(language, conventions)
 {
-	Locale icuLocale(fLanguage.Code());
-	UErrorCode icuStatus = U_ZERO_ERROR;
-
-	fFormatter = new RelativeDateTimeFormatter(icuLocale, icuStatus);
-	if (fFormatter == NULL) {
-		fInitStatus = B_NO_MEMORY;
-		return;
-	}
-
-	fCalendar = new GregorianCalendar(icuStatus);
-	if (fCalendar == NULL) {
-		fInitStatus = B_NO_MEMORY;
-		return;
-	}
-
-	if (!U_SUCCESS(icuStatus))
-		fInitStatus = B_ERROR;
+	status_t status = _CreateFormatter(fLanguage, fFormatter, fCalendar);
+	if (status != B_OK)
+		fInitStatus = status;
 }
 
 
