@@ -180,8 +180,8 @@ static const uint32 kTegra20UTMITimings[4][6] = {
 // The controllers share the pads, the pin multiplexer, clocks and the AHB
 // settings: one is set up at a time. The registers for pins and the AHB have
 // no variants that change single bits, unlike those for clocks and resets, and
-// tegra_audio changes pins in two of them (TRISTATE_A, PIN_MUX_CTL_C). It
-// starts on first use, long after the controllers are set up at boot.
+// other drivers change pins in three of them: tegra_audio in TRISTATE_A and
+// PIN_MUX_CTL_C, nvec in TRISTATE_D. This lock doesn't cover them.
 static mutex sTegraSetupLock = MUTEX_INITIALIZER("tegra usb setup");
 
 
