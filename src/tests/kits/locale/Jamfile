@@ -52,6 +52,7 @@ UnitTestLib liblocaletest.so :
 	DateFormatTest.cpp 
 	DateTimeFormatTest.cpp
 	DurationFormatTest.cpp
+	FormattingConventionsTest.cpp
 	LanguageIconTest.cpp
 	LanguageTest.cpp
 	NumberFormatTest.cpp
