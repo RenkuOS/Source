@@ -132,6 +132,9 @@ struct bluetooth_device : DoublyLinkedListLinkImpl<bluetooth_device> {
 	uint16						mtu;
 	int32						aclRoom;
 		// ACL packets the driver still takes, -1: no limit
+	uint16						leMtu;
+		// of the ACL packets on LE links (LE Read Buffer Size); 0: they
+		// share the BR/EDR buffers, and mtu applies
 };
 #else
 struct bluetooth_device;

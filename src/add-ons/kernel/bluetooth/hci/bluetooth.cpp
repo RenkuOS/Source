@@ -63,6 +63,10 @@ BluetoothRawDataPort* BluetoothRXPort;
 // forward declarations
 status_t HciPacketHandler(void* data, int32 code, size_t size);
 
+// the smallest ACL packet a controller takes on an LE link (Core 5.4,
+// Vol 4, Part E, 7.8.2)
+static const uint16 kMinimumLEPacket = 27;
+
 
 static bluetooth_device*
 FindDeviceByIDLocked(hci_id hid)
@@ -293,6 +297,8 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 	device->supportedPacketTypes = (HCI_DM1 | HCI_DH1 | HCI_HV1);
 	device->linkMode = (HCI_LM_ACCEPT);
 	device->mtu = L2CAP_MTU_MINIMUM; // TODO: ensure specs min value
+	device->leMtu = kMinimumLEPacket;
+		// until LE Read Buffer Size tells
 
 	MutexLocker _(&sListLock);
 
@@ -379,6 +385,8 @@ PostACL(hci_id hciId, net_buffer* buffer)
 		panic("passing null buffer");
 
 	uint16 handle = buffer->type; // TODO: CodeHandler
+	// looked up before the send lock: the two locks are never held together
+	const bool le = btCoreData->LinkType(handle, hciId) == BT_LE_LINK;
 
 	// The fragments of one packet go one after the other: L2CAP sends its
 	// data from the timer thread and its signaling from the receiving one,
@@ -397,13 +405,23 @@ PostACL(hci_id hciId, net_buffer* buffer)
 		" bytes (flags 0x%" B_PRIx32 "):\n", __func__, device->index,
 		buffer->size, buffer->flags);
 
+	// An LE link has buffers of its own size, unless they are shared with
+	// BR/EDR, and takes only the non-flushable start: the flushable one
+	// BR/EDR uses is refused there.
+	uint16 mtu = device->mtu;
+	if (le) {
+		if (device->leMtu != 0)
+			mtu = device->leMtu;
+		flag = HCI_ACL_PACKET_START_NO_FLUSH;
+	}
+
 	do {
 		// Divide packet if big enough
 		curr_frame = next_frame;
 
-		if (curr_frame->size > device->mtu) {
+		if (curr_frame->size > mtu) {
 			next_frame = curr_frame;
-			curr_frame = gBufferModule->split(next_frame, device->mtu);
+			curr_frame = gBufferModule->split(next_frame, mtu);
 			if (curr_frame == NULL) {
 				// what is left of the packet goes nowhere
 				gBufferModule->free(next_frame);
