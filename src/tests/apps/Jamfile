@@ -13,3 +13,4 @@ SubInclude HAIKU_TOP src tests apps powerstatus ;
 SubInclude HAIKU_TOP src tests apps showimage ;
 SubInclude HAIKU_TOP src tests apps stylededit ;
 SubInclude HAIKU_TOP src tests apps terminal_replicant ;
+SubInclude HAIKU_TOP src tests apps text_search ;

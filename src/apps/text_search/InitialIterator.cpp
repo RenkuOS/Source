@@ -120,7 +120,7 @@ InitialIterator::GetTopEntry(BEntry& entry)
 		return false;
 	} else if (fCurrentDir != NULL) {
 		// examine the whole directory
-		return fCurrentDir->GetNextEntry(&entry, fRecurseLinks) == B_OK;
+		return _GetNextDirEntry(entry);
 	}
 
 	return false;
@@ -164,7 +164,7 @@ InitialIterator::_GetSubEntry(BEntry& entry)
 	if (!fCurrentDir)
 		return false;
 
-	if (fCurrentDir->GetNextEntry(&entry, fRecurseLinks) == B_OK)
+	if (_GetNextDirEntry(entry))
 		return true;
 
 	// If we get here, there are no more entries in
@@ -175,6 +175,20 @@ InitialIterator::_GetSubEntry(BEntry& entry)
 	fCurrentDir = (BDirectory*)fDirectories.LastItem();
 
 	return _GetNextEntry(entry);
+}
+
+
+bool
+InitialIterator::_GetNextDirEntry(BEntry& entry)
+{
+	entry_ref ref;
+	while (fCurrentDir->GetNextRef(&ref) == B_OK) {
+		// When following links, skip a broken one instead of ending the
+		// folder there, as GetNextEntry() would by returning its error.
+		if (entry.SetTo(&ref, fRecurseLinks) == B_OK)
+			return true;
+	}
+	return false;
 }
 
 
