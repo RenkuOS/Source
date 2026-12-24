@@ -20,11 +20,6 @@
 #define AMD_PSTATES_MODULE_NAME	CPUFREQ_MODULES_PREFIX "/amd_pstates/v1"
 
 
-static uint32 sHWPLowest;
-static uint32 sHWPGuaranteed;
-static uint32 sHWPEfficient;
-static uint32 sHWPHighest;
-
 static bool sAvoidBoost = true;
 
 
@@ -68,14 +63,15 @@ set_normal_pstate(void* /* dummy */, int cpu)
 {
 	x86_write_msr(MSR_AMD_CPPC_ENABLE, 1);
 
+	// This runs on all CPUs at once, and the capabilities differ per core
+	// (highest perf is a preferred-core ranking), so keep them local.
 	uint64 cap1 = x86_read_msr(MSR_AMD_CPPC_CAP1);
-	sHWPLowest = AMD_CPPC_LOWEST_PERF(cap1);
-	sHWPEfficient = AMD_CPPC_LOWNONLIN_PERF(cap1);
-	sHWPGuaranteed = AMD_CPPC_NOMINAL_PERF(cap1);
-	sHWPHighest = AMD_CPPC_HIGHEST_PERF(cap1);
+	uint32 efficient = AMD_CPPC_LOWNONLIN_PERF(cap1);
+	uint32 guaranteed = AMD_CPPC_NOMINAL_PERF(cap1);
+	uint32 highest = AMD_CPPC_HIGHEST_PERF(cap1);
 
-	uint64 request = AMD_CPPC_MIN_PERF(sHWPEfficient);
-	request |= AMD_CPPC_MAX_PERF(sAvoidBoost ? sHWPGuaranteed : sHWPHighest);
+	uint64 request = AMD_CPPC_MIN_PERF(efficient);
+	request |= AMD_CPPC_MAX_PERF(sAvoidBoost ? guaranteed : highest);
 	request |= AMD_CPPC_EPP_PERF(
 		sAvoidBoost ? AMD_CPPC_EPP_BALANCE_PERFORMANCE : AMD_CPPC_EPP_PERFORMANCE);
 	x86_write_msr(MSR_AMD_CPPC_REQ, request & 0xffffffff);
