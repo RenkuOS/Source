@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Esecuzion de instalazion.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Par plasê siere il barcon di Gjestion disc prime di sierâ chel dal Instaladôr.
 No optional packages available.	PackagesView		Nissun pachet facoltatîf disponibil.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Al è necessari instalâ chest sisteme operatîf suntune partizion che e dopre il Be File System, ma in chest moment no esistin partizions disponibilis sul sisteme di chel gjenar.
 The mount point could not be retrieved.	InstallProgress		Impussibil recuperâ il pont di montaç.
 <none>	InstallerWindow	No partition available	<nissune>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Instalazion completade. Il setôr di inviament (boot) al è stât scrit su '%s'. Frache 'Torne invie' par tornâ a inviâ il computer o sielç un gnûf volum di destinazion par eseguî une altre instalazion.

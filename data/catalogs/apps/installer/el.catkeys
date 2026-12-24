@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Η εγκατάσταση είναι σε εξέλιξη.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Παρακαλώ κλείστε το παράθυρο Διαχειριστή Δίσκου, πριν κλείσετε το Πρόγραμμα Εγκατάστασης.
 No optional packages available.	PackagesView		Δεν υπάρχουν διαθέσιμα προαιρετικά πακέτα.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Το λειτουργικό σύστημα πρέπει να εγκατασταθεί σε κατάτμηση που χρησιμοποιεί το Σύστημα Αρχείων Be, αλλά δεν υπάρχουν τέτοιες κατατμήσεις διαθέσιμες στο σύστημά σας.
 The mount point could not be retrieved.	InstallProgress		Το σημείο προσάρτησης δεν μπορεί να ανακτηθεί.
 <none>	InstallerWindow	No partition available	<κανένα>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Η εγκατάσταση τελείωσε. Ο τομέας εκκίνησης έχει εγγραφεί στο '%s' . Επιλέξτε "Επανεκκίνηση" για να επανεκκινήσετε τον υπολογιστή ή επιλέξτε νέο τόμο για να εκτελέσετε άλλη εγκατάσταση.

@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Wykonywanie instalacji.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Zamknij okno DriveSetup przed zamknięciem okna instalatora.
 No optional packages available.	PackagesView		Brak dostępnych opcjonalnych pakietów.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Ten system operacyjny musi być zainstalowany na partycji sformatowanej systemem plików Be, ale obecnie nie ma takich partycji na tym komputerze.
 The mount point could not be retrieved.	InstallProgress		Punkt montowania nie mógł zostać odczytany.
 <none>	InstallerWindow	No partition available	<brak>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Instalacja zakończona. Sektor rozruchowy został zapisany do „%s”. Naciśnij „Uruchom ponownie”, aby uruchomić ponownie komputer, lub wybierz nowy wolumin docelowy aby przeprowadzić kolejną instalację.

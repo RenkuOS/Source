@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Probíhá instalace.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Uzavřete, prosím, okno programu nastavení disků před ukončením Instalátoru.
 No optional packages available.	PackagesView		Volitelné balíčky nejsou k dispozici.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Tento operační systém se instaluje na oddíl typu Be, ale žádný takový nebyl nelezen.
 The mount point could not be retrieved.	InstallProgress		Přípojný bod nemohl být obnoven.
 <none>	InstallerWindow	No partition available	<žádné>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Nainstalováno, zavaděč byl zapsán do '%s'. Stisknutím 'Restart' restartuje počítač, nebo zvolte jiný oddíl k další instalaci.
