@@ -319,14 +319,23 @@ DataContainer::_SwitchToCacheMode()
 
 	AutoLocker<VMCache> locker(cache);
 
-	fCache = cache;
-	fCache->temporary = 1;
-	fCache->type = 0;
-	fCache->virtual_end = fSize;
+	cache->temporary = 1;
+	cache->type = 0;
+	cache->virtual_end = fSize;
 
-	error = fCache->Commit(fSize, VM_PRIORITY_USER);
-	if (error != B_OK)
+	// Memory is committed in whole pages, as VMCache::Resize() does it. If
+	// there is none, stay with the small buffer and what is in it.
+	error = cache->Commit(PAGE_ALIGN(fSize), VM_PRIORITY_USER);
+	if (error != B_OK) {
+		locker.Detach();
+		cache->ReleaseRefAndUnlock();
 		return error;
+	}
+
+	fCache = cache;
+
+	// _DoCacheIO() locks the cache itself
+	locker.Unlock();
 
 	if (fSize != 0)
 		error = _DoCacheIO(0, fSmallBuffer, fSize, NULL, true);
