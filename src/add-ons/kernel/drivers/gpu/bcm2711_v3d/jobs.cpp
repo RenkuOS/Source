@@ -6,11 +6,12 @@
  */
 
 
-/*!	Jobs, so far texture formatting (TFU) jobs; control lists and compute
-	dispatches follow. They run one at a time, in the order they were
-	submitted, on one executor thread: a job sees the results of all jobs
-	before it. Each job has a sequence number; waiting for a buffer or a
-	sync object means waiting for a number.
+/*!	Jobs: a control list (an optional binner list, then a render list), a
+	texture formatting job, a compute dispatch. They run one at a time, in
+	the order they were submitted, on one executor thread: a job sees the
+	results of all jobs before it, at the price of not binning the next
+	frame while the previous one renders. Each job has a sequence number;
+	waiting for a buffer or a sync object means waiting for a number.
 
 	The register writes that start a job are in the order of Mesa's V3D
 	simulator interface (MIT, src/broadcom/simulator/v3dx_simulator.c in
@@ -25,13 +26,20 @@
 
 #include <util/AutoLock.h>
 
+#include "v3d_job_checks.h"
+#include "v3d_mmu.h"
 #include "v3d_private.h"
 
 
+static const size_t kOverflowSize = 256 * 1024;
+	// Mesa's simulator refills the binner in steps of this size too
+static const bigtime_t kBinTimeout = 3000000;
+static const bigtime_t kRenderTimeout = 5000000;
 static const bigtime_t kTfuTimeout = 3000000;
 static const uint32 kMaxFileJobs = 64;
 static const uint32 kMaxJobs = 256;
 	// queued or running, per file and in all
+static const bigtime_t kComputeTimeout = 10000000;
 
 
 /*!	Waits until \a deadline (absolute) for one of the events in \a mask;
@@ -75,6 +83,82 @@ job_result(v3d_info* info, uint32 events, uint32 done)
 }
 
 
+/*!	Mesa: simulator_submit_cl_ioctl(). The binner's requests for more
+	memory are answered here (Mesa: v3d_isr_core()); the overflow buffers
+	are chained into \a overflow and freed with the job.
+*/
+static status_t
+run_control_list(v3d_info* info, v3d_job* job, v3d_bo*& overflow)
+{
+	const drm_v3d_submit_cl& request = job->cl;
+
+	if (request.bcl_start != request.bcl_end) {
+		atomic_set(&info->events, 0);
+
+		// no overflow memory left over from the job before: it is freed
+		v3d_write(info->core, kBinnerOverflowSize, 0);
+		v3d_invalidate_caches(info);
+
+		if (request.qma != 0) {
+			v3d_write(info->core, kBinTileMemory, request.qma);
+			v3d_write(info->core, kBinTileMemorySize, request.qms);
+		}
+		if (request.qts != 0) {
+			v3d_write(info->core, kBinTileState,
+				kBinTileStateEnable | request.qts);
+		}
+		v3d_write(info->core, kBinListStart, request.bcl_start);
+		v3d_write(info->core, kBinListEnd, request.bcl_end);
+
+		// one deadline and one memory budget for the whole bin phase
+		bigtime_t deadline = system_time() + kBinTimeout;
+		size_t overflowBytes = 0;
+		while (true) {
+			uint32 events = wait_for_event(info,
+				kEventBinDone | kEventOutOfMemory | kEventMmuFault, deadline);
+			if ((events & kEventMmuFault) != 0
+				|| (events & (kEventBinDone | kEventOutOfMemory)) == 0) {
+				return job_result(info, events, 0);
+			}
+			if ((events & kEventBinDone) != 0)
+				break;
+
+			if (!v3d_overflow_fits(overflowBytes, kOverflowSize))
+				return B_NO_MEMORY;
+			MutexLocker locker(info->lock);
+			v3d_bo* more;
+			if (v3d_create_buffer(info, kOverflowSize, -1, more) != B_OK)
+				return B_NO_MEMORY;
+			more->chain = overflow;
+			overflow = more;
+			overflowBytes += kOverflowSize;
+			locker.Unlock();
+
+			v3d_write(info->core, kBinnerOverflowAddress,
+				more->page << kV3dPageShift);
+			v3d_write(info->core, kBinnerOverflowSize, more->size);
+		}
+	}
+
+	// a fault that came with the end of binning counts as well
+	if ((atomic_and(&info->events, 0) & kEventMmuFault) != 0)
+		return B_BAD_ADDRESS;
+	v3d_invalidate_caches(info);
+	v3d_write(info->core, kRenderListStart, request.rcl_start);
+	v3d_write(info->core, kRenderListEnd, request.rcl_end);
+
+	uint32 events = wait_for_event(info, kEventRenderDone | kEventMmuFault,
+		system_time() + kRenderTimeout);
+	status_t status = job_result(info, events, kEventRenderDone);
+	if (status != B_OK)
+		return status;
+
+	if ((request.flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) != 0)
+		v3d_clean_caches(info);
+	return B_OK;
+}
+
+
 /*!	Mesa: simulator_submit_tfu_ioctl(); the job interrupts when it is done
 	instead of being polled for.
 */
@@ -101,6 +185,32 @@ run_tfu(v3d_info* info, v3d_job* job)
 	uint32 events = wait_for_event(info, kEventTfuDone | kEventMmuFault,
 		system_time() + kTfuTimeout);
 	return job_result(info, events, kEventTfuDone);
+}
+
+
+/*!	Mesa: simulator_submit_csd_ioctl(). */
+static status_t
+run_compute(v3d_info* info, v3d_job* job)
+{
+	const drm_v3d_submit_csd& request = job->csd;
+	if (!v3d_csd_has_work(request))
+		return B_OK;
+
+	atomic_set(&info->events, 0);
+	v3d_invalidate_caches(info);
+	for (uint32 i = 1; i < 7; i++)
+		v3d_write(info->core, kComputeConfig0 + 4 * i, request.cfg[i]);
+	// the first word starts the dispatch
+	v3d_write(info->core, kComputeConfig0, request.cfg[0]);
+
+	uint32 events = wait_for_event(info, kEventComputeDone | kEventMmuFault,
+		system_time() + kComputeTimeout);
+	status_t status = job_result(info, events, kEventComputeDone);
+	if (status != B_OK)
+		return status;
+
+	v3d_clean_caches(info);
+	return B_OK;
 }
 
 
@@ -133,9 +243,21 @@ v3d_executor_thread(void* data)
 		// While a job runs, the executor alone touches the job registers,
 		// without the device lock; the power state changes only here.
 
+		v3d_bo* overflow = NULL;
 		status_t status = B_DEVICE_NOT_FOUND;
-		if (powered)
-			status = run_tfu(info, job);
+		if (powered) {
+			switch (job->type) {
+				case kJobControlList:
+					status = run_control_list(info, job, overflow);
+					break;
+				case kJobTfu:
+					status = run_tfu(info, job);
+					break;
+				default:
+					status = run_compute(info, job);
+					break;
+			}
+		}
 
 		locker.Lock();
 		if (status != B_OK) {
@@ -158,6 +280,11 @@ v3d_executor_thread(void* data)
 			v3d_free_quarantine(info);
 		}
 
+		while (overflow != NULL) {
+			v3d_bo* next = overflow->chain;
+			v3d_put_buffer(info, overflow);
+			overflow = next;
+		}
 		for (uint32 i = 0; i < job->bufferCount; i++)
 			v3d_put_buffer(info, job->buffers[i]);
 		info->completed = job->seqno;

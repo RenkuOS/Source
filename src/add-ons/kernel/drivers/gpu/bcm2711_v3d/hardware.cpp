@@ -5,13 +5,14 @@
  */
 
 
-/*!	The V3D hardware layer: power, bus bridges, MMU, interrupts.
+/*!	The V3D hardware layer: power, bus bridges, MMU, caches, interrupts.
 
 	Power, bridges and MMU are written from this driver's own spec
 	("BCM2711 V3D: power, bus bridges and MMU", sections 2 and 3, kept with
-	the driver's pull requests). The interrupt handling follows Mesa's V3D
-	simulator interface (MIT, src/broadcom/simulator/v3dx_simulator.c in
-	Mesa 26.3.1); the functions that follow it name the function there.
+	the driver's pull requests). The cache and interrupt sequences are those
+	of Mesa's V3D simulator interface (MIT, src/broadcom/simulator/
+	v3dx_simulator.c in Mesa 26.3.1); the functions that follow it name the
+	function there.
 */
 
 
@@ -36,6 +37,7 @@ static const uint32 kFirmwareDomainV3d = 10;
 
 static const bigtime_t kBridgeTimeout = 10000;
 static const bigtime_t kMmuTimeout = 100000;
+static const bigtime_t kCacheTimeout = 100000;
 
 
 // #pragma mark - power (spec section 2)
@@ -310,6 +312,56 @@ v3d_mmu_enable(v3d_info* info)
 }
 
 
+// #pragma mark - caches (Mesa: v3dx_simulator.c)
+
+
+/*!	Before a control list or a compute job (Mesa: v3d_invalidate_caches(),
+	which on 4.2 is v3d_invalidate_l2t() and v3d_invalidate_slices()).
+*/
+void
+v3d_invalidate_caches(v3d_info* info)
+{
+	v3d_write(info->core, kCoreTextureFlushStart, 0);
+	v3d_write(info->core, kCoreTextureFlushEnd, ~(uint32)0);
+	v3d_write(info->core, kCoreTextureCacheControl,
+		kTextureCacheFlushBusy | kTextureCacheModeInvalidate);
+	v3d_write(info->core, kCoreSliceCacheControl, ~(uint32)0);
+}
+
+
+/*!	Writes back what a job wrote through the texture units (Mesa:
+	v3d_flush_caches(): v3d_flush_l1td(), then v3d_flush_l2t()). The
+	invalidation at the job's start is not waited for, so that is done
+	first.
+*/
+void
+v3d_clean_caches(v3d_info* info)
+{
+	bigtime_t deadline = system_time() + kCacheTimeout;
+	bool done = wait_for_clear(info->core, kCoreTextureCacheControl,
+		kTextureCacheFlushBusy, deadline);
+
+	if (done) {
+		v3d_write(info->core, kCoreTextureCacheControl,
+			kTextureCacheWriteCombinerFlush);
+		done = wait_for_clear(info->core, kCoreTextureCacheControl,
+			kTextureCacheWriteCombinerFlush, deadline);
+	}
+	if (done) {
+		v3d_write(info->core, kCoreTextureFlushStart, 0);
+		v3d_write(info->core, kCoreTextureFlushEnd, ~(uint32)0);
+		v3d_write(info->core, kCoreTextureCacheControl,
+			kTextureCacheFlushBusy | kTextureCacheModeClean);
+		done = wait_for_clear(info->core, kCoreTextureCacheControl,
+			kTextureCacheFlushBusy, deadline);
+	}
+	if (!done) {
+		V3D_TRACE("texture cache clean did not finish: %#" B_PRIx32 "\n",
+			v3d_read(info->core, kCoreTextureCacheControl));
+	}
+}
+
+
 // #pragma mark - interrupts
 
 
@@ -405,6 +457,14 @@ v3d_interrupt(void* data)
 	uint32 core = v3d_read(info->core, kCoreIntStatus);
 	if (core != 0) {
 		v3d_write(info->core, kCoreIntClear, core);
+		if ((core & kCoreIntRenderDone) != 0)
+			events |= kEventRenderDone;
+		if ((core & kCoreIntBinDone) != 0)
+			events |= kEventBinDone;
+		if ((core & kCoreIntBinnerOutOfMemory) != 0)
+			events |= kEventOutOfMemory;
+		if ((core & kCoreIntComputeDone) != 0)
+			events |= kEventComputeDone;
 		if ((core & kCoreIntProtectionViolation) != 0) {
 			info->protectionStatus
 				= v3d_read(info->core, kCoreProtectionStatus) | 1u << 31;

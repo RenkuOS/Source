@@ -24,12 +24,18 @@
 
 // What the interrupt handler reports to the executor.
 enum {
+	kEventRenderDone	= 1 << 0,
+	kEventBinDone		= 1 << 1,
+	kEventOutOfMemory	= 1 << 2,
 	kEventTfuDone		= 1 << 3,
+	kEventComputeDone	= 1 << 4,
 	kEventMmuFault		= 1 << 5,
 };
 
 enum {
 	kJobTfu,
+	kJobControlList,
+	kJobCompute
 };
 
 
@@ -53,7 +59,9 @@ struct v3d_job {
 	v3d_job*	next;
 	uint32		type;
 	union {
+		drm_v3d_submit_cl	cl;
 		drm_v3d_submit_tfu	tfu;
+		drm_v3d_submit_csd	csd;
 	};
 	v3d_bo**	buffers;
 	uint32		bufferCount;
@@ -182,6 +190,8 @@ void		v3d_mmu_enable(v3d_info* info);
 status_t	v3d_mmu_flush(v3d_info* info);
 void		v3d_setup_interrupts(v3d_info* info);
 void		v3d_mask_interrupts(v3d_info* info);
+void		v3d_invalidate_caches(v3d_info* info);
+void		v3d_clean_caches(v3d_info* info);
 void		v3d_reset(v3d_info* info, bool verbose);
 void		v3d_report_fault(v3d_info* info, bool log);
 int32		v3d_interrupt(void* data);

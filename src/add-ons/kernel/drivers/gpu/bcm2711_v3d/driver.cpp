@@ -50,6 +50,7 @@
 #include "acpi.h"
 
 #include "v3d_board.h"
+#include "v3d_job_checks.h"
 #include "v3d_mmu.h"
 #include "v3d_private.h"
 
@@ -548,11 +549,11 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 			offset = kCoreIdent2;
 			break;
 		case DRM_V3D_PARAM_SUPPORTS_TFU:
+		case DRM_V3D_PARAM_SUPPORTS_CSD:
+		case DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH:
 		case DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT:
 			request.value = 1;
 			return B_OK;
-		case DRM_V3D_PARAM_SUPPORTS_CSD:
-		case DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH:
 		case V3D_HAIKU_PARAM_CACHEABLE_BO:
 		case V3D_HAIKU_PARAM_IMPORT_BO:
 		case DRM_V3D_PARAM_SUPPORTS_PERFMON:
@@ -742,6 +743,54 @@ close_bo(v3d_file* file, void* buffer, size_t length)
 // #pragma mark - requests: jobs
 
 
+/*!	Copies the \a count buffer handles of a job from \a address. */
+static status_t
+copy_handles(uint64 address, uint32 count, uint32*& _handles)
+{
+	_handles = NULL;
+	if (count == 0)
+		return B_OK;
+	_handles = (uint32*)malloc(count * sizeof(uint32));
+	if (_handles == NULL)
+		return B_NO_MEMORY;
+	return v3d_copy_from_user(_handles, address, count * sizeof(uint32));
+}
+
+
+static status_t
+submit_cl(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_job* job = (v3d_job*)calloc(1, sizeof(v3d_job));
+	if (job == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter jobDeleter(job);
+	job->type = kJobControlList;
+
+	status_t status = copy_in(job->cl, buffer, length);
+	if (status == B_OK)
+		status = v3d_check_cl(job->cl);
+
+	uint32 outSyncs[MAX_OUT_SYNCS];
+	uint32 outSyncCount = 0;
+	if (status == B_OK) {
+		status = read_out_syncs(job->cl.flags, job->cl.extensions,
+			job->cl.out_sync, outSyncs, outSyncCount);
+	}
+
+	uint32* handles = NULL;
+	if (status == B_OK) {
+		status = copy_handles(job->cl.bo_handles, job->cl.bo_handle_count,
+			handles);
+	}
+	MemoryDeleter handlesDeleter(handles);
+	if (status != B_OK)
+		return status;
+
+	return v3d_submit_job(file, (v3d_job*)jobDeleter.Detach(), handles,
+		job->cl.bo_handle_count, outSyncs, outSyncCount);
+}
+
+
 static status_t
 submit_tfu(v3d_file* file, void* buffer, size_t length)
 {
@@ -752,10 +801,8 @@ submit_tfu(v3d_file* file, void* buffer, size_t length)
 	job->type = kJobTfu;
 
 	status_t status = copy_in(job->tfu, buffer, length);
-	if (status == B_OK
-		&& (job->tfu.flags & ~(uint32)DRM_V3D_SUBMIT_EXTENSION) != 0) {
-		status = B_BAD_VALUE;
-	}
+	if (status == B_OK)
+		status = v3d_check_tfu(job->tfu);
 
 	uint32 outSyncs[MAX_OUT_SYNCS];
 	uint32 outSyncCount = 0;
@@ -770,6 +817,40 @@ submit_tfu(v3d_file* file, void* buffer, size_t length)
 	memcpy(handles, job->tfu.bo_handles, sizeof(handles));
 	return v3d_submit_job(file, (v3d_job*)jobDeleter.Detach(), handles, 4,
 		outSyncs, outSyncCount);
+}
+
+
+static status_t
+submit_csd(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_job* job = (v3d_job*)calloc(1, sizeof(v3d_job));
+	if (job == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter jobDeleter(job);
+	job->type = kJobCompute;
+
+	status_t status = copy_in(job->csd, buffer, length);
+	if (status == B_OK)
+		status = v3d_check_csd(job->csd);
+
+	uint32 outSyncs[MAX_OUT_SYNCS];
+	uint32 outSyncCount = 0;
+	if (status == B_OK) {
+		status = read_out_syncs(job->csd.flags, job->csd.extensions,
+			job->csd.out_sync, outSyncs, outSyncCount);
+	}
+
+	uint32* handles = NULL;
+	if (status == B_OK) {
+		status = copy_handles(job->csd.bo_handles, job->csd.bo_handle_count,
+			handles);
+	}
+	MemoryDeleter handlesDeleter(handles);
+	if (status != B_OK)
+		return status;
+
+	return v3d_submit_job(file, (v3d_job*)jobDeleter.Detach(), handles,
+		job->csd.bo_handle_count, outSyncs, outSyncCount);
 }
 
 
@@ -990,8 +1071,12 @@ v3d_control(void* cookie, uint32 op, void* buffer, size_t length)
 		case V3D_HAIKU_CLOSE_BO:
 			return close_bo(file, buffer, length);
 
+		case V3D_HAIKU_SUBMIT_CL:
+			return submit_cl(file, buffer, length);
 		case V3D_HAIKU_SUBMIT_TFU:
 			return submit_tfu(file, buffer, length);
+		case V3D_HAIKU_SUBMIT_CSD:
+			return submit_csd(file, buffer, length);
 
 		case V3D_HAIKU_SYNC_CREATE:
 			return sync_create(file, buffer, length);

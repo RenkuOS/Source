@@ -7,8 +7,9 @@
 
 /*!	Tests the parts of the bcm2711_v3d driver that are plain computations:
 	page table entries, mapping and unmapping runs of pages, the first-fit
-	search for GPU address space, the decoding of MMU faults (v3d_mmu.h)
-	and of the board revision (v3d_board.h).
+	search for GPU address space, the decoding of MMU faults (v3d_mmu.h),
+	the board revision (v3d_board.h) and the checks of submit requests
+	(v3d_job_checks.h).
 
 	Builds for RenkuOS (jam bcm2711_v3d_test) and on any host:
 	  c++ -std=c++17 -g -fsanitize=address,undefined \
@@ -41,9 +42,12 @@ enum {
 #	include <SupportDefs.h>
 #endif
 
+#include <graphics/v3d/v3d_drm.h>
+
 #include "v3d_board.h"
 #include "v3d_registers.h"
 #include "v3d_mmu.h"
+#include "v3d_job_checks.h"
 
 
 static int sFailures = 0;
@@ -195,6 +199,107 @@ test_board()
 }
 
 
+static drm_v3d_submit_cl
+make_cl()
+{
+	drm_v3d_submit_cl request;
+	memset(&request, 0, sizeof(request));
+	request.bcl_start = 0x10000;
+	request.bcl_end = 0x10100;
+	request.rcl_start = 0x20000;
+	request.rcl_end = 0x20100;
+	request.qma = 0x30000;
+	request.qms = 0x1000;
+	request.bo_handle_count = 3;
+	return request;
+}
+
+
+static void
+test_cl_checks()
+{
+	drm_v3d_submit_cl request = make_cl();
+	CHECK(v3d_check_cl(request) == B_OK);
+
+	// no binner list
+	request.bcl_start = request.bcl_end = 0;
+	CHECK(v3d_check_cl(request) == B_OK);
+
+	request = make_cl();
+	request.flags = DRM_V3D_SUBMIT_CL_FLUSH_CACHE | DRM_V3D_SUBMIT_EXTENSION;
+	CHECK(v3d_check_cl(request) == B_OK);
+	request.flags = 0x4;
+	CHECK(v3d_check_cl(request) == B_BAD_VALUE);
+
+	request = make_cl();
+	request.bo_handle_count = kV3dMaxJobBuffers;
+	CHECK(v3d_check_cl(request) == B_OK);
+	request.bo_handle_count = kV3dMaxJobBuffers + 1;
+	CHECK(v3d_check_cl(request) == B_BAD_VALUE);
+
+	// lists that run backwards, an empty render list
+	request = make_cl();
+	request.bcl_end = request.bcl_start - 4;
+	CHECK(v3d_check_cl(request) == B_BAD_VALUE);
+	request = make_cl();
+	request.rcl_end = request.rcl_start;
+	CHECK(v3d_check_cl(request) == B_BAD_VALUE);
+	request.rcl_end = request.rcl_start - 4;
+	CHECK(v3d_check_cl(request) == B_BAD_VALUE);
+
+	request = make_cl();
+	request.pad = 1;
+	CHECK(v3d_check_cl(request) == B_BAD_VALUE);
+}
+
+
+static void
+test_tfu_and_csd_checks()
+{
+	drm_v3d_submit_tfu tfu;
+	memset(&tfu, 0, sizeof(tfu));
+	CHECK(v3d_check_tfu(tfu) == B_OK);
+	tfu.flags = DRM_V3D_SUBMIT_EXTENSION;
+	CHECK(v3d_check_tfu(tfu) == B_OK);
+	tfu.flags = DRM_V3D_SUBMIT_CL_FLUSH_CACHE;
+	CHECK(v3d_check_tfu(tfu) == B_BAD_VALUE);
+
+	drm_v3d_submit_csd csd;
+	memset(&csd, 0, sizeof(csd));
+	CHECK(v3d_check_csd(csd) == B_OK);
+	csd.bo_handle_count = kV3dMaxJobBuffers + 1;
+	CHECK(v3d_check_csd(csd) == B_BAD_VALUE);
+	csd.bo_handle_count = 1;
+	csd.flags = 0x80;
+	CHECK(v3d_check_csd(csd) == B_BAD_VALUE);
+	csd.flags = 0;
+	csd.pad = 2;
+	CHECK(v3d_check_csd(csd) == B_BAD_VALUE);
+
+	// workgroup counts in the upper 16 bits of the first three words
+	csd.pad = 0;
+	CHECK(!v3d_csd_has_work(csd));
+	csd.cfg[0] = 1 << 16;
+	csd.cfg[1] = 2 << 16;
+	csd.cfg[2] = 1 << 16;
+	CHECK(v3d_csd_has_work(csd));
+	csd.cfg[1] = 0xffff;
+	CHECK(!v3d_csd_has_work(csd));
+
+	// the binner's overflow memory, 256 KiB at a time, up to 64 MiB
+	const size_t chunk = 256 * 1024;
+	size_t allocated = 0;
+	uint32 chunks = 0;
+	while (v3d_overflow_fits(allocated, chunk)) {
+		allocated += chunk;
+		chunks++;
+	}
+	CHECK(chunks == 256 && allocated == kV3dMaxOverflowBytes);
+	CHECK(!v3d_overflow_fits(0, (size_t)kV3dMaxOverflowBytes + 1));
+	CHECK(!v3d_overflow_fits(~(size_t)0, chunk));
+}
+
+
 int
 main()
 {
@@ -203,6 +308,8 @@ main()
 	test_find_free_pages();
 	test_faults();
 	test_board();
+	test_cl_checks();
+	test_tfu_and_csd_checks();
 
 	printf("%d checks, %d failed\n", sChecks, sFailures);
 	return sFailures == 0 ? 0 : 1;
