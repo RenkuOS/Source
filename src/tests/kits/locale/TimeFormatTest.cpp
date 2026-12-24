@@ -4,6 +4,8 @@
  */
 
 
+#include <stdlib.h>
+
 #include <DateTime.h>
 #include <FormattingConventions.h>
 #include <Language.h>
@@ -42,6 +44,8 @@ class TimeFormatTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(EnUSLocale0325_ParseWithShortTimeFormat_ReturnsCorrectTime);
 	CPPUNIT_TEST(EnUSLocale1618_ParseWithShortTimeFormat_ReturnsCorrectTime);
 	CPPUNIT_TEST(EnUSLocale2359_ParseWithShortTimeFormat_ReturnsCorrectTime);
+	CPPUNIT_TEST(FrFRLocale_FormatWithFieldPositions_ReturnsPositions);
+	CPPUNIT_TEST(EnUSLocale_GetTimeFields_ReturnsFields);
 	CPPUNIT_TEST_SUITE_END();
 
 	void _TestFormat(const char* lang, const char* conv, const char* tz, time_t time,
@@ -104,6 +108,44 @@ public:
 	void EnUSLocale2359_ParseWithShortTimeFormat_ReturnsCorrectTime()
 	{
 		_TestParseTime("23:59", BTime(23, 59, 0));
+	}
+
+	void FrFRLocale_FormatWithFieldPositions_ReturnsPositions()
+	{
+		BLanguage language("fr");
+		BFormattingConventions formatting("fr_FR");
+		BTimeFormat format(language, formatting);
+
+		// "HH:mm", the same positions whatever the local time zone
+		BString output;
+		int* positions = NULL;
+		int count = 0;
+		CPPUNIT_ASSERT_EQUAL(B_OK, format.Format(output, positions, count,
+			12345, B_SHORT_TIME_FORMAT));
+		CPPUNIT_ASSERT_EQUAL(5, (int)output.Length());
+		CPPUNIT_ASSERT_EQUAL(4, count);
+		const int expected[] = { 0, 2, 3, 5 };
+		for (int i = 0; i < count; i++)
+			CPPUNIT_ASSERT_EQUAL(expected[i], positions[i]);
+		free(positions);
+	}
+
+	void EnUSLocale_GetTimeFields_ReturnsFields()
+	{
+		BLanguage language("en");
+		BFormattingConventions formatting("en_US");
+		BTimeFormat format(language, formatting);
+
+		BDateElement* fields = NULL;
+		int count = 0;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			format.GetTimeFields(fields, count, B_MEDIUM_TIME_FORMAT));
+		CPPUNIT_ASSERT_EQUAL(4, count);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_HOUR, (int)fields[0]);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_MINUTE, (int)fields[1]);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_SECOND, (int)fields[2]);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_AM_PM, (int)fields[3]);
+		free(fields);
 	}
 };
 
