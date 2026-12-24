@@ -199,6 +199,7 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	AVIFTranslator@libavif
 	BMPTranslator
 	GIFTranslator
+	HEICTranslator@!gcc2
 	HVIFTranslator
 	ICOTranslator
 	ICNSTranslator@libicns
