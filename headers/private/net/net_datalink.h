@@ -115,6 +115,9 @@ struct net_datalink_module_info {
 						net_route_info* info);
 	status_t		(*update_route_info)(net_domain* domain,
 						net_route_info* info);
+
+	net_interface_address* (*select_source_address)(net_route* route,
+						const sockaddr* destination);
 };
 
 #define NET_ADDRESS_MODULE_FLAG_BROADCAST_ADDRESS		0x01

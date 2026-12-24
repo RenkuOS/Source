@@ -34,7 +34,10 @@ unmap_and_free_physical_pages(VMTranslationMap* map, addr_t start, addr_t end)
 	// free all physical pages in the specified range
 
 	vm_page_reservation reservation = {};
-	for (addr_t current = start; current < end; current += B_PAGE_SIZE) {
+	// current may wrap around to 0 when the range ends at the top of the
+	// address space, as the kernel address space does on 32 bit ARM
+	for (addr_t current = start; current >= start && current < end;
+			current += B_PAGE_SIZE) {
 		phys_addr_t physicalAddress;
 		uint32 flags;
 

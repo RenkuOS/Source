@@ -854,6 +854,7 @@
 /* block cache */
 #define block_cache_delete				fssh_block_cache_delete
 #define block_cache_create				fssh_block_cache_create
+#define block_cache_set_num_blocks		fssh_block_cache_set_num_blocks
 #define block_cache_sync				fssh_block_cache_sync
 #define block_cache_sync_etc			fssh_block_cache_sync_etc
 #define block_cache_discard				fssh_block_cache_discard
@@ -873,6 +874,7 @@
 #define file_cache_enable				fssh_file_cache_enable
 #define file_cache_disable				fssh_file_cache_disable
 #define file_cache_set_size				fssh_file_cache_set_size
+#define file_cache_set_write_throttled	fssh_file_cache_set_write_throttled
 #define file_cache_sync					fssh_file_cache_sync
 
 #define file_cache_read					fssh_file_cache_read
@@ -955,6 +957,7 @@
 #define publish_vnode				fssh_publish_vnode
 #define get_vnode					fssh_get_vnode
 #define put_vnode					fssh_put_vnode
+#define put_vnode_async				fssh_put_vnode
 #define acquire_vnode				fssh_acquire_vnode
 #define remove_vnode				fssh_remove_vnode
 #define unremove_vnode				fssh_unremove_vnode
@@ -1007,6 +1010,7 @@
 
 /* misc */
 #define user_memcpy			fssh_user_memcpy
+#define user_memset			fssh_user_memset
 
 /* primitive kernel debugging facilities */
 #define dprintf				fssh_dprintf

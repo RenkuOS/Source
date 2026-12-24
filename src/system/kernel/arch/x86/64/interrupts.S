@@ -205,16 +205,21 @@ SYMBOL(isr_array):
 // The debug exception (1) starts on a stack of its own (IST 2), because it can
 // arrive before the stack pointer is a kernel stack. Loading SS (mov or pop)
 // holds a debug exception, such as a data watchpoint hit, until after the next
-// instruction, so "mov (watched), %ss; syscall" delivers it at the first
-// instruction of the syscall entry, with the user's RSP and GS. Without a
-// stack of its own, the CPU would push the frame on the user's stack and the
-// handler would run with the user's GS: a double fault, from any program.
+// instruction. When that instruction enters the kernel (syscall, sysenter, an
+// "int n", or one that faults), the exception is delivered at the first
+// instruction of that entry: in kernel mode, but before the entry could
+// swapgs, and for syscall still on the user's stack. Without a stack of its
+// own the CPU would push the frame on the user's stack, and in any case the
+// handler would run with the user's GS.
 //
 // That stack is per CPU, and the handler can block, so leave it at once:
 //  - From userland, continue on the thread's kernel stack, where the frame
 //    would have gone without an IST stack.
-//  - At the first instruction of a syscall entry, nothing can be handled yet:
-//    drop the exception and return there.
+//  - In kernel mode with the user's GS base, nothing can be handled yet: the
+//    exception belongs to the instruction before the entry. Drop it and
+//    return there. The GS base tells this apart from any kernel code: the
+//    kernel's is a kernel address (bit 63 set), and userland cannot set one
+//    (THREAD_SET_GS_BASE refuses it, and FSGSBASE is not enabled).
 //  - In any other kernel code, continue on the interrupted stack.
 STATIC_FUNCTION(debug_exception_entry):
 	ASM_CLAC
@@ -225,18 +230,14 @@ STATIC_FUNCTION(debug_exception_entry):
 	testl	$3, 24(%rsp)
 	jnz		.Ldebug_from_user
 
-	movq	16(%rsp), %rax
-	leaq	x86_64_syscall_entry(%rip), %rcx
-	cmpq	%rcx, %rax
-	je		.Ldebug_at_syscall_entry
-#ifdef _COMPAT_MODE
-	leaq	x86_64_syscall32_entry(%rip), %rcx
-	cmpq	%rcx, %rax
-	je		.Ldebug_at_syscall_entry
-	leaq	x86_64_sysenter32_entry(%rip), %rcx
-	cmpq	%rcx, %rax
-	je		.Ldebug_at_syscall_entry
-#endif
+	// rdmsr returns the high half in %edx: bit 63 is its sign bit. pop
+	// leaves the flags alone.
+	push	%rdx
+	movl	$IA32_MSR_GS_BASE, %ecx
+	rdmsr
+	testl	%edx, %edx
+	pop		%rdx
+	jns		.Ldebug_with_user_gs
 
 	// Kernel code: continue on the interrupted stack.
 	movq	40(%rsp), %rax
@@ -272,10 +273,12 @@ STATIC_FUNCTION(debug_exception_entry):
 	push	$1
 	jmp		intr_bottom
 
-.Ldebug_at_syscall_entry:
+.Ldebug_with_user_gs:
 	// SYSENTER keeps TF, so a single step would trap again at the next
-	// instruction (SYSCALL clears it through IA32_MSR_FMASK).
+	// instruction (SYSCALL clears it through IA32_MSR_FMASK). RF keeps an
+	// instruction breakpoint on the entry from raising the exception again.
 	andq	$~X86_EFLAGS_TRAP, 32(%rsp)
+	orq		$X86_EFLAGS_RESUME, 32(%rsp)
 	// Clear the status of the exception we drop.
 	movq	$0xffff0ff0, %rax
 	movq	%rax, %dr6

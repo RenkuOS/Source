@@ -18,6 +18,7 @@
 #include "ScreenMode.h"
 
 
+class BMessageRunner;
 class BBox;
 class BPopUpMenu;
 class BMenuField;
@@ -102,6 +103,8 @@ private:
 			BMenuField*		fTVStandardField;
 
 			BSlider*		fBrightnessSlider;
+			BMessageRunner*	fBrightnessRunner;
+				// follows brightness changes made elsewhere
 
 			BButton*		fDefaultsButton;
 			BButton*		fApplyButton;

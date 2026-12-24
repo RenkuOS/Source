@@ -15,6 +15,7 @@
 #include <vm/VMAddressSpace.h>
 #include <arch/vm.h>
 #include <arch_mmu.h>
+#include <arch_platform.h>
 
 
 //#define TRACE_ARCH_VM
@@ -107,6 +108,8 @@ arch_vm_init_end(kernel_args *args)
 	TRACE(("arch_vm_init_end(): %lu virtual ranges to keep:\n",
 		args->arch_args.num_virtual_ranges_to_keep));
 
+	// The VM reserves the last page for overflow protection.
+	const addr_t guardPage = KERNEL_TOP - B_PAGE_SIZE + 1;
 	for (int i = 0; i < (int)args->arch_args.num_virtual_ranges_to_keep; i++) {
 		addr_range &range = args->arch_args.virtual_ranges_to_keep[i];
 
@@ -118,6 +121,11 @@ arch_vm_init_end(kernel_args *args)
 			continue;
 		}
 
+		// OpenBIOS uses the very top of the address space for its stack.
+		if (range.start >= guardPage)
+			continue;
+		size_t size = min_c(range.size, guardPage - range.start);
+
 		phys_addr_t physicalAddress;
 		void *address = (void*)range.start;
 		if (vm_get_page_mapping(VMAddressSpace::KernelID(), range.start,
@@ -125,7 +133,7 @@ arch_vm_init_end(kernel_args *args)
 			panic("arch_vm_init_end(): No page mapping for %p\n", address);
 		area_id area = vm_map_physical_memory(VMAddressSpace::KernelID(),
 			"boot loader reserved area", &address,
-			B_EXACT_ADDRESS, range.size,
+			B_EXACT_ADDRESS, size,
 			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
 			physicalAddress, true);
 		if (area < 0) {
@@ -135,9 +143,11 @@ arch_vm_init_end(kernel_args *args)
 		}
 	}
 
-	// Throw away any address space mappings we've inherited from the boot
-	// loader and have not yet turned into an area.
-	vm_free_unused_boot_loader_range(0, 0xffffffff - B_PAGE_SIZE + 1);
+	// vm_page_init() wired the RAM reserved by the Open Firmware loader.
+	// Keep its low mappings for client calls even though they have no areas.
+	addr_t start = args->arch_args.platform == PPC_PLATFORM_OPEN_FIRMWARE
+		? KERNEL_BASE : 0;
+	vm_free_unused_boot_loader_range(start, guardPage - start);
 
 	return B_OK;
 }

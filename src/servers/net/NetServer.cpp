@@ -141,7 +141,8 @@ private:
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
 			void				_RememberNetwork(const BMessage& message);
-			void				_InterfaceConfigured(const char* device);
+			void				_InterfaceConfigured(
+									const BMessage& configuration);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -247,11 +248,26 @@ NetServer::MessageReceived(BMessage* message)
 		{
 			status_t status = _ConfigureInterface(*message);
 			if (status == B_OK && message->GetBool("auto_configured", false))
-				_InterfaceConfigured(message->GetString("device", ""));
+				_InterfaceConfigured(*message);
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
 			message->SendReply(&reply);
+			break;
+		}
+
+		case kMsgDisableInterface:
+		{
+			const char* device = NULL;
+			status_t status = message->FindString("device", &device);
+			if (status == B_OK)
+				status = _DisableInterface(device);
+
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddInt32("status", status);
+				message->SendReply(&reply);
+			}
 			break;
 		}
 
@@ -302,7 +318,12 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgAutoJoinNetwork:
 		{
-			_AutoJoinNetwork(*message);
+			if (_AutoJoinNetwork(*message) != B_OK) {
+				AutoconfigLooper* looper
+					= _LooperForDevice(message->GetString("device", ""));
+				if (looper != NULL)
+					looper->PostMessage(kMsgAutoJoinNotStarted);
+			}
 			break;
 		}
 
@@ -515,6 +536,22 @@ NetServer::_RemoveInterface(const char* name)
 status_t
 NetServer::_DisableInterface(const char* name)
 {
+	if (name == NULL || name[0] == '\0')
+		return B_BAD_VALUE;
+
+	// Quit the autoconfig looper first so no scan notification starts an
+	// auto-join while leaving or bringing the interface down.
+	_QuitLooperForDevice(name);
+	fPendingJoins.erase(name);
+
+	BNetworkDevice device(name);
+	if (device.IsWireless()) {
+		BMessage leave(kMsgLeaveNetwork);
+		if (leave.AddString("device", name) == B_OK
+			&& leave.AddInt32("reason", IEEE80211_REASON_UNSPECIFIED) == B_OK)
+			_LeaveNetwork(leave);
+	}
+
 	BNetworkInterface interface(name);
 	int32 flags = interface.Flags();
 
@@ -529,7 +566,6 @@ NetServer::_DisableInterface(const char* name)
 	}
 
 	fprintf(stderr, "%s: set %s interface down...\n", Name(), name);
-	_QuitLooperForDevice(name);
 	_ClearResolverInterface(name);
 	return B_OK;
 }
@@ -553,6 +589,9 @@ NetServer::_ConfigureInterface(BMessage& message)
 	if (message.FindInt32("flags", &flags) != B_OK)
 		flags = IFF_UP;
 
+	// The flags of the addresses set from this message
+	uint32 addressFlags = 0;
+
 	bool autoConfigured = false;
 	if (message.FindBool("auto_configured", &autoConfigured) == B_OK
 			&& autoConfigured) {
@@ -562,6 +601,7 @@ NetServer::_ConfigureInterface(BMessage& message)
 			return B_INTERRUPTED;
 
 		flags |= IFF_AUTO_CONFIGURED;
+		addressFlags |= IFAF_AUTO_CONFIGURED;
 	} else {
 		_QuitLooperForDevice(name);
 	}
@@ -623,6 +663,7 @@ NetServer::_ConfigureInterface(BMessage& message)
 				interfaceAddress.SetBroadcast(addressSettings.Broadcast());
 			else if (!addressSettings.Peer().IsEmpty())
 				interfaceAddress.SetDestination(addressSettings.Peer());
+			interfaceAddress.SetFlags(addressFlags);
 
 			status_t status = interface.SetAddress(interfaceAddress);
 			if (status != B_OK) {
@@ -651,10 +692,13 @@ NetServer::_ConfigureInterface(BMessage& message)
 		// set flags
 
 		if (flags != 0) {
-			int32 newFlags = interface.Flags();
-			newFlags = (newFlags & ~IFF_CONFIGURING) | flags;
-			if (!autoConfigured)
-				newFlags &= ~IFF_AUTO_CONFIGURED;
+			int32 newFlags = interface.Flags() | flags;
+			if (!autoConfigured) {
+				// The auto-configuration looper has been stopped. When it runs,
+				// it clears IFF_CONFIGURING itself once it no longer configures
+				// any address family.
+				newFlags &= ~(IFF_AUTO_CONFIGURED | IFF_CONFIGURING);
+			}
 
 			status_t status = interface.SetFlags(newFlags);
 			if (status != B_OK) {
@@ -1475,6 +1519,66 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 }
 
 
+static bool
+parse_authentication_mode(const char* string, uint32& authenticationMode)
+{
+	if (string == NULL || string[0] == '\0')
+		return false;
+	if (strcasecmp(string, "wpa2") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_WPA2;
+		return true;
+	}
+	if (strcasecmp(string, "wpa") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_WPA;
+		return true;
+	}
+	if (strcasecmp(string, "wep") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_WEP;
+		return true;
+	}
+	if (strcasecmp(string, "eap") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_EAP;
+		return true;
+	}
+	if (strcasecmp(string, "none") == 0 || strcasecmp(string, "open") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_NONE;
+		return true;
+	}
+	return false;
+}
+
+
+static bool
+apply_authentication_mode(uint32 authenticationMode, wireless_network& network)
+{
+	switch (authenticationMode) {
+		case B_NETWORK_AUTHENTICATION_WPA2:
+		case B_NETWORK_AUTHENTICATION_EAP:
+			network.authentication_mode = authenticationMode;
+			network.key_mode = B_KEY_MODE_IEEE802_1X;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_CCMP;
+			return true;
+		case B_NETWORK_AUTHENTICATION_WPA:
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA;
+			network.key_mode = B_KEY_MODE_IEEE802_1X;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_TKIP;
+			return true;
+		case B_NETWORK_AUTHENTICATION_WEP:
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WEP;
+			network.key_mode = B_KEY_MODE_NONE;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_WEP_40;
+			return true;
+		case B_NETWORK_AUTHENTICATION_NONE:
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_NONE;
+			network.key_mode = B_KEY_MODE_NONE;
+			network.cipher = network.group_cipher = 0;
+			return true;
+		default:
+			return false;
+	}
+}
+
+
 status_t
 NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 	const char* name)
@@ -1545,26 +1649,42 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 	}
 
 	BString string;
-	if ((message.FindString("authentication", &string) == B_OK
-			&& !string.IsEmpty())
-		|| (found && networkMessage.FindString("authentication", &string)
-				== B_OK && !string.IsEmpty())) {
-		askForConfig = false;
-		if (string.ICompare("wpa2") == 0) {
-			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA2;
-			network.key_mode = B_KEY_MODE_IEEE802_1X;
-			network.cipher = network.group_cipher = B_NETWORK_CIPHER_CCMP;
-		} else if (string.ICompare("wpa") == 0) {
-			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA;
-			network.key_mode = B_KEY_MODE_IEEE802_1X;
-			network.cipher = network.group_cipher = B_NETWORK_CIPHER_TKIP;
-		} else if (string.ICompare("wep") == 0) {
-			network.authentication_mode = B_NETWORK_AUTHENTICATION_WEP;
-			network.key_mode = B_KEY_MODE_NONE;
-			network.cipher = network.group_cipher = B_NETWORK_CIPHER_WEP_40;
-		} else if (string.ICompare("none") != 0 && string.ICompare("open") != 0) {
-			fprintf(stderr, "%s: invalid authentication mode.\n", name);
+	uint32 authenticationMode = 0;
+	if (message.FindString("authentication", &string) == B_OK
+		&& !string.IsEmpty()) {
+		if (parse_authentication_mode(string.String(), authenticationMode)
+			&& apply_authentication_mode(authenticationMode, network)) {
+			askForConfig = false;
+		} else {
+			fprintf(stderr, "%s: invalid authentication mode.\n",
+				name != NULL ? name : "");
 			askForConfig = true;
+		}
+	} else if (askForConfig && found) {
+		// Only fall back to saved security settings when the live scan lookup
+		// missed the AP, so stale settings never override live scan IEs.
+		bool hasSavedMode = false;
+		bool validSavedMode = false;
+		if (networkMessage.FindUInt32("authentication_mode",
+				&authenticationMode) == B_OK) {
+			hasSavedMode = true;
+			validSavedMode = apply_authentication_mode(authenticationMode,
+				network);
+		} else if (networkMessage.FindString("authentication", &string) == B_OK
+			&& !string.IsEmpty()) {
+			hasSavedMode = true;
+			validSavedMode = parse_authentication_mode(string.String(),
+					authenticationMode)
+				&& apply_authentication_mode(authenticationMode, network);
+		}
+
+		if (hasSavedMode) {
+			if (validSavedMode) {
+				askForConfig = false;
+			} else {
+				fprintf(stderr, "%s: invalid authentication mode.\n",
+					name != NULL ? name : "");
+			}
 		}
 	}
 
@@ -1670,10 +1790,14 @@ NetServer::_RememberNetwork(const BMessage& message)
 }
 
 
-/*!	The DHCP client configured \a device: whatever network it is on works. */
+/*!	The device of \a configuration was configured automatically:
+	whatever network it is on works.
+*/
 void
-NetServer::_InterfaceConfigured(const char* device)
+NetServer::_InterfaceConfigured(const BMessage& configuration)
 {
+	const char* device = configuration.GetString("device", "");
+
 	std::map<std::string, BMessage>::iterator pending
 		= fPendingJoins.find(device);
 	if (pending != fPendingJoins.end()) {
@@ -1682,8 +1806,18 @@ NetServer::_InterfaceConfigured(const char* device)
 	}
 
 	AutoconfigLooper* looper = _LooperForDevice(device);
-	if (looper != NULL)
-		looper->PostMessage(kMsgInterfaceConfigured);
+	if (looper == NULL)
+		return;
+
+	// Tell the looper which address families are configured now
+	BMessage configured(kMsgInterfaceConfigured);
+	BMessage addressMessage;
+	for (int32 index = 0; configuration.FindMessage("address", index,
+			&addressMessage) == B_OK; index++) {
+		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
+		configured.AddInt32("family", addressSettings.Family());
+	}
+	looper->PostMessage(&configured);
 }
 
 

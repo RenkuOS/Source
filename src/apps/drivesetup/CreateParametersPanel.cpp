@@ -148,7 +148,8 @@ CreateParametersPanel::_CreateCreateControls(BPartition* parent, off_t offset,
 	fSizeSlider->SetPosition(1.0);
 	fSizeSlider->SetModificationMessage(new BMessage(MSG_SIZE_SLIDER));
 
-	fSizeTextControl = new BTextControl("Size Control", "", "", NULL);
+	fSizeTextControl = new BTextControl("Size Control",
+		B_TRANSLATE("Size in MiB:"), "", NULL);
 	for(int32 i = 0; i < 256; i++)
 		fSizeTextControl->TextView()->DisallowChar(i);
 	for(int32 i = '0'; i <= '9'; i++)
@@ -156,6 +157,7 @@ CreateParametersPanel::_CreateCreateControls(BPartition* parent, off_t offset,
 	_UpdateSizeTextControl();
 	fSizeTextControl->SetModificationMessage(
 		new BMessage(MSG_SIZE_TEXTCONTROL));
+	fInitialFocus = fSizeTextControl;
 
 	CreateChangeControls(NULL, parent);
 

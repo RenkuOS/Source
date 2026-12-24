@@ -117,7 +117,7 @@ private:
 	uint16					memory_type;	// >> shifted by MEMORY_TYPE_SHIFT
 
 public:
-	VMCache*				cache;			// protected by sAreaCacheLock
+	VMCache*				cache;			// protected by gAreaCacheLock
 	off_t					cache_offset;
 	uint32					cache_type;
 	VMAreaMappings			mappings;		// protected by the TranslationMap lock

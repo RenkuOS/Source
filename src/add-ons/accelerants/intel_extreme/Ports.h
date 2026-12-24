@@ -49,6 +49,8 @@ virtual	uint32						Type() const = 0;
 										{ return fPortIndex; }
 
 virtual	bool						IsConnected() = 0;
+								// a panel built into the machine
+virtual	bool						IsInternalPanel() { return false; }
 
 virtual	status_t					SetPipe(Pipe* pipe);
 		::Pipe*						GetPipe()
@@ -141,6 +143,7 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_LVDS; }
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return true; }
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -181,6 +184,8 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_HDMI; }
 
 virtual	bool						IsConnected();
+virtual	status_t					Power(bool enabled);
+virtual	pipe_index					PipePreference();
 
 virtual	uint32						MaxPixelClock();
 
@@ -201,6 +206,7 @@ virtual	status_t					SetPipe(Pipe* pipe);
 virtual	status_t					SetupI2c(i2c_bus *bus);
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel();
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -225,6 +231,7 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_eDP; }
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return true; }
 };
 
 
@@ -244,6 +251,7 @@ virtual	status_t					SetupI2c(i2c_bus *bus);
 virtual status_t					SetupI2cFallback(struct i2c_bus *bus);
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return _IsInternalPanel(); }
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -266,12 +274,14 @@ private:
 		uint32						fLinkRate;
 		uint32						fLaneCount;
 		uint8						fTrainSet[4];
+		bool						fUsedDdcI2c;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
 		bool						_IsInternalPanel();
 
 		bool						_IsComboPhyPort();
+		bool						_IsHaswellHdmiPort();
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();

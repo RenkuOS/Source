@@ -10,6 +10,8 @@
 #include <Message.h>
 #include <Messenger.h>
 
+#include <MessagePrivate.h>
+
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
@@ -81,6 +83,9 @@ public:
 	{
 		BMessage msg(1234);
 		CPPUNIT_ASSERT(msg.what == 1234);
+		BMessage::Private access(msg);
+		CPPUNIT_ASSERT(access.GetMessageHeader() != NULL);
+		CPPUNIT_ASSERT(access.GetMessageHeader()->what == msg.what);
 		_CheckNullConstruction(msg);
 	}
 

@@ -503,7 +503,7 @@ BSoundPlayer::IsPlaying(play_id id)
 {
 	CALLED();
 	if (!fLocker.Lock())
-		return B_ERROR;
+		return false;
 
 	playing_sound *item = fPlayingSounds;
 	while (item) {

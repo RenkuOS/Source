@@ -17,8 +17,10 @@
 #include <string.h>
 
 
-// The pads report no pressure. movement_maker wants one to detect a touch and
-// a tap; this one works with all tap sensitivity settings but the lowest.
+// The pressure of a contact when the handler does not set one with
+// SetContactPressure(): most pads report none. movement_maker wants one to
+// detect a touch and a tap; this one works with all tap sensitivity settings
+// but the lowest.
 static const uint8 kContactPressure = 40;
 
 // A touch of two or more fingers that ends within this time, without moving
@@ -44,6 +46,7 @@ TouchpadContactTracker::TouchpadContactTracker()
 	fMaxX(0),
 	fMaxY(0),
 	fButtonCount(1),
+	fContactPressure(kContactPressure),
 	fFingerMask(0),
 	fLastFingerMask(0),
 	fPositionX(0),
@@ -412,7 +415,7 @@ TouchpadContactTracker::_TrackPosition(touchpad_movement* movement, int count)
 	// movement_maker reads 0, 0 as no touch.
 	movement->xPosition = (uint32)max_c(fPositionX, (int32)1);
 	movement->yPosition = (uint32)fPositionY;
-	movement->zPressure = kContactPressure;
+	movement->zPressure = fContactPressure;
 	// movement_maker follows the Synaptics width scale: 4 to 7 is a finger,
 	// 8 and up a palm, 0 and 1 mean two and three fingers. Palms are already
 	// left out by the caller.

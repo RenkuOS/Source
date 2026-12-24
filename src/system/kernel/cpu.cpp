@@ -23,6 +23,7 @@
 
 #include <boot/kernel_args.h>
 #include <kscheduler.h>
+#include <team.h>
 #include <thread_types.h>
 #include <util/AutoLock.h>
 #include <util/ThreadAutoLock.h>
@@ -439,10 +440,18 @@ _user_cpu_enabled(int32 cpu)
 status_t
 _user_set_cpu_enabled(int32 cpu, bool enabled)
 {
+	if (geteuid() != 0 || team_current_is_jailed())
+		return B_PERMISSION_DENIED;
+
+	return cpu_set_enabled(cpu, enabled);
+}
+
+
+status_t
+cpu_set_enabled(int32 cpu, bool enabled)
+{
 	int32 i, count;
 
-	if (geteuid() != 0)
-		return B_PERMISSION_DENIED;
 	if (cpu < 0 || cpu >= smp_get_num_cpus())
 		return B_BAD_VALUE;
 

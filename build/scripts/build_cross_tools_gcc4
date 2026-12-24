@@ -52,9 +52,9 @@ arm-*)
 	# Multilib creates a lot of confusion as the wrong libs end up being linked.
 	# For now, target Cortex-A8 devices.
 	binutilsConfigureArgs="--disable-multilib --with-float=hard
-		--with-cpu=cortex-a8 --with-fpu=vfpv3"
+		--with-cpu=cortex-a8 --with-fpu=vfpv3-d16"
 	gccConfigureArgs="--disable-multilib --with-float=hard
-		--with-cpu=cortex-a8 --with-fpu=vfpv3"
+		--with-cpu=cortex-a8 --with-fpu=vfpv3-d16"
 
 	# TODO: Disable building with TLS support for ARM until implemented.
 	binutilsConfigureArgs="$binutilsConfigureArgs --disable-tls"

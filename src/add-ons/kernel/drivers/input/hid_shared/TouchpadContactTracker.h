@@ -42,6 +42,8 @@ public:
 
 			void				SetGeometry(uint32 maxX, uint32 maxY,
 									uint32 buttonCount);
+			void				SetContactPressure(uint8 pressure)
+									{ fContactPressure = pressure; }
 
 			bool				HasActiveContacts() const
 									{ return fLastFingerMask != 0; }
@@ -75,6 +77,7 @@ private:
 			uint32				fMaxX;
 			uint32				fMaxY;
 			uint32				fButtonCount;
+			uint8				fContactPressure;
 
 			// The contacts of the last complete frame, by slot. A contact
 			// keeps its slot while it is on the pad.

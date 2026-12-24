@@ -36,6 +36,8 @@ RequestInterpreter::GetAttr(FileHandle* handle, int* _mask)
 
 	uint32 size;
 	const void* ptr = fRequest->Stream().GetOpaque(&size);
+	if (ptr == NULL || size > NFS4_FHSIZE)
+		return B_BAD_DATA;
 	handle->fSize = size;
 	memcpy(handle->fData, ptr, size);
 
@@ -55,7 +57,7 @@ RequestInterpreter::GetAttr(FileHandle* handle, int* _mask)
 
 	*_mask = mask;
 
-	for (uint32 i = 1; i < count; i++)
+	for (uint32 i = 1; i < count && !fRequest->Stream().IsEOF(); i++)
 		fRequest->Stream().GetUInt();
 
 	return fRequest->Stream().IsEOF() ? B_BAD_VALUE : B_OK;
@@ -78,6 +80,8 @@ RequestInterpreter::Recall(FileHandle* handle, bool& truncate, uint32* stateSeq,
 
 	uint32 size;
 	const void* ptr = fRequest->Stream().GetOpaque(&size);
+	if (ptr == NULL || size > NFS4_FHSIZE)
+		return B_BAD_DATA;
 	handle->fSize = size;
 	memcpy(handle->fData, ptr, size);
 

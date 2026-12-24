@@ -7,3 +7,7 @@ SimpleTest compare_test
 SimpleTest memcpy_test
 	: memcpy_test.c
 ;
+
+SimpleTest string_test
+	: string_test.c
+;

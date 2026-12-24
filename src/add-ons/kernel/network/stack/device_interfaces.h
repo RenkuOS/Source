@@ -12,6 +12,7 @@
 #include <net_datalink.h>
 #include <net_stack.h>
 
+#include <condition_variable.h>
 #include <util/DoublyLinkedList.h>
 
 
@@ -19,6 +20,8 @@ struct net_device_handler : DoublyLinkedListLinkImpl<net_device_handler> {
 	net_receive_func	func;
 	int32				type;
 	void*				cookie;
+	bool				removed;
+		// unregistered while it was running, the consumer thread deletes it
 };
 
 typedef DoublyLinkedList<net_device_handler> DeviceHandlerList;
@@ -43,6 +46,9 @@ struct net_device_interface : DoublyLinkedListLinkImpl<net_device_interface> {
 
 	DeviceHandlerList	receive_funcs;
 	recursive_lock		receive_lock;
+		// not held while a handler is running
+	net_device_handler*	running_handler;
+	ConditionVariable	handler_done;
 
 	thread_id			consumer_thread;
 	net_fifo			receive_queue;

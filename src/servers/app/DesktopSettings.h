@@ -134,6 +134,7 @@ public:
 
 private:
 			Desktop*			fDesktop;
+			bool				fFontsChanged;
 };
 
 

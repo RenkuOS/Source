@@ -1,0 +1,12 @@
+# Copyright 2026, RenkuOS contributors.
+# Distributed under the terms of the MIT License.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests apps charactermap ;
+
+UsePrivateHeaders app ;
+
+SimpleTest CharacterMapCopyTest :
+	CharacterMapCopyTest.cpp
+	: be game [ TargetLibsupc++ ]
+	;

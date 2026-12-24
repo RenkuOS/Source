@@ -31,6 +31,7 @@ class ScreenOwner {
 		virtual void	ScreenRemoved(Screen* screen) = 0;
 		virtual void	ScreenAdded(Screen* screen) = 0;
 		virtual void	ScreenChanged(Screen* screen) = 0;
+		virtual void	DisplaysChanged(Screen* screen) = 0;
 
 		virtual bool	ReleaseScreen(Screen* screen) = 0;
 };
@@ -50,6 +51,7 @@ class ScreenManager : public BLooper {
 		void			ReleaseScreens(ScreenList& list);
 
 		void			ScreenChanged(Screen* screen);
+		void			DisplaysChanged(Screen* screen);
 
 		virtual void	MessageReceived(BMessage* message);
 

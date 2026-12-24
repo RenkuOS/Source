@@ -11,6 +11,7 @@
 
 #include "driver.h"
 #include "hda_codec_defs.h"
+#include "hda_cs8409.h"
 
 
 #undef TRACE
@@ -40,6 +41,7 @@
 #define HDA_QUIRK_OVREF80	(1 << 12)
 #define HDA_QUIRK_OVREF100	(1 << 13)
 #define HDA_QUIRK_RECORD_GAIN	(1 << 14)
+#define HDA_QUIRK_STRICT_PINS	(1 << 15)
 #define HDA_QUIRK_IVREF (HDA_QUIRK_IVREF50 | HDA_QUIRK_IVREF80 \
 	| HDA_QUIRK_IVREF100)
 #define HDA_QUIRK_OVREF (HDA_QUIRK_OVREF50 | HDA_QUIRK_OVREF80 \
@@ -101,11 +103,13 @@ static const struct {
 		HDA_QUIRK_GPIO0, 0},						// MacBook
 	{ 0x106b, 0x0b00, CIRRUSLOGIC_VENDORID, 0x4206,
 		HDA_QUIRK_GPIO1 | HDA_QUIRK_GPIO3, 0 },		// MacBook Pro 6,2
-	{ 0x106b, 0x7200, CIRRUSLOGIC_VENDORID, 0x4208,
-		HDA_QUIRK_GPIO0, 0},						// MacBookAir 6,2
+	{ 0x106b, HDA_ALL, CIRRUSLOGIC_VENDORID, 0x4208,
+		HDA_QUIRK_GPIO0, 0},						// Apple CS4208 Macs
 	{ HDA_ALL, HDA_ALL, IDT_VENDORID, 0x76b2, HDA_QUIRK_GPIO0, 0},
 	{ HDA_ALL, HDA_ALL, PARALLELS_VENDORID, 0x0001,
 		HDA_QUIRK_RECORD_GAIN, 0},					// Parallels Desktop VM
+	{ HDA_ALL, HDA_ALL, REALTEK_VENDORID, 0x0257,
+		HDA_QUIRK_STRICT_PINS, 0},					// ALC257
 };
 
 
@@ -554,6 +558,18 @@ hda_widget_get_amplifier_capabilities(hda_audio_group* audioGroup,
 			widget->capabilities.input_amplifier
 				= audioGroup->widget.capabilities.input_amplifier;
 		}
+
+		// CS4208 reports a 0 dB offset of 0 on input pins 0x18/0x1b/0x1c
+		// while 0 dB is actually at step 2 (steps 0/1 are -20/-10 dB).
+		if (audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
+			&& audioGroup->codec->product_id == 0x4208
+			&& (widget->node_id == 0x18 || widget->node_id == 0x1b
+				|| widget->node_id == 0x1c)
+			&& AMP_CAP_NUM_STEPS(widget->capabilities.input_amplifier) >= 2) {
+			widget->capabilities.input_amplifier
+				= (widget->capabilities.input_amplifier & ~AMP_CAP_OFFSET_MASK)
+					| 2;
+		}
 	}
 
 	return B_OK;
@@ -690,6 +706,19 @@ hda_widget_get_associations(hda_audio_group* audioGroup)
 }
 
 
+/*!	Returns whether \a widget is a pin the BIOS marks as not connected and
+	that must therefore not be driven. Only codecs with
+	HDA_QUIRK_STRICT_PINS skip such pins; others keep using them as before.
+*/
+static bool
+hda_widget_is_unused_pin(hda_audio_group* audioGroup, const hda_widget& widget)
+{
+	return (audioGroup->codec->quirks & HDA_QUIRK_STRICT_PINS) != 0
+		&& widget.type == WT_PIN_COMPLEX
+		&& CONF_DEFAULT_CONNECTIVITY(widget.d.pin.config) == PIN_CONN_NONE;
+}
+
+
 static uint32
 hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 	bool isOutput)
@@ -699,6 +728,14 @@ hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 		ctrl = PIN_ENABLE_HEAD_PHONE | PIN_ENABLE_OUTPUT;
 	else
 		ctrl = PIN_ENABLE_INPUT;
+
+	// The headphone amplifier is meant for headphone jacks only; speaker
+	// and line out pins are driven without it
+	if (isOutput && (audioGroup->codec->quirks & HDA_QUIRK_STRICT_PINS) != 0
+		&& CONF_DEFAULT_DEVICE(widget->d.pin.config)
+			!= PIN_DEV_HEAD_PHONE_OUT) {
+		ctrl = PIN_ENABLE_OUTPUT;
+	}
 
 	if (PIN_CAP_IS_VREF_CTRL_50_CAP(widget->d.pin.capabilities)
 		&& (audioGroup->codec->quirks & (isOutput ? HDA_QUIRK_OVREF50
@@ -720,6 +757,29 @@ hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 	}
 
 	return ctrl;
+}
+
+
+/*!	Changes the bits \a mask of coefficient \a index of a Realtek codec's
+	vendor widget (node 0x20) to \a value.
+*/
+static void
+hda_realtek_update_coefficient(hda_codec* codec, uint16 index, uint16 mask,
+	uint16 value)
+{
+	uint32 current;
+	if (hda_verb_write(codec, 0x20, VID_SET_COEFFICIENT_INDEX, index) != B_OK
+		|| hda_verb_read(codec, 0x20, VID_GET_PROCESSING_COEFFICIENT,
+			&current) != B_OK) {
+		ERROR("reading Realtek coefficient 0x%x failed\n", index);
+		return;
+	}
+
+	hda_verb_write(codec, 0x20, VID_SET_COEFFICIENT_INDEX, index);
+	hda_verb_write(codec, 0x20, VID_SET_PROCESSING_COEFFICIENT,
+		(current & ~mask) | value);
+	TRACE("Realtek coefficient 0x%x: 0x%04" B_PRIx32 " -> 0x%04" B_PRIx32 "\n",
+		index, current & 0xffff, ((current & ~mask) | value) & 0xffff);
 }
 
 
@@ -921,6 +981,17 @@ hda_codec_parse_audio_group(hda_audio_group* audioGroup)
 				(tmp & 0xf0) == 0x20 ? 0x830 : 0x3030);
 			break;
 		}
+		case 0x10ec0257:
+			// The defaults Linux sets up for the ALC256 family: coefficient
+			// 0x10 bit 9 cleared as part of its EAPD setup, the 3k pull-down
+			// of the headset jack off, and (0x36) neither PC beep nor the
+			// 0x1a input mixed into the outputs. Playback starts at 0 dB as
+			// with other codecs; Linux does not limit this speaker amplifier
+			// either, and 12 dB less proved too quiet.
+			hda_realtek_update_coefficient(codec, 0x10, 1 << 9, 0);
+			hda_realtek_update_coefficient(codec, 0x46, 3 << 12, 0);
+			hda_realtek_update_coefficient(codec, 0x36, 0xffff, 0x5757);
+			break;
 	}
 
 	return B_OK;
@@ -1081,6 +1152,8 @@ hda_audio_group_build_output_tree(hda_audio_group* audioGroup, bool useMixer)
 			&& device != PIN_DEV_SPEAKER
 			&& device != PIN_DEV_LINE_OUT)
 			continue;
+		if (hda_widget_is_unused_pin(audioGroup, widget))
+			continue;
 
 		TRACE("  look at pin widget %" B_PRIu32 " (%" B_PRIu32 " inputs)\n",
 			widget.node_id, widget.num_inputs);
@@ -1130,10 +1203,29 @@ hda_widget_is_redundant_adc(hda_audio_group* audioGroup,
 	const hda_widget& widget)
 {
 	const hda_codec* codec = audioGroup->codec;
-	return widget.type == WT_AUDIO_INPUT && widget.node_id == 8
-		&& codec->vendor_id == 0x10ec && codec->product_id == 0x0298
+	if (widget.type != WT_AUDIO_INPUT)
+		return false;
+
+	if (widget.node_id == 8 && codec->vendor_id == REALTEK_VENDORID
+		&& codec->product_id == 0x0298
 		&& (codec->subsystem_id == 0x17aa5062
-			|| codec->subsystem_id == 0x17aa224b);
+			|| codec->subsystem_id == 0x17aa224b)) {
+		return true;
+	}
+
+	// On Apple Macs with CS4208 that have a fixed internal microphone on
+	// pin 0x1c (ADC 9), ADC 7 serves the external mic jack; keeping both
+	// assigns both ADCs to channel 0 of the same capture stream, which
+	// records silence. Desktop Macs without pin 0x1c keep ADC 7.
+	if (widget.node_id == 7 && codec->vendor_id == CIRRUSLOGIC_VENDORID
+		&& codec->product_id == 0x4208
+		&& (codec->subsystem_id >> 16) == 0x106b
+		&& hda_widget_is_fixed_mic(
+			hda_audio_group_get_widget(audioGroup, 0x1c))) {
+		return true;
+	}
+
+	return false;
 }
 
 
@@ -1272,6 +1364,11 @@ hda_audio_group_switch_init(hda_audio_group* audioGroup)
 static void
 hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 {
+	// That codec's jack is not sensed through its pin; it switches outputs
+	// itself.
+	if (hda_cs8409_is_apple(audioGroup->codec))
+		return;
+
 	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
 		hda_widget& widget = audioGroup->widgets[i];
 
@@ -1307,6 +1404,8 @@ hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 		if (device != PIN_DEV_AUX
 			&& device != PIN_DEV_SPEAKER
 			&& device != PIN_DEV_LINE_OUT)
+			continue;
+		if (hda_widget_is_unused_pin(audioGroup, widget))
 			continue;
 
 		uint32 ctrl = hda_widget_prepare_pin_ctrl(audioGroup, &widget,
@@ -1464,6 +1563,17 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 			i++) {
 		hda_widget& widget = audioGroup->widgets[i];
 
+		if (stream->type == STREAM_PLAYBACK
+			&& !hda_cs8409_use_playback_widget(audioGroup->codec,
+				widget.node_id)) {
+			continue;
+		}
+		if (stream->type == STREAM_RECORD
+			&& !hda_cs8409_use_record_widget(audioGroup->codec,
+				widget.node_id)) {
+			continue;
+		}
+
 		if ((widget.flags & flags) != 0) {
 			if (widget.type == WT_PIN_COMPLEX) {
 				stream->pin_widget = widget.node_id;
@@ -1518,14 +1628,25 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 				}
 				TRACE("UNMUTE/SET INPUT GAIN widget %" B_PRIu32 " "
 					"(gain %" B_PRIu32 ")\n", widget.node_id, gain);
-				for (uint32 i = 0; i < widget.num_inputs; i++) {
+				// On CS4208, input pin complexes have no upstream connection
+				// list entries and keep their input amplifier at index 0.
+				// Scope this to CS4208 so other codecs retain their default
+				// pin amplifier gain.
+				bool isCS4208InputPin = widget.num_inputs == 0
+					&& widget.type == WT_PIN_COMPLEX
+					&& audioGroup->codec->vendor_id == CIRRUSLOGIC_VENDORID
+					&& audioGroup->codec->product_id == 0x4208;
+				uint32 inputCount = isCS4208InputPin ? 1 : widget.num_inputs;
+				for (uint32 i = 0; i < inputCount; i++) {
+					bool unmute = isCS4208InputPin
+						|| widget.active_input == (int32)i;
 					corb_t verb = MAKE_VERB(audioGroup->codec->addr,
 						widget.node_id,
 						VID_SET_AMPLIFIER_GAIN_MUTE,
 						AMP_SET_INPUT | AMP_SET_LEFT_CHANNEL
 							| AMP_SET_RIGHT_CHANNEL
 							| AMP_SET_INPUT_INDEX(i)
-							| ((widget.active_input == (int32)i) ? 0 : AMP_MUTE)
+							| (unmute ? 0 : AMP_MUTE)
 							| gain);
 					hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
 				}
@@ -1549,6 +1670,13 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 
 	if (count == 0)
 		return B_ENTRY_NOT_FOUND;
+
+	if (hda_cs8409_is_apple(audioGroup->codec)) {
+		// The amplifiers are set up for 44.1 kHz, 24 bit only, and the
+		// bridge's clocks with them.
+		stream->sample_format &= B_FMT_24BIT;
+		stream->sample_rate &= B_SR_44100;
+	}
 
 	stream->num_io_widgets = count;
 	return B_OK;
@@ -1702,6 +1830,8 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 		// an audio group
 		goto err;
 	}
+
+	hda_cs8409_init(codec);
 
 	codec->unsol_response_thread = spawn_kernel_thread(
 		(status_t(*)(void*))hda_codec_switch_handler,

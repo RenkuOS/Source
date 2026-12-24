@@ -1063,6 +1063,7 @@ void _kern_delete_timer() {}
 void _kern_disable_debugger() {}
 void _kern_dup() {}
 void _kern_dup2() {}
+void _kern_enter_team_jail() {}
 void _kern_entry_ref_to_path() {}
 void _kern_estimate_max_scheduling_latency() {}
 void _kern_event_queue_create() {}
@@ -1566,6 +1567,7 @@ void endgrent() {}
 void endpwent() {}
 void endspent() {}
 void endutxent() {}
+void enter_team_jail() {}
 void erand48() {}
 void erand48_r() {}
 void erf() {}

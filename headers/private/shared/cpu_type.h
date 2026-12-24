@@ -200,7 +200,9 @@ get_cpu_vendor_string(enum cpu_vendor cpuVendor)
 	static const char* vendorStrings[] = {
 		NULL, "AMD", "Cyrix", "IDT", "Intel", "National Semiconductor", "Rise",
 		"Transmeta", "VIA", "IBM", "Motorola", "NEC", "Hygon", "Sun",
-		"Fujitsu", "SiFive", "Arm", "Apple", "Qualcomm"
+		"Fujitsu", "SiFive", "Arm", "Apple", "Qualcomm", "Broadcom", "Cavium",
+		"DEC", "HiSilicon", "Infineon", "Freescale", "NVIDIA", "Applied Micro",
+		"Marvell", "Ampere", "Microsoft"
 	};
 
 	if ((size_t)cpuVendor >= sizeof(vendorStrings) / sizeof(const char*))
@@ -313,6 +315,12 @@ get_arm64_model_string(enum cpu_vendor cpuVendor, uint32 midr)
 		uint16		part;
 		const char*	name;
 	} kParts[] = {
+		// 32 bit cores; their MIDR has the same layout
+		{ 0x41, 0xc07, "Cortex-A7" },
+		{ 0x41, 0xc08, "Cortex-A8" },
+		{ 0x41, 0xc09, "Cortex-A9" },
+		{ 0x41, 0xc0f, "Cortex-A15" },
+		{ 0x41, 0xc0e, "Cortex-A17" },
 		{ 0x41, 0xd03, "Cortex-A53" },
 		{ 0x41, 0xd04, "Cortex-A35" },
 		{ 0x41, 0xd05, "Cortex-A55" },
@@ -400,7 +408,7 @@ get_cpu_model_string(enum cpu_platform platform, enum cpu_vendor cpuVendor,
 	(void)cpuVendor;
 	(void)cpuModel;
 
-	if (platform == B_CPU_ARM_64)
+	if (platform == B_CPU_ARM_64 || platform == B_CPU_ARM)
 		return get_arm64_model_string(cpuVendor, cpuModel);
 
 	if (platform == B_CPU_RISC_V) {

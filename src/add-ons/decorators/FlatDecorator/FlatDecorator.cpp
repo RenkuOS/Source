@@ -531,7 +531,8 @@ void
 FlatDecorator::GetRoundedShape(std::vector<ShapeRect>& shape) const
 {
 	GetShape(shape);
-	RoundedDecorator::RoundShape(shape, fTopTab->look, kFrameCornerRadius,
+	RoundedDecorator::RoundShape(shape, fTopTab->look, fTopTab->flags,
+		const_cast<FlatDecorator*>(this)->GetDesktop(), kFrameCornerRadius,
 		kTabCornerRadius);
 }
 

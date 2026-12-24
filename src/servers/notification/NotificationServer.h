@@ -26,7 +26,11 @@ public:
 									const char* prop);
 
 private:
+	static	status_t			_WatchOOMKiller(void* data);
+
 			NotificationWindow*	fWindow;
+			port_id				fOOMKillerPort;
+			thread_id			fOOMKillerThread;
 };
 
 

@@ -24,6 +24,7 @@
  */
 
 #ifndef GMC_8_1_D_H
+#define GMC_8_1_D_H
 
 #define mmMC_ARB_RAMCFG                                                         0x9d8
 #define mmMC_VM_FB_LOCATION                                                     0x809

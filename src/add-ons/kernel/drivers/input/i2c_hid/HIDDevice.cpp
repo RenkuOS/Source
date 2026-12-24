@@ -31,6 +31,10 @@
 // Poll interval of the input ready line while no report is ready.
 static const bigtime_t kInputReadyPollInterval = 1000;
 
+// Without an input ready line, the shortest time between two reads of the
+// input register; the same as i2c_elan's kBlindPollInterval.
+static const bigtime_t kBlindReadInterval = 8000;
+
 
 HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 	i2c_device i2cCookie, InputReadyLine* inputReady)
@@ -235,6 +239,9 @@ HIDDevice::HIDDevice(uint16 descriptorAddress, i2c_device_interface* i2c,
 			B_REAL_TIME_DISPLAY_PRIORITY, this);
 		if (fInputThread >= 0)
 			resume_thread(fInputThread);
+	} else {
+		TRACE_ALWAYS("no input ready line, reading input reports at most "
+			"every %" B_PRIdBIGTIME " ms\n", kBlindReadInterval / 1000);
 	}
 
 	ProtocolHandler::AddHandlers(*this, fProtocolHandlerList,
@@ -325,6 +332,30 @@ HIDDevice::MaybeScheduleTransfer(HIDReport *report)
 				return status;
 			}
 		}
+	} else if (report->Type() == HID_REPORT_TYPE_INPUT) {
+		// Without an input ready line, the input register is read whenever
+		// a handler waits for a report. A device that has nothing new
+		// returns no report or its last one again, and the handler waits
+		// again at once: a touchpad would keep the bus and a CPU busy with
+		// reads. Read at most every kBlindReadInterval, as i2c_elan does.
+		// The pause is never longer than kBlindReadInterval, whatever
+		// fTransferLastschedule holds.
+		bigtime_t wait = fTransferLastschedule + kBlindReadInterval
+			- system_time();
+		if (wait > kBlindReadInterval)
+			wait = kBlindReadInterval;
+		if (wait > 0) {
+			status_t status = snooze_etc(wait, B_SYSTEM_TIMEBASE,
+				B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT);
+			if (status == B_INTERRUPTED || fRemoved) {
+				// Other handlers may wait for the transfer this call took
+				// on: wake them, so that they schedule one themselves.
+				atomic_set(&fTransferScheduled, 0);
+				fParser.SetReport(B_BUSY, NULL, 0);
+				return status == B_INTERRUPTED ? status : ENODEV;
+			}
+		}
+		fTransferLastschedule = system_time();
 	}
 
 	return _FetchInput();

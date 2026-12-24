@@ -74,6 +74,10 @@ public:
 
 	virtual	void				ScreenChanged(HWInterface* interface) {};
 		// Informs an upstream client of a changed screen configuration.
+
+	virtual	void				DisplaysChanged(HWInterface* interface) {};
+		// Informs an upstream client that a display was connected or
+		// disconnected; the mode list is new.
 };
 
 
@@ -126,6 +130,9 @@ public:
 	virtual sem_id				RetraceSemaphore() = 0;
 	virtual status_t			WaitForRetrace(
 									bigtime_t timeout = B_INFINITE_TIMEOUT) = 0;
+	virtual status_t			GetPresentFeedback(
+									accelerant_present_feedback* feedback)
+									{ return B_NOT_SUPPORTED; }
 
 	virtual status_t			SetDPMSMode(uint32 state) = 0;
 	virtual uint32				DPMSMode() = 0;
@@ -141,6 +148,12 @@ public:
 	// it on the way to the screen, and is as wide as the screen is high when
 	// it is 90 or 270
 	virtual	status_t			SetRotation(int32 degrees);
+	virtual	bool				InternalPanelOn() const { return true; }
+	virtual	bool				ModeSetPending() const { return false; }
+									// the displays changed: even the same mode
+									// has to be set again
+								// whether a built-in panel (and its touch
+								// screen) shows the picture
 			int32				Rotation() const { return fRotation; }
 	static	bool				IsValidRotation(int32 degrees);
 	static	void				RotateMode(display_mode& mode, int32 degrees);
@@ -173,6 +186,19 @@ public:
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);
 
+	// composition layers (atomic external buffer planes)
+	virtual status_t			GetLayerCapabilities(
+									accelerant_layer_capabilities* caps)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			ValidateLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			CommitLayers(const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence = NULL)
+									{ return B_NOT_SUPPORTED; }
+
 	// frame buffer access (you need to ReadLock!)
 			RenderingBuffer*	DrawingBuffer() const;
 	virtual	RenderingBuffer*	FrontBuffer() const = 0;
@@ -195,6 +221,9 @@ public:
 	// The frame isn't presented after all.
 			void				CancelPendingFrame();
 	virtual	void				SetPageFlipping(bool enable) {}
+	// Whether every change to the front buffer is reported through
+	// _FrontBufferChanged() and nothing else writes it. Thread safe.
+	virtual	void				SetDamageReporting(bool complete) {}
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -232,6 +261,8 @@ public:
 	// Listener support
 			bool				AddListener(HWInterfaceListener* listener);
 			void				RemoveListener(HWInterfaceListener* listener);
+			void				SetDisplaysListener(
+									HWInterfaceListener* listener);
 
 	// RenkuOS: screen observers. TakeScreenChanges() moves what changed
 	// since the last call into region, or sets all when the whole screen
@@ -254,6 +285,9 @@ protected:
 	// does the actual transfer and handles color space conversion
 			void				_CopyToFront(uint8* src, uint32 srcBPR, int32 x,
 									int32 y, int32 right, int32 bottom) const;
+	// the front buffer changed in the given rectangle (inclusive)
+	virtual	void				_FrontBufferChanged(int32 left, int32 top,
+									int32 right, int32 bottom) const {}
 			void				_CopyToFrontRotated(const uint8* src,
 									uint32 srcBPR, int32 x, int32 y,
 									int32 right, int32 bottom) const;
@@ -264,6 +298,7 @@ protected:
 
 			void				_NotifyFrameBufferChanged();
 			void				_NotifyScreenChanged();
+			void				_NotifyDisplaysChanged();
 
 	static	bool				_IsValidMode(const display_mode& mode);
 
@@ -331,6 +366,8 @@ private:
 			BLocker				fListenerLock;
 				// ServerWindows add and remove listeners from their own
 				// threads
+			HWInterfaceListener* fDisplaysListener;
+				// the screen's listener; lives as long as this interface
 
 			BLocker				fScreenObserverLock;
 			BList				fScreenObservers;

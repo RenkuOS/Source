@@ -43,6 +43,8 @@ public:
 
 			bool			IsValidSuperBlock() const;
 			bool			IsValidInodeBlock(off_t block) const;
+			bool			IsValidBlockRange(off_t block, off_t count = 1)
+								const;
 			bool			IsReadOnly() const;
 			void			Panic();
 			mutex&			Lock();
@@ -147,6 +149,13 @@ public:
 								uint32* _offset = NULL);
 	static	status_t		Identify(int fd, disk_super_block* superBlock);
 
+			// growing the volume
+	static	status_t		GrowUnmounted(int fd, off_t size);
+			status_t		Grow(off_t size);
+
+			// for the list of mounted volumes in kernel_interface.cpp
+			DoublyLinkedListLink<Volume> fMountedLink;
+
 private:
 			status_t		_EraseUnusedBootBlock();
 
@@ -185,6 +194,16 @@ protected:
 
 
 // inline functions
+
+/*!	Returns whether the \a count blocks from \a block are on the volume: the
+	block cache panics for any other block.
+*/
+inline bool
+Volume::IsValidBlockRange(off_t block, off_t count) const
+{
+	return block >= 0 && count >= 0 && block <= NumBlocks() - count;
+}
+
 
 inline bool
 Volume::IsReadOnly() const

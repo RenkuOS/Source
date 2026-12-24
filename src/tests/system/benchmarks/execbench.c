@@ -13,7 +13,7 @@ main(int argc, char *argv[])
 {
 	struct timeval before, after;
 	unsigned long time, elapsed;
-	char timestr[12], iterstr[12];
+	char timestr[24], iterstr[24];
 	char *timeptr, *countptr;
         int iter, count;
 
@@ -24,7 +24,7 @@ main(int argc, char *argv[])
 	if (iter > 0) {  
 		gettimeofday(&before, NULL);
 		time = 1000000 * before.tv_sec + before.tv_usec;
-		sprintf(timestr,"%lu", time);
+		snprintf(timestr, sizeof(timestr), "%lu", time);
 		timeptr = timestr;
 		countptr = argv[1];
 	} else {
@@ -35,7 +35,7 @@ main(int argc, char *argv[])
 
 	if (iter != 0) {
 		iter--;
-		sprintf(iterstr, "%d", iter);
+		snprintf(iterstr, sizeof(iterstr), "%d", iter);
 		execl(argv[0], argv[0], "0", iterstr, timeptr, countptr, NULL);
 		errx(1, "execl failed");
 	}

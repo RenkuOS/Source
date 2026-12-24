@@ -190,24 +190,38 @@ encode_qp(char *out, const char *in, off_t length, int headerMode)
 ssize_t
 uu_decode(char *out, const char *in, off_t length)
 {
+	// The output buffer is only known to be as large as the input; valid
+	// uuencoded data never decodes to more bytes than it occupies, so all
+	// reads and writes are bounded by length.
 	long n;
-	uint8 *p, *inBuffer = (uint8 *)in;
+	const uint8 *p, *inBuffer = (const uint8 *)in;
+	const uint8 *inEnd = inBuffer + length;
 	uint8 *outBuffer = (uint8 *)out;
+	uint8 *outEnd = outBuffer + length;
 
-	inBuffer = (uint8 *)strstr((char *)inBuffer, "begin");
+	// The input is not necessarily NUL terminated, so search for the
+	// "begin" line only within length
+	while (inEnd - inBuffer >= 5 && memcmp(inBuffer, "begin", 5) != 0)
+		inBuffer++;
+	if (inEnd - inBuffer < 5)
+		return 0;
 	goto enterLoop;
 
-	while ((inBuffer - (uint8 *)in) <= length
-		&& strncmp((char *)inBuffer, "end", 3)) {
+	while (inBuffer < inEnd
+		&& (inEnd - inBuffer < 3 || memcmp(inBuffer, "end", 3) != 0)) {
 		p = inBuffer;
 		n = DEC(inBuffer[0]);
 
 		for (++inBuffer; n > 0; inBuffer += 4, n -= 3) {
 			if (n >= 3) {
+				if (inEnd - inBuffer < 4 || outEnd - outBuffer < 3)
+					break;
 				*outBuffer++ = DEC(inBuffer[0]) << 2 | DEC (inBuffer[1]) >> 4;
 				*outBuffer++ = DEC(inBuffer[1]) << 4 | DEC (inBuffer[2]) >> 2;
 				*outBuffer++ = DEC(inBuffer[2]) << 6 | DEC (inBuffer[3]);
 			} else {
+				if (inEnd - inBuffer < n + 1 || outEnd - outBuffer < n)
+					break;
 				if (n >= 1) {
 					*outBuffer++ = DEC(inBuffer[0]) << 2
 						| DEC (inBuffer[1]) >> 4;
@@ -221,12 +235,14 @@ uu_decode(char *out, const char *in, off_t length)
 		inBuffer = p;
 
 	enterLoop:
-		while (inBuffer[0] != '\n' && inBuffer[0] != '\r' && inBuffer[0] != 0)
+		// Skip to the next line. A NUL byte no longer stops the scan, as
+		// that could leave inBuffer in place and loop forever.
+		while (inBuffer < inEnd && inBuffer[0] != '\n' && inBuffer[0] != '\r')
 			inBuffer++;
-		while (inBuffer[0] == '\n' || inBuffer[0] == '\r')
+		while (inBuffer < inEnd && (inBuffer[0] == '\n' || inBuffer[0] == '\r'))
 			inBuffer++;
 	}
 
-	return (ssize_t)(outBuffer - (uint8 *)in);
+	return (ssize_t)(outBuffer - (uint8 *)out);
 }
 

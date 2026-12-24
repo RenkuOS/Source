@@ -26,13 +26,11 @@
  * $FreeBSD$
  */
 
-#if 0 // disabled for now
-#include <posix/fenv.h>
+#include <fenv.h>
 
 /*
- * Hopefully the system ID byte is immutable, so it's valid to use
- * this as a default environment.
+ * The default environment is an all zero FPSCR: no exception flags, no traps,
+ * round to nearest.
  */
 const fenv_t __fe_dfl_env = 0;
-#endif
 

@@ -18,6 +18,7 @@ class HIDCollection;
 #define MAX_MODIFIERS	16
 #define MAX_KEYS		128
 #define MAX_LEDS		3
+#define MAX_REMAPPED	8
 
 
 class KeyboardProtocolHandler : public ProtocolHandler {
@@ -40,6 +41,13 @@ private:
 			void				_WriteKey(uint32 key, bool down);
 			status_t			_SetLEDs(uint8 *data);
 			status_t			_ReadReport(bigtime_t timeout, uint32 *cookie);
+	static	uint32				_MapAppleKey(uint16 hidCode, bool fnPressed,
+									uint8 fnMode);
+
+			struct remapped_key {
+				uint16			hidCode;
+				uint32			emittedKey;
+			};
 
 private:
 			mutex				fLock;
@@ -50,6 +58,9 @@ private:
 			HIDReportItem *		fModifiers[MAX_MODIFIERS];
 			HIDReportItem *		fKeys[MAX_KEYS];
 			HIDReportItem *		fLEDs[MAX_LEDS];
+			HIDReportItem *		fAppleFn;
+			uint8				fAppleFnMode;
+			remapped_key		fRemappedKeys[MAX_REMAPPED];
 
 			bigtime_t			fRepeatDelay;
 			bigtime_t			fRepeatRate;

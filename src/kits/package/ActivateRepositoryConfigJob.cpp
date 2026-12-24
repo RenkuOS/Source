@@ -46,6 +46,19 @@ ActivateRepositoryConfigJob::Execute()
 	if (result != B_OK)
 		return result;
 
+	// The repository name is used as the file name of the configuration.
+	// BRepositoryInfo already checks it, but don't rely on that alone.
+	const BString& name = repoInfo.Name();
+	if (name.IsEmpty() || name == "." || name == ".."
+		|| name.FindFirst('/') >= 0) {
+		return B_BAD_DATA;
+	}
+	for (int32 i = 0; i < name.Length(); i++) {
+		uint8 c = (uint8)name.ByteAt(i);
+		if (c < 0x20 || c == 0x7f)
+			return B_BAD_DATA;
+	}
+
 	result = fTargetEntry.SetTo(&fTargetDirectory, repoInfo.Name().String());
 	if (result != B_OK)
 		return result;

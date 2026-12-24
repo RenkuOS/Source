@@ -304,6 +304,19 @@ DrawingEngine::ConstrainClippingRegion(const BRegion* region)
 }
 
 
+/*!	Call this after changing the region passed to ConstrainClippingRegion()
+	in place, so that drawing uses the changed region.
+	The DrawingEngine needs to be locked!
+*/
+void
+DrawingEngine::ClippingRegionChanged()
+{
+	ASSERT_PARALLEL_LOCKED();
+
+	fPainter->ClippingRegionChanged();
+}
+
+
 void
 DrawingEngine::SetDrawState(const DrawState* state, int32 xOffset,
 	int32 yOffset)
@@ -1372,13 +1385,18 @@ DrawingEngine::DumpToBitmap()
 
 
 status_t
-DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds)
+DrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor, BRect bounds,
+	bool preferBackBuffer)
 {
 	ASSERT_EXCLUSIVE_LOCKED();
 
-	// The front buffer of a rotated screen is turned, the drawing buffer has
-	// the same contents the right way round.
-	RenderingBuffer* buffer = fGraphicsCard->Rotation() != 0
+	// When rotated, the front buffer is turned while the drawing buffer has
+	// the contents the right way round. When double-buffered and no client
+	// writes directly to the front buffer (BWindowScreen or non-composited
+	// BDirectWindow), prefer the cached system-RAM DrawingBuffer over uncached
+	// write-combining VRAM to avoid stalling app_server during reads.
+	RenderingBuffer* buffer = (fGraphicsCard->Rotation() != 0
+			|| (preferBackBuffer && fGraphicsCard->IsDoubleBuffered()))
 		? fGraphicsCard->DrawingBuffer() : fGraphicsCard->FrontBuffer();
 	if (buffer == NULL)
 		return B_ERROR;

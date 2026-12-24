@@ -21,6 +21,7 @@
 #include <elf.h>
 #include <load_tracking.h>
 #include <util/AutoLock.h>
+#include <s2idle.h>
 #include <smp.h>
 
 #include "kernel_debug_config.h"
@@ -301,6 +302,8 @@ io_interrupt_handler(int vector, interrupt_trigger_mode triggerMode)
 	// all handlers, as multiple interrupts cannot be identified. We
 	// still make sure the return code of this function will issue
 	// whatever the driver thought would be useful.
+
+	s2idle_note_interrupt(vector);
 
 	for (io = sVectors[vector].handler_list; io != NULL; io = io->next) {
 		status = io->func(io->data);

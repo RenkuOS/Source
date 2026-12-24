@@ -811,12 +811,37 @@ read_bits_header(BDataIO* io, int skipped, int* width, int* rowbytes,
 									  reasonable check. */
 		return B_NO_TRANSLATOR;
 	}
-	if (hdr.rowBytes * (hdr.bounds.Height() + 1) > hdr.dataSize)
+	/* The bounds must be whole numbers in a range where floats are exact;
+	 * the comparisons are written so that NaN fails them. */
+	const float kMaxCoordinate = 1 << 24;
+	const float coordinates[4] = { hdr.bounds.left, hdr.bounds.top,
+		hdr.bounds.right, hdr.bounds.bottom };
+	for (int i = 0; i < 4; i++) {
+		if (!(coordinates[i] >= -kMaxCoordinate
+				&& coordinates[i] <= kMaxCoordinate)
+			|| (float)(int32)coordinates[i] != coordinates[i])
+			return B_NO_TRANSLATOR;
+	}
+	int64 bitsWidth = (int64)hdr.bounds.right - (int64)hdr.bounds.left + 1;
+	int64 bitsHeight = (int64)hdr.bounds.bottom - (int64)hdr.bounds.top + 1;
+	if (bitsWidth < 1 || bitsHeight < 1)
+		return B_NO_TRANSLATOR;
+	/* a row must hold all of its pixels, and the data all rows */
+	size_t pixelChunk;
+	size_t pixelsPerChunk;
+	if (get_pixel_size_for(hdr.colors, &pixelChunk, NULL, &pixelsPerChunk)
+			!= B_OK || pixelChunk == 0 || pixelsPerChunk == 0)
+		return B_NO_TRANSLATOR;
+	if (hdr.rowBytes > INT_MAX
+		|| hdr.rowBytes < (bitsWidth + pixelsPerChunk - 1) / pixelsPerChunk
+			* pixelChunk)
+		return B_NO_TRANSLATOR;
+	if ((uint64)hdr.rowBytes * bitsHeight > hdr.dataSize)
 		return B_NO_TRANSLATOR;
 	/* return information about the data in the stream */
-	*width = (int) hdr.bounds.Width() + 1;
+	*width = (int) bitsWidth;
 	*rowbytes = hdr.rowBytes;
-	*height = (int) hdr.bounds.Height() + 1;
+	*height = (int) bitsHeight;
 	*max = 255;
 	*ascii = false;
 	*space = hdr.colors;
@@ -967,9 +992,18 @@ copy_data(BDataIO* in, BDataIO* out, int rowbytes, int out_rowbytes, int height,
 	// We will be reading 1 char at a time, so use a buffer
 	BBufferedDataIO inBuffer(*in, 65536, false);
 
-	/*	We read/write one scanline at a time.	*/
-	unsigned char* data = (unsigned char*) malloc(rowbytes);
-	unsigned char* out_data = (unsigned char*) malloc(out_rowbytes);
+	/*	We read/write one scanline at a time. convert_space() converts all
+		of the input row, including any padding, and can write up to four
+		bytes for each input byte, or 32 for B_GRAY1, so out_data must hold
+		that much. When there is no conversion, out_rowbytes are written
+		from data.	*/
+	if (rowbytes < 1 || out_rowbytes < 1 || rowbytes > INT_MAX / 32)
+		return B_NO_TRANSLATOR;
+	int convertedBytes = rowbytes * (in_space == B_GRAY1 ? 32 : 4);
+	unsigned char* data = (unsigned char*) calloc(
+		max_c(rowbytes, out_rowbytes), 1);
+	unsigned char* out_data = (unsigned char*) calloc(
+		max_c(convertedBytes, out_rowbytes), 1);
 	if (data == NULL || out_data == NULL) {
 		free(data);
 		free(out_data);

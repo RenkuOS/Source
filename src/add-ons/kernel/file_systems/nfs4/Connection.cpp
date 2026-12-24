@@ -32,6 +32,10 @@
 #define	LAST_FRAGMENT	0x80000000
 #define MAX_PACKET_SIZE	65535
 
+// The largest RPC record accepted from a peer: room for the biggest READ
+// reply (see kNFS4MaxIOSize) plus 1 MiB for headers and other data.
+static const uint32 kMaxRecordSize = 2 * 1024 * 1024;
+
 #define NFS_MIN_PORT	665
 
 
@@ -483,10 +487,16 @@ ConnectionStream::Receive(void** _buffer, uint32* _size)
 		}
 
 		record_size = ntohl(record_size);
-		ASSERT(record_size > 0);
 
 		last_one = (record_size & LAST_FRAGMENT) != 0;
 		record_size &= LAST_FRAGMENT - 1;
+
+		// The sizes come from the peer, refuse records that are too large.
+		if (record_size > kMaxRecordSize
+			|| size + record_size > kMaxRecordSize) {
+			free(buffer);
+			return B_BAD_DATA;
+		}
 
 		void* ptr = realloc(buffer, size + record_size);
 		if (ptr == NULL) {
@@ -511,6 +521,10 @@ ConnectionStream::Receive(void** _buffer, uint32* _size)
 		size += record_size;
 	} while (!last_one);
 
+	if (size == 0) {
+		free(buffer);
+		return B_BAD_DATA;
+	}
 
 	*_buffer = buffer;
 	*_size = size;

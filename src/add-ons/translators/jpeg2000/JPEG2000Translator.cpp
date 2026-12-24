@@ -1101,6 +1101,12 @@ JP2Translator::Decompress(BPositionIO* in, BPositionIO* out)
 	int out_color_components;
 	int	in_color_components = jas_image_numcmpts(image);
 
+	// We read at most four components into pixels[].
+	if (in_color_components < 1 || in_color_components > 4) {
+		syslog(LOG_ERR, "Unsupported number of color components.\n");
+		return Error(ins, image, NULL, 0, NULL, B_ERROR);
+	}
+
 	// Function pointer to read function
 	// It MUST point to proper function
 	void (*converter)(jas_matrix_t** pixels, uchar* outscanline,
@@ -1122,6 +1128,12 @@ JP2Translator::Decompress(BPositionIO* in, BPositionIO* out)
 			}
 			break;
 		case JAS_CLRSPC_FAM_GRAY:
+			// Gray, optionally with alpha, which we ignore
+			if (in_color_components > 2) {
+				syslog(LOG_ERR, "Gray with more than 2 color components "
+					"not implemented.\n");
+				return Error(ins, image, NULL, 0, NULL, B_ERROR);
+			}
 			if (fSettings->SetGetBool(JP2_SET_GRAY8_AS_B_RGB32)) {
 				out_color_space = B_RGB32;
 				out_color_components = 4;
@@ -1141,6 +1153,17 @@ JP2Translator::Decompress(BPositionIO* in, BPositionIO* out)
 			syslog(LOG_ERR, "Color space unknown. \n");
 			return Error(ins, image, NULL, 0, NULL, B_ERROR);
 			break;
+	}
+
+	// The image size must be positive, exact as a float, and the bitmap
+	// must fit into the 32 bit sizes of its header.
+	int64 imageWidth = jas_image_width(image);
+	int64 imageHeight = jas_image_height(image);
+	if (imageWidth < 1 || imageHeight < 1
+		|| imageWidth > (1 << 24) || imageHeight > (1 << 24)
+		|| imageWidth * imageHeight * out_color_components > INT32_MAX) {
+		syslog(LOG_ERR, "Unsupported image size.\n");
+		return Error(ins, image, NULL, 0, NULL, B_ERROR);
 	}
 
 	float width = (float)jas_image_width(image);

@@ -1,5 +1,6 @@
 SubDir HAIKU_TOP src tests apps ;
 
+SubInclude HAIKU_TOP src tests apps charactermap ;
 SubInclude HAIKU_TOP src tests apps delay_shutdown ;
 SubInclude HAIKU_TOP src tests apps devices ;
 SubInclude HAIKU_TOP src tests apps fake_app_server ;
@@ -9,4 +10,7 @@ SubInclude HAIKU_TOP src tests apps mediaplayer ;
 SubInclude HAIKU_TOP src tests apps miniterminal ;
 SubInclude HAIKU_TOP src tests apps partitioner ;
 SubInclude HAIKU_TOP src tests apps powerstatus ;
+SubInclude HAIKU_TOP src tests apps showimage ;
+SubInclude HAIKU_TOP src tests apps stylededit ;
 SubInclude HAIKU_TOP src tests apps terminal_replicant ;
+SubInclude HAIKU_TOP src tests apps webpositive ;

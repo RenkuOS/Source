@@ -619,7 +619,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 
 	// create cleanup service thread
 	fCleanupThread = spawn_kernel_thread(CleanupThread, "ehci cleanup thread",
-		B_NORMAL_PRIORITY, (void *)this);
+		B_URGENT_PRIORITY, (void *)this);
 	resume_thread(fCleanupThread);
 
 	// set up interrupts or interrupt polling now that the controller is ready
@@ -635,7 +635,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		// create and run the polling thread
 		TRACE_ALWAYS("enabling ehci polling\n");
 		fInterruptPollThread = spawn_kernel_thread(InterruptPollThread,
-			"ehci interrupt poll thread", B_NORMAL_PRIORITY, (void *)this);
+			"ehci interrupt poll thread", B_URGENT_PRIORITY, (void *)this);
 		resume_thread(fInterruptPollThread);
 	} else {
 		// Find the right interrupt vector, using MSIs if available.
@@ -2746,7 +2746,12 @@ EHCI::InitQueueHead(ehci_qh *queueHead, Pipe *pipe)
 			return B_ERROR;
 	}
 
-	queueHead->endpoint_chars |= (3 << EHCI_QH_CHARS_RL_SHIFT)
+	// The NAK count reload must be 0 for full and low speed endpoints, which
+	// are reached through split transactions (EHCI 1.0, 3.6). Some
+	// controllers, like the ChipIdea core of the Tegra 2, halt the transfers
+	// right away otherwise.
+	uint32 nakReload = pipe->Speed() == USB_SPEED_HIGHSPEED ? 3 : 0;
+	queueHead->endpoint_chars |= (nakReload << EHCI_QH_CHARS_RL_SHIFT)
 		| (pipe->MaxPacketSize() << EHCI_QH_CHARS_MPL_SHIFT)
 		| (pipe->EndpointAddress() << EHCI_QH_CHARS_EPT_SHIFT)
 		| (pipe->DeviceAddress() << EHCI_QH_CHARS_DEV_SHIFT)

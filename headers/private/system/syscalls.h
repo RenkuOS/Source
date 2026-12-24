@@ -659,6 +659,9 @@ extern status_t		_kern_stop_watching_disks(port_id port, int32 token);
 // syscalls before it.
 extern status_t		_kern_restrict_syscalls(uint32 allowedGroups);
 
+// team jails -- keep after the Renku syscall filter to avoid renumbering
+extern status_t		_kern_enter_team_jail(void);
+
 
 // The end mark for gensyscallinfos.
 #ifdef GEN_SYSCALL_INFOS_PROCESSING

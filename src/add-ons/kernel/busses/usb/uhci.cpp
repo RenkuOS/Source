@@ -2458,6 +2458,14 @@ UHCI::CancelAllIsochronousTransfers()
 
 
 status_t
+UHCI::NotifyPipeChange(Pipe *pipe, usb_change change)
+{
+	TRACE("pipe change %d for pipe %p\n", change, pipe);
+	return B_OK;
+}
+
+
+status_t
 UHCI::GetPortStatus(uint8 index, usb_port_status *status)
 {
 	if (index > 1)

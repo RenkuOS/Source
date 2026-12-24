@@ -14,6 +14,8 @@
 #include <String.h>
 #include <netinet6/in6.h>
 
+#include <set>
+
 class AutoconfigClient;
 class DHCPv6Client;
 class SLAACClient;
@@ -21,8 +23,11 @@ class SLAACClient;
 
 // from the net_server: the user asked to join a network on this device
 static const uint32 kMsgUserJoiningNetwork = 'ujnw';
-// from the net_server: the interface got its address by DHCP
+// from the net_server: the interface got its address by DHCP, for the
+// address families in "family"
 static const uint32 kMsgInterfaceConfigured = 'ifcf';
+// from the net_server: an auto-join request found no network to join
+static const uint32 kMsgAutoJoinNotStarted = 'ajns';
 
 class AutoconfigLooper : public BLooper {
 public:
@@ -43,6 +48,9 @@ private:
 			void				_ConfigureIPv4();
 			void				_ConfigureIPv6();
 			void				_ConfigureIPv4Failed();
+			void				_SetConfiguring(int family, bool configuring);
+			bool				_IsConfiguring(int family) const;
+			void				_RequestAutoJoin();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
 
@@ -58,6 +66,7 @@ private:
 			bigtime_t			fJoinTimeout;
 			bool				fAutoIPv4;
 			bool				fAutoIPv6;
+			std::set<int>		fConfiguringFamilies;
 };
 
 #endif	// AUTOCONFIG_LOOPER_H

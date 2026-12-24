@@ -15,6 +15,38 @@ static const int32 kEntryNotInArray = -1;
 static const int32 kEntryRemoved = -2;
 
 
+/*!	Reads the node ID of \a entry in one atomic step.
+	On 32-bit x86, gcc 4.7 and later make atomic_get64() and atomic_set64()
+	an x87 load and store (fildll/fistpll). In a syscall these use the FPU
+	state the user thread left, and with a non-empty x87 stack (MMX code
+	without emms) they give the integer-indefinite value. Use lock
+	cmpxchg8b there, as gcc 2 does anyway; 64-bit keeps the plain load and
+	store, as lookups are hot.
+*/
+static inline ino_t
+get_node_id(EntryCacheEntry* entry)
+{
+#ifdef __i386__
+	return atomic_test_and_set64(&entry->node_id, 0, 0);
+#else
+	return atomic_get64(&entry->node_id);
+#endif
+}
+
+
+/*!	Changes the node ID of \a entry in one atomic step, see get_node_id().
+*/
+static inline void
+set_node_id(EntryCacheEntry* entry, ino_t nodeID)
+{
+#ifdef __i386__
+	atomic_get_and_set64(&entry->node_id, nodeID);
+#else
+	atomic_set64(&entry->node_id, nodeID);
+#endif
+}
+
+
 // #pragma mark - EntryCacheGeneration
 
 
@@ -117,10 +149,9 @@ EntryCache::Add(ino_t dirID, const char* name, ino_t nodeID, bool missing)
 	if (entry == NULL)
 		return B_NO_MEMORY;
 
-	entry->node_id = nodeID;
+	entry->node_id = missing ? kMissingNodeID : nodeID;
 	entry->dir_id = dirID;
 	entry->hash = key.hash;
-	entry->missing = missing;
 	entry->index = kEntryNotInArray;
 	entry->generation = -1;
 	memcpy(entry->name, name, nameLen + 1);
@@ -137,12 +168,25 @@ EntryCache::Add(ino_t dirID, const char* name, ino_t nodeID, bool missing)
 		free(entry);
 		entry = existingEntry;
 
-		entry->node_id = nodeID;
-		entry->missing = missing;
+		// Lookup() reads the ID under the read lock, too: change it in one
+		// atomic step, so that it never sees half of the old and half of
+		// the new ID (on 32-bit) or an ID that doesn't match the "missing"
+		// state.
+		set_node_id(entry, missing ? kMissingNodeID : nodeID);
 	}
+
+	// InsertAtomic() can't resize the table, so do it here when the load
+	// factor needs it, instead of waiting for a generation to fill up. That
+	// needs the write lock, but the size only changes by powers of two.
+	const bool resize = existingEntry == NULL && fEntries.ResizeNeeded() != 0;
 
 	readLocker.Detach();
 	_AddEntryToCurrentGeneration(entry, entry == existingEntry);
+
+	if (resize) {
+		WriteLocker writeLocker(fLock);
+		fEntries.ResizeIfNeeded();
+	}
 	return B_OK;
 }
 
@@ -188,8 +232,9 @@ EntryCache::Lookup(ino_t dirID, const char* name, ino_t& _nodeID,
 	if (entry == NULL)
 		return false;
 
-	_nodeID = entry->node_id;
-	_missing = entry->missing;
+	const ino_t nodeID = get_node_id(entry);
+	_nodeID = nodeID;
+	_missing = nodeID == kMissingNodeID;
 
 	readLocker.Detach();
 	return _AddEntryToCurrentGeneration(entry, true);

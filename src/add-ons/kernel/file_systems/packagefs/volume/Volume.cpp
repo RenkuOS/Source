@@ -1462,9 +1462,9 @@ Volume::_RemoveNodeAndVNode(Node* node)
 		parent = node->GetParentUnchecked();
 
 	// Remove the node from its parent and the volume. This makes the node
-	// inaccessible via the get_vnode() and lookup() hooks, and (if this
-	// is not a directory) prevents any future accesses, since regular Nodes
-	// do not have a lock of their own.
+	// inaccessible via the get_vnode() and lookup() hooks. If this is not a
+	// directory, a vnode the VFS still has reads it without a lock from now
+	// on (lock_directory_for_node()): its package node is final.
 	_RemoveNode(node);
 
 	const bool isKnownToVFS = node->IsKnownToVFS();

@@ -113,11 +113,33 @@ IOBuffer::Delete()
 }
 
 
-void
+status_t
 IOBuffer::SetVecs(generic_size_t firstVecOffset, generic_size_t lastVecSize,
 	const generic_io_vec* vecs, uint32 count, generic_size_t length, uint32 flags)
 {
 	ASSERT(count <= fCapacity);
+
+	// Whether the memory is userland's is taken from the base of the first
+	// vector that has a length; an empty vector says nothing about it. All
+	// other vectors must be of the same kind, since the memory is locked and
+	// copied according to that one answer.
+	bool physical = (flags & B_PHYSICAL_IO_REQUEST) != 0;
+	bool user = false;
+	if (!physical) {
+		bool known = false;
+		for (uint32 i = 0; i < count; i++) {
+			if (vecs[i].length == 0)
+				continue;
+
+			bool isUser = IS_USER_ADDRESS(vecs[i].base);
+			if (!known) {
+				user = isUser;
+				known = true;
+			} else if (isUser != user)
+				return B_BAD_ADDRESS;
+		}
+	}
+
 	memcpy(fVecs, vecs, sizeof(generic_io_vec) * count);
 
 	if (count > 0 && firstVecOffset > 0) {
@@ -129,8 +151,8 @@ IOBuffer::SetVecs(generic_size_t firstVecOffset, generic_size_t lastVecSize,
 
 	fVecCount = count;
 	fLength = length;
-	fPhysical = (flags & B_PHYSICAL_IO_REQUEST) != 0;
-	fUser = !fPhysical && IS_USER_ADDRESS(vecs[0].base);
+	fPhysical = physical;
+	fUser = user;
 
 #if KDEBUG
 	generic_size_t actualLength = 0;
@@ -139,6 +161,8 @@ IOBuffer::SetVecs(generic_size_t firstVecOffset, generic_size_t lastVecSize,
 
 	ASSERT(actualLength == fLength);
 #endif
+
+	return B_OK;
 }
 
 
@@ -241,7 +265,7 @@ IOBuffer::LockMemory(team_id team, bool forWriteRequest)
 
 	for (uint32 i = 0; i < fVecCount; i++) {
 		status_t status = lock_memory_etc(team, (void*)(addr_t)fVecs[i].base,
-			fVecs[i].length, forWriteRequest ? 0 : B_READ_DEVICE);
+			fVecs[i].length, B_DMA_IO | (forWriteRequest ? 0 : B_READ_DEVICE));
 		if (status != B_OK) {
 			_UnlockMemory(team, i, forWriteRequest);
 			return status;
@@ -258,7 +282,7 @@ IOBuffer::_UnlockMemory(team_id team, size_t count, bool forWriteRequest)
 {
 	for (uint32 i = 0; i < count; i++) {
 		unlock_memory_etc(team, (void*)(addr_t)fVecs[i].base, fVecs[i].length,
-			forWriteRequest ? 0 : B_READ_DEVICE);
+			B_DMA_IO | (forWriteRequest ? 0 : B_READ_DEVICE));
 	}
 }
 
@@ -790,7 +814,13 @@ IORequest::Init(off_t offset, generic_size_t firstVecOffset,
 	if (fBuffer == NULL)
 		return B_NO_MEMORY;
 
-	fBuffer->SetVecs(firstVecOffset, lastVecSize, vecs, count, length, flags);
+	status_t status = fBuffer->SetVecs(firstVecOffset, lastVecSize, vecs, count,
+		length, flags);
+	if (status != B_OK) {
+		fBuffer->Delete();
+		fBuffer = NULL;
+		return status;
+	}
 
 	fOwner = NULL;
 	fOffset = offset;

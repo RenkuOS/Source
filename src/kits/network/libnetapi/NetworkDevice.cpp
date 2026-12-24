@@ -19,6 +19,8 @@
 #include <NetServer.h>
 #include <NetworkNotifications.h>
 
+#include "WirelessScanSelect.h"
+
 extern "C" {
 #	include <compat/sys/cdefs.h>
 #	include <compat/sys/ioccom.h>
@@ -552,6 +554,9 @@ get_scan_result(const char* device, wireless_network& network, uint32 index,
 	int32 bytesLeft = length;
 	uint8* entry = buffer;
 	uint32 count = 0;
+	bool foundByName = false;
+	int8_t bestRssi = 0;
+	uint16_t bestFreq = 0;
 
 	while (bytesLeft >= (int32)sizeof(struct ieee80211req_scan_result)) {
 		ieee80211req_scan_result* result
@@ -565,11 +570,23 @@ get_scan_result(const char* device, wireless_network& network, uint32 index,
 
 		if (index == count || (address != NULL && !memcmp(
 				address->LinkLevelAddress(), result->isr_bssid,
-				IEEE80211_ADDR_LEN))
-			|| (name != NULL && !strcmp(networkName, name))) {
-			// Fill wireless_network with scan result data
+				IEEE80211_ADDR_LEN))) {
+			// Exact index or BSSID lookup: fill and return immediately.
 			fill_wireless_network(network, networkName, *result);
 			return B_OK;
+		}
+
+		if (name != NULL && !strcmp(networkName, name)) {
+			// When looking up by SSID across multi-AP / mesh networks, keep
+			// scanning to select the strongest BSSID (preferring 5 GHz on ties).
+			if (!foundByName
+				|| is_better_wireless_candidate(result->isr_rssi,
+					result->isr_freq, bestRssi, bestFreq)) {
+				fill_wireless_network(network, networkName, *result);
+				bestRssi = result->isr_rssi;
+				bestFreq = result->isr_freq;
+				foundByName = true;
+			}
 		}
 
 		entry += result->isr_len;
@@ -577,7 +594,7 @@ get_scan_result(const char* device, wireless_network& network, uint32 index,
 		count++;
 	}
 
-	return B_ENTRY_NOT_FOUND;
+	return foundByName ? B_OK : B_ENTRY_NOT_FOUND;
 }
 
 

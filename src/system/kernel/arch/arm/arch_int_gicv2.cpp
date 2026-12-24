@@ -120,6 +120,20 @@ GICv2InterruptController::DisableInterrupt(int32 irq)
 }
 
 
+int32
+GICv2InterruptController::AssignToCpu(int32 irq, int32 cpu)
+{
+	// SGIs and PPIs belong to each CPU, only SPIs can be routed
+	if (irq < 32 || cpu < 0 || cpu >= 8)
+		return 0;
+
+	// the target registers are byte accessible, one byte per interrupt
+	volatile uint8* targets = (volatile uint8*)&fGicdRegs[GICD_REG_ITARGETSR];
+	targets[irq] = 1 << cpu;
+	return cpu;
+}
+
+
 void GICv2InterruptController::HandleInterrupt()
 {
 	uint32_t iar = fGiccRegs[GICC_REG_IAR];

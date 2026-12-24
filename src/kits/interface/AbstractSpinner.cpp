@@ -675,13 +675,17 @@ BAbstractSpinner::LabelLayoutItem::LabelLayoutItem(BMessage* from)
 	fFrame()
 {
 	from->FindRect(kFrameField, &fFrame);
+
+	// The control sets fParent in its AllUnarchived(). The archive can
+	// come from another team and name this item without its control:
+	// the items then stay hidden and take no space.
 }
 
 
 bool
 BAbstractSpinner::LabelLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -702,7 +706,8 @@ void
 BAbstractSpinner::LabelLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -723,6 +728,9 @@ BAbstractSpinner::LabelLayoutItem::View()
 BSize
 BAbstractSpinner::LabelLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	if (fParent->Label() == NULL)
@@ -758,6 +766,9 @@ BAbstractSpinner::LabelLayoutItem::BaseAlignment()
 BRect
 BAbstractSpinner::LabelLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -810,7 +821,7 @@ BAbstractSpinner::TextViewLayoutItem::TextViewLayoutItem(BMessage* from)
 bool
 BAbstractSpinner::TextViewLayoutItem::IsVisible()
 {
-	return !fParent->IsHidden(fParent);
+	return fParent != NULL && !fParent->IsHidden(fParent);
 }
 
 
@@ -832,7 +843,8 @@ void
 BAbstractSpinner::TextViewLayoutItem::SetFrame(BRect frame)
 {
 	fFrame = frame;
-	fParent->_UpdateFrame();
+	if (fParent != NULL)
+		fParent->_UpdateFrame();
 }
 
 
@@ -853,6 +865,9 @@ BAbstractSpinner::TextViewLayoutItem::View()
 BSize
 BAbstractSpinner::TextViewLayoutItem::BaseMinSize()
 {
+	if (fParent == NULL)
+		return BSize(-1, -1);
+
 	fParent->_ValidateLayoutData();
 
 	BSize size(fParent->fLayoutData->text_view_width,
@@ -886,6 +901,9 @@ BAbstractSpinner::TextViewLayoutItem::BaseAlignment()
 BRect
 BAbstractSpinner::TextViewLayoutItem::FrameInParent() const
 {
+	if (fParent == NULL)
+		return fFrame;
+
 	return fFrame.OffsetByCopy(-fParent->Frame().left, -fParent->Frame().top);
 }
 
@@ -907,7 +925,7 @@ BArchivable*
 BAbstractSpinner::TextViewLayoutItem::Instantiate(BMessage* from)
 {
 	if (validate_instantiation(from, "BAbstractSpinner::TextViewLayoutItem"))
-		return new LabelLayoutItem(from);
+		return new TextViewLayoutItem(from);
 
 	return NULL;
 }
@@ -942,14 +960,27 @@ BAbstractSpinner::BAbstractSpinner(BMessage* data)
 {
 	_InitObject();
 
-	if (data->FindInt32("_align") != B_OK)
-		fAlignment = B_ALIGN_LEFT;
+	// The archive may come from another team: take only values that
+	// Archive() can write.
+	int32 align;
+	if (data->FindInt32("_align", &align) == B_OK
+		&& (align == B_ALIGN_LEFT || align == B_ALIGN_RIGHT
+			|| align == B_ALIGN_CENTER)) {
+		fAlignment = (alignment)align;
+	}
 
-	if (data->FindInt32("_button_style") != B_OK)
-		fButtonStyle = SPINNER_BUTTON_PLUS_MINUS;
+	int32 buttonStyle;
+	if (data->FindInt32("_button_style", &buttonStyle) == B_OK
+		&& buttonStyle >= SPINNER_BUTTON_HORIZONTAL_ARROWS
+		&& buttonStyle <= SPINNER_BUTTON_PLUS_MINUS) {
+		fButtonStyle = (spinner_button_style)buttonStyle;
+	}
 
-	if (data->FindInt32("_divider") != B_OK)
-		fDivider = 0.0f;
+	float divider;
+	if (data->FindFloat("_divider", &divider) == B_OK
+		&& divider >= 0.0f && divider <= Bounds().Width()) {
+		SetDivider(divider);
+	}
 }
 
 
@@ -971,7 +1002,9 @@ BAbstractSpinner::Instantiate(BMessage* data)
 status_t
 BAbstractSpinner::Archive(BMessage* data, bool deep) const
 {
-	status_t status = BControl::Archive(data, deep);
+	// Not deep: the children are the text view and the buttons, which the
+	// archive constructor makes, and which cannot be instantiated.
+	status_t status = BControl::Archive(data, false);
 	data->AddString("class", "Spinner");
 
 	if (status == B_OK)

@@ -507,32 +507,61 @@ sync_all_files(mount* vol)
 
 	FUNCTION_START("volume @ %p\n", vol);
 
-	LOCK_CACHE_R;
+	// Note the nodes first, then sync them without the cache lock: put_vnode()
+	// frees a node that was removed in the meantime, and dosfs_remove_vnode()
+	// takes the cache lock. Taking it again while a writer waits for it would
+	// not return. Syncing a file also takes its node lock in dosfs_io(), and
+	// dosfs_unlink(), dosfs_rename() and dosfs_rmdir() hold node locks while
+	// they wait for the cache lock in vcache_set_entry(), so the cache lock
+	// must stay dropped while the files are synced.
+	ino_t* vnids = NULL;
+	uint32 vnidCount = 0;
+	for (uint32 capacity = 64; ; ) {
+		free(vnids);
+		vnids = (ino_t*)malloc(capacity * sizeof(ino_t));
+		if (vnids == NULL)
+			return B_NO_MEMORY;
 
-	for (uint32 i = 0; i < vol->vcache.cache_size; i++) {
-		for (vcache_entry* cEntry = vol->vcache.by_vnid[i]; cEntry != NULL ;
-			cEntry = cEntry->next_vnid) {
-			if (cEntry->constructed == true) {
-				status = get_vnode(vol->mnt_fsvolume, cEntry->vnid,
-					reinterpret_cast<void**>(&bsdNode));
-				if (status != B_OK) {
-					INFORM("get_vnode:  %s\n", strerror(status));
-					errors++;
-				} else {
-					if (bsdNode->v_type == VREG) {
-						status = file_cache_sync(bsdNode->v_cache);
-						if (status != B_OK)
-							errors++;
-						else
-							count++;
-					}
-					put_vnode(vol->mnt_fsvolume, cEntry->vnid);
+		vnidCount = 0;
+		LOCK_CACHE_R;
+		for (uint32 i = 0; i < vol->vcache.cache_size; i++) {
+			for (vcache_entry* cEntry = vol->vcache.by_vnid[i]; cEntry != NULL;
+				cEntry = cEntry->next_vnid) {
+				if (cEntry->constructed == true) {
+					if (vnidCount < capacity)
+						vnids[vnidCount] = cEntry->vnid;
+					vnidCount++;
 				}
 			}
 		}
+		UNLOCK_CACHE_R;
+
+		if (vnidCount <= capacity)
+			break;
+		capacity = vnidCount + vnidCount / 4;
 	}
 
-	UNLOCK_CACHE_R;
+	for (uint32 i = 0; i < vnidCount; i++) {
+		status = get_vnode(vol->mnt_fsvolume, vnids[i],
+			reinterpret_cast<void**>(&bsdNode));
+		if (status != B_OK) {
+			// It may have been removed since it was noted.
+			INFORM("get_vnode:  %s\n", strerror(status));
+			if (status != B_ENTRY_NOT_FOUND && status != B_BUSY)
+				errors++;
+			continue;
+		}
+		if (bsdNode->v_type == VREG) {
+			status = file_cache_sync(bsdNode->v_cache);
+			if (status != B_OK)
+				errors++;
+			else
+				count++;
+		}
+		put_vnode(vol->mnt_fsvolume, vnids[i]);
+	}
+
+	free(vnids);
 
 	PRINT("sync'd %" B_PRIu32 " files with %" B_PRIu32 " errors\n", count, errors);
 

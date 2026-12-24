@@ -41,6 +41,7 @@ typedef struct paddr_chunk_descriptor {
 static paddr_chunk_desc *paddr_desc;	// will be one per physical chunk
 static paddr_chunk_desc **virtual_pmappings; // will be one ptr per virtual chunk in iospace
 static int first_free_vmapping;
+static size_t sPhysicalChunkCount;
 static int num_virtual_chunks;
 static queue mapped_paddr_lru;
 static mutex sMutex = MUTEX_INITIALIZER("iospace_mutex");
@@ -56,14 +57,16 @@ static size_t sIOSpaceChunkSize;
 status_t
 generic_get_physical_page(phys_addr_t pa, addr_t *va, uint32 flags)
 {
-	int index;
+	phys_addr_t index = pa / sIOSpaceChunkSize;
+	if (index >= sPhysicalChunkCount)
+		return B_BAD_ADDRESS;
+
 	paddr_chunk_desc *replaced_pchunk;
 
 restart:
 	mutex_lock(&sMutex);
 
 	// see if the page is already mapped
-	index = pa / sIOSpaceChunkSize;
 	if (paddr_desc[index].va != 0) {
 		if (paddr_desc[index].ref_count++ == 0) {
 			// pull this descriptor out of the lru list
@@ -181,9 +184,9 @@ dump_iospace(int argc, char** argv)
 		// physical address descriptors
 		kprintf("I/O space physical descriptors (%p)\n", paddr_desc);
 
-		int32 max = vm_page_num_pages() / (sIOSpaceChunkSize / B_PAGE_SIZE);
+		int32 max = sPhysicalChunkCount;
 		if (argc == 3)
-			max = strtol(argv[2], NULL, 0);
+			max = min_c(max, strtol(argv[2], NULL, 0));
 
 		for (i = 0; i < max; i++) {
 			kprintf("[%03lx %p %3ld %3ld] ", i, (void *)paddr_desc[i].va,
@@ -259,20 +262,41 @@ generic_vm_physical_page_mapper_init(kernel_args *args,
 
 	*ioSpaceBase = sIOSpaceBase;
 
-	// allocate some space to hold physical page mapping info
+	// Descriptors are indexed by physical address, including holes between
+	// RAM ranges. The number of virtual slots only limits concurrent mappings.
+	uint64 end = 0;
+	for (uint32 i = 0; i < args->num_physical_memory_ranges; i++) {
+		const addr_range& range = args->physical_memory_range[i];
+		if (range.size == 0)
+			continue;
+		if (range.start > UINT64_MAX - range.size)
+			return B_BAD_VALUE;
+		end = max_c(end, range.start + range.size);
+	}
+	if (end == 0)
+		return B_BAD_VALUE;
+
+	uint64 count = (end - 1) / sIOSpaceChunkSize + 1;
+	if (count > (SIZE_MAX - (B_PAGE_SIZE - 1)) / sizeof(paddr_chunk_desc))
+		return B_BAD_VALUE;
+	sPhysicalChunkCount = count;
+
 	paddr_desc = (paddr_chunk_desc *)vm_allocate_early(args,
-		sizeof(paddr_chunk_desc) * 1024, ~0L,
+		sizeof(paddr_chunk_desc) * sPhysicalChunkCount, ~0L,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0);
 	num_virtual_chunks = sIOSpaceSize / sIOSpaceChunkSize;
 	virtual_pmappings = (paddr_chunk_desc **)vm_allocate_early(args,
 		sizeof(paddr_chunk_desc *) * num_virtual_chunks, ~0L,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0);
 
+	if (paddr_desc == NULL || virtual_pmappings == NULL)
+		return B_NO_MEMORY;
+
 	TRACE(("paddr_desc %p, virtual_pmappings %p"/*", iospace_pgtables %p"*/"\n",
 		paddr_desc, virtual_pmappings/*, iospace_pgtables*/));
 
 	// initialize our data structures
-	memset(paddr_desc, 0, sizeof(paddr_chunk_desc) * 1024);
+	memset(paddr_desc, 0, sizeof(paddr_chunk_desc) * sPhysicalChunkCount);
 	memset(virtual_pmappings, 0, sizeof(paddr_chunk_desc *) * num_virtual_chunks);
 	first_free_vmapping = 0;
 	queue_init(&mapped_paddr_lru);
@@ -293,7 +317,7 @@ generic_vm_physical_page_mapper_init_post_area(kernel_args *args)
 
 	temp = (void *)paddr_desc;
 	create_area("physical_page_mapping_descriptors", &temp, B_EXACT_ADDRESS,
-		ROUNDUP(sizeof(paddr_chunk_desc) * 1024, B_PAGE_SIZE),
+		ROUNDUP(sizeof(paddr_chunk_desc) * sPhysicalChunkCount, B_PAGE_SIZE),
 		B_ALREADY_WIRED, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 
 	temp = (void *)virtual_pmappings;

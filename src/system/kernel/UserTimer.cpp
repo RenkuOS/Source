@@ -1662,8 +1662,8 @@ _user_set_clock(clockid_t clockID, bigtime_t time)
 			return B_BAD_VALUE;
 
 		case CLOCK_REALTIME:
-			// only root may set the time
-			if (geteuid() != 0)
+			// only root may set the time, and not from within a jail
+			if (geteuid() != 0 || team_current_is_jailed())
 				return B_NOT_ALLOWED;
 
 			set_real_time_clock_usecs(time);
@@ -1700,6 +1700,8 @@ _user_set_clock(clockid_t clockID, bigtime_t time)
 				if (thread == NULL)
 					return B_BAD_VALUE;
 				BReference<Thread> threadReference(thread, true);
+				if (!team_is_visible(thread->team))
+					return B_BAD_VALUE;
 				if (thread->team == team_get_kernel_team())
 					return B_NOT_ALLOWED;
 
@@ -1723,6 +1725,8 @@ _user_set_clock(clockid_t clockID, bigtime_t time)
 			if (team == NULL)
 				return B_BAD_VALUE;
 			BReference<Team> teamReference(team, true);
+			if (!team_is_visible(team))
+				return B_BAD_VALUE;
 
 			// set the time offset
 			InterruptsSpinLocker timeLocker(team->time_lock);

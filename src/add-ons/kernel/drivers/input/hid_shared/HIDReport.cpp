@@ -166,6 +166,8 @@ HIDReport::AddMainItem(global_item_state &globalState,
 			TRACE_ALWAYS("no memory when creating report item\n");
 			break;
 		}
+		item->SetPhysical((int32)physicalMinimum, (int32)physicalMaximum,
+			globalState.unit_exponent, globalState.unit);
 
 		if (fItems.PushBack(item) == B_NO_MEMORY) {
 			TRACE_ALWAYS("no memory when growing report item list\n");

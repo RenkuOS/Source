@@ -257,6 +257,11 @@ STrap(iframe* frame)
 		}
 		case causeBreakpoint: {
 			if (SstatusReg{.val = frame->status}.spp == modeU) {
+				// The debugger path takes mutexes (install_team_debugger
+				// -> get_locked_port); calling it with interrupts still off
+				// from trap entry panics, so any user ebreak (e.g. Chromium's
+				// IMMEDIATE_CRASH) took the whole system down.
+				enable_interrupts();
 				user_debug_breakpoint_hit(false);
 			} else {
 				panic("hit kernel breakpoint");

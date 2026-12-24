@@ -1,0 +1,10 @@
+SubDir HAIKU_TOP src add-ons kernel busses i2c tegra ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders i2c ;
+UsePrivateKernelHeaders ;
+
+KernelAddon tegra_i2c :
+	tegra_i2c.cpp
+;

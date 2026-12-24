@@ -215,7 +215,7 @@ PPPoEAddon::CreateView()
 {
 	if(!fPPPoEView) {
 		float width;
-		if(!Addons()->FindFloat(DUN_DEVICE_VIEW_WIDTH, &width))
+		if(Addons()->FindFloat(DUN_DEVICE_VIEW_WIDTH, &width) != B_OK)
 			width = 270;
 				// default value
 

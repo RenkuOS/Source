@@ -114,6 +114,59 @@ VMAddressSpace::~VMAddressSpace()
 }
 
 
+/*!	Counts a lock on another team's address space for the current thread.
+	The OOM killer's victim can't die while another thread holds its address
+	space, so such a thread must not wait for the victim's memory (see
+	oom_killer_reclaim_deadline()).
+*/
+static inline void
+count_foreign_lock(const VMAddressSpace* space, int32 delta)
+{
+	Thread* thread = thread_get_current_thread();
+	if (thread != NULL && thread->team != NULL
+		&& space->ID() != thread->team->id
+		&& space->ID() != VMAddressSpace::KernelID()) {
+		thread->foreign_address_space_locks += delta;
+	}
+}
+
+
+status_t
+VMAddressSpace::ReadLock()
+{
+	const status_t status = rw_lock_read_lock(&fLock);
+	if (status == B_OK)
+		count_foreign_lock(this, 1);
+	return status;
+}
+
+
+void
+VMAddressSpace::ReadUnlock()
+{
+	count_foreign_lock(this, -1);
+	rw_lock_read_unlock(&fLock);
+}
+
+
+status_t
+VMAddressSpace::WriteLock()
+{
+	const status_t status = rw_lock_write_lock(&fLock);
+	if (status == B_OK)
+		count_foreign_lock(this, 1);
+	return status;
+}
+
+
+void
+VMAddressSpace::WriteUnlock()
+{
+	count_foreign_lock(this, -1);
+	rw_lock_write_unlock(&fLock);
+}
+
+
 /*!	Returns whether the current thread holds the write lock exactly once, and
 	no read lock besides it, so that WriteUnlock() really unlocks it.
 */
@@ -225,6 +278,7 @@ VMAddressSpace::Create(team_id teamID, addr_t base, size_t size, bool kernel,
 
 	// add the aspace to the global hash table
 	rw_lock_write_lock(&sAddressSpaceTableLock);
+	ASSERT(addressSpace->ID() >= 0);
 	sAddressSpaceTable.InsertUnchecked(addressSpace);
 	rw_lock_write_unlock(&sAddressSpaceTableLock);
 
@@ -314,15 +368,14 @@ VMAddressSpace::DebugGet(team_id teamID)
 /*static*/ void
 VMAddressSpace::_DeleteIfUnreferenced(team_id id)
 {
-	rw_lock_write_lock(&sAddressSpaceTableLock);
-
 	bool remove = false;
+
+	rw_lock_write_lock(&sAddressSpaceTableLock);
 	VMAddressSpace* addressSpace = sAddressSpaceTable.Lookup(id);
 	if (addressSpace != NULL && addressSpace->fRefCount == 0) {
 		sAddressSpaceTable.RemoveUnchecked(addressSpace);
 		remove = true;
 	}
-
 	rw_lock_write_unlock(&sAddressSpaceTableLock);
 
 	if (remove)

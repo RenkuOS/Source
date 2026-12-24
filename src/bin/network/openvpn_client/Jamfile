@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src bin network openvpn_client ;
+
+UsePrivateHeaders net ;
+
+Application openvpn_client :
+	openvpn_client.cpp
+	: be libbnetapi.so [ TargetLibstdc++ ]
+;

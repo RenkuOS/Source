@@ -392,9 +392,16 @@ UdpDomainSupport::ConnectEndpoint(UdpEndpoint *endpoint,
 		if (routeToDestination) {
 			// stay bound to current local port, if any.
 			uint16 port = endpoint->LocalAddress().Port();
-			status = endpoint->LocalAddress().SetTo(
-				routeToDestination->interface_address->local);
+			net_interface_address* sourceAddress
+				= gDatalinkModule->select_source_address(routeToDestination,
+					address);
+			const sockaddr* source = sourceAddress != NULL
+				? sourceAddress->local
+				: routeToDestination->interface_address->local;
+			status = endpoint->LocalAddress().SetTo(source);
 			endpoint->LocalAddress().SetPort(port);
+			if (sourceAddress != NULL)
+				gDatalinkModule->put_interface_address(sourceAddress);
 			gDatalinkModule->put_route(fDomain, routeToDestination);
 			if (status < B_OK)
 				return status;
@@ -1248,6 +1255,23 @@ status_t
 UdpEndpoint::DeliverData(net_buffer *_buffer)
 {
 	TRACE_EP("DeliverData(%p [%" B_PRIu32 " bytes])", _buffer, _buffer->size);
+
+	// The network layer hands a multicast datagram to every socket that
+	// joined its group on the interface, as it knows nothing of ports. The
+	// datagram is for this socket only if it is bound to the port the
+	// datagram was sent to, and either to the group's address or to none.
+	{
+		NetBufferHeaderReader<udp_header> bufferHeader(_buffer);
+		if (bufferHeader.Status() != B_OK)
+			return bufferHeader.Status();
+
+		if (!IsActive()
+			|| LocalAddress().Port() != bufferHeader.Data().destination_port
+			|| (!LocalAddress().IsEmpty(false)
+				&& !LocalAddress().EqualTo(_buffer->destination, false))) {
+			return B_OK;
+		}
+	}
 
 	net_buffer *buffer = gBufferModule->clone(_buffer, false);
 	if (buffer == NULL)

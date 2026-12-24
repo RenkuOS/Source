@@ -71,8 +71,13 @@ BasicTerminalBuffer::_HistoryLineAt(int32 index, TerminalLine* lineBuffer) const
 	if (index >= fHeight)
 		return NULL;
 
-	if (index < 0 && fHistory != NULL)
+	// A line above the screen is a history line. The alternate screen has
+	// no history, but the view can still be scrolled up from before it came.
+	if (index < 0) {
+		if (fHistory == NULL)
+			return NULL;
 		return fHistory->GetTerminalLineAt(-index - 1, lineBuffer);
+	}
 
 	return _LineAt(index + fHeight);
 }
@@ -1729,6 +1734,8 @@ BasicTerminalBuffer::_PreviousChar(TermPos& pos, UTF8Char& c) const
 
 	TerminalLine* lineBuffer = ALLOC_LINE_ON_STACK(fWidth);
 	TerminalLine* line = _HistoryLineAt(pos.y, lineBuffer);
+	if (line == NULL && pos.x >= 0)
+		return false;
 
 	while (true) {
 		if (pos.x < 0) {

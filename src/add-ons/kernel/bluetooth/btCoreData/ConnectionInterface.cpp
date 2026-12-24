@@ -27,6 +27,9 @@ HciConnection::HciConnection(hci_id hid)
 {
 	mutex_init(&fLock, "HciConnection");
 	Hid = hid;
+	// a connection made by ACL data before its connection complete event
+	// has no device yet
+	ndevice = NULL;
 	fNextIdent = L2CAP_FIRST_CID;
 
 	// TODO: This doesn't really belong here...

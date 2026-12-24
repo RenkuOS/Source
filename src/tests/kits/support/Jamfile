@@ -2,6 +2,8 @@ SubDir HAIKU_TOP src tests kits support ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
+UsePrivateHeaders support ;
+
 UnitTestLib libsupporttest.so
 	: SupportKitTestAddon.cpp
 		ArchivableTest.cpp
@@ -12,6 +14,8 @@ UnitTestLib libsupporttest.so
 		ByteOrderTest.cpp
 
 		DateTimeTest.cpp
+
+		JobDependencyTest.cpp
 
 		LockerConcurrencyTest.cpp
 		LockerConstructionTest.cpp
@@ -49,8 +53,7 @@ UnitTestLib libsupporttest.so
 	: be [ TargetLibstdc++ ] libsupporttest_RemoteTestObject.so
 ;
 
-UsePrivateHeaders support ;
-
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
+SimpleTest buffer_io_test : buffer_io_test.cpp : be ;
 
 SubInclude HAIKU_TOP src tests kits support remoteobjectdef ;

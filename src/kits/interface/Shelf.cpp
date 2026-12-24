@@ -1176,10 +1176,6 @@ BShelf::_InitData(BEntry *entry, BDataIO *stream, BView *view,
 
 			SetAllowsZombies(allowZombies);
 
-			int32 genCount;
-			if (!archive.FindInt32("_sg_cnt", &genCount))
-				genCount = 1;
-
 			BMessage replicant;
 			for (int32 i = 0; archive.FindMessage("replicant", i, &replicant)
 				== B_OK; i++) {
@@ -1194,6 +1190,13 @@ BShelf::_InitData(BEntry *entry, BDataIO *stream, BView *view,
 						// changed to take always ownership on the message.
 						deleter.Detach();
 					}
+			}
+
+			// Loading replicants has already assigned IDs starting at 1.
+			int32 genCount;
+			if (archive.FindInt32("_sg_cnt", &genCount) == B_OK
+				&& genCount > 0 && (uint32)genCount > fGenCount) {
+				fGenCount = genCount;
 			}
 		}
 	}

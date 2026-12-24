@@ -6,11 +6,40 @@
 
 #include <string.h>
 
+#include <ATACommands.h>
+
 #include "sata_request.h"
 #include "scsi_cmds.h"
 
 
 #define FIS_TYPE_REGISTER_HOST_TO_DEVICE 0x27
+
+
+/*!	Reports a failed command to the SCSI layer: without sense data, it takes
+	the command for one that succeeded.
+*/
+static void
+set_sense(scsi_ccb* ccb, uint8 key, uint16 codeQualifier)
+{
+	ccb->subsys_status = SCSI_REQ_CMP_ERR;
+	ccb->device_status = SCSI_STATUS_CHECK_CONDITION;
+
+	if ((ccb->flags & SCSI_DIS_AUTOSENSE) != 0)
+		return;
+
+	scsi_sense sense;
+	memset(&sense, 0, sizeof(sense));
+	sense.error_code = SCSIS_CURR_ERROR;
+	sense.sense_key = key;
+	sense.add_sense_length = sizeof(sense) - 7;
+	sense.asc = codeQualifier >> 8;
+	sense.ascq = codeQualifier & 0xff;
+
+	const size_t senseLength = min_c(sizeof(ccb->sense), sizeof(sense));
+	memcpy(ccb->sense, &sense, senseLength);
+	ccb->sense_resid = SCSI_MAX_SENSE_SIZE - senseLength;
+	ccb->subsys_status |= SCSI_AUTOSNS_VALID;
+}
 
 
 sata_request::sata_request()
@@ -151,22 +180,37 @@ sata_request::Finish(int tfd, size_t bytesTransfered)
 
 				fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
 			} else {
-				// TODO ATA error handling goes here
-/*
-				// TODO check ABORT bit if this is useful
-				if ((tfd >> 8) & 0x04) { // ABRT
-					fCcb->subsys_status = SCSI_REQ_ABORTED;
-				} else {
-					fCcb->device_status = SCSI_STATUS_CHECK_CONDITION;
-					fCcb->subsys_status |= SCSI_AUTOSNS_VALID;
-					fCcb->sense_resid = 0; //FIXME
-					scsi_sense *sense = (scsi_sense *)fCcb->sense;
-					sense->error_code = SCSIS_CURR_ERROR;
-					sense->sense_key = error >> 4;
-					sense->asc = 0;
-					sense->ascq = 0;
+				// Report the errors of reads and writes as the ATA bus manager
+				// does. Those of other commands are still not reported: some
+				// devices fail commands they do not support, such as a flush.
+				const uint8 command = fFis[2];
+				const uint8 error = (tfd >> 8) & 0xff;
+				const bool isWrite = command == ATA_COMMAND_WRITE_DMA
+					|| command == ATA_COMMAND_WRITE_DMA_EXT;
+				if (isWrite || command == ATA_COMMAND_READ_DMA
+					|| command == ATA_COMMAND_READ_DMA_EXT) {
+					if ((error & ATA_ERROR_INTERFACE_CRC) != 0) {
+						set_sense(fCcb, SCSIS_KEY_HARDWARE_ERROR,
+							SCSIS_ASC_LUN_COM_CRC);
+					} else if (isWrite
+						&& (error & ATA_ERROR_WRITE_PROTECTED) != 0) {
+						set_sense(fCcb, SCSIS_KEY_DATA_PROTECT,
+							SCSIS_ASC_WRITE_PROTECTED);
+					} else if (!isWrite
+						&& (error & ATA_ERROR_UNCORRECTABLE) != 0) {
+						set_sense(fCcb, SCSIS_KEY_MEDIUM_ERROR,
+							SCSIS_ASC_UNREC_READ_ERR);
+					} else if ((error & ATA_ERROR_INVALID_ADDRESS) != 0) {
+						set_sense(fCcb, SCSIS_KEY_MEDIUM_ERROR,
+							SCSIS_ASC_RANDOM_POS_ERROR);
+					} else if ((error & ATA_ERROR_ABORTED) != 0) {
+						set_sense(fCcb, SCSIS_KEY_ABORTED_COMMAND,
+							SCSIS_ASC_NO_SENSE);
+					} else {
+						set_sense(fCcb, SCSIS_KEY_HARDWARE_ERROR,
+							SCSIS_ASC_INTERNAL_FAILURE);
+					}
 				}
-*/
 			}
 		}
 		gSCSI->finished(fCcb, 1);

@@ -16,14 +16,16 @@
 
 
 // The bounded per-port retry/power-cycle backoff below is enabled on x86,
-// 32- and 64-bit. It was written for the early-boot behaviour of old
-// 32-bit-only machines (the Sony VAIO P's Intel SCH companions and its
-// EC-powered internal devices); on x86_64 it stops a device that keeps
-// failing setup from being reset several times a second for as long as it
-// stays plugged in. Those are the only places it has been exercised; every
-// other architecture keeps servicing a failing port on every poll, exactly
-// as before. The compiler drops the guarded code entirely.
-#if defined(__i386__) || defined(__x86_64__)
+// 32- and 64-bit, and on 32-bit ARM. It was written for the early-boot
+// behaviour of old 32-bit-only machines (the Sony VAIO P's Intel SCH
+// companions and its EC-powered internal devices); on x86_64 it stops a
+// device that keeps failing setup from being reset several times a second
+// for as long as it stays plugged in, and so it does on ARM (the internal
+// camera of the Toshiba AC100). Those are the only places it has been
+// exercised; every other architecture keeps servicing a failing port on
+// every poll, exactly as before. The compiler drops the guarded code
+// entirely.
+#if defined(__i386__) || defined(__x86_64__) || defined(__arm__)
 static const bool kBoundedPortRetries = true;
 #else
 static const bool kBoundedPortRetries = false;
@@ -180,8 +182,17 @@ Hub::Hub(Object *parent, int8 hubAddress, uint8 hubPort,
 		TRACE_ALWAYS("SuperSpeed hub depth set to %u\n", hubDepth);
 	}
 
-	usb_interface_list *list = Configuration()->interface;
-	Object *object = GetStack()->GetObject(list->active->endpoint[0].handle);
+	// The first interface may be missing if the device described it with
+	// an invalid interface number.
+	const usb_configuration_info *configuration = Configuration();
+	usb_interface_list *list = configuration != NULL
+		&& configuration->interface_count > 0
+		? configuration->interface : NULL;
+	Object *object = NULL;
+	if (list != NULL && list->active != NULL
+		&& list->active->endpoint_count > 0) {
+		object = GetStack()->GetObject(list->active->endpoint[0].handle);
+	}
 	if (object != NULL && (object->Type() & USB_OBJECT_INTERRUPT_PIPE) != 0) {
 		fInterruptPipe = (InterruptPipe *)object;
 		fInterruptPipe->QueueInterrupt(fInterruptStatus,
@@ -576,8 +587,12 @@ Hub::Explore(change_item **changeList)
 						hubPort = i + 1;
 					}
 
+					// The hub address and port above tell where the
+					// transaction translator of the device is. The port
+					// the device is attached to is passed on its own, as
+					// it is another one behind a full or low speed hub.
 					Device *newDevice = GetBusManager()->AllocateDevice(this,
-						hubAddress, hubPort, speed);
+						hubAddress, hubPort, i + 1, speed);
 
 					if (newDevice) {
 						newDevice->Changed(changeList, true);

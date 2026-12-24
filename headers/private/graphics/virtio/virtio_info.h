@@ -31,6 +31,13 @@ struct virtio_gpu_shared_info {
 
 	uint32			max_width;			// the framebuffer's size, which
 	uint32			max_height;			// limits the display modes
+
+	int32			damage_reporting;	// set by the accelerant, see
+	int32			damage_sequence;	// accelerant_set_damage_reporting
+	int32			present_gen;		// seqlock (odd while updating)
+	uint64			present_sequence;
+	bigtime_t		present_time;
+	bigtime_t		refresh_interval;
 };
 
 //----------------- ioctl() interface ----------------

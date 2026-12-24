@@ -271,6 +271,12 @@ extern status_t		_get_team_info(team_id id, team_info *info, size_t size);
 extern status_t		_get_next_team_info(int32 *cookie, team_info *info,
 						size_t size);
 
+/* Puts the current team into a new jail. Irreversible; only the main thread
+   may call it, and teams created afterwards inherit the jail. Teams created
+   before the call are not moved into it. A jailed team only sees and signals
+   teams in the same jail, and may not perform system-wide operations. */
+extern status_t		enter_team_jail(void);
+
 #define get_team_info(id, info) \
 	_get_team_info((id), (info), sizeof(*(info)))
 
@@ -542,7 +548,18 @@ enum cpu_vendor {
 	B_CPU_VENDOR_SIFIVE,
 	B_CPU_VENDOR_ARM,
 	B_CPU_VENDOR_APPLE,
-	B_CPU_VENDOR_QUALCOMM
+	B_CPU_VENDOR_QUALCOMM,
+	B_CPU_VENDOR_BROADCOM,
+	B_CPU_VENDOR_CAVIUM,
+	B_CPU_VENDOR_DEC,
+	B_CPU_VENDOR_HISILICON,
+	B_CPU_VENDOR_INFINEON,
+	B_CPU_VENDOR_FREESCALE,
+	B_CPU_VENDOR_NVIDIA,
+	B_CPU_VENDOR_APM,
+	B_CPU_VENDOR_MARVELL,
+	B_CPU_VENDOR_AMPERE,
+	B_CPU_VENDOR_MICROSOFT
 };
 
 typedef struct {

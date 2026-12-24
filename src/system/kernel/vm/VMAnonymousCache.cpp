@@ -56,6 +56,7 @@
 #include <vm/vm_page.h>
 #include <vm/vm_priv.h>
 #include <vm/VMAddressSpace.h>
+#include <vm/swap_discard.h>
 
 #include "IORequest.h"
 
@@ -94,6 +95,8 @@ struct swap_file : DoublyLinkedListLinkImpl<swap_file> {
 	swap_addr_t		first_slot;
 	swap_addr_t		last_slot;
 	radix_bitmap*	bmp;
+	swap_discard_hook discard;
+		// told about freed slots, if the device asked for it
 };
 
 struct swap_hash_key {
@@ -339,6 +342,10 @@ swap_slot_dealloc(swap_addr_t slotIndex, uint32 count)
 	swap_file* swapFile = find_swap_file(slotIndex);
 	slotIndex -= swapFile->first_slot;
 	radix_bitmap_dealloc(swapFile->bmp, slotIndex, count);
+	if (swapFile->discard.discard != NULL) {
+		swapFile->discard.discard(swapFile->discard.cookie,
+			(off_t)slotIndex * B_PAGE_SIZE, (off_t)count * B_PAGE_SIZE);
+	}
 	mutex_unlock(&sSwapFileListLock);
 }
 
@@ -1122,9 +1129,12 @@ VMAnonymousCache::Fault(struct VMAddressSpace* aspace, off_t offset)
 				return B_BAD_HANDLER;
 
 			// try to commit additional memory
-			int priority = aspace == VMAddressSpace::Kernel()
-				? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
-			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority, 0) != B_OK) {
+			// A user fault waits for the OOM killer to make room, as
+			// creating an area does.
+			const bool kernel = aspace == VMAddressSpace::Kernel();
+			int priority = kernel ? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
+			if (vm_try_reserve_memory_or_swap(B_PAGE_SIZE, priority,
+					kernel ? 0 : 1000000) != B_OK) {
 				dprintf("%p->VMAnonymousCache::Fault(): Failed to "
 					"reserve %d bytes of RAM.\n", this, (int)B_PAGE_SIZE);
 				return B_NO_MEMORY;
@@ -1535,7 +1545,17 @@ swap_file_add(const char* path)
 		return B_BAD_VALUE;
 	}
 
-	if (st.st_size < B_PAGE_SIZE) {
+	// devfs gives a device a size only once it has a partition: ask a device
+	// that the disk device manager hasn't scanned yet, like zram at boot.
+	off_t size = st.st_size;
+	device_geometry geometry;
+	if (size == 0 && S_ISCHR(st.st_mode)
+		&& ioctl(fd, B_GET_GEOMETRY, &geometry, sizeof(geometry)) == 0) {
+		size = (off_t)geometry.head_count * geometry.cylinder_count
+			* geometry.sectors_per_track * geometry.bytes_per_sector;
+	}
+
+	if (size < B_PAGE_SIZE) {
 		close(fd);
 		return B_BAD_VALUE;
 	}
@@ -1560,8 +1580,13 @@ swap_file_add(const char* path)
 	swap->fd = fd;
 	swap->vnode = node;
 	swap->cookie = descriptor->cookie;
+	swap->discard = swap_discard_hook();
+	if (ioctl(fd, B_GET_SWAP_DISCARD_HOOK, &swap->discard,
+			sizeof(swap->discard)) != 0) {
+		swap->discard = swap_discard_hook();
+	}
 
-	uint32 pageCount = st.st_size >> PAGE_SHIFT;
+	uint32 pageCount = size >> PAGE_SHIFT;
 	swap->bmp = radix_bitmap_create(pageCount);
 	if (swap->bmp == NULL) {
 		delete swap;

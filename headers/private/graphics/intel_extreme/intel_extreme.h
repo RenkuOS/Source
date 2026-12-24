@@ -1110,6 +1110,11 @@ struct intel_brightness_legacy {
 #define INTEL_DIGITAL_PORT_C			(0x1160 | REGS_SOUTH_TRANSCODER_PORT)
 #define INTEL_DIGITAL_LVDS_PORT			(0x1180 | REGS_SOUTH_TRANSCODER_PORT)
 
+// G4X/Valleyview hot plug status; bits 29 to 27 are the live HPD level of
+// the HDMI ports B, C and D
+#define INTEL_PORT_HOTPLUG_STATUS		(0x1114 | REGS_SOUTH_TRANSCODER_PORT)
+#define PORT_HOTPLUG_LIVE_STATUS(port)	(1UL << (29 - (port)))
+
 #define INTEL_HDMI_PORT_B				(0x1140 | REGS_SOUTH_TRANSCODER_PORT)
 #define INTEL_HDMI_PORT_C				(0x1160 | REGS_SOUTH_TRANSCODER_PORT)
 
@@ -1580,9 +1585,12 @@ struct intel_brightness_legacy {
 // "south" part of the PCH, with a simplified register layout.
 #define PCH_BLC_PWM_CTL2				(0x8250 | REGS_NORTH_SHARED) // Linux BLC_PWM_CPU_CTL2
 #define PCH_BLC_PWM_CTL					(0x8254 | REGS_NORTH_SHARED) // Linux BLC_PWM_CPU_CTL
+#define BLM_CPU_PWM_ENABLE				(1u << 31)
 
-// Kaby Lake/Sunrisepoint
+// Lynxpoint / Sunrisepoint / Kaby Lake PCH PWM registers
 #define BLC_PWM_PCH_CTL1				(0x8250 | REGS_SOUTH_SHARED) // Enable with bit 31
+#define BLM_PCH_PWM_ENABLE				(1u << 31)
+#define BLM_PCH_OVERRIDE_ENABLE			(1u << 30)
 #define BLC_PWM_PCH_CTL2				(0x8254 | REGS_SOUTH_SHARED) // Duty Cycle and Period
 
 // Devices after Cannonlake have a new register layout, with separate registers for the period

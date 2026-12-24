@@ -94,6 +94,8 @@ private:
 			status_t	_FlushAudioFramesFromDecoderBuffer();
 			void		_UpdateMediaHeaderForAudioFrame();
 
+			void		_SetExtraData(const void* data, size_t size);
+
 			status_t	_DecodeNextVideoFrame();
 			void		_ApplyEssentialVideoContainerPropertiesToContext();
 			status_t	_LoadNextChunkIfNeededAndAssignStartTime();
@@ -154,6 +156,10 @@ private:
 			int					fBlockAlign;
 
 			color_space			fOutputColorSpace;
+			int32				fOutputWidth;
+			int32				fOutputHeight;
+									// video only: set on first frame
+
 			int32				fOutputFrameCount;
 			float				fOutputFrameRate;
 									// only for audio streams
@@ -162,6 +168,15 @@ private:
 			int					fInputFrameSize;
 									// sample size * channel count
 									// or just sample size for planar formats
+			int					fOutputChannelCount;
+			AVSampleFormat		fOutputSampleFormat;
+									// of the decoded audio frames, as
+									// negotiated; the channel count is 0
+									// until then
+			AVPixelFormat		fDecodedPixelFormat;
+									// of the decoded video frames, taken
+									// from the first one with fOutputWidth
+									// and fOutputHeight
 
 			uint8_t*			fChunkBuffer;
 			size_t				fChunkBufferSize;

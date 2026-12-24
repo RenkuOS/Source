@@ -19,6 +19,7 @@
 #include <arch/smp.h>
 #include <boot/kernel_args.h>
 #include <device_manager.h>
+#include <driver_settings.h>
 #include <kscheduler.h>
 #include <interrupt_controller.h>
 #include <ksyscalls.h>
@@ -90,13 +91,21 @@ arch_int_disable_io_interrupt(int32 irq)
 }
 
 
+// "arm_spread_interrupts false" in the kernel settings keeps all device
+// interrupts on the boot CPU
+static bool sSpreadInterrupts = true;
+
+
 /* arch_int_*_interrupts() and friends are in arch_asm.S */
 
 int32
 arch_int_assign_to_cpu(int32 irq, int32 cpu)
 {
-	// Not yet supported.
-	return 0;
+	InterruptController *ic = InterruptController::Get();
+	if (ic == NULL || !sSpreadInterrupts)
+		return 0;
+
+	return ic->AssignToCpu(irq, cpu);
 }
 
 
@@ -140,6 +149,17 @@ arch_int_init(kernel_args *args)
 }
 
 
+/*!	The exception setup of the other CPUs, once the boot CPU did
+	arch_int_init(): their own exception mode stacks, and the vector page.
+*/
+void
+arch_int_init_secondary_cpu(int32 cpu)
+{
+	arm_vector_init(cpu);
+	arm_set_sctlr(arm_get_sctlr() | SCTLR_HIGH_VECTORS);
+}
+
+
 status_t
 arch_int_init_post_vm(kernel_args *args)
 {
@@ -154,8 +174,12 @@ arch_int_init_post_vm(kernel_args *args)
 		panic("user vector page @ %p could not be created (%x)!",
 			sUserVectorPageAddress, sUserVectorPageArea);
 
+	// The GICv1 of Cortex-A9 MPCore (e.g. Tegra 2) is programmed the same way
+	// for everything the GICv2 driver uses
 	if (strncmp(args->arch_args.interrupt_controller.kind, INTC_KIND_GICV2,
-		sizeof(args->arch_args.interrupt_controller.kind)) == 0) {
+			sizeof(args->arch_args.interrupt_controller.kind)) == 0
+		|| strncmp(args->arch_args.interrupt_controller.kind, INTC_KIND_GICV1,
+			sizeof(args->arch_args.interrupt_controller.kind)) == 0) {
 		InterruptController *ic = new(std::nothrow) GICv2InterruptController(
 			args->arch_args.interrupt_controller.regs1.start,
 			args->arch_args.interrupt_controller.regs2.start);
@@ -182,6 +206,11 @@ arch_int_init_post_vm(kernel_args *args)
 	} else {
 		panic("No interrupt controllers found!\n");
 	}
+
+	void* settings = load_driver_settings("kernel");
+	sSpreadInterrupts = get_driver_boolean_parameter(settings,
+		"arm_spread_interrupts", true, true);
+	unload_driver_settings(settings);
 
 	return B_OK;
 }

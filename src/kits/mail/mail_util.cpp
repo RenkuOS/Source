@@ -474,8 +474,9 @@ rfc2047_to_utf8(char **bufp, size_t *bufLen, size_t strLen)
 		srcLen = !base64encoded ? decode_qp(src, src, srcLen, 1)
 			: decode_base64(src, src, srcLen);
 
-		// allocate space for the converted text
-		int32 dstLen = end-string + *bufLen-strLen;
+		// allocate space for the converted text; keep one byte of *bufLen
+		// free for the terminating NUL that is moved along with the rest
+		int32 dstLen = end-string + *bufLen-strLen - 1;
 		char *dst = (char*)malloc(dstLen);
 		int32 cvLen = srcLen;
 		int32 convState = 0;
@@ -1330,6 +1331,15 @@ ParseDateWithTimeZone(const char *DateString)
 			if (zonePntr < tempDateString)
 				return -1; // Empty string.
 		}
+	}
+
+	// RFC 2822 obsolete zone "UT" (universal time), which parsedate() does
+	// not know: make it "GMT".
+	size_t length = strlen(tempDateString);
+	if (length >= 3 && isspace(tempDateString[length - 3])
+		&& strcasecmp(tempDateString + length - 2, "UT") == 0
+		&& length + 1 < sizeof(tempDateString)) {
+		strcpy(tempDateString + length - 2, "GMT");
 	}
 
 	// Look for a numeric time zone like  Tue, 30 Dec 2003 05:01:40 +0000

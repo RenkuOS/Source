@@ -25,7 +25,7 @@ add_to(KPPPInterface& mainInterface, KPPPInterface *subInterface,
 	driver_parameter *settings, ppp_module_key_type type)
 {
 	if (type != PPP_AUTHENTICATOR_KEY_TYPE)
-		return B_ERROR;
+		return false;
 
 	PAP *pap;
 	bool success;

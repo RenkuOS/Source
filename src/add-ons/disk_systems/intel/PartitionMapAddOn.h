@@ -64,6 +64,11 @@ public:
 	virtual	status_t			GetParameterEditor(
 									B_PARAMETER_EDITOR_TYPE type,
 									BPartitionParameterEditor** editor);
+	virtual	status_t			ValidateResizeChild(
+									const BMutablePartition* child,
+									off_t* size);
+	virtual	status_t			ResizeChild(BMutablePartition* child,
+									off_t size);
 	virtual	status_t			ValidateCreateChild(off_t* offset,
 									off_t* size, const char* type,
 									BString* name, const char* parameters);

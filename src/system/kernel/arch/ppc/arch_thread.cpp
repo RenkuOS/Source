@@ -118,46 +118,17 @@ void
 arch_thread_init_kthread_stack(Thread* thread, void* _stack, void* _stackTop,
 	void (*function)(void*), const void* data)
 {
-#if 0
-	addr_t *kstack = (addr_t *)t->kernel_stack_base;
-	addr_t *kstackTop = (addr_t *)t->kernel_stack_top;
+	// Leave an aligned, terminating linkage frame below the cloned data.
+	addr_t* stack = (addr_t*)ROUNDDOWN((addr_t)_stackTop, 16) - 4;
 
-	// clear the kernel stack
-#ifdef DEBUG_KERNEL_STACKS
-#	ifdef STACK_GROWS_DOWNWARDS
-	memset((void *)((addr_t)kstack + KERNEL_STACK_GUARD_PAGES * B_PAGE_SIZE), 0,
-		KERNEL_STACK_SIZE);
-#	else
-	memset(kstack, 0, KERNEL_STACK_SIZE);
-#	endif
-#else
-	memset(kstack, 0, KERNEL_STACK_SIZE);
-#endif
-
-	// space for frame pointer and return address, and stack frames must be
-	// 16 byte aligned
-	kstackTop -= 2;
-	kstackTop = (addr_t*)((addr_t)kstackTop & ~0xf);
-
-	// LR, CR, r2, r13-r31, f13-f31, as pushed by ppc_context_switch()
-	kstackTop -= 22 + 2 * 19;
-
-	// let LR point to ppc_kernel_thread_root()
-	kstackTop[0] = (addr_t)&ppc_kernel_thread_root;
-
-	// the arguments of ppc_kernel_thread_root() are the functions to call,
-	// provided in registers r13-r15
-	kstackTop[3] = (addr_t)entry_func;
-	kstackTop[4] = (addr_t)start_func;
-	kstackTop[5] = (addr_t)exit_func;
-
-	// save this stack position
-	t->arch_info.sp = (void *)kstackTop;
-
-	return B_OK;
-#else
-	panic("arch_thread_init_kthread_stack(): Implement me!");
-#endif
+	// Match ppc_context_switch(): LR, CR, r2, r13-r31, f13-f31.
+	const size_t registerCount = 22 + 2 * 19;
+	stack -= registerCount;
+	memset(stack, 0, (registerCount + 4) * sizeof(addr_t));
+	stack[0] = (addr_t)&ppc_kernel_thread_root;
+	stack[3] = (addr_t)function;
+	stack[4] = (addr_t)data;
+	thread->arch_info.sp = stack;
 }
 
 

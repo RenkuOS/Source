@@ -62,6 +62,31 @@ arch_handle_fdt(const void* fdt, int node)
 			if (!(fdt_getprop(fdt, node, "mmu-type", NULL) != NULL))
 				return;
 
+			// Skip harts whose base ISA has no F or D extension. The kernel
+			// needs both. Older JH7110 device trees, such as the one in the
+			// 2023 Milk-V Mars firmware, list the S7 monitor core (hart 0,
+			// rv64imac) as an "okay" cpu with an mmu-type. Starting it traps
+			// in OpenSBI right after ExitBootServices().
+			int isaLength;
+			const char* isa = (const char*)fdt_getprop(fdt, node, "riscv,isa",
+				&isaLength);
+			if (isa != NULL && isaLength > 4 && strncmp(isa, "rv64", 4) == 0) {
+				bool hasF = false;
+				bool hasD = false;
+				for (const char* c = isa + 4; c < isa + isaLength && *c != '\0'
+						&& *c != '_'; c++) {
+					if (*c == 'f' || *c == 'g')
+						hasF = true;
+					if (*c == 'd' || *c == 'g')
+						hasD = true;
+				}
+				if (!hasF || !hasD) {
+					dprintf("cpu %s: ISA \"%s\" has no F/D, skipped\n", name,
+						isa);
+					return;
+				}
+			}
+
 			platform_cpu_info* info;
 			arch_smp_register_cpu(&info);
 			if (info == NULL)

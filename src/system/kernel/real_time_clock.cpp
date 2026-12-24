@@ -16,6 +16,7 @@
 #include <real_time_clock.h>
 #include <real_time_data.h>
 #include <syscalls.h>
+#include <team.h>
 #include <thread.h>
 
 #include <stdlib.h>
@@ -242,7 +243,7 @@ _user_system_time(void)
 status_t
 _user_set_real_time_clock(bigtime_t time)
 {
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	set_real_time_clock_usecs(time);
@@ -255,7 +256,7 @@ _user_set_timezone(int32 timezoneOffset, const char *name, size_t nameLength)
 {
 	bigtime_t offset = (bigtime_t)timezoneOffset * 1000000LL;
 
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	TRACE(("old system_time_offset %lld old %lld new %lld gmt %d\n",
@@ -316,7 +317,7 @@ _user_set_real_time_clock_is_gmt(bool isGMT)
 {
 	// store previous value
 	bool wasGMT = sIsGMT;
-	if (geteuid() != 0)
+	if (geteuid() != 0 || team_current_is_jailed())
 		return B_NOT_ALLOWED;
 
 	sIsGMT = isGMT;

@@ -12,6 +12,7 @@
 #define kNetServerSignature		"application/x-vnd.haiku-net_server"
 
 #define kMsgConfigureInterface		'COif'
+#define kMsgDisableInterface		'DSif'
 #define kMsgAutoConfigureFailed		'COaf'
 #define kMsgConfigureResolver		'COrs'
 #define kMsgCountPersistentNetworks	'CPnw'

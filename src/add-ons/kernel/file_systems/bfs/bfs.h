@@ -417,6 +417,44 @@ small_data::IsLast(const bfs_inode* inode) const
 		+ inode->InodeSize() - sizeof(small_data) || name_size == 0;
 }
 
+
+/*!	When a volume grows, the journal gives up blocks at its front to the
+	block bitmap, but it keeps at least this many: a transaction larger
+	than the journal fails.
+*/
+static const int32 kMinGrownLogBlocks = 1024;
+
+
+/*!	Returns the largest number of blocks the volume of \a superBlock can
+	grow to.
+
+	The block bitmap starts right after the superblock and must stay in one
+	piece, and every BFS implementation expects the journal right after the
+	bitmap, reserved together with it. So a bitmap that needs more blocks
+	takes them from the front of the journal, which gets shorter by as much
+	while its end stays where it is. That keeps the volume readable by any
+	BFS, but limits how far it can grow.
+*/
+inline off_t
+bfs_max_grown_blocks(const disk_super_block& superBlock)
+{
+	const uint32 bitsPerBlock = superBlock.BlockSize() * 8;
+	const off_t bitmapBlocks = (superBlock.NumBlocks() + bitsPerBlock - 1)
+		/ bitsPerBlock;
+	const block_run log = superBlock.log_blocks;
+	const off_t logStart = ((off_t)log.AllocationGroup()
+		<< superBlock.AllocationGroupShift()) + log.Start();
+
+	off_t spareLogBlocks = 0;
+	if (logStart == 1 + bitmapBlocks) {
+		spareLogBlocks = log.Length()
+			- (log.Length() < kMinGrownLogBlocks
+				? log.Length() : kMinGrownLogBlocks);
+	}
+
+	return (bitmapBlocks + spareLogBlocks) * bitsPerBlock;
+}
+
 #ifdef _BOOT_MODE
 }	// namespace BFS
 #endif

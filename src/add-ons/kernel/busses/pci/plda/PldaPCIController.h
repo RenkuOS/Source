@@ -125,6 +125,7 @@ public:
 				uint16 offset, uint8 size, uint32 value);
 
 	status_t GetMaxBusDevices(int32& count);
+	status_t GetBusRange(uint8& startBus, uint8& endBus);
 
 	status_t ReadIrq(uint8 bus, uint8 device, uint8 function,
 				uint8 pin, uint8& irq);
@@ -167,6 +168,8 @@ private:
 	device_node* fNode {};
 	uint32 fDomain {};
 	uint8 fSecondaryBus = 1;
+	uint8 fStartBusNumber = 0;
+	uint8 fEndBusNumber = 0xff;
 	uint32 fPerstGpio {};
 
 	AreaDeleter fConfigArea;

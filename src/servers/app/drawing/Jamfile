@@ -31,7 +31,6 @@ StaticLibrary libasdrawing.a :
 	BitmapHWInterface.cpp
 	BBitmapBuffer.cpp
 	HWInterface.cpp
-	ParallelRows.cpp
 ;
 
 SubInclude HAIKU_TOP src servers app drawing Painter ;

@@ -1,0 +1,207 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+
+# program
+#   dlopen(liba.so) -> DT_NEEDED: libdep.so, libsib.so
+#   liba.so dynamically dlopen()s libplugin.so (which does not link libdep.so),
+#   and liba.so's destructor calls dlclose(libplugin.so) before calling into
+#   libdep.so.
+#   Additionally, libdep.so's destructor calls dlclose(libplugin2.so) while
+#   libsib.so is already queued for disposal by the outer dlclose(liba.so).
+#
+# Expected:
+#   1. Nested dlclose(libplugin.so) does not unmap libdep.so while liba.so's
+#      destructor is still executing (liba.so can call dep_fini() afterward).
+#   2. Nested dlclose(libplugin2.so) does not prematurely finalize libsib.so.
+#   3. All destructors run cleanly in valid dependency order.
+
+
+. ./test_setup
+
+
+# create libplugin.so (dynamically loaded and closed from liba's destructor)
+cat > libplugin.c << EOI
+static int* g_events = 0;
+static int* g_step = 0;
+void plugin_init(int* events, int* step) { g_events = events; g_step = step; }
+__attribute__((destructor))
+static void plugin_fini(void) {
+	if (g_events != 0)
+		g_events[2] = ++(*g_step);
+}
+EOI
+compile_lib -o libplugin.so libplugin.c
+
+# create libplugin2.so (dynamically loaded and closed from libdep's destructor)
+cat > libplugin2.c << EOI
+static int* g_events = 0;
+static int* g_step = 0;
+void plugin2_init(int* events, int* step) { g_events = events; g_step = step; }
+__attribute__((destructor))
+static void plugin2_fini(void) {
+	if (g_events != 0)
+		g_events[5] = ++(*g_step);
+}
+EOI
+compile_lib -o libplugin2.so libplugin2.c
+
+# create libdep.so (DT_NEEDED by liba.so)
+cat > libdep.c << EOI
+#include <dlfcn.h>
+static int* g_events = 0;
+static int* g_step = 0;
+static void* g_plugin2 = 0;
+void dep_init(int* events, int* step) {
+	g_events = events;
+	g_step = step;
+	g_plugin2 = dlopen("./libplugin2.so", RTLD_NOW);
+	if (g_plugin2 != 0) {
+		void (*init_fn)(int*, int*) =
+			(void (*)(int*, int*))dlsym(g_plugin2, "plugin2_init");
+		if (init_fn != 0)
+			init_fn(events, step);
+	}
+}
+void dep_fini(void) {
+	if (g_events != 0)
+		g_events[3] = ++(*g_step);
+}
+__attribute__((destructor))
+static void dep_dtor(void) {
+	if (g_events != 0)
+		g_events[4] = ++(*g_step);
+	if (g_plugin2 != 0) {
+		dlclose(g_plugin2);
+		g_plugin2 = 0;
+	}
+	if (g_events != 0)
+		g_events[6] = ++(*g_step);
+}
+EOI
+compile_lib_dl -o libdep.so libdep.c
+
+# create libsib.so (sibling DT_NEEDED by liba.so)
+cat > libsib.c << EOI
+static int* g_events = 0;
+static int* g_step = 0;
+void sib_init(int* events, int* step) { g_events = events; g_step = step; }
+__attribute__((destructor))
+static void sib_dtor(void) {
+	if (g_events != 0)
+		g_events[7] = ++(*g_step);
+}
+EOI
+compile_lib -o libsib.so libsib.c
+
+# create liba.so (links libdep.so and libsib.so; dlopens libplugin.so)
+cat > liba.c << EOI
+#include <dlfcn.h>
+extern void dep_init(int* events, int* step);
+extern void dep_fini(void);
+extern void sib_init(int* events, int* step);
+
+static int* g_events = 0;
+static int* g_step = 0;
+static void* g_plugin = 0;
+
+int a_init(int* events, int* step) {
+	g_events = events;
+	g_step = step;
+	dep_init(events, step);
+	sib_init(events, step);
+	g_plugin = dlopen("./libplugin.so", RTLD_NOW);
+	if (g_plugin == 0)
+		return -1;
+	void (*init_fn)(int*, int*) =
+		(void (*)(int*, int*))dlsym(g_plugin, "plugin_init");
+	if (init_fn == 0)
+		return -2;
+	init_fn(events, step);
+	return 0;
+}
+
+__attribute__((destructor))
+static void a_dtor(void) {
+	if (g_events != 0)
+		g_events[1] = ++(*g_step);
+	if (g_plugin != 0) {
+		dlclose(g_plugin);
+		g_plugin = 0;
+	}
+	/* Must still be able to call into DT_NEEDED libdep.so after nested dlclose. */
+	dep_fini();
+}
+EOI
+compile_lib_dl -o liba.so liba.c -L. -Wl,-rpath,. -ldep -lsib
+
+# create program
+cat > program.c << EOI
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int
+main(void)
+{
+	int events[8] = { 0 };
+	int step = 0;
+	void* liba = dlopen("./liba.so", RTLD_NOW);
+	if (liba == NULL) {
+		fprintf(stderr, "dlopen failed: %s\n", dlerror());
+		return 1;
+	}
+
+	int (*a_init)(int*, int*) = (int (*)(int*, int*))dlsym(liba, "a_init");
+	if (a_init == NULL) {
+		fprintf(stderr, "dlsym failed: %s\n", dlerror());
+		return 2;
+	}
+
+	if (a_init(events, &step) != 0) {
+		fprintf(stderr, "a_init failed\n");
+		return 3;
+	}
+
+	if (dlclose(liba) != 0) {
+		fprintf(stderr, "dlclose failed: %s\n", dlerror());
+		return 4;
+	}
+
+	/*
+	 * Verify all 7 events ran:
+	 * 1: a_dtor start
+	 * 2: plugin_fini
+	 * 3: dep_fini (called from a_dtor after nested dlclose(libplugin))
+	 * 4: dep_dtor start
+	 * 5: plugin2_fini
+	 * 6: dep_dtor end (after nested dlclose(libplugin2))
+	 * 7: sib_dtor
+	 */
+	for (int i = 1; i <= 7; i++) {
+		if (events[i] == 0) {
+			fprintf(stderr, "event %d did not run\n", i);
+			return 5;
+		}
+	}
+
+	/* libdep must still be initialized when a_dtor calls dep_fini(). */
+	if (!(events[1] < events[3] && events[3] < events[4])) {
+		fprintf(stderr, "libdep finalized before a_dtor finished (%d, %d, %d)\n",
+			events[1], events[3], events[4]);
+		return 6;
+	}
+
+	/* Nested dlclose inside dep_dtor must not prematurely run sib_dtor. */
+	if (!(events[4] < events[6] && events[6] < events[7])) {
+		fprintf(stderr, "libsib finalized prematurely during dep_dtor (%d, %d, %d)\n",
+			events[4], events[6], events[7]);
+		return 7;
+	}
+
+	return 0;
+}
+EOI
+compile_program_dl -o program program.c
+
+# run
+test_run_ok ./program 0

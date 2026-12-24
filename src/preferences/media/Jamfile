@@ -2,6 +2,16 @@ SubDir HAIKU_TOP src preferences media ;
 
 UsePrivateHeaders media midi shared ;
 
+# libmidi needs fluidlite, which is not available everywhere (e.g. ARM): the
+# MIDI settings view only needs its settings functions then
+local midiSources ;
+local midiLibrary = midi ;
+if ! [ FIsBuildFeatureEnabled fluidlite ] {
+	SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits midi ] ;
+	midiSources = MidiSettings.cpp ;
+	midiLibrary = ;
+}
+
 Application Media :
 	Media.cpp
 	MediaIcons.cpp
@@ -9,7 +19,8 @@ Application Media :
 	MediaViews.cpp
 	MediaWindow.cpp
 	MidiSettingsView.cpp
-	: media midi be localestub [ TargetLibsupc++ ]
+	$(midiSources)
+	: media $(midiLibrary) be localestub [ TargetLibsupc++ ]
 	: media.rdef
 	;
 

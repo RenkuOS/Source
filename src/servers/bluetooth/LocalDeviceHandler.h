@@ -41,6 +41,7 @@ protected:
     void 		AddWantedEvent(BMessage* msg);    
     void 		ClearWantedEvent(BMessage* msg, uint16 event, uint16 opcode = 0);
     void 		ClearWantedEvent(BMessage* msg);
+	void		FailPendingRequests();
         
     BMessage* 	FindPetition(uint16 event, uint16 opcode = 0, int32* indexFound = NULL);
 

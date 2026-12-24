@@ -41,18 +41,35 @@ static const uint32 kOptimalIOSize = 64 * 1024;
 // #pragma mark - helper functions
 
 
+/*!	Read-locks what protects \a node: the node itself, if it is a directory,
+	otherwise its parent directory.
+	A file or symlink that a package change replaced or removed has no parent
+	anymore, but the VFS may still have it open. Nothing changes such a node
+	from then on (an UnpackingLeafNode keeps its final package node, a package
+	link isn't updated anymore), so it is read without a lock, like an
+	unlinked file on another file system.
+*/
 static bool
 lock_directory_for_node(Volume* volume, Node* node, DirectoryReadLocker& locker)
 {
 	if (Directory* directory = dynamic_cast<Directory*>(node)) {
 		locker.SetTo(directory, false, true);
 		return locker.IsLocked();
-	} else {
+	}
+
+	while (true) {
 		BReference<Directory> parentRef = node->GetParent();
 		if (!parentRef.IsSet())
-			return false;
+			return true;
+
 		locker.SetTo(parentRef.Get(), false, true);
-		return locker.IsLocked() && node->GetParentUnchecked() == locker.Get();
+		if (!locker.IsLocked())
+			return false;
+		if (node->GetParentUnchecked() == locker.Get())
+			return true;
+
+		// The node was removed while we were waiting for the lock.
+		locker.Unlock();
 	}
 }
 

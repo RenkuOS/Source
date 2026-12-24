@@ -32,6 +32,18 @@ usb_prepare_dma_area(area_id area, void* address, size_t size)
 		vm_set_area_memory_type(area, entry.address,
 			B_WRITE_COMBINING_MEMORY);
 	}
+#elif defined(__arm__)
+	// The same on 32-bit ARM, where the USB controllers of a Tegra 2 do not
+	// snoop the caches either: the descriptors the CPU wrote could stay in
+	// its cache while the controller read old ones from memory, and the CPU
+	// read back a status the controller had already changed. Making the
+	// memory non-cacheable writes the cached lines back first.
+	(void)size;
+	physical_entry entry;
+	if (get_memory_map(address, B_PAGE_SIZE, &entry, 1) == B_OK) {
+		vm_set_area_memory_type(area, entry.address,
+			B_WRITE_COMBINING_MEMORY);
+	}
 #endif
 }
 

@@ -69,14 +69,17 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	AVIFTranslator@libavif
 	BMPTranslator
 	GIFTranslator
+	HEICTranslator@!gcc2
 	HVIFTranslator
 	ICOTranslator
 	ICNSTranslator@libicns
 	JPEGTranslator@jpeg	JPEG2000Translator@jasper
+	JXLTranslator@libjxl
 	PCXTranslator
 	PNGTranslator@libpng
 	PPMTranslator
 	PSDTranslator
+	QOITranslator
 	RAWTranslator
 	RTFTranslator
 	SGITranslator
