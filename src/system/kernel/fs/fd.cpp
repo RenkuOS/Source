@@ -366,11 +366,23 @@ close_fd_index(struct io_context* context, int fd)
 	succeed on this descriptor).
 	This is useful if the underlying object is gone, for instance when a
 	(mounted) volume got removed unexpectedly.
+	The caller must hold the \a context lock for writing.
 */
 void
-disconnect_fd(struct file_descriptor* descriptor)
+disconnect_fd(struct io_context* context, int fd,
+	struct file_descriptor* descriptor)
 {
+	// From now on, select_fd() does not add any infos for it.
 	atomic_or(&descriptor->open_mode, O_DISCONNECTED);
+
+	// Deselect the slot like close() does, so that poll() and select() see
+	// B_EVENT_INVALID. Each info holds a reference to the descriptor, so its
+	// object is still there. This is also done for a descriptor disconnected
+	// through another slot before (after dup() or fork()).
+	select_info* selectInfos = context->select_infos[fd];
+	context->select_infos[fd] = NULL;
+	if (selectInfos != NULL)
+		deselect_select_infos(descriptor, selectInfos, true);
 }
 
 
@@ -660,10 +672,12 @@ deselect_select_infos(file_descriptor* descriptor, select_info* infos,
 	if (infos == NULL)
 		return;
 
-	// If the descriptor has been disconnected, its object may be gone already.
-	// Otherwise, the additional reference keeps it until we are done.
+	// Infos taken from a slot each hold a reference to the descriptor (see
+	// select_fd()), so put_fd() cannot have closed its object. The additional
+	// reference keeps it until we are done.
 	const bool hasObject = inc_fd_ref_count(descriptor);
 
+	int32 infoReferences = 0;
 	select_info* info = infos;
 	while (info != NULL) {
 		select_sync* sync = info->sync;
@@ -684,12 +698,20 @@ deselect_select_infos(file_descriptor* descriptor, select_info* infos,
 		notify_select_events(info, B_EVENT_INVALID);
 		info = next;
 
-		if (putSyncObjects)
+		if (putSyncObjects) {
 			put_select_sync(sync);
+			infoReferences++;
+		}
 	}
 
 	atomic_add(&descriptor->ref_count, -1);
 		// never the last one, the caller still has its own
+
+	// Release the references of the infos taken from the slot last: if the
+	// descriptor has been disconnected, put_fd() closes its object once only
+	// the slots refer to it.
+	while (infoReferences-- > 0)
+		put_fd(descriptor);
 }
 
 
@@ -747,9 +769,11 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 	// Add the info to the IO context. Even if nothing has been selected -- we
 	// always support B_EVENT_INVALID.
 	WriteLocker writeLocker(context->lock);
-	if (context->fds[fd] != descriptor.Get()) {
-		// Someone close()d the index in the meantime. deselect() all
-		// events.
+	if (context->fds[fd] != descriptor.Get()
+		|| (atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0) {
+		// Someone close()d the index in the meantime, or the descriptor has
+		// been disconnected, and disconnect_fd() would not find the info
+		// anymore. deselect() all events.
 		info->next = NULL;
 		deselect_select_infos(descriptor.Get(), info, false);
 
@@ -765,14 +789,15 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 	context->select_infos[fd] = info;
 
 	// As long as the info is in the list, we keep a reference to the sync
-	// object.
+	// object, and our additional reference to the descriptor: with it,
+	// put_fd() does not close the object of a disconnected descriptor before
+	// the info has been deselected.
 	acquire_select_sync(info->sync);
 
 	// Finally release our open reference. It is safe just to decrement,
 	// since as long as the descriptor is associated with the slot,
 	// someone else still has it open.
 	atomic_add(&descriptor->open_count, -1);
-	atomic_add(&descriptor->ref_count, -1);
 
 	return B_OK;
 }
@@ -784,14 +809,19 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 	TRACE(("deselect_fd(fd = %" B_PRId32 ", info = %p (%p), 0x%x)\n", fd, info,
 		info->sync, info->selected_events));
 
-	FileDescriptorPutter descriptor;
-		// define before the context locker, so it will be destroyed after it
-
 	io_context* context = get_current_io_context(kernel);
 	WriteLocker locker(context->lock);
 
-	descriptor.SetTo(get_fd_locked(context, fd));
-	if (!descriptor.IsSet())
+	// Not get_fd_locked(): the info has to be removed from the slot of a
+	// disconnected descriptor as well, or else close() would find it after
+	// poll() or select() has freed it. That happens when the descriptor has
+	// been disconnected through another team that shares it, and our slot has
+	// not been reached yet.
+	if (fd < 0 || (uint32)fd >= context->table_size)
+		return B_FILE_ERROR;
+
+	file_descriptor* descriptor = context->fds[fd];
+	if (descriptor == NULL)
 		return B_FILE_ERROR;
 
 	// remove the info from the IO context
@@ -808,18 +838,23 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 
 	locker.Unlock();
 
+	// The info's reference to the descriptor is ours now. It keeps the
+	// descriptor, and put_fd() does not close its object while we hold it.
+
 	// deselect the selected events
 	uint16 eventsToDeselect = info->selected_events & ~B_EVENT_INVALID;
-	if (descriptor->ops->fd_deselect != NULL && eventsToDeselect != 0) {
+	if (descriptor->ops != NULL && descriptor->ops->fd_deselect != NULL
+		&& eventsToDeselect != 0) {
 		for (uint16 event = 1; event < 16; event++) {
 			if ((eventsToDeselect & SELECT_FLAG(event)) != 0) {
-				descriptor->ops->fd_deselect(descriptor.Get(), event,
+				descriptor->ops->fd_deselect(descriptor, event,
 					(selectsync*)info);
 			}
 		}
 	}
 
 	put_select_sync(info->sync);
+	put_fd(descriptor);
 
 	return B_OK;
 }
