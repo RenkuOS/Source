@@ -14,4 +14,5 @@ KernelAddon bcm2711_v3d :
 	buffers.cpp
 	driver.cpp
 	hardware.cpp
+	jobs.cpp
 ;

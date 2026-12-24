@@ -37,6 +37,7 @@
 #include <new>
 
 #include <ACPI.h>
+#include <AutoDeleter.h>
 #include <device_manager.h>
 #include <kernel.h>
 #include <team.h>
@@ -346,8 +347,28 @@ initialize_device(v3d_info* info)
 		return B_NO_MEMORY;
 	}
 
+	info->jobSemaphore = create_sem(0, "v3d jobs");
+	if (info->jobSemaphore < 0)
+		return info->jobSemaphore;
+
+	v3d_mask_interrupts(info);
+	status = install_io_interrupt_handler(info->interrupt, v3d_interrupt,
+		info, 0);
+	if (status != B_OK)
+		return status;
+	info->interruptInstalled = true;
+
 	v3d_mmu_enable(info);
-	V3D_TRACE("page table at %#" B_PRIxPHYSADDR "\n", info->pageTableAddress);
+	v3d_setup_interrupts(info);
+
+	info->executor = spawn_kernel_thread(v3d_executor_thread, "v3d executor",
+		B_DISPLAY_PRIORITY, info);
+	if (info->executor < 0)
+		return info->executor;
+	resume_thread(info->executor);
+
+	V3D_TRACE("page table at %#" B_PRIxPHYSADDR ", interrupt %" B_PRIu32 "\n",
+		info->pageTableAddress, info->interrupt);
 	return B_OK;
 }
 
@@ -355,6 +376,19 @@ initialize_device(v3d_info* info)
 static void
 uninitialize_device(v3d_info* info)
 {
+	// Only called with no file open, so no job is queued any more.
+	info->stopping = true;
+	if (info->jobSemaphore >= 0)
+		delete_sem(info->jobSemaphore);
+	if (info->executor >= 0) {
+		status_t result;
+		wait_for_thread(info->executor, &result);
+	}
+
+	if (info->powered)
+		v3d_mask_interrupts(info);
+	if (info->interruptInstalled)
+		remove_io_interrupt_handler(info->interrupt, v3d_interrupt, info);
 	if (info->powered)
 		v3d_power_down(info);
 
@@ -474,6 +508,8 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 			offset = kCoreIdent2;
 			break;
 		case DRM_V3D_PARAM_SUPPORTS_TFU:
+			request.value = 1;
+			return B_OK;
 		case DRM_V3D_PARAM_SUPPORTS_CSD:
 		case DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH:
 		case DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT:
@@ -483,9 +519,11 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 		case DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE:
 		case DRM_V3D_PARAM_MAX_PERF_COUNTERS:
 		case DRM_V3D_PARAM_SUPPORTS_SUPER_PAGES:
-		case DRM_V3D_PARAM_GLOBAL_RESET_COUNTER:
 		case DRM_V3D_PARAM_CONTEXT_RESET_COUNTER:
 			request.value = 0;
+			return B_OK;
+		case DRM_V3D_PARAM_GLOBAL_RESET_COUNTER:
+			request.value = info->resets;
 			return B_OK;
 		default:
 			return B_BAD_VALUE;
@@ -618,6 +656,36 @@ close_bo(v3d_file* file, void* buffer, size_t length)
 }
 
 
+// #pragma mark - requests: jobs
+
+
+static status_t
+submit_tfu(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_job* job = (v3d_job*)calloc(1, sizeof(v3d_job));
+	if (job == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter jobDeleter(job);
+	job->type = kJobTfu;
+
+	status_t status = copy_in(job->tfu, buffer, length);
+	if (status == B_OK
+		&& (job->tfu.flags & ~(uint32)DRM_V3D_SUBMIT_EXTENSION) != 0) {
+		status = B_BAD_VALUE;
+	}
+	if (status == B_OK && (job->tfu.flags != 0 || job->tfu.out_sync != 0)) {
+		// sync objects are not there yet
+		status = B_NOT_SUPPORTED;
+	}
+	if (status != B_OK)
+		return status;
+
+	uint32 handles[4];
+	memcpy(handles, job->tfu.bo_handles, sizeof(handles));
+	return v3d_submit_job(file, (v3d_job*)jobDeleter.Detach(), handles, 4);
+}
+
+
 // #pragma mark - requests
 
 
@@ -652,6 +720,9 @@ v3d_control(void* cookie, uint32 op, void* buffer, size_t length)
 			return get_bo_offset(file, buffer, length);
 		case V3D_HAIKU_CLOSE_BO:
 			return close_bo(file, buffer, length);
+
+		case V3D_HAIKU_SUBMIT_TFU:
+			return submit_tfu(file, buffer, length);
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -706,10 +777,18 @@ v3d_init_driver(device_node* node, void** _cookie)
 	if (info == NULL)
 		return B_NO_MEMORY;
 	memset((void*)info, 0, sizeof(*info));
+	new(&info->completedCondition) ConditionVariable;
+	new(&info->eventCondition) ConditionVariable;
 	info->node = node;
+	info->interrupt = kInterrupt;
 	info->hubArea = info->pmArea = info->bridgeArea = -1;
 	info->pageTableArea = info->scratchArea = -1;
+	info->jobSemaphore = -1;
+	info->executor = -1;
+	B_INITIALIZE_SPINLOCK(&info->powerLock);
 	mutex_init(&info->lock, "v3d");
+	info->completedCondition.Init(info, "v3d job done");
+	info->eventCondition.Init(info, "v3d event");
 
 	status = initialize_device(info);
 	if (status != B_OK) {

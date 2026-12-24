@@ -5,13 +5,19 @@
  */
 
 
-/*!	The V3D hardware layer: power, bus bridges and MMU, written from this
-	driver's own spec ("BCM2711 V3D: power, bus bridges and MMU", sections
-	2 and 3, kept with the driver's pull requests).
+/*!	The V3D hardware layer: power, bus bridges, MMU, interrupts.
+
+	Power, bridges and MMU are written from this driver's own spec
+	("BCM2711 V3D: power, bus bridges and MMU", sections 2 and 3, kept with
+	the driver's pull requests). The interrupt handling follows Mesa's V3D
+	simulator interface (MIT, src/broadcom/simulator/v3dx_simulator.c in
+	Mesa 26.3.1); the functions that follow it name the function there.
 */
 
 
 #include <string.h>
+
+#include <util/AutoLock.h>
 
 #include "v3d_mmu.h"
 #include "v3d_private.h"
@@ -102,6 +108,15 @@ bridge_set_stopped(v3d_info* info, uint32 bridge, bool stop)
 }
 
 
+/*!	Waits for an interrupt handler that is reading registers. */
+static void
+set_powered(v3d_info* info, bool powered)
+{
+	InterruptsSpinLocker locker(info->powerLock);
+	info->powered = powered;
+}
+
+
 /*!	Spec 2.2. On failure the bridges stay stopped (or were never opened)
 	and V3D must not be touched.
 */
@@ -144,7 +159,7 @@ v3d_power_up(v3d_info* info)
 		return status;
 	}
 
-	info->powered = true;
+	set_powered(info, true);
 	return B_OK;
 }
 
@@ -156,7 +171,7 @@ v3d_power_up(v3d_info* info)
 status_t
 v3d_power_down(v3d_info* info)
 {
-	info->powered = false;
+	set_powered(info, false);
 
 	// the CPU's way in first, then let V3D's memory traffic drain; the
 	// master bridge is asked to stop even when the slave one did not
@@ -292,4 +307,176 @@ v3d_mmu_enable(v3d_info* info)
 		| kMmuOutOfRangeAbort);
 	v3d_write(info->hub, kMmuCacheControl, kMmuCacheEnable);
 	v3d_mmu_flush(info);
+}
+
+
+// #pragma mark - interrupts
+
+
+static const uint32 kCoreInterrupts = kCoreIntRenderDone | kCoreIntBinDone
+	| kCoreIntBinnerOutOfMemory | kCoreIntProtectionViolation
+	| kCoreIntComputeDone;
+static const uint32 kHubInterrupts = kHubIntTfuDone | kHubIntMmuFaults;
+
+
+void
+v3d_mask_interrupts(v3d_info* info)
+{
+	v3d_write(info->core, kCoreIntMaskSet, ~(uint32)0);
+	v3d_write(info->hub, kHubIntMaskSet, ~(uint32)0);
+}
+
+
+/*!	Spec 3.3; the hub sources are the ones Mesa's simulator_init_regs()
+	unmasks.
+*/
+void
+v3d_setup_interrupts(v3d_info* info)
+{
+	v3d_mask_interrupts(info);
+	v3d_write(info->core, kCoreIntClear, ~(uint32)0);
+	v3d_write(info->hub, kHubIntClear, ~(uint32)0);
+	v3d_write(info->core, kCoreIntMaskClear, kCoreInterrupts);
+	v3d_write(info->hub, kHubIntMaskClear, kHubInterrupts);
+}
+
+
+/*!	Spec 3.5: records the fault for the executor to report (a client can
+	cause faults at will, so the interrupt handler does not log), and
+	acknowledges it.
+*/
+static void
+record_mmu_fault(v3d_info* info, uint32 status)
+{
+	info->faultStatus = status & kHubIntMmuFaults;
+	info->faultClient = v3d_read(info->hub, kMmuFaultClient);
+	info->faultAddress = v3d_read(info->hub, kMmuFaultAddress);
+
+	// acknowledge the fault the control register latched
+	v3d_write(info->hub, kMmuControl, v3d_read(info->hub, kMmuControl));
+}
+
+
+/*!	Logs (if \a log) what record_mmu_fault() and the interrupt handler saw,
+	and forgets it (Mesa: handle_mmu_interruptions() decodes the same way).
+	Device locked.
+*/
+void
+v3d_report_fault(v3d_info* info, bool log)
+{
+	SpinLocker locker(info->powerLock);
+	uint32 status = info->faultStatus, client = info->faultClient;
+	uint32 address = info->faultAddress;
+	uint32 protection = info->protectionStatus;
+	info->faultStatus = info->protectionStatus = 0;
+	locker.Unlock();
+	if (!log)
+		return;
+
+	if (status != 0) {
+		V3D_TRACE("MMU fault at %#" B_PRIx64 " by %s (%#" B_PRIx32 "):%s%s%s"
+			"\n", v3d_fault_address(address, info->virtualWidth),
+			v3d_fault_client(client), client,
+			(status & kHubIntMmuWriteViolation) != 0 ? " write violation" : "",
+			(status & kHubIntMmuInvalidEntry) != 0 ? " invalid entry" : "",
+			(status & kHubIntMmuOutOfRange) != 0 ? " out of range" : "");
+	}
+	if (protection != 0) {
+		V3D_TRACE("memory protection violation, status %#" B_PRIx32 "\n",
+			protection);
+	}
+}
+
+
+/*!	The one interrupt line of the core and the hub (Mesa: v3d_isr_core()
+	and v3d_isr_hub(): read the status, write it to the clear register).
+	The binner's request for more memory is answered by the executor, which
+	can allocate.
+*/
+int32
+v3d_interrupt(void* data)
+{
+	v3d_info* info = (v3d_info*)data;
+	SpinLocker locker(info->powerLock);
+	if (!info->powered)
+		return B_UNHANDLED_INTERRUPT;
+
+	uint32 events = 0;
+	uint32 core = v3d_read(info->core, kCoreIntStatus);
+	if (core != 0) {
+		v3d_write(info->core, kCoreIntClear, core);
+		if ((core & kCoreIntProtectionViolation) != 0) {
+			info->protectionStatus
+				= v3d_read(info->core, kCoreProtectionStatus) | 1u << 31;
+				// nonzero even when the status register reads 0
+		}
+	}
+
+	uint32 hub = v3d_read(info->hub, kHubIntStatus);
+	if (hub != 0) {
+		v3d_write(info->hub, kHubIntClear, hub);
+		if ((hub & kHubIntTfuDone) != 0)
+			events |= kEventTfuDone;
+		if ((hub & kHubIntMmuFaults) != 0) {
+			record_mmu_fault(info, hub);
+			events |= kEventMmuFault;
+		}
+	}
+
+	if (core == 0 && hub == 0)
+		return B_UNHANDLED_INTERRUPT;
+	if (events != 0) {
+		atomic_or(&info->events, events);
+		info->eventCondition.NotifyAll();
+	}
+	return B_HANDLED_INTERRUPT;
+}
+
+
+// #pragma mark - reset (spec 2.4)
+
+
+/*!	After a job that never finished, or an MMU flush that did not: power
+	the core down and up again and set up the MMU and the interrupts as
+	before. The page table stays. Called by the executor only (it owns the
+	registers while a job runs), with the device locked, so that no buffer
+	change flushes the MMU meanwhile. Every reset counts, including one after which
+	the core is gone (then it stays unpowered, or wedged, and jobs are
+	refused); \a verbose adds the core's registers to the log.
+*/
+void
+v3d_reset(v3d_info* info, bool verbose)
+{
+	// an unpowered or wedged core must not be touched (spec 2.1, 2.5)
+	if (!info->powered || info->wedged)
+		return;
+
+	if (verbose) {
+		V3D_TRACE("resetting the core; error status %#" B_PRIx32 ", "
+			"interrupts %#" B_PRIx32 ", bin list %#" B_PRIx32 " at %#" B_PRIx32
+			", render list %#" B_PRIx32 " at %#" B_PRIx32 ", MMU control %#"
+			B_PRIx32 "\n", v3d_read(info->core, kCoreErrorStatus),
+			v3d_read(info->core, kCoreIntStatus),
+			v3d_read(info->core, kBinListStatus),
+			v3d_read(info->core, kBinListCurrent),
+			v3d_read(info->core, kRenderListStatus),
+			v3d_read(info->core, kRenderListCurrent),
+			v3d_read(info->hub, kMmuControl));
+	}
+
+	info->resets++;
+	v3d_mask_interrupts(info);
+	if (v3d_power_down(info) != B_OK) {
+		V3D_TRACE("reset failed, the device is lost (wedged)\n");
+		return;
+	}
+	spin(10);
+	if (v3d_power_up(info) != B_OK) {
+		V3D_TRACE("reset failed: the core does not come back, the device is "
+			"lost\n");
+		return;
+	}
+
+	v3d_mmu_enable(info);
+	v3d_setup_interrupts(info);
 }
