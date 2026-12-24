@@ -123,8 +123,20 @@ check_remote_channel()
 	snooze(2 * period + 50000);
 
 	status_t result = read_temperatures(&local, &after, &status);
-	arm_dvc_i2c_write(ADT7461_ADDRESS, ADT7461_WRITE_REMOTE_OFFSET, &offset,
-		1);
+
+	// with the wrong offset the CPU temperature must not be used
+	status_t restored = B_ERROR;
+	for (int32 i = 0; i < 5 && restored != B_OK; i++) {
+		if (i > 0)
+			snooze(10000);
+		restored = arm_dvc_i2c_write(ADT7461_ADDRESS,
+			ADT7461_WRITE_REMOTE_OFFSET, &offset, 1);
+	}
+	if (restored != B_OK) {
+		dprintf("adt7461: cannot restore the remote offset: %s\n",
+			strerror(restored));
+		return false;
+	}
 	if (result != B_OK)
 		return true;
 
