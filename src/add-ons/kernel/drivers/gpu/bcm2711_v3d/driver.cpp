@@ -30,6 +30,7 @@
 #include <device_manager.h>
 #include <kernel.h>
 #include <team.h>
+#include <util/AutoLock.h>
 
 #include <graphics/v3d/v3d_haiku.h>
 
@@ -48,6 +49,7 @@
 static const phys_addr_t kHubPhysical = 0xfec00000;
 static const size_t kHubCoreSize = 0x8000;
 	// the hub, then core 0 at +0x4000
+static const size_t kCoreOffset = 0x4000;
 static const phys_addr_t kPmPhysical = 0xfe100000;
 static const phys_addr_t kBridgePhysical = 0xfec11000;
 static const uint32 kInterrupt = 106;
@@ -238,6 +240,73 @@ find_resources(device_node* node)
 }
 
 
+// #pragma mark - device set-up
+
+
+static status_t
+map_registers(const char* name, phys_addr_t base, size_t size, area_id& area,
+	volatile uint8*& address)
+{
+	phys_addr_t offset = base & (B_PAGE_SIZE - 1);
+	void* mapped;
+	area = map_physical_memory(name, base - offset,
+		ROUNDUP(size + offset, B_PAGE_SIZE), B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mapped);
+	if (area < 0)
+		return area;
+	address = (volatile uint8*)mapped + offset;
+	return B_OK;
+}
+
+
+static status_t
+initialize_device(v3d_info* info)
+{
+	status_t status = map_registers("v3d registers", kHubPhysical,
+		kHubCoreSize, info->hubArea, info->hub);
+	// Of the power manager (shared with the firmware and the watchdog) only
+	// the graphics register, of the bridges only V3D's two; the areas are the
+	// pages that hold them, and the block offsets of v3d_registers.h are
+	// applied to the start of these pages.
+	if (status == B_OK) {
+		status = map_registers("v3d power manager",
+			kPmPhysical + kPmGraphics, 4, info->pmArea, info->pm);
+	}
+	if (status == B_OK) {
+		status = map_registers("v3d bridges",
+			kBridgePhysical + kBridgeV3dSlave, 8, info->bridgeArea,
+			info->bridge);
+	}
+	if (status != B_OK)
+		return status;
+	info->pm -= kPmGraphics;
+	info->bridge -= kBridgeV3dSlave;
+	info->core = info->hub + kCoreOffset;
+
+	status = v3d_power_up(info);
+	if (status != B_OK) {
+		V3D_TRACE("power up failed: %s\n", strerror(status));
+		return status;
+	}
+	return v3d_identify(info);
+}
+
+
+static void
+uninitialize_device(v3d_info* info)
+{
+	if (info->powered)
+		v3d_power_down(info);
+
+	const area_id areas[] = { info->hubArea, info->pmArea, info->bridgeArea };
+	for (area_id area : areas) {
+		if (area >= 0)
+			delete_area(area);
+	}
+	mutex_destroy(&info->lock);
+}
+
+
 // #pragma mark - device hooks
 
 
@@ -294,10 +363,37 @@ copy_in(Type& request, void* buffer, size_t length)
 static status_t
 get_param(v3d_file* file, drm_v3d_get_param& request)
 {
+	v3d_info* info = file->device;
 	if (request.pad != 0)
 		return B_BAD_VALUE;
 
+	uint32 offset = 0;
+	volatile uint8* base = info->hub;
 	switch (request.param) {
+		case DRM_V3D_PARAM_V3D_UIFCFG:
+			offset = kHubUifConfig;
+			break;
+		case DRM_V3D_PARAM_V3D_HUB_IDENT1:
+			offset = kHubIdent1;
+			break;
+		case DRM_V3D_PARAM_V3D_HUB_IDENT2:
+			offset = kHubIdent2;
+			break;
+		case DRM_V3D_PARAM_V3D_HUB_IDENT3:
+			offset = kHubIdent3;
+			break;
+		case DRM_V3D_PARAM_V3D_CORE0_IDENT0:
+			base = info->core;
+			offset = kCoreIdent0;
+			break;
+		case DRM_V3D_PARAM_V3D_CORE0_IDENT1:
+			base = info->core;
+			offset = kCoreIdent1;
+			break;
+		case DRM_V3D_PARAM_V3D_CORE0_IDENT2:
+			base = info->core;
+			offset = kCoreIdent2;
+			break;
 		case DRM_V3D_PARAM_SUPPORTS_TFU:
 		case DRM_V3D_PARAM_SUPPORTS_CSD:
 		case DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH:
@@ -315,6 +411,13 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 		default:
 			return B_BAD_VALUE;
 	}
+
+	// a reset may have the core powered down
+	MutexLocker locker(info->lock);
+	if (!info->powered)
+		return B_DEVICE_NOT_FOUND;
+	request.value = v3d_read(base, offset);
+	return B_OK;
 }
 
 
@@ -396,6 +499,15 @@ v3d_init_driver(device_node* node, void** _cookie)
 		return B_NO_MEMORY;
 	memset((void*)info, 0, sizeof(*info));
 	info->node = node;
+	info->hubArea = info->pmArea = info->bridgeArea = -1;
+	mutex_init(&info->lock, "v3d");
+
+	status = initialize_device(info);
+	if (status != B_OK) {
+		uninitialize_device(info);
+		delete info;
+		return status;
+	}
 
 	*_cookie = info;
 	return B_OK;
@@ -406,6 +518,7 @@ static void
 v3d_uninit_driver(void* cookie)
 {
 	v3d_info* info = (v3d_info*)cookie;
+	uninitialize_device(info);
 	delete info;
 }
 

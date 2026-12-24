@@ -12,4 +12,5 @@ SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include
 
 KernelAddon bcm2711_v3d :
 	driver.cpp
+	hardware.cpp
 ;
