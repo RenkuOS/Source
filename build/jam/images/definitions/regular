@@ -355,6 +355,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS +=
 	#googlefs
 	nfs
 	nfs4
+	smbfs
 	ufs2
 ;
 

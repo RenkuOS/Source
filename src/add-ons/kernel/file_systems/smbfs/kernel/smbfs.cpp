@@ -16,6 +16,7 @@
 #include <fs_interface.h>
 
 #include <KernelExport.h>
+#include <kernel.h>
 #include <OS.h>
 #include <fs_info.h>
 #include <lock.h>
@@ -362,6 +363,42 @@ static status_t smbfs_remove_vnode(fs_volume* volume, fs_vnode* vnode,
 static status_t smbfs_access(fs_volume* volume, fs_vnode* vnode, int mode);
 static status_t smbfs_read_stat(fs_volume* volume, fs_vnode* vnode,
 	struct stat* stat);
+static status_t smbfs_write_stat(fs_volume* volume, fs_vnode* vnode,
+	const struct stat* stat, uint32 statMask);
+
+static status_t smbfs_create(fs_volume* volume, fs_vnode* dir,
+	const char* name, int openMode, int perms, void** _cookie,
+	ino_t* _newVnodeID);
+static status_t smbfs_open(fs_volume* volume, fs_vnode* vnode, int openMode,
+	void** _cookie);
+static status_t smbfs_close(fs_volume* volume, fs_vnode* vnode, void* cookie);
+static status_t smbfs_free_cookie(fs_volume* volume, fs_vnode* vnode,
+	void* cookie);
+static status_t smbfs_read(fs_volume* volume, fs_vnode* vnode, void* cookie,
+	off_t pos, void* buffer, size_t* length);
+static status_t smbfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie,
+	off_t pos, const void* buffer, size_t* length);
+
+static status_t smbfs_create_dir(fs_volume* volume, fs_vnode* parent,
+	const char* name, int perms);
+static status_t smbfs_remove_dir(fs_volume* volume, fs_vnode* parent,
+	const char* name);
+static status_t smbfs_open_dir(fs_volume* volume, fs_vnode* vnode,
+	void** _cookie);
+static status_t smbfs_close_dir(fs_volume* volume, fs_vnode* vnode,
+	void* cookie);
+static status_t smbfs_free_dir_cookie(fs_volume* volume, fs_vnode* vnode,
+	void* cookie);
+static status_t smbfs_read_dir(fs_volume* volume, fs_vnode* vnode,
+	void* cookie, struct dirent* buffer, size_t bufferSize, uint32* _num);
+static status_t smbfs_rewind_dir(fs_volume* volume, fs_vnode* vnode,
+	void* cookie);
+
+static status_t smbfs_unlink(fs_volume* volume, fs_vnode* dir,
+	const char* name);
+static status_t smbfs_rename(fs_volume* volume, fs_vnode* fromDir,
+	const char* fromName, fs_vnode* toDir, const char* toName);
+
 
 // ---------------------------------------------------------------------------
 // session helper: queries a path's existence/type/attrs by opening it.
@@ -628,6 +665,761 @@ smbfs_read_stat(fs_volume* volume, fs_vnode* vnode, struct stat* stat)
 	return B_OK;
 }
 
+
+static status_t
+smbfs_write_stat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat,
+	uint32 statMask)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* node = (SMBNode*)vnode->private_node;
+	status_t result = B_OK;
+
+	mutex_lock(&ns->lock);
+
+	const char* path = node_path(ns, node);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	if ((statMask & B_STAT_SIZE) != 0 && node->mode == S_IFREG) {
+		SMBFileID id;
+		result = ns->session.Open(path, SMB2_GENERIC_WRITE,
+			SMB2_FILE_OPEN, SMB2_FILE_NON_DIRECTORY_FILE, 0, id, NULL);
+		if (result == B_OK) {
+			result = ns->session.SetEndOfFile(id, stat->st_size);
+			ns->session.Close(id);
+		}
+		if (result != B_OK) {
+			mutex_unlock(&ns->lock);
+			return result;
+		}
+	}
+
+	mutex_unlock(&ns->lock);
+	return result;
+}
+
+
+// ---------------------------------------------------------------------------
+// file operations
+
+
+/*!	Maps Haiku open mode bits to SMB access bits. */
+static uint32
+access_for_mode(int openMode)
+{
+	uint32 access = SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES;
+	if ((openMode & O_RDWR) != 0)
+		access |= SMB2_FILE_WRITE_DATA | SMB2_FILE_WRITE_ATTRIBUTES
+			| SMB2_FILE_APPEND_DATA;
+	else if ((openMode & O_WRONLY) != 0)
+		access |= SMB2_FILE_WRITE_DATA | SMB2_FILE_WRITE_ATTRIBUTES
+			| SMB2_FILE_APPEND_DATA;
+	return access;
+}
+
+
+static status_t
+smbfs_open(fs_volume* volume, fs_vnode* vnode, int openMode, void** _cookie)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* node = (SMBNode*)vnode->private_node;
+
+	FileCookie* cookie = new(std::nothrow) FileCookie();
+	if (cookie == NULL)
+		return B_NO_MEMORY;
+
+	mutex_lock(&ns->lock);
+	const char* path = node_path(ns, node);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		delete cookie;
+		return B_ENTRY_NOT_FOUND;
+	}
+	status_t status = ns->session.Open(path, access_for_mode(openMode),
+		SMB2_FILE_OPEN, SMB2_FILE_NON_DIRECTORY_FILE, 0, cookie->id, NULL);
+	if (status == B_OK && (openMode & O_TRUNC) != 0) {
+		status = ns->session.SetEndOfFile(cookie->id, 0);
+		if (status != B_OK) {
+			ns->session.Close(cookie->id);
+		}
+	}
+	mutex_unlock(&ns->lock);
+
+	if (status != B_OK) {
+		delete cookie;
+		return status;
+	}
+	cookie->openMode = openMode;
+	*_cookie = cookie;
+	return B_OK;
+}
+
+
+static status_t
+smbfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode,
+	int perms, void** _cookie, ino_t* _newVnodeID)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* dirNode = (SMBNode*)dir->private_node;
+
+	if (strchr(name, '/') != NULL)
+		return B_BAD_VALUE;
+
+	mutex_lock(&ns->lock);
+	const char* dirPath = node_path(ns, dirNode);
+	if (dirPath == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+	char* path = join_path(dirPath, name);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_NO_MEMORY;
+	}
+
+	uint32 disposition = SMB2_FILE_OPEN_IF;
+	if ((openMode & O_EXCL) != 0)
+		disposition = SMB2_FILE_CREATE;
+
+	SMBFileID id;
+	status_t status = ns->session.Open(path, access_for_mode(openMode),
+		disposition, SMB2_FILE_NON_DIRECTORY_FILE, 0, id, NULL);
+	if (status == B_OK && (openMode & O_TRUNC) != 0) {
+		status = ns->session.SetEndOfFile(id, 0);
+		if (status != B_OK)
+			ns->session.Close(id);
+			// a failed truncation must not leak the server-side handle
+	}
+	if (status != B_OK) {
+		free(path);
+		mutex_unlock(&ns->lock);
+		return status;
+	}
+
+	ino_t ino = ns->IDForPath(path, true, false);
+	mutex_unlock(&ns->lock);
+	if (ino == 0) {
+		mutex_lock(&ns->lock);
+		ns->session.Close(id);
+		mutex_unlock(&ns->lock);
+		free(path);
+		return B_NO_MEMORY;
+	}
+
+	// allocate everything publish needs before publishing anything:
+	// once the vnode is visible to the vfs an error return here cannot
+	// undo it
+	SMBNode* node = new(std::nothrow) SMBNode(ino, false);
+	FileCookie* cookie = new(std::nothrow) FileCookie();
+	free(path);
+	if (node == NULL || cookie == NULL) {
+		delete node;
+		delete cookie;
+		mutex_lock(&ns->lock);
+		ns->session.Close(id);
+		mutex_unlock(&ns->lock);
+		return B_NO_MEMORY;
+	}
+
+	status_t publishStatus = publish_vnode(volume, ino, node,
+		&sSMBFSVnodeOps, S_IFREG, 0);
+	if (publishStatus != B_OK) {
+		delete node;
+		delete cookie;
+		mutex_lock(&ns->lock);
+		ns->session.Close(id);
+		mutex_unlock(&ns->lock);
+		return publishStatus;
+	}
+
+	cookie->id = id;
+	cookie->openMode = openMode;
+	*_cookie = cookie;
+	*_newVnodeID = ino;
+	return B_OK;
+}
+
+
+static status_t
+smbfs_close(fs_volume* volume, fs_vnode* vnode, void* _cookie)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	FileCookie* cookie = (FileCookie*)_cookie;
+	mutex_lock(&ns->lock);
+	ns->session.Close(cookie->id);
+	mutex_unlock(&ns->lock);
+	return B_OK;
+}
+
+
+static status_t
+smbfs_free_cookie(fs_volume* volume, fs_vnode* vnode, void* _cookie)
+{
+	delete (FileCookie*)_cookie;
+	return B_OK;
+}
+
+
+/*!	Reads through a kernel bounce buffer. The hook's caller buffer is a
+	userland address for read() system calls; copying into it with plain
+	memcpy() faults in the kernel with no fault handler, panicking while
+	the volume lock is held.
+*/
+static status_t
+smbfs_read_user(SMBVolume* ns, FileCookie* cookie, off_t pos,
+	uint8* userBuffer, size_t* length)
+{
+	const size_t kChunkSize = 64 * 1024;
+	size_t requested = *length;
+	*length = 0;
+
+	uint8* chunkBuffer = (uint8*)malloc(min_c(requested, kChunkSize));
+	if (chunkBuffer == NULL)
+		return B_NO_MEMORY;
+
+	mutex_lock(&ns->lock);
+	size_t total = 0;
+	status_t status = B_OK;
+	while (total < requested) {
+		size_t chunk = requested - total;
+		if (chunk > kChunkSize)
+			chunk = kChunkSize;
+		if (chunk > ns->session.MaxReadSize())
+			chunk = ns->session.MaxReadSize();
+		size_t got = 0;
+		status = ns->session.Read(cookie->id, pos + total, chunkBuffer,
+			chunk, got);
+		if (status != B_OK || got == 0)
+			break;
+		if (user_memcpy(userBuffer + total, chunkBuffer, got) != B_OK) {
+			status = B_BAD_ADDRESS;
+			break;
+		}
+		total += got;
+		if (got < chunk)
+			break;	// end of file
+	}
+	mutex_unlock(&ns->lock);
+
+	free(chunkBuffer);
+
+	*length = total;
+	return total > 0 ? B_OK : status;
+}
+
+
+static status_t
+smbfs_read(fs_volume* volume, fs_vnode* vnode, void* _cookie, off_t pos,
+	void* buffer, size_t* length)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	FileCookie* cookie = (FileCookie*)_cookie;
+	if (*length == 0)
+		return B_OK;
+
+	if (!IS_KERNEL_ADDRESS(buffer)) {
+		if (!IS_USER_ADDRESS(buffer)) {
+			*length = 0;
+			return B_BAD_ADDRESS;
+		}
+		return smbfs_read_user(ns, cookie, pos, (uint8*)buffer, length);
+	}
+
+	mutex_lock(&ns->lock);
+	size_t total = 0;
+	status_t status = B_OK;
+	while (total < *length) {
+		size_t chunk = *length - total;
+		if (chunk > ns->session.MaxReadSize())
+			chunk = ns->session.MaxReadSize();
+		size_t got = 0;
+		status = ns->session.Read(cookie->id, pos + total,
+			(char*)buffer + total, chunk, got);
+		if (status != B_OK)
+			break;
+		total += got;
+		if (got < chunk)
+			break;	// end of file
+	}
+	mutex_unlock(&ns->lock);
+
+	*length = total;
+	return total > 0 ? B_OK : status;
+}
+
+
+/*!	Writes through a kernel bounce buffer; see smbfs_read_user for why
+	userland buffers cannot be copied with plain memcpy() in the kernel.
+*/
+static status_t
+smbfs_write_user(SMBVolume* ns, FileCookie* cookie, off_t pos,
+	const uint8* userBuffer, size_t* length)
+{
+	const size_t kChunkSize = 64 * 1024;
+	size_t requested = *length;
+	*length = 0;
+
+	uint8* chunkBuffer = (uint8*)malloc(min_c(requested, kChunkSize));
+	if (chunkBuffer == NULL)
+		return B_NO_MEMORY;
+
+	mutex_lock(&ns->lock);
+	off_t writePos = pos;
+	if ((cookie->openMode & O_APPEND) != 0) {
+		// appending means the end of the file as it is now, not the
+		// caller's descriptor position (posix). smb2 writes are always
+		// to an explicit offset, so the end has to be queried first
+		SMBFileInfo info;
+		if (ns->session.QueryInfo(cookie->id, info) != B_OK) {
+			mutex_unlock(&ns->lock);
+			free(chunkBuffer);
+			*length = 0;
+			return B_ERROR;
+				// writing to the wrong offset would corrupt the file
+		}
+		writePos = info.endOfFile;
+	}
+	size_t total = 0;
+	status_t status = B_OK;
+	while (total < requested) {
+		size_t chunk = requested - total;
+		if (chunk > kChunkSize)
+			chunk = kChunkSize;
+		if (chunk > ns->session.MaxWriteSize())
+			chunk = ns->session.MaxWriteSize();
+		if (user_memcpy(chunkBuffer, userBuffer + total, chunk) != B_OK) {
+			status = B_BAD_ADDRESS;
+			break;
+		}
+		size_t put = 0;
+		status = ns->session.Write(cookie->id, writePos + total, chunkBuffer,
+			chunk, put);
+		if (status != B_OK)
+			break;
+		total += put;
+		if (put < chunk)
+			break;
+	}
+	mutex_unlock(&ns->lock);
+
+	free(chunkBuffer);
+
+	*length = total;
+	return total > 0 ? B_OK : status;
+}
+
+
+static status_t
+smbfs_write(fs_volume* volume, fs_vnode* vnode, void* _cookie, off_t pos,
+	const void* buffer, size_t* length)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	FileCookie* cookie = (FileCookie*)_cookie;
+	if (*length == 0)
+		return B_OK;
+
+	if (!IS_KERNEL_ADDRESS(buffer)) {
+		if (!IS_USER_ADDRESS(buffer)) {
+			*length = 0;
+			return B_BAD_ADDRESS;
+		}
+		return smbfs_write_user(ns, cookie, pos, (const uint8*)buffer, length);
+	}
+
+	mutex_lock(&ns->lock);
+	off_t writePos = pos;
+	if ((cookie->openMode & O_APPEND) != 0) {
+		SMBFileInfo info;
+		if (ns->session.QueryInfo(cookie->id, info) != B_OK) {
+			mutex_unlock(&ns->lock);
+			*length = 0;
+			return B_ERROR;
+		}
+		writePos = info.endOfFile;
+	}
+	size_t total = 0;
+	status_t status = B_OK;
+	while (total < *length) {
+		size_t chunk = *length - total;
+		if (chunk > ns->session.MaxWriteSize())
+			chunk = ns->session.MaxWriteSize();
+		size_t put = 0;
+		status = ns->session.Write(cookie->id, writePos + total,
+			(const char*)buffer + total, chunk, put);
+		if (status != B_OK)
+			break;
+		total += put;
+		if (put < chunk)
+			break;
+	}
+	mutex_unlock(&ns->lock);
+
+	*length = total;
+	return total > 0 ? B_OK : status;
+}
+
+
+// ---------------------------------------------------------------------------
+// directory operations
+
+
+static status_t
+smbfs_create_dir(fs_volume* volume, fs_vnode* parent, const char* name,
+	int perms)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* parentNode = (SMBNode*)parent->private_node;
+
+	if (strchr(name, '/') != NULL)
+		return B_BAD_VALUE;
+
+	mutex_lock(&ns->lock);
+	const char* parentPath = node_path(ns, parentNode);
+	if (parentPath == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+	char* path = join_path(parentPath, name);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_NO_MEMORY;
+	}
+	SMBFileID id;
+	status_t status = ns->session.Open(path, SMB2_GENERIC_READ,
+		SMB2_FILE_CREATE, SMB2_FILE_DIRECTORY_FILE, 0, id, NULL);
+	if (status == B_OK)
+		ns->session.Close(id);
+	free(path);
+	mutex_unlock(&ns->lock);
+	return status;
+}
+
+
+/*!	Deletes a file or empty directory by path: open with delete access,
+	set delete-pending, close. Lock must be held. */
+static status_t
+delete_path(SMBSession& session, const char* path, bool isDir)
+{
+	SMBFileID id;
+	status_t status = session.Open(path,
+		SMB2_DELETE | SMB2_FILE_READ_ATTRIBUTES, SMB2_FILE_OPEN,
+		isDir ? SMB2_FILE_DIRECTORY_FILE : SMB2_FILE_NON_DIRECTORY_FILE,
+		0, id, NULL);
+	if (status != B_OK)
+		return status;
+	status = session.SetDispositionDelete(id);
+	session.Close(id);
+	return status;
+}
+
+
+static status_t
+smbfs_remove_dir(fs_volume* volume, fs_vnode* parent, const char* name)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* parentNode = (SMBNode*)parent->private_node;
+
+	mutex_lock(&ns->lock);
+	const char* parentPath = node_path(ns, parentNode);
+	if (parentPath == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+	char* path = join_path(parentPath, name);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_NO_MEMORY;
+	}
+	status_t status = delete_path(ns->session, path, true);
+	if (status == B_OK)
+		ns->RemovePath(path);
+	free(path);
+	mutex_unlock(&ns->lock);
+	return status;
+}
+
+
+static status_t
+smbfs_unlink(fs_volume* volume, fs_vnode* dir, const char* name)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* dirNode = (SMBNode*)dir->private_node;
+
+	mutex_lock(&ns->lock);
+	const char* dirPath = node_path(ns, dirNode);
+	if (dirPath == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+	char* path = join_path(dirPath, name);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_NO_MEMORY;
+	}
+	status_t status = delete_path(ns->session, path, false);
+	if (status == B_OK)
+		ns->RemovePath(path);
+	free(path);
+	mutex_unlock(&ns->lock);
+	return status;
+}
+
+
+/*!	Fills the cookie with a full snapshot of the directory. Lock must be
+	held. v1 trades memory for simplicity and correctness of offsets.
+*/
+static status_t
+snapshot_directory(SMBVolume* ns, const char* path, DirCookie* cookie)
+{
+	SMBFileID id;
+	status_t status = ns->session.Open(path, SMB2_FILE_READ_DATA
+		| SMB2_FILE_READ_ATTRIBUTES, SMB2_FILE_OPEN,
+		SMB2_FILE_DIRECTORY_FILE, 0, id, NULL);
+	if (status != B_OK)
+		return status;
+
+	bool end = false;
+	bool restart = true;
+	while (!end) {
+		SMBDirEntry entries[32];
+		int count = 0;
+		status = ns->session.QueryDirectory(id, "*", restart, entries, 32,
+			count, end);
+		restart = false;
+		if (status != B_OK && count == 0)
+			break;
+		for (int i = 0; i < count; i++) {
+			if (cookie->count >= cookie->capacity) {
+				int newCapacity = cookie->capacity == 0
+					? 64 : cookie->capacity * 2;
+				DirEntry* bigger = (DirEntry*)realloc(cookie->entries,
+					newCapacity * sizeof(DirEntry));
+				if (bigger == NULL) {
+					ns->session.Close(id);
+					return B_NO_MEMORY;
+				}
+				cookie->entries = bigger;
+				cookie->capacity = newCapacity;
+			}
+			DirEntry* out = &cookie->entries[cookie->count];
+			strlcpy(out->name, entries[i].name, sizeof(out->name));
+			out->size = entries[i].size;
+			out->attributes = entries[i].attributes;
+			out->id = 0;	// filled lazily at read_dir time
+			cookie->count++;
+		}
+		if (status != B_OK)
+			break;
+	}
+	ns->session.Close(id);
+	return cookie->count > 0 || end ? B_OK : status;
+}
+
+
+static status_t
+smbfs_open_dir(fs_volume* volume, fs_vnode* vnode, void** _cookie)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* node = (SMBNode*)vnode->private_node;
+
+	DirCookie* cookie = new(std::nothrow) DirCookie();
+	if (cookie == NULL)
+		return B_NO_MEMORY;
+	cookie->entries = NULL;
+	cookie->count = 0;
+	cookie->capacity = 0;
+	cookie->position = 0;
+
+	mutex_lock(&ns->lock);
+	const char* path = node_path(ns, node);
+	if (path == NULL) {
+		mutex_unlock(&ns->lock);
+		free(cookie->entries);
+		delete cookie;
+		return B_ENTRY_NOT_FOUND;
+	}
+	status_t status = snapshot_directory(ns, path, cookie);
+	mutex_unlock(&ns->lock);
+	if (status != B_OK) {
+		free(cookie->entries);
+		delete cookie;
+		return status;
+	}
+	*_cookie = cookie;
+	return B_OK;
+}
+
+
+static status_t
+smbfs_close_dir(fs_volume* volume, fs_vnode* vnode, void* cookie)
+{
+	return B_OK;
+}
+
+
+static status_t
+smbfs_free_dir_cookie(fs_volume* volume, fs_vnode* vnode, void* _cookie)
+{
+	DirCookie* cookie = (DirCookie*)_cookie;
+	free(cookie->entries);
+	delete cookie;
+	return B_OK;
+}
+
+
+static status_t
+smbfs_read_dir(fs_volume* volume, fs_vnode* vnode, void* _cookie,
+	struct dirent* buffer, size_t bufferSize, uint32* _num)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* node = (SMBNode*)vnode->private_node;
+	DirCookie* cookie = (DirCookie*)_cookie;
+
+	*_num = 0;
+
+	// entries 0/1 are the synthetic . and ..
+	while (cookie->position < cookie->count + 2) {
+		const char* name;
+		ino_t id;
+		size_t nameLength;
+
+		if (cookie->position == 0) {
+			name = ".";
+			id = node->id;
+			nameLength = 1;
+		} else if (cookie->position == 1) {
+			name = "..";
+			nameLength = 2;
+			// only the mount root's ".." gets fixed up by the vfs, so
+			// every other directory must report its parent's real id:
+			// readdir-based tools compare it with what lookup gave them
+			mutex_lock(&ns->lock);
+			const char* dirPath = node_path(ns, node);
+			if (dirPath == NULL || dirPath[0] == '\0') {
+				id = node->id;
+					// the root has no parent inside the share
+			} else {
+				char parent[1024];
+				parent_path(dirPath, parent, sizeof(parent));
+				id = ns->IDForPath(parent, true, true);
+				if (id == 0)
+					id = node->id;
+					// out of memory: a wrong id is worse than none,
+					// but failing the whole listing is worse still
+			}
+			mutex_unlock(&ns->lock);
+		} else {
+			DirEntry* entry = &cookie->entries[cookie->position - 2];
+			name = entry->name;
+			nameLength = strlen(name);
+
+			mutex_lock(&ns->lock);
+			const char* dirPath = node_path(ns, node);
+			char* path = dirPath != NULL ? join_path(dirPath, name) : NULL;
+			if (path != NULL) {
+				bool isDir = (entry->attributes
+					& SMB2_FILE_ATTRIBUTE_DIRECTORY) != 0;
+				id = ns->IDForPath(path, true, isDir);
+				free(path);
+			} else {
+				id = 0;
+			}
+			mutex_unlock(&ns->lock);
+			if (id == 0) {
+				cookie->position++;
+				continue;	// out of memory: skip rather than fail
+			}
+		}
+
+		size_t needed = offsetof(struct dirent, d_name) + nameLength + 1;
+		if (needed > bufferSize)
+			break;	// no space left in this round
+
+		buffer->d_dev = volume->id;
+		buffer->d_ino = id;
+		buffer->d_reclen = needed;
+		strlcpy(buffer->d_name, name, nameLength + 1);
+
+		buffer = (struct dirent*)((char*)buffer + needed);
+		bufferSize -= needed;
+		cookie->position++;
+		(*_num)++;
+	}
+	return B_OK;
+}
+
+
+static status_t
+smbfs_rewind_dir(fs_volume* volume, fs_vnode* vnode, void* _cookie)
+{
+	DirCookie* cookie = (DirCookie*)_cookie;
+	cookie->position = 0;
+	return B_OK;
+}
+
+
+// ---------------------------------------------------------------------------
+// rename
+
+
+static status_t
+smbfs_rename(fs_volume* volume, fs_vnode* fromDir, const char* fromName,
+	fs_vnode* toDir, const char* toName)
+{
+	SMBVolume* ns = (SMBVolume*)volume->private_volume;
+	SMBNode* fromNode = (SMBNode*)fromDir->private_node;
+	SMBNode* toNode = (SMBNode*)toDir->private_node;
+
+	if (strchr(fromName, '/') != NULL || strchr(toName, '/') != NULL)
+		return B_BAD_VALUE;
+
+	mutex_lock(&ns->lock);
+	const char* fromPath = node_path(ns, fromNode);
+	const char* toPath = node_path(ns, toNode);
+	if (fromPath == NULL || toPath == NULL) {
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+	char* oldPath = join_path(fromPath, fromName);
+	char* newPath = join_path(toPath, toName);
+	if (oldPath == NULL || newPath == NULL) {
+		free(oldPath);
+		free(newPath);
+		mutex_unlock(&ns->lock);
+		return B_NO_MEMORY;
+	}
+
+	int probe = probe_path(ns->session, oldPath, NULL);
+	if (probe == PROBE_MISSING) {
+		free(oldPath);
+		free(newPath);
+		mutex_unlock(&ns->lock);
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	SMBFileID id;
+	status_t status = ns->session.Open(oldPath,
+		SMB2_DELETE | SMB2_FILE_READ_ATTRIBUTES, SMB2_FILE_OPEN,
+		probe == PROBE_DIR ? SMB2_FILE_DIRECTORY_FILE
+			: SMB2_FILE_NON_DIRECTORY_FILE,
+		0, id, NULL);
+	if (status == B_OK) {
+		// posix rename replaces an existing target atomically; without
+		// this the write-to-temp-then-rename pattern just fails
+		status = ns->session.Rename(id, newPath, true);
+		ns->session.Close(id);
+	}
+	if (status == B_OK)
+		ns->MovePath(oldPath, newPath);
+	free(oldPath);
+	free(newPath);
+	mutex_unlock(&ns->lock);
+	return status;
+}
+
+
 // ---------------------------------------------------------------------------
 // mount
 
@@ -814,7 +1606,6 @@ smbfs_mount(fs_volume* volume, const char* device, uint32 flags,
 // ops tables and module registration
 
 
-
 fs_volume_ops sSMBFSVolumeOps = {
 	&smbfs_unmount,
 	&smbfs_read_fs_info,
@@ -860,30 +1651,30 @@ fs_vnode_ops sSMBFSVnodeOps = {
 	NULL,	// create_symlink
 
 	NULL,	// link
-	NULL,	// unlink
-	NULL,	// rename
+	&smbfs_unlink,
+	&smbfs_rename,
 
 	&smbfs_access,
 	&smbfs_read_stat,
-	NULL,	// write_stat
+	&smbfs_write_stat,
 	NULL,	// preallocate
 
 	// file operations
-	NULL,	// create
-	NULL,	// open
-	NULL,	// close
-	NULL,	// free_cookie
-	NULL,	// read
-	NULL,	// write
+	&smbfs_create,
+	&smbfs_open,
+	&smbfs_close,
+	&smbfs_free_cookie,
+	&smbfs_read,
+	&smbfs_write,
 
 	// directory operations
-	NULL,	// create_dir
-	NULL,	// remove_dir
-	NULL,	// open_dir
-	NULL,	// close_dir
-	NULL,	// free_dir_cookie
-	NULL,	// read_dir
-	NULL,	// rewind_dir
+	&smbfs_create_dir,
+	&smbfs_remove_dir,
+	&smbfs_open_dir,
+	&smbfs_close_dir,
+	&smbfs_free_dir_cookie,
+	&smbfs_read_dir,
+	&smbfs_rewind_dir,
 
 	// attribute operations: none (SMB has no BeOS-style attributes)
 	NULL, NULL, NULL, NULL, NULL,
