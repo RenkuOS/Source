@@ -268,6 +268,7 @@ detect_displays()
 
 	uint32 displayIndex = 0;
 	for (uint32 id = 0; id < ATOM_MAX_SUPPORTED_DEVICE; id++) {
+		gConnector[id]->dualModeTMDS = false;
 		if (gConnector[id]->valid == false)
 			continue;
 		if (displayIndex >= MAX_DISPLAY)
@@ -342,6 +343,19 @@ detect_displays()
 			if (gDisplay[displayIndex]->attached) {
 				TRACE("%s: connector(%" B_PRIu32 "): found EDID data.\n",
 					__func__, id);
+
+				if (gConnector[id]->type == VIDEO_CONNECTOR_DP) {
+					// The EDID was not read on AUX, but on DDC. Without a
+					// DPCD (a failed read gives revision 0), this is an
+					// HDMI or DVI sink, as Linux's radeon_dp_getsinktype()
+					// finds; a DisplayPort sink stays one.
+					if (dpcd_reg_read(id, DP_DPCD_REV) == 0) {
+						TRACE("%s: connector(%" B_PRIu32 "): HDMI/DVI sink on "
+							"DisplayPort, driving it with TMDS\n", __func__,
+							id);
+						gConnector[id]->dualModeTMDS = true;
+					}
+				}
 
 				if (gConnector[id]->type == VIDEO_CONNECTOR_DVII
 					|| gConnector[id]->type == VIDEO_CONNECTOR_HDMIB) {
@@ -487,6 +501,16 @@ display_get_encoder_mode(uint32 connectorIndex)
 			else
 				return ATOM_ENCODER_MODE_CRT;
 			break;
+		case VIDEO_CONNECTOR_DP:
+			if (!gConnector[connectorIndex]->dualModeTMDS) {
+				// TODO: if audio detected on edid and DCE4,
+				//       ATOM_ENCODER_MODE_DVI
+				//       if audio detected on edid not DCE4,
+				//       ATOM_ENCODER_MODE_HDMI
+				return ATOM_ENCODER_MODE_DP;
+			}
+			// An HDMI or DVI sink: drive it as an HDMI connector
+			// fall through
 		case VIDEO_CONNECTOR_HDMIA:
 			// From DCE 4 on, hdmi.cpp sends the AVI infoframe that HDMI mode
 			// needs. Linux uses HDMI mode only with audio, but the infoframe
@@ -504,16 +528,6 @@ display_get_encoder_mode(uint32 connectorIndex)
 			return ATOM_ENCODER_MODE_DVI;
 		case VIDEO_CONNECTOR_LVDS:
 			return ATOM_ENCODER_MODE_LVDS;
-		case VIDEO_CONNECTOR_DP:
-			// dig_connector = radeon_connector->con_priv;
-			// if ((dig_connector->dp_sink_type
-			//	== CONNECTOR_OBJECT_ID_DISPLAYPORT)
-			// 	|| (dig_connector->dp_sink_type == CONNECTOR_OBJECT_ID_eDP)) {
-			// 	return ATOM_ENCODER_MODE_DP;
-			// }
-			// TODO: if audio detected on edid and DCE4, ATOM_ENCODER_MODE_DVI
-			//        if audio detected on edid not DCE4, ATOM_ENCODER_MODE_HDMI
-			return ATOM_ENCODER_MODE_DP;
 		case VIDEO_CONNECTOR_EDP:
 			return ATOM_ENCODER_MODE_DP;
 		case VIDEO_CONNECTOR_DVIA:

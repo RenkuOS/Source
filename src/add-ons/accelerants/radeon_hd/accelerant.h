@@ -192,6 +192,10 @@ typedef struct {
 	struct encoder_info encoder;
 	struct encoder_info encoderExternal;
 	dp_info		dpInfo;
+	bool		dualModeTMDS;
+		// DisplayPort connector whose sink answered on DDC but not on the
+		// AUX channel: an HDMI or DVI sink (dual-mode port, or a passive
+		// adapter). It is driven with TMDS, not as DisplayPort.
 	router_info	router;
 } connector_info;
 
