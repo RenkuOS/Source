@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests apps webpositive ;
+
+SimpleTest QuitWithQueuedEventsTest : QuitWithQueuedEventsTest.cpp
+	: be [ TargetLibsupc++ ] ;
