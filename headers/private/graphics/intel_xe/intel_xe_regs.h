@@ -454,7 +454,11 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_MTL_LATENCY_SAGV			0x4578c
 #define XE_PLANE_WM_1(level)		(0x70240 + (level) * 4)	// pipe A
 #define XE_PLANE_WM_TRANS_1			0x70268
+#define XE_PLANE_WM_SAGV_1			0x70258
+#define XE_PLANE_WM_SAGV_TRANS_1	0x7025c
+#define XE_PLANE_MIN_BUF_CFG_1		0x70274	// display >= 30
 #define XE_PLANE_BUF_CFG_1			0x7027c
+#define XE_CUR_BUF_CFG_A			0x7017c	// intel_cursor_regs.h
 
 // C10 PHY registers (message bus addresses, intel_cx0_phy_regs.h)
 #define XE_C10_VDR_PLL(i)			(0xc00 + (i))

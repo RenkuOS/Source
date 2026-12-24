@@ -240,8 +240,11 @@ build_display_list(allowed_reg* list, size_t max)
 			ADD(kVrrRegs[i] + t * XE_TRANS_STRIDE, XE_GATE_PW1);
 	}
 	ADD(XE_TRANS_DDI_FUNC_CTL2 + XE_TRANS_STRIDE, XE_GATE_PW1);
+	ADD(XE_TRANS_SET_CONTEXT_LATENCY + XE_TRANS_STRIDE, XE_GATE_PW1);
+	ADD(XE_TRANS_VSYNCSHIFT + XE_TRANS_STRIDE, XE_GATE_PW1);
+	ADD(XE_TRANS_DP_MIN_HBLANK_CTL + XE_TRANS_STRIDE, XE_GATE_PW1);
 	ADD(XE_VIDEO_DIP_CTL + XE_TRANS_STRIDE, XE_GATE_PW1);
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 8; i++)
 		ADD(XE_VIDEO_DIP_AVI_DATA + XE_TRANS_STRIDE + i * 4, XE_GATE_PW1);
 	ADD(XE_PIPE_MISC_A + XE_PIPE_STRIDE, XE_GATE_PW_B);
 	static const uint32 kColorRegs[] = {
@@ -264,10 +267,14 @@ build_display_list(allowed_reg* list, size_t max)
 	static const uint16 kPlanePipeGate[] = { XE_GATE_PW_A, XE_GATE_PW_B };
 	for (int p = 0; p < 2; p++) {
 		uint32 base = p * XE_PIPE_STRIDE;
-		ADD(XE_PLANE_WM_1(0) + base, kPlanePipeGate[p]);
-		ADD(XE_PLANE_WM_1(1) + base, kPlanePipeGate[p]);
+		for (int level = 0; level < 6; level++)
+			ADD(XE_PLANE_WM_1(level) + base, kPlanePipeGate[p]);
 		ADD(XE_PLANE_WM_TRANS_1 + base, kPlanePipeGate[p]);
+		ADD(XE_PLANE_WM_SAGV_1 + base, kPlanePipeGate[p]);
+		ADD(XE_PLANE_WM_SAGV_TRANS_1 + base, kPlanePipeGate[p]);
 		ADD(XE_PLANE_BUF_CFG_1 + base, kPlanePipeGate[p]);
+		ADD(XE_PLANE_MIN_BUF_CFG_1 + base, kPlanePipeGate[p]);
+		ADD(XE_CUR_BUF_CFG_A + base, kPlanePipeGate[p]);
 	}
 	ADD(XE_PORT_BUF_CTL2_B, XE_GATE_PW1 | XE_GATE_PICA_FLAG);
 	ADD(XE_PORT_BUF_CTL3_B, XE_GATE_PW1 | XE_GATE_PICA_FLAG);

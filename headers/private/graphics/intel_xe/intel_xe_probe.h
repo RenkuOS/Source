@@ -20,7 +20,7 @@
 
 
 #define INTEL_XE_PROBE_DEVICE_NAME	"misc/intel_xe_probe"
-#define INTEL_XE_PROBE_ABI_VERSION	1
+#define INTEL_XE_PROBE_ABI_VERSION	2
 
 enum {
 	//! PCI identity, PCI config space values, EFI frame buffer; no MMIO.
@@ -58,7 +58,7 @@ enum {
 	XE_REG_SKIPPED_DC = 0x4,	//!< not read: DC5/DC6 are enabled
 };
 
-#define INTEL_XE_PROBE_MAX_REGS	192
+#define INTEL_XE_PROBE_MAX_REGS	256
 
 typedef struct {
 	uint32	offset;
