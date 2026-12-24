@@ -184,22 +184,14 @@ status_t
 LocaleRosterData::SetDefaultFormattingConventions(
 	const BFormattingConventions& newFormattingConventions)
 {
-	status_t status = B_OK;
-
 	BAutolock lock(fLock);
 	if (!lock.IsLocked())
 		return B_ERROR;
 
-	status = _SetDefaultFormattingConventions(newFormattingConventions);
-
-	if (status == B_OK)
-		status = _SaveLocaleSettings();
-
+	status_t status = _SetDefaultFormattingConventions(newFormattingConventions);
 	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddDefaultFormattingConventionsToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
+		status = _SaveAndBroadcast(&LocaleRosterData::_SaveLocaleSettings,
+			&LocaleRosterData::_AddDefaultFormattingConventionsToMessage);
 	}
 
 	return status;
@@ -209,22 +201,14 @@ LocaleRosterData::SetDefaultFormattingConventions(
 status_t
 LocaleRosterData::SetDefaultTimeZone(const BTimeZone& newZone)
 {
-	status_t status = B_OK;
-
 	BAutolock lock(fLock);
 	if (!lock.IsLocked())
 		return B_ERROR;
 
-	status = _SetDefaultTimeZone(newZone);
-
-	if (status == B_OK)
-		status = _SaveTimeSettings();
-
+	status_t status = _SetDefaultTimeZone(newZone);
 	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddDefaultTimeZoneToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
+		status = _SaveAndBroadcast(&LocaleRosterData::_SaveTimeSettings,
+			&LocaleRosterData::_AddDefaultTimeZoneToMessage);
 	}
 
 	return status;
@@ -234,22 +218,14 @@ LocaleRosterData::SetDefaultTimeZone(const BTimeZone& newZone)
 status_t
 LocaleRosterData::SetPreferredLanguages(const BMessage* languages)
 {
-	status_t status = B_OK;
-
 	BAutolock lock(fLock);
 	if (!lock.IsLocked())
 		return B_ERROR;
 
-	status = _SetPreferredLanguages(languages);
-
-	if (status == B_OK)
-		status = _SaveLocaleSettings();
-
+	status_t status = _SetPreferredLanguages(languages);
 	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddPreferredLanguagesToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
+		status = _SaveAndBroadcast(&LocaleRosterData::_SaveLocaleSettings,
+			&LocaleRosterData::_AddPreferredLanguagesToMessage);
 	}
 
 	return status;
@@ -265,14 +241,27 @@ LocaleRosterData::SetFilesystemTranslationPreferred(bool preferred)
 
 	_SetFilesystemTranslationPreferred(preferred);
 
-	status_t status = _SaveLocaleSettings();
+	return _SaveAndBroadcast(&LocaleRosterData::_SaveLocaleSettings,
+		&LocaleRosterData::_AddFilesystemTranslationPreferenceToMessage);
+}
 
-	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddFilesystemTranslationPreferenceToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
-	}
+
+/*!	Saves the settings with \a save, then tells all applications about the
+	change in a B_LOCALE_CHANGED message filled in by \a addToMessage.
+	The caller must hold fLock.
+*/
+status_t
+LocaleRosterData::_SaveAndBroadcast(status_t (LocaleRosterData::*save)(),
+	status_t (LocaleRosterData::*addToMessage)(BMessage*) const)
+{
+	status_t status = (this->*save)();
+	if (status != B_OK)
+		return status;
+
+	BMessage updateMessage(B_LOCALE_CHANGED);
+	status = (this->*addToMessage)(&updateMessage);
+	if (status == B_OK)
+		status = be_roster->Broadcast(&updateMessage);
 
 	return status;
 }

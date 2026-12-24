@@ -71,6 +71,10 @@ private:
 
 			status_t			_LoadTimeSettings();
 			status_t			_SaveTimeSettings();
+			status_t			_SaveAndBroadcast(
+									status_t (LocaleRosterData::*save)(),
+									status_t (LocaleRosterData::*addToMessage)(
+										BMessage* message) const);
 
 			status_t			_SetDefaultFormattingConventions(
 									const BFormattingConventions& conventions);
