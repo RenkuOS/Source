@@ -33,8 +33,9 @@
 	mode it uses the firmware's buffer as is. The only register writes are
 	PLANE_SURF and PLANE_CTL of that plane (in our own scanout only; the
 	latter to blank), in own mode also the pipe source size, plane size and
-	stride and pipe scaler 1 for scaled modes (scaler.cpp), and the
-	backlight PWM duty; see write_register(). GGTT entries are written only in takeover
+	stride and pipe scaler 1 for scaled modes (scaler.cpp), the
+	backlight PWM duty, and GMBUS0/GMBUS1 to read an external monitor's
+	EDID (hotplug.cpp); see write_register(). GGTT entries are written only in takeover
 	mode and only inside the range we allocated; see write_pte(). Unused
 	GGTT entries hold whatever value the firmware uses for them (0 or a
 	scratch page entry, as xe_ggtt_clear() does); we learn it by sampling
@@ -151,6 +152,7 @@ status_t
 write_register(intel_xe_info& info, uint32 offset, uint32 value)
 {
 	bool allowed = offset == XE_BLC_PWM_DUTY1
+		|| offset == XE_GMBUS0 || offset == XE_GMBUS1
 		|| own_scanout_register(info, offset);
 	if (!allowed) {
 		TRACE("BUG: write to register 0x%" B_PRIx32 " is not allowed\n",
@@ -743,6 +745,8 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 
 	info.fb_area = -1;
 	info.shared_area = -1;
+	info.external_thread = -1;
+	info.external_quit = -1;
 	info.shared = NULL;
 	info.taken_over = false;
 	info.blanked = false;
@@ -823,6 +827,7 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	shared.frame_buffer_physical = info.bar2_base + shared.stolen_offset;
 
 	intel_xe_build_modes(info);
+	intel_xe_start_external_display(info);
 
 	if (takeover && info.policy_range) {
 		TRACE("ready (own): our surface GGTT 0x%08" B_PRIx32 " (claimed by "
@@ -848,6 +853,9 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 void
 intel_xe_uninit(intel_xe_info& info)
 {
+	intel_xe_stop_external_display(info);
+		// before anything it reads is unmapped
+
 	if (info.blanked && info.mmio_area >= 0)
 		intel_xe_set_dpms(info, B_DPMS_ON);
 		// never leave the panel dark for the framebuffer driver

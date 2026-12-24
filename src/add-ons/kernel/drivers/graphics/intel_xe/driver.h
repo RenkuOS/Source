@@ -87,6 +87,12 @@ struct intel_xe_info {
 	bool			blanked;
 	bool			plane_blanked;
 	uint32			unblank_duty;		//!< duty to restore on unblank
+
+	// external monitor on DDI B (hotplug.cpp)
+	thread_id		external_thread;
+	sem_id			external_quit;		//!< deleted to stop the thread
+	bigtime_t		external_next_read;	//!< next EDID attempt while connected
+	status_t		external_last_error;	//!< of the last EDID attempt
 };
 
 
@@ -133,6 +139,10 @@ void		intel_xe_build_modes(intel_xe_info& info);
 status_t	intel_xe_set_mode(intel_xe_info& info, uint32 index);
 status_t	intel_xe_restore_native_mode(intel_xe_info& info);
 uint32		intel_xe_dpms_capabilities(const intel_xe_info& info);
+
+// hotplug.cpp
+void		intel_xe_start_external_display(intel_xe_info& info);
+void		intel_xe_stop_external_display(intel_xe_info& info);
 
 
 #endif	/* INTEL_XE_DRIVER_H */

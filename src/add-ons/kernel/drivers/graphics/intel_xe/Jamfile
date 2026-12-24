@@ -6,6 +6,8 @@ UsePrivateKernelHeaders ;
 KernelAddon intel_xe :
 	device.cpp
 	driver.cpp
+	gmbus.cpp
+	hotplug.cpp
 	intel_xe.cpp
 	scaler.cpp
 	;

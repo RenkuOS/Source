@@ -22,7 +22,7 @@
 
 
 #define INTEL_XE_ACCELERANT_NAME	"intel_xe.accelerant"
-#define INTEL_XE_ABI_VERSION		5
+#define INTEL_XE_ABI_VERSION		6
 
 //! One-shot arm file: without it the driver publishes no device.
 #define INTEL_XE_ARM_FILE			"/boot/home/config/settings/intel_xe_arm"
@@ -78,6 +78,16 @@ enum {
 	INTEL_XE_SET_MODE,
 };
 
+//! intel_xe_shared_info::external_hpd
+enum {
+	INTEL_XE_HPD_DISCONNECTED = 0,
+	INTEL_XE_HPD_CONNECTED = 1,
+	INTEL_XE_HPD_DETECTION_OFF = 2,	//!< the firmware left HPD detection off
+	INTEL_XE_HPD_UNKNOWN = 3,		//!< not polled yet, or registers off
+};
+
+#define INTEL_XE_EXTERNAL_EDID_SIZE	256	//!< base block and one extension
+
 //! Modes the driver offers: the native one first, then scaled ones.
 #define INTEL_XE_MAX_MODES			8
 
@@ -112,6 +122,15 @@ typedef struct {
 	uint32			mode_index;			//!< current entry of modes
 	uint32			hw_mode_count;		//!< 1 unless the scaler can be used
 	display_mode	modes[INTEL_XE_MAX_MODES];
+
+	// The external monitor on DDI B (HDMI), polled by the driver once a
+	// second (hotplug.cpp). Not shown yet: the screen is the panel's, so
+	// this is not reported through B_GET_EDID_INFO.
+	uint32			external_generation;	//!< bumped on every change
+	uint8			external_hpd;			//!< INTEL_XE_HPD_*
+	uint8			external_edid_blocks;	//!< 0 if no EDID was read
+	uint16			_reserved2;
+	uint8			external_edid[INTEL_XE_EXTERNAL_EDID_SIZE];
 } intel_xe_shared_info;
 
 

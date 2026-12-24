@@ -327,6 +327,8 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_DP_TP_CTL_TRAIN_PAT3		(4u << 8)
 #define XE_DP_TP_CTL_TRAIN_NORMAL	(3u << 8)
 #define XE_PORT_BUF_CTL2_A			0x16fa04
+#define XE_PORT_BUF_CTL2_B			0x16fc04
+#define XE_PORT_BUF_CTL3_B			0x16fc08
 #define XE_PORT_WIDTH_MASK			(7u << 1)
 #define XE_PORT_DATA_WIDTH_MASK		(3u << 18)	// 0 = 10 bit
 #define XE_PORT_CLOCK_PLL_REQUEST(l)	(1u << (31 - (l) * 4))
@@ -398,6 +400,47 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_GMBUS_SATOER				(1u << 10)	// NAK
 #define XE_GMBUS_ACTIVE				(1u << 9)
 #define XE_DDC_EDID_ADDRESS			0x50
+
+// VRR timing generator, transcoder A (B +0x1000) (intel_vrr_regs.h). Display
+// version >= 30 always runs transcoders from it (intel_vrr_always_use_vrr_tg).
+#define XE_TRANS_VRR_CTL			0x60420
+#define XE_TRANS_VRR_VMAX			0x60424
+#define XE_TRANS_VRR_STATUS			0x6042c
+#define XE_TRANS_VRR_VMIN			0x60434
+#define XE_TRANS_VRR_FLIPLINE		0x60438
+#define XE_TRANS_PUSH				0x60a70
+#define XE_TRANS_VRR_VSYNC			0x60078
+
+// Transcoder: DDI function 2, infoframes (intel_display_regs.h)
+#define XE_TRANS_DDI_FUNC_CTL2		0x60404
+#define XE_VIDEO_DIP_CTL			0x60200	// HSW_TVIDEO_DIP_CTL
+#define XE_VIDEO_DIP_AVI_DATA		0x60220	// + 4 * dword, 8 dwords
+
+// Pipe colour: CSC and gamma, pipe A (B +0x100 / +0x800) (intel_color_regs.h)
+#define XE_PIPE_CSC_COEFF_RY_GY_A	0x49010
+#define XE_PIPE_CSC_COEFF_BY_A		0x49014
+#define XE_PIPE_CSC_MODE_A			0x49028
+#define XE_PIPE_CSC_POSTOFF_HI_A	0x49040
+#define XE_PIPE_CSC_POSTOFF_ME_A	0x49044
+#define XE_PIPE_CSC_POSTOFF_LO_A	0x49048
+#define XE_PIPE_CSC_STRIDE			0x100
+#define XE_GAMMA_MODE_A				0x4a480
+#define XE_GAMMA_MODE_STRIDE		0x800
+
+// Display buffer, MBUS and watermarks (skl_watermark_regs.h,
+// skl_universal_plane_regs.h). Slices are named as Linux's DBUF_S1..S4.
+#define XE_DBUF_CTL_S1				0x45008
+#define XE_DBUF_CTL_S2				0x44fe8
+#define XE_DBUF_CTL_S3				0x44300
+#define XE_DBUF_CTL_S4				0x44304
+#define XE_MBUS_CTL					0x4438c
+#define XE_MTL_LATENCY_LP0_LP1		0x45780
+#define XE_MTL_LATENCY_LP2_LP3		0x45784
+#define XE_MTL_LATENCY_LP4_LP5		0x45788
+#define XE_MTL_LATENCY_SAGV			0x4578c
+#define XE_PLANE_WM_1(level)		(0x70240 + (level) * 4)	// pipe A
+#define XE_PLANE_WM_TRANS_1			0x70268
+#define XE_PLANE_BUF_CFG_1			0x7027c
 
 // C10 PHY registers (message bus addresses, intel_cx0_phy_regs.h)
 #define XE_C10_VDR_PLL(i)			(0xc00 + (i))
