@@ -2397,7 +2397,17 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 		uint64 dirCount = dataReader.ReadUnsignedLEB128(0);
 		TRACE_LINES("  dirCount:             %" B_PRIu64 "\n", dirCount);
 
+		// Without a format the entries have no data, and the count is a
+		// number from the file: the loop would not end with the data.
+		if (dirCount > 0 && dirEntryFormatCount == 0)
+			return B_BAD_DATA;
+
 		for (uint64 i = 0; i < dirCount; i++) {
+			// Behind the end of the data everything reads as 0, which is
+			// a valid entry for some forms (DW_FORM_line_strp).
+			if (dataReader.HasOverflow())
+				return B_BAD_DATA;
+
 			dirEntryFormatReader.SeekAbsolute(0);
 			for (unsigned int j = 0; j < dirEntryFormatCount; j++) {
 				uint64 content = dirEntryFormatReader.ReadUnsignedLEB128(0);
@@ -2424,6 +2434,8 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 
 			}
 		}
+		if (dataReader.HasOverflow())
+			return B_BAD_DATA;
 
 		// the files are numbered from 0
 		unit->SetFirstFileNumber(0);
@@ -2449,6 +2461,9 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 		TRACE_LINES("  fileNameCount:        %" B_PRIu64 "\n", fileNameCount);
 
 		for (uint64 i = 0; i < fileNameCount; i++) {
+			if (dataReader.HasOverflow())
+				return B_BAD_DATA;
+
 			const char* fileName = NULL;
 			uint64 dirIndex = 0xffffffffffffffffull;
 			uint64 modificationTime = 0;
@@ -2512,6 +2527,8 @@ DwarfFile::_ParseLineInfo(CompilationUnit* unit)
 			if (!unit->AddFile(fileName, dirIndex))
 				return B_NO_MEMORY;
 		}
+		if (dataReader.HasOverflow())
+			return B_BAD_DATA;
 	} else {
 		// include directories
 		TRACE_LINES("  include directories:\n");
