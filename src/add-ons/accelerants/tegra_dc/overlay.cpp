@@ -59,7 +59,8 @@ key_range(const overlay_window& window, uint32& lower, uint32& upper)
 	lower = upper = 0;
 	for (int32 i = 0; i < 3; i++) {
 		uint32 low = (keys[i]->value & keys[i]->mask) << shifts[i];
-		uint32 high = ((keys[i]->value | ~keys[i]->mask) << shifts[i]) & 0xff;
+		uint32 high = ((keys[i]->value | ~(uint32)keys[i]->mask) << shifts[i])
+			& 0xff;
 		lower |= (low & 0xff) << (8 * i);
 		upper |= high << (8 * i);
 	}

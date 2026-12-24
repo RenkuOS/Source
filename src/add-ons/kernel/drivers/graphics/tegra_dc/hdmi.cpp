@@ -17,6 +17,7 @@
 */
 
 
+#include "dc_registers.h"
 #include "hdmi.h"
 #include "tegra_dc_info.h"
 
@@ -116,89 +117,7 @@ extern "C" status_t arm_dvc_i2c_write(uint8 address, uint8 reg,
 #define DDC_BUS_KHZ					100
 #define DDC_EDID_ADDRESS			0x50
 
-// Display controller B (word offsets)
-#define TEGRA20_DC_B_BASE			0x54240000
-#define TEGRA20_DC_SIZE				0x10000
-#define DC_CMD_DISPLAY_COMMAND		0x032
-#define DISPLAY_CTRL_C_DISPLAY		(1u << 5)
-#define DC_CMD_DISPLAY_POWER_CONTROL	0x036
-#define DISPLAY_POWER_ALL			0x00050155	// PW0-PW4, PM0, PM1
-#define DC_CMD_INT_MASK				0x038
-#define DC_CMD_INT_ENABLE			0x039
-#define DC_CMD_STATE_CONTROL		0x041
-#define STATE_GENERAL_ACT_REQ		(1u << 0)
-#define STATE_WIN_A_ACT_REQ			(1u << 1)
-#define STATE_WIN_B_ACT_REQ			(1u << 2)
-#define STATE_WIN_C_ACT_REQ			(1u << 3)
-#define STATE_WIN_B_UPDATE			(1u << 10)
-#define STATE_GENERAL_UPDATE		(1u << 8)
-#define STATE_WIN_A_UPDATE			(1u << 9)
-#define STATE_WIN_C_UPDATE			(1u << 11)
-#define DC_CMD_DISPLAY_WINDOW_HEADER	0x042
-#define WINDOW_A_SELECT				(1u << 4)
-#define WINDOW_B_SELECT				(1u << 5)
-#define WINDOW_C_SELECT				(1u << 6)
-#define DC_DISP_SIGNAL_OPTIONS0		0x400
-#define H_PULSE2_ENABLE				(1u << 12)
-#define DC_DISP_WIN_OPTIONS			0x402
-#define HDMI_ENABLE					(1u << 30)
-#define DC_DISP_MEM_HIGH_PRIORITY	0x403
-#define DC_DISP_MEM_HIGH_PRIORITY_TIMER	0x404
-#define DC_DISP_TIMING_OPTIONS		0x405
-#define DC_DISP_REF_TO_SYNC			0x406
-#define DC_DISP_SYNC_WIDTH			0x407
-#define DC_DISP_BACK_PORCH			0x408
-#define DC_DISP_ACTIVE				0x409
-#define DC_DISP_FRONT_PORCH			0x40a
-#define DC_DISP_H_PULSE2_CONTROL	0x415
-#define PULSE_QUAL_VACTIVE			(2u << 6)
-#define PULSE_LAST_END_A			(1u << 8)
-#define DC_DISP_H_PULSE2_POSITION_A	0x416
-#define DC_DISP_CLOCK_CONTROL		0x42e
-#define DC_DISP_INTERFACE_CONTROL	0x42f
-#define DC_DISP_COLOR_CONTROL		0x430
-#define BASE_COLOR_SIZE_888			8
-#define DC_DISP_BORDER_COLOR		0x435
-
-#define WIN_OPTIONS					0x700
-#define WIN_OPTIONS_COLOR_EXPAND	(1u << 6)
-#define WIN_OPTIONS_ENABLE			(1u << 30)
-#define WIN_BYTE_SWAP				0x701
-#define WIN_COLOR_DEPTH				0x703
-#define WIN_POSITION				0x704
-#define WIN_SIZE					0x705
-#define WIN_PRESCALED_SIZE			0x706
-#define WIN_H_INITIAL_DDA			0x707
-#define WIN_V_INITIAL_DDA			0x708
-#define WIN_DDA_INCREMENT			0x709
-#define WIN_LINE_STRIDE				0x70a
-#define WIN_BUF_STRIDE				0x70b
-#define WIN_BUFFER_ADDR_MODE		0x70d
-#define WIN_OPTIONS_H_FILTER		(1u << 8)
-#define WIN_OPTIONS_V_FILTER		(1u << 10)
-#define WIN_OPTIONS_CSC				(1u << 18)
-#define WINC_H_FILTER_P00			0x601
-#define WINC_CSC_YOF				0x611
-#define WINC_V_FILTER_P00			0x619
-#define DC_DISP_COLOR_KEY0_LOWER	0x436
-#define DC_DISP_COLOR_KEY0_UPPER	0x437
-#define BLEND_CKEY0					1u
-#define MAX_H_DDA_2_BYTES			0x8000
-#define MAX_H_DDA_4_BYTES			0x4000
-#define MAX_V_DDA					0xf000
-#define WIN_BLEND_NOKEY				0x70f
-#define WIN_BLEND_1WIN				0x710
-#define WIN_BLEND_2WIN_X			0x711
-#define WIN_BLEND_2WIN_Y			0x712
-#define WIN_BLEND_3WIN				0x713
-#define WINBUF_START_ADDR			0x800
-#define WINBUF_ADDR_H_OFFSET		0x806
-#define WINBUF_ADDR_V_OFFSET		0x808
-#define BLEND_FIX_255				0x00ffff00
-#define BLEND_ALPHA_255				0x00ffff04
-#define BLEND_DEPENDENT				0x00000008
-#define COLOR_DEPTH_B5G6R5			6
-#define COLOR_DEPTH_B8G8R8A8		12
+// The cursor image is always 64 pixels wide
 #define CURSOR_BYTES_PER_ROW		256
 
 // HDMI block (word offsets)
@@ -318,20 +237,17 @@ static const hdmi_mode k720p = {
 };
 
 
-// TMDS output settings; the driver settings can change them for screens or
-// cables that need it (they are read again at each hot plug)
-struct tmds_settings {
-	bool	force_dvi;
-	uint32	pre_emphasis;	// PE_CURRENT units of 0.5 mA, 0 = off
-	uint32	drive_current;	// DRIVE_CURRENT code, 1.5 mA + n * 0.375 mA
-	uint32	vco_cap;
-
-	// experiments with the HDMI audio, also from the driver settings
+// What the driver settings (~/config/settings/kernel/drivers/tegra_dc) can
+// change for screens or cables that need it; read again at each hot plug.
+// The HDMI media node writes most of them. Besides these, "hdmi_output false"
+// leaves the output off until the settings change, "hdmi false" does not even
+// map its registers.
+struct output_settings {
+	bool	force_dvi;		// "hdmi_dvi true": no audio, no infoframes
 	bool	force_720p;		// "hdmi_mode 720p"
-	bool	preferred_mode;	// "hdmi_mode preferred"
-	bool	hardware_cts;	// "hdmi_hw_cts": the block measures CTS itself
-	bool	audio_auto;		// "hdmi_audio_auto": source chosen by the block
-							// (the default: S/PDIF forced sounded worse)
+	bool	preferred_mode;	// "hdmi_mode preferred": the screen's own mode
+	uint32	pre_emphasis;	// "hdmi_pre_emphasis", units of 0.5 mA, 0 = off
+	uint32	drive_current;	// "hdmi_drive_current", 1.5 mA + n * 0.375 mA
 };
 
 
@@ -390,7 +306,7 @@ static struct {
 	char			screen_name[16];
 	bool			active;
 	hdmi_mode		mode;
-	tmds_settings	tmds;
+	output_settings	settings;
 } sHdmi;
 
 
@@ -513,10 +429,9 @@ screen_plugged()
 //	#pragma mark - DDC
 
 
-/*!	I2C2 is also set up by the tegra_i2c bus driver, with no devices on it;
-	it is reset here every time with the same settings (100 kHz): after a
-	hot plug the controller kept words in its transmit FIFO and never sent
-	them.
+/*!	The tegra_i2c bus driver leaves I2C2 to this one, as the device tree has
+	it for the DDC bus. It is reset here every time (100 kHz): after a hot
+	plug the controller kept words in its transmit FIFO and never sent them.
 */
 static void
 setup_ddc()
@@ -928,8 +843,8 @@ program_mirror_window()
 	write_dc(WIN_LINE_STRIDE, sHdmi.bytes_per_row);
 	write_dc(WIN_BUF_STRIDE, 0);
 	write_dc(WIN_BUFFER_ADDR_MODE, 0);
-	write_dc(WIN_BLEND_NOKEY, BLEND_FIX_255);
-	write_dc(WIN_BLEND_1WIN, BLEND_FIX_255);
+	write_dc(WIN_BLEND_NOKEY, BLEND_OPAQUE);
+	write_dc(WIN_BLEND_1WIN, BLEND_OPAQUE);
 	write_dc(WINBUF_START_ADDR, sHdmi.physical);
 	write_dc(WINBUF_ADDR_H_OFFSET, 0);
 	write_dc(WINBUF_ADDR_V_OFFSET, 0);
@@ -1000,43 +915,16 @@ static void
 setup_cursor_blending()
 {
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_C_SELECT);
-	write_dc(WIN_BLEND_NOKEY, BLEND_FIX_255);
-	write_dc(WIN_BLEND_1WIN, BLEND_ALPHA_255);
-	write_dc(WIN_BLEND_2WIN_X, BLEND_ALPHA_255);
-	write_dc(WIN_BLEND_2WIN_Y, BLEND_ALPHA_255);
-	write_dc(WIN_BLEND_3WIN, BLEND_ALPHA_255);
+	write_dc(WIN_BLEND_NOKEY, BLEND_OPAQUE);
+	write_dc(WIN_BLEND_1WIN, BLEND_ALPHA);
+	write_dc(WIN_BLEND_2WIN_X, BLEND_ALPHA);
+	write_dc(WIN_BLEND_2WIN_Y, BLEND_ALPHA);
+	write_dc(WIN_BLEND_3WIN, BLEND_ALPHA);
 
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_A_SELECT);
-	write_dc(WIN_BLEND_2WIN_X, BLEND_FIX_255);
-	write_dc(WIN_BLEND_2WIN_Y, BLEND_DEPENDENT);
-	write_dc(WIN_BLEND_3WIN, BLEND_DEPENDENT);
-}
-
-
-/*!	Window B of display controller B: the scaling filters and the BT.601
-	color space conversion, as window B of controller A has them.
-*/
-static void
-setup_overlay_window()
-{
-	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_B_SELECT);
-	for (uint32 phase = 0; phase < 16; phase++) {
-		write_dc(WINC_H_FILTER_P00 + phase,
-			((8 * phase) << 16) | ((128 - 8 * phase) << 8));
-		write_dc(WINC_V_FILTER_P00 + phase, 128 - 8 * phase);
-	}
-	static const uint32 kCsc[] = { 0xf0, 298, 0, 409, 0x400 - 100,
-		0x400 - 208, 516, 0 };
-	for (size_t i = 0; i < B_COUNT_OF(kCsc); i++)
-		write_dc(WINC_CSC_YOF + i, kCsc[i]);
-
-	// opaque, under the cursor
-	write_dc(WIN_BLEND_NOKEY, BLEND_FIX_255);
-	write_dc(WIN_BLEND_1WIN, BLEND_FIX_255);
-	write_dc(WIN_BLEND_2WIN_X, BLEND_DEPENDENT);
-	write_dc(WIN_BLEND_2WIN_Y, BLEND_DEPENDENT);
-	write_dc(WIN_BLEND_3WIN, BLEND_DEPENDENT);
-	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_A_SELECT);
+	write_dc(WIN_BLEND_2WIN_X, BLEND_OPAQUE);
+	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_DEPENDENT);
+	write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
 }
 
 
@@ -1057,9 +945,9 @@ program_video_window()
 	uint32 hIncrement = dda_increment(video.width, width);
 	uint32 vIncrement = dda_increment(video.height, height);
 	uint32 maxHIncrement = video.bytes_per_pixel == 2
-		? MAX_H_DDA_2_BYTES : MAX_H_DDA_4_BYTES;
+		? MAX_H_SCALE_2_BYTES * 0x1000 : MAX_H_SCALE_4_BYTES * 0x1000;
 	bool visible = width > 1 && height > 1 && hIncrement <= maxHIncrement
-		&& vIncrement <= MAX_V_DDA;
+		&& vIncrement <= MAX_V_SCALE * 0x1000;
 
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_B_SELECT);
 	write_dc(WIN_COLOR_DEPTH, video.color_depth);
@@ -1108,9 +996,9 @@ program_overlay_window()
 	uint32 hIncrement = dda_increment(overlay.source_width, width);
 	uint32 vIncrement = dda_increment(overlay.source_height, height);
 	uint32 maxHIncrement = overlay.bytes_per_pixel == 2
-		? MAX_H_DDA_2_BYTES : MAX_H_DDA_4_BYTES;
+		? MAX_H_SCALE_2_BYTES * 0x1000 : MAX_H_SCALE_4_BYTES * 0x1000;
 	bool visible = overlay.visible && width > 1 && height > 1
-		&& hIncrement <= maxHIncrement && vIncrement <= MAX_V_DDA;
+		&& hIncrement <= maxHIncrement && vIncrement <= MAX_V_SCALE * 0x1000;
 
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_B_SELECT);
 	if (!visible)
@@ -1141,7 +1029,7 @@ program_overlay_window()
 	write_dc(DC_CMD_DISPLAY_WINDOW_HEADER, WINDOW_A_SELECT);
 	uint32 under = overlay.color_key ? BLEND_CKEY0 : 0;
 	write_dc(WIN_BLEND_2WIN_X, under);
-	write_dc(WIN_BLEND_3WIN, visible ? under : BLEND_DEPENDENT);
+	write_dc(WIN_BLEND_3WIN, visible ? under : BLEND_CONTROL_DEPENDENT);
 
 	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_UPDATE | STATE_WIN_A_UPDATE
 		| STATE_WIN_B_UPDATE);
@@ -1194,7 +1082,7 @@ start_display_controller()
 		write_dc(WIN_OPTIONS, 0);
 	}
 	setup_cursor_blending();
-	setup_overlay_window();
+	setup_video_window(sHdmi.dc);
 	program_mirror_window();
 	program_cursor_window();
 	program_overlay_window();
@@ -1267,8 +1155,8 @@ setup_audio_packets()
 		+ 128 * 44100 / 2) / (128 * 44100));
 
 	write_hdmi(HDMI_AUDIO_CNTRL0, AUDIO_CNTRL0_FRAMES_PER_BLOCK(0xc0)
-		| AUDIO_CNTRL0_ERROR_TOLERANCE(6)
-		| (sHdmi.tmds.audio_auto ? 0 : AUDIO_CNTRL0_SOURCE_SPDIF));
+		| AUDIO_CNTRL0_ERROR_TOLERANCE(6));
+		// the block chooses the source: S/PDIF forced sounded worse
 
 	write_hdmi(HDMI_ACR_CTRL, 0);
 	write_hdmi(HDMI_AUDIO_N, AUDIO_N_RESETF | AUDIO_N_GENERATE_ALTERNATE
@@ -1281,8 +1169,7 @@ setup_audio_packets()
 		write_hdmi(HDMI_ACR_SUBPACK_LOW(i), i == 1
 			? ACR_SUBPACK_CTS(cts) : 0);
 	}
-	write_hdmi(HDMI_SPARE, SPARE_HW_CTS
-		| (sHdmi.tmds.hardware_cts ? 0 : SPARE_FORCE_SW_CTS)
+	write_hdmi(HDMI_SPARE, SPARE_HW_CTS | SPARE_FORCE_SW_CTS
 		| SPARE_CTS_RESET_VAL(1));
 	write_hdmi(HDMI_AUDIO_N, read_hdmi(HDMI_AUDIO_N) & ~AUDIO_N_RESETF);
 
@@ -1368,17 +1255,18 @@ start_hdmi(bool hdmiSink)
 	}
 
 	// TMDS settings of the Tegra 2: pre-emphasis above 27 MHz
-	const tmds_settings& tmds = sHdmi.tmds;
+	const output_settings& settings = sHdmi.settings;
 	bool slow = mode.pixel_clock <= 27000;
-	uint32 preEmphasis = slow ? 0 : tmds.pre_emphasis;
+	uint32 preEmphasis = slow ? 0 : settings.pre_emphasis;
 	write_hdmi(HDMI_SOR_PLL0, SOR_PLL_BG_V17_S(3) | SOR_PLL_ICHPMP(1)
-		| SOR_PLL_RESISTORSEL | SOR_PLL_VCOCAP(slow ? 0 : tmds.vco_cap)
+		| SOR_PLL_RESISTORSEL | SOR_PLL_VCOCAP(slow ? 0 : 1)
 		| SOR_PLL_TX_REG_LOAD(3));
 	write_hdmi(HDMI_SOR_PLL1, SOR_PLL_TMDS_TERM_ENABLE
 		| (preEmphasis != 0 ? SOR_PLL_PE_EN : 0));
 	write_hdmi(HDMI_PE_CURRENT, PE_CURRENT_ALL(preEmphasis));
 	write_hdmi(HDMI_SOR_LANE_DRIVE_CURRENT,
-		DRIVE_CURRENT_ALL(tmds.drive_current) | DRIVE_CURRENT_FUSE_OVERRIDE);
+		DRIVE_CURRENT_ALL(settings.drive_current)
+			| DRIVE_CURRENT_FUSE_OVERRIDE);
 
 	write_hdmi(HDMI_SOR_SEQ_CTL, SOR_SEQ_PD_PC(8) | SOR_SEQ_PD_PC_ALT(8));
 	uint32 instruction = SOR_SEQ_INST_WAIT_TIME(1) | SOR_SEQ_INST_WAIT_VSYNC
@@ -1465,39 +1353,33 @@ disconnect()
 static void
 connect()
 {
-	void* settings = load_driver_settings("tegra_dc");
-	tmds_settings tmds = {};
+	void* handle = load_driver_settings("tegra_dc");
+	output_settings settings = {};
 	// "hdmi_output false" leaves the HDMI block off with a screen plugged in
-	bool outputEnabled = get_driver_boolean_parameter(settings, "hdmi_output",
+	bool outputEnabled = get_driver_boolean_parameter(handle, "hdmi_output",
 		true, true);
 	mutex_lock(&sHdmi.lock);
 	sHdmi.output_enabled = outputEnabled;
 	mutex_unlock(&sHdmi.lock);
 	if (!outputEnabled) {
-		unload_driver_settings(settings);
+		unload_driver_settings(handle);
 		dprintf("tegra_dc: hdmi: output turned off in the settings\n");
 		return;
 	}
 	// "hdmi_dvi true" sends plain DVI even to HDMI sinks
-	tmds.force_dvi = get_driver_boolean_parameter(settings, "hdmi_dvi", false,
-		true);
-	tmds.pre_emphasis = min_c(strtoul(get_driver_parameter(settings,
+	settings.force_dvi = get_driver_boolean_parameter(handle, "hdmi_dvi",
+		false, true);
+	settings.pre_emphasis = min_c(strtoul(get_driver_parameter(handle,
 		"hdmi_pre_emphasis", "12", "12"), NULL, 0), 0xfu);
 		// 12 = 6 mA, as Linux has it for the Tegra 2
-	tmds.drive_current = min_c(strtoul(get_driver_parameter(settings,
+	settings.drive_current = min_c(strtoul(get_driver_parameter(handle,
 		"hdmi_drive_current", "15", "15"), NULL, 0), 0x3fu);
-	const char* modeName = get_driver_parameter(settings, "hdmi_mode", NULL,
+	const char* modeName = get_driver_parameter(handle, "hdmi_mode", NULL,
 		NULL);
-	tmds.force_720p = modeName != NULL && strcmp(modeName, "720p") == 0;
-	tmds.preferred_mode = modeName != NULL
+	settings.force_720p = modeName != NULL && strcmp(modeName, "720p") == 0;
+	settings.preferred_mode = modeName != NULL
 		&& strcmp(modeName, "preferred") == 0;
-	tmds.hardware_cts = get_driver_boolean_parameter(settings, "hdmi_hw_cts",
-		false, true);
-	tmds.audio_auto = get_driver_boolean_parameter(settings,
-		"hdmi_audio_auto", true, true);
-	tmds.vco_cap = min_c(strtoul(get_driver_parameter(settings,
-		"hdmi_vco_cap", "1", "1"), NULL, 0), 0xfu);
-	unload_driver_settings(settings);
+	unload_driver_settings(handle);
 
 	status_t status = set_hdmi_power(true);
 	if (status != B_OK) {
@@ -1522,16 +1404,17 @@ connect()
 	MutexLocker locker(sHdmi.lock);
 
 	bool hdmiSink = true;
-	sHdmi.tmds = tmds;
+	sHdmi.settings = settings;
 	sHdmi.mode = k720p;
 	sHdmi.screen_name[0] = '\0';
 	sHdmi.has_edid = status == B_OK;
 	if (status == B_OK) {
 		hdmiSink = is_hdmi_sink(edid, edidSize);
 		hdmi_mode chosen;
-		if (!tmds.force_720p && choose_mode(edid, edidSize,
-				tmds.preferred_mode, chosen))
+		if (!settings.force_720p && choose_mode(edid, edidSize,
+				settings.preferred_mode, chosen)) {
 			sHdmi.mode = chosen;
+		}
 		char name[14] = "";
 		for (uint32 offset = 0x36; offset < 0x7e; offset += 18) {
 			const uint8* descriptor = edid + offset;
@@ -1553,7 +1436,7 @@ connect()
 		ERROR("no EDID (%s), trying 1280x720\n", strerror(status));
 
 	sHdmi.hdmi_sink = hdmiSink;
-	if (tmds.force_dvi)
+	if (settings.force_dvi)
 		hdmiSink = false;
 	sHdmi.sending_dvi = !hdmiSink;
 
@@ -1573,12 +1456,10 @@ connect()
 	}
 
 	dprintf("tegra_dc: hdmi: %ux%u, %" B_PRIu32 " kHz, totals %ux%u, VIC %u, "
-		"%s, pre-emphasis %" B_PRIu32 ", drive %" B_PRIu32 ", VCO cap %"
-		B_PRIu32 "%s%s\n", mode.h_display, mode.v_display, mode.pixel_clock,
+		"%s, pre-emphasis %" B_PRIu32 ", drive %" B_PRIu32 "\n",
+		mode.h_display, mode.v_display, mode.pixel_clock,
 		mode.h_total, mode.v_total, mode.vic, hdmiSink ? "HDMI" : "DVI",
-		tmds.pre_emphasis, tmds.drive_current, tmds.vco_cap,
-		tmds.hardware_cts ? ", hardware CTS" : "",
-		tmds.audio_auto ? ", audio source auto" : "");
+		settings.pre_emphasis, settings.drive_current);
 }
 
 

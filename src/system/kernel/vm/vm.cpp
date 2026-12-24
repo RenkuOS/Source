@@ -3016,9 +3016,15 @@ vm_clone_area(team_id team, const char* name, void** address,
 				ASSERT_ALWAYS(status == B_OK);
 			}
 		} else {
-			// the same memory must not be mapped with different types
-			const uint32 memoryType = sourceArea->MemoryType();
-			newArea->SetMemoryType(memoryType);
+			// The same memory must not be mapped with different types. Drivers
+			// set one for physically contiguous buffers; a private mapping
+			// gets pages of its own.
+			uint32 memoryType = 0;
+			if (sourceArea->wiring == B_CONTIGUOUS
+				&& mapping != REGION_PRIVATE_MAP) {
+				memoryType = sourceArea->MemoryType();
+				newArea->SetMemoryType(memoryType);
+			}
 
 			VMTranslationMap* map = targetAddressSpace->TranslationMap();
 			size_t reservePages = map->MaxPagesNeededToMap(
@@ -3046,22 +3052,17 @@ vm_clone_area(team_id team, const char* name, void** address,
 			vm_page_unreserve_pages(&reservation);
 
 			if (memoryType != 0) {
-				// Only physically contiguous areas have a memory type, see
-				// vm_set_area_memory_type().
-				phys_addr_t physicalAddress;
-				uint32 oldProtection;
-				map = sourceArea->address_space->TranslationMap();
-				map->Lock();
-				map->Query(sourceArea->Base(), &physicalAddress,
-					&oldProtection);
-				map->Unlock();
-
-				status = arch_vm_set_memory_type(newArea, physicalAddress,
-					memoryType, NULL);
-
-				// Resetting the same memory type on the same physical memory
-				// should always succeed.
-				ASSERT_ALWAYS(status == B_OK);
+				vm_page* page = cache->LookupPage(newArea->cache_offset);
+				status = page == NULL ? B_BAD_ADDRESS
+					: arch_vm_set_memory_type(newArea,
+						(phys_addr_t)page->physical_page_number * B_PAGE_SIZE,
+						memoryType, NULL);
+				if (status != B_OK) {
+					cacheLocker.Unlock();
+					newArea->SetMemoryType(0);
+					delete_area(targetAddressSpace, newArea, false);
+					return status;
+				}
 			}
 		}
 	}

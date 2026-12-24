@@ -39,11 +39,13 @@
 #include <graphic_driver.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <team.h>
 #include <vm/vm.h>
 
 #include <gpio/tegra.h>
 #include <libfdt.h>
 
+#include "dc_registers.h"
 #include "hdmi.h"
 #include "tegra_dc_info.h"
 
@@ -76,8 +78,6 @@ extern void* gFDT;
 #define PWM_DUTY_SHIFT				16
 #define PWM_DUTY_MASK				(0x1ffu << 16)	// 0 - 256
 
-#define TEGRA20_DC_A_BASE			0x54200000
-#define TEGRA20_DC_SIZE				0x10000
 #define TEGRA20_DC_A_INTERRUPT		(32 + 73)
 
 // The memory the firmware reserved for its frame buffer. The kernel keeps
@@ -92,113 +92,9 @@ extern void* gFDT;
 #define PANEL_WIDTH					1024
 #define PANEL_HEIGHT				600
 
-// Display controller registers, word offsets (TRM 29.7 - 29.15)
-#define DC_CMD_INT_STATUS			0x037
-#define DC_CMD_INT_MASK				0x038
-#define DC_CMD_INT_ENABLE			0x039
-#define DC_CMD_INT_TYPE				0x03a
-#define DC_CMD_INT_POLARITY			0x03b
-#define DC_CMD_STATE_CONTROL		0x041
-#define DC_DISP_MEM_HIGH_PRIORITY	0x403
-#define DC_DISP_MEM_HIGH_PRIORITY_TIMER	0x404
-#define DC_DISP_SYNC_WIDTH			0x407
-#define DC_DISP_BACK_PORCH			0x408
-#define DC_DISP_DISP_ACTIVE			0x409
-#define DC_DISP_FRONT_PORCH			0x40a
-#define DC_DISP_DISP_CLOCK_CONTROL	0x42e
-#define DC_DISP_DATA_ENABLE_OPTIONS	0x432
-
-#define INT_V_BLANK					(1u << 2)
-
-#define STATE_GENERAL_ACT_REQ		(1u << 0)
-#define STATE_WIN_A_ACT_REQ			(1u << 1)
-#define STATE_WIN_B_ACT_REQ			(1u << 2)
-#define STATE_WIN_C_ACT_REQ			(1u << 3)
-#define STATE_GENERAL_UPDATE		(1u << 8)
-#define STATE_WIN_A_UPDATE			(1u << 9)
-#define STATE_WIN_B_UPDATE			(1u << 10)
-#define STATE_WIN_C_UPDATE			(1u << 11)
-
-// The window registers (TRM 29.10 - 29.15) are those of the window that
-// DC_CMD_DISPLAY_WINDOW_HEADER selects. The per window apertures Linux uses
-// (0xa00, 0xc00, 0xe00) are not separate windows on the AC100: they all
-// reach the selected one.
-#define DC_CMD_DISPLAY_WINDOW_HEADER	0x042
-#define WINDOW_A_SELECT				(1u << 4)
-#define WINDOW_B_SELECT				(1u << 5)
-#define WINDOW_C_SELECT				(1u << 6)
-
-// Window B/C scaling filters and color space conversion (TRM 29.12)
-#define WINC_H_FILTER_P00			0x601
-#define WINC_CSC_YOF				0x611
-#define WINC_CSC_KYRGB				0x612
-#define WINC_CSC_KUR				0x613
-#define WINC_CSC_KVR				0x614
-#define WINC_CSC_KUG				0x615
-#define WINC_CSC_KVG				0x616
-#define WINC_CSC_KUB				0x617
-#define WINC_CSC_KVB				0x618
-#define WINC_V_FILTER_P00			0x619
-
-#define DC_DISP_COLOR_KEY0_LOWER	0x436
-#define DC_DISP_COLOR_KEY0_UPPER	0x437
-
-#define WIN_OPTIONS					0x700
-#define WIN_BYTE_SWAP				0x701
-#define WIN_COLOR_DEPTH				0x703
-#define WIN_POSITION				0x704
-#define WIN_SIZE					0x705
-#define WIN_PRESCALED_SIZE			0x706
-#define WIN_H_INITIAL_DDA			0x707
-#define WIN_V_INITIAL_DDA			0x708
-#define WIN_DDA_INCREMENT			0x709
-#define WIN_LINE_STRIDE				0x70a
-#define WIN_BUF_STRIDE				0x70b
-#define WIN_BUFFER_ADDR_MODE		0x70d
-#define WIN_BLEND_NOKEY				0x70f
-#define WIN_BLEND_1WIN				0x710
-#define WIN_BLEND_2WIN_X			0x711	// A: with B, C: with A
-#define WIN_BLEND_2WIN_Y			0x712	// A: with C, C: with B
-#define WIN_BLEND_3WIN				0x713
-#define WINBUF_START_ADDR			0x800
-#define WINBUF_ADDR_H_OFFSET		0x806
-#define WINBUF_ADDR_V_OFFSET		0x808
-
-#define DDA_INCREMENT_1_TO_1		0x10001000
-
-// Blend control (TRM 29.10.18 - 29.10.21)
-#define BLEND_WEIGHT1(x)			((uint32)(x) << 16)
-#define BLEND_WEIGHT0(x)			((uint32)(x) << 8)
-#define BLEND_CONTROL_FIX			(0u << 2)
-#define BLEND_CONTROL_ALPHA			(1u << 2)
-#define BLEND_CONTROL_DEPENDENT		(2u << 2)
-
-#define BLEND_CKEY0					1u
-
-#define WIN_OPTIONS_COLOR_EXPAND	(1u << 6)
-#define WIN_OPTIONS_H_FILTER		(1u << 8)
-#define WIN_OPTIONS_V_FILTER		(1u << 10)
-#define WIN_OPTIONS_CSC				(1u << 18)
-
-#define COLOR_DEPTH_YCbCr422		16
-#define BYTE_SWAP_SWAP2				1
-
-// Largest downscaling, in source pixels for each one on screen
-#define MAX_H_SCALE_2_BYTES			8
-#define MAX_H_SCALE_4_BYTES			4
-#define MAX_V_SCALE					15
-
-// what WIN_LINE_STRIDE holds
-#define MAX_BYTES_PER_ROW			0xffff
-// what WIN_PRESCALED_SIZE holds, bytes and lines
-#define MAX_PRESCALED_WIDTH			0x7fff
-#define MAX_PRESCALED_HEIGHT		0x1fff
-
 #define MAX_OVERLAY_BUFFERS			16
-#define WIN_OPTIONS_ENABLE			(1u << 30)
-
-#define COLOR_DEPTH_B5G6R5			6
-#define COLOR_DEPTH_B8G8R8A8		12
+#define MAX_OVERLAY_BUFFER_SIZE		(16 * 1024 * 1024)
+#define MAX_OVERLAY_MEMORY			(64 * 1024 * 1024)
 
 // The pixel clock: PLL_P divided by the shift clock divider
 #define PLL_P_KHZ					216000
@@ -246,6 +142,7 @@ struct tegra_dc_device {
 	}					overlay_buffers[MAX_OVERLAY_BUFFERS];
 	bool				overlay_ready;	// filters, CSC and blending set
 	int32				shown_overlay;	// index of the buffer, or -1
+	int32				shown_hdmi_video;	// the same, on the HDMI screen
 };
 
 
@@ -298,9 +195,9 @@ read_timing(display_timing& timing)
 {
 	uint32 syncWidth = read_dc(DC_DISP_SYNC_WIDTH);
 	uint32 backPorch = read_dc(DC_DISP_BACK_PORCH);
-	uint32 active = read_dc(DC_DISP_DISP_ACTIVE);
+	uint32 active = read_dc(DC_DISP_ACTIVE);
 	uint32 frontPorch = read_dc(DC_DISP_FRONT_PORCH);
-	uint32 clockControl = read_dc(DC_DISP_DISP_CLOCK_CONTROL);
+	uint32 clockControl = read_dc(DC_DISP_CLOCK_CONTROL);
 
 	timing.h_display = active & 0xffff;
 	timing.h_sync_start = timing.h_display + (frontPorch & 0xffff) + 1;
@@ -806,19 +703,20 @@ load_cursor_image(const tegra_dc_cursor_bitmap& cursor)
 static status_t
 allocate_overlay_buffer(tegra_dc_overlay_buffer& buffer, void* owner)
 {
-	int32 slot = -1;
-	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
-		if (sDevice.overlay_buffers[i].area < 0) {
-			slot = i;
-			break;
-		}
-	}
-	if (slot < 0)
-		return B_NO_MEMORY;
-	if (buffer.size == 0 || buffer.size > 16 * 1024 * 1024)
+	if (buffer.size == 0 || buffer.size > MAX_OVERLAY_BUFFER_SIZE)
 		return B_BAD_VALUE;
 
 	uint32 size = (buffer.size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+	int32 slot = -1;
+	uint32 allocated = 0;
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
+		if (sDevice.overlay_buffers[i].area >= 0)
+			allocated += sDevice.overlay_buffers[i].size;
+		else if (slot < 0)
+			slot = i;
+	}
+	if (slot < 0 || allocated + size > MAX_OVERLAY_MEMORY)
+		return B_NO_MEMORY;
 	void* address;
 	area_id area = create_area("tegra_dc overlay", &address,
 		B_ANY_KERNEL_ADDRESS, size, B_32_BIT_CONTIGUOUS,
@@ -864,54 +762,69 @@ allocate_overlay_buffer(tegra_dc_overlay_buffer& buffer, void* owner)
 }
 
 
+/*!	Only finds the buffers of \a owner, the open file: no one may show or
+	free those of others.
+*/
 static int32
-find_overlay_buffer(area_id handle)
+find_overlay_buffer(area_id handle, void* owner)
 {
 	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
-		if (handle >= 0 && sDevice.overlay_buffers[i].area == handle)
+		if (handle >= 0 && sDevice.overlay_buffers[i].area == handle
+			&& sDevice.overlay_buffers[i].owner == owner) {
 			return i;
+		}
 	}
 	return -1;
 }
 
 
-/*!	Window B: the video, between window A (the desktop) and window C (the
-	cursor). Its scaling filters are linear, and its color space conversion
-	is BT.601 with video range luma.
+/*!	Window B of a display controller: the video, between window A (the
+	desktop) and window C (the cursor). Its scaling filters are linear, and
+	its color space conversion is BT.601 with video range luma.
 */
+void
+setup_video_window(volatile uint32* registers)
+{
+	registers[DC_CMD_DISPLAY_WINDOW_HEADER] = WINDOW_B_SELECT;
+
+	// 6-tap horizontal filter, only the two middle taps: phase i of 16 lies
+	// i/16 of the way from pixel 2 to pixel 3
+	for (uint32 phase = 0; phase < 16; phase++) {
+		registers[WINC_H_FILTER_P00 + phase]
+			= ((8 * phase) << 16) | ((128 - 8 * phase) << 8);
+	}
+	// 2-tap vertical filter: the weight of the earlier line
+	for (uint32 phase = 0; phase < 16; phase++)
+		registers[WINC_V_FILTER_P00 + phase] = 128 - 8 * phase;
+
+	// R = 1.164 (Y - 16) + 1.596 V, G = 1.164 (Y - 16) - 0.391 U - 0.813 V,
+	// B = 1.164 (Y - 16) + 2.018 U, in 1/256 (10 and 11 bit two's complement)
+	registers[WINC_CSC_YOF] = 0xf0;
+	registers[WINC_CSC_KYRGB] = 298;
+	registers[WINC_CSC_KUR] = 0;
+	registers[WINC_CSC_KVR] = 409;
+	registers[WINC_CSC_KUG] = 0x400 - 100;
+	registers[WINC_CSC_KVG] = 0x400 - 208;
+	registers[WINC_CSC_KUB] = 516;
+	registers[WINC_CSC_KVB] = 0;
+
+	// Window B is opaque: it takes what the cursor above it leaves
+	registers[WIN_BLEND_NOKEY] = BLEND_OPAQUE;
+	registers[WIN_BLEND_1WIN] = BLEND_OPAQUE;
+	registers[WIN_BLEND_2WIN_X] = BLEND_CONTROL_DEPENDENT;
+	registers[WIN_BLEND_2WIN_Y] = BLEND_CONTROL_DEPENDENT;
+	registers[WIN_BLEND_3WIN] = BLEND_CONTROL_DEPENDENT;
+
+	registers[DC_CMD_DISPLAY_WINDOW_HEADER] = WINDOW_A_SELECT;
+}
+
+
 static void
 setup_overlay_window()
 {
 	select_window(WINDOW_B_SELECT);
 	write_dc(WIN_OPTIONS, 0);
-
-	// 6-tap horizontal filter, only the two middle taps: phase i of 16 lies
-	// i/16 of the way from pixel 2 to pixel 3
-	for (uint32 phase = 0; phase < 16; phase++) {
-		write_dc(WINC_H_FILTER_P00 + phase,
-			((8 * phase) << 16) | ((128 - 8 * phase) << 8));
-	}
-	// 2-tap vertical filter: the weight of the earlier line
-	for (uint32 phase = 0; phase < 16; phase++)
-		write_dc(WINC_V_FILTER_P00 + phase, 128 - 8 * phase);
-
-	// R = 1.164 (Y - 16) + 1.596 V, G = 1.164 (Y - 16) - 0.391 U - 0.813 V,
-	// B = 1.164 (Y - 16) + 2.018 U, in 1/256 (10 and 11 bit two's complement)
-	write_dc(WINC_CSC_YOF, 0xf0);
-	write_dc(WINC_CSC_KYRGB, 298);
-	write_dc(WINC_CSC_KUR, 0);
-	write_dc(WINC_CSC_KVR, 409);
-	write_dc(WINC_CSC_KUG, 0x400 - 100);
-	write_dc(WINC_CSC_KVG, 0x400 - 208);
-	write_dc(WINC_CSC_KUB, 516);
-	write_dc(WINC_CSC_KVB, 0);
-
-	// Window B is opaque: it takes what the cursor above it leaves
-	write_dc(WIN_BLEND_NOKEY, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
-	write_dc(WIN_BLEND_1WIN, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
-	write_dc(WIN_BLEND_2WIN_X, BLEND_CONTROL_DEPENDENT);
-	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_DEPENDENT);
-	write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
+	setup_video_window(sDevice.registers);
 
 	// The cursor stays above the video
 	select_window(WINDOW_C_SELECT);
@@ -977,6 +890,8 @@ free_overlay_buffer(int32 slot)
 	}
 
 	hdmi_release_buffer(sDevice.overlay_buffers[slot].physical);
+	if (sDevice.shown_hdmi_video == slot)
+		sDevice.shown_hdmi_video = -1;
 
 	delete_area(sDevice.overlay_buffers[slot].area);
 	sDevice.overlay_buffers[slot].area = -1;
@@ -985,17 +900,20 @@ free_overlay_buffer(int32 slot)
 
 
 static status_t
-configure_overlay(const tegra_dc_overlay_config& config)
+configure_overlay(const tegra_dc_overlay_config& config, void* owner)
 {
 	if (!sDevice.overlay_ready)
 		setup_overlay_window();
 
 	if (!config.enable) {
+		int32 shown = sDevice.shown_overlay;
+		if (shown >= 0 && sDevice.overlay_buffers[shown].owner != owner)
+			return B_NOT_ALLOWED;
 		hide_overlay();
 		return B_OK;
 	}
 
-	int32 slot = find_overlay_buffer(config.handle);
+	int32 slot = find_overlay_buffer(config.handle, owner);
 	if (slot < 0)
 		return B_BAD_VALUE;
 
@@ -1032,6 +950,8 @@ configure_overlay(const tegra_dc_overlay_config& config)
 		|| config.y + config.height > PANEL_HEIGHT
 		|| (config.bytes_per_row & 7) != 0
 		|| config.bytes_per_row > MAX_BYTES_PER_ROW
+		|| config.source_height > MAX_PRESCALED_HEIGHT
+		|| (uint64)config.source_width * bytesPerPixel > MAX_PRESCALED_WIDTH
 		|| (sourceX + config.source_width) * bytesPerPixel
 			> config.bytes_per_row
 		|| (uint64)(config.source_y + config.source_height)
@@ -1118,15 +1038,21 @@ configure_overlay(const tegra_dc_overlay_config& config)
 	space conversion as the panel's.
 */
 static status_t
-set_hdmi_video(const tegra_dc_hdmi_video& config)
+set_hdmi_video(const tegra_dc_hdmi_video& config, void* owner)
 {
+	// one at a time: only who shows a video may replace it or stop it
+	int32 shown = sDevice.shown_hdmi_video;
+	if (shown >= 0 && sDevice.overlay_buffers[shown].owner != owner)
+		return B_BUSY;
+
 	hdmi_video video = {};
 	if (!config.enable) {
 		hdmi_set_video(video);
+		sDevice.shown_hdmi_video = -1;
 		return B_OK;
 	}
 
-	int32 slot = find_overlay_buffer(config.handle);
+	int32 slot = find_overlay_buffer(config.handle, owner);
 	if (slot < 0 || config.width < 2 || config.height < 2)
 		return B_BAD_VALUE;
 
@@ -1163,6 +1089,7 @@ set_hdmi_video(const tegra_dc_hdmi_video& config)
 	video.width = config.width;
 	video.height = config.height;
 	hdmi_set_video(video);
+	sDevice.shown_hdmi_video = slot;
 	return B_OK;
 }
 
@@ -1344,7 +1271,8 @@ init_device()
 
 	// An external screen shows the same frame buffer
 	status = hdmi_start(SCANOUT_BASE, PANEL_WIDTH, PANEL_HEIGHT,
-		depth32 ? COLOR_DEPTH_B8G8R8A8 : COLOR_DEPTH_B5G6R5, info.bytes_per_row);
+		depth32 ? COLOR_DEPTH_B8G8R8A8 : COLOR_DEPTH_B5G6R5,
+		info.bytes_per_row);
 	if (status != B_OK)
 		ERROR("no HDMI output: %s\n", strerror(status));
 
@@ -1519,7 +1447,16 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			status_t status = allocate_overlay_buffer(overlayBuffer, cookie);
 			if (status != B_OK)
 				return status;
-			return user_memcpy(buffer, &overlayBuffer, sizeof(overlayBuffer));
+			status = user_memcpy(buffer, &overlayBuffer,
+				sizeof(overlayBuffer));
+			if (status != B_OK) {
+				// the caller does not know of it
+				vm_delete_area(team_get_current_team_id(), overlayBuffer.area,
+					true);
+				free_overlay_buffer(find_overlay_buffer(overlayBuffer.handle,
+					cookie));
+			}
+			return status;
 		}
 
 		case TEGRA_DC_RELEASE_OVERLAY_BUFFER:
@@ -1530,7 +1467,7 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			MutexLocker locker(sDevice.lock);
-			int32 slot = find_overlay_buffer(handle);
+			int32 slot = find_overlay_buffer(handle, cookie);
 			if (slot < 0)
 				return B_BAD_VALUE;
 			free_overlay_buffer(slot);
@@ -1545,7 +1482,7 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			MutexLocker locker(sDevice.lock);
-			return configure_overlay(config);
+			return configure_overlay(config, cookie);
 		}
 
 		case TEGRA_DC_GET_HDMI_STATUS:
@@ -1569,7 +1506,7 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			}
 			MutexLocker locker(sDevice.lock);
-			status_t status = set_hdmi_video(config);
+			status_t status = set_hdmi_video(config, cookie);
 			locker.Unlock();
 			// then the caller may draw into the buffer shown before
 			if (status == B_OK)
@@ -1679,6 +1616,7 @@ init_driver(void)
 	sDevice.panel_power_pin = -1;
 	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++)
 		sDevice.overlay_buffers[i].area = -1;
+	sDevice.shown_hdmi_video = -1;
 	sDevice.shown_overlay = -1;
 	mutex_init(&sDevice.lock, "tegra_dc");
 	return B_OK;
