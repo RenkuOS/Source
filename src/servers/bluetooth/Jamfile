@@ -31,8 +31,10 @@ Application bluetooth_server
 	# le/
 	LEAes.c
 	LEBonds.cpp
+	LEDispatcher.cpp
 	LELegacyPairingCrypto.cpp
 	LELog.cpp
+	LEManager.cpp
 	LEP256.c
 	LESMPChannel.cpp
 	LESMPInitiator.cpp

@@ -39,6 +39,7 @@ static const uint32 kMsgAllowRoleSwitch = 'alRs';
 static const uint32 kMsgSetUpController = 'stUp';
 #include "Debug.h"
 #include "DeskbarReplicant.h"
+#include "LEManager.h"
 #include "LocalDeviceImpl.h"
 #include "PairingConfirmationWindow.h"
 #include "SDPServer.h"
@@ -84,11 +85,16 @@ BluetoothServer::BluetoothServer()
 	fEventListener2 = new BluetoothPortListener(BT_USERLAND_PORT_NAME,
 		(BluetoothPortListener::port_listener_func)&DispatchEvent);
 	fSDPServer = new SDPServer();
+	fLEManager = NULL;
 }
 
 
 bool BluetoothServer::QuitRequested(void)
 {
+	// the LE links first: their workers end with them
+	if (fLEManager != NULL)
+		fLEManager->Stop();
+
 	// Close the links ourselves: the devices learn at once that we are
 	// gone, and the controller is left without any.
 	fDevicesLock.Lock();
@@ -119,6 +125,8 @@ bool BluetoothServer::QuitRequested(void)
 	delete fSDPServer;
 
 	delete fEventListener2;
+	delete fLEManager;
+	fLEManager = NULL;
 	TRACE_BT("Shutting down bluetooth_server.\n");
 
 	return BApplication::QuitRequested();
@@ -147,6 +155,15 @@ void BluetoothServer::ReadyToRun(void)
 		TRACE_BT("General: Bluetooth event listener Ready\n");
 
 	_InstallDeskbarIcon();
+
+	// the LE links: needs the LE fixed channels of the l2cap module
+	fLEManager = new LEManager();
+	status_t leStatus = fLEManager->Start();
+	if (leStatus != B_OK) {
+		TRACE_BT("BluetoothServer: no LE manager: %s\n", strerror(leStatus));
+		delete fLEManager;
+		fLEManager = NULL;
+	}
 
 	status_t status = fSDPServer->Start();
 	if (status != B_OK)
@@ -617,6 +634,8 @@ BluetoothServer::_RemoveLocalDevice(LocalDeviceImpl* device)
 	TRACE_BT("BluetoothServer: Removing LocalDevice %s id=%" B_PRId32 "\n",
 		device->Path(), device->GetID());
 
+	if (fLEManager != NULL)
+		fLEManager->ControllerGone(device->GetID());
 	fLocalDevicesList.RemoveItem(device);
 	delete device;
 }
