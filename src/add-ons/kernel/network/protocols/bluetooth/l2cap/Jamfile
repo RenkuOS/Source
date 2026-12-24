@@ -6,6 +6,7 @@ UsePrivateHeaders net bluetooth ;
 KernelAddon l2cap :
 	l2cap.cpp
 	l2cap_command.cpp
+	l2cap_le.cpp
 	l2cap_signal.cpp
 	L2capEndpoint.cpp
 	L2capEndpointManager.cpp

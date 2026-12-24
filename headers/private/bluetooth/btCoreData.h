@@ -121,6 +121,13 @@ struct bluetooth_core_data_module_info {
 	// the type of the link of handle (BT_ACL, BT_LE_LINK), read under the
 	// list lock; -1 when there is none
 	int						(*LinkType)(uint16 handle, hci_id hid);
+
+	// the controller and the handle of the LE link to destination, read
+	// under the list lock; addressType is an L2CAP_BDADDR_* value, and
+	// L2CAP_BDADDR_BREDR takes the first LE link to that address
+	status_t				(*LEHandleByDestination)(
+								const bdaddr_t& destination, uint8 addressType,
+								hci_id* _hid, uint16* _handle);
 };
 
 

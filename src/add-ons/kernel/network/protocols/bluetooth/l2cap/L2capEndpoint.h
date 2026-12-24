@@ -90,6 +90,10 @@ private:
 			bool		_SecurityWait();
 							// true: the channel was refused
 
+			// an LE fixed channel (l2cap_le.cpp)
+			status_t	_BindFixed(const struct sockaddr* address);
+			status_t	_SendFixed(net_buffer* buffer);
+
 			void		_SendChannelConfig();
 			status_t	_MarkEstablished();
 			void		_MarkClosed();
@@ -122,6 +126,8 @@ private:
 		// a writer waits for room in the send queue
 
 	uint16			fChannelID, fDestinationChannelID;
+	uint16			fFixedChannel;
+		// the CID of an LE fixed-channel socket, or 0
 
 	net_fifo		fReceiveQueue, fSendQueue;
 	net_timer		fSendTimer;

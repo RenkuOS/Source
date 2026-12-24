@@ -214,10 +214,12 @@ l2cap_get_mtu(net_protocol* protocol, const struct sockaddr* address)
 static HciConnection*
 connection_for(net_buffer* buffer)
 {
-	const sockaddr_l2cap* l2capAddr = (sockaddr_l2cap*)buffer->source;
+	// by the handle of the link (buffer->type, set by hci and btCoreData),
+	// not by the address: a dual-mode device can have an LE and a BR/EDR
+	// link to the same address
 	const sockaddr_dl* interfaceAddr = (sockaddr_dl*)buffer->interface_address->local;
-	struct HciConnection* connection = btCoreData->ConnectionByDestination(
-		l2capAddr->l2cap_bdaddr, interfaceAddr->sdl_index);
+	struct HciConnection* connection = btCoreData->ConnectionByHandle(
+		(uint16)buffer->type, interfaceAddr->sdl_index);
 	buffer->interface_address = NULL;
 		// This isn't a real interface_address; it could confuse the buffer module.
 		// FIXME: We probably should have an alternate interface for passing along data.
@@ -268,8 +270,44 @@ l2cap_receive_data(net_buffer* buffer)
 				gBufferModule->free(buffer);
 				return ENOTCONN;
 			}
+			if (connection->type == BT_LE_LINK) {
+				// LE links signal on a channel of their own
+				gBufferModule->free(buffer);
+				return B_OK;
+			}
 
 			status = l2cap_handle_signaling_command(connection, buffer);
+			break;
+		}
+
+		case L2CAP_CID_ATT:
+		case L2CAP_CID_LE_SIGNALING:
+		case L2CAP_CID_SMP:
+		{
+			// the fixed channels of an LE link (l2cap_le.cpp)
+			struct HciConnection* connection = connection_for(buffer);
+			if (connection == NULL || connection->type != BT_LE_LINK) {
+				gBufferModule->free(buffer);
+				return ENOTCONN;
+			}
+			if (dcid == L2CAP_CID_LE_SIGNALING) {
+				status = l2cap_handle_le_signaling(connection, buffer);
+				break;
+			}
+
+			L2capEndpoint* endpoint = gL2capEndpointManager.GetForFixed(dcid);
+			if (endpoint == NULL) {
+				l2cap_answer_unserved(connection, dcid, buffer);
+				gBufferModule->free(buffer);
+				return B_OK;
+			}
+
+			// recvfrom() tells the link and the channel
+			((sockaddr_l2cap_le*)buffer->source)->l2cap_cid = dcid;
+			status = endpoint->ReceiveData(buffer);
+			gSocketModule->release_socket(endpoint->socket);
+			if (status != B_OK)
+				gBufferModule->free(buffer);
 			break;
 		}
 

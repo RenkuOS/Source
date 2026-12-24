@@ -153,6 +153,9 @@ AclAssembly(net_buffer* nbuf, hci_id hid)
 
 		memcpy(conn->currentRxPacket->source, &conn->address_dest, sizeof(sockaddr_storage));
 		conn->currentRxPacket->interface_address = &conn->interface_address;
+		// the link it came on: a dual-mode device can have an LE and a
+		// BR/EDR link to the same address
+		conn->currentRxPacket->type = conn->handle;
 
 		error = PostToUpper(conn, conn->currentRxPacket);
 		// clean

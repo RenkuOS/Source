@@ -19,6 +19,11 @@ public:
 	status_t			Unbind(L2capEndpoint* endpoint);
 	L2capEndpoint*		GetForPSM(uint16 psm);
 
+	// the LE fixed channels, one socket each (l2cap_le.cpp)
+	status_t			BindFixed(L2capEndpoint* endpoint,
+							const sockaddr_l2cap_le& address);
+	L2capEndpoint*		GetForFixed(uint16 cid);
+
 	status_t			BindToChannel(L2capEndpoint* endpoint);
 	status_t			UnbindFromChannel(L2capEndpoint* endpoint);
 	L2capEndpoint*		GetForChannel(uint16 cid);
@@ -64,6 +69,8 @@ private:
 
 	rw_lock fBoundEndpointsLock;
 	AVLTree<EndpointBindTreeDefinition> fBoundEndpoints;
+	L2capEndpoint* fFixedATT;
+	L2capEndpoint* fFixedSMP;
 
 	rw_lock fChannelEndpointsLock;
 	uint16 fNextChannelID;
