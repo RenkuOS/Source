@@ -173,7 +173,14 @@ CheckVisitor::WriteBackCheckBitmap()
 				FATAL(("error writing bitmap: %s\n", strerror(status)));
 				return status;
 			}
-			transaction.Done();
+
+			status = transaction.Done();
+			if (status != B_OK) {
+				// the log could not be written: these bitmap blocks are not
+				// repaired
+				FATAL(("could not write bitmap: %s\n", strerror(status)));
+				return status;
+			}
 		}
 	}
 
@@ -488,7 +495,7 @@ CheckVisitor::_RemoveInvalidNode(Inode* parent, BPlusTree* tree,
 
 	if (status == B_OK) {
 		entry_cache_remove(GetVolume()->ID(), parent->ID(), name);
-		transaction.Done();
+		status = transaction.Done();
 	}
 
 	return status;
