@@ -23,7 +23,7 @@ work=$(cd "$3" && pwd)
 # A commit hash covers the content, so it is the integrity check. The
 # revisions of the dependencies are the ones that PDFium's DEPS names.
 version=8206.0
-revision=1
+revision=2
 pdfiumCommit=9469fd74d12d2ed03cbbf600962d95cb032bf7b9
 chromium=https://chromium.googlesource.com
 
@@ -140,6 +140,7 @@ apply_patch()
 	fi
 }
 apply_patch "$src" pdfium-allocator-compare-const.patch
+apply_patch "$src" pdfium-export-static.patch
 apply_patch "$src/build" build-gcc13-c2x.patch
 apply_patch "$src/build" build-haiku-is-linux.patch
 apply_patch "$src/third_party/abseil-cpp" abseil-haiku-gettid.patch

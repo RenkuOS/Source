@@ -1,0 +1,16 @@
+SPDX-License-Identifier: MIT
+
+Keep the public functions visible in the static library as well: RenkuOS links
+it into libpdfium.so, and a hidden function cannot be exported from there.
+
+--- a/public/fpdfview.h
++++ b/public/fpdfview.h
+@@ -214,7 +214,7 @@
+ #endif  // defined(FPDF_IMPLEMENTATION)
+ #endif  // defined(WIN32)
+ #else
+-#define FPDF_EXPORT
++#define FPDF_EXPORT __attribute__((visibility("default")))
+ #endif  // defined(COMPONENT_BUILD)
+ 
+ #if defined(WIN32) && defined(FPDFSDK_EXPORTS)
