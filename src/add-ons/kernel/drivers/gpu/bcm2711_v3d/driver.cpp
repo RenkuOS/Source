@@ -11,6 +11,16 @@
 	<graphics/v3d/v3d_haiku.h> for the interface. Scan-out is the display
 	driver's business.
 
+	The core works in a 4 GB address space of its own, through an MMU with
+	a flat page table shared by all clients. Buffer objects are areas of
+	locked, write-combining RAM with a range of that address space; user
+	space gets them cloned into its team.
+
+	Isolation is that of Linux's v3d driver: jobs are not checked for the
+	GPU addresses they use, so any client can read and write the buffer
+	objects of every other client through the GPU. The page table maps
+	buffer objects only, so the GPU cannot reach any other memory.
+
 	The driver attaches to the ACPI device of the Raspberry Pi UEFI firmware
 	that describes the GPU (BCM2850). The V3D registers, the power manager
 	and bridge registers that power it and its interrupt come from that
@@ -31,12 +41,14 @@
 #include <kernel.h>
 #include <team.h>
 #include <util/AutoLock.h>
+#include <vm/vm.h>
 
 #include <graphics/v3d/v3d_haiku.h>
 
 #include "acpi.h"
 
 #include "v3d_board.h"
+#include "v3d_mmu.h"
 #include "v3d_private.h"
 
 
@@ -260,6 +272,27 @@ map_registers(const char* name, phys_addr_t base, size_t size, area_id& area,
 
 
 static status_t
+create_contiguous(const char* name, size_t size, area_id& area,
+	void*& address, phys_addr_t& physical)
+{
+	virtual_address_restrictions virtualRestrictions = {};
+	physical_address_restrictions physicalRestrictions = {};
+	area = create_area_etc(B_SYSTEM_TEAM, name, size, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
+		&physicalRestrictions, &address);
+	if (area < 0)
+		return area;
+
+	physical_entry entry;
+	status_t status = get_memory_map(address, size, &entry, 1);
+	if (status != B_OK)
+		return status;
+	physical = entry.address;
+	return v3d_make_uncached(area, address, size);
+}
+
+
+static status_t
 initialize_device(v3d_info* info)
 {
 	status_t status = map_registers("v3d registers", kHubPhysical,
@@ -288,7 +321,34 @@ initialize_device(v3d_info* info)
 		V3D_TRACE("power up failed: %s\n", strerror(status));
 		return status;
 	}
-	return v3d_identify(info);
+	status = v3d_identify(info);
+	if (status != B_OK)
+		return status;
+
+
+	// the page table: one entry per page of the 4 GB, and the page that
+	// faulting accesses go to
+	void* address;
+	status = create_contiguous("v3d page table",
+		kV3dPageCount * sizeof(uint32), info->pageTableArea, address,
+		info->pageTableAddress);
+	if (status != B_OK)
+		return status;
+	info->pageTable = (uint32*)address;
+	status = create_contiguous("v3d scratch page", B_PAGE_SIZE,
+		info->scratchArea, address, info->scratchAddress);
+	if (status != B_OK)
+		return status;
+	if ((info->pageTableAddress + kV3dPageCount * sizeof(uint32) - 1)
+			>> info->physicalWidth != 0
+		|| info->scratchAddress >> info->physicalWidth != 0) {
+		V3D_TRACE("the page table is out of the MMU's reach\n");
+		return B_NO_MEMORY;
+	}
+
+	v3d_mmu_enable(info);
+	V3D_TRACE("page table at %#" B_PRIxPHYSADDR "\n", info->pageTableAddress);
+	return B_OK;
 }
 
 
@@ -298,7 +358,14 @@ uninitialize_device(v3d_info* info)
 	if (info->powered)
 		v3d_power_down(info);
 
-	const area_id areas[] = { info->hubArea, info->pmArea, info->bridgeArea };
+	// a wedged core may still read the page table and write the scratch
+	// page: they are kept
+	if (info->wedged) {
+		V3D_TRACE("keeping the page table and the scratch page\n");
+		info->pageTableArea = info->scratchArea = -1;
+	}
+	const area_id areas[] = { info->pageTableArea, info->scratchArea,
+		info->hubArea, info->pmArea, info->bridgeArea };
 	for (area_id area : areas) {
 		if (area >= 0)
 			delete_area(area);
@@ -343,6 +410,18 @@ static status_t
 v3d_free(void* cookie)
 {
 	v3d_file* file = (v3d_file*)cookie;
+	v3d_info* info = file->device;
+
+	// Jobs still queued or running hold references of their own to their
+	// buffers.
+	MutexLocker locker(info->lock);
+	for (uint32 i = 0; i < file->bufferCount; i++) {
+		if (file->buffers[i] != NULL)
+			v3d_put_buffer(info, file->buffers[i]);
+	}
+	locker.Unlock();
+
+	free(file->buffers);
 	free(file);
 	return B_OK;
 }
@@ -421,6 +500,124 @@ get_param(v3d_file* file, drm_v3d_get_param& request)
 }
 
 
+// #pragma mark - requests: buffers
+
+
+static status_t
+create_bo(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	drm_v3d_create_bo request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if (request.flags != 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(info->lock);
+	v3d_bo* bo;
+	status = v3d_create_buffer(info, request.size, file->team, bo);
+	if (status != B_OK)
+		return status;
+	status = v3d_add_handle(file, bo, request.handle);
+	if (status != B_OK) {
+		v3d_put_buffer(info, bo);
+		return status;
+	}
+
+	request.offset = bo->page << kV3dPageShift;
+	status = user_memcpy(buffer, &request, sizeof(request));
+	if (status != B_OK) {
+		file->buffers[request.handle - 1] = NULL;
+		v3d_put_buffer(info, bo);
+	}
+	return status;
+}
+
+
+static status_t
+mmap_bo(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	drm_v3d_mmap_bo request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if (request.flags != 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(info->lock);
+	if (!info->powered)
+		return B_DEVICE_NOT_FOUND;
+	v3d_bo* bo = v3d_lookup_buffer(file, request.handle);
+	if (bo == NULL)
+		return B_BAD_VALUE;
+	area_id source = bo->area;
+	locker.Unlock();
+
+	void* address = NULL;
+	area_id area = vm_clone_area(file->team, "v3d buffer mapping", &address,
+		B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP,
+		source, true);
+	if (area < 0)
+		return area;
+
+	// A clone of an area of RAM gets the default (cached) memory type, not
+	// the source's (vm_clone_area() copies it for device memory only): the
+	// CPU's cache would hide what the GPU reads and writes. (Until the type
+	// is changed, other threads of the team could already store through the
+	// clone, cached; that affects only the caller's own buffer.)
+	status = vm_set_area_memory_type(area, 0, B_WRITE_COMBINING_MEMORY);
+	if (status == B_OK) {
+		request.offset = (addr_t)address;
+		status = user_memcpy(buffer, &request, sizeof(request));
+	}
+	if (status != B_OK)
+		vm_delete_area(file->team, area, true);
+	return status;
+}
+
+
+static status_t
+get_bo_offset(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	drm_v3d_get_bo_offset request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+
+	MutexLocker locker(info->lock);
+	v3d_bo* bo = v3d_lookup_buffer(file, request.handle);
+	if (bo == NULL)
+		return B_BAD_VALUE;
+	request.offset = bo->page << kV3dPageShift;
+	locker.Unlock();
+	return user_memcpy(buffer, &request, sizeof(request));
+}
+
+
+static status_t
+close_bo(v3d_file* file, void* buffer, size_t length)
+{
+	v3d_info* info = file->device;
+	v3d_haiku_handle request;
+	status_t status = copy_in(request, buffer, length);
+	if (status != B_OK)
+		return status;
+	if (request.pad != 0)
+		return B_BAD_VALUE;
+
+	MutexLocker locker(info->lock);
+	v3d_bo* bo = v3d_lookup_buffer(file, request.handle);
+	if (bo == NULL)
+		return B_BAD_VALUE;
+	file->buffers[request.handle - 1] = NULL;
+	v3d_put_buffer(info, bo);
+	return B_OK;
+}
+
+
 // #pragma mark - requests
 
 
@@ -444,6 +641,17 @@ v3d_control(void* cookie, uint32 op, void* buffer, size_t length)
 				return status;
 			return user_memcpy(buffer, &request, sizeof(request));
 		}
+
+		case V3D_HAIKU_CREATE_BO:
+			return create_bo(file, buffer, length);
+		case V3D_HAIKU_IMPORT_BO:
+			return B_NOT_SUPPORTED;
+		case V3D_HAIKU_MMAP_BO:
+			return mmap_bo(file, buffer, length);
+		case V3D_HAIKU_GET_BO_OFFSET:
+			return get_bo_offset(file, buffer, length);
+		case V3D_HAIKU_CLOSE_BO:
+			return close_bo(file, buffer, length);
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -500,6 +708,7 @@ v3d_init_driver(device_node* node, void** _cookie)
 	memset((void*)info, 0, sizeof(*info));
 	info->node = node;
 	info->hubArea = info->pmArea = info->bridgeArea = -1;
+	info->pageTableArea = info->scratchArea = -1;
 	mutex_init(&info->lock, "v3d");
 
 	status = initialize_device(info);

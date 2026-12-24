@@ -5,14 +5,15 @@
  */
 
 
-/*!	The V3D hardware layer: power and bus bridges, written from this
-	driver's own spec ("BCM2711 V3D: power, bus bridges and MMU", section
-	2, kept with the driver's pull requests).
+/*!	The V3D hardware layer: power, bus bridges and MMU, written from this
+	driver's own spec ("BCM2711 V3D: power, bus bridges and MMU", sections
+	2 and 3, kept with the driver's pull requests).
 */
 
 
 #include <string.h>
 
+#include "v3d_mmu.h"
 #include "v3d_private.h"
 
 
@@ -28,6 +29,7 @@ static const uint32 kTagGetDomainState = 0x00030030;
 static const uint32 kFirmwareDomainV3d = 10;
 
 static const bigtime_t kBridgeTimeout = 10000;
+static const bigtime_t kMmuTimeout = 100000;
 
 
 // #pragma mark - power (spec section 2)
@@ -223,4 +225,71 @@ v3d_identify(v3d_info* info)
 		return B_NOT_SUPPORTED;
 	}
 	return B_OK;
+}
+
+
+// #pragma mark - MMU (spec section 3)
+
+
+static bool
+wait_for_clear(volatile uint8* base, uint32 offset, uint32 bits,
+	bigtime_t deadline)
+{
+	while ((v3d_read(base, offset) & bits) != 0) {
+		if (system_time() > deadline)
+			return false;
+		spin(10);
+	}
+	return true;
+}
+
+
+/*!	Spec 3.4: after page table entries changed. */
+status_t
+v3d_mmu_flush(v3d_info* info)
+{
+	// an unpowered core must not be touched (spec 2.1, fact 1); it reads
+	// the page table again once it is powered up and enabled
+	if (!info->powered)
+		return B_NOT_INITIALIZED;
+
+	bigtime_t deadline = system_time() + kMmuTimeout;
+
+	if (wait_for_clear(info->hub, kMmuCacheControl, kMmuCacheFlushBusy,
+			deadline)) {
+		v3d_write(info->hub, kMmuCacheControl,
+			kMmuCacheEnable | kMmuCacheFlush);
+		if (wait_for_clear(info->hub, kMmuCacheControl, kMmuCacheFlushBusy,
+				deadline)) {
+			v3d_write(info->hub, kMmuControl,
+				v3d_read(info->hub, kMmuControl) | kMmuTlbClear);
+			if (wait_for_clear(info->hub, kMmuControl, kMmuTlbClearBusy,
+					deadline)) {
+				return B_OK;
+			}
+		}
+	}
+
+	V3D_TRACE("MMU flush did not finish: cache %#" B_PRIx32 ", control %#"
+		B_PRIx32 "\n", v3d_read(info->hub, kMmuCacheControl),
+		v3d_read(info->hub, kMmuControl));
+	return B_TIMED_OUT;
+}
+
+
+/*!	Spec 3.2: everything the MMU needs is set before it is enabled. */
+void
+v3d_mmu_enable(v3d_info* info)
+{
+	v3d_write(info->hub, kMmuPageTableBase,
+		(uint32)(info->pageTableAddress >> kV3dPageShift));
+	v3d_write(info->hub, kMmuFaultRedirect, kMmuFaultRedirectEnable
+		| (uint32)(info->scratchAddress >> kV3dPageShift));
+	v3d_write(info->hub, kMmuControl, kMmuEnable
+		| kMmuWriteViolationInterrupt | kMmuWriteViolationAbort
+		| kMmuInvalidEntryDetect | kMmuInvalidEntryInterrupt
+		| kMmuInvalidEntryAbort | kMmuOutOfRangeInterrupt
+		| kMmuOutOfRangeAbort);
+	v3d_write(info->hub, kMmuCacheControl, kMmuCacheEnable);
+	v3d_mmu_flush(info);
 }

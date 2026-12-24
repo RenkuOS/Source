@@ -21,6 +21,19 @@
 #define V3D_TRACE(x...)	dprintf("bcm2711_v3d: " x)
 
 
+struct v3d_file;
+
+struct v3d_bo {
+	v3d_bo*		next;		// in the device's list, sorted by page
+	area_id		area;
+	uint8*		address;
+	size_t		size;
+	uint32		page;		// first page in the GPU's address space
+	uint32		pageCount;
+	int32		references;	// handles and jobs
+	team_id		owner;		// the team it belongs to; -1: none
+};
+
 struct v3d_info {
 	device_node*	node;
 
@@ -43,11 +56,21 @@ struct v3d_info {
 	uint32			clockRate;
 
 	mutex			lock;
+		// buffers, address space, page table, handles
+
+	area_id			pageTableArea;
+	uint32*			pageTable;
+	phys_addr_t		pageTableAddress;
+	area_id			scratchArea;
+	phys_addr_t		scratchAddress;
+	v3d_bo*			buffers;
 };
 
 struct v3d_file {
 	v3d_info*		device;
 	team_id			team;
+	v3d_bo**		buffers;	// handle - 1 is the index
+	uint32			bufferCount;
 };
 
 
@@ -72,6 +95,18 @@ v3d_write(volatile uint8* base, uint32 offset, uint32 value)
 status_t	v3d_power_up(v3d_info* info);
 status_t	v3d_power_down(v3d_info* info);
 status_t	v3d_identify(v3d_info* info);
+void		v3d_mmu_enable(v3d_info* info);
+status_t	v3d_mmu_flush(v3d_info* info);
+
+// buffers.cpp
+status_t	v3d_make_uncached(area_id area, void* address, size_t size);
+status_t	v3d_create_buffer(v3d_info* info, size_t size, team_id owner,
+				v3d_bo*& _buffer);
+void		v3d_put_buffer(v3d_info* info, v3d_bo* buffer);
+v3d_bo*		v3d_lookup_buffer(v3d_file* file, uint32 handle);
+status_t	v3d_add_handle(v3d_file* file, v3d_bo* buffer, uint32& _handle);
+void		v3d_sync_cache_lines(addr_t start, addr_t end,
+				bool invalidateOnly);
 
 
 #endif	// V3D_PRIVATE_H
