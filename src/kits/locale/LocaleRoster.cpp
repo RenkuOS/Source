@@ -424,10 +424,17 @@ BLocaleRoster::GetFlagIconForLanguage(BBitmap* flagIcon,
 
 	BLanguage language(languageCode);
 	const char* countryCode = country_code_for_language(language);
-	if (countryCode == NULL)
+	if (countryCode != NULL)
+		return GetFlagIconForCountry(flagIcon, countryCode);
+
+	// Not in our list: use the country ICU considers most likely
+	UErrorCode error = U_ZERO_ERROR;
+	Locale icuLocale(language.Code());
+	icuLocale.addLikelySubtags(error);
+	if (U_FAILURE(error) || icuLocale.getCountry()[0] == '\0')
 		return B_NAME_NOT_FOUND;
 
-	return GetFlagIconForCountry(flagIcon, countryCode);
+	return GetFlagIconForCountry(flagIcon, icuLocale.getCountry());
 }
 
 
