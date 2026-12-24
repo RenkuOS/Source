@@ -122,8 +122,8 @@ DataContainer::GetCache(struct vnode* vnode)
 {
 	// TODO: Because we always get the cache for files on creation vs. on demand,
 	// this means files (no matter how small) always use cache mode at present.
-	if (!_IsCacheMode())
-		_SwitchToCacheMode();
+	if (!_IsCacheMode() && _SwitchToCacheMode() != B_OK)
+		return NULL;
 	((VMForVnodeCache*)fCache)->fVnode = vnode;
 	return fCache;
 }
