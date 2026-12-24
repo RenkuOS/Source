@@ -34,6 +34,7 @@ Application bluetooth_server
 	LELog.cpp
 	LEP256.c
 	LESMPChannel.cpp
+	LESMPInitiator.cpp
 	LESecureConnectionsCrypto.cpp
 	: be network libbluetooth.so localestub
 	[ TargetLibstdc++ ]
