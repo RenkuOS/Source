@@ -8,7 +8,8 @@
 	AC100: the CPU clock comes from PLLX or PLLP, the CPU supply from SM1 of
 	the TPS6586x power management IC.
 
-	The operating points are those of Linux' tegra20-cpu-opp.dtsi and
+	The operating points are values of the hardware, for which NVIDIA has no
+	public document; they are known from Linux' tegra20-cpu-opp.dtsi and
 	tegra20-cpu-opp-microvolt.dtsi: each rate has the lowest voltage that the
 	fuses of this chip (CPU process and SoC speedo, as Linux reads them)
 	allow. Raising the rate raises the voltage first, lowering it lowers the
@@ -35,7 +36,8 @@
 	Writing "cclk <MHz>" to tegra_dvfs chooses a rate by hand and stops the
 	governor, "cclk auto" starts it again. In the driver settings
 	(~/config/settings/kernel/drivers/tegra20_cpufreq), "governor false"
-	leaves the CPUs at full speed until a rate is chosen by hand, and
+	leaves the CPUs at the rate the firmware started them with (1 GHz on the
+	AC100) until one is chosen by hand, and
 	"disabled true" keeps the module from loading.
 */
 
@@ -94,6 +96,7 @@ extern "C" void arm_set_cpu_frequency(uint64 frequency);
 
 #define TEGRA20_CAR_BASE			0x60006000
 #define CAR_CCLK_BURST_POLICY		0x20
+#define CAR_SUPER_CCLK_DIVIDER		0x24
 #define CAR_CLK_OUT_ENB_H			0x14
 #define CAR_CLK_ENB_FUSE			(1U << 7)
 #define CAR_PLLP_BASE				0xa0
@@ -107,6 +110,11 @@ extern "C" void arm_set_cpu_frequency(uint64 frequency);
 #define PLL_BASE_DIVN_SHIFT			8
 #define PLL_MISC_LOCK_ENABLE		(1U << 18)
 
+// SUPER_CCLK_DIVIDER: dividend - 1 and divisor - 1
+#define SUPER_CCLK_ENABLE			(1U << 31)
+#define SUPER_CCLK_DIVIDEND(value)	(((value) >> 8) & 0xff)
+#define SUPER_CCLK_DIVISOR(value)	((value) & 0xff)
+
 // CCLK_BURST_POLICY: the CPU state in bits 31:28, then a 4 bit source for
 // each state (FIQ, IRQ, run, idle); 4 is PLLP_OUT0, 8 PLLX_OUT0
 #define CCLK_STATE_RUN				(2U << 28)
@@ -117,7 +125,7 @@ extern "C" void arm_set_cpu_frequency(uint64 frequency);
 #define CCLK_SOURCE_PLLP			4
 #define CCLK_SOURCE_PLLX			8
 
-#define OSCILLATOR_KHZ				12000
+#define OSCILLATOR_KHZ				TEGRA20_OSCILLATOR_KHZ
 #define PLLP_MHZ					216
 #define PLLX_LOCK_TIMEOUT			1000	// microseconds
 #define PLLX_LOCK_DELAY				300
@@ -364,7 +372,10 @@ read_millivolts(uint8 reg, uint8 v2Bit, uint32* _millivolts)
 
 /*!	Moves the CPU supply to \a millivolts in one go: the regulator ramps at
 	its slew rate, waited for here at the slowest the TPS6586x has
-	(0.11 mV/µs). The core supply must stay 120 mV above.
+	(0.11 mV/µs). The core supply must stay 120 mV above. sLock must be held:
+	it keeps the changes of the registers together, as the kernel only locks
+	the bus for each access. The kernel itself writes them at boot and before
+	a reset only.
 */
 static status_t
 set_cpu_millivolts(uint32 millivolts)
@@ -440,29 +451,13 @@ update_highest_point()
 
 
 static uint32
-pll_khz(uint32 base)
-{
-	if ((base & PLL_BASE_ENABLE) == 0)
-		return 0;
-	if ((base & PLL_BASE_BYPASS) != 0)
-		return OSCILLATOR_KHZ;
-	uint32 m = base & 0x1f;
-	uint32 n = (base >> PLL_BASE_DIVN_SHIFT) & 0x3ff;
-	uint32 p = (base >> PLL_BASE_DIVP_SHIFT) & 0x7;
-	if (m == 0)
-		return 0;
-	return (uint64)OSCILLATOR_KHZ * n / m >> p;
-}
-
-
-static uint32
 cpu_clock_khz()
 {
 	switch (CCLK_RUN_SOURCE(sCAR[CAR_CCLK_BURST_POLICY / 4])) {
 		case CCLK_SOURCE_PLLP:
-			return pll_khz(sCAR[CAR_PLLP_BASE / 4]);
+			return tegra20_pll_khz(sCAR[CAR_PLLP_BASE / 4]);
 		case CCLK_SOURCE_PLLX:
-			return pll_khz(sCAR[CAR_PLLX_BASE / 4]);
+			return tegra20_pll_khz(sCAR[CAR_PLLX_BASE / 4]);
 	}
 	return 0;
 }
@@ -907,6 +902,15 @@ init()
 	// supply in the V1 register that the PMIC driver can reach
 	uint32 khz = cpu_clock_khz();
 	uint32 millivolts;
+	// U-Boot leaves the divider enabled, but at 1:1
+	uint32 divider = sCAR[CAR_SUPER_CCLK_DIVIDER / 4];
+	if ((divider & SUPER_CCLK_ENABLE) != 0
+		&& SUPER_CCLK_DIVIDEND(divider) != SUPER_CCLK_DIVISOR(divider)) {
+		TRACE_ALWAYS("the CPU clock is divided (%#" B_PRIx32 "), not used\n",
+			divider);
+		uninit();
+		return B_NOT_SUPPORTED;
+	}
 	if (find_point(khz / 1000) == NULL || khz % 1000 != 0
 		|| read_millivolts(TPS6586X_SM1V1, TPS6586X_VCC1_SM1_V2, &millivolts)
 			!= B_OK) {
