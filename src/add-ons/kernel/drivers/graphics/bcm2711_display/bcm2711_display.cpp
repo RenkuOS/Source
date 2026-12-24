@@ -474,6 +474,15 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				B_READ_AREA | B_WRITE_AREA, 0, info->buffer_area, true);
 			if (area < 0)
 				return area;
+			// A clone of a RAM area is mapped cacheable: what app_server
+			// draws would reach the compositor only when the CPU's cache
+			// writes it back, as torn or stale pieces on the screen.
+			status_t status = vm_set_area_memory_type(area,
+				info->buffer_physical, B_WRITE_COMBINING_MEMORY);
+			if (status != B_OK) {
+				_user_delete_area(area);
+				return status;
+			}
 			return _user_get_area_info(area, (area_info*)buffer);
 		}
 
