@@ -88,13 +88,21 @@ BDiskDeviceRoster::GetNextDevice(BDiskDevice* device)
 	if (!device)
 		return B_BAD_VALUE;
 
-	size_t neededSize = 0;
-	partition_id id = _kern_get_next_disk_device_id(&fDeviceCookie,
-		&neededSize);
-	if (id < 0)
-		return id;
+	while (true) {
+		size_t neededSize = 0;
+		partition_id id = _kern_get_next_disk_device_id(&fDeviceCookie,
+			&neededSize);
+		if (id < 0)
+			return id;
 
-	return device->_SetTo(id, true, neededSize);
+		status_t error = device->_SetTo(id, true, neededSize);
+		if (error != B_ENTRY_NOT_FOUND)
+			return error;
+
+		// The device was removed after its ID was returned. That is not the
+		// end of the list: callers would miss the devices behind it, a stick
+		// plugged in while another one is being removed, for example.
+	}
 }
 
 
