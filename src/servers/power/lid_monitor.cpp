@@ -59,6 +59,7 @@ LidMonitor::LidMonitor()
 	:
 	fClosed(false),
 	fLowPower(true),
+	fDisableWifi(false),
 	fSchedulerMode(-1)
 {
 	DIR* dir = opendir(kPowerDevices);
@@ -77,8 +78,21 @@ LidMonitor::LidMonitor()
 		closedir(dir);
 	}
 
+	_LoadSettings();
+}
+
+
+void
+LidMonitor::_LoadSettings()
+{
 	// "lid_closed_low_power false" in ~/config/settings/power_daemon keeps
-	// everything running while the lid is closed
+	// everything running while the lid is closed.
+	// "lid_closed_disable_wifi true" takes down wireless interfaces while the
+	// lid is closed; the default (false) keeps Wi-Fi associated for instant
+	// wake when the lid reopens.
+	fLowPower = true;
+	fDisableWifi = false;
+
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
 		&& path.Append("power_daemon") == B_OK) {
@@ -86,6 +100,8 @@ LidMonitor::LidMonitor()
 		if (settings != NULL) {
 			fLowPower = get_driver_boolean_parameter(settings,
 				"lid_closed_low_power", true, true);
+			fDisableWifi = get_driver_boolean_parameter(settings,
+				"lid_closed_disable_wifi", false, true);
 			unload_driver_settings(settings);
 		}
 	}
@@ -116,6 +132,8 @@ LidMonitor::HandleEvent(int fd)
 	fClosed = closed;
 
 	syslog(LOG_INFO, "power_daemon: lid %s\n", closed ? "closed" : "open");
+	if (closed)
+		_LoadSettings();
 	if (!fLowPower)
 		return;
 
@@ -128,7 +146,8 @@ LidMonitor::HandleEvent(int fd)
 
 /*!	While the lid is closed, nobody looks at the screen or types: the screen
 	is switched off (DPMS, which also cuts the panel where the driver can),
-	the scheduler saves power, and the wireless networks are left.
+	the scheduler saves power, and wireless interfaces are optionally taken
+	down when lid_closed_disable_wifi is enabled.
 */
 void
 LidMonitor::_LidClosed()
@@ -139,34 +158,36 @@ LidMonitor::_LidClosed()
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
-	BMessenger networkServer(kNetServerSignature);
-	BNetworkRoster& roster = BNetworkRoster::Default();
-	BNetworkInterface interface;
-	uint32 cookie = 0;
-	while (roster.GetNextInterface(&cookie, interface) == B_OK) {
-		int32 flags = interface.Flags();
-		if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
-			continue;
-		BNetworkDevice device(interface.Name());
-		if (!device.IsWireless())
-			continue;
+	if (fDisableWifi) {
+		BMessenger networkServer(kNetServerSignature);
+		BNetworkRoster& roster = BNetworkRoster::Default();
+		BNetworkInterface interface;
+		uint32 cookie = 0;
+		while (roster.GetNextInterface(&cookie, interface) == B_OK) {
+			int32 flags = interface.Flags();
+			if ((flags & IFF_UP) == 0 || (flags & IFF_LOOPBACK) != 0)
+				continue;
+			BNetworkDevice device(interface.Name());
+			if (!device.IsWireless())
+				continue;
 
-		// Ask net_server asynchronously so a busy net_server cannot block
-		// _power_daemon_event_loop_ (which also serves the power button).
-		status_t status = B_ERROR;
-		if (networkServer.IsValid()) {
-			BMessage disable(kMsgDisableInterface);
-			if (disable.AddString("device", interface.Name()) == B_OK) {
-				status = networkServer.SendMessage(&disable, (BHandler*)NULL,
-					kNetServerSendTimeout);
+			// Ask net_server asynchronously so a busy net_server cannot block
+			// _power_daemon_event_loop_ (which also serves the power button).
+			status_t status = B_ERROR;
+			if (networkServer.IsValid()) {
+				BMessage disable(kMsgDisableInterface);
+				if (disable.AddString("device", interface.Name()) == B_OK) {
+					status = networkServer.SendMessage(&disable,
+						(BHandler*)NULL, kNetServerSendTimeout);
+				}
 			}
+			if (status != B_OK) {
+				status = interface.SetFlags(flags
+					& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING));
+			}
+			if (status == B_OK)
+				fInterfacesDown.Add(interface.Name());
 		}
-		if (status != B_OK) {
-			status = interface.SetFlags(flags
-				& ~(IFF_UP | IFF_AUTO_CONFIGURED | IFF_CONFIGURING));
-		}
-		if (status == B_OK)
-			fInterfacesDown.Add(interface.Name());
 	}
 
 	syslog(LOG_INFO, "power_daemon: lid closed: screen off, power saving, "
