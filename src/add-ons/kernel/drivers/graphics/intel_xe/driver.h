@@ -98,6 +98,11 @@ struct intel_xe_info {
 	//! one of their operations runs; clone_debug logs every such write.
 	bool			port_b_writes;
 	bool			clone_debug;
+
+	// HDMI clone (clone.cpp); clone_lock nests inside gLock
+	mutex			clone_lock;
+	int				clone_stage;		//!< 0: off
+	uint32			clone_surface;		//!< plane 1B's surface (GGTT)
 };
 
 
@@ -165,6 +170,12 @@ status_t	xe_wait_register(const intel_xe_info& info, uint32 offset,
 status_t	xe_phy_b_pll_enable(intel_xe_info& info, const xe_c10_state& pll);
 status_t	xe_phy_b_pll_disable(intel_xe_info& info);
 status_t	xe_phy_b_set_hdmi_levels(intel_xe_info& info);
+
+// clone.cpp: the HDMI monitor as a scaled clone of the panel
+bool		xe_clone_register(uint32 offset);
+status_t	xe_clone_enable(intel_xe_info& info);
+void		xe_clone_disable(intel_xe_info& info);
+void		xe_clone_follow(intel_xe_info& info);
 
 
 #endif	/* INTEL_XE_DRIVER_H */

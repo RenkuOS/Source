@@ -4,6 +4,8 @@ UsePrivateHeaders [ FDirName graphics intel_xe ] ;
 UsePrivateKernelHeaders ;
 
 KernelAddon intel_xe :
+	bringup.cpp
+	clone.cpp
 	cx0.cpp
 	device.cpp
 	driver.cpp

@@ -408,6 +408,7 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_VRR_CTL_FLIP_LINE_EN		(1u << 29)
 #define XE_TRANS_VRR_VMAX			0x60424
 #define XE_TRANS_VRR_STATUS			0x6042c
+#define XE_VRR_STATUS_EN_LIVE		(1u << 27)
 #define XE_TRANS_VRR_VMIN			0x60434
 #define XE_TRANS_VRR_FLIPLINE		0x60438
 #define XE_TRANS_PUSH				0x60a70

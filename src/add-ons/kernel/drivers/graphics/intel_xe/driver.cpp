@@ -156,6 +156,7 @@ init_driver(void)
 	gInfo->mmio_area = -1;
 	gInfo->fb_area = -1;
 	gInfo->shared_area = -1;
+	mutex_init(&gInfo->clone_lock, "intel_xe clone");
 	snprintf(gInfo->name, sizeof(gInfo->name),
 		"graphics/intel_xe_%02x%02x%02x", gInfo->pci.bus, gInfo->pci.device,
 		gInfo->pci.function);
@@ -174,6 +175,8 @@ uninit_driver(void)
 {
 	if (gInfo != NULL && gInfo->open_count > 0)
 		intel_xe_uninit(*gInfo);
+	if (gInfo != NULL)
+		mutex_destroy(&gInfo->clone_lock);
 	free(gInfo);
 	gInfo = NULL;
 	sDeviceNames[0] = NULL;
