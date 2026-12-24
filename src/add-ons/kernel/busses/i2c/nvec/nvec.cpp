@@ -1,5 +1,5 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, RenkuOS contributors. All rights reserved.
  * Distributed under the terms of the MIT License.
  *
  * SPDX-License-Identifier: MIT
@@ -12,7 +12,9 @@
 	us. It handles the built-in keyboard, the touchpad (a PS/2 mouse behind it),
 	the battery and the power switch.
 
-	Protocol and hardware sequence after Linux' drivers/staging/nvec.
+	There is no documentation of the EC. The messages it takes, that it needs
+	the request line, and the delays the controller needs are known from Linux'
+	drivers/staging/nvec.
 
 	Messages are a type byte, a length byte and the payload. Events have bit 7
 	of the type set, and may also have a fixed size of 2 or 3 bytes. The
@@ -109,6 +111,10 @@ enum {
 	NVEC_SYSTEM_EVT	= 0x85,
 };
 
+#define NVEC_EVENT					0x80	// in the type byte
+#define NVEC_READ_COMMAND			0x01	// the EC wants to read a message
+#define NVEC_NOTHING_TO_SEND		0xff
+
 // event sizes, bits 5-6 of the type byte
 enum {
 	NVEC_2BYTES		= 0,
@@ -120,7 +126,8 @@ enum {
 #define GLOBAL_EVENTS				0	// NVEC_SLEEP
 #define AP_PWR_DOWN					1
 #define CNF_EVENT_REPORTING			1	// NVEC_SYS
-#define GET_FIRMWARE_VERSION		0x15	// NVEC_CNTL
+#define NO_OPERATION				2	// NVEC_CNTL
+#define GET_FIRMWARE_VERSION		0x15
 #define KBD_CNFG_WAKE				3	// NVEC_KBD
 #define KBD_CNFG_WAKE_KEY_REPORTING	4
 #define KBD_SET_LEDS				0xed
@@ -157,6 +164,14 @@ enum {
 #define NVEC_MOUSE_COUNT			32
 
 
+// what the EC is doing on the bus
+enum transfer_phase {
+	BUS_IDLE,
+	EC_WRITES,
+	EC_READS,
+};
+
+
 struct nvec_msg {
 	uint8	data[NVEC_MSG_SIZE];
 	uint32	size;
@@ -185,8 +200,8 @@ struct nvec_device {
 	// everything below up to the next comment is used by the interrupt
 	// handler, under the lock
 	spinlock			lock;
-	int32				state;
-	nvec_msg*			rx;
+	transfer_phase		phase;
+	nvec_msg*			rx;			// NULL before the type byte
 	nvec_msg			rxMessages[NVEC_RX_COUNT];
 	uint32				rxHead;		// next to fill
 	uint32				rxTail;		// next to dispatch
@@ -219,6 +234,7 @@ struct nvec_device {
 	sem_id				requestSem;
 	bool				requestWaiting;	// these are under the lock above
 	uint32				requestIndex;	// its number in txMessages
+	int32				requestTimeouts;	// in a row, see start_touchpad()
 	nvec_msg			reply;
 
 	// keyboard
@@ -283,6 +299,7 @@ struct nvec_device {
 	// battery and power supply, polled
 	spinlock			batteryLock;
 	uint32				batteryValues;	// a bit for each BAT_* value we got
+	int32				detailRequests;	// repeated ones for this battery
 	bool				batteryPresent;
 	uint32				batteryState;
 	uint32				batteryPercent;
@@ -456,7 +473,7 @@ setup_hardware(nvec_device* device)
 
 
 /*!	The EC has been seen to stop talking in the middle of a message it sent
-	(state 4, no interrupt pending), keyboard and touchpad included. Starts
+	(no interrupt pending), keyboard and touchpad included. Starts
 	the controller over, as at boot, so that the EC finds an idle bus again.
 */
 static void
@@ -471,14 +488,14 @@ restart_controller(nvec_device* device)
 	uint32 bit = 1U << (TEGRA20_CLK_I2C3 % 32);
 
 	InterruptsSpinLocker locker(device->lock);
-	TRACE_ALWAYS("the EC does not answer (state %" B_PRId32 ", status %#"
-		B_PRIx32 "), restarting the controller\n", device->state,
+	TRACE_ALWAYS("the EC does not answer (phase %d, status %#" B_PRIx32
+		"), restarting the controller\n", device->phase,
 		read_reg(device, I2C_SL_STATUS));
 	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_SET(bank)) = bit;
 	spin(2);
 	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_CLR(bank)) = bit;
 	setup_slave(device);
-	device->state = 0;
+	device->phase = BUS_IDLE;
 	device->rx = NULL;
 	locker.Unlock();
 
@@ -489,58 +506,48 @@ restart_controller(nvec_device* device)
 //	#pragma mark - transport
 
 
-static bool
-is_event(const nvec_msg* message)
-{
-	return (message->data[0] & 0x80) != 0;
-}
+/*	The EC is the only master of the bus, and does two things on it:
+
+		it sends a message:	start, our address (write), type, bytes..., stop
+		it reads a message:	start, our address (write), 0x01,
+							start, our address (read), bytes from us..., stop
+
+	The controller interrupts for each of these steps and tells what it was with
+	three bits: RCVD for a start with our address, RNW when the EC reads, and
+	END_TRANS for a stop. A stop and the next start may come as one interrupt.
+	There is a function for each step below, all called with the lock held.
+*/
 
 
+/*!	The number of bytes \a message should have, going by its type byte, or 0 if
+	that can't be told. It has two or more already.
+*/
 static uint32
-message_size(const nvec_msg* message)
+expected_size(const nvec_msg* message)
 {
-	uint32 eventSize = (message->data[0] >> 5) & 3;
-	if (!is_event(message) || eventSize == NVEC_VAR_SIZE)
-		return message->pos >= 2 ? message->data[1] + 2 : 0;
-	if (eventSize == NVEC_2BYTES)
-		return 2;
-	if (eventSize == NVEC_3BYTES)
-		return 3;
-	return 0;
+	const uint8 type = message->data[0];
+	const uint32 sizeBits = (type >> 5) & 3;
+	if ((type & NVEC_EVENT) != 0 && sizeBits != NVEC_VAR_SIZE) {
+		if (sizeBits > NVEC_3BYTES)
+			return 0;
+		return sizeBits == NVEC_3BYTES ? 3 : 2;
+	}
+	return message->data[1] + 2;
 }
 
 
-//! Called with the lock held.
 static void
-protocol_error(nvec_device* device, uint32 status, bool reset)
+transfer_error(nvec_device* device, const char* what, uint32 value)
 {
 	if (device->protocolErrors++ < 16) {
-		TRACE_ALWAYS("unexpected status %#" B_PRIx32 " in state %" B_PRId32
-			"\n", status, device->state);
+		TRACE_ALWAYS("%s (%#" B_PRIx32 ", phase %d)\n", what, value,
+			device->phase);
 	}
-	if (reset)
-		device->state = 0;
 }
 
 
-//! Called with the lock held: picks the message the EC is about to read.
-static void
-start_tx(nvec_device* device)
-{
-	if (device->txHead == device->txTail) {
-		// the EC wants to read, but we have nothing: send a no-op
-		static const uint8 kNoOp[] = { 2, NVEC_CNTL, 2 };
-		memcpy(device->txNoOp.data, kNoOp, sizeof(kNoOp));
-		device->txNoOp.size = sizeof(kNoOp);
-		device->tx = &device->txNoOp;
-	} else
-		device->tx = &device->txMessages[device->txHead % NVEC_TX_COUNT];
-	device->tx->pos = 0;
-}
-
-
-/*!	Called with the lock held. Only once the EC has read the message at txHead
-	is this its answer, and not a late one to a message given up on.
+/*!	Only once the EC has read the message at txHead is this its answer, and not
+	a late one to a message given up on.
 */
 static void
 answer_received(nvec_device* device)
@@ -552,35 +559,135 @@ answer_received(nvec_device* device)
 }
 
 
-//! Called with the lock held.
+//! Passes the message the EC has sent on to rx_thread().
 static void
-rx_completed(nvec_device* device)
+message_received(nvec_device* device)
 {
 	nvec_msg* message = device->rx;
-	device->state = 0;
-	device->rx = NULL;
+	const bool isEvent = (message->data[0] & NVEC_EVENT) != 0;
 
-	if (message->pos != message_size(message)) {
-		if (device->protocolErrors++ < 16) {
-			TRACE_ALWAYS("incomplete message %#x: %" B_PRIu32 " of %" B_PRIu32
-				" bytes\n", message->data[0], message->pos,
-				message_size(message));
-		}
-		// the battery answers are often incomplete, still count them
+	if (message->pos != expected_size(message)) {
+		transfer_error(device, "incomplete message", message->data[0]);
+		// often the case for what it tells about the battery, but an answer
 		if (message->data[0] == NVEC_BAT)
 			answer_received(device);
 		return;
 	}
 
 	message->size = message->pos;
-	message->isAnswer = !is_event(message) && device->txSent;
+	message->isAnswer = !isEvent && device->txSent;
 	message->request = device->txHead;
 	device->rxHead++;
-	if (is_event(message))
+	if (isEvent)
 		device->events++;
 	else
 		answer_received(device);
 	release_sem_etc(device->rxSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+//! A start with our address, for writing.
+static void
+ec_starts_writing(nvec_device* device, uint8 address)
+{
+	if (address != device->slaveAddress)
+		transfer_error(device, "not our address", address);
+	device->phase = EC_WRITES;
+	device->rx = NULL;
+}
+
+
+static void
+ec_wrote_byte(nvec_device* device, uint8 byte)
+{
+	if (device->phase != EC_WRITES) {
+		transfer_error(device, "unexpected byte", byte);
+		device->phase = BUS_IDLE;
+		return;
+	}
+
+	if (device->rx == NULL) {
+		if (device->rxHead - device->rxTail >= NVEC_RX_COUNT) {
+			// nobody reads the messages anymore
+			device->phase = BUS_IDLE;
+			return;
+		}
+		device->rx = &device->rxMessages[device->rxHead % NVEC_RX_COUNT];
+		device->rx->pos = 0;
+	}
+	if (device->rx->pos < NVEC_MSG_SIZE)
+		device->rx->data[device->rx->pos++] = byte;
+}
+
+
+//! A start with our address, for reading: returns the first byte for the EC.
+static uint8
+ec_starts_reading(nvec_device* device)
+{
+	const nvec_msg* command = device->phase == EC_WRITES ? device->rx : NULL;
+	device->rx = NULL;
+	if (command == NULL || command->pos != 1
+		|| command->data[0] != NVEC_READ_COMMAND) {
+		transfer_error(device, "read without its command", 0);
+		device->phase = BUS_IDLE;
+		return NVEC_NOTHING_TO_SEND;
+	}
+
+	if (device->txHead != device->txTail)
+		device->tx = &device->txMessages[device->txHead % NVEC_TX_COUNT];
+	else {
+		// it wants to read, but there is nothing to tell
+		device->tx = &device->txNoOp;
+		device->tx->data[0] = 2;
+		device->tx->data[1] = NVEC_CNTL;
+		device->tx->data[2] = NO_OPERATION;
+		device->tx->size = 3;
+	}
+	device->tx->pos = 1;
+	device->phase = EC_READS;
+
+	// the EC needs a moment before the first byte
+	spin(33);
+	return device->tx->data[0];
+}
+
+
+//! Returns the next byte of the message the EC reads.
+static uint8
+ec_reads_byte(nvec_device* device)
+{
+	if (device->phase != EC_READS || device->tx->pos >= device->tx->size) {
+		transfer_error(device, "nothing left to read", 0);
+		device->phase = BUS_IDLE;
+		return NVEC_NOTHING_TO_SEND;
+	}
+
+	const uint8 byte = device->tx->data[device->tx->pos++];
+	if (device->tx->pos == device->tx->size && device->tx != &device->txNoOp)
+		device->txSent = true;
+	return byte;
+}
+
+
+static void
+ec_stops(nvec_device* device, bool reading)
+{
+	if (device->phase == EC_READS && device->tx->pos < device->tx->size) {
+		// It did not read all of it: ask it to start over. The phase stays, for
+		// check_stalled_transfer() to notice if it doesn't.
+		device->tx->pos = 0;
+		set_request(device, true);
+		return;
+	}
+
+	// a message has at least its type and another byte
+	if (device->phase == EC_WRITES && !reading && device->rx != NULL
+		&& device->rx->pos >= 2)
+		message_received(device);
+	else if (device->phase != EC_READS)
+		transfer_error(device, "unexpected stop", 0);
+	device->rx = NULL;
+	device->phase = BUS_IDLE;
 }
 
 
@@ -590,127 +697,41 @@ nvec_interrupt(void* data)
 	nvec_device* device = (nvec_device*)data;
 	InterruptsSpinLocker locker(device->lock);
 
-	uint32 status = read_reg(device, I2C_SL_STATUS);
+	const uint32 status = read_reg(device, I2C_SL_STATUS);
 	device->interrupts++;
-	const uint32 irqMask = I2C_SL_IRQ | END_TRANS | RCVD | RNW;
-	if ((status & irqMask) == 0 && (status & ~irqMask) != 0) {
-		protocol_error(device, status, false);
+	if ((status & I2C_SL_IRQ) == 0) {
+		if (status == 0 || (status & (RCVD | RNW | END_TRANS)) != 0)
+			return B_UNHANDLED_INTERRUPT;
+		transfer_error(device, "unknown status", status);
 		return B_HANDLED_INTERRUPT;
 	}
-	if ((status & I2C_SL_IRQ) == 0)
-		return B_UNHANDLED_INTERRUPT;
 
-	// the EC did not ask to read, so it sent us something
-	uint32 received = 0;
+	const bool starts = (status & RCVD) != 0;
+	const bool stops = (status & END_TRANS) != 0;
+
 	if ((status & RNW) == 0) {
-		received = read_reg(device, I2C_SL_RCVD);
-		if ((status & RCVD) != 0)
+		// reading the byte makes room for the next one; our address has to be
+		// acknowledged with a write, too
+		const uint8 byte = read_reg(device, I2C_SL_RCVD);
+		if (starts)
 			write_reg(device, I2C_SL_RCVD, 0);
+		if (stops)
+			ec_stops(device, false);
+		if (starts)
+			ec_starts_writing(device, byte);
+		else if (!stops)
+			ec_wrote_byte(device, byte);
+	} else if (stops) {
+		ec_stops(device, true);
+	} else {
+		write_reg(device, I2C_SL_RCVD,
+			starts ? ec_starts_reading(device) : ec_reads_byte(device));
+		// it came for the message, no need to ask any longer
+		if (starts)
+			set_request(device, false);
 	}
 
-	if (status == (I2C_SL_IRQ | RCVD))
-		device->state = 0;
-
-	uint8 toSend = 0xff;
-	switch (device->state) {
-		case 0:
-			// the start of a transfer, checked below
-			if (status != (I2C_SL_IRQ | RCVD))
-				protocol_error(device, status, false);
-			break;
-
-		case 1:
-			// command byte
-			if (status != I2C_SL_IRQ) {
-				protocol_error(device, status, true);
-			} else if (device->rxHead - device->rxTail >= NVEC_RX_COUNT) {
-				// nobody reads the messages anymore
-				device->state = 0;
-			} else {
-				device->rx
-					= &device->rxMessages[device->rxHead % NVEC_RX_COUNT];
-				device->rx->data[0] = received;
-				device->rx->pos = 1;
-				device->state = 2;
-			}
-			break;
-
-		case 2:
-			// first byte after the command
-			if (status == (I2C_SL_IRQ | RNW | RCVD)) {
-				spin(33);
-				if (device->rx->data[0] != 0x01) {
-					protocol_error(device, status, true);
-					device->rx = NULL;
-					break;
-				}
-				// the EC reads our message
-				device->rx = NULL;
-				device->state = 3;
-				start_tx(device);
-				toSend = device->tx->data[0];
-				device->tx->pos = 1;
-			} else if (status == I2C_SL_IRQ) {
-				device->rx->data[1] = received;
-				device->rx->pos = 2;
-				device->state = 4;
-			} else
-				protocol_error(device, status, true);
-			break;
-
-		case 3:
-			// the EC reads a message from us
-			if ((status & END_TRANS) != 0) {
-				if (device->tx->pos != device->tx->size) {
-					// stopped early: send it again
-					device->tx->pos = 0;
-					set_request(device, true);
-				} else
-					device->state = 0;
-			} else if ((status & RNW) == 0 || (status & RCVD) != 0) {
-				protocol_error(device, status, true);
-			} else if (device->tx->pos < device->tx->size) {
-				toSend = device->tx->data[device->tx->pos++];
-				if (device->tx->pos == device->tx->size
-					&& device->tx != &device->txNoOp) {
-					device->txSent = true;
-				}
-			} else {
-				protocol_error(device, status, true);
-			}
-			break;
-
-		case 4:
-			// the EC sends us a message
-			if ((status & (END_TRANS | RNW)) == END_TRANS)
-				rx_completed(device);
-			else if ((status & (RNW | RCVD)) != 0)
-				protocol_error(device, status, true);
-			else if (device->rx->pos < NVEC_MSG_SIZE)
-				device->rx->data[device->rx->pos++] = received;
-			break;
-
-		default:
-			device->state = 0;
-			break;
-	}
-
-	// a new transfer to us begins with our address
-	if ((status & (RCVD | RNW)) == RCVD) {
-		if (received != device->slaveAddress)
-			protocol_error(device, received, false);
-		device->state = 1;
-	}
-
-	// send a byte if one is asked for, but not at the end of the transfer
-	if ((status & (RNW | END_TRANS)) == RNW)
-		write_reg(device, I2C_SL_RCVD, toSend);
-
-	// the first byte is out, the request has been seen
-	if (status == (I2C_SL_IRQ | RNW | RCVD))
-		set_request(device, false);
-
-	// the controller needs some time between accesses (Linux does the same)
+	// the controller needs some time between two accesses
 	spin(100);
 
 	return B_HANDLED_INTERRUPT;
@@ -1445,6 +1466,9 @@ static const uint8 kDetails[] = { BAT_LAST_FULL_CHARGE_CAPACITY,
 	BAT_TYPE };
 
 
+/*!	Queues all of them for a new battery: tx_thread() sends one at a time and
+	waits for its answer.
+*/
 static void
 request_battery_details(nvec_device* device)
 {
@@ -1456,13 +1480,14 @@ request_battery_details(nvec_device* device)
 
 
 /*!	The EC's answers are often incomplete: asks for one of the details that
-	did not come yet. Returns whether there was one.
+	did not come yet.
 */
-static bool
+static void
 request_missing_detail(nvec_device* device)
 {
 	InterruptsSpinLocker locker(device->batteryLock);
-	bool present = device->batteryPresent;
+	// some batteries may not have all of them: not for ever
+	bool present = device->batteryPresent && device->detailRequests < 60;
 	uint32 values = device->batteryValues;
 	locker.Unlock();
 
@@ -1470,10 +1495,10 @@ request_missing_detail(nvec_device* device)
 		if ((values & (1 << kDetails[i])) == 0) {
 			uint8 request[] = { NVEC_BAT, kDetails[i] };
 			nvec_write(device, request, sizeof(request));
-			return true;
+			atomic_add(&device->detailRequests, 1);
+			return;
 		}
 	}
-	return false;
 }
 
 
@@ -1509,8 +1534,10 @@ handle_battery_message(nvec_device* device, const nvec_msg* message)
 			uint8 status = message->data[4];
 			bool present = (status & 1) != 0;
 			requestDetails = present && !device->batteryPresent;
-			if (requestDetails)
+			if (requestDetails) {
 				device->batteryValues = 0;
+				device->detailRequests = 0;
+			}
 			device->batteryPresent = present;
 			switch ((status >> 1) & 3) {
 				case 0:
@@ -1590,25 +1617,25 @@ check_lost_interrupt(nvec_device* device)
 
 	device->pendingChecks = 0;
 	if (device->lostInterrupts++ < 16) {
-		TRACE_ALWAYS("interrupt pending without being handled (state %"
-			B_PRId32 "), handling it here\n", device->state);
+		TRACE_ALWAYS("interrupt pending without being handled (phase %d), "
+			"handling it here\n", device->phase);
 	}
 	nvec_interrupt(device);
 }
 
 
-/*!	The EC has been seen to stop in the middle of a message it sent (state 4,
-	no interrupt pending): nothing gets through anymore, keyboard and touchpad
+/*!	The EC has been seen to stop in the middle of a message it sent (no
+	interrupt pending): nothing gets through anymore, keyboard and touchpad
 	included, until the controller is started over. tx_thread() only does so
-	once a request of ours went unanswered twice, 10 seconds later. A message
-	takes about a millisecond, so a transfer that did not move since the last
-	check, 100 ms ago, is given up here.
+	when a request of ours goes unanswered for two seconds. A message takes
+	about a millisecond, so a transfer that did not move since the last check,
+	100 ms ago, is given up here.
 */
 static void
 check_stalled_transfer(nvec_device* device)
 {
 	InterruptsSpinLocker locker(device->lock);
-	bool stalled = device->state != 0
+	bool stalled = device->phase != BUS_IDLE
 		&& device->interrupts == device->stalledInterrupts
 		&& (read_reg(device, I2C_SL_STATUS) & I2C_SL_IRQ) == 0;
 	device->stalledInterrupts = device->interrupts;
@@ -1661,7 +1688,6 @@ poll_thread(void* data)
 	static const uint8 kBatteryValues[] = { BAT_SLOT_STATUS, BAT_VOLTAGE,
 		BAT_CURRENT, BAT_CAPACITY_REMAINING };
 	uint32 next = 0;
-	int32 detailRequests = 0;
 	uint32 lastEvents = 0;
 	int32 quietRounds = 0;
 	int32 reenabled = 0;
@@ -1694,9 +1720,7 @@ poll_thread(void* data)
 			nvec_write(device, request, sizeof(request));
 			snooze(100000);
 
-			// some batteries may not have all of them: not for ever
-			if (detailRequests < 60 && request_missing_detail(device))
-				detailRequests++;
+			request_missing_detail(device);
 		}
 
 		for (int32 i = 0; i < 50 && !device->stopping; i++) {
@@ -1786,7 +1810,8 @@ rx_thread(void* data)
 				break;
 
 			case NVEC_CNTL:
-				if (message.size >= 8 && message.data[2] == GET_FIRMWARE_VERSION) {
+				if (message.size >= 8
+					&& message.data[2] == GET_FIRMWARE_VERSION) {
 					TRACE_ALWAYS("EC firmware version %02x.%02x.%02x / %02x\n",
 						message.data[4], message.data[5], message.data[6],
 						message.data[7]);
@@ -1840,6 +1865,8 @@ ec_request(nvec_device* device, const uint8* request, uint32 size,
 	nvec_msg* reply)
 {
 	MutexLocker locker(device->requestLock);
+	if (device->requestTimeouts >= 2)
+		return B_TIMED_OUT;
 	while (acquire_sem_etc(device->requestSem, 1, B_RELATIVE_TIMEOUT, 0)
 			== B_OK) {
 	}
@@ -1861,6 +1888,10 @@ ec_request(nvec_device* device, const uint8* request, uint32 size,
 			device->requestWaiting = false;
 	} while (status == B_TIMED_OUT && sending);
 
+	if (status == B_TIMED_OUT)
+		device->requestTimeouts++;
+	else
+		device->requestTimeouts = 0;
 	if (status == B_OK && reply != NULL)
 		*reply = device->reply;
 	return status;
@@ -1988,11 +2019,15 @@ setup_absolute_mode(nvec_device* device)
 
 	if (elantech_query(device, 0x00, answer) != B_OK)
 		return B_ERROR;
-	// The AC100's touchpad answers 1134 x 378, but its positions go up to
-	// twice that (2252 x 743 were seen, at any resolution): with the range
-	// it tells, half of the pad pinned the pointer to the edge.
-	uint32 xMax = ((answer[0] & 0x0f) << 8 | answer[1]) * 2;
-	uint32 yMax = ((answer[0] & 0xf0) << 4 | answer[2]) * 2;
+	uint32 xMax = (answer[0] & 0x0f) << 8 | answer[1];
+	uint32 yMax = (answer[0] & 0xf0) << 4 | answer[2];
+	if (version == 0x150500) {
+		// The AC100's touchpad answers 1134 x 378, but its positions go up to
+		// twice that (2252 x 743 were seen, at any resolution): with the range
+		// it tells, half of the pad pinned the pointer to the edge.
+		xMax *= 2;
+		yMax *= 2;
+	}
 	if (xMax == 0 || yMax == 0)
 		return B_ERROR;
 
@@ -2031,6 +2066,8 @@ setup_absolute_mode(nvec_device* device)
 	stream, reset it, set it up and enable it, then have the EC stream its
 	bytes to us (streaming first left it silent after a warm boot). The
 	requests wait for their replies, so this cannot run in the rx thread.
+	An EC that does not answer takes seconds for each: after two of them in a
+	row the others are not sent, as the start of the system waits for this.
 */
 static void
 start_touchpad(nvec_device* device)
@@ -2038,6 +2075,7 @@ start_touchpad(nvec_device* device)
 	static const uint8 kStopStream[] = { NVEC_PS2, PS2_CANCEL_AUTO_RECEIVE };
 
 	device->settingUp = true;
+	device->requestTimeouts = 0;
 	ec_request(device, kStopStream, sizeof(kStopStream), NULL);
 	uint8 answer[2];
 	touchpad_command(device, 0xff, answer, 2);
@@ -2068,6 +2106,8 @@ start_touchpad(nvec_device* device)
 	const uint8 stream[] = { NVEC_PS2, PS2_AUTO_RECEIVE_N,
 		(uint8)(absolute ? 6 : 3) };
 	ec_request(device, stream, sizeof(stream), NULL);
+	if (device->requestTimeouts >= 2)
+		TRACE_ALWAYS("the EC does not answer, touchpad not set up\n");
 	device->settingUp = false;
 }
 
@@ -2371,7 +2411,7 @@ read_touchpad(nvec_device* device, void* buffer)
 
 /*!	Looks like an ACPI battery to PowerStatus. */
 static status_t
-battery_control(nvec_device* device, uint32 op, void* buffer)
+battery_control(nvec_device* device, uint32 op, void* buffer, size_t length)
 {
 	if (!IS_USER_ADDRESS(buffer))
 		return B_BAD_ADDRESS;
@@ -2380,12 +2420,16 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 		case IDENTIFY_DEVICE:
 		{
 			uint32 magic = kMagicACPIBatteryID;
+			if (length < sizeof(magic))
+				return B_BAD_VALUE;
 			return user_memcpy(buffer, &magic, sizeof(magic));
 		}
 
 		case GET_BATTERY_INFO:
 		{
 			acpi_battery_info info = {};
+			if (length < sizeof(info))
+				return B_BAD_VALUE;
 			InterruptsSpinLocker locker(device->batteryLock);
 			if (device->batteryPresent) {
 				info.state = device->batteryState;
@@ -2411,8 +2455,16 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 		case GET_EXTENDED_BATTERY_INFO:
 		{
 			acpi_extended_battery_info info = {};
+			if (length < sizeof(info))
+				return B_BAD_VALUE;
 			InterruptsSpinLocker locker(device->batteryLock);
 			info.power_unit = ACPI_BATTERY_UNIT_MA;
+			info.revision = ACPI_BATTERY_REVISION_BIF;
+			if (!device->batteryPresent) {
+				// what is known is of the battery that was taken out
+				locker.Unlock();
+				return user_memcpy(buffer, &info, sizeof(info));
+			}
 			info.design_capacity = device->design;
 			info.last_full_charge = device->lastFull != 0 ? device->lastFull
 				: device->design;
@@ -2427,7 +2479,6 @@ battery_control(nvec_device* device, uint32 op, void* buffer)
 			strlcpy(info.type, device->type, sizeof(info.type));
 			strlcpy(info.oem_info, device->manufacturer,
 				sizeof(info.oem_info));
-			info.revision = ACPI_BATTERY_REVISION_BIF;
 			locker.Unlock();
 			return user_memcpy(buffer, &info, sizeof(info));
 		}
@@ -2443,7 +2494,7 @@ nvec_control(void* cookie, uint32 op, void* buffer, size_t length)
 	nvec_device* device = handle->device;
 
 	if (handle->kind == NVEC_BATTERY)
-		return battery_control(device, op, buffer);
+		return battery_control(device, op, buffer, length);
 
 	if (handle->kind == NVEC_KEYBOARD) {
 		switch (op) {
@@ -2685,6 +2736,23 @@ nvec_init_driver(device_node* node, void** _cookie)
 		B_URGENT_DISPLAY_PRIORITY, device);
 	device->txThread = spawn_kernel_thread(tx_thread, "nvec tx",
 		B_URGENT_DISPLAY_PRIORITY, device);
+	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
+		B_LOW_PRIORITY, device);
+	if (device->rxThread < B_OK || device->txThread < B_OK
+		|| device->pollThread < B_OK) {
+		status = B_NO_MORE_THREADS;
+		remove_io_interrupt_handler(device->irq, nvec_interrupt, device);
+		// they have not run yet, and leave at once
+		device->stopping = true;
+		const thread_id threads[] = { device->rxThread, device->txThread,
+			device->pollThread };
+		for (size_t i = 0; i < B_COUNT_OF(threads); i++) {
+			status_t result;
+			if (resume_thread(threads[i]) == B_OK)
+				wait_for_thread(threads[i], &result);
+		}
+		goto err;
+	}
 	resume_thread(device->rxThread);
 	resume_thread(device->txThread);
 
@@ -2693,8 +2761,6 @@ nvec_init_driver(device_node* node, void** _cookie)
 
 	// the poll thread gets the EC going again should it stall meanwhile
 	device->settingUp = true;
-	device->pollThread = spawn_kernel_thread(poll_thread, "nvec poll",
-		B_LOW_PRIORITY, device);
 	resume_thread(device->pollThread);
 
 	// here and not in the poll thread: what it finds decides which device is
@@ -2762,8 +2828,9 @@ nvec_register_child_devices(void* cookie)
 	status_t status = gDeviceManager->publish_device(device->node,
 		"input/keyboard/nvec/0", NVEC_DEVICE_MODULE_NAME);
 	if (status == B_OK) {
-		// the input server and the Input preferences take what is under
-		// "touchpad" for one
+		// The input server and the Input preferences take what is under
+		// "touchpad" for one. A mouse never becomes one later: only a
+		// touchpad in absolute mode is set up again by poll_thread().
 		status = gDeviceManager->publish_device(device->node,
 			device->specs.areaEndX != 0
 				? "input/touchpad/nvec/0" : "input/mouse/nvec/0",
