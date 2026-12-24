@@ -10,6 +10,7 @@
 #include <bluetooth/HCI/btHCI_transport.h>
 #include <bluetooth/HCI/btHCI_command.h>
 #include <bluetooth/HCI/btHCI_event.h>
+#include <bluetooth/L2CAP/btL2CAP.h>
 
 #define BT_DEBUG_THIS_MODULE
 #include <btDebug.h>
@@ -64,6 +65,18 @@ le_meta_event(bluetooth_device* ndev, const uint8* data, size_t length)
 	}
 	conn->ndevice = ndev;
 	conn->addressType = complete->peer_address_type;
+	conn->encrypted = false;
+	conn->authenticated = false;
+	conn->securityFailed = false;
+
+	// the source of what comes on its fixed channels
+	sockaddr_l2cap_le* source = (sockaddr_l2cap_le*)&conn->address_dest;
+	source->l2cap_len = sizeof(sockaddr_l2cap_le);
+	source->l2cap_psm = 0;
+	source->l2cap_cid = 0;
+	source->l2cap_bdaddr_type = (complete->peer_address_type & 1) != 0
+		? L2CAP_BDADDR_LE_RANDOM : L2CAP_BDADDR_LE_PUBLIC;
+	source->l2cap_mode = 0;
 	TRACE("%s: Registered LE connection handle=%#x\n", __func__, handle);
 }
 
@@ -217,8 +230,13 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				conn->encrypted = data->encrypt != 0;
 				if (conn->encrypted)
 					conn->securityFailed = false;
-			} else
+			} else {
 				conn->securityFailed = true;
+				// an LE link whose encryption could not be started, or
+				// started again, protects nothing
+				if (conn->type == BT_LE_LINK)
+					conn->encrypted = false;
+			}
 			break;
 		}
 
@@ -235,7 +253,8 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				conn->encrypted = true;
 				conn->securityFailed = false;
 				atomic_set64(&conn->authenticatingUntil, 0);
-			}
+			} else if (conn != NULL && conn->type == BT_LE_LINK)
+				conn->encrypted = false;
 			break;
 		}
 
@@ -321,6 +340,7 @@ bluetooth_core_data_module_info sBCDModule = {
 	RemoveConnections,
 
 	LinkType,
+	LEHandleByDestination,
 };
 
 

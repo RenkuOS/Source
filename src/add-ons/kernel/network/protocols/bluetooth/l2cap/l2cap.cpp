@@ -270,8 +270,49 @@ l2cap_receive_data(net_buffer* buffer)
 				gBufferModule->free(buffer);
 				return ENOTCONN;
 			}
+			if (connection->type == BT_LE_LINK) {
+				// LE links signal on a channel of their own
+				gBufferModule->free(buffer);
+				return B_OK;
+			}
 
 			status = l2cap_handle_signaling_command(connection, buffer);
+			break;
+		}
+
+		case L2CAP_CID_ATT:
+		case L2CAP_CID_LE_SIGNALING:
+		case L2CAP_CID_SMP:
+		{
+			// the fixed channels of an LE link (l2cap_le.cpp)
+			struct HciConnection* connection = connection_for(buffer);
+			if (connection == NULL || connection->type != BT_LE_LINK) {
+				gBufferModule->free(buffer);
+				return ENOTCONN;
+			}
+			if (dcid == L2CAP_CID_LE_SIGNALING) {
+				status = l2cap_handle_le_signaling(connection, buffer);
+				break;
+			}
+
+			L2capEndpoint* endpoint = gL2capEndpointManager.GetForFixed(dcid);
+			if (endpoint == NULL) {
+				l2cap_answer_unserved(connection, dcid, buffer);
+				gBufferModule->free(buffer);
+				return B_OK;
+			}
+
+			// recvfrom() tells the link, the channel and whether the link
+			// is encrypted. Packets and events come through one thread, in
+			// the order the controller gave them.
+			sockaddr_l2cap_le* source = (sockaddr_l2cap_le*)buffer->source;
+			source->l2cap_cid = dcid;
+			source->l2cap_mode = connection->encrypted
+				? L2CAP_FIXED_ENCRYPTED : 0;
+			status = endpoint->ReceiveData(buffer);
+			gSocketModule->release_socket(endpoint->socket);
+			if (status != B_OK)
+				gBufferModule->free(buffer);
 			break;
 		}
 

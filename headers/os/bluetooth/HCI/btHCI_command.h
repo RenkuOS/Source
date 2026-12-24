@@ -495,6 +495,17 @@ struct hci_command_header {
 		uint8		size;
 	} __attribute__ ((packed));
 
+	#define OCF_LE_CONNECTION_UPDATE	0x0013
+	struct hci_cp_le_connection_update {
+		uint16		handle;
+		uint16		interval_min;	/* 1.25 ms units */
+		uint16		interval_max;
+		uint16		latency;		/* connection events */
+		uint16		supervision_timeout;	/* 10 ms units */
+		uint16		min_ce_length;
+		uint16		max_ce_length;
+	} __attribute__ ((packed));
+
 	#define OCF_LE_READ_SUPPORTED_STATES	0x001C
 	struct hci_rp_le_read_supported_states {
 		uint8		status;

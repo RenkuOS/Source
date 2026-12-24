@@ -276,6 +276,38 @@ LinkType(uint16 handle, hci_id hid)
 }
 
 
+/*!	The controller and the handle of the LE link to \a destination, read
+	under the list lock: a fixed-channel socket sends by address, and the
+	connection may go away at any moment after. A dual-mode device may have
+	a BR/EDR link to the same address, which is not the one.
+*/
+status_t
+LEHandleByDestination(const bdaddr_t& destination, uint8 addressType,
+	hci_id* _hid, uint16* _handle)
+{
+	MutexLocker _(&sConnectionListLock);
+
+	DoublyLinkedList<HciConnection>::Iterator iterator
+		= sConnectionList.GetIterator();
+	while (iterator.HasNext()) {
+		HciConnection* conn = iterator.Next();
+		if (conn->type != BT_LE_LINK
+			|| !bdaddrUtils::Compare(conn->destination, destination))
+			continue;
+		// public 0 and random 1 in HCI, 1 and 2 in a socket address
+		if (addressType != L2CAP_BDADDR_BREDR
+			&& addressType != (conn->addressType & 1) + 1)
+			continue;
+
+		*_hid = conn->Hid;
+		*_handle = conn->handle;
+		return B_OK;
+	}
+
+	return EHOSTUNREACH;
+}
+
+
 HciConnection*
 ConnectionByDestination(const bdaddr_t& destination, hci_id hid)
 {
