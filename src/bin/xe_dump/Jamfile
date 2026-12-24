@@ -19,3 +19,7 @@ Application xe_rehearse :
 	xe_rehearse.cpp
 	bringup.cpp
 	;
+
+Application xe_hdmi_probe :
+	xe_hdmi_probe.cpp
+	;
