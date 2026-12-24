@@ -956,8 +956,10 @@ void
 BlockAllocator::Uninitialize()
 {
 	// We only have to make sure that the initializer thread isn't running
-	// anymore.
+	// anymore. The lock must not stay held: the log flusher needs it to
+	// write the last transactions while the journal is deleted.
 	recursive_lock_lock(&fLock);
+	recursive_lock_unlock(&fLock);
 }
 
 
