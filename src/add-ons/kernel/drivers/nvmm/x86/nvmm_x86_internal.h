@@ -349,6 +349,12 @@
 #define KVM_SIGNATURE_ECX	0x564b4d56 /* "VMKV" */
 #define KVM_SIGNATURE_EDX	0x0000004d /* "M" */
 
+/* Known CPUID 0x40000001 feature bits; not advertised without kernel MSRs. */
+#define KVM_FEATURE_NONE		0U
+#define KVM_FEATURE_CLOCKSOURCE		__BIT(0)
+#define KVM_FEATURE_CLOCKSOURCE2	__BIT(3)
+#define KVM_FEATURE_CLOCKSOURCE_STABLE	__BIT(24)
+
 struct nvmm_x86_cpuid_mask {
 	uint32_t eax;
 	uint32_t ebx;

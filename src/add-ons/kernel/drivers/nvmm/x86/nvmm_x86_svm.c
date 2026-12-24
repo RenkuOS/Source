@@ -980,11 +980,11 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		break;
 
 	case 0x40000001: /* KVM Features */
-		if (((struct svm_machdata *)mach->machdata)->kvm_pv) {
-			cpudata->vmcb->state.rax = 0x1 | (1 << 3) | (1 << 24);
-		} else {
-			cpudata->vmcb->state.rax = 0;
-		}
+		/*
+		 * Report no kvmclock/PV feature bits until MSR_KVM_SYSTEM_TIME and
+		 * MSR_KVM_WALL_CLOCK are implemented; basic hypercalls remain usable.
+		 */
+		cpudata->vmcb->state.rax = KVM_FEATURE_NONE;
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;

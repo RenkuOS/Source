@@ -8,6 +8,7 @@
  *       src/tests/add-ons/kernel/drivers/nvmm/h_x86_logic_test.c -o /tmp/h_x86_logic_test && /tmp/h_x86_logic_test
  */
 
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 
@@ -26,6 +27,9 @@ test_vmx_cpl(void)
 static void
 test_kvm_hypercall(void)
 {
+	assert(nvmm_x86_kvm_features(false) == 0U);
+	assert(nvmm_x86_kvm_features(true) == 0U);
+
 	/* Ring > 0 always gets -KVM_EPERM */
 	assert(nvmm_x86_handle_hypercall(KVM_HC_VAPIC_POLL_IRQ, 1, true)
 	    == (uint64_t)-(int64_t)KVM_EPERM);

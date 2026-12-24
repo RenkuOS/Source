@@ -319,6 +319,13 @@ struct nvmm_x64_state {
 
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Opt-in KVM paravirt interface (disabled by default: CPUID 0x40000000 reports
+ * "___ NVMM ___" and VMCALL/VMMCALL raise #UD). When enabled, CPUID 0x40000000
+ * reports "KVMKVMKVM" with max leaf 0x40000001 (feature bitmap 0; kvmclock
+ * MSRs are not implemented), and ring-0 VMCALL/VMMCALL dispatch
+ * KVM_HC_VAPIC_POLL_IRQ and KVM_HC_FEATURES.
+ */
 #define NVMM_MACH_CONF_KVM_PV	NVMM_MACH_CONF_MD_BEGIN
 
 struct nvmm_mach_conf_kvm_pv {

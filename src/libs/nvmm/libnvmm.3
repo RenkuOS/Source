@@ -360,7 +360,31 @@ operations.
 .Ss Machine Configuration
 Emulator software can configure several parameters of a virtual machine by using
 .Fn nvmm_machine_configure .
-Currently, no parameters are implemented.
+Currently, no MI parameters are implemented.
+.Pp
+On x86 the following operation is available:
+.Pp
+.Bl -bullet -offset indent -compact
+.It
+.Dv NVMM_MACH_CONF_KVM_PV :
+enable or disable the KVM paravirtualization interface via
+.Vt struct nvmm_mach_conf_kvm_pv
+.Pq disabled by default .
+When enabled, CPUID leaf
+.Li 0x40000000
+reports the
+.Qq Li KVMKVMKVM
+signature with maximum leaf
+.Li 0x40000001
+(feature bitmap
+.Li 0 ;
+kvmclock MSRs are not implemented in kernel), and ring-0
+.Ic VMCALL / VMMCALL
+instructions handle
+.Dv KVM_HC_VAPIC_POLL_IRQ
+and
+.Dv KVM_HC_FEATURES .
+.El
 .Ss VCPU Configuration
 Emulator software can configure several parameters of a VCPU by using
 .Fn nvmm_vcpu_configure ,

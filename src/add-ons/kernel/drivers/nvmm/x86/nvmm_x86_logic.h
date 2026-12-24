@@ -17,6 +17,17 @@
 #define KVM_HC_VAPIC_POLL_IRQ	1
 #define KVM_HC_FEATURES		3
 
+/*
+ * Feature bitmap returned in CPUID 0x40000001 EAX when KVM PV is enabled.
+ * Always 0 until kvmclock MSRs are implemented in kernel.
+ */
+static inline uint32_t
+nvmm_x86_kvm_features(bool kvm_pv)
+{
+	(void)kvm_pv;
+	return 0U;
+}
+
 /* Guest CPL from VMCS: real mode -> 0, VM86 -> 3, else SS.DPL. */
 static inline uint8_t
 nvmm_x86_vmx_cpl(uint64_t cr0, uint64_t rflags, uint64_t ss_ar)
