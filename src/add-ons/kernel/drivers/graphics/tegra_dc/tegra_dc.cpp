@@ -778,43 +778,53 @@ find_overlay_buffer(area_id handle, void* owner)
 }
 
 
-/*!	Window B: the video, between window A (the desktop) and window C (the
-	cursor). Its scaling filters are linear, and its color space conversion
-	is BT.601 with video range luma.
+/*!	Window B of a display controller: the video, between window A (the
+	desktop) and window C (the cursor). Its scaling filters are linear, and
+	its color space conversion is BT.601 with video range luma.
 */
+void
+setup_video_window(volatile uint32* registers)
+{
+	registers[DC_CMD_DISPLAY_WINDOW_HEADER] = WINDOW_B_SELECT;
+
+	// 6-tap horizontal filter, only the two middle taps: phase i of 16 lies
+	// i/16 of the way from pixel 2 to pixel 3
+	for (uint32 phase = 0; phase < 16; phase++) {
+		registers[WINC_H_FILTER_P00 + phase]
+			= ((8 * phase) << 16) | ((128 - 8 * phase) << 8);
+	}
+	// 2-tap vertical filter: the weight of the earlier line
+	for (uint32 phase = 0; phase < 16; phase++)
+		registers[WINC_V_FILTER_P00 + phase] = 128 - 8 * phase;
+
+	// R = 1.164 (Y - 16) + 1.596 V, G = 1.164 (Y - 16) - 0.391 U - 0.813 V,
+	// B = 1.164 (Y - 16) + 2.018 U, in 1/256 (10 and 11 bit two's complement)
+	registers[WINC_CSC_YOF] = 0xf0;
+	registers[WINC_CSC_KYRGB] = 298;
+	registers[WINC_CSC_KUR] = 0;
+	registers[WINC_CSC_KVR] = 409;
+	registers[WINC_CSC_KUG] = 0x400 - 100;
+	registers[WINC_CSC_KVG] = 0x400 - 208;
+	registers[WINC_CSC_KUB] = 516;
+	registers[WINC_CSC_KVB] = 0;
+
+	// Window B is opaque: it takes what the cursor above it leaves
+	registers[WIN_BLEND_NOKEY] = BLEND_OPAQUE;
+	registers[WIN_BLEND_1WIN] = BLEND_OPAQUE;
+	registers[WIN_BLEND_2WIN_X] = BLEND_CONTROL_DEPENDENT;
+	registers[WIN_BLEND_2WIN_Y] = BLEND_CONTROL_DEPENDENT;
+	registers[WIN_BLEND_3WIN] = BLEND_CONTROL_DEPENDENT;
+
+	registers[DC_CMD_DISPLAY_WINDOW_HEADER] = WINDOW_A_SELECT;
+}
+
+
 static void
 setup_overlay_window()
 {
 	select_window(WINDOW_B_SELECT);
 	write_dc(WIN_OPTIONS, 0);
-
-	// 6-tap horizontal filter, only the two middle taps: phase i of 16 lies
-	// i/16 of the way from pixel 2 to pixel 3
-	for (uint32 phase = 0; phase < 16; phase++) {
-		write_dc(WINC_H_FILTER_P00 + phase,
-			((8 * phase) << 16) | ((128 - 8 * phase) << 8));
-	}
-	// 2-tap vertical filter: the weight of the earlier line
-	for (uint32 phase = 0; phase < 16; phase++)
-		write_dc(WINC_V_FILTER_P00 + phase, 128 - 8 * phase);
-
-	// R = 1.164 (Y - 16) + 1.596 V, G = 1.164 (Y - 16) - 0.391 U - 0.813 V,
-	// B = 1.164 (Y - 16) + 2.018 U, in 1/256 (10 and 11 bit two's complement)
-	write_dc(WINC_CSC_YOF, 0xf0);
-	write_dc(WINC_CSC_KYRGB, 298);
-	write_dc(WINC_CSC_KUR, 0);
-	write_dc(WINC_CSC_KVR, 409);
-	write_dc(WINC_CSC_KUG, 0x400 - 100);
-	write_dc(WINC_CSC_KVG, 0x400 - 208);
-	write_dc(WINC_CSC_KUB, 516);
-	write_dc(WINC_CSC_KVB, 0);
-
-	// Window B is opaque: it takes what the cursor above it leaves
-	write_dc(WIN_BLEND_NOKEY, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
-	write_dc(WIN_BLEND_1WIN, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
-	write_dc(WIN_BLEND_2WIN_X, BLEND_CONTROL_DEPENDENT);
-	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_DEPENDENT);
-	write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
+	setup_video_window(sDevice.registers);
 
 	// The cursor stays above the video
 	select_window(WINDOW_C_SELECT);

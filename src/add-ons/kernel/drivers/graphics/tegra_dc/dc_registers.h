@@ -139,4 +139,8 @@
 #define MAX_PRESCALED_HEIGHT		0x1fff
 
 
+// in tegra_dc.cpp, for both controllers
+void setup_video_window(volatile uint32* registers);
+
+
 #endif	// TEGRA_DC_REGISTERS_H
