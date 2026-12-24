@@ -185,6 +185,56 @@ nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
 	return (uint32_t)((uint64_t)tmict - mod_ticks);
 }
 
+#define NVMM_VLAPIC_TIMER_MODE_ONESHOT		0U
+#define NVMM_VLAPIC_TIMER_MODE_PERIODIC		1U
+#define NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE	2U
+
+static inline uint32_t
+nvmm_vlapic_lvt_timer_mode(uint32_t lvt)
+{
+	return (lvt >> 17) & 0x3U;
+}
+
+/*
+ * Convert a guest IA32_TSC_DEADLINE value into a relative host timer delay
+ * in microseconds using overflow-free integer division.
+ *
+ * - deadline == 0: disarmed (*expired_now = false, returns 0)
+ * - deadline <= now_tsc: already expired (*expired_now = true, returns 0)
+ * - deadline > now_tsc: future deadline (*expired_now = false, returns
+ *   delay clamped to [min_us, max_us])
+ */
+static inline uint64_t
+nvmm_vlapic_tsc_deadline_delay_us(uint64_t deadline, uint64_t now_tsc,
+    uint64_t tsc_khz, uint64_t min_us, uint64_t max_us, bool *expired_now)
+{
+	if (expired_now != NULL)
+		*expired_now = false;
+	if (deadline == 0ULL)
+		return 0ULL;
+	if (deadline <= now_tsc) {
+		if (expired_now != NULL)
+			*expired_now = true;
+		return 0ULL;
+	}
+
+	uint64_t delta_tsc = deadline - now_tsc;
+	uint64_t khz = (tsc_khz == 0ULL) ? 2000000ULL : tsc_khz;
+	uint64_t q = delta_tsc / khz;
+	uint64_t r = delta_tsc % khz;
+	uint64_t delay_us;
+
+	if (q > (max_us / 1000ULL) + 1ULL) {
+		delay_us = max_us;
+	} else {
+		delay_us = q * 1000ULL + (r * 1000ULL) / khz;
+	}
+	if (delay_us < min_us)
+		delay_us = min_us;
+	if (delay_us > max_us)
+		delay_us = max_us;
+	return delay_us;
+}
 /* =========================================================================
  * VMX / SVM interrupt delivery & HLT wakeup pure logic
  * ========================================================================= */

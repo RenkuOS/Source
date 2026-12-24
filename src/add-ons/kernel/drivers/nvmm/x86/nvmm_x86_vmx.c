@@ -2075,6 +2075,12 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
 			goto handled;
 		}
+		if (exit->u.rdmsr.msr == MSR_IA32_TSC_DEADLINE) {
+			val = nvmm_vlapic_rdmsr_tsc_deadline(vcpu);
+			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFF);
+			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
+			goto handled;
+		}
 		for (i = 0; i < __arraycount(msr_ignore_list); i++) {
 			if (msr_ignore_list[i] != exit->u.rdmsr.msr)
 				continue;
@@ -2087,6 +2093,11 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		if (exit->u.wrmsr.msr == MSR_TSC) {
 			cpudata->gtsc_offset = exit->u.wrmsr.val - rdtsc();
 			cpudata->gtsc_want_update = true;
+			goto handled;
+		}
+		if (exit->u.wrmsr.msr == MSR_IA32_TSC_DEADLINE) {
+			nvmm_vlapic_wrmsr_tsc_deadline(vcpu, exit->u.wrmsr.val,
+			    rdtsc() + cpudata->gtsc_offset);
 			goto handled;
 		}
 		if (exit->u.wrmsr.msr == MSR_CR_PAT) {

@@ -160,10 +160,55 @@ test_vlapic_reset_and_msi_logic(void)
 }
 
 
+static void
+test_vlapic_tsc_deadline_logic(void)
+{
+	bool expired = false;
+	const uint64_t min_us = 300ULL;
+	const uint64_t max_us = 3600000000ULL;
+
+	assert(nvmm_vlapic_lvt_timer_mode(0U << 17) == NVMM_VLAPIC_TIMER_MODE_ONESHOT);
+	assert(nvmm_vlapic_lvt_timer_mode(1U << 17) == NVMM_VLAPIC_TIMER_MODE_PERIODIC);
+	assert(nvmm_vlapic_lvt_timer_mode(2U << 17) == NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE);
+
+	/* Disarmed (deadline == 0) */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(0ULL, 100000ULL, 2500000ULL,
+	    min_us, max_us, &expired) == 0ULL);
+	assert(!expired);
+
+	/* Immediate expiry (deadline <= now_tsc) */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(100000ULL, 100000ULL, 2500000ULL,
+	    min_us, max_us, &expired) == 0ULL);
+	assert(expired);
+	assert(nvmm_vlapic_tsc_deadline_delay_us(99999ULL, 100000ULL, 2500000ULL,
+	    min_us, max_us, &expired) == 0ULL);
+	assert(expired);
+
+	/* Exact 1 ms at 2.5 GHz (2,500,000 kHz -> 2,500,000 ticks = 1000 us) */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(1000000ULL + 2500000ULL, 1000000ULL,
+	    2500000ULL, min_us, max_us, &expired) == 1000ULL);
+	assert(!expired);
+
+	/* Sub-minimum delta clamped to min_us */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(1000000ULL + 100ULL, 1000000ULL,
+	    2500000ULL, min_us, max_us, &expired) == min_us);
+	assert(!expired);
+
+	/* Huge delta clamped to max_us without uint64 overflow */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(UINT64_MAX, 0ULL,
+	    2500000ULL, min_us, max_us, &expired) == max_us);
+	assert(!expired);
+
+	/* Zero tsc_khz safely falls back to 2 GHz */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(2000000ULL, 0ULL,
+	    0ULL, min_us, max_us, &expired) == 1000ULL);
+	assert(!expired);
+}
 int
 main(void)
 {
 	test_vlapic_logic();
+	test_vlapic_tsc_deadline_logic();
 	test_vmx_irq_state_logic();
 	test_vlapic_reset_and_msi_logic();
 	printf("h_irqchip_test: all tests passed\n");

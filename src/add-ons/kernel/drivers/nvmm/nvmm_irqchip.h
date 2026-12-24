@@ -44,6 +44,8 @@
 #define VLAPIC_TMCCT			0x0390
 #define VLAPIC_TDCR			0x03E0
 
+#define MSR_IA32_TSC_DEADLINE		0x06E0
+
 #define VLAPIC_ISR_BASE			0x0100
 #define VLAPIC_TMR_BASE			0x0180
 #define VLAPIC_IRR_BASE			0x0200
@@ -60,6 +62,8 @@ struct nvmm_vlapic {
 	timer timer;
 	bigtime_t count_load_time;
 	uint32_t tmict;
+	uint64_t tsc_deadline;
+	uint64_t timer_gen;
 	struct nvmm_cpu *vcpu;
 };
 
@@ -74,5 +78,7 @@ bool nvmm_vlapic_has_pending_irr(const struct nvmm_vlapic *);
 bool nvmm_vlapic_sync_interrupts(struct nvmm_cpu *, uint8_t *, bool *);
 int nvmm_vlapic_msi_inject(struct nvmm_machine *, uint64_t, uint32_t);
 int nvmm_vlapic_handle_mmio(struct nvmm_cpu *, gpaddr_t, bool, void *, size_t);
+uint64_t nvmm_vlapic_rdmsr_tsc_deadline(struct nvmm_cpu *);
+void nvmm_vlapic_wrmsr_tsc_deadline(struct nvmm_cpu *, uint64_t, uint64_t);
 
 #endif /* _NVMM_IRQCHIP_H_ */
