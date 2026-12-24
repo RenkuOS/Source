@@ -133,6 +133,7 @@
 // AMD MSR registers
 #define MSR_F10H_HWCR						0xc0010015
 #define 	HWCR_TSCFREQSEL					(1 << 24)
+#define 	HWCR_CPBDIS					(1 << 25)
 #define MSR_K8_UCODE_UPDATE				0xc0010020
 #define K8_MSR_IPM						0xc0010055
 #define MSR_F10H_PSTATEDEF(x)				(0xc0010064 + (x))
