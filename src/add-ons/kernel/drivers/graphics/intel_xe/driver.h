@@ -93,6 +93,20 @@ struct intel_xe_info {
 	sem_id			external_quit;		//!< deleted to stop the thread
 	bigtime_t		external_next_read;	//!< next EDID attempt while connected
 	status_t		external_last_error;	//!< of the last EDID attempt
+
+	//! Port B / pipe B writes are admitted by write_register() only while
+	//! one of their operations runs; clone_debug logs every such write.
+	bool			port_b_writes;
+	bool			clone_debug;
+};
+
+
+//! C10 PLL register values for one port clock (from the bring-up plan).
+struct xe_c10_state {
+	uint8			pll[20];
+	uint8			cmn;
+	uint8			tx;
+	uint32			port_clock;		//!< kHz, DDI_CLK_VALFREQ
 };
 
 
@@ -143,6 +157,14 @@ uint32		intel_xe_dpms_capabilities(const intel_xe_info& info);
 // hotplug.cpp
 void		intel_xe_start_external_display(intel_xe_info& info);
 void		intel_xe_stop_external_display(intel_xe_info& info);
+
+// cx0.cpp: the C10 PHY of port B over its message bus
+bool		xe_phy_b_register(uint32 offset);
+status_t	xe_wait_register(const intel_xe_info& info, uint32 offset,
+				uint32 mask, uint32 value, bigtime_t timeout);
+status_t	xe_phy_b_pll_enable(intel_xe_info& info, const xe_c10_state& pll);
+status_t	xe_phy_b_pll_disable(intel_xe_info& info);
+status_t	xe_phy_b_set_hdmi_levels(intel_xe_info& info);
 
 
 #endif	/* INTEL_XE_DRIVER_H */

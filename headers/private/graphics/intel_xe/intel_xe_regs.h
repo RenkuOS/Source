@@ -464,6 +464,56 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_PLANE_BUF_CFG_1			0x7027c
 #define XE_CUR_BUF_CFG_A			0x7017c	// intel_cursor_regs.h
 
+// Cx0 message bus and lane control of port B, display version >= 20 port
+// index remap (port B = PORT_TC4 + 2: the USB-C register range + 5 * 0x200)
+// (intel_cx0_phy_regs.h)
+#define XE_PORT_M2P_MSGBUS_CTL_B(l)	(0x16fc40 + (l) * 4)
+#define XE_PORT_P2M_MSGBUS_STATUS_B(l)	(0x16fc48 + (l) * 4)
+#define XE_PORT_MSGBUS_TIMER_B(l)	(0x16fc58 + (l) * 4)
+#define XE_M2P_TRANSACTION_PENDING	(1u << 31)
+#define XE_M2P_COMMAND_WRITE_UNCOMMITTED	(1u << 27)
+#define XE_M2P_COMMAND_WRITE_COMMITTED	(2u << 27)
+#define XE_M2P_COMMAND_READ			(3u << 27)
+#define XE_M2P_DATA(v)				(((uint32)(v) & 0xff) << 16)
+#define XE_M2P_TRANSACTION_RESET	(1u << 15)
+#define XE_M2P_ADDRESS(a)			((uint32)(a) & 0xfff)
+#define XE_P2M_RESPONSE_READY		(1u << 31)
+#define XE_P2M_COMMAND_TYPE(v)		(((v) >> 27) & 0xf)
+#define XE_P2M_COMMAND_READ_ACK		0x4
+#define XE_P2M_COMMAND_WRITE_ACK	0x5
+#define XE_P2M_DATA(v)				(((v) >> 16) & 0xff)
+#define XE_P2M_ERROR_SET			(1u << 15)
+#define XE_MSGBUS_TIMER_VAL_MASK	0x00ffffffu
+#define XE_MSGBUS_TIMER_VAL			0xa000u
+#define XE_PORT_BUF_PHY_IDLE		(1u << 7)		// PORT_BUF_CTL1
+#define XE_LANE_PIPE_RESET(l)		(1u << (31 - (l)))	// PORT_BUF_CTL2
+#define XE_LANE_PHY_CURRENT_STATUS(l)	(1u << (29 - (l)))
+#define XE_LANE_POWERDOWN_UPDATE(l)	(1u << (25 - (l)))
+#define XE_LANE_POWERDOWN_NEW_STATE(l, s)	((uint32)(s) << (20 - (l) * 4))
+#define XE_POWER_STATE_READY_MASK	(0xfu << 4)
+#define XE_POWER_STATE_ACTIVE_MASK	0xfu				// PORT_BUF_CTL3
+#define XE_PLL_LANE_STAGGERING_MASK	(0xffu << 8)
+#define XE_P0_STATE_ACTIVE			0x0
+#define XE_P2_STATE_READY			0x2
+#define XE_P2_STATE_RESET			0x2
+#define XE_P2PG_STATE_DISABLE		0x9
+#define XE_PORT_CLOCK_SELECT_MASK_ALL	(0x1fu << 12)
+
+// C10 PHY registers over the message bus (intel_cx0_phy_regs.h)
+#define XE_C10_VDR_CONTROL1			0xc70
+#define XE_C10_VDR_CTRL_MSGBUS_ACCESS	(1u << 2)
+#define XE_C10_VDR_CTRL_MASTER_LANE	(1u << 1)
+#define XE_C10_VDR_CTRL_UPDATE_CFG	(1u << 0)
+#define XE_C10_CMN3_TXVBOOST_MASK	(7u << 5)
+#define XE_C10_TX1_TERMCTL_MASK		(7u << 5)
+#define XE_C10_VDR_OVRD				0xd71
+#define XE_C10_VDR_OVRD_TX1			(1u << 0)
+#define XE_C10_VDR_OVRD_TX2			(1u << 2)
+#define XE_CX0_VDROVRD_CTL(lane, tx, c)	(0xd80 + (((lane) ^ (tx)) * 0x10) + (c))
+#define XE_C10_OVRD_LEVEL_MASK		0x3fu
+#define XE_CX0_TX_CONTROL(tx, c)	(0x400 + ((tx) - 1) * 0x200 + (c))
+#define XE_CX0_DISABLE_SINGLE_TX	(1u << 6)
+
 // C10 PHY registers (message bus addresses, intel_cx0_phy_regs.h)
 #define XE_C10_VDR_PLL(i)			(0xc00 + (i))
 #define XE_C10_VDR_CMN(i)			(0xc20 + (i))

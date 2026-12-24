@@ -33,7 +33,8 @@
 	mode it uses the firmware's buffer as is. The only register writes are
 	PLANE_SURF and PLANE_CTL of that plane (in our own scanout only; the
 	latter to blank), in own mode also the pipe source size, plane size and
-	stride and pipe scaler 1 for scaled modes (scaler.cpp), the
+	stride and pipe scaler 1 for scaled modes (scaler.cpp), port B's PHY
+	registers while a port B operation runs (cx0.cpp), the
 	backlight PWM duty, and GMBUS0/GMBUS1 to read an external monitor's
 	EDID (hotplug.cpp); see write_register(). GGTT entries are written only in takeover
 	mode and only inside the range we allocated; see write_pte(). Unused
@@ -151,13 +152,18 @@ own_scanout_register(const intel_xe_info& info, uint32 offset)
 status_t
 write_register(intel_xe_info& info, uint32 offset, uint32 value)
 {
+	bool portB = info.port_b_writes && xe_phy_b_register(offset);
 	bool allowed = offset == XE_BLC_PWM_DUTY1
 		|| offset == XE_GMBUS0 || offset == XE_GMBUS1
-		|| own_scanout_register(info, offset);
+		|| own_scanout_register(info, offset) || portB;
 	if (!allowed) {
 		TRACE("BUG: write to register 0x%" B_PRIx32 " is not allowed\n",
 			offset);
 		return B_NOT_ALLOWED;
+	}
+	if (portB && info.clone_debug) {
+		TRACE("write 0x%06" B_PRIx32 " = 0x%08" B_PRIx32 "\n", offset,
+			value);
 	}
 
 	*(volatile uint32*)(info.mmio + offset) = value;
@@ -747,6 +753,9 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.shared_area = -1;
 	info.external_thread = -1;
 	info.external_quit = -1;
+	info.port_b_writes = false;
+	info.clone_debug = false;
+
 	info.shared = NULL;
 	info.taken_over = false;
 	info.blanked = false;
