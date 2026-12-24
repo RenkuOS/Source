@@ -1,5 +1,6 @@
 /*
- * Copyright © 2008-2025 Intel Corporation
+ * Copyright (c) 2006 Dave Airlie <airlied@linux.ie>
+ * Copyright © 2006-2025 Intel Corporation
  * Copyright 2026, RenkuOS contributors.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
@@ -31,7 +32,9 @@
 	display. The driver
 	- does not reserve the PCI device (the framebuffer driver keeps it),
 	- does not access the hardware when it is loaded or opened,
-	- never writes MMIO or PCI configuration space,
+	- never writes PCI configuration space, and writes MMIO only in
+	  INTEL_XE_PROBE_READ_DDC_EDID: GMBUS0 and GMBUS1, through a mapping of
+	  the GMBUS page alone (read_ddc_edid()),
 	- maps BAR0 read-only and uncached only for the duration of one ioctl,
 	  and reads a fixed allow-list of registers. Display registers are read
 	  only if the power well that feeds them reports "on" and DC5/DC6 are
@@ -207,6 +210,19 @@ build_display_list(allowed_reg* list, size_t max)
 	ADD(XE_PMDEMAND_REQUEST_1, XE_GATE_PW1);
 	ADD(XE_PIPE_MISC_A, XE_GATE_PW_A);
 	ADD(XE_PORT_BUF_CTL2_A, XE_GATE_PW1 | XE_GATE_PICA_FLAG);
+
+	// For xe_hdmi_probe: hotplug state and the GMBUS controller. GMBUS2
+	// (reading it may take the INUSE semaphore) and GMBUS3 (reading it
+	// consumes data) are not read here.
+	ADD(XE_SDEISR, XE_GATE_PW1);
+	ADD(XE_SHOTPLUG_CTL_DDI, XE_GATE_PW1);
+	ADD(XE_SHOTPLUG_CTL_TC, XE_GATE_PW1);
+	ADD(XE_SHPD_FILTER_CNT, XE_GATE_PW1);
+	ADD(XE_PICAINTERRUPT_ISR, XE_GATE_PW1 | XE_GATE_PICA_FLAG);
+	ADD(XE_GMBUS0, XE_GATE_PW1);
+	ADD(XE_GMBUS1, XE_GATE_PW1);
+	ADD(XE_GMBUS4, XE_GATE_PW1);
+	ADD(XE_GMBUS5, XE_GATE_PW1);
 #undef ADD
 
 	return count;
@@ -291,13 +307,21 @@ public:
 			delete_area(fArea);
 	}
 
-	status_t Map(uint64 offset, size_t size)
+	//! Maps BAR0 bytes [offset, offset + size); read-only unless writable.
+	status_t Map(uint64 offset, size_t size, bool writable = false)
 	{
 		phys_addr_t physical = bar_base(0, NULL) + offset;
 		fArea = map_physical_memory("intel_xe_probe mmio", physical, size,
-			B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY, B_KERNEL_READ_AREA,
+			B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+			B_KERNEL_READ_AREA | (writable ? B_KERNEL_WRITE_AREA : 0),
 			(void**)&fBase);
 		return fArea < 0 ? fArea : B_OK;
+	}
+
+	//! Only for a writable mapping; \a offset is relative to its start.
+	void Write32(uint32 offset, uint32 value)
+	{
+		*(volatile uint32*)(fBase + offset) = value;
 	}
 
 	uint32 Read32(uint32 offset) const
@@ -684,6 +708,177 @@ read_opregion(intel_xe_probe_opregion& data)
 }
 
 
+//	#pragma mark - DDC over GMBUS (the only writes of this driver)
+
+
+/*!	The GMBUS sequences follow Linux v7.4 intel_gmbus.c: do_gmbus_xfer(),
+	gmbus_index_xfer() with a one byte index, gmbus_xfer_read_chunk(),
+	gmbus_wait() and gmbus_wait_idle(), without interrupts (GMBUS4 is not
+	written) and without the bit-banging fallback. Offsets are relative to
+	the mapped GMBUS page.
+*/
+#define GMBUS(reg)	((reg) - XE_GMBUS_PAGE)
+
+
+//! Polls GMBUS2 for \a bits for up to 50 ms; a NAK ends the wait early.
+static status_t
+gmbus_wait(const MmioWindow& gmbus, uint32 bits, uint32& _status)
+{
+	bigtime_t timeout = system_time() + 50000;
+	while (true) {
+		_status = gmbus.Read32(GMBUS(XE_GMBUS2));
+		if ((_status & XE_GMBUS_SATOER) != 0)
+			return B_DEV_NOT_READY;
+		if ((_status & bits) != 0)
+			return B_OK;
+		if (system_time() > timeout)
+			return B_TIMED_OUT;
+		snooze(50);
+	}
+}
+
+
+//! Waits up to 10 ms for the controller to leave the active state.
+static status_t
+gmbus_wait_idle(const MmioWindow& gmbus, uint32& _status)
+{
+	bigtime_t timeout = system_time() + 10000;
+	while (true) {
+		_status = gmbus.Read32(GMBUS(XE_GMBUS2));
+		if ((_status & XE_GMBUS_ACTIVE) == 0)
+			return B_OK;
+		if (system_time() > timeout)
+			return B_TIMED_OUT;
+		snooze(50);
+	}
+}
+
+
+/*!	Reads \a length (at most 256) bytes from DDC address 0x50 at \a index:
+	an index cycle, as i2c_transfer() of { write index, read } would do.
+	Returns B_DEV_NOT_READY if nothing answers (NAK).
+*/
+static status_t
+gmbus_read_edid(MmioWindow& gmbus, uint32 pin, uint8 index, uint8* buffer,
+	uint32 length, uint32& _status)
+{
+	status_t status = B_OK;
+	// Linux retries once when the first message is not acknowledged:
+	// passive adapters sometimes NAK the first try.
+	for (int attempt = 0; attempt < 2; attempt++) {
+		gmbus.Write32(GMBUS(XE_GMBUS0), pin | XE_GMBUS_RATE_100KHZ);
+		gmbus.Write32(GMBUS(XE_GMBUS1), XE_GMBUS_SW_RDY | XE_GMBUS_CYCLE_INDEX
+			| XE_GMBUS_CYCLE_WAIT | (length << XE_GMBUS_BYTE_COUNT_SHIFT)
+			| ((uint32)index << XE_GMBUS_INDEX_SHIFT)
+			| (XE_DDC_EDID_ADDRESS << XE_GMBUS_ADDRESS_SHIFT)
+			| XE_GMBUS_READ);
+
+		status = B_OK;
+		for (uint32 done = 0; done < length && status == B_OK;) {
+			status = gmbus_wait(gmbus, XE_GMBUS_HW_RDY, _status);
+			if (status != B_OK)
+				break;
+			uint32 value = gmbus.Read32(GMBUS(XE_GMBUS3));
+			for (int i = 0; i < 4 && done < length; i++, value >>= 8)
+				buffer[done++] = value & 0xff;
+		}
+		if (status == B_OK)
+			status = gmbus_wait(gmbus, XE_GMBUS_HW_WAIT_PHASE, _status);
+
+		if (status == B_OK) {
+			// A STOP cycle, then leave the controller idle and unselected.
+			gmbus.Write32(GMBUS(XE_GMBUS1),
+				XE_GMBUS_CYCLE_STOP | XE_GMBUS_SW_RDY);
+			uint32 idle;
+			if (gmbus_wait_idle(gmbus, idle) != B_OK)
+				status = B_TIMED_OUT;
+			gmbus.Write32(GMBUS(XE_GMBUS0), 0);
+			return status;
+		}
+
+		// NAK or timeout: wait for idle before clearing the error, then
+		// reset the controller with the software clear interrupt bit.
+		// (On a timeout Linux only deselects the pin and bit-bangs; the
+		// reset leaves the controller in a known state instead.)
+		uint32 idle;
+		if (gmbus_wait_idle(gmbus, idle) != B_OK)
+			status = B_TIMED_OUT;
+		gmbus.Write32(GMBUS(XE_GMBUS1), XE_GMBUS_SW_CLR_INT);
+		gmbus.Write32(GMBUS(XE_GMBUS1), 0);
+		gmbus.Write32(GMBUS(XE_GMBUS0), 0);
+		if (status != B_DEV_NOT_READY)
+			break;
+	}
+	return status;
+}
+
+
+/*!	Reads the EDID base block, and the first extension block if the base
+	block announces one, from the monitor on \a data.pin.
+
+	Writes: GMBUS0 and GMBUS1 only, through a writable mapping of the 4 KiB
+	GMBUS page alone, so no other register can be written. Refuses unless
+	the display IP is allow-listed, PW1 is on, DC states are off, the pin
+	is DDI B's and the controller is idle.
+*/
+static status_t
+read_ddc_edid(intel_xe_probe_edid& data)
+{
+	if (data.pin != XE_GMBUS_PIN_DDI_B)
+		return B_NOT_ALLOWED;
+
+	status_t status = check_device_accessible();
+	if (status != B_OK)
+		return status;
+
+	{
+		MmioWindow mmio;
+		status = mmio.Map(0, MMIO_MAP_SIZE);
+		if (status != B_OK)
+			return status;
+		well_state state;
+		read_well_state(mmio, state);
+		if (!display_ip_supported(state.gmdId) || state.dcEnabled
+			|| !state.pw1)
+			return B_NOT_ALLOWED;
+	}
+
+	MmioWindow gmbus;
+	status = gmbus.Map(XE_GMBUS_PAGE, B_PAGE_SIZE, true);
+	if (status != B_OK)
+		return status;
+
+	uint32 gmbus2 = gmbus.Read32(GMBUS(XE_GMBUS2));
+	if ((gmbus2 & XE_GMBUS_ACTIVE) != 0) {
+		TRACE("edid: GMBUS busy (GMBUS2 0x%08" B_PRIx32 "), refusing\n",
+			gmbus2);
+		data.gmbus2 = gmbus2;
+		return B_BUSY;
+	}
+
+	data.blocks = 0;
+	status = gmbus_read_edid(gmbus, data.pin, 0, data.edid,
+		INTEL_XE_EDID_BLOCK_SIZE, gmbus2);
+	if (status == B_OK) {
+		data.blocks = 1;
+		// byte 126: number of extension blocks
+		if (data.edid[126] > 0) {
+			status = gmbus_read_edid(gmbus, data.pin,
+				INTEL_XE_EDID_BLOCK_SIZE, data.edid + INTEL_XE_EDID_BLOCK_SIZE,
+				INTEL_XE_EDID_BLOCK_SIZE, gmbus2);
+			if (status == B_OK)
+				data.blocks = 2;
+		}
+	}
+	data.gmbus2 = gmbus2;
+	TRACE("edid: pin %" B_PRIu32 ", %" B_PRIu32 " blocks, %s (GMBUS2 0x%08"
+		B_PRIx32 ")\n", data.pin, data.blocks, strerror(status), gmbus2);
+
+	// Report what was read even if the extension block failed.
+	return data.blocks > 0 ? B_OK : status;
+}
+
+
 template<typename Type>
 static status_t
 run_ioctl(void* buffer, size_t length, status_t (*handler)(Type&),
@@ -758,6 +953,9 @@ probe_control(void* cookie, uint32 op, void* buffer, size_t length)
 		case INTEL_XE_PROBE_READ_GGTT_WINDOWS:
 			return run_ioctl<intel_xe_probe_ggtt_windows>(buffer, length,
 				read_ggtt_windows);
+		case INTEL_XE_PROBE_READ_DDC_EDID:
+			return run_ioctl<intel_xe_probe_edid>(buffer, length,
+				read_ddc_edid, true);
 	}
 	return B_DEV_INVALID_IOCTL;
 }

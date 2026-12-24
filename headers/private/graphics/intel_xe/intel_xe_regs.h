@@ -361,6 +361,44 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_PMDEMAND_DDICLK_SHIFT	8
 #define XE_PMDEMAND_PLLS_SHIFT		0
 
+// South display hotplug, display version >= 20 (PCH_LNL: no HPD inversion
+// in SOUTH_CHICKEN1). DDI index 0 = A, 1 = B (intel_display_regs.h).
+#define XE_SDEISR					0xc4000
+#define XE_SDE_DDI_HOTPLUG(ddi)		(1u << (16 + (ddi)))
+#define XE_SDE_TC_HOTPLUG(tc)		(1u << (24 + (tc)))	// tc 0 = TC1
+#define XE_SHOTPLUG_CTL_DDI			0xc4030
+#define XE_SHOTPLUG_CTL_TC			0xc4034
+#define XE_SHOTPLUG_HPD_ENABLE(i)	(0x8u << ((i) * 4))
+#define XE_SHOTPLUG_HPD_STATUS(v, i)	(((v) >> ((i) * 4)) & 0x3)
+	// sticky, write 1 to clear: 1 short pulse, 2 long pulse, 3 both
+#define XE_SHPD_FILTER_CNT			0xc4038
+#define XE_PICAINTERRUPT_ISR		0x16fe50
+
+// GMBUS (I2C over the DDC pins), PCH_DISPLAY_BASE 0xc0000 (intel_gmbus_regs.h)
+#define XE_GMBUS0					0xc5100	// pin select, rate
+#define XE_GMBUS1					0xc5104	// command
+#define XE_GMBUS2					0xc5108	// status; reading may set INUSE
+#define XE_GMBUS3					0xc510c	// data; reading consumes it
+#define XE_GMBUS4					0xc5110	// interrupt mask
+#define XE_GMBUS5					0xc5120	// 2 byte index
+#define XE_GMBUS_PAGE				0xc5000	// the 4 KiB page holding them
+#define XE_GMBUS_RATE_100KHZ		(0u << 8)
+#define XE_GMBUS_PIN_DDI_B			2		// gmbus_pins_mtp[GMBUS_PIN_2] "dpb"
+#define XE_GMBUS_SW_CLR_INT			(1u << 31)
+#define XE_GMBUS_SW_RDY				(1u << 30)
+#define XE_GMBUS_CYCLE_WAIT			(1u << 25)
+#define XE_GMBUS_CYCLE_INDEX		(2u << 25)
+#define XE_GMBUS_CYCLE_STOP			(4u << 25)
+#define XE_GMBUS_BYTE_COUNT_SHIFT	16
+#define XE_GMBUS_INDEX_SHIFT		8
+#define XE_GMBUS_ADDRESS_SHIFT		1
+#define XE_GMBUS_READ				(1u << 0)
+#define XE_GMBUS_HW_WAIT_PHASE		(1u << 14)
+#define XE_GMBUS_HW_RDY				(1u << 11)
+#define XE_GMBUS_SATOER				(1u << 10)	// NAK
+#define XE_GMBUS_ACTIVE				(1u << 9)
+#define XE_DDC_EDID_ADDRESS			0x50
+
 // C10 PHY registers (message bus addresses, intel_cx0_phy_regs.h)
 #define XE_C10_VDR_PLL(i)			(0xc00 + (i))
 #define XE_C10_VDR_CMN(i)			(0xc20 + (i))

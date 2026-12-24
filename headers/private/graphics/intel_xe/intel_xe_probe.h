@@ -9,9 +9,10 @@
 
 /*!	Interface between the read-only intel_xe_probe driver and xe_dump.
 
-	The driver never writes to the device. Every ioctl maps what it needs,
-	reads a fixed, driver-side allow-list and unmaps again; user space can
-	not choose register offsets.
+	The driver does not write to the device, except in READ_DDC_EDID, which
+	drives the GMBUS controller (and nothing else) to read an EDID. Every
+	ioctl maps what it needs, reads a fixed, driver-side allow-list and
+	unmaps again; user space can not choose register offsets.
 */
 
 
@@ -34,6 +35,9 @@ enum {
 	INTEL_XE_PROBE_READ_OPREGION,
 	//! GGTT entries of the fixed sample windows (kXeGgttSampleWindows).
 	INTEL_XE_PROBE_READ_GGTT_WINDOWS,
+	//! EDID of the monitor on a DDC pin, over GMBUS. The only ioctl that
+	//! writes: GMBUS0 and GMBUS1, nothing else.
+	INTEL_XE_PROBE_READ_DDC_EDID,
 };
 
 
@@ -142,6 +146,19 @@ typedef struct {
 	uint8	opregion[INTEL_XE_OPREGION_SIZE];
 	uint8	vbt[INTEL_XE_VBT_MAX_SIZE];
 } intel_xe_probe_opregion;
+
+
+#define INTEL_XE_EDID_BLOCK_SIZE	128
+#define INTEL_XE_EDID_MAX_BLOCKS	2	//!< base block and one extension
+
+typedef struct {
+	uint32	abi_version;
+	uint32	pin;		//!< in: GMBUS pin; only XE_GMBUS_PIN_DDI_B is allowed
+	uint32	blocks;		//!< out: 128 byte blocks read (1, or 2 if the base
+						//!< block announces an extension)
+	uint32	gmbus2;		//!< out: GMBUS2 when the transfer ended
+	uint8	edid[INTEL_XE_EDID_BLOCK_SIZE * INTEL_XE_EDID_MAX_BLOCKS];
+} intel_xe_probe_edid;
 
 
 #endif	/* INTEL_XE_PROBE_H */
