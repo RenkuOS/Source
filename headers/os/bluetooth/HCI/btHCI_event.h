@@ -366,6 +366,66 @@ struct hci_ev_user_passkey_notification {
 
 #define HCI_EVENT_REMOTE_HOST_SUPPORTED_FEATURES_NOTIFICATION	0x3D
 
+/* LE Meta event (Core 5.4, Vol 4, Part E, 7.7.65): the first parameter
+ * says which LE subevent follows */
+#define HCI_EVENT_LE_META							0x3E
+struct hci_ev_le_meta {
+	uint8		subevent;
+} __attribute__ ((packed));
+
+#define HCI_LE_SUBEVENT_CONN_COMPLETE				0x01
+struct hci_ev_le_conn_complete {
+	uint8		status;
+	uint16		handle;
+	uint8		role;
+	uint8		peer_address_type;
+	bdaddr_t	peer_address;
+	uint16		interval;
+	uint16		latency;
+	uint16		supervision_timeout;
+	uint8		central_clock_accuracy;
+} __attribute__ ((packed));
+
+/* num_reports, then that many reports, each a hci_ev_le_advertising_info
+ * followed by "length" bytes of data and an int8 RSSI */
+#define HCI_LE_SUBEVENT_ADVERTISING_REPORT			0x02
+struct hci_ev_le_advertising_info {
+	uint8		event_type;
+	uint8		address_type;
+	bdaddr_t	address;
+	uint8		length;
+	uint8		data[0];
+} __attribute__ ((packed));
+	#define HCI_LE_ADV_IND				0x00
+	#define HCI_LE_ADV_DIRECT_IND		0x01
+	#define HCI_LE_ADV_SCAN_IND			0x02
+	#define HCI_LE_ADV_NONCONN_IND		0x03
+	#define HCI_LE_SCAN_RSP				0x04
+	#define HCI_LE_MAX_ADVERTISING_DATA	31
+
+	#define HCI_LE_ADDRESS_PUBLIC			0x00
+	#define HCI_LE_ADDRESS_RANDOM			0x01
+	#define HCI_LE_ADDRESS_PUBLIC_IDENTITY	0x02
+	#define HCI_LE_ADDRESS_RANDOM_IDENTITY	0x03
+
+#define HCI_LE_SUBEVENT_ENHANCED_CONN_COMPLETE		0x0A
+struct hci_ev_le_enhanced_conn_complete {
+	uint8		status;
+	uint16		handle;
+	uint8		role;
+	uint8		peer_address_type;
+	bdaddr_t	peer_address;
+	bdaddr_t	local_resolvable_private_address;
+	bdaddr_t	peer_resolvable_private_address;
+	uint16		interval;
+	uint16		latency;
+	uint16		supervision_timeout;
+	uint8		central_clock_accuracy;
+} __attribute__ ((packed));
+
+/* Advertising data types beyond the EIR ones above (Assigned Numbers 2.3) */
+#define EIR_APPEARANCE 0x19
+
 
 /* HAIKU Internal Events, not produced by the transport devices but
  * by some entity of the Haiku Bluetooth Stack.

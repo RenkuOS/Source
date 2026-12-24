@@ -69,6 +69,7 @@ struct hci_command_header {
 	struct hci_cp_set_event_mask {
 		uint64		mask;
 	} __attribute__ ((packed));
+	#define HCI_EVENT_MASK_LE_META		(1ULL << 61)
 
 	#define OCF_RESET					0x0003
   /*struct hci_reset {
@@ -139,6 +140,19 @@ struct hci_command_header {
 	#define OCF_WRITE_SIMPLE_PAIRING_MODE	0x0056
 	struct hci_cp_write_simple_pairing_mode {
 		uint8		mode;
+	} __attribute__ ((packed));
+
+	#define OCF_READ_LE_HOST_SUPPORT	0x006C
+	struct hci_rp_read_le_host_support {
+		uint8		status;
+		uint8		le_supported_host;
+		uint8		unused;		/* was Simultaneous LE Host, now reserved */
+	} __attribute__ ((packed));
+
+	#define OCF_WRITE_LE_HOST_SUPPORT	0x006D
+	struct hci_cp_write_le_host_support {
+		uint8		le_supported_host;
+		uint8		unused;		/* shall be 0 */
 	} __attribute__ ((packed));
 
 	#define OCF_READ_SCAN_ENABLE		0x0019
@@ -426,6 +440,83 @@ struct hci_command_header {
 	struct hci_rp_write_link_policy {
 		uint8		status;
 		uint16		handle;
+	} __attribute__ ((packed));
+
+/* LE Controller commands (Core 5.4, Vol 4, Part E, 7.8) */
+#define OGF_LE_CONTROL					0x08
+
+	#define OCF_LE_SET_EVENT_MASK		0x0001
+	struct hci_cp_le_set_event_mask {
+		uint64		mask;
+	} __attribute__ ((packed));
+		/* the controller's default after a reset */
+		#define HCI_LE_EVENT_MASK_DEFAULT			0x000000000000001FULL
+		#define HCI_LE_EVENT_MASK_CONN_COMPLETE		(1ULL << 0)
+		#define HCI_LE_EVENT_MASK_ADVERTISING_REPORT	(1ULL << 1)
+		#define HCI_LE_EVENT_MASK_ENHANCED_CONN_COMPLETE	(1ULL << 9)
+
+	#define OCF_LE_READ_BUFFER_SIZE		0x0002
+	struct hci_rp_le_read_buffer_size {
+		uint8		status;
+		uint16		le_acl_mtu;		/* 0: shared with BR/EDR */
+		uint8		le_acl_max_pkt;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_LOCAL_FEATURES	0x0003
+	struct hci_rp_le_read_local_features {
+		uint8		status;
+		uint8		features[8];
+	} __attribute__ ((packed));
+		/* byte 0 */
+		#define HCI_LE_FEATURE_ENCRYPTION		0x01
+		#define HCI_LE_FEATURE_DATA_LENGTH_EXT	0x20
+		#define HCI_LE_FEATURE_LL_PRIVACY		0x40
+
+	#define OCF_LE_SET_SCAN_PARAMETERS	0x000B
+	struct hci_cp_le_set_scan_parameters {
+		uint8		type;
+		uint16		interval;		/* 0.625 ms units */
+		uint16		window;			/* 0.625 ms units */
+		uint8		own_address_type;
+		uint8		filter_policy;
+	} __attribute__ ((packed));
+		#define HCI_LE_SCAN_PASSIVE		0x00
+		#define HCI_LE_SCAN_ACTIVE		0x01
+
+	#define OCF_LE_SET_SCAN_ENABLE		0x000C
+	struct hci_cp_le_set_scan_enable {
+		uint8		enable;
+		uint8		filter_duplicates;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_ACCEPT_LIST_SIZE	0x000F
+	struct hci_rp_le_read_accept_list_size {
+		uint8		status;
+		uint8		size;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_SUPPORTED_STATES	0x001C
+	struct hci_rp_le_read_supported_states {
+		uint8		status;
+		uint8		states[8];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_MAX_DATA_LENGTH	0x002F
+	struct hci_rp_le_read_max_data_length {
+		uint8		status;
+		uint16		max_tx_octets;
+		uint16		max_tx_time;
+		uint16		max_rx_octets;
+		uint16		max_rx_time;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_BUFFER_SIZE_V2	0x0060
+	struct hci_rp_le_read_buffer_size_v2 {
+		uint8		status;
+		uint16		le_acl_mtu;
+		uint8		le_acl_max_pkt;
+		uint16		iso_mtu;
+		uint8		iso_max_pkt;
 	} __attribute__ ((packed));
 
 /* Status params */
