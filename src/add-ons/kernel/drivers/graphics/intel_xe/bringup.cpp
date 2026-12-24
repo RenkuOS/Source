@@ -50,6 +50,15 @@
 	  intel_ddi_transcoder_func_reg_val_get(), intel_ddi_set_dp_msa()
 	- plane: skl_plane_ctl() (skl_universal_plane.c)
 	- backlight: cnp_hz_to_pwm(), cnp_enable_backlight() (intel_backlight.c)
+
+	Checked against Linux on the test machine (xe, kernel 7.0.14, live USB):
+	with the panel's EDID timing the plan reproduces the values Linux
+	programs for M/N, TRANS_DDI_FUNC_CTL, DP_TP_CTL, PIPE_MISC, PLANE_CTL
+	and the PPS delays. Not modelled yet: on display >= 30 Linux always runs
+	the transcoder from the VRR timing generator with fixed refresh timings
+	(intel_vrr_always_use_vrr_tg(), intel_vrr_set_fixed_rr_timings(),
+	intel_vrr_tg_enable(): TRANS_VRR_CTL/VMIN/VMAX/FLIPLINE, TRANS_PUSH); a
+	writer must add those steps.
 */
 
 
@@ -409,13 +418,16 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 		"PORT_CLOCK_CTL", ALL,
 		XE_PORT_CLOCK_PLL_ACK(0) | XE_PORT_CLOCK_REFCLK_ACK(0),
 		"bits 30/28 are the PLL/refclk acknowledge status; bit 0 is SSC on "
-		"PLL B (the input's SSC choice)");
+		"PLL B (the input's SSC choice: the firmware runs SSC, Linux follows "
+		"the VBT and runs without, as seen on the test machine)");
 
 	// --- transcoder: timings (display >= 13: VBLANK start 0, set context
 	// latency 1 on display >= 30), M/N, DDI function, MSA
 	uint32 setContextLatency = 1;
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_SET_CONTEXT_LATENCY,
-		setContextLatency, "TRANS_SET_CONTEXT_LATENCY");
+		setContextLatency, "TRANS_SET_CONTEXT_LATENCY", ALL, 0,
+		"v7.4 keeps at least 1 on display >= 30 (intel_crtc_set_context_"
+		"latency()), as the firmware does; Linux 7.0 wrote 0");
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_VSYNCSHIFT, 0,
 		"TRANS_VSYNCSHIFT");
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_HTOTAL,
@@ -426,7 +438,11 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 		((uint32)(t.h_sync_end - 1) << 16) | (t.h_sync_start - 1),
 		"TRANS_HSYNC");
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_VTOTAL,
-		((uint32)(t.v_total - 1) << 16) | (t.v_display - 1), "TRANS_VTOTAL");
+		((uint32)(t.v_total - 1) << 16) | (t.v_display - 1), "TRANS_VTOTAL",
+		ALL, 0,
+		"Linux 7.0 wrote vtotal 1 (field 0) on display 30, where the VRR "
+		"timing generator sets the frame length; v7.4 and the firmware "
+		"write the real vtotal");
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_VBLANK,
 		((uint32)(t.v_total - 1) << 16) | 0, "TRANS_VBLANK", ALL, 0xffff,
 		"display >= 13: Linux writes VBLANK start as 0 (the delayed vblank "
@@ -450,7 +466,8 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_DATA_M1,
 		((64u - 1) << 25) | plan.data_m, "TRANS_DATA_M1 (TU 64)", ALL, 0,
 		"the pixel clock is an integer kHz here; the firmware's is finer "
-		"(its LINK M/N give 159147.6 kHz), which moves DATA_M by about 23 "
+		"(its LINK M/N give 159147.6 kHz, 60.15 Hz, not the EDID's 158750 "
+		"kHz, 60.00 Hz, which Linux uses), which moves DATA_M by about 23 "
 		"per kHz; up to 32 (about 9 ppm) is accepted");
 	plan.steps[plan.count - 1].tolerance = 32;
 	add_final(plan, XE_STAGE_TRANSCODER, XE_TRANS_DATA_N1, plan.data_n,
@@ -521,9 +538,9 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 		tpControl | XE_DP_TP_CTL_TRAIN_NORMAL, "DP_TP_CTL", ALL,
 		XE_DP_TP_CTL_ALTERNATE_SR,
 		"bit 6 is Alternate SR Enable (eDP alternate scrambler reset, Intel "
-		"PRM); the firmware trains the panel with ASSR, Linux v7.4 never "
-		"does. A writer must pick one and set DPCD EDP_CONFIGURATION_SET "
-		"(0x10a) bit 0 to match");
+		"PRM); the firmware trains the panel with ASSR, Linux never does "
+		"(0x80040300 on the test machine). A writer must pick one and set "
+		"DPCD EDP_CONFIGURATION_SET (0x10a) bit 0 to match");
 
 	// --- panel power on, VDD off
 	uint32 panelControl = (cycleField << XE_PP_CYCLE_DELAY_SHIFT)
@@ -545,7 +562,8 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 		"active) and bit 8 (pixel rounding truncate); the firmware leaves "
 		"both 0. Bit 24 is Allow Double Buffer Update Disable (Intel PRM), "
 		"reset default 1, which Linux clears; it only matters with "
-		"DOUBLE_BUFFER_CTL, which neither uses");
+		"DOUBLE_BUFFER_CTL, which neither uses. Linux wrote exactly this "
+		"value on the test machine");
 	add_final(plan, XE_STAGE_PIPE, XE_PS_1A_CTRL, 0, "PS_1A_CTRL (scaler off)");
 	add_final(plan, XE_STAGE_PIPE, XE_TRANSCONF, XE_TRANSCONF_ENABLE, "TRANSCONF",
 		ALL, XE_TRANSCONF_STATE_ENABLE, "bit 30 is the transcoder state");
@@ -561,8 +579,8 @@ xe_bringup_compute(const xe_bringup_input* input, xe_bringup_plan* _plan)
 		XE_PLANE_CTL_ENABLE | XE_PLANE_CTL_FORMAT_XRGB8888, "PLANE_CTL", ALL,
 		XE_PLANE_CTL_ALLOW_DB_DISABLE,
 		"bit 3 is Allow Double Buffer Update Disable (Intel PRM), reset "
-		"default 1, which Linux's full write clears; it only matters with "
-		"DOUBLE_BUFFER_CTL");
+		"default 1, which Linux's full write clears (seen on the test "
+		"machine); it only matters with DOUBLE_BUFFER_CTL");
 	add_final(plan, XE_STAGE_PLANE, XE_PLANE_SURF_1, in.plane_surface,
 		"PLANE_SURF", ALL, 0xfffff000,
 		"our own buffer (own mode, GGTT 0x00800000); in adopt mode the "
