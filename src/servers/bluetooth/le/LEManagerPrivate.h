@@ -28,6 +28,9 @@ static const bigtime_t kStopTimeout = 35000000;
 	// longer than anything a worker waits for: the SMP timeout is 30 s
 static const bigtime_t kListenerTimeout = 1000000;
 	// a program that asked for news and does not read gets no more
+static const bigtime_t kProgramWaitTimeout = 2000000;
+	// how long a program's scan or connection waits for the end of the
+	// cancelled accept list connection
 static const size_t kMaximumPDU = 1024;
 //! what a link asks for: 30 to 50 ms, no latency, 5 s supervision; the
 //! device may ask for its own afterwards (the kernel accepts it)

@@ -95,6 +95,7 @@ private:
 	void				_AddLocalDevice(const char* path);
 	void				_RemoveLocalDevice(LocalDeviceImpl* device);
 	void				_ScheduleDeviceSetup(hci_id id);
+	void				_IssueProgramCommand(BMessage* request);
 	LocalDeviceImpl*	_LocalDeviceByPath(const char* path);
 	void				_RescanDevices();
 
@@ -115,6 +116,9 @@ private:
 	// Notification system
 	BluetoothPortListener*	fEventListener2;
 	LEManager*				fLEManager;
+	BObjectList<BMessage>	fLEWaitingRequests;
+		// programs' raw commands held until the LE manager has the
+		// controller free (kMsgLEControllerFree), in order
 	
 	DeviceManager*			fDeviceManager;
 	
