@@ -404,17 +404,27 @@ static const uint32 kXeGgttSampleWindows[] = {
 // VRR timing generator, transcoder A (B +0x1000) (intel_vrr_regs.h). Display
 // version >= 30 always runs transcoders from it (intel_vrr_always_use_vrr_tg).
 #define XE_TRANS_VRR_CTL			0x60420
+#define XE_VRR_CTL_ENABLE			(1u << 31)
+#define XE_VRR_CTL_FLIP_LINE_EN		(1u << 29)
 #define XE_TRANS_VRR_VMAX			0x60424
 #define XE_TRANS_VRR_STATUS			0x6042c
 #define XE_TRANS_VRR_VMIN			0x60434
 #define XE_TRANS_VRR_FLIPLINE		0x60438
 #define XE_TRANS_PUSH				0x60a70
+#define XE_TRANS_PUSH_EN			(1u << 31)
+#define XE_TRANS_PUSH_PSR_PR_EN		(1u << 16)	// display >= 20
 #define XE_TRANS_VRR_VSYNC			0x60078
+#define XE_VRR_VSYNC_END_SHIFT		16
 
 // Transcoder: DDI function 2, infoframes (intel_display_regs.h)
 #define XE_TRANS_DDI_FUNC_CTL2		0x60404
 #define XE_VIDEO_DIP_CTL			0x60200	// HSW_TVIDEO_DIP_CTL
+#define XE_VIDEO_DIP_ENABLE_GCP		(1u << 16)
+#define XE_VIDEO_DIP_ENABLE_AVI		(1u << 12)
+#define XE_VIDEO_DIP_ENABLE_SPD		(1u << 0)
 #define XE_VIDEO_DIP_AVI_DATA		0x60220	// + 4 * dword, 8 dwords
+#define XE_VIDEO_DIP_DATA_DWORDS	8		// VIDEO_DIP_DATA_SIZE / 4
+#define XE_TRANS_DDI_MODE_HDMI		(0u << 24)
 
 // Pipe colour: CSC and gamma, pipe A (B +0x100 / +0x800) (intel_color_regs.h)
 #define XE_PIPE_CSC_COEFF_RY_GY_A	0x49010
@@ -433,7 +443,11 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_DBUF_CTL_S2				0x44fe8
 #define XE_DBUF_CTL_S3				0x44300
 #define XE_DBUF_CTL_S4				0x44304
+#define XE_DBUF_POWER_REQUEST		(1u << 31)
+#define XE_DBUF_POWER_STATE			(1u << 30)
 #define XE_MBUS_CTL					0x4438c
+#define XE_MBUS_JOIN				(1u << 31)
+#define XE_MBUS_HASHING_MODE_1x4	(1u << 30)
 #define XE_MTL_LATENCY_LP0_LP1		0x45780
 #define XE_MTL_LATENCY_LP2_LP3		0x45784
 #define XE_MTL_LATENCY_LP4_LP5		0x45788

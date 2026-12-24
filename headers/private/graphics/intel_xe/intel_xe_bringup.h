@@ -7,11 +7,12 @@
 #define INTEL_XE_BRINGUP_H
 
 
-/*!	The eDP panel bring-up on display version 30 (Wildcat Lake), computed
-	from a mode description. xe_bringup_compute() only fills a plan; it has
-	no side effects and touches no hardware, so the same plan can be
-	compared with the running hardware (xe_rehearse) or, later, be handed
-	to a writer. No writer exists yet.
+/*!	The eDP panel bring-up on display version 30 (Wildcat Lake), and the
+	HDMI bring-up on DDI B / pipe B, computed from a mode description.
+	xe_bringup_compute() and xe_bringup_compute_hdmi() only fill a plan;
+	they have no side effects and touch no hardware, so the same plan can
+	be compared with the running hardware or a register dump (xe_rehearse)
+	or, later, be handed to a writer. No writer exists yet.
 */
 
 
@@ -67,6 +68,28 @@ typedef struct {
 	uint32	active_pipes;
 } xe_bringup_input;
 
+//! An HDMI monitor on DDI B, driven by pipe B and transcoder B, while the
+//! panel keeps pipe A.
+typedef struct {
+	xe_bringup_timing timing;	//!< from the EDID
+	uint32	bpc;				//!< 8 (deep colour is not handled)
+	bool	hdmi_sink;			//!< HDMI VSDB in the EDID: HDMI mode, AVI
+	bool	audio;				//!< plan CDCLK for HDMI audio (2 x BCLK)
+	bool	limited_range;		//!< RGB 16-235 as Linux sends CE modes; the
+								//!< pipe CSC this needs is not planned
+	uint8	vic;				//!< CTA-861 VIC of the timing, 0 if none
+	uint8	picture_aspect;		//!< 0 none, 1 4:3, 2 16:9 (from the VIC)
+	uint32	other_pixel_clock;	//!< kHz, pipe A (the panel); 0 if off
+	uint32	other_port_clock;	//!< kHz, DDI A's port clock
+	uint32	cdclk_reference;	//!< kHz, from DSSM
+
+	uint32	plane_width;
+	uint32	plane_height;
+	uint32	plane_stride;		//!< bytes
+	uint32	plane_x;			//!< first column (extended desktop)
+	uint32	plane_surface;		//!< GGTT offset of the frame buffer
+} xe_hdmi_input;
+
 
 enum {
 	XE_BRINGUP_FINAL = 0,		//!< steady-state MMIO value, comparable
@@ -100,6 +123,10 @@ enum {
 	XE_STAGE_PIPE,
 	XE_STAGE_PLANE,
 	XE_STAGE_BACKLIGHT,
+	XE_STAGE_POWER,
+	XE_STAGE_VRR,
+	XE_STAGE_INFOFRAME,
+	XE_STAGE_DBUF,
 	XE_STAGE_COUNT
 };
 
@@ -118,6 +145,8 @@ typedef struct {
 	uint32		data_m, data_n, link_m, link_n;
 	xe_pps_delays pps;				//!< final delays as programmed
 	uint32		c10_port_clock;		//!< kHz, recomputed from the C10 table
+	uint32		vrr_guardband;		//!< lines (HDMI)
+	uint8		avi[17];			//!< HDMI: AVI infoframe HB0-2, PB0-13
 	const char*	error;				//!< set if the input cannot be handled
 } xe_bringup_plan;
 
@@ -128,6 +157,8 @@ extern "C" {
 
 const char*	xe_bringup_stage_name(uint32 stage);
 bool		xe_bringup_compute(const xe_bringup_input* input,
+				xe_bringup_plan* plan);
+bool		xe_bringup_compute_hdmi(const xe_hdmi_input* input,
 				xe_bringup_plan* plan);
 
 #ifdef __cplusplus
