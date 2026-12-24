@@ -421,7 +421,9 @@ rule KernelArchitectureSetup architecture
 		case arm64 :
 			HAIKU_KERNEL_ADDON_LINKFLAGS += -z max-page-size=0x1000 ;
 			HAIKU_KERNEL_PIC_CCFLAGS = -fpic ;
-			HAIKU_KERNEL_PIC_LINKFLAGS = -shared ;
+			# += keeps -Bsymbolic-functions: without it, every call within
+			# the shared kernel image goes through a PLT stub.
+			HAIKU_KERNEL_PIC_LINKFLAGS += -shared ;
 
 		case m68k :
 			# We don't want to have to handle emulating missing FPU opcodes for

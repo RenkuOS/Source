@@ -1637,8 +1637,8 @@ ipv6_bind(net_protocol* protocol, const sockaddr* _address)
 		return B_OK;
 	}
 
-	return B_ERROR;
-		// address is unknown on this host
+	// the address is not one of this host's
+	return EADDRNOTAVAIL;
 }
 
 

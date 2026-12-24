@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Виконання інсталяції.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Закрийте вікно DriveSetup перед тим як закрити вікно Installer.
 No optional packages available.	PackagesView		Опціональні пакети недоступні.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Цю операційну систему потрібно інсталювати на розділі, який використовує Be File System, але зараз у Вашій системі таких розділів немає.
 The mount point could not be retrieved.	InstallProgress		Неможливо визначити точку підключення
 <none>	InstallerWindow	No partition available	<пусто>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Інсталяція завершена. Сектор загрузки записано на «%s». Натисніть «Перезапуск», щоб перезапустити комп’ютер, або виберіть новий цільовий том для іншої інсталяції.

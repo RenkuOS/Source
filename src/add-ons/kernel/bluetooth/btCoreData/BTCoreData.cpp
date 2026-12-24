@@ -94,6 +94,8 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 		case HCI_EVENT_LINK_KEY_REQ:
 		case HCI_EVENT_IO_CAPABILITY_REQUEST:
 		case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+		case HCI_EVENT_USER_PASSKEY_NOTIFICATION:
 		{
 			// all start with the address of the device
 			if (outgoingEvent->elen < sizeof(bdaddr_t))
@@ -102,11 +104,11 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 				*(bdaddr_t*)(outgoingEvent + 1), ndev->index);
 			if (conn == NULL)
 				break;
-			// a person may type a PIN, or check a number
-			bigtime_t duration = outgoingEvent->ecode
-					== HCI_EVENT_PIN_CODE_REQ
-				|| outgoingEvent->ecode == HCI_EVENT_USER_CONFIRMATION_REQUEST
-				? 60000000 : 10000000;
+			// a person may type a PIN or a passkey, or check a number
+			bigtime_t duration
+				= outgoingEvent->ecode == HCI_EVENT_LINK_KEY_REQ
+					|| outgoingEvent->ecode == HCI_EVENT_IO_CAPABILITY_REQUEST
+				? 10000000 : 60000000;
 			atomic_set64(&conn->authenticatingUntil, system_time() + duration);
 			break;
 		}

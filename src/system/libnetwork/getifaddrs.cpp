@@ -51,21 +51,49 @@ copy_address(const sockaddr& address)
 
 
 static int
-_getifaddrs(int domain, char* buffer, size_t len, struct ifaddrs** previous)
+_getifaddrs(int domain, struct ifaddrs** previous)
 {
 	FileDescriptorCloser socket (::socket(domain, SOCK_DGRAM, 0));
 	if (!socket.IsSet())
 		return -1;
 
-	// Get interfaces configuration
+	// Each domain counts its own interfaces: AF_LINK lists every device the
+	// stack has, and a device that was removed stays until its last user
+	// lets go of it, while AF_INET lists only configured interfaces. An
+	// entry is the name and the address, padded to an ifreq. One that came
+	// between the count and the list costs another round.
+	const size_t entrySize = std::max(sizeof(ifreq),
+		IF_NAMESIZE + sizeof(sockaddr_storage));
+	ArrayDeleter<char> buffer;
 	ifconf config;
-	config.ifc_buf = buffer;
-	config.ifc_len = len;
-	if (ioctl(socket.Get(), SIOCGIFCONF, &config, sizeof(struct ifconf)) < 0)
-		return -1;
+	for (int32 attempt = 0;; attempt++) {
+		config.ifc_len = sizeof(config.ifc_value);
+		if (ioctl(socket.Get(), SIOCGIFCOUNT, &config, sizeof(struct ifconf))
+				< 0) {
+			return -1;
+		}
+		if (config.ifc_value <= 0)
+			return 0;
 
-	ifreq* interfaces = (ifreq*)buffer;
-	ifreq* end = (ifreq*)(buffer + config.ifc_len);
+		size_t length = (config.ifc_value + attempt) * entrySize;
+		buffer.SetTo(new(std::nothrow) char[length]);
+		if (!buffer.IsSet()) {
+			errno = B_NO_MEMORY;
+			return -1;
+		}
+
+		config.ifc_buf = buffer.Get();
+		config.ifc_len = length;
+		if (ioctl(socket.Get(), SIOCGIFCONF, &config, sizeof(struct ifconf))
+				== 0) {
+			break;
+		}
+		if (errno != ENOBUFS || attempt == 3)
+			return -1;
+	}
+
+	ifreq* interfaces = (ifreq*)buffer.Get();
+	ifreq* end = (ifreq*)(buffer.Get() + config.ifc_len);
 
 	while (interfaces < end) {
 		struct ifaddrs* current = new(std::nothrow) ifaddrs();
@@ -117,52 +145,15 @@ getifaddrs(struct ifaddrs** _ifaddrs)
 		return -1;
 	}
 
-	FileDescriptorCloser socket(::socket(AF_INET, SOCK_DGRAM, 0));
-	if (!socket.IsSet())
-		return -1;
-
-	// Get interface count
-	ifconf config;
-	config.ifc_len = sizeof(config.ifc_value);
-	if (ioctl(socket.Get(), SIOCGIFCOUNT, &config, sizeof(struct ifconf)) < 0)
-		return -1;
-
-	socket.Unset();
-
-	size_t count = (size_t)config.ifc_value;
-	if (count == 0) {
-		// No interfaces found
-		*_ifaddrs = NULL;
-		return 0;
-	}
-
-	// Allocate a buffer for ifreqs for all interfaces
-	size_t buflen = count * sizeof(struct ifreq);
-	ArrayDeleter<char> buffer(new(std::nothrow) char[buflen]);
-	if (!buffer.IsSet()) {
-		errno = B_NO_MEMORY;
-		return -1;
-	}
-
 	struct ifaddrs* previous = NULL;
 	int serrno = errno;
-	if (_getifaddrs(AF_INET, buffer.Get(), buflen, &previous) < 0 &&
-		errno != B_UNSUPPORTED) {
-		freeifaddrs(previous);
-		return -1;
+	const int domains[] = { AF_INET, AF_INET6, AF_LINK };
+	for (size_t i = 0; i < sizeof(domains) / sizeof(domains[0]); i++) {
+		if (_getifaddrs(domains[i], &previous) < 0 && errno != B_UNSUPPORTED) {
+			freeifaddrs(previous);
+			return -1;
+		}
 	}
-	if (_getifaddrs(AF_INET6, buffer.Get(), buflen, &previous) < 0 &&
-		errno != B_UNSUPPORTED) {
-		freeifaddrs(previous);
-		return -1;
-	}
-	if (_getifaddrs(AF_LINK, buffer.Get(), buflen, &previous) < 0 &&
-		errno != B_UNSUPPORTED) {
-		freeifaddrs(previous);
-		return -1;
-	}
-	if (previous == NULL)
-		return -1;
 	errno = serrno;
 
 	*_ifaddrs = previous;

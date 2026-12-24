@@ -524,6 +524,25 @@ Inode::InitCheck(bool checkNode) const
 }
 
 
+void
+Inode::SetFileCache(void* cache)
+{
+	fCache = cache;
+
+	// The data of an attribute is always written in a transaction that may
+	// have write locked inodes with modified pages: the file the attribute
+	// belongs to (when its attribute directory is created, or by a rename
+	// that moves an attribute out of the small_data section), a file the
+	// rename replaces, and the attribute itself when it is new. The page
+	// writer needs the read lock of an inode to write its pages (see
+	// bfs_io()), so the write must not wait for it to get the device under
+	// its modified page quota. A regular file's data is written before its
+	// inode is locked in the transaction (see WriteAt()).
+	if (cache != NULL && IsAttribute())
+		file_cache_set_write_throttled(cache, false);
+}
+
+
 /*!	Adds this inode to the specified transaction. This means that the inode will
 	be write locked until the transaction ended.
 	To ensure that the inode will stay valid until that point, an extra reference
@@ -628,6 +647,7 @@ Inode::_RemoveIterator(AttributeIterator* iterator)
 
 /*!	Tries to free up "bytes" space in the small_data section by moving
 	attributes to real files. Used for system attributes like the name.
+	If that is not possible, nothing is moved, and B_DEVICE_FULL is returned.
 	You need to hold the fSmallDataLock when you call this method
 */
 status_t
@@ -636,7 +656,20 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 {
 	ASSERT_LOCKED_RECURSIVE(&fSmallDataLock);
 
+	// Check first if moving all attributes we may move would be enough, so
+	// that we don't move any in vain
+	int32 movable = 0;
+	for (small_data* item = node->SmallDataStart(); !item->IsLast(node);
+			item = item->Next()) {
+		if (*item->Name() != FILE_NAME_NAME && strcmp(name, item->Name()))
+			movable += item->Size();
+	}
+	if (movable < bytes)
+		return B_DEVICE_FULL;
+
 	while (bytes > 0) {
+		// Move the first attribute that is large enough, or the largest one
+		// if none is
 		small_data* item = node->SmallDataStart();
 		small_data* max = NULL;
 		int32 index = 0, maxIndex = 0;
@@ -650,14 +683,12 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 				max = item;
 			}
 
-			// Remove the first one large enough to free the needed amount of
-			// bytes
 			if (bytes < (int32)item->Size())
 				break;
 		}
 
-		if (item->IsLast(node) || (int32)item->Size() < bytes || max == NULL)
-			return B_ERROR;
+		if (max == NULL)
+			return B_DEVICE_FULL;
 
 		bytes -= max->Size();
 
@@ -665,13 +696,13 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 		// Luckily, this doesn't cause any index updates
 
 		Inode* attribute;
-		status_t status = CreateAttribute(transaction, item->Name(),
-			item->Type(), &attribute);
+		status_t status = CreateAttribute(transaction, max->Name(),
+			max->Type(), &attribute);
 		if (status != B_OK)
 			RETURN_ERROR(status);
 
-		size_t length = item->DataSize();
-		status = attribute->WriteAt(transaction, 0, item->Data(), &length);
+		size_t length = max->DataSize();
+		status = attribute->WriteAt(transaction, 0, max->Data(), &length);
 
 		ReleaseAttribute(attribute);
 
@@ -679,7 +710,7 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 			Vnode vnode(fVolume, Attributes());
 			Inode* attributes;
 			if (vnode.Get(&attributes) < B_OK
-				|| attributes->Remove(transaction, name) < B_OK) {
+				|| attributes->Remove(transaction, max->Name()) < B_OK) {
 				FATAL(("Could not remove newly created attribute!\n"));
 			}
 
@@ -836,9 +867,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 					(uint32)((uint8*)node + fVolume->InodeSize()
 						- (uint8*)last);
 
-				if (_MakeSpaceForSmallData(transaction, node, name, needed)
-						!= B_OK)
-					return B_ERROR;
+				status = _MakeSpaceForSmallData(transaction, node, name,
+					needed);
+				if (status != B_OK)
+					return status;
 
 				// reset our pointers
 				item = node->SmallDataStart();
@@ -901,8 +933,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			return B_DEVICE_FULL;
 
 		// make room for the new attribute
-		if (_MakeSpaceForSmallData(transaction, node, name, spaceNeeded) < B_OK)
-			return B_ERROR;
+		status = _MakeSpaceForSmallData(transaction, node, name,
+			spaceNeeded);
+		if (status != B_OK)
+			return status;
 
 		// get new last item!
 		item = node->SmallDataStart();
@@ -1753,6 +1787,7 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	off_t oldSize = Size();
 	status_t status = B_OK;
 
+	bool grown = false;
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
 		// let's grow the data stream to the size needed
 		status = SetFileSize(transaction, pos + length);
@@ -1760,6 +1795,8 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			*_length = 0;
 			writeLocker.Unlock();
 		} else {
+			grown = true;
+
 			// TODO: In theory we would need to update the file size
 			// index here as part of the current transaction - this might
 			// just be a bit too expensive, but worth a try.
@@ -1781,6 +1818,26 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 		// just have changed the file size using the position parameter)
 		if (status == B_OK && length != 0)
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
+	}
+
+	// A growing write that did not get all its data into the file must not
+	// keep the new size: the part it did not write would read what its new
+	// blocks held before, data of deleted files, for example. Take the size
+	// back to the end of what was written, or to the old size on an error
+	// (the caller aborts the transaction then, but readers must not see the
+	// new size until it has), while fGapLock still keeps other writers out.
+	if (grown) {
+		off_t keepSize = status == B_OK
+			? max_c(oldSize, pos + (off_t)*_length) : oldSize;
+		if (keepSize < pos + (off_t)length) {
+			writeLocker.Lock();
+			if (Size() > keepSize) {
+				status_t shrinkStatus = SetFileSize(transaction, keepSize);
+				if (status == B_OK)
+					status = shrinkStatus;
+			}
+			writeLocker.Unlock();
+		}
 	}
 
 	if (gapLockedExclusively)

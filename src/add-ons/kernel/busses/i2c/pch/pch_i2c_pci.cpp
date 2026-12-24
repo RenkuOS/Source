@@ -14,11 +14,18 @@
 #include <bus/PCI.h>
 
 
+#include "dw_i2c_timing.h"
 #include "pch_i2c.h"
 
 
 // Sunrise Point SDA hold time: 230 ns at the 120 MHz controller clock.
 #define PCH_SPT_SDA_HOLD_TICKS 28
+
+// Jasper Lake: controller clock and bus timings, as in Linux
+// (intel-lpss-pci.c).
+#define PCH_JSL_CLOCK			133000000
+#define PCH_JSL_SDA_HOLD_NS		42
+#define PCH_JSL_SCL_FALL_NS		208
 
 
 struct {
@@ -54,13 +61,6 @@ struct {
 	{0x4b79, PCH_NONE},
 	{0x4b7a, PCH_NONE},
 	{0x4b7b, PCH_NONE},
-
-	{0x4dc5, PCH_NONE},
-	{0x4dc6, PCH_NONE},
-	{0x4de8, PCH_NONE},
-	{0x4de9, PCH_NONE},
-	{0x4dea, PCH_NONE},
-	{0x4deb, PCH_NONE},
 
 	{0x7a4c, PCH_NONE},
 	{0x7a4d, PCH_NONE},
@@ -188,6 +188,14 @@ struct {
 	{0x31b6, PCH_GEMINILAKE},
 	{0x31b8, PCH_GEMINILAKE},
 	{0x31ba, PCH_GEMINILAKE},
+
+	/* Jasper Lake */
+	{0x4dc5, PCH_JASPERLAKE},
+	{0x4dc6, PCH_JASPERLAKE},
+	{0x4de8, PCH_JASPERLAKE},
+	{0x4de9, PCH_JASPERLAKE},
+	{0x4dea, PCH_JASPERLAKE},
+	{0x4deb, PCH_JASPERLAKE},
 
 	/* Alder Lake */
 	{0x51e8, PCH_TIGERLAKE},
@@ -321,17 +329,21 @@ sda_hold_time_default(pch_version version)
 {
 	if (version == PCH_SKYLAKE)
 		return PCH_SPT_SDA_HOLD_TICKS;
+	if (version == PCH_JASPERLAKE)
+		return dw_i2c_ns_to_counts(PCH_JSL_CLOCK, PCH_JSL_SDA_HOLD_NS);
 	return 0;
 }
 
 
-// Ask the platform for the SDA hold time. The ACPI method FMCN (fast mode)
+// Ask the platform for the bus timing. The ACPI method FMCN (fast mode)
 // returns a package of three numbers: the SCL high count, the SCL low count
 // and the SDA hold time. This driver programs the controller for fast mode,
 // so FMCN has the correct value. Linux, FreeBSD and OpenBSD read the same
-// method. A system without the method gives no value.
+// method. A system without the method gives no value: 0 is returned, and the
+// SCL counts are left alone.
 static uint32
-sda_hold_time_from_acpi(uint16 device, uint16 function)
+fast_mode_timing_from_acpi(uint16 device, uint16 function, uint16* _hcnt,
+	uint16* _lcnt)
 {
 	uint32 addr = ((uint32)device << 16) | function;
 	if (addr == 0)
@@ -367,9 +379,19 @@ sda_hold_time_from_acpi(uint16 device, uint16 function)
 				&& object->package.count == 3
 				&& object->package.objects != NULL
 				&& object->package.objects[2].object_type
-					== ACPI_TYPE_INTEGER)
-				sdaHold = (uint32)object->package.objects[2]
-					.integer.integer;
+					== ACPI_TYPE_INTEGER) {
+				acpi_object_type* values = object->package.objects;
+				sdaHold = (uint32)values[2].integer.integer;
+				if (values[0].object_type == ACPI_TYPE_INTEGER
+					&& values[1].object_type == ACPI_TYPE_INTEGER
+					&& values[0].integer.integer > 0
+					&& values[0].integer.integer <= UINT16_MAX
+					&& values[1].integer.integer > 0
+					&& values[1].integer.integer <= UINT16_MAX) {
+					*_hcnt = (uint16)values[0].integer.integer;
+					*_lcnt = (uint16)values[1].integer.integer;
+				}
+			}
 		}
 		if (buffer.pointer != NULL)
 			free(buffer.pointer);
@@ -418,11 +440,26 @@ init_device(device_node* node, void** device_cookie)
 
 	// The platform can supply the SDA hold time. Ask ACPI first, then use
 	// the value for the controller class, then keep the firmware value.
-	if (bus->info.sda_hold_time == 0)
-		bus->info.sda_hold_time = sda_hold_time_from_acpi(pciInfo->device,
-			pciInfo->function);
+	uint16 hcnt = 0;
+	uint16 lcnt = 0;
+	if (bus->info.sda_hold_time == 0) {
+		bus->info.sda_hold_time = fast_mode_timing_from_acpi(pciInfo->device,
+			pciInfo->function, &hcnt, &lcnt);
+	}
 	if (bus->info.sda_hold_time == 0)
 		bus->info.sda_hold_time = sda_hold_time_default(bus->info.version);
+
+	// init_bus() resets the controller, which clears the SCL counts the
+	// firmware programmed. The other classes run on the reset values.
+	if (bus->info.version == PCH_JASPERLAKE) {
+		if (hcnt == 0 || lcnt == 0) {
+			dw_i2c_compute_scl_counts(PCH_JSL_CLOCK, 400000,
+				DW_I2C_FS_MIN_HIGH_NS, DW_I2C_FS_MIN_LOW_NS, 0,
+				PCH_JSL_SCL_FALL_NS, &hcnt, &lcnt);
+		}
+		bus->info.fs_hcnt = hcnt;
+		bus->info.fs_lcnt = lcnt;
+	}
 
 	bus->info.base_addr = pciInfo->u.h0.base_registers[0];
 	bus->info.map_size = pciInfo->u.h0.base_register_sizes[0];

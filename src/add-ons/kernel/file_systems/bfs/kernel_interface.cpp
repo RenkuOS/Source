@@ -114,7 +114,9 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 {
 	Inode* inode = (Inode*)cookie;
 	rw_lock_read_unlock(&inode->Lock());
-	put_vnode(inode->GetVolume()->FSVolume(), inode->ID());
+	// This thread reports finished I/O. Freeing a removed node could make it
+	// wait for a lock whose holder waits for that I/O.
+	put_vnode_async(inode->GetVolume()->FSVolume(), inode->ID());
 	return B_OK;
 }
 
@@ -783,9 +785,24 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 					// tells StopChecking() that we finished the pass
 
 				if (checker->Pass() == BFS_CHECK_PASS_BITMAP) {
-					if (checker->WriteBackCheckBitmap() == B_OK)
+					status_t writeStatus = checker->WriteBackCheckBitmap();
+					if (writeStatus == B_OK) {
+						// this also visits the first node of the index pass
 						status = checker->StartIndexPass();
+					} else
+						checker->Control().status = writeStatus;
 				}
+
+				if (status == B_ENTRY_NOT_FOUND
+					&& checker->IncompleteStatus() != B_OK) {
+					// a rebuilt index may lack an inode
+					checker->Control().status = checker->IncompleteStatus();
+				}
+			}
+
+			if (status != B_OK && status != B_ENTRY_NOT_FOUND) {
+				// the traversal stopped before it was complete
+				checker->Control().status = status;
 			}
 
 			if (status == B_OK) {
@@ -963,8 +980,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			// We must not keep the inode locked during a write operation,
 			// or else we might deadlock.
 			rw_lock_write_unlock(&inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
+			status = inode->FillGapWithZeros(oldSize, inode->Size());
 			rw_lock_write_lock(&inode->Lock());
+
+			// Blocks that were not zeroed would show what they held
+			// before: fail, and the aborted transaction takes the size back
+			if (status != B_OK)
+				return status;
 		}
 
 		if (!inode->IsDeleted()) {
@@ -1083,10 +1105,13 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		status = file_cache_disable(inode->FileCache());
 	}
 
-	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
-
-	if (status == B_OK)
+	// Only a successful Inode::Create() sets the ID; on failure it is the
+	// caller's uninitialized variable, and other threads could look it up
+	// until the entry is removed again below.
+	if (status == B_OK) {
+		entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
 		status = transaction.Done();
+	}
 
 	if (status == B_OK) {
 		// register the cookie
