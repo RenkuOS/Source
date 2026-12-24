@@ -252,6 +252,23 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			return;
 		}
 
+		case kMsgSetUpLowEnergy:
+		case kMsgSetUpLowEnergyTimeout:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			int32 step;
+			int32 attempt;
+			if (lDeviceImpl == NULL
+				|| message->FindInt32("step", &step) != B_OK
+				|| message->FindInt32("attempt", &attempt) != B_OK)
+				return;
+			if (message->what == kMsgSetUpLowEnergy)
+				lDeviceImpl->SetUpLowEnergy(step, attempt);
+			else
+				lDeviceImpl->LowEnergyStepTimedOut(step, attempt);
+			return;
+		}
+
 		case kMsgSetConnectable:
 		case kMsgAllowRoleSwitch:
 		{
@@ -374,6 +391,25 @@ void BluetoothServer::MessageReceived(BMessage* message)
 		}
 		break;
 
+		case BT_START_WATCHING_LE:
+		case BT_STOP_WATCHING_LE:
+		{
+			BMessenger messenger;
+			if (message->FindMessenger("messenger", &messenger) != B_OK)
+				break;
+			// the event thread goes through the list with this lock held
+			BAutolock devicesLocker(fDevicesLock);
+			for (int32 i = 0; i < fLEWatchersList.CountItems(); i++) {
+				if (*fLEWatchersList.ItemAt(i) == messenger) {
+					delete fLEWatchersList.RemoveItemAt(i);
+					break;
+				}
+			}
+			if (message->what == BT_START_WATCHING_LE)
+				fLEWatchersList.AddItem(new BMessenger(messenger));
+		}
+		break;
+
 		case BT_MSG_GET_REMOTE_DEVICES:
 		{
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
@@ -473,6 +509,26 @@ BluetoothServer::NotifyWatchers(BMessage* notice)
 }
 
 
+/*!	Sends \a notice to the programs that watch the LE events, without
+	waiting: the event thread calls this, and must not wait for a program
+	that does not read (advertising reports come by the hundred while a
+	scan runs). Called with the devices lock held.
+*/
+void
+BluetoothServer::NotifyLEWatchers(BMessage* notice)
+{
+	for (int32 i = 0; i < fLEWatchersList.CountItems(); i++) {
+		BMessenger* messenger = fLEWatchersList.ItemAt(i);
+		if (!messenger->IsValid()) {
+			delete fLEWatchersList.RemoveItemAt(i);
+			i--;
+			continue;
+		}
+		messenger->SendMessage(notice, (BHandler*)NULL, 0);
+	}
+}
+
+
 /*!	Opens the controller at \a path and brings it up. A controller is opened
 	once: the device monitor can announce the same node more than once.
 */
@@ -539,6 +595,15 @@ BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 	roleSwitch.AddInt32("hci_id", id);
 	BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
 		delay + 1000000, 1);
+
+	// Bluetooth Low Energy after the rest: each step goes when the
+	// controller has answered the one before (LocalDeviceImpl)
+	BMessage lowEnergy(kMsgSetUpLowEnergy);
+	lowEnergy.AddInt32("hci_id", id);
+	lowEnergy.AddInt32("step", LocalDeviceImpl::kSetUpLEFeatures);
+	lowEnergy.AddInt32("attempt", 0);
+	BMessageRunner::StartSending(be_app_messenger, &lowEnergy,
+		delay + 1500000, 1);
 }
 
 

@@ -577,11 +577,15 @@ LocalDevice::_EnableSimplePairing()
 	// simple pairing: add them (IO capability request and response, user
 	// confirmation, passkey request, remote OOB data, pairing complete,
 	// extended inquiry result, passkey notification, keypress notification,
-	// remote host features) to the default of the version 2.0.
+	// remote host features) to the default of the version 2.0. This mask
+	// replaces bluetooth_server's, which has the LE Meta event on a
+	// controller of Bluetooth 4.0 (LMP version 6) or later: keep it.
+	uint64 mask = 0x1c7f1fffffffffffULL;
+	if (lmpVersion >= 6)
+		mask |= HCI_EVENT_MASK_LE_META;
 	SingleParameterCommandRequest<struct eventMask_t, uint64>
 		(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK,
-		B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL), NULL, fHid,
-		fMessenger);
+		B_HOST_TO_LENDIAN_INT64(mask), NULL, fHid, fMessenger);
 
 	status_t status
 		= SingleParameterCommandRequest<struct simplePairingMode_t, uint8>

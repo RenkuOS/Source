@@ -73,6 +73,7 @@ public:
 	status_t    HandleSimpleRequest(BMessage* message, BMessage* reply);
 
 	void		NotifyWatchers(BMessage* notice);
+	void		NotifyLEWatchers(BMessage* notice);
 	void		StartServices(ServerRemoteDevice* rd);
 	void		DiscoverServices(ServerRemoteDevice* rd);
 	void		NotifyServices(ServerRemoteDevice* rd);
@@ -105,6 +106,8 @@ private:
 	BLocker				fDevicesLock;
 	LocalDevicesList   	fLocalDevicesList;
 	WatchersList		fWatchersList;
+	WatchersList		fLEWatchersList;
+		// changed and read with the devices lock held
 
 
 	// Notification system

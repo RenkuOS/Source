@@ -9,6 +9,12 @@
 // Watching
 #define BT_START_WATCHING_CONNECTIONS               'wtST'
 #define BT_STOP_WATCHING_CONNECTIONS                'wtSP'
+// Bluetooth Low Energy: the LE Meta events of the controllers, as
+// BT_MSG_LE_EVENT with "hci_id" (int32) and "event" (the whole event, header
+// first), to the "messenger" given; dropped when it is not read in time
+#define BT_START_WATCHING_LE                        'wtLS'
+#define BT_STOP_WATCHING_LE                         'wtLP'
+#define BT_MSG_LE_EVENT                             'btLE'
 
 // LocalDevice
 #define BT_MSG_COUNT_LOCAL_DEVICES		'btCd'

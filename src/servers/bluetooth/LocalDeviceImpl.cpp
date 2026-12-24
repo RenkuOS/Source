@@ -26,6 +26,7 @@
 #include <Entry.h>
 #include <File.h>
 #include <FindDirectory.h>
+#include <MessageRunner.h>
 #include <stdio.h>
 #include <syslog.h>
 #include <new>
@@ -79,7 +80,8 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
 	fDiscoverable(false),
-	fResetPending(0)
+	fResetPending(0),
+	fLESetUpStep(-1)
 {
 	LoadRemoteDevices();
 }
@@ -600,6 +602,18 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 	if (event->ecode == HCI_EVENT_MAX_SLOT_CHANGE)
 		return;
 
+	// The LE events go to the programs that watch them: nothing here waits
+	// for one, and advertising reports come by the hundred while a scan
+	// runs.
+	if (event->ecode == HCI_EVENT_LE_META) {
+		BMessage notice(BT_MSG_LE_EVENT);
+		notice.AddInt32("hci_id", GetID());
+		notice.AddData("event", B_ANY_TYPE, event,
+			HCI_EVENT_HDR_SIZE + event->elen);
+		((BluetoothServer*)be_app)->NotifyLEWatchers(&notice);
+		return;
+	}
+
 	// Check if it is a requested one
 	switch (event->ecode) {
 		case HCI_EVENT_CMD_COMPLETE:
@@ -625,6 +639,10 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 			if (request != NULL)
 				CommandComplete(commandComplete, request, eventIndexLocation);
 
+			_LowEnergyStepAnswered(commandComplete->opcode,
+				(const uint8*)(commandComplete + 1),
+				event->elen > sizeof(*commandComplete)
+					? event->elen - sizeof(*commandComplete) : 0);
 			break;
 		}
 		case HCI_EVENT_CMD_STATUS:
@@ -1120,8 +1138,29 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 		}
 
 		default:
-			TRACE_BT("LocalDeviceImpl: Command Complete not handled\n");
+		{
+			// a command sent by a program (raw HCI, as bt_le_probe sends):
+			// the status and the return parameters as they came. Waiting
+			// for a reply that never comes blocked the program.
+			const struct hci_event_header* header
+				= (const struct hci_event_header*)event - 1;
+			const uint8* parameters = (const uint8*)(event + 1);
+			size_t length = header->elen > sizeof(*event)
+				? header->elen - sizeof(*event) : 0;
+
+			TRACE_BT("LocalDeviceImpl: Command Complete for %s, %" B_PRIuSIZE
+				" bytes\n", BluetoothCommandOpcode(opcodeExpected), length);
+			reply.AddUInt8("status", length > 0 ? parameters[0] : BT_ERROR);
+			if (length > 0)
+				reply.AddData("parameters", B_ANY_TYPE, parameters, length);
+			request->SendReply(&reply);
+
+			ClearWantedEvent(request, HCI_EVENT_CMD_COMPLETE, opcodeExpected);
+			int16 next;
+			if (request->FindInt16("eventExpected", &next) != B_OK)
+				ClearWantedEvent(request);
 			break;
+		}
 	}
 }
 
@@ -1254,8 +1293,21 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 		} break;
 
 		default:
-			TRACE_BT("LocalDeviceImpl: Command Status not handled\n");
-		break;
+		{
+			// a command sent by a program: a refusal answers it, and so does
+			// an acceptance, unless the request waits for more
+			TRACE_BT("LocalDeviceImpl: Command Status %#x for %s\n",
+				event->status, BluetoothCommandOpcode(opcodeExpected));
+			ClearWantedEvent(request, HCI_EVENT_CMD_STATUS, opcodeExpected);
+			int16 next;
+			if (event->status != BT_OK
+				|| request->FindInt16("eventExpected", &next) != B_OK) {
+				reply.AddUInt8("status", event->status);
+				request->SendReply(&reply);
+				ClearWantedEvent(request);
+			}
+			break;
+		}
 	}
 }
 
@@ -1979,6 +2031,189 @@ LocalDeviceImpl::AllowRoleSwitch()
 	policy->policy = B_HOST_TO_LENDIAN_INT16(HCI_LINK_POLICY_ROLE_SWITCH);
 	if (fHCIDelegate->IssueCommand(policy.Data(), policy.Size()) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for link policy\n");
+}
+
+
+/*!	One step of the set-up of Bluetooth Low Energy, on a controller that
+	has it (LMP feature bit 38): its events, LE Host Support, which a
+	controller may want before it scans or connects, and the size of the LE
+	buffers, which the kernel and the driver take from the answer. The next
+	step is sent when the controller has answered this one
+	(_LowEnergyStepAnswered()); a step not answered within a second is sent
+	again, twice at most (LowEnergyStepTimedOut()).
+*/
+void
+LocalDeviceImpl::SetUpLowEnergy(int32 step, int32 attempt)
+{
+	if (step < 0 || step >= kSetUpLowEnergySteps)
+		return;
+
+	if (step != kSetUpLEFeatures) {
+		const uint8* features;
+		ssize_t size;
+		if (fProperties->FindData("features", B_ANY_TYPE,
+				(const void**)&features, &size) != B_OK
+			|| size < 8 || (features[4] & LMP_LE) == 0) {
+			TRACE_BT("LocalDeviceImpl: %s: no LE\n", __FUNCTION__);
+			atomic_set(&fLESetUpStep, -1);
+			return;
+		}
+	}
+
+	atomic_set(&fLESetUpStep, step);
+
+	status_t status = B_ERROR;
+	switch (step) {
+		case kSetUpLEFeatures:
+		{
+			// the answer is kept as the "features" property
+			BluetoothCommand<> command(OGF_INFORMATIONAL_PARAM,
+				OCF_READ_LOCAL_FEATURES);
+			BMessage* request = new BMessage;
+			request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+			request->AddInt16("opcodeExpected",
+				PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_FEATURES));
+			AddWantedEvent(request);
+			status = fHCIDelegate->IssueCommand(command.Data(),
+				command.Size());
+			if (status == B_ERROR)
+				ClearWantedEvent(request);
+			break;
+		}
+
+		case kSetUpLEEventMask:
+		{
+			// the mask of the simple pairing, and the LE Meta event
+			BluetoothCommand<typed_command(hci_cp_set_event_mask)>
+				command(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
+			command->mask = B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL
+				| HCI_EVENT_MASK_LE_META);
+			status = fHCIDelegate->IssueCommand(command.Data(),
+				command.Size());
+			break;
+		}
+
+		case kSetUpLEHostSupport:
+		{
+			BluetoothCommand<typed_command(hci_cp_write_le_host_support)>
+				command(OGF_CONTROL_BASEBAND, OCF_WRITE_LE_HOST_SUPPORT);
+			command->le_supported_host = 1;
+			command->unused = 0;
+			status = fHCIDelegate->IssueCommand(command.Data(),
+				command.Size());
+			break;
+		}
+
+		case kSetUpLEEvents:
+		{
+			// connection complete, advertising report, connection update
+			// complete, remote features, long term key request; not the
+			// enhanced connection complete
+			BluetoothCommand<typed_command(hci_cp_le_set_event_mask)>
+				command(OGF_LE_CONTROL, OCF_LE_SET_EVENT_MASK);
+			command->mask = B_HOST_TO_LENDIAN_INT64(HCI_LE_EVENT_MASK_DEFAULT);
+			status = fHCIDelegate->IssueCommand(command.Data(),
+				command.Size());
+			break;
+		}
+
+		case kSetUpLEBufferSize:
+		{
+			BluetoothCommand<> command(OGF_LE_CONTROL,
+				OCF_LE_READ_BUFFER_SIZE);
+			status = fHCIDelegate->IssueCommand(command.Data(),
+				command.Size());
+			break;
+		}
+	}
+
+	if (status == B_ERROR) {
+		syslog(LOG_WARNING, "bluetooth_server: LE set-up step %" B_PRId32
+			" could not be sent; no LE\n", step);
+		atomic_test_and_set(&fLESetUpStep, -1, step);
+		return;
+	}
+
+	BMessage timeout(kMsgSetUpLowEnergyTimeout);
+	timeout.AddInt32("hci_id", GetID());
+	timeout.AddInt32("step", step);
+	timeout.AddInt32("attempt", attempt);
+	BMessageRunner::StartSending(be_app_messenger, &timeout, 1000000, 1);
+}
+
+
+/*!	Step \a step of the LE set-up, sent for the \a attempt time, had no
+	answer in time: sent again, or given up on after the third time.
+*/
+void
+LocalDeviceImpl::LowEnergyStepTimedOut(int32 step, int32 attempt)
+{
+	if (atomic_get(&fLESetUpStep) != step)
+		return;
+		// answered meanwhile
+
+	if (attempt < 2) {
+		TRACE_BT("LocalDeviceImpl: LE set-up step %" B_PRId32 " not "
+			"answered, sending it again\n", step);
+		SetUpLowEnergy(step, attempt + 1);
+		return;
+	}
+
+	if (atomic_test_and_set(&fLESetUpStep, -1, step) == step) {
+		syslog(LOG_WARNING, "bluetooth_server: LE set-up step %" B_PRId32
+			" never answered; no LE until the controller is set up again\n",
+			step);
+	}
+}
+
+
+uint16
+LocalDeviceImpl::_LowEnergyStepOpcode(int32 step) const
+{
+	switch (step) {
+		case kSetUpLEFeatures:
+			return PACK_OPCODE(OGF_INFORMATIONAL_PARAM,
+				OCF_READ_LOCAL_FEATURES);
+		case kSetUpLEEventMask:
+			return PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
+		case kSetUpLEHostSupport:
+			return PACK_OPCODE(OGF_CONTROL_BASEBAND,
+				OCF_WRITE_LE_HOST_SUPPORT);
+		case kSetUpLEEvents:
+			return PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_SET_EVENT_MASK);
+		case kSetUpLEBufferSize:
+			return PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_READ_BUFFER_SIZE);
+	}
+	return 0;
+}
+
+
+/*!	A Command Complete came for \a opcode (on the event thread): when it
+	answers the step of the LE set-up that waits, the next step goes. A
+	refusal is logged; the set-up goes on, as one step does not need the
+	one before to have worked.
+*/
+void
+LocalDeviceImpl::_LowEnergyStepAnswered(uint16 opcode,
+	const uint8* parameters, size_t length)
+{
+	int32 step = atomic_get(&fLESetUpStep);
+	if (step < 0 || opcode != _LowEnergyStepOpcode(step)
+		|| atomic_test_and_set(&fLESetUpStep, -1, step) != step)
+		return;
+
+	if (length > 0 && parameters[0] != BT_OK) {
+		syslog(LOG_WARNING, "bluetooth_server: LE set-up step %" B_PRId32
+			" refused: %s\n", step, BluetoothError(parameters[0]));
+	}
+
+	if (step + 1 < kSetUpLowEnergySteps) {
+		BMessage next(kMsgSetUpLowEnergy);
+		next.AddInt32("hci_id", GetID());
+		next.AddInt32("step", step + 1);
+		next.AddInt32("attempt", 0);
+		be_app_messenger.SendMessage(&next);
+	}
 }
 
 
