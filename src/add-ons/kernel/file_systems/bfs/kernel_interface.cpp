@@ -918,8 +918,15 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 	if (status != B_OK)
 		return status;
 
-	if (volume->IsReadOnly())
+	if (volume->IsReadOnly()) {
+		// After a journal failure, the changes made since the last
+		// transaction in the log never reach the disk (see
+		// Journal::_Fail())
+		if (volume->GetJournal(0) != NULL
+			&& volume->GetJournal(0)->Failed() && inode->IsOpen())
+			return B_IO_ERROR;
 		return B_OK;
+	}
 
 	// The VFS also calls fsync() for every unused vnode it frees (after
 	// each unlink() even for the directory). Writing the log for those

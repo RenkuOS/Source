@@ -34,6 +34,8 @@ public:
 
 			size_t			CurrentTransactionSize() const;
 			bool			CurrentTransactionTooLarge() const;
+			bool			Failed() const { return fFailed; }
+								// the log could not be written (see _Fail())
 
 			status_t		FlushLog(bool* _flushed = NULL);
 			status_t		FlushLogAndBlocks();
