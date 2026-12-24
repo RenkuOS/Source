@@ -183,6 +183,8 @@ private:
 
 	static	addr_t				_AreaBaseAddressForAddress(addr_t address);
 	static	Area*				_AreaForAddress(addr_t address);
+	static	void				_SetIsArea(addr_t areaBase, bool isArea);
+	static	bool				_IsArea(addr_t areaBase);
 	static	uint32				_ChunkIndexForAddress(
 									const MetaChunk* metaChunk, addr_t address);
 	static	addr_t				_ChunkAddress(const MetaChunk* metaChunk,
@@ -217,9 +219,10 @@ private:
 									= ROUNDUP(sizeof(Area), B_PAGE_SIZE);
 
 	static	mutex				sLock;
-	static	rw_lock				sAreaTableLock;
 	static	kernel_args*		sKernelArgs;
 	static	AreaTable			sAreaTable;
+									// protected by sLock
+	static	int32				sAreaBitmap[];
 	static	Area*				sFreeAreas;
 	static	int					sFreeAreaCount;
 	static	MetaChunkList		sFreeCompleteMetaChunks;
