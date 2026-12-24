@@ -112,8 +112,20 @@ Attribute::WriteAt(off_t offset, const void *buffer, size_t size, size_t *bytesW
 
 	// write the new value
 	status_t error = DataContainer::WriteAt(offset, buffer, size, bytesWritten);
-	if (error != B_OK)
+	if (error != B_OK) {
+		// A write that failed may have resized the attribute already, or
+		// have copied part of the data. The index has to follow then, or
+		// it keeps the attribute where the old key belonged, and does not
+		// find it there when the attribute goes away.
+		uint8 newKey[kMaxIndexKeyLength];
+		size_t newLength = 0;
+		GetKey(newKey, &newLength);
+		if (DataContainer::GetSize() != oldSize || newLength != oldLength
+			|| memcmp(newKey, oldKey, newLength) != 0) {
+			_Changed(oldKey, oldLength, 0, 0);
+		}
 		return error;
+	}
 
 	// Update index and send notifications. The change begins where the
 	// attribute ended, if that is in front of the write: what lies between
