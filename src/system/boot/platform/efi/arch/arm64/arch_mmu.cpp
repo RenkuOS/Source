@@ -145,9 +145,12 @@ arm64_mmu_setup()
 }
 
 
+/*!	Maps the range at \a level of the table \a descriptor points to.
+	Unless \a allowBlocks is set, it maps pages only, never blocks.
+*/
 uint64
 map_region(addr_t virt_addr, addr_t  phys_addr, size_t size,
-	uint32_t level, uint64_t flags, uint64* descriptor)
+	uint32_t level, uint64_t flags, uint64* descriptor, bool allowBlocks)
 {
 	ARMv8TranslationTableDescriptor ttd(descriptor);
 
@@ -169,7 +172,8 @@ map_region(addr_t virt_addr, addr_t  phys_addr, size_t size,
 		uint64 sizeMapped = 0;
 		if (size >= currentLevelSize
 			&& CurrentRegime.Aligned(phys_addr, level)
-			&& CurrentRegime.Aligned(virt_addr, level)) {
+			&& CurrentRegime.Aligned(virt_addr, level)
+			&& (allowBlocks || !CurrentRegime.BlocksAllowed(level))) {
 			// Set it as block or page
 			if (CurrentRegime.BlocksAllowed(level)) {
 				ttd.SetAsBlock(reinterpret_cast<uint64*>(phys_addr), flags);
@@ -184,7 +188,8 @@ map_region(addr_t virt_addr, addr_t  phys_addr, size_t size,
 				uint64* page = CurrentRegime.AllocatePage();
 				ttd.SetToTable(page, flags);
 			}
-			sizeMapped = size - map_region(virt_addr, phys_addr, size, level + 1, flags, ttd.Dereference());
+			sizeMapped = size - map_region(virt_addr, phys_addr, size, level + 1, flags,
+				ttd.Dereference(), allowBlocks);
 		}
 
 		virt_addr += sizeMapped;
@@ -200,7 +205,8 @@ map_region(addr_t virt_addr, addr_t  phys_addr, size_t size,
 
 
 static void
-map_range(addr_t virt_addr, phys_addr_t phys_addr, size_t size, uint64_t flags)
+map_range(addr_t virt_addr, phys_addr_t phys_addr, size_t size, uint64_t flags,
+	bool allowBlocks = true)
 {
 	TRACE("map 0x%0lx --> 0x%0lx, len=0x%0lx, flags=0x%0lx\n",
 		(uint64_t)virt_addr, (uint64_t)phys_addr, (uint64_t)size, flags);
@@ -232,7 +238,7 @@ map_range(addr_t virt_addr, phys_addr_t phys_addr, size_t size, uint64_t flags)
 	}
 
 	map_region(virt_addr, phys_addr, size,
-		0, flags, reinterpret_cast<uint64*>(address));
+		0, flags, reinterpret_cast<uint64*>(address), allowBlocks);
 
 	if (arch_mmu_is_kernel_address(virt_addr)) {
 		ASSERT_ALWAYS(insert_virtual_allocated_range(virt_addr, size) >= B_OK);
@@ -378,9 +384,14 @@ arch_mmu_generate_post_efi_page_tables(size_t memory_map_size,
 	phys_addr_t paddr;
 	size_t size;
 	while (mmu_next_region(&cookie, &vaddr, &paddr, &size)) {
+		// Pages only: the kernel turns these ranges into B_ALREADY_WIRED
+		// areas (its image, kernel args, stacks) and walks them with
+		// VMSAv8TranslationMap, which handles only page mappings. A block,
+		// made whenever a region of 2 MB or more happens to be 2 MB aligned
+		// both physically and virtually, reads as unmapped there.
 		map_range(vaddr, paddr, size,
 			ARMv8TranslationTableDescriptor::DefaultCodeAttribute
-			| currentMair.MaskOf(MAIR_NORMAL_WB));
+			| currentMair.MaskOf(MAIR_NORMAL_WB), false);
 	}
 
 	TRACE("Mapping physical memory\n");
