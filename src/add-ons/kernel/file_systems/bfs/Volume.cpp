@@ -300,7 +300,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	status_t status = fJournal->InitCheck();
 	if (status < B_OK) {
 		FATAL(("could not initialize journal: %s!\n", strerror(status)));
-		return status;
+		return _MountFailed(status);
 	}
 
 	// replaying the log is the first thing we will do on this disk
@@ -318,7 +318,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	status = fBlockAllocator.Initialize();
 	if (status != B_OK) {
 		FATAL(("could not initialize block bitmap allocator!\n"));
-		return status;
+		return _MountFailed(status);
 	}
 
 	fRootNode = new(std::nothrow) Inode(this, ToVnode(Root()));
@@ -351,21 +351,39 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		} else {
 			FATAL(("could not create root node: publish_vnode() failed!\n"));
 			delete fRootNode;
-			return status;
+			return _MountFailed(status);
 		}
 	} else {
 		status = B_BAD_VALUE;
 		FATAL(("could not create root node!\n"));
 		delete fRootNode;
-
-		// We need to wait for the block allocator to finish
-		fBlockAllocator.Uninitialize();
-		return status;
+		return _MountFailed(status);
 	}
 
 	// all went fine
 	opener.Keep();
 	return B_OK;
+}
+
+
+/*!	Cleans up when Mount() fails after it created the journal. This must be
+	done while the block cache still exists. Returns \a status.
+*/
+status_t
+Volume::_MountFailed(status_t status)
+{
+	// We need to wait for the block allocator to finish
+	fBlockAllocator.Uninitialize();
+
+	// It may have repaired the block bitmap. If that is not in the log yet,
+	// don't write it to a volume that is refused.
+	fJournal->AbortUnwrittenChanges();
+
+	// This also stops the log flusher thread
+	delete fJournal;
+	fJournal = NULL;
+
+	return status;
 }
 
 
