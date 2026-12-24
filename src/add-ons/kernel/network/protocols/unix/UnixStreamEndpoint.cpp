@@ -261,8 +261,11 @@ UnixStreamEndpoint::Connect(const struct sockaddr* _address)
 		if (error != B_OK)
 			RETURN_ERROR(error);
 
-		if (!S_ISSOCK(st.st_mode))
-			RETURN_ERROR(B_BAD_VALUE);
+		if (!S_ISSOCK(st.st_mode)) {
+			// Nothing can be listening there: report a refused connection,
+			// as Linux does.
+			RETURN_ERROR(ECONNREFUSED);
+		}
 
 		unixAddress.SetTo(st.st_dev, st.st_ino, NULL);
 	}
