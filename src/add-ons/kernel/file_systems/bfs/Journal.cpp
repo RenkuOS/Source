@@ -945,11 +945,16 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 	// would then equal the log start, which means "empty", so a crash would
 	// replay nothing, and later entries would overwrite pending ones.
 	if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
-		cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
+		status_t syncStatus = cache_sync_transaction(fVolume->BlockCache(),
+			fTransactionID);
 		_RetireWrittenEntries();
 		if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
-			panic("no space in log after sync (%ld for %ld blocks)!",
-				(long)FreeLogBlocks(), (long)runArrays.LogEntryLength());
+			// The blocks of the earlier transactions could not be written
+			// back (the device failed or is gone), so their log space is
+			// still in use.
+			FATAL(("no space in log after sync (%ld for %ld blocks)\n",
+				(long)FreeLogBlocks(), (long)runArrays.LogEntryLength()));
+			return _Fail(syncStatus != B_OK ? syncStatus : B_IO_ERROR);
 		}
 	}
 
