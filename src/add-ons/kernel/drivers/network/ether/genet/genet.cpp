@@ -31,9 +31,11 @@
  * (Raspberry Pi 4 / 400), as exposed by the Raspberry Pi 4 UEFI firmware in
  * ACPI mode (HID "BCM6E4E").
  *
- * The controller's DMA is not cache coherent, so all packet buffers live in
- * uncached memory and frames are copied in and out. The descriptors
- * themselves live in the controller's register space.
+ * The controller's DMA is not cache coherent. Frames are copied in and out
+ * of cacheable packet buffers, with explicit cache maintenance whenever a
+ * buffer changes hands (sync_dcache()); copying from uncached memory costs
+ * far more. The descriptors themselves live in the controller's register
+ * space.
  *
  * Provenance: the register layout and the reset, DMA and ring
  * initialisation sequences follow FreeBSD's if_genet
@@ -42,8 +44,10 @@
  * bcmgenet (sys/dev/ic/bcmgenet.c, by Jared McNeill). This file is
  * therefore distributed under their BSD-2-Clause licence, with their
  * copyright notices kept above. The rest (the Haiku device manager, ACPI,
- * net_buffer and ioctl glue, the uncached-buffer scheme, the PHY polling)
- * was written for Haiku/RenkuOS and is offered under the same terms.
+ * net_buffer and ioctl glue, the buffer scheme, the PHY polling) was
+ * written for Haiku/RenkuOS and is offered under the same terms. The
+ * cacheable buffers and the batched, masked completion interrupts follow
+ * air/OS's bcm_genet (MIT, commit b355567d48).
  *
  * Acknowledgements: thanks to the authors of the drivers this one was
  * written with, or checked against:
@@ -73,7 +77,6 @@
 #include <lock.h>
 #include <net_buffer.h>
 #include <util/AutoLock.h>
-#include <vm/vm.h>
 
 #include "ether_driver.h"
 
@@ -157,6 +160,10 @@ static const uint32 kDefaultQueue = 16;
 static const uint32 kProdConsMask = 0xffff;
 static const uint32 kBufferSize = 2048;
 static const uint32 kMaxFrameSize = 1536;
+static const uint32 kDoneThreshold = 8;
+	// completed descriptors per interrupt
+static const uint32 kRxTimeout = 7;
+	// in units of 1024 cycles of the 125 MHz GENET clock (8.192 us)
 
 #define RX_BASE		0x2000
 #define TX_BASE		0x4000
@@ -172,6 +179,7 @@ static const uint32 kMaxFrameSize = 1536;
 #define RX_START_ADDR_HI(q)	(RX_RING(q) + 0x18)
 #define RX_END_ADDR_LO(q)	(RX_RING(q) + 0x1c)
 #define RX_END_ADDR_HI(q)	(RX_RING(q) + 0x20)
+#define RX_MBUF_DONE_THRES(q) (RX_RING(q) + 0x24)
 #define RX_XON_XOFF_THRES(q) (RX_RING(q) + 0x28)
 #define RX_READ_PTR_LO(q)	(RX_RING(q) + 0x2c)
 #define RX_READ_PTR_HI(q)	(RX_RING(q) + 0x30)
@@ -214,6 +222,7 @@ enum {
 #define RX_DMA_RING_CFG		(RX_BASE + 0x1040 + 0x00)
 #define RX_DMA_CTRL			(RX_BASE + 0x1040 + 0x04)
 #define RX_SCB_BURST_SIZE	(RX_BASE + 0x1040 + 0x0c)
+#define RX_RING_TIMEOUT(q)	(RX_BASE + 0x1040 + 0x2c + 4 * (q))
 #define TX_DMA_RING_CFG		(TX_BASE + 0x1040 + 0x00)
 #define TX_DMA_CTRL			(TX_BASE + 0x1040 + 0x04)
 #define TX_SCB_BURST_SIZE	(TX_BASE + 0x1040 + 0x0c)
@@ -331,18 +340,39 @@ genet_write(genet_info* info, uint32 offset, uint32 value)
 // #pragma mark - DMA memory
 
 
+enum dcache_op {
+	DCACHE_CLEAN,
+		// write dirty lines back: the CPU wrote, the controller will read
+	DCACHE_INVALIDATE,
+		// drop lines: the controller wrote, the CPU will read. Discards
+		// dirty data, so only for buffers the CPU never writes (RX).
+	DCACHE_CLEAN_INVALIDATE,
+};
+
+
+/*!	Data cache maintenance to the point of coherency over the whole cache
+	lines covering [address, address + size), completed by a "dsb sy" so it
+	is ordered before the register writes that hand the buffer over.
+	The kernel has no such helper (yet); keep this local until it does.
+*/
 static inline void
-clean_invalidate_dcache(void* address, size_t size)
+sync_dcache(const void* address, size_t size, dcache_op op)
 {
 #ifdef __aarch64__
 	uint64 ctr;
 	asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
 	size_t line = 4 << ((ctr >> 16) & 0xf);
-	addr_t start = (addr_t)address & ~(line - 1);
-	for (addr_t p = start; p < (addr_t)address + size; p += line)
-		asm volatile("dc civac, %0" : : "r"(p) : "memory");
+	addr_t end = (addr_t)address + size;
+	for (addr_t p = (addr_t)address & ~(line - 1); p < end; p += line) {
+		if (op == DCACHE_CLEAN)
+			asm volatile("dc cvac, %0" : : "r"(p) : "memory");
+		else if (op == DCACHE_INVALIDATE)
+			asm volatile("dc ivac, %0" : : "r"(p) : "memory");
+		else
+			asm volatile("dc civac, %0" : : "r"(p) : "memory");
+	}
 	asm volatile("dsb sy" : : : "memory");
-#endif
+#endif	// the BCM2711 is arm64 only, so is this driver's package
 }
 
 
@@ -386,11 +416,12 @@ genet_alloc_buffers(genet_info* info)
 		return status;
 	}
 
+	// The buffers stay cacheable; the data path keeps them coherent with
+	// sync_dcache(). Each one is kBufferSize aligned, so a line never spans
+	// two buffers. The CPU never writes an RX buffer after this, which is
+	// what makes invalidating them without a write-back safe.
 	memset(address, 0, size);
-	clean_invalidate_dcache(address, size);
-	// The controller does not snoop the CPU caches.
-	vm_set_area_memory_type(info->bufferArea, entry.address,
-		B_WRITE_COMBINING_MEMORY);
+	sync_dcache(address, size, DCACHE_CLEAN_INVALIDATE);
 
 	info->rxBuffers = (uint8*)address;
 	info->txBuffers = (uint8*)address + kDescCount * kBufferSize;
@@ -686,7 +717,9 @@ genet_init_rings(genet_info* info)
 	genet_write(info, TX_START_ADDR_HI(q), 0);
 	genet_write(info, TX_END_ADDR_LO(q), kDescCount * kDescSize / 4 - 1);
 	genet_write(info, TX_END_ADDR_HI(q), 0);
-	genet_write(info, TX_MBUF_DONE_THRES(q), 1);
+	// Only a writer waiting for a full ring unmasks the TX interrupt; let
+	// it free a few descriptors at a time.
+	genet_write(info, TX_MBUF_DONE_THRES(q), kDoneThreshold);
 	genet_write(info, TX_FLOW_PERIOD(q), 0);
 	genet_write(info, TX_WRITE_PTR_LO(q), 0);
 	genet_write(info, TX_WRITE_PTR_HI(q), 0);
@@ -708,6 +741,11 @@ genet_init_rings(genet_info* info)
 	genet_write(info, RX_END_ADDR_LO(q), kDescCount * kDescSize / 4 - 1);
 	genet_write(info, RX_END_ADDR_HI(q), 0);
 	genet_write(info, RX_XON_XOFF_THRES(q), (5 << 16) | (kDescCount >> 4));
+	// Interrupt after kDoneThreshold frames, or kRxTimeout ticks after the
+	// first one, whichever comes first: full-rate traffic is batched, a
+	// lone frame waits at most ~57 us.
+	genet_write(info, RX_MBUF_DONE_THRES(q), kDoneThreshold);
+	genet_write(info, RX_RING_TIMEOUT(q), kRxTimeout);
 	genet_write(info, RX_READ_PTR_LO(q), 0);
 	genet_write(info, RX_READ_PTR_HI(q), 0);
 	genet_write(info, RX_DMA_RING_CFG, BIT(q));
@@ -740,10 +778,25 @@ genet_enable(genet_info* info)
 	value = genet_read(info, UMAC_CMD);
 	genet_write(info, UMAC_CMD, value | UMAC_CMD_TXEN | UMAC_CMD_RXEN);
 
-	// Interrupts
+	// Interrupts: TX completion is only unmasked by a writer that waits for
+	// a free descriptor (genet_send()).
 	genet_write(info, INTRL2_CPU_SET_MASK, 0xffffffff);
 	genet_write(info, INTRL2_CPU_CLEAR, 0xffffffff);
-	genet_write(info, INTRL2_CPU_CLEAR_MASK, IRQ_TXDMA_DONE | IRQ_RXDMA_DONE);
+	genet_write(info, INTRL2_CPU_CLEAR_MASK, IRQ_RXDMA_DONE);
+}
+
+
+/*!	Clears and unmasks \a irq before a reader or writer goes to sleep.
+	Call it after adding the entry to the condition variable, and check the
+	ring index again afterwards: genet_interrupt() masks the source again
+	before it notifies, so a re-mask after this point always wakes the
+	caller, and anything that completed before it is seen by the re-check.
+*/
+static inline void
+genet_unmask_interrupt(genet_info* info, uint32 irq)
+{
+	genet_write(info, INTRL2_CPU_CLEAR, irq);
+	genet_write(info, INTRL2_CPU_CLEAR_MASK, irq);
 }
 
 
@@ -757,6 +810,10 @@ genet_interrupt(void* data)
 	if (status == 0)
 		return B_UNHANDLED_INTERRUPT;
 	genet_write(info, INTRL2_CPU_CLEAR, status);
+	// Keep the sources masked while the reader drains the ring or the writer
+	// has room; they unmask them again before they wait (see
+	// genet_unmask_interrupt()).
+	genet_write(info, INTRL2_CPU_SET_MASK, status);
 
 	if ((status & IRQ_RXDMA_DONE) != 0)
 		info->rxCondition.NotifyAll();
@@ -790,6 +847,7 @@ retry:
 		ConditionVariableEntry entry;
 		info->rxCondition.Add(&entry);
 		locker.Unlock();
+		genet_unmask_interrupt(info, IRQ_RXDMA_DONE);
 		// Re-check after registering, to not miss an interrupt; the timeout
 		// makes us robust against lost interrupts as well.
 		producer = genet_read(info, RX_PROD_INDEX(kDefaultQueue))
@@ -817,11 +875,15 @@ retry:
 		TRACE("rx error, status %#" B_PRIx32 "\n", descStatus);
 		result = B_IO_ERROR;
 	} else {
+		// Drop any line of this buffer the CPU fetched before the controller
+		// wrote it (speculation, or the previous frame in this slot).
+		uint8* data = info->rxBuffers + index * kBufferSize;
+		sync_dcache(data, length, DCACHE_INVALIDATE);
+
 		// The frame is preceded by 2 bytes of padding (RBUF_ALIGN_2B).
 		buffer = sBufferModule->create(0);
 		if (buffer == NULL
-			|| sBufferModule->append(buffer,
-				info->rxBuffers + index * kBufferSize + 2, length - 2) != B_OK) {
+			|| sBufferModule->append(buffer, data + 2, length - 2) != B_OK) {
 			if (buffer != NULL)
 				sBufferModule->free(buffer);
 			buffer = NULL;
@@ -864,8 +926,13 @@ genet_send(genet_info* info, net_buffer* buffer)
 
 		ConditionVariableEntry entry;
 		info->txCondition.Add(&entry);
+		uint32 producer = info->txProducer;
 		locker.Unlock();
-		if (!info->closed) {
+		genet_unmask_interrupt(info, IRQ_TXDMA_DONE);
+		uint32 consumer = genet_read(info, TX_CONS_INDEX(kDefaultQueue))
+			& kProdConsMask;
+		if (((producer - consumer) & kProdConsMask) >= kDescCount - 1
+			&& !info->closed) {
 			status_t status = entry.Wait(
 				B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT, 100000);
 			if (status != B_OK && status != B_TIMED_OUT)
@@ -884,6 +951,7 @@ genet_send(genet_info* info, net_buffer* buffer)
 		memset(data + size, 0, 60 - size);
 		size = 60;
 	}
+	sync_dcache(data, size, DCACHE_CLEAN);
 
 	phys_addr_t address = info->txPhysical + index * kBufferSize;
 	genet_write(info, TX_DESC_ADDR_LO(index), (uint32)address);
