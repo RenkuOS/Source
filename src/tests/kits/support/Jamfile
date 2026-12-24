@@ -54,5 +54,6 @@ UnitTestLib libsupporttest.so
 ;
 
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
+SimpleTest buffer_io_test : buffer_io_test.cpp : be ;
 
 SubInclude HAIKU_TOP src tests kits support remoteobjectdef ;
