@@ -1629,11 +1629,6 @@ BlockAllocator::KeepAppliedFrees()
 }
 
 
-/*!	Forgets the pending runs after the first \a keep ones; the journal calls
-	this when the transaction (or sub-transaction) that freed them is aborted.
-	The runs applied in it are pending again, since the abort restores their
-	bits in the bitmap; the runs freed in it are still in use.
-*/
 /*!	Returns the run at \a index of those that are freed but not marked free
 	in the bitmap yet; \a index goes up to CountUnappliedFrees(). The caller
 	holds the lock.
@@ -1646,6 +1641,11 @@ BlockAllocator::UnappliedFreeAt(int32 index) const
 }
 
 
+/*!	Forgets the pending runs after the first \a keep ones; the journal calls
+	this when the transaction (or sub-transaction) that freed them is aborted.
+	The runs applied in it are pending again, since the abort restores their
+	bits in the bitmap; the runs freed in it are still in use.
+*/
 void
 BlockAllocator::DiscardPendingFrees(int32 keep)
 {

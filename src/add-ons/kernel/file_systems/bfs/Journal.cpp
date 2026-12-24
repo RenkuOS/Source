@@ -1104,7 +1104,14 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 				fPendingFreesAtStart
 					= fVolume->Allocator().CountPendingFrees();
 				fPendingFreesAtBatchStart = fPendingFreesAtStart;
-				return _WriteTransactionToLog();
+				if (_WriteTransactionToLog() != B_OK
+					&& fUnwrittenTransactions != 0) {
+					// Only this entry failed: abort it here, as the caller's
+					// changes are in the log already, and must not be
+					// reverted. Not TransactionAborted(): the allocation
+					// state it restores is from before the first entry.
+					_TransactionDone(false);
+				}
 			}
 		}
 	}
@@ -1179,11 +1186,13 @@ Journal::_FlushAndPromoteRetired()
 	survive a crash (they will be replayed from the log). Writing it ends
 	with flushing the drive's cache; \a _flushed tells whether that happened
 	(there may have been nothing to write, or nothing that changed blocks).
+	Pass \a alreadyLocked if the caller holds the journal lock, but is not in
+	a transaction; otherwise, nothing is written then.
 */
 status_t
-Journal::FlushLog(bool* _flushed)
+Journal::FlushLog(bool* _flushed, bool alreadyLocked)
 {
-	return _FlushLog(true, false, false, _flushed);
+	return _FlushLog(true, false, alreadyLocked, _flushed);
 }
 
 

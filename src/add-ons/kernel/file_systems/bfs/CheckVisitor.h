@@ -63,7 +63,7 @@ private:
 			bool				_ControlValid();
 			bool				_CheckBitmapIsUsedAt(off_t block) const;
 			void				_SetCheckBitmapAt(off_t block);
-			off_t				_MarkUnappliedFrees();
+			void				_MarkUnappliedFrees(off_t first, off_t end);
 			status_t			_CheckInodeBlocks(Inode* inode,
 									const char* name);
 			status_t			_CheckAllocated(block_run run,
