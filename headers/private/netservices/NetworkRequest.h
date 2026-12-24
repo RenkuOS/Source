@@ -41,6 +41,9 @@ protected:
 protected:
 			BAbstractSocket*	fSocket;
 			BNetworkAddress		fRemoteAddr;
+			BNetworkAddress		fFallbackAddr;
+				// address of the other family, if any, to connect
+				// to when fRemoteAddr is unreachable
 
 			BNetBuffer			fInputBuffer;
 			bigtime_t			fTimeout;

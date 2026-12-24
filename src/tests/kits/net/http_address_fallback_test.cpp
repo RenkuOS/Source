@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-/*!	BHttpRequest connects to the IPv6 address of a host first. When that
+/*!	BHttpRequest connects to an IPv6 loopback address first. When that
 	fails, it must try the host's IPv4 address (#1594). "localhost" has both
 	(::1 and 127.0.0.1 in the hosts file), so a server listening on only one
 	of them shows whether the request falls back:
