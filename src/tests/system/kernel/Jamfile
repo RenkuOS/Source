@@ -19,6 +19,7 @@ if $(TARGET_ARCH) = arm64 {
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
 SimpleTest exec_args_test : exec_args_test.c ;
+SimpleTest exec_refused_args_test : exec_refused_args_test.cpp ;
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
 SimpleTest fibo_fork : fibo_fork.cpp ;
