@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests bin ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src bin desklink ] ;
+
+SimpleTest desklink_remove_action_test :
+	desklink_remove_action_test.cpp
+	RemoveAction.cpp
+
+	: be
+;

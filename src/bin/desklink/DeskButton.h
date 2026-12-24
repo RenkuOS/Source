@@ -17,7 +17,8 @@
 class DeskButton : public BView {
 	public:
 		DeskButton(BRect frame, entry_ref* ref, const char* name, BList& titleList,
-			BList& actionList, uint32 resizeMask = B_FOLLOW_ALL, 
+			BList& actionList, bool removable,
+			uint32 resizeMask = B_FOLLOW_ALL,
 			uint32 flags = B_WILL_DRAW | B_NAVIGABLE);
 		DeskButton(BMessage* archive);
 		virtual ~DeskButton();
@@ -36,6 +37,7 @@ class DeskButton : public BView {
 		BBitmap*	fSegments;
 		entry_ref	fRef;
 		BList 		fActionList, fTitleList;
+		bool		fRemovable;
 };
 
 #endif	// DESK_BUTTON_H
