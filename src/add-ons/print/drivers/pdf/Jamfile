@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons print drivers pdf ;
+
+if [ FIsBuildFeatureEnabled pdfium ] {
+	# the entry points and the settings windows
+	SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons print drivers preview ] ;
+	SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons print drivers preview ] ;
+
+	SubDirHdrs [ FDirName $(HAIKU_TOP) headers libs print libprint ] ;
+	UseLibraryHeaders agg ;
+	UsePrivateHeaders interface shared ;
+	UseBuildFeatureHeaders freetype ;
+	UseBuildFeatureHeaders icu ;
+	UseBuildFeatureHeaders pdfium ;
+	Includes [ FGristFiles PDFCanvas.cpp PDFDriver.cpp ]
+		: [ BuildFeatureAttribute freetype : headers ]
+			[ BuildFeatureAttribute icu : headers ]
+			[ BuildFeatureAttribute pdfium : headers ] ;
+
+	AddResources Save\ as\ PDF : PDFDriver.rdef ;
+
+	Addon Save\ as\ PDF :
+		Driver.cpp
+		JobSetupWindow.cpp
+		PageSetupWindow.cpp
+		PDFCanvas.cpp
+		PDFDriver.cpp
+		PrinterDriver.cpp
+		: be libprint.a libagg.a libpdfium.so shared localestub
+			[ BuildFeatureAttribute freetype : library ]
+			[ BuildFeatureAttribute icu : libraries ]
+			[ TargetLibstdc++ ]
+	;
+}
