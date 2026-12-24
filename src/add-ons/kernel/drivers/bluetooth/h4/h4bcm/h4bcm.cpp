@@ -36,6 +36,7 @@
 
 #include "h4bcm.h"
 #include "mini_uart.h"
+#include "patchram.h"
 
 
 #define DEVICE_PATH			"bluetooth/h4/h4bcm/0"
@@ -47,9 +48,12 @@
 
 #define HCI_RESET					0x0c03
 #define HCI_READ_LOCAL_VERSION		0x1001
+#define HCI_READ_BD_ADDR			0x1009
+#define HCI_BCM_WRITE_BD_ADDR		0xfc01
 #define HCI_EVENT_COMMAND_COMPLETE	0x0e
 
 // VideoCore firmware property tags
+#define TAG_GET_BOARD_MAC	0x00010003
 #define TAG_GET_CLOCK_RATE	0x00030002
 #define  CLOCK_CORE			4		// the mini UART's clock
 #define TAG_GET_GPIO_STATE	0x00030041
@@ -308,6 +312,64 @@ mailbox_property(uint32 tag, uint32 first, uint32* second)
 }
 
 
+static void
+log_address(const char* what, const uint8* address)
+{
+	// BD_ADDR goes low byte first
+	INFO("%s %02x:%02x:%02x:%02x:%02x:%02x\n", what, address[5], address[4],
+		address[3], address[2], address[1], address[0]);
+}
+
+
+/*!	Gives the controller an address of its own if it has its ROM's
+	(aa:aa:aa:aa:aa:aa on the BCM4345C0: every unpatched controller has it).
+	The patched controller takes its address from its OTP memory, and that
+	is the board's MAC address (the Ethernet one, from the firmware) + 2,
+	Wi-Fi's being + 1. The same is given to an unpatched one.
+*/
+static void
+check_address()
+{
+	uint8 address[6];
+	size_t length = sizeof(address);
+	if (h4bcm_command(HCI_READ_BD_ADDR, NULL, 0, kCommandTimeout, address,
+			&length) != B_OK || length != sizeof(address)) {
+		return;
+	}
+
+	static const uint8 kDefault[6] = { 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa };
+	if (memcmp(address, kDefault, sizeof(address)) != 0) {
+		log_address("address", address);
+		return;
+	}
+
+	uint32 values[2] = {};
+	if (sMailbox->property(TAG_GET_BOARD_MAC, values, 2) != B_OK) {
+		INFO("the controller has its default address, and the board's MAC "
+			"address is unknown\n");
+		return;
+	}
+	const uint8* mac = (const uint8*)values;
+	uint32 nic = ((mac[3] << 16) | (mac[4] << 8) | mac[5]) + 2;
+	address[0] = nic & 0xff;
+	address[1] = (nic >> 8) & 0xff;
+	address[2] = (nic >> 16) & 0xff;
+	address[3] = mac[2];
+	address[4] = mac[1];
+	address[5] = mac[0];
+	uint8 written[6];
+	length = sizeof(written);
+	if (h4bcm_command(HCI_BCM_WRITE_BD_ADDR, address, sizeof(address),
+			kCommandTimeout) == B_OK
+		&& h4bcm_command(HCI_READ_BD_ADDR, NULL, 0, kCommandTimeout, written,
+			&length) == B_OK && length == sizeof(written)
+		&& memcmp(written, address, sizeof(address)) == 0) {
+		log_address("default address replaced by the board's:", address);
+	} else
+		log_address("the controller did not take the address", address);
+}
+
+
 /*!	Resets the controller, switching it on first if it does not answer. */
 static status_t
 reset_controller()
@@ -354,6 +416,12 @@ setup_controller()
 			version[0], version[1] | (version[2] << 8), version[3],
 			version[6] | (version[7] << 8), version[4] | (version[5] << 8));
 	}
+
+	status = bcm_patch_controller(&h4bcm_command, "h4bcm");
+	if (status != B_OK)
+		return status;
+
+	check_address();
 	return B_OK;
 }
 
