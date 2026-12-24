@@ -45,6 +45,7 @@
 #include <StringList.h>
 
 #include "AccelerantBuffer.h"
+#include "CompositionLayers.h"
 #include "MallocBuffer.h"
 #include "Overlay.h"
 #include "PresentPacing.h"
@@ -158,6 +159,11 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fAccReleaseOverlay(NULL),
 	fAccConfigureOverlay(NULL),
 
+	// composition layer hooks
+	fAccGetLayerCapabilities(NULL),
+	fAccValidateLayerBuffer(NULL),
+	fAccCommitLayers(NULL),
+
 	fModeCount(0),
 	fModeList(NULL),
 
@@ -189,6 +195,7 @@ AccelerantHWInterface::AccelerantHWInterface()
 	//fSyncToken.counter = 0;
 	//fSyncToken.engine_id = 0;
 	memset(&fSyncToken, 0, sizeof(sync_token));
+	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
 }
 
 
@@ -491,6 +498,34 @@ AccelerantHWInterface::_UpdateHooksAfterModeChange()
 		= (release_overlay)fAccelerantHook(B_RELEASE_OVERLAY, NULL);
 	fAccConfigureOverlay
 		= (configure_overlay)fAccelerantHook(B_CONFIGURE_OVERLAY, NULL);
+
+	// composition layers (require all three hooks and max_layers > 0)
+	fAccGetLayerCapabilities
+		= (accelerant_get_layer_capabilities)fAccelerantHook(
+			B_ACCELERANT_GET_LAYER_CAPABILITIES, NULL);
+	fAccValidateLayerBuffer
+		= (accelerant_validate_layer_buffer)fAccelerantHook(
+			B_ACCELERANT_VALIDATE_LAYER_BUFFER, NULL);
+	fAccCommitLayers = (accelerant_commit_layers)fAccelerantHook(
+		B_ACCELERANT_COMMIT_LAYERS, NULL);
+	memset(&fLayerCaps, 0, sizeof(fLayerCaps));
+	if (composition_layers_hooks_usable(fAccGetLayerCapabilities != NULL,
+			fAccValidateLayerBuffer != NULL, fAccCommitLayers != NULL)) {
+		accelerant_layer_capabilities caps;
+		memset(&caps, 0, sizeof(caps));
+		caps.size = sizeof(caps);
+		if (fAccGetLayerCapabilities(&caps) == B_OK && caps.max_layers > 0) {
+			fLayerCaps = caps;
+		} else {
+			fAccGetLayerCapabilities = NULL;
+			fAccValidateLayerBuffer = NULL;
+			fAccCommitLayers = NULL;
+		}
+	} else {
+		fAccGetLayerCapabilities = NULL;
+		fAccValidateLayerBuffer = NULL;
+		fAccCommitLayers = NULL;
+	}
 }
 
 
@@ -1472,6 +1507,247 @@ AccelerantHWInterface::HideOverlay(Overlay* overlay)
 {
 	fAccConfigureOverlay(overlay->OverlayToken(), overlay->OverlayBuffer(),
 		NULL, NULL);
+}
+
+
+status_t
+AccelerantHWInterface::GetLayerCapabilities(
+	accelerant_layer_capabilities* caps)
+{
+	AutoReadLocker _(this);
+
+	if (fAccGetLayerCapabilities == NULL || fLayerCaps.max_layers == 0)
+		return B_NOT_SUPPORTED;
+	if (caps == NULL || caps->size < sizeof(accelerant_layer_capabilities))
+		return B_BAD_VALUE;
+
+	caps->max_layers = fLayerCaps.max_layers;
+	caps->flags = fLayerCaps.flags;
+	return B_OK;
+}
+
+
+status_t
+AccelerantHWInterface::ValidateLayerBuffer(accelerant_buffer_handle buffer,
+	team_id ownerTeam)
+{
+	AutoReadLocker _(this);
+
+	if (fAccValidateLayerBuffer == NULL || fLayerCaps.max_layers == 0)
+		return B_NOT_SUPPORTED;
+	if (buffer == 0 || ownerTeam < 0)
+		return B_BAD_VALUE;
+
+	return fAccValidateLayerBuffer(buffer, ownerTeam);
+}
+
+
+struct layer_commit_context {
+	accelerant_validate_layer_buffer	validateHook;
+	accelerant_commit_layers			commitHook;
+	accelerant_layer*					validatedLayers;
+	fill_rect_params*					validatedClips;
+	uint32								totalClips;
+};
+
+
+static int32_t
+validate_layer_adapter(uint64_t buffer, int32_t team, void* cookie)
+{
+	layer_commit_context* context = (layer_commit_context*)cookie;
+	if (team < 0)
+		return B_BAD_VALUE;
+	return context->validateHook((accelerant_buffer_handle)buffer,
+		(team_id)team);
+}
+
+
+static int32_t
+commit_layers_adapter(const composition_layer_desc* validatedDescs,
+	uint32_t count, uint64_t* sequence, void* cookie)
+{
+	layer_commit_context* context = (layer_commit_context*)cookie;
+	uint64 driverSeq = 0;
+	uint64* driverSeqPtr = sequence != NULL ? &driverSeq : NULL;
+
+	if (count == 0) {
+		status_t status = context->commitHook(NULL, 0, driverSeqPtr);
+		if (status == B_OK && sequence != NULL)
+			*sequence = driverSeq;
+		return status;
+	}
+
+	// Populate the driver-facing accelerant_layer array strictly from the
+	// already-validated local snapshot so caller memory cannot mutate between
+	// validation and commit (TOCTOU).
+	uint32 clipOffset = 0;
+	for (uint32 i = 0; i < count; i++) {
+		const composition_layer_desc& src = validatedDescs[i];
+		accelerant_layer& dst = context->validatedLayers[i];
+		memset(&dst, 0, sizeof(dst));
+		dst.size = sizeof(accelerant_layer);
+		dst.buffer = src.buffer;
+		dst.source.left = src.source.left;
+		dst.source.top = src.source.top;
+		dst.source.right = src.source.right;
+		dst.source.bottom = src.source.bottom;
+		dst.destination.left = src.destination.left;
+		dst.destination.top = src.destination.top;
+		dst.destination.right = src.destination.right;
+		dst.destination.bottom = src.destination.bottom;
+		dst.visible_count = src.visible_count;
+		dst.z_order = src.z_order;
+		dst.alpha = src.alpha;
+		dst.flags = src.flags;
+
+		if (src.visible_count > 0) {
+			if (clipOffset > context->totalClips
+				|| src.visible_count > context->totalClips - clipOffset) {
+				return B_BAD_VALUE;
+			}
+			fill_rect_params* clipDst = &context->validatedClips[clipOffset];
+			for (uint32 c = 0; c < src.visible_count; c++) {
+				clipDst[c].left = src.visible[c].left;
+				clipDst[c].top = src.visible[c].top;
+				clipDst[c].right = src.visible[c].right;
+				clipDst[c].bottom = src.visible[c].bottom;
+			}
+			dst.visible = clipDst;
+			clipOffset += src.visible_count;
+		}
+	}
+
+	status_t status = context->commitHook(context->validatedLayers, count,
+		driverSeqPtr);
+	if (status == B_OK && sequence != NULL)
+		*sequence = driverSeq;
+	return status;
+}
+
+
+status_t
+AccelerantHWInterface::CommitLayers(const accelerant_layer* layers,
+	const team_id* ownerTeams, uint32 count, uint64* _sequence)
+{
+	AutoWriteLocker _(this);
+
+	composition_layer_caps caps;
+	caps.max_layers = fLayerCaps.max_layers;
+	caps.flags = fLayerCaps.flags;
+
+	if (fAccCommitLayers == NULL || fAccValidateLayerBuffer == NULL
+		|| caps.max_layers == 0) {
+		return B_NOT_SUPPORTED;
+	}
+
+	layer_commit_context context;
+	context.validateHook = fAccValidateLayerBuffer;
+	context.commitHook = fAccCommitLayers;
+	context.validatedLayers = NULL;
+	context.validatedClips = NULL;
+	context.totalClips = 0;
+
+	uint64_t sequence = 0;
+	uint64_t* sequencePtr = _sequence != NULL ? &sequence : NULL;
+
+	if (count == 0 || count > caps.max_layers
+		|| layers == NULL || ownerTeams == NULL) {
+		status_t status = composition_layers_commit(&caps, 0, 0,
+			sizeof(accelerant_layer), NULL, NULL, count,
+			validate_layer_adapter, commit_layers_adapter, &context,
+			sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
+		if (status == B_OK && _sequence != NULL)
+			*_sequence = sequence;
+		return status;
+	}
+
+	RenderingBuffer* front = FrontBuffer();
+	if (front == NULL)
+		return B_NO_INIT;
+
+	// Snapshot caller descriptors, owner teams, and clip pointers once into
+	// private buffers before validating and committing (no double-fetch).
+	ArrayDeleter<composition_layer_desc> descs(
+		new(nothrow) composition_layer_desc[count]);
+	ArrayDeleter<int32_t> teams(new(nothrow) int32_t[count]);
+	ArrayDeleter<const fill_rect_params*> rawVisible(
+		new(nothrow) const fill_rect_params*[count]);
+	ArrayDeleter<accelerant_layer> validatedLayers(
+		new(nothrow) accelerant_layer[count]);
+	if (!descs.IsSet() || !teams.IsSet() || !rawVisible.IsSet()
+		|| !validatedLayers.IsSet()) {
+		return B_NO_MEMORY;
+	}
+
+	uint32 totalClips = 0;
+	for (uint32 i = 0; i < count; i++) {
+		const accelerant_layer& src = layers[i];
+		composition_layer_desc& dst = descs[i];
+		memset(&dst, 0, sizeof(dst));
+		dst.size = src.size;
+		dst.buffer = src.buffer;
+		dst.source.left = src.source.left;
+		dst.source.top = src.source.top;
+		dst.source.right = src.source.right;
+		dst.source.bottom = src.source.bottom;
+		dst.destination.left = src.destination.left;
+		dst.destination.top = src.destination.top;
+		dst.destination.right = src.destination.right;
+		dst.destination.bottom = src.destination.bottom;
+		dst.visible_count = src.visible_count;
+		dst.z_order = src.z_order;
+		dst.alpha = src.alpha;
+		dst.flags = src.flags;
+		teams[i] = (int32_t)ownerTeams[i];
+		rawVisible[i] = src.visible;
+
+		if (dst.visible_count > 0
+			&& dst.visible_count <= RENKU_LAYER_MAX_CLIP_RECTS
+			&& rawVisible[i] != NULL) {
+			if (dst.visible_count > (~(uint32)0) - totalClips)
+				return B_BAD_VALUE;
+			totalClips += dst.visible_count;
+		}
+	}
+
+	ArrayDeleter<composition_rect> snapClips;
+	ArrayDeleter<fill_rect_params> validatedClips;
+	if (totalClips > 0) {
+		snapClips.SetTo(new(nothrow) composition_rect[totalClips]);
+		validatedClips.SetTo(new(nothrow) fill_rect_params[totalClips]);
+		if (!snapClips.IsSet() || !validatedClips.IsSet())
+			return B_NO_MEMORY;
+	}
+
+	uint32 clipOffset = 0;
+	for (uint32 i = 0; i < count; i++) {
+		composition_layer_desc& dst = descs[i];
+		if (dst.visible_count > 0
+			&& dst.visible_count <= RENKU_LAYER_MAX_CLIP_RECTS
+			&& rawVisible[i] != NULL) {
+			composition_rect* clipDst = &snapClips[clipOffset];
+			for (uint32 c = 0; c < dst.visible_count; c++) {
+				clipDst[c].left = rawVisible[i][c].left;
+				clipDst[c].top = rawVisible[i][c].top;
+				clipDst[c].right = rawVisible[i][c].right;
+				clipDst[c].bottom = rawVisible[i][c].bottom;
+			}
+			dst.visible = clipDst;
+			clipOffset += dst.visible_count;
+		}
+	}
+
+	context.validatedLayers = validatedLayers.Get();
+	context.validatedClips = validatedClips.Get();
+	context.totalClips = totalClips;
+
+	status_t status = composition_layers_commit(&caps, front->Width(),
+		front->Height(), sizeof(accelerant_layer), descs.Get(), teams.Get(),
+		count, validate_layer_adapter, commit_layers_adapter, &context,
+		sequencePtr, B_NOT_SUPPORTED, B_BAD_VALUE, B_PERMISSION_DENIED);
+	if (status == B_OK && _sequence != NULL)
+		*_sequence = sequence;
+	return status;
 }
 
 

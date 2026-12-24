@@ -160,7 +160,9 @@ FileSystemVisitor::Next()
 
 				// push the directory on the stack, it will be visited after
 				// its children
-				_Push(inode->BlockRun(), true);
+				status = _Push(inode->BlockRun(), true);
+				if (status != B_OK)
+					return status;
 
 				// the inode may be deleted behind our back, we keep a
 				// reference so we can check for this
@@ -219,13 +221,17 @@ FileSystemVisitor::Start(uint32 flags)
 		if (vnode.InitCheck() != B_OK)
 			return vnode.InitCheck();
 
+		status_t status = _Push(fVolume->Root(), true);
+		if (status != B_OK)
+			return status;
 		vnode.Keep();
-		_Push(fVolume->Root(), true);
 		_AlreadyPushed(fVolume->Root());
 	}
 
 	if (fFlags & VISIT_INDICES) {
-		_AcquireAndPush(fVolume->Indices());
+		status_t status = _AcquireAndPush(fVolume->Indices());
+		if (status != B_OK)
+			return status;
 		_AlreadyPushed(fVolume->Indices());
 	}
 
@@ -236,8 +242,10 @@ FileSystemVisitor::Start(uint32 flags)
 		while (Inode* inode = iterator.Next()) {
 			Vnode vnode(fVolume, inode->ID());
 			if (vnode.InitCheck() == B_OK) {
+				status_t status = _Push(inode->BlockRun(), true);
+				if (status != B_OK)
+					return status;
 				vnode.Keep();
-				_Push(inode->BlockRun(), true);
 				continue;
 			}
 
@@ -454,15 +462,17 @@ FileSystemVisitor::TreeIterationFailed(status_t reason, Inode* parent)
 
 
 /*!	Pushes \a run on the stack. \a referenced tells whether the caller has
-	acquired a reference to the vnode, which the stack then owns.
+	acquired a reference to the vnode, which the stack then owns if this
+	succeeds. If it fails, the traversal must stop, as it would miss a whole
+	directory; the caller keeps its reference then.
 */
-void
+status_t
 FileSystemVisitor::_Push(block_run run, bool referenced)
 {
 	stack_node node;
 	node.run = run;
 	node.referenced = referenced;
-	fStack.Push(node);
+	return fStack.Push(node);
 }
 
 
@@ -470,13 +480,16 @@ FileSystemVisitor::_Push(block_run run, bool referenced)
 	be opened, it is pushed without one: Next() then tries again, and calls
 	OpenInodeFailed() if that fails as well.
 */
-void
+status_t
 FileSystemVisitor::_AcquireAndPush(block_run run)
 {
 	Vnode vnode(fVolume, run);
 	bool referenced = vnode.InitCheck() == B_OK;
-	vnode.Keep();
-	_Push(run, referenced);
+	status_t status = _Push(run, referenced);
+	if (status == B_OK)
+		vnode.Keep();
+
+	return status;
 }
 
 
@@ -487,6 +500,5 @@ FileSystemVisitor::_PushAttributeDirectory(Inode* inode)
 	if (_AlreadyPushed(inode->Attributes()))
 		return DuplicateDirectoryFound(inode->Attributes(), inode, NULL);
 
-	_AcquireAndPush(inode->Attributes());
-	return B_OK;
+	return _AcquireAndPush(inode->Attributes());
 }

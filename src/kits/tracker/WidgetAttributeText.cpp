@@ -133,6 +133,14 @@ TruncStringBase(BString* outString, const char* inString, int32 length,
 	// the right StringWidth gets picked up for BView x BPoseView
 	// for max speed and flexibility
 
+	if (view == NULL) {
+		// Without a view there is nothing to measure with: keep the whole
+		// string. SetupEditing() of the rating and checkbox columns does
+		// this to get the plain value text.
+		*outString = inString;
+		return 0;
+	}
+
 	// a standard ellipsis inserting fitting algorithm
 	if (view->StringWidth(inString, length) <= width)
 		*outString = inString;

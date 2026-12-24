@@ -547,7 +547,13 @@ MediaAddonServer::_ScanAddOnFlavors(BMediaAddOn* addon)
 	// update the cached flavor count, get oldflavorcount and newflavorcount
 
 	InfoMap::iterator found = fInfoMap.find(addonID);
-	ASSERT(found != fInfoMap.end());
+	if (found == fInfoMap.end()) {
+		// _AddOnRemoved() erased the entry, but an instance that could not
+		// be unloaded then may still announce flavors
+		ERROR("MediaAddonServer::_ScanAddOnFlavors: no entry for add-on %"
+			B_PRId32 "\n", addonID);
+		return;
+	}
 
 	AddOnInfo& info = found->second;
 	int32 oldFlavorCount = info.flavor_count;
@@ -850,7 +856,11 @@ MediaAddonServer::_ReleaseWithdrawnFlavors(AddOnInfo& info)
 void
 MediaAddonServer::_PutAddonIfPossible(AddOnInfo& info)
 {
-	if (info.addon && info.active_flavors.empty()) {
+	// An add-on without flavors stays loaded: it may be watching for its
+	// hardware (as usb_webcam does), and only a loaded instance can report
+	// a found device with NotifyFlavorChange(). Unloaded, it would never
+	// publish anything again until the media services restart.
+	if (info.addon && info.active_flavors.empty() && info.flavor_count > 0) {
 		gDormantNodeManager->PutAddOn(info.id);
 		info.addon = NULL;
 	}
@@ -969,7 +979,15 @@ MediaAddonServer::_AddOnRemoved(ino_t fileNode)
 		oldFlavorCount = info.flavor_count;
 
 		_DestroyInstantiatedFlavors(info);
-		_PutAddonIfPossible(info);
+
+		// Unlike _PutAddonIfPossible(), release the add-on even when it
+		// has no flavors: its file is gone, so keeping it loaded to watch
+		// for hardware would leak the image, and a leftover instance
+		// reporting a found device would look up the entry erased below.
+		if (info.addon != NULL && info.active_flavors.empty()) {
+			gDormantNodeManager->PutAddOn(info.id);
+			info.addon = NULL;
+		}
 
 		if (info.addon) {
 			ERROR("MediaAddonServer::_AddOnRemoved: couldn't unload addon "

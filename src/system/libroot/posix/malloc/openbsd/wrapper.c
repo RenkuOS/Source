@@ -118,6 +118,26 @@ mimmutable(void* address, size_t length)
 /* memory mapping */
 
 
+/*!	Like malloc_mmap(), but does not zero pages that the pages allocator
+	recycled. \a cleared is set to whether the pages are known to be zero.
+*/
+static void*
+malloc_mmap_uncleared(size_t length, int flags, uint8* cleared)
+{
+	void* address = NULL;
+	status_t status;
+
+	length = (length + (B_PAGE_SIZE - 1)) & ~(B_PAGE_SIZE - 1);
+
+	status = __allocate_pages(&address, length, flags, cleared);
+	if (status != B_OK) {
+		__set_errno(status);
+		return MAP_FAILED;
+	}
+	return address;
+}
+
+
 static void*
 malloc_mmap(void* address, size_t length, int protection, int flags, int fd, off_t offset)
 {

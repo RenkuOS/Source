@@ -33,6 +33,10 @@ static const char* const kShortUsage =
 static const char* const kLongUsage =
 	"Usage: %program% %command% <repo-name>\n"
 	"Drops (i.e. removes) the repository with the given name.\n"
+	"\n"
+	"Options:\n"
+	"  -y, --yes\n"
+	"    Non-interactive mode. Drop the repository without asking.\n"
 	"\n";
 
 
@@ -53,7 +57,7 @@ DropRepoCommand::Execute(int argc, const char* const* argv)
 		};
 
 		opterr = 0; // don't print errors
-		int c = getopt_long(argc, (char**)argv, "hu", sLongOptions, NULL);
+		int c = getopt_long(argc, (char**)argv, "hy", sLongOptions, NULL);
 		if (c == -1)
 			break;
 

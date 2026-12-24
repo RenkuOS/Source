@@ -708,6 +708,26 @@ BrowserWindow::~BrowserWindow()
 void
 BrowserWindow::DispatchMessage(BMessage* message, BHandler* target)
 {
+	if (_IsShutDown()) {
+		// QuitRequested() has already shut down all tabs, and the window only
+		// waits for its _QUIT_ message. Input events that were queued before
+		// that have no page to act on anymore: drop them.
+		switch (message->what) {
+			case B_KEY_DOWN:
+			case B_UNMAPPED_KEY_DOWN:
+			case B_KEY_UP:
+			case B_UNMAPPED_KEY_UP:
+			case B_MODIFIERS_CHANGED:
+			case B_MOUSE_DOWN:
+			case B_MOUSE_UP:
+			case B_MOUSE_MOVED:
+			case B_MOUSE_WHEEL_CHANGED:
+				return;
+		}
+		BWebWindow::DispatchMessage(message, target);
+		return;
+	}
+
 	const char* bytes;
 	int32 modifierKeys;
 	if ((message->what == B_KEY_DOWN || message->what == B_UNMAPPED_KEY_DOWN)
@@ -811,6 +831,13 @@ BrowserWindow::DispatchMessage(BMessage* message, BHandler* target)
 void
 BrowserWindow::MessageReceived(BMessage* message)
 {
+	if (_IsShutDown()) {
+		// Commands posted before QuitRequested() shut down all tabs would act
+		// on a current web view that no longer exists.
+		BWebWindow::MessageReceived(message);
+		return;
+	}
+
 	switch (message->what) {
 		case OPEN_LOCATION:
 			_ShowInterface(true);
@@ -1899,6 +1926,13 @@ BrowserWindow::_TabGroupShouldBeVisible() const
 {
 	return (fShowTabsIfSinglePageOpen || fTabManager->CountTabs() > 1)
 		&& (fVisibleInterfaceElements & INTERFACE_ELEMENT_TABS) != 0;
+}
+
+
+bool
+BrowserWindow::_IsShutDown() const
+{
+	return CurrentWebView() == NULL && fTabManager->CountTabs() == 0;
 }
 
 

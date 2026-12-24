@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Kuruluyor…
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		RenkuOS Kur penceresini kapatmadan önce Disk İzlencesi penceresini kapatın.
 No optional packages available.	PackagesView		İsteğe bağlı paket yok.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Bu işletim sistemi, Be Dosya Sistemi kullanan bir bölüntüye kurulmalı; ancak sisteminizde böyle bir bölüntü yok.
 The mount point could not be retrieved.	InstallProgress		Bağlama noktası bulunup getirilemedi.
 <none>	InstallerWindow	No partition available	<yok>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Kurulum tamamlandı. Önyükleme dilimi “%s” konumuna yazıldı. Bilgisayarı yeniden başlatmak için “Yeniden başlat”a tıklayın veya başka bir kurulum için yeni bir hedef bölüm seçin.

@@ -12,10 +12,12 @@
 
 #include <algorithm>
 
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include "driver.h"
 #include "hda_codec_defs.h"
+#include "hda_cs8409.h"
 
 
 //#define TRACE_HDA_VERBS
@@ -58,8 +60,16 @@
 #define HDA_QUIRK_NOTCSEL				0x0008
 #define HDA_QUIRK_NO_64BITDMA			0x0010
 #define HDA_QUIRK_NOINIT_MISCBDCGE		0x0020
+#define HDA_QUIRK_PIO_COMMANDS			0x0040
+#define HDA_QUIRK_INTEL_LINK			0x0080
 #define HDA_QUIRKS_AMD \
 	(HDA_QUIRK_SNOOP | HDA_QUIRK_NOTCSEL | HDA_QUIRK_NO_64BITDMA)
+// Intel ACE 2.x/3.x audio (Lunar Lake and later) without the DSP: send verbs
+// through the immediate command registers, as the CORB is not to be used on
+// these, and check the HDA link setup the DSP firmware would otherwise do.
+#define HDA_QUIRKS_INTEL_ACE \
+	(HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE | HDA_QUIRK_PIO_COMMANDS \
+		| HDA_QUIRK_INTEL_LINK)
 
 
 
@@ -90,6 +100,7 @@ static const struct {
 	{ PCI_VENDOR_INTEL, 0x490d, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
 	{ PCI_VENDOR_INTEL, 0x4b55, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
 	{ PCI_VENDOR_INTEL, 0x4b58, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
+	{ PCI_VENDOR_INTEL, 0x4d28, HDA_QUIRKS_INTEL_ACE },
 	{ PCI_VENDOR_INTEL, 0x4d55, HDA_QUIRK_SNOOP },
 	{ PCI_VENDOR_INTEL, 0x4dc8, HDA_QUIRK_SNOOP },
 	{ PCI_VENDOR_INTEL, 0x4f90, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
@@ -128,6 +139,8 @@ static const struct {
 	{ PCI_VENDOR_INTEL, 0xa2f0, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
 	{ PCI_VENDOR_INTEL, 0xa348, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
 	{ PCI_VENDOR_INTEL, 0xa3f0, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
+	{ PCI_VENDOR_INTEL, 0xe328, HDA_QUIRKS_INTEL_ACE },
+	{ PCI_VENDOR_INTEL, 0xe428, HDA_QUIRKS_INTEL_ACE },
 	{ PCI_VENDOR_INTEL, 0xf0c8, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
 	{ PCI_VENDOR_INTEL, 0xf1c8, HDA_QUIRK_SNOOP | HDA_QUIRK_NOINIT_MISCBDCGE },
 	{ PCI_VENDOR_ATI, 0x437b, HDA_QUIRKS_AMD },
@@ -392,6 +405,11 @@ hda_interrupt_handler(hda_controller* controller)
 						release_sem_etc(codec->unsol_response_sem, 1,
 							B_DO_NOT_RESCHEDULE);
 						handled = B_INVOKE_SCHEDULER;
+						continue;
+					}
+					if (controller->pio_commands) {
+						// Solicited responses are read from the immediate
+						// response register; nobody waits for this one.
 						continue;
 					}
 					if (codec->response_count >= MAX_CODEC_RESPONSES) {
@@ -670,15 +688,174 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 	controller->rirb_read_pos = 1;
 	controller->corb_write_pos = 0;
 
-	// Gentlemen, start your engines...
-	controller->ReadModifyWrite8(HDAC_CORB_CONTROL,
-		HDAC_CORB_CONTROL_MASK,
-		CORB_CONTROL_RUN | CORB_CONTROL_MEMORY_ERROR_INTR);
+	// Gentlemen, start your engines... In immediate command mode, the CORB
+	// stays stopped; the RIRB still receives unsolicited responses.
+	if (!controller->pio_commands) {
+		controller->ReadModifyWrite8(HDAC_CORB_CONTROL,
+			HDAC_CORB_CONTROL_MASK,
+			CORB_CONTROL_RUN | CORB_CONTROL_MEMORY_ERROR_INTR);
+	}
 	controller->ReadModifyWrite8(HDAC_RIRB_CONTROL,
 		HDAC_RIRB_CONTROL_MASK,
 		RIRB_CONTROL_DMA_ENABLE | RIRB_CONTROL_OVERRUN_INTR
 		| RIRB_CONTROL_RESPONSE_INTR);
 
+	return B_OK;
+}
+
+
+/*!	Returns the register offset of the Intel extended capability structure
+	\a id, or 0 if the controller does not list it.
+*/
+static uint32
+find_intel_capability(hda_controller* controller, uint32 id)
+{
+	const uint32 registersSize
+		= controller->pci_info.u.h0.base_register_sizes[0];
+	uint32 offset = controller->Read16(HDAC_CAPABILITY_LIST);
+
+	// The list is short; the limit only guards against a looping chain
+	for (int32 i = 0; i < 16; i++) {
+		if (offset == 0 || (offset & 3) != 0 || offset + 8 > registersSize)
+			return 0;
+
+		uint32 header = controller->Read32(offset);
+		if (header == 0xffffffff)
+			return 0;
+		if (CAPABILITY_HEADER_ID(header) == id)
+			return offset;
+
+		offset = CAPABILITY_HEADER_NEXT(header);
+	}
+
+	return 0;
+}
+
+
+/*!	Prepares the link of an Intel ACE controller (Lunar Lake and later) for
+	use without the audio DSP. Without a DSP driver, nobody else does this:
+	- the stream DMA engines must not be handed to the DSP (PPCTL.GPROCEN),
+	  as a firmware or a previous OS might have left them;
+	- the HDA link must not run with the 6 MHz sync clock it may come up with.
+	  Like Linux' snd_hda_intel, this picks another clock the link supports,
+	  which can only be changed while the link is powered down.
+	Anything not recognized is left alone.
+*/
+static void
+init_intel_link(hda_controller* controller)
+{
+	uint32 pipe = find_intel_capability(controller,
+		CAPABILITY_ID_PROCESSING_PIPE);
+	if (pipe != 0) {
+		uint32 control = controller->Read32(pipe + HDAC_PP_CONTROL);
+		if ((control & PP_CONTROL_DSP_OWNS_DMA) != 0) {
+			dprintf("hda: stream DMA was owned by the DSP (PPCTL 0x%"
+				B_PRIx32 "), taking it back\n", control);
+			controller->Write32(pipe + HDAC_PP_CONTROL,
+				control & ~PP_CONTROL_DSP_OWNS_DMA);
+		}
+	}
+
+	uint32 multiLink = find_intel_capability(controller,
+		CAPABILITY_ID_MULTI_LINK);
+	if (multiLink == 0) {
+		dprintf("hda: no multi-link capability\n");
+		return;
+	}
+
+	const uint32 linkControl = multiLink + HDAC_ML_LINK0 + HDAC_ML_LINK_CONTROL;
+	uint32 capabilities = controller->Read32(
+		multiLink + HDAC_ML_LINK0 + HDAC_ML_LINK_CAP);
+	uint32 control = controller->Read32(linkControl);
+	dprintf("hda: HDA link: LCAP 0x%" B_PRIx32 ", LCTL 0x%" B_PRIx32
+		", LOSIDV 0x%" B_PRIx32 "\n", capabilities, control,
+		controller->Read32(multiLink + HDAC_ML_LINK0
+			+ HDAC_ML_LINK_OUTPUT_STREAMS));
+
+	if ((capabilities & ML_LINK_CAP_ALTERNATE) != 0
+		|| (control & ML_LINK_CONTROL_SCF_MASK) != 0) {
+		return;
+	}
+
+	// A power transition in progress must not be interfered with
+	if (((control & ML_LINK_CONTROL_SPA) != 0)
+			!= ((control & ML_LINK_CONTROL_CPA) != 0)) {
+		return;
+	}
+
+	// LCAP bit n tells whether SCF value n is supported: 1 = 12 MHz,
+	// 2 = 24 MHz, 3 = 48 MHz, 4 = 96 MHz, 5 = 192 MHz. 24 MHz is the HDA
+	// bit clock, so it is tried first.
+	static const uint32 kClocks[] = { 2, 3, 1, 4, 5 };
+	uint32 clock = 0;
+	for (size_t i = 0; i < B_COUNT_OF(kClocks); i++) {
+		if ((capabilities & (1 << kClocks[i])) != 0) {
+			clock = kClocks[i];
+			break;
+		}
+	}
+	if (clock == 0)
+		return;
+
+	controller->Write32(linkControl, control & ~ML_LINK_CONTROL_SPA);
+	bool down = wait_for_bits<32>(controller, linkControl,
+		ML_LINK_CONTROL_CPA, false, 10, 50);
+	snooze(100);
+	if (down)
+		control = (control & ~ML_LINK_CONTROL_SCF_MASK) | clock;
+	else
+		dprintf("hda: HDA link did not power down, keeping its clock\n");
+
+	controller->Write32(linkControl, control | ML_LINK_CONTROL_SPA);
+	if (!wait_for_bits<32>(controller, linkControl, ML_LINK_CONTROL_CPA,
+			true, 10, 50)) {
+		dprintf("hda: HDA link did not power up\n");
+	}
+	snooze(100);
+
+	dprintf("hda: HDA link: LCTL now 0x%" B_PRIx32 "\n",
+		controller->Read32(linkControl));
+}
+
+
+/*!	Sends \a verb through the immediate command interface (instead of the
+	CORB) and waits for the codec's response. The caller must hold
+	\c controller->pio_lock.
+*/
+static status_t
+send_verb_immediate(hda_controller* controller, corb_t verb, uint32* response)
+{
+	// A codec answers within two link frames (about 42 us); this is generous
+	const int32 kTimeout = 1000;
+
+	for (int32 i = 0; (controller->Read16(HDAC_IMMEDIATE_STATUS)
+			& IMMEDIATE_STATUS_BUSY) != 0; i++) {
+		if (i >= kTimeout) {
+			dprintf("hda: immediate command interface stays busy\n");
+			return B_BUSY;
+		}
+		spin(1);
+	}
+
+	// Drop a stale response, then issue the command
+	controller->Write16(HDAC_IMMEDIATE_STATUS, IMMEDIATE_STATUS_VALID);
+	controller->Write32(HDAC_IMMEDIATE_COMMAND, verb);
+	controller->Write16(HDAC_IMMEDIATE_STATUS, IMMEDIATE_STATUS_BUSY);
+
+	for (int32 i = 0; (controller->Read16(HDAC_IMMEDIATE_STATUS)
+			& IMMEDIATE_STATUS_VALID) == 0; i++) {
+		if (i >= kTimeout) {
+			dprintf("hda: no response to verb 0x%08" B_PRIx32 "\n", verb);
+			return B_TIMED_OUT;
+		}
+		spin(1);
+	}
+
+	uint32 value = controller->Read32(HDAC_IMMEDIATE_RESPONSE);
+	controller->Write16(HDAC_IMMEDIATE_STATUS, IMMEDIATE_STATUS_VALID);
+
+	if (response != NULL)
+		*response = value;
 	return B_OK;
 }
 
@@ -1034,6 +1211,24 @@ hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses, uint32 count)
 	hda_controller* controller = codec->controller;
 	uint32 sent = 0;
 
+	if (controller->pio_commands) {
+		status_t status = B_OK;
+		mutex_lock(&controller->pio_lock);
+		for (uint32 i = 0; i < count && status == B_OK; i++) {
+			TRACE_VERBS("send_verb: (%02x:%02x.%x:%u) cmd 0x%08" B_PRIx32
+				"\n", controller->pci_info.bus, controller->pci_info.device,
+				controller->pci_info.function, codec->addr, verbs[i]);
+			status = send_verb_immediate(controller, verbs[i],
+				responses != NULL ? &responses[i] : NULL);
+		}
+		mutex_unlock(&controller->pio_lock);
+		return status;
+	}
+
+	// Threads that send at the same time would take the same CORB entries
+	// and each other's responses.
+	MutexLocker locker(controller->verb_lock);
+
 	codec->response_count = 0;
 
 	while (sent < count) {
@@ -1269,6 +1464,13 @@ hda_hw_init(hda_controller* controller)
 		goto reset_failed;
 	}
 
+	if ((quirks & HDA_QUIRK_INTEL_LINK) != 0)
+		init_intel_link(controller);
+
+	controller->pio_commands = (quirks & HDA_QUIRK_PIO_COMMANDS) != 0;
+	if (controller->pio_commands)
+		dprintf("hda: sending verbs as immediate commands\n");
+
 	// Setup CORB/RIRB/DMA POS
 	status = init_corb_rirb_pos(controller, quirks);
 	if (status != B_OK) {
@@ -1370,6 +1572,8 @@ hda_hw_stop(hda_controller* controller)
 	// Power off the audio functions
 	for (uint32 index = 0; index < controller->active_codec->num_audio_groups; index++) {
 		hda_audio_group* audioGroup = controller->active_codec->audio_groups[index];
+		// A client may close the device without stopping first.
+		hda_cs8409_playback_stop(audioGroup);
 		corb_t verb = MAKE_VERB(audioGroup->codec->addr, audioGroup->widget.node_id,
 			VID_SET_POWER_STATE, 3);
 		hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
