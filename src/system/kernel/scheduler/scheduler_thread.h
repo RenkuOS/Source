@@ -271,15 +271,7 @@ ThreadData::CancelPenalty()
 	fPriorityPenalty = 0;
 	fAdditionalPenalty = 0;
 
-	// Called when a thread slept long enough and when its priority is set:
-	// with the sleeper penalty off, it starts over in full in both cases.
-	bool hadAdditionalPenalty = false;
-	if (!gSleeperPenalty) {
-		hadAdditionalPenalty = fAdditionalPenalty != 0;
-		fAdditionalPenalty = 0;
-	}
-
-	if (oldPenalty != 0 || hadAdditionalPenalty) {
+	if (oldPenalty != 0) {
 		TRACE("cancelling thread %ld penalty\n", fThread->id);
 		_ComputeEffectivePriority();
 	}
