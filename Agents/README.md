@@ -15,7 +15,7 @@ disagree, the documents win.
 | Path | What it does |
 | :--- | :--- |
 | `skills/strict-code-reviewer/` | Pre-PR review of C/C++ changes: memory and lifetimes, ABI, locking and interrupts, security, architecture, and the `REVIEW.md` gates. `references/renkuos-pr-checklist.md` holds the defect catalog; `scripts/pr-preflight.sh` checks size, commits, and style locally. |
-| `skills/security-reviewer/` | Defensive security audit by subsystem. `references/linux-cve-patterns-for-renku.md` maps recent Linux kernel CVE classes to RenkuOS and Haiku primitives. |
+| `skills/security-reviewer/` | Defensive security audit by subsystem. `references/kernel-vuln-patterns.md` ranks kernel bug classes from Linux CVEs by severity, FreeBSD and OpenBSD advisories, and known exploited bugs, and maps them to RenkuOS; `scripts/refresh-cve-sources.py` refreshes its tables. |
 | `skills/cpp-tdd/` | Test-first workflow for C/C++ changes with the tree's test harnesses. |
 | `rules/` | Two short always-on rules: a preference for test-first work with hypothesis-driven debugging, and DRY/KISS/SOLID. |
 
