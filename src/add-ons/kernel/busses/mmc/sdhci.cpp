@@ -1014,6 +1014,28 @@ sync_dma_buffer(phys_addr_t address, size_t size, bool isWrite)
 #endif
 
 
+/*!	Whether one ADMA2 descriptor table can describe all of the ranges. */
+bool
+SdhciBus::_FitsDescriptorTable(const generic_io_vec* vecs, uint32 vecCount)
+{
+	const uint32 maxDescriptors = B_PAGE_SIZE / sizeof(adma2_descriptor);
+	uint32 count = 0;
+	for (uint32 i = 0; i < vecCount; i++) {
+		const uint64 base = vecs[i].base;
+		const uint64 length = vecs[i].length;
+		if ((base & 3) != 0 || (length & 3) != 0
+			|| base + length > 0x100000000ULL) {
+			return false;
+		}
+		count += (length + kAdma2MaxTransferLength - 1)
+			/ kAdma2MaxTransferLength;
+		if (count > maxDescriptors)
+			return false;
+	}
+	return count > 0;
+}
+
+
 /*!	Runs one data command and its data phase.
 	\a physical is used for DMA. For PIO, the data is copied from/to \a buffer
 	if it is not NULL (kernel address), and from/to \a physical otherwise.
@@ -1026,8 +1048,8 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 {
 	// With ADMA2, the data may also be given as a list of physical ranges
 	// (\a vecs) instead of \a physical: one descriptor table covers them all,
-	// and the whole list is a single command. B_NOT_SUPPORTED means that the
-	// ranges cannot be described that way, and that the command was not sent.
+	// and the whole list is a single command. The caller checked it with
+	// _FitsDescriptorTable(), before any command for it (CMD23) was sent.
 	if (vecs != NULL && dataMode != kDataModeAdma2)
 		return B_BAD_VALUE;
 
@@ -1941,7 +1963,8 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 		generic_size_t total = 0;
 		for (uint32 i = 0; i < vecCount; i++)
 			total += vecs[i].length;
-		if (vecCount > 1 && total == length && length / kBlockSize <= 0xffff) {
+		if (vecCount > 1 && total == length && length / kBlockSize <= 0xffff
+			&& _FitsDescriptorTable(vecs, vecCount)) {
 			uint32 argument = offset / (offsetAsSectors ? kBlockSize : 1);
 			// One command now moves up to 32 MiB, and a slow card writes only
 			// a few MB/s: allow a second per MiB on top.
@@ -1950,23 +1973,15 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 			status_t status = _TransferBlocks(isWrite, argument,
 				offsetAsSectors ? 1 : kBlockSize, length / kBlockSize,
 				fDataMode, fStopMode, 0, NULL, timeout, vecs, vecCount);
-			static int32 sGatherLogCount = 0;
-			if (atomic_add(&sGatherLogCount, 1) < 3) {
-				TRACE_ALWAYS("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32
-					" ranges as one ADMA2 transfer: %s\n",
-					isWrite ? "write" : "read", length, vecCount,
+			if (status != B_OK) {
+				ERROR("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32
+					" ranges at %" B_PRIdOFF " failed: %s\n",
+					isWrite ? "write" : "read", length, vecCount, offset,
 					strerror(status));
 			}
-			if (status == B_OK)
-				return B_OK;
-			if (status != B_NOT_SUPPORTED) {
-				ERROR("%s of %" B_PRIuGENADDR " bytes in %" B_PRIu32 " ranges at %"
-					B_PRIdOFF " failed: %s\n", isWrite ? "write" : "read",
-					length, vecCount, offset, strerror(status));
-				return status;
-			}
-			// the ranges did not fit the descriptor table: one by one
+			return status;
 		}
+		// else the ranges go one by one
 	}
 
 	while (length > 0) {

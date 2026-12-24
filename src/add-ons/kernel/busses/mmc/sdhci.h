@@ -137,6 +137,9 @@ class SdhciBus {
 			status_t			_SendDataCommand(uint8 command,
 									uint32 argument, uint16 transferMode,
 									uint32* _response);
+	static	bool				_FitsDescriptorTable(
+									const generic_io_vec* vecs,
+									uint32 vecCount);
 			status_t			_TransferChunk(uint8 command,
 									uint32 argument, uint32 blockCount,
 									uint32 blockSize, bool isWrite,
