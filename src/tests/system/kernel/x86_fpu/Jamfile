@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+
 SubDir HAIKU_TOP src tests system kernel x86_fpu ;
 
 # Tests for the 32-bit x86 kernel, which has to keep the x87 registers of
