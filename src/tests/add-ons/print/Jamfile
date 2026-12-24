@@ -5,4 +5,5 @@ SubDir HAIKU_TOP src tests add-ons print ;
 #SubInclude HAIKU_TOP src tests add-ons print pcl6 ;
 SubInclude HAIKU_TOP src tests add-ons print pdf ;
 SubInclude HAIKU_TOP src tests add-ons print ppd ;
+SubInclude HAIKU_TOP src tests add-ons print save_as_pdf ;
 SubInclude HAIKU_TOP src tests add-ons print transports ;
