@@ -14,8 +14,9 @@
 
 	- Settings: /boot/home/config/settings/kernel/drivers/intel_xe contains
 	  "enabled true". The driver then binds on every boot; "mode adopt",
-	  "mode takeover" or "mode auto" select the scanout mode (default adopt;
-	  takeover only runs when "takeover" or "auto" is given).
+	  "mode own", "mode takeover" or "mode auto" select the scanout mode
+	  (default adopt; our own scanout only runs when one of the others is
+	  given).
 	  The arm file is ignored and left alone.
 	- Arm file (a one-shot gate for testing new builds): INTEL_XE_ARM_FILE
 	  exists. The first open of a boot renames it before any register
@@ -53,7 +54,7 @@ bool gEnabledBySettings;
 arm_request gSettingsRequest = ARM_ADOPT;
 
 static char* sDeviceNames[2];
-static const char* const kRequestNames[] = { "auto", "adopt", "takeover" };
+const char* const kArmRequestNames[] = { "auto", "adopt", "takeover", "own" };
 
 
 //!	Reads the driver settings file; returns whether it enables the driver.
@@ -70,6 +71,8 @@ read_settings(arm_request* _request)
 	const char* mode = get_driver_parameter(handle, "mode", "adopt", "adopt");
 	if (strcmp(mode, "takeover") == 0)
 		*_request = ARM_TAKEOVER;
+	else if (strcmp(mode, "own") == 0)
+		*_request = ARM_OWN;
 	else if (strcmp(mode, "auto") == 0)
 		*_request = ARM_AUTO;
 	else if (strcmp(mode, "adopt") != 0)
@@ -121,7 +124,7 @@ init_hardware(void)
 	gEnabledBySettings = read_settings(&gSettingsRequest);
 	if (gEnabledBySettings) {
 		TRACE("enabled by settings (mode %s)\n",
-			kRequestNames[gSettingsRequest]);
+			kArmRequestNames[gSettingsRequest]);
 		return B_OK;
 	}
 

@@ -22,19 +22,21 @@
 
 
 #define INTEL_XE_ACCELERANT_NAME	"intel_xe.accelerant"
-#define INTEL_XE_ABI_VERSION		2
+#define INTEL_XE_ABI_VERSION		3
 
 //! One-shot arm file: without it the driver publishes no device.
 #define INTEL_XE_ARM_FILE			"/boot/home/config/settings/intel_xe_arm"
 //! The arm file is renamed to this on the first open of a boot.
 #define INTEL_XE_ARM_FILE_USED		"/boot/home/config/settings/intel_xe_arm.used"
-//! Arm file contents (first word) selecting the scanout mode: "takeover",
-//! or "auto" (take over if a free GGTT range can be identified, adopt
-//! otherwise). Anything else, including an empty file, means "adopt", so
-//! takeover only runs when it is asked for.
+//! Arm file contents (first word) selecting the scanout mode: "own" (our
+//! buffer in a GGTT range claimed by policy, falling back to adopt),
+//! "takeover", or "auto" (take over if a free GGTT range can be identified
+//! by its contents, adopt otherwise). Anything else, including an empty
+//! file, means "adopt", so our own scanout only runs when it is asked for.
 #define INTEL_XE_ARM_ADOPT			"adopt"
 #define INTEL_XE_ARM_TAKEOVER		"takeover"
 #define INTEL_XE_ARM_AUTO			"auto"
+#define INTEL_XE_ARM_OWN			"own"
 
 //! How the frame buffer is provided.
 enum {
@@ -63,6 +65,14 @@ enum {
 	INTEL_XE_SET_BRIGHTNESS,
 	//! out: uint32 brightness in per mille
 	INTEL_XE_GET_BRIGHTNESS,
+	//! in: uint32 INTEL_XE_PATTERN_*. Draws colour bars into memory only
+	//! (no register access), to show which buffer is scanned out.
+	INTEL_XE_DRAW_TEST_PATTERN,
+};
+
+enum {
+	INTEL_XE_PATTERN_OUR_BUFFER = 0,		//!< ours; only when taken over
+	INTEL_XE_PATTERN_FIRMWARE_BUFFER = 1,	//!< the firmware's buffer
 };
 
 

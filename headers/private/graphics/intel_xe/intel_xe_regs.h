@@ -70,6 +70,16 @@
 #define XE_GGTT_PTE_PAT1			((uint64)1 << 53)
 #define XE_GGTT_PTE_ADDR_MASK		((uint64)0x000ffffffffff000)
 
+/*!	The part of the GGTT that Linux xe manages as the driver's own on display
+	20+ (xe_ggtt.c xe_ggtt_init_early()): from the WOPCM size (LNL_WOPCM_SIZE,
+	xe_wopcm.c) up to GUC_GGTT_TOP (regs/xe_gtt_defs.h). xe overwrites all
+	of it with its scratch entry on every boot (xe_ggtt_initial_clear()), so
+	the firmware hands it over unused; the firmware's own scanout surface
+	may still sit inside it, or above GUC_GGTT_TOP as on Wildcat Lake.
+*/
+#define XE_GGTT_DRIVER_START		(8 * 1024 * 1024)
+#define XE_GGTT_DRIVER_END			0xfee00000u
+
 /*!	GGTT windows (2 MiB of GGTT address space = 512 entries = one page of
 	the entry array each) sampled to learn which value the firmware left in
 	unused entries (0, or a scratch page entry as xe_ggtt_clear() writes).
@@ -180,6 +190,10 @@ static const uint32 kXeGgttSampleWindows[] = {
 #define XE_PLANE_SURF_1				0x7019c
 #define XE_PLANE_OFFSET_1			0x701a4
 #define XE_PLANE_SURFLIVE_1			0x701ac
+#define XE_PLANE_STRIDE_N			0x100	// plane n+1 = plane n + 0x100
+#define XE_PIPE_PLANES				5		// plane 1 + 4 sprites (ver >= 13)
+#define XE_CUR_CTL_A				0x70080	// intel_cursor_regs.h
+#define XE_CUR_MODE_MASK			0x27
 #define XE_PIPE_STRIDE				0x1000
 
 #define XE_PLANE_CTL_ENABLE			(1u << 31)

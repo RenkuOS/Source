@@ -5,3 +5,7 @@ UsePrivateHeaders [ FDirName graphics intel_xe ] ;
 Application xe_dump :
 	xe_dump.cpp
 	;
+
+Application xe_pattern :
+	xe_pattern.cpp
+	;

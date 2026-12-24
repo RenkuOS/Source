@@ -67,6 +67,10 @@ struct intel_xe_info {
 	uint64			fb_stolen;			//!< GSM-relative address
 	uint32			fb_ggtt;
 	uint32			fb_pages;
+	//! Own mode: the GGTT range was claimed by policy, not by content; the
+	//! entries found there are kept here and written back on release.
+	bool			policy_range;
+	uint64*			saved_ptes;
 	area_id			fb_area;			//!< ours, or the firmware's in adopt
 	uint8*			fb;
 	bool			taken_over;
@@ -85,7 +89,10 @@ enum arm_request {
 	ARM_AUTO,
 	ARM_ADOPT,
 	ARM_TAKEOVER,
+	ARM_OWN,
 };
+
+extern const char* const kArmRequestNames[];
 
 //! Set by init_hardware() when the settings file enables the driver; the
 //! arm file is then neither required nor consumed.
@@ -98,6 +105,7 @@ void		intel_xe_uninit(intel_xe_info& info);
 status_t	intel_xe_takeover(intel_xe_info& info);
 status_t	intel_xe_set_brightness(intel_xe_info& info, uint32 perMille);
 status_t	intel_xe_get_brightness(intel_xe_info& info, uint32* _perMille);
+status_t	intel_xe_draw_test_pattern(intel_xe_info& info, uint32 target);
 
 
 #endif	/* INTEL_XE_DRIVER_H */

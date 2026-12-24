@@ -26,7 +26,22 @@
 accelerant_info* gInfo;
 
 
-//!	Common to the primary accelerant and its clones.
+static status_t
+clone_frame_buffer(void)
+{
+	area_info info;
+	if (ioctl(gInfo->device, INTEL_XE_CLONE_FRAME_BUFFER, &info,
+			sizeof(info)) != 0)
+		return B_ERROR;
+	gInfo->frame_buffer_area = info.area;
+	gInfo->frame_buffer = info.address;
+	return B_OK;
+}
+
+
+//!	Common to the primary accelerant and its clones. Clones also map the
+//!	frame buffer; the primary does that after the takeover, which may change
+//!	which buffer is scanned out.
 static status_t
 init_common(int device, bool isClone)
 {
@@ -53,11 +68,9 @@ init_common(int device, bool isClone)
 	if (gInfo->shared_info->abi_version != INTEL_XE_ABI_VERSION)
 		return B_BAD_VALUE;
 
-	area_info info;
-	if (ioctl(device, INTEL_XE_CLONE_FRAME_BUFFER, &info, sizeof(info)) != 0)
+	if (isClone && clone_frame_buffer() != B_OK)
 		return B_ERROR;
-	gInfo->frame_buffer_area = info.area;
-	gInfo->frame_buffer = info.address;
+			// the deleters release the shared info clone and gInfo
 
 	gInfo->shared_info_area = sharedDeleter.Detach();
 	infoDeleter.Detach();
@@ -116,6 +129,8 @@ intel_xe_init_accelerant(int device)
 	status = intel_xe_create_mode_list();
 	if (status == B_OK)
 		status = ioctl(device, INTEL_XE_TAKEOVER, NULL, 0) == 0 ? B_OK : errno;
+	if (status == B_OK)
+		status = clone_frame_buffer();
 	if (status != B_OK) {
 		syslog(LOG_ERR, "intel_xe.accelerant: takeover failed: %s\n",
 			strerror(status));

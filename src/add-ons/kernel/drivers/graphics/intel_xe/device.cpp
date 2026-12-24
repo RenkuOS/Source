@@ -20,8 +20,8 @@ static bool sArmConsumed;
 static arm_request sArmRequest = ARM_ADOPT;
 
 
-//!	First word of the arm file: "takeover", "auto", or anything else, which
-//!	includes an empty file, means adopt.
+//!	First word of the arm file: "own", "takeover", "auto", or anything else,
+//!	which includes an empty file, means adopt.
 static arm_request
 read_arm_request()
 {
@@ -38,6 +38,8 @@ read_arm_request()
 		return ARM_TAKEOVER;
 	if (strncmp(buffer, INTEL_XE_ARM_AUTO, strlen(INTEL_XE_ARM_AUTO)) == 0)
 		return ARM_AUTO;
+	if (strncmp(buffer, INTEL_XE_ARM_OWN, strlen(INTEL_XE_ARM_OWN)) == 0)
+		return ARM_OWN;
 	return ARM_ADOPT;
 }
 
@@ -59,9 +61,8 @@ consume_arm_file()
 	}
 	_kern_sync();
 	sArmConsumed = true;
-	static const char* kRequest[] = { "auto", "adopt", "takeover" };
 	TRACE("arm file consumed (%s), next boot stays on the framebuffer "
-		"driver\n", kRequest[sArmRequest]);
+		"driver\n", kArmRequestNames[sArmRequest]);
 	return B_OK;
 }
 
@@ -168,6 +169,18 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_ADDRESS;
 			mutex_lock(&gLock);
 			status_t status = intel_xe_set_brightness(*info, perMille);
+			mutex_unlock(&gLock);
+			return status;
+		}
+
+		case INTEL_XE_DRAW_TEST_PATTERN:
+		{
+			uint32 target;
+			if (length < sizeof(uint32)
+				|| user_memcpy(&target, buffer, sizeof(uint32)) != B_OK)
+				return B_BAD_ADDRESS;
+			mutex_lock(&gLock);
+			status_t status = intel_xe_draw_test_pattern(*info, target);
 			mutex_unlock(&gLock);
 			return status;
 		}

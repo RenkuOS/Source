@@ -38,6 +38,13 @@
 	scratch page entry, as xe_ggtt_clear() does); we learn it by sampling
 	(find_free_pte()) and write it back when we release our range.
 
+	Own mode claims its GGTT range by policy instead (prepare_own()): the
+	lowest suitably aligned range of the part Linux xe manages as the
+	driver's own (XE_GGTT_DRIVER_START..XE_GGTT_DRIVER_END) that does not
+	overlap the firmware's surface. The entries found there are saved, never
+	interpreted, and written back on release. The firmware's own range is
+	never written or freed.
+
 	Derived from Linux v7.4 (MIT): the initial plane readout and takeover of
 	drivers/gpu/drm/i915/display/skl_universal_plane.c
 	(skl_get_initial_plane_config()) and drivers/gpu/drm/xe/display/
@@ -49,6 +56,7 @@
 
 #include "driver.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include <boot_item.h>
@@ -167,12 +175,15 @@ write_pte(intel_xe_info& info, uint32 ggttOffset, uint64 value)
 }
 
 
-//!	Gives our range back: unused value as found (xe_ggtt_clear()).
+//!	Gives our range back: the entries as found (own mode), or the unused
+//!	value (takeover mode, as xe_ggtt_clear() does).
 static void
 release_ptes(intel_xe_info& info)
 {
-	for (uint32 i = 0; i < info.fb_pages; i++)
-		write_pte(info, info.fb_ggtt + i * B_PAGE_SIZE, info.free_pte);
+	for (uint32 i = 0; i < info.fb_pages; i++) {
+		write_pte(info, info.fb_ggtt + i * B_PAGE_SIZE,
+			info.saved_ptes != NULL ? info.saved_ptes[i] : info.free_pte);
+	}
 	read_pte(info, info.fb_ggtt);
 }
 
@@ -569,6 +580,126 @@ prepare_takeover(intel_xe_info& info)
 }
 
 
+/*!	Prepares own mode (reads only): our buffer in stolen memory and a GGTT
+	range chosen by policy, not by its contents. Refuses unless plane 1 of
+	pipe A is the only thing the display engine scans out, so that nothing
+	else can be using a GGTT range we claim.
+*/
+static status_t
+prepare_own(intel_xe_info& info)
+{
+	// Planes 2-5 and the cursor of pipe A must be off ...
+	for (uint32 plane = 1; plane < XE_PIPE_PLANES; plane++) {
+		uint32 control = read32(info,
+			XE_PLANE_CTL_1 + plane * XE_PLANE_STRIDE_N);
+		if ((control & XE_PLANE_CTL_ENABLE) != 0) {
+			TRACE("own: plane %" B_PRIu32 " of pipe A is enabled\n",
+				plane + 1);
+			return B_BUSY;
+		}
+	}
+	if ((read32(info, XE_CUR_CTL_A) & XE_CUR_MODE_MASK) != 0) {
+		TRACE("own: the cursor of pipe A is enabled\n");
+		return B_BUSY;
+	}
+	// ... and pipes B and C must not run (checked only if their wells are
+	// on; with the well off the pipe cannot run).
+	uint32 wells = read32(info, XE_PWR_WELL_CTL1)
+		| read32(info, XE_PWR_WELL_CTL2);
+	static const uint32 kPipeWells[] = { XE_PW_IDX_PW_B, XE_PW_IDX_PW_C };
+	for (uint32 pipe = 1; pipe < 3; pipe++) {
+		if ((wells & XE_PWR_WELL_CTL_STATE(kPipeWells[pipe - 1])) == 0
+			|| (pipe == 2
+				&& (wells & XE_PWR_WELL_CTL_STATE(XE_PW_IDX_PW_2)) == 0))
+			continue;
+		if ((read32(info, XE_TRANSCONF + pipe * XE_PIPE_STRIDE)
+				& XE_TRANSCONF_ENABLE) != 0) {
+			TRACE("own: pipe %c is running\n", 'A' + (char)pipe);
+			return B_BUSY;
+		}
+	}
+
+	info.fb_pages = info.gop_pages;
+	uint64 bytes = (uint64)info.fb_pages * B_PAGE_SIZE;
+	status_t status = info.stolen.Allocate(bytes, XE_PLANE_LINEAR_ALIGNMENT,
+		&info.fb_stolen);
+	if (status != B_OK) {
+		TRACE("own: not enough stolen memory\n");
+		return status;
+	}
+
+	// The lowest aligned range of the driver's part of the GGTT that does
+	// not overlap the firmware's surface.
+	uint64 aligned = (bytes + XE_PLANE_LINEAR_ALIGNMENT - 1)
+		& ~(uint64)(XE_PLANE_LINEAR_ALIGNMENT - 1);
+	uint64 gopStart = info.gop_ggtt;
+	uint64 gopEnd = gopStart + (uint64)info.gop_pages * B_PAGE_SIZE;
+	uint64 start = XE_GGTT_DRIVER_START;
+	if (start < gopEnd && start + aligned > gopStart) {
+		start = (gopEnd + XE_PLANE_LINEAR_ALIGNMENT - 1)
+			& ~(uint64)(XE_PLANE_LINEAR_ALIGNMENT - 1);
+	}
+	if (start + aligned > XE_GGTT_DRIVER_END) {
+		TRACE("own: no room for %" B_PRIu64 " bytes in the driver's GGTT\n",
+			bytes);
+		return B_NO_MEMORY;
+	}
+
+	info.saved_ptes = (uint64*)malloc(sizeof(uint64) * info.fb_pages);
+	if (info.saved_ptes == NULL)
+		return B_NO_MEMORY;
+	for (uint32 i = 0; i < info.fb_pages; i++)
+		info.saved_ptes[i] = read_pte(info, start + (uint64)i * B_PAGE_SIZE);
+
+	info.fb_ggtt = (uint32)start;
+	info.policy_range = true;
+	return B_OK;
+}
+
+
+//!	Undoes a prepared takeover/own setup that was never scanned out.
+static void
+forget_own_buffer(intel_xe_info& info)
+{
+	free(info.saved_ptes);
+	info.saved_ptes = NULL;
+	info.policy_range = false;
+	info.fb_ggtt = 0;
+	info.fb_pages = 0;
+	info.fb_stolen = 0;
+	info.stolen.Reset();
+}
+
+
+//!	Maps the buffer the current scanout mode uses and describes it in the
+//!	shared info.
+static status_t
+map_scanout_buffer(intel_xe_info& info)
+{
+	// Takeover/own: our buffer. Adopt: the firmware's own buffer, the same
+	// memory the kernel console already draws into.
+	bool ours = info.scanout_mode == INTEL_XE_SCANOUT_TAKEOVER;
+	uint64 stolen = ours ? info.fb_stolen : info.gop_stolen;
+	uint32 pages = ours ? info.fb_pages : info.gop_pages;
+	info.fb_area = map_physical_memory("intel_xe frame buffer",
+		info.bar2_base + stolen, (size_t)pages * B_PAGE_SIZE,
+		B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&info.fb);
+	if (info.fb_area < 0)
+		return info.fb_area;
+
+	if (info.shared != NULL) {
+		intel_xe_shared_info& shared = *info.shared;
+		shared.scanout_mode = info.scanout_mode;
+		shared.ggtt_offset = ours ? info.fb_ggtt : info.gop_ggtt;
+		shared.stolen_offset = (uint32)stolen;
+		shared.frame_buffer_size = pages * B_PAGE_SIZE;
+		shared.frame_buffer_physical = info.bar2_base + stolen;
+	}
+	return B_OK;
+}
+
+
 /*!	First open: map, capture, choose the scanout mode, allocate. Reads
 	registers but writes none.
 */
@@ -591,9 +722,12 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 
 	info.fb_area = -1;
 	info.shared_area = -1;
+	info.shared = NULL;
 	info.taken_over = false;
 	info.scanout_mode = INTEL_XE_SCANOUT_ADOPT;
 	info.free_pte = 0;
+	info.saved_ptes = NULL;
+	info.policy_range = false;
 	info.fb_ggtt = 0;
 	info.fb_pages = 0;
 	info.fb_stolen = 0;
@@ -607,35 +741,28 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	uint32 bytesPerRow;
 	status = capture_state(info, mode, bytesPerRow);
 
-	// Policy: adopt unless takeover was asked for. "takeover" takes over or
-	// refuses; "auto" takes over if a free GGTT range can be identified and
-	// adopts otherwise.
-	if (status == B_OK && request != ARM_ADOPT) {
+	// Policy: adopt unless our own scanout was asked for. "own" claims a
+	// GGTT range by policy and adopts if that is not possible; "takeover"
+	// takes over or refuses; "auto" takes over if a free GGTT range can be
+	// identified by its contents and adopts otherwise.
+	if (status == B_OK && request == ARM_OWN) {
+		if (prepare_own(info) == B_OK)
+			info.scanout_mode = INTEL_XE_SCANOUT_TAKEOVER;
+		else {
+			TRACE("own: not possible, adopting\n");
+			forget_own_buffer(info);
+		}
+	} else if (status == B_OK && request != ARM_ADOPT) {
 		if (prepare_takeover(info) == B_OK)
 			info.scanout_mode = INTEL_XE_SCANOUT_TAKEOVER;
 		else if (request == ARM_TAKEOVER)
 			status = B_BUSY;
-		else {
-			info.fb_ggtt = 0;
-			info.fb_pages = 0;
-			info.fb_stolen = 0;
-			info.stolen.Reset();
-		}
+		else
+			forget_own_buffer(info);
 	}
 
-	if (status == B_OK) {
-		// Takeover: our buffer. Adopt: the firmware's own buffer, the same
-		// memory the kernel console already draws into.
-		bool takeover = info.scanout_mode == INTEL_XE_SCANOUT_TAKEOVER;
-		uint64 stolen = takeover ? info.fb_stolen : info.gop_stolen;
-		uint32 pages = takeover ? info.fb_pages : info.gop_pages;
-		info.fb_area = map_physical_memory("intel_xe frame buffer",
-			info.bar2_base + stolen, (size_t)pages * B_PAGE_SIZE,
-			B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
-			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&info.fb);
-		if (info.fb_area < 0)
-			status = info.fb_area;
-	}
+	if (status == B_OK)
+		status = map_scanout_buffer(info);
 	if (status == B_OK) {
 		info.shared_area = create_area("intel_xe shared info",
 			(void**)&info.shared, B_ANY_KERNEL_ADDRESS,
@@ -668,7 +795,11 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 		= (takeover ? info.fb_pages : info.gop_pages) * B_PAGE_SIZE;
 	shared.frame_buffer_physical = info.bar2_base + shared.stolen_offset;
 
-	if (takeover) {
+	if (takeover && info.policy_range) {
+		TRACE("ready (own): our surface GGTT 0x%08" B_PRIx32 " (claimed by "
+			"policy) -> stolen 0x%" B_PRIx64 " (%" B_PRIu32 " pages), not yet "
+			"scanned out\n", info.fb_ggtt, info.fb_stolen, info.fb_pages);
+	} else if (takeover) {
 		TRACE("ready (takeover): our surface GGTT 0x%08" B_PRIx32 " -> stolen "
 			"0x%" B_PRIx64 " (%" B_PRIu32 " pages), unused entries 0x%016"
 			B_PRIx64 ", not yet scanned out\n", info.fb_ggtt, info.fb_stolen,
@@ -718,11 +849,13 @@ intel_xe_uninit(intel_xe_info& info)
 		delete_area(info.shared_area);
 		info.shared_area = -1;
 	}
+	info.shared = NULL;
 	if (info.mmio_area >= 0) {
 		delete_area(info.mmio_area);
 		info.mmio_area = -1;
 	}
-	info.stolen.Reset();
+	forget_own_buffer(info);
+	info.scanout_mode = INTEL_XE_SCANOUT_ADOPT;
 }
 
 
@@ -732,15 +865,10 @@ intel_xe_uninit(intel_xe_info& info)
 	and size stay as they are. Undoes itself if the new surface does not
 	latch.
 */
-status_t
-intel_xe_takeover(intel_xe_info& info)
+static status_t
+do_takeover(intel_xe_info& info, bool& _clean)
 {
-	if (info.scanout_mode == INTEL_XE_SCANOUT_ADOPT) {
-		TRACE("adopt: scanning out the firmware buffer, display untouched\n");
-		return B_OK;
-	}
-	if (info.taken_over)
-		return B_OK;
+	_clean = true;
 
 	// Nothing may have changed since open.
 	REQUIRE(read32(info, XE_PLANE_SURF_1) == info.gop_plane_surf
@@ -749,7 +877,7 @@ intel_xe_takeover(intel_xe_info& info)
 		&& read32(info, XE_PLANE_CTL_1) == info.gop_plane_ctl
 		&& (read32(info, XE_DC_STATE_EN) & XE_DC_STATE_EN_UPTO_MASK) == 0,
 		"pipe A changed since open\n");
-	for (uint32 i = 0; i < info.fb_pages; i++) {
+	for (uint32 i = 0; i < info.fb_pages && !info.policy_range; i++) {
 		REQUIRE(read_pte(info, info.fb_ggtt + i * B_PAGE_SIZE)
 				== info.free_pte, "our GGTT range got used\n");
 	}
@@ -789,6 +917,10 @@ intel_xe_takeover(intel_xe_info& info)
 		write_register(info, XE_PLANE_SURF_1, info.gop_plane_surf);
 		if (wait_for_live_surface(info, info.gop_ggtt))
 			release_ptes(info);
+		else {
+			TRACE("firmware surface did not latch either\n");
+			_clean = false;
+		}
 		return B_TIMED_OUT;
 	}
 
@@ -801,6 +933,84 @@ intel_xe_takeover(intel_xe_info& info)
 	TRACE("takeover: surface GGTT 0x%08" B_PRIx32 " -> 0x%08" B_PRIx32
 		" (stolen 0x%" B_PRIx64 "), console follows\n", info.gop_ggtt,
 		info.fb_ggtt, info.fb_stolen);
+	return B_OK;
+}
+
+
+/*!	Starts scanning out the buffer the mode chose. In own mode a failure that
+	left the display as the firmware had it falls back to adopt mode, so the
+	accelerant still gets a working frame buffer; it clones the frame buffer
+	only after this call.
+*/
+status_t
+intel_xe_takeover(intel_xe_info& info)
+{
+	if (info.scanout_mode == INTEL_XE_SCANOUT_ADOPT) {
+		TRACE("adopt: scanning out the firmware buffer, display untouched\n");
+		return B_OK;
+	}
+	if (info.taken_over)
+		return B_OK;
+
+	bool clean;
+	status_t status = do_takeover(info, clean);
+	if (status == B_OK || !info.policy_range || !clean)
+		return status;
+
+	TRACE("own: %s, display untouched, falling back to adopt\n",
+		strerror(status));
+	vm_change_clones_to_null_areas(info.fb_area);
+	delete_area(info.fb_area);
+	info.fb_area = -1;
+	info.scanout_mode = INTEL_XE_SCANOUT_ADOPT;
+	forget_own_buffer(info);
+	return map_scanout_buffer(info);
+}
+
+
+//!	Colour bars into memory only: ours (if scanned out) or the firmware's.
+status_t
+intel_xe_draw_test_pattern(intel_xe_info& info, uint32 target)
+{
+	static const uint32 kBars[] = {
+		0xffffff, 0xffff00, 0x00ffff, 0x00ff00,
+		0xff00ff, 0xff0000, 0x0000ff, 0x000000
+	};
+	const display_mode& mode = info.shared->current_mode;
+	uint32 bytesPerRow = info.shared->bytes_per_row;
+	uint32 left = 64, top = 64, barWidth = 64, height = 256;
+	if ((uint32)mode.virtual_width < left + barWidth * B_COUNT_OF(kBars)
+		|| (uint32)mode.virtual_height < top + height)
+		return B_BAD_VALUE;
+
+	uint8* base;
+	area_id area = -1;
+	if (target == INTEL_XE_PATTERN_OUR_BUFFER) {
+		if (!info.taken_over)
+			return B_NOT_ALLOWED;
+		base = info.fb;
+	} else if (target == INTEL_XE_PATTERN_FIRMWARE_BUFFER) {
+		area = map_physical_memory("intel_xe firmware frame buffer",
+			info.bar2_base + info.gop_stolen,
+			(size_t)info.gop_pages * B_PAGE_SIZE,
+			B_ANY_KERNEL_ADDRESS | B_WRITE_COMBINING_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&base);
+		if (area < 0)
+			return area;
+	} else
+		return B_BAD_VALUE;
+
+	for (uint32 y = top; y < top + height; y++) {
+		uint32* row = (uint32*)(base + (size_t)y * bytesPerRow);
+		for (uint32 x = left; x < left + barWidth * B_COUNT_OF(kBars); x++)
+			row[x] = kBars[(x - left) / barWidth];
+	}
+	memory_write_barrier();
+	if (area >= 0)
+		delete_area(area);
+
+	TRACE("test pattern drawn into the %s buffer\n",
+		target == INTEL_XE_PATTERN_OUR_BUFFER ? "our" : "firmware");
 	return B_OK;
 }
 
