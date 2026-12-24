@@ -50,6 +50,31 @@ copy_address(const sockaddr& address)
 }
 
 
+/*!	Allocates an entry for interface \a name with \a flags, and puts it at
+	the head of the list in \a previous.
+*/
+static struct ifaddrs*
+_add_ifaddrs(const char* name, uint32 flags, struct ifaddrs** previous)
+{
+	struct ifaddrs* current = new(std::nothrow) ifaddrs();
+	if (current == NULL) {
+		errno = B_NO_MEMORY;
+		return NULL;
+	}
+
+	current->ifa_next = *previous;
+	*previous = current;
+
+	current->ifa_name = strdup(name);
+	current->ifa_flags = flags;
+	current->ifa_addr = NULL;
+	current->ifa_netmask = NULL;
+	current->ifa_dstaddr = NULL;
+	current->ifa_data = NULL;
+	return current;
+}
+
+
 static int
 _getifaddrs(int domain, struct ifaddrs** previous)
 {
@@ -96,35 +121,68 @@ _getifaddrs(int domain, struct ifaddrs** previous)
 	ifreq* end = (ifreq*)(buffer.Get() + config.ifc_len);
 
 	while (interfaces < end) {
-		struct ifaddrs* current = new(std::nothrow) ifaddrs();
-		if (current == NULL) {
-			errno = B_NO_MEMORY;
-			return -1;
-		}
-
-		// Chain this interface with the next one
-		current->ifa_next = *previous;
-		*previous = current;
-
-		current->ifa_name = strdup(interfaces[0].ifr_name);
-		current->ifa_addr = copy_address(interfaces[0].ifr_addr);
-		current->ifa_netmask = NULL;
-		current->ifa_dstaddr = NULL;
-		current->ifa_data = NULL;
+		const char* name = interfaces[0].ifr_name;
 
 		ifreq request;
-		strlcpy(request.ifr_name, interfaces[0].ifr_name, IF_NAMESIZE);
-
+		strlcpy(request.ifr_name, name, IF_NAMESIZE);
+		uint32 flags = 0;
 		if (ioctl(socket.Get(), SIOCGIFFLAGS, &request, sizeof(struct ifreq))
 				== 0)
-			current->ifa_flags = request.ifr_flags;
-		if (ioctl(socket.Get(), SIOCGIFNETMASK, &request, sizeof(struct ifreq))
-				== 0) {
-			current->ifa_netmask = copy_address(request.ifr_mask);
+			flags = request.ifr_flags;
+
+		// SIOCGIFCONF only reports the first address of each interface, but
+		// getifaddrs() has to list them all, like on other platforms. The
+		// interface keeps the addresses of all families in one list, so
+		// skip the others.
+		bool found = false;
+		strlcpy(request.ifr_name, name, IF_NAMESIZE);
+		if (domain != AF_LINK
+			&& ioctl(socket.Get(), B_SOCKET_COUNT_ALIASES, &request,
+				sizeof(struct ifreq)) == 0) {
+			// Walk backwards, so that the list keeps the address order
+			for (int32 index = request.ifr_count - 1; index >= 0; index--) {
+				ifaliasreq alias;
+				memset(&alias, 0, sizeof(alias));
+				strlcpy(alias.ifra_name, name, IF_NAMESIZE);
+				alias.ifra_index = index;
+				if (ioctl(socket.Get(), B_SOCKET_GET_ALIAS, &alias,
+						sizeof(struct ifaliasreq)) != 0
+					|| alias.ifra_addr.ss_family != domain) {
+					// Wrong family, or removed since it was counted
+					continue;
+				}
+
+				struct ifaddrs* current = _add_ifaddrs(name, flags, previous);
+				if (current == NULL)
+					return -1;
+
+				current->ifa_addr = copy_address((sockaddr&)alias.ifra_addr);
+				current->ifa_netmask
+					= copy_address((sockaddr&)alias.ifra_mask);
+				current->ifa_dstaddr
+					= copy_address((sockaddr&)alias.ifra_destination);
+				found = true;
+			}
 		}
-		if (ioctl(socket.Get(), SIOCGIFDSTADDR, &request, sizeof(struct ifreq))
-				== 0) {
-			current->ifa_dstaddr = copy_address(request.ifr_dstaddr);
+
+		if (!found) {
+			// The link address, or no address of this family: keep the
+			// single entry SIOCGIFCONF gave for the interface
+			struct ifaddrs* current = _add_ifaddrs(name, flags, previous);
+			if (current == NULL)
+				return -1;
+
+			current->ifa_addr = copy_address(interfaces[0].ifr_addr);
+
+			strlcpy(request.ifr_name, name, IF_NAMESIZE);
+			if (ioctl(socket.Get(), SIOCGIFNETMASK, &request,
+					sizeof(struct ifreq)) == 0) {
+				current->ifa_netmask = copy_address(request.ifr_mask);
+			}
+			if (ioctl(socket.Get(), SIOCGIFDSTADDR, &request,
+					sizeof(struct ifreq)) == 0) {
+				current->ifa_dstaddr = copy_address(request.ifr_dstaddr);
+			}
 		}
 
 		// Move on to next interface
