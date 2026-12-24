@@ -12,6 +12,8 @@ SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
 SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;
 SimpleTest thread_affinity_other : thread_affinity_other.cpp ;
+SimpleTest thread_affinity_pinned_test : thread_affinity_pinned_test.cpp ;
+SimpleTest thread_affinity_smt_test : thread_affinity_smt_test.cpp ;
 
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;

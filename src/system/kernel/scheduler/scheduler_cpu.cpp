@@ -159,6 +159,35 @@ CoreEntry::PeekThread() const
 }
 
 
+/*!	Returns the thread of the highest priority in the run queue of the core
+	that \a cpu may run. The core's threads may run on all of its CPUs,
+	except those with a CPU mask that has only some of them, which the
+	other CPUs of the core have to leave alone. (A thread whose mask has
+	none of the core's CPUs is taken, as before: reschedule() moves it to a
+	core of its mask as soon as it runs.)
+	The run queue must be locked.
+*/
+ThreadData*
+CoreEntry::PeekThread(int32 cpu) const
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	ThreadData* thread = fRunQueue.PeekMaximum();
+	if (thread == NULL || fCPUCount <= 1 || thread->MayRunOn(cpu))
+		return thread;
+
+	ThreadRunQueue::ConstIterator iterator = fRunQueue.GetConstIterator();
+	while (iterator.HasNext()) {
+		thread = iterator.Next();
+		if (thread->MayRunOn(cpu)
+			|| !thread->GetCPUMask().Matches(fCPUSet)) {
+			return thread;
+		}
+	}
+	return NULL;
+}
+
+
 ThreadData*
 CPUEntry::PeekThread() const
 {
@@ -231,7 +260,7 @@ CPUEntry::ChooseNextThread(ThreadData* oldThread, bool putAtBack)
 
 	CoreRunQueueLocker coreLocker(fCore);
 
-	ThreadData* sharedThread = fCore->PeekThread();
+	ThreadData* sharedThread = fCore->PeekThread(fCPUNumber);
 	if (sharedThread == NULL && pinnedThread == NULL && oldThread == NULL)
 		return NULL;
 
