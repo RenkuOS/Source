@@ -14,10 +14,21 @@
 	file as it was, and that the sizes below them behave as before: what
 	fits is done, what does not fit into memory fails with ENOMEM.
 
-	Usage: ramfs_size_limit_test [below | limit] [directory on a ramfs volume]
+	Attributes are kept the same way, but start in a small buffer, and on
+	a kernel where size_t has 32 bits an attribute of 4 GiB and a few bytes
+	was taken for one of a few bytes: a write at a position just below
+	4 GiB went to the kernel heap in front of that buffer. The attribute
+	part writes at such positions and checks that the data can be read back
+	from where it was written, or that the write fails for lack of memory
+	and leaves the attribute alone. DO NOT RUN THAT PART ON A 32-BIT KERNEL
+	WITHOUT THE FIX: there it overwrites kernel memory.
+
+	Usage: ramfs_size_limit_test [below | limit | attribute]
+		[directory on a ramfs volume]
 	The directory defaults to /var/shared_memory, which is one on every
 	system. With "below", only the sizes below the limit are tried, with
-	"limit" only those at the limit.
+	"limit" only those at the limit, with "attribute" only the attribute.
+	Without, everything.
 	Exit status: 0 pass, 1 fail, 2 skipped (not a ramfs volume).
 */
 
@@ -30,7 +41,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <fs_attr.h>
 #include <fs_info.h>
+#include <TypeConstants.h>
 #include <OS.h>
 
 
@@ -193,6 +206,141 @@ test_limit(int fd, off_t size, const char* mode)
 }
 
 
+/*!	Writes \a length bytes to the attribute at \a position. If that
+	works, the bytes must be there, with zeros in front of them, and the
+	attribute must end behind them. If memory does not suffice for an
+	attribute of that size, it must be as it was.
+*/
+static void
+check_attribute_write(int fd, off_t position, size_t length, int mustWork)
+{
+	static const char* const kAttribute = "ramfs_size_limit_test:data";
+	char data[128];
+	char buffer[128];
+	char what[128];
+	struct attr_info info;
+	off_t oldSize;
+	ssize_t result;
+	size_t i;
+
+	for (i = 0; i < sizeof(data); i++)
+		data[i] = 'a' + i % 26;
+
+	// -1: there is no such attribute yet. fs_write_attr() at position 0
+	// replaces the attribute, which comes to the same.
+	oldSize = position != 0 && fs_stat_attr(fd, kAttribute, &info) == 0
+		? info.size : -1;
+
+	printf("attribute write of %lu bytes at %lld\n", (unsigned long)length,
+		(long long)position);
+	fflush(stdout);
+	errno = 0;
+	result = fs_write_attr(fd, kAttribute, B_RAW_TYPE, position, data,
+		length);
+
+	if (result < 0) {
+		snprintf(what, sizeof(what), "it fails with ENOMEM%s",
+			mustWork ? ", but must work" : "");
+		check(errno == ENOMEM && !mustWork, what, errno);
+		errno = 0;
+		if (oldSize < 0) {
+			check(fs_stat_attr(fd, kAttribute, &info) != 0
+				|| info.size == 0, "and has not made the attribute larger",
+				0);
+		} else {
+			check(fs_stat_attr(fd, kAttribute, &info) == 0
+				&& info.size == oldSize, "and has left the attribute alone",
+				errno);
+		}
+		return;
+	}
+
+	check(result == (ssize_t)length, "it writes all of the bytes", errno);
+	errno = 0;
+	check(fs_stat_attr(fd, kAttribute, &info) == 0
+		&& info.size == (position + (off_t)length > oldSize
+			? position + (off_t)length : oldSize),
+		"the attribute ends behind them, or where it ended", errno);
+
+	memset(buffer, 'x', sizeof(buffer));
+	errno = 0;
+	result = fs_read_attr(fd, kAttribute, B_RAW_TYPE, position, buffer,
+		length);
+	check(result == (ssize_t)length && memcmp(buffer, data, length) == 0,
+		"the bytes are read back from there", errno);
+
+	// the 16 bytes in front, if they are new as well
+	if (position - 16 >= (oldSize < 0 ? 0 : oldSize)) {
+		memset(buffer, 'x', sizeof(buffer));
+		errno = 0;
+		result = fs_read_attr(fd, kAttribute, B_RAW_TYPE, position - 16,
+			buffer, 16);
+		for (i = 0; i < 16 && buffer[i] == 0; i++)
+			;
+		check(result == 16 && i == 16, "with zeros in front of them", errno);
+	}
+}
+
+
+static void
+test_attribute(int fd)
+{
+	static const char* const kAttribute = "ramfs_size_limit_test:data";
+	struct attr_info info;
+	char block[128];
+	off_t size;
+
+	memset(block, 'x', sizeof(block));
+	printf("attribute\n");
+	fs_remove_attr(fd, kAttribute);
+
+	// in the small buffer, and beyond what a small buffer holds
+	check_attribute_write(fd, 0, 80, 1);
+	check_attribute_write(fd, 100, 80, 1);
+	check_attribute_write(fd, 2000, 80, 1);
+	check_attribute_write(fd, MEGABYTE, 80, 1);
+	check_attribute_write(fd, 40, 80, 1);
+
+	// a new attribute, written just below, across and at 4 GiB at once:
+	// the sizes that do not fit into 32 bits
+	fs_remove_attr(fd, kAttribute);
+	check_attribute_write(fd, ((off_t)1 << 32) - 64, 80, 0);
+	fs_remove_attr(fd, kAttribute);
+	check_attribute_write(fd, ((off_t)1 << 32) - 4096, 80, 0);
+	fs_remove_attr(fd, kAttribute);
+	check_attribute_write(fd, (off_t)1 << 32, 80, 0);
+	fs_remove_attr(fd, kAttribute);
+	check_attribute_write(fd, ((off_t)1 << 32) - 64, 64, 0);
+
+	// and the same on an attribute that has data in its small buffer
+	fs_remove_attr(fd, kAttribute);
+	check_attribute_write(fd, 0, 80, 1);
+	check_attribute_write(fd, ((off_t)1 << 32) - 64, 80, 0);
+	check_attribute_write(fd, ((off_t)1 << 40) - 16, 100, 0);
+	check_attribute_write(fd, 0, 80, 1);
+
+	// the limits of the file sizes hold for attributes as well
+	errno = 0;
+	size = fs_stat_attr(fd, kAttribute, &info) == 0 ? info.size : -1;
+	check(fs_write_attr(fd, kAttribute, B_RAW_TYPE, MAX_OFFSET - 99, block, 100)
+			< 0 && errno == EFBIG,
+		"an attribute write that ends beyond the largest off_t fails with "
+			"EFBIG", errno);
+	errno = 0;
+	check(fs_write_attr(fd, kAttribute, B_RAW_TYPE, MAX_SIZE - 99, block, 100)
+			< 0 && errno == EFBIG,
+		"an attribute write that ends beyond what ramfs accepts fails with "
+			"EFBIG", errno);
+	errno = 0;
+	check(fs_stat_attr(fd, kAttribute, &info) == 0 && info.size == size,
+		"the attribute is unchanged", errno);
+
+	errno = 0;
+	check(fs_remove_attr(fd, kAttribute) == 0, "removing the attribute works",
+		errno);
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -202,6 +350,7 @@ main(int argc, char** argv)
 	fs_info fsInfo;
 	int below = 1;
 	int limit = 1;
+	int attribute = 1;
 	int smallFD;
 	int largeFD;
 	off_t largeSize = 16 * (off_t)sizeof(block);
@@ -209,16 +358,23 @@ main(int argc, char** argv)
 
 	if (argc > 1 && strcmp(argv[1], "below") == 0) {
 		limit = 0;
+		attribute = 0;
 		argc--;
 		argv++;
 	} else if (argc > 1 && strcmp(argv[1], "limit") == 0) {
 		below = 0;
+		attribute = 0;
+		argc--;
+		argv++;
+	} else if (argc > 1 && strcmp(argv[1], "attribute") == 0) {
+		below = 0;
+		limit = 0;
 		argc--;
 		argv++;
 	}
 	if (argc > 2) {
-		fprintf(stderr, "usage: ramfs_size_limit_test [below | limit] "
-			"[directory on a ramfs volume]\n");
+		fprintf(stderr, "usage: ramfs_size_limit_test [below | limit | "
+			"attribute] [directory on a ramfs volume]\n");
 		return 2;
 	}
 	if (argc == 2)
@@ -272,6 +428,9 @@ main(int argc, char** argv)
 		test_limit(smallFD, strlen(kText), "small");
 		test_limit(largeFD, largeSize, "large");
 	}
+
+	if (attribute)
+		test_attribute(smallFD);
 
 	if (below && limit) {
 		// and everything still works
