@@ -42,5 +42,6 @@ Security fixes for PDFium arrive with Chrome's releases.
 
 ## Origin
 
-The patches, the files in `gn`, and the script come from the R5 Operating
-System (`distro/pdfium` of r5-operating-system/r5os, MIT).
+The files in `gn`, the script, and the patches come from the R5 Operating
+System (`distro/pdfium` of r5-operating-system/r5os, MIT), except
+`pdfium-export-static.patch`. Each file names its source.

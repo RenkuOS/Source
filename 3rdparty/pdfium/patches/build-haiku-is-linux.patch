@@ -1,3 +1,10 @@
+SPDX-License-Identifier: MIT
+
+Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+	distro/pdfium/patches/build-haiku-is-linux.patch
+	Changed: only the comments in the added lines.
+Ported-from-license: MIT
+
 diff --git a/build_config.h b/build_config.h
 index 0e3bcb4..9e54f98 100644
 --- a/build_config.h

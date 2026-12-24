@@ -1,3 +1,9 @@
+SPDX-License-Identifier: MIT
+
+Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+	distro/pdfium/patches/pdfium-allocator-compare-const.patch
+Ported-from-license: MIT
+
 diff --git a/core/fxcrt/fx_memory_wrappers.h b/core/fxcrt/fx_memory_wrappers.h
 index 0bd5e5f..5266835 100644
 --- a/core/fxcrt/fx_memory_wrappers.h

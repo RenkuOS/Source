@@ -2,6 +2,10 @@
 # Copyright 2026 R5 Operating System Contributors
 # Modifications Copyright 2026 Akakor
 #
+# Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+#	distro/pdfium/gn/toolchain/BUILD.gn
+# Ported-from-license: MIT
+#
 # RenkuOS's cross compiler as a GN toolchain: PDFium is built as target_os
 # "linux" (POSIX, ELF), with GCC.
 
