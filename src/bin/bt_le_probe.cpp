@@ -7,18 +7,23 @@
 	\brief Reads the Bluetooth Low Energy capabilities of an h2 HCI controller
 		and lists the LE devices advertising near it.
 
-	bluetooth_server cannot carry this: it answers only the commands it knows
-	(an unknown Command Complete gets no reply at all), and it does not pass
-	LE Meta events on. The tool therefore does what the server does: it
-	creates the kernel's event port, opens the transport device, sends
-	commands with ISSUE_BT_COMMAND and reads the events from the port. The
-	port has one reader and the device one opener, so bluetooth_server must
-	not run at the same time; the tool refuses to start when it finds the
-	port.
+	With bluetooth_server running, the commands go through it
+	(BT_MSG_HANDLE_SIMPLE_REQUEST answers any command with its return
+	parameters) and the LE events come from it (BT_START_WATCHING_LE); the
+	server has set up LE already. Without it, the tool does what the server
+	does: it creates the kernel's event port, opens the transport device,
+	sends commands with ISSUE_BT_COMMAND, reads the events from the port and
+	sets the event masks for LE itself. The port has one reader and the
+	device one opener, so the server must not start meanwhile.
+
+	-c connects to a device (LE Create Connection), reads its LE features,
+	exchanges the ATT MTU on the ATT fixed channel (an L2CAP socket) and
+	disconnects.
 
 	The controller keeps its state when the device is closed, so the tool
-	always stops scanning and puts back the event masks bluetooth_server
-	uses before it exits, also on SIGINT, SIGTERM and SIGHUP.
+	always stops scanning, ends its connection and puts back the event masks
+	bluetooth_server uses before it exits, also on SIGINT, SIGTERM and
+	SIGHUP.
 */
 
 
@@ -29,16 +34,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <ByteOrder.h>
+#include <Looper.h>
+#include <Message.h>
+#include <Messenger.h>
 #include <OS.h>
 
+#include <bluetooth/bluetooth.h>
 #include <bluetooth/HCI/btHCI.h>
 #include <bluetooth/HCI/btHCI_command.h>
 #include <bluetooth/HCI/btHCI_event.h>
 #include <bluetooth/HCI/btHCI_transport.h>
+#include <bluetooth/L2CAP/btL2CAP.h>
+
+#include <bluetoothserver_p.h>
 
 
 //! The event mask libbluetooth's LocalDevice and bluetooth_server set.
@@ -52,6 +67,22 @@ static const uint16 kScanWindow = 0x0030;
 static const uint16 kUuidHid = 0x1812;
 static const uint16 kCompanyLogitech = 0x01DA;
 static const int32 kMaxDevices = 64;
+static const bigtime_t kServerTimeout = 3000000;
+static const bigtime_t kConnectTimeout = 10000000;
+static const uint16 kNoHandle = 0xffff;
+//! what -c asks for: 30 to 50 ms, no latency, 5 s supervision timeout
+static const uint16 kConnectionIntervalMin = 0x0018;
+static const uint16 kConnectionIntervalMax = 0x0028;
+static const uint16 kSupervisionTimeout = 0x01f4;
+//! ATT (Core 5.4, Vol 3, Part F, 3.4)
+static const uint16 kATTMTU = 247;
+static const uint8 kATTErrorResponse = 0x01;
+static const uint8 kATTExchangeMTURequest = 0x02;
+static const uint8 kATTExchangeMTUResponse = 0x03;
+static const uint8 kATTHandleValueIndication = 0x1d;
+static const uint8 kATTHandleValueConfirmation = 0x1e;
+static const uint8 kATTRequestNotSupported = 0x06;
+static const uint8 kLESubeventConnectionUpdateComplete = 0x03;
 
 struct le_device {
 	uint8		address_type;
@@ -78,6 +109,11 @@ static bigtime_t sScanStart = 0;
 static le_device sDevices[kMaxDevices];
 static int32 sDeviceCount = 0;
 static int32 sDevicesNotStored = 0;
+static bool sServerMode = false;
+static BMessenger sServer;
+static BLooper* sForwarder = NULL;
+static bool sConnecting = false;
+static uint16 sConnectionHandle = kNoHandle;
 
 
 static uint16
@@ -389,6 +425,14 @@ HandleEvent(const uint8* event, size_t size)
 	const uint8* params = event + HCI_EVENT_HDR_SIZE;
 	size_t length = event[1];
 
+	if (code == HCI_EVENT_DISCONNECTION_COMPLETE && length >= 4) {
+		uint16 handle = Read16(params + 1) & 0x0fff;
+		printf("  disconnection complete: handle %#x, status 0x%02x, reason "
+			"0x%02x\n", handle, params[0], params[3]);
+		if (params[0] == 0 && handle == sConnectionHandle)
+			sConnectionHandle = kNoHandle;
+		return;
+	}
 	if (code != HCI_EVENT_LE_META) {
 		if (code == HCI_EVENT_CMD_COMPLETE && length >= 3) {
 			printf("  late Command Complete for opcode 0x%04x\n",
@@ -403,6 +447,17 @@ HandleEvent(const uint8* event, size_t size)
 	switch (params[0]) {
 		case HCI_LE_SUBEVENT_ADVERTISING_REPORT:
 			HandleAdvertisingReport(params + 1, length - 1);
+			break;
+
+		case kLESubeventConnectionUpdateComplete:
+			// status, handle, interval, latency, supervision timeout
+			if (length >= 10) {
+				printf("  connection update: status 0x%02x, handle %#x, "
+					"interval %.2f ms, latency %u, supervision timeout %u ms\n",
+					params[1], Read16(params + 2) & 0x0fff,
+					Read16(params + 4) * 1.25, Read16(params + 6),
+					Read16(params + 8) * 10);
+			}
 			break;
 
 		case HCI_LE_SUBEVENT_CONN_COMPLETE:
@@ -440,8 +495,61 @@ ReadEvent(uint8* buffer, size_t size, bigtime_t timeout)
 }
 
 
-/*!	Sends a command and waits for its Command Complete; events that arrive
-	meanwhile are handled as usual.
+/*!	Sends \a command through bluetooth_server and waits for its answer:
+	the status, and the return parameters of a command the server does not
+	know itself.
+*/
+static bool
+ServerCommand(const char* name, uint16 opcode, const uint8* command,
+	size_t size, void* reply, size_t replySize, bool statusOnly)
+{
+	BMessage request(BT_MSG_HANDLE_SIMPLE_REQUEST);
+	request.AddInt32("hci_id", sHid);
+	request.AddData("raw command", B_ANY_TYPE, command, size);
+	request.AddInt16("eventExpected",
+		statusOnly ? HCI_EVENT_CMD_STATUS : HCI_EVENT_CMD_COMPLETE);
+	request.AddInt16("opcodeExpected", opcode);
+
+	BMessage answer;
+	status_t status = sServer.SendMessage(&request, &answer,
+		B_INFINITE_TIMEOUT, kServerTimeout);
+	uint8 hciStatus;
+	if (status == B_OK && answer.FindUInt8("status", &hciStatus) != B_OK)
+		status = B_BAD_DATA;
+	if (status != B_OK) {
+		fprintf(stderr, "%s: no answer from bluetooth_server (%s); a server "
+			"without the LE changes does not answer LE commands\n", name,
+			strerror(status));
+		return false;
+	}
+	if (hciStatus != 0) {
+		printf("%s: %s (0x%02x)\n", name, HciStatusName(hciStatus),
+			hciStatus);
+		return false;
+	}
+	if (statusOnly)
+		return true;
+
+	const void* data;
+	ssize_t dataSize;
+	if (answer.FindData("parameters", B_ANY_TYPE, &data, &dataSize) != B_OK) {
+		printf("%s: bluetooth_server keeps the answer\n", name);
+		return false;
+	}
+	memset(reply, 0, replySize);
+	memcpy(reply, data, min_c((size_t)dataSize, replySize));
+	if ((size_t)dataSize < replySize) {
+		printf("%s: short answer, %u of %u bytes\n", name,
+			(unsigned)dataSize, (unsigned)replySize);
+		return false;
+	}
+	return true;
+}
+
+
+/*!	Sends a command and waits for its Command Complete, or for its Command
+	Status with \a statusOnly; events that arrive meanwhile are handled as
+	usual.
 	\param reply receives the return parameters; the first byte is the
 		HCI status.
 	\param replySize the size of the return parameters the caller expects.
@@ -449,8 +557,8 @@ ReadEvent(uint8* buffer, size_t size, bigtime_t timeout)
 		\a replySize bytes.
 */
 static bool
-RunCommand(const char* name, uint16 opcode, const void* params, uint8 length,
-	void* reply, size_t replySize)
+SendCommand(const char* name, uint16 opcode, const void* params, uint8 length,
+	void* reply, size_t replySize, bool statusOnly)
 {
 	uint8 command[HCI_COMMAND_HDR_SIZE + 255];
 	hci_command_header* header = (hci_command_header*)command;
@@ -458,6 +566,11 @@ RunCommand(const char* name, uint16 opcode, const void* params, uint8 length,
 	header->clen = length;
 	if (length > 0)
 		memcpy(command + HCI_COMMAND_HDR_SIZE, params, length);
+
+	if (sServerMode) {
+		return ServerCommand(name, opcode, command,
+			HCI_COMMAND_HDR_SIZE + length, reply, replySize, statusOnly);
+	}
 
 	if (ioctl(sDevice, ISSUE_BT_COMMAND, command,
 			HCI_COMMAND_HDR_SIZE + length) < 0) {
@@ -510,7 +623,8 @@ RunCommand(const char* name, uint16 opcode, const void* params, uint8 length,
 		if (event[0] == HCI_EVENT_CMD_STATUS
 			&& eventLength >= sizeof(hci_ev_cmd_status)
 			&& Read16(eventParams + 2) == opcode) {
-			// none of our commands has a Command Status on success
+			if (statusOnly && eventParams[0] == 0)
+				return true;
 			printf("%s: refused, %s (0x%02x)\n", name,
 				HciStatusName(eventParams[0]), eventParams[0]);
 			return false;
@@ -518,6 +632,25 @@ RunCommand(const char* name, uint16 opcode, const void* params, uint8 length,
 
 		HandleEvent(event, size);
 	}
+}
+
+
+static bool
+RunCommand(const char* name, uint16 opcode, const void* params, uint8 length,
+	void* reply, size_t replySize)
+{
+	return SendCommand(name, opcode, params, length, reply, replySize, false);
+}
+
+
+//! A command that the controller answers with Command Status.
+static bool
+RunStatusCommand(const char* name, uint16 opcode, const void* params,
+	uint8 length)
+{
+	uint8 status;
+	return SendCommand(name, opcode, params, length, &status, sizeof(status),
+		true);
 }
 
 
@@ -594,11 +727,13 @@ static const char* const kLeFeatureNames[32] = {
 };
 
 
-/*!	Reads and prints what the controller says about LE.
+/*!	Reads and prints the version, the supported commands, the LMP features
+	and LE Host Support (direct mode: the server keeps their answers).
 	\return false when the controller has no LE, or does not answer.
 */
 static bool
-ReadInformation()
+_ReadControllerInformation(hci_rp_read_loc_supported_cmd& commands,
+	bool& haveCommands)
 {
 	hci_rp_read_loc_version version;
 	if (!RunCommand("Read Local Version",
@@ -611,8 +746,7 @@ ReadInformation()
 		B_LENDIAN_TO_HOST_INT16(version.lmp_subversion),
 		B_LENDIAN_TO_HOST_INT16(version.manufacturer));
 
-	hci_rp_read_loc_supported_cmd commands;
-	bool haveCommands = RunCommand("Read Local Supported Commands",
+	haveCommands = RunCommand("Read Local Supported Commands",
 		PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_SUPPORTED_COMMANDS),
 		NULL, 0, &commands, sizeof(commands));
 
@@ -642,6 +776,24 @@ ReadInformation()
 		sLeHostOriginal = host.le_supported_host;
 		printf("LE Supported (Host): %s\n", sLeHostOriginal ? "yes" : "no");
 	}
+	return true;
+}
+
+
+/*!	Reads and prints what the controller says about LE.
+	\return false when the controller has no LE, or does not answer.
+*/
+static bool
+ReadInformation()
+{
+	hci_rp_read_loc_supported_cmd commands;
+	bool haveCommands = false;
+	if (sServerMode) {
+		// the server answers these itself, and keeps what they say
+		printf("bluetooth_server runs: the LMP features are its own; stop it "
+			"to see them here\n");
+	} else if (!_ReadControllerInformation(commands, haveCommands))
+		return false;
 
 	hci_rp_le_read_local_features leFeatures;
 	bool haveLeFeatures = RunCommand("LE Read Local Supported Features",
@@ -721,10 +873,17 @@ ReadInformation()
 static bool
 EnableLeEvents()
 {
+	// bluetooth_server has set up LE
+	if (sServerMode)
+		return true;
+
 	sMasksChanged = true;
+	// -c needs the remote features and sees the updates of the link
 	if (!SetEventMasks(kServerEventMask | HCI_EVENT_MASK_LE_META,
 			HCI_LE_EVENT_MASK_CONN_COMPLETE
 				| HCI_LE_EVENT_MASK_ADVERTISING_REPORT
+				| HCI_LE_EVENT_MASK_CONN_UPDATE_COMPLETE
+				| HCI_LE_EVENT_MASK_READ_REMOTE_FEATURES
 				| HCI_LE_EVENT_MASK_ENHANCED_CONN_COMPLETE))
 		return false;
 
@@ -812,6 +971,477 @@ PrintSummary()
 }
 
 
+// #pragma mark - -c
+
+
+static bool
+ParseAddress(const char* text, bdaddr_t* address)
+{
+	unsigned int bytes[6];
+	if (sscanf(text, "%x:%x:%x:%x:%x:%x", &bytes[5], &bytes[4], &bytes[3],
+			&bytes[2], &bytes[1], &bytes[0]) != 6)
+		return false;
+	for (int i = 0; i < 6; i++) {
+		if (bytes[i] > 0xff)
+			return false;
+		address->b[i] = bytes[i];
+	}
+	return true;
+}
+
+
+/*!	Waits up to \a timeout for the LE subevent \a subevent or \a other;
+	the events before it are handled as usual.
+	\return the size of the event, 0 when none came.
+*/
+static ssize_t
+WaitForLESubevent(uint8 subevent, uint8 other, uint8* event, size_t size,
+	bigtime_t timeout)
+{
+	bigtime_t deadline = system_time() + timeout;
+	while (sQuit == 0) {
+		bigtime_t left = deadline - system_time();
+		if (left <= 0)
+			break;
+		ssize_t length = ReadEvent(event, size, min_c(left, kPollInterval));
+		if (length <= 0)
+			continue;
+		if (event[0] == HCI_EVENT_LE_META && event[1] >= 1
+			&& (event[2] == subevent || event[2] == other))
+			return length;
+		HandleEvent(event, length);
+	}
+	return 0;
+}
+
+
+//! A command nobody answers: bluetooth_server does not pass its end on.
+static void
+SendWithoutAnswer(uint16 opcode, const void* params, uint8 length)
+{
+	uint8 command[HCI_COMMAND_HDR_SIZE + 255];
+	hci_command_header* header = (hci_command_header*)command;
+	header->opcode = B_HOST_TO_LENDIAN_INT16(opcode);
+	header->clen = length;
+	memcpy(command + HCI_COMMAND_HDR_SIZE, params, length);
+
+	BMessage request(BT_MSG_HANDLE_SIMPLE_REQUEST);
+	request.AddInt32("hci_id", sHid);
+	request.AddData("raw command", B_ANY_TYPE, command,
+		HCI_COMMAND_HDR_SIZE + length);
+	sServer.SendMessage(&request);
+}
+
+
+static bool
+Connect(const bdaddr_t& address, uint8 addressType)
+{
+	hci_cp_le_create_conn create;
+	memset(&create, 0, sizeof(create));
+	create.scan_interval = B_HOST_TO_LENDIAN_INT16(kScanInterval);
+	create.scan_window = B_HOST_TO_LENDIAN_INT16(kScanWindow);
+	create.filter_policy = 0;
+	create.peer_address_type = addressType;
+	create.peer_address = address;
+	create.own_address_type = HCI_LE_ADDRESS_PUBLIC;
+	create.interval_min = B_HOST_TO_LENDIAN_INT16(kConnectionIntervalMin);
+	create.interval_max = B_HOST_TO_LENDIAN_INT16(kConnectionIntervalMax);
+	create.latency = 0;
+	create.supervision_timeout = B_HOST_TO_LENDIAN_INT16(kSupervisionTimeout);
+
+	char text[18];
+	FormatAddress(address, text, sizeof(text));
+	printf("\nconnecting to %s (%s), up to %d s\n", text,
+		addressType == HCI_LE_ADDRESS_PUBLIC ? "public" : "random",
+		(int)(kConnectTimeout / 1000000));
+
+	sConnecting = true;
+	if (!RunStatusCommand("LE Create Connection",
+			PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN), &create,
+			sizeof(create))) {
+		sConnecting = false;
+		return false;
+	}
+
+	uint8 event[HCI_MAX_EVENT_SIZE];
+	ssize_t length = WaitForLESubevent(HCI_LE_SUBEVENT_CONN_COMPLETE,
+		HCI_LE_SUBEVENT_ENHANCED_CONN_COMPLETE, event, sizeof(event),
+		kConnectTimeout);
+	if (length == 0) {
+		// the cancelled attempt ends with a connection complete (status
+		// 0x02), or with the link that came up meanwhile
+		printf("no connection: cancelled\n");
+		uint8 status;
+		RunCommand("LE Create Connection Cancel",
+			PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN_CANCEL), NULL, 0,
+			&status, sizeof(status));
+		length = WaitForLESubevent(HCI_LE_SUBEVENT_CONN_COMPLETE,
+			HCI_LE_SUBEVENT_ENHANCED_CONN_COMPLETE, event, sizeof(event),
+			kCommandTimeout);
+	}
+	sConnecting = false;
+	if (length == 0)
+		return false;
+
+	// both start the same way: status, handle, role, address
+	const uint8* params = event + HCI_EVENT_HDR_SIZE + 1;
+	uint8 paramsLength = event[1] - 1;
+	uint16 interval, latency, timeout;
+	if (event[2] == HCI_LE_SUBEVENT_ENHANCED_CONN_COMPLETE
+		&& paramsLength >= sizeof(hci_ev_le_enhanced_conn_complete)) {
+		const hci_ev_le_enhanced_conn_complete* complete
+			= (const hci_ev_le_enhanced_conn_complete*)params;
+		interval = B_LENDIAN_TO_HOST_INT16(complete->interval);
+		latency = B_LENDIAN_TO_HOST_INT16(complete->latency);
+		timeout = B_LENDIAN_TO_HOST_INT16(complete->supervision_timeout);
+	} else if (event[2] == HCI_LE_SUBEVENT_CONN_COMPLETE
+		&& paramsLength >= sizeof(hci_ev_le_conn_complete)) {
+		const hci_ev_le_conn_complete* complete
+			= (const hci_ev_le_conn_complete*)params;
+		interval = B_LENDIAN_TO_HOST_INT16(complete->interval);
+		latency = B_LENDIAN_TO_HOST_INT16(complete->latency);
+		timeout = B_LENDIAN_TO_HOST_INT16(complete->supervision_timeout);
+	} else {
+		printf("connection complete too short\n");
+		return false;
+	}
+
+	if (params[0] != 0) {
+		printf("connection failed: %s (0x%02x)\n", HciStatusName(params[0]),
+			params[0]);
+		return false;
+	}
+	sConnectionHandle = Read16(params + 1) & 0x0fff;
+	printf("connected: handle %#x, %s, interval %.2f ms, latency %u, "
+		"supervision timeout %u ms\n", sConnectionHandle,
+		params[3] == 0 ? "we are central" : "we are peripheral",
+		interval * 1.25, latency, timeout * 10);
+	return true;
+}
+
+
+static void
+ReadRemoteFeatures()
+{
+	hci_cp_le_read_remote_features read;
+	read.handle = B_HOST_TO_LENDIAN_INT16(sConnectionHandle);
+	if (!RunStatusCommand("LE Read Remote Features",
+			PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_READ_REMOTE_FEATURES), &read,
+			sizeof(read)))
+		return;
+
+	uint8 event[HCI_MAX_EVENT_SIZE];
+	ssize_t length = WaitForLESubevent(
+		HCI_LE_SUBEVENT_READ_REMOTE_FEATURES_COMPLETE,
+		HCI_LE_SUBEVENT_READ_REMOTE_FEATURES_COMPLETE, event, sizeof(event),
+		5000000);
+	if (length == 0 || event[1] < 1
+			+ sizeof(hci_ev_le_read_remote_features_complete)) {
+		printf("no remote LE features in 5 s\n");
+		return;
+	}
+	const hci_ev_le_read_remote_features_complete* complete
+		= (const hci_ev_le_read_remote_features_complete*)(event + 3);
+	if (complete->status != 0) {
+		printf("remote LE features: %s (0x%02x)\n",
+			HciStatusName(complete->status), complete->status);
+		return;
+	}
+	printf("remote LE features:");
+	for (int i = 0; i < 8; i++)
+		printf(" %02x", complete->features[i]);
+	printf("\n");
+	for (int bit = 0; bit < 32; bit++) {
+		if ((complete->features[bit / 8] & (1 << (bit % 8))) != 0)
+			printf("  bit %2d %s\n", bit, kLeFeatureNames[bit]);
+	}
+}
+
+
+static const char*
+IOCapabilityName(uint8 capability)
+{
+	switch (capability) {
+		case 0:
+			return "DisplayOnly";
+		case 1:
+			return "DisplayYesNo";
+		case 2:
+			return "KeyboardOnly";
+		case 3:
+			return "NoInputNoOutput";
+		case 4:
+			return "KeyboardDisplay";
+	}
+	return "reserved";
+}
+
+
+static void
+PrintAuthReq(uint8 authReq)
+{
+	printf("    AuthReq 0x%02x: bonding %s, MITM %s, SC %s, keypress %s, CT2 %s\n",
+		authReq, (authReq & 0x03) == 0x01 ? "yes" : "no",
+		(authReq & 0x04) != 0 ? "yes" : "no",
+		(authReq & 0x08) != 0 ? "yes" : "no",
+		(authReq & 0x10) != 0 ? "yes" : "no",
+		(authReq & 0x20) != 0 ? "yes" : "no");
+}
+
+
+static void
+PrintKeyDistribution(const char* who, uint8 keys)
+{
+	printf("    %s key distribution 0x%02x:%s%s%s%s\n", who, keys,
+		(keys & 0x01) != 0 ? " EncKey" : "", (keys & 0x02) != 0 ? " IdKey" : "",
+		(keys & 0x04) != 0 ? " SignKey" : "",
+		(keys & 0x08) != 0 ? " LinkKey" : "");
+}
+
+
+/*!	Prints an SMP PDU (Core 5.4, Vol 3, Part H, 3.5 and 3.6). Nothing is
+	answered: what the device does after an unanswered request is part of
+	what is to be learned.
+*/
+static void
+PrintSMP(const uint8* pdu, ssize_t size)
+{
+	printf("[%5.1fs] SMP in:", (system_time() - sScanStart) / 1000000.0);
+	for (ssize_t i = 0; i < size; i++)
+		printf(" %02x", pdu[i]);
+	printf("\n");
+	if (size < 1)
+		return;
+
+	switch (pdu[0]) {
+		case 0x01:
+		case 0x02:
+			printf("  Pairing %s\n", pdu[0] == 0x01 ? "Request" : "Response");
+			if (size >= 7) {
+				printf("    IO capability %u %s, OOB data %s\n", pdu[1],
+					IOCapabilityName(pdu[1]), pdu[2] != 0 ? "present" : "none");
+				PrintAuthReq(pdu[3]);
+				printf("    maximum key size %u\n", pdu[4]);
+				PrintKeyDistribution("initiator", pdu[5]);
+				PrintKeyDistribution("responder", pdu[6]);
+			}
+			break;
+		case 0x05:
+			printf("  Pairing Failed, reason 0x%02x\n", size >= 2 ? pdu[1] : 0);
+			break;
+		case 0x0b:
+			printf("  Security Request\n");
+			if (size >= 2)
+				PrintAuthReq(pdu[1]);
+			break;
+		default:
+			printf("  SMP code 0x%02x\n", pdu[0]);
+			break;
+	}
+}
+
+
+static int
+BindFixedChannel(uint16 cid)
+{
+	int fd = socket(AF_BLUETOOTH, SOCK_SEQPACKET, BLUETOOTH_PROTO_L2CAP);
+	if (fd < 0) {
+		fprintf(stderr, "CID %u: socket: %s\n", cid, strerror(errno));
+		return -1;
+	}
+	sockaddr_l2cap_le local;
+	memset(&local, 0, sizeof(local));
+	local.l2cap_len = sizeof(local);
+	local.l2cap_family = AF_BLUETOOTH;
+	// any controller: BDADDR_ANY is all ones here, not all zeros
+	local.l2cap_bdaddr = BDADDR_ANY;
+	local.l2cap_cid = cid;
+	if (bind(fd, (sockaddr*)&local, sizeof(local)) != 0) {
+		fprintf(stderr, "CID %u: bind: %s (an older l2cap module, or another "
+			"program holds the channel)\n", cid, strerror(errno));
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+
+/*!	Exchanges the ATT MTU on the ATT fixed channel of the link, through an
+	L2CAP socket, then keeps the link for \a waitSeconds and logs what the
+	device sends on ATT and SMP. ATT requests of the device are answered as
+	by a GATT server without attributes; SMP is only logged.
+*/
+static void
+ProbeChannels(const bdaddr_t& address, uint8 addressType, int waitSeconds)
+{
+	int att = BindFixedChannel(L2CAP_CID_ATT);
+	if (att < 0)
+		return;
+	int smp = BindFixedChannel(L2CAP_CID_SMP);
+
+	sockaddr_l2cap_le peer;
+	memset(&peer, 0, sizeof(peer));
+	peer.l2cap_len = sizeof(peer);
+	peer.l2cap_family = AF_BLUETOOTH;
+	peer.l2cap_bdaddr = address;
+	peer.l2cap_cid = L2CAP_CID_ATT;
+	peer.l2cap_bdaddr_type = addressType == HCI_LE_ADDRESS_PUBLIC
+		? L2CAP_BDADDR_LE_PUBLIC : L2CAP_BDADDR_LE_RANDOM;
+
+	const uint8 request[3] = { kATTExchangeMTURequest, kATTMTU & 0xff,
+		kATTMTU >> 8 };
+	sScanStart = system_time();
+	if (sendto(att, request, sizeof(request), 0, (sockaddr*)&peer,
+			sizeof(peer)) != (ssize_t)sizeof(request)) {
+		fprintf(stderr, "ATT: sendto: %s\n", strerror(errno));
+		close(att);
+		if (smp >= 0)
+			close(smp);
+		return;
+	}
+	printf("ATT: Exchange MTU Request, %u bytes\n", kATTMTU);
+
+	// up to 10 s for the answer, then waitSeconds of listening
+	bigtime_t deadline = system_time() + 10000000;
+	bool done = false;
+	while (sQuit == 0 && system_time() < deadline
+		&& sConnectionHandle != kNoHandle) {
+		struct pollfd fds[2];
+		fds[0].fd = att;
+		fds[0].events = POLLIN;
+		fds[1].fd = smp;
+		fds[1].events = POLLIN;
+		int ready = poll(fds, smp >= 0 ? 2 : 1, 200);
+		if (ready <= 0)
+			continue;
+
+		uint8 pdu[kATTMTU + 8];
+		sockaddr_l2cap_le from;
+		socklen_t fromLength = sizeof(from);
+		if (smp >= 0 && (fds[1].revents & POLLIN) != 0) {
+			ssize_t size = recvfrom(smp, pdu, sizeof(pdu), 0,
+				(sockaddr*)&from, &fromLength);
+			if (size > 0 && memcmp(&from.l2cap_bdaddr, &address,
+					sizeof(bdaddr_t)) == 0)
+				PrintSMP(pdu, size);
+		}
+		if ((fds[0].revents & POLLIN) == 0)
+			continue;
+
+		fromLength = sizeof(from);
+		ssize_t size = recvfrom(att, pdu, sizeof(pdu), 0, (sockaddr*)&from,
+			&fromLength);
+		if (size < 1 || memcmp(&from.l2cap_bdaddr, &address,
+				sizeof(bdaddr_t)) != 0)
+			continue;
+
+		printf("[%5.1fs] ATT in:", (system_time() - sScanStart) / 1000000.0);
+		for (ssize_t i = 0; i < size && i < 24; i++)
+			printf(" %02x", pdu[i]);
+		printf("\n");
+
+		uint8 answer[5];
+		size_t answerSize = 0;
+		switch (pdu[0]) {
+			case kATTExchangeMTUResponse:
+				if (size >= 3) {
+					uint16 mtu = Read16(pdu + 1);
+					printf("ATT MTU: we offered %u, the device %u: %u in use\n",
+						kATTMTU, mtu, min_c(mtu, kATTMTU));
+				}
+				break;
+
+			case kATTErrorResponse:
+				if (size >= 5 && pdu[1] == kATTExchangeMTURequest) {
+					printf("ATT: Exchange MTU refused (error 0x%02x): the MTU "
+						"stays 23\n", pdu[4]);
+				}
+				break;
+
+			case kATTExchangeMTURequest:
+				// the device asks too: our MTU
+				answer[0] = kATTExchangeMTUResponse;
+				answer[1] = kATTMTU & 0xff;
+				answer[2] = kATTMTU >> 8;
+				answerSize = 3;
+				break;
+
+			case kATTHandleValueIndication:
+				answer[0] = kATTHandleValueConfirmation;
+				answerSize = 1;
+				break;
+
+			default:
+				// a request (not a command, notification or response): we
+				// have no attributes
+				if ((pdu[0] & 0x41) == 0
+					&& pdu[0] != kATTHandleValueConfirmation) {
+					answer[0] = kATTErrorResponse;
+					answer[1] = pdu[0];
+					answer[2] = 0;
+					answer[3] = 0;
+					answer[4] = kATTRequestNotSupported;
+					answerSize = 5;
+				}
+				break;
+		}
+		if (answerSize > 0)
+			sendto(att, answer, answerSize, 0, (sockaddr*)&peer, sizeof(peer));
+
+		if (!done && (pdu[0] == kATTExchangeMTUResponse
+				|| (pdu[0] == kATTErrorResponse && size >= 5
+					&& pdu[1] == kATTExchangeMTURequest))) {
+			done = true;
+			deadline = system_time() + (bigtime_t)waitSeconds * 1000000;
+			printf("listening %d s for ATT and SMP (-w)\n", waitSeconds);
+		}
+	}
+	if (!done)
+		printf("ATT: no Exchange MTU Response\n");
+	if (sConnectionHandle == kNoHandle)
+		printf("the link went down\n");
+	close(att);
+	if (smp >= 0)
+		close(smp);
+}
+
+
+static void
+Disconnect()
+{
+	hci_disconnect command;
+	command.handle = B_HOST_TO_LENDIAN_INT16(sConnectionHandle);
+	command.reason = 0x13;
+		// remote user terminated connection
+	if (sServerMode) {
+		// the server answers a disconnect to nobody but itself
+		SendWithoutAnswer(PACK_OPCODE(OGF_LINK_CONTROL, OCF_DISCONNECT),
+			&command, sizeof(command));
+		printf("Disconnect sent through bluetooth_server\n");
+		sConnectionHandle = kNoHandle;
+		snooze(1000000);
+		return;
+	}
+
+	if (!RunStatusCommand("Disconnect",
+			PACK_OPCODE(OGF_LINK_CONTROL, OCF_DISCONNECT), &command,
+			sizeof(command)))
+		return;
+	// HandleEvent() forgets the handle at Disconnection Complete
+	bigtime_t deadline = system_time() + kServerTimeout;
+	while (sConnectionHandle != kNoHandle && system_time() < deadline) {
+		uint8 event[HCI_MAX_EVENT_SIZE];
+		ssize_t size = ReadEvent(event, sizeof(event), kPollInterval);
+		if (size > 0)
+			HandleEvent(event, size);
+	}
+	if (sConnectionHandle != kNoHandle) {
+		printf("no disconnection complete\n");
+		sConnectionHandle = kNoHandle;
+	}
+}
+
+
 /*!	Leaves the controller as bluetooth_server expects it: not scanning,
 	its event mask, the LE event mask at its default.
 */
@@ -823,14 +1453,25 @@ Restore(bool force)
 	signal(SIGTERM, SIG_IGN);
 	signal(SIGHUP, SIG_IGN);
 
-	if (!sScanning && !sMasksChanged && !sLeHostChanged && !force)
+	if (!sScanning && !sMasksChanged && !sLeHostChanged && !sConnecting
+		&& sConnectionHandle == kNoHandle && !force)
 		return;
 
+	if (sConnecting) {
+		uint8 status;
+		RunCommand("LE Create Connection Cancel",
+			PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_CREATE_CONN_CANCEL), NULL, 0,
+			&status, sizeof(status));
+		sConnecting = false;
+	}
+	if (sConnectionHandle != kNoHandle)
+		Disconnect();
 	if (sScanning || force) {
 		if (SetScanEnable(false))
 			sScanning = false;
 	}
-	if (sMasksChanged || force) {
+	// the server's masks are its own business
+	if (!sServerMode && (sMasksChanged || force)) {
 		if (SetEventMasks(kServerEventMask, HCI_LE_EVENT_MASK_DEFAULT))
 			sMasksChanged = false;
 	}
@@ -881,18 +1522,96 @@ FindTransport(const char* directory, char* path, size_t size, int depth)
 }
 
 
+/*!	Puts the LE events bluetooth_server sends to its watchers into the
+	port the direct mode reads the kernel's events from: the rest of the
+	tool sees no difference.
+*/
+class EventForwarder : public BLooper {
+public:
+	EventForwarder()
+		:
+		BLooper("bt_le_probe events")
+	{
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		const void* event;
+		ssize_t size;
+		int32 hid;
+		if (message->what != BT_MSG_LE_EVENT
+			|| message->FindInt32("hci_id", &hid) != B_OK
+			|| message->FindData("event", B_ANY_TYPE, &event, &size) != B_OK) {
+			BLooper::MessageReceived(message);
+			return;
+		}
+		// dropped when the reader falls behind, as the server drops them
+		write_port_etc(sPort, PACK_PORTCODE(BT_EVENT, hid, 0), event, size,
+			B_RELATIVE_TIMEOUT, 0);
+	}
+};
+
+
+static status_t
+StartServerMode()
+{
+	sServer = BMessenger(BLUETOOTH_SIGNATURE);
+	BMessage request(BT_MSG_ACQUIRE_LOCAL_DEVICE);
+	BMessage reply;
+	if (!sServer.IsValid()
+		|| sServer.SendMessage(&request, &reply, B_INFINITE_TIMEOUT,
+			kServerTimeout) != B_OK
+		|| reply.FindInt32("hci_id", &sHid) != B_OK || sHid < 0) {
+		fprintf(stderr, "bluetooth_server has no controller\n");
+		return B_ERROR;
+	}
+
+	sPort = create_port(256, "bt_le_probe events");
+	if (sPort < 0)
+		return sPort;
+	sForwarder = new EventForwarder;
+	sForwarder->Run();
+
+	BMessage watch(BT_START_WATCHING_LE);
+	watch.AddMessenger("messenger", BMessenger(sForwarder));
+	sServer.SendMessage(&watch, &reply, B_INFINITE_TIMEOUT, kServerTimeout);
+	printf("through bluetooth_server, HCI device %" B_PRId32 "\n", sHid);
+	return B_OK;
+}
+
+
+static void
+StopServerMode()
+{
+	BMessage watch(BT_STOP_WATCHING_LE);
+	watch.AddMessenger("messenger", BMessenger(sForwarder));
+	BMessage reply;
+	sServer.SendMessage(&watch, &reply, B_INFINITE_TIMEOUT, kServerTimeout);
+	if (sForwarder->Lock())
+		sForwarder->Quit();
+	delete_port(sPort);
+}
+
+
 static void
 Usage()
 {
 	fprintf(stderr, "usage: bt_le_probe [-d device] [-t seconds] "
-		"[-s passive|active|both|none] [-r]\n"
-		"  -d  HCI transport device (default: the first in /dev/bluetooth/h2)\n"
+		"[-s passive|active|both|none] [-r] [-c address public|random [-w seconds]]\n"
+		"  -d  HCI transport device (default: the first in /dev/bluetooth/h2);\n"
+		"      bluetooth_server must not run\n"
 		"  -t  seconds per scan (default 20)\n"
 		"  -s  which scans to run (default both)\n"
 		"  -r  only restore the controller (scan off, event masks) and exit\n"
-		"bluetooth_server must not be running: quit it with\n"
-		"  hey -s application/x-vnd.Haiku-bluetooth_server quit\n");
+		"  -c  connect to a device, read its LE features and ATT MTU, log\n"
+		"      what it sends on ATT and SMP (unanswered) for -w seconds\n"
+		"      (default 30), and disconnect\n"
+		"With bluetooth_server running, the commands and events go through\n"
+		"it; without it, the tool opens the controller itself.\n");
 }
+
+
+static status_t OpenDevice(const char* devicePath);
 
 
 int
@@ -903,10 +1622,22 @@ main(int argc, char** argv)
 	bool passive = true;
 	bool active = true;
 	bool restoreOnly = false;
+	const char* connectTo = NULL;
+	int waitSeconds = 30;
 
 	int option;
-	while ((option = getopt(argc, argv, "d:t:s:rh")) != -1) {
+	while ((option = getopt(argc, argv, "d:t:s:rc:w:h")) != -1) {
 		switch (option) {
+			case 'c':
+				connectTo = optarg;
+				break;
+			case 'w':
+				waitSeconds = atoi(optarg);
+				if (waitSeconds < 0 || waitSeconds > 600) {
+					Usage();
+					return 1;
+				}
+				break;
 			case 'd':
 				devicePath = optarg;
 				break;
@@ -936,57 +1667,52 @@ main(int argc, char** argv)
 		}
 	}
 
-	if (find_port(BT_USERLAND_PORT_NAME) >= 0) {
-		fprintf(stderr, "the port \"%s\" exists: bluetooth_server (or another "
-			"HCI client) is running.\n", BT_USERLAND_PORT_NAME);
-		Usage();
-		return 1;
-	}
-
-	char path[B_PATH_NAME_LENGTH];
-	if (devicePath == NULL) {
-		if (!FindTransport("/dev/bluetooth/h2", path, sizeof(path), 2)) {
-			fprintf(stderr, "no device in /dev/bluetooth/h2\n");
+	bdaddr_t connectAddress;
+	uint8 connectType = HCI_LE_ADDRESS_PUBLIC;
+	if (connectTo != NULL) {
+		const char* type = optind < argc ? argv[optind] : "";
+		if (strcmp(type, "random") == 0 || strcmp(type, "1") == 0)
+			connectType = HCI_LE_ADDRESS_RANDOM;
+		else if (strcmp(type, "public") != 0 && strcmp(type, "0") != 0) {
+			Usage();
 			return 1;
 		}
-		devicePath = path;
+		if (!ParseAddress(connectTo, &connectAddress)) {
+			fprintf(stderr, "%s: not an address\n", connectTo);
+			return 1;
+		}
 	}
 
-	// the kernel posts the events of every controller to this port, from
-	// BT_UP on
-	sPort = create_port(64, BT_USERLAND_PORT_NAME);
-	if (sPort < 0) {
-		fprintf(stderr, "cannot create the event port: %s\n", strerror(sPort));
+	// the kernel's event port is the server's
+	sServerMode = find_port(BT_USERLAND_PORT_NAME) >= 0;
+	if (sServerMode && devicePath != NULL) {
+		fprintf(stderr, "-d: bluetooth_server runs and holds the device\n");
 		return 1;
 	}
-
-	sDevice = open(devicePath, O_RDWR);
-	if (sDevice < 0) {
-		fprintf(stderr, "cannot open %s: %s (is another program using it?)\n",
-			devicePath, strerror(errno));
-		delete_port(sPort);
-		return 1;
-	}
-
-	uint32 dummy = 0;
-	if (ioctl(sDevice, GET_HCI_ID, &sHid, sizeof(sHid)) < 0
-		|| ioctl(sDevice, BT_UP, &dummy, sizeof(dummy)) < 0) {
-		fprintf(stderr, "%s: cannot start the device: %s\n", devicePath,
-			strerror(errno));
-		close(sDevice);
-		delete_port(sPort);
-		return 1;
-	}
-	printf("%s: HCI device %" B_PRId32 "\n", devicePath, sHid);
 
 	signal(SIGINT, QuitSignal);
 	signal(SIGTERM, QuitSignal);
 	signal(SIGHUP, QuitSignal);
 
+	if (sServerMode) {
+		if (StartServerMode() != B_OK)
+			return 1;
+	} else if (OpenDevice(devicePath) != B_OK)
+		return 1;
+
 	int result = 0;
 	if (restoreOnly)
 		Restore(true);
-	else {
+	else if (connectTo != NULL) {
+		if (ReadInformation() && sQuit == 0 && EnableLeEvents() && sQuit == 0
+			&& Connect(connectAddress, connectType)) {
+			ReadRemoteFeatures();
+			ProbeChannels(connectAddress, connectType, waitSeconds);
+			Disconnect();
+		} else
+			result = 1;
+		Restore(false);
+	} else {
 		if (ReadInformation() && sQuit == 0 && EnableLeEvents()) {
 			if (passive && sQuit == 0)
 				Scan(HCI_LE_SCAN_PASSIVE, seconds);
@@ -1000,7 +1726,56 @@ main(int argc, char** argv)
 	if (sScanning || sMasksChanged || sLeHostChanged)
 		result = 1;
 
-	close(sDevice);
-	delete_port(sPort);
+	if (sServerMode)
+		StopServerMode();
+	else {
+		close(sDevice);
+		delete_port(sPort);
+	}
 	return result;
+}
+
+
+/*!	Opens the controller, as bluetooth_server does: the events of every
+	controller go to the port it creates from BT_UP on.
+*/
+static status_t
+OpenDevice(const char* devicePath)
+{
+	char path[B_PATH_NAME_LENGTH];
+	if (devicePath == NULL) {
+		if (!FindTransport("/dev/bluetooth/h2", path, sizeof(path), 2)) {
+			fprintf(stderr, "no device in /dev/bluetooth/h2\n");
+			return B_ENTRY_NOT_FOUND;
+		}
+		devicePath = path;
+	}
+
+	// the kernel posts the events of every controller to this port, from
+	// BT_UP on
+	sPort = create_port(64, BT_USERLAND_PORT_NAME);
+	if (sPort < 0) {
+		fprintf(stderr, "cannot create the event port: %s\n", strerror(sPort));
+		return sPort;
+	}
+
+	sDevice = open(devicePath, O_RDWR);
+	if (sDevice < 0) {
+		fprintf(stderr, "cannot open %s: %s (is another program using it?)\n",
+			devicePath, strerror(errno));
+		delete_port(sPort);
+		return B_ERROR;
+	}
+
+	uint32 dummy = 0;
+	if (ioctl(sDevice, GET_HCI_ID, &sHid, sizeof(sHid)) < 0
+		|| ioctl(sDevice, BT_UP, &dummy, sizeof(dummy)) < 0) {
+		fprintf(stderr, "%s: cannot start the device: %s\n", devicePath,
+			strerror(errno));
+		close(sDevice);
+		delete_port(sPort);
+		return B_ERROR;
+	}
+	printf("%s: HCI device %" B_PRId32 "\n", devicePath, sHid);
+	return B_OK;
 }

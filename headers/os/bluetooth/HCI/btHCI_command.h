@@ -453,6 +453,8 @@ struct hci_command_header {
 		#define HCI_LE_EVENT_MASK_DEFAULT			0x000000000000001FULL
 		#define HCI_LE_EVENT_MASK_CONN_COMPLETE		(1ULL << 0)
 		#define HCI_LE_EVENT_MASK_ADVERTISING_REPORT	(1ULL << 1)
+		#define HCI_LE_EVENT_MASK_CONN_UPDATE_COMPLETE	(1ULL << 2)
+		#define HCI_LE_EVENT_MASK_READ_REMOTE_FEATURES	(1ULL << 3)
 		#define HCI_LE_EVENT_MASK_ENHANCED_CONN_COMPLETE	(1ULL << 9)
 
 	#define OCF_LE_READ_BUFFER_SIZE		0x0002
@@ -489,6 +491,24 @@ struct hci_command_header {
 		uint8		filter_duplicates;
 	} __attribute__ ((packed));
 
+	#define OCF_LE_CREATE_CONN			0x000D
+	struct hci_cp_le_create_conn {
+		uint16		scan_interval;	/* 0.625 ms units */
+		uint16		scan_window;
+		uint8		filter_policy;	/* 0: the peer address below */
+		uint8		peer_address_type;
+		bdaddr_t	peer_address;
+		uint8		own_address_type;
+		uint16		interval_min;	/* 1.25 ms units */
+		uint16		interval_max;
+		uint16		latency;
+		uint16		supervision_timeout;	/* 10 ms units */
+		uint16		min_ce_length;
+		uint16		max_ce_length;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_CREATE_CONN_CANCEL	0x000E
+
 	#define OCF_LE_READ_ACCEPT_LIST_SIZE	0x000F
 	struct hci_rp_le_read_accept_list_size {
 		uint8		status;
@@ -504,6 +524,11 @@ struct hci_command_header {
 		uint16		supervision_timeout;	/* 10 ms units */
 		uint16		min_ce_length;
 		uint16		max_ce_length;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_REMOTE_FEATURES	0x0016
+	struct hci_cp_le_read_remote_features {
+		uint16		handle;
 	} __attribute__ ((packed));
 
 	#define OCF_LE_READ_SUPPORTED_STATES	0x001C
