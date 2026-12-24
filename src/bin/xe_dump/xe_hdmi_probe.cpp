@@ -495,13 +495,17 @@ print_edid(const uint8* edid, uint32 blocks)
 		}
 	}
 
-	bool hdmi = false, scdc = false;
+	bool hdmi = false, scdc = false, displayId = false;
 	uint32 maxTmds = 0;
 	for (uint32 b = 1; b < blocks; b++) {
 		const uint8* ext = edid + b * INTEL_XE_EDID_BLOCK_SIZE;
 		if (ext[0] == 0x02)
 			maxTmds = print_cta(ext, hdmi, scdc);
-		else
+		else if (ext[0] == 0x70) {
+			displayId = true;
+			printf("  extension block %" B_PRIu32 ": DisplayID (not decoded)\n",
+				b);
+		} else
 			printf("  extension block %" B_PRIu32 ": tag 0x%02x\n", b, ext[0]);
 	}
 	if (blocks <= edid[126] && edid[126] > 0) {
@@ -509,6 +513,10 @@ print_edid(const uint8* edid, uint32 blocks)
 			edid[126] + 1);
 	}
 
+	if (displayId && !hdmi) {
+		// a panel (eDP) EDID; HDMI/DVI does not apply
+		return;
+	}
 	printf("  => sink: %s", hdmi ? "HDMI" : "DVI (no HDMI VSDB: no infoframes,"
 		" no audio)");
 	if (hdmi) {
