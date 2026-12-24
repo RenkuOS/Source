@@ -7,3 +7,8 @@ SimpleTest header_test :
 
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] mail
 ;
+SimpleTest date_parse_test :
+	date_parse_test.cpp
+
+	: be mail
+;
