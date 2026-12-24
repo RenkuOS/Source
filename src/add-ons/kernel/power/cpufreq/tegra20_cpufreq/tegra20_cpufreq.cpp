@@ -36,7 +36,8 @@
 	A rate chosen through set_frequency() stops the governor,
 	set_frequency(0) starts it again. In the driver settings
 	(~/config/settings/kernel/drivers/tegra20_cpufreq), "governor false"
-	leaves the CPUs at full speed until a rate is chosen by hand, and
+	leaves the CPUs at the rate the firmware started them with (1 GHz on the
+	AC100) until one is chosen by hand, and
 	"disabled true" keeps the module from loading.
 */
 
