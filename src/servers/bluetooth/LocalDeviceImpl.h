@@ -45,7 +45,6 @@ struct ServerRemoteDevice
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
 							announced(false),
-							removed(false),
 							services_running(0)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
@@ -81,8 +80,6 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	bool				announced;
 		// the user was told that the device is connected
-	bool				removed;
-		// the user removed the device: it leaves the list with its link
 	int32				services_running;
 		// a services thread reads the records of the device now
 };
@@ -149,6 +146,8 @@ public:
 private:
 
 	RemoteDevicesList	fRemoteDevicesList;
+	RemoteDevicesList	fLeavingDevices;
+		// removed by the user, but their link is not down yet
 	BondStore*			fBonds;
 	DeviceCache*		fDevices;
 	bool				fDiscoverable;
@@ -156,6 +155,7 @@ private:
 	int32				fInitTries;
 	uint8				fLmpVersion;
 
+	void _AllLinksDown();
 	void _SendInitStep();
 	void _InitStepDone(uint16 opcode, uint8 status, const uint8* params,
 		size_t length);
