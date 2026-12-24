@@ -51,6 +51,8 @@ public:
 	virtual	void				UnmapArea(VMArea* area,
 									bool deletingAddressSpace,
 									bool ignoreTopCachePageFlags);
+	virtual	void				FreeUnusedPagingStructures(addr_t start,
+									addr_t end);
 
 	virtual	status_t			Query(addr_t virtualAddress,
 									phys_addr_t* _physicalAddress,

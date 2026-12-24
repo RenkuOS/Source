@@ -465,6 +465,153 @@ X86VMTranslationMap64Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
 }
 
 
+static bool
+is_table_empty(const uint64* table)
+{
+	for (uint32 i = 0; i < k64BitTableEntryCount; i++) {
+		if (table[i] != 0)
+			return false;
+	}
+
+	return true;
+}
+
+
+/*!	Frees the page tables, page directories and PDPTs covering [start, end]
+	that no longer map anything. Without this they are kept until the address
+	space is deleted, and as user areas are placed at random addresses, a team
+	that maps and unmaps memory in a loop wires new tables until it exits.
+
+	The address space must be write-locked: page faults, and the lookups that
+	run without the map lock (UnmapPage(), QueryInterrupt()), hold at least its
+	read lock or only look at addresses that are mapped.
+*/
+void
+X86VMTranslationMap64Bit::FreeUnusedPagingStructures(addr_t start, addr_t end)
+{
+	if (fIsKernelMap || end < start)
+		return;
+
+	RecursiveLocker locker(fLock);
+	ThreadCPUPinner pinner(thread_get_current_thread());
+
+	// A table is freed only after no CPU can reach it anymore: its entry in
+	// the table above is cleared, then all CPUs running this map invalidate
+	// an address it covered (INVLPG also drops the paging-structure caches)
+	// before the page is reused.
+	phys_addr_t freeTables[32];
+	uint32 freeCount = 0;
+
+	struct Freer {
+		X86VMTranslationMap64Bit*	map;
+		phys_addr_t*				tables;
+		uint32&						count;
+
+		void Free(uint64* entry, addr_t address)
+		{
+			if (count == 32)
+				Flush();
+
+			tables[count++] = X86PagingMethod64Bit::ClearTableEntry(entry)
+				& X86_64_PDE_ADDRESS_MASK;
+			map->InvalidatePage(address);
+			map->fMapCount--;
+		}
+
+		void Flush()
+		{
+			if (count == 0)
+				return;
+
+			map->Flush();
+
+			vm_page_reservation reservation = {};
+			for (uint32 i = 0; i < count; i++) {
+				vm_page* page = vm_lookup_page(tables[i] / B_PAGE_SIZE);
+				if (page == NULL) {
+					panic("paging structure on invalid page %#"
+						B_PRIxPHYSADDR "\n", tables[i]);
+					continue;
+				}
+
+				DEBUG_PAGE_ACCESS_START(page);
+				vm_page_free_etc(NULL, page, &reservation);
+			}
+			vm_page_unreserve_pages(&reservation);
+			count = 0;
+		}
+	} freer = { this, freeTables, freeCount };
+
+	addr_t address = start;
+	while (address <= end) {
+		const addr_t pml4Base = ROUNDDOWN(address, k64BitPDPTRange);
+
+		uint64* virtualPML4 = fPagingStructures->VirtualPMLTop();
+		if (fLA57) {
+			// The PML4s themselves are kept: one covers 256 TB.
+			const uint64 pml5e = virtualPML4[VADDR_TO_PML5E(address)];
+			if ((pml5e & X86_64_PML5E_PRESENT) == 0) {
+				address = ROUNDDOWN(address, k64BitPML4TRange)
+					+ k64BitPML4TRange;
+				if (address == 0)
+					break;
+				continue;
+			}
+			virtualPML4 = (uint64*)fPageMapper->GetPageTableAt(
+				pml5e & X86_64_PML5E_ADDRESS_MASK);
+		}
+
+		uint64* pml4e = &virtualPML4[VADDR_TO_PML4E(address)];
+		if ((*pml4e & X86_64_PML4E_PRESENT) == 0) {
+			address = pml4Base + k64BitPDPTRange;
+			if (address == 0)
+				break;
+			continue;
+		}
+
+		uint64* virtualPDPT = (uint64*)fPageMapper->GetPageTableAt(
+			*pml4e & X86_64_PML4E_ADDRESS_MASK);
+		while (address <= end && ROUNDDOWN(address, k64BitPDPTRange)
+				== pml4Base) {
+			const addr_t pdBase = ROUNDDOWN(address, k64BitPageDirectoryRange);
+			uint64* pdpte = &virtualPDPT[VADDR_TO_PDPTE(address)];
+			if ((*pdpte & X86_64_PDPTE_PRESENT) != 0
+				&& (*pdpte & X86_64_PDPTE_LARGE_PAGE) == 0) {
+				uint64* virtualPageDir = (uint64*)fPageMapper->GetPageTableAt(
+					*pdpte & X86_64_PDPTE_ADDRESS_MASK);
+				while (address <= end
+						&& ROUNDDOWN(address, k64BitPageDirectoryRange)
+							== pdBase) {
+					const addr_t ptBase
+						= ROUNDDOWN(address, k64BitPageTableRange);
+					uint64* pde = &virtualPageDir[VADDR_TO_PDE(address)];
+					if ((*pde & X86_64_PDE_PRESENT) != 0
+						&& (*pde & X86_64_PDE_LARGE_PAGE) == 0
+						&& is_table_empty((uint64*)fPageMapper->GetPageTableAt(
+							*pde & X86_64_PDE_ADDRESS_MASK))) {
+						freer.Free(pde, ptBase);
+					}
+					address = ptBase + k64BitPageTableRange;
+				}
+
+				if (is_table_empty(virtualPageDir))
+					freer.Free(pdpte, pdBase);
+			}
+			address = pdBase + k64BitPageDirectoryRange;
+		}
+
+		if (is_table_empty(virtualPDPT))
+			freer.Free(pml4e, pml4Base);
+
+		address = pml4Base + k64BitPDPTRange;
+		if (address == 0)
+			break;
+	}
+
+	freer.Flush();
+}
+
+
 status_t
 X86VMTranslationMap64Bit::Query(addr_t virtualAddress,
 	phys_addr_t* _physicalAddress, uint32* _flags)
