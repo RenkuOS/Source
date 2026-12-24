@@ -1339,6 +1339,10 @@ synaptics_open(const char *name, uint32 flags, void **_cookie)
 		cookie->mode = SYN_MODE_ABSOLUTE | SYN_MODE_W;
 	else
 		cookie->mode = SYN_MODE_ABSOLUTE;
+	// 80 packets per second, as Linux uses. A pass-through device's packets
+	// are wrapped in the pad's, so at the default 40 the TrackPoint moved
+	// the pointer ~40 times per second, and ~20 while a button was held.
+	cookie->mode |= SYN_MODE_HIGH_RATE;
 	status = set_touchpad_mode(dev, cookie->mode);
 	if (status < B_OK) {
 		INFO("SYNAPTICS: cannot set mode %s\n", name);
