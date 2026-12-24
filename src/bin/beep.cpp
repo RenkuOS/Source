@@ -20,7 +20,8 @@ main(int argc, char* argv[])
 		|| (argc == 2 && argv[1][0] == '-')) {
 		fprintf(stderr, "usage: beep [ eventname ]\n");
 		fprintf(stderr, "Event names are found in the "
-			"Sounds preferences panel.\n");		return 1;
+			"Sounds preferences panel.\n");
+		return 1;
 	}
 
 	// if no event name is specified, play the default "Beep" event
