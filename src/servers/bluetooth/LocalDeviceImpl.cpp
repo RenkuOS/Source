@@ -189,11 +189,7 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 LocalDeviceImpl::~LocalDeviceImpl()
 {
 	// the links of a controller that goes away are gone with it
-	for (int32 i = fRemoteDevicesList.CountItems() - 1; i >= 0; i--) {
-		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
-		if (rd->conn_state != RemoteDevice::DISCONNECTED)
-			_LinkDown(rd);
-	}
+	_AllLinksDown();
 
 	// the stores belong to the server, and outlive this controller: one
 	// that comes back on the bus takes them again
@@ -364,16 +360,14 @@ LocalDeviceImpl::AddRemoteDevice(ServerRemoteDevice* rd)
 void
 LocalDeviceImpl::RemoveRemoteDevice(ServerRemoteDevice* rd)
 {
-	if (rd->conn_state == RemoteDevice::CONNECTED) {
-		// _LinkDown() takes it off the list: the watchers and the services
-		// have to hear that the link is gone
-		rd->removed = true;
-	} else {
-		rd->removed = false;
-		while (fRemoteDevicesList.RemoveItem(rd))
-			;
+	while (fRemoteDevicesList.RemoveItem(rd))
+		;
+	// DisconnectionComplete() still has to find it: the watchers and the
+	// services have to hear when its link is gone.
+	if (rd->conn_state == RemoteDevice::CONNECTED
+		&& !fLeavingDevices.HasItem(rd)) {
+		fLeavingDevices.AddItem(rd);
 	}
-
 	if (fDevices != NULL) {
 		fDevices->Remove(rd->bdaddr);
 		fDevices->Flush();
@@ -415,6 +409,8 @@ LocalDeviceImpl::_LinkDown(ServerRemoteDevice* rd)
 	bool wasConnected = rd->conn_state == RemoteDevice::CONNECTED;
 	bool wasAnnounced = wasConnected && rd->announced;
 
+	fLeavingDevices.RemoveItem(rd);
+
 	rd->conn_state = RemoteDevice::DISCONNECTED;
 	rd->handle = kInvalidHandle;
 	rd->encryption_enabled = 0;
@@ -433,9 +429,19 @@ LocalDeviceImpl::_LinkDown(ServerRemoteDevice* rd)
 	notice.AddUInt8("status", BT_OK);
 	notice.AddData("bdaddr", B_ANY_TYPE, &rd->bdaddr, sizeof(bdaddr_t));
 	((BluetoothServer*)be_app)->NotifyWatchers(&notice);
+}
 
-	if (rd->removed)
-		RemoveRemoteDevice(rd);
+
+void
+LocalDeviceImpl::_AllLinksDown()
+{
+	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
+		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
+		if (rd->conn_state != RemoteDevice::DISCONNECTED)
+			_LinkDown(rd);
+	}
+	while (ServerRemoteDevice* rd = fLeavingDevices.ItemAt(0))
+		_LinkDown(rd);
 }
 
 
@@ -466,7 +472,7 @@ LocalDeviceImpl::HasLinks()
 		if (fRemoteDevicesList.ItemAt(i)->conn_state == RemoteDevice::CONNECTED)
 			return true;
 	}
-	return false;
+	return !fLeavingDevices.IsEmpty();
 }
 
 
@@ -2342,6 +2348,10 @@ LocalDeviceImpl::DisconnectionComplete(hci_ev_disconnection_complete_reply* even
 		BluetoothError(event->reason), event->status);
 
 	ServerRemoteDevice* rd = RemoteDeviceByHandle(event->handle);
+	for (int32 i = 0; rd == NULL && i < fLeavingDevices.CountItems(); i++) {
+		if (fLeavingDevices.ItemAt(i)->handle == event->handle)
+			rd = fLeavingDevices.ItemAt(i);
+	}
 	bool linkGone = event->status == BT_OK || event->status == BT_NO_CONNECTION;
 	// a device that refused our key while it authenticated the link closes
 	// it with the reason: the key is of no use any more
@@ -2564,11 +2574,7 @@ LocalDeviceImpl::HardwareError(struct hci_ev_hardware_error* event)
 	// again. The kernel drops its links when the reset completes.
 	syslog(LOG_WARNING, "bluetooth_server: hardware error %#x of the "
 		"controller, resetting it\n", event->hardware_code);
-	for (int32 i = fRemoteDevicesList.CountItems() - 1; i >= 0; i--) {
-		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
-		if (rd->conn_state != RemoteDevice::DISCONNECTED)
-			_LinkDown(rd);
-	}
+	_AllLinksDown();
 	if (fInitStep < 0)
 		StartInit();
 }
