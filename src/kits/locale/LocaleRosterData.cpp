@@ -620,6 +620,7 @@ LocaleRosterData::_SetPreferredLanguages(const BMessage* languages)
 		fPreferredLanguages.MakeEmpty();
 		fPreferredLanguages.AddString(kLanguageField, "en");
 		fDefaultLocale.SetCollator(BCollator("en"));
+		fDefaultLocale.SetLanguage(BLanguage("en"));
 	}
 
 	return B_OK;

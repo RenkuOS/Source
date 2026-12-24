@@ -387,7 +387,11 @@ LocaleWindow::MessageReceived(BMessage* message)
 		case kMsgPreferredLanguageDeleted:
 		case kMsgPreferredLanguageInvoked:
 		{
-			if (fPreferredListView->CountItems() == 1)
+			// Keep at least one preferred language: several may be selected
+			type_code type;
+			int32 removeCount = 0;
+			message->GetInfo("index", &type, &removeCount);
+			if (removeCount >= fPreferredListView->CountItems())
 				break;
 
 			// Remove from preferred languages
