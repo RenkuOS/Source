@@ -2,7 +2,7 @@ SubDir HAIKU_TOP src tests kits app ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
-UsePrivateHeaders app ;
+UsePrivateHeaders app shared ;
 UseHeaders [ FDirName $(HAIKU_TOP) src servers registrar mime ] ;
 
 # Let Jam know where to find some of our source files
