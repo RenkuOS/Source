@@ -422,6 +422,7 @@ private:
 									ssize_t& length, text_run_array* runArray);
 
 			void				_UpdateInsets(const BRect& rect);
+			void				_UpdateDefaultInsets();
 
 			float				_ViewWidth();
 			float				_ViewHeight();
