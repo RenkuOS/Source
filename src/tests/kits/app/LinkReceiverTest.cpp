@@ -9,13 +9,16 @@
 
 	A region whose message ends before its rectangles must come back empty
 	and with an error: if it keeps the count it claims, copying it (as
-	BRegion::operator= does) reads and writes past its data.
+	BRegion::operator= does) reads and writes past its data. A shape whose
+	message ends before its data must fail and stay as it was, not take
+	uninitialised operations and points.
 */
 
 
 #include <LinkReceiver.h>
 #include <LinkSender.h>
 #include <Region.h>
+#include <Shape.h>
 #include <String.h>
 
 #include <stdio.h>
@@ -122,6 +125,41 @@ check_bad_area_string(port_id port, int32 claimedLength, area_id area,
 		check(receiver.ReadString(string, NULL) == B_BAD_DATA, how,
 			"ReadString(BString&) rejects the length");
 	}
+}
+
+
+static void
+check_bad_shape(port_id port, const void* payload, size_t size,
+	const char* how)
+{
+	BPrivate::LinkReceiver receiver(port);
+	send_raw(port, receiver, payload, size, how);
+
+	BShape shape;
+	shape.MoveTo(BPoint(1, 2));
+	shape.LineTo(BPoint(10, 20));
+	BShape original(shape);
+	check(receiver.ReadShape(&shape) < B_OK, how, "ReadShape fails");
+	check(shape == original, how, "shape is unchanged");
+}
+
+
+static void
+check_shape_round_trip(port_id port, BShape& shape, const char* how)
+{
+	BPrivate::LinkSender sender(port);
+	sender.StartMessage(1);
+	check(sender.AttachShape(shape) == B_OK, how, "AttachShape");
+	check(sender.Flush() == B_OK, how, "Flush");
+
+	BPrivate::LinkReceiver receiver(port);
+	int32 code;
+	check(receiver.GetNextMessage(code) == B_OK && code == 1, how,
+		"message received");
+
+	BShape received;
+	check(receiver.ReadShape(&received) == B_OK, how, "ReadShape");
+	check(received == shape, how, "same shape");
 }
 
 
@@ -240,7 +278,53 @@ main()
 	countAndArea.area = -1;
 	check_bad_region(port, &countAndArea, sizeof(countAndArea),
 		"huge count, no area");
+
+	// Shapes: counts the message does not hold the data for
+	struct {
+		int32 opCount;
+		int32 ptCount;
+	} _PACKED shapeCounts = { 1000, 0 };
+	check_bad_shape(port, &shapeCounts, sizeof(shapeCounts),
+		"shape counts only");
+
+	struct {
+		int32 opCount;
+		int32 ptCount;
+		uint32 op;
+	} _PACKED shapeNoPoints = { 1, 100, 0x30000001 };
+	check_bad_shape(port, &shapeNoPoints, sizeof(shapeNoPoints),
+		"shape ops but no points");
+
+	struct {
+		int32 opCount;
+		int32 ptCount;
+		area_id area;
+	} _PACKED shapeArea = { 20000, 0, other };
+	check_bad_shape(port, &shapeArea, sizeof(shapeArea),
+		"shape ops, wrong area");
+	shapeArea.opCount = 0x7ffffff0 / (int32)sizeof(uint32);
+	shapeArea.area = -1;
+	check_bad_shape(port, &shapeArea, sizeof(shapeArea),
+		"huge shape ops, no area");
 	delete_area(other);
+
+	shapeCounts.opCount = -1;
+	check_bad_shape(port, &shapeCounts, sizeof(shapeCounts),
+		"negative shape count");
+
+	BShape shape;
+	check_shape_round_trip(port, shape, "empty shape");
+	shape.MoveTo(BPoint(1, 2));
+	shape.LineTo(BPoint(10, 20));
+	shape.Close();
+	check_shape_round_trip(port, shape, "small shape");
+
+	// More than 64 KB of points are passed in an area.
+	BShape largeShape;
+	largeShape.MoveTo(BPoint(0, 0));
+	for (int32 i = 0; i < 10000; i++)
+		largeShape.LineTo(BPoint(i, i % 7));
+	check_shape_round_trip(port, largeShape, "large shape");
 
 	check_string_round_trip(port, 100, "short string");
 	check_string_round_trip(port, 100000, "string in an area");

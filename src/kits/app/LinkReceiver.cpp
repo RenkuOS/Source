@@ -530,17 +530,42 @@ LinkReceiver::ReadRegion(BRegion* region)
 status_t
 LinkReceiver::ReadShape(BShape* shape)
 {
+	// The shape is only changed once all its data is read.
 	int32 opCount, ptCount;
-	Read(&opCount, sizeof(int32));
-	Read(&ptCount, sizeof(int32));
+	status_t status = Read(&opCount, sizeof(int32));
+	if (status >= B_OK)
+		status = Read(&ptCount, sizeof(int32));
+	if (status < B_OK)
+		return status;
+	if (opCount < 0 || opCount > (int32)(INT32_MAX / sizeof(uint32))
+		|| ptCount < 0 || ptCount > (int32)(INT32_MAX / sizeof(BPoint))
+		|| !data_available(fRecvBuffer + fRecvPosition,
+			fRecvStart + fReplySize - fRecvPosition,
+			opCount * sizeof(uint32))) {
+		return B_BAD_DATA;
+	}
 
 	BStackOrHeapArray<uint32, 64> opList(opCount);
+	if (!opList.IsValid())
+		return B_NO_MEMORY;
 	if (opCount > 0)
-		Read(opList, opCount * sizeof(uint32));
+		status = Read(opList, opCount * sizeof(uint32));
+	if (status < B_OK)
+		return status;
+
+	if (!data_available(fRecvBuffer + fRecvPosition,
+			fRecvStart + fReplySize - fRecvPosition,
+			ptCount * sizeof(BPoint))) {
+		return B_BAD_DATA;
+	}
 
 	BStackOrHeapArray<BPoint, 64> ptList(ptCount);
+	if (!ptList.IsValid())
+		return B_NO_MEMORY;
 	if (ptCount > 0)
-		Read(ptList, ptCount * sizeof(BPoint));
+		status = Read(ptList, ptCount * sizeof(BPoint));
+	if (status < B_OK)
+		return status;
 
 	BShape::Private(*shape).SetData(opCount, ptCount, opList, ptList);
 	return B_OK;
