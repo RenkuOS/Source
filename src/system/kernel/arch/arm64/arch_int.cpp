@@ -308,6 +308,13 @@ do_sync_handler(iframe * frame)
 				case ISS_DATA_DFSC_TF_L2:
 				case ISS_DATA_DFSC_TF_L3:
 					known = true;
+					// WnR is set for every fault of a cache maintenance
+					// instruction (CM). Mapping the page only needs read
+					// access; if the instruction needs write access (DC IVAC
+					// on a page whose dirty state is tracked in software),
+					// the retry takes a permission fault, handled as a write.
+					if ((frame->esr & ISS_DATA_CM) != 0)
+						write = false;
 				break;
 
 				case ISS_DATA_DFSC_AFF_L1:
