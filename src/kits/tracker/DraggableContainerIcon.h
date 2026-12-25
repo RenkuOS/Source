@@ -44,12 +44,15 @@ class DraggableContainerIcon : public BView {
 	public:
 		DraggableContainerIcon(BSize iconSize);
 
+		virtual void MessageReceived(BMessage* message);
 		virtual void MouseDown(BPoint where);
 		virtual void MouseUp(BPoint);
 		virtual void MouseMoved(BPoint where, uint32, const BMessage*);
 		virtual void Draw(BRect updateRect);
 
 	private:
+		void	_SetIconSize(BSize iconSize);
+
 		BSize	fIconSize;
 		uint32	fDragButton;
 		BPoint	fClickPoint;

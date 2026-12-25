@@ -12,6 +12,7 @@
 
 #include "ShowImageApp.h"
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Catalog.h>
@@ -37,7 +38,8 @@ ShowImageApp::ShowImageApp()
 	BApplication(kApplicationSignature),
 	fOpenPanel(new BFilePanel(B_OPEN_PANEL)),
 	fPulseStarted(false),
-	fLastWindowFrame(BRect(30, 30, 430, 330))
+	fLastWindowFrame(BRect(30, 30, 29 + roundf(401 * ui_scale()),
+		29 + roundf(301 * ui_scale())))
 {
 	B_TRANSLATE_MARK_SYSTEM_NAME_VOID("ShowImage");
 	_UpdateLastWindowFrame();
@@ -245,7 +247,14 @@ ShowImageApp::_CheckClipboard()
 void
 ShowImageApp::_UpdateLastWindowFrame()
 {
-	fLastWindowFrame = fSettings.GetRect("WindowFrame", fLastWindowFrame);
+	BRect frame = fSettings.GetRect("WindowFrame", fLastWindowFrame);
+	if (fSettings.GetBool("WindowSizeAt100%", false)) {
+		// the size is saved at 100%, older settings have it in pixels
+		const float scaling = ui_scale();
+		frame.right = roundf(frame.left + (frame.Width() + 1) * scaling - 1);
+		frame.bottom = roundf(frame.top + (frame.Height() + 1) * scaling - 1);
+	}
+	fLastWindowFrame = frame;
 	// Compensate the offset which we always add to new windows.
 	fLastWindowFrame.OffsetBy(-20, -20);
 }

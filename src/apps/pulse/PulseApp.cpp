@@ -13,6 +13,7 @@
 
 #include "PulseApp.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -313,8 +314,9 @@ LoadInDeskbar()
 		width = min_width;
 	}
 
+	// the width setting is at 100%
 	float height = deskbar->MaxItemHeight();
-	BRect rect(0, 0, width - 1, height - 1);
+	BRect rect(0, 0, ceilf(width * ui_scale()) - 1, height - 1);
 	DeskbarPulseView *replicant = new DeskbarPulseView(rect);
 	status_t err = deskbar->AddItem(replicant);
 	delete replicant;

@@ -207,10 +207,15 @@ MediaWindow::~MediaWindow()
 	_ClearParamView();
 
 	char buffer[512];
+	// the size at 100%, the position on screen
 	BRect rect = Frame();
+	const float scaling = ui_scale();
+	rect.right = rect.left + (rect.Width() + 1) / scaling - 1;
+	rect.bottom = rect.top + (rect.Height() + 1) / scaling - 1;
 	PRINT_OBJECT(rect);
-	snprintf(buffer, 512, "# MediaPrefs Settings\n rect = %i,%i,%i,%i\n",
-		int(rect.left), int(rect.top), int(rect.right), int(rect.bottom));
+	snprintf(buffer, 512,
+		"# MediaPrefs Settings\n rect at 100%% = %g,%g,%g,%g\n",
+		rect.left, rect.top, rect.right, rect.bottom);
 
 	BPath path;
 	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
@@ -351,6 +356,12 @@ MediaWindow::MessageReceived(BMessage* message)
 				resume_thread(fRestartThread);
 			break;
 		}
+
+		case B_FONTS_UPDATED:
+			// the items have their new widths
+			_UpdateListViewMinWidth();
+			BWindow::MessageReceived(message);
+			break;
 
 		case B_MEDIA_WEB_CHANGED:
 		case ML_SELECTED_NODE:
