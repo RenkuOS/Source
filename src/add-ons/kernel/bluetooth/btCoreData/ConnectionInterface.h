@@ -18,6 +18,7 @@ extern DoublyLinkedList<HciConnection> sConnectionList;
 HciConnection* ConnectionByHandle(uint16 handle, hci_id hid);
 HciConnection* ConnectionByDestination(const bdaddr_t& destination,
 	hci_id hid);
+int LinkType(uint16 handle, hci_id hid);
 
 
 HciConnection* AddConnection(uint16 handle, int type, const bdaddr_t& dst,
