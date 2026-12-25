@@ -191,20 +191,22 @@ BDirectory::SetTo(const BDirectory* dir, const char* path)
 
 	// open node
 	status_t error = _SetTo(dirFD, path, true);
-	if (error != B_OK)
-		return error;
-
-	// open dir
-	error = set_dir_fd(_kern_open_dir(dir->fDirFd, path));
-	if (error < 0) {
-		Unset();
-		return (fCStatus = error);
+	if (error == B_OK) {
+		// open dir
+		error = set_dir_fd(_kern_open_dir(dirFD, path));
+		if (error < 0) {
+			Unset();
+			fCStatus = error;
+		}
 	}
 
 	if (dir == this) {
-		// cleanup after _SetTo()
+		// cleanup after _SetTo(), whether it worked or not
 		_kern_close(dirFD);
 	}
+
+	if (error < 0)
+		return error;
 
 	// set close on exec flag on dir FD
 	fcntl(fDirFd, F_SETFD, FD_CLOEXEC);
