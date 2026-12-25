@@ -45,26 +45,34 @@ static const UTimeUnitFormatStyle kTimeUnitStyleToICU[] = {
 };
 
 
+static status_t
+_CreateFormatter(const BLanguage& language, const time_unit_style style,
+	TimeUnitFormat*& formatter)
+{
+	formatter = NULL;
+	if (style != B_TIME_UNIT_ABBREVIATED && style != B_TIME_UNIT_FULL)
+		return B_BAD_VALUE;
+
+	Locale icuLocale(language.Code());
+	UErrorCode icuStatus = U_ZERO_ERROR;
+	formatter = new TimeUnitFormat(icuLocale, kTimeUnitStyleToICU[style],
+		icuStatus);
+	if (formatter == NULL)
+		return B_NO_MEMORY;
+
+	if (!U_SUCCESS(icuStatus))
+		return B_ERROR;
+
+	return B_OK;
+}
+
+
 BTimeUnitFormat::BTimeUnitFormat(const time_unit_style style)
 	: Inherited()
 {
-	Locale icuLocale(fLanguage.Code());
-	UErrorCode icuStatus = U_ZERO_ERROR;
-	if (style != B_TIME_UNIT_ABBREVIATED && style != B_TIME_UNIT_FULL) {
-		fFormatter = NULL;
-		fInitStatus = B_BAD_VALUE;
-		return;
-	}
-
-	fFormatter = new TimeUnitFormat(icuLocale, kTimeUnitStyleToICU[style],
-		icuStatus);
-	if (fFormatter == NULL) {
-		fInitStatus = B_NO_MEMORY;
-		return;
-	}
-
-	if (!U_SUCCESS(icuStatus))
-		fInitStatus = B_ERROR;
+	status_t status = _CreateFormatter(fLanguage, style, fFormatter);
+	if (status != B_OK)
+		fInitStatus = status;
 }
 
 
@@ -73,23 +81,9 @@ BTimeUnitFormat::BTimeUnitFormat(const BLanguage& language,
 	const time_unit_style style)
 	: Inherited(language, conventions)
 {
-	Locale icuLocale(fLanguage.Code());
-	UErrorCode icuStatus = U_ZERO_ERROR;
-	if (style != B_TIME_UNIT_ABBREVIATED && style != B_TIME_UNIT_FULL) {
-		fFormatter = NULL;
-		fInitStatus = B_BAD_VALUE;
-		return;
-	}
-
-	fFormatter = new TimeUnitFormat(icuLocale, kTimeUnitStyleToICU[style],
-		icuStatus);
-	if (fFormatter == NULL) {
-		fInitStatus = B_NO_MEMORY;
-		return;
-	}
-
-	if (!U_SUCCESS(icuStatus))
-		fInitStatus = B_ERROR;
+	status_t status = _CreateFormatter(fLanguage, style, fFormatter);
+	if (status != B_OK)
+		fInitStatus = status;
 }
 
 

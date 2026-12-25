@@ -21,6 +21,7 @@ class DurationFormatTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(FrFRLocale_FormatAbbreviated_ReturnsAbbreviatedFormat);
 	CPPUNIT_TEST(EnUSLocale_FormatHour_ReturnsOnlyHour);
 	CPPUNIT_TEST(FrFRLocaleAndNonEmptyString_FormatHour_AppendsHour);
+	CPPUNIT_TEST(InvalidStyle_TimeUnitFormat_InitCheckFails);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -107,6 +108,22 @@ public:
 		// We check that the passed BString is not truncated. This makes it easy
 		// to append several units to the same string, as BDurationFormat does.
 		CPPUNIT_ASSERT_EQUAL(BString("5 hours5\xc2\xa0heures"), buffer);
+	}
+
+	void InvalidStyle_TimeUnitFormat_InitCheckFails()
+	{
+		BFormattingConventions englishFormat("en_US");
+		BLanguage englishLanguage("en");
+		const time_unit_style badStyle = (time_unit_style)2;
+
+		BTimeUnitFormat format(englishLanguage, englishFormat, badStyle);
+		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, format.InitCheck());
+		BTimeUnitFormat defaultFormat(badStyle);
+		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, defaultFormat.InitCheck());
+
+		BString buffer;
+		CPPUNIT_ASSERT_EQUAL(B_NO_INIT,
+			format.Format(buffer, 5, B_TIME_UNIT_HOUR));
 	}
 };
 
