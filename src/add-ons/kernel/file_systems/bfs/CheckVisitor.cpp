@@ -33,7 +33,8 @@ CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
-	fIncompleteStatus(B_OK)
+	fIncompleteStatus(B_OK),
+	fRepairStatus(B_OK)
 {
 }
 
@@ -63,6 +64,7 @@ CheckVisitor::StartBitmapPass()
 	}
 
 	fIncompleteStatus = B_OK;
+	fRepairStatus = B_OK;
 	memset(&Control().stats, 0, sizeof(check_control::stats));
 
 	// initialize bitmap
@@ -173,7 +175,14 @@ CheckVisitor::WriteBackCheckBitmap()
 				FATAL(("error writing bitmap: %s\n", strerror(status)));
 				return status;
 			}
-			transaction.Done();
+
+			status = transaction.Done();
+			if (status != B_OK) {
+				// the log could not be written: these bitmap blocks are not
+				// repaired
+				FATAL(("could not write bitmap: %s\n", strerror(status)));
+				return status;
+			}
 		}
 	}
 
@@ -264,6 +273,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 					status = transaction.Done();
 				if (status != B_OK) {
 					Control().status = status;
+					_RepairFailed(status);
 					return B_OK;
 				}
 			}
@@ -287,6 +297,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 			&& (Control().flags & BFS_FIX_BITMAP_ERRORS) != 0) {
 			Control().status = _RemoveInvalidNode(parent, NULL, inode,
 				treeName);
+			_RepairFailed(Control().status);
 		} else
 			Control().status = B_ERROR;
 
@@ -488,10 +499,22 @@ CheckVisitor::_RemoveInvalidNode(Inode* parent, BPlusTree* tree,
 
 	if (status == B_OK) {
 		entry_cache_remove(GetVolume()->ID(), parent->ID(), name);
-		transaction.Done();
+		status = transaction.Done();
 	}
 
 	return status;
+}
+
+
+/*!	Remembers that repairing an entry failed with \a status (if it is not
+	B_OK), so that the check reports it when it ends. Control().status alone
+	is overwritten by the next node that is visited.
+*/
+void
+CheckVisitor::_RepairFailed(status_t status)
+{
+	if (status != B_OK && fRepairStatus == B_OK)
+		fRepairStatus = status;
 }
 
 

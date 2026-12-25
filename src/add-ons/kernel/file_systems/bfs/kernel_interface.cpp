@@ -797,6 +797,11 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 					&& checker->IncompleteStatus() != B_OK) {
 					// a rebuilt index may lack an inode
 					checker->Control().status = checker->IncompleteStatus();
+				} else if (status == B_ENTRY_NOT_FOUND
+					&& checker->Control().status == B_ENTRY_NOT_FOUND
+					&& checker->RepairStatus() != B_OK) {
+					// an entry could not be renamed or removed
+					checker->Control().status = checker->RepairStatus();
 				}
 			}
 
