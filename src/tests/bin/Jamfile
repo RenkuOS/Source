@@ -9,3 +9,8 @@ SimpleTest desklink_remove_action_test :
 
 	: be
 ;
+
+SubDirHdrs $(HAIKU_TOP) src bin autobrightness ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src bin autobrightness ] ;
+
+SimpleTest AutoBrightnessTest : AutoBrightnessTest.cpp AutoBrightnessLogic.cpp ;
