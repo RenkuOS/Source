@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+#
+# Firmware for the Realtek chips that realtekwifi89 drives with the help of
+# the rtw89 driver of Linux, from linux-firmware. Each file is pinned to a
+# commit and checked against its SHA-256. They come from the GitLab
+# repository of linux-firmware, as for realtek_rtw88_wifi_firmwares.
+local realtekFirmwarePackage = realtek_rtw89_wifi_firmwares.hpkg ;
+HaikuPackage $(realtekFirmwarePackage) ;
+
+local commit = 47f82709fc3e093d9c6aacf86b78cfd94cd362d4 ;
+local linuxFirmware
+	= https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$(commit) ;
+
+# RTL8852BE, firmware format 2 (0.29.29.19), which carries the BB, RF and
+# TX power tables as firmware elements.
+local rtl8852bFirmware = [ DownloadFile rtw8852b_fw-2.bin
+	: $(linuxFirmware)/rtw89/rtw8852b_fw-2.bin
+	:
+	: 0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba ] ;
+# At this commit the licence has a hyphen in its name; the rtw88 package
+# fetches the same text under its older name, with an underscore.
+local licenseFile = [ DownloadFile LICENCE.rtlwifi-firmware.txt
+	: $(linuxFirmware)/LICENSES/LICENCE.rtlwifi-firmware.txt
+	:
+	: a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e ] ;
+
+AddFilesToPackage data firmware realtekwifi89 : $(rtl8852bFirmware) ;
+AddFilesToPackage data licenses : $(licenseFile) : "Realtek rtlwifi (firmware)" ;
+
+BuildHaikuPackage $(realtekFirmwarePackage) : realtek_rtw89_wifi_firmwares ;
