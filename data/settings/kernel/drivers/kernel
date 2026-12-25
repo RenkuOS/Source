@@ -71,3 +71,10 @@ load_symbols true
 
 #qemu_single_step_hack true
 	# Activates a hack that allows single-stepping under QEMU to work.
+
+#scheduler_sleeper_penalty false
+	# Stops lowering the priority of threads below the real-time priorities
+	# that block before their quantum ends, and takes the time a thread slept
+	# off the time it used. Threads that mostly wait for I/O then preempt busy
+	# threads of a lower priority when they wake up. Defaults to true (the
+	# penalty is applied).
