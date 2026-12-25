@@ -74,6 +74,8 @@ class PadBlocker : public BInputServerFilter
 	private:
 		bigtime_t 			_lastKeyUp; //timestamp of last B_KEY_DOWN
 		bigtime_t 			_threshold;
+		uint32				_previousButtons;
+		uint32				_blockedButtons;
 		status_t			GetSettingsPath(BPath& path);
 };
 
@@ -93,6 +95,8 @@ PadBlocker::PadBlocker()
 {
 	_lastKeyUp = 0;
 	_threshold = 300; //~one third of a second?
+	_previousButtons = 0;
+	_blockedButtons = 0;
 
 	touchpad_settings settings;
 
@@ -167,19 +171,88 @@ filter_result PadBlocker::Filter(BMessage *message, BList *outList)
 		case B_MOUSE_DOWN:
 		{
 			int32 device;
-			// do nothing if disabled
-			if (_threshold == 0)
-				break;
-
 			// only block touchpad devices
 			if (message->FindInt32("be:device_subtype", &device) != B_OK
 				|| device != B_TOUCHPAD_POINTING_DEVICE)
 				break;
 
+			int32 buttons = 0;
+			message->FindInt32("buttons", &buttons);
+			uint32 current = (uint32)buttons;
+			uint32 newlyPressed = current & ~_previousButtons;
+			_previousButtons = current;
+
+			// do nothing if disabled
+			if (_threshold == 0)
+				break;
+
 			bigtime_t now = system_time();
 			// if less than the threshold has passed, tell input server
-			// to ignore this message
-			if ((now - _lastKeyUp) < _threshold) res = B_SKIP_MESSAGE;
+			// to ignore this message and record which button(s) were blocked
+			if ((now - _lastKeyUp) < _threshold) {
+				_blockedButtons |= newlyPressed != 0 ? newlyPressed : current;
+				res = B_SKIP_MESSAGE;
+			} else if (_blockedButtons != 0) {
+				message->ReplaceInt32("buttons",
+					(int32)(current & ~_blockedButtons));
+			}
+			break;
+		}
+
+		case B_MOUSE_UP:
+		{
+			int32 device;
+			if (message->FindInt32("be:device_subtype", &device) != B_OK
+				|| device != B_TOUCHPAD_POINTING_DEVICE)
+				break;
+
+			int32 buttons = 0;
+			message->FindInt32("buttons", &buttons);
+			uint32 current = (uint32)buttons;
+			uint32 newlyReleased = _previousButtons & ~current;
+			_previousButtons = current;
+
+			if (_blockedButtons == 0)
+				break;
+
+			uint32 unblockedReleased = newlyReleased & ~_blockedButtons;
+			_blockedButtons &= current;
+
+			if (unblockedReleased == 0 && newlyReleased != 0) {
+				res = B_SKIP_MESSAGE;
+			} else if (_blockedButtons != 0) {
+				message->ReplaceInt32("buttons",
+					(int32)(current & ~_blockedButtons));
+			}
+			break;
+		}
+
+		case B_MOUSE_MOVED:
+		{
+			int32 device;
+			if (_threshold == 0)
+				break;
+
+			if (message->FindInt32("be:device_subtype", &device) != B_OK
+				|| device != B_TOUCHPAD_POINTING_DEVICE)
+				break;
+
+			// Suppress accidental palm brushes while typing, but never
+			// interrupt an active unblocked button drag.
+			int32 buttons = 0;
+			message->FindInt32("buttons", &buttons);
+			uint32 effectiveButtons = (uint32)buttons & ~_blockedButtons;
+			if (effectiveButtons != 0) {
+				if (_blockedButtons != 0)
+					message->ReplaceInt32("buttons", (int32)effectiveButtons);
+				break;
+			}
+
+			bigtime_t now = system_time();
+			if ((now - _lastKeyUp) < _threshold)
+				res = B_SKIP_MESSAGE;
+			else if (_blockedButtons != 0)
+				message->ReplaceInt32("buttons", 0);
 			break;
 		}
 
