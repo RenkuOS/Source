@@ -25,7 +25,9 @@
 #include "accelerant.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #include <accelerant_ext.h>
@@ -46,6 +48,19 @@ is_combined(const display_mode& mode)
 {
 	return (mode.flags & B_SCROLL) != 0
 		&& mode.virtual_width == 2 * mode.timing.h_display;
+}
+
+
+//!	What app_server and the Screen preferences ask for, and the answer, with
+//!	the time (the syslog has none) to line it up with the driver's lines.
+static void
+log_request(const char* what, const display_mode& mode, const char* answer)
+{
+	syslog(LOG_INFO, "intel_xe.accelerant: %" B_PRId64 " ms: %s %ux%u "
+		"(timing %ux%u, space 0x%" B_PRIx32 ", flags 0x%" B_PRIx32 "): %s\n",
+		system_time() / 1000, what, mode.virtual_width, mode.virtual_height,
+		mode.timing.h_display, mode.timing.v_display, mode.space, mode.flags,
+		answer);
 }
 
 
@@ -115,7 +130,13 @@ intel_xe_update_connected_displays(bool* internalPanelOn)
 
 	uint32 count = gInfo->shared_info->mode_count;
 	fill_mode_list();
-	return gInfo->shared_info->mode_count != count;
+	if (gInfo->shared_info->mode_count == count)
+		return false;
+	syslog(LOG_INFO, "intel_xe.accelerant: %" B_PRId64 " ms: %" B_PRIu32
+		" modes, the combined desktop is %s\n", system_time() / 1000,
+		gInfo->shared_info->mode_count,
+		combined_listed() ? "listed" : "withdrawn");
+	return true;
 }
 
 
@@ -148,7 +169,10 @@ intel_xe_propose_display_mode(display_mode* target, const display_mode* low,
 {
 	if ((target->timing.flags & RADEON_MODE_MULTIMON_REQUEST) != 0
 		&& (target->timing.flags & RADEON_MODE_MULTIMON_REPLY) == 0) {
-		if (!combined_listed())
+		bool listed = combined_listed();
+		log_request("multi-monitor test", *target,
+			listed ? "supported" : "not supported, combined mode not listed");
+		if (!listed)
 			return B_UNSUPPORTED;
 		target->timing.flags &= ~RADEON_MODE_MULTIMON_REQUEST;
 		target->timing.flags |= RADEON_MODE_MULTIMON_REPLY;
@@ -161,8 +185,10 @@ intel_xe_propose_display_mode(display_mode* target, const display_mode* low,
 		&& target->timing.pixel_clock == 0
 		&& low->timing.pixel_clock == 'TKTK'
 		&& high->timing.pixel_clock == 'KTKT';
-	if (!tunnel)
+	if (!tunnel) {
+		log_request("propose", *target, "not supported");
 		return B_UNSUPPORTED;
+	}
 	if (!combined_listed() || target->h_display_start != ms_swap)
 		return B_ERROR;
 		// ms_use_laptop_panel and ms_tv_standard do not apply
@@ -174,6 +200,10 @@ intel_xe_propose_display_mode(display_mode* target, const display_mode* low,
 			return B_OK;
 		case 1:
 			// set: only "no"
+			syslog(LOG_INFO, "intel_xe.accelerant: %" B_PRId64 " ms: swap "
+				"displays %s: %s\n", system_time() / 1000,
+				target->timing.flags != 0 ? "yes" : "no",
+				target->timing.flags == 0 ? "ok" : "not supported");
 			return target->timing.flags == 0 ? B_OK : B_NOT_SUPPORTED;
 	}
 	return B_ERROR;
@@ -185,18 +215,24 @@ intel_xe_set_display_mode(display_mode* mode)
 {
 	if (mode == NULL)
 		return B_BAD_VALUE;
-	if (same_layout(*mode, gInfo->shared_info->current_mode))
+	if (same_layout(*mode, gInfo->shared_info->current_mode)) {
+		log_request("set", *mode, "already the driver's mode");
 		return B_OK;
+	}
 
 	uint32 count = gInfo->shared_info->mode_count;
 	for (uint32 index = 0; index < count; index++) {
 		if (!same_layout(*mode, gInfo->mode_list[index]))
 			continue;
-		if (ioctl(gInfo->device, INTEL_XE_SET_MODE, &index, sizeof(index))
-				!= 0)
-			return errno;
-		return B_OK;
+		status_t status = ioctl(gInfo->device, INTEL_XE_SET_MODE, &index,
+			sizeof(index)) == 0 ? B_OK : errno;
+		char answer[64];
+		snprintf(answer, sizeof(answer), "mode %" B_PRIu32 ", driver: %s",
+			index, strerror(status));
+		log_request("set", *mode, answer);
+		return status;
 	}
+	log_request("set", *mode, "not in the mode list");
 	return B_UNSUPPORTED;
 }
 

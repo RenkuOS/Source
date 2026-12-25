@@ -460,12 +460,16 @@ intel_xe_build_modes(intel_xe_info& info)
 status_t
 intel_xe_set_mode(intel_xe_info& info, uint32 index)
 {
+	TRACE("mode: %" B_PRId64 " ms: mode %" B_PRIu32 " asked for, mode %"
+		B_PRIu32 " set\n", system_time() / 1000, index, info.mode_index);
 	if (index >= info.mode_count)
 		return B_BAD_VALUE;
 	if (index == info.mode_index)
 		return B_OK;
-	if (!info.taken_over || !info.policy_range)
+	if (!info.taken_over || !info.policy_range) {
+		TRACE("mode: not ours to set (adopt mode)\n");
 		return B_NOT_ALLOWED;
+	}
 
 	if (info.combined_index != 0) {
 		if (index == info.combined_index)

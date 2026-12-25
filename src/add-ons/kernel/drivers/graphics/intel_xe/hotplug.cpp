@@ -176,13 +176,19 @@ update_external_display(intel_xe_info& info)
 //	#pragma mark - clone policy
 
 
-//!	"hdmi trial" needs the HDMI arm file; it is renamed and synced before
-//!	the first port B write of a boot, so a hang leaves the next boot alone.
+//! The arm file was consumed this boot and not spent on a failed lighting.
+static bool sArmed;
+
+
+/*!	"hdmi trial" needs the HDMI arm file; it is renamed and synced before
+	the first port B write of a boot, so a hang leaves the next boot alone.
+	It then covers every lighting of the boot (replugs, the combined
+	desktop) until one fails; after a failure a new arm file is needed.
+*/
 static bool
 consume_hdmi_arm(void)
 {
-	static bool sConsumed;
-	if (sConsumed)
+	if (sArmed)
 		return true;
 	status_t status = _kern_rename(-1, INTEL_XE_HDMI_ARM_FILE, -1,
 		INTEL_XE_HDMI_ARM_FILE_USED);
@@ -192,7 +198,7 @@ consume_hdmi_arm(void)
 		return false;
 	}
 	_kern_sync();
-	sConsumed = true;
+	sArmed = true;
 	TRACE("clone: HDMI arm file consumed, the next boot will not try\n");
 	return true;
 }
@@ -214,8 +220,14 @@ xe_clone_start(intel_xe_info& info)
 	if (status == B_OK && gHdmiPolicy == HDMI_TRIAL) {
 		info.clone_trial = true;
 		info.clone_trial_end = system_time() + TRIAL_DURATION;
-		TRACE("clone: trial, rolled back in %d s unless confirmed "
-			"(xe_hdmi_probe --confirm)\n", TRIAL_DURATION / 1000000);
+		TRACE("clone: %" B_PRId64 " ms: trial, rolled back in %d s unless "
+			"confirmed (xe_hdmi_probe --confirm)\n", system_time() / 1000,
+			TRIAL_DURATION / 1000000);
+	} else if (status != B_OK && status != B_NOT_ALLOWED
+		&& gHdmiPolicy == HDMI_TRIAL) {
+		// B_NOT_ALLOWED: refused before the first write
+		sArmed = false;
+		TRACE("clone: lighting failed, the next try needs a new arm file\n");
 	}
 	return status;
 }
@@ -251,7 +263,8 @@ update_clone(intel_xe_info& info)
 				// failed or not armed: not again until a replug
 	} else {
 		if (info.clone_trial && system_time() >= info.clone_trial_end) {
-			TRACE("clone: trial over, not confirmed: rolling back\n");
+			TRACE("clone: %" B_PRId64 " ms: trial over, not confirmed: "
+				"rolling back\n", system_time() / 1000);
 			xe_clone_disable(info);
 			info.clone_trial = false;
 			info.clone_blocked = true;
