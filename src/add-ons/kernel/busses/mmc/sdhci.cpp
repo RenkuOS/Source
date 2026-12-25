@@ -153,8 +153,8 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		"    Slot type: %" PRIx8 "\n"
 		"    Supported voltages: %" PRIx8 "\n"
 		"    Max block length: %" PRIx8 "\n"
-		"    Base clock frequency: %" PRId8 " MHz\n"
-		"    Timeout clock: %" PRId8 " kHz\n",
+		"    Base clock frequency: %" PRIu8 " MHz\n"
+		"    Timeout clock: %" B_PRIu32 " kHz\n",
 		fRegisters->capabilities.UseTuningForSDR50() ? "SDR50 needs retuning, " : "",
 		fRegisters->capabilities.TypeDSupport() ? "Type-D, " : "",
 		fRegisters->capabilities.TypeCSupport() ? "Type-C, " : "",

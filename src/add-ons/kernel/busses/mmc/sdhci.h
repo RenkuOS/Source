@@ -289,7 +289,8 @@ class ClockControl
 				divider = (divider + 1) / 2;
 			uint16_t bits = fBits & ~0xffc0;
 			bits |= divider << 8;
-			bits |= (divider >> 8) & 0xc0;
+			// Divider bits 9:8 occupy register bits 7:6.
+			bits |= (divider >> 2) & 0xc0;
 			fBits = bits;
 
 			return divider == 0 ? 1 : divider * 2;
@@ -345,11 +346,10 @@ class SoftwareReset {
 
 		bool ResetAll() {
 			fBits = 1;
-			int i = 0;
-			// wait up to 100ms
-			while ((fBits & 1) != 0 && i++ < 10)
+			// Include the final read after the full 100 ms interval.
+			for (int i = 0; i < 10 && (fBits & 1) != 0; i++)
 				snooze(10000);
-			return i < 10;
+			return (fBits & 1) == 0;
 		}
 
 		void ResetCommandAndDataLines() {
@@ -422,7 +422,7 @@ class Capabilities
 		uint8_t ClockMultiplier() { return (fBits >> 48) & 0xFF; }
 		uint8_t RetuningModes() { return (fBits >> 46) & 3; }
 		bool UseTuningForSDR50() { return (fBits >> 45) & 1; }
-		uint8_t RetuningTimerCount() { return (fBits >> 40) & 7; }
+		uint8_t RetuningTimerCount() const { return (fBits >> 40) & 0xf; }
 		bool TypeDSupport() { return (fBits >> 38) & 1; }
 		bool TypeCSupport() { return (fBits >> 37) & 1; }
 		bool TypeASupport() { return (fBits >> 36) & 1; }
@@ -446,7 +446,7 @@ class Capabilities
 		uint32_t TimeoutClockFrequency()
 		{
 			bool megahertz = (fBits >> 7) & 1;
-			uint32_t frequency = (fBits >> 0) & 0x1F;
+			uint32_t frequency = fBits & 0x3f;
 			if (megahertz)
 				frequency *= 1000;
 			return frequency;
