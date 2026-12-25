@@ -12,3 +12,7 @@ SubDirHdrs $(HAIKU_TOP) src kits package ;
 
 SimpleTest fetch_file_job_test : fetch_file_job_test.cpp
 	: package be $(TARGET_NETWORK_LIBS) [ TargetLibstdc++ ] ;
+
+UseHeaders [ FDirName $(HAIKU_TOP) src libs libsolv ] : true ;
+SimpleTest version_order_test : version_order_test.cpp
+	: [ MultiArchDefaultGristFiles libsolv.a ] package be ;
