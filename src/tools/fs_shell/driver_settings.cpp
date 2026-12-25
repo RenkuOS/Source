@@ -154,6 +154,8 @@ get_word(char **_pos, char **_word, int32_t assignmentMode, bool allowNewLine)
 		if (pos[0] == '#') {
 			while (pos[0] && pos[0] != '\n')
 				pos++;
+			if (pos[0] == '\0')
+				break;
 		}
 		pos++;
 	}
@@ -292,16 +294,20 @@ parse_parameters(struct fssh_driver_parameter **_parameters, int *_count,
 		fssh_status_t status;
 
 		status = parse_parameter(&parameter, _pos, level);
-		if (status < FSSH_B_OK)
+		if (status < FSSH_B_OK) {
+			free(parameter.values);
 			return status;
+		}
 
 		if (status != NO_PARAMETER) {
 			fssh_driver_parameter *newParameter;
 
 			newArray = (fssh_driver_parameter*)realloc(*_parameters, (*_count + 1)
 				* sizeof(struct fssh_driver_parameter));
-			if (newArray == NULL)
+			if (newArray == NULL) {
+				free(parameter.values);
 				return FSSH_B_NO_MEMORY;
+			}
 	
 			fssh_memcpy(&newArray[*_count], &parameter, sizeof(struct fssh_driver_parameter));
 			newParameter = &newArray[*_count];
@@ -390,7 +396,9 @@ new_settings(char *buffer, const char *driverName)
 	if (parse_settings(handle) == FSSH_B_OK)
 		return handle;
 
-	free(handle);
+	// free what was parsed, but the caller still owns the buffer
+	handle->text = NULL;
+	free_settings(handle);
 	return NULL;
 }
 
@@ -744,7 +752,9 @@ fssh_parse_driver_settings_string(const char *settingsString)
 			if (parse_settings(handle) == FSSH_B_OK)
 				return handle;
 
-			free(handle);
+			// frees what was parsed, the text and the handle
+			free_settings(handle);
+			return NULL;
 		}
 		free(text);
 	}
