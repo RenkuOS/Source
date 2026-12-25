@@ -35,6 +35,7 @@ struct CraftedResource {
 	int32		id;
 	const void*	data;
 	uint32		size;
+	const char*	name;
 };
 
 
@@ -64,6 +65,12 @@ public:
 		uint32 infoTableOffset = dataOffset + dataSize;
 		uint32 infoTableSize = count
 			* (kMinResourceInfoBlockSize + kResourceInfoSeparatorSize);
+		for (int32 i = 0; i < count; i++) {
+			if (resources[i].name != NULL)
+				infoTableSize += strlen(resources[i].name) + 1;
+		}
+		fDataOffset = dataOffset;
+		fInfoTableEnd = infoTableOffset + infoTableSize;
 
 		fData.resize(kX86ResourcesOffset + infoTableOffset + infoTableSize);
 		memcpy(&fData[0], kX86ResourceFileMagic, 4);
@@ -105,17 +112,48 @@ public:
 			offset += resources[i].size;
 		}
 
-		// info table: type, ID, index, empty name, separator
+		// info table: type, ID, index, name, separator
 		uint32 info = infoTableOffset;
 		for (int32 i = 0; i < count; i++) {
+			uint16 nameSize = resources[i].name != NULL
+				? strlen(resources[i].name) + 1 : 0;
 			Put32(info, resources[i].type);
 			Put32(info + 4, resources[i].id);
 			Put32(info + 8, i + 1);
-			Put16(info + 12, 0);
-			Put32(info + 14, 0xffffffff);
-			Put32(info + 18, 0xffffffff);
-			info += kMinResourceInfoBlockSize + kResourceInfoSeparatorSize;
+			Put16(info + 12, nameSize);
+			if (nameSize > 0) {
+				memcpy(&fData[kX86ResourcesOffset + info + 14],
+					resources[i].name, nameSize);
+			}
+			info += 14 + nameSize;
+			Put32(info, 0xffffffff);
+			Put32(info + 4, 0xffffffff);
+			info += kResourceInfoSeparatorSize;
 		}
+	}
+
+	// Offsets of parts of the file to damage, relative to the start of
+	// the resources, as Put32() takes them.
+
+	static uint32 IndexEntryOffset(int32 index)
+	{
+		return kResourceIndexSectionOffset + kResourceIndexSectionHeaderSize
+			+ index * kResourceIndexEntrySize;
+	}
+
+	static uint32 InfoTableSizeOffset()
+	{
+		return kResourceIndexSectionOffset + 124;
+	}
+
+	uint32 DataOffset() const
+	{
+		return fDataOffset;
+	}
+
+	uint32 InfoTableEnd() const
+	{
+		return fInfoTableEnd;
 	}
 
 	void Put32(uint32 offset, uint32 value)
@@ -143,6 +181,8 @@ public:
 private:
 	std::vector<uint8>	fData;
 	bool				fOtherByteOrder;
+	uint32				fDataOffset;
+	uint32				fInfoTableEnd;
 };
 
 
@@ -204,11 +244,24 @@ load_all_resources()
 }
 
 
+static void
+set_to_must_fail()
+{
+	BFile file(kDamagedFile, B_READ_ONLY);
+	BResources resources;
+	if (resources.SetTo(&file) != B_IO_ERROR)
+		_exit(1);
+}
+
+
 class DamagedResourcesTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(DamagedResourcesTest);
 	CPPUNIT_TEST(OtherByteOrder_EmptyVersionInfo_LoadsWithoutCrash);
 	CPPUNIT_TEST(OtherByteOrder_ShortVersionInfo_KeepsTrailingBytes);
 	CPPUNIT_TEST(OtherByteOrder_AddResource_ReadsBackSameValues);
+	CPPUNIT_TEST(WrappingResourceSize_SetTo_ReturnsIoError);
+	CPPUNIT_TEST(WrappingInfoTableSize_SetTo_ReturnsIoError);
+	CPPUNIT_TEST(InfoTableEndsInsideInfo_SetTo_ReturnsIoError);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -307,6 +360,72 @@ public:
 				value, expected);
 			CPPUNIT_ASSERT_MESSAGE(message, value == expected);
 		}
+	}
+
+	void WrappingResourceSize_SetTo_ReturnsIoError()
+	{
+		// offset + size wraps around to 4 in 32 bits: a 4 GB resource in
+		// a 2 KB file used to be accepted.
+		const char* string = "a string";
+		CraftedResource resources[] = {
+			{ B_STRING_TYPE, 1, string, (uint32)strlen(string) + 1 },
+		};
+		CraftedResourceFile crafted(resources, 1, false);
+		crafted.Put32(CraftedResourceFile::IndexEntryOffset(0) + 4,
+			0 - crafted.DataOffset() + 4);
+		crafted.WriteTo(kDamagedFile);
+
+		BFile file(kDamagedFile, B_READ_ONLY);
+		BResources resourceFile;
+		status_t error = resourceFile.SetTo(&file);
+		if (error == B_OK) {
+			const char* name;
+			size_t size = 0;
+			resourceFile.GetResourceInfo(B_STRING_TYPE, 1, &name, &size);
+			char message[64];
+			snprintf(message, sizeof(message),
+				"accepted a resource of %zu bytes", size);
+			CPPUNIT_FAIL(message);
+		}
+		CPPUNIT_ASSERT_EQUAL(B_IO_ERROR, error);
+	}
+
+	void WrappingInfoTableSize_SetTo_ReturnsIoError()
+	{
+		// info table offset + size wraps around in 32 bits: this used to
+		// try to allocate almost 4 GB for the table.
+		const char* string = "a string";
+		CraftedResource resources[] = {
+			{ B_STRING_TYPE, 1, string, (uint32)strlen(string) + 1 },
+		};
+		CraftedResourceFile crafted(resources, 1, false);
+		crafted.Put32(CraftedResourceFile::InfoTableSizeOffset(),
+			0 - crafted.DataOffset());
+		crafted.WriteTo(kDamagedFile);
+
+		BFile file(kDamagedFile, B_READ_ONLY);
+		BResources resourceFile;
+		CPPUNIT_ASSERT_EQUAL(B_IO_ERROR, resourceFile.SetTo(&file));
+	}
+
+	void InfoTableEndsInsideInfo_SetTo_ReturnsIoError()
+	{
+		// The table ends 8 bytes after the first info, which is not a
+		// separator: there is no room for another info. Reading its name
+		// size used to read 2 bytes past the table, which only crashes
+		// under the guarded heap (MALLOC_DEBUG=g); the name makes the
+		// table 32 bytes long, so that it ends at the guard page.
+		const char* string = "a string";
+		CraftedResource resources[] = {
+			{ B_STRING_TYPE, 1, string, (uint32)strlen(string) + 1,
+				"123456789" },
+		};
+		CraftedResourceFile crafted(resources, 1, false);
+		crafted.Put32(crafted.InfoTableEnd() - 8, 0x01010101);
+		crafted.Put32(crafted.InfoTableEnd() - 4, 0x01010101);
+		crafted.WriteTo(kDamagedFile);
+
+		assert_runs_without_crash(set_to_must_fail);
 	}
 };
 

@@ -586,11 +586,11 @@ ResourceFile::_InitELFXFile(BFile& file, uint64 fileSize)
 					throw Exception(B_IO_ERROR, "Invalid ELF program header: "
 						"invalid program offset: %lu.", offset);
 				}
-				uint64 segmentEnd = offset + size;
-				if (segmentEnd > fileSize) {
+				if (size > fileSize - offset) {
 					throw Exception(B_IO_ERROR, "Invalid ELF section header: "
-						"segment exceeds file: %lu.", segmentEnd);
+						"segment exceeds file: %lu.", offset + size);
 				}
+				uint64 segmentEnd = offset + size;
 				resourceOffset = std::max(resourceOffset, segmentEnd);
 				resourceAlignment = std::max(resourceAlignment, alignment);
 			}
@@ -644,11 +644,11 @@ ResourceFile::_InitELFXFile(BFile& file, uint64 fileSize)
 					throw Exception(B_IO_ERROR, "Invalid ELF section header: "
 						"invalid section offset: %lu.", offset);
 				}
-				uint64 sectionEnd = offset + size;
-				if (sectionEnd > fileSize) {
+				if (size > fileSize - offset) {
 					throw Exception(B_IO_ERROR, "Invalid ELF section header: "
-						"section exceeds file: %lu.", sectionEnd);
+						"section exceeds file: %lu.", offset + size);
 				}
+				uint64 sectionEnd = offset + size;
 				resourceOffset = std::max(resourceOffset, sectionEnd);
 			}
 		}
@@ -718,11 +718,11 @@ ResourceFile::_InitPEFFile(BFile& file, const PEFContainerHeader& pefHeader)
 			throw Exception(B_IO_ERROR, "Invalid PEF section header: invalid "
 				"section offset: %" B_PRIu32 ".", offset);
 		}
-		uint32 sectionEnd = offset + size;
-		if (sectionEnd > fileSize) {
+		if (size > fileSize - offset) {
 			throw Exception(B_IO_ERROR, "Invalid PEF section header: section "
-				"exceeds file: %" B_PRIu32 ".", sectionEnd);
+				"exceeds file: %" B_PRIu32 ".", offset + size);
 		}
+		uint32 sectionEnd = offset + size;
 		resourceOffset = std::max(resourceOffset, sectionEnd);
 	}
 	if (resourceOffset >= fileSize) {
@@ -835,8 +835,10 @@ ResourceFile::_ReadIndex(resource_parse_info& parseInfo)
 	// info table offset and size
 	uint32 infoTableOffset = _GetInt(header.rish_info_table_offset);
 	uint32 infoTableSize = _GetInt(header.rish_info_table_size);
-	if (infoTableOffset + infoTableSize > fileSize)
+	if (infoTableOffset > fileSize
+		|| infoTableSize > fileSize - infoTableOffset) {
 		throw Exception(B_IO_ERROR, "Invalid info table location.");
+	}
 	parseInfo.info_table_offset = infoTableOffset;
 	parseInfo.info_table_size = infoTableSize;
 
@@ -890,7 +892,7 @@ ResourceFile::_ReadIndexEntry(BPositionIO& buffer,
 	uint32 size = _GetInt(entry.rie_size);
 
 	// check the location
-	if (result && offset + size > fileSize) {
+	if (result && (offset > fileSize || size > fileSize - offset)) {
 		if (!peekAhead) {
 			throw Exception(B_IO_ERROR, "Invalid resource index entry: index: "
 				"%" B_PRId32 ", offset: %" B_PRIu32 " (%" B_PRIx32 "), "
@@ -937,11 +939,11 @@ ResourceFile::_ReadInfoTable(resource_parse_info& parseInfo)
 	ArrayDeleter<bool> readIndicesDeleter(readIndices);
 	for (int32 i = 0; i < resourceCount; i++)
 		readIndices[i] = false;
-	MemArea area(tableData, dataSize);
 	const void* data = tableData;
 	// check the table end/check sum
 	if (_ReadInfoTableEnd(data, dataSize))
 		dataSize -= kResourceInfoTableEndSize;
+	MemArea area(tableData, dataSize);
 	// read the infos
 	int32 resourceIndex = 1;
 	uint32 minRemainderSize
@@ -973,6 +975,10 @@ ResourceFile::_ReadInfoTable(resource_parse_info& parseInfo)
 				data = skip_bytes(data, kResourceInfoSeparatorSize);
 			} else {
 				// another info follows
+				if (!area.check(data, kMinResourceInfoSize)) {
+					throw Exception(B_IO_ERROR, "Unexpected end of resource "
+						"info table after index %" B_PRId32 ".", resourceIndex);
+				}
 				info = (const resource_info*)data;
 			}
 			resourceIndex++;
