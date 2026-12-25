@@ -518,6 +518,7 @@ BQuery::_EvaluateStack()
 			error = node->GetString(predicate);
 		if (error == B_OK)
 			error = _SetPredicate(predicate.String());
+		delete node;
 		delete fStack;
 		fStack = NULL;
 	}
@@ -538,15 +539,21 @@ BQuery::_ParseDates(BString& parsedPredicate)
 
 	while (pos[0]) {
 		if (pos[0] == '\\') {
+			// skip the escaped character, too
 			pos++;
+			if (pos[0] != '\0')
+				pos++;
 			continue;
 		}
 		if (pos[0] == '"')
 			quotes = !quotes;
 		else if (!quotes && pos[0] == '%') {
 			const char* end = strchr(pos + 1, '%');
-			if (end == NULL)
-				continue;
+			if (end == NULL) {
+				// no date string, leave the rest as it is
+				pos += strlen(pos);
+				break;
+			}
 
 			parsedPredicate.Append(start, pos - start);
 			start = end + 1;
