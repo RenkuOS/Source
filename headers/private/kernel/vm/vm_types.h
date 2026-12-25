@@ -149,7 +149,9 @@ public:
 	bool					busy_io : 1;
 	bool					accessed : 1;
 	bool					modified : 1;
-	uint8					_unused : 1;
+	bool					swap_refused : 1;
+		// a swap device refused to store it, see VMAnonymousCache::WriteAsync();
+		// cleared when it is written, or found modified again
 
 	uint8					usage_count;
 
@@ -209,8 +211,7 @@ vm_page::vm_page(page_num_t pageNumber)
 
 	InitState(PAGE_STATE_FREE);
 	busy = busy_io = false;
-	accessed = modified = false;
-	_unused = 0;
+	accessed = modified = swap_refused = false;
 	usage_count = 0;
 
 	fWiredCount = 0;
