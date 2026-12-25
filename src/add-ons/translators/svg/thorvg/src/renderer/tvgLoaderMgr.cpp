@@ -380,6 +380,9 @@ tvg::Loader* LoaderMgr::loader(const char* name, const char* data, uint32_t size
     return nullptr;
 }
 
+//Local change: makes the loader of a font by its name, set by SVGCore
+FontLoader* (*svgFontLoader)(const char* name) = nullptr;
+
 tvg::Loader* LoaderMgr::font(const char* name)
 {
     ScopedLock lock(_key);
@@ -389,6 +392,13 @@ tvg::Loader* LoaderMgr::font(const char* name)
             ++loader->sharing;
             return loader;
         }
+    }
+    if (auto loader = svgFontLoader ? svgFontLoader(name) : nullptr) {
+        loader->name = duplicate(name);
+        loader->cached = true;
+        ++loader->sharing;
+        _activeLoaders.back(loader);
+        return loader;
     }
     return nullptr;
 }
