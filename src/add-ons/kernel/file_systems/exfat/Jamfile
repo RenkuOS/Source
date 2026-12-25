@@ -4,6 +4,8 @@ UsePrivateHeaders kernel ;
 UsePrivateHeaders shared storage ;
 UsePrivateHeaders file_systems ;
 
+# exfat_host.cpp is not built here: it is a test program for the build host, that
+# runs exfat_update.cpp on a disk image, see the comment in it.
 KernelAddon exfat :
 	DataStream.cpp
 	DeviceOpener.cpp

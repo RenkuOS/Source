@@ -5,6 +5,10 @@
  * Host exercise for the exFAT writer. It speaks to a disk image through the
  * same exfat_update.cpp the kernel add-on uses. mkfs.exfat and fsck.exfat
  * are external tools; their source is not compiled in.
+ *
+ * No Jamfile builds this file. To build it, in this directory:
+ *   g++ -std=c++17 -DEXFAT_HOST_TEST -I. exfat_update.cpp exfat_host.cpp
+ * It takes an image made by mkfs.exfat as its argument.
  */
 
 #include <errno.h>
