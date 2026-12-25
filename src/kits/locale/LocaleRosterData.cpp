@@ -499,10 +499,13 @@ LocaleRosterData::_LoadTimeSettings()
 		status = settings.Unflatten(&file);
 	if (status == B_OK) {
 		BString timeZoneID;
-		if (settings.FindString(kTimezoneField, &timeZoneID) == B_OK)
-			_SetDefaultTimeZone(BTimeZone(timeZoneID.String()));
-		else
-			_SetDefaultTimeZone(BTimeZone(BTimeZone::kNameOfGmtZone));
+		BTimeZone timeZone(BTimeZone::kNameOfGmtZone);
+		if (settings.FindString(kTimezoneField, &timeZoneID) == B_OK) {
+			BTimeZone savedZone(timeZoneID.String());
+			if (savedZone.InitCheck() == B_OK)
+				timeZone = savedZone;
+		}
+		_SetDefaultTimeZone(timeZone);
 
 		return B_OK;
 	}
