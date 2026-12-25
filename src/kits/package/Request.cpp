@@ -72,6 +72,8 @@ BRequest::Process(bool failIfCanceledOnly)
 			if (!failIfCanceledOnly || error == B_CANCELED)
 				return error;
 		}
+		if (fInitStatus != B_OK && !failIfCanceledOnly)
+			return fInitStatus;
 	}
 
 	return B_OK;

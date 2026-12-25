@@ -128,7 +128,10 @@ BRefreshRepositoryRequest::JobSucceeded(BSupportKit::BJob* job)
 		// the remote repo cache has a different checksum, we fetch it
 		fValidateChecksumJob = NULL;
 			// don't re-trigger fetching if anything goes wrong, fail instead
-		_FetchRepositoryCache();
+		status_t result = _FetchRepositoryCache();
+		if (result != B_OK)
+			fInitStatus = result;
+				// makes Process() fail instead of keeping the stale cache
 	}
 }
 
