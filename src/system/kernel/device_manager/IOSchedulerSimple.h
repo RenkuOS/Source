@@ -55,7 +55,7 @@ private:
 			struct RequestOwnerHashTable;
 			struct Stall;
 
-			void				_Finisher();
+			void				_Finisher(IOOperation* failed = NULL);
 			bool				_FinisherWorkPending();
 			off_t				_ComputeRequestOwnerBandwidth(
 									int32 priority) const;
