@@ -296,8 +296,8 @@ InstalledTypes::_AddSubtype(Supertype &super, const char *sub)
 
 	status_t err = super.AddSubtype(sub);
 	if (!err && fCachedMessage) {
-		char type[B_PATH_NAME_LENGTH];
-		sprintf(type, "%s/%s", super.GetName(), sub);
+		BString type;
+		type << super.GetName() << '/' << sub;
 		err = fCachedMessage->AddString("types", type);
 	}
 	return err;
