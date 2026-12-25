@@ -31,16 +31,6 @@
 
 
 /*!
-	\fn BNumberFormat::BNumberFormat(const BNumberFormat& other)
-	\brief Copy Constructor.
-
-	\param other The BNumberFormat object to copy from.
-
-	\since Haiku R1
-*/
-
-
-/*!
 	\fn BNumberFormat::~BNumberFormat()
 	\brief Destructor.
 

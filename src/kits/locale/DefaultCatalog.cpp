@@ -102,19 +102,6 @@ DefaultCatalog::DefaultCatalog(const entry_ref &catalogOwner,
 }
 
 
-/*!	Constructs a DefaultCatalog and reads it from the resources of the
-	given entry-ref (which usually is an app- or add-on-file).
-	InitCheck() will be B_OK if catalog could be loaded successfully, it will
-	give an appropriate error-code otherwise.
-*/
-DefaultCatalog::DefaultCatalog(entry_ref *appOrAddOnRef)
-	:
-	HashMapCatalog("", "", 0)
-{
-	fInitCheck = ReadFromResource(*appOrAddOnRef);
-}
-
-
 /*!	Constructs an empty DefaultCatalog with given sig and language.
 	This is used for editing/testing purposes.
 	InitCheck() will always be B_OK.
