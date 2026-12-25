@@ -119,8 +119,21 @@ set_powered(v3d_info* info, bool powered)
 }
 
 
-/*!	Spec 2.2. On failure the bridges stay stopped (or were never opened)
-	and V3D must not be touched.
+/*!	Whether the details of a power-up or power-down are logged: as for
+	failed jobs, the first 8 resets, then every 256th (a client can cause
+	resets at will). Attach (no reset yet) logs.
+*/
+static bool
+log_reset_details(v3d_info* info)
+{
+	return info->resets <= 8 || info->resets % 256 == 0;
+}
+
+
+/*!	Spec 2.2. Opens only the CPU's way in: V3D's way to memory stays shut
+	until v3d_open_memory(), after the caller has set up what V3D needs
+	first (its MMU). On failure the bridges stay stopped (or were never
+	opened) and V3D must not be touched.
 */
 status_t
 v3d_power_up(v3d_info* info)
@@ -152,17 +165,77 @@ v3d_power_up(v3d_info* info)
 	}
 	info->clockRate = firmware_clock_rate(kTagGetClockRate);
 
-	// memory side first, then the CPU's way in
-	status = bridge_set_stopped(info, kBridgeV3dMaster, false);
-	if (status == B_OK)
-		status = bridge_set_stopped(info, kBridgeV3dSlave, false);
+	status = bridge_set_stopped(info, kBridgeV3dSlave, false);
 	if (status != B_OK) {
 		v3d_power_down(info);
 		return status;
 	}
 
+	// the reset is expected to clear the stop request of the memory port
+	// (idle_memory_port()); with it set, V3D could reach no memory
+	uint32 port = v3d_read(info->core, kGmpConfig);
+	if ((port & kGmpConfigStopRequest) != 0) {
+		if (log_reset_details(info)) {
+			V3D_TRACE("the memory port is still stopped after the reset "
+				"(config %#" B_PRIx32 "); restarting it\n", port);
+		}
+		v3d_write(info->core, kGmpConfig, port & ~kGmpConfigStopRequest);
+	}
+
 	set_powered(info, true);
 	return B_OK;
+}
+
+
+/*!	Spec 2.2, step 9: opens V3D's way to memory (the master bridge), after
+	v3d_power_up() and once V3D's MMU is on, so that everything V3D sends
+	from then on is translated. On failure V3D is powered down again (spec
+	2.5).
+*/
+status_t
+v3d_open_memory(v3d_info* info)
+{
+	status_t status = bridge_set_stopped(info, kBridgeV3dMaster, false);
+	if (status != B_OK) {
+		// the interrupts were set up already: quiet while it goes down
+		v3d_mask_interrupts(info);
+		v3d_power_down(info);
+	}
+	return status;
+}
+
+
+/*!	Spec 2.3, step 0: the core's memory port takes no new reads or
+	writes, and the ones outstanding finish while the MMU still translates
+	them, so that nothing V3D issued before a power-down or reset reaches
+	memory after it. Logged (rate-limited) if anything was outstanding, or
+	if the port does not go idle in 100 ms; power-down goes on then.
+*/
+static void
+idle_memory_port(v3d_info* info)
+{
+	uint32 before = v3d_read(info->core, kGmpStatus);
+	v3d_write(info->core, kGmpConfig, kGmpConfigStopRequest);
+	bigtime_t start = system_time();
+	uint32 status;
+	while (gmp_status_busy(
+			status = v3d_read(info->core, kGmpStatus))) {
+		if (system_time() - start > 100000) {
+			if (log_reset_details(info)) {
+				V3D_TRACE("the memory port does not go idle: status %#"
+					B_PRIx32 " (%#" B_PRIx32 " before the stop request)\n",
+					status, before);
+			}
+			return;
+		}
+		spin(1);
+	}
+	if (gmp_status_busy(before) && log_reset_details(info)) {
+		V3D_TRACE("the memory port went idle in %" B_PRId64 " us; %" B_PRIu32
+			" reads and %" B_PRIu32 " writes were outstanding (status %#"
+			B_PRIx32 ")\n", system_time() - start, gmp_status_reads(before),
+			gmp_status_writes(before), before);
+	}
 }
 
 
@@ -173,6 +246,8 @@ v3d_power_up(v3d_info* info)
 status_t
 v3d_power_down(v3d_info* info)
 {
+	if (info->powered)
+		idle_memory_port(info);
 	set_powered(info, false);
 
 	// the CPU's way in first, then let V3D's memory traffic drain; the
@@ -294,10 +369,21 @@ v3d_mmu_flush(v3d_info* info)
 }
 
 
-/*!	Spec 3.2: everything the MMU needs is set before it is enabled. */
+/*!	Spec 3.2: everything the MMU needs is set before it is enabled, and
+	the MMU is on before V3D can reach memory: the caller opens the master
+	bridge (v3d_open_memory()) after this, then flushes (3.4). After a
+	power-up the MMU is expected off; if it is still on, V3D's hub kept its
+	state through the reset, which is logged.
+*/
 void
 v3d_mmu_enable(v3d_info* info)
 {
+	uint32 control = v3d_read(info->hub, kMmuControl);
+	if ((control & kMmuEnable) != 0 && log_reset_details(info)) {
+		V3D_TRACE("the MMU is still on before its set-up (control %#" B_PRIx32
+			"): V3D's hub was not reset\n", control);
+	}
+
 	v3d_write(info->hub, kMmuPageTableBase,
 		(uint32)(info->pageTableAddress >> kV3dPageShift));
 	v3d_write(info->hub, kMmuFaultRedirect, kMmuFaultRedirectEnable
@@ -308,7 +394,6 @@ v3d_mmu_enable(v3d_info* info)
 		| kMmuInvalidEntryAbort | kMmuOutOfRangeInterrupt
 		| kMmuOutOfRangeAbort);
 	v3d_write(info->hub, kMmuCacheControl, kMmuCacheEnable);
-	v3d_mmu_flush(info);
 }
 
 
@@ -467,7 +552,7 @@ v3d_interrupt(void* data)
 			events |= kEventComputeDone;
 		if ((core & kCoreIntProtectionViolation) != 0) {
 			info->protectionStatus
-				= v3d_read(info->core, kCoreProtectionStatus) | 1u << 31;
+				= v3d_read(info->core, kGmpStatus) | 1u << 31;
 				// nonzero even when the status register reads 0
 		}
 	}
@@ -523,6 +608,18 @@ v3d_reset(v3d_info* info, bool verbose)
 			v3d_read(info->core, kRenderListCurrent),
 			v3d_read(info->hub, kMmuControl));
 	}
+	// A fault the interrupt handler saw was logged with the address and
+	// client it read before acknowledging it (which clears them, spec 3.5).
+	// One still latched here raised no interrupt: its registers still hold
+	// it.
+	uint32 latched = v3d_read(info->hub, kMmuControl) & kMmuFaultLatched;
+	if (verbose && latched != 0) {
+		uint32 client = v3d_read(info->hub, kMmuFaultClient);
+		V3D_TRACE("unreported MMU fault (control bits %#" B_PRIx32 ") at %#"
+			B_PRIx64 " by %s (%#" B_PRIx32 ")\n", latched, v3d_fault_address(
+				v3d_read(info->hub, kMmuFaultAddress), info->virtualWidth),
+			v3d_fault_client(client), client);
+	}
 
 	info->resets++;
 	v3d_mask_interrupts(info);
@@ -536,7 +633,27 @@ v3d_reset(v3d_info* info, bool verbose)
 			"lost\n");
 		return;
 	}
+	if (verbose) {
+		// what the reset left; V3D cannot reach memory yet
+		V3D_TRACE("after the reset: bin list %#" B_PRIx32 " at %#" B_PRIx32
+			", render list %#" B_PRIx32 " at %#" B_PRIx32 ", binner pool %#"
+			B_PRIx32 " + %#" B_PRIx32 ", MMU control %#" B_PRIx32 "\n",
+			v3d_read(info->core, kBinListStatus),
+			v3d_read(info->core, kBinListCurrent),
+			v3d_read(info->core, kRenderListStatus),
+			v3d_read(info->core, kRenderListCurrent),
+			v3d_read(info->core, kBinnerOverflowAddress),
+			v3d_read(info->core, kBinnerOverflowSize),
+			v3d_read(info->hub, kMmuControl));
+	}
 
+	// the MMU is on before V3D reaches memory again (spec 2.4)
 	v3d_mmu_enable(info);
 	v3d_setup_interrupts(info);
+	if (v3d_open_memory(info) != B_OK) {
+		V3D_TRACE("reset failed: V3D's way to memory does not open, the "
+			"device is lost\n");
+		return;
+	}
+	v3d_mmu_flush(info);
 }

@@ -127,6 +127,9 @@ struct v3d_info {
 	ConditionVariable eventCondition;
 	uint32			resets;
 	uint32			failedJobs;
+	v3d_bo*			binnerPool;
+		// the overflow buffer the binner had last, kept until the next
+		// control list ends or a reset (jobs.cpp)
 	bool			needsReset;
 		// an MMU flush failed: the executor resets the core (it owns the
 		// registers while a job runs) and then frees the quarantine
@@ -189,6 +192,7 @@ v3d_write(volatile uint8* base, uint32 offset, uint32 value)
 
 // hardware.cpp
 status_t	v3d_power_up(v3d_info* info);
+status_t	v3d_open_memory(v3d_info* info);
 status_t	v3d_power_down(v3d_info* info);
 status_t	v3d_identify(v3d_info* info);
 void		v3d_mmu_enable(v3d_info* info);

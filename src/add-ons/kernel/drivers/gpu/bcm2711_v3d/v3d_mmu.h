@@ -25,6 +25,14 @@ static const uint32 kV3dPageShift = 12;
 static const uint32 kV3dPageSize = 1 << kV3dPageShift;
 static const uint32 kV3dPageCount = 1u << 20;
 
+/*!	The physical memory the MMU sends faulting accesses to (its fault
+	redirect register holds only the first page). How many bits of the
+	faulting address the redirect keeps is not documented; as a precaution
+	the area is 2 MiB, aligned to its size, rather than one page (spec
+	1.4).
+*/
+static const uint32 kV3dScratchSize = 2u << 20;
+
 
 /*!	The entry that maps a page to \a physical, or 0 if the address is not
 	page aligned or beyond the MMU's \a physicalWidth bits (and what an

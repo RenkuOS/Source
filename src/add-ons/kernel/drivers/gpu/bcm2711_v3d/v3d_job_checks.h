@@ -93,4 +93,32 @@ v3d_overflow_fits(size_t allocated, size_t more)
 }
 
 
+/*!	The binner keeps the overflow buffer it was given last as its pool,
+	also after its job (spec 3.6), so a pool is freed only when the bin job
+	that may still use it is done. After a control list
+	job, the newest of its overflow buffers (\a chain, newest first) becomes
+	the binner's \a pool and is taken off \a chain; after a reset
+	(\a reset), which empties the binner's pool, \a pool becomes NULL.
+	Returns the buffer that is no longer the pool (the caller frees it), or
+	NULL. Without a new buffer and without a reset, the pool stays: a job
+	that needed no more memory may still have used it.
+*/
+template<typename Buffer>
+static inline Buffer*
+v3d_next_binner_pool(Buffer*& pool, Buffer*& chain, bool reset)
+{
+	if (!reset && chain == NULL)
+		return NULL;
+
+	Buffer* stale = pool;
+	pool = NULL;
+	if (!reset) {
+		pool = chain;
+		chain = chain->chain;
+		pool->chain = NULL;
+	}
+	return stale;
+}
+
+
 #endif	// V3D_JOB_CHECKS_H

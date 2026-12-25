@@ -296,10 +296,11 @@ map_registers(const char* name, phys_addr_t base, size_t size, area_id& area,
 
 static status_t
 create_contiguous(const char* name, size_t size, area_id& area,
-	void*& address, phys_addr_t& physical)
+	void*& address, phys_addr_t& physical, phys_addr_t alignment = 0)
 {
 	virtual_address_restrictions virtualRestrictions = {};
 	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.alignment = alignment;
 	area = create_area_etc(B_SYSTEM_TEAM, name, size, B_CONTIGUOUS,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
 		&physicalRestrictions, &address);
@@ -354,8 +355,8 @@ initialize_device(v3d_info* info)
 	info->maxLockedBytes = (uint64)system.max_pages * B_PAGE_SIZE / 2;
 	info->maxTeamBytes = info->maxLockedBytes / 2;
 
-	// the page table: one entry per page of the 4 GB, and the page that
-	// faulting accesses go to
+	// the page table: one entry per page of the 4 GB, and the area that
+	// faulting accesses go to (v3d_mmu.h)
 	void* address;
 	status = create_contiguous("v3d page table",
 		kV3dPageCount * sizeof(uint32), info->pageTableArea, address,
@@ -363,13 +364,14 @@ initialize_device(v3d_info* info)
 	if (status != B_OK)
 		return status;
 	info->pageTable = (uint32*)address;
-	status = create_contiguous("v3d scratch page", B_PAGE_SIZE,
-		info->scratchArea, address, info->scratchAddress);
+	status = create_contiguous("v3d scratch area", kV3dScratchSize,
+		info->scratchArea, address, info->scratchAddress, kV3dScratchSize);
 	if (status != B_OK)
 		return status;
 	if ((info->pageTableAddress + kV3dPageCount * sizeof(uint32) - 1)
 			>> info->physicalWidth != 0
-		|| info->scratchAddress >> info->physicalWidth != 0) {
+		|| (info->scratchAddress + kV3dScratchSize - 1)
+			>> info->physicalWidth != 0) {
 		V3D_TRACE("the page table is out of the MMU's reach\n");
 		return B_NO_MEMORY;
 	}
@@ -385,8 +387,13 @@ initialize_device(v3d_info* info)
 		return status;
 	info->interruptInstalled = true;
 
+	// V3D's MMU is on before V3D can reach memory (spec 2.2, 3.2)
 	v3d_mmu_enable(info);
 	v3d_setup_interrupts(info);
+	status = v3d_open_memory(info);
+	if (status != B_OK)
+		return status;
+	v3d_mmu_flush(info);
 
 	info->executor = spawn_kernel_thread(v3d_executor_thread, "v3d executor",
 		B_DISPLAY_PRIORITY, info);
@@ -396,6 +403,9 @@ initialize_device(v3d_info* info)
 
 	V3D_TRACE("page table at %#" B_PRIxPHYSADDR ", interrupt %" B_PRIu32 "\n",
 		info->pageTableAddress, info->interrupt);
+	V3D_TRACE("faulting accesses go to %#" B_PRIxPHYSADDR " - %#"
+		B_PRIxPHYSADDR "\n", info->scratchAddress,
+		info->scratchAddress + kV3dScratchSize - 1);
 	return B_OK;
 }
 
@@ -419,6 +429,8 @@ uninitialize_device(v3d_info* info)
 	if (info->powered)
 		v3d_power_down(info);
 	v3d_free_quarantine(info);
+	if (info->binnerPool != NULL)
+		v3d_put_buffer(info, info->binnerPool);
 
 	// a wedged core may still read the page table and write the scratch
 	// page: they are kept

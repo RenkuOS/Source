@@ -300,6 +300,71 @@ test_tfu_and_csd_checks()
 }
 
 
+struct Chunk {
+	Chunk*	chain;
+};
+
+
+/*!	The binner's pool across jobs: the newest overflow buffer of a job is
+	kept until the next job that gives the binner one ends, or a reset.
+*/
+static void
+test_binner_pool()
+{
+	Chunk a = {}, b = {}, c = {}, d = {};
+	Chunk* pool = NULL;
+
+	// job 1 gave the binner a, then b (newest first): b stays, a goes
+	b.chain = &a;
+	Chunk* chain = &b;
+	Chunk* stale = v3d_next_binner_pool(pool, chain, false);
+	CHECK(stale == NULL && pool == &b && b.chain == NULL && chain == &a);
+
+	// job 2 needed no memory: the binner may still have used b
+	chain = NULL;
+	CHECK(v3d_next_binner_pool(pool, chain, false) == NULL && pool == &b);
+
+	// job 3 gave c, then d: b is freed now (job 3, which may have used it,
+	// is over), d stays
+	d.chain = &c;
+	chain = &d;
+	stale = v3d_next_binner_pool(pool, chain, false);
+	CHECK(stale == &b && pool == &d && d.chain == NULL && chain == &c);
+
+	// a reset empties the binner's pool, also without a new chain
+	chain = NULL;
+	stale = v3d_next_binner_pool(pool, chain, true);
+	CHECK(stale == &d && pool == NULL && chain == NULL);
+	CHECK(v3d_next_binner_pool(pool, chain, true) == NULL && pool == NULL);
+
+	// a failed job's chain is not taken (the executor frees all of it)
+	chain = &c;
+	CHECK(v3d_next_binner_pool(pool, chain, true) == NULL && pool == NULL
+		&& chain == &c);
+}
+
+
+/*!	The memory port's status: idle only without outstanding reads, writes
+	or configuration change (spec 2.3, step 0).
+*/
+static void
+test_memory_port()
+{
+	CHECK(!gmp_status_busy(0));
+	// reset, read/write active and violation bits alone are not "busy"
+	CHECK(!gmp_status_busy(1u << 31 | 1 << 5 | 1 << 4 | 1 << 0));
+	CHECK(gmp_status_busy(1 << 16) && gmp_status_reads(5 << 16) == 5);
+	CHECK(gmp_status_busy(1 << 24) && gmp_status_writes(0x7fu << 24) == 0x7f);
+	CHECK(gmp_status_busy(kGmpStatusConfigBusy));
+	// configuration busy is bit 3; bit 2 (a counter overflow) is not busy
+	CHECK(gmp_status_busy(1 << 3) && !gmp_status_busy(1 << 2));
+	CHECK(gmp_status_reads(0x7fu << 24) == 0
+		&& gmp_status_writes(0x7f << 16) == 0);
+	// bit 23, between the two counts, belongs to neither
+	CHECK(gmp_status_reads(1 << 23) == 0 && gmp_status_writes(1 << 23) == 0);
+}
+
+
 int
 main()
 {
@@ -310,6 +375,8 @@ main()
 	test_board();
 	test_cl_checks();
 	test_tfu_and_csd_checks();
+	test_binner_pool();
+	test_memory_port();
 
 	printf("%d checks, %d failed\n", sChecks, sFailures);
 	return sFailures == 0 ? 0 : 1;

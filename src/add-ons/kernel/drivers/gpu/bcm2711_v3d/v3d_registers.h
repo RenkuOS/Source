@@ -84,6 +84,9 @@ static const uint32 kMmuInvalidEntryInterrupt = 1 << 18;
 static const uint32 kMmuInvalidEntryAbort = 1 << 19;
 static const uint32 kMmuOutOfRangeInterrupt = 1 << 25;
 static const uint32 kMmuOutOfRangeAbort = 1 << 26;
+static const uint32 kMmuFaultLatched = 1 << 12 | 1 << 20 | 1 << 27;
+	// write violation, invalid entry, out of range: latched until the
+	// register is written back (spec 1.4, 3.5)
 
 static const uint32 kMmuPageTableBase = 0x1204;
 	// physical address >> 12
@@ -155,7 +158,22 @@ static const uint32 kBinTileMemorySize = 0x0174;
 static const uint32 kBinnerOverflowAddress = 0x0308;
 static const uint32 kBinnerOverflowSize = 0x030c;
 
-static const uint32 kCoreProtectionStatus = 0x0800;
+// the core's general memory port (GMP), its way to the bus (spec 1.4); its
+// status register also holds the protection status
+static const uint32 kGmpStatus = 0x0800;
+static const uint32 kGmpStatusConfigBusy = 1 << 3;
+static inline uint32 gmp_status_reads(uint32 value)
+	{ return (value >> 16) & 0x7f; }
+static inline uint32 gmp_status_writes(uint32 value)
+	{ return (value >> 24) & 0x7f; }
+static inline bool gmp_status_busy(uint32 value)
+{
+	// reads or writes outstanding, or a configuration change pending
+	return gmp_status_reads(value) != 0 || gmp_status_writes(value) != 0
+		|| (value & kGmpStatusConfigBusy) != 0;
+}
+static const uint32 kGmpConfig = 0x0804;
+static const uint32 kGmpConfigStopRequest = 1 << 1;
 
 // compute shader dispatch: seven configuration words, the first starts it
 static const uint32 kComputeStatus = 0x0900;

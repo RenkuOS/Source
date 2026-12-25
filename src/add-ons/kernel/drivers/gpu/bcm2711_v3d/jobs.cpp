@@ -85,7 +85,9 @@ job_result(v3d_info* info, uint32 events, uint32 done)
 
 /*!	Mesa: simulator_submit_cl_ioctl(). The binner's requests for more
 	memory are answered here (Mesa: v3d_isr_core()); the overflow buffers
-	are chained into \a overflow and freed with the job.
+	are chained into \a overflow and freed with the job, except the newest,
+	which the binner may still hold as its pool (see
+	v3d_next_binner_pool()).
 */
 static status_t
 run_control_list(v3d_info* info, v3d_job* job, v3d_bo*& overflow)
@@ -95,7 +97,9 @@ run_control_list(v3d_info* info, v3d_job* job, v3d_bo*& overflow)
 	if (request.bcl_start != request.bcl_end) {
 		atomic_set(&info->events, 0);
 
-		// no overflow memory left over from the job before: it is freed
+		// The binner drops the pool it kept from the job before (spec 3.6);
+		// that buffer stays allocated until this job is over
+		// (info->binnerPool).
 		v3d_write(info->core, kBinnerOverflowSize, 0);
 		v3d_invalidate_caches(info);
 
@@ -214,6 +218,19 @@ run_compute(v3d_info* info, v3d_job* job)
 }
 
 
+/*!	After a reset, which empties the binner's pool: frees the buffer it had
+	last. Device locked.
+*/
+static void
+drop_binner_pool(v3d_info* info)
+{
+	v3d_bo* none = NULL;
+	v3d_bo* stale = v3d_next_binner_pool(info->binnerPool, none, true);
+	if (stale != NULL)
+		v3d_put_buffer(info, stale);
+}
+
+
 status_t
 v3d_executor_thread(void* data)
 {
@@ -229,6 +246,7 @@ v3d_executor_thread(void* data)
 			info->needsReset = false;
 			v3d_reset(info, true);
 			v3d_free_quarantine(info);
+			drop_binner_pool(info);
 		}
 		v3d_job* job = info->firstJob;
 		if (job == NULL)
@@ -278,8 +296,16 @@ v3d_executor_thread(void* data)
 			// a pending quarantine needs no reset of its own now
 			info->needsReset = false;
 			v3d_free_quarantine(info);
+			drop_binner_pool(info);
 		}
 
+		if (status == B_OK) {
+			// the newest overflow buffer may still be the binner's pool
+			v3d_bo* stale = v3d_next_binner_pool(info->binnerPool, overflow,
+				false);
+			if (stale != NULL)
+				v3d_put_buffer(info, stale);
+		}
 		while (overflow != NULL) {
 			v3d_bo* next = overflow->chain;
 			v3d_put_buffer(info, overflow);
