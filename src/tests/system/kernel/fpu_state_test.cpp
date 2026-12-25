@@ -179,7 +179,7 @@ struct fp_state {
 };
 
 static const int kVectorWords = 32;
-static const bool kSyscallsResetControl = true;
+static const bool kSyscallsResetControl = false;
 
 #define FP_LOAD(base) \
 	".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n" \
