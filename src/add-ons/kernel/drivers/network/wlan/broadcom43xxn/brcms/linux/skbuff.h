@@ -213,6 +213,7 @@ skb_tailroom(const struct sk_buff* skb)
 struct sk_buff* dev_alloc_skb(unsigned int length);
 void dev_kfree_skb(struct sk_buff* skb);
 void dev_kfree_skb_any(struct sk_buff* skb);
+u16 skb_get_queue_mapping(const struct sk_buff* skb);
 
 
 #endif	// BRCMS_LINUX_SKBUFF_H

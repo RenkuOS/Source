@@ -14,6 +14,7 @@
 struct bcma_bus;
 struct bcma_device;
 struct brcms_phy_pub;
+struct sk_buff;
 struct ssb_sprom;
 
 
@@ -101,6 +102,7 @@ uint brcms_c_calc_frame_time(struct brcms_c_info* wlc, u32 ratespec,
 	u8 preambleType, uint length);
 u16 brcms_c_phytxctl1_calc(struct brcms_c_info* wlc, u32 ratespec);
 u16 brcms_c_stf_d11hdrs_phyctl_txant(struct brcms_c_info* wlc, u32 ratespec);
+u16 brcms_c_stf_phytxchain_sel(struct brcms_c_info* wlc, u32 ratespec);
 void brcms_c_compute_plcp(struct brcms_c_info* wlc, u32 ratespec,
 	uint length, u8* plcp);
 int brcms_c_txfifo(struct brcms_c_info* wlc, uint fifo, struct sk_buff* p);
@@ -133,6 +135,8 @@ void brcms_b_wait_for_wake(struct brcms_hardware* wlc_hw);
 void brcms_b_set_addrmatch(struct brcms_hardware* wlc_hw, int matchRegister,
 	const u8* address);
 bool brcms_b_recv(struct brcms_hardware* wlc_hw, uint fifo, bool bound);
+void brcms_c_recv(struct brcms_c_info* wlc, struct sk_buff* p);
+bool brcms_b_txstatus(struct brcms_hardware* wlc_hw, bool bound, bool* fatal);
 void brcms_c_mac_promisc(struct brcms_c_info* wlc, uint filter_flags);
 void brcms_c_edcf_setparams(struct brcms_c_info* wlc, bool suspend);
 void brcms_c_wme_setparams(struct brcms_c_info* wlc, u16 aci,
