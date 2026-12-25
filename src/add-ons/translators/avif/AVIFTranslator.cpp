@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <AutoDeleter.h>
+
 #include "avif/avif.h"
 
 #include "ConfigView.h"
@@ -401,94 +403,64 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	void* streamData = malloc(streamSize);
 	if (streamData == NULL)
 		return B_NO_MEMORY;
+	MemoryDeleter streamDataDeleter(streamData);
 
-	if (stream->Read(streamData, streamSize) != streamSize) {
-		free(streamData);
+	if (stream->Read(streamData, streamSize) != streamSize)
 		return B_IO_ERROR;
-	}
 
 	avifDecoder* decoder = avifDecoderCreate();
-	if (decoder == NULL) {
-		free(streamData);
+	if (decoder == NULL)
 		return B_NO_MEMORY;
-	}
+	CObjectDeleter<avifDecoder, void, avifDecoderDestroy>
+		decoderDeleter(decoder);
+
+	system_info info;
+	if (get_system_info(&info) == B_OK)
+		decoder->maxThreads = min_c((int32)info.cpu_count, 8);
 
 	avifResult setIOMemoryResult = avifDecoderSetIOMemory(decoder,
 		reinterpret_cast<const uint8_t *>(streamData), streamSize);
-	if (setIOMemoryResult != AVIF_RESULT_OK) {
-		free(streamData);
+	if (setIOMemoryResult != AVIF_RESULT_OK)
 		return B_NO_MEMORY;
-	}
 
 	avifResult decodeResult = avifDecoderParse(decoder);
-	if (decodeResult != AVIF_RESULT_OK) {
-		free(streamData);
+	if (decodeResult != AVIF_RESULT_OK)
 		return B_ILLEGAL_DATA;
-	}
 
 	// We don’t support animations yet.
-	if (decoder->imageCount != 1) {
-		free(streamData);
+	if (decoder->imageCount != 1)
 		return B_ILLEGAL_DATA;
-	}
 
 	avifResult nextImageResult = avifDecoderNextImage(decoder);
-	free(streamData);
 	if (nextImageResult != AVIF_RESULT_OK)
 		return B_ILLEGAL_DATA;
 
 	avifImage* image = decoder->image;
 	int width = image->width;
 	int height = image->height;
-	avifRGBFormat format;
-	uint8_t* pixels;
-	uint32_t rowBytes;
-	color_space colors;
 
-	bool convertToRGB = true;
-	if (image->alphaPlane) {
-		format = AVIF_RGB_FORMAT_BGRA;
-		colors = B_RGBA32;
-	} else if (image->yuvFormat == AVIF_PIXEL_FORMAT_YUV400) {
-		colors = B_GRAY8;
-		convertToRGB = false;
-	} else {
-		format = AVIF_RGB_FORMAT_BGR;
-		colors = B_RGB24;
-	}
+	// libavif converts every kind of image, gray ones and those with more than
+	// 8 bits too. Not to B_RGB24: it puts no padding at the end of a row, and
+	// a BBitmap needs rows of a multiple of four bytes.
+	avifRGBImage rgb = {};
+	CObjectDeleter<avifRGBImage, void, avifRGBImageFreePixels>
+		rgbDeleter(&rgb);
+	avifRGBImageSetDefaults(&rgb, image);
+	rgb.depth = 8;
+	rgb.format = AVIF_RGB_FORMAT_BGRA;
+	rgb.maxThreads = decoder->maxThreads;
+	if (avifRGBImageAllocatePixels(&rgb) != AVIF_RESULT_OK)
+		return B_NO_MEMORY;
+	if (avifImageYUVToRGB(image, &rgb) != AVIF_RESULT_OK)
+		return B_ILLEGAL_DATA;
 
-	if (convertToRGB) {
-		avifRGBImage rgb;
-		avifRGBImageSetDefaults(&rgb, image);
-		rgb.depth = 8;
-		rgb.format = format;
-
-		avifRGBImageAllocatePixels(&rgb);
-		avifResult conversionResult = avifImageYUVToRGB(image, &rgb);
-		if (conversionResult != AVIF_RESULT_OK)
-			return B_ILLEGAL_DATA;
-
-		pixels = rgb.pixels;
-		rowBytes = rgb.rowBytes;
-	} else {
-		// TODO: Add a downsampling (with dithering?) path here, or
-		// alternatively add support for higher bit depth to Haiku
-		// bitmaps, possibly with HDR too.
-		if (image->depth > 8)
-			return B_ILLEGAL_DATA;
-
-		// TODO: Add support for more than just the luma plane.
-		pixels = image->yuvPlanes[0];
-		rowBytes = image->yuvRowBytes[0];
-	}
-
-	uint32 dataSize = rowBytes * height;
+	uint32 dataSize = rgb.rowBytes * height;
 
 	TranslatorBitmap bitmapHeader;
 	bitmapHeader.magic = B_TRANSLATOR_BITMAP;
 	bitmapHeader.bounds.Set(0, 0, width - 1, height - 1);
-	bitmapHeader.rowBytes = rowBytes;
-	bitmapHeader.colors = colors;
+	bitmapHeader.rowBytes = rgb.rowBytes;
+	bitmapHeader.colors = image->alphaPlane != NULL ? B_RGBA32 : B_RGB32;
 	bitmapHeader.dataSize = dataSize;
 
 	// write out Be's Bitmap header
@@ -510,7 +482,7 @@ AVIFTranslator::_TranslateFromAVIF(BPositionIO* stream, BMessage* ioExtension,
 	if (headerOnly)
 		return B_OK;
 
-	bytesWritten = target->Write(pixels, dataSize);
+	bytesWritten = target->Write(rgb.pixels, dataSize);
 	if (bytesWritten < B_OK)
 		return bytesWritten;
 	return B_OK;
