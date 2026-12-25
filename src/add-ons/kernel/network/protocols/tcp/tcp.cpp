@@ -32,6 +32,8 @@
 #include <NetBufferUtilities.h>
 #include <NetUtilities.h>
 
+#include <driver_settings.h>
+
 
 //#define TRACE_TCP
 #ifdef TRACE_TCP
@@ -49,6 +51,11 @@ net_datalink_module_info *gDatalinkModule;
 net_socket_module_info *gSocketModule;
 net_stack_module_info *gStackModule;
 net_policy_module_info *gPolicyModule;
+
+// RFC 3168 ECN negotiation is on by default; "ecn false" in the tcp
+// driver settings file disables it for middleboxes that mangle
+// ECT-marked data or the ECN flags after the handshake
+bool gEcnEnabled = true;
 
 
 static EndpointManager* sEndpointManagers[AF_MAX];
@@ -841,6 +848,13 @@ tcp_error_reply(net_protocol* protocol, net_buffer* cause, net_error error,
 static status_t
 tcp_init()
 {
+	void* settingsHandle = load_driver_settings("tcp");
+	if (settingsHandle != NULL) {
+		gEcnEnabled = get_driver_boolean_parameter(settingsHandle, "ecn",
+			true, true);
+		unload_driver_settings(settingsHandle);
+	}
+
 	rw_lock_init(&sEndpointManagersLock, "endpoint managers");
 
 	status_t status = gStackModule->register_domain_protocols(AF_INET,

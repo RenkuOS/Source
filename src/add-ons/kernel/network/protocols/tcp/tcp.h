@@ -23,6 +23,8 @@
 
 class EndpointManager;
 
+extern bool gEcnEnabled;
+
 enum tcp_state {
 	// establishing a connection
 	CLOSED,
