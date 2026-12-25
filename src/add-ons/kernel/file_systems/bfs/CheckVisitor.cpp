@@ -129,7 +129,6 @@ CheckVisitor::WriteBackCheckBitmap()
 	size_t size = _BitmapSize();
 	off_t usedBlocks = 0;
 
-	// TODO: update the allocation groups used blocks info
 	for (uint32 i = size >> 2; i-- > 0;) {
 		uint32 compare = 1;
 		// Count the number of bits set
@@ -172,37 +171,13 @@ CheckVisitor::WriteBackCheckBitmap()
 		GetVolume()->SuperBlock().used_blocks
 			= HOST_ENDIAN_TO_BFS_INT64(usedBlocks);
 
-		size_t blockSize = GetVolume()->BlockSize();
-		off_t numBitmapBlocks = GetVolume()->NumBitmapBlocks();
-		off_t bitsPerBlock = (off_t)blockSize * 8;
+		status = _WriteCheckBitmap();
 
-		for (uint32 i = 0; i < numBitmapBlocks; i += 512) {
-			Transaction transaction(GetVolume(), 1 + i);
-
-			uint32 blocksToWrite = 512;
-			if (blocksToWrite + i > numBitmapBlocks)
-				blocksToWrite = numBitmapBlocks - i;
-
-			// The transactions may write the log, which applies the pending
-			// frees: mark only those that are still pending now.
-			_MarkUnappliedFrees(i * bitsPerBlock,
-				(i + blocksToWrite) * bitsPerBlock);
-
-			status_t status = transaction.WriteBlocks(1 + i,
-				(uint8*)fCheckBitmap + i * blockSize, blocksToWrite);
-			if (status < B_OK) {
-				FATAL(("error writing bitmap: %s\n", strerror(status)));
-				return status;
-			}
-
-			status = transaction.Done();
-			if (status != B_OK) {
-				// the log could not be written: these bitmap blocks are not
-				// repaired
-				FATAL(("could not write bitmap: %s\n", strerror(status)));
-				return status;
-			}
-		}
+		// The allocation groups still describe the bitmap as it was before.
+		// If writing it failed, parts of it can still have been replaced, and
+		// used_blocks is wrong, too.
+		GetVolume()->Allocator().RebuildGroups();
+		return status;
 	}
 
 	return B_OK;
@@ -630,6 +605,51 @@ CheckVisitor::_MarkUnappliedFrees(off_t first, off_t end)
 		for (off_t block = start; block < stop; block++)
 			_SetCheckBitmapAt(block);
 	}
+}
+
+
+/*!	Writes the check bitmap back over the one of the volume. It ends with
+	writing the log, so that the last parts do not stay in an open transaction
+	that a later failure to write the log would abort.
+*/
+status_t
+CheckVisitor::_WriteCheckBitmap()
+{
+	size_t blockSize = GetVolume()->BlockSize();
+	off_t numBitmapBlocks = GetVolume()->NumBitmapBlocks();
+	off_t bitsPerBlock = (off_t)blockSize * 8;
+	status_t status = B_OK;
+
+	for (uint32 i = 0; i < numBitmapBlocks; i += 512) {
+		Transaction transaction(GetVolume(), 1 + i);
+
+		uint32 blocksToWrite = 512;
+		if (blocksToWrite + i > numBitmapBlocks)
+			blocksToWrite = numBitmapBlocks - i;
+
+		// The transactions may write the log, which applies the pending
+		// frees: mark only those that are still pending now.
+		_MarkUnappliedFrees(i * bitsPerBlock,
+			(i + blocksToWrite) * bitsPerBlock);
+
+		status = transaction.WriteBlocks(1 + i,
+			(uint8*)fCheckBitmap + i * blockSize, blocksToWrite);
+		if (status < B_OK) {
+			FATAL(("error writing bitmap: %s\n", strerror(status)));
+			break;
+		}
+
+		status = transaction.Done();
+		if (status != B_OK) {
+			// the log could not be written: these bitmap blocks are not
+			// repaired
+			FATAL(("could not write bitmap: %s\n", strerror(status)));
+			break;
+		}
+	}
+
+	status_t flushStatus = GetVolume()->GetJournal(0)->FlushLog(NULL, true);
+	return status != B_OK ? status : flushStatus;
 }
 
 

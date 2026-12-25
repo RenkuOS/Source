@@ -56,6 +56,7 @@ public:
 			void			SaveGroup(AllocationGroup& group);
 			void			TransactionStarted();
 			void			TransactionAborted();
+			void			RebuildGroups();
 
 			status_t		ApplyPendingFrees(Transaction& transaction,
 								bool forLog = false);
