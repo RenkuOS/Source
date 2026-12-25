@@ -45,6 +45,9 @@ packages=(
 	ca_root_certificates-2026_10_20-1-any.hpkg
 	lz4-1.9.4-2-x86_64.hpkg
 	lz4_devel-1.9.4-2-x86_64.hpkg
+	libedit-20260512_3.1-1-x86_64.hpkg
+	libedit_devel-20260512_3.1-1-x86_64.hpkg
+	openssh-10.6p2-2-x86_64.hpkg
 	openssl3-3.5.10-1-x86_64.hpkg
 	openssl3_devel-3.5.10-1-x86_64.hpkg
 	zstd-1.5.7-1-x86_64.hpkg
@@ -54,6 +57,8 @@ packages=(
 	xz_utils_devel-5.8.5-1-x86_64.hpkg
 	openssl3_source-3.5.10-1-source.hpkg
 	lz4_source-1.9.4-2-source.hpkg
+	openssh_source-10.6p2-2-source.hpkg
+	libedit_source-20260512_3.1-1-source.hpkg
 	zstd_source-1.5.7-1-source.hpkg
 	xz_utils_source-5.8.5-1-source.hpkg
 )
@@ -61,6 +66,9 @@ sha256s=(
 	2b0d001ccc8af1be383343e51d66c5ee22ee87d7aef5621f1400903f2836e0aa
 	505682c0584144a7086c7ec4177aba06a6e9c11e22fc22958247e04e78a23b31
 	f318f490b310e9ac3e21692f66c3ee7c3b02dacf3c139fae16aede9aa1b5c08e
+	28223979fe346853aee30f79d97061cb2337e89dbe208ec96575053cb5618c85
+	05a4f0bcbfb7954d84491d963b06cda26bac8ec119cdfb4cc4a2c519627333da
+	c79b4ae84038e7ccdae811a5125a97c8c64602110fb9d539825fe6fa1e3e18a1
 	af8efda874888f60c889467733e4b09c543f09a62e6b984914f506cb96a9530d
 	ac760f85ac421603ca10575f0ca7a1225e946a2e8d5b5413addbf667a32edbb5
 	f20c71bce2961502d021e2ae5b95c994d343346b5b89bdc6eb6da0ed1df032ea
@@ -70,6 +78,8 @@ sha256s=(
 	cbf3efa92f7e3da1b5b8139bf0475f18aa34bbba460069aafcaf8e5a1c509c48
 	45dd8c003424ecbb3efd4e096b84d6986d7532bf0dfa1a16d1d53a16ae9fa1d3
 	1050d174ff0d36381da2a4446411d1469b47e9723a6ce8f3526d32cc37dd80b2
+	dd2ec7c174ec0ad847f9c5e0b66c550305ff6b29b82d7cbc9308ff3e70ee513c
+	d9bee4c15320a70f1b9a270047650edce5de52927a94d3440e144b6da844f159
 	1218011b29cf1bbc238b8d08244bd14115f16d724a470723de41aa512ab029e1
 	2c9d2e7a59a3b3383de62804f4b80344732755b8d6c28d03fd81a8b78ee376d3
 )
@@ -78,6 +88,9 @@ replacement_pins=(
 	ca_root_certificates-2026_10_20-1
 	lz4-1.9.4-2
 	lz4_devel-1.9.4-2
+	libedit-20260512_3.1-1
+	libedit_devel-20260512_3.1-1
+	openssh-10.6p2-2
 	openssl3-3.5.10-1
 	openssl3_devel-3.5.10-1
 	xz_utils-5.8.5-1
@@ -145,7 +158,7 @@ if [[ $missing != 0 ]]; then
 	exit 1
 fi
 
-grep -v -E '^(ca_root_certificates|lz4|lz4_devel|lz4_source|xz_utils|xz_utils_devel|xz_utils_source|openssl3|openssl3_devel|openssl3_source|zstd|zstd_bin|zstd_devel|zstd_source)-' \
+grep -v -E '^(ca_root_certificates|lz4|lz4_devel|lz4_source|libedit|libedit_devel|libedit_source|openssh|openssh_source|xz_utils|xz_utils_devel|xz_utils_source|openssl3|openssl3_devel|openssl3_source|zstd|zstd_bin|zstd_devel|zstd_source)-' \
 	"$work/base-package.list" > "$work/package.list"
 printf '%s\n' "${packages[@]}" >> "$work/package.list"
 
