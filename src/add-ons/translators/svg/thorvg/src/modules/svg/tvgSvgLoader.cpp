@@ -178,17 +178,6 @@ static float _toFloat(const SvgParser* parser, const char* str, SvgParserLengthT
     return parsedValue * _unitScale(str, _findEmBaseFontSize(parser ? parser->node : nullptr));
 }
 
-static float _toFontSize(const SvgParser* parser, const char* str)
-{
-    char* end = nullptr;
-    auto parsedValue = toFloat(str, &end);
-    if (parsedValue < 0.0f) parsedValue = 0.0f;
-
-    auto base = _findEmBaseFontSize(parser && parser->node ? parser->node->parent : nullptr);
-    if (_isPercentage(end)) return (parsedValue / 100.0f) * base;
-    return parsedValue * _unitScale(str, base);
-}
-
 static float _gradientToFloat(const SvgParser* parser, const char* str, bool& isPercentage)
 {
     char* end = nullptr;
@@ -1186,6 +1175,89 @@ static void _handleFontWeightAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* nod
     node->style->flags |= SvgStyleFlags::FontWeight;
 }
 
+//toFloat() consumes the "em" suffix, so detect font-relative units from the value's tail instead of its end pointer
+static bool _isFontRelativeUnit(const char* value)
+{
+    auto p = value + strlen(value);
+    while (p > value && isspace((unsigned char)p[-1])) --p;
+    auto end = p;
+    while (p > value && isalpha((unsigned char)p[-1])) --p;
+    if (end - p != 2) return false;  //so that "rem" is not mistaken for "em"
+    return !strncmp(p, "em", 2) || !strncmp(p, "ex", 2);
+}
+
+//Local change: font-size, font-family, and font-style as inherited properties
+static void _handleFontSizeAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* node, const char* value)
+{
+    static constexpr struct
+    {
+        const char* name;
+        float size;
+    } keywords[] = {{"xx-small", 9.0f}, {"x-small", 10.0f}, {"small", 13.0f}, {"medium", 16.0f}, {"large", 18.0f}, {"x-large", 24.0f}, {"xx-large", 32.0f}};
+
+    auto& style = *node->style;
+    style.fontSizeRelative = false;
+    for (auto& keyword : keywords) {
+        if (STR_AS(value, keyword.name)) {
+            style.fontSize = keyword.size;
+            style.flags |= SvgStyleFlags::FontSize;
+            return;
+        }
+    }
+
+    char* end = nullptr;
+    auto size = toFloat(value, &end);
+    if (STR_AS(value, "smaller")) size = 1.0f / 1.2f;
+    else if (STR_AS(value, "larger")) size = 1.2f;
+    else if (end == value || size < 0.0f) return;
+    else if (_isPercentage(end)) size *= 0.01f;
+    else {
+        style.fontSizeRelative = _isFontRelativeUnit(value);
+        style.fontSize = size * _unitScale(value, 1.0f);
+        style.flags |= SvgStyleFlags::FontSize;
+        return;
+    }
+    style.fontSizeRelative = true;
+    style.fontSize = size;
+    style.flags |= SvgStyleFlags::FontSize;
+}
+
+static void _handleFontFamilyAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* node, const char* value)
+{
+    //every node below gets a copy, so a document must not make this a long one
+    if (!*value || strlen(value) > 200 || STR_AS(value, "inherit")) return;
+    svgUtilReplace(&node->style->fontFamily, value);
+    node->style->flags |= SvgStyleFlags::FontFamily;
+}
+
+static void _handleFontStyleAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* node, const char* value)
+{
+    if (STR_AS(value, "inherit")) return;
+    node->style->italic = !strncmp(value, "italic", 6) || !strncmp(value, "oblique", 7);
+    node->style->flags |= SvgStyleFlags::FontStyle;
+}
+
+//[style || weight || variant || stretch]? size[/line-height]? family
+static void _handleFontAttr(SvgParserContext* ctx, SvgNode* node, const char* value)
+{
+    auto style = "normal", weight = "normal";
+    while (*value) {
+        auto end = value;
+        while (*end && !isspace((unsigned char)*end)) ++end;
+        string token(value, end - value);
+        value = svgUtilSkipWhiteSpace(end, nullptr);
+        if (token == "italic" || token == "oblique") style = "italic";
+        else if (token == "bold" || token == "bolder" || token == "lighter") weight = token == "lighter" ? "300" : "bold";
+        else if (isdigit((unsigned char)token[0]) && token.find_first_not_of("0123456789") != string::npos) {
+            _handleFontSizeAttr(ctx, node, token.substr(0, token.find('/')).c_str());
+            _handleFontFamilyAttr(ctx, node, value);
+            _handleFontStyleAttr(ctx, node, style);
+            _handleFontWeightAttr(ctx, node, weight);
+            return;
+        } else if (isdigit((unsigned char)token[0])) weight = atoi(token.c_str()) >= 600 ? "bold" : "normal";
+    }
+}
+
 static SvgBaseline _toBaseline(const char* str)
 {
     if (STR_AS(str, "alphabetic")) return SvgBaseline::Alphabetic;
@@ -1208,17 +1280,6 @@ static void _handleDominantBaselineAttr(TVG_UNUSED SvgParserContext* ctx, SvgNod
 {
     node->style->flags |= SvgStyleFlags::DominantBaseline;
     node->style->dominantBaseline = _toBaseline(value);
-}
-
-//toFloat() consumes the "em" suffix, so detect font-relative units from the value's tail instead of its end pointer
-static bool _isFontRelativeUnit(const char* value)
-{
-    auto p = value + strlen(value);
-    while (p > value && isspace((unsigned char)p[-1])) --p;
-    auto end = p;
-    while (p > value && isalpha((unsigned char)p[-1])) --p;
-    if (end - p != 2) return false;  //so that "rem" is not mistaken for "em"
-    return !strncmp(p, "em", 2) || !strncmp(p, "ex", 2);
 }
 
 static void _handleLetterSpacingAttr(TVG_UNUSED SvgParserContext* ctx, SvgNode* node, const char* value)
@@ -1302,6 +1363,10 @@ static constexpr struct
     STYLE_DEF(alignment-baseline, AlignmentBaseline, SvgStyleFlags::AlignmentBaseline),
     STYLE_DEF(dominant-baseline, DominantBaseline, SvgStyleFlags::DominantBaseline),
     STYLE_DEF(font-weight, FontWeight, SvgStyleFlags::FontWeight),
+    STYLE_DEF(font, Font, SvgStyleFlags::FontSize),
+    STYLE_DEF(font-size, FontSize, SvgStyleFlags::FontSize),
+    STYLE_DEF(font-family, FontFamily, SvgStyleFlags::FontFamily),
+    STYLE_DEF(font-style, FontStyle, SvgStyleFlags::FontStyle),
     STYLE_DEF(letter-spacing, LetterSpacing, SvgStyleFlags::LetterSpacing),
     STYLE_DEF(word-spacing, WordSpacing, SvgStyleFlags::WordSpacing)
 };
@@ -2327,14 +2392,6 @@ static constexpr struct
     {"dx", SvgParserLengthType::Horizontal, sizeof("dx"), offsetof(SvgTextNode, dx)},
     {"dy", SvgParserLengthType::Vertical, sizeof("dy"), offsetof(SvgTextNode, dy)}};
 
-static bool _attrPrescanTextFontSize(void* data, const char* key, const char* value)
-{
-    if (!STR_AS(key, "font-size")) return true;
-    auto ctx = (SvgParserContext*)data;
-    ctx->parser->node->node.text.fontSize = _toFontSize(ctx->parser, value);
-    return true;
-}
-
 static bool _attrParseTextNode(void* data, const char* key, const char* value)
 {
     auto ctx = (SvgParserContext*)data;
@@ -2347,14 +2404,16 @@ static bool _attrParseTextNode(void* data, const char* key, const char* value)
     array = (unsigned char*)text;
     for (unsigned int i = 0; i < sizeof(textTags) / sizeof(textTags[0]); i++) {
         if (textTags[i].sz - 1 == sz && !strncmp(textTags[i].tag, key, sz)) {
-            *((float*)(array + textTags[i].offset)) = _toFloat(ctx->parser, value, textTags[i].type);
+            auto& target = *((float*)(array + textTags[i].offset));
+            if (_isFontRelativeUnit(value)) {  //Local change: see _updateStyle()
+                target = toFloat(value, nullptr) * _unitScale(value, 1.0f);
+                text->relative |= 1 << i;
+            } else target = _toFloat(ctx->parser, value, textTags[i].type);
             return true;
         }
     }
 
-    if (STR_AS(key, "font-size")) text->fontSize = _toFontSize(ctx->parser, value);
-    else if (STR_AS(key, "font-family")) svgUtilReplace(&text->fontFamily, value);
-    else if (STR_AS(key, "style")) return xmlParseW3CAttribute(value, strlen(value), _parseStyleAttr, ctx);
+    if (STR_AS(key, "style")) return xmlParseW3CAttribute(value, strlen(value), _parseStyleAttr, ctx);
     else if (STR_AS(key, "filter")) _handleFilterAttr(ctx, node, value);
     else if (STR_AS(key, "id")) _copyId(&node->id, value);
     else if (STR_AS(key, "class")) _handleCssClassAttr(ctx, node, value);
@@ -2368,9 +2427,6 @@ static SvgNode* _createTextNode(SvgParserContext* ctx, SvgNode* parent, const ch
     ctx->parser->node = _createNode(parent, SvgNodeType::Text);
     if (!ctx->parser->node) return nullptr;
 
-    ctx->parser->node->node.text.fontSize = DEFAULT_FONT_SIZE;
-
-    func(buf, bufLength, _attrPrescanTextFontSize, ctx);
     func(buf, bufLength, _attrParseTextNode, ctx);
 
     return ctx->parser->node;
@@ -2384,7 +2440,6 @@ static SvgNode* _createTspanNode(SvgParserContext* ctx, SvgNode* parent, const c
     ctx->parser->node->node.text.x = FLT_MAX;
     ctx->parser->node->node.text.y = FLT_MAX;
 
-    func(buf, bufLength, _attrPrescanTextFontSize, ctx);
     func(buf, bufLength, _attrParseTextNode, ctx);
 
     return ctx->parser->node;
@@ -3154,6 +3209,8 @@ static void _styleInherit(SvgStyleProperty* child, const SvgStyleProperty* paren
     if (!(child->stroke.flags & SvgStrokeFlags::Join)) child->stroke.join = parent->stroke.join;
     if (!(child->stroke.flags & SvgStrokeFlags::Miterlimit)) child->stroke.miterlimit = parent->stroke.miterlimit;
     if (!(child->flags & SvgStyleFlags::TextAnchor)) child->textAnchor = parent->textAnchor;
+    if (!(child->flags & SvgStyleFlags::FontFamily)) svgUtilReplace(&child->fontFamily, parent->fontFamily);
+    if (!(child->flags & SvgStyleFlags::FontStyle)) child->italic = parent->italic;
     if (!(child->flags & SvgStyleFlags::DominantBaseline)) child->dominantBaseline = parent->dominantBaseline;
     if (!(child->flags & SvgStyleFlags::LetterSpacing)) child->letterSpacing = parent->letterSpacing;
     if (!(child->flags & SvgStyleFlags::WordSpacing)) child->wordSpacing = parent->wordSpacing;
@@ -3179,6 +3236,12 @@ static void _styleCopy(SvgStyleProperty* to, const SvgStyleProperty* from)
     if (from->flags & SvgStyleFlags::AlignmentBaseline) to->alignmentBaseline = from->alignmentBaseline;
     if (from->flags & SvgStyleFlags::DominantBaseline) to->dominantBaseline = from->dominantBaseline;
     if (from->flags & SvgStyleFlags::FontWeight) to->fontWeight = from->fontWeight;
+    if (from->flags & SvgStyleFlags::FontSize) {
+        to->fontSize = from->fontSize;
+        to->fontSizeRelative = from->fontSizeRelative;
+    }
+    if (from->flags & SvgStyleFlags::FontFamily) svgUtilReplace(&to->fontFamily, from->fontFamily);
+    if (from->flags & SvgStyleFlags::FontStyle) to->italic = from->italic;
     if (from->flags & SvgStyleFlags::LetterSpacing) {
         to->letterSpacing = from->letterSpacing;
         to->letterSpacingRelative = from->letterSpacingRelative;
@@ -3301,8 +3364,8 @@ static void _copyAttr(SvgNode* to, const SvgNode* from)
             to->node.text.dx = from->node.text.dx;
             to->node.text.dy = from->node.text.dy;
             to->node.text.fontSize = from->node.text.fontSize;
+            to->node.text.relative = from->node.text.relative;
             svgUtilReplace(&to->node.text.text, from->node.text.text);
-            svgUtilReplace(&to->node.text.fontFamily, from->node.text.fontFamily);
             break;
         }
         default: {
@@ -3466,7 +3529,7 @@ static void _spliceTspanClose(SvgParserContext* ctx)
 
     auto& t = cur->node.text;
     bool unpositioned = (t.x == FLT_MAX && t.y == FLT_MAX && t.dx == 0.0f && t.dy == 0.0f);
-    bool noOverride = (t.fontSize <= 0.0f && !t.fontFamily && cur->xmlSpace == SvgXmlSpace::None && cur->style->flags == SvgStyleFlags::None && cur->style->fill.flags == SvgFillFlags::None);
+    bool noOverride = (t.fontSize <= 0.0f && cur->xmlSpace == SvgXmlSpace::None && cur->style->flags == SvgStyleFlags::None && cur->style->fill.flags == SvgFillFlags::None);
 
     //Local change: the parent may be no text at all in a broken document
     auto splice = t.text && unpositioned && noOverride && cur->parent && (cur->parent->type == SvgNodeType::Text || cur->parent->type == SvgNodeType::Tspan) && cur->child.empty() && !_hasTspanChild(cur->parent, cur);
@@ -3685,6 +3748,7 @@ static void _free(SvgStyleProperty* style)
     tvg::free(style->mask.url);
     tvg::free(style->filter.url);
     tvg::free(style->cssClass);
+    tvg::free(style->fontFamily);
 
     if (style->fill.paint.gradient) {
         style->fill.paint.gradient->clear();
@@ -3744,7 +3808,6 @@ static void _free(SvgNode* node)
          case SvgNodeType::Tspan:
          case SvgNodeType::Text: {
              tvg::free(node->node.text.text);
-             tvg::free(node->node.text.fontFamily);
              break;
          }
          case SvgNodeType::Pattern: {
@@ -3930,6 +3993,22 @@ static bool _svgLoaderParser(void* data, XMLType type, const char* content, unsi
 static void _updateStyle(SvgNode* node, SvgStyleProperty* parentStyle)
 {
     _styleInherit(node->style, parentStyle);
+
+    //Local change: the size of the font is known from here on. The root is parsed twice, and is a child of itself.
+    auto parentSize = parentStyle ? parentStyle->fontSize : 16.0f;
+    if (!parentStyle || !(node->style->flags & SvgStyleFlags::FontSize)) node->style->fontSize = parentSize;
+    else if (node->style->fontSizeRelative) node->style->fontSize *= parentSize;
+    node->style->fontSizeRelative = false;
+    if (node->type == SvgNodeType::Text || node->type == SvgNodeType::Tspan) {
+        auto& text = node->node.text;
+        text.fontSize = node->style->fontSize;
+        if (text.relative & 1) text.x *= text.fontSize;
+        if (text.relative & 2) text.y *= text.fontSize;
+        if (text.relative & 4) text.dx *= text.fontSize;
+        if (text.relative & 8) text.dy *= text.fontSize;
+        text.relative = 0;
+    }
+
     if (node->style->letterSpacingRelative) {
         node->style->letterSpacing *= _findEmBaseFontSize(node);
         node->style->letterSpacingRelative = false;

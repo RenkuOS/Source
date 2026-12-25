@@ -8,8 +8,8 @@ Meson.
 
 Only the common code, the CPU renderer, the raw loader, and the SVG loader are
 included. Threads, SIMD, file I/O, extra image loaders, and the font loaders
-are disabled, so external image and font files are ignored and `<text>` does
-not render.
+are disabled, so external image and font files are ignored. `<text>` is drawn
+with the fonts of the system, see `SVGText.cpp`.
 
 Without thread support, ThorVG's own locks do nothing, and it keeps global
 state, as do the limits below. A program must never use it from two threads at
@@ -43,6 +43,13 @@ Local changes relative to upstream:
 - `src/renderer/cpu_engine`: a stroked curve is split at most 1,024 times, as
   parts far from the origin never got small enough, and its buffer grows by
   half. A blur is not wider than four times the row that it is applied to.
+- `src/renderer/tvgLoaderMgr.cpp`: `svgFontLoader` makes the loader of a font by
+  its name, in which the SVG loader puts the weight and style as well.
+- `src/modules/svg`: `font-size`, `font-family`, `font-style`, and `font` are
+  properties like all others, so they work in CSS, `style`, and groups. The runs
+  of a text are placed together: `text-anchor` is that of the whole line, and
+  spaces between runs stay. Bold text has a font of its own instead of an
+  outline, and text can have a stroke. Characters can be given by their number.
 - `src/renderer/cpu_engine/tvgSwRenderer.cpp`: the size of a layer is calculated
   in 64 bits. All layers together take at most 1 GiB, and a document draws at
   most 8 Gi pixels, where an effect counts eight times, and for at most 30

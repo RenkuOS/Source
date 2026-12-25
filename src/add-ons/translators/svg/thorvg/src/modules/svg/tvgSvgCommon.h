@@ -177,7 +177,10 @@ enum struct SvgStyleFlags
     FontWeight = 0x1000000,
     LetterSpacing = 0x2000000,
     WordSpacing = 0x4000000,
-    ImageRendering = 0x8000000
+    ImageRendering = 0x8000000,
+    FontSize = 0x10000000,    //Local change: these three
+    FontFamily = 0x20000000,
+    FontStyle = 0x40000000
 };
 
 constexpr bool operator&(SvgStyleFlags a, SvgStyleFlags b)
@@ -405,10 +408,10 @@ struct SvgCssStyleNode
 struct SvgTextNode
 {
     char* text;
-    char* fontFamily;
     float x, y;
     float dx, dy;
     float fontSize;
+    uint8_t relative;  //Local change: bits for x, y, dx, and dy in units of the font size
 };
 
 struct SvgGaussianBlurNode
@@ -578,6 +581,10 @@ struct SvgStyleProperty
     SvgBaseline alignmentBaseline;
     SvgBaseline dominantBaseline;
     SvgFontWeight fontWeight;
+    float fontSize;         //Local change: these four
+    char* fontFamily;
+    bool fontSizeRelative;  //to that of the parent
+    bool italic;
     float letterSpacing;
     float wordSpacing;
     SvgStyleFlags flags;
