@@ -37,12 +37,6 @@ status_t parse_path(const char *fullPath, int &dirEnd, int &leafStart,
 	int &leafEnd);
 status_t parse_path(const char *fullPath, char *dirPath, char *leaf);
 
-//!	splits a path name into directory path and leaf name
-status_t split_path(const char *fullPath, char *&path, char *&leaf);
-
-//!	splits a path name into directory path and leaf name
-status_t split_path(const char *fullPath, char **path, char **leaf);
-
 //! Parses the first component of a path name.
 status_t parse_first_path_component(const char *path, int32& length,
 									int32& nextComponent);
@@ -53,9 +47,6 @@ status_t parse_first_path_component(const char *path, char *&component,
 
 //! Checks whether an entry name is a valid entry name.
 status_t check_entry_name(const char *entry);
-
-//! Checks whether a path name is a valid path name.
-status_t check_path_name(const char *path);
 
 /*! \brief Returns a copy of \c str in which all alphabetic characters
 	are lowercase.
@@ -94,13 +85,6 @@ void to_lower(char *str);
 	is the case.
 */
 void escape_path(const char *str, char *result);
-
-/*! \brief Escapes any whitespace or other special characters in the path
-
-	\a str must be large enough to accomodate the addition of
-	escape sequences.
-*/
-void escape_path(char *str);
 
 /*!	\brief Returns whether the supplied device ID refers to the root FS.
 */
