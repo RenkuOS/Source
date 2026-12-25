@@ -70,6 +70,19 @@ static status_t ensure_debugger_installed();
 static void get_team_debug_info(team_debug_info &teamDebugInfo);
 
 
+// How long a team deleted message that did not fit into the debugger's port
+// waits for room, see user_debug_team_deleted().
+static const bigtime_t kTeamDeletedMessageTimeout = 30000000;
+	// and how many such messages may wait at once
+static const int32 kMaxPendingTeamDeletedMessages = 64;
+static int32 sPendingTeamDeletedMessages = 0;
+
+struct team_deleted_delivery {
+	port_id				port;
+	debug_team_deleted	message;
+};
+
+
 static inline status_t
 kill_interruptable_write_port(port_id port, int32 code, const void *buffer,
 	size_t bufferSize)
@@ -1051,6 +1064,53 @@ user_debug_team_created(team_id teamID)
 }
 
 
+/*!	The debugger's port was full: a debugger busy with the messages of other
+	teams. Dropping the message would leave it waiting for a team that is
+	gone (strace -t quits when its last team is deleted). Waiting here is no
+	option either: the parent's wait_for_child() waits for the dying main
+	thread. So a kernel thread waits for room instead.
+*/
+static status_t
+team_deleted_delivery_thread(void* data)
+{
+	team_deleted_delivery* delivery = (team_deleted_delivery*)data;
+	write_port_etc(delivery->port, B_DEBUGGER_MESSAGE_TEAM_DELETED,
+		&delivery->message, sizeof(delivery->message), B_RELATIVE_TIMEOUT,
+		kTeamDeletedMessageTimeout);
+	free(delivery);
+	atomic_add(&sPendingTeamDeletedMessages, -1);
+	return B_OK;
+}
+
+
+static void
+deliver_team_deleted_later(port_id port, const debug_team_deleted& message)
+{
+	if (atomic_add(&sPendingTeamDeletedMessages, 1)
+			>= kMaxPendingTeamDeletedMessages) {
+		atomic_add(&sPendingTeamDeletedMessages, -1);
+		return;
+	}
+
+	team_deleted_delivery* delivery
+		= (team_deleted_delivery*)malloc(sizeof(team_deleted_delivery));
+	if (delivery != NULL) {
+		delivery->port = port;
+		delivery->message = message;
+
+		thread_id thread = spawn_kernel_thread(team_deleted_delivery_thread,
+			"debugger team deleted", B_NORMAL_PRIORITY, delivery);
+		if (thread >= 0) {
+			resume_thread(thread);
+			return;
+		}
+		free(delivery);
+	}
+
+	atomic_add(&sPendingTeamDeletedMessages, -1);
+}
+
+
 void
 user_debug_team_deleted(team_id teamID, port_id debuggerPort, status_t status, int signal,
 	team_usage_info* usageInfo)
@@ -1066,8 +1126,11 @@ user_debug_team_deleted(team_id teamID, port_id debuggerPort, status_t status, i
 		message.status = status;
 		message.signal = signal;
 		message.usage = *usageInfo;
-		write_port_etc(debuggerPort, B_DEBUGGER_MESSAGE_TEAM_DELETED, &message,
-			sizeof(message), B_RELATIVE_TIMEOUT, 0);
+		status_t error = write_port_etc(debuggerPort,
+			B_DEBUGGER_MESSAGE_TEAM_DELETED, &message, sizeof(message),
+			B_RELATIVE_TIMEOUT, 0);
+		if (error == B_WOULD_BLOCK)
+			deliver_team_deleted_later(debuggerPort, message);
 	}
 }
 
