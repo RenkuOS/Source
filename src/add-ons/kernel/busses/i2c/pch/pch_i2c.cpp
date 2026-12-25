@@ -6,6 +6,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <ACPI.h>
@@ -13,6 +14,7 @@
 #include <bus/PCI.h>
 
 #include <AutoDeleter.h>
+#include <driver_settings.h>
 
 
 #include <cpu.h>
@@ -26,6 +28,8 @@ acpi_module_info* gACPI;
 static int32 sACPIUsers;
 	// front-ends that hold the ACPI module, see pch_i2c_acpi_std_ops()
 static pci_module_info* sPCI;
+static int32 sFaultInjected;
+	// the fault injection fires once per boot, on whichever bus comes first
 
 
 //	#pragma mark - P-Unit semaphore (Intel Bay Trail)
@@ -128,18 +132,30 @@ acquire_punit_semaphore()
 }
 
 
-static void
-enable_device(pch_i2c_sim_info* bus, bool enable)
+/*!	Enables or disables the controller and waits until it has done so.
+	A disable only completes once the controller has finished the byte on the
+	bus and sent a STOP, so it fails while the bus does not move.
+*/
+static status_t
+set_enabled(pch_i2c_sim_info* bus, bool enable)
 {
 	uint32 status = enable ? 1 : 0;
 	for (int tries = 100; tries >= 0; tries--) {
 		write32(bus->registers + PCH_IC_ENABLE, status);
 		if ((read32(bus->registers + PCH_IC_ENABLE_STATUS) & 1) == status)
-			return;
+			return B_OK;
 		snooze(25);
 	}
 
-	ERROR("enable_device failed\n");
+	return B_TIMED_OUT;
+}
+
+
+static void
+enable_device(pch_i2c_sim_info* bus, bool enable)
+{
+	if (set_enabled(bus, enable) != B_OK)
+		ERROR("enable_device failed\n");
 }
 
 
@@ -220,28 +236,123 @@ set_sim(i2c_bus_cookie cookie, i2c_bus sim)
 }
 
 
+/*!	Programs the timing, FIFO thresholds and mode of the controller, and
+	leaves it disabled with all interrupts masked. Used at attach and after
+	the controller was reset.
+*/
+static void
+program_controller(pch_i2c_sim_info* bus)
+{
+	enable_device(bus, false);
+
+	write32(bus->registers + PCH_IC_SS_SCL_HCNT, bus->ss_hcnt);
+	write32(bus->registers + PCH_IC_SS_SCL_LCNT, bus->ss_lcnt);
+	write32(bus->registers + PCH_IC_FS_SCL_HCNT, bus->fs_hcnt);
+	write32(bus->registers + PCH_IC_FS_SCL_LCNT, bus->fs_lcnt);
+	if (bus->hs_hcnt > 0)
+		write32(bus->registers + PCH_IC_HS_SCL_HCNT, bus->hs_hcnt);
+	if (bus->hs_lcnt > 0)
+		write32(bus->registers + PCH_IC_HS_SCL_LCNT, bus->hs_lcnt);
+	{
+		uint32 reg = read32(bus->registers + PCH_IC_COMP_VERSION);
+		if (reg >= PCH_IC_COMP_VERSION_MIN)
+			write32(bus->registers + PCH_IC_SDA_HOLD, bus->sda_hold_time);
+	}
+
+	{
+		bus->tx_fifo_depth = 32;
+		bus->rx_fifo_depth = 32;
+		uint32 reg = read32(bus->registers + PCH_IC_COMP_PARAM1);
+		uint32 rx_fifo_depth = PCH_IC_COMP_PARAM1_RX(reg);
+		uint32 tx_fifo_depth = PCH_IC_COMP_PARAM1_TX(reg);
+		if (rx_fifo_depth > 1 && rx_fifo_depth < bus->rx_fifo_depth)
+			bus->rx_fifo_depth = rx_fifo_depth;
+		if (tx_fifo_depth > 1 && tx_fifo_depth < bus->tx_fifo_depth)
+			bus->tx_fifo_depth = tx_fifo_depth;
+		write32(bus->registers + PCH_IC_RX_TL, 0);
+		write32(bus->registers + PCH_IC_TX_TL, bus->tx_fifo_depth / 2);
+	}
+
+	bus->masterConfig = PCH_IC_CON_MASTER | PCH_IC_CON_SLAVE_DISABLE |
+	    PCH_IC_CON_RESTART_EN | PCH_IC_CON_SPEED_FAST;
+	write32(bus->registers + PCH_IC_CON, bus->masterConfig);
+
+	write32(bus->registers + PCH_IC_INTR_MASK, 0);
+	read32(bus->registers + PCH_IC_CLR_INTR);
+}
+
+
+/*!	Resets the controller through the RESETS register of the LPSS private
+	space, as at attach, and programs it again. The reset ends whatever state
+	the controller is stuck in, but it cannot free a line that the target
+	holds low.
+*/
+static status_t
+reset_controller(pch_i2c_sim_info* bus)
+{
+	if (bus->version < PCH_SKYLAKE)
+		return B_NOT_SUPPORTED;
+
+	write32(bus->registers + PCH_SUP_RESETS, 0);
+	write32(bus->registers + PCH_SUP_RESETS,
+		PCH_SUP_RESETS_FUNC | PCH_SUP_RESETS_IDMA);
+
+	// the controller's registers read as 0 until it is out of reset
+	for (int tries = 100; tries > 0; tries--) {
+		if (read32(bus->registers + PCH_IC_COMP_TYPE)
+				== PCH_IC_COMP_TYPE_VALUE) {
+			program_controller(bus);
+			return B_OK;
+		}
+		snooze(10);
+	}
+
+	return B_TIMED_OUT;
+}
+
+
 /*!	Ends a transfer that was left unfinished, so the next one can start.
 
 	When a read times out, the read commands that are still queued never get
 	a STOP. The controller then holds SCL low and waits for more commands
 	(MST_ON_HOLD), and IC_STATUS keeps reporting activity. Every later transfer
 	sees the activity and gives up with B_BUSY, so a device on this bus stops
-	working until reboot. Like Linux's __i2c_dw_disable(), abort the transfer
-	(the controller sends a STOP and flushes the TX FIFO), drop the bytes left
-	in the receive FIFO, then disable the controller.
+	working until reboot. Abort the transfer (the controller sends a STOP and
+	flushes the TX FIFO), drop the bytes left in the receive FIFO, then
+	disable the controller. The controller ignores ABORT unless ENABLE is set
+	with it, and ENABLE is already clear when an earlier disable did not
+	complete, so set it again first, as Linux's __i2c_dw_disable() and
+	FreeBSD's ig4iic_xfer_abort() do.
+
+	If the controller still does not disable, or still reports activity, it
+	is reset and programmed again, as FreeBSD's ig4iic_transfer() does when
+	an abort fails.
+
+	Returns B_OK if the controller is idle and disabled afterwards. Logs the
+	escalation to a reset only if \a verbose is set.
 */
-static void
-recover_controller(pch_i2c_sim_info* bus)
+static status_t
+recover_controller(pch_i2c_sim_info* bus, bool verbose)
 {
 	write32(bus->registers + PCH_IC_INTR_MASK, 0);
 
 	if ((read32(bus->registers + PCH_IC_ENABLE_STATUS)
-			& PCH_IC_ENABLE_ENABLE) != 0) {
+			& PCH_IC_ENABLE_ENABLE) != 0
+		|| (read32(bus->registers + PCH_IC_STATUS)
+			& PCH_IC_STATUS_ACTIVITY) != 0) {
+		if ((read32(bus->registers + PCH_IC_ENABLE)
+				& PCH_IC_ENABLE_ENABLE) == 0) {
+			// give the controller ten SCL periods at 100 kHz to see it
+			write32(bus->registers + PCH_IC_ENABLE, PCH_IC_ENABLE_ENABLE);
+			snooze(100);
+		}
 		write32(bus->registers + PCH_IC_ENABLE,
-			read32(bus->registers + PCH_IC_ENABLE) | PCH_IC_ENABLE_ABORT);
+			PCH_IC_ENABLE_ENABLE | PCH_IC_ENABLE_ABORT);
 		for (int tries = 100; tries > 0; tries--) {
 			if ((read32(bus->registers + PCH_IC_ENABLE)
-					& PCH_IC_ENABLE_ABORT) == 0) {
+					& PCH_IC_ENABLE_ABORT) == 0
+				|| (read32(bus->registers + PCH_IC_RAW_INTR_STAT)
+					& PCH_IC_INTR_STAT_TX_ABRT) != 0) {
 				break;
 			}
 			snooze(100);
@@ -253,8 +364,231 @@ recover_controller(pch_i2c_sim_info* bus)
 		read32(bus->registers + PCH_IC_DATA_CMD);
 	}
 
-	enable_device(bus, false);
+	status_t status = set_enabled(bus, false);
 	read32(bus->registers + PCH_IC_CLR_INTR);
+	if (status == B_OK && (read32(bus->registers + PCH_IC_STATUS)
+			& PCH_IC_STATUS_ACTIVITY) == 0) {
+		// program it again, in case whatever stopped it also reset it
+		program_controller(bus);
+		return B_OK;
+	}
+
+	if (verbose) {
+		ERROR("recover: controller %s, status %08" B_PRIx32 ", raw intr stat "
+			"%08" B_PRIx32 ", resetting it\n",
+			status == B_OK ? "still active" : "does not disable",
+			read32(bus->registers + PCH_IC_STATUS),
+			read32(bus->registers + PCH_IC_RAW_INTR_STAT));
+	}
+
+	status = reset_controller(bus);
+	uint32 controllerStatus = read32(bus->registers + PCH_IC_STATUS);
+	uint32 enableStatus = read32(bus->registers + PCH_IC_ENABLE_STATUS);
+	if (verbose) {
+		ERROR("recover: reset %s, status %08" B_PRIx32 ", enable status %08"
+			B_PRIx32 "\n", strerror(status), controllerStatus, enableStatus);
+	}
+	if (status != B_OK)
+		return status;
+	if ((controllerStatus & PCH_IC_STATUS_ACTIVITY) != 0
+		|| (enableStatus & PCH_IC_ENABLE_ENABLE) != 0) {
+		return B_BUSY;
+	}
+	return B_OK;
+}
+
+
+//	#pragma mark - failed bus
+
+
+// How long a failed bus refuses transfers before the next recovery attempt,
+// at first and at most. The interval doubles after each failed attempt.
+static const bigtime_t kFirstRetryInterval = 100000;
+static const bigtime_t kMaxRetryInterval = 5000000;
+// Incidents (stuck or timed out transfers) after the first ones are only
+// counted, and reported at most this often.
+static const uint32 kLoggedIncidents = 10;
+static const bigtime_t kSummaryInterval = 30000000;
+
+
+/*!	Reports the incidents that were not logged and the transfers that were
+	refused, at most every kSummaryInterval.
+*/
+static void
+log_summary(pch_i2c_sim_info* bus)
+{
+	bigtime_t now = system_time();
+	if (now - bus->last_summary < kSummaryInterval)
+		return;
+	if (bus->failed) {
+		ERROR("bus failed for %" B_PRIdBIGTIME " s: %" B_PRIu32 " transfers "
+			"refused and %" B_PRIu32 " incidents in %" B_PRIdBIGTIME " s, "
+			"retrying every %" B_PRIdBIGTIME " ms, raw intr stat %08" B_PRIx32
+			"\n", (now - bus->failed_since) / 1000000, bus->refused,
+			bus->quiet_incidents, (now - bus->last_summary) / 1000000,
+			bus->retry_interval / 1000,
+			read32(bus->registers + PCH_IC_RAW_INTR_STAT));
+	} else if (bus->quiet_incidents > 0) {
+		ERROR("%" B_PRIu32 " incidents not logged in %" B_PRIdBIGTIME " s, %"
+			B_PRIu32 " since boot\n", bus->quiet_incidents,
+			(now - bus->last_summary) / 1000000, bus->incidents);
+	}
+	bus->last_summary = now;
+	bus->refused = 0;
+	bus->quiet_incidents = 0;
+}
+
+
+/*!	Counts a stuck or timed out transfer, and returns whether to log it. The
+	first ones are logged in full; on a failed bus, and after that, they are
+	only counted.
+*/
+static bool
+count_incident(pch_i2c_sim_info* bus)
+{
+	bus->incidents++;
+	if (!bus->failed && bus->incidents <= kLoggedIncidents)
+		return true;
+
+	bus->quiet_incidents++;
+	log_summary(bus);
+	return false;
+}
+
+
+/*!	Called after a timed out transfer or a failed recovery, with the status
+	of recover_controller(). A recovery is trusted once. If it failed, or the
+	bus fails again before any transfer went through, the bus is marked as
+	failed: it refuses transfers at once, instead of spending 100 ms in polls
+	on each and logging it, and tries to recover only every retry_interval.
+*/
+static void
+note_bus_failure(pch_i2c_sim_info* bus, status_t status)
+{
+	if (status == B_OK && !bus->recovered && !bus->failed) {
+		bus->recovered = true;
+		return;
+	}
+
+	bigtime_t now = system_time();
+	if (!bus->failed) {
+		bus->failed = true;
+		bus->failed_since = now;
+		bus->last_summary = now;
+		bus->retry_interval = kFirstRetryInterval;
+		ERROR("bus failed (%s), refusing transfers, retrying in %"
+			B_PRIdBIGTIME " ms\n",
+			status == B_OK ? "again after a recovery" : strerror(status),
+			bus->retry_interval / 1000);
+	} else {
+		bus->retry_interval = min_c(bus->retry_interval * 2,
+			kMaxRetryInterval);
+		log_summary(bus);
+	}
+	bus->next_retry = now + bus->retry_interval;
+}
+
+
+/*!	Called when a transfer went through, or was aborted for another reason
+	than lost arbitration (a target that does not acknowledge also needs a
+	working bus).
+*/
+static void
+note_bus_working(pch_i2c_sim_info* bus)
+{
+	if (bus->failed) {
+		ERROR("bus works again after %" B_PRIdBIGTIME " ms, %" B_PRIu32
+			" incidents since boot\n",
+			(system_time() - bus->failed_since) / 1000, bus->incidents);
+	} else if (bus->recovered && bus->incidents <= kLoggedIncidents)
+		ERROR("bus recovered\n");
+
+	bus->failed = false;
+	bus->recovered = false;
+}
+
+
+//	#pragma mark - fault injection
+
+
+/*!	Reads the attended-only fault injection from the driver settings file
+	(~/config/settings/kernel/drivers/pch_i2c). It is off unless the file
+	says:
+		inject_abort_once true
+	which ends one read in the middle of a byte, once per boot, so that the
+	recovery can be tested. Optional:
+		inject_abort_delay 60			seconds after attach (60 by default)
+		inject_abort_base 0x80800000	only on the bus at this address
+		inject_abort_reset true			reset the controller instead of
+										aborting the read
+*/
+static void
+load_fault_injection(pch_i2c_sim_info* bus)
+{
+	void* settings = load_driver_settings("pch_i2c");
+	if (settings == NULL)
+		return;
+
+	if (get_driver_boolean_parameter(settings, "inject_abort_once", false,
+			false)) {
+		const char* base = get_driver_parameter(settings, "inject_abort_base",
+			NULL, NULL);
+		if (base == NULL || strtoull(base, NULL, 0) == bus->base_addr) {
+			const char* delay = get_driver_parameter(settings,
+				"inject_abort_delay", "60", "60");
+			bus->inject_time = system_time()
+				+ strtoll(delay, NULL, 10) * 1000000LL;
+			bus->inject_reset = get_driver_boolean_parameter(settings,
+				"inject_abort_reset", false, false)
+				&& bus->version >= PCH_SKYLAKE;
+			ERROR("FAULT INJECTION ARMED on bus 0x%" B_PRIxPHYSADDR ": %s one "
+				"read mid-byte in %s s\n", bus->base_addr,
+				bus->inject_reset ? "reset the controller during" : "abort",
+				delay);
+		}
+	}
+
+	unload_driver_settings(settings);
+}
+
+
+/*!	Ends the read that was just queued in the middle of its second byte, if
+	the fault injection is armed and due. Called before waiting for the
+	bytes.
+*/
+static void
+maybe_inject_fault(pch_i2c_sim_info* bus, i2c_addr slaveAddress,
+	size_t length)
+{
+	if (bus->inject_time == 0 || length < 2
+		|| system_time() < bus->inject_time) {
+		return;
+	}
+	bus->inject_time = 0;
+	if (atomic_test_and_set(&sFaultInjected, 1, 0) != 0)
+		return;
+
+	// once the first byte arrived, the second one is on the bus; a byte
+	// takes 22.5 us at 400 kHz
+	bigtime_t timeout = system_time() + 2000;
+	while (read32(bus->registers + PCH_IC_RXFLR) == 0
+		&& system_time() < timeout) {
+		spin(1);
+	}
+	spin(10);
+
+	if (bus->inject_reset) {
+		write32(bus->registers + PCH_SUP_RESETS, 0);
+		write32(bus->registers + PCH_SUP_RESETS,
+			PCH_SUP_RESETS_FUNC | PCH_SUP_RESETS_IDMA);
+	} else {
+		write32(bus->registers + PCH_IC_ENABLE,
+			PCH_IC_ENABLE_ENABLE | PCH_IC_ENABLE_ABORT);
+	}
+
+	ERROR("FAULT INJECTION: %s a read of %" B_PRIuSIZE " bytes from 0x%x "
+		"mid-byte\n", bus->inject_reset ? "reset the controller during"
+			: "aborted", length, slaveAddress);
 }
 
 
@@ -269,6 +603,13 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 	TRACE("exec_command: acquired busy flag\n");
 
+	if (bus->failed && system_time() < bus->next_retry) {
+		bus->refused++;
+		log_summary(bus);
+		bus->busy = 0;
+		return B_BUSY;
+	}
+
 	uint32 status = 0;
 	for (int tries = 100; tries >= 0; tries--) {
 		status = read32(bus->registers + PCH_IC_STATUS);
@@ -279,14 +620,20 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 
 	if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
 		// a previous transfer was left on hold: end it and look again
-		ERROR("exec_command: bus stuck, raw intr stat %08" B_PRIx32
-			", recovering\n", read32(bus->registers + PCH_IC_RAW_INTR_STAT));
-		recover_controller(bus);
-		status = read32(bus->registers + PCH_IC_STATUS);
-		if ((status & PCH_IC_STATUS_ACTIVITY) != 0) {
+		bool verbose = count_incident(bus);
+		if (verbose) {
+			ERROR("exec_command: bus stuck, raw intr stat %08" B_PRIx32
+				", recovering\n",
+				read32(bus->registers + PCH_IC_RAW_INTR_STAT));
+		}
+		status_t recoverStatus = recover_controller(bus, verbose);
+		if (recoverStatus != B_OK) {
+			note_bus_failure(bus, recoverStatus);
 			bus->busy = 0;
 			return B_BUSY;
 		}
+		// whether it worked is up to this transfer
+		bus->recovered = true;
 	}
 
 	TRACE("exec_command: write slave address\n");
@@ -358,6 +705,8 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 		while (IS_READ_OP(op) && (txLimit == 0 || i == dataLength)) {
 			write32(bus->registers + PCH_IC_INTR_MASK,
 				PCH_IC_INTR_STAT_RX_FULL | PCH_IC_INTR_STAT_TX_ABRT);
+			if (readPos == 0)
+				maybe_inject_fault(bus, slaveAddress, dataLength);
 
 			// Sleep until the interrupt handler wakes us up. A wake-up does
 			// not mean that bytes arrived: it can come from an RX_FULL that
@@ -382,16 +731,23 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 				TRACE("exec_command: aborted, source %08" B_PRIx32 "\n",
 					bus->abort_source);
 				write32(bus->registers + PCH_IC_INTR_MASK, 0);
+				// lost arbitration on a bus without other masters: the
+				// target holds SDA low, the bus does not work
+				if ((bus->abort_source & PCH_IC_TX_ABRT_SOURCE_ARB_LOST) == 0)
+					note_bus_working(bus);
 				bus->busy = 0;
 				return bus->error;
 			}
 			if (rxBytes == 0) {
-				ERROR("exec_command timed out reading %" B_PRIuSIZE " bytes. "
-					"Raw intr stat %08" B_PRIx32 " TX ABORT SOURCE %08"
-					B_PRIx32 "\n", dataLength - readPos,
-					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
-					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
-				recover_controller(bus);
+				bool verbose = count_incident(bus);
+				if (verbose) {
+					ERROR("exec_command timed out reading %" B_PRIuSIZE
+						" bytes. Raw intr stat %08" B_PRIx32 " TX ABORT SOURCE "
+						"%08" B_PRIx32 "\n", dataLength - readPos,
+						read32(bus->registers + PCH_IC_RAW_INTR_STAT),
+						read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
+				}
+				note_bus_failure(bus, recover_controller(bus, verbose));
 				bus->busy = 0;
 				return B_TIMED_OUT;
 			}
@@ -415,6 +771,7 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 	}
 
 	status_t err = B_OK;
+	bool timedOut = false;
 	if (IS_STOP_OP(op) && IS_WRITE_OP(op)) {
 		TRACE("exec_command: waiting busy condition\n");
 		while (bus->busy) {
@@ -439,15 +796,25 @@ exec_command_unlocked(pch_i2c_sim_info* bus, i2c_op op, i2c_addr slaveAddress,
 				// that. Mask it before the flag is released below, so that
 				// a late one cannot clear the flag of the next transfer.
 				write32(bus->registers + PCH_IC_INTR_MASK, 0);
-				ERROR("exec_command timed out waiting for busy. Raw intr stat %08x TX ABORT SOURCE %08x\n",
-					read32(bus->registers + PCH_IC_RAW_INTR_STAT),
-					read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
-				recover_controller(bus);
+				bool verbose = count_incident(bus);
+				if (verbose) {
+					ERROR("exec_command timed out waiting for busy. Raw intr "
+						"stat %08x TX ABORT SOURCE %08x\n",
+						read32(bus->registers + PCH_IC_RAW_INTR_STAT),
+						read32(bus->registers + PCH_IC_TX_ABRT_SOURCE));
+				}
+				note_bus_failure(bus, recover_controller(bus, verbose));
+				timedOut = true;
 				break;
 			}
 		}
 	}
 	TRACE("exec_command: processing done\n");
+
+	if (!timedOut
+		&& (bus->abort_source & PCH_IC_TX_ABRT_SOURCE_ARB_LOST) == 0) {
+		note_bus_working(bus);
+	}
 
 	bus->busy = 0;
 
@@ -763,42 +1130,8 @@ init_bus(device_node* node, void** bus_cookie)
 		" 0x%04" B_PRIx16 " 0x%08" B_PRIx32 "\n", bus->ss_hcnt, bus->ss_lcnt,
 		bus->fs_hcnt, bus->fs_lcnt, bus->sda_hold_time);
 
-	enable_device(bus, false);
-
-	write32(bus->registers + PCH_IC_SS_SCL_HCNT, bus->ss_hcnt);
-	write32(bus->registers + PCH_IC_SS_SCL_LCNT, bus->ss_lcnt);
-	write32(bus->registers + PCH_IC_FS_SCL_HCNT, bus->fs_hcnt);
-	write32(bus->registers + PCH_IC_FS_SCL_LCNT, bus->fs_lcnt);
-	if (bus->hs_hcnt > 0)
-		write32(bus->registers + PCH_IC_HS_SCL_HCNT, bus->hs_hcnt);
-	if (bus->hs_lcnt > 0)
-		write32(bus->registers + PCH_IC_HS_SCL_LCNT, bus->hs_lcnt);
-	{
-		uint32 reg = read32(bus->registers + PCH_IC_COMP_VERSION);
-		if (reg >= PCH_IC_COMP_VERSION_MIN)
-			write32(bus->registers + PCH_IC_SDA_HOLD, bus->sda_hold_time);
-	}
-
-	{
-		bus->tx_fifo_depth = 32;
-		bus->rx_fifo_depth = 32;
-		uint32 reg = read32(bus->registers + PCH_IC_COMP_PARAM1);
-		uint32 rx_fifo_depth = PCH_IC_COMP_PARAM1_RX(reg);
-		uint32 tx_fifo_depth = PCH_IC_COMP_PARAM1_TX(reg);
-		if (rx_fifo_depth > 1 && rx_fifo_depth < bus->rx_fifo_depth)
-			bus->rx_fifo_depth = rx_fifo_depth;
-		if (tx_fifo_depth > 1 && tx_fifo_depth < bus->tx_fifo_depth)
-			bus->tx_fifo_depth = tx_fifo_depth;
-		write32(bus->registers + PCH_IC_RX_TL, 0);
-		write32(bus->registers + PCH_IC_TX_TL, bus->tx_fifo_depth / 2);
-	}
-
-	bus->masterConfig = PCH_IC_CON_MASTER | PCH_IC_CON_SLAVE_DISABLE |
-	    PCH_IC_CON_RESTART_EN | PCH_IC_CON_SPEED_FAST;
-	write32(bus->registers + PCH_IC_CON, bus->masterConfig);
-
-	write32(bus->registers + PCH_IC_INTR_MASK, 0);
-	read32(bus->registers + PCH_IC_CLR_INTR);
+	program_controller(bus);
+	load_fault_injection(bus);
 
 	status = install_io_interrupt_handler(bus->irq,
 		(interrupt_handler)pch_i2c_interrupt_handler, bus, 0);

@@ -45,7 +45,8 @@ TabletProtocolHandler::TabletProtocolHandler(HIDReport &report,
 	fLastSwitches(0),
 	fClickCount(0),
 	fLastClickTime(0),
-	fClickSpeed(250000)
+	fClickSpeed(250000),
+	fReadErrors(0)
 {
 	uint32 buttonCount = 0;
 	uint32 switchCount = 0;
@@ -251,8 +252,15 @@ TabletProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
 			return B_FILE_ERROR;
 
 		if (result != B_BUSY) {
-			// "busy" happens when other reports come in on the same input as ours
-			TRACE_ALWAYS("error waiting for report: %s\n", strerror(result));
+			// "busy" happens when other reports come in on the same input as
+			// ours. Anything else is an error that is likely to repeat at
+			// once, like a failed bus: do not log it each time, and do not
+			// let the reader retry at once.
+			if (fReadErrors++ < 10) {
+				TRACE_ALWAYS("error waiting for report: %s\n",
+					strerror(result));
+			}
+			snooze(10000);
 		}
 
 		// signal that we simply want to try again

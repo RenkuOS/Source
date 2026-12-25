@@ -72,6 +72,7 @@ private:
 
 			bigtime_t			fTransferLastschedule;
 			int32				fTransferScheduled;
+			int32				fFetchErrors;
 			size_t				fTransferBufferSize;
 			uint8 *				fTransferBuffer;
 			InputReadyLine*		fInputReady;

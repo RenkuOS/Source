@@ -127,6 +127,22 @@ typedef struct {
 	int32	error;
 	uint32	abort_source;	// IC_TX_ABRT_SOURCE of the last abort
 
+	// Stuck and timed out transfers, see note_bus_failure(); protected by
+	// the lock, which the callers of exec_command() hold
+	bool		failed;			// recovery failed, transfers are refused
+	bool		recovered;		// recovered, no transfer went through since
+	bigtime_t	failed_since;
+	bigtime_t	retry_interval;
+	bigtime_t	next_retry;
+	uint32		incidents;		// since boot
+	uint32		quiet_incidents;	// not logged, since the last summary
+	uint32		refused;		// transfers, since the last summary
+	bigtime_t	last_summary;
+
+	// attended-only fault injection, see load_fault_injection()
+	bigtime_t	inject_time;	// 0 if off
+	bool		inject_reset;
+
 	mutex	lock;
 	status_t (*scan_bus)(i2c_bus_cookie cookie);
 
