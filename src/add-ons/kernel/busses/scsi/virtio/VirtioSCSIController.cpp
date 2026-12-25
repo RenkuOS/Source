@@ -153,7 +153,12 @@ VirtioSCSIController::PathInquiry(scsi_path_inquiry *info)
 	info->hba_inquiry = SCSI_PI_TAG_ABLE;
 	info->hba_misc = 0;
 	info->initiator_id = VIRTIO_SCSI_INITIATOR_ID;
-	info->hba_queue_size = fConfig.cmd_per_lun != 0 ? fConfig.cmd_per_lun : 1;
+	// One request at a time: ExecuteRequest() has a single fRequest and
+	// waits for it. A second request, for another device on this
+	// controller, would be turned away as busy, and requeued with a bus
+	// overflow that nothing clears if the running request has finished
+	// in the meantime: then the bus sends nothing more.
+	info->hba_queue_size = 1;
 	memset(info->vuhba_flags, 0, sizeof(info->vuhba_flags));
 
 	strlcpy(info->sim_vid, "Haiku", SCSI_SIM_ID);
