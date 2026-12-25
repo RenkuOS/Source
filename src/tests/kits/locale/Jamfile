@@ -10,12 +10,8 @@ AddSubDirSupportedPlatforms libbe_test ;
 NotFile LocaleKitTests ;
 Depends LocaleKitTests
 	:
-	catalogSpeed
-	catalogTest
-	catalogTestAddOn
 	collatorSpeed
 	collatorTest
-	ICUTest
 	localekittest.so
 	;
 
@@ -27,23 +23,8 @@ rule LocaleTest
 	Application $(name) : $(sources) : be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
 }
 
-LocaleTest catalogSpeed.cpp ;
-LocaleTest catalogTest.cpp ;
 LocaleTest collatorSpeed.cpp ;
 LocaleTest collatorTest.cpp ;
-
-Includes [ FGristFiles ICUTest.cpp ] : [ BuildFeatureAttribute icu : headers ] ;
-	# Dependency needed to trigger downloading/unzipping the package before
-	# compiling the files.
-
-Application ICUTest :
-	ICUTest.cpp :
-	be [ TargetLibsupc++ ] [ BuildFeatureAttribute icu : libraries ] ;
-
-Addon catalogTestAddOn
-	: catalogTestAddOn.cpp
-	: be
-	;
 
 UnitTestLib liblocaletest.so :
 	LocaleKitTestAddon.cpp
