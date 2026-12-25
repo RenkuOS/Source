@@ -12,6 +12,9 @@
 //!	BDragger represents a replicant "handle".
 
 
+#include <algorithm>
+
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,6 +238,17 @@ BDragger::AttachedToWindow()
 	_DetermineRelationship();
 	_AddToList();
 
+	if (fRelation != TARGET_IS_CHILD) {
+		// Apps make the handle 8x8, too small to grab on a scaled screen.
+		// Grow it with the scale, keeping its bottom right corner.
+		const float size = ceilf(8 * ui_scale()) - 1;
+		BRect frame(Frame());
+		const float width = std::max(frame.Width(), size);
+		const float height = std::max(frame.Height(), size);
+		MoveTo(frame.right - width, frame.bottom - height);
+		ResizeTo(width, height);
+	}
+
 	AddFilter(new DragTrackingFilter(this, kMsgDragStarted));
 }
 
@@ -252,8 +266,13 @@ BDragger::Draw(BRect update)
 	BRect bounds(Bounds());
 
 	if (AreDraggersDrawn() && (fShelf == NULL || fShelf->AllowsDragging())) {
-		BPoint where = bounds.RightBottom() - BPoint(fBitmap->Bounds().Width(),
-			fBitmap->Bounds().Height());
+		// A handle attached before the scale went up keeps its size: client
+		// side, its frame may not have followed its parent, so it can't be
+		// moved safely. Draw it whole at that size instead of cutting it off.
+		const float size = std::min(ceilf(8 * ui_scale()),
+			std::min(bounds.Width(), bounds.Height()) + 1);
+		BRect where(bounds.right - size + 1, bounds.bottom - size + 1,
+			bounds.right, bounds.bottom);
 		SetDrawingMode(B_OP_OVER);
 		DrawBitmap(fBitmap, where);
 		SetDrawingMode(B_OP_COPY);

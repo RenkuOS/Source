@@ -53,11 +53,7 @@ BControlLook::ComposeSpacing(float spacing)
 BSize
 BControlLook::ComposeIconSize(int32 size)
 {
-	float scale = be_plain_font->Size() / 12.0f;
-	if (scale < 1.0f)
-		scale = 1.0f;
-
-	const int32 scaled = (int32)(size * scale);
+	const int32 scaled = (int32)(size * ui_scale());
 	return BSize(scaled - 1, scaled - 1);
 }
 

@@ -40,6 +40,9 @@ public:
 			void				SetDefaultFixedFont(const ServerFont& font);
 			const ServerFont&	DefaultFixedFont() const;
 
+			void				SetUIScale(float scale, bool save);
+			void				SetAutoUIScale(float scale);
+
 			void				SetScrollBarInfo(const scroll_bar_info &info);
 			const scroll_bar_info& ScrollBarInfo() const;
 
@@ -128,6 +131,11 @@ private:
 			ServerFont			fPlainFont;
 			ServerFont			fBoldFont;
 			ServerFont			fFixedFont;
+			float				fPlainSize;
+			float				fBoldSize;
+			float				fFixedSize;
+			float				fMenuFontSize;
+				// the font sizes at 100%
 
 			scroll_bar_info		fScrollBarInfo;
 			menu_info			fMenuInfo;

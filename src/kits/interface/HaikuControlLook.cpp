@@ -83,14 +83,14 @@ HaikuControlLook::DefaultLabelAlignment() const
 float
 HaikuControlLook::DefaultLabelSpacing() const
 {
-	return ceilf(be_plain_font->Size() / 2.0);
+	return ceilf(6.0f * ui_scale());
 }
 
 
 float
 HaikuControlLook::DefaultItemSpacing() const
 {
-	return ceilf(be_plain_font->Size() * 0.85);
+	return ceilf(10.2f * ui_scale());
 }
 
 
@@ -2462,7 +2462,7 @@ HaikuControlLook::GetFrameInsets(frame_type frameType, uint32 flags, float& _lef
 			break;
 	}
 
-	inset = ceilf(inset * (be_plain_font->Size() / 12.0f));
+	inset = ceilf(inset * ui_scale());
 
 	_left = inset;
 	_top = inset;

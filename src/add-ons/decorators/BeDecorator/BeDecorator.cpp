@@ -679,20 +679,13 @@ BeDecorator::_DrawTitle(Decorator::Tab* _tab, BRect r)
 	fDrawingEngine->SetFont(fDrawState.Font());
 
 	// figure out position of text
-	font_height fontHeight;
-	fDrawState.Font().GetHeight(fontHeight);
-
 	BPoint titlePos;
 	if (fTopTab->look != kLeftTitledWindowLook) {
 		titlePos.x = closeRect.IsValid() ? closeRect.right + tab->textOffset
 			: tabRect.left + tab->textOffset;
-		titlePos.y = floorf(((tabRect.top + 2.0) + tabRect.bottom
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.y = _TitleBaseline(tabRect.top, tabRect.bottom);
 	} else {
-		titlePos.x = floorf(((tabRect.left + 2.0) + tabRect.right
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.x = _TitleBaseline(tabRect.left, tabRect.right);
 		titlePos.y = zoomRect.IsValid() ? zoomRect.top - tab->textOffset
 			: tabRect.bottom - tab->textOffset;
 	}
@@ -780,10 +773,14 @@ BeDecorator::_GetButtonSizeAndOffset(const BRect& tabRect, float* _offset,
 	float tabSize = fTopTab->look == kLeftTitledWindowLook ?
 		tabRect.Width() : tabRect.Height();
 
-	*_offset = 5.0f;
+	// at 100% scaled, so that the buttons are exactly twice as large at
+	// 200%; the tab covers a pixel more than its size, the buttons don't
+	tabSize = roundf((tabSize + 1) / gUIScale) - 1;
+
+	*_offset = roundf(5.0f * gUIScale);
 	*_inset = 0.0f;
 
-	*_size = std::max(0.0f, tabSize - 7.0f);
+	*_size = std::max(0.0f, roundf((tabSize - 7.0f) * gUIScale));
 }
 
 

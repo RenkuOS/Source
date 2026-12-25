@@ -1919,6 +1919,29 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_UI_SCALE:
+		{
+			// gets:
+			//	1) float - scale, 1.0 = 100%
+			float scale;
+			if (link.Read<float>(&scale) != B_OK)
+				break;
+
+			bool changed;
+			{
+				LockedDesktopSettings settings(fDesktop);
+				changed = settings.SetUIScale(scale);
+			}
+
+			// Applications get the new font sizes and scale through
+			// AS_GET_SYSTEM_FONTS.
+			if (changed) {
+				BMessage update(B_FONTS_UPDATED);
+				fDesktop->SendMessageToAllClients(&update);
+			}
+			break;
+		}
+
 		case AS_GET_SYSTEM_DEFAULT_FONT:
 		{
 			// input:
@@ -2010,6 +2033,9 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				fLink.Attach<uint16>(font->Face());
 				fLink.Attach<uint32>(font->Flags());
 			}
+
+			fLink.AttachString("ui scale");
+			fLink.Attach<float>(gUIScale);
 
 			fDesktop->UnlockSingleWindow();
 			fLink.Flush();
