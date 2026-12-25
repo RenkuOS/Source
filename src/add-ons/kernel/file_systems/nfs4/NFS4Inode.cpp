@@ -397,6 +397,17 @@ NFS4Inode::WriteStat(OpenState* state, Delegation* delegation, AttrValue* attrs,
 
 		ReplyInterpreter& reply = request.Reply();
 
+		// same bounded downgrade as in ReadFile/WriteFile: a stale
+		// delegation stateid earns one retry with the open (or no)
+		// stateid, everything else keeps the plain error return
+		if ((reply.NFS4Error() == NFS4ERR_OPENMODE
+					|| reply.NFS4Error() == NFS4ERR_BAD_STATEID)
+				&& useDelegationStateID
+				&& (state != NULL ? state->fDelegation : delegation) != NULL) {
+			useDelegationStateID = false;
+			continue;
+		}
+
 		if (HandleErrors(attempt, reply.NFS4Error(), serv, NULL, state)) {
 			if (reply.NFS4Error() == NFS4ERR_DELAY && delegation != NULL) {
 				delegation->GetInode()->UnlockAndRelockStateLocks();
@@ -405,8 +416,6 @@ NFS4Inode::WriteStat(OpenState* state, Delegation* delegation, AttrValue* attrs,
 					state = inode->GetOpenState();
 					delegation = inode->GetDelegation();
 				}
-			} else if (reply.NFS4Error() == NFS4ERR_OPENMODE && state->fDelegation != NULL) {
-				useDelegationStateID = false;
 			}
 			continue;
 		}
@@ -820,11 +829,21 @@ NFS4Inode::ReadFile(OpenStateCookie* cookie, OpenState* state, uint64 position,
 
 		ReplyInterpreter& reply = request.Reply();
 
+		// a stale delegation stateid gets exactly one retry with the open
+		// stateid — handled before HandleErrors() so every other caller
+		// of these errors keeps the plain error return, and the retry is
+		// bounded since useDelegationStateID never goes back
+		if ((reply.NFS4Error() == NFS4ERR_OPENMODE
+					|| reply.NFS4Error() == NFS4ERR_BAD_STATEID)
+				&& state != NULL && state->fDelegation != NULL
+				&& useDelegationStateID) {
+			useDelegationStateID = false;
+			continue;
+		}
+
 		if (HandleErrors(attempt, reply.NFS4Error(), serv, cookie, state)) {
 			if (reply.NFS4Error() == NFS4ERR_DELAY && state->fDelegation != NULL)
 				state->fDelegation->GetInode()->UnlockAndRelockStateLocks();
-			else if (reply.NFS4Error() == NFS4ERR_OPENMODE && state->fDelegation != NULL)
-				useDelegationStateID = false;
 			continue;
 		}
 
@@ -874,11 +893,17 @@ NFS4Inode::WriteFile(OpenStateCookie* cookie, OpenState* state, uint64 position,
 
 		ReplyInterpreter& reply = request.Reply();
 
+		if ((reply.NFS4Error() == NFS4ERR_OPENMODE
+					|| reply.NFS4Error() == NFS4ERR_BAD_STATEID)
+				&& state != NULL && state->fDelegation != NULL
+				&& useDelegationStateID) {
+			useDelegationStateID = false;
+			continue;
+		}
+
 		if (HandleErrors(attempt, reply.NFS4Error(), serv, cookie, state)) {
 			if (reply.NFS4Error() == NFS4ERR_DELAY && state->fDelegation != NULL)
 				state->fDelegation->GetInode()->UnlockAndRelockStateLocks();
-			else if (reply.NFS4Error() == NFS4ERR_OPENMODE && state->fDelegation != NULL)
-				useDelegationStateID = false;
 			continue;
 		}
 
