@@ -134,6 +134,20 @@ calculate_checksum(const void* data, uint32 size)
 }
 
 
+static void
+swap_resource_data(type_code type, void* data, size_t size)
+{
+	if (type == B_VERSION_INFO_TYPE) {
+		// Only the integers at the start of a version info are swapped.
+		// A damaged file may have a shorter resource, even an empty one.
+		size = std::min(size, (size_t)kVersionInfoIntCount * sizeof(uint32));
+		size -= size % sizeof(uint32);
+		type = B_UINT32_TYPE;
+	}
+	swap_data(type, data, size, B_SWAP_ALWAYS);
+}
+
+
 static inline const void*
 skip_bytes(const void* buffer, int32 offset)
 {
@@ -327,13 +341,7 @@ ResourceFile::ReadResource(ResourceItem& resource, bool force)
 		if (error == B_OK) {
 			// convert the data, if necessary
 			if (!fHostEndianess) {
-				if (resource.Type() == B_VERSION_INFO_TYPE) {
-					// Version info contains integers that need to be swapped
-					swap_data(B_UINT32_TYPE, data,
-						kVersionInfoIntCount * sizeof(uint32),
-						B_SWAP_ALWAYS);
-				} else
-					swap_data(resource.Type(), data, size, B_SWAP_ALWAYS);
+				swap_resource_data(resource.Type(), data, size);
 			}
 			resource.SetLoaded(true);
 			resource.SetModified(false);
@@ -1120,7 +1128,6 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 			if (!item->IsLoaded())
 				throw Exception(B_IO_ERROR, "Resource is not loaded.");
 			dataSize += item->DataSize();
-			bufferSize = std::max(bufferSize, item->DataSize());
 		}
 		size += dataSize;
 		// info table
@@ -1204,26 +1211,12 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 		// data
 		uint32 itemOffset = dataOffset;
 		for (int32 i = 0; i < resourceCount; i++) {
-			data = buffer;
 			ResourceItem* item = container.ResourceAt(i);
 			const void* itemData = item->Data();
 			uint32 itemSize = item->DataSize();
 			if (!itemData && itemSize > 0)
 				throw Exception(error, "Invalid resource item data.");
 			if (itemData) {
-				// swap data, if necessary
-				if (!fHostEndianess) {
-					memcpy(data, itemData, itemSize);
-					if (item->Type() == B_VERSION_INFO_TYPE) {
-						// Version info contains integers
-						// that need to be swapped
-						swap_data(B_UINT32_TYPE, data,
-							kVersionInfoIntCount * sizeof(uint32),
-							B_SWAP_ALWAYS);
-					} else
-						swap_data(item->Type(), data, itemSize, B_SWAP_ALWAYS);
-					itemData = data;
-				}
 				write_exactly(fFile, itemOffset, itemData, itemSize,
 					"Failed to write resource item data.");
 			}
@@ -1276,6 +1269,8 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 		tableEnd->rite_terminator = 0;
 		write_exactly(fFile, infoTableOffset, buffer, infoTableSize,
 			"Failed to write info table.");
+		// everything above, data included, is in host byte order
+		fHostEndianess = true;
 	} catch (Exception& exception) {
 		if (exception.Error() != B_OK)
 			error = exception.Error();

@@ -8,6 +8,7 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits storage ] ;
 UnitTestLib libstoragetest.so
 	: StorageKitTestAddon.cpp
 		AppFileInfoTest.cpp
+		DamagedResourcesTest.cpp
 		DataIOTest.cpp
 		DirectoryTest.cpp
 		EntryTest.cpp
