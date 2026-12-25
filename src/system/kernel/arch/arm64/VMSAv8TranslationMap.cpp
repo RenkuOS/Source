@@ -625,6 +625,13 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 	ASSERT(ValidateVa(va));
 	uint64_t attr = GetMemoryAttr(attributes, memoryType, fIsKernel);
 
+	// The page is mapped for a write that is retried right away: map it
+	// accessed and modified now. Without hardware dirty tracking the write
+	// would otherwise take an Access flag or Permission fault just to set
+	// these bits.
+	if ((attributes & PAGE_MAP_FOR_WRITE) != 0 && (attr & kAttrSWDBM) != 0)
+		attr = set_pte_dirty(attr) | kAttrAF;
+
 	// A queued invalidation may be for this VA: break-before-make requires it
 	// to complete before a new valid PTE is written.
 	if (fInvalidPagesCount != 0)

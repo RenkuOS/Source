@@ -4720,7 +4720,8 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 		}
 
 		if (mapPage) {
-			if (map_page(area, context.page, address, newProtection,
+			if (map_page(area, context.page, address,
+					newProtection | (isWrite ? PAGE_MAP_FOR_WRITE : 0),
 					&context.reservation) != B_OK) {
 				// Mapping can only fail, when the page mapping object couldn't
 				// be allocated. Save for the missing mapping everything is
