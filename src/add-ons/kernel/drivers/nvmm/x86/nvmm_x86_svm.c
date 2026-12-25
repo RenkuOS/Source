@@ -510,7 +510,7 @@ static os_mtx_t svm_asidlock __cacheline_aligned;
 static bool svm_decode_assist __read_mostly;
 static uint32_t svm_ctrl_tlb_flush __read_mostly;
 
-#define SVM_XCR0_MASK_DEFAULT	(XCR0_X87|XCR0_SSE)
+#define SVM_XCR0_MASK_DEFAULT	(XCR0_X87|XCR0_SSE|XCR0_AVX)
 static uint64_t svm_xcr0_mask __read_mostly;
 
 #define SVM_NCPUIDS	32
@@ -885,6 +885,15 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		if (!(cr4 & CR4_OSXSAVE)) {
 			cpudata->gprs[NVMM_X64_GPR_RCX] &= ~CPUID_0_01_ECX_OSXSAVE;
 		}
+		if (cpudata->xcr0_valid == 0) {
+			cpudata->gprs[NVMM_X64_GPR_RCX] &=
+			    ~(CPUID_0_01_ECX_XSAVE | CPUID_0_01_ECX_OSXSAVE);
+		}
+		if (!(cpudata->xcr0_valid & XCR0_AVX)) {
+			cpudata->gprs[NVMM_X64_GPR_RCX] &=
+			    ~(CPUID_0_01_ECX_AVX | CPUID_0_01_ECX_FMA |
+			      CPUID_0_01_ECX_F16C);
+		}
 		break;
 	case 0x00000002: /* Empty */
 	case 0x00000003: /* Empty */
@@ -901,6 +910,9 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case 0:
 			cpudata->vmcb->state.rax = 0;
 			cpudata->gprs[NVMM_X64_GPR_RBX] &= nvmm_cpuid_00000007.ebx;
+			if (!(cpudata->xcr0_valid & XCR0_AVX)) {
+				cpudata->gprs[NVMM_X64_GPR_RBX] &= ~CPUID_0_07_EBX_AVX2;
+			}
 			cpudata->gprs[NVMM_X64_GPR_RCX] &= nvmm_cpuid_00000007.ecx;
 			cpudata->gprs[NVMM_X64_GPR_RDX] &= nvmm_cpuid_00000007.edx;
 			break;
@@ -945,6 +957,19 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 			cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 			cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
+			break;
+		case 2:
+			if (cpudata->xcr0_valid & XCR0_AVX) {
+				cpudata->vmcb->state.rax = 256; /* size */
+				cpudata->gprs[NVMM_X64_GPR_RBX] = 576; /* offset */
+				cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
+				cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
+			} else {
+				cpudata->vmcb->state.rax = 0;
+				cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
+				cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
+				cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
+			}
 			break;
 		default:
 			cpudata->vmcb->state.rax = 0;
@@ -1444,6 +1469,8 @@ svm_exit_xsetbv(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	} else if (__predict_false((val & ~cpudata->xcr0_valid) != 0)) {
 		goto error;
 	} else if (__predict_false((val & XCR0_X87) == 0)) {
+		goto error;
+	} else if (__predict_false((val & XCR0_AVX) && !(val & XCR0_SSE))) {
 		goto error;
 	}
 
@@ -1968,6 +1995,8 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 			cpudata->gxcr0 = state->crs[NVMM_X64_CR_XCR0];
 			cpudata->gxcr0 &= cpudata->xcr0_valid;
 			cpudata->gxcr0 |= XCR0_X87;
+			if (cpudata->gxcr0 & XCR0_AVX)
+				cpudata->gxcr0 |= XCR0_SSE;
 		}
 
 		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_CR |
@@ -2053,8 +2082,21 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 		fpustate->fx_mxcsr &= fpustate->fx_mxcsr_mask;
 
 		if (cpudata->xcr0_valid != 0) {
-			/* Reset XSTATE_BV, to force a reload. */
-			cpudata->gxsave.xstate_bv = cpudata->xcr0_valid;
+			if ((cpudata->gxcr0 & XCR0_AVX) == 0) {
+				memset(cpudata->gxsave.ymm_hi, 0,
+				    sizeof(cpudata->gxsave.ymm_hi));
+				cpudata->gxsave.xstate_bv =
+				    cpudata->xcr0_valid & (XCR0_X87 | XCR0_SSE);
+			} else {
+				/*
+				 * Preserve live YMM upper halves (not exposed
+				 * in nvmm_x64_state_fpu) while forcing x87/SSE
+				 * reload.
+				 */
+				cpudata->gxsave.xstate_bv =
+				    (cpudata->gxsave.xstate_bv & cpudata->xcr0_valid) |
+				    (cpudata->xcr0_valid & (XCR0_X87 | XCR0_SSE));
+			}
 		}
 	}
 
