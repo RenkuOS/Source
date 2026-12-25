@@ -81,25 +81,35 @@ mapAtomBIOSACPI(radeon_info &info, uint32& romSize)
 		return B_BAD_DATA;
 	}
 
+	// The table can hold one image per GPU, stored back to back. Walk them
+	// all until we find the one for this device.
 	uint64 imageOffset = vfct->VBIOSImageOffset;
-	if (imageOffset + sizeof(VFCT_IMAGE_HEADER) > tableSize) {
-		ERROR("%s: ACPI VFCT image header outside table (offset %" B_PRIu64
-			", table %" B_PRIu32 " bytes)\n", __func__, imageOffset,
-			tableSize);
-		put_module(B_ACPI_MODULE_NAME);
-		return B_BAD_DATA;
+	bool found = false;
+	while (imageOffset + sizeof(VFCT_IMAGE_HEADER) <= tableSize) {
+		vbios = (GOP_VBIOS_CONTENT*)((char*)vfct + imageOffset);
+		vhdr = &vbios->VbiosHeader;
+		TRACE("%s: ACPI VFCT contains a BIOS for: %" B_PRIx32 ":%" B_PRIx32
+			":%" B_PRId32 " %04x:%04x (offset %" B_PRIu64 ", %" B_PRIu32
+			" bytes, table %" B_PRIu32 " bytes)\n", __func__, vhdr->PCIBus,
+			vhdr->PCIDevice, vhdr->PCIFunction, vhdr->VendorID,
+			vhdr->DeviceID, imageOffset, vhdr->ImageLength, tableSize);
+
+		if (info.pci->vendor_id == vhdr->VendorID
+			&& info.pci->device_id == vhdr->DeviceID
+			&& info.pci->bus == vhdr->PCIBus
+			&& info.pci->device == vhdr->PCIDevice
+			&& info.pci->function == vhdr->PCIFunction) {
+			found = true;
+			break;
+		}
+
+		if (vhdr->ImageLength == 0)
+			break;
+		imageOffset += sizeof(VFCT_IMAGE_HEADER) + (uint64)vhdr->ImageLength;
 	}
 
-	vbios = (GOP_VBIOS_CONTENT*)((char*)vfct + imageOffset);
-	vhdr = &vbios->VbiosHeader;
-	TRACE("%s: ACPI VFCT contains a BIOS for: %" B_PRIx32 ":%" B_PRIx32 ":%"
-		B_PRId32 " %04x:%04x\n", __func__,
-		vhdr->PCIBus, vhdr->PCIDevice, vhdr->PCIFunction, vhdr->VendorID, vhdr->DeviceID);
-
-	if (info.pci->vendor_id != vhdr->VendorID || info.pci->device_id != vhdr->DeviceID
-		|| info.pci->bus != vhdr->PCIBus || info.pci->device != vhdr->PCIDevice
-		|| info.pci->function != vhdr->PCIFunction) {
-		TRACE("%s: not valid AtomBIOS rom for current device\n", __func__);
+	if (!found) {
+		TRACE("%s: no AtomBIOS rom for current device\n", __func__);
 		put_module(B_ACPI_MODULE_NAME);
 		return B_ERROR;
 	}
@@ -919,14 +929,20 @@ radeon_hd_init(radeon_info &info)
 		// else legacy_read_disabled_bios
 	}
 
-	if (biosStatus != B_OK) {
+	if (biosStatus != B_OK && gDeviceNames[1] != NULL) {
+		// The shadow rom belongs to the card the firmware booted from,
+		// which need not be this one. mapAtomBIOS() can't tell the
+		// AtomBIOS of another card apart (cards of the same model have
+		// the same PCI IDs), so only use it when there is one card.
+		ERROR("%s: card (%" B_PRId32 "): Can't find an AtomBIOS rom, and "
+			"the shadow rom may be another card's\n", __func__, info.id);
+	} else if (biosStatus != B_OK) {
 		// *** very last resort, shadow bios VGA rom
 		ERROR("%s: Can't find an AtomBIOS rom! Trying shadow rom...\n",
 			__func__);
 
 		// This works as long as the primary card is what this driver
-		// is loaded for. Multiple cards may pose the risk of loading
-		// the wrong AtomBIOS for the wrong card.
+		// is loaded for, which is why it is only tried with one card.
 
 		uint32 romBase = 0xC0000;
 		uint32 romSize = 128 * 1024;
