@@ -28,7 +28,9 @@
 
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
+#include "../nvmm_irqchip.h"
 #include "nvmm_x86_internal.h"
+#include "nvmm_x86_logic.h"
 
 int vmx_vmlaunch(uint64_t *gprs);
 int vmx_vmresume(uint64_t *gprs);
@@ -839,13 +841,19 @@ struct vmx_cpudata {
 
 	/* Intr state. */
 	bool int_window_exit;
+	bool irq_window_armed;
 	bool nmi_window_exit;
 	bool evt_pending;
+	bool intr_injected;
+	bool intr_deferred;
+	bool intr_from_vlapic;
+	uint8_t intr_vector;
 
 	/* Guest state. */
 	struct msr_entry *gmsr;
 	paddr_t gmsr_pa;
 	uint64_t gmsr_misc_enable;
+	uint64_t gtsc_aux;
 	uint64_t gcr2;
 	uint64_t gcr8;
 	uint64_t gxcr0;
@@ -972,6 +980,7 @@ vmx_vmclear_remote(os_cpu_t *cpu, paddr_t vmcs_pa)
 
 	os_preempt_disable();
 	curlwp_bindx(bound);
+	(void)bound;
 }
 
 static void
@@ -1073,11 +1082,49 @@ vmx_event_waitexit_disable(struct nvmm_cpu *vcpu, bool nmi)
 		ctls1 &= ~PROC_CTLS_NMI_WINDOW_EXITING;
 		cpudata->nmi_window_exit = false;
 	} else {
-		ctls1 &= ~PROC_CTLS_INT_WINDOW_EXITING;
 		cpudata->int_window_exit = false;
+		if (!cpudata->irq_window_armed) {
+			ctls1 &= ~PROC_CTLS_INT_WINDOW_EXITING;
+		}
 	}
 
 	vmx_vmwrite(VMCS_PROCBASED_CTLS, ctls1);
+}
+
+static inline bool
+vmx_can_inject_ext_int(void)
+{
+	uint64_t rflags = vmx_vmread(VMCS_GUEST_RFLAGS);
+	uint64_t intstate = vmx_vmread(VMCS_GUEST_INTERRUPTIBILITY);
+
+	return ((rflags & PSL_I) != 0) &&
+	    ((intstate & (INT_STATE_STI | INT_STATE_MOVSS)) == 0);
+}
+
+static void
+vmx_irq_window_enable(struct nvmm_cpu *vcpu)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	uint64_t ctls1;
+
+	ctls1 = vmx_vmread(VMCS_PROCBASED_CTLS);
+	ctls1 |= PROC_CTLS_INT_WINDOW_EXITING;
+	vmx_vmwrite(VMCS_PROCBASED_CTLS, ctls1);
+	cpudata->irq_window_armed = true;
+}
+
+static void
+vmx_irq_window_disable(struct nvmm_cpu *vcpu)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	uint64_t ctls1;
+
+	cpudata->irq_window_armed = false;
+	if (!cpudata->int_window_exit) {
+		ctls1 = vmx_vmread(VMCS_PROCBASED_CTLS);
+		ctls1 &= ~PROC_CTLS_INT_WINDOW_EXITING;
+		vmx_vmwrite(VMCS_PROCBASED_CTLS, ctls1);
+	}
 }
 
 static inline bool
@@ -1113,20 +1160,23 @@ vmx_excp_has_error(uint8_t vector)
 	}
 }
 
-static int
-vmx_vcpu_inject(struct nvmm_cpu *vcpu)
+static inline void
+vmx_write_ext_int_entry(uint8_t vector)
 {
-	struct nvmm_comm_page *comm = vcpu->comm;
+	uint64_t info =
+	    __SHIFTIN((uint64_t)vector, INTR_INFO_VECTOR) |
+	    __SHIFTIN((uint64_t)INTR_TYPE_EXT_INT, INTR_INFO_TYPE) |
+	    __SHIFTIN((uint64_t)1, INTR_INFO_VALID);
+	vmx_vmwrite(VMCS_ENTRY_INTR_INFO, info);
+}
+
+static int
+vmx_inject_event(struct nvmm_cpu *vcpu, u_int evtype, uint8_t vector,
+    uint64_t error, bool from_vlapic)
+{
 	struct vmx_cpudata *cpudata = vcpu->cpudata;
 	int type = 0, has_error = 0, ret = EINVAL;
-	uint64_t rflags, info, error;
-	u_int evtype;
-	uint8_t vector;
-
-	evtype = comm->event.type;
-	vector = comm->event.vector;
-	error = comm->event.u.excp.error;
-	__insn_barrier();
+	uint64_t rflags, info;
 
 	vmx_vmcs_enter(vcpu);
 
@@ -1158,6 +1208,31 @@ vmx_vcpu_inject(struct nvmm_cpu *vcpu)
 		goto out;
 	}
 
+	/*
+	 * On VMX, injecting an external interrupt while IF=0 or during an
+	 * STI/MOV-SS shadow causes a VM-entry failure. Defer delivery and arm
+	 * Interrupt-Window Exiting until the guest is interruptible.
+	 * Keep evt_pending strictly tracking VMCS_ENTRY_INTR_INFO so a pending
+	 * exception (#GP/#UD) is never overwritten by a deferred IRQ.
+	 */
+	if (type == INTR_TYPE_EXT_INT) {
+		cpudata->intr_from_vlapic = from_vlapic;
+		cpudata->intr_vector = vector;
+		if (!vmx_can_inject_ext_int()) {
+			cpudata->intr_deferred = true;
+			cpudata->intr_injected = false;
+			vmx_irq_window_enable(vcpu);
+			ret = 0;
+			goto out;
+		}
+		vmx_write_ext_int_entry(vector);
+		cpudata->intr_deferred = false;
+		cpudata->intr_injected = true;
+		cpudata->evt_pending = true;
+		ret = 0;
+		goto out;
+	}
+
 	info =
 	    __SHIFTIN((uint64_t)vector, INTR_INFO_VECTOR) |
 	    __SHIFTIN((uint64_t)type, INTR_INFO_TYPE) |
@@ -1176,31 +1251,37 @@ out:
 	return ret;
 }
 
+static int
+vmx_vcpu_inject(struct nvmm_cpu *vcpu)
+{
+	struct nvmm_comm_page *comm = vcpu->comm;
+	u_int evtype;
+	uint8_t vector;
+	uint64_t error;
+
+	evtype = comm->event.type;
+	vector = comm->event.vector;
+	error = comm->event.u.excp.error;
+	__insn_barrier();
+
+	return vmx_inject_event(vcpu, evtype, vector, error, false);
+}
+
 static void
 vmx_inject_ud(struct nvmm_cpu *vcpu)
 {
-	struct nvmm_comm_page *comm = vcpu->comm;
 	int ret __diagused;
 
-	comm->event.type = NVMM_VCPU_EVENT_EXCP;
-	comm->event.vector = 6;
-	comm->event.u.excp.error = 0;
-
-	ret = vmx_vcpu_inject(vcpu);
+	ret = vmx_inject_event(vcpu, NVMM_VCPU_EVENT_EXCP, 6, 0, false);
 	OS_ASSERT(ret == 0);
 }
 
 static void
 vmx_inject_gp(struct nvmm_cpu *vcpu)
 {
-	struct nvmm_comm_page *comm = vcpu->comm;
 	int ret __diagused;
 
-	comm->event.type = NVMM_VCPU_EVENT_EXCP;
-	comm->event.vector = 13;
-	comm->event.u.excp.error = 0;
-
-	ret = vmx_vcpu_inject(vcpu);
+	ret = vmx_inject_event(vcpu, NVMM_VCPU_EVENT_EXCP, 13, 0, false);
 	OS_ASSERT(ret == 0);
 }
 
@@ -1267,7 +1348,7 @@ error:
 }
 
 #define VMX_CPUID_MAX_BASIC		0x16
-#define VMX_CPUID_MAX_HYPERVISOR	0x40000000
+#define VMX_CPUID_MAX_HYPERVISOR	0x40000001
 #define VMX_CPUID_MAX_EXTENDED		0x80000008
 static uint32_t vmx_cpuid_max_basic __read_mostly;
 static uint32_t vmx_cpuid_max_extended __read_mostly;
@@ -1332,6 +1413,8 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
 		break;
 	case 0x00000004: /* Deterministic Cache Parameters */
+		if ((cpudata->gprs[NVMM_X64_GPR_RAX] & 0x1FU) == 0)
+			break;
 		nvcpus = os_atomic_load_uint(&mach->ncpus);
 		clevel = __SHIFTOUT(cpudata->gprs[NVMM_X64_GPR_RAX],
 		    CPUID_0_04_EAX_CACHELEVEL);
@@ -1397,7 +1480,7 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		switch (ecx) {
 		case 0: /* Threads */
 			cpudata->gprs[NVMM_X64_GPR_RAX] = 0;
-			cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
+			cpudata->gprs[NVMM_X64_GPR_RBX] = 1;
 			cpudata->gprs[NVMM_X64_GPR_RCX] =
 			    __SHIFTIN(ecx, CPUID_0_0B_ECX_LVLNUM) |
 			    __SHIFTIN(CPUID_0_0B_ECX_LVLTYPE_SMT, CPUID_0_0B_ECX_LVLTYPE);
@@ -1405,7 +1488,8 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		case 1: /* Cores */
 			nvcpus = os_atomic_load_uint(&mach->ncpus);
-			cpudata->gprs[NVMM_X64_GPR_RAX] = ilog2(nvcpus);
+			cpudata->gprs[NVMM_X64_GPR_RAX] =
+			    nvmm_cpuid_topo_shift(nvcpus);
 			cpudata->gprs[NVMM_X64_GPR_RBX] = nvcpus;
 			cpudata->gprs[NVMM_X64_GPR_RCX] =
 			    __SHIFTIN(ecx, CPUID_0_0B_ECX_LVLNUM) |
@@ -1491,12 +1575,16 @@ vmx_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	case 0x40000000: /* Hypervisor Information */
 		cpudata->gprs[NVMM_X64_GPR_RAX] = VMX_CPUID_MAX_HYPERVISOR;
+		cpudata->gprs[NVMM_X64_GPR_RBX] = KVM_SIGNATURE_EBX;
+		cpudata->gprs[NVMM_X64_GPR_RCX] = KVM_SIGNATURE_ECX;
+		cpudata->gprs[NVMM_X64_GPR_RDX] = KVM_SIGNATURE_EDX;
+		break;
+
+	case 0x40000001: /* KVM Features */
+		cpudata->gprs[NVMM_X64_GPR_RAX] = 0x1 | (1 << 3) | (1 << 24);
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RCX] = 0;
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RBX], "___ ", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RCX], "NVMM", 4);
-		memcpy(&cpudata->gprs[NVMM_X64_GPR_RDX], " ___", 4);
 		break;
 
 	case 0x80000000:
@@ -1596,7 +1684,7 @@ vmx_exit_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	vmx_inkernel_exec_cpuid(cpudata, eax, ecx);
 	vmx_inkernel_handle_cpuid(mach, vcpu, eax, ecx);
 
-	if (__predict_false(cpuid != NULL)) {
+	if (__predict_false(cpuid != NULL) && nvmm_cpuid_apply_mask(eax, ecx)) {
 		/* del */
 		cpudata->gprs[NVMM_X64_GPR_RAX] &= ~cpuid->u.mask.del.eax;
 		cpudata->gprs[NVMM_X64_GPR_RBX] &= ~cpuid->u.mask.del.ebx;
@@ -1621,15 +1709,58 @@ vmx_exit_hlt(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	struct vmx_cpudata *cpudata = vcpu->cpudata;
 	uint64_t rflags;
 
-	if (cpudata->int_window_exit) {
-		rflags = vmx_vmread(VMCS_GUEST_RFLAGS);
-		if (rflags & PSL_I) {
-			vmx_event_waitexit_disable(vcpu, false);
-		}
+	rflags = vmx_vmread(VMCS_GUEST_RFLAGS);
+	if (cpudata->int_window_exit && (rflags & PSL_I)) {
+		vmx_event_waitexit_disable(vcpu, false);
 	}
 
 	vmx_inkernel_advance();
+
+	/*
+	 * If an external interrupt was deferred (e.g., STI; HLT shadow) or an
+	 * IPI/MSI/timer just latched in vLAPIC IRR while IF is enabled, resume
+	 * the kernel run loop to inject it directly instead of parking in HLT.
+	 */
+	if (nvmm_hlt_should_resume((rflags & PSL_I) != 0,
+	    cpudata->intr_deferred,
+	    nvmm_vlapic_has_pending_irr(vcpu->vlapic))) {
+		exit->reason = NVMM_VCPU_EXIT_NONE;
+		return;
+	}
+
 	exit->reason = NVMM_VCPU_EXIT_HALTED;
+}
+
+#ifndef MSR_TSC_AUX
+#define MSR_TSC_AUX	0xC0000103
+#endif
+
+static void
+vmx_exit_rdtscp(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
+    struct nvmm_vcpu_exit *exit)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+	uint64_t cr4, tsc;
+	uint8_t cpl;
+
+	cr4 = vmx_vmread(VMCS_GUEST_CR4);
+	cpl = (uint8_t)(vmx_vmread(VMCS_GUEST_CS_SELECTOR) & 3ULL);
+	if (!nvmm_rdtscp_allowed((cr4 & CR4_TSD) != 0, cpl)) {
+		vmx_inject_gp(vcpu);
+		exit->reason = NVMM_VCPU_EXIT_NONE;
+		return;
+	}
+
+	/* RDTSCP waits for prior instructions to complete before reading TSC. */
+	__asm __volatile("lfence" ::: "memory");
+	tsc = rdtsc() + cpudata->gtsc_offset;
+
+	cpudata->gprs[NVMM_X64_GPR_RAX] = tsc & 0xFFFFFFFFULL;
+	cpudata->gprs[NVMM_X64_GPR_RDX] = tsc >> 32;
+	cpudata->gprs[NVMM_X64_GPR_RCX] = cpudata->gtsc_aux & 0xFFFFFFFFULL;
+
+	vmx_inkernel_advance();
+	exit->reason = NVMM_VCPU_EXIT_NONE;
 }
 
 #define VMX_QUAL_CR_NUM		__BITS(3,0)
@@ -1689,19 +1820,17 @@ vmx_inkernel_handle_cr0(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	 * from CR3.
 	 */
 
-	if (realcr0 & CR0_PG) {
-		ctls1 = vmx_vmread(VMCS_ENTRY_CTLS);
-		efer = vmx_vmread(VMCS_GUEST_IA32_EFER);
-		if (efer & EFER_LME) {
-			ctls1 |= ENTRY_CTLS_LONG_MODE;
-			efer |= EFER_LMA;
-		} else {
-			ctls1 &= ~ENTRY_CTLS_LONG_MODE;
-			efer &= ~EFER_LMA;
-		}
-		vmx_vmwrite(VMCS_GUEST_IA32_EFER, efer);
-		vmx_vmwrite(VMCS_ENTRY_CTLS, ctls1);
+	ctls1 = vmx_vmread(VMCS_ENTRY_CTLS);
+	efer = vmx_vmread(VMCS_GUEST_IA32_EFER);
+	if ((realcr0 & CR0_PG) && (efer & EFER_LME)) {
+		ctls1 |= ENTRY_CTLS_LONG_MODE;
+		efer |= EFER_LMA;
+	} else {
+		ctls1 &= ~ENTRY_CTLS_LONG_MODE;
+		efer &= ~EFER_LMA;
 	}
+	vmx_vmwrite(VMCS_GUEST_IA32_EFER, efer);
+	vmx_vmwrite(VMCS_ENTRY_CTLS, ctls1);
 
 	oldcr0 = (vmx_vmread(VMCS_CR0_SHADOW) & CR0_STATIC_MASK) |
 	    (vmx_vmread(VMCS_GUEST_CR0) & ~CR0_STATIC_MASK);
@@ -1914,6 +2043,12 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
 			goto handled;
 		}
+		if (exit->u.rdmsr.msr == MSR_TSC_AUX) {
+			val = cpudata->gtsc_aux;
+			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFFULL);
+			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
+			goto handled;
+		}
 		if (exit->u.rdmsr.msr == MSR_IA32_MISC_ENABLE) {
 			val = cpudata->gmsr_misc_enable;
 			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFF);
@@ -1940,6 +2075,12 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
 			goto handled;
 		}
+		if (exit->u.rdmsr.msr == MSR_IA32_TSC_DEADLINE) {
+			val = nvmm_vlapic_rdmsr_tsc_deadline(vcpu);
+			cpudata->gprs[NVMM_X64_GPR_RAX] = (val & 0xFFFFFFFF);
+			cpudata->gprs[NVMM_X64_GPR_RDX] = (val >> 32);
+			goto handled;
+		}
 		for (i = 0; i < __arraycount(msr_ignore_list); i++) {
 			if (msr_ignore_list[i] != exit->u.rdmsr.msr)
 				continue;
@@ -1954,12 +2095,24 @@ vmx_inkernel_handle_msr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			cpudata->gtsc_want_update = true;
 			goto handled;
 		}
+		if (exit->u.wrmsr.msr == MSR_IA32_TSC_DEADLINE) {
+			nvmm_vlapic_wrmsr_tsc_deadline(vcpu, exit->u.wrmsr.val,
+			    rdtsc() + cpudata->gtsc_offset);
+			goto handled;
+		}
 		if (exit->u.wrmsr.msr == MSR_CR_PAT) {
 			val = exit->u.wrmsr.val;
 			if (__predict_false(!nvmm_x86_pat_validate(val))) {
 				goto error;
 			}
 			vmx_vmwrite(VMCS_GUEST_IA32_PAT, val);
+			goto handled;
+		}
+		if (exit->u.wrmsr.msr == MSR_TSC_AUX) {
+			val = exit->u.wrmsr.val;
+			if ((val >> 32) != 0)
+				goto error;
+			cpudata->gtsc_aux = val;
 			goto handled;
 		}
 		if (exit->u.wrmsr.msr == MSR_IA32_MISC_ENABLE) {
@@ -2245,13 +2398,35 @@ vmx_htlb_flush_ack(struct vmx_cpudata *cpudata, uint64_t machgen)
 }
 
 static inline void
-vmx_exit_evt(struct vmx_cpudata *cpudata)
+vmx_exit_evt(struct nvmm_cpu *vcpu)
 {
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
 	uint64_t info, err;
+
+	info = vmx_vmread(VMCS_IDT_VECTORING_INFO);
+
+	/*
+	 * If we injected a vLAPIC external interrupt on entry and it did not
+	 * fail during IDT vectoring, transition IRR -> ISR in vLAPIC.
+	 * Never transition vLAPIC ISR for PIC ExtINT or userland-injected IRQs.
+	 */
+	if (cpudata->intr_injected) {
+		bool vectored_ext_int = ((info & INTR_INFO_VALID) != 0) &&
+		    (__SHIFTOUT(info, INTR_INFO_TYPE) == INTR_TYPE_EXT_INT);
+		if (!vectored_ext_int) {
+			if (nvmm_vmx_should_accept_vlapic_irq(
+			    cpudata->intr_injected, cpudata->intr_from_vlapic,
+			    vectored_ext_int) && vcpu->vlapic != NULL) {
+				nvmm_vlapic_interrupt_accepted(vcpu->vlapic,
+				    cpudata->intr_vector);
+			}
+			cpudata->intr_injected = false;
+			cpudata->intr_from_vlapic = false;
+		}
+	}
 
 	cpudata->evt_pending = false;
 
-	info = vmx_vmread(VMCS_IDT_VECTORING_INFO);
 	if (__predict_true((info & INTR_INFO_VALID) == 0)) {
 		return;
 	}
@@ -2313,13 +2488,41 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		vmx_vmwrite(VMCS_HOST_GDTR_BASE, (uint64_t)os_curcpu_gdt());
 		vmx_vmwrite(VMCS_HOST_GS_BASE, rdmsr(MSR_GSBASE));
 		cpudata->gtsc_want_update = true;
-		vcpu->hcpu_last = hcpu;
+		__atomic_store_n(&vcpu->hcpu_last, hcpu, __ATOMIC_SEQ_CST);
 	}
 
 	vmx_vcpu_guest_dbregs_enter(vcpu);
 	vmx_vcpu_guest_misc_enter(vcpu);
 
 	while (1) {
+		/*
+		 * Inject a deferred external interrupt once the guest becomes
+		 * interruptible and no exception is staged, or sync any pending
+		 * in-kernel IRQCHIP interrupt.
+		 */
+		if (cpudata->intr_deferred) {
+			if (nvmm_vmx_can_deliver_deferred_irq(
+			    cpudata->evt_pending, cpudata->intr_deferred,
+			    vmx_can_inject_ext_int())) {
+				vmx_write_ext_int_entry(cpudata->intr_vector);
+				cpudata->intr_deferred = false;
+				cpudata->intr_injected = true;
+				cpudata->evt_pending = true;
+				vmx_irq_window_disable(vcpu);
+			} else if (!cpudata->evt_pending &&
+			    !cpudata->irq_window_armed) {
+				vmx_irq_window_enable(vcpu);
+			}
+		} else if (!cpudata->evt_pending) {
+			uint8_t vector = 0;
+			bool from_vlapic = false;
+			if (nvmm_vlapic_sync_interrupts(vcpu, &vector,
+			    &from_vlapic)) {
+				vmx_inject_event(vcpu, NVMM_VCPU_EVENT_INTR,
+				    vector, 0, from_vlapic);
+			}
+		}
+
 		if (cpudata->gtlb_want_flush) {
 			vpid_desc.vpid = cpudata->asid;
 			vpid_desc.addr = 0;
@@ -2333,6 +2536,16 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 
 		vmx_cli();
+		if (!cpudata->evt_pending && !cpudata->intr_deferred &&
+		    nvmm_vlapic_has_pending_irr(vcpu->vlapic)) {
+			/*
+			 * An IPI, MSI, or timer latched into vLAPIC IRR between
+			 * nvmm_vlapic_sync_interrupts() and vmx_cli(). Re-enter
+			 * the sync step so the wakeup kick is never lost.
+			 */
+			vmx_sti();
+			continue;
+		}
 		os_vmspace_guest_enter(mach->vm, hcpu);
 		vmx_vcpu_guest_fpu_enter(vcpu);
 		machgen = vmx_htlb_flush(mach, cpudata);
@@ -2352,7 +2565,7 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			vmx_exit_invalid(exit, -1);
 			break;
 		}
-		vmx_exit_evt(cpudata);
+		vmx_exit_evt(vcpu);
 
 		launched = true;
 
@@ -2396,11 +2609,18 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCS_EXITCODE_XSETBV:
 			vmx_exit_xsetbv(mach, vcpu, exit);
 			break;
-		case VMCS_EXITCODE_RDPMC:
+		case VMCS_EXITCODE_VMCALL:
+			cpudata->gprs[NVMM_X64_GPR_RAX] = nvmm_x86_handle_hypercall(
+			    cpudata->gprs[NVMM_X64_GPR_RAX]);
+			vmx_inkernel_advance();
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			break;
 		case VMCS_EXITCODE_RDTSCP:
+			vmx_exit_rdtscp(mach, vcpu, exit);
+			break;
+		case VMCS_EXITCODE_RDPMC:
 		case VMCS_EXITCODE_INVVPID:
 		case VMCS_EXITCODE_INVEPT:
-		case VMCS_EXITCODE_VMCALL:
 		case VMCS_EXITCODE_VMCLEAR:
 		case VMCS_EXITCODE_VMLAUNCH:
 		case VMCS_EXITCODE_VMPTRLD:
@@ -2417,8 +2637,18 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			vmx_exit_epf(mach, vcpu, exit);
 			break;
 		case VMCS_EXITCODE_INT_WINDOW:
-			vmx_event_waitexit_disable(vcpu, false);
-			exit->reason = NVMM_VCPU_EXIT_INT_READY;
+			if (cpudata->irq_window_armed) {
+				vmx_irq_window_disable(vcpu);
+				if (cpudata->int_window_exit) {
+					vmx_event_waitexit_disable(vcpu, false);
+					exit->reason = NVMM_VCPU_EXIT_INT_READY;
+				} else {
+					exit->reason = NVMM_VCPU_EXIT_NONE;
+				}
+			} else {
+				vmx_event_waitexit_disable(vcpu, false);
+				exit->reason = NVMM_VCPU_EXIT_INT_READY;
+			}
 			break;
 		case VMCS_EXITCODE_NMI_WINDOW:
 			vmx_event_waitexit_disable(vcpu, true);
@@ -2431,6 +2661,13 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		/* If no reason to return to userland, keep rolling. */
 		if (os_return_needed()) {
+			if (exit->reason == NVMM_VCPU_EXIT_NONE) {
+				vmx_vcpu_guest_misc_leave(vcpu);
+				vmx_vcpu_guest_dbregs_leave(vcpu);
+				cpudata->vmcs_launched = launched;
+				vmx_vmcs_leave(vcpu);
+				return EINTR;
+			}
 			break;
 		}
 		if (exit->reason != NVMM_VCPU_EXIT_NONE) {
@@ -2450,7 +2687,8 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	    (intstate & (INT_STATE_STI|INT_STATE_MOVSS)) != 0;
 	exit->exitstate.int_window_exiting = cpudata->int_window_exit;
 	exit->exitstate.nmi_window_exiting = cpudata->nmi_window_exit;
-	exit->exitstate.evt_pending = cpudata->evt_pending;
+	exit->exitstate.evt_pending =
+	    (cpudata->evt_pending || cpudata->intr_deferred);
 
 	vmx_vmcs_leave(vcpu);
 
@@ -2832,7 +3070,8 @@ vmx_vcpu_getstate(struct nvmm_cpu *vcpu)
 		    (intstate & (INT_STATE_STI|INT_STATE_MOVSS)) != 0;
 		state->intr.int_window_exiting = cpudata->int_window_exit;
 		state->intr.nmi_window_exiting = cpudata->nmi_window_exit;
-		state->intr.evt_pending = cpudata->evt_pending;
+		state->intr.evt_pending =
+		    (cpudata->evt_pending || cpudata->intr_deferred);
 	}
 
 	CTASSERT(sizeof(cpudata->gxsave.fpu) == sizeof(state->fpu));
@@ -3690,6 +3929,21 @@ vmx_capability(struct nvmm_capability *cap)
 	cap->arch.conf_cpuid_maxops = VMX_NCPUIDS;
 }
 
+static void
+vmx_vcpu_intwin(struct nvmm_cpu *vcpu, uint32_t flags)
+{
+	vmx_vmcs_enter(vcpu);
+
+	if (flags & 0x01) { /* NVMM_INTWIN_INT */
+		vmx_event_waitexit_enable(vcpu, false);
+	}
+	if (flags & 0x02) { /* NVMM_INTWIN_NMI */
+		vmx_event_waitexit_enable(vcpu, true);
+	}
+
+	vmx_vmcs_leave(vcpu);
+}
+
 const struct nvmm_impl nvmm_x86_vmx = {
 	.name = "x86-vmx",
 	.ident = vmx_ident,
@@ -3709,5 +3963,6 @@ const struct nvmm_impl nvmm_x86_vmx = {
 	.vcpu_configure = vmx_vcpu_configure,
 	.vcpu_setstate = vmx_vcpu_setstate,
 	.vcpu_getstate = vmx_vcpu_getstate,
+	.vcpu_intwin = vmx_vcpu_intwin,
 	.vcpu_run = vmx_vcpu_run
 };

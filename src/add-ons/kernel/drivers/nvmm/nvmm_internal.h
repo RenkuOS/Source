@@ -35,6 +35,8 @@
 
 #include "nvmm_os.h"
 
+struct nvmm_vlapic;
+
 #define NVMM_MAX_MACHINES	128
 #define NVMM_MAX_VCPUS		128
 #define NVMM_MAX_HMAPPINGS	32
@@ -60,6 +62,7 @@ struct nvmm_cpu {
 	/* Shared. */
 	bool present;
 	nvmm_cpuid_t cpuid;
+	struct nvmm_machine *mach;
 	os_mtx_t lock;
 
 	/* Comm page. */
@@ -70,6 +73,7 @@ struct nvmm_cpu {
 
 	/* Implementation-specific. */
 	void *cpudata;
+	struct nvmm_vlapic *vlapic;
 };
 
 struct nvmm_hmapping {
@@ -103,6 +107,7 @@ struct nvmm_machine {
 
 	/* Implementation-specific */
 	void *machdata;
+	os_spinlock_t irq_lock;
 };
 
 struct nvmm_impl {
@@ -129,6 +134,7 @@ struct nvmm_impl {
 	int (*vcpu_configure)(struct nvmm_cpu *, uint64_t, void *);
 	void (*vcpu_setstate)(struct nvmm_cpu *);
 	void (*vcpu_getstate)(struct nvmm_cpu *);
+	void (*vcpu_intwin)(struct nvmm_cpu *, uint32_t);
 	int (*vcpu_run)(struct nvmm_machine *, struct nvmm_cpu *,
 	    struct nvmm_vcpu_exit *);
 };
@@ -147,5 +153,14 @@ int nvmm_init(void);
 void nvmm_fini(void);
 int nvmm_ioctl(struct nvmm_owner *, unsigned long, void *);
 void nvmm_kill_machines(struct nvmm_owner *);
+
+int nvmm_vcpu_get(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_cpu **);
+void nvmm_vcpu_put(struct nvmm_cpu *);
+void nvmm_vcpu_kick(struct nvmm_cpu *);
+void nvmm_vcpu_kick_hcpu(int);
+
+#ifdef __HAIKU__
+void haiku_vcpu_kick(int hcpu);
+#endif
 
 #endif /* _NVMM_INTERNAL_H_ */
