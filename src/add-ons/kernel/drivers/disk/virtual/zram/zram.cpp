@@ -260,11 +260,25 @@ ZramDevice::Init(off_t size)
 status_t
 ZramDevice::DoIO(IORequest* request)
 {
+	// Lock the caller's buffer before taking a count, as nvme_disk does:
+	// locking it can page it in, and if it was swapped out to this device,
+	// that page-in needs a count too. Requests holding every count while
+	// they wait for their own buffers would never finish.
+	IOBuffer* buffer = request->Buffer();
+	if (!buffer->IsMemoryLocked() && buffer->IsVirtual()) {
+		status_t status = buffer->LockMemory(request->TeamID(),
+			request->IsWrite());
+		if (status != B_OK) {
+			request->SetStatusAndNotify(status);
+			return status;
+		}
+	}
+
 	// A request holds one DMA buffer at a time, and only while it has one of
 	// the semaphore's counts, so TranslateNext() always finds one free. Too
 	// many requests at once wait here instead of failing, which for a
-	// swap-in would fail the page fault. This waits for other I/O to finish,
-	// never for memory.
+	// swap-in would fail the page fault. With the buffer locked, this waits
+	// for other I/O to finish, never for memory.
 	status_t status = acquire_sem(fDMABuffersSem);
 	if (status != B_OK) {
 		request->SetStatusAndNotify(status);
@@ -274,14 +288,6 @@ ZramDevice::DoIO(IORequest* request)
 	// The request must be finished on every error: the page writer waits
 	// for it. Refusing a page is an ordinary error here.
 	while (!request->IsFinished() || request->RemainingBytes() > 0) {
-		IOBuffer* buffer = request->Buffer();
-		if (!buffer->IsMemoryLocked() && buffer->IsVirtual()) {
-			status = buffer->LockMemory(request->TeamID(),
-				request->IsWrite());
-			if (status != B_OK)
-				break;
-		}
-
 		// On the stack: storing a page allocates nothing but the result.
 		IOOperation operation;
 		status = fDMAResource->TranslateNext(request, &operation,

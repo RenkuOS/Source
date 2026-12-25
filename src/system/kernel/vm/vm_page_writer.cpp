@@ -275,10 +275,15 @@ PageWriteWrapper::Done(status_t result)
 	fPage->busy = false;
 		// Set unbusy and notify later by hand.
 
-	if (result == B_SWAP_PAGE_REFUSED)
-		fPage->swap_refused = true;
-	else if (result == B_OK)
-		fPage->swap_refused = false;
+	// Only a swap device refuses pages for an anonymous cache. A file system
+	// on the zram device gets B_SWAP_PAGE_REFUSED for a page it can't
+	// compress as well, but the bit means nothing for a vnode cache's page.
+	if (fCache->type == CACHE_TYPE_RAM) {
+		if (result == B_SWAP_PAGE_REFUSED)
+			fPage->swap_refused = true;
+		else if (result == B_OK)
+			fPage->swap_refused = false;
+	}
 
 	bool success = true;
 
