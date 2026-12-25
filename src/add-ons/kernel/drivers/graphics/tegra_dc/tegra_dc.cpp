@@ -28,6 +28,7 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <KernelExport.h>
@@ -38,6 +39,7 @@
 #include <graphic_driver.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <team.h>
 #include <vm/vm.h>
 
 #include <gpio/tegra.h>
@@ -126,7 +128,23 @@ extern void* gFDT;
 #define WINDOW_B_SELECT				(1u << 5)
 #define WINDOW_C_SELECT				(1u << 6)
 
+// Window B/C scaling filters and color space conversion (TRM 29.12)
+#define WINC_H_FILTER_P00			0x601
+#define WINC_CSC_YOF				0x611
+#define WINC_CSC_KYRGB				0x612
+#define WINC_CSC_KUR				0x613
+#define WINC_CSC_KVR				0x614
+#define WINC_CSC_KUG				0x615
+#define WINC_CSC_KVG				0x616
+#define WINC_CSC_KUB				0x617
+#define WINC_CSC_KVB				0x618
+#define WINC_V_FILTER_P00			0x619
+
+#define DC_DISP_COLOR_KEY0_LOWER	0x436
+#define DC_DISP_COLOR_KEY0_UPPER	0x437
+
 #define WIN_OPTIONS					0x700
+#define WIN_BYTE_SWAP				0x701
 #define WIN_COLOR_DEPTH				0x703
 #define WIN_POSITION				0x704
 #define WIN_SIZE					0x705
@@ -155,9 +173,31 @@ extern void* gFDT;
 #define BLEND_CONTROL_ALPHA			(1u << 2)
 #define BLEND_CONTROL_DEPENDENT		(2u << 2)
 
-#define WIN_OPTIONS_COLOR_EXPAND	(1u << 6)
+#define BLEND_CKEY0					1u
 
+#define WIN_OPTIONS_COLOR_EXPAND	(1u << 6)
+#define WIN_OPTIONS_H_FILTER		(1u << 8)
+#define WIN_OPTIONS_V_FILTER		(1u << 10)
+#define WIN_OPTIONS_CSC				(1u << 18)
 #define WIN_OPTIONS_ENABLE			(1u << 30)
+
+#define COLOR_DEPTH_YCbCr422		16
+#define BYTE_SWAP_SWAP2				1
+
+// Largest downscaling, in source pixels for each one on screen
+#define MAX_H_SCALE_2_BYTES			8
+#define MAX_H_SCALE_4_BYTES			4
+#define MAX_V_SCALE					15
+
+// what WIN_LINE_STRIDE holds
+#define MAX_BYTES_PER_ROW			0xffff
+// what WIN_PRESCALED_SIZE holds, bytes and lines
+#define MAX_PRESCALED_WIDTH			0x7fff
+#define MAX_PRESCALED_HEIGHT		0x1fff
+
+#define MAX_OVERLAY_BUFFERS			16
+#define MAX_OVERLAY_BUFFER_SIZE		(16 * 1024 * 1024)
+#define MAX_OVERLAY_MEMORY			(64 * 1024 * 1024)
 
 #define COLOR_DEPTH_B5G6R5			6
 #define COLOR_DEPTH_B8G8R8A8		12
@@ -198,6 +238,16 @@ struct tegra_dc_device {
 	uint16				cursor_height;
 	uint16				cursor_hot_x;
 	uint16				cursor_hot_y;
+
+	// video overlay, on window B
+	struct {
+		area_id			area;
+		void*			owner;			// the open file it belongs to
+		uint32			physical;
+		uint32			size;
+	}					overlay_buffers[MAX_OVERLAY_BUFFERS];
+	bool				overlay_ready;	// filters, CSC and blending set
+	int32				shown_overlay;	// index of the buffer, or -1
 };
 
 
@@ -640,7 +690,10 @@ setup_cursor_window()
 	// Window A takes what window C leaves
 	select_window(WINDOW_A_SELECT);
 	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_DEPENDENT);
-	write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
+	if (!sDevice.overlay_ready) {
+		// with the video, configure_overlay() decides how A and B blend
+		write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
+	}
 
 	// High priority memory requests for window C too, as U-Boot set them for
 	// window A
@@ -741,6 +794,309 @@ load_cursor_image(const tegra_dc_cursor_bitmap& cursor)
 }
 
 
+//	#pragma mark - overlay
+
+
+/*!	Physically contiguous memory for a video frame, mapped write combining, as
+	the display controller does not see the caches. The clones in app_server
+	and in the application get the same memory type, and keep the memory
+	allocated for as long as they exist.
+*/
+static status_t
+allocate_overlay_buffer(tegra_dc_overlay_buffer& buffer, void* owner)
+{
+	if (buffer.size == 0 || buffer.size > MAX_OVERLAY_BUFFER_SIZE)
+		return B_BAD_VALUE;
+
+	uint32 size = (buffer.size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+	int32 slot = -1;
+	uint32 allocated = 0;
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
+		if (sDevice.overlay_buffers[i].area >= 0)
+			allocated += sDevice.overlay_buffers[i].size;
+		else if (slot < 0)
+			slot = i;
+	}
+	if (slot < 0 || allocated + size > MAX_OVERLAY_MEMORY)
+		return B_NO_MEMORY;
+	void* address;
+	area_id area = create_area("tegra_dc overlay", &address,
+		B_ANY_KERNEL_ADDRESS, size, B_32_BIT_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return area;
+
+	physical_entry entry;
+	status_t status = get_memory_map(address, size, &entry, 1);
+	if (status == B_OK) {
+		memset(address, 0, size);
+		status = vm_set_area_memory_type(area, entry.address,
+			B_WRITE_COMBINING_MEMORY);
+	}
+
+	area_id clone = -1;
+	if (status == B_OK) {
+		// app_server clones it again into the application drawing the video
+		void* cloneAddress;
+		clone = vm_clone_area(B_CURRENT_TEAM, "tegra_dc overlay buffer",
+			&cloneAddress, B_ANY_ADDRESS,
+			B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA,
+			REGION_NO_PRIVATE_MAP, area, true);
+		if (clone < 0)
+			status = clone;
+		else
+			buffer.address = cloneAddress;
+	}
+	if (status != B_OK) {
+		delete_area(area);
+		return status;
+	}
+
+	sDevice.overlay_buffers[slot].area = area;
+	sDevice.overlay_buffers[slot].owner = owner;
+	sDevice.overlay_buffers[slot].physical = entry.address;
+	sDevice.overlay_buffers[slot].size = size;
+
+	buffer.handle = area;
+	buffer.area = clone;
+	buffer.physical = entry.address;
+	return B_OK;
+}
+
+
+/*!	Only finds the buffers of \a owner, the open file: no one may show or
+	free those of others.
+*/
+static int32
+find_overlay_buffer(area_id handle, void* owner)
+{
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
+		if (handle >= 0 && sDevice.overlay_buffers[i].area == handle
+			&& sDevice.overlay_buffers[i].owner == owner) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+
+/*!	Window B: the video, between window A (the desktop) and window C (the
+	cursor). Its scaling filters are linear, and its color space conversion
+	is BT.601 with video range luma.
+*/
+static void
+setup_overlay_window()
+{
+	select_window(WINDOW_B_SELECT);
+	write_dc(WIN_OPTIONS, 0);
+
+	// 6-tap horizontal filter, only the two middle taps: phase i of 16 lies
+	// i/16 of the way from pixel 2 to pixel 3
+	for (uint32 phase = 0; phase < 16; phase++) {
+		write_dc(WINC_H_FILTER_P00 + phase,
+			((8 * phase) << 16) | ((128 - 8 * phase) << 8));
+	}
+	// 2-tap vertical filter: the weight of the earlier line
+	for (uint32 phase = 0; phase < 16; phase++)
+		write_dc(WINC_V_FILTER_P00 + phase, 128 - 8 * phase);
+
+	// R = 1.164 (Y - 16) + 1.596 V, G = 1.164 (Y - 16) - 0.391 U - 0.813 V,
+	// B = 1.164 (Y - 16) + 2.018 U, in 1/256 (10 and 11 bit two's complement)
+	write_dc(WINC_CSC_YOF, 0xf0);
+	write_dc(WINC_CSC_KYRGB, 298);
+	write_dc(WINC_CSC_KUR, 0);
+	write_dc(WINC_CSC_KVR, 409);
+	write_dc(WINC_CSC_KUG, 0x400 - 100);
+	write_dc(WINC_CSC_KVG, 0x400 - 208);
+	write_dc(WINC_CSC_KUB, 516);
+	write_dc(WINC_CSC_KVB, 0);
+
+	// Window B is opaque: it takes what the cursor above it leaves
+	write_dc(WIN_BLEND_NOKEY, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
+	write_dc(WIN_BLEND_1WIN, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
+	write_dc(WIN_BLEND_2WIN_X, BLEND_CONTROL_DEPENDENT);
+	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_DEPENDENT);
+	write_dc(WIN_BLEND_3WIN, BLEND_CONTROL_DEPENDENT);
+
+	// The cursor stays above the video
+	select_window(WINDOW_C_SELECT);
+	write_dc(WIN_BLEND_2WIN_Y, BLEND_CONTROL_ALPHA | BLEND_WEIGHT1(255)
+		| BLEND_WEIGHT0(255));
+
+	// High priority memory requests for window B too
+	write_dc(DC_DISP_MEM_HIGH_PRIORITY,
+		(read_dc(DC_DISP_MEM_HIGH_PRIORITY) & ~(0x7fu << 8)) | (0x20u << 8));
+	write_dc(DC_DISP_MEM_HIGH_PRIORITY_TIMER,
+		(read_dc(DC_DISP_MEM_HIGH_PRIORITY_TIMER) & ~(0x3fu << 8))
+			| (1u << 8));
+
+	select_window(WINDOW_A_SELECT);
+	sDevice.overlay_ready = true;
+}
+
+
+/*!	The DDA step from one output pixel to the next, in source pixels, 4.12
+	fixed point, so that the first and last output pixels fall on the first
+	and last source pixels.
+*/
+static uint32
+dda_increment(uint32 source, uint32 target, uint32 maxScale)
+{
+	if (target <= 1 || source <= 1)
+		return 0x1000;
+	// at the largest scale the exact step is just above the limit
+	uint32 increment = ((source - 1) * 0x1000 + (target - 1) / 2)
+		/ (target - 1);
+	return min_c(increment, maxScale * 0x1000);
+}
+
+
+static void
+hide_overlay()
+{
+	select_window(WINDOW_B_SELECT);
+	write_dc(WIN_OPTIONS, 0);
+	select_window(WINDOW_A_SELECT);
+	write_dc(DC_CMD_STATE_CONTROL, STATE_WIN_B_UPDATE);
+	read_dc(DC_CMD_STATE_CONTROL);
+	write_dc(DC_CMD_STATE_CONTROL, STATE_WIN_B_ACT_REQ);
+	sDevice.shown_overlay = -1;
+}
+
+
+static void
+free_overlay_buffer(int32 slot)
+{
+	if (sDevice.shown_overlay == slot)
+		hide_overlay();
+
+	// Changes take effect at the next frame boundary: until then, the buffer
+	// may still be read, also if another one has just replaced it.
+	bigtime_t timeout = system_time() + 100000;
+	while ((read_dc(DC_CMD_STATE_CONTROL) & STATE_WIN_B_ACT_REQ) != 0
+		&& system_time() < timeout) {
+		snooze(1000);
+	}
+
+	delete_area(sDevice.overlay_buffers[slot].area);
+	sDevice.overlay_buffers[slot].area = -1;
+	sDevice.overlay_buffers[slot].owner = NULL;
+}
+
+
+static status_t
+configure_overlay(const tegra_dc_overlay_config& config, void* owner)
+{
+	if (!sDevice.overlay_ready)
+		setup_overlay_window();
+
+	if (!config.enable) {
+		int32 shown = sDevice.shown_overlay;
+		if (shown >= 0 && sDevice.overlay_buffers[shown].owner != owner)
+			return B_NOT_ALLOWED;
+		hide_overlay();
+		return B_OK;
+	}
+
+	int32 slot = find_overlay_buffer(config.handle, owner);
+	if (slot < 0)
+		return B_BAD_VALUE;
+
+	uint32 bytesPerPixel;
+	uint32 colorDepth;
+	uint32 byteSwap = 0;
+	uint32 options = WIN_OPTIONS_ENABLE;
+	uint32 maxScale;
+	switch (config.space) {
+		case B_YCbCr422:
+			// Y0 Cb Y1 Cr: the UYVY format swapped in pairs of bytes
+			bytesPerPixel = 2;
+			colorDepth = COLOR_DEPTH_YCbCr422;
+			byteSwap = BYTE_SWAP_SWAP2;
+			options |= WIN_OPTIONS_CSC;
+			maxScale = MAX_H_SCALE_2_BYTES;
+			break;
+		case B_RGB32:
+		case B_RGBA32:
+			bytesPerPixel = 4;
+			colorDepth = COLOR_DEPTH_B8G8R8A8;
+			maxScale = MAX_H_SCALE_4_BYTES;
+			break;
+		default:
+			return B_BAD_VALUE;
+	}
+
+	uint32 sourceX = config.source_x;
+	if (bytesPerPixel == 2)
+		sourceX &= ~1u;
+	if (config.width == 0 || config.height == 0
+		|| config.source_width == 0 || config.source_height == 0
+		|| config.x + config.width > PANEL_WIDTH
+		|| config.y + config.height > PANEL_HEIGHT
+		|| (config.bytes_per_row & 7) != 0
+		|| config.bytes_per_row > MAX_BYTES_PER_ROW
+		|| config.source_height > MAX_PRESCALED_HEIGHT
+		|| (uint64)config.source_width * bytesPerPixel > MAX_PRESCALED_WIDTH
+		|| (sourceX + config.source_width) * bytesPerPixel
+			> config.bytes_per_row
+		|| (uint64)(config.source_y + config.source_height)
+				* config.bytes_per_row
+			> sDevice.overlay_buffers[slot].size) {
+		return B_BAD_VALUE;
+	}
+
+	// one more, as the accelerant rounds what it clips
+	if (config.source_width > config.width * maxScale + 1
+		|| config.source_height > config.height * MAX_V_SCALE + 1) {
+		return B_BAD_VALUE;
+	}
+	uint32 hIncrement = dda_increment(config.source_width, config.width,
+		maxScale);
+	uint32 vIncrement = dda_increment(config.source_height, config.height,
+		MAX_V_SCALE);
+	if ((config.filter & 1) != 0)
+		options |= WIN_OPTIONS_H_FILTER;
+	if ((config.filter & 2) != 0)
+		options |= WIN_OPTIONS_V_FILTER;
+
+	select_window(WINDOW_B_SELECT);
+	write_dc(WIN_COLOR_DEPTH, colorDepth);
+	write_dc(WIN_BYTE_SWAP, byteSwap);
+	write_dc(WIN_POSITION, (config.y << 16) | config.x);
+	write_dc(WIN_SIZE, (config.height << 16) | config.width);
+	write_dc(WIN_PRESCALED_SIZE, (config.source_height << 16)
+		| (config.source_width * bytesPerPixel));
+	write_dc(WIN_H_INITIAL_DDA, 0);
+	write_dc(WIN_V_INITIAL_DDA, 0);
+	write_dc(WIN_DDA_INCREMENT, (vIncrement << 16) | hIncrement);
+	write_dc(WIN_LINE_STRIDE, config.bytes_per_row);
+	write_dc(WIN_BUF_STRIDE, 0);
+	write_dc(WIN_BUFFER_ADDR_MODE, 0);
+	write_dc(WINBUF_START_ADDR, sDevice.overlay_buffers[slot].physical);
+	write_dc(WINBUF_ADDR_H_OFFSET, sourceX * bytesPerPixel);
+	write_dc(WINBUF_ADDR_V_OFFSET, config.source_y);
+	write_dc(WIN_OPTIONS, options);
+
+	// With a color key, window A gives way to the video only where it shows
+	// the key color, so windows over the video stay visible
+	write_dc(DC_DISP_COLOR_KEY0_LOWER, config.key_lower & 0xffffff);
+	write_dc(DC_DISP_COLOR_KEY0_UPPER, config.key_upper & 0xffffff);
+	select_window(WINDOW_A_SELECT);
+	uint32 under = config.color_key ? BLEND_CKEY0 : 0;
+	write_dc(WIN_BLEND_NOKEY, BLEND_WEIGHT1(255) | BLEND_WEIGHT0(255));
+	write_dc(WIN_BLEND_2WIN_X, under | BLEND_CONTROL_FIX);
+	write_dc(WIN_BLEND_3WIN, under | BLEND_CONTROL_FIX);
+
+	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_UPDATE | STATE_WIN_A_UPDATE
+		| STATE_WIN_B_UPDATE);
+	read_dc(DC_CMD_STATE_CONTROL);
+	write_dc(DC_CMD_STATE_CONTROL, STATE_GENERAL_ACT_REQ | STATE_WIN_A_ACT_REQ
+		| STATE_WIN_B_ACT_REQ);
+	sDevice.shown_overlay = slot;
+	return B_OK;
+}
+
+
 //	#pragma mark - interrupts
 
 
@@ -802,6 +1158,15 @@ uninit_device()
 		}
 	}
 	uninit_panel_power();
+
+	if (sDevice.overlay_ready) {
+		hide_overlay();
+		sDevice.overlay_ready = false;
+	}
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
+		if (sDevice.overlay_buffers[i].area >= 0)
+			free_overlay_buffer(i);
+	}
 
 	if (sDevice.shared_info != NULL) {
 		enable_vblank_interrupt(false);
@@ -920,14 +1285,21 @@ init_device()
 static status_t
 tegra_dc_open(const char* name, uint32 flags, void** _cookie)
 {
+	// only tells apart who owns which overlay buffer
+	void* cookie = malloc(1);
+	if (cookie == NULL)
+		return B_NO_MEMORY;
+
 	MutexLocker locker(sDevice.lock);
 	if (sDevice.open_count == 0) {
 		status_t status = init_device();
-		if (status != B_OK)
+		if (status != B_OK) {
+			free(cookie);
 			return status;
+		}
 	}
 	sDevice.open_count++;
-	*_cookie = &sDevice;
+	*_cookie = cookie;
 	return B_OK;
 }
 
@@ -943,8 +1315,16 @@ static status_t
 tegra_dc_free(void* cookie)
 {
 	MutexLocker locker(sDevice.lock);
+	// what a program that crashed left behind
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++) {
+		if (sDevice.overlay_buffers[i].area >= 0
+			&& sDevice.overlay_buffers[i].owner == cookie) {
+			free_overlay_buffer(i);
+		}
+	}
 	if (--sDevice.open_count == 0)
 		uninit_device();
+	free(cookie);
 	return B_OK;
 }
 
@@ -1049,6 +1429,56 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return B_OK;
 		}
 
+		case TEGRA_DC_ALLOCATE_OVERLAY_BUFFER:
+		{
+			tegra_dc_overlay_buffer overlayBuffer;
+			if (length < sizeof(overlayBuffer)
+				|| user_memcpy(&overlayBuffer, buffer, sizeof(overlayBuffer))
+					!= B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			status_t status = allocate_overlay_buffer(overlayBuffer, cookie);
+			if (status != B_OK)
+				return status;
+			status = user_memcpy(buffer, &overlayBuffer,
+				sizeof(overlayBuffer));
+			if (status != B_OK) {
+				// the caller does not know of it
+				vm_delete_area(team_get_current_team_id(), overlayBuffer.area,
+					true);
+				free_overlay_buffer(find_overlay_buffer(overlayBuffer.handle,
+					cookie));
+			}
+			return status;
+		}
+
+		case TEGRA_DC_RELEASE_OVERLAY_BUFFER:
+		{
+			area_id handle;
+			if (length < sizeof(handle)
+				|| user_memcpy(&handle, buffer, sizeof(handle)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			int32 slot = find_overlay_buffer(handle, cookie);
+			if (slot < 0)
+				return B_BAD_VALUE;
+			free_overlay_buffer(slot);
+			return B_OK;
+		}
+
+		case TEGRA_DC_CONFIGURE_OVERLAY:
+		{
+			tegra_dc_overlay_config config;
+			if (length < sizeof(config)
+				|| user_memcpy(&config, buffer, sizeof(config)) != B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			MutexLocker locker(sDevice.lock);
+			return configure_overlay(config, cookie);
+		}
+
 		case TEGRA_DC_SET_DISPLAY_MODE:
 		{
 			display_mode mode;
@@ -1149,6 +1579,9 @@ init_driver(void)
 	sDevice.registers_area = sDevice.scanout_area = sDevice.shared_area = -1;
 	sDevice.pwm_area = -1;
 	sDevice.panel_power_pin = -1;
+	for (int32 i = 0; i < MAX_OVERLAY_BUFFERS; i++)
+		sDevice.overlay_buffers[i].area = -1;
+	sDevice.shown_overlay = -1;
 	mutex_init(&sDevice.lock, "tegra_dc");
 	return B_OK;
 }
