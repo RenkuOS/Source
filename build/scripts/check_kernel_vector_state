@@ -1,0 +1,46 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# check_kernel_vector_state <objdump> <file or directory> ...
+#
+# On x86_64 an interrupt or exception in kernel mode saves only the x87 and
+# SSE state on the kernel stack (intr_bottom in
+# src/system/kernel/arch/x86/64/interrupts.S). Kernel code must therefore not
+# use the YMM, ZMM or opmask registers. This disassembles the given objects
+# (the kernel, kernel add-ons, their .o files; directories are searched for
+# ELF files) and lists every instruction that names a ymm, zmm or k register
+# or is a VEX/EVEX encoded one on an xmm register. vzeroall and vzeroupper
+# are allowed: the kernel clears userland's registers with them.
+#
+# Exits with 1 if anything was found, e.g.:
+#   check_kernel_vector_state x86_64-unknown-haiku-objdump \
+#     generated/objects/haiku/x86_64/release/system/kernel \
+#     generated/objects/haiku/x86_64/release/add-ons/kernel
+
+if [ $# -lt 2 ]; then
+	echo "usage: $0 <objdump> <file or directory> ..." >&2
+	exit 2
+fi
+
+objdump=$1
+shift
+
+pattern='%[yz]mm[0-9]|%k[0-7]\b|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm[0-9]'
+files=0
+found=0
+
+for file in $(find "$@" -type f | sort); do
+	# ELF files only
+	[ "$(head -c 4 "$file" | od -An -c | tr -d ' ')" = "177ELF" ] || continue
+	files=$((files + 1))
+	hits=$("$objdump" -d --no-show-raw-insn "$file" 2>/dev/null \
+		| grep -E "$pattern")
+	if [ -n "$hits" ]; then
+		found=$((found + 1))
+		echo "$file: $(echo "$hits" | wc -l) instruction(s), the first:"
+		echo "$hits" | head -3
+	fi
+done
+
+echo "$files ELF file(s) checked, $found with YMM, ZMM or opmask instructions"
+[ $found -eq 0 ]

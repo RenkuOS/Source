@@ -22,6 +22,7 @@ if $(TARGET_ARCH) = arm64 {
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
 SimpleTest exec_args_test : exec_args_test.c ;
+SimpleTest exec_under_memory_pressure_test : exec_under_memory_pressure_test.c ;
 
 SimpleTest fibo_load_image : fibo_load_image.cpp ;
 SimpleTest fibo_fork : fibo_fork.cpp ;
@@ -56,6 +57,7 @@ if $(TARGET_ARCH) = x86_64 {
 	SimpleTest x86_64_segments_test : x86_64_segments_test.c ;
 	SimpleTest x86_64_debug_registers_test : x86_64_debug_registers_test.c ;
 	SimpleTest x86_64_trap_signals_test : x86_64_trap_signals_test.c ;
+	SimpleTest avx_state_preempt_test : avx_state_preempt_test.c ;
 }
 
 SimpleTest hello_avx : hello_avx.c ;
