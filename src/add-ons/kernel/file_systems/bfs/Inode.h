@@ -46,6 +46,7 @@ public:
 			rw_lock&			GapLock() { return fGapLock; }
 			ReadLocker			ReadLock() { return ReadLocker(fLock); }
 			void				WriteLockInTransaction(Transaction& transaction);
+			bool				IsVnodeGone() const { return fVnodeGone; }
 
 			recursive_lock&		SmallDataLock() { return fSmallDataLock; }
 
@@ -299,6 +300,10 @@ private:
 
 			mutable recursive_lock fSmallDataLock;
 			SinglyLinkedList<AttributeIterator> fIterators;
+
+			bool				fVnodeGone;
+				// the VFS freed the vnode when publishing it failed, see
+				// InodeAllocator::Keep()
 };
 
 
