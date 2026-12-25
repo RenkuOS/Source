@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons accelerants bcm2711_display ;
+
+UsePrivateHeaders graphics ;
+UsePrivateHeaders [ FDirName graphics bcm2711_display ] ;
+UsePrivateHeaders [ FDirName graphics common ] ;
+UsePrivateHeaders [ FDirName graphics radeon ] ;
+
+Addon bcm2711_display.accelerant :
+	accelerant.cpp
+	: libaccelerantscommon.a
+;
