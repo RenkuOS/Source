@@ -27,7 +27,8 @@ struct PendingCall
 	sem_id sem;
 	struct sockaddr_in addr;
 	int32 xid;
-	uint8 *buffer;	
+	uint8 *buffer;
+	size_t bytes;	
 };
 
 void PendingCallInit (struct PendingCall *call);

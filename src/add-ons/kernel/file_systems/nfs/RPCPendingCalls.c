@@ -7,6 +7,7 @@ extern void
 PendingCallInit(struct PendingCall *call)
 {
 	call->buffer=NULL;
+	call->bytes=0;
 }
 
 extern void 
