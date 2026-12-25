@@ -820,8 +820,27 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 
 		part = clip;
 		part.IntersectWith(&layer->shadow);
-		if (part.CountRects() > 0)
+		if (part.CountRects() > 0) {
+			// The shadow reaches into the corners, for where they are cut
+			// off. Where they aren't, a window that draws with alpha would
+			// show it under its own clear pixels: keep it only where the
+			// corners don't cover.
+			BRegion covered;
+			std::vector<uint32> unshadowed;
+			if (window->IsTransparent()) {
+				covered = part;
+				covered.IntersectWith(&layer->edge);
+				if (covered.CountRects() > 0)
+					_SavePixels(target, covered, unshadowed);
+			}
 			_DrawShadow(target, window, part, shadowColumns);
+			if (covered.CountRects() > 0) {
+				std::vector<uint32> shadowed;
+				_SavePixels(target, covered, shadowed);
+				_RestorePixels(target, covered, unshadowed);
+				_MixEdges(target, window, covered, shadowed);
+			}
+		}
 
 		part = clip;
 		part.IntersectWith(&layer->clear);
@@ -970,12 +989,10 @@ Compositor::_GetGlass(Window* window, BRegion& glass, BRegion& tinted) const
 {
 	glass.MakeEmpty();
 	tinted.MakeEmpty();
-	if (fGlass == 0)
-		return;
 
 	// What the setting turns to glass is laid over the blur, which it would
 	// hide when fully opaque.
-	if (fGlassOpacity < 100) {
+	if (fGlass != 0 && fGlassOpacity < 100) {
 		tinted = window->GlassBorderRegion();
 		if (fGlass == 2 && !window->IsTransparent())
 			tinted.Include(&window->GlassContentRegion());
@@ -985,6 +1002,11 @@ Compositor::_GetGlass(Window* window, BRegion& glass, BRegion& tinted) const
 	// A window that draws with alpha decides itself what is opaque.
 	if (fGlass == 2 && window->IsTransparent())
 		glass.Include(&window->GlassContentRegion());
+
+	// Where a window with B_GLASS_WINDOW isn't opaque, it is glass, with or
+	// without a border, whatever the setting is.
+	if (window->IsGlass())
+		glass.Include(&window->TransparentRegion());
 }
 
 
@@ -1036,10 +1058,12 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 	drawn = damage;
 	glassReach.MakeEmpty();
 	fGlassWindows.clear();
-	if (fGlass == 0 || damage.CountRects() == 0)
+	if (damage.CountRects() == 0)
 		return;
 
-	// The windows that can have glass, from the front to the back
+	// The windows that can have glass, from the front to the back. Without
+	// the setting, only those that ask for it have any.
+	bool anyGlass = fGlass != 0;
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
 	for (Window* window = windows.LastWindow(); window != NULL;
@@ -1058,11 +1082,18 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 			continue;
 		}
 
+		if (window->IsGlass())
+			anyGlass = true;
+
 		fGlassWindows.push_back(GlassWindow());
 		GlassWindow& entry = fGlassWindows.back();
 		entry.window = window;
 		entry.bounds = window->Shape().Bounds();
 		entry.nearby = false;
+	}
+	if (!anyGlass) {
+		fGlassWindows.clear();
+		return;
 	}
 
 	// Which of them are nearby, by their frames: from the back to the front,
@@ -1447,6 +1478,11 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 	uint8* bits = (uint8*)target->Bits();
 	uint32 bytesPerRow = target->BytesPerRow();
 
+	// A transparent or glass window says by the alpha of its pixels how much
+	// of what is behind them they cover; where it has drawn nothing, the
+	// corner must show what is behind, not the buffer's cleared black.
+	const bool pixelAlpha = window->IsTransparent();
+
 	const std::vector<WindowShape::Corner>& corners = window->Shape().Corners();
 	for (size_t c = 0; c < corners.size(); c++) {
 		const WindowShape::Corner& corner = corners[c];
@@ -1480,6 +1516,8 @@ Compositor::_BlendEdges(RenderingBuffer* target, Window* window,
 
 					uint32 cover = coverage[row * corner.radius + column]
 						* alpha / 255;
+					if (pixelAlpha)
+						cover = cover * src[3] / 255;
 					uint32 inverse = 255 - cover;
 					dst[0] = (src[0] * cover + dst[0] * inverse + 127) / 255;
 					dst[1] = (src[1] * cover + dst[1] * inverse + 127) / 255;
