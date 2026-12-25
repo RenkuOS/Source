@@ -2886,6 +2886,108 @@ vm_area_put_locked_cache(VMCache* cache)
 }
 
 
+/*!	Maps the physical memory that \a sourceArea (an area with a device cache,
+	which has no pages) maps into \a area, which uses the same cache and has
+	the same size, and gives \a area the same memory type.
+	The physical memory does not have to be contiguous (an area made by
+	vm_map_physical_memory_vecs() is not), so every page is looked up in the
+	translation map of \a sourceArea. A page \a sourceArea does not map is
+	not mapped in \a area either.
+	The address spaces of both areas and the cache must be locked, which keeps
+	the mappings of \a sourceArea from changing. The two translation maps are
+	never locked at the same time (they can be the same one).
+*/
+static void
+map_device_area(VMArea* area, VMArea* sourceArea)
+{
+	uint32 memoryType = sourceArea->MemoryType();
+	area->SetMemoryType(memoryType);
+
+	VMTranslationMap* sourceMap = sourceArea->address_space->TranslationMap();
+	VMTranslationMap* map = area->address_space->TranslationMap();
+	size_t reservePages = map->MaxPagesNeededToMap(area->Base(),
+		area->Base() + (area->Size() - 1));
+
+	vm_page_reservation reservation;
+	vm_page_reserve_pages(&reservation, reservePages,
+		area->address_space == VMAddressSpace::Kernel()
+			? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+
+	phys_addr_t firstPhysicalAddress = 0;
+	bool anythingMapped = false;
+
+	addr_t offset = 0;
+	while (offset < area->Size()) {
+		// Find the next run of pages that the source area maps to consecutive
+		// physical pages...
+		phys_addr_t runPhysicalAddress = 0;
+		addr_t runOffset = offset;
+		addr_t runSize = 0;
+
+		sourceMap->Lock();
+
+		for (; offset < area->Size(); offset += B_PAGE_SIZE) {
+			phys_addr_t physicalAddress;
+			uint32 flags;
+			bool mapped = sourceMap->Query(sourceArea->Base() + offset,
+					&physicalAddress, &flags) == B_OK
+				&& (flags & PAGE_PRESENT) != 0;
+
+			if (runSize == 0) {
+				if (!mapped)
+					continue;
+
+				runPhysicalAddress = physicalAddress;
+				runOffset = offset;
+				runSize = B_PAGE_SIZE;
+			} else if (mapped
+				&& physicalAddress == runPhysicalAddress + runSize) {
+				runSize += B_PAGE_SIZE;
+			} else {
+				// this page starts the next run, or is not mapped
+				break;
+			}
+		}
+
+		sourceMap->Unlock();
+
+		if (runSize == 0)
+			break;
+
+		if (!anythingMapped) {
+			firstPhysicalAddress = runPhysicalAddress;
+			anythingMapped = true;
+		}
+
+		// ... and map it.
+		map->Lock();
+
+		for (addr_t runDone = 0; runDone < runSize; runDone += B_PAGE_SIZE) {
+			addr_t address = area->Base() + runOffset + runDone;
+			map->Map(address, runPhysicalAddress + runDone,
+				get_area_page_protection(area, address), area->MemoryType(),
+				&reservation);
+		}
+
+		map->Unlock();
+	}
+
+	vm_page_unreserve_pages(&reservation);
+
+	if (memoryType != 0 && anythingMapped) {
+		// The memory type is set for the area as a whole, from the physical
+		// address of its first page, as vm_map_physical_memory() and
+		// vm_set_area_memory_type() set it for the source area.
+		status_t status = arch_vm_set_memory_type(area, firstPhysicalAddress,
+			memoryType, NULL);
+
+		// Resetting the same memory type on the same physical memory
+		// should always succeed.
+		ASSERT_ALWAYS(status == B_OK);
+	}
+}
+
+
 area_id
 vm_clone_area(team_id team, const char* name, void** address,
 	uint32 addressSpec, uint32 protection, uint32 mapping, area_id sourceID,
@@ -2993,46 +3095,7 @@ vm_clone_area(team_id team, const char* name, void** address,
 		// we need to map in everything at this point
 		if (sourceArea->cache_type == CACHE_TYPE_DEVICE) {
 			// we don't have actual pages to map but a physical area
-			uint32 memoryType = sourceArea->MemoryType();
-			newArea->SetMemoryType(sourceArea->MemoryType());
-
-			VMTranslationMap* map
-				= sourceArea->address_space->TranslationMap();
-			map->Lock();
-
-			phys_addr_t physicalAddress;
-			uint32 oldProtection;
-			map->Query(sourceArea->Base(), &physicalAddress, &oldProtection);
-
-			map->Unlock();
-
-			map = targetAddressSpace->TranslationMap();
-			size_t reservePages = map->MaxPagesNeededToMap(newArea->Base(),
-				newArea->Base() + (newArea->Size() - 1));
-
-			vm_page_reservation reservation;
-			vm_page_reserve_pages(&reservation, reservePages,
-				targetAddressSpace == VMAddressSpace::Kernel()
-					? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
-			map->Lock();
-
-			for (addr_t offset = 0; offset < newArea->Size();
-					offset += B_PAGE_SIZE) {
-				map->Map(newArea->Base() + offset, physicalAddress + offset,
-					protection, newArea->MemoryType(), &reservation);
-			}
-
-			map->Unlock();
-			vm_page_unreserve_pages(&reservation);
-
-			if (memoryType != 0) {
-				status = arch_vm_set_memory_type(newArea, physicalAddress,
-					memoryType, NULL);
-
-				// Resetting the same memory type on the same physical memory
-				// should always succeed.
-				ASSERT_ALWAYS(status == B_OK);
-			}
+			map_device_area(newArea, sourceArea);
 		} else {
 			VMTranslationMap* map = targetAddressSpace->TranslationMap();
 			size_t reservePages = map->MaxPagesNeededToMap(
@@ -3455,7 +3518,10 @@ vm_copy_area(team_id team, const char* name, void** _address,
 
 		cacheLocker.SetTo(cache, true);	// already locked
 
-		sharedArea = (source->protection & B_SHARED_AREA) != 0;
+		// An area that maps device memory has no pages that could be copied
+		// on write: its copy has to map the same physical memory.
+		sharedArea = (source->protection & B_SHARED_AREA) != 0
+			|| source->cache_type == CACHE_TYPE_DEVICE;
 
 		page_num_t oldWiredPages = wiredPages;
 		wiredPages = 0;
@@ -3547,6 +3613,13 @@ vm_copy_area(team_id team, const char* name, void** _address,
 		// The new area uses the old area's cache, but vm_map_cache()
 		// hasn't acquired a ref. So we have to do that now.
 		cache->AcquireRefLocked();
+	}
+
+	if (source->cache_type == CACHE_TYPE_DEVICE) {
+		// The cache has no pages the fault handler could map, so everything
+		// has to be mapped now, as vm_clone_area() does.
+		map_device_area(target, source);
+		target->cache_type = CACHE_TYPE_DEVICE;
 	}
 
 	// If the source area is writable, we need to move it one layer up as well.
