@@ -589,6 +589,8 @@ struct BlockAllocator::busy_run {
 	uint32		sequence;
 	bool		assigned;
 		// false: the log entry is not written yet
+	bool		overlaps;
+		// added over an older run: see _PruneBusyRuns()
 };
 
 
@@ -619,7 +621,8 @@ BlockAllocator::BlockAllocator(Volume* volume)
 	fBusyBits(NULL),
 	fBusyRunCounts(NULL),
 	fNumBusyGroups(0),
-	fBusyPrunedAt(0)
+	fBusyPrunedAt(0),
+	fNumOverlappingRuns(0)
 {
 	recursive_lock_init(&fLock, "bfs allocator");
 }
@@ -1857,27 +1860,38 @@ BlockAllocator::_AddBusyRun(block_run run)
 	busy.assigned = false;
 	fBusyBlocks += run.Length();
 	fBusyRunCounts[run.AllocationGroup()]++;
-	_SetBusyBits(run);
+	busy.overlaps = _SetBusyBits(run);
+	if (busy.overlaps)
+		fNumOverlappingRuns++;
 }
 
 
-void
+bool
 BlockAllocator::_SetBusyBits(block_run run)
 {
 	uint8* bits = fBusyBits[run.AllocationGroup()];
-	for (uint32 i = run.Start(); i < uint32(run.Start() + run.Length()); i++)
+	bool wasSet = false;
+	for (uint32 i = run.Start(); i < uint32(run.Start() + run.Length()); i++) {
+		if ((bits[i >> 3] & (1 << (i & 7))) != 0)
+			wasSet = true;
 		bits[i >> 3] |= 1 << (i & 7);
+	}
+	return wasSet;
 }
 
 
 /*!	The journal calls this after it wrote the log entry \a sequence that
 	holds the current transaction: all busy runs not assigned to an entry
 	yet were freed in it, or in an earlier one.
+	It also forgets the runs of the entries retired by now: without file data
+	allocations, nothing else would, and a volume where files are only
+	deleted would collect them without limit.
 */
 void
 BlockAllocator::AssignBusyRuns(uint32 sequence)
 {
 	RecursiveLocker lock(fLock);
+	_PruneBusyRuns();
 
 	for (int32 i = fNumBusyRuns - 1; i >= 0; i--) {
 		if (fBusyRuns[i].assigned)
@@ -1918,6 +1932,8 @@ BlockAllocator::_PruneBusyRuns()
 
 	for (int32 i = 0; i < pruned; i++) {
 		block_run run = fBusyRuns[i].run;
+		if (fBusyRuns[i].overlaps)
+			fNumOverlappingRuns--;
 		fBusyBlocks -= run.Length();
 		int32 group = run.AllocationGroup();
 		uint8* bits = fBusyBits[group];
@@ -1937,9 +1953,16 @@ BlockAllocator::_PruneBusyRuns()
 	fNumBusyRuns -= pruned;
 	memmove(fBusyRuns, fBusyRuns + pruned, fNumBusyRuns * sizeof(busy_run));
 
-	// a remaining run may overlap a pruned one
-	for (int32 i = 0; i < fNumBusyRuns; i++)
-		_SetBusyBits(fBusyRuns[i].run);
+	// A remaining run may overlap a pruned one, whose bits were cleared. The
+	// runs are pruned in the order they were added, so such a run found bits
+	// set when it was added: only those have to be set again.
+	int32 overlapping = fNumOverlappingRuns;
+	for (int32 i = 0; overlapping > 0 && i < fNumBusyRuns; i++) {
+		if (fBusyRuns[i].overlaps) {
+			_SetBusyBits(fBusyRuns[i].run);
+			overlapping--;
+		}
+	}
 }
 
 

@@ -117,7 +117,7 @@ private:
 			status_t		_ReserveBusyRun(block_run run);
 			status_t		_GroupsAdded(int32 numGroups);
 			void			_AddBusyRun(block_run run);
-			void			_SetBusyBits(block_run run);
+			bool			_SetBusyBits(block_run run);
 			void			_PruneBusyRuns();
 			const uint8*	_BusyBits(int32 group) const
 								{ return fBusyBits != NULL
@@ -177,6 +177,8 @@ private:
 								// busy runs per group; a bitmap is freed at 0
 			int32			fNumBusyGroups;
 			uint32			fBusyPrunedAt;
+			int32			fNumOverlappingRuns;
+								// busy runs added over an older one
 };
 
 #ifdef BFS_DEBUGGER_COMMANDS
