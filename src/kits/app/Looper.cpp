@@ -422,6 +422,17 @@ BLooper::RemoveHandler(BHandler* handler)
 		if (handler == fPreferred)
 			fPreferred = NULL;
 
+		// Handlers that passed messages on to the removed one pass them on
+		// to its next handler now, so that none keeps pointing at it.
+		BHandler* next = handler->NextHandler();
+		if (next == handler)
+			next = NULL;
+		for (int32 i = 0; i < fHandlers.CountItems(); i++) {
+			BHandler* other = (BHandler*)fHandlers.ItemAtFast(i);
+			if (other->NextHandler() == handler)
+				other->SetNextHandler(other != next ? next : NULL);
+		}
+
 		handler->SetNextHandler(NULL);
 		handler->SetLooper(NULL);
 		return true;
