@@ -124,7 +124,8 @@ next_line(void)
 
 	if (sScreen.paging && ((sScreen.in_command_rows > 0
 			&& ((sScreen.in_command_rows + 3) % sScreen.rows) == 0)
-		|| (sScreen.boot_debug_output && sScreen.y == sScreen.rows - 1))) {
+		|| (sScreen.boot_debug_output && sScreen.y == sScreen.rows - 1
+			&& arch_debug_early_input_available()))) {
 		if (sScreen.paging_timeout)
 			spin(1000 * 1000 * 3);
 		else {
