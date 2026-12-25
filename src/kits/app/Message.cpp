@@ -324,13 +324,33 @@ BMessage::HasSameData(const BMessage& other, bool ignoreFieldOrder,
 			+ otherField->name_length;
 
 		bool needsMemCompare = true;
-		if (deep && field->type == B_MESSAGE_TYPE) {
-			BMessage message, otherMessage;
-			if (message.Unflatten(data, field->data_size) == B_OK
-				&& otherMessage.Unflatten(otherData, otherField->data_size) == B_OK) {
-				if (!message.HasSameData(ignoreFieldOrder, deep))
+		if (deep && field->type == B_MESSAGE_TYPE
+			&& (field->flags & FIELD_FLAG_FIXED_SIZE) == 0
+			&& (otherField->flags & FIELD_FLAG_FIXED_SIZE) == 0) {
+			// Each item is its size (uint32), then the flattened message.
+			needsMemCompare = false;
+			uint32 offset = 0;
+			uint32 otherOffset = 0;
+			for (uint32 j = 0; j < field->count; j++) {
+				uint32 size;
+				uint32 otherSize;
+				memcpy(&size, data + offset, sizeof(uint32));
+				memcpy(&otherSize, otherData + otherOffset, sizeof(uint32));
+				offset += sizeof(uint32);
+				otherOffset += sizeof(uint32);
+
+				BMessage message, otherMessage;
+				if (message.Unflatten(data + offset, size) != B_OK
+					|| otherMessage.Unflatten(otherData + otherOffset,
+						otherSize) != B_OK) {
+					needsMemCompare = true;
+					break;
+				}
+				if (!message.HasSameData(otherMessage, ignoreFieldOrder, deep))
 					return false;
-				needsMemCompare = false;
+
+				offset += size;
+				otherOffset += otherSize;
 			}
 		}
 
