@@ -287,6 +287,12 @@ arch_store_fork_frame(struct arch_fork_arg* arg)
 	// The child does not single-step: neither the parent's debugger nor its
 	// own SIGTRAP handler asked for it.
 	arg->iframe.flags &= ~(uint64)X86_EFLAGS_TRAP;
+
+	// Preserve the parent's callee-saved x87 control word and MXCSR across
+	// fork(): a syscall iframe has no saved FPU state, so the child would
+	// otherwise start with gInitialState's defaults.
+	asm volatile("fnstcw %0" : "=m" (arg->fpu_control));
+	asm volatile("stmxcsr %0" : "=m" (arg->mxcsr));
 #endif
 }
 
@@ -305,5 +311,9 @@ arch_store_fork_frame(struct arch_fork_arg* arg)
 void
 arch_restore_fork_frame(struct arch_fork_arg* arg)
 {
+#ifdef __x86_64__
+	asm volatile("fldcw %0" : : "m" (arg->fpu_control));
+	asm volatile("ldmxcsr %0" : : "m" (arg->mxcsr));
+#endif
 	x86_initial_return_to_userland(thread_get_current_thread(), &arg->iframe);
 }
