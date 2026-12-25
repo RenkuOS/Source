@@ -117,6 +117,7 @@ UnitTestLib libapptest.so
 		PropertyConstructionTest.cpp
 		PropertyFindMatchTest.cpp
 		PropertyFlattenTest.cpp
+		PropertyUnflattenTest.cpp
 		PropertyInfoTest.cpp
 
 		# BRoster
