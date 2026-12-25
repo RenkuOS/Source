@@ -220,6 +220,12 @@ StdBinCommands
 	bt_discovery.cpp
 	: be libbluetooth.so [ TargetLibsupc++ ] : $(haiku-utils_rsrc) ;
 
+# talks to bluetooth_server, or to the HCI transport driver itself
+UsePrivateObjectHeaders bt_le_probe.cpp : bluetooth ;
+StdBinCommands
+	bt_le_probe.cpp
+	: be network [ TargetLibsupc++ ] : $(haiku-utils_rsrc) ;
+
 
 # standard commands that need libbe.so, libbnetapi.so, libtracker.so
 StdBinCommands

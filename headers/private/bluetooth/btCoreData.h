@@ -32,6 +32,11 @@ typedef enum _connection_status {
 } connection_status;
 
 
+// HciConnection::type: a BR/EDR link has the bt_packet_t value BT_ACL, an LE
+// link (LE Connection Complete) this one, which is not an HCI value
+#define BT_LE_LINK	0x10
+
+
 #ifdef __cplusplus
 
 struct HciConnection : DoublyLinkedListLinkImpl<HciConnection> {
@@ -73,6 +78,9 @@ public:
 	mutex			fLock;
 	uint8			fNextIdent;
 	VectorMap<uint8, void*> fInUseIdents;
+
+	uint8			addressType;
+		// of an LE link, as in LE Connection Complete: public 0, random 1
 };
 
 #else
@@ -109,6 +117,17 @@ struct bluetooth_core_data_module_info {
 
 	// all the connections of a controller that goes away
 	void					(*RemoveConnections)(hci_id hid);
+
+	// the type of the link of handle (BT_ACL, BT_LE_LINK), read under the
+	// list lock; -1 when there is none
+	int						(*LinkType)(uint16 handle, hci_id hid);
+
+	// the controller and the handle of the LE link to destination, read
+	// under the list lock; addressType is an L2CAP_BDADDR_* value, and
+	// L2CAP_BDADDR_BREDR takes the first LE link to that address
+	status_t				(*LEHandleByDestination)(
+								const bdaddr_t& destination, uint8 addressType,
+								hci_id* _hid, uint16* _handle);
 };
 
 
