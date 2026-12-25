@@ -191,9 +191,11 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 
 	// Turn on the power supply to the card, if there is a card inserted
 	if (PowerOn()) {
-		// Then we configure the clock to the frequency needed for
-		// initialization
-		SetClock(400, false);
+		fStatus = SetClock(400, false);
+		if (fStatus != B_OK) {
+			ERROR("cannot set initial 400 kHz clock: %s\n", strerror(fStatus));
+			return;
+		}
 	}
 
 	fRegisters->timeout_control.SetDivider(fRegisters->capabilities.TimeoutClockFrequency(), 500);
@@ -597,9 +599,12 @@ SdhciBus::Reset()
 }
 
 
-void
-SdhciBus::SetClock(int kilohertz, bool allowAuto)
+status_t
+SdhciBus::SetClock(uint32 kilohertz, bool allowAuto)
 {
+	if (kilohertz == 0)
+		return B_BAD_VALUE;
+
 	// Preset values only choose the divider: the clock must already be
 	// running. It is not when the slot was empty at startup and a card was
 	// inserted later, so set it explicitly then.
@@ -608,18 +613,18 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 		TRACE("Ignoring set_clock, controller support presets\n");
 		fRegisters->host_control_2 |= (1<<15);
 		TRACE("Host control 2 after enabling preset mode: %x\n", fRegisters->host_control_2);
-		return;
+		return B_OK;
 	}
 
-	int base_clock = fRegisters->capabilities.BaseClockFrequency();
+	const uint32 baseClock = fRegisters->capabilities.BaseClockFrequency();
+	if (baseClock == 0)
+		return B_BAD_DATA;
+
 	// Try to get as close to the requested frequency as possible, but not
 	// faster: round the divider up. (It used to be rounded down, which went
 	// unnoticed for 400kHz and 25MHz, which divide the usual base clocks
 	// exactly, but made a 52MHz request run at 100MHz on a 200MHz base.)
-	int divider = (base_clock * 1000 + kilohertz - 1) / kilohertz;
-
-	// The clock to the card must be stopped while the divider changes
-	fRegisters->clock_control.DisableSD();
+	uint32 divider = (baseClock * 1000 - 1) / kilohertz + 1;
 
 	if (fRegisters->host_controller_version.specVersion <= 1) {
 		// Old controller only support power of two dividers up to 256,
@@ -632,26 +637,36 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 		divider |= divider >> 2;
 		divider |= divider >> 4;
 		divider++;
+	} else if (divider > 2046) {
+		// The ten-bit register stores half the requested divider.
+		return B_BAD_VALUE;
 	}
 
-	divider = fRegisters->clock_control.SetDivider(divider);
+	// Reject invalid rates before stopping a working card clock.
+	fRegisters->clock_control.DisableSD();
+	const uint32 actualDivider
+		= fRegisters->clock_control.SetDivider(static_cast<uint16>(divider));
+	(void)actualDivider;
 
 	// Log the value after possible rounding by SetDivider (only even values
 	// are allowed).
-	TRACE("SDCLK frequency: requested %dkHz, effective %dMHz / %d = %dkHz\n", kilohertz,
-		base_clock, divider, base_clock * 1000 / divider);
+	TRACE("SDCLK frequency: requested %" B_PRIu32 "kHz, effective %" B_PRIu32
+		"MHz / %" B_PRIu32 " = %" B_PRIu32 "kHz\n", kilohertz, baseClock,
+		actualDivider, baseClock * 1000 / actualDivider);
 
 	// We have set the divider, now we can enable the internal clock.
 	fRegisters->clock_control.EnableInternal();
 
-	// wait until internal clock is stabilized
-	while (!(fRegisters->clock_control.InternalStable()));
+	if (!fRegisters->clock_control.WaitStable())
+		return B_TIMED_OUT;
 
 	fRegisters->clock_control.EnablePLL();
-	while (!(fRegisters->clock_control.InternalStable()));
+	if (!fRegisters->clock_control.WaitStable())
+		return B_TIMED_OUT;
 
-	// Finally, route the clock to the SD card
+	// Finally, route the clock to the SD card.
 	fRegisters->clock_control.EnableSD();
+	return B_OK;
 }
 
 
@@ -1687,7 +1702,9 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 	fRegisters->host_control.SetHighSpeed(highSpeed);
 
 	// Also starts the clock to the card again
-	SetClock(kilohertz, false);
+	status_t clockStatus = SetClock(kilohertz, false);
+	if (clockStatus != B_OK)
+		return clockStatus;
 
 	const bool signaling18 = (flags & MMC_TIMING_SIGNALING_1V8) != 0;
 #ifdef TRACE_SDHCI
@@ -2256,8 +2273,7 @@ set_clock(void* controller, uint32_t kilohertz)
 {
 	SdhciBus* bus = (SdhciBus*)controller;
 
-	bus->SetClock(kilohertz, true);
-	return B_OK;
+	return bus->SetClock(kilohertz, true);
 }
 
 

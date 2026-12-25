@@ -71,7 +71,7 @@ class SdhciBus {
 			int32				HandleInterrupt();
 			status_t			InitCheck();
 			void				Reset();
-			void				SetClock(int kilohertz, bool allowAuto);
+			status_t			SetClock(uint32 kilohertz, bool allowAuto);
 			status_t			DoIO(uint8_t command, IOOperation* operation,
 									bool offsetAsSectors);
 			void				SetScanSemaphore(sem_id sem);
@@ -303,6 +303,17 @@ class ClockControl
 
 		void EnableInternal() { fBits |= 1 << 0; }
 		bool InternalStable() { return fBits & (1 << 1); }
+		bool WaitStable() {
+			// Allow up to 150 ms for each clock stage. A failed PLL must
+			// not leave the boot volume scan spinning indefinitely.
+			const bigtime_t deadline = system_time() + 150000;
+			while (!InternalStable()) {
+				if (system_time() >= deadline)
+					return false;
+				snooze(100);
+			}
+			return true;
+		}
 		void EnableSD() { fBits |= 1 << 2; }
 		void DisableSD() { fBits &= ~(1 << 2); }
 		bool SDEnabled() { return fBits & (1 << 2); }
