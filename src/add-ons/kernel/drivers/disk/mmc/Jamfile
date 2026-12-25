@@ -4,6 +4,15 @@ UsePrivateKernelHeaders ;
 UsePrivateHeaders drivers ;
 SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
 
+# the eMMC protection of the Toshiba AC100 checks the device tree
+local fdtLibrary ;
+if $(TARGET_ARCH) = arm {
+	UseLibraryHeaders [ FDirName libfdt ] ;
+	fdtLibrary = kernel_fdt.a ;
+}
+
 KernelAddon mmc_disk :
 	mmc_disk.cpp
+	:
+	$(fdtLibrary)
 ;
