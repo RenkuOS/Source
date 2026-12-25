@@ -49,6 +49,8 @@ typedef PortListener<struct hci_event_header,
 	24					// Some devices have sent chunks of 24 events(inquiry result)
 	> BluetoothPortListener;
 
+class LEManager;
+
 class BluetoothServer : public BApplication
 {
 public:
@@ -73,6 +75,7 @@ public:
 	status_t    HandleSimpleRequest(BMessage* message, BMessage* reply);
 
 	void		NotifyWatchers(BMessage* notice);
+	void		NotifyLEWatchers(BMessage* notice);
 	void		StartServices(ServerRemoteDevice* rd);
 	void		DiscoverServices(ServerRemoteDevice* rd);
 	void		NotifyServices(ServerRemoteDevice* rd);
@@ -92,6 +95,7 @@ private:
 	void				_AddLocalDevice(const char* path);
 	void				_RemoveLocalDevice(LocalDeviceImpl* device);
 	void				_ScheduleDeviceSetup(hci_id id);
+	void				_IssueProgramCommand(BMessage* request);
 	LocalDeviceImpl*	_LocalDeviceByPath(const char* path);
 	void				_RescanDevices();
 
@@ -105,10 +109,16 @@ private:
 	BLocker				fDevicesLock;
 	LocalDevicesList   	fLocalDevicesList;
 	WatchersList		fWatchersList;
+	WatchersList		fLEWatchersList;
+		// changed and read with the devices lock held
 
 
 	// Notification system
 	BluetoothPortListener*	fEventListener2;
+	LEManager*				fLEManager;
+	BObjectList<BMessage>	fLEWaitingRequests;
+		// programs' raw commands held until the LE manager has the
+		// controller free (kMsgLEControllerFree), in order
 	
 	DeviceManager*			fDeviceManager;
 	
