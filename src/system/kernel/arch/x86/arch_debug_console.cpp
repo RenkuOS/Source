@@ -189,6 +189,13 @@ x86_debug_install_interrupt_handler()
 }
 
 
+bool
+arch_debug_early_input_available(void)
+{
+	return in8(PS2_PORT_CTRL) != 0xff;
+}
+
+
 int
 arch_debug_blue_screen_try_getchar(void)
 {

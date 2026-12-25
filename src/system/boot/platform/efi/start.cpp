@@ -40,6 +40,7 @@
 #include "serial.h"
 #include "smp.h"
 #include "timer.h"
+#include "video.h"
 
 
 extern void (*__ctor_list)(void);
@@ -213,6 +214,12 @@ platform_start_kernel(void)
 	dprintf("  text: %#" B_PRIx64 ", %#" B_PRIx64 "\n", textRegion.start, textRegion.size);
 	dprintf("  data: %#" B_PRIx64 ", %#" B_PRIx64 "\n", dataRegion.start, dataRegion.size);
 	dprintf("  entry: %#lx\n", kernelEntry);
+
+	// The splash was skipped for the boot debug output option: set up the
+	// screen anyway and let the kernel keep printing on it. As late as
+	// possible, since the firmware console stops showing text after this.
+	if ((platform_boot_options() & BOOT_OPTION_DEBUG_OUTPUT) != 0)
+		video_switch_to_debug_screen();
 
 	debug_cleanup();
 

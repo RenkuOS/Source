@@ -475,6 +475,17 @@ frame_buffer_console_init(kernel_args* args)
 		return B_OK;
 
 #if KERNEL_PMAP_BASE
+#if defined(__x86_64__)
+	// Boot loaders only guarantee the first 4 GB in the early physical map;
+	// leave above-4G EFI GOP frame buffers (Above-4G decoding / Resizable BAR)
+	// until frame_buffer_console_init_post_vm() maps them.
+	if (args->frame_buffer.physical_buffer.size == 0
+		|| args->frame_buffer.physical_buffer.start >= 0x100000000ULL
+		|| args->frame_buffer.physical_buffer.size
+			> 0x100000000ULL - args->frame_buffer.physical_buffer.start) {
+		return B_NO_INIT;
+	}
+#endif
 	const addr_t frameBuffer = (KERNEL_PMAP_BASE
 		+ args->frame_buffer.physical_buffer.start);
 	frame_buffer_update((addr_t)frameBuffer, args->frame_buffer.width,

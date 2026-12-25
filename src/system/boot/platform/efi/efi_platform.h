@@ -60,4 +60,10 @@ extern bool gIsHybridPlatform;
 // that have an uncached alias of the memory (set from the device tree).
 extern uint64_t gFrameBufferAliasOffset;
 
+// True while the text boot menu is on screen, suppressing debug console echo.
+extern bool gInBootMenu;
+
+// True once graphics mode has been entered, stopping ConOut debug echo.
+extern bool gGraphicsModeSet;
+
 #endif	/* EFI_PLATFORM_H */

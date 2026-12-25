@@ -22,6 +22,7 @@ int arch_debug_blue_screen_try_getchar(void);
 char arch_debug_blue_screen_getchar(void);
 int arch_debug_serial_try_getchar(void);
 char arch_debug_serial_getchar(void);
+bool arch_debug_early_input_available(void);
 void arch_debug_serial_putchar(char c);
 void arch_debug_serial_puts(const char *s);
 void arch_debug_serial_early_boot_message(const char *string);
