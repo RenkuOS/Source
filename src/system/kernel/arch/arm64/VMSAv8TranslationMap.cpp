@@ -613,6 +613,48 @@ VMSAv8TranslationMap::GetMemoryAttr(uint32 attributes, uint32 memoryType, bool i
 }
 
 
+/*!	Returns the page at \a pa if it belongs to a vnode cache (program and
+	library code), the only pages whose vm_page::icache_synced is used.
+	A page enters a cache with the flag cleared (VMCache::InsertPage()), and
+	the kernel's writes into cached pages clear it (file cache,
+	VMCache::Resize(), the kernel debugger). Mapping a page writable clears it
+	as well.
+*/
+static vm_page*
+icache_tracked_page(phys_addr_t pa)
+{
+	vm_page* page = vm_lookup_page(pa / B_PAGE_SIZE);
+	if (page == NULL)
+		return NULL;
+
+	VMCache* cache = page->Cache();
+	if (cache == NULL || cache->type != CACHE_TYPE_VNODE)
+		return NULL;
+
+	return page;
+}
+
+
+/*!	Returns whether an area might map pages of \a cache writable.
+	The cache must be locked. Private mappings of a file are areas of
+	anonymous caches above the vnode cache and map its pages read-only, so only
+	shared mappings count.
+*/
+static bool
+cache_has_writable_area(VMCache* cache)
+{
+	for (VMArea* area = cache->areas.First(); area != NULL;
+			area = cache->areas.GetNext(area)) {
+		if ((area->protection & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0
+			|| area->page_protections != NULL) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
 status_t
 VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 memoryType,
 	vm_page_reservation* reservation)
@@ -624,6 +666,28 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 
 	ASSERT(ValidateVa(va));
 	uint64_t attr = GetMemoryAttr(attributes, memoryType, fIsKernel);
+
+	// Make the page coherent for instruction fetch before the PTE is written,
+	// unless it is a vnode cache page that already is. Callers hold the cache
+	// lock of pages that belong to a cache (map_page()), which protects
+	// icache_synced and the cache's area list.
+	const bool executable
+		= (attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0;
+	const bool writable
+		= (attributes & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0;
+	if (executable || writable) {
+		vm_page* page = icache_tracked_page(pa);
+		if (writable && page != NULL && page->icache_synced)
+			page->icache_synced = false;
+
+		if (executable && (page == NULL || !page->icache_synced)) {
+			arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + pa), B_PAGE_SIZE);
+			if (page != NULL && !writable
+				&& !cache_has_writable_area(page->Cache())) {
+				page->icache_synced = true;
+			}
+		}
+	}
 
 	// A queued invalidation may be for this VA: break-before-make requires it
 	// to complete before a new valid PTE is written.
@@ -658,8 +722,6 @@ VMSAv8TranslationMap::Map(addr_t va, phys_addr_t pa, uint32 attributes, uint32 m
 				atomic_set64((int64*)ptePtr, newPte);
 				arm64_dsb(ishst); // Ensure PTE write completed
 				arm64_isb();
-				if ((attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0)
-					arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + effectivePa), B_PAGE_SIZE);
 				break;
 			}
 		});
@@ -922,8 +984,32 @@ VMSAv8TranslationMap::Protect(addr_t start, addr_t end, uint32 attributes, uint3
 				}
 			}
 
-			if ((attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0 && pa != 0)
-				arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + pa), B_PAGE_SIZE);
+			if (pa == 0)
+				return;
+
+			// Callers don't necessarily hold the cache lock of the page here
+			// (e.g. the vnode cache below a private file mapping), so only
+			// Map() sets icache_synced. A page mapped by this map can't leave
+			// its cache meanwhile. Write access is only granted to pages of
+			// the area's own cache, with that cache locked:
+			// vm_set_area_protection(), set_memory_protection(), and
+			// vm_soft_fault(), which first copies a lower cache's page it is
+			// to write. So the flag is only cleared with the page's cache
+			// locked. The other callers grant no write access
+			// (vm_copy_on_write_area()) or map no file cache pages
+			// (vm_map_physical_memory(), vm_set_area_memory_type()).
+			const bool executable
+				= (attributes & (B_EXECUTE_AREA | B_KERNEL_EXECUTE_AREA)) != 0;
+			const bool writable
+				= (attributes & (B_WRITE_AREA | B_KERNEL_WRITE_AREA)) != 0;
+			if (executable || writable) {
+				vm_page* page = icache_tracked_page(pa);
+				if (writable && page != NULL && page->icache_synced)
+					page->icache_synced = false;
+
+				if (executable && (page == NULL || !page->icache_synced))
+					arch_cpu_sync_icache((void*)(KERNEL_PMAP_BASE + pa), B_PAGE_SIZE);
+			}
 		});
 
 	pinner.Unlock();

@@ -826,7 +826,11 @@ vm_debug_copy_page_memory(team_id teamID, void* unsafeMemory, void* buffer,
 		if (page->Cache() != area->cache)
 			return B_UNSUPPORTED;
 
-		return vm_memcpy_to_physical(physicalAddress, buffer, size, false);
+		status_t error = vm_memcpy_to_physical(physicalAddress, buffer, size,
+			false);
+		if (error == B_OK)
+			page->icache_synced = false;
+		return error;
 	}
 
 	return vm_memcpy_from_physical(buffer, physicalAddress, size, false);
