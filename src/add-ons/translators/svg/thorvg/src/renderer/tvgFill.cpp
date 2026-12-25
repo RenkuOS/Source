@@ -31,46 +31,46 @@
 Fill::Fill() = default;
 Fill::~Fill() = default;
 
-Result Fill::colorStops(const ColorStop* colorStops, uint32_t cnt) noexcept
+Result Fill::colorStops(const ColorStop* colorStops, uint32_t cnt)
 {
     return pImpl->update(colorStops, cnt);
 }
 
 
-uint32_t Fill::colorStops(const ColorStop** colorStops) const noexcept
+uint32_t Fill::colorStops(const ColorStop** colorStops) const
 {
     if (colorStops) *colorStops = pImpl->colorStops;
     return pImpl->cnt;
 }
 
 
-Result Fill::spread(FillSpread s) noexcept
+Result Fill::spread(FillSpread s)
 {
     pImpl->spread = s;
     return Result::Success;
 }
 
 
-FillSpread Fill::spread() const noexcept
+FillSpread Fill::spread() const
 {
     return pImpl->spread;
 }
 
 
-Result Fill::transform(const Matrix& m) noexcept
+Result Fill::transform(const Matrix& m)
 {
     pImpl->transform = m;
     return Result::Success;
 }
 
 
-Matrix& Fill::transform() const noexcept
+Matrix& Fill::transform() const
 {
     return pImpl->transform;
 }
 
 
-Fill* Fill::duplicate() const noexcept
+Fill* Fill::duplicate() const
 {
     if (type() == Type::LinearGradient) return CONST_LINEAR(this)->duplicate();
     else if (type() == Type::RadialGradient) return CONST_RADIAL(this)->duplicate();
@@ -86,25 +86,25 @@ Fill* Fill::duplicate() const noexcept
 RadialGradient::RadialGradient() = default;
 
 
-Result RadialGradient::radial(float cx, float cy, float r, float fx, float fy, float fr) noexcept
+Result RadialGradient::radial(float cx, float cy, float r, float fx, float fy, float fr)
 {
     return RADIAL(this)->radial(cx, cy, r, fx, fy, fr);
 }
 
 
-Result RadialGradient::radial(float* cx, float* cy, float* r, float* fx, float* fy, float* fr) const noexcept
+Result RadialGradient::radial(float* cx, float* cy, float* r, float* fx, float* fy, float* fr) const
 {
     return CONST_RADIAL(this)->radial(cx, cy, r, fx, fy, fr);
 }
 
 
-RadialGradient* RadialGradient::gen() noexcept
+RadialGradient* RadialGradient::gen()
 {
     return new RadialGradientImpl;
 }
 
 
-Type RadialGradient::type() const noexcept
+Type RadialGradient::type() const
 {
     return Type::RadialGradient;
 }
@@ -117,25 +117,25 @@ Type RadialGradient::type() const noexcept
 LinearGradient::LinearGradient() = default;
 
 
-Result LinearGradient::linear(float x1, float y1, float x2, float y2) noexcept
+Result LinearGradient::linear(float x1, float y1, float x2, float y2)
 {
     return LINEAR(this)->linear(x1, y1, x2, y2);
 }
 
 
-Result LinearGradient::linear(float* x1, float* y1, float* x2, float* y2) const noexcept
+Result LinearGradient::linear(float* x1, float* y1, float* x2, float* y2) const
 {
     return CONST_LINEAR(this)->linear(x1, y1, x2, y2);
 }
 
 
-LinearGradient* LinearGradient::gen() noexcept
+LinearGradient* LinearGradient::gen()
 {
     return new LinearGradientImpl;
 }
 
 
-Type LinearGradient::type() const noexcept
+Type LinearGradient::type() const
 {
     return Type::LinearGradient;
 }
@@ -146,22 +146,22 @@ Type LinearGradient::type() const noexcept
 
 ConicGradient::ConicGradient() = default;
 
-Result ConicGradient::conic(float cx, float cy, float angle) noexcept
+Result ConicGradient::conic(float cx, float cy, float angle)
 {
     return CONIC(this)->conic(cx, cy, angle);
 }
 
-Result ConicGradient::conic(float* cx, float* cy, float* angle) const noexcept
+Result ConicGradient::conic(float* cx, float* cy, float* angle) const
 {
     return CONST_CONIC(this)->conic(cx, cy, angle);
 }
 
-ConicGradient* ConicGradient::gen() noexcept
+ConicGradient* ConicGradient::gen()
 {
     return new ConicGradientImpl;
 }
 
-Type ConicGradient::type() const noexcept
+Type ConicGradient::type() const
 {
     return Type::ConicGradient;
 }

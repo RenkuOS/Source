@@ -21,6 +21,7 @@
  * SOFTWARE.
  */
 
+#include <chrono>
 #include "tvgCommon.h"
 #include "tvgLock.h"
 #include "tvgTaskScheduler.h"
@@ -49,6 +50,7 @@ namespace tvg {
 
 static uint16_t _version = 0;
 static StrictKey _key;
+static std::chrono::steady_clock::time_point _started;
 
 static bool _buildVersionInfo(uint32_t* major, uint32_t* minor, uint32_t* micro)
 {
@@ -82,10 +84,21 @@ static bool _buildVersionInfo(uint32_t* major, uint32_t* minor, uint32_t* micro)
 /* External Class Implementation                                        */
 /************************************************************************/
 
-Result Initializer::init(uint32_t threads) noexcept
+//Local change: the last resort against documents that take very long
+bool tvg::deadlinePassed()
+{
+    return std::chrono::steady_clock::now() - _started > std::chrono::seconds(30);
+}
+
+
+Result Initializer::init(uint32_t threads)
 {
     ScopedLock lock(_key);
-    if (engineInit++ > 0) return Result::Success;
+    if (engineInit > 0) {
+        engineInit++;
+        return Result::Success;
+    }
+    _started = std::chrono::steady_clock::now();
 
     if (!_buildVersionInfo(nullptr, nullptr, nullptr)) return Result::Unknown;
 
@@ -94,11 +107,13 @@ Result Initializer::init(uint32_t threads) noexcept
     // TODO: TaskScheduler would hinder multithreaded use of ThorVG.
     TaskScheduler::init(threads);
 
+    engineInit++;  //Local change: last, as the line above can throw
+
     return Result::Success;
 }
 
 
-Result Initializer::term() noexcept
+Result Initializer::term()
 {
     ScopedLock lock(_key);
 
@@ -126,7 +141,7 @@ Result Initializer::term() noexcept
 }
 
 
-const char* Initializer::version(uint32_t* major, uint32_t* minor, uint32_t* micro) noexcept
+const char* Initializer::version(uint32_t* major, uint32_t* minor, uint32_t* micro)
 {
     if ((!major && ! minor && !micro) || _buildVersionInfo(major, minor, micro)) return THORVG_VERSION_STRING;
     return nullptr;

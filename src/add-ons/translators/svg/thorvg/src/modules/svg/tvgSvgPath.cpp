@@ -70,6 +70,13 @@ static bool _parseFlag(char** content, int* number)
 //http://www.w3.org/TR/SVG/implnote.html#ArcImplementationNotes
 void _pathAppendArcTo(RenderPath& out, Point& cur, Point& curCtl, const Point& next, Point radius, float angle, bool largeArc, bool sweep)
 {
+    //Local change: an arc this flat is a line, and too much for the precision of a float
+    if (!largeArc && fminf(radius.x, radius.y) > 1e4f * tvg::length(cur - next)) {
+        out.lineTo(next);
+        cur = curCtl = next;
+        return;
+    }
+
     auto start = cur;
     auto cosPhi = cosf(angle);
     auto sinPhi = sinf(angle);

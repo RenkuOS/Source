@@ -250,6 +250,7 @@ struct SwStroke
 
 struct SwDashStroke
 {
+    int32_t budget = 100000;   //Local change: a long path with short dashes would never end
     RenderPath* path = nullptr;
     float curLen = 0;
     int32_t curIdx = 0;

@@ -39,9 +39,11 @@ static StrictKey _key;
 SwMpool* mpoolReq()
 {
     if (!_pool) {
-        _pool = new SwMpool(_threads);
+        //Local change: push() can throw, so keep the pool only when mpoolTerm() knows it
+        auto pool = new SwMpool(_threads);
         ScopedLock lock(_key);
-        _pools.push(_pool);
+        _pools.push(pool);
+        _pool = pool;
     }
     return _pool;
 }

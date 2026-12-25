@@ -27,60 +27,60 @@
 Picture::Picture() = default;
 
 
-Picture* Picture::gen() noexcept
+Picture* Picture::gen()
 {
     return new PictureImpl;
 }
 
 
-Type Picture::type() const noexcept
+Type Picture::type() const
 {
     return Type::Picture;
 }
 
 
-Result Picture::load(const char* filename) noexcept
+Result Picture::load(const char* filename)
 {
     if (!filename) return Result::InvalidArguments;
     return to<PictureImpl>(this)->load(filename);
 }
 
 
-Result Picture::load(const char* data, uint32_t size, const char* mimeType, const char* rpath, bool copy) noexcept
+Result Picture::load(const char* data, uint32_t size, const char* mimeType, const char* rpath, bool copy)
 {
     return to<PictureImpl>(this)->load(data, size, mimeType, rpath, copy ? Ownership::Copy : Ownership::Borrow);
 }
 
-Result Picture::load(const uint32_t* data, uint32_t w, uint32_t h, ColorSpace cs, bool copy) noexcept
+Result Picture::load(const uint32_t* data, uint32_t w, uint32_t h, ColorSpace cs, bool copy)
 {
     return to<PictureImpl>(this)->load(data, w, w, h, cs, copy ? Ownership::Copy : Ownership::Borrow);
 }
 
-Result Picture::load(const uint32_t* data, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs, bool userOwned) noexcept
+Result Picture::load(const uint32_t* data, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs, bool userOwned)
 {
     return to<PictureImpl>(this)->load(data, stride, w, h, cs, userOwned ? Ownership::Borrow : Ownership::Transfer);
 }
 
-Result Picture::resolver(std::function<bool(Paint* paint, const char* src, void* data)> func, void* data, bool fallback) noexcept
+Result Picture::resolver(std::function<bool(Paint* paint, const char* src, void* data)> func, void* data, bool fallback)
 {
     return to<PictureImpl>(this)->set(std::move(func), data, fallback);
 }
 
 
-Result Picture::size(float w, float h) noexcept
+Result Picture::size(float w, float h)
 {
     to<PictureImpl>(this)->size(w, h);
     return Result::Success;
 }
 
 
-Result Picture::size(float* w, float* h) const noexcept
+Result Picture::size(float* w, float* h) const
 {
     return to<PictureImpl>(this)->size(w, h);
 }
 
 
-Result Picture::origin(float x, float y) noexcept
+Result Picture::origin(float x, float y)
 {
     to<PictureImpl>(this)->origin = {x, y};
     PAINT(this)->mark(RenderUpdateFlag::Transform);
@@ -88,7 +88,7 @@ Result Picture::origin(float x, float y) noexcept
 }
 
 
-Result Picture::origin(float* x, float* y) const noexcept
+Result Picture::origin(float* x, float* y) const
 {
     if (x) *x = to<PictureImpl>(this)->origin.x;
     if (y) *y = to<PictureImpl>(this)->origin.y;
@@ -96,7 +96,7 @@ Result Picture::origin(float* x, float* y) const noexcept
 }
 
 
-const Paint* Picture::paint(uint32_t id) noexcept
+const Paint* Picture::paint(uint32_t id)
 {
     if (accessible) {
         auto entity = to<PictureImpl>(this)->access(id);
@@ -128,7 +128,7 @@ const Paint* Picture::paint(uint32_t id) noexcept
 }
 
 
-Result Picture::filter(FilterMethod method) noexcept
+Result Picture::filter(FilterMethod method)
 {
     return to<PictureImpl>(this)->filterMethod(method);
 }

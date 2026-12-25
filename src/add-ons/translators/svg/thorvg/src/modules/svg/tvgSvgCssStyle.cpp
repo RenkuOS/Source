@@ -121,7 +121,7 @@ static void _copyStyle(SvgStyleProperty* to, const SvgStyleProperty* from, bool 
     }
     if (((from->stroke.flags & SvgStrokeFlags::Dash) && !(keep & SvgStyleFlags::StrokeDashArray)) ||
         _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::StrokeDashArray)) {
-        if (from->stroke.flags & SvgStrokeFlags::Dash) {
+        if ((from->stroke.flags & SvgStrokeFlags::Dash) && svgCopy(from->stroke.dash.array.count * sizeof(float))) {
             to->stroke.dash.array.clear();
             to->stroke.dash.array.reserve(from->stroke.dash.array.count);
             for (auto& p : from->stroke.dash.array) to->stroke.dash.array.push(p);
@@ -217,6 +217,7 @@ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title, SvgNodeType t
 {
     if (!style) return nullptr;
     for (auto& p : style->child) {
+        if (!svgVisit()) return nullptr;
         if (p->type == type) {
             if ((!title && !p->id) || (title && p->id && STR_AS(p->id, title))) return p;
         }
@@ -229,6 +230,7 @@ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title)
 {
     if (!style || !title) return nullptr;
     for (auto& p : style->child) {
+        if (!svgVisit()) return nullptr;
         if (p->type == SvgNodeType::CssStyle) {
             if (p->id && STR_AS(p->id, title)) return p;
         }

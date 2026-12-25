@@ -647,14 +647,6 @@ struct SvgNodeIdPair
     char *id;
 };
 
-struct FontFace
-{
-    char* name = nullptr;
-    char* src = nullptr;
-    size_t srcLen = 0;
-    char* decoded = nullptr;
-};
-
 enum struct OpenedTagType : uint8_t
 {
     Other = 0,
@@ -675,7 +667,6 @@ struct SvgParserContext
     Array<SvgStyleGradient*> gradientStack; //For stops
     Array<SvgNodeIdPair> nodesToStyle;
     Array<char*> images;        //embedded images
-    Array<FontFace> fonts;
 
     // TODO: We can remove map and directly use the name instead of id in ThorVG v2
     // TODO: Maybe we can replace this with std::map. Currently, ArrayList seems fast enough.
@@ -685,6 +676,42 @@ struct SvgParserContext
     bool accessible;  // allow the Accessor to retain the SVG node names
 
     void clear(bool all);
+};
+
+//Local change: a small document can expand without bound through nested <use>,
+//masks, clip paths and patterns. Every parsed, cloned and built node is paid
+//from this budget; once it is spent the expansion stops. The caller sets it
+//before loading and refuses the picture when nothing is left.
+//Like other state of ThorVG, this and SvgDepth are global and not locked. The
+//caller has to serialize all use of the library, see README.md.
+extern uint32_t svgNodeBudget;
+bool svgSpend(const SvgNode* node);
+
+//Local change: many references in a large document would take minutes, so every
+//step through a list of nodes is counted. Returns false if the budget is spent.
+bool svgVisit(size_t steps = 1);
+
+//Local change: copies of data that nodes share or inherit, 64 bytes for one node
+inline bool svgCopy(size_t bytes) { return svgVisit(bytes * 4); }
+
+//Local change: nodes are handled recursively, and a thread can have a stack of
+//no more than 256 kB. Deeper documents spend the whole budget at once.
+constexpr int SVG_MAX_DEPTH = 100;
+
+struct SvgDepth
+{
+    static int current;
+    const bool ok;
+
+    SvgDepth() : ok(++current <= SVG_MAX_DEPTH)
+    {
+        if (!ok) svgNodeBudget = 0;
+    }
+
+    ~SvgDepth()
+    {
+        --current;
+    }
 };
 
 #endif

@@ -106,6 +106,7 @@ namespace tvg
     uint16_t THORVG_VERSION_NUMBER();
 
     extern int engineInit;
+    bool deadlinePassed();  //Local change: 30 seconds after Initializer::init()
 }
 
 #include "tvgAllocator.h"

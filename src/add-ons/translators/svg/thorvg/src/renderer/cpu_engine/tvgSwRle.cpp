@@ -189,7 +189,9 @@
 *    http://www.freetype.org
 */
 
+#include <algorithm>
 #include <limits.h>
+#include <stdexcept>
 #include "tvgSwCommon.h"
 
 /************************************************************************/
@@ -492,6 +494,24 @@ static bool _moveTo(RleWorker& rw, const SwPoint& to)
 }
 
 
+//Local change: are all points on the same side of the band, horizontally or vertically?
+struct Outside
+{
+    bool x, y;
+};
+
+static Outside _outside(const RleWorker& rw, const SwPoint* pts, int count)
+{
+    auto min = TRUNC(pts[0]), max = min;
+    for (int i = 1; i < count; ++i) {
+        auto p = TRUNC(pts[i]);
+        min = {std::min(min.x, p.x), std::min(min.y, p.y)};
+        max = {std::max(max.x, p.x), std::max(max.y, p.y)};
+    }
+    return {max.x < rw.cellMin.x || min.x >= rw.cellMax.x, max.y < rw.cellMin.y || min.y >= rw.cellMax.y};
+}
+
+
 static bool _lineTo(RleWorker& rw, const SwPoint& to)
 {
     auto e1 = TRUNC(rw.pos);
@@ -509,6 +529,16 @@ static bool _lineTo(RleWorker& rw, const SwPoint& to)
     line[1] = rw.pos;
 
     while (line < end) {
+        //Local change: walk only the parts that can cross the picture. Those above and below the band
+        //add nothing, and those on its left or right only what a vertical line does.
+        auto outside = _outside(rw, line, 2);
+        if (outside.y) {
+            rw.pos = line[0];
+            if (line-- == rw.lineStack) return true;
+            continue;
+        }
+        if (outside.x) line[1].x = line[0].x;
+
         auto diff = line[0] - line[1];
 
         // avoid possible arithmetic overflow below by splitting
@@ -630,25 +660,16 @@ static bool _cubicTo(RleWorker& rw, const SwPoint& ctrl1, const SwPoint& ctrl2, 
     arc[2] = ctrl1;
     arc[3] = rw.pos;
 
-    //Short-cut the arc that crosses the current band
-    auto min = arc[0].y;
-    auto max = arc[0].y;
-
-    int32_t y;
-    for (auto i = 1; i < 4; ++i) {
-        y = arc[i].y;
-        if (y < min) min = y;
-        if (y > max) max = y;
-    }
-
-    if (TRUNC(min) >= rw.cellMax.y || TRUNC(max) < rw.cellMin.y) goto draw;
-
     /* Decide whether to split or draw. See `Rapid Termination          */
     /* Evaluation for Recursive Subdivision of Bezier Curves' by Thomas */
     /* F. Hain, at                                                      */
     /* http://www.cis.southalabama.edu/~hain/general/Publications/Bezier/Camera-ready%20CISST02%202.pdf */
     while (arc < end) {
         {
+            //Short-cut the arc that does not cross the current band. Local change: also its parts
+            auto outside = _outside(rw, arc, 4);
+            if (outside.x || outside.y) goto draw;
+
             //diff is the P0 - P3 chord vector
             auto diff = arc[3] - arc[0];
             auto L = HYPOT(diff);
@@ -696,8 +717,11 @@ static bool _decomposeOutline(RleWorker& rw)
     auto pts = outline->out.data;
     auto start = UPSCALE(*pts);
     auto open = false;
+    uint32_t count = 0;
 
     for (auto cmd : outline->path->cmds) {
+        if (++count % 1024 == 0 && deadlinePassed()) return false;  //Local change: rleRender() throws
+
         switch (cmd) {
             case PathCommand::MoveTo: {
                 if (open && !_lineTo(rw, start)) return false;
@@ -752,9 +776,12 @@ SwRle* rleRender(SwRle* rle, const SwOutline* outline, const RenderRegion& bbox,
 
     // grow by 1.25x and align to multiple of sizeof(SwCell)
     if (reqSize > cellPool->size) {
-        cellPool->size = ((reqSize + (reqSize >> 2)) / sizeof(SwCell)) * sizeof(SwCell);
         tvg::free(cellPool->buffer);
-        cellPool->buffer = tvg::malloc<SwCell>(cellPool->size);
+        cellPool->buffer = nullptr;  //Local change: malloc() can throw
+        cellPool->size = 0;
+        auto size = uint32_t((reqSize + (reqSize >> 2)) / sizeof(SwCell) * sizeof(SwCell));
+        cellPool->buffer = tvg::malloc<SwCell>(size);
+        cellPool->size = size;
     }
 
     //Init Cells
@@ -804,6 +831,12 @@ SwRle* rleRender(SwRle* rle, const SwOutline* outline, const RenderRegion& bbox,
         band = bands;
 
         while (band >= bands) {
+            //Local change
+            if (deadlinePassed()) {
+                if (!rle) rleFree(rw.rle);
+                throw std::length_error("too slow to draw");
+            }
+
             rw.yCells = reinterpret_cast<SwCell**>(rw.buffer);
             rw.yCnt = band->max - band->min;
 
@@ -843,7 +876,7 @@ SwRle* rleRender(SwRle* rle, const SwOutline* outline, const RenderRegion& bbox,
 
             /* This is too complex for a single scanline; there must
                be some problems */
-            if (middle == bottom) {
+            if (middle == bottom && !deadlinePassed()) {
                 rleFree(rw.rle);
                 return nullptr;
             }

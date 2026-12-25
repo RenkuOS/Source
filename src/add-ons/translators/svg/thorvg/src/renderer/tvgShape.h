@@ -284,6 +284,7 @@ struct ShapeImpl : Shape
         if (dash.count != cnt) {
             tvg::free(dash.pattern);
             dash.pattern = nullptr;
+            dash.count = 0;  //Local change: malloc() can throw
         }
         dash.length = 0.0f;
         if (cnt > 0) {
@@ -378,8 +379,8 @@ struct ShapeImpl : Shape
 
         //Fill
         delete(dup->rs.fill);
+        dup->rs.fill = nullptr;  //Local change: duplicate() can throw
         if (rs.fill) dup->rs.fill = rs.fill->duplicate();
-        else dup->rs.fill = nullptr;
 
         //Stroke
         if (rs.stroke) {

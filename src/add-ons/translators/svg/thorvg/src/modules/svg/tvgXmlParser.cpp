@@ -435,20 +435,11 @@ bool xmlParseW3CAttribute(const char* buf, unsigned bufLength, xmlAttributeCb fu
     auto val = vmem;
 
     do {
-        auto sep = (const char*)memchr(buf, ':', end - buf);
+        //Local change: look for the colon only up to the semicolon, and no exception for @font-face
         auto next = (const char*)memchr(buf, ';', end - buf);
-        if (!sep) sep = end;
         if (!next) next = end;
-        auto src = buf;
-        while (sep - src >= 3 && memcmp(src, "src", 3)) ++src;
-        if (sep - src < 3) src = sep;
-
-        if (sep < end && next < end && src < sep) {  // src tag from css font-face contains extra semicolon
-            if (next + 1 < end) {
-                next = (const char*)memchr(next + 1, ';', end - next - 1);
-                if (!next) next = end;
-            } else break;
-        }
+        auto sep = (const char*)memchr(buf, ':', next - buf);
+        if (!sep) sep = end;
 
         key[0] = '\0';
         val[0] = '\0';

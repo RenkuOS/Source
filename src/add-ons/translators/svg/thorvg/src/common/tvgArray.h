@@ -75,8 +75,8 @@ struct Array
     bool reserve(uint32_t size)
     {
         if (size > reserved) {
+            data = tvg::realloc<T>(data, sizeof(T) * size);  //Local change: realloc() can throw, set the size after it
             reserved = size;
-            data = tvg::realloc<T>(data, sizeof(T) * reserved);
         }
         return true;
     }

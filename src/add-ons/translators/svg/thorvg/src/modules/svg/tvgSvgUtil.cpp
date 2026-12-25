@@ -23,6 +23,7 @@
 
 #include "tvgMath.h"
 #include "tvgStr.h"
+#include "tvgSvgCommon.h"
 #include "tvgSvgUtil.h"
 
 /************************************************************************/
@@ -43,9 +44,10 @@ static uint8_t _hexCharToDec(const char c)
 
 void svgUtilReplace(char** dst, const char* src)
 {
-    if (!src) return;
+    if (!src || !svgCopy(strlen(src))) return;
+    auto copy = tvg::duplicate(src);  //Local change: first, as it can throw
     tvg::free(*dst);
-    *dst = tvg::duplicate(src);
+    *dst = copy;
 }
 
 const char* svgUtilSkipWhiteSpace(const char* itr, const char* itrEnd)

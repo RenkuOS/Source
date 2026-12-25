@@ -36,7 +36,7 @@ Animation::Animation() : pImpl(new Impl)
 }
 
 
-Result Animation::frame(float no) noexcept
+Result Animation::frame(float no)
 {
     auto loader = to<PictureImpl>(pImpl->picture)->loader;
 
@@ -51,13 +51,13 @@ Result Animation::frame(float no) noexcept
 }
 
 
-Picture* Animation::picture() const noexcept
+Picture* Animation::picture() const
 {
     return pImpl->picture;
 }
 
 
-float Animation::curFrame() const noexcept
+float Animation::curFrame() const
 {
     auto loader = to<PictureImpl>(pImpl->picture)->loader;
     if (!loader || !loader->playable) return 0;
@@ -65,7 +65,7 @@ float Animation::curFrame() const noexcept
 }
 
 
-float Animation::totalFrame() const noexcept
+float Animation::totalFrame() const
 {
     auto loader = to<PictureImpl>(pImpl->picture)->loader;
     if (!loader || !loader->playable) return 0;
@@ -73,7 +73,7 @@ float Animation::totalFrame() const noexcept
 }
 
 
-float Animation::duration() const noexcept
+float Animation::duration() const
 {
     auto loader = to<PictureImpl>(pImpl->picture)->loader;
     if (!loader || !loader->playable) return 0;
@@ -81,7 +81,7 @@ float Animation::duration() const noexcept
 }
 
 
-Result Animation::segment(float begin, float end) noexcept
+Result Animation::segment(float begin, float end)
 {
     auto loader = to<PictureImpl>(pImpl->picture)->loader;
     if (!loader) return Result::InsufficientCondition;
@@ -91,7 +91,7 @@ Result Animation::segment(float begin, float end) noexcept
 }
 
 
-Result Animation::segment(float *begin, float *end) noexcept
+Result Animation::segment(float *begin, float *end)
 {
     auto loader = to<PictureImpl>(pImpl->picture)->loader;
     if (!loader) return Result::InsufficientCondition;
@@ -104,7 +104,7 @@ Result Animation::segment(float *begin, float *end) noexcept
 }
 
 
-Animation* Animation::gen() noexcept
+Animation* Animation::gen()
 {
     return new Animation;
 }

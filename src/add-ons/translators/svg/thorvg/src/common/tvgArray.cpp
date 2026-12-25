@@ -28,8 +28,11 @@ namespace tvg
 
 void* arrayGrow(void* data, uint32_t count, uint32_t& reserved, size_t size)
 {
-    reserved = count + (count + 2) / 2;
-    return tvg::realloc<void>(data, size * reserved);
+    //Local change: realloc() can throw, set the size after it
+    auto grown = count + (count + 2) / 2;
+    data = tvg::realloc<void>(data, size * grown);
+    reserved = grown;
+    return data;
 }
 
 void* arrayCompact(void* data, uint32_t count, uint32_t& reserved, size_t size)

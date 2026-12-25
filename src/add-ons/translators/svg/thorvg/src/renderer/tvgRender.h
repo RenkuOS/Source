@@ -388,16 +388,20 @@ struct RenderStroke
         width = rhs.width;
         color = rhs.color;
 
+        //Local change: do not keep freed or foreign pointers, as the allocations can throw
         delete(fill);
+        fill = nullptr;
         if (rhs.fill) fill = rhs.fill->duplicate();
-        else fill = nullptr;
 
         tvg::free(dash.pattern);
-        dash = rhs.dash;
+        dash.pattern = nullptr;
+        float* pattern = nullptr;
         if (rhs.dash.count > 0) {
-            dash.pattern = tvg::malloc<float>(sizeof(float) * rhs.dash.count);
-            memcpy(dash.pattern, rhs.dash.pattern, sizeof(float) * rhs.dash.count);
+            pattern = tvg::malloc<float>(sizeof(float) * rhs.dash.count);
+            memcpy(pattern, rhs.dash.pattern, sizeof(float) * rhs.dash.count);
         }
+        dash = rhs.dash;
+        dash.pattern = pattern;
 
         miterlimit = rhs.miterlimit;
         trim = rhs.trim;

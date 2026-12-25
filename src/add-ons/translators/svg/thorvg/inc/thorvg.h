@@ -90,9 +90,8 @@ struct Shape;
  * @defgroup ThorVG ThorVG
  * @brief ThorVG classes and enumerations providing C++ APIs.
  *
- *  @note Memory allocation failure is not guaranteed to be recoverable:
- *        functions declared \c noexcept may terminate the process instead of returning a failure value.
- *        Do not rely on \c nullptr or @ref Result::FailedAllocation unless the individual API documents it.
+ *  @note Memory allocation failure is reported by throwing std::bad_alloc.
+ *        Callers that need to recover must catch std::bad_alloc.
  * \{
  */
 
@@ -447,7 +446,7 @@ struct TVG_API Paint
      *
      * @since 1.0
     */
-    const Paint* parent() const noexcept;
+    const Paint* parent() const;
 
     /**
      * @brief Sets the visibility of the Paint object.
@@ -468,7 +467,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    Result visible(bool on) noexcept;
+    Result visible(bool on);
 
     /**
      * @brief Sets the angle by which the object is rotated.
@@ -481,7 +480,7 @@ struct TVG_API Paint
      * @retval Result::InsufficientCondition in case a custom transform is applied.
      * @see Paint::transform()
      */
-    Result rotate(float degree) noexcept;
+    Result rotate(float degree);
 
     /**
      * @brief Sets the scale value of the object.
@@ -491,7 +490,7 @@ struct TVG_API Paint
      * @retval Result::InsufficientCondition in case a custom transform is applied.
      * @see Paint::transform()
      */
-    Result scale(float factor) noexcept;
+    Result scale(float factor);
 
     /**
      * @brief Sets the values by which the object is moved in a two-dimensional space.
@@ -505,7 +504,7 @@ struct TVG_API Paint
      * @retval Result::InsufficientCondition in case a custom transform is applied.
      * @see Paint::transform()
      */
-    Result translate(float x, float y) noexcept;
+    Result translate(float x, float y);
 
     /**
      * @brief Sets the matrix of the affine transformation for the object.
@@ -514,7 +513,7 @@ struct TVG_API Paint
      *
      * @param[in] m The 3x3 augmented matrix.
      */
-    Result transform(const Matrix& m) noexcept;
+    Result transform(const Matrix& m);
 
     /**
      * @brief Gets the matrix of the affine transformation of the object.
@@ -526,7 +525,7 @@ struct TVG_API Paint
      *
      * @since 0.4
      */
-    Matrix& transform() noexcept;
+    Matrix& transform();
 
     /**
      * @brief Sets the opacity of the object.
@@ -535,7 +534,7 @@ struct TVG_API Paint
      *
      * @note Setting the opacity with this API may require multiple render pass for composition. It is recommended to avoid changing the opacity if possible.
      */
-    Result opacity(uint8_t o) noexcept;
+    Result opacity(uint8_t o);
 
     /**
      * @brief Sets the masking target object and the masking method.
@@ -546,7 +545,7 @@ struct TVG_API Paint
      * @retval Result::InsufficientCondition if the target has already belonged to another paint.
      * @retval Result::InvalidArguments @p method equals @c MaskMethod::None and @p target is not @c nullptr.
      */
-    Result mask(Paint* target, MaskMethod method) noexcept;
+    Result mask(Paint* target, MaskMethod method);
 
     /**
      * @brief Clip the drawing region of the paint object.
@@ -561,7 +560,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    Result clip(Shape* clipper) noexcept;
+    Result clip(Shape* clipper);
 
     /**
      * @brief Sets the blending method for the paint object.
@@ -574,7 +573,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    Result blend(BlendMethod method) noexcept;
+    Result blend(BlendMethod method);
 
     /**
      * @brief Retrieves the object-oriented bounding box (OBB) of the paint object in canvas space.
@@ -595,7 +594,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    Result bounds(Point* pt4) noexcept;
+    Result bounds(Point* pt4);
 
     /**
      * @brief Retrieves the axis-aligned bounding box (AABB) of the paint object in canvas space.
@@ -616,7 +615,7 @@ struct TVG_API Paint
      * @see Paint::bounds(Point* pt4)
      * @see Canvas::update()
      */
-    Result bounds(float* x, float* y, float* w, float* h) noexcept;
+    Result bounds(float* x, float* y, float* w, float* h);
 
     /**
      * @brief Checks whether a given region intersects the filled area of the paint.
@@ -644,7 +643,7 @@ struct TVG_API Paint
      * @see Paint::visible() const
      * @since 1.0
      */
-    bool intersects(int32_t x, int32_t y, int32_t w = 1, int32_t h = 1) noexcept;
+    bool intersects(int32_t x, int32_t y, int32_t w = 1, int32_t h = 1);
 
     /**
      * @brief Checks whether a given region intersects the filled area of the paint.
@@ -673,7 +672,7 @@ struct TVG_API Paint
      *
      * @since Experimental API
      */
-    bool intersects(int32_t x, int32_t y, int32_t w, int32_t h, bool visibleOnly) noexcept;
+    bool intersects(int32_t x, int32_t y, int32_t w, int32_t h, bool visibleOnly);
 
     /**
      * @brief Duplicates the object.
@@ -682,14 +681,14 @@ struct TVG_API Paint
      *
      * @return The created object when succeed, @c nullptr otherwise.
      */
-    Paint* duplicate() const noexcept;
+    Paint* duplicate() const;
 
     /**
      * @brief Gets the opacity value of the object.
      *
      * @return The opacity value in the range [0 ~ 255], where 0 is completely transparent and 255 is opaque.
      */
-    uint8_t opacity() const noexcept;
+    uint8_t opacity() const;
 
     /**
      * @brief Gets the masking target object and the masking method.
@@ -700,7 +699,7 @@ struct TVG_API Paint
      *
      * @since 0.5
      */
-    MaskMethod mask(const Paint** target) const noexcept;
+    MaskMethod mask(const Paint** target) const;
 
     /**
      * @brief Get the clipper shape of the paint object.
@@ -713,7 +712,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    Shape* clip() const noexcept;
+    Shape* clip() const;
 
     /**
      * @brief Gets the current visibility status of the Paint object.
@@ -725,7 +724,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    bool visible() const noexcept;
+    bool visible() const;
 
     /**
      * @brief Increment the reference count for the Paint instance.
@@ -741,7 +740,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    uint16_t ref() noexcept;
+    uint16_t ref();
 
     /**
      * @brief Decrement the reference count for the Paint instance.
@@ -758,7 +757,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    uint16_t unref(bool free = true) noexcept;
+    uint16_t unref(bool free = true);
 
     /**
      * @brief Retrieve the current reference count of the Paint instance.
@@ -772,7 +771,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    uint16_t refCnt() const noexcept;
+    uint16_t refCnt() const;
 
     /**
      * @brief Returns the ID value of this class.
@@ -783,7 +782,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    virtual Type type() const noexcept = 0;
+    virtual Type type() const = 0;
 
     /**
      * @brief Unique ID of this instance.
@@ -813,7 +812,7 @@ struct TVG_API Paint
      *
      * @since 1.0
      */
-    static void rel(Paint* paint) noexcept;
+    static void rel(Paint* paint);
 
     _TVG_PUBLIC_DTOR_PIMPL(Paint);
 };
@@ -852,14 +851,14 @@ struct TVG_API Fill
      * @param[in] colorStops An array of ColorStop data structure.
      * @param[in] cnt The count of the @p colorStops array equal to the colors number used in the gradient.
      */
-    Result colorStops(const ColorStop* colorStops, uint32_t cnt) noexcept;
+    Result colorStops(const ColorStop* colorStops, uint32_t cnt);
 
     /**
      * @brief Sets the FillSpread value, which specifies how to fill the area outside the gradient bounds.
      *
      * @param[in] s The FillSpread value.
      */
-    Result spread(FillSpread s) noexcept;
+    Result spread(FillSpread s);
 
     /**
      * @brief Sets the matrix of the affine transformation for the gradient fill.
@@ -868,7 +867,7 @@ struct TVG_API Fill
      *
      * @param[in] m The 3x3 augmented matrix.
      */
-    Result transform(const Matrix& m) noexcept;
+    Result transform(const Matrix& m);
 
     /**
      * @brief Gets the parameters of the colors of the gradient, their position and number.
@@ -877,14 +876,14 @@ struct TVG_API Fill
      *
      * @return The number of colors used in the gradient. This value corresponds to the length of the @p colorStops array.
      */
-    uint32_t colorStops(const ColorStop** colorStops = nullptr) const noexcept;
+    uint32_t colorStops(const ColorStop** colorStops = nullptr) const;
 
     /**
      * @brief Gets the FillSpread value of the fill.
      *
      * @return The FillSpread value of this Fill.
      */
-    FillSpread spread() const noexcept;
+    FillSpread spread() const;
 
     /**
      * @brief Gets the matrix of the affine transformation of the gradient fill.
@@ -893,7 +892,7 @@ struct TVG_API Fill
      *
      * @return The augmented transformation matrix.
      */
-    Matrix& transform() const noexcept;
+    Matrix& transform() const;
 
     /**
      * @brief Creates a copy of the Fill object.
@@ -902,7 +901,7 @@ struct TVG_API Fill
      *
      * @return A copied Fill object when succeed, @c nullptr otherwise.
      */
-    Fill* duplicate() const noexcept;
+    Fill* duplicate() const;
 
     /**
      * @brief Returns the ID value of this class.
@@ -913,7 +912,7 @@ struct TVG_API Fill
      *
      * @since 1.0
      */
-    virtual Type type() const noexcept = 0;
+    virtual Type type() const = 0;
 
     _TVG_PROTECTED_CTOR_PIMPL(Fill);
 };
@@ -943,7 +942,7 @@ struct TVG_API Canvas
      * @warning This is read-only. Do not modify the list.
      * @note 1.0
      */
-    const std::list<Paint*>& paints() const noexcept;
+    const std::list<Paint*>& paints() const;
 
     /**
      * @brief Adds a paint object to the canvas root scene.
@@ -973,7 +972,7 @@ struct TVG_API Canvas
      *
      * @since 1.0
      */
-    Result add(Paint* target, Paint* at = nullptr) noexcept;
+    Result add(Paint* target, Paint* at = nullptr);
 
     /**
      * @brief Removes a paint object or all paint objects from the root scene.
@@ -990,7 +989,7 @@ struct TVG_API Canvas
      *
      * @since 1.0
      */
-    Result remove(Paint* paint = nullptr) noexcept;
+    Result remove(Paint* paint = nullptr);
 
     /**
      * @brief Requests the canvas to update modified paint objects in preparation for rendering.
@@ -1007,7 +1006,7 @@ struct TVG_API Canvas
      *
      * @see Canvas::sync()
      */
-    Result update() noexcept;
+    Result update();
 
     /**
      * @brief Requests the canvas to render the Paint objects.
@@ -1027,7 +1026,7 @@ struct TVG_API Canvas
      * @see Canvas::sync()
      * @see Canvas::update()
      */
-    Result draw(bool clear = false) noexcept;
+    Result draw(bool clear = false);
 
     /**
      * @brief Sets the drawing region of the canvas.
@@ -1055,7 +1054,7 @@ struct TVG_API Canvas
      * @note When the target is reset, the viewport will also be reset to match the target size.
      * @since 0.15
      */
-    Result viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept;
+    Result viewport(int32_t x, int32_t y, int32_t w, int32_t h);
 
     /**
      * @brief Guarantees that drawing task is finished.
@@ -1065,7 +1064,7 @@ struct TVG_API Canvas
      *
      * @see Canvas::draw()
      */
-    Result sync() noexcept;
+    Result sync();
 
     /**
      * @brief Returns the number of dirty regions of the canvas.
@@ -1078,7 +1077,7 @@ struct TVG_API Canvas
      *
      * @see Canvas::dirtyRegions(Region*, uint32_t)
      */
-    uint32_t dirtyRegions() const noexcept;
+    uint32_t dirtyRegions() const;
 
     /**
      * @brief Retrieves the dirty regions of the canvas.
@@ -1095,7 +1094,7 @@ struct TVG_API Canvas
      *
      * @see Canvas::dirtyRegions()
      */
-    Result dirtyRegions(Region* regions, uint32_t cnt) const noexcept;
+    Result dirtyRegions(Region* regions, uint32_t cnt) const;
 
     _TVG_PUBLIC_DTOR_PIMPL(Canvas);
 };
@@ -1128,7 +1127,7 @@ struct TVG_API LinearGradient : Fill
      * @note In case the first and the second points are equal, an object is filled with a single color using the last color specified in the colorStops().
      * @see Fill::colorStops()
      */
-    Result linear(float x1, float y1, float x2, float y2) noexcept;
+    Result linear(float x1, float y1, float x2, float y2);
 
     /**
      * @brief Gets the linear gradient bounds.
@@ -1142,14 +1141,14 @@ struct TVG_API LinearGradient : Fill
      * @param[out] x2 The horizontal coordinate of the second point used to determine the gradient bounds.
      * @param[out] y2 The vertical coordinate of the second point used to determine the gradient bounds.
      */
-    Result linear(float* x1, float* y1, float* x2, float* y2) const noexcept;
+    Result linear(float* x1, float* y1, float* x2, float* y2) const;
 
     /**
      * @brief Creates a new LinearGradient object.
      *
      * @return A new LinearGradient object.
      */
-    static LinearGradient* gen() noexcept;
+    static LinearGradient* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -1160,7 +1159,7 @@ struct TVG_API LinearGradient : Fill
      *
      * @since 1.0
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     _TVG_PROTECTED_CTOR(LinearGradient);
 };
@@ -1200,7 +1199,7 @@ struct TVG_API RadialGradient : Fill
      * If a focal effect is not desired, simply align the focal point (@p fx and @p fy) with the center of the end circle (@p cx and @p cy)
      * and set the radius (@p fr) to zero. This will result in a uniform gradient without any focal variations.
      */
-    Result radial(float cx, float cy, float r, float fx, float fy, float fr) noexcept;
+    Result radial(float cx, float cy, float r, float fx, float fy, float fr);
 
     /**
      * @brief Gets the radial gradient attributes.
@@ -1214,14 +1213,14 @@ struct TVG_API RadialGradient : Fill
      *
      * @see RadialGradient::radial()
      */
-    Result radial(float* cx, float* cy, float* r, float* fx = nullptr, float* fy = nullptr, float* fr = nullptr) const noexcept;
+    Result radial(float* cx, float* cy, float* r, float* fx = nullptr, float* fy = nullptr, float* fr = nullptr) const;
 
     /**
      * @brief Creates a new RadialGradient object.
      *
      * @return A new RadialGradient object.
      */
-    static RadialGradient* gen() noexcept;
+    static RadialGradient* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -1232,7 +1231,7 @@ struct TVG_API RadialGradient : Fill
      *
      * @since 1.0
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     _TVG_PROTECTED_CTOR(RadialGradient);
 };
@@ -1265,7 +1264,7 @@ struct TVG_API ConicGradient : Fill
      *
      * @see ConicGradient::conic(float* cx, float* cy, float* angle)
      */
-    Result conic(float cx, float cy, float angle = 0.0f) noexcept;
+    Result conic(float cx, float cy, float angle = 0.0f);
 
     /**
      * @brief Gets the conic gradient attributes.
@@ -1276,14 +1275,14 @@ struct TVG_API ConicGradient : Fill
      *
      * @see ConicGradient::conic(float cx, float cy, float angle)
      */
-    Result conic(float* cx, float* cy, float* angle = nullptr) const noexcept;
+    Result conic(float* cx, float* cy, float* angle = nullptr) const;
 
     /**
      * @brief Creates a new ConicGradient object.
      *
      * @return A new ConicGradient object.
      */
-    static ConicGradient* gen() noexcept;
+    static ConicGradient* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -1292,7 +1291,7 @@ struct TVG_API ConicGradient : Fill
      *
      * @return The class type ID of the ConicGradient instance.
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     _TVG_PROTECTED_CTOR(ConicGradient);
 };
@@ -1321,7 +1320,7 @@ struct TVG_API Shape : Paint
      *
      * @note The memory where the path data is stored is not deallocated at this stage to allow for caching.
      */
-    Result reset() noexcept;
+    Result reset();
 
     /**
      * @brief Sets the initial point of the sub-path.
@@ -1331,7 +1330,7 @@ struct TVG_API Shape : Paint
      * @param[in] x The horizontal coordinate of the initial point of the sub-path.
      * @param[in] y The vertical coordinate of the initial point of the sub-path.
      */
-    Result moveTo(float x, float y) noexcept;
+    Result moveTo(float x, float y);
 
     /**
      * @brief Adds a new point to the sub-path, which results in drawing a line from the current point to the given end-point.
@@ -1343,7 +1342,7 @@ struct TVG_API Shape : Paint
      *
      * @note In case this is the first command in the path, it corresponds to the moveTo() call.
      */
-    Result lineTo(float x, float y) noexcept;
+    Result lineTo(float x, float y);
 
     /**
      * @brief Adds new points to the sub-path, which results in drawing a cubic Bezier curve starting
@@ -1360,7 +1359,7 @@ struct TVG_API Shape : Paint
      *
      * @warning cubicTo must not be the first command in the path. Otherwise, rendering is not guaranteed.
      */
-    Result cubicTo(float cx1, float cy1, float cx2, float cy2, float x, float y) noexcept;
+    Result cubicTo(float cx1, float cy1, float cx2, float cy2, float x, float y);
 
     /**
      * @brief Closes the current sub-path by drawing a line from the current point to the initial point of the sub-path.
@@ -1369,7 +1368,7 @@ struct TVG_API Shape : Paint
      *
      * @note In case the sub-path does not contain any points, this function has no effect.
      */
-    Result close() noexcept;
+    Result close();
 
     /**
      * @brief Appends a rectangle to the path.
@@ -1394,7 +1393,7 @@ struct TVG_API Shape : Paint
      *
      * @note For @p rx and @p ry greater than or equal to the half of @p w and the half of @p h, respectively, the shape become an ellipse.
      */
-    Result appendRect(float x, float y, float w, float h, float rx = 0, float ry = 0, bool cw = true) noexcept;
+    Result appendRect(float x, float y, float w, float h, float rx = 0, float ry = 0, bool cw = true);
 
     /**
      * @brief Appends an ellipse to the path.
@@ -1412,7 +1411,7 @@ struct TVG_API Shape : Paint
      * @param[in] cw Specifies the path direction: @c true for clockwise, @c false for counterclockwise.
      *
      */
-    Result appendCircle(float cx, float cy, float rx, float ry, bool cw = true) noexcept;
+    Result appendCircle(float cx, float cy, float rx, float ry, bool cw = true);
 
     /**
      * @brief Appends a given sub-path to the path.
@@ -1428,7 +1427,7 @@ struct TVG_API Shape : Paint
      *
      * @note The interface is designed for optimal path setting if the caller has a completed path commands already.
      */
-    Result appendPath(const PathCommand* cmds, uint32_t cmdCnt, const Point* pts, uint32_t ptsCnt) noexcept;
+    Result appendPath(const PathCommand* cmds, uint32_t cmdCnt, const Point* pts, uint32_t ptsCnt);
 
     /**
      * @brief Sets the stroke width for the path.
@@ -1443,7 +1442,7 @@ struct TVG_API Shape : Paint
      *
      * @see strokeFill()
      */
-    Result strokeWidth(float width) noexcept;
+    Result strokeWidth(float width);
 
     /**
      * @brief Sets the stroke color for the path.
@@ -1463,7 +1462,7 @@ struct TVG_API Shape : Paint
      * @see strokeWidth()
      * @see strokeFill(Fill* f)
      */
-    Result strokeFill(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept;
+    Result strokeFill(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
 
     /**
      * @brief Sets the gradient fill of the stroke for all of the figures from the path.
@@ -1477,7 +1476,7 @@ struct TVG_API Shape : Paint
      *
      * @see strokeFill(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
      */
-    Result strokeFill(Fill* f) noexcept;
+    Result strokeFill(Fill* f);
 
     /**
      * @brief Sets the dash pattern of the stroke.
@@ -1496,7 +1495,7 @@ struct TVG_API Shape : Paint
      *
      * @since 1.0
      */
-    Result strokeDash(const float* dashPattern, uint32_t cnt, float offset = 0.0f) noexcept;
+    Result strokeDash(const float* dashPattern, uint32_t cnt, float offset = 0.0f);
 
     /**
      * @brief Sets the cap style of the stroke in the open sub-paths.
@@ -1504,7 +1503,7 @@ struct TVG_API Shape : Paint
      * @param[in] cap The cap style value. The initial value is @c StrokeCap::Square.
      *
      */
-    Result strokeCap(StrokeCap cap) noexcept;
+    Result strokeCap(StrokeCap cap);
 
     /**
      * @brief Sets the join style for stroked path segments.
@@ -1514,7 +1513,7 @@ struct TVG_API Shape : Paint
      * @param[in] join The join style value. The initial value is @c StrokeJoin::Bevel.
      *
      */
-    Result strokeJoin(StrokeJoin join) noexcept;
+    Result strokeJoin(StrokeJoin join);
 
     /**
      * @brief Sets the stroke miterlimit.
@@ -1525,7 +1524,7 @@ struct TVG_API Shape : Paint
      * 
      * @since 0.11
      */
-    Result strokeMiterlimit(float miterlimit) noexcept;
+    Result strokeMiterlimit(float miterlimit);
 
     /**
      * @brief Sets the trim of the shape along the defined path segment, allowing control over which part of the shape is visible.
@@ -1539,7 +1538,7 @@ struct TVG_API Shape : Paint
      *
      * @since 1.0
      */
-    Result trimpath(float begin, float end, bool simultaneous = true) noexcept;
+    Result trimpath(float begin, float end, bool simultaneous = true);
 
     /**
      * @brief Sets the solid color for all of the figures from the path.
@@ -1553,7 +1552,7 @@ struct TVG_API Shape : Paint
      *
      * @note Either a solid color or a gradient fill is applied, depending on what was set as last.
      */
-    Result fill(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) noexcept;
+    Result fill(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
 
     /**
      * @brief Sets the gradient fill for all of the figures from the path.
@@ -1564,7 +1563,7 @@ struct TVG_API Shape : Paint
      *
      * @note Either a solid color or a gradient fill is applied, depending on what was set as last.
      */
-    Result fill(Fill* f) noexcept;
+    Result fill(Fill* f);
 
     /**
      * @brief Sets the fill rule for the shape.
@@ -1574,7 +1573,7 @@ struct TVG_API Shape : Paint
      *
      * @param[in] r The fill rule to apply to the shape.
      */
-    Result fillRule(FillRule r) noexcept;
+    Result fillRule(FillRule r);
 
     /**
      * @brief Sets the rendering order of the stroke and the fill.
@@ -1583,7 +1582,7 @@ struct TVG_API Shape : Paint
      *
      * @since 0.10
      */
-    Result order(bool strokeFirst) noexcept;
+    Result order(bool strokeFirst);
 
     /**
      * @brief Retrieves the current path data of the shape.
@@ -1600,14 +1599,14 @@ struct TVG_API Shape : Paint
      * @param[out] ptsCnt Pointer to the variable that receives the number of points in the @p pts array.
      *                    Can be @c nullptr if this information is not needed.
      */
-    Result path(const PathCommand** cmds, uint32_t* cmdsCnt, const Point** pts, uint32_t* ptsCnt) const noexcept;
+    Result path(const PathCommand** cmds, uint32_t* cmdsCnt, const Point** pts, uint32_t* ptsCnt) const;
 
     /**
      * @brief Gets the pointer to the gradient fill of the shape.
      *
      * @return The pointer to the gradient fill of the stroke when succeed, @c nullptr in case no fill was set.
      */
-    const Fill* fill() const noexcept;
+    const Fill* fill() const;
 
     /**
      * @brief Gets the solid color of the shape.
@@ -1618,7 +1617,7 @@ struct TVG_API Shape : Paint
      * @param[out] a The alpha channel value in the range [0 ~ 255], where 0 is completely transparent and 255 is opaque.
      *
      */
-    Result fill(uint8_t* r, uint8_t* g, uint8_t* b, uint8_t* a = nullptr) const noexcept;
+    Result fill(uint8_t* r, uint8_t* g, uint8_t* b, uint8_t* a = nullptr) const;
 
     /**
      * @brief Retrieves the current fill rule used by the shape.
@@ -1629,14 +1628,14 @@ struct TVG_API Shape : Paint
      * @see Shape::fillRule(FillRule r)
      * @return The current FillRule value of the shape.
      */
-    FillRule fillRule() const noexcept;
+    FillRule fillRule() const;
 
     /**
      * @brief Gets the stroke width.
      *
      * @return The stroke width value when succeed, zero if no stroke was set.
      */
-    float strokeWidth() const noexcept;
+    float strokeWidth() const;
 
     /**
      * @brief Gets the color of the shape's stroke.
@@ -1647,14 +1646,14 @@ struct TVG_API Shape : Paint
      * @param[out] a The alpha channel value in the range [0 ~ 255], where 0 is completely transparent and 255 is opaque.
      *
      */
-    Result strokeFill(uint8_t* r, uint8_t* g, uint8_t* b, uint8_t* a = nullptr) const noexcept;
+    Result strokeFill(uint8_t* r, uint8_t* g, uint8_t* b, uint8_t* a = nullptr) const;
 
     /**
      * @brief Gets the pointer to the gradient fill of the stroke.
      *
      * @return The pointer to the gradient fill of the stroke when succeed, @c nullptr otherwise.
      */
-    const Fill* strokeFill() const noexcept;
+    const Fill* strokeFill() const;
 
     /**
      * @brief Gets the dash pattern of the stroke.
@@ -1666,21 +1665,21 @@ struct TVG_API Shape : Paint
      *
      * @since 1.0
      */
-    uint32_t strokeDash(const float** dashPattern, float* offset = nullptr) const noexcept;
+    uint32_t strokeDash(const float** dashPattern, float* offset = nullptr) const;
 
     /**
      * @brief Gets the cap style used for stroking the path.
      *
      * @return The cap style value of the stroke.
      */
-    StrokeCap strokeCap() const noexcept;
+    StrokeCap strokeCap() const;
 
     /**
      * @brief Gets the join style value used for stroking the path.
      *
      * @return The join style value of the stroke.
      */
-    StrokeJoin strokeJoin() const noexcept;
+    StrokeJoin strokeJoin() const;
 
     /**
      * @brief Gets the stroke miterlimit.
@@ -1689,7 +1688,7 @@ struct TVG_API Shape : Paint
      *
      * @since 0.11
      */
-    float strokeMiterlimit() const noexcept;
+    float strokeMiterlimit() const;
 
     /**
      * @brief Creates a new Shape object.
@@ -1701,7 +1700,7 @@ struct TVG_API Shape : Paint
      *
      * @see Paint::rel()
      */
-    static Shape* gen() noexcept;
+    static Shape* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -1712,7 +1711,7 @@ struct TVG_API Shape : Paint
      *
      * @since 1.0
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     _TVG_PROTECTED_CTOR(Shape);
 };
@@ -1746,7 +1745,7 @@ struct TVG_API Picture : Paint
      * @note The Load behavior can be asynchronous if the assigned thread number is greater than zero.
      * @see Initializer::init()
      */
-    Result load(const char* filename) noexcept;
+    Result load(const char* filename);
 
     /**
      * @brief Loads a picture data from a memory block of a given size.
@@ -1770,7 +1769,7 @@ struct TVG_API Picture : Paint
      * @note If you are unsure about the MIME type, you can provide an empty value like @c nullptr, and thorvg will attempt to figure it out.
      * @since 0.5
      */
-    Result load(const char* data, uint32_t size, const char* mimeType, const char* rpath = nullptr, bool copy = false) noexcept;
+    Result load(const char* data, uint32_t size, const char* mimeType, const char* rpath = nullptr, bool copy = false);
 
     /**
      * @brief Resizes the picture content to the given width and height.
@@ -1782,7 +1781,7 @@ struct TVG_API Picture : Paint
      * @param[in] h A new height of the image in pixels.
      *
      */
-    Result size(float w, float h) noexcept;
+    Result size(float w, float h);
 
     /**
      * @brief Gets the size of the image.
@@ -1791,7 +1790,7 @@ struct TVG_API Picture : Paint
      * @param[out] h The height of the image in pixels.
      *
      */
-    Result size(float* w, float* h) const noexcept;
+    Result size(float* w, float* h) const;
 
     /**
      * @brief Sets the normalized origin point of the Picture object.
@@ -1821,7 +1820,7 @@ struct TVG_API Picture : Paint
      *
      * @since 1.0
      */
-    Result origin(float x, float y) noexcept;
+    Result origin(float x, float y);
 
     /**
      * @brief Gets the normalized origin point of the Picture object.
@@ -1835,7 +1834,7 @@ struct TVG_API Picture : Paint
      * @see origin()
      * @since 1.0
      */
-    Result origin(float* x, float* y) const noexcept;
+    Result origin(float* x, float* y) const;
 
     /**
      * @brief Loads raw image data in a specific format from a memory block of the given size.
@@ -1857,7 +1856,7 @@ struct TVG_API Picture : Paint
      * @deprecated Use Picture::load(const uint32_t*, uint32_t, uint32_t, uint32_t, ColorSpace, bool)
      * @since 0.9
      */
-    TVG_DEPRECATED Result load(const uint32_t* data, uint32_t w, uint32_t h, ColorSpace cs, bool copy = false) noexcept;
+    TVG_DEPRECATED Result load(const uint32_t* data, uint32_t w, uint32_t h, ColorSpace cs, bool copy = false);
 
     /**
      * @brief Loads raw image data from memory.
@@ -1873,7 +1872,7 @@ struct TVG_API Picture : Paint
      * @warning Transferred memory must be allocated with malloc() or a compatible allocator.
      * @since 1.2
      */
-    Result load(const uint32_t* data, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs, bool userOwned = false) noexcept;
+    Result load(const uint32_t* data, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs, bool userOwned = false);
 
     /**
      * @brief Sets the asset resolver callback for external images and fonts.
@@ -1900,7 +1899,7 @@ struct TVG_API Picture : Paint
      *
      * @note Experimental API
      */
-    Result resolver(std::function<bool(Paint* paint, const char* src, void* data)> func, void* data, bool fallback = true) noexcept;
+    Result resolver(std::function<bool(Paint* paint, const char* src, void* data)> func, void* data, bool fallback = true);
 
     /**
      * @brief Sets the image filtering method for rendering this picture.
@@ -1915,7 +1914,7 @@ struct TVG_API Picture : Paint
      * @see FilterMethod
      * @since 1.1
      */
-    Result filter(FilterMethod method) noexcept;
+    Result filter(FilterMethod method);
 
     /**
      * @brief Retrieve a Paint object from the Picture scene by its unique ID.
@@ -1933,7 +1932,7 @@ struct TVG_API Picture : Paint
      *
      * @since 1.0
      */
-    const Paint* paint(uint32_t id) noexcept;
+    const Paint* paint(uint32_t id);
 
     /**
      * @brief Creates a new Picture object.
@@ -1945,7 +1944,7 @@ struct TVG_API Picture : Paint
      *
      * @see Paint::rel()
      */
-    static Picture* gen() noexcept;
+    static Picture* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -1956,7 +1955,7 @@ struct TVG_API Picture : Paint
      *
      * @since 1.0
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     /**
      * @brief Enable or disable accessible mode for a Picture.
@@ -2021,7 +2020,7 @@ struct TVG_API Scene : Paint
      *
      * @since 1.0
      */
-    Result add(Paint* target, Paint* at = nullptr) noexcept;
+    Result add(Paint* target, Paint* at = nullptr);
 
     /**
      * @brief Returns the list of paints currently held by the Scene.
@@ -2034,7 +2033,7 @@ struct TVG_API Scene : Paint
      * @warning This is read-only. Do not modify the list.
      * @since 1.0
      */
-    const std::list<Paint*>& paints() const noexcept;
+    const std::list<Paint*>& paints() const;
 
     /**
      * @brief Removes a paint object or all paint objects from the scene.
@@ -2051,7 +2050,7 @@ struct TVG_API Scene : Paint
      *
      * @since 1.0
      */
-    Result remove(Paint* paint = nullptr) noexcept;
+    Result remove(Paint* paint = nullptr);
 
     /**
      * @brief Add a post-processing effect to the scene.
@@ -2072,7 +2071,7 @@ struct TVG_API Scene : Paint
      *
      * @since 1.0
      */
-    Result add(SceneEffect effect, ...) noexcept;
+    Result add(SceneEffect effect, ...);
 
     /**
      * @brief Creates a new Scene object.
@@ -2084,7 +2083,7 @@ struct TVG_API Scene : Paint
      *
      * @see Paint::rel()
      */
-    static Scene* gen() noexcept;
+    static Scene* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -2095,7 +2094,7 @@ struct TVG_API Scene : Paint
      *
      * @since 1.0
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     _TVG_PROTECTED_CTOR(Scene);
 };
@@ -2130,7 +2129,7 @@ struct TVG_API Text : Paint
      *
      * @since 1.0
      */
-    Result font(const char* name) noexcept;
+    Result font(const char* name);
 
     /**
      * @brief Sets the font size for the text.
@@ -2150,7 +2149,7 @@ struct TVG_API Text : Paint
      *
      * @since 1.0
      */
-    Result size(float size) noexcept;
+    Result size(float size);
 
     /**
      * @brief Assigns the given unicode text to be rendered.
@@ -2163,7 +2162,7 @@ struct TVG_API Text : Paint
      * @see Text::text()
      * @since 1.0
      */
-    Result text(const char* text) noexcept;
+    Result text(const char* text);
 
     /**
      * @brief Returns the currently assigned unicode text.
@@ -2176,7 +2175,7 @@ struct TVG_API Text : Paint
      * @see Text::text(const char* text)
      * @note Experimental API
      */
-    const char* text() const noexcept;
+    const char* text() const;
 
     /**
      * @brief Sets text alignment or anchor per axis.
@@ -2192,7 +2191,7 @@ struct TVG_API Text : Paint
      *
      * @see layout()
      */
-    Result align(float x, float y) noexcept;
+    Result align(float x, float y);
 
     /**
      * @brief Sets the virtual layout box (constraints) for the text.
@@ -2210,7 +2209,7 @@ struct TVG_API Text : Paint
      * @see align()
      * @see spacing()
      */
-    Result layout(float w, float h) noexcept;
+    Result layout(float w, float h);
 
     /**
      * @brief Sets the text wrapping mode for this text object.
@@ -2225,7 +2224,7 @@ struct TVG_API Text : Paint
      * @see Text::lines()
      * @since 1.0
      */
-    Result wrap(TextWrap mode) noexcept;
+    Result wrap(TextWrap mode);
 
     /**
      * @brief Returns the number of text lines.
@@ -2239,7 +2238,7 @@ struct TVG_API Text : Paint
      * @see Text::wrap()
      * @since 1.1
      */
-    uint32_t lines() noexcept;
+    uint32_t lines();
 
     /**
      * @brief Apply an italic (slant) transformation to the text.
@@ -2261,7 +2260,7 @@ struct TVG_API Text : Paint
      *
      * @since 1.0
      */
-    Result italic(float shear = 0.18f) noexcept;
+    Result italic(float shear = 0.18f);
 
     /**
      * @brief Sets an outline (stroke) around the text object.
@@ -2279,7 +2278,7 @@ struct TVG_API Text : Paint
      *
      * @since 1.0
      */
-    Result outline(float width, uint8_t r, uint8_t g, uint8_t b) noexcept;
+    Result outline(float width, uint8_t r, uint8_t g, uint8_t b);
 
     /**
      * @brief Sets the text color.
@@ -2293,7 +2292,7 @@ struct TVG_API Text : Paint
      *
      * @since 0.15
      */
-    Result fill(uint8_t r, uint8_t g, uint8_t b) noexcept;
+    Result fill(uint8_t r, uint8_t g, uint8_t b);
 
     /**
      * @brief Sets the gradient fill for all of the figures from the text.
@@ -2307,7 +2306,7 @@ struct TVG_API Text : Paint
      *
      * @since 0.15
      */
-    Result fill(Fill* f) noexcept;
+    Result fill(Fill* f);
 
     /**
      * @brief Set the spacing scale factors for text layout.
@@ -2329,7 +2328,7 @@ struct TVG_API Text : Paint
      *
      * @since 1.0
      */
-    Result spacing(float letter, float line) noexcept;
+    Result spacing(float letter, float line);
 
     /**
      * @brief Retrieves the layout metrics of the text object.
@@ -2347,7 +2346,7 @@ struct TVG_API Text : Paint
      * @see TextMetrics
      * @note Experimental API
      */
-    Result metrics(TextMetrics& metrics) const noexcept;
+    Result metrics(TextMetrics& metrics) const;
 
     /**
      * @brief Retrieves the layout metrics of a glyph in the text object.
@@ -2372,7 +2371,7 @@ struct TVG_API Text : Paint
      * @note Currently, ThorVG only supports horizontal text layout.
      * @note Experimental API
      */
-    Result metrics(const char* ch, GlyphMetrics& metrics, const char** next = nullptr) const noexcept;
+    Result metrics(const char* ch, GlyphMetrics& metrics, const char** next = nullptr) const;
 
     /**
      * @brief Retrieves the number of glyphs in the laid-out text.
@@ -2385,7 +2384,7 @@ struct TVG_API Text : Paint
      * @see Text::text()
      * @note Experimental API
      */
-    uint32_t length() const noexcept;
+    uint32_t length() const;
 
     /**
      * @brief Loads a scalable font data (ttf/otf) from a file.
@@ -2403,7 +2402,7 @@ struct TVG_API Text : Paint
      *
      * @since 0.15
      */
-    static Result load(const char* filename) noexcept;
+    static Result load(const char* filename);
 
     /**
      * @brief Loads a scalable font data (ttf/otf) from a memory block of a given size.
@@ -2430,7 +2429,7 @@ struct TVG_API Text : Paint
      *
      * @since 0.15
      */
-    static Result load(const char* name, const char* data, uint32_t size, const char* mimeType = "ttf", bool copy = false) noexcept;
+    static Result load(const char* name, const char* data, uint32_t size, const char* mimeType = "ttf", bool copy = false);
 
     /**
      * @brief Unloads the specified scalable font data (TTF) that was previously loaded.
@@ -2446,7 +2445,7 @@ struct TVG_API Text : Paint
      * 
      * @since 0.15
      */
-    static Result unload(const char* filename) noexcept;
+    static Result unload(const char* filename);
 
     /**
      * @brief Creates a new Text object.
@@ -2460,7 +2459,7 @@ struct TVG_API Text : Paint
      *
      * @since 0.15
      */
-    static Text* gen() noexcept;
+    static Text* gen();
 
     /**
      * @brief Returns the ID value of this class.
@@ -2471,7 +2470,7 @@ struct TVG_API Text : Paint
      *
      * @since 1.0
      */
-    Type type() const noexcept override;
+    Type type() const override;
 
     _TVG_PROTECTED_CTOR(Text);
 };
@@ -2508,7 +2507,7 @@ struct TVG_API SwCanvas final : Canvas
      * @see Canvas::viewport()
      * @see Canvas::sync()
      */
-    Result target(uint32_t* buffer, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs) noexcept;
+    Result target(uint32_t* buffer, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs);
 
     /**
      * @brief Creates a new SwCanvas object with optional rendering engine settings.
@@ -2522,7 +2521,7 @@ struct TVG_API SwCanvas final : Canvas
      *
      * @see enum EngineOption
      */
-    static SwCanvas* gen(EngineOption op = EngineOption::Default) noexcept;
+    static SwCanvas* gen(EngineOption op = EngineOption::Default);
 
     _TVG_PROTECTED_CTOR(SwCanvas);
 };
@@ -2564,7 +2563,7 @@ struct TVG_API GlCanvas final : Canvas
      *
      * @since 1.0
     */
-    Result target(void* display, void* surface, void* context, int32_t id, uint32_t w, uint32_t h, ColorSpace cs) noexcept;
+    Result target(void* display, void* surface, void* context, int32_t id, uint32_t w, uint32_t h, ColorSpace cs);
 
     /**
      * @brief Creates a new OpenGL/ES Canvas object with optional rendering engine settings.
@@ -2582,7 +2581,7 @@ struct TVG_API GlCanvas final : Canvas
      *
      * @since 1.0
      */
-    static GlCanvas* gen(EngineOption op = EngineOption::Default) noexcept;
+    static GlCanvas* gen(EngineOption op = EngineOption::Default);
 
     _TVG_PROTECTED_CTOR(GlCanvas);
 };
@@ -2636,7 +2635,7 @@ struct TVG_API WgCanvas final : Canvas
      *
      * @since 1.0
      */
-    Result target(void* device, void* instance, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type = 0) noexcept;
+    Result target(void* device, void* instance, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type = 0);
 
     /**
      * @brief Sets the drawing target for the rasterization.
@@ -2657,7 +2656,7 @@ struct TVG_API WgCanvas final : Canvas
      * @note @c ColorSpace::XBGR8888 selects opaque surface composition and ignores output alpha. This format requires @p type to be @c 0.
      * @note Experimental API
      */
-    Result target(const Context& context, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type = 0) noexcept;
+    Result target(const Context& context, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type = 0);
 
     /**
      * @brief Creates a new WebGPU Canvas object with optional rendering engine settings.
@@ -2675,7 +2674,7 @@ struct TVG_API WgCanvas final : Canvas
      *
      * @since 1.0
      */
-    static WgCanvas* gen(EngineOption op = EngineOption::Default) noexcept;
+    static WgCanvas* gen(EngineOption op = EngineOption::Default);
 
     _TVG_PROTECTED_CTOR(WgCanvas);
 };
@@ -2707,7 +2706,7 @@ struct TVG_API Initializer final
      *
      * @see Initializer::term()
      */
-    static Result init(uint32_t threads = 0) noexcept;
+    static Result init(uint32_t threads = 0);
 
     /**
      * @brief Terminates the ThorVG engine.
@@ -2723,7 +2722,7 @@ struct TVG_API Initializer final
      *
      * @see Initializer::init()
      */
-    static Result term() noexcept;
+    static Result term();
 
     /**
      * @brief Retrieves the version of the TVG engine.
@@ -2736,7 +2735,7 @@ struct TVG_API Initializer final
      *
      * @since 0.15
      */
-    static const char* version(uint32_t* major, uint32_t* minor, uint32_t* micro) noexcept;
+    static const char* version(uint32_t* major, uint32_t* minor, uint32_t* micro);
 
     _TVG_DISABLE_INST(Initializer);
 };
@@ -2767,7 +2766,7 @@ struct TVG_API Animation
      *
      * @see totalFrame()
      */
-    Result frame(float no) noexcept;
+    Result frame(float no);
 
     /**
      * @brief Retrieves a picture instance associated with this animation instance.
@@ -2780,7 +2779,7 @@ struct TVG_API Animation
      *
      * @warning The picture instance is owned by Animation. It should not be deleted manually.
      */
-    Picture* picture() const noexcept;
+    Picture* picture() const;
 
     /**
      * @brief Retrieves the current frame number of the animation.
@@ -2792,7 +2791,7 @@ struct TVG_API Animation
      * @see Animation::frame()
      * @see Animation::totalFrame()
      */
-    float curFrame() const noexcept;
+    float curFrame() const;
 
     /**
      * @brief Retrieves the total number of frames in the animation.
@@ -2802,7 +2801,7 @@ struct TVG_API Animation
      * @note Frame numbering starts from 0.
      * @note If the Picture is not properly configured, this function will return 0.
      */
-    float totalFrame() const noexcept;
+    float totalFrame() const;
 
     /**
      * @brief Retrieves the duration of the animation in seconds.
@@ -2811,7 +2810,7 @@ struct TVG_API Animation
      *
      * @note If the Picture is not properly configured, this function will return 0.
      */
-    float duration() const noexcept;
+    float duration() const;
 
     /**
      * @brief Specifies the playback segment of the animation.
@@ -2836,7 +2835,7 @@ struct TVG_API Animation
      *
      * @since 1.0
      */
-    Result segment(float begin, float end) noexcept;
+    Result segment(float begin, float end);
 
     /**
      * @brief Gets the current segment range information.
@@ -2849,14 +2848,14 @@ struct TVG_API Animation
      *
      * @since 1.0
      */
-    Result segment(float* begin, float* end = nullptr) noexcept;
+    Result segment(float* begin, float* end = nullptr);
 
     /**
      * @brief Creates a new Animation object.
      *
      * @return A new Animation object.
      */
-    static Animation* gen() noexcept;
+    static Animation* gen();
 
     _TVG_PUBLIC_DTOR_PIMPL(Animation);
 };
@@ -2889,7 +2888,7 @@ struct TVG_API Saver
      *
      * @since 1.0
      */
-    Result background(Paint* paint) noexcept;
+    Result background(Paint* paint);
 
     /**
      * @brief Exports the given @p paint data to the given @p path
@@ -2911,7 +2910,7 @@ struct TVG_API Saver
      *
      * @since 0.5
      */
-    Result save(Paint* paint, const char* filename, uint32_t quality = 100) noexcept;
+    Result save(Paint* paint, const char* filename, uint32_t quality = 100);
 
     /**
      * @brief Export the provided animation data to the specified file path.
@@ -2934,7 +2933,7 @@ struct TVG_API Saver
      *
      * @since 1.0
      */
-    Result save(Animation* animation, const char* filename, uint32_t quality = 100, uint32_t fps = 0) noexcept;
+    Result save(Animation* animation, const char* filename, uint32_t quality = 100, uint32_t fps = 0);
 
     /**
      * @brief Guarantees that the saving task is finished.
@@ -2948,7 +2947,7 @@ struct TVG_API Saver
      *
      * @since 0.5
      */
-    Result sync() noexcept;
+    Result sync();
 
     /**
      * @brief Creates a new Saver object.
@@ -2957,7 +2956,7 @@ struct TVG_API Saver
      *
      * @since 0.5
      */
-    static Saver* gen() noexcept;
+    static Saver* gen();
 
     _TVG_PUBLIC_DTOR(Saver);
 };
@@ -2987,7 +2986,7 @@ struct TVG_API Accessor
      *
      * @since 1.0
      */
-    Result set(Paint* paint, std::function<bool(const Paint* paint, void* data)> func, void* data) noexcept;
+    Result set(Paint* paint, std::function<bool(const Paint* paint, void* data)> func, void* data);
 
     /**
      * @brief Generate a unique ID (hash key) from a given name.
@@ -3004,7 +3003,7 @@ struct TVG_API Accessor
      *
      * @since 1.0
      */
-    static uint32_t id(const char* name) noexcept;
+    static uint32_t id(const char* name);
 
     /**
      * @brief Retrieve the original name string from a given unique ID.
@@ -3026,14 +3025,14 @@ struct TVG_API Accessor
      * @note This function is only available within Accessor callbacks registered via @ref Accessor::set().
      * @since 1.1
      */
-    const char* name(uint32_t id) noexcept;
+    const char* name(uint32_t id);
 
     /**
      * @brief Creates a new Accessor object.
      *
      * @return A new Accessor object.
      */
-    static Accessor* gen() noexcept;
+    static Accessor* gen();
 
     _TVG_PUBLIC_DTOR(Accessor);
 };

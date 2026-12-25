@@ -23,6 +23,7 @@
 
 #include "config.h"
 #include <cmath>
+#include <algorithm>
 #include "tvgCommon.h"
 #include "tvgMath.h"
 #include "tvgStr.h"
@@ -78,28 +79,8 @@ float toFloat(const char *str, char **end)
         iter++;
     }
 
-    if (tolower(*iter) == 'i') {
-        if ((tolower(*(iter + 1)) == 'n') && (tolower(*(iter + 2)) == 'f')) iter += 3;
-        else goto error;
-
-        if (tolower(*(iter)) == 'i') {
-            if ((tolower(*(iter + 1)) == 'n') && (tolower(*(iter + 2)) == 'i') && (tolower(*(iter + 3)) == 't') &&
-                (tolower(*(iter + 4)) == 'y'))
-                iter += 5;
-            else goto error;
-        }
-        if (end) *end = (char *) (iter);
-        return (minus == -1) ? -INFINITY : INFINITY;
-    }
-
-    if (tolower(*iter) == 'n') {
-        if ((tolower(*(iter + 1)) == 'a') && (tolower(*(iter + 2)) == 'n')) iter += 3;
-        else goto error;
-
-        if (end) *end = (char *) (iter);
-        return (minus == -1) ? -NAN : NAN;
-    }
-
+    //Local change: INF and NAN are no numbers in SVG, and the renderer does not
+    //end on them. The same goes for the huge values that lead to them, so clamp.
     //Optional: integer part before dot
     if (isdigit(*iter)) {
         for (; isdigit(*iter); iter++) {
@@ -161,7 +142,8 @@ float toFloat(const char *str, char **end)
         if (isdigit(*iter)) {
             while (*iter == '0') iter++;
             for (; isdigit(*iter); iter++) {
-                exponentPart = exponentPart * 10U + static_cast<unsigned int>(*iter - '0');
+                //Local change: the limit, as the loops below take this many steps
+                exponentPart = std::min(exponentPart * 10U + static_cast<unsigned int>(*iter - '0'), 100U);
             }
         } else if (!isdigit(*(a - 1))) {
             a = str;
@@ -199,11 +181,7 @@ success:
     if (end) *end = (char *)a;
     if (!std::isfinite(val)) return 0.0f;
 
-    return minus * val;
-
-error:
-    if (end) *end = (char *)str;
-    return 0.0f;
+    return minus * std::fmin(val, 1e9f);
 }
 
 // max: maximum number of characters to copy, size: length of the copied string
@@ -214,8 +192,7 @@ char* duplicate(const char* str, size_t max, uint32_t* size)
         return nullptr;
     }
 
-    auto len = strlen(str);
-    if (len < max) max = len;
+    max = strnlen(str, max);  //Local change: this was the length of all that follows
 
     auto ret = tvg::malloc<char>(max + 1);
     ret[max] = '\0';

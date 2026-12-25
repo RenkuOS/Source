@@ -63,8 +63,9 @@ struct TextImpl : Text
 
     Result text(const char* utf8)
     {
+        auto copy = tvg::duplicate(utf8, SIZE_MAX, &utf8len);  //Local change: first, as it can throw
         tvg::free(this->utf8);
-        this->utf8 = tvg::duplicate(utf8, SIZE_MAX, &utf8len);
+        this->utf8 = copy;
         updated = true;
         impl.mark(RenderUpdateFlag::Path);
 
@@ -216,7 +217,7 @@ struct TextImpl : Text
 
     bool bounds(Point* pt4, const Matrix& m, bool obb)
     {
-        if (!load()) return true;
+        if (!load()) return false;  //Local change: pt4 is not set
         return PAINT(shape)->bounds(pt4, &const_cast<Matrix&>(m), obb);
     }
 
@@ -251,7 +252,7 @@ struct TextImpl : Text
         return nullptr;
     }
 
-    static Result load(const char* name, const char* data, uint32_t size, const char* mimeType, Ownership owner) noexcept
+    static Result load(const char* name, const char* data, uint32_t size, const char* mimeType, Ownership owner)
     {
         if (!name || (size == 0 && data)) return Result::InvalidArguments;
 
