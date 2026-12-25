@@ -607,6 +607,8 @@ UVCCamDevice::SupportsIsochronous()
 status_t
 UVCCamDevice::StartTransfer()
 {
+	// what is still queued belongs to the previous stream
+	static_cast<UVCDeframer*>(fDeframer)->Reset();
 	if (_ProbeCommitFormat() != B_OK || _SelectBestAlternate() != B_OK)
 		return B_ERROR;
 	return CamDevice::StartTransfer();
