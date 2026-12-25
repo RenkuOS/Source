@@ -33,6 +33,7 @@ private:
 		status_t			FindDevice();
 		void				AddDevice(BInputDevice* device);
 		bool				_SelectDevice(const char* name);
+		void				_UpdateListMinSize();
 
 private:
 		BListView*			fDeviceListView;

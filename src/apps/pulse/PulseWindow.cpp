@@ -99,6 +99,29 @@ PulseWindow::MessageReceived(BMessage *message)
 		case PV_QUIT:
 			PostMessage(B_QUIT_REQUESTED);
 			break;
+		case B_FONTS_UPDATED:
+		{
+			// The user interface scale may have changed: the view is laid
+			// out for one, so make it again.
+			Prefs* prefs = ((PulseApp*)be_app)->fPrefs;
+			if (fMode == NORMAL_WINDOW_MODE)
+				prefs->normal_window_rect.OffsetTo(Frame().LeftTop());
+			prefs->ComputeNormalWindowSize();
+			const bool hidden = fNormalPulseView->IsHidden();
+			fNormalPulseView->RemoveSelf();
+			delete fNormalPulseView;
+			fNormalPulseView = new NormalPulseView(
+				prefs->normal_window_rect.OffsetToCopy(B_ORIGIN));
+			AddChild(fNormalPulseView);
+			if (hidden)
+				fNormalPulseView->Hide();
+			else {
+				BRect r = fNormalPulseView->Bounds();
+				ResizeTo(r.Width(), r.Height());
+				MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
+			}
+			break;
+		}
 		case PV_CPU_MENU_ITEM:
 			// Call the correct version based on whose menu sent the message
 			if (fMiniPulseView->IsHidden())
