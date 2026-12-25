@@ -116,6 +116,19 @@ print_type3(const char* format, uint8* pointer)
 }
 
 
+/*!	Returns whether the name of a flattened entry_ref of \a size bytes, if
+	it has one, ends within it: entry_ref_unflatten() reads it up to the
+	NUL.
+*/
+static bool
+ref_name_is_terminated(const uint8* item, uint32 size)
+{
+	const uint32 nameOffset = sizeof(dev_t) + sizeof(ino_t);
+	return size <= nameOffset
+		|| memchr(item + nameOffset, '\0', size - nameOffset) != NULL;
+}
+
+
 static status_t
 handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 	BMessage* reply)
@@ -1368,6 +1381,14 @@ BMessage::_ValidateFieldData(const field_header* field) const
 					return false;
 			}
 		}
+		if (field->type == B_REF_TYPE
+			&& itemSize > sizeof(dev_t) + sizeof(ino_t)) {
+			for (uint32 i = 0; i < field->count; i++) {
+				if (!ref_name_is_terminated(items + (uint64)i * itemSize,
+						itemSize))
+					return false;
+			}
+		}
 		return true;
 	}
 
@@ -1383,6 +1404,9 @@ BMessage::_ValidateFieldData(const field_header* field) const
 			return false;
 		if (field->type == B_STRING_TYPE
 			&& (itemSize == 0 || items[position + itemSize - 1] != '\0'))
+			return false;
+		if (field->type == B_REF_TYPE
+			&& !ref_name_is_terminated(items + position, itemSize))
 			return false;
 		position += itemSize;
 	}

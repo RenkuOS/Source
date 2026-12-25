@@ -8,6 +8,7 @@
 
 #include <string>
 
+#include <Entry.h>
 #include <Message.h>
 
 #include <MessageAdapter.h>
@@ -127,6 +128,21 @@ Truncate(NativeBuffer& buffer)
 }
 
 
+// A flattened native message with an entry_ref whose name doesn't end.
+static std::string
+RefWithoutNul()
+{
+	BMessage message('corr');
+	entry_ref ref(1, 2, "file");
+	message.AddRef("ref", &ref);
+	std::string data(message.FlattenedSize(), '\0');
+	message.Flatten(&data[0], data.size());
+	// the NUL of the name is the last byte of the message
+	data[data.size() - 1] = 'x';
+	return data;
+}
+
+
 template<typename Type>
 static void
 Append(std::string& data, Type value)
@@ -176,6 +192,7 @@ class MessageUnflattenTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(MessageUnflattenTest);
 	CPPUNIT_TEST(Unflatten_Valid_Succeeds);
 	CPPUNIT_TEST(Unflatten_Corrupt_FailsEmpty);
+	CPPUNIT_TEST(FindRef_NameWithoutNul_Fails);
 	CPPUNIT_TEST_SUITE_END();
 
 	// Unflattens \a data, and checks that it fails and leaves no field
@@ -207,6 +224,16 @@ public:
 		CPPUNIT_ASSERT_EQUAL((int32)7, message.GetInt32("first", 0));
 		CPPUNIT_ASSERT_EQUAL(std::string("ab"),
 			std::string(message.GetString("second", "")));
+
+		BMessage refMessage;
+		entry_ref ref(1, 2, "file");
+		CPPUNIT_ASSERT_EQUAL(B_OK, refMessage.AddRef("ref", &ref));
+		std::string flat(refMessage.FlattenedSize(), '\0');
+		CPPUNIT_ASSERT_EQUAL(B_OK, refMessage.Flatten(&flat[0], flat.size()));
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.Unflatten(flat.data(), flat.size()));
+		entry_ref found;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.FindRef("ref", &found));
+		CPPUNIT_ASSERT(found == ref);
 	}
 
 	void Unflatten_Corrupt_FailsEmpty()
@@ -236,6 +263,24 @@ public:
 
 		_CheckFailsEmpty("R5 with a bad second field", R5Buffer(100));
 		_CheckFailsEmpty("R5 with a negative item size", R5Buffer(-1));
+		_CheckFailsEmpty("entry_ref name without NUL", RefWithoutNul());
+	}
+
+	void FindRef_NameWithoutNul_Fails()
+	{
+		// AddData() takes any bytes: the name of this entry_ref runs into
+		// the next field
+		BMessage message;
+		char item[sizeof(dev_t) + sizeof(ino_t) + 3];
+		memset(item, 0, sizeof(item));
+		memcpy(item + sizeof(dev_t) + sizeof(ino_t), "abc", 3);
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			message.AddData("ref", B_REF_TYPE, item, sizeof(item), false));
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.AddString("next", "defg"));
+
+		entry_ref ref;
+		CPPUNIT_ASSERT(message.FindRef("ref", &ref) != B_OK);
+		CPPUNIT_ASSERT(ref.name == NULL);
 	}
 };
 
