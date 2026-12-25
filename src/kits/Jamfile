@@ -33,6 +33,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 		SetVersionScript $(libbe) : libbe_versions ;
 
+		BindFunctionsLocally $(libbe) ;
 		SharedLibrary $(libbe) : :
 			<libbe!$(architecture)>app_kit.o
 			<libbe!$(architecture)>interface_kit.o

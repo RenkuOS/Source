@@ -10,6 +10,7 @@ UseLibraryHeaders iconv ;
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libtextencoding.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libtextencoding.so ] :
 			CharacterSet.cpp
 			CharacterSetRoster.cpp

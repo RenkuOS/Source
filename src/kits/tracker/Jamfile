@@ -23,6 +23,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			filters shortcut_catcher ] ;
 		SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits tracker infowindow ] ;
 
+		BindFunctionsLocally $(libtracker) ;
 		SharedLibrary $(libtracker) :
 			AttributeStream.cpp
 			AttributesView.cpp
