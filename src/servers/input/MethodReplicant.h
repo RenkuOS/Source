@@ -44,6 +44,7 @@ class MethodReplicant : public BView {
 		virtual void MouseUp(BPoint);
 
 		virtual void Draw(BRect);
+		virtual void FrameResized(float width, float height);
 
 		virtual void MessageReceived(BMessage *);
 	private:

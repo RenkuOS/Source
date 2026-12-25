@@ -620,30 +620,42 @@ static IconData kIcons[] = {
 };
 
 
-status_t
-init_tool_bar_icons()
+BBitmap*
+create_tool_bar_icon(uint32 which)
 {
+	if (which >= sizeof(kIcons) / sizeof(IconData))
+		return NULL;
+
 	const BSize toolBarIconsSize = be_control_look->ComposeIconSize(22);
 	const BSize iconRenderSize = be_control_look->ComposeIconSize(32);
 
 	BBitmap bitmap = BBitmap(BRect(BPoint(0, 0), iconRenderSize),
 		B_BITMAP_NO_SERVER_LINK, B_RGBA32);
 
-	for (uint32 i = 0; i < sizeof(kIcons) / sizeof(IconData); i++) {
-		status_t ret = BIconUtils::GetVectorIcon(kIcons[i].data,
-			kIcons[i].size, &bitmap);
-		if (ret != B_OK)
-			return ret;
-		kIcons[i].bitmap = new(std::nothrow) BBitmap(BRect(BPoint(0, 0),
-			toolBarIconsSize), 0, B_RGBA32);
-		if (kIcons[i].bitmap == NULL)
-			return B_NO_MEMORY;
-		ret = kIcons[i].bitmap->InitCheck();
-		if (ret != B_OK)
-			return ret;
+	if (BIconUtils::GetVectorIcon(kIcons[which].data, kIcons[which].size,
+			&bitmap) != B_OK) {
+		return NULL;
+	}
 
-		kIcons[i].bitmap->ImportBits(&bitmap, BPoint(0, 0), BPoint(0, 0),
-			toolBarIconsSize);
+	BBitmap* icon = new(std::nothrow) BBitmap(BRect(BPoint(0, 0),
+		toolBarIconsSize), 0, B_RGBA32);
+	if (icon == NULL || icon->InitCheck() != B_OK) {
+		delete icon;
+		return NULL;
+	}
+
+	icon->ImportBits(&bitmap, BPoint(0, 0), BPoint(0, 0), toolBarIconsSize);
+	return icon;
+}
+
+
+status_t
+init_tool_bar_icons()
+{
+	for (uint32 i = 0; i < sizeof(kIcons) / sizeof(IconData); i++) {
+		kIcons[i].bitmap = create_tool_bar_icon(i);
+		if (kIcons[i].bitmap == NULL)
+			return B_ERROR;
 	}
 
 	// Initializing 14 icons on startup takes about 10ms on a Core2Duo @ 2GHz.
@@ -667,6 +679,15 @@ tool_bar_icon(uint32 which)
 {
 	if (which >= sizeof(kIcons) / sizeof(IconData))
 		return NULL;
-	return kIcons[which].bitmap;
+
+	// Made again at the size of the user interface scale, should it have
+	// changed. Only the thread that creates the windows asks for them.
+	BBitmap*& bitmap = kIcons[which].bitmap;
+	if (bitmap != NULL
+		&& bitmap->Bounds().Size() != be_control_look->ComposeIconSize(22)) {
+		delete bitmap;
+		bitmap = create_tool_bar_icon(which);
+	}
+	return bitmap;
 }
 

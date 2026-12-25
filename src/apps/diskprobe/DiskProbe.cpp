@@ -6,6 +6,7 @@
 
 #include "DiskProbe.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -54,6 +55,8 @@ enum disk_probe_flags {
 	kCaseSensitive	= 0x01,
 		// this flag alone is R5 DiskProbe settings compatible
 	kHexFindMode	= 0x02,
+	kWindowSizeAt100Percent = 0x04,
+		// the window size is at 100%, older settings have it in pixels
 };
 
 
@@ -143,6 +146,16 @@ Settings::Settings()
 		settings.window_frame.bottom = B_LENDIAN_TO_HOST_FLOAT(
 			settings.window_frame.bottom);
 #endif
+		if ((B_LENDIAN_TO_HOST_INT32(settings.flags)
+				& kWindowSizeAt100Percent) != 0) {
+			BRect& frame = settings.window_frame;
+			const float scaling = ui_scale();
+			frame.right = roundf(frame.left
+				+ (frame.Width() + 1) * scaling - 1);
+			frame.bottom = roundf(frame.top
+				+ (frame.Height() + 1) * scaling - 1);
+		}
+
 		// check if the window frame is on screen at all
 		BScreen screen;
 		if (screen.Frame().Contains(settings.window_frame.LeftTop())
@@ -178,7 +191,12 @@ Settings::~Settings()
 
 	disk_probe_settings settings;
 
-	settings.window_frame = fMessage.FindRect("window_frame");
+	// the size at 100%, the position on screen
+	BRect frame = fMessage.FindRect("window_frame");
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+	settings.window_frame = frame;
 #if B_HOST_IS_BENDIAN
 	// settings are saved in little endian
 	settings.window_frame.left = B_HOST_TO_LENDIAN_FLOAT(
@@ -197,7 +215,8 @@ Settings::~Settings()
 		int32(fMessage.FindFloat("font_size") + 0.5f));
 	settings.flags = B_HOST_TO_LENDIAN_INT32(
 		(fMessage.FindBool("case_sensitive") ? kCaseSensitive : 0)
-		| (fMessage.FindInt8("find_mode") == kHexMode ? kHexFindMode : 0));
+		| (fMessage.FindInt8("find_mode") == kHexMode ? kHexFindMode : 0)
+		| kWindowSizeAt100Percent);
 
 	file.Write(&settings, sizeof(settings));
 }

@@ -9,7 +9,10 @@
 
 #include "RepositoriesSettings.h"
 
+#include <math.h>
+
 #include <FindDirectory.h>
+#include <InterfaceDefs.h>
 #include <StringList.h>
 
 #include "constants.h"
@@ -35,6 +38,12 @@ RepositoriesSettings::GetFrame()
 	// Set default off screen so it will center itself
 	if (status != B_OK)
 		frame.Set(-10, -10, 750, 300);
+	if (status != B_OK || settings.GetBool(key_size_at_100_percent)) {
+		// the size is at 100%, older settings have it in pixels
+		const float scaling = ui_scale();
+		frame.right = roundf(frame.left + (frame.Width() + 1) * scaling - 1);
+		frame.bottom = roundf(frame.top + (frame.Height() + 1) * scaling - 1);
+	}
 	return frame;
 }
 
@@ -42,9 +51,15 @@ RepositoriesSettings::GetFrame()
 void
 RepositoriesSettings::SetFrame(BRect frame)
 {
+	// the size at 100%, the position on screen
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings(_ReadFromFile());
 	settings.RemoveData(key_frame);
 	settings.AddRect(key_frame, frame);
+	settings.SetBool(key_size_at_100_percent, true);
 	_SaveToFile(settings);
 }
 

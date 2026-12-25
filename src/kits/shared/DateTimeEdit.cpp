@@ -14,6 +14,8 @@
 
 #include "DateTimeEdit.h"
 
+#include <algorithm>
+
 #include <stdlib.h>
 
 #include <ControlLook.h>
@@ -29,6 +31,40 @@ namespace BPrivate {
 
 
 const uint32 kArrowAreaWidth = 16;
+
+
+/*!	The width of the text control border at the scale: its two lines are
+	each as wide as the control look draws them, the 100% pixel scaled and
+	rounded down.
+*/
+static float
+border_width()
+{
+	return floorf(2 * std::max(1.0f, ui_scale()) + 0.001f);
+}
+
+
+//! The height of a date or time edit with \a view's font.
+static float
+preferred_height(const BView* view)
+{
+	font_height fontHeight;
+	view->GetFontHeight(&fontHeight);
+	float height = ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// at least the height at 100%, scaled, the pixels it covers that is
+		BFont font;
+		view->GetFont(&font);
+		font.SetSize(font.Size() / scale);
+		font.GetHeight(&fontHeight);
+		const float height100
+			= ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+		height = std::max(height, roundf((height100 + 1) * scale) - 1);
+	}
+	return height;
+}
 
 
 TimeEdit::TimeEdit(const char* name, uint32 sections, BMessage* message)
@@ -115,7 +151,7 @@ TimeEdit::DrawSection(uint32 index, BRect bounds, bool hasFocus)
 		fFieldPositions[index * 2 + 1] - fFieldPositions[index * 2]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	FillRect(bounds, B_SOLID_LOW);
 	DrawString(field, point);
@@ -133,7 +169,7 @@ TimeEdit::DrawSeparator(uint32 index, BRect bounds)
 		fFieldPositions[index * 2 + 2] - fFieldPositions[index * 2 + 1]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	DrawString(field, point);
 }
@@ -142,7 +178,7 @@ TimeEdit::DrawSeparator(uint32 index, BRect bounds)
 float
 TimeEdit::SeparatorWidth()
 {
-	return 10.0f;
+	return 10.0f * ui_scale();
 }
 
 
@@ -380,9 +416,7 @@ TimeEdit::_SectionValue(int32 index) const
 float
 TimeEdit::PreferredHeight()
 {
-	font_height fontHeight;
-	GetFontHeight(&fontHeight);
-	return ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+	return preferred_height(this);
 }
 
 
@@ -481,7 +515,7 @@ DateEdit::DrawSection(uint32 index, BRect bounds, bool hasFocus)
 		fFieldPositions[index * 2 + 1] - fFieldPositions[index * 2]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	FillRect(bounds, B_SOLID_LOW);
 	DrawString(field, point);
@@ -502,7 +536,7 @@ DateEdit::DrawSeparator(uint32 index, BRect bounds)
 		fFieldPositions[index * 2 + 2] - fFieldPositions[index * 2 + 1]);
 
 	BPoint point(bounds.LeftBottom());
-	point.y -= bounds.Height() / 2.0 - 6.0;
+	point.y -= bounds.Height() / 2.0 - 6.0 * ui_scale();
 	point.x += (bounds.Width() - StringWidth(field)) / 2;
 	DrawString(field, point);
 }
@@ -528,7 +562,7 @@ DateEdit::MinSectionWidth()
 float
 DateEdit::SeparatorWidth()
 {
-	return 10.0f;
+	return 10.0f * ui_scale();
 }
 
 
@@ -742,9 +776,7 @@ DateEdit::_SectionValue(int32 index) const
 float
 DateEdit::PreferredHeight()
 {
-	font_height fontHeight;
-	GetFontHeight(&fontHeight);
-	return ceilf((fontHeight.ascent + fontHeight.descent) * 1.4);
+	return preferred_height(this);
 }
 
 
@@ -958,8 +990,9 @@ SectionEdit::FocusIndex() const
 BRect
 SectionEdit::SectionArea() const
 {
-	BRect sectionArea = Bounds().InsetByCopy(2, 2);
-	sectionArea.right -= kArrowAreaWidth;
+	const float border = border_width();
+	BRect sectionArea = Bounds().InsetByCopy(border, border);
+	sectionArea.right -= kArrowAreaWidth * ui_scale();
 	return sectionArea;
 }
 
@@ -978,18 +1011,20 @@ SectionEdit::DrawBorder(const BRect& updateRect)
 
 	// draw up/down control
 
-	bounds.left = bounds.right - kArrowAreaWidth;
-	bounds.right = Bounds().right - 2;
-	fUpRect.Set(bounds.left + 3, bounds.top + 2, bounds.right,
-		bounds.bottom / 2.0);
-	fDownRect = fUpRect.OffsetByCopy(0, fUpRect.Height() + 2);
+	float scale = ui_scale();
+	const float border = border_width();
+	bounds.left = bounds.right - kArrowAreaWidth * scale;
+	bounds.right = Bounds().right - border;
+	fUpRect.Set(bounds.left + 3 * scale, bounds.top + roundf(2 * scale),
+		bounds.right, bounds.bottom / 2.0);
+	fDownRect = fUpRect.OffsetByCopy(0, fUpRect.Height() + roundf(2 * scale));
 
 	BPoint middle(floorf(fUpRect.left + fUpRect.Width() / 2),
-		fUpRect.top + 1);
-	BPoint left(fUpRect.left + 3, fUpRect.bottom - 1);
-	BPoint right(left.x + 2 * (middle.x - left.x), fUpRect.bottom - 1);
+		fUpRect.top + scale);
+	BPoint left(fUpRect.left + 3 * scale, fUpRect.bottom - scale);
+	BPoint right(left.x + 2 * (middle.x - left.x), fUpRect.bottom - scale);
 
-	SetPenSize(2);
+	SetPenSize(2 * scale);
 
 	if (updateRect.Intersects(fUpRect)) {
 		FillRect(fUpRect, B_SOLID_LOW);
@@ -999,8 +1034,8 @@ SectionEdit::DrawBorder(const BRect& updateRect)
 		EndLineArray();
 	}
 	if (updateRect.Intersects(fDownRect)) {
-		middle.y = fDownRect.bottom - 1;
-		left.y = right.y = fDownRect.top + 1;
+		middle.y = fDownRect.bottom - scale;
+		left.y = right.y = fDownRect.top + scale;
 
 		FillRect(fDownRect, B_SOLID_LOW);
 		BeginLineArray(2);

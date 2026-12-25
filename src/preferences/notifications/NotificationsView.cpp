@@ -115,11 +115,7 @@ NotificationsView::NotificationsView(SettingsHost* host)
 		.SetInsets(B_USE_WINDOW_SPACING, B_USE_WINDOW_SPACING,
 			B_USE_WINDOW_SPACING, B_USE_DEFAULT_SPACING);
 
-	// Set button sizes
-	float maxButtonWidth = std::max(fAddButton->PreferredSize().Width(),
-		fRemoveButton->PreferredSize().Width());
-	fAddButton->SetExplicitMaxSize(BSize(maxButtonWidth, B_SIZE_UNSET));
-	fRemoveButton->SetExplicitMaxSize(BSize(maxButtonWidth, B_SIZE_UNSET));
+	SetButtonSizes();
 
 	// File Panel
 	fPanelFilter = new AppRefFilter();
@@ -373,4 +369,17 @@ NotificationsView::_PopulateApplications()
 			appUsage->Signature(), appUsage->Allowed());
 		fApplications->AddRow(row);
 	}
+}
+
+
+/*!	Gives both buttons the width of the wider one, as wide as it wants to
+	be with the font there is now.
+*/
+void
+NotificationsView::SetButtonSizes()
+{
+	float maxButtonWidth = std::max(fAddButton->PreferredSize().Width(),
+		fRemoveButton->PreferredSize().Width());
+	fAddButton->SetExplicitMaxSize(BSize(maxButtonWidth, B_SIZE_UNSET));
+	fRemoveButton->SetExplicitMaxSize(BSize(maxButtonWidth, B_SIZE_UNSET));
 }

@@ -138,6 +138,18 @@ void
 InterfaceListItem::Update(BView* owner, const BFont* font)
 {
 	BListItem::Update(owner, font);
+
+	// The icons follow the scale
+	if (fIcon == NULL || fIcon->Bounds().Size()
+			!= be_control_look->ComposeIconSize(B_LARGE_ICON)) {
+		delete fIcon;
+		delete fIconOffline;
+		delete fIconPending;
+		delete fIconOnline;
+		fIcon = fIconOffline = fIconPending = fIconOnline = NULL;
+		_Init();
+	}
+
 	font_height height;
 	font->GetHeight(&height);
 
@@ -147,9 +159,24 @@ InterfaceListItem::Update(BView* owner, const BFont* font)
 	fFirstLineOffset = 2 + ceilf(height.ascent + height.leading / 2);
 	fLineOffset = lineHeight;
 
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// as at 100%, scaled
+		BFont font100(*font);
+		font100.SetSize(font->Size() / scale);
+		font100.GetHeight(&height);
+		const float lineHeight100 = ceilf(height.ascent)
+			+ ceilf(height.descent) + ceilf(height.leading);
+		fFirstLineOffset = roundf((2 + ceilf(height.ascent
+			+ height.leading / 2)) * scale);
+		fLineOffset = roundf(lineHeight100 * scale);
+		lineHeight = std::max(lineHeight, (roundf((2 * lineHeight100 + 4)
+			* scale) - 4) / 2);
+	}
+
 	_UpdateState();
 
-	SetWidth(fIcon->Bounds().Width() + 36
+	SetWidth(fIcon->Bounds().Width() + 36 * ui_scale()
 		+ be_control_look->DefaultLabelSpacing()
 		+ be_bold_font->StringWidth(fDeviceName.String())
 		+ owner->StringWidth(_StateText()));

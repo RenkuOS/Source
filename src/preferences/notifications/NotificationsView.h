@@ -55,6 +55,8 @@ public:
 			bool				DefaultsPossible();
 			bool				UseDefaultRevertButtons();
 
+			void				SetButtonSizes();
+
 private:
 			status_t			Load(BMessage&);
 			status_t			Save(BMessage&);

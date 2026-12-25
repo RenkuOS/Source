@@ -15,6 +15,8 @@
 
 #include <algorithm>
 
+#include <math.h>
+
 #include <Alert.h>
 #include <Application.h>
 #include <Catalog.h>
@@ -249,6 +251,10 @@ NotificationWindow::MessageReceived(BMessage* message)
 			_ShowHide();
 			break;
 		}
+		case B_FONTS_UPDATED:
+			_SetWidth(message->GetFloat("be:ui scale", ui_scale()));
+			BWindow::MessageReceived(message);
+			break;
 		default:
 			BWindow::MessageReceived(message);
 	}
@@ -265,7 +271,7 @@ NotificationWindow::Timeout()
 float
 NotificationWindow::Width()
 {
-	return fWidth;
+	return _WidthAt(ui_scale());
 }
 
 
@@ -437,11 +443,9 @@ NotificationWindow::_LoadGeneralSettings(BMessage& settings)
 void
 NotificationWindow::_LoadDisplaySettings(BMessage& settings)
 {
-	float originalWidth = fWidth;
 	if (settings.FindFloat(kWidthName, &fWidth) != B_OK)
-		fWidth = kDefaultWidth * be_plain_font->Size() / 12.0f;
-	if (originalWidth != fWidth)
-		GetLayout()->SetExplicitSize(BSize(fWidth, B_SIZE_UNSET));
+		fWidth = 0;
+	_SetWidth(ui_scale());
 
 	int32 position;
 	if (settings.FindInt32(kNotificationPositionName, &position) != B_OK)
@@ -455,4 +459,24 @@ NotificationWindow::_LoadDisplaySettings(BMessage& settings)
 		AppGroupView* view = aIt->second;
 		view->Invalidate();
 	}
+}
+
+
+/*!	Sizes the window for \a scale: the width in the settings is a 100%
+	width.
+*/
+void
+NotificationWindow::_SetWidth(float scale)
+{
+	GetLayout()->SetExplicitSize(BSize(_WidthAt(scale), B_SIZE_UNSET));
+}
+
+
+float
+NotificationWindow::_WidthAt(float scale)
+{
+	if (fWidth > 0)
+		return roundf(fWidth * scale);
+
+	return kDefaultWidth * be_plain_font->Size() / 12.0f;
 }
