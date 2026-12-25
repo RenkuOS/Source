@@ -246,6 +246,7 @@ class DirectoryTest : public NodeTest {
 	CPPUNIT_TEST(RelativePathAndExistingDir_CreateDirectoryCFunc_ReturnsOk);
 	CPPUNIT_TEST(ExistingFileOrLink_CreateDirectoryCFunc_ReturnsExpected);
 	CPPUNIT_TEST(NullPath_CreateDirectoryCFunc_ReturnsBadValue);
+	CPPUNIT_TEST(Self_SetToDirPath_DoesNotLeakFD);
 	CPPUNIT_TEST_SUITE_END();
 
 	const char* _CreateMultifileDirStructure(TestSet &testSet)
@@ -2586,6 +2587,23 @@ public:
 	void NullPath_CreateDirectoryCFunc_ReturnsBadValue()
 	{
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, create_directory(NULL, 0x1ff));
+	}
+
+	void Self_SetToDirPath_DoesNotLeakFD()
+	{
+		// SetTo(this, path) used to leak the old directory FD on failure.
+		int32 availableFDs = count_available_fds();
+		{
+			BDirectory dir;
+			for (int i = 0; i < 10; i++) {
+				CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo("/boot"));
+				CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND,
+					dir.SetTo(&dir, "non-existing"));
+				CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo("/boot"));
+				CPPUNIT_ASSERT_EQUAL(B_OK, dir.SetTo(&dir, "home"));
+			}
+		}
+		CPPUNIT_ASSERT_EQUAL(availableFDs, count_available_fds());
 	}
 };
 
