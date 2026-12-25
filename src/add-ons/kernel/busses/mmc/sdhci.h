@@ -88,6 +88,9 @@ class SdhciBus {
 									void* cookie);
 
 	private:
+								SdhciBus(const SdhciBus&) = delete;
+			SdhciBus&			operator=(const SdhciBus&) = delete;
+
 			bool				PowerOn();
 			void				PowerOff();
 			void				RecoverError();
@@ -172,6 +175,8 @@ class SdhciBus {
 class SdhciDevice {
 	public:
 		device_node*	fNode;
+		bool			fPCI;
+		bool			fRestoreRicohMode;
 		uint8_t			fRicohOriginalMode;
 };
 

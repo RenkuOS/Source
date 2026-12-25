@@ -52,6 +52,69 @@
 #define SDHCI_PCI_RICOH_MODE_SD20						0x10
 
 
+// PCI modules embed driver_module_info as their first member. Keep the
+// generic output slots separate so get_driver never writes through a
+// pointer to a different pointer type.
+static status_t
+get_pci_driver(device_node* parent, pci_device_module_info*& pci,
+	pci_device*& device)
+{
+	driver_module_info* driver;
+	void* cookie;
+	status_t status = gDeviceManager->get_driver(parent, &driver, &cookie);
+	if (status != B_OK)
+		return status;
+	if (driver == NULL || cookie == NULL)
+		return B_BAD_DATA;
+
+	pci = reinterpret_cast<pci_device_module_info*>(driver);
+	device = static_cast<pci_device*>(cookie);
+	return B_OK;
+}
+
+
+// The SDHCI slot number counts register sets, not individual PCI BARs.
+// Check the skipped sets as well, since each may consume two entries.
+static status_t
+sdhci_pci_register_range(const pci_info& info, uint8 bar, uint8 slot,
+	phys_addr_t& physicalAddress, size_t& registerSize)
+{
+	if ((info.header_type & PCI_header_type_mask) != PCI_header_type_generic)
+		return B_BAD_TYPE;
+
+	const size_t count = sizeof(info.u.h0.base_registers) / sizeof(uint32);
+	while (bar < count) {
+		uint8 flags = info.u.h0.base_register_flags[bar];
+		uint8 type = flags & PCI_address_type;
+		if ((flags & PCI_address_space) != 0 || type == PCI_address_type)
+			return B_BAD_TYPE;
+
+		uint64 address = info.u.h0.base_registers[bar];
+		uint64 size = info.u.h0.base_register_sizes[bar];
+		if (type == PCI_address_type_64) {
+			if (++bar >= count)
+				return B_BAD_VALUE;
+			address |= (uint64)info.u.h0.base_registers[bar] << 32;
+			size |= (uint64)info.u.h0.base_register_sizes[bar] << 32;
+		}
+		if (slot == 0) {
+			const uint64 maximum = ~(phys_addr_t)0;
+			if (address == 0 || (address & 3) != 0 || size < sizeof(registers)
+				|| address > maximum || size - 1 > maximum - address) {
+				return B_BAD_DATA;
+			}
+			// Only map the standard registers, even for a large aperture.
+			physicalAddress = (phys_addr_t)address;
+			registerSize = sizeof(registers);
+			return B_OK;
+		}
+		slot--;
+		bar++;
+	}
+	return B_BAD_VALUE;
+}
+
+
 status_t
 init_bus_pci(device_node* node, void** bus_cookie)
 {
@@ -62,71 +125,54 @@ init_bus_pci(device_node* node, void** bus_cookie)
 	pci_device* device;
 
 	device_node* parent = gDeviceManager->get_parent_node(node);
+	if (parent == NULL)
+		return B_NO_INIT;
 	device_node* pciParent = gDeviceManager->get_parent_node(parent);
-	gDeviceManager->get_driver(pciParent, (driver_module_info**)&pci,
-	        (void**)&device);
-	gDeviceManager->put_node(pciParent);
 	gDeviceManager->put_node(parent);
+	if (pciParent == NULL)
+		return B_NO_INIT;
+	status_t status = get_pci_driver(pciParent, pci, device);
+	gDeviceManager->put_node(pciParent);
+	if (status != B_OK)
+		return status;
 
 	uint8_t bar, slot;
 	if (gDeviceManager->get_attr_uint8(node, SLOT_NUMBER, &slot, false) < B_OK
 		|| gDeviceManager->get_attr_uint8(node, BAR_INDEX, &bar, false) < B_OK)
 		return B_BAD_TYPE;
 
-	// Ignore invalid bars
-	TRACE("Register SD bus at slot %d, using bar %d\n", slot + 1, bar);
-
 	pci_info pciInfo;
 	pci->get_pci_info(device, &pciInfo);
+	phys_addr_t physicalAddress;
+	size_t barSize;
+	status = sdhci_pci_register_range(pciInfo, bar, slot, physicalAddress,
+		barSize);
+	if (status != B_OK)
+		return status;
 
-	for (; bar < 6 && slot > 0; bar++, slot--) {
-		if ((pciInfo.u.h0.base_register_flags[bar] & PCI_address_type)
-			== PCI_address_type_64) {
-			bar++;
-		}
+	void* mapped;
+	area_id regsArea = map_physical_memory("sdhc_regs_map",
+		physicalAddress, barSize, B_ANY_KERNEL_BLOCK_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mapped);
+	if (regsArea < B_OK) {
+		ERROR("Could not map registers\n");
+		return regsArea;
 	}
 
-	phys_addr_t physicalAddress = pciInfo.u.h0.base_registers[bar];
-	uint64 barSize = pciInfo.u.h0.base_register_sizes[bar];
-	if ((pciInfo.u.h0.base_register_flags[bar] & PCI_address_type)
-			== PCI_address_type_64) {
-		physicalAddress |= (uint64)pciInfo.u.h0.base_registers[bar + 1] << 32;
-		barSize |= (uint64)pciInfo.u.h0.base_register_sizes[bar + 1] << 32;
-	}
-
-	if (physicalAddress == 0 || barSize == 0) {
-		ERROR("No registers to map\n");
-		return B_IO_ERROR;
-	}
-
-	// enable bus master and io
+	// Enable memory decoding and bus mastering only after mapping the slot.
 	uint16 pcicmd = pci->read_pci_config(device, PCI_command, 2);
 	pcicmd &= ~(PCI_command_int_disable | PCI_command_io);
 	pcicmd |= PCI_command_master | PCI_command_memory;
 	pci->write_pci_config(device, PCI_command, 2, pcicmd);
 
-	// map the slot registers
-	area_id	regs_area;
-	struct registers* _regs;
-	regs_area = map_physical_memory("sdhc_regs_map",
-		physicalAddress, barSize, B_ANY_KERNEL_BLOCK_ADDRESS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&_regs);
-
-	if (regs_area < B_OK) {
-		ERROR("Could not map registers\n");
-		return B_BAD_VALUE;
-	}
-
-	// the interrupt is shared between all busses in an SDHC controller, but
-	// they each register an handler. Not a problem, we will just test the
-	// interrupt registers for all busses one after the other and find no
-	// interrupts on the idle busses.
+	// Slots share the interrupt. Each handler checks its own status.
+	registers* regs = static_cast<registers*>(mapped);
 	uint8_t irq = pciInfo.u.h0.interrupt_line;
 	TRACE("irq interrupt line: %d\n", irq);
 
-	SdhciBus* bus = new(std::nothrow) SdhciBus(_regs, irq, false);
+	SdhciBus* bus = new(std::nothrow) SdhciBus(regs, irq, false);
 
-	status_t status = B_NO_MEMORY;
+	status = B_NO_MEMORY;
 	if (bus != NULL)
 		status = bus->InitCheck();
 
@@ -134,7 +180,7 @@ init_bus_pci(device_node* node, void** bus_cookie)
 		if (bus != NULL)
 			delete bus;
 		else
-			delete_area(regs_area);
+			delete_area(regsArea);
 		return status;
 	}
 
@@ -154,8 +200,12 @@ register_child_devices_pci(void* cookie)
 	pci_device_module_info* pci;
 	pci_device* device;
 
-	gDeviceManager->get_driver(parent, (driver_module_info**)&pci,
-		(void**)&device);
+	if (parent == NULL)
+		return B_NO_INIT;
+	status_t status = get_pci_driver(parent, pci, device);
+	gDeviceManager->put_node(parent);
+	if (status != B_OK)
+		return status;
 	uint8 slotsInfo = pci->read_pci_config(device, SDHCI_PCI_SLOT_INFO, 1);
 	uint8 bar = SDHCI_PCI_SLOT_INFO_FIRST_BASE_INDEX(slotsInfo);
 	uint8 slotsCount = SDHCI_PCI_SLOTS(slotsInfo);
@@ -164,7 +214,7 @@ register_child_devices_pci(void* cookie)
 
 	char prettyName[25];
 
-	if (slotsCount > 6 || bar > 5) {
+	if (bar >= 6 || slotsCount > 6 - bar) {
 		ERROR("Invalid slots count: %d or BAR count: %d \n", slotsCount, bar);
 		return B_BAD_VALUE;
 	}
@@ -193,11 +243,10 @@ register_child_devices_pci(void* cookie)
 			{ BAR_INDEX, B_UINT8_TYPE, { .ui8 = bar} },
 			{ NULL }
 		};
-		device_node* node;
-		if (gDeviceManager->register_node(context->fNode,
-				SDHCI_PCI_MMC_BUS_MODULE_NAME, attrs, NULL,
-				&node) != B_OK)
-			return B_BAD_VALUE;
+		status = gDeviceManager->register_node(context->fNode,
+			SDHCI_PCI_MMC_BUS_MODULE_NAME, attrs, NULL, NULL);
+		if (status != B_OK)
+			return status;
 	}
 	return B_OK;
 }
@@ -211,16 +260,18 @@ init_device_pci(device_node* node, SdhciDevice* context)
 	uint16 vendorId, deviceId;
 
 	device_node* pciParent = gDeviceManager->get_parent_node(context->fNode);
-	gDeviceManager->get_driver(pciParent, (driver_module_info**)&pci,
-	        (void**)&device);
+	if (pciParent == NULL)
+		return B_NO_INIT;
+	status_t status = get_pci_driver(pciParent, pci, device);
 	gDeviceManager->put_node(pciParent);
+	if (status != B_OK)
+		return status;
 
 	if (gDeviceManager->get_attr_uint16(node, B_DEVICE_VENDOR_ID,
 			&vendorId, true) != B_OK
 		|| gDeviceManager->get_attr_uint16(node, B_DEVICE_ID, &deviceId,
 			true) != B_OK) {
-		panic("No vendor or device id attribute\n");
-		return B_OK; // Let's hope it didn't need the quirk?
+		return B_BAD_VALUE;
 	}
 
 	if (vendorId == 0x1180 && deviceId == 0xe823) {
@@ -228,6 +279,7 @@ init_device_pci(device_node* node, SdhciDevice* context)
 		// This should change its device id to 0xe822 if succesful.
 		// The device then remains in SD2.0 mode even after reboot.
 		pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE_KEY, 1, 0xfc);
+		context->fRestoreRicohMode = true;
 		context->fRicohOriginalMode = pci->read_pci_config(device,
 			SDHCI_PCI_RICOH_MODE, 1);
 		pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE, 1,
@@ -247,23 +299,16 @@ uninit_device_pci(SdhciDevice* context, device_node* pciParent)
 	// Get the PCI driver and device
 	pci_device_module_info* pci;
 	pci_device* device;
-	uint16 vendorId, deviceId;
+	if (get_pci_driver(pciParent, pci, device) != B_OK)
+		return;
 
-	gDeviceManager->get_driver(pciParent, (driver_module_info**)&pci,
-	        (void**)&device);
-
-	if (gDeviceManager->get_attr_uint16(context->fNode, B_DEVICE_VENDOR_ID,
-			&vendorId, true) != B_OK
-		|| gDeviceManager->get_attr_uint16(context->fNode, B_DEVICE_ID,
-			&deviceId, false) != B_OK) {
-		ERROR("No vendor or device id attribute\n");
-	} else if (vendorId == 0x1180 && deviceId == 0xe823) {
-		pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE_KEY, 1, 0xfc);
-		pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE, 1,
-			context->fRicohOriginalMode);
-		pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE_KEY, 1, 0);
-	}
+	// The mode switch may have changed the device ID. Use the saved state.
+	pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE_KEY, 1, 0xfc);
+	pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE, 1,
+		context->fRicohOriginalMode);
+	pci->write_pci_config(device, SDHCI_PCI_RICOH_MODE_KEY, 1, 0);
 }
+
 
 float
 supports_device_pci(device_node* parent)

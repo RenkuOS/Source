@@ -60,7 +60,9 @@ sdhci_generic_interrupt(void* data)
 SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 	:
 	fRegisters(registers),
+	fCommandResult(0),
 	fIrq(irq),
+	fScanSemaphore(-1),
 	fWorkerThread(0),
 	fCardType(CARD_TYPE_UNKNOWN),
 	fDmaArea(-1),
@@ -104,6 +106,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 
 		if (fStatus != B_OK) {
 			ERROR("can't install interrupt handler\n");
+			fIrq = 0;
 			return;
 		}
 	} else
@@ -208,7 +211,15 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		// Spawn a polling thread, as the interrupts won't currently work on ACPI.
 		fWorkerThread = spawn_kernel_thread(_WorkerThread, "SD bus poller",
 			B_NORMAL_PRIORITY, this);
-		resume_thread(fWorkerThread);
+		if (fWorkerThread < B_OK) {
+			fStatus = fWorkerThread;
+			return;
+		}
+		status_t status = resume_thread(fWorkerThread);
+		// The destructor joins this worker even if it is still
+		// suspended. Keep its ID until the join completes.
+		if (status != B_OK)
+			fStatus = status;
 	}
 }
 
@@ -219,7 +230,7 @@ SdhciBus::~SdhciBus()
 
 	// Stop the polling thread first: it reads the registers, which are
 	// unmapped below. (This used to happen after unmapping them.)
-	fStatus = B_SHUTTING_DOWN;
+	atomic_set(&fStatus, B_SHUTTING_DOWN);
 	status_t result;
 	if (fWorkerThread > 0)
 		wait_for_thread(fWorkerThread, &result);
@@ -2103,7 +2114,7 @@ status_t
 SdhciBus::_WorkerThread(void* cookie) {
 	SdhciBus* bus = (SdhciBus*)cookie;
 	bigtime_t delay = 50;
-	while (bus->fStatus != B_SHUTTING_DOWN) {
+	while (atomic_get(&bus->fStatus) != B_SHUTTING_DOWN) {
 		// Exactly what the interrupt handler would do. Checking only for
 		// command and transfer complete, as before, missed errors such as a
 		// command timeout, so every probe that timed out waited 5 seconds.
@@ -2144,49 +2155,43 @@ register_child_devices(void* cookie)
 {
 	CALLED();
 	SdhciDevice* context = (SdhciDevice*)cookie;
-	status_t status = B_OK;
-	const char* bus;
-	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
-	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-	if (status != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
-		return status;
-	}
-
-	if (strcmp(bus, "pci") == 0)
-		status = register_child_devices_pci(cookie);
-	else if (strcmp(bus, "acpi") == 0)
-		status = register_child_devices_acpi(cookie);
-	else
-		status = B_BAD_VALUE;
-
-	return status;
+	if (context->fPCI)
+		return register_child_devices_pci(cookie);
+	return register_child_devices_acpi(cookie);
 }
 
 
 static status_t
 init_device(device_node* node, void** device_cookie)
 {
-	CALLED();
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	if (parent == NULL)
+		return B_NO_INIT;
 
-	SdhciDevice* context = new(std::nothrow)SdhciDevice;
+	const char* bus;
+	status_t status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS,
+		&bus, false);
+	bool isPCI = status == B_OK && strcmp(bus, "pci") == 0;
+	if (status == B_OK && !isPCI && strcmp(bus, "acpi") != 0)
+		status = B_BAD_VALUE;
+	gDeviceManager->put_node(parent);
+	if (status != B_OK)
+		return status;
+
+	SdhciDevice* context = new(std::nothrow) SdhciDevice;
 	if (context == NULL)
 		return B_NO_MEMORY;
 	context->fNode = node;
-	*device_cookie = context;
-
-	status_t status = B_OK;
-	const char* bus;
-	device_node* parent = gDeviceManager->get_parent_node(node);
-	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-	if (status != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
-		return status;
+	context->fPCI = isPCI;
+	context->fRestoreRicohMode = false;
+	if (isPCI) {
+		status = init_device_pci(node, context);
+		if (status != B_OK) {
+			delete context;
+			return status;
+		}
 	}
-
-	if (strcmp(bus, "pci") == 0)
-		return init_device_pci(node, context);
-
+	*device_cookie = context;
 	return B_OK;
 }
 
@@ -2195,18 +2200,13 @@ static void
 uninit_device(void* device_cookie)
 {
 	SdhciDevice* context = (SdhciDevice*)device_cookie;
-	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
-
-	const char* bus;
-	if (gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false) != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
+	if (context->fRestoreRicohMode) {
+		device_node* parent = gDeviceManager->get_parent_node(context->fNode);
+		if (parent != NULL) {
+			uninit_device_pci(context, parent);
+			gDeviceManager->put_node(parent);
+		}
 	}
-
-	if (strcmp(bus, "pci") == 0)
-		uninit_device_pci(context, parent);
-
-	gDeviceManager->put_node(parent);
-
 	delete context;
 }
 
