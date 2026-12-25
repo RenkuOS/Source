@@ -53,7 +53,6 @@ public:
 	void SetOffset(int32 offset);
 	int32 Offset() const;
 
-	size_t InitialSize() const;
 	size_t DataSize() const;
 
 	void SetType(type_code type);

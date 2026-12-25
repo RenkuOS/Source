@@ -87,13 +87,6 @@ ResourceItem::Offset() const
 	return fOffset;
 }
 
-// InitialSize
-size_t
-ResourceItem::InitialSize() const
-{
-	return fInitialSize;
-}
-
 // DataSize
 size_t
 ResourceItem::DataSize() const
