@@ -1733,7 +1733,9 @@ PathHandler::_AddNode(const node_ref& nodeRef, bool isDirectory, bool notify,
 				", isDirectory: %d, notify: %d): failed to add directory "
 				"entry: \"%s\"\n", this, nodeRef.device, nodeRef.node,
 				isDirectory, notify, entryRef.name);
-			if (fAddNodeError == B_OK)
+			// An entry removed while the directory is read isn't an error:
+			// the node monitor reports the removal anyway.
+			if (fAddNodeError == B_OK && error != B_ENTRY_NOT_FOUND)
 				fAddNodeError = error;
 			continue;
 		}
