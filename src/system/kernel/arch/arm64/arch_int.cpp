@@ -216,9 +216,15 @@ class InterruptScope {
 public:
 	InterruptScope(struct iframe *iframe) {
 		fThread = thread_get_current_thread();
-		if (fThread)
+		if (fThread) {
 			arm64_push_iframe(&fThread->arch_info.iframes, iframe);
-		else
+
+			// Every exception from EL0 is a kernel entry, not only syscalls.
+			// The destructor does the matching kernel exit. Interrupts are
+			// still masked by the exception entry here.
+			if ((iframe->spsr & PSR_M_MASK) == PSR_M_EL0t)
+				thread_at_kernel_entry(system_time());
+		} else
 			arm64_push_iframe(&gBootFrameStack, iframe);
 	}
 
@@ -439,7 +445,6 @@ do_sync_handler(iframe * frame)
 				}
 			}
 
-			thread_at_kernel_entry(system_time());
 			thread_get_current_thread()->arch_info.old_x0 = frame->x[0];
 
 			enable_interrupts();
