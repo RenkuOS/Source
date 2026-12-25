@@ -15,6 +15,7 @@
 
 #include "intel_extreme.h"
 
+#include "HaswellHDMI.h"
 #include "Pipes.h"
 #include "pll.h"
 
@@ -75,6 +76,9 @@ virtual pipe_index					PipePreference();
 virtual	uint32						MaxPixelClock() { return 0; }
 								// whether a PLL setting exists for the pixel clock (kHz)
 virtual	bool						SupportsPixelClock(uint32 pixelClock) { return true; }
+virtual	bool						KeepWhenDisconnected() { return false; }
+virtual	bool						RefreshConnection(bool allowTeardown = true)
+										{ return false; }
 
 protected:
 		void						_SetName(const char* name);
@@ -252,6 +256,8 @@ virtual status_t					SetupI2cFallback(struct i2c_bus *bus);
 
 virtual	bool						IsConnected();
 virtual	bool						IsInternalPanel() { return _IsInternalPanel(); }
+virtual	bool						KeepWhenDisconnected();
+virtual	bool						RefreshConnection(bool allowTeardown = true);
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
@@ -275,6 +281,7 @@ private:
 		uint32						fLaneCount;
 		uint8						fTrainSet[4];
 		bool						fUsedDdcI2c;
+		hsw_hotplug_state			fHaswellHotplug;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
@@ -282,6 +289,10 @@ private:
 
 		bool						_IsComboPhyPort();
 		bool						_IsHaswellHdmiPort();
+		bool						_HasEnabledTranscoder();
+static	bool						_HswProbeEdidAndCanLight(void* ctx,
+										bool* _edidOk);
+static	bool						_HswHasEnabledTranscoder(void* ctx);
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();
