@@ -19,6 +19,7 @@ KernelMergeObject kernel_vm.o :
 	VMAnonymousCache.cpp
 	VMAnonymousNoSwapCache.cpp
 	VMArea.cpp
+	VMAreaPageProtections.cpp
 	VMCache.cpp
 	VMDeviceCache.cpp
 	VMKernelAddressSpace.cpp
