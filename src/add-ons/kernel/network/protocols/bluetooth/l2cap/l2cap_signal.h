@@ -10,6 +10,12 @@
 
 status_t l2cap_handle_signaling_command(struct HciConnection* connection, net_buffer* buffer);
 
+// the fixed channels of LE links (l2cap_le.cpp)
+status_t l2cap_handle_le_signaling(struct HciConnection* connection,
+	net_buffer* buffer);
+void l2cap_answer_unserved(struct HciConnection* connection, uint16 cid,
+	net_buffer* buffer);
+
 
 status_t send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* command);
 
