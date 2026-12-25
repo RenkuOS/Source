@@ -66,6 +66,8 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
 	fScanSemaphore(-1),
 	fWorkerThread(0),
 	fCardType(CARD_TYPE_UNKNOWN),
+	fHs200Control(0),
+	fLastTuning(0),
 	fDmaArea(-1),
 	fDmaDescriptors(NULL),
 	fDmaDescriptorsPhysical(0),
@@ -283,10 +285,10 @@ static const uint32 kDataStatusBits = SDHCI_INT_TRANS_CMP
 	| SDHCI_INT_BLOCK_GAP | SDHCI_INT_DMA | SDHCI_INT_BUF_WRITE_READY
 	| SDHCI_INT_BUF_READ_READY | kDataErrorBits;
 
-// Everything except the card insertion and removal events, which must not be
-// lost when cleaning up after an error
+// Preserve card events and the latched retuning request across command
+// cleanup. Retuning has status enabled but does not signal an interrupt.
 static const uint32 kClearableStatusBits = ~(uint32)(SDHCI_INT_CARD_INS
-	| SDHCI_INT_CARD_REM | SDHCI_INT_CARD_STATUS);
+	| SDHCI_INT_CARD_REM | SDHCI_INT_CARD_STATUS | SDHCI_INT_RETUNING);
 
 // #pragma mark -
 /*
@@ -1239,9 +1241,19 @@ SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	uint32 blockCount, int dataMode, int stopMode, phys_addr_t physical,
 	uint8* buffer, bigtime_t timeout)
 {
+	// Check before CMD23, never between it and the matching data command.
+	status_t tuning = _CheckTuning();
+	if (tuning != B_OK)
+		return tuning;
+
 	if (stopMode == kStopModeSingle) {
 		uint8 command = isWrite ? SD_WRITE_SINGLE_BLOCK : SD_READ_SINGLE_BLOCK;
 		for (uint32 i = 0; i < blockCount; i++) {
+			if (i != 0) {
+				tuning = _CheckTuning();
+				if (tuning != B_OK)
+					return tuning;
+			}
 			status_t status = _TransferChunk(command, argument + i * argumentStep,
 				1, kBlockSize, isWrite, dataMode, stopMode,
 				physical + (phys_addr_t)i * kBlockSize,
@@ -1619,6 +1631,65 @@ SdhciBus::_ExecuteTuning()
 }
 
 
+// Host Control 2 contains the timing mode, signaling voltage and CMD21
+// state. Save the mode actually requested by SetTiming() for readback.
+static const uint16 kModeAndVoltage = 0xf;
+static const uint16 kTuningActive = 1 << 6;
+static const uint16 kTunedClock = 1 << 7;
+
+
+bool
+SdhciBus::_TuningModeValid(uint16 control)
+{
+	// A change of voltage, timing or clock state needs renegotiation
+	// with the card. Sending CMD21 in the wrong mode is unsafe.
+	return _IsCardPresent()
+		&& (control & (kModeAndVoltage | kTuningActive)) == fHs200Control
+		&& (fRegisters->host_control.Bits() & HostControl::kHighSpeed) != 0
+		&& (fRegisters->clock_control.Bits() & 7) == 7;
+}
+
+
+status_t
+SdhciBus::_CheckTuning()
+{
+	if (fHs200Control == 0)
+		return B_OK;
+
+	uint16 control = fRegisters->host_control_2;
+	if (!_TuningModeValid(control))
+		return B_IO_ERROR;
+
+	// SDHCI timer counts are powers of two in seconds. A count of zero
+	// disables the timer, but the host can still request a new sample.
+	uint8 count = fRegisters->capabilities.RetuningTimerCount();
+	bool expired = count != 0 && system_time() - fLastTuning
+		>= (bigtime_t(1) << (count - 1)) * 1000000;
+	if (fLastTuning != 0 && !expired && (control & kTunedClock) != 0
+		&& (fRegisters->interrupt_status & SDHCI_INT_RETUNING) == 0) {
+		return B_OK;
+	}
+
+	// Retry the sample, never the data command. Acknowledge only the old
+	// request so one arriving during a successful CMD21 stays latched
+	// for the next transfer.
+	fLastTuning = 0;
+	const int kMaxAttempts = 3;
+	for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
+		fRegisters->interrupt_status = SDHCI_INT_RETUNING;
+		status_t status = _ExecuteTuning();
+		control = fRegisters->host_control_2;
+		if (!_TuningModeValid(control))
+			return B_IO_ERROR;
+		if (status == B_OK && (control & kTunedClock) != 0) {
+			fLastTuning = system_time();
+			return B_OK;
+		}
+	}
+	return B_IO_ERROR;
+}
+
+
 /*!	Configures the controller side of a bus timing (see
 	mmc_bus_timing in mmc.h), tunes for HS200, and checks that data
 	transfers still work.
@@ -1725,8 +1796,11 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 		fRegisters->host_control_2);
 #endif
 
+	fHs200Control = 0;
 	if (timing == MMC_TIMING_HS200) {
-		status_t status = _ExecuteTuning();
+		fHs200Control = hostControl2 & kModeAndVoltage;
+		fLastTuning = 0;
+		status_t status = _CheckTuning();
 		if (status != B_OK)
 			return status;
 	}
@@ -1947,6 +2021,8 @@ SdhciBus::SetBusWidth(int width)
 void
 SdhciBus::SetCardType(card_type type)
 {
+	if (type != fCardType || type == CARD_TYPE_UNKNOWN)
+		fHs200Control = 0;
 	fCardType = type;
 }
 
@@ -2035,6 +2111,8 @@ SdhciBus::HandleInterrupt()
 #endif
 	
 	uint32_t intmask = fRegisters->interrupt_status;
+	if (intmask == SDHCI_INT_RETUNING)
+		return B_UNHANDLED_INTERRUPT;
 
 	// Shortcut: exit early if there is no interrupt or if the register is
 	// clearly invalid.

@@ -134,6 +134,8 @@ class SdhciBus {
 			void				_ResyncDevice(const char* when);
 			status_t			_VerifyTransfers(const char* what);
 			status_t			_ExecuteTuning();
+			bool				_TuningModeValid(uint16 control);
+			status_t			_CheckTuning();
 
 	private:
 			struct registers*	fRegisters;
@@ -144,6 +146,10 @@ class SdhciBus {
 			status_t			fStatus;
 			thread_id			fWorkerThread;
 			card_type			fCardType;
+
+			// Owned by the bus lock, never changed from interrupt context.
+			uint16				fHs200Control;
+			bigtime_t			fLastTuning;
 
 			// Page 0 holds the ADMA2 descriptor table, the rest is a bounce
 			// buffer for the self test, for ReadData() and for SDIO
