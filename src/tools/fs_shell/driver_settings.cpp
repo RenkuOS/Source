@@ -154,6 +154,8 @@ get_word(char **_pos, char **_word, int32_t assignmentMode, bool allowNewLine)
 		if (pos[0] == '#') {
 			while (pos[0] && pos[0] != '\n')
 				pos++;
+			if (pos[0] == '\0')
+				break;
 		}
 		pos++;
 	}

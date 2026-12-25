@@ -10,6 +10,7 @@ UnitTestLib libsharedtest.so :
 	CalendarViewTest.cpp
 	CpuTypeTest.cpp
 	DriverSettingsMessageAdapterTest.cpp
+	DriverSettingsParserTest.cpp
 	JsonEndToEndTest.cpp
 	JsonErrorHandlingTest.cpp
 	JsonTextWriterTest.cpp
