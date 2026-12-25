@@ -4,6 +4,8 @@
  */
 
 
+#include <stdlib.h>
+
 #include <DateFormat.h>
 #include <DateTime.h>
 #include <FormattingConventions.h>
@@ -54,6 +56,8 @@ class DateFormatTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(EnUSLocale01011970_ParseWithShortDateFormat_ReturnsCorrectDate);
 	CPPUNIT_TEST(EnUSLocale05071988_ParseWithShortDateFormat_ReturnsCorrectDate);
 	CPPUNIT_TEST(EnUSLocale07312345_ParseWithShortDateFormat_ReturnsCorrectDate);
+	CPPUNIT_TEST(EnUSLocale_FormatWithFieldPositions_ReturnsPositions);
+	CPPUNIT_TEST(EnUSLocale_GetFields_ReturnsFields);
 	CPPUNIT_TEST_SUITE_END();
 
 	void _TestFormatTimeT(const char* lang, const char* conv, const char* tz, time_t time,
@@ -263,6 +267,51 @@ public:
 	void EnUSLocale07312345_ParseWithShortDateFormat_ReturnsCorrectDate()
 	{
 		_TestParse("07/31/2345", BDate(2345, 7, 31));
+	}
+
+	void EnUSLocale_FormatWithFieldPositions_ReturnsPositions()
+	{
+		BLanguage language("en");
+		BFormattingConventions formatting("en_US");
+		BDateFormat format(language, formatting);
+
+		// 2026-01-05 12:00 UTC: January 4, 5 or 6 in the local time zone,
+		// so always "1/d/26"
+		BString output;
+		int* positions = NULL;
+		int count = 0;
+		CPPUNIT_ASSERT_EQUAL(B_OK, format.Format(output, positions, count,
+			1767614400, B_SHORT_DATE_FORMAT));
+		CPPUNIT_ASSERT_EQUAL(6, (int)output.Length());
+		CPPUNIT_ASSERT(output.StartsWith("1/") && output.EndsWith("/26"));
+		CPPUNIT_ASSERT_EQUAL(6, count);
+		const int expected[] = { 0, 1, 2, 3, 4, 6 };
+		for (int i = 0; i < count; i++)
+			CPPUNIT_ASSERT_EQUAL(expected[i], positions[i]);
+		free(positions);
+	}
+
+	void EnUSLocale_GetFields_ReturnsFields()
+	{
+		BLanguage language("en");
+		BFormattingConventions formatting("en_US");
+		BDateFormat format(language, formatting);
+
+		BDateElement* fields = NULL;
+		int count = 0;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			format.GetFields(fields, count, B_SHORT_DATE_FORMAT));
+		CPPUNIT_ASSERT_EQUAL(3, count);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_MONTH, (int)fields[0]);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_DAY, (int)fields[1]);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_YEAR, (int)fields[2]);
+		free(fields);
+
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			format.GetFields(fields, count, B_FULL_DATE_FORMAT));
+		CPPUNIT_ASSERT_EQUAL(4, count);
+		CPPUNIT_ASSERT_EQUAL((int)B_DATE_ELEMENT_WEEKDAY, (int)fields[0]);
+		free(fields);
 	}
 };
 
