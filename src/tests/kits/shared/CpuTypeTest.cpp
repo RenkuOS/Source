@@ -130,6 +130,123 @@ public:
 
 
 CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(CpuTypeTests, getTestSuiteName());
+
+
+class AmdCpuTypeTests : public CppUnit::TestFixture {
+	CPPUNIT_TEST_SUITE(AmdCpuTypeTests);
+	CPPUNIT_TEST(Ryzen16Core_ParseAmd_RemovesCoreCount);
+	CPPUNIT_TEST(RyzenOtherCoreCounts_ParseAmd_RemovesCoreCount);
+	CPPUNIT_TEST(ThreadripperPluralCores_ParseAmd_RemovesCoreCount);
+	CPPUNIT_TEST(CoreCountWithSpace_ParseAmd_RemovesCoreCount);
+	CPPUNIT_TEST(LegacyNames_ParseAmd_KeepsPreviousResults);
+	CPPUNIT_TEST(WithGraphics_ParseAmd_CutsRemainder);
+	CPPUNIT_TEST(InitialMobile_ParseAmd_KeepsMobile);
+	CPPUNIT_TEST(ApuName_ParseAmd_KeepsComputeCores);
+	CPPUNIT_TEST(LongBrandString_ParseAmd_StaysTerminated);
+	CPPUNIT_TEST_SUITE_END();
+
+public:
+	void Ryzen16Core_ParseAmd_RemovesCoreCount()
+	{
+		// "6-core" used to match inside "16-Core" and leave the "1" behind
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 9 7950X",
+			parse_amd("AMD Ryzen 9 7950X 16-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 9 7950X3D",
+			parse_amd("AMD Ryzen 9 7950X3D 16-Core Processor")));
+	}
+
+	void RyzenOtherCoreCounts_ParseAmd_RemovesCoreCount()
+	{
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 5 3600",
+			parse_amd("AMD Ryzen 5 3600 6-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 7 7800X3D",
+			parse_amd("AMD Ryzen 7 7800X3D 8-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 9 5900X",
+			parse_amd("AMD Ryzen 9 5900X 12-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen Threadripper 3970X",
+			parse_amd("AMD Ryzen Threadripper 3970X 32-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("EPYC 9754",
+			parse_amd("AMD EPYC 9754 128-Core Processor")));
+	}
+
+	void ThreadripperPluralCores_ParseAmd_RemovesCoreCount()
+	{
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen Threadripper PRO 7995WX",
+			parse_amd("AMD Ryzen Threadripper PRO 7995WX 96-Cores")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen Threadripper PRO 7995WX",
+			parse_amd("AMD Ryzen Threadripper PRO 7995WX 96-Core Processor")));
+	}
+
+	void CoreCountWithSpace_ParseAmd_RemovesCoreCount()
+	{
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 5 3600",
+			parse_amd("AMD Ryzen 5 3600 6 Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("EPYC 9754",
+			parse_amd("AMD EPYC 9754 128 Core Processor")));
+	}
+
+	void LegacyNames_ParseAmd_KeepsPreviousResults()
+	{
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("FX™ 8350",
+			parse_amd("AMD FX(tm)-8350 Eight-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Phenom™ II X6 1090T",
+			parse_amd("AMD Phenom(tm) II X6 1090T Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Athlon™ 64 X2 4200+",
+			parse_amd("AMD Athlon(tm) 64 X2 Dual Core Processor 4200+")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Opteron™ 275 HE",
+			parse_amd("Dual Core AMD Opteron(tm) Processor 275 HE")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Phenom™ 9750",
+			parse_amd("AMD Phenom(tm) 9750 Quad-Core Processor")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Turion™ X2 RM 70",
+			parse_amd("AMD Turion(tm) X2 Dual-Core Mobile RM-70")));
+	}
+
+	void WithGraphics_ParseAmd_CutsRemainder()
+	{
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 5 5600G",
+			parse_amd("AMD Ryzen 5 5600G with Radeon Graphics")));
+		// Newer mobile Ryzen and APU strings use "w/" instead of "with".
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen 7 7840U",
+			parse_amd("AMD Ryzen 7 7840U w/ Radeon 780M Graphics")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen AI 9 HX 370",
+			parse_amd("AMD Ryzen AI 9 HX 370 w/ Radeon 890M")));
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Ryzen Z1 Extreme",
+			parse_amd("AMD Ryzen Z1 Extreme w/ Radeon Graphics")));
+	}
+
+	void InitialMobile_ParseAmd_KeepsMobile()
+	{
+		CPPUNIT_ASSERT_EQUAL(0, strcmp("Mobile Sempron™ 3400+",
+			parse_amd("Mobile AMD Sempron(tm) Processor 3400+")));
+	}
+
+	void ApuName_ParseAmd_KeepsComputeCores()
+	{
+		CPPUNIT_ASSERT_EQUAL(0,
+			strcmp("A10 7850K Radeon R7, 12 Compute Cores 4C+8G",
+				parse_amd("AMD A10-7850K Radeon R7, 12 Compute Cores 4C+8G")));
+	}
+
+	void LongBrandString_ParseAmd_StaysTerminated()
+	{
+		// These inputs fill the 49-byte result buffer (a CPUID brand string
+		// is at most 48 characters), where replacing "(R)"/"(TM)" used to
+		// write past its end.
+		static const char* const kNames[] = {
+			"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ(R)",
+			"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ(R)",
+			"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ(TM)",
+			"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+		};
+		for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+			const char* result = parse_amd(kNames[i]);
+			CPPUNIT_ASSERT(strlen(result) <= 48);
+		}
+	}
+};
+
+
+CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(AmdCpuTypeTests, getTestSuiteName());
 #endif
 
 
