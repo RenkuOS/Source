@@ -775,7 +775,7 @@ static file_system_module_info sExfatFileSystem = {
 
 	"exfat",						// short_name
 	"ExFAT File System",			// pretty_name
-	0,								// DDM flags
+	B_DISK_SYSTEM_SUPPORTS_WRITING,	// DDM flags
 
 	// scanning
 	exfat_identify_partition,
