@@ -42,6 +42,8 @@ sem_id		intel_xe_accelerant_retrace_semaphore(void);
 status_t	intel_xe_create_mode_list(void);
 uint32		intel_xe_accelerant_mode_count(void);
 status_t	intel_xe_get_mode_list(display_mode* modeList);
+status_t	intel_xe_propose_display_mode(display_mode* target,
+				const display_mode* low, const display_mode* high);
 status_t	intel_xe_set_display_mode(display_mode* mode);
 status_t	intel_xe_get_display_mode(display_mode* currentMode);
 status_t	intel_xe_get_preferred_display_mode(display_mode* preferredMode);
@@ -53,6 +55,7 @@ uint32		intel_xe_dpms_mode(void);
 status_t	intel_xe_set_dpms_mode(uint32 dpmsFlags);
 status_t	intel_xe_set_brightness(float brightness);
 status_t	intel_xe_get_brightness(float* brightness);
+bool		intel_xe_update_connected_displays(bool* internalPanelOn);
 
 
 #endif	/* INTEL_XE_ACCELERANT_H */

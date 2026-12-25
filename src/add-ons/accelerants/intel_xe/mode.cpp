@@ -9,6 +9,16 @@
 	(the panel timing never changes; the pipe scaler fits a smaller plane).
 	Setting a mode accepts any request of the same size and color space as
 	one of them.
+
+	The driver's last mode may be the combined desktop (the panel's mode,
+	twice as wide, B_SCROLL: the Screen preferences' "combine
+	horizontally"), with the HDMI monitor showing the right half. It is
+	listed only while a monitor with an EDID is connected, and
+	B_UPDATE_CONNECTED_DISPLAYS tells app_server when that changes, so that
+	it leaves the combined desktop when the monitor goes away. The Screen
+	preferences offer it through their "Combine displays" menu, which they
+	show only when B_PROPOSE_DISPLAY_MODE answers their multi-monitor
+	settings tunnel.
 */
 
 
@@ -17,6 +27,8 @@
 #include <errno.h>
 #include <string.h>
 #include <unistd.h>
+
+#include <accelerant_ext.h>
 
 
 static bool
@@ -29,6 +41,52 @@ same_layout(const display_mode& a, const display_mode& b)
 }
 
 
+static bool
+is_combined(const display_mode& mode)
+{
+	return (mode.flags & B_SCROLL) != 0
+		&& mode.virtual_width == 2 * mode.timing.h_display;
+}
+
+
+static bool
+combined_listed(void)
+{
+	uint32 count = gInfo->shared_info->mode_count;
+	return count > 1 && is_combined(gInfo->mode_list[count - 1]);
+}
+
+
+static bool
+monitor_connected(const intel_xe_shared_info& shared)
+{
+	return shared.external_hpd == INTEL_XE_HPD_CONNECTED
+		&& shared.external_edid_blocks > 0;
+}
+
+
+/*!	Copies the driver's modes into the list, the combined one only with a
+	monitor. It is the driver's last mode, so the list's indices stay the
+	driver's (INTEL_XE_SET_MODE).
+*/
+static void
+fill_mode_list(void)
+{
+	intel_xe_shared_info& shared = *gInfo->shared_info;
+	uint32 count = shared.hw_mode_count;
+	if (count == 0 || count > INTEL_XE_MAX_MODES) {
+		gInfo->mode_list[0] = shared.current_mode;
+		count = 1;
+	} else {
+		memcpy(gInfo->mode_list, shared.modes, count * sizeof(display_mode));
+		if (count > 1 && is_combined(gInfo->mode_list[count - 1])
+			&& !monitor_connected(shared))
+			count--;
+	}
+	shared.mode_count = count;
+}
+
+
 status_t
 intel_xe_create_mode_list(void)
 {
@@ -38,16 +96,26 @@ intel_xe_create_mode_list(void)
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
 
-	intel_xe_shared_info& shared = *gInfo->shared_info;
-	uint32 count = shared.hw_mode_count;
-	if (count == 0 || count > INTEL_XE_MAX_MODES) {
-		gInfo->mode_list[0] = shared.current_mode;
-		count = 1;
-	} else
-		memcpy(gInfo->mode_list, shared.modes, count * sizeof(display_mode));
-	shared.mode_list_area = gInfo->mode_list_area;
-	shared.mode_count = count;
+	fill_mode_list();
+	gInfo->shared_info->mode_list_area = gInfo->mode_list_area;
 	return B_OK;
+}
+
+
+/*!	B_UPDATE_CONNECTED_DISPLAYS, asked once a second by app_server: true when
+	the mode list changed because the combined desktop came or went with
+	the monitor. The panel always shows a picture.
+*/
+bool
+intel_xe_update_connected_displays(bool* internalPanelOn)
+{
+	*internalPanelOn = true;
+	if (gInfo->is_clone)
+		return false;
+
+	uint32 count = gInfo->shared_info->mode_count;
+	fill_mode_list();
+	return gInfo->shared_info->mode_count != count;
 }
 
 
@@ -64,6 +132,51 @@ intel_xe_get_mode_list(display_mode* modeList)
 	memcpy(modeList, gInfo->mode_list,
 		gInfo->shared_info->mode_count * sizeof(display_mode));
 	return B_OK;
+}
+
+
+/*!	B_PROPOSE_DISPLAY_MODE, for the Screen preferences' multi-monitor
+	settings tunnel (preferences/screen/multimon.cpp) only, answered as
+	intel_extreme answers it: TestMultiMonSupport() succeeds while the
+	combined mode is listed, which shows "Combine displays"; "Swap
+	displays" stays "no" (the panel is always the left half). Any other
+	proposal gets B_UNSUPPORTED, as without the hook.
+*/
+status_t
+intel_xe_propose_display_mode(display_mode* target, const display_mode* low,
+	const display_mode* high)
+{
+	if ((target->timing.flags & RADEON_MODE_MULTIMON_REQUEST) != 0
+		&& (target->timing.flags & RADEON_MODE_MULTIMON_REPLY) == 0) {
+		if (!combined_listed())
+			return B_UNSUPPORTED;
+		target->timing.flags &= ~RADEON_MODE_MULTIMON_REQUEST;
+		target->timing.flags |= RADEON_MODE_MULTIMON_REPLY;
+		return B_OK;
+	}
+
+	bool tunnel = target->space == 0 && low->space == 0 && high->space == 0
+		&& low->virtual_width == 0xffff && low->virtual_height == 0xffff
+		&& high->virtual_width == 0 && high->virtual_height == 0
+		&& target->timing.pixel_clock == 0
+		&& low->timing.pixel_clock == 'TKTK'
+		&& high->timing.pixel_clock == 'KTKT';
+	if (!tunnel)
+		return B_UNSUPPORTED;
+	if (!combined_listed() || target->h_display_start != ms_swap)
+		return B_ERROR;
+		// ms_use_laptop_panel and ms_tv_standard do not apply
+
+	switch (target->v_display_start) {
+		case 0:
+			// get
+			target->timing.flags = 0;
+			return B_OK;
+		case 1:
+			// set: only "no"
+			return target->timing.flags == 0 ? B_OK : B_NOT_SUPPORTED;
+	}
+	return B_ERROR;
 }
 
 
@@ -96,10 +209,12 @@ intel_xe_get_display_mode(display_mode* currentMode)
 }
 
 
+//!	The panel's own mode (the driver's first), also when the current one is
+//!	scaled or the combined desktop that app_server falls back from.
 status_t
 intel_xe_get_preferred_display_mode(display_mode* preferredMode)
 {
-	*preferredMode = gInfo->shared_info->current_mode;
+	*preferredMode = gInfo->mode_list[0];
 	return B_OK;
 }
 
