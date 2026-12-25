@@ -1470,6 +1470,14 @@ BMessage::Unflatten(BDataIO* stream)
 	if ((fHeader->flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
 		&& fHeader->message_area >= 0) {
 		status_t result = _Reference();
+		if (result == B_OK && fHeader->message_area >= 0) {
+			// The sender may still have the area mapped writable, through a
+			// clone it made before transferring it: copy the data, so that
+			// it can't change after it was checked.
+			result = _CopyForWrite();
+			if (result != B_OK)
+				_Dereference();
+		}
 		if (result != B_OK) {
 			_InitHeader();
 			return result;

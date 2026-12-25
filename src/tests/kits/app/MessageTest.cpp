@@ -5,6 +5,8 @@
 
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include <Looper.h>
 #include <Message.h>
@@ -48,6 +50,7 @@ class MessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Constructor_Default_WhatIsZero);
 	CPPUNIT_TEST(Constructor_WithWhat_WhatIsCorrect);
 	CPPUNIT_TEST(Constructor_Copy_Matches);
+	CPPUNIT_TEST(Unflatten_ByArea_SenderCannotChangeIt);
 	CPPUNIT_TEST(Destructor_WithReply_ReceivedReply);
 	CPPUNIT_TEST(Destructor_NoReply_ReceivedNoReply);
 	CPPUNIT_TEST(EasyFind_OnEmpty_ReturnsDefaults);
@@ -104,6 +107,56 @@ public:
 		BMessage msg2(msg1);
 		CPPUNIT_ASSERT(msg2.what == msg1.what);
 		_CheckNullConstruction(msg2);
+	}
+
+	/**
+		Unflatten(BDataIO*) of a message passed in an area
+		@case			the sender keeps a writable clone of the area and
+						writes to it after the message was received
+		@results		the received message doesn't change
+	 */
+	void Unflatten_ByArea_SenderCannotChangeIt()
+	{
+		BMessage source('area');
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.AddString("name", "original"));
+		ssize_t flatSize = source.FlattenedSize();
+		char* flat = (char*)malloc(flatSize);
+		CPPUNIT_ASSERT(flat != NULL);
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.Flatten(flat, flatSize));
+
+		// Do what BMessage::_SendMessage() does for a large message, and
+		// what a hostile sender would add: keep a clone of the area.
+		BMessage::message_header header;
+		memcpy(&header, flat, sizeof(header));
+		size_t bodySize = flatSize - sizeof(header);
+		size_t areaSize = (bodySize + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
+		void* address = NULL;
+		area_id area = create_area("BMessage data", &address, B_ANY_ADDRESS,
+			areaSize, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+		CPPUNIT_ASSERT(area >= 0);
+		memcpy(address, flat + sizeof(header), bodySize);
+		free(flat);
+
+		void* cloneAddress = NULL;
+		area_id clone = clone_area("BMessage data clone", &cloneAddress,
+			B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, area);
+		CPPUNIT_ASSERT(clone >= 0);
+
+		header.flags |= MESSAGE_FLAG_PASS_BY_AREA;
+		header.message_area = area;
+
+		BMessage message;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.Unflatten((const char*)&header));
+		CPPUNIT_ASSERT_EQUAL(std::string("original"),
+			std::string(message.GetString("name", "")));
+
+		char* string = (char*)memmem(cloneAddress, bodySize, "original", 8);
+		CPPUNIT_ASSERT(string != NULL);
+		memcpy(string, "changed", 8);
+		CPPUNIT_ASSERT_EQUAL(std::string("original"),
+			std::string(message.GetString("name", "")));
+
+		delete_area(clone);
 	}
 
 	void Destructor_WithReply_ReceivedReply()
