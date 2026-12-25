@@ -181,10 +181,14 @@ Pattern::_SniffNext(off_t& start, off_t end, const Data& data) const
 		start = buffer - data.buffer;
 	}
 
-	// See if the buffer is still long enough for a match.
+	// See if a match starting here still fits in the range. memmem() may
+	// have found a start past the last start of the range; any later start
+	// won't fit either.
 	int32 len = fStringLength;
-	if ((data.length - start) < (size_t)len)
+	if (end - start < len) {
+		start = end;
 		return false;
+	}
 
 	// Compare the remainder.
 	string += fUnmaskedStartLength;

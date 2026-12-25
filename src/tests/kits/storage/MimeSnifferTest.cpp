@@ -76,6 +76,7 @@ class MimeSnifferTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(OctalSecondByteMasked_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(OctalFirstByteMasked_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(OctalBothBytesMatch_Sniffer_ReturnsExpected);
+	CPPUNIT_TEST(MaskedPatternPastRangeEnd_Sniffer_ReturnsFalse);
 	CPPUNIT_TEST(InvalidPatterns_Parser_ReturnsExpected);
 	CPPUNIT_TEST(Null_Parser_ReturnsExpected);
 #endif
@@ -179,6 +180,22 @@ class MimeSnifferTest : public CppUnit::TestFixture {
 				CPPUNIT_ASSERT_EQUAL_MESSAGE(rules[i], expected[i], match);
 			}
 		}
+	}
+
+	void _SniffOneTestHelper(const char* ruleString,
+		const std::string& dataStr, bool expected)
+	{
+		Rule rule;
+		BString errorMsg;
+		CPPUNIT_ASSERT_EQUAL(B_OK, parse(ruleString, &rule, &errorMsg));
+
+		Data data;
+		data.buffer = (const uint8*)dataStr.data();
+		data.length = dataStr.length();
+		BString message;
+		message << ruleString << " on \"" << dataStr.c_str() << "\"";
+		CPPUNIT_ASSERT_EQUAL_MESSAGE(message.String(), expected,
+			rule.Sniff(data));
 	}
 
 public:
@@ -1068,6 +1085,27 @@ public:
 			false, false, false, false
 		};
 		_SnifferTestHelper(data, expected);
+	}
+
+	void MaskedPatternPastRangeEnd_Sniffer_ReturnsFalse()
+	{
+		// With a mask, only the unmasked start of the pattern ('A') is
+		// searched for, and it could be found past the end of the range.
+		const char* rules[] = {
+			"1.0 ('AB' & \\xFF\\x00)",
+			"1.0 ([0] 'AB' & \\xFF\\x00)",
+		};
+		for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+			_SniffOneTestHelper(rules[i], "AB", true);
+			_SniffOneTestHelper(rules[i], "AX", true);
+			_SniffOneTestHelper(rules[i], "xAB", false);
+			_SniffOneTestHelper(rules[i], "xxAB", false);
+		}
+
+		_SniffOneTestHelper("1.0 [0:1] ('AB' & \\xFF\\x00)", "xAB", true);
+		_SniffOneTestHelper("1.0 [0:1] ('AB' & \\xFF\\x00)", "xxAB", false);
+		_SniffOneTestHelper("1.0 [1] ('ABC' & \\xFF\\xFF\\x00)", "xxABC",
+			false);
 	}
 };
 
