@@ -422,16 +422,6 @@ ResourceFile::_InitFile(BFile& file, bool clobber)
 		// ELF file
 		fFileType = FILE_TYPE_ELF;
 		_InitELFFile(file);
-	} else if (!memcmp(magic, kX86ResourceFileMagic, 2)) {
-		// x86 resource file with screwed magic?
-//		Warnings::AddCurrentWarning("File magic is 0x%08lx. Should be 0x%08lx "
-//									"for x86 resource file. Try anyway.",
-//									ntohl(*(uint32*)magic),
-//									ntohl(*(uint32*)kX86ResourceFileMagic));
-		fHostEndianess = B_HOST_IS_LENDIAN;
-		fFileType = FILE_TYPE_X86_RESOURCE;
-		fFile.SetTo(&file, kX86ResourcesOffset);
-		fEmptyResources = true;
 	} else {
 		if (clobber) {
 			// make it an x86 resource file
