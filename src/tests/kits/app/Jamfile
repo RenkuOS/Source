@@ -135,6 +135,8 @@ UnitTestLib libapptest.so
 	: be [ TargetLibstdc++ ]
 ;
 
+SimpleTest ClipboardCommitTest : ClipboardCommitTest.cpp : be ;
+
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
 SimpleTest DanoMessageTest :
