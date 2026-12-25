@@ -7,6 +7,7 @@
 #include <Key.h>
 
 #include <stdio.h>
+#include <string.h>
 
 
 #if 0
@@ -30,6 +31,18 @@ CompareLists(BObjectList<BString> a, BObjectList<BString> b)
 // #pragma mark - Generic BKey
 
 
+static void
+wipe_buffer(const void* buffer, size_t length)
+{
+	if (buffer == NULL)
+		return;
+
+	memset(const_cast<void*>(buffer), 0, length);
+	// keep the compiler from dropping the memset() before the buffer is freed
+	__asm__ __volatile__("" : : "r"(buffer) : "memory");
+}
+
+
 BKey::BKey()
 {
 	Unset();
@@ -51,6 +64,7 @@ BKey::BKey(BKey& other)
 
 BKey::~BKey()
 {
+	wipe_buffer(fData.Buffer(), fData.BufferLength());
 }
 
 
@@ -118,6 +132,7 @@ BKey::SecondaryIdentifier() const
 status_t
 BKey::SetData(const uint8* data, size_t length)
 {
+	wipe_buffer(fData.Buffer(), fData.BufferLength());
 	fData.SetSize(0);
 	ssize_t bytesWritten = fData.WriteAt(0, data, length);
 	if (bytesWritten < 0)
@@ -301,6 +316,8 @@ BPasswordKey::BPasswordKey(const char* password, BKeyPurpose purpose,
 
 
 BPasswordKey::BPasswordKey(BPasswordKey& other)
+	:
+	BKey(other)
 {
 }
 

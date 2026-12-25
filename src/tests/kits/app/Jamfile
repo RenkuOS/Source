@@ -137,6 +137,8 @@ UnitTestLib libapptest.so
 
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
+SimpleTest KeyTest : KeyTest.cpp : be ;
+
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
 	dano_message.cpp
