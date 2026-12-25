@@ -20,6 +20,9 @@
 #include "runtime_loader_private.h"
 
 
+static const char* const kThreadAtExitFunctionName = "__cxa_thread_atexit";
+
+
 /*!	Checks whether \a name matches the name of \a image.
 
 	It is expected that \a name does not contain directory components. It is
@@ -627,8 +630,24 @@ resolve_symbol(image_t* rootImage, image_t* image, elf_sym* sym,
 		}
 
 		// search the symbol
-		sharedSym = rootImage->find_undefined_symbol(rootImage, image,
-			SymbolLookupInfo(symName, type, versionInfo, 0, sym), &sharedImage);
+		sharedSym = NULL;
+		if (strcmp(symName, kThreadAtExitFunctionName) == 0) {
+			// The function that registers the destructor of a thread_local
+			// object: libstdc++ comes with one, but only libroot's can
+			// keep the image loaded until the destructor has been called.
+			sharedImage = find_loaded_image_by_name("libroot.so",
+				IMAGE_TYPE_TO_MASK(B_LIBRARY_IMAGE));
+			if (sharedImage != NULL && sharedImage != image) {
+				sharedSym = find_symbol(sharedImage,
+					SymbolLookupInfo(symName, type));
+			}
+		}
+
+		if (sharedSym == NULL) {
+			sharedSym = rootImage->find_undefined_symbol(rootImage, image,
+				SymbolLookupInfo(symName, type, versionInfo, 0, sym),
+				&sharedImage);
+		}
 	}
 
 	enum {

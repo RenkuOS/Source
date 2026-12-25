@@ -70,7 +70,11 @@ __pthread_destroy_thread(void)
 		handler->function(handler->argument);
 	}
 
+	// The destructors of the thread's thread_local objects (C++), then the
+	// ones of its keys, which may have created more of the former.
+	_thread_call_atexit_hooks();
 	__pthread_key_call_destructors(thread);
+	_thread_call_atexit_hooks();
 
 	if ((atomic_or(&thread->flags, THREAD_DEAD) & THREAD_DETACHED) != 0)
 		free(thread);

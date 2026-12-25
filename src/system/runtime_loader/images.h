@@ -29,8 +29,15 @@ enum {
 	RFLAG_REMAPPED				= 0x8000,
 
 	RFLAG_VISITED				= 0x10000,
-	RFLAG_USE_FOR_RESOLVING		= 0x20000
+	RFLAG_USE_FOR_RESOLVING		= 0x20000,
 		// temporarily set in the symbol resolution code
+	RFLAG_NEEDED_BY_THREADS		= 0x40000,
+		// threads have yet to call hooks in the image (the destructors of
+		// thread_local objects); valid only right after
+		// update_images_needed_by_threads() in elf.cpp
+	RFLAG_KEPT_FOR_THREADS		= 0x80000
+		// the last reference was given up while RFLAG_NEEDED_BY_THREADS
+		// was set; put_images_kept_for_threads() really gives it up
 };
 
 
@@ -50,6 +57,7 @@ image_t*	create_image(const char* name, const char* path, int regionCount);
 void		delete_image_struct(image_t* image);
 void		delete_image(image_t* image);
 void		put_image(image_t* image);
+void		put_images_kept_for_threads();
 void		put_image_dependencies(image_t* image);
 
 status_t	map_image(int fd, char const* path, image_t* image, bool fixed);

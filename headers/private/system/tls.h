@@ -23,6 +23,8 @@ enum {
 	TLS_DYNAMIC_THREAD_VECTOR,
 	TLS_MALLOC_SLOT,
 	TLS_LOCALE_SLOT,
+	TLS_THREAD_ATEXIT_SLOT,
+		// the thread's __cxa_thread_atexit_impl() hooks
 
 	// Note: these entries can safely be changed between
 	// releases; 3rd party code always calls tls_allocate()
