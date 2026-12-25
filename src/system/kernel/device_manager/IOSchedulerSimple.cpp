@@ -23,6 +23,19 @@
 #include "IOSchedulerRoster.h"
 
 
+// Drivers allocate the scheduler with new, so its size is built into them;
+// with a kernel and a driver from different builds, a larger scheduler would
+// be constructed past the end of the allocation. Keep the size and the field
+// offsets: fNotifierDestroyed and fUnused took the place of an unused
+// IORequestList.
+static_assert(sizeof(bool*) + sizeof(void*) == sizeof(IORequestList),
+	"IOSchedulerSimple's field offsets changed");
+#if defined(__LP64__) && !B_DEBUG_SPINLOCK_CONTENTION
+static_assert(sizeof(IOSchedulerSimple) == 416,
+	"IOSchedulerSimple's size changed: drivers allocate it");
+#endif
+
+
 //#define TRACE_IO_SCHEDULER
 #ifdef TRACE_IO_SCHEDULER
 #	define TRACE(x...) dprintf(x)
@@ -109,12 +122,13 @@ IOSchedulerSimple::IOSchedulerSimple(DMAResource* resource)
 	IOScheduler(resource),
 	fSchedulerThread(-1),
 	fRequestNotifierThread(-1),
+	fNotifierDestroyed(NULL),
+	fUnused(NULL),
 	fOperationArray(NULL),
 	fRequestOwners(NULL),
 	fBlockSize(0),
 	fPendingOperations(0),
-	fTerminating(false),
-	fNotifierDestroyed(NULL)
+	fTerminating(false)
 {
 	mutex_init(&fLock, "I/O scheduler");
 	B_INITIALIZE_SPINLOCK(&fFinisherLock);
@@ -161,6 +175,9 @@ IOSchedulerSimple::~IOSchedulerSimple()
 		// the callback returns, without touching this object again, and
 		// frees the flag. (The scheduler thread only finishes requests
 		// without callbacks, so it cannot get here.)
+		// No other request can be waiting for its notification: each holds
+		// a reference to the device, which is gone.
+		ASSERT(fFinishedRequests.IsEmpty());
 		*fNotifierDestroyed = true;
 	} else {
 		if (fRequestNotifierThread >= 0)
