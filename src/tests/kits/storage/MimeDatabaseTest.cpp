@@ -24,6 +24,7 @@
 #include <mime/InstalledTypes.h>
 #include <mime/MimeSniffer.h>
 #include <mime/SnifferRules.h>
+#include <mime/TextSnifferAddon.h>
 #include <mime/database_support.h>
 
 #include "sniffer/Parser.h"
@@ -111,6 +112,9 @@ class MimeDatabaseTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(FailedParse_Parser_DoesNotLeak);
 	CPPUNIT_TEST(ReplacedRule_SnifferRules_DoesNotLeak);
 	CPPUNIT_TEST(TypesWithoutRule_SnifferRules_DoesNotLeak);
+	CPPUNIT_TEST(Utf8LastWord_TextSniffer_FindsSubtype);
+	CPPUNIT_TEST(OnlySpaces_TextSniffer_ReturnsPlainText);
+	CPPUNIT_TEST(BinaryAfter64KiB_TextSniffer_ReturnsText);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -349,6 +353,58 @@ public:
 		for (int32 i = 0; i < 400; i++)
 			_BuildRuleList();
 		_AssertNoGrowth(before);
+	}
+
+	void Utf8LastWord_TextSniffer_FindsSubtype()
+	{
+		// The words were looked for up to the length of the data in
+		// bytes, not in characters, so the last word of UTF-8 text ran
+		// into unused memory.
+		_CreateType("text", "x-c", "text/x-c");
+
+		TextSnifferAddon sniffer(fLocation);
+		BMimeType type;
+		const char* text = "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9 #include";
+		CPPUNIT_ASSERT(sniffer.GuessMimeType(NULL, text, strlen(text), &type)
+			>= 0);
+		CPPUNIT_ASSERT_EQUAL(BString("text/x-c"), BString(type.Type()));
+
+		text = "#include";
+		CPPUNIT_ASSERT(sniffer.GuessMimeType(NULL, text, strlen(text), &type)
+			>= 0);
+		CPPUNIT_ASSERT_EQUAL(BString("text/x-c"), BString(type.Type()));
+	}
+
+	void OnlySpaces_TextSniffer_ReturnsPlainText()
+	{
+		// The troff check skips spaces after a leading '.'; it relies on
+		// the converted text being terminated.
+		TextSnifferAddon sniffer(fLocation);
+		BMimeType type;
+		const char* text = ".   \n\n \t ";
+		CPPUNIT_ASSERT(sniffer.GuessMimeType(NULL, text, strlen(text), &type)
+			>= 0);
+		CPPUNIT_ASSERT_EQUAL(BString("text/plain"), BString(type.Type()));
+	}
+
+	void BinaryAfter64KiB_TextSniffer_ReturnsText()
+	{
+		// Only the first 64 KiB are looked at, as when sniffing a file. The
+		// whole buffer used to be converted, at about nine times its size.
+		const size_t textSize = 64 * 1024;
+		const size_t size = 4 * textSize;
+		char* buffer = (char*)malloc(size);
+		CPPUNIT_ASSERT(buffer != NULL);
+		for (size_t i = 0; i < textSize; i++)
+			buffer[i] = i % 8 == 7 ? ' ' : 'a';
+		memset(buffer + textSize, 0, size - textSize);
+
+		TextSnifferAddon sniffer(fLocation);
+		BMimeType type;
+		float priority = sniffer.GuessMimeType(NULL, buffer, size, &type);
+		free(buffer);
+		CPPUNIT_ASSERT(priority >= 0);
+		CPPUNIT_ASSERT_EQUAL(BString("text/plain"), BString(type.Type()));
 	}
 
 private:
