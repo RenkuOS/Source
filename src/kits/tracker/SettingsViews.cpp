@@ -41,6 +41,7 @@ All rights reserved.
 #include <CheckBox.h>
 #include <ColorControl.h>
 #include <ControlLook.h>
+#include <Font.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
 #include <MenuField.h>
@@ -71,6 +72,18 @@ send_bool_notices(uint32 what, const char* name, bool value)
 	BMessage message;
 	message.AddBool(name, value);
 	tracker->SendNotices(what, &message);
+}
+
+
+static BStringView*
+make_section_label(const char* text)
+{
+	BStringView* label = new BStringView("SectionLabel", text);
+	BFont font(*be_bold_font);
+	font.SetSize(11);
+	label->SetFont(&font);
+	label->SetHighColor(make_color(92, 92, 88));
+	return label;
 }
 
 
@@ -406,6 +419,10 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowFullPathInTitleBarCheckBox(NULL),
 	fSingleWindowBrowseCheckBox(NULL),
 	fShowNavigatorCheckBox(NULL),
+	fShowSidebarCheckBox(NULL),
+	fShowBreadcrumbBarCheckBox(NULL),
+	fShowTabsCheckBox(NULL),
+	fShowZebraStripesCheckBox(NULL),
 	fOutlineSelectionCheckBox(NULL),
 	fSortFolderNamesFirstCheckBox(NULL),
 	fHideDotFilesCheckBox(NULL),
@@ -414,6 +431,10 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowFullPathInTitleBar(kDefaultShowFullPathInTitleBar),
 	fSingleWindowBrowse(kDefaultSingleWindowBrowse),
 	fShowNavigator(kDefaultShowNavigator),
+	fShowSidebar(kDefaultShowSidebar),
+	fShowBreadcrumbBar(kDefaultShowBreadcrumbBar),
+	fShowTabs(kDefaultShowTabs),
+	fShowZebraStripes(kDefaultShowZebraStripes),
 	fTransparentSelection(kDefaultTransparentSelection),
 	fSortFolderNamesFirst(kDefaultSortFolderNamesFirst),
 	fHideDotFiles(kDefaultHideDotFiles),
@@ -431,6 +452,22 @@ WindowsSettingsView::WindowsSettingsView()
 	fShowNavigatorCheckBox = new BCheckBox("",
 		B_TRANSLATE("Show navigator"),
 		new BMessage(kShowNavigatorChanged));
+
+	fShowSidebarCheckBox = new BCheckBox("",
+		B_TRANSLATE("Show sidebar"),
+		new BMessage(kShowSidebarChanged));
+
+	fShowBreadcrumbBarCheckBox = new BCheckBox("",
+		B_TRANSLATE("Show breadcrumb bar"),
+		new BMessage(kShowBreadcrumbBarChanged));
+
+	fShowTabsCheckBox = new BCheckBox("",
+		B_TRANSLATE("Show tabs"),
+		new BMessage(kShowTabsChanged));
+
+	fShowZebraStripesCheckBox = new BCheckBox("",
+		B_TRANSLATE("Zebra-striping in list view"),
+		new BMessage(kShowZebraStripesChanged));
 
 	fOutlineSelectionCheckBox = new BCheckBox("",
 		B_TRANSLATE("Outline selection rectangle only"),
@@ -454,24 +491,32 @@ WindowsSettingsView::WindowsSettingsView()
 
 	const float spacing = be_control_look->DefaultItemSpacing();
 
-	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
-		.AddGroup(B_VERTICAL, 0)
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 4)
+		.AddGroup(B_VERTICAL, 2)
+			.Add(make_section_label(B_TRANSLATE("Window behavior")))
 			.Add(fShowFullPathInTitleBarCheckBox)
 			.Add(fSingleWindowBrowseCheckBox)
-			.End()
-		.AddGroup(B_VERTICAL)
 			.Add(fShowNavigatorCheckBox)
-			.SetInsets(spacing * 2, 0, 0, 0)
 			.End()
-		.AddGroup(B_VERTICAL, 0)
+		.AddGroup(B_VERTICAL, 2)
+			.Add(make_section_label(B_TRANSLATE("Tracker features")))
+			.Add(fShowSidebarCheckBox)
+			.Add(fShowTabsCheckBox)
+			.Add(fShowBreadcrumbBarCheckBox)
+			.SetInsets(0, spacing, 0, 0)
+			.End()
+		.AddGroup(B_VERTICAL, 2)
+			.Add(make_section_label(B_TRANSLATE("List and icon options")))
+			.Add(fShowZebraStripesCheckBox)
 			.Add(fOutlineSelectionCheckBox)
 			.Add(fSortFolderNamesFirstCheckBox)
 			.Add(fHideDotFilesCheckBox)
 			.Add(fTypeAheadFilteringCheckBox)
 			.Add(fGenerateImageThumbnailsCheckBox)
+			.SetInsets(0, spacing, 0, 0)
 			.End()
 		.AddGlue()
-		.SetInsets(spacing);
+		.SetInsets(0);
 }
 
 
@@ -480,6 +525,10 @@ WindowsSettingsView::AttachedToWindow()
 {
 	fSingleWindowBrowseCheckBox->SetTarget(this);
 	fShowNavigatorCheckBox->SetTarget(this);
+	fShowSidebarCheckBox->SetTarget(this);
+	fShowBreadcrumbBarCheckBox->SetTarget(this);
+	fShowTabsCheckBox->SetTarget(this);
+	fShowZebraStripesCheckBox->SetTarget(this);
 	fShowFullPathInTitleBarCheckBox->SetTarget(this);
 	fOutlineSelectionCheckBox->SetTarget(this);
 	fSortFolderNamesFirstCheckBox->SetTarget(this);
@@ -525,6 +574,32 @@ WindowsSettingsView::MessageReceived(BMessage* message)
 		case kShowNavigatorChanged:
 			settings.SetShowNavigator(fShowNavigatorCheckBox->Value() == 1);
 			tracker->SendNotices(kShowNavigatorChanged);
+			Window()->PostMessage(kSettingsContentsModified);
+			break;
+
+		case kShowSidebarChanged:
+			settings.SetShowSidebar(fShowSidebarCheckBox->Value() == 1);
+			tracker->SendNotices(kShowSidebarChanged);
+			Window()->PostMessage(kSettingsContentsModified);
+			break;
+
+		case kShowBreadcrumbBarChanged:
+			settings.SetShowBreadcrumbBar(
+				fShowBreadcrumbBarCheckBox->Value() == 1);
+			tracker->SendNotices(kShowBreadcrumbBarChanged);
+			Window()->PostMessage(kSettingsContentsModified);
+			break;
+
+		case kShowTabsChanged:
+			settings.SetShowTabs(fShowTabsCheckBox->Value() == 1);
+			tracker->SendNotices(kShowTabsChanged);
+			Window()->PostMessage(kSettingsContentsModified);
+			break;
+
+		case kShowZebraStripesChanged:
+			settings.SetShowZebraStripes(
+				fShowZebraStripesCheckBox->Value() == 1);
+			tracker->SendNotices(kShowZebraStripesChanged);
 			Window()->PostMessage(kSettingsContentsModified);
 			break;
 
@@ -619,6 +694,26 @@ WindowsSettingsView::SetDefaults()
 		tracker->SendNotices(kShowNavigatorChanged);
 	}
 
+	if (settings.ShowSidebar() != kDefaultShowSidebar) {
+		settings.SetShowSidebar(kDefaultShowSidebar);
+		tracker->SendNotices(kShowSidebarChanged);
+	}
+
+	if (settings.ShowBreadcrumbBar() != kDefaultShowBreadcrumbBar) {
+		settings.SetShowBreadcrumbBar(kDefaultShowBreadcrumbBar);
+		tracker->SendNotices(kShowBreadcrumbBarChanged);
+	}
+
+	if (settings.ShowTabs() != kDefaultShowTabs) {
+		settings.SetShowTabs(kDefaultShowTabs);
+		tracker->SendNotices(kShowTabsChanged);
+	}
+
+	if (settings.ShowZebraStripes() != kDefaultShowZebraStripes) {
+		settings.SetShowZebraStripes(kDefaultShowZebraStripes);
+		tracker->SendNotices(kShowZebraStripesChanged);
+	}
+
 	if (settings.TransparentSelection() != kDefaultTransparentSelection) {
 		settings.SetTransparentSelection(kDefaultTransparentSelection);
 		send_bool_notices(kTransparentSelectionChanged,
@@ -661,6 +756,10 @@ WindowsSettingsView::IsDefaultable() const
 	return settings.ShowFullPathInTitleBar() != kDefaultShowFullPathInTitleBar
 		|| settings.SingleWindowBrowse() != kDefaultSingleWindowBrowse
 		|| settings.ShowNavigator() != kDefaultShowNavigator
+		|| settings.ShowSidebar() != kDefaultShowSidebar
+		|| settings.ShowBreadcrumbBar() != kDefaultShowBreadcrumbBar
+		|| settings.ShowTabs() != kDefaultShowTabs
+		|| settings.ShowZebraStripes() != kDefaultShowZebraStripes
 		|| settings.TransparentSelection() != kDefaultTransparentSelection
 		|| settings.SortFolderNamesFirst() != kDefaultSortFolderNamesFirst
 		|| settings.HideDotFiles() != kDefaultHideDotFiles
@@ -686,6 +785,26 @@ WindowsSettingsView::Revert()
 	if (settings.SingleWindowBrowse() != fSingleWindowBrowse) {
 		settings.SetSingleWindowBrowse(fSingleWindowBrowse);
 		tracker->SendNotices(kSingleWindowBrowseChanged);
+	}
+
+	if (settings.ShowSidebar() != fShowSidebar) {
+		settings.SetShowSidebar(fShowSidebar);
+		tracker->SendNotices(kShowSidebarChanged);
+	}
+
+	if (settings.ShowBreadcrumbBar() != fShowBreadcrumbBar) {
+		settings.SetShowBreadcrumbBar(fShowBreadcrumbBar);
+		tracker->SendNotices(kShowBreadcrumbBarChanged);
+	}
+
+	if (settings.ShowTabs() != fShowTabs) {
+		settings.SetShowTabs(fShowTabs);
+		tracker->SendNotices(kShowTabsChanged);
+	}
+
+	if (settings.ShowZebraStripes() != fShowZebraStripes) {
+		settings.SetShowZebraStripes(fShowZebraStripes);
+		tracker->SendNotices(kShowZebraStripesChanged);
 	}
 
 	if (settings.ShowNavigator() != fShowNavigator) {
@@ -737,6 +856,10 @@ WindowsSettingsView::ShowCurrentSettings()
 	fSingleWindowBrowseCheckBox->SetValue(settings.SingleWindowBrowse());
 	fShowNavigatorCheckBox->SetEnabled(settings.SingleWindowBrowse());
 	fShowNavigatorCheckBox->SetValue(settings.ShowNavigator());
+	fShowSidebarCheckBox->SetValue(settings.ShowSidebar());
+	fShowBreadcrumbBarCheckBox->SetValue(settings.ShowBreadcrumbBar());
+	fShowTabsCheckBox->SetValue(settings.ShowTabs());
+	fShowZebraStripesCheckBox->SetValue(settings.ShowZebraStripes());
 	fOutlineSelectionCheckBox->SetValue(settings.TransparentSelection()
 		? B_CONTROL_OFF : B_CONTROL_ON);
 	fSortFolderNamesFirstCheckBox->SetValue(settings.SortFolderNamesFirst());
@@ -755,6 +878,10 @@ WindowsSettingsView::RecordRevertSettings()
 	fShowFullPathInTitleBar = settings.ShowFullPathInTitleBar();
 	fSingleWindowBrowse = settings.SingleWindowBrowse();
 	fShowNavigator = settings.ShowNavigator();
+	fShowSidebar = settings.ShowSidebar();
+	fShowBreadcrumbBar = settings.ShowBreadcrumbBar();
+	fShowTabs = settings.ShowTabs();
+	fShowZebraStripes = settings.ShowZebraStripes();
 	fTransparentSelection = settings.TransparentSelection();
 	fSortFolderNamesFirst = settings.SortFolderNamesFirst();
 	fHideDotFiles = settings.HideDotFiles();
@@ -771,6 +898,10 @@ WindowsSettingsView::IsRevertable() const
 	return fShowFullPathInTitleBar != settings.ShowFullPathInTitleBar()
 		|| fSingleWindowBrowse != settings.SingleWindowBrowse()
 		|| fShowNavigator != settings.ShowNavigator()
+		|| fShowSidebar != settings.ShowSidebar()
+		|| fShowBreadcrumbBar != settings.ShowBreadcrumbBar()
+		|| fShowTabs != settings.ShowTabs()
+		|| fShowZebraStripes != settings.ShowZebraStripes()
 		|| fTransparentSelection != settings.TransparentSelection()
 		|| fSortFolderNamesFirst != settings.SortFolderNamesFirst()
 		|| fHideDotFiles != settings.HideDotFiles()
