@@ -73,6 +73,17 @@ get_pci_driver(device_node* parent, pci_device_module_info*& pci,
 }
 
 
+static sdhci_controller
+sdhci_pci_controller(uint16 vendor, uint16 device)
+{
+	// The separate Braswell SD slot (2296) uses normal card detection
+	// and must never receive an eMMC reset pulse.
+	if (vendor == 0x8086 && device == 0x2294)
+		return kBraswellEMMC;
+	return kStandardSDHCI;
+}
+
+
 // The SDHCI slot number counts register sets, not individual PCI BARs.
 // Check the skipped sets as well, since each may consume two entries.
 static status_t
@@ -170,7 +181,8 @@ init_bus_pci(device_node* node, void** bus_cookie)
 	uint8_t irq = pciInfo.u.h0.interrupt_line;
 	TRACE("irq interrupt line: %d\n", irq);
 
-	SdhciBus* bus = new(std::nothrow) SdhciBus(regs, irq, false);
+	SdhciBus* bus = new(std::nothrow) SdhciBus(regs, irq, false,
+		sdhci_pci_controller(pciInfo.vendor_id, pciInfo.device_id));
 
 	status = B_NO_MEMORY;
 	if (bus != NULL)

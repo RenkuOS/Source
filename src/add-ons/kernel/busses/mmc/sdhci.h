@@ -59,9 +59,18 @@ enum sdhci_stop_mode {
 };
 
 
+enum sdhci_controller : uint8 {
+	kStandardSDHCI,
+	kBraswellEMMC
+};
+
+
 class SdhciBus {
 	public:
-								SdhciBus(struct registers* registers, uint8_t irq, bool poll);
+								SdhciBus(struct registers* registers,
+									uint8_t irq, bool poll,
+									sdhci_controller controller
+										= kStandardSDHCI);
 								~SdhciBus();
 
 			void				EnableInterrupts(uint32_t mask);
@@ -263,12 +272,23 @@ class PresentState {
 
 class PowerControl {
 	public:
-		uint8_t Bits() { return fBits; }
+		uint8_t Bits() const { return fBits; }
 
 		void SetVoltage(int voltage) {
 			fBits |= voltage | kBusPowerOn;
 		}
 		void PowerOff() { fBits &= ~kBusPowerOn; }
+
+		void ResetEMMC() {
+			// Only cards with RST_n_FUNCTION enabled act on the pulse.
+			// Preserve the supply while asserting reset for 10 us, then
+			// allow 300 us for recovery before starting the card clock.
+			const uint8_t reset = 1 << 4;
+			fBits |= reset;
+			spin(10);
+			fBits &= static_cast<uint8_t>(~reset);
+			spin(300);
+		}
 
 		static const uint8_t k3v3 = 7 << 1;
 		static const uint8_t k3v0 = 6 << 1;
@@ -459,8 +479,13 @@ class Capabilities
 		bool Embedded8Bit() { return (fBits >> 18) & 1; }
 		uint8_t MaxBlockLength() { return (fBits >> 16) & 3; }
 		uint8_t BaseClockFrequency() { return (fBits >> 8) & 0xFF; }
-		uint32_t TimeoutClockFrequency()
+		uint32_t TimeoutClockFrequency(sdhci_controller controller)
 		{
+			// The Braswell eMMC function reports the wrong timeout clock.
+			// The data timeout counter actually runs at 1 MHz (1000 kHz).
+			if (controller == kBraswellEMMC)
+				return 1000;
+
 			bool megahertz = (fBits >> 7) & 1;
 			uint32_t frequency = fBits & 0x3f;
 			if (megahertz)

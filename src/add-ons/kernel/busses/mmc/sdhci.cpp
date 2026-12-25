@@ -57,7 +57,8 @@ sdhci_generic_interrupt(void* data)
 }
 
 
-SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
+SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
+	sdhci_controller controller)
 	:
 	fRegisters(registers),
 	fCommandResult(0),
@@ -179,7 +180,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		fRegisters->capabilities.SupportedVoltages(),
 		fRegisters->capabilities.MaxBlockLength(),
 		fRegisters->capabilities.BaseClockFrequency(),
-		fRegisters->capabilities.TimeoutClockFrequency());
+		fRegisters->capabilities.TimeoutClockFrequency(controller));
 	TRACE("Initial host control: %x\n", fRegisters->host_control.Bits());
 	TRACE("Initial host control 2: %x\n", fRegisters->host_control_2);
 
@@ -191,6 +192,11 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 
 	// Turn on the power supply to the card, if there is a card inserted
 	if (PowerOn()) {
+		// Only reset soldered eMMC here, before enabling the card clock.
+		if (controller == kBraswellEMMC) {
+			fRegisters->power_control.ResetEMMC();
+			TRACE_ALWAYS("Braswell eMMC: reset pulse, 1 MHz timeout clock\n");
+		}
 		fStatus = SetClock(400, false);
 		if (fStatus != B_OK) {
 			ERROR("cannot set initial 400 kHz clock: %s\n", strerror(fStatus));
@@ -198,7 +204,8 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		}
 	}
 
-	fRegisters->timeout_control.SetDivider(fRegisters->capabilities.TimeoutClockFrequency(), 500);
+	fRegisters->timeout_control.SetDivider(
+		fRegisters->capabilities.TimeoutClockFrequency(controller), 500);
 
 	// Finally, configure some useful interrupts
 	EnableInterrupts(SDHCI_INT_CMD_CMP | SDHCI_INT_CARD_REM
