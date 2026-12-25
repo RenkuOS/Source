@@ -620,8 +620,11 @@ void ieee80211_end_scan(struct ifnet *);
 void ieee80211_reset_scan(struct ifnet *);
 #ifdef __HAIKU__
 void ieee80211_notify_scan_done(struct ieee80211com *);
+#define IEEE80211_ROAM_RX_BEACON	0	/* ieee80211_roam_input() kinds */
+#define IEEE80211_ROAM_RX_DATA		1
 void ieee80211_roam_input(struct ieee80211com *, struct ieee80211_node *,
-		int);
+		int, int);
+void ieee80211_roam_scan_failed(struct ieee80211com *);
 #endif
 struct ieee80211_node *ieee80211_alloc_node(struct ieee80211com *,
 		const u_int8_t *);
