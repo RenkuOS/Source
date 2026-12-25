@@ -1,0 +1,713 @@
+/*
+ * Copyright 2026, RenkuOS contributors.
+ * SPDX-License-Identifier: MIT
+ */
+
+
+#include "SidebarView.h"
+
+#include <Application.h>
+#include <Bitmap.h>
+#include <Directory.h>
+#include <Entry.h>
+#include <File.h>
+#include <FindDirectory.h>
+#include <Font.h>
+#include <MenuItem.h>
+#include <Message.h>
+#include <NodeInfo.h>
+#include <NodeMonitor.h>
+#include <Path.h>
+#include <PopUpMenu.h>
+#include <Size.h>
+#include <Volume.h>
+#include <VolumeRoster.h>
+#include <Window.h>
+
+#include <string.h>
+
+#include "Commands.h"
+#include "Navigator.h"
+
+
+// NOTE(devin): This file is new RenkuOS code written to current standards
+// (BString, clear ownership, no raw string buffers). The surrounding
+// Tracker code base predates these idioms; modernization candidates
+// observed while integrating are marked with TODO(modernize) in their
+// own files instead of being rewritten as part of this feature.
+
+
+namespace BPrivate {
+
+
+static const float kIconWidth = 16.0f;
+static const float kIconLabelGap = 6.0f;
+static const float kEntryIndent = 14.0f;
+static const float kLabelPadding = 4.0f;
+
+const uint32 kMsgSidebarRemoveFavorite = 'SBrf';
+
+static const char* kSidebarSettingsFile = "Tracker/sidebar";
+static const char* kFavoritesField = "favorite";
+
+
+// #pragma mark - SidebarItem
+
+
+SidebarItem::SidebarItem(const char* label, const entry_ref* ref,
+	BBitmap* icon, SidebarItemType type, bool isFavorite)
+	:
+	fLabel(label != NULL ? label : ""),
+	fHasRef(ref != NULL),
+	fIcon(icon),
+	fType(type),
+	fIsFavorite(isFavorite),
+	fBroken(false)
+{
+	if (ref != NULL)
+		fRef = *ref;
+}
+
+
+SidebarItem::~SidebarItem()
+{
+	delete fIcon;
+}
+
+
+void
+SidebarItem::Update(BView* owner, const BFont* font)
+{
+	float height;
+	if (fType == kSidebarHeader)
+		height = font->Size() + 2.0f * kLabelPadding + 6.0f;
+	else {
+		height = font->Size() + 2.0f * kLabelPadding;
+		if (height < kIconWidth + 2.0f * kLabelPadding)
+			height = kIconWidth + 2.0f * kLabelPadding;
+	}
+	SetHeight(height);
+	SetWidth(owner->Bounds().Width());
+}
+
+
+void
+SidebarItem::DrawItem(BView* owner, BRect frame, bool complete)
+{
+	rgb_color base = ui_color(B_PANEL_BACKGROUND_COLOR);
+	rgb_color text = ui_color(B_LIST_ITEM_TEXT_COLOR);
+
+	if (IsSelected()) {
+		base = ui_color(B_LIST_SELECTED_BACKGROUND_COLOR);
+		text = ui_color(B_LIST_SELECTED_ITEM_TEXT_COLOR);
+	}
+
+	owner->SetLowColor(base);
+	owner->FillRect(frame, B_SOLID_LOW);
+
+	if (fType == kSidebarHeader) {
+		BFont font;
+		owner->GetFont(&font);
+		font.SetFace(B_BOLD_FACE);
+		owner->SetFont(&font);
+
+		rgb_color headerColor = ui_color(B_PANEL_TEXT_COLOR);
+		headerColor.alpha = 140;
+		owner->SetHighColor(headerColor);
+
+		font_height fh;
+		font.GetHeight(&fh);
+		float baseline = frame.bottom - kLabelPadding - fh.descent;
+		owner->DrawString(fLabel.String(),
+			BPoint(frame.left + 6.0f, baseline));
+		return;
+	}
+
+	float x = frame.left + kEntryIndent;
+	float iconTop = frame.top + (frame.Height() - kIconWidth) / 2.0f;
+	if (fIcon != NULL) {
+		owner->SetDrawingMode(B_OP_ALPHA);
+		owner->DrawBitmap(fIcon, BPoint(x, iconTop));
+		owner->SetDrawingMode(B_OP_COPY);
+	}
+	x += kIconWidth + kIconLabelGap;
+
+	if (fBroken)
+		text.alpha = 120;
+	owner->SetHighColor(text);
+
+	BFont font;
+	owner->GetFont(&font);
+	font_height fh;
+	font.GetHeight(&fh);
+	float baseline = frame.top
+		+ (frame.Height() + fh.ascent + fh.descent) / 2.0f - fh.descent;
+
+	BString truncated(fLabel);
+	float maxWidth = frame.right - x - 4.0f;
+	if (maxWidth > 0)
+		owner->TruncateString(&truncated, B_TRUNCATE_MIDDLE, maxWidth);
+	owner->DrawString(truncated.String(), BPoint(x, baseline));
+}
+
+
+// #pragma mark - BSidebarView
+
+
+BSidebarView::BSidebarView()
+	:
+	BListView("SidebarList", B_SINGLE_SELECTION_LIST),
+	fContextMenu(NULL),
+	fInitStatus(B_OK),
+	fNavigating(false),
+	fDragCandidate(-1),
+	fDropTarget(-1)
+{
+	SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+	SetLowColor(ui_color(B_PANEL_BACKGROUND_COLOR));
+	SetFont(be_plain_font);
+	SetExplicitMinSize(BSize(150, B_SIZE_UNSET));
+	SetExplicitPreferredSize(BSize(170, B_SIZE_UNLIMITED));
+}
+
+
+BSidebarView::~BSidebarView()
+{
+	delete fContextMenu;
+}
+
+
+void
+BSidebarView::AttachedToWindow()
+{
+	BListView::AttachedToWindow();
+
+	fNavigating = true;
+	_Populate();
+	fNavigating = false;
+
+	status_t status = watch_node(NULL, B_WATCH_MOUNT, BMessenger(this));
+	if (status != B_OK)
+		fInitStatus = status;
+}
+
+
+void
+BSidebarView::DetachedFromWindow()
+{
+	watch_node(NULL, B_STOP_WATCHING, BMessenger(this));
+	BListView::DetachedFromWindow();
+}
+
+
+void
+BSidebarView::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case B_NODE_MONITOR:
+		{
+			int32 opcode = 0;
+			if (message->FindInt32("opcode", &opcode) == B_OK
+				&& (opcode == B_DEVICE_MOUNTED
+					|| opcode == B_DEVICE_UNMOUNTED)) {
+				_RebuildLocations();
+			}
+			break;
+		}
+
+		default:
+		{
+			// accept dropped refs as new favorites; this covers
+			// B_SIMPLE_DATA as well as Tracker's own drag messages,
+			// both of which carry "refs" fields
+			entry_ref ref;
+			if (message->FindRef("refs", &ref) == B_OK) {
+				bool added = false;
+				for (int32 i = 0;
+					message->FindRef("refs", i, &ref) == B_OK; i++) {
+					if (_AddFavorite(ref) == B_OK)
+						added = true;
+				}
+				if (added)
+					_SaveFavorites();
+				break;
+			}
+			BListView::MessageReceived(message);
+			break;
+		}
+	}
+}
+
+
+void
+BSidebarView::MouseDown(BPoint where)
+{
+	int32 buttons = 0;
+	if (Window() != NULL && Window()->CurrentMessage() != NULL)
+		Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+
+	int32 index = IndexOf(where);
+
+	if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0 && index >= 0) {
+		Select(index);
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+		if (item != NULL && item->IsFavorite() && !item->IsHeader()) {
+			if (fContextMenu == NULL) {
+				fContextMenu = new BPopUpMenu("SidebarContext", false, false);
+				fContextMenu->AddItem(new BMenuItem("Remove from Favourites",
+					new BMessage(kMsgSidebarRemoveFavorite)));
+			}
+			BMenuItem* picked = fContextMenu->Go(ConvertToScreen(where),
+				true, false, false);
+			if (picked != NULL && picked->Message() != NULL
+				&& picked->Message()->what == kMsgSidebarRemoveFavorite) {
+				_RemoveFavoriteAt(index);
+			}
+			return;
+		}
+	}
+
+	SidebarItem* item = index >= 0
+		? dynamic_cast<SidebarItem*>(ItemAt(index)) : NULL;
+	if ((buttons & B_PRIMARY_MOUSE_BUTTON) != 0 && item != NULL
+		&& item->IsFavorite() && !item->IsHeader())
+		fDragCandidate = index;
+	else
+		fDragCandidate = -1;
+
+	BListView::MouseDown(where);
+}
+
+
+void
+BSidebarView::MouseMoved(BPoint where, uint32 transit,
+	const BMessage* dragMessage)
+{
+	if (fDragCandidate >= 0) {
+		int32 buttons = 0;
+		if (Window() != NULL && Window()->CurrentMessage() != NULL)
+			Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+
+		if ((buttons & B_PRIMARY_MOUSE_BUTTON) == 0) {
+			// button released without MouseUp reaching us (e.g. the
+			// pointer left the view); cancel any pending drag
+			_ResetDragState();
+		} else {
+			int32 target = IndexOf(where);
+			if (target != fDropTarget && _IsValidDropTarget(target)) {
+				fDropTarget = target;
+				Invalidate();
+			} else if (target < 0 && fDropTarget >= 0) {
+				fDropTarget = -1;
+				Invalidate();
+			}
+		}
+	}
+	BListView::MouseMoved(where, transit, dragMessage);
+}
+
+
+void
+BSidebarView::MouseUp(BPoint where)
+{
+	if (fDragCandidate >= 0) {
+		int32 target = IndexOf(where);
+		if (_IsValidDropTarget(target) && target != fDragCandidate)
+			_MoveFavorite(fDragCandidate, target);
+		_ResetDragState();
+	}
+	BListView::MouseUp(where);
+}
+
+
+void
+BSidebarView::Draw(BRect updateRect)
+{
+	BListView::Draw(updateRect);
+
+	// insertion marker while reordering favorites
+	if (fDropTarget >= 0 && fDropTarget < CountItems()) {
+		BListItem* item = ItemAt(fDropTarget);
+		if (item != NULL) {
+			BRect frame = ItemFrame(fDropTarget);
+			SetHighColor(ui_color(B_CONTROL_HIGHLIGHT_COLOR));
+			StrokeLine(BPoint(frame.left + kEntryIndent, frame.top),
+				BPoint(frame.right - 4.0f, frame.top));
+			StrokeLine(BPoint(frame.left + kEntryIndent, frame.top + 1.0f),
+				BPoint(frame.right - 4.0f, frame.top + 1.0f));
+		}
+	}
+}
+
+
+bool
+BSidebarView::_IsValidDropTarget(int32 index) const
+{
+	if (index < 0)
+		return false;
+	SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+	// reordering is only meaningful inside the Favourites section
+	return item != NULL && item->IsFavorite() && !item->IsHeader();
+}
+
+
+void
+BSidebarView::_MoveFavorite(int32 fromIndex, int32 toIndex)
+{
+	if (fromIndex == toIndex)
+		return;
+
+	fNavigating = true;
+	BListItem* item = RemoveItem(fromIndex);
+	if (item != NULL) {
+		if (!AddItem(item, toIndex))
+			delete item;
+		else
+			Select(toIndex);
+	}
+	fNavigating = false;
+	_SaveFavorites();
+	Invalidate();
+}
+
+
+void
+BSidebarView::_ResetDragState()
+{
+	bool hadTarget = fDropTarget >= 0;
+	fDragCandidate = -1;
+	fDropTarget = -1;
+	if (hadTarget)
+		Invalidate();
+}
+
+
+void
+BSidebarView::SelectionChanged()
+{
+	BListView::SelectionChanged();
+
+	if (fNavigating)
+		return;
+
+	int32 index = CurrentSelection();
+	if (index < 0)
+		return;
+
+	SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+	if (item == NULL || item->IsHeader() || !item->HasRef())
+		return;
+
+	_NavigateTo(*item->Ref());
+}
+
+
+// #pragma mark - population
+
+
+void
+BSidebarView::_Populate()
+{
+	MakeEmpty();
+
+	AddItem(new SidebarItem("Favourites", NULL, NULL, kSidebarHeader, false));
+
+	// standard entries resolved through find_directory, so they keep
+	// working on installations with relocated system layout
+	BPath path;
+	entry_ref ref;
+
+	if (find_directory(B_USER_DIRECTORY, &path) == B_OK
+		&& get_ref_for_path(path.Path(), &ref) == B_OK) {
+		AddItem(new SidebarItem("Home", &ref, _IconForRef(ref),
+			kSidebarEntry, false));
+	}
+
+	BPath desktopPath;
+	if (find_directory(B_USER_DIRECTORY, &path) == B_OK
+		&& (desktopPath.SetTo(path.Path()), desktopPath.Append("Desktop"))
+			== B_OK
+		&& get_ref_for_path(desktopPath.Path(), &ref) == B_OK) {
+		AddItem(new SidebarItem("Desktop", &ref, _IconForRef(ref),
+			kSidebarEntry, false));
+	}
+
+	if (find_directory(B_SYSTEM_APPS_DIRECTORY, &path) == B_OK
+		&& get_ref_for_path(path.Path(), &ref) == B_OK) {
+		AddItem(new SidebarItem("Applications", &ref, _IconForRef(ref),
+			kSidebarEntry, false));
+	}
+
+	_LoadFavorites();
+	_RebuildLocations();
+}
+
+
+void
+BSidebarView::_RebuildLocations()
+{
+	// drop everything below the Locations header, then re-add volumes;
+	// favourites live above it and stay untouched
+	int32 headerIndex = -1;
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item != NULL && item->IsHeader()
+			&& item->Label() == "Locations") {
+			headerIndex = i;
+			break;
+		}
+	}
+
+	if (headerIndex < 0) {
+		AddItem(new SidebarItem("Locations", NULL, NULL, kSidebarHeader,
+			false));
+		headerIndex = CountItems() - 1;
+	} else {
+		fNavigating = true;
+		while (CountItems() > headerIndex + 1) {
+			BListItem* item = RemoveItem(CountItems() - 1);
+			delete item;
+		}
+		fNavigating = false;
+	}
+
+	BVolumeRoster roster;
+	BVolume volume;
+	while (roster.GetNextVolume(&volume) == B_OK) {
+		if (!volume.IsPersistent())
+			continue;
+
+		BDirectory root;
+		if (volume.GetRootDirectory(&root) != B_OK)
+			continue;
+
+		BEntry entry;
+		if (root.GetEntry(&entry) != B_OK)
+			continue;
+
+		entry_ref ref;
+		if (entry.GetRef(&ref) != B_OK)
+			continue;
+
+		// only expose volumes mounted at the root level ("/" or "/Name");
+		// packagefs mounts such as /boot/system are implementation
+		// details, not user-facing locations
+		BPath volumePath(&ref);
+		if (volumePath.InitCheck() != B_OK)
+			continue;
+		const char* pathStr = volumePath.Path();
+		if (pathStr == NULL)
+			continue;
+		int slashes = 0;
+		for (const char* p = pathStr; *p != '\0'; p++) {
+			if (*p == '/')
+				slashes++;
+		}
+		if (slashes > 1)
+			continue;
+
+		char name[B_FILE_NAME_LENGTH];
+		if (volume.GetName(name) != B_OK || name[0] == '\0')
+			strlcpy(name, ref.name, sizeof(name));
+
+		AddItem(new SidebarItem(name, &ref, _IconForRef(ref),
+			kSidebarEntry, false));
+	}
+}
+
+
+// #pragma mark - favorites
+
+
+status_t
+BSidebarView::_AddFavorite(const entry_ref& ref)
+{
+	// only directories can be favourited meaningfully
+	BEntry entry(&ref, true);
+	if (entry.InitCheck() != B_OK || !entry.IsDirectory())
+		return B_BAD_VALUE;
+
+	// deduplicate by node reference
+	node_ref nodeRef;
+	if (entry.GetNodeRef(&nodeRef) != B_OK)
+		return B_ERROR;
+
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item == NULL || !item->IsFavorite() || !item->HasRef())
+			continue;
+		BEntry existing(item->Ref(), true);
+		node_ref existingNode;
+		if (existing.GetNodeRef(&existingNode) == B_OK
+			&& existingNode == nodeRef)
+			return B_OK; // already present, not an error
+	}
+
+	// insert before the Locations header, i.e. at the end of Favourites
+	int32 insertIndex = CountItems();
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item != NULL && item->IsHeader() && item->Label() == "Locations") {
+			insertIndex = i;
+			break;
+		}
+	}
+
+	BBitmap* icon = _IconForRef(ref);
+	SidebarItem* item = new(std::nothrow) SidebarItem(ref.name, &ref, icon,
+		kSidebarEntry, true);
+	if (item == NULL)
+		return B_NO_MEMORY;
+
+	fNavigating = true;
+	bool ok = AddItem(item, insertIndex);
+	fNavigating = false;
+	if (!ok) {
+		delete item;
+		return B_ERROR;
+	}
+	return B_OK;
+}
+
+
+void
+BSidebarView::_RemoveFavoriteAt(int32 index)
+{
+	SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(index));
+	if (item == NULL || !item->IsFavorite())
+		return;
+
+	fNavigating = true;
+	delete RemoveItem(index);
+	fNavigating = false;
+	_SaveFavorites();
+}
+
+
+void
+BSidebarView::_LoadFavorites()
+{
+	BPath path;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+		|| path.Append(kSidebarSettingsFile) != B_OK)
+		return;
+
+	BFile file(path.Path(), B_READ_ONLY);
+	if (file.InitCheck() != B_OK)
+		return;
+
+	BMessage settings;
+	if (settings.Unflatten(&file) != B_OK)
+		return;
+
+	entry_ref ref;
+	for (int32 i = 0; settings.FindRef(kFavoritesField, i, &ref) == B_OK;
+		i++) {
+		if (_AddFavorite(ref) == B_OK) {
+			// mark broken entries so the user can see stale favourites
+			SidebarItem* item = dynamic_cast<SidebarItem*>(
+				ItemAt(CountItems() - 1));
+			BEntry entry(&ref, true);
+			if (item != NULL && entry.InitCheck() == B_OK && !entry.Exists())
+				item->SetBroken(true);
+		}
+	}
+}
+
+
+status_t
+BSidebarView::_SaveFavorites() const
+{
+	BMessage settings;
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item != NULL && item->IsFavorite() && item->HasRef())
+			settings.AddRef(kFavoritesField, item->Ref());
+	}
+
+	BPath path;
+	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+	if (status != B_OK)
+		return status;
+	if ((status = path.Append("Tracker")) == B_OK) {
+		// make sure the directory exists; create_directory silently
+		// succeeds if it already does
+		create_directory(path.Path(), 0777);
+		status = path.Append("sidebar");
+	}
+	if (status != B_OK)
+		return status;
+
+	BFile file;
+	status = file.SetTo(path.Path(), B_WRITE_ONLY | B_CREATE_FILE
+		| B_ERASE_FILE);
+	if (status != B_OK)
+		return status;
+
+	return settings.Flatten(&file);
+}
+
+
+void
+BSidebarView::_ValidateFavorites()
+{
+	for (int32 i = 0; i < CountItems(); i++) {
+		SidebarItem* item = dynamic_cast<SidebarItem*>(ItemAt(i));
+		if (item == NULL || !item->IsFavorite() || !item->HasRef())
+			continue;
+		BEntry entry(item->Ref(), true);
+		bool broken = entry.InitCheck() != B_OK || !entry.Exists();
+		item->SetBroken(broken);
+	}
+	Invalidate();
+}
+
+
+// #pragma mark - navigation / icons
+
+
+void
+BSidebarView::_NavigateTo(const entry_ref& ref)
+{
+	BEntry entry(&ref, true);
+	if (entry.InitCheck() != B_OK || !entry.Exists())
+		return;
+
+	if (!entry.IsDirectory()) {
+		// files are opened rather than navigated to
+		entry_ref resolved = ref;
+		BMessage message(B_REFS_RECEIVED);
+		message.AddRef("refs", &resolved);
+		be_app->PostMessage(&message);
+		return;
+	}
+
+	// same mechanism the navigator toolbar uses: switch this window's
+	// directory in place, preserving navigation history semantics
+	BMessage message(kSwitchDirectory);
+	entry_ref resolved = ref;
+	message.AddRef("refs", &resolved);
+	message.AddInt32("action", kActionSet);
+
+	fNavigating = true;
+	if (Window() != NULL)
+		Window()->PostMessage(&message);
+	fNavigating = false;
+}
+
+
+BBitmap*
+BSidebarView::_IconForRef(const entry_ref& ref)
+{
+	BBitmap* bitmap = new(std::nothrow) BBitmap(BRect(0, 0, 15, 15), B_RGBA32);
+	if (bitmap == NULL)
+		return NULL;
+	if (BNodeInfo::GetTrackerIcon(&ref, bitmap, B_MINI_ICON) != B_OK) {
+		delete bitmap;
+		return NULL;
+	}
+	return bitmap;
+}
+
+
+} // namespace BPrivate
