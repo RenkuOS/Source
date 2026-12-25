@@ -509,7 +509,7 @@ struct Test : private BLooper {
 		fName(name),
 		fFlags(0),
 		fLooperThread(-1),
-		fNotifications(10, true),
+		fNotifications(10),
 		fProcessedMonitoringInfos(),
 		fIsWatching(false)
 	{
@@ -717,7 +717,7 @@ protected:
 		bool recursive, bool pathOnly, bool watchStat) = 0;
 
 private:
-	typedef BObjectList<BMessage> MessageList;
+	typedef BObjectList<BMessage, true> MessageList;
 	typedef BObjectList<MonitoringInfo> MonitoringInfoList;
 
 private:
