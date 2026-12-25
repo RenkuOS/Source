@@ -194,7 +194,7 @@ private:
 			SyncacheEntry*	_LookupSyncache(const sockaddr* local,
 								const sockaddr* peer);
 			void			_RemoveSyncacheEntry(SyncacheEntry* entry,
-							bool whileIterating);
+								bool whileIterating);
 			void			_RemoveSyncacheEntries(TCPEndpoint* listener,
 								uint32 keep);
 			void			_ScanSyncache();

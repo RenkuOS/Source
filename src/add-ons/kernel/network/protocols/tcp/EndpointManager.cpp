@@ -468,8 +468,11 @@ void
 EndpointManager::_RemoveSyncacheEntry(SyncacheEntry* entry, bool whileIterating)
 {
 	// Remove() may resize the table, which invalidates iterators. Callers
-	// walking the hash must go through RemoveUnchecked() instead; all other
-	// removals shrink the table again after a flood.
+	// walking the hash must go through RemoveUnchecked() instead. Expiry in
+	// _ScanSyncache() is such a caller, so a flood drain does not shrink the
+	// table; removals off the iteration path (completed handshakes, listener
+	// teardown) go through Remove() and do shrink it once the entry count
+	// drops far enough.
 	const bool removed = whileIterating
 		? fSyncacheHash.RemoveUnchecked(entry)
 		: fSyncacheHash.Remove(entry);
