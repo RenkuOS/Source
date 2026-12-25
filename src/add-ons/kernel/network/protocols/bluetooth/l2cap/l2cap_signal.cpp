@@ -442,7 +442,8 @@ send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* com
 	} {
 		NetBufferPrepend<l2cap_basic_header> basicHeader(command);
 		basicHeader->length = htole16(command->size - sizeof(l2cap_basic_header));
-		basicHeader->dcid = htole16(L2CAP_SIGNALING_CID);
+		basicHeader->dcid = htole16(conn->type == BT_LE_LINK
+			? L2CAP_CID_LE_SIGNALING : L2CAP_SIGNALING_CID);
 	}
 	command->type = conn->handle;
 	// PostACL() frees the command if it fails

@@ -502,8 +502,11 @@ LocalDevice::_ReadLinkKeys()
 {
 	uint8 bt_status = BT_ERROR;
 
-	BluetoothCommand<> LocalFeatures(OGF_CONTROL_BASEBAND,
-		OCF_READ_STORED_LINK_KEY);
+	BluetoothCommand<typed_command(hci_read_stored_link_key)>
+		LocalFeatures(OGF_CONTROL_BASEBAND, OCF_READ_STORED_LINK_KEY);
+	// all of them: the address is not used then
+	memset(&LocalFeatures->bdaddr, 0, sizeof(bdaddr_t));
+	LocalFeatures->all_keys_flag = 1;
 
 	BMessage request(BT_MSG_HANDLE_SIMPLE_REQUEST);
 	BMessage reply;
@@ -574,15 +577,26 @@ LocalDevice::_EnableSimplePairing()
 	// simple pairing: add them (IO capability request and response, user
 	// confirmation, passkey request, remote OOB data, pairing complete,
 	// extended inquiry result, passkey notification, keypress notification,
-	// remote host features) to the default of the version 2.0.
+	// remote host features) to the default of the version 2.0. This mask
+	// replaces bluetooth_server's, which has the LE Meta event on a
+	// controller of Bluetooth 4.0 (LMP version 6) or later: keep it.
+	uint64 mask = 0x1c7f1fffffffffffULL;
+	if (lmpVersion >= 6)
+		mask |= HCI_EVENT_MASK_LE_META;
 	SingleParameterCommandRequest<struct eventMask_t, uint64>
 		(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK,
-		B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL), NULL, fHid,
-		fMessenger);
+		B_HOST_TO_LENDIAN_INT64(mask), NULL, fHid, fMessenger);
 
-	return SingleParameterCommandRequest<struct simplePairingMode_t, uint8>
+	status_t status
+		= SingleParameterCommandRequest<struct simplePairingMode_t, uint8>
 		(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE, 1, NULL,
 		fHid, fMessenger);
+
+	// The server turns it on before devices can connect. With one
+	// connected, the controller refuses the command: simple pairing is on.
+	if (status == BT_COMMAND_DISALLOWED)
+		return B_OK;
+	return status;
 }
 
 
