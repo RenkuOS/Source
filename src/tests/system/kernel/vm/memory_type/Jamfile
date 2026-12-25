@@ -1,0 +1,14 @@
+SubDir HAIKU_TOP src tests system kernel vm memory_type ;
+
+UsePrivateKernelHeaders ;
+
+# Test-only driver; install it as
+# /boot/home/config/non-packaged/add-ons/kernel/drivers/bin/vm_memory_type_test_driver
+# with a link in .../drivers/dev/misc/ to run vm_memory_type_test.
+KernelAddon <test_driver>vm_memory_type_test_driver :
+	driver.cpp
+;
+
+SimpleTest vm_memory_type_test :
+	vm_memory_type_test.cpp
+;
