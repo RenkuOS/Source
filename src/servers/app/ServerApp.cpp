@@ -3566,6 +3566,24 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_DISPLAY_SUSPENDED:
+		{
+			STRACE(("ServerApp %s: AS_SET_DISPLAY_SUSPENDED\n", Signature()));
+			bool suspended = false;
+			link.Read<bool>(&suspended);
+
+			team_info teamInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_team_info(fClientTeam, &teamInfo) == B_OK
+				&& teamInfo.uid == 0) {
+				status = fDesktop->SetDisplaySuspended(suspended);
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_DPMS_STATE:
 		{
 			STRACE(("ServerApp %s: AS_GET_DPMS_STATE\n", Signature()));

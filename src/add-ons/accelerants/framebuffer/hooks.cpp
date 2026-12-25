@@ -30,6 +30,10 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)framebuffer_get_accelerant_device_info;
 		case B_ACCELERANT_RETRACE_SEMAPHORE:
 			return (void*)framebuffer_accelerant_retrace_semaphore;
+		case B_ACCELERANT_SUSPEND:
+			return (void*)framebuffer_suspend;
+		case B_ACCELERANT_RESUME:
+			return (void*)framebuffer_resume;
 
 		/* mode configuration */
 		case B_ACCELERANT_MODE_COUNT:

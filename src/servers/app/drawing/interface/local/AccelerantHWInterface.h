@@ -12,6 +12,7 @@
 
 
 #include "HWInterface.h"
+#include "DisplayPowerState.h"
 
 #include <AutoDeleter.h>
 #include <image.h>
@@ -61,6 +62,9 @@ public:
 	virtual status_t			SetDPMSMode(uint32 state);
 	virtual uint32				DPMSMode();
 	virtual uint32				DPMSCapabilities();
+
+	virtual status_t			Suspend();
+	virtual status_t			Resume();
 
 	virtual status_t			SetBrightness(float);
 	virtual status_t			GetBrightness(float*);
@@ -172,6 +176,11 @@ private:
 			dpms_capabilities	fAccDPMSCapabilities;
 			dpms_mode			fAccDPMSMode;
 			set_dpms_mode		fAccSetDPMSMode;
+
+			// power hooks
+			accelerant_suspend	fAccSuspend;
+			accelerant_resume	fAccResume;
+			DisplayPowerState	fPowerState;
 
 			// brightness hooks
 			set_brightness		fAccSetBrightness;

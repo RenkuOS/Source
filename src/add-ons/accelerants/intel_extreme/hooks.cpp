@@ -83,6 +83,10 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)intel_dpms_mode;
 		case B_SET_DPMS_MODE:
 			return (void*)intel_set_dpms_mode;
+		case B_ACCELERANT_SUSPEND:
+			return (void*)intel_suspend;
+		case B_ACCELERANT_RESUME:
+			return (void*)intel_resume;
 
 		/* cursor managment */
 		case B_SET_CURSOR_SHAPE:

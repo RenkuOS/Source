@@ -422,6 +422,12 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
+// RenkuOS: suspend or resume the display via optional accelerant power hooks.
+// Root-only; takes a bool (suspended) and replies with status_t.
+enum {
+	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

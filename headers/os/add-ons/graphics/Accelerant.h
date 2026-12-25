@@ -86,6 +86,8 @@ enum {
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
+	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
+	B_ACCELERANT_RESUME,					/* optional */
 	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
 	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
 	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
@@ -349,6 +351,13 @@ typedef struct {
 
 typedef status_t (*accelerant_get_present_feedback)(
 	accelerant_present_feedback* feedback);
+
+typedef status_t (*accelerant_suspend)(void);
+typedef status_t (*accelerant_resume)(void);
+	/* Called by app_server when power_daemon suspends or resumes the display
+	   (for example on lid close and open). Resume must restore panel power or
+	   DPMS state so app_server can re-apply the active display mode. Both
+	   hooks must be provided together. */
 
 typedef uint64 accelerant_buffer_handle;
 	/* Opaque handle issued by the driver's client library; 0 is invalid. */
