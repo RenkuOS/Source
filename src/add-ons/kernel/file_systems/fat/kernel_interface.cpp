@@ -2161,6 +2161,9 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 			status = _dosfs_access(bsdVolume, existingBsdNode, open_mode_to_access(openMode));
 			if (status != B_OK)
 				RETURN_ERROR(status);
+			// as in dosfs_open(): the permission check lets root write a read-only file
+			if ((existingFatNode->de_Attributes & ATTR_READONLY) != 0)
+				RETURN_ERROR(B_NOT_ALLOWED);
 			rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
 			status = B_FROM_POSIX_ERROR(detrunc(existingFatNode, 0, 0, NOCRED));
 			rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
@@ -2328,6 +2331,18 @@ dosfs_open(fs_volume* volume, fs_vnode* vnode, int openMode, void** _cookie)
 	// any data from it.
 	if (bsdNode->v_type == VDIR && (openMode & O_RWMASK) != O_RDONLY)
 		return B_IS_A_DIRECTORY;
+
+	// The VFS only passes O_TRUNC together with a write mode, but the open is
+	// made read-only below on a read-only volume or for a read-only file,
+	// and the truncation would still happen: detrunc() would free clusters
+	// on a read-only mount, which panics (an ASSERT in msdosfs_fat.c that
+	// the volume is not read-only). Refuse it here.
+	if ((openMode & O_TRUNC) != 0) {
+		if (MOUNTED_READ_ONLY(fatVolume))
+			return B_READ_ONLY_DEVICE;
+		if ((fatNode->de_Attributes & ATTR_READONLY) != 0)
+			return B_NOT_ALLOWED;
+	}
 
 	if ((bsdVolume->mnt_flag & MNT_RDONLY) != 0 || (fatNode->de_Attributes & ATTR_READONLY) != 0)
 		openMode = (openMode & ~O_RWMASK) | O_RDONLY;
