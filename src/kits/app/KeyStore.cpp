@@ -11,8 +11,50 @@
 #include <Messenger.h>
 #include <Roster.h>
 
+#include <stdlib.h>
+
 
 using namespace BPrivate;
+
+
+namespace {
+
+/*!	Overwrites a message field holding key data with zeros when it goes out
+	of scope, so that the secret doesn't stay in freed memory.
+*/
+class FieldWiper {
+public:
+	FieldWiper(BMessage& message, const char* name, type_code type)
+		:
+		fMessage(message),
+		fName(name),
+		fType(type)
+	{
+	}
+
+	~FieldWiper()
+	{
+		const void* data;
+		ssize_t size;
+		if (fMessage.FindData(fName, fType, &data, &size) != B_OK
+			|| size <= 0) {
+			return;
+		}
+
+		void* zeros = calloc(1, size);
+		if (zeros != NULL) {
+			fMessage.ReplaceData(fName, fType, zeros, size);
+			free(zeros);
+		}
+	}
+
+private:
+	BMessage&	fMessage;
+	const char*	fName;
+	type_code	fType;
+};
+
+}	// namespace
 
 
 BKeyStore::BKeyStore()
@@ -82,11 +124,13 @@ BKeyStore::GetKey(const char* keyring, BKeyType type, const char* identifier,
 	message.AddBool("secondaryIdentifierOptional", secondaryIdentifierOptional);
 
 	BMessage reply;
+	FieldWiper replyWiper(reply, "key", B_MESSAGE_TYPE);
 	status_t result = _SendKeyMessage(message, &reply);
 	if (result != B_OK)
 		return result;
 
 	BMessage keyMessage;
+	FieldWiper keyWiper(keyMessage, "data", B_RAW_TYPE);
 	if (reply.FindMessage("key", &keyMessage) != B_OK)
 		return B_ERROR;
 
@@ -105,10 +149,12 @@ status_t
 BKeyStore::AddKey(const char* keyring, const BKey& key)
 {
 	BMessage keyMessage;
+	FieldWiper keyWiper(keyMessage, "data", B_RAW_TYPE);
 	if (key.Flatten(keyMessage) != B_OK)
 		return B_BAD_VALUE;
 
 	BMessage message(KEY_STORE_ADD_KEY);
+	FieldWiper messageWiper(message, "key", B_MESSAGE_TYPE);
 	message.AddString("keyring", keyring);
 	message.AddMessage("key", &keyMessage);
 
@@ -127,10 +173,12 @@ status_t
 BKeyStore::RemoveKey(const char* keyring, const BKey& key)
 {
 	BMessage keyMessage;
+	FieldWiper keyWiper(keyMessage, "data", B_RAW_TYPE);
 	if (key.Flatten(keyMessage) != B_OK)
 		return B_BAD_VALUE;
 
 	BMessage message(KEY_STORE_REMOVE_KEY);
+	FieldWiper messageWiper(message, "key", B_MESSAGE_TYPE);
 	message.AddString("keyring", keyring);
 	message.AddMessage("key", &keyMessage);
 
@@ -171,11 +219,13 @@ BKeyStore::GetNextKey(const char* keyring, BKeyType type, BKeyPurpose purpose,
 	message.AddUInt32("cookie", cookie);
 
 	BMessage reply;
+	FieldWiper replyWiper(reply, "key", B_MESSAGE_TYPE);
 	status_t result = _SendKeyMessage(message, &reply);
 	if (result != B_OK)
 		return result;
 
 	BMessage keyMessage;
+	FieldWiper keyWiper(keyMessage, "data", B_RAW_TYPE);
 	if (reply.FindMessage("key", &keyMessage) != B_OK)
 		return B_ERROR;
 
@@ -228,10 +278,12 @@ status_t
 BKeyStore::SetUnlockKey(const char* keyring, const BKey& key)
 {
 	BMessage keyMessage;
+	FieldWiper keyWiper(keyMessage, "data", B_RAW_TYPE);
 	if (key.Flatten(keyMessage) != B_OK)
 		return B_BAD_VALUE;
 
 	BMessage message(KEY_STORE_SET_UNLOCK_KEY);
+	FieldWiper messageWiper(message, "key", B_MESSAGE_TYPE);
 	message.AddString("keyring", keyring);
 	message.AddMessage("key", &keyMessage);
 
