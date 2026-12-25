@@ -186,7 +186,8 @@ BColumn::_Init(const char* title, float width,
 	fAttrName = attributeName;
 	fDisplayAs = displayAs;
 	fOffset = -1.0f;
-	fWidth = width * _Scale();
+	// rounded as a saved width is when it comes back
+	fWidth = ceilf(width * _Scale());
 	fAlignment = align;
 	fAttrHash = AttrHashString(attributeName, attrType);
 	fAttrType = attrType;
