@@ -157,9 +157,11 @@ public:
 											phys_addr_t physicalAddress,
 											size_t size);
 
+		// highAddress: exclusive physical limit, 0 for "below 4 GiB"
 		area_id							AllocateArea(void **logicalAddress,
 											phys_addr_t *physicalAddress,
-											size_t size, const char *name);
+											size_t size, const char *name,
+											phys_addr_t highAddress = 0);
 
 		void							NotifyDeviceChange(Device *device,
 											rescan_item **rescanList,
