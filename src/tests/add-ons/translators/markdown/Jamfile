@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators markdown ;
+
+# The Markdown translator: markdown_core_test checks the renderer,
+# markdown_translator_test the add-on, given as its first argument, with the
+# documents in the folder given as the second (default: documents).
+local translatorDir = [ FDirName $(HAIKU_TOP) src add-ons translators markdown ] ;
+SubDirHdrs $(translatorDir) ;
+SubDirHdrs [ FDirName $(translatorDir) md4c ] ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			SimpleTest [ MultiArchDefaultGristFiles markdown_core_test ] :
+				core_test.cpp
+				MarkdownCore.cpp
+				md4c.c
+				md4c-html.c
+				entity.c
+				: [ TargetLibstdc++ ]
+			;
+			SimpleTest [ MultiArchDefaultGristFiles markdown_translator_test ] :
+				translator_test.cpp
+				: be translation [ TargetLibstdc++ ]
+			;
+			SEARCH on [ FGristFiles MarkdownCore.cpp ] = $(translatorDir) ;
+			SEARCH on [ FGristFiles md4c.c md4c-html.c entity.c ]
+				= [ FDirName $(translatorDir) md4c ] ;
+		}
+	}
+}

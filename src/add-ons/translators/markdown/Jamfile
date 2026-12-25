@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators markdown ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+SubDirHdrs [ FDirName $(SUBDIR) md4c ] ;
+
+AddResources MarkdownTranslator : MarkdownTranslator.rdef ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		# C++11 and later, and md4c is C99: not for gcc 2
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			Translator [ MultiArchDefaultGristFiles MarkdownTranslator ] :
+				MarkdownMain.cpp
+				MarkdownTranslator.cpp
+				MarkdownCore.cpp
+				md4c.c
+				md4c-html.c
+				entity.c
+				: be translation
+					[ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+					[ TargetLibstdc++ ] localestub
+				: true
+			;
+			SEARCH on [ FGristFiles md4c.c md4c-html.c entity.c ]
+				= [ FDirName $(SUBDIR) md4c ] ;
+		}
+	}
+}
+
+DoCatalogs MarkdownTranslator :
+	x-vnd.Haiku-MarkdownTranslator
+	:
+	MarkdownMain.cpp
+	MarkdownTranslator.cpp
+;
