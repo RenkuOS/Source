@@ -61,6 +61,74 @@ enum {
 		// uint16[2], x and y of the hot spot
 	TEGRA_DC_SHOW_CURSOR,
 		// uint32, 0 hides
+	TEGRA_DC_ALLOCATE_OVERLAY_BUFFER,
+		// tegra_dc_overlay_buffer, size in, area and address out
+	TEGRA_DC_RELEASE_OVERLAY_BUFFER,
+		// area_id
+	TEGRA_DC_CONFIGURE_OVERLAY,
+		// tegra_dc_overlay_config
+	TEGRA_DC_GET_HDMI_STATUS,
+		// tegra_dc_hdmi_status
+	TEGRA_DC_RECONNECT_HDMI,
+		// nothing: the HDMI output reads its driver settings again
+	TEGRA_DC_SET_HDMI_VIDEO,
+		// tegra_dc_hdmi_video: a video on the whole HDMI screen, or not
+};
+
+
+struct tegra_dc_hdmi_video {
+	uint32			enable;
+	area_id			handle;			// an overlay buffer, as allocated
+	uint32			space;			// B_YCbCr422 or B_RGB32
+	uint32			bytes_per_row;
+	uint16			width;
+	uint16			height;
+};
+
+
+struct tegra_dc_hdmi_status {
+	bool			available;		// not with "hdmi false" in the settings
+	bool			plugged;		// the hot plug line is up
+	bool			active;			// the output runs
+	bool			has_edid;
+	bool			hdmi_sink;		// rather than DVI
+	bool			dvi;			// sending DVI
+	bool			enabled;		// not turned off in the settings
+	bool			video;			// showing a video, not the panel
+	char			screen_name[16];
+	uint16			width;
+	uint16			height;
+	uint32			pixel_clock;	// kHz
+	uint16			h_total;
+	uint16			v_total;
+};
+
+
+struct tegra_dc_overlay_buffer {
+	uint32			size;			// in
+	area_id			handle;			// the driver's area, to release it
+	area_id			area;			// a cloneable clone in the caller
+	void*			address;		// of that clone
+	uint32			physical;
+};
+
+struct tegra_dc_overlay_config {
+	uint32			enable;
+	area_id			handle;			// of the buffer to show
+	uint32			space;			// B_YCbCr422 or B_RGB32
+	uint32			bytes_per_row;
+	uint16			source_x;		// part of the buffer shown
+	uint16			source_y;
+	uint16			source_width;
+	uint16			source_height;
+	uint16			x;				// where on screen, inside it
+	uint16			y;
+	uint16			width;
+	uint16			height;
+	uint32			filter;			// bit 0 horizontal, bit 1 vertical
+	bool			color_key;		// show where window A has the key
+	uint32			key_lower;		// 0x00RRGGBB
+	uint32			key_upper;
 };
 
 
