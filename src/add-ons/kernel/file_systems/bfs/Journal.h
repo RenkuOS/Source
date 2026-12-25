@@ -73,6 +73,7 @@ private:
 			void			_RetireWrittenEntries();
 			void			_KeepAppliedFrees();
 			status_t		_WriteTransactionToLog(bool* _flushed = NULL);
+			status_t		_WriteLogEntry(bool* _flushed, bool* _moreFrees);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);

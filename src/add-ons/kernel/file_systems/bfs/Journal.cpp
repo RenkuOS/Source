@@ -840,10 +840,57 @@ Journal::_LogFlusher(void* _journal)
 	and ends the current transaction.
 	If the current transaction is too large to fit into the log, it will
 	try to detach an existing sub-transaction.
+	When not all the blocks freed so far fit into the entry, it writes more
+	entries for them, one after the other.
 */
 status_t
 Journal::_WriteTransactionToLog(bool* _flushed)
 {
+	bool moreFrees;
+	status_t status = _WriteLogEntry(_flushed, &moreFrees);
+
+	while (moreFrees) {
+		int32 id = cache_start_transaction(fVolume->BlockCache());
+		if (id < B_OK)
+			break;
+
+		fTransactionID = id;
+		fUnwrittenTransactions = 1;
+		// The changes that freed the remaining runs are in the log
+		// already: if this entry fails, the runs it did not get to
+		// stay pending. The ones it applied are lost until the next
+		// checkfs then, as after any failed log write: they are
+		// taken off the list before the write.
+		fPendingFreesAtStart = fVolume->Allocator().CountPendingFrees();
+		fPendingFreesAtBatchStart = fPendingFreesAtStart;
+		if (_WriteLogEntry(NULL, &moreFrees) != B_OK
+			&& fUnwrittenTransactions != 0) {
+			// Only this entry failed: abort it here, as the caller's
+			// changes are in the log already, and must not be
+			// reverted. Not TransactionAborted(): the allocation
+			// state it restores is from before the first entry.
+			// The abort marks the runs applied in this entry used
+			// again (see above).
+			_TransactionDone(false);
+			break;
+		}
+		// An entry that ended, even if the super block could not be
+		// written, may leave more freed blocks for another one
+	}
+
+	return status;
+}
+
+
+/*!	Writes one log entry for _WriteTransactionToLog(). \a _moreFrees is set
+	when the entry ended the transaction, and there are freed blocks left
+	that did not fit into it.
+*/
+status_t
+Journal::_WriteLogEntry(bool* _flushed, bool* _moreFrees)
+{
+	*_moreFrees = false;
+
 	// TODO: in case of a failure, we need a backup plan like writing all
 	//	changed blocks back to disk immediately (hello disk corruption!)
 
@@ -1093,32 +1140,9 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 			_TransactionWritten, logEntry);
 		fUnwrittenTransactions = 0;
 
-		if (moreFrees) {
-			// Not all freed blocks fit into this entry; write another one
-			int32 id = cache_start_transaction(fVolume->BlockCache());
-			if (id >= B_OK) {
-				fTransactionID = id;
-				fUnwrittenTransactions = 1;
-				// The changes that freed the remaining runs are in the log
-				// already: if this entry fails, the runs it did not get to
-				// stay pending. The ones it applied are lost until the next
-				// checkfs then, as after any failed log write: they are
-				// taken off the list before the write.
-				fPendingFreesAtStart
-					= fVolume->Allocator().CountPendingFrees();
-				fPendingFreesAtBatchStart = fPendingFreesAtStart;
-				if (_WriteTransactionToLog() != B_OK
-					&& fUnwrittenTransactions != 0) {
-					// Only this entry failed: abort it here, as the caller's
-					// changes are in the log already, and must not be
-					// reverted. Not TransactionAborted(): the allocation
-					// state it restores is from before the first entry.
-					// The abort marks the runs applied in this entry used
-					// again (see above).
-					_TransactionDone(false);
-				}
-			}
-		}
+		// Not all freed blocks fit into this entry: the caller writes
+		// another one
+		*_moreFrees = moreFrees;
 	}
 
 	return status;
