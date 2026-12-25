@@ -27,3 +27,4 @@ SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
 SimpleTest private_protection_cow_test : private_protection_cow_test.cpp ;
 
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;
+SimpleTest vm_fault_stress_test : vm_fault_stress_test.c ;
