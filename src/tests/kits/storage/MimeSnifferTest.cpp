@@ -77,6 +77,7 @@ class MimeSnifferTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(OctalFirstByteMasked_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(OctalBothBytesMatch_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(MaskedPatternPastRangeEnd_Sniffer_ReturnsFalse);
+	CPPUNIT_TEST(CaseInsensitiveMaskedPattern_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(InvalidPatterns_Parser_ReturnsExpected);
 	CPPUNIT_TEST(Null_Parser_ReturnsExpected);
 #endif
@@ -1106,6 +1107,19 @@ public:
 		_SniffOneTestHelper("1.0 [0:1] ('AB' & \\xFF\\x00)", "xxAB", false);
 		_SniffOneTestHelper("1.0 [1] ('ABC' & \\xFF\\xFF\\x00)", "xxABC",
 			false);
+	}
+
+	void CaseInsensitiveMaskedPattern_Sniffer_ReturnsExpected()
+	{
+		// The unmasked start of the pattern was searched for
+		// case-sensitively, even with -i.
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "AB", true);
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "ab", true);
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "aC", false);
+		_SniffOneTestHelper("1.0 (-i '#AB' & \\xFF\\xFF\\x00)", "#ax", true);
+		_SniffOneTestHelper("1.0 (-i '#AB' & \\xFF\\xFF\\x00)", "#bx", false);
+		_SniffOneTestHelper("1.0 [0:2] (-i 'AB' & \\xFF\\xFF)", "xxab", true);
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "xab", false);
 	}
 };
 

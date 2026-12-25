@@ -88,10 +88,17 @@ Pattern::Pattern(bool caseInsensitive, const std::string& string, std::string ma
 	} else {
 		memcpy(patternMask, mask.data(), fStringLength);
 
+		// The unmasked start is searched for case-sensitively, so it ends
+		// at the first letter, too, if the pattern is case-insensitive.
 		fUnmaskedStartLength = 0;
 		for (uint32 i = 0; i < fStringLength; i++) {
 			if (patternMask[i] != 0xFF)
 				break;
+			if (caseInsensitive
+				&& (('A' <= patternString[i] && patternString[i] <= 'Z')
+					|| ('a' <= patternString[i] && patternString[i] <= 'z'))) {
+				break;
+			}
 			fUnmaskedStartLength++;
 		}
 	}
