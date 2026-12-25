@@ -124,6 +124,50 @@ static const char* kTimezoneField = "timezone";
 static const char* kTranslateFilesystemField = "filesys";
 
 
+/*!	Writes \a settings to a temporary file next to the settings file
+	\a name, and only replaces the settings file when that succeeded, so a
+	full disk or a crash cannot leave an empty or partial settings file.
+*/
+status_t
+write_settings_file(const char* name, const BMessage& settings)
+{
+	BPath path;
+	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+	if (status == B_OK)
+		status = path.Append(name);
+	if (status != B_OK)
+		return status;
+
+	BString tempPath(path.Path());
+	tempPath << "~";
+
+	// Remove a stale temporary file first; if it is a symlink, this removes
+	// the link, not its target.
+	BEntry entry(tempPath.String());
+	if (entry.Exists())
+		entry.Remove();
+
+	BFile file(tempPath.String(),
+		B_CREATE_FILE | B_FAIL_IF_EXISTS | B_WRITE_ONLY);
+	status = file.InitCheck();
+	if (status != B_OK)
+		return status;
+
+	status = settings.Flatten(&file);
+	if (status == B_OK)
+		status = file.Sync();
+	file.Unset();
+
+	entry.SetTo(tempPath.String());
+	if (status == B_OK)
+		status = entry.Rename(path.Path(), true);
+	if (status != B_OK)
+		entry.Remove();
+
+	return status;
+}
+
+
 }	// anonymous namespace
 
 
@@ -525,20 +569,8 @@ LocaleRosterData::_SaveLocaleSettings()
 	if (status == B_OK)
 		_AddFilesystemTranslationPreferenceToMessage(&settings);
 
-	BPath path;
 	if (status == B_OK)
-		status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
-
-	BFile file;
-	if (status == B_OK) {
-		path.Append("Locale settings");
-		status = file.SetTo(path.Path(),
-			B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
-	}
-	if (status == B_OK)
-		status = settings.Flatten(&file);
-	if (status == B_OK)
-		status = file.Sync();
+		status = write_settings_file("Locale settings", settings);
 
 	return status;
 }
@@ -550,20 +582,8 @@ LocaleRosterData::_SaveTimeSettings()
 	BMessage settings;
 	status_t status = _AddDefaultTimeZoneToMessage(&settings);
 
-	BPath path;
 	if (status == B_OK)
-		status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
-
-	BFile file;
-	if (status == B_OK) {
-		path.Append("Time settings");
-		status = file.SetTo(path.Path(),
-			B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
-	}
-	if (status == B_OK)
-		status = settings.Flatten(&file);
-	if (status == B_OK)
-		status = file.Sync();
+		status = write_settings_file("Time settings", settings);
 
 	return status;
 }

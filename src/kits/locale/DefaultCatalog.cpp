@@ -268,30 +268,31 @@ DefaultCatalog::ReadFromResource(const entry_ref &appOrAddOnRef)
 status_t
 DefaultCatalog::WriteToFile(const char *path)
 {
-	BFile catalogFile;
 	if (path)
 		fPath = path;
-	status_t res = catalogFile.SetTo(fPath.String(),
+
+	// flatten first, so that a failure does not erase the existing file
+	BMallocIO mallocIO;
+	mallocIO.SetBlockSize(max(fCatMap.Size() * 20, (int32)256));
+		// set a largish block-size in order to avoid reallocs
+	status_t res = Flatten(&mallocIO);
+	if (res != B_OK)
+		return res;
+
+	BFile catalogFile;
+	res = catalogFile.SetTo(fPath.String(),
 		B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
 	if (res != B_OK)
 		return res;
 
-	BMallocIO mallocIO;
-	mallocIO.SetBlockSize(max(fCatMap.Size() * 20, (int32)256));
-		// set a largish block-size in order to avoid reallocs
-	res = Flatten(&mallocIO);
-	if (res == B_OK) {
-		ssize_t wsz;
-		wsz = catalogFile.Write(mallocIO.Buffer(), mallocIO.BufferLength());
-		if (wsz != (ssize_t)mallocIO.BufferLength())
-			return B_FILE_ERROR;
+	ssize_t wsz;
+	wsz = catalogFile.Write(mallocIO.Buffer(), mallocIO.BufferLength());
+	if (wsz != (ssize_t)mallocIO.BufferLength())
+		return B_FILE_ERROR;
 
-		// set mimetype-, language- and signature-attributes:
-		UpdateAttributes(catalogFile);
-	}
-	if (res == B_OK)
-		UpdateAttributes(catalogFile);
-	return res;
+	// set mimetype-, language- and signature-attributes:
+	UpdateAttributes(catalogFile);
+	return B_OK;
 }
 
 
