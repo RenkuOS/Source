@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests add-ons kernel file_systems f2fs f2fs_shell ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems f2fs ] ;
+
+# prevent inclusion of HaikuBuildCompatibility.h and _BSD_SOURCE headers
+DEFINES += HAIKU_BUILD_COMPATIBILITY_H __STRICT_ANSI__ ;
+
+SubDirCcFlags [ FDefines FS_SHELL ] -Wno-multichar ;
+SubDirC++Flags [ FDefines FS_SHELL ] -Wno-multichar -fno-rtti ;
+
+local fsShellCommandLibs ;
+if ! $(HOST_PLATFORM_HAIKU_COMPATIBLE) {
+	fsShellCommandLibs = $(HOST_NETWORK_LIBS) ;
+}
+
+UseHeaders [ FDirName $(HAIKU_TOP) headers build ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers os storage ] : true ;
+
+if ! $(HOST_PLATFORM_HAIKU_COMPATIBLE) {
+	UseHeaders [ FDirName $(HAIKU_TOP) headers build os ] : true ;
+	UseHeaders [ FDirName $(HAIKU_TOP) headers build os support ] : true ;
+}
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders shared storage fs_shell ;
+UseHeaders [ FDirName $(HAIKU_TOP) headers private ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src tools fs_shell ] ;
+
+BuildPlatformMergeObject <build>f2fs_shell.o :
+	Attributes.cpp
+	DeviceOpener.cpp
+	Directory.cpp
+	hash.cpp
+	Inode.cpp
+	kernel_interface.cpp
+	NodeTable.cpp
+	Segments.cpp
+	Volume.cpp
+;
+
+BuildPlatformMain <build>f2fs_shell
+	:
+	:
+	<build>f2fs_shell.o
+	<build>fs_shell.a $(HOST_LIBSUPC++) $(HOST_LIBSTDC++)
+	$(HOST_LIBROOT) $(fsShellCommandLibs)
+;
+
+BuildPlatformMain <build>f2fs_fuse
+	:
+	:
+	<build>f2fs_shell.o
+	<build>fuse_module.a
+	$(HOST_LIBSUPC++) $(HOST_LIBSTDC++)
+	$(HOST_STATIC_LIBROOT) $(fsShellCommandLibs) fuse
+;
+
+SEARCH on [ FGristFiles DeviceOpener.cpp ]
+	+= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;
