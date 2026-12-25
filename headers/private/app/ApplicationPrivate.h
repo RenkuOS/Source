@@ -22,8 +22,10 @@ class BApplication::Private {
 		static inline BPrivate::ServerMemoryAllocator* ServerAllocator()
 			{ return be_app->fServerAllocator; }
 		
-		static inline server_read_only_memory* ServerReadOnlyMemory()
-			{ return (server_read_only_memory*)be_app->fServerReadOnlyMemory; }
+		// Mapped read-only: writing to it crashes the app.
+		static inline const server_read_only_memory* ServerReadOnlyMemory()
+			{ return (const server_read_only_memory*)
+				be_app->fServerReadOnlyMemory; }
 };
 
 #endif	// _APPLICATION_PRIVATE_H
