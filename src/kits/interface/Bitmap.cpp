@@ -1208,7 +1208,7 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 						= BApplication::Private::ServerAllocator();
 
 					error = allocator->AddArea(fServerArea, fArea,
-						fBasePointer, size);
+						fBasePointer, size, false);
 					if (error == B_OK)
 						fBasePointer += fAreaOffset;
 

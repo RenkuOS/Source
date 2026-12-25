@@ -420,9 +420,12 @@ DesktopSettingsPrivate::_Load()
 				snprintf(colorName, sizeof(colorName), "color%" B_PRId32,
 					(int32)index_to_color_which(i));
 
-				if (settings.FindInt32(colorName, (int32*)&fShared.colors[i]) != B_OK) {
-					// Set obviously bad value so the Appearance app can detect it
-					fShared.colors[i] = B_TRANSPARENT_COLOR;
+				// A missing or unset color gets the default. Apps can't fix
+				// it up in the shared memory, which is read-only to them.
+				if (settings.FindInt32(colorName, (int32*)&fShared.colors[i])
+						!= B_OK
+					|| fShared.colors[i] == B_TRANSPARENT_COLOR) {
+					fShared.colors[i] = BPrivate::kDefaultColors[i];
 				}
 			}
 		}
@@ -864,14 +867,19 @@ DesktopSettingsPrivate::SetUIColor(color_which which, const rgb_color color,
 	if (index < 0 || index >= kColorWhichCount)
 		return;
 
-	if (changed != NULL)
-		*changed = fShared.colors[index] != color;
+	// B_TRANSPARENT_COLOR means "unset": store the default instead
+	rgb_color newColor = color;
+	if (newColor == B_TRANSPARENT_COLOR)
+		newColor = BPrivate::kDefaultColors[index];
 
-	fShared.colors[index] = color;
+	if (changed != NULL)
+		*changed = fShared.colors[index] != newColor;
+
+	fShared.colors[index] = newColor;
 	// TODO: deprecate the background_color member of the menu_info struct,
 	// otherwise we have to keep this duplication...
 	if (which == B_MENU_BACKGROUND_COLOR)
-		fMenuInfo.background_color = color;
+		fMenuInfo.background_color = newColor;
 
 	Save(kAppearanceSettings);
 }
@@ -902,6 +910,10 @@ DesktopSettingsPrivate::SetUIColors(const BMessage& colors, bool* changed)
 			++index;
 			continue;
 		}
+
+		// B_TRANSPARENT_COLOR means "unset": store the default instead
+		if (color == B_TRANSPARENT_COLOR)
+			color = BPrivate::kDefaultColors[colorIndex];
 
 		if (changed != NULL)
 			changed[index] = fShared.colors[colorIndex] != color;
