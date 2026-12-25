@@ -67,6 +67,9 @@ public:
 	// How dark the shadow of one edge is, from the outside of the shadow to
 	// the inside, in 2 * ShadowMargin() + 1 steps.
 	static	const uint8*		ShadowProfile();
+	// The same along a corner of the given radius, by the distance from its
+	// centre: \a size rows of \a size pixels. There is no shadow beyond.
+	static	const uint8*		ShadowCurveFor(int32 radius, int32& size);
 	static	int32				ShadowMargin();
 	static	int32				ShadowOffset();
 	static	uint8				ShadowAlpha();

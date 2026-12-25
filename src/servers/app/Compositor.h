@@ -101,6 +101,7 @@ public:
 			void				SetGlass(uint8 glass, uint8 opacity);
 
 private:
+			struct ShadowCorner;
 			struct Wobble;
 			struct SceneEntry {
 				const Window*	window;
@@ -154,6 +155,13 @@ private:
 			void				_BlendEdges(RenderingBuffer* target,
 									Window* window, const BRegion& region,
 									uint8 alpha);
+	static	void				_ShadowRow(int32 left, int32 y, int32 width,
+									const std::vector<BRect>& rects,
+									const uint8* columns, const uint8* profile,
+									const ShadowCorner* corners,
+									const int32* rowCorners,
+									int32 rowCornerCount, const uint8* keepFor,
+									uint8* keeps);
 			void				_DrawShadow(RenderingBuffer* target,
 									Window* window, const BRegion& region,
 									std::vector<uint8>& columns);
