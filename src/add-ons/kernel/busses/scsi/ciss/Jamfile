@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src add-ons kernel busses scsi ciss ;
+
+UsePrivateHeaders drivers ;
+UsePrivateKernelHeaders ;
+
+KernelAddon ciss :
+	ciss.cpp
+;

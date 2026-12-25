@@ -87,6 +87,7 @@ AddFilesToPackage add-ons kernel busses random :
 	;
 AddFilesToPackage add-ons kernel busses scsi :
 	ahci
+	ciss@x86,x86_64
 	hyperv_scsi@x86,x86_64,arm64
 	virtio_scsi
 	;
@@ -395,6 +396,7 @@ AddFilesToPackage data Terminal Themes : $(terminalThemes) ;
 AddBootModuleSymlinksToPackage
 	acpi@x86,x86_64,arm64
 	ahci
+	ciss@x86,x86_64
 	ata
 	ata_adapter
 	baytrail_gpio@x86,x86_64
