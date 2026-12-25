@@ -778,6 +778,7 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.combined_index = 0;
 	info.clone_trial = false;
 	info.clone_trial_end = 0;
+	info.clone_trial_dialog = false;
 	info.clone_debug = gHdmiDebug;
 	info.shared = NULL;
 	info.taken_over = false;

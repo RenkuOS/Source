@@ -43,6 +43,10 @@ same_layout(const display_mode& a, const display_mode& b)
 }
 
 
+#define SCREEN_PREFS_WINDOW		2000000
+	// from their swap displays setting to their mode set
+
+
 static bool
 is_combined(const display_mode& mode)
 {
@@ -62,6 +66,12 @@ log_request(const char* what, const display_mode& mode, const char* answer)
 		mode.timing.h_display, mode.timing.v_display, mode.space, mode.flags,
 		answer);
 }
+
+
+//!	When the Screen preferences last set "swap displays" (multimon.cpp). Their
+//!	Apply does that just before setting the mode; app_server's own mode sets
+//!	(at boot, stored configurations) do not.
+static bigtime_t sSwapSetTime;
 
 
 static bool
@@ -200,6 +210,7 @@ intel_xe_propose_display_mode(display_mode* target, const display_mode* low,
 			return B_OK;
 		case 1:
 			// set: only "no"
+			sSwapSetTime = system_time();
 			syslog(LOG_INFO, "intel_xe.accelerant: %" B_PRId64 " ms: swap "
 				"displays %s: %s\n", system_time() / 1000,
 				target->timing.flags != 0 ? "yes" : "no",
@@ -215,6 +226,12 @@ intel_xe_set_display_mode(display_mode* mode)
 {
 	if (mode == NULL)
 		return B_BAD_VALUE;
+
+	// the Screen preferences' Apply, followed by their "keep" dialog
+	bool dialog = sSwapSetTime != 0
+		&& system_time() - sSwapSetTime < SCREEN_PREFS_WINDOW;
+	sSwapSetTime = 0;
+
 	if (same_layout(*mode, gInfo->shared_info->current_mode)) {
 		log_request("set", *mode, "already the driver's mode");
 		return B_OK;
@@ -230,6 +247,17 @@ intel_xe_set_display_mode(display_mode* mode)
 		snprintf(answer, sizeof(answer), "mode %" B_PRIu32 ", driver: %s",
 			index, strerror(status));
 		log_request("set", *mode, answer);
+
+		// The dialog's Undo or countdown sets the previous mode, so it can
+		// stand in for the HDMI trial's confirmation (a no-op without one).
+		uint32 operation = INTEL_XE_CLONE_DIALOG;
+		if (status == B_OK && dialog && is_combined(gInfo->mode_list[index])
+			&& ioctl(gInfo->device, INTEL_XE_CLONE_CONTROL, &operation,
+				sizeof(operation)) == 0) {
+			syslog(LOG_INFO, "intel_xe.accelerant: %" B_PRId64 " ms: the "
+				"Screen preferences' dialog decides the HDMI trial\n",
+				system_time() / 1000);
+		}
 		return status;
 	}
 	log_request("set", *mode, "not in the mode list");

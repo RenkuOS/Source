@@ -78,14 +78,19 @@ enum {
 	INTEL_XE_SET_MODE,
 	//! in: uint32 INTEL_XE_CLONE_*. Confirms a trial of the HDMI clone (it
 	//! then stays on), or turns the clone off until the monitor is plugged
-	//! in again. B_BAD_VALUE if no trial is running (confirm) or the clone
-	//! is off.
+	//! in again, or hands the trial of the combined desktop to the Screen
+	//! preferences' dialog. B_BAD_VALUE if no trial is running (confirm,
+	//! dialog) or the clone is off.
 	INTEL_XE_CLONE_CONTROL,
 };
 
 enum {
 	INTEL_XE_CLONE_CONFIRM = 1,
 	INTEL_XE_CLONE_OFF = 2,
+	//! The combined desktop just set is under the Screen preferences' "keep
+	//! these settings?" dialog: its Undo (or countdown) sets another mode,
+	//! so the trial ends kept instead of rolled back.
+	INTEL_XE_CLONE_DIALOG = 3,
 };
 
 //! intel_xe_shared_info::external_hpd

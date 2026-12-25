@@ -42,6 +42,8 @@
 #define POLL_INTERVAL			1000000
 #define EDID_RETRY_INTERVAL		5000000	// a monitor that is off NAKs
 #define TRIAL_DURATION			15000000
+#define DIALOG_TRIAL_DURATION	20000000
+	// longer than the Screen preferences' 12 s countdown and its delay
 
 
 static uint32
@@ -219,6 +221,7 @@ xe_clone_start(intel_xe_info& info)
 	status_t status = xe_clone_enable(info);
 	if (status == B_OK && gHdmiPolicy == HDMI_TRIAL) {
 		info.clone_trial = true;
+		info.clone_trial_dialog = false;
 		info.clone_trial_end = system_time() + TRIAL_DURATION;
 		TRACE("clone: %" B_PRId64 " ms: trial, rolled back in %d s unless "
 			"confirmed (xe_hdmi_probe --confirm)\n", system_time() / 1000,
@@ -263,11 +266,20 @@ update_clone(intel_xe_info& info)
 				// failed or not armed: not again until a replug
 	} else {
 		if (info.clone_trial && system_time() >= info.clone_trial_end) {
-			TRACE("clone: %" B_PRId64 " ms: trial over, not confirmed: "
-				"rolling back\n", system_time() / 1000);
-			xe_clone_disable(info);
-			info.clone_trial = false;
-			info.clone_blocked = true;
+			if (info.clone_trial_dialog && info.clone_extend
+				&& info.mode_index == info.combined_index) {
+				// the dialog would have set another mode by now
+				TRACE("clone: %" B_PRId64 " ms: the Screen preferences kept "
+					"the combined desktop: the trial is confirmed\n",
+					system_time() / 1000);
+				info.clone_trial = false;
+			} else {
+				TRACE("clone: %" B_PRId64 " ms: trial over, not confirmed: "
+					"rolling back\n", system_time() / 1000);
+				xe_clone_disable(info);
+				info.clone_trial = false;
+				info.clone_blocked = true;
+			}
 		} else
 			xe_clone_follow(info);
 	}
@@ -275,7 +287,14 @@ update_clone(intel_xe_info& info)
 }
 
 
-//! INTEL_XE_CLONE_CONTROL: confirm a trial, or turn the clone off.
+/*!	INTEL_XE_CLONE_CONTROL: confirm a trial, turn the clone off, or let the
+	Screen preferences' dialog decide the trial of the combined desktop
+	(the accelerant sends this after a combined mode the Screen preferences
+	set; app_server's own mode sets come without the dialog and keep the
+	plain trial). With the dialog, its Undo or countdown sets another mode,
+	which turns the monitor off; if the combined desktop is still set after
+	DIALOG_TRIAL_DURATION, Keep was chosen and the trial is confirmed.
+*/
 status_t
 intel_xe_clone_control(intel_xe_info& info, uint32 operation)
 {
@@ -285,6 +304,15 @@ intel_xe_clone_control(intel_xe_info& info, uint32 operation)
 		&& info.clone_trial) {
 		info.clone_trial = false;
 		TRACE("clone: trial confirmed, the clone stays on\n");
+		status = B_OK;
+	} else if (operation == INTEL_XE_CLONE_DIALOG && info.clone_stage != 0
+		&& info.clone_trial && info.clone_extend
+		&& info.mode_index == info.combined_index) {
+		info.clone_trial_dialog = true;
+		info.clone_trial_end = system_time() + DIALOG_TRIAL_DURATION;
+		TRACE("clone: %" B_PRId64 " ms: the Screen preferences' dialog "
+			"decides (kept unless another mode is set within %d s)\n",
+			system_time() / 1000, DIALOG_TRIAL_DURATION / 1000000);
 		status = B_OK;
 	} else if (operation == INTEL_XE_CLONE_OFF && info.clone_stage != 0) {
 		TRACE("clone: turned off on request\n");

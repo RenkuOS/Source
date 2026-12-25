@@ -114,6 +114,7 @@ struct intel_xe_info {
 	bool			clone_blocked;		//!< no new try until a replug
 	bool			clone_trial;		//!< on in trial, not confirmed yet
 	bigtime_t		clone_trial_end;	//!< then it is rolled back
+	bool			clone_trial_dialog;	//!< or kept (INTEL_XE_CLONE_DIALOG)
 };
 
 
