@@ -432,11 +432,14 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 
 	MutexLocker locker(fLock);
 
-	DMABuffer* dmaBuffer = fDMABuffers.RemoveHead();
+	// fLock covers translation and Prepare(). Borrow both pool entries
+	// until preparation succeeds, so every early return preserves them.
+	DMABuffer* dmaBuffer = fDMABuffers.Head();
 	if (dmaBuffer == NULL)
 		return B_BUSY;
 
 	dmaBuffer->SetVecCount(0);
+	dmaBuffer->SetBounceBuffer(NULL);
 
 	generic_io_vec* vecs = NULL;
 	uint32 segmentCount = 0;
@@ -748,17 +751,24 @@ DMAResource::TranslateNext(IORequest* request, IOOperation* operation,
 	operation->SetPartial(partialBegin != 0,
 		offset + (off_t)dmaLength > requestEnd);
 
-	// If we don't need the bounce buffer, we put it back, otherwise
 	operation->SetUsesBounceBuffer(bounceLeft < fBounceBufferSize);
-	if (operation->UsesBounceBuffer())
-		fBounceBuffers.RemoveHead();
-	else
+	if (!operation->UsesBounceBuffer())
 		dmaBuffer->SetBounceBuffer(NULL);
 
-
 	status_t error = operation->Prepare(request);
-	if (error != B_OK)
+	if (error != B_OK) {
+		// Prepare attaches the child only after all fallible copies.
+		// Clear its borrowed pointers before the scheduler reuses it.
+		operation->SetParent(NULL);
+		operation->SetBuffer(NULL);
+		operation->SetUsesBounceBuffer(false);
+		dmaBuffer->SetBounceBuffer(NULL);
 		return error;
+	}
+
+	fDMABuffers.RemoveHead();
+	if (operation->UsesBounceBuffer())
+		fBounceBuffers.RemoveHead();
 
 	request->Advance(operation->OriginalLength());
 
