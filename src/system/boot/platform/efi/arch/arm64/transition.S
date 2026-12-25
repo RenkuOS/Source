@@ -100,6 +100,21 @@ FUNCTION(drop_to_el1):
 	/* Don't trap to EL2 for CP15 traps */
 	msr	hstr_el2, xzr
 
+	/*
+	 * Don't trap debug and performance monitor registers to EL2 either, and
+	 * leave EL1 all event counters: the reset value of MDCR_EL2 is unknown.
+	 */
+	mov	x3, xzr
+	mrs	x2, id_aa64dfr0_el1
+	ubfx	x2, x2, #ID_AA64DFR0_PMU_VER_SHIFT, #4
+	cbz	x2, 3f
+	cmp	x2, #0xf	/* a PMU with other registers */
+	b.eq	3f
+	mrs	x3, pmcr_el0
+	ubfx	x3, x3, #PMCR_N_SHIFT, #5
+3:
+	msr	mdcr_el2, x3
+
 	/* Enable access to the physical timers at EL1 */
 	mrs	x2, cnthctl_el2
 	orr	x2, x2, #(CNTHCTL_EL1PCTEN | CNTHCTL_EL1PCEN)
