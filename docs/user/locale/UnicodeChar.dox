@@ -280,6 +280,9 @@
 
 	\param[out] out Set to the UTF-8 encoding of the specified unicode character.
 
+	A surrogate (U+D800 to U+DFFF) or a value above U+10FFFF has no UTF-8
+	encoding and is written as U+FFFD.
+
 	\since Haiku R1
 */
 

@@ -226,6 +226,10 @@ BUnicodeChar::EastAsianWidth(uint32 c)
 void
 BUnicodeChar::ToUTF8(uint32 c, char** out)
 {
+	// A surrogate or a value above U+10FFFF has no UTF-8 encoding
+	if (U_IS_SURROGATE(c) || c > 0x10ffff)
+		c = 0xfffd;
+
 	int i = 0;
 	U8_APPEND_UNSAFE(*out, i, c);
 	*out += i;
