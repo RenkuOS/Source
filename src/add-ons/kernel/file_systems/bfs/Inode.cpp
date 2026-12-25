@@ -1868,6 +1868,28 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 }
 
 
+/*!	Writes at the end of the file (O_APPEND). Holding fGapLock exclusively
+	from reading the size to the end of the write keeps another write from
+	growing the file in between: two appending writers would otherwise both
+	write at the same old end (POSIX.1-2017 XSH write(): no modification
+	between moving to the end and writing). WriteAt() takes fGapLock again,
+	which its write holder may do.
+*/
+status_t
+Inode::Append(Transaction& transaction, const uint8* buffer, size_t* _length)
+{
+	WriteLocker gapLocker(fGapLock);
+
+	off_t pos;
+	{
+		InodeReadLocker locker(this);
+		pos = Size();
+	}
+
+	return WriteAt(transaction, pos, buffer, _length);
+}
+
+
 /*!	Fills the gap between the old file size and the new file size
 	with zeros.
 	It's more or less a copy of Inode::WriteAt() but it can handle
