@@ -479,7 +479,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSlowStartThreshold(0),
 	fEcnReactionSequence(0),
 	fState(CLOSED),
-	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP | FLAG_ECN_ENABLED
+	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP
+		| (gEcnEnabled ? FLAG_ECN_ENABLED : 0)
 		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
 		| FLAG_AUTO_SEND_BUFFER_SIZE)
 {
@@ -3313,9 +3314,14 @@ TCPEndpoint::_Retransmit()
 
 	fSendNext = fSendUnacknowledged;
 	if (fState == SYNCHRONIZE_SENT) {
-		fFlags &= ~FLAG_ECN_ENABLED;
-			// the first unanswered SYN may have been dropped by a middlebox
-			// that cannot cope with the ECN-setup flags -- retry without
+		if (fRetransmitInitialCount > 0)
+			fFlags &= ~FLAG_ECN_ENABLED;
+			// only once this is an actual retransmission: when a pending
+			// connection policy sends the very first SYN through this path
+			// (count is still 0), it must keep offering ECN. But once the
+			// first SYN stays unanswered, it may have been dropped by a
+			// middlebox that cannot cope with the ECN-setup flags -- the
+			// retry goes out without
 		if (_SendAcknowledge() == B_OK)
 			fRetransmitInitialCount++;
 		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
