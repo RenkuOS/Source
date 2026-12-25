@@ -257,6 +257,8 @@ SnifferRules::SetSnifferRule(const char *type, const char *rule)
 	// Remove any previous rule for this type
 	if (!err)
 		err = DeleteSnifferRule(type);
+	if (err)
+		delete item.rule;
 	// Insert the new rule at the proper position in
 	// the sorted rule list (remembering that our list
 	// is sorted in ascending order using
@@ -299,6 +301,7 @@ SnifferRules::DeleteSnifferRule(const char *type)
 	for (std::list<sniffer_rule>::iterator i = fRuleList.begin();
 		   i != fRuleList.end(); i++) {
 		if (i->type == lowerType) {
+			delete i->rule;
 			fRuleList.erase(i);
 			break;
 		}
@@ -336,6 +339,10 @@ SnifferRules::PrintToStream() const
 status_t
 SnifferRules::BuildRuleList()
 {
+	for (std::list<sniffer_rule>::iterator i = fRuleList.begin();
+		   i != fRuleList.end(); i++) {
+		delete i->rule;
+	}
 	fRuleList.clear();
 
 	ssize_t maxBytesNeeded = 0;
@@ -584,7 +591,8 @@ SnifferRules::ProcessType(const char *type, ssize_t *bytesNeeded)
 		rule.type = type;
 		rule.rule_string = str.String();
 		fRuleList.push_back(rule);
-	}
+	} else
+		delete rule.rule;
 	return err;
 }
 

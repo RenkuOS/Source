@@ -4,12 +4,14 @@
  */
 
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include <Directory.h>
+#include <OS.h>
 #include <File.h>
 #include <Message.h>
 #include <String.h>
@@ -21,7 +23,11 @@
 #include <mime/DatabaseLocation.h>
 #include <mime/InstalledTypes.h>
 #include <mime/MimeSniffer.h>
+#include <mime/SnifferRules.h>
 #include <mime/database_support.h>
+
+#include "sniffer/Parser.h"
+#include "sniffer/Rule.h"
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
@@ -61,6 +67,34 @@ public:
 };
 
 
+//! Sends standard output to /dev/null while it exists.
+class StdoutSilencer {
+public:
+	StdoutSilencer()
+	{
+		fflush(stdout);
+		fSavedFD = dup(STDOUT_FILENO);
+		int nullFD = open("/dev/null", O_WRONLY);
+		if (nullFD >= 0) {
+			dup2(nullFD, STDOUT_FILENO);
+			close(nullFD);
+		}
+	}
+
+	~StdoutSilencer()
+	{
+		fflush(stdout);
+		if (fSavedFD >= 0) {
+			dup2(fSavedFD, STDOUT_FILENO);
+			close(fSavedFD);
+		}
+	}
+
+private:
+	int	fSavedFD;
+};
+
+
 /*!	Tests the registrar side of the MIME database (libstorage_kit_mime.a)
 	against a database in a temporary folder, so the system database and the
 	running registrar are not touched.
@@ -73,6 +107,10 @@ class MimeDatabaseTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(DeleteUserCopy_GuessMimeType_UsesSystemType);
 	CPPUNIT_TEST(SetSnifferRule_GuessMimeType_ReadsEnough);
 	CPPUNIT_TEST(FirstSniff_GuessMimeType_ReadsAddOnMinimum);
+	CPPUNIT_TEST(RepeatedParse_Rule_DoesNotLeak);
+	CPPUNIT_TEST(FailedParse_Parser_DoesNotLeak);
+	CPPUNIT_TEST(ReplacedRule_SnifferRules_DoesNotLeak);
+	CPPUNIT_TEST(TypesWithoutRule_SnifferRules_DoesNotLeak);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -236,6 +274,83 @@ public:
 			(int64)sniffer.fLastLength);
 	}
 
+	void RepeatedParse_Rule_DoesNotLeak()
+	{
+		// Rule::Unset() deleted the list of expressions, but not the
+		// expressions.
+		BPrivate::Storage::Sniffer::Rule rule;
+		const char* ruleString = "1.0 ('abc' | 'def') [0:8] ('ghi')"
+			" ([0] 'jkl' | [4] 'mno')";
+		for (int32 i = 0; i < 1000; i++)
+			_ParseRule(&rule, ruleString, B_OK);
+
+		size_t before = _MemoryInUse();
+		for (int32 i = 0; i < 50000; i++)
+			_ParseRule(&rule, ruleString, B_OK);
+		_AssertNoGrowth(before);
+	}
+
+	void FailedParse_Parser_DoesNotLeak()
+	{
+		// When a later expression didn't parse, the expressions before it
+		// were not deleted.
+		const char* ruleString = "1.0 ('abc' | 'def') [0:8] ('ghi')"
+			" ('jkl' & 'mn')";
+		for (int32 i = 0; i < 1000; i++) {
+			BPrivate::Storage::Sniffer::Rule rule;
+			_ParseRule(&rule, ruleString, B_BAD_MIME_SNIFFER_RULE);
+		}
+
+		size_t before = _MemoryInUse();
+		for (int32 i = 0; i < 50000; i++) {
+			BPrivate::Storage::Sniffer::Rule rule;
+			_ParseRule(&rule, ruleString, B_BAD_MIME_SNIFFER_RULE);
+		}
+		_AssertNoGrowth(before);
+	}
+
+	void ReplacedRule_SnifferRules_DoesNotLeak()
+	{
+		// Replacing or removing a rule, or failing to parse a new one,
+		// didn't delete the parsed rule.
+		SnifferRules rules(fLocation, NULL);
+		BString type;
+		const char* data = "xyz";
+		CPPUNIT_ASSERT(rules.GuessMimeType(data, strlen(data), &type)
+			!= B_OK);
+			// builds the rule list
+
+		// SnifferRules prints each parse error
+		StdoutSilencer silencer;
+		for (int32 i = 0; i < 1000; i++)
+			_ChangeRule(rules);
+
+		size_t before = _MemoryInUse();
+		for (int32 i = 0; i < 20000; i++)
+			_ChangeRule(rules);
+		_AssertNoGrowth(before);
+	}
+
+	void TypesWithoutRule_SnifferRules_DoesNotLeak()
+	{
+		// Building the rule list leaked a rule for each type without one.
+		for (int32 i = 0; i < 500; i++) {
+			BString name;
+			name.SetToFormat("x-type-%" B_PRId32, i);
+			BString type("text/");
+			type << name;
+			_CreateType("text", name, type);
+		}
+
+		for (int32 i = 0; i < 2; i++)
+			_BuildRuleList();
+
+		size_t before = _MemoryInUse();
+		for (int32 i = 0; i < 400; i++)
+			_BuildRuleList();
+		_AssertNoGrowth(before);
+	}
+
 private:
 	bool _GuessByName(Database& database, const char* name, const char* type)
 	{
@@ -263,6 +378,58 @@ private:
 		entry_ref ref;
 		CPPUNIT_ASSERT_EQUAL(B_OK, get_ref_for_path(path.String(), &ref));
 		return ref;
+	}
+
+	void _ParseRule(BPrivate::Storage::Sniffer::Rule* rule,
+		const char* ruleString, status_t expected)
+	{
+		BString error;
+		CPPUNIT_ASSERT_EQUAL(expected,
+			BPrivate::Storage::Sniffer::parse(ruleString, rule, &error));
+	}
+
+	void _ChangeRule(SnifferRules& rules)
+	{
+		const char* type = "application/x-mime-database-test";
+		CPPUNIT_ASSERT_EQUAL(B_OK, rules.SetSnifferRule(type,
+			"1.0 ('abc' | 'def') [0:8] ('ghi')"));
+		CPPUNIT_ASSERT_EQUAL(B_OK, rules.SetSnifferRule(type,
+			"0.5 ('abc' | 'def') [0:8] ('ghi')"));
+		CPPUNIT_ASSERT(rules.SetSnifferRule(type, "0.5 ('abc' & 'de')")
+			!= B_OK);
+		CPPUNIT_ASSERT_EQUAL(B_OK, rules.DeleteSnifferRule(type));
+	}
+
+	void _BuildRuleList()
+	{
+		SnifferRules rules(fLocation, NULL);
+		BString type;
+		const char* data = "xyz";
+		CPPUNIT_ASSERT(rules.GuessMimeType(data, strlen(data), &type)
+			!= B_OK);
+	}
+
+	//! Returns the memory the team's areas use.
+	size_t _MemoryInUse()
+	{
+		size_t total = 0;
+		ssize_t cookie = 0;
+		area_info info;
+		while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+			total += info.ram_size;
+		return total;
+	}
+
+	void _AssertNoGrowth(size_t before)
+	{
+		size_t after = _MemoryInUse();
+		size_t growth = after > before ? after - before : 0;
+		if (growth >= 1024 * 1024) {
+			BString message;
+			message.SetToFormat("memory in use grew by %zu KiB",
+				growth / 1024);
+			CPPUNIT_FAIL(message.String());
+		}
 	}
 
 	void _RemoveRoot()
