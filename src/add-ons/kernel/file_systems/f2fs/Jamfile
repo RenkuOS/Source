@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src add-ons kernel file_systems f2fs ;
+
+UsePrivateHeaders [ FDirName kernel util ] ;
+UsePrivateHeaders shared file_systems ;
+UsePrivateKernelHeaders ;
+
+KernelAddon f2fs :
+	kernel_interface.cpp
+	Attributes.cpp
+	Directory.cpp
+	hash.cpp
+	Inode.cpp
+	NodeTable.cpp
+	Segments.cpp
+	Volume.cpp
+
+	DeviceOpener.cpp
+;
+
+SEARCH on [ FGristFiles DeviceOpener.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;
