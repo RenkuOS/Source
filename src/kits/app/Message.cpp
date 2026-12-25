@@ -2466,42 +2466,6 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 	if (result != B_OK)
 		goto error;
 
-	// tests if the queue of the reply port is really empty
-#if 0
-	port_info portInfo;
-	if (get_port_info(replyPort, &portInfo) == B_OK
-		&& portInfo.queue_count > 0) {
-		debugger("reply port not empty!");
-		printf("  reply port not empty! %ld message(s) in queue\n",
-			portInfo.queue_count);
-
-		// fetch and print the messages
-		for (int32 i = 0; i < portInfo.queue_count; i++) {
-			char buffer[1024];
-			int32 code;
-			ssize_t size = read_port(replyPort, &code, buffer, sizeof(buffer));
-			if (size < 0) {
-				printf("failed to read message from reply port\n");
-				continue;
-			}
-			if (size >= (ssize_t)sizeof(buffer)) {
-				printf("message from reply port too big\n");
-				continue;
-			}
-
-			BMemoryIO stream(buffer, size);
-			BMessage reply;
-			if (reply.Unflatten(&stream) != B_OK) {
-				printf("failed to unflatten message from reply port\n");
-				continue;
-			}
-
-			printf("message %ld from reply port:\n", i);
-			reply.PrintToStream();
-		}
-	}
-#endif
-
 	{
 		BMessenger replyTarget;
 		BMessenger::Private(replyTarget).SetTo(team, replyPort,
