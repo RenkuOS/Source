@@ -88,10 +88,17 @@ Pattern::Pattern(bool caseInsensitive, const std::string& string, std::string ma
 	} else {
 		memcpy(patternMask, mask.data(), fStringLength);
 
+		// The unmasked start is searched for case-sensitively, so it ends
+		// at the first letter, too, if the pattern is case-insensitive.
 		fUnmaskedStartLength = 0;
 		for (uint32 i = 0; i < fStringLength; i++) {
 			if (patternMask[i] != 0xFF)
 				break;
+			if (caseInsensitive
+				&& (('A' <= patternString[i] && patternString[i] <= 'Z')
+					|| ('a' <= patternString[i] && patternString[i] <= 'z'))) {
+				break;
+			}
 			fUnmaskedStartLength++;
 		}
 	}
@@ -181,10 +188,14 @@ Pattern::_SniffNext(off_t& start, off_t end, const Data& data) const
 		start = buffer - data.buffer;
 	}
 
-	// See if the buffer is still long enough for a match.
+	// See if a match starting here still fits in the range. memmem() may
+	// have found a start past the last start of the range; any later start
+	// won't fit either.
 	int32 len = fStringLength;
-	if ((data.length - start) < (size_t)len)
+	if (end - start < len) {
+		start = end;
 		return false;
+	}
 
 	// Compare the remainder.
 	string += fUnmaskedStartLength;
