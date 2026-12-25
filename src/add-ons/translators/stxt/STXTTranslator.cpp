@@ -620,6 +620,25 @@ translate_from_text(BPositionIO* source, BString encoding, bool forceEncoding,
 		}
 	} while (bytesRead > 0);
 
+	if (encodingBuffer.Size() != 0) {
+		// output what the decoder still holds at the end of the input
+		size_t encodingLength = encodingBuffer.Size();
+		status = codec.Flush((char*)encodingBuffer.Buffer(), encodingLength);
+		if (status < B_OK)
+			return status;
+
+		ssize_t bytesWritten = destination->Write(encodingBuffer.Buffer(),
+			encodingLength);
+		if (bytesWritten < (ssize_t)encodingLength) {
+			if (bytesWritten < B_OK)
+				return bytesWritten;
+
+			return B_ERROR;
+		}
+
+		outputSize += encodingLength;
+	}
+
 	if (outType != B_STYLED_TEXT_FORMAT)
 		return B_OK;
 
