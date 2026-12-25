@@ -240,8 +240,7 @@ LocaleWindow::LocaleWindow()
 			fInitialConventionsItem));
 	}
 
-	fConventionsListView->SetExplicitMinSize(BSize(21 * be_plain_font->Size(),
-		B_SIZE_UNSET));
+	_UpdateConventionsListMinSize();
 
 	fFormatView = new FormatSettingsView();
 
@@ -291,6 +290,11 @@ LocaleWindow::MessageReceived(BMessage* message)
 	switch (message->what) {
 		case B_LOCALE_CHANGED:
 			fFormatView->MessageReceived(message);
+			break;
+
+		case B_FONTS_UPDATED:
+			_UpdateConventionsListMinSize();
+			BWindow::MessageReceived(message);
 			break;
 
 		case kMsgDefaults:
@@ -475,6 +479,17 @@ LocaleWindow::Show()
 		fConventionsListView->ScrollToSelection();
 		Unlock();
 	}
+}
+
+
+/*!	Makes the conventions list as wide as 21 times the font size, also
+	after the font size, or the scale, changed.
+*/
+void
+LocaleWindow::_UpdateConventionsListMinSize()
+{
+	fConventionsListView->SetExplicitMinSize(
+		BSize(21 * be_plain_font->Size(), B_SIZE_UNSET));
 }
 
 
