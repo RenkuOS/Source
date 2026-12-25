@@ -15,3 +15,6 @@ SubInclude HAIKU_TOP src add-ons kernel drivers power jh7110_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power pch_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power sony_snc ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power thinkpad_hkey ;
+if $(TARGET_ARCH) = arm {
+	SubInclude HAIKU_TOP src add-ons kernel drivers power tegra_dvfs ;
+}
