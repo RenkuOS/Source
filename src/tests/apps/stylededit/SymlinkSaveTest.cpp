@@ -23,6 +23,10 @@
 	whose own name has become a link after it was opened. Both must write
 	the file the link points to and leave the link in place.
 
+	A document of another format, here RTF, is opened as text. "Save" must
+	not replace it with that text. After "Save as", the document is the new
+	text file, and "Save" writes that.
+
 	Usage: SymlinkSaveTest <empty scratch dir> [StyledEdit binary]
 */
 
@@ -366,6 +370,40 @@ main(int argc, char** argv)
 		directory.Rewind();
 		check(directory.CountEntries() == 11,
 			"no other file left in the folder");
+	}
+
+	printf("case converted: \"Save\" on a document made from an RTF file\n");
+	const char* kRTF = "{\\rtf1\\ansi {\\b RICH}}";
+	BString richPath = cat(dir, "/rich.rtf");
+	make_file(richPath, kRTF);
+	BMessenger rich = open_document(application, richPath, "rich.rtf");
+	check(rich.IsValid(), "StyledEdit opened the document");
+	if (rich.IsValid()) {
+		// this works on a read-only document, too
+		check(insert_text(rich, "EDITED "), "the document was edited");
+		rich.SendMessage(kMenuSave);
+		snooze(2000000);
+		check(is_file_with(richPath, kRTF), "rich.rtf is unchanged");
+
+		BMessage saveAs(B_SAVE_REQUESTED);
+		saveAs.AddRef("directory", &dirRef);
+		saveAs.AddString("name", "rich.txt");
+		rich.SendMessage(&saveAs);
+		BString textPath = cat(dir, "/rich.txt");
+		for (int i = 0; i < 50 && !is_file_with(textPath, "EDITED RICH"); i++)
+			snooze(100000);
+		check(is_file_with(textPath, "EDITED RICH"),
+			"\"Save as\" wrote the text to rich.txt");
+
+		check(insert_text(rich, "AGAIN "), "the document was edited again");
+		rich.SendMessage(kMenuSave);
+		for (int i = 0; i < 50 && !is_file_with(textPath, "AGAIN EDITED RICH");
+				i++) {
+			snooze(100000);
+		}
+		check(is_file_with(textPath, "AGAIN EDITED RICH"),
+			"\"Save\" now writes rich.txt");
+		check(is_file_with(richPath, kRTF), "rich.rtf is still unchanged");
 	}
 
 	// A document that could not be saved makes StyledEdit ask before it
