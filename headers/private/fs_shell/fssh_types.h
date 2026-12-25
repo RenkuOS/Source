@@ -157,6 +157,7 @@ typedef int32_t		fssh_pid_t;
 
 
 /* limits */
+#define FSSH_OFF_MAX		INT64_MAX
 #ifdef HAIKU_HOST_PLATFORM_64_BIT
 #	define FSSH_SIZE_MAX		UINT64_MAX
 #	define FSSH_SSIZE_MAX		INT64_MAX

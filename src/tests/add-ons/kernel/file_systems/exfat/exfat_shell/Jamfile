@@ -48,7 +48,8 @@ local exfatSource =
 	Inode.cpp
 	Volume.cpp
 	Utility.cpp
-	
+	exfat_update.cpp
+	exfat_vfs.cpp
 ;
 
 BuildPlatformMergeObject <build>exfat_shell.o : $(exfatSource) ;
