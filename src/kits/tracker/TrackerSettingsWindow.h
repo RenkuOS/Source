@@ -37,6 +37,7 @@ All rights reserved.
 
 #include <Box.h>
 #include <Button.h>
+#include <GroupView.h>
 #include <ListView.h>
 #include <ListItem.h>
 #include <Window.h>
@@ -73,7 +74,8 @@ private:
 	void _UpdateButtons();
 
 	BListView*	fSettingsTypeListView;
-	BBox*		fSettingsContainerBox;
+	BGroupView*	fSettingsContainer;
+	BView*		fHeaderView;
 	BButton*	fDefaultsButton;
 	BButton*	fRevertButton;
 
