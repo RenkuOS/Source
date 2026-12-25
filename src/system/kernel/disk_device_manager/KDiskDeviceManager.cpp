@@ -827,8 +827,17 @@ KDiskDeviceManager::DeleteFileDevice(const char* filePath)
 	if (KFileDiskDevice* device = RegisterFileDevice(filePath)) {
 		PartitionRegistrar _(device, true);
 		if (DeviceWriteLocker locker = device) {
+			// as in DeleteDevice()
+			device->MarkBusy(true);
+			if (!_UnmountVolumes(device)) {
+				locker.Detach();
+				return B_ERROR;
+			}
+
 			if (_RemoveDevice(device))
 				return B_OK;
+
+			device->UnmarkBusy(true);
 		}
 	}
 	return B_ERROR;
@@ -843,8 +852,17 @@ KDiskDeviceManager::DeleteFileDevice(partition_id id)
 		if (!dynamic_cast<KFileDiskDevice*>(device) || id != device->ID())
 			return B_ENTRY_NOT_FOUND;
 		if (DeviceWriteLocker locker = device) {
+			// as in DeleteDevice()
+			device->MarkBusy(true);
+			if (!_UnmountVolumes(device)) {
+				locker.Detach();
+				return B_ERROR;
+			}
+
 			if (_RemoveDevice(device))
 				return B_OK;
+
+			device->UnmarkBusy(true);
 		}
 	}
 	return B_ERROR;
@@ -1241,11 +1259,18 @@ KDiskDeviceManager::_UnmountVolumes(KDiskDevice* device)
 		int32 count;
 	};
 
-	for (int32 tries = 0; tries < 3; tries++) {
+	for (int32 tries = 0;; tries++) {
 		VolumeCollector collector;
 		device->VisitEachDescendant(&collector);
 		if (collector.count == 0)
 			break;
+		if (tries == 3) {
+			// Uninitializing or removing the device will unmount them with
+			// the device locked, which can deadlock against a mount.
+			dprintf("%s: %" B_PRId32 " volume(s) still mounted after trying "
+				"to unmount them\n", device->Path(), collector.count);
+			break;
+		}
 
 		device->WriteUnlock();
 		for (int32 i = 0; i < collector.count; i++) {
