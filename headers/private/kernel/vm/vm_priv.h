@@ -21,6 +21,12 @@
 #define PAGE_ACCESSED 0x2000
 #define PAGE_PRESENT  0x4000
 
+// VMTranslationMap::Map() hint, not an area protection flag: the page is
+// mapped to resolve a write access, which is retried right away. A map that
+// tracks the modified state in software may map it modified and writable
+// at once instead of taking another fault for the write; others ignore it.
+#define PAGE_MAP_FOR_WRITE 0x8000
+
 
 #ifdef __cplusplus
 
