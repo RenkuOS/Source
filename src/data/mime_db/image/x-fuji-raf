@@ -1,3 +1,7 @@
+/*
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
 
 resource(0, "BEOS:TYPE") #'MIMS' "application/x-vnd.Be-meta-mime";
 
