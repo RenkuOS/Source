@@ -16,4 +16,32 @@ struct sockaddr_l2cap {
 };
 
 
+/* Bluetooth Low Energy: the fixed channels of an LE link (Core 5.4, Vol 3,
+ * Part A, 2.1). An L2CAP socket bound to a sockaddr_l2cap_le with
+ * l2cap_cid L2CAP_CID_ATT or L2CAP_CID_SMP and BDADDR_ANY (root only, one
+ * socket per channel) receives every PDU of that channel from every LE link,
+ * with recvfrom() giving the link's address, and sends one PDU on the link
+ * sendto() names. The layout is that of R5's R5BluetoothLE.h (Copyright
+ * 2026 R5OS Contributors, MIT), which also uses it for LE credit-based
+ * channels (l2cap_psm, l2cap_mode). */
+#define L2CAP_CID_ATT				0x0004
+#define L2CAP_CID_LE_SIGNALING		0x0005
+#define L2CAP_CID_SMP				0x0006
+
+/* l2cap_bdaddr_type */
+#define L2CAP_BDADDR_BREDR			0x00
+#define L2CAP_BDADDR_LE_PUBLIC		0x01
+#define L2CAP_BDADDR_LE_RANDOM		0x02
+
+struct sockaddr_l2cap_le {
+	uint8		l2cap_len;			/* sizeof(struct sockaddr_l2cap_le) */
+	uint8		l2cap_family;		/* AF_BLUETOOTH */
+	uint16		l2cap_psm;			/* 0 for a fixed channel */
+	bdaddr_t	l2cap_bdaddr;
+	uint16		l2cap_cid;			/* the fixed channel */
+	uint8		l2cap_bdaddr_type;	/* L2CAP_BDADDR_* */
+	uint8		l2cap_mode;			/* 0: not used yet */
+};
+
+
 #endif // _BTL2CAP_H_

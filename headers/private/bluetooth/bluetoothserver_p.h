@@ -9,6 +9,30 @@
 // Watching
 #define BT_START_WATCHING_CONNECTIONS               'wtST'
 #define BT_STOP_WATCHING_CONNECTIONS                'wtSP'
+// Bluetooth Low Energy: the LE Meta events of the controllers, as
+// BT_MSG_LE_EVENT with "hci_id" (int32) and "event" (the whole event, header
+// first), to the "messenger" given; dropped when it is not read in time
+#define BT_START_WATCHING_LE                        'wtLS'
+#define BT_STOP_WATCHING_LE                         'wtLP'
+#define BT_MSG_LE_EVENT                             'btLE'
+// LE pairing, asked by the user (bt_le_probe -p, later the preferences):
+// connects to "address" (bdaddr_t) of "address_type" (0 public, 1 random)
+// on "hci_id", pairs (Secure Connections Just Works is accepted, as the
+// user asked; a number to compare or a passkey is shown), bonds, sets up
+// HID over GATT and keeps the link. Legacy pairing only with
+// "allow_legacy" (bool), and its Just Works only after the user agrees
+// again. The request is answered at once with "status"; what follows goes
+// to the "listener" messenger:
+// BT_MSG_LE_PAIR_PROGRESS ("stage" int32, and "passkey" int32 when the
+// device is to type one), BT_MSG_LE_PAIR_RESULT ("status", "detail",
+// "pairing_response" (raw, 7 bytes), "method" int32, "secure_connections",
+// "authenticated", "bonded", "hid" (the status of HID over GATT)), then
+// for "report_seconds" (int32) every input report as BT_MSG_LE_HID_REPORT
+// ("report_id" uint8, "report" raw)
+#define BT_MSG_LE_PAIR                              'lePR'
+#define BT_MSG_LE_PAIR_PROGRESS                     'lePG'
+#define BT_MSG_LE_PAIR_RESULT                       'lePD'
+#define BT_MSG_LE_HID_REPORT                        'leHR'
 
 // LocalDevice
 #define BT_MSG_COUNT_LOCAL_DEVICES		'btCd'
