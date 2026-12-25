@@ -53,6 +53,14 @@ DwarfExpressionEvaluationContext::~DwarfExpressionEvaluationContext()
 }
 
 
+bool
+DwarfExpressionEvaluationContext::GetIndirectAddress(uint64 index,
+	target_addr_t& _address)
+{
+	return false;
+}
+
+
 // #pragma mark - EvaluationException
 
 
@@ -544,6 +552,24 @@ DwarfExpressionEvaluator::_Evaluate(ValuePieceLocation* _piece)
 				target_addr_t address;
 				if (!fContext->GetObjectAddress(address))
 					throw EvaluationException("failed to get object address");
+				_Push(address);
+				break;
+			}
+			case DW_OP_addrx:
+			case DW_OP_constx:
+			{
+				TRACE_EXPR("  %s\n", opcode == DW_OP_addrx
+					? "DW_OP_addrx" : "DW_OP_constx");
+				uint64 index = fDataReader.ReadUnsignedLEB128(0);
+				target_addr_t address;
+				if (!fContext->GetIndirectAddress(index, address)) {
+					throw EvaluationException(
+						"failed to read indexed address");
+				}
+				// DW_OP_addrx yields an address of the image, DW_OP_constx
+				// a constant that is not to be relocated
+				if (opcode == DW_OP_addrx)
+					address += fContext->RelocationDelta();
 				_Push(address);
 				break;
 			}
