@@ -89,6 +89,7 @@ enum {
 	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
 	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
 	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
+	B_ACCELERANT_CAPTURE_FRAME,							/* optional */
 
 	B_ACCELERANT_PRIVATE_START = (int)0x80000000
 };
@@ -356,7 +357,12 @@ typedef uint64 accelerant_buffer_handle;
 enum {
 	B_ACCELERANT_LAYER_CAP_ALPHA		= 0x01,	/* per-layer alpha */
 	B_ACCELERANT_LAYER_CAP_SCALING		= 0x02,	/* source != dest size */
-	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04	/* visible clip rects */
+	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04,	/* visible clip rects */
+	B_ACCELERANT_LAYER_CAP_UNDERLAY		= 0x08	/* 2D desktop blended over layer */
+};
+
+enum {
+	B_ACCELERANT_LAYER_FLAG_UNDERLAY	= 0x10	/* layer sits under 2D desktop */
 };
 
 typedef struct {
@@ -374,7 +380,8 @@ typedef struct {
 	fill_rect_params			destination;/* inclusive, in screen pixels */
 	const fill_rect_params*		visible;	/* optional clip rects */
 	uint32						visible_count;
-	uint32						z_order;	/* above the frame buffer */
+	uint32						z_order;	/* order among layers (above or below
+												   the frame buffer) */
 	uint8						alpha;		/* 255 = opaque */
 	uint32						flags;
 } accelerant_layer;
@@ -390,6 +397,26 @@ typedef status_t (*accelerant_validate_layer_buffer)(
 typedef status_t (*accelerant_commit_layers)(const accelerant_layer* layers,
 	uint32 count, uint64* _sequence);
 	/* Atomically replaces the active layer set; count == 0 clears all. */
+
+typedef struct {
+	uint32				size;			/* sizeof(accelerant_capture_request) */
+	void*				buffer;			/* caller pixel buffer (B_RGB32/B_RGBA32) */
+	uint32				bytes_per_row;
+	uint32				width;			/* source width in pixels */
+	uint32				height;			/* source height in pixels */
+	color_space			space;
+	fill_rect_params	source;			/* inclusive, in screen pixels */
+} accelerant_capture_request;
+	/* Versioned by size: callers set size = sizeof(*request); drivers must
+	   check size before reading fields added in future revisions. */
+
+typedef status_t (*accelerant_capture_frame)(
+	const accelerant_capture_request* request);
+	/* On-demand readback of the requested source rectangle from the composited
+	   desktop frame buffer and active hardware layers, excluding the hardware
+	   cursor (app_server composites it separately when requested). Must reflect
+	   frame buffer updates already completed before the call (such as hidden
+	   floating overlays), not a previously scanned-out frame. */
 
 typedef status_t (*set_cursor_shape)(uint16 width, uint16 height,
 	uint16 hotX, uint16 hotY, const uint8* andMask, const uint8* xorMask);
