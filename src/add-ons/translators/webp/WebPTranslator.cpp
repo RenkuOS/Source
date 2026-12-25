@@ -139,9 +139,10 @@ WebPTranslator::DerivedIdentify(BPositionIO* stream,
 
 	// Read header and first chunck bytes...
 	uint32 buf[64];
-	ssize_t size = sizeof(buf);
-	if (stream->Read(buf, size) != size)
-		return B_IO_ERROR;
+	ssize_t size = stream->Read(buf, sizeof(buf));
+		// small images are shorter than that
+	if (size < 0)
+		return size;
 
 	// Check it's a valid WebP format
 	if (!WebPGetInfo((const uint8_t*)buf, size, NULL, NULL))
@@ -367,19 +368,12 @@ WebPTranslator::_TranslateFromWebP(BPositionIO* stream, BMessage* ioExtension,
 	if (headerOnly)
 		return B_OK;
 
-	uint32 dataLeft = dataSize;
-	uint8* p = out;
-	while (dataLeft) {
-		bytesWritten = target->Write(p, 4);
-		if (bytesWritten < B_OK)
-			return bytesWritten;
-
-		if (bytesWritten != 4)
-			return B_IO_ERROR;
-
-		p += 4;
-		dataLeft -= 4;
-	}
+	// all at once: large images have millions of pixels
+	bytesWritten = target->Write(out, dataSize);
+	if (bytesWritten < B_OK)
+		return bytesWritten;
+	if ((uint32)bytesWritten != dataSize)
+		return B_IO_ERROR;
 
 	return B_OK;
 }
