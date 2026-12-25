@@ -34,6 +34,18 @@ namespace BPrivate {
 namespace Storage {
 namespace Mime {
 
+//! Looks \a key up without adding it to \a map.
+static const std::set<std::string>&
+find_set(const std::map<std::string, std::set<std::string> >& map,
+	const std::string& key)
+{
+	static const std::set<std::string> kEmptySet;
+	std::map<std::string, std::set<std::string> >::const_iterator i
+		= map.find(key);
+	return i != map.end() ? i->second : kEmptySet;
+}
+
+
 /*!
 	\class AssociatedTypes
 	\brief Information about file extensions and their associated types
@@ -83,7 +95,8 @@ AssociatedTypes::GetAssociatedTypes(const char *extension, BMessage *types)
 		types->MakeEmpty();
 
 		// Add the types associated with this extension
-		std::set<std::string> &assTypes = fAssociatedTypes[extStr];
+		const std::set<std::string> &assTypes = find_set(fAssociatedTypes,
+			extStr);
 		std::set<std::string>::const_iterator i;
 		for (i = assTypes.begin(); i != assTypes.end() && !err; i++) {
 			err = types->AddString(kTypesField, i->c_str());
@@ -133,7 +146,8 @@ AssociatedTypes::GuessMimeType(const char *filename, BString *result)
 			/*! \todo I'm just grabbing the first item in the set here. Should we perhaps
 				do something different?
 			*/
-			std::set<std::string> &types = fAssociatedTypes[extension];
+			const std::set<std::string> &types = find_set(fAssociatedTypes,
+				extension);
 			std::set<std::string>::const_iterator i = types.begin();
 			if (i != types.end())
 				result->SetTo(i->c_str());
