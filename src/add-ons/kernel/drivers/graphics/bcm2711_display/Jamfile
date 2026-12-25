@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers graphics bcm2711_display ;
+
+UsePrivateHeaders drivers [ FDirName graphics common ] [ FDirName graphics vesa ] ;
+UsePrivateKernelHeaders ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include platform ;
+
+KernelAddon bcm2711_display :
+	bcm2711_display.cpp
+	;
