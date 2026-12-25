@@ -10,6 +10,7 @@
 
 
 #include "ProgressBar.h"
+#include "Common.h"
 #include "PulseApp.h"
 
 
@@ -18,15 +19,25 @@ ProgressBar::ProgressBar(BRect r, char *name) :	BView(r, name, B_FOLLOW_NONE,
 {
 	previous_value = current_value = 0;
 
-	// Create 20 segments
+	// Create 20 segments, 7 pixels apart at 100%
+	const float pitch = Scaled(7);
 	float height = (r.bottom - r.top) - 8;
 	for (int32 counter = 0; counter < 20; counter++) {
-		segments[counter].rect.Set(r.left + (counter * 7), r.top,
-			(r.left + (counter * 7) + 5), r.top + height);
-		segments[counter].rect.OffsetTo(BPoint((counter * 7) + 4, 4));
+		segments[counter].rect.Set(0, 0, pitch - 2, height);
+		segments[counter].rect.OffsetTo(BPoint((counter * pitch) + 4, 4));
 	}
 	SetLowColor(255, 0, 0);
 	SetViewColor(B_TRANSPARENT_COLOR);
+}
+
+
+/*!	The bar's width at the user interface scale: 20 segments and the border
+	(PROGRESS_WIDTH at 100%).
+*/
+float
+ProgressBar::ScaledWidth()
+{
+	return 6 + 20 * Scaled(7);
 }
 
 
@@ -109,8 +120,9 @@ ProgressBar::Render(bool all)
 		// Black dividers
 		float left = bounds.left;
 		BPoint start, end;
+		const float pitch = Scaled(7);
 		for (int x = 0; x < 19; x++) {
-			left += 7;
+			left += pitch;
 			start.Set(left, bounds.top);
 			end.Set(left, bounds.bottom);
 			StrokeLine(start, end);

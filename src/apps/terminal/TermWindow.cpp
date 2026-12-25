@@ -17,6 +17,7 @@
 
 #include "TermWindow.h"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
@@ -205,7 +206,8 @@ TermWindow::TermWindow(const Arguments& args)
 	fForwardSearch(false),
 	fMatchCase(false),
 	fMatchWord(false),
-	fFullScreen(false)
+	fFullScreen(false),
+	fFontScale(ui_scale())
 {
 	// register this terminal
 	fTerminalRoster.Register(Team(), this);
@@ -434,7 +436,7 @@ TermWindow::MenusBeginning()
 	BFont font;
 	view->GetTermFont(&font);
 
-	float size = font.Size();
+	float size = roundf(font.Size() / fFontScale);
 
 	fDecreaseFontSizeMenuItem->SetEnabled(size > kMinimumFontSize);
 	fIncreaseFontSizeMenuItem->SetEnabled(size < kMaximumFontSize);
@@ -689,7 +691,9 @@ TermWindow::_GetPreferredFont(BFont& font)
 	const char* size = PrefHandler::Default()->getString(PREF_HALF_FONT_SIZE);
 
 	font.SetFamilyAndStyle(family, style);
-	font.SetSize(atoi(size));
+	fFontScale = ui_scale();
+	font.SetSize(atoi(size) * fFontScale);
+		// the settings have the size at 100%
 
 	// mark the font size menu item
 	for (int32 i = 0; i < fFontSizeMenu->CountItems(); i++) {
@@ -717,6 +721,44 @@ TermWindow::MessageReceived(BMessage *message)
 		case B_KEY_MAP_LOADED:
 			_UpdateKeymap();
 			break;
+
+		case B_FONTS_UPDATED:
+		{
+			// The font follows the scale; the window keeps its rows and
+			// columns.
+			float ratio;
+			if (message->FindFloat("be:ui scale ratio", &ratio) != B_OK)
+				break;
+
+			if (!fFullScreen) {
+				// the menu bar takes the height of its new font, the tabs go
+				// below it
+				float width, height;
+				fMenuBar->GetPreferredSize(&width, &height);
+				fMenuBar->ResizeTo(Bounds().Width(), height);
+				fTabView->MoveTo(0, fMenuBar->Frame().bottom + 1);
+				fTabView->ResizeTo(Bounds().Width(),
+					Bounds().Height() - fTabView->Frame().top);
+			}
+
+			// Not from the ratio: the scale may have changed again since
+			// this message was sent.
+			const float oldScale = fFontScale;
+			fFontScale = ui_scale();
+			for (int32 i = 0; i < fTabView->CountTabs(); i++) {
+				TermView* view = _TermViewAt(i);
+				BFont font;
+				view->GetTermFont(&font);
+				font.SetSize(roundf(font.Size() / oldScale) * fFontScale);
+				view->SetTermFont(&font);
+				if (fFullScreen) {
+					view->SetTermSize(view->Frame(), true);
+					view->Invalidate();
+				} else
+					_ResizeView(view);
+			}
+			break;
+		}
 
 		case B_COPY:
 			_ActiveTermView()->Copy(be_clipboard);
@@ -943,7 +985,8 @@ TermWindow::MessageReceived(BMessage *message)
 
 			BFont font;
 			_ActiveTermView()->GetTermFont(&font);
-			font.SetSize(atoi(size));
+			fFontScale = ui_scale();
+			font.SetSize(atoi(size) * fFontScale);
 			PrefHandler::Default()->setInt32(PREF_HALF_FONT_SIZE,
 				(int32)atoi(size));
 			for (int32 i = 0; i < fTabView->CountTabs(); i++) {
@@ -1138,7 +1181,8 @@ TermWindow::MessageReceived(BMessage *message)
 		{
 			BFont font;
 			_ActiveTermView()->GetTermFont(&font);
-			float size = font.Size();
+			float size = roundf(font.Size() / fFontScale);
+				// the sizes to choose from are those at 100%
 
 			if (message->what == kIncreaseFontSize) {
 				if (size < 12)
@@ -1173,7 +1217,8 @@ TermWindow::MessageReceived(BMessage *message)
 					item->SetMarked(true);
 			}
 
-			font.SetSize(size);
+			fFontScale = ui_scale();
+			font.SetSize(size * fFontScale);
 			PrefHandler::Default()->setInt32(PREF_HALF_FONT_SIZE, (int32)size);
 			for (int32 i = 0; i < fTabView->CountTabs(); i++) {
 				TermView* view = _TermViewAt(i);
@@ -1789,7 +1834,14 @@ TermWindow::_ResizeView(TermView *view)
 	float height;
 	view->Parent()->GetPreferredSize(&width, &height);
 
-	width += be_control_look->GetScrollBarWidth(B_HORIZONTAL);
+	// The scroll bar as it is: after a scale change, the control look may
+	// already have the width of a later one.
+	BScrollView* scrollView = dynamic_cast<BScrollView*>(
+		view->Parent()->Parent());
+	BScrollBar* scrollBar = scrollView != NULL
+		? scrollView->ScrollBar(B_VERTICAL) : NULL;
+	width += scrollBar != NULL ? scrollBar->Frame().Width()
+		: be_control_look->GetScrollBarWidth(B_HORIZONTAL);
 		// NOTE: Width is one pixel too small, since the scroll view
 		// is one pixel wider than its parent.
 	if (fMenuBar != NULL)

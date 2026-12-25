@@ -63,6 +63,7 @@ public:
 
 protected:
 	virtual void				Zoom(BPoint origin, float width, float height);
+	virtual	void				FrameResized(float width, float height);
 	virtual	void				MessageReceived(BMessage* message);
 	virtual	bool				QuitRequested();
 
@@ -118,6 +119,7 @@ private:
 			void				_SetToolBarVisible(bool visible,
 									bool animate = false);
 			void				_SetToolBarBorder(bool visible);
+			void				_UpdateToolBarIcons();
 
 			void				_SaveWidthAndHeight();
 
@@ -145,6 +147,7 @@ private:
 			bool				fFullScreen;
 			bool				fShowCaption;
 			bool				fShowToolBar;
+			bool				fFitAfterScale;
 			BRect				fWindowFrame;
 			BMessage*			fPrintSettings;
 			PrintOptions		fPrintOptions;

@@ -6,7 +6,9 @@
 #include "MediaIcons.h"
 
 #include <Application.h>
+#include <ControlLook.h>
 #include <File.h>
+#include <Mime.h>
 #include <Resources.h>
 #include <Roster.h>
 
@@ -54,8 +56,11 @@ MediaIcons::_LoadBitmap(BResources* resources, int32 id, BBitmap* bitmap)
 }
 
 
-BRect
-MediaIcons::IconRectAt(const BPoint& topLeft)
+/*!	The size the icons are drawn at, which follows the scale; sBounds is
+	that of the bitmaps.
+*/
+BSize
+MediaIcons::IconSize()
 {
-	return BRect(sBounds).OffsetToSelf(topLeft);
+	return be_control_look->ComposeIconSize(B_MINI_ICON);
 }

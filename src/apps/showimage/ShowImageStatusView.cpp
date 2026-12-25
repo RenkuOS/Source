@@ -29,9 +29,12 @@
 const float kHorzSpacing = 5.f;
 
 
+/*!	All of it is drawn again when it is resized: otherwise the frame edge it
+	drew while it was narrower, before its layout, would stay behind.
+*/
 ShowImageStatusView::ShowImageStatusView()
 	:
-	BView("statusview", B_WILL_DRAW),
+	BView("statusview", B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE),
 	fPreferredSize(0.0, 0.0)
 {
 	memset(fCellWidth, 0, sizeof(fCellWidth));
@@ -47,6 +50,21 @@ ShowImageStatusView::AttachedToWindow()
 	AdoptParentColors();
 
 	ResizeToPreferred();
+}
+
+
+void
+ShowImageStatusView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// the font is sized to fit the scroll bar next to it
+		SetFont(be_plain_font);
+		BPrivate::AdoptScrollBarFontSize(this);
+		ResizeToPreferred();
+		Invalidate();
+	}
+
+	BView::MessageReceived(message);
 }
 
 

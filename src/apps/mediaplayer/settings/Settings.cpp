@@ -9,7 +9,10 @@
 
 #include "Settings.h"
 
+#include <math.h>
+
 #include <Autolock.h>
+#include <InterfaceDefs.h>
 
 
 /*static*/ Settings Settings::sGlobalInstance;
@@ -135,15 +138,31 @@ BRect
 Settings::AudioPlayerWindowFrame() const
 {
 	BAutolock locker(const_cast<Settings*>(this));
-	return fSettingsMessage.GetValue("audioPlayerWindowFrame", BRect());
+	BRect frame = fSettingsMessage.GetValue("audioPlayerWindowFrame", BRect());
+	if (frame.IsValid()
+		&& fSettingsMessage.GetValue("audioPlayerWindowSizeAt100%", false)) {
+		// the size is saved at 100%, older settings have it in pixels
+		const float scaling = ui_scale();
+		frame.right = roundf(frame.left + (frame.Width() + 1) * scaling - 1);
+		frame.bottom = roundf(frame.top + (frame.Height() + 1) * scaling - 1);
+	}
+	return frame;
 }
 
 
 void
 Settings::SetAudioPlayerWindowFrame(BRect frame)
 {
+	// the size at 100%, the position on screen
+	if (frame.IsValid()) {
+		const float scaling = ui_scale();
+		frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+		frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+	}
+
 	BAutolock locker(this);
 	fSettingsMessage.SetValue("audioPlayerWindowFrame", frame);
+	fSettingsMessage.SetValue("audioPlayerWindowSizeAt100%", true);
 }
 
 
