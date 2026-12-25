@@ -35,13 +35,6 @@ namespace BPrivate {
 #define TRACE(format...)	do {} while (false)
 
 
-// maximum repository info size we support reading
-static const size_t kMaxRepositoryInfoSize		= 1 * 1024 * 1024;
-
-// maximum package attributes size we support reading
-static const size_t kMaxPackageAttributesSize	= 64 * 1024 * 1024;
-
-
 // #pragma mark - PackagesAttributeHandler
 
 
@@ -224,7 +217,7 @@ RepositoryReaderImpl::Init(BPositionIO* file, bool keepFile)
 	error = InitSection(fPackageAttributesSection,
 		UncompressedHeapSize(),
 		B_BENDIAN_TO_HOST_INT64(header.packages_length),
-		kMaxPackageAttributesSize,
+		kMaxRepositoryPackagesSize,
 		B_BENDIAN_TO_HOST_INT64(header.packages_strings_length),
 		B_BENDIAN_TO_HOST_INT64(header.packages_strings_count));
 	if (error != B_OK)
