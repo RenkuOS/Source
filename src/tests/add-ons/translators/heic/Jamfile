@@ -2,8 +2,8 @@
 
 SubDir HAIKU_TOP src tests add-ons translators heic ;
 
-# The reader and the decoder of the HEIC translator, which need the HEVC
-# decoder (C++17, so not for gcc 2).
+# The reader, the decoder and the writer of the HEIC translator, which need
+# the HEVC decoder and encoder (C++17, so not for gcc 2).
 SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons translators heic ] ;
 SubDirHdrs [ FDirName $(HAIKU_TOP) src libs hevc ] ;
 
@@ -14,10 +14,12 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			SimpleTest [ MultiArchDefaultGristFiles HEICTranslatorTest ] :
 				HEICTranslatorTest.cpp
 				HEICDecoder.cpp
+				HEICEncoder.cpp
 				HEIFReader.cpp
-				: [ MultiArchDefaultGristFiles libhevc.a ] [ TargetLibstdc++ ]
+				: be [ MultiArchDefaultGristFiles libhevc.a ]
+				[ TargetLibstdc++ ]
 			;
-			SEARCH on [ FGristFiles HEICDecoder.cpp HEIFReader.cpp ]
+			SEARCH on [ FGristFiles HEICDecoder.cpp HEICEncoder.cpp HEIFReader.cpp ]
 				= [ FDirName $(HAIKU_TOP) src add-ons translators heic ] ;
 		}
 	}

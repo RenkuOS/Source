@@ -2,8 +2,9 @@
 
 SubDir HAIKU_TOP src libs hevc ;
 
-# The HEVC decoder of hevc.js (https://github.com/lid-labs/hevc.js), used by
-# the HEIC translator. It is C++17, so it is not built for gcc 2.
+# The HEVC decoder of hevc.js (https://github.com/lid-labs/hevc.js) and the
+# intra encoder ported from gen2brain/h265 (encoder/), used by the HEIC
+# translator. Both are C++17, so they are not built for gcc 2.
 
 local sources =
 	bitstream_reader.cpp
@@ -28,6 +29,12 @@ local sources =
 	decoder.cpp
 	deblocking.cpp
 	sao.cpp
+
+	encoder.cpp
+	intra_encoder.cpp
+	loop_filters.cpp
+	residual_writer.cpp
+	tables.cpp
 	;
 
 local architectureObject ;
@@ -37,6 +44,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) bitstream ] ;
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) common ] ;
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) decoding ] ;
+		SEARCH_SOURCE += [ FDirName $(SUBDIR) encoder ] ;
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) filters ] ;
 		SEARCH_SOURCE += [ FDirName $(SUBDIR) syntax ] ;
 
