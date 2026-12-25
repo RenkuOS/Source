@@ -267,6 +267,14 @@ BPropertyInfo::Unflatten(type_code code, const void* buffer,
 
 	FreeMem();
 
+	// FreeMem() leaves arrays that we don't own alone; forget them, the
+	// ones allocated below are ours
+	fPropInfo = NULL;
+	fValueInfo = NULL;
+	fPropCount = 0;
+	fValueCount = 0;
+	fInHeap = true;
+
 	BMemoryIO flatData(buffer, numBytes);
 	char tmpChar = B_HOST_IS_BENDIAN;
 	int32 tmpInt;
