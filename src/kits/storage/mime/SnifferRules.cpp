@@ -246,7 +246,8 @@ SnifferRules::SetSnifferRule(const char *type, const char *rule)
 		err = item.rule ? B_OK : B_NO_MEMORY;
 	// Prepare the sniffer_rule
 	if (!err) {
-		item.type = type;
+		// The list is built with lowercase types
+		item.type = BPrivate::Storage::to_lower(type);
 		item.rule_string = rule;
 		err = Sniffer::parse(rule, item.rule, &parseError);
 		if (err)
@@ -270,6 +271,10 @@ SnifferRules::SetSnifferRule(const char *type, const char *rule)
 		}
 		if (i == fRuleList.end())
 			fRuleList.push_back(item);
+
+		ssize_t bytesNeeded = item.rule->BytesNeeded();
+		if (bytesNeeded > fMaxBytesNeeded)
+			fMaxBytesNeeded = bytesNeeded;
 	}
 
 	return err;
@@ -290,9 +295,10 @@ SnifferRules::DeleteSnifferRule(const char *type)
 		return B_OK;
 
 	// Find the rule in the list and remove it
+	std::string lowerType = BPrivate::Storage::to_lower(type);
 	for (std::list<sniffer_rule>::iterator i = fRuleList.begin();
 		   i != fRuleList.end(); i++) {
-		if (i->type == type) {
+		if (i->type == lowerType) {
 			fRuleList.erase(i);
 			break;
 		}
@@ -517,12 +523,12 @@ SnifferRules::MaxBytesNeeded()
 {
 	ssize_t err = fHaveDoneFullBuild ? B_OK : BuildRuleList();
 	if (!err) {
-		err = fMaxBytesNeeded;
-
 		if (fMimeSniffer != NULL) {
 			fMaxBytesNeeded = max_c(fMaxBytesNeeded,
 				(ssize_t)fMimeSniffer->MinimalBufferSize());
 		}
+
+		err = fMaxBytesNeeded;
 	}
 	return err;
 }

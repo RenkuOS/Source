@@ -186,12 +186,46 @@ Database::Delete(const char *type)
 	status = entry.Remove();
 
 	if (status == B_OK) {
+		// The type can still be installed in a read-only part of the
+		// database, the user's copy of which was just removed: update the
+		// caches with what is left.
+		bool stillInstalled = fLocation->IsInstalled(type);
+
 		// Notify the installed types database
-		fInstalledTypes.RemoveType(type);
+		if (!stillInstalled)
+			fInstalledTypes.RemoveType(type);
+
 		// Notify the supporting apps database
-		fSupportingApps.DeleteSupportedTypes(type, true);
-		// Notify the monitor service
-		_SendDeleteNotification(type);
+		BMessage supportedTypes;
+		if (stillInstalled && fLocation->ReadMessageAttribute(type,
+				kSupportedTypesAttr, supportedTypes) == B_OK) {
+			fSupportingApps.SetSupportedTypes(type, &supportedTypes, true);
+		} else
+			fSupportingApps.DeleteSupportedTypes(type, true);
+
+		// Notify the associated types database
+		BMessage extensions;
+		if (stillInstalled && fLocation->ReadMessageAttribute(type,
+				kFileExtensionsAttr, extensions) == B_OK) {
+			fAssociatedTypes.SetFileExtensions(type, &extensions);
+		} else
+			fAssociatedTypes.DeleteFileExtensions(type);
+
+		// Notify the sniffer rules database
+		BString rule;
+		if (stillInstalled && fLocation->ReadStringAttribute(type,
+				kSnifferRuleAttr, rule) == B_OK) {
+			fSnifferRules.SetSnifferRule(type, rule.String());
+		} else
+			fSnifferRules.DeleteSnifferRule(type);
+
+		// Notify the monitor service: a type that is still installed
+		// changed back to its system version, it wasn't deleted
+		if (stillInstalled) {
+			_SendMonitorUpdate(B_EVERYTHING_CHANGED, type,
+				B_META_MIME_MODIFIED);
+		} else
+			_SendDeleteNotification(type);
 	}
 
 	return status;
@@ -349,6 +383,9 @@ Database::SetFileExtensions(const char *type, const BMessage *extensions)
 	bool didCreate = false;
 	status_t status = fLocation->WriteMessageAttribute(type,
 		kFileExtensionsAttr, *extensions, &didCreate);
+
+	if (status == B_OK)
+		status = fAssociatedTypes.SetFileExtensions(type, extensions);
 
 	if (status == B_OK) {
 		if (didCreate) {
@@ -1113,9 +1150,10 @@ status_t
 Database::DeleteFileExtensions(const char *type)
 {
 	status_t status = fLocation->DeleteAttribute(type, kFileExtensionsAttr);
-	if (status == B_OK)
+	if (status == B_OK) {
+		fAssociatedTypes.DeleteFileExtensions(type);
 		_SendMonitorUpdate(B_FILE_EXTENSIONS_CHANGED, type, B_META_MIME_DELETED);
-	else if (status == B_ENTRY_NOT_FOUND)
+	} else if (status == B_ENTRY_NOT_FOUND)
 		status = B_OK;
 
 	return status;

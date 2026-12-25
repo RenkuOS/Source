@@ -15,8 +15,12 @@
 #include <String.h>
 #include <TypeConstants.h>
 
+#include <MimeType.h>
+
+#include <mime/Database.h>
 #include <mime/DatabaseLocation.h>
 #include <mime/InstalledTypes.h>
+#include <mime/MimeSniffer.h>
 #include <mime/database_support.h>
 
 #include <TestSuiteAddon.h>
@@ -27,6 +31,36 @@
 using namespace BPrivate::Storage::Mime;
 
 
+//! A MIME sniffer add-on stand-in that only remembers what it was given.
+class RecordingSniffer : public MimeSniffer {
+public:
+	RecordingSniffer()
+		:
+		fLastLength(-1)
+	{
+	}
+
+	virtual size_t MinimalBufferSize()
+	{
+		return 4096;
+	}
+
+	virtual float GuessMimeType(const char* fileName, BMimeType* type)
+	{
+		return -1;
+	}
+
+	virtual float GuessMimeType(BFile* file, const void* buffer, int32 length,
+		BMimeType* type)
+	{
+		fLastLength = length;
+		return -1;
+	}
+
+	int32 fLastLength;
+};
+
+
 /*!	Tests the registrar side of the MIME database (libstorage_kit_mime.a)
 	against a database in a temporary folder, so the system database and the
 	running registrar are not touched.
@@ -34,6 +68,11 @@ using namespace BPrivate::Storage::Mime;
 class MimeDatabaseTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(MimeDatabaseTest);
 	CPPUNIT_TEST(LongTypeAttribute_InstalledTypes_ReturnsType);
+	CPPUNIT_TEST(SetFileExtensions_GuessMimeType_UsesNewExtensions);
+	CPPUNIT_TEST(Delete_GuessMimeType_ForgetsType);
+	CPPUNIT_TEST(DeleteUserCopy_GuessMimeType_UsesSystemType);
+	CPPUNIT_TEST(SetSnifferRule_GuessMimeType_ReadsEnough);
+	CPPUNIT_TEST(FirstSniff_GuessMimeType_ReadsAddOnMinimum);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -73,7 +112,159 @@ public:
 		CPPUNIT_ASSERT(_HasString(subtypes, kTypesField, longType));
 	}
 
+	void SetFileExtensions_GuessMimeType_UsesNewExtensions()
+	{
+		// The extension table was built once and never updated.
+		Database database(fLocation, NULL, NULL);
+		const char* type = "application/X-Mime-Database-Test";
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.Install(type));
+		CPPUNIT_ASSERT(!_GuessByName(database, "file.tst", type));
+
+		BMessage extensions;
+		extensions.AddString(kExtensionsField, ".TST");
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.SetFileExtensions(type,
+			&extensions));
+		CPPUNIT_ASSERT(_GuessByName(database, "file.tst", type));
+		CPPUNIT_ASSERT(_GuessByName(database, "FILE.TST", type));
+
+		extensions.MakeEmpty();
+		extensions.AddString(kExtensionsField, "other");
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.SetFileExtensions(type,
+			&extensions));
+		CPPUNIT_ASSERT(!_GuessByName(database, "file.tst", type));
+		CPPUNIT_ASSERT(_GuessByName(database, "file.other", type));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.DeleteFileExtensions(type));
+		CPPUNIT_ASSERT(!_GuessByName(database, "file.other", type));
+	}
+
+	void Delete_GuessMimeType_ForgetsType()
+	{
+		Database database(fLocation, NULL, NULL);
+		const char* type = "application/x-mime-database-test";
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.Install(type));
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.SetSnifferRule(type,
+			"1.0 ('MAGIC')"));
+		BMessage extensions;
+		extensions.AddString(kExtensionsField, "tst");
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.SetFileExtensions(type,
+			&extensions));
+		CPPUNIT_ASSERT(_GuessByData(database, "MAGIC", type));
+		CPPUNIT_ASSERT(_GuessByName(database, "file.tst", type));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.Delete(type));
+		CPPUNIT_ASSERT(!_GuessByData(database, "MAGIC", type));
+		CPPUNIT_ASSERT(!_GuessByName(database, "file.tst", type));
+	}
+
+	void DeleteUserCopy_GuessMimeType_UsesSystemType()
+	{
+		// A type in a read-only part of the database, of which the user
+		// has a changed copy. Deleting the type removes the user's copy
+		// only: the caches must then show the system type again.
+		BString userDirectory(fRoot);
+		userDirectory << "/user";
+		BString systemDirectory(fRoot);
+		systemDirectory << "/system";
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			create_directory(systemDirectory.String(), 0755));
+		const char* type = "text/x-mime-database-test";
+		_CreateType("system/text", "x-mime-database-test", type);
+		BString systemTypePath(systemDirectory);
+		systemTypePath << "/text/x-mime-database-test";
+		BNode node(systemTypePath.String());
+		const char* rule = "1.0 ('SYSTEM')";
+		CPPUNIT_ASSERT_EQUAL((ssize_t)strlen(rule) + 1,
+			node.WriteAttr(kSnifferRuleAttr, B_STRING_TYPE, 0, rule,
+				strlen(rule) + 1));
+
+		DatabaseLocation location;
+		location.AddDirectory(userDirectory);
+		location.AddDirectory(systemDirectory);
+		Database database(&location, NULL, NULL);
+		CPPUNIT_ASSERT(_GuessByData(database, "SYSTEM", type));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.SetSnifferRule(type,
+			"1.0 ('USER')"));
+		CPPUNIT_ASSERT(_GuessByData(database, "USER", type));
+		CPPUNIT_ASSERT(!_GuessByData(database, "SYSTEM", type));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.Delete(type));
+		CPPUNIT_ASSERT(location.IsInstalled(type));
+		CPPUNIT_ASSERT(_GuessByData(database, "SYSTEM", type));
+		CPPUNIT_ASSERT(!_GuessByData(database, "USER", type));
+
+		BMessage types;
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.GetInstalledTypes(&types));
+		CPPUNIT_ASSERT(_HasString(types, kTypesField, type));
+	}
+
+	void SetSnifferRule_GuessMimeType_ReadsEnough()
+	{
+		// A rule added after the rule list was built didn't raise the
+		// number of bytes read from a file.
+		Database database(fLocation, NULL, NULL);
+		const char* type = "application/x-mime-database-test";
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.Install(type));
+		CPPUNIT_ASSERT(!_GuessByData(database, "LATE", type));
+			// builds the rule list
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.SetSnifferRule(type,
+			"1.0 [0:2000] ('LATE')"));
+
+		BString data;
+		data.Append(' ', 1500);
+		data << "LATE";
+		entry_ref ref = _CreateFile("late", data);
+		BString result;
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.GuessMimeType(&ref, &result));
+		CPPUNIT_ASSERT_EQUAL(BString(type), result);
+	}
+
+	void FirstSniff_GuessMimeType_ReadsAddOnMinimum()
+	{
+		// The minimum buffer size of the sniffer add-ons was only taken
+		// into account from the second sniff on.
+		RecordingSniffer sniffer;
+		Database database(fLocation, &sniffer, NULL);
+
+		BString data;
+		data.Append('x', 8192);
+		entry_ref ref = _CreateFile("data", data);
+		BString result;
+		CPPUNIT_ASSERT_EQUAL(B_OK, database.GuessMimeType(&ref, &result));
+		CPPUNIT_ASSERT_EQUAL((int64)sniffer.MinimalBufferSize(),
+			(int64)sniffer.fLastLength);
+	}
+
 private:
+	bool _GuessByName(Database& database, const char* name, const char* type)
+	{
+		BString result;
+		return database.GuessMimeType(name, &result) == B_OK
+			&& result.ICompare(type) == 0;
+	}
+
+	bool _GuessByData(Database& database, const char* data, const char* type)
+	{
+		BString result;
+		return database.GuessMimeType(data, strlen(data), &result) == B_OK
+			&& result.ICompare(type) == 0;
+	}
+
+	entry_ref _CreateFile(const char* name, const BString& data)
+	{
+		// Plain files at the top of the database are not types
+		BString path(fRoot);
+		path << '/' << name;
+		BFile file(path.String(), B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
+		CPPUNIT_ASSERT_EQUAL((ssize_t)data.Length(),
+			file.Write(data.String(), data.Length()));
+		entry_ref ref;
+		CPPUNIT_ASSERT_EQUAL(B_OK, get_ref_for_path(path.String(), &ref));
+		return ref;
+	}
+
 	void _RemoveRoot()
 	{
 		BString command("rm -rf ");
