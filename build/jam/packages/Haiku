@@ -65,6 +65,7 @@ AddFilesToPackage add-ons kernel busses gpio :
 	;
 AddFilesToPackage add-ons kernel busses i2c :
 	i801_smbus@x86,x86_64
+	nvec@arm
 	tegra_i2c@arm
 	pch_i2c@x86,x86_64,riscv64
 	;
