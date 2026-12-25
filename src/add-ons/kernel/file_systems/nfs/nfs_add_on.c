@@ -517,12 +517,16 @@ nfs_mount(fs_nspace *ns, const char *path, nfs_fhandle *fhandle)
 		return map_nfs_to_system_error(fhstatus);
 	}
 
-	fhstatus = XDRInPacketGetFixed(&reply, fhandle->opaque, NFS_FHSIZE);
+	if (XDRInPacketGetFixed(&reply, fhandle->opaque, NFS_FHSIZE) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
 
-	return map_nfs_to_system_error(fhstatus);
+	return B_OK;
 }
 
 
@@ -580,8 +584,11 @@ nfs_lookup(fs_nspace *ns, const nfs_fhandle *dir, const char *filename,
 		return map_nfs_to_system_error(status);
 	}
 
-	if (st)
-		get_nfs_attr(&reply, st);
+	if (st && get_nfs_attr(&reply, st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
@@ -631,7 +638,11 @@ nfs_getattr(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 		return map_nfs_to_system_error(status);
 	}
 
-	get_nfs_attr(&reply, st);
+	if (get_nfs_attr(&reply, st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
@@ -690,8 +701,11 @@ nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 		return map_nfs_to_system_error(status);
 	}
 
-	if (st)
-		get_nfs_attr(&reply,st);
+	if (st && get_nfs_attr(&reply, st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
@@ -699,7 +713,7 @@ nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 }
 
 
-void
+status_t
 get_nfs_attr(struct XDRInPacket *reply, struct stat *st)
 {
 	CALLED();
@@ -724,6 +738,8 @@ get_nfs_attr(struct XDRInPacket *reply, struct stat *st)
 	XDRInPacketGetInt32(reply);	// usecs
 	st->st_ctime=XDRInPacketGetInt32(reply);
 	XDRInPacketGetInt32(reply);	// usecs
+
+	return XDRInPacketError(reply) ? B_BAD_DATA : B_OK;
 }
 
 
@@ -1516,6 +1532,13 @@ fs_rfsstat(fs_volume *_volume, struct fs_info *info)
 	info->io_size = 8192;
 	info->total_blocks = XDRInPacketGetInt32(&reply);
 	info->free_blocks = XDRInPacketGetInt32(&reply);
+
+	if (XDRInPacketError(&reply)) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
+
 	info->total_nodes = 100;
 	info->free_nodes = 100;
 	strcpy(info->volume_name, "nfs://");
@@ -1653,12 +1676,19 @@ fs_read(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 			return map_nfs_to_system_error(status);
 		}
 
-		get_nfs_attr(&reply, &st);
+		if (get_nfs_attr(&reply, &st) != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
+			return B_BAD_DATA;
+		}
 		cookie->st = st;
 
 		status_t err = XDRInPacketGetDynamic(&reply, buf, count, &readbytes);
-		if (err != B_OK)
+		if (err != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
 			return err;
+		}
 
 		buf = (char *)buf + readbytes;
 		(*len) += readbytes;
@@ -1741,7 +1771,11 @@ fs_write(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 			return map_nfs_to_system_error(status);
 		}
 
-		get_nfs_attr(&reply, &st);
+		if (get_nfs_attr(&reply, &st) != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
+			return B_BAD_DATA;
+		}
 
 		cookie->st = st;
 
@@ -1945,7 +1979,11 @@ fs_create(fs_volume *_volume, fs_vnode *_dir, const char *name, int omode,
 			return map_nfs_to_system_error(status);
 		}
 
-		get_nfs_attr(&reply,&st);
+		if (get_nfs_attr(&reply, &st) != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
+			return B_BAD_DATA;
+		}
 
 		newNode = (fs_node *)malloc(sizeof(fs_node));
 		if (newNode == NULL) {
@@ -2189,7 +2227,11 @@ fs_mkdir(fs_volume *_volume, fs_vnode *_dir, const char *name, int perms)
 		return map_nfs_to_system_error(status);
 	}
 
-	get_nfs_attr(&reply, &st);
+	if (get_nfs_attr(&reply, &st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	newNode=(fs_node *)malloc(sizeof(fs_node));
 	if (newNode == NULL) {

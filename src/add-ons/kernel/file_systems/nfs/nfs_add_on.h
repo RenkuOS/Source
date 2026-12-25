@@ -103,7 +103,7 @@ extern bool is_successful_reply(struct XDRInPacket *reply);
 extern status_t get_remote_address(fs_nspace *ns, int32 prog, int32 vers, int32 prot, struct sockaddr_in *addr);
 extern status_t nfs_mount(fs_nspace *ns, const char *path, nfs_fhandle *fhandle);
 extern status_t map_nfs_to_system_error(status_t nfsstatus);
-extern void get_nfs_attr(struct XDRInPacket *reply, struct stat *st);
+extern status_t get_nfs_attr(struct XDRInPacket *reply, struct stat *st);
 extern status_t nfs_lookup(fs_nspace *ns, const nfs_fhandle *dir, const char *filename, nfs_fhandle *fhandle, struct stat *st);
 extern status_t nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st);
 
