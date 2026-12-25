@@ -1,0 +1,273 @@
+/*
+ * Copyright 2026, Ian Dumych, idumych@gmail.com.
+ * SPDX-License-Identifier: MIT
+ */
+
+
+//!	BResources on resource files that are damaged or crafted on purpose.
+
+
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <vector>
+
+#include <ByteOrder.h>
+#include <File.h>
+#include <Resources.h>
+
+#include <ResourcesDefs.h>
+
+#include <TestSuiteAddon.h>
+#include <cppunit/TestFixture.h>
+#include <cppunit/extensions/HelperMacros.h>
+
+
+static const char* kDamagedFile = "/tmp/damaged-resources-test-file";
+static const type_code kVersionInfoType = 'APPV';
+
+
+struct CraftedResource {
+	type_code	type;
+	int32		id;
+	const void*	data;
+	uint32		size;
+};
+
+
+/*!	Builds an x86 resource file the way ResourceFile writes one: header,
+	index section, unknown section, data, and one info block per resource.
+	With \a otherByteOrder every integer is byte-swapped, so the file
+	reads as if it came from a machine of the other byte order.
+*/
+class CraftedResourceFile {
+public:
+	CraftedResourceFile(const CraftedResource* resources, int32 count,
+		bool otherByteOrder)
+		:
+		fOtherByteOrder(otherByteOrder)
+	{
+		uint32 indexSectionSize = kResourceIndexSectionHeaderSize
+			+ count * kResourceIndexEntrySize;
+		indexSectionSize = (indexSectionSize + kResourceIndexSectionAlignment
+			- 1) / kResourceIndexSectionAlignment
+			* kResourceIndexSectionAlignment;
+		uint32 unknownSectionOffset
+			= kResourceIndexSectionOffset + indexSectionSize;
+		uint32 dataOffset = unknownSectionOffset + kUnknownResourceSectionSize;
+		uint32 dataSize = 0;
+		for (int32 i = 0; i < count; i++)
+			dataSize += resources[i].size;
+		uint32 infoTableOffset = dataOffset + dataSize;
+		uint32 infoTableSize = count
+			* (kMinResourceInfoBlockSize + kResourceInfoSeparatorSize);
+
+		fData.resize(kX86ResourcesOffset + infoTableOffset + infoTableSize);
+		memcpy(&fData[0], kX86ResourceFileMagic, 4);
+
+		// The unused parts of the index section hold a fill pattern; the
+		// reader stops at the first index entry that matches it.
+		for (uint32 offset = kResourceIndexSectionOffset;
+				offset < unknownSectionOffset; offset += 4) {
+			Put32(offset, kUnusedResourceDataPattern[(offset / 4) % 3]);
+		}
+
+		// header
+		Put32(0, kResourcesHeaderMagic);
+		Put32(4, count);
+		Put32(8, kResourceIndexSectionOffset);
+		Put32(12, kResourceIndexSectionOffset + indexSectionSize);
+
+		// index section header
+		uint32 index = kResourceIndexSectionOffset;
+		Put32(index, kResourceIndexSectionOffset);
+		Put32(index + 4, indexSectionSize);
+		Put32(index + 12, unknownSectionOffset);
+		Put32(index + 16, kUnknownResourceSectionSize);
+		Put32(index + 120, infoTableOffset);
+		Put32(index + 124, infoTableSize);
+
+		// index entries and data
+		uint32 entry = index + kResourceIndexSectionHeaderSize;
+		uint32 offset = dataOffset;
+		for (int32 i = 0; i < count; i++) {
+			Put32(entry, offset);
+			Put32(entry + 4, resources[i].size);
+			Put32(entry + 8, 0);
+			if (resources[i].size > 0) {
+				memcpy(&fData[kX86ResourcesOffset + offset], resources[i].data,
+					resources[i].size);
+			}
+			entry += kResourceIndexEntrySize;
+			offset += resources[i].size;
+		}
+
+		// info table: type, ID, index, empty name, separator
+		uint32 info = infoTableOffset;
+		for (int32 i = 0; i < count; i++) {
+			Put32(info, resources[i].type);
+			Put32(info + 4, resources[i].id);
+			Put32(info + 8, i + 1);
+			Put16(info + 12, 0);
+			Put32(info + 14, 0xffffffff);
+			Put32(info + 18, 0xffffffff);
+			info += kMinResourceInfoBlockSize + kResourceInfoSeparatorSize;
+		}
+	}
+
+	void Put32(uint32 offset, uint32 value)
+	{
+		if (fOtherByteOrder)
+			value = B_SWAP_INT32(value);
+		memcpy(&fData[kX86ResourcesOffset + offset], &value, 4);
+	}
+
+	void Put16(uint32 offset, uint16 value)
+	{
+		if (fOtherByteOrder)
+			value = B_SWAP_INT16(value);
+		memcpy(&fData[kX86ResourcesOffset + offset], &value, 2);
+	}
+
+	void WriteTo(const char* path) const
+	{
+		BFile file(path, B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE);
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
+		CPPUNIT_ASSERT_EQUAL((ssize_t)fData.size(),
+			file.Write(&fData[0], fData.size()));
+	}
+
+private:
+	std::vector<uint8>	fData;
+	bool				fOtherByteOrder;
+};
+
+
+static void
+exit_on_crash(int)
+{
+	_exit(2);
+}
+
+
+/*!	Runs \a function in a child process, so that a crash fails the test
+	instead of taking the test runner down with it. Returns the exit
+	code of the child: 0 when \a function returned, 2 when it crashed.
+*/
+static int
+run_in_child(void (*function)())
+{
+	pid_t child = fork();
+	if (child == 0) {
+		signal(SIGSEGV, exit_on_crash);
+		signal(SIGBUS, exit_on_crash);
+		signal(SIGILL, exit_on_crash);
+		function();
+		_exit(0);
+	}
+	CPPUNIT_ASSERT(child > 0);
+
+	int status;
+	CPPUNIT_ASSERT_EQUAL(child, waitpid(child, &status, 0));
+	CPPUNIT_ASSERT(WIFEXITED(status));
+	return WEXITSTATUS(status);
+}
+
+
+static void
+assert_runs_without_crash(void (*function)())
+{
+	int status = run_in_child(function);
+	CPPUNIT_ASSERT_MESSAGE(status == 2 ? "crashed" : "failed", status == 0);
+}
+
+
+static void
+load_all_resources()
+{
+	BFile file(kDamagedFile, B_READ_ONLY);
+	BResources resources;
+	if (resources.SetTo(&file) != B_OK)
+		_exit(1);
+
+	type_code type;
+	int32 id;
+	const char* name;
+	size_t size;
+	for (int32 i = 0; resources.GetResourceInfo(i, &type, &id, &name, &size);
+			i++) {
+		resources.LoadResource(type, id, &size);
+	}
+}
+
+
+class DamagedResourcesTest : public CppUnit::TestFixture {
+	CPPUNIT_TEST_SUITE(DamagedResourcesTest);
+	CPPUNIT_TEST(OtherByteOrder_EmptyVersionInfo_LoadsWithoutCrash);
+	CPPUNIT_TEST(OtherByteOrder_ShortVersionInfo_KeepsTrailingBytes);
+	CPPUNIT_TEST_SUITE_END();
+
+public:
+	void tearDown()
+	{
+		unlink(kDamagedFile);
+	}
+
+	void OtherByteOrder_EmptyVersionInfo_LoadsWithoutCrash()
+	{
+		// An empty resource's data pointer is the ResourceItem object
+		// itself: swapping 20 bytes there used to overwrite its vtable.
+		const char* string = "after the version info";
+		CraftedResource resources[] = {
+			{ kVersionInfoType, 1, NULL, 0 },
+			{ B_STRING_TYPE, 2, string, (uint32)strlen(string) + 1 },
+		};
+		CraftedResourceFile(resources, 2, true).WriteTo(kDamagedFile);
+
+		assert_runs_without_crash(load_all_resources);
+	}
+
+	void OtherByteOrder_ShortVersionInfo_KeepsTrailingBytes()
+	{
+		// 18 bytes: four whole integers and two odd bytes. The integers
+		// are swapped, the odd bytes are kept, and nothing behind the
+		// resource is touched.
+		uint8 data[18];
+		for (int32 i = 0; i < 4; i++) {
+			uint32 value = B_SWAP_INT32(i + 1);
+			memcpy(data + i * 4, &value, 4);
+		}
+		data[16] = 0xaa;
+		data[17] = 0xbb;
+		CraftedResource resources[] = {
+			{ kVersionInfoType, 1, data, sizeof(data) },
+		};
+		CraftedResourceFile(resources, 1, true).WriteTo(kDamagedFile);
+
+		BFile file(kDamagedFile, B_READ_ONLY);
+		BResources resourceFile;
+		CPPUNIT_ASSERT_EQUAL(B_OK, resourceFile.SetTo(&file));
+		size_t size = 0;
+		const uint8* loaded = (const uint8*)resourceFile.LoadResource(
+			kVersionInfoType, 1, &size);
+		CPPUNIT_ASSERT(loaded != NULL);
+		CPPUNIT_ASSERT_EQUAL(sizeof(data), size);
+
+		uint32 values[4];
+		memcpy(values, loaded, sizeof(values));
+		for (int32 i = 0; i < 4; i++)
+			CPPUNIT_ASSERT(values[i] == (uint32)(i + 1));
+		char message[64];
+		snprintf(message, sizeof(message),
+			"odd bytes are %02x %02x, should be aa bb", loaded[16], loaded[17]);
+		CPPUNIT_ASSERT_MESSAGE(message,
+			loaded[16] == 0xaa && loaded[17] == 0xbb);
+	}
+};
+
+
+CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(DamagedResourcesTest,
+	getTestSuiteName());
