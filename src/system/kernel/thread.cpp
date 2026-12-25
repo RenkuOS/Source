@@ -2203,6 +2203,21 @@ thread_exit(void)
 
 		state = disable_interrupts();
 
+		// A child that dies while its parent ignores SIGCHLD or has
+		// SA_NOCLDWAIT set leaves no wait status (POSIX). This is decided now:
+		// what the parent does with SIGCHLD later neither discards the entry
+		// of a child that is already dead nor brings one back. The parent's
+		// signal actions are protected by its signal_lock, which must not be
+		// acquired with gThreadCreationLock held (cf. wait_for_child()).
+		bool discardDeathEntry = false;
+		if (deleteTeam) {
+			SpinLocker parentSignalLocker(team->parent->signal_lock);
+			const struct sigaction& action
+				= team->parent->SignalActionFor(SIGCHLD);
+			discardDeathEntry = (action.sa_flags & SA_NOCLDWAIT) != 0
+				|| action.sa_handler == SIG_IGN;
+		}
+
 		// swap address spaces, to make sure we're running on the kernel's pgdir
 		vm_swap_address_space(team->address_space, VMAddressSpace::Kernel());
 
@@ -2263,9 +2278,13 @@ thread_exit(void)
 				death->InitDeadState();
 
 				// team_set_job_control_state() already moved our entry
-				// into the parent's list. We just check the soft limit of
+				// into the parent's list. Take it out again, if the parent
+				// doesn't want it, otherwise just check the soft limit of
 				// death entries.
-				if (parent->dead_children.count > MAX_DEAD_CHILDREN) {
+				if (discardDeathEntry) {
+					parent->dead_children.entries.Remove(death);
+					parent->dead_children.count--;
+				} else if (parent->dead_children.count > MAX_DEAD_CHILDREN) {
 					death = parent->dead_children.entries.RemoveHead();
 					parent->dead_children.count--;
 				} else
