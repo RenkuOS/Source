@@ -320,12 +320,14 @@ BRepositoryInfo::_SetTo(const BMessage* data)
 		return result;
 	if ((result = data->FindUInt8(kPriorityField, &fPriority)) != B_OK)
 		return result;
-	if ((result = data->FindUInt8(
-			kArchitectureField, (uint8*)&fArchitecture)) != B_OK) {
+	uint8 architecture;
+	if ((result = data->FindUInt8(kArchitectureField, &architecture)) != B_OK)
 		return result;
-	}
-	if (fArchitecture == B_PACKAGE_ARCHITECTURE_ANY)
+	if (architecture == B_PACKAGE_ARCHITECTURE_ANY
+		|| architecture >= B_PACKAGE_ARCHITECTURE_ENUM_COUNT) {
 		return B_BAD_DATA;
+	}
+	fArchitecture = (BPackageArchitecture)architecture;
 	if (!is_valid_repository_name(fName.String())
 		|| contains_control_characters(fIdentifier.String())) {
 		return B_BAD_DATA;

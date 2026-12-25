@@ -338,8 +338,8 @@ private:
 				return error;
 		}
 
-		// sanity check
-		if (endOffset < offset)
+		// sanity check: a chunk is read into a buffer of fChunkSize bytes
+		if (endOffset < offset || endOffset - offset > fChunkSize)
 			return B_BAD_DATA;
 
 		_offset = fOffset + fOffsetTableSize + offset;
@@ -402,7 +402,9 @@ class PackageDataInlineReader : public BBufferDataReader {
 public:
 	PackageDataInlineReader(const BPackageData& data)
 		:
-		BBufferDataReader(data.InlineData(), data.UncompressedSize()),
+		BBufferDataReader(data.InlineData(), data.CompressedSize()),
+			// the size of the inline data itself: a DATA_SIZE attribute
+			// can change UncompressedSize()
 		fData(data)
 	{
 	}

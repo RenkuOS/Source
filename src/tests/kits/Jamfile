@@ -12,6 +12,7 @@ SubInclude HAIKU_TOP src tests kits midi ;
 SubInclude HAIKU_TOP src tests kits net ;
 SubInclude HAIKU_TOP src tests kits opengl ;
 SubInclude HAIKU_TOP src tests kits package ;
+SubInclude HAIKU_TOP src tests kits package untrusted_input ;
 SubInclude HAIKU_TOP src tests kits shared ;
 SubInclude HAIKU_TOP src tests kits storage ;
 SubInclude HAIKU_TOP src tests kits support ;
