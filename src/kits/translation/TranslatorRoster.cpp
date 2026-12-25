@@ -145,6 +145,8 @@ BTranslatorRoster::Private::Private()
 			fSafeMode = true;
 	}
 
+	// the first call set parameterLength to the length of its value
+	parameterLength = sizeof(parameter);
 	if (_kern_get_safemode_option(B_SAFEMODE_DISABLE_USER_ADD_ONS, parameter,
 			&parameterLength) == B_OK) {
 		if (!strcasecmp(parameter, "enabled") || !strcasecmp(parameter, "on")
