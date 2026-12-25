@@ -752,7 +752,9 @@ fssh_parse_driver_settings_string(const char *settingsString)
 			if (parse_settings(handle) == FSSH_B_OK)
 				return handle;
 
-			free(handle);
+			// frees what was parsed, the text and the handle
+			free_settings(handle);
+			return NULL;
 		}
 		free(text);
 	}
