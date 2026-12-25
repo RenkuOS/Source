@@ -197,21 +197,23 @@ BDirectory::SetTo(const BDirectory* dir, const char* path)
 
 	// open node
 	status_t error = _SetTo(dirFD, path, true);
-	if (error != B_OK)
-		return error;
-
-	// open dir
-	fDirFd = _kern_open_dir(dirFD, path);
-	if (fDirFd < 0) {
-		status_t error = fDirFd;
-		Unset();
-		return (fCStatus = error);
+	if (error == B_OK) {
+		// open dir
+		fDirFd = _kern_open_dir(dirFD, path);
+		if (fDirFd < 0) {
+			error = fDirFd;
+			Unset();
+			fCStatus = error;
+		}
 	}
 
 	if (dir == this) {
-		// cleanup after _SetTo()
+		// cleanup after _SetTo(), whether it worked or not
 		_kern_close(dirFD);
 	}
+
+	if (error != B_OK)
+		return error;
 
 	// set close on exec flag on dir FD
 	fcntl(fDirFd, F_SETFD, FD_CLOEXEC);
@@ -320,9 +322,11 @@ BDirectory::Contains(const BEntry* entry, int32 nodeFlags) const
 
 	if (!strncmp(dirPath.Path(), entryPath.Path(), dirLen)) {
 		// if the paths are identical, return a match to stay consistent with
-		// BeOS behavior.
-		if (entryPath.Path()[dirLen] == '\0' || entryPath.Path()[dirLen] == '/')
+		// BeOS behavior. The root directory's path ends with a '/' already.
+		if (entryPath.Path()[dirLen] == '\0' || entryPath.Path()[dirLen] == '/'
+			|| dirPath.Path()[dirLen - 1] == '/') {
 			return true;
+		}
 	}
 	return false;
 }

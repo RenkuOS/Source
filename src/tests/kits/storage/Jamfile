@@ -13,6 +13,7 @@ UnitTestLib libstoragetest.so
 		EntryTest.cpp
 		FindDirectoryTest.cpp
 		FileTest.cpp
+		MergedDirectoryTest.cpp
 		MimeSnifferTest.cpp
 		# MimeTypeTest.cpp
 		NodeInfoTest.cpp
