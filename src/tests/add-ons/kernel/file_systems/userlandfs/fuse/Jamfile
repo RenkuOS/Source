@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel file_systems userlandfs fuse ;
+
+local userlandFSTop = [ FDirName $(HAIKU_TOP) src add-ons kernel
+	file_systems userlandfs ] ;
+local userlandFSIncludes = [ PrivateHeaders userlandfs ] ;
+
+UsePrivateHeaders kernel shared storage ;
+UsePrivateSystemHeaders ;
+SubDirSysHdrs [ FDirName $(userlandFSIncludes) ] ;
+SubDirSysHdrs [ FDirName $(userlandFSIncludes) fuse ] ;
+SubDirHdrs [ FDirName $(userlandFSTop) server fuse ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel partitioning_systems gpt ] ;
+
+DEFINES += _FILE_OFFSET_BITS=64 ;
+DEFINES += B_USE_POSITIVE_POSIX_ERRORS ;
+
+SEARCH_SOURCE += [ FDirName $(userlandFSTop) server fuse ] ;
+
+SimpleTest FUSELowLevelTest :
+	FUSELowLevelTest.cpp
+	FUSELowLevel.cpp
+	:
+	[ TargetLibstdc++ ]
+;
