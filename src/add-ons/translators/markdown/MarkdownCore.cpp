@@ -998,12 +998,16 @@ NeutralizeUrls(std::string& html)
 	for (const char* attribute : kAttributes) {
 		size_t length = strlen(attribute);
 		size_t position = 0;
+		// Copy instead of replacing in place, which moves the rest of the
+		// document for every target.
+		std::string result;
+		size_t copied = 0;
 		while ((position = html.find(attribute, position)) != std::string::npos) {
 			size_t start = position + length;
 			size_t end = html.find('"', start);
 			if (end == std::string::npos)
 				break;
-			size_t colon = html.find(':', start);
+			size_t colon = html.find_first_of(":\"", start);
 			std::string scheme;
 			if (colon < end) {
 				for (size_t i = start; i < colon; i++)
@@ -1011,12 +1015,17 @@ NeutralizeUrls(std::string& html)
 			}
 			for (const char* blocked : kSchemes) {
 				if (scheme == blocked) {
-					html.replace(start, end - start, "#");
-					end = start + 1;
+					result.append(html, copied, start - copied);
+					result += '#';
+					copied = end;
 					break;
 				}
 			}
 			position = end;
+		}
+		if (copied > 0) {
+			result.append(html, copied, std::string::npos);
+			html.swap(result);
 		}
 	}
 }
