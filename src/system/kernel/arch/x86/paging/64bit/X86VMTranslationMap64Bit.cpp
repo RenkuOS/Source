@@ -33,6 +33,24 @@
 #endif
 
 
+/*!	Returns the next address after \a address for which a page table could
+	exist, when there is none for \a address. Skips the whole range of a
+	missing page directory at once, so that walking a large unmapped range
+	doesn't cost one lookup for every 2 MB of it.
+*/
+static inline addr_t
+next_page_table_address(uint64* virtualPMLTop, addr_t address, bool isKernel,
+	TranslationMapPhysicalPageMapper* pageMapper, int32& mapCount)
+{
+	uint64* pageDirectory = X86PagingMethod64Bit::PageDirectoryForAddress(
+		virtualPMLTop, address, isKernel, false, NULL, pageMapper, mapCount);
+	if (pageDirectory == NULL)
+		return ROUNDUP(address + 1, k64BitPageDirectoryRange);
+
+	return ROUNDUP(address + 1, k64BitPageTableRange);
+}
+
+
 // #pragma mark - X86VMTranslationMap64Bit
 
 
@@ -285,8 +303,8 @@ X86VMTranslationMap64Bit::Unmap(addr_t start, addr_t end)
 			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
 			NULL, fPageMapper, fMapCount);
 		if (pageTable == NULL) {
-			// Move on to the next page table.
-			start = ROUNDUP(start + 1, k64BitPageTableRange);
+			start = next_page_table_address(fPagingStructures->VirtualPMLTop(),
+				start, fIsKernelMap, fPageMapper, fMapCount);
 			continue;
 		}
 
@@ -413,8 +431,8 @@ X86VMTranslationMap64Bit::UnmapPages(VMArea* area, addr_t base, size_t size,
 			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
 			NULL, fPageMapper, fMapCount);
 		if (pageTable == NULL) {
-			// Move on to the next page table.
-			start = ROUNDUP(start + 1, k64BitPageTableRange);
+			start = next_page_table_address(fPagingStructures->VirtualPMLTop(),
+				start, fIsKernelMap, fPageMapper, fMapCount);
 			continue;
 		}
 
@@ -707,8 +725,8 @@ X86VMTranslationMap64Bit::Protect(addr_t start, addr_t end, uint32 attributes,
 			fPagingStructures->VirtualPMLTop(), start, fIsKernelMap, false,
 			NULL, fPageMapper, fMapCount);
 		if (pageTable == NULL) {
-			// Move on to the next page table.
-			start = ROUNDUP(start + 1, k64BitPageTableRange);
+			start = next_page_table_address(fPagingStructures->VirtualPMLTop(),
+				start, fIsKernelMap, fPageMapper, fMapCount);
 			continue;
 		}
 
