@@ -41,6 +41,7 @@
 #undef  __LITTLE_ENDIAN
 #else
 #undef  __BIG_ENDIAN
+#undef  __LITTLE_ENDIAN
 #define __LITTLE_ENDIAN 1
 #endif
 
