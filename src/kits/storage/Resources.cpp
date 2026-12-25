@@ -24,12 +24,6 @@ using namespace BPrivate::Storage;
 using namespace std;
 
 
-// debugging
-//#define DBG(x) x
-#define DBG(x)
-#define OUT	printf
-
-
 // Creates an unitialized BResources object.
 BResources::BResources()
 	:
