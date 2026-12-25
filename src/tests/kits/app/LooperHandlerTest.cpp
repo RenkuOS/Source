@@ -32,6 +32,8 @@ class LooperHandlerTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Unlocked_RemoveHandler_Succeeds);
 	CPPUNIT_TEST(NotOwnedUnlocked_RemoveHandler_ReturnsFalse);
 	CPPUNIT_TEST(WithFilters_RemoveHandler_Succeeds);
+	CPPUNIT_TEST(IsNextHandler_RemoveHandler_RelinksChain);
+	CPPUNIT_TEST(IsNextHandlerOfItsNext_RemoveHandler_ClearsNext);
 	CPPUNIT_TEST(Default_CountHandlers_ReturnsOne);
 	CPPUNIT_TEST(Many_CountHandlers_ReturnsCorrectCount);
 	CPPUNIT_TEST(NoHandlersAdded_HandlerAt_ReturnsLooper);
@@ -159,6 +161,56 @@ public:
 		Looper.AddHandler(&Handler);
 		CPPUNIT_ASSERT(Looper.RemoveHandler(&Handler));
 		CPPUNIT_ASSERT(Handler.FilterList());
+	}
+
+	/**
+		RemoveHandler(BHandler* handler)
+		@case		handler is another handler's next handler, as a view is
+					for its children
+		@param		handler	Valid BHandler pointer
+		@results	The other handler's next handler is the removed one's
+					next handler, not the removed (and maybe deleted) one
+	 */
+	void IsNextHandler_RemoveHandler_RelinksChain()
+	{
+		BLooper Looper;
+		BHandler* Child = new BHandler("child");
+		BHandler* Parent = new BHandler("parent");
+		Looper.AddHandler(Child);
+		Looper.AddHandler(Parent);
+		Child->SetNextHandler(Parent);
+
+		CPPUNIT_ASSERT(Looper.RemoveHandler(Parent));
+		CPPUNIT_ASSERT(Child->NextHandler() == &Looper);
+		delete Parent;
+
+		CPPUNIT_ASSERT(Looper.RemoveHandler(Child));
+		delete Child;
+	}
+
+	/**
+		RemoveHandler(BHandler* handler)
+		@case		Two handlers are each other's next handler
+		@param		handler	Valid BHandler pointer
+		@results	The other handler has no next handler, rather than
+					itself or the removed one
+	 */
+	void IsNextHandlerOfItsNext_RemoveHandler_ClearsNext()
+	{
+		BLooper Looper;
+		BHandler* Handler1 = new BHandler("1");
+		BHandler* Handler2 = new BHandler("2");
+		Looper.AddHandler(Handler1);
+		Looper.AddHandler(Handler2);
+		Handler1->SetNextHandler(Handler2);
+		Handler2->SetNextHandler(Handler1);
+
+		CPPUNIT_ASSERT(Looper.RemoveHandler(Handler2));
+		CPPUNIT_ASSERT(Handler1->NextHandler() == NULL);
+		delete Handler2;
+
+		CPPUNIT_ASSERT(Looper.RemoveHandler(Handler1));
+		delete Handler1;
 	}
 
 	void Default_CountHandlers_ReturnsOne()
