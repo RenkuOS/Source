@@ -10,3 +10,6 @@ SimpleTest ipv6_tcp_udp_server : tcp_udp_server.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest ipv6_tcp_udp_client : tcp_udp_client.cpp : $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest ipv6_multicast_sender : multicast_sender.cpp : $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest ipv6_multicast_loop_test : multicast_loop_test.c
+	: $(TARGET_NETWORK_LIBS) ;

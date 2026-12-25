@@ -409,6 +409,11 @@ ndp_init()
 	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
 		&value, sizeof(value));
 
+	// neighbor discovery must not receive its own multicast messages
+	value = 0;
+	sIPv6Module->setsockopt(sIPv6Protocol, IPPROTO_IPV6, IPV6_MULTICAST_LOOP,
+		&value, sizeof(value));
+
 	mutex_init(&sCacheLock, "ndp cache");
 
 	sCache = new(std::nothrow) AddressCache();

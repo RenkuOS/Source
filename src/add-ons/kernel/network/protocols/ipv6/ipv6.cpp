@@ -219,6 +219,7 @@ struct ipv6_protocol : net_protocol {
 	uint8		multicast_time_to_live;
 	uint8		receive_hoplimit;
 	uint8		receive_pktinfo;
+	bool		multicast_loopback;
 	uint32		multicast_interface;
 		// for IPV6_MULTICAST_IF, the index of the interface, or 0 if not set
 
@@ -228,6 +229,7 @@ struct ipv6_protocol : net_protocol {
 
 static const int kDefaultTTL = IPV6_DEFHLIM;
 static const int kDefaultMulticastTTL = 1;
+static const bool kDefaultMulticastLoopback = true;
 
 
 extern net_protocol_module_info gIPv6Module;
@@ -1353,6 +1355,7 @@ ipv6_init_protocol(net_socket* socket)
 	protocol->multicast_time_to_live = kDefaultMulticastTTL;
 	protocol->receive_hoplimit = 0;
 	protocol->receive_pktinfo = 0;
+	protocol->multicast_loopback = kDefaultMulticastLoopback;
 	protocol->multicast_interface = 0;
 	return protocol;
 }
@@ -1496,8 +1499,10 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 			return get_int_option(value, *_length,
 				protocol->multicast_time_to_live);
 		}
-		if (option == IPV6_MULTICAST_LOOP)
-			return EOPNOTSUPP;
+		if (option == IPV6_MULTICAST_LOOP) {
+			return get_int_option(value, *_length,
+				protocol->multicast_loopback ? 1 : 0);
+		}
 		if (option == IPV6_UNICAST_HOPS)
 			return get_int_option(value, *_length, protocol->time_to_live);
 		if (option == IPV6_V6ONLY) {
@@ -1562,8 +1567,17 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 			return set_int_option(protocol->multicast_time_to_live,
 				value, length);
 		}
-		if (option == IPV6_MULTICAST_LOOP)
-			return EOPNOTSUPP;
+		if (option == IPV6_MULTICAST_LOOP) {
+			// RFC 3493, section 5.2: 1 (the default) or 0
+			int loop;
+			status_t status = set_int_option(loop, value, length);
+			if (status != B_OK)
+				return status;
+			if (loop != 0 && loop != 1)
+				return B_BAD_VALUE;
+			protocol->multicast_loopback = loop != 0;
+			return B_OK;
+		}
 		if (option == IPV6_UNICAST_HOPS)
 			return set_int_option(protocol->time_to_live, value, length);
 		if (option == IPV6_V6ONLY) {
@@ -1664,6 +1678,9 @@ ipv6_shutdown(net_protocol* protocol, int direction)
 }
 
 
+status_t ipv6_receive_data(net_buffer* buffer);
+
+
 static uint8
 ip6_select_hoplimit(net_protocol* _protocol, net_buffer* buffer)
 {
@@ -1759,6 +1776,32 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 			&header->ip6_dst, dataLength, protocolNumber,
 			checksum);
 		*icmpChecksum = checksum;
+	}
+
+	if ((buffer->msg_flags & MSG_MCAST) != 0 && protocol != NULL
+		&& protocol->multicast_loopback
+		&& (interface->flags & IFF_LOOPBACK) == 0
+		&& route->interface_address->local != NULL) {
+		// IPV6_MULTICAST_LOOP: deliver a copy to the members of the group on
+		// the outgoing interface on this host, as if it had been received
+		// there. On a loopback interface, the packet itself comes back.
+		net_buffer* loopbackBuffer = gBufferModule->duplicate(buffer);
+		if (loopbackBuffer == NULL)
+			return B_NO_MEMORY;
+
+		status_t status = B_ERROR;
+		net_interface_address* address = sDatalinkModule->get_interface_address(
+			route->interface_address->local);
+		if (address != NULL) {
+			sDatalinkModule->put_interface_address(
+				loopbackBuffer->interface_address);
+			loopbackBuffer->interface_address = address;
+				// the buffer takes over ownership of the address
+			status = ipv6_receive_data(loopbackBuffer);
+		}
+
+		if (status != B_OK)
+			gBufferModule->free(loopbackBuffer);
 	}
 
 	char addrbuf[INET6_ADDRSTRLEN];
