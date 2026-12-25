@@ -70,6 +70,8 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	notify
 	open
 	openvpn_client
+	wireguard_client
+	ipsec_client
 	package
 	package_repo
 	passwd

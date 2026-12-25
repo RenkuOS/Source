@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src bin network wireguard_client ;
+
+UsePrivateHeaders net ;
+
+Application wireguard_client :
+	wireguard_client.cpp
+	: be libbnetapi.so [ TargetLibstdc++ ]
+;

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src bin network ipsec_client ;
+
+UsePrivateHeaders net ;
+
+Application ipsec_client :
+	ipsec_client.cpp
+	: be libbnetapi.so [ TargetLibstdc++ ]
+;
