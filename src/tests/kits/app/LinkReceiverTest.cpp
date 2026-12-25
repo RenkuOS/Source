@@ -16,6 +16,7 @@
 #include <LinkReceiver.h>
 #include <LinkSender.h>
 #include <Region.h>
+#include <String.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -75,6 +76,81 @@ check_bad_region(port_id port, const void* payload, size_t size,
 }
 
 
+/*!	Sends a string length with no string data behind it and checks that
+	ReadString() rejects it (instead of allocating the claimed length).
+*/
+static void
+check_bad_string(port_id port, int32 claimedLength, const char* how)
+{
+	BPrivate::LinkReceiver receiver(port);
+	send_raw(port, receiver, &claimedLength, sizeof(claimedLength), how);
+
+	char* string = NULL;
+	status_t status = receiver.ReadString(&string, NULL);
+	check(status == B_BAD_DATA, how, "ReadString rejects the length");
+	check(string == NULL, how, "nothing was allocated");
+	free(string);
+}
+
+
+/*!	Sends a string length of 64 KB or more, which means the string is in an
+	area, followed by \a area, which is not a LinkSender area of that size.
+	Both ReadString() variants must reject it before allocating the length.
+*/
+static void
+check_bad_area_string(port_id port, int32 claimedLength, area_id area,
+	const char* how)
+{
+	struct {
+		int32 length;
+		area_id area;
+	} _PACKED payload = { claimedLength, area };
+
+	{
+		BPrivate::LinkReceiver receiver(port);
+		send_raw(port, receiver, &payload, sizeof(payload), how);
+		char* string = NULL;
+		check(receiver.ReadString(&string, NULL) == B_BAD_DATA, how,
+			"ReadString(char**) rejects the length");
+		check(string == NULL, how, "nothing was allocated");
+		free(string);
+	}
+	{
+		BPrivate::LinkReceiver receiver(port);
+		send_raw(port, receiver, &payload, sizeof(payload), how);
+		BString string;
+		check(receiver.ReadString(string, NULL) == B_BAD_DATA, how,
+			"ReadString(BString&) rejects the length");
+	}
+}
+
+
+static void
+check_string_round_trip(port_id port, size_t length, const char* how)
+{
+	BString string;
+	char* buffer = string.LockBuffer(length + 1);
+	memset(buffer, 'x', length);
+	buffer[length] = '\0';
+	string.UnlockBuffer(length);
+
+	BPrivate::LinkSender sender(port);
+	sender.StartMessage(1);
+	check(sender.AttachString(string.String(), length) == B_OK, how,
+		"AttachString");
+	check(sender.Flush() == B_OK, how, "Flush");
+
+	BPrivate::LinkReceiver receiver(port);
+	int32 code;
+	check(receiver.GetNextMessage(code) == B_OK && code == 1, how,
+		"message received");
+
+	BString received;
+	check(receiver.ReadString(received, NULL) == B_OK, how, "ReadString");
+	check(received == string, how, "same string");
+}
+
+
 static void
 check_region_round_trip(port_id port, const BRegion& region, const char* how)
 {
@@ -126,6 +202,48 @@ main()
 	countAndBounds.count = -1;
 	check_bad_region(port, &countAndBounds, sizeof(countAndBounds),
 		"negative count");
+
+	// A count the message cannot hold, but small enough to be read inline:
+	// rejected before the region is sized for it.
+	countAndBounds.count = 4000;
+	check_bad_region(port, &countAndBounds, sizeof(countAndBounds),
+		"inline count larger than message");
+
+	// A string length the message cannot hold.
+	check_bad_string(port, 60000, "inline string length larger than message");
+
+	// A length or count of 64 KB or more claims an area. Without a real
+	// LinkSender area behind it, it is rejected before anything that size
+	// is allocated.
+	area_id other = create_area("not a link area", NULL, B_ANY_ADDRESS,
+		B_PAGE_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+	check_bad_area_string(port, 0x7ffffff0, -1, "huge string, no area");
+	check_bad_area_string(port, 0x7ffffff0, other,
+		"huge string, wrong area");
+	check_bad_area_string(port, 100000, other,
+		"string, area with the wrong name");
+
+	// A real LinkSender area of this team, but smaller than the length
+	area_id small = create_area("LinkSenderArea", NULL, B_ANY_ADDRESS,
+		B_PAGE_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+	check_bad_area_string(port, 100000, small, "string larger than area");
+	delete_area(small);
+
+	struct {
+		int32 count;
+		clipping_rect bounds;
+		area_id area;
+	} _PACKED countAndArea = { 0x7fffff0 / (int32)sizeof(clipping_rect),
+		{ 0, 0, 10, 10 }, other };
+	check_bad_region(port, &countAndArea, sizeof(countAndArea),
+		"huge count, wrong area");
+	countAndArea.area = -1;
+	check_bad_region(port, &countAndArea, sizeof(countAndArea),
+		"huge count, no area");
+	delete_area(other);
+
+	check_string_round_trip(port, 100, "short string");
+	check_string_round_trip(port, 100000, "string in an area");
 
 	check_region_round_trip(port, BRegion(), "empty region");
 	check_region_round_trip(port, BRegion(BRect(1, 2, 30, 40)), "one rect");
