@@ -36,6 +36,9 @@ Includes [ FGristFiles ICUTest.cpp ] : [ BuildFeatureAttribute icu : headers ] ;
 	# Dependency needed to trigger downloading/unzipping the package before
 	# compiling the files.
 
+Includes [ FGristFiles RelativeDateTimeFormatTest.cpp ]
+	: [ BuildFeatureAttribute icu : headers ] ;
+
 Application ICUTest :
 	ICUTest.cpp :
 	be [ TargetLibsupc++ ] [ BuildFeatureAttribute icu : libraries ] ;
@@ -60,7 +63,7 @@ UnitTestLib liblocaletest.so :
 	TimeFormatTest.cpp
 	UnicodeCharTest.cpp
 
-	: be [ TargetLibstdc++ ]
+	: be [ TargetLibstdc++ ] [ BuildFeatureAttribute icu : libraries ]
 	;
 
 # SubInclude HAIKU_TOP src tests kits locale number_format ;

@@ -7,10 +7,15 @@
  */
 
 
+#include <unicode/uversion.h>
+
 #include <time.h>
 
 #include <Locale.h>
+#include <LocaleRoster.h>
 #include <RelativeDateTimeFormat.h>
+
+#include <unicode/timezone.h>
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
@@ -56,11 +61,36 @@ class RelativeDateTimeFormatTest : public CppUnit::TestFixture {
 		BRelativeDateTimeFormat format(language, formatting);
 		BString output;
 
-		CPPUNIT_ASSERT_EQUAL(B_OK, format.Format(output, time(NULL) + timeDelta));
+		// Format() compares with its own time(NULL): try again if the
+		// second changed in between
+		for (int i = 0; i < 3; i++) {
+			time_t now = time(NULL);
+			CPPUNIT_ASSERT_EQUAL(B_OK, format.Format(output, now + timeDelta));
+			if (time(NULL) == now)
+				break;
+		}
 		CPPUNIT_ASSERT_EQUAL(BString(expected), output);
 	}
 
+	icu::TimeZone* fDefaultZone;
+
 public:
+	// The formatter counts days in the default time zone: a DST change
+	// within the tested range would turn "in 5 days" into "in 4 days".
+	void setUp()
+	{
+		// make the locale roster set the default time zone first
+		BLocaleRoster::Default();
+
+		fDefaultZone = icu::TimeZone::createDefault();
+		icu::TimeZone::adoptDefault(icu::TimeZone::getGMT()->clone());
+	}
+
+	void tearDown()
+	{
+		icu::TimeZone::adoptDefault(fDefaultZone);
+	}
+
 	void DefaultLocale_Format_ReturnsNotEmpty()
 	{
 		BRelativeDateTimeFormat format;
