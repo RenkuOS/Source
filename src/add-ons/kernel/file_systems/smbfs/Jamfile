@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT
+#
+SubDir HAIKU_TOP src add-ons kernel file_systems smbfs ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders file_systems shared ;
+
+SubDirHdrs [ FDirName $(SUBDIR) smb ] ;
+
+SEARCH_SOURCE += [ FDirName $(SUBDIR) kernel ] ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) smb ] ;
+
+KernelAddon smbfs :
+	smbfs.cpp
+	platform_kernel.cpp
+	SMBClient.cpp
+	aes.cpp
+	md4.cpp
+	md5.cpp
+	ntlm.cpp
+	sha256.cpp
+	spnego.cpp
+;
