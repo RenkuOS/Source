@@ -180,7 +180,8 @@ private:
 									BRegion& underlayRegion);
 			status_t			_CommitPendingLayers(HWInterface* interface,
 									const accelerant_layer* layers,
-									const team_id* teams, uint32 count);
+									const team_id* teams, uint32 count,
+									bool deferPresent = false);
 			void				_RecoverFailedLayerCommit(
 									HWInterface* interface,
 									const accelerant_layer* layers,
