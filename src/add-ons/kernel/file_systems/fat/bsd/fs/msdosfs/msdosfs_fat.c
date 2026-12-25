@@ -338,9 +338,14 @@ updatefats(struct msdosfsmount *pmp, struct buf *bp, u_long fatbn)
 			cleanfat = 32;
 		for (i = 1; i < pmp->pm_FATs; i++) {
 			fatbn += pmp->pm_FATsecs;
-			/* getblk() never fails */
 			bpn = getblk(pmp->pm_devvp, fatbn, bp->b_bcount,
 			    0, 0, 0);
+			/*
+			 * If this copy can't be read, leave it alone, and
+			 * still update the others.
+			 */
+			if (bpn == NULL)
+				continue;
 			memcpy(bpn->b_data, bp->b_data, bp->b_bcount);
 			/* Force the clean bit on in the other copies. */
 			if (cleanfat == 16)
@@ -1084,18 +1089,21 @@ extendfile(struct denode *dep, u_long count, struct buf **bpp, u_long *ncp,
 					bp = getblk(DETOV(dep),
 					    frcn++,
 					    pmp->pm_bpcluster, 0, 0, 0);
+					if (bp == NULL)
+						return (EIO);
 					/*
 					 * Do the bmap now, as in msdosfs_write
 					 */
-					if (pcbmap(dep,
-					    bp->b_lblkno,
-					    &blkno, 0, 0))
-						bp->b_blkno = -1;
-					if (bp->b_blkno == -1)
-						panic("extendfile: pcbmap");
-					else
-						bp->b_blkno = blkno;
+					error = pcbmap(dep, bp->b_lblkno,
+					    &blkno, 0, 0);
+					if (error) {
+						brelse(bp);
+						return (error);
+					}
+					bp->b_blkno = blkno;
 				}
+				if (bp == NULL)
+					return (EIO);
 				clrbuf(bp);
 				if (bpp) {
 					*bpp = bp;
