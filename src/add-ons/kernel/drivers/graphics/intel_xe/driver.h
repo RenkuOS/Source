@@ -71,6 +71,9 @@ struct intel_xe_info {
 	//! entries found there are kept here and written back on release.
 	bool			policy_range;
 	uint64*			saved_ptes;
+	//! Own mode: our buffer is twice the panel's width, for a combined
+	//! (extended) desktop with the HDMI monitor right of the panel.
+	bool			fb_wide;
 	area_id			fb_area;			//!< ours, or the firmware's in adopt
 	uint8*			fb;
 	bool			taken_over;
@@ -81,6 +84,7 @@ struct intel_xe_info {
 	// scaled modes (own mode): index into the modes in the shared info
 	uint32			mode_index;
 	uint32			mode_count;
+	uint32			combined_index;		//!< the combined mode, or 0 if none
 	display_mode	modes[INTEL_XE_MAX_MODES];
 
 	// soft blank (DPMS off): backlight duty 0, plane 1 off in own mode
@@ -102,7 +106,11 @@ struct intel_xe_info {
 	// HDMI clone (clone.cpp); clone_lock nests inside gLock
 	mutex			clone_lock;
 	int				clone_stage;		//!< 0: off
-	uint32			clone_surface;		//!< plane 1B's surface (GGTT)
+	uint32			clone_surface;		//!< plane 1A's surface it follows
+	//! Combined desktop: plane 1B shows the right half of the double-wide
+	//! buffer instead of the panel's picture.
+	bool			clone_extend;
+	uint32			clone_source_width;	//!< pixels, plane 1A's width
 	bool			clone_blocked;		//!< no new try until a replug
 	bool			clone_trial;		//!< on in trial, not confirmed yet
 	bigtime_t		clone_trial_end;	//!< then it is rolled back
@@ -193,6 +201,8 @@ status_t	xe_phy_b_set_hdmi_levels(intel_xe_info& info);
 
 // clone.cpp: the HDMI monitor as a scaled clone of the panel
 bool		xe_clone_register(uint32 offset);
+bool		xe_clone_mode_allowed(const intel_xe_info& info);
+status_t	xe_clone_start(intel_xe_info& info);
 status_t	xe_clone_enable(intel_xe_info& info);
 void		xe_clone_disable(intel_xe_info& info);
 void		xe_clone_follow(intel_xe_info& info);

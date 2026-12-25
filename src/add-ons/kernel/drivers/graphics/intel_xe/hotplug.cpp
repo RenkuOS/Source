@@ -198,10 +198,34 @@ consume_hdmi_arm(void)
 }
 
 
+/*!	Lights the monitor (clone.cpp) as the "hdmi" setting allows: with
+	"trial" only once the arm file was consumed, and rolled back after
+	TRIAL_DURATION unless confirmed. Also used for the combined desktop
+	(scaler.cpp), so that a combined mode app_server sets at every boot
+	needs the arm file like the clone. clone_lock must be held.
+*/
+status_t
+xe_clone_start(intel_xe_info& info)
+{
+	if (gHdmiPolicy == HDMI_OFF
+		|| (gHdmiPolicy == HDMI_TRIAL && !consume_hdmi_arm()))
+		return B_NOT_ALLOWED;
+	status_t status = xe_clone_enable(info);
+	if (status == B_OK && gHdmiPolicy == HDMI_TRIAL) {
+		info.clone_trial = true;
+		info.clone_trial_end = system_time() + TRIAL_DURATION;
+		TRACE("clone: trial, rolled back in %d s unless confirmed "
+			"(xe_hdmi_probe --confirm)\n", TRIAL_DURATION / 1000000);
+	}
+	return status;
+}
+
+
 /*!	The clone follows the monitor: on when one with an EDID is connected
-	(and the panel shows its native mode, lit), off when it goes away. A
-	failed enable, an expired trial or INTEL_XE_CLONE_OFF block new tries
-	until the monitor is plugged in again. Takes clone_lock only.
+	(and the panel shows its native mode, or the combined desktop, lit), off
+	when it goes away. A failed enable, a trial that is not armed or has
+	expired, and INTEL_XE_CLONE_OFF block new tries until the monitor is
+	plugged in again. Takes clone_lock only.
 */
 static void
 update_clone(intel_xe_info& info)
@@ -221,21 +245,10 @@ update_clone(intel_xe_info& info)
 		info.clone_blocked = false;
 		info.clone_trial = false;
 	} else if (info.clone_stage == 0) {
-		if (!info.clone_blocked && info.mode_index == 0 && !info.blanked
-			&& (gHdmiPolicy != HDMI_TRIAL || consume_hdmi_arm())) {
-			if (xe_clone_enable(info) != B_OK)
-				info.clone_blocked = true;
-			else if (gHdmiPolicy == HDMI_TRIAL) {
-				info.clone_trial = true;
-				info.clone_trial_end = system_time() + TRIAL_DURATION;
-				TRACE("clone: trial, rolled back in %d s unless confirmed "
-					"(xe_hdmi_probe --confirm)\n", TRIAL_DURATION / 1000000);
-			}
-		} else if (gHdmiPolicy == HDMI_TRIAL && !info.clone_blocked
-			&& info.mode_index == 0 && !info.blanked) {
+		if (!info.clone_blocked && xe_clone_mode_allowed(info)
+			&& xe_clone_start(info) != B_OK)
 			info.clone_blocked = true;
-				// not armed: do not ask again until a replug
-		}
+				// failed or not armed: not again until a replug
 	} else {
 		if (info.clone_trial && system_time() >= info.clone_trial_end) {
 			TRACE("clone: trial over, not confirmed: rolling back\n");
@@ -298,6 +311,10 @@ intel_xe_start_external_display(intel_xe_info& info)
 	info.shared->external_hpd = INTEL_XE_HPD_UNKNOWN;
 	info.shared->external_edid_blocks = 0;
 	info.shared->external_generation = 0;
+	update_external_display(info);
+		// now, so that the accelerant's first mode list already knows the
+		// monitor (an app_server without B_UPDATE_CONNECTED_DISPLAYS asks
+		// for it only once)
 
 	info.external_quit = create_sem(0, "intel_xe external display");
 	if (info.external_quit < 0)

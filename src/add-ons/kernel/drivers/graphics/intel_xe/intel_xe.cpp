@@ -649,13 +649,26 @@ prepare_own(intel_xe_info& info)
 		}
 	}
 
-	info.fb_pages = info.gop_pages;
+	// Twice the panel's width if stolen memory allows, for the combined
+	// desktop with an HDMI monitor (scaler.cpp); otherwise the panel's size.
+	uint32 stride = (read32(info, XE_PLANE_STRIDE_1) & 0xfff) * 64;
+	uint32 height = (read32(info, XE_PLANE_SIZE_1) >> 16) + 1;
+	uint32 widePages = (uint32)(((uint64)2 * stride * height + B_PAGE_SIZE - 1)
+		/ B_PAGE_SIZE);
+	info.fb_wide = gHdmiPolicy != HDMI_OFF && widePages > info.gop_pages
+		&& info.stolen.Allocate((uint64)widePages * B_PAGE_SIZE,
+			XE_PLANE_LINEAR_ALIGNMENT, &info.fb_stolen) == B_OK;
+	if (gHdmiPolicy != HDMI_OFF && !info.fb_wide)
+		TRACE("own: no room for a buffer twice as wide, no combined mode\n");
+	info.fb_pages = info.fb_wide ? widePages : info.gop_pages;
 	uint64 bytes = (uint64)info.fb_pages * B_PAGE_SIZE;
-	status_t status = info.stolen.Allocate(bytes, XE_PLANE_LINEAR_ALIGNMENT,
-		&info.fb_stolen);
-	if (status != B_OK) {
-		TRACE("own: not enough stolen memory\n");
-		return status;
+	if (!info.fb_wide) {
+		status_t status = info.stolen.Allocate(bytes,
+			XE_PLANE_LINEAR_ALIGNMENT, &info.fb_stolen);
+		if (status != B_OK) {
+			TRACE("own: not enough stolen memory\n");
+			return status;
+		}
 	}
 
 	// The lowest aligned range of the driver's part of the GGTT that does
@@ -694,6 +707,7 @@ forget_own_buffer(intel_xe_info& info)
 	free(info.saved_ptes);
 	info.saved_ptes = NULL;
 	info.policy_range = false;
+	info.fb_wide = false;
 	info.fb_ggtt = 0;
 	info.fb_pages = 0;
 	info.fb_stolen = 0;
@@ -760,6 +774,8 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.clone_stage = 0;
 	info.clone_surface = 0;
 	info.clone_blocked = false;
+	info.clone_extend = false;
+	info.combined_index = 0;
 	info.clone_trial = false;
 	info.clone_trial_end = 0;
 	info.clone_debug = gHdmiDebug;
@@ -774,6 +790,7 @@ intel_xe_init(intel_xe_info& info, arm_request request)
 	info.free_pte = 0;
 	info.saved_ptes = NULL;
 	info.policy_range = false;
+	info.fb_wide = false;
 	info.fb_ggtt = 0;
 	info.fb_pages = 0;
 	info.fb_stolen = 0;
@@ -873,6 +890,7 @@ intel_xe_uninit(intel_xe_info& info)
 		// before anything it reads is unmapped
 	mutex_lock(&info.clone_lock);
 	xe_clone_disable(info);
+	info.clone_extend = false;
 	mutex_unlock(&info.clone_lock);
 
 	if (info.blanked && info.mmio_area >= 0)
@@ -945,7 +963,8 @@ do_takeover(intel_xe_info& info, bool& _clean)
 				== info.free_pte, "our GGTT range got used\n");
 	}
 
-	size_t bytes = (size_t)info.fb_pages * B_PAGE_SIZE;
+	// the firmware's image; the rest of a wide buffer starts black
+	size_t bytes = (size_t)info.gop_pages * B_PAGE_SIZE;
 	uint8* source;
 	area_id sourceArea = map_physical_memory("intel_xe firmware frame buffer",
 		info.bar2_base + info.gop_stolen, bytes,
@@ -955,6 +974,7 @@ do_takeover(intel_xe_info& info, bool& _clean)
 		return sourceArea;
 	memcpy(info.fb, source, bytes);
 	delete_area(sourceArea);
+	memset(info.fb + bytes, 0, (size_t)info.fb_pages * B_PAGE_SIZE - bytes);
 	memory_write_barrier();
 		// drain the write combining buffers before the display reads
 

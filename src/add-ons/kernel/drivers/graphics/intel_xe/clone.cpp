@@ -148,6 +148,39 @@ write_planned(intel_xe_info& info, const xe_bringup_plan& plan,
 }
 
 
+//! The panel's native mode (clone) or the combined desktop (extend).
+bool
+xe_clone_mode_allowed(const intel_xe_info& info)
+{
+	if (info.blanked)
+		return false;
+	if (info.clone_extend)
+		return info.combined_index != 0
+			&& info.mode_index == info.combined_index;
+	return info.mode_index == 0;
+}
+
+
+/*!	Where plane 1B starts in plane 1A's buffer: at the start for the clone,
+	one panel width further on for the combined desktop's right half, split
+	as Linux does (intel_plane_compute_aligned_offset()) into whole 4 KiB
+	pages added to the surface and the rest as the column offset. Linux's
+	3840x1200 desktop on the test machine had PLANE_SURF_B 4 KiB above the
+	buffer, so 1920 columns become 4096 bytes and 896 columns.
+*/
+static void
+plane_b_start(const intel_xe_info& info, uint32& _page, uint32& _x)
+{
+	_page = 0;
+	_x = 0;
+	if (!info.clone_extend)
+		return;
+	uint32 bytes = info.clone_source_width * 4;
+	_page = bytes & ~(uint32)(B_PAGE_SIZE - 1);
+	_x = (bytes - _page) / 4;
+}
+
+
 //	#pragma mark - inputs and refusal
 
 
@@ -214,10 +247,8 @@ prepare(intel_xe_info& info, xe_bringup_plan& plan, xe_bringup_plan& wmPlan,
 	if (shared.external_hpd != INTEL_XE_HPD_CONNECTED
 		|| shared.external_edid_blocks == 0)
 		REFUSE("no monitor with an EDID on DDI B\n");
-	if (info.mode_index != 0)
-		REFUSE("the panel is not in its native mode\n");
-	if (info.blanked)
-		REFUSE("the panel is blanked\n");
+	if (!xe_clone_mode_allowed(info))
+		REFUSE("the panel is blanked or not in its native or combined mode\n");
 
 	// pipe A: running, linear XRGB8888 plane 1, its buffer the source
 	uint32 planeA = read32(info, XE_PLANE_CTL_1);
@@ -259,6 +290,8 @@ prepare(intel_xe_info& info, xe_bringup_plan& plan, xe_bringup_plan& wmPlan,
 	in.plane_width = sourceWidth;
 	in.plane_height = sourceHeight;
 	in.plane_stride = stride;
+	info.clone_source_width = sourceWidth;
+	in.plane_x = info.clone_extend ? sourceWidth : 0;
 	in.plane_surface = _surface;
 	if (!xe_bringup_compute_hdmi(&in, &plan))
 		REFUSE("no plan: %s\n", plan.error != NULL ? plan.error : "too long");
@@ -541,19 +574,20 @@ enable_plane(intel_xe_info& info, const xe_bringup_plan& plan,
 	status_t status = B_OK;
 	for (size_t i = 0; i < B_COUNT_OF(kRegisters) && status == B_OK; i++)
 		status = write_planned(info, plan, kRegisters[i]);
-	// the clone starts at the buffer's first column (the plan's offset is
-	// the extended desktop's), then colour, control, and the surface arms it
+	// the start (plane_b_start()), colour, control, and the surface arms it
+	uint32 page, x;
+	plane_b_start(info, page, x);
 	if (status == B_OK)
-		status = write_register(info, XE_PLANE_OFFSET_1 + PIPE_B, 0);
+		status = write_register(info, XE_PLANE_OFFSET_1 + PIPE_B, x);
 	if (status == B_OK)
 		status = write_planned(info, plan, XE_PLANE_COLOR_CTL_1 + PIPE_B);
 	if (status == B_OK)
 		status = write_planned(info, plan, XE_PLANE_CTL_1 + PIPE_B);
 	if (status != B_OK)
 		return status;
-	write_register(info, XE_PLANE_SURF_1 + PIPE_B, surface);
+	write_register(info, XE_PLANE_SURF_1 + PIPE_B, surface + page);
 	if (xe_wait_register(info, XE_PLANE_SURFLIVE_1 + PIPE_B,
-			XE_PLANE_SURF_ADDR_MASK, surface, SURFACE_TIMEOUT) != B_OK) {
+			XE_PLANE_SURF_ADDR_MASK, surface + page, SURFACE_TIMEOUT) != B_OK) {
 		TRACE("clone: plane 1B does not latch its surface\n");
 		return B_TIMED_OUT;
 	}
@@ -776,13 +810,15 @@ xe_clone_follow(intel_xe_info& info)
 	if (surface == info.clone_surface && panelOn == cloneOn)
 		return;
 
+	uint32 page, x;
+	plane_b_start(info, page, x);
 	info.port_b_writes = true;
 	if (panelOn) {
 		write_register(info, XE_PLANE_CTL_1 + PIPE_B,
 			XE_PLANE_CTL_ENABLE | XE_PLANE_CTL_FORMAT_XRGB8888);
 	} else
 		write_register(info, XE_PLANE_CTL_1 + PIPE_B, 0);
-	write_register(info, XE_PLANE_SURF_1 + PIPE_B, surface);
+	write_register(info, XE_PLANE_SURF_1 + PIPE_B, surface + page);
 	info.port_b_writes = false;
 	if (surface != info.clone_surface) {
 		TRACE("clone: plane 1B follows plane 1A to GGTT 0x%08" B_PRIx32 "\n",

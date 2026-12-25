@@ -39,6 +39,14 @@
 	calculate_max_scale() and skl_scaler_max_src_size(). Only upscaling (and
 	1:1 with borders) is offered, so CDCLK, watermarks and DBUF, which Linux
 	recomputes only for downscaling, stay as the firmware set them.
+
+	The combined mode (own mode, double-wide buffer, "hdmi" setting not off)
+	is the panel's native mode with virtual_width twice h_display and
+	B_SCROLL, as intel_extreme and the Screen preferences encode "combine
+	horizontally": the panel shows the left half (pipe A's plane gets the
+	double stride, nothing else of pipe A changes), the HDMI monitor the
+	right half (clone.cpp: plane 1B one panel width further on, scaled like
+	the clone).
 */
 
 
@@ -264,13 +272,14 @@ switch_config(intel_xe_info& info, const pipe_config& config)
 
 	uint32 source = read32(info, XE_PIPE_SRC);
 	uint32 size = read32(info, XE_PLANE_SIZE_1);
+	uint32 stride = (read32(info, XE_PLANE_STRIDE_1) & 0xfff) * 64;
 	bool scaling = (read32(info, XE_PS_1A_CTRL) & XE_PS_SCALER_EN) != 0;
 	if (source != (((config.width - 1) << 16) | (config.height - 1))
 		|| size != (((config.height - 1) << 16) | (config.width - 1))
-		|| scaling != config.scale) {
+		|| stride != config.stride || scaling != config.scale) {
 		TRACE("mode: read back PIPESRC 0x%08" B_PRIx32 " PLANE_SIZE 0x%08"
-			B_PRIx32 " scaler %d, not what was written\n", source, size,
-			scaling);
+			B_PRIx32 " stride %" B_PRIu32 " scaler %d, not what was written\n",
+			source, size, stride, scaling);
 		return B_IO_ERROR;
 	}
 	if (underrun_seen(info, iirBefore)) {
@@ -295,6 +304,94 @@ publish_mode(intel_xe_info& info, uint32 index, const pipe_config& config)
 }
 
 
+/*!	The panel's plane with the native size: the combined desktop's double
+	stride, or the single one.
+*/
+static pipe_config
+native_config(const intel_xe_info& info, bool combined)
+{
+	const display_mode& native = info.modes[0];
+	pipe_config config;
+	compute_config(native, native.virtual_width, native.virtual_height,
+		config);
+	if (combined)
+		config.stride = 2 * config.stride;
+	return config;
+}
+
+
+/*!	Into or out of the combined desktop. Into it: the HDMI monitor must be
+	connected (with an EDID) and the panel in its native mode; the clone
+	goes off, the buffer is cleared, pipe A's plane gets the double stride
+	in one vblank-evaded burst (nothing else of pipe A is written), and
+	plane 1B is lit on the right half. If that fails, the panel goes back
+	to the single layout and nothing changed for app_server. Out of it:
+	plane 1B off, the single stride back; the clone returns by itself
+	(hotplug.cpp). The layout of pipe A changes only here, at app_server's
+	request, so the stride app_server draws with always matches.
+*/
+static status_t
+set_combined(intel_xe_info& info, uint32 index)
+{
+	bool combine = index == info.combined_index;
+	if (combine && (info.shared->external_hpd != INTEL_XE_HPD_CONNECTED
+			|| info.shared->external_edid_blocks == 0)) {
+		TRACE("combined: refused, no HDMI monitor\n");
+		return B_NOT_ALLOWED;
+	}
+	if (combine && info.mode_index != 0) {
+		// through the native mode, as a scaled one uses the scaler
+		status_t status = intel_xe_set_mode(info, 0);
+		if (status != B_OK)
+			return status;
+	}
+
+	mutex_lock(&info.clone_lock);
+	xe_clone_disable(info);
+	info.clone_extend = false;
+
+	pipe_config next = native_config(info, combine);
+	pipe_config previous = native_config(info, !combine);
+	memset(info.fb, 0, (size_t)info.fb_pages * B_PAGE_SIZE);
+	memory_write_barrier();
+	status_t status = switch_config(info, next);
+	if (status != B_OK) {
+		TRACE("combined: pipe A layout failed (%s), restoring\n",
+			strerror(status));
+		if (switch_config(info, previous) == B_OK) {
+			info.clone_extend = !combine;
+				// the hotplug thread lights the monitor again
+		} else
+			TRACE("combined: restoring the previous layout failed as well\n");
+		mutex_unlock(&info.clone_lock);
+		return status;
+	}
+	publish_mode(info, combine ? index : 0, next);
+
+	if (combine) {
+		info.clone_extend = true;
+		info.clone_blocked = false;
+		status = xe_clone_start(info);
+		if (status != B_OK) {
+			TRACE("combined: the monitor could not be lit (%s), back to the "
+				"panel alone\n", strerror(status));
+			info.clone_extend = false;
+			info.clone_blocked = true;
+			pipe_config single = native_config(info, false);
+			if (switch_config(info, single) == B_OK)
+				publish_mode(info, 0, single);
+			else
+				TRACE("combined: restoring the single layout failed\n");
+			mutex_unlock(&info.clone_lock);
+			return status;
+		}
+	}
+	mutex_unlock(&info.clone_lock);
+	TRACE("combined: %s\n", combine ? "on (panel left, HDMI right)" : "off");
+	return B_OK;
+}
+
+
 //	#pragma mark - public
 
 
@@ -309,8 +406,9 @@ intel_xe_build_modes(intel_xe_info& info)
 	info.mode_count = 1;
 	info.mode_index = 0;
 
-	bool scaler = info.scanout_mode == INTEL_XE_SCANOUT_TAKEOVER
-		&& info.policy_range
+	bool own = info.scanout_mode == INTEL_XE_SCANOUT_TAKEOVER
+		&& info.policy_range;
+	bool scaler = own
 		&& (read32(info, XE_PS_1A_CTRL) & XE_PS_SCALER_EN) == 0;
 	if (scaler) {
 		uint64 buffer = (uint64)info.fb_pages * B_PAGE_SIZE;
@@ -333,11 +431,24 @@ intel_xe_build_modes(intel_xe_info& info)
 		}
 	}
 
+	// the combined desktop: native timing, twice as wide
+	info.combined_index = 0;
+	if (own && info.fb_wide && info.mode_count < INTEL_XE_MAX_MODES
+		&& (uint64)native_config(info, true).stride * native.virtual_height
+			<= (uint64)info.fb_pages * B_PAGE_SIZE) {
+		info.combined_index = info.mode_count;
+		display_mode& mode = info.modes[info.mode_count++];
+		mode = native;
+		mode.virtual_width = 2 * native.virtual_width;
+		mode.flags |= B_SCROLL;
+	}
+
 	info.shared->hw_mode_count = info.mode_count;
 	info.shared->mode_index = 0;
 	memcpy(info.shared->modes, info.modes, sizeof(info.modes));
-	TRACE("modes: %" B_PRIu32 " (%s, bottom colour 0x%08" B_PRIx32 ")\n",
+	TRACE("modes: %" B_PRIu32 " (%s%s, bottom colour 0x%08" B_PRIx32 ")\n",
 		info.mode_count, scaler ? "pipe scaler 1 free" : "native only",
+		info.combined_index != 0 ? ", combined with HDMI" : "",
 		read32(info, XE_BOTTOM_COLOR_A));
 }
 
@@ -355,6 +466,17 @@ intel_xe_set_mode(intel_xe_info& info, uint32 index)
 		return B_OK;
 	if (!info.taken_over || !info.policy_range)
 		return B_NOT_ALLOWED;
+
+	if (info.combined_index != 0) {
+		if (index == info.combined_index)
+			return set_combined(info, index);
+		if (info.mode_index == info.combined_index) {
+			// out of the combined desktop first, through the native mode
+			status_t status = set_combined(info, 0);
+			if (status != B_OK || index == 0)
+				return status;
+		}
+	}
 
 	const display_mode& native = info.modes[0];
 	const display_mode& current = info.modes[info.mode_index];
