@@ -8,6 +8,7 @@
 #include "loader.h"
 #include "load_driver_settings.h"
 
+#include <boot/boot_timeline.h>
 #include <boot/stage2.h>
 #include <boot/vfs.h>
 #include <boot/platform.h>
@@ -85,6 +86,7 @@ main(stage2_args *args)
 			goto out;
 		}
 	}
+	boot_timeline_mark("boot_volume");
 
 	if (bootVolume.IsValid()) {
 		// we got a volume to boot from!
@@ -118,6 +120,8 @@ main(stage2_args *args)
 		// is already loaded at this point and we definitely
 		// know our boot volume, too
 		if (status == B_OK) {
+			boot_timeline_mark("kernel_loaded");
+
 			if (bootVolume.IsPackaged()) {
 				packagefs_apply_path_blocklist(bootVolume.SystemDirectory(),
 					pathBlocklist);
@@ -129,6 +133,7 @@ main(stage2_args *args)
 				platform_switch_to_logo();
 
 			load_modules(args, bootVolume);
+			boot_timeline_mark("modules_loaded");
 
 			gKernelArgs.ucode_data = NULL;
 			gKernelArgs.ucode_data_size = 0;
@@ -159,6 +164,11 @@ main(stage2_args *args)
 			memcpy(buffer, gBootParams.Buffer(), gBootParams.ContentSize());
 			gKernelArgs.boot_volume = buffer;
 			gKernelArgs.boot_volume_size = gBootParams.ContentSize();
+
+			// Before the devices go away and the platform converts the
+			// kernel args: reading the setting may open a file.
+			boot_timeline_mark("start_kernel");
+			boot_timeline_print();
 
 			platform_cleanup_devices();
 				// Further cleanup (e.g. heap_release) is the platform's responsibility.
