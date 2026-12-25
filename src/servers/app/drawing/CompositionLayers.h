@@ -22,7 +22,9 @@
 #define RENKU_LAYER_CAP_SCALING			0x02U
 #define RENKU_LAYER_CAP_CLIP_REGION		0x04U
 #define RENKU_LAYER_CAP_UNDERLAY		0x08U
+#define RENKU_LAYER_CAP_DEFER_PRESENT	0x10U
 #define RENKU_LAYER_FLAG_UNDERLAY		0x10U
+#define RENKU_LAYER_FLAG_DEFER_PRESENT	0x20U
 #define RENKU_LAYER_MAX_CLIP_RECTS		64U
 #define RENKU_CAPTURE_MAX_WIDTH			7680U
 #define RENKU_CAPTURE_MAX_HEIGHT		4320U
@@ -118,6 +120,11 @@ composition_layer_valid(const composition_layer_desc* layer, size_t minSize,
 
 	if ((layer->flags & RENKU_LAYER_FLAG_UNDERLAY) != 0U
 		&& (caps->flags & RENKU_LAYER_CAP_UNDERLAY) == 0U) {
+		return false;
+	}
+
+	if ((layer->flags & RENKU_LAYER_FLAG_DEFER_PRESENT) != 0U
+		&& (caps->flags & RENKU_LAYER_CAP_DEFER_PRESENT) == 0U) {
 		return false;
 	}
 
@@ -291,6 +298,19 @@ composition_overlay_sync_only(uint32_t oldImageId, uint32_t newImageId,
 {
 	return alreadyActive && sameGeometryAndFlags
 		&& oldImageId != 0 && newImageId != 0;
+}
+
+
+/*!	Returns true when desktop damage and a non-empty hardware layer batch
+	should be committed atomically (layers staged first with DEFER_PRESENT,
+	then a single batched flush_region wakes the accelerant once).
+*/
+static inline bool
+composition_should_defer_layer_present(bool hasDesktopDamage, bool hasOverlays,
+	uint32_t overlayCount, uint32_t capsFlags)
+{
+	return hasDesktopDamage && hasOverlays && overlayCount > 0U
+		&& (capsFlags & RENKU_LAYER_CAP_DEFER_PRESENT) != 0U;
 }
 
 

@@ -143,6 +143,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fDamageReportingRequested(false),
 	fHasBackBuffer(false),
 	fAccGetPresentFeedback(NULL),
+	fFrontBatchLock("front buffer batch"),
+	fFrontBatchDepth(0),
+	fFrontBatchCount(0),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -1787,6 +1790,14 @@ AccelerantHWInterface::SupportsUnderlayLayers() const
 
 
 bool
+AccelerantHWInterface::SupportsDeferredLayerPresent() const
+{
+	return SupportsCompositionLayers()
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_DEFER_PRESENT) != 0;
+}
+
+
+bool
 AccelerantHWInterface::HasActiveCompositionLayers() const
 {
 	return atomic_get(&fCommittedLayerCount) > 0;
@@ -2144,6 +2155,44 @@ AccelerantHWInterface::_ApplyDamageReportingLocked()
 
 
 void
+AccelerantHWInterface::BeginFrontBufferBatch()
+{
+	BAutolock _(fFrontBatchLock);
+	fFrontBatchDepth++;
+}
+
+
+bool
+AccelerantHWInterface::EndFrontBufferBatch()
+{
+	fill_rect_params localRects[kMaxFrontBatchRects];
+	uint32 count = 0;
+	{
+		BAutolock _(fFrontBatchLock);
+		if (fFrontBatchDepth <= 0)
+			return false;
+		fFrontBatchDepth--;
+		if (fFrontBatchDepth > 0)
+			return false;
+		count = fFrontBatchCount;
+		if (count > 0) {
+			memcpy(localRects, fFrontBatchRects,
+				count * sizeof(fill_rect_params));
+			fFrontBatchCount = 0;
+		}
+	}
+	if (count > 0) {
+		AutoReadLocker _(this);
+		if (fAccFlushRegion != NULL) {
+			fAccFlushRegion(localRects, count);
+			return true;
+		}
+	}
+	return false;
+}
+
+
+void
 AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
 	int32 right, int32 bottom) const
 {
@@ -2163,6 +2212,33 @@ AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
 
 	fill_rect_params rect = { (uint16)left, (uint16)top, (uint16)right,
 		(uint16)bottom };
+	{
+		BAutolock _(fFrontBatchLock);
+		if (fFrontBatchDepth > 0) {
+			if (fFrontBatchCount < kMaxFrontBatchRects) {
+				fFrontBatchRects[fFrontBatchCount++] = rect;
+			} else {
+				// Coalesce into bounding box when exceeding 64 rects.
+				fill_rect_params& merged = fFrontBatchRects[0];
+				for (uint32 i = 1; i < fFrontBatchCount; i++) {
+					merged.left = std::min(merged.left,
+						fFrontBatchRects[i].left);
+					merged.top = std::min(merged.top,
+						fFrontBatchRects[i].top);
+					merged.right = std::max(merged.right,
+						fFrontBatchRects[i].right);
+					merged.bottom = std::max(merged.bottom,
+						fFrontBatchRects[i].bottom);
+				}
+				merged.left = std::min(merged.left, rect.left);
+				merged.top = std::min(merged.top, rect.top);
+				merged.right = std::max(merged.right, rect.right);
+				merged.bottom = std::max(merged.bottom, rect.bottom);
+				fFrontBatchCount = 1;
+			}
+			return;
+		}
+	}
 	fAccFlushRegion(&rect, 1);
 }
 

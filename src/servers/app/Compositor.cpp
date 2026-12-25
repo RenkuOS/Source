@@ -445,6 +445,16 @@ Compositor::_Present(const BRegion& region,
 		return;
 
 	bool directLocked = fDesktop->IsDirectScreenLocked();
+	bool hasDesktopDamage = !directLocked && region.CountRects() > 0;
+	uint32 capsFlags = interface->SupportsDeferredLayerPresent()
+		? RENKU_LAYER_CAP_DEFER_PRESENT : 0U;
+	bool deferLayerPresent = composition_should_defer_layer_present(
+		hasDesktopDamage, hasOverlays,
+		hasOverlays ? pendingOverlays->count : 0U, capsFlags);
+
+	if (hasDesktopDamage)
+		interface->BeginFrontBufferBatch();
+
 	if (directLocked) {
 		if (region.CountRects() > 0)
 			interface->CancelPendingFrame();
@@ -456,7 +466,17 @@ Compositor::_Present(const BRegion& region,
 
 	if (!directLocked && hasOverlays) {
 		_CommitPendingLayers(interface, pendingOverlays->layers,
-			pendingOverlays->teams, pendingOverlays->count);
+			pendingOverlays->teams, pendingOverlays->count, deferLayerPresent);
+	}
+
+	if (hasDesktopDamage) {
+		bool flushed = interface->EndFrontBufferBatch();
+		if (!flushed && deferLayerPresent) {
+			// Region produced no front-buffer damage; ensure staged layers
+			// are presented immediately rather than staying deferred.
+			_CommitPendingLayers(interface, pendingOverlays->layers,
+				pendingOverlays->teams, pendingOverlays->count, false);
+		}
 	}
 }
 
@@ -770,6 +790,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		_RestorePixels(target, keep, fSavedPixels);
 
 	bool commitNow = false;
+	bool batchedFront = false;
+	bool deferLayerPresent = false;
 	if (present != NULL) {
 		present->Include(&changed);
 		if (changed.CountRects() > 0)
@@ -785,8 +807,17 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			pendingOverlays->dirty = true;
 		}
 	} else {
-		interface->InvalidateRegion(changed);
 		commitNow = interface->SupportsCompositionLayers();
+		bool hasDesktopDamage = changed.CountRects() > 0;
+		uint32 capsFlags = interface->SupportsDeferredLayerPresent()
+			? RENKU_LAYER_CAP_DEFER_PRESENT : 0U;
+		deferLayerPresent = composition_should_defer_layer_present(
+			hasDesktopDamage, commitNow, pendingOverlayCount, capsFlags);
+		if (hasDesktopDamage) {
+			interface->BeginFrontBufferBatch();
+			batchedFront = true;
+		}
+		interface->InvalidateRegion(changed);
 	}
 	if (cursorLocked)
 		interface->UnlockFloatingOverlays();
@@ -795,7 +826,14 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	if (commitNow) {
 		_CommitPendingLayers(interface, collectedLayers, collectedTeams,
-			pendingOverlayCount);
+			pendingOverlayCount, deferLayerPresent);
+	}
+	if (batchedFront) {
+		bool flushed = interface->EndFrontBufferBatch();
+		if (!flushed && deferLayerPresent) {
+			_CommitPendingLayers(interface, collectedLayers, collectedTeams,
+				pendingOverlayCount, false);
+		}
 	}
 
 	// It is looked at again in the next frame. The window's own damage brings
@@ -806,13 +844,22 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 void
 Compositor::_CommitPendingLayers(::HWInterface* interface,
-	const accelerant_layer* layers, const team_id* teams, uint32 count)
+	const accelerant_layer* layers, const team_id* teams, uint32 count,
+	bool deferPresent)
 {
 	if (!interface->SupportsCompositionLayers())
 		return;
 	if (count == 0) {
 		if (interface->HasActiveCompositionLayers())
 			(void)interface->CommitLayers(NULL, NULL, 0, NULL);
+		return;
+	}
+	if (deferPresent && layers != NULL && count <= PendingOverlays::kMax) {
+		accelerant_layer staged[PendingOverlays::kMax];
+		memcpy(staged, layers, count * sizeof(accelerant_layer));
+		for (uint32 i = 0; i < count; i++)
+			staged[i].flags |= B_ACCELERANT_LAYER_FLAG_DEFER_PRESENT;
+		(void)interface->CommitLayers(staged, teams, count, NULL);
 		return;
 	}
 	(void)interface->CommitLayers(layers, teams, count, NULL);

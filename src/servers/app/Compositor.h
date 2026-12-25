@@ -162,7 +162,8 @@ private:
 									BRegion& underlayRegion);
 			void				_CommitPendingLayers(HWInterface* interface,
 									const accelerant_layer* layers,
-									const team_id* teams, uint32 count);
+									const team_id* teams, uint32 count,
+									bool deferPresent = false);
 			void				_PunchUnderlay(RenderingBuffer* target,
 									const BRegion& region);
 

@@ -274,8 +274,11 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 				fWindow->SetCompositeAlpha(kDraggedWindowAlpha);
 			}
 
-			// The window wobbles round the point it was grabbed by.
-			if (!fWobbling && delta != BPoint(0, 0)) {
+			// The window wobbles round the point it was grabbed by. Skip wobble
+			// on active 3D underlay windows (Compositor bypasses mesh warp for
+			// them, so starting a wobble only wastes CPU and inflates damage).
+			if (!fWobbling && delta != BPoint(0, 0)
+				&& !fWindow->IsHardwareOverlay3DActive()) {
 				Compositor* compositor = fDesktop->GetCompositor();
 				DesktopSettings settings(fDesktop);
 				if (compositor != NULL && settings.CompositedWobblyWindows()) {

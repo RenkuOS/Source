@@ -358,11 +358,13 @@ enum {
 	B_ACCELERANT_LAYER_CAP_ALPHA		= 0x01,	/* per-layer alpha */
 	B_ACCELERANT_LAYER_CAP_SCALING		= 0x02,	/* source != dest size */
 	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04,	/* visible clip rects */
-	B_ACCELERANT_LAYER_CAP_UNDERLAY		= 0x08	/* 2D desktop blended over layer */
+	B_ACCELERANT_LAYER_CAP_UNDERLAY		= 0x08,	/* 2D desktop blended over layer */
+	B_ACCELERANT_LAYER_CAP_DEFER_PRESENT = 0x10	/* stage layers until flush_region */
 };
 
 enum {
-	B_ACCELERANT_LAYER_FLAG_UNDERLAY	= 0x10	/* layer sits under 2D desktop */
+	B_ACCELERANT_LAYER_FLAG_UNDERLAY	= 0x10,	/* layer sits under 2D desktop */
+	B_ACCELERANT_LAYER_FLAG_DEFER_PRESENT = 0x20 /* wait for matching flush_region */
 };
 
 typedef struct {

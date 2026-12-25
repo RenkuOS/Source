@@ -202,6 +202,8 @@ public:
 									{ return false; }
 	virtual bool				SupportsUnderlayLayers() const
 									{ return false; }
+	virtual bool				SupportsDeferredLayerPresent() const
+									{ return false; }
 	virtual bool				HasActiveCompositionLayers() const
 									{ return false; }
 	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
@@ -235,6 +237,11 @@ public:
 	// Whether every change to the front buffer is reported through
 	// _FrontBufferChanged() and nothing else writes it. Thread safe.
 	virtual	void				SetDamageReporting(bool complete) {}
+	// Batch multiple _FrontBufferChanged() calls into a single accelerant
+	// flush_region wake so multi-rect copies and composition layers flip
+	// atomically in one VSync.
+	virtual	void				BeginFrontBufferBatch() {}
+	virtual	bool				EndFrontBufferBatch() { return false; }
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);

@@ -400,6 +400,45 @@ TestOverlayTokenOnlyFastPath()
 }
 
 
+static void
+TestDeferredLayerPresentCapabilityAndFlag()
+{
+	FakeAccelerant acc = { 0x100, 42, 0, 0, 0 };
+	composition_layer_caps noDeferCaps = {
+		4, RENKU_LAYER_CAP_ALPHA | RENKU_LAYER_CAP_SCALING
+			| RENKU_LAYER_CAP_UNDERLAY
+	};
+	composition_layer_caps deferCaps = {
+		4, RENKU_LAYER_CAP_ALPHA | RENKU_LAYER_CAP_SCALING
+			| RENKU_LAYER_CAP_UNDERLAY | RENKU_LAYER_CAP_DEFER_PRESENT
+	};
+	int32_t team = 42;
+
+	composition_layer_desc layer = MakeValidLayer(0x100);
+	layer.flags = RENKU_LAYER_FLAG_UNDERLAY | RENKU_LAYER_FLAG_DEFER_PRESENT;
+
+	/* Without CAP_DEFER_PRESENT, DEFER_PRESENT flag is rejected */
+	CHECK(composition_layers_commit(&noDeferCaps, 1920, 1080,
+		sizeof(composition_layer_desc), &layer, &team, 1, FakeValidate,
+		FakeCommit, &acc, NULL, kNotSupported, kBadValue, kPerm) == kBadValue);
+	CHECK(acc.commitCalls == 0);
+
+	/* With CAP_DEFER_PRESENT, DEFER_PRESENT flag commits cleanly */
+	CHECK(composition_layers_commit(&deferCaps, 1920, 1080,
+		sizeof(composition_layer_desc), &layer, &team, 1, FakeValidate,
+		FakeCommit, &acc, NULL, kNotSupported, kBadValue, kPerm) == kOK);
+	CHECK(acc.commitCalls == 1);
+
+	/* Defer decision helper only enables atomic deferral when desktop damage
+	 * and non-empty layers coincide on a capable accelerant. */
+	CHECK(composition_should_defer_layer_present(true, true, 1, deferCaps.flags));
+	CHECK(!composition_should_defer_layer_present(false, true, 1, deferCaps.flags));
+	CHECK(!composition_should_defer_layer_present(true, false, 1, deferCaps.flags));
+	CHECK(!composition_should_defer_layer_present(true, true, 0, deferCaps.flags));
+	CHECK(!composition_should_defer_layer_present(true, true, 1, noDeferCaps.flags));
+}
+
+
 int
 main()
 {
@@ -413,6 +452,7 @@ main()
 	TestAlphaPunchAndPremultipliedSrcOver();
 	TestCopyOpaqueSpanVectorizedAndUnaligned();
 	TestOverlayTokenOnlyFastPath();
+	TestDeferredLayerPresentCapabilityAndFlag();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);
 	return sFailures == 0 ? 0 : 1;
