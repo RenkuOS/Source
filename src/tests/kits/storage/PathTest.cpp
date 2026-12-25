@@ -10,6 +10,7 @@
 
 #include <Directory.h>
 #include <Entry.h>
+#include <Message.h>
 #include <Path.h>
 #include <StorageDefs.h>
 #include <SupportDefs.h>
@@ -181,17 +182,36 @@ class PathTest : public BasicTest {
 		BEntry entry(pathName);
 		entry_ref ref;
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.GetRef(&ref));
-		struct flattened_ref { dev_t device; ino_t directory; char name[1]; };
 		ssize_t size = path.FlattenedSize();
 		ssize_t expectedSize = sizeof(dev_t) + sizeof(ino_t) + strlen(ref.name) + 1;
 		CPPUNIT_ASSERT(size == expectedSize);
-		CPPUNIT_ASSERT_EQUAL(B_OK, path.Flatten(buffer, sizeof(buffer)));
-		const flattened_ref &fref = *(flattened_ref*)buffer;
-		CPPUNIT_ASSERT(ref.device == fref.device);
-		CPPUNIT_ASSERT(ref.directory == fref.directory);
-		CPPUNIT_ASSERT(strcmp(ref.name, fref.name) == 0);
+		// Flatten() must not write past the flattened size
+		memset(buffer, 0x55, sizeof(buffer));
+		CPPUNIT_ASSERT_EQUAL(B_OK, path.Flatten(buffer, size));
+		for (size_t i = size; i < sizeof(buffer); i++)
+			CPPUNIT_ASSERT(buffer[i] == 0x55);
+		// the layout has no padding: device, directory, name
+		dev_t device;
+		ino_t directory;
+		memcpy(&device, buffer, sizeof(dev_t));
+		memcpy(&directory, buffer + sizeof(dev_t), sizeof(ino_t));
+		CPPUNIT_ASSERT(ref.device == device);
+		CPPUNIT_ASSERT(ref.directory == directory);
+		const char* name = buffer + sizeof(dev_t) + sizeof(ino_t);
+		CPPUNIT_ASSERT(strcmp(ref.name, name) == 0);
 		path.Unset();
 		CPPUNIT_ASSERT_EQUAL(B_OK, path.Unflatten(B_REF_TYPE, buffer, size));
+		CPPUNIT_ASSERT(path == pathName);
+
+		// a flattened BPath is an entry_ref to BMessage, both ways
+		BMessage message;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.AddFlat("path", &path));
+		entry_ref messageRef;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.FindRef("path", &messageRef));
+		CPPUNIT_ASSERT(messageRef == ref);
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.AddRef("ref", &ref));
+		path.Unset();
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.FindFlat("ref", &path));
 		CPPUNIT_ASSERT(path == pathName);
 	}
 
