@@ -22,6 +22,8 @@ class LanguageIconTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Esperanto_GetIcon_ReturnsLanguageFlag);
 	CPPUNIT_TEST(Slovenian_GetIcon_ReturnsFlagOfSlovenia);
 	CPPUNIT_TEST(Turkish_GetIcon_ReturnsFlagOfTurkey);
+	CPPUNIT_TEST(Filipino_GetIcon_ReturnsFlagOfPhilippines);
+	CPPUNIT_TEST(BrazilianPortuguese_GetIcon_ReturnsFlagOfBrazil);
 	CPPUNIT_TEST_SUITE_END();
 
 	static bool _SameIcon(const BBitmap& a, const BBitmap& b)
@@ -78,6 +80,19 @@ public:
 	{
 		// not in country_code_for_language()
 		_CheckLanguageFlag("tr", "TR", "SE");
+	}
+
+	void Filipino_GetIcon_ReturnsFlagOfPhilippines()
+	{
+		// not Israel ("IL", the last letters of "fil"): three-letter codes
+		// skip the two-letter list and get ICU's likely country
+		_CheckLanguageFlag("fil", "PH", "IL");
+	}
+
+	void BrazilianPortuguese_GetIcon_ReturnsFlagOfBrazil()
+	{
+		// not Portugal ("PT"): the country in the ID wins
+		_CheckLanguageFlag("pt_BR", "BR", "PT");
 	}
 };
 
