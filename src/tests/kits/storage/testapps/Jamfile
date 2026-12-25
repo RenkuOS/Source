@@ -24,3 +24,6 @@ SimpleTest PathMonitorTest2 : PathMonitorTest2.cpp : be [ TargetLibstdc++ ] ;
 
 SimpleTest PathMonitorMoveTest : PathMonitorMoveTest.cpp
 	: be [ TargetLibstdc++ ] ;
+
+SimpleTest PathMonitorWatchLimitTest : PathMonitorWatchLimitTest.cpp
+	: be [ TargetLibstdc++ ] ;
