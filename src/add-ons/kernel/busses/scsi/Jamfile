@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src add-ons kernel busses scsi ;
 SubInclude HAIKU_TOP src add-ons kernel busses scsi ahci ;
 SubInclude HAIKU_TOP src add-ons kernel busses scsi 53c8xx ;
 SubInclude HAIKU_TOP src add-ons kernel busses scsi buslogic ;
+SubInclude HAIKU_TOP src add-ons kernel busses scsi ciss ;
 SubInclude HAIKU_TOP src add-ons kernel busses scsi hyperv ;
 SubInclude HAIKU_TOP src add-ons kernel busses scsi usb ;
 SubInclude HAIKU_TOP src add-ons kernel busses scsi virtio ;
