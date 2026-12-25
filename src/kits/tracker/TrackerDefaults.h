@@ -20,6 +20,7 @@ static const bool kDefaultShowSelectionWhenInactive = true;
 static const bool kDefaultShowFullPathInTitleBar = false;
 static const bool kDefaultSingleWindowBrowse = false;
 static const bool kDefaultShowNavigator = false;
+static const bool kDefaultShowSidebar = true;
 static const bool kDefaultTransparentSelection = true;
 static const bool kDefaultSortFolderNamesFirst = true;
 static const bool kDefaultHideDotFiles = false;
