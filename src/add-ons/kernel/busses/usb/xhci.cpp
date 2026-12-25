@@ -28,6 +28,12 @@
 #include "xhci.h"
 #ifdef __riscv
 #include "xhci_jh7110.h"
+#define XHCI_FDT_COMPATIBLE	"starfive,jh7110-usb"
+#define xhci_fdt_init		jh7110_usb_init
+#elif defined(__aarch64__)
+#include "xhci_meson.h"
+#define XHCI_FDT_COMPATIBLE	"snps,dwc3"
+#define xhci_fdt_init		meson_usb_init
 #endif
 #include "xhci_isochronous.h"
 #include "xhci_route.h"
@@ -243,10 +249,11 @@ init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 }
 
 
-#ifdef __riscv
-/*!	Device tree attachment: the USB controller of the StarFive JH7110, whose
-	glue (xhci_jh7110.cpp) brings it up and tells where its xHCI registers
-	are. Like the ACPI one, it is described by a synthetic pci_info.
+#ifdef XHCI_FDT_COMPATIBLE
+/*!	Device tree attachment: the USB controller of the StarFive JH7110 or the
+	Amlogic S905X, whose glue (xhci_jh7110.cpp, xhci_meson.cpp) prepares it and
+	tells where its xHCI registers are. Like the ACPI one, it is described by a
+	synthetic pci_info.
 */
 static status_t
 init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
@@ -255,7 +262,7 @@ init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
 	phys_addr_t address;
 	uint64 length;
 	uint32 irq;
-	status_t status = jh7110_usb_init(fdtNode, &address, &length, &irq);
+	status_t status = xhci_fdt_init(fdtNode, &address, &length, &irq);
 	gDeviceManager->put_node(fdtNode);
 	if (status != B_OK)
 		return status;
@@ -379,7 +386,7 @@ init_device(device_node* node, void** device_cookie)
 		bool isACPI = busName != NULL && strcmp(busName, "acpi") == 0;
 		bool isFDT = busName != NULL && strcmp(busName, "fdt") == 0;
 		gDeviceManager->put_node(parent);
-#ifdef __riscv
+#ifdef XHCI_FDT_COMPATIBLE
 		if (isFDT) {
 			status_t status = init_device_fdt(node, bus);
 			if (status != B_OK) {
@@ -483,13 +490,17 @@ supports_device(device_node* parent)
 		return 0.0f;
 	}
 
-#ifdef __riscv
+#ifdef XHCI_FDT_COMPATIBLE
 	if (strcmp(bus, "fdt") == 0) {
 		const char* compatible;
 		if (gDeviceManager->get_attr_string(parent, "fdt/compatible",
 				&compatible, false) == B_OK
-			&& strcmp(compatible, "starfive,jh7110-usb") == 0) {
-			TRACE_MODULE("JH7110 USB controller found!\n");
+			&& strcmp(compatible, XHCI_FDT_COMPATIBLE) == 0
+#ifdef __aarch64__
+			&& meson_usb_supported(parent)
+#endif
+			) {
+			TRACE_MODULE("%s USB controller found!\n", compatible);
 			return 0.8f;
 		}
 		return 0.0f;
