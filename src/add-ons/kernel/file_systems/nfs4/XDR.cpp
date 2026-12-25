@@ -103,10 +103,11 @@ ReadStream::GetHyper()
 		return 0;
 	}
 
-	int64* ptr = reinterpret_cast<int64*>(fBuffer + fPosition);
+	int64 val;
+	memcpy(&val, fBuffer + fPosition, sizeof(int64));
 	fPosition += 2;
 
-	return B_BENDIAN_TO_HOST_INT64(*ptr);
+	return B_BENDIAN_TO_HOST_INT64(val);
 }
 
 
@@ -118,10 +119,11 @@ ReadStream::GetUHyper()
 		return 0;
 	}
 
-	uint64* ptr = reinterpret_cast<uint64*>(fBuffer + fPosition);
+	uint64 val;
+	memcpy(&val, fBuffer + fPosition, sizeof(uint64));
 	fPosition += 2;
 
-	return B_BENDIAN_TO_HOST_INT64(*ptr);
+	return B_BENDIAN_TO_HOST_INT64(val);
 }
 
 
@@ -265,8 +267,8 @@ WriteStream::AddHyper(int64 x)
 	if (err != B_OK)
 		return err;
 
-	int64* ptr = reinterpret_cast<int64*>(fBuffer + fPosition);
-	*ptr = B_HOST_TO_BENDIAN_INT64(x);
+	int64 val = B_HOST_TO_BENDIAN_INT64(x);
+	memcpy(fBuffer + fPosition, &val, sizeof(int64));
 	fPosition += 2;
 	return B_OK;
 }
@@ -279,8 +281,8 @@ WriteStream::AddUHyper(uint64 x)
 	if (err != B_OK)
 		return err;
 
-	uint64* ptr = reinterpret_cast<uint64*>(fBuffer + fPosition);
-	*ptr = B_HOST_TO_BENDIAN_INT64(x);
+	uint64 val = B_HOST_TO_BENDIAN_INT64(x);
+	memcpy(fBuffer + fPosition, &val, sizeof(uint64));
 	fPosition += 2;
 	return B_OK;
 }
