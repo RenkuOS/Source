@@ -75,13 +75,10 @@ static const translation_format sOutputFormats[] = {
 static const TranSetting sDefaultSettings[] = {
 	{ B_TRANSLATOR_EXT_HEADER_ONLY, TRAN_SETTING_BOOL, false },
 	{ B_TRANSLATOR_EXT_DATA_ONLY, TRAN_SETTING_BOOL, false },
-	{ AVIF_SETTING_LOSSLESS, TRAN_SETTING_BOOL, false },
 	{ AVIF_SETTING_PIXEL_FORMAT, TRAN_SETTING_INT32,
 		AVIF_PIXEL_FORMAT_YUV444 },
-	{ AVIF_SETTING_QUALITY, TRAN_SETTING_INT32, 60 },
-	{ AVIF_SETTING_SPEED, TRAN_SETTING_INT32, -1 },
-	{ AVIF_SETTING_TILES_HORIZONTAL, TRAN_SETTING_INT32, 1 },
-	{ AVIF_SETTING_TILES_VERTICAL, TRAN_SETTING_INT32, 1 },
+	{ AVIF_SETTING_QUALITY, TRAN_SETTING_INT32, 80 },
+	{ AVIF_SETTING_SPEED, TRAN_SETTING_INT32, 8 },
 };
 
 const uint32 kNumInputFormats = sizeof(sInputFormats) /
@@ -261,9 +258,13 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	CObjectDeleter<avifImage, void, avifImageDestroy> imageDeleter(image);
 	image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
 	image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
-	// Red, green, and blue can only be stored as they are in full resolution.
-	image->matrixCoefficients = format == AVIF_PIXEL_FORMAT_YUV444
-		? AVIF_MATRIX_COEFFICIENTS_IDENTITY : AVIF_MATRIX_COEFFICIENTS_BT601;
+	// Red, green, and blue as they are make larger files and take longer, so
+	// only for the best quality. They need the full resolution.
+	int32 quality = fSettings->SetGetInt32(AVIF_SETTING_QUALITY);
+	image->matrixCoefficients
+		= quality >= AVIF_QUALITY_BEST && format == AVIF_PIXEL_FORMAT_YUV444
+			? AVIF_MATRIX_COEFFICIENTS_IDENTITY
+			: AVIF_MATRIX_COEFFICIENTS_BT601;
 	image->yuvRange = AVIF_RANGE_FULL;
 
 	size_t bitsSize = (size_t)height * bitsHeader.rowBytes;
@@ -304,21 +305,11 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 		encoderDeleter(encoder);
 
 	system_info info;
-	encoder->maxThreads = (get_system_info(&info) == B_OK) ?
-		info.cpu_count : 1;
-
-	if (fSettings->SetGetBool(AVIF_SETTING_LOSSLESS)) {
-		encoder->minQuantizer = AVIF_QUANTIZER_LOSSLESS;
-		encoder->maxQuantizer = AVIF_QUANTIZER_LOSSLESS;
-	} else {
-		encoder->minQuantizer = encoder->maxQuantizer
-			= fSettings->SetGetInt32(AVIF_SETTING_QUALITY);
-	}
+	if (get_system_info(&info) == B_OK)
+		encoder->maxThreads = min_c((int32)info.cpu_count, 8);
+	encoder->autoTiling = AVIF_TRUE;
+	encoder->quality = quality;
 	encoder->speed = fSettings->SetGetInt32(AVIF_SETTING_SPEED);
-	encoder->tileColsLog2
-		= fSettings->SetGetInt32(AVIF_SETTING_TILES_HORIZONTAL);
-	encoder->tileRowsLog2
-		= fSettings->SetGetInt32(AVIF_SETTING_TILES_VERTICAL);
 
 	avifRWData output = AVIF_DATA_EMPTY;
 	avifResult encodeResult = avifEncoderWrite(encoder, image, &output);
