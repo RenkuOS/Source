@@ -1893,6 +1893,51 @@ begin_window_drag(BWindow* window)
 }
 
 
+extern "C" int32
+_renku_get_window_token(BWindow* window)
+{
+	if (window == NULL)
+		return -1;
+	return _get_object_token_(window);
+}
+
+
+extern "C" status_t
+_renku_set_window_3d_overlay(int32 windowToken, uint32 scanoutToken,
+	uint32 srcWidth, uint32 srcHeight, uint32 flags, float left, float top,
+	float right, float bottom, bool* outActive)
+{
+	if (outActive != NULL)
+		*outActive = false;
+	if (be_app == NULL || windowToken < 0)
+		return B_BAD_VALUE;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_3D_OVERLAY);
+	link.Attach<int32>(windowToken);
+	link.Attach<uint32>(scanoutToken);
+	link.Attach<uint32>(srcWidth);
+	link.Attach<uint32>(srcHeight);
+	link.Attach<uint32>(flags);
+	link.Attach<BRect>(BRect(left, top, right, bottom));
+
+	int32 code = B_ERROR;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	if (code != B_OK)
+		return code;
+
+	uint8 active = 0;
+	status = link.Read<uint8>(&active);
+	if (status != B_OK)
+		return status;
+	if (outActive != NULL)
+		*outActive = (active != 0);
+	return B_OK;
+}
+
+
 /*!	RenkuOS: copies what the compositor has of the window \a windowToken, its
 	contents without the decorator, into \a bitmap, scaled to fill it. Covered
 	and off-screen windows show their own contents.

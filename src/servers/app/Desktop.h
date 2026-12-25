@@ -244,6 +244,12 @@ public:
 			void				SetMouseEventWindow(Window* window);
 			status_t			BeginWindowDrag(int32 clientToken,
 									team_id team);
+			status_t			SetWindowHardwareOverlay3D(int32 clientToken,
+									team_id team, uint32 scanoutToken,
+									uint32 srcWidth, uint32 srcHeight,
+									uint32 flags,
+									const BRect& viewFrameInWindow,
+									bool& outActive);
 
 			void				SetViewUnderMouse(const Window* window,
 									int32 viewToken);

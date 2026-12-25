@@ -263,16 +263,22 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 			delta = fWindow->Frame().LeftTop() - oldLeftTop;
 
 			// Only once the window really moves, as a click on the tab also
-			// starts a drag.
+			// starts a drag. Skip drag transparency on windows backed by an
+			// active 3D hardware underlay so Compositor::_CollectHardware3DOverlays
+			// does not demote the underlay mid-drag.
 			if (!fSeeThrough && delta != BPoint(0, 0)
 				&& fDesktop->GetCompositor() != NULL
+				&& !fWindow->IsHardwareOverlay3DActive()
 				&& DesktopSettings(fDesktop).CompositedDragTransparency()) {
 				fSeeThrough = true;
 				fWindow->SetCompositeAlpha(kDraggedWindowAlpha);
 			}
 
-			// The window wobbles round the point it was grabbed by.
-			if (!fWobbling && delta != BPoint(0, 0)) {
+			// The window wobbles round the point it was grabbed by. Skip wobble
+			// on active 3D underlay windows (Compositor bypasses mesh warp for
+			// them, so starting a wobble only wastes CPU and inflates damage).
+			if (!fWobbling && delta != BPoint(0, 0)
+				&& !fWindow->IsHardwareOverlay3DActive()) {
 				Compositor* compositor = fDesktop->GetCompositor();
 				DesktopSettings settings(fDesktop);
 				if (compositor != NULL && settings.CompositedWobblyWindows()) {
