@@ -145,6 +145,8 @@ BTranslatorRoster::Private::Private()
 			fSafeMode = true;
 	}
 
+	// the first call set parameterLength to the length of its value
+	parameterLength = sizeof(parameter);
 	if (_kern_get_safemode_option(B_SAFEMODE_DISABLE_USER_ADD_ONS, parameter,
 			&parameterLength) == B_OK) {
 		if (!strcasecmp(parameter, "enabled") || !strcasecmp(parameter, "on")
@@ -349,7 +351,8 @@ BTranslatorRoster::Private::AddDefaultPaths()
 		B_SYSTEM_ADDONS_DIRECTORY,
 	};
 
-	for (uint32 i = fSafeMode ? 4 : 0; i < sizeof(paths) / sizeof(paths[0]);
+	// in safe mode, only B_SYSTEM_ADDONS_DIRECTORY is used
+	for (uint32 i = fSafeMode ? 3 : 0; i < sizeof(paths) / sizeof(paths[0]);
 			i++) {
 		BPath path;
 		status_t status = find_directory(paths[i], &path, true);
