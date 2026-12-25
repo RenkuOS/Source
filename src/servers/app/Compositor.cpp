@@ -292,7 +292,7 @@ Compositor::_Run()
 			break;
 
 		if (!fUsesRetrace) {
-			_WaitForFrame();
+			_WaitForFrame(kFrameInterval);
 
 			bool wobbling = false;
 			if (fDesktop->LockSingleWindow()) {
@@ -335,7 +335,9 @@ Compositor::_Run()
 		fBuildTime = present_build_estimate(fBuildTime,
 			system_time() - buildStart, interval);
 
-		_WaitForFrame();
+		// A frame built at once waits for the retrace after next, a bit
+		// over one interval: on a screen slower than 60 Hz, too.
+		_WaitForFrame(interval + interval / 4);
 		if (fRetraceSeen) {
 			now = system_time();
 			if (fLastRetrace > 0) {
@@ -359,9 +361,9 @@ Compositor::_Run()
 	what comes after an idle moment goes straight to the screen.
 */
 void
-Compositor::_WaitForFrame()
+Compositor::_WaitForFrame(bigtime_t timeout)
 {
-	status_t status = fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
+	status_t status = fDesktop->HWInterface()->WaitForRetrace(timeout);
 	fUsesRetrace = status == B_OK || status == B_TIMED_OUT;
 	fRetraceSeen = status == B_OK;
 
@@ -394,7 +396,9 @@ Compositor::_WaitForFrame()
 
 
 /*!	How long a frame lasts: as the driver says, as measured between the
-	retraces, or as the display mode says.
+	retraces, or as the display mode says. A measurement that doesn't fit
+	the mode is of another mode: it is dropped, with the retrace it was
+	taken from, and measured again.
 */
 bigtime_t
 Compositor::_RefreshInterval()
@@ -409,16 +413,23 @@ Compositor::_RefreshInterval()
 		if (interval > 0)
 			return interval;
 	}
-	if (fMeasuredInterval > 0)
-		return fMeasuredInterval;
 
 	display_mode mode;
 	interface->GetMode(&mode);
 	uint64 total = (uint64)mode.timing.h_total * mode.timing.v_total;
-	if (total == 0 || mode.timing.pixel_clock == 0)
-		return kFrameInterval;
-	return present_sanitize_interval(
-		total * 1000 / mode.timing.pixel_clock, kFrameInterval);
+	bigtime_t modeInterval = kFrameInterval;
+	if (total != 0 && mode.timing.pixel_clock != 0) {
+		modeInterval = present_sanitize_interval(
+			total * 1000 / mode.timing.pixel_clock, kFrameInterval);
+	}
+
+	bigtime_t measured = present_interval_for_mode(fMeasuredInterval,
+		modeInterval);
+	if (measured != fMeasuredInterval) {
+		fMeasuredInterval = 0;
+		fLastRetrace = 0;
+	}
+	return measured > 0 ? measured : modeInterval;
 }
 
 

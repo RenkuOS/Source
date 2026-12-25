@@ -122,4 +122,40 @@ present_measure_interval(int64_t measured, int64_t sample, int64_t reference)
 }
 
 
+/*!	Whether a window held while its client redraws is to be shown as it is:
+	after \a maxUpdating in one update (a client that hangs), or, with
+	\a maxHeld, once it was held that long in updates one after the other,
+	that is when an update began after the first frame that held it
+	(\a heldSince). A single long update is only limited by \a maxUpdating.
+*/
+static inline bool
+present_hold_expired(int64_t now, int64_t updatingSince, int64_t heldSince,
+	int64_t maxHeld, int64_t maxUpdating)
+{
+	if (now - updatingSince > maxUpdating)
+		return true;
+	return maxHeld > 0 && updatingSince > heldSince
+		&& now - heldSince >= maxHeld;
+}
+
+
+/*!	The measured interval while it belongs to the display mode, whose own
+	interval is \a modeInterval: within an eighth of it, as a sample has to
+	be. Otherwise 0: the mode changed (from 60 to 75 Hz, say), and the
+	measurement starts again; its samples would be measured against the
+	old interval and never count. Without a mode interval it is kept.
+*/
+static inline int64_t
+present_interval_for_mode(int64_t measured, int64_t modeInterval)
+{
+	if (measured <= 0 || modeInterval <= 0)
+		return measured;
+	if (measured < modeInterval - modeInterval / 8
+		|| measured > modeInterval + modeInterval / 8) {
+		return 0;
+	}
+	return measured;
+}
+
+
 #endif	// PRESENT_PACING_H

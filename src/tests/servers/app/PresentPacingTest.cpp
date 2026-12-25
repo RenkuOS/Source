@@ -166,6 +166,55 @@ TestMeasureInterval()
 }
 
 
+static void
+TestMeasureAfterModeChange()
+{
+	// A measurement of the mode in use is kept, also a bit off its timing.
+	CHECK(present_interval_for_mode(16683, 16667) == 16683);
+	CHECK(present_interval_for_mode(16667, 16683) == 16667);
+	// Without a measurement, or a mode interval, nothing changes.
+	CHECK(present_interval_for_mode(0, 13333) == 0);
+	CHECK(present_interval_for_mode(16667, 0) == 16667);
+
+	// From 60 to 75 Hz: against the old interval, every 13.3 ms sample is
+	// ignored, so the measurement would stay at 16.7 ms.
+	int64_t measured = 16667;
+	for (int i = 0; i < 100; i++)
+		measured = present_measure_interval(measured, 13333, measured);
+	CHECK(measured == 16667);
+	// Checked against the new mode, it is dropped and measured again.
+	measured = present_interval_for_mode(measured, 13333);
+	CHECK(measured == 0);
+	for (int i = 0; i < 100; i++) {
+		int64_t reference = measured > 0 ? measured : 13333;
+		measured = present_measure_interval(measured, 13340, reference);
+	}
+	CHECK(measured == 13340);
+	// And back to 60 Hz.
+	CHECK(present_interval_for_mode(measured, 16667) == 0);
+}
+
+
+static void
+TestHoldExpired()
+{
+	const int64_t kMaxUpdating = 100000;
+	const int64_t kMaxHeld = 3 * 16667;
+	// One update of 60 ms, first held 1 ms in: held until it is done, up
+	// to the 100 ms limit, also at 144 Hz.
+	CHECK(!present_hold_expired(61000, 0, 1000, kMaxHeld, kMaxUpdating));
+	CHECK(!present_hold_expired(61000, 0, 1000, 3 * 6944, kMaxUpdating));
+	CHECK(present_hold_expired(100001, 0, 1000, kMaxHeld, kMaxUpdating));
+	// Updates one after the other, the last begun after the first hold:
+	// shown after three frames.
+	CHECK(!present_hold_expired(50000, 40000, 1000, kMaxHeld, kMaxUpdating));
+	CHECK(present_hold_expired(51001, 40000, 1000, kMaxHeld, kMaxUpdating));
+	// Without a cap only the 100 ms limit counts.
+	CHECK(!present_hold_expired(90000, 40000, 1000, 0, kMaxUpdating));
+	CHECK(present_hold_expired(140001, 40000, 1000, 0, kMaxUpdating));
+}
+
+
 int
 main()
 {
@@ -178,6 +227,8 @@ main()
 	TestBuildDeadline();
 	TestBuildEstimate();
 	TestMeasureInterval();
+	TestMeasureAfterModeChange();
+	TestHoldExpired();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);
 	return sFailures == 0 ? 0 : 1;

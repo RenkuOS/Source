@@ -127,7 +127,7 @@ private:
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
-			void				_WaitForFrame();
+			void				_WaitForFrame(bigtime_t timeout);
 			bigtime_t			_RefreshInterval();
 			void				_CompositeDamage(BRegion* present = NULL);
 			void				_Composite(const BRegion& damage,
