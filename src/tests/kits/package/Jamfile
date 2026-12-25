@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src tests kits package ;
 UsePrivateHeaders package ;
 
 SimpleTest make_repo : make_repo.cpp : package be ;
+SimpleTest make_unchecked_repo : make_unchecked_repo.cpp : package be ;
 
 SimpleTest hpkg_reader_test : hpkg_reader_test.cpp
 	: package be [ TargetLibstdc++ ] ;

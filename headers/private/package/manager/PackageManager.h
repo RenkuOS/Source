@@ -302,11 +302,22 @@ public:
 									{ return fTransaction; }
 			BDirectory&			TransactionDirectory()
 									{ return fTransactionDirectory; }
+			BStringList&		ClonedFiles()
+									{ return fClonedFiles; }
+									// copies of local packages in the
+									// directory
+
+			status_t			LockDirectory();
+			status_t			RemoveDirectory();
+
+	static	bool				IsDirectoryInUse(const char* path);
 
 private:
 			InstalledRepository& fRepository;
 			BActivationTransaction fTransaction;
 			BDirectory			fTransactionDirectory;
+			int					fLockFD;
+			BStringList			fClonedFiles;
 };
 
 

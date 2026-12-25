@@ -10,7 +10,13 @@
 
 #include <package/manager/PackageManager.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <glob.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <vector>
 
@@ -34,6 +40,7 @@
 #include <package/solver/SolverResult.h>
 
 #include <CopyEngine.h>
+#include <RemoveEngine.h>
 #include <package/ActivationTransaction.h>
 #include <package/DaemonClient.h>
 #include <package/PackagesDirectoryDefs.h>
@@ -1062,25 +1069,101 @@ BPackageManager::_ConfirmChanges(bool fromMostSpecific)
 }
 
 
+/*!	Returns whether there is nothing but the lock file in the transaction
+	directory \a directory.
+*/
+static bool
+is_empty_transaction_directory(BDirectory& directory)
+{
+	directory.Rewind();
+	BEntry entry;
+	while (directory.GetNextEntry(&entry) == B_OK) {
+		if (strcmp(entry.Name(), PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE)
+				!= 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
+/*!	Removes what the next attempt can't reuse from the directory of
+	\a transaction, which failed before its commit: the copies of local
+	packages, and empty files. Finished downloads stay.
+	Returns whether anything but the lock file is left.
+*/
+static bool
+remove_unusable_files(BPackageManager::Transaction& transaction)
+{
+	BDirectory& directory = transaction.TransactionDirectory();
+	const BStringList& cloned = transaction.ClonedFiles();
+	for (int32 i = 0; i < cloned.CountStrings(); i++)
+		BEntry(&directory, cloned.StringAt(i)).Remove();
+
+	directory.Rewind();
+	BEntry entry;
+	while (directory.GetNextEntry(&entry) == B_OK) {
+		off_t size;
+		if (strcmp(entry.Name(), PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE) != 0
+			&& entry.GetSize(&size) == B_OK && size == 0) {
+			entry.Remove();
+		}
+	}
+
+	return !is_empty_transaction_directory(directory);
+}
+
+
 void
 BPackageManager::_ApplyPackageChanges(bool fromMostSpecific,
 	bool optionalReinstalls)
 {
-	int32 count = fInstalledRepositories.CountItems();
-	if (fromMostSpecific) {
-		for (int32 i = count - 1; i >= 0; i--)
-			_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
-				optionalReinstalls);
-	} else {
-		for (int32 i = 0; i < count; i++)
-			_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
-				optionalReinstalls);
+	// A transaction that fails before its commit keeps its directory with the
+	// downloads in it: the next attempt reuses (moves) them.
+	try {
+		int32 count = fInstalledRepositories.CountItems();
+		if (fromMostSpecific) {
+			for (int32 i = count - 1; i >= 0; i--)
+				_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
+					optionalReinstalls);
+		} else {
+			for (int32 i = 0; i < count; i++)
+				_PreparePackageChanges(*fInstalledRepositories.ItemAt(i),
+					optionalReinstalls);
+		}
+	} catch (...) {
+		for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i);
+				i++) {
+			if (transaction->TransactionDirectory().InitCheck() == B_OK
+				&& !remove_unusable_files(*transaction)) {
+				transaction->RemoveDirectory();
+			}
+		}
+		throw;
 	}
 
 	for (int32 i = 0; Transaction* transaction = fTransactions.ItemAt(i); i++)
 		_CommitPackageChanges(*transaction);
+}
 
-// TODO: Clean up the transaction directories on error!
+
+/*!	Removes the transaction directory at \a path that a download was moved
+	out of, if nothing but its lock file is left in it and no transaction
+	uses it.
+*/
+static void
+remove_if_unused(const char* path)
+{
+	BDirectory directory(path);
+	if (directory.InitCheck() != B_OK
+		|| !is_empty_transaction_directory(directory)
+		|| BPackageManager::Transaction::IsDirectoryInUse(path)) {
+		return;
+	}
+
+	BEntry(&directory, PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE).Remove();
+	directory.Unset();
+	BEntry(path).Remove();
 }
 
 
@@ -1128,6 +1211,9 @@ BPackageManager::_PreparePackageChanges(
 	status_t error = fInstallationInterface->PrepareTransaction(*transaction);
 	if (error != B_OK)
 		DIE(error, "Failed to create transaction");
+	error = transaction->LockDirectory();
+	if (error != B_OK)
+		DIE(error, "Failed to lock the transaction directory");
 
 	// reinstalls whose download failed, by the installed package's file name
 	BStringList skippedReinstalls;
@@ -1149,6 +1235,28 @@ BPackageManager::_PreparePackageChanges(
 		RemoteRepository* remoteRepository
 			= dynamic_cast<RemoteRepository*>(package->Repository());
 		if (remoteRepository != NULL) {
+			// nothing would check the download
+			if (package->Info().Checksum().IsEmpty()) {
+				// an optional reinstall is skipped, as when its download fails
+				BSolverPackage* installed = optionalReinstalls
+					? reinstalled_package(package, packagesToDeactivate) : NULL;
+				if (installed == NULL) {
+					DIE(B_BAD_DATA, "Repository %s lists no checksum for "
+						"package %s", remoteRepository->Name().String(),
+						package->Info().Name().String());
+				}
+				fUserInteractionHandler->Warn(B_BAD_DATA,
+					B_TRANSLATE("No checksum for %s, keeping the installed "
+						"copy"), package->Info().Name().String());
+				if (!skippedReinstalls.Add(installed->Info().FileName()))
+					throw std::bad_alloc();
+				// drop it from the repository's changes, which the progress
+				// handler can list
+				packagesToActivate.RemoveItemAt(i--);
+				packagesToDeactivate.RemoveItem(installed);
+				continue;
+			}
+
 			bool reusingDownload = false;
 
 			// Check for matching files in already existing transaction
@@ -1167,6 +1275,15 @@ BPackageManager::_PreparePackageChanges(
 					// If there are multiple matching files, pick the largest
 					// one (the others are most likely partial downloads)
 					for (size_t i = 0; i < globbuf.gl_pathc; i++) {
+						// not from a transaction that is still running
+						BPath directory;
+						if (BPath(globbuf.gl_pathv[i]).GetParent(&directory)
+								!= B_OK
+							|| Transaction::IsDirectoryInUse(
+								directory.Path())) {
+							continue;
+						}
+
 						off_t size = 0;
 						BNode node(globbuf.gl_pathv[i]);
 						if (node.GetSize(&size) == B_OK && size > bestSize) {
@@ -1175,15 +1292,19 @@ BPackageManager::_PreparePackageChanges(
 						}
 					}
 
-					// Copy the selected file into our own transaction directory
+					// Move the selected file into our own transaction
+					// directory, so that there is only ever one copy of it
 					path.Append(fileName);
-					if (bestFile != NULL && BCopyEngine().CopyEntry(bestFile,
-						path.Path()) == B_OK) {
+					if (bestFile != NULL
+						&& rename(bestFile, path.Path()) == 0) {
 						reusingDownload = true;
 						printf("Re-using download '%s' from previous "
 							"transaction%s\n", bestFile,
 							FetchUtils::IsDownloadCompleted(
 								path.Path()) ? "" : " (partial)");
+						BPath directory;
+						if (BPath(bestFile).GetParent(&directory) == B_OK)
+							remove_if_unused(directory.Path());
 					}
 					globfree(&globbuf);
 				}
@@ -1244,6 +1365,9 @@ retryDownload:
 				DIE("Internal error: repository %s is not a local repository",
 					package->Repository()->Name().String());
 			}
+			// recorded first, so that a copy that fails half-way goes too
+			if (!transaction->ClonedFiles().Add(fileName))
+				throw std::bad_alloc();
 			_ClonePackageFile(localRepository, package, entry);
 		}
 
@@ -1271,11 +1395,7 @@ retryDownload:
 	BActivationTransaction& activation = transaction->ActivationTransaction();
 	if (activation.PackagesToActivate().IsEmpty()
 		&& activation.PackagesToDeactivate().IsEmpty()) {
-		BEntry directoryEntry;
-		if (transaction->TransactionDirectory().GetEntry(&directoryEntry)
-				== B_OK) {
-			directoryEntry.Remove();
-		}
+		transaction->RemoveDirectory();
 		fTransactions.RemoveItem(transaction);
 	}
 }
@@ -1293,18 +1413,24 @@ BPackageManager::_CommitPackageChanges(Transaction& transaction)
 	BCommitTransactionResult transactionResult;
 	status_t error = fInstallationInterface->CommitTransaction(transaction,
 		transactionResult);
-	if (error != B_OK)
-		DIE(error, "Failed to commit transaction");
-	if (transactionResult.Error() != B_TRANSACTION_OK)
+	if (error != B_OK || transactionResult.Error() != B_TRANSACTION_OK) {
+		// Keep the downloads for the next attempt when another commit just
+		// came first; otherwise they're of no further use.
+		BTransactionError transactionError = transactionResult.Error();
+		if (error != B_OK
+			|| (transactionError != B_TRANSACTION_INSTALLATION_LOCATION_BUSY
+				&& transactionError != B_TRANSACTION_CHANGE_COUNT_MISMATCH)) {
+			transaction.RemoveDirectory();
+		}
+		if (error != B_OK)
+			DIE(error, "Failed to commit transaction");
 		DIE(transactionResult);
+	}
 
 	fUserInteractionHandler->ProgressTransactionCommitted(
 		installationRepository, transactionResult);
 
-	BEntry transactionDirectoryEntry;
-	if ((error = transaction.TransactionDirectory()
-			.GetEntry(&transactionDirectoryEntry)) != B_OK
-		|| (error = transactionDirectoryEntry.Remove()) != B_OK) {
+	if ((error = transaction.RemoveDirectory()) != B_OK) {
 		fUserInteractionHandler->Warn(error,
 			B_TRANSLATE("Failed to remove transaction directory"));
 	}
@@ -1480,6 +1606,27 @@ BPackageManager::_GetPackageNames(const BSolverPackageSpecifierList& packages,
 }
 
 
+/*!	Returns whether \a package replaces (REPLACES, as a renamed package does)
+	one of the \a removedPackages that isn't in \a autoInstalled, i.e. one
+	that was installed on purpose.
+*/
+static bool
+replaces_wanted_package(BSolverPackage* package,
+	BPackageManager::PackageList& removedPackages,
+	const BStringList& autoInstalled)
+{
+	const BStringList& replaces = package->Info().ReplacesList();
+	for (int32 i = 0; BSolverPackage* removed = removedPackages.ItemAt(i);
+			i++) {
+		if (replaces.HasString(removed->Name())
+			&& !autoInstalled.HasString(removed->Name())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
 void
 BPackageManager::_UpdateAutoInstalledPackages(
 	const BStringList& requestedPackages, const BStringList& installedPackages)
@@ -1489,16 +1636,21 @@ BPackageManager::_UpdateAutoInstalledPackages(
 	_ReadPackageNames(installationRepository.Location(),
 		kAutoInstalledPackagesFileName, autoInstalled);
 
-	// newly installed packages nobody asked for are dependencies
+	// newly installed packages nobody asked for are dependencies, unless
+	// they take the place of a package that wasn't one
 	bool changed = false;
 	PackageList& packagesToActivate
 		= installationRepository.PackagesToActivate();
+	PackageList& packagesToDeactivate
+		= installationRepository.PackagesToDeactivate();
 	for (int32 i = 0; BSolverPackage* package = packagesToActivate.ItemAt(i);
 			i++) {
 		const BString& name = package->Name();
 		if (requestedPackages.HasString(name)
 			|| installedPackages.HasString(name)
-			|| autoInstalled.HasString(name)) {
+			|| autoInstalled.HasString(name)
+			|| replaces_wanted_package(package, packagesToDeactivate,
+				autoInstalled)) {
 			continue;
 		}
 		if (!autoInstalled.Add(name))
@@ -1558,8 +1710,9 @@ BPackageManager::_WritePackageNames(BPackageInstallationLocation location,
 		content << '\n';
 
 	// write to a temporary file first, so that the list is never cut short
+	// one per process, so that two of them can't write to the same one
 	BString temporaryPath(path.Path());
-	temporaryPath << ".tmp";
+	temporaryPath << ".tmp." << getpid();
 	BFile file(temporaryPath.String(),
 		B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
 	error = file.InitCheck();
@@ -1910,13 +2063,86 @@ BPackageManager::Transaction::Transaction(InstalledRepository& repository)
 	:
 	fRepository(repository),
 	fTransaction(),
-	fTransactionDirectory()
+	fTransactionDirectory(),
+	fLockFD(-1)
 {
 }
 
 
 BPackageManager::Transaction::~Transaction()
 {
+	if (fLockFD >= 0)
+		close(fLockFD);
+}
+
+
+/*!	Locks the transaction directory for as long as this transaction exists,
+	so that other processes leave it alone.
+*/
+status_t
+BPackageManager::Transaction::LockDirectory()
+{
+	BPath path;
+	status_t error = path.SetTo(&fTransactionDirectory,
+		PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE);
+	if (error != B_OK)
+		return error;
+
+	int fd = open(path.Path(), O_RDWR | O_CREAT, 0644);
+	if (fd < 0)
+		return errno;
+	if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+		error = errno;
+		close(fd);
+		return error;
+	}
+
+	fLockFD = fd;
+	return B_OK;
+}
+
+
+/*!	Removes the transaction directory with everything in it.
+*/
+status_t
+BPackageManager::Transaction::RemoveDirectory()
+{
+	BEntry entry;
+	BPath path;
+	status_t error = fTransactionDirectory.GetEntry(&entry);
+	if (error == B_OK)
+		error = entry.GetPath(&path);
+	if (error == B_OK) {
+		fTransactionDirectory.Unset();
+		error = BRemoveEngine().RemoveEntry(BRemoveEngine::Entry(path.Path()));
+	}
+
+	// unlock only once it's gone, so that nobody takes it over meanwhile
+	if (fLockFD >= 0) {
+		close(fLockFD);
+		fLockFD = -1;
+	}
+	return error;
+}
+
+
+/*!	Returns whether the transaction directory at \a path belongs to a
+	transaction that is still running, in this or another process.
+*/
+/*static*/ bool
+BPackageManager::Transaction::IsDirectoryInUse(const char* path)
+{
+	BPath lockPath;
+	if (lockPath.SetTo(path, PACKAGES_DIRECTORY_TRANSACTION_LOCK_FILE) != B_OK)
+		return false;
+
+	int fd = open(lockPath.Path(), O_RDONLY);
+	if (fd < 0)
+		return false;
+
+	bool inUse = flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+	close(fd);
+	return inUse;
 }
 
 

@@ -138,7 +138,9 @@ BDaemonClient::CommitTransaction(const BActivationTransaction& transaction,
 		return error;
 
 	BMessage reply;
-	fDaemonMessenger.SendMessage(&request, &reply);
+	error = fDaemonMessenger.SendMessage(&request, &reply);
+	if (error != B_OK)
+		return error;
 	if (reply.what != B_MESSAGE_COMMIT_TRANSACTION_REPLY)
 		return B_ERROR;
 
