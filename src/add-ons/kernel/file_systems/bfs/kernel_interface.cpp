@@ -113,6 +113,12 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 	bool partialTransfer, size_t bytesTransferred)
 {
 	Inode* inode = (Inode*)cookie;
+#ifndef FS_SHELL
+	if (io_request_is_write(request))
+		inode->SetDataWritten();
+		// again now that the data reached the device: a fsync() that
+		// started while the request was running must flush it as well
+#endif
 	rw_lock_read_unlock(&inode->Lock());
 	// This thread reports finished I/O. Freeing a removed node could make it
 	// wait for a lock whose holder waits for that I/O.
@@ -527,6 +533,7 @@ bfs_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 		bytesLeft -= bytes;
 	}
 
+	inode->SetDataWritten();
 	return status;
 }
 
@@ -555,6 +562,11 @@ bfs_io(fs_volume* _volume, fs_vnode* _node, void* _cookie, io_request* request)
 #endif
 		RETURN_ERROR(B_BAD_VALUE);
 	}
+
+#ifndef FS_SHELL
+	if (io_request_is_write(request))
+		inode->SetDataWritten();
+#endif
 
 	// We lock the node here and will unlock it in the "finished" hook.
 	rw_lock_read_lock(&inode->Lock());
@@ -914,8 +926,51 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 {
 	FUNCTION();
 
+	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_node->private_node;
-	return inode->Sync();
+
+	status_t status = inode->Sync();
+	if (status != B_OK)
+		return status;
+
+	if (volume->IsReadOnly()) {
+		// After a journal failure, the changes made since the last
+		// transaction in the log never reach the disk (see
+		// Journal::_Fail())
+		if (volume->GetJournal(0) != NULL
+			&& volume->GetJournal(0)->Failed() && inode->IsOpen())
+			return B_IO_ERROR;
+		return B_OK;
+	}
+
+	// The VFS also calls fsync() for every unused vnode it frees (after
+	// each unlink() even for the directory). Writing the log for those
+	// would make large deletes and copies crawl; they only need the caches
+	// written back. A real fsync() always comes with an open descriptor.
+	if (!inode->IsOpen())
+		return B_OK;
+
+	// The file size, block allocations and directory entries changed by
+	// recent transactions only reach the disk when the log is written.
+	// Write it now, so that they survive a crash as well. Writing the log
+	// ends with flushing the drive's cache, which also covers the file data
+	// written by Sync() above; if there was nothing to write, flush it here.
+	int32 dataWritten = inode->DataWritten();
+	bool flushed;
+	status = volume->GetJournal(inode->BlockNumber())->FlushLog(&flushed);
+	if (status == B_OK && volume->GetJournal(0)->Failed()) {
+		// The journal failed in this flush: FlushLog() still returns B_OK
+		// then, so that the volume can be unmounted
+		return B_IO_ERROR;
+	}
+	if (status == B_OK && !flushed && !inode->DataSynced(dataWritten)) {
+		if (ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE) == 0)
+			flushed = true;
+	}
+	if (status == B_OK && flushed)
+		inode->SetDataSynced(dataWritten);
+
+	return status;
 }
 
 
@@ -947,6 +1002,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 	bfs_inode& node = inode->Node();
 	bool updateChangeTime = false, updateModificationTime = false;
+
+	// Before the gap lock: it may wait for the log to be written, and readers
+	// of this file would wait with it.
+	if ((mask & B_STAT_SIZE) != 0 && stat->st_size > inode->Size()) {
+		volume->Allocator().PrepareDataAllocation(
+			(stat->st_size - inode->Size()) >> volume->BlockShift());
+	}
 
 	// A size change holds the gap lock like a write that grows the file: a
 	// read must not find the new blocks before they are zeroed, and a write
@@ -1116,6 +1178,7 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	if (status == B_OK) {
 		// register the cookie
 		*_cookie = cookie;
+		inode->Opened();
 
 		if (created) {
 			notify_entry_created(volume->ID(), directory->ID(), name,
@@ -1150,6 +1213,11 @@ bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	status_t status = directory->CheckPermissions(W_OK);
 	if (status < B_OK)
 		RETURN_ERROR(status);
+
+	if (strlen(path) >= SHORT_SYMLINK_NAME_LENGTH) {
+		volume->Allocator().PrepareDataAllocation(
+			strlen(path) >> volume->BlockShift());
+	}
 
 	Transaction transaction(volume, directory->BlockNumber());
 
@@ -1508,6 +1576,7 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 	fileCacheEnabler.Detach();
 	cookieDeleter.Detach();
 	*_cookie = cookie;
+	inode->Opened();
 	return B_OK;
 }
 
@@ -1549,15 +1618,31 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 	if (cookie->open_mode & O_APPEND)
 		pos = inode->Size();
 
-	Transaction transaction;
-		// We are not starting the transaction here, since
-		// it might not be needed at all (the contents of
-		// regular files aren't logged)
+	status_t status;
+	size_t length = *_length;
+	for (int32 attempt = 0; ; attempt++) {
+		{
+			Transaction transaction;
+				// We are not starting the transaction here, since
+				// it might not be needed at all (the contents of
+				// regular files aren't logged)
 
-	status_t status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
-		_length);
-	if (status == B_OK)
-		status = transaction.Done();
+			*_length = length;
+			status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
+				_length);
+			if (status == B_OK)
+				status = transaction.Done();
+		}
+		if (status != B_DEVICE_FULL || attempt > 0
+			|| !volume->Allocator().HasDelayedFrees())
+			break;
+
+		// Blocks freed recently are only used for file data once the log
+		// no longer holds a copy of their old contents (see
+		// BlockAllocator::Free()). Writing back the log and all blocks
+		// makes them available.
+		volume->GetJournal(0)->FlushLogAndBlocks();
+	}
 	if (status == B_OK) {
 		InodeReadLocker locker(inode);
 
@@ -1703,6 +1788,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 	if ((cookie->open_mode & O_NOCACHE) != 0 && inode->FileCache() != NULL)
 		file_cache_enable(inode->FileCache());
 
+	inode->Closed();
 	delete cookie;
 	return B_OK;
 }
@@ -1859,6 +1945,7 @@ bfs_open_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
 		RETURN_ERROR(B_NO_MEMORY);
 
 	*_cookie = iterator;
+	inode->Opened();
 	return B_OK;
 }
 
@@ -1930,6 +2017,7 @@ bfs_close_dir(fs_volume* /*_volume*/, fs_vnode* /*node*/, void* /*_cookie*/)
 static status_t
 bfs_free_dir_cookie(fs_volume* _volume, fs_vnode* node, void* _cookie)
 {
+	((Inode*)node->private_node)->Closed();
 	delete (TreeIterator*)_cookie;
 	return B_OK;
 }
@@ -2024,7 +2112,11 @@ bfs_create_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Create(name, type, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Create(name, type, openMode,
+		(attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -2037,7 +2129,10 @@ bfs_open_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -2051,6 +2146,7 @@ bfs_close_attr(fs_volume* _volume, fs_vnode* _file, void* cookie)
 static status_t
 bfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _file, void* cookie)
 {
+	((Inode*)_file->private_node)->Closed();
 	delete (attr_cookie*)cookie;
 	return B_OK;
 }
@@ -2080,6 +2176,9 @@ bfs_write_attr(fs_volume* _volume, fs_vnode* _file, void* _cookie,
 	attr_cookie* cookie = (attr_cookie*)_cookie;
 	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_file->private_node;
+
+	volume->Allocator().PrepareDataAllocation(
+		*_length >> volume->BlockShift());
 
 	Transaction transaction(volume, inode->BlockNumber());
 	Attribute attribute(inode, cookie);
