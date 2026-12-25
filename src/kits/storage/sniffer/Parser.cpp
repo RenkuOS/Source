@@ -31,6 +31,9 @@ using namespace BPrivate::Storage::Sniffer;
 // Largest offset a range may end at. The range decides how much of a file
 // is read when sniffing, so it must stay within reason.
 static const int32 kMaxRangeEnd = 64 * 1024;
+// Longest pattern. A rule needs its range end plus its pattern length bytes
+// of a file, so this bounds the read, too.
+static const size_t kMaxPatternLength = 64 * 1024;
 
 
 // #pragma mark - helper functions
@@ -1328,6 +1331,8 @@ Parser::ParsePattern(std::string& str, std::string& mask)
 			str = t->String();
 		else
 			throw new Err("Sniffer pattern error: missing pattern", t->Pos());
+		if (str.length() > kMaxPatternLength)
+			throw new Err("Sniffer pattern error: pattern too long", t->Pos());
 	}
 	// [Ampersand, String]
 	if (stream.CondRead(Ampersand)) {

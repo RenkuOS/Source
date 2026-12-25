@@ -628,6 +628,18 @@ public:
 						  "Sniffer pattern error: missing pattern"
 #endif
 		);
+#if !TEST_R5
+		// A rule needs as many bytes of a file as its pattern is long.
+		BString rule("1.0 ('");
+		rule.Append('a', 64 * 1024);
+		rule << "')";
+		_ParserTestHelper(rule.String(), NULL);
+		rule.SetTo("1.0 ('");
+		rule.Append('a', 64 * 1024 + 1);
+		rule << "')";
+		_ParserTestHelper(rule.String(),
+			"Sniffer pattern error: pattern too long");
+#endif
 	}
 
 	void InvalidUnterminated_Parser_ReturnsExpected()
