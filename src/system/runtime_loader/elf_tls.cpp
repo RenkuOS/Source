@@ -6,6 +6,7 @@
 #include "elf_tls.h"
 
 #include <malloc.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -67,6 +68,13 @@ private:
 			Generation*	fGeneration;
 			TLSBlock	fNullBlock;
 };
+
+
+#if __GNUC__ > 2
+	// (gcc 2 has no static_assert, and its libroot no __tls_get_addr())
+static_assert(sizeof(TLSBlock) == sizeof(void*),
+	"libroot's __tls_get_addr() reads the dynamic thread vector");
+#endif
 
 
 TLSBlockTemplates*	TLSBlockTemplates::fInstance;
@@ -198,6 +206,13 @@ Generation::Generation()
 	fCounter(TLSBlockTemplates::Get().GetGeneration(-1)),
 	fSize(0)
 {
+#if __GNUC__ > 2
+	static_assert(offsetof(Generation, fCounter)
+			== offsetof(rld_dtv_generation, counter)
+		&& offsetof(Generation, fSize) == offsetof(rld_dtv_generation, size),
+		"libroot's __tls_get_addr() reads the vector's generation");
+#endif
+
 	// A new vector contains only blocks from the current generation. Starting
 	// at zero would discard a freshly initialized block on the next access
 	// if a TLS image had already been unloaded before this thread's first use.

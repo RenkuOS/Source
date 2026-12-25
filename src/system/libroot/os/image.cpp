@@ -267,6 +267,7 @@ load_add_on(char const *name)
 status_t
 unload_add_on(image_id id)
 {
+	atomic_set(&__gImageUnloadRequested, 1);
 	return __gRuntimeLoader->unload_add_on(id);
 }
 

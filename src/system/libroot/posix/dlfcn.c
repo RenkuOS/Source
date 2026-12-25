@@ -60,6 +60,7 @@ dlsym(void *handle, char const *name)
 int
 dlclose(void *handle)
 {
+	atomic_set(&__gImageUnloadRequested, 1);
 	return sStatus = __gRuntimeLoader->unload_library(handle);
 }
 
