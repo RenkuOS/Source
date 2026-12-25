@@ -55,11 +55,14 @@ private:
 			void					_LoadAppFilters(BMessage& settings);
 			void					_LoadGeneralSettings(BMessage& settings);
 			void					_LoadDisplaySettings(BMessage& settings);
+			void					_SetWidth(float scale);
+			float					_WidthAt(float scale);
 
 			appview_t				fAppViews;
 			appfilter_t				fAppFilters;
 
 			float					fWidth;
+				// at 100%, 0 when not set
 			int32					fIconSize;
 			int32					fTimeout;
 			uint32					fPosition;

@@ -12,6 +12,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <ControlLook.h>
@@ -29,7 +30,9 @@ IconView::IconView(icon_size iconSize)
 	BView("IconView", B_WILL_DRAW),
 	fIconSize(iconSize),
 	fIconBitmap(NULL),
-	fDrawIcon(false)
+	fDrawIcon(false),
+	fIconData(NULL),
+	fIconDataSize(0)
 {
 	SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
 }
@@ -39,6 +42,7 @@ IconView::~IconView()
 {
 	delete fIconBitmap;
 	fIconBitmap = NULL;
+	free(fIconData);
 }
 
 
@@ -47,18 +51,14 @@ IconView::SetIcon(const BPath& path, icon_size iconSize)
 {
 	fDrawIcon = false;
 
-	if (iconSize != fIconSize || fIconBitmap == NULL) {
-		BBitmap* bitmap = new BBitmap(BRect(BPoint(0, 0),
-			be_control_look->ComposeIconSize(iconSize)), B_RGBA32);
-		if (bitmap == NULL)
-			return B_NO_MEMORY;
+	// kept to draw the icon again at another scale
+	if (&path != &fIconPath)
+		fIconPath = path;
+	free(fIconData);
+	fIconData = NULL;
+	fIconDataSize = 0;
 
-		delete fIconBitmap;
-		fIconBitmap = bitmap;
-		fIconSize = iconSize;
-	}
-
-	status_t status = fIconBitmap->InitCheck();
+	status_t status = _AllocateBitmap(iconSize);
 	if (status != B_OK)
 		return status;
 
@@ -87,18 +87,19 @@ IconView::SetIcon(const uint8_t* data, size_t size, icon_size iconSize)
 {
 	fDrawIcon = false;
 
-	if (iconSize != fIconSize || fIconBitmap == NULL) {
-		BBitmap* bitmap = new BBitmap(BRect(BPoint(0, 0),
-			be_control_look->ComposeIconSize(iconSize)), B_RGBA32);
-		if (bitmap == NULL)
+	// kept to draw the icon again at another scale
+	if (data != fIconData) {
+		uint8* copy = (uint8*)malloc(size);
+		if (copy == NULL)
 			return B_NO_MEMORY;
-
-		delete fIconBitmap;
-		fIconBitmap = bitmap;
-		fIconSize = iconSize;
+		memcpy(copy, data, size);
+		free(fIconData);
+		fIconData = copy;
+		fIconDataSize = size;
 	}
+	fIconPath.Unset();
 
-	status_t status = fIconBitmap->InitCheck();
+	status_t status = _AllocateBitmap(iconSize);
 	if (status != B_OK)
 		return status;
 
@@ -124,6 +125,11 @@ IconView::SetIcon(const BBitmap* icon)
 		fDrawIcon = false;
 		return B_OK;
 	}
+
+	free(fIconData);
+	fIconData = NULL;
+	fIconDataSize = 0;
+	fIconPath.Unset();
 
 	delete fIconBitmap;
 	fIconBitmap = new BBitmap(icon);
@@ -167,11 +173,53 @@ IconView::Draw(BRect area)
 }
 
 
+void
+IconView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED && fIconSize != (icon_size)-1
+		&& fIconBitmap != NULL && fIconBitmap->Bounds().Size()
+			!= be_control_look->ComposeIconSize(fIconSize)) {
+		// the icon size follows the user interface scale: draw it again
+		// from where it came from, shown or hidden as it was
+		bool drawIcon = fDrawIcon;
+		status_t status = B_ERROR;
+		if (fIconData != NULL)
+			status = SetIcon(fIconData, fIconDataSize, fIconSize);
+		else if (fIconPath.InitCheck() == B_OK)
+			status = SetIcon(fIconPath, fIconSize);
+		if (status == B_OK)
+			fDrawIcon = drawIcon;
+	}
+
+	BView::MessageReceived(message);
+}
+
+
 status_t
 IconView::InitCheck() const
 {
 	if (fIconBitmap == NULL)
 		return B_NO_MEMORY;
+
+	return fIconBitmap->InitCheck();
+}
+
+
+status_t
+IconView::_AllocateBitmap(icon_size iconSize)
+{
+	// The size of an icon size follows the user interface scale.
+	BSize size = be_control_look->ComposeIconSize(iconSize);
+	if (fIconBitmap == NULL || fIconBitmap->Bounds().Size() != size) {
+		BBitmap* bitmap = new(nothrow) BBitmap(BRect(BPoint(0, 0), size),
+			B_RGBA32);
+		if (bitmap == NULL)
+			return B_NO_MEMORY;
+
+		delete fIconBitmap;
+		fIconBitmap = bitmap;
+	}
+	fIconSize = iconSize;
 
 	return fIconBitmap->InitCheck();
 }

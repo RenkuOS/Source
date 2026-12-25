@@ -122,7 +122,7 @@ LookAndFeelSettingsView::LookAndFeelSettingsView(const char* name)
 
 	BView* arrowStyleView;
 	arrowStyleView = BLayoutBuilder::Group<>()
-		.AddGroup(B_VERTICAL, 1)
+		.AddGroup(B_VERTICAL, ui_scale())
 			.Add(new BStringView("single", B_TRANSLATE("Single:")))
 			.Add(fArrowStyleSingle)
 			.AddStrut(B_USE_DEFAULT_SPACING)

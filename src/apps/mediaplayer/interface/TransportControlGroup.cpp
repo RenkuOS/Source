@@ -54,6 +54,18 @@ enum {
 #define kPositionFactor	3000
 
 
+/*!	The height of the button symbols: picked from the system font size at
+	100%, uneven so that the pointy shapes have their middle on a pixel, then
+	scaled, so that they look as at 100%.
+*/
+static float
+symbol_height(float scale)
+{
+	const float height100 = int(be_plain_font->Size() / ui_scale() / 1.33) | 1;
+	return roundf(height100 * ui_scale() * scale);
+}
+
+
 TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 		bool usePeakView, bool useWindButtons)
 	:
@@ -73,10 +85,7 @@ TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 	fSymbolScale(1.0f),
 	fLastEnabledButtons(0)
 {
-	// Pick a symbol size based on the current system font size, but make
-	// sure the size is uneven, so the pointy shapes have their middle on
-	// a pixel instead of between two pixels.
-	float symbolHeight = int(be_plain_font->Size() / 1.33) | 1;
+	float symbolHeight = symbol_height(1.0f);
 
 	BGroupView* seekGroup = new BGroupView(B_HORIZONTAL, 0);
 	fSeekLayout = seekGroup->GroupLayout();
@@ -177,7 +186,9 @@ TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 	GroupLayout()->AddView(controlGroup);
 	fControlLayout = controlGroup->GroupLayout();
 	fControlLayout->AddView(buttonGroup, 0.6f);
-	fControlLayout->AddItem(BSpaceLayoutItem::CreateHorizontalStrut(5));
+	// 5 pixels at 100%, as many at the scale as a scale change makes it
+	fControlLayout->AddItem(
+		BSpaceLayoutItem::CreateHorizontalStrut(5 * ui_scale()));
 	fControlLayout->AddView(fMute);
 	fControlLayout->AddView(fVolumeSlider);
 	if (fPeakView != NULL)
@@ -190,7 +201,7 @@ TransportControlGroup::TransportControlGroup(BRect frame, bool useSkipButtons,
 	if (hInset < 0.0f)
 		hInset = 0.0f;
 
-	fSeekLayout->SetInsets(0, hInset, 5, 0);
+	fSeekLayout->SetInsets(0, hInset, 5 * ui_scale(), 0);
 	fControlLayout->SetInsets(inset, hInset, inset, inset);
 
 	BSize size = fControlLayout->MinSize();
@@ -530,6 +541,31 @@ TransportControlGroup::SetDisabledString(const char* string)
 
 
 void
+TransportControlGroup::FontsUpdated()
+{
+	// The symbols and the seek slider's font were sized from the plain font
+	// when they were made.
+	BFont font(be_plain_font);
+	font.SetSize(font.Size() * 0.75f);
+	fSeekSlider->SetFont(&font);
+
+	float scale = fSymbolScale;
+	fSymbolScale = 0.0f;
+	SetSymbolScale(scale);
+
+	// the seek slider's right inset as when it was made
+	float left, top, right, bottom;
+	fSeekLayout->GetInsets(&left, &top, &right, &bottom);
+	fSeekLayout->SetInsets(left, top, 5 * ui_scale(), bottom);
+
+	BSize size = fControlLayout->MinSize();
+	size.width *= 3;
+	size.height = B_SIZE_UNSET;
+	fControlLayout->SetExplicitMaxSize(size);
+}
+
+
+void
 TransportControlGroup::SetSymbolScale(float scale)
 {
 	if (scale == fSymbolScale)
@@ -546,7 +582,7 @@ TransportControlGroup::SetSymbolScale(float scale)
 	if (fDurationView != NULL)
 		fDurationView->SetSymbolScale(scale);
 
-	float symbolHeight = int(scale * be_plain_font->Size() / 1.33) | 1;
+	float symbolHeight = symbol_height(scale);
 
 	if (fSkipBack != NULL)
 		fSkipBack->SetSymbol(_CreateSkipBackwardsShape(symbolHeight));
