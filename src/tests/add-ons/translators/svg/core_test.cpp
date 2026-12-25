@@ -353,6 +353,155 @@ TestReferences()
 }
 
 
+// Every character is a square half as wide as the font is high, bold ones are
+// as high as the font. There is no "?".
+class SquareFont : public SVGCore::FontSource {
+public:
+	virtual void GetHeight(const Font&, float* ascent, float* descent)
+	{
+		*ascent = 1;
+		*descent = 0;
+	}
+
+	virtual bool GetGlyph(const Font& font, uint32_t code,
+		SVGCore::Glyph* glyph)
+	{
+		fCalls++;
+		if (code == '?' || code >= 0x20000)
+			return false;
+		fLast = font.families;
+		fLast += font.italic ? "/italic" : "";
+		const float height = font.weight >= 600 ? 1 : 0.5;
+		glyph->advance = 0.5;
+		if (code != ' ') {
+			glyph->commands = "MLLLZ";
+			glyph->points = { 0, 0, 0.5, 0, 0.5, -height, 0, -height };
+		}
+		return true;
+	}
+
+	std::string fLast;
+	int fCalls = 0;
+};
+
+
+// Draws the text on 12 x 4 pixels, and compares what is covered: "#" is a
+// character, one column for one pixel, in the rows 1 and 3.
+static void
+CheckText(const char* text, const char* upper, const char* lower,
+	const char* font = NULL)
+{
+	std::string svg("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" "
+		"height=\"4\">");
+	svg += std::string(text) + "</svg>";
+	SVGCore::Image image;
+	SquareFont fonts;
+	SVGCore::Status status = SVGCore::Render(svg.c_str(), svg.size(), &image,
+		false, &fonts);
+	Check(status == SVGCore::kOk && image.width == 12, text);
+	if (status != SVGCore::kOk)
+		return;
+	std::string rows[2];
+	for (int i = 0; i < 2; i++) {
+		for (int x = 0; x < 12; x++) {
+			rows[i] += image.pixels[(i * 2 + 1) * image.stride + x * 4 + 3]
+				> 127 ? '#' : '.';
+		}
+	}
+	if (rows[0] != upper || rows[1] != lower
+		|| (font != NULL && fonts.fLast != font)) {
+		sFailures++;
+		fprintf(stderr, "FAIL: %s: got %s %s %s\n", text, rows[0].c_str(),
+			rows[1].c_str(), fonts.fLast.c_str());
+	}
+}
+
+
+static void
+TestText()
+{
+	const char* none = "............";
+	CheckText("<text x='1' y='4' font-size='2'>a b</text>", none,
+		".#.#........");
+	CheckText("<text x='1' y='4' font-size='4'>a</text>", none,
+		".##.........");
+	CheckText("<text x='1' y='4' font-size='4' font-weight='bold'>a</text>",
+		".##.........", ".##.........");
+
+	// where the size can be
+	CheckText("<g font-size='4'><text x='1' y='4'>a</text></g>", none,
+		".##.........");
+	CheckText("<text x='1' y='4' style='font-size:4px'>a</text>", none,
+		".##.........");
+	CheckText("<style>.b{font-size:4px;font-family:Mono}</style>"
+		"<text class='b' x='1' y='4'>a</text>", none, ".##.........", "Mono");
+	CheckText("<text x='1' y='4' style='font:italic 4px/2 Mono, serif'>a"
+		"</text>", none, ".##.........", "Mono, serif/italic");
+	CheckText("<g font-size='2'><text y='4' x='1em'><tspan font-size='200%'>a"
+		"</tspan></text></g>", none, "..##........");
+
+	// an anchor is that of all runs, up to the next position
+	CheckText("<text x='6' y='4' font-size='2' text-anchor='middle'>ab</text>",
+		none, ".....##.....");
+	CheckText("<text x='12' y='4' font-size='2' text-anchor='end'>a"
+		"<tspan>b</tspan><tspan>c</tspan></text>", none, ".........###");
+	CheckText("<text x='6' y='4' font-size='2' text-anchor='end'>a"
+		"<tspan x='10'>b</tspan></text>", none, ".....#...#..");
+	CheckText("<text y='4' font-size='2' text-anchor='end'><tspan x='4'>"
+		"<tspan>a</tspan>b</tspan><tspan x='9' dx='1'>c</tspan></text>", none,
+		"..##.....#..");
+	CheckText("<text x='1' y='2' font-size='2'>a<tspan x='3' dy='1em'>b"
+		"</tspan></text>", ".#..........", "...#........");
+
+	// spaces between runs stay, those at the ends go
+	CheckText("<text x='1' y='4' font-size='2'>\n a <tspan>b</tspan> "
+		"<tspan> c</tspan> </text>", none, ".#.#.#......");
+
+	// characters by number, in UTF-8, missing, and broken ones
+	CheckText("<text x='1' y='4' font-size='2'>&#x20ac;&#65;\xe2\x82\xac?b"
+		"\xff</text>", none, ".####.......");
+	CheckText("<text x='1' y='4' font-size='2' fill='none' stroke='red' "
+		"stroke-width='1'>a</text>", none, "###.........");
+	CheckText("<text x='2' y='4' font-size='8' fill='none' stroke='red' "
+		"stroke-width='2'>a</text>", ".##..##.....", ".######.....");
+
+	// a long text is refused
+	std::string text("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" "
+		"height=\"9\"><text>");
+	text += std::string(2000000, 'a') + "</text></svg>";
+	SVGCore::Image image;
+	SquareFont fonts;
+	Check(SVGCore::Render(text.c_str(), text.size(), &image, false, &fonts)
+		== SVGCore::kTooLarge, "a text of two million characters");
+
+	// many different characters, which the font has or not
+	for (int i = 1; i <= 2; i++) {
+		text = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" "
+			"height=\"9\"><text>";
+		for (int j = 0; j < 50000; j++)
+			text += "&#" + std::to_string(i * 0x10000 + j) + ";";
+		text += "</text></svg>";
+		fonts.fCalls = 0;
+		Check(SVGCore::Render(text.c_str(), text.size(), &image, false, &fonts)
+			== SVGCore::kTooLarge && fonts.fCalls < 10000,
+			"many different characters");
+	}
+
+	// one font for each text, and more texts than fit in 16 bits
+	for (int i = 0; i < 2; i++) {
+		text = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" "
+			"height=\"9\">";
+		for (int j = 0; j < 70000; j++) {
+			text += "<text font-family='f" + std::to_string(i == 0 ? j : 0)
+				+ "'>a</text>";
+		}
+		text += "</svg>";
+		Check(SVGCore::Render(text.c_str(), text.size(), &image, false, &fonts)
+			== (i == 0 ? SVGCore::kTooLarge : SVGCore::kOk), "many fonts or texts");
+	}
+}
+
+
 // The layers of groups and effects, and what is drawn, are limited, too.
 static void
 TestLayers()
@@ -450,6 +599,7 @@ main()
 	TestNestings();
 	TestBrokenDocuments();
 	TestReferences();
+	TestText();
 	TestLayers();
 	TestInvalid();
 

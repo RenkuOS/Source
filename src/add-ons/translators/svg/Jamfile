@@ -87,6 +87,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 				SVGMain.cpp
 				SVGTranslator.cpp
 				SVGCore.cpp
+				SVGText.cpp
+				FontSource.cpp
 				ConfigView.cpp
 				: be translation
 					[ MultiArchDefaultGristFiles libtranslatorsutils.a ]

@@ -7,6 +7,7 @@
  */
 
 #include "SVGCore.h"
+#include "SVGText.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -48,7 +49,8 @@ Image::~Image()
 
 
 Status
-Render(const void* data, size_t size, Image* image, bool headerOnly)
+Render(const void* data, size_t size, Image* image, bool headerOnly,
+	FontSource* fonts)
 {
 	if (image == NULL || data == NULL || size == 0)
 		return kInvalidData;
@@ -63,6 +65,7 @@ Render(const void* data, size_t size, Image* image, bool headerOnly)
 
 	std::lock_guard<std::mutex> lock(sRenderMutex);
 	svgNodeBudget = kMaxNodes;
+	UseFontSource(fonts);
 
 	Status status = kRenderFailed;
 	tvg::Picture* picture = NULL;

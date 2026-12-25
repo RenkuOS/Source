@@ -12,6 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string>
+#include <vector>
+
 
 namespace SVGCore {
 
@@ -46,10 +49,38 @@ private:
 	Image& operator=(const Image&);
 };
 
+// All sizes are relative to that of the font, and y points down from the
+// baseline.
+struct Glyph {
+	// one of M(ove), L(ine), C(urve), and Z (close), which take 1, 1, 3, and 0
+	// points of two values each
+	std::string			commands;
+	std::vector<float>	points;
+	float				advance;
+};
+
+class FontSource {
+public:
+	struct Font {
+		// as in CSS: names with commas between them, maybe in quotes
+		const char*		families;
+		int				weight;
+		bool			italic;
+	};
+
+	virtual				~FontSource() {}
+
+	virtual void		GetHeight(const Font& font, float* ascent,
+							float* descent) = 0;
+	virtual bool		GetGlyph(const Font& font, uint32_t code,
+							Glyph* glyph) = 0;
+};
+
 // Renders an SVG document to a newly allocated RGBA32 buffer. When headerOnly
 // is true, only the dimensions are filled in and no pixel buffer is allocated.
+// Text is left out when there are no fonts.
 Status Render(const void* data, size_t size, Image* image,
-	bool headerOnly = false);
+	bool headerOnly = false, FontSource* fonts = NULL);
 
 } // namespace SVGCore
 
