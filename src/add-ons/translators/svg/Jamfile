@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators svg ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+SubDirHdrs [ FDirName $(SUBDIR) thorvg ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg inc ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg src common ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg src renderer ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg src renderer cpu_engine ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg src modules ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg src modules svg ] ;
+SubDirSysHdrs [ FDirName $(SUBDIR) thorvg src modules raw ] ;
+
+AddResources SVGTranslator : SVGTranslator.rdef ;
+
+local thorvgCommon =
+	tvgArray.cpp
+	tvgCompressor.cpp
+	tvgMath.cpp
+	tvgStr.cpp
+;
+local thorvgRaw =
+	tvgRawLoader.cpp
+;
+local thorvgSvg =
+	tvgSvgBuilder.cpp
+	tvgSvgCssStyle.cpp
+	tvgSvgLoader.cpp
+	tvgSvgPath.cpp
+	tvgSvgUtil.cpp
+	tvgXmlParser.cpp
+;
+local thorvgCpu =
+	tvgSwBlendOp.cpp
+	tvgSwFill.cpp
+	tvgSwImage.cpp
+	tvgSwMemPool.cpp
+	tvgSwPostEffect.cpp
+	tvgSwRaster.cpp
+	tvgSwRasterCore.cpp
+	tvgSwRasterSimd.cpp
+	tvgSwRenderer.cpp
+	tvgSwRle.cpp
+	tvgSwShape.cpp
+	tvgSwStroke.cpp
+	tvgSwUtil.cpp
+;
+local thorvgRenderer =
+	tvgAccessor.cpp
+	tvgAnimation.cpp
+	tvgCanvas.cpp
+	tvgFill.cpp
+	tvgInitializer.cpp
+	tvgLoaderMgr.cpp
+	tvgPaint.cpp
+	tvgPicture.cpp
+	tvgRender.cpp
+	tvgSaver.cpp
+	tvgScene.cpp
+	tvgShape.cpp
+	tvgTaskScheduler.cpp
+	tvgText.cpp
+;
+local thorvgSources =
+	$(thorvgCommon)
+	$(thorvgRaw)
+	$(thorvgSvg)
+	$(thorvgCpu)
+	$(thorvgRenderer)
+;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		# ThorVG 1.1.4 needs C++14, and gcc 2 cannot build it
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			# -fwrapv: the rasterizer relies on wrapping coordinates
+			SubDirC++Flags -DTVG_STATIC -fwrapv ;
+			# ThorVG brings its own global operator new and delete. They use
+			# malloc() and free(), like those of libstdc++, so it does not
+			# matter which of the two a program ends up with.
+			StaticLibrary [ MultiArchDefaultGristFiles libthorvg.a ] :
+				$(thorvgSources)
+			;
+			Translator [ MultiArchDefaultGristFiles SVGTranslator ] :
+				SVGMain.cpp
+				SVGTranslator.cpp
+				SVGCore.cpp
+				ConfigView.cpp
+				: be translation
+					[ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+					[ MultiArchDefaultGristFiles libthorvg.a ]
+					[ TargetLibstdc++ ] localestub
+				: true
+			;
+			SEARCH on [ FGristFiles $(thorvgCommon) ]
+				= [ FDirName $(SUBDIR) thorvg src common ] ;
+			SEARCH on [ FGristFiles $(thorvgRaw) ]
+				= [ FDirName $(SUBDIR) thorvg src modules raw ] ;
+			SEARCH on [ FGristFiles $(thorvgSvg) ]
+				= [ FDirName $(SUBDIR) thorvg src modules svg ] ;
+			SEARCH on [ FGristFiles $(thorvgCpu) ]
+				= [ FDirName $(SUBDIR) thorvg src renderer cpu_engine ] ;
+			SEARCH on [ FGristFiles $(thorvgRenderer) ]
+				= [ FDirName $(SUBDIR) thorvg src renderer ] ;
+		}
+	}
+}
+
+DoCatalogs SVGTranslator :
+	x-vnd.Haiku-SVGTranslator
+	:
+	SVGMain.cpp
+	SVGTranslator.cpp
+	ConfigView.cpp
+;
