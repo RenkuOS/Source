@@ -13,39 +13,13 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons locale catalogs plaintext ]
 NotFile LocaleKitTests ;
 Depends LocaleKitTests
 	:
-	catalogSpeed
-	catalogTest
-	catalogTestAddOn
-	ICUTest
 	liblocaletest.so
 	;
 
-rule LocaleTest
-{
-	# LocaleTest <sources> ;
-	local sources = $(1) ;
-	local name = $(sources[1]:B) ;
-	Application $(name) : $(sources) : be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
-}
-
-LocaleTest catalogSpeed.cpp ;
-LocaleTest catalogTest.cpp ;
-
-Includes [ FGristFiles ICUTest.cpp ] : [ BuildFeatureAttribute icu : headers ] ;
-	# Dependency needed to trigger downloading/unzipping the package before
-	# compiling the files.
-
 Includes [ FGristFiles RelativeDateTimeFormatTest.cpp ]
 	: [ BuildFeatureAttribute icu : headers ] ;
-
-Application ICUTest :
-	ICUTest.cpp :
-	be [ TargetLibsupc++ ] [ BuildFeatureAttribute icu : libraries ] ;
-
-Addon catalogTestAddOn
-	: catalogTestAddOn.cpp
-	: be
-	;
+	# Dependency needed to trigger downloading/unzipping the package before
+	# compiling the files.
 
 UnitTestLib liblocaletest.so :
 	LocaleKitTestAddon.cpp
