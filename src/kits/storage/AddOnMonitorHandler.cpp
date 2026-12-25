@@ -154,9 +154,17 @@ AddOnMonitorHandler::AddAddOnDirectories(const char* leafPath)
 		BDirectory directory;
 		node_ref nodeRef;
 		BPath path;
-		if (find_directory(addOnDirectories[i], &path) == B_OK
-			&& path.Append(leafPath) == B_OK
-			&& directory.SetTo(path.Path()) == B_OK
+		if (find_directory(addOnDirectories[i], &path) != B_OK
+			|| path.Append(leafPath) != B_OK) {
+			continue;
+		}
+
+		// Only a directory that exists can be watched, so create a missing
+		// one: otherwise add-ons put there later would only be found after
+		// a restart. This fails for the read-only packaged directories.
+		create_directory(path.Path(), 0755);
+
+		if (directory.SetTo(path.Path()) == B_OK
 			&& directory.GetNodeRef(&nodeRef) == B_OK) {
 			status_t result = this->AddDirectory(&nodeRef);
 			if (result != B_OK)
