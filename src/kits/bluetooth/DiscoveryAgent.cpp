@@ -50,7 +50,9 @@ DiscoveryAgent::StartInquiry(uint32 accessCode, DiscoveryListener* listener,
 	CALLED();
     size_t size;
 
-	if (fMessenger == NULL)
+	// asked for each time: the server may have been restarted since
+	BMessenger messenger(BLUETOOTH_SIGNATURE);
+	if (!messenger.IsValid())
 		return B_ERROR;
 
 	if (secs < 1 || secs > 61 )
@@ -89,7 +91,7 @@ DiscoveryAgent::StartInquiry(uint32 accessCode, DiscoveryListener* listener,
 	request.AddInt16("eventExpected",  HCI_EVENT_INQUIRY_COMPLETE);
 
 
-	if (fMessenger->SendMessage(&request, listener) == B_OK)
+	if (messenger.SendMessage(&request, listener) == B_OK)
 		return B_OK;
 
 	return B_ERROR;
@@ -102,8 +104,9 @@ DiscoveryAgent::CancelInquiry(DiscoveryListener* listener)
 	CALLED();
     size_t size;
 
-    if (fMessenger == NULL)
-    	return B_ERROR;
+	BMessenger messenger(BLUETOOTH_SIGNATURE);
+	if (!messenger.IsValid())
+		return B_ERROR;
 
     void* cancelInquiryCommand = NULL;
     uint8 bt_status = BT_ERROR;
@@ -120,7 +123,9 @@ DiscoveryAgent::CancelInquiry(DiscoveryListener* listener)
     request.AddInt16("opcodeExpected",
 		PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY_CANCEL));
 
-    if (fMessenger->SendMessage(&request, &reply) == B_OK) {
+	// a controller that does not answer must not block the caller for good
+	if (messenger.SendMessage(&request, &reply, B_INFINITE_TIMEOUT, 5000000)
+			== B_OK) {
         if (reply.FindUInt8("status", &bt_status ) == B_OK ) {
 			return bt_status;
 		}
@@ -142,14 +147,12 @@ DiscoveryAgent::DiscoveryAgent(LocalDevice* ld)
 {
 	CALLED();
 	fLocalDevice = ld;
-	fMessenger = _RetrieveBluetoothMessenger();
 }
 
 
 DiscoveryAgent::~DiscoveryAgent()
 {
 	CALLED();
-	delete fMessenger;
 }
 
 

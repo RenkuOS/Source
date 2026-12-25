@@ -3,15 +3,18 @@
  * All rights reserved. Distributed under the terms of the MIT License.
  */
 #include <stdio.h>
+#include <string.h>
 
 #include <Alert.h>
 #include <Catalog.h>
 #include <MessageRunner.h>
 #include <Roster.h>
+#include <bluetoothserver_p.h>
 #include <private/interface/AboutWindow.h>
 
 #include "BluetoothMain.h"
 #include "BluetoothWindow.h"
+#include "DeviceWindow.h"
 #include "defs.h"
 
 
@@ -70,7 +73,13 @@ BluetoothApplication::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case kMsgAddToRemoteList:
-			fWindow->PostMessage(message);
+		case kMsgDeviceForgotten:
+			// fails when the window is not there, or not any more
+			fWindow.SendMessage(message);
+			break;
+
+		case BT_MSG_SHOW_DEVICE:
+			_ShowDevice(message);
 			break;
 
 		case 'Xtmp':
@@ -79,8 +88,10 @@ BluetoothApplication::MessageReceived(BMessage* message)
 				BMessageRunner::StartSending(be_app_messenger,
 					new BMessage('Xtmp'), 2 * 1000000, 1);
 			} else {
-				fWindow = new BluetoothWindow(BRect(100, 100, 750, 420));
-				fWindow->Show();
+				BluetoothWindow* window
+					= new BluetoothWindow(BRect(100, 100, 750, 420));
+				window->Show();
+				fWindow = BMessenger(window);
 			}
 			break;
 
@@ -88,6 +99,32 @@ BluetoothApplication::MessageReceived(BMessage* message)
 			BApplication::MessageReceived(message);
 			break;
 	}
+}
+
+
+/*!	Opens the window of a device, from the Deskbar or a double click in the
+	list; one window per device.
+*/
+void
+BluetoothApplication::_ShowDevice(BMessage* message)
+{
+	const char* address;
+	if (message->FindString("address", &address) != B_OK)
+		return;
+
+	// The windows are only sent messages: one may be closing, or busy.
+	BMessenger window;
+	fDeviceWindows.FindMessenger(address, &window);
+	if (window.SendMessage(kMsgShowDeviceWindow) != B_OK) {
+		DeviceWindow* deviceWindow = new DeviceWindow(address);
+		deviceWindow->Show();
+		window = BMessenger(deviceWindow);
+		fDeviceWindows.RemoveName(address);
+		fDeviceWindows.AddMessenger(address, window);
+	}
+
+	if (strcmp(message->GetString("action", ""), "audio output") == 0)
+		window.SendMessage(kMsgUseAsAudioOutput);
 }
 
 

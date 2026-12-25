@@ -39,7 +39,6 @@ protected:
 	LocalDevice*		fDevice;
 	BCheckBox*			fAuthentication;
 	BCheckBox*			fDiscoverable;
-	BCheckBox*			fVisible;
 	BluetoothDeviceView* fDeviceView;
 	uint8 fScanMode;
 

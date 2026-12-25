@@ -17,7 +17,6 @@
 #define UPDATE_DECORATOR 'updc'
 #define UPDATE_COLOR_SET 'upcs'
 
-#define SET_VISIBLE 		'sVis'
 #define SET_DISCOVERABLE 	'sDis'
 #define SET_AUTHENTICATION 	'sAth'
 
@@ -30,6 +29,8 @@ const uint32 kItemSpace = 7;
 
 static const uint32 kMsgAddToRemoteList = 'aDdL';
 static const uint32 kMsgRefresh = 'rFLd';
+// a device window forgot the device of "address" (string)
+static const uint32 kMsgDeviceForgotten = 'fGdv';
 
 static const int32 kMsgSetConnectionPolicy = 'sCpo';
 static const int32 kMsgSetDeviceClass = 'sDC0';

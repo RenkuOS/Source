@@ -154,7 +154,10 @@ DiscoveryListener::MessageReceived(BMessage* message)
 
 		case BT_MSG_INQUIRY_STARTED:
 			if (message->FindUInt8("status", &status) == B_OK) {
-				fRemoteDevicesList.MakeEmpty();
+				// an inquiry refused, as one already runs, takes nothing of
+				// what the running one found
+				if (status == BT_OK)
+					fRemoteDevicesList.MakeEmpty();
 				InquiryStarted(status);
 			}
 			break;
