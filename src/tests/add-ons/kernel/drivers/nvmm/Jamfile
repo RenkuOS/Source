@@ -28,3 +28,8 @@ SimpleTest libnvmm_preempt_race :
 SimpleTest libnvmm_irqchip_test :
 	h_irqchip_test.c
 ;
+
+SimpleTest libnvmm_hva_attach :
+	h_hva_attach.c
+	: libnvmm.so libbsd.so
+;

@@ -606,8 +606,12 @@ nvmm_hmapping_getvmobj(struct nvmm_machine *mach, uintptr_t hva, size_t size,
 			continue;
 		}
 		if (hva >= hmapping->hva &&
-		    hva + size <= hmapping->hva + hmapping->size) {
-			*off = hva - hmapping->hva;
+		    size <= hmapping->size &&
+		    (hva - hmapping->hva) <= hmapping->size - size) {
+			size_t delta = hva - hmapping->hva;
+			if ((size_t)hmapping->cache_offset > SIZE_MAX - delta)
+				return NULL;
+			*off = (size_t)hmapping->cache_offset + delta;
 			return hmapping->vmobj;
 		}
 	}
@@ -686,9 +690,12 @@ nvmm_hmapping_alloc(struct nvmm_machine *mach)
 static void
 nvmm_hmapping_free(struct nvmm_hmapping *hmapping)
 {
-	os_vmobj_rel(hmapping->vmobj);
+	if (hmapping->vmobj != NULL)
+		os_vmobj_rel(hmapping->vmobj);
 
 	hmapping->present = false;
+	hmapping->attached = false;
+	hmapping->cache_offset = 0;
 	hmapping->vmobj = NULL;
 }
 
@@ -705,8 +712,10 @@ nvmm_hmapping_unmap(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 			continue;
 		}
 
-		os_vmobj_unmap(os_curproc_map, hmapping->hva,
-		    hmapping->hva + hmapping->size, false);
+		if (!hmapping->attached) {
+			os_vmobj_unmap(os_curproc_map, hmapping->hva,
+			    hmapping->hva + hmapping->size, false);
+		}
 
 		nvmm_hmapping_free(hmapping);
 		return 0;
@@ -737,6 +746,8 @@ nvmm_hva_map(struct nvmm_owner *owner, struct nvmm_ioc_hva_map *args)
 		goto out;
 	}
 
+	hmapping->attached = false;
+	hmapping->cache_offset = 0;
 	hmapping->hva = args->hva;
 	hmapping->size = args->size;
 	hmapping->vmobj = os_vmobj_create(hmapping->size);
@@ -758,6 +769,65 @@ nvmm_hva_map(struct nvmm_owner *owner, struct nvmm_ioc_hva_map *args)
 out:
 	nvmm_machine_put(mach);
 	return error;
+}
+
+static int
+nvmm_hva_attach(struct nvmm_owner *owner, struct nvmm_ioc_hva_map *args)
+{
+#if defined(__HAIKU__)
+	struct nvmm_machine *mach;
+	struct nvmm_hmapping *hmapping;
+	voff_t cache_off = 0;
+	size_t i;
+	uintptr_t hva_end;
+	int error;
+
+	error = nvmm_machine_get(owner, args->machid, &mach, true);
+	if (error)
+		return error;
+
+	error = nvmm_hmapping_validate(mach, args->hva, args->size);
+	if (error)
+		goto out;
+
+	/* Reject any overlap (including exact containment) for attached areas. */
+	hva_end = args->hva + args->size;
+	for (i = 0; i < NVMM_MAX_HMAPPINGS; i++) {
+		if (!mach->hmap[i].present)
+			continue;
+		if (args->hva < mach->hmap[i].hva + mach->hmap[i].size &&
+		    hva_end > mach->hmap[i].hva) {
+			error = EEXIST;
+			goto out;
+		}
+	}
+
+	hmapping = nvmm_hmapping_alloc(mach);
+	if (hmapping == NULL) {
+		error = ENOBUFS;
+		goto out;
+	}
+
+	hmapping->hva = args->hva;
+	hmapping->size = args->size;
+	hmapping->attached = true;
+	hmapping->vmobj = os_vmobj_attach_user(os_curproc_map, args->hva,
+	    args->size, &cache_off);
+	if (hmapping->vmobj == NULL) {
+		nvmm_hmapping_free(hmapping);
+		error = EACCES;
+		goto out;
+	}
+	hmapping->cache_offset = cache_off;
+
+out:
+	nvmm_machine_put(mach);
+	return error;
+#else
+	(void)owner;
+	(void)args;
+	return EOPNOTSUPP;
+#endif
 }
 
 static int
@@ -988,6 +1058,8 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_gpa_unmap(owner, data);
 	case NVMM_IOC_HVA_MAP:
 		return nvmm_hva_map(owner, data);
+	case NVMM_IOC_HVA_ATTACH:
+		return nvmm_hva_attach(owner, data);
 	case NVMM_IOC_HVA_UNMAP:
 		return nvmm_hva_unmap(owner, data);
 	case NVMM_IOC_CTL:

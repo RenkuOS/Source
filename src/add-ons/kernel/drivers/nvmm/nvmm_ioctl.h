@@ -157,5 +157,6 @@ struct nvmm_ioc_ctl {
 #define NVMM_IOC_HVA_MAP		_IOW ('N', 13, struct nvmm_ioc_hva_map)
 #define NVMM_IOC_HVA_UNMAP		_IOW ('N', 14, struct nvmm_ioc_hva_unmap)
 #define NVMM_IOC_CTL			_IOW ('N', 20, struct nvmm_ioc_ctl)
+#define NVMM_IOC_HVA_ATTACH		_IOW ('N', 41, struct nvmm_ioc_hva_map)
 
 #endif /* _NVMM_IOCTL_H_ */
