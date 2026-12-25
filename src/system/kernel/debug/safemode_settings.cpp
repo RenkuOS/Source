@@ -45,6 +45,9 @@ get_option_from_kernel_args(kernel_args* args, const char* settingsName,
 	// we might not have a working heap yet. So we do very limited parsing
 	// ourselves.
 	int32 parameterLevel = 0;
+	status_t status = B_NAME_NOT_FOUND;
+	size_t bufferSize = *_bufferSize;
+	size_t matchedLength = 0;
 
 	while (*settings != '\0') {
 		// find end of line
@@ -126,24 +129,25 @@ get_option_from_kernel_args(kernel_args* args, const char* settingsName,
 
 		if (nameStart != NULL && size_t(nameEnd - nameStart) == parameterLength
 			&& strncmp(parameter, nameStart, parameterLength) == 0) {
-			if (valueStart == NULL)
-				return B_NAME_NOT_FOUND;
-
-			size_t length = valueEnd - valueStart;
-			if (*_bufferSize > 0) {
-				size_t toCopy = std::min(length, *_bufferSize - 1);
-				memcpy(buffer, valueStart, toCopy);
-				buffer[toCopy] = '\0';
+			if (valueStart == NULL) {
+				status = B_NAME_NOT_FOUND;
+			} else {
+				matchedLength = valueEnd - valueStart;
+				if (bufferSize > 0) {
+					size_t toCopy = std::min(matchedLength, bufferSize - 1);
+					memcpy(buffer, valueStart, toCopy);
+					buffer[toCopy] = '\0';
+				}
+				status = B_OK;
 			}
-
-			*_bufferSize = length;
-			return B_OK;
 		}
 
 		settings = nextLine;
 	}
 
-	return B_NAME_NOT_FOUND;
+	if (status == B_OK)
+		*_bufferSize = matchedLength;
+	return status;
 }
 
 
