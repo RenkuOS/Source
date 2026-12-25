@@ -25,6 +25,7 @@
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
 
+#include "LongSymLinkVolume.h"
 #include "StatableTest.h"
 
 
@@ -389,6 +390,7 @@ class EntryTest : public StatableTest {
 	CPPUNIT_TEST(BadLink_PathConstructor_ReturnsExpected);
 	CPPUNIT_TEST(CyclicLink_PathConstructor_ReturnsExpected);
 	CPPUNIT_TEST(TooLong_PathConstructor_ReturnsExpected);
+	CPPUNIT_TEST(LongLinkContents_PathConstructor_ReturnsNameTooLong);
 	CPPUNIT_TEST(Root_PathConstructor_ReturnsOk);
 	CPPUNIT_TEST(Boot_PathConstructor_ReturnsOk);
 	CPPUNIT_TEST(Null_PathConstructor_ReturnsBadValue);
@@ -1337,6 +1339,40 @@ public:
 
 		_ConstructorPathTest(tooLongEntry1, fuzzy_error(E2BIG, B_NAME_TOO_LONG), true);
 		_ConstructorPathTest(tooLongDir16, fuzzy_error(B_ERROR, B_NAME_TOO_LONG), true);
+	}
+
+	void LongLinkContents_PathConstructor_ReturnsNameTooLong()
+	{
+		// The link's contents don't fit into a path buffer.
+		LongSymLinkVolume volume;
+		CPPUNIT_ASSERT(volume.IsMounted());
+
+		// BEntry used to write a NUL at the link's length into a
+		// B_PATH_NAME_LENGTH buffer on the stack, so up to 3 KiB above it,
+		// into its callers' frames. Watch a buffer there.
+		volatile char canary[8192];
+		for (size_t i = 0; i < sizeof(canary); i++)
+			canary[i] = 0x55;
+		status_t result = _InitTraversed(volume.LinkPath());
+		CPPUNIT_ASSERT_EQUAL(B_NAME_TOO_LONG, result);
+		int changed = 0;
+		for (size_t i = 0; i < sizeof(canary); i++) {
+			if (canary[i] != 0x55)
+				changed++;
+		}
+		CPPUNIT_ASSERT_MESSAGE("BEntry wrote past its path buffer",
+			changed == 0);
+
+		// Not traversing the link still works.
+		BEntry entry;
+		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(volume.LinkPath()));
+		CPPUNIT_ASSERT(entry.IsSymLink());
+	}
+
+	static status_t __attribute__((noinline)) _InitTraversed(const char* path)
+	{
+		BEntry entry(path, true);
+		return entry.InitCheck();
 	}
 
 	void Root_PathConstructor_ReturnsOk()

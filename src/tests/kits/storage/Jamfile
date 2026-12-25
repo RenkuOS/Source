@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src tests kits storage ;
 AddSubDirSupportedPlatforms libbe_test ;
 
 UsePrivateHeaders storage ;
+UseBuildFeatureHeaders zlib ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits storage ] ;
 
 UnitTestLib libstoragetest.so
@@ -23,7 +24,7 @@ UnitTestLib libstoragetest.so
 		SymLinkTest.cpp
 		TestApp.cpp
 		# VolumeTest.cpp # gets stuck on TestApp destruction (Lock)
-	: be [ TargetLibstdc++ ]
+	: be [ BuildFeatureAttribute zlib : library ] [ TargetLibstdc++ ]
 ;
 
 # To run the tests some test files must be around.

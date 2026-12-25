@@ -659,6 +659,11 @@ BEntry::_SetTo(int dirFD, const char* path, bool traverse)
 			error = _kern_read_link(dirFD, leafName, tmpPath, &bufferSize);
 			if (error < 0)
 				return error;
+			if (bufferSize > B_PATH_NAME_LENGTH - 1) {
+				// The kernel returns the link's full length, which is
+				// longer than what it copied into tmpPath.
+				return B_NAME_TOO_LONG;
+			}
 			tmpPath[bufferSize] = '\0';
 			path = tmpPath;
 			// next round...
