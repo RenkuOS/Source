@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 Markdown Features
 
 A paragraph with bold, italic, strikethrough, inline code, and a link (https://example.com).

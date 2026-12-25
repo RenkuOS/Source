@@ -355,6 +355,10 @@ TestRoster(BTranslatorRoster& roster, const char* path)
 	binaryInput.Seek(0, SEEK_SET);
 	status = roster.Identify(&binaryInput, NULL, &plainInfo, 0, NULL, 0);
 	Check(status != B_OK, "Identify rejects binary data without a hint");
+	binaryInput.Seek(0, SEEK_SET);
+	status = roster.Identify(&binaryInput, NULL, &plainInfo, 0,
+		"text/markdown", 0);
+	Check(status != B_OK, "Identify rejects binary data with a hint");
 
 	plainInput.Seek(0, SEEK_SET);
 	status = roster.Identify(&plainInput, NULL, &plainInfo, 0, "text/markdown",
@@ -371,6 +375,14 @@ TestRoster(BTranslatorRoster& roster, const char* path)
 		CheckText(hintedText,
 			"Just some plain prose. Nothing to see here.\n",
 			"hinted input rendered as Markdown");
+
+		BMallocIO largeInput;
+		Fill(largeInput, std::string(16 * 1024 * 1024 + 1, 'x'));
+		BMallocIO largeOutput;
+		status = roster.Translate(&largeInput, &plainInfo, NULL, &largeOutput,
+			B_TRANSLATOR_TEXT);
+		Check(status == B_FILE_TOO_LARGE && largeOutput.BufferLength() == 0,
+			"input over 16 MiB is refused");
 	}
 
 	markdownInput.Seek(0, SEEK_SET);

@@ -37,6 +37,7 @@
 namespace {
 
 const size_t kIdentifyBufferSize = 4096;
+static const off_t kMaxInputSize = 16 * 1024 * 1024;
 
 const translation_format sInputFormats[] = {
 	{
@@ -381,8 +382,12 @@ MarkdownTranslator::Identify(BPositionIO* inSource,
 
 		bool hinted = inFormat != NULL
 			&& inFormat->type == MARKDOWN_FILE_FORMAT;
-		if (!hinted && !MarkdownCore::LooksLikeText(buffer.data(), total))
+		// The hint may come from the file name only, so check the data, too.
+		// An empty file is fine with a hint.
+		if ((!hinted || total > 0)
+			&& !MarkdownCore::LooksLikeText(buffer.data(), total)) {
 			return B_NO_TRANSLATOR;
+		}
 
 		outInfo->type = MARKDOWN_FILE_FORMAT;
 		outInfo->group = B_TRANSLATOR_TEXT;
@@ -438,7 +443,7 @@ MarkdownTranslator::Translate(BPositionIO* inSource,
 		off_t end = inSource->Seek(0, SEEK_END);
 		if (start < 0 || end < start)
 			return start < 0 ? static_cast<status_t>(start) : B_ERROR;
-		if (static_cast<uint64_t>(end - start) > UINT_MAX)
+		if (end - start > kMaxInputSize)
 			return B_FILE_TOO_LARGE;
 		if (inSource->Seek(start, SEEK_SET) != start)
 			return B_ERROR;
