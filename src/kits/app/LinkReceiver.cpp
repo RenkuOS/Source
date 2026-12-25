@@ -455,25 +455,31 @@ err:
 status_t
 LinkReceiver::ReadRegion(BRegion* region)
 {
-	status_t status = Read(&region->fCount, sizeof(int32));
-	if (status >= B_OK && (region->fCount < 0
-			|| region->fCount > (int32)(INT32_MAX / sizeof(clipping_rect)))) {
-		region->MakeEmpty();
-		return B_BAD_DATA;
+	// Only store the count once the rectangles are read: a region whose
+	// count is larger than its data would overflow when it is copied.
+	int32 count;
+	clipping_rect bounds;
+	status_t status = Read(&count, sizeof(int32));
+	if (status >= B_OK && (count < 0
+			|| count > (int32)(INT32_MAX / sizeof(clipping_rect)))) {
+		status = B_BAD_DATA;
 	}
 	if (status >= B_OK)
-		status = Read(&region->fBounds, sizeof(clipping_rect));
+		status = Read(&bounds, sizeof(clipping_rect));
+	if (status >= B_OK && !region->_SetSize(count))
+		status = B_NO_MEMORY;
 	if (status >= B_OK) {
-		if (!region->_SetSize(region->fCount)) {
-			status = B_NO_MEMORY;
-		} else if (region->fCount > 0) {
-			status = Read(region->fData,
-				region->fCount * sizeof(clipping_rect));
-		}
-		if (status < B_OK)
-			region->MakeEmpty();
+		region->fBounds = bounds;
+		if (count > 0)
+			status = Read(region->fData, count * sizeof(clipping_rect));
 	}
-	return status;
+	if (status < B_OK) {
+		region->MakeEmpty();
+		return status;
+	}
+
+	region->fCount = count;
+	return B_OK;
 }
 
 
