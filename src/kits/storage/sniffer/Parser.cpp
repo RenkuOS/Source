@@ -1094,6 +1094,9 @@ Parser::ParseConjList()
 		if (count == 0)
 			throw new Err("Sniffer pattern error: missing expression", -1);
 	} catch (...) {
+		std::vector<DisjList*>::iterator i;
+		for (i = list->begin(); i != list->end(); i++)
+			delete *i;
 		delete list;
 		throw;
 	}

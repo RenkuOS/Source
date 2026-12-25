@@ -189,11 +189,15 @@ status_t
 AssociatedTypes::SetFileExtensions(const char *type, const BMessage *extensions)
 {
 	status_t err = type && extensions ? B_OK : B_BAD_VALUE;
-	if (!fHaveDoneFullBuild)
+	if (err != B_OK || !fHaveDoneFullBuild)
 		return err;
 
+	// The table is built with lowercase types
+	std::string lowerType = BPrivate::Storage::to_lower(type);
+	type = lowerType.c_str();
+
 	std::set<std::string> oldExtensions;
-	std::set<std::string> &newExtensions = fFileExtensions[type];
+	std::set<std::string> &newExtensions = fFileExtensions[lowerType];
 	// Make a copy of the previous extensions
 	if (!err) {
 		oldExtensions = newExtensions;
@@ -204,11 +208,14 @@ AssociatedTypes::SetFileExtensions(const char *type, const BMessage *extensions)
 		newExtensions.clear();
 		const char *extension;
 		for (int32 i = 0;
-			   extensions->FindString(kTypesField, i, &extension) == B_OK;
+			   extensions->FindString(kExtensionsField, i, &extension) == B_OK;
 			     i++)
 		{
-			newExtensions.insert(extension);
-			AddAssociatedType(extension, type);
+			std::string extStr = PrepExtension(extension);
+			if (extStr.length() > 0) {
+				newExtensions.insert(extStr);
+				AddAssociatedType(extStr.c_str(), type);
+			}
 		}
 
 		// Remove any extensions that are still associated from the list
@@ -228,6 +235,10 @@ AssociatedTypes::SetFileExtensions(const char *type, const BMessage *extensions)
 		{
 			RemoveAssociatedType(i->c_str(), type);
 		}
+
+		// Don't keep an empty entry for a type without extensions
+		if (newExtensions.empty())
+			fFileExtensions.erase(lowerType);
 	}
 	return err;
 }
@@ -319,8 +330,15 @@ AssociatedTypes::RemoveAssociatedType(const char *extension, const char *type)
 		extStr = PrepExtension(extension);
 		err = extStr.length() > 0 ? B_OK : B_BAD_VALUE;
 	}
-	if (!err)
-		fAssociatedTypes[extension].erase(type);
+	if (!err) {
+		std::map<std::string, std::set<std::string> >::iterator i
+			= fAssociatedTypes.find(extStr);
+		if (i != fAssociatedTypes.end()) {
+			i->second.erase(type);
+			if (i->second.empty())
+				fAssociatedTypes.erase(i);
+		}
+	}
 	return err;
 }
 
