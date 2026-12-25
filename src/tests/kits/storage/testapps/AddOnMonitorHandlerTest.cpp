@@ -306,6 +306,56 @@ test_touch_shadowed()
 }
 
 
+static void
+remove_leaf_directories(const char* leaf)
+{
+	const directory_which directories[] = {
+		B_USER_NONPACKAGED_ADDONS_DIRECTORY,
+		B_SYSTEM_NONPACKAGED_ADDONS_DIRECTORY,
+	};
+	for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]);
+			i++) {
+		BPath path;
+		if (find_directory(directories[i], &path) != B_OK
+			|| path.Append(leaf) != B_OK) {
+			continue;
+		}
+		BEntry entry(path.Path());
+		if (entry.Exists())
+			remove_recursively(entry);
+	}
+}
+
+
+static void
+test_missing_folder()
+{
+	start("missing_folder");
+
+	const char* leaf = "add-on-monitor-test";
+	remove_leaf_directories(leaf);
+	sHandler->AddAddOnDirectories(leaf);
+
+	BPath path;
+	find_directory(B_USER_NONPACKAGED_ADDONS_DIRECTORY, &path);
+	path.Append(leaf);
+	path.Append("addon");
+	BFile(path.Path(), B_CREATE_FILE | B_READ_WRITE);
+	struct timeval times[2] = {{0, 0}, {0, 0}};
+	gettimeofday(&times[0], NULL);
+	times[0].tv_sec -= 60;
+	times[1] = times[0];
+	utimes(path.Path(), times);
+
+	pulse();
+	expect("add-on in a folder that did not exist",
+		"created ?/addon, enabled ?/addon");
+
+	stop();
+	remove_leaf_directories(leaf);
+}
+
+
 int
 main()
 {
@@ -321,6 +371,7 @@ main()
 	test_move_out();
 	test_move_in_shadowed();
 	test_touch_shadowed();
+	test_missing_folder();
 
 	BEntry entry(sBasePath);
 	remove_recursively(entry);
