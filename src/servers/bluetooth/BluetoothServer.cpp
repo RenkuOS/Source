@@ -36,9 +36,12 @@ static const uint32 kMsgResetDevice = 'rsDv';
 static const uint32 kMsgResetTimeout = 'rsTo';
 static const uint32 kMsgSetConnectable = 'stCn';
 static const uint32 kMsgAllowRoleSwitch = 'alRs';
+static const uint32 kMsgSetUpController = 'stUp';
 #include "Debug.h"
 #include "DeskbarReplicant.h"
+#include "LEManager.h"
 #include "LocalDeviceImpl.h"
+#include "PairingConfirmationWindow.h"
 #include "SDPServer.h"
 #include "SDPClient.h"
 
@@ -82,11 +85,16 @@ BluetoothServer::BluetoothServer()
 	fEventListener2 = new BluetoothPortListener(BT_USERLAND_PORT_NAME,
 		(BluetoothPortListener::port_listener_func)&DispatchEvent);
 	fSDPServer = new SDPServer();
+	fLEManager = NULL;
 }
 
 
 bool BluetoothServer::QuitRequested(void)
 {
+	// the LE links first: their workers end with them
+	if (fLEManager != NULL)
+		fLEManager->Stop();
+
 	// Close the links ourselves: the devices learn at once that we are
 	// gone, and the controller is left without any.
 	fDevicesLock.Lock();
@@ -117,6 +125,8 @@ bool BluetoothServer::QuitRequested(void)
 	delete fSDPServer;
 
 	delete fEventListener2;
+	delete fLEManager;
+	fLEManager = NULL;
 	TRACE_BT("Shutting down bluetooth_server.\n");
 
 	return BApplication::QuitRequested();
@@ -145,6 +155,15 @@ void BluetoothServer::ReadyToRun(void)
 		TRACE_BT("General: Bluetooth event listener Ready\n");
 
 	_InstallDeskbarIcon();
+
+	// the LE links: needs the LE fixed channels of the l2cap module
+	fLEManager = new LEManager();
+	status_t leStatus = fLEManager->Start();
+	if (leStatus != B_OK) {
+		TRACE_BT("BluetoothServer: no LE manager: %s\n", strerror(leStatus));
+		delete fLEManager;
+		fLEManager = NULL;
+	}
 
 	status_t status = fSDPServer->Start();
 	if (status != B_OK)
@@ -240,6 +259,33 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			return;
 		}
 
+		case kMsgSetUpController:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			int32 step;
+			if (lDeviceImpl != NULL
+				&& message->FindInt32("step", &step) == B_OK)
+				lDeviceImpl->SetUpController(step);
+			return;
+		}
+
+		case kMsgSetUpLowEnergy:
+		case kMsgSetUpLowEnergyTimeout:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			int32 step;
+			int32 attempt;
+			if (lDeviceImpl == NULL
+				|| message->FindInt32("step", &step) != B_OK
+				|| message->FindInt32("attempt", &attempt) != B_OK)
+				return;
+			if (message->what == kMsgSetUpLowEnergy)
+				lDeviceImpl->SetUpLowEnergy(step, attempt);
+			else
+				lDeviceImpl->LowEnergyStepTimedOut(step, attempt);
+			return;
+		}
+
 		case kMsgSetConnectable:
 		case kMsgAllowRoleSwitch:
 		{
@@ -250,6 +296,22 @@ void BluetoothServer::MessageReceived(BMessage* message)
 				lDeviceImpl->SetConnectable();
 			else
 				lDeviceImpl->AllowRoleSwitch();
+			return;
+		}
+
+		case kMsgUserConfirmationReply:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			const bdaddr_t* address;
+			ssize_t size;
+			bool accept;
+			if (lDeviceImpl != NULL
+				&& message->FindData("bdaddr", B_ANY_TYPE,
+					(const void**)&address, &size) == B_OK
+				&& size == sizeof(bdaddr_t)
+				&& message->FindBool("accept", &accept) == B_OK) {
+				lDeviceImpl->UserConfirmationReply(*address, accept);
+			}
 			return;
 		}
 
@@ -343,6 +405,25 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			BMessenger* messenger = new BMessenger();
 			if (message->FindMessenger("messenger", messenger) == B_OK)
 				fWatchersList.RemoveItem(messenger);
+		}
+		break;
+
+		case BT_START_WATCHING_LE:
+		case BT_STOP_WATCHING_LE:
+		{
+			BMessenger messenger;
+			if (message->FindMessenger("messenger", &messenger) != B_OK)
+				break;
+			// the event thread goes through the list with this lock held
+			BAutolock devicesLocker(fDevicesLock);
+			for (int32 i = 0; i < fLEWatchersList.CountItems(); i++) {
+				if (*fLEWatchersList.ItemAt(i) == messenger) {
+					delete fLEWatchersList.RemoveItemAt(i);
+					break;
+				}
+			}
+			if (message->what == BT_START_WATCHING_LE)
+				fLEWatchersList.AddItem(new BMessenger(messenger));
 		}
 		break;
 
@@ -445,6 +526,26 @@ BluetoothServer::NotifyWatchers(BMessage* notice)
 }
 
 
+/*!	Sends \a notice to the programs that watch the LE events, without
+	waiting: the event thread calls this, and must not wait for a program
+	that does not read (advertising reports come by the hundred while a
+	scan runs). Called with the devices lock held.
+*/
+void
+BluetoothServer::NotifyLEWatchers(BMessage* notice)
+{
+	for (int32 i = 0; i < fLEWatchersList.CountItems(); i++) {
+		BMessenger* messenger = fLEWatchersList.ItemAt(i);
+		if (!messenger->IsValid()) {
+			delete fLEWatchersList.RemoveItemAt(i);
+			i--;
+			continue;
+		}
+		messenger->SendMessage(notice, (BHandler*)NULL, 0);
+	}
+}
+
+
 /*!	Opens the controller at \a path and brings it up. A controller is opened
 	once: the device monitor can announce the same node more than once.
 */
@@ -487,12 +588,39 @@ BluetoothServer::_AddLocalDevice(const char* path)
 void
 BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 {
+	// Steps are sent one at a time, a bit later each. Simple pairing is
+	// set up before the controller can be connected to.
+	static const int32 kSetUpSteps[] = {
+		LocalDeviceImpl::kSetUpReadVersion,
+		LocalDeviceImpl::kSetUpEventMask,
+		LocalDeviceImpl::kSetUpSimplePairing,
+		LocalDeviceImpl::kSetUpClassOfDevice
+	};
+	bigtime_t delay = 500000;
+	for (size_t i = 0; i < B_COUNT_OF(kSetUpSteps); i++) {
+		BMessage setUp(kMsgSetUpController);
+		setUp.AddInt32("hci_id", id);
+		setUp.AddInt32("step", kSetUpSteps[i]);
+		BMessageRunner::StartSending(be_app_messenger, &setUp, delay, 1);
+		delay += 250000;
+	}
 	BMessage connectable(kMsgSetConnectable);
 	connectable.AddInt32("hci_id", id);
-	BMessageRunner::StartSending(be_app_messenger, &connectable, 500000, 1);
+	BMessageRunner::StartSending(be_app_messenger, &connectable,
+		delay + 500000, 1);
 	BMessage roleSwitch(kMsgAllowRoleSwitch);
 	roleSwitch.AddInt32("hci_id", id);
-	BMessageRunner::StartSending(be_app_messenger, &roleSwitch, 1000000, 1);
+	BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
+		delay + 1000000, 1);
+
+	// Bluetooth Low Energy after the rest: each step goes when the
+	// controller has answered the one before (LocalDeviceImpl)
+	BMessage lowEnergy(kMsgSetUpLowEnergy);
+	lowEnergy.AddInt32("hci_id", id);
+	lowEnergy.AddInt32("step", LocalDeviceImpl::kSetUpLEFeatures);
+	lowEnergy.AddInt32("attempt", 0);
+	BMessageRunner::StartSending(be_app_messenger, &lowEnergy,
+		delay + 1500000, 1);
 }
 
 
@@ -506,6 +634,8 @@ BluetoothServer::_RemoveLocalDevice(LocalDeviceImpl* device)
 	TRACE_BT("BluetoothServer: Removing LocalDevice %s id=%" B_PRId32 "\n",
 		device->Path(), device->GetID());
 
+	if (fLEManager != NULL)
+		fLEManager->ControllerGone(device->GetID());
 	fLocalDevicesList.RemoveItem(device);
 	delete device;
 }

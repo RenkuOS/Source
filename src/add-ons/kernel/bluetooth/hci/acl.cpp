@@ -87,8 +87,9 @@ AclAssembly(net_buffer* nbuf, hci_id hid)
 	}
 
 
-	// Process packet
-	if (pb == HCI_ACL_PACKET_START) {
+	// Process packet: a controller starts a packet with 10, on LE links
+	// some with 00, the start a host uses there
+	if (pb == HCI_ACL_PACKET_START || pb == HCI_ACL_PACKET_START_NO_FLUSH) {
 		if (conn->currentRxPacket != NULL) {
 			TRACE("%s: Dropping incomplete L2CAP packet, got %" B_PRIu32
 				" want %d \n", __func__, conn->currentRxPacket->size, length );
@@ -152,6 +153,9 @@ AclAssembly(net_buffer* nbuf, hci_id hid)
 
 		memcpy(conn->currentRxPacket->source, &conn->address_dest, sizeof(sockaddr_storage));
 		conn->currentRxPacket->interface_address = &conn->interface_address;
+		// the link it came on: a dual-mode device can have an LE and a
+		// BR/EDR link to the same address
+		conn->currentRxPacket->type = conn->handle;
 
 		error = PostToUpper(conn, conn->currentRxPacket);
 		// clean
