@@ -146,6 +146,8 @@ SourceHdrs LinkReceiverTest.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;
 
 SimpleTest KeyTest : KeyTest.cpp : be ;
 
+SimpleTest ServerMemoryAllocatorTest : ServerMemoryAllocatorTest.cpp : be ;
+
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
 	dano_message.cpp
