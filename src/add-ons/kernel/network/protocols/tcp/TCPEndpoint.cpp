@@ -2684,7 +2684,7 @@ TCPEndpoint::_PrepareSendSegment()
 
 status_t
 TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
-	bool isRetransmit)
+	bool isRetransmit, bool isWindowProbe)
 {
 	LocalAddress().CopyTo(buffer->source);
 	PeerAddress().CopyTo(buffer->destination);
@@ -2708,10 +2708,14 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 	PROBE(buffer, sendWindow);
 
 	bool sendCongestionWindowReduced = false;
-	if ((fFlags & FLAG_ECN_NEGOTIATED) != 0 && buffer->size > 0 && !isRetransmit) {
+	if ((fFlags & FLAG_ECN_NEGOTIATED) != 0 && buffer->size > 0 && !isRetransmit
+		&& !isWindowProbe) {
 		// RFC 3168: only data packets are marked ECT(0), and retransmissions
 		// never are -- a forged congestion indication on a retransmission
-		// would be an attack vector with no robustness benefit
+		// would be an attack vector with no robustness benefit. Zero-window
+		// probes are not marked either (6.1.5): they are the only thing that
+		// can still reach a receiver whose window collapsed, so they must not
+		// be exposed to congestion-drop
 		buffer->buffer_flags |= NET_BUFFER_MARK_ECT;
 		if ((fFlags & FLAG_ECN_CWR) != 0) {
 			// the first new data segment after the reduction carries CWR
@@ -2983,7 +2987,7 @@ TCPEndpoint::_EnsureSendIsRetried()
 
 
 status_t
-TCPEndpoint::_SendQueued(bool force)
+TCPEndpoint::_SendQueued(bool force, bool windowProbe)
 {
 	if (fRoute == NULL || fState < ESTABLISHED)
 		return B_ERROR;
@@ -3073,7 +3077,7 @@ TCPEndpoint::_SendQueued(bool force)
 
 		sendWindow -= buffer->size;
 
-		status = _PrepareAndSend(segment, buffer, retransmit);
+		status = _PrepareAndSend(segment, buffer, retransmit, windowProbe);
 		if (status != B_OK) {
 			_EnsureSendIsRetried();
 			return status;
@@ -3481,7 +3485,7 @@ TCPEndpoint::_PersistTimer(net_timer* timer, void* _endpoint)
 		|| (endpoint->fFlags & FLAG_DELETING) != 0)
 		return;
 
-	endpoint->_SendQueued(true);
+	endpoint->_SendQueued(true, true);
 }
 
 
