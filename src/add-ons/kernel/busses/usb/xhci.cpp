@@ -2614,6 +2614,13 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 	if (endpoint->quarantined)
 		return B_DEV_STALLED;
 
+	// The pipe's teardown marks it closing before CancelQueuedTransfers()
+	// takes this lock to collect the queued TDs: one linked after that would
+	// be left behind, holding a reference to the pipe.
+	if (descriptor->transfer != NULL
+		&& descriptor->transfer->TransferPipe()->IsClosing())
+		return B_DEV_NOT_READY;
+
 	// "used" refers to the number of currently linked TDs, not the number of
 	// used TRBs on the ring (we use 2 TRBs on the ring per transfer.)
 	// Furthermore, we have to leave an empty item between the head and tail.
