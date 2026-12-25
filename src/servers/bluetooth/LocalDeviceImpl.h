@@ -21,6 +21,9 @@
 #include "HCITransportAccessor.h"
 
 
+// the IO capability of a device that has not told it yet
+static const uint8 kUnknownIOCapability = 0xff;
+
 struct ServerRemoteDevice
 {
 						ServerRemoteDevice()
@@ -32,7 +35,8 @@ struct ServerRemoteDevice
 							handle(0),
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
-							services_running(0)
+							services_running(0),
+							peer_io_capability(kUnknownIOCapability)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
 							memset(classOfDevice, 0, sizeof(classOfDevice));
@@ -55,6 +59,8 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	int32				services_running;
 		// a services thread reads the records of the device now
+	uint8				peer_io_capability;
+		// told in its IO capability response, while pairing
 };
 
 // no link uses it: the handles go up to 0x0eff
@@ -63,6 +69,10 @@ static const uint16 kInvalidHandle = 0xffff;
 typedef BObjectList<ServerRemoteDevice> RemoteDevicesList;
 
 static const uint32 kMsgResetComplete = 'rsCm';
+// a step of the LE set-up to send, and one that was not answered in time:
+// "hci_id", "step", "attempt" (int32)
+static const uint32 kMsgSetUpLowEnergy = 'stLE';
+static const uint32 kMsgSetUpLowEnergyTimeout = 'stLT';
 
 
 class LocalDeviceImpl : public LocalDeviceHandler {
@@ -95,7 +105,30 @@ public:
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);
 	void		AllowRoleSwitch();
+
+	// steps of the set-up of a controller, a while apart from each other
+	enum {
+		kSetUpReadVersion = 0,
+		kSetUpEventMask,
+		kSetUpSimplePairing,
+		kSetUpClassOfDevice
+	};
+	void		SetUpController(int32 step);
+
+	// steps of the set-up of Bluetooth Low Energy: each one is sent when
+	// the controller has answered the one before
+	enum {
+		kSetUpLEFeatures = 0,
+		kSetUpLEEventMask,
+		kSetUpLEHostSupport,
+		kSetUpLEEvents,
+		kSetUpLEBufferSize,
+		kSetUpLowEnergySteps
+	};
+	void		SetUpLowEnergy(int32 step, int32 attempt);
+	void		LowEnergyStepTimedOut(int32 step, int32 attempt);
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
+	void		UserConfirmationReply(bdaddr_t address, bool accept);
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
 	ServerRemoteDevice*	RemoteDeviceByHandle(uint16 handle);
@@ -108,8 +141,15 @@ private:
 	RemoteDevicesList	fRemoteDevicesList;
 	bool				fDiscoverable;
 	int32				fResetPending;
+	int32				fLESetUpStep;
+		// the step of the LE set-up waiting for its answer, or -1
+
+	uint16				_LowEnergyStepOpcode(int32 step) const;
+	void				_LowEnergyStepAnswered(uint16 opcode,
+							const uint8* parameters, size_t length);
 
 	void SaveRemoteDevices();
+	void _WriteClassOfDevice();
 	void LoadRemoteDevices();
 
 	void _LinkUp(ServerRemoteDevice* rd, uint16 handle);
@@ -166,6 +206,8 @@ private:
 	void IOCapabilityResponse(struct hci_ev_io_capability_response* event,
 		BMessage* request);
 	void UserConfirmationRequest(struct hci_ev_user_confirmation_request* event, BMessage* request);
+	void PairingDataRequest(uint8 eventCode, bdaddr_t address,
+		BMessage* request);
 	void SimplePairingComplete(struct hci_ev_simple_pairing_complete* event,
 		BMessage* request);
 	void AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* request);
