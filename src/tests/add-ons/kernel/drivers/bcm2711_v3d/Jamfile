@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers bcm2711_v3d ;
+
+# Tests of the plain computations of the bcm2711_v3d driver; they also build
+# and run on any host (see the files).
+
+UsePrivateHeaders graphics ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel drivers gpu bcm2711_v3d ] ;
+
+SimpleTest bcm2711_v3d_test :
+	bcm2711_v3d_test.cpp
+;
