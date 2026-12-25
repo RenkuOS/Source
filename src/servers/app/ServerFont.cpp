@@ -71,13 +71,20 @@ LineToFunc(const FT_Vector *to, void *user)
 int
 ConicToFunc(const FT_Vector *control, const FT_Vector *to, void *user)
 {
+	// The same curve with two control points: both are two thirds of the way
+	// from an end to the control point.
+	BShape* shape = (BShape *)user;
+	BPoint middle = VectorToPoint(control);
 	BPoint controls[3];
-
-	controls[0] = VectorToPoint(control);
-	controls[1] = controls[0];
 	controls[2] = VectorToPoint(to);
+	controls[0] = shape->CurrentPosition() + middle + middle;
+	controls[1] = controls[2] + middle + middle;
+	for (int i = 0; i < 2; i++) {
+		controls[i].x /= 3;
+		controls[i].y /= 3;
+	}
 
-	((BShape *)user)->BezierTo(controls);
+	shape->BezierTo(controls);
 	return 0;
 }
 
