@@ -740,9 +740,11 @@ load_driver_settings(const char *driverName)
 			handle->magic = SETTINGS_MAGIC;
 
 			if (parse_settings(handle) != B_OK) {
-				// no valid settings, let's cut down its memory requirements
-				free(handle->text);
-				handle->text = NULL;
+				// No valid settings: drop the handle. Keeping it would hand
+				// later callers parameters that point into the freed text.
+				// Nobody else holds it, since it had not been parsed yet.
+				list_remove_link(&handle->link);
+				free_settings(handle);
 				handle = NULL;
 			}
 		}
