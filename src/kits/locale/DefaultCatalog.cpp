@@ -415,13 +415,21 @@ DefaultCatalog::Unflatten(BDataIO *dataIO)
 	status_t res = archiveMsg.Unflatten(dataIO);
 
 	if (res == B_OK) {
-		res = archiveMsg.FindInt16("c:ver", &version)
-			|| archiveMsg.FindInt32("c:sz", &count);
+		res = archiveMsg.FindInt16("c:ver", &version);
+		if (res == B_OK)
+			res = archiveMsg.FindInt32("c:sz", &count);
 	}
+
+	// Only take over the header values once the whole catalog has been
+	// read, so that a failed load leaves the requested language, signature
+	// and fingerprint in place for the next catalog that is tried.
+	BString languageName;
+	BString signature;
+	uint32 foundFingerprint = 0;
 	if (res == B_OK) {
-		fLanguageName = archiveMsg.FindString("c:lang");
-		fSignature = archiveMsg.FindString("c:sig");
-		uint32 foundFingerprint = archiveMsg.FindInt32("c:fpr");
+		languageName = archiveMsg.FindString("c:lang");
+		signature = archiveMsg.FindString("c:sig");
+		foundFingerprint = archiveMsg.FindInt32("c:fpr");
 
 		// if a specific fingerprint has been requested and the catalog does in
 		// fact have a fingerprint, both are compared. If they mismatch, we do
@@ -429,8 +437,7 @@ DefaultCatalog::Unflatten(BDataIO *dataIO)
 		if (foundFingerprint != 0 && fFingerprint != 0
 			&& foundFingerprint != fFingerprint) {
 			res = B_MISMATCHED_VALUES;
-		} else
-			fFingerprint = foundFingerprint;
+		}
 	}
 
 	if (res == B_OK && count > 0) {
@@ -462,11 +469,19 @@ DefaultCatalog::Unflatten(BDataIO *dataIO)
 				fCatMap.Put(key, translated);
 			}
 		}
-		uint32 checkFP = ComputeFingerprint();
-		if (fFingerprint != checkFP)
-			return B_BAD_DATA;
+		if (res == B_OK && foundFingerprint != ComputeFingerprint())
+			res = B_BAD_DATA;
 	}
-	return res;
+
+	if (res != B_OK) {
+		fCatMap.Clear();
+		return res;
+	}
+
+	fLanguageName = languageName;
+	fSignature = signature;
+	fFingerprint = foundFingerprint;
+	return B_OK;
 }
 
 

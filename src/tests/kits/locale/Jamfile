@@ -51,6 +51,7 @@ UnitTestLib liblocaletest.so :
 	CollatorTest.cpp
 	DateFormatTest.cpp 
 	DateTimeFormatTest.cpp
+	DefaultCatalogTest.cpp
 	DurationFormatTest.cpp
 	LanguageIconTest.cpp
 	LanguageTest.cpp
