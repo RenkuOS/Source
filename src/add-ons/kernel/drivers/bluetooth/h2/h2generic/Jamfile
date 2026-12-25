@@ -7,8 +7,10 @@ KernelAddon h2generic :
 	h2generic.cpp
 	h2flow.cpp
 	h2intel.cpp
+	h2realtek.cpp
 	h2transactions.cpp
 	h2upper.cpp
 	h2util.cpp
+	rtlbt_firmware.cpp
 	snet_buffer.cpp
 	;

@@ -72,6 +72,7 @@ requires {
 	intel_bluetooth_firmwares
 	intel_wifi_firmwares
 	mediatek_wifi_firmwares
+	realtek_bluetooth_firmwares
 	realtek_rtw88_wifi_firmwares
 	ralink_wifi_firmwares
 	realtek_wifi_firmwares

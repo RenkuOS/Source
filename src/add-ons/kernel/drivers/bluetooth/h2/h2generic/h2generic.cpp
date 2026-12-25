@@ -26,6 +26,7 @@
 #include "h2cfg.h"
 #include "h2debug.h"
 #include "h2intel.h"
+#include "h2realtek.h"
 #include "h2transactions.h"
 #include "h2upper.h"
 #include "h2util.h"
@@ -271,13 +272,16 @@ device_added(usb_device dev, void** cookie)
 	TRACE("%s: found %" B_PRIuSIZE " alt interfaces.\n", __func__,
 		config->interface->alt_count);
 
-	// set first interface
+	// set first interface; with a single alternate setting it is already
+	// the active one, and a device may stall the request then (USB 2.0
+	// 9.4.10), as the Realtek RTL8852BU does
 	interface = &config->interface->alt[0];
-	err = usb->set_alt_interface(new_bt_dev->dev, interface);
-
-	if (err != B_OK) {
-		ERROR("%s: set_alt_interface() error.\n", __func__);
-		goto bail;
+	if (config->interface->alt_count > 1) {
+		err = usb->set_alt_interface(new_bt_dev->dev, interface);
+		if (err != B_OK) {
+			ERROR("%s: set_alt_interface() error.\n", __func__);
+			goto bail;
+		}
 	}
 
 	// SCO needs an alternate setting of interface 1 with bandwidth and a
@@ -307,6 +311,8 @@ device_added(usb_device dev, void** cookie)
 
 	} else if (intel_needs_firmware(desc))
 		new_bt_dev->intel_firmware = true;
+	else if (realtek_needs_firmware(desc))
+		new_bt_dev->realtek_firmware = true;
 	/*
 	else if ( desc->vendor_id == YOUR_VENDOR_HERE
 		&& desc->product_id == YOUR_PRODUCT_HERE ) {
@@ -559,6 +565,13 @@ device_open(const char* name, uint32 flags, void **cookie)
 		status_t status = intel_load_firmware(bdev);
 		if (status != B_OK) {
 			ERROR("%s: Intel firmware setup failed: %s\n", __func__,
+				strerror(status));
+		}
+	}
+	if (bdev->realtek_firmware && bdev->connected) {
+		status_t status = realtek_load_firmware(bdev);
+		if (status != B_OK) {
+			ERROR("%s: Realtek firmware setup failed: %s\n", __func__,
 				strerror(status));
 		}
 	}
