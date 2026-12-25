@@ -14,8 +14,8 @@
 
 
 #undef TRACE
-//#define TRACE(x...)
-#define TRACE(x...)	printf(x)
+//#define TRACE(x...)	printf(x)
+#define TRACE(x...)	do {} while (false)
 
 
 // constructor
