@@ -9,6 +9,8 @@
 #define __ICU_WRAPPER_H__
 
 
+#include <string.h>
+
 #include <String.h>
 
 #include <unicode/bytestream.h>
@@ -34,6 +36,29 @@ private:
 	BStringByteSink(const BStringByteSink&);
 	BStringByteSink& operator=(const BStringByteSink&);
 };
+
+
+/* Copy a formatted string into a buffer of maxSize bytes. The buffer is
+ * always NUL-terminated (unless maxSize is 0), and a string that does not
+ * fit is cut at a UTF-8 character boundary. Returns the length of the
+ * string, or B_BAD_VALUE if it did not fit.
+ */
+static inline ssize_t
+CopyToBuffer(const BString& source, char* buffer, size_t maxSize)
+{
+	size_t length = source.Length();
+	if (length < maxSize)
+		return strlcpy(buffer, source.String(), maxSize);
+
+	if (maxSize > 0) {
+		length = maxSize - 1;
+		while (length > 0 && (source.String()[length] & 0xc0) == 0x80)
+			length--;
+		memcpy(buffer, source.String(), length);
+		buffer[length] = '\0';
+	}
+	return B_BAD_VALUE;
+}
 
 
 #endif
