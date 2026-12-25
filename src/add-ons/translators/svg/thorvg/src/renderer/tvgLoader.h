@@ -74,7 +74,7 @@ struct Loader
     char* hashpath = nullptr;
 
     FileType type;               // current loader file type
-    atomic<uint16_t> sharing{};  // reference count
+    atomic<uint32_t> sharing{};  // reference count, Local change: it had 16 bits
     Ownership owner = Ownership::Borrow;
     bool readied = false;        // read done already
     bool cached = false;         // cached for sharing

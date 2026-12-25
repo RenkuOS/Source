@@ -26,26 +26,34 @@
 
 #include <cstdlib>
 #include <cstddef>
+#include <new>
 
 //separate memory alloators for clean customization
 namespace tvg
 {
+    //Local change: the callers do not check for null, so throw instead.
+    static inline void* checked(void* ptr)
+    {
+        if (!ptr) throw std::bad_alloc();
+        return ptr;
+    }
+
     template<typename T = void>
     static inline T* malloc(size_t size)
     {
-        return static_cast<T*>(std::malloc(size));
+        return static_cast<T*>(checked(std::malloc(size ? size : 1)));
     }
 
     template<typename T = void>
     static inline T* calloc(size_t nmem, size_t size)
     {
-        return static_cast<T*>(std::calloc(nmem, size));
+        return static_cast<T*>(checked(std::calloc(nmem ? nmem : 1, size ? size : 1)));
     }
 
     template<typename T = void>
     static inline T* realloc(T* ptr, size_t size)
     {
-        return static_cast<T*>(std::realloc(ptr, size));
+        return static_cast<T*>(checked(std::realloc(ptr, size ? size : 1)));
     }
 
     template<typename T = void>

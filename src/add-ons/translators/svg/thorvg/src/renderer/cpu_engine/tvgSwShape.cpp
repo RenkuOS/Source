@@ -56,7 +56,7 @@ static void _dashLineTo(SwDashStroke& dash, const Point& to, bool validPoint)
         }
     //draw the current line partially
     } else {
-        while (len - dash.curLen > DASH_PATTERN_THRESHOLD) {
+        while (len - dash.curLen > DASH_PATTERN_THRESHOLD && dash.budget-- > 0) {
             Line left, right;
             if (dash.curLen > 0) {
                 len -= dash.curLen;
@@ -120,7 +120,7 @@ static void _dashCubicTo(SwDashStroke& dash, const Point& ctrl1, const Point& ct
         }
     //draw the current line partially
     } else {
-        while ((len - dash.curLen) > DASH_PATTERN_THRESHOLD) {
+        while ((len - dash.curLen) > DASH_PATTERN_THRESHOLD && dash.budget-- > 0) {
             Bezier left, right;
             if (dash.curLen > 0) {
                 auto remaining = len - dash.curLen;

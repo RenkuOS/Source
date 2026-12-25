@@ -334,6 +334,7 @@ static bool _clipperUnion(SvgParserContext& ctx, Paint* content, const SvgNode* 
     Paint* unionRegion = nullptr;
     Scene* scene = nullptr;
     for (auto& p : clipNode->child) {
+        if (!svgSpend(p)) break;
         auto child = Shape::gen();
         Paint* clipped = nullptr;
         if (!_appendClipChild(ctx, p, child, vBox, svgPath, &clipped)) {
@@ -366,6 +367,12 @@ static bool _clipperUnion(SvgParserContext& ctx, Paint* content, const SvgNode* 
 
 static bool _applyClip(SvgParserContext& ctx, Paint* paint, Paint* content, const SvgNode* node, const SvgNode* clipNode, const Box& vBox, const string& svgPath, Paint** result)
 {
+    SvgDepth guard;
+    if (!guard.ok) {
+        *result = nullptr;
+        return false;
+    }
+
     Paint* region = nullptr;
     if (!_clipperUnion(ctx, content, node, clipNode, vBox, svgPath, &region)) {
         *result = nullptr;
@@ -801,7 +808,8 @@ static Paint* _imageBuildHelper(SvgParserContext& ctx, SvgNode* node, const Box&
         }
         char *decoded = nullptr;
         auto size = (encoding == imageMimeTypeEncoding::base64) ? b64Decode(href, strlen(href), &decoded) : svgUtilURLDecode(href, &decoded);
-        if (picture->load(decoded, size, mimetype) != Result::Success) {
+        //Local change: a copy, as the others are looked up in a list of all images
+        if (picture->load(decoded, size, mimetype, nullptr, true) != Result::Success) {
             Paint::rel(picture);
             tvg::free(decoded);
             return nullptr;
@@ -1246,7 +1254,8 @@ static Scene* _sceneBuildHelper(SvgParserContext& ctx, const SvgNode* node, cons
 {
     /* Exception handling: Prevent invalid SVG data input.
        The size is the arbitrary value, we need an experimental size. */
-    if (depth > 2192) {
+    SvgDepth guard;
+    if (!guard.ok) {
         TVGERR("SVG", "Infinite recursive call - stopped after %d calls! Svg file may be incorrectly formatted.", depth);
         return nullptr;
     }
@@ -1265,6 +1274,7 @@ static Scene* _sceneBuildHelper(SvgParserContext& ctx, const SvgNode* node, cons
     if (!node->style->display || node->style->opacity == 0) return scene;
 
     for (auto child : node->child) {
+        if (!svgSpend(child)) break;
         Paint* paint = nullptr;
         if (child->type == SvgNodeType::ClipPath || child->type == SvgNodeType::Filter || child->type == SvgNodeType::Pattern) continue;
         if (_isGroupType(child->type)) {
@@ -1308,6 +1318,7 @@ static Paint* _buildBaseTile(SvgParserContext& ctx, SvgNode* patternNode, const 
     Paint* paint = nullptr;
     Scene* tileScene = nullptr;
     for (auto& p : patternNode->child) {
+        if (!svgSpend(p)) break;
         auto child = _buildPatternChild(ctx, p, vBox, svgPath);
         if (!child) continue;
         if (!paint && !tileScene) {
@@ -1379,7 +1390,8 @@ static Paint* _applyPatternProperty(SvgParserContext& ctx, Shape* vg, SvgNode* n
     if (!patternNode || patternNode->child.empty()) return nullptr;
     auto& pat = patternNode->node.pattern;
 
-    if (pat.applying) {
+    SvgDepth guard;
+    if (pat.applying || !guard.ok) {
         TVGLOG("SVG", "Circular pattern reference detected; skipped.");
         return nullptr;
     }
@@ -1398,7 +1410,15 @@ static Paint* _applyPatternProperty(SvgParserContext& ctx, Shape* vg, SvgNode* n
 
     pat.applying = true;
 
+    auto budget = svgNodeBudget;
     auto base = _buildBaseTile(ctx, patternNode, vBox, svgPath);
+    //every tile is a copy of the base
+    auto tiles = uint64_t(rows > 0 ? rows : 0) * uint64_t(cols > 0 ? cols : 0);
+    auto cost = tiles * (budget - svgNodeBudget);
+    if (tiles > svgNodeBudget || cost >= svgNodeBudget) {
+        svgNodeBudget = 0;
+        rows = 0;
+    } else svgNodeBudget -= uint32_t(cost);
     auto tilesScene = Scene::gen();
     if (base) {
         for (int r = 0; r < rows; ++r) {
@@ -1506,6 +1526,7 @@ Scene* svgSceneBuild(SvgParserContext& ctx, Box vBox, float w, float h, AspectRa
     _loadFonts(ctx.fonts);
 
     auto docNode = _sceneBuildHelper(ctx, ctx.doc, vBox, svgPath, false, 0);
+    if (!docNode) return nullptr;  //Local change
 
     if (!(viewFlag & SvgViewFlag::Viewbox)) {
         auto prevW = vBox.w, prevH = vBox.h;
@@ -1515,6 +1536,7 @@ Scene* svgSceneBuild(SvgParserContext& ctx, Box vBox, float w, float h, AspectRa
             for (auto& p : ctx.images) tvg::free(p);
             ctx.images.clear();
             docNode = _sceneBuildHelper(ctx, ctx.doc, vBox, svgPath, false, 0);
+            if (!docNode) return nullptr;  //Local change
         }
     }
 

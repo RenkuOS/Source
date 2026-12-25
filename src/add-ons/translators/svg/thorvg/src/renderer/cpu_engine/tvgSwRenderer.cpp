@@ -25,9 +25,15 @@
 #include "tvgTaskScheduler.h"
 #include "tvgSwRenderer.h"
 
+#include <stdexcept>
+
 /************************************************************************/
 /* Internal Class Implementation                                        */
 /************************************************************************/
+
+//Local change: what the layers of a document may take, and how much it may draw
+constexpr uint64_t MAX_LAYER_SIZE = 1024 * 1024 * 1024;
+constexpr uint64_t MAX_DRAW_SIZE = 8 * MAX_LAYER_SIZE;
 
 static int32_t _rendererCnt = -1;
 static StrictKey _rendererMtx;
@@ -82,6 +88,15 @@ struct SwTask : Task
         return true;
     }
 
+    //Local change
+    static uint64_t pixels(const SwRle* rle)
+    {
+        uint64_t sum = 0;
+        for (uint32_t i = 0; i < rle->size(); ++i) sum += rle->data()[i].len;
+        return sum;
+    }
+
+    virtual uint64_t pixels() = 0;
     virtual bool clip(SwRle* target) = 0;
     virtual ~SwTask() {}
 };
@@ -113,6 +128,15 @@ struct SwShapeTask : SwTask
         if (!clipper && (!rshape->stroke->fill && (rshape->stroke->color.a == 0))) return 0.0f;
         if (tvg::zero(rshape->stroke->trim.begin - rshape->stroke->trim.end)) return 0.0f;
         return (rshape->stroke->width * sqrt(transform.e11 * transform.e11 + transform.e12 * transform.e12));
+    }
+
+    uint64_t pixels() override
+    {
+        uint64_t sum = 0;
+        if (shape.fastTrack) sum += uint64_t(shape.bbox.w()) * shape.bbox.h();
+        else if (shape.rle) sum += SwTask::pixels(shape.rle);
+        if (shape.strokeRle) sum += SwTask::pixels(shape.strokeRle);
+        return sum;
     }
 
     bool clip(SwRle* target) override
@@ -190,6 +214,11 @@ struct SwImageTask : SwTask
         imageFree(image);
     }
 
+    uint64_t pixels() override
+    {
+        return image.rle ? SwTask::pixels(image.rle) : uint64_t(curBox.w()) * curBox.h();
+    }
+
     bool clip(SwRle* target) override
     {
         TVGERR("SW_ENGINE", "Image is used as ClipPath?");
@@ -248,7 +277,7 @@ SwRenderer::~SwRenderer()
 {
     clearCompositors();
 
-    delete(surface);
+    delete(mainSfc);
 
     _rendererMtx.lock();
     --_rendererCnt;
@@ -292,7 +321,7 @@ Result SwRenderer::target(pixel_t* data, uint32_t stride, uint32_t w, uint32_t h
 
     clearCompositors();
 
-    if (!surface) surface = new SwSurface;
+    if (!surface) surface = mainSfc = new SwSurface;
 
     surface->data = data;
     surface->stride = stride;
@@ -351,6 +380,21 @@ void SwRenderer::clearCompositors()
         delete (p);
     }
     compositors.reset();
+    layerSize = 0;
+
+    //Local change: an exception can leave a compositor as the active surface
+    surface = mainSfc;
+    if (surface) surface->compositor = nullptr;
+}
+
+
+//Local change: SVGCore reports the exception as a document that is too large
+void SwRenderer::spend(uint64_t pixels)
+{
+    drawSize += pixels;
+    if (drawSize > MAX_DRAW_SIZE) throw std::length_error("too much to draw");
+    //pixels say little about dashes and other small shapes
+    if (std::chrono::steady_clock::now() - started > std::chrono::seconds(30)) throw std::length_error("too slow to draw");
 }
 
 
@@ -630,10 +674,16 @@ SwSurface* SwRenderer::request(int channelSize, bool square)
 
     //New Composition
     if (!cmp) {
+        //Local change: the size did not fit in 32 bits
+        auto size = uint64_t(channelSize) * w * h;
+        if (layerSize + size > MAX_LAYER_SIZE) throw std::length_error("layers too large");
+        auto data = tvg::malloc<pixel_t>(size);
+        layerSize += size;
+
         //Inherits attributes from main surface
         cmp = new SwSurface(surface);
         cmp->compositor = new SwCompositor;
-        cmp->compositor->image.data = tvg::malloc<pixel_t>(channelSize * w * h);
+        cmp->compositor->image.data = data;
         cmp->w = cmp->compositor->image.w = w;
         cmp->h = cmp->compositor->image.h = h;
         cmp->stride = cmp->compositor->image.stride = w;
@@ -655,6 +705,7 @@ RenderCompositor* SwRenderer::target(const RenderRegion& region, ColorSpace cs, 
 {
     auto bbox = RenderRegion::intersect(region, {0, 0, int32_t(surface->w), int32_t(surface->h)});
     if (bbox.invalid()) return nullptr;
+    spend(uint64_t(bbox.w()) * bbox.h());
 
     auto cmp = request(CHANNEL_SIZE(cs), (flags & CompositionFlag::PostProcessing));
     cmp->compositor->recoverSfc = surface;
@@ -792,6 +843,9 @@ bool SwRenderer::render(RenderCompositor* cmp, const RenderEffect* effect, bool 
         return false;
     }
 
+    //Local change: a blur takes about eight times as long as drawing the pixels
+    spend(uint64_t(p->bbox.w()) * p->bbox.h() * 8);
+
     // TODO: support grayscale effects.
     // TODO: apply blending, if any, during direct rendering
     // any composition prevents direct rendering
@@ -876,6 +930,7 @@ SwTask* SwRenderer::prepareCommon(SwTask* task, const Matrix& transform, const A
             task->depend(static_cast<Task*>(p));
         }
         TaskScheduler::request(task);
+        if (task->valid) drawSize += task->pixels();  //checked before the next task
     }
 
     return task;
@@ -883,6 +938,7 @@ SwTask* SwRenderer::prepareCommon(SwTask* task, const Matrix& transform, const A
 
 RenderData SwRenderer::prepare(RenderSurface* surface, RenderData data, const Matrix& transform, const Array<RenderData>& clips, uint8_t opacity, FilterMethod filter, RenderUpdateFlag flags)
 {
+    spend(0);
     auto task = static_cast<SwImageTask*>(data);
     if (task) task->done();
     else {
@@ -896,6 +952,7 @@ RenderData SwRenderer::prepare(RenderSurface* surface, RenderData data, const Ma
 
 RenderData SwRenderer::prepare(const RenderShape& rshape, RenderData data, const Matrix& transform, const Array<RenderData>& clips, uint8_t opacity, RenderUpdateFlag flags, bool clipper)
 {
+    spend(0);
     auto task = static_cast<SwShapeTask*>(data);
     if (task) task->done();
     else {

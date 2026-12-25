@@ -179,7 +179,7 @@ struct LinearGradientImpl :  LinearGradient
         return ret;
     }
 
-    Result linear(float x1, float y1, float x2, float y2) noexcept
+    Result linear(float x1, float y1, float x2, float y2)
     {
         p1 = {x1, y1};
         p2 = {x2, y2};
@@ -187,7 +187,7 @@ struct LinearGradientImpl :  LinearGradient
         return Result::Success;
     }
 
-    Result linear(float* x1, float* y1, float* x2, float* y2) const noexcept
+    Result linear(float* x1, float* y1, float* x2, float* y2) const
     {
         if (x1) *x1 = p1.x;
         if (x2) *x2 = p2.x;
@@ -219,7 +219,7 @@ struct ConicGradientImpl : ConicGradient
         return ret;
     }
 
-    Result conic(float cx, float cy, float angle) noexcept
+    Result conic(float cx, float cy, float angle)
     {
         this->center = {cx, cy};
         this->angle = angle;
@@ -227,7 +227,7 @@ struct ConicGradientImpl : ConicGradient
         return Result::Success;
     }
 
-    Result conic(float* cx, float* cy, float* angle) const noexcept
+    Result conic(float* cx, float* cy, float* angle) const
     {
         if (cx) *cx = center.x;
         if (cy) *cy = center.y;

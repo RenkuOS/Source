@@ -27,38 +27,38 @@
 Scene::Scene() = default;
 
 
-Scene* Scene::gen() noexcept
+Scene* Scene::gen()
 {
     return new SceneImpl;
 }
 
 
-Type Scene::type() const noexcept
+Type Scene::type() const
 {
     return Type::Scene;
 }
 
 
-Result Scene::add(Paint* target, Paint* at) noexcept
+Result Scene::add(Paint* target, Paint* at)
 {
     return to<SceneImpl>(this)->insert(target, at);
 }
 
 
-Result Scene::remove(Paint* paint) noexcept
+Result Scene::remove(Paint* paint)
 {
     if (paint) return to<SceneImpl>(this)->remove(paint);
     else return to<SceneImpl>(this)->clearPaints();
 }
 
 
-const list<Paint*>& Scene::paints() const noexcept
+const list<Paint*>& Scene::paints() const
 {
     return to<SceneImpl>(this)->paints;
 }
 
 
-Result Scene::add(SceneEffect effect, ...) noexcept
+Result Scene::add(SceneEffect effect, ...)
 {
     va_list args;
     va_start(args, effect);

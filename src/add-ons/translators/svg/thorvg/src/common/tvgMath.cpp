@@ -43,15 +43,16 @@ static float _length(const Point& pt1, const Point& pt2)
 
 
 template<typename LengthFunc>
-float _bezLength(const Bezier& cur, LengthFunc lineLengthFunc)
+float _bezLength(const Bezier& cur, LengthFunc lineLengthFunc, int depth = 0)
 {
     Bezier left, right;
     auto len = lineLengthFunc(cur.start, cur.ctrl1) + lineLengthFunc(cur.ctrl1, cur.ctrl2) + lineLengthFunc(cur.ctrl2, cur.end);
     auto chord = lineLengthFunc(cur.start, cur.end);
 
-    if (fabsf(len - chord) > BEZIER_EPSILON) {
+    //Local change: the relative part and the depth, without which long and distant curves never end
+    if (depth < 10 && fabsf(len - chord) > fmaxf(BEZIER_EPSILON, len * 1e-4f)) {
         cur.split(left, right);
-        return _bezLength(left, lineLengthFunc) + _bezLength(right, lineLengthFunc);
+        return _bezLength(left, lineLengthFunc, depth + 1) + _bezLength(right, lineLengthFunc, depth + 1);
     }
     return len;
 }

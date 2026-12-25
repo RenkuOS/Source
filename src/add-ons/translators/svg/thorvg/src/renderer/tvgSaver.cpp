@@ -93,7 +93,7 @@ static SaveModule* _find(const char* filename)
 /* External Class Implementation                                        */
 /************************************************************************/
 
-Result Saver::save(Paint* paint, const char* filename, uint32_t quality) noexcept
+Result Saver::save(Paint* paint, const char* filename, uint32_t quality)
 {
     if (!paint) return Result::InvalidArguments;
 
@@ -117,7 +117,7 @@ Result Saver::save(Paint* paint, const char* filename, uint32_t quality) noexcep
     return Result::NonSupport;
 }
 
-Result Saver::background(Paint* paint) noexcept
+Result Saver::background(Paint* paint)
 {
     if (!paint) return Result::InvalidArguments;
 
@@ -128,7 +128,7 @@ Result Saver::background(Paint* paint) noexcept
     return Result::Success;
 }
 
-Result Saver::save(Animation* animation, const char* filename, uint32_t quality, uint32_t fps) noexcept
+Result Saver::save(Animation* animation, const char* filename, uint32_t quality, uint32_t fps)
 {
     if (!animation) return Result::InvalidArguments;
 
@@ -160,7 +160,7 @@ Result Saver::save(Animation* animation, const char* filename, uint32_t quality,
     return Result::NonSupport;
 }
 
-Result Saver::sync() noexcept
+Result Saver::sync()
 {
     if (!IMPL->saveModule) return Result::InsufficientCondition;
     IMPL->saveModule->close();
@@ -170,7 +170,7 @@ Result Saver::sync() noexcept
     return Result::Success;
 }
 
-Saver* Saver::gen() noexcept
+Saver* Saver::gen()
 {
     return new SaverImpl;
 }

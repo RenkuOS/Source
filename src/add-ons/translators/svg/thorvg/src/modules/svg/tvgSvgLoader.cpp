@@ -1574,6 +1574,12 @@ static bool _attrParseGaussianBlurNode(void* data, const char* key, const char* 
 
 static SvgNode* _createNode(SvgNode* parent, SvgNodeType type)
 {
+    //Local change: see SVG_MAX_DEPTH
+    auto depth = 0;
+    for (auto p = parent; p; p = p->parent) {
+        if (++depth > SVG_MAX_DEPTH) svgNodeBudget = 0;
+    }
+
     SvgNode* node = tvg::calloc<SvgNode>(1, sizeof(SvgNode));
 
     //Default fill property
@@ -2182,7 +2188,7 @@ static SvgNode* _getDefsNode(SvgNode* node)
 
 static SvgNode* _findNodeById(SvgNode *node, const char* id)
 {
-    if (!node) return nullptr;
+    if (!node || !svgVisit()) return nullptr;
 
     if (node->id && STR_AS(node->id, id)) return node;
 
@@ -2210,6 +2216,7 @@ static SvgNode* _findParentById(SvgNode* node, char* id, SvgNode* doc)
 
 static bool _checkPostponed(SvgNode* node, SvgNode* cloneNode, int depth)
 {
+    if (!svgVisit()) return false;
     if (node == cloneNode) return true;
 
     if (depth == 512) {
@@ -3305,6 +3312,42 @@ static void _copyAttr(SvgNode* to, const SvgNode* from)
 }
 
 
+uint32_t svgNodeBudget = 0;
+int SvgDepth::current = 0;
+
+
+bool svgSpend(const SvgNode* node)
+{
+    //long data costs more, as it is copied along with the node
+    size_t cost = 1;
+    if (node && node->type == SvgNodeType::Path && node->node.path.path) cost += strlen(node->node.path.path) / 64;
+    else if (node && node->type == SvgNodeType::Polygon) cost += node->node.polygon.pts.count / 16;
+    else if (node && node->type == SvgNodeType::Polyline) cost += node->node.polyline.pts.count / 16;
+    else if (node && node->type == SvgNodeType::Image && node->node.image.href) cost += strlen(node->node.image.href) / 64;
+
+    if (cost >= svgNodeBudget) {
+        svgNodeBudget = 0;
+        return false;
+    }
+    svgNodeBudget -= cost;
+    return true;
+}
+
+
+bool svgVisit(size_t steps)
+{
+    static size_t visited = 0;
+    visited += steps;
+    for (; visited >= 256; visited -= 256) {
+        if (!svgSpend(nullptr)) {
+            visited = 0;
+            break;
+        }
+    }
+    return svgNodeBudget > 0;
+}
+
+
 static void _cloneNode(SvgNode* from, SvgNode* parent, int depth)
 {
     /* Exception handling: Prevent invalid SVG data input.
@@ -3316,6 +3359,7 @@ static void _cloneNode(SvgNode* from, SvgNode* parent, int depth)
 
     SvgNode* newNode;
     if (!from || !parent || from == parent) return;
+    if (!svgSpend(from)) return;
 
     newNode = _createNode(parent, from->type);
     if (!newNode) return;
@@ -3396,9 +3440,18 @@ static int _svgLoaderParserXmlTagName(const char* content, char* tagName, unsign
     return sz;
 }
 
+//Local change: append() reads the text it adds to, which is slow for many small pieces
+static char* _appendText(char* text, const char* more, size_t length)
+{
+    if (text && !svgVisit(strlen(text) / 4)) return text;
+    return append(text, more, length);
+}
+
+
 static bool _hasTspanChild(const SvgNode* node, const SvgNode* exclude = nullptr)
 {
     for (auto& p : node->child) {
+        if (!svgVisit()) return false;
         if (p == exclude) continue;
         if (p->type == SvgNodeType::Tspan && (p->node.text.text || !p->child.empty())) return true;
     }
@@ -3415,11 +3468,12 @@ static void _spliceTspanClose(SvgParserContext* ctx)
     bool unpositioned = (t.x == FLT_MAX && t.y == FLT_MAX && t.dx == 0.0f && t.dy == 0.0f);
     bool noOverride = (t.fontSize <= 0.0f && !t.fontFamily && cur->xmlSpace == SvgXmlSpace::None && cur->style->flags == SvgStyleFlags::None && cur->style->fill.flags == SvgFillFlags::None);
 
-    auto splice = t.text && unpositioned && noOverride && cur->parent && cur->child.empty() && !_hasTspanChild(cur->parent, cur);
+    //Local change: the parent may be no text at all in a broken document
+    auto splice = t.text && unpositioned && noOverride && cur->parent && (cur->parent->type == SvgNodeType::Text || cur->parent->type == SvgNodeType::Tspan) && cur->child.empty() && !_hasTspanChild(cur->parent, cur);
 
     if (splice) {
         auto& parentText = cur->parent->node.text;
-        parentText.text = append(parentText.text, t.text, strlen(t.text));
+        parentText.text = _appendText(parentText.text, t.text, strlen(t.text));
         tvg::free(t.text);
         t.text = nullptr;
     }
@@ -3587,12 +3641,12 @@ static void _svgLoaderParserText(SvgParserContext* ctx, const char* content, uns
         auto run = _createNode(node, SvgNodeType::Tspan);
         run->node.text.x = FLT_MAX;
         run->node.text.y = FLT_MAX;
-        run->node.text.text = append(run->node.text.text, content, length);
+        run->node.text.text = _appendText(run->node.text.text, content, length);
         return;
     }
 
     auto& text = node->node.text;
-    text.text = append(text.text, content, length);
+    text.text = _appendText(text.text, content, length);
 }
 
 
@@ -3835,6 +3889,7 @@ static void _svgLoaderParserXmlCssStyle(SvgParserContext* ctx, const char* conte
 static bool _svgLoaderParser(void* data, XMLType type, const char* content, unsigned int length)
 {
     SvgParserContext* ctx = (SvgParserContext*)data;
+    if (!svgSpend(nullptr)) return false;
 
     switch (type) {
         case XMLType::Open: {
@@ -3894,6 +3949,7 @@ static void _updateGradient(SvgParserContext* ctx, SvgNode* node, Array<SvgStyle
         SvgStyleGradient* result = nullptr;
 
         for (auto& p : *gradients) {
+            if (!svgVisit()) return nullptr;
             if (p->id && STR_AS(p->id, id)) {
                 result = _cloneGradient(p);
                 break;
@@ -3901,6 +3957,7 @@ static void _updateGradient(SvgParserContext* ctx, SvgNode* node, Array<SvgStyle
         }
         if (result && result->ref) {
             for (auto& p : *gradients) {
+                if (!svgVisit()) break;
                 if (p->id && STR_AS(p->id, result->ref)) {
                     _inheritGradient(ctx, result, p);
                     break;
@@ -3961,11 +4018,12 @@ static void _updateComposite(SvgNode* node, SvgNode* root)
 {
     if (node->style->clipPath.url && !node->style->clipPath.node) {
         SvgNode* findResult = _findNodeById(root, node->style->clipPath.url);
-        if (findResult) node->style->clipPath.node = findResult;
+        //Local change: check the type, as the builder reads its data
+        if (findResult && findResult->type == SvgNodeType::ClipPath) node->style->clipPath.node = findResult;
     }
     if (node->style->mask.url && !node->style->mask.node) {
         SvgNode* findResult = _findNodeById(root, node->style->mask.url);
-        if (findResult) node->style->mask.node = findResult;
+        if (findResult && findResult->type == SvgNodeType::Mask) node->style->mask.node = findResult;
     }
     if (node->child.count > 0) {
         for (auto& p : node->child) {

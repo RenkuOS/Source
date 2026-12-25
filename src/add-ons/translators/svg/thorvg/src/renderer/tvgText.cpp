@@ -27,25 +27,25 @@
 Text::Text() = default;
 
 
-Result Text::text(const char* text) noexcept
+Result Text::text(const char* text)
 {
     return to<TextImpl>(this)->text(text);
 }
 
 
-Result Text::font(const char* name) noexcept
+Result Text::font(const char* name)
 {
     return to<TextImpl>(this)->font(name);
 }
 
 
-Result Text::size(float size) noexcept
+Result Text::size(float size)
 {
     return to<TextImpl>(this)->size(size);
 }
 
 
-Result Text::load(const char* filename) noexcept
+Result Text::load(const char* filename)
 {
     LoaderOps ops = {Type::Text, Ownership::Transfer};
     auto ret = Result::InvalidArguments;
@@ -53,13 +53,13 @@ Result Text::load(const char* filename) noexcept
 }
 
 
-Result Text::load(const char* name, const char* data, uint32_t size, const char* mimeType, bool copy) noexcept
+Result Text::load(const char* name, const char* data, uint32_t size, const char* mimeType, bool copy)
 {
     return TextImpl::load(name, data, size, mimeType, copy ? Ownership::Copy : Ownership::Borrow);
 }
 
 
-Result Text::unload(const char* filename) noexcept
+Result Text::unload(const char* filename)
 {
     if (!filename) return Result::InvalidArguments;
     if (LoaderMgr::retrieve(filename)) return Result::Success;
@@ -67,7 +67,7 @@ Result Text::unload(const char* filename) noexcept
 }
 
 
-Result Text::align(float x, float y) noexcept
+Result Text::align(float x, float y)
 {
     to<TextImpl>(this)->fm.align = {x, y};
     PAINT(this)->mark(RenderUpdateFlag::Transform);
@@ -75,20 +75,20 @@ Result Text::align(float x, float y) noexcept
 }
 
 
-Result Text::layout(float w, float h) noexcept
+Result Text::layout(float w, float h)
 {
     to<TextImpl>(this)->layout(w, h);
     return Result::Success;
 }
 
 
-Result Text::fill(uint8_t r, uint8_t g, uint8_t b) noexcept
+Result Text::fill(uint8_t r, uint8_t g, uint8_t b)
 {
     return to<TextImpl>(this)->shape->fill(r, g, b);
 }
 
 
-Result Text::outline(float width, uint8_t r, uint8_t g, uint8_t b) noexcept
+Result Text::outline(float width, uint8_t r, uint8_t g, uint8_t b)
 {
     to<TextImpl>(this)->outlineWidth = width;
     to<TextImpl>(this)->shape->strokeFill(r, g, b);
@@ -97,13 +97,13 @@ Result Text::outline(float width, uint8_t r, uint8_t g, uint8_t b) noexcept
 }
 
 
-Result Text::fill(Fill* f) noexcept
+Result Text::fill(Fill* f)
 {
     return to<TextImpl>(this)->shape->fill(f);
 }
 
 
-Result Text::italic(float shear) noexcept
+Result Text::italic(float shear)
 {
     if (shear < 0.0f) shear = 0.0f;
     else if (shear > 0.5f) shear = 0.5f;
@@ -113,51 +113,51 @@ Result Text::italic(float shear) noexcept
 }
 
 
-Result Text::spacing(float letter, float line) noexcept
+Result Text::spacing(float letter, float line)
 {
     return to<TextImpl>(this)->spacing(letter, line);
 }
 
 
-Result Text::wrap(TextWrap mode) noexcept
+Result Text::wrap(TextWrap mode)
 {
     to<TextImpl>(this)->wrapping(mode);
     return Result::Success;
 }
 
-uint32_t Text::lines() noexcept
+uint32_t Text::lines()
 {
     return to<TextImpl>(this)->lines();
 }
 
-Result Text::metrics(TextMetrics& metrics) const noexcept
+Result Text::metrics(TextMetrics& metrics) const
 {
     return to<TextImpl>(this)->metrics(metrics);
 }
 
-Result Text::metrics(const char* ch, GlyphMetrics& metrics, const char** next) const noexcept
+Result Text::metrics(const char* ch, GlyphMetrics& metrics, const char** next) const
 {
     return to<TextImpl>(this)->metrics(ch, metrics, next);
 }
 
-uint32_t Text::length() const noexcept
+uint32_t Text::length() const
 {
     return to<TextImpl>(this)->length();
 }
 
-const char* Text::text() const noexcept
+const char* Text::text() const
 {
     return to<TextImpl>(this)->utf8;
 }
 
 
-Text* Text::gen() noexcept
+Text* Text::gen()
 {
     return new TextImpl;
 }
 
 
-Type Text::type() const noexcept
+Type Text::type() const
 {
     return Type::Text;
 }

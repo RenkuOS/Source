@@ -251,7 +251,7 @@ struct TextImpl : Text
         return nullptr;
     }
 
-    static Result load(const char* name, const char* data, uint32_t size, const char* mimeType, Ownership owner) noexcept
+    static Result load(const char* name, const char* data, uint32_t size, const char* mimeType, Ownership owner)
     {
         if (!name || (size == 0 && data)) return Result::InvalidArguments;
 

@@ -53,20 +53,20 @@ Canvas::~Canvas()
 }
 
 
-const list<Paint*>& Canvas::paints() const noexcept
+const list<Paint*>& Canvas::paints() const
 {
     return pImpl->scene->paints();
 }
 
 
-Result Canvas::add(Paint* target, Paint* at) noexcept
+Result Canvas::add(Paint* target, Paint* at)
 {
     if (target) return pImpl->add(target, at);
     return Result::InvalidArguments;
 }
 
 
-Result Canvas::draw(bool clear) noexcept
+Result Canvas::draw(bool clear)
 {
     TVGLOG("RENDERER", "Draw S. -------------------------------- Canvas(%p)", this);
     auto ret = pImpl->draw(clear);
@@ -76,7 +76,7 @@ Result Canvas::draw(bool clear) noexcept
 }
 
 
-Result Canvas::update() noexcept
+Result Canvas::update()
 {
     TVGLOG("RENDERER", "Update S. ------------------------------ Canvas(%p)", this);
     auto ret = pImpl->update();
@@ -86,29 +86,29 @@ Result Canvas::update() noexcept
 }
 
 
-Result Canvas::remove(Paint* paint) noexcept
+Result Canvas::remove(Paint* paint)
 {
     return pImpl->remove(paint);
 }
 
 
-Result Canvas::viewport(int32_t x, int32_t y, int32_t w, int32_t h) noexcept
+Result Canvas::viewport(int32_t x, int32_t y, int32_t w, int32_t h)
 {
     return pImpl->viewport(x, y, w, h);
 }
 
 
-Result Canvas::sync() noexcept
+Result Canvas::sync()
 {
     return pImpl->sync();
 }
 
-uint32_t Canvas::dirtyRegions() const noexcept
+uint32_t Canvas::dirtyRegions() const
 {
     return pImpl->dirtyRegions();
 }
 
-Result Canvas::dirtyRegions(Region* regions, uint32_t cnt) const noexcept
+Result Canvas::dirtyRegions(Region* regions, uint32_t cnt) const
 {
     if (!regions || cnt == 0) return Result::InvalidArguments;
     return pImpl->dirtyRegions(regions, cnt);
@@ -128,7 +128,7 @@ SwCanvas::~SwCanvas()
 }
 
 
-Result SwCanvas::target(uint32_t* buffer, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs) noexcept
+Result SwCanvas::target(uint32_t* buffer, uint32_t stride, uint32_t w, uint32_t h, ColorSpace cs)
 {
 #ifdef THORVG_CPU_ENGINE_SUPPORT
     if (pImpl->status == Status::Updating || pImpl->status == Status::Drawing) return Result::InsufficientCondition;
@@ -149,7 +149,7 @@ Result SwCanvas::target(uint32_t* buffer, uint32_t stride, uint32_t w, uint32_t 
 }
 
 
-SwCanvas* SwCanvas::gen(EngineOption op) noexcept
+SwCanvas* SwCanvas::gen(EngineOption op)
 {
 #ifdef THORVG_CPU_ENGINE_SUPPORT
     if (engineInit > 0) {
@@ -179,7 +179,7 @@ GlCanvas::~GlCanvas()
 }
 
 
-Result GlCanvas::target(void* display, void* surface, void* context, int32_t id, uint32_t w, uint32_t h, ColorSpace cs) noexcept
+Result GlCanvas::target(void* display, void* surface, void* context, int32_t id, uint32_t w, uint32_t h, ColorSpace cs)
 {
 #ifdef THORVG_GL_ENGINE_SUPPORT
     if (pImpl->status == Status::Updating || pImpl->status == Status::Drawing) return Result::InsufficientCondition;
@@ -200,7 +200,7 @@ Result GlCanvas::target(void* display, void* surface, void* context, int32_t id,
 }
 
 
-GlCanvas* GlCanvas::gen(EngineOption op) noexcept
+GlCanvas* GlCanvas::gen(EngineOption op)
 {
 #ifdef THORVG_GL_ENGINE_SUPPORT
     if (engineInit > 0) {
@@ -234,12 +234,12 @@ WgCanvas::~WgCanvas()
 #endif
 }
 
-Result WgCanvas::target(void* device, void* instance, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type) noexcept
+Result WgCanvas::target(void* device, void* instance, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type)
 {
     return WgCanvas::target({instance, nullptr, device}, target, w, h, cs, type);
 }
 
-Result WgCanvas::target(const Context& context, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type) noexcept
+Result WgCanvas::target(const Context& context, void* target, uint32_t w, uint32_t h, ColorSpace cs, int type)
 {
 #ifdef THORVG_WG_ENGINE_SUPPORT
     if (pImpl->status == Status::Updating || pImpl->status == Status::Drawing) return Result::InsufficientCondition;
@@ -259,7 +259,7 @@ Result WgCanvas::target(const Context& context, void* target, uint32_t w, uint32
     return Result::NonSupport;
 }
 
-WgCanvas* WgCanvas::gen(EngineOption op) noexcept
+WgCanvas* WgCanvas::gen(EngineOption op)
 {
 #ifdef THORVG_WG_ENGINE_SUPPORT
     if (engineInit > 0) {

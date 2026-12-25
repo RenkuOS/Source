@@ -24,6 +24,7 @@
 #ifndef _TVG_SW_RENDERER_H_
 #define _TVG_SW_RENDERER_H_
 
+#include <chrono>
 #include "tvgRender.h"
 
 struct SwSurface;
@@ -80,6 +81,7 @@ struct SwRenderer : RenderMethod
     static bool term();
 
     SwSurface*           surface = nullptr;           // active surface
+    SwSurface*           mainSfc = nullptr;           // Local change: the surface of the canvas, owned
     SwMpool*             mpool;                       // designated memory pool
     bool                 antiAlias;                   // anti-aliasing support
 
@@ -89,6 +91,11 @@ private:
     Array<SwTask*>       tasks;                       //async task list
     Array<SwSurface*>    compositors;                 //render targets cache list
     RenderDirtyRegion    dirtyRegion;                 //partial rendering support
+    uint64_t             layerSize = 0;               //Local change: bytes of all compositors
+    uint64_t             drawSize = 0;                //Local change: pixels of all tasks and layers
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();  //Local change
+
+    void spend(uint64_t pixels);
 
     ~SwRenderer();
 

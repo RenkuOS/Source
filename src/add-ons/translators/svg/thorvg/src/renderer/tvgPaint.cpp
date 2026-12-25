@@ -298,47 +298,47 @@ Paint :: Paint() = default;
 Paint :: ~Paint() = default;
 
 
-void Paint::rel(Paint* paint) noexcept
+void Paint::rel(Paint* paint)
 {
     if (paint && paint->refCnt() <= 0) delete(paint);
 }
 
 
-Result Paint::rotate(float degree) noexcept
+Result Paint::rotate(float degree)
 {
     if (pImpl->rotate(degree)) return Result::Success;
     return Result::InsufficientCondition;
 }
 
 
-Result Paint::scale(float factor) noexcept
+Result Paint::scale(float factor)
 {
     if (pImpl->scale(factor)) return Result::Success;
     return Result::InsufficientCondition;
 }
 
 
-Result Paint::translate(float x, float y) noexcept
+Result Paint::translate(float x, float y)
 {
     if (pImpl->translate(x, y)) return Result::Success;
     return Result::InsufficientCondition;
 }
 
 
-Result Paint::transform(const Matrix& m) noexcept
+Result Paint::transform(const Matrix& m)
 {
     if (pImpl->transform(m)) return Result::Success;
     return Result::InsufficientCondition;
 }
 
 
-Matrix& Paint::transform() noexcept
+Matrix& Paint::transform()
 {
     return pImpl->transform();
 }
 
 
-Result Paint::bounds(float* x, float* y, float* w, float* h) noexcept
+Result Paint::bounds(float* x, float* y, float* w, float* h)
 {
     Point pt4[4] = {};
     const auto pm = pImpl->ptransform();
@@ -360,7 +360,7 @@ Result Paint::bounds(float* x, float* y, float* w, float* h) noexcept
 }
 
 
-Result Paint::bounds(Point* pt4) noexcept
+Result Paint::bounds(Point* pt4)
 {
     if (!pt4) return Result::InvalidArguments;
     auto pm = pImpl->ptransform();
@@ -368,50 +368,50 @@ Result Paint::bounds(Point* pt4) noexcept
     return Result::InsufficientCondition;
 }
 
-bool Paint::intersects(int32_t x, int32_t y, int32_t w, int32_t h) noexcept
+bool Paint::intersects(int32_t x, int32_t y, int32_t w, int32_t h)
 {
     return intersects(x, y, w, h, false);
 }
 
-bool Paint::intersects(int32_t x, int32_t y, int32_t w, int32_t h, bool visibleOnly) noexcept
+bool Paint::intersects(int32_t x, int32_t y, int32_t w, int32_t h, bool visibleOnly)
 {
     if (w <= 0 || h <= 0) return false;
     return pImpl->intersects({x, y, x + w, y + h}, visibleOnly);
 }
 
 
-Paint* Paint::duplicate() const noexcept
+Paint* Paint::duplicate() const
 {
     return pImpl->duplicate();
 }
 
 
-Result Paint::clip(Shape* clipper) noexcept
+Result Paint::clip(Shape* clipper)
 {
     return pImpl->clip(clipper);
 }
 
 
-Shape* Paint::clip() const noexcept
+Shape* Paint::clip() const
 {
     return pImpl->clipper;
 }
 
 
-Result Paint::mask(Paint* target, MaskMethod method) noexcept
+Result Paint::mask(Paint* target, MaskMethod method)
 {
     if (method > MaskMethod::Darken) return Result::InvalidArguments;
     return pImpl->mask(target, method);
 }
 
 
-MaskMethod Paint::mask(const Paint** target) const noexcept
+MaskMethod Paint::mask(const Paint** target) const
 {
     return pImpl->mask(target);
 }
 
 
-Result Paint::opacity(uint8_t o) noexcept
+Result Paint::opacity(uint8_t o)
 {
     if (pImpl->opacity != o) {
         pImpl->opacity = o;
@@ -421,13 +421,13 @@ Result Paint::opacity(uint8_t o) noexcept
 }
 
 
-uint8_t Paint::opacity() const noexcept
+uint8_t Paint::opacity() const
 {
     return pImpl->opacity;
 }
 
 
-Result Paint::blend(BlendMethod method) noexcept
+Result Paint::blend(BlendMethod method)
 {
     if (method <= BlendMethod::Add || method == BlendMethod::Composition) {
         pImpl->blend(method);
@@ -437,37 +437,37 @@ Result Paint::blend(BlendMethod method) noexcept
 }
 
 
-uint16_t Paint::ref() noexcept
+uint16_t Paint::ref()
 {
     return pImpl->ref();
 }
 
 
-uint16_t Paint::unref(bool free) noexcept
+uint16_t Paint::unref(bool free)
 {
     return pImpl->unrefx(free);
 }
 
 
-uint16_t Paint::refCnt() const noexcept
+uint16_t Paint::refCnt() const
 {
     return pImpl->refCnt;
 }
 
 
-const Paint* Paint::parent() const noexcept
+const Paint* Paint::parent() const
 {
     return pImpl->parent;
 }
 
 
-Result Paint::visible(bool on) noexcept
+Result Paint::visible(bool on)
 {
     return pImpl->visible(!on);
 }
 
 
-bool Paint::visible() const noexcept
+bool Paint::visible() const
 {
     return !pImpl->hidden;
 }

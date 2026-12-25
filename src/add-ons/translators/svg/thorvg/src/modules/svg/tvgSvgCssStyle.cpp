@@ -217,6 +217,7 @@ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title, SvgNodeType t
 {
     if (!style) return nullptr;
     for (auto& p : style->child) {
+        if (!svgVisit()) return nullptr;
         if (p->type == type) {
             if ((!title && !p->id) || (title && p->id && STR_AS(p->id, title))) return p;
         }
@@ -229,6 +230,7 @@ SvgNode* cssFindStyleNode(const SvgNode* style, const char* title)
 {
     if (!style || !title) return nullptr;
     for (auto& p : style->child) {
+        if (!svgVisit()) return nullptr;
         if (p->type == SvgNodeType::CssStyle) {
             if (p->id && STR_AS(p->id, title)) return p;
         }

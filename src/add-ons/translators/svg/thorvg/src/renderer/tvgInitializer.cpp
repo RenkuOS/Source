@@ -82,7 +82,7 @@ static bool _buildVersionInfo(uint32_t* major, uint32_t* minor, uint32_t* micro)
 /* External Class Implementation                                        */
 /************************************************************************/
 
-Result Initializer::init(uint32_t threads) noexcept
+Result Initializer::init(uint32_t threads)
 {
     ScopedLock lock(_key);
     if (engineInit++ > 0) return Result::Success;
@@ -98,7 +98,7 @@ Result Initializer::init(uint32_t threads) noexcept
 }
 
 
-Result Initializer::term() noexcept
+Result Initializer::term()
 {
     ScopedLock lock(_key);
 
@@ -126,7 +126,7 @@ Result Initializer::term() noexcept
 }
 
 
-const char* Initializer::version(uint32_t* major, uint32_t* minor, uint32_t* micro) noexcept
+const char* Initializer::version(uint32_t* major, uint32_t* minor, uint32_t* micro)
 {
     if ((!major && ! minor && !micro) || _buildVersionInfo(major, minor, micro)) return THORVG_VERSION_STRING;
     return nullptr;

@@ -61,7 +61,7 @@ static void _rotate(Point& pt, float radian)
 static void _growBorder(SwStrokeBorder* border, uint32_t newPts)
 {
     if (border->pts.count + newPts <= border->pts.reserved) return;
-    border->pts.grow(newPts * 20);
+    border->pts.grow(newPts * 20 + border->pts.count / 2);  //Local change: a fixed step was slow for long paths
     border->tags = tvg::realloc<uint8_t>(border->tags, border->pts.reserved);      //align the pts / tags memory size
 }
 
@@ -438,6 +438,7 @@ static void _cubicTo(SwStroke& stroke, const Point& ctrl1, const Point& ctrl2, c
     auto limit = bezStack + 32;
     auto arc = bezStack;
     auto firstArc = true;
+    auto splits = 0;  //Local change: far from the origin, a curve never gets small enough
     arc[0] = to;
     arc[1] = ctrl2;
     arc[2] = ctrl1;
@@ -453,7 +454,8 @@ static void _cubicTo(SwStroke& stroke, const Point& ctrl1, const Point& ctrl2, c
         auto valid = _cubicAngle(arc, angleIn, angleMid, angleOut);
 
         //valid size
-        if (valid > 0 && arc < limit) {
+        if (valid > 0 && arc < limit && splits < 1024) {
+            ++splits;
             if (stroke.firstPt) stroke.angleIn = angleIn;
             _splitCubic(arc);
             arc += 3;
@@ -762,6 +764,11 @@ bool strokeParseOutline(SwStroke* stroke, const SwOutline& outline)
     auto cmd = path.cmds.begin();
     auto pts = path.pts.data;
     Point start;
+
+    //Local change: an angle that is not a number never ends
+    for (auto& pt : path.pts) {
+        if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) return false;
+    }
 
     while (cmd < path.cmds.end()) {
         if (*cmd == PathCommand::Close) {

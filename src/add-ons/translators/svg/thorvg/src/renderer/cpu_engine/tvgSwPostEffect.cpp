@@ -52,6 +52,8 @@ static void _gaussianFilter(uint8_t* dst, uint8_t* src, int32_t stride, int32_t 
         dst += (bbox.yMin * stride + bbox.xMin) << 2;
     }
 
+    //Local change: every row takes this many steps, however short it is
+    dimension = std::min(dimension, 4 * w);
     auto iarr = 1.0f / (dimension + dimension + 1);
 
     #pragma omp parallel for
@@ -106,6 +108,7 @@ static int _gaussianInit(SwGaussianBlur* data, float sigma, int quality)
     const auto MAX_LEVEL = SwGaussianBlur::MAX_LEVEL;
 
     if (tvg::zero(sigma)) return 0;
+    sigma = std::min(1e10f, sigma);  //Local change: the sizes below have to fit in an int
 
     data->level = int(SwGaussianBlur::MAX_LEVEL * ((quality - 1) * 0.01f)) + 1;
 

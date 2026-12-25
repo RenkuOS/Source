@@ -40,6 +40,9 @@ void utilExport(SwOutline* outline, const Matrix& transform, BBox& bbox)
         if (bbox.max.x < t.x) bbox.max.x = t.x;
         if (bbox.min.y > t.y) bbox.min.y = t.y;
         if (bbox.max.y < t.y) bbox.max.y = t.y;
+        //Local change: a point far outside overflowed the rasterizer's fixed point math and stacks
+        constexpr float LIMIT = 524288.0f;
+        t = {fminf(fmaxf(t.x, -LIMIT), LIMIT), fminf(fmaxf(t.y, -LIMIT), LIMIT)};
         outline->out.push({int32_t(t.x * 64.0f), int32_t(t.y * 64.0f)});
     }
 }

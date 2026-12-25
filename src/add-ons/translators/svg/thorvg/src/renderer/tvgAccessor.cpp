@@ -75,7 +75,7 @@ struct AccessorImpl : Accessor
 /* External Class Implementation                                        */
 /************************************************************************/
 
-Result Accessor::set(Paint* paint, function<bool(const Paint* paint, void* data)> func, void* data) noexcept
+Result Accessor::set(Paint* paint, function<bool(const Paint* paint, void* data)> func, void* data)
 {
     if (paint && func) {
         IMPL->paint = paint;
@@ -96,7 +96,7 @@ Result Accessor::set(Paint* paint, function<bool(const Paint* paint, void* data)
     return Result::InvalidArguments;
 }
 
-const char* Accessor::name(uint32_t id) noexcept
+const char* Accessor::name(uint32_t id)
 {
     if (IMPL->accessible) {
         auto entity = to<PictureImpl>(IMPL->paint)->access(id);
@@ -105,12 +105,12 @@ const char* Accessor::name(uint32_t id) noexcept
     return nullptr;
 }
 
-uint32_t Accessor::id(const char* name) noexcept
+uint32_t Accessor::id(const char* name)
 {
     return djb2Encode(name);
 }
 
-Accessor* Accessor::gen() noexcept
+Accessor* Accessor::gen()
 {
     return new AccessorImpl;
 }
