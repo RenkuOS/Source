@@ -7,6 +7,7 @@
 #include <Application.h>
 #include <ByteOrder.h>
 #include <DataIO.h>
+#include <Font.h>
 #include <image.h>
 #include <String.h>
 #include <TranslationDefs.h>
@@ -85,6 +86,63 @@ AddTranslatorFile(BTranslatorRoster& roster, const char* path)
 		unload_add_on(image);
 	}
 	return status;
+}
+
+
+// Draws a text on 200 x 40 pixels, and returns the sum of all alpha values. The
+// last covered column goes to _right.
+static uint32
+DrawText(BTranslatorRoster& roster, const char* attributes, const char* text,
+	int32* _right)
+{
+	*_right = -1;
+	BMallocIO input;
+	Fill(input, (std::string("<svg xmlns=\"http://www.w3.org/2000/svg\" "
+		"width=\"200\" height=\"40\"><text x=\"10\" y=\"30\" "
+		"font-size=\"20\" ") + attributes + ">" + text + "</text></svg>")
+		.c_str());
+	BMallocIO output;
+	BMessage extension;
+	extension.AddBool(B_TRANSLATOR_EXT_DATA_ONLY, true);
+	if (roster.Translate(&input, NULL, &extension, &output,
+			B_TRANSLATOR_BITMAP) != B_OK || output.BufferLength() != 32000) {
+		return 0;
+	}
+	uint32 sum = 0;
+	for (int32 i = 3; i < 32000; i += 4) {
+		const uint8 alpha = ((const uint8*)output.Buffer())[i];
+		sum += alpha;
+		if (alpha > 0 && (i / 4) % 200 > *_right)
+			*_right = (i / 4) % 200;
+	}
+	return sum;
+}
+
+
+// Text uses the installed fonts.
+static void
+TestText(BTranslatorRoster& roster)
+{
+	int32 right;
+	const uint32 plain = DrawText(roster, "", "iiii Text", &right);
+	BFont font(be_plain_font);
+	font.SetSize(20);
+	const float width = font.StringWidth("iiii Text");
+	Check(plain > 10000 && plain < 200000, "text is drawn");
+	Check(right > 5 + width && right < 13 + width,
+		"text is as wide as the app_server draws it");
+
+	Check(DrawText(roster, "font-weight=\"bold\"", "iiii Text", &right)
+		> plain * 11 / 10, "bold text is bolder");
+
+	int32 wide;
+	DrawText(roster, "font-family=\"monospace\"", "iiii", &wide);
+	DrawText(roster, "font-family=\"No such font\"", "iiii", &right);
+	Check(right > 10 && wide > right, "monospace has a font of its own");
+
+	// The default font has no Japanese.
+	Check(DrawText(roster, "", "\xe6\x97\xa5\xe6\x9c\xac", &right) > 10000,
+		"other fonts are used for missing characters");
 }
 
 
@@ -235,6 +293,8 @@ TestRoster(BTranslatorRoster& roster, const char* path)
 				"bitmap straight-alpha green pixel");
 		}
 	}
+
+	TestText(roster);
 
 	// Header-only output.
 	input.Seek(0, SEEK_SET);

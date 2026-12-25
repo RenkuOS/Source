@@ -8,8 +8,10 @@
 
 #include "SVGTranslator.h"
 #include "ConfigView.h"
+#include "FontSource.h"
 #include "SVGCore.h"
 
+#include <Application.h>
 #include <ByteOrder.h>
 #include <Catalog.h>
 #include <Errors.h>
@@ -266,7 +268,9 @@ SVGTranslator::DerivedTranslate(BPositionIO* source,
 	}
 
 	SVGCore::Image image;
-	SVGCore::Status status = SVGCore::Render(input, size, &image, headerOnly);
+	SystemFontSource fonts;
+	SVGCore::Status status = SVGCore::Render(input, size, &image, headerOnly,
+		be_app != NULL ? &fonts : NULL);
 	free(input);
 	if (status != SVGCore::kOk)
 		return status == SVGCore::kOutOfMemory ? B_NO_MEMORY : B_ERROR;
