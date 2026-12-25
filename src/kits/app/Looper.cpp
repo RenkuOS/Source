@@ -558,6 +558,12 @@ BLooper::Quit()
 		// disappears before we get to the wait_for_thread() below
 		thread_id thread = Thread();
 
+		// Once we unlock, the looper may quit and delete itself before we
+		// get to post the _QUIT_ message (a B_QUIT_REQUESTED in the queue),
+		// so take the messenger while we still hold the lock, and don't
+		// touch "this" after unlocking.
+		BMessenger messenger(this);
+
 		// We need to unlock here. Otherwise the looper thread can't
 		// dispatch the _QUIT_ message we're going to post.
 		UnlockFully();
@@ -567,7 +573,7 @@ BLooper::Quit()
 		// we put this in the queue, and when it shows up, we'll call Quit()
 		// from our own thread.
 		// QuitRequested() will not be called in this case.
-		PostMessage(_QUIT_);
+		messenger.SendMessage(_QUIT_);
 
 		// We have to wait until the looper is done processing any remaining
 		// messages.
