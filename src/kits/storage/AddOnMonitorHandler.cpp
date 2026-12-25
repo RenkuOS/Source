@@ -302,6 +302,27 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 	node_ref entryNodeRef;
 	make_node_ref(device, node, &entryNodeRef);
 
+	// An entry that is still pending is found by its name later, so follow
+	// the rename, or forget the entry, if it left our directories.
+	bool wasPending = false;
+	EntryList::iterator pendingIter = fPendingEntries.begin();
+	while (pendingIter != fPendingEntries.end()) {
+		if (pendingIter->nref != entryNodeRef) {
+			pendingIter++;
+			continue;
+		}
+
+		wasPending = true;
+		if (watchingToDirectory) {
+			strlcpy(pendingIter->name, name, sizeof(pendingIter->name));
+			pendingIter->dir_nref = toNodeRef;
+			pendingIter++;
+		} else
+			pendingIter = fPendingEntries.erase(pendingIter);
+	}
+	if (wasPending)
+		return;
+
 	if (!watchingToDirectory) {
 		// moved out of our view
 		EntryList::iterator eiter = fromIter->entries.begin();
@@ -317,16 +338,18 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 
 		// Start at the top again, and search until the from directory.
 		// If we find a add-on with the same name then the moved add-on
-		// was not enabled.  So we are done.
+		// was not enabled, and only needs to be removed.
 		DirectoryList::iterator diter = fDirectories.begin();
 		for (; diter != fromIter; diter++) {
-			eiter = diter->entries.begin();
-			if (_FindEntry(info.name, diter->entries, eiter))
+			if (_HasEntry(info.name, diter->entries)) {
+				AddOnRemoved(&info);
 				return;
+			}
 		}
 
-		// finally disable the add-on
+		// disable and destroy the add-on
 		AddOnDisabled(&info);
+		AddOnRemoved(&info);
 
 		// Continue searching for a add-on below us.  If we find a add-on
 		// with the same name, we must enable it.
@@ -334,12 +357,9 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 			eiter = fromIter->entries.begin();
 			if (_FindEntry(info.name, fromIter->entries, eiter)) {
 				AddOnEnabled(&*eiter);
-				return;
+				break;
 			}
 		}
-
-		// finally destroy the addon
-		AddOnRemoved(&info);
 
 		// done
 		return;
@@ -352,6 +372,10 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 		strlcpy(info.name, name, sizeof(info.name));
 		info.nref = entryNodeRef;
 		info.dir_nref = toNodeRef;
+
+		// put the new entry into the target directory, so that it is known
+		// even when it is shadowed
+		_AddNewEntry(toIter->entries, info);
 
 		AddOnCreated(&info);
 
@@ -378,9 +402,6 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 
 		// enable the new add-on
 		AddOnEnabled(&info);
-
-		// put the new entry into the target directory
-		_AddNewEntry(toIter->entries, info);
 
 		// done
 		return;
@@ -491,12 +512,25 @@ AddOnMonitorHandler::StatChanged(ino_t node, dev_t device, int32 statFields)
 		EntryList::iterator eiter = diter->entries.begin();
 		for (; eiter != diter->entries.end(); eiter++) {
 			if (eiter->addon_nref == entryNodeRef) {
-				// Trigger reloading of the add-on
+				// Trigger reloading of the add-on. An add-on that is shadowed
+				// by one in an earlier directory is not enabled, and must
+				// stay disabled.
 				const add_on_entry_info* info = &*eiter;
-				AddOnDisabled(info);
+				bool enabled = true;
+				DirectoryList::iterator shadowIter = fDirectories.begin();
+				for (; shadowIter != diter; shadowIter++) {
+					if (_HasEntry(info->name, shadowIter->entries)) {
+						enabled = false;
+						break;
+					}
+				}
+
+				if (enabled)
+					AddOnDisabled(info);
 				AddOnRemoved(info);
 				AddOnCreated(info);
-				AddOnEnabled(info);
+				if (enabled)
+					AddOnEnabled(info);
 				return;
 			}
 		}

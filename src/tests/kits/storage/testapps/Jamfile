@@ -17,6 +17,10 @@ SimpleTest SafeModeAddOnTest
 	: SafeModeAddOnTest.cpp AddOnMonitorHandler.cpp NodeMonitorHandler.cpp
 	: be translation [ TargetLibstdc++ ] ;
 
+SimpleTest AddOnMonitorHandlerTest
+	: AddOnMonitorHandlerTest.cpp AddOnMonitorHandler.cpp NodeMonitorHandler.cpp
+	: be [ TargetLibstdc++ ] ;
+
 SimpleTest NodeMonitorTest
 	: NodeMonitorTest.cpp : be [ TargetLibsupc++ ] ;
 
