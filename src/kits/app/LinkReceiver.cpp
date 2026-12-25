@@ -55,6 +55,33 @@
 namespace BPrivate {
 
 
+/*!	Whether \a size bytes of data can be read from the message, which has
+	\a left bytes left at \a position. Data under kMaxBufferSize is stored in
+	the message itself; larger data is in an area, of which the message holds
+	only the ID. Checking this first keeps a peer from making us allocate far
+	more than it sent.
+*/
+static bool
+data_available(const char* position, int32 left, size_t size)
+{
+	if (size < kMaxBufferSize)
+		return left >= 0 && size <= (size_t)left;
+
+	if (left < (int32)sizeof(area_id))
+		return false;
+
+	area_id area;
+	memcpy(&area, position, sizeof(area_id));
+
+	// The same checks as in Read()
+	area_info info;
+	return get_area_info(area, &info) == B_OK
+		&& info.team == BPrivate::current_team()
+		&& strcmp(info.name, "LinkSenderArea") == 0
+		&& info.size >= size;
+}
+
+
 LinkReceiver::LinkReceiver(port_id port)
 	:
 	fReceivePort(port), fRecvBuffer(NULL), fRecvPosition(0), fRecvStart(0),
@@ -335,12 +362,18 @@ LinkReceiver::ReadString(char** _string, size_t* _length)
 		return status;
 
 	char *string;
-	if (length < 0) {
+	if (length < 0 || length == INT32_MAX) {
 		status = B_ERROR;
 		goto err;
 	}
 
-	string = (char *)malloc(length + 1);
+	if (!data_available(fRecvBuffer + fRecvPosition,
+			fRecvStart + fReplySize - fRecvPosition, length)) {
+		status = B_BAD_DATA;
+		goto err;
+	}
+
+	string = (char *)malloc((size_t)length + 1);
 	if (string == NULL) {
 		status = B_NO_MEMORY;
 		goto err;
@@ -380,8 +413,14 @@ LinkReceiver::ReadString(BString &string, size_t* _length)
 	if (status < B_OK)
 		return status;
 
-	if (length < 0) {
+	if (length < 0 || length == INT32_MAX) {
 		status = B_ERROR;
+		goto err;
+	}
+
+	if (!data_available(fRecvBuffer + fRecvPosition,
+			fRecvStart + fReplySize - fRecvPosition, length)) {
+		status = B_BAD_DATA;
 		goto err;
 	}
 
@@ -455,25 +494,36 @@ err:
 status_t
 LinkReceiver::ReadRegion(BRegion* region)
 {
-	status_t status = Read(&region->fCount, sizeof(int32));
-	if (status >= B_OK && (region->fCount < 0
-			|| region->fCount > (int32)(INT32_MAX / sizeof(clipping_rect)))) {
-		region->MakeEmpty();
-		return B_BAD_DATA;
+	// Only store the count once the rectangles are read: a region whose
+	// count is larger than its data would overflow when it is copied.
+	int32 count;
+	clipping_rect bounds;
+	status_t status = Read(&count, sizeof(int32));
+	if (status >= B_OK && (count < 0
+			|| count > (int32)(INT32_MAX / sizeof(clipping_rect)))) {
+		status = B_BAD_DATA;
 	}
 	if (status >= B_OK)
-		status = Read(&region->fBounds, sizeof(clipping_rect));
-	if (status >= B_OK) {
-		if (!region->_SetSize(region->fCount)) {
-			status = B_NO_MEMORY;
-		} else if (region->fCount > 0) {
-			status = Read(region->fData,
-				region->fCount * sizeof(clipping_rect));
-		}
-		if (status < B_OK)
-			region->MakeEmpty();
+		status = Read(&bounds, sizeof(clipping_rect));
+	if (status >= B_OK && !data_available(fRecvBuffer + fRecvPosition,
+			fRecvStart + fReplySize - fRecvPosition,
+			(size_t)count * sizeof(clipping_rect))) {
+		status = B_BAD_DATA;
 	}
-	return status;
+	if (status >= B_OK && !region->_SetSize(count))
+		status = B_NO_MEMORY;
+	if (status >= B_OK) {
+		region->fBounds = bounds;
+		if (count > 0)
+			status = Read(region->fData, count * sizeof(clipping_rect));
+	}
+	if (status < B_OK) {
+		region->MakeEmpty();
+		return status;
+	}
+
+	region->fCount = count;
+	return B_OK;
 }
 
 
