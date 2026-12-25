@@ -234,12 +234,17 @@ postoffice_func(fs_nspace *ns)
 
 			if (call) {
 				call->buffer=(uint8 *)malloc(bytes);
-				if (call->buffer == NULL) {
+				if (call->buffer != NULL) {
+					memcpy(call->buffer, buffer, bytes);
+					call->bytes=bytes;
+				} else {
+					// the call was already removed from the pending list, so
+					// nobody else can wake the sender: release the semaphore
+					// ourselves with a NULL buffer so the sender fails fast
+					// instead of sitting through the full retry/timeout cycle
 					ERROR("postoffice: out of memory for reply buffer\n");
-					continue;
+					call->bytes=0;
 				}
-				memcpy(call->buffer, buffer, bytes);
-				call->bytes=bytes;
 
 				while (release_sem (call->sem) == B_INTERRUPTED);
 			} else {
