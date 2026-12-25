@@ -408,9 +408,13 @@ BMessage::_Clear()
 	if (fHeader != NULL) {
 		// We're going to destroy all information of this message. If there's
 		// still someone waiting for a reply to this message, we have to send
-		// one now.
-		if (IsSourceWaiting())
-			SendReply(B_NO_REPLY);
+		// one now. Don't wait for room in the reply port: the sender picked
+		// it, and if it is full and nobody reads it, whoever deletes this
+		// message would wait forever.
+		if (IsSourceWaiting()) {
+			BMessage reply(B_NO_REPLY);
+			SendReply(&reply, BMessenger(), 0);
+		}
 
 		if (fHeader->message_area >= 0)
 			_Dereference();
@@ -2305,7 +2309,7 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 		if (result != B_OK)
 			return result;
 
-		return toMessage.SendTo(port, token);
+		return toMessage.SendTo(port, token, -1, -1, timeout);
 	} else if (fHeader->data_size > B_PAGE_SIZE * 10) {
 		// ToDo: bind the above size to the max port message size
 		// use message passing by area for such a large message
