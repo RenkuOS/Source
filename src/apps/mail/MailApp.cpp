@@ -36,6 +36,7 @@ of their respective holders. All rights reserved.
 #include "MailApp.h"
 
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,6 +97,28 @@ static const char *kIndexDirectory = "word_index";
 static const char *kWordsPath = "/boot/optional/goodies/words";
 static const char *kExact = ".exact";
 static const char *kMetaphone = ".metaphone";
+
+
+// The window frames are kept with their size at 100%, and their position on
+// screen.
+static BRect
+size_at_100_percent(BRect frame)
+{
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+	return frame;
+}
+
+
+static BRect
+size_at_scale(BRect frame)
+{
+	const float scaling = ui_scale();
+	frame.right = roundf(frame.left + (frame.Width() + 1) * scaling - 1);
+	frame.bottom = roundf(frame.top + (frame.Height() + 1) * scaling - 1);
+	return frame;
+}
 
 
 TMailApp::TMailApp()
@@ -362,7 +385,8 @@ TMailApp::MessageReceived(BMessage *msg)
 			if (fSigWindow != NULL)
 				fSigWindow->Activate(true);
 			else {
-				fSigWindow = new TSignatureWindow(fSignatureWindowFrame);
+				fSigWindow = new TSignatureWindow(
+					size_at_scale(fSignatureWindowFrame));
 				if (!fSignatureWindowFrame.IsValid()) {
 					TMailWindow* window = _ActiveWindow();
 					if (window != NULL)
@@ -405,7 +429,11 @@ TMailApp::MessageReceived(BMessage *msg)
 
 				case SIG_WINDOW:
 					fSigWindow = NULL;
-					msg->FindRect("window frame", &fSignatureWindowFrame);
+					if (msg->FindRect("window frame", &fSignatureWindowFrame)
+							== B_OK) {
+						fSignatureWindowFrame
+							= size_at_100_percent(fSignatureWindowFrame);
+					}
 					break;
 			}
 
@@ -812,7 +840,7 @@ void
 TMailApp::SetLastWindowFrame(BRect frame)
 {
 	BAutolock _(this);
-	fLastMailWindowFrame = frame;
+	fLastMailWindowFrame = size_at_100_percent(frame);
 }
 
 
@@ -844,6 +872,7 @@ TMailApp::LoadOldSettings()
 		return status;
 
 	file.Read(&fMailWindowFrame, sizeof(BRect));
+	fMailWindowFrame = size_at_100_percent(fMailWindowFrame);
 //	file.Read(&level, sizeof(level));
 
 	font_family	fontFamily;
@@ -859,6 +888,7 @@ TMailApp::LoadOldSettings()
 		fContentFont.SetFamilyAndStyle(fontFamily, fontStyle);
 
 	file.Read(&fSignatureWindowFrame, sizeof(BRect));
+	fSignatureWindowFrame = size_at_100_percent(fSignatureWindowFrame);
 	file.Seek(1, SEEK_CUR);	// ignore (bool) show header
 	file.Read(&fWrapMode, sizeof(bool));
 	file.Read(&fPrefsWindowPos, sizeof(BPoint));
@@ -944,6 +974,7 @@ TMailApp::SaveSettings()
 
 	BMessage settings('BeMl');
 	settings.AddRect("MailWindowSize", fMailWindowFrame);
+	settings.AddBool("WindowSizesAt100%", true);
 //	settings.AddInt32("ExperienceLevel", level);
 
 	font_family fontFamily;
@@ -1038,6 +1069,12 @@ TMailApp::LoadSettings()
 	if (settings.FindRect("SignatureWindowSize", &rect) == B_OK)
 		fSignatureWindowFrame = rect;
 
+	if (!settings.GetBool("WindowSizesAt100%")) {
+		// older settings have the sizes in pixels
+		fMailWindowFrame = size_at_100_percent(fMailWindowFrame);
+		fSignatureWindowFrame = size_at_100_percent(fSignatureWindowFrame);
+	}
+
 	bool boolValue;
 	if (settings.FindBool("WordWrapMode", &boolValue) == B_OK)
 		fWrapMode = boolValue;
@@ -1127,7 +1164,7 @@ TMailApp::NewWindow(const entry_ref* ref, const char* to, bool resend,
 		r.Set(40 * fontFactor, 40 * fontFactor, fontFactor * (40 + WIND_WIDTH),
 			fontFactor * (40 + WIND_HEIGHT));
 	} else
-		r = fMailWindowFrame;
+		r = size_at_scale(fMailWindowFrame);
 
 	// cascading windows
 	r.OffsetBy(fontFactor * (((fWindowCount + 5) % 10) * 15 - 75),

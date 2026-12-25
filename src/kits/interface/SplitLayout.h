@@ -41,6 +41,7 @@ public:
 
 			float				SplitterSize() const;
 			void				SetSplitterSize(float size);
+	static	float				DefaultSplitterSize(float scale);
 
 	virtual	BLayoutItem*		AddView(BView* child);
 	virtual	BLayoutItem*		AddView(int32 index, BView* child);

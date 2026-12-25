@@ -49,7 +49,6 @@ protected:
 
 	virtual	BSize			MinSize();
 
-	virtual void			FrameResized(float width, float height);
 	virtual void			MouseDown(BPoint where);
 	virtual void			MouseUp(BPoint where);
 	virtual void			MouseMoved(BPoint where, uint32 transit,
@@ -66,7 +65,9 @@ private:
 			void			_UpdateFontSize();
 			void			_UpdateSize();
 			bool			_GetTopmostCharacter(uint32& character,
-								int32& offset) const;
+								bool& inTitle, float& fraction) const;
+			void			_ScrollToTopmostCharacter(uint32 character,
+								bool inTitle, float fraction);
 			BRect			_FrameFor(uint32 character) const;
 			void			_CopyToClipboard(const char* text);
 			bool			_HasGlyphForCharacter(const char* character) const;
@@ -80,7 +81,9 @@ private:
 			BRect			fCurrentCharacterFrame;
 			bool			fHasTopCharacter;
 			uint32			fTopCharacter;
-			int32			fTopOffset;
+			bool			fTopInTitle;
+			float			fTopFraction;
+			float			fTop;
 			BPopUpMenu*		fMenu;
 
 			bool			fShowPrivateBlocks;

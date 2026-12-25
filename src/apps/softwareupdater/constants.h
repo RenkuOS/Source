@@ -78,6 +78,7 @@ enum {
 // Settings keys
 #define kKeyShowDetails "ShowDetails"
 #define kKeyWindowFrame "WindowFrame"
+#define kKeyWindowSizeAt100Percent "WindowSizeAt100%"
 #define kKeyAutoCleanUpAdminDirectory "AutoCleanUpAdminDirectory"
 
 #endif // CONSTANTS_H

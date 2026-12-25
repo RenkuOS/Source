@@ -355,12 +355,11 @@ TBarMenuBar::FetchTeamIcon()
 	}
 
 	if (fTeamIconData != NULL && fTeamIconSize > 0) {
-		// seems valid, scale bitmap according to be_bold_font size
-		float iconHeight = std::max(kTeamIconBitmapHeight,
-			ceilf(kTeamIconBitmapHeight * be_bold_font->Size() / 12.f));
+		// seems valid, scale bitmap according to the user interface scale
+		float iconHeight = ceilf(kTeamIconBitmapHeight * ui_scale());
 		BRect iconRect = BRect(0, 0, iconHeight, iconHeight);
 		iconRect.InsetBy(-1, -1);
-			// grow icon by 1px so that it renders nicely at 12pt font size
+			// grow icon by 1px so that it renders nicely at 100%
 		BBitmap* icon = new(std::nothrow) BBitmap(iconRect, B_RGBA32);
 		if (icon != NULL && icon->InitCheck() == B_OK
 			&& BIconUtils::GetVectorIcon(fTeamIconData, fTeamIconSize, icon)
