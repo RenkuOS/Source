@@ -401,6 +401,28 @@ list_routes(net_domain_private* domain, void* buffer, size_t size)
 }
 
 
+/*!	Like remove_route(), but if \a removeRoute has a gateway, a default route
+	is only removed when it goes through that gateway: find_route() matches a
+	default route by its interface address alone, since add_route() allows
+	only one default route for each of them.
+*/
+static status_t
+remove_route_through_gateway(net_domain* _domain,
+	const net_route* removeRoute)
+{
+	net_domain_private* domain = (net_domain_private*)_domain;
+	RecursiveLocker locker(domain->lock);
+
+	net_route_private* route = find_route(domain, removeRoute);
+	if (route == NULL || (removeRoute->gateway != NULL
+			&& !domain->address_module->equal_addresses(route->gateway,
+				removeRoute->gateway)))
+		return B_ENTRY_NOT_FOUND;
+
+	return remove_route(domain, removeRoute);
+}
+
+
 status_t
 control_routes(struct net_interface* _interface, net_domain* domain,
 	int32 option, void* argument, size_t length)
@@ -457,7 +479,7 @@ control_routes(struct net_interface* _interface, net_domain* domain,
 					break;
 				if (other != address && other->domain == domain) {
 					route.interface_address = other;
-					status = remove_route(domain, &route);
+					status = remove_route_through_gateway(domain, &route);
 				}
 				other->ReleaseReference();
 			}

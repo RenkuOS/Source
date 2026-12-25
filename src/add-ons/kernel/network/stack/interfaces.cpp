@@ -628,7 +628,10 @@ Interface::AddressForRoute(net_domain* domain, const sockaddr* gateway)
 	if (domain->family == AF_INET) {
 		AddressList::Iterator iterator = fAddresses.GetIterator();
 		while (InterfaceAddress* address = iterator.Next()) {
-			if (address->domain != domain || !address->LocalIsDefined())
+			// An address that was unconfigured is 0.0.0.0, not undefined.
+			if (address->domain != domain || !address->LocalIsDefined()
+				|| domain->address_module->is_empty_address(address->local,
+					false))
 				continue;
 
 			if (gateway != NULL && gateway->sa_family == AF_INET
