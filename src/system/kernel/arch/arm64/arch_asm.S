@@ -4,6 +4,7 @@
  */
 #include <arch/arm/arch_cpu.h>
 #include <asm_defs.h>
+#include <kernel/arch/arm64/arm_registers.h>
 #include "asm_offsets.h"
 #include "syscall_numbers.h"
 
@@ -19,7 +20,9 @@ sub	\xt, sp, \xt
 sub	sp, sp, \xt
 .endm
 
-.macro EXCEPTION_ENTRY el
+// svc is 1 only for the synchronous EL0 vector: ESR_EL1 is not written by
+// interrupts, so other vectors would see a stale exception class.
+.macro EXCEPTION_ENTRY el svc
 	// interrupts are automatically disabled by hardware
 
 	// avoid using sp in case it is misaligned
@@ -47,8 +50,28 @@ sub	sp, sp, \xt
 	stp	   x28, fp,  [x19, #(IFRAME_x + 28 * 8)]
 	str	   x30,      [x19, #(IFRAME_lr)]
 
+.if \svc
+	// An svc is a function call for userland, so only the AAPCS64
+	// callee-saved FP state needs saving, unless FPCR is not 0, which
+	// the kernel must not run with.
+	mrs x0, ESR_EL1
+	mrs x1, FPCR
+	lsr x0, x0, #(ESR_ELx_EC_SHIFT)
+	cmp x0, #(EXCP_SVC64)
+	ccmp x1, xzr, #0, eq
 	add x0, x19, #(IFRAME_fpu)
+	bne 1f
+	bl	_fp_save_syscall
+	mov x0, #(FPU_MODE_SYSCALL)
+	str x0, [x19, #(IFRAME_fpu_mode)]
+	b	2f
+1:
+.else
+	add x0, x19, #(IFRAME_fpu)
+.endif
 	bl	_fp_save
+	str xzr, [x19, #(IFRAME_fpu_mode)]
+2:
 
 .if \el == 0
 	mrs x0, SP_EL0
@@ -76,8 +99,19 @@ sub	sp, sp, \xt
 	// x19 is callee-saved so it still points to IFRAME
 	// x0, x1, x18, x19 will be restored at the very end
 
+.if \el == 0
+	ldr x1, [x19, #(IFRAME_fpu_mode)]
+	add x0, x19, #(IFRAME_fpu)
+	cbz x1, 1f
+	bl	_fp_restore_syscall
+	b	2f
+1:
+	bl	_fp_restore
+2:
+.else
 	add x0, x19, #(IFRAME_fpu)
 	bl	_fp_restore
+.endif
 
 	ldr x0,  [x19, #(IFRAME_elr)]
 	ldr x1,  [x19, #(IFRAME_spsr)]
@@ -126,9 +160,9 @@ sub	sp, sp, \xt
 	eret
 .endm
 
-.macro EXCEPTION_HANDLER el name func
+.macro EXCEPTION_HANDLER el name func svc=0
 	STATIC_FUNCTION(handle_\name):
-		EXCEPTION_ENTRY \el
+		EXCEPTION_ENTRY \el \svc
 
 		// prepare aligned sp for C function
 		and sp, x19, #0xfffffffffffffff0
@@ -182,7 +216,7 @@ EXCEPTION_HANDLER 1 el1h_irq do_irq_handler
 EXCEPTION_HANDLER 1 el1h_fiq do_fiq_handler
 EXCEPTION_HANDLER 1 el1h_error do_error_handler
 
-EXCEPTION_HANDLER 0 el0_sync do_sync_handler
+EXCEPTION_HANDLER 0 el0_sync do_sync_handler 1
 EXCEPTION_HANDLER 0 el0_irq do_irq_handler
 EXCEPTION_HANDLER 0 el0_fiq do_fiq_handler
 EXCEPTION_HANDLER 0 el0_error do_error_handler
@@ -255,6 +289,74 @@ FUNCTION(_fp_restore):
 1:
 	ret
 FUNCTION_END(_fp_restore)
+
+/*!	Saves the FP state of a thread entering the kernel with svc and FPCR == 0
+	(IFRAME_FPU_MODE_SYSCALL): d8-d15 into the low halves of their q slots,
+	and FPSR. FPSR is not reset: no kernel code depends on its cumulative
+	flags. FPCR is 0 already.
+*/
+STATIC_FUNCTION(_fp_save_syscall):
+	str d8,  [x0, #(8 * 16)]
+	str d9,  [x0, #(9 * 16)]
+	str d10, [x0, #(10 * 16)]
+	str d11, [x0, #(11 * 16)]
+	str d12, [x0, #(12 * 16)]
+	str d13, [x0, #(13 * 16)]
+	str d14, [x0, #(14 * 16)]
+	str d15, [x0, #(15 * 16)]
+	mrs x1, FPSR
+	str x1, [x0, #(FPU_fpsr)]
+	str xzr, [x0, #(FPU_fpcr)]
+	ret
+FUNCTION_END(_fp_save_syscall)
+
+/*!	Counterpart of _fp_save_syscall(). Loading d8-d15 also zeroes the upper
+	halves of v8-v15; all other vector registers are zeroed, so that no kernel
+	data reaches userland. FPCR is 0 in the kernel and stays as it is.
+*/
+STATIC_FUNCTION(_fp_restore_syscall):
+	ldr d8,  [x0, #(8 * 16)]
+	ldr d9,  [x0, #(9 * 16)]
+	ldr d10, [x0, #(10 * 16)]
+	ldr d11, [x0, #(11 * 16)]
+	ldr d12, [x0, #(12 * 16)]
+	ldr d13, [x0, #(13 * 16)]
+	ldr d14, [x0, #(14 * 16)]
+	ldr d15, [x0, #(15 * 16)]
+	movi v0.2d, #0
+	movi v1.2d, #0
+	movi v2.2d, #0
+	movi v3.2d, #0
+	movi v4.2d, #0
+	movi v5.2d, #0
+	movi v6.2d, #0
+	movi v7.2d, #0
+	movi v16.2d, #0
+	movi v17.2d, #0
+	movi v18.2d, #0
+	movi v19.2d, #0
+	movi v20.2d, #0
+	movi v21.2d, #0
+	movi v22.2d, #0
+	movi v23.2d, #0
+	movi v24.2d, #0
+	movi v25.2d, #0
+	movi v26.2d, #0
+	movi v27.2d, #0
+	movi v28.2d, #0
+	movi v29.2d, #0
+	movi v30.2d, #0
+	movi v31.2d, #0
+
+	// avoid restoring FPSR if it hasn't changed
+	ldr x1, [x0, #(FPU_fpsr)]
+	mrs x2, FPSR
+	cmp x2, x1
+	beq 1f
+	msr FPSR, x1
+1:
+	ret
+FUNCTION_END(_fp_restore_syscall)
 
 FUNCTION(_arch_context_swap):
 	// save

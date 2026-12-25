@@ -191,12 +191,35 @@ get_signal_stack(Thread* thread, struct iframe* frame,
 }
 
 
+/*!	Turns a syscall frame (IFRAME_FPU_MODE_SYSCALL), whose fpu holds only
+	d8-d15 and FPSR, into a full frame with what userland would get on return:
+	the other vector registers and the upper halves of v8-v15 are zero.
+	Code that reads frame->fpu must call this first, since the other slots of
+	a syscall frame hold stale kernel stack data.
+*/
+static void
+complete_syscall_fpu_frame(iframe* frame)
+{
+	if (frame->fpu_mode == IFRAME_FPU_MODE_FULL)
+		return;
+
+	for (int i = 0; i < 32; i++) {
+		if (i < 8 || i > 15)
+			frame->fpu.regs[i * 2] = 0;
+		frame->fpu.regs[i * 2 + 1] = 0;
+	}
+	frame->fpu_mode = IFRAME_FPU_MODE_FULL;
+}
+
+
 status_t
 arch_setup_signal_frame(Thread *thread, struct sigaction *sa,
 	struct signal_frame_data *signalFrameData)
 {
 	iframe_stack* iframes = &thread->arch_info.iframes;
 	iframe *frame = iframes->frames[iframes->index - 1];
+
+	complete_syscall_fpu_frame(frame);
 
 	memcpy(signalFrameData->context.uc_mcontext.x, frame->x, sizeof(frame->x));
 	signalFrameData->context.uc_mcontext.x[29] = frame->fp;
@@ -268,6 +291,9 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 		sizeof(signalFrameData->context.uc_mcontext.fp_q));
 	frame->fpu.fpsr = signalFrameData->context.uc_mcontext.fpsr;
 	frame->fpu.fpcr = signalFrameData->context.uc_mcontext.fpcr;
+	// This syscall's frame may be a syscall one, which would restore only
+	// d8-d15: the interrupted code needs all of the registers back.
+	frame->fpu_mode = IFRAME_FPU_MODE_FULL;
 
 	return frame->x[0];
 }
@@ -277,6 +303,8 @@ void
 arch_store_fork_frame(struct arch_fork_arg *arg)
 {
 	iframe_stack* iframes = &thread_get_current_thread()->arch_info.iframes;
+	// A syscall frame's fpu_mode is copied too: the child returns from fork()
+	// with the parent's d8-d15 and FPSR, and the other registers zeroed.
 	memcpy(&arg->frame, iframes->frames[iframes->index - 1], sizeof(iframe));
 	arg->frame.x[0] = 0;
 }
