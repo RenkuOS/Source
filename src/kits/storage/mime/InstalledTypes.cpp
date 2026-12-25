@@ -173,13 +173,14 @@ InstalledTypes::AddType(const char *type)
 	}
 	if (i == len) {
 		// Supertype only
-		return _AddSupertype(type);
+		return _AddSupertype(BPrivate::Storage::to_lower(type).c_str());
 	}
 
-	// Copy the supertype
+	// Copy the supertype; the map is built with lowercase supertypes
 	char super[B_PATH_NAME_LENGTH];
 	strncpy(super, type, i);
 	super[i] = 0;
+	BPrivate::Storage::to_lower(super);
 
 	// Get a pointer to the subtype
 	const char *sub = &(type[i+1]);
@@ -212,13 +213,14 @@ InstalledTypes::RemoveType(const char *type)
 	}
 	if (i == len) {
 		// Supertype only
-		return _RemoveSupertype(type);
+		return _RemoveSupertype(BPrivate::Storage::to_lower(type).c_str());
 	}
 
-	// Copy the supertype
+	// Copy the supertype; the map is built with lowercase supertypes
 	char super[B_PATH_NAME_LENGTH];
 	strncpy(super, type, i);
 	super[i] = 0;
+	BPrivate::Storage::to_lower(super);
 
 	// Get a pointer to the subtype
 	const char *sub = &(type[i+1]);

@@ -103,6 +103,7 @@ private:
 class MimeDatabaseTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(MimeDatabaseTest);
 	CPPUNIT_TEST(LongTypeAttribute_InstalledTypes_ReturnsType);
+	CPPUNIT_TEST(MixedCase_InstalledTypes_AddsAndRemovesType);
 	CPPUNIT_TEST(SetFileExtensions_GuessMimeType_UsesNewExtensions);
 	CPPUNIT_TEST(Delete_GuessMimeType_ForgetsType);
 	CPPUNIT_TEST(DeleteUserCopy_GuessMimeType_UsesSystemType);
@@ -152,6 +153,37 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK,
 			installedTypes.GetInstalledTypes("text", &subtypes));
 		CPPUNIT_ASSERT(_HasString(subtypes, kTypesField, longType));
+	}
+
+	void MixedCase_InstalledTypes_AddsAndRemovesType()
+	{
+		// The map of supertypes is built lowercase, and the subtypes keep
+		// the case of their META:TYPE, but types added or removed later
+		// were looked up with the case they were given.
+		_CreateType("text", "plain", "text/plain");
+		InstalledTypes installedTypes(fLocation);
+		BMessage types;
+		CPPUNIT_ASSERT_EQUAL(B_OK, installedTypes.GetInstalledTypes(&types));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, installedTypes.AddType("text/X-Foo"));
+		CPPUNIT_ASSERT_EQUAL(1, _CountTypes(installedTypes, "text/x-foo"));
+		CPPUNIT_ASSERT_EQUAL(B_NAME_IN_USE,
+			installedTypes.AddType("text/x-foo"));
+		CPPUNIT_ASSERT_EQUAL(1, _CountTypes(installedTypes, "text/x-foo"));
+		CPPUNIT_ASSERT_EQUAL(B_OK, installedTypes.RemoveType("text/x-foo"));
+		CPPUNIT_ASSERT_EQUAL(0, _CountTypes(installedTypes, "text/x-foo"));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, installedTypes.AddType("Text/Bar"));
+		BMessage supertypes;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			installedTypes.GetInstalledSupertypes(&supertypes));
+		CPPUNIT_ASSERT(!_HasString(supertypes, kSupertypesField, "Text"));
+		BMessage subtypes;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			installedTypes.GetInstalledTypes("text", &subtypes));
+		CPPUNIT_ASSERT(_HasString(subtypes, kTypesField, "text/Bar"));
+		CPPUNIT_ASSERT_EQUAL(B_OK, installedTypes.RemoveType("text/bar"));
+		CPPUNIT_ASSERT_EQUAL(0, _CountTypes(installedTypes, "text/bar"));
 	}
 
 	void SetFileExtensions_GuessMimeType_UsesNewExtensions()
@@ -408,6 +440,21 @@ public:
 	}
 
 private:
+	//! Counts the installed types that are \a type, ignoring case.
+	int32 _CountTypes(InstalledTypes& installedTypes, const char* type)
+	{
+		BMessage types;
+		CPPUNIT_ASSERT_EQUAL(B_OK, installedTypes.GetInstalledTypes(&types));
+		int32 count = 0;
+		const char* value;
+		for (int32 i = 0; types.FindString(kTypesField, i, &value) == B_OK;
+				i++) {
+			if (strcasecmp(value, type) == 0)
+				count++;
+		}
+		return count;
+	}
+
 	bool _GuessByName(Database& database, const char* name, const char* type)
 	{
 		BString result;

@@ -129,7 +129,7 @@ status_t
 Supertype::FillMessageWithTypes(BMessage &msg) const
 {
 	status_t err = B_OK;
-	std::set<std::string>::const_iterator i;
+	std::set<std::string, CaseInsensitiveLess>::const_iterator i;
 	for (i = fSubtypes.begin(); i != fSubtypes.end() && !err; i++) {
 		std::string type = fName + "/" + *i;
 		err = msg.AddString(kTypesField, type.c_str());

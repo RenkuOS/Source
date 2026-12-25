@@ -12,6 +12,8 @@
 
 #include <SupportDefs.h>
 
+#include <strings.h>
+
 #include <string>
 #include <set>
 
@@ -23,6 +25,14 @@ namespace Mime {
 
 class Supertype {
 public:
+	//! Orders subtypes ignoring case, as the database's file names do.
+	struct CaseInsensitiveLess {
+		bool operator()(const std::string& a, const std::string& b) const
+		{
+			return strcasecmp(a.c_str(), b.c_str()) < 0;
+		}
+	};
+
 	Supertype(const char *super = NULL);
 	~Supertype();
 	
@@ -38,7 +48,7 @@ public:
 private:
 	status_t CreateMessageWithTypes(BMessage **result) const;
 
-	std::set<std::string> fSubtypes;
+	std::set<std::string, CaseInsensitiveLess> fSubtypes;
 	BMessage *fCachedMessage;
 	std::string fName;
 };
