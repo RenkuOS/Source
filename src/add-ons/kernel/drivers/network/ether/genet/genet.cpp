@@ -2,6 +2,7 @@
  * Copyright 2026, Bryan Irvine
  * Copyright (c) 2020 Michael J Karels
  * Copyright (c) 2016, 2020 Jared McNeill <jmcneill@invisible.ca>
+ * Copyright 2026, air/OS. All rights reserved.
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Redistribution and use in source and binary forms, with or without
@@ -47,7 +48,8 @@
  * net_buffer and ioctl glue, the buffer scheme, the PHY polling) was
  * written for Haiku/RenkuOS and is offered under the same terms. The
  * cacheable buffers and the batched, masked completion interrupts follow
- * air/OS's bcm_genet (MIT, commit b355567d48).
+ * air/OS's bcm_genet (commit b355567d48), Copyright 2026, air/OS, distributed
+ * under the terms of the MIT License.
  *
  * Acknowledgements: thanks to the authors of the drivers this one was
  * written with, or checked against:
