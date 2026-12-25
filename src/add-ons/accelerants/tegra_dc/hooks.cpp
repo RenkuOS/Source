@@ -23,6 +23,19 @@ hardware_cursor_enabled()
 }
 
 
+/*!	"2d_engine false" leaves copying to the screen to the CPU.
+*/
+static bool
+present_engine_enabled()
+{
+	void* settings = load_driver_settings("tegra_dc");
+	bool enabled = get_driver_boolean_parameter(settings, "2d_engine", true,
+		true);
+	unload_driver_settings(settings);
+	return enabled;
+}
+
+
 extern "C" void*
 get_accelerant_hook(uint32 feature, void* data)
 {
@@ -73,6 +86,14 @@ get_accelerant_hook(uint32 feature, void* data)
 		case B_SHOW_CURSOR:
 			return hardware_cursor_enabled()
 				? (void*)tegra_dc_show_cursor : NULL;
+
+		// copying to the screen
+		case B_ACCELERANT_ALLOCATE_BACK_BUFFER:
+			return present_engine_enabled()
+				? (void*)tegra_dc_allocate_back_buffer : NULL;
+		case B_ACCELERANT_PRESENT_BACK_BUFFER:
+			return present_engine_enabled()
+				? (void*)tegra_dc_present_back_buffer : NULL;
 
 		// brightness and display power
 		case B_SET_BRIGHTNESS:

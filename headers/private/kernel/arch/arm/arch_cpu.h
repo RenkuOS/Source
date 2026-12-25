@@ -158,6 +158,7 @@ void arm_clean_invalidate_dcache_all(void);
 void arm_outer_cache_clean_range(phys_addr_t address, size_t size);
 void arm_outer_cache_flush_range(phys_addr_t address, size_t size);
 	// clean and invalidate
+void arm_outer_cache_clean_all(void);
 void arm_outer_cache_idle_sync(void);
 
 static inline void
