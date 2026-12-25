@@ -15,6 +15,7 @@
 
 #include <arch/cpu.h>
 #include <cpu.h>
+#include <debug.h>
 #include <boot/kernel_args.h>
 #include <kernel.h>
 #include <thread.h>
@@ -139,7 +140,11 @@ arch_cpu_init_post_modules(kernel_args *args)
 status_t
 arch_cpu_shutdown(bool reboot)
 {
-	if (reboot && !sRebootResets && gArmPowerOffHook != NULL) {
+	// The hook needs its driver's threads, which do not run in the kernel
+	// debugger: a reboot from there always resets the chip.
+	bool canPowerOff = gArmPowerOffHook != NULL && !debug_debugger_running();
+
+	if (reboot && !sRebootResets && canPowerOff) {
 		dprintf("reboot: switching off instead (\"arm_reboot_resets false\" "
 			"in the kernel settings)\n");
 		reboot = false;
@@ -152,7 +157,7 @@ arch_cpu_shutdown(bool reboot)
 		spin(100000);
 	}
 
-	if (!reboot && gArmPowerOffHook != NULL)
+	if (!reboot && canPowerOff)
 		gArmPowerOffHook();
 
 	while(1)
