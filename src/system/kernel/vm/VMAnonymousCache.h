@@ -40,6 +40,8 @@ public:
 									uint32 allocationFlags);
 
 			status_t			SetCanSwapPages(off_t base, size_t size, bool canSwap);
+			bool				HasSwappedPages() const
+									{ return fAllocatedSwapSize > 0; }
 
 	virtual	status_t			Resize(off_t newSize, int priority);
 	virtual	status_t			Rebase(off_t newBase, int priority);
