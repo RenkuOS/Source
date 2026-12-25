@@ -732,6 +732,10 @@ status_t
 ATAChannel::PrepareDMA(ATARequest *request)
 {
 	scsi_ccb *ccb = request->CCB();
+	if (ccb->sg_list == NULL || ccb->sg_count == 0)
+		return B_BAD_VALUE;
+			// prepare_dma() would leave the old entries in the PRD table
+
 	return fController->prepare_dma(fCookie, ccb->sg_list, ccb->sg_count,
 		request->IsWrite());
 }
