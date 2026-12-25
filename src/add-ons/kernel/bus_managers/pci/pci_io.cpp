@@ -68,12 +68,18 @@ get_io_port_address(int ioPort)
 {
 	uint8 domain;
 	pci_resource_range range;
-	uint8 *mappedAdr;
+	uint8 *mappedAdr = NULL;
 
 	if (gPCI->LookupRange(B_IO_PORT, ioPort, domain, range, &mappedAdr) < B_OK)
 		return NULL;
 
-	return mappedAdr + ioPort;
+	// The I/O port range could not be mapped.
+	if (mappedAdr == NULL)
+		return NULL;
+
+	// The area starts at the range's host address, which is PCI port
+	// range.pci_address, not port 0.
+	return mappedAdr + (ioPort - range.pci_address);
 }
 
 
