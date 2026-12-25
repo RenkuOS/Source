@@ -15,7 +15,8 @@
 	Usage: xe_rehearse [--timing live|vbt|edid=<file>] [--link <kHz>,<lanes>]
 		[--bpp 18|24|30] [--ssc on|off] [--panel <n>]
 	       xe_rehearse --hdmi --edid <file> [--reference <file>]
-		[--audio on|off] [--range full|limited] [--layout extend|single|clone]
+		[--audio on|off] [--range full|limited]
+		[--layout extend|single|clone|combined]
 		[--latency <l0>,...,<l5>[,<SAGV block time>]]
 
 	--hdmi plans an HDMI monitor on DDI B / pipe B next to the panel
@@ -344,7 +345,7 @@ usage(const char* name)
 		"[--panel <n>]\n"
 		"       %s --hdmi --edid <file> [--reference <file>] "
 		"[--audio on|off] [--range full|limited] "
-		"[--layout extend|single|clone]\n"
+		"[--layout extend|single|clone|combined]\n"
 		"       [--latency <l0>,...,<l5>[,<SAGV block time>]] (us)\n",
 		name, name);
 	exit(1);
@@ -417,6 +418,7 @@ enum {
 	LAYOUT_EXTEND,
 	LAYOUT_SINGLE,
 	LAYOUT_CLONE,
+	LAYOUT_COMBINED,
 };
 
 
@@ -493,11 +495,18 @@ rehearse_hdmi(const char* edidPath, const char* referencePath, bool audio,
 
 	in.plane_width = t.h_display;
 	in.plane_height = t.v_display;
-	if (layout == LAYOUT_CLONE && panel.h_display != 0) {
-		// the panel's picture, scaled by pipe B's scaler (intel_xe's clone)
+	if ((layout == LAYOUT_CLONE || layout == LAYOUT_COMBINED)
+		&& panel.h_display != 0) {
+		// the panel's picture, scaled by pipe B's scaler (intel_xe's clone),
+		// or the right half of a buffer twice the panel's width, scaled the
+		// same way (intel_xe's combined desktop)
 		in.plane_width = panel.h_display;
 		in.plane_height = panel.v_display;
 		in.plane_stride = (panel.h_display * 4 + 63) & ~63u;
+		if (layout == LAYOUT_COMBINED) {
+			in.plane_stride *= 2;
+			in.plane_x = panel.h_display;
+		}
 	} else if (layout == LAYOUT_EXTEND && panel.h_display != 0) {
 		// one frame buffer with the monitor right of the panel, as Linux's
 		// fbdev set it up on the test machine
@@ -509,6 +518,7 @@ rehearse_hdmi(const char* edidPath, const char* referencePath, bool audio,
 		B_PRIu32 " of a buffer with stride %" B_PRIu32 " (%s)\n",
 		in.plane_width, in.plane_height, in.plane_x, in.plane_stride,
 		layout == LAYOUT_CLONE ? "clone of the panel, scaled"
+			: layout == LAYOUT_COMBINED ? "combined desktop, right half, scaled"
 			: layout == LAYOUT_EXTEND ? "extended desktop" : "own buffer");
 
 	xe_bringup_plan* plan = (xe_bringup_plan*)calloc(1, sizeof(*plan));
@@ -678,7 +688,9 @@ main(int argc, char** argv)
 		else if (strcmp(argv[i], "--layout") == 0 && i + 1 < argc) {
 			i++;
 			layout = strcmp(argv[i], "single") == 0 ? LAYOUT_SINGLE
-				: strcmp(argv[i], "clone") == 0 ? LAYOUT_CLONE : LAYOUT_EXTEND;
+				: strcmp(argv[i], "clone") == 0 ? LAYOUT_CLONE
+				: strcmp(argv[i], "combined") == 0 ? LAYOUT_COMBINED
+				: LAYOUT_EXTEND;
 		} else if (strcmp(argv[i], "--timing") == 0 && i + 1 < argc)
 			timingSource = argv[++i];
 		else if (strcmp(argv[i], "--link") == 0 && i + 1 < argc) {
