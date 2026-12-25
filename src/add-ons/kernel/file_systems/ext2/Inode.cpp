@@ -286,14 +286,13 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 
 	if (end > oldSize) {
 		status_t status = Resize(transaction, end);
+		if (status == B_OK)
+			status = WriteBack(transaction);
 		if (status != B_OK) {
-			*_length = 0;
-			WriteLockInTransaction(transaction);
-			return status;
-		}
-
-		status = WriteBack(transaction);
-		if (status != B_OK) {
+			// The caller aborts the transaction, which reloads the inode
+			// with its old size; the file cache and map must follow it.
+			file_cache_set_size(FileCache(), oldSize);
+			file_map_set_size(Map(), oldSize);
 			*_length = 0;
 			WriteLockInTransaction(transaction);
 			return status;
@@ -302,20 +301,40 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 
 	writeLocker.Unlock();
 
+	status_t status = B_OK;
 	if (oldSize < pos)
-		FillGapWithZeros(oldSize, pos);
+		status = FillGapWithZeros(oldSize, pos);
 
-	if (length == 0) {
+	if (status == B_OK && length == 0) {
 		// Probably just changed the file size with the pos parameter
 		return B_OK;
 	}
 
-	TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
-		B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
-	status_t status = file_cache_write(FileCache(), NULL, pos, buffer,
-		_length);
+	if (status == B_OK) {
+		TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
+			B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
+		status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
+	} else
+		*_length = 0;
 
 	WriteLockInTransaction(transaction);
+
+	// A growing write that did not get all of its data into the file must
+	// not keep the new size: the part it did not write would read what its
+	// new blocks held before, data of deleted files, for example. Take the
+	// size back to the end of what was written, or to the old size on an
+	// error (the caller aborts the transaction then, but that only reloads
+	// the inode, not the size of the file cache and map).
+	if (end > oldSize) {
+		off_t keepSize = oldSize;
+		if (status == B_OK && pos + (off_t)*_length > oldSize)
+			keepSize = pos + (off_t)*_length;
+		if (keepSize < end && Size() > keepSize) {
+			status_t shrinkStatus = Resize(transaction, keepSize);
+			if (status == B_OK)
+				status = shrinkStatus;
+		}
+	}
 
 	TRACE("Inode::WriteAt(): Done\n");
 
