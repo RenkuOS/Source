@@ -99,6 +99,19 @@
 
 #define EHCI_PORTSC_DATAMASK	0xffffffd5
 
+// Controllers with an integrated transaction translator (ChipIdea/TDI)
+#define EHCI_PORTSC_PSPD_SHIFT	26			// Port Speed
+#define EHCI_PORTSC_PSPD_MASK	0x03
+#define EHCI_PORTSC_PSPD_FULL	0
+#define EHCI_PORTSC_PSPD_LOW	1
+#define EHCI_PORTSC_PSPD_HIGH	2
+#define EHCI_BURSTSIZE			0x20		// DMA burst sizes (TDI)
+#define EHCI_TXFILLTUNING		0x24		// TX FIFO fill tuning (TDI)
+#define EHCI_TXFILLTUNING_THRES_SHIFT	16
+#define EHCI_USBMODE			0x68		// USB Mode
+#define EHCI_USBMODE_CM_MASK	0x03		// Controller Mode
+#define EHCI_USBMODE_CM_HOST	0x03
+
 
 // Extended Capabilities
 #define EHCI_ECP_SHIFT			8			// Extended Capability Pointer
