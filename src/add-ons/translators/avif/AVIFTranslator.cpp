@@ -14,7 +14,6 @@
 #include <Messenger.h>
 #include <TranslatorRoster.h>
 
-#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,24 +28,6 @@
 
 #undef B_TRANSLATION_CONTEXT
 #define B_TRANSLATION_CONTEXT "AVIFTranslator"
-
-
-class FreeAllocation {
-	public:
-		FreeAllocation(void* buffer)
-			:
-			fBuffer(buffer)
-		{
-		}
-
-		~FreeAllocation()
-		{
-			free(fBuffer);
-		}
-
-	private:
-		void*	fBuffer;
-};
 
 
 // The input formats that this translator knows how to read
@@ -198,9 +179,6 @@ status_t
 AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	uint32 outType, BPositionIO* target)
 {
-	// FIXME: This codepath is completely untested for now, due to libavif
-	// being built without any encoder in haikuports.
-
 	(void)ioExtension;
 	if (!outType)
 		outType = AVIF_IMAGE_FORMAT;
@@ -253,11 +231,6 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 			bytesPerPixel = 3;
 			break;
 
-		case B_YCbCr444:
-			bytesPerPixel = 3;
-			isRGB = false;
-			break;
-
 		case B_GRAY8:
 			bytesPerPixel = 1;
 			isRGB = false;
@@ -273,82 +246,62 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	int height = bitsHeader.bounds.IntegerHeight() + 1;
 	int depth = 8;
 
+	if (width < 1 || height < 1
+		|| bitsHeader.rowBytes / bytesPerPixel < (uint32)width) {
+		return B_BAD_DATA;
+	}
+
+	// There are no colors to store.
+	if (!isRGB)
+		format = AVIF_PIXEL_FORMAT_YUV400;
+
 	avifImage* image = avifImageCreate(width, height, depth, format);
+	if (image == NULL)
+		return B_NO_MEMORY;
+	CObjectDeleter<avifImage, void, avifImageDestroy> imageDeleter(image);
 	image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
 	image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
-	image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_IDENTITY;
+	// Red, green, and blue can only be stored as they are in full resolution.
+	image->matrixCoefficients = format == AVIF_PIXEL_FORMAT_YUV444
+		? AVIF_MATRIX_COEFFICIENTS_IDENTITY : AVIF_MATRIX_COEFFICIENTS_BT601;
+	image->yuvRange = AVIF_RANGE_FULL;
+
+	size_t bitsSize = (size_t)height * bitsHeader.rowBytes;
+	uint8_t* pixels = static_cast<uint8_t*>(malloc(bitsSize));
+	if (pixels == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter pixelsDeleter(pixels);
+	status = stream->ReadExactly(pixels, bitsSize);
+	if (status != B_OK)
+		return status;
 
 	if (isRGB) {
-		image->yuvRange = AVIF_RANGE_FULL;
-
 		avifRGBImage rgb;
 		avifRGBImageSetDefaults(&rgb, image);
 		rgb.depth = depth;
 		rgb.format = rgbFormat;
 		rgb.ignoreAlpha = ignoreAlpha;
-		int bitsSize = height * bitsHeader.rowBytes;
-		rgb.pixels = static_cast<uint8_t*>(malloc(bitsSize));
-		if (rgb.pixels == NULL)
-			return B_NO_MEMORY;
+		rgb.pixels = pixels;
 		rgb.rowBytes = bitsHeader.rowBytes;
-
-		if (stream->Read(rgb.pixels, bitsSize) != bitsSize) {
-			free(rgb.pixels);
-			return B_IO_ERROR;
-		}
-
-		avifResult conversionResult = avifImageRGBToYUV(image, &rgb);
-		free(rgb.pixels);
-		if (conversionResult != AVIF_RESULT_OK)
+		if (avifImageRGBToYUV(image, &rgb) != AVIF_RESULT_OK)
 			return B_ERROR;
-	} else if (bytesPerPixel == 3) {
-		// TODO: Investigate moving that to libavif instead, and do so
-		// for other Y'CbCr formats too.
-		//
-		// See also https://github.com/AOMediaCodec/libavif/pull/235
-		assert(bitsHeader.colors == B_YCbCr444);
-		int bitsSize = height * bitsHeader.rowBytes;
-		uint8_t* pixels = static_cast<uint8_t*>(malloc(bitsSize));
-		if (stream->Read(pixels, bitsSize) != bitsSize)
-			return B_IO_ERROR;
-
-		uint8_t* luma = static_cast<uint8_t*>(malloc(bitsSize / 3));
-		uint8_t* cb = static_cast<uint8_t*>(malloc(bitsSize / 3));
-		uint8_t* cr = static_cast<uint8_t*>(malloc(bitsSize / 3));
-
-		for (int i = 0; i < bitsSize / 3; ++i) {
-			luma[i] = pixels[3 * i + 0];
-			cb[i] = pixels[3 * i + 1];
-			cr[i] = pixels[3 * i + 2];
-		}
-
-		image->yuvPlanes[0] = luma;
-		image->yuvPlanes[1] = cb;
-		image->yuvPlanes[2] = cr;
-
-		image->yuvRowBytes[0] = bitsHeader.rowBytes / 3;
-		image->yuvRowBytes[1] = bitsHeader.rowBytes / 3;
-		image->yuvRowBytes[2] = bitsHeader.rowBytes / 3;
-
-		image->yuvRange = AVIF_RANGE_LIMITED;
 	} else {
-		assert(bitsHeader.colors == B_GRAY8);
-		int bitsSize = height * bitsHeader.rowBytes;
-		uint8_t* luma = static_cast<uint8_t*>(malloc(bitsSize));
-		if (stream->Read(luma, bitsSize) != bitsSize)
-			return B_IO_ERROR;
-
-		image->yuvPlanes[0] = luma;
-		image->yuvPlanes[1] = nullptr;
-		image->yuvPlanes[2] = nullptr;
-
-		image->yuvRowBytes[0] = bitsHeader.rowBytes;
-		image->yuvRowBytes[1] = 0;
-		image->yuvRowBytes[2] = 0;
+		// libavif only frees planes that it allocated itself
+		if (avifImageAllocatePlanes(image, AVIF_PLANES_YUV) != AVIF_RESULT_OK)
+			return B_NO_MEMORY;
+		for (int y = 0; y < height; y++) {
+			memcpy(image->yuvPlanes[AVIF_CHAN_Y]
+					+ (size_t)y * image->yuvRowBytes[AVIF_CHAN_Y],
+				pixels + (size_t)y * bitsHeader.rowBytes, width);
+		}
 	}
+	pixelsDeleter.SetTo(NULL);
 
-	avifRWData output = AVIF_DATA_EMPTY;
 	avifEncoder* encoder = avifEncoderCreate();
+	if (encoder == NULL)
+		return B_NO_MEMORY;
+	CObjectDeleter<avifEncoder, void, avifEncoderDestroy>
+		encoderDeleter(encoder);
 
 	system_info info;
 	encoder->maxThreads = (get_system_info(&info) == B_OK) ?
@@ -367,9 +320,8 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	encoder->tileRowsLog2
 		= fSettings->SetGetInt32(AVIF_SETTING_TILES_VERTICAL);
 
+	avifRWData output = AVIF_DATA_EMPTY;
 	avifResult encodeResult = avifEncoderWrite(encoder, image, &output);
-	avifImageDestroy(image);
-	avifEncoderDestroy(encoder);
 
 	if (encodeResult != AVIF_RESULT_OK) {
 		printf("ERROR: Failed to encode: %s\n",
@@ -379,9 +331,9 @@ AVIFTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	}
 
 	// output contains a valid .avif file's contents
-	target->Write(output.data, output.size);
+	status = target->WriteExactly(output.data, output.size);
 	avifRWDataFree(&output);
-	return B_OK;
+	return status;
 }
 
 
