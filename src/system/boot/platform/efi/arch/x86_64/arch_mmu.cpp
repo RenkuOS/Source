@@ -111,7 +111,7 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 			// LoaderData memory is bootloader allocated memory, possibly
 			// containing the kernel or loaded drivers.
 			if (entry->Type == EfiLoaderData)
-				ASSERT_ALWAYS(insert_physical_allocated_range(base, size) == B_OK);
+				insert_physical_allocated_range_or_merge(base, size);
 			break;
 		}
 		case EfiACPIReclaimMemory:
