@@ -494,7 +494,8 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fFRTOEcnCwrPrevious(false),
 	fFRTORetransmitEnd(0),
 	fState(CLOSED),
-	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP | FLAG_ECN_ENABLED
+	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP
+		| (gEcnEnabled ? FLAG_ECN_ENABLED : 0)
 		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
 		| FLAG_AUTO_SEND_BUFFER_SIZE)
 {
@@ -1958,11 +1959,17 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	_PrepareReceivePath(segment);
 
-	if ((segment.flags & (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
-			| TCP_FLAG_CONGESTION_WINDOW_REDUCED))
+	if ((fFlags & FLAG_ECN_ENABLED) != 0
+		&& (segment.flags & (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+				| TCP_FLAG_CONGESTION_WINDOW_REDUCED))
 			== (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
 				| TCP_FLAG_CONGESTION_WINDOW_REDUCED)) {
-		// the peer requests an ECN-capable connection (RFC 3168 6.1.1)
+		// the peer requests an ECN-capable connection, and the ecn
+		// setting allows us to accept (RFC 3168 6.1.1). Without the
+		// first condition, ecn=false would still answer every incoming
+		// SYN with ECE and send the data ECT(0) - the setting exists for
+		// networks that break ECN, and a server behind one of those can
+		// not opt out of what its peers request
 		fFlags |= FLAG_ECN_NEGOTIATED;
 	}
 	segment.flags &= ~(TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
@@ -3632,6 +3639,8 @@ TCPEndpoint::_Retransmit()
 {
 	TRACE("Retransmit()");
 
+	bool firstSynAfterPolicy = false;
+
 	if ((fFlags & FLAG_POLICY_PENDING) != 0) {
 		if (fState != SYNCHRONIZE_SENT) {
 			// a simultaneous open got here first: nothing to hold back
@@ -3658,6 +3667,7 @@ TCPEndpoint::_Retransmit()
 					// Allowed: the SYN goes out now, as a first one.
 					fFlags &= ~FLAG_POLICY_PENDING;
 					fRetransmitInitialCount = 0;
+					firstSynAfterPolicy = true;
 					break;
 			}
 		}
@@ -3744,9 +3754,14 @@ TCPEndpoint::_Retransmit()
 
 	fSendNext = fSendUnacknowledged;
 	if (fState == SYNCHRONIZE_SENT) {
-		fFlags &= ~FLAG_ECN_ENABLED;
-			// the first unanswered SYN may have been dropped by a middlebox
-			// that cannot cope with the ECN-setup flags -- retry without
+		if (!firstSynAfterPolicy)
+			fFlags &= ~FLAG_ECN_ENABLED;
+			// the only first transmission that passes through this path is
+			// one a pending connection policy held back; it must keep
+			// offering ECN. Everything else here is a retransmission: the
+			// first SYN stayed unanswered, possibly because a middlebox
+			// cannot cope with the ECN-setup flags -- the retry goes out
+			// without
 		if (_SendAcknowledge() == B_OK)
 			fRetransmitInitialCount++;
 		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
