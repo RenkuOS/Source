@@ -33,12 +33,17 @@ All rights reserved.
 */
 
 
+#include <math.h>
+
 #include <Catalog.h>
 #include <ControlLook.h>
+#include <Font.h>
+#include <GroupLayout.h>
+#include <GroupView.h>
 #include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
-#include <ScrollView.h>
+#include <String.h>
 
 #include "TrackerSettings.h"
 #include "TrackerSettingsWindow.h"
@@ -51,11 +56,158 @@ public:
 	SettingsItem(const char* label, SettingsView* view);
 
 	void DrawItem(BView* owner, BRect rect, bool drawEverything);
+	void Update(BView* owner, const BFont* font);
 
 	SettingsView* View();
 
 private:
 	SettingsView* fSettingsView;
+};
+
+
+static rgb_color
+renku_accent_color()
+{
+	return make_color(253, 91, 2);
+}
+
+
+static rgb_color
+renku_card_color()
+{
+	return make_color(248, 248, 245);
+}
+
+
+static rgb_color
+renku_sidebar_color()
+{
+	return tint_color(ui_color(B_PANEL_BACKGROUND_COLOR),
+		B_LIGHTEN_1_TINT);
+}
+
+
+class SettingsHeaderView : public BView {
+public:
+	SettingsHeaderView()
+		:
+		BView("SettingsHeaderView", B_WILL_DRAW)
+	{
+		SetViewColor(renku_card_color());
+		SetLowColor(renku_card_color());
+		SetExplicitMinSize(BSize(B_SIZE_UNSET, 72));
+		SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, 72));
+	}
+
+	void SetPage(const char* title, const char* subtitle)
+	{
+		if (fTitle == title && fSubtitle == subtitle)
+			return;
+
+		fTitle = title;
+		fSubtitle = subtitle;
+		Invalidate();
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		BRect bounds = Bounds();
+		(void)updateRect;
+		SetHighColor(renku_card_color());
+		FillRect(bounds);
+
+		BRect accent(18, 18, 22, 54);
+		SetHighColor(renku_accent_color());
+		FillRoundRect(accent, 2, 2);
+
+		font_height fontHeight;
+		BFont font;
+
+		font = *be_plain_font;
+		font.SetSize(10);
+		SetFont(&font);
+		SetHighColor(make_color(105, 105, 100));
+		GetFontHeight(&fontHeight);
+		DrawString("TRACKER", BPoint(34,
+			14 + fontHeight.ascent));
+
+		font = *be_bold_font;
+		font.SetSize(16);
+		SetFont(&font);
+		SetHighColor(make_color(35, 35, 32));
+		GetFontHeight(&fontHeight);
+		DrawString(fTitle.String(), BPoint(34,
+			34 + fontHeight.ascent));
+
+		font = *be_plain_font;
+		font.SetSize(10.5f);
+		SetFont(&font);
+		SetHighColor(make_color(105, 105, 100));
+		GetFontHeight(&fontHeight);
+		DrawString(fSubtitle.String(), BPoint(34,
+			55 + fontHeight.ascent / 2));
+
+		SetHighColor(tint_color(renku_accent_color(), B_LIGHTEN_1_TINT));
+		FillRect(BRect(bounds.left, bounds.bottom - 1,
+			bounds.right, bounds.bottom));
+	}
+
+private:
+	BString fTitle;
+	BString fSubtitle;
+};
+
+
+class SettingsSidebarView : public BView {
+public:
+	SettingsSidebarView()
+		:
+		BView("SettingsSidebarView", B_WILL_DRAW)
+	{
+		SetViewColor(renku_sidebar_color());
+		SetLowColor(renku_sidebar_color());
+		SetExplicitMinSize(BSize(168, B_SIZE_UNSET));
+		SetExplicitMaxSize(BSize(168, B_SIZE_UNLIMITED));
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		BRect bounds = Bounds();
+		(void)updateRect;
+		SetHighColor(renku_sidebar_color());
+		FillRect(bounds);
+
+		SetHighColor(tint_color(ui_color(B_PANEL_BACKGROUND_COLOR),
+			B_DARKEN_2_TINT));
+		StrokeLine(BPoint(bounds.right, bounds.top),
+			BPoint(bounds.right, bounds.bottom));
+	}
+};
+
+
+class SettingsCardView : public BGroupView {
+public:
+	SettingsCardView()
+		:
+		BGroupView("SettingsCardView", B_VERTICAL, 0)
+	{
+		SetFlags(Flags() | B_WILL_DRAW | B_FULL_UPDATE_ON_RESIZE);
+		SetViewColor(renku_card_color());
+		SetLowColor(renku_card_color());
+		GroupLayout()->SetInsets(18, 16, 18, 16);
+	}
+
+	virtual void Draw(BRect updateRect)
+	{
+		BRect bounds = Bounds();
+		(void)updateRect;
+		SetHighColor(renku_card_color());
+		FillRoundRect(bounds, 10, 10);
+
+		SetHighColor(tint_color(ui_color(B_PANEL_BACKGROUND_COLOR),
+			B_DARKEN_2_TINT));
+		StrokeRoundRect(bounds, 10, 10);
+	}
 };
 
 }	// namespace BPrivate
@@ -75,16 +227,22 @@ const uint32 kRevertButtonPressed = 'Rebp';
 
 TrackerSettingsWindow::TrackerSettingsWindow()
 	:
-	BWindow(BRect(80, 80, 450, 350), B_TRANSLATE("Tracker preferences"),
+	BWindow(BRect(80, 80, 760, 560), B_TRANSLATE("Tracker Settings"),
 		B_TITLED_WINDOW, B_NOT_MINIMIZABLE | B_NOT_RESIZABLE
 			| B_ASYNCHRONOUS_CONTROLS | B_NOT_ZOOMABLE
 			| B_AUTO_UPDATE_SIZE_LIMITS)
 {
-	fSettingsTypeListView = new BListView("List View",
-		B_SINGLE_SELECTION_LIST);
+	fHeaderView = new SettingsHeaderView();
 
-	BScrollView* scrollView = new BScrollView("scrollview",
-		fSettingsTypeListView, B_FRAME_EVENTS | B_WILL_DRAW, false, true);
+	fSettingsTypeListView = new BListView("SettingsTypeListView",
+		B_SINGLE_SELECTION_LIST);
+	fSettingsTypeListView->SetViewColor(renku_sidebar_color());
+	fSettingsTypeListView->SetLowColor(renku_sidebar_color());
+	fSettingsTypeListView->SetExplicitMinSize(BSize(144, B_SIZE_UNSET));
+	fSettingsTypeListView->SetExplicitMaxSize(
+		BSize(144, B_SIZE_UNLIMITED));
+
+	SettingsSidebarView* sidebar = new SettingsSidebarView();
 
 	fDefaultsButton = new BButton("Defaults", B_TRANSLATE("Defaults"),
 		new BMessage(kDefaultsButtonPressed));
@@ -94,22 +252,33 @@ TrackerSettingsWindow::TrackerSettingsWindow()
 		new BMessage(kRevertButtonPressed));
 	fRevertButton->SetEnabled(false);
 
-	fSettingsContainerBox = new BBox("SettingsContainerBox");
+	fSettingsContainer = new SettingsCardView();
+	fSettingsContainer->SetExplicitMaxSize(
+		BSize(B_SIZE_UNLIMITED, B_SIZE_UNLIMITED));
+	fSettingsContainer->SetExplicitAlignment(
+		BAlignment(B_ALIGN_USE_FULL_WIDTH, B_ALIGN_USE_FULL_HEIGHT));
 
 //	const float spacing = be_control_look->DefaultItemSpacing();
 
-	BLayoutBuilder::Group<>(this)
-		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
-			.Add(scrollView)
-			.AddGroup(B_VERTICAL, B_USE_DEFAULT_SPACING)
-				.Add(fSettingsContainerBox)
-				.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
-					.Add(fDefaultsButton)
-					.Add(fRevertButton)
+	BLayoutBuilder::Group<>(sidebar, B_VERTICAL, 0)
+		.Add(fSettingsTypeListView)
+		.AddGlue()
+		.SetInsets(8, 12, 8, 12);
+
+	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
+		.Add(fHeaderView, 0)
+		.AddGroup(B_HORIZONTAL, 0)
+			.Add(sidebar, 0)
+			.AddGroup(B_VERTICAL, 8)
+				.Add(fSettingsContainer, 1)
+				.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING, 0)
 					.AddGlue()
+					.Add(fRevertButton)
+					.Add(fDefaultsButton)
+					.End()
+				.SetInsets(12, 12, 12, 12)
 				.End()
 			.End()
-		.SetInsets(B_USE_WINDOW_SPACING)
 		.End();
 
 	fSettingsTypeListView->AddItem(new SettingsItem(B_TRANSLATE("Desktop"),
@@ -122,13 +291,6 @@ TrackerSettingsWindow::TrackerSettingsWindow()
 	fSettingsTypeListView->AddItem(new SettingsItem(
 		B_TRANSLATE("Disk mount"), new AutomountSettingsPanel()),
 		kAutomountSettings);
-
-	// constraint the listview width so that the longest item fits
-	float width = 0;
-	fSettingsTypeListView->GetPreferredSize(&width, NULL);
-	width += B_V_SCROLL_BAR_WIDTH;
-	fSettingsTypeListView->SetExplicitMinSize(BSize(width, 0));
-	fSettingsTypeListView->SetExplicitMaxSize(BSize(width, B_SIZE_UNLIMITED));
 
 	fSettingsTypeListView->SetSelectionMessage(
 		new BMessage(kSettingsViewChanged));
@@ -286,7 +448,7 @@ TrackerSettingsWindow::_HandleChangedSettingsView()
 	if (currentSelection < 0)
 		return;
 
-	BView* oldView = fSettingsContainerBox->ChildAt(0);
+	BView* oldView = fSettingsContainer->ChildAt(0);
 
 	if (oldView != NULL)
 		oldView->RemoveSelf();
@@ -294,15 +456,30 @@ TrackerSettingsWindow::_HandleChangedSettingsView()
 	SettingsItem* selectedItem = dynamic_cast<SettingsItem*>(
 		fSettingsTypeListView->ItemAt(currentSelection));
 	if (selectedItem != NULL) {
-		fSettingsContainerBox->SetLabel(selectedItem->Text());
-
 		BView* view = selectedItem->View();
-		float tint = B_NO_TINT;
-		view->SetViewUIColor(fSettingsContainerBox->ViewUIColor(&tint), tint);
+		view->SetViewColor(renku_card_color());
+		view->SetLowColor(renku_card_color());
 		view->Hide();
-		fSettingsContainerBox->AddChild(view);
-
+		fSettingsContainer->AddChild(view);
 		view->Show();
+
+		const char* subtitle = "";
+		switch (currentSelection) {
+			case kDesktopSettings:
+				subtitle = B_TRANSLATE("Desktop visibility and selection behavior");
+				break;
+			case kWindowsSettings:
+				subtitle = B_TRANSLATE("Windows, navigation, and list appearance");
+				break;
+			case kSpaceBarSettings:
+				subtitle = B_TRANSLATE("Volume space indicators");
+				break;
+			case kAutomountSettings:
+				subtitle = B_TRANSLATE("Automatic disk mounting");
+				break;
+		}
+		static_cast<SettingsHeaderView*>(fHeaderView)->SetPage(
+			selectedItem->Text(), subtitle);
 	}
 }
 
@@ -321,42 +498,63 @@ SettingsItem::SettingsItem(const char* label, SettingsView* view)
 void
 SettingsItem::DrawItem(BView* owner, BRect rect, bool drawEverything)
 {
-	if (fSettingsView) {
-		bool isRevertable = fSettingsView->IsRevertable();
-		bool isSelected = IsSelected();
+	if (fSettingsView == NULL)
+		return;
 
-		if (isSelected || drawEverything) {
-			rgb_color color;
-			if (isSelected)
-				color = ui_color(B_LIST_SELECTED_BACKGROUND_COLOR);
-			else
-				color = owner->ViewColor();
+	bool isRevertable = fSettingsView->IsRevertable();
+	bool isSelected = IsSelected();
 
-			owner->SetHighColor(color);
-			owner->SetLowColor(color);
-			owner->FillRect(rect);
-		}
+	owner->SetHighColor(owner->ViewColor());
+	owner->SetLowColor(owner->ViewColor());
+	owner->FillRect(rect);
 
-		if (isRevertable)
-			owner->SetFont(be_bold_font);
-		else
-			owner->SetFont(be_plain_font);
-
-		if (isSelected)
-			owner->SetHighColor(ui_color(B_LIST_SELECTED_ITEM_TEXT_COLOR));
-		else
-			owner->SetHighColor(ui_color(B_LIST_ITEM_TEXT_COLOR));
-
-		font_height fheight;
-		owner->GetFontHeight(&fheight);
-
-		owner->DrawString(Text(),
-			BPoint(rect.left + be_control_look->DefaultLabelSpacing(),
-				rect.top + fheight.ascent + 2 + floorf(fheight.leading / 2)));
-
-		owner->SetHighColor(ui_color(B_LIST_ITEM_TEXT_COLOR));
-		owner->SetLowColor(owner->ViewColor());
+	BRect itemFrame = rect.InsetByCopy(3, 2);
+	if (isSelected) {
+		owner->SetHighColor(renku_accent_color());
+		owner->FillRoundRect(itemFrame, 7, 7);
 	}
+
+	if (isRevertable)
+		owner->SetFont(be_bold_font);
+	else
+		owner->SetFont(be_plain_font);
+
+	if (isSelected)
+		owner->SetHighColor(make_color(255, 255, 255));
+	else
+		owner->SetHighColor(make_color(38, 38, 35));
+
+	font_height fontHeight;
+	owner->GetFontHeight(&fontHeight);
+	float baseline = rect.top + ceilf(rect.Height() / 2)
+		+ ceilf(fontHeight.ascent / 2) - 1;
+
+	owner->DrawString(Text(), BPoint(itemFrame.left + 10, baseline));
+
+	if (isRevertable) {
+		if (isSelected)
+			owner->SetHighColor(make_color(255, 236, 222));
+		else
+			owner->SetHighColor(renku_accent_color());
+
+		BRect indicator(itemFrame.right - 12,
+			rect.top + rect.Height() / 2 - 3,
+			itemFrame.right - 6,
+			rect.top + rect.Height() / 2 + 3);
+		owner->FillEllipse(indicator);
+	}
+
+	owner->SetFont(be_plain_font);
+	owner->SetHighColor(ui_color(B_LIST_ITEM_TEXT_COLOR));
+	owner->SetLowColor(owner->ViewColor());
+}
+
+
+void
+SettingsItem::Update(BView* owner, const BFont* font)
+{
+	BStringItem::Update(owner, font);
+	SetHeight(32);
 }
 
 
