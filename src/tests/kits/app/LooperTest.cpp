@@ -7,6 +7,8 @@
 #include <Looper.h>
 #include <Messenger.h>
 
+#include <LooperList.h>
+
 #include "common.h"
 
 #include <TestSuiteAddon.h>
@@ -25,6 +27,7 @@ class LooperTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(ViaMessage_Quit_Succeeds);
 	CPPUNIT_TEST(Looper_Sizeof_MatchR5);
 	CPPUNIT_TEST(EmptyLooper_Perform_ReturnsNameNotFound);
+	CPPUNIT_TEST(OutOfRange_LooperAt_ReturnsNull);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -122,6 +125,29 @@ public:
 	{
 		BLooper Looper;
 		CPPUNIT_ASSERT_EQUAL(B_NAME_NOT_FOUND, Looper.Perform(1, NULL));
+	}
+
+	/**
+		LooperAt()
+		@case		Index below zero or past the end, as a scripting message
+					("get Looper" with a reverse index) can give it
+		@results	Returns NULL instead of reading outside the list
+	 */
+	void OutOfRange_LooperAt_ReturnsNull()
+	{
+		using BPrivate::gLooperList;
+
+		BLooper* looper = new BLooper;
+		looper->Run();
+
+		int32 count = gLooperList.CountLoopers();
+		CPPUNIT_ASSERT(count > 0);
+		CPPUNIT_ASSERT(gLooperList.LooperAt(count) == NULL);
+		CPPUNIT_ASSERT(gLooperList.LooperAt(-1) == NULL);
+		CPPUNIT_ASSERT(gLooperList.LooperAt(INT32_MIN) == NULL);
+
+		looper->Lock();
+		looper->Quit();
 	}
 };
 
