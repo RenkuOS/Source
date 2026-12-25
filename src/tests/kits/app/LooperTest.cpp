@@ -45,6 +45,20 @@ public:
 };
 
 
+static bool sDestructorCalled;
+
+
+class DestructorLooper : public BLooper {
+public:
+	virtual ~DestructorLooper()
+	{
+		// Take a while, so that a reply sent too early is seen
+		snooze(100000);
+		sDestructorCalled = true;
+	}
+};
+
+
 class LooperTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(LooperTest);
 	CPPUNIT_TEST(ValidTid_LooperForThread_ReturnsLooper);
@@ -55,6 +69,7 @@ class LooperTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Unlocked_Quit_Error);
 	CPPUNIT_TEST(ViaMessage_Quit_Succeeds);
 	CPPUNIT_TEST(QuitRequestedQueued_QuitFromOtherThread_Succeeds);
+	CPPUNIT_TEST(ViaMessage_Quit_RepliesWhenDeleted);
 	CPPUNIT_TEST(Looper_Sizeof_MatchR5);
 	CPPUNIT_TEST(EmptyLooper_Perform_ReturnsNameNotFound);
 	CPPUNIT_TEST_SUITE_END();
@@ -137,7 +152,30 @@ public:
 		looper->Run();
 
 		BMessage reply;
-		BMessenger(looper).SendMessage(B_QUIT_REQUESTED, &reply);
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			BMessenger(looper).SendMessage(B_QUIT_REQUESTED, &reply));
+		CPPUNIT_ASSERT_EQUAL((uint32)B_REPLY, reply.what);
+		bool result = false;
+		CPPUNIT_ASSERT_EQUAL(B_OK, reply.FindBool("result", &result));
+		CPPUNIT_ASSERT(result);
+	}
+
+	/**
+		Quit()
+		@case		Looper quits on a synchronous B_QUIT_REQUESTED
+		@results	The reply comes once the looper has been deleted
+	 */
+	void ViaMessage_Quit_RepliesWhenDeleted()
+	{
+		sDestructorCalled = false;
+		BLooper* looper = new DestructorLooper;
+		looper->Run();
+
+		BMessage reply;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			BMessenger(looper).SendMessage(B_QUIT_REQUESTED, &reply));
+		CPPUNIT_ASSERT_EQUAL((uint32)B_REPLY, reply.what);
+		CPPUNIT_ASSERT(sDestructorCalled);
 	}
 
 	/**
