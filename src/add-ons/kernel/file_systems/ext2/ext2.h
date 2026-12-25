@@ -832,9 +832,10 @@ struct ext2_xattr_entry {
 
 	bool IsValid() const
 	{
-		return NameLength() > 0 && value_block == 0;
-			// There is no maximum size, as the last entry spans until the
-			// end of the block
+		return value_block == 0;
+			// A zero-length name is valid: Linux stores POSIX ACLs as
+			// empty-name entries (name index 2 or 3). There is no maximum
+			// size, as the last entry spans until the end of the block
 	}
 
 	void Dump(bool full=false) const {

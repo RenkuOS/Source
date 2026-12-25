@@ -343,17 +343,26 @@ Attribute::_FindAttribute(const uint8* start, const uint8* end, const char* name
 		if (remaining >= 4 && start[0] == 0 && start[1] == 0
 			&& start[2] == 0 && start[3] == 0)
 			break;
-		if (remaining < (ptrdiff_t)ext2_xattr_entry::MinimumSize())
+		if (remaining < (ptrdiff_t)ext2_xattr_entry::MinimumSize()) {
+			if (count != NULL)
+				*count = i;
 			return B_BAD_DATA;
+		}
 
 		ext2_xattr_entry* entry = (ext2_xattr_entry*)start;
-		if (!entry->IsValid())
+		if (!entry->IsValid()) {
+			if (count != NULL)
+				*count = i;
 			return B_BAD_DATA;
+		}
 
 		uint32 entryLength = entry->Length();
 		if (entryLength < ext2_xattr_entry::MinimumSize()
-			|| entryLength > (uint32)remaining)
+			|| entryLength > (uint32)remaining) {
+			if (count != NULL)
+				*count = i;
 			return B_BAD_DATA;
+		}
 
 		size_t length = EXT2_XATTR_NAME_LENGTH;
 		if ((name != NULL && _PrefixedName(entry, buffer, &length) == B_OK
