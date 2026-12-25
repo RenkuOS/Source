@@ -1815,6 +1815,22 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 }
 
 
+static bool
+sdhci_valid_io_range(off_t offset, generic_size_t length, bool offsetAsSectors)
+{
+	if (offset < 0 || offset % kBlockSize != 0 || length % kBlockSize != 0)
+		return false;
+
+	// The command argument is a 32-bit byte or sector index. Check the
+	// available space before adding the length so a wrapped end cannot
+	// turn an out-of-range transfer into one at the start of the card.
+	const uint64 unit = offsetAsSectors ? kBlockSize : 1;
+	const uint64 limit = (uint64(1) << 32) * unit;
+	uint64 start = static_cast<uint64>(offset);
+	return start <= limit && length <= limit - start;
+}
+
+
 status_t
 SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 {
@@ -1829,16 +1845,7 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 	TRACE("%s %" B_PRIuGENADDR " bytes at %" B_PRIdOFF "\n",
 		isWrite ? "Write" : "Read", length, offset);
 
-	// Check that the IO scheduler did its job in following our DMA restrictions
-	// We can start a read only at a sector boundary
-	ASSERT(offset % kBlockSize == 0);
-	// We can only read complete sectors
-	ASSERT(length % kBlockSize == 0);
-
-	// The command argument is 32 bits: in bytes or in sectors, the end of
-	// the transfer must fit in it, or the address would wrap around.
-	const off_t unit = offsetAsSectors ? kBlockSize : 1;
-	if (offset < 0 || (uint64)(offset + length) / unit > ((uint64)1 << 32))
+	if (!sdhci_valid_io_range(offset, length, offsetAsSectors))
 		return B_BAD_VALUE;
 
 	_SelectTransferMode();
