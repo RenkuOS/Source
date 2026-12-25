@@ -247,6 +247,7 @@ class DirectoryTest : public NodeTest {
 	CPPUNIT_TEST(ExistingFileOrLink_CreateDirectoryCFunc_ReturnsExpected);
 	CPPUNIT_TEST(NullPath_CreateDirectoryCFunc_ReturnsBadValue);
 	CPPUNIT_TEST(Self_SetToDirPath_DoesNotLeakFD);
+	CPPUNIT_TEST(RootDir_Contains_ReturnsTrue);
 	CPPUNIT_TEST_SUITE_END();
 
 	const char* _CreateMultifileDirStructure(TestSet &testSet)
@@ -2604,6 +2605,22 @@ public:
 			}
 		}
 		CPPUNIT_ASSERT_EQUAL(availableFDs, count_available_fds());
+	}
+
+	void RootDir_Contains_ReturnsTrue()
+	{
+		BDirectory root("/");
+		CPPUNIT_ASSERT_EQUAL(B_OK, root.InitCheck());
+		CPPUNIT_ASSERT(root.Contains("/boot/home"));
+		CPPUNIT_ASSERT(root.Contains("/boot"));
+		CPPUNIT_ASSERT(root.Contains("/"));
+		BEntry entry("/boot/home");
+		CPPUNIT_ASSERT(root.Contains(&entry));
+
+		// a dir still doesn't contain a sibling starting with its name
+		BDirectory boot("/boot");
+		CPPUNIT_ASSERT(boot.Contains("/boot/home"));
+		CPPUNIT_ASSERT(!boot.Contains("/dev"));
 	}
 };
 

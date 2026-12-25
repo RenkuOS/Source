@@ -302,9 +302,11 @@ BDirectory::Contains(const BEntry* entry, int32 nodeFlags) const
 
 	if (!strncmp(dirPath.Path(), entryPath.Path(), dirLen)) {
 		// if the paths are identical, return a match to stay consistent with
-		// BeOS behavior.
-		if (entryPath.Path()[dirLen] == '\0' || entryPath.Path()[dirLen] == '/')
+		// BeOS behavior. The root directory's path ends with a '/' already.
+		if (entryPath.Path()[dirLen] == '\0' || entryPath.Path()[dirLen] == '/'
+			|| dirPath.Path()[dirLen - 1] == '/') {
 			return true;
+		}
 	}
 	return false;
 }
