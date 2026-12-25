@@ -5,7 +5,7 @@
 
 
 /*
- * Host test for the zram LZ4 block codec, which was written from the LZ4
+ * Host test for the kernel's LZ4 block codec, which was written from the LZ4
  * block format description:
  * https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
  *
@@ -13,10 +13,10 @@
  *
  *   g++ -std=c++17 -O2 -g -Wall -Wextra -fsanitize=address,undefined \
  *       -fno-sanitize-recover=all \
- *       -Isrc/add-ons/kernel/drivers/disk/virtual/zram \
+ *       -Iheaders/private/kernel \
  *       -Iheaders/os/support \
- *       src/add-ons/kernel/drivers/disk/virtual/zram/Lz4.cpp \
- *       src/tests/add-ons/kernel/drivers/zram/lz4_test.cpp -o lz4_test
+ *       src/system/kernel/lib/lz4/Lz4.cpp \
+ *       src/tests/system/kernel/util/lz4_test.cpp -o lz4_test
  *   ./lz4_test
  *
  * Build without -fsanitize for meaningful speed numbers. Add -m32 to test a
@@ -26,7 +26,7 @@
  */
 
 
-#include "Lz4.h"
+#include <util/Lz4.h>
 
 #include <stdint.h>
 #include <stdio.h>

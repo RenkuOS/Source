@@ -20,7 +20,7 @@
  */
 
 
-#include "Lz4.h"
+#include <util/Lz4.h>
 
 #include <stdint.h>
 #include <string.h>
