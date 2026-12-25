@@ -137,6 +137,9 @@ UnitTestLib libapptest.so
 
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
+SimpleTest LinkSenderTest : LinkSenderTest.cpp : be ;
+SourceHdrs LinkSenderTest.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;
+
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
 	dano_message.cpp
