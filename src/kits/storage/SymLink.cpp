@@ -132,6 +132,8 @@ BSymLink::MakeLinkedPath(const BDirectory* dir, BPath* path)
 
 	char contents[B_PATH_NAME_LENGTH];
 	ssize_t result = ReadLink(contents, sizeof(contents));
+	if (result >= (ssize_t)sizeof(contents))
+		return B_NAME_TOO_LONG;
 	if (result >= 0) {
 		if (BPrivate::Storage::is_absolute_path(contents))
 			result = path->SetTo(contents);
