@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <string>
 #include <vector>
 
 #include <ByteOrder.h>
@@ -262,6 +263,7 @@ class DamagedResourcesTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(WrappingResourceSize_SetTo_ReturnsIoError);
 	CPPUNIT_TEST(WrappingInfoTableSize_SetTo_ReturnsIoError);
 	CPPUNIT_TEST(InfoTableEndsInsideInfo_SetTo_ReturnsIoError);
+	CPPUNIT_TEST(LongName_AddResource_ReadsBackOrFails);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -426,6 +428,38 @@ public:
 		crafted.WriteTo(kDamagedFile);
 
 		assert_runs_without_crash(set_to_must_fail);
+	}
+
+	void LongName_AddResource_ReadsBackOrFails()
+	{
+		// The info table stores a name's size, null included, in 16 bits:
+		// a name of 65534 characters fits, a longer one used to be written
+		// with a wrong size and made the whole file unreadable.
+		unlink(kDamagedFile);
+		for (int32 length = UINT16_MAX - 1; length <= UINT16_MAX;
+				length++) {
+			std::string name(length, 'n');
+			status_t error;
+			{
+				BFile file(kDamagedFile,
+					B_READ_WRITE | B_CREATE_FILE | B_ERASE_FILE);
+				BResources resources;
+				CPPUNIT_ASSERT_EQUAL(B_OK, resources.SetTo(&file, true));
+				error = resources.AddResource(B_STRING_TYPE, 1, "x", 2,
+					name.c_str());
+				CPPUNIT_ASSERT_EQUAL(B_OK, resources.Sync());
+			}
+
+			BFile file(kDamagedFile, B_READ_ONLY);
+			BResources resources;
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.SetTo(&file));
+			CPPUNIT_ASSERT_EQUAL(length < UINT16_MAX ? B_OK : B_BAD_VALUE,
+				error);
+			if (error == B_OK) {
+				CPPUNIT_ASSERT(resources.HasResource(B_STRING_TYPE,
+					name.c_str()));
+			}
+		}
 	}
 };
 
