@@ -60,10 +60,13 @@ All rights reserved.
 #include <Locale.h>
 #include <LongAndDragTrackingFilter.h>
 #include <MenuItem.h>
+#include <Messenger.h>
+#include <MimeType.h>
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Query.h>
+#include <Roster.h>
 #include <Screen.h>
 #include <StopWatch.h>
 #include <String.h>
@@ -92,6 +95,7 @@ All rights reserved.
 #include "MimeTypes.h"
 #include "Navigator.h"
 #include "Pose.h"
+#include "QuickLookTrigger.h"
 #include "Shortcuts.h"
 #include "Tests.h"
 #include "Thread.h"
@@ -4195,6 +4199,61 @@ BPoseView::ScrollIntoView(BRect poseRect)
 }
 
 
+static bool
+NotifyQuickLook(const BPose* pose, bool toggleOrLaunch)
+{
+	if (pose == NULL || be_roster == NULL)
+		return false;
+
+	BMessenger messenger(BPrivate::kQuickLookSignature);
+	const bool isRunning = messenger.IsValid();
+	if (!isRunning && !toggleOrLaunch)
+		return false;
+
+	if (!isRunning) {
+		BMimeType quickLookType(BPrivate::kQuickLookSignature);
+		if (quickLookType.InitCheck() != B_OK || !quickLookType.IsInstalled())
+			return false;
+	}
+
+	const Model* model = pose->TargetModel();
+	if (model == NULL || model->EntryRef() == NULL)
+		return false;
+
+	const entry_ref* ref = model->EntryRef();
+	BEntry entry(ref, true);
+	if (entry.InitCheck() != B_OK)
+		entry.SetTo(ref, false);
+
+	BPath path;
+	const bool hasPath = entry.InitCheck() == B_OK
+		&& entry.GetPath(&path) == B_OK && path.Path() != NULL;
+
+	if (isRunning) {
+		BMessage message(BPrivate::QuickLookMessageWhat(toggleOrLaunch));
+		message.AddRef("refs", ref);
+		if (hasPath)
+			message.AddString("path", path.Path());
+		return messenger.SendMessage(&message, (BHandler*)NULL,
+			BPrivate::kQuickLookSendTimeout) == B_OK;
+	}
+
+	if (!hasPath)
+		return false;
+
+	const char* args[1];
+	args[0] = path.Path();
+	if (be_roster->Launch(BPrivate::kQuickLookSignature, 1, args) == B_OK)
+		return true;
+
+	entry_ref appRef;
+	if (get_ref_for_path(BPrivate::kQuickLookFallbackPath, &appRef) == B_OK)
+		return be_roster->Launch(&appRef, 1, args) == B_OK;
+
+	return false;
+}
+
+
 void
 BPoseView::SelectPose(BPose* pose, int32 index, bool scrollIntoView)
 {
@@ -4203,8 +4262,11 @@ BPoseView::SelectPose(BPose* pose, int32 index, bool scrollIntoView)
 
 	AddPoseToSelection(pose, index, scrollIntoView);
 
-	if (pose != NULL)
+	if (pose != NULL) {
 		fSelectionPivotPose = pose;
+		if (BPrivate::ShouldNotifyQuickLookOnSelection(CountSelected()))
+			NotifyQuickLook(pose, false);
+	}
 }
 
 
@@ -6990,6 +7052,18 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 
 		case B_INSERT:
 			break;
+
+		case B_SPACE:
+		{
+			if (BPrivate::ShouldTriggerQuickLookOnKey(key, modifiers(),
+					ActivePose() != NULL, IsTypeAheadFiltering(),
+					fKeyRunner != NULL, fSelectionList->CountItems())) {
+				// Multi-item selection intentionally previews only the first selected item.
+				if (NotifyQuickLook(fSelectionList->FirstItem(), true))
+					break;
+			}
+			// fall through
+		}
 
 		default:
 		{
