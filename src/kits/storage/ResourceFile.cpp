@@ -134,6 +134,20 @@ calculate_checksum(const void* data, uint32 size)
 }
 
 
+static void
+swap_resource_data(type_code type, void* data, size_t size)
+{
+	if (type == B_VERSION_INFO_TYPE) {
+		// Only the integers at the start of a version info are swapped.
+		// A damaged file may have a shorter resource, even an empty one.
+		size = std::min(size, (size_t)kVersionInfoIntCount * sizeof(uint32));
+		size -= size % sizeof(uint32);
+		type = B_UINT32_TYPE;
+	}
+	swap_data(type, data, size, B_SWAP_ALWAYS);
+}
+
+
 static inline const void*
 skip_bytes(const void* buffer, int32 offset)
 {
@@ -327,13 +341,7 @@ ResourceFile::ReadResource(ResourceItem& resource, bool force)
 		if (error == B_OK) {
 			// convert the data, if necessary
 			if (!fHostEndianess) {
-				if (resource.Type() == B_VERSION_INFO_TYPE) {
-					// Version info contains integers that need to be swapped
-					swap_data(B_UINT32_TYPE, data,
-						kVersionInfoIntCount * sizeof(uint32),
-						B_SWAP_ALWAYS);
-				} else
-					swap_data(resource.Type(), data, size, B_SWAP_ALWAYS);
+				swap_resource_data(resource.Type(), data, size);
 			}
 			resource.SetLoaded(true);
 			resource.SetModified(false);
@@ -1214,14 +1222,7 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 				// swap data, if necessary
 				if (!fHostEndianess) {
 					memcpy(data, itemData, itemSize);
-					if (item->Type() == B_VERSION_INFO_TYPE) {
-						// Version info contains integers
-						// that need to be swapped
-						swap_data(B_UINT32_TYPE, data,
-							kVersionInfoIntCount * sizeof(uint32),
-							B_SWAP_ALWAYS);
-					} else
-						swap_data(item->Type(), data, itemSize, B_SWAP_ALWAYS);
+					swap_resource_data(item->Type(), data, itemSize);
 					itemData = data;
 				}
 				write_exactly(fFile, itemOffset, itemData, itemSize,
