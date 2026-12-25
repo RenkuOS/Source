@@ -21,8 +21,20 @@
 
 #define INTEL_PSTATES_MODULE_NAME	CPUFREQ_MODULES_PREFIX "/intel_pstates/v1"
 
+#define IA32_MSR_MISC_PWR_MGMT		0x1aa
+#define MISC_PWR_MGMT_EIST_HW_COORDINATION_DISABLE	(1 << 0)
 
+
+// How often a CPU may re-evaluate its P-state.
 const int kMinimalInterval = 50000;
+
+// With software coordination, how often a CPU may re-evaluate its P-state,
+// and so the shortest window its busy time is measured over.
+const bigtime_t kSampleInterval = 10000;
+
+// With software coordination, how long the target of a CPU that has not
+// sampled itself again (because it is idle) still counts for its package.
+const bigtime_t kTargetLifetime = 50000;
 
 static uint16 sMinPState;
 static uint16 sMaxPState;
@@ -38,6 +50,12 @@ static uint8 sPerfCtlShift;
 
 static bool sAvoidBoost;
 
+// The firmware can turn off the hardware coordination of the P-state
+// requests of the cores of a package. The package then runs at the request
+// written last, by any of them, and the requests have to be coordinated in
+// software, as the ACPI _PSD SW_ALL coordination type demands.
+static bool sSoftwareCoordination;
+
 
 struct CPUEntry {
 				CPUEntry();
@@ -45,17 +63,37 @@ struct CPUEntry {
 	uint16		fCurrentPState;
 
 	bigtime_t	fLastUpdate;
+	bigtime_t	fLastSample;
 
 	uint64		fPrevAperf;
 	uint64		fPrevMperf;
+	uint64		fPrevTsc;
+
+	// software coordination only
+	int32		fPackage;
+	uint16		fTarget;
+	bigtime_t	fTargetTime;
 } CACHE_LINE_ALIGN;
 static CPUEntry* sCPUEntries;
+
+struct PackageEntry {
+	spinlock	fLock;
+	uint16		fRequest;
+} CACHE_LINE_ALIGN;
+static PackageEntry* sPackageEntries;
 
 
 CPUEntry::CPUEntry()
 	:
 	fCurrentPState(sMinPState - 1),
-	fLastUpdate(0)
+	fLastUpdate(0),
+	fLastSample(0),
+	fPrevAperf(0),
+	fPrevMperf(0),
+	fPrevTsc(0),
+	fPackage(0),
+	fTarget(0),
+	fTargetTime(0)
 {
 }
 
@@ -95,6 +133,43 @@ measure_pstate(CPUEntry* entry)
 }
 
 
+/*!	Samples APERF, MPERF and the TSC of the current CPU. Returns the share of
+	the time since the previous sample the CPU was not idle (MPERF only counts
+	in C0, at the TSC rate), scaled to kCPUPerformanceScaleMax, and the
+	average P-state it ran at while it was not idle. Returns false if there is
+	no previous sample to compare with.
+*/
+static bool
+sample_cpu(CPUEntry* entry, int& _busy, int& _averagePState)
+{
+	InterruptsLocker locker;
+
+	uint64 mperf = x86_read_msr(IA32_MSR_MPERF);
+	uint64 aperf = x86_read_msr(IA32_MSR_APERF);
+	uint64 tsc = __builtin_ia32_rdtsc();
+
+	locker.Unlock();
+
+	uint64 mperfDelta = mperf - entry->fPrevMperf;
+	uint64 aperfDelta = aperf - entry->fPrevAperf;
+	uint64 tscDelta = tsc - entry->fPrevTsc;
+	bool valid = entry->fPrevTsc != 0 && tscDelta != 0 && mperfDelta != 0;
+
+	entry->fPrevAperf = aperf;
+	entry->fPrevMperf = mperf;
+	entry->fPrevTsc = tsc;
+	entry->fLastSample = system_time();
+
+	if (!valid)
+		return false;
+
+	_busy = min_c(mperfDelta * kCPUPerformanceScaleMax / tscDelta,
+		(uint64)kCPUPerformanceScaleMax);
+	_averagePState = sMaxPState * aperfDelta / mperfDelta;
+	return true;
+}
+
+
 static inline void
 set_pstate(uint16 pstate)
 {
@@ -110,13 +185,103 @@ set_pstate(uint16 pstate)
 }
 
 
+/*!	Asks for the highest P-state any CPU of the package of the current one
+	wants, \a target for the current CPU, so that the package runs at it
+	whichever CPU writes its request last.
+*/
+static void
+set_package_pstate(uint16 target)
+{
+	// Disable interrupts before looking up the current CPU, so that the
+	// thread cannot migrate between the lookup and the PERF_CTL write.
+	InterruptsLocker interruptsLocker;
+
+	int32 cpu = smp_get_current_cpu();
+	CPUEntry* entry = &sCPUEntries[cpu];
+	PackageEntry* package = &sPackageEntries[entry->fPackage];
+	bigtime_t now = system_time();
+
+	SpinLocker locker(package->fLock);
+
+	entry->fTarget = target;
+	entry->fTargetTime = now;
+
+	uint16 request = target;
+	int32 cpuCount = smp_get_num_cpus();
+	for (int32 i = 0; i < cpuCount; i++) {
+		CPUEntry* other = &sCPUEntries[i];
+		if (i == cpu || other->fPackage != entry->fPackage
+			|| now - other->fTargetTime >= kTargetLifetime) {
+			continue;
+		}
+		request = max_c(request, other->fTarget);
+	}
+
+	if (package->fRequest != request) {
+		package->fRequest = request;
+		entry->fCurrentPState = request;
+		x86_write_msr(IA32_MSR_PERF_CTL, (uint64)request << sPerfCtlShift);
+	}
+}
+
+
+/*!	With software coordination, picks the P-state for the current CPU from
+	how busy it has been, the way Linux' intel_pstate does without HWP.
+
+	A relative target would not work here: all cores of the package run at
+	the request written last, so the clock a CPU measures is whatever the
+	package happens to run at, and a target derived from it stays low even
+	when the CPU is fully busy. The target is an absolute one instead, with
+	25% headroom, so a busy CPU asks for the highest P-state at its next
+	sample. And an idle CPU keeps asking for the same, lowest, P-state
+	instead of a different one every time it wakes up.
+*/
+static void
+update_pstate()
+{
+	// Disable interrupts before looking up the current CPU, so that the
+	// thread cannot migrate away from the entry it samples into.
+	InterruptsLocker locker;
+
+	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
+
+	if (system_time() - entry->fLastSample < kSampleInterval)
+		return;
+
+	int busy;
+	int averagePState;
+	if (!sample_cpu(entry, busy, averagePState))
+		return;
+
+	int target = sBoostPState + sBoostPState / 4;
+	target = target * busy / kCPUPerformanceScaleMax;
+
+	// Damp the drop when the CPU ran faster than the target during the last
+	// period, so that a workload moving between CPUs doesn't lose speed.
+	if (averagePState > target)
+		target += (averagePState - target) / 2;
+
+	// When saving power, only boost a CPU that is close to fully busy.
+	if (sAvoidBoost && target < (sMaxPState + sBoostPState) / 2)
+		target = min_c(target, sMaxPState);
+
+	target = min_c(max_c(target, sMinPState), sBoostPState);
+	set_package_pstate(target);
+}
+
+
 static status_t
 pstates_increase_performance(int delta)
 {
-	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
-
 	if (sHWPActive)
 		return B_NOT_SUPPORTED;
+
+	if (sSoftwareCoordination) {
+		update_pstate();
+		return B_OK;
+	}
+
+	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
 
 	if (system_time() - entry->fLastUpdate < kMinimalInterval)
 		return B_OK;
@@ -135,10 +300,24 @@ pstates_increase_performance(int delta)
 static status_t
 pstates_decrease_performance(int delta)
 {
-	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
-
 	if (sHWPActive)
 		return B_NOT_SUPPORTED;
+
+	if (sSoftwareCoordination) {
+		if (delta >= kCPUPerformanceScaleMax) {
+			// The scheduler asks for the lowest P-state outright, e.g. for
+			// a CPU being disabled. It repeats that on every wakeup of the
+			// idle thread, so once the target is the minimum, stay out of
+			// the package lock.
+			InterruptsLocker locker;
+			if (sCPUEntries[smp_get_current_cpu()].fTarget != sMinPState)
+				set_package_pstate(sMinPState);
+		} else
+			update_pstate();
+		return B_OK;
+	}
+
+	CPUEntry* entry = &sCPUEntries[smp_get_current_cpu()];
 
 	if (system_time() - entry->fLastUpdate < kMinimalInterval)
 		return B_OK;
@@ -239,8 +418,30 @@ set_normal_pstate(void* /* dummy */, int cpu)
 		} else
 			x86_write_msr(IA32_MSR_HWP_REQUEST, hwpRequest);
 	} else {
-		measure_pstate(&sCPUEntries[cpu]);
-		set_pstate(sMaxPState);
+		if (sSoftwareCoordination) {
+			int busy;
+			int averagePState;
+			sample_cpu(&sCPUEntries[cpu], busy, averagePState);
+
+			// With the shared package request, fCurrentPState does not
+			// reliably mirror IA32_MSR_PERF_CTL, so write it unconditionally
+			// and bring the package bookkeeping along.
+			CPUEntry* entry = &sCPUEntries[cpu];
+			PackageEntry* package = &sPackageEntries[entry->fPackage];
+
+			InterruptsSpinLocker locker(package->fLock);
+
+			entry->fCurrentPState = sMaxPState;
+			entry->fTarget = sMaxPState;
+			entry->fTargetTime = system_time();
+			package->fRequest = sMaxPState;
+
+			x86_write_msr(IA32_MSR_PERF_CTL,
+				(uint64)sMaxPState << sPerfCtlShift);
+		} else {
+			measure_pstate(&sCPUEntries[cpu]);
+			set_pstate(sMaxPState);
+		}
 	}
 }
 
@@ -304,9 +505,17 @@ init_pstates()
 	/* x86_check_feature(IA32_FEATURE_HWP_PLR, FEATURE_6_EAX)) */
 	sHWPPackage = false;
 
+	// IA32_MSR_MISC_PWR_MGMT exists since Nehalem. Every model accepted by
+	// is_cpu_model_supported() is Nehalem or later (Westmere, Sandy Bridge
+	// and up, or HWP-capable), so the unguarded RDMSR cannot fault here.
+	sSoftwareCoordination = !sHWPActive && cpuCount > 1
+		&& (x86_read_msr(IA32_MSR_MISC_PWR_MGMT)
+			& MISC_PWR_MGMT_EIST_HW_COORDINATION_DISABLE) != 0;
+
 	dprintf("using Intel P-States: min %" B_PRIu16 ", max %" B_PRIu16
-		", boost %" B_PRIu16 "%s\n", sMinPState, sMaxPState, sBoostPState,
-		sHWPActive ? ", HWP active" : "");
+		", boost %" B_PRIu16 "%s%s\n", sMinPState, sMaxPState, sBoostPState,
+		sHWPActive ? ", HWP active" : "",
+		sSoftwareCoordination ? ", software coordination" : "");
 
 	if (sMaxPState <= sMinPState || sMaxPState == 0) {
 		dprintf("unexpected or invalid Intel P-States limits, aborting\n");
@@ -316,6 +525,31 @@ init_pstates()
 	sCPUEntries = new(std::nothrow) CPUEntry[cpuCount];
 	if (sCPUEntries == NULL)
 		return B_NO_MEMORY;
+
+	if (sSoftwareCoordination) {
+		sPackageEntries = new(std::nothrow) PackageEntry[cpuCount];
+		if (sPackageEntries == NULL) {
+			delete[] sCPUEntries;
+			sCPUEntries = NULL;
+			return B_NO_MEMORY;
+		}
+
+		// A package is indexed by its first CPU.
+		for (int32 i = 0; i < cpuCount; i++) {
+			B_INITIALIZE_SPINLOCK(&sPackageEntries[i].fLock);
+			sPackageEntries[i].fRequest = 0;
+
+			int32 package = i;
+			for (int32 j = 0; j < i; j++) {
+				if (gCPU[j].topology_id[CPU_TOPOLOGY_PACKAGE]
+						== gCPU[i].topology_id[CPU_TOPOLOGY_PACKAGE]) {
+					package = j;
+					break;
+				}
+			}
+			sCPUEntries[i].fPackage = package;
+		}
+	}
 
 	pstates_set_scheduler_mode(SCHEDULER_MODE_LOW_LATENCY);
 
@@ -329,6 +563,9 @@ uninit_pstates()
 {
 	call_all_cpus_sync(set_normal_pstate, NULL);
 	delete[] sCPUEntries;
+	sCPUEntries = NULL;
+	delete[] sPackageEntries;
+	sPackageEntries = NULL;
 
 	return B_OK;
 }
