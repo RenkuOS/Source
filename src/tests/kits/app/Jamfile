@@ -145,6 +145,8 @@ SimpleTest LinkReceiverTest : LinkReceiverTest.cpp : be ;
 SourceHdrs LinkReceiverTest.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;
 
 SimpleTest KeyTest : KeyTest.cpp : be ;
+SimpleTest LinkSenderTest : LinkSenderTest.cpp : be ;
+SourceHdrs LinkSenderTest.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;
 
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp
