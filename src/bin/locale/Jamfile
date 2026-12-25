@@ -5,10 +5,15 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits tracker ] ;
 UsePublicHeaders locale ;
 UsePrivateHeaders locale shared ;
 
-Application collectcatkeys : collectcatkeys.cpp RegExp.cpp 
-	: be localestub [ TargetLibsupc++ ] ;
+# Catalog.cpp of the plaintext catalog add-on provides PlainTextCatalog.
+# The build host versions of collectcatkeys and linkcatkeys are built from
+# the same sources, see src/tools/locale.
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons locale catalogs plaintext ] ;
 
-Application linkcatkeys : linkcatkeys.cpp : be  [ TargetLibstdc++ ] ;
+Application collectcatkeys : collectcatkeys.cpp RegExp.cpp Catalog.cpp
+	: be localestub [ TargetLibstdc++ ] ;
+
+Application linkcatkeys : linkcatkeys.cpp Catalog.cpp : be [ TargetLibstdc++ ] ;
 
 Application dumpcatalog : dumpcatalog.cpp : be  [ TargetLibsupc++ ] ;
 
