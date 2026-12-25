@@ -96,7 +96,12 @@ private:
 			mutex				fLock;
 			thread_id			fSchedulerThread;
 			thread_id			fRequestNotifierThread;
-			IORequestList		fUnscheduledRequests;
+			// Drivers allocate the scheduler, so its size and layout must stay
+			// what they were built with (see the checks in the .cpp file). The
+			// next two take the place of an IORequestList that was never used.
+			bool*				fNotifierDestroyed;
+				// set by the destructor when it runs on the request notifier
+			void*				fUnused;
 			IORequestList		fFinishedRequests;
 			ConditionVariable	fNewRequestCondition;
 			ConditionVariable	fFinishedOperationCondition;

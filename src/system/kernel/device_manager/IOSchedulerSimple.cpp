@@ -23,6 +23,19 @@
 #include "IOSchedulerRoster.h"
 
 
+// Drivers allocate the scheduler with new, so its size is built into them;
+// with a kernel and a driver from different builds, a larger scheduler would
+// be constructed past the end of the allocation. Keep the size and the field
+// offsets: fNotifierDestroyed and fUnused took the place of an unused
+// IORequestList.
+static_assert(sizeof(bool*) + sizeof(void*) == sizeof(IORequestList),
+	"IOSchedulerSimple's field offsets changed");
+#if defined(__LP64__) && !B_DEBUG_SPINLOCK_CONTENTION
+static_assert(sizeof(IOSchedulerSimple) == 416,
+	"IOSchedulerSimple's size changed: drivers allocate it");
+#endif
+
+
 //#define TRACE_IO_SCHEDULER
 #ifdef TRACE_IO_SCHEDULER
 #	define TRACE(x...) dprintf(x)
@@ -109,6 +122,8 @@ IOSchedulerSimple::IOSchedulerSimple(DMAResource* resource)
 	IOScheduler(resource),
 	fSchedulerThread(-1),
 	fRequestNotifierThread(-1),
+	fNotifierDestroyed(NULL),
+	fUnused(NULL),
 	fOperationArray(NULL),
 	fRequestOwners(NULL),
 	fBlockSize(0),
@@ -152,8 +167,23 @@ IOSchedulerSimple::~IOSchedulerSimple()
 	if (fSchedulerThread >= 0)
 		wait_for_thread(fSchedulerThread, NULL);
 
-	if (fRequestNotifierThread >= 0)
-		wait_for_thread(fRequestNotifierThread, NULL);
+	if (fRequestNotifierThread >= 0
+		&& find_thread(NULL) == fRequestNotifierThread) {
+		// We are being deleted from a request's finished callback, for
+		// example by a driver whose device was closed for the last time
+		// there. The thread cannot wait for itself; it leaves its loop once
+		// the callback returns, without touching this object again, and
+		// frees the flag. (The scheduler thread only finishes requests
+		// without callbacks, so it cannot get here.)
+		// No other request can be waiting for its notification: each holds
+		// a reference to the device, which is gone.
+		ASSERT(fFinishedRequests.IsEmpty());
+		*fNotifierDestroyed = true;
+	} else {
+		if (fRequestNotifierThread >= 0)
+			wait_for_thread(fRequestNotifierThread, NULL);
+		delete fNotifierDestroyed;
+	}
 
 	// destroy our belongings
 	mutex_lock(&fLock);
@@ -224,6 +254,11 @@ IOSchedulerSimple::Init(const char* name)
 	fIterationBandwidth = fBlockSize * 8192;
 	fMinOwnerBandwidth = fBlockSize * 1024;
 	fMaxOwnerBandwidth = fBlockSize * 4096;
+
+	// see _RequestNotifier()
+	fNotifierDestroyed = new(std::nothrow) bool(false);
+	if (fNotifierDestroyed == NULL)
+		return B_NO_MEMORY;
 
 	// start threads
 	char buffer[B_OS_NAME_LENGTH];
@@ -1133,6 +1168,10 @@ IOSchedulerSimple::_SchedulerThread(void *_self)
 status_t
 IOSchedulerSimple::_RequestNotifier()
 {
+	// The notification below can delete this object (see the destructor);
+	// this flag outlives it.
+	bool* destroyed = fNotifierDestroyed;
+
 	while (true) {
 		MutexLocker locker(fLock);
 
@@ -1159,6 +1198,11 @@ IOSchedulerSimple::_RequestNotifier()
 
 		// notify the request
 		request->NotifyFinished();
+
+		if (*destroyed) {
+			delete destroyed;
+			return B_OK;
+		}
 	}
 
 	// never can get here

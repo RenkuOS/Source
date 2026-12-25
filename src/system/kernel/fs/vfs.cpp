@@ -8173,6 +8173,13 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 	mount = find_mount(path != NULL ? pathVnode->device : mountID);
 	if (mount == NULL) {
+		// Without a path, the volume can have been unmounted meanwhile: the
+		// disk device manager can unmount a volume from two threads (the
+		// media checker and the device removal), and the sync above does not
+		// stop the second one if both get past it before either takes the
+		// lock.
+		if (path == NULL)
+			return B_BAD_VALUE;
 		panic("fs_unmount: find_mount() failed on root vnode @%p of mount\n",
 			pathVnode.Get());
 	}

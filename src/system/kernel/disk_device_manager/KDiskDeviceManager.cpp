@@ -24,6 +24,7 @@
 #include <NodeMonitor.h>
 
 #include <boot_device.h>
+#include <fs_volume.h>
 #include <kmodule.h>
 #include <node_monitor.h>
 #include <Notifications.h>
@@ -740,8 +741,18 @@ KDiskDeviceManager::DeleteDevice(const char* path)
 
 	PartitionRegistrar _(device, false);
 	if (DeviceWriteLocker locker = device) {
+		// Removing the device unmounts its volumes, which must not happen
+		// with the device locked (see _UnmountVolumes()).
+		device->MarkBusy(true);
+		if (!_UnmountVolumes(device)) {
+			locker.Detach();
+			return B_ERROR;
+		}
+
 		if (_RemoveDevice(device))
 			return B_OK;
+
+		device->UnmarkBusy(true);
 	}
 
 	return B_ERROR;
@@ -816,8 +827,17 @@ KDiskDeviceManager::DeleteFileDevice(const char* filePath)
 	if (KFileDiskDevice* device = RegisterFileDevice(filePath)) {
 		PartitionRegistrar _(device, true);
 		if (DeviceWriteLocker locker = device) {
+			// as in DeleteDevice()
+			device->MarkBusy(true);
+			if (!_UnmountVolumes(device)) {
+				locker.Detach();
+				return B_ERROR;
+			}
+
 			if (_RemoveDevice(device))
 				return B_OK;
+
+			device->UnmarkBusy(true);
 		}
 	}
 	return B_ERROR;
@@ -832,8 +852,17 @@ KDiskDeviceManager::DeleteFileDevice(partition_id id)
 		if (!dynamic_cast<KFileDiskDevice*>(device) || id != device->ID())
 			return B_ENTRY_NOT_FOUND;
 		if (DeviceWriteLocker locker = device) {
+			// as in DeleteDevice()
+			device->MarkBusy(true);
+			if (!_UnmountVolumes(device)) {
+				locker.Detach();
+				return B_ERROR;
+			}
+
 			if (_RemoveDevice(device))
 				return B_OK;
+
+			device->UnmarkBusy(true);
 		}
 	}
 	return B_ERROR;
@@ -1194,6 +1223,70 @@ KDiskDeviceManager::_RemoveDevice(KDiskDevice* device)
 }
 
 
+/*!	Unmounts the volumes of all partitions of \a device, so that uninitializing
+	or removing them does not have to.
+
+	The device must be write locked and should be marked busy, so that no
+	volume is mounted on it meanwhile (fs_mount() refuses busy partitions).
+	The lock is dropped while unmounting: fs_unmount() takes the VFS's mount
+	operation lock and then the device lock, the order fs_mount() uses, so
+	unmounting with the device locked can deadlock against a mount. Since
+	something can clear the busy flag in the meantime (a rescan of the disk
+	systems does), the volumes are looked up again afterwards.
+
+	Returns with the device write locked again, or \c false if it could not
+	be locked again.
+*/
+bool
+KDiskDeviceManager::_UnmountVolumes(KDiskDevice* device)
+{
+	struct VolumeCollector : KPartitionVisitor {
+		VolumeCollector()
+			:
+			count(0)
+		{
+		}
+
+		virtual bool VisitPre(KPartition* partition)
+		{
+			if (partition->VolumeID() >= 0 && count < kMaxVolumes)
+				volumes[count++] = partition->VolumeID();
+			return false;
+		}
+
+		enum { kMaxVolumes = 16 };
+		dev_t volumes[kMaxVolumes];
+		int32 count;
+	};
+
+	for (int32 tries = 0;; tries++) {
+		VolumeCollector collector;
+		device->VisitEachDescendant(&collector);
+		if (collector.count == 0)
+			break;
+		if (tries == 3) {
+			// Uninitializing or removing the device will unmount them with
+			// the device locked, which can deadlock against a mount.
+			dprintf("%s: %" B_PRId32 " volume(s) still mounted after trying "
+				"to unmount them\n", device->Path(), collector.count);
+			break;
+		}
+
+		device->WriteUnlock();
+		for (int32 i = 0; i < collector.count; i++) {
+			// A failure is reported, and the unmount tried again, when the
+			// partition is uninitialized.
+			vfs_unmount(collector.volumes[i],
+				B_FORCE_UNMOUNT | B_UNMOUNT_BUSY_PARTITION);
+		}
+		if (!device->WriteLock())
+			return false;
+	}
+
+	return true;
+}
+
+
 #if 0
 /*!
 	The device must be write locked, the manager must be locked.
@@ -1549,6 +1642,14 @@ KDiskDeviceManager::_CheckMediaStatus()
 				continue;
 
 			device->MarkBusy(true);
+			if (!_UnmountVolumes(device)) {
+				locker.Detach();
+				continue;
+			}
+			if (device->IsObsolete()) {
+				// It was removed while it was not locked.
+				continue;
+			}
 			device->UninitializeMedia();
 
 			if (device->MediaChanged()) {
