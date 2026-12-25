@@ -15,14 +15,9 @@ class BDirectory;
 class BDiskDevice;
 class BDiskDeviceVisiting;
 class BDiskDeviceVisitor;
-class BDiskScannerPartitionAddOn;
 class BDiskSystem;
 class BPartition;
 class BVolume;
-
-namespace BPrivate {
-	class AddOnImage;
-}
 
 // watchable events
 enum {
@@ -141,34 +136,9 @@ public:
 			status_t		StopWatching(BMessenger target);
 
 private:
-#if 0
-	status_t _GetObjectWithID(const char *fieldName, partition_id id,
-							  BDiskDevice *device) const;
-
-	// TODO: Introduce iterators instead of these functions.
-
-	static status_t _GetNextAddOn(BDirectory **directory, int32 *index,
-								  const char *subdir,
-								  BPrivate::AddOnImage *image);
-	static status_t _GetNextAddOn(BDirectory *directory,
-								  BPrivate::AddOnImage *image);
-	static status_t _GetNextAddOnDir(BPath *path, int32 *index,
-									 const char *subdir);
-	static status_t _GetNextAddOnDir(BDirectory **directory, int32 *index,
-									 const char *subdir);
-
-	static status_t _LoadPartitionAddOn(const char *partitioningSystem,
-										BPrivate::AddOnImage *image,
-										BDiskScannerPartitionAddOn **addOn);
-#endif	// 0
-private:
 	int32					fDeviceCookie;
 	int32					fDiskSystemCookie;
 	int32					fJobCookie;
-//	BDirectory	*fPartitionAddOnDir;
-//	BDirectory	*fFSAddOnDir;
-//	int32		fPartitionAddOnDirIndex;
-//	int32		fFSAddOnDirIndex;
 };
 
 #endif	// _DISK_DEVICE_ROSTER_H
