@@ -1100,7 +1100,10 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 				fTransactionID = id;
 				fUnwrittenTransactions = 1;
 				// The changes that freed the remaining runs are in the log
-				// already: if this entry fails, they must stay pending.
+				// already: if this entry fails, the runs it did not get to
+				// stay pending. The ones it applied are lost until the next
+				// checkfs then, as after any failed log write: they are
+				// taken off the list before the write.
 				fPendingFreesAtStart
 					= fVolume->Allocator().CountPendingFrees();
 				fPendingFreesAtBatchStart = fPendingFreesAtStart;
@@ -1110,6 +1113,8 @@ Journal::_WriteTransactionToLog(bool* _flushed)
 					// changes are in the log already, and must not be
 					// reverted. Not TransactionAborted(): the allocation
 					// state it restores is from before the first entry.
+					// The abort marks the runs applied in this entry used
+					// again (see above).
 					_TransactionDone(false);
 				}
 			}
