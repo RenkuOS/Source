@@ -27,3 +27,5 @@ SimpleTest set_area_protection_test1 : set_area_protection_test1.cpp ;
 SimpleTest private_protection_cow_test : private_protection_cow_test.cpp ;
 
 SimpleTest tlb_shootdown_test : tlb_shootdown_test.cpp ;
+
+SubInclude HAIKU_TOP src tests system kernel vm memory_type ;

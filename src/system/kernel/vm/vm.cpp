@@ -1187,6 +1187,10 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 		cache->AcquireRefLocked();
 	}
 
+	// The second area keeps the pages of the first, and the mappings handed
+	// over below, so it must keep their memory type too.
+	secondArea->SetMemoryType(area->MemoryType());
+
 	// Hand the second area its mappings and wired ranges.
 	if (onlyCacheUser) {
 		// Pages of the source caches may be mapped too.
@@ -2982,6 +2986,10 @@ vm_clone_area(team_id team, const char* name, void** address,
 	if (status < B_OK)
 		return status;
 
+	// The clone maps the source's pages (or physical range), so it must use
+	// the same memory type, before anything is mapped.
+	newArea->SetMemoryType(sourceArea->MemoryType());
+
 	if (mapping != REGION_PRIVATE_MAP) {
 		// If the mapping is REGION_PRIVATE_MAP, vm_map_cache() needed to
 		// create a new cache, and has therefore already acquired a reference
@@ -2994,7 +3002,6 @@ vm_clone_area(team_id team, const char* name, void** address,
 		if (sourceArea->cache_type == CACHE_TYPE_DEVICE) {
 			// we don't have actual pages to map but a physical area
 			uint32 memoryType = sourceArea->MemoryType();
-			newArea->SetMemoryType(sourceArea->MemoryType());
 
 			VMTranslationMap* map
 				= sourceArea->address_space->TranslationMap();
@@ -3547,6 +3554,9 @@ vm_copy_area(team_id team, const char* name, void** _address,
 		// The new area uses the old area's cache, but vm_map_cache()
 		// hasn't acquired a ref. So we have to do that now.
 		cache->AcquireRefLocked();
+
+		// It maps the same pages, so it must use the same memory type.
+		target->SetMemoryType(source->MemoryType());
 	}
 
 	// If the source area is writable, we need to move it one layer up as well.
