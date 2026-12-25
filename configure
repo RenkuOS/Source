@@ -324,10 +324,15 @@ standard_gcc_settings()
 	case $gccMachine in
 		x86_64-*)
 			# Boot loader is 32-bit, need the 32-bit libs and c++ config
-			boot32Libgcc=`$gcc -m32 -print-file-name=libgcc.a`
-			boot32LibSupCxx=`$gcc -m32 -print-file-name=libsupc++.a`
-			bootLibgcc=`$gcc -print-file-name=libgcc.a`
-			bootLibSupCxx=`$gcc -print-file-name=libsupc++.a`
+			# Clang cannot locate the cross gcc's libraries; ask that gcc.
+			local libGcc="$gcc"
+			if [ $useClang = 1 ] && [ -x "${crossToolsPrefix}gcc" ]; then
+				libGcc="${crossToolsPrefix}gcc"
+			fi
+			boot32Libgcc=`$libGcc -m32 -print-file-name=libgcc.a`
+			boot32LibSupCxx=`$libGcc -m32 -print-file-name=libsupc++.a`
+			bootLibgcc=`$libGcc -print-file-name=libgcc.a`
+			bootLibSupCxx=`$libGcc -print-file-name=libsupc++.a`
 
 			if [ "$bootLibSupCxx" = "libsupc++.a" ]; then
 				echo "libsupc++.a could not be found!"

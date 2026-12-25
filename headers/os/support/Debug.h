@@ -90,7 +90,7 @@ extern "C" {
 
 /* STATIC_ASSERT is a compile-time check that can be used to             */
 /* verify static expressions such as: STATIC_ASSERT(sizeof(int64) == 8); */
-#if __GNUC__ >= 5 && !defined(__cplusplus)
+#if (__GNUC__ >= 5 || defined(__clang__)) && !defined(__cplusplus)
 #	define STATIC_ASSERT(x) _Static_assert(x, "static assert failed!")
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 #	define STATIC_ASSERT(x) static_assert(x, "static assert failed!")

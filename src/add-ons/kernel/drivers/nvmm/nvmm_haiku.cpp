@@ -670,7 +670,7 @@ os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 
 	virtual_address_restrictions addressRestrictions = {
 		.address = (void *)*addr,
-		.address_specification = fixed ? B_EXACT_ADDRESS : B_ANY_ADDRESS,
+		.address_specification = (uint32)(fixed ? B_EXACT_ADDRESS : B_ANY_ADDRESS),
 		.alignment = B_PAGE_SIZE,
 	};
 	VMArea *area;
