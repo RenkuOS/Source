@@ -9,6 +9,7 @@
 #include <Looper.h>
 #include <Message.h>
 #include <Messenger.h>
+#include <Node.h>
 
 #include <MessagePrivate.h>
 
@@ -46,6 +47,7 @@ class Looper1 : public BLooper
 class MessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(MessageTest);
 	CPPUNIT_TEST(Constructor_Default_WhatIsZero);
+	CPPUNIT_TEST(NodeRef_AddAndReplace_StoreOnlyTheRef);
 	CPPUNIT_TEST(Constructor_WithWhat_WhatIsCorrect);
 	CPPUNIT_TEST(Constructor_Copy_Matches);
 	CPPUNIT_TEST(Destructor_WithReply_ReceivedReply);
@@ -71,6 +73,34 @@ public:
 		BMessage msg;
 		CPPUNIT_ASSERT(msg.what == 0);
 		_CheckNullConstruction(msg);
+	}
+
+	/**
+		AddNodeRef(), ReplaceNodeRef()
+		@case			a node_ref is added, then replaced
+		@results		the field holds the device and the node, nothing more
+	 */
+	void NodeRef_AddAndReplace_StoreOnlyTheRef()
+	{
+		const ssize_t flatSize = sizeof(dev_t) + sizeof(ino_t);
+		BMessage message;
+		node_ref ref(3, 4);
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.AddNodeRef("ref", &ref));
+		const void* data;
+		ssize_t size;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			message.FindData("ref", B_NODE_REF_TYPE, &data, &size));
+		CPPUNIT_ASSERT_EQUAL(flatSize, size);
+
+		node_ref replacement(5, 6);
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.ReplaceNodeRef("ref", &replacement));
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			message.FindData("ref", B_NODE_REF_TYPE, &data, &size));
+		CPPUNIT_ASSERT_EQUAL(flatSize, size);
+
+		node_ref found;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.FindNodeRef("ref", &found));
+		CPPUNIT_ASSERT(found == replacement);
 	}
 
 	/**
