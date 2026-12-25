@@ -122,6 +122,7 @@ class SdhciBus {
 									int dataMode, int stopMode,
 									phys_addr_t physical, uint8* buffer,
 									bigtime_t timeout);
+			status_t			_SetBlockCount(uint32 blockCount);
 			status_t			_TransferBlocks(bool isWrite,
 									uint32 argument, uint32 argumentStep,
 									uint32 blockCount, int dataMode,

@@ -692,7 +692,7 @@ static const bigtime_t kTransferTimeout = 5000000;
 // transfer method does not work at all.
 static const bigtime_t kSelfTestTimeout = 300000;
 
-// Error bits of the R1 card status that mean the card refused a command
+// R1 can also report errors from a previous command.
 static const uint32 kCardStatusErrorBits = (1u << 31) | (1 << 30) | (1 << 29)
 	| (1 << 28) | (1 << 27) | (1 << 26) | (1 << 24) | (1 << 23) | (1 << 22)
 	| (1 << 21) | (1 << 20) | (1 << 19) | (1 << 7);
@@ -896,7 +896,8 @@ SdhciBus::_AbortTransfer(const char* reason)
 
 	if (needStop) {
 		status = ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
-		TRACE("abort: CMD12 %s\n", strerror(status));
+		if (status != B_OK)
+			ERROR("abort: CMD12 failed: %s\n", strerror(status));
 		if (fSelectedRca != 0
 			&& ExecuteCommand(SEND_STATUS, (uint32)fSelectedRca << 16,
 				&response) == B_OK) {
@@ -1236,6 +1237,48 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 }
 
 
+// An abort can leave ILLEGAL_COMMAND from CMD12 in the next R1. Read
+// the status and retry CMD23 once if the card is ready. Never start a
+// multiple block transfer without an accepted count in this stop mode.
+status_t
+SdhciBus::_SetBlockCount(uint32 blockCount)
+{
+	for (int attempt = 0; attempt < 2; attempt++) {
+		uint32 response = 0;
+		if (attempt != 0) {
+			if (fSelectedRca == 0)
+				return B_IO_ERROR;
+
+			status_t status = ExecuteCommand(SEND_STATUS,
+				(uint32)fSelectedRca << 16, &response);
+			if (status != B_OK)
+				return status;
+
+			const uint32 kStateTransfer = 4;
+			const uint32 kReadyForData = 1 << 8;
+			if (((response >> 9) & 0xf) != kStateTransfer
+				|| (response & kReadyForData) == 0) {
+				_LogCardStatus("after CMD23", response);
+				return B_IO_ERROR;
+			}
+		}
+
+		// Only set the count. Bit 31 would request a reliable write.
+		status_t status = ExecuteCommand(SET_BLOCK_COUNT, blockCount & 0xffff,
+			&response);
+		if (status != B_OK) {
+			ERROR("CMD23 (set block count %" B_PRIu32 ") failed: %s\n",
+				blockCount, strerror(status));
+			return status;
+		}
+		if ((response & kCardStatusErrorBits) == 0)
+			return B_OK;
+		_LogCardStatus("in response to CMD23", response);
+	}
+	return B_IO_ERROR;
+}
+
+
 status_t
 SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	uint32 blockCount, int dataMode, int stopMode, phys_addr_t physical,
@@ -1266,18 +1309,9 @@ SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	}
 
 	if (stopMode == kStopModeCmd23) {
-		// Bit 31 of the argument would request a reliable write, we don't
-		// want that.
-		uint32 response = 0;
-		status_t status = ExecuteCommand(SET_BLOCK_COUNT, blockCount & 0xffff,
-			&response);
-		if (status != B_OK) {
-			ERROR("CMD23 (set block count %" B_PRIu32 ") failed: %s\n",
-				blockCount, strerror(status));
+		status_t status = _SetBlockCount(blockCount);
+		if (status != B_OK)
 			return status;
-		}
-		if ((response & kCardStatusErrorBits) != 0)
-			_LogCardStatus("in response to CMD23", response);
 	}
 
 	uint8 command = isWrite ? SD_WRITE_MULTIPLE_BLOCKS : SD_READ_MULTIPLE_BLOCKS;
