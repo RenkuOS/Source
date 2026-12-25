@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # Unicode: café, 日本語, emoji 🚀
 
 Line one
