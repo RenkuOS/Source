@@ -1085,6 +1085,10 @@ Journal::FlushLogAndBlocks()
 /*!	Locks the journal, in addition to flushing the log and blocks. A return
 	value of \c B_OK indicates that the operation was successful, and that
 	the journal is locked.
+	Fails with \c B_READ_ONLY_DEVICE once the journal has failed: its
+	callers take \c B_OK to mean that everything is on disk, which can't be
+	true then, even though _FlushLog() succeeds to let the volume be
+	unmounted.
 */
 status_t
 Journal::FlushLogAndLockJournal()
@@ -1094,9 +1098,11 @@ Journal::FlushLogAndLockJournal()
 		return status;
 
 	status = _FlushLog(true, true, true);
+	if (status == B_OK && fFailed)
+		status = B_READ_ONLY_DEVICE;
 
 	if (status != B_OK)
-		recursive_lock_unlock(&fLock);
+		Unlock(NULL, true);
 
 	return status;
 }
