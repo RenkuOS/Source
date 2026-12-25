@@ -419,8 +419,13 @@ Worker::WaitForJob(Job* waitingJob, const JobKey& key)
 		return waitingJob->WaitStatus();
 	if (job == waitingJob)
 		debugger("Jobs can't depend on themselves");
-	if (waitingJob->Dependency() != NULL)
-		debugger("Job already has a dependency");
+	if (waitingJob->Dependency() != NULL) {
+		// The job already waits for another job, but went on (e.g. a
+		// stack trace that continues with the next frame): it has to
+		// return from Do() and is run again when that job is done. It can
+		// wait for this one then.
+		return JOB_DEPENDENCY_ACTIVE;
+	}
 
 	waitingJob->SetWaitStatus(JOB_DEPENDENCY_ACTIVE);
 	waitingJob->SetDependency(job);

@@ -67,6 +67,11 @@ GetStackTraceJob::Do()
 		return error;
 	BReference<StackTrace> stackTraceReference(stackTrace, true);
 
+	// If we wait for the debug info of an image, this stack trace lacks it:
+	// don't publish it, we'll be run again when the image info is loaded.
+	if (State() == JOB_STATE_WAITING)
+		return B_OK;
+
 	// set the stack trace, unless something has changed
 	AutoLocker<Team> locker(fThread->GetTeam());
 
@@ -80,6 +85,11 @@ GetStackTraceJob::Do()
 status_t
 GetStackTraceJob::GetImageDebugInfo(Image* image, ImageDebugInfo*& _info)
 {
+	// Once we wait for one image's debug info, Do() has to return and is
+	// run again later: don't wait for another image meanwhile.
+	if (State() == JOB_STATE_WAITING)
+		return B_BUSY;
+
 	AutoLocker<Team> teamLocker(fThread->GetTeam());
 
 	while (image->GetImageDebugInfo() == NULL) {
