@@ -52,6 +52,7 @@ class MessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Destructor_NoReply_ReceivedNoReply);
 	CPPUNIT_TEST(EasyFind_OnEmpty_ReturnsDefaults);
 	CPPUNIT_TEST(Assignment_Typical_WhatMatches);
+	CPPUNIT_TEST(HasSameData_Deep_ComparesNestedFields);
 	CPPUNIT_TEST_SUITE_END();
 
 	void _CheckNullConstruction(BMessage& msg)
@@ -158,6 +159,47 @@ public:
 		BMessage msg2;
 		msg2 = msg1;
 		CPPUNIT_ASSERT(msg2.what == msg1.what);
+	}
+
+	/**
+		HasSameData(const BMessage& other, bool ignoreFieldOrder, bool deep)
+		@case			nested messages with the same fields in another order
+		@results		they are the same if deep and ignoreFieldOrder are
+						set, and only then
+	 */
+	void HasSameData_Deep_ComparesNestedFields()
+	{
+		BMessage inner1;
+		inner1.AddInt32("a", 1);
+		inner1.AddInt32("b", 2);
+		BMessage inner2;
+		inner2.AddInt32("b", 2);
+		inner2.AddInt32("a", 1);
+		BMessage inner3;
+		inner3.AddInt32("a", 1);
+		inner3.AddInt32("b", 3);
+
+		BMessage outer1;
+		outer1.AddMessage("inner", &inner1);
+		BMessage outer2;
+		outer2.AddMessage("inner", &inner2);
+		BMessage outer3;
+		outer3.AddMessage("inner", &inner3);
+
+		CPPUNIT_ASSERT(outer1.HasSameData(outer2, true, true));
+		CPPUNIT_ASSERT(!outer1.HasSameData(outer2, false, true));
+		CPPUNIT_ASSERT(!outer1.HasSameData(outer2, true, false));
+		CPPUNIT_ASSERT(!outer1.HasSameData(outer3, true, true));
+
+		// and each item of a field, not just the first one
+		outer1.AddMessage("inner", &inner2);
+		outer2.AddMessage("inner", &inner1);
+		CPPUNIT_ASSERT(outer1.HasSameData(outer2, true, true));
+		outer3.AddMessage("inner", &inner1);
+		outer3.ReplaceMessage("inner", 0, &inner1);
+		CPPUNIT_ASSERT(outer1.HasSameData(outer3, true, true));
+		outer3.ReplaceMessage("inner", 1, &inner3);
+		CPPUNIT_ASSERT(!outer1.HasSameData(outer3, true, true));
 	}
 };
 
