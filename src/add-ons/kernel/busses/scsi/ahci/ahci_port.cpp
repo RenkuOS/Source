@@ -992,7 +992,19 @@ AHCIPort::ScsiReadWrite(scsi_ccb* request, uint64 lba, size_t sectorCount,
 	}
 #endif
 
-	ASSERT(request->data_length == sectorCount * 512);
+	if (fSectorSize == 0 || sectorCount == 0
+		|| sectorCount > (fUse48BitCommands ? 65536u : 256u)
+		|| sectorCount > SIZE_MAX / fSectorSize
+		|| request->data_length < sectorCount * fSectorSize
+		|| lba > (fUse48BitCommands ? MAX_SECTOR_LBA_48 : MAX_SECTOR_LBA_28)) {
+		TRACE("ScsiReadWrite: invalid request: lba %" B_PRIu64 ", %" B_PRIuSIZE
+			" sectors, %" B_PRIu32 " bytes\n", lba, sectorCount,
+			request->data_length);
+		request->subsys_status = SCSI_REQ_INVALID;
+		gSCSI->finished(request, 1);
+		return;
+	}
+
 	sata_request* sreq = new(std::nothrow) sata_request(request);
 	if (sreq == NULL) {
 		TRACE("out of memory when allocating read/write request\n");
