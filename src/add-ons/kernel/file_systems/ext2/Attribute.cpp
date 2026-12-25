@@ -201,8 +201,12 @@ Attribute::Read(attr_cookie* cookie, off_t pos, uint8* buffer, size_t* _length)
 	const uint8* start = (uint8 *)fBlock.Block();
 	ext2_xattr_entry* entry = fBlockEntry != NULL ? fBlockEntry : fBodyEntry;
 	uint32 valueSize = entry->ValueSize();
-	if ((uint64)pos > valueSize || length > valueSize - (uint32)pos)
+	if ((uint64)pos > valueSize)
 		return ERANGE;
+	// a read that extends past the end of the value is not an error:
+	// callers reading in pieces expect a short read instead
+	if (length > valueSize - (uint32)pos)
+		length = valueSize - (uint32)pos;
 
 	uint64 valueOffset = entry->ValueOffset() + (uint64)pos;
 	uint64 available;
