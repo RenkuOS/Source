@@ -71,6 +71,7 @@ private:
 	BooleanValueSetting* fShowFullPathInTitleBar;
 	BooleanValueSetting* fSingleWindowBrowse;
 	BooleanValueSetting* fShowNavigator;
+	BooleanValueSetting* fShowSidebar;
 	BooleanValueSetting* fShowSelectionWhenInactive;
 	BooleanValueSetting* fTransparentSelection;
 	BooleanValueSetting* fSortFolderNamesFirst;
@@ -133,6 +134,7 @@ TTrackerState::TTrackerState()
 	fShowFullPathInTitleBar(NULL),
 	fSingleWindowBrowse(NULL),
 	fShowNavigator(NULL),
+	fShowSidebar(NULL),
 	fShowSelectionWhenInactive(NULL),
 	fTransparentSelection(NULL),
 	fSortFolderNamesFirst(NULL),
@@ -163,6 +165,7 @@ TTrackerState::TTrackerState(const TTrackerState&)
 	fShowFullPathInTitleBar(NULL),
 	fSingleWindowBrowse(NULL),
 	fShowNavigator(NULL),
+	fShowSidebar(NULL),
 	fShowSelectionWhenInactive(NULL),
 	fTransparentSelection(NULL),
 	fSortFolderNamesFirst(NULL),
@@ -225,6 +228,7 @@ TTrackerState::LoadSettingsIfNeeded()
 	Add(fSingleWindowBrowse
 		= new BooleanValueSetting("SingleWindowBrowse", kDefaultSingleWindowBrowse));
 	Add(fShowNavigator = new BooleanValueSetting("ShowNavigator", kDefaultShowNavigator));
+	Add(fShowSidebar = new BooleanValueSetting("ShowSidebar", kDefaultShowSidebar));
 	Add(fTransparentSelection
 		= new BooleanValueSetting("TransparentSelection", kDefaultTransparentSelection));
 	Add(fSortFolderNamesFirst
@@ -532,6 +536,20 @@ void
 TrackerSettings::SetShowNavigator(bool enabled)
 {
 	gTrackerState.fShowNavigator->SetValue(enabled);
+}
+
+
+bool
+TrackerSettings::ShowSidebar()
+{
+	return gTrackerState.fShowSidebar->Value();
+}
+
+
+void
+TrackerSettings::SetShowSidebar(bool enabled)
+{
+	gTrackerState.fShowSidebar->SetValue(enabled);
 }
 
 
