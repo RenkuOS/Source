@@ -71,6 +71,7 @@ typedef struct acl_link {
 	int32		signalingLeft;	// bytes of an L2CAP signaling packet still
 								// to go in its fragments
 	bool		dropping;		// the L2CAP packet being queued is dropped
+	bool		le;				// an LE link, counted in the LE buffers
 } acl_link;
 
 typedef struct bt_usb_dev bt_usb_dev;
@@ -165,6 +166,10 @@ struct bt_usb_dev {
 	int32			aclMaxPackets;
 	uint16			aclMtu;
 	bool			aclReported;		// to be told in the syslog
+	int32			leCredits;		// room left for LE links, and
+	int32			leMaxPackets;	// its size; 0: they share the BR/EDR room
+	bool			leSizeKnown;	// LE Read Buffer Size answered; until
+									// then LE links get one packet at a time
 	acl_flow_slot	aclFlow[ACL_FLOW_HANDLES];
 	acl_link		aclLinks[ACL_FLOW_HANDLES];
 

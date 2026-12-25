@@ -21,6 +21,9 @@
 #include "HCITransportAccessor.h"
 
 
+// the IO capability of a device that has not told it yet
+static const uint8 kUnknownIOCapability = 0xff;
+
 struct ServerRemoteDevice
 {
 						ServerRemoteDevice()
@@ -32,7 +35,8 @@ struct ServerRemoteDevice
 							handle(0),
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
-							services_running(0)
+							services_running(0),
+							peer_io_capability(kUnknownIOCapability)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
 							memset(classOfDevice, 0, sizeof(classOfDevice));
@@ -55,6 +59,8 @@ struct ServerRemoteDevice
 		// we opened the connection, rather than the device
 	int32				services_running;
 		// a services thread reads the records of the device now
+	uint8				peer_io_capability;
+		// told in its IO capability response, while pairing
 };
 
 // no link uses it: the handles go up to 0x0eff
@@ -95,7 +101,17 @@ public:
 	bool		IsDiscoverable() const { return fDiscoverable; }
 	void		RequestRemoteName(ServerRemoteDevice* rd);
 	void		AllowRoleSwitch();
+
+	// steps of the set-up of a controller, a while apart from each other
+	enum {
+		kSetUpReadVersion = 0,
+		kSetUpEventMask,
+		kSetUpSimplePairing,
+		kSetUpClassOfDevice
+	};
+	void		SetUpController(int32 step);
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
+	void		UserConfirmationReply(bdaddr_t address, bool accept);
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
 	ServerRemoteDevice*	RemoteDeviceByHandle(uint16 handle);
@@ -110,6 +126,7 @@ private:
 	int32				fResetPending;
 
 	void SaveRemoteDevices();
+	void _WriteClassOfDevice();
 	void LoadRemoteDevices();
 
 	void _LinkUp(ServerRemoteDevice* rd, uint16 handle);
@@ -166,6 +183,8 @@ private:
 	void IOCapabilityResponse(struct hci_ev_io_capability_response* event,
 		BMessage* request);
 	void UserConfirmationRequest(struct hci_ev_user_confirmation_request* event, BMessage* request);
+	void PairingDataRequest(uint8 eventCode, bdaddr_t address,
+		BMessage* request);
 	void SimplePairingComplete(struct hci_ev_simple_pairing_complete* event,
 		BMessage* request);
 	void AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* request);
