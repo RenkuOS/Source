@@ -14,8 +14,6 @@
 #include <string.h>
 
 #include <Application.h>
-#include <String.h>
-#include <TranslatorRoster.h>
 
 
 static int
@@ -24,12 +22,7 @@ compare_items(const void* a, const void* b)
 	const TranslatorItem* itemA = *(const TranslatorItem**)a;
 	const TranslatorItem* itemB = *(const TranslatorItem**)b;
 
-	// Compare by supertype, then by name
-	int typeDiff = itemA->Supertype().Compare(itemB->Supertype());
-	if (typeDiff != 0)
-		return typeDiff;
-
-	return strcmp(itemA->Text(), itemB->Text());
+	return strcasecmp(itemA->Text(), itemB->Text());
 }
 
 
@@ -41,19 +34,6 @@ TranslatorItem::TranslatorItem(translator_id id, const char* name)
 	BStringItem(name),
 	fID(id)
 {
-	static BTranslatorRoster* roster = BTranslatorRoster::Default();
-
-	const translation_format* format;
-	int32 count;
-	roster->GetOutputFormats(id, &format, &count);
-
-	// Find a supertype to categorize the item in ("application" is too generic,
-	// so exclude it unless it's the only one available)
-	do {
-		fSupertype = format->MIME;
-		int32 slash = fSupertype.FindFirst('/');
-		fSupertype.Truncate(slash);
-	} while (fSupertype == "application" && --count != 0);
 }
 
 
