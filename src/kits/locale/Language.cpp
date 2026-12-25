@@ -123,7 +123,7 @@ BLanguage::GetName(BString& name, const BLanguage* displayLanguage) const
 status_t
 BLanguage::GetIcon(BBitmap* result) const
 {
-	return BLocaleRoster::Default()->GetFlagIconForCountry(result, Code());
+	return BLocaleRoster::Default()->GetFlagIconForLanguage(result, ID());
 }
 
 
