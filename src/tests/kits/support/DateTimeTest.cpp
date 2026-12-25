@@ -5,6 +5,9 @@
 
 #include <DateTime.h>
 
+#include <DateFormat.h>
+#include <LocaleRoster.h>
+
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
 #include <cppunit/TestSuite.h>
@@ -14,6 +17,8 @@
 class DateTimeTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(DateTimeTest);
 	CPPUNIT_TEST(SetToMinusOne_IsValidAndReturnsCorrectProperties);
+	CPPUNIT_TEST(LongMonthName_ReturnsFullName);
+	CPPUNIT_TEST(LongDayName_ReturnsFullName);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -31,6 +36,32 @@ public:
 		CPPUNIT_ASSERT_EQUAL(31, dateTime.Date().Day());
 		CPPUNIT_ASSERT_EQUAL(12, dateTime.Date().Month());
 		CPPUNIT_ASSERT_EQUAL(1969, dateTime.Date().Year());
+	}
+
+	// The long names are the full ones of the default locale, "December"
+	// and not "Dec" in English.
+	void LongMonthName_ReturnsFullName()
+	{
+		BDateFormat format(BLocaleRoster::Default()->GetDefaultLocale());
+		for (int32 month = 1; month <= 12; month++) {
+			BString expected;
+			CPPUNIT_ASSERT_EQUAL(B_OK,
+				format.GetMonthName(month, expected, B_FULL_DATE_FORMAT));
+			CPPUNIT_ASSERT_EQUAL(expected, BDate::LongMonthName(month));
+		}
+		CPPUNIT_ASSERT_EQUAL(BString(), BDate::LongMonthName(13));
+	}
+
+	void LongDayName_ReturnsFullName()
+	{
+		BDateFormat format(BLocaleRoster::Default()->GetDefaultLocale());
+		for (int32 day = 1; day <= 7; day++) {
+			BString expected;
+			CPPUNIT_ASSERT_EQUAL(B_OK,
+				format.GetDayName(day, expected, B_FULL_DATE_FORMAT));
+			CPPUNIT_ASSERT_EQUAL(expected, BDate::LongDayName(day));
+		}
+		CPPUNIT_ASSERT_EQUAL(BString(), BDate::LongDayName(8));
 	}
 };
 
