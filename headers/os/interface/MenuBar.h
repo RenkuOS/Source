@@ -102,6 +102,7 @@ private:
 			void				_StealFocus();
 			void				_RestoreFocus();
 			void				_InitData(menu_layout layout);
+			void				_InitItemMargins();
 
 			menu_bar_border		fBorder;
 			thread_id			fTrackingPID;

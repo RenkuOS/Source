@@ -197,11 +197,13 @@ DesktopPoseView::AddPosesThreadValid(const entry_ref*) const
 void
 DesktopPoseView::AddPosesCompleted()
 {
-	_inherited::AddPosesCompleted();
-
 	// Create Trash pose after other poses have been added
-	// so that it is positioned in the next available space.
+	// so that it is positioned in the next available space,
+	// and before they are checked, so that it is brought into
+	// view in a free space as they are.
 	CreateTrashPose();
+
+	_inherited::AddPosesCompleted();
 }
 
 
