@@ -481,6 +481,11 @@ image_size(const HEIFReader& reader, const HEIFItem* item, uint32* _width,
 			delete[] data;
 			return B_BAD_DATA;
 		}
+		// 6.6.2.3.2: only version 0 is defined
+		if (data[0] != 0) {
+			delete[] data;
+			return B_NOT_SUPPORTED;
+		}
 		*_width = read_be(data + 4, fieldSize);
 		*_height = read_be(data + 4 + fieldSize, fieldSize);
 		delete[] data;
@@ -663,7 +668,7 @@ clean_aperture(const HEIFProperty* clap, uint32 width, uint32 height,
 }
 
 
-void
+status_t
 apply_clean_aperture(const HEIFProperty* clap, Image& image)
 {
 	uint32 left;
@@ -672,11 +677,11 @@ apply_clean_aperture(const HEIFProperty* clap, Image& image)
 	uint32 height;
 	if (!clean_aperture(clap, image.width, image.height, &left, &top, &width,
 			&height)) {
-		return;
+		return B_OK;
 	}
 	Image cropped;
 	if (!cropped.Allocate(width, height, image.channels))
-		return;
+		return B_NO_MEMORY;
 	for (uint32 y = 0; y < height; y++) {
 		memcpy(cropped.bits + (size_t)y * width * image.channels,
 			image.bits + ((size_t)(top + y) * image.width + left)
@@ -684,6 +689,7 @@ apply_clean_aperture(const HEIFProperty* clap, Image& image)
 			(size_t)width * image.channels);
 	}
 	image.Swap(cropped);
+	return B_OK;
 }
 
 
@@ -835,7 +841,7 @@ decode_heic(const uint8* data, size_t size, HEICImage& image)
 	for (uint32 i = 0; (property = reader.PropertyAt(primary, i)) != NULL;
 			i++) {
 		if (property->type == HEIF_FOURCC('c', 'l', 'a', 'p'))
-			apply_clean_aperture(property, image);
+			status = apply_clean_aperture(property, image);
 		else if (property->type == HEIF_FOURCC('i', 'r', 'o', 't'))
 			status = apply_rotation(property, image);
 		else if (property->type == HEIF_FOURCC('i', 'm', 'i', 'r'))

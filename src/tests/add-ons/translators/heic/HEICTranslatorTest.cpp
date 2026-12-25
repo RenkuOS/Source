@@ -322,6 +322,32 @@ test_large_tiles()
 }
 
 
+// Only version 0 of a grid is defined; the size of another is not read.
+static void
+test_grid_version()
+{
+	printf("grid version\n");
+	Bytes hvcC = gradient_property("hvcC", HEIF_FOURCC('h', 'v', 'c', 'C'));
+	Bytes file = grid_file(1, 64, gradient_data(),
+		{ hvcC, ispe_box(64, 64) });
+	uint32 width;
+	uint32 height;
+	HEICImage image;
+	CHECK(heic_size(file.data(), file.size(), &width, &height) == B_OK);
+	CHECK(decode_heic(file.data(), file.size(), image) == B_OK);
+
+	// the grid is the first item in idat
+	static const uint8 kIdat[4] = { 'i', 'd', 'a', 't' };
+	Bytes::iterator idat = std::search(file.begin(), file.end(), kIdat,
+		kIdat + 4);
+	CHECK(file.end() - idat > 4);
+	idat[4] = 1;
+	CHECK(heic_size(file.data(), file.size(), &width, &height)
+		== B_NOT_SUPPORTED);
+	CHECK(decode_heic(file.data(), file.size(), image) == B_NOT_SUPPORTED);
+}
+
+
 // A colr box of type nclx counts, also with an ICC profile after it.
 static void
 test_two_colors()
@@ -372,6 +398,7 @@ main()
 	test_truncated(kGradient, sizeof(kGradient));
 	test_header_only(kGradient, sizeof(kGradient));
 	test_large_tiles();
+	test_grid_version();
 	test_two_colors();
 	test_many_items();
 

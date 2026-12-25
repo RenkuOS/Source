@@ -45,7 +45,8 @@ ConfigView::ConfigView(uint32 flags)
 	BStringView* decoder = new BStringView("decoder",
 		B_TRANSLATE("Based on the HEVC decoder of hevc.js"));
 	BStringView* decoderCopyright = new BStringView("decoder copyright",
-		B_UTF8_COPYRIGHT "2025 Thibaut Lion");
+		B_UTF8_COPYRIGHT "2025 Thibaut Lion, " B_UTF8_COPYRIGHT
+		"2026 Lion informatique et Développement (LID)");
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.SetInsets(B_USE_DEFAULT_SPACING)
