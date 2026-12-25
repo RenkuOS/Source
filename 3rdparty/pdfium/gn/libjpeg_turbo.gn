@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 R5 Operating System Contributors
+# Modifications Copyright 2026 Akakor
+#
+# //third_party/libjpeg_turbo: the library of the system, whose headers come
+# through CPATH.
+
+group("libjpeg_headers") {
+}
+
+group("libjpeg") {
+}
