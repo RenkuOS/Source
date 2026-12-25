@@ -393,6 +393,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS =
 	btrfs
 	exfat
 	ext2
+	f2fs
 	fat
 	iso9660
 	log_overlay
