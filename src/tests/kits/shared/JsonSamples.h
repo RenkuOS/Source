@@ -68,6 +68,20 @@
 
 #define JSON_SAMPLE_OBJECT_C_IN "{\"key\":\"value\"}"
 
+/*! These samples have tabs between the tokens, each in a different place. */
+
+#define JSON_SAMPLE_TABS_LEADING_IN "\t{\"key\":\"value\"}"
+#define JSON_SAMPLE_TABS_TRAILING_IN "{\"key\":\"value\"}\t"
+#define JSON_SAMPLE_TABS_BEFORE_COLON_IN "{\"key\"\t:\"value\"}"
+#define JSON_SAMPLE_TABS_AFTER_COLON_IN "{\"key\":\t\"value\"}"
+#define JSON_SAMPLE_TABS_OBJECT_BRACKETS_IN "{\t\"key\":\"value\"\t}"
+#define JSON_SAMPLE_TABS_OBJECT_EXPECTED_OUT "{\"key\":\"value\"}"
+
+#define JSON_SAMPLE_TABS_BEFORE_COMMA_IN "[1\t,true\t,\"a\"]"
+#define JSON_SAMPLE_TABS_AFTER_COMMA_IN "[1,\ttrue,\t\"a\"]"
+#define JSON_SAMPLE_TABS_ARRAY_BRACKETS_IN "[\t1,true,\"a\"\t]"
+#define JSON_SAMPLE_TABS_ARRAY_EXPECTED_OUT "[1,true,\"a\"]"
+
 /*! This sample has a key-value separator as the first character after
     opening the object.
 */
