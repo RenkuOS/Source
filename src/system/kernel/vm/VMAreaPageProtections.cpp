@@ -56,6 +56,7 @@ VMAreaPageProtections::Delete(VMAreaPageProtections* protections,
 uint8
 VMAreaPageProtections::Get(addr_t address) const
 {
+	ASSERT((address & (B_PAGE_SIZE - 1)) == 0);
 	const page_num_t page = _Page(address);
 	const size_t i = _LowerBound(page >> kChunkShift);
 	if (i == fCount || fChunks[i]->index != (page >> kChunkShift))
@@ -138,6 +139,8 @@ VMAreaPageProtections::PrepareSet(addr_t address, size_t size,
 void
 VMAreaPageProtections::Set(addr_t address, size_t size, uint8 protection)
 {
+	ASSERT((address & (B_PAGE_SIZE - 1)) == 0);
+	ASSERT((size & (B_PAGE_SIZE - 1)) == 0);
 	ASSERT((protection & ~0x0f) == 0);
 	if (size == 0)
 		return;

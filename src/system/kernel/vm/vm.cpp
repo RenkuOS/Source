@@ -543,6 +543,8 @@ get_area_page_protection(VMArea* area, addr_t pageAddress)
 	if (area->page_protections == NULL)
 		return area->protection;
 
+	ASSERT(pageAddress >= area->Base()
+		&& pageAddress < area->Base() + area->Size());
 	uint32 protection = area->page_protections->Get(pageAddress);
 
 	uint32 kernelProtection = 0;
@@ -595,6 +597,8 @@ compute_area_page_commitment(VMArea* area)
 
 		const addr_t address
 			= area->Base() + (page->cache_offset - firstPage) * B_PAGE_SIZE;
+		ASSERT(address >= area->Base()
+			&& address < area->Base() + area->Size());
 		if ((protections->Get(address) & userCommitProtection) == 0)
 			pages++;
 	}
@@ -6784,6 +6788,8 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 		}
 
 		if (area->page_protections != NULL) {
+			ASSERT(offset <= area->Size()
+				&& rangeSize <= area->Size() - offset);
 			area->page_protections->Set(area->Base() + offset, rangeSize,
 				userProtection);
 		}
