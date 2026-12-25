@@ -402,6 +402,9 @@ enum {
 	AS_GET_COMPOSITED_GLASS,
 	AS_SET_COMPOSITED_GLASS_OPACITY,
 	AS_GET_COMPOSITED_GLASS_OPACITY,
+	// A screen of its own for a BWindowScreen that can't have the real one
+	AS_EMULATE_SCREEN,
+	AS_STOP_SCREEN_EMULATION,
 
 	AS_LAST_CODE
 };
