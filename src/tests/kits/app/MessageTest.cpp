@@ -11,6 +11,7 @@
 #include <Messenger.h>
 
 #include <MessagePrivate.h>
+#include <TokenSpace.h>
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
@@ -50,6 +51,8 @@ class MessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Constructor_Copy_Matches);
 	CPPUNIT_TEST(Destructor_WithReply_ReceivedReply);
 	CPPUNIT_TEST(Destructor_NoReply_ReceivedNoReply);
+	CPPUNIT_TEST(Destructor_ReplyPortFull_DoesNotBlock);
+	CPPUNIT_TEST(Destructor_KMessageReplyPortFull_DoesNotBlock);
 	CPPUNIT_TEST(EasyFind_OnEmpty_ReturnsDefaults);
 	CPPUNIT_TEST(Assignment_Typical_WhatMatches);
 	CPPUNIT_TEST_SUITE_END();
@@ -133,6 +136,70 @@ public:
 
 		looper1->Lock();
 		looper1->Quit();
+	}
+
+	static status_t _DeleteMessage(void* message)
+	{
+		delete (BMessage*)message;
+		return B_OK;
+	}
+
+	/**
+		~BMessage
+		@case			the sender waits for a reply, but its reply port is
+						full and nobody reads it
+		@results		deleting the message doesn't wait for the port
+	 */
+	void Destructor_ReplyPortFull_DoesNotBlock()
+	{
+		_CheckReplyPortFull(0);
+	}
+
+	void Destructor_KMessageReplyPortFull_DoesNotBlock()
+	{
+		// the reply goes out as a KMessage, which has its own send path
+		_CheckReplyPortFull(MESSAGE_FLAG_REPLY_AS_KMESSAGE);
+	}
+
+	void _CheckReplyPortFull(uint32 extraFlags)
+	{
+		port_id port = create_port(1, "full reply port");
+		CPPUNIT_ASSERT(port >= 0);
+		CPPUNIT_ASSERT_EQUAL(B_OK, write_port(port, 0, NULL, 0));
+
+		// what any team can send: a message that asks for a reply on a
+		// port it picked
+		BMessage source('test');
+		BMessage::message_header header;
+		CPPUNIT_ASSERT_EQUAL((ssize_t)sizeof(header), source.FlattenedSize());
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.Flatten((char*)&header,
+			sizeof(header)));
+		header.flags |= MESSAGE_FLAG_REPLY_REQUIRED
+			| MESSAGE_FLAG_WAS_DELIVERED | extraFlags;
+		header.reply_port = port;
+		thread_info threadInfo;
+		get_thread_info(find_thread(NULL), &threadInfo);
+		header.reply_team = threadInfo.team;
+		header.reply_target = B_NULL_TOKEN;
+
+		BMessage* message = new BMessage;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message->Unflatten((const char*)&header));
+		CPPUNIT_ASSERT(message->IsSourceWaiting());
+
+		thread_id thread = spawn_thread(_DeleteMessage, "delete message",
+			B_NORMAL_PRIORITY, message);
+		CPPUNIT_ASSERT(thread >= 0);
+		resume_thread(thread);
+		status_t result;
+		status_t status = wait_for_thread_etc(thread, B_RELATIVE_TIMEOUT,
+			2000000, &result);
+		if (status == B_TIMED_OUT) {
+			// let it go
+			delete_port(port);
+			wait_for_thread(thread, &result);
+		} else
+			delete_port(port);
+		CPPUNIT_ASSERT_EQUAL(B_OK, status);
 	}
 
 	void EasyFind_OnEmpty_ReturnsDefaults()
