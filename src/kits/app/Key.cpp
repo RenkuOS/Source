@@ -9,24 +9,6 @@
 #include <stdio.h>
 
 
-#if 0
-// TODO: move this to the KeyStore or the registrar backend if needed
-static bool
-CompareLists(BObjectList<BString> a, BObjectList<BString> b)
-{
-	if (a.CountItems() != b.CountItems())
-		return false;
-
-	for (int32 i = 0; i < a.CountItems(); i++) {
-		if (*a.ItemAt(i) != *b.ItemAt(i))
-			return false;
-	}
-
-	return true;
-}
-#endif
-
-
 // #pragma mark - Generic BKey
 
 
