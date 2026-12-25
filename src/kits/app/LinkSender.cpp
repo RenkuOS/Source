@@ -268,13 +268,14 @@ LinkSender::AttachShape(BShape& shape)
 
 	BShape::Private(shape).GetData(&opCount, &ptCount, &opList, &ptList);
 
-	Attach(&opCount, sizeof(int32));
-	Attach(&ptCount, sizeof(int32));
-	if (opCount > 0)
-		Attach(opList, opCount * sizeof(uint32));
-	if (ptCount > 0)
-		Attach(ptList, ptCount * sizeof(BPoint));
-	return B_OK;
+	status_t status = Attach(&opCount, sizeof(int32));
+	if (status == B_OK)
+		status = Attach(&ptCount, sizeof(int32));
+	if (status == B_OK && opCount > 0)
+		status = Attach(opList, opCount * sizeof(uint32));
+	if (status == B_OK && ptCount > 0)
+		status = Attach(ptList, ptCount * sizeof(BPoint));
+	return status;
 }
 
 
@@ -290,8 +291,10 @@ LinkSender::AttachGradient(const BGradient& gradient)
 	Attach(&stopCount, sizeof(int32));
 	if (stopCount > 0) {
 		for (int i = 0; i < stopCount; i++) {
-			Attach(gradient.ColorStopAtFast(i),
-				sizeof(BGradient::ColorStop));
+			if (Attach(gradient.ColorStopAtFast(i),
+					sizeof(BGradient::ColorStop)) != B_OK) {
+				return fCurrentStatus;
+			}
 		}
 	}
 
@@ -351,7 +354,7 @@ LinkSender::AttachGradient(const BGradient& gradient)
 			break;
 		}
 	}
-	return B_OK;
+	return fCurrentStatus;
 }
 
 
