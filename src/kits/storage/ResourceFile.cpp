@@ -1128,7 +1128,6 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 			if (!item->IsLoaded())
 				throw Exception(B_IO_ERROR, "Resource is not loaded.");
 			dataSize += item->DataSize();
-			bufferSize = std::max(bufferSize, item->DataSize());
 		}
 		size += dataSize;
 		// info table
@@ -1212,19 +1211,12 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 		// data
 		uint32 itemOffset = dataOffset;
 		for (int32 i = 0; i < resourceCount; i++) {
-			data = buffer;
 			ResourceItem* item = container.ResourceAt(i);
 			const void* itemData = item->Data();
 			uint32 itemSize = item->DataSize();
 			if (!itemData && itemSize > 0)
 				throw Exception(error, "Invalid resource item data.");
 			if (itemData) {
-				// swap data, if necessary
-				if (!fHostEndianess) {
-					memcpy(data, itemData, itemSize);
-					swap_resource_data(item->Type(), data, itemSize);
-					itemData = data;
-				}
 				write_exactly(fFile, itemOffset, itemData, itemSize,
 					"Failed to write resource item data.");
 			}
@@ -1277,6 +1269,8 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 		tableEnd->rite_terminator = 0;
 		write_exactly(fFile, infoTableOffset, buffer, infoTableSize,
 			"Failed to write info table.");
+		// everything above, data included, is in host byte order
+		fHostEndianess = true;
 	} catch (Exception& exception) {
 		if (exception.Error() != B_OK)
 			error = exception.Error();

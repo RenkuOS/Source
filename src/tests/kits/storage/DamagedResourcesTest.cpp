@@ -208,6 +208,7 @@ class DamagedResourcesTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(DamagedResourcesTest);
 	CPPUNIT_TEST(OtherByteOrder_EmptyVersionInfo_LoadsWithoutCrash);
 	CPPUNIT_TEST(OtherByteOrder_ShortVersionInfo_KeepsTrailingBytes);
+	CPPUNIT_TEST(OtherByteOrder_AddResource_ReadsBackSameValues);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -265,6 +266,47 @@ public:
 			"odd bytes are %02x %02x, should be aa bb", loaded[16], loaded[17]);
 		CPPUNIT_ASSERT_MESSAGE(message,
 			loaded[16] == 0xaa && loaded[17] == 0xbb);
+	}
+
+	void OtherByteOrder_AddResource_ReadsBackSameValues()
+	{
+		// Writing to a file of the other byte order must give a file that
+		// reads back the same values: the old one and the new one.
+		const int32 oldValue = 0x11223344;
+		const int32 newValue = 0x55667788;
+		int32 stored = B_SWAP_INT32(oldValue);
+		CraftedResource resources[] = {
+			{ B_INT32_TYPE, 1, &stored, sizeof(stored) },
+		};
+		CraftedResourceFile(resources, 1, true).WriteTo(kDamagedFile);
+
+		{
+			BFile file(kDamagedFile, B_READ_WRITE);
+			BResources resourceFile;
+			CPPUNIT_ASSERT_EQUAL(B_OK, resourceFile.SetTo(&file));
+			CPPUNIT_ASSERT_EQUAL(B_OK, resourceFile.AddResource(B_INT32_TYPE,
+				2, &newValue, sizeof(newValue)));
+			CPPUNIT_ASSERT_EQUAL(B_OK, resourceFile.Sync());
+		}
+
+		BFile file(kDamagedFile, B_READ_ONLY);
+		BResources resourceFile;
+		CPPUNIT_ASSERT_EQUAL(B_OK, resourceFile.SetTo(&file));
+		for (int32 id = 1; id <= 2; id++) {
+			size_t size = 0;
+			const void* data = resourceFile.LoadResource(B_INT32_TYPE, id,
+				&size);
+			CPPUNIT_ASSERT(data != NULL);
+			CPPUNIT_ASSERT(size == sizeof(int32));
+			int32 value;
+			memcpy(&value, data, sizeof(value));
+			int32 expected = id == 1 ? oldValue : newValue;
+			char message[64];
+			snprintf(message, sizeof(message), "resource %" B_PRId32
+				" reads 0x%08" B_PRIx32 ", should be 0x%08" B_PRIx32, id,
+				value, expected);
+			CPPUNIT_ASSERT_MESSAGE(message, value == expected);
+		}
 	}
 };
 
