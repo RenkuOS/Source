@@ -96,7 +96,7 @@ private:
 
 			void			_AddIARRequest(IARRequestMap& map, int32 key,
 								BMessage* request);
-			void			_ReplyToIARRequests(BMessageQueue* requests,
+			void			_ReplyToIARRequests(uint32 token,
 								const RosterAppInfo* info);
 			void			_ReplyToIARRequest(BMessage* request,
 								const RosterAppInfo* info);
@@ -115,7 +115,6 @@ private:
 			BLocker			fLock;
 			AppInfoList		fRegisteredApps;
 			AppInfoList		fEarlyPreRegisteredApps;
-			IARRequestMap	fIARRequestsByID;
 			IARRequestMap	fIARRequestsByToken;
 			RosterAppInfo*	fActiveApp;
 			WatchingService	fWatchingService;
