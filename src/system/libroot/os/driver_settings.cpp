@@ -321,16 +321,20 @@ parse_parameters(struct driver_parameter **_parameters, int *_count,
 		status_t status;
 
 		status = parse_parameter(&parameter, _pos, level);
-		if (status < B_OK)
+		if (status < B_OK) {
+			free(parameter.values);
 			return status;
+		}
 
 		if (status != NO_PARAMETER) {
 			driver_parameter *newParameter;
 
 			newArray = (driver_parameter*)realloc(*_parameters, (*_count + 1)
 				* sizeof(struct driver_parameter));
-			if (newArray == NULL)
+			if (newArray == NULL) {
+				free(parameter.values);
 				return B_NO_MEMORY;
+			}
 
 			memcpy(&newArray[*_count], &parameter, sizeof(struct driver_parameter));
 			newParameter = &newArray[*_count];
@@ -427,7 +431,9 @@ new_settings(char *buffer, const char *driverName)
 	if (parse_settings(handle) == B_OK)
 		return handle;
 
-	free(handle);
+	// free what was parsed, but the caller still owns the buffer
+	handle->text = NULL;
+	free_settings(handle);
 	return NULL;
 }
 
