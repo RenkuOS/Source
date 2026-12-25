@@ -497,7 +497,7 @@ BDirectWindow::_DirectDaemon()
 				area_id localArea;
 				uint8* bits;
 				status_t status = allocator->AddArea(fBufferDesc->bits_area,
-					localArea, bits, (size_t)-1);
+					localArea, bits, (size_t)-1, false);
 				if (status != B_OK) {
 					_UnlockDirect();
 					return -1;
