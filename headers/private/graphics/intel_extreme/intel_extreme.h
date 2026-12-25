@@ -465,6 +465,7 @@ struct intel_shared_info {
 
 	bool			hardware_cursor_enabled;
 	sem_id			vblank_sem;
+	sem_id			hotplug_sem;
 
 	uint8*			cursor_memory;
 	phys_addr_t		physical_cursor_memory;
