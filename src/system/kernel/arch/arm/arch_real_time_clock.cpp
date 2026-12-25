@@ -95,8 +95,10 @@ static spinlock sTegraRTCLock = B_SPINLOCK_INITIALIZER;
 // PLLP (216 MHz)
 #define TEGRA20_CAR_BASE			0x60006000
 #define TEGRA20_CLK_DVC_I2C			47
-#define TEGRA_CAR_RST_DEVICES(bank)	(0x04 + (bank) * 4)
-#define TEGRA_CAR_CLK_OUT_ENB(bank)	(0x10 + (bank) * 4)
+// These change single bits, so that the drivers sharing them need no lock.
+#define TEGRA_CAR_RST_DEV_SET(bank)	(0x300 + (bank) * 8)
+#define TEGRA_CAR_RST_DEV_CLR(bank)	(0x304 + (bank) * 8)
+#define TEGRA_CAR_CLK_ENB_SET(bank)	(0x320 + (bank) * 8)
 #define TEGRA_CAR_CLK_SOURCE_DVC	0x128
 #define DVC_BUS_KHZ					100
 
@@ -128,18 +130,14 @@ dvc_setup_controller()
 		volatile uint8* car = (volatile uint8*)address;
 		uint32 bank = TEGRA20_CLK_DVC_I2C / 32;
 		uint32 bit = 1U << (TEGRA20_CLK_DVC_I2C % 32);
-		volatile uint32* reset
-			= (volatile uint32*)(car + TEGRA_CAR_RST_DEVICES(bank));
-		volatile uint32* enable
-			= (volatile uint32*)(car + TEGRA_CAR_CLK_OUT_ENB(bank));
 		volatile uint32* source
 			= (volatile uint32*)(car + TEGRA_CAR_CLK_SOURCE_DVC);
 		uint32 divider = (216000 + 8 * DVC_BUS_KHZ - 1) / (8 * DVC_BUS_KHZ) - 1;
-		*enable |= bit;
+		*(volatile uint32*)(car + TEGRA_CAR_CLK_ENB_SET(bank)) = bit;
 		*source = (*source & ~((3U << 30) | 0xffff)) | divider;
-		*reset |= bit;
+		*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_SET(bank)) = bit;
 		spin(2);
-		*reset &= ~bit;
+		*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_CLR(bank)) = bit;
 		spin(2);
 		delete_area(area);
 	}
@@ -446,11 +444,16 @@ tps6586x_set_nominal_voltages()
 
 			uint8 value = (values[i] & ~0x1f) | ((millivolts[i]
 				- TPS6586X_DVM_MIN_MV) / TPS6586X_DVM_STEP_MV);
-			uint8 go = supply.goBit;
 			status_t status = tps6586x_write(supply.voltageRegister, &value,
 				1);
+			// the register has the bits of other supplies too: keep them
+			uint8 control;
 			if (status == B_OK)
-				status = tps6586x_write(supply.controlRegister, &go, 1);
+				status = tps6586x_read(supply.controlRegister, &control, 1);
+			if (status == B_OK) {
+				control |= supply.goBit;
+				status = tps6586x_write(supply.controlRegister, &control, 1);
+			}
 			if (status != B_OK) {
 				locker.Unlock();
 				dprintf("TPS6586x voltages: %s: %s\n", supply.name,
