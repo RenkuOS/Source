@@ -99,6 +99,41 @@ TestZeroIntervalSafe()
 }
 
 
+static void
+TestRetraceTimeoutCoversVblankMargin()
+{
+	const int64_t kFallback = 16667;
+	// 60 Hz / 59.94 Hz must wait comfortably past 1 full VBlank + IPC jitter
+	// so WaitForRetrace never times out 0.3 ms before a real hardware vblank.
+	int64_t t60 = present_retrace_timeout(16667, kFallback);
+	CHECK(t60 >= 35000 && t60 <= 100000);
+	int64_t t5994 = present_retrace_timeout(16683, kFallback);
+	CHECK(t5994 >= 35000 && t5994 <= 100000);
+	// 120 Hz scales down while keeping >= 20 ms jitter margin.
+	int64_t t120 = present_retrace_timeout(8333, kFallback);
+	CHECK(t120 >= 20000 && t120 < t60);
+	// 30 Hz scales up cleanly without exceeding 100 ms upper bound.
+	int64_t t30 = present_retrace_timeout(33333, kFallback);
+	CHECK(t30 >= 66666 && t30 <= 100000);
+	// Invalid / zero / extreme values fall back safely.
+	CHECK(present_retrace_timeout(0, kFallback) == t60);
+	CHECK(present_retrace_timeout(-1, kFallback) == t60);
+	CHECK(present_retrace_timeout(500000, kFallback) == 100000);
+}
+
+
+static void
+TestEmptyFrameSkipsRetraceWait()
+{
+	// Empty wakeups (no desktop damage and no dirty overlays) must not consume
+	// the accelerant retrace semaphore without submitting a frame.
+	CHECK(!present_should_wait_for_retrace(false, false));
+	CHECK(present_should_wait_for_retrace(true, false));
+	CHECK(present_should_wait_for_retrace(false, true));
+	CHECK(present_should_wait_for_retrace(true, true));
+}
+
+
 int
 main()
 {
@@ -108,6 +143,8 @@ main()
 	TestPhaseLockedDeadlineAfterIdleOrMissedFrames();
 	TestFallbackWhenFlipTimeInvalidOrFuture();
 	TestZeroIntervalSafe();
+	TestRetraceTimeoutCoversVblankMargin();
+	TestEmptyFrameSkipsRetraceWait();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);
 	return sFailures == 0 ? 0 : 1;
