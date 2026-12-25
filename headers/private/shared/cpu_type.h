@@ -108,6 +108,94 @@ parse_intel(const char* name)
 }
 
 
+static bool
+amd_is_word_char(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z')
+		|| (c >= 'a' && c <= 'z');
+}
+
+
+//!	Returns the length of a "<digits>-core" or "<digits> core" phrase (with an
+//!	optional plural "s") at index, or 0 if there is none. The phrase must be a
+//!	whole word, so the "6-Core" in "16-Core" is not a match.
+static int
+amd_core_count_length(const char* name, int index)
+{
+	int end = index;
+	if (index > 0 && amd_is_word_char(name[index - 1]))
+		return 0;
+	if (name[end] < '0' || name[end] > '9')
+		return 0;
+
+	while (name[end] >= '0' && name[end] <= '9')
+		end++;
+	if (name[end] != '-' && name[end] != ' ')
+		return 0;
+	end++;
+	if (strncasecmp(&name[end], "core", 4) != 0)
+		return 0;
+	end += 4;
+	if ((name[end] == 's' || name[end] == 'S')
+		&& !amd_is_word_char(name[end + 1])) {
+		end++;
+	}
+	if (amd_is_word_char(name[end]))
+		return 0;
+
+	return end - index;
+}
+
+
+//!	Returns the length of a noise word or phrase at index, or 0 if there is
+//!	none. Only whole words match, so e.g. "APU" inside another word is kept.
+static int
+amd_noise_word_length(const char* name, int index)
+{
+	static const char* const kWords[] = {
+		"Eight-core", "Six-core", "Quad-core", "Dual-core", "Triple-core",
+		"Dual core", "Processor", "APU", "AMD", "Intel", "Integrated",
+		"CyrixInstead", "Advanced Micro Devices", "Comb", "DualCore",
+		"Technology", "Mobile"
+	};
+
+	if (index > 0 && amd_is_word_char(name[index - 1]))
+		return 0;
+
+	for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); i++) {
+		size_t length = strlen(kWords[i]);
+		if (strncasecmp(&name[index], kWords[i], length) == 0
+			&& !amd_is_word_char(name[index + length])) {
+			return length;
+		}
+	}
+	return 0;
+}
+
+
+//!	Appends a UTF-8 string unless it does not fit completely; buffer always
+//!	keeps room for the terminating NUL.
+static void
+amd_append_string(char* buffer, size_t bufferSize, int* outIndex,
+	const char* text)
+{
+	size_t length = strlen(text);
+	if ((size_t)*outIndex + length >= bufferSize)
+		return;
+
+	memcpy(buffer + *outIndex, text, length);
+	*outIndex += length;
+}
+
+
+static void
+amd_append_char(char* buffer, size_t bufferSize, int* outIndex, char c)
+{
+	if ((size_t)*outIndex + 1 < bufferSize)
+		buffer[(*outIndex)++] = c;
+}
+
+
 static const char*
 parse_amd(const char* name)
 {
@@ -124,56 +212,49 @@ parse_amd(const char* name)
 	int outIndex = 0;
 	bool spaceWritten = false;
 	if (!strncasecmp(&name[index], "Mobile ", 7)) {
-		strcpy(buffer, "Mobile ");
+		amd_append_string(buffer, sizeof(buffer), &outIndex, "Mobile ");
 		spaceWritten = true;
-		outIndex += 7;
 		index += 7;
 	}
 
 	// parse model
 	for (; name[index] != '\0'; index++) {
 		if (!strncasecmp(&name[index], "(r)", 3)) {
-			outIndex += strlcpy(&buffer[outIndex], "®",
-				sizeof(buffer) - outIndex);
+			amd_append_string(buffer, sizeof(buffer), &outIndex, "®");
 			index += 2;
 		} else if (!strncasecmp(&name[index], "(tm)", 4)) {
-			outIndex += strlcpy(&buffer[outIndex], "™",
-				sizeof(buffer) - outIndex);
+			amd_append_string(buffer, sizeof(buffer), &outIndex, "™");
 			index += 3;
-		} else if (!strncmp(&name[index], "with ", 5)
-			|| !strncmp(&name[index], "/w", 2)) {
-			// Cut off the rest
+		} else if ((index == 0 || !amd_is_word_char(name[index - 1]))
+			&& (!strncmp(&name[index], "with ", 5)
+				|| !strncmp(&name[index], "/w", 2)
+				|| !strncasecmp(&name[index], "w/", 2))) {
+			// Cut off the graphics suffix ("with Radeon ...", "w/ Radeon ...")
 			break;
-		} else if (name[index] == '-') {
-			if (!spaceWritten)
-				buffer[outIndex++] = ' ';
-			spaceWritten = true;
 		} else {
-			const char* kWords[] = {
-				"Eight-core", "6-core", "Six-core", "Quad-core", "Dual-core",
-				"Dual core", "Processor", "APU", "AMD", "Intel", "Integrated",
-				"CyrixInstead", "Advanced Micro Devices", "Comb", "DualCore",
-				"Technology", "Mobile", "Triple-Core"
-			};
-			bool removed = false;
-			for (size_t i = 0; i < sizeof(kWords) / sizeof(kWords[0]); i++) {
-				size_t length = strlen(kWords[i]);
-				if (!strncasecmp(&name[index], kWords[i], length)) {
-					index += length - 1;
-					removed = true;
-					break;
-				}
-			}
-			if (removed)
+			int length = amd_core_count_length(name, index);
+			if (length == 0)
+				length = amd_noise_word_length(name, index);
+			if (length > 0) {
+				// Remove the word; the loop increment skips its last char.
+				index += length - 1;
 				continue;
+			}
 
-			if (name[index] == ' ') {
-				if (spaceWritten)
-					continue;
+			if (name[index] == '-') {
+				// A hyphen separates words, like a space.
+				if (!spaceWritten)
+					amd_append_char(buffer, sizeof(buffer), &outIndex, ' ');
 				spaceWritten = true;
-			} else
+			} else if (name[index] == ' ') {
+				if (!spaceWritten) {
+					amd_append_char(buffer, sizeof(buffer), &outIndex, ' ');
+					spaceWritten = true;
+				}
+			} else {
 				spaceWritten = false;
-			buffer[outIndex++] = name[index];
+				amd_append_char(buffer, sizeof(buffer), &outIndex, name[index]);
+			}
 		}
 	}
 
