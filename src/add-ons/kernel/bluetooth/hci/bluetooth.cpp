@@ -46,7 +46,9 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 
 typedef PortListener<void,
 	HCI_MAX_FRAME_SIZE, // Event Body can hold max 255 + 2 header
-	24					// Some devices have sent chunks of 24 events(inquiry result)
+	128					// Some devices have sent chunks of 24 events(inquiry
+						// result); and packets wait here while the thread
+						// waits for the bluetooth_server
 	> BluetoothRawDataPort;
 
 
@@ -65,16 +67,13 @@ status_t HciPacketHandler(void* data, int32 code, size_t size);
 
 
 static bluetooth_device*
-FindDeviceByIDLocked(hci_id hid)
+FindDeviceLocked(hci_id hid)
 {
-	ASSERT_LOCKED_MUTEX(&sListLock);
-	bluetooth_device* device;
-
 	DoublyLinkedList<bluetooth_device>::Iterator iterator
 		= sDeviceList.GetIterator();
 
 	while (iterator.HasNext()) {
-		device = iterator.Next();
+		bluetooth_device* device = iterator.Next();
 		if (device->index == hid)
 			return device;
 	}
@@ -86,159 +85,204 @@ FindDeviceByIDLocked(hci_id hid)
 bluetooth_device*
 FindDeviceByID(hci_id hid)
 {
-	// drivers come and go while the list is walked
-	MutexLocker _(&sListLock);
-	return FindDeviceByIDLocked(hid);
+	MutexLocker _(sListLock);
+	return FindDeviceLocked(hid);
 }
 
 
+/*!	The device, held for the caller until it calls ReleaseDevice():
+	UnregisterDriver() does not free it before then. For the receive
+	thread; the senders are kept apart from UnregisterDriver() by
+	sSendLock.
+*/
+static bluetooth_device*
+AcquireDevice(hci_id hid)
+{
+	MutexLocker _(sListLock);
+	bluetooth_device* device = FindDeviceLocked(hid);
+	if (device != NULL)
+		atomic_add(&device->references, 1);
+	return device;
+}
+
+
+static void
+ReleaseDevice(bluetooth_device* device)
+{
+	atomic_add(&device->references, -1);
+}
+
+
+static int32 sDroppedPackets = 0;
+
+// in the handler part of a receive port code: transfers of that type were
+// dropped right before this one
+static const uint16 kAfterGap = 1;
+
+
+/*!	Called by the transport drivers, from wherever their data arrives: for
+	USB radios that is the host controller's completion thread, which
+	completes the transfers of every device on that controller. It must not
+	wait. When the port is full the receive thread is not keeping up (it
+	waits for a bluetooth_server that does not read its own port), and the
+	packet is dropped.
+	The next one that fits tells the receive thread of the gap, in the handler
+	part of the code: what was gathered before it will never be completed. The
+	transfers already queued are from before the gap, so a flag in the device
+	alone would come too early for them.
+*/
 status_t
 PostTransportPacket(hci_id hid, bt_packet_t type, void* data, size_t count)
 {
+	if ((uint32)type >= HCI_NUM_PACKET_TYPES)
+		return B_BAD_VALUE;
+
+	bluetooth_device* device = AcquireDevice(hid);
+	if (device == NULL)
+		return B_ERROR;
+
 	uint32 code = 0;
 
 	Bluetooth::CodeHandler::SetDevice(&code, hid);
 	Bluetooth::CodeHandler::SetProtocol(&code, type);
 
-	return BluetoothRXPort->Trigger(code, data, count);
+	const int32 typeFlag = 1 << type;
+	const bool afterGap = (atomic_and(&device->rxGaps, ~typeFlag) & typeFlag)
+		!= 0;
+	if (afterGap)
+		Bluetooth::CodeHandler::SetHandler(&code, kAfterGap);
+
+	status_t status = BluetoothRXPort->Trigger(code, data, count, 0);
+	if (status != B_OK)
+		atomic_or(&device->rxGaps, typeFlag);
+	ReleaseDevice(device);
+
+	if (status == B_WOULD_BLOCK || status == B_TIMED_OUT) {
+		int32 dropped = atomic_add(&sDroppedPackets, 1) + 1;
+		if ((dropped & (dropped - 1)) == 0) {
+			// 1, 2, 4, 8, ...: enough to see it happen without a flood
+			ERROR("%s: receive queue full, %" B_PRId32 " packets dropped so "
+				"far\n", __func__, dropped);
+		}
+		status = B_BUSY;
+	}
+	return status;
 }
 
 
+/*!	Forgets what was gathered of a packet of that type: what follows starts
+	a new packet.
+*/
+static void
+ResetAssembly(bluetooth_device* device, bt_packet_t type)
+{
+	if (device->fBuffersRx[type] != NULL)
+		gBufferModule->free(device->fBuffersRx[type]);
+	device->fBuffersRx[type] = NULL;
+	device->fExpectedPacketSize[type] = 0;
+}
+
+
+/*!	Puts what the transport driver hands over together into HCI packets.
+	A transfer may hold several packets, and a packet may span transfers;
+	it always starts at the start of one. The data comes from the device:
+	what makes no sense is dropped, never trusted.
+*/
 status_t
-Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* data,
+Assemble(bluetooth_device* bluetoothDevice, bt_packet_t type, void* _data,
 	size_t count)
 {
-	net_buffer* nbuf = bluetoothDevice->fBuffersRx[type];
+	if (type != BT_EVENT && type != BT_ACL) {
+		// Nothing above takes SCO data yet.
+		return B_OK;
+	}
 
-	size_t currentPacketLen = 0;
-
-	while (count) {
+	const uint8* data = (const uint8*)_data;
+	while (count > 0) {
+		net_buffer* nbuf = bluetoothDevice->fBuffersRx[type];
 
 		if (nbuf == NULL) {
-			// new buffer incoming
-			switch (type) {
-				case BT_EVENT:
-					if (count >= HCI_EVENT_HDR_SIZE) {
-						struct hci_event_header* headerPacket
-							= (struct hci_event_header*)data;
-						bluetoothDevice->fExpectedPacketSize[type]
-							= HCI_EVENT_HDR_SIZE + headerPacket->elen;
-
-						if (count >= bluetoothDevice->fExpectedPacketSize[type]) {
-							// the whole packet is here so it can be already posted.
-							TRACE("%s: EVENT posted in HCI!!!\n", __func__);
-							btCoreData->PostEvent(bluetoothDevice, data,
-								bluetoothDevice->fExpectedPacketSize[type]);
-
-						} else {
-							nbuf = gBufferModule->create(
-								bluetoothDevice->fExpectedPacketSize[type]);
-							if (nbuf == NULL) {
-								bluetoothDevice->fExpectedPacketSize[type] = 0;
-								return B_NO_MEMORY;
-							}
-							bluetoothDevice->fBuffersRx[type] = nbuf;
-
-							nbuf->protocol = type;
-						}
-
-					} else {
-						// a header split over two transfers: nothing to
-						// reassemble yet, the rest of it is dropped
-						dprintf("bluetooth: split event header, %" B_PRIuSIZE
-							" bytes dropped\n", count);
-						return EILSEQ;
-					}
-					break;
-
-				case BT_ACL:
-					if (count >= HCI_ACL_HDR_SIZE) {
-						struct hci_acl_header* headerPkt = (struct hci_acl_header*)data;
-
-						bluetoothDevice->fExpectedPacketSize[type] = HCI_ACL_HDR_SIZE
-							+ B_LENDIAN_TO_HOST_INT16(headerPkt->alen);
-
-						nbuf = gBufferModule->create(
-							bluetoothDevice->fExpectedPacketSize[type]);
-						if (nbuf == NULL) {
-							bluetoothDevice->fExpectedPacketSize[type] = 0;
-							return B_NO_MEMORY;
-						}
-						bluetoothDevice->fBuffersRx[type] = nbuf;
-
-						nbuf->protocol = type;
-					} else {
-						// a header split over two transfers: nothing to
-						// reassemble yet, the rest of it is dropped
-						dprintf("bluetooth: split ACL header, %" B_PRIuSIZE
-							" bytes dropped\n", count);
-						return EILSEQ;
-					}
-					break;
-
-				case BT_SCO:
-				default:
-					// not reassembled: with no expected size, the loop
-					// below would never consume the data
-					return B_OK;
-			}
-
-			currentPacketLen = bluetoothDevice->fExpectedPacketSize[type];
-
-		} else {
-			// Continuation of a packet
-			currentPacketLen = bluetoothDevice->fExpectedPacketSize[type] - nbuf->size;
-		}
-		if (nbuf != NULL) {
-			currentPacketLen = min_c(currentPacketLen, count);
-
-			gBufferModule->append(nbuf, data, currentPacketLen);
-
-			if ((bluetoothDevice->fExpectedPacketSize[type] - nbuf->size) == 0) {
-
-				switch (nbuf->protocol) {
-					case BT_EVENT:
-					{
-						// the event came in pieces: post it from one piece
-						// of memory, the whole event and not the last piece
-						uint8 event[HCI_EVENT_HDR_SIZE + 255];
-						size_t eventSize = nbuf->size;
-						if (eventSize <= sizeof(event)
-							&& gBufferModule->read(nbuf, 0, event, eventSize)
-								== B_OK) {
-							btCoreData->PostEvent(bluetoothDevice, event,
-								eventSize);
-						} else {
-							dprintf("bluetooth: reassembled event dropped\n");
-						}
-						gBufferModule->free(nbuf);
-						break;
-					}
-					case BT_ACL:
-						// TODO: device descriptor has been fetched better not
-						// pass id again
-						TRACE("%s: ACL parsed in ACL!\n", __func__);
-						AclAssembly(nbuf, bluetoothDevice->index);
-						break;
-					default:
-
-						break;
+			// a new packet
+			size_t expected;
+			if (type == BT_EVENT) {
+				if (count < HCI_EVENT_HDR_SIZE) {
+					ERROR("%s: event of %" B_PRIuSIZE " bytes dropped\n",
+						__func__, count);
+					return EILSEQ;
 				}
+				const struct hci_event_header* header
+					= (const struct hci_event_header*)data;
+				expected = HCI_EVENT_HDR_SIZE + header->elen;
 
-				bluetoothDevice->fBuffersRx[type] = nbuf = NULL;
-				bluetoothDevice->fExpectedPacketSize[type] = 0;
+				if (count >= expected) {
+					// the whole packet is here so it can be already posted.
+					TRACE("%s: EVENT posted in HCI!!!\n", __func__);
+					btCoreData->PostEvent(bluetoothDevice, (void*)data,
+						expected);
+					count -= expected;
+					data += expected;
+					continue;
+				}
 			} else {
-				if (type == BT_ACL) {
-					TRACE("%s: ACL Packet not filled size %" B_PRIu32
-						" expected=%" B_PRIuSIZE "\n", __func__, nbuf->size,
-						bluetoothDevice->fExpectedPacketSize[type]);
+				if (count < HCI_ACL_HDR_SIZE) {
+					ERROR("%s: ACL packet of %" B_PRIuSIZE " bytes dropped\n",
+						__func__, count);
+					return EILSEQ;
 				}
+				const struct hci_acl_header* header
+					= (const struct hci_acl_header*)data;
+				expected = HCI_ACL_HDR_SIZE
+					+ B_LENDIAN_TO_HOST_INT16(header->alen);
 			}
 
+			nbuf = gBufferModule->create(expected);
+			if (nbuf == NULL) {
+				// The rest of the packet, in later transfers, will not make
+				// sense either; nothing better can be done without memory.
+				return B_NO_MEMORY;
+			}
+			nbuf->protocol = type;
+			bluetoothDevice->fBuffersRx[type] = nbuf;
+			bluetoothDevice->fExpectedPacketSize[type] = expected;
 		}
-		// in case in the pipe there is info about the next buffer
-		count -= currentPacketLen;
-		data = (void*)((uint8*)data + currentPacketLen);
+
+		// what the packet still needs, as much of it as is here
+		const size_t chunk = min_c(
+			bluetoothDevice->fExpectedPacketSize[type] - nbuf->size, count);
+		if (gBufferModule->append(nbuf, data, chunk) != B_OK) {
+			ResetAssembly(bluetoothDevice, type);
+			return B_NO_MEMORY;
+		}
+		count -= chunk;
+		data += chunk;
+
+		if (nbuf->size < bluetoothDevice->fExpectedPacketSize[type]) {
+			if (type == BT_ACL) {
+				TRACE("%s: ACL Packet not filled size %" B_PRIu32
+					" expected=%" B_PRIuSIZE "\n", __func__, nbuf->size,
+					bluetoothDevice->fExpectedPacketSize[type]);
+			}
+			continue;
+		}
+
+		// The packet is complete.
+		bluetoothDevice->fBuffersRx[type] = NULL;
+		bluetoothDevice->fExpectedPacketSize[type] = 0;
+
+		if (type == BT_EVENT) {
+			// an event that came in pieces: posted like a whole one
+			uint8 event[HCI_EVENT_HDR_SIZE + 255];
+			const size_t size = nbuf->size;
+			status_t status = gBufferModule->read(nbuf, 0, event, size);
+			gBufferModule->free(nbuf);
+			if (status == B_OK)
+				btCoreData->PostEvent(bluetoothDevice, event, size);
+		} else {
+			// TODO: device descriptor has been fetched better not
+			// pass id again
+			TRACE("%s: ACL parsed in ACL!\n", __func__);
+			AclAssembly(nbuf, bluetoothDevice->index);
+		}
 	}
 
 	return B_OK;
@@ -250,24 +294,37 @@ HciPacketHandler(void* data, int32 code, size_t size)
 {
 	hci_id deviceId = Bluetooth::CodeHandler::Device(code);
 
-	// the code comes with the port message: the type indexes fBuffersRx
-	if ((uint32)Bluetooth::CodeHandler::Protocol(code) >= HCI_NUM_PACKET_TYPES)
-		return B_BAD_VALUE;
-
-	bluetooth_device* bluetoothDevice = FindDeviceByID(deviceId);
+	bluetooth_device* bluetoothDevice = AcquireDevice(deviceId);
 
 	TRACE("%s: to assemble %" B_PRIuSIZE " bytes of 0x%" B_PRIx32 "\n",
 		__func__, size, deviceId);
 
-	if (bluetoothDevice != NULL) {
-		return Assemble(bluetoothDevice, Bluetooth::CodeHandler::Protocol(code),
-			data, size);
-	} else {
-		ERROR("%s: Device 0x%" B_PRIx32 " could not be matched\n", __func__,
-			deviceId);
+	if (bluetoothDevice == NULL) {
+		// Typically what was still queued for a radio that has just been
+		// closed. Nothing wants it now; the next packet may be for another.
+		static int32 sUnmatched = 0;
+		int32 unmatched = atomic_add(&sUnmatched, 1) + 1;
+		if ((unmatched & (unmatched - 1)) == 0) {
+			ERROR("%s: Device 0x%" B_PRIx32 " could not be matched (%"
+				B_PRId32 " packets so far)\n", __func__, deviceId,
+				unmatched);
+		}
+		return B_OK;
 	}
 
-	return B_ERROR;
+	const bt_packet_t type = Bluetooth::CodeHandler::Protocol(code);
+	if ((uint32)type >= HCI_NUM_PACKET_TYPES) {
+		// the code comes with the port message: the type indexes fBuffersRx
+		ReleaseDevice(bluetoothDevice);
+		return B_BAD_VALUE;
+	}
+
+	if (Bluetooth::CodeHandler::Handler(code) == kAfterGap)
+		ResetAssembly(bluetoothDevice, type);
+
+	status_t status = Assemble(bluetoothDevice, type, data, size);
+	ReleaseDevice(bluetoothDevice);
+	return status;
 }
 
 
@@ -293,6 +350,8 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 	device->supportedPacketTypes = (HCI_DM1 | HCI_DH1 | HCI_HV1);
 	device->linkMode = (HCI_LM_ACCEPT);
 	device->mtu = L2CAP_MTU_MINIMUM; // TODO: ensure specs min value
+	device->references = 0;
+	device->rxGaps = 0;
 
 	MutexLocker _(&sListLock);
 
@@ -325,14 +384,20 @@ UnregisterDriver(hci_id id)
 	bluetooth_device* device;
 	{
 		// found and taken out under the lock: no one finds it afterwards
-		MutexLocker _(&sListLock);
-		device = FindDeviceByIDLocked(id);
+		MutexLocker _(sListLock);
+		device = FindDeviceLocked(id);
 
 		if (device == NULL)
 			return B_ERROR;
 
 		sDeviceList.Remove(device);
 	}
+
+	// The receive thread may still be working on it (it may wait a moment for
+	// the bluetooth_server). It uses the connections and may add one, so they
+	// can only go once it is done.
+	while (atomic_get(&device->references) > 0)
+		snooze(1000);
 
 	// The links of the controller go with it. Their connections point to the
 	// device, and the channels on them would wait for data forever.
@@ -341,6 +406,8 @@ UnregisterDriver(hci_id id)
 
 	// senders hold this lock while they use the device
 	MutexLocker sendLocker(sSendLock);
+	for (int index = 0; index < HCI_NUM_PACKET_TYPES; index++)
+		ResetAssembly(device, (bt_packet_t)index);
 
 	delete device;
 
@@ -447,6 +514,7 @@ PostACL(hci_id hciId, net_buffer* buffer)
 status_t
 PostSCO(hci_id hciId, net_buffer* buffer)
 {
+	MutexLocker sendLocker(sSendLock);
 	bluetooth_device* device = FindDeviceByID(hciId);
 
 	if (device == NULL) {
@@ -511,7 +579,7 @@ bluetooth_std_ops(int32 op, ...)
 			new (&sDeviceList) DoublyLinkedList<bluetooth_device>;
 				// static C++ objects are not initialized in the module startup
 			mutex_init(&sListLock, "bluetooth devices");
-				// before the RX thread may look for a device
+				// before the receive thread can look for a device
 
 			BluetoothRXPort = new BluetoothRawDataPort(BT_RX_PORT_NAME,
 				(BluetoothRawDataPort::port_listener_func)&HciPacketHandler);
