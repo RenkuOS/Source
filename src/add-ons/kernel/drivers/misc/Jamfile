@@ -18,3 +18,4 @@ KernelAddon <driver>kdl :
 KernelAddon <driver>test :
 	test.c
 	;
+SubInclude HAIKU_TOP src add-ons kernel drivers misc gpio_leds ;
