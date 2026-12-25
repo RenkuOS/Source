@@ -323,14 +323,13 @@ Stack::FreeChunk(void *logicalAddress, phys_addr_t physicalAddress,
 
 area_id
 Stack::AllocateArea(void **logicalAddress, phys_addr_t *physicalAddress, size_t size,
-	const char *name)
+	const char *name, phys_addr_t highAddress)
 {
 	TRACE("allocating %ld bytes for %s\n", size, name);
 
 	void *logAddress;
 	size = (size + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
-	area_id area = create_area(name, &logAddress, B_ANY_KERNEL_ADDRESS, size,
-		B_32_BIT_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	area_id area = usb_create_dma_area(name, &logAddress, size, highAddress);
 		// TODO: Use B_CONTIGUOUS when the TODOs regarding 64 bit physical
 		// addresses are fixed (if possible).
 

@@ -530,6 +530,18 @@ usb_ioctl(uint32 opcode, void *buffer, size_t bufferSize)
 			*(uint32 *)buffer = ((Device *)object.Get())->Speed();
 			return B_OK;
 		}
+
+		case USB_IOCTL_GET_DMA_HIGH_ADDRESS: {
+			// See headers/private/drivers/usb_ioctl.h.
+			if (buffer == NULL || bufferSize != sizeof(usb_dma_high_address))
+				return B_BAD_VALUE;
+			usb_dma_high_address *query = (usb_dma_high_address *)buffer;
+			BReference<Object> object(gUSBStack->GetObject(query->device), true);
+			if (!object.IsSet() || (object->Type() & USB_OBJECT_DEVICE) == 0)
+				return B_BAD_VALUE;
+			query->high_address = object->GetBusManager()->DMAHighAddress();
+			return B_OK;
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;

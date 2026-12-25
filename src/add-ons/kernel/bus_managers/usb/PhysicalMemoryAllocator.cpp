@@ -28,7 +28,8 @@
 
 
 PhysicalMemoryAllocator::PhysicalMemoryAllocator(const char *name,
-	size_t minSize, size_t maxSize, uint32 minCountPerBlock)
+	size_t minSize, size_t maxSize, uint32 minCountPerBlock,
+	phys_addr_t highAddress)
 	:	fOverhead(0),
 		fStatus(B_NO_INIT),
 		fMemoryWaitersCount(0)
@@ -82,9 +83,8 @@ PhysicalMemoryAllocator::PhysicalMemoryAllocator(const char *name,
 	roundedSize += sizeof(fDebugUseMap) * 8 * fDebugChunkSize;
 	roundedSize = (roundedSize + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
 
-	fArea = create_area(fName, &fLogicalBase, B_ANY_KERNEL_ADDRESS,
-		roundedSize, B_32_BIT_CONTIGUOUS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	fArea = usb_create_dma_area(fName, &fLogicalBase, roundedSize,
+		highAddress);
 	if (fArea < B_OK) {
 		TRACE_ERROR(("PMA: failed to create memory area\n"));
 		return;
