@@ -310,11 +310,25 @@ IOSchedulerSimple::ScheduleRequest(IORequest* request)
 }
 
 
+/*!	Ends \a request where it is: what has not been translated into operations
+	yet is not transferred, and the request fails with \a status, as a partial
+	transfer up to that point. Called by the scheduler thread with fLock held
+	when the rest of the request cannot be translated. The request's
+	operations still in flight finish it, or, without any, _Scheduler() does.
+	(Nothing else may finish them meanwhile: the finisher runs in the
+	scheduler thread, too.)
+*/
 void
 IOSchedulerSimple::AbortRequest(IORequest* request, status_t status)
 {
-	// TODO:...
-//B_CANCELED
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	if (status >= B_OK)
+		status = B_ERROR;
+
+	request->SetTransferredBytes(true, request->TransferredBytes());
+	if (request->Status() == 1)
+		request->SetStatus(status);
 }
 
 
@@ -411,29 +425,75 @@ IOSchedulerSimple::_Finisher()
 				RequestOwner* owner = (RequestOwner*)request->Owner();
 				owner->requests.TakeFrom(&owner->completed_requests);
 				owner->requests.Remove(request);
-				request->SetOwner(NULL);
-
-				if (!owner->IsActive()) {
-					fActiveRequestOwners.Remove(owner);
-					if (owner->thread != -1) {
-						fRequestOwners->Remove(owner);
-						object_cache_free(sRequestOwnerCache, owner, 0);
-					}
-				}
-
-				if (request->HasCallbacks()) {
-					// The request has callbacks that may take some time to
-					// perform, so we hand it over to the request notifier.
-					fFinishedRequests.Add(request);
-					fFinishedRequestCondition.NotifyAll();
-				} else {
-					// No callbacks -- finish the request right now.
-					IOSchedulerRoster::Default()->Notify(
-						IO_SCHEDULER_REQUEST_FINISHED, this, request);
-					request->NotifyFinished();
-				}
+				_RequestFinished(request, owner);
 			}
 		}
+	}
+}
+
+
+/*!	Notifies \a request, which is finished and no longer in a list of its
+	\a owner, and lets the owner go if it has nothing left.
+	Called with fLock held. The request and, if it is let go, the owner may be
+	gone when this returns.
+*/
+void
+IOSchedulerSimple::_RequestFinished(IORequest* request, RequestOwner* owner)
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	request->SetOwner(NULL);
+
+	if (!owner->IsActive()) {
+		fActiveRequestOwners.Remove(owner);
+		if (owner->thread != -1) {
+			fRequestOwners->Remove(owner);
+			object_cache_free(sRequestOwnerCache, owner, 0);
+		}
+	}
+
+	if (request->HasCallbacks()) {
+		// The request has callbacks that may take some time to
+		// perform, so we hand it over to the request notifier.
+		fFinishedRequests.Add(request);
+		fFinishedRequestCondition.NotifyAll();
+	} else {
+		// No callbacks -- finish the request right now.
+		IOSchedulerRoster::Default()->Notify(
+			IO_SCHEDULER_REQUEST_FINISHED, this, request);
+		request->NotifyFinished();
+	}
+}
+
+
+/*!	Finishes the requests that AbortRequest() ended with none of their
+	operations in flight. They wait in their owners' completed lists, which
+	keeps an owner with several of them until the last one is done.
+	(A request there that is not aborted always has operations in flight:
+	_Finisher() takes it out after its last one.)
+	Called by the scheduler thread with fLock held.
+*/
+void
+IOSchedulerSimple::_FinishAbortedRequests()
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	RequestOwner* owner = fActiveRequestOwners.Head();
+	while (owner != NULL) {
+		RequestOwner* nextOwner = fActiveRequestOwners.GetNext(owner);
+
+		IORequest* request = owner->completed_requests.Head();
+		while (request != NULL) {
+			IORequest* next = owner->completed_requests.GetNext(request);
+			if (request->IsFinished()) {
+				owner->completed_requests.Remove(request);
+				// lets the owner go only with nothing left in its lists
+				_RequestFinished(request, owner);
+			}
+			request = next;
+		}
+
+		owner = nextOwner;
 	}
 }
 
@@ -897,6 +957,9 @@ IOSchedulerSimple::_Scheduler()
 		IOOperationList operations;
 		IOOperationList removedOperations;
 		int32 operationCount = 0;
+		int32 abortedCount = 0;
+			// requests AbortRequest() ended with none of their operations in
+			// flight: no operation finishes them
 		bool resourcesAvailable = true;
 		off_t iterationBandwidth = fIterationBandwidth;
 
@@ -942,7 +1005,7 @@ IOSchedulerSimple::_Scheduler()
 //dprintf("IOSchedulerSimple::_Scheduler(): request owner: %p (thread %ld)\n",
 //owner, owner->thread);
 			// Prepare operations for the owner.
-			const int32 previousOperationCount = operationCount;
+			const int32 previousProgress = operationCount + abortedCount;
 
 			// There might still be unfinished ones.
 			while (IOOperation* operation = owner->operations.RemoveHead()) {
@@ -989,6 +1052,10 @@ IOSchedulerSimple::_Scheduler()
 					// completed list, so we don't pick it up again.
 					owner->requests.Remove(request);
 					owner->completed_requests.Add(request);
+					if (request->IsFinished()) {
+						// AbortRequest() ended it with nothing in flight
+						abortedCount++;
+					}
 				}
 			}
 
@@ -997,11 +1064,11 @@ IOSchedulerSimple::_Scheduler()
 				break;
 			}
 
-			if (operationCount != previousOperationCount) {
+			if (operationCount + abortedCount != previousProgress) {
 				ownersWithoutWork = 0;
 			} else if (++ownersWithoutWork >= activeOwnerCount) {
 				// once around the owners, and nobody had anything to add
-				if (operationCount == 0) {
+				if (operationCount == 0 && abortedCount == 0) {
 					panic("IOSchedulerSimple: no requests for any of the %"
 						B_PRId32 " active owners (owner %p, thread %" B_PRId32
 						")", activeOwnerCount, owner, owner->thread);
@@ -1041,11 +1108,17 @@ IOSchedulerSimple::_Scheduler()
 			owner = NULL;
 		}
 
+		// Only now, with the marker in place: finishing a request may let
+		// its owner go.
+		if (abortedCount > 0)
+			_FinishAbortedRequests();
+
 		if (operations.IsEmpty()) {
 			// Nothing could be started, and nothing is in flight that would
 			// free anything: a state no later iteration gets out of by
 			// itself. Say so, and do not spin while it lasts.
-			if (_NoProgress(stall, resourcesAvailable, &marker)) {
+			if (abortedCount == 0
+				&& _NoProgress(stall, resourcesAvailable, &marker)) {
 				locker.Unlock();
 				snooze(10000);
 			}

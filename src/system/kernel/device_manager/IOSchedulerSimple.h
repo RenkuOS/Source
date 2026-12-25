@@ -56,6 +56,9 @@ private:
 			struct Stall;
 
 			void				_Finisher();
+			void				_RequestFinished(IORequest* request,
+									RequestOwner* owner);
+			void				_FinishAbortedRequests();
 			bool				_FinisherWorkPending();
 			off_t				_ComputeRequestOwnerBandwidth(
 									int32 priority) const;
