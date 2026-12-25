@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+#
+# The patch file of the Raspberry Pi 4's Bluetooth controller (BCM4345C0),
+# which h4bcm loads when the controller is opened. Without it the controller
+# runs its ROM code. From Raspberry Pi's bluez-firmware, as Raspberry Pi OS
+# ships it, pinned to a commit and checked against its SHA-256. Its licence
+# is linux-firmware's LICENCE.cypress (Raspberry Pi in bluez-firmware's
+# debian/copyright), which the haiku package already has as
+# "Cypress (wireless firmware)".
+local broadcomBluetoothFirmwarePackage = broadcom_bluetooth_firmwares.hpkg ;
+HaikuPackage $(broadcomBluetoothFirmwarePackage) ;
+
+local commit = 924fde7d1f0613d796e4512ac44ac33e4b91c4e3 ;
+local bluezFirmware
+	= https://raw.githubusercontent.com/RPi-Distro/bluez-firmware/$(commit) ;
+
+local firmwareFiles =
+	[ DownloadFile BCM4345C0.hcd
+		: $(bluezFirmware)/debian/firmware/broadcom/BCM4345C0.hcd
+		:
+		: 51c45e77ddad91a19e96dc8fb75295b2087c279940df2634b23baf71b6dea42c ]
+	;
+
+AddFilesToPackage data firmware h4bcm : $(firmwareFiles) ;
+
+BuildHaikuPackage $(broadcomBluetoothFirmwarePackage)
+	: broadcom_bluetooth_firmwares ;
