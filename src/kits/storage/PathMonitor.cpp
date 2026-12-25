@@ -11,8 +11,12 @@
 
 #include <PathMonitor.h>
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <sys/resource.h>
+
+#include <algorithm>
 
 #include <Autolock.h>
 #include <Directory.h>
@@ -45,6 +49,7 @@
 
 
 #define WATCH_NODE_FLAG_MASK	0x00ff
+#define WATCH_FILE_FLAG_MASK	(B_WATCH_STAT | B_WATCH_ATTR | B_WATCH_INTERIM_STAT)
 
 
 namespace {
@@ -538,6 +543,8 @@ public:
 	virtual						~PathHandler();
 
 			status_t			InitCheck() const;
+			status_t			AddNodeError() const
+									{ return fAddNodeError; }
 			void				Quit();
 
 			const BString&		OriginalPath() const
@@ -613,11 +620,14 @@ private:
 			bool				_WatchRecursively() const;
 			bool				_WatchFilesOnly() const;
 			bool				_WatchDirectoriesOnly() const;
+			bool				_WatchNode(const node_ref& nodeRef,
+									bool isDirectory) const;
 
 private:
 			BMessenger			fTarget;
 			uint32				fFlags;
 			status_t			fStatus;
+			status_t			fAddNodeError;
 			BString				fOriginalPath;
 			BString				fPath;
 			Ancestor*			fRoot;
@@ -735,6 +745,7 @@ PathHandler::PathHandler(const char* path, uint32 flags,
 	fTarget(target),
 	fFlags(flags),
 	fStatus(B_OK),
+	fAddNodeError(B_OK),
 	fOriginalPath(path),
 	fPath(),
 	fRoot(NULL),
@@ -998,6 +1009,9 @@ PathHandler::_StartWatchingAncestors(Ancestor* startAncestor, bool notify)
 	if (!_WatchRecursively())
 		return B_OK;
 
+	// _AddNode() doesn't fail when a node below the base can't be added, but
+	// it remembers the first error, so that StartWatching() can report it.
+	fAddNodeError = B_OK;
 	status_t error = _AddNode(fBaseAncestor->NodeRef(),
 		fBaseAncestor->IsDirectory(), notify && _WatchFilesOnly(), NULL,
 		&fBaseNode);
@@ -1677,7 +1691,7 @@ PathHandler::_AddNode(const node_ref& nodeRef, bool isDirectory, bool notify,
 
 	// start watching (don't do that for the base node, since we watch it
 	// already via fBaseAncestor)
-	if (nodeRef != fBaseAncestor->NodeRef()) {
+	if (_WatchNode(nodeRef, isDirectory)) {
 		uint32 flags = (fFlags & WATCH_NODE_FLAG_MASK) | B_WATCH_DIRECTORY;
 		status_t error = sWatchingInterface->WatchNode(&nodeRef, flags, this);
 		if (error != B_OK)
@@ -1719,6 +1733,10 @@ PathHandler::_AddNode(const node_ref& nodeRef, bool isDirectory, bool notify,
 				", isDirectory: %d, notify: %d): failed to add directory "
 				"entry: \"%s\"\n", this, nodeRef.device, nodeRef.node,
 				isDirectory, notify, entryRef.name);
+			// An entry removed while the directory is read isn't an error:
+			// the node monitor reports the removal anyway.
+			if (fAddNodeError == B_OK && error != B_ENTRY_NOT_FOUND)
+				fAddNodeError = error;
 			continue;
 		}
 	}
@@ -1739,7 +1757,7 @@ PathHandler::_DeleteNode(Node* node, bool notify)
 		}
 	}
 
-	if (node->NodeRef() != fBaseAncestor->NodeRef())
+	if (_WatchNode(node->NodeRef(), node->ToDirectory() != NULL))
 		sWatchingInterface->WatchNode(&node->NodeRef(), B_STOP_WATCHING, this);
 
 	fNodes.Remove(node);
@@ -1959,6 +1977,21 @@ PathHandler::_WatchDirectoriesOnly() const
 }
 
 
+/*!	Returns whether _AddNode() watches the given node. The base node is
+	already watched via fBaseAncestor. Entries are watched through their
+	directory, so a file only needs to be watched for stat or attribute
+	changes. This matters, since node monitors are limited per team.
+*/
+bool
+PathHandler::_WatchNode(const node_ref& nodeRef, bool isDirectory) const
+{
+	if (nodeRef == fBaseAncestor->NodeRef())
+		return false;
+
+	return isDirectory || (fFlags & WATCH_FILE_FLAG_MASK) != 0;
+}
+
+
 } // namespace
 
 
@@ -2001,20 +2034,20 @@ BPathMonitor::StartWatching(const char* path, uint32 flags,
 
 	Watcher* watcher = sWatchers->Lookup(target);
 	bool newWatcher = false;
+	PathHandler* oldHandler = NULL;
 	if (watcher != NULL) {
 		// If there's already a handler for the path, we'll replace it, but
-		// add its flags.
-		if (PathHandler* handler = watcher->Lookup(path)) {
+		// add its flags. It is only removed once the new handler works, so
+		// that a failure doesn't end the existing watch.
+		oldHandler = watcher->Lookup(path);
+		if (oldHandler != NULL) {
 			// keep old flags save for conflicting mutually exclusive ones
-			uint32 oldFlags = handler->Flags();
+			uint32 oldFlags = oldHandler->Flags();
 			const uint32 kMutuallyExclusiveFlags
 				= B_WATCH_FILES_ONLY | B_WATCH_DIRECTORIES_ONLY;
 			if ((flags & kMutuallyExclusiveFlags) != 0)
 				oldFlags &= ~(uint32)kMutuallyExclusiveFlags;
 			flags |= oldFlags;
-
-			watcher->Remove(handler);
-			handler->Quit();
 		}
 	} else {
 		watcher = Watcher::Create(target);
@@ -2039,8 +2072,17 @@ BPathMonitor::StartWatching(const char* path, uint32 flags,
 		return status;
 	}
 
+	if (oldHandler != NULL) {
+		watcher->Remove(oldHandler);
+		oldHandler->Quit();
+	}
+
 	watcher->Insert(handler);
-	return B_OK;
+
+	// If some nodes below the path couldn't be watched (the node monitor
+	// limit, for example), the rest stays watched, but the caller learns
+	// about it.
+	return handler->AddNodeError();
 }
 
 
@@ -2148,6 +2190,28 @@ BPathMonitor::_Init()
 // #pragma mark - BWatchingInterface
 
 
+/*!	Raises the team's node monitor limit, after watch_node() failed with
+	B_NO_MEMORY, the error it returns when the team is out of node monitors.
+	Returns B_OK when the limit could be raised.
+*/
+static status_t
+raise_node_monitor_limit()
+{
+	struct rlimit limit;
+	if (getrlimit(RLIMIT_NOVMON, &limit) != 0)
+		return errno;
+
+	if (limit.rlim_cur >= limit.rlim_max)
+		return B_NO_MEMORY;
+
+	limit.rlim_cur = std::min(limit.rlim_cur * 2, limit.rlim_max);
+	if (setrlimit(RLIMIT_NOVMON, &limit) != 0)
+		return errno;
+
+	return B_OK;
+}
+
+
 BPathMonitor::BWatchingInterface::BWatchingInterface()
 {
 }
@@ -2162,7 +2226,10 @@ status_t
 BPathMonitor::BWatchingInterface::WatchNode(const node_ref* node, uint32 flags,
 	const BMessenger& target)
 {
-	return watch_node(node, flags, target);
+	status_t error = watch_node(node, flags, target);
+	while (error == B_NO_MEMORY && raise_node_monitor_limit() == B_OK)
+		error = watch_node(node, flags, target);
+	return error;
 }
 
 
@@ -2170,7 +2237,10 @@ status_t
 BPathMonitor::BWatchingInterface::WatchNode(const node_ref* node, uint32 flags,
 	const BHandler* handler, const BLooper* looper)
 {
-	return watch_node(node, flags, handler, looper);
+	status_t error = watch_node(node, flags, handler, looper);
+	while (error == B_NO_MEMORY && raise_node_monitor_limit() == B_OK)
+		error = watch_node(node, flags, handler, looper);
+	return error;
 }
 
 
