@@ -17,6 +17,7 @@ UnitTestLib libstoragetest.so
 		# MimeTypeTest.cpp
 		NodeInfoTest.cpp
 		PathTest.cpp
+		QueryDatesTest.cpp
 		# QueryTest.cpp # gets stuck on TestApp destruction (Lock)
 		ResourcesTest.cpp
 		ResourceStringsTest.cpp
