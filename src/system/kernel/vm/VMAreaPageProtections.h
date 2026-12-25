@@ -49,6 +49,8 @@ public:
 
 			bool				AnyPageHas(addr_t address, size_t size,
 									uint8 protectionMask) const;
+			size_t				CountPages(addr_t address, size_t size,
+									uint8 protectionMask) const;
 
 			void				Trim(addr_t address, size_t size,
 									uint32 allocationFlags);

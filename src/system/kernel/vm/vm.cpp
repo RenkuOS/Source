@@ -577,18 +577,47 @@ compute_area_page_commitment(VMArea* area)
 		return area->cache->page_count;
 	}
 
-	const size_t pageCount = area->Size() / B_PAGE_SIZE;
-	size_t pages = 0;
-	for (size_t i = 0; i < pageCount; i++) {
-		const off_t pageOffset = area->cache_offset + i * B_PAGE_SIZE;
-		if (area->cache->LookupPage(pageOffset) != NULL
-				|| area->cache->StoreHasPage(pageOffset)) {
+	// All pages whose protection needs commitment...
+	VMAreaPageProtections* protections = area->page_protections;
+	const uint8 userCommitProtection
+		= commitProtection & (B_READ_AREA | B_WRITE_AREA);
+	size_t pages = protections->CountPages(area->Base(), area->Size(),
+		userCommitProtection);
+
+	// ... plus all other pages that are present in the cache or its store.
+	VMCache* cache = area->cache;
+	const page_num_t firstPage = area->cache_offset >> PAGE_SHIFT;
+	const page_num_t pageCount = area->Size() / B_PAGE_SIZE;
+	for (VMCachePagesTree::Iterator it = cache->pages.GetIterator(firstPage,
+			true, true); vm_page* page = it.Next();) {
+		if (page->cache_offset >= firstPage + pageCount)
+			break;
+
+		const addr_t address
+			= area->Base() + (page->cache_offset - firstPage) * B_PAGE_SIZE;
+		if ((protections->Get(address) & userCommitProtection) == 0)
 			pages++;
-		} else if ((get_area_page_protection(area, area->Base() + i * B_PAGE_SIZE)
-				& commitProtection) != 0) {
-			pages++;
+	}
+
+	// Looking up every page in the store is expensive for large areas, so
+	// only do it if the store might have any. (Pages are only removed from
+	// the cache with the cache locked, after they were stored.)
+	VMAnonymousCache* anonymousCache = dynamic_cast<VMAnonymousCache*>(cache);
+	const bool storeMightHavePages = anonymousCache != NULL
+		? anonymousCache->HasSwappedPages()
+		: dynamic_cast<VMAnonymousNoSwapCache*>(cache) == NULL;
+	if (storeMightHavePages) {
+		for (page_num_t i = 0; i < pageCount; i++) {
+			const off_t pageOffset = area->cache_offset + i * B_PAGE_SIZE;
+			if ((protections->Get(area->Base() + i * B_PAGE_SIZE)
+					& userCommitProtection) == 0
+				&& cache->LookupPage(pageOffset) == NULL
+				&& cache->StoreHasPage(pageOffset)) {
+				pages++;
+			}
 		}
 	}
+
 	return pages;
 }
 

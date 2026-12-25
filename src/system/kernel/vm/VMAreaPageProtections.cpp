@@ -199,6 +199,47 @@ VMAreaPageProtections::AnyPageHas(addr_t address, size_t size,
 }
 
 
+/*!	Returns the number of pages in the given range that have any of the
+	protection bits in \a protectionMask.
+*/
+size_t
+VMAreaPageProtections::CountPages(addr_t address, size_t size,
+	uint8 protectionMask) const
+{
+	if (size == 0)
+		return 0;
+
+	const page_num_t firstPage = _Page(address);
+	const page_num_t lastPage = firstPage + size / B_PAGE_SIZE - 1;
+	const size_t end = _LowerBound(_LastChunk(address, size) + 1);
+
+	size_t count = 0, inChunks = 0;
+	for (size_t i = _LowerBound(_FirstChunk(address)); i < end; i++) {
+		const Chunk* chunk = fChunks[i];
+		page_num_t page = chunk->index << kChunkShift;
+		page_num_t chunkLast = page + kChunkPages - 1;
+		if (page < firstPage)
+			page = firstPage;
+		if (chunkLast > lastPage)
+			chunkLast = lastPage;
+
+		inChunks += chunkLast - page + 1;
+		for (; page <= chunkLast; page++) {
+			const uint32 entry = page % kChunkPages;
+			uint8 protection = chunk->entries[entry / 2];
+			protection = (entry % 2 == 0) ? (protection & 0x0f) : (protection >> 4);
+			if ((protection & protectionMask) != 0)
+				count++;
+		}
+	}
+
+	if ((fDefault & protectionMask) != 0)
+		count += lastPage - firstPage + 1 - inChunks;
+
+	return count;
+}
+
+
 /*!	Frees all chunks that don't intersect with the given range. */
 void
 VMAreaPageProtections::Trim(addr_t address, size_t size,
