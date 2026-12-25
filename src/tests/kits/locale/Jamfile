@@ -13,10 +13,8 @@ Depends LocaleKitTests
 	catalogSpeed
 	catalogTest
 	catalogTestAddOn
-	collatorSpeed
-	collatorTest
 	ICUTest
-	localekittest.so
+	liblocaletest.so
 	;
 
 rule LocaleTest
@@ -29,8 +27,6 @@ rule LocaleTest
 
 LocaleTest catalogSpeed.cpp ;
 LocaleTest catalogTest.cpp ;
-LocaleTest collatorSpeed.cpp ;
-LocaleTest collatorTest.cpp ;
 
 Includes [ FGristFiles ICUTest.cpp ] : [ BuildFeatureAttribute icu : headers ] ;
 	# Dependency needed to trigger downloading/unzipping the package before
