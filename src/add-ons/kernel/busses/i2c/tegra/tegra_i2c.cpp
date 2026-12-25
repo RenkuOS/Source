@@ -1,6 +1,8 @@
 /*
  * Copyright 2026, Haiku, Inc.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -56,8 +58,10 @@
 
 // clock and reset controller
 #define TEGRA20_CAR_BASE			0x60006000
-#define TEGRA_CAR_RST_DEVICES(bank)	(0x04 + (bank) * 4)
-#define TEGRA_CAR_CLK_OUT_ENB(bank)	(0x10 + (bank) * 4)
+// These change single bits, so that the drivers sharing them need no lock.
+#define TEGRA_CAR_RST_DEV_SET(bank)	(0x300 + (bank) * 8)
+#define TEGRA_CAR_RST_DEV_CLR(bank)	(0x304 + (bank) * 8)
+#define TEGRA_CAR_CLK_ENB_SET(bank)	(0x320 + (bank) * 8)
 #define TEGRA20_PLLP_KHZ			216000
 
 static const struct {
@@ -138,20 +142,16 @@ setup_controller(tegra_i2c* controller)
 	volatile uint8* car = (volatile uint8*)address;
 	uint32 bank = controller->clock / 32;
 	uint32 bit = 1U << (controller->clock % 32);
-	volatile uint32* reset = (volatile uint32*)(car
-		+ TEGRA_CAR_RST_DEVICES(bank));
-	volatile uint32* enable = (volatile uint32*)(car
-		+ TEGRA_CAR_CLK_OUT_ENB(bank));
 	volatile uint32* source = (volatile uint32*)(car + sourceRegister);
 
 	// source 0 is PLLP; the divider is integer, minus 1
 	uint32 divider = (TEGRA20_PLLP_KHZ + 8 * controller->busKHz - 1)
 		/ (8 * controller->busKHz) - 1;
-	*enable |= bit;
+	*(volatile uint32*)(car + TEGRA_CAR_CLK_ENB_SET(bank)) = bit;
 	*source = (*source & ~((3U << 30) | 0xffff)) | divider;
-	*reset |= bit;
+	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_SET(bank)) = bit;
 	spin(2);
-	*reset &= ~bit;
+	*(volatile uint32*)(car + TEGRA_CAR_RST_DEV_CLR(bank)) = bit;
 	delete_area(area);
 	spin(2);
 
@@ -257,6 +257,11 @@ tegra_i2c_exec_command(i2c_bus_cookie cookie, i2c_op op,
 	void* dataBuffer, size_t dataLength)
 {
 	tegra_i2c* controller = (tegra_i2c*)cookie;
+
+	// these have the length in front of the data
+	if (IS_BLOCK_OP(op))
+		return B_NOT_SUPPORTED;
+
 	controller->transfers++;
 
 	if (IS_WRITE_OP(op)) {
@@ -300,6 +305,20 @@ tegra_i2c_exec_command(i2c_bus_cookie cookie, i2c_op op,
 }
 
 
+/*!	Whether the device tree has the device in use: boards leave the
+	controllers and devices they do not wire up "disabled".
+*/
+static bool
+is_enabled(fdt_device_module_info* fdt, device_node* node)
+{
+	int length;
+	const char* status = (const char*)fdt->get_node_prop(node, "status",
+		&length);
+	return status == NULL || strcmp(status, "okay") == 0
+		|| strcmp(status, "ok") == 0;
+}
+
+
 /*!	Registers the devices the device tree puts on this bus (like the audio
 	codec of the AC100), so that their drivers can find them. Their address is
 	in their node name, "name@address".
@@ -311,6 +330,14 @@ tegra_i2c_scan_bus(i2c_bus_cookie cookie)
 	device_node* fdtNode = gDeviceManager->get_parent_node(controller->node);
 	if (fdtNode == NULL)
 		return B_ERROR;
+	fdt_device_module_info* fdt;
+	fdt_device* fdtDevice;
+	status_t status = gDeviceManager->get_driver(fdtNode,
+		(driver_module_info**)&fdt, (void**)&fdtDevice);
+	if (status != B_OK) {
+		gDeviceManager->put_node(fdtNode);
+		return status;
+	}
 
 	// only the device tree nodes, not this driver's own node
 	const device_attr fdtChildren[] = {
@@ -325,7 +352,8 @@ tegra_i2c_scan_bus(i2c_bus_cookie cookie)
 		if (gDeviceManager->get_attr_string(child, "fdt/name", &name, false)
 				!= B_OK
 			|| gDeviceManager->get_attr_string(child, "fdt/compatible",
-				&compatible, false) != B_OK) {
+				&compatible, false) != B_OK
+			|| !is_enabled(fdt, child)) {
 			continue;
 		}
 		const char* at = strchr(name, '@');
@@ -335,7 +363,7 @@ tegra_i2c_scan_bus(i2c_bus_cookie cookie)
 
 		char* hid = strdup(compatible);
 		char* cid[] = { hid, NULL };
-		status_t status = hid != NULL
+		status = hid != NULL
 			? gI2c->register_device(controller->bus, address, hid, cid, NULL)
 			: B_NO_MEMORY;
 		TRACE_ALWAYS("device %s (%s) at %#x: %s\n", name, compatible,
@@ -384,6 +412,13 @@ tegra_i2c_supports_device(device_node* parent)
 	const char* compatible;
 	if (gDeviceManager->get_attr_string(parent, "fdt/compatible", &compatible,
 			false) != B_OK || strcmp(compatible, "nvidia,tegra20-i2c") != 0) {
+		return 0.0f;
+	}
+
+	fdt_device_module_info* fdt;
+	fdt_device* fdtDevice;
+	if (gDeviceManager->get_driver(parent, (driver_module_info**)&fdt,
+			(void**)&fdtDevice) != B_OK || !is_enabled(fdt, parent)) {
 		return 0.0f;
 	}
 
