@@ -172,7 +172,6 @@ class MimeSnifferTest : public CppUnit::TestFixture {
 			CPPUNIT_ASSERT_EQUAL(B_OK, err);
 			if (!err) {
 				Data data;
-				data.from = 0;
 				data.buffer = (const uint8*)dataStr.data();
 				data.length = dataStr.length();
 				bool match = rule.Sniff(data);

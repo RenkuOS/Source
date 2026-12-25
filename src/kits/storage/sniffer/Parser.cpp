@@ -1345,13 +1345,6 @@ Parser::ParsePattern(std::string& str, std::string& mask)
 }
 
 
-void
-Parser::ThrowEndOfStreamError()
-{
-	throw new Err("Sniffer pattern error: unterminated rule", stream.EndPos());
-}
-
-
 inline void
 Parser::ThrowOutOfMemError(ssize_t pos)
 {

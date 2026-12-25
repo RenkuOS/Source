@@ -445,7 +445,6 @@ SnifferRules::GuessMimeType(BFile* file, const void *buffer, int32 length,
 
 	// wrap the buffer in Sniffer::Data
 	Sniffer::Data data;
-	data.from = 0;
 	data.buffer = (const uint8*)buffer;
 	data.length = length;
 
