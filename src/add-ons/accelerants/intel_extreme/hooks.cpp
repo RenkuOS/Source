@@ -30,6 +30,10 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)intel_get_accelerant_device_info;
 		case B_ACCELERANT_RETRACE_SEMAPHORE:
 			return (void*)intel_accelerant_retrace_semaphore;
+		case B_ACCELERANT_HOTPLUG_SEMAPHORE:
+			if (gInfo->shared_info->hotplug_sem >= B_OK)
+				return (void*)intel_accelerant_hotplug_semaphore;
+			return NULL;
 
 		/* mode configuration */
 		case B_ACCELERANT_MODE_COUNT:

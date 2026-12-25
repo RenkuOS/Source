@@ -9,6 +9,41 @@
 
 #include "accelerant_protos.h"
 #include "accelerant.h"
+#include "HaswellHDMI.h"
+
+
+static hsw_backlight_state sHaswellBacklightState = { false, 0, 0, 0 };
+
+
+static bool
+has_lpt_internal_panel()
+{
+	if (!gInfo->shared_info->device_type.IsMobile()
+		|| gInfo->shared_info->pch_info != INTEL_PCH_LPT) {
+		return false;
+	}
+
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+			&& gInfo->ports[i]->IsInternalPanel()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static bool
+has_connected_external_display()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsConnected()
+			&& !gInfo->ports[i]->IsInternalPanel()) {
+			return true;
+		}
+	}
+	return false;
+}
 
 
 #undef TRACE
@@ -87,8 +122,9 @@ void
 set_display_power_mode(uint32 mode)
 {
 	uint32 monitorMode = 0;
+	bool displayOn = (mode == B_DPMS_ON || mode == B_DPMS_REDUCED_ON);
 
-	if (mode == B_DPMS_ON) {
+	if (displayOn) {
 		uint32 pll = read32(INTEL_DISPLAY_A_PLL);
 		if ((pll & DISPLAY_PLL_ENABLED) == 0) {
 			// reactivate PLL
@@ -124,6 +160,7 @@ set_display_power_mode(uint32 mode)
 
 	switch (mode) {
 		case B_DPMS_ON:
+		case B_DPMS_REDUCED_ON:
 			monitorMode = DISPLAY_MONITOR_ON;
 			break;
 		case B_DPMS_SUSPEND:
@@ -153,7 +190,7 @@ set_display_power_mode(uint32 mode)
 			// TODO: monitorMode?
 	}
 
-	if (mode != B_DPMS_ON)
+	if (!displayOn)
 		enable_all_pipes(false);
 
 	if (mode == B_DPMS_OFF) {
@@ -183,7 +220,12 @@ uint32
 intel_dpms_capabilities(void)
 {
 	CALLED();
-	return B_DPMS_ON | B_DPMS_SUSPEND | B_DPMS_STAND_BY | B_DPMS_OFF;
+	refresh_hotplug_ports();
+
+	uint32 caps = B_DPMS_ON | B_DPMS_SUSPEND | B_DPMS_STAND_BY | B_DPMS_OFF;
+	if (has_lpt_internal_panel() && has_connected_external_display())
+		caps |= B_DPMS_REDUCED_ON;
+	return caps;
 }
 
 
@@ -199,7 +241,34 @@ status_t
 intel_set_dpms_mode(uint32 mode)
 {
 	CALLED();
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+
+	uint32 previousMode = gInfo->shared_info->dpms_mode;
 	gInfo->shared_info->dpms_mode = mode;
+
+	bool lptPanel = has_lpt_internal_panel();
+	hsw_mmio_ops ops;
+	if (lptPanel)
+		init_hsw_mmio_ops(&ops);
+
+	if (mode == B_DPMS_REDUCED_ON) {
+		if (lptPanel)
+			hsw_set_edp_backlight_power(&ops, false, &sHaswellBacklightState);
+		if (previousMode != B_DPMS_ON && previousMode != B_DPMS_REDUCED_ON)
+			set_display_power_mode(B_DPMS_ON);
+		return B_OK;
+	}
+
+	if (mode == B_DPMS_ON) {
+		if (previousMode != B_DPMS_REDUCED_ON)
+			set_display_power_mode(B_DPMS_ON);
+		if (lptPanel)
+			hsw_set_edp_backlight_power(&ops, true, &sHaswellBacklightState);
+		return B_OK;
+	}
+
+	if (lptPanel)
+		hsw_set_edp_backlight_power(&ops, false, &sHaswellBacklightState);
 	set_display_power_mode(mode);
 
 	return B_OK;
