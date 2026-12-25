@@ -654,10 +654,11 @@ remove_memory_type_range(area_id areaID)
 		delete range;
 
 		update_mtrrs();
-	} else {
-		dprintf("remove_memory_type_range(): no range known for area %" B_PRId32
-			"\n", areaID);
 	}
+
+	// No range is normal for an area that only inherited its memory type:
+	// a clone, a fork copy or the cut-off part of an area maps the pages of
+	// an area that owns the range.
 }
 
 
