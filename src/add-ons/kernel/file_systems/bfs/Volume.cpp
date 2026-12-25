@@ -1008,10 +1008,13 @@ Volume::Grow(off_t size)
 
 	// let the allocator see the new allocation groups and free blocks
 	status = fBlockAllocator.Reinitialize();
-	if (status != B_OK) {
+	if (status != B_OK && !IsReadOnly()) {
 		// the volume has grown, but the allocator can't be used anymore
 		Panic();
 	}
+	// If the journal failed meanwhile (the volume is read-only then),
+	// Reinitialize() left the allocator as it was, which is fine for a volume
+	// that won't allocate anything anymore.
 	return status;
 }
 
