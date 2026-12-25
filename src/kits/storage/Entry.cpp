@@ -622,9 +622,10 @@ BEntry::_SetTo(int dirFD, const char* path, bool traverse)
 					|| strcmp(leafName, "..") == 0) {
 				// We have to resolve this to get the entry name. Just open
 				// the dir and let the next iteration deal with it.
-				dirFD = _kern_open_dir(AT_FDCWD, path);
-				if (dirFD < 0)
-					return dirFD;
+				int parentFD = _kern_open_dir(dirFD, path);
+				if (parentFD < 0)
+					return parentFD;
+				dirFD = parentFD;
 				fdCloser.SetTo(dirFD);
 				path = NULL;
 				continue;
