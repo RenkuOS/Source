@@ -67,8 +67,12 @@ UnitTestLib libsupporttest.so
 
 		ZstdCompressionTest.cpp
 
-	: be [ TargetLibstdc++ ] libsupporttest_RemoteTestObject.so
+	: be [ TargetLibstdc++ ]
 ;
+
+# ArchivableTest loads this one itself: linking it would make its class
+# always present.
+Depends libsupporttest.so : libsupporttest_RemoteTestObject.so ;
 
 SimpleTest current_date_time_test : current_date_time_test.cpp : be ;
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
