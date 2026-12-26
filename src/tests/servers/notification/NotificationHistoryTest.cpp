@@ -1,0 +1,257 @@
+/*
+ * Copyright 2026, RenkuOS Contributors.
+ * SPDX-License-Identifier: MIT
+ *
+ * Host- and target-runnable C++98 unit tests for notification_server's
+ * bounded history ring buffer, message-ID deduplication, per-app group
+ * dismissal, unread tracking, Do Not Disturb state, and live IPC round-trip.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef NOTIFICATION_HISTORY_HOST_TEST
+#include <stdint.h>
+typedef int32_t int32;
+typedef int64_t int64;
+#else
+#include <Application.h>
+#include <Message.h>
+#include <Messenger.h>
+#include <Notification.h>
+#include <Notifications.h>
+#include <SupportDefs.h>
+#endif
+
+#include "NotificationHistory.h"
+
+static int sFailures = 0;
+
+#define CHECK(cond, msg) do { \
+	if (!(cond)) { \
+		fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, __LINE__, msg); \
+		++sFailures; \
+	} \
+} while (0)
+
+
+static NotificationHistoryEntry
+make_entry(const char* group, const char* title, const char* content,
+	const char* sig, const char* msgID, int64 ts)
+{
+	NotificationHistoryEntry e;
+	e.timestamp = ts;
+	e.type = 0;
+	e.group = group != NULL ? group : "";
+	e.title = title != NULL ? title : "";
+	e.content = content != NULL ? content : "";
+	e.sourceSignature = sig != NULL ? sig : "";
+	e.sourceName = group != NULL ? group : "";
+	e.messageID = msgID != NULL ? msgID : "";
+	e.onClickApp = sig != NULL ? sig : "";
+	e.read = false;
+	return e;
+}
+
+
+static void
+test_ring_buffer_ordering_and_eviction()
+{
+	NotificationHistoryStore store(3);
+	CHECK(store.Count() == 0, "empty store has count 0");
+	CHECK(store.UnreadCount() == 0, "empty store has unread 0");
+	CHECK(!store.IsDnd(), "DND defaults to false");
+
+	int64 id1 = store.Record(make_entry("Mail", "One", "Body 1", "app/mail", "", 100));
+	int64 id2 = store.Record(make_entry("Tracker", "Two", "Body 2", "app/trak", "", 200));
+	int64 id3 = store.Record(make_entry("Mail", "Three", "Body 3", "app/mail", "", 300));
+	CHECK(id1 > 0 && id2 > id1 && id3 > id2, "IDs are strictly monotonic");
+	CHECK(store.Count() == 3, "count is 3");
+	CHECK(store.UnreadCount() == 3, "unread is 3");
+	CHECK(store.EntryAt(0)->id == id3, "newest entry is at index 0");
+	CHECK(store.EntryAt(2)->id == id1, "oldest entry is at index 2");
+
+	// 4th entry evicts oldest (id1)
+	int64 id4 = store.Record(make_entry("System", "Four", "Body 4", "app/sys", "", 400));
+	CHECK(store.Count() == 3, "ring buffer enforces capacity cap");
+	CHECK(store.EntryAt(0)->id == id4, "newest entry id4 at front");
+	CHECK(store.EntryAt(2)->id == id2, "oldest evicted, id2 now last");
+}
+
+
+static void
+test_message_id_deduplication_and_group_normalization()
+{
+	NotificationHistoryStore store(10);
+
+	// Updating same messageID updates in place and moves to newest without duplicating
+	int64 p1 = store.Record(make_entry("Downloads", "ISO", "10%", "app/web", "dl-1", 100));
+	store.Record(make_entry("Mail", "Hello", "World", "app/mail", "", 150));
+	int64 p2 = store.Record(make_entry("Downloads", "ISO", "90%", "app/web", "dl-1", 200));
+
+	CHECK(p1 == p2, "duplicate messageID preserves original ID");
+	CHECK(store.Count() == 2, "duplicate messageID does not add duplicate row");
+	CHECK(store.EntryAt(0)->id == p1, "updated messageID moves to front");
+	CHECK(store.EntryAt(0)->content == "90%", "content updated in place");
+
+	// Empty group falls back to sourceName -> sourceSignature -> System
+	NotificationHistoryEntry noGroup;
+	noGroup.timestamp = 300;
+	noGroup.title = "Alert";
+	noGroup.sourceSignature = "application/x-test";
+	store.Record(noGroup);
+	CHECK(store.EntryAt(0)->group == "application/x-test",
+		"empty group falls back to sourceSignature");
+
+	NotificationHistoryEntry bare;
+	bare.timestamp = 310;
+	bare.title = "Bare";
+	store.Record(bare);
+	CHECK(store.EntryAt(0)->group == "System",
+		"completely empty source falls back to System");
+}
+
+
+static void
+test_dismiss_mark_read_clear_and_dnd()
+{
+	NotificationHistoryStore store(10);
+	int64 a = store.Record(make_entry("Mail", "M1", "B1", "app/mail", "", 100));
+	int64 b = store.Record(make_entry("Tracker", "T1", "B2", "app/trak", "", 200));
+	store.Record(make_entry("Mail", "M2", "B3", "app/mail", "", 300));
+
+	CHECK(store.UnreadCount() == 3, "3 unread before mark-read");
+	store.MarkAllRead();
+	CHECK(store.UnreadCount() == 0, "0 unread after MarkAllRead");
+
+	// Dismiss by ID
+	CHECK(store.DismissByID(b), "DismissByID removes existing item");
+	CHECK(!store.DismissByID(b), "DismissByID returns false on missing item");
+	CHECK(store.Count() == 2, "count decremented to 2");
+
+	// Dismiss by group
+	size_t removed = store.DismissByGroup("Mail");
+	CHECK(removed == 2, "DismissByGroup removes both Mail items");
+	CHECK(store.Count() == 0, "store empty after group dismissal");
+
+	// Restore + monotonic NextID + DND toggle + Clear
+	store.SetDnd(true);
+	CHECK(store.IsDnd(), "DND enabled");
+
+	NotificationHistoryEntry restored = make_entry("Net", "Up", "Connected", "app/net", "", 500);
+	restored.id = 42;
+	restored.read = true;
+	store.RestoreEntry(restored);
+	CHECK(store.Count() == 1, "RestoreEntry inserts persisted entry");
+	CHECK(store.UnreadCount() == 0, "restored read entry stays read");
+	int64 afterRestore = store.Record(make_entry("Net", "Down", "Lost", "app/net", "", 600));
+	CHECK(afterRestore > 42, "NextID advances past restored max ID");
+	CHECK(store.UnreadCount() == 1, "new entry increments unread count");
+
+	store.Clear();
+	CHECK(store.Count() == 0 && store.UnreadCount() == 0, "Clear empties store");
+	CHECK(store.IsDnd(), "Clear preserves DND setting");
+	(void)a;
+}
+
+
+#ifndef NOTIFICATION_HISTORY_HOST_TEST
+static void
+test_live_notification_server_ipc()
+{
+	BApplication app("application/x-vnd.Renku-NotificationHistoryTest");
+	BMessenger server(kNotificationServerSignature);
+	if (!server.IsValid()) {
+		fprintf(stderr, "SKIP live IPC test: notification_server not running\n");
+		return;
+	}
+
+	// Snapshot original DND state
+	BMessage getDnd(kNotificationGetDnd);
+	BMessage dndReply;
+	if (server.SendMessage(&getDnd, &dndReply, 2000000, 2000000) != B_OK) {
+		fprintf(stderr, "SKIP live IPC test: notification_server did not reply\n");
+		return;
+	}
+	bool origDnd = false;
+	dndReply.FindBool("dnd", &origDnd);
+
+	// Enable DND so test notification is suppressed visually but still recorded
+	BMessage setDnd(kNotificationSetDnd);
+	setDnd.AddBool("dnd", true);
+	BMessage reply;
+	CHECK(server.SendMessage(&setDnd, &reply, 2000000, 2000000) == B_OK,
+		"live SetDnd(true) replies B_OK");
+
+	// Send a test notification while DND is active
+	BNotification notif(B_INFORMATION_NOTIFICATION);
+	notif.SetGroup("RenkuTest");
+	notif.SetTitle("History Test");
+	notif.SetContent("Recorded under DND");
+	notif.SetMessageID("renku-history-test-1");
+	CHECK(notif.Send() == B_OK, "BNotification::Send succeeds under DND");
+
+	// Query history and verify entry is recorded & DND is true
+	BMessage getHist(kNotificationGetHistory);
+	BMessage histReply;
+	CHECK(server.SendMessage(&getHist, &histReply, 2000000, 2000000) == B_OK,
+		"live GetHistory replies B_OK");
+	bool curDnd = false;
+	CHECK(histReply.FindBool("dnd", &curDnd) == B_OK && curDnd,
+		"GetHistory reports dnd=true");
+
+	int64 foundID = -1;
+	BMessage entryMsg;
+	for (int32 i = 0; histReply.FindMessage("entry", i, &entryMsg) == B_OK; ++i) {
+		const char* mid = NULL;
+		if (entryMsg.FindString("message_id", &mid) == B_OK
+			&& strcmp(mid, "renku-history-test-1") == 0) {
+			entryMsg.FindInt64("id", &foundID);
+			break;
+		}
+	}
+	CHECK(foundID > 0, "DND-suppressed notification recorded in persistent history");
+
+	// Mark read & dismiss our test entry cleanly
+	BMessage markRead(kNotificationMarkRead);
+	server.SendMessage(&markRead, &reply, 2000000, 2000000);
+
+	if (foundID > 0) {
+		BMessage dismiss(kNotificationDismissEntry);
+		dismiss.AddInt64("id", foundID);
+		BMessage disReply;
+		CHECK(server.SendMessage(&dismiss, &disReply, 2000000, 2000000) == B_OK,
+			"DismissByID succeeds for test entry");
+	}
+
+	// Restore original DND
+	BMessage restoreDnd(kNotificationSetDnd);
+	restoreDnd.AddBool("dnd", origDnd);
+	server.SendMessage(&restoreDnd, &reply, 2000000, 2000000);
+}
+#endif
+
+
+int
+main(int argc, char** argv)
+{
+	test_ring_buffer_ordering_and_eviction();
+	test_message_id_deduplication_and_group_normalization();
+	test_dismiss_mark_read_clear_and_dnd();
+
+#ifndef NOTIFICATION_HISTORY_HOST_TEST
+	if (argc > 1 && strcmp(argv[1], "--live") == 0)
+		test_live_notification_server_ipc();
+#else
+	(void)argc;
+	(void)argv;
+#endif
+
+	if (sFailures != 0) {
+		fprintf(stderr, "NotificationHistoryTest: %d failure(s)\n", sFailures);
+		return 1;
+	}
+	printf("NotificationHistoryTest: ALL PASSED\n");
+	return 0;
+}

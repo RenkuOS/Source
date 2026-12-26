@@ -15,6 +15,15 @@
 
 // Messages
 const uint32 kNotificationMessage = 'nssm';
+const uint32 kNotificationGetHistory = 'nghi';
+const uint32 kNotificationDismissEntry = 'ndis';
+const uint32 kNotificationClearHistory = 'nclr';
+const uint32 kNotificationMarkRead = 'nmrd';
+const uint32 kNotificationGetDnd = 'ngdn';
+const uint32 kNotificationSetDnd = 'nsdn';
+const uint32 kNotificationSubscribe = 'nsub';
+const uint32 kNotificationUnsubscribe = 'nuns';
+const uint32 kNotificationStateChanged = 'nsch';
 
 // Settings constants
 extern const char* kSettingsFile;
