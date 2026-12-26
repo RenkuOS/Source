@@ -6,6 +6,7 @@ UsePrivateSystemHeaders ;
 SimpleTest hook_test : hook_test.cpp ;
 SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
 SimpleTest preload_missing_test : preload_missing_test.c ;
+SimpleTest long_link_test : long_link_test.cpp ;
 
 # thread_local objects of a library that is dlclose()d before the thread that
 # has them exits. The two copies of the module must be next to the program,
