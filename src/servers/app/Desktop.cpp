@@ -465,7 +465,10 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fFocus(NULL),
 	fFront(NULL),
 	fBack(NULL),
-	fKeepWindowPreviews(0)
+	fKeepWindowPreviews(0),
+	fAppearanceScheduleSem(-1),
+	fAppearanceScheduleThread(-1),
+	fAppearanceScheduleQuit(0)
 {
 	memset(fLastWorkspaceFocus, 0, sizeof(fLastWorkspaceFocus));
 
@@ -490,6 +493,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 
 Desktop::~Desktop()
 {
+	_StopAppearanceScheduler();
+
 	// its thread uses the desktop
 	fCompositor.Unset();
 
@@ -531,7 +536,7 @@ Desktop::Init()
 	appearance_mode initialMode = B_APPEARANCE_LIGHT;
 	fSettings->GetAppearanceSettings(&initialMode, NULL, NULL);
 	if (initialMode == B_APPEARANCE_AUTO)
-		_ApplyInitialAutoAppearance();
+		_ApplyAutoAppearance(false);
 
 	for (int32 i = 0; i < kMaxWorkspaces; i++) {
 		_Windows(i).SetIndex(i);
@@ -672,6 +677,8 @@ Desktop::Init()
 		// this will set the default cursor
 
 	fVirtualScreen.HWInterface()->SetCursorVisible(true);
+
+	_StartAppearanceScheduler();
 
 	return B_OK;
 }
@@ -2654,6 +2661,7 @@ Desktop::SetDisplaySuspended(bool suspended)
 	}
 
 	Redraw();
+	_WakeAppearanceScheduler();
 	return B_OK;
 }
 
@@ -3789,24 +3797,36 @@ Desktop::_ApplyPaletteLocked(LockedDesktopSettings& settings, bool dark,
 
 
 void
-Desktop::_ApplyInitialAutoAppearance()
+Desktop::_ApplyAutoAppearance(bool broadcast)
 {
-	LockedDesktopSettings settings(this);
-	appearance_mode curMode = B_APPEARANCE_LIGHT;
-	rgb_color curAccent = BPrivate::AppearanceTheme::DefaultAccent();
-	appearance_schedule curSched = BPrivate::AppearanceTheme::DefaultSchedule();
-	settings.GetAppearanceSettings(&curMode, &curAccent, &curSched);
-	bool dark = BPrivate::AppearanceTheme::ResolveEffectiveDark(curMode,
-		curSched, current_local_hour());
+	BMessage colors;
+	ArrayDeleter<bool> changed;
+	bool applied = false;
 
-	rgb_color bg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
-	rgb_color fg = settings.UIColor(B_PANEL_TEXT_COLOR);
-	bool valid = bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR;
-	if (!valid || (fg.Brightness() > bg.Brightness()) != dark) {
-		BMessage colors;
-		ArrayDeleter<bool> unused;
-		_ApplyPaletteLocked(settings, dark, curAccent, colors, unused, false);
+	{
+		LockedDesktopSettings settings(this);
+		appearance_mode curMode = B_APPEARANCE_LIGHT;
+		rgb_color curAccent = BPrivate::AppearanceTheme::DefaultAccent();
+		appearance_schedule curSched
+			= BPrivate::AppearanceTheme::DefaultSchedule();
+		settings.GetAppearanceSettings(&curMode, &curAccent, &curSched);
+		if (curMode != B_APPEARANCE_AUTO)
+			return;
+
+		bool dark = BPrivate::AppearanceTheme::ResolveEffectiveDark(curMode,
+			curSched, current_local_hour());
+
+		rgb_color bg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
+		rgb_color fg = settings.UIColor(B_PANEL_TEXT_COLOR);
+		bool valid = bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR;
+		if (!valid || (fg.Brightness() > bg.Brightness()) != dark) {
+			applied = _ApplyPaletteLocked(settings, dark, curAccent, colors,
+				changed, broadcast);
+		}
 	}
+
+	if (applied && broadcast && changed.IsSet())
+		_NotifyColorChanges(colors, changed.Get());
 }
 
 
@@ -3855,7 +3875,108 @@ Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
 	if (applied && changed.IsSet())
 		_NotifyColorChanges(colors, changed.Get());
 
+	_WakeAppearanceScheduler();
 	return B_OK;
+}
+
+
+void
+Desktop::_StartAppearanceScheduler()
+{
+	if (fAppearanceScheduleThread >= 0)
+		return;
+
+	atomic_set(&fAppearanceScheduleQuit, 0);
+	fAppearanceScheduleSem = create_sem(0, "appearance schedule");
+	if (fAppearanceScheduleSem < 0)
+		return;
+
+	fAppearanceScheduleThread = spawn_thread(_AppearanceScheduleThread,
+		"appearance schedule", B_LOW_PRIORITY, this);
+	if (fAppearanceScheduleThread >= 0) {
+		resume_thread(fAppearanceScheduleThread);
+	} else {
+		delete_sem(fAppearanceScheduleSem);
+		fAppearanceScheduleSem = -1;
+	}
+}
+
+
+void
+Desktop::_StopAppearanceScheduler()
+{
+	atomic_set(&fAppearanceScheduleQuit, 1);
+	if (fAppearanceScheduleSem >= 0) {
+		delete_sem(fAppearanceScheduleSem);
+		fAppearanceScheduleSem = -1;
+	}
+	if (fAppearanceScheduleThread >= 0) {
+		status_t unused;
+		wait_for_thread(fAppearanceScheduleThread, &unused);
+		fAppearanceScheduleThread = -1;
+	}
+}
+
+
+void
+Desktop::_WakeAppearanceScheduler()
+{
+	if (fAppearanceScheduleSem < 0)
+		return;
+
+	int32 count = 0;
+	if (get_sem_count(fAppearanceScheduleSem, &count) == B_OK && count < 1)
+		release_sem_etc(fAppearanceScheduleSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+/*static*/ status_t
+Desktop::_AppearanceScheduleThread(void* cookie)
+{
+	static_cast<Desktop*>(cookie)->_AppearanceScheduleLoop();
+	return B_OK;
+}
+
+
+void
+Desktop::_AppearanceScheduleLoop()
+{
+	while (atomic_get(&fAppearanceScheduleQuit) == 0) {
+		appearance_mode mode = B_APPEARANCE_LIGHT;
+		appearance_schedule schedule
+			= BPrivate::AppearanceTheme::DefaultSchedule();
+		{
+			DesktopSettings settings(this);
+			settings.GetAppearanceSettings(&mode, NULL, &schedule);
+		}
+
+		bigtime_t timeout = B_INFINITE_TIMEOUT;
+		uint32 flags = 0;
+		if (mode == B_APPEARANCE_AUTO) {
+			time_t now = time(NULL);
+			struct tm localTime;
+			if (localtime_r(&now, &localTime) != NULL) {
+				int64 waitUs
+					= BPrivate::AppearanceTheme::AutoSchedulerWaitMicroseconds(
+						mode, schedule, localTime.tm_hour, localTime.tm_min,
+						localTime.tm_sec);
+				if (waitUs > 0) {
+					timeout = waitUs;
+					flags = B_RELATIVE_TIMEOUT;
+				}
+			}
+		}
+
+		status_t status = acquire_sem_etc(fAppearanceScheduleSem, 1,
+			flags, timeout);
+		if (atomic_get(&fAppearanceScheduleQuit) != 0
+			|| status == B_BAD_SEM_ID) {
+			break;
+		}
+
+		if (status == B_TIMED_OUT || status == B_OK)
+			_ApplyAutoAppearance(true);
+	}
 }
 
 

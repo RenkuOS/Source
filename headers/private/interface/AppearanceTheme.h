@@ -113,6 +113,59 @@ static inline bool ResolveEffectiveDark(appearance_mode mode,
 		|| (mode == B_APPEARANCE_AUTO && IsDarkAtHour(s, localHour));
 }
 
+/*!	Returns seconds from (localHour:localMinute:localSecond) until the next
+	Light<->Dark schedule transition, or 0 if start == end.
+*/
+static inline int32 SecondsUntilNextTransition(const appearance_schedule& s,
+	int32 localHour, int32 localMinute, int32 localSecond)
+{
+	int32 start = (int32)(s.dark_start_hour % 24);
+	int32 end = (int32)(s.dark_end_hour % 24);
+	if (start == end)
+		return 0;
+
+	int32 hour = ((localHour % 24) + 24) % 24;
+	int32 minute = ((localMinute % 60) + 60) % 60;
+	int32 second = ((localSecond % 60) + 60) % 60;
+	int32 nowSec = hour * 3600 + minute * 60 + second;
+	int32 daySec = 24 * 3600;
+
+	int32 toStart = start * 3600 - nowSec;
+	if (toStart <= 0)
+		toStart += daySec;
+	int32 toEnd = end * 3600 - nowSec;
+	if (toEnd <= 0)
+		toEnd += daySec;
+
+	return toStart < toEnd ? toStart : toEnd;
+}
+
+static const int32 kAutoSchedulerMaxSleepSeconds = 3600;
+
+/*!	Computes the scheduler wait duration in microseconds for `mode` and `s` at
+	local time (hour:minute:second). Returns -1 (block indefinitely) when Auto
+	mode is inactive or start == end. Otherwise wakes 1 second past the next
+	transition boundary, capped at 1 hour for DST/timezone/NTP clock jumps.
+*/
+static inline int64 AutoSchedulerWaitMicroseconds(appearance_mode mode,
+	const appearance_schedule& s, int32 localHour, int32 localMinute,
+	int32 localSecond)
+{
+	if (mode != B_APPEARANCE_AUTO)
+		return -1;
+
+	int32 secUntil = SecondsUntilNextTransition(s, localHour, localMinute,
+		localSecond);
+	if (secUntil <= 0)
+		return -1;
+
+	int32 sleepSec = secUntil + 1;
+	if (sleepSec > kAutoSchedulerMaxSleepSeconds)
+		sleepSec = kAutoSchedulerMaxSleepSeconds;
+
+	return (int64)sleepSec * (int64)1000000;
+}
+
 static inline double _LinearizeChannel(uint8 channel)
 {
 	double s = (double)channel / 255.0;

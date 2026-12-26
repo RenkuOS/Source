@@ -11,7 +11,7 @@
 
 #ifdef APPEARANCE_THEME_HOST_TEST
 #include <stdint.h>
-typedef int32_t int32; typedef uint8_t uint8; typedef uint32_t uint32; typedef int32 status_t;
+typedef int32_t int32; typedef int64_t int64; typedef uint8_t uint8; typedef uint32_t uint32; typedef int32 status_t;
 enum { B_OK = 0, B_BAD_VALUE = -2147483643 };
 struct rgb_color { uint8 red, green, blue, alpha; };
 static inline bool operator==(const rgb_color& a, const rgb_color& b)
@@ -145,6 +145,23 @@ test_schedule_and_modes()
 		FormatScheduleHour(kHours[i].h, buf, sizeof(buf));
 		CHECK(strcmp(buf, kHours[i].s) == 0, "format schedule hour");
 	}
+
+	// Transition timing and Auto scheduler wait durations
+	CHECK(SecondsUntilNextTransition(overnight, 18, 30, 0) == 1800
+		&& SecondsUntilNextTransition(overnight, 23, 59, 30) == 7 * 3600 + 30
+		&& SecondsUntilNextTransition(overnight, 6, 59, 59) == 1
+		&& SecondsUntilNextTransition(overnight, 19, 0, 0) == 12 * 3600
+		&& SecondsUntilNextTransition(empty, 10, 0, 0) == 0,
+		"next transition seconds");
+	CHECK(AutoSchedulerWaitMicroseconds(B_APPEARANCE_LIGHT, overnight, 18, 59, 59) == -1
+		&& AutoSchedulerWaitMicroseconds(B_APPEARANCE_DARK, overnight, 6, 59, 59) == -1
+		&& AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, empty, 10, 0, 0) == -1
+		&& AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 18, 59, 59) == 2000000LL
+		&& AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 6, 59, 50) == 11000000LL
+		&& AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 18, 55, 0) == 301000000LL
+		&& AutoSchedulerWaitMicroseconds(B_APPEARANCE_AUTO, overnight, 12, 0, 0)
+			== (int64)kAutoSchedulerMaxSleepSeconds * 1000000LL,
+		"auto scheduler wait microseconds");
 }
 
 #ifndef APPEARANCE_THEME_HOST_TEST
