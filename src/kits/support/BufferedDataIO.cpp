@@ -110,6 +110,13 @@ BBufferedDataIO::Read(void* buffer, size_t size)
 
 	TRACE("%p::Read(size %lu)\n", this, size);
 
+	if (fDirty) {
+		// The buffer holds data still to be written, not data to read.
+		status_t status = Flush();
+		if (status != B_OK)
+			return status;
+	}
+
 	size_t bytesRead = 0;
 
 	if (fSize > 0) {
