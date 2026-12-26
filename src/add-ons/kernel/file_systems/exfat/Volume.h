@@ -2,6 +2,7 @@
  * Copyright 2008-2010, Axel Dörfler, axeld@pinc-software.de.
  * Copyright 2011, Jérôme Duval, korli@users.berlios.de.
  * Copyright 2014 Haiku, Inc. All rights reserved.
+ * Copyright 2026 R5OS Contributors.
  *
  * Distributed under the terms of the MIT License.
  *
@@ -15,6 +16,7 @@
 
 
 #include "exfat.h"
+#include "exfat_update.h"
 #include "system_dependencies.h"
 
 
@@ -27,6 +29,10 @@ struct node {
 	struct node_key key;
 	ino_t ino;
 	ino_t parent;
+	uint32 dir_cluster;
+	uint64 dir_length;
+	uint8 dir_flags;
+	bool dir_root;
 	SplayTreeLink<struct node> nodeTreeLink;
 	SplayTreeLink<struct node> inoTreeLink;
 };
@@ -104,7 +110,8 @@ public:
 
 			bool				IsValidSuperBlock();
 			bool				IsReadOnly() const
-								{ return (fFlags & VOLUME_READ_ONLY) != 0; }
+								{ return (atomic_get((int32*)&fFlags)
+									& VOLUME_READ_ONLY) != 0; }
 
 			Inode*				RootNode() const { return fRootNode; }
 			int					Device() const { return fDevice; }
@@ -139,8 +146,30 @@ public:
 			Inode *				FindInode(cluster_t cluster);
 			cluster_t			NextCluster(cluster_t cluster);
 			ino_t				GetIno(cluster_t cluster, uint32 offset,
-									ino_t parent);
-			struct node_key*	GetNode(ino_t ino, ino_t &parent);
+									ino_t parent, uint32 dirCluster = 0,
+									uint64 dirLength = 0, uint8 dirFlags = 0,
+									bool dirRoot = false);
+			bool				GetNode(ino_t ino, struct node_key& key,
+									ino_t& parent, uint32& dirCluster,
+									uint64& dirLength, uint8& dirFlags,
+									bool& dirRoot);
+			void				SetDir(ino_t ino, uint32 dirCluster,
+									uint64 dirLength, uint8 dirFlags,
+									bool dirRoot);
+			exfat_store*		Store() { return &fStore; }
+			exfat_disk*			Disk() { return &fDisk; }
+			mutex*				AllocLock() { return &fAllocLock; }
+			status_t			MoveNode(ino_t ino, cluster_t cluster,
+									uint32 offset, ino_t parent);
+			void				ForgetIno(ino_t ino);
+			void				MarkReadOnly();
+			uint64				ChainBytes(cluster_t start);
+			status_t			FinishMount();
+			status_t			SyncDisk(bool unmounting = false);
+			status_t			SyncOpenInodes();
+			status_t			FlushDrive();
+			void				RegisterInode(Inode* inode);
+			void				UnregisterInode(Inode* inode);
 private:
 			ino_t				_NextID() { return fNextId++; }
 
@@ -150,7 +179,7 @@ private:
 			exfat_super_block	fSuperBlock;
 			char				fName[B_FILE_NAME_LENGTH];
 
-			uint16				fFlags;
+			int32				fFlags;
 			uint32				fBlockSize;
 			uint32				fEntriesPerBlock;
 			Inode*				fRootNode;
@@ -161,6 +190,9 @@ private:
 			InodesClusterTree*	fInodesClusterTree;
 			NodeTree			fNodeTree;
 			InoTree				fInoTree;
+			mutex				fAllocLock;
+			exfat_store			fStore;
+			exfat_disk			fDisk;
 };
 
 #endif	// VOLUME_H
