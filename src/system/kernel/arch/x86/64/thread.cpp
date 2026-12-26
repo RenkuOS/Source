@@ -748,6 +748,16 @@ arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	frame.sp = stackTop;
 	frame.ss = USER_DATA_SELECTOR;
 
+	// A new program starts with the default x87 control word and MXCSR.
+	// exec() reuses this thread, which may have changed them, and a child
+	// created by fork() has its parent's. fork() children do not come
+	// through here: they return through arch_restore_fork_frame(), which
+	// restores the parent's values.
+	const uint16 initialControl = 0x037f;
+	const uint32 initialMxcsr = 0x1f80;
+	asm volatile("fldcw %0" : : "m" (initialControl));
+	asm volatile("ldmxcsr %0" : : "m" (initialMxcsr));
+
 	// Return to userland. Never returns.
 	x86_initial_return_to_userland(thread, &frame);
 
@@ -824,6 +834,15 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 		memcpy((void*)&fpu, gInitialState.user_fpu_state, userFPUSaveLength);
 		asm volatile("fnstcw %0" : "=m" (fpu.fp_fxsave.control));
 		asm volatile("stmxcsr %0" : "=m" (fpu.fp_fxsave.mxcsr));
+		// XSAVEC may clear a component's bit in xstate_bv when that
+		// component is in its initial state, and gInitialState was saved
+		// right after FNINIT. XRSTOR ignores a component whose bit is
+		// clear and loads its initial state, which would drop the control
+		// word and MXCSR stored above. Mark x87 and SSE as present.
+		if ((gHasXsave || gHasXsavec)
+			&& userFPUSaveLength > offsetof(savefpu, fp_xstate)) {
+			fpu.fp_xstate.bv |= 0x3;
+		}
 	}
 
 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fault_address = x86_read_cr2();
