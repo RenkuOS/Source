@@ -668,7 +668,7 @@ clean_aperture(const HEIFProperty* clap, uint32 width, uint32 height,
 }
 
 
-status_t
+void
 apply_clean_aperture(const HEIFProperty* clap, Image& image)
 {
 	uint32 left;
@@ -677,19 +677,17 @@ apply_clean_aperture(const HEIFProperty* clap, Image& image)
 	uint32 height;
 	if (!clean_aperture(clap, image.width, image.height, &left, &top, &width,
 			&height)) {
-		return B_OK;
+		return;
 	}
-	Image cropped;
-	if (!cropped.Allocate(width, height, image.channels))
-		return B_NO_MEMORY;
+	// in place: no row moves to a later position
 	for (uint32 y = 0; y < height; y++) {
-		memcpy(cropped.bits + (size_t)y * width * image.channels,
+		memmove(image.bits + (size_t)y * width * image.channels,
 			image.bits + ((size_t)(top + y) * image.width + left)
 				* image.channels,
 			(size_t)width * image.channels);
 	}
-	image.Swap(cropped);
-	return B_OK;
+	image.width = width;
+	image.height = height;
 }
 
 
@@ -825,23 +823,32 @@ decode_heic(const uint8* data, size_t size, HEICImage& image)
 	const HEIFItem* alpha = alpha_item(reader, primary);
 	uint32 alphaWidth;
 	uint32 alphaHeight;
-	if (alpha != NULL
-		&& image_size(reader, alpha, &alphaWidth, &alphaHeight) == B_OK
-		&& alphaWidth == width && alphaHeight == height) {
+	if (alpha != NULL)
+		status = image_size(reader, alpha, &alphaWidth, &alphaHeight);
+	if (status == B_NO_MEMORY)
+		return status;
+	if (alpha != NULL && status == B_OK && alphaWidth == width
+		&& alphaHeight == height) {
 		Image plane;
-		if (plane.Allocate(width, height, 1)
-			&& decode_image(reader, alpha, size, plane) == B_OK) {
+		if (!plane.Allocate(width, height, 1))
+			return B_NO_MEMORY;
+		status = decode_image(reader, alpha, size, plane);
+		if (status == B_NO_MEMORY)
+			return status;
+		// without a usable alpha plane, the image is opaque
+		if (status == B_OK) {
 			for (size_t i = 0; i < (size_t)width * height; i++)
 				image.bits[i * 4 + 3] = plane.bits[i];
 		}
 	}
+	status = B_OK;
 
 	// the transformations, in the order of the item's properties
 	const HEIFProperty* property;
 	for (uint32 i = 0; (property = reader.PropertyAt(primary, i)) != NULL;
 			i++) {
 		if (property->type == HEIF_FOURCC('c', 'l', 'a', 'p'))
-			status = apply_clean_aperture(property, image);
+			apply_clean_aperture(property, image);
 		else if (property->type == HEIF_FOURCC('i', 'r', 'o', 't'))
 			status = apply_rotation(property, image);
 		else if (property->type == HEIF_FOURCC('i', 'm', 'i', 'r'))
