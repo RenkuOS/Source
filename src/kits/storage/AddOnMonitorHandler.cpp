@@ -623,14 +623,6 @@ AddOnMonitorHandler::_FindEntry(const char* name, const EntryList& list,
 
 
 bool
-AddOnMonitorHandler::_HasEntry(const node_ref& entry, EntryList& list) const
-{
-	EntryList::iterator it = list.begin();
-	return _FindEntry(entry, list, it);
-}
-
-
-bool
 AddOnMonitorHandler::_HasEntry(const char* name, EntryList& list) const
 {
 	EntryList::iterator it = list.begin();

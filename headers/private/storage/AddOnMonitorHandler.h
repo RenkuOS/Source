@@ -93,8 +93,6 @@ private:
 									const EntryList& list,
 									EntryList::iterator& it) const;
 
-			bool				_HasEntry(const node_ref& entry,
-									EntryList& list) const;
 			bool				_HasEntry(const char* name,
 									EntryList& list) const;
 
