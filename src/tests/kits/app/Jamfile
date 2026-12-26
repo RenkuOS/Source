@@ -17,6 +17,7 @@ local architecture = $(TARGET_PACKAGING_ARCH) ;
 local messageSourceFiles =
 	MessageTest.cpp 
 	MessageSpeedTest.cpp
+	MessageUnflattenTest.cpp
 ;
 local rosterSourceFiles =
 	RosterBroadcastTest.cpp

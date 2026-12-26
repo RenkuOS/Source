@@ -21,9 +21,11 @@
 
 #include <mime/Database.h>
 #include <mime/DatabaseLocation.h>
+#include <mime/AssociatedTypes.h>
 #include <mime/InstalledTypes.h>
 #include <mime/MimeSniffer.h>
 #include <mime/SnifferRules.h>
+#include <mime/SupportingApps.h>
 #include <mime/TextSnifferAddon.h>
 #include <mime/database_support.h>
 
@@ -113,6 +115,8 @@ class MimeDatabaseTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(FailedParse_Parser_DoesNotLeak);
 	CPPUNIT_TEST(ReplacedRule_SnifferRules_DoesNotLeak);
 	CPPUNIT_TEST(TypesWithoutRule_SnifferRules_DoesNotLeak);
+	CPPUNIT_TEST(UnknownExtensions_AssociatedTypes_DoesNotGrow);
+	CPPUNIT_TEST(UnknownTypes_SupportingApps_DoesNotGrow);
 	CPPUNIT_TEST(Utf8LastWord_TextSniffer_FindsSubtype);
 	CPPUNIT_TEST(OnlySpaces_TextSniffer_ReturnsPlainText);
 	CPPUNIT_TEST(BinaryAfter64KiB_TextSniffer_ReturnsText);
@@ -384,6 +388,46 @@ public:
 		size_t before = _MemoryInUse();
 		for (int32 i = 0; i < 400; i++)
 			_BuildRuleList();
+		_AssertNoGrowth(before);
+	}
+
+	void UnknownExtensions_AssociatedTypes_DoesNotGrow()
+	{
+		// Looking up an extension added it to the table.
+		AssociatedTypes associatedTypes(fLocation, NULL);
+		BString result;
+		BMessage types;
+		CPPUNIT_ASSERT(associatedTypes.GuessMimeType("file.x", &result)
+			!= B_OK);
+
+		size_t before = _MemoryInUse();
+		for (int32 i = 0; i < 50000; i++) {
+			BString name;
+			name.SetToFormat("file.unknown-extension-%" B_PRId32, i);
+			CPPUNIT_ASSERT(associatedTypes.GuessMimeType(name, &result)
+				!= B_OK);
+			CPPUNIT_ASSERT_EQUAL(B_OK, associatedTypes.GetAssociatedTypes(
+				name.String() + 5, &types));
+			CPPUNIT_ASSERT(types.IsEmpty());
+		}
+		_AssertNoGrowth(before);
+	}
+
+	void UnknownTypes_SupportingApps_DoesNotGrow()
+	{
+		// Looking up a type added it to the table.
+		SupportingApps supportingApps(fLocation);
+		BMessage apps;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			supportingApps.GetSupportingApps("text/plain", &apps));
+
+		size_t before = _MemoryInUse();
+		for (int32 i = 0; i < 50000; i++) {
+			BString type;
+			type.SetToFormat("application/x-unknown-type-%" B_PRId32, i);
+			CPPUNIT_ASSERT_EQUAL(B_OK,
+				supportingApps.GetSupportingApps(type, &apps));
+		}
 		_AssertNoGrowth(before);
 	}
 
