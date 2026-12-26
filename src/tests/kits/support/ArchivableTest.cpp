@@ -386,6 +386,8 @@ public:
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
 		CPPUNIT_ASSERT_EQUAL(B_NAME_NOT_FOUND, id);
+		// the add-on loaded to look for the class must not stay loaded
+		CPPUNIT_ASSERT(!IsRemoteLibLoaded());
 	}
 
 	void InstantiateObject_LocalClass_ReturnsInstance()
@@ -502,6 +504,17 @@ public:
 	}
 
 private:
+	bool IsRemoteLibLoaded()
+	{
+		image_info info;
+		int32 cookie = 0;
+		while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+			if (strstr(info.name, "libsupporttest_RemoteTestObject") != NULL)
+				return true;
+		}
+		return false;
+	}
+
 	void LoadAddon()
 	{
 		if (fAddonId > 0)
