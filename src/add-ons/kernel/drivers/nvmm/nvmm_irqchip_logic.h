@@ -57,6 +57,9 @@ nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 #define NVMM_VLAPIC_REG_LVT_LINT1	0x0360U
 #define NVMM_VLAPIC_REG_LVT_ERROR	0x0370U
 
+/* Floor host LAPIC timer period at 300 us (~3.3 kHz) to prevent timer storms. */
+#define NVMM_VLAPIC_MIN_PERIOD_US	300U
+
 #define NVMM_VLAPIC_VER_RESET		0x00050014U
 #define NVMM_VLAPIC_DFR_RESET		0xFFFFFFFFU
 #define NVMM_VLAPIC_SVR_RESET		0x000000FFU
@@ -197,6 +200,31 @@ nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
 	uint64_t rem_r = ((r * 1000ULL) / div) % tmict;
 	uint64_t mod_ticks = (rem_q + rem_r) % tmict;
 	return (uint32_t)((uint64_t)tmict - mod_ticks);
+}
+
+/* True if an xAPIC register offset is read-only or beyond 0x3FF. */
+static inline bool
+nvmm_vlapic_reg_is_readonly(uint32_t offset)
+{
+	if (offset == NVMM_VLAPIC_REG_ID || offset == NVMM_VLAPIC_REG_VER
+	    || offset == 0x0090U /* APR */ || offset == 0x00A0U /* PPR */
+	    || offset == 0x00C0U /* RRD */ || offset == 0x0390U /* TMCCT */) {
+		return true;
+	}
+	/* ISR (0x100..0x17F), TMR (0x180..0x1FF), IRR (0x200..0x27F) */
+	if (offset >= 0x0100U && offset < 0x0280U)
+		return true;
+	return offset >= 0x0400U;
+}
+
+/* Clamped host timer period (us) for a 1 GHz APIC bus clock. */
+static inline uint64_t
+nvmm_vlapic_timer_period_us(uint32_t tmict, uint32_t divisor)
+{
+	uint64_t div = (divisor == 0U) ? 1U : (uint64_t)divisor;
+	uint64_t period_us = ((uint64_t)tmict * div) / 1000ULL;
+	return (period_us < NVMM_VLAPIC_MIN_PERIOD_US)
+	    ? NVMM_VLAPIC_MIN_PERIOD_US : period_us;
 }
 
 /* =========================================================================
