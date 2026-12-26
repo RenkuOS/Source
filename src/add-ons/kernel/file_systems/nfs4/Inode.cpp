@@ -995,14 +995,24 @@ void
 Inode::PrepareDelegationRecall(bool truncate)
 {
 	rw_lock_write_lock(&fDelegationLock);
+	if (fDelegation == NULL) {
+		rw_lock_write_unlock(&fDelegationLock);
+		return;
+	}
 	fDelegation->MarkRecalled();
+	Delegation* delegation = fDelegation;
 	rw_lock_write_unlock(&fDelegationLock);
 
-	ReadLocker _(fDelegationLock);
-	if (fDelegation == NULL)
-		return;
-
-	fDelegation->PrepareGiveUp(truncate);
+	// The flush must not be performed with fDelegationLock held: the
+	// write-out is carried out by the work queue thread, which has to
+	// acquire fDelegationLock itself in WriteDirect(). Since rw_locks
+	// block new readers as soon as a writer queues up (e.g. a concurrent
+	// recall of the same file), the lock holder would end up waiting for
+	// an io operation that can never even start - a circular wait and a
+	// deadlock. The delegation object cannot be freed concurrently here:
+	// the DelegationRecall job that eventually deletes it is only enqueued
+	// after this function returns.
+	delegation->PrepareGiveUp(truncate);
 
 	return;
 }
