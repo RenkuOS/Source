@@ -1755,7 +1755,7 @@ BString::IReplace(const char* replaceThis, const char* withThis,
 	int32 maxReplaceCount, int32 fromOffset)
 {
 	if (replaceThis == NULL || maxReplaceCount <= 0
-		|| FindFirst(replaceThis) < 0)
+		|| IFindFirst(replaceThis) < 0)
 		return *this;
 
 	if (_MakeWritable() != B_OK)
@@ -2398,13 +2398,19 @@ char*
 BString::_OpenAtBy(int32 offset, int32 length)
 {
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return NULL;
 
 	if (_MakeWritable() != B_OK)
 		return NULL;
 
+	// grow first: the moved tail ends past the old buffer
+	if (_Resize(oldLength + length) == NULL)
+		return NULL;
+
 	memmove(fPrivateData + offset + length, fPrivateData + offset,
 		oldLength - offset);
-	return _Resize(oldLength + length);
+	return fPrivateData;
 }
 
 
@@ -2451,6 +2457,9 @@ bool
 BString::_DoAppend(const char* string, int32 length)
 {
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return false;
+
 	if (_MakeWritable(oldLength + length, true) == B_OK) {
 		strncpy(fPrivateData + oldLength, string, length);
 		return true;
@@ -2464,6 +2473,9 @@ BString::_DoPrepend(const char* string, int32 length)
 {
 	// TODO: this could be optimized (allocate a new buffer, use memcpy())
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return false;
+
 	if (_MakeWritable(oldLength + length, true) == B_OK) {
 		memmove(fPrivateData + length, fPrivateData, oldLength);
 		if (string && length)
@@ -2478,6 +2490,9 @@ bool
 BString::_DoInsert(const char* string, int32 offset, int32 length)
 {
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return false;
+
 	if (_MakeWritable(oldLength + length, true) == B_OK) {
 		memmove(fPrivateData + offset + length, fPrivateData + offset,
 			oldLength - offset);
@@ -2590,7 +2605,9 @@ BString::_DoCharacterEscape(const char* string, const char* setOfCharsToEscape,
 	}
 
 	uint32 count = positions.CountItems();
-	int32 newLength = length + count;
+	int64 newLength = (int64)length + count;
+	if (newLength > INT32_MAX)
+		return *this;
 	if (!newLength) {
 		_Resize(0);
 		return *this;
@@ -2677,7 +2694,9 @@ BString::_ReplaceAtPositions(const PosVect* positions, int32 searchLength,
 {
 	int32 length = Length();
 	uint32 count = positions->CountItems();
-	int32 newLength = length + count * (withLength - searchLength);
+	int64 newLength = length + (int64)count * (withLength - searchLength);
+	if (newLength > INT32_MAX)
+		return;
 	if (!newLength) {
 		_Resize(0);
 		return;
