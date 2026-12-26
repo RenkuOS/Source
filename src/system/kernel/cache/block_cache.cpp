@@ -1998,8 +1998,14 @@ block_cache::_GetUnusedBlock()
 	Writing it drops the cache lock. Meanwhile, others can find the block in
 	the hash and take it, and the unused list can change. So the block leaves
 	that list first, and holds a reference while it is written; then it is put
-	like any other block: back onto the unused list, unless someone else uses
-	it now. Iterators of the unused list must start over afterwards.
+	back onto the unused list, unless someone else uses it now. It goes back to
+	the head, where it came from, when the write succeeded and nobody used it
+	while the lock was dropped: the list is sorted by last access, and
+	RemoveUnusedBlocks() stops at the first block that is too young, so at the
+	tail it would not be freed in the same pass. A block whose write failed, or
+	that was used meanwhile, goes to the tail: a failed one would otherwise take
+	up the writes of a pass, and a young one would end the pass at once.
+	Iterators of the unused list must start over afterwards.
 	The cache must be write locked.
 */
 void
@@ -2011,10 +2017,32 @@ block_cache::_WriteUnusedBlock(cached_block* block)
 	unused_block_count--;
 	block->unused = false;
 	atomic_add(&block->ref_count, 1);
+	const int32 lastAccessed = block->last_accessed;
 
 	BlockWriter::WriteBlock(this, block);
 
-	put_cached_block(this, block, NULL);
+	if (block->is_dirty || block->last_accessed != lastAccessed) {
+		put_cached_block(this, block, NULL);
+		return;
+	}
+
+	// As put_cached_block(), but back at the head of the unused list
+	TB(Put(this, block));
+
+	if (--block->ref_count == 0 && block->transaction == NULL
+		&& block->previous_transaction == NULL) {
+		block->is_writing = false;
+
+		if (block->discard) {
+			RemoveBlock(block);
+		} else {
+			ASSERT(!block->unused);
+			ASSERT(block->original_data == NULL && block->parent_data == NULL);
+			block->unused = true;
+			unused_blocks.Add(block, false);
+			unused_block_count++;
+		}
+	}
 }
 
 
