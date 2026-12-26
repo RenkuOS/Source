@@ -112,7 +112,6 @@ public:
 			status_t			ArchiverLeaving(const BArchiver* archiver,
 									status_t err);
 
-			void				Acquire();
 			void				RegisterArchivable(
 									const BArchivable* archivable);
 
@@ -151,7 +150,6 @@ public:
 private:
 								~BUnarchiveManager();
 
-			status_t			_ExtractArchiveAt(int32 index);
 			int32				_IndexOf(const BArchivable* archivable);
 
 			struct ArchiveInfo;
