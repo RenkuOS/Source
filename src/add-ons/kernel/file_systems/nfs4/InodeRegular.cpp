@@ -503,7 +503,9 @@ Inode::Write(OpenFileCookie* cookie, off_t pos, const void* _buffer,
 	}
 
 	if ((cookie->fMode & O_NOCACHE) != 0) {
-		WriteDirect(cookie, pos, _buffer, _length);
+		status_t status = WriteDirect(cookie, pos, _buffer, _length);
+		if (status != B_OK)
+			return status;
 		Commit(cookie->fUid, cookie->fGid);
 	}
 
