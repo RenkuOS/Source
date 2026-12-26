@@ -147,7 +147,10 @@ HashedObjectCache::ReturnSlab(slab* _slab, uint32 flags)
 		// slab, in no list anymore, would still count as free objects, and
 		// object_cache_alloc() would loop forever looking for them
 
-	_ResizeHashTableIfNeeded(flags);
+	// Never wait for memory to shrink the table: this frees a slab, and the
+	// thread freeing may be the one memory waits for. Without a new table
+	// the old one stays.
+	_ResizeHashTableIfNeeded(flags | CACHE_DONT_WAIT_FOR_MEMORY);
 
 	Unlock();
 	FreeTrackingInfos(slab, flags);
