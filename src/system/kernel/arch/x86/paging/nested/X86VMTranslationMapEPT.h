@@ -62,6 +62,7 @@ private:
 
 	void (**fFlushCallback)(void*);
 	void* fFlushCallbackArg;
+	bool fHasADBits;
 };
 
 
