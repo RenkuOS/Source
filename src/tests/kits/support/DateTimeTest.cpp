@@ -13,10 +13,25 @@
 
 class DateTimeTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(DateTimeTest);
+	CPPUNIT_TEST(NotEqual_DiffersInDateOrTime);
 	CPPUNIT_TEST(SetToMinusOne_IsValidAndReturnsCorrectProperties);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
+	void NotEqual_DiffersInDateOrTime()
+	{
+		BDateTime a(BDate(2026, 12, 25), BTime(10, 0, 0));
+		BDateTime sameDay(BDate(2026, 12, 25), BTime(11, 0, 0));
+		BDateTime sameTime(BDate(2026, 12, 26), BTime(10, 0, 0));
+		BDateTime both(BDate(2026, 12, 26), BTime(11, 0, 0));
+
+		CPPUNIT_ASSERT(!(a != a));
+		CPPUNIT_ASSERT(a != sameDay);
+		CPPUNIT_ASSERT(a != sameTime);
+		CPPUNIT_ASSERT(a != both);
+		CPPUNIT_ASSERT(!(a == sameDay));
+	}
+
 	void SetToMinusOne_IsValidAndReturnsCorrectProperties()
 	{
 		BDateTime dateTime;
