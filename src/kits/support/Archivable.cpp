@@ -704,10 +704,6 @@ instantiate_object(BMessage* archive, image_id* _id)
 			return NULL;
 		}
 
-		// Save the image_id
-		if (_id != NULL)
-			*_id = addOn;
-
 		BString name = className;
 		for (int32 pass = 0; pass < 2; pass++) {
 			BString funcName;
@@ -726,9 +722,14 @@ instantiate_object(BMessage* archive, image_id* _id)
 		if (instantiationFunc == NULL) {
 			syslog(LOG_ERR, "instantiate_object failed: Failed to find exported "
 				"Instantiate static function for class %s.", className);
+			unload_add_on(addOn);
 			*status = B_NAME_NOT_FOUND;
 			return NULL;
 		}
+
+		// Save the image_id
+		if (_id != NULL)
+			*_id = addOn;
 	} else if (instantiationFunc == NULL) {
 		syslog(LOG_ERR, "instantiate_object failed: No signature specified "
 			"in archive, looking for class \"%s\".", className);
