@@ -47,6 +47,8 @@ UnitTestLib libsupporttest.so
 
 		StringListTest.cpp
 
+		UnarchiverTest.cpp
+
 		UrlConcurrencyTest.cpp
 		UrlTest.cpp
 
