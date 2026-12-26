@@ -1,0 +1,22 @@
+/*
+ * Copyright 2026 Akakor. All rights reserved.
+ * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+resource app_signature "application/x-vnd.Haiku-SaveAsPDF";
+
+resource app_flags B_SINGLE_LAUNCH;
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+
+	variety = B_APPV_FINAL,
+	internal = 0,
+
+	short_info = "Save as PDF",
+	long_info = "Save as PDF printer driver"
+};

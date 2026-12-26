@@ -704,6 +704,32 @@ if [ IsPackageAvailable libjxl ] {
 }
 
 
+# PDFium
+if $(architecture) = x86_64 && $(HAIKU_NO_DOWNLOADS) != 1
+	&& $(HAIKU_IS_BOOTSTRAP) != 1 {
+	# A static library, only linked into libpdfium.so. No package
+	# repository has it: 3rdparty/pdfium builds the package. A new build gets a
+	# new revision, so a new file name and a new hash.
+	local package = pdfium_devel-8206.0-2-x86_64.hpkg ;
+	local file = [ DownloadFile $(package)
+		: https://github.com/RenkuOS/Source/releases/download/firmware-mirror/$(package)
+		:
+		: aded461fa1fb4a379ab5ca1607f154b657160c1371c91de9d343cbd6c5dbb723 ] ;
+	local directory = [ FDirName $(HAIKU_OPTIONAL_BUILD_PACKAGES_DIR)
+		$(package:B) ] ;
+	SetBuildFeatureAttribute pdfium : library
+		: [ ExtractArchive $(directory) : develop/lib/libpdfium.a
+			: $(file) : extracted-pdfium ] ;
+	SetBuildFeatureAttribute pdfium : headers
+		: [ ExtractArchive $(directory) : develop/headers/pdfium
+			: $(file) : extracted-pdfium ] : devel ;
+	SetBuildFeatureAttribute pdfium : devel:directory : $(directory) ;
+	EnableBuildFeatures pdfium ;
+} else {
+	unavailableBuildFeatures += pdfium ;
+}
+
+
 # live555
 if [ IsPackageAvailable live555_devel ] {
 	ExtractBuildFeatureArchives live555 :

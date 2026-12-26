@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 R5 Operating System Contributors
+# Modifications Copyright 2026 Akakor
+#
+# //third_party/icu: the ICU of the system. Only the headers are needed here,
+# the translator links the library.
+
+declare_args() {
+  icu_headers = ""
+}
+
+config("icu_config") {
+  include_dirs = [ icu_headers ]
+  defines = [
+    "USE_SYSTEM_ICUUC",
+    "U_USING_ICU_NAMESPACE=0",
+    "U_CHARSET_IS_UTF8=1",
+  ]
+}
+
+group("icuuc") {
+  public_configs = [ ":icu_config" ]
+}
+
+group("icuuc_public") {
+  public_configs = [ ":icu_config" ]
+}
+
+group("icui18n") {
+  public_configs = [ ":icu_config" ]
+}

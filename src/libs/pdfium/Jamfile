@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src libs pdfium ;
+
+# PDFium, once in the image for everything that uses it. Only its public
+# functions can be seen from outside.
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		if [ FIsBuildFeatureEnabled pdfium ] {
+			local library = [ MultiArchDefaultGristFiles libpdfium.so ] ;
+
+			# before the libraries, and after them again for those of the compiler
+			LINKFLAGS on $(library) += -Wl,--gc-sections -Wl,--whole-archive ;
+			LINKLIBS on $(library) += -Wl,--no-whole-archive ;
+
+			SharedLibrary $(library) :
+				:
+				[ BuildFeatureAttribute pdfium : library ]
+				[ BuildFeatureAttribute freetype : library ]
+				[ BuildFeatureAttribute icu : libraries ]
+				[ BuildFeatureAttribute jpeg : library ]
+				[ BuildFeatureAttribute libpng : library ]
+				[ BuildFeatureAttribute zlib : library ]
+				[ TargetLibstdc++ ]
+			;
+		}
+	}
+}
