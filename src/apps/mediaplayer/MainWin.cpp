@@ -2391,11 +2391,31 @@ MainWin::_MediaKeyDown(BMessage* msg)
 			fController->Stop();
 			return true;
 		case B_HID_UID_CON_SCAN_NEXT_TRACK:
-			fControls->SkipForward();
+		{
+			bool singleItem = false;
+			if (fPlaylist->Lock()) {
+				singleItem = fPlaylist->CountItems() <= 1;
+				fPlaylist->Unlock();
+			}
+			if (singleItem)
+				_Wind(5000000LL, 1);
+			else
+				fControls->SkipForward();
 			return true;
+		}
 		case B_HID_UID_CON_SCAN_PREVIOUS_TRACK:
-			fControls->SkipBackward();
+		{
+			bool singleItem = false;
+			if (fPlaylist->Lock()) {
+				singleItem = fPlaylist->CountItems() <= 1;
+				fPlaylist->Unlock();
+			}
+			if (singleItem)
+				_Wind(-5000000LL, -1);
+			else
+				fControls->SkipBackward();
 			return true;
+		}
 	}
 
 	return false;
