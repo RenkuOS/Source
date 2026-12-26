@@ -156,10 +156,13 @@ private:
 
 			struct ArchiveInfo;
 
+			static const int32	kMaxNestingDepth = 128;
+
 			ArchiveInfo*		fObjects;
 			int32				fObjectCount;
 			int32				fTokenInProgress;
 			int32				fRefCount;
+			int32				fNestingDepth;
 			status_t			fError;
 };
 
