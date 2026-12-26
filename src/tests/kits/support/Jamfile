@@ -37,6 +37,7 @@ UnitTestLib libsupporttest.so
 		StringEscapeTest.cpp
 		StringFormatAppendTest.cpp
 		StringInsertTest.cpp
+		StringOwnTextTest.cpp
 		StringPrependTest.cpp
 		StringRemoveTest.cpp
 		StringReplaceTest.cpp

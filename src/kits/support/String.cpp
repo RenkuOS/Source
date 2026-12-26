@@ -82,6 +82,65 @@ safestr(const char* string)
 }
 
 
+namespace {
+
+
+/*!	Copies \a string if it points into \a data, the buffer of the string
+	being changed, since that buffer may be moved or freed before \a string
+	is read. Otherwise String() returns \a string itself.
+*/
+class SourceCopy {
+public:
+	SourceCopy(const char* data, int32 dataLength, const char* string,
+		int32 length)
+		:
+		fString(string),
+		fCopy(NULL),
+		fStatus(B_OK)
+	{
+		if (data == NULL || string == NULL || string < data
+			|| string > data + dataLength) {
+			return;
+		}
+
+		fCopy = (char*)malloc(length + 1);
+		if (fCopy == NULL) {
+			fStatus = B_NO_MEMORY;
+			return;
+		}
+
+		// the data ends with a null at data[dataLength]
+		int32 copyLength = min_clamp0(length, data + dataLength - string);
+		memcpy(fCopy, string, copyLength);
+		memset(fCopy + copyLength, 0, length + 1 - copyLength);
+		fString = fCopy;
+	}
+
+	~SourceCopy()
+	{
+		free(fCopy);
+	}
+
+	status_t InitCheck() const
+	{
+		return fStatus;
+	}
+
+	const char* String() const
+	{
+		return fString;
+	}
+
+private:
+	const char*	fString;
+	char*		fCopy;
+	status_t	fStatus;
+};
+
+
+}	// namespace
+
+
 //	#pragma mark - PosVect
 
 
@@ -295,8 +354,12 @@ BString::SetTo(const char* string, int32 maxLength)
 
 	maxLength = strlen_clamp(safestr(string), maxLength);
 
+	SourceCopy source(fPrivateData, Length(), string, maxLength);
+	if (source.InitCheck() != B_OK)
+		return *this;
+
 	if (_MakeWritable(maxLength, false) == B_OK)
-		memcpy(fPrivateData, string, maxLength);
+		memcpy(fPrivateData, source.String(), maxLength);
 
 	return *this;
 }
@@ -338,13 +401,14 @@ BString::SetTo(const BString& string, int32 maxLength)
 {
 	if (maxLength < 0)
 		maxLength = INT32_MAX;
-	if (fPrivateData != string.fPrivateData
-		// make sure we reassing in case length is different
-		|| (fPrivateData == string.fPrivateData && Length() > maxLength)) {
-		maxLength = min_clamp0(maxLength, string.Length());
-		if (_MakeWritable(maxLength, false) == B_OK)
-			memcpy(fPrivateData, string.String(), maxLength);
+	if (fPrivateData == string.fPrivateData) {
+		// _MakeWritable() below could free "string"'s data
+		return Truncate(maxLength);
 	}
+
+	maxLength = min_clamp0(maxLength, string.Length());
+	if (_MakeWritable(maxLength, false) == B_OK)
+		memcpy(fPrivateData, string.String(), maxLength);
 	return *this;
 }
 
@@ -430,12 +494,15 @@ BString::SetToFormatVarArgs(const char* format, va_list args)
 		return *this;
 	}
 
-	bytes = vsnprintf(LockBuffer(bytes), bytes + 1, format, args);
+	// The arguments may point into our own buffer, which LockBuffer() could
+	// move, so format into a new string.
+	BString result;
+	bytes = vsnprintf(result.LockBuffer(bytes), bytes + 1, format, args);
 	if (bytes < 0)
 		bytes = 0;
 
-	UnlockBuffer(bytes);
-	return *this;
+	result.UnlockBuffer(bytes);
+	return Adopt(result);
 }
 
 
@@ -1565,6 +1632,9 @@ BString::ReplaceLast(const char* replaceThis, const char* withThis)
 	if (pos >= 0) {
 		int32 withThisLength = strlen(withThis);
 		int32 difference = withThisLength - replaceThisLength;
+		SourceCopy source(fPrivateData, Length(), withThis, withThisLength);
+		if (source.InitCheck() != B_OK)
+			return *this;
 
 		if (difference > 0) {
 			if (!_OpenAtBy(pos, difference))
@@ -1576,7 +1646,7 @@ BString::ReplaceLast(const char* replaceThis, const char* withThis)
 			if (_MakeWritable() != B_OK)
 				return *this;
 		}
-		memcpy(fPrivateData + pos, withThis, withThisLength);
+		memcpy(fPrivateData + pos, source.String(), withThisLength);
 	}
 
 	return *this;
@@ -1717,6 +1787,9 @@ BString::IReplaceLast(const char* replaceThis, const char* withThis)
 	if (pos >= 0) {
 		int32 withThisLength = strlen(withThis);
 		int32 difference = withThisLength - replaceThisLength;
+		SourceCopy source(fPrivateData, Length(), withThis, withThisLength);
+		if (source.InitCheck() != B_OK)
+			return *this;
 
 		if (difference > 0) {
 			if (!_OpenAtBy(pos, difference))
@@ -1728,7 +1801,7 @@ BString::IReplaceLast(const char* replaceThis, const char* withThis)
 			if (_MakeWritable() != B_OK)
 				return *this;
 		}
-		memcpy(fPrivateData + pos, withThis, withThisLength);
+		memcpy(fPrivateData + pos, source.String(), withThisLength);
 	}
 
 	return *this;
@@ -1755,7 +1828,7 @@ BString::IReplace(const char* replaceThis, const char* withThis,
 	int32 maxReplaceCount, int32 fromOffset)
 {
 	if (replaceThis == NULL || maxReplaceCount <= 0
-		|| FindFirst(replaceThis) < 0)
+		|| IFindFirst(replaceThis) < 0)
 		return *this;
 
 	if (_MakeWritable() != B_OK)
@@ -2398,13 +2471,19 @@ char*
 BString::_OpenAtBy(int32 offset, int32 length)
 {
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return NULL;
 
 	if (_MakeWritable() != B_OK)
 		return NULL;
 
+	// grow first: the moved tail ends past the old buffer
+	if (_Resize(oldLength + length) == NULL)
+		return NULL;
+
 	memmove(fPrivateData + offset + length, fPrivateData + offset,
 		oldLength - offset);
-	return _Resize(oldLength + length);
+	return fPrivateData;
 }
 
 
@@ -2451,8 +2530,15 @@ bool
 BString::_DoAppend(const char* string, int32 length)
 {
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return false;
+
+	SourceCopy source(fPrivateData, oldLength, string, length);
+	if (source.InitCheck() != B_OK)
+		return false;
+
 	if (_MakeWritable(oldLength + length, true) == B_OK) {
-		strncpy(fPrivateData + oldLength, string, length);
+		strncpy(fPrivateData + oldLength, source.String(), length);
 		return true;
 	}
 	return false;
@@ -2464,10 +2550,17 @@ BString::_DoPrepend(const char* string, int32 length)
 {
 	// TODO: this could be optimized (allocate a new buffer, use memcpy())
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return false;
+
+	SourceCopy source(fPrivateData, oldLength, string, length);
+	if (source.InitCheck() != B_OK)
+		return false;
+
 	if (_MakeWritable(oldLength + length, true) == B_OK) {
 		memmove(fPrivateData + length, fPrivateData, oldLength);
-		if (string && length)
-			strncpy(fPrivateData, string, length);
+		if (source.String() && length)
+			strncpy(fPrivateData, source.String(), length);
 		return true;
 	}
 	return false;
@@ -2478,11 +2571,18 @@ bool
 BString::_DoInsert(const char* string, int32 offset, int32 length)
 {
 	int32 oldLength = Length();
+	if ((int64)oldLength + length > INT32_MAX)
+		return false;
+
+	SourceCopy source(fPrivateData, oldLength, string, length);
+	if (source.InitCheck() != B_OK)
+		return false;
+
 	if (_MakeWritable(oldLength + length, true) == B_OK) {
 		memmove(fPrivateData + offset + length, fPrivateData + offset,
 			oldLength - offset);
-		if (string != NULL && length)
-			strncpy(fPrivateData + offset, string, length);
+		if (source.String() != NULL && length)
+			strncpy(fPrivateData + offset, source.String(), length);
 		return true;
 	}
 	return false;
@@ -2575,10 +2675,27 @@ BString&
 BString::_DoCharacterEscape(const char* string, const char* setOfCharsToEscape,
 	char escapeChar)
 {
-	if (_MakeWritable(string_length(string), false) != B_OK)
+	SourceCopy set(fPrivateData, Length(), setOfCharsToEscape,
+		string_length(setOfCharsToEscape));
+	if (set.InitCheck() != B_OK)
 		return *this;
+	setOfCharsToEscape = set.String();
 
-	memcpy(fPrivateData, string, Length());
+	int32 sourceLength = string_length(string);
+	if (string == fPrivateData && sourceLength == Length()) {
+		// In place: the length stays, so _MakeWritable() only detaches a
+		// shared buffer, copying it while it still holds a reference.
+		if (_MakeWritable() != B_OK)
+			return *this;
+	} else {
+		SourceCopy source(fPrivateData, Length(), string, sourceLength);
+		if (source.InitCheck() != B_OK
+			|| _MakeWritable(sourceLength, false) != B_OK) {
+			return *this;
+		}
+
+		memcpy(fPrivateData, source.String(), sourceLength);
+	}
 
 	PosVect positions;
 	int32 length = Length();
@@ -2590,7 +2707,9 @@ BString::_DoCharacterEscape(const char* string, const char* setOfCharsToEscape,
 	}
 
 	uint32 count = positions.CountItems();
-	int32 newLength = length + count;
+	int64 newLength = (int64)length + count;
+	if (newLength > INT32_MAX)
+		return *this;
 	if (!newLength) {
 		_Resize(0);
 		return *this;
@@ -2629,10 +2748,21 @@ BString::_DoCharacterEscape(const char* string, const char* setOfCharsToEscape,
 BString&
 BString::_DoCharacterDeescape(const char* string, char escapeChar)
 {
-	if (_MakeWritable(string_length(string), false) != B_OK)
-		return *this;
+	int32 sourceLength = string_length(string);
+	if (string == fPrivateData && sourceLength == Length()) {
+		// In place: the length stays, so _MakeWritable() only detaches a
+		// shared buffer, copying it while it still holds a reference.
+		if (_MakeWritable() != B_OK)
+			return *this;
+	} else {
+		SourceCopy source(fPrivateData, Length(), string, sourceLength);
+		if (source.InitCheck() != B_OK
+			|| _MakeWritable(sourceLength, false) != B_OK) {
+			return *this;
+		}
 
-	memcpy(fPrivateData, string, Length());
+		memcpy(fPrivateData, source.String(), sourceLength);
+	}
 	const char escape[2] = { escapeChar, '\0' };
 	return _DoReplace(escape, "", REPLACE_ALL, 0, KEEP_CASE);
 }
@@ -2677,7 +2807,9 @@ BString::_ReplaceAtPositions(const PosVect* positions, int32 searchLength,
 {
 	int32 length = Length();
 	uint32 count = positions->CountItems();
-	int32 newLength = length + count * (withLength - searchLength);
+	int64 newLength = length + (int64)count * (withLength - searchLength);
+	if (newLength > INT32_MAX)
+		return;
 	if (!newLength) {
 		_Resize(0);
 		return;
