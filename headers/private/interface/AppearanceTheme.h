@@ -10,6 +10,7 @@
 #define _APPEARANCE_THEME_H
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #ifndef APPEARANCE_THEME_HOST_TEST
@@ -42,8 +43,38 @@ static const AccentPreset kAccentPresets[kAccentPresetCount] = {
 };
 
 static inline rgb_color DefaultAccent() { return kAccentPresets[0].color; }
+
+static inline bool ColorsMatchRGB(rgb_color a, rgb_color b)
+{
+	return a.red == b.red && a.green == b.green && a.blue == b.blue;
+}
+
+static inline int32 FindAccentPresetIndex(rgb_color color)
+{
+	for (int32 i = 0; i < kAccentPresetCount; ++i) {
+		if (ColorsMatchRGB(kAccentPresets[i].color, color))
+			return i;
+	}
+	return -1;
+}
+
 static inline appearance_schedule DefaultSchedule()
 	{ appearance_schedule s = { 19, 7 }; return s; }
+
+static inline bool SchedulesEqual(const appearance_schedule& a,
+	const appearance_schedule& b)
+{
+	return a.dark_start_hour == b.dark_start_hour
+		&& a.dark_end_hour == b.dark_end_hour;
+}
+
+static inline void FormatScheduleHour(uint8 hour, char* buffer,
+	size_t bufferSize)
+{
+	if (buffer == NULL || bufferSize == 0)
+		return;
+	snprintf(buffer, bufferSize, "%02u:00", (unsigned)(hour % 24));
+}
 
 static inline bool IsValidMode(appearance_mode mode)
 {
@@ -174,6 +205,9 @@ static inline void BuildPalette(bool dark, rgb_color accent,
 	const rgb_color* base = dark ? kCuratedDarkColors : kCuratedLightColors;
 	for (int32 i = 0; i < kColorWhichCount; ++i)
 		outColors[i] = base[i];
+
+	if (!dark && ColorsMatchRGB(accent, DefaultAccent()))
+		return;
 
 	_SetSlot(outColors, B_CONTROL_HIGHLIGHT_COLOR, accent);
 	_SetSlot(outColors, B_KEYBOARD_NAVIGATION_COLOR, accent);

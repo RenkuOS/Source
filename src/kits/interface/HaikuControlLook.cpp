@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <new>
 
+#include <AppearanceTheme.h>
 #include <Bitmap.h>
 #include <Control.h>
 #include <GradientLinear.h>
@@ -452,6 +453,60 @@ HaikuControlLook::DrawCheckBox(BView* view, BRect& rect, const BRect& updateRect
 	rgb_color dark2BorderColor;
 	rgb_color navigationColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
 
+	const bool isDark = base.IsDark();
+	if (isDark) {
+		rgb_color borderColor = (flags & B_FOCUSED) != 0
+			? navigationColor
+			: ((flags & B_DISABLED) != 0
+				? tint_color(base, 0.85f)
+				: tint_color(base, 0.72f));
+		_DrawOuterResessedFrame(view, rect, base, flags);
+		_DrawFrame(view, rect, borderColor, borderColor,
+			borderColor, borderColor);
+
+		rgb_color markColor;
+		bool hasMark = _RadioButtonAndCheckBoxMarkColor(base, markColor, flags);
+		if (hasMark) {
+			view->SetHighColor(markColor);
+			view->FillRect(rect);
+			markColor = AppearanceTheme::ContrastingTextFor(markColor);
+			if ((flags & B_DISABLED) != 0)
+				markColor = disable_color(markColor, base);
+		} else if ((flags & B_DISABLED) != 0) {
+			_FillGradient(view, rect, base, 1.08f, 1.02f);
+		} else {
+			_FillGradient(view, rect, base, 1.30f, 1.15f);
+		}
+
+		if (hasMark) {
+			view->PushState();
+			view->SetHighColor(markColor);
+
+			BFont font;
+			view->GetFont(&font);
+			float inset = std::max(2.0f, roundf(font.Size() / 6));
+			rect.InsetBy(inset, inset);
+
+			float penSize = std::max(1.0f, ceilf(rect.Width() / 3.5f));
+			if (penSize > 1.0f && fmodf(penSize, 2.0f) == 0.0f) {
+				rect.right++;
+				rect.bottom++;
+			}
+
+			view->SetDrawingMode(B_OP_OVER);
+			view->SetPenSize(penSize);
+			if (flags & B_PARTIALLY_ACTIVATED) {
+				float y = (rect.top + rect.bottom) / 2;
+				view->StrokeLine(BPoint(rect.left, y), BPoint(rect.right, y));
+			} else {
+				view->StrokeLine(rect.LeftTop(), rect.RightBottom());
+				view->StrokeLine(rect.LeftBottom(), rect.RightTop());
+			}
+			view->PopState();
+		}
+		return;
+	}
+
 	if ((flags & B_DISABLED) != 0) {
 		_DrawOuterResessedFrame(view, rect, base, flags);
 
@@ -533,6 +588,54 @@ HaikuControlLook::DrawRadioButton(BView* view, BRect& rect, const BRect& updateR
 	rgb_color bevelLight;
 	rgb_color bevelShadow;
 	rgb_color navigationColor = ui_color(B_KEYBOARD_NAVIGATION_COLOR);
+
+	const bool isDark = base.IsDark();
+	if (isDark) {
+		borderColor = (flags & B_FOCUSED) != 0
+			? navigationColor
+			: ((flags & B_DISABLED) != 0
+				? tint_color(base, 0.85f)
+				: tint_color(base, 0.72f));
+		bevelShadow = tint_color(base, 1.25f);
+		bevelLight = tint_color(base, 0.88f);
+
+		BGradientLinear bevelGradient;
+		bevelGradient.AddColor(bevelShadow, 0);
+		bevelGradient.AddColor(bevelLight, 255);
+		bevelGradient.SetStart(rect.LeftTop());
+		bevelGradient.SetEnd(rect.RightBottom());
+		view->FillEllipse(rect, bevelGradient);
+		rect.InsetBy(1, 1);
+
+		view->SetHighColor(borderColor);
+		view->FillEllipse(rect);
+		rect.InsetBy(1, 1);
+
+		rgb_color markColor;
+		bool hasMark = _RadioButtonAndCheckBoxMarkColor(base, markColor, flags);
+		if (hasMark) {
+			view->SetHighColor(markColor);
+			view->FillEllipse(rect);
+
+			rgb_color dotColor = AppearanceTheme::ContrastingTextFor(markColor);
+			if ((flags & B_DISABLED) != 0)
+				dotColor = disable_color(dotColor, base);
+			view->SetHighColor(dotColor);
+			BFont font;
+			view->GetFont(&font);
+			float inset = roundf(font.Size() / 4);
+			rect.InsetBy(inset, inset);
+			view->FillEllipse(rect);
+		} else {
+			BGradientLinear gradient;
+			if ((flags & B_DISABLED) != 0)
+				_MakeGradient(gradient, rect, base, 1.08f, 1.02f);
+			else
+				_MakeGradient(gradient, rect, base, 1.30f, 1.15f);
+			view->FillEllipse(rect, gradient);
+		}
+		return;
+	}
 
 	if ((flags & B_DISABLED) != 0) {
 		borderColor = tint_color(base, 1.15);
@@ -718,6 +821,12 @@ HaikuControlLook::DrawScrollBarBackground(BView* view, BRect& rect,
 		darkEdge1Tint = B_DARKEN_3_TINT;
 		darkEdge2Tint = B_DARKEN_2_TINT;
 		shadowTint = gradient1Tint;
+	} else if (base.IsDark()) {
+		gradient1Tint = 1.05;
+		gradient2Tint = 1.10;
+		darkEdge1Tint = B_DARKEN_2_TINT;
+		darkEdge2Tint = B_DARKEN_2_TINT;
+		shadowTint = gradient1Tint;
 	} else {
 		gradient1Tint = 0.9;
 		gradient2Tint = 0.8;
@@ -806,9 +915,16 @@ HaikuControlLook::DrawScrollBarThumb(BView* view, BRect& rect,
 
 	rgb_color light, dark, dark1, dark2;
 	if (isEnabled) {
-		light = tint_color(base, B_LIGHTEN_MAX_TINT);
+		light = base.IsDark()
+			? tint_color(base, 0.85f)
+			: tint_color(base, B_LIGHTEN_MAX_TINT);
 		dark = tint_color(base, B_DARKEN_3_TINT);
 		dark1 = tint_color(base, B_DARKEN_1_TINT);
+		dark2 = tint_color(base, B_DARKEN_2_TINT);
+	} else if (base.IsDark()) {
+		light = tint_color(base, 0.90f);
+		dark = tint_color(base, B_DARKEN_3_TINT);
+		dark1 = tint_color(base, 1.15f);
 		dark2 = tint_color(base, B_DARKEN_2_TINT);
 	} else {
 		light = tint_color(base, B_LIGHTEN_MAX_TINT);

@@ -5,6 +5,7 @@ AddSubDirSupportedPlatforms libbe_test ;
 UsePrivateHeaders shared app interface [ FDirName servers app ] ;
 
 Application Appearance :
+	AccentSwatchButton.cpp
 	AntialiasingSettingsView.cpp
 	Appearance.cpp
 	AppearanceWindow.cpp
@@ -23,6 +24,7 @@ Application Appearance :
 DoCatalogs Appearance :
 	x-vnd.Haiku-Appearance
 	:
+	AccentSwatchButton.cpp
 	AntialiasingSettingsView.cpp
 	ColorsView.cpp
 	CompositorSettingsView.cpp
