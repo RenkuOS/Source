@@ -521,6 +521,28 @@ float			ui_scale();
 void			set_ui_scale(float scale);
 rgb_color		tint_color(rgb_color color, float tint);
 
+/*!	RenkuOS semantic appearance mode for Light, Dark, and scheduled Auto
+	switching across both native Interface Kit and GPUI applications.
+*/
+enum appearance_mode {
+	B_APPEARANCE_LIGHT	= 0,
+	B_APPEARANCE_DARK	= 1,
+	B_APPEARANCE_AUTO	= 2
+};
+
+struct appearance_schedule {
+	uint8	dark_start_hour;
+	uint8	dark_end_hour;
+};
+
+appearance_mode	ui_appearance_mode();
+status_t		set_ui_appearance_mode(appearance_mode mode);
+rgb_color		ui_accent_color();
+status_t		set_ui_accent_color(rgb_color color);
+status_t		get_ui_appearance_schedule(appearance_schedule* schedule);
+status_t		set_ui_appearance_schedule(
+					const appearance_schedule& schedule);
+
 /*!	Whether the user interface is dark: light text on a darker panel. An
 	application can use this to choose its icons and other artwork, like
 	prefers-color-scheme elsewhere. Check it when a view is attached, and again
