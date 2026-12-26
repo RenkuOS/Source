@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators svg ;
+
+# svg_core_test checks the renderer, svg_translator_test the add-on, given as
+# its first argument.
+local translatorDir = [ FDirName $(HAIKU_TOP) src add-ons translators svg ] ;
+local thorvgDir = [ FDirName $(translatorDir) thorvg ] ;
+SubDirHdrs $(translatorDir) ;
+SubDirHdrs $(thorvgDir) ;
+SubDirSysHdrs [ FDirName $(thorvgDir) inc ] ;
+SubDirSysHdrs [ FDirName $(thorvgDir) src common ] ;
+SubDirSysHdrs [ FDirName $(thorvgDir) src renderer ] ;
+SubDirSysHdrs [ FDirName $(thorvgDir) src renderer cpu_engine ] ;
+SubDirSysHdrs [ FDirName $(thorvgDir) src modules ] ;
+SubDirSysHdrs [ FDirName $(thorvgDir) src modules svg ] ;
+SubDirSysHdrs [ FDirName $(thorvgDir) src modules raw ] ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			SubDirC++Flags -DTVG_STATIC ;
+			SimpleTest [ MultiArchDefaultGristFiles svg_core_test ] :
+				core_test.cpp
+				SVGCore.cpp
+				: [ MultiArchDefaultGristFiles libthorvg.a ]
+					[ TargetLibstdc++ ]
+			;
+			SimpleTest [ MultiArchDefaultGristFiles svg_translator_test ] :
+				translator_test.cpp
+				: be translation [ TargetLibstdc++ ]
+			;
+			SEARCH on [ FGristFiles SVGCore.cpp ] = $(translatorDir) ;
+		}
+	}
+}
