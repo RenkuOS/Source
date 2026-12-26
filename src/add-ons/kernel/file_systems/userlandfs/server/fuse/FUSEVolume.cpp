@@ -1981,6 +1981,16 @@ FUSEVolume::Write(void* _node, void* _cookie, off_t pos, const void* buffer,
 
 	*_bytesWritten = 0;
 
+	if ((cookie->flags & O_APPEND) != 0) {
+		// The kernel passes the position of the descriptor and leaves it to the
+		// file system to append.
+		struct stat st = {};
+		status_t error = ReadStat(node, &st);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+		pos = st.st_size;
+	}
+
 	// lock the directory
 	NodeReadLocker nodeLocker(this, node, true);
 	if (nodeLocker.Status() != B_OK)
