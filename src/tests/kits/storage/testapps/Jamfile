@@ -9,6 +9,9 @@ SEARCH_SOURCE += [ FDirName $(TOP) src kits storage ] ;
 SimpleTest <test>clipboard
 	: clipboard.cpp : be ;
 
+SimpleTest CopyEngineModeTest
+	: CopyEngineModeTest.cpp : be [ TargetLibsupc++ ] ;
+
 SimpleTest dump_mime_types
 	: dump_mime_types.cpp : be ;
 

@@ -10,9 +10,11 @@
 #include <CopyEngine.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -220,7 +222,15 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 			destNode = &destDir;
 		} else if (S_ISREG(sourceStat.st_mode)) {
 			// create file
-			error = BDirectory().CreateFile(destPath, &destFile);
+			// Only the owner may open it until it has its final permissions:
+			// the source may be a file that others can't read.
+			int fd = open(destPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+				S_IRUSR | S_IWUSR);
+			if (fd >= 0) {
+				close(fd);
+				error = destFile.SetTo(destPath, B_READ_WRITE);
+			} else
+				error = errno;
 			if (error != B_OK) {
 				return _HandleEntryError(sourcePath, error,
 					"Failed to create file \"%s\": %s\n", destPath,
