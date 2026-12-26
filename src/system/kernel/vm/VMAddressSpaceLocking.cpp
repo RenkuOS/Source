@@ -9,10 +9,19 @@
 
 #include <AutoDeleter.h>
 
+#include <heap.h>
 #include <vm/vm.h>
 #include <vm/VMAddressSpace.h>
 #include <vm/VMArea.h>
 #include <vm/VMCache.h>
+
+
+/*!	The kernel address space may be locked. */
+static void
+free_with_address_spaces_locked(void* address)
+{
+	free_etc(address, HEAP_DONT_LOCK_KERNEL_SPACE);
+}
 
 
 //	#pragma mark - AddressSpaceLockerBase
@@ -500,14 +509,17 @@ MultiAddressSpaceLocker::AddAreaCacheAndLock(area_id areaID,
 {
 	// remember the original state
 	int originalCount = fCount;
-	lock_item* originalItems = NULL;
-	if (fCount > 0) {
-		originalItems = new(nothrow) lock_item[fCount];
+	lock_item stackItems[4];
+	lock_item* originalItems = stackItems;
+	CObjectDeleter<void, void, free_with_address_spaces_locked> itemsDeleter;
+	if (fCount > (int32)B_COUNT_OF(stackItems)) {
+		originalItems = (lock_item*)malloc(fCount * sizeof(lock_item));
 		if (originalItems == NULL)
 			return B_NO_MEMORY;
-		memcpy(originalItems, fItems, fCount * sizeof(lock_item));
+		itemsDeleter.SetTo(originalItems);
 	}
-	ArrayDeleter<lock_item> _(originalItems);
+	if (fCount > 0)
+		memcpy(originalItems, fItems, fCount * sizeof(lock_item));
 
 	// get the cache
 	VMCache* cache;
@@ -580,7 +592,7 @@ MultiAddressSpaceLocker::AddAreaCacheAndLock(area_id areaID,
 
 		// Copy over the original state.
 		fCount = originalCount;
-		if (originalItems != NULL)
+		if (originalCount > 0)
 			memcpy(fItems, originalItems, fCount * sizeof(lock_item));
 	}
 }

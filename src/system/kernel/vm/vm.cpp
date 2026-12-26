@@ -266,7 +266,8 @@ static VMPhysicalPageMapper* sPhysicalPageMapper;
 
 // function declarations
 static void delete_area(VMAddressSpace* addressSpace, VMArea* area,
-	bool deletingAddressSpace, bool alreadyRemoved = false);
+	bool deletingAddressSpace, bool alreadyRemoved = false,
+	uint32 extraAllocationFlags = 0);
 static status_t check_protection(team_id& team, uint32* protection);
 
 
@@ -2920,10 +2921,33 @@ vm_clone_area(team_id team, const char* name, void** address,
 
 	protection |= B_SHARED_AREA;
 
+	// Setting the memory type of a device area's clone below may allocate
+	// memory, and needs to succeed. If the source is a kernel area, that is
+	// only safe with the kernel address space locked for writing: a read lock
+	// keeps the slab from adding an area.
+	bool lockSourceForWriting;
+	size_t sourceSize;
+	{
+		AddressSpaceReadLocker locker;
+		VMArea* sourceArea;
+		status = locker.SetFromArea(sourceID, sourceArea);
+		if (status != B_OK)
+			return B_BAD_VALUE;
+
+		lockSourceForWriting = sourceArea->cache_type == CACHE_TYPE_DEVICE;
+		sourceSize = sourceArea->Size();
+	}
+
+	// Unreserved only after the address spaces are unlocked.
+	vm_page_reservation deviceReservation;
+	CObjectDeleter<vm_page_reservation, void, vm_page_unreserve_pages>
+		devicePagesUnreserver;
+
 	// Lock both address spaces.
 	MultiAddressSpaceLocker locker;
 	VMAddressSpace* sourceAddressSpace;
-	status = locker.AddArea(sourceID, false, &sourceAddressSpace);
+	status = locker.AddArea(sourceID, lockSourceForWriting,
+		&sourceAddressSpace);
 	if (status != B_OK)
 		return status;
 
@@ -2941,6 +2965,18 @@ vm_clone_area(team_id team, const char* name, void** address,
 	status = locker.AddTeam(team, true, &targetAddressSpace);
 	if (status != B_OK)
 		return status;
+
+	if (lockSourceForWriting) {
+		// Reserve the pages for mapping the device memory now, so that we don't
+		// wait for them with the address spaces locked. The area can only get
+		// smaller meanwhile.
+		vm_page_reserve_pages(&deviceReservation,
+			targetAddressSpace->TranslationMap()->MaxPagesNeededToMap(0,
+				sourceSize - 1),
+			targetAddressSpace == VMAddressSpace::Kernel()
+				? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+		devicePagesUnreserver.SetTo(&deviceReservation);
+	}
 
 	status = locker.Lock();
 	if (status != B_OK)
@@ -3037,23 +3073,15 @@ vm_clone_area(team_id team, const char* name, void** address,
 			map->Unlock();
 
 			map = targetAddressSpace->TranslationMap();
-			size_t reservePages = map->MaxPagesNeededToMap(newArea->Base(),
-				newArea->Base() + (newArea->Size() - 1));
-
-			vm_page_reservation reservation;
-			vm_page_reserve_pages(&reservation, reservePages,
-				targetAddressSpace == VMAddressSpace::Kernel()
-					? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
 			map->Lock();
 
 			for (addr_t offset = 0; offset < newArea->Size();
 					offset += B_PAGE_SIZE) {
 				map->Map(newArea->Base() + offset, physicalAddress + offset,
-					protection, newArea->MemoryType(), &reservation);
+					protection, newArea->MemoryType(), &deviceReservation);
 			}
 
 			map->Unlock();
-			vm_page_unreserve_pages(&reservation);
 
 			if (memoryType != 0) {
 				status = arch_vm_set_memory_type(newArea, physicalAddress,
@@ -3199,10 +3227,12 @@ vm_change_clones_to_null_areas(area_id areaId)
 		of being deleted.
 	\param alreadyRemoved \c true, if the area was already removed from the global
 		areas map (and thus had its ID deallocated.)
+	\param extraAllocationFlags Additional flags for freeing the area, if the
+		caller has more locked than the area's address space.
 */
 static void
 delete_area(VMAddressSpace* addressSpace, VMArea* area,
-	bool deletingAddressSpace, bool alreadyRemoved)
+	bool deletingAddressSpace, bool alreadyRemoved, uint32 extraAllocationFlags)
 {
 	ASSERT(!area->IsWired());
 
@@ -3251,12 +3281,17 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 
 	uint32 allocationFlags = addressSpace == VMAddressSpace::Kernel()
 		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0;
+	allocationFlags |= extraAllocationFlags;
 
 	arch_vm_unset_memory_type(area);
 	addressSpace->RemoveArea(area, allocationFlags);
 
 	area->cache->RemoveArea(area);
 	area->cache->ReleaseRef();
+
+	// The destructor of the area doesn't know the flags.
+	VMAreaPageProtections::Delete(area->page_protections, allocationFlags);
+	area->page_protections = NULL;
 
 	addressSpace->DeleteArea(area, allocationFlags);
 }
@@ -3453,6 +3488,14 @@ vm_copy_on_write_area(VMCache* lowerCache,
 }
 
 
+//! Frees page protections while the kernel address space may be read locked.
+static void
+delete_page_protections_locked(VMAreaPageProtections* protections)
+{
+	VMAreaPageProtections::Delete(protections, HEAP_DONT_LOCK_KERNEL_SPACE);
+}
+
+
 area_id
 vm_copy_area(team_id team, const char* name, void** _address,
 	uint32 addressSpec, area_id sourceID)
@@ -3470,6 +3513,9 @@ vm_copy_area(team_id team, const char* name, void** _address,
 	page_num_t wiredPages = 0;
 	vm_page_reservation wiredPagesReservation;
 
+	CObjectDeleter<VMAreaPageProtections, void, delete_page_protections_locked>
+		targetPageProtections;
+
 	bool restart;
 	do {
 		restart = false;
@@ -3484,6 +3530,34 @@ vm_copy_area(team_id team, const char* name, void** _address,
 			return status;
 
 		cacheLocker.SetTo(cache, true);	// already locked
+
+		// Allocate the copy of the page protections with nothing locked. The
+		// slab may have to create an area for it. That needs the write lock on
+		// the kernel address space, which we may have read locked, as any area
+		// of the cache can be a kernel area. The owner of that lock may also be
+		// waiting for the cache.
+		if (source->page_protections != NULL) {
+			const size_t chunkCount = source->page_protections->CountChunks();
+			if (!targetPageProtections.IsSet()
+				|| targetPageProtections->CountChunks() < chunkCount) {
+				cacheLocker.Unlock();
+				locker.Unlock();
+
+				if (wiredPages > 0) {
+					vm_page_unreserve_pages(&wiredPagesReservation);
+					wiredPages = 0;
+				}
+
+				targetPageProtections.SetTo(
+					VMAreaPageProtections::CreateForCopy(chunkCount, 0));
+				if (!targetPageProtections.IsSet())
+					return B_NO_MEMORY;
+
+				restart = true;
+				continue;
+			}
+		} else
+			targetPageProtections.Unset();
 
 		sharedArea = (source->protection & B_SHARED_AREA) != 0;
 
@@ -3517,15 +3591,10 @@ vm_copy_area(team_id team, const char* name, void** _address,
 
 	bool writableCopy
 		= (source->protection & (B_KERNEL_WRITE_AREA | B_WRITE_AREA)) != 0;
-	VMAreaPageProtections* targetPageProtections = NULL;
 
 	if (source->page_protections != NULL) {
-		status_t error = source->page_protections->Clone(&targetPageProtections,
-			(source->address_space == VMAddressSpace::Kernel()
-					|| targetAddressSpace == VMAddressSpace::Kernel())
-				? HEAP_DONT_LOCK_KERNEL_SPACE : 0);
-		if (error != B_OK)
-			return error;
+		targetPageProtections->CopyFrom(source->page_protections,
+			HEAP_DONT_LOCK_KERNEL_SPACE);
 
 		if (targetPageProtections->AnyPageHas(source->Base(), source->Size(),
 				B_WRITE_AREA)) {
@@ -3551,15 +3620,12 @@ vm_copy_area(team_id team, const char* name, void** _address,
 		sharedArea ? REGION_NO_PRIVATE_MAP : REGION_PRIVATE_MAP,
 		(!sharedArea && writableCopy) ? 0 : CREATE_AREA_DONT_COMMIT_MEMORY,
 		&addressRestrictions, true, &target, _address);
-	if (status < B_OK) {
-		VMAreaPageProtections::Delete(targetPageProtections,
-			HEAP_DONT_LOCK_KERNEL_SPACE);
+	if (status < B_OK)
 		return status;
-	}
 
-	if (targetPageProtections != NULL) {
+	if (targetPageProtections.IsSet()) {
 		targetPageProtections->Relocate(source->Base(), target->Base());
-		target->page_protections = targetPageProtections;
+		target->page_protections = targetPageProtections.Detach();
 
 		if (!sharedArea) {
 			// Shrink the commitment (this should never fail).
@@ -3581,7 +3647,9 @@ vm_copy_area(team_id team, const char* name, void** _address,
 			wiredPages > 0 ? &wiredPagesReservation : NULL);
 		if (status != B_OK) {
 			cacheLocker.Unlock();
-			delete_area(targetAddressSpace, target, false);
+			// The kernel address space may still be read locked.
+			delete_area(targetAddressSpace, target, false, false,
+				HEAP_DONT_LOCK_KERNEL_SPACE);
 			return status;
 		}
 	}
@@ -3682,9 +3750,10 @@ vm_set_area_protection(area_id areaID, uint32 newProtection,
 	} while (restart);
 
 	if (area->page_protections != NULL) {
-		// Get rid of the per-page protections.
+		// Get rid of the per-page protections. Another area of the cache may be
+		// a kernel area, so the kernel address space may be locked in any case.
 		VMAreaPageProtections::Delete(area->page_protections,
-			area_page_protections_allocation_flags(area));
+			HEAP_DONT_LOCK_KERNEL_SPACE);
 		area->page_protections = NULL;
 
 		// Assume the existing protections don't match the new ones.
@@ -5121,7 +5190,9 @@ vm_set_area_memory_type(area_id id, phys_addr_t physicalBase, uint32 type)
 {
 	// NOTE: The caller is responsible for synchronizing calls to this function!
 
-	AddressSpaceReadLocker locker;
+	// A write lock, as arch_vm_set_memory_type() may allocate memory. With only
+	// a read lock on the kernel address space the slab could not add an area.
+	AddressSpaceWriteLocker locker;
 	VMArea* area;
 	status_t status = locker.SetFromArea(id, area);
 	if (status != B_OK)
