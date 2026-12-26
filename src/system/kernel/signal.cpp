@@ -70,6 +70,13 @@
 	| SIGNAL_TO_MASK(SIGTRAP))
 
 
+/*!	The pending signal with the highest priority is delivered first. The
+	signals an instruction raises when it faults (SIGILL, SIGTRAP, SIGFPE,
+	SIGSEGV, SIGBUS, SIGSYS) come before all others but SIGKILL and SIGKILLTHR,
+	as Linux delivers them first: their handler has to run while the thread is
+	still at the faulting instruction, not after the handler of a signal that
+	was pending at the same time. Realtime signals follow, then all others.
+*/
 static const struct {
 	const char*	name;
 	int32		priority;
@@ -78,14 +85,14 @@ static const struct {
 	{"HUP",				0},
 	{"INT",				0},
 	{"QUIT",			0},
-	{"ILL",				0},
+	{"ILL",				9},
 	{"CHLD",			0},
 	{"ABRT",			0},
 	{"PIPE",			0},
-	{"FPE",				0},
+	{"FPE",				9},
 	{"KILL",			100},
 	{"STOP",			0},
-	{"SEGV",			0},
+	{"SEGV",			9},
 	{"CONT",			0},
 	{"TSTP",			0},
 	{"ALRM",			0},
@@ -96,15 +103,15 @@ static const struct {
 	{"USR2",			0},
 	{"WINCH",			0},
 	{"KILLTHR",			100},
-	{"TRAP",			0},
+	{"TRAP",			9},
 	{"POLL",			0},
 	{"PROF",			0},
-	{"SYS",				0},
+	{"SYS",				9},
 	{"URG",				0},
 	{"VTALRM",			0},
 	{"XCPU",			0},
 	{"XFSZ",			0},
-	{"SIGBUS",			0},
+	{"SIGBUS",			9},
 	{"SIGRESERVED1",	0},
 	{"SIGRESERVED2",	0},
 	{"SIGRT1",			8},
