@@ -73,6 +73,9 @@ private:
 			Stack<stack_node>	fStack;
 			TreeIterator*		fIterator;
 
+			// the removed nodes, whose references we keep until Stop()
+			Stack<block_run>	fRemoved;
+
 			// the directories pushed so far, an open addressing hash set of
 			// their block numbers + 1 (0 marks an unused slot)
 			off_t*				fPushed;

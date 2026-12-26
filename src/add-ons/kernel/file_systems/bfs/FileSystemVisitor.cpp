@@ -242,10 +242,16 @@ FileSystemVisitor::Start(uint32 flags)
 		while (Inode* inode = iterator.Next()) {
 			Vnode vnode(fVolume, inode->ID());
 			if (vnode.InitCheck() == B_OK) {
-				status_t status = _Push(inode->BlockRun(), true);
+				// Stop() releases this reference: the node may be closed during
+				// the traversal, and the last reference frees its blocks.
+				status_t status = fRemoved.Push(inode->BlockRun());
 				if (status != B_OK)
 					return status;
 				vnode.Keep();
+
+				status = _Push(inode->BlockRun(), false);
+				if (status != B_OK)
+					return status;
 				continue;
 			}
 
@@ -288,6 +294,11 @@ FileSystemVisitor::Stop()
 		if (node.referenced)
 			put_vnode(fVolume->FSVolume(), fVolume->ToVnode(node.run));
 	}
+
+	// removed nodes that were closed in the meantime are deleted here
+	block_run run;
+	while (fRemoved.Pop(&run))
+		put_vnode(fVolume->FSVolume(), fVolume->ToVnode(run));
 
 	free(fPushed);
 	fPushed = NULL;
