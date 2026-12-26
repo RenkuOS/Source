@@ -15,6 +15,7 @@
 #include "NotificationHistory.h"
 
 
+class BMessageRunner;
 class NotificationWindow;
 
 
@@ -36,13 +37,21 @@ private:
 
 			void				_LoadHistory();
 			void				_SaveHistory();
-			void				_RecordNotification(const BMessage* message);
+			void				_LoadAppMutesFromSettings(bool startMonitor);
+			status_t			_SaveAppMuteToSettings(const char* appKey,
+									bool muted);
+			void				_ScheduleDndTimer();
+			void				_ExpireDndIfNeeded();
+			bool				_RecordNotification(const BMessage* message,
+									NotificationHistoryEntry& outEntry);
 			void				_HandleGetHistory(BMessage* message);
 			void				_HandleDismissEntry(BMessage* message);
+			void				_HandleSetAppMuted(BMessage* message);
 			void				_HandleSubscribe(BMessage* message, bool add);
 			void				_NotifySubscribers();
 
 			NotificationWindow*	fWindow;
+			BMessageRunner*		fDndTimer;
 			port_id				fOOMKillerPort;
 			thread_id			fOOMKillerThread;
 			NotificationHistoryStore fHistory;
