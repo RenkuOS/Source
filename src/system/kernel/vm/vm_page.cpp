@@ -1406,6 +1406,13 @@ get_page_stats(page_stats& _pageStats)
 static bool
 do_active_paging(const page_stats& pageStats)
 {
+	// Threads that wait for pages have already tried the cached ones. Free
+	// and cached pages close to the target, which they can't have, must not
+	// make the page writer put back the temporary pages it is given instead
+	// of swapping them out, nor the page daemon skip its full scan.
+	if (pageStats.unsatisfiedReservations > 0)
+		return true;
+
 	return pageStats.totalFreePages + pageStats.cachedPages
 		< pageStats.unsatisfiedReservations
 			+ (int32)sFreeOrCachedPagesTarget;

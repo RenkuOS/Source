@@ -134,6 +134,7 @@ public:
 
 			status_t			SetBrightness(int32 id, float brightness);
 			status_t			SetScreenRotation(int32 id, int32 degrees);
+			status_t			SetDisplaySuspended(bool suspended);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 

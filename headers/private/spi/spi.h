@@ -68,6 +68,11 @@ typedef struct {
 	status_t (*get_config)(spi_device cookie, spi_device_config* config);
 	status_t (*set_config)(spi_device cookie, const spi_device_config* config);
 
+	// Runs one message. The bus is held for the whole message, so messages
+	// to different peripherals never interleave. A driver that needs several
+	// messages in a row without another peripheral in between can hold the
+	// bus across them with acquire_bus() and release_bus(); those nest. The
+	// thread that acquired the bus must be the one to release it.
 	status_t (*transfer)(spi_device cookie, const spi_transfer* transfers,
 		size_t count);
 
@@ -124,8 +129,11 @@ typedef struct {
 	void (*set_spi_bus)(spi_bus_cookie cookie, spi_bus bus);
 
 	// Runs one message: asserts the chip select of the configuration,
-	// performs the transfers in order and releases it again. The caller
-	// holds the bus.
+	// performs the transfers in order and releases it again. The bus
+	// manager holds its bus lock around every call, so a controller driver
+	// sees one message at a time and does not need to serialize them.
+	// acquire_bus() and release_bus() are optional, and are called only
+	// for the outermost hold of the bus, e.g. to power the controller up.
 	status_t (*transfer)(spi_bus_cookie cookie, const spi_device_config* config,
 		const spi_transfer* transfers, size_t count);
 

@@ -16,7 +16,6 @@
 #include <JobQueue.h>
 
 #include <package/ChecksumAccessors.h>
-#include <package/RepositoryCache.h>
 #include <package/RepositoryConfig.h>
 #include <package/PackageRoster.h>
 
@@ -32,6 +31,17 @@ namespace BPackageKit {
 
 
 using namespace BPrivate;
+
+
+//! The user or system cache directory, depending on where the config lives.
+static status_t
+GetCacheDirectory(const BRepositoryConfig& config, BPath& path)
+{
+	BPackageRoster roster;
+	return config.IsUserSpecific()
+		? roster.GetUserRepositoryCachePath(&path, true)
+		: roster.GetCommonRepositoryCachePath(&path, true);
+}
 
 
 BRefreshRepositoryRequest::BRefreshRepositoryRequest(const BContext& context,
@@ -76,13 +86,16 @@ BRefreshRepositoryRequest::CreateInitialJobs()
 		return result;
 	}
 
-	BRepositoryCache repoCache;
-	BPackageRoster roster;
-	// We purposely don't check this error, because this may be for a new repo,
-	// which doesn't have a cache file yet. The true passed to
-	// GeneralFileChecksumAccessor below will handle this case, and cause the
-	// repo data to be fetched and cached for the future in JobSucceeded below.
-	roster.GetRepositoryCache(fRepoConfig.Name(), &repoCache);
+	// Compare with the cache that _FetchRepositoryCache() would replace, not
+	// with one of the same name in the other (user or system) location. A new
+	// repository has no cache yet: the true passed to
+	// GeneralFileChecksumAccessor below makes that a mismatch, so the repo
+	// data is fetched in JobSucceeded() below.
+	BPath repoCachePath;
+	if ((result = GetCacheDirectory(fRepoConfig, repoCachePath)) != B_OK
+		|| (result = repoCachePath.Append(fRepoConfig.Name())) != B_OK) {
+		return result;
+	}
 
 	title = B_TRANSLATE("Validating checksum for %repositoryName");
 	title.ReplaceAll("%repositoryName", fRepoConfig.Name());
@@ -91,8 +104,8 @@ BRefreshRepositoryRequest::CreateInitialJobs()
 			title,
 			new (std::nothrow) ChecksumFileChecksumAccessor(
 				fFetchedChecksumFile),
-			new (std::nothrow) GeneralFileChecksumAccessor(repoCache.Entry(),
-				true),
+			new (std::nothrow) GeneralFileChecksumAccessor(
+				BEntry(repoCachePath.Path()), true),
 			false);
 	if (validateChecksumJob == NULL)
 		return B_NO_MEMORY;
@@ -162,11 +175,7 @@ BRefreshRepositoryRequest::_FetchRepositoryCache()
 
 	// job activating the cache
 	BPath targetRepoCachePath;
-	BPackageRoster roster;
-	result = fRepoConfig.IsUserSpecific()
-		? roster.GetUserRepositoryCachePath(&targetRepoCachePath, true)
-		: roster.GetCommonRepositoryCachePath(&targetRepoCachePath, true);
-	if (result != B_OK)
+	if ((result = GetCacheDirectory(fRepoConfig, targetRepoCachePath)) != B_OK)
 		return result;
 	BDirectory targetDirectory(targetRepoCachePath.Path());
 	ActivateRepositoryCacheJob* activateJob

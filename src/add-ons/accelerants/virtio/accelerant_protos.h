@@ -25,6 +25,7 @@ status_t virtio_gpu_get_accelerant_device_info(accelerant_device_info *adi);
 sem_id virtio_gpu_accelerant_retrace_semaphore(void);
 void virtio_gpu_flush_region(const fill_rect_params* rects, uint32 count);
 void virtio_gpu_set_damage_reporting(bool complete);
+status_t virtio_gpu_get_present_feedback(accelerant_present_feedback *feedback);
 
 // modes & constraints
 uint32 virtio_gpu_accelerant_mode_count(void);

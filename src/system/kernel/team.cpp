@@ -1590,6 +1590,38 @@ create_team_arg(struct team_arg** _teamArg, const char* path, char** flatArgs,
 }
 
 
+/*!	Registers the team's commpage image. A function of its own, so that the
+	image info (with a path of B_PATH_NAME_LENGTH) isn't part of the frame of
+	team_create_thread_start_internal(), which the loading of the program
+	(file system and disk I/O, page faults) is stacked on.
+*/
+static status_t __attribute__((noinline))
+register_commpage_image(Team* team)
+{
+	image_id commPageImage = get_commpage_image();
+	extended_image_info imageInfo;
+	status_t err = get_image_info(commPageImage, &imageInfo.basic_info);
+	if (err != B_OK) {
+		TRACE(("team_create_thread_start: get_image_info() failed: %s\n",
+			strerror(err)));
+		return err;
+	}
+	imageInfo.basic_info.text = team->commpage_address;
+	imageInfo.text_delta = (ssize_t)(addr_t)team->commpage_address;
+	imageInfo.symbol_table = NULL;
+	imageInfo.symbol_hash = NULL;
+	imageInfo.string_table = NULL;
+	image_id image = register_image(team, &imageInfo, sizeof(imageInfo));
+	if (image < 0) {
+		TRACE(("team_create_thread_start: register_image() failed: %s\n",
+			strerror(image)));
+		return image;
+	}
+	user_debug_image_created(&imageInfo.basic_info);
+	return B_OK;
+}
+
+
 static status_t
 team_create_thread_start_internal(void* args)
 {
@@ -1675,27 +1707,9 @@ team_create_thread_start_internal(void* args)
 		return commPageArea;
 	}
 
-	// Register commpage image
-	image_id commPageImage = get_commpage_image();
-	extended_image_info imageInfo;
-	err = get_image_info(commPageImage, &imageInfo.basic_info);
-	if (err != B_OK) {
-		TRACE(("team_create_thread_start: get_image_info() failed: %s\n",
-			strerror(err)));
+	err = register_commpage_image(team);
+	if (err != B_OK)
 		return err;
-	}
-	imageInfo.basic_info.text = team->commpage_address;
-	imageInfo.text_delta = (ssize_t)(addr_t)team->commpage_address;
-	imageInfo.symbol_table = NULL;
-	imageInfo.symbol_hash = NULL;
-	imageInfo.string_table = NULL;
-	image_id image = register_image(team, &imageInfo, sizeof(imageInfo));
-	if (image < 0) {
-		TRACE(("team_create_thread_start: register_image() failed: %s\n",
-			strerror(image)));
-		return image;
-	}
-	user_debug_image_created(&imageInfo.basic_info);
 
 	// NOTE: Normally arch_thread_enter_userspace() never returns, that is
 	// automatic variables with function scope will never be destroyed.
@@ -2197,15 +2211,15 @@ hand_exec_to_main_thread(Team* team, struct team_arg* teamArgs)
 }
 
 
-/*!	Loads a new image into the current team.
-	If successful, this function does not return and will takeover ownership of
-	the arguments provided.
+/*!	Prepares loading a new image into the current team: on success,
+	\a _teamArgs is set and has taken over ownership of the arguments, and
+	exec_team_args() (or hand_exec_to_main_thread()) completes the exec.
 	This function may only be called in a userland team (caused by one of the
 	exec*() syscalls).
 */
 static status_t
-exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
-	int32 argCount, int32 envCount, mode_t umask)
+prepare_exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
+	int32 argCount, int32 envCount, mode_t umask, team_arg*& _teamArgs)
 {
 	char** flatArgs = _flatArgs;
 	Team* team = thread_get_current_thread()->team;
@@ -2229,11 +2243,8 @@ exec_team(const char* path, char**& _flatArgs, size_t flatArgsSize,
 	_flatArgs = NULL;
 		// args are owned by the team_arg structure now
 
-	// Only the main thread can exec, since its ID is the team ID.
-	if (thread_get_current_thread() != team->main_thread)
-		return hand_exec_to_main_thread(team, teamArgs);
-
-	return exec_team_args(teamArgs);
+	_teamArgs = teamArgs;
+	return B_OK;
 }
 
 
@@ -2423,6 +2434,19 @@ fork_team(void)
 			parentThread->name, parentThread->priority, NULL, team->id, thread);
 		threadCreationAttributes.forkArgs = forkArgs;
 		threadCreationAttributes.flags |= THREAD_CREATION_FLAG_DEFER_SIGNALS;
+
+		// The child's only thread is a replica of the calling thread, so it
+		// keeps that thread's pthread: pthread_self() and the thread-specific
+		// data must not change to the main thread's when a thread other than
+		// the main thread forks. The address space is a copy, so the pointer
+		// is valid in the child.
+		pthread_t pthread = NULL;
+		if (user_memcpy(&pthread, &parentThread->user_thread->pthread,
+				sizeof(pthread)) != B_OK) {
+			status = B_BAD_ADDRESS;
+			goto err6;
+		}
+		threadCreationAttributes.pthread = pthread;
 		threadCreationAttributes.signal_mask = thread->sig_block_mask;
 		threadID = thread_create_thread(threadCreationAttributes, false);
 		if (threadID < 0) {
@@ -4230,12 +4254,15 @@ getsid(pid_t id)
 //	#pragma mark - User syscalls
 
 
-status_t
-_user_exec(const char* userPath, const char* const* userFlatArgs,
-	size_t flatArgsSize, int32 argCount, int32 envCount, mode_t umask)
+/*!	Copies the path and the arguments of an exec*() call from userland and
+	prepares the exec. The path buffer lives in this function's frame only,
+	so that it isn't kept on the stack while the new program is loaded.
+*/
+static status_t __attribute__((noinline))
+copy_user_exec_args(const char* userPath, const char* const* userFlatArgs,
+	size_t flatArgsSize, int32 argCount, int32 envCount, mode_t umask,
+	team_arg*& _teamArgs)
 {
-	// NOTE: Since this function normally doesn't return, don't use automatic
-	// variables that need destruction in the function scope.
 	char path[B_PATH_NAME_LENGTH];
 
 	if (!IS_USER_ADDRESS(userPath) || !IS_USER_ADDRESS(userFlatArgs)
@@ -4248,13 +4275,34 @@ _user_exec(const char* userPath, const char* const* userFlatArgs,
 		argCount, envCount, flatArgs);
 
 	if (error == B_OK) {
-		error = exec_team(path, flatArgs, _ALIGN(flatArgsSize), argCount,
-			envCount, umask);
-			// this one only returns in case of error
+		error = prepare_exec_team(path, flatArgs, _ALIGN(flatArgsSize),
+			argCount, envCount, umask, _teamArgs);
 	}
 
 	free(flatArgs);
 	return error;
+}
+
+
+status_t
+_user_exec(const char* userPath, const char* const* userFlatArgs,
+	size_t flatArgsSize, int32 argCount, int32 envCount, mode_t umask)
+{
+	// NOTE: Since this function normally doesn't return, don't use automatic
+	// variables that need destruction in the function scope.
+	struct team_arg* teamArgs;
+	status_t error = copy_user_exec_args(userPath, userFlatArgs, flatArgsSize,
+		argCount, envCount, umask, teamArgs);
+	if (error != B_OK)
+		return error;
+
+	// Only the main thread can exec, since its ID is the team ID.
+	Team* team = thread_get_current_thread()->team;
+	if (thread_get_current_thread() != team->main_thread)
+		return hand_exec_to_main_thread(team, teamArgs);
+
+	return exec_team_args(teamArgs);
+		// this one only returns in case of error
 }
 
 

@@ -476,6 +476,15 @@ PackageReaderImpl::Init(int fd, bool keepFD)
 		return B_BAD_DATA;
 	}
 
+	if (fPackageAttributesSection.stringsLength
+			> fPackageAttributesSection.uncompressedLength
+		|| fPackageAttributesSection.stringsCount
+			> fPackageAttributesSection.stringsLength) {
+		ErrorOutput()->PrintError("Error: Invalid package file: Invalid "
+			"package attributes section strings description\n");
+		return B_BAD_DATA;
+	}
+
 	// TOC length and compression
 	fTOCSection.compression = B_BENDIAN_TO_HOST_INT32(header.toc_compression);
 	fTOCSection.compressedLength

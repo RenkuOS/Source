@@ -510,7 +510,10 @@ sync_all_files(mount* vol)
 	// Note the nodes first, then sync them without the cache lock: put_vnode()
 	// frees a node that was removed in the meantime, and dosfs_remove_vnode()
 	// takes the cache lock. Taking it again while a writer waits for it would
-	// not return.
+	// not return. Syncing a file also takes its node lock in dosfs_io(), and
+	// dosfs_unlink(), dosfs_rename() and dosfs_rmdir() hold node locks while
+	// they wait for the cache lock in vcache_set_entry(), so the cache lock
+	// must stay dropped while the files are synced.
 	ino_t* vnids = NULL;
 	uint32 vnidCount = 0;
 	for (uint32 capacity = 64; ; ) {

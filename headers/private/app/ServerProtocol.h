@@ -120,6 +120,7 @@ enum {
 	AS_SET_SYSTEM_FONT,
 	AS_GET_SYSTEM_FONTS,
 	AS_GET_SYSTEM_DEFAULT_FONT,
+	AS_SET_UI_SCALE,
 	AS_SYSTEM_FONT_CHANGED,
 
 	AS_GET_FONT_LIST_REVISION,
@@ -419,6 +420,12 @@ enum {
 // and replies B_OK if the window now follows the pointer.
 enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
+};
+
+// RenkuOS: suspend or resume the display via optional accelerant power hooks.
+// Root-only; takes a bool (suspended) and replies with status_t.
+enum {
+	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
 };
 
 // bitmap allocation flags

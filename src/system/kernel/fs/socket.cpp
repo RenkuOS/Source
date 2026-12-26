@@ -397,6 +397,19 @@ create_socket_fd(net_socket* socket, int flags, bool kernel)
 		SO_NONBLOCK, &nonBlock, &nonBlockLen);
 	if (error != B_OK)
 		return error;
+	// SOCK_NONBLOCK has to reach the socket, not just the descriptor's open
+	// mode: the stack decides whether connect(), recv() and friends block,
+	// and it never looks at the open mode. Setting only O_NONBLOCK left a
+	// socket that F_GETFL reported non-blocking but that blocked anyway, so
+	// callers that trust it (curl) sat in recv() until the peer closed.
+	// fcntl(F_SETFL, O_NONBLOCK) goes through socket_set_flags(), which does
+	// the same.
+	if ((flags & SOCK_NONBLOCK) != 0 && !nonBlock) {
+		error = sStackInterface->ioctl(socket, B_SET_NONBLOCKING_IO, NULL, 0);
+		if (error != B_OK)
+			return error;
+	}
+
 	int oflags = 0;
 	if ((flags & SOCK_CLOEXEC) != 0)
 		oflags |= O_CLOEXEC;

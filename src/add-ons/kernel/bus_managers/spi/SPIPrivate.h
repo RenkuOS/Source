@@ -63,6 +63,7 @@ private:
 class SPIBus {
 public:
 								SPIBus(device_node* node, uint8 id);
+								~SPIBus();
 
 			status_t			InitCheck() const { return fStatus; }
 
@@ -82,6 +83,7 @@ private:
 			uint8				fID;
 			spi_sim_interface*	fController;
 			void*				fCookie;
+			recursive_lock		fLock;
 };
 
 

@@ -21,3 +21,8 @@ SimpleTest DiskDeviceTest
 ;
 
 Depends DiskDeviceTest : userland_disk_system_modules ;
+
+SimpleTest PartitionDelegateTest
+	: PartitionDelegateTest.cpp
+	: be [ TargetLibstdc++ ]
+;

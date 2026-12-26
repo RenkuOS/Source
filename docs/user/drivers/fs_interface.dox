@@ -1809,6 +1809,22 @@
 	\return \c B_OK if everything went fine, another error code otherwise.
 */
 
+
+/*!
+	\fn status_t put_vnode_async(fs_volume *volume, ino_t vnodeID)
+	\brief Surrenders a reference to the specified vnode, without freeing it in
+		the calling thread.
+
+	Like put_vnode(), but if this was the last reference, another thread calls
+	the hook that frees the node. Use it where the caller must not wait for the
+	locks of the file system, like in the \a finished hook passed to
+	do_iterative_fd_io().
+
+	\param volume The volume object.
+	\param vnodeID The ID of the node.
+	\return \c B_OK if everything went fine, another error code otherwise.
+*/
+
 /*!
 	\fn status_t acquire_vnode(fs_volume *volume, ino_t vnodeID)
 	\brief Acquires another reference to a vnode.

@@ -91,6 +91,7 @@ private:
 
 	void				_AddLocalDevice(const char* path);
 	void				_RemoveLocalDevice(LocalDeviceImpl* device);
+	void				_ScheduleDeviceSetup(hci_id id);
 	LocalDeviceImpl*	_LocalDeviceByPath(const char* path);
 	void				_RescanDevices();
 

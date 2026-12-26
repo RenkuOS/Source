@@ -17,6 +17,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <unistd.h>
 
 
 enum FormatType
@@ -26,6 +27,12 @@ enum FormatType
 	kHumanReadable,
 	kUnspecified
 };
+
+
+// Bold headings, only when writing to a terminal: they would garble the
+// output when it is read by another program (e.g. "watch df").
+static const char* sBold = "";
+static const char* sNormal = "";
 
 
 void
@@ -218,9 +225,9 @@ PrintCompact(dev_t device, FormatType format, bool strictPosix, bool all)
 		printf("     %s ", UsePercentage(info.total_blocks, info.free_blocks, true));
 		PrintMountPoint(info.dev, false);
 	} else {
-		printf("\x1B[1m");
+		printf("%s", sBold);
 		PrintMountPoint(info.dev, false);
-		printf("\x1B[0m\n");
+		printf("%s\n", sNormal);
 		PrintType(info.fsh_name);
 		PrintBlocks(info.total_blocks, info.block_size, format);
 		PrintBlocks(info.free_blocks, info.block_size, format);
@@ -266,6 +273,11 @@ ShowUsage(const char *programName)
 int
 main(int argc, char **argv)
 {
+	if (isatty(STDOUT_FILENO)) {
+		sBold = "\x1B[1m";
+		sNormal = "\x1B[0m";
+	}
+
 	char *programName = argv[0];
 	if (strrchr(programName, '/'))
 		programName = strrchr(programName, '/') + 1;
@@ -344,9 +356,10 @@ main(int argc, char **argv)
 			format == kHumanReadable ? "Capacity"
 				: (format == k512Block ? "512-blocks" : "1024-blocks"));
 	} else {
-		printf("\x1B[1mVolume\x1B[0m\n"
+		printf("%sVolume%s\n"
 			   " Type        Total      Free      Flags   Used%%  Device\n"
-			   "----------- ---------- --------- ------- ------ -------------------\n");
+			   "----------- ---------- --------- ------- ------ -------------------\n",
+			sBold, sNormal);
 	}
 
 	int32 cookie = 0;

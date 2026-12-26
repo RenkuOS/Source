@@ -516,6 +516,9 @@ const char*		ui_color_name(color_which which);
 color_which		which_ui_color(const char* name);
 void			set_ui_color(const color_which& which, const rgb_color& color);
 void			set_ui_colors(const BMessage* colors);
+
+float			ui_scale();
+void			set_ui_scale(float scale);
 rgb_color		tint_color(rgb_color color, float tint);
 
 /*!	Whether the user interface is dark: light text on a darker panel. An

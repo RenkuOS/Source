@@ -1,6 +1,8 @@
 /*
  * Copyright 2026, Haiku, Inc. All Rights Reserved.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 #ifndef _GPIO_TEGRA_H
 #define _GPIO_TEGRA_H
@@ -29,7 +31,7 @@
 // number of pins of the controller
 #define TEGRA_GPIO_PIN_COUNT	224
 
-// the largest owner string that is remembered
+// the size of an owner string, with its end: acquire() refuses longer ones
 #define TEGRA_GPIO_OWNER_LENGTH	32
 
 // interrupt modes
@@ -76,7 +78,9 @@ typedef struct tegra_gpio_interface {
 	status_t	(*set_interrupt)(uint32 pin, uint32 mode,
 					tegra_gpio_interrupt_handler handler, void* data);
 
-	//! Disables the interrupt of \a pin and clears its pending event.
+	/*!	Disables the interrupt of \a pin and clears its pending event. Waits
+		for a handler that is still running, as release() does: afterwards its
+		data may be freed. */
 	status_t	(*clear_interrupt)(uint32 pin);
 } tegra_gpio_interface;
 

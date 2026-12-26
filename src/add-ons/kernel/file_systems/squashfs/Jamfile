@@ -24,7 +24,6 @@ KernelAddon squashfs :
 	kernel_interface.cpp
 	Attribute.cpp
 	Inode.cpp
-	lz4.cpp
 	lzo.cpp
 	Volume.cpp
 
@@ -35,6 +34,7 @@ KernelAddon squashfs :
 	xz_dec_lzma2.c
 	xz_dec_stream.c
 	:
+	kernel_liblz4.a
 	kernel_libz.a
 	$(zstdKernelLib)
 ;

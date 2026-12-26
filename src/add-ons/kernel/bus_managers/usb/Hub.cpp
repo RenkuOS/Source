@@ -587,8 +587,12 @@ Hub::Explore(change_item **changeList)
 						hubPort = i + 1;
 					}
 
+					// The hub address and port above tell where the
+					// transaction translator of the device is. The port
+					// the device is attached to is passed on its own, as
+					// it is another one behind a full or low speed hub.
 					Device *newDevice = GetBusManager()->AllocateDevice(this,
-						hubAddress, hubPort, speed);
+						hubAddress, hubPort, i + 1, speed);
 
 					if (newDevice) {
 						newDevice->Changed(changeList, true);

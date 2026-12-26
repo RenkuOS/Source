@@ -443,6 +443,7 @@ module_info* modules[] = {
 	(module_info*)&gACPIDeviceModule,
 	(module_info*)&embedded_controller_driver_module,
 	(module_info*)&embedded_controller_device_module,
+	(module_info*)&gAcpiEcModule,
 	(module_info*)&gAcpiCallDeviceModule,
 	NULL
 };

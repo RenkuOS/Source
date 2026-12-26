@@ -58,6 +58,24 @@ referer_for(const BUrl& url)
 }
 
 
+static int
+port_for(const BUrl& url)
+{
+	if (url.HasPort())
+		return url.Port();
+	return url.Protocol() == "https" ? 443 : 80;
+}
+
+
+// Same scheme, host and port (RFC 6454 section 4).
+static bool
+same_origin(const BUrl& a, const BUrl& b)
+{
+	return a.Protocol() == b.Protocol() && a.Host().ICompare(b.Host()) == 0
+		&& port_for(a) == port_for(b);
+}
+
+
 namespace BPrivate {
 
 	class CheckedSecureSocket: public BSecureSocket
@@ -65,19 +83,45 @@ namespace BPrivate {
 		public:
 			CheckedSecureSocket(BHttpRequest* request);
 
+			status_t		Connect(const BNetworkAddress& peer,
+					bigtime_t timeout = B_INFINITE_TIMEOUT);
 			bool			CertificateVerificationFailed(BCertificate& certificate,
 					const char* message);
 
+			// Whether the TCP connection was made, so that a failed TLS
+			// handshake can be told from a host that can't be reached.
+			bool			TCPConnected() const { return fTCPConnected; }
+
 		private:
 			BHttpRequest*	fRequest;
+			bool			fTCPConnected;
 	};
 
 
 	CheckedSecureSocket::CheckedSecureSocket(BHttpRequest* request)
 		:
 		BSecureSocket(),
-		fRequest(request)
+		fRequest(request),
+		fTCPConnected(false)
 	{
+	}
+
+
+	// BSecureSocket::Connect(), noting when the TCP connection is up.
+	status_t
+	CheckedSecureSocket::Connect(const BNetworkAddress& peer,
+		bigtime_t timeout)
+	{
+		status_t status = InitCheck();
+		if (status != B_OK)
+			return status;
+
+		status = BSocket::Connect(peer, timeout);
+		if (status != B_OK)
+			return status;
+
+		fTCPConnected = true;
+		return _SetupConnect(peer.HostName().String());
 	}
 
 
@@ -131,6 +175,7 @@ BHttpRequest::BHttpRequest(const BUrl& url, BDataIO* output, bool ssl,
 	fHttpVersion(B_HTTP_11),
 	fResult(url),
 	fRequestStatus(kRequestInitialState),
+	fSendCredentials(true),
 	fOptHeaders(NULL),
 	fOptPostFields(NULL),
 	fOptInputData(NULL),
@@ -153,6 +198,7 @@ BHttpRequest::BHttpRequest(const BHttpRequest& other)
 	fHttpVersion(other.fHttpVersion),
 	fResult(other.fUrl),
 	fRequestStatus(kRequestInitialState),
+	fSendCredentials(true),
 	fOptHeaders(NULL),
 	fOptPostFields(NULL),
 	fOptInputData(NULL),
@@ -239,6 +285,15 @@ void
 BHttpRequest::SetStopOnError(bool stop)
 {
 	fOptStopOnError = stop;
+}
+
+
+/*!	Refuse to follow a redirect from https to plain http, at any hop.
+*/
+void
+BHttpRequest::SetRefuseDowngrade(bool refuse)
+{
+	fOptRefuseDowngrade = refuse;
 }
 
 
@@ -414,6 +469,7 @@ BHttpRequest::_ResetOptions()
 	fOptSetCookies = true;
 	fOptDiscardData = false;
 	fOptStopOnError = false;
+	fOptRefuseDowngrade = false;
 	fOptDisableListener = false;
 	fOptAutoReferer = true;
 }
@@ -444,6 +500,8 @@ BHttpRequest::_ProtocolLoop()
 	bool newRequest;
 	bool credentialsSent = false;
 		// Retry with credentials only once after a 401 (per URL)
+	const BUrl originalUrl(fUrl);
+	fSendCredentials = true;
 
 	do {
 		newRequest = false;
@@ -517,10 +575,16 @@ BHttpRequest::_ProtocolLoop()
 				if (code == B_HTTP_STATUS_MOVED_PERMANENTLY
 					|| code == B_HTTP_STATUS_FOUND
 					|| code == B_HTTP_STATUS_SEE_OTHER
-					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT) {
+					|| code == B_HTTP_STATUS_TEMPORARY_REDIRECT
+					|| code == B_HTTP_STATUS_PERMANENT_REDIRECT) {
 					BString locationUrl = fHeaders["Location"];
 
 					fUrl = BUrl(fUrl, locationUrl);
+
+					// The user name and password given to this request are
+					// for the URL it was made for, not for wherever it is
+					// redirected to.
+					fSendCredentials = same_origin(fUrl, originalUrl);
 
 					// 302 and 303 redirections also convert POST requests to GET
 					// (and remove the posted form data)
@@ -538,6 +602,14 @@ BHttpRequest::_ProtocolLoop()
 					if (--maxRedirs > 0) {
 						newRequest = true;
 						credentialsSent = false;
+
+						if (fOptRefuseDowngrade && fSSL
+							&& fUrl.Protocol() != "https") {
+							_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR,
+								"Refusing redirect from https to %s",
+								fUrl.UrlString().String());
+							return B_NOT_ALLOWED;
+						}
 
 						// Redirections may need a switch from http to https.
 						if (fUrl.Protocol() == "https")
@@ -580,8 +652,8 @@ BHttpRequest::_ProtocolLoop()
 					}
 
 					newRequest = false;
-					if (fOptUsername.Length() > 0 && status == B_OK
-						&& !credentialsSent) {
+					if (fOptUsername.Length() > 0 && fSendCredentials
+						&& status == B_OK && !credentialsSent) {
 						// If we received an username and password, add them
 						// to the request. This will either change the
 						// credentials for an existing request, or set them
@@ -645,32 +717,104 @@ get_codings(const BHttpHeaders& headers, const char* name,
 }
 
 
+// Whether a failed Connect() is worth retrying with another address of the
+// host: the host could not be reached at this one. Errors after the TCP
+// connection is up, in the TLS handshake, are not (see _Connect()).
+static bool
+is_unreachable_error(status_t error)
+{
+	switch (error) {
+		case B_TIMED_OUT:
+		case ECONNREFUSED:
+		case ECONNRESET:
+		case ENETUNREACH:
+		case ENETDOWN:
+		case EHOSTUNREACH:
+		case EHOSTDOWN:
+		case EADDRNOTAVAIL:
+			return true;
+		default:
+			return false;
+	}
+}
+
+
+// Connects fSocket to fRemoteAddr. BNetworkAddress prefers IPv6, so when
+// the host cannot be reached there, this tries its first address of the
+// other family, usually IPv4: IPv6 may be configured without working (#1594).
+// fRemoteAddr is left at the address that was connected to.
+status_t
+BHttpRequest::_Connect()
+{
+	// Through an SSL proxy the proxy connects to the host, and needs its name.
+	bool canFallBack = !(fSSL && fContext->UseProxy())
+		&& !fRemoteAddr.HostName().IsEmpty();
+	BNetworkAddress address = fRemoteAddr;
+
+	while (true) {
+		delete fSocket;
+
+		if (fSSL) {
+			if (fContext->UseProxy()) {
+				BNetworkAddress proxy(fContext->GetProxyHost(),
+					fContext->GetProxyPort());
+				fSocket = new(std::nothrow)
+					BPrivate::CheckedProxySecureSocket(proxy, this);
+			} else
+				fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
+		} else
+			fSocket = new(std::nothrow) BSocket();
+
+		if (fSocket == NULL)
+			return B_NO_MEMORY;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s (%s) on port %d.",
+			fUrl.Authority().String(), address.ToString(false).String(),
+			address.Port());
+		status_t error = fSocket->Connect(address, fTimeout);
+		// The socket blocks, so B_WOULD_BLOCK means that the connection
+		// timed out (SetTimeout()).
+		if (error == B_WOULD_BLOCK)
+			error = B_TIMED_OUT;
+
+		if (error == B_OK) {
+			fRemoteAddr = address;
+			return B_OK;
+		}
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
+			strerror(error));
+
+		// Once the TCP connection was made the host can be reached: a TLS
+		// handshake that failed or stalled there would only do so again.
+		BPrivate::CheckedSecureSocket* secureSocket
+			= dynamic_cast<BPrivate::CheckedSecureSocket*>(fSocket);
+		bool connected = secureSocket != NULL && secureSocket->TCPConnected();
+
+		if (!canFallBack || fQuit || connected || !is_unreachable_error(error))
+			return error;
+		canFallBack = false;
+
+		// The host name is kept for TLS (server name and certificate).
+		int otherFamily = address.Family() == AF_INET6 ? AF_INET : AF_INET6;
+		BNetworkAddress other(otherFamily, fRemoteAddr.HostName().String(),
+			fRemoteAddr.Port());
+		if (other.InitCheck() != B_OK || other.Family() != otherFamily)
+			return error;
+
+		_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Trying %s instead.",
+			other.ToString(false).String());
+		address = other;
+	}
+}
+
+
 status_t
 BHttpRequest::_MakeRequest()
 {
-	delete fSocket;
-
-	if (fSSL) {
-		if (fContext->UseProxy()) {
-			BNetworkAddress proxy(fContext->GetProxyHost(), fContext->GetProxyPort());
-			fSocket = new(std::nothrow) BPrivate::CheckedProxySecureSocket(proxy, this);
-		} else
-			fSocket = new(std::nothrow) BPrivate::CheckedSecureSocket(this);
-	} else
-		fSocket = new(std::nothrow) BSocket();
-
-	if (fSocket == NULL)
-		return B_NO_MEMORY;
-
-	_EmitDebug(B_URL_PROTOCOL_DEBUG_TEXT, "Connection to %s on port %d.",
-		fUrl.Authority().String(), fRemoteAddr.Port());
-	status_t connectError = fSocket->Connect(fRemoteAddr, fTimeout);
-
-	if (connectError != B_OK) {
-		_EmitDebug(B_URL_PROTOCOL_DEBUG_ERROR, "Socket connection error %s",
-			strerror(connectError));
+	status_t connectError = _Connect();
+	if (connectError != B_OK)
 		return connectError;
-	}
 
 	//! ProtocolHook:ConnectionOpened
 	if (fListener != NULL)
@@ -1161,7 +1305,7 @@ BHttpRequest::_SerializeHeaders()
 	if (fContext != NULL) {
 		BHttpAuthentication& authentication = fContext->GetAuthentication(fUrl);
 		if (authentication.Method() != B_HTTP_AUTHENTICATION_NONE) {
-			if (fOptUsername.Length() > 0) {
+			if (fOptUsername.Length() > 0 && fSendCredentials) {
 				authentication.SetUserName(fOptUsername);
 				authentication.SetPassword(fOptPassword);
 			}

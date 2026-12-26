@@ -103,6 +103,8 @@ struct xhci_endpoint {
 struct xhci_device {
 	uint8 slot;
 	uint8 address;
+	uint8 rh_port;	// root hub port the device is reached through
+	uint32 route;	// route string, see xhci_child_route()
 	area_id trb_area;
 	phys_addr_t trb_addr;
 	struct xhci_trb *trbs; // [XHCI_MAX_ENDPOINTS - 1][XHCI_ENDPOINT_RING_SIZE]
@@ -147,7 +149,7 @@ public:
 
 	virtual	Device *			AllocateDevice(Hub *parent,
 									int8 hubAddress, uint8 hubPort,
-									usb_speed speed);
+									uint8 parentPort, usb_speed speed);
 	virtual	void				FreeDevice(Device *device);
 
 			// Port operations for root hub

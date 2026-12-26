@@ -752,7 +752,7 @@ printf("FUSEVolume::Mount()\n");
 	_FileSystem()->GetVolumeCapabilities(fCapabilities);
 
 	const fuse_config& config = _FileSystem()->GetFUSEConfig();
-	fUseNodeIDs = config.use_ino;
+	fUseNodeIDs = config.use_ino || fOps != NULL;
 
 	// update the fuse_context::private_data field before calling into the FS
 	if (fFS != NULL) {
@@ -774,7 +774,7 @@ printf("FUSEVolume::Mount()\n");
 	if (fuseError != 0)
 		RETURN_ERROR(fuseError);
 
-	if (!fUseNodeIDs)
+	if (!fUseNodeIDs || fOps != NULL)
 		st.st_ino = FUSE_ROOT_ID;
 
 	// create a node and an entry object for the root node
@@ -1197,7 +1197,7 @@ FUSEVolume::ReadSymlink(void* _node, char* buffer, size_t bufferSize,
 	int fuseError;
 	if (fOps != NULL) {
 		fuseError = fuse_ll_readlink(fOps, node->id, buffer, bufferSize);
-		if (fuseError != 0) {
+		if (fuseError < 0) {
 			*_bytesRead = 0;
 			return fuseError;
 		}
@@ -1747,14 +1747,11 @@ FUSEVolume::Open(void* _node, int openMode, void** _cookie)
 	size_t pathLen;
 
 	int fuseError;
-	struct fuse_file_info llCookie = { 0 };
-		// FIXME store this in the FileCookie for lowlevel streams, we'll need it in read, write...
 	if (fOps != NULL) {
-		llCookie.flags = openMode;
 		if (S_ISDIR(node->type))
-			fuseError = fuse_ll_opendir(fOps, node->id, &llCookie);
+			fuseError = fuse_ll_opendir(fOps, node->id, cookie);
 		else
-			fuseError = fuse_ll_open(fOps, node->id, &llCookie);
+			fuseError = fuse_ll_open(fOps, node->id, cookie);
 	} else {
 		AutoLocker<Locker> locker(fLock);
 
@@ -1780,8 +1777,8 @@ FUSEVolume::Open(void* _node, int openMode, void** _cookie)
 			fuseError = fuse_ll_setattr(fOps, node->id, &st, FUSE_SET_ATTR_SIZE);
 
 			if (fuseError != 0) {
-				fuse_ll_flush(fOps, node->id, &llCookie);
-				fuse_ll_release(fOps, node->id, &llCookie);
+				fuse_ll_flush(fOps, node->id, cookie);
+				fuse_ll_release(fOps, node->id, cookie);
 				RETURN_ERROR(fuseError);
 			}
 		} else {
@@ -1868,7 +1865,8 @@ FUSEVolume::Close(void* _node, void* _cookie)
 	int fuseError;
 
 	if (fOps != NULL) {
-		fuseError = fuse_ll_flush(fOps, node->id, cookie);
+		fuseError = S_ISDIR(node->type)
+			? 0 : fuse_ll_flush(fOps, node->id, cookie);
 	} else {
 		AutoLocker<Locker> locker(fLock);
 
@@ -1914,8 +1912,11 @@ FUSEVolume::FreeCookie(void* _node, void* _cookie)
 	ObjectDeleter<FileCookie> cookieDeleter(cookie);
 
 	int fuseError;
-	if (fOps) {
-		fuseError = fuse_ll_release(fOps, node->id, cookie);
+	if (fOps != NULL) {
+		if (S_ISDIR(node->type))
+			fuseError = fuse_ll_releasedir(fOps, node->id, cookie);
+		else
+			fuseError = fuse_ll_release(fOps, node->id, cookie);
 	} else {
 		AutoLocker<Locker> locker(fLock);
 
@@ -2259,9 +2260,8 @@ FUSEVolume::ReadDir(void* _node, void* _cookie, void* buffer, size_t bufferSize,
 		if (fOps != NULL) {
 			locker.Unlock();
 
-			// TODO pass the cookie from opendir here instead of NULL
 			fuseError = fuse_ll_readdir(fOps, node->id, &readDirBuffer, (char*)buffer, bufferSize,
-				&_AddReadDirEntryLowLevel, offset, NULL);
+				&_AddReadDirEntryLowLevel, offset, cookie);
 
 			// The request filler may or may not be used. If the filesystem decides that it has
 			// already cached the directory, it can reply with an already filled buffer from a
@@ -2271,11 +2271,14 @@ FUSEVolume::ReadDir(void* _node, void* _cookie, void* buffer, size_t bufferSize,
 			if (fuseError > 0) {
 				struct dirent* dirent = (struct dirent*)buffer;
 				while (countRead < count
+					&& (char*)dirent + offsetof(struct dirent, d_name) < (char*)buffer + fuseError
+					&& (size_t)dirent->d_reclen > offsetof(struct dirent, d_name)
 					&& (char*)dirent + dirent->d_reclen <= (char*)buffer + fuseError) {
+					ino_t entryID;
+					if (_GetNodeID(node, dirent->d_name, &entryID))
+						dirent->d_ino = entryID;
 					countRead++;
 					dirent = (struct dirent*)(((char*)dirent) + dirent->d_reclen);
-					if (dirent->d_reclen == 0)
-						break;
 				}
 				cookie->currentEntryOffset += (char*)dirent - (char*)buffer;
 
@@ -2743,7 +2746,9 @@ FUSEVolume::_InternalGetNode(FUSENode* dir, const char* entryName,
 	int fuseError;
 	struct stat st;
 	if (fOps != NULL) {
-		fuseError = fuse_ll_lookup(fOps, dir->id, entryName, &st);
+		ino_t dirID = dir->id;
+		locker.Unlock();
+		fuseError = fuse_ll_lookup(fOps, dirID, entryName, &st);
 	} else {
 		// construct a path for the entry
 		char path[B_PATH_NAME_LENGTH];
@@ -2759,6 +2764,8 @@ FUSEVolume::_InternalGetNode(FUSENode* dir, const char* entryName,
 	}
 	if (fuseError != 0)
 		return fuseError;
+
+	locker.Lock();
 
 	// lookup the entry in the table again
 	entry = fEntries.Lookup(FUSEEntryRef(dir->id, entryName));
@@ -2807,8 +2814,6 @@ FUSEVolume::_InternalGetNode(FUSENode* dir, const char* entryName,
 
 	fEntries.Insert(entry);
 	node->entries.Add(entry);
-
-	locker.Unlock();
 
 	// get a reference for the caller
 	node->refCount++;
@@ -3343,112 +3348,18 @@ FUSEVolume::_AddReadDirEntryLowLevel(ReadDirBuffer* buffer, char* buf, size_t bu
 	PRINT(("FUSEVolume::_AddReadDirEntryLowLevel(%p, \"%s\", %#x, %" B_PRId64 ", %"
 		B_PRId64 "\n", buffer, name, type, nodeID, offset));
 
-	AutoLocker<Locker> locker(fLock);
+	size_t entryLen = offsetof(struct dirent, d_name) + strlen(name) + 1;
+	entryLen = ROUNDUP(entryLen, 8);
+	if (buf == NULL || bufsize < entryLen)
+		return 1;
 
-	size_t entryLen = 0;
-
-	// create a node and an entry, if necessary
-	ino_t dirID = buffer->directory->id;
-	FUSEEntry* entry;
-	if (strcmp(name, ".") == 0) {
-		// current dir entry
-		nodeID = dirID;
-		type = S_IFDIR;
-	} else if (strcmp(name, "..") == 0) {
-		// parent dir entry
-		FUSEEntry* parentEntry = buffer->directory->entries.Head();
-		if (parentEntry == NULL) {
-			ERROR(("FUSEVolume::_AddReadDirEntry(): dir %" B_PRId64
-				" has no entry!\n", dirID));
-			return 0;
-		}
-		nodeID = parentEntry->parent->id;
-		type = S_IFDIR;
-	} else if ((entry = fEntries.Lookup(FUSEEntryRef(dirID, name))) == NULL) {
-		// get the node
-		FUSENode* node = NULL;
-		if (fUseNodeIDs)
-			node = fNodes.Lookup(nodeID);
-		else
-			nodeID = _GenerateNodeID();
-
-		if (node == NULL) {
-			// no node yet -- create one
-
-			// If we don't have a valid type, we need to stat the node first.
-			if (type == 0) {
-				struct stat st;
-				int fuseError;
-				if (fOps != NULL) {
-					fuseError = fuse_ll_getattr(fOps, node->id, &st);
-				} else {
-					char path[B_PATH_NAME_LENGTH];
-					size_t pathLen;
-					status_t error = _BuildPath(buffer->directory, name, path,
-							pathLen);
-					if (error != B_OK) {
-						buffer->error = error;
-						return 0;
-					}
-
-					locker.Unlock();
-
-					// stat the path
-					fuseError = fuse_fs_getattr(fFS, path, &st);
-				}
-
-				locker.Lock();
-
-				if (fuseError != 0) {
-					buffer->error = fuseError;
-					return 0;
-				}
-
-				type = st.st_mode & S_IFMT;
-			}
-
-			node = new(std::nothrow) FUSENode(nodeID, type);
-			if (node == NULL) {
-				buffer->error = B_NO_MEMORY;
-				return 1;
-			}
-			PRINT(("  -> create node: %p, id: %" B_PRId64 "\n", node, nodeID));
-
-			fNodes.Insert(node);
-		} else {
-			// get a node reference for the entry
-			node->refCount++;
-		}
-
-		// create the entry
-		entry = FUSEEntry::Create(buffer->directory, name, node);
-		if (entry == NULL) {
-			_PutNode(node);
-			buffer->error = B_NO_MEMORY;
-			return 1;
-		}
-
-		buffer->directory->refCount++;
-			// dir reference for the entry
-
-		fEntries.Insert(entry);
-		node->entries.Add(entry);
-	} else {
-		// TODO: Check whether the node's ID matches the one we got (if any)!
-		nodeID = entry->node->id;
-		type = entry->node->type;
-	}
-
-	// fill in the dirent
+	// Fill in the dirent with the filesystem's hint; low-level node IDs and
+	// FUSENode/FUSEEntry mappings are resolved through lookup in ReadDir()
+	// once fuse_ll_readdir() returns.
 	dirent* dirEntry = (dirent*)(buf);
 	dirEntry->d_dev = fID;
 	dirEntry->d_ino = nodeID;
 	strcpy(dirEntry->d_name, name);
-
-	// align the entry length, so the next dirent will be aligned
-	entryLen = offsetof(struct dirent, d_name) + strlen(name) + 1;
-	entryLen = ROUNDUP(entryLen, 8);
-
 	dirEntry->d_reclen = entryLen;
 
 	// update the buffer

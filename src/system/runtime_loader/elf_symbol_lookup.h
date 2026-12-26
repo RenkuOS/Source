@@ -18,6 +18,7 @@
 
 uint32 elf_hash(const char* name);
 uint32 elf_gnuhash(const char* name);
+uint32 dynamic_symbol_count(const image_t* image);
 
 
 struct SymbolLookupInfo {
@@ -47,7 +48,7 @@ struct SymbolLookupInfo {
 struct SymbolLookupCache {
 	SymbolLookupCache(image_t* image)
 		:
-		fTableSize(image->symhash != NULL ? image->symhash[1] : 0),
+		fTableSize(dynamic_symbol_count(image)),
 		fValues(NULL),
 		fDSOs(NULL),
 		fValuesResolved(NULL)

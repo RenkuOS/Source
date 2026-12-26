@@ -286,14 +286,13 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 
 	if (end > oldSize) {
 		status_t status = Resize(transaction, end);
+		if (status == B_OK)
+			status = WriteBack(transaction);
 		if (status != B_OK) {
-			*_length = 0;
-			WriteLockInTransaction(transaction);
-			return status;
-		}
-
-		status = WriteBack(transaction);
-		if (status != B_OK) {
+			// The caller aborts the transaction, which reloads the inode
+			// with its old size; the file cache and map must follow it.
+			file_cache_set_size(FileCache(), oldSize);
+			file_map_set_size(Map(), oldSize);
 			*_length = 0;
 			WriteLockInTransaction(transaction);
 			return status;
@@ -302,20 +301,40 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 
 	writeLocker.Unlock();
 
+	status_t status = B_OK;
 	if (oldSize < pos)
-		FillGapWithZeros(oldSize, pos);
+		status = FillGapWithZeros(oldSize, pos);
 
-	if (length == 0) {
+	if (status == B_OK && length == 0) {
 		// Probably just changed the file size with the pos parameter
 		return B_OK;
 	}
 
-	TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
-		B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
-	status_t status = file_cache_write(FileCache(), NULL, pos, buffer,
-		_length);
+	if (status == B_OK) {
+		TRACE("Inode::WriteAt(): Performing write: %p, %" B_PRIdOFF ", %p, %"
+			B_PRIuSIZE "\n", FileCache(), pos, buffer, *_length);
+		status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
+	} else
+		*_length = 0;
 
 	WriteLockInTransaction(transaction);
+
+	// A growing write that did not get all of its data into the file must
+	// not keep the new size: the part it did not write would read what its
+	// new blocks held before, data of deleted files, for example. Take the
+	// size back to the end of what was written, or to the old size on an
+	// error (the caller aborts the transaction then, but that only reloads
+	// the inode, not the size of the file cache and map).
+	if (end > oldSize) {
+		off_t keepSize = oldSize;
+		if (status == B_OK && pos + (off_t)*_length > oldSize)
+			keepSize = pos + (off_t)*_length;
+		if (keepSize < end && Size() > keepSize) {
+			status_t shrinkStatus = Resize(transaction, keepSize);
+			if (status == B_OK)
+				status = shrinkStatus;
+		}
+	}
 
 	TRACE("Inode::WriteAt(): Done\n");
 
@@ -820,21 +839,28 @@ Inode::_EnlargeDataStream(Transaction& transaction, off_t size)
 		return B_OK;
 	}
 
-	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	off_t allocatedBlocks = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t streamStatus;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Enlarge(transaction, end);
+		streamStatus = stream.Enlarge(transaction, allocatedBlocks);
 		ASSERT(stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Enlarge(transaction, end);
+		streamStatus = stream.Enlarge(transaction, allocatedBlocks);
 	}
+	if (streamStatus != B_OK)
+		return streamStatus;
+
 	TRACE("Inode::_EnlargeDataStream(): Setting size to %" B_PRIdOFF "\n",
 		size);
 	fNode.SetSize(size);
-	TRACE("Inode::_EnlargeDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	// Enlarge() replaces its in/out block-count argument with the number of
+	// data and metadata blocks it allocated, not the new file block count.
+	TRACE("Inode::_EnlargeDataStream(): Adding allocated block count %"
+		B_PRIdOFF "\n", allocatedBlocks);
+	return _SetNumBlocks(NumBlocks()
+		+ allocatedBlocks * (fVolume->BlockSize() / 512));
 }
 
 
@@ -861,20 +887,29 @@ Inode::_ShrinkDataStream(Transaction& transaction, off_t size)
 		return B_OK;
 	}
 
-	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	off_t freedBlocks = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t streamStatus;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Shrink(transaction, end);
+		streamStatus = stream.Shrink(transaction, freedBlocks);
 		ASSERT(stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Shrink(transaction, end);
+		streamStatus = stream.Shrink(transaction, freedBlocks);
 	}
+	if (streamStatus != B_OK)
+		return streamStatus;
 
 	fNode.SetSize(size);
-	TRACE("Inode::_ShrinkDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	// Shrink() replaces its in/out block-count argument with the number of
+	// data and metadata blocks it freed. In particular, truncating to zero
+	// still reports every removed block even though the target count is zero.
+	TRACE("Inode::_ShrinkDataStream(): Subtracting freed block count %"
+		B_PRIdOFF "\n", freedBlocks);
+	uint64 freedSectors = freedBlocks * (fVolume->BlockSize() / 512);
+	uint64 numBlocks = NumBlocks();
+	return _SetNumBlocks(numBlocks > freedSectors
+		? numBlocks - freedSectors : 0);
 }
 
 

@@ -126,6 +126,8 @@ public:
 
 			InterfaceAddress*	FirstForFamily(int family);
 			InterfaceAddress*	FirstUnconfiguredForFamily(int family);
+			InterfaceAddress*	AddressForRoute(net_domain* domain,
+									const sockaddr* gateway);
 			InterfaceAddress*	AddressForDestination(net_domain* domain,
 									const sockaddr* destination);
 			InterfaceAddress*	SourceAddressForDestination(net_domain* domain,
@@ -133,6 +135,9 @@ public:
 									const InterfaceAddress* preferred = NULL);
 			InterfaceAddress*	AddressForLocal(net_domain* domain,
 									const sockaddr* local);
+			bool				HasLocalAddress(net_domain* domain,
+									const sockaddr* local,
+									const InterfaceAddress* except);
 
 			status_t			AddAddress(InterfaceAddress* address);
 			void				RemoveAddress(InterfaceAddress* address);
