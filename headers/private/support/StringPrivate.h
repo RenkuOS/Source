@@ -27,29 +27,14 @@ public:
 		return fString.fPrivateData;
 	}
 
-	bool IsShareable() const
-	{
-		return fString._IsShareable();
-	}
-
 	static int32& DataRefCount(char* data)
 	{
 		return *(((int32 *)data) - 2);
 	}
 
-	int32& DataRefCount()
-	{
-		return DataRefCount(Data());
-	}
-
 	static int32& DataLength(char* data)
 	{
 		return *(((int32*)data) - 1);
-	}
-
-	int32& DataLength()
-	{
-		return DataLength(Data());
 	}
 
 	static void IncrementDataRefCount(char* data)
