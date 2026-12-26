@@ -3017,10 +3017,12 @@ vm_clone_area(team_id team, const char* name, void** address,
 			}
 		} else {
 			// The same memory must not be mapped with different types. Drivers
-			// set one for physically contiguous buffers; a private mapping
-			// gets pages of its own.
+			// set one for physically contiguous buffers (a single page is
+			// contiguous, too, but vm_create_anonymous_area() makes such an
+			// area B_FULL_LOCK); a private mapping gets pages of its own.
 			uint32 memoryType = 0;
-			if (sourceArea->wiring == B_CONTIGUOUS
+			if ((sourceArea->wiring == B_CONTIGUOUS
+					|| sourceArea->Size() == B_PAGE_SIZE)
 				&& mapping != REGION_PRIVATE_MAP) {
 				memoryType = sourceArea->MemoryType();
 				newArea->SetMemoryType(memoryType);
