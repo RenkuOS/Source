@@ -34,11 +34,13 @@
 #	include <netdb.h>
 #	include <netinet/in.h>
 #	include <sys/socket.h>
+#	include <sys/time.h>
 #	include <unistd.h>
 #else
 #	include <arpa/inet.h>
 #	include <errno.h>
 #	include <netdb.h>
+#	include <sys/time.h>
 #	include <unistd.h>
 #endif
 
@@ -310,28 +312,46 @@ SMBSession::_SendAndReceive(uint16 command, size_t bodyLength, bool sign,
 		_SignIfNeeded();
 
 	uint64 messageID = fMessageID;
-	if (_SendMessage() != B_OK)
+	if (_SendMessage() != B_OK) {
+		// a partial write leaves the stream desynchronised: the server
+		// would interpret the next bytes as the rest of this message.
+		// The session cannot continue on this connection.
+		Disconnect();
 		return B_ERROR;
+	}
 	fMessageID++;
 
 	// read replies until the one answering this message arrives;
 	// STATUS_PENDING interim responses share the message id but must
 	// be waited through (Windows sends them for slow creates/writes)
 	for (;;) {
-		if (_ReceiveMessage() != B_OK)
+		if (_ReceiveMessage() != B_OK) {
+			// covers the receive timeout firing on a vanished server as
+			// well as connection resets: a failed receive leaves the
+			// framing in an unknown state, so the stream is unusable.
+			// Tearing the session down makes every caller fail fast
+			// instead of hanging on a dead connection.
+			Disconnect();
 			return B_ERROR;
-		if (get_le32(fReceiveBuffer) != SMB2_PROTOCOL_ID)
+		}
+		if (get_le32(fReceiveBuffer) != SMB2_PROTOCOL_ID) {
+			Disconnect();
 			return B_ERROR;
-		if (get_le64(fReceiveBuffer + 24) != messageID)
-			return B_ERROR;
+		}
+		if (get_le64(fReceiveBuffer + 24) != messageID) {
 			// single in-flight message per session; a mismatched id
 			// means the exchange is broken beyond recovery
+			Disconnect();
+			return B_ERROR;
+		}
 		if (sign && _VerifySignature() != B_OK) {
 			SMBDEBUG("response signature verification failed\n");
+			// the session can no longer be trusted: an on-path attacker
+			// could otherwise rewrite file contents and metadata the
+			// kernel acts on. MS-SMB2 3.1.5.1 requires dropping the
+			// connection on a verification failure.
+			Disconnect();
 			return B_ERROR;
-				// the session can no longer be trusted: an on-path
-				// attacker could otherwise rewrite file contents and
-				// metadata the kernel acts on
 		}
 		fLastStatus = get_le32(fReceiveBuffer + 8);
 		if (fLastStatus != NT_STATUS_PENDING)
@@ -390,6 +410,17 @@ SMBSession::Connect(const sockaddr* address, size_t addressLength,
 		SMBDEBUG("tcp socket failed: errno %d\n", errno);
 		return B_ERROR;
 	}
+
+	// a server that vanishes mid-session must not block every caller of
+	// the mount forever: bound each receive, and treat a broken receive
+	// as fatal to the session (see _SendAndReceive). The timeout is long
+	// because it is a dead-server backstop, not an operation timeout:
+	// slow-but-alive servers answer bytes well within it.
+	struct timeval receiveTimeout;
+	receiveTimeout.tv_sec = 60;
+	receiveTimeout.tv_usec = 0;
+	setsockopt(fSocket, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout,
+		sizeof(receiveTimeout));
 	SMBDEBUG("tcp socket=%d, connecting to %d.%d.%d.%d port %d family %d len %d\n",
 		fSocket, (int)(uint8)((const sockaddr_in*)address)->sin_addr.s_addr,
 		(int)(uint8)(((const sockaddr_in*)address)->sin_addr.s_addr >> 8),
