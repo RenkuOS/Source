@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 
+#include <Path.h>
 #include <Url.h>
 
 #include <TestSuiteAddon.h>
@@ -100,6 +101,7 @@ class UrlTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestWhitespaceMiddle);
 	CPPUNIT_TEST(TestEmpty);
 	CPPUNIT_TEST(TestFileUrl);
+	CPPUNIT_TEST(TestFileUrlFromPath);
 	CPPUNIT_TEST(TestValidFullUrl);
 	CPPUNIT_TEST(TestBadHosts);
 	CPPUNIT_TEST_SUITE_END();
@@ -744,6 +746,36 @@ public:
 		CPPUNIT_ASSERT(url.HasPath());
 		CPPUNIT_ASSERT(!url.HasRequest());
 		CPPUNIT_ASSERT(!url.HasFragment());
+	}
+
+	void TestFileUrlFromPath()
+	{
+		BUrl url(BPath("/boot/home/My Page #1?.html"));
+		CPPUNIT_ASSERT(url.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("file"), url.Protocol());
+		CPPUNIT_ASSERT(!url.HasHost());
+		CPPUNIT_ASSERT_EQUAL(BString("/boot/home/My%20Page%20%231%3F.html"),
+			url.Path());
+		CPPUNIT_ASSERT(!url.HasRequest());
+		CPPUNIT_ASSERT(!url.HasFragment());
+		CPPUNIT_ASSERT_EQUAL(
+			BString("file:/boot/home/My%20Page%20%231%3F.html"),
+			url.UrlString());
+		CPPUNIT_ASSERT_EQUAL(BString("/boot/home/My Page #1?.html"),
+			BUrl::UrlDecode(url.Path()));
+
+		// the URL string parses back to the same URL
+		BUrl parsed(url.UrlString().String(), false);
+		CPPUNIT_ASSERT_EQUAL(url.UrlString(), parsed.UrlString());
+		CPPUNIT_ASSERT_EQUAL(url.Path(), parsed.Path());
+
+		BUrl plain(BPath("/boot/home/index.html"));
+		CPPUNIT_ASSERT(plain.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("file:/boot/home/index.html"),
+			plain.UrlString());
+
+		BUrl empty((BPath()));
+		CPPUNIT_ASSERT(!empty.IsValid());
 	}
 
 	void TestDataUrl()
