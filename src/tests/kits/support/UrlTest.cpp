@@ -102,6 +102,7 @@ class UrlTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestFileUrl);
 	CPPUNIT_TEST(TestValidFullUrl);
 	CPPUNIT_TEST(TestBadHosts);
+	CPPUNIT_TEST(TestHostCutAtBadChar);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -992,6 +993,36 @@ public:
 			!(BUrl("http://<unexpected.characters>", true).IsValid()));
 		CPPUNIT_ASSERT_MESSAGE("whitespace",
 			!(BUrl("http://host.exa ple.com", true).IsValid()));
+	}
+
+	void TestHostCutAtBadChar()
+	{
+		// The host used to end at the first bad character, and the rest of
+		// the authority was dropped: the URL was valid for another host.
+		const char* bad[] = {
+			"http://exa$mple.com/",
+			"http://good.com&.evil.com/",
+			"http://good.com!/path",
+			"http://good.com$:80/",
+			"http://[::1]x/",
+			"http://[::1]x:80/",
+			"http://[::1/",
+			NULL
+		};
+		for (int i = 0; bad[i] != NULL; i++) {
+			BUrl url(bad[i], true);
+			CPPUNIT_ASSERT_MESSAGE(bad[i], !url.IsValid());
+		}
+
+		BUrl ipv6("http://[::1]:8080/x", true);
+		CPPUNIT_ASSERT(ipv6.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("[::1]"), ipv6.Host());
+		CPPUNIT_ASSERT_EQUAL(8080, ipv6.Port());
+
+		BUrl port("http://example.com:80/", true);
+		CPPUNIT_ASSERT(port.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("example.com"), port.Host());
+		CPPUNIT_ASSERT_EQUAL(80, port.Port());
 	}
 };
 
