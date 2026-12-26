@@ -204,6 +204,7 @@ const struct nvmm_x64_state nvmm_x86_reset_state = {
 		.fx_tw = 0x55,
 		.fx_zero = 0x55,
 		.fx_mxcsr = 0x1F80,
+		.fx_mxcsr_mask = 0x0000FFBF,
 	}
 };
 
