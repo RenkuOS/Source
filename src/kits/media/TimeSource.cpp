@@ -119,6 +119,10 @@ SlaveNodes::RemoveSlave(const media_node& node)
 } } // namespace BPrivate::media
 
 
+//! Set once the first GetTime() without a time source buffer was reported.
+static int32 sNoBufferReported = 0;
+
+
 /*************************************************************
  * protected BTimeSource
  *************************************************************/
@@ -166,8 +170,11 @@ BTimeSource::PerformanceTimeFor(bigtime_t real_time)
 	bigtime_t last_real_time;
 	float last_drift;
 
-	if (GetTime(&last_perf_time, &last_real_time, &last_drift) != B_OK)
-		debugger("BTimeSource::PerformanceTimeFor: GetTime failed");
+	if (GetTime(&last_perf_time, &last_real_time, &last_drift) != B_OK) {
+		// No usable time source state (see GetTime()); fall back to the
+		// identity mapping instead of taking the whole team down.
+		return real_time;
+	}
 
 	bigtime_t real_time_difference = real_time - last_real_time;
 	if (real_time_difference >= (1 << FLT_MANT_DIG)) {
@@ -195,8 +202,11 @@ BTimeSource::RealTimeFor(bigtime_t performance_time,
 	bigtime_t last_real_time;
 	float last_drift;
 
-	if (GetTime(&last_perf_time, &last_real_time, &last_drift) != B_OK)
-		debugger("BTimeSource::RealTimeFor: GetTime failed");
+	if (GetTime(&last_perf_time, &last_real_time, &last_drift) != B_OK) {
+		// No usable time source state (see GetTime()); fall back to the
+		// identity mapping instead of taking the whole team down.
+		return performance_time - with_latency;
+	}
 
 	bigtime_t perf_time_difference = performance_time - last_perf_time;
 	if (perf_time_difference >= (1 << FLT_MANT_DIG)) {
@@ -243,8 +253,16 @@ BTimeSource::GetTime(bigtime_t* performance_time,
 		return B_OK;
 	}
 
-	if (fBuf == NULL)
-		debugger("BTimeSource::GetTime: fBuf == NULL");
+	if (fBuf == NULL) {
+		// The shared time source area is missing: the time source node is
+		// gone, or this object was never fully set up. Report it once per
+		// team rather than calling debugger() from a real-time thread.
+		if (atomic_test_and_set(&sNoBufferReported, 1, 0) == 0) {
+			ERROR("BTimeSource::GetTime: no time source buffer, node %"
+				B_PRId32 "\n", ID());
+		}
+		return B_NO_INIT;
+	}
 
 	int32 index = _atomic_read(&fBuf->readindex);
 	index &= (TS_INDEX_COUNT - 1);
