@@ -3,3 +3,6 @@ SubDir HAIKU_TOP src add-ons kernel drivers sensor ;
 SubInclude HAIKU_TOP src add-ons kernel drivers sensor acpi_als ;
 SubInclude HAIKU_TOP src add-ons kernel drivers sensor kionix_accel ;
 
+if $(TARGET_ARCH) = arm {
+	SubInclude HAIKU_TOP src add-ons kernel drivers sensor adt7461 ;
+}
