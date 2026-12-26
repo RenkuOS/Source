@@ -52,7 +52,11 @@ extern device_hooks gPointingDeviceHooks;
 
 extern bool gActiveMultiplexingEnabled;
 extern bool gSetupComplete;
+extern bool gPS2Polling;
 extern mutex gControllerLock;
+// Serializes IRQs, polling timers and command state. Disable local interrupts
+// before taking this lock. Never sleep or acquire gControllerLock while held.
+extern spinlock gPS2Lock;
 
 
 #ifdef __cplusplus
@@ -71,6 +75,7 @@ status_t		ps2_wait_read(void);
 status_t		ps2_wait_write(void);
 
 void			ps2_flush(void);
+int32			ps2_command_timer(timer*);
 
 extern status_t ps2_command(uint8 cmd, const uint8 *out, int out_count,
 	uint8 *in, int in_count);

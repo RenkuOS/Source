@@ -71,3 +71,8 @@ load_symbols true
 
 #qemu_single_step_hack true
 	# Activates a hack that allows single-stepping under QEMU to work.
+
+#ps2_polling true
+	# Poll for keyboard bytes if IRQ1 is missing. Enabled by default on
+	# Google Terra. Set false to disable it. Polling wakes the CPU every
+	# millisecond. Give IRQ12 one tick to pick up a mouse byte.
