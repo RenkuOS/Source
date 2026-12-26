@@ -170,6 +170,10 @@ badoff:
 		return (EBADF);
 	}
 	ldep = malloc(sizeof(struct denode), M_MSDOSFSNODE, M_WAITOK | M_ZERO);
+	if (ldep == NULL) {
+		*depp = NULL;
+		return (ENOMEM);
+	}
 
 	/*
 	 * Directory entry was not in cache, have to create a vnode and
