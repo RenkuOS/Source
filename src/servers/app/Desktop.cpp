@@ -1281,7 +1281,25 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 		return;
 	}
 
-	_SetWorkspace(index, moveFocusWindow);
+	bool capture = fCompositor.IsSet()
+		&& !moveFocusWindow
+		&& settings.CompositedWorkspaceSlide()
+		&& !_HasVisibleMissionControlWindow(fCurrentWorkspace);
+	UnlockAllWindows();
+
+	// Capture snapshot only once fWindowLock is completely released (never when
+	// nested inside ActivateWindow()) so memcpy never stalls other windows.
+	if (capture && !fWindowLock.IsWriteLocked())
+		fCompositor->CaptureWorkspaceSnapshot();
+	else if (fCompositor.IsSet())
+		fCompositor->DiscardWorkspaceSnapshot();
+
+	LockAllWindows();
+	if (index >= 0 && index < settings.WorkspacesCount()
+		&& index != fCurrentWorkspace) {
+		_SetWorkspace(index, moveFocusWindow);
+	} else if (fCompositor.IsSet())
+		fCompositor->DiscardWorkspaceSnapshot();
 	UnlockAllWindows();
 
 	if (fWindowLock.IsWriteLocked()) {
@@ -1293,6 +1311,35 @@ Desktop::SetWorkspace(int32 index, bool moveFocusWindow)
 	} else
 		_UpdateUIScale();
 	_SendFakeMouseMoved();
+}
+
+
+static bool
+is_mission_control_window(const Window* window)
+{
+	if (window == NULL || window->ServerWindow() == NULL
+		|| window->ServerWindow()->App() == NULL) {
+		return false;
+	}
+	const char* signature = window->ServerWindow()->App()->Signature();
+	return signature != NULL
+		&& strcmp(signature, "application/x-vnd.RenkuOS-MissionControl") == 0;
+}
+
+
+bool
+Desktop::_HasVisibleMissionControlWindow(int32 workspace)
+{
+	if (workspace < 0 || workspace >= kMaxWorkspaces)
+		return false;
+
+	WindowList& list = fWorkspaces[workspace].Windows();
+	for (Window* window = list.FirstWindow(); window != NULL;
+			window = window->NextWindow(workspace)) {
+		if (!window->IsHidden() && is_mission_control_window(window))
+			return true;
+	}
+	return false;
 }
 
 
@@ -4894,6 +4941,17 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
 
 	int32 previousIndex = fCurrentWorkspace;
+	if (fCompositor.IsSet() && previousIndex != index) {
+		DesktopSettings settings(this);
+		if (!moveFocusWindow && settings.CompositedWorkspaceSlide()
+			&& !_HasVisibleMissionControlWindow(previousIndex)) {
+			fCompositor->StartWorkspaceTransition(previousIndex, index,
+				settings.WorkspacesColumns(), settings.WorkspacesRows());
+		} else {
+			fCompositor->CancelWorkspaceTransition();
+		}
+	}
+
 	rgb_color previousColor = fWorkspaces[fCurrentWorkspace].Color();
 	bool movedMouseEventWindow = false;
 	Window* movedWindow = NULL;
