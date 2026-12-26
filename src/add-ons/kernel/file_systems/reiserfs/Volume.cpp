@@ -74,6 +74,7 @@ Volume::Volume()
 	  fSuperBlock(NULL),
 	  fHashFunction(NULL),
 	  fRootVNode(NULL),
+	  fRootVNodePublished(false),
 	  fDeviceName(NULL),
 	  fSettings(NULL),
 	  fNegativeEntries()
@@ -174,6 +175,8 @@ REPORT_ERROR(error);
 			if (error == B_OK) {
 				error = publish_vnode(fFSVolume, fRootVNode->GetID(),
 					fRootVNode, &gReiserFSVnodeOps, S_IFDIR, 0);
+				if (error == B_OK)
+					fRootVNodePublished = true;
 			}
 REPORT_ERROR(error);
 		} else
@@ -196,6 +199,12 @@ status_t
 Volume::Unmount()
 {
 	if (fRootVNode) {
+		// Give back the reference publish_vnode() left us with in Mount();
+		// the put vnode hook does not delete the root node.
+		if (fRootVNodePublished) {
+			put_vnode(fFSVolume, fRootVNode->GetID());
+			fRootVNodePublished = false;
+		}
 		delete fRootVNode;
 		fRootVNode = NULL;
 	}

@@ -99,6 +99,7 @@ private:
 	SuperBlock				*fSuperBlock;
 	hash_function_t			fHashFunction;
 	VNode					*fRootVNode;
+	bool					fRootVNodePublished;
 	char					*fDeviceName;
 	Settings				*fSettings;
 	List<ino_t>				fNegativeEntries;
