@@ -63,20 +63,20 @@ BBufferIO::ReadAt(off_t pos, void* buffer, size_t size)
 	// If the amount of data we want doesn't fit in the buffer, just
 	// read it directly from the disk (and don't touch the buffer).
 	if (size > fBufferSize || fBuffer == NULL) {
-		if (fBufferIsDirty)
-			Flush();
+		status_t status = Flush();
+		if (status != B_OK)
+			return status;
 		return fStream->ReadAt(pos, buffer, size);
 	}
 
 	// If the data we are looking for is not in the buffer...
 	if (size > fBufferUsed
 		|| pos < fBufferStart
-		|| pos > fBufferStart + (off_t)fBufferUsed
 		|| pos + size > fBufferStart + fBufferUsed) {
-		if (fBufferIsDirty) {
-			// If there are pending writes, do them.
-			Flush();
-		}
+		// If there are pending writes, do them.
+		status_t status = Flush();
+		if (status != B_OK)
+			return status;
 
 		// ...cache as much as we can from the stream
 		ssize_t sizeRead = fStream->ReadAt(pos, fBuffer, fBufferSize);
@@ -111,36 +111,32 @@ BBufferIO::WriteAt(off_t pos, const void* buffer, size_t size)
 {
 	if (fStream == NULL)
 		return B_NO_INIT;
-	if (buffer == NULL)
+	if (buffer == NULL || pos < 0)
 		return B_BAD_VALUE;
 
 	// If data doesn't fit into the buffer, write it directly to the stream
-	if (size > fBufferSize || fBuffer == NULL)
-		return fStream->WriteAt(pos, buffer, size);
-
-	// If we have cached data in the buffer, whose offset into the stream
-	// is > 0, and the buffer isn't dirty, drop the data.
-	if (!fBufferIsDirty && fBufferStart > pos) {
-		fBufferStart = 0;
+	if (size > fBufferSize || fBuffer == NULL) {
+		// Write pending changes first, so that they can't overwrite the
+		// new data later, and drop the cached data this may make stale.
+		status_t status = Flush();
+		if (status != B_OK)
+			return status;
 		fBufferUsed = 0;
+		return fStream->WriteAt(pos, buffer, size);
 	}
 
-	// If we want to write beyond the cached data...
-	if (pos > fBufferStart + (off_t)fBufferUsed
-		|| pos < fBufferStart) {
-		ssize_t read;
-		off_t where = pos;
+	// The buffer can only take the data if it starts inside or right after
+	// the cached data, and if it fits. Otherwise write out what we have
+	// and start a new buffer at pos.
+	if (pos < fBufferStart
+		|| pos > fBufferStart + (off_t)fBufferUsed
+		|| pos - fBufferStart + size > fBufferSize) {
+		status_t status = Flush();
+		if (status != B_OK)
+			return status;
 
-		// Can we just cache from the beginning?
-		if (pos + size <= fBufferSize)
-			where = 0;
-
-		// ...cache more.
-		read = fStream->ReadAt(where, fBuffer, fBufferSize);
-		if (read > 0) {
-			fBufferUsed = read;
-			fBufferStart = where;
-		}
+		fBufferStart = pos;
+		fBufferUsed = 0;
 	}
 
 	// position in buffer
@@ -176,7 +172,7 @@ BBufferIO::Seek(off_t position, uint32 seekMode)
 			if (status != B_OK)
 				return status;
 
-			newPosition = size - position;
+			newPosition = size + position;
 			break;
 		}
 	}
@@ -213,11 +209,12 @@ BBufferIO::Flush()
 		return B_OK;
 
 	// Write the cached data to the stream
-	ssize_t bytesWritten = fStream->WriteAt(fBufferStart, fBuffer, fBufferUsed);
-	if (bytesWritten > 0)
+	status_t status = fStream->WriteAtExactly(fBufferStart, fBuffer,
+		fBufferUsed);
+	if (status == B_OK)
 		fBufferIsDirty = false;
 
-	return (bytesWritten < 0) ? bytesWritten : B_OK;
+	return status;
 }
 
 
