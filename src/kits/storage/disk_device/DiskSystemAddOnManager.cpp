@@ -255,6 +255,8 @@ DiskSystemAddOnManager::_PutAddOn(int32 index)
 		return;
 
 	if (--addOn->refCount == 0) {
+		// the add-on's code is in the image, so delete it first
+		delete addOn->addOn;
 		if (--addOn->image->refCount == 0)
 			delete addOn->image;
 
