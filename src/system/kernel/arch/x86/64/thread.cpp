@@ -108,6 +108,9 @@ static_assert(offsetof(fpu_state, fs) == 486,
 	"the signal frame layout is part of the userland ABI");
 static_assert(offsetof(fpu_state, dr6) == 488,
 	"the signal frame layout is part of the userland ABI");
+static_assert(offsetof(fpu_state, ds) == 496 && offsetof(fpu_state, es) == 498
+		&& offsetof(fpu_state, gs) == 500,
+	"the signal frame layout is part of the userland ABI");
 
 
 static inline uint16
@@ -133,6 +136,15 @@ read_es_selector()
 {
 	uint16 selector;
 	asm volatile("movw %%es, %0" : "=r" (selector));
+	return selector;
+}
+
+
+static inline uint16
+read_gs_selector()
+{
+	uint16 selector;
+	asm volatile("movw %%gs, %0" : "=r" (selector));
 	return selector;
 }
 
@@ -165,6 +177,17 @@ normalized_selector(uint16 selector)
 }
 
 
+/*!	Returns the selector sigreturn loads for a frame's DS, ES or GS:
+	\a selector, or the \a current one when the frame has the null selector.
+*/
+static inline uint16
+restored_selector(uint16 selector, uint16 current)
+{
+	selector = normalized_selector(selector);
+	return selector != 0 ? selector : normalized_selector(current);
+}
+
+
 /*!	Loads the thread's saved FS state into the CPU. The team's LDT must be
 	loaded already, as the selector may be one of it.
 	Interrupts must be disabled.
@@ -180,6 +203,24 @@ load_user_fs(Thread* thread)
 		asm volatile("movw %0, %%fs" : : "r" (selector));
 	if (selector == 0)
 		x86_write_msr(IA32_MSR_FS_BASE, user_fs_base(thread));
+}
+
+
+/*!	Loads the thread's saved GS state into the CPU, like load_user_fs(): the
+	user GS base is the one of the segment, or user_gs_base for the null
+	selector. Interrupts must be disabled.
+*/
+static void
+load_user_gs(Thread* thread)
+{
+	uint16 selector = normalized_selector(thread->arch_info.user_gs_selector);
+	uint64 base = thread->arch_info.user_gs_base;
+	if (selector != 0 || read_gs_selector() != 0) {
+		uint64 segmentBase = x86_64_load_user_gs(selector);
+		if (normalized_selector(read_gs_selector()) != 0)
+			base = segmentBase;
+	}
+	x86_write_msr(IA32_MSR_KERNEL_GS_BASE, base);
 }
 
 
@@ -250,10 +291,11 @@ is_valid_user_data_selector(Thread* thread, uint16 selector)
 }
 
 
-/*!	Saves the user FS, DS and ES selectors of \a thread, which must be the
-	one running on this CPU. The kernel never loads these registers itself, so
-	they still hold what userland left in them. A null selector is saved as 0,
-	see normalized_selector().
+/*!	Saves the user FS, DS, ES and GS selectors of \a thread, which must be
+	the one running on this CPU. The kernel loads these registers only with
+	the thread's own selectors, or the null selector, so they still hold what
+	userland left in them. A null selector is saved as 0, see
+	normalized_selector().
 	Interrupts must be disabled.
 */
 void
@@ -262,6 +304,7 @@ x86_save_tls_context(Thread* thread)
 	thread->arch_info.user_fs_selector = normalized_selector(read_fs_selector());
 	thread->arch_info.user_ds_selector = normalized_selector(read_ds_selector());
 	thread->arch_info.user_es_selector = normalized_selector(read_es_selector());
+	thread->arch_info.user_gs_selector = normalized_selector(read_gs_selector());
 }
 
 
@@ -283,7 +326,7 @@ x86_set_tls_context(Thread* thread)
 		asm volatile("movw %0, %%es" : : "r" (selector));
 
 	load_user_fs(thread);
-	x86_write_msr(IA32_MSR_KERNEL_GS_BASE, thread->arch_info.user_gs_base);
+	load_user_gs(thread);
 }
 
 
@@ -299,6 +342,7 @@ x86_64_reset_user_segments(Thread* thread)
 	thread->arch_info.user_fs_selector = 0;
 	thread->arch_info.user_ds_selector = 0;
 	thread->arch_info.user_es_selector = 0;
+	thread->arch_info.user_gs_selector = 0;
 	thread->arch_info.user_gs_base = 0;
 	x86_set_tls_context(thread);
 }
@@ -495,8 +539,10 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 				return B_BAD_VALUE;
 
 			Thread* thread = thread_get_current_thread();
+			InterruptsLocker locker;
 			thread->arch_info.user_gs_base = base;
-			x86_write_msr(IA32_MSR_KERNEL_GS_BASE, base);
+			thread->arch_info.user_gs_selector = 0;
+			load_user_gs(thread);
 			return B_OK;
 		}
 
@@ -826,8 +872,10 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.cs = frame->cs;
 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.ss = frame->ss;
 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.trap_number = frame->vector;
-	const uint16 fsSelector = read_fs_selector();
-	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fs = fsSelector;
+	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fs = read_fs_selector();
+	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.ds = read_ds_selector();
+	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.es = read_es_selector();
+	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.gs = read_gs_selector();
 	// Which of the thread's own breakpoints raised a SIGTRAP, and whether it
 	// was a single step. Each trap replaces the value, so it goes into one
 	// frame only.
@@ -905,12 +953,15 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 
 	// The handler also expects its TLS in FS, which the interrupted code may
 	// have replaced: 32-bit code, or code that had loaded FS (loading even the
-	// null selector clears the FS base on Intel CPUs). Returning from the
-	// handler restores the interrupted FS.
+	// null selector clears the FS base on Intel CPUs). Likewise the GS base
+	// set with THREAD_SET_GS_BASE. Returning from the handler restores the
+	// interrupted FS and GS. DS and ES do not matter to 64-bit code.
 	{
 		InterruptsLocker locker;
 		thread->arch_info.user_fs_selector = 0;
+		thread->arch_info.user_gs_selector = 0;
 		load_user_fs(thread);
+		load_user_gs(thread);
 	}
 
 	return B_OK;
@@ -944,18 +995,23 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	// GS base has already been swapped back in, so check them before any of
 	// the frame is changed. The kernel only ever stores these values in a
 	// signal frame, so a program that returns the frame it was given always
-	// passes. FS is loaded here, in kernel mode, so it is checked the same
-	// way.
-	const uint16 cs = signalFrameData->context.uc_mcontext.fpu.fp_fxsave.cs;
-	const uint16 ss = signalFrameData->context.uc_mcontext.fpu.fp_fxsave.ss;
-	const uint16 fs = signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fs;
+	// passes. FS, DS, ES and GS are loaded here, in kernel mode, so they are
+	// checked the same way.
+	const fpu_state& state = signalFrameData->context.uc_mcontext.fpu.fp_fxsave;
+	const uint16 cs = state.cs;
+	const uint16 ss = state.ss;
+	const uint16 fs = state.fs;
 	const uint64 ip = signalFrameData->context.uc_mcontext.rip;
 	if ((cs != USER_CODE_SELECTOR && cs != USER32_CODE_SELECTOR)
 		|| ss != USER_DATA_SELECTOR || !x86_64_is_user_ip(cs, ip)
-		|| !is_valid_user_data_selector(thread, fs)) {
+		|| !is_valid_user_data_selector(thread, fs)
+		|| !is_valid_user_data_selector(thread, state.ds)
+		|| !is_valid_user_data_selector(thread, state.es)
+		|| !is_valid_user_data_selector(thread, state.gs)) {
 		dprintf("arch_restore_signal_frame(): thread %" B_PRId32 ": invalid "
-			"cs %#x, ss %#x, fs %#x, or rip %#" B_PRIx64 ". Killing "
-			"thread...\n", thread->id, cs, ss, fs, ip);
+			"cs %#x, ss %#x, ds %#x, es %#x, fs %#x, gs %#x, or rip %#"
+			B_PRIx64 ". Killing thread...\n", thread->id, cs, ss, state.ds,
+			state.es, fs, state.gs, ip);
 		kill_thread(thread->id);
 		return B_BAD_VALUE;
 	}
@@ -998,7 +1054,14 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	{
 		InterruptsLocker locker;
 		thread->arch_info.user_fs_selector = normalized_selector(fs);
-		load_user_fs(thread);
+		// Zero keeps the handler's: Wine and others copy whole contexts in.
+		thread->arch_info.user_ds_selector = restored_selector(state.ds,
+			read_ds_selector());
+		thread->arch_info.user_es_selector = restored_selector(state.es,
+			read_es_selector());
+		thread->arch_info.user_gs_selector = restored_selector(state.gs,
+			read_gs_selector());
+		x86_set_tls_context(thread);
 	}
 
 	memcpy(thread->arch_info.user_fpu_state,

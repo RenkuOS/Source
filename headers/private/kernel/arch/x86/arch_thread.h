@@ -36,6 +36,9 @@ void x86_64_sanitize_user_fpu_state(void* state);
 void x86_save_tls_context(Thread* thread);
 void x86_64_reset_user_segments(Thread* thread);
 
+// in arch.S
+uint64 x86_64_load_user_gs(uint16 selector);
+
 // override empty macros
 #undef arch_team_delete_team_struct
 #undef arch_team_reset_for_exec

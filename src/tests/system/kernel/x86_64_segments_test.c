@@ -119,6 +119,15 @@ read_es(void)
 }
 
 
+static inline uint16
+read_gs(void)
+{
+	uint16 selector;
+	__asm__ volatile("movw %%gs, %0" : "=r" (selector));
+	return selector;
+}
+
+
 static inline void
 load_fs(uint16 selector)
 {
@@ -436,6 +445,20 @@ fs_handler(int signal, siginfo_t* info, void* _context)
 }
 
 
+/*!	Loads DS and ES and sets DS, ES and GS to 0 in the context, as Wine may
+	when it copies a whole context in: sigreturn keeps the handler's.
+*/
+static void
+zero_selectors_handler(int signal, siginfo_t* info, void* _context)
+{
+	struct fpu_state* state
+		= &((ucontext_t*)_context)->uc_mcontext.fpu.fp_fxsave;
+	load_ds_es(USER_DATA_SELECTOR);
+	state->ds = state->es = state->gs = 0;
+	sHandled++;
+}
+
+
 struct signal_args {
 	uint16		fs;
 	uint16		fsAfter;
@@ -537,6 +560,17 @@ test_signals(void)
 	CHECK(sHandled == 1, "the handler did not run");
 	CHECK(!args.returned, "a kernel FS selector from the signal context was"
 		" accepted");
+
+	printf("sigreturn: DS, ES and GS 0 in the context keep the handler's\n");
+	action.sa_sigaction = zero_selectors_handler;
+	sigaction(SIGUSR1, &action, NULL);
+	load_ds_es(0);
+	sHandled = 0;
+	raise(SIGUSR1);
+	uint16 ds = read_ds(), es = read_es(), gs = read_gs();
+	load_ds_es(0);
+	CHECK(sHandled == 1 && ds == USER_DATA_SELECTOR && ds == es && gs == 0,
+		"after the handler DS %#x, ES %#x, GS %#x", ds, es, gs);
 
 	signal(SIGUSR1, SIG_DFL);
 }

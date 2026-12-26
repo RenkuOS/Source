@@ -14,6 +14,7 @@
 #include <asm_defs.h>
 
 #include <arch/x86/arch_altcodepatch.h>
+#include <arch/x86/arch_cpu.h>
 
 #include "asm_offsets.h"
 #include "syscall_numbers.h"
@@ -124,3 +125,27 @@ FUNCTION(arch_debug_call_with_fault_handler):
 	movq	$1, %rsi
 	call	longjmp
 FUNCTION_END(arch_debug_call_with_fault_handler)
+
+
+/*!	uint64 x86_64_load_user_gs(uint16 selector);
+	Loads a user GS selector in kernel mode. That replaces the GS base, which
+	in kernel mode is the kernel's: this puts the kernel's back and returns the
+	base the load gave, for the caller to install as the user GS base.
+	Interrupts must be disabled.
+*/
+FUNCTION(x86_64_load_user_gs):
+	movl	$IA32_MSR_GS_BASE, %ecx
+	rdmsr
+	movl	%eax, %esi
+	movl	%edx, %r8d
+	movw	%di, %gs
+	rdmsr
+	shlq	$32, %rdx
+	orq		%rax, %rdx
+	movq	%rdx, %r9
+	movl	%esi, %eax
+	movl	%r8d, %edx
+	wrmsr
+	movq	%r9, %rax
+	ret
+FUNCTION_END(x86_64_load_user_gs)

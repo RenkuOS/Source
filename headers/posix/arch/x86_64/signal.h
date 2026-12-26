@@ -52,8 +52,11 @@ struct fpu_state {
 	unsigned char		_reserved_485;
 	unsigned short		fs;
 	unsigned long		dr6;	/* for SIGTRAP: breakpoints hit, single step */
+	unsigned short		ds;		/* sigreturn keeps the current DS, ES */
+	unsigned short		es;		/* or GS for a null selector */
+	unsigned short		gs;
 
-	unsigned char		_available_496_511[16];
+	unsigned char		_available_502_511[10];
 };
 
 

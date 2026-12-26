@@ -11,6 +11,8 @@
 
 #define THREAD_SYSCALLS			"thread"
 #define THREAD_SET_GS_BASE		1
+	// buffer: uint64, the GS base for 64-bit code; also sets the GS selector
+	// to 0
 #define THREAD_SET_LDT_ENTRY	2
 	// buffer: struct thread_ldt_entry, for the calling thread's team
 #define THREAD_SET_FS_BASE		3
