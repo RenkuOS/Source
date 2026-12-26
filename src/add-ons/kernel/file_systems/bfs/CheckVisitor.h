@@ -95,6 +95,7 @@ private:
 									// runs the checking thread itself
 									// allocated in the bitmap pass
 			bool				fChangedRunsApplied;
+			bool				fUsedBlocksTooLow;
 };
 
 
