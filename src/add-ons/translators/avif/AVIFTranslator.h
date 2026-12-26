@@ -21,15 +21,14 @@
 
 #include "BaseTranslator.h"
 
-#define AVIF_TRANSLATOR_VERSION B_TRANSLATION_MAKE_VERSION(0,1,0)
+#define AVIF_TRANSLATOR_VERSION B_TRANSLATION_MAKE_VERSION(0,2,0)
 #define AVIF_IMAGE_FORMAT	'AVIF'
 
-#define AVIF_SETTING_LOSSLESS			"lossless"
 #define AVIF_SETTING_PIXEL_FORMAT		"pixfmt"
-#define AVIF_SETTING_QUALITY			"quality"
-#define AVIF_SETTING_SPEED				"speed"
-#define AVIF_SETTING_TILES_HORIZONTAL	"htiles"
-#define AVIF_SETTING_TILES_VERTICAL		"vtiles"
+	// 0 to 100. "quality" was the quantizer, for which less is better, and
+	// "speed" was stored as -1 with any other setting.
+#define AVIF_SETTING_QUALITY			"output quality"
+#define AVIF_SETTING_SPEED				"output speed"
 
 
 #define AVIF_IN_QUALITY 0.90

@@ -11,4 +11,5 @@ SubInclude HAIKU_TOP src tests add-ons print ;
 SubInclude HAIKU_TOP src tests add-ons translators heic ;
 SubInclude HAIKU_TOP src tests add-ons translators jpeg2000 ;
 #SubInclude HAIKU_TOP src tests add-ons translators ;
+SubInclude HAIKU_TOP src tests add-ons translators avif ;
 SubInclude HAIKU_TOP src tests add-ons translators shared ;
