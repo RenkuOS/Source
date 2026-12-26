@@ -35,6 +35,8 @@
 #include <TextView.h>
 #include <Window.h>
 
+#include <AppearanceTheme.h>
+#include <Application.h>
 #include <ApplicationPrivate.h>
 #include <AppMisc.h>
 #include <AppServerLink.h>
@@ -74,95 +76,8 @@ menu_info *_menu_info_ptr_;
 
 extern "C" const char B_NOTIFICATION_SENDER[] = "be:sender";
 
-static const rgb_color _kDefaultColors[kColorWhichCount] = {
-	{216, 216, 216, 255},	// B_PANEL_BACKGROUND_COLOR
-	{216, 216, 216, 255},	// B_MENU_BACKGROUND_COLOR
-	{255, 203, 0, 255},		// B_WINDOW_TAB_COLOR
-	{0, 0, 229, 255},		// B_KEYBOARD_NAVIGATION_COLOR
-	{51, 102, 152, 255},	// B_DESKTOP_COLOR
-	{153, 153, 153, 255},	// B_MENU_SELECTED_BACKGROUND_COLOR
-	{0, 0, 0, 255},			// B_MENU_ITEM_TEXT_COLOR
-	{0, 0, 0, 255},			// B_MENU_SELECTED_ITEM_TEXT_COLOR
-	{0, 0, 0, 255},			// B_MENU_SELECTED_BORDER_COLOR
-	{0, 0, 0, 255},			// B_PANEL_TEXT_COLOR
-	{255, 255, 255, 255},	// B_DOCUMENT_BACKGROUND_COLOR
-	{0, 0, 0, 255},			// B_DOCUMENT_TEXT_COLOR
-	{222, 222, 222, 255},	// B_CONTROL_BACKGROUND_COLOR
-	{0, 0, 0, 255},			// B_CONTROL_TEXT_COLOR
-	{172, 172, 172, 255},	// B_CONTROL_BORDER_COLOR
-	{102, 152, 203, 255},	// B_CONTROL_HIGHLIGHT_COLOR
-	{0, 0, 0, 255},			// B_NAVIGATION_PULSE_COLOR
-	{255, 255, 255, 255},	// B_SHINE_COLOR
-	{0, 0, 0, 255},			// B_SHADOW_COLOR
-	{255, 255, 216, 255},	// B_TOOLTIP_BACKGROUND_COLOR
-	{0, 0, 0, 255},			// B_TOOLTIP_TEXT_COLOR
-	{0, 0, 0, 255},			// B_WINDOW_TEXT_COLOR
-	{232, 232, 232, 255},	// B_WINDOW_INACTIVE_TAB_COLOR
-	{80, 80, 80, 255},		// B_WINDOW_INACTIVE_TEXT_COLOR
-	{224, 224, 224, 255},	// B_WINDOW_BORDER_COLOR
-	{232, 232, 232, 255},	// B_WINDOW_INACTIVE_BORDER_COLOR
-	{27, 82, 140, 255},     // B_CONTROL_MARK_COLOR
-	{255, 255, 255, 255},	// B_LIST_BACKGROUND_COLOR
-	{190, 190, 190, 255},	// B_LIST_SELECTED_BACKGROUND_COLOR
-	{0, 0, 0, 255},			// B_LIST_ITEM_TEXT_COLOR
-	{0, 0, 0, 255},			// B_LIST_SELECTED_ITEM_TEXT_COLOR
-	{216, 216, 216, 255},	// B_SCROLL_BAR_THUMB_COLOR
-	{51, 102, 187, 255},	// B_LINK_TEXT_COLOR
-	{102, 152, 203, 255},	// B_LINK_HOVER_COLOR
-	{145, 112, 155, 255},	// B_LINK_VISITED_COLOR
-	{121, 142, 203, 255},	// B_LINK_ACTIVE_COLOR
-	{50, 150, 255, 255},	// B_STATUS_BAR_COLOR
-	// 100...
-	{46, 204, 64, 255},		// B_SUCCESS_COLOR
-	{255, 65, 54, 255},		// B_FAILURE_COLOR
-	{}
-};
-const rgb_color* BPrivate::kDefaultColors = &_kDefaultColors[0];
-
-
-static const rgb_color _kDefaultColorsDark[kColorWhichCount] = {
-	{43, 43, 43, 255},		// B_PANEL_BACKGROUND_COLOR
-	{28, 28, 28, 255},		// B_MENU_BACKGROUND_COLOR
-	{227, 73, 17, 255},		// B_WINDOW_TAB_COLOR
-	{0, 0, 229, 255},		// B_KEYBOARD_NAVIGATION_COLOR
-	{51, 102, 152, 255},	// B_DESKTOP_COLOR
-	{90, 90, 90, 255},		// B_MENU_SELECTED_BACKGROUND_COLOR
-	{255, 255, 255, 255},	// B_MENU_ITEM_TEXT_COLOR
-	{255, 255, 255, 255},	// B_MENU_SELECTED_ITEM_TEXT_COLOR
-	{0, 0, 0, 255},			// B_MENU_SELECTED_BORDER_COLOR
-	{253, 253, 253, 255},	// B_PANEL_TEXT_COLOR
-	{0, 0, 0, 255},			// B_DOCUMENT_BACKGROUND_COLOR
-	{234, 234, 234, 255},	// B_DOCUMENT_TEXT_COLOR
-	{29, 29, 29, 255},		// B_CONTROL_BACKGROUND_COLOR
-	{230, 230, 230, 255},	// B_CONTROL_TEXT_COLOR
-	{195, 195, 195, 255},	// B_CONTROL_BORDER_COLOR
-	{75, 124, 168, 255},	// B_CONTROL_HIGHLIGHT_COLOR
-	{0, 0, 0, 255},			// B_NAVIGATION_PULSE_COLOR
-	{255, 255, 255, 255},	// B_SHINE_COLOR
-	{0, 0, 0, 255},			// B_SHADOW_COLOR
-	{76, 68, 79, 255},		// B_TOOLTIP_BACKGROUND_COLOR
-	{255, 255, 255, 255},	// B_TOOLTIP_TEXT_COLOR
-	{255, 255, 255, 255},	// B_WINDOW_TEXT_COLOR
-	{203, 32, 9, 255},		// B_WINDOW_INACTIVE_TAB_COLOR
-	{255, 255, 255, 255},	// B_WINDOW_INACTIVE_TEXT_COLOR
-	{227, 73, 17, 255},		// B_WINDOW_BORDER_COLOR
-	{203, 32, 9, 255},		// B_WINDOW_INACTIVE_BORDER_COLOR
-	{27, 82, 140, 255},     // B_CONTROL_MARK_COLOR
-	{0, 0, 0, 255},			// B_LIST_BACKGROUND_COLOR
-	{90, 90, 90, 255},		// B_LIST_SELECTED_BACKGROUND_COLOR
-	{255, 255, 255, 255},	// B_LIST_ITEM_TEXT_COLOR
-	{255, 255, 255, 255},	// B_LIST_SELECTED_ITEM_TEXT_COLOR
-	{39, 39, 39, 255},		// B_SCROLL_BAR_THUMB_COLOR
-	{106, 112, 212, 255},	// B_LINK_TEXT_COLOR
-	{102, 152, 203, 255},	// B_LINK_HOVER_COLOR
-	{145, 112, 155, 255},	// B_LINK_VISITED_COLOR
-	{121, 142, 203, 255},	// B_LINK_ACTIVE_COLOR
-	{50, 150, 255, 255},	// B_STATUS_BAR_COLOR
-	// 100...
-	{46, 204, 64, 255},		// B_SUCCESS_COLOR
-	{255, 40, 54, 255},		// B_FAILURE_COLOR
-	{}
-};
+const rgb_color* BPrivate::kDefaultColors
+	= &BPrivate::AppearanceTheme::kCuratedLightColors[0];
 
 
 static const char* kColorNames[kColorWhichCount] = {
@@ -1357,14 +1272,16 @@ ui_color(color_which which)
 			= BApplication::Private::ServerReadOnlyMemory();
 		if (shared != NULL) {
 			// check for unset colors
-			if (shared->colors[index] == B_TRANSPARENT_COLOR)
-				shared->colors[index] = _kDefaultColors[index];
+			if (shared->colors[index] == B_TRANSPARENT_COLOR) {
+				shared->colors[index]
+					= AppearanceTheme::kCuratedLightColors[index];
+			}
 
 			return shared->colors[index];
 		}
 	}
 
-	return _kDefaultColors[index];
+	return AppearanceTheme::kCuratedLightColors[index];
 }
 
 
@@ -1372,13 +1289,13 @@ rgb_color
 BPrivate::GetSystemColor(color_which colorConstant, bool darkVariant)
 {
 	int32 index = color_which_to_index(colorConstant);
-	if (index < 0)
+	if (index < 0 || index >= kColorWhichCount)
 		return B_TRANSPARENT_COLOR;
 
 	if (darkVariant)
-		return _kDefaultColorsDark[index];
+		return AppearanceTheme::kCuratedDarkColors[index];
 	else
-		return _kDefaultColors[index];
+		return AppearanceTheme::kCuratedLightColors[index];
 }
 
 
@@ -1473,6 +1390,120 @@ set_ui_colors(const BMessage* colors)
 
 	desktop.Attach<color_which>(B_NO_COLOR);
 	desktop.Flush();
+}
+
+
+static status_t
+_get_appearance_settings(appearance_mode* _mode, rgb_color* _accent,
+	appearance_schedule* _schedule)
+{
+	if (be_app == NULL)
+		return B_NO_INIT;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_APPEARANCE_SETTINGS);
+
+	int32 code = B_ERROR;
+	int32 rawMode = B_APPEARANCE_LIGHT;
+	rgb_color accent = AppearanceTheme::DefaultAccent();
+	appearance_schedule schedule = AppearanceTheme::DefaultSchedule();
+	if (link.FlushWithReply(code) != B_OK || code != B_OK
+		|| link.Read<int32>(&rawMode) != B_OK
+		|| link.Read<rgb_color>(&accent) != B_OK
+		|| link.Read<uint8>(&schedule.dark_start_hour) != B_OK
+		|| link.Read<uint8>(&schedule.dark_end_hour) != B_OK) {
+		return code < B_OK ? code : B_ERROR;
+	}
+
+	if (_mode != NULL) {
+		*_mode = AppearanceTheme::IsValidMode((appearance_mode)rawMode)
+			? (appearance_mode)rawMode : B_APPEARANCE_LIGHT;
+	}
+	if (_accent != NULL)
+		*_accent = accent;
+	if (_schedule != NULL) {
+		*_schedule = AppearanceTheme::IsValidSchedule(schedule)
+			? schedule : AppearanceTheme::DefaultSchedule();
+	}
+	return B_OK;
+}
+
+
+static status_t
+_set_appearance_settings(uint32 mask, appearance_mode mode, rgb_color accent,
+	const appearance_schedule& schedule)
+{
+	if (!AppearanceTheme::IsValidAppearanceSettings(mask, mode, schedule))
+		return B_BAD_VALUE;
+	if (be_app == NULL)
+		return B_NO_INIT;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_APPEARANCE_SETTINGS);
+	link.Attach<uint32>(mask);
+	link.Attach<int32>((int32)mode);
+	link.Attach<rgb_color>(accent);
+	link.Attach<uint8>(schedule.dark_start_hour);
+	link.Attach<uint8>(schedule.dark_end_hour);
+
+	int32 code = B_ERROR;
+	status_t status = link.FlushWithReply(code);
+	return status != B_OK ? status : code;
+}
+
+
+appearance_mode
+ui_appearance_mode()
+{
+	appearance_mode mode = B_APPEARANCE_LIGHT;
+	if (_get_appearance_settings(&mode, NULL, NULL) == B_OK)
+		return mode;
+	return ui_is_dark() ? B_APPEARANCE_DARK : B_APPEARANCE_LIGHT;
+}
+
+
+status_t
+set_ui_appearance_mode(appearance_mode mode)
+{
+	return _set_appearance_settings(AppearanceTheme::kAppearanceMaskMode,
+		mode, AppearanceTheme::DefaultAccent(),
+		AppearanceTheme::DefaultSchedule());
+}
+
+
+rgb_color
+ui_accent_color()
+{
+	rgb_color accent = AppearanceTheme::DefaultAccent();
+	(void)_get_appearance_settings(NULL, &accent, NULL);
+	return accent;
+}
+
+
+status_t
+set_ui_accent_color(rgb_color color)
+{
+	color.alpha = 255;
+	return _set_appearance_settings(AppearanceTheme::kAppearanceMaskAccent,
+		B_APPEARANCE_LIGHT, color, AppearanceTheme::DefaultSchedule());
+}
+
+
+status_t
+get_ui_appearance_schedule(appearance_schedule* schedule)
+{
+	if (schedule == NULL)
+		return B_BAD_VALUE;
+	*schedule = AppearanceTheme::DefaultSchedule();
+	return _get_appearance_settings(NULL, NULL, schedule);
+}
+
+
+status_t
+set_ui_appearance_schedule(const appearance_schedule& schedule)
+{
+	return _set_appearance_settings(AppearanceTheme::kAppearanceMaskSchedule,
+		B_APPEARANCE_LIGHT, AppearanceTheme::DefaultAccent(), schedule);
 }
 
 

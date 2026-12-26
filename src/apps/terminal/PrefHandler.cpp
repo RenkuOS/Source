@@ -28,6 +28,7 @@
 #include <File.h>
 #include <Font.h>
 #include <GraphicsDefs.h>
+#include <InterfaceDefs.h>
 #include <Locale.h>
 #include <Message.h>
 #include <NodeInfo.h>
@@ -99,6 +100,19 @@ static const pref_defaults kTermDefaults[] = {
 };
 
 
+static const pref_defaults kTermDarkColorDefaults[] = {
+	{ PREF_TEXT_FORE_COLOR,		"236, 236, 236" },
+	{ PREF_TEXT_BACK_COLOR,		" 30,  30,  30" },
+	{ PREF_CURSOR_FORE_COLOR,	" 30,  30,  30" },
+	{ PREF_CURSOR_BACK_COLOR,	"236, 236, 236" },
+	{ PREF_SELECT_FORE_COLOR,	"255, 255, 255" },
+	{ PREF_SELECT_BACK_COLOR,	" 51, 102, 152" },
+	{ PREF_ANSI_BLUE_COLOR,		"108, 166, 232" },
+	{ PREF_ANSI_MAGENTA_COLOR,	"180, 146, 212" },
+	{ NULL, NULL },
+};
+
+
 PrefHandler *PrefHandler::sPrefHandler = NULL;
 
 
@@ -107,6 +121,8 @@ PrefHandler::PrefHandler(bool loadSettings)
 	fContainer('Pref')
 {
 	_LoadFromDefault(kTermDefaults);
+	if (ui_is_dark())
+		_LoadFromDefault(kTermDarkColorDefaults);
 
 	if (loadSettings) {
 		BPath path;
