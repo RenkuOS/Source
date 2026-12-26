@@ -447,6 +447,14 @@ template<class T, bool Owning>
 BObjectList<T, Owning>&
 BObjectList<T, Owning>::operator=(const BObjectList<T, Owning>& list)
 {
+	if (&list == this)
+		return *this;
+
+	if (Owning) {
+		// we own the items we have now
+		MakeEmpty();
+	}
+
 	BObjectList<T, Owning> &result = (BObjectList<T, Owning>&)_PointerList_::operator=(list);
 	if (Owning) {
 		// make our own copies in an owning list
