@@ -156,6 +156,53 @@ test_dismiss_mark_read_clear_and_dnd()
 }
 
 
+static void
+test_timed_dnd_and_per_app_muting()
+{
+	NotificationHistoryStore store(10);
+
+	// Indefinite DND stays active regardless of wall clock
+	store.SetDnd(true, 0);
+	CHECK(store.IsDnd() && store.DndUntil() == 0, "indefinite DND has dnd_until=0");
+	CHECK(store.IsDndAt(99999999), "indefinite DND active at future timestamp");
+	CHECK(!store.ExpireDndIfNeeded(99999999), "indefinite DND does not expire");
+
+	// Timed DND expires cleanly at/after deadline
+	store.SetDnd(true, 5000);
+	CHECK(store.DndUntil() == 5000, "timed DND records deadline");
+	CHECK(store.IsDndAt(4999), "timed DND active before deadline");
+	CHECK(!store.ExpireDndIfNeeded(4999), "timed DND does not expire early");
+	CHECK(!store.IsDndAt(5000), "timed DND inactive at deadline");
+	CHECK(store.ExpireDndIfNeeded(5000), "ExpireDndIfNeeded transitions state once");
+	CHECK(!store.IsDnd() && store.DndUntil() == 0, "expired DND resets state and deadline");
+	CHECK(!store.ExpireDndIfNeeded(6000), "second ExpireDndIfNeeded is a no-op");
+
+	// Turning DND off clears any pending deadline
+	store.SetDnd(true, 9000);
+	store.SetDnd(false, 9000);
+	CHECK(!store.IsDnd() && store.DndUntil() == 0, "SetDnd(false) clears deadline");
+
+	// Per-app muting matches either sourceSignature or normalized group
+	CHECK(!store.IsMuted("app/pkg", "Package daemon"), "unmuted by default");
+	CHECK(store.SetMuted("app/pkg", true), "muting new app returns changed=true");
+	CHECK(!store.SetMuted("app/pkg", true), "muting already-muted app returns changed=false");
+	CHECK(store.IsMuted("app/pkg", "Other"), "matches muted sourceSignature");
+	CHECK(store.SetMuted("Package daemon", true), "muting group returns changed=true");
+	CHECK(store.IsMuted("", "Package daemon"), "matches muted group");
+	CHECK(store.MutedApps().size() == 2, "tracks both muted keys");
+
+	// Clear() preserves muted apps
+	store.Record(make_entry("Mail", "M1", "Body", "app/mail", "", 100));
+	store.Clear();
+	CHECK(store.MutedApps().size() == 2, "Clear preserves muted apps");
+
+	// Unmuting restores delivery
+	CHECK(store.SetMuted("app/pkg", false), "unmuting returns changed=true");
+	CHECK(!store.IsMuted("app/pkg", "Other"), "unmuted app allowed again");
+	CHECK(!store.SetMuted("app/pkg", false), "double unmute returns changed=false");
+}
+
+
 #ifndef NOTIFICATION_HISTORY_HOST_TEST
 static void
 test_live_notification_server_ipc()
@@ -239,6 +286,7 @@ main(int argc, char** argv)
 	test_ring_buffer_ordering_and_eviction();
 	test_message_id_deduplication_and_group_normalization();
 	test_dismiss_mark_read_clear_and_dnd();
+	test_timed_dnd_and_per_app_muting();
 
 #ifndef NOTIFICATION_HISTORY_HOST_TEST
 	if (argc > 1 && strcmp(argv[1], "--live") == 0)

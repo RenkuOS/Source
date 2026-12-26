@@ -24,6 +24,8 @@ const uint32 kNotificationSetDnd = 'nsdn';
 const uint32 kNotificationSubscribe = 'nsub';
 const uint32 kNotificationUnsubscribe = 'nuns';
 const uint32 kNotificationStateChanged = 'nsch';
+const uint32 kNotificationSetAppMuted = 'nmta';
+const uint32 kNotificationDndExpired = 'ndex';
 
 // Settings constants
 extern const char* kSettingsFile;

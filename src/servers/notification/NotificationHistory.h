@@ -12,6 +12,7 @@
 
 #include <stddef.h>
 #include <deque>
+#include <set>
 #include <string>
 
 #ifndef NOTIFICATION_HISTORY_HOST_TEST
@@ -20,6 +21,7 @@
 
 
 static const size_t kDefaultMaxNotificationHistory = 100;
+static const size_t kMaxMutedNotificationApps = 128;
 static const size_t kMaxPersistedNotificationBytes = 512 * 1024;
 
 
@@ -54,7 +56,8 @@ public:
 		:
 		fCapacity(capacity > 0 ? capacity : 1),
 		fNextID(0),
-		fDnd(false)
+		fDnd(false),
+		fDndUntil(0)
 	{
 	}
 
@@ -166,9 +169,83 @@ public:
 		return fDnd;
 	}
 
-	void SetDnd(bool dnd)
+	int64 DndUntil() const
+	{
+		return fDndUntil;
+	}
+
+	bool IsDndAt(int64 nowSecs) const
+	{
+		if (!fDnd)
+			return false;
+		return fDndUntil <= 0 || nowSecs < fDndUntil;
+	}
+
+	bool ExpireDndIfNeeded(int64 nowSecs)
+	{
+		if (fDnd && fDndUntil > 0 && nowSecs >= fDndUntil) {
+			fDnd = false;
+			fDndUntil = 0;
+			return true;
+		}
+		return false;
+	}
+
+	void SetDnd(bool dnd, int64 untilSecs = 0)
 	{
 		fDnd = dnd;
+		fDndUntil = (dnd && untilSecs > 0) ? untilSecs : 0;
+	}
+
+	bool IsMuted(const std::string& sourceSig, const std::string& group) const
+	{
+		if (!sourceSig.empty()
+			&& fMutedApps.find(sourceSig) != fMutedApps.end()) {
+			return true;
+		}
+		if (!group.empty()
+			&& fMutedApps.find(group) != fMutedApps.end()) {
+			return true;
+		}
+		return false;
+	}
+
+	bool SetMuted(const std::string& appKey, bool muted)
+	{
+		if (appKey.empty())
+			return false;
+		if (muted) {
+			if (fMutedApps.find(appKey) != fMutedApps.end())
+				return false;
+			if (fMutedApps.size() >= kMaxMutedNotificationApps)
+				return false;
+			fMutedApps.insert(appKey);
+			return true;
+		}
+		return fMutedApps.erase(appKey) > 0;
+	}
+
+	size_t DismissByAppKey(const std::string& appKey)
+	{
+		if (appKey.empty())
+			return 0;
+		size_t removed = 0;
+		for (std::deque<NotificationHistoryEntry>::iterator it
+				= fEntries.begin();
+			it != fEntries.end(); ) {
+			if (it->sourceSignature == appKey || it->group == appKey) {
+				it = fEntries.erase(it);
+				++removed;
+			} else {
+				++it;
+			}
+		}
+		return removed;
+	}
+
+	const std::set<std::string>& MutedApps() const
+	{
+		return fMutedApps;
 	}
 
 private:
@@ -187,7 +264,9 @@ private:
 	size_t								fCapacity;
 	int64								fNextID;
 	bool								fDnd;
+	int64								fDndUntil;
 	std::deque<NotificationHistoryEntry> fEntries;
+	std::set<std::string>				fMutedApps;
 };
 
 
