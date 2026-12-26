@@ -2095,7 +2095,12 @@ PCI::_GetBarInfo(PCIDev *dev, uint8 offset, uint32 &_ramAddress,
 	size &= ((uint64)0xffffffff << 32) | mask;
 
 	size = _BarSize(size);
-	uint64 ramAddress = pci_ram_address(pciAddress);
+	// An I/O BAR holds a port number, which pci_read_io_*() and friends map
+	// through the I/O port range themselves; pci_ram_address() only knows
+	// memory ranges and turned every port into 0, so all legacy devices
+	// shared port 0 on arm64.
+	uint64 ramAddress = (flags & PCI_address_space) != 0
+		? pciAddress : pci_ram_address(pciAddress);
 
 	_ramAddress = ramAddress;
 	_pciAddress = pciAddress;

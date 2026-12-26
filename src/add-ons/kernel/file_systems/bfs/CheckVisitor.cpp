@@ -33,7 +33,8 @@ CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
-	fIncompleteStatus(B_OK)
+	fIncompleteStatus(B_OK),
+	fRepairStatus(B_OK)
 {
 }
 
@@ -63,6 +64,7 @@ CheckVisitor::StartBitmapPass()
 	}
 
 	fIncompleteStatus = B_OK;
+	fRepairStatus = B_OK;
 	memset(&Control().stats, 0, sizeof(check_control::stats));
 
 	// initialize bitmap
@@ -110,9 +112,17 @@ CheckVisitor::WriteBackCheckBitmap()
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
 
-	// calculate the number of used blocks in the check bitmap
+	// Write the log first, so that the blocks freed before are no longer
+	// pending: normally, nothing is left to mark below. The journal is
+	// locked by us already.
+	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) != 0)
+		GetVolume()->GetJournal(0)->FlushLog(NULL, true);
+
+	// calculate the number of used blocks in the check bitmap; blocks freed
+	// since the last log write are not in it, and the super block's
+	// used_blocks does not count them either
 	size_t size = _BitmapSize();
-	off_t usedBlocks = 0LL;
+	off_t usedBlocks = 0;
 
 	// TODO: update the allocation groups used blocks info
 	for (uint32 i = size >> 2; i-- > 0;) {
@@ -159,6 +169,7 @@ CheckVisitor::WriteBackCheckBitmap()
 
 		size_t blockSize = GetVolume()->BlockSize();
 		off_t numBitmapBlocks = GetVolume()->NumBitmapBlocks();
+		off_t bitsPerBlock = (off_t)blockSize * 8;
 
 		for (uint32 i = 0; i < numBitmapBlocks; i += 512) {
 			Transaction transaction(GetVolume(), 1 + i);
@@ -167,13 +178,25 @@ CheckVisitor::WriteBackCheckBitmap()
 			if (blocksToWrite + i > numBitmapBlocks)
 				blocksToWrite = numBitmapBlocks - i;
 
+			// The transactions may write the log, which applies the pending
+			// frees: mark only those that are still pending now.
+			_MarkUnappliedFrees(i * bitsPerBlock,
+				(i + blocksToWrite) * bitsPerBlock);
+
 			status_t status = transaction.WriteBlocks(1 + i,
 				(uint8*)fCheckBitmap + i * blockSize, blocksToWrite);
 			if (status < B_OK) {
 				FATAL(("error writing bitmap: %s\n", strerror(status)));
 				return status;
 			}
-			transaction.Done();
+
+			status = transaction.Done();
+			if (status != B_OK) {
+				// the log could not be written: these bitmap blocks are not
+				// repaired
+				FATAL(("could not write bitmap: %s\n", strerror(status)));
+				return status;
+			}
 		}
 	}
 
@@ -264,6 +287,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 					status = transaction.Done();
 				if (status != B_OK) {
 					Control().status = status;
+					_RepairFailed(status);
 					return B_OK;
 				}
 			}
@@ -287,6 +311,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 			&& (Control().flags & BFS_FIX_BITMAP_ERRORS) != 0) {
 			Control().status = _RemoveInvalidNode(parent, NULL, inode,
 				treeName);
+			_RepairFailed(Control().status);
 		} else
 			Control().status = B_ERROR;
 
@@ -488,10 +513,22 @@ CheckVisitor::_RemoveInvalidNode(Inode* parent, BPlusTree* tree,
 
 	if (status == B_OK) {
 		entry_cache_remove(GetVolume()->ID(), parent->ID(), name);
-		transaction.Done();
+		status = transaction.Done();
 	}
 
 	return status;
+}
+
+
+/*!	Remembers that repairing an entry failed with \a status (if it is not
+	B_OK), so that the check reports it when it ends. Control().status alone
+	is overwritten by the next node that is visited.
+*/
+void
+CheckVisitor::_RepairFailed(status_t status)
+{
+	if (status != B_OK && fRepairStatus == B_OK)
+		fRepairStatus = status;
 }
 
 
@@ -529,6 +566,31 @@ CheckVisitor::_SetCheckBitmapAt(off_t block)
 		return;
 
 	fCheckBitmap[index] |= HOST_ENDIAN_TO_BFS_INT32(1UL << (block & 0x1f));
+}
+
+
+/*!	Marks the blocks from \a first to before \a end that were freed since the
+	last log write, and that the bitmap still shows as used (see
+	BlockAllocator::Free()), as used in the check bitmap.
+	No file refers to them anymore, but writing them back as free would let
+	them be allocated again before the change that freed them is in the log;
+	BlockAllocator::ApplyPendingFrees() then frees them under their new owner.
+	A log write applies them, so this is called for each part of the bitmap
+	right before it is written.
+	The caller holds the block allocator lock.
+*/
+void
+CheckVisitor::_MarkUnappliedFrees(off_t first, off_t end)
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < allocator.CountUnappliedFrees(); i++) {
+		block_run run = allocator.UnappliedFreeAt(i);
+		off_t start = max_c(GetVolume()->ToBlock(run), first);
+		off_t stop = min_c(GetVolume()->ToBlock(run) + run.Length(), end);
+		for (off_t block = start; block < stop; block++)
+			_SetCheckBitmapAt(block);
+	}
 }
 
 

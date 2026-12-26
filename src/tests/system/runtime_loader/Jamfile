@@ -7,6 +7,22 @@ SimpleTest hook_test : hook_test.cpp ;
 SimpleTest runtime_loader_printf_test : runtime_loader_printf_test.cpp ;
 SimpleTest preload_missing_test : preload_missing_test.c ;
 
+# thread_local objects of a library that is dlclose()d before the thread that
+# has them exits. The two copies of the module must be next to the program,
+# or their directory given as the first argument. Not for gcc 2.
+if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
+	SimpleTest thread_local_dlclose_test : thread_local_dlclose_test.cpp
+		: [ TargetLibstdc++ ] ;
+	local module ;
+	for module in thread_local_dlclose_a.so thread_local_dlclose_b.so {
+		Addon $(module) : thread_local_dlclose_module.cpp
+			: [ TargetLibstdc++ ] ;
+		MakeLocate $(module)
+			: [ on thread_local_dlclose_test return $(LOCATE) ] ;
+		Depends thread_local_dlclose_test : $(module) ;
+	}
+}
+
 # test_tls_stress.sh builds these with the native gcc, too
 SimpleTest tls_stress_test : tls_stress_test.c ;
 Addon tls_stress_module.so : tls_stress_module.c ;

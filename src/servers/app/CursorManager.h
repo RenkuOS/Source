@@ -33,7 +33,7 @@ public:
 								CursorManager();
 								~CursorManager();
 
-			void				InitializeCursors(float scale);
+			bool				InitializeCursors(float scale);
 			void				ReleaseCursors();
 
 			ServerCursor*		CreateCursor(team_id clientTeam,
@@ -52,6 +52,7 @@ public:
 			ServerCursor*		GetCursor(BCursorID which);
 
 			ServerCursor*		FindCursor(int32 token);
+			ServerCursor*		CurrentCursorFor(ServerCursor* cursor);
 
 private:
 			BBitmap				_RenderVectorCursor(uint32 size, const uint8* vector,
@@ -68,6 +69,7 @@ private:
 private:
 			BList				fCursorList;
 			BTokenSpace			fTokenSpace;
+			float				fScale;
 
 			// System cursor members
 			ServerCursor*		fCursorSystemDefault;

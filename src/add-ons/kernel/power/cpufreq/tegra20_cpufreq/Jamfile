@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel power cpufreq tegra20_cpufreq ;
+
+UsePrivateHeaders drivers ;
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+
+KernelAddon tegra20_cpufreq :
+	tegra20_cpufreq.cpp
+	:
+	kernel_fdt.a
+	;

@@ -88,6 +88,8 @@ enum {
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
 	B_ACCELERANT_ALLOCATE_BACK_BUFFER = 0x10000010,	/* optional */
 	B_ACCELERANT_PRESENT_BACK_BUFFER,				/* optional */
+	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
+	B_ACCELERANT_RESUME,					/* optional */
 	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
 	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
 	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
@@ -369,6 +371,13 @@ typedef status_t (*accelerant_present_back_buffer)(
 	/* Copies the rectangles to the same place in the frame buffer, and returns
 	   once they are there. With any error, e.g. as it would take longer than
 	   with the CPU, nothing is assumed to be copied, and the caller does it. */
+
+typedef status_t (*accelerant_suspend)(void);
+typedef status_t (*accelerant_resume)(void);
+	/* Called by app_server when power_daemon suspends or resumes the display
+	   (for example on lid close and open). Resume must restore panel power or
+	   DPMS state so app_server can re-apply the active display mode. Both
+	   hooks must be provided together. */
 
 typedef uint64 accelerant_buffer_handle;
 	/* Opaque handle issued by the driver's client library; 0 is invalid. */

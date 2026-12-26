@@ -51,15 +51,19 @@ public:
 									Inode* parent);
 			status_t			IncompleteStatus() const
 									{ return fIncompleteStatus; }
+			status_t			RepairStatus() const
+									{ return fRepairStatus; }
 
 private:
 			status_t			_RemoveInvalidNode(Inode* parent,
 									BPlusTree* tree, Inode* inode,
 									const char* name);
+			void				_RepairFailed(status_t status);
 
 			bool				_ControlValid();
 			bool				_CheckBitmapIsUsedAt(off_t block) const;
 			void				_SetCheckBitmapAt(off_t block);
+			void				_MarkUnappliedFrees(off_t first, off_t end);
 			status_t			_CheckInodeBlocks(Inode* inode,
 									const char* name);
 			status_t			_CheckAllocated(block_run run,
@@ -79,6 +83,9 @@ private:
 			status_t			fIncompleteStatus;
 									// why fCheckBitmap lacks blocks in use,
 									// or B_OK
+			status_t			fRepairStatus;
+									// why the first failed repair of an
+									// entry failed, or B_OK
 };
 
 

@@ -13,6 +13,7 @@
 
 #include <AutoDeleter.h>
 #include <util/AutoLock.h>
+#include <util/Lz4.h>
 
 #include <zlib.h>
 #ifdef ZSTD_ENABLED
@@ -646,10 +647,14 @@ Volume::_Decompress(uint8* input, size_t inputLength, uint8* output,
 			return B_OK;
 
 		case SQUASHFS_COMPRESSOR_LZ4:
-			if (lz4_decompress(input, inputLength, output, capacity,
-					_outputLength) != B_OK)
+		{
+			ssize_t length = lz4_decompress(input, inputLength, output,
+				capacity);
+			if (length < 0)
 				break;
+			*_outputLength = length;
 			return B_OK;
+		}
 
 		case SQUASHFS_COMPRESSOR_XZ:
 		{

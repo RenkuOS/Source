@@ -141,6 +141,7 @@ AddFilesToPackage add-ons kernel power cpufreq :
 	amd_pstates@x86,x86_64
 	intel_pstates@x86,x86_64
 	jh7110_cpufreq@riscv64
+	tegra20_cpufreq@arm
 	;
 AddFilesToPackage add-ons kernel power cpuidle :
 	x86_cstates@x86,x86_64
@@ -255,6 +256,7 @@ AddDriversToPackage input :
 	wacom
 	;
 AddDriversToPackage power :
+	bcm2711_thermal@arm64
 	intel_cpu_thermal@x86,x86_64
 	intel_energy@x86,x86_64
 	;
@@ -262,6 +264,9 @@ AddDriversToPackage misc :
 	<driver>poke
 	<driver>mem
 	nvmm@x86_64
+	;
+AddDriversToPackage sensor :
+	adt7461@arm
 	;
 AddDriversToPackage net
 	: $(SYSTEM_ADD_ONS_DRIVERS_NET) ;
@@ -484,6 +489,7 @@ AddFilesToPackage add-ons Network\ Settings :
 	FTPService
 	SSHService
 	TelnetService
+	VPNInterface
 	;
 
 AddFilesToPackage add-ons Tracker :

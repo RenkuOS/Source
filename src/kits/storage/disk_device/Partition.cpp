@@ -1220,6 +1220,9 @@ BPartition::Initialize(const char* diskSystem, const char* name,
 status_t
 BPartition::Uninitialize()
 {
+	if (fDelegate == NULL)
+		return B_NO_INIT;
+
 	return fDelegate->Uninitialize();
 }
 

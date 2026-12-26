@@ -37,7 +37,7 @@
 
 #define ERROR(x...) dprintf("radeon_hd: " x)
 
-#define MAX_CARDS 1
+#define MAX_CARDS 2
 
 
 // ATI / AMD cards starting at the Radeon X700 have an AtomBIOS

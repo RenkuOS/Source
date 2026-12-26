@@ -8,13 +8,14 @@ SEARCH on [ FGristFiles userguide quicktour welcome ]
 SYSTEM_BIN += userguide quicktour welcome ;
 
 SYSTEM_BIN += [ FFilterByBuildFeatures
+	autobrightness
 	cddb_lookup
 	clipboard
 	CortexAddOnHost
 	dpms
 	fatfixname
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64,riscv64
+	<bin>i2c@x86,x86_64,arm,riscv64
 	installsound
 	kbdbacklight
 	mail

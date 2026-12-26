@@ -598,10 +598,10 @@ Desktop::Init()
 			HWInterface()->SetBrightness(stored->brightness);
 	}
 
-	// now that the mode is set, see if we should increase the default font size
+	// now that the mode is set, pick a scale for high resolution screens
 	if (fSettings->DefaultPlainFont() == *gFontManager->DefaultPlainFont()
 			&& !fSettings->DidLoadFontSettings()) {
-		float fontSize = fSettings->DefaultPlainFont().Size();
+		float scale = 1.0f;
 		gScreenManager->Lock();
 		Screen* screen = gScreenManager->ScreenAt(0);
 		if (screen != NULL) {
@@ -609,17 +609,13 @@ Desktop::Init()
 			screen->GetMode(mode);
 
 			if (mode.virtual_width > 3840 && mode.virtual_height > 2160)
-				fontSize *= 2.0f;
+				scale = 2.0f;
 			else if (mode.virtual_width > 1920 && mode.virtual_height > 1080)
-				fontSize *= 1.5f;
+				scale = 1.5f;
 		}
 		gScreenManager->Unlock();
 
-		// modify settings without saving them
-		const_cast<ServerFont&>(fSettings->DefaultPlainFont()).SetSize(fontSize);
-		const_cast<ServerFont&>(fSettings->DefaultBoldFont()).SetSize(fontSize);
-		const_cast<ServerFont&>(fSettings->DefaultFixedFont()).SetSize(fontSize);
-		const_cast<menu_info&>(fSettings->MenuInfo()).font_size = fontSize;
+		fSettings->SetAutoUIScale(scale);
 	}
 
 #if 1
@@ -633,7 +629,7 @@ Desktop::Init()
 	}
 #endif
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f);
+	fCursorManager.InitializeCursors(gUIScale);
 
 	fVirtualScreen.HWInterface()->MoveCursorTo(
 		fVirtualScreen.Frame().Width() / 2,
@@ -788,6 +784,8 @@ Desktop::SetCursor(ServerCursor* newCursor)
 
 	if (newCursor == NULL)
 		newCursor = fCursorManager.GetCursor(B_CURSOR_ID_SYSTEM_DEFAULT);
+	else
+		newCursor = fCursorManager.CurrentCursorFor(newCursor);
 
 	if (newCursor == fCursor)
 		return;
@@ -811,6 +809,7 @@ Desktop::SetManagementCursor(ServerCursor* newCursor)
 {
 	AutoWriteLocker _(fWindowLock);
 
+	newCursor = fCursorManager.CurrentCursorFor(newCursor);
 	if (newCursor == fManagementCursor)
 		return;
 
@@ -2124,7 +2123,12 @@ Desktop::FontsChanged(Window* window)
 
 	RebuildAndRedrawAfterWindowChange(window, dirty);
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f);
+	if (fCursorManager.InitializeCursors(gUIScale)) {
+		// The cursors shown still have the old scale; replace them
+		SetCursor(fCursor.Get());
+		if (fManagementCursor.IsSet())
+			SetManagementCursor(fManagementCursor.Get());
+	}
 }
 
 
@@ -2588,6 +2592,62 @@ Desktop::Redraw()
 {
 	BRegion dirty(fVirtualScreen.Frame());
 	MarkDirty(dirty);
+}
+
+
+status_t
+Desktop::SetDisplaySuspended(bool suspended)
+{
+	{
+		AutoWriteLocker windowLocker(fWindowLock);
+
+		if (suspended) {
+			_SuspendDirectFrameBufferAccess();
+
+			AutoWriteLocker screenLocker(fScreenLock);
+			status_t status = HWInterface()->Suspend();
+			if (status != B_OK) {
+				screenLocker.Unlock();
+				_ResumeDirectFrameBufferAccess();
+			}
+			return status;
+		}
+
+		_SuspendDirectFrameBufferAccess();
+
+		AutoWriteLocker screenLocker(fScreenLock);
+		status_t status = HWInterface()->Resume();
+		if (status != B_OK) {
+			screenLocker.Unlock();
+			_ResumeDirectFrameBufferAccess();
+			return status;
+		}
+
+		if (HWInterface()->ModeSetPending()) {
+			for (int32 i = 0; i < fVirtualScreen.CountScreens(); i++) {
+				Screen* screen = fVirtualScreen.ScreenAt(i);
+				if (screen == NULL || screen->HWInterface() != HWInterface())
+					continue;
+
+				display_mode mode;
+				screen->GetMode(mode);
+				status_t modeStatus = screen->SetMode(mode);
+				if (modeStatus != B_OK) {
+					status = modeStatus;
+					break;
+				}
+				_ScreenChanged(screen);
+			}
+		}
+
+		screenLocker.Unlock();
+		_ResumeDirectFrameBufferAccess();
+		if (status != B_OK)
+			return status;
+	}
+
+	Redraw();
+	return B_OK;
 }
 
 
