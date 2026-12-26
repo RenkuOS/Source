@@ -14,6 +14,7 @@ SYSTEM_ADD_ONS_DRIVERS_NET = [ FFilterByBuildFeatures
 		attansic_l2
 		broadcom440x
 		broadcom570x
+		broadcom_bce
 		ipro100
 		ipro1000
 		marvell_yukon
