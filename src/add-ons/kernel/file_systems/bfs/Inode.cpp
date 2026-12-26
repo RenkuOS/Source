@@ -179,8 +179,9 @@ InodeAllocator::~InodeAllocator()
 			fTransaction->RemoveListener(fInode);
 
 			// While the volume is initialized, New() made no vnode, and
-			// there is no fs_volume to remove one from.
-			if (!volume->IsInitializing())
+			// there is no fs_volume to remove one from. If Keep() could not
+			// publish it, the VFS freed it already.
+			if (!volume->IsInitializing() && !fInode->fVnodeGone)
 				remove_vnode(volume->FSVolume(), fInode->ID());
 		} else
 			volume->Free(*fTransaction, fRun);
@@ -304,9 +305,19 @@ InodeAllocator::Keep(fs_vnode_ops* vnodeOps, uint32 publishFlags)
 		status = publish_vnode(volume->FSVolume(), fInode->ID(), fInode,
 			vnodeOps != NULL ? vnodeOps : &gBFSVnodeOps, fInode->Mode(),
 			publishFlags);
+		if (status != B_OK) {
+			// The destructor frees the inode, as after any other error. New()
+			// made the vnode busy and unpublished, with this inode, so this
+			// only fails when the VFS cannot create its sub vnodes (a FIFO,
+			// for example), and then the VFS has freed the vnode: there is
+			// no reference left to put, and nothing to remove. (Looking for
+			// the vnode would race with a get_vnode() that makes a new one.)
+			fInode->fVnodeGone = true;
+			return status;
+		}
 	}
 
-	if (status == B_OK && !volume->IsInitializing()
+	if (!volume->IsInitializing()
 		&& (publishFlags & BFS_DO_NOT_PUBLISH_VNODE) == 0) {
 		// The caller may still fail after this, and abort the transaction:
 		// then the inode has to go again (see Inode::TransactionDone()).
@@ -403,6 +414,7 @@ Inode::Inode(Volume* volume, ino_t id)
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
+	fVnodeGone = false;
 
 	memset(&fNode, 0, sizeof(fNode));
 	if (UpdateNodeFromDisk() != B_OK) {
@@ -443,6 +455,7 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
+	fVnodeGone = false;
 
 	// (InodeAllocator::New() sees from the magic if this failed)
 	memset(&fNode, 0, sizeof(bfs_inode));
@@ -2904,7 +2917,8 @@ Inode::RemovedFromTransaction()
 
 	rw_lock_write_unlock(&Lock());
 
-	if (!fVolume->IsInitializing() && this != fVolume->IndicesNode())
+	if (!fVolume->IsInitializing() && this != fVolume->IndicesNode()
+		&& !fVnodeGone)
 		put_vnode(fVolume->FSVolume(), ID());
 }
 
@@ -3231,8 +3245,9 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	}
 
 	// Everything worked well until this point, we have a fully
-	// initialized inode, and we want to keep it. If it cannot be written,
-	// the allocator still owns it, and frees it with the transaction.
+	// initialized inode, and we want to keep it. If it cannot be written or
+	// published, the allocator still owns it, and frees it with the
+	// transaction.
 	status = allocator.Keep(vnodeOps, publishFlags);
 	if (status != B_OK)
 		RETURN_ERROR(status);
