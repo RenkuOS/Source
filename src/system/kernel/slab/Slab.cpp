@@ -1011,18 +1011,16 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 
 	MutexLocker cacheListLocker(sObjectCacheListLock);
 
-	// Append the first cache to the end of the queue. We assume that it is
-	// one of the caches that will never be deleted and thus we use it as a
-	// marker.
-	ObjectCache* firstCache = sObjectCaches.RemoveHead();
-	sObjectCaches.Add(firstCache);
+	// Go through the list once. The caches are counted, as any of them can be
+	// deleted while the list is not locked, so that none can mark the end. If
+	// one is deleted, another one is just visited twice.
+	int32 count = sObjectCaches.Count();
 	cacheListLocker.Unlock();
 
-	ObjectCache* cache;
-	do {
+	for (; count > 0; count--) {
 		cacheListLocker.Lock();
 
-		cache = sObjectCaches.RemoveHead();
+		ObjectCache* cache = sObjectCaches.RemoveHead();
 		sObjectCaches.Add(cache);
 
 		MutexLocker maintenanceLocker(sMaintenanceLock);
@@ -1094,7 +1092,7 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 			sMaintenanceQueue.Add(cache);
 		else
 			cache->maintenance_pending = false;
-	} while (cache != firstCache);
+	}
 }
 
 
