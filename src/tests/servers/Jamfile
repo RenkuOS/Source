@@ -6,5 +6,6 @@ SubInclude HAIKU_TOP src tests servers debug ;
 SubInclude HAIKU_TOP src tests servers input ;
 SubInclude HAIKU_TOP src tests servers launch ;
 SubInclude HAIKU_TOP src tests servers net ;
+SubInclude HAIKU_TOP src tests servers notification ;
 SubInclude HAIKU_TOP src tests servers package ;
 SubInclude HAIKU_TOP src tests servers registrar ;
