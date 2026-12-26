@@ -224,37 +224,97 @@ load_user_gs(Thread* thread)
 }
 
 
-/*!	Returns whether \a value may be an entry of a team's LDT: a present,
-	writable 32-bit data segment of DPL 3.
+/*!	Returns whether \a value may be an entry of a team's LDT: a present code
+	or data segment of DPL 3, as Linux's modify_ldt() allows them: code of
+	16 or 32 bits, readable or execute-only, but neither conforming nor
+	64-bit; data read-only or writable, expanding up or down, of 32 bits, or
+	of 16 bits when read-only. Any base and limit: a descriptor holds a 32-bit
+	base, so the segment stays within the low 4 GB, which is userland.
 
-	Such a segment can be loaded into every data segment register and into SS,
-	and an entry never holds anything else once set. The kernel relies on that
-	whenever it loads a selector again that userland had loaded: on a context
-	switch, on sigreturn, and in IRET, which would fault in kernel mode. 16-bit
-	segments are refused because IRET to a 16-bit stack segment restores only
-	the low 16 bits of ESP, leaving bits of the kernel stack pointer in the
-	rest.
+	A not-present segment would raise #NP when loaded, which the kernel does
+	not handle, and a system segment could be a gate into the kernel. An
+	entry cleared with all zeros stays all zeros, as on Linux: loading its
+	selector raises #GP, as for any descriptor that is not a code or data
+	segment, and LSL, LAR, VERR and VERW fail on it.
+
+	A writable 16-bit data segment can be a stack, and IRET to a 16-bit stack
+	segment restores only the low 16 bits of ESP, leaving bits of the kernel
+	stack pointer in the rest. Until the kernel works around that, they are
+	refused; this is the one place that decides it.
+
+	An entry can be set again to any of these at any time, while threads
+	hold its selector in a segment register. The kernel never relies on an
+	entry still fitting a register when it loads a selector userland held:
+	the segment loads of x86_64_load_user_ds() and the others (arch.S) fall
+	back to the null selector, and an IRET to userland that faults on its CS
+	or SS becomes the thread's exception (x86_64_user_iret, interrupts.S).
+	The same holds for an entry that has been cleared. The checks of
+	sigreturn only keep a thread from naming what it never could have held.
 */
 static bool
 is_valid_ldt_descriptor(uint64 value)
 {
 	segment_descriptor descriptor;
 	memcpy(&descriptor, &value, sizeof(descriptor));
-	return descriptor.present == 1
-		&& descriptor.desc_type == DT_CODE_DATA_SEGMENT
-		&& (descriptor.type & DT_CODE_EXECUTE_ONLY) == 0
-		&& (descriptor.type & DT_DATA_WRITEABLE) != 0
-		&& descriptor.dpl == DPL_USER
-		&& descriptor.long_mode == 0
-		&& descriptor.d_b == 1;
+	if (descriptor.present != 1
+		|| descriptor.desc_type != DT_CODE_DATA_SEGMENT
+		|| descriptor.dpl != DPL_USER
+		|| descriptor.long_mode != 0) {
+		return false;
+	}
+
+	if ((descriptor.type & DT_CODE_EXECUTE_ONLY) != 0)
+		return (descriptor.type & DT_CODE_CONFORM) != DT_CODE_CONFORM;
+
+	return descriptor.d_b == 1
+		|| (descriptor.type & DT_DATA_WRITEABLE) == 0;
 }
 
 
-/*!	Returns whether userland can hold \a selector in a data segment register,
-	so that the kernel can load it again: the null selector, a selector of a
-	present data segment or readable code segment of DPL 3 in the GDT, or one
-	of an entry of the team's LDT that has been set. (The RPL does not matter
-	for such a segment.)
+/*!	Returns whether \a descriptor, a code or data segment, can be loaded into
+	a data segment register: a data segment or a readable code segment.
+*/
+static inline bool
+is_readable_segment(const segment_descriptor& descriptor)
+{
+	return (descriptor.type & DT_CODE_EXECUTE_ONLY) == 0
+		|| (descriptor.type & DT_CODE_READABLE) == DT_CODE_READABLE;
+}
+
+
+/*!	Gets the descriptor of the team's LDT entry \a selector names. Returns
+	false if it does not name one that is set, or if the team has no LDT.
+	Every index is within the table, and the CPU has the table loaded, see
+	get_team_ldt(). An entry never set or cleared is all zeros; every other
+	one is a present code or data segment of DPL 3.
+*/
+static bool
+get_ldt_descriptor(Thread* thread, uint16 selector,
+	segment_descriptor* descriptor)
+{
+	uint64* ldt = atomic_pointer_get(&thread->team->arch_info.ldt);
+	if ((selector & 4) == 0 || ldt == NULL)
+		return false;
+
+	uint64 value = atomic_get64((int64*)&ldt[selector >> 3]);
+	memcpy(descriptor, &value, sizeof(*descriptor));
+	return descriptor->present == 1;
+}
+
+
+/*!	Returns whether userland can hold \a selector in a data segment register:
+	the null selector, a selector of a present data segment or readable code
+	segment of DPL 3 in the GDT, or any selector of the team's LDT. (The RPL
+	does not matter for such a segment.)
+
+	A thread may hold the selector of an LDT entry that another thread has
+	cleared or rewritten since, into one no data segment register can hold,
+	and get a signal before the kernel loads its segments again. Its signal
+	context then names that selector, and the frame must still be accepted:
+	the kernel's load gives the register the null selector instead, as a
+	context switch would have done. Every entry is either all zeros or a
+	segment of DPL 3, so no load of a selector of the LDT can give userland
+	more than it could have loaded itself.
 */
 static bool
 is_valid_user_data_selector(Thread* thread, uint16 selector)
@@ -263,13 +323,8 @@ is_valid_user_data_selector(Thread* thread, uint16 selector)
 		return true;
 
 	uint32 index = selector >> 3;
-	if ((selector & 4) != 0) {
-		// Every index is within the table. Once set, an entry stays valid,
-		// and the CPU has the table loaded, see get_team_ldt().
-		uint64* ldt = atomic_pointer_get(&thread->team->arch_info.ldt);
-		return ldt != NULL
-			&& is_valid_ldt_descriptor(atomic_get64((int64*)&ldt[index]));
-	}
+	if ((selector & 4) != 0)
+		return atomic_pointer_get(&thread->team->arch_info.ldt) != NULL;
 
 	struct {
 		uint16	limit;
@@ -286,8 +341,47 @@ is_valid_user_data_selector(Thread* thread, uint16 selector)
 	return descriptor.present == 1
 		&& descriptor.desc_type == DT_CODE_DATA_SEGMENT
 		&& descriptor.dpl == DPL_USER
-		&& ((descriptor.type & DT_CODE_EXECUTE_ONLY) == 0
-			|| (descriptor.type & DT_CODE_READABLE) == DT_CODE_READABLE);
+		&& is_readable_segment(descriptor);
+}
+
+
+/*!	Returns whether a thread may return to \a ip in code segment \a cs: the
+	64-bit or 32-bit user code segment, or a code segment of the team's LDT,
+	with RPL 3 and \a ip within its limit.
+*/
+static bool
+is_valid_user_code(Thread* thread, uint16 cs, uint64 ip)
+{
+	if (cs == USER_CODE_SELECTOR || cs == USER32_CODE_SELECTOR)
+		return x86_64_is_user_ip(cs, ip);
+
+	segment_descriptor descriptor;
+	if ((cs & 3) != DPL_USER || !get_ldt_descriptor(thread, cs, &descriptor)
+		|| (descriptor.type & DT_CODE_EXECUTE_ONLY) == 0) {
+		return false;
+	}
+
+	uint64 limit = descriptor.limit0 | (descriptor.limit1 << 16);
+	if (descriptor.granularity != 0)
+		limit = (limit << 12) | 0xfff;
+	return ip <= limit;
+}
+
+
+/*!	Returns whether a thread may return with \a ss: the user data segment, or
+	a writable data segment of the team's LDT with RPL 3 (never a 16-bit one,
+	see is_valid_ldt_descriptor()).
+*/
+static bool
+is_valid_user_stack_selector(Thread* thread, uint16 ss)
+{
+	if (ss == USER_DATA_SELECTOR)
+		return true;
+
+	segment_descriptor descriptor;
+	return (ss & 3) == DPL_USER && get_ldt_descriptor(thread, ss, &descriptor)
+		&& (descriptor.type & (DT_CODE_EXECUTE_ONLY | DT_DATA_WRITEABLE))
+			== DT_DATA_WRITEABLE;
 }
 
 
@@ -353,26 +447,6 @@ x86_64_reset_user_segments(Thread* thread)
 //	#pragma mark - local descriptor table
 
 
-/*!	Returns the descriptor stored for an entry that is cleared: a present,
-	writable data segment with base 0 and limit 0. The entry must stay
-	loadable, see is_valid_ldt_descriptor().
-*/
-static uint64
-empty_ldt_descriptor()
-{
-	segment_descriptor descriptor = {};
-	descriptor.type = DT_DATA_WRITEABLE;
-	descriptor.desc_type = DT_CODE_DATA_SEGMENT;
-	descriptor.dpl = DPL_USER;
-	descriptor.present = 1;
-	descriptor.d_b = 1;
-
-	uint64 value;
-	memcpy(&value, &descriptor, sizeof(value));
-	return value;
-}
-
-
 static void
 load_new_team_ldt(void* _team, int cpu)
 {
@@ -424,9 +498,8 @@ set_ldt_entry(const thread_ldt_entry& entry)
 
 	uint64 descriptor = entry.descriptor[0]
 		| ((uint64)entry.descriptor[1] << 32);
-	if (descriptor == 0)
-		descriptor = empty_ldt_descriptor();
-	else if (!is_valid_ldt_descriptor(descriptor))
+	// All zeros clears the entry, and is stored as it is, as on Linux.
+	if (descriptor != 0 && !is_valid_ldt_descriptor(descriptor))
 		return B_BAD_VALUE;
 
 	uint64* ldt = get_team_ldt(thread_get_current_thread()->team);
@@ -434,7 +507,9 @@ set_ldt_entry(const thread_ldt_entry& entry)
 		return B_NO_MEMORY;
 
 	// A thread that has the entry loaded already keeps the old segment until
-	// it loads the selector again, or the kernel does.
+	// it loads the selector again, or the kernel does, which copes with an
+	// entry that no longer fits the register or has been cleared (see
+	// is_valid_ldt_descriptor()).
 	atomic_set64((int64*)&ldt[entry.index], (int64)descriptor);
 	return B_OK;
 }
@@ -979,7 +1054,9 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 bool
 x86_64_is_user_ip(uint64 cs, uint64 ip)
 {
-	if (cs == USER32_CODE_SELECTOR)
+	// Every user code segment but USER_CODE_SELECTOR is one of 16 or 32 bits:
+	// LDT entries are never 64-bit.
+	if (cs != USER_CODE_SELECTOR)
 		return ip <= 0xffffffff;
 
 	return ip <= USER_TOP;
@@ -993,19 +1070,22 @@ arch_restore_signal_frame(struct signal_frame_data* signalFrameData)
 	Thread* thread = thread_get_current_thread();
 
 	// CS, SS, and RIP come from userland, and IRET loads them on the way
-	// back. IRET faults in kernel mode on a value it refuses, after the user
-	// GS base has already been swapped back in, so check them before any of
-	// the frame is changed. The kernel only ever stores these values in a
-	// signal frame, so a program that returns the frame it was given always
-	// passes. FS, DS, ES and GS are loaded here, in kernel mode, so they are
-	// checked the same way.
+	// back; a CS with RPL 0 would even return to kernel mode. So they must be
+	// ones of userland, checked before any of the frame is changed. A CS or
+	// SS of an LDT entry that was cleared or rewritten since the frame was
+	// made is refused, even in the frame the kernel gave: there is no
+	// segment to return to. FS, DS, ES and GS are loaded here, in kernel
+	// mode, so they are checked the same way, but any selector of the team's
+	// LDT passes: an entry may change before they are loaded, or be cleared,
+	// which the loads and IRET cope with (see is_valid_ldt_descriptor()): a
+	// data segment register then gets the null selector.
 	const fpu_state& state = signalFrameData->context.uc_mcontext.fpu.fp_fxsave;
 	const uint16 cs = state.cs;
 	const uint16 ss = state.ss;
 	const uint16 fs = state.fs;
 	const uint64 ip = signalFrameData->context.uc_mcontext.rip;
-	if ((cs != USER_CODE_SELECTOR && cs != USER32_CODE_SELECTOR)
-		|| ss != USER_DATA_SELECTOR || !x86_64_is_user_ip(cs, ip)
+	if (!is_valid_user_code(thread, cs, ip)
+		|| !is_valid_user_stack_selector(thread, ss)
 		|| !is_valid_user_data_selector(thread, fs)
 		|| !is_valid_user_data_selector(thread, state.ds)
 		|| !is_valid_user_data_selector(thread, state.es)

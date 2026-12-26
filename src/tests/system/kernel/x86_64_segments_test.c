@@ -881,11 +881,10 @@ test_ldt_calls(void)
 		const char*	what;
 		int			type, s, dpl, present, longMode, big;
 	} kRefused[] = {
-		{ "a code segment", 0xa, 1, 3, 1, 0, 1 },
-		{ "a read-only data segment", 0, 1, 3, 1, 0, 1 },
+		{ "a conforming code segment", 0xe, 1, 3, 1, 0, 1 },
 		{ "a DPL 0 segment", 2, 1, 0, 1, 0, 1 },
 		{ "a segment not present", 2, 1, 3, 0, 0, 1 },
-		{ "a 16-bit segment", 2, 1, 3, 1, 0, 0 },
+		{ "a 16-bit writable segment", 2, 1, 3, 1, 0, 0 },
 		{ "a system segment", 2, 0, 3, 1, 0, 1 },
 		{ "a 64-bit segment", 2, 1, 3, 1, 1, 0 },
 	};
@@ -913,11 +912,10 @@ test_ldt_calls(void)
 	CHECK(try_fs(LDT_SELECTOR(LDT_LAST), &value) && value == *marker(1),
 		"the last entry read %#" B_PRIx32, value);
 
-	// A cleared entry stays loadable, but no longer reaches the old memory.
+	// A cleared entry is all zeros again, as on Linux: it no longer loads.
 	CHECK(set_ldt(LDT_CLEARED, data_descriptor((uint32)(addr_t)marker(1), 63))
 		== B_OK && set_ldt(LDT_CLEARED, 0) == B_OK, "clearing an entry");
-	CHECK(try_fs(LDT_SELECTOR(LDT_CLEARED), NULL), "a cleared entry cannot be"
-		" loaded");
+	CHECK(!try_fs(LDT_SELECTOR(LDT_CLEARED), NULL), "a cleared entry loads");
 }
 
 
@@ -1025,12 +1023,13 @@ test_ldt_signals(void)
 		"FS set by the handler became %#x, %%fs:0 %#" B_PRIx64, args.fsAfter,
 		args.valueAfter);
 
-	// An entry never set: the thread is killed.
+	// An entry never set: the kernel's load of it fails, and FS becomes 0,
+	// as for an entry cleared or rewritten while the thread held it.
 	args = (struct signal_args){ 0, 0, 1, B_OK, false, false, 0 };
 	run_signal_worker(&args, LDT_SELECTOR(LDT_UNSET));
 	CHECK(sHandled == 1, "the handler did not run");
-	CHECK(!args.returned, "an FS of an unset LDT entry from the signal context"
-		" was accepted");
+	CHECK(args.returned && args.fsAfter == 0, "an FS of an unset LDT entry"
+		" from the signal context became %#x", args.fsAfter);
 
 	signal(SIGUSR1, SIG_DFL);
 }
