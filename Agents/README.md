@@ -2,8 +2,9 @@
 # Agent skills for RenkuOS contributors
 
 Skills and rules that a coding agent can load to review a change before it
-becomes a pull request. They are plain Markdown plus a few scripts, and work
-with any tool that reads the `SKILL.md` format.
+becomes a pull request, or to help a reviewer once it is one. They are plain
+Markdown plus a few scripts, and work with any tool that reads the `SKILL.md`
+format.
 
 `AGENTS.md` at the top of the tree stays the authority for how agents work
 here. Nothing in this folder changes project policy: where a skill and
@@ -16,6 +17,8 @@ disagree, the documents win.
 | :--- | :--- |
 | `skills/strict-code-reviewer/` | Pre-PR review of C/C++ changes: memory and lifetimes, ABI, locking and interrupts, security, architecture, and the `REVIEW.md` gates. `references/renkuos-pr-checklist.md` holds the defect catalog; `scripts/pr-preflight.sh` checks size, commits, and style locally. |
 | `skills/security-reviewer/` | Defensive security audit by subsystem. `references/kernel-vuln-patterns.md` ranks kernel bug classes from Linux CVEs by severity, FreeBSD and OpenBSD advisories, and known exploited bugs, and maps them to RenkuOS; `scripts/refresh-cve-sources.py` refreshes its tables. |
+| `skills/renkuos-pr-review/` | For reviewers: reviews one pull request by number against the governance documents, which it fetches on every run. Read-only; it drafts a comment for a human to check and post. See its `README.md`. |
+| `agents/renkuos-code-reviewer.md` | A read-only reviewer subagent for a diff, branch, or commit range, for tools that support subagents. |
 | `skills/cpp-tdd/` | Test-first workflow for C/C++ changes with the tree's test harnesses. |
 | `rules/` | Two short always-on rules: a preference for test-first work with hypothesis-driven debugging, and DRY/KISS/SOLID. |
 
