@@ -69,6 +69,14 @@ struct arch_thread {
 		// the breakpoints that raised the pending SIGTRAP
 	bool			user_breakpoints_loaded;
 		// set at kernel exit: whether these, not the team's, were loaded
+
+	// Syscall user dispatch (THREAD_SET_SYSCALL_DISPATCH), used while
+	// THREAD_FLAGS_SYSCALL_DISPATCH is set: a syscall made from outside
+	// [start, start + length) raises SIGSYS instead, unless the user byte at
+	// selector (if not 0) says to allow it.
+	addr_t			syscall_dispatch_start;
+	addr_t			syscall_dispatch_length;
+	addr_t			syscall_dispatch_selector;
 #else
 	struct farcall	current_stack;
 	struct farcall	interrupt_stack;
