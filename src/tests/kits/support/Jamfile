@@ -17,6 +17,8 @@ UnitTestLib libsupporttest.so
 
 		JobDependencyTest.cpp
 
+		ListTest.cpp
+
 		LockerConcurrencyTest.cpp
 		LockerConstructionTest.cpp
 		LockerDestructionTest.cpp
