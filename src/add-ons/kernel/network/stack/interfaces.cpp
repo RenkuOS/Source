@@ -855,6 +855,24 @@ Interface::RemoveAddress(InterfaceAddress* address)
 }
 
 
+/*!	Returns whether \a address is one of this interface's. It is only compared,
+	so it may be deleted already.
+*/
+bool
+Interface::HasAddress(const InterfaceAddress* address)
+{
+	RecursiveLocker locker(fLock);
+
+	AddressList::Iterator iterator = fAddresses.GetIterator();
+	while (InterfaceAddress* other = iterator.Next()) {
+		if (other == address)
+			return true;
+	}
+
+	return false;
+}
+
+
 bool
 Interface::GetNextAddress(InterfaceAddress** _address)
 {
@@ -1578,13 +1596,32 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 	if (status == B_OK)
 		status = interface->AddAddress(address);
 
+	const bool wasUp = (interface->flags & IFF_UP) != 0;
+
 	if (status == B_OK && address->local != NULL) {
 		// update the datalink protocols
 		domain_datalink* datalink = interface->DomainDatalink(domain->family);
 
+		// They must be called without the interface lock, as in
+		// _ChangeAddress(): IPv6 joins a multicast group there, and takes the
+		// locks of the groups and of the interface list. Others hold these
+		// when they lock the interface.
+		address->AcquireReference();
+		locker.Unlock();
+
 		status = datalink->first_protocol->module->change_address(
 			datalink->first_protocol, address, SIOCAIFADDR, NULL,
 			address->local);
+
+		locker.Lock();
+		const bool removed = !interface->HasAddress(address);
+		address->ReleaseReference();
+		if (removed) {
+			// Somebody else removed the address in the meantime, and released
+			// the reference of the list. It may be gone.
+			return status;
+		}
+
 		if (status != B_OK)
 			interface->RemoveAddress(address);
 	}
@@ -1595,11 +1632,12 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		// Interface::_SetUp() creates them instead; adding them here as well
 		// would leave routes to
 		// a down interface, and removing that interface would not clean them up.
-		if ((interface->flags & IFF_UP) != 0)
+		// If it came up since the address was added, _SetUp() has done it.
+		if (wasUp && (interface->flags & IFF_UP) != 0)
 			address->AddDefaultRoutes(SIOCSIFADDR);
 		notify_interface_changed(interface);
 	} else
-		delete address;
+		address->ReleaseReference();
 
 	return status;
 }

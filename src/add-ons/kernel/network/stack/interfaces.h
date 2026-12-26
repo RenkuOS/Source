@@ -141,6 +141,7 @@ public:
 
 			status_t			AddAddress(InterfaceAddress* address);
 			void				RemoveAddress(InterfaceAddress* address);
+			bool				HasAddress(const InterfaceAddress* address);
 			bool				GetNextAddress(InterfaceAddress** _address);
 			InterfaceAddress*	AddressAt(size_t index);
 			int32				IndexOfAddress(InterfaceAddress* address);
