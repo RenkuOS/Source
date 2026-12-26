@@ -28,7 +28,9 @@
 	the area again.
 
 	All addresses and sizes must be page aligned. The caller is responsible
-	for locking (the protections are protected by the area's cache lock).
+	for locking: changing the protections requires both the address space
+	lock and the area's cache lock, while readers such as page faults only
+	hold the address space lock.
 */
 class VMAreaPageProtections {
 public:

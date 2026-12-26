@@ -575,8 +575,36 @@ compute_area_page_commitment(VMArea* area)
 		if ((area->protection & commitProtection) != 0)
 			return area->Size() / B_PAGE_SIZE;
 
-		// TODO: We should also include pages in the store here!
-		return area->cache->page_count;
+		// No page needs commitment because of its protection, but pages that
+		// are present in the cache or its store stay committed.
+		VMCache* cache = area->cache;
+		const page_num_t firstPage = area->cache_offset >> PAGE_SHIFT;
+		const page_num_t pageCount = area->Size() / B_PAGE_SIZE;
+		size_t pages = 0;
+		for (VMCachePagesTree::Iterator it = cache->pages.GetIterator(firstPage,
+				true, true); vm_page* page = it.Next();) {
+			if (page->cache_offset >= firstPage + pageCount)
+				break;
+			pages++;
+		}
+
+		// Looking up every page in the store is expensive for large areas, so
+		// only do it if the store might have any.
+		VMAnonymousCache* anonymousCache = dynamic_cast<VMAnonymousCache*>(cache);
+		const bool storeMightHavePages = anonymousCache != NULL
+			? anonymousCache->HasSwappedPages()
+			: dynamic_cast<VMAnonymousNoSwapCache*>(cache) == NULL;
+		if (storeMightHavePages) {
+			for (page_num_t i = 0; i < pageCount; i++) {
+				const off_t pageOffset = area->cache_offset + i * B_PAGE_SIZE;
+				if (cache->LookupPage(pageOffset) == NULL
+					&& cache->StoreHasPage(pageOffset)) {
+					pages++;
+				}
+			}
+		}
+
+		return pages;
 	}
 
 	// All pages whose protection needs commitment...
@@ -6723,12 +6751,14 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 			}
 		}
 
-		VMCache* topCache = vm_area_get_locked_cache(area);
-		AreaCacheLocker cacheLocker(topCache);
-
 		// The page protections only contain the user protections.
 		const uint8 userProtection
 			= protection & (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
+
+		// Allocate before locking the cache, so that waiting for memory
+		// doesn't block this cache's pages from being freed or faulted in.
+		// The address space is write-locked, so nobody else can change the
+		// protections meanwhile.
 		if (area->page_protections != NULL) {
 			status_t status = area->page_protections->PrepareSet(
 				area->Base() + offset, rangeSize, userProtection,
@@ -6736,6 +6766,9 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 			if (status != B_OK)
 				return status;
 		}
+
+		VMCache* topCache = vm_area_get_locked_cache(area);
+		AreaCacheLocker cacheLocker(topCache);
 
 		// Adjust the committed size, if necessary.
 		if (is_area_only_cache_user(area) && !topCache->CanOvercommit()) {
@@ -7258,7 +7291,10 @@ _user_get_memory_properties(team_id teamID, const void* address,
 	if (area == NULL)
 		return B_NO_MEMORY;
 
-	uint32 protection = get_area_page_protection(area, (addr_t)address);
+	// The address comes from userland and need not be page-aligned; the
+	// protections are stored per page.
+	uint32 protection = get_area_page_protection(area,
+		ROUNDDOWN((addr_t)address, B_PAGE_SIZE));
 	uint32 wiring = area->wiring;
 
 	locker.Unlock();
