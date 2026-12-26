@@ -12,7 +12,6 @@
 #include <Catalog.h>
 #include <MediaAddOn.h>
 #include <MediaRoster.h>
-#include <MessageQueue.h>
 #include <ObjectList.h>
 #include <ParameterWeb.h>
 
@@ -76,9 +75,8 @@ DeviceWorker::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgWorkVolume:
-			// only the last one counts while the slider is moved
-			if (MessageQueue()->FindMessage(kMsgWorkVolume, 0) == NULL)
-				_SetVolume(name, message->GetFloat("percent", 0));
+			_SetVolume(name, message->GetFloat("percent", 0));
+			fWindow.SendMessage(kMsgVolumeDone);
 			break;
 
 		default:

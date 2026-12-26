@@ -73,6 +73,10 @@ private:
 			BButton*			fAudioOutputButton;
 			BSlider*			fVolumeSlider;
 			bigtime_t			fVolumeTouched;
+			bool				fVolumeSent;
+				// and not set yet
+			bool				fVolumeWaiting;
+				// the slider was moved meanwhile
 
 			BButton*			fConnectButton;
 			BButton*			fForgetButton;

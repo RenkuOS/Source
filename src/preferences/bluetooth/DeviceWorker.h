@@ -21,6 +21,7 @@ static const uint32 kMsgWorkVolume = 'wkVo';		// "percent" (float)
 
 // from the worker
 static const uint32 kMsgForgetDone = 'wdFo';		// "status" (int32)
+static const uint32 kMsgVolumeDone = 'wdVo';
 static const uint32 kMsgAudioInfo = 'wdAi';
 	// "found" (bool): the device has an audio output; "current" (bool): it is
 	// that of the system; "percent" (float), if it has a volume

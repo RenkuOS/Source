@@ -148,6 +148,8 @@ DeviceWindow::DeviceWindow(const char* address)
 	fConnected(false),
 	fAudioSink(false),
 	fVolumeTouched(0),
+	fVolumeSent(false),
+	fVolumeWaiting(false),
 	fPoller(NULL),
 	fRequestSent(0),
 	fInfoKnown(false),
@@ -304,6 +306,12 @@ DeviceWindow::MessageReceived(BMessage* message)
 		case kMsgVolume:
 			fVolumeTouched = system_time();
 			_SetSpeakerVolume(fVolumeSlider->Value());
+			break;
+
+		case kMsgVolumeDone:
+			fVolumeSent = false;
+			if (fVolumeWaiting)
+				_SetSpeakerVolume(fVolumeSlider->Value());
 			break;
 
 		case kMsgConnect:
@@ -512,7 +520,7 @@ DeviceWindow::_UpdateAudioFrom(const BMessage* info)
 	bool known = info->FindFloat("percent", &percent) == B_OK;
 	fVolumeSlider->SetEnabled(known);
 	// not while the slider is moved: the old value would come back
-	if (known && system_time() - fVolumeTouched > 1500000)
+	if (known && !fVolumeSent && system_time() - fVolumeTouched > 1500000)
 		fVolumeSlider->SetValue((int32)(percent + 0.5f));
 }
 
@@ -529,13 +537,21 @@ DeviceWindow::_UseAsAudioOutput()
 }
 
 
+/*!	One volume at a time, and the last one once that is set: a node that
+	hangs must not let the messages of a moving slider fill the port of the
+	worker, which would block the window.
+*/
 void
 DeviceWindow::_SetSpeakerVolume(float percent)
 {
+	fVolumeWaiting = fVolumeSent;
+	if (fVolumeSent)
+		return;
+
 	BMessage request(kMsgWorkVolume);
 	request.AddString("name", fName);
 	request.AddFloat("percent", percent);
-	fAudioWorker.SendMessage(&request);
+	fVolumeSent = fAudioWorker.SendMessage(&request) == B_OK;
 }
 
 
