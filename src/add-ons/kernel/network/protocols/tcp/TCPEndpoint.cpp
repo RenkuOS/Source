@@ -2111,6 +2111,19 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		}
 	}
 
+	if (fState == TIME_WAIT && (segment.flags & TCP_FLAG_FINISH) != 0
+		&& tcp_sequence(segment.sequence + buffer->size) < fReceiveNext) {
+		// Retransmitted FIN: its sequence number has already been consumed,
+		// so the duplicate trimming below would strip the flag unseen, and
+		// the segment would be dropped without a word. But the peer
+		// retransmits because it never received our acknowledgement, so
+		// answer again, and restart the 2MSL timeout as RFC 9293
+		// section 3.10.7.4 requires of TIME-WAIT. In every other state the
+		// sequence check above already answers this segment out of window.
+		_UpdateTimeWait();
+		return DROP | IMMEDIATE_ACKNOWLEDGE;
+	}
+
 	if ((segment.flags & TCP_FLAG_RESET) != 0) {
 		// Is this a valid reset?
 		// We generally ignore resets in time wait state (see RFC 1337)
