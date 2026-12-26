@@ -44,7 +44,7 @@ private:
 			void				_UpdateAudio();
 			void				_UpdateAudioFrom(const BMessage* info);
 			void				_UseAsAudioOutput();
-			void				_AskWorker(uint32 what);
+			void				_AskAudioWorker(uint32 what);
 			void				_SetSpeakerVolume(float percent);
 			void				_Connect(bool connect);
 			void				_Forget();
@@ -82,6 +82,7 @@ private:
 			bool				fUseAsOutput;
 				// asked for before the server told the name of the device
 			BMessenger			fWorker;
+			BMessenger			fAudioWorker;
 			bool				fAudioAsked;
 };
 

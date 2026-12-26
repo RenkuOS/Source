@@ -254,6 +254,9 @@ DeviceWindow::DeviceWindow(const char* address)
 	DeviceWorker* worker = new DeviceWorker(address, BMessenger(this));
 	worker->Run();
 	fWorker = BMessenger(worker);
+	DeviceWorker* audioWorker = new DeviceWorker(address, BMessenger(this));
+	audioWorker->Run();
+	fAudioWorker = BMessenger(audioWorker);
 
 	_Update();
 
@@ -266,8 +269,9 @@ DeviceWindow::DeviceWindow(const char* address)
 DeviceWindow::~DeviceWindow()
 {
 	delete fPoller;
-	// not waited for: it may still wait for an answer
+	// not waited for: they may still wait for an answer
 	fWorker.SendMessage(B_QUIT_REQUESTED);
+	fAudioWorker.SendMessage(B_QUIT_REQUESTED);
 }
 
 
@@ -313,7 +317,7 @@ DeviceWindow::MessageReceived(BMessage* message)
 		case kMsgForgetConfirmed:
 			if (message->GetInt32("which", 0) == 1) {
 				fForgetButton->SetEnabled(false);
-				_AskWorker(kMsgWorkForget);
+				fWorker.SendMessage(kMsgWorkForget);
 			}
 			break;
 
@@ -483,7 +487,7 @@ DeviceWindow::_UpdateAudio()
 	// one question at a time: a media node may take long to answer
 	if (!fAudioAsked) {
 		fAudioAsked = true;
-		_AskWorker(kMsgWorkAudioInfo);
+		_AskAudioWorker(kMsgWorkAudioInfo);
 	}
 }
 
@@ -521,7 +525,7 @@ DeviceWindow::_UseAsAudioOutput()
 		fUseAsOutput = true;
 		return;
 	}
-	_AskWorker(kMsgWorkAudioOutput);
+	_AskAudioWorker(kMsgWorkAudioOutput);
 }
 
 
@@ -531,17 +535,20 @@ DeviceWindow::_SetSpeakerVolume(float percent)
 	BMessage request(kMsgWorkVolume);
 	request.AddString("name", fName);
 	request.AddFloat("percent", percent);
-	fWorker.SendMessage(&request);
+	fAudioWorker.SendMessage(&request);
 }
 
 
-/*!	Has the worker do something with the device, or its audio output. */
+/*!	Has the audio output of the device looked at, or used. By a worker of its
+	own: the media kit waits up to 15 s for each answer of a node that hangs,
+	and connecting or forgetting the device must not wait behind it.
+*/
 void
-DeviceWindow::_AskWorker(uint32 what)
+DeviceWindow::_AskAudioWorker(uint32 what)
 {
 	BMessage request(what);
 	request.AddString("name", fName);
-	fWorker.SendMessage(&request);
+	fAudioWorker.SendMessage(&request);
 }
 
 
