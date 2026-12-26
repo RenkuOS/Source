@@ -15,6 +15,9 @@
 	There is no documentation of the EC. The messages it takes, that it needs
 	the request line, and the delays the controller needs are known from Linux'
 	drivers/staging/nvec.
+	That goes for the message numbers, the no-op message (2, NVEC_CNTL, 2) and
+	the delays of 33 and 100 us in the interrupt handler: they are facts about
+	the hardware, the code is written for this driver.
 
 	Messages are a type byte, a length byte and the payload. Events have bit 7
 	of the type set, and may also have a fixed size of 2 or 3 bytes. The
