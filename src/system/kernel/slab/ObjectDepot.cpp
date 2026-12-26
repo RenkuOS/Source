@@ -11,6 +11,7 @@
 
 #include <algorithm>
 
+#include <arch/cpu.h>
 #include <interrupts.h>
 #include <slab/Slab.h>
 #include <smp.h>
@@ -39,17 +40,24 @@ public:
 };
 
 
+/*!	The magazines of one CPU. Only code running on that CPU uses them, except
+	for object_depot_make_empty() and object_depot_contains_object(); the lock
+	is there for those. Each store has a cache line of its own, so allocating
+	and freeing normally doesn't touch anything another CPU writes.
+
+	The lock is acquired with interrupts disabled. While holding it, only the
+	depot's inner_lock may be acquired.
+*/
+struct CACHE_LINE_ALIGN depot_cpu_store {
+	spinlock		lock;
 #if PARANOID_KERNEL_FREE
-struct depot_cpu_store {
 	DepotMagazine*	obtain;
 	DepotMagazine*	store;
-};
 #else
-struct depot_cpu_store {
 	DepotMagazine*	loaded;
 	DepotMagazine*	previous;
-};
 #endif
+};
 
 
 RANGE_MARKER_FUNCTION_BEGIN(SlabObjectDepot)
@@ -224,18 +232,20 @@ object_depot_init(object_depot* depot, size_t capacity, size_t maxCount,
 	depot->max_count = maxCount;
 	depot->magazine_capacity = capacity;
 
-	rw_lock_init(&depot->outer_lock, "object depot");
 	B_INITIALIZE_SPINLOCK(&depot->inner_lock);
 
 	int cpuCount = smp_get_num_cpus();
-	depot->stores = (depot_cpu_store*)slab_internal_alloc(
-		sizeof(depot_cpu_store) * cpuCount, flags);
-	if (depot->stores == NULL) {
-		rw_lock_destroy(&depot->outer_lock);
+	depot->stores_buffer = slab_internal_alloc(
+		sizeof(depot_cpu_store) * cpuCount + CACHE_LINE_SIZE - 1, flags);
+	if (depot->stores_buffer == NULL)
 		return B_NO_MEMORY;
-	}
+
+	// (the allocators don't align to cache lines)
+	depot->stores = (depot_cpu_store*)ROUNDUP((addr_t)depot->stores_buffer,
+		CACHE_LINE_SIZE);
 
 	for (int i = 0; i < cpuCount; i++) {
+		B_INITIALIZE_SPINLOCK(&depot->stores[i].lock);
 #if PARANOID_KERNEL_FREE
 		depot->stores[i].obtain = NULL;
 		depot->stores[i].store = NULL;
@@ -257,19 +267,17 @@ object_depot_destroy(object_depot* depot, uint32 flags)
 {
 	object_depot_make_empty(depot, flags);
 
-	slab_internal_free(depot->stores, flags);
-
-	rw_lock_destroy(&depot->outer_lock);
+	slab_internal_free(depot->stores_buffer, flags);
 }
 
 
 void*
 object_depot_obtain(object_depot* depot)
 {
-	ReadLocker readLocker(depot->outer_lock);
 	InterruptsLocker interruptsLocker;
 
 	depot_cpu_store* store = object_depot_cpu(depot);
+	SpinLocker storeLocker(store->lock);
 
 #if PARANOID_KERNEL_FREE
 	// When paranoid free is enabled, we want to defer object reuse,
@@ -311,10 +319,10 @@ object_depot_obtain(object_depot* depot)
 void
 object_depot_store(object_depot* depot, void* object, uint32 flags)
 {
-	ReadLocker readLocker(depot->outer_lock);
 	InterruptsLocker interruptsLocker;
 
 	depot_cpu_store* store = object_depot_cpu(depot);
+	SpinLocker storeLocker(store->lock);
 
 	while (true) {
 #if PARANOID_KERNEL_FREE
@@ -339,20 +347,21 @@ object_depot_store(object_depot* depot, void* object, uint32 flags)
 #endif
 			if (freeMagazine != NULL) {
 				// Free the magazine that didn't have space in the list
+				storeLocker.Unlock();
 				interruptsLocker.Unlock();
-				readLocker.Unlock();
 
 				empty_magazine(depot, freeMagazine, flags);
 
-				readLocker.Lock();
 				interruptsLocker.Lock();
 
+				// (we may be on another CPU now)
 				store = object_depot_cpu(depot);
+				storeLocker.SetTo(store->lock, false);
 			}
 		} else {
 			// allocate a new empty magazine
+			storeLocker.Unlock();
 			interruptsLocker.Unlock();
-			readLocker.Unlock();
 
 			// Never wait for memory here: this frees an object, and the
 			// thread freeing may be the one memory waits for (the low
@@ -367,11 +376,11 @@ object_depot_store(object_depot* depot, void* object, uint32 flags)
 				return;
 			}
 
-			readLocker.Lock();
 			interruptsLocker.Lock();
 
 			push_empty_magazine(depot, magazine);
 			store = object_depot_cpu(depot);
+			storeLocker.SetTo(store->lock, false);
 		}
 	}
 }
@@ -380,8 +389,6 @@ object_depot_store(object_depot* depot, void* object, uint32 flags)
 void
 object_depot_make_empty(object_depot* depot, uint32 flags)
 {
-	WriteLocker writeLocker(depot->outer_lock);
-
 	// collect the store magazines
 
 	slab_queue storeMagazines;
@@ -390,6 +397,7 @@ object_depot_make_empty(object_depot* depot, uint32 flags)
 	int cpuCount = smp_get_num_cpus();
 	for (int i = 0; i < cpuCount; i++) {
 		depot_cpu_store& store = depot->stores[i];
+		InterruptsSpinLocker storeLocker(store.lock);
 
 #if PARANOID_KERNEL_FREE
 		if (store.obtain != NULL) {
@@ -416,13 +424,17 @@ object_depot_make_empty(object_depot* depot, uint32 flags)
 
 	// detach the depot's full and empty magazines
 
+	InterruptsSpinLocker innerLocker(depot->inner_lock);
+
 	slab_queue fullMagazines = depot->full;
 	depot->full.Init();
+	depot->full_count = 0;
 
 	slab_queue emptyMagazines = depot->empty;
 	depot->empty.Init();
+	depot->empty_count = 0;
 
-	writeLocker.Unlock();
+	innerLocker.Unlock();
 
 	// free all magazines
 
@@ -439,11 +451,9 @@ object_depot_make_empty(object_depot* depot, uint32 flags)
 
 #if PARANOID_KERNEL_FREE
 
-bool
-object_depot_contains_object(object_depot* depot, void* object)
+static bool
+object_depot_contains_object_locked(object_depot* depot, void* object)
 {
-	WriteLocker writeLocker(depot->outer_lock);
-
 	int cpuCount = smp_get_num_cpus();
 	for (int i = 0; i < cpuCount; i++) {
 		depot_cpu_store& store = depot->stores[i];
@@ -466,6 +476,28 @@ object_depot_contains_object(object_depot* depot, void* object)
 	}
 
 	return false;
+}
+
+
+bool
+object_depot_contains_object(object_depot* depot, void* object)
+{
+	// Magazines move between the stores and the depot, so lock everything.
+	// (No-one else holds more than one store's lock.)
+	InterruptsLocker interruptsLocker;
+
+	int cpuCount = smp_get_num_cpus();
+	for (int i = 0; i < cpuCount; i++)
+		acquire_spinlock(&depot->stores[i].lock);
+	acquire_spinlock(&depot->inner_lock);
+
+	bool contains = object_depot_contains_object_locked(depot, object);
+
+	release_spinlock(&depot->inner_lock);
+	for (int i = cpuCount - 1; i >= 0; i--)
+		release_spinlock(&depot->stores[i].lock);
+
+	return contains;
 }
 
 #endif // PARANOID_KERNEL_FREE

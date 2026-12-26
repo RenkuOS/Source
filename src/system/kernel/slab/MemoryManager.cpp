@@ -42,8 +42,17 @@ static const char* const kSlabAreaName = "slab area";
 
 static void* sAreaTableBuffer[1024];
 
+// A bit for each block of SLAB_AREA_SIZE in the kernel address space, set if
+// the block is an area of ours. free() and realloc() need to know that for the
+// address they get. They read the bit without a lock: as long as the caller
+// owns the allocation, the block it is in can neither become one of our areas
+// nor stop being one. (Everything else is found from the address then, see
+// _AreaForAddress().)
+static const size_t kAreaBitmapSize
+	= (KERNEL_SIZE / SLAB_AREA_SIZE + 31) / 32;
+
 mutex MemoryManager::sLock;
-rw_lock MemoryManager::sAreaTableLock;
+int32 MemoryManager::sAreaBitmap[kAreaBitmapSize];
 kernel_args* MemoryManager::sKernelArgs;
 MemoryManager::AreaTable MemoryManager::sAreaTable;
 MemoryManager::Area* MemoryManager::sFreeAreas;
@@ -451,7 +460,6 @@ _push(Type*& head, Type* object)
 MemoryManager::Init(kernel_args* args)
 {
 	mutex_init(&sLock, "slab memory manager");
-	rw_lock_init(&sAreaTableLock, "slab memory manager area table");
 	sKernelArgs = args;
 
 	new(&sFreeCompleteMetaChunks) MetaChunkList;
@@ -736,12 +744,7 @@ MemoryManager::FreeRawOrReturnCache(void* pages, uint32 flags)
 
 	// get the area
 	addr_t areaBase = _AreaBaseAddressForAddress((addr_t)pages);
-
-	ReadLocker readLocker(sAreaTableLock);
-	Area* area = sAreaTable.Lookup(areaBase);
-	readLocker.Unlock();
-
-	if (area == NULL) {
+	if (!_IsArea(areaBase)) {
 		// Probably a large allocation. Look up the VM area.
 		VMAddressSpace* addressSpace = VMAddressSpace::Kernel();
 		addressSpace->ReadLock();
@@ -756,6 +759,7 @@ MemoryManager::FreeRawOrReturnCache(void* pages, uint32 flags)
 		return NULL;
 	}
 
+	Area* area = _AreaForAddress(areaBase);
 	MetaChunk* metaChunk = &area->metaChunks[
 		((addr_t)pages % SLAB_AREA_SIZE) / SLAB_CHUNK_SIZE_LARGE];
 
@@ -804,11 +808,8 @@ MemoryManager::AcceptableChunkSize(size_t size)
 MemoryManager::GetAllocationInfo(void* address, size_t& _size)
 {
 	// get the area
-	ReadLocker readLocker(sAreaTableLock);
-	Area* area = sAreaTable.Lookup(_AreaBaseAddressForAddress((addr_t)address));
-	readLocker.Unlock();
-
-	if (area == NULL) {
+	addr_t areaBase = _AreaBaseAddressForAddress((addr_t)address);
+	if (!_IsArea(areaBase)) {
 		VMAddressSpace* addressSpace = VMAddressSpace::Kernel();
 		addressSpace->ReadLock();
 		VMArea* area = addressSpace->LookupArea((addr_t)address);
@@ -821,6 +822,7 @@ MemoryManager::GetAllocationInfo(void* address, size_t& _size)
 		return NULL;
 	}
 
+	Area* area = _AreaForAddress(areaBase);
 	MetaChunk* metaChunk = &area->metaChunks[
 		((addr_t)address % SLAB_AREA_SIZE) / SLAB_CHUNK_SIZE_LARGE];
 
@@ -845,13 +847,11 @@ MemoryManager::GetAllocationInfo(void* address, size_t& _size)
 MemoryManager::CacheForAddress(void* address)
 {
 	// get the area
-	ReadLocker readLocker(sAreaTableLock);
-	Area* area = sAreaTable.Lookup(_AreaBaseAddressForAddress((addr_t)address));
-	readLocker.Unlock();
-
-	if (area == NULL)
+	addr_t areaBase = _AreaBaseAddressForAddress((addr_t)address);
+	if (!_IsArea(areaBase))
 		return NULL;
 
+	Area* area = _AreaForAddress(areaBase);
 	MetaChunk* metaChunk = &area->metaChunks[
 		((addr_t)address % SLAB_AREA_SIZE) / SLAB_CHUNK_SIZE_LARGE];
 
@@ -1304,15 +1304,46 @@ MemoryManager::_PrepareMetaChunk(MetaChunk* metaChunk, size_t chunkSize)
 }
 
 
+/*!	Remembers whether the block of SLAB_AREA_SIZE at \a areaBase is an area
+	in the area table. The caller holds sLock.
+*/
+/*static*/ void
+MemoryManager::_SetIsArea(addr_t areaBase, bool isArea)
+{
+	ASSERT(areaBase >= KERNEL_BASE && areaBase <= KERNEL_TOP);
+
+	const size_t index = (areaBase - KERNEL_BASE) / SLAB_AREA_SIZE;
+	const int32 bit = (int32)(1u << (index % 32));
+	if (isArea)
+		atomic_or(&sAreaBitmap[index / 32], bit);
+	else
+		atomic_and(&sAreaBitmap[index / 32], ~bit);
+}
+
+
+/*!	Returns whether the block of SLAB_AREA_SIZE at \a areaBase is one of our
+	areas. Needs no lock, if the caller owns an allocation in that block.
+*/
+/*static*/ inline bool
+MemoryManager::_IsArea(addr_t areaBase)
+{
+	if (areaBase < KERNEL_BASE || areaBase > KERNEL_TOP)
+		return false;
+
+	const size_t index = (areaBase - KERNEL_BASE) / SLAB_AREA_SIZE;
+	return (atomic_get(&sAreaBitmap[index / 32])
+		& (int32)(1u << (index % 32))) != 0;
+}
+
+
 /*static*/ void
 MemoryManager::_AddArea(Area* area)
 {
 	T(AddArea(area));
 
 	// add the area to the hash table
-	WriteLocker writeLocker(sAreaTableLock);
 	sAreaTable.InsertUnchecked(area);
-	writeLocker.Unlock();
+	_SetIsArea(area->BaseAddress(), true);
 
 	// add the area's meta chunks to the free lists
 	sFreeShortMetaChunks.Add(&area->metaChunks[0]);
@@ -1431,9 +1462,8 @@ MemoryManager::_FreeArea(Area* area, bool areaRemoved, uint32 flags)
 		}
 
 		// remove the area from the hash table
-		WriteLocker writeLocker(sAreaTableLock);
+		_SetIsArea(area->BaseAddress(), false);
 		sAreaTable.RemoveUnchecked(area);
-		writeLocker.Unlock();
 	}
 
 	// We want to keep one or two free areas as a reserve.
