@@ -71,7 +71,7 @@ is_valid_size(uint32 width, uint32 height)
 static bool
 has_hdmi_output()
 {
-	int device = open(kDevice, O_RDWR);
+	int device = open(kDevice, O_RDWR | O_CLOEXEC);
 	if (device < 0)
 		return false;
 	tegra_dc_hdmi_status status;
@@ -258,7 +258,7 @@ HDMINode::HDMINode(BMediaAddOn* addOn, int32 id)
 	BControllable(),
 	fAddOn(addOn),
 	fInternalID(id),
-	fDevice(open(kDevice, O_RDWR)),
+	fDevice(open(kDevice, O_RDWR | O_CLOEXEC)),
 	fBufferCount(0),
 	fNext(0),
 	fLastChange(system_time())
