@@ -1084,6 +1084,10 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 		maintenanceLocker.Lock();
 
 		if (cache->maintenance_delete) {
+			// Like the maintainer, delete without sMaintenanceLock: freeing
+			// the slabs takes MemoryManager's lock, and MemoryManager holds
+			// that one when it requests maintenance.
+			maintenanceLocker.Unlock();
 			delete_object_cache_internal(cache);
 			continue;
 		}
@@ -1149,7 +1153,15 @@ object_cache_maintainer(void*)
 				if (error != B_OK) {
 					dprintf("object cache resizer: Failed to resize object "
 						"cache %p!\n", cache);
-					break;
+					// Memory is short. Each allocation from the slabs below
+					// the reserve requests a resize again, so wait a little,
+					// to not fail over and over. Then go on as after a
+					// resize: a request made meanwhile is served, a delete
+					// done, and otherwise the flags are cleared.
+					cacheLocker.Unlock();
+					snooze(100000);
+					locker.Lock();
+					continue;
 				}
 			}
 
