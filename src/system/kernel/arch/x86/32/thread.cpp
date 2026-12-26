@@ -322,7 +322,11 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 	// Fill in signalFrameData->context.uc_stack
 	signal_get_user_stack(frame->user_sp, &signalFrameData->context.uc_stack);
 
-	signalFrameData->context.uc_mcontext.xregs.state.new_format.fault_address = x86_read_cr2();
+	// CR2 is read when the fault happens: the handler may have slept, and
+	// other page faults on this CPU have changed CR2 since.
+	signalFrameData->context.uc_mcontext.xregs.state.new_format.fault_address
+		= frame->vector == 14 ? thread->arch_info.user_fault_address
+			: x86_read_cr2();
 	signalFrameData->context.uc_mcontext.xregs.state.new_format.error_code = frame->error_code;
 	signalFrameData->context.uc_mcontext.xregs.state.new_format.cs = frame->cs;
 	signalFrameData->context.uc_mcontext.xregs.state.new_format.ds = frame->ds;

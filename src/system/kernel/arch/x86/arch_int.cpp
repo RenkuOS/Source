@@ -366,6 +366,9 @@ x86_page_fault_exception(struct iframe* frame)
 		return;
 	}
 
+	if (IFRAME_IS_USER(frame))
+		thread->arch_info.user_fault_address = cr2;
+
 	enable_interrupts();
 
 	vm_page_fault(cr2, frame->ip,
