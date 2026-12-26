@@ -15,6 +15,7 @@
 #include <Path.h>
 #include <Roster.h>
 
+#include <TestShell.h>
 #include <TestSuiteAddon.h>
 #include <TestUtils.h>
 #include <cppunit/Exception.h>
@@ -27,7 +28,6 @@
 const char* gInvalidClassName = "TInvalidClassName";
 const char* gInvalidSig = "application/x-vnd.InvalidSignature";
 const char* gLocalClassName = "TIOTest";
-const char* gLocalSig = "application/x-vnd.LocalSignature";
 const char* gRemoteClassName = "TRemoteTestObject";
 const char* gRemoteSig = "application/x-vnd.RemoteObjectDef";
 const char* gValidSig = gRemoteSig;
@@ -85,17 +85,23 @@ public:
 		return err;
 	}
 
-	static TIOTest* Instantiate(BMessage* archive)
-	{
-		if (validate_instantiation(archive, "TIOTest"))
-			return new TIOTest(archive);
-
-		return NULL;
-	}
+	static TIOTest* Instantiate(BMessage* archive);
 
 private:
 	int32 fData;
 };
+
+
+// Not inline, so that the test add-on exports it and find_instantiation_func()
+// can find it.
+TIOTest*
+TIOTest::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TIOTest"))
+		return new TIOTest(archive);
+
+	return NULL;
+}
 
 
 class ArchivableTest : public CppUnit::TestFixture {
@@ -154,11 +160,10 @@ class FindInstantiationFuncTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(FindInstantiationFunc_InvalidClassNullSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_NullClassInvalidSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_InvalidClassAndSig_ReturnsNull);
-	//CPPUNIT_TEST(FindInstantiationFunc_LocalClassNullSig_ReturnsValidFunc);
-	//CPPUNIT_TEST(FindInstantiationFunc_RemoteClassNullSig_ReturnsNull);
+	CPPUNIT_TEST(FindInstantiationFunc_LocalClassNullSig_ReturnsValidFunc);
+	CPPUNIT_TEST(FindInstantiationFunc_RemoteClassNullSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_LocalClassInvalidSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_RemoteClassInvalidSig_ReturnsNull);
-	//CPPUNIT_TEST(FindInstantiationFunc_LocalClassValidSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_RemoteClassValidSig_ReturnsNull);
 #ifndef TEST_R5
 	CPPUNIT_TEST(FindInstantiationFunc_Message_NullArchive_ReturnsNull);
@@ -166,11 +171,11 @@ class FindInstantiationFuncTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(FindInstantiationFunc_Message_InvalidClassNullSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_Message_NullClassInvalidSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_Message_InvalidClassAndSig_ReturnsNull);
+	// find_instantiation_func(BMessage*) still requires an "add_on" field.
 	//CPPUNIT_TEST(FindInstantiationFunc_Message_LocalClassNullSig_ReturnsValidFunc);
 	CPPUNIT_TEST(FindInstantiationFunc_Message_RemoteClassNullSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_Message_LocalClassInvalidSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_Message_RemoteClassInvalidSig_ReturnsNull);
-	//CPPUNIT_TEST(FindInstantiationFunc_Message_LocalClassValidSig_ReturnsNull);
 	CPPUNIT_TEST(FindInstantiationFunc_Message_RemoteClassValidSig_ReturnsNull);
 	CPPUNIT_TEST_SUITE_END();
 
@@ -225,18 +230,6 @@ public:
 	void FindInstantiationFunc_RemoteClassInvalidSig_ReturnsNull()
 	{
 		instantiation_func f = find_instantiation_func(gRemoteClassName, gInvalidSig);
-		CPPUNIT_ASSERT(f == NULL);
-	}
-
-	/**
-	 * \note
-	 * This test is not currently used; can't obtain the local
-	 * signature without a BApplication object (gLocalSig is a
-	 * placeholder).
-	 */
-	void FindInstantiationFunc_LocalClassValidSig_ReturnsNull()
-	{
-		instantiation_func f = find_instantiation_func(gLocalClassName, gLocalSig);
 		CPPUNIT_ASSERT(f == NULL);
 	}
 
@@ -315,21 +308,6 @@ public:
 		CPPUNIT_ASSERT(f == NULL);
 	}
 
-	/**
-	 * \note
-	 * This test is not currently used; can't obtain the local
-	 * signature without a BApplication object (gLocalSig is a
-	 * placeholder).
-	 */
-	void FindInstantiationFunc_Message_LocalClassValidSig_ReturnsNull()
-	{
-		BMessage archive;
-		archive.AddString("class", gLocalClassName);
-		archive.AddString("add_on", gLocalSig);
-		instantiation_func f = find_instantiation_func(&archive);
-		CPPUNIT_ASSERT(f == NULL);
-	}
-
 	void FindInstantiationFunc_Message_RemoteClassValidSig_ReturnsNull()
 	{
 		BMessage archive;
@@ -363,79 +341,68 @@ public:
 
 	void InstantiateObject_NullArchive_ReturnsNullAndBadValue()
 	{
-		errno = B_OK;
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(NULL, &id);
 		CPPUNIT_ASSERT(test == NULL);
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, errno);
 	}
 
 	void InstantiateObject_NoClassName_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
 	}
 
 	void InstantiateObject_InvalidClassName_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gInvalidClassName);
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
+		CPPUNIT_ASSERT_EQUAL(B_NAME_NOT_FOUND, id);
 	}
 
 	void InstantiateObject_InvalidClassAndSignature_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gInvalidClassName);
 		archive.AddString("add_on", gInvalidSig);
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, errno);
+		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, id);
 	}
 
 	void InstantiateObject_InvalidClassValidSignature_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gInvalidClassName);
 		archive.AddString("add_on", gValidSig);
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT(id > 0);
-		unload_add_on(id);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, errno);
+		CPPUNIT_ASSERT_EQUAL(B_NAME_NOT_FOUND, id);
+		// the add-on loaded to look for the class must not stay loaded
+		CPPUNIT_ASSERT(!IsRemoteLibLoaded());
 	}
 
 	void InstantiateObject_LocalClass_ReturnsInstance()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gLocalClassName);
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test != NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
+		CPPUNIT_ASSERT(id >= 0);
+		delete test;
 	}
 
 	void InstantiateObject_LoadedRemoteClass_ReturnsInstance()
 	{
-		errno = B_OK;
 		LoadAddon();
 
 		BMessage archive;
@@ -443,40 +410,35 @@ public:
 		image_id id = B_OK;
 		TRemoteTestObject* test = (TRemoteTestObject*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test != NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
+		CPPUNIT_ASSERT_EQUAL(fAddonId, id);
+		delete test;
 
 		UnloadAddon();
 	}
 
 	void InstantiateObject_RemoteClassNoSignature_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		CPPUNIT_ASSERT(archive.AddString("class", gRemoteClassName) == B_OK);
 		image_id id = B_OK;
 		TRemoteTestObject* test = (TRemoteTestObject*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, errno);
+		CPPUNIT_ASSERT_EQUAL(B_NAME_NOT_FOUND, id);
 	}
 
 	void InstantiateObject_LocalClassInvalidSignature_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		CPPUNIT_ASSERT(archive.AddString("class", gLocalClassName) == B_OK);
 		CPPUNIT_ASSERT(archive.AddString("add_on", gInvalidSig) == B_OK);
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, errno);
+		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, id);
 	}
 
 	void InstantiateObject_LoadedRemoteClassInvalidSignature_ReturnsNull()
 	{
-		errno = B_OK;
 		LoadAddon();
 
 		BMessage archive;
@@ -485,28 +447,24 @@ public:
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, errno);
+		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, id);
 
 		UnloadAddon();
 	}
 
 	void InstantiateObject_RemoteClassInvalidSignature_ReturnsNull()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gRemoteClassName);
 		archive.AddString("add_on", gInvalidSig);
 		image_id id = B_OK;
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test == NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, errno);
+		CPPUNIT_ASSERT_EQUAL(B_LAUNCH_FAILED_APP_NOT_FOUND, id);
 	}
 
 	void InstantiateObject_LocalClassValidSignature_ReturnsInstance()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gLocalClassName);
 		archive.AddString("add_on", GetLocalSignature().c_str());
@@ -514,12 +472,10 @@ public:
 		TIOTest* test = (TIOTest*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test != NULL);
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
 	}
 
 	void InstantiateObject_LoadedRemoteClassValidSignature_ReturnsInstance()
 	{
-		errno = B_OK;
 		LoadAddon();
 
 		BMessage archive;
@@ -528,15 +484,14 @@ public:
 		image_id id = B_OK;
 		TRemoteTestObject* test = (TRemoteTestObject*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test != NULL);
-		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
+		CPPUNIT_ASSERT_EQUAL(fAddonId, id);
+		delete test;
 
 		UnloadAddon();
 	}
 
 	void InstantiateObject_RemoteClassValidSignature_ReturnsInstance()
 	{
-		errno = B_OK;
 		BMessage archive;
 		archive.AddString("class", gRemoteClassName);
 		archive.AddString("add_on", gRemoteSig);
@@ -544,17 +499,28 @@ public:
 		TRemoteTestObject* test = (TRemoteTestObject*)instantiate_object(&archive, &id);
 		CPPUNIT_ASSERT(test != NULL);
 		CPPUNIT_ASSERT(id > 0);
+		delete test;
 		unload_add_on(id);
-		CPPUNIT_ASSERT_EQUAL(B_OK, errno);
 	}
 
 private:
+	bool IsRemoteLibLoaded()
+	{
+		image_info info;
+		int32 cookie = 0;
+		while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+			if (strstr(info.name, "libsupporttest_RemoteTestObject") != NULL)
+				return true;
+		}
+		return false;
+	}
+
 	void LoadAddon()
 	{
 		if (fAddonId > 0)
 			return;
 
-		std::string libPath("lib/");
+		std::string libPath(BTestShell::GlobalTestDir());
 		libPath += gRemoteLib;
 		fAddonId = load_add_on(libPath.c_str());
 
@@ -665,5 +631,5 @@ public:
 
 CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(ArchivableTest, getTestSuiteName());
 CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(FindInstantiationFuncTest, getTestSuiteName());
-// CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(InstantiateObjectTest, getTestSuiteName());
+CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(InstantiateObjectTest, getTestSuiteName());
 CPPUNIT_TEST_SUITE_NAMED_REGISTRATION(ValidateInstantiationTest, getTestSuiteName());

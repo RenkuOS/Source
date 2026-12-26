@@ -50,8 +50,12 @@ UnitTestLib libsupporttest.so
 		UrlConcurrencyTest.cpp
 		UrlTest.cpp
 
-	: be [ TargetLibstdc++ ] libsupporttest_RemoteTestObject.so
+	: be [ TargetLibstdc++ ]
 ;
+
+# ArchivableTest loads this one itself: linking it would make its class
+# always present.
+Depends libsupporttest.so : libsupporttest_RemoteTestObject.so ;
 
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
 SimpleTest buffer_io_test : buffer_io_test.cpp : be ;

@@ -178,6 +178,9 @@ BTestShell::LoadSuitesFrom(BDirectory *libDir) {
 				count++;
 			} else if (!getTestSuiteFound) {
 				cout << ", getTestSuiteName error == " << err << endl;
+				// not a test add-on: don't leave it loaded, tests may load
+				// it themselves
+				unload_add_on(addonImage);
 				continue;
 			}
 		}
