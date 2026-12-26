@@ -421,7 +421,7 @@ SEARCH on <user-first-login>first_login
 AddFilesToHaikuImage home config settings : <user-first-login>first_login ;
 
 local etcDir = [ FDirName $(HAIKU_TOP) data etc ] ;
-local etcFiles = inputrc profile ;
+local etcFiles = inputrc os-release profile ;
 etcFiles = $(etcFiles:G=etc) ;
 SEARCH on $(etcFiles) = $(etcDir) ;
 AddFilesToHaikuImage system settings etc : $(etcFiles) ;
