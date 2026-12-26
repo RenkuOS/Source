@@ -346,11 +346,6 @@ BUrl::SetPath(const BString& path)
 			break;
 		}
 
-		if (input == "/.") {
-			input.Remove(1, 1);
-			continue;
-		}
-
 		// 2.E.
 		int slashpos = input.FindFirst('/', 1);
 		if (slashpos > 0) {
