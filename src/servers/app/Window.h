@@ -310,6 +310,15 @@ public:
 			void				GetSizeLimits(int32* minWidth, int32* maxWidth,
 									int32* minHeight, int32* maxHeight) const;
 
+			bool				HasPreSnapFrame() const
+									{ return fHasPreSnapFrame; }
+			BRect				PreSnapFrame() const
+									{ return fPreSnapFrame; }
+			void				SetPreSnapFrame(const BRect& frame)
+									{ fHasPreSnapFrame = true; fPreSnapFrame = frame; }
+			void				ClearPreSnapFrame()
+									{ fHasPreSnapFrame = false; }
+
 								// 0.0 -> left .... 1.0 -> right
 			bool				SetTabLocation(float location, bool isShifting,
 									BRegion& dirty);
@@ -554,6 +563,10 @@ private:
 			uint32				fUpdateFrame;
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
+
+			// Window snapping pre-snap frame restore (kept last for ABI).
+			bool				fHasPreSnapFrame;
+			BRect				fPreSnapFrame;
 };
 
 

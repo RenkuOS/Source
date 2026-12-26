@@ -1957,6 +1957,38 @@ keep_window_previews(bool keep)
 }
 
 
+status_t
+set_window_workspaces(int32 windowToken, uint32 workspaces)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_WINDOW_WORKSPACES_BY_TOKEN);
+	link.Attach<int32>(windowToken);
+	link.Attach<uint32>(workspaces);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	return code;
+}
+
+
+status_t
+snap_window(int32 windowToken, BRect outerFrame)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SNAP_WINDOW_BY_TOKEN);
+	link.Attach<int32>(windowToken);
+	link.Attach<BRect>(outerFrame);
+
+	int32 code;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	return code;
+}
+
+
 }	// namespace BPrivate
 
 // These methods were marked with "Danger, will Robinson!" in
