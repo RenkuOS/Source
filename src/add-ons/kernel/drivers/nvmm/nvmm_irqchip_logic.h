@@ -57,6 +57,9 @@ nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 #define NVMM_VLAPIC_REG_LVT_LINT1	0x0360U
 #define NVMM_VLAPIC_REG_LVT_ERROR	0x0370U
 
+/* Floor host LAPIC timer period at 300 us (~3.3 kHz) to prevent timer storms. */
+#define NVMM_VLAPIC_MIN_PERIOD_US	300U
+
 #define NVMM_VLAPIC_VER_RESET		0x00050014U
 #define NVMM_VLAPIC_DFR_RESET		0xFFFFFFFFU
 #define NVMM_VLAPIC_SVR_RESET		0x000000FFU
@@ -167,6 +170,28 @@ nvmm_vlapic_find_highest_vector(const uint32_t words[8], bool skip_below_16)
 	return 0;
 }
 
+/* Processor Priority Register (Intel SDM Vol 3 10.8.3.1). */
+static inline uint32_t
+nvmm_vlapic_ppr(uint32_t tpr, const uint32_t isr[8])
+{
+	uint8_t isrv = nvmm_vlapic_find_highest_vector(isr, false);
+	uint8_t tpr_cls = (uint8_t)(tpr & 0xF0U);
+	uint8_t isr_cls = (uint8_t)(isrv & 0xF0U);
+	return (tpr_cls >= isr_cls) ? (tpr & 0xFFU) : (uint32_t)isr_cls;
+}
+
+/* Highest IRR vector deliverable above PPR, or 0 if masked by TPR/ISR. */
+static inline uint8_t
+nvmm_vlapic_deliverable_vector(const uint32_t irr[8], uint32_t tpr,
+    const uint32_t isr[8])
+{
+	uint8_t vec = nvmm_vlapic_find_highest_vector(irr, true);
+	if (vec == 0U)
+		return 0;
+	uint32_t ppr = nvmm_vlapic_ppr(tpr, isr);
+	return ((vec & 0xF0U) > (ppr & 0xF0U)) ? vec : 0;
+}
+
 static inline uint32_t
 nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
     bool periodic, uint64_t elapsed_us)
@@ -197,6 +222,72 @@ nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
 	uint64_t rem_r = ((r * 1000ULL) / div) % tmict;
 	uint64_t mod_ticks = (rem_q + rem_r) % tmict;
 	return (uint32_t)((uint64_t)tmict - mod_ticks);
+}
+
+/* True if an xAPIC register offset is read-only or beyond 0x3FF. */
+static inline bool
+nvmm_vlapic_reg_is_readonly(uint32_t offset)
+{
+	if (offset == NVMM_VLAPIC_REG_ID || offset == NVMM_VLAPIC_REG_VER
+	    || offset == 0x0090U /* APR */ || offset == 0x00A0U /* PPR */
+	    || offset == 0x00C0U /* RRD */ || offset == 0x0390U /* TMCCT */) {
+		return true;
+	}
+	/* ISR (0x100..0x17F), TMR (0x180..0x1FF), IRR (0x200..0x27F) */
+	if (offset >= 0x0100U && offset < 0x0280U)
+		return true;
+	return offset >= 0x0400U;
+}
+
+/* Clamped host timer period (us) for a 1 GHz APIC bus clock. */
+static inline uint64_t
+nvmm_vlapic_timer_period_us(uint32_t tmict, uint32_t divisor)
+{
+	uint64_t div = (divisor == 0U) ? 1U : (uint64_t)divisor;
+	uint64_t period_us = ((uint64_t)tmict * div) / 1000ULL;
+	return (period_us < NVMM_VLAPIC_MIN_PERIOD_US)
+	    ? NVMM_VLAPIC_MIN_PERIOD_US : period_us;
+}
+
+/* Remaining one-shot delay (us) after elapsed_us; returns false if expired. */
+static inline bool
+nvmm_vlapic_oneshot_delay_us(uint64_t full_us, uint64_t elapsed_us,
+    uint64_t *delay_out)
+{
+	if (elapsed_us >= full_us) {
+		*delay_out = 0ULL;
+		return false;
+	}
+	uint64_t rem = full_us - elapsed_us;
+	*delay_out = (rem < NVMM_VLAPIC_MIN_PERIOD_US)
+	    ? NVMM_VLAPIC_MIN_PERIOD_US : rem;
+	return true;
+}
+
+/* Rebase count_load_time across TDCR divisor changes while preserving ticks. */
+static inline bool
+nvmm_vlapic_rebased_load_time(uint64_t elapsed_us, uint32_t old_div,
+    uint32_t new_div, uint32_t tmict, bool periodic, int64_t now,
+    int64_t *load_out)
+{
+	uint64_t od = (old_div == 0U) ? 1U : (uint64_t)old_div;
+	uint64_t nd = (new_div == 0U) ? 1U : (uint64_t)new_div;
+	uint64_t elapsed_ticks = (elapsed_us * 1000ULL) / od;
+	uint64_t full_new_us = nvmm_vlapic_timer_period_us(tmict, (uint32_t)nd);
+	if (!periodic && elapsed_ticks >= (uint64_t)tmict) {
+		uint64_t expired_us = ((uint64_t)tmict * nd + 999ULL) / 1000ULL;
+		if (expired_us < full_new_us)
+			expired_us = full_new_us;
+		*load_out = now - (int64_t)expired_us;
+		return false;
+	}
+	if (periodic && tmict != 0U)
+		elapsed_ticks %= (uint64_t)tmict;
+	uint64_t new_elapsed_us = (elapsed_ticks * nd) / 1000ULL;
+	if (!periodic && new_elapsed_us >= full_new_us)
+		new_elapsed_us = full_new_us - 1ULL;
+	*load_out = now - (int64_t)new_elapsed_us;
+	return true;
 }
 
 /* =========================================================================
