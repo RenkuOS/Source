@@ -1,0 +1,63 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# ThorVG 1.1.4 (minimal subset)
+
+Vendored from <https://github.com/thorvg/thorvg> at tag `v1.1.4` for the SVG
+data translator. `config.h` is the configuration that upstream generates with
+Meson.
+
+Only the common code, the CPU renderer, the raw loader, and the SVG loader are
+included. Threads, SIMD, file I/O, extra image loaders, and the font loaders
+are disabled, so external image and font files are ignored and `<text>` does
+not render.
+
+Without thread support, ThorVG's own locks do nothing, and it keeps global
+state, as do the limits below. A program must never use it from two threads at
+the same time: hold one lock from `Initializer::init()` and setting
+`svgNodeBudget` until `Initializer::term()`. `SVGCore::Render()` does this.
+
+ThorVG is under the MIT license, see `LICENSE`. `tvgSwRle.cpp` also contains
+code of the FreeType Project under the FreeType License (FTL), which that file
+quotes in full. It asks for a credit, which the settings view gives.
+
+Local changes relative to upstream:
+
+- SPDX identifiers were added to the source files.
+- `src/modules/svg`: `svgNodeBudget` limits how many nodes a document can
+  expand to. Without it, a document of 2 kB can use up all memory. Steps
+  through lists count as well (`svgVisit()`, 256 for one node), as many
+  references in a large document took minutes.
+- `src/modules/svg`: embedded images are copied instead of looked up in a list
+  of all images, and `src/renderer/tvgLoader.h` counts references to a loader
+  in 32 bits. With 16 bits, it was freed while in use.
+- `src/modules/svg`: `SvgDepth` limits nesting to 100 levels. Nodes are handled
+  recursively, and Tracker renders thumbnails in a thread with a stack of
+  256 kB.
+- `src/modules/svg`: an arc with a radius of more than 10,000 times its length
+  is a line, clip paths and masks have to be of that type, and broken documents
+  no longer append text to a node of another type or use a missing root.
+- `src/renderer/cpu_engine`: points are clamped to 524288 pixels from the
+  origin, as the fixed point math overflowed beyond that, and strokes with
+  points that are not finite are skipped. A path is drawn with at most 100,000
+  dashes. A long path with short dashes used up all memory or never ended.
+- `src/renderer/cpu_engine`: a stroked curve is split at most 1,024 times, as
+  parts far from the origin never got small enough, and its buffer grows by
+  half. A blur is not wider than four times the row that it is applied to.
+- `src/renderer/cpu_engine/tvgSwRenderer.cpp`: the size of a layer is calculated
+  in 64 bits. All layers together take at most 1 GiB, and a document draws at
+  most 8 Gi pixels, where an effect counts eight times, and for at most 30
+  seconds, for shapes that are small but complex. Beyond that it throws
+  `std::length_error`. The surface of the canvas is remembered, as an exception
+  can leave a layer as the active one, which was then freed twice.
+- `src/common/tvgStr.cpp` no longer reads INF and NAN and clamps numbers to
+  1e9, and `src/common/tvgMath.cpp` measures curves with a relative error, and
+  splits them at most ten times.
+  The renderer did not end on such values, or overflowed the stack.
+- `src/common/tvgStr.cpp`: `duplicate()` no longer measures all of the text that
+  follows the part it copies.
+- `src/common/tvgCompressor.cpp` indexes the base64 table with an unsigned
+  value. Bytes above 127 read outside the table.
+- `src/common/tvgAllocator.h` throws `std::bad_alloc` when an allocation
+  fails. Upstream returns null, which its callers do not check.
+- `noexcept` was removed from the API and its implementation, so that the
+  exception reaches `SVGCore::Render()` instead of ending the process.
