@@ -288,11 +288,25 @@ STATIC_FUNCTION(debug_exception_entry):
 FUNCTION_END(debug_exception_entry)
 
 
+// Every return to userland with IRET goes through this one instruction, with
+// the user GS base already swapped in. IRET loads CS and SS from the frame,
+// and they may be selectors of the team's LDT that another thread has
+// rewritten since they were checked, into a segment the register cannot hold,
+// or the code segment's limit may now be below RIP. IRET then raises #GP in
+// kernel mode; intr_bottom recognizes that by this address, see
+// .Lbad_user_iret.
+SYMBOL(x86_64_user_iret):
+	iretq
+
+
 // Common interrupt handling code.
 STATIC_FUNCTION(intr_bottom):
 	// Coming from user-mode requires special handling.
 	testl	$3, 24(%rsp)
 	jnz		intr_bottom_user
+
+	cmpq	$x86_64_user_iret, 16(%rsp)
+	je		.Lbad_user_iret
 
 	// Push the rest of the interrupt frame to the stack.
 	PUSH_IFRAME_BOTTOM(IFRAME_TYPE_OTHER)
@@ -338,6 +352,50 @@ STATIC_FUNCTION(intr_bottom):
 	RESTORE_IFRAME()
 
 	iretq
+
+.Lbad_user_iret:
+	// IRET to userland faulted (see x86_64_user_iret): the exception is the
+	// user's, as if raised by the instruction it was to return to, and the
+	// GS base is the user's. Like Linux's fixup_bad_iret(): move the frame
+	// IRET was given to where the CPU puts the frame of an exception from
+	// userland, the top of the thread's kernel stack, with the vector and
+	// error code of this one, and handle it as one. The user registers are
+	// all still loaded and must stay so. Interrupts are disabled. Staying
+	// where we are instead would lose stack on every fault that repeats.
+	swapgs
+	lfence
+	push	%rax
+	push	%rcx
+	// The hardware frame of this exception is at 32(%rsp): RIP, CS, RFLAGS,
+	// RSP (the frame IRET was given), SS; the vector and error code at
+	// 16(%rsp) and 24(%rsp).
+	movq	%gs:ARCH_THREAD_syscall_rsp, %rax
+	andq	$~15, %rax
+	subq	$40, %rax
+	movq	56(%rsp), %rcx
+	// The new place is above the old one, or the same: copy from the top.
+	pushq	32(%rcx)
+	popq	32(%rax)
+	pushq	24(%rcx)
+	popq	24(%rax)
+	pushq	16(%rcx)
+	popq	16(%rax)
+	pushq	8(%rcx)
+	popq	8(%rax)
+	pushq	(%rcx)
+	popq	(%rax)
+	pushq	24(%rsp)
+	popq	-8(%rax)
+	pushq	16(%rsp)
+	popq	-16(%rax)
+	// Switch to it, restoring RAX and RCX.
+	movq	8(%rsp), %rcx
+	movq	%rcx, -24(%rax)
+	movq	(%rsp), %rcx
+	leaq	-24(%rax), %rsp
+	pop		%rax
+	swapgs
+	jmp		intr_bottom_user
 FUNCTION_END(intr_bottom)
 
 
@@ -415,7 +473,7 @@ STATIC_FUNCTION(intr_bottom_user):
 
 	// Restore the previous GS base and return.
 	swapgs
-	iretq
+	jmp		x86_64_user_iret
 
 .Lkernel_exit_work:
 	// Slow path for return to userland.
@@ -448,7 +506,7 @@ STATIC_FUNCTION(intr_bottom_user):
 
 	// Restore the previous GS base and return.
 	swapgs
-	iretq
+	jmp		x86_64_user_iret
 
 .Lkernel_exit_handle_signals:
 	// thread_at_kernel_exit requires interrupts to be enabled, it will disable
@@ -699,7 +757,7 @@ FUNCTION(x86_64_syscall_entry):
 
 	// Restore the previous GS base and return.
 	swapgs
-	iretq
+	jmp		x86_64_user_iret
 
 .Lpost_syscall_handle_signals:
 	call	thread_at_kernel_exit
@@ -788,7 +846,7 @@ FUNCTION(x86_return_to_userland):
 	// Restore the frame and return.
 	RESTORE_IFRAME()
 	swapgs
-	iretq
+	jmp		x86_64_user_iret
 .Luserland_return_work:
 	// Slow path for return to userland.
 
@@ -812,7 +870,7 @@ FUNCTION(x86_return_to_userland):
 	// Restore the frame and return.
 	RESTORE_IFRAME()
 	swapgs
-	iretq
+	jmp		x86_64_user_iret
 .Luserland_return_handle_signals:
 	// thread_at_kernel_exit requires interrupts to be enabled, it will disable
 	// them after.

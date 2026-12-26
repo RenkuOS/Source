@@ -431,7 +431,7 @@ FUNCTION(x86_64_sysenter32_entry):
 
 	// Restore the previous GS base and return.
 	swapgs
-	iretq
+	jmp		x86_64_user_iret
 
 .Lpost_syscall_handle_signals:
 	call	thread_at_kernel_exit

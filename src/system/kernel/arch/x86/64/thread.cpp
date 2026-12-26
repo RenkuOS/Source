@@ -197,11 +197,11 @@ load_user_fs(Thread* thread)
 {
 	// A selector other than 0 is loaded again even when FS holds it already:
 	// FS keeps the descriptor it was loaded from, which may have changed
-	// since.
+	// since. The load falls back to 0 if the entry no longer fits (arch.S).
 	uint16 selector = normalized_selector(thread->arch_info.user_fs_selector);
 	if (selector != 0 || read_fs_selector() != 0)
-		asm volatile("movw %0, %%fs" : : "r" (selector));
-	if (selector == 0)
+		x86_64_load_user_fs(selector);
+	if (normalized_selector(read_fs_selector()) == 0)
 		x86_write_msr(IA32_MSR_FS_BASE, user_fs_base(thread));
 }
 
@@ -318,12 +318,14 @@ x86_set_tls_context(Thread* thread)
 	x86_64_set_ldt(smp_get_current_cpu(),
 		atomic_pointer_get(&thread->team->arch_info.ldt));
 
+	// An entry may no longer fit the register: the load then falls back to
+	// the null selector (arch.S).
 	uint16 selector = thread->arch_info.user_ds_selector;
 	if (selector != 0 || read_ds_selector() != 0)
-		asm volatile("movw %0, %%ds" : : "r" (selector));
+		x86_64_load_user_ds(selector);
 	selector = thread->arch_info.user_es_selector;
 	if (selector != 0 || read_es_selector() != 0)
-		asm volatile("movw %0, %%es" : : "r" (selector));
+		x86_64_load_user_es(selector);
 
 	load_user_fs(thread);
 	load_user_gs(thread);

@@ -37,6 +37,11 @@ void x86_save_tls_context(Thread* thread);
 void x86_64_reset_user_segments(Thread* thread);
 
 // in arch.S
+extern const char x86_64_user_segment_loads[];
+extern const char x86_64_user_segment_loads_end[];
+void x86_64_load_user_ds(uint16 selector);
+void x86_64_load_user_es(uint16 selector);
+void x86_64_load_user_fs(uint16 selector);
 uint64 x86_64_load_user_gs(uint16 selector);
 
 // override empty macros
