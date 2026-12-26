@@ -98,6 +98,45 @@ private:
 };
 
 
+// An object whose managed unarchiving always fails in AllUnarchived().
+class TFailingUnarchive : public BArchivable {
+public:
+	TFailingUnarchive(BMessage* archive)
+		:
+		BArchivable(archive)
+	{
+		sAlive++;
+	}
+
+	~TFailingUnarchive()
+	{
+		sAlive--;
+	}
+
+	status_t AllUnarchived(const BMessage* archive)
+	{
+		return B_ERROR;
+	}
+
+	static BArchivable* Instantiate(BMessage* archive);
+
+	static int32 sAlive;
+};
+
+
+int32 TFailingUnarchive::sAlive = 0;
+
+
+BArchivable*
+TFailingUnarchive::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TFailingUnarchive"))
+		return new TFailingUnarchive(archive);
+
+	return NULL;
+}
+
+
 class ArchivableTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(ArchivableTest);
 	//CPPUNIT_TEST(Perform_ZeroCodeNullArg_ReturnsError);
@@ -105,6 +144,7 @@ class ArchivableTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Archive_ValidArchiveShallow_ReturnsOk);
 	CPPUNIT_TEST(Archive_NullArchiveDeep_ReturnsBadValue);
 	CPPUNIT_TEST(Archive_ValidArchiveDeep_ReturnsOk);
+	CPPUNIT_TEST(InstantiateObject_FailedSession_DeletesObject);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -144,6 +184,19 @@ public:
 		const char* name;
 		CPPUNIT_ASSERT_EQUAL(B_OK, storage.FindString("class", &name));
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(name, "BArchivable"));
+	}
+
+	void InstantiateObject_FailedSession_DeletesObject()
+	{
+		BMessage archive;
+		archive.AddString("class", "TFailingUnarchive");
+		archive.AddBool("_managed_archive", true);
+
+		TFailingUnarchive* object = NULL;
+		CPPUNIT_ASSERT_EQUAL(B_ERROR,
+			BUnarchiver::InstantiateObject(&archive, object));
+		CPPUNIT_ASSERT(object == NULL);
+		CPPUNIT_ASSERT_EQUAL(0, TFailingUnarchive::sAlive);
 	}
 };
 
