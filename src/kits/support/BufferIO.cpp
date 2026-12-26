@@ -72,7 +72,6 @@ BBufferIO::ReadAt(off_t pos, void* buffer, size_t size)
 	// If the data we are looking for is not in the buffer...
 	if (size > fBufferUsed
 		|| pos < fBufferStart
-		|| pos > fBufferStart + (off_t)fBufferUsed
 		|| pos + size > fBufferStart + fBufferUsed) {
 		// If there are pending writes, do them.
 		status_t status = Flush();
