@@ -111,10 +111,12 @@ static uint32 sCpuRendezvous;
 static uint32 sCpuRendezvous2;
 static uint32 sCpuRendezvous3;
 static vint32 sTSCSyncRendezvous;
-// How long every CPU runs check_tsc_warp(), in TSC cycles, since the TSC
-// frequency is only measured later, in x86_init_tsc(). 4M cycles are about
-// 1 ms at 4 GHz, 4 ms at 1 GHz. The loop limit bounds the time as well (and
-// ends the loop in case the TSC doesn't advance).
+// How long every CPU runs check_tsc_monotonicity(), in TSC cycles, since the
+// TSC frequency is only measured later, in x86_init_tsc(). 4M cycles are about
+// 1 ms at 4 GHz, 4 ms at 1 GHz. All CPUs share one lock, so both limits are
+// multiplied by the number of CPUs to give each CPU about the same number of
+// turns on a large machine as on a small one. The loop limit bounds the time
+// as well (and ends the loop in case the TSC doesn't advance).
 static const uint64 kTSCWarpCycles = 4000000;
 static const int32 kTSCWarpMaxLoops = 200000;
 
@@ -126,8 +128,8 @@ enum {
 	kTSCSyncResetWarp
 };
 
-static int64 sTSCAdjustValue;
-static int32 sTSCAdjustReady;
+static int64 sTSCAdjustDelta;
+static int32 sTSCSyncMethodReady;
 static int32 sTSCWarpLock;
 static int32 sTSCWarpDone;
 static volatile uint64 sTSCWarpLast;
@@ -1493,22 +1495,24 @@ read_tsc_ordered()
 }
 
 
-/*!	Checks whether the TSCs of all CPUs are in sync, like Linux's
-	check_tsc_warp() (arch/x86/kernel/tsc_sync.c), except that all CPUs run it
-	at once instead of one pair after the other.
+/*!	Checks whether the TSCs of all CPUs are in sync. All CPUs run the check at
+	the same time.
 	Every CPU repeatedly takes a lock, reads its TSC and compares it with the
-	TSC read last under that lock, by whichever CPU. A TSC that is behind
-	another shows up as a TSC that is lower than the previous one. The result,
-	the largest step back, is in sTSCWarpMax once this has returned on all CPUs.
+	TSC read last under that lock, by whichever CPU. Since the TSC only counts
+	forward, a read that is lower than the read before it means that the CPU
+	that reads now is behind the CPU that read before, by at least that much.
+	The result, the largest step back, is in sTSCWarpMax once this has returned
+	on all CPUs.
 	Offsets smaller than the time the lock needs to move from one CPU to another
-	(some 100 ns) can't be seen, as in Linux.
+	(some 100 ns) can't be seen this way.
 */
 static void
-check_tsc_warp()
+check_tsc_monotonicity()
 {
-	uint64 end = read_tsc_ordered() + kTSCWarpCycles;
+	int32 cpuCount = smp_get_num_cpus();
+	uint64 end = read_tsc_ordered() + kTSCWarpCycles * cpuCount;
 
-	for (int32 i = 0; i < kTSCWarpMaxLoops; i++) {
+	for (int32 i = 0; i < kTSCWarpMaxLoops * cpuCount; i++) {
 		while (atomic_test_and_set(&sTSCWarpLock, 1, 0) != 0)
 			arch_cpu_pause();
 
@@ -1544,56 +1548,54 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 
 	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
 	// will return consistent values.
-	bool keepTSC = false;
-	bool invariantTSC = false;
-	if (smp_get_num_cpus() > 1 && !has_tsc_adjust()) {
-		// Without IA32_TSC_ADJUST the TSCs can only be reset one CPU after the
-		// other, which leaves them apart. If the firmware or the hypervisor
-		// has started them together already and the TSC is invariant (runs at
-		// a constant rate in all power states), leave them alone instead.
-		// Like Linux, which never resets the TSC, check first that they are
-		// in sync, and reset them only if they aren't.
-		invariantTSC = has_invariant_tsc();
-		if (invariantTSC) {
-			check_tsc_warp();
-			keepTSC = sTSCWarpMax == 0;
-		}
-	}
+	// Writing 0 to IA32_TSC on every CPU after a rendezvous leaves the TSCs
+	// apart by the time between the writes (a few hundred ns, or more in a VM
+	// where each WRMSR traps). The TSCs of the CPUs are normally started
+	// together by the firmware or the hypervisor and, if the TSC is invariant
+	// (runs at a constant rate in all power states), stay in sync. So first
+	// check whether they are in sync already. If they are, keep them: either
+	// leave them alone, or, if IA32_TSC_ADJUST is available, add the same
+	// difference to every CPU's IA32_TSC_ADJUST, which shifts all TSCs by the
+	// same amount whenever it is written and lets system_time() start at about
+	// 0. Adding to each CPU's own value keeps the per-CPU offsets that the
+	// firmware or the hypervisor may have set, e.g. on a machine with two
+	// sockets. If the TSCs are not in sync, or the TSC is not invariant, reset
+	// them as before.
+	// CPU 0 decides the method for all CPUs, so that CPUs reporting different
+	// features can't take different paths and wait for each other forever.
+	int32 cpuCount = smp_get_num_cpus();
+	if (cpuCount > 1)
+		check_tsc_monotonicity();
 
-	if (smp_get_num_cpus() > 1 && has_tsc_adjust()) {
-		// Writing IA32_TSC on every CPU leaves the CPUs' TSCs apart by the
-		// time between their writes (in a VM additionally by how long each
-		// trapped WRMSR took), which makes system_time() go backwards when a
-		// thread moves between CPUs. IA32_TSC_ADJUST instead adds the same
-		// constant on every CPU no matter when it is written, so TSCs that are
-		// already in sync (invariant TSC synchronized by the firmware or the
-		// hypervisor) stay in sync. CPU 0 picks the value so that the TSC still
-		// starts at about 0.
-		if (cpu == 0) {
-			sTSCAdjustValue = (int64)x86_read_msr(IA32_MSR_TSC_ADJUST)
-				- (int64)x86_read_msr(IA32_MSR_TSC);
-			atomic_set(&sTSCAdjustReady, 1);
+	if (cpu == 0) {
+		bool invariantTSC = cpuCount > 1 && has_invariant_tsc();
+		if (cpuCount <= 1)
+			sTSCSyncMethod = kTSCSyncNone;
+		else if (invariantTSC && sTSCWarpMax == 0) {
+			if (has_tsc_adjust()) {
+				// The value that brings CPU 0's TSC to about 0.
+				sTSCAdjustDelta = -(int64)x86_read_msr(IA32_MSR_TSC);
+				sTSCSyncMethod = kTSCSyncAdjust;
+			} else
+				sTSCSyncMethod = kTSCSyncKept;
 		} else {
-			while (atomic_get(&sTSCAdjustReady) == 0)
-				arch_cpu_pause();
-		}
-		x86_write_msr(IA32_MSR_TSC_ADJUST, sTSCAdjustValue);
-		if (cpu == 0)
-			sTSCSyncMethod = kTSCSyncAdjust;
-	} else if (keepTSC) {
-		// The TSCs are in sync already, leave them alone. system_time() then
-		// doesn't start at 0 on SMP systems, just like on a single CPU system.
-		if (cpu == 0)
-			sTSCSyncMethod = kTSCSyncKept;
-	} else if (smp_get_num_cpus() > 1) {
-		if (cpu == 0) {
 			sTSCSyncMethod = invariantTSC
 				? kTSCSyncResetWarp : kTSCSyncResetNoInvariantTSC;
 		}
+		atomic_set(&sTSCSyncMethodReady, 1);
+	} else {
+		while (atomic_get(&sTSCSyncMethodReady) == 0)
+			arch_cpu_pause();
+	}
 
+	if (sTSCSyncMethod == kTSCSyncAdjust) {
+		x86_write_msr(IA32_MSR_TSC_ADJUST,
+			x86_read_msr(IA32_MSR_TSC_ADJUST) + (uint64)sTSCAdjustDelta);
+	} else if (sTSCSyncMethod == kTSCSyncResetNoInvariantTSC
+		|| sTSCSyncMethod == kTSCSyncResetWarp) {
 		// let the first CPU prepare the rendezvous point
 		if (cpu == 0)
-			sTSCSyncRendezvous = smp_get_num_cpus() - 1;
+			sTSCSyncRendezvous = cpuCount - 1;
 
 		// One CPU after the other will drop out of this loop and be caught by
 		// the loop below, until the last CPU (0) gets there. Save for +/- a few
@@ -1609,6 +1611,9 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 		// reset TSC to 0
 		x86_write_msr(IA32_MSR_TSC, 0);
 	}
+	// kTSCSyncKept: the TSCs are in sync already, leave them alone.
+	// system_time() then doesn't start at 0 on SMP systems, just like on a
+	// single CPU system.
 
 	x86_descriptors_preboot_init_percpu(args, cpu);
 
@@ -1744,8 +1749,8 @@ arch_cpu_init(kernel_args* args)
 
 	switch (sTSCSyncMethod) {
 		case kTSCSyncAdjust:
-			dprintf("TSC: synchronized through IA32_TSC_ADJUST (%" B_PRId64
-				")\n", sTSCAdjustValue);
+			dprintf("TSC: invariant TSCs of all CPUs are in sync, shifted by %"
+				B_PRId64 " through IA32_TSC_ADJUST\n", sTSCAdjustDelta);
 			break;
 		case kTSCSyncKept:
 			dprintf("TSC: invariant TSCs of all CPUs are in sync, not "
