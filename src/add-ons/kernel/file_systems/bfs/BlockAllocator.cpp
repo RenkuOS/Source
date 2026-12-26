@@ -9,6 +9,7 @@
 
 #include "BlockAllocator.h"
 
+#include "CheckVisitor.h"
 #include "Debug.h"
 #include "Inode.h"
 #include "Volume.h"
@@ -1291,6 +1292,7 @@ BlockAllocator::_AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		run.Length());
 
 	T(Allocate(run));
+	_NoteCheckChange(run);
 	return B_OK;
 }
 
@@ -1462,6 +1464,7 @@ BlockAllocator::AllocateBlockRun(Transaction& transaction, block_run run)
 	fVolume->SuperBlock().used_blocks
 		= HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() + run.Length());
 
+	_NoteCheckChange(run);
 	return B_OK;
 }
 
@@ -1996,6 +1999,33 @@ BlockAllocator::PrepareDataAllocation(off_t blocks)
 	lock.Unlock();
 
 	fVolume->GetJournal(0)->FlushLogAndBlocks();
+}
+
+
+/*!	A check builds its own bitmap from the inodes it visits. Blocks that the
+	checking thread itself allocates in the meantime, for example when
+	checkfs writes its output to this volume, are reported to it, so that
+	a repair does not mark them free by mistake.
+*/
+void
+BlockAllocator::_NoteCheckChange(block_run run)
+{
+	::CheckVisitor* checker = _CheckingThreadVisitor();
+	if (checker != NULL)
+		checker->NoteChangedRun(run);
+}
+
+
+/*!	Returns the check that the current thread runs, or \c NULL. Only the
+	checking thread can allocate or free blocks during a check.
+*/
+::CheckVisitor*
+BlockAllocator::_CheckingThreadVisitor() const
+{
+	if (!fVolume->IsCheckingThread())
+		return NULL;
+
+	return fVolume->CheckVisitor();
 }
 
 

@@ -34,7 +34,8 @@ CheckVisitor::CheckVisitor(Volume* volume)
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
 	fIncompleteStatus(B_OK),
-	fRepairStatus(B_OK)
+	fRepairStatus(B_OK),
+	fChangedRunsApplied(false)
 {
 }
 
@@ -117,6 +118,10 @@ CheckVisitor::WriteBackCheckBitmap()
 	// locked by us already.
 	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) != 0)
 		GetVolume()->GetJournal(0)->FlushLog(NULL, true);
+
+	status_t status = _ApplyChangedRuns();
+	if (status != B_OK)
+		return status;
 
 	// calculate the number of used blocks in the check bitmap; blocks freed
 	// since the last log write are not in it, and the super block's
@@ -201,6 +206,40 @@ CheckVisitor::WriteBackCheckBitmap()
 	}
 
 	return B_OK;
+}
+
+
+/*!	Called by the block allocator, with its lock held, when the checking
+	thread itself allocates blocks during the check. No other thread can
+	do that while the check holds the allocator's lock.
+	Only the run is kept: a transaction that is aborted later puts the
+	bitmap back without going through the block allocator, so the state of
+	the run is read from the bitmap when the check bitmap is written back.
+*/
+void
+CheckVisitor::NoteChangedRun(block_run run)
+{
+	if (Pass() != BFS_CHECK_PASS_BITMAP || fChangedRunsApplied)
+		return;
+
+	int32 count = fChangedRuns.CountItems();
+	if (count > 0) {
+		// a growing file often continues its last run
+		block_run& last = fChangedRuns.Array()[count - 1];
+		if (last == run)
+			return;
+		if (last.MergeableWith(run)) {
+			last.length = HOST_ENDIAN_TO_BFS_INT16(
+				last.Length() + run.Length());
+			return;
+		}
+	}
+
+	status_t status = fChangedRuns.Push(run);
+	if (status != B_OK && fIncompleteStatus == B_OK) {
+		FATAL(("no memory to note blocks allocated during the check\n"));
+		fIncompleteStatus = status;
+	}
 }
 
 
@@ -591,6 +630,73 @@ CheckVisitor::_MarkUnappliedFrees(off_t first, off_t end)
 		for (off_t block = start; block < stop; block++)
 			_SetCheckBitmapAt(block);
 	}
+}
+
+
+/*!	Returns whether \a block was freed, but the block bitmap still shows it
+	as used, because the log was not written since (see
+	BlockAllocator::Free()).
+	The caller holds the block allocator lock.
+*/
+bool
+CheckVisitor::_IsFreePending(off_t block) const
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < allocator.CountUnappliedFrees(); i++) {
+		block_run run = allocator.UnappliedFreeAt(i);
+		off_t start = GetVolume()->ToBlock(run);
+		if (block >= start && block < start + run.Length())
+			return true;
+	}
+	return false;
+}
+
+
+/*!	The check bitmap holds the blocks of the inodes as they were when they
+	were visited. Blocks that the checking thread itself allocated since
+	then, for example by writing the output of checkfs to this volume, are
+	marked if the bitmap still has them in use; no other thread can change
+	it during the check. Blocks it freed again are left as they are: on a
+	damaged volume a visited file can own them, which the bitmap cannot
+	tell, so at worst they stay in use until the next check. Those whose
+	free is still pending are used in the bitmap, but no longer counted as
+	used; _MarkUnappliedFrees() takes care of them when a repair is written.
+	CheckBlocks() relies on the block allocator's lock, which the check
+	holds.
+*/
+status_t
+CheckVisitor::_ApplyChangedRuns()
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < fChangedRuns.CountItems(); i++) {
+		block_run run = fChangedRuns.Array()[i];
+		off_t block = GetVolume()->ToBlock(run);
+		off_t end = block + run.Length();
+		bool used = true;
+
+		while (block < end) {
+			// find the end of the blocks that are all used, or all free
+			off_t next = end;
+			status_t status = allocator.CheckBlocks(block, end - block, used,
+				&next);
+			if (status == B_OK)
+				next = end;
+			else if (status != B_BAD_DATA)
+				return status;
+
+			for (; used && block < next; block++) {
+				if (!_IsFreePending(block))
+					_SetCheckBitmapAt(block);
+			}
+			block = next;
+			used = !used;
+		}
+	}
+
+	fChangedRunsApplied = true;
+	return B_OK;
 }
 
 
