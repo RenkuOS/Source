@@ -1106,19 +1106,18 @@ static status_t
 object_cache_maintainer(void*)
 {
 	while (true) {
+		// Perform memory manager maintenance, if needed. Don't wait for an
+		// empty queue: with failing resizes it may never be empty.
+		if (MemoryManager::MaintenanceNeeded())
+			MemoryManager::PerformMaintenance();
+
 		MutexLocker locker(sMaintenanceLock);
 
 		// wait for the next request
-		while (sMaintenanceQueue.IsEmpty()) {
-			// perform memory manager maintenance, if needed
-			if (MemoryManager::MaintenanceNeeded()) {
-				locker.Unlock();
-				MemoryManager::PerformMaintenance();
-				locker.Lock();
-				continue;
-			}
-
-			sMaintenanceCondition.Wait(locker.Get());
+		if (sMaintenanceQueue.IsEmpty()) {
+			if (!MemoryManager::MaintenanceNeeded())
+				sMaintenanceCondition.Wait(locker.Get());
+			continue;
 		}
 
 		ObjectCache* cache = sMaintenanceQueue.RemoveHead();
@@ -1155,12 +1154,17 @@ object_cache_maintainer(void*)
 						"cache %p!\n", cache);
 					// Memory is short. Each allocation from the slabs below
 					// the reserve requests a resize again, so wait a little,
-					// to not fail over and over. Then go on as after a
-					// resize: a request made meanwhile is served, a delete
-					// done, and otherwise the flags are cleared.
+					// to not fail over and over.
 					cacheLocker.Unlock();
 					snooze(100000);
 					locker.Lock();
+					if (cache->maintenance_resize
+						&& !cache->maintenance_delete) {
+						// Let the other caches go first.
+						cache->maintenance_in_progress = false;
+						sMaintenanceQueue.Add(cache);
+						break;
+					}
 					continue;
 				}
 			}
