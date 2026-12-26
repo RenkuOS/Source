@@ -427,6 +427,11 @@ arch_team_reset_for_exec(Team* team)
 		ldt = atomic_pointer_get_and_set(&team->arch_info.ldt, (uint64*)NULL);
 		atomic_set(&team->arch_info.ldt_loaded, 0);
 		x86_64_reset_user_segments(thread_get_current_thread());
+
+		// The new image does not start with RDTSC faulting.
+		Thread* thread = thread_get_current_thread();
+		thread->arch_info.user_tsc_trap = false;
+		x86_64_set_user_cpu_traps(thread);
 	}
 	free(ldt);
 
@@ -569,12 +574,47 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 			return x86_set_thread_breakpoints(registers.address,
 				registers.dr7);
 		}
+
+		case THREAD_SET_TSC_TRAP:
+		{
+			uint32 enable;
+			if (bufferSize != sizeof(enable))
+				return B_BAD_VALUE;
+
+			if (!is_user_address_range(buffer, sizeof(enable))
+				|| user_memcpy(&enable, buffer, sizeof(enable)) < B_OK) {
+				return B_BAD_ADDRESS;
+			}
+			if (enable > 1)
+				return B_BAD_VALUE;
+
+			Thread* thread = thread_get_current_thread();
+			InterruptsLocker locker;
+			thread->arch_info.user_tsc_trap = enable != 0;
+			x86_64_set_user_cpu_traps(thread);
+			return B_OK;
+		}
 	}
 	return B_BAD_HANDLER;
 }
 
 
 //	#pragma mark -
+
+
+/*!	Makes the CPU fault on RDTSC and RDTSCP in userland if and only if the
+	thread asked for it. Interrupts must be disabled, and \a thread must be the
+	thread this CPU runs or is about to run.
+*/
+void
+x86_64_set_user_cpu_traps(Thread* thread)
+{
+	uint64 cr4 = x86_read_cr4();
+	uint64 newCr4 = thread->arch_info.user_tsc_trap
+		? cr4 | IA32_CR4_TSD : cr4 & ~IA32_CR4_TSD;
+	if (newCr4 != cr4)
+		x86_write_cr4(newCr4);
+}
 
 
 /*!	The kernel restores the user FPU state with FXRSTOR or XRSTOR, which

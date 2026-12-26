@@ -59,6 +59,12 @@ struct arch_thread {
 	uint16			user_ds_selector;
 	uint16			user_es_selector;
 
+	// RDTSC and RDTSCP fault in userland while this is set
+	// (THREAD_SET_TSC_TRAP). Only the thread itself changes it, with
+	// interrupts disabled, and the CPU it runs on always matches
+	// (x86_64_set_user_cpu_traps()).
+	bool			user_tsc_trap;
+
 	// The hardware breakpoints the thread set for itself
 	// (THREAD_SET_DEBUG_REGISTERS). They are loaded on the way to userland
 	// while no user debugger is installed, which owns the registers otherwise.
@@ -112,6 +118,7 @@ struct arch_fork_arg {
 #ifdef __x86_64__
 	uint32			mxcsr;
 	uint16			fpu_control;
+	bool			user_tsc_trap;
 #endif
 };
 

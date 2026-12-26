@@ -224,6 +224,13 @@ arch_thread_context_switch(Thread* from, Thread* to)
 		x86_set_tls_context(to);
 #endif
 
+#ifdef __x86_64__
+	// The CPU matches the settings of the thread it runs: only a switch
+	// between threads with different ones changes it.
+	if (from->arch_info.user_tsc_trap != to->arch_info.user_tsc_trap)
+		x86_64_set_user_cpu_traps(to);
+#endif
+
 	X86PagingStructures* activePagingStructures
 		= cpuData->arch.active_paging_structures;
 	VMAddressSpace* toAddressSpace = to->team->address_space;
@@ -293,6 +300,9 @@ arch_store_fork_frame(struct arch_fork_arg* arg)
 	// otherwise start with gInitialState's defaults.
 	asm volatile("fnstcw %0" : "=m" (arg->fpu_control));
 	asm volatile("stmxcsr %0" : "=m" (arg->mxcsr));
+
+	// As on Linux, the child keeps faulting on RDTSC if the parent did.
+	arg->user_tsc_trap = thread_get_current_thread()->arch_info.user_tsc_trap;
 #endif
 }
 
@@ -311,9 +321,14 @@ arch_store_fork_frame(struct arch_fork_arg* arg)
 void
 arch_restore_fork_frame(struct arch_fork_arg* arg)
 {
+	Thread* thread = thread_get_current_thread();
 #ifdef __x86_64__
 	asm volatile("fldcw %0" : : "m" (arg->fpu_control));
 	asm volatile("ldmxcsr %0" : : "m" (arg->mxcsr));
+
+	disable_interrupts();
+	thread->arch_info.user_tsc_trap = arg->user_tsc_trap;
+	x86_64_set_user_cpu_traps(thread);
 #endif
-	x86_initial_return_to_userland(thread_get_current_thread(), &arg->iframe);
+	x86_initial_return_to_userland(thread, &arg->iframe);
 }
