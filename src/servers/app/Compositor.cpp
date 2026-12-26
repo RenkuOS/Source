@@ -178,8 +178,18 @@ Compositor::Compositor(Desktop* desktop)
 	fBandHasGlass(false),
 	fSceneBits(NULL),
 	fSceneWidth(0),
-	fSceneHeight(0)
+	fSceneHeight(0),
+	fSnapPreviewLock("compositor snap preview"),
+	fSnapPreviewActive(false),
+	fSnapPreviewWindow(NULL),
+	fSnapPreviewRect(),
+	fBandSnapActive(false),
+	fBandSnapWindow(NULL),
+	fBandSnapRect(),
+	fBandSnapRegion()
 {
+	fSnapPreviewColor = make_color(51, 102, 152, 255);
+	fBandSnapColor = fSnapPreviewColor;
 	// The helpers can't build this at the same time.
 	WindowShape::ShadowProfile();
 
@@ -877,6 +887,21 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	fBandBackground = &remaining;
 	fBandColor = fDesktop->CurrentBackgroundColor();
 	fBandLayerCount = layerCount;
+	{
+		BAutolock _(fSnapPreviewLock);
+		fBandSnapActive = fSnapPreviewActive;
+		fBandSnapWindow = fSnapPreviewWindow;
+		fBandSnapRect = fSnapPreviewRect;
+		fBandSnapColor = fSnapPreviewColor;
+		fBandSnapRegion.MakeEmpty();
+		if (fBandSnapActive && fBandSnapRect.IsValid()) {
+			fBandSnapRegion.Set(fBandSnapRect);
+			fBandSnapRegion.IntersectWith(&screenDamage);
+			if (fBandSnapRegion.CountRects() == 0)
+				fBandSnapActive = false;
+		} else
+			fBandSnapActive = false;
+	}
 
 	// Under a wobbling or see-through window, a pixel is written more than
 	// once on its way to the frame: the cursor, drawn from here, would show
@@ -998,9 +1023,18 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 	part.IntersectWith(fBandBackground);
 	_Fill(target, part, fBandColor);
 
+	bool snapDrawn = false;
 	for (size_t i = fBandLayerCount; i-- > 0;) {
 		const Layer* layer = fLayers[i];
 		Window* window = layer->window;
+
+		if (fBandSnapActive && !snapDrawn && window == fBandSnapWindow) {
+			part = fBandSnapRegion;
+			part.IntersectWith(&clip);
+			if (part.CountRects() > 0)
+				_DrawSnapPreview(target, part);
+			snapDrawn = true;
+		}
 
 		part = clip;
 		if (layer->transform != NULL) {
@@ -1066,6 +1100,12 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 			_Copy(target, window, part);
 		else
 			_Blend(target, window, part, layer->alpha);
+	}
+	if (fBandSnapActive && !snapDrawn) {
+		part = fBandSnapRegion;
+		part.IntersectWith(&clip);
+		if (part.CountRects() > 0)
+			_DrawSnapPreview(target, part);
 	}
 }
 
@@ -1191,6 +1231,87 @@ Compositor::SetGlass(uint8 glass, uint8 opacity)
 	BAutolock _(fLock);
 	fGlass = glass;
 	fGlassOpacity = min_c(opacity, 100);
+}
+
+
+void
+Compositor::_ApplySnapPreview(bool active, const Window* window,
+	const BRect& rect, rgb_color accent, const Window* matchWindow)
+{
+	BRegion damage;
+	{
+		BAutolock _(fSnapPreviewLock);
+		if (!active) {
+			if (!fSnapPreviewActive
+				|| (matchWindow != NULL && fSnapPreviewWindow != matchWindow))
+				return;
+		} else if (fSnapPreviewActive && fSnapPreviewWindow == window
+			&& fSnapPreviewRect == rect && fSnapPreviewColor.red == accent.red
+			&& fSnapPreviewColor.green == accent.green
+			&& fSnapPreviewColor.blue == accent.blue) {
+			return;
+		}
+		if (fSnapPreviewActive && fSnapPreviewRect.IsValid())
+			damage.Include(fSnapPreviewRect);
+		fSnapPreviewActive = active && rect.IsValid();
+		fSnapPreviewWindow = fSnapPreviewActive ? window : NULL;
+		fSnapPreviewRect = fSnapPreviewActive ? rect : BRect();
+		if (active)
+			fSnapPreviewColor = accent;
+		if (fSnapPreviewActive)
+			damage.Include(fSnapPreviewRect);
+	}
+	Composite(damage);
+}
+
+
+void
+Compositor::SetSnapPreview(const Window* dragWindow, const BRect& rect,
+	rgb_color accent)
+{
+	_ApplySnapPreview(true, dragWindow, rect, accent, NULL);
+}
+
+
+void
+Compositor::ClearSnapPreview(const Window* onlyWindow)
+{
+	_ApplySnapPreview(false, NULL, BRect(), fSnapPreviewColor, onlyWindow);
+}
+
+
+void
+Compositor::_DrawSnapPreview(RenderingBuffer* target, const BRegion& region) const
+{
+	if (!fBandSnapActive || !fBandSnapRect.IsValid() || target == NULL
+		|| region.CountRects() == 0) {
+		return;
+	}
+
+	int32 maxX = (int32)target->Width() - 1, maxY = (int32)target->Height() - 1;
+	int32 rectL = (int32)fBandSnapRect.left, rectT = (int32)fBandSnapRect.top;
+	int32 rectR = (int32)fBandSnapRect.right, rectB = (int32)fBandSnapRect.bottom;
+	const uint32 sr = fBandSnapColor.red, sg = fBandSnapColor.green, sb = fBandSnapColor.blue;
+	uint8* bits = (uint8*)target->Bits();
+	uint32 bytesPerRow = target->BytesPerRow();
+
+	for (int32 r = 0; r < region.CountRects(); r++) {
+		clipping_rect c = region.RectAtInt(r);
+		int32 l = max_c(c.left, (int32)0), t = max_c(c.top, (int32)0);
+		int32 rr = min_c(c.right, maxX), b = min_c(c.bottom, maxY);
+		for (int32 y = t; y <= b; y++) {
+			bool yEdge = (y - rectT < 2) || (rectB - y < 2);
+			uint32* dst = (uint32*)(bits + y * bytesPerRow) + l;
+			for (int32 x = l; x <= rr; x++, dst++) {
+				uint32 a = (yEdge || x - rectL < 2 || rectR - x < 2) ? 216 : 56;
+				uint32 invA = 255 - a, p = *dst;
+				*dst = ((sb * a + (p & 0xff) * invA + 127) / 255)
+					| (((sg * a + ((p >> 8) & 0xff) * invA + 127) / 255) << 8)
+					| (((sr * a + ((p >> 16) & 0xff) * invA + 127) / 255) << 16)
+					| (255UL << 24);
+			}
+		}
+	}
 }
 
 

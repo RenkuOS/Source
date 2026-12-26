@@ -92,6 +92,7 @@ public:
 			uint8				CompositedGlass() const;
 			uint8				CompositedGlassOpacity() const;
 			bool				CompositedLampEffect() const;
+			bool				CompositedWindowSnapping() const;
 			uint8				Hinting() const;
 			uint8				SubpixelAverageWeight() const;
 			bool				IsSubpixelOrderingRegular() const;
@@ -143,6 +144,7 @@ public:
 			void				SetCompositedGlass(uint8 glass);
 			void				SetCompositedGlassOpacity(uint8 opacity);
 			void				SetCompositedLampEffect(bool lamp);
+			void				SetCompositedWindowSnapping(bool snap);
 			void				SetHinting(uint8 hinting);
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
 			void				SetSubpixelOrderingRegular(

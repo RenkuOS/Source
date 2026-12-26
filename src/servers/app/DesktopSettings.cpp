@@ -137,6 +137,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
 	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
+	fCompositedWindowSnapping = COMPOSITED_WINDOW_SNAPPING_DEFAULT;
 	fAppearanceMode = B_APPEARANCE_LIGHT;
 	fAccentColor = BPrivate::AppearanceTheme::DefaultAccent();
 	fAppearanceSchedule = BPrivate::AppearanceTheme::DefaultSchedule();
@@ -404,6 +405,12 @@ DesktopSettingsPrivate::_Load()
 			if (settings.FindBool("composited lamp effect", &lamp) == B_OK)
 				fCompositedLampEffect = lamp;
 
+			bool windowSnapping;
+			if (settings.FindBool("composited window snapping",
+					&windowSnapping) == B_OK) {
+				fCompositedWindowSnapping = windowSnapping;
+			}
+
 			int8 averageWeight;
 			if (settings.FindInt8("subpixel average weight", &averageWeight)
 					== B_OK) {
@@ -634,6 +641,8 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddInt8("composited glass opacity",
 				fCompositedGlassOpacity);
 			settings.AddBool("composited lamp effect", fCompositedLampEffect);
+			settings.AddBool("composited window snapping",
+				fCompositedWindowSnapping);
 			settings.AddInt8("subpixel average weight", gSubpixelAverageWeight);
 			settings.AddBool("subpixel ordering", gSubpixelOrderingRGB);
 
@@ -1177,6 +1186,21 @@ DesktopSettingsPrivate::CompositedLampEffect() const
 
 
 void
+DesktopSettingsPrivate::SetCompositedWindowSnapping(bool snap)
+{
+	fCompositedWindowSnapping = snap;
+	Save(kAppearanceSettings);
+}
+
+
+bool
+DesktopSettingsPrivate::CompositedWindowSnapping() const
+{
+	return fCompositedWindowSnapping;
+}
+
+
+void
 DesktopSettingsPrivate::SetSubpixelAntialiasing(bool subpix)
 {
 	gSubpixelAntialiasing = subpix;
@@ -1457,6 +1481,13 @@ DesktopSettings::CompositedLampEffect() const
 
 
 bool
+DesktopSettings::CompositedWindowSnapping() const
+{
+	return fSettings->CompositedWindowSnapping();
+}
+
+
+bool
 DesktopSettings::SubpixelAntialiasing() const
 {
 	return fSettings->SubpixelAntialiasing();
@@ -1679,6 +1710,13 @@ void
 LockedDesktopSettings::SetCompositedLampEffect(bool lamp)
 {
 	fSettings->SetCompositedLampEffect(lamp);
+}
+
+
+void
+LockedDesktopSettings::SetCompositedWindowSnapping(bool snap)
+{
+	fSettings->SetCompositedWindowSnapping(snap);
 }
 
 

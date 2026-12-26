@@ -47,6 +47,7 @@
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
+#include <SnapZoneSolver.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
 #include <WindowTransformSolver.h>
@@ -1807,19 +1808,11 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 }
 
 
-/*!	The point of the Deskbar nearest to \a window, a little inside it, for
-	the window to pour into as it is minimized. app_server doesn't know where
-	the window's own entry is. Returns false if the Deskbar can't be seen.
-	The window lock must be held.
-*/
 bool
-Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+Desktop::_DeskbarFrameLocked(BRect& deskbar)
 {
-	static const float kInset = 8;
-
 	// Its main window is the largest one it shows; the others are menus and
-	// tool tips.
-	BRect deskbar;
+	// tool tips. Window lock must be held.
 	float largest = -1;
 	for (Window* other = fAllWindows.FirstWindow(); other != NULL;
 			other = other->NextWindow(kAllWindowList)) {
@@ -1836,7 +1829,22 @@ Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
 			deskbar = frame;
 		}
 	}
-	if (largest < 0)
+	return largest >= 0;
+}
+
+
+/*!	The point of the Deskbar nearest to \a window, a little inside it, for
+	the window to pour into as it is minimized. app_server doesn't know where
+	the window's own entry is. Returns false if the Deskbar can't be seen.
+	The window lock must be held.
+*/
+bool
+Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+{
+	static const float kInset = 8;
+
+	BRect deskbar;
+	if (!_DeskbarFrameLocked(deskbar))
 		return false;
 
 	const BRect frame = window->Frame();
@@ -1847,6 +1855,266 @@ Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
 	point.x = max_c(deskbar.left, min_c(middle.x, deskbar.right));
 	point.y = max_c(deskbar.top, min_c(middle.y, deskbar.bottom));
 	return true;
+}
+
+
+BRect
+Desktop::UsableWorkArea(const Window* window, BRect* outScreenFrame,
+	int32 workspace)
+{
+	BRect screenFrame(0, 0, 1023, 767), currentScreenFrame;
+	bool hasCurrent = false;
+	{
+		AutoReadLocker _(fScreenLock);
+		const ::Screen* cur = fVirtualScreen.ScreenByID(0);
+		if (cur != NULL) { currentScreenFrame = cur->Frame(); hasCurrent = true; }
+		if (window != NULL || workspace < 0 || workspace == fCurrentWorkspace) {
+			const ::Screen* screen = window != NULL ? window->Screen() : NULL;
+			screenFrame = screen != NULL ? screen->Frame()
+				: (hasCurrent ? currentScreenFrame : screenFrame);
+		}
+	}
+	if (window == NULL && workspace >= 0 && workspace != fCurrentWorkspace
+		&& GetScreenFrame(workspace, 0, screenFrame) != B_OK && hasCurrent)
+		screenFrame = currentScreenFrame;
+	if (outScreenFrame != NULL)
+		*outScreenFrame = screenFrame;
+
+	BRect deskbarFrame;
+	bool hasDeskbar = false;
+	{ AutoReadLocker _(fWindowLock); hasDeskbar = _DeskbarFrameLocked(deskbarFrame); }
+
+	BPrivate::SnapRect sRect = { screenFrame.left, screenFrame.top, screenFrame.right, screenFrame.bottom };
+	BPrivate::SnapRect dRect = { deskbarFrame.left, deskbarFrame.top, deskbarFrame.right, deskbarFrame.bottom };
+	if (hasDeskbar && hasCurrent && window == NULL && workspace >= 0 && workspace != fCurrentWorkspace) {
+		BPrivate::SnapRect cRect = { currentScreenFrame.left, currentScreenFrame.top, currentScreenFrame.right, currentScreenFrame.bottom };
+		dRect = BPrivate::SnapZoneSolver::ProjectBarToScreen(cRect, dRect, sRect);
+	}
+	BPrivate::SnapRect wRect = BPrivate::SnapZoneSolver::ComputeUsableWorkArea(sRect, hasDeskbar, dRect);
+	return BRect(wRect.left, wRect.top, wRect.right, wRect.bottom);
+}
+
+
+static bool
+is_snap_target_window(const Window* window, bool checkFlags)
+{
+	if (window == NULL || window->IsOffscreenWindow()
+		|| window->Feel() != B_NORMAL_WINDOW_FEEL || !window->IsNormal())
+		return false;
+	if (!checkFlags)
+		return true;
+	static const uint32 kNoSnapFlags = B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_H_RESIZABLE | B_NOT_V_RESIZABLE;
+	return (window->Flags() & kNoSnapFlags) == 0 && !window->IsHidden();
+}
+
+
+static status_t
+lookup_snap_window_locked(int32 token, bool checkFlags,
+	const WindowList& allWindows, Window*& _window)
+{
+	PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
+	::ServerWindow* serverWindow = NULL;
+	Window* window = NULL;
+	if (BPrivate::gDefaultTokens.GetToken(token, B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+		|| serverWindow == NULL || (window = serverWindow->Window()) == NULL
+		|| !allWindows.HasWindow(window))
+		return B_BAD_VALUE;
+	if (!is_snap_target_window(window, checkFlags))
+		return B_NOT_ALLOWED;
+	_window = window;
+	return B_OK;
+}
+
+
+static void
+set_stack_pre_snap_frame(Window* window, const BRect* frame)
+{
+	WindowStack* stack = window->GetWindowStack();
+	int32 count = stack != NULL ? stack->CountWindows() : 1;
+	for (int32 s = 0; s < count; s++) {
+		Window* target = stack != NULL ? stack->WindowAt(s) : window;
+		if (target == NULL) continue;
+		if (frame != NULL) target->SetPreSnapFrame(*frame); else target->ClearPreSnapFrame();
+	}
+}
+
+
+bool
+Desktop::CanDragSnap(Window* window)
+{
+	AutoReadLocker _(fWindowLock);
+	return fCompositor.IsSet()
+		&& DesktopSettings(this).CompositedWindowSnapping()
+		&& !fStackAndTile.SATKeyPressed()
+		&& is_snap_target_window(window, true)
+		&& !fStackAndTile.IsTiledWindow(window);
+}
+
+
+void
+Desktop::_ApplySnapRect(Window* window, const BRect& outerTarget, int32 zone,
+	const BRect& workArea)
+{
+	BRect content = window->Frame();
+	BRect preSnap = window->HasPreSnapFrame() ? window->PreSnapFrame() : content;
+
+	BRegion fullRegion;
+	window->GetFullRegion(&fullRegion);
+	BRect outer = fullRegion.Frame();
+	BPrivate::SnapDecorInsets insets = {
+		outer.IsValid() ? max_c(0.0f, content.left - outer.left) : 0.0f,
+		outer.IsValid() ? max_c(0.0f, content.top - outer.top) : 0.0f,
+		outer.IsValid() ? max_c(0.0f, outer.right - content.right) : 0.0f,
+		outer.IsValid() ? max_c(0.0f, outer.bottom - content.bottom) : 0.0f
+	};
+
+	WindowStack* stack = window->GetWindowStack();
+	int32 count = stack != NULL ? stack->CountWindows() : 1;
+	int32 minW = 0, maxW = 32768, minH = 0, maxH = 32768;
+	for (int32 s = 0; s < count; s++) {
+		Window* target = stack != NULL ? stack->WindowAt(s) : window;
+		if (target == NULL) continue;
+		int32 tMinW = 0, tMaxW = 0, tMinH = 0, tMaxH = 0;
+		target->GetSizeLimits(&tMinW, &tMaxW, &tMinH, &tMaxH);
+		minW = max_c(minW, tMinW); minH = max_c(minH, tMinH);
+		if (tMaxW > 0) maxW = min_c(maxW, tMaxW);
+		if (tMaxH > 0) maxH = min_c(maxH, tMaxH);
+	}
+	if (maxW < minW) maxW = minW;
+	if (maxH < minH) maxH = minH;
+	BPrivate::SnapSizeLimits limits = { (float)minW, (float)maxW, (float)minH, (float)maxH };
+	BPrivate::SnapRect wRect = { workArea.left, workArea.top, workArea.right, workArea.bottom };
+	float targetL, targetT, targetW, targetH;
+	if (zone != BPrivate::kSnapNone) {
+		BPrivate::SnapRect target = BPrivate::SnapZoneSolver::ComputeSnapContentRect(
+			(BPrivate::SnapZone)zone, wRect, insets, limits, 0.0f);
+		targetL = target.left; targetT = target.top;
+		targetW = target.Width(); targetH = target.Height();
+	} else {
+		BPrivate::SnapRect rawOuter = { outerTarget.left, outerTarget.top, outerTarget.right, outerTarget.bottom };
+		BPrivate::SnapRect clamped = BPrivate::SnapZoneSolver::ClampOuterRectToWorkArea(rawOuter, wRect);
+		targetW = max_c(40.0f, clamped.Width() - insets.left - insets.right);
+		targetH = max_c(40.0f, clamped.Height() - insets.top - insets.bottom);
+		BPrivate::SnapZoneSolver::ClampSizeLimits(targetW, targetH, limits);
+		BPrivate::SnapRect fit = { clamped.left, clamped.top, clamped.left + targetW + insets.left + insets.right, clamped.top + targetH + insets.top + insets.bottom };
+		clamped = BPrivate::SnapZoneSolver::ClampOuterRectToWorkArea(fit, wRect);
+		targetL = clamped.left + insets.left; targetT = clamped.top + insets.top;
+	}
+
+	float dx = floorf(targetL - content.left), dy = floorf(targetT - content.top);
+	float dw = floorf(targetW - content.Width()), dh = floorf(targetH - content.Height());
+	if (dx != 0.0f || dy != 0.0f) MoveWindowBy(window, dx, dy);
+	if (dw != 0.0f || dh != 0.0f) ResizeWindowBy(window, dw, dh);
+	set_stack_pre_snap_frame(window, &preSnap);
+
+	if (!window->InWorkspace(fCurrentWorkspace)) {
+		BPoint pos = window->Frame().LeftTop();
+		for (int32 w = 0; w < count; w++) {
+			Window* target = stack != NULL ? stack->WindowAt(w) : window;
+			if (target == NULL) continue;
+			for (int32 i = 0; i < kMaxWorkspaces; i++) {
+				if (target->InWorkspace(i)) target->Anchor(i).position = pos;
+			}
+		}
+	}
+}
+
+
+void
+Desktop::SnapWindowToZone(Window* window, int32 zone)
+{
+	if (window == NULL || zone == BPrivate::kSnapNone)
+		return;
+
+	BRect workArea = UsableWorkArea(window);
+
+	AutoWriteLocker _(fWindowLock);
+	if (!fCompositor.IsSet() || fStackAndTile.SATKeyPressed()
+		|| !is_snap_target_window(window, true)
+		|| fStackAndTile.IsTiledWindow(window)) {
+		return;
+	}
+
+	_ApplySnapRect(window, BRect(), zone, workArea);
+}
+
+
+void
+Desktop::RestorePreSnapWindow(Window* window, float pointerX, float grabRatio)
+{
+	if (window == NULL)
+		return;
+
+	BRect workArea = UsableWorkArea(window);
+
+	AutoWriteLocker _(fWindowLock);
+	if (!window->HasPreSnapFrame() || !is_snap_target_window(window, true))
+		return;
+
+	BRect cur = window->Frame();
+	BRect pre = window->PreSnapFrame();
+	set_stack_pre_snap_frame(window, NULL);
+
+	BPrivate::SnapRect curR = { cur.left, cur.top, cur.right, cur.bottom };
+	BPrivate::SnapRect preR = { pre.left, pre.top, pre.right, pre.bottom };
+	BPrivate::SnapRect workR = { workArea.left, workArea.top,
+		workArea.right, workArea.bottom };
+	BPrivate::SnapRect restored = BPrivate::SnapZoneSolver::ComputeUnsnapContentRect(
+		curR, preR, pointerX, workR, grabRatio);
+
+	float dx = floorf(restored.left - cur.left);
+	float dw = floorf(restored.Width() - cur.Width());
+	float dh = floorf(restored.Height() - cur.Height());
+
+	if (dx != 0.0f)
+		MoveWindowBy(window, dx, 0.0f);
+	if (dw != 0.0f || dh != 0.0f)
+		ResizeWindowBy(window, dw, dh);
+}
+
+
+status_t
+Desktop::SetWindowWorkspacesByToken(int32 windowToken, uint32 workspaces)
+{
+	if (workspaces == 0) return B_BAD_VALUE;
+	AutoWriteLocker _(fWindowLock);
+	Window* window = NULL;
+	status_t status = lookup_snap_window_locked(windowToken, false, fAllWindows, window);
+	if (status == B_OK) SetWindowWorkspaces(window, workspaces);
+	return status;
+}
+
+
+status_t
+Desktop::SnapWindowByToken(int32 windowToken, const BRect& outerFrame)
+{
+	if (!isfinite(outerFrame.left) || !isfinite(outerFrame.top)
+		|| !isfinite(outerFrame.right) || !isfinite(outerFrame.bottom)
+		|| !outerFrame.IsValid() || outerFrame.Width() < 40.0f || outerFrame.Height() < 40.0f
+		|| outerFrame.Width() > 32768.0f || outerFrame.Height() > 32768.0f)
+		return B_BAD_VALUE;
+
+	int32 targetWorkspace = -1;
+	{
+		AutoReadLocker _(fWindowLock);
+		Window* window = NULL;
+		status_t status = lookup_snap_window_locked(windowToken, true, fAllWindows, window);
+		if (status != B_OK) return status;
+		if (!window->InWorkspace(fCurrentWorkspace)) {
+			for (int32 i = 0; i < kMaxWorkspaces; i++) {
+				if (window->InWorkspace(i)) { targetWorkspace = i; break; }
+			}
+		}
+	}
+
+	BRect workArea = UsableWorkArea(NULL, NULL, targetWorkspace);
+	AutoWriteLocker _(fWindowLock);
+	Window* window = NULL;
+	status_t status = lookup_snap_window_locked(windowToken, true, fAllWindows, window);
+	if (status != B_OK) return status;
+	if (fStackAndTile.IsTiledWindow(window)) return B_NOT_ALLOWED;
+	_ApplySnapRect(window, outerFrame, BPrivate::kSnapNone, workArea);
+	return B_OK;
 }
 
 
@@ -1966,6 +2234,7 @@ Desktop::ResizeWindowBy(Window* window, float x, float y)
 	Window* topWindow = window->TopLayerStackWindow();
 	if (topWindow)
 		window = topWindow;
+	set_stack_pre_snap_frame(window, NULL);
 
 	if (!window->IsVisible()) {
 		window->ResizeBy((int32)x, (int32)y, NULL);
@@ -2172,6 +2441,8 @@ Desktop::RemoveWindow(Window *window)
 	_ChangeWindowWorkspaces(window, window->Workspaces(), 0);
 
 	NotifyWindowRemoved(window);
+	if (fCompositor.IsSet())
+		fCompositor->ClearSnapPreview(window);
 
 	UnlockAllWindows();
 

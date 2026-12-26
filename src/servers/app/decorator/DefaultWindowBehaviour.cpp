@@ -20,6 +20,7 @@
 #include <math.h>
 
 #include <PortLink.h>
+#include <SnapZoneSolver.h>
 #include <WindowPrivate.h>
 
 #include "AppServer.h"
@@ -222,7 +223,13 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 		MouseTrackingState(behavior, where, activateOnMouseUp,
 			minimizeCheckOnMouseUp),
 		fSeeThrough(false),
-		fWobbling(false)
+		fWobbling(false),
+		fStartWhere(where),
+		fDragMovedDistance(0.0f),
+		fLeftInitialZone(false),
+		fSnapZone(BPrivate::kSnapNone),
+		fSnapPullDistance(0.0f),
+		fRestoredFromSnap(false)
 	{
 	}
 
@@ -233,6 +240,12 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 		if (fWobbling) {
 			if (Compositor* compositor = fDesktop->GetCompositor())
 				compositor->ReleaseWobble(fWindow);
+		}
+		if (Compositor* compositor = fDesktop->GetCompositor())
+			compositor->ClearSnapPreview();
+		if (nextState == NULL && fSnapZone != BPrivate::kSnapNone
+			&& fDesktop->CanDragSnap(fWindow)) {
+			fDesktop->SnapWindowToZone(fWindow, (int32)fSnapZone);
 		}
 	}
 
@@ -282,13 +295,78 @@ struct DefaultWindowBehaviour::DragState : MouseTrackingState {
 						settings.CompositedWobbliness(), &oldLeftTop);
 				}
 			}
+
+			if (fDesktop->CanDragSnap(fWindow)) {
+				fDragMovedDistance += sqrtf(delta.x * delta.x + delta.y * delta.y);
+				BPoint pointer = fLastMousePosition + delta;
+				if (!fRestoredFromSnap && fWindow->HasPreSnapFrame()
+					&& BPrivate::SnapZoneSolver::StepPullAwayDistance(
+						fSnapPullDistance, delta.x, delta.y)) {
+					fRestoredFromSnap = true;
+					float w = fWindow->Frame().Width();
+					float ratio = w > 0.0f ? (pointer.x - fWindow->Frame().left) / w : 0.5f;
+					fDesktop->RestorePreSnapWindow(fWindow, pointer.x, ratio);
+				}
+
+				BRect screenFrame;
+				BRect workArea = fDesktop->UsableWorkArea(fWindow, &screenFrame);
+				BPrivate::SnapRect sRect = { screenFrame.left, screenFrame.top,
+					screenFrame.right, screenFrame.bottom };
+				BPrivate::SnapZone startZone
+					= BPrivate::SnapZoneSolver::DetectDragZone(
+						fStartWhere.x, fStartWhere.y, sRect);
+				BPrivate::SnapZone detected
+					= BPrivate::SnapZoneSolver::DetectDragZone(
+						pointer.x, pointer.y, sRect);
+				if (detected == BPrivate::kSnapNone)
+					fLeftInitialZone = true;
+
+				BPrivate::SnapZone nextZone
+					= (fDragMovedDistance >= 8.0f
+						&& (fLeftInitialZone || startZone == BPrivate::kSnapNone))
+					? detected : BPrivate::kSnapNone;
+
+				if (nextZone != fSnapZone) {
+					fSnapZone = nextZone;
+					if (fSnapZone != BPrivate::kSnapNone)
+						fSnapPullDistance = 0.0f;
+					Compositor* compositor = fDesktop->GetCompositor();
+					if (compositor != NULL) {
+						if (fSnapZone != BPrivate::kSnapNone) {
+							BPrivate::SnapRect wRect = { workArea.left,
+								workArea.top, workArea.right, workArea.bottom };
+							BPrivate::SnapRect preview
+								= BPrivate::SnapZoneSolver::ComputeSnapOuterRect(
+									fSnapZone, wRect, 6.0f);
+							rgb_color accent = DesktopSettings(fDesktop).UIColor(
+								B_CONTROL_HIGHLIGHT_COLOR);
+							compositor->SetSnapPreview(fWindow,
+								BRect(preview.left, preview.top,
+									preview.right, preview.bottom),
+								accent);
+						} else {
+							compositor->ClearSnapPreview();
+						}
+					}
+				}
+			} else if (fSnapZone != BPrivate::kSnapNone) {
+				fSnapZone = BPrivate::kSnapNone;
+				if (Compositor* compositor = fDesktop->GetCompositor())
+					compositor->ClearSnapPreview();
+			}
 		} else
 			delta = BPoint(0, 0);
 	}
 
 private:
-	bool	fSeeThrough;
-	bool	fWobbling;
+	bool				fSeeThrough;
+	bool				fWobbling;
+	BPoint				fStartWhere;
+	float				fDragMovedDistance;
+	bool				fLeftInitialZone;
+	BPrivate::SnapZone	fSnapZone;
+	float				fSnapPullDistance;
+	bool				fRestoredFromSnap;
 };
 
 

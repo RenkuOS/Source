@@ -149,7 +149,9 @@ Window::Window(const BRect& frame, const char *name,
 	fHeldSince(0),
 	fHeldFrame(0),
 	fDeferredUpdate(kNoUpdateDeferred),
-	fUpdateFrame(0)
+	fUpdateFrame(0),
+	fHasPreSnapFrame(false),
+	fPreSnapFrame()
 {
 	_InitWindowStack();
 
