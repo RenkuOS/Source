@@ -344,7 +344,9 @@ BArchivable::Archive(BMessage* into, bool deep) const
 BArchivable*
 BArchivable::Instantiate(BMessage* from)
 {
-	debugger("Can't create a plain BArchivable object");
+	// An archive comes from anywhere (a replicant dropped on a shelf, a
+	// scripting message), so a bad one must not stop the program.
+	syslog(LOG_ERR, "Can't create a plain BArchivable object");
 	return NULL;
 }
 
