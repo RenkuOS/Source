@@ -16,5 +16,5 @@ gcc -O2 -Wall -Wextra -fPIC -shared -DTLS_FAILED_LOAD_MISSING "$module" \
 	-o libtfl_bad.so -L. -ltfl_dep
 gcc -O2 -Wall -Wextra "$source_dir/tls_failed_load_test.c" \
 	-o tls_failed_load_test
-LIBRARY_PATH=.:${LIBRARY_PATH:-} ./tls_failed_load_test ./libtfl_pre.so \
+LIBRARY_PATH=.:${LIBRARY_PATH:-%A/lib:/boot/system/lib} ./tls_failed_load_test ./libtfl_pre.so \
 	./libtfl_bad.so ./libtfl_good.so
