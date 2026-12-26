@@ -288,15 +288,65 @@ STATIC_FUNCTION(debug_exception_entry):
 FUNCTION_END(debug_exception_entry)
 
 
-// Every return to userland with IRET goes through this one instruction, with
-// the user GS base already swapped in. IRET loads CS and SS from the frame,
-// and they may be selectors of the team's LDT that another thread has
-// rewritten since they were checked, into a segment the register cannot hold,
-// or the code segment's limit may now be below RIP. IRET then raises #GP in
-// kernel mode; intr_bottom recognizes that by this address, see
-// .Lbad_user_iret.
+// Every return to userland with IRET goes through here, with the user GS base
+// already swapped in, and IRET is one of two instructions: this one, or the
+// one of x86_64_espfix_iret for a stack segment of the LDT. IRET loads CS and
+// SS from the frame, and they may be selectors of the team's LDT that another
+// thread has rewritten since they were checked, into a segment the register
+// cannot hold, or the code segment's limit may now be below RIP. IRET then
+// raises #GP in kernel mode; intr_bottom recognizes that by the two
+// addresses, see .Lbad_user_iret.
 SYMBOL(x86_64_user_iret):
+	testb	$4, 32(%rsp)		// SS
+	jnz		x86_64_espfix_iret
+SYMBOL(x86_64_user_iretq):
 	iretq
+
+
+/*!	IRET to userland with a stack segment of the team's LDT, from
+	x86_64_user_iret.
+
+	IRET to a 16-bit stack segment loads only bits 0-15 of RSP: the others
+	keep those of the stack pointer IRET ran on. On the kernel stack they would
+	show userland where it is. So IRET runs on this CPU's espfix stack, a page
+	mapped at an address for every value of bits 16-31 (espfix.cpp): the
+	frame is copied to the one whose bits 16-31 are the user RSP's. Bits 32-63
+	are those of the espfix region, which holds nothing else. A 32-bit stack
+	segment of the LDT takes the same way: the entry may have become a 16-bit
+	one since SS was checked.
+*/
+FUNCTION(x86_64_espfix_iret):
+	swapgs
+	push	%rax
+	push	%rdi
+	// The IRET frame is at 16(%rsp): RIP, CS, RFLAGS, RSP, SS.
+	movq	%gs:0, %rax
+	movq	THREAD_cpu(%rax), %rax
+	movq	CPU_ENT_espfix_stack(%rax), %rdi
+	movl	40(%rsp), %eax
+	andl	$0xffff0000, %eax
+	addq	%rax, %rdi
+	movq	16(%rsp), %rax
+	movq	%rax, 0(%rdi)
+	movq	24(%rsp), %rax
+	movq	%rax, 8(%rdi)
+	movq	32(%rsp), %rax
+	movq	%rax, 16(%rdi)
+	movq	40(%rsp), %rax
+	movq	%rax, 24(%rdi)
+	movq	48(%rsp), %rax
+	movq	%rax, 32(%rdi)
+	movq	8(%rsp), %rax
+	movq	%rax, -8(%rdi)
+	movq	(%rsp), %rax
+	movq	%rax, -16(%rdi)
+	leaq	-16(%rdi), %rsp
+	pop		%rdi
+	pop		%rax
+	swapgs
+SYMBOL(x86_64_espfix_iretq):
+	iretq
+FUNCTION_END(x86_64_espfix_iret)
 
 
 // Common interrupt handling code.
@@ -305,7 +355,9 @@ STATIC_FUNCTION(intr_bottom):
 	testl	$3, 24(%rsp)
 	jnz		intr_bottom_user
 
-	cmpq	$x86_64_user_iret, 16(%rsp)
+	cmpq	$x86_64_user_iretq, 16(%rsp)
+	je		.Lbad_user_iret
+	cmpq	$x86_64_espfix_iretq, 16(%rsp)
 	je		.Lbad_user_iret
 
 	// Push the rest of the interrupt frame to the stack.
@@ -373,7 +425,8 @@ STATIC_FUNCTION(intr_bottom):
 	andq	$~15, %rax
 	subq	$40, %rax
 	movq	56(%rsp), %rcx
-	// The new place is above the old one, or the same: copy from the top.
+	// The new place is above the old one, the same, or (after a fault in
+	// x86_64_espfix_iret) in another region: copying from the top is safe.
 	pushq	32(%rcx)
 	popq	32(%rax)
 	pushq	24(%rcx)

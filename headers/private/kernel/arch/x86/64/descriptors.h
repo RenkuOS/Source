@@ -96,6 +96,8 @@ unsigned x86_64_set_user_tls_segment_base(int cpu, addr_t base);
 void x86_64_set_ldt(int cpu, const uint64* ldt);
 	// Loads the local descriptor table \a ldt (NULL: none) on the current CPU,
 	// whose index is \a cpu. Interrupts must be disabled.
+void x86_64_espfix_init();
+	// Maps the stacks x86_64_espfix_iret uses, see espfix.cpp.
 
 
 #endif	/* _ASSEMBLER */

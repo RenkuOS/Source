@@ -227,9 +227,9 @@ load_user_gs(Thread* thread)
 /*!	Returns whether \a value may be an entry of a team's LDT: a present code
 	or data segment of DPL 3, as Linux's modify_ldt() allows them: code of
 	16 or 32 bits, readable or execute-only, but neither conforming nor
-	64-bit; data read-only or writable, expanding up or down, of 32 bits, or
-	of 16 bits when read-only. Any base and limit: a descriptor holds a 32-bit
-	base, so the segment stays within the low 4 GB, which is userland.
+	64-bit; data read-only or writable, expanding up or down, of 16 or 32
+	bits. Any base and limit: a descriptor holds a 32-bit base, so the
+	segment stays within the low 4 GB, which is userland.
 
 	A not-present segment would raise #NP when loaded, which the kernel does
 	not handle, and a system segment could be a gate into the kernel. An
@@ -238,9 +238,9 @@ load_user_gs(Thread* thread)
 	segment, and LSL, LAR, VERR and VERW fail on it.
 
 	A writable 16-bit data segment can be a stack, and IRET to a 16-bit stack
-	segment restores only the low 16 bits of ESP, leaving bits of the kernel
-	stack pointer in the rest. Until the kernel works around that, they are
-	refused; this is the one place that decides it.
+	segment restores only the low 16 bits of ESP, leaving the other bits of
+	the stack pointer it ran on. IRET to a stack segment of the LDT runs on an
+	espfix stack for that, see x86_64_espfix_iret (interrupts.S).
 
 	An entry can be set again to any of these at any time, while threads
 	hold its selector in a segment register. The kernel never relies on an
@@ -266,8 +266,7 @@ is_valid_ldt_descriptor(uint64 value)
 	if ((descriptor.type & DT_CODE_EXECUTE_ONLY) != 0)
 		return (descriptor.type & DT_CODE_CONFORM) != DT_CODE_CONFORM;
 
-	return descriptor.d_b == 1
-		|| (descriptor.type & DT_DATA_WRITEABLE) == 0;
+	return true;
 }
 
 
@@ -369,8 +368,7 @@ is_valid_user_code(Thread* thread, uint16 cs, uint64 ip)
 
 
 /*!	Returns whether a thread may return with \a ss: the user data segment, or
-	a writable data segment of the team's LDT with RPL 3 (never a 16-bit one,
-	see is_valid_ldt_descriptor()).
+	a writable data segment of the team's LDT with RPL 3, of 16 or 32 bits.
 */
 static bool
 is_valid_user_stack_selector(Thread* thread, uint16 ss)

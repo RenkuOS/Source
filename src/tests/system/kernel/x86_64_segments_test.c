@@ -884,7 +884,6 @@ test_ldt_calls(void)
 		{ "a conforming code segment", 0xe, 1, 3, 1, 0, 1 },
 		{ "a DPL 0 segment", 2, 1, 0, 1, 0, 1 },
 		{ "a segment not present", 2, 1, 3, 0, 0, 1 },
-		{ "a 16-bit writable segment", 2, 1, 3, 1, 0, 0 },
 		{ "a system segment", 2, 0, 3, 1, 0, 1 },
 		{ "a 64-bit segment", 2, 1, 3, 1, 1, 0 },
 	};
