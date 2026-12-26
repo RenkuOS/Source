@@ -157,6 +157,7 @@ public:
 			DoublyLinkedListLink<Volume> fMountedLink;
 
 private:
+			status_t		_MountFailed(status_t status);
 			status_t		_EraseUnusedBootBlock();
 
 protected:

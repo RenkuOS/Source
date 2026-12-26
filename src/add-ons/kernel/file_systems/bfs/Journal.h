@@ -39,6 +39,7 @@ public:
 								bool alreadyLocked = false);
 			status_t		FlushLogAndBlocks();
 			status_t		FlushLogAndLockJournal();
+			void			AbortUnwrittenChanges();
 
 			Volume*			GetVolume() const { return fVolume; }
 			int32			TransactionID() const { return fTransactionID; }
