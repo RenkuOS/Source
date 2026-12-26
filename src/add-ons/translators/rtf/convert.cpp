@@ -367,6 +367,9 @@ TextOutput::FlattenedRunArray(int32 &_size)
 
 	free(array);
 
+	if (flattenedRunArray == NULL)
+		throw (status_t)B_NO_MEMORY;
+
 	return flattenedRunArray;
 }
 
