@@ -1359,7 +1359,7 @@ MemoryManager::_AllocateArea(uint32 flags, Area*& _area)
 		vmArea = VMAreas::Lookup(areaID);
 		vmArea->protection = B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA;
 		status_t error = _MapChunk(vmArea, (addr_t)area, kAreaAdminSize,
-			pagesNeededToMap, flags);
+			pagesNeededToMap * B_PAGE_SIZE, flags);
 		if (error != B_OK) {
 			delete_area(areaID);
 			mutex_lock(&sLock);
@@ -1385,7 +1385,10 @@ MemoryManager::_AllocateArea(uint32 flags, Area*& _area)
 
 	// init the area structure
 	area->vmArea = vmArea;
-	area->reserved_memory_for_mapping = pagesNeededToMap * B_PAGE_SIZE;
+	// _MapChunk() reserved this for the administrative structure, which
+	// stays mapped, and for mapping the area; _FreeArea() unreserves it.
+	area->reserved_memory_for_mapping = vmArea != NULL
+		? kAreaAdminSize + pagesNeededToMap * B_PAGE_SIZE : 0;
 	area->usedMetaChunkCount = 0;
 	area->fullyMapped = vmArea == NULL;
 
@@ -1503,7 +1506,7 @@ MemoryManager::_MapChunk(VMArea* vmArea, addr_t address, size_t size,
 	int priority = (flags & CACHE_PRIORITY_VIP) != 0
 		? VM_PRIORITY_VIP : VM_PRIORITY_SYSTEM;
 	size_t reservedMemory = size + reserveAdditionalMemory;
-	status_t error = vm_try_reserve_memory(size, priority,
+	status_t error = vm_try_reserve_memory(reservedMemory, priority,
 		(flags & CACHE_DONT_WAIT_FOR_MEMORY) != 0 ? 0 : 1000000);
 	if (error != B_OK)
 		return error;
