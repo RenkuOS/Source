@@ -212,3 +212,17 @@ framebuffer_accelerant_retrace_semaphore()
 	return -1;
 }
 
+
+status_t
+framebuffer_suspend(void)
+{
+	return B_OK;
+}
+
+
+status_t
+framebuffer_resume(void)
+{
+	return B_OK;
+}
+

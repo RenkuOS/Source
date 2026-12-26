@@ -25,6 +25,7 @@ class StringRemoveTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Remove_BeyondEnd);
 	CPPUNIT_TEST(Remove_ExceedsLength);
 	CPPUNIT_TEST(Remove_NegativeIndex);
+	CPPUNIT_TEST(Remove_NegativeIndexBeforeBlock);
 	CPPUNIT_TEST(RemoveFirst_BString_Match);
 	CPPUNIT_TEST(RemoveFirst_BString_NoMatch);
 	CPPUNIT_TEST(RemoveLast_BString_Match);
@@ -122,6 +123,23 @@ public:
 		BString string1("a String");
 		string1.Remove(-3, 5);
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(string1.String(), "ing"));
+		CPPUNIT_ASSERT_EQUAL(3, string1.Length());
+	}
+
+	// A negative offset is treated as 0. The string's malloc() block is
+	// exactly 4096 bytes, so with MALLOC_DEBUG=g (the guarded heap) it
+	// starts on a page boundary and a write before it faults.
+	void Remove_NegativeIndexBeforeBlock()
+	{
+		char buffer[4087];
+		memset(buffer, 'x', sizeof(buffer));
+		BString string1(buffer, sizeof(buffer));
+		string1.Remove(-20, 25);
+		CPPUNIT_ASSERT_EQUAL((int32)sizeof(buffer) - 25, string1.Length());
+
+		BString string2("a String");
+		string2.Remove(-20, 25);
+		CPPUNIT_ASSERT_EQUAL(0, string2.Length());
 	}
 
 	void RemoveFirst_BString_Match()

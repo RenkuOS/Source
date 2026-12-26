@@ -6,12 +6,43 @@
 
 #include <Looper.h>
 #include <Messenger.h>
+#include <OS.h>
+
+#include <new>
 
 #include "common.h"
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
+
+
+// A looper whose memory is unmapped when it is deleted, so that any use of
+// it after that crashes at once instead of reading freed heap memory.
+class UnmappedOnDeleteLooper : public BLooper {
+public:
+	UnmappedOnDeleteLooper()
+		:
+		BLooper("unmapped on delete", B_REAL_TIME_DISPLAY_PRIORITY)
+	{
+	}
+
+	static void* operator new(size_t size)
+	{
+		void* address;
+		size = (size + B_PAGE_SIZE - 1) / B_PAGE_SIZE * B_PAGE_SIZE;
+		if (create_area("looper", &address, B_ANY_ADDRESS, size, B_NO_LOCK,
+				B_READ_AREA | B_WRITE_AREA) < 0) {
+			throw std::bad_alloc();
+		}
+		return address;
+	}
+
+	static void operator delete(void* address)
+	{
+		delete_area(area_for(address));
+	}
+};
 
 
 class LooperTest : public CppUnit::TestFixture {
@@ -23,6 +54,7 @@ class LooperTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(DeleteRunning_Run_Debugger);
 	CPPUNIT_TEST(Unlocked_Quit_Error);
 	CPPUNIT_TEST(ViaMessage_Quit_Succeeds);
+	CPPUNIT_TEST(QuitRequestedQueued_QuitFromOtherThread_Succeeds);
 	CPPUNIT_TEST(Looper_Sizeof_MatchR5);
 	CPPUNIT_TEST(EmptyLooper_Perform_ReturnsNameNotFound);
 	CPPUNIT_TEST_SUITE_END();
@@ -106,6 +138,25 @@ public:
 
 		BMessage reply;
 		BMessenger(looper).SendMessage(B_QUIT_REQUESTED, &reply);
+	}
+
+	/**
+		Quit()
+		@case		Called from another thread while a B_QUIT_REQUESTED is
+					waiting in the queue, so that the looper may quit and
+					delete itself as soon as Quit() unlocks it
+		@results	Quit() doesn't touch the deleted looper; the looper's
+					memory is unmapped when it is deleted, so it would crash
+	 */
+	void QuitRequestedQueued_QuitFromOtherThread_Succeeds()
+	{
+		for (int i = 0; i < 200; i++) {
+			BLooper* looper = new UnmappedOnDeleteLooper;
+			looper->Run();
+			looper->Lock();
+			looper->PostMessage(B_QUIT_REQUESTED);
+			looper->Quit();
+		}
 	}
 
 	void Looper_Sizeof_MatchR5()

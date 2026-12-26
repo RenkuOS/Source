@@ -105,6 +105,7 @@ class ArchivableTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Archive_ValidArchiveShallow_ReturnsOk);
 	CPPUNIT_TEST(Archive_NullArchiveDeep_ReturnsBadValue);
 	CPPUNIT_TEST(Archive_ValidArchiveDeep_ReturnsOk);
+	CPPUNIT_TEST(Instantiate_PlainArchivable_ReturnsNull);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -144,6 +145,16 @@ public:
 		const char* name;
 		CPPUNIT_ASSERT_EQUAL(B_OK, storage.FindString("class", &name));
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(name, "BArchivable"));
+	}
+
+	void Instantiate_PlainArchivable_ReturnsNull()
+	{
+		// Any team can send such an archive to a BShelf; it must fail
+		// without calling debugger().
+		BMessage archive;
+		archive.AddString("class", "BArchivable");
+		CPPUNIT_ASSERT(BArchivable::Instantiate(&archive) == NULL);
+		CPPUNIT_ASSERT(instantiate_object(&archive) == NULL);
 	}
 };
 

@@ -373,7 +373,7 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	agp_gart@x86,x86_64
 	ata
 	hyperv@x86,x86_64,arm64
-	i2c@x86,x86_64,riscv64
+	i2c@x86,x86_64,arm,riscv64
 	isa@x86,x86_64
 	mmc
 	scsi
@@ -421,7 +421,7 @@ SEARCH on <user-first-login>first_login
 AddFilesToHaikuImage home config settings : <user-first-login>first_login ;
 
 local etcDir = [ FDirName $(HAIKU_TOP) data etc ] ;
-local etcFiles = inputrc profile ;
+local etcFiles = inputrc os-release profile ;
 etcFiles = $(etcFiles:G=etc) ;
 SEARCH on $(etcFiles) = $(etcDir) ;
 AddFilesToHaikuImage system settings etc : $(etcFiles) ;

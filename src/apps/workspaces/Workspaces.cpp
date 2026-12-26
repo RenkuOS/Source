@@ -22,6 +22,7 @@
 #include <FindDirectory.h>
 #include <Locale.h>
 #include <MenuItem.h>
+#include <Messenger.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Roster.h>
@@ -56,6 +57,7 @@ static const uint32 kMsgToggleAutoRaise = 'tgAR';
 static const uint32 kMsgToggleAlwaysOnTop = 'tgAT';
 static const uint32 kMsgToggleLiveInDeskbar = 'tgDb';
 static const uint32 kMsgToggleSwitchOnWheel = 'tgWh';
+static const uint32 kMsgGetLayout = 'gLay';
 
 
 extern "C" _EXPORT BView* instantiate_deskbar_item(float maxWidth,
@@ -193,6 +195,7 @@ class WorkspacesApp : public BApplication {
 
 		virtual void AboutRequested();
 		virtual void ArgvReceived(int32 argc, char **argv);
+		virtual void MessageReceived(BMessage* message);
 		virtual void ReadyToRun();
 
 		void Usage(const char *programName);
@@ -1101,6 +1104,29 @@ WorkspacesApp::ArgvReceived(int32 argc, char **argv)
 
 
 void
+WorkspacesApp::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case kMsgGetLayout:
+		{
+			// "Workspaces -i" while we are running, see main()
+			uint32 columns, rows;
+			BPrivate::get_workspaces_layout(&columns, &rows);
+			BMessage reply(B_REPLY);
+			reply.AddUInt32("columns", columns);
+			reply.AddUInt32("rows", rows);
+			message->SendReply(&reply);
+			break;
+		}
+
+		default:
+			BApplication::MessageReceived(message);
+			break;
+	}
+}
+
+
+void
 WorkspacesApp::ReadyToRun()
 {
 	fWindow->Show();
@@ -1150,6 +1176,26 @@ instantiate_deskbar_item(float maxWidth, float maxHeight)
 int
 main(int argc, char **argv)
 {
+	// A running instance prints forwarded requests to its own stdout.
+	// Handle a standalone layout query here so the caller gets the answer.
+	if (argc == 2 && strcmp(argv[1], "-i") == 0) {
+		BMessenger runningApp(kSignature);
+		if (runningApp.IsValid()) {
+			BMessage request(kMsgGetLayout);
+			BMessage reply;
+			uint32 columns, rows;
+			const bigtime_t timeout = 2000000;
+			if (runningApp.SendMessage(&request, &reply, timeout, timeout) != B_OK
+				|| reply.FindUInt32("columns", &columns) != B_OK
+				|| reply.FindUInt32("rows", &rows) != B_OK) {
+				fprintf(stderr, "Could not get the layout from the running Workspaces.\n");
+				return 1;
+			}
+			printf("layout (columns,rows): %" B_PRIu32 "x%" B_PRIu32 "\n", columns, rows);
+			return 0;
+		}
+	}
+
 	WorkspacesApp app;
 	app.Run();
 

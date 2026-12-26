@@ -47,6 +47,23 @@ public:
 			ReadLocker			ReadLock() { return ReadLocker(fLock); }
 			void				WriteLockInTransaction(Transaction& transaction);
 
+			// For fsync(): is the node open (a real fsync() always comes with
+			// an open descriptor), has file data been written to the device
+			// since the drive's cache was flushed for it? Every write counts
+			// up a generation; fsync() marks the generation it flushed for,
+			// only after the flush succeeded, so that a concurrent or failed
+			// fsync() does not hide data that is not on disk yet.
+			void				Opened() { atomic_add(&fOpenCount, 1); }
+			void				Closed() { atomic_add(&fOpenCount, -1); }
+			bool				IsOpen() { return atomic_get(&fOpenCount) > 0; }
+			void				SetDataWritten()
+									{ atomic_add(&fDataWritten, 1); }
+			int32				DataWritten()
+									{ return atomic_get(&fDataWritten); }
+			bool				DataSynced(int32 written)
+									{ return atomic_get(&fDataSynced) == written; }
+			void				SetDataSynced(int32 written);
+
 			recursive_lock&		SmallDataLock() { return fSmallDataLock; }
 
 			status_t			WriteBack(Transaction& transaction);
@@ -296,6 +313,11 @@ private:
 			bool				fCreatedInTransaction;
 				// published by a transaction that has not ended yet, see
 				// TransactionDone()
+			int32				fOpenCount;
+				// cookies from open(), create(), open_dir() and of attributes
+				// that are not freed yet
+			int32				fDataWritten;
+			int32				fDataSynced;
 
 			mutable recursive_lock fSmallDataLock;
 			SinglyLinkedList<AttributeIterator> fIterators;

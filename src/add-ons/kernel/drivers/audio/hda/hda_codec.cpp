@@ -1150,7 +1150,8 @@ hda_audio_group_build_output_tree(hda_audio_group* audioGroup, bool useMixer)
 		if (device != PIN_DEV_HEAD_PHONE_OUT
 			&& device != PIN_DEV_DIGITAL_OTHER_OUT
 			&& device != PIN_DEV_SPEAKER
-			&& device != PIN_DEV_LINE_OUT)
+			&& device != PIN_DEV_LINE_OUT
+			&& !(audioGroup->digital && device == PIN_DEV_SPDIF_OUT))
 			continue;
 		if (hda_widget_is_unused_pin(audioGroup, widget))
 			continue;
@@ -1449,28 +1450,50 @@ hda_codec_delete_audio_group(hda_audio_group* audioGroup)
 }
 
 
-/*!	Returns whether \a widget is a converter a stream can use: an analog
-	stereo audio output or input with at least one sample format. Digital
-	converters, such as the ones of HDMI and DisplayPort codecs, are not
-	supported.
+/*!	Returns whether \a widget is a converter a stream can use: a stereo
+	audio output or input with at least one sample format. Digital
+	converters, such as the ones of HDMI and DisplayPort codecs, are only
+	accepted when \a digital is \c true, and only in the output direction;
+	digital capture (S/PDIF in) remains unsupported.
 */
 static bool
-hda_widget_is_usable_converter(const hda_widget& widget)
+hda_widget_is_usable_converter(const hda_widget& widget, bool digital)
 {
-	return (widget.type == WT_AUDIO_OUTPUT || widget.type == WT_AUDIO_INPUT)
-		&& (widget.capabilities.audio
-			& (AUDIO_CAP_STEREO | AUDIO_CAP_DIGITAL)) == AUDIO_CAP_STEREO
-		&& widget.d.io.formats != 0;
+	if ((widget.capabilities.audio & AUDIO_CAP_STEREO) == 0
+		|| widget.d.io.formats == 0)
+		return false;
+
+	if ((widget.capabilities.audio & AUDIO_CAP_DIGITAL) != 0)
+		return digital && widget.type == WT_AUDIO_OUTPUT;
+
+	return widget.type == WT_AUDIO_OUTPUT || widget.type == WT_AUDIO_INPUT;
 }
 
 
-/*!	Returns whether \a audioGroup has a converter that a stream can use. */
+/*!	Returns whether \a audioGroup has a converter that a stream can use,
+	and sets its \c digital flag when only digital converters are present
+	and \a allowDigital is \c true, so that an HDMI/DisplayPort-only
+	function group (as found on graphics cards) is published instead of
+	skipped. Analog converters are preferred: a group with any usable
+	analog converter keeps its previous, analog-only behavior.
+*/
 static bool
-hda_audio_group_has_usable_converter(hda_audio_group* audioGroup)
+hda_audio_group_has_usable_converter(hda_audio_group* audioGroup,
+	bool allowDigital)
 {
 	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
-		if (hda_widget_is_usable_converter(audioGroup->widgets[i]))
+		if (hda_widget_is_usable_converter(audioGroup->widgets[i], false))
 			return true;
+	}
+
+	if (!allowDigital)
+		return false;
+
+	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
+		if (hda_widget_is_usable_converter(audioGroup->widgets[i], true)) {
+			audioGroup->digital = true;
+			return true;
+		}
 	}
 
 	return false;
@@ -1478,7 +1501,8 @@ hda_audio_group_has_usable_converter(hda_audio_group* audioGroup)
 
 
 static status_t
-hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
+hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID,
+	bool allowDigital)
 {
 	hda_audio_group* audioGroup = (hda_audio_group*)calloc(1,
 		sizeof(hda_audio_group));
@@ -1502,7 +1526,7 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 		goto err;
 
 	// Skip the group before touching its pins if no stream could use it
-	if (!hda_audio_group_has_usable_converter(audioGroup)) {
+	if (!hda_audio_group_has_usable_converter(audioGroup, allowDigital)) {
 		status = B_NOT_SUPPORTED;
 		goto err;
 	}
@@ -1654,7 +1678,7 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 		}
 
 		if (widget.type != type || (widget.flags & flags) == 0
-			|| !hda_widget_is_usable_converter(widget))
+			|| !hda_widget_is_usable_converter(widget, audioGroup->digital))
 			continue;
 
 		if (count == 0) {
@@ -1704,9 +1728,18 @@ hda_codec_delete(hda_codec* codec)
 }
 
 
+/*!	Creates the codec at \a codecAddress. When it has no usable audio group,
+	NULL is returned, and \a _allGroupsSkipped, if given, is set when that
+	was decided by hda_audio_group_has_usable_converter() alone -- the codec
+	answered everything, and recreating it with \a allowDigital set may
+	succeed.
+*/
 hda_codec*
-hda_codec_new(hda_controller* controller, uint32 codecAddress)
+hda_codec_new(hda_controller* controller, uint32 codecAddress,
+	bool allowDigital, bool* _allGroupsSkipped)
 {
+	if (_allGroupsSkipped != NULL)
+		*_allGroupsSkipped = false;
 	if (codecAddress > HDA_MAX_CODECS)
 		return NULL;
 
@@ -1792,19 +1825,26 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 		if ((functionResponse.groupType & FUNCTION_GROUP_NODETYPE_MASK)
 				== FUNCTION_GROUP_NODETYPE_AUDIO) {
 			// Found an Audio Function Group!
+			if (allowDigital && codec->num_audio_groups > 0) {
+				// One digital group is enough: a second playback stream
+				// would overwrite the published one's dispatch slot
+				continue;
+			}
+
 			if (response.subsystem == 0 && functionResponse.subsystem != 0) {
 				// Update our subsystem, and re-check quirks for this codec
 				codec->subsystem_id = functionResponse.subsystem;
 				hda_codec_get_quirks(codec);
 			}
 
-			status_t status = hda_codec_new_audio_group(codec, nodeID);
+			status_t status = hda_codec_new_audio_group(codec, nodeID,
+				allowDigital);
 			if (status == B_NOT_SUPPORTED) {
 				dprintf("hda: codec %" B_PRIu32 " (%04" B_PRIx16 ":%04"
 					B_PRIx16 "): audio function group %" B_PRIu32 " has no "
-					"analog stereo converter (HDMI/DisplayPort audio is not "
-					"supported), skipped\n", codecAddress,
-					response.vendor, response.device, nodeID);
+					"usable %sstereo converter, skipped\n", codecAddress,
+					response.vendor, response.device, nodeID,
+					allowDigital ? "" : "analog ");
 				skippedAudioGroups++;
 				continue;
 			}
@@ -1827,7 +1867,11 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 
 	if (codec->num_audio_groups == 0 && skippedAudioGroups > 0) {
 		// Nothing left to drive, and the unsolicited response handler expects
-		// an audio group
+		// an audio group. Only report a clean skip if every verb got its
+		// answer: parsing tolerates timeouts, but a response still in
+		// flight must not meet a re-created codec at this address.
+		if (_allGroupsSkipped != NULL)
+			*_allGroupsSkipped = !codec->verb_timeout;
 		goto err;
 	}
 

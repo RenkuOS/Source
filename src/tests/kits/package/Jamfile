@@ -3,6 +3,7 @@ SubDir HAIKU_TOP src tests kits package ;
 UsePrivateHeaders package ;
 
 SimpleTest make_repo : make_repo.cpp : package be ;
+SimpleTest make_unchecked_repo : make_unchecked_repo.cpp : package be ;
 
 SimpleTest hpkg_reader_test : hpkg_reader_test.cpp
 	: package be [ TargetLibstdc++ ] ;
@@ -12,3 +13,8 @@ SubDirHdrs $(HAIKU_TOP) src kits package ;
 
 SimpleTest fetch_file_job_test : fetch_file_job_test.cpp
 	: package be $(TARGET_NETWORK_LIBS) [ TargetLibstdc++ ] ;
+
+UsePrivateHeaders package ;
+UseHeaders [ FDirName $(HAIKU_TOP) src libs libsolv ] : true ;
+SimpleTest packagefs_version_order_test : packagefs_version_order_test.cpp
+	: [ MultiArchDefaultGristFiles libsolv.a ] package be ;

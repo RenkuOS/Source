@@ -10,9 +10,11 @@
 #include <CopyEngine.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <Directory.h>
@@ -220,7 +222,19 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 			destNode = &destDir;
 		} else if (S_ISREG(sourceStat.st_mode)) {
 			// create file
-			error = BDirectory().CreateFile(destPath, &destFile);
+			// Only the owner may open it until it has its final permissions:
+			// the source may be a file that others can't read.
+			int fd = open(destPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
+				S_IRUSR | S_IWUSR);
+			if (fd >= 0) {
+				// the umask may have removed permissions of the owner
+				fchmod(fd, S_IRUSR | S_IWUSR);
+				close(fd);
+				error = destFile.SetTo(destPath, B_READ_WRITE | O_NOFOLLOW);
+				if (error != B_OK)
+					unlink(destPath);
+			} else
+				error = errno;
 			if (error != B_OK) {
 				return _HandleEntryError(sourcePath, error,
 					"Failed to create file \"%s\": %s\n", destPath,
@@ -232,6 +246,7 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 			// copy file contents
 			error = _CopyFileData(sourcePath, sourceFile, destPath, destFile);
 			if (error != B_OK) {
+				unlink(destPath);
 				if (fController != NULL
 					&& fController->EntryFinished(sourcePath, error)) {
 					return B_OK;
@@ -268,15 +283,9 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 
 		// copy attributes (before setting the permissions!)
 		error = _CopyAttributes(sourcePath, *sourceNode, destPath, *destNode);
-		if (error != B_OK) {
-			if (fController != NULL
-				&& fController->EntryFinished(sourcePath, error)) {
-				return B_OK;
-			}
-			return error;
-		}
 
-		// set file owner, group, permissions, times
+		// set file owner, group, permissions, times (also if an attribute could
+		// not be copied, since the entry stays then)
 		destNode->SetOwner(sourceStat.st_uid);
 		destNode->SetGroup(sourceStat.st_gid);
 		destNode->SetPermissions(sourceStat.st_mode);
@@ -284,6 +293,14 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 			destNode->SetCreationTime(sourceStat.st_crtime);
 		#endif
 		destNode->SetModificationTime(sourceStat.st_mtime);
+
+		if (error != B_OK) {
+			if (fController != NULL
+				&& fController->EntryFinished(sourcePath, error)) {
+				return B_OK;
+			}
+			return error;
+		}
 	}
 
 	// the destination node is no longer needed

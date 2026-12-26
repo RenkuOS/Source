@@ -39,6 +39,7 @@
 #include <String.h>
 #include <StackOrHeapArray.h>
 
+#include <AppearanceTheme.h>
 #include <FontPrivate.h>
 #include <MessengerPrivate.h>
 #include <PrivateScreen.h>
@@ -3566,6 +3567,24 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_SET_DISPLAY_SUSPENDED:
+		{
+			STRACE(("ServerApp %s: AS_SET_DISPLAY_SUSPENDED\n", Signature()));
+			bool suspended = false;
+			link.Read<bool>(&suspended);
+
+			team_info teamInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_team_info(fClientTeam, &teamInfo) == B_OK
+				&& teamInfo.uid == 0) {
+				status = fDesktop->SetDisplaySuspended(suspended);
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_DPMS_STATE:
 		{
 			STRACE(("ServerApp %s: AS_GET_DPMS_STATE\n", Signature()));
@@ -4127,6 +4146,44 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				LockedDesktopSettings settings(fDesktop);
 				settings.SetCompositedLampEffect(lamp);
 			}
+			break;
+		}
+		case AS_GET_APPEARANCE_SETTINGS:
+		{
+			DesktopSettings settings(fDesktop);
+			appearance_mode mode = B_APPEARANCE_LIGHT;
+			rgb_color accent = BPrivate::AppearanceTheme::DefaultAccent();
+			appearance_schedule sched
+				= BPrivate::AppearanceTheme::DefaultSchedule();
+			settings.GetAppearanceSettings(&mode, &accent, &sched);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<int32>((int32)mode);
+			fLink.Attach<rgb_color>(accent);
+			fLink.Attach<uint8>(sched.dark_start_hour);
+			fLink.Attach<uint8>(sched.dark_end_hour);
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_APPEARANCE_SETTINGS:
+		{
+			uint32 mask = 0;
+			int32 rawMode = B_APPEARANCE_LIGHT;
+			rgb_color accent = BPrivate::AppearanceTheme::DefaultAccent();
+			appearance_schedule schedule
+				= BPrivate::AppearanceTheme::DefaultSchedule();
+
+			status_t status = B_BAD_VALUE;
+			if (link.Read<uint32>(&mask) == B_OK
+				&& link.Read<int32>(&rawMode) == B_OK
+				&& link.Read<rgb_color>(&accent) == B_OK
+				&& link.Read<uint8>(&schedule.dark_start_hour) == B_OK
+				&& link.Read<uint8>(&schedule.dark_end_hour) == B_OK) {
+				status = fDesktop->SetAppearanceSettings(mask,
+					(appearance_mode)rawMode, accent, schedule);
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
 			break;
 		}
 		case AS_GET_COMPOSITED_LAMP_EFFECT:

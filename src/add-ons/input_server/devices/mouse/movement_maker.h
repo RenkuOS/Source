@@ -107,6 +107,7 @@ private:
 			int32				fTapClicks;
 			int32				fTapFingers;
 			bool				fTapdragStarted;
+			bool				fPendingTapRelease;
 
 			bool				fValidEdgeMotion;
 			bigtime_t			fLastEdgeMotion;
@@ -117,6 +118,20 @@ private:
 			bigtime_t			fClickLastTime;
 			int32				fClickCount;
 			uint32				fButtonsState;
+
+			// Latched physical clickpad button & press/release anti-jitter
+			uint8				fLatchedClickButton;
+			uint8				fLastRawButtons;
+			uint8				fPrevPhysicalButtons;
+			bigtime_t			fClickStabilizeUntil;
+			int32				fClickStabilizeAccumX;
+			int32				fClickStabilizeAccumY;
+
+			// Two-finger scroll breakout deadzone for stationary 2-finger taps
+			bool				fTwoFingerScrollBrokenOut;
+			uint32				fScrollStartX;
+			uint32				fScrollStartY;
+			bool				fWasMultiFinger;
 };
 
 

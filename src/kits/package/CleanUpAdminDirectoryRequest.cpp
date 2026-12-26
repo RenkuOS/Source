@@ -17,6 +17,7 @@
 #include <StringForSize.h>
 
 #include <package/PackagesDirectoryDefs.h>
+#include <package/manager/PackageManager.h>
 
 
 namespace BPackageKit {
@@ -140,8 +141,11 @@ CleanUpAdminDirectoryJob::_GetOldStateDirectories(BStringList& directories)
 		BStringList* list = NULL;
 		BString name = entry.Name();
 		if (name.StartsWith("transaction-")) {
-			if (mtime >= fCleanupBefore)
+			if (mtime >= fCleanupBefore
+				|| BManager::BPrivate::BPackageManager::Transaction
+					::IsDirectoryInUse(BPath(&administrative, name).Path())) {
 				continue;
+			}
 
 			list = &transactions;
 		} else if (name.StartsWith("state_")) {

@@ -350,7 +350,7 @@ dosfs_mount(fs_volume* volume, const char* device, uint32 flags, const char* arg
 	*_rootVnodeID = fatRootNode->de_inode;
 
 #ifdef _KERNEL_MODE
-	// initialize mnt_stat.f_mntonname, for use by msdosfs_integrity_error
+	// initialize mnt_stat.f_mntonname, for use in error messages
 	dev_t mountpt;
 	ino_t mountino;
 	vfs_get_mount_point(fatVolume->pm_dev->si_id, &mountpt, &mountino);
@@ -521,7 +521,7 @@ dosfs_read_fs_stat(fs_volume* volume, struct fs_info* info)
 	MutexLocker locker(bsdVolume->mnt_mtx.haikuMutex);
 
 	info->flags = B_FS_IS_PERSISTENT;
-	if ((bsdVolume->mnt_flag & MNT_RDONLY) != 0)
+	if (CHANGES_REFUSED(fatVolume))
 		info->flags |= B_FS_IS_READONLY;
 
 	if (bsdDevice->si_geometry->removable == true)
@@ -564,7 +564,7 @@ dosfs_write_fs_stat(fs_volume* volume, const struct fs_info* info, uint32 mask)
 		return B_OK;
 
 	// if it's a r/o file system, then don't allow volume renaming
-	if ((bsdVolume->mnt_flag & MNT_RDONLY) != 0)
+	if (CHANGES_REFUSED(fatVolume))
 		return B_READ_ONLY_DEVICE;
 
 	uint8 fatLabel[LABEL_LENGTH];
@@ -915,10 +915,14 @@ dosfs_remove_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter)
 		status = discard_clusters(bsdNode, 0);
 		if (status != B_OK)
 			REPORT_ERROR(status);
+		// This must not keep the node in the vcache: the truncation below, which
+		// would set the status anew, is skipped on a damaged volume.
+		status = B_OK;
 	}
 
-	// truncate the file
-	if (fatNode->de_refcnt <= 0 && fatNode->de_StartCluster != root_start_cluster(fatVolume)) {
+	// truncate the file, but don't free clusters if the volume is damaged: they could be in use
+	if (bsdVolume->mnt_integrity_error == 0 && fatNode->de_refcnt <= 0
+		&& fatNode->de_StartCluster != root_start_cluster(fatVolume)) {
 		rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
 		status = B_FROM_POSIX_ERROR(detrunc(fatNode, static_cast<u_long>(0), 0, NOCRED));
 		rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
@@ -1872,6 +1876,16 @@ dosfs_access(fs_volume* vol, fs_vnode* node, int mode)
 status_t
 _dosfs_access(const mount* bsdVolume, const struct vnode* bsdNode, const int mode)
 {
+	if ((mode & W_OK) != 0 && bsdVolume->mnt_integrity_error != 0)
+		RETURN_ERROR(B_READ_ONLY_DEVICE);
+
+	return _dosfs_check_permissions(bsdVolume, bsdNode, mode);
+}
+
+
+status_t
+_dosfs_check_permissions(const mount* bsdVolume, const struct vnode* bsdNode, const int mode)
+{
 	msdosfsmount* fatVolume = reinterpret_cast<msdosfsmount*>(bsdVolume->mnt_data);
 
 	if ((mode & W_OK) != 0 && MOUNTED_READ_ONLY(fatVolume))
@@ -1947,6 +1961,9 @@ dosfs_wstat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat, uint32 
 	FUNCTION_START("inode %" B_PRIu64 ", @ %p\n", fatNode->de_inode, bsdNode);
 
 	WriteLocker locker(bsdNode->v_vnlock->haikuRW);
+
+	if (bsdVolume->mnt_integrity_error != 0)
+		RETURN_ERROR(B_READ_ONLY_DEVICE);
 
 	bool hasWriteAccess = _dosfs_access(bsdVolume, bsdNode, W_OK) == B_OK;
 	uid_t uid = geteuid();
@@ -2111,6 +2128,9 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 
 	WriteLocker locker(bsdDir->v_vnlock->haikuRW);
 
+	if (bsdVolume->mnt_integrity_error != 0)
+		RETURN_ERROR(B_READ_ONLY_DEVICE);
+
 	if (_dosfs_access(bsdVolume, bsdDir, open_mode_to_access(openMode)) != B_OK)
 		RETURN_ERROR(B_NOT_ALLOWED);
 
@@ -2161,6 +2181,9 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 			status = _dosfs_access(bsdVolume, existingBsdNode, open_mode_to_access(openMode));
 			if (status != B_OK)
 				RETURN_ERROR(status);
+			// as in dosfs_open(): the permission check lets root write a read-only file
+			if ((existingFatNode->de_Attributes & ATTR_READONLY) != 0)
+				RETURN_ERROR(B_NOT_ALLOWED);
 			rw_lock_write_lock(&fatVolume->pm_fatlock.haikuRW);
 			status = B_FROM_POSIX_ERROR(detrunc(existingFatNode, 0, 0, NOCRED));
 			rw_lock_write_unlock(&fatVolume->pm_fatlock.haikuRW);
@@ -2329,7 +2352,20 @@ dosfs_open(fs_volume* volume, fs_vnode* vnode, int openMode, void** _cookie)
 	if (bsdNode->v_type == VDIR && (openMode & O_RWMASK) != O_RDONLY)
 		return B_IS_A_DIRECTORY;
 
-	if ((bsdVolume->mnt_flag & MNT_RDONLY) != 0 || (fatNode->de_Attributes & ATTR_READONLY) != 0)
+	// The VFS only passes O_TRUNC together with a write mode, but the open is
+	// made read-only below on a read-only volume or for a read-only file,
+	// and the truncation would still happen: detrunc() would free clusters
+	// on a read-only mount, which panics (an ASSERT in msdosfs_fat.c that
+	// the volume is not read-only). Refuse it here, and also on a volume
+	// that was found to be damaged.
+	if ((openMode & O_TRUNC) != 0) {
+		if (CHANGES_REFUSED(fatVolume))
+			return B_READ_ONLY_DEVICE;
+		if ((fatNode->de_Attributes & ATTR_READONLY) != 0)
+			return B_NOT_ALLOWED;
+	}
+
+	if (CHANGES_REFUSED(fatVolume) || (fatNode->de_Attributes & ATTR_READONLY) != 0)
 		openMode = (openMode & ~O_RWMASK) | O_RDONLY;
 
 	status_t status = _dosfs_access(bsdVolume, bsdNode, open_mode_to_access(openMode));
@@ -2488,6 +2524,10 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 
 	FUNCTION_START("%" B_PRIuSIZE " bytes at %" B_PRIdOFF " from buffer at %p (vnode id %" B_PRIu64
 		")\n", *length, pos, buffer, fatNode->de_inode);
+
+	// the file may have been opened before the damage was found
+	if (bsdVolume->mnt_integrity_error != 0)
+		RETURN_ERROR(B_READ_ONLY_DEVICE);
 
 	size_t origSize = fatNode->de_FileSize;
 
@@ -3406,6 +3446,7 @@ bsd_volume_init(fs_volume* fsVolume, const uint32 flags, mount** volume)
 	bsdVolume->mnt_fsvolume = fsVolume;
 
 	bsdVolume->mnt_volentry = -1;
+	bsdVolume->mnt_integrity_error = 0;
 
 	if (init_vcache(bsdVolume) != B_OK) {
 		mutex_destroy(&(bsdVolume)->mnt_mtx.haikuMutex);
@@ -3762,7 +3803,9 @@ fat_volume_uninit(msdosfsmount* volume)
 		return B_OK;
 
 	status_t status = B_OK;
-	if (((volume)->pm_flags & MSDOSFSMNT_RONLY) == 0) {
+	// leave a damaged volume marked dirty, so that other systems can offer to check it
+	if (((volume)->pm_flags & MSDOSFSMNT_RONLY) == 0
+		&& volume->pm_mountp->mnt_integrity_error == 0) {
 		rw_lock_write_lock(&volume->pm_fatlock.haikuRW);
 		status = B_FROM_POSIX_ERROR(markvoldirty((volume), 0));
 		rw_lock_write_unlock(&volume->pm_fatlock.haikuRW);

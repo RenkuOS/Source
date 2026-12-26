@@ -51,12 +51,16 @@ ext2_super_block::IsMagicValid()
 bool
 ext2_super_block::IsValid()
 {
+	bool has64bits = (IncompatibleFeatures()
+		& EXT2_INCOMPATIBLE_FEATURE_64BIT) != 0;
 	if (!IsMagicValid()
+			|| B_LENDIAN_TO_HOST_INT32(block_shift) > 6
 			|| BlockShift() < 10 || BlockShift() > 16
 			|| BlocksPerGroup() != (1UL << BlockShift()) * 8
 			|| InodeSize() > (1UL << BlockShift())
 			|| RevisionLevel() > EXT2_MAX_REVISION
 			|| ReservedGDTBlocks() > (1UL << BlockShift()) / 4
+			|| NumBlocks(has64bits) == 0
 			|| NumInodes() == 0
 			|| InodeSize() < EXT2_INODE_NORMAL_SIZE
 			|| InodesPerGroup() == 0
@@ -75,12 +79,26 @@ ext2_super_block::IsValid()
 Volume::Volume(fs_volume* volume)
 	:
 	fFSVolume(volume),
+	fDevice(-1),
 	fBlockAllocator(NULL),
 	fInodeAllocator(this),
+	fJournal(NULL),
 	fJournalInode(NULL),
 	fFlags(0),
+	fBlockSize(0),
+	fBlockShift(0),
+	fFirstDataBlock(0),
+	fNumInodes(0),
+	fNumGroups(0),
+	fFreeBlocks(0),
+	fFreeInodes(0),
+	fGroupsPerBlock(1),
 	fGroupBlocks(NULL),
-	fRootNode(NULL)
+	fInodesPerBlock(0),
+	fGroupDescriptorSize(0),
+	fBlockCache(NULL),
+	fRootNode(NULL),
+	fChecksumSeed(0)
 {
 	mutex_init(&fLock, "ext2 volume");
 }
@@ -90,10 +108,10 @@ Volume::~Volume()
 {
 	TRACE("Volume destructor.\n");
 	delete fBlockAllocator;
-	if (fGroupBlocks != NULL) {
-		uint32 blockCount = (fNumGroups + fGroupsPerBlock - 1)
+	if (fGroupBlocks != NULL && fGroupsPerBlock != 0) {
+		uint64 blockCount = ((uint64)fNumGroups + fGroupsPerBlock - 1)
 			/ fGroupsPerBlock;
-		for (uint32 i = 0; i < blockCount; i++)
+		for (uint64 i = 0; i < blockCount; i++)
 			free(fGroupBlocks[i]);
 
 		free(fGroupBlocks);
@@ -202,21 +220,24 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	if (fFirstDataBlock > fSuperBlock.NumBlocks(Has64bitFeature()))
 		return B_ERROR;
 
-	off_t numBlocks = fSuperBlock.NumBlocks(Has64bitFeature()) - fFirstDataBlock;
 	uint32 blocksPerGroup = fSuperBlock.BlocksPerGroup();
 	if (blocksPerGroup == 0 || fSuperBlock.FragmentsPerGroup() == 0) {
 		FATAL("zero blocksPerGroup or fragmentsPerGroup!\n");
 		return B_UNSUPPORTED;
 	}
 
+	uint64 totalBlocks = fSuperBlock.NumBlocks(Has64bitFeature());
+	if (totalBlocks == 0 || totalBlocks > (((uint64)1 << 63) - 1)
+		|| fFirstDataBlock >= totalBlocks)
+		return B_ERROR;
+
+	uint64 numBlocks = totalBlocks - fFirstDataBlock;
 	uint64 numGroups = numBlocks / blocksPerGroup;
 	if (numBlocks % blocksPerGroup != 0)
 		numGroups++;
-	if (numGroups == 0 || numGroups > 0xffffffff) {
-		FATAL("invalid number of block groups!\n");
-		return B_BAD_DATA;
-	}
-	fNumGroups = numGroups;
+	if (numGroups == 0 || numGroups > 0x7fffffff)
+		return B_UNSUPPORTED;
+	fNumGroups = (uint32)numGroups;
 
 	// all inodes must be reachable through the block groups
 	if (fSuperBlock.NumInodes()
@@ -246,7 +267,12 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		B_PRIu32 "\n", fBlockSize, fNumGroups,
 		fGroupsPerBlock, fFirstDataBlock, fGroupDescriptorSize);
 
-	uint32 blockCount = (fNumGroups + fGroupsPerBlock - 1) / fGroupsPerBlock;
+	uint64 blockCount64 = ((uint64)fNumGroups + fGroupsPerBlock - 1)
+		/ fGroupsPerBlock;
+	if (blockCount64 == 0 || blockCount64 > 0xffffffffULL
+		|| blockCount64 > ((uint64)-1) / sizeof(uint8*))
+		return B_UNSUPPORTED;
+	uint32 blockCount = (uint32)blockCount64;
 
 	fGroupBlocks = (uint8**)malloc(blockCount * sizeof(uint8*));
 	if (fGroupBlocks == NULL)
@@ -262,7 +288,12 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	status = opener.GetSize(&diskSize);
 	if (status != B_OK)
 		return status;
-	if ((diskSize + fBlockSize) <= ((off_t)NumBlocks() << BlockShift())) {
+	if (totalBlocks > ((((uint64)1 << 63) - 1) >> BlockShift())) {
+		FATAL("invalid number of blocks!\n");
+		return B_BAD_VALUE;
+	}
+	uint64 fileSystemSize = totalBlocks << BlockShift();
+	if (diskSize < 0 || (uint64)diskSize < fileSystemSize) {
 		FATAL("diskSize is too small for the number of blocks!\n");
 		return B_BAD_VALUE;
 	}
@@ -383,7 +414,7 @@ Volume::Unmount()
 status_t
 Volume::GetInodeBlock(ino_t id, off_t& block)
 {
-	if (id < 1 || id > fNumInodes)
+	if (id < 1 || (uint64)id > fNumInodes || fSuperBlock.InodesPerGroup() == 0)
 		return B_BAD_VALUE;
 
 	ext2_block_group* group;

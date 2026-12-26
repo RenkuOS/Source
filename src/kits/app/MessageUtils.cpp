@@ -121,6 +121,8 @@ node_ref_flatten(char *buffer, size_t *size, const node_ref *ref)
 	memcpy((void *)buffer, (const void *)&ref->node, sizeof(ref->node));
 	buffer += sizeof(ref->node);
 
+	*size = sizeof(ref->device) + sizeof(ref->node);
+
 	return B_OK;
 }
 

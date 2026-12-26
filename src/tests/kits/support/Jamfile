@@ -8,14 +8,19 @@ UnitTestLib libsupporttest.so
 	: SupportKitTestAddon.cpp
 		ArchivableTest.cpp
 		AutolockTest.cpp
+		Base64Test.cpp
 
 		BlockCacheExerciseTest.cpp
 		BlockCacheConcurrencyTest.cpp
+		BufferIOTest.cpp
 		ByteOrderTest.cpp
+		BufferedDataIOTest.cpp
 
 		DateTimeTest.cpp
 
 		JobDependencyTest.cpp
+
+		ListTest.cpp
 
 		LockerConcurrencyTest.cpp
 		LockerConstructionTest.cpp
@@ -47,8 +52,12 @@ UnitTestLib libsupporttest.so
 
 		StringListTest.cpp
 
+		UnarchiverTest.cpp
+
 		UrlConcurrencyTest.cpp
 		UrlTest.cpp
+
+		ZstdCompressionTest.cpp
 
 	: be [ TargetLibstdc++ ] libsupporttest_RemoteTestObject.so
 ;

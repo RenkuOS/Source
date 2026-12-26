@@ -58,6 +58,8 @@ JobQueue::JobQueue(bool ownsJobs)
 	:
 	fLock("job queue"),
 	fNextTicketNumber(1),
+	fQueuedJobs(NULL),
+	fHaveRunnableJobSem(-1),
 	fOwnsJobs(ownsJobs)
 {
 	fInitStatus = _Init();
@@ -313,6 +315,7 @@ JobQueue::_RemoveDependantJobsOf(BJob* job)
 		}
 
 		if (dependantJob->State() != B_JOB_STATE_ABORTED) {
+			BJob::Private(*dependantJob).SetResult(B_CANCELED);
 			BJob::Private(*dependantJob).SetState(B_JOB_STATE_ABORTED);
 			BJob::Private(*dependantJob).NotifyStateListeners();
 		}

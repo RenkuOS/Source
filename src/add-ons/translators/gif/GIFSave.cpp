@@ -49,6 +49,9 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 	TranslatorSettings* settings)
 {
 	fSettings = settings;
+	palette = NULL;
+	red_error = green_error = blue_error = NULL;
+		// deleted by the destructor, also after an error
 	color_space colorSpace = bitmap->ColorSpace();
 	if (colorSpace != B_RGB32 && colorSpace != B_RGBA32
 		&& colorSpace != B_RGB32_BIG && colorSpace != B_RGBA32_BIG) {
@@ -74,7 +77,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 	}
 
 	if (!palette->IsValid()) {
-		delete palette;
 		fatalerror = true;
 		return;
 	}
@@ -92,7 +94,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 
 		red_error = new(std::nothrow) int32[width + 2];
 		if (red_error == NULL) {
-			delete palette;
 			fatalerror = true;
 			return;
 		}
@@ -101,8 +102,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 
 		green_error = new(std::nothrow) int32[width + 2];
 		if (green_error == NULL) {
-			delete palette;
-			delete[] &red_error[-1];
 			fatalerror = true;
 			return;
 		}
@@ -111,9 +110,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 
 		blue_error = new(std::nothrow) int32[width + 2];
 		if (blue_error == NULL) {
-			delete palette;
-			delete[] &red_error[-1];
-			delete[] &green_error[-1];
 			fatalerror = true;
 			return;
 		}
@@ -185,10 +181,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 	this->bitmap = bitmap;
 
 	if (WriteGIFHeader() != B_OK) {
-		delete palette;
-		delete[] &red_error[-1];
-		delete[] &green_error[-1];
-		delete[] &blue_error[-1];
 		fatalerror = true;
 		return;
 	}
@@ -198,10 +190,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 
 	hash = new(std::nothrow) SFHash(1 << 16);
 	if (hash == NULL) {
-		delete palette;
-		delete[] &red_error[-1];
-		delete[] &green_error[-1];
-		delete[] &blue_error[-1];
 		fatalerror = true;
 		return;
 	}
@@ -218,11 +206,6 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 	if (debug)
 		syslog(LOG_INFO, "GIFSave::GIFSave() - Wrote gif image data\n");
 
-	if (fSettings->SetGetBool(GIF_SETTING_USE_DITHERING)) {
-		delete[] &red_error[-1];
-		delete[] &green_error[-1];
-		delete[] &blue_error[-1];
-	}
 	delete hash;
 
 	// Terminating character
@@ -234,7 +217,12 @@ GIFSave::GIFSave(BBitmap* bitmap, BPositionIO* output,
 GIFSave::~GIFSave()
 {
 	delete palette;
-	fSettings->Release();
+	if (red_error != NULL)
+		delete[] &red_error[-1];
+	if (green_error != NULL)
+		delete[] &green_error[-1];
+	if (blue_error != NULL)
+		delete[] &blue_error[-1];
 }
 
 
@@ -558,7 +546,7 @@ GIFSave::NextPixel(int pixel)
 		|| r != fSettings->SetGetInt32(GIF_SETTING_TRANSPARENT_RED)
 		|| g != fSettings->SetGetInt32(GIF_SETTING_TRANSPARENT_GREEN)
 		|| b != fSettings->SetGetInt32(GIF_SETTING_TRANSPARENT_BLUE)) {
-		if (fSettings->SetGetBool(GIF_SETTING_USE_DITHERING)) {
+		if (red_error != NULL) {
 			if (pixel % width == 0)
 				red_side_error = green_side_error = blue_side_error = 0;
 
@@ -631,8 +619,7 @@ GIFSave::NextPixel(int pixel)
 	int index = palette->IndexForColor(r, g, b, useAlphaForTransparency
 		? a : 255);
 
-	if (index != palette->TransparentIndex()
-		&& fSettings->SetGetBool(GIF_SETTING_USE_DITHERING)) {
+	if (index != palette->TransparentIndex() && red_error != NULL) {
 		int x = pixel % width;
 		// don't carry error on to next line when interlaced because
 		// that line won't be adjacent, hence error is meaningless

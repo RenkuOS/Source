@@ -125,8 +125,9 @@ memalign(size_t alignment, size_t size)
 
 	void* allocated = sAllocator.Allocate(size, alignment);
 	if (allocated == NULL) {
-		// try to enlarge heap
-		if (grow_heap(size + alignment) != B_OK)
+		// try to enlarge heap; an aligned allocation may need up to
+		// alignment + sizeof(free chunk) bytes in front of it.
+		if (grow_heap(size + (alignment != 0 ? 2 * alignment + 64 : 0)) != B_OK)
 			return NULL;
 
 		allocated = sAllocator.Allocate(size, alignment);

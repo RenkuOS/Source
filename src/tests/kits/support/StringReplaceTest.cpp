@@ -59,6 +59,7 @@ class StringReplaceTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(IReplaceAll_String_NoMatch);
 	CPPUNIT_TEST(IReplaceAll_String_MatchLengthy);
 	CPPUNIT_TEST(IReplaceAll_String_Null);
+	CPPUNIT_TEST(IReplace_String_MatchIgnoreCase);
 	CPPUNIT_TEST(ReplaceSet_Char_Single);
 	CPPUNIT_TEST(ReplaceSet_Char_Multiple);
 	CPPUNIT_TEST(ReplaceSet_Char_Same);
@@ -72,6 +73,8 @@ class StringReplaceTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(ReplaceAll_String_Perf1);
 	CPPUNIT_TEST(ReplaceAll_String_Perf2);
 	CPPUNIT_TEST(ReplaceSet_String_Perf3);
+	CPPUNIT_TEST(ReplaceAll_String_LengthOverflow);
+	CPPUNIT_TEST(ReplaceSet_String_LengthOverflow);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -383,6 +386,13 @@ public:
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(str.String(), "c c c"));
 	}
 
+	void IReplace_String_MatchIgnoreCase()
+	{
+		BString str("Hello");
+		str.IReplace("hello", "bye", 1, 0);
+		CPPUNIT_ASSERT_EQUAL(0, strcmp(str.String(), "bye"));
+	}
+
 	void ReplaceSet_Char_Single()
 	{
 		BString str("abc abc abc");
@@ -478,6 +488,46 @@ public:
 		str.UnlockBuffer(sz);
 		str.ReplaceSet("xx", "");
 		CPPUNIT_ASSERT_EQUAL(0, str.Length());
+	}
+
+	// 65536 matches, each growing by 65536 bytes: the new length is
+	// 65536 + 2^32, which wrapped to 65536 in 32 bits.
+	void ReplaceAll_String_LengthOverflow()
+	{
+		BString str;
+		int32 sz = 65536;
+		char* buf = str.LockBuffer(sz);
+		memset(buf, 'x', sz);
+		str.UnlockBuffer(sz);
+
+		BString with;
+		buf = with.LockBuffer(sz + 1);
+		memset(buf, 'y', sz + 1);
+		with.UnlockBuffer(sz + 1);
+
+		str.ReplaceAll("x", with.String());
+		CPPUNIT_ASSERT_EQUAL(sz, str.Length());
+		CPPUNIT_ASSERT_EQUAL(sz - 1, str.FindLast('x'));
+		CPPUNIT_ASSERT_EQUAL(B_ERROR, str.FindFirst('y'));
+	}
+
+	void ReplaceSet_String_LengthOverflow()
+	{
+		BString str;
+		int32 sz = 65536;
+		char* buf = str.LockBuffer(sz);
+		memset(buf, 'x', sz);
+		str.UnlockBuffer(sz);
+
+		BString with;
+		buf = with.LockBuffer(sz + 1);
+		memset(buf, 'y', sz + 1);
+		with.UnlockBuffer(sz + 1);
+
+		str.ReplaceSet("x", with.String());
+		CPPUNIT_ASSERT_EQUAL(sz, str.Length());
+		CPPUNIT_ASSERT_EQUAL(sz - 1, str.FindLast('x'));
+		CPPUNIT_ASSERT_EQUAL(B_ERROR, str.FindFirst('y'));
 	}
 };
 

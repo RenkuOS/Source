@@ -17,8 +17,6 @@ namespace Sniffer {
 
 //! Struct containing data to be sniffed.
 struct Data {
-	//! Offset in the file this data was read from.
-	off_t	from;
 	//! The data.
 	const uint8* buffer;
 	//! The length of \c data.

@@ -33,9 +33,12 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "JPEG2000Translator.h"
 #include "TranslatorWindow.h"
 
+#include <pthread.h>
 #include <syslog.h>
 
+#include <Autolock.h>
 #include <LayoutBuilder.h>
+#include <Locker.h>
 #include <TabView.h>
 #include <TextView.h>
 
@@ -52,6 +55,13 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 // The translation kit's native file type
 #define B_TRANSLATOR_BITMAP_MIME_STRING "image/x-be-bitmap"
 #define B_TRANSLATOR_BITMAP_DESCRIPTION "Be Bitmap Format (JPEG2000Translator)"
+
+// The library keeps its table of formats in a global variable, which is set up
+// and cleared for each picture, while programs translate several at once.
+static BLocker sJasperLock("jasper");
+
+// It also puts arrays of 256 kB on the stack, which is all a thread has.
+static const size_t kJasperStackSize = 1024 * 1024;
 
 static int32 sTranslatorVersion = B_TRANSLATION_MAKE_VERSION(1, 0, 0);
 
@@ -834,9 +844,11 @@ JP2Translator::DerivedTranslate(BPositionIO* inSource,
 	if (outType == inInfo->type)
 		return Copy(inSource, outDestination);
 	if (inInfo->type == B_TRANSLATOR_BITMAP && outType == JP2_FORMAT)
-		return Compress(inSource, outDestination);
+		return _RunWithLargeStack(&JP2Translator::Compress, inSource,
+			outDestination);
 	if (inInfo->type == JP2_FORMAT && outType == B_TRANSLATOR_BITMAP)
-		return Decompress(inSource, outDestination);
+		return _RunWithLargeStack(&JP2Translator::Decompress, inSource,
+			outDestination);
 
 	return B_NO_TRANSLATOR;
 }
@@ -875,6 +887,47 @@ JP2Translator::Copy(BPositionIO* in, BPositionIO* out)
 	if (buffer != temp)
 		free(buffer);
 	return (err >= 0) ? B_OK : err;
+}
+
+
+struct JP2Translator::Translation {
+	JP2Translator*	translator;
+	TranslateMethod	method;
+	BPositionIO*	in;
+	BPositionIO*	out;
+	status_t		status;
+};
+
+
+/*static*/ void*
+JP2Translator::_TranslationThread(void* data)
+{
+	Translation* translation = (Translation*)data;
+	BAutolock locker(sJasperLock);
+	translation->status = (translation->translator->*translation->method)(
+		translation->in, translation->out);
+	return NULL;
+}
+
+
+status_t
+JP2Translator::_RunWithLargeStack(TranslateMethod method, BPositionIO* in,
+	BPositionIO* out)
+{
+	Translation translation = { this, method, in, out, B_ERROR };
+
+	pthread_attr_t attributes;
+	pthread_attr_init(&attributes);
+	pthread_attr_setstacksize(&attributes, kJasperStackSize);
+	pthread_t thread;
+	int error = pthread_create(&thread, &attributes, &_TranslationThread,
+		&translation);
+	pthread_attr_destroy(&attributes);
+	if (error != 0)
+		return error;
+
+	pthread_join(thread, NULL);
+	return translation.status;
 }
 
 

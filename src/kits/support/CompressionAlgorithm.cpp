@@ -180,15 +180,6 @@ BCompressionAlgorithm::BAbstractInputStream::Read(void* buffer, size_t size)
 		if (fEndOfInput)
 			break;
 
-		// Move any remaining data to the start of the buffer.
-		if (fBufferSize > 0) {
-			if (fBufferSize == fBufferCapacity)
-				return B_ERROR;
-
-			if (fBufferOffset > 0)
-				memmove(fBuffer, fBuffer + fBufferOffset, fBufferSize);
-		}
-
 		fBufferOffset = 0;
 
 		// read from the source

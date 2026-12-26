@@ -147,8 +147,16 @@ BList::AddList(const BList* list, int32 index)
 		if (result) {
 			fItemCount += count;
 			move_items(fObjectList + index, count, fItemCount - index - count);
-			memcpy(fObjectList + index, list->fObjectList,
-				list->fItemCount * sizeof(void*));
+			if (list == this) {
+				// the items from index on have just been moved up by count
+				memcpy(fObjectList + index, fObjectList,
+					index * sizeof(void*));
+				memcpy(fObjectList + 2 * index, fObjectList + index + count,
+					(count - index) * sizeof(void*));
+			} else {
+				memcpy(fObjectList + index, list->fObjectList,
+					count * sizeof(void*));
+			}
 		}
 	}
 
@@ -169,7 +177,7 @@ BList::AddList(const BList* list)
 		if (result) {
 			fItemCount += count;
 			memcpy(fObjectList + index, list->fObjectList,
-				list->fItemCount * sizeof(void*));
+				count * sizeof(void*));
 		}
 	}
 

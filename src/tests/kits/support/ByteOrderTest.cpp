@@ -5,6 +5,7 @@
 
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <ByteOrder.h>
@@ -46,6 +47,7 @@ class ByteOrderTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(SwapData_Int32TypeInputWithZeroLength_ReturnsOK);
 	CPPUNIT_TEST(SwapData_Int32TypeWithNullInputSwapAlways_ReturnsBadValue);
 	CPPUNIT_TEST(SwapData_Int32TypeWithNullInputSwapEndiannessToHost_ReturnsOK);
+	CPPUNIT_TEST(SwapData_PartialValueAtEnd_IsNotTouched);
 
 	CPPUNIT_TEST(AlgorithmCheck);
 	CPPUNIT_TEST(IsTypeSwapped);
@@ -192,6 +194,32 @@ public:
 #else
 		CPPUNIT_ASSERT_EQUAL(B_OK, swap_data(B_INT32_TYPE, NULL, 4, B_SWAP_HOST_TO_BENDIAN));
 #endif
+	}
+
+	void SwapData_PartialValueAtEnd_IsNotTouched()
+	{
+		// A length that is not a multiple of the type's size: the whole
+		// values are swapped, the bytes after the length are left alone.
+		const type_code kTypes[] = { B_UINT16_TYPE, B_UINT32_TYPE,
+			B_UINT64_TYPE };
+		const size_t kSizes[] = { 2, 4, 8 };
+		for (int32 i = 0; i < 3; i++) {
+			size_t size = kSizes[i];
+			uint8 buffer[16];
+			for (size_t j = 0; j < sizeof(buffer); j++)
+				buffer[j] = j;
+			size_t length = size + 1;
+			CPPUNIT_ASSERT_EQUAL(B_OK, swap_data(kTypes[i], buffer, length,
+				B_SWAP_ALWAYS));
+			for (size_t j = 0; j < sizeof(buffer); j++) {
+				uint8 expected = j < size ? size - 1 - j : j;
+				char message[64];
+				snprintf(message, sizeof(message),
+					"%zu-byte type, byte %zu: %d, should be %d", size, j,
+					buffer[j], expected);
+				CPPUNIT_ASSERT_MESSAGE(message, buffer[j] == expected);
+			}
+		}
 	}
 
 	void AlgorithmCheck()

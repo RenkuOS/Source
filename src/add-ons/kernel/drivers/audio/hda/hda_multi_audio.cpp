@@ -139,7 +139,8 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 	data->interface_version = B_CURRENT_INTERFACE_VERSION;
 	data->interface_minimum = B_CURRENT_INTERFACE_VERSION;
 
-	strcpy(data->friendly_name, "HD Audio");
+	strcpy(data->friendly_name, audioGroup->digital
+		? "HD Audio (digital)" : "HD Audio");
 	strcpy(data->vendor_info, "Haiku");
 
 	int32 inChannels = 0;
@@ -191,8 +192,11 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 
 	data->lock_sources = B_MULTI_LOCK_INTERNAL;
 	data->timecode_sources = 0;
-	data->interface_flags
-		= B_MULTI_INTERFACE_PLAYBACK | B_MULTI_INTERFACE_RECORD;
+	data->interface_flags = 0;
+	if (audioGroup->playback_stream != NULL)
+		data->interface_flags |= B_MULTI_INTERFACE_PLAYBACK;
+	if (audioGroup->record_stream != NULL)
+		data->interface_flags |= B_MULTI_INTERFACE_RECORD;
 	data->start_latency = 30000;
 
 	strcpy(data->control_panel, "");

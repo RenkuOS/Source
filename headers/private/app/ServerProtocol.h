@@ -422,6 +422,19 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
+// RenkuOS: suspend or resume the display via optional accelerant power hooks.
+// Root-only; takes a bool (suspended) and replies with status_t.
+enum {
+	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
+};
+
+// RenkuOS: semantic appearance mode (Light / Dark / Auto), accent color, and
+// Auto local-hour schedule. Fixed FourCC values outside the sequential range
+// so older app_server instances reply B_ERROR safely.
+enum {
+	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
+	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
+};
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

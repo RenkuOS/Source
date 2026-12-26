@@ -8,6 +8,9 @@
 #include <Job.h>
 #include <JobQueue.h>
 
+#include <new>
+#include <string.h>
+
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
@@ -40,6 +43,25 @@ private:
 };
 
 
+// A job built in memory full of garbage, as a heap block can be, so that a
+// field the constructor leaves unset shows.
+struct GarbageJob {
+	GarbageJob(const char* name, status_t result = B_OK)
+	{
+		memset(fBuffer, 0x55, sizeof(fBuffer));
+		job = new(fBuffer) TestJob(name, result);
+	}
+
+	~GarbageJob()
+	{
+		job->~TestJob();
+	}
+
+	TestJob*	job;
+	char		fBuffer[sizeof(TestJob)] __attribute__((aligned(16)));
+};
+
+
 void
 RunAll(JobQueue& queue)
 {
@@ -66,6 +88,8 @@ public:
 	CPPUNIT_TEST(Delete_DependencyOfQueuedJob_JobStaysBlocked);
 	CPPUNIT_TEST(RemoveDependency_AfterDependencyDeleted_NullFails);
 	CPPUNIT_TEST(Close_JobsWithDependencies_DeletesAll);
+	CPPUNIT_TEST(Result_NotRun_NoInit);
+	CPPUNIT_TEST(Result_DependantOfFailedJob_Canceled);
 	CPPUNIT_TEST_SUITE_END();
 
 	void FailedJob_DependantWithOtherDependency_NoDanglingPointer();
@@ -76,6 +100,8 @@ public:
 	void Delete_DependencyOfQueuedJob_JobStaysBlocked();
 	void RemoveDependency_AfterDependencyDeleted_NullFails();
 	void Close_JobsWithDependencies_DeletesAll();
+	void Result_NotRun_NoInit();
+	void Result_DependantOfFailedJob_Canceled();
 };
 
 
@@ -220,6 +246,34 @@ JobDependencyTest::Close_JobsWithDependencies_DeletesAll()
 	queue->AddJob(c);
 
 	delete queue;
+}
+
+
+void
+JobDependencyTest::Result_NotRun_NoInit()
+{
+	GarbageJob a("a");
+	CPPUNIT_ASSERT_EQUAL((status_t)B_NO_INIT, a.job->Result());
+}
+
+
+void
+JobDependencyTest::Result_DependantOfFailedJob_Canceled()
+{
+	// The queue aborts b without running it; pkgman prints its Result()
+	GarbageJob a("a", B_ERROR);
+	GarbageJob b("b");
+	b.job->AddDependency(a.job);
+
+	JobQueue queue(false);
+	queue.AddJob(a.job);
+	queue.AddJob(b.job);
+	while (BJob* job = queue.Pop())
+		job->Run();
+
+	CPPUNIT_ASSERT_EQUAL((status_t)B_ERROR, a.job->Result());
+	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, b.job->State());
+	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, b.job->Result());
 }
 
 
