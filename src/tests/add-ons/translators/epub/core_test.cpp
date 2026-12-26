@@ -191,8 +191,8 @@ TestText()
 		"<tr><td></td><td>\n<p>c</p><p>d</p></td></tr></table><p>e</p>",
 		"x\n\na\tb\n\tc\n\nd\n\ne", "paragraphs in cells");
 	CheckText("<ol start='11'><li>a</li><li>b</li><li value='0'>c</li></ol>"
-		"<ol start='99999999999'><li>d</li></ol>",
-		"11. a\n12. b\n0. c\n\n1. d", "list numbers");
+		"<ol start='99999999999'><li>d</li></ol><ol start='e'><li>f</li></ol>",
+		"11. a\n12. b\n0. c\n\n1. d\n\n1. f", "list numbers");
 	CheckText("<p>5 < 6, don't <3 <b>b</b><</p>", "5 < 6, don't <3 b<",
 		"a '<' that is not a tag");
 	CheckText("<pre>a\n  b\n\nc</pre>", "a\n  b\n\nc", "preformatted text");
@@ -206,6 +206,10 @@ TestText()
 		"bytes that are not UTF-8");
 
 	CheckText("\xef\xbb\xbf<p>a</p>", "a", "UTF-8 with a byte order mark");
+
+	CheckText(string("<p>a\0b</p>", 10), "a\xef\xbf\xbd" "b", "a zero byte");
+	CheckText(string("\xff\xfe<\0p\0>\0a\0\0\0b\0", 14), "a\xef\xbf\xbd" "b",
+		"a zero in UTF-16");
 
 	const char kUTF16[] = "\xff\xfe<\0p\0>\0\xe9\0\x3d\xd8\x00\xde<\0/\0p\0>\0";
 	CheckText(string(kUTF16, sizeof(kUTF16) - 1),
@@ -316,13 +320,13 @@ TestInvalid()
 		== EPUBCore::kInvalid, "a long package path");
 	Check(Read(MakeBook("<p>x</p>", NULL, "<itemref idref='a'/>", "OPT"), text,
 		runs) == EPUBCore::kInvalid, "a book without any of its documents");
-	Archive longLink;
-	longLink.Add("mimetype", "application/epub+zip", false);
-	longLink.Add("META-INF/container.xml", "<rootfile full-path='b.opf'/>");
-	longLink.Add("b.opf", "<item id='a' media-type='text/html' href='"
-		+ string(1000000, 'x') + "'/>" + spine.substr(0, 20 * 100000));
-	Check(Read(longLink.Data(), text, runs) == EPUBCore::kInvalid,
-		"a long link that is named many times");
+	Archive missing;
+	missing.Add("mimetype", "application/epub+zip", false);
+	missing.Add("META-INF/container.xml", "<rootfile full-path='b.opf'/>");
+	missing.Add("b.opf", "<item id='a' media-type='text/html' href='"
+		+ string(1000000, 'x') + "'/>" + spine);
+	Check(Read(missing.Data(), text, runs) == EPUBCore::kTooLarge,
+		"a missing document named many times");
 	string damagedBook = MakeBook("<p>x</p>");
 	damagedBook[damagedBook.find("End")] = 'e';
 	Check(Read(damagedBook, text, runs) == EPUBCore::kOk

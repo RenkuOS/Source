@@ -143,6 +143,8 @@ Status
 Zip::Read(const std::string& name, std::string& contents)
 {
 	fTotal += 1024;
+	if (fTotal > kMaxTotalSize)
+		return kTooLarge;
 	std::map<std::string, Entry>::const_iterator found = fEntries.find(name);
 	if (found == fEntries.end())
 		return kInvalid;
@@ -195,6 +197,9 @@ Zip::Read(const std::string& name, std::string& contents)
 void
 AppendCodePoint(std::string& text, uint32_t c)
 {
+	// BTextView ends the text at a zero.
+	if (c == 0)
+		c = 0xfffd;
 	if (c < 0x80) {
 		text += (char)c;
 		return;
@@ -253,7 +258,7 @@ ToUTF8(const std::string& data)
 		size_t i = HasAt(data, 0, "\xef\xbb\xbf") ? 3 : 0;
 		while (i < data.size()) {
 			size_t length = CharacterLength(data, i);
-			if (length > 0)
+			if (length > 0 && data[i] != '\0')
 				text.append(data, i, length);
 			else {
 				AppendCodePoint(text, (uint8_t)data[i]);
@@ -482,8 +487,9 @@ int
 PreviousNumber(const Tag& tag, const char* attribute, int previous)
 {
 	std::string value = Attribute(tag, attribute);
-	long number = strtol(value.c_str(), NULL, 10);
-	if (value.empty() || number < -999999 || number > 999999)
+	char* end;
+	long number = strtol(value.c_str(), &end, 10);
+	if (end == value.c_str() || number < -999999 || number > 999999)
 		return previous;
 	return number - 1;
 }
