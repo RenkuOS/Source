@@ -775,7 +775,7 @@ intel_set_display_mode(display_mode* mode)
 
 	TRACE("%s: Port configuration completed successfully!\n", __func__);
 
-	// We set the same color mode across all pipes
+	// We set the same color mode across all pipes, and make them linear
 	program_pipe_color_modes(colorMode);
 
 	// TODO: This may not be neccesary (see DPMS OFF at top)

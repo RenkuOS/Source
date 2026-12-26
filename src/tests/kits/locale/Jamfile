@@ -13,10 +13,8 @@ Depends LocaleKitTests
 	catalogSpeed
 	catalogTest
 	catalogTestAddOn
-	collatorSpeed
-	collatorTest
 	ICUTest
-	localekittest.so
+	liblocaletest.so
 	;
 
 rule LocaleTest
@@ -29,12 +27,13 @@ rule LocaleTest
 
 LocaleTest catalogSpeed.cpp ;
 LocaleTest catalogTest.cpp ;
-LocaleTest collatorSpeed.cpp ;
-LocaleTest collatorTest.cpp ;
 
 Includes [ FGristFiles ICUTest.cpp ] : [ BuildFeatureAttribute icu : headers ] ;
 	# Dependency needed to trigger downloading/unzipping the package before
 	# compiling the files.
+
+Includes [ FGristFiles RelativeDateTimeFormatTest.cpp ]
+	: [ BuildFeatureAttribute icu : headers ] ;
 
 Application ICUTest :
 	ICUTest.cpp :
@@ -51,16 +50,19 @@ UnitTestLib liblocaletest.so :
 	CollatorTest.cpp
 	DateFormatTest.cpp 
 	DateTimeFormatTest.cpp
+	DefaultCatalogTest.cpp
 	DurationFormatTest.cpp
 	LanguageIconTest.cpp
 	LanguageTest.cpp
+	LocaleTest.cpp
 	NumberFormatTest.cpp
 	RelativeDateTimeFormatTest.cpp
 	StringFormatTest.cpp
 	TimeFormatTest.cpp
+	TimeZoneTest.cpp
 	UnicodeCharTest.cpp
 
-	: be [ TargetLibstdc++ ]
+	: be [ TargetLibstdc++ ] [ BuildFeatureAttribute icu : libraries ]
 	;
 
 # SubInclude HAIKU_TOP src tests kits locale number_format ;

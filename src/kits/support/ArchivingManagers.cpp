@@ -251,6 +251,7 @@ BUnarchiveManager::BUnarchiveManager(BMessage* archive)
 	fObjectCount(0),
 	fTokenInProgress(0),
 	fRefCount(0),
+	fNestingDepth(0),
 	fError(B_OK)
 {
 	archive->GetInfo(kArchivableField, NULL, &fObjectCount);
@@ -292,10 +293,20 @@ BUnarchiveManager::GetArchivableForToken(int32 token,
 	status_t err = B_OK;
 	ArchiveInfo& info = fObjects[token];
 	if (!info.archivable) {
-		if (fRefCount > 0) {
+		if (fRefCount > 0 && fNestingDepth >= kMaxNestingDepth) {
+			// Each object instantiates the ones it refers to from its
+			// constructor, one level deeper on the stack: a long enough
+			// chain of references would overflow it.
+			syslog(LOG_ERR, "Managed archive nests objects deeper than %d "
+				"levels", kMaxNestingDepth);
+			fError = B_BAD_DATA;
+			err = B_BAD_DATA;
+		} else if (fRefCount > 0) {
+			fNestingDepth++;
 			fTokenInProgress = token;
 			if(!instantiate_object(&info.archive))
 				err = B_ERROR;
+			fNestingDepth--;
 		} else {
 			syslog(LOG_ERR, "Object requested from AllUnarchived()"
 				" was not previously instantiated");

@@ -117,6 +117,7 @@ UnitTestLib libapptest.so
 		PropertyConstructionTest.cpp
 		PropertyFindMatchTest.cpp
 		PropertyFlattenTest.cpp
+		PropertyUnflattenTest.cpp
 		PropertyInfoTest.cpp
 
 		# BRoster
@@ -135,7 +136,11 @@ UnitTestLib libapptest.so
 	: be [ TargetLibstdc++ ]
 ;
 
+SimpleTest ClipboardCommitTest : ClipboardCommitTest.cpp : be ;
+
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
+
+SimpleTest KeyTest : KeyTest.cpp : be ;
 
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp

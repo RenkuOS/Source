@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ReplySender.h"
 #include "tracing_config.h"
 	// kernel tracing configuration
 
@@ -945,7 +946,8 @@ BMessage::SendReply(BMessage* reply, BMessenger replyTo, bigtime_t timeout)
 
 		fHeader->flags |= MESSAGE_FLAG_REPLY_DONE;
 		reply->fHeader->flags |= MESSAGE_FLAG_IS_REPLY;
-		status_t result = messenger.SendMessage(reply, replyTo, timeout);
+		status_t result = BPrivate::send_reply(messenger, reply, replyTo,
+			timeout);
 		reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 
 		if (result != B_OK && set_port_owner(messengerPrivate.Port(),
@@ -962,7 +964,7 @@ BMessage::SendReply(BMessage* reply, BMessenger replyTo, bigtime_t timeout)
 
 	reply->AddMessage("_previous_", this);
 	reply->fHeader->flags |= MESSAGE_FLAG_IS_REPLY;
-	status_t result = messenger.SendMessage(reply, replyTo, timeout);
+	status_t result = BPrivate::send_reply(messenger, reply, replyTo, timeout);
 	reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 	reply->RemoveName("_previous_");
 	return result;
@@ -994,6 +996,13 @@ BMessage::SendReply(BMessage* reply, BMessage* replyToReply,
 	if ((fHeader->flags & MESSAGE_FLAG_REPLY_REQUIRED) != 0) {
 		if ((fHeader->flags & MESSAGE_FLAG_REPLY_DONE) != 0)
 			return B_DUPLICATE_REPLY;
+
+		// This reply waits for an answer, so it can't be queued. The sender
+		// waits in SendMessage() on a reply port that is empty, so the reply
+		// fits at once. If it doesn't, nobody is waiting, and the port may
+		// belong to a team that filled it to block us forever.
+		if (sendTimeout == B_INFINITE_TIMEOUT)
+			sendTimeout = 0;
 
 		fHeader->flags |= MESSAGE_FLAG_REPLY_DONE;
 		reply->fHeader->flags |= MESSAGE_FLAG_IS_REPLY;
@@ -1425,6 +1434,21 @@ BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
 			flatBuffer, (ssize_t)flatBufferSize);
 		return status == B_OK ? _ValidateMessage() : status;
+	}
+
+	// The fields and data follow the header: don't allocate them from sizes
+	// the buffer can't hold.
+	message_header header;
+	if (flatBufferSize >= sizeof(message_header)) {
+		memcpy(&header, flatBuffer, sizeof(message_header));
+		bool passedByArea = (header.flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
+			&& header.message_area >= 0;
+		if (!passedByArea
+			&& (uint64)header.field_count * sizeof(field_header)
+					+ header.data_size
+				> flatBufferSize - sizeof(message_header)) {
+			return B_BAD_VALUE;
+		}
 	}
 
 	BMemoryIO io(flatBuffer, flatBufferSize);
@@ -2305,7 +2329,7 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 		if (result != B_OK)
 			return result;
 
-		return toMessage.SendTo(port, token);
+		return toMessage.SendTo(port, token, -1, -1, timeout);
 	} else if (fHeader->data_size > B_PAGE_SIZE * 10) {
 		// ToDo: bind the above size to the max port message size
 		// use message passing by area for such a large message

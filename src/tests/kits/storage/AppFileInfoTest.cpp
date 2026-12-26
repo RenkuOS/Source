@@ -6,6 +6,7 @@
 
 #include <sstream>
 #include <stdio.h>
+#include <string.h>
 #include <string>
 #include <unistd.h>
 
@@ -892,6 +893,7 @@ class AppFileInfoTest : public InfoTest {
 	CPPUNIT_TEST(NullType_GetType_ReturnsBadValue);
 	CPPUNIT_TEST(Uninitialized_GetType_ReturnsNoInit);
 	CPPUNIT_TEST(NoType_GetType_ReturnsEntryNotFound);
+	CPPUNIT_TEST(EmptyType_GetType_ReturnsEmptyString);
 
 	CPPUNIT_TEST(NullType_SetType_UnsetsTypeReturnsOk);
 	CPPUNIT_TEST(Uninitialized_SetType_ReturnsNoInit);
@@ -902,6 +904,7 @@ class AppFileInfoTest : public InfoTest {
 	CPPUNIT_TEST(NullSignature_GetSignature_ReturnsBadValue);
 	CPPUNIT_TEST(Uninitialized_GetSignature_ReturnsNoInit);
 	CPPUNIT_TEST(NoSignature_GetSignature_ReturnsEntryNotFound);
+	CPPUNIT_TEST(EmptySignature_GetSignature_ReturnsEmptyString);
 	CPPUNIT_TEST(Valid_GetSignature_ReturnsOk);
 
 	CPPUNIT_TEST(NullSignature_SetSignature_UnsetsSignatureReturnsOk);
@@ -909,6 +912,7 @@ class AppFileInfoTest : public InfoTest {
 	CPPUNIT_TEST(Valid_SetSignature_ReturnsOk);
 	CPPUNIT_TEST(InvalidMime_SetSignature_ReturnsOk);
 	CPPUNIT_TEST(TooLongMime_SetSignature_ReturnsBadValue);
+	CPPUNIT_TEST(MaxLength_SetCatalogEntry_ReadsBack);
 
 	CPPUNIT_TEST(NullFlags_GetAppFlags_ReturnsBadValue);
 	CPPUNIT_TEST(Uninitialized_GetAppFlags_ReturnsNoInit);
@@ -957,6 +961,7 @@ class AppFileInfoTest : public InfoTest {
 	CPPUNIT_TEST(Uninitialized_GetVersionInfo_ReturnsNoInit);
 	CPPUNIT_TEST(NullInfo_GetVersionInfo_ReturnsBadValue);
 	CPPUNIT_TEST(NoVersionInfo_GetVersionInfo_ReturnsEntryNotFound);
+	CPPUNIT_TEST(UnterminatedStrings_GetVersionInfo_TerminatesStrings);
 
 	CPPUNIT_TEST(Uninitialized_SetVersionInfo_ReturnsNoInit);
 	CPPUNIT_TEST(Valid_SetVersionInfo_ReturnsOk);
@@ -1165,6 +1170,28 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetType(buffer));
 	}
 
+	void EmptyType_GetType_ReturnsEmptyString()
+	{
+		// An empty resource is an empty string; the byte before the
+		// buffer must not be read. (BFS doesn't keep empty attributes.)
+		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
+		{
+			BResources resources;
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.SetTo(&file, true));
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.AddResource(
+				B_MIME_STRING_TYPE, kTypeResourceID, "", 0,
+				kTypeAttribute));
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.Sync());
+		}
+		BAppFileInfo appFileInfo;
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		char buffer[1 + B_MIME_TYPE_LENGTH];
+		buffer[0] = '\0';
+		memset(buffer + 1, 'x', B_MIME_TYPE_LENGTH);
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetType(buffer + 1));
+		CPPUNIT_ASSERT_MESSAGE("not an empty string", buffer[1] == '\0');
+	}
+
 	void NullType_SetType_UnsetsTypeReturnsOk()
 	{
 		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
@@ -1262,6 +1289,28 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetSignature(buffer));
 	}
 
+	void EmptySignature_GetSignature_ReturnsEmptyString()
+	{
+		// An empty resource is an empty string; the byte before the
+		// buffer must not be read. (BFS doesn't keep empty attributes.)
+		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
+		{
+			BResources resources;
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.SetTo(&file, true));
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.AddResource(
+				B_MIME_STRING_TYPE, kSignatureResourceID, "", 0,
+				kSignatureAttribute));
+			CPPUNIT_ASSERT_EQUAL(B_OK, resources.Sync());
+		}
+		BAppFileInfo appFileInfo;
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		char buffer[1 + B_MIME_TYPE_LENGTH];
+		buffer[0] = '\0';
+		memset(buffer + 1, 'x', B_MIME_TYPE_LENGTH);
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetSignature(buffer + 1));
+		CPPUNIT_ASSERT_MESSAGE("not an empty string", buffer[1] == '\0');
+	}
+
 	void Valid_GetSignature_ReturnsOk()
 	{
 		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
@@ -1346,6 +1395,25 @@ public:
 		CheckNoAttr(file, kSignatureAttribute);
 		SyncResources(appFileInfo);
 		CheckNoResource(file, kSignatureAttribute);
+	}
+
+	void MaxLength_SetCatalogEntry_ReadsBack()
+	{
+		// GetCatalogEntry() has room for B_MIME_TYPE_LENGTH * 3 bytes, the
+		// terminating null included: what SetCatalogEntry() accepts must
+		// fit.
+		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
+		BAppFileInfo appFileInfo;
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		std::string entry(B_MIME_TYPE_LENGTH * 3 - 1, 'x');
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetCatalogEntry(entry.c_str()));
+		char buffer[B_MIME_TYPE_LENGTH * 3];
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetCatalogEntry(buffer));
+		CPPUNIT_ASSERT(entry == buffer);
+
+		entry += 'x';
+		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE,
+			appFileInfo.SetCatalogEntry(entry.c_str()));
 	}
 
 	void NullFlags_GetAppFlags_ReturnsBadValue()
@@ -2069,6 +2137,28 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetVersionInfo(&info, B_APP_VERSION_KIND));
 		version_info info2;
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, appFileInfo.GetVersionInfo(&info2, B_SYSTEM_VERSION_KIND));
+	}
+
+	void UnterminatedStrings_GetVersionInfo_TerminatesStrings()
+	{
+		// The version strings in a file need not be null terminated.
+		version_info infos[2];
+		memset(infos, 'x', sizeof(infos));
+		BFile file(fTestFilePaths[0].c_str(), B_READ_WRITE);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)sizeof(infos),
+			file.WriteAttr(kVersionInfoAttribute, VERSION_INFO_TYPE, 0, infos,
+				sizeof(infos)));
+		BAppFileInfo appFileInfo;
+		CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.SetTo(&file));
+		for (int32 kind = 0; kind < 2; kind++) {
+			version_info info;
+			CPPUNIT_ASSERT_EQUAL(B_OK, appFileInfo.GetVersionInfo(&info,
+				kind == 0 ? B_APP_VERSION_KIND : B_SYSTEM_VERSION_KIND));
+			CPPUNIT_ASSERT(strnlen(info.short_info, sizeof(info.short_info))
+				< sizeof(info.short_info));
+			CPPUNIT_ASSERT(strnlen(info.long_info, sizeof(info.long_info))
+				< sizeof(info.long_info));
+		}
 	}
 
 	void Uninitialized_SetVersionInfo_ReturnsNoInit()

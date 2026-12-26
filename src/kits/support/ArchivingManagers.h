@@ -112,7 +112,6 @@ public:
 			status_t			ArchiverLeaving(const BArchiver* archiver,
 									status_t err);
 
-			void				Acquire();
 			void				RegisterArchivable(
 									const BArchivable* archivable);
 
@@ -151,15 +150,17 @@ public:
 private:
 								~BUnarchiveManager();
 
-			status_t			_ExtractArchiveAt(int32 index);
 			int32				_IndexOf(const BArchivable* archivable);
 
 			struct ArchiveInfo;
+
+			static const int32	kMaxNestingDepth = 128;
 
 			ArchiveInfo*		fObjects;
 			int32				fObjectCount;
 			int32				fTokenInProgress;
 			int32				fRefCount;
+			int32				fNestingDepth;
 			status_t			fError;
 };
 

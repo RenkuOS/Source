@@ -612,7 +612,17 @@ BJsonTextWriter::StreamStringEncoded(const char* string)
 status_t
 BJsonTextWriter::StreamStringUnicodeCharacter(uint32 c)
 {
-	sprintf(&fUnicodeAssemblyBuffer[2], "%04" B_PRIx32, c);
+	if (c > 0xffff) {
+		// JSON has four digits for a character; one that needs more is written
+		// as a UTF-16 surrogate pair.
+		status_t result = StreamStringUnicodeCharacter(0xd7c0 + (c >> 10));
+		if (result != B_OK)
+			return result;
+		return StreamStringUnicodeCharacter(0xdc00 + (c & 0x3ff));
+	}
+
+	snprintf(&fUnicodeAssemblyBuffer[2], sizeof(fUnicodeAssemblyBuffer) - 2,
+		"%04" B_PRIx32, c);
 		// note that the buffer's first two bytes are populated with the JSON
 		// prefix for a unicode char.
 	return StreamStringVerbatim(fUnicodeAssemblyBuffer, 0, 6);

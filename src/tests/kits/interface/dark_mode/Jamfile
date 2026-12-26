@@ -2,7 +2,14 @@
 
 SubDir HAIKU_TOP src tests kits interface dark_mode ;
 
+UsePrivateHeaders app interface ;
+
 SimpleTest DarkModeTest :
 	DarkModeTest.cpp
+	: be [ TargetLibsupc++ ]
+	;
+
+SimpleTest AppearanceThemeTest :
+	AppearanceThemeTest.cpp
 	: be [ TargetLibsupc++ ]
 	;

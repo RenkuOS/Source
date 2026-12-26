@@ -29,6 +29,8 @@ class JsonToMessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestObjectA);
 	CPPUNIT_TEST(TestArrayB);
 	CPPUNIT_TEST(TestArrayA);
+	CPPUNIT_TEST(TestEscapedSurrogatePair);
+	CPPUNIT_TEST(TestEscapedLoneSurrogates);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -198,6 +200,48 @@ public:
 			subMessage.FindString("2", &stringValue));
 		CPPUNIT_ASSERT_EQUAL_MESSAGE("!eq [2.2]", BString("C\xc3\xa9zanne"),
 			stringValue);
+	}
+
+	void TestEscapedSurrogatePair()
+	{
+		BMessage message;
+		BString stringValue;
+
+		// U+1F600 is one 4-byte UTF-8 sequence, not two 3-byte ones
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			BJson::Parse("[\"a\\ud83d\\ude00b\"]", message));
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.FindString("0", &stringValue));
+		CPPUNIT_ASSERT_EQUAL(BString("a\xf0\x9f\x98\x80" "b"), stringValue);
+	}
+
+	void TestEscapedLoneSurrogates()
+	{
+		BMessage message;
+		BString stringValue;
+
+		// a high surrogate followed by a character, another escape
+		// sequence, a non-surrogate \u escape, or the end of the string;
+		// a low surrogate on its own; a high one starting the next pair
+		CPPUNIT_ASSERT_EQUAL(B_OK, BJson::Parse("[\"\\ud83dx\", "
+			"\"\\ud83d\\n\", \"\\ud83d\\u0041\", \"\\ud83d\", "
+			"\"\\ude00\", \"\\ud83d\\ud83d\\ude00\"]", message));
+
+		const char* expected[] = {
+			"\xef\xbf\xbdx",
+			"\xef\xbf\xbd\n",
+			"\xef\xbf\xbd" "A",
+			"\xef\xbf\xbd",
+			"\xef\xbf\xbd",
+			"\xef\xbf\xbd\xf0\x9f\x98\x80"
+		};
+		for (int32 i = 0; i < (int32)B_COUNT_OF(expected); i++) {
+			BString name;
+			name << i;
+			CPPUNIT_ASSERT_EQUAL_MESSAGE(name.String(), B_OK,
+				message.FindString(name.String(), &stringValue));
+			CPPUNIT_ASSERT_EQUAL_MESSAGE(name.String(), BString(expected[i]),
+				stringValue);
+		}
 	}
 };
 

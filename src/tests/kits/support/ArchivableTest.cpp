@@ -145,6 +145,7 @@ class ArchivableTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Archive_NullArchiveDeep_ReturnsBadValue);
 	CPPUNIT_TEST(Archive_ValidArchiveDeep_ReturnsOk);
 	CPPUNIT_TEST(InstantiateObject_FailedSession_DeletesObject);
+	CPPUNIT_TEST(Instantiate_PlainArchivable_ReturnsNull);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -197,6 +198,16 @@ public:
 			BUnarchiver::InstantiateObject(&archive, object));
 		CPPUNIT_ASSERT(object == NULL);
 		CPPUNIT_ASSERT_EQUAL(0, TFailingUnarchive::sAlive);
+	}
+
+	void Instantiate_PlainArchivable_ReturnsNull()
+	{
+		// Any team can send such an archive to a BShelf; it must fail
+		// without calling debugger().
+		BMessage archive;
+		archive.AddString("class", "BArchivable");
+		CPPUNIT_ASSERT(BArchivable::Instantiate(&archive) == NULL);
+		CPPUNIT_ASSERT(instantiate_object(&archive) == NULL);
 	}
 };
 

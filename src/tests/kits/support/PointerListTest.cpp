@@ -108,6 +108,7 @@ public:
 	CPPUNIT_TEST_SUITE(PointerListTest);
 	CPPUNIT_TEST(Lifecycle_AddAndRemove_InstancesMatch);
 	CPPUNIT_TEST(Owning_ConstructorAndClone_InstancesMatch);
+	CPPUNIT_TEST(OwningObjectList_Assign_InstancesMatch);
 	CPPUNIT_TEST(SortItems_RandomValues_IsSorted);
 	CPPUNIT_TEST(HSortItems_RandomValues_IsHSorted);
 	CPPUNIT_TEST(SortItems_WithState_IsSorted);
@@ -120,6 +121,7 @@ public:
 
 	void Lifecycle_AddAndRemove_InstancesMatch();
 	void Owning_ConstructorAndClone_InstancesMatch();
+	void OwningObjectList_Assign_InstancesMatch();
 	void SortItems_RandomValues_IsSorted();
 	void HSortItems_RandomValues_IsHSorted();
 	void SortItems_WithState_IsSorted();
@@ -263,6 +265,39 @@ PointerListTest::Owning_ConstructorAndClone_InstancesMatch()
 	CPPUNIT_ASSERT_EQUAL(0, Item::GetNumberOfInstances() - numberOfInstances);
 
 	delete clone;
+	CPPUNIT_ASSERT_EQUAL(0, Item::GetNumberOfInstances() - numberOfInstances);
+}
+
+
+void
+PointerListTest::OwningObjectList_Assign_InstancesMatch()
+{
+	int numberOfInstances = Item::GetNumberOfInstances();
+	{
+		BObjectList<Item, true> list;
+		BObjectList<Item, true> other;
+		for (int i = 0; i < 10; i++) {
+			list.AddItem(new Item(i));
+			other.AddItem(new Item(100 + i));
+		}
+		CPPUNIT_ASSERT_EQUAL(20, Item::GetNumberOfInstances() - numberOfInstances);
+
+		// The items list owned before must be deleted, and list gets its
+		// own copies of other's.
+		list = other;
+		CPPUNIT_ASSERT_EQUAL(10, list.CountItems());
+		CPPUNIT_ASSERT_EQUAL(20, Item::GetNumberOfInstances() - numberOfInstances);
+		CPPUNIT_ASSERT(list.ItemAt(0) != other.ItemAt(0));
+		CPPUNIT_ASSERT_EQUAL(100, list.ItemAt(0)->Value());
+
+		// Assigning a list to itself must change nothing.
+		BObjectList<Item, true>& self = list;
+		Item* first = list.ItemAt(0);
+		list = self;
+		CPPUNIT_ASSERT_EQUAL(10, list.CountItems());
+		CPPUNIT_ASSERT(list.ItemAt(0) == first);
+		CPPUNIT_ASSERT_EQUAL(20, Item::GetNumberOfInstances() - numberOfInstances);
+	}
 	CPPUNIT_ASSERT_EQUAL(0, Item::GetNumberOfInstances() - numberOfInstances);
 }
 

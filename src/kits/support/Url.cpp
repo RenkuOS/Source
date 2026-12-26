@@ -209,8 +209,13 @@ BUrl::BUrl(const BPath& path)
 	fHasHost(false),
 	fHasFragment(false)
 {
-	SetUrlString(path.Path(), true);
+	_ResetFields();
 	SetProtocol("file");
+
+	// A file name may hold any character: percent-encode the path instead of
+	// parsing it, so that a space, '#' or '?' stays part of the path.
+	if (path.Path() != NULL)
+		_SetPathUnsafe(UrlEncode(path.Path(), true, true));
 }
 
 
@@ -223,11 +228,8 @@ BUrl::~BUrl()
 
 
 BUrl&
-BUrl::SetUrlString(const BString& url, bool encode)
+BUrl::SetUrlString(const BString& url, bool /*encode*/)
 {
-	if (encode)
-		UrlEncode(url, true, true);
-
 	_ExplodeUrlString(url, PARSE_NO_MASK_BIT);
 	return *this;
 }
@@ -344,11 +346,6 @@ BUrl::SetPath(const BString& path)
 		// 2.D.
 		if (input == "." || input == "..") {
 			break;
-		}
-
-		if (input == "/.") {
-			input.Remove(1, 1);
-			continue;
 		}
 
 		// 2.E.

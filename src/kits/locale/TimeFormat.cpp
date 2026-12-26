@@ -219,6 +219,8 @@ BTimeFormat::Parse(BString source, BTimeFormatStyle style, BTime& output)
 	ParsePosition p(0);
 	UDate date = timeFormatter->parse(UnicodeString::fromUTF8(source.String()),
 		p);
+	if (p.getErrorIndex() >= 0 || p.getIndex() == 0)
+		return B_BAD_DATA;
 
 	output.SetTime(0, 0, 0);
 	output.AddMilliseconds(date);

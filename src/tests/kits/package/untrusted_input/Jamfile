@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests kits package untrusted_input ;
+
+UsePrivateHeaders app kernel package ;
+
+SimpleTest untrusted_input_test : untrusted_input_test.cpp
+	: package be [ TargetLibstdc++ ] ;

@@ -209,6 +209,11 @@ BClipboard::Commit(bool failIfChanged)
 		&& message.AddBool("fail if changed", failIfChanged) == B_OK)
 		status = fClipHandler.SendMessage(&message, &reply);
 
+	// The registrar replies B_REG_RESULT with its "result", which is an
+	// error when failIfChanged is set and another commit came first.
+	if (status == B_OK && reply.FindInt32("result", &status) != B_OK)
+		status = B_ERROR;
+
 	if (status == B_OK) {
 		int32 count;
 		if (reply.FindInt32("count", &count) == B_OK)
