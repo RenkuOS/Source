@@ -129,7 +129,8 @@ private:
 			status_t			_UpdateModeList();
 			status_t			_UpdateFrameBufferConfig();
 			status_t			_UpdateBackBuffer();
-			bool				_PresentWithAccelerant(/*const*/ BRegion& region);
+			bool				_PresentWithAccelerant(
+									/*const*/ BRegion& region);
 			void				_SetHasBackBuffer(bool hasBackBuffer);
 			void				_ApplyDamageReportingLocked();
 			BRect				_DrawingBounds() const;

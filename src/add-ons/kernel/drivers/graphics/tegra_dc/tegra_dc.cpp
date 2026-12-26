@@ -38,6 +38,7 @@
 #include <graphic_driver.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <team.h>
 #include <vm/vm.h>
 
 #include <gpio/tegra.h>
@@ -1073,7 +1074,11 @@ tegra_dc_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				back.bytes_per_row, back.area);
 			if (status != B_OK)
 				return status;
-			return user_memcpy(buffer, &back, sizeof(back));
+			if (user_memcpy(buffer, &back, sizeof(back)) != B_OK) {
+				vm_delete_area(team_get_current_team_id(), back.area, true);
+				return B_BAD_ADDRESS;
+			}
+			return B_OK;
 		}
 
 		case TEGRA_DC_PRESENT:

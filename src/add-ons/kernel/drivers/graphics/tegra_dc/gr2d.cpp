@@ -17,8 +17,8 @@
 	before the engine reads it.
 
 	Nothing here is touched before app_server asks for a back buffer. If the
-	engine does not answer, it is left alone from then on, and app_server
-	copies with the CPU as it does without it.
+	engine does not answer, it is left alone until the driver is loaded again,
+	and app_server copies with the CPU as it does without it.
 */
 
 
@@ -31,6 +31,7 @@
 #include <arch_cpu.h>
 #include <lock.h>
 #include <smp.h>
+#include <team.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -105,6 +106,8 @@ static const uint32 kPushBufferSize = B_PAGE_SIZE;
 static const uint32 kSetupWords = 18;
 static const uint32 kRectWords = 6;
 static const bigtime_t kTimeout = 100000;
+static const uint32 kMaxLostInterrupts = 10;
+	// each of them costs kTimeout
 
 
 static mutex sEngineLock = MUTEX_INITIALIZER("tegra 2d engine");
@@ -121,13 +124,15 @@ static struct {
 	sem_id				done_sem;
 	bool				ready;
 	bool				failed;
+	uint32				lost_interrupts;
 
 	area_id				back_area;
+	team_id				back_team;		// that asked for it
 	phys_addr_t			back_physical;
 	uint32				back_height;
 	uint32				back_bytes_per_row;
-} sEngine = { -1, -1, -1, NULL, NULL, NULL, 0, 0, -1, false, false, -1, 0, 0,
-	0 };
+} sEngine = { -1, -1, -1, NULL, NULL, NULL, 0, 0, -1, false, false, 0, -1, -1,
+	0, 0, 0 };
 
 
 static inline uint32
@@ -362,15 +367,23 @@ wait_for_engine(uint32 value)
 
 	write_host(SYNC_THRESH_INT_DISABLE, 1u << GR2D_SYNCPT);
 	if (syncpt_reached(value)) {
+		// The copy is there and the engine has nothing left to do. A single
+		// late interrupt is no reason to give it up.
 		ERROR("the 2D engine is done, but there was no interrupt\n");
-	} else {
-		ERROR("the 2D engine doesn't answer (sync point %#" B_PRIx32
-			" instead of %#" B_PRIx32 ", put %#" B_PRIx32 ", get %#" B_PRIx32
-			")\n", read_host(SYNC_SYNCPT), value, read_host(CHANNEL_DMAPUT),
-			read_host(CHANNEL_DMAGET));
+		if (++sEngine.lost_interrupts >= kMaxLostInterrupts) {
+			ERROR("too many lost interrupts, not using the 2D engine\n");
+			sEngine.failed = true;
+		}
+		return B_OK;
 	}
 
-	// It may still read its commands and buffers: they are kept.
+	ERROR("the 2D engine doesn't answer (sync point %#" B_PRIx32
+		" instead of %#" B_PRIx32 ", put %#" B_PRIx32 ", get %#" B_PRIx32
+		")\n", read_host(SYNC_SYNCPT), value, read_host(CHANNEL_DMAPUT),
+		read_host(CHANNEL_DMAGET));
+
+	// It may still read its commands and buffers: they are kept, and so is its
+	// clock, as it may be in the middle of a memory access.
 	write_host(CHANNEL_DMACTRL, DMACTRL_STOP);
 	write_host(SYNC_CHANNEL_TEARDOWN, 1u << GR2D_CHANNEL);
 	sEngine.failed = true;
@@ -384,6 +397,8 @@ wait_for_engine(uint32 value)
 /*!	Allocates the buffer gr2d_present() copies from, in place of the last one,
 	and clones it into the calling team, which owns the clone. The memory is
 	there for as long as either of them is.
+	There is only one: while the team that asked for it is alive, no other team
+	gets one or can copy from it.
 */
 status_t
 gr2d_allocate_back_buffer(uint32 height, uint32 bytesPerRow, area_id& _clone)
@@ -393,6 +408,13 @@ gr2d_allocate_back_buffer(uint32 height, uint32 bytesPerRow, area_id& _clone)
 	status_t status = init_engine();
 	if (status != B_OK)
 		return status;
+
+	const team_id team = team_get_current_team_id();
+	team_info info;
+	if (sEngine.back_area >= 0 && sEngine.back_team != team
+		&& get_team_info(sEngine.back_team, &info) == B_OK) {
+		return B_BUSY;
+	}
 
 	delete_area(sEngine.back_area);
 	sEngine.back_area = -1;
@@ -413,6 +435,7 @@ gr2d_allocate_back_buffer(uint32 height, uint32 bytesPerRow, area_id& _clone)
 		return clone;
 	}
 
+	sEngine.back_team = team;
 	sEngine.back_height = height;
 	sEngine.back_bytes_per_row = bytesPerRow;
 	_clone = clone;
@@ -433,6 +456,8 @@ gr2d_present(phys_addr_t frameBuffer, uint32 width, uint32 height,
 		return B_NO_INIT;
 	if (sEngine.failed)
 		return B_DEV_NOT_READY;
+	if (sEngine.back_team != team_get_current_team_id())
+		return B_NOT_ALLOWED;
 	if (count == 0 || count > TEGRA_DC_MAX_PRESENT_RECTS)
 		return B_BAD_VALUE;
 
@@ -506,14 +531,19 @@ gr2d_uninit()
 {
 	MutexLocker _(sEngineLock);
 
-	// After a failure the engine may still be at it.
-	if (!sEngine.ready || sEngine.failed)
+	if (!sEngine.ready)
 		return;
 
 	write_host(CHANNEL_DMACTRL, DMACTRL_STOP);
 	write_host(SYNC_THRESH_INT_DISABLE, 1u << GR2D_SYNCPT);
 	remove_io_interrupt_handler(TEGRA20_HOST1X_SYNCPT_INTERRUPT,
 		syncpt_interrupt, NULL);
+
+	if (sEngine.failed) {
+		// The engine may still read these: their memory is never freed.
+		sEngine.push_area = -1;
+		sEngine.back_area = -1;
+	}
 	delete_area(sEngine.back_area);
 	sEngine.back_area = -1;
 	sEngine.ready = false;
