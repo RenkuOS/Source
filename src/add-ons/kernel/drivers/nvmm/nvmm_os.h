@@ -186,6 +186,35 @@ status_t os_mtx_lock(os_mtx_t *lock);
 #define os_mtx_unlock(lock)	mutex_unlock(lock)
 #endif
 
+/* Spinlocks (safe to acquire with preemption disabled, e.g. inside vcpu_run). */
+#if defined(__HAIKU__)
+typedef spinlock os_spinlock_t;
+typedef cpu_status os_irq_state_t;
+#define os_spinlock_init(l)	B_INITIALIZE_SPINLOCK(l)
+#define os_spinlock_destroy(l)	((void)(l))
+#define os_spinlock_lock(l, st)	do { \
+	(st) = disable_interrupts(); \
+	acquire_spinlock(l); \
+} while (0)
+#define os_spinlock_unlock(l, st)	do { \
+	release_spinlock(l); \
+	restore_interrupts(st); \
+} while (0)
+#else
+typedef os_mtx_t os_spinlock_t;
+typedef int os_irq_state_t;
+#define os_spinlock_init(l)	os_mtx_init(l)
+#define os_spinlock_destroy(l)	os_mtx_destroy(l)
+#define os_spinlock_lock(l, st)	do { \
+	(void)(st); \
+	os_mtx_lock(l); \
+} while (0)
+#define os_spinlock_unlock(l, st)	do { \
+	(void)(st); \
+	os_mtx_unlock(l); \
+} while (0)
+#endif
+
 /* Malloc. */
 #if defined(__NetBSD__)
 #include <sys/kmem.h>
