@@ -9,6 +9,7 @@
 
 #include <String.h>
 #include <StringList.h>
+#include <StringPrivate.h>
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
@@ -35,9 +36,15 @@ class StringListTest : public CppUnit::TestFixture {
 public:
 	CPPUNIT_TEST_SUITE(StringListTest);
 	CPPUNIT_TEST(SortItems_IsSorted);
+	CPPUNIT_TEST(AddList_Self);
+	CPPUNIT_TEST(AddList_SelfAtIndex);
+	CPPUNIT_TEST(Replace_LockedString);
 	CPPUNIT_TEST_SUITE_END();
 
 	void SortItems_IsSorted();
+	void AddList_Self();
+	void AddList_SelfAtIndex();
+	void Replace_LockedString();
 
 private:
 	void Initialize(BStringList& list, int size);
@@ -104,6 +111,71 @@ StringListTest::SortItems_IsSorted()
 		CPPUNIT_ASSERT(IsSorted(clone));
 		CPPUNIT_ASSERT(Equals(list, clone));
 	}
+}
+
+
+static int32
+RefCount(const BString& string)
+{
+	return BString::Private::DataRefCount(BString::Private(string).Data());
+}
+
+
+void
+StringListTest::AddList_Self()
+{
+	BString apple("Apple");
+	BStringList list;
+	list.Add(apple);
+	list.Add(BString("Orange"));
+
+	CPPUNIT_ASSERT(list.Add(list));
+	CPPUNIT_ASSERT_EQUAL(4, list.CountStrings());
+	CPPUNIT_ASSERT(list.StringAt(0) == "Apple");
+	CPPUNIT_ASSERT(list.StringAt(1) == "Orange");
+	CPPUNIT_ASSERT(list.StringAt(2) == "Apple");
+	CPPUNIT_ASSERT(list.StringAt(3) == "Orange");
+
+	// "apple" and the two list entries
+	CPPUNIT_ASSERT_EQUAL(3, RefCount(apple));
+}
+
+
+void
+StringListTest::AddList_SelfAtIndex()
+{
+	BString apple("Apple");
+	BStringList list;
+	list.Add(apple);
+	list.Add(BString("Orange"));
+	list.Add(BString("Banana"));
+
+	CPPUNIT_ASSERT(list.Add(list, 1));
+	CPPUNIT_ASSERT_EQUAL(6, list.CountStrings());
+	const char* expected[] = { "Apple", "Apple", "Orange", "Banana", "Orange",
+		"Banana" };
+	for (int32 i = 0; i < 6; i++)
+		CPPUNIT_ASSERT(list.StringAt(i) == expected[i]);
+
+	CPPUNIT_ASSERT_EQUAL(3, RefCount(apple));
+}
+
+
+void
+StringListTest::Replace_LockedString()
+{
+	BStringList list;
+	list.Add(BString("Apple"));
+
+	BString string("Orange");
+	char* buffer = string.LockBuffer(0);
+	CPPUNIT_ASSERT(list.Replace(0, string));
+
+	// The list must have its own copy, not the locked buffer.
+	buffer[0] = 'X';
+	string.UnlockBuffer();
+	CPPUNIT_ASSERT(list.StringAt(0) == "Orange");
+	CPPUNIT_ASSERT(string == "Xrange");
 }
 
 
