@@ -1,6 +1,7 @@
 /*
  * Copyright 2005-2007, Axel Dörfler, axeld@pinc-software.de. All rights reserved.
  * Copyright 2009, Maxime Simon, maxime.simon@gmail.com. All rights reserved.
+ * Modifications Copyright 2026 Akakor.
  * Distributed under the terms of the MIT License.
  */
 
@@ -43,7 +44,7 @@ ConfigView::ConfigView(uint32 flags)
 	BStringView *fVersion = new BStringView("version", version);
 
 	BStringView *fCopyright = new BStringView("copyright",
-		B_UTF8_COPYRIGHT "2007-2021 Haiku Inc.");
+		B_UTF8_COPYRIGHT "2007-2021 Haiku Inc., 2026 Akakor");
 
 #ifdef USES_LIBRAW
 	BString librawInfo = B_TRANSLATE(

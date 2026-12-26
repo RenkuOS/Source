@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators raw ;
+
+# Tests the RAW translator of the running system with small DNG files it makes
+# itself, and with the RAW files given as arguments.
+SimpleTest raw_translator_test :
+	raw_translator_test.cpp
+	: be translation [ TargetLibsupc++ ]
+;

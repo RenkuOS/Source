@@ -1,5 +1,6 @@
 SubDir HAIKU_TOP src add-ons translators raw ;
 
+UsePrivateHeaders shared ;
 SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
 
 AddResources RAWTranslator : RAWTranslator.rdef ;
