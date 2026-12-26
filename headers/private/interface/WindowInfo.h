@@ -85,6 +85,10 @@ status_t get_window_preview(int32 windowToken, BBitmap* bitmap,
 // other workspaces keep their last picture for get_window_preview().
 status_t keep_window_previews(bool keep);
 
+// RenkuOS: Mission Control & Window Snapping window actions by server token.
+status_t set_window_workspaces(int32 windowToken, uint32 workspaces);
+status_t snap_window(int32 windowToken, BRect outerFrame);
+
 }	// namespace BPrivate
 
 

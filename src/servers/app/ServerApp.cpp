@@ -4147,6 +4147,32 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 			break;
 		}
+		case AS_SET_WINDOW_WORKSPACES_BY_TOKEN:
+		{
+			int32 token = -1;
+			uint32 workspaces = 0;
+			status_t status = B_BAD_VALUE;
+			if (link.Read<int32>(&token) == B_OK
+				&& link.Read<uint32>(&workspaces) == B_OK) {
+				status = fDesktop->SetWindowWorkspacesByToken(token, workspaces);
+			}
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+		case AS_SNAP_WINDOW_BY_TOKEN:
+		{
+			int32 token = -1;
+			BRect outerFrame;
+			status_t status = B_BAD_VALUE;
+			if (link.Read<int32>(&token) == B_OK
+				&& link.Read<BRect>(&outerFrame) == B_OK) {
+				status = fDesktop->SnapWindowByToken(token, outerFrame);
+			}
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
 		case AS_GET_COMPOSITED_LAMP_EFFECT:
 		{
 			DesktopSettings settings(fDesktop);

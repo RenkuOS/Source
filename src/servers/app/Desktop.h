@@ -215,6 +215,15 @@ public:
 
 			void				SetWindowWorkspaces(Window* window,
 									uint32 workspaces);
+			status_t			SetWindowWorkspacesByToken(int32 windowToken,
+									uint32 workspaces);
+			status_t			SnapWindowByToken(int32 windowToken,
+									const BRect& outerFrame);
+			void				SnapWindowToZone(Window* window, int32 zone);
+			void				RestorePreSnapWindow(Window* window,
+									float pointerX);
+			BRect				UsableWorkArea(const Window* window,
+									BRect* outScreenFrame = NULL);
 
 			void				AddWindow(Window* window);
 			void				RemoveWindow(Window* window);
@@ -337,6 +346,7 @@ private:
 			bool				_CheckSendFakeMouseMoved(
 									const Window* lastWindowUnderMouse);
 			void				_SendFakeMouseMoved(Window* window = NULL);
+			bool				_DeskbarFrameLocked(BRect& deskbar);
 			bool				_DeskbarPointFor(const Window* window,
 									BPoint& point);
 

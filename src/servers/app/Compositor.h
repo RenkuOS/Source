@@ -100,6 +100,12 @@ public:
 			// is turned to glass is laid over the blur.
 			void				SetGlass(uint8 glass, uint8 opacity);
 
+			// Translucent window-snapping preview outline shown beneath a
+			// dragged window while hovering an edge or corner snap zone.
+			void				SetSnapPreview(const Window* dragWindow,
+									const BRect& rect, rgb_color accent);
+			void				ClearSnapPreview();
+
 private:
 			struct Wobble;
 			struct SceneEntry {
@@ -213,6 +219,8 @@ private:
 			void				_MixEdges(RenderingBuffer* target,
 									Window* window, const BRegion& region,
 									const std::vector<uint32>& sharp);
+			void				_DrawSnapPreview(RenderingBuffer* target,
+									const BRect& band) const;
 
 private:
 			Desktop*			fDesktop;
@@ -271,6 +279,16 @@ private:
 			const void*			fSceneBits;
 			uint32				fSceneWidth;
 			uint32				fSceneHeight;
+
+			BLocker				fSnapPreviewLock;
+			bool				fSnapPreviewActive;
+			const Window*		fSnapPreviewWindow;
+			BRect				fSnapPreviewRect;
+			rgb_color			fSnapPreviewColor;
+			bool				fBandSnapActive;
+			const Window*		fBandSnapWindow;
+			BRect				fBandSnapRect;
+			rgb_color			fBandSnapColor;
 };
 
 

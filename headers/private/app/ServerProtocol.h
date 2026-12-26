@@ -428,6 +428,13 @@ enum {
 	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
 };
 
+// RenkuOS: Mission Control & Window Snapping server-token window actions.
+// Fixed FourCC values outside the sequential range so older app_server
+// instances reply B_ERROR safely.
+enum {
+	AS_SET_WINDOW_WORKSPACES_BY_TOKEN = 'RSws',
+	AS_SNAP_WINDOW_BY_TOKEN		= 'RSsn',
+};
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

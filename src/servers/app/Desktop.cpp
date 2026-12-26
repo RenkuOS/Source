@@ -44,6 +44,7 @@
 #include <PrivateScreen.h>
 #include <ServerProtocol.h>
 #include <ServerReadOnlyMemory.h>
+#include <SnapZoneSolver.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
 #include <driver_settings.h>
@@ -1737,19 +1738,11 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 }
 
 
-/*!	The point of the Deskbar nearest to \a window, a little inside it, for
-	the window to pour into as it is minimized. app_server doesn't know where
-	the window's own entry is. Returns false if the Deskbar can't be seen.
-	The window lock must be held.
-*/
 bool
-Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+Desktop::_DeskbarFrameLocked(BRect& deskbar)
 {
-	static const float kInset = 8;
-
 	// Its main window is the largest one it shows; the others are menus and
-	// tool tips.
-	BRect deskbar;
+	// tool tips. Window lock must be held.
 	float largest = -1;
 	for (Window* other = fAllWindows.FirstWindow(); other != NULL;
 			other = other->NextWindow(kAllWindowList)) {
@@ -1766,7 +1759,22 @@ Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
 			deskbar = frame;
 		}
 	}
-	if (largest < 0)
+	return largest >= 0;
+}
+
+
+/*!	The point of the Deskbar nearest to \a window, a little inside it, for
+	the window to pour into as it is minimized. app_server doesn't know where
+	the window's own entry is. Returns false if the Deskbar can't be seen.
+	The window lock must be held.
+*/
+bool
+Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
+{
+	static const float kInset = 8;
+
+	BRect deskbar;
+	if (!_DeskbarFrameLocked(deskbar))
 		return false;
 
 	const BRect frame = window->Frame();
@@ -1777,6 +1785,217 @@ Desktop::_DeskbarPointFor(const Window* window, BPoint& point)
 	point.x = max_c(deskbar.left, min_c(middle.x, deskbar.right));
 	point.y = max_c(deskbar.top, min_c(middle.y, deskbar.bottom));
 	return true;
+}
+
+
+BRect
+Desktop::UsableWorkArea(const Window* window, BRect* outScreenFrame)
+{
+	BRect screenFrame(0, 0, 1023, 767);
+	{
+		AutoReadLocker _(fScreenLock);
+		const ::Screen* screen = window != NULL ? window->Screen() : NULL;
+		if (screen == NULL)
+			screen = fVirtualScreen.ScreenByID(0);
+		if (screen != NULL)
+			screenFrame = screen->Frame();
+	}
+	if (outScreenFrame != NULL)
+		*outScreenFrame = screenFrame;
+
+	BRect deskbarFrame;
+	bool hasDeskbar = false;
+	{
+		AutoReadLocker _(fWindowLock);
+		hasDeskbar = _DeskbarFrameLocked(deskbarFrame);
+	}
+
+	BPrivate::SnapRect sRect = { screenFrame.left, screenFrame.top,
+		screenFrame.right, screenFrame.bottom };
+	BPrivate::SnapRect dRect = { deskbarFrame.left, deskbarFrame.top,
+		deskbarFrame.right, deskbarFrame.bottom };
+	BPrivate::SnapRect wRect = BPrivate::SnapZoneSolver::ComputeUsableWorkArea(
+		sRect, hasDeskbar, dRect);
+	return BRect(wRect.left, wRect.top, wRect.right, wRect.bottom);
+}
+
+
+void
+Desktop::SnapWindowToZone(Window* window, int32 zone)
+{
+	if (window == NULL || zone == BPrivate::kSnapNone)
+		return;
+
+	BRect workArea = UsableWorkArea(window);
+
+	AutoWriteLocker _(fWindowLock);
+	if ((window->Flags() & (B_NOT_MOVABLE | B_NOT_RESIZABLE)) != 0
+		|| !window->IsNormal()) {
+		return;
+	}
+
+	BRect content = window->Frame();
+	if (!window->HasPreSnapFrame())
+		window->SetPreSnapFrame(content);
+
+	BRegion fullRegion;
+	window->GetFullRegion(&fullRegion);
+	BRect outer = fullRegion.Frame();
+
+	BPrivate::SnapDecorInsets insets;
+	insets.left = outer.IsValid() ? max_c(0.0f, content.left - outer.left) : 0.0f;
+	insets.top = outer.IsValid() ? max_c(0.0f, content.top - outer.top) : 0.0f;
+	insets.right = outer.IsValid() ? max_c(0.0f, outer.right - content.right) : 0.0f;
+	insets.bottom = outer.IsValid() ? max_c(0.0f, outer.bottom - content.bottom) : 0.0f;
+
+	int32 minW = 0, maxW = 0, minH = 0, maxH = 0;
+	window->GetSizeLimits(&minW, &maxW, &minH, &maxH);
+	BPrivate::SnapSizeLimits limits;
+	limits.minWidth = (float)minW;
+	limits.maxWidth = (float)maxW;
+	limits.minHeight = (float)minH;
+	limits.maxHeight = (float)maxH;
+
+	BPrivate::SnapRect wRect = { workArea.left, workArea.top,
+		workArea.right, workArea.bottom };
+	BPrivate::SnapRect target = BPrivate::SnapZoneSolver::ComputeSnapContentRect(
+		(BPrivate::SnapZone)zone, wRect, insets, limits, 0.0f);
+
+	float dx = floorf(target.left - content.left);
+	float dy = floorf(target.top - content.top);
+	float dw = floorf(target.Width() - content.Width());
+	float dh = floorf(target.Height() - content.Height());
+
+	if (dx != 0.0f || dy != 0.0f)
+		MoveWindowBy(window, dx, dy);
+	if (dw != 0.0f || dh != 0.0f)
+		ResizeWindowBy(window, dw, dh);
+}
+
+
+void
+Desktop::RestorePreSnapWindow(Window* window, float pointerX)
+{
+	if (window == NULL)
+		return;
+
+	BRect workArea = UsableWorkArea(window);
+
+	AutoWriteLocker _(fWindowLock);
+	if (!window->HasPreSnapFrame()
+		|| (window->Flags() & (B_NOT_MOVABLE | B_NOT_RESIZABLE)) != 0) {
+		return;
+	}
+
+	BRect cur = window->Frame();
+	BRect pre = window->PreSnapFrame();
+	window->ClearPreSnapFrame();
+
+	BPrivate::SnapRect curR = { cur.left, cur.top, cur.right, cur.bottom };
+	BPrivate::SnapRect preR = { pre.left, pre.top, pre.right, pre.bottom };
+	BPrivate::SnapRect workR = { workArea.left, workArea.top,
+		workArea.right, workArea.bottom };
+	BPrivate::SnapRect restored = BPrivate::SnapZoneSolver::ComputeUnsnapContentRect(
+		curR, preR, pointerX, workR);
+
+	float dx = floorf(restored.left - cur.left);
+	float dw = floorf(restored.Width() - cur.Width());
+	float dh = floorf(restored.Height() - cur.Height());
+
+	if (dx != 0.0f)
+		MoveWindowBy(window, dx, 0.0f);
+	if (dw != 0.0f || dh != 0.0f)
+		ResizeWindowBy(window, dw, dh);
+}
+
+
+status_t
+Desktop::SetWindowWorkspacesByToken(int32 windowToken, uint32 workspaces)
+{
+	if (workspaces == 0)
+		return B_BAD_VALUE;
+
+	AutoWriteLocker _(fWindowLock);
+	::ServerWindow* serverWindow = NULL;
+	Window* window = NULL;
+	if (BPrivate::gDefaultTokens.GetToken(windowToken,
+			B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+		|| serverWindow == NULL
+		|| (window = serverWindow->Window()) == NULL) {
+		return B_BAD_VALUE;
+	}
+	if (!window->IsNormal())
+		return B_NOT_ALLOWED;
+
+	SetWindowWorkspaces(window, workspaces);
+	return B_OK;
+}
+
+
+status_t
+Desktop::SnapWindowByToken(int32 windowToken, const BRect& outerFrame)
+{
+	if (!isfinite(outerFrame.left) || !isfinite(outerFrame.top)
+		|| !isfinite(outerFrame.right) || !isfinite(outerFrame.bottom)
+		|| !outerFrame.IsValid() || outerFrame.Width() < 40.0f
+		|| outerFrame.Height() < 40.0f || outerFrame.Width() > 32768.0f
+		|| outerFrame.Height() > 32768.0f) {
+		return B_BAD_VALUE;
+	}
+
+	AutoWriteLocker _(fWindowLock);
+	::ServerWindow* serverWindow = NULL;
+	Window* window = NULL;
+	if (BPrivate::gDefaultTokens.GetToken(windowToken,
+			B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+		|| serverWindow == NULL
+		|| (window = serverWindow->Window()) == NULL) {
+		return B_BAD_VALUE;
+	}
+	if ((window->Flags() & (B_NOT_MOVABLE | B_NOT_RESIZABLE)) != 0
+		|| !window->IsNormal() || window->IsHidden()) {
+		return B_NOT_ALLOWED;
+	}
+
+	BRect content = window->Frame();
+	if (!window->HasPreSnapFrame())
+		window->SetPreSnapFrame(content);
+
+	BRegion fullRegion;
+	window->GetFullRegion(&fullRegion);
+	BRect outer = fullRegion.Frame();
+
+	float insetL = outer.IsValid() ? max_c(0.0f, content.left - outer.left) : 0.0f;
+	float insetT = outer.IsValid() ? max_c(0.0f, content.top - outer.top) : 0.0f;
+	float insetR = outer.IsValid() ? max_c(0.0f, outer.right - content.right) : 0.0f;
+	float insetB = outer.IsValid() ? max_c(0.0f, outer.bottom - content.bottom) : 0.0f;
+
+	float targetL = outerFrame.left + insetL;
+	float targetT = outerFrame.top + insetT;
+	float targetW = max_c(40.0f, outerFrame.Width() - insetL - insetR);
+	float targetH = max_c(40.0f, outerFrame.Height() - insetT - insetB);
+
+	int32 minW = 0, maxW = 0, minH = 0, maxH = 0;
+	window->GetSizeLimits(&minW, &maxW, &minH, &maxH);
+	if (minW > 0 && targetW < (float)minW)
+		targetW = (float)minW;
+	if (maxW > 0 && targetW > (float)maxW)
+		targetW = (float)maxW;
+	if (minH > 0 && targetH < (float)minH)
+		targetH = (float)minH;
+	if (maxH > 0 && targetH > (float)maxH)
+		targetH = (float)maxH;
+
+	float dx = floorf(targetL - content.left);
+	float dy = floorf(targetT - content.top);
+	float dw = floorf(targetW - content.Width());
+	float dh = floorf(targetH - content.Height());
+
+	if (dx != 0.0f || dy != 0.0f)
+		MoveWindowBy(window, dx, dy);
+	if (dw != 0.0f || dh != 0.0f)
+		ResizeWindowBy(window, dw, dh);
+	return B_OK;
 }
 
 
