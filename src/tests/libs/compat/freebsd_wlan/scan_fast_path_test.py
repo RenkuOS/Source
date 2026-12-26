@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Verify freebsd_wlan fast-scan ordering, preferred channel promotion,
+"""Verify freebsd_wlan fast-scan ordering, preferred/hint channel promotion,
 active-vs-passive default maxdwell, fresh NOJOIN cache matching, and which
 scans a scan-only request may reuse."""
 from pathlib import Path
@@ -50,12 +50,14 @@ fixture = r'''
 #define IEEE80211_SCAN_ACTIVE 0x0002
 #define IEEE80211_SCAN_NOBCAST 0x0020
 #define IEEE80211_SCAN_NOJOIN 0x0040
+#define IEEE80211_SCAN_GOTPICK 0x1000
 #define ISCAN_INTERRUPT 0x0004
 #define ISCAN_CANCEL 0x0008
 #define ISCAN_PAUSE (ISCAN_INTERRUPT | ISCAN_CANCEL)
 #define ISCAN_DEFAULT_MAXDWELL 0x0040
 #define ISCAN_CACHE_REUSED 0x0080
 #define ISCAN_FULL 0x0100
+#define ISCAN_PARTIAL 0x0200
 typedef unsigned int u_int;
 static int hz = 1000;
 static int ticks = 0;
@@ -91,6 +93,7 @@ struct ieee80211vap {
 	struct ieee80211com *iv_ic;
 	enum ieee80211_phymode iv_des_mode;
 	int iv_flags;
+	uint16_t iv_scan_hint_freq;
 };
 
 #define IEEE80211_SCAN_TABLE_LOCK(st) do { assert(!(st)->locked); (st)->locked = 1; } while (0)
@@ -210,11 +213,14 @@ int main(void)
 	assert_unique_all(&ss, ic.ic_nchans);
 	assert(ss.ss_chans[0]->ic_freq == 2437 && count_band_switches(&ss) == 1);
 
-	/* 3. Fallback to ic_curchan */
+	/* 3. Fallback to ic_curchan and boot hint override */
 	ic.ic_bsschan = IEEE80211_CHAN_ANYC; ic.ic_curchan = &ch149;
 	makescanlist(&ss, &vap, staScanTable);
 	assert(ss.ss_chans[0]->ic_freq == 5745 && count_band_switches(&ss) == 1);
-	ic.ic_curchan = IEEE80211_CHAN_ANYC;
+	ic.ic_curchan = &ch6; vap.iv_scan_hint_freq = 5200;
+	makescanlist(&ss, &vap, staScanTable);
+	assert(ss.ss_chans[0]->ic_freq == 5200 && count_band_switches(&ss) == 1);
+	ic.ic_curchan = IEEE80211_CHAN_ANYC; vap.iv_scan_hint_freq = 0;
 	makescanlist(&ss, &vap, staScanTable);
 	assert(ss.ss_chans[0]->ic_freq == 2412 && count_band_switches(&ss) == 1);
 
@@ -246,8 +252,8 @@ int main(void)
 	set_ie_ssid(e2.base.se_ssid, "HiddenCorp"); e1.next = &e2;
 	assert(sta_has_fresh_match(&ss) == 1 && !st.locked);
 
-	/* 6. Only a full, uncancelled scan is reused by a scan-only request,
-	 *    once and for 5 s at most */
+	/* 6. Only a full, uncancelled scan or one that stopped on its SSID is
+	 *    reused by a scan-only request, once and for 5 s at most */
 	struct scan_state priv;
 	int lastscan;
 	u_int valid;
@@ -255,13 +261,22 @@ int main(void)
 	ticks = 7000;
 	priv.base.ss_last = 10;
 
-	/* stopped after 2 of 10 channels: nothing to reuse */
+	/* stopped on its pick after 2 of 10 channels: partial, not full */
 	priv.base.ss_next = 2;
-	priv.base.ss_flags = IEEE80211_SCAN_NOJOIN;
-	priv.ss_iflags = ISCAN_FULL;
+	priv.base.ss_flags = IEEE80211_SCAN_NOJOIN | IEEE80211_SCAN_GOTPICK;
+	scan_note_result(&priv.base, &priv);
+	assert(priv.ss_iflags == ISCAN_PARTIAL && priv.ss_resulttime == 7000);
+	lastscan = -1; valid = 60000;
+	assert(scan_only_reuse(priv.ss_iflags, priv.ss_resulttime, &lastscan, &valid) == 1);
+	assert(lastscan == 7000 && valid == 5000);
+	valid = 3000;
+	assert(scan_only_reuse(priv.ss_iflags, priv.ss_resulttime, &lastscan, &valid) == 1 && valid == 3000);
+	assert(scan_only_reuse(priv.ss_iflags | ISCAN_CACHE_REUSED, 7000, &lastscan, &valid) == 0);
+
+	/* a join scan that stopped on its pick is nothing to reuse */
+	priv.base.ss_flags = IEEE80211_SCAN_GOTPICK;
 	scan_note_result(&priv.base, &priv);
 	assert(priv.ss_iflags == 0);
-	lastscan = -1; valid = 60000;
 	assert(scan_only_reuse(priv.ss_iflags, priv.ss_resulttime, &lastscan, &valid) == 0);
 
 	/* cancelled or interrupted, even on the last channel */
@@ -283,11 +298,7 @@ int main(void)
 	priv.ss_iflags = ISCAN_CACHE_REUSED; priv.base.ss_next = 10; ticks = 9000;
 	scan_note_result(&priv.base, &priv);
 	assert(priv.ss_iflags == ISCAN_FULL && priv.ss_resulttime == 9000);
-	assert(scan_only_reuse(priv.ss_iflags, priv.ss_resulttime, &lastscan, &valid) == 1);
-	assert(lastscan == 9000 && valid == 5000);
-	valid = 3000;
-	assert(scan_only_reuse(priv.ss_iflags, priv.ss_resulttime, &lastscan, &valid) == 1 && valid == 3000);
-	assert(scan_only_reuse(priv.ss_iflags | ISCAN_CACHE_REUSED, 9000, &lastscan, &valid) == 0);
+	assert(scan_only_reuse(priv.ss_iflags, priv.ss_resulttime, &lastscan, &valid) == 1 && lastscan == 9000);
 
 	/* every channel, but with directed probes only */
 	priv.base.ss_flags = IEEE80211_SCAN_NOJOIN | IEEE80211_SCAN_NOBCAST;
