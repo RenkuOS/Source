@@ -168,12 +168,44 @@ test_vlapic_reset_and_msi_logic(void)
 }
 
 
+static void
+test_vlapic_security_hardening(void)
+{
+	/* SEC-19: host LAPIC timer period floor (>= 250 us; set to 300 us) */
+	assert(NVMM_VLAPIC_MIN_PERIOD_US >= 250U);
+	assert(nvmm_vlapic_timer_period_us(0U, 1U) == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(nvmm_vlapic_timer_period_us(1U, 1U) == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(nvmm_vlapic_timer_period_us(299999U, 1U) == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(nvmm_vlapic_timer_period_us(300000U, 1U) == 300ULL);
+	assert(nvmm_vlapic_timer_period_us(1000000U, 16U) == 16000ULL);
+	assert(nvmm_vlapic_timer_period_us(1000000U, 0U) == 1000ULL);
+
+	/* SEC-57: architectural read-only APIC registers & OOB offsets blocked */
+	static const uint32_t ro[] = {
+		0x0020U, 0x0030U, 0x0090U, 0x00A0U, 0x00C0U, 0x0390U, 0x0400U, 0x0FFCU
+	};
+	for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); i++)
+		assert(nvmm_vlapic_reg_is_readonly(ro[i]));
+	for (uint32_t off = 0x0100U; off < 0x0280U; off += 4U)
+		assert(nvmm_vlapic_reg_is_readonly(off));
+
+	/* Writable APIC registers remain permitted */
+	static const uint32_t rw[] = {
+		0x0080U, 0x00B0U, 0x00D0U, 0x00E0U, 0x00F0U, 0x0280U, 0x0300U, 0x0310U,
+		0x0320U, 0x0330U, 0x0340U, 0x0350U, 0x0360U, 0x0370U, 0x0380U, 0x03E0U
+	};
+	for (size_t i = 0; i < sizeof(rw) / sizeof(rw[0]); i++)
+		assert(!nvmm_vlapic_reg_is_readonly(rw[i]));
+}
+
+
 int
 main(void)
 {
 	test_vlapic_logic();
 	test_vmx_irq_state_logic();
 	test_vlapic_reset_and_msi_logic();
+	test_vlapic_security_hardening();
 	printf("h_irqchip_test: all tests passed\n");
 	return 0;
 }
