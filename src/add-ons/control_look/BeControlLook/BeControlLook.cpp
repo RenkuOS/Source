@@ -592,12 +592,15 @@ BeControlLook::DrawScrollBarThumb(BView* view, BRect& rect,
 
 	BRect orig(rect);
 
-	// shine = 255
-	rgb_color shine = tint_color(base, B_LIGHTEN_MAX_TINT);
+	rgb_color shine = base.IsDark()
+		? tint_color(base, 0.85f)
+		: tint_color(base, B_LIGHTEN_MAX_TINT);
 	rgb_color bg;
 	if (isEnabled) {
 		// bg = 216
 		bg = base;
+	} else if (base.IsDark()) {
+		bg = tint_color(base, 1.15f);
 	} else {
 		// bg = 240
 		rgb_color lighten2 = tint_color(base, B_LIGHTEN_2_TINT);

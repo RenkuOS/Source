@@ -105,8 +105,11 @@ get_default_colors(BMessage* message)
 
 	for (int32 index = 0; index < kColorWhichCount; ++index) {
 		color_which which = index_to_color_which(index);
-		message->AddColor(ui_color_name(which),
-			BPrivate::kDefaultColors[index]);
+		if (color_which_to_index(which) < 0)
+			continue;
+		const char* name = ui_color_name(which);
+		if (name != NULL)
+			message->AddColor(name, BPrivate::kDefaultColors[index]);
 	}
 }
 
@@ -119,7 +122,11 @@ get_current_colors(BMessage* message)
 
 	for (int32 index = 0; index < kColorWhichCount; ++index) {
 		color_which which = index_to_color_which(index);
-		message->AddColor(ui_color_name(which), ui_color(which));
+		if (color_which_to_index(which) < 0)
+			continue;
+		const char* name = ui_color_name(which);
+		if (name != NULL)
+			message->AddColor(name, ui_color(which));
 	}
 }
 
