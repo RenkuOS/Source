@@ -8,6 +8,7 @@ UnitTestLib libsupporttest.so
 	: SupportKitTestAddon.cpp
 		ArchivableTest.cpp
 		AutolockTest.cpp
+		Base64Test.cpp
 
 		BlockCacheExerciseTest.cpp
 		BlockCacheConcurrencyTest.cpp
