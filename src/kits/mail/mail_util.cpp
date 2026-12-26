@@ -721,7 +721,8 @@ utf8_to_rfc2047 (char **bufp, ssize_t length, uint32 charset, char encoding)
 					encoded_len = encode_qp (encoded, convertedBuffer, convertedLength, true /* headerMode */);
 					break;
 				case base64:
-					encoded = (char *) malloc (convertedLength * 2);
+					encoded = (char *) malloc (max_encoded_length (base64,
+						convertedLength));
 					encoded_len = encode_base64 (encoded, convertedBuffer, convertedLength, true /* headerMode */);
 					break;
 				default: // Unknown encoding type, shouldn't happen.
