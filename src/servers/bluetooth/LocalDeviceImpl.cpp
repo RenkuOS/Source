@@ -2267,6 +2267,26 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 	}
 
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	if (rd == NULL && event->status == BT_OK) {
+		// Whoever connects is in the list since the request: this device was
+		// removed while it was connecting, when there was no link to close
+		// yet. It must not stay connected, or pair again, behind the back of
+		// the user.
+		TRACE_BT("LocalDeviceImpl: %s: %s was removed meanwhile, handle=%#x "
+			"is closed\n", __FUNCTION__,
+			bdaddrUtils::ToString(event->bdaddr).String(), event->handle);
+
+		BluetoothCommand<typed_command(hci_disconnect)> command(
+			OGF_LINK_CONTROL, OCF_DISCONNECT);
+		command->handle = event->handle;
+		command->reason = BT_REMOTE_USER_ENDED_CONNECTION;
+		if (fHCIDelegate->IssueCommand(command.Data(), command.Size())
+				== B_ERROR) {
+			TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+				__FUNCTION__);
+		}
+		return;
+	}
 	if (rd != NULL)
 		reply.AddData("bdaddr", B_ANY_TYPE, &event->bdaddr, sizeof(bdaddr_t));
 
