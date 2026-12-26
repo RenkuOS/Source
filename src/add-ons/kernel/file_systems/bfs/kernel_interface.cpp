@@ -753,6 +753,9 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			if (status == B_OK) {
 				file_cookie* cookie = (file_cookie*)_cookie;
 				cookie->open_mode |= BFS_OPEN_MODE_CHECKING;
+				// blocks this thread allocates from now on are reported
+				// to the checker
+				volume->SetCheckingThread(find_thread(NULL));
 			} else
 				volume->DeleteCheckVisitor();
 
@@ -765,6 +768,9 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			if (checker == NULL)
 				return B_NO_INIT;
 
+			// before the visitor is deleted, as another check can start then,
+			// and set its own thread
+			volume->SetCheckingThread(-1);
 			status_t status = checker->StopChecking();
 
 			if (status == B_OK) {
@@ -776,7 +782,6 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			}
 
 			volume->DeleteCheckVisitor();
-			volume->SetCheckingThread(-1);
 
 			return status;
 		}
@@ -1818,6 +1823,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 	if ((cookie->open_mode & BFS_OPEN_MODE_CHECKING) != 0) {
 		// "chkbfs" exited abnormally, so we have to stop it here...
 		FATAL(("check process was aborted!\n"));
+		volume->SetCheckingThread(-1);
 		volume->CheckVisitor()->StopChecking();
 		volume->DeleteCheckVisitor();
 	}

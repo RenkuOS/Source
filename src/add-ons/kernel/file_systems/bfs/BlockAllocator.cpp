@@ -9,6 +9,7 @@
 
 #include "BlockAllocator.h"
 
+#include "CheckVisitor.h"
 #include "Debug.h"
 #include "Inode.h"
 #include "Volume.h"
@@ -381,6 +382,9 @@ AllocationBlock::Free(uint16 start, uint16 numBlocks)
 */
 AllocationGroup::AllocationGroup()
 	:
+	fNumBits(0),
+	fNumBitmapBlocks(0),
+	fStart(0),
 	fFirstFree(-1),
 	fFreeBits(0),
 	fLargestValid(false),
@@ -1291,6 +1295,7 @@ BlockAllocator::_AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		run.Length());
 
 	T(Allocate(run));
+	_NoteCheckChange(run);
 	return B_OK;
 }
 
@@ -1340,6 +1345,65 @@ BlockAllocator::TransactionAborted()
 		fSavedGroups->RestoreState();
 		fSavedGroups = fSavedGroups->ForgetState();
 	}
+}
+
+
+/*!	Builds the info of all allocation groups, and the count of used blocks,
+	anew from the block bitmap, after it was changed without going through the
+	allocator: checkfs writes its own bitmap back when it repairs the volume,
+	and the groups would otherwise still hand out blocks that the repair has
+	just marked in use.
+	The caller must hold the allocator's lock.
+*/
+void
+BlockAllocator::RebuildGroups()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+
+	AllocationBlock cached(fVolume);
+	off_t freeBlocks = 0;
+
+	for (int32 i = 0; i < fNumGroups; i++) {
+		AllocationGroup& group = fGroups[i];
+		group.fFirstFree = -1;
+		group.fFreeBits = 0;
+		group.fLargestValid = false;
+
+		int32 start = 0, range = 0, bit = 0;
+		uint32 blocks = min_c(group.NumBitmapBlocks(), (uint32)fBlocksPerGroup);
+
+		for (uint32 block = 0; block < blocks; block++) {
+			if (cached.SetTo(group, block) != B_OK) {
+				// Do not use the free blocks of this group until the next
+				// mount: what was known about them can be wrong now.
+				FATAL(("could not read the bitmap of allocation group %"
+					B_PRId32 ", its free blocks are not used\n", i));
+				group.fFirstFree = -1;
+				group.fFreeBits = 0;
+				group.fLargestValid = false;
+				range = 0;
+				break;
+			}
+
+			for (uint32 j = 0; j < cached.NumBlockBits(); j++, bit++) {
+				if (!cached.IsUsed(j)) {
+					if (range++ == 0)
+						start = bit;
+				} else if (range > 0) {
+					group.AddFreeRange(start, range);
+					range = 0;
+				}
+			}
+		}
+		if (range > 0)
+			group.AddFreeRange(start, range);
+
+		freeBlocks += group.fFreeBits;
+	}
+
+	// Free() no longer counts the pending blocks as used
+	fVolume->SuperBlock().used_blocks = HOST_ENDIAN_TO_BFS_INT64(
+		fVolume->NumBlocks() - freeBlocks - fPendingBlocks);
 }
 
 
@@ -1462,6 +1526,7 @@ BlockAllocator::AllocateBlockRun(Transaction& transaction, block_run run)
 	fVolume->SuperBlock().used_blocks
 		= HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() + run.Length());
 
+	_NoteCheckChange(run);
 	return B_OK;
 }
 
@@ -1996,6 +2061,33 @@ BlockAllocator::PrepareDataAllocation(off_t blocks)
 	lock.Unlock();
 
 	fVolume->GetJournal(0)->FlushLogAndBlocks();
+}
+
+
+/*!	A check builds its own bitmap from the inodes it visits. Blocks that the
+	checking thread itself allocates in the meantime, for example when
+	checkfs writes its output to this volume, are reported to it, so that
+	a repair does not mark them free by mistake.
+*/
+void
+BlockAllocator::_NoteCheckChange(block_run run)
+{
+	::CheckVisitor* checker = _CheckingThreadVisitor();
+	if (checker != NULL)
+		checker->NoteChangedRun(run);
+}
+
+
+/*!	Returns the check that the current thread runs, or \c NULL. Only the
+	checking thread can allocate or free blocks during a check.
+*/
+::CheckVisitor*
+BlockAllocator::_CheckingThreadVisitor() const
+{
+	if (!fVolume->IsCheckingThread())
+		return NULL;
+
+	return fVolume->CheckVisitor();
 }
 
 

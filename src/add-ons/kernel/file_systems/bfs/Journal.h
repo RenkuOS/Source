@@ -210,10 +210,20 @@ public:
 		size_t blockSize = GetVolume()->BlockSize();
 
 		for (size_t i = 0; i < numBlocks; i++) {
-			void* block = block_cache_get_empty(cache, blockNumber + i,
-				ID());
-			if (block == NULL)
-				return B_ERROR;
+			// not block_cache_get_empty(): that does not keep the old contents
+			// of an uncached block, and an abort could not bring them back
+			void* block;
+			status_t status = block_cache_get_writable_etc(cache,
+				blockNumber + i, ID(), &block);
+			if (status == B_NO_MEMORY)
+				return status;
+			if (status != B_OK) {
+				// It cannot be read, so there are no old contents to keep,
+				// and writing it anew can repair it.
+				block = block_cache_get_empty(cache, blockNumber + i, ID());
+				if (block == NULL)
+					return status;
+			}
 
 			memcpy(block, buffer, blockSize);
 			buffer += blockSize;
