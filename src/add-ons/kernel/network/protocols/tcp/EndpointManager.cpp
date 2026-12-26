@@ -451,7 +451,11 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 				if ((endpoint->socket->options & SO_REUSEADDR) == 0)
 					return EADDRINUSE;
 
-				if (userState != TIME_WAIT && userState != CLOSED)
+				// With SO_REUSEADDR only a listener holds the address:
+				// connections still open or closing on it don't, as on
+				// FreeBSD (a server binds its port again after a client's
+				// connection, or while one is still going).
+				if (userState == LISTEN)
 					return EADDRINUSE;
 			}
 		}
