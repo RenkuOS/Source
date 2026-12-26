@@ -192,6 +192,10 @@ process_command(conversion_context &context, RTF::Command *command,
 	if (!strcmp(name, "tab")) {
 		return write_text(context, "\t", target);
 	}
+	if (!strcmp(name, "\\") || !strcmp(name, "{") || !strcmp(name, "}")) {
+		// escaped character
+		return write_text(context, name, target);
+	}
 	if (!strcmp(name, "'")) {
 		return write_unicode_char(context, command->Option(), target);
 	}
