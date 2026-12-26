@@ -112,6 +112,7 @@ class SdhciBus {
 			bool				_UsesSectorAddressing() const;
 			void				_SetAdmaAddress(phys_addr_t address);
 			uint64				_AdmaAddress();
+			uint32				_CommandResult();
 			status_t			_WaitDataLineIdle(bigtime_t timeout);
 			status_t			_SendDataCommand(uint8 command,
 									uint32 argument, uint16 transferMode,
@@ -140,6 +141,7 @@ class SdhciBus {
 
 	private:
 			struct registers*	fRegisters;
+			spinlock			fCompletionLock;
 			uint32				fCommandResult;
 			uint8				fIrq;
 			ConditionVariable	fInterruptNotifier;

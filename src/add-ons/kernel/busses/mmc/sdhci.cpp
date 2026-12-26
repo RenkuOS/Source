@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <driver_settings.h>
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include <bus/PCI.h>
@@ -61,6 +62,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
 	sdhci_controller controller)
 	:
 	fRegisters(registers),
+	fCompletionLock(B_SPINLOCK_INITIALIZER),
 	fCommandResult(0),
 	fIrq(irq),
 	fScanSemaphore(-1),
@@ -290,6 +292,14 @@ static const uint32 kDataStatusBits = SDHCI_INT_TRANS_CMP
 static const uint32 kClearableStatusBits = ~(uint32)(SDHCI_INT_CARD_INS
 	| SDHCI_INT_CARD_REM | SDHCI_INT_CARD_STATUS | SDHCI_INT_RETUNING);
 
+uint32
+SdhciBus::_CommandResult()
+{
+	InterruptsSpinLocker locker(fCompletionLock);
+	return fCommandResult;
+}
+
+
 // #pragma mark -
 /*
 PartA2, SD Host Controller Simplified Specification, Version 4.20
@@ -300,8 +310,13 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 {
 	TRACE("ExecuteCommand(%d, %x)\n", command, argument);
 
-	// First of all clear the result
-	fCommandResult = 0;
+	// The data thread can see transfer complete in the registers before
+	// the interrupt handler acknowledges it. Finish that acknowledgement
+	// before reusing the result and issuing another command.
+	{
+		InterruptsSpinLocker locker(fCompletionLock);
+		fCommandResult = 0;
+	}
 
 	// Check if it's possible to send a command right now.
 	// It is not possible to send a command as long as the command line is busy.
@@ -452,12 +467,13 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	// Wait for command response to be available ("command complete" interrupt)
 	TRACE("Wait for command complete...");
 	int rounds = 0;
+	uint32 commandStatus;
 	do {
 		status_t result = waiter.Wait(B_RELATIVE_TIMEOUT, 1000000);
 		if (result == B_TIMED_OUT) {
 			TRACE("Command complete interrupt did not trigger for a while, status %x\n",
 				fRegisters->interrupt_status);
-			if (++rounds >= 5 && fCommandResult == 0) {
+			if (++rounds >= 5 && _CommandResult() == 0) {
 				ERROR("no response to command %d after 5s (int status %08"
 					B_PRIx32 ", state %08" B_PRIx32 "), resetting\n", command,
 					fRegisters->interrupt_status,
@@ -469,11 +485,12 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 			panic("sdhci: Failed to wait for command complete: %s", strerror(result));
 
 		fInterruptNotifier.Add(&waiter);
-		TRACE("Command status: %x\n", fCommandResult);
+		commandStatus = _CommandResult();
+		TRACE("Command status: %x\n", commandStatus);
 		TRACE("real status = %x command line busy: %d\n",
 			fRegisters->interrupt_status,
 			fRegisters->present_state.CommandInhibit());
-	} while (fCommandResult == 0);
+	} while (commandStatus == 0);
 
 	TRACE("Command response available\n");
 
@@ -486,26 +503,28 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	const uint32 kCommandErrorBits = SDHCI_INT_COMMAND_TIMEOUT
 		| SDHCI_INT_COMMAND_CRC | SDHCI_INT_COMMAND_END_BIT
 		| SDHCI_INT_COMMAND_INDEX;
-	if (!dataCommand && (fCommandResult & SDHCI_INT_ERROR) != 0
-		&& (fCommandResult & SDHCI_INT_CMD_CMP) != 0
-		&& (fCommandResult & kCommandErrorBits) == 0) {
+	if (!dataCommand && (commandStatus & SDHCI_INT_ERROR) != 0
+		&& (commandStatus & SDHCI_INT_CMD_CMP) != 0
+		&& (commandStatus & kCommandErrorBits) == 0) {
 		static int32 sStaleLogCount = 0;
 		if (atomic_add(&sStaleLogCount, 1) < 20) {
 			ERROR("command %d: ignoring stale data error %08" B_PRIx32 "\n",
-				command, fCommandResult);
+				command, commandStatus);
 		}
-		fRegisters->interrupt_status = fCommandResult & kClearableStatusBits;
+		fRegisters->interrupt_status = commandStatus & kClearableStatusBits;
 		fRegisters->software_reset.ResetDataLine();
+		InterruptsSpinLocker locker(fCompletionLock);
 		fCommandResult &= ~(SDHCI_INT_ERROR | kDataErrorBits);
+		commandStatus = fCommandResult;
 	}
 
-	if (fCommandResult & SDHCI_INT_ERROR) {
+	if (commandStatus & SDHCI_INT_ERROR) {
 		// TODO is it a good idea to clear interrupts here from outside the interrupt handler?
 		// Write-1-to-clear register: write only the bits to acknowledge. A
 		// read-modify-write ("|=") would also clear bits that arrived in the
 		// meantime, without anybody having seen them.
-		fRegisters->interrupt_status = fCommandResult & kClearableStatusBits;
-		if (fCommandResult & SDHCI_INT_COMMAND_TIMEOUT) {
+		fRegisters->interrupt_status = commandStatus & kClearableStatusBits;
+		if (commandStatus & SDHCI_INT_COMMAND_TIMEOUT) {
 			ERROR("Command execution timed out\n");
 			// At this point, the "command inhibit" bit is not set yet, it will be set only after
 			// another command is sent while the controller is in the timeout state.
@@ -515,11 +534,11 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 			fRegisters->software_reset.ResetCommandAndDataLines();
 			return B_TIMED_OUT;
 		}
-		if (fCommandResult & SDHCI_INT_COMMAND_CRC) {
+		if (commandStatus & SDHCI_INT_COMMAND_CRC) {
 			ERROR("CRC error\n");
 			return B_BAD_VALUE;
 		}
-		ERROR("Command execution failed %x\n", fCommandResult);
+		ERROR("Command execution failed %x\n", commandStatus);
 		// TODO look at errors in interrupt_status register for more details
 		// and return a more appropriate error code
 		return B_ERROR;
@@ -562,7 +581,7 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	}
 
 	if ((replyType == Command::kR1bType)
-			&& (fCommandResult & SDHCI_INT_TRANSFER_MASK) == 0) {
+			&& (_CommandResult() & SDHCI_INT_TRANSFER_MASK) == 0) {
 		// R1b commands may use the data line so we must wait for the busy
 		// signal on DAT0 to end. This used to wait forever, which hung the
 		// whole bus if the card never released the line.
@@ -1064,7 +1083,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 			bigtime_t delay = 5;
 			while (true) {
 				uint32 live = fRegisters->interrupt_status;
-				uint32 recorded = fCommandResult;
+				uint32 recorded = _CommandResult();
 				intStatus = live | (recorded & kDataErrorBits);
 				if ((intStatus & kDataErrorBits) != 0) {
 					status = B_IO_ERROR;
@@ -1127,7 +1146,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		bool sawDataLineBusy = false;
 		while (true) {
 			uint32 live = fRegisters->interrupt_status;
-			uint32 recorded = fCommandResult;
+			uint32 recorded = _CommandResult();
 			intStatus = live | (recorded & (SDHCI_INT_TRANS_CMP | kDataErrorBits));
 
 			if ((intStatus & kDataErrorBits) != 0) {
@@ -1154,7 +1173,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				// a read taken as done before that left the data of the
 				// previous transfer in the buffer (seen on the Toshiba AC100
 				// eMMC: the backup GPT read returned the primary header).
-				uint32 again = fRegisters->interrupt_status | fCommandResult;
+				uint32 again = fRegisters->interrupt_status | _CommandResult();
 				if ((again & kDataErrorBits) != 0) {
 					status = B_IO_ERROR;
 					break;
@@ -1191,7 +1210,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 			// an interrupt.
 			ConditionVariableEntry waiter;
 			fInterruptNotifier.Add(&waiter);
-			if (((fRegisters->interrupt_status | fCommandResult)
+			if (((fRegisters->interrupt_status | _CommandResult())
 					& (SDHCI_INT_TRANS_CMP | kDataErrorBits | SDHCI_INT_DMA))
 					== 0) {
 				waiter.Wait(B_RELATIVE_TIMEOUT, 1000);
@@ -2151,14 +2170,26 @@ SdhciBus::HandleInterrupt()
 	}
 #endif
 	
-	uint32_t intmask = fRegisters->interrupt_status;
-	if (intmask == SDHCI_INT_RETUNING)
-		return B_UNHANDLED_INTERRUPT;
+	uint32 intmask;
+	uint32 completed;
+	{
+		// The poller runs with interrupts enabled. Don't hold this lock
+		// across card callbacks or notifications.
+		InterruptsSpinLocker locker(fCompletionLock);
+		intmask = fRegisters->interrupt_status;
+		if (intmask == 0 || intmask == 0xffffffff
+			|| intmask == SDHCI_INT_RETUNING) {
+			return B_UNHANDLED_INTERRUPT;
+		}
 
-	// Shortcut: exit early if there is no interrupt or if the register is
-	// clearly invalid.
-	if ((intmask == 0) || (intmask == 0xffffffff)) {
-		return B_UNHANDLED_INTERRUPT;
+		// The controller can report both completions together. Waking
+		// the caller between two write-one-to-clear accesses lets our
+		// second write clear the next transfer's completion instead.
+		completed = intmask & (SDHCI_INT_CMD_MASK | SDHCI_INT_TRANSFER_MASK);
+		if (completed != 0) {
+			fCommandResult |= intmask;
+			fRegisters->interrupt_status = completed;
+		}
 	}
 
 	TRACE("interrupt function called %x\n", intmask);
@@ -2209,29 +2240,9 @@ SdhciBus::HandleInterrupt()
 		restore_interrupts(state);
 	}
 
-	// handling command interrupt
-	if (intmask & SDHCI_INT_CMD_MASK) {
-		fCommandResult |= intmask;
-			// Save the status before clearing so the thread can handle it
-
-		// The status register is write-1-to-clear: write only the bits seen
-		// above. It used to be updated with "|=", a read-modify-write that
-		// also cleared any bit set since intmask was read (for example the
-		// transfer complete or buffer ready status of a short transfer),
-		// without recording it anywhere. The transfer then looked like it
-		// never finished.
-		fRegisters->interrupt_status = (intmask & SDHCI_INT_CMD_MASK);
-
-		// Notify the thread
+	if (completed != 0) {
 		fInterruptNotifier.NotifyAll();
-		TRACE("Command complete interrupt handled\n");
-	}
-
-	if (intmask & SDHCI_INT_TRANSFER_MASK) {
-		fCommandResult |= intmask;
-		fRegisters->interrupt_status = (intmask & SDHCI_INT_TRANSFER_MASK);
-		fInterruptNotifier.NotifyAll();
-		TRACE("Transfer complete interrupt handled\n");
+		TRACE("Acknowledged completion bits %x\n", completed);
 	}
 
 	// handling bus power interrupt
