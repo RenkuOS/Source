@@ -543,6 +543,10 @@ status_t		get_ui_appearance_schedule(appearance_schedule* schedule);
 status_t		set_ui_appearance_schedule(
 					const appearance_schedule& schedule);
 
+bool			ui_night_shift_enabled();
+uint32			ui_night_shift_kelvin();
+status_t		set_ui_night_shift(bool enabled, uint32 kelvin = 0);
+
 /*!	Whether the user interface is dark: light text on a darker panel. An
 	application can use this to choose its icons and other artwork, like
 	prefers-color-scheme elsewhere. Check it when a view is attached, and again
