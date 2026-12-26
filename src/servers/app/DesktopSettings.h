@@ -77,6 +77,9 @@ public:
 
 			rgb_color			UIColor(color_which which) const;
 
+			void				GetNightShift(bool* enabled,
+									uint32* kelvin) const;
+
 			bool				SubpixelAntialiasing() const;
 			bool				CompositedDesktop() const;
 			bool				CompositedShadows() const;
@@ -120,6 +123,8 @@ public:
 
 			void				SetUIColors(const BMessage& colors,
 									bool* changed = NULL);
+
+			void				SetNightShift(bool enabled, uint32 kelvin);
 
 			void				SetSubpixelAntialiasing(bool subpix);
 			void				SetCompositedDesktop(bool composited);

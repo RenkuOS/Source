@@ -521,6 +521,10 @@ float			ui_scale();
 void			set_ui_scale(float scale);
 rgb_color		tint_color(rgb_color color, float tint);
 
+bool			ui_night_shift_enabled();
+uint32			ui_night_shift_kelvin();
+status_t		set_ui_night_shift(bool enabled, uint32 kelvin = 3800);
+
 /*!	Whether the user interface is dark: light text on a darker panel. An
 	application can use this to choose its icons and other artwork, like
 	prefers-color-scheme elsewhere. Check it when a view is attached, and again

@@ -39,6 +39,7 @@
 #include <String.h>
 #include <StackOrHeapArray.h>
 
+#include <color_management.h>
 #include <FontPrivate.h>
 #include <MessengerPrivate.h>
 #include <PrivateScreen.h>
@@ -4145,6 +4146,33 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				LockedDesktopSettings settings(fDesktop);
 				settings.SetCompositedLampEffect(lamp);
 			}
+			break;
+		}
+		case AS_GET_NIGHT_SHIFT:
+		{
+			bool enabled = false;
+			uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+			{
+				DesktopSettings settings(fDesktop);
+				settings.GetNightShift(&enabled, &kelvin);
+			}
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(enabled);
+			fLink.Attach<uint32>(kelvin);
+			fLink.Flush();
+			break;
+		}
+		case AS_SET_NIGHT_SHIFT:
+		{
+			bool enabled = false;
+			uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+			status_t status = B_BAD_VALUE;
+			if (link.Read<bool>(&enabled) == B_OK
+				&& link.Read<uint32>(&kelvin) == B_OK) {
+				status = fDesktop->SetNightShift(enabled, kelvin);
+			}
+			fLink.StartMessage(status);
+			fLink.Flush();
 			break;
 		}
 		case AS_GET_COMPOSITED_LAMP_EFFECT:

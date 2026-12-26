@@ -428,6 +428,14 @@ enum {
 	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
 };
 
+// RenkuOS: Night Shift display color temperature gamma LUT settings. Fixed
+// FourCC values outside the sequential range so older app_server builds reply
+// B_ERROR safely.
+enum {
+	AS_GET_NIGHT_SHIFT			= 'RSng',
+	AS_SET_NIGHT_SHIFT			= 'RSns',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

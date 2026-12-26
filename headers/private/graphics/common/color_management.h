@@ -108,4 +108,76 @@ color_hdr_metadata_valid(uint32_t structSize, size_t minSize,
 }
 
 
+/* Night Shift color temperature bounds in Kelvin. */
+#define RENKU_NIGHT_SHIFT_MIN_KELVIN		2000U
+#define RENKU_NIGHT_SHIFT_MAX_KELVIN		6500U
+#define RENKU_NIGHT_SHIFT_DEFAULT_KELVIN	3800U
+
+
+static inline bool
+color_night_shift_kelvin_valid(uint32_t kelvin)
+{
+	return kelvin >= RENKU_NIGHT_SHIFT_MIN_KELVIN
+		&& kelvin <= RENKU_NIGHT_SHIFT_MAX_KELVIN;
+}
+
+
+/*!	Builds a 256-entry 16-bit-per-channel RGB gamma LUT for a display whitepoint
+	temperature in Kelvin (clamped to [2000K, 6500K]). At 6500K, emits the
+	exact 16-bit identity ramp (i * 257). Pure integer fixed-point math so it
+	works identically in C89/C++98, kernel, accelerants, and app_server.
+*/
+static inline bool
+color_build_temperature_lut_256(uint32_t kelvin, uint16_t red[256],
+	uint16_t green[256], uint16_t blue[256])
+{
+	static const uint32_t kAnchorsK[6] = {
+		2000U, 3000U, 3800U, 4500U, 5500U, 6500U
+	};
+	static const uint32_t kAnchorsG[6] = {
+		36000U, 46500U, 52400U, 56900U, 61900U, 65535U
+	};
+	static const uint32_t kAnchorsB[6] = {
+		13100U, 25900U, 36700U, 45600U, 56200U, 65535U
+	};
+
+	uint32_t gScale = 65535U;
+	uint32_t bScale = 65535U;
+	uint32_t i;
+
+	if (red == NULL || green == NULL || blue == NULL)
+		return false;
+
+	if (kelvin <= RENKU_NIGHT_SHIFT_MIN_KELVIN) {
+		gScale = kAnchorsG[0];
+		bScale = kAnchorsB[0];
+	} else if (kelvin >= RENKU_NIGHT_SHIFT_MAX_KELVIN) {
+		gScale = 65535U;
+		bScale = 65535U;
+	} else {
+		for (i = 0; i < 5; i++) {
+			if (kelvin <= kAnchorsK[i + 1]) {
+				uint32_t span = kAnchorsK[i + 1] - kAnchorsK[i];
+				uint32_t pos = kelvin - kAnchorsK[i];
+				gScale = kAnchorsG[i]
+					+ (uint32_t)(((uint64_t)(kAnchorsG[i + 1] - kAnchorsG[i])
+						* pos + (span / 2U)) / span);
+				bScale = kAnchorsB[i]
+					+ (uint32_t)(((uint64_t)(kAnchorsB[i + 1] - kAnchorsB[i])
+						* pos + (span / 2U)) / span);
+				break;
+			}
+		}
+	}
+
+	for (i = 0; i < 256; i++) {
+		uint64_t base = (uint64_t)(i * 257U);
+		red[i] = (uint16_t)base;
+		green[i] = (uint16_t)((base * gScale + 32767U) / 65535U);
+		blue[i] = (uint16_t)((base * bScale + 32767U) / 65535U);
+	}
+	return true;
+}
+
+
 #endif	// _COLOR_MANAGEMENT_H

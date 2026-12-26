@@ -135,6 +135,7 @@ public:
 			status_t			SetBrightness(int32 id, float brightness);
 			status_t			SetScreenRotation(int32 id, int32 degrees);
 			status_t			SetDisplaySuspended(bool suspended);
+			status_t			SetNightShift(bool enabled, uint32 kelvin);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -302,6 +303,8 @@ private:
 			WindowList&			_Windows(int32 index);
 
 			void				_FlushPendingColors();
+			void				_ApplyNightShiftLUT(bool enabled,
+									uint32 kelvin);
 			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();

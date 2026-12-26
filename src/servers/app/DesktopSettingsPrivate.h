@@ -87,6 +87,10 @@ public:
 
 			rgb_color			UIColor(color_which which) const;
 
+			void				SetNightShift(bool enabled, uint32 kelvin);
+			void				GetNightShift(bool* enabled,
+									uint32* kelvin) const;
+
 			void				SetSubpixelAntialiasing(bool subpix);
 			bool				SubpixelAntialiasing() const;
 			void				SetCompositedDesktop(bool composited);
@@ -155,6 +159,8 @@ private:
 			uint8				fCompositedGlass;
 			uint8				fCompositedGlassOpacity;
 			bool				fCompositedLampEffect;
+			bool				fNightShiftEnabled;
+			uint32				fNightShiftKelvin;
 			BString				fControlLook;
 
 			server_read_only_memory& fShared;

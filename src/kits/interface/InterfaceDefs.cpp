@@ -38,6 +38,7 @@
 #include <ApplicationPrivate.h>
 #include <AppMisc.h>
 #include <AppServerLink.h>
+#include <color_management.h>
 #include <BitmapPrivate.h>
 #include <ColorConversion.h>
 #include <DecorInfo.h>
@@ -1473,6 +1474,78 @@ set_ui_colors(const BMessage* colors)
 
 	desktop.Attach<color_which>(B_NO_COLOR);
 	desktop.Flush();
+}
+
+
+static status_t
+_get_night_shift(bool* _enabled, uint32* _kelvin)
+{
+	if (be_app == NULL)
+		return B_NO_INIT;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_NIGHT_SHIFT);
+
+	int32 code = B_ERROR;
+	if (link.FlushWithReply(code) != B_OK || code != B_OK)
+		return code == B_OK ? B_ERROR : code;
+
+	bool enabled = false;
+	uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+	if (link.Read<bool>(&enabled) != B_OK
+		|| link.Read<uint32>(&kelvin) != B_OK) {
+		return B_ERROR;
+	}
+
+	if (!color_night_shift_kelvin_valid(kelvin))
+		kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+
+	if (_enabled != NULL)
+		*_enabled = enabled;
+	if (_kelvin != NULL)
+		*_kelvin = kelvin;
+	return B_OK;
+}
+
+
+bool
+ui_night_shift_enabled()
+{
+	bool enabled = false;
+	if (_get_night_shift(&enabled, NULL) == B_OK)
+		return enabled;
+	return false;
+}
+
+
+uint32
+ui_night_shift_kelvin()
+{
+	uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+	if (_get_night_shift(NULL, &kelvin) == B_OK)
+		return kelvin;
+	return RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+}
+
+
+status_t
+set_ui_night_shift(bool enabled, uint32 kelvin)
+{
+	if (!color_night_shift_kelvin_valid(kelvin))
+		return B_BAD_VALUE;
+	if (be_app == NULL)
+		return B_NO_INIT;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_NIGHT_SHIFT);
+	link.Attach<bool>(enabled);
+	link.Attach<uint32>(kelvin);
+
+	int32 code = B_ERROR;
+	status_t status = link.FlushWithReply(code);
+	if (status != B_OK)
+		return status;
+	return code;
 }
 
 
