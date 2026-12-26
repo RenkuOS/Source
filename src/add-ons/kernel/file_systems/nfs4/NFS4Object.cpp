@@ -49,8 +49,11 @@ NFS4Object::HandleErrors(uint32& attempt, uint32 nfs4Error, RPC::Server* server,
 
 		// retransmission of CLOSE caused seqid to fall back
 		case NFS4ERR_BAD_SEQID:
-			if (attempt == 1) {
-				ASSERT(sequence != NULL);
+			// sequence is NULL for callers whose operations carry no
+			// open-owner sequence (READ/WRITE/SETATTR): retrying those
+			// would be wrong anyway, so let the error reach the caller
+			// instead of asserting on a wire-controlled value
+			if (attempt == 1 && sequence != NULL) {
 				(*sequence)++;
 				return true;
 			}
