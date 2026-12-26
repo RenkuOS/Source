@@ -47,8 +47,12 @@
 // There is a 2MB hole just before the end of the bottom half of the address
 // space. This means that if userland passes in a buffer that crosses into the
 // uncanonical address region, it will be caught through a page fault.
+// The kernel places areas from USER_BASE_ANY, 4 GB, as Linux does for 64-bit
+// processes: every area not created at an exact address, randomized or not.
+// The low 4 GB stay free for programs that map 16- or 32-bit code and data
+// there at exact addresses (Wine's WoW64, Neo98).
 #define USER_BASE				0x100000
-#define USER_BASE_ANY			USER_BASE
+#define USER_BASE_ANY			0x100000000
 #define USER_SIZE				(0x800000000000 - (0x200000 + USER_BASE))
 #define USER_TOP				(USER_BASE + (USER_SIZE - 1))
 

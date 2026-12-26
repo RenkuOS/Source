@@ -181,7 +181,9 @@ VMUserAddressSpace::InsertArea(VMArea* _area, size_t size,
 
 		case B_BASE_ADDRESS:
 		case B_RANDOMIZED_BASE_ADDRESS:
-			searchBase = std::max(fBase, (addr_t)addressRestrictions->address);
+			// Only an exact address gets an area below USER_BASE_ANY.
+			searchBase = std::max(std::max(fBase, (addr_t)USER_BASE_ANY),
+				(addr_t)addressRestrictions->address);
 			searchEnd = fEndAddress;
 			break;
 
