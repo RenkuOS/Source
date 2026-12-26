@@ -47,8 +47,11 @@
 // There is a 2MB hole just before the end of the bottom half of the address
 // space. This means that if userland passes in a buffer that crosses into the
 // uncanonical address region, it will be caught through a page fault.
-#define USER_BASE				0x100000
-#define USER_BASE_ANY			USER_BASE
+// Userland can map from 64 KB up, as on Linux, but only at an exact address:
+// the kernel places every other area from USER_BASE_ANY. The lowest 64 KB stay
+// unmapped, so that a NULL pointer access with an offset under 64 KB faults.
+#define USER_BASE				0x10000
+#define USER_BASE_ANY			0x100000
 #define USER_SIZE				(0x800000000000 - (0x200000 + USER_BASE))
 #define USER_TOP				(USER_BASE + (USER_SIZE - 1))
 
