@@ -1252,9 +1252,14 @@ create_symlink(Volume* volume, Inode* directory, const char* name,
 		link->SetFileCache(file_cache_create(volume->ID(), link->ID(), 0));
 		link->SetMap(file_map_create(volume->ID(), link->ID(), 0));
 
-		// The following call will have to write the inode back, so
-		// we don't have to do that here...
-		status = link->WriteAt(transaction, 0, (const uint8*)path, &length);
+		if (link->FileCache() == NULL || link->Map() == NULL) {
+			status = B_NO_MEMORY;
+		} else {
+			// The following call will have to write the inode back, so
+			// we don't have to do that here...
+			status = link->WriteAt(transaction, 0, (const uint8*)path,
+				&length);
+		}
 	}
 
 	if (status == B_OK)
@@ -1860,6 +1865,13 @@ bfs_read_link(fs_volume* _volume, fs_vnode* _node, char* buffer,
 		RETURN_ERROR(B_BAD_VALUE);
 
 	if ((inode->Flags() & INODE_LONG_SYMLINK) != 0) {
+		if (inode->FileCache() == NULL) {
+			// create_symlink() failed to create it, and is about to remove the
+			// inode again. A lookup that found the ID in an old entry can still
+			// get here.
+			RETURN_ERROR(B_NO_MEMORY);
+		}
+
 		status_t status = inode->ReadAt(0, (uint8*)buffer, _bufferSize);
 		if (status < B_OK)
 			RETURN_ERROR(status);
