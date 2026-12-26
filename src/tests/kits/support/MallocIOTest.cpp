@@ -10,6 +10,7 @@
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
 
+#include <stdint.h>
 #include <string.h>
 
 
@@ -31,6 +32,10 @@ class MallocIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Write_Normal_ReturnsWrittenLength);
 	CPPUNIT_TEST(WriteAt_ZeroOffset_ReturnsWrittenLength);
 	CPPUNIT_TEST(WriteAt_LargeOffset_ReturnsWrittenLengthAndExpandsBuffer);
+	CPPUNIT_TEST(ReadAt_NegativeOffset_ReturnsBadValue);
+	CPPUNIT_TEST(Read_AfterSeekBeforeStart_ReturnsBadValue);
+	CPPUNIT_TEST(WriteAt_NegativeOffset_ReturnsBadValue);
+	CPPUNIT_TEST(WriteAt_OverflowingOffset_ReturnsBadValue);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -133,6 +138,40 @@ public:
 		const char* writeBuf = "ABCDEFG";
 		ssize_t err = fMem.WriteAt(34, writeBuf, 256);
 		CPPUNIT_ASSERT_EQUAL((ssize_t)256, err);
+	}
+
+	void ReadAt_NegativeOffset_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		char readBuf[10];
+		ssize_t err = fMem.ReadAt(-5, readBuf, sizeof(readBuf));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+	}
+
+	void Read_AfterSeekBeforeStart_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		CPPUNIT_ASSERT_EQUAL((off_t)-5, fMem.Seek(-15, SEEK_END));
+		char readBuf[10];
+		ssize_t err = fMem.Read(readBuf, sizeof(readBuf));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+	}
+
+	void WriteAt_NegativeOffset_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		ssize_t err = fMem.WriteAt(-5, "ABCD", 4);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+		CPPUNIT_ASSERT_EQUAL((size_t)10, fMem.BufferLength());
+		CPPUNIT_ASSERT(memcmp(fMem.Buffer(), "0123456789", 10) == 0);
+	}
+
+	void WriteAt_OverflowingOffset_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		ssize_t err = fMem.WriteAt(INT64_MAX - 2, "ABCD", 4);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+		CPPUNIT_ASSERT_EQUAL((size_t)10, fMem.BufferLength());
 	}
 
 private:

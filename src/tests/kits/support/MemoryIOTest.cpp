@@ -38,6 +38,7 @@ class MemoryIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(WriteAt_Normal_Succeeds);
 	CPPUNIT_TEST(WriteAt_Truncated_Succeeds);
 	CPPUNIT_TEST(WriteAt_NegativeOffset_ReturnsBadValue);
+	CPPUNIT_TEST(WriteAt_PastBuffer_KeepsLength);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -209,6 +210,21 @@ public:
 		ssize_t err = fMem->WriteAt(-10, writeBuf, 5);
 		CPPUNIT_ASSERT_EQUAL(B_BAD_VALUE, err);
 		CPPUNIT_ASSERT_EQUAL(pos, fMem->Position());
+	}
+
+	void WriteAt_PastBuffer_KeepsLength()
+	{
+		BMemoryIO mem(fBuffer, fBufferSize);
+		CPPUNIT_ASSERT_EQUAL(B_OK, mem.SetSize(10));
+
+		const char* writeBuf = "ABCDEFG";
+		ssize_t size = mem.WriteAt(1000, writeBuf, 3);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)0, size);
+		CPPUNIT_ASSERT_EQUAL((off_t)10, mem.Seek(0, SEEK_END));
+
+		char readBuf[1000];
+		size = mem.ReadAt(0, readBuf, sizeof(readBuf));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, size);
 	}
 
 private:
