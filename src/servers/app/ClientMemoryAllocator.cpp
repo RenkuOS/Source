@@ -33,6 +33,11 @@ typedef block_list::Iterator block_iterator;
 typedef chunk_list::Iterator chunk_iterator;
 
 
+// All blocks start at a multiple of this. Software renderers, like Mesa's
+// llvmpipe, access bitmaps with vector instructions that need it.
+static const size_t kBlockAlignment = 64;
+
+
 ClientMemoryAllocator::ClientMemoryAllocator(ServerApp* application)
 	:
 	fApplication(application),
@@ -72,6 +77,10 @@ ClientMemoryAllocator::Allocate(size_t size, block** _address)
 		return NULL;
 
 	BAutolock locker(fLock);
+
+	// Chunks are page aligned, so rounding all sizes is enough to have all
+	// blocks aligned
+	size = (size + kBlockAlignment - 1) & ~(kBlockAlignment - 1);
 
 	// Search best matching free block from the list
 
