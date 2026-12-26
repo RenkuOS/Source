@@ -387,8 +387,15 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 
 	if ((node->mode & S_IFDIR) == 0) {
 		node->file_cache = file_cache_create(_volume->id, nid, node->size);
-		if (node->file_cache == NULL)
-			return B_NO_INIT;
+		if (node->file_cache == NULL) {
+			if (publish) {
+				// The VFS knows the node already, so it has to free it.
+				vnodeDeleter.Detach();
+				remove_vnode(_volume, nid);
+				put_vnode(_volume, nid);
+			}
+			return B_NO_MEMORY;
+		}
 	}
 
 	vnodeDeleter.Detach();
@@ -864,8 +871,14 @@ fs_generic_create(fs_volume* _volume, vnode* directory, const char* name, int mo
 
 	vnode* node;
 	status_t status = fs_init_vnode(_volume, directory->inode, inode, &node, true);
-	if (status != B_OK)
+	if (status != B_OK) {
+		// The caller gets an error, so do not leave the new file on the disk.
+		if (ntfs_fuse_rm(&volume->lowntfs, directory->inode, name,
+				(RM_TYPES)(RM_ANY | RM_NO_CHECK_OPEN)) != 0) {
+			ERROR("create: could not remove \"%s\" again\n", name);
+		}
 		return status;
+	}
 
 	entry_cache_add(_volume->id, directory->inode, name, inode);
 	notify_entry_created(_volume->id, directory->inode, name, inode);
