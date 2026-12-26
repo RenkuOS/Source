@@ -667,6 +667,16 @@ struct color_compare
 	}
 };
 
+static void
+append_rtf_text(BString& rtf, BString text)
+{
+	text.CharacterEscape("\\{}", '\\');
+	// The space ends the control word, or the next word would be part of it.
+	text.ReplaceAll("\n", "\\line ");
+	rtf << text;
+}
+
+
 status_t convert_styled_text_to_rtf(
 	BPositionIO* source, BPositionIO* target)
 {
@@ -820,11 +830,8 @@ status_t convert_styled_text_to_rtf(
 			BString segment;
 			plainText.CopyInto(segment, start, end - start);
 
-			// Escape control structures
-			segment.CharacterEscape("\\{}", '\\');
-			segment.ReplaceAll("\n", "\\line");
-
-			rtfFile << " " << segment;
+			rtfFile << " ";
+			append_rtf_text(rtfFile, segment);
 		}
 
 		BTextView::FreeRunArray(styles);
@@ -833,8 +840,9 @@ status_t convert_styled_text_to_rtf(
 	} else {
 		// There is no STYL section
 		// Just use a generic preamble
-		rtfFile << "{\\fonttbl\\f0 Noto Sans;}\\f0\\pard " << plainText
-			<< "}";
+		rtfFile << "{\\fonttbl\\f0 Noto Sans;}\\f0\\pard ";
+		append_rtf_text(rtfFile, plainText);
+		rtfFile << "}";
 	}
 	
 	target->Write(rtfFile.String(), rtfFile.Length());
