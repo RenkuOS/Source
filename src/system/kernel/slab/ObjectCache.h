@@ -39,6 +39,7 @@ typedef DoublyLinkedList<slab> SlabList;
 struct ObjectCacheResizeEntry {
 	ConditionVariable	condition;
 	thread_id			thread;
+	ObjectCacheResizeEntry* next;
 };
 
 struct ObjectCache : DoublyLinkedListLinkImpl<ObjectCache> {
@@ -66,6 +67,7 @@ struct ObjectCache : DoublyLinkedListLinkImpl<ObjectCache> {
 
 			ObjectCacheResizeEntry* resize_entry_can_wait;
 			ObjectCacheResizeEntry* resize_entry_dont_wait;
+			ObjectCacheResizeEntry* resize_entries_not_waited_for;
 
 			DoublyLinkedListLink<ObjectCache> maintenance_link;
 			bool				maintenance_pending;

@@ -178,6 +178,13 @@ VMAddressSpace::IsWriteLockedOnce() const
 }
 
 
+bool
+VMAddressSpace::IsWriteLockedByCurrentThread() const
+{
+	return fLock.holder == thread_get_current_thread_id();
+}
+
+
 /*static*/ status_t
 VMAddressSpace::Init()
 {
