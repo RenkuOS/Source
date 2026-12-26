@@ -86,6 +86,7 @@ ObjectCache::Init(const char* name, size_t objectSize, size_t alignment,
 	resize_request = NULL;
 	resize_entry_can_wait = NULL;
 	resize_entry_dont_wait = NULL;
+	resize_entries_not_waited_for = NULL;
 
 	// no gain in using the depot in single cpu setups
 	if (smp_get_num_cpus() == 1)
