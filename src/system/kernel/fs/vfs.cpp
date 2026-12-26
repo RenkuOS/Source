@@ -43,6 +43,7 @@
 #include <fd.h>
 #include <file_cache.h>
 #include <fs/node_monitor.h>
+#include <heap.h>
 #include <KPath.h>
 #include <lock.h>
 #include <low_resource_manager.h>
@@ -302,7 +303,23 @@ struct VnodeHash {
 	}
 };
 
-typedef BOpenHashTable<VnodeHash> VnodeTable;
+/*!	Allocates the vnode table without waiting for memory: the table is resized
+	with sVnodeLock write locked, and finishing I/O, which is what frees memory,
+	needs that lock too. A failed resize only leaves the table at its old size.
+*/
+struct VFSTableAllocator {
+	void* Allocate(size_t size) const
+	{
+		return malloc_etc(size, HEAP_DONT_WAIT_FOR_MEMORY);
+	}
+
+	void Free(void* memory) const
+	{
+		free(memory);
+	}
+};
+
+typedef BOpenHashTable<VnodeHash, true, false, VFSTableAllocator> VnodeTable;
 
 
 struct MountHash {
