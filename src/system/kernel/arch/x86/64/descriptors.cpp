@@ -171,6 +171,9 @@ class InterruptServiceRoutine {
 	alignas(16)	uint8_t	fDummy[16];
 };
 
+extern "C" const uint8 x86_read_msr_safe_instruction[];
+extern "C" const uint8 x86_read_msr_safe_fault[];
+
 extern const InterruptServiceRoutine
 	isr_array[InterruptDescriptorTable::kDescriptorCount];
 
@@ -403,6 +406,13 @@ InterruptDescriptor::Generate(unsigned index)
 static void
 x86_64_general_protection_fault(iframe* frame)
 {
+	// x86_read_msr_safe() reads an MSR the CPU may not have.
+	if (!IFRAME_IS_USER(frame)
+		&& frame->ip == (addr_t)x86_read_msr_safe_instruction) {
+		frame->ip = (addr_t)x86_read_msr_safe_fault;
+		return;
+	}
+
 	if (debug_debugger_running()) {
 		// Handle GPFs if there is a debugger fault handler installed, for
 		// non-canonical address accesses.

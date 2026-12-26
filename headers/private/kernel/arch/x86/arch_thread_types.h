@@ -64,6 +64,8 @@ struct arch_thread {
 	// interrupts disabled, and the CPU it runs on always matches
 	// (x86_64_set_user_cpu_traps()).
 	bool			user_tsc_trap;
+	// The same for CPUID, where the CPU can (THREAD_SET_CPUID_FAULTING)
+	bool			user_cpuid_faulting;
 
 	// The hardware breakpoints the thread set for itself
 	// (THREAD_SET_DEBUG_REGISTERS). They are loaded on the way to userland
@@ -119,6 +121,7 @@ struct arch_fork_arg {
 	uint32			mxcsr;
 	uint16			fpu_control;
 	bool			user_tsc_trap;
+	bool			user_cpuid_faulting;
 #endif
 };
 

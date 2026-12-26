@@ -76,7 +76,7 @@ static status_t
 set_trap(int kind, uint32 enable)
 {
 	return _kern_generic_syscall(THREAD_SYSCALLS,
-		THREAD_SET_TSC_TRAP,
+		kind == TSC ? THREAD_SET_TSC_TRAP : THREAD_SET_CPUID_FAULTING,
 		&enable, sizeof(enable));
 }
 
@@ -247,6 +247,8 @@ test_arguments(void)
 	CHECK(_kern_generic_syscall(THREAD_SYSCALLS, THREAD_SET_TSC_TRAP,
 		(void*)0xffffffff80000000ull, sizeof(value)) == B_BAD_ADDRESS,
 		"kernel buffer accepted");
+	CHECK(_kern_generic_syscall(THREAD_SYSCALLS, THREAD_SET_CPUID_FAULTING,
+		&value, sizeof(value)) == B_BAD_VALUE, "CPUID value 2 accepted");
 }
 
 
@@ -409,6 +411,20 @@ main(int argc, char** argv)
 	test_basic(TSC);
 	test_threads(TSC);
 	test_fork_exec(TSC, argv[0]);
+
+	status_t status = set_trap(CPUID, 1);
+	if (status == B_NOT_SUPPORTED) {
+		printf("CPUID faulting: not supported by this CPU\n");
+		CHECK(set_trap(CPUID, 0) == B_NOT_SUPPORTED, "disabling: %s",
+			strerror(set_trap(CPUID, 0)));
+		CHECK(check_untrapped(CPUID), "CPUID faulted");
+	} else {
+		CHECK(status == B_OK, "CPUID faulting: %s", strerror(status));
+		set_trap(CPUID, 0);
+		test_basic(CPUID);
+		test_threads(CPUID);
+		test_fork_exec(CPUID, argv[0]);
+	}
 
 	CHECK(sUnexpected == 0, "%" B_PRId32 " unexpected faults", sUnexpected);
 	if (sFailures != 0) {

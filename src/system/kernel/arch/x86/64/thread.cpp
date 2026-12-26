@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <arch_system_info.h>
 #include <arch_thread_defs.h>
 #include <commpage.h>
 #include <cpu.h>
@@ -24,6 +25,7 @@
 #include <kernel.h>
 #include <ksignal.h>
 #include <interrupts.h>
+#include <smp.h>
 #include <team.h>
 #include <thread.h>
 #include <tls.h>
@@ -84,6 +86,14 @@ extern uint64 gXsaveMask;
 // MXCSR bits the CPU supports, and the XSAVE header format of the kernel.
 static uint32 sMxcsrMask = 0xffbf;
 static uint64 sXcompBv = 0;
+
+// CPUID faulting: the MSR that enables it (0 if the CPU cannot), the bit,
+// and the value of the MSR on each CPU
+static uint32 sCpuidFaultingMSR;
+static uint64 sCpuidFaultingEnable;
+static uint64 sCpuidFaultingValue[SMP_MAX_CPUS];
+
+extern "C" status_t x86_read_msr_safe(uint32 msr, uint64* value);
 
 
 void
@@ -428,9 +438,10 @@ arch_team_reset_for_exec(Team* team)
 		atomic_set(&team->arch_info.ldt_loaded, 0);
 		x86_64_reset_user_segments(thread_get_current_thread());
 
-		// The new image does not start with RDTSC faulting.
+		// The new image does not start with RDTSC or CPUID faulting.
 		Thread* thread = thread_get_current_thread();
 		thread->arch_info.user_tsc_trap = false;
+		thread->arch_info.user_cpuid_faulting = false;
 		x86_64_set_user_cpu_traps(thread);
 	}
 	free(ldt);
@@ -576,6 +587,7 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 		}
 
 		case THREAD_SET_TSC_TRAP:
+		case THREAD_SET_CPUID_FAULTING:
 		{
 			uint32 enable;
 			if (bufferSize != sizeof(enable))
@@ -589,8 +601,17 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 				return B_BAD_VALUE;
 
 			Thread* thread = thread_get_current_thread();
+			if (function == THREAD_SET_TSC_TRAP) {
+				InterruptsLocker locker;
+				thread->arch_info.user_tsc_trap = enable != 0;
+				x86_64_set_user_cpu_traps(thread);
+				return B_OK;
+			}
+
+			if (sCpuidFaultingMSR == 0)
+				return B_NOT_SUPPORTED;
 			InterruptsLocker locker;
-			thread->arch_info.user_tsc_trap = enable != 0;
+			thread->arch_info.user_cpuid_faulting = enable != 0;
 			x86_64_set_user_cpu_traps(thread);
 			return B_OK;
 		}
@@ -602,9 +623,53 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 //	#pragma mark -
 
 
-/*!	Makes the CPU fault on RDTSC and RDTSCP in userland if and only if the
-	thread asked for it. Interrupts must be disabled, and \a thread must be the
-	thread this CPU runs or is about to run.
+/*!	Finds out whether the CPU can make CPUID fault in userland, and makes sure
+	it does not yet. Called on every CPU at boot, on the boot CPU first.
+*/
+void
+x86_64_init_cpuid_faulting(int cpu)
+{
+	if (cpu == 0) {
+		cpu_ent* cpuEnt = get_cpu_struct();
+		if (cpuEnt->arch.vendor == VENDOR_INTEL) {
+			// Not every CPU (or hypervisor) has the MSR.
+			uint64 info;
+			if (x86_read_msr_safe(IA32_MSR_PLATFORM_INFO, &info) == B_OK
+				&& (info & IA32_MSR_PLATFORM_INFO_CPUID_FAULTING) != 0) {
+				sCpuidFaultingMSR = IA32_MSR_MISC_FEATURES_ENABLES;
+				sCpuidFaultingEnable = IA32_MSR_MISC_FEATURES_CPUID_FAULTING;
+			}
+		} else if (cpuEnt->arch.vendor == VENDOR_AMD) {
+			// CpuidUserDis: CPUID Fn8000_0021 EAX bit 17
+			cpuid_info info;
+			get_current_cpuid(&info, 0x80000000, 0);
+			if (info.eax_0.max_eax >= 0x80000021) {
+				get_current_cpuid(&info, 0x80000021, 0);
+				if ((info.regs.eax & (1 << 17)) != 0) {
+					sCpuidFaultingMSR = MSR_F10H_HWCR;
+					sCpuidFaultingEnable = HWCR_CPUID_USER_DIS;
+				}
+			}
+		}
+		if (sCpuidFaultingMSR != 0)
+			dprintf("CPUID faulting is supported\n");
+	}
+
+	if (sCpuidFaultingMSR == 0)
+		return;
+
+	// Only x86_64_set_user_cpu_traps() writes the MSR from now on: it keeps
+	// the other bits as they are now.
+	uint64 value = x86_read_msr(sCpuidFaultingMSR);
+	sCpuidFaultingValue[cpu] = value & ~sCpuidFaultingEnable;
+	if (value != sCpuidFaultingValue[cpu])
+		x86_write_msr(sCpuidFaultingMSR, sCpuidFaultingValue[cpu]);
+}
+
+
+/*!	Makes the CPU fault on RDTSC and RDTSCP, and on CPUID, in userland if and
+	only if the thread asked for it. Interrupts must be disabled, and \a thread
+	must be the thread this CPU runs or is about to run.
 */
 void
 x86_64_set_user_cpu_traps(Thread* thread)
@@ -614,6 +679,17 @@ x86_64_set_user_cpu_traps(Thread* thread)
 		? cr4 | IA32_CR4_TSD : cr4 & ~IA32_CR4_TSD;
 	if (newCr4 != cr4)
 		x86_write_cr4(newCr4);
+
+	// The flag is never set where the CPU cannot do it.
+	if (sCpuidFaultingMSR != 0) {
+		uint64& current = sCpuidFaultingValue[smp_get_current_cpu()];
+		uint64 value = thread->arch_info.user_cpuid_faulting
+			? current | sCpuidFaultingEnable : current & ~sCpuidFaultingEnable;
+		if (value != current) {
+			x86_write_msr(sCpuidFaultingMSR, value);
+			current = value;
+		}
+	}
 }
 
 

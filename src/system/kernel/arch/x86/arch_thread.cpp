@@ -227,8 +227,11 @@ arch_thread_context_switch(Thread* from, Thread* to)
 #ifdef __x86_64__
 	// The CPU matches the settings of the thread it runs: only a switch
 	// between threads with different ones changes it.
-	if (from->arch_info.user_tsc_trap != to->arch_info.user_tsc_trap)
+	if (from->arch_info.user_tsc_trap != to->arch_info.user_tsc_trap
+		|| from->arch_info.user_cpuid_faulting
+			!= to->arch_info.user_cpuid_faulting) {
 		x86_64_set_user_cpu_traps(to);
+	}
 #endif
 
 	X86PagingStructures* activePagingStructures
@@ -301,8 +304,11 @@ arch_store_fork_frame(struct arch_fork_arg* arg)
 	asm volatile("fnstcw %0" : "=m" (arg->fpu_control));
 	asm volatile("stmxcsr %0" : "=m" (arg->mxcsr));
 
-	// As on Linux, the child keeps faulting on RDTSC if the parent did.
-	arg->user_tsc_trap = thread_get_current_thread()->arch_info.user_tsc_trap;
+	// As on Linux, the child keeps faulting on RDTSC and CPUID if the parent
+	// did.
+	Thread* thread = thread_get_current_thread();
+	arg->user_tsc_trap = thread->arch_info.user_tsc_trap;
+	arg->user_cpuid_faulting = thread->arch_info.user_cpuid_faulting;
 #endif
 }
 
@@ -328,6 +334,7 @@ arch_restore_fork_frame(struct arch_fork_arg* arg)
 
 	disable_interrupts();
 	thread->arch_info.user_tsc_trap = arg->user_tsc_trap;
+	thread->arch_info.user_cpuid_faulting = arg->user_cpuid_faulting;
 	x86_64_set_user_cpu_traps(thread);
 #endif
 	x86_initial_return_to_userland(thread, &arg->iframe);

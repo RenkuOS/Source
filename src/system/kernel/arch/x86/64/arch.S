@@ -22,6 +22,25 @@
 .text
 
 
+/*!	status_t x86_read_msr_safe(uint32 msr, uint64* value);
+	Like x86_read_msr(), but returns B_ERROR instead of faulting when the CPU
+	does not have the MSR: the general protection fault handler continues at
+	x86_read_msr_safe_fault then.
+*/
+FUNCTION(x86_read_msr_safe):
+	movl	%edi, %ecx
+SYMBOL(x86_read_msr_safe_instruction):
+	rdmsr
+	movl	%eax, (%rsi)
+	movl	%edx, 4(%rsi)
+	xorl	%eax, %eax
+	ret
+SYMBOL(x86_read_msr_safe_fault):
+	movl	$-1, %eax
+	ret
+FUNCTION_END(x86_read_msr_safe)
+
+
 /* addr_t x86_get_stack_frame(); */
 FUNCTION(x86_get_stack_frame):
 	mov		%rbp, %rax
