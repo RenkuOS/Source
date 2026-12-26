@@ -856,6 +856,8 @@ BString::TruncateChars(int32 newCharCount, bool lazy)
 BString&
 BString::Remove(int32 from, int32 length)
 {
+	if (from < 0)
+		from = 0;
 	if (length > 0 && from < Length())
 		_ShrinkAtBy(from, min_clamp0(length, (Length() - from)));
 	return *this;
@@ -1955,7 +1957,7 @@ BString::UnlockBuffer(int32 length)
 BString&
 BString::SetByteAt(int32 pos, char to)
 {
-	if (pos < Length() && _MakeWritable() == B_OK)
+	if (pos >= 0 && pos < Length() && _MakeWritable() == B_OK)
 		fPrivateData[pos] = to;
 
 	return *this;

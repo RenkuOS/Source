@@ -16,6 +16,7 @@ class StringAccessTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(StringAccessTest);
 	CPPUNIT_TEST(OperatorBracket_ValidIndex_ReturnsChar);
 	CPPUNIT_TEST(SetByteAt_ValidIndex_ModifiesChar);
+	CPPUNIT_TEST(SetByteAt_NegativeIndex_DoesNothing);
 	CPPUNIT_TEST(ByteAt_ValidAndInvalidIndex_ReturnsCharOrZero);
 	CPPUNIT_TEST(CountChars_WithEllipsis_ReturnsCorrectCount);
 	CPPUNIT_TEST(CountChars_Ascii_ReturnsCorrectCount);
@@ -43,6 +44,14 @@ public:
 		BString string("A simple string");
 		string.SetByteAt(0, 'a');
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(string.String(), "a simple string"));
+	}
+
+	void SetByteAt_NegativeIndex_DoesNothing()
+	{
+		BString string("A simple string");
+		string.SetByteAt(-1, 'a');
+		CPPUNIT_ASSERT_EQUAL(15, string.Length());
+		CPPUNIT_ASSERT_EQUAL(0, strcmp(string.String(), "A simple string"));
 	}
 
 	void ByteAt_ValidAndInvalidIndex_ReturnsCharOrZero()
