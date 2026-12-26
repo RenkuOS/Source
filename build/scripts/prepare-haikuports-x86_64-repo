@@ -7,34 +7,25 @@
 # list hash, so a locally changed list has no server-side snapshot. This script
 # reconstructs the solver cache from the old snapshot, replaces the affected
 # package entries and their explicit dependencies, and stages the exact
-# official Haiku Project packages that jam will use. Local x86_64 image builds
-# must run it after configure and the <build>package_repo build whenever the
-# checked-in pin file changes; the CI workflows already do. Pass the build
-# directory as the optional first argument when it is not generated.x86_64.
+# official Haiku Project packages that jam will use.
+#
+# Jam runs it in place of downloading the repository cache (RepositoryRules,
+# RemotePackageRepository), whenever the pin file or this script changes:
+#   prepare-haikuports-x86_64-repo <checksum file> <cache file> <download dir>
+#       <package_repo tool> <pin file>
 # Remove it once Haiku's build-packages snapshot is regenerated.
 set -euo pipefail
 
-ARCH=x86_64
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-GENERATED="${1:-$ROOT/generated.$ARCH}"
-case "$GENERATED" in
-	/*) ;;
-	*) GENERATED="$ROOT/$GENERATED" ;;
-esac
-DL="$GENERATED/download"
-REPOSITORIES="$GENERATED/objects/haiku/$ARCH/packaging/repositories"
-CACHE="$REPOSITORIES/HaikuPorts"
-CHECKSUM_FILE="$REPOSITORIES/HaikuPorts-checksum"
-PIN="$ROOT/build/jam/repositories/HaikuPorts/$ARCH"
-HOST_PLATFORM="$(uname -s | tr '[:upper:]' '[:lower:]')"
-HOST_MACHINE="$(uname -m)"
-case "$HOST_MACHINE" in
-	x86_64|amd64) HOST_ARCH=x86_64 ;;
-	i?86) HOST_ARCH=x86 ;;
-	aarch64|arm64) HOST_ARCH=arm64 ;;
-	*) HOST_ARCH="$HOST_MACHINE" ;;
-esac
-REPO_TOOL="$GENERATED/objects/$HOST_PLATFORM/$HOST_ARCH/release/tools/package_repo/package_repo"
+[[ $# == 5 ]] || {
+	echo "usage: $0 <checksum file> <cache file> <download dir> <package_repo> <pin file>" >&2
+	exit 1
+}
+CHECKSUM_FILE="$1"
+CACHE="$2"
+DL="$3"
+REPO_TOOL="$4"
+PIN="$5"
+REPOSITORIES="$(dirname "$CACHE")"
 BASE_SNAPSHOT_SHA256=f8a8dc5f1746b8a0fee3699ffc3d026f397722635f30f4d226f4a34ea47eab83
 BASE_REPO_SHA256=cec35f0983fbd07fbd9a77c63e0ebdc526fe490c7e67d72d4b29dcac1296a4b1
 BASE_REPO_INFO_SHA256=f3f1c9a8373ed491f29b7caa8deaa9c35beb9d2ce88cc558c00a46d2c0ba0bf1
@@ -94,7 +85,7 @@ for pin in "${replacement_pins[@]}"; do
 	}
 done
 [[ -x $REPO_TOOL ]] || {
-	echo "ERROR: build <build>package_repo before running this script" >&2
+	echo "ERROR: $REPO_TOOL is not an executable package_repo" >&2
 	exit 1
 }
 
@@ -179,4 +170,9 @@ for file in "${packages[@]}"; do
 done
 
 mv -f "$work/cache" "$CACHE"
+# The staged packages depend on the checksum file in jam: keep them newer than
+# it, or a rebuild fetches them again from the base snapshot, which lacks them.
+for file in "${packages[@]}"; do
+	touch "$DL/$file"
+done
 echo "prepared x86_64 HaikuPorts security-update repository cache"
