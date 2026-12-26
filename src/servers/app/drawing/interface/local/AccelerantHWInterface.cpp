@@ -1874,6 +1874,14 @@ AccelerantHWInterface::SupportsDeferredLayerPresent() const
 
 
 bool
+AccelerantHWInterface::SupportsLayerCapture() const
+{
+	return SupportsCompositionLayers() && fAccCaptureFrame != NULL
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_CAPTURE) != 0;
+}
+
+
+bool
 AccelerantHWInterface::HasActiveCompositionLayers() const
 {
 	return atomic_get(&fCommittedLayerCount) > 0;
@@ -1914,6 +1922,44 @@ AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
 	request.height = height;
 	request.space = space;
 	request.source = source;
+	return fAccCaptureFrame(&request);
+}
+
+
+status_t
+AccelerantHWInterface::CaptureLayerBuffer(accelerant_buffer_handle buffer,
+	team_id ownerTeam, uint32 flags, void* dst, uint32 bytesPerRow,
+	uint32 width, uint32 height, color_space space)
+{
+	AutoReadLocker _(this);
+
+	if (!SupportsLayerCapture())
+		return B_NOT_SUPPORTED;
+	if (ownerTeam < 0)
+		return B_BAD_VALUE;
+
+	bool supportedSpace = (space == B_RGB32 || space == B_RGBA32);
+	if (!composition_layer_capture_request_valid(
+			sizeof(accelerant_capture_request),
+			sizeof(accelerant_capture_request), buffer, dst, bytesPerRow,
+			width, height, supportedSpace)) {
+		return B_BAD_VALUE;
+	}
+
+	status_t status = fAccValidateLayerBuffer(buffer, ownerTeam);
+	if (status != B_OK)
+		return status;
+
+	accelerant_capture_request request;
+	memset(&request, 0, sizeof(request));
+	request.size = sizeof(request);
+	request.buffer = dst;
+	request.bytes_per_row = bytesPerRow;
+	request.width = width;
+	request.height = height;
+	request.space = space;
+	request.layer_buffer = buffer;
+	request.layer_flags = flags;
 	return fAccCaptureFrame(&request);
 }
 

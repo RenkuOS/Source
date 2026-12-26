@@ -100,9 +100,16 @@ public:
 	virtual bool				SupportsCompositionLayers() const;
 	virtual bool				SupportsUnderlayLayers() const;
 	virtual bool				SupportsDeferredLayerPresent() const;
+	virtual bool				SupportsLayerCapture() const;
 	virtual bool				HasActiveCompositionLayers() const;
 	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
 									const fill_rect_params& source,
+									uint32 width, uint32 height,
+									color_space space);
+	virtual status_t			CaptureLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam, uint32 flags,
+									void* dst, uint32 bytesPerRow,
 									uint32 width, uint32 height,
 									color_space space);
 

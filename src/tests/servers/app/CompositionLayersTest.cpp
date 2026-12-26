@@ -451,6 +451,151 @@ TestDeferredLayerPresentCapabilityAndFlag()
 }
 
 
+static void
+TestLayerCaptureRequestValidation()
+{
+	uint32_t dummyBuf[4] = {};
+
+	CHECK(RENKU_LAYER_CAP_CAPTURE == 0x20U);
+
+	/* Valid requests: 1x1, typical Mission Control preview with larger parent
+	 * bitmap stride, and max 4096x4096. */
+	CHECK(composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		4, 1, 1, true));
+	CHECK(composition_layer_capture_request_valid(56, 56, 0xFFFFFFFFULL,
+		dummyBuf, 600 * 4, 480, 320, true));
+	CHECK(composition_layer_capture_request_valid(56, 56, 7ULL, dummyBuf,
+		4096 * 4, 4096, 4096, true));
+
+	/* Reject bad size, zero/overflow handle, null buffer, bad color space,
+	 * bad dimensions, too-small stride, and byte overflow. */
+	CHECK(!composition_layer_capture_request_valid(40, 56, 42ULL, dummyBuf,
+		480 * 4, 480, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 0ULL, dummyBuf,
+		480 * 4, 480, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 0x100000000ULL,
+		dummyBuf, 480 * 4, 480, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, NULL,
+		480 * 4, 480, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		480 * 4, 480, 320, false));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		480 * 4, 0, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		480 * 4, 480, 0, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		4097 * 4, 4097, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		480 * 4, 480, 4097, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		480 * 4 - 4, 480, 320, true));
+	CHECK(!composition_layer_capture_request_valid(56, 56, 42ULL, dummyBuf,
+		0xFFFFFFFFU, 480, 320, true));
+}
+
+
+static void
+TestPreviewOverlayRectMapping()
+{
+	int32_t x = -1, y = -1, w = -1, h = -1;
+
+	/* 1. Borderless / content-only preview: overlay == content -> full rect. */
+	CHECK(composition_preview_overlay_rect(
+		100, 50, 1280, 720,
+		100, 50, 1379, 769,
+		512, 288,
+		&x, &y, &w, &h));
+	CHECK(x == 0 && y == 0 && w == 512 && h == 288);
+
+	/* 2. Decorated window (5px borders, 21px top tab) scaled down:
+	 * inward rounding guarantees zero bleed onto decorator tab or borders. */
+	CHECK(composition_preview_overlay_rect(
+		100, 50, 1210, 826,
+		105, 71, 1304, 870,
+		484, 330,
+		&x, &y, &w, &h));
+	CHECK(x == 2 && y == 9 && w == 480 && h == 319);
+
+	/* 3. High-DPI 2560x1440 decorated window scaled to small card 320x183:
+	 * borders and tab remain strictly preserved. */
+	CHECK(composition_preview_overlay_rect(
+		0, 0, 2570, 1466,
+		5, 21, 2564, 1460,
+		320, 183,
+		&x, &y, &w, &h));
+	CHECK(x == 1 && y == 3 && x + w == 319 && y + h == 182);
+
+	/* 4. Sub-view 3D overlay (e.g. video player canvas below a toolbar)
+	 * with negative desktop window coordinates. */
+	CHECK(composition_preview_overlay_rect(
+		-200, -100, 1000, 500,
+		-100, 0, 699, 349,
+		500, 250,
+		&x, &y, &w, &h));
+	CHECK(x == 50 && y == 50 && w == 400 && h == 175);
+
+	/* 5. Overlay extending beyond content gets clipped cleanly. */
+	CHECK(composition_preview_overlay_rect(
+		100, 100, 400, 200,
+		0, 50, 600, 400,
+		200, 100,
+		&x, &y, &w, &h));
+	CHECK(x == 0 && y == 0 && w == 200 && h == 100);
+
+	/* 6. Disjoint, inverted, non-positive, or NULL outputs fail cleanly. */
+	CHECK(!composition_preview_overlay_rect(
+		100, 100, 400, 200,
+		600, 100, 700, 200,
+		200, 100,
+		&x, &y, &w, &h));
+	CHECK(!composition_preview_overlay_rect(
+		100, 100, 400, 200,
+		200, 100, 150, 200,
+		200, 100,
+		&x, &y, &w, &h));
+	CHECK(!composition_preview_overlay_rect(
+		100, 100, 0, 200,
+		100, 100, 100, 100,
+		200, 100,
+		&x, &y, &w, &h));
+	CHECK(!composition_preview_overlay_rect(
+		100, 100, 400, 200,
+		100, 100, 200, 200,
+		0, 100,
+		&x, &y, &w, &h));
+	CHECK(!composition_preview_overlay_rect(
+		100, 100, 400, 200,
+		100, 100, 200, 200,
+		200, 100,
+		NULL, &y, &w, &h));
+}
+
+
+static void
+TestForceOpaqueRectSubregion()
+{
+	/* 8x4 parent bitmap filled with transparent sentinel pixels (alpha=0x12). */
+	uint32_t pixels[4][8];
+	for (uint32_t row = 0; row < 4; row++) {
+		for (uint32_t col = 0; col < 8; col++)
+			pixels[row][col] = 0x12000000U | (row << 8) | col;
+	}
+
+	/* Force opaque only on inner 5x2 rect starting at (x=2, y=1). */
+	uint8_t* sub = (uint8_t*)&pixels[1][2];
+	composition_force_opaque_rect(sub, 8 * 4, 5, 2);
+
+	for (uint32_t row = 0; row < 4; row++) {
+		for (uint32_t col = 0; col < 8; col++) {
+			bool inside = (row >= 1 && row < 3 && col >= 2 && col < 7);
+			uint32_t expected = (inside ? 0xFF000000U : 0x12000000U)
+				| (row << 8) | col;
+			CHECK(pixels[row][col] == expected);
+		}
+	}
+}
+
+
 int
 main()
 {
@@ -466,6 +611,9 @@ main()
 	TestOverlayTokenOnlyFastPath();
 	TestEffectiveLayerLimit();
 	TestDeferredLayerPresentCapabilityAndFlag();
+	TestLayerCaptureRequestValidation();
+	TestPreviewOverlayRectMapping();
+	TestForceOpaqueRectSubregion();
 
 	printf("%d of %d checks failed\n", sFailures, sChecks);
 	return sFailures == 0 ? 0 : 1;

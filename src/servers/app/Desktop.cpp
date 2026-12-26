@@ -56,6 +56,7 @@
 
 #include "AppServer.h"
 #include "ClickTarget.h"
+#include "CompositionLayers.h"
 #include "Compositor.h"
 #include "DecorManager.h"
 #include "DesktopSettingsPrivate.h"
@@ -3347,6 +3348,45 @@ Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
 	const bool opaque = !window->IsTransparent();
 	const uint32 sourceBytesPerRow = buffer.BytesPerRow();
 
+	// Snapshot any active 3D hardware overlay metadata while fWindowLock is
+	// held; the actual GPU-scaled readback happens after unlocking so we never
+	// hold fWindowLock across accelerant IPC.
+	::HWInterface* hw = HWInterface();
+	uint32 overlayImageId = 0;
+	uint32 overlaySrcW = 0;
+	uint32 overlaySrcH = 0;
+	uint32 overlayFlags = 0;
+	BRect overlayViewFrame;
+	team_id overlayOwnerTeam = -1;
+	bool captureOverlay = false;
+	int32_t overlayDstX = 0;
+	int32_t overlayDstY = 0;
+	int32_t overlayDstW = 0;
+	int32_t overlayDstH = 0;
+	if (hw != NULL && hw->SupportsLayerCapture()) {
+		window->GetHardwareOverlay3D(overlayImageId, overlaySrcW, overlaySrcH,
+			overlayFlags, overlayViewFrame);
+		overlayOwnerTeam = window->ServerWindow() != NULL
+			? window->ServerWindow()->ClientTeam() : -1;
+		if (overlayImageId != 0 && overlaySrcW > 0 && overlaySrcH > 0
+			&& overlayOwnerTeam > 0) {
+			BRect overlayRect = frame;
+			if (overlayViewFrame.IsValid()) {
+				BRect sub = overlayViewFrame;
+				sub.OffsetBy(frame.LeftTop());
+				overlayRect = overlayRect & sub;
+			}
+			if (overlayRect.IsValid()) {
+				captureOverlay = composition_preview_overlay_rect(
+					contentLeft, contentTop, contentWidth, contentHeight,
+					(int32_t)overlayRect.left, (int32_t)overlayRect.top,
+					(int32_t)overlayRect.right, (int32_t)overlayRect.bottom,
+					(int32_t)width, (int32_t)height,
+					&overlayDstX, &overlayDstY, &overlayDstW, &overlayDstH);
+			}
+		}
+	}
+
 	uint8* row = bitmap->Bits();
 	for (int32 y = 0; y < height; y++, row += bitmap->BytesPerRow()) {
 		int32 top;
@@ -3428,6 +3468,22 @@ Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
 			target[1] = sum[1] / alphaSum;
 			target[2] = sum[2] / alphaSum;
 			target[3] = alphaSum / count;
+		}
+	}
+
+	locker.Unlock();
+
+	if (captureOverlay) {
+		uint8* dstBits = bitmap->Bits()
+			+ (size_t)overlayDstY * (size_t)bitmap->BytesPerRow()
+			+ (size_t)overlayDstX * 4;
+		if (hw->CaptureLayerBuffer((accelerant_buffer_handle)overlayImageId,
+				overlayOwnerTeam, overlayFlags, dstBits, bitmap->BytesPerRow(),
+				(uint32)overlayDstW, (uint32)overlayDstH,
+				bitmap->ColorSpace()) == B_OK
+			&& opaque) {
+			composition_force_opaque_rect(dstBits, bitmap->BytesPerRow(),
+				(uint32)overlayDstW, (uint32)overlayDstH);
 		}
 	}
 

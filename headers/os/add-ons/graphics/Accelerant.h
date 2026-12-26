@@ -375,7 +375,8 @@ enum {
 	B_ACCELERANT_LAYER_CAP_SCALING		= 0x02,	/* source != dest size */
 	B_ACCELERANT_LAYER_CAP_CLIP_REGION	= 0x04,	/* visible clip rects */
 	B_ACCELERANT_LAYER_CAP_UNDERLAY		= 0x08,	/* 2D desktop blended over layer */
-	B_ACCELERANT_LAYER_CAP_DEFER_PRESENT = 0x10	/* stage layers until flush_region */
+	B_ACCELERANT_LAYER_CAP_DEFER_PRESENT = 0x10,/* stage layers until flush_region */
+	B_ACCELERANT_LAYER_CAP_CAPTURE		= 0x20	/* per-layer scaled readback */
 };
 
 enum {
@@ -417,13 +418,15 @@ typedef status_t (*accelerant_commit_layers)(const accelerant_layer* layers,
 	/* Atomically replaces the active layer set; count == 0 clears all. */
 
 typedef struct {
-	uint32				size;			/* sizeof(accelerant_capture_request) */
-	void*				buffer;			/* caller pixel buffer (B_RGB32/B_RGBA32) */
-	uint32				bytes_per_row;
-	uint32				width;			/* source width in pixels */
-	uint32				height;			/* source height in pixels */
-	color_space			space;
-	fill_rect_params	source;			/* inclusive, in screen pixels */
+	uint32						size;			/* sizeof(accelerant_capture_request) */
+	void*						buffer;			/* caller pixel buffer (B_RGB32/B_RGBA32) */
+	uint32						bytes_per_row;
+	uint32						width;			/* source/output width in pixels */
+	uint32						height;			/* source/output height in pixels */
+	color_space					space;
+	fill_rect_params			source;			/* inclusive, in screen pixels */
+	accelerant_buffer_handle	layer_buffer;	/* non-zero: read back this 3D layer */
+	uint32						layer_flags;	/* format / overlay flags for layer */
 } accelerant_capture_request;
 	/* Versioned by size: callers set size = sizeof(*request); drivers must
 	   check size before reading fields added in future revisions. */

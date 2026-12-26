@@ -23,11 +23,13 @@
 #define RENKU_LAYER_CAP_CLIP_REGION		0x04U
 #define RENKU_LAYER_CAP_UNDERLAY		0x08U
 #define RENKU_LAYER_CAP_DEFER_PRESENT	0x10U
+#define RENKU_LAYER_CAP_CAPTURE			0x20U
 #define RENKU_LAYER_FLAG_UNDERLAY		0x10U
 #define RENKU_LAYER_FLAG_DEFER_PRESENT	0x20U
 #define RENKU_LAYER_MAX_CLIP_RECTS		64U
 #define RENKU_CAPTURE_MAX_WIDTH			7680U
 #define RENKU_CAPTURE_MAX_HEIGHT		4320U
+#define RENKU_LAYER_CAPTURE_MAX_DIM		4096U
 #define RENKU_CAPTURE_MAX_BYTES			(((uint64_t)128) << 20)
 
 
@@ -218,6 +220,112 @@ composition_capture_request_valid(uint32_t reqSize, size_t minSize,
 }
 
 
+/*!	Validates a v3 per-layer 3D capture request (GPU-scaled readback of a
+	single hardware layer buffer into a caller bitmap or sub-rectangle).
+*/
+static inline bool
+composition_layer_capture_request_valid(uint32_t reqSize, size_t minSize,
+	uint64_t layerBuffer, const void* buffer, uint32_t bytesPerRow,
+	uint32_t width, uint32_t height, bool supportedColorSpace)
+{
+	if ((size_t)reqSize < minSize || buffer == NULL || !supportedColorSpace)
+		return false;
+	if (layerBuffer == (uint64_t)0 || layerBuffer > (uint64_t)0xFFFFFFFFU)
+		return false;
+	if (width == 0U || height == 0U
+		|| width > RENKU_LAYER_CAPTURE_MAX_DIM
+		|| height > RENKU_LAYER_CAPTURE_MAX_DIM) {
+		return false;
+	}
+	uint64_t minRow = (uint64_t)width * (uint64_t)4;
+	if ((uint64_t)bytesPerRow < minRow)
+		return false;
+	uint64_t total = (uint64_t)bytesPerRow * (uint64_t)height;
+	if (total == (uint64_t)0 || total > RENKU_CAPTURE_MAX_BYTES)
+		return false;
+	return true;
+}
+
+
+/*!	Maps an inclusive 3D overlay rectangle in desktop coordinates onto the
+	scaled sub-rectangle inside a [0, previewWidth) x [0, previewHeight)
+	window preview bitmap. Inward rounding (ceil on inset starts, floor on
+	inset ends) preserves decorator tabs, rounded cutouts, and borders without
+	bleeding 3D overlay pixels outside the window content area.
+*/
+static inline bool
+composition_preview_overlay_rect(int32_t contentLeft, int32_t contentTop,
+	int32_t contentWidth, int32_t contentHeight,
+	int32_t overlayLeft, int32_t overlayTop,
+	int32_t overlayRight, int32_t overlayBottom,
+	int32_t previewWidth, int32_t previewHeight,
+	int32_t* outDstX, int32_t* outDstY,
+	int32_t* outDstW, int32_t* outDstH)
+{
+	if (outDstX == NULL || outDstY == NULL || outDstW == NULL || outDstH == NULL)
+		return false;
+	if (contentWidth <= 0 || contentHeight <= 0
+		|| previewWidth <= 0 || previewHeight <= 0) {
+		return false;
+	}
+	if (overlayLeft > overlayRight || overlayTop > overlayBottom)
+		return false;
+
+	int64_t cRight = (int64_t)contentLeft + (int64_t)contentWidth - 1;
+	int64_t cBottom = (int64_t)contentTop + (int64_t)contentHeight - 1;
+	int64_t left = (int64_t)overlayLeft > (int64_t)contentLeft
+		? (int64_t)overlayLeft : (int64_t)contentLeft;
+	int64_t top = (int64_t)overlayTop > (int64_t)contentTop
+		? (int64_t)overlayTop : (int64_t)contentTop;
+	int64_t right = (int64_t)overlayRight < cRight
+		? (int64_t)overlayRight : cRight;
+	int64_t bottom = (int64_t)overlayBottom < cBottom
+		? (int64_t)overlayBottom : cBottom;
+	if (left > right || top > bottom)
+		return false;
+
+	int64_t relLeft = left - (int64_t)contentLeft;
+	int64_t relRight = (right - (int64_t)contentLeft) + 1;
+	int64_t relTop = top - (int64_t)contentTop;
+	int64_t relBottom = (bottom - (int64_t)contentTop) + 1;
+
+	int32_t dstLeft = relLeft == 0 ? 0
+		: (int32_t)((relLeft * (int64_t)previewWidth + (int64_t)contentWidth - 1)
+			/ (int64_t)contentWidth);
+	int32_t dstRight = relRight == (int64_t)contentWidth ? previewWidth
+		: (int32_t)((relRight * (int64_t)previewWidth) / (int64_t)contentWidth);
+	int32_t dstTop = relTop == 0 ? 0
+		: (int32_t)((relTop * (int64_t)previewHeight + (int64_t)contentHeight - 1)
+			/ (int64_t)contentHeight);
+	int32_t dstBottom = relBottom == (int64_t)contentHeight ? previewHeight
+		: (int32_t)((relBottom * (int64_t)previewHeight) / (int64_t)contentHeight);
+
+	if (dstLeft < 0)
+		dstLeft = 0;
+	if (dstLeft >= previewWidth)
+		dstLeft = previewWidth - 1;
+	if (dstRight <= dstLeft)
+		dstRight = dstLeft + 1;
+	if (dstRight > previewWidth)
+		dstRight = previewWidth;
+
+	if (dstTop < 0)
+		dstTop = 0;
+	if (dstTop >= previewHeight)
+		dstTop = previewHeight - 1;
+	if (dstBottom <= dstTop)
+		dstBottom = dstTop + 1;
+	if (dstBottom > previewHeight)
+		dstBottom = previewHeight;
+
+	*outDstX = dstLeft;
+	*outDstY = dstTop;
+	*outDstW = dstRight - dstLeft;
+	*outDstH = dstBottom - dstTop;
+	return *outDstW > 0 && *outDstH > 0;
+}
+
+
 /*!	Copies an opaque 32-bit B_RGB32 span while forcing alpha = 0xFF so legacy
 	apps that leave the alpha byte zeroed stay opaque over underlay layers.
 */
@@ -236,6 +344,33 @@ composition_copy_opaque_span(uint32_t* dst, const uint32_t* src, size_t count)
 #endif
 	for (; i < count; i++)
 		dst[i] = src[i] | 0xFF000000U;
+}
+
+
+/*!	Forces alpha = 0xFF in-place across a BGRA32 sub-rectangle so opaque 3D
+	overlay buffers (which may leave alpha zeroed for XRGB8888 scanout) render
+	opaquely in RGBA32 preview bitmaps.
+*/
+static inline void
+composition_force_opaque_rect(uint8_t* bits, uint32_t bytesPerRow,
+	uint32_t width, uint32_t height)
+{
+	if (bits == NULL || width == 0U || height == 0U
+		|| (uint64_t)bytesPerRow < (uint64_t)width * (uint64_t)4) {
+		return;
+	}
+	bool aligned = (((uintptr_t)bits & (uintptr_t)3) == 0)
+		&& ((bytesPerRow & 3U) == 0U);
+	for (uint32_t y = 0U; y < height; y++) {
+		uint8_t* rowBytes = bits + (size_t)y * (size_t)bytesPerRow;
+		if (aligned) {
+			uint32_t* row32 = (uint32_t*)rowBytes;
+			composition_copy_opaque_span(row32, row32, width);
+		} else {
+			for (uint32_t x = 0U; x < width; x++)
+				rowBytes[(size_t)x * 4U + 3U] = 0xFFU;
+		}
+	}
 }
 
 

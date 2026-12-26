@@ -209,10 +209,19 @@ public:
 									{ return false; }
 	virtual bool				SupportsDeferredLayerPresent() const
 									{ return false; }
+	virtual bool				SupportsLayerCapture() const
+									{ return false; }
 	virtual bool				HasActiveCompositionLayers() const
 									{ return false; }
 	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
 									const fill_rect_params& source,
+									uint32 width, uint32 height,
+									color_space space)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			CaptureLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam, uint32 flags,
+									void* dst, uint32 bytesPerRow,
 									uint32 width, uint32 height,
 									color_space space)
 									{ return B_NOT_SUPPORTED; }
