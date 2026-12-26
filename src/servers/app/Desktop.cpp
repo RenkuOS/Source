@@ -28,6 +28,7 @@
 
 #include <vector>
 
+#include <color_management.h>
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -596,6 +597,15 @@ Desktop::Init()
 				hasInfo ? &info : NULL);
 		if (stored != NULL && stored->brightness > 0)
 			HWInterface()->SetBrightness(stored->brightness);
+	}
+
+	// Restore Night Shift gamma LUT if enabled
+	{
+		bool nightShift = false;
+		uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+		fSettings->GetNightShift(&nightShift, &kelvin);
+		if (nightShift)
+			_ApplyNightShiftLUT(true, kelvin);
 	}
 
 	// now that the mode is set, pick a scale for high resolution screens
@@ -2647,6 +2657,16 @@ Desktop::SetDisplaySuspended(bool suspended)
 	}
 
 	Redraw();
+	{
+		bool nightShift = false;
+		uint32 kelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+		{
+			DesktopSettings settings(this);
+			settings.GetNightShift(&nightShift, &kelvin);
+		}
+		if (nightShift)
+			_ApplyNightShiftLUT(true, kelvin);
+	}
 	return B_OK;
 }
 
@@ -3731,6 +3751,43 @@ Desktop::_FlushPendingColors()
 
 	// A window's shadow goes with how dark the colors are.
 	WindowShapesChanged();
+}
+
+
+void
+Desktop::_ApplyNightShiftLUT(bool enabled, uint32 kelvin)
+{
+	::HWInterface* hw = fVirtualScreen.HWInterface();
+	if (hw == NULL)
+		return;
+
+	AutoWriteLocker screenLocker(fScreenLock);
+	if (!enabled) {
+		hw->SetGammaLUT(NULL, NULL, NULL, 0);
+		return;
+	}
+
+	uint16 red[256];
+	uint16 green[256];
+	uint16 blue[256];
+	if (color_build_temperature_lut_256(kelvin, red, green, blue))
+		hw->SetGammaLUT(red, green, blue, 256);
+}
+
+
+status_t
+Desktop::SetNightShift(bool enabled, uint32 kelvin)
+{
+	if (!color_night_shift_kelvin_valid(kelvin))
+		return B_BAD_VALUE;
+
+	{
+		LockedDesktopSettings settings(this);
+		settings.SetNightShift(enabled, kelvin);
+	}
+
+	_ApplyNightShiftLUT(enabled, kelvin);
+	return B_OK;
 }
 
 

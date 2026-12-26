@@ -18,6 +18,7 @@
 #include <FindDirectory.h>
 #include <Path.h>
 
+#include <color_management.h>
 #include <DefaultColors.h>
 #include <InterfaceDefs.h>
 #include <ServerReadOnlyMemory.h>
@@ -133,6 +134,8 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
 	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
+	fNightShiftEnabled = false;
+	fNightShiftKelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -425,6 +428,18 @@ DesktopSettingsPrivate::_Load()
 					fShared.colors[i] = B_TRANSPARENT_COLOR;
 				}
 			}
+
+			bool nightShiftEnabled = false;
+			if (settings.FindBool("night shift enabled", &nightShiftEnabled)
+					== B_OK) {
+				fNightShiftEnabled = nightShiftEnabled;
+			}
+			uint32 nightShiftKelvin = RENKU_NIGHT_SHIFT_DEFAULT_KELVIN;
+			if (settings.FindUInt32("night shift kelvin", &nightShiftKelvin)
+					== B_OK
+				&& color_night_shift_kelvin_valid(nightShiftKelvin)) {
+				fNightShiftKelvin = nightShiftKelvin;
+			}
 		}
 	}
 
@@ -607,6 +622,9 @@ DesktopSettingsPrivate::Save(uint32 mask)
 					(int32)index_to_color_which(i));
 				settings.AddInt32(colorName, (const int32&)fShared.colors[i]);
 			}
+
+			settings.AddBool("night shift enabled", fNightShiftEnabled);
+			settings.AddUInt32("night shift kelvin", fNightShiftKelvin);
 
 			BFile file;
 			status = file.SetTo(path.Path(), B_CREATE_FILE | B_ERASE_FILE
@@ -927,6 +945,26 @@ DesktopSettingsPrivate::UIColor(color_which which) const
 		return invalidColor;
 
 	return fShared.colors[index];
+}
+
+
+void
+DesktopSettingsPrivate::SetNightShift(bool enabled, uint32 kelvin)
+{
+	fNightShiftEnabled = enabled;
+	if (color_night_shift_kelvin_valid(kelvin))
+		fNightShiftKelvin = kelvin;
+	Save(kAppearanceSettings);
+}
+
+
+void
+DesktopSettingsPrivate::GetNightShift(bool* enabled, uint32* kelvin) const
+{
+	if (enabled != NULL)
+		*enabled = fNightShiftEnabled;
+	if (kelvin != NULL)
+		*kelvin = fNightShiftKelvin;
 }
 
 
@@ -1267,6 +1305,13 @@ DesktopSettings::UIColor(color_which which) const
 }
 
 
+void
+DesktopSettings::GetNightShift(bool* enabled, uint32* kelvin) const
+{
+	fSettings->GetNightShift(enabled, kelvin);
+}
+
+
 bool
 DesktopSettings::CompositedDesktop() const
 {
@@ -1475,6 +1520,13 @@ void
 LockedDesktopSettings::SetUIColors(const BMessage& colors, bool* changed)
 {
 	fSettings->SetUIColors(colors, &changed[0]);
+}
+
+
+void
+LockedDesktopSettings::SetNightShift(bool enabled, uint32 kelvin)
+{
+	fSettings->SetNightShift(enabled, kelvin);
 }
 
 
