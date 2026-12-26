@@ -59,9 +59,18 @@ enum sdhci_stop_mode {
 };
 
 
+enum sdhci_controller : uint8 {
+	kStandardSDHCI,
+	kBraswellEMMC
+};
+
+
 class SdhciBus {
 	public:
-								SdhciBus(struct registers* registers, uint8_t irq, bool poll);
+								SdhciBus(struct registers* registers,
+									uint8_t irq, bool poll,
+									sdhci_controller controller
+										= kStandardSDHCI);
 								~SdhciBus();
 
 			void				EnableInterrupts(uint32_t mask);
@@ -71,7 +80,7 @@ class SdhciBus {
 			int32				HandleInterrupt();
 			status_t			InitCheck();
 			void				Reset();
-			void				SetClock(int kilohertz, bool allowAuto);
+			status_t			SetClock(uint32 kilohertz, bool allowAuto);
 			status_t			DoIO(uint8_t command, IOOperation* operation,
 									bool offsetAsSectors);
 			void				SetScanSemaphore(sem_id sem);
@@ -88,6 +97,9 @@ class SdhciBus {
 									void* cookie);
 
 	private:
+								SdhciBus(const SdhciBus&) = delete;
+			SdhciBus&			operator=(const SdhciBus&) = delete;
+
 			bool				PowerOn();
 			void				PowerOff();
 			void				RecoverError();
@@ -100,6 +112,7 @@ class SdhciBus {
 			bool				_UsesSectorAddressing() const;
 			void				_SetAdmaAddress(phys_addr_t address);
 			uint64				_AdmaAddress();
+			uint32				_CommandResult();
 			status_t			_WaitDataLineIdle(bigtime_t timeout);
 			status_t			_SendDataCommand(uint8 command,
 									uint32 argument, uint16 transferMode,
@@ -110,6 +123,7 @@ class SdhciBus {
 									int dataMode, int stopMode,
 									phys_addr_t physical, uint8* buffer,
 									bigtime_t timeout);
+			status_t			_SetBlockCount(uint32 blockCount);
 			status_t			_TransferBlocks(bool isWrite,
 									uint32 argument, uint32 argumentStep,
 									uint32 blockCount, int dataMode,
@@ -122,9 +136,12 @@ class SdhciBus {
 			void				_ResyncDevice(const char* when);
 			status_t			_VerifyTransfers(const char* what);
 			status_t			_ExecuteTuning();
+			bool				_TuningModeValid(uint16 control);
+			status_t			_CheckTuning();
 
 	private:
 			struct registers*	fRegisters;
+			spinlock			fCompletionLock;
 			uint32				fCommandResult;
 			uint8				fIrq;
 			ConditionVariable	fInterruptNotifier;
@@ -132,6 +149,10 @@ class SdhciBus {
 			status_t			fStatus;
 			thread_id			fWorkerThread;
 			card_type			fCardType;
+
+			// Owned by the bus lock, never changed from interrupt context.
+			uint16				fHs200Control;
+			bigtime_t			fLastTuning;
 
 			// Page 0 holds the ADMA2 descriptor table, the rest is a bounce
 			// buffer for the self test, for ReadData() and for SDIO
@@ -172,6 +193,8 @@ class SdhciBus {
 class SdhciDevice {
 	public:
 		device_node*	fNode;
+		bool			fPCI;
+		bool			fRestoreRicohMode;
 		uint8_t			fRicohOriginalMode;
 };
 
@@ -258,12 +281,23 @@ class PresentState {
 
 class PowerControl {
 	public:
-		uint8_t Bits() { return fBits; }
+		uint8_t Bits() const { return fBits; }
 
 		void SetVoltage(int voltage) {
 			fBits |= voltage | kBusPowerOn;
 		}
 		void PowerOff() { fBits &= ~kBusPowerOn; }
+
+		void ResetEMMC() {
+			// Only cards with RST_n_FUNCTION enabled act on the pulse.
+			// Preserve the supply while asserting reset for 10 us, then
+			// allow 300 us for recovery before starting the card clock.
+			const uint8_t reset = 1 << 4;
+			fBits |= reset;
+			spin(10);
+			fBits &= static_cast<uint8_t>(~reset);
+			spin(300);
+		}
 
 		static const uint8_t k3v3 = 7 << 1;
 		static const uint8_t k3v0 = 6 << 1;
@@ -289,7 +323,8 @@ class ClockControl
 				divider = (divider + 1) / 2;
 			uint16_t bits = fBits & ~0xffc0;
 			bits |= divider << 8;
-			bits |= (divider >> 8) & 0xc0;
+			// Divider bits 9:8 occupy register bits 7:6.
+			bits |= (divider >> 2) & 0xc0;
 			fBits = bits;
 
 			return divider == 0 ? 1 : divider * 2;
@@ -297,6 +332,17 @@ class ClockControl
 
 		void EnableInternal() { fBits |= 1 << 0; }
 		bool InternalStable() { return fBits & (1 << 1); }
+		bool WaitStable() {
+			// Allow up to 150 ms for each clock stage. A failed PLL must
+			// not leave the boot volume scan spinning indefinitely.
+			const bigtime_t deadline = system_time() + 150000;
+			while (!InternalStable()) {
+				if (system_time() >= deadline)
+					return false;
+				snooze(100);
+			}
+			return true;
+		}
 		void EnableSD() { fBits |= 1 << 2; }
 		void DisableSD() { fBits &= ~(1 << 2); }
 		bool SDEnabled() { return fBits & (1 << 2); }
@@ -345,11 +391,10 @@ class SoftwareReset {
 
 		bool ResetAll() {
 			fBits = 1;
-			int i = 0;
-			// wait up to 100ms
-			while ((fBits & 1) != 0 && i++ < 10)
+			// Include the final read after the full 100 ms interval.
+			for (int i = 0; i < 10 && (fBits & 1) != 0; i++)
 				snooze(10000);
-			return i < 10;
+			return (fBits & 1) == 0;
 		}
 
 		void ResetCommandAndDataLines() {
@@ -422,7 +467,7 @@ class Capabilities
 		uint8_t ClockMultiplier() { return (fBits >> 48) & 0xFF; }
 		uint8_t RetuningModes() { return (fBits >> 46) & 3; }
 		bool UseTuningForSDR50() { return (fBits >> 45) & 1; }
-		uint8_t RetuningTimerCount() { return (fBits >> 40) & 7; }
+		uint8_t RetuningTimerCount() const { return (fBits >> 40) & 0xf; }
 		bool TypeDSupport() { return (fBits >> 38) & 1; }
 		bool TypeCSupport() { return (fBits >> 37) & 1; }
 		bool TypeASupport() { return (fBits >> 36) & 1; }
@@ -443,10 +488,15 @@ class Capabilities
 		bool Embedded8Bit() { return (fBits >> 18) & 1; }
 		uint8_t MaxBlockLength() { return (fBits >> 16) & 3; }
 		uint8_t BaseClockFrequency() { return (fBits >> 8) & 0xFF; }
-		uint32_t TimeoutClockFrequency()
+		uint32_t TimeoutClockFrequency(sdhci_controller controller)
 		{
+			// The Braswell eMMC function reports the wrong timeout clock.
+			// The data timeout counter actually runs at 1 MHz (1000 kHz).
+			if (controller == kBraswellEMMC)
+				return 1000;
+
 			bool megahertz = (fBits >> 7) & 1;
-			uint32_t frequency = (fBits >> 0) & 0x1F;
+			uint32_t frequency = fBits & 0x3f;
 			if (megahertz)
 				frequency *= 1000;
 			return frequency;

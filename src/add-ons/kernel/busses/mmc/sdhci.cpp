@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <driver_settings.h>
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include <bus/PCI.h>
@@ -57,12 +58,18 @@ sdhci_generic_interrupt(void* data)
 }
 
 
-SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
+SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll,
+	sdhci_controller controller)
 	:
 	fRegisters(registers),
+	fCompletionLock(B_SPINLOCK_INITIALIZER),
+	fCommandResult(0),
 	fIrq(irq),
+	fScanSemaphore(-1),
 	fWorkerThread(0),
 	fCardType(CARD_TYPE_UNKNOWN),
+	fHs200Control(0),
+	fLastTuning(0),
 	fDmaArea(-1),
 	fDmaDescriptors(NULL),
 	fDmaDescriptorsPhysical(0),
@@ -104,6 +111,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 
 		if (fStatus != B_OK) {
 			ERROR("can't install interrupt handler\n");
+			fIrq = 0;
 			return;
 		}
 	} else
@@ -153,8 +161,8 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		"    Slot type: %" PRIx8 "\n"
 		"    Supported voltages: %" PRIx8 "\n"
 		"    Max block length: %" PRIx8 "\n"
-		"    Base clock frequency: %" PRId8 " MHz\n"
-		"    Timeout clock: %" PRId8 " kHz\n",
+		"    Base clock frequency: %" PRIu8 " MHz\n"
+		"    Timeout clock: %" B_PRIu32 " kHz\n",
 		fRegisters->capabilities.UseTuningForSDR50() ? "SDR50 needs retuning, " : "",
 		fRegisters->capabilities.TypeDSupport() ? "Type-D, " : "",
 		fRegisters->capabilities.TypeCSupport() ? "Type-C, " : "",
@@ -176,7 +184,7 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		fRegisters->capabilities.SupportedVoltages(),
 		fRegisters->capabilities.MaxBlockLength(),
 		fRegisters->capabilities.BaseClockFrequency(),
-		fRegisters->capabilities.TimeoutClockFrequency());
+		fRegisters->capabilities.TimeoutClockFrequency(controller));
 	TRACE("Initial host control: %x\n", fRegisters->host_control.Bits());
 	TRACE("Initial host control 2: %x\n", fRegisters->host_control_2);
 
@@ -188,12 +196,20 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 
 	// Turn on the power supply to the card, if there is a card inserted
 	if (PowerOn()) {
-		// Then we configure the clock to the frequency needed for
-		// initialization
-		SetClock(400, false);
+		// Only reset soldered eMMC here, before enabling the card clock.
+		if (controller == kBraswellEMMC) {
+			fRegisters->power_control.ResetEMMC();
+			TRACE_ALWAYS("Braswell eMMC: reset pulse, 1 MHz timeout clock\n");
+		}
+		fStatus = SetClock(400, false);
+		if (fStatus != B_OK) {
+			ERROR("cannot set initial 400 kHz clock: %s\n", strerror(fStatus));
+			return;
+		}
 	}
 
-	fRegisters->timeout_control.SetDivider(fRegisters->capabilities.TimeoutClockFrequency(), 500);
+	fRegisters->timeout_control.SetDivider(
+		fRegisters->capabilities.TimeoutClockFrequency(controller), 500);
 
 	// Finally, configure some useful interrupts
 	EnableInterrupts(SDHCI_INT_CMD_CMP | SDHCI_INT_CARD_REM
@@ -208,7 +224,15 @@ SdhciBus::SdhciBus(struct registers* registers, uint8_t irq, bool poll)
 		// Spawn a polling thread, as the interrupts won't currently work on ACPI.
 		fWorkerThread = spawn_kernel_thread(_WorkerThread, "SD bus poller",
 			B_NORMAL_PRIORITY, this);
-		resume_thread(fWorkerThread);
+		if (fWorkerThread < B_OK) {
+			fStatus = fWorkerThread;
+			return;
+		}
+		status_t status = resume_thread(fWorkerThread);
+		// The destructor joins this worker even if it is still
+		// suspended. Keep its ID until the join completes.
+		if (status != B_OK)
+			fStatus = status;
 	}
 }
 
@@ -219,7 +243,7 @@ SdhciBus::~SdhciBus()
 
 	// Stop the polling thread first: it reads the registers, which are
 	// unmapped below. (This used to happen after unmapping them.)
-	fStatus = B_SHUTTING_DOWN;
+	atomic_set(&fStatus, B_SHUTTING_DOWN);
 	status_t result;
 	if (fWorkerThread > 0)
 		wait_for_thread(fWorkerThread, &result);
@@ -263,10 +287,18 @@ static const uint32 kDataStatusBits = SDHCI_INT_TRANS_CMP
 	| SDHCI_INT_BLOCK_GAP | SDHCI_INT_DMA | SDHCI_INT_BUF_WRITE_READY
 	| SDHCI_INT_BUF_READ_READY | kDataErrorBits;
 
-// Everything except the card insertion and removal events, which must not be
-// lost when cleaning up after an error
+// Preserve card events and the latched retuning request across command
+// cleanup. Retuning has status enabled but does not signal an interrupt.
 static const uint32 kClearableStatusBits = ~(uint32)(SDHCI_INT_CARD_INS
-	| SDHCI_INT_CARD_REM | SDHCI_INT_CARD_STATUS);
+	| SDHCI_INT_CARD_REM | SDHCI_INT_CARD_STATUS | SDHCI_INT_RETUNING);
+
+uint32
+SdhciBus::_CommandResult()
+{
+	InterruptsSpinLocker locker(fCompletionLock);
+	return fCommandResult;
+}
+
 
 // #pragma mark -
 /*
@@ -278,8 +310,13 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 {
 	TRACE("ExecuteCommand(%d, %x)\n", command, argument);
 
-	// First of all clear the result
-	fCommandResult = 0;
+	// The data thread can see transfer complete in the registers before
+	// the interrupt handler acknowledges it. Finish that acknowledgement
+	// before reusing the result and issuing another command.
+	{
+		InterruptsSpinLocker locker(fCompletionLock);
+		fCommandResult = 0;
+	}
 
 	// Check if it's possible to send a command right now.
 	// It is not possible to send a command as long as the command line is busy.
@@ -430,12 +467,13 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	// Wait for command response to be available ("command complete" interrupt)
 	TRACE("Wait for command complete...");
 	int rounds = 0;
+	uint32 commandStatus;
 	do {
 		status_t result = waiter.Wait(B_RELATIVE_TIMEOUT, 1000000);
 		if (result == B_TIMED_OUT) {
 			TRACE("Command complete interrupt did not trigger for a while, status %x\n",
 				fRegisters->interrupt_status);
-			if (++rounds >= 5 && fCommandResult == 0) {
+			if (++rounds >= 5 && _CommandResult() == 0) {
 				ERROR("no response to command %d after 5s (int status %08"
 					B_PRIx32 ", state %08" B_PRIx32 "), resetting\n", command,
 					fRegisters->interrupt_status,
@@ -447,11 +485,12 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 			panic("sdhci: Failed to wait for command complete: %s", strerror(result));
 
 		fInterruptNotifier.Add(&waiter);
-		TRACE("Command status: %x\n", fCommandResult);
+		commandStatus = _CommandResult();
+		TRACE("Command status: %x\n", commandStatus);
 		TRACE("real status = %x command line busy: %d\n",
 			fRegisters->interrupt_status,
 			fRegisters->present_state.CommandInhibit());
-	} while (fCommandResult == 0);
+	} while (commandStatus == 0);
 
 	TRACE("Command response available\n");
 
@@ -464,26 +503,28 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	const uint32 kCommandErrorBits = SDHCI_INT_COMMAND_TIMEOUT
 		| SDHCI_INT_COMMAND_CRC | SDHCI_INT_COMMAND_END_BIT
 		| SDHCI_INT_COMMAND_INDEX;
-	if (!dataCommand && (fCommandResult & SDHCI_INT_ERROR) != 0
-		&& (fCommandResult & SDHCI_INT_CMD_CMP) != 0
-		&& (fCommandResult & kCommandErrorBits) == 0) {
+	if (!dataCommand && (commandStatus & SDHCI_INT_ERROR) != 0
+		&& (commandStatus & SDHCI_INT_CMD_CMP) != 0
+		&& (commandStatus & kCommandErrorBits) == 0) {
 		static int32 sStaleLogCount = 0;
 		if (atomic_add(&sStaleLogCount, 1) < 20) {
 			ERROR("command %d: ignoring stale data error %08" B_PRIx32 "\n",
-				command, fCommandResult);
+				command, commandStatus);
 		}
-		fRegisters->interrupt_status = fCommandResult & kClearableStatusBits;
+		fRegisters->interrupt_status = commandStatus & kClearableStatusBits;
 		fRegisters->software_reset.ResetDataLine();
+		InterruptsSpinLocker locker(fCompletionLock);
 		fCommandResult &= ~(SDHCI_INT_ERROR | kDataErrorBits);
+		commandStatus = fCommandResult;
 	}
 
-	if (fCommandResult & SDHCI_INT_ERROR) {
+	if (commandStatus & SDHCI_INT_ERROR) {
 		// TODO is it a good idea to clear interrupts here from outside the interrupt handler?
 		// Write-1-to-clear register: write only the bits to acknowledge. A
 		// read-modify-write ("|=") would also clear bits that arrived in the
 		// meantime, without anybody having seen them.
-		fRegisters->interrupt_status = fCommandResult & kClearableStatusBits;
-		if (fCommandResult & SDHCI_INT_COMMAND_TIMEOUT) {
+		fRegisters->interrupt_status = commandStatus & kClearableStatusBits;
+		if (commandStatus & SDHCI_INT_COMMAND_TIMEOUT) {
 			ERROR("Command execution timed out\n");
 			// At this point, the "command inhibit" bit is not set yet, it will be set only after
 			// another command is sent while the controller is in the timeout state.
@@ -493,11 +534,11 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 			fRegisters->software_reset.ResetCommandAndDataLines();
 			return B_TIMED_OUT;
 		}
-		if (fCommandResult & SDHCI_INT_COMMAND_CRC) {
+		if (commandStatus & SDHCI_INT_COMMAND_CRC) {
 			ERROR("CRC error\n");
 			return B_BAD_VALUE;
 		}
-		ERROR("Command execution failed %x\n", fCommandResult);
+		ERROR("Command execution failed %x\n", commandStatus);
 		// TODO look at errors in interrupt_status register for more details
 		// and return a more appropriate error code
 		return B_ERROR;
@@ -540,7 +581,7 @@ SdhciBus::ExecuteCommand(uint8_t command, uint32_t argument, uint32_t* response)
 	}
 
 	if ((replyType == Command::kR1bType)
-			&& (fCommandResult & SDHCI_INT_TRANSFER_MASK) == 0) {
+			&& (_CommandResult() & SDHCI_INT_TRANSFER_MASK) == 0) {
 		// R1b commands may use the data line so we must wait for the busy
 		// signal on DAT0 to end. This used to wait forever, which hung the
 		// whole bus if the card never released the line.
@@ -586,9 +627,12 @@ SdhciBus::Reset()
 }
 
 
-void
-SdhciBus::SetClock(int kilohertz, bool allowAuto)
+status_t
+SdhciBus::SetClock(uint32 kilohertz, bool allowAuto)
 {
+	if (kilohertz == 0)
+		return B_BAD_VALUE;
+
 	// Preset values only choose the divider: the clock must already be
 	// running. It is not when the slot was empty at startup and a card was
 	// inserted later, so set it explicitly then.
@@ -597,18 +641,18 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 		TRACE("Ignoring set_clock, controller support presets\n");
 		fRegisters->host_control_2 |= (1<<15);
 		TRACE("Host control 2 after enabling preset mode: %x\n", fRegisters->host_control_2);
-		return;
+		return B_OK;
 	}
 
-	int base_clock = fRegisters->capabilities.BaseClockFrequency();
+	const uint32 baseClock = fRegisters->capabilities.BaseClockFrequency();
+	if (baseClock == 0)
+		return B_BAD_DATA;
+
 	// Try to get as close to the requested frequency as possible, but not
 	// faster: round the divider up. (It used to be rounded down, which went
 	// unnoticed for 400kHz and 25MHz, which divide the usual base clocks
 	// exactly, but made a 52MHz request run at 100MHz on a 200MHz base.)
-	int divider = (base_clock * 1000 + kilohertz - 1) / kilohertz;
-
-	// The clock to the card must be stopped while the divider changes
-	fRegisters->clock_control.DisableSD();
+	uint32 divider = (baseClock * 1000 - 1) / kilohertz + 1;
 
 	if (fRegisters->host_controller_version.specVersion <= 1) {
 		// Old controller only support power of two dividers up to 256,
@@ -621,26 +665,36 @@ SdhciBus::SetClock(int kilohertz, bool allowAuto)
 		divider |= divider >> 2;
 		divider |= divider >> 4;
 		divider++;
+	} else if (divider > 2046) {
+		// The ten-bit register stores half the requested divider.
+		return B_BAD_VALUE;
 	}
 
-	divider = fRegisters->clock_control.SetDivider(divider);
+	// Reject invalid rates before stopping a working card clock.
+	fRegisters->clock_control.DisableSD();
+	const uint32 actualDivider
+		= fRegisters->clock_control.SetDivider(static_cast<uint16>(divider));
+	(void)actualDivider;
 
 	// Log the value after possible rounding by SetDivider (only even values
 	// are allowed).
-	TRACE("SDCLK frequency: requested %dkHz, effective %dMHz / %d = %dkHz\n", kilohertz,
-		base_clock, divider, base_clock * 1000 / divider);
+	TRACE("SDCLK frequency: requested %" B_PRIu32 "kHz, effective %" B_PRIu32
+		"MHz / %" B_PRIu32 " = %" B_PRIu32 "kHz\n", kilohertz, baseClock,
+		actualDivider, baseClock * 1000 / actualDivider);
 
 	// We have set the divider, now we can enable the internal clock.
 	fRegisters->clock_control.EnableInternal();
 
-	// wait until internal clock is stabilized
-	while (!(fRegisters->clock_control.InternalStable()));
+	if (!fRegisters->clock_control.WaitStable())
+		return B_TIMED_OUT;
 
 	fRegisters->clock_control.EnablePLL();
-	while (!(fRegisters->clock_control.InternalStable()));
+	if (!fRegisters->clock_control.WaitStable())
+		return B_TIMED_OUT;
 
-	// Finally, route the clock to the SD card
+	// Finally, route the clock to the SD card.
 	fRegisters->clock_control.EnableSD();
+	return B_OK;
 }
 
 
@@ -657,7 +711,7 @@ static const bigtime_t kTransferTimeout = 5000000;
 // transfer method does not work at all.
 static const bigtime_t kSelfTestTimeout = 300000;
 
-// Error bits of the R1 card status that mean the card refused a command
+// R1 can also report errors from a previous command.
 static const uint32 kCardStatusErrorBits = (1u << 31) | (1 << 30) | (1 << 29)
 	| (1 << 28) | (1 << 27) | (1 << 26) | (1 << 24) | (1 << 23) | (1 << 22)
 	| (1 << 21) | (1 << 20) | (1 << 19) | (1 << 7);
@@ -861,7 +915,8 @@ SdhciBus::_AbortTransfer(const char* reason)
 
 	if (needStop) {
 		status = ExecuteCommand(SD_STOP_TRANSMISSION, 0, &response);
-		TRACE("abort: CMD12 %s\n", strerror(status));
+		if (status != B_OK)
+			ERROR("abort: CMD12 failed: %s\n", strerror(status));
 		if (fSelectedRca != 0
 			&& ExecuteCommand(SEND_STATUS, (uint32)fSelectedRca << 16,
 				&response) == B_OK) {
@@ -1028,7 +1083,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 			bigtime_t delay = 5;
 			while (true) {
 				uint32 live = fRegisters->interrupt_status;
-				uint32 recorded = fCommandResult;
+				uint32 recorded = _CommandResult();
 				intStatus = live | (recorded & kDataErrorBits);
 				if ((intStatus & kDataErrorBits) != 0) {
 					status = B_IO_ERROR;
@@ -1091,7 +1146,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 		bool sawDataLineBusy = false;
 		while (true) {
 			uint32 live = fRegisters->interrupt_status;
-			uint32 recorded = fCommandResult;
+			uint32 recorded = _CommandResult();
 			intStatus = live | (recorded & (SDHCI_INT_TRANS_CMP | kDataErrorBits));
 
 			if ((intStatus & kDataErrorBits) != 0) {
@@ -1118,7 +1173,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 				// a read taken as done before that left the data of the
 				// previous transfer in the buffer (seen on the Toshiba AC100
 				// eMMC: the backup GPT read returned the primary header).
-				uint32 again = fRegisters->interrupt_status | fCommandResult;
+				uint32 again = fRegisters->interrupt_status | _CommandResult();
 				if ((again & kDataErrorBits) != 0) {
 					status = B_IO_ERROR;
 					break;
@@ -1155,7 +1210,7 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 			// an interrupt.
 			ConditionVariableEntry waiter;
 			fInterruptNotifier.Add(&waiter);
-			if (((fRegisters->interrupt_status | fCommandResult)
+			if (((fRegisters->interrupt_status | _CommandResult())
 					& (SDHCI_INT_TRANS_CMP | kDataErrorBits | SDHCI_INT_DMA))
 					== 0) {
 				waiter.Wait(B_RELATIVE_TIMEOUT, 1000);
@@ -1201,14 +1256,66 @@ SdhciBus::_TransferChunk(uint8 command, uint32 argument, uint32 blockCount,
 }
 
 
+// An abort can leave ILLEGAL_COMMAND from CMD12 in the next R1. Read
+// the status and retry CMD23 once if the card is ready. Never start a
+// multiple block transfer without an accepted count in this stop mode.
+status_t
+SdhciBus::_SetBlockCount(uint32 blockCount)
+{
+	for (int attempt = 0; attempt < 2; attempt++) {
+		uint32 response = 0;
+		if (attempt != 0) {
+			if (fSelectedRca == 0)
+				return B_IO_ERROR;
+
+			status_t status = ExecuteCommand(SEND_STATUS,
+				(uint32)fSelectedRca << 16, &response);
+			if (status != B_OK)
+				return status;
+
+			const uint32 kStateTransfer = 4;
+			const uint32 kReadyForData = 1 << 8;
+			if (((response >> 9) & 0xf) != kStateTransfer
+				|| (response & kReadyForData) == 0) {
+				_LogCardStatus("after CMD23", response);
+				return B_IO_ERROR;
+			}
+		}
+
+		// Only set the count. Bit 31 would request a reliable write.
+		status_t status = ExecuteCommand(SET_BLOCK_COUNT, blockCount & 0xffff,
+			&response);
+		if (status != B_OK) {
+			ERROR("CMD23 (set block count %" B_PRIu32 ") failed: %s\n",
+				blockCount, strerror(status));
+			return status;
+		}
+		if ((response & kCardStatusErrorBits) == 0)
+			return B_OK;
+		_LogCardStatus("in response to CMD23", response);
+	}
+	return B_IO_ERROR;
+}
+
+
 status_t
 SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	uint32 blockCount, int dataMode, int stopMode, phys_addr_t physical,
 	uint8* buffer, bigtime_t timeout)
 {
+	// Check before CMD23, never between it and the matching data command.
+	status_t tuning = _CheckTuning();
+	if (tuning != B_OK)
+		return tuning;
+
 	if (stopMode == kStopModeSingle) {
 		uint8 command = isWrite ? SD_WRITE_SINGLE_BLOCK : SD_READ_SINGLE_BLOCK;
 		for (uint32 i = 0; i < blockCount; i++) {
+			if (i != 0) {
+				tuning = _CheckTuning();
+				if (tuning != B_OK)
+					return tuning;
+			}
 			status_t status = _TransferChunk(command, argument + i * argumentStep,
 				1, kBlockSize, isWrite, dataMode, stopMode,
 				physical + (phys_addr_t)i * kBlockSize,
@@ -1221,18 +1328,9 @@ SdhciBus::_TransferBlocks(bool isWrite, uint32 argument, uint32 argumentStep,
 	}
 
 	if (stopMode == kStopModeCmd23) {
-		// Bit 31 of the argument would request a reliable write, we don't
-		// want that.
-		uint32 response = 0;
-		status_t status = ExecuteCommand(SET_BLOCK_COUNT, blockCount & 0xffff,
-			&response);
-		if (status != B_OK) {
-			ERROR("CMD23 (set block count %" B_PRIu32 ") failed: %s\n",
-				blockCount, strerror(status));
+		status_t status = _SetBlockCount(blockCount);
+		if (status != B_OK)
 			return status;
-		}
-		if ((response & kCardStatusErrorBits) != 0)
-			_LogCardStatus("in response to CMD23", response);
 	}
 
 	uint8 command = isWrite ? SD_WRITE_MULTIPLE_BLOCKS : SD_READ_MULTIPLE_BLOCKS;
@@ -1586,6 +1684,65 @@ SdhciBus::_ExecuteTuning()
 }
 
 
+// Host Control 2 contains the timing mode, signaling voltage and CMD21
+// state. Save the mode actually requested by SetTiming() for readback.
+static const uint16 kModeAndVoltage = 0xf;
+static const uint16 kTuningActive = 1 << 6;
+static const uint16 kTunedClock = 1 << 7;
+
+
+bool
+SdhciBus::_TuningModeValid(uint16 control)
+{
+	// A change of voltage, timing or clock state needs renegotiation
+	// with the card. Sending CMD21 in the wrong mode is unsafe.
+	return _IsCardPresent()
+		&& (control & (kModeAndVoltage | kTuningActive)) == fHs200Control
+		&& (fRegisters->host_control.Bits() & HostControl::kHighSpeed) != 0
+		&& (fRegisters->clock_control.Bits() & 7) == 7;
+}
+
+
+status_t
+SdhciBus::_CheckTuning()
+{
+	if (fHs200Control == 0)
+		return B_OK;
+
+	uint16 control = fRegisters->host_control_2;
+	if (!_TuningModeValid(control))
+		return B_IO_ERROR;
+
+	// SDHCI timer counts are powers of two in seconds. A count of zero
+	// disables the timer, but the host can still request a new sample.
+	uint8 count = fRegisters->capabilities.RetuningTimerCount();
+	bool expired = count != 0 && system_time() - fLastTuning
+		>= (bigtime_t(1) << (count - 1)) * 1000000;
+	if (fLastTuning != 0 && !expired && (control & kTunedClock) != 0
+		&& (fRegisters->interrupt_status & SDHCI_INT_RETUNING) == 0) {
+		return B_OK;
+	}
+
+	// Retry the sample, never the data command. Acknowledge only the old
+	// request so one arriving during a successful CMD21 stays latched
+	// for the next transfer.
+	fLastTuning = 0;
+	const int kMaxAttempts = 3;
+	for (int attempt = 0; attempt < kMaxAttempts; attempt++) {
+		fRegisters->interrupt_status = SDHCI_INT_RETUNING;
+		status_t status = _ExecuteTuning();
+		control = fRegisters->host_control_2;
+		if (!_TuningModeValid(control))
+			return B_IO_ERROR;
+		if (status == B_OK && (control & kTunedClock) != 0) {
+			fLastTuning = system_time();
+			return B_OK;
+		}
+	}
+	return B_IO_ERROR;
+}
+
+
 /*!	Configures the controller side of a bus timing (see
 	mmc_bus_timing in mmc.h), tunes for HS200, and checks that data
 	transfers still work.
@@ -1676,7 +1833,9 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 	fRegisters->host_control.SetHighSpeed(highSpeed);
 
 	// Also starts the clock to the card again
-	SetClock(kilohertz, false);
+	status_t clockStatus = SetClock(kilohertz, false);
+	if (clockStatus != B_OK)
+		return clockStatus;
 
 	const bool signaling18 = (flags & MMC_TIMING_SIGNALING_1V8) != 0;
 #ifdef TRACE_SDHCI
@@ -1690,8 +1849,11 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 		fRegisters->host_control_2);
 #endif
 
+	fHs200Control = 0;
 	if (timing == MMC_TIMING_HS200) {
-		status_t status = _ExecuteTuning();
+		fHs200Control = hostControl2 & kModeAndVoltage;
+		fLastTuning = 0;
+		status_t status = _CheckTuning();
 		if (status != B_OK)
 			return status;
 	}
@@ -1703,6 +1865,22 @@ SdhciBus::SetTiming(int timing, uint32 flags)
 	snprintf(what, sizeof(what), "timing %s%s", name,
 		signaling18 ? "+1.8V" : "");
 	return _VerifyTransfers(what);
+}
+
+
+static bool
+sdhci_valid_io_range(off_t offset, generic_size_t length, bool offsetAsSectors)
+{
+	if (offset < 0 || offset % kBlockSize != 0 || length % kBlockSize != 0)
+		return false;
+
+	// The command argument is a 32-bit byte or sector index. Check the
+	// available space before adding the length so a wrapped end cannot
+	// turn an out-of-range transfer into one at the start of the card.
+	const uint64 unit = offsetAsSectors ? kBlockSize : 1;
+	const uint64 limit = (uint64(1) << 32) * unit;
+	uint64 start = static_cast<uint64>(offset);
+	return start <= limit && length <= limit - start;
 }
 
 
@@ -1720,16 +1898,7 @@ SdhciBus::DoIO(uint8_t command, IOOperation* operation, bool offsetAsSectors)
 	TRACE("%s %" B_PRIuGENADDR " bytes at %" B_PRIdOFF "\n",
 		isWrite ? "Write" : "Read", length, offset);
 
-	// Check that the IO scheduler did its job in following our DMA restrictions
-	// We can start a read only at a sector boundary
-	ASSERT(offset % kBlockSize == 0);
-	// We can only read complete sectors
-	ASSERT(length % kBlockSize == 0);
-
-	// The command argument is 32 bits: in bytes or in sectors, the end of
-	// the transfer must fit in it, or the address would wrap around.
-	const off_t unit = offsetAsSectors ? kBlockSize : 1;
-	if (offset < 0 || (uint64)(offset + length) / unit > ((uint64)1 << 32))
+	if (!sdhci_valid_io_range(offset, length, offsetAsSectors))
 		return B_BAD_VALUE;
 
 	_SelectTransferMode();
@@ -1912,6 +2081,8 @@ SdhciBus::SetBusWidth(int width)
 void
 SdhciBus::SetCardType(card_type type)
 {
+	if (type != fCardType || type == CARD_TYPE_UNKNOWN)
+		fHs200Control = 0;
 	fCardType = type;
 }
 
@@ -1999,12 +2170,26 @@ SdhciBus::HandleInterrupt()
 	}
 #endif
 	
-	uint32_t intmask = fRegisters->interrupt_status;
+	uint32 intmask;
+	uint32 completed;
+	{
+		// The poller runs with interrupts enabled. Don't hold this lock
+		// across card callbacks or notifications.
+		InterruptsSpinLocker locker(fCompletionLock);
+		intmask = fRegisters->interrupt_status;
+		if (intmask == 0 || intmask == 0xffffffff
+			|| intmask == SDHCI_INT_RETUNING) {
+			return B_UNHANDLED_INTERRUPT;
+		}
 
-	// Shortcut: exit early if there is no interrupt or if the register is
-	// clearly invalid.
-	if ((intmask == 0) || (intmask == 0xffffffff)) {
-		return B_UNHANDLED_INTERRUPT;
+		// The controller can report both completions together. Waking
+		// the caller between two write-one-to-clear accesses lets our
+		// second write clear the next transfer's completion instead.
+		completed = intmask & (SDHCI_INT_CMD_MASK | SDHCI_INT_TRANSFER_MASK);
+		if (completed != 0) {
+			fCommandResult |= intmask;
+			fRegisters->interrupt_status = completed;
+		}
 	}
 
 	TRACE("interrupt function called %x\n", intmask);
@@ -2055,29 +2240,9 @@ SdhciBus::HandleInterrupt()
 		restore_interrupts(state);
 	}
 
-	// handling command interrupt
-	if (intmask & SDHCI_INT_CMD_MASK) {
-		fCommandResult |= intmask;
-			// Save the status before clearing so the thread can handle it
-
-		// The status register is write-1-to-clear: write only the bits seen
-		// above. It used to be updated with "|=", a read-modify-write that
-		// also cleared any bit set since intmask was read (for example the
-		// transfer complete or buffer ready status of a short transfer),
-		// without recording it anywhere. The transfer then looked like it
-		// never finished.
-		fRegisters->interrupt_status = (intmask & SDHCI_INT_CMD_MASK);
-
-		// Notify the thread
+	if (completed != 0) {
 		fInterruptNotifier.NotifyAll();
-		TRACE("Command complete interrupt handled\n");
-	}
-
-	if (intmask & SDHCI_INT_TRANSFER_MASK) {
-		fCommandResult |= intmask;
-		fRegisters->interrupt_status = (intmask & SDHCI_INT_TRANSFER_MASK);
-		fInterruptNotifier.NotifyAll();
-		TRACE("Transfer complete interrupt handled\n");
+		TRACE("Acknowledged completion bits %x\n", completed);
 	}
 
 	// handling bus power interrupt
@@ -2103,7 +2268,7 @@ status_t
 SdhciBus::_WorkerThread(void* cookie) {
 	SdhciBus* bus = (SdhciBus*)cookie;
 	bigtime_t delay = 50;
-	while (bus->fStatus != B_SHUTTING_DOWN) {
+	while (atomic_get(&bus->fStatus) != B_SHUTTING_DOWN) {
 		// Exactly what the interrupt handler would do. Checking only for
 		// command and transfer complete, as before, missed errors such as a
 		// command timeout, so every probe that timed out waited 5 seconds.
@@ -2144,49 +2309,43 @@ register_child_devices(void* cookie)
 {
 	CALLED();
 	SdhciDevice* context = (SdhciDevice*)cookie;
-	status_t status = B_OK;
-	const char* bus;
-	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
-	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-	if (status != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
-		return status;
-	}
-
-	if (strcmp(bus, "pci") == 0)
-		status = register_child_devices_pci(cookie);
-	else if (strcmp(bus, "acpi") == 0)
-		status = register_child_devices_acpi(cookie);
-	else
-		status = B_BAD_VALUE;
-
-	return status;
+	if (context->fPCI)
+		return register_child_devices_pci(cookie);
+	return register_child_devices_acpi(cookie);
 }
 
 
 static status_t
 init_device(device_node* node, void** device_cookie)
 {
-	CALLED();
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	if (parent == NULL)
+		return B_NO_INIT;
 
-	SdhciDevice* context = new(std::nothrow)SdhciDevice;
+	const char* bus;
+	status_t status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS,
+		&bus, false);
+	bool isPCI = status == B_OK && strcmp(bus, "pci") == 0;
+	if (status == B_OK && !isPCI && strcmp(bus, "acpi") != 0)
+		status = B_BAD_VALUE;
+	gDeviceManager->put_node(parent);
+	if (status != B_OK)
+		return status;
+
+	SdhciDevice* context = new(std::nothrow) SdhciDevice;
 	if (context == NULL)
 		return B_NO_MEMORY;
 	context->fNode = node;
-	*device_cookie = context;
-
-	status_t status = B_OK;
-	const char* bus;
-	device_node* parent = gDeviceManager->get_parent_node(node);
-	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-	if (status != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
-		return status;
+	context->fPCI = isPCI;
+	context->fRestoreRicohMode = false;
+	if (isPCI) {
+		status = init_device_pci(node, context);
+		if (status != B_OK) {
+			delete context;
+			return status;
+		}
 	}
-
-	if (strcmp(bus, "pci") == 0)
-		return init_device_pci(node, context);
-
+	*device_cookie = context;
 	return B_OK;
 }
 
@@ -2195,18 +2354,13 @@ static void
 uninit_device(void* device_cookie)
 {
 	SdhciDevice* context = (SdhciDevice*)device_cookie;
-	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
-
-	const char* bus;
-	if (gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false) != B_OK) {
-		TRACE("Could not find required attribute device/bus\n");
+	if (context->fRestoreRicohMode) {
+		device_node* parent = gDeviceManager->get_parent_node(context->fNode);
+		if (parent != NULL) {
+			uninit_device_pci(context, parent);
+			gDeviceManager->put_node(parent);
+		}
 	}
-
-	if (strcmp(bus, "pci") == 0)
-		uninit_device_pci(context, parent);
-
-	gDeviceManager->put_node(parent);
-
 	delete context;
 }
 
@@ -2256,8 +2410,7 @@ set_clock(void* controller, uint32_t kilohertz)
 {
 	SdhciBus* bus = (SdhciBus*)controller;
 
-	bus->SetClock(kilohertz, true);
-	return B_OK;
+	return bus->SetClock(kilohertz, true);
 }
 
 
