@@ -58,6 +58,7 @@ BJob::BJob(const BString& title)
 	:
 	fTitle(title),
 	fState(B_JOB_STATE_WAITING_TO_RUN),
+	fResult(B_NO_INIT),
 	fTicketNumber(0xFFFFFFFFUL)
 {
 	if (fTitle.Length() == 0)
