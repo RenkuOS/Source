@@ -12,10 +12,12 @@
 #define COLORS_VIEW_H_
 
 
+#include <AppearanceTheme.h>
 #include <Button.h>
 #include <CheckBox.h>
 #include <ColorControl.h>
 #include <ColorPreview.h>
+#include <LayoutItem.h>
 #include <ListItem.h>
 #include <ListView.h>
 #include <Menu.h>
@@ -23,6 +25,8 @@
 #include <MenuField.h>
 #include <MenuItem.h>
 #include <Message.h>
+#include <PopUpMenu.h>
+#include <RadioButton.h>
 #include <ScrollBar.h>
 #include <ScrollView.h>
 #include <String.h>
@@ -30,6 +34,8 @@
 #include <View.h>
 
 #include <DecorInfo.h>
+
+class AccentSwatchButton;
 
 
 class ColorsView : public BView {
@@ -49,6 +55,17 @@ public:
 			bool				IsRevertable();
 
 private:
+			void				_BuildThemeBar();
+			BPopUpMenu*			_BuildHourMenu(uint32 what,
+									uint8 selectedHour);
+			void				_SyncThemeControls();
+			void				_RefreshFromSystemColors();
+			void				_ApplyMode(appearance_mode mode);
+			void				_ApplyAccent(rgb_color accent);
+			void				_ApplySchedule(
+									const appearance_schedule& schedule);
+			void				_ApplyFallbackPalette();
+
 			void				_CreateItems();
 			void				_UpdatePreviews(const BMessage& colors);
 
@@ -58,6 +75,25 @@ private:
 			void				_SetUIColors(const BMessage& colors);
 
 private:
+			BRadioButton*		fLightRadio;
+			BRadioButton*		fDarkRadio;
+			BRadioButton*		fAutoRadio;
+			AccentSwatchButton*	fAccentSwatches[
+									BPrivate::AppearanceTheme::kAccentPresetCount];
+			BStringView*		fScheduleLabel;
+			BMenuField*			fDarkStartField;
+			BMenuField*			fDarkEndField;
+			BStringView*		fScheduleToLabel;
+			BLayoutItem*		fScheduleLabelItem;
+			BLayoutItem*		fScheduleControlsItem;
+
+			appearance_mode		fSavedMode;
+			appearance_mode		fCurrentMode;
+			rgb_color			fSavedAccent;
+			rgb_color			fCurrentAccent;
+			appearance_schedule	fSavedSchedule;
+			appearance_schedule	fCurrentSchedule;
+
 			BColorControl*		fPicker;
 
 			BCheckBox*			fAutoSelectCheckBox;
