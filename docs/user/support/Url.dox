@@ -70,10 +70,11 @@
 	\brief Constructs a BUrl and fills it.
 
 	\param url A string to parse and populate the URL fields from.
-	\param encode Wether to urlencode the string.
+	\param encode Ignored.
 
-	The URL fields are extracted from the passed string and encoded. If you are constructing an
-	URL from a string that is already URL-encoded, set encode to false.
+	The URL fields are extracted from the passed string, which must already be URL-encoded: it
+	is never encoded, whatever the value of encode. Use UrlEncode() on the parts that need it
+	first.
 
 	Call InitCheck() to verify that the string was succesfully parsed and
 	resulted in a valid URL.
@@ -129,7 +130,9 @@
 	\param path The path to convert into an URL
 
 	The generated URL uses the file protocol, and its path component is the
-	path given as a parameter.
+	path given as a parameter, URL-encoded: "/boot/home/My Page.html" gives
+	"file:/boot/home/My%20Page.html". Use UrlDecode() on Path() to get the
+	file path back.
 */
 
 /*!
@@ -151,9 +154,10 @@
 	\brief Parse a string and set the URL accordingly
 
 	\param url A string to parse as an absolute URL.
-	\param encode Wether to URL-encode the string.
+	\param encode Ignored.
 
-	Set encode to false if the URL string is already URL-encoded.
+	The string must already be URL-encoded: it is never encoded, whatever the
+	value of encode.
 */
 
 /*!
