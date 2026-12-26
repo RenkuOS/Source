@@ -56,7 +56,12 @@ public:
 			stored.resize(stream.total_out);
 			deflateEnd(&stream);
 		}
+		Add(name, contents, stored, deflated);
+	}
 
+	void Add(const char* name, const string& contents, const string& stored,
+		bool deflated = true)
+	{
 		string fields;
 		Append(fields, 20, 2);
 		Append(fields, 0, 2);
@@ -102,17 +107,19 @@ private:
 
 static string
 MakeBook(const string& body, const char* encryption = NULL,
-	const string& spine = "<itemref idref='a'/><itemref idref='b'/>")
+	const string& spine = "<itemref idref='a'/><itemref idref='b'/>",
+	const string& folder = "OPS")
 {
 	Archive archive;
 	archive.Add("mimetype", "application/epub+zip", false);
 	archive.Add("META-INF/container.xml", "<container><rootfiles>"
-		"<rootfile full-path=\"OPS/book.opf\"/></rootfiles></container>");
+		"<rootfile full-path=\"" + folder
+		+ "/book.opf\"/></rootfiles></container>");
 	if (encryption != NULL) {
 		archive.Add("META-INF/encryption.xml", string("<e:EncryptedData>"
 			"<e:CipherReference URI='") + encryption + "'/></e:EncryptedData>");
 	}
-	archive.Add("OPS/book.opf", "<opf:package><opf:metadata>"
+	archive.Add((folder + "/book.opf").c_str(), "<opf:package><opf:metadata>"
 		"<dc:title id='t'>\n The  Caf&eacute;\n</dc:title><dc:title>No</dc:title>"
 		"<dc:creator>A. One</dc:creator><dc:creator>B. Two</dc:creator>"
 		"<dc:subject>Coffee</dc:subject><dc:language>en</dc:language>"
@@ -180,6 +187,14 @@ TestText()
 		"a <b> &amp; cd", "CDATA");
 	CheckText("<table><tr><td>a</td><td>b</td></tr><tr><td/><td>d</td></tr>"
 		"</table>", "a\tb\n\td", "table");
+	CheckText("<p>x</p><table><tr>\n<td><p>a</p></td>\n<td><p>b</p></td></tr>\n"
+		"<tr><td></td><td>\n<p>c</p><p>d</p></td></tr></table><p>e</p>",
+		"x\n\na\tb\n\tc\n\nd\n\ne", "paragraphs in cells");
+	CheckText("<ol start='11'><li>a</li><li>b</li><li value='0'>c</li></ol>"
+		"<ol start='99999999999'><li>d</li></ol>",
+		"11. a\n12. b\n0. c\n\n1. d", "list numbers");
+	CheckText("<p>5 < 6, don't <3 <b>b</b><</p>", "5 < 6, don't <3 b<",
+		"a '<' that is not a tag");
 	CheckText("<pre>a\n  b\n\nc</pre>", "a\n  b\n\nc", "preformatted text");
 	CheckText("<script>if (a<b) no();</script><p>x<svg:svg><svg:title>no"
 		"</svg:title></svg:svg>y</p><img alt='cat'/>", "xy\n\n[cat]",
@@ -282,6 +297,37 @@ TestInvalid()
 		spine += "<itemref idref='a'/>";
 	Check(Read(MakeBook("<p></p>", NULL, spine), text, runs)
 		== EPUBCore::kTooLarge, "a document named many times");
+
+	// a document of one byte in 1 MB of blocks without data, named 1000 times
+	string packed;
+	for (int i = 0; i < 200000; i++)
+		packed.append("\0\0\0\xff\xff", 5);
+	packed.append("\1\1\0\xfe\xffx", 6);
+	Archive slow;
+	slow.Add("mimetype", "application/epub+zip", false);
+	slow.Add("META-INF/container.xml", "<rootfile full-path='b.opf'/>");
+	slow.Add("b.opf", "<item id='a' href='a' media-type='text/html'/>"
+		+ spine.substr(0, 20 * 1000));
+	slow.Add("a", "x", packed);
+	Check(Read(slow.Data(), text, runs) == EPUBCore::kTooLarge,
+		"a document that is slow to unpack");
+
+	Check(Read(MakeBook("<p>x</p>", NULL, "", string(2000, 'x')), text, runs)
+		== EPUBCore::kInvalid, "a long package path");
+	Check(Read(MakeBook("<p>x</p>", NULL, "<itemref idref='a'/>", "OPT"), text,
+		runs) == EPUBCore::kInvalid, "a book without any of its documents");
+	Archive longLink;
+	longLink.Add("mimetype", "application/epub+zip", false);
+	longLink.Add("META-INF/container.xml", "<rootfile full-path='b.opf'/>");
+	longLink.Add("b.opf", "<item id='a' media-type='text/html' href='"
+		+ string(1000000, 'x') + "'/>" + spine.substr(0, 20 * 100000));
+	Check(Read(longLink.Data(), text, runs) == EPUBCore::kInvalid,
+		"a long link that is named many times");
+	string damagedBook = MakeBook("<p>x</p>");
+	damagedBook[damagedBook.find("End")] = 'e';
+	Check(Read(damagedBook, text, runs) == EPUBCore::kOk
+		&& text == "x\n\n\n[This part of the book is missing or damaged.]\n",
+		"a damaged document");
 
 	string nested;
 	for (int i = 0; i < 100000; i++)

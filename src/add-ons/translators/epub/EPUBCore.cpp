@@ -6,7 +6,9 @@
 
 #include "EPUBCore.h"
 
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <algorithm>
@@ -22,12 +24,15 @@ namespace EPUBCore {
 namespace {
 
 const size_t kMaxFileSize = 16 * 1024 * 1024;
-const size_t kMaxTextSize = 64 * 1024 * 1024;
+// less on 32 bit, where the memory of an application runs out sooner
+const size_t kMaxTextSize = (sizeof(size_t) > 4 ? 64 : 16) * 1024 * 1024;
 const size_t kMaxRuns = 65536;
-// All content documents together, so that a spine that names one document many
-// times ends.
+// All that is read from the archive, packed and unpacked, so that a spine that
+// names one document many times ends. Packed data can be much larger than what
+// it holds.
 const size_t kMaxTotalSize = 128 * 1024 * 1024;
 
+const size_t kMaxPathLength = 1024;
 const size_t kMaxMetadataSize = 1024;
 
 const char* const kMimeType = "application/epub+zip";
@@ -79,11 +84,12 @@ class Zip {
 public:
 			bool				SetTo(const uint8_t* data, size_t size);
 			Status				Read(const std::string& name,
-									std::string& contents) const;
+									std::string& contents);
 
 private:
 			const uint8_t*		fData;
 			size_t				fSize;
+			uint64_t			fTotal;
 			std::map<std::string, Entry> fEntries;
 };
 
@@ -93,6 +99,7 @@ Zip::SetTo(const uint8_t* data, size_t size)
 {
 	fData = data;
 	fSize = size;
+	fTotal = 0;
 
 	// The end record is followed by a comment of up to 64 kB.
 	const size_t kEndSize = 22;
@@ -133,15 +140,17 @@ Zip::SetTo(const uint8_t* data, size_t size)
 
 
 Status
-Zip::Read(const std::string& name, std::string& contents) const
+Zip::Read(const std::string& name, std::string& contents)
 {
+	fTotal += 1024;
 	std::map<std::string, Entry>::const_iterator found = fEntries.find(name);
 	if (found == fEntries.end())
 		return kInvalid;
 	const Entry& entry = found->second;
 	if (entry.encrypted)
 		return kEncrypted;
-	if (entry.size > kMaxFileSize)
+	fTotal += (uint64_t)entry.compressedSize + entry.size;
+	if (entry.size > kMaxFileSize || fTotal > kMaxTotalSize)
 		return kTooLarge;
 
 	if ((uint64_t)entry.offset + 30 > fSize)
@@ -359,6 +368,16 @@ MakeName(std::string& name)
 }
 
 
+// Whether the '<' at the position starts markup. HTML may have others.
+bool
+IsMarkup(const std::string& source, size_t position)
+{
+	char c = position + 1 < source.size() ? source[position + 1] : 0;
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		|| c == '/' || c == '!' || c == '?';
+}
+
+
 // Parses the tag at the position, which is a '<', and moves past it. Returns
 // false for a comment, a declaration, and the like.
 bool
@@ -416,7 +435,9 @@ bool
 NextTag(const std::string& source, size_t& position, Tag& tag)
 {
 	while ((position = source.find('<', position)) != std::string::npos) {
-		if (ParseTag(source, position, tag))
+		if (!IsMarkup(source, position))
+			position++;
+		else if (ParseTag(source, position, tag))
 			return true;
 	}
 	return false;
@@ -456,6 +477,18 @@ Attribute(const Tag& tag, const char* wanted)
 }
 
 
+// The number before the one in the attribute, to count on from.
+int
+PreviousNumber(const Tag& tag, const char* attribute, int previous)
+{
+	std::string value = Attribute(tag, attribute);
+	long number = strtol(value.c_str(), NULL, 10);
+	if (value.empty() || number < -999999 || number > 999999)
+		return previous;
+	return number - 1;
+}
+
+
 // #pragma mark - text
 
 
@@ -468,6 +501,7 @@ public:
 		fStyle(0),
 		fHeading(0),
 		fNewLines(0),
+		fRowStart(0),
 		fSpace(false),
 		fAfterMarker(false)
 	{
@@ -482,7 +516,7 @@ public:
 	// Ends the line, and leaves count - 1 empty ones. Breaks do not add up.
 	void Break(int count)
 	{
-		// the paragraph in a list item goes on the line of its marker
+		// the first paragraph in a list item or a cell stays on its line
 		if (fAfterMarker)
 			return;
 		if (count > fNewLines)
@@ -513,6 +547,29 @@ public:
 	void EndItem()
 	{
 		fAfterMarker = false;
+	}
+
+	void StartRow()
+	{
+		fRowStart = fText.size();
+	}
+
+	void StartCell(bool isFirst)
+	{
+		if (!isFirst) {
+			DropRowBreak();
+			Write("\t", 1);
+		}
+		fAfterMarker = true;
+	}
+
+	// Drops the break after the last paragraph of a cell.
+	void DropRowBreak()
+	{
+		if (fText.size() > fRowStart) {
+			fNewLines = 0;
+			fSpace = false;
+		}
 	}
 
 	bool IsFull() const
@@ -550,6 +607,7 @@ private:
 			int					fStyle;
 			int					fHeading;
 			int					fNewLines;
+			size_t				fRowStart;
 			bool				fSpace;
 			bool				fAfterMarker;
 };
@@ -587,7 +645,8 @@ WriteDocument(const std::string& source, Writer& writer)
 	int open[5] = { 0, 0, 0, 0, 0 };
 	int heading = 0;
 	int preformatted = 0;
-	// the number of the last item, or -1 in a list without numbers
+	// the number of the last item, or kNoNumbers
+	const int kNoNumbers = INT_MIN;
 	std::vector<int> lists;
 	bool firstCell = true;
 
@@ -607,7 +666,7 @@ WriteDocument(const std::string& source, Writer& writer)
 		}
 
 		char c = source[position];
-		if (c != '<' || cdataEnd > 0) {
+		if (c != '<' || cdataEnd > 0 || !IsMarkup(source, position)) {
 			std::string text;
 			if (cdataEnd > 0 && !IsSpace(c))
 				text += source[position++];
@@ -623,7 +682,7 @@ WriteDocument(const std::string& source, Writer& writer)
 					writer.Write(&c, 1);
 				continue;
 			} else {
-				size_t end = position;
+				size_t end = position + 1;
 				while (end < source.size() && source[end] != '<'
 					&& source[end] != '&' && !IsSpace(source[end]))
 					end++;
@@ -669,13 +728,21 @@ WriteDocument(const std::string& source, Writer& writer)
 			continue;
 		}
 		if (name == "td" || name == "th") {
-			if (tag.opens && !firstCell)
-				writer.Write("\t", 1);
+			if (tag.opens)
+				writer.StartCell(firstCell);
+			if (tag.closes)
+				writer.EndItem();
 			firstCell = false;
 			continue;
 		}
-		if (name == "tr")
+		if (name == "tr") {
 			firstCell = true;
+			writer.EndItem();
+			if (tag.opens)
+				writer.StartRow();
+			else
+				writer.DropRowBreak();
+		}
 
 		size_t index = 0;
 		size_t count = sizeof(kElements) / sizeof(kElements[0]);
@@ -713,13 +780,15 @@ WriteDocument(const std::string& source, Writer& writer)
 			preformatted += change;
 		else if (name == "ul" || name == "ol") {
 			if (tag.opens)
-				lists.push_back(name == "ol" ? 0 : -1);
+				lists.push_back(name == "ol"
+					? PreviousNumber(tag, "start", 0) : kNoNumbers);
 			else if (!lists.empty())
 				lists.pop_back();
 		} else if (name == "li" && tag.opens) {
 			size_t depth = lists.size() > 8 ? 8 : lists.size();
 			std::string marker(depth > 1 ? (depth - 1) * 2 : 0, ' ');
-			if (!lists.empty() && lists.back() >= 0) {
+			if (!lists.empty() && lists.back() != kNoNumbers) {
+				lists.back() = PreviousNumber(tag, "value", lists.back());
 				char number[16];
 				snprintf(number, sizeof(number), "%d. ", ++lists.back());
 				marker += number;
@@ -869,6 +938,8 @@ Read(const uint8_t* data, size_t size, std::string& text,
 		}
 	}
 
+	if (package.size() > kMaxPathLength)
+		return kInvalid;
 	if (encrypted.count(package) != 0)
 		return kEncrypted;
 	status = zip.Read(package, file);
@@ -884,8 +955,11 @@ Read(const uint8_t* data, size_t size, std::string& text,
 		if (tag.name == "item") {
 			std::string type = Attribute(tag, "media-type");
 			if (type == "application/xhtml+xml" || type == "text/html") {
+				// The spine can name an item many times, so a link that is too
+				// long to resolve each time counts as missing.
+				std::string link = Attribute(tag, "href");
 				items[Attribute(tag, "id")]
-					= ResolvePath(folder, Attribute(tag, "href"));
+					= link.size() <= kMaxPathLength ? link : std::string();
 			}
 		} else if (tag.name == "itemref")
 			spine.push_back(Attribute(tag, "idref"));
@@ -894,25 +968,28 @@ Read(const uint8_t* data, size_t size, std::string& text,
 	}
 
 	Writer writer(text, runs);
-	size_t total = 0;
+	bool hasDocuments = false;
 	for (size_t i = 0; i < spine.size(); i++) {
 		std::map<std::string, std::string>::const_iterator item
 			= items.find(spine[i]);
 		if (item == items.end())
 			continue;
-		if (encrypted.count(item->second) != 0)
+		std::string name = ResolvePath(folder, item->second);
+		if (encrypted.count(name) != 0)
 			return kEncrypted;
-		status = zip.Read(item->second, file);
-		if (status != kOk)
+		status = zip.Read(name, file);
+		if (status == kInvalid) {
+			// the rest of the book can still be read
+			file = "<p>[This part of the book is missing or damaged.]</p>";
+		} else if (status != kOk)
 			return status;
-		total += file.size() + 1024;
-		if (total > kMaxTotalSize)
-			return kTooLarge;
+		else
+			hasDocuments = true;
 		WriteDocument(ToUTF8(file), writer);
 		if (writer.IsFull())
 			return kTooLarge;
 	}
-	if (text.empty())
+	if (text.empty() || !hasDocuments)
 		return kInvalid;
 	text += '\n';
 	return kOk;
