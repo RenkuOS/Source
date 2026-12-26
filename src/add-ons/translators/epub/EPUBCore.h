@@ -16,7 +16,8 @@
 
 
 // Reads the text of an EPUB book. Independent of Haiku, so that the host can
-// test it. Throws std::bad_alloc.
+// test it. When memory runs out, this throws std::bad_alloc, but with gcc 2 its
+// containers end the program.
 namespace EPUBCore {
 
 enum {

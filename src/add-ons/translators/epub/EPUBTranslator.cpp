@@ -55,16 +55,6 @@ IsTextType(uint32 type)
 }
 
 
-static status_t
-WriteAll(BPositionIO* target, const void* data, size_t size)
-{
-	ssize_t written = target->Write(data, size);
-	if (written < 0)
-		return written;
-	return (size_t)written == size ? B_OK : B_IO_ERROR;
-}
-
-
 template<typename Header>
 static status_t
 WriteHeader(BPositionIO* target, Header header)
@@ -73,7 +63,7 @@ WriteHeader(BPositionIO* target, Header header)
 		B_SWAP_HOST_TO_BENDIAN);
 	if (status != B_OK)
 		return status;
-	return WriteAll(target, &header, sizeof(header));
+	return target->WriteExactly(&header, sizeof(header));
 }
 
 
@@ -121,7 +111,7 @@ WriteStyledText(BPositionIO* target, const std::string& text,
 	textHeader.charset = B_UNICODE_UTF8;
 	status = WriteHeader(target, textHeader);
 	if (status == B_OK)
-		status = WriteAll(target, text.data(), text.size());
+		status = target->WriteExactly(text.data(), text.size());
 	if (status != B_OK)
 		return status;
 
@@ -148,7 +138,7 @@ WriteStyledText(BPositionIO* target, const std::string& text,
 	styleHeader.apply_length = text.size();
 	status = WriteHeader(target, styleHeader);
 	if (status == B_OK)
-		status = WriteAll(target, flattened, size);
+		status = target->WriteExactly(flattened, size);
 	free(flattened);
 	return status;
 }
@@ -260,8 +250,8 @@ EPUBTranslator::DerivedTranslate(BPositionIO* source,
 		return bytesRead < 0 ? bytesRead : B_IO_ERROR;
 	}
 
-	// The strings throw when memory runs out, which must not reach the
-	// application.
+	// When memory runs out, the exception must not reach the application. This
+	// does not help with gcc 2, see EPUBCore.h.
 	status_t status = B_NO_MEMORY;
 	try {
 		std::string text;
@@ -276,7 +266,7 @@ EPUBTranslator::DerivedTranslate(BPositionIO* source,
 			case EPUBCore::kOk:
 				status = outType == B_STYLED_TEXT_FORMAT
 					? WriteStyledText(target, text, runs)
-					: WriteAll(target, text.data(), text.size());
+					: target->WriteExactly(text.data(), text.size());
 				break;
 			case EPUBCore::kEncrypted:
 				status = B_NOT_ALLOWED;
