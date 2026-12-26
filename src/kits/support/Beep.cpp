@@ -13,6 +13,25 @@
 #include <MediaSounds.h>
 
 
+/*!	Returns the status a media server replied with. The media add-on server
+	replies with the status as the reply's \c what code, and the media server
+	sends no reply on success (the message deleted unanswered sends a
+	\c B_NO_REPLY). An "error" field, if there is one, wins.
+*/
+static status_t
+reply_status(const BMessage& reply)
+{
+	int32 error;
+	if (reply.FindInt32("error", &error) == B_OK)
+		return error;
+
+	if ((int32)reply.what < 0)
+		return (int32)reply.what;
+
+	return B_OK;
+}
+
+
 status_t
 system_beep(const char* eventName)
 {
@@ -24,11 +43,10 @@ system_beep(const char* eventName)
 	msg.AddString(MEDIA_NAME_KEY, eventName ? eventName : MEDIA_SOUNDS_BEEP);
 	msg.AddString(MEDIA_TYPE_KEY, MEDIA_TYPE_SOUNDS);
 
-	status_t status = messenger.SendMessage(&msg, &reply);
-	if (status != B_OK || reply.FindInt32("error", &status) != B_OK)
-		status = B_BAD_REPLY;
+	if (messenger.SendMessage(&msg, &reply) != B_OK)
+		return B_BAD_REPLY;
 
-	return status;
+	return reply_status(reply);
 }
 
 
@@ -51,9 +69,8 @@ add_system_beep_event(const char* name, uint32 flags)
 	msg.AddString(MEDIA_TYPE_KEY, MEDIA_TYPE_SOUNDS);
 	msg.AddInt32(MEDIA_FLAGS_KEY, flags);
 
-	status_t status = messenger.SendMessage(&msg, &reply);
-	if (status != B_OK || reply.FindInt32("error", &status) != B_OK)
-		status = B_BAD_REPLY;
+	if (messenger.SendMessage(&msg, &reply) != B_OK)
+		return B_BAD_REPLY;
 
-	return status;
+	return reply_status(reply);
 }
