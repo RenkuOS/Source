@@ -1330,8 +1330,6 @@ TCPEndpoint::_CancelConnectionTimers()
 status_t
 TCPEndpoint::_Disconnect(bool closing)
 {
-	tcp_state previousState = fState;
-
 	if (fState == SYNCHRONIZE_RECEIVED || fState == ESTABLISHED) {
 		// We "should send a RST if there is any unread received data,
 		// or if any new data is received" (RFC 2525 § 2.17). This
@@ -1348,8 +1346,13 @@ TCPEndpoint::_Disconnect(bool closing)
 
 	status_t status = _SendQueued();
 	if (status != B_OK) {
-		fState = previousState;
-		T(State(this));
+		// The finish stays pending in the new state: _SendQueued() arms the
+		// retransmit timer on its failure paths, and the retry then attaches
+		// the FIN to the end of the queue as it would have here. Reverting
+		// the state instead would strand the connection -- nothing ever
+		// re-enters _Disconnect(), and without the finish state no FIN is
+		// attached again, so the peer waits for an end of stream that never
+		// comes (issue #1929).
 		return status;
 	}
 
