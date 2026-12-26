@@ -1226,7 +1226,10 @@ BUrl::SetAuthority(const BString& _authority)
 					int32 end_ipv6_host = char_offset_until_fn_false(
 						authority_c, length, offset + 1, _IsIPV6Char);
 
-					if (authority_c[end_ipv6_host] == ']') {
+					// The port, if any, must follow the closing bracket.
+					if (authority_c[end_ipv6_host] == ']'
+						&& (end_ipv6_host + 1 == length
+							|| authority_c[end_ipv6_host + 1] == ':')) {
 						SetHost(BString(&authority_c[offset],
 							(end_ipv6_host - offset) + 1));
 						state = AUTHORITY_PORT;
@@ -1234,11 +1237,14 @@ BUrl::SetAuthority(const BString& _authority)
 					}
 				}
 
-				// if an IPV6 host was not found.
-
+				// if an IPV6 host was not found. The host runs up to the
+				// port: a character that is not allowed in a host stays in
+				// it, so that IsValid() fails instead of the rest being
+				// dropped.
 				if (AUTHORITY_HOST == state) {
-					int32 end_host = char_offset_until_fn_false(
-						authority_c, length, offset, _IsHostChar);
+					int32 end_host = offset;
+					while (end_host < length && authority_c[end_host] != ':')
+						end_host++;
 
 					SetHost(BString(&authority_c[offset], end_host - offset));
 					state = AUTHORITY_PORT;
