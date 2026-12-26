@@ -12,18 +12,10 @@
 #include <keyboard_mouse_driver.h>
 #include <lock.h>
 
-#define ELAN_MAX_REPORT_LENGTH	39
-#define ELAN_MAX_FINGERS		5
+#include "ELANReport.h"
 
 
 class InputReadyLine;
-
-struct elan_finger {
-	uint32	x;
-	uint32	y;
-	uint32	pressure;
-	uint32	width;
-};
 
 class ELANDevice {
 public:
@@ -57,8 +49,6 @@ private:
 			status_t			_ReadReport(touchpad_movement* movement,
 									bigtime_t timeout);
 			bigtime_t			_NextBlindRead() const;
-			int					_ParseReport(const uint8* report,
-									touchpad_movement* movement);
 			void				_TrackPosition(touchpad_movement* movement,
 									int count);
 			int					_ClickFingers(int count,
@@ -101,9 +91,8 @@ private:
 			uint32				fBadReports;
 			bool				fLineSilent;
 
-			elan_finger			fFingers[ELAN_MAX_FINGERS];
+			elan_report			fSample;
 			elan_finger			fLastFingers[ELAN_MAX_FINGERS];
-			uint32				fFingerMask;
 			uint32				fLastFingerMask;
 			int32				fPositionX;
 			int32				fPositionY;

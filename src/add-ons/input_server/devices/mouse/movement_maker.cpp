@@ -578,6 +578,20 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 	// right/middle click identity, while discrete physical button transitions
 	// (e.g. L -> L+R -> R) are always re-evaluated immediately.
 	touchpad_movement event2 = *_event;
+	const bool cancelTap = (event2.fingerWidth & ~B_TOUCHPAD_WIDTH_MASK)
+		== B_TOUCHPAD_CANCEL_TAP;
+	if (cancelTap) {
+		// Keep the real width, motion and button transitions. A lost
+		// coordinate can otherwise end a tap in _NoTouchToMovement().
+		event2.fingerWidth &= B_TOUCHPAD_WIDTH_MASK;
+		fTapStarted = false;
+		fTapdragStarted = false;
+		fDoubleClick = false;
+		fTapClicks = 0;
+		fTapFingers = 0;
+		fValidEdgeMotion = false;
+	}
+
 	if (event2.buttons == 0) {
 		fLatchedClickButton = 0;
 		fLastRawButtons = 0;
@@ -649,6 +663,11 @@ TouchpadMovement::EventToMovement(const touchpad_movement* _event, mouse_movemen
 		_NoTouchToMovement(event, movement);
 	}
 
+
+	// The first good position can arrive on a button release. Don't
+	// let _CheckTapStarted() count it as the start of another click.
+	if (cancelTap)
+		fTapStarted = false;
 
 	if (fPendingTapRelease || fDoubleClick) {
 		repeatTimeout = kTapReleaseTimeout;

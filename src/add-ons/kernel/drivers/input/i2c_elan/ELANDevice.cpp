@@ -1,4 +1,5 @@
 /*
+ * Copyright (c) 2026 Haiku Terra Touchpad Port contributors
  * Copyright 2020, Jérôme Duval, jerome.duval@gmail.com.
  * Copyright 2008-2011, Michael Lotz <mmlr@mlotz.ch>
  * Copyright 2020, 2022 Vladimir Kondratyev <wulf@FreeBSD.org>
@@ -43,23 +44,10 @@
 #define ETP_I2C_DESC_LENGTH		30
 #define ETP_I2C_REPORT_DESC_LENGTH	158
 #define ETP_I2C_INF_LENGTH		2
-#define ETP_I2C_REPORT_LEN		34
-#define ETP_I2C_REPORT_LEN_ID2	39
-
 #define ETP_ENABLE_ABS			0x0001
 #define ETP_PRESSURE_OFFSET		25
 
-#define ETP_REPORT_ID			0x5d
-#define ETP_TP_REPORT_ID		0x5e
-#define ETP_TP_REPORT_ID2		0x5f
-#define ETP_REPORT_ID2			0x60	// high precision
-
-#define ETP_REPORT_ID_OFFSET	2
-#define ETP_TOUCH_INFO_OFFSET	3
-#define ETP_FINGER_DATA_OFFSET	4
-#define ETP_MK_DATA_OFFSET		33		// high precision only
 #define ETP_MAX_FINGERS			ELAN_MAX_FINGERS
-#define ETP_FINGER_DATA_LEN		5
 
 #define ETP_RETRY_COUNT			3
 
@@ -99,7 +87,8 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
 		fPressureAdjustment(0),
 		fBadReports(0),
 		fLineSilent(false),
-		fFingerMask(0),
+		fSample(),
+		fLastFingers(),
 		fLastFingerMask(0),
 		fPositionX(0),
 		fPositionY(0)
@@ -343,6 +332,7 @@ ELANDevice::_Wake()
 
 	// Drop any report left over from before the touchpad slept.
 	memset(fLastReport, 0, sizeof(fLastReport));
+	fSample = {};
 	fLastFingerMask = 0;
 	_ResetContact();
 	if (fInputReady != NULL && fInputReady->IsAsserted())
@@ -406,49 +396,57 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 			continue;
 		}
 
-		mustWait = fInputReady == NULL;
-
 		status_t status = _Receive(fReport, fReportLength);
 		nextBlindRead = _NextBlindRead();
 		if (status != B_OK) {
-			if (fBadReports++ < 10)
+			if (fBadReports < 10) {
+				fBadReports++;
 				ERROR("failed to read report: %s\n", strerror(status));
+			}
 			mustWait = true;
 			continue;
 		}
 
-		// A zero length means no report: the touchpad was reset, or it
-		// had nothing to send.
-		uint16 length = fReport[0] | (fReport[1] << 8);
-		if (length == 0 || length == 0xffff)
+		// Faulty devices may keep the line asserted without delivering a
+		// valid report. Always wait before retrying, even with a GPIO.
+		mustWait = true;
+		elan_report_status result = decode_elan_report(fReport, fReportLength,
+			fMaxX, fMaxY, fPressureAdjustment, fSample);
+		if (result == ELAN_IGNORE_REPORT)
 			continue;
-
-		uint8 id = fReport[ETP_REPORT_ID_OFFSET];
-		if (id != ETP_REPORT_ID && id != ETP_REPORT_ID2) {
-			if (id != ETP_TP_REPORT_ID && id != ETP_TP_REPORT_ID2
-				&& fBadReports++ < 10) {
-				ERROR("unknown report id 0x%02x, length %u\n", id, length);
+		if (result == ELAN_BAD_REPORT) {
+			if (fBadReports < 10) {
+				fBadReports++;
+				ERROR("bad report ID %#x, length %u\n", (unsigned)fReport[2],
+					(unsigned)(fReport[0] | (fReport[1] << 8)));
 			}
 			continue;
 		}
 
-		// Some touchpads repeat their last report when read without one
-		// pending; only pass on changes then.
-		if (!asserted
-			&& memcmp(fReport, fLastReport, fReportLength) == 0) {
+		// Blind reads can repeat the last report. Ignore padding.
+		if (!asserted && memcmp(fReport, fLastReport, fSample.length) == 0)
 			continue;
-		}
+		memcpy(fLastReport, fReport, fSample.length);
 		if (fInputReady != NULL && fLineSilent == asserted) {
 			// A report without the line: poll until the line works.
 			fLineSilent = !asserted;
 			nextBlindRead = _NextBlindRead();
 		}
-		memcpy(fLastReport, fReport, fReportLength);
 
-		int count = _ParseReport(fReport, movement);
+		memset(movement, 0, sizeof(*movement));
+		movement->buttons = fSample.buttons;
+		int count = fSample.count;
 		_TrackPosition(movement, count);
 		if (!_EmulateButtons(movement, count))
 			continue;
+
+		// input_server recognizes taps independently. The fingers can
+		// move past our tap threshold and lift before the first scroll
+		// tick, leaving input_server with a tap still pending.
+		if (fSample.cancelTap
+			|| (fContactMoved && !fContactClicked && count < 2)) {
+			movement->fingerWidth |= B_TOUCHPAD_CANCEL_TAP;
+		}
 		return B_OK;
 	}
 }
@@ -467,55 +465,6 @@ ELANDevice::_NextBlindRead() const
 }
 
 
-int
-ELANDevice::_ParseReport(const uint8* report, touchpad_movement* movement)
-{
-	bool highPrecision = report[ETP_REPORT_ID_OFFSET] == ETP_REPORT_ID2;
-	uint8 info = report[ETP_TOUCH_INFO_OFFSET];
-
-	memset(movement, 0, sizeof(*movement));
-	movement->buttons = (info & 0x01 ? 0x01 : 0)	// left
-		| (info & 0x02 ? 0x02 : 0)					// right
-		| (info & 0x04 ? 0x04 : 0);					// middle
-
-	// Records are only present for fingers in contact, in order.
-	const uint8* finger = report + ETP_FINGER_DATA_OFFSET;
-	fFingerMask = 0;
-	int count = 0;
-	for (int i = 0; i < ETP_MAX_FINGERS; i++) {
-		if ((info & (1 << (3 + i))) == 0)
-			continue;
-
-		uint32 x, y;
-		uint8 traces;
-		if (highPrecision) {
-			x = (finger[0] << 8) | finger[1];
-			y = (finger[2] << 8) | finger[3];
-			traces = report[ETP_MK_DATA_OFFSET + i];
-		} else {
-			x = ((finger[0] & 0xf0) << 4) | finger[1];
-			y = ((finger[0] & 0x0f) << 8) | finger[2];
-			traces = finger[3];
-		}
-		uint32 pressure = finger[4] + fPressureAdjustment;
-		finger += ETP_FINGER_DATA_LEN;
-
-		if (x > fMaxX || y > fMaxY)
-			continue;
-
-		fFingerMask |= 1 << i;
-		count++;
-		fFingers[i].x = x;
-		fFingers[i].y = y;
-		fFingers[i].pressure = pressure;
-		// The width is given in traces covered along x and y.
-		fFingers[i].width = max_c(traces & 0x0f, traces >> 4);
-	}
-
-	return count;
-}
-
-
 /*!	Reports one position for all fingers. The slots the touchpad gives each
 	finger stay the same while it is down, so the position follows the
 	fingers that were down in the last report too. Averaging them instead
@@ -526,24 +475,24 @@ ELANDevice::_ParseReport(const uint8* report, touchpad_movement* movement)
 void
 ELANDevice::_TrackPosition(touchpad_movement* movement, int count)
 {
-	uint32 common = fFingerMask & fLastFingerMask;
+	uint32 common = fSample.mask & fLastFingerMask;
 	uint32 sumZ = 0, sumWidth = 0;
 	uint32 sumX = 0, sumY = 0;
 	int32 deltaX = 0, deltaY = 0, moved = -1;
 	for (int i = 0; i < ETP_MAX_FINGERS; i++) {
-		if ((fFingerMask & (1 << i)) == 0)
+		if ((fSample.mask & (1 << i)) == 0)
 			continue;
-		sumX += fFingers[i].x;
-		sumY += fFingers[i].y;
-		sumZ += fFingers[i].pressure;
-		sumWidth += fFingers[i].width;
+		sumX += fSample.fingers[i].x;
+		sumY += fSample.fingers[i].y;
+		sumZ += fSample.fingers[i].pressure;
+		sumWidth += fSample.fingers[i].width;
 
 		if ((common & (1 << i)) == 0)
 			continue;
 		// Follow the finger that moved most, so that a thumb resting on
 		// the pad does not slow down the finger dragging next to it.
-		int32 dx = (int32)fFingers[i].x - (int32)fLastFingers[i].x;
-		int32 dy = (int32)fFingers[i].y - (int32)fLastFingers[i].y;
+		int32 dx = (int32)fSample.fingers[i].x - (int32)fLastFingers[i].x;
+		int32 dy = (int32)fSample.fingers[i].y - (int32)fLastFingers[i].y;
 		if (abs(dx) + abs(dy) > moved) {
 			moved = abs(dx) + abs(dy);
 			deltaX = dx;
@@ -561,10 +510,10 @@ ELANDevice::_TrackPosition(touchpad_movement* movement, int count)
 		fPositionY = min_c(max_c(fPositionY + deltaY, 0), (int32)fMaxY);
 	}
 
-	memcpy(fLastFingers, fFingers, sizeof(fLastFingers));
-	fLastFingerMask = fFingerMask;
+	memcpy(fLastFingers, fSample.fingers, sizeof(fLastFingers));
+	fLastFingerMask = fSample.mask;
 
-	movement->fingers = fFingerMask;
+	movement->fingers = fSample.mask;
 	if (count == 0) {
 		// A width of 0 or 1 would read as two or three fingers.
 		movement->fingerWidth = 4;
@@ -596,12 +545,12 @@ ELANDevice::_ClickFingers(int count, const elan_finger** presser) const
 	const elan_finger* lowest = NULL;
 	int low = 0;
 	for (int i = 0; i < ETP_MAX_FINGERS; i++) {
-		if ((fFingerMask & (1 << i)) == 0)
+		if ((fSample.mask & (1 << i)) == 0)
 			continue;
 		// Elan Y grows upwards, as movement_maker expects.
-		if (lowest == NULL || fFingers[i].y < lowest->y)
-			lowest = &fFingers[i];
-		if (fFingers[i].y < fMaxY / 5)
+		if (lowest == NULL || fSample.fingers[i].y < lowest->y)
+			lowest = &fSample.fingers[i];
+		if (fSample.fingers[i].y < fMaxY / 5)
 			low++;
 	}
 
@@ -618,19 +567,26 @@ ELANDevice::_EmulateButtons(touchpad_movement* movement, int count)
 {
 	bigtime_t now = system_time();
 
-	if (fIgnoreContact) {
+	if (fIgnoreContact && movement->buttons == 0) {
 		// The rest of a touch that was already reported as a tap.
 		if (count == 0)
 			_ResetContact();
 		return false;
 	}
 
+	// A real click ends suppression of the tail of a tap. Don't let a
+	// subsequent finger lift turn that same click into a second tap.
+	fIgnoreContact = false;
 	if (count > 0 && fLastCount == 0) {
 		fContactStart = now;
 		fContactMaxFingers = 0;
 		fContactMoved = false;
-		fContactClicked = false;
+		// The press may have had no valid coordinates. If we first see
+		// fingers on release, they still belong to the physical click.
+		fContactClicked = fSample.released;
 	}
+	if (movement->buttons != 0)
+		fContactClicked = true;
 	fLastCount = count;
 
 	if (count >= 2) {
@@ -650,7 +606,6 @@ ELANDevice::_EmulateButtons(touchpad_movement* movement, int count)
 	// click, and one with three fingers a middle click. The button is
 	// chosen when the pad goes down and kept until it comes up again.
 	if ((movement->buttons & BUTTON_LEFT) != 0) {
-		fContactClicked = true;
 		if (fClickButton == 0) {
 			const elan_finger* presser;
 			int fingers = _ClickFingers(count, &presser);
@@ -675,6 +630,11 @@ ELANDevice::_EmulateButtons(touchpad_movement* movement, int count)
 		movement->fingers &= -movement->fingers;
 		movement->fingerWidth = 5;
 	}
+
+	// Losing a tracked coordinate at the edge can look like the start
+	// of a two-finger tap. Keep reporting the other fingers normally.
+	if (fSample.cancelTap)
+		fContactMoved = true;
 
 	// Tapping with two fingers is a right click, with three a middle click.
 	// It is reported as soon as the fingers start to lift; the rest of the
