@@ -86,6 +86,7 @@ private:
 			status_t			fRepairStatus;
 									// why the first failed repair of an
 									// entry failed, or B_OK
+			bool				fUsedBlocksTooLow;
 };
 
 

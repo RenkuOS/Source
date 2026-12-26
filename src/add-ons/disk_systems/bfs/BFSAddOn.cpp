@@ -421,6 +421,11 @@ BFSPartitionHandle::Repair(bool checkOnly)
 	//printf("\tpartial block runs\t%" B_PRIu64 "\n",
 	//	result.stats.partial_block_runs);
 
+	if ((result.errors & BFS_USED_BLOCKS_TOO_LOW) != 0) {
+		printf("\nThe number of used blocks stored on the volume %s too "
+			"low.\n", checkOnly ? "is" : "was");
+	}
+
 	if (result.status != B_OK && result.status != B_ENTRY_NOT_FOUND) {
 		if (result.pass == BFS_CHECK_PASS_BITMAP) {
 			printf("\nThe check could not be completed: %s\n"
