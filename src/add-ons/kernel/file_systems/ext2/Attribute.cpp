@@ -199,21 +199,31 @@ Attribute::Read(attr_cookie* cookie, off_t pos, uint8* buffer, size_t* _length)
 
 	size_t length = *_length;
 	const uint8* start = (uint8 *)fBlock.Block();
+	ext2_xattr_entry* entry = fBlockEntry != NULL ? fBlockEntry : fBodyEntry;
+	uint32 valueSize = entry->ValueSize();
+	if ((uint64)pos > valueSize)
+		return ERANGE;
+	// a read that extends past the end of the value is not an error:
+	// callers reading in pieces expect a short read instead
+	if (length > valueSize - (uint32)pos)
+		length = valueSize - (uint32)pos;
+
+	uint64 valueOffset = entry->ValueOffset() + (uint64)pos;
+	uint64 available;
 	if (fBlockEntry != NULL) {
-		pos += fBlockEntry->ValueOffset();
-		if (((uint32)pos + length) > fVolume->BlockSize()
-			|| length > fBlockEntry->ValueSize())
-			return ERANGE;
+		available = fVolume->BlockSize();
 	} else {
 		start += fVolume->InodeBlockIndex(fInode->ID()) * fVolume->InodeSize();
 		const uint8* end = start + fVolume->InodeSize();
 		start += EXT2_INODE_NORMAL_SIZE + fInode->Node().ExtraInodeSize()
 			+ sizeof(uint32);
-		pos += fBodyEntry->ValueOffset();
-		if ((off_t)(pos + length) > (end - start) || length > fBodyEntry->ValueSize())
+		if (start > end)
 			return ERANGE;
+		available = end - start;
 	}
-	if (user_memcpy(buffer, start + (uint32)pos, length) != B_OK)
+	if (valueOffset + length > available)
+		return ERANGE;
+	if (user_memcpy(buffer, start + valueOffset, length) != B_OK)
 		return B_BAD_ADDRESS;
 
 	*_length = length;
@@ -297,6 +307,8 @@ Attribute::_FindAttributeBody(const uint8* start, const uint8* end,
 	const char* name, int32 index, int32 *count, ext2_xattr_entry** _entry)
 {
 	TRACE("_FindAttributeBody %p %p %s\n", start, end, name);
+	if (end - start < (ptrdiff_t)sizeof(uint32))
+		return B_BAD_DATA;
 	if (*((uint32*)start) != EXT2_XATTR_MAGIC)
 		return B_BAD_DATA;
 	return _FindAttribute(start + sizeof(uint32), end, name, index, count,
@@ -309,6 +321,8 @@ Attribute::_FindAttributeBlock(const uint8* start, const uint8* end, const char*
 	int32 index, int32 *count, ext2_xattr_entry** _entry)
 {
 	TRACE("_FindAttributeBlock %p %p %s\n", start, end, name);
+	if (end - start < (ptrdiff_t)sizeof(ext2_xattr_header))
+		return B_BAD_DATA;
 	ext2_xattr_header *header = (ext2_xattr_header*)start;
 	if (!header->IsValid())
 		return B_BAD_DATA;
@@ -327,20 +341,40 @@ Attribute::_FindAttribute(const uint8* start, const uint8* end, const char* name
 	
 	int32 i = 0;
 	while (start < end) {
-		ext2_xattr_entry* entry = (ext2_xattr_entry*)start;
-		if ((size_t)(end - start) < ext2_xattr_entry::MinimumSize()
-			|| !entry->IsValid()
-			|| (size_t)(end - start) < entry->Length()) {
+		ptrdiff_t remaining = end - start;
+		// In-inode attributes can end with a four-byte zero terminator even
+		// when fewer than sizeof(ext2_xattr_entry) bytes remain.
+		if (remaining >= 4 && start[0] == 0 && start[1] == 0
+			&& start[2] == 0 && start[3] == 0)
 			break;
+		if (remaining < (ptrdiff_t)ext2_xattr_entry::MinimumSize()) {
+			if (count != NULL)
+				*count = i;
+			return B_BAD_DATA;
 		}
-		
+
+		ext2_xattr_entry* entry = (ext2_xattr_entry*)start;
+		if (!entry->IsValid()) {
+			if (count != NULL)
+				*count = i;
+			return B_BAD_DATA;
+		}
+
+		uint32 entryLength = entry->Length();
+		if (entryLength < ext2_xattr_entry::MinimumSize()
+			|| entryLength > (uint32)remaining) {
+			if (count != NULL)
+				*count = i;
+			return B_BAD_DATA;
+		}
+
 		size_t length = EXT2_XATTR_NAME_LENGTH;
 		if ((name != NULL && _PrefixedName(entry, buffer, &length) == B_OK
 				&& strcmp(name, buffer) == 0) || index == i) {
 			*_entry = entry;
 			return B_OK;
 		}
-		start += entry->Length();
+		start += entryLength;
 		i++;
 	}
 

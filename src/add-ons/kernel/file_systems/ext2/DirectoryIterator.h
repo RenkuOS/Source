@@ -65,6 +65,7 @@ protected:
 			bool		_CheckDirEntry(const ext2_dir_entry* dirEntry,
 							const uint8* buffer);
 			status_t	_CheckBlock(const uint8* buffer);
+			status_t	_ValidateBlockOnce(const uint8* buffer);
 			uint32		_MaxSize();
 
 #if 0
@@ -86,6 +87,7 @@ protected:
 	uint32				fNumBlocks;
 	uint32				fLogicalBlock;
 	fsblock_t			fPhysicalBlock;
+	fsblock_t			fValidatedBlock;
 	uint32				fDisplacement;
 	uint32				fPreviousDisplacement;
 

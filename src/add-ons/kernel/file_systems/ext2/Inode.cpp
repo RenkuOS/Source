@@ -839,21 +839,28 @@ Inode::_EnlargeDataStream(Transaction& transaction, off_t size)
 		return B_OK;
 	}
 
-	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	off_t allocatedBlocks = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t streamStatus;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Enlarge(transaction, end);
+		streamStatus = stream.Enlarge(transaction, allocatedBlocks);
 		ASSERT(stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Enlarge(transaction, end);
+		streamStatus = stream.Enlarge(transaction, allocatedBlocks);
 	}
+	if (streamStatus != B_OK)
+		return streamStatus;
+
 	TRACE("Inode::_EnlargeDataStream(): Setting size to %" B_PRIdOFF "\n",
 		size);
 	fNode.SetSize(size);
-	TRACE("Inode::_EnlargeDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	// Enlarge() replaces its in/out block-count argument with the number of
+	// data and metadata blocks it allocated, not the new file block count.
+	TRACE("Inode::_EnlargeDataStream(): Adding allocated block count %"
+		B_PRIdOFF "\n", allocatedBlocks);
+	return _SetNumBlocks(NumBlocks()
+		+ allocatedBlocks * (fVolume->BlockSize() / 512));
 }
 
 
@@ -880,20 +887,29 @@ Inode::_ShrinkDataStream(Transaction& transaction, off_t size)
 		return B_OK;
 	}
 
-	off_t end = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	off_t freedBlocks = size == 0 ? 0 : (size - 1) / fVolume->BlockSize() + 1;
+	status_t streamStatus;
 	if (Flags() & EXT2_INODE_EXTENTS) {
 		ExtentStream stream(fVolume, this, &fNode.extent_stream, Size());
-		stream.Shrink(transaction, end);
+		streamStatus = stream.Shrink(transaction, freedBlocks);
 		ASSERT(stream.Check());
 	} else {
 		DataStream stream(fVolume, &fNode.stream, oldSize);
-		stream.Shrink(transaction, end);
+		streamStatus = stream.Shrink(transaction, freedBlocks);
 	}
+	if (streamStatus != B_OK)
+		return streamStatus;
 
 	fNode.SetSize(size);
-	TRACE("Inode::_ShrinkDataStream(): Setting allocated block count to %"
-		B_PRIdOFF "\n", end);
-	return _SetNumBlocks(end * (fVolume->BlockSize() / 512));
+	// Shrink() replaces its in/out block-count argument with the number of
+	// data and metadata blocks it freed. In particular, truncating to zero
+	// still reports every removed block even though the target count is zero.
+	TRACE("Inode::_ShrinkDataStream(): Subtracting freed block count %"
+		B_PRIdOFF "\n", freedBlocks);
+	uint64 freedSectors = freedBlocks * (fVolume->BlockSize() / 512);
+	uint64 numBlocks = NumBlocks();
+	return _SetNumBlocks(numBlocks > freedSectors
+		? numBlocks - freedSectors : 0);
 }
 
 
