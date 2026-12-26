@@ -79,6 +79,8 @@ public:
 private:
 			struct CompressionStrategy;
 			struct DecompressionStrategy;
+			friend struct CompressionStrategy;
+			friend struct DecompressionStrategy;
 
 			template<typename BaseClass, typename Strategy, typename StreamType> struct Stream;
 			template<typename BaseClass, typename Strategy, typename StreamType>
