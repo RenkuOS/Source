@@ -3,7 +3,7 @@
  * Copyright (c) 2020 Michael J Karels
  * Copyright (c) 2016, 2020 Jared McNeill <jmcneill@invisible.ca>
  * Copyright 2026, air/OS. All rights reserved.
- * SPDX-License-Identifier: BSD-2-Clause
+ * SPDX-License-Identifier: BSD-2-Clause AND MIT
  *
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions
