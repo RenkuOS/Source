@@ -303,9 +303,10 @@ struct VnodeHash {
 	}
 };
 
-/*!	Allocates the vnode table without waiting for memory: the table is resized
-	with sVnodeLock write locked, and finishing I/O, which is what frees memory,
-	needs that lock too. A failed resize only leaves the table at its old size.
+/*!	Allocates the vnode and the mount table without waiting for memory. They are
+	resized with sVnodeLock or sMountLock write locked. Finishing I/O, which is
+	what frees memory, needs sVnodeLock, and its holder may wait for sMountLock.
+	A failed resize only leaves the table at its old size.
 */
 struct VFSTableAllocator {
 	void* Allocate(size_t size) const
@@ -347,7 +348,7 @@ struct MountHash {
 	}
 };
 
-typedef BOpenHashTable<MountHash> MountTable;
+typedef BOpenHashTable<MountHash, true, false, VFSTableAllocator> MountTable;
 
 } // namespace
 
