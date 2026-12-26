@@ -30,6 +30,8 @@ class StringReplaceTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(ReplaceLast_String_Match);
 	CPPUNIT_TEST(ReplaceLast_String_NoMatch);
 	CPPUNIT_TEST(ReplaceLast_String_Null);
+	CPPUNIT_TEST(ReplaceLast_String_Longer);
+	CPPUNIT_TEST(IReplaceLast_String_Longer);
 	CPPUNIT_TEST(ReplaceAll_String_Match);
 	CPPUNIT_TEST(ReplaceAll_String_NoMatch);
 	CPPUNIT_TEST(ReplaceAll_String_Null);
@@ -195,6 +197,24 @@ public:
 		BString str("she sells sea shells on the seashore");
 		str.ReplaceLast("sea", NULL);
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(str.String(), "she sells sea shells on the shore"));
+	}
+
+	// The string's malloc() block is exactly 4096 bytes, so with
+	// MALLOC_DEBUG=g (the guarded heap) it ends at a guard page.
+	void ReplaceLast_String_Longer()
+	{
+		BString str;
+		_FillForReplaceLast(str);
+		str.ReplaceLast("x", _Replacement().String());
+		_CheckReplaceLast(str);
+	}
+
+	void IReplaceLast_String_Longer()
+	{
+		BString str;
+		_FillForReplaceLast(str);
+		str.IReplaceLast("X", _Replacement().String());
+		_CheckReplaceLast(str);
 	}
 
 	void ReplaceAll_String_Match()
@@ -528,6 +548,34 @@ public:
 		CPPUNIT_ASSERT_EQUAL(sz, str.Length());
 		CPPUNIT_ASSERT_EQUAL(sz - 1, str.FindLast('x'));
 		CPPUNIT_ASSERT_EQUAL(B_ERROR, str.FindFirst('y'));
+	}
+
+private:
+	// 4087 bytes of "a" with an "x" at 4000
+	static void _FillForReplaceLast(BString& str)
+	{
+		char* buf = str.LockBuffer(4087);
+		memset(buf, 'a', 4087);
+		buf[4000] = 'x';
+		str.UnlockBuffer(4087);
+	}
+
+	static BString _Replacement()
+	{
+		BString with;
+		char* buf = with.LockBuffer(100);
+		memset(buf, 'y', 100);
+		with.UnlockBuffer(100);
+		return with;
+	}
+
+	static void _CheckReplaceLast(const BString& str)
+	{
+		CPPUNIT_ASSERT_EQUAL(4186, str.Length());
+		for (int32 i = 0; i < 4186; i++) {
+			char expected = i >= 4000 && i < 4100 ? 'y' : 'a';
+			CPPUNIT_ASSERT_EQUAL(expected, str[i]);
+		}
 	}
 };
 

@@ -2404,9 +2404,13 @@ BString::_OpenAtBy(int32 offset, int32 length)
 	if (_MakeWritable() != B_OK)
 		return NULL;
 
+	// grow first: the moved tail ends past the old buffer
+	if (_Resize(oldLength + length) == NULL)
+		return NULL;
+
 	memmove(fPrivateData + offset + length, fPrivateData + offset,
 		oldLength - offset);
-	return _Resize(oldLength + length);
+	return fPrivateData;
 }
 
 
