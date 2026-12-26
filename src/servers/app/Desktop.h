@@ -313,7 +313,13 @@ private:
 									BMessage& colors,
 									ArrayDeleter<bool>& changed,
 									bool trackChanged);
-			void				_ApplyInitialAutoAppearance();
+			void				_ApplyAutoAppearance(bool broadcast,
+									int32 localHour = -1);
+			void				_StartAppearanceScheduler();
+			void				_StopAppearanceScheduler();
+			void				_WakeAppearanceScheduler();
+	static	status_t			_AppearanceScheduleThread(void* cookie);
+			void				_AppearanceScheduleLoop();
 			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();
@@ -435,6 +441,12 @@ private:
 			ObjectDeleter<Compositor>
 								fCompositor;
 			int32				fKeepWindowPreviews;
+
+			sem_id				fAppearanceScheduleSem;
+			thread_id			fAppearanceScheduleThread;
+			int32				fAppearanceScheduleQuit;
+			BLocker				fAppearanceLock;
+			int8				fLastAutoScheduleDark;
 };
 
 #endif	// DESKTOP_H
