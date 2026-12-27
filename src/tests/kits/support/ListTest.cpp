@@ -16,6 +16,8 @@ class ListTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(ListTest);
 	CPPUNIT_TEST(AddList_Self);
 	CPPUNIT_TEST(AddList_SelfAtIndex);
+	CPPUNIT_TEST(RemoveItems_CountPastEnd_RemovesToEnd);
+	CPPUNIT_TEST(RemoveItems_HugeCount_RemovesToEnd);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -54,6 +56,33 @@ public:
 				CPPUNIT_ASSERT(list.ItemAt(i) == _Item(expected));
 			}
 		}
+	}
+
+	void RemoveItems_CountPastEnd_RemovesToEnd()
+	{
+		BList list;
+		for (int32 i = 0; i < 5; i++)
+			list.AddItem(_Item(i));
+
+		CPPUNIT_ASSERT(list.RemoveItems(2, 10));
+		CPPUNIT_ASSERT_EQUAL(2, list.CountItems());
+		CPPUNIT_ASSERT(list.ItemAt(1) == _Item(1));
+	}
+
+	// index + count overflowed, so count was not clamped and the item
+	// count became negative.
+	void RemoveItems_HugeCount_RemovesToEnd()
+	{
+		BList list;
+		for (int32 i = 0; i < 5; i++)
+			list.AddItem(_Item(i));
+
+		CPPUNIT_ASSERT(list.RemoveItems(2, INT32_MAX));
+		CPPUNIT_ASSERT_EQUAL(2, list.CountItems());
+		CPPUNIT_ASSERT(list.ItemAt(1) == _Item(1));
+
+		CPPUNIT_ASSERT(list.AddItem(_Item(2)));
+		CPPUNIT_ASSERT_EQUAL(3, list.CountItems());
 	}
 
 private:
