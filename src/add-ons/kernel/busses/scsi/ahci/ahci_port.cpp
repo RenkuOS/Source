@@ -256,14 +256,27 @@ AHCIPort::Suspend()
 		? ATA_COMMAND_FLUSH_CACHE_EXT : ATA_COMMAND_FLUSH_CACHE);
 	ExecuteSataRequest(&request, false, true);
 	request.WaitForCompletion();
-	if ((request.CompletionStatus() & ATA_STATUS_ERROR) != 0) {
-		ERROR("%s: port %d: flushing the drive cache failed\n", __func__,
-			fIndex);
-		FinishTransfer();
-		return B_IO_ERROR;
+
+	const int status = request.CompletionStatus();
+	if ((status & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) == 0)
+		return B_OK;
+
+	// A drive that refuses the command outright (the error register says
+	// only "aborted", and no device fault) doesn't support it. Don't let one
+	// such drive block every suspend: a sync is not failed for it either
+	// (see sata_request::Finish()). Any other failure may leave data in the
+	// cache, so the sleep is aborted.
+	const uint8 error = (status >> 8) & 0xff;
+	if ((status & ATA_STATUS_DEVICE_FAULT) == 0
+		&& error == ATA_ERROR_ABORTED) {
+		ERROR("%s: port %d: the drive refused the cache flush, suspending "
+			"anyway\n", __func__, fIndex);
+		return B_OK;
 	}
 
-	return B_OK;
+	ERROR("%s: port %d: flushing the drive cache failed\n", __func__, fIndex);
+	FinishTransfer();
+	return B_IO_ERROR;
 }
 
 

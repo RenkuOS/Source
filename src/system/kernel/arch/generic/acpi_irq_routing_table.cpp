@@ -322,6 +322,10 @@ static const int32 kMaxConfiguredLinks = 64;
 static configured_link sConfiguredLinks[kMaxConfiguredLinks];
 static int32 sConfiguredLinkCount = 0;
 
+// Taken at boot and kept: get_module() after a wake could wait for a module
+// load that is waiting for a disk that isn't resumed yet.
+static acpi_module_info* sLinkACPI = NULL;
+
 
 /*!	After a suspend to RAM, the chipset's PCI interrupt routers are back in
 	their power-on state, and no PCI device's INTx interrupt arrives. Sets
@@ -330,10 +334,7 @@ static int32 sConfiguredLinkCount = 0;
 static status_t
 resume_link_devices(void* cookie)
 {
-	acpi_module_info* acpi;
-	status_t status = get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi);
-	if (status != B_OK)
-		return status;
+	acpi_module_info* acpi = sLinkACPI;
 
 	for (int32 i = 0; i < sConfiguredLinkCount; i++) {
 		configured_link& link = sConfiguredLinks[i];
@@ -347,7 +348,6 @@ resume_link_devices(void* cookie)
 		}
 	}
 
-	put_module(B_ACPI_MODULE_NAME);
 	return B_OK;
 }
 
@@ -395,7 +395,8 @@ configure_link_devices(acpi_module_info* acpi, IRQRoutingTable& routingTable)
 		irqEntry.needs_configuration = false;
 	}
 
-	if (sConfiguredLinkCount > 0) {
+	if (sConfiguredLinkCount > 0 && sLinkACPI == NULL
+		&& get_module(B_ACPI_MODULE_NAME, (module_info**)&sLinkACPI) == B_OK) {
 		device_manager_register_sleep_platform("acpi irq links",
 			resume_link_devices, &sConfiguredLinks);
 	}
