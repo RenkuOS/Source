@@ -4,3 +4,8 @@ SimpleTest <test>SimplePlayerTest
 	: SimplePlayerTest.cpp
 	: media be [ TargetLibsupc++ ]
 ;
+
+SimpleTest SoundPlayerStressTest
+	: SoundPlayerStressTest.cpp
+	: media be [ TargetLibsupc++ ]
+;
