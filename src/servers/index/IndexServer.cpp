@@ -231,8 +231,11 @@ IndexServer::UnregisterAddOn(entry_ref ref)
 		fVolumeWatcherList.ItemAt(i)->RemoveAnalyser(addon->Name());
 
 	fAddOnList.RemoveItem(addon);
-	unload_add_on(addon->ImageId());
+
+	// the destructor is in the add-on's image
+	image_id image = addon->ImageId();
 	delete addon;
+	unload_add_on(image);
 }
 
 
