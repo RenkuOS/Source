@@ -6,6 +6,7 @@
 
 #include "EPUBCore.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -704,8 +705,8 @@ WriteDocument(const std::string& source, Writer& writer)
 			continue;
 		const std::string& name = tag.name;
 
-		if (tag.opens && !tag.closes && (name == "head" || name == "script"
-				|| name == "style" || name == "title")) {
+		if (tag.opens && !tag.closes && (name == "script" || name == "style"
+				|| name == "title")) {
 			// Skip to the end tag. These may hold a '<' that is not a tag.
 			while ((position = source.find("</", position))
 					!= std::string::npos) {
@@ -818,10 +819,10 @@ ResolvePath(const std::string& folder, const std::string& link)
 {
 	std::string path;
 	for (size_t i = 0; i < link.size() && link[i] != '#'; i++) {
-		unsigned value;
 		if (link[i] == '%' && i + 2 < link.size()
-			&& sscanf(link.substr(i + 1, 2).c_str(), "%2x", &value) == 1) {
-			path += (char)value;
+			&& isxdigit((uint8_t)link[i + 1])
+			&& isxdigit((uint8_t)link[i + 2])) {
+			path += (char)strtol(link.substr(i + 1, 2).c_str(), NULL, 16);
 			i += 2;
 		} else
 			path += link[i];
@@ -858,6 +859,10 @@ AddMetadata(const std::string& source, size_t position, const Tag& tag,
 	if (!isList && !isIdentifier && tag.name != "title"
 		&& tag.name != "publisher" && tag.name != "language"
 		&& tag.name != "date")
+		return;
+	// EPUB 2 also has dates of other events, such as the last change.
+	std::string event = Attribute(tag, "event");
+	if (!event.empty() && event != "publication")
 		return;
 
 	std::string raw = DecodeEntities(

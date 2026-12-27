@@ -126,15 +126,17 @@ MakeBook(const string& body, const char* encryption = NULL,
 		"<dc:publisher/><dc:identifier>urn:uuid:1</dc:identifier>"
 		"<dc:identifier opf:scheme='ISBN'>9780000000002</dc:identifier>"
 		"<dc:date>" + string(2000, '1') + "</dc:date>"
+		"<dc:date opf:event='modification'>2020</dc:date>"
+		"<dc:date opf:event='publication'>1999</dc:date>"
 		"</opf:metadata><opf:manifest>"
 		"<opf:item id='a' href='text/one%20a.xhtml' "
 			"media-type='application/xhtml+xml'/>"
-		"<opf:item media-type='application/xhtml+xml' href='./x/../b.xhtml' "
+		"<opf:item media-type='application/xhtml+xml' href='./x/../b% c.xhtml' "
 			"id='b'/>"
 		"</opf:manifest><opf:spine>" + spine
 		+ "</opf:spine></opf:package>");
 	archive.Add("OPS/text/one a.xhtml", body);
-	archive.Add("OPS/b.xhtml", "<html><body><p>End</p></body></html>", false);
+	archive.Add("OPS/b% c.xhtml", "<html><body><p>End</p></body></html>", false);
 	return archive.Data();
 }
 
@@ -193,6 +195,8 @@ TestText()
 	CheckText("<ol start='11'><li>a</li><li>b</li><li value='0'>c</li></ol>"
 		"<ol start='99999999999'><li>d</li></ol><ol start='e'><li>f</li></ol>",
 		"11. a\n12. b\n0. c\n\n1. d\n\n1. f", "list numbers");
+	CheckText("<html><head><title>t</title><style>s</style><body><p>a</p>",
+		"a", "a head without an end tag");
 	CheckText("<p>5 < 6, don't <3 <b>b</b><</p>", "5 < 6, don't <3 b<",
 		"a '<' that is not a tag");
 	CheckText("<pre>a\n  b\n\nc</pre>", "a\n  b\n\nc", "preformatted text");
@@ -257,7 +261,7 @@ TestMetadata()
 	string text;
 	std::vector<EPUBCore::Run> runs;
 	// also for a book that cannot be read
-	Check(Read(MakeBook("<p>x</p>", "OPS/b.xhtml"), text, runs)
+	Check(Read(MakeBook("<p>x</p>", "OPS/b% c.xhtml"), text, runs)
 		== EPUBCore::kEncrypted, "metadata of an encrypted book");
 	Check(sMetadata["title"] == "The Caf\xc3\xa9", "title");
 	Check(sMetadata["creator"] == "A. One, B. Two", "creators");
@@ -265,7 +269,7 @@ TestMetadata()
 	Check(sMetadata["language"] == "en", "language");
 	Check(sMetadata["publisher"].empty(), "empty publisher");
 	Check(sMetadata["identifier"] == "9780000000002", "ISBN");
-	Check(sMetadata["date"].empty(), "a value that is too long");
+	Check(sMetadata["date"] == "1999", "publication date");
 }
 
 
@@ -281,7 +285,7 @@ TestInvalid()
 	Check(Read(other.Data(), text, runs) == EPUBCore::kInvalid,
 		"another ZIP format");
 
-	Check(Read(MakeBook("<p>x</p>", "OPS/b.xhtml"), text, runs)
+	Check(Read(MakeBook("<p>x</p>", "OPS/b% c.xhtml"), text, runs)
 		== EPUBCore::kEncrypted, "encrypted text");
 	Check(Read(MakeBook("<p>x</p>", "OPS/font.otf"), text, runs)
 		== EPUBCore::kOk, "encrypted font");
