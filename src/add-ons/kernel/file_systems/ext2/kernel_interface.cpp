@@ -1015,6 +1015,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 	// Add entry in destination directory
 	ino_t existentID;
+	bool replaced = false;
 	status = newIterator->FindEntry(newName, &existentID);
 	if (status == B_OK) {
 		TRACE("ext2_rename(): found existing new entry\n");
@@ -1052,7 +1053,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 		status = existent->Unlink(transaction);
 		if (status != B_OK)
-			ERROR("Error while unlinking existing destination\n");
+			return status;
 
 		if (existent->IsDirectory()) {
 			status = newDirectory->DecrementNumLinks(transaction);
@@ -1060,10 +1061,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				return status;
 		}
 
-		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
-
-		notify_entry_removed(volume->ID(), newDirectory->ID(), newName,
-			existentID);
+		replaced = true;
 	} else if (status == B_ENTRY_NOT_FOUND) {
 		newIterator->Restart();
 
@@ -1104,17 +1102,21 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		} else if (status != B_OK)
 			return status;
 
-		inodeIterator.ChangeEntry(transaction, newDirectory->ID(),
+		status = inodeIterator.ChangeEntry(transaction, newDirectory->ID(),
 			(uint8)EXT2_TYPE_DIRECTORY);
+		if (status != B_OK)
+			return status;
+
 		// Decrement hardlink count on the source folder
 		status = oldDirectory->DecrementNumLinks(transaction);
 		if (status != B_OK)
-			ERROR("Error while decrementing hardlink count on the source folder\n");
+			return status;
+
 		// Increment hardlink count on the destination folder
 		newDirectory->IncrementNumLinks(transaction);
 		status = newDirectory->WriteBack(transaction);
 		if (status != B_OK)
-			ERROR("Error while writing back the destination folder inode\n");
+			return status;
 	}
 
 	status = inode->WriteBack(transaction);
@@ -1122,16 +1124,21 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		return status;
 
 	entry_cache_remove(volume->ID(), oldDirectory->ID(), oldName);
+	entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 	entry_cache_add(volume->ID(), newDirectory->ID(), newName, oldID);
 
 	status = transaction.Done();
 	if (status != B_OK) {
-		entry_cache_remove(volume->ID(), oldDirectory->ID(), newName);
-		entry_cache_add(volume->ID(), newDirectory->ID(), oldName, oldID);
+		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
+		entry_cache_add(volume->ID(), oldDirectory->ID(), oldName, oldID);
 
 		return status;
 	}
 
+	if (replaced) {
+		notify_entry_removed(volume->ID(), newDirectory->ID(), newName,
+			existentID);
+	}
 	notify_entry_moved(volume->ID(), oldDirectory->ID(), oldName,
 		newDirectory->ID(), newName, oldID);
 
