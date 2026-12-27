@@ -127,14 +127,10 @@ main(int argc, char **argv)
 		// target catalog, unless they already exist there.
 		HashMapCatalog::CatWalker walker(inputCatImpl);
 		while (!walker.AtEnd()) {
-			const CatKey &plainTextKey(walker.GetKey());
-			BString keyString, keyComment, keyContext;
-			plainTextKey.GetStringParts(&keyString,&keyComment,&keyContext);
-			const CatKey fixedCatKey(keyString.String(), keyComment.String(),
-					keyContext.String());
+			const CatKey &key(walker.GetKey());
 
-			if (!targetCatImpl->GetString(fixedCatKey))
-				targetCatImpl->SetRawString(fixedCatKey, walker.GetValue());
+			if (!targetCatImpl->GetString(key))
+				targetCatImpl->SetRawString(key, walker.GetValue());
 			walker.Next();
 		}
 	}

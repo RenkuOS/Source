@@ -9573,12 +9573,15 @@ _user_open_entry_ref(dev_t device, ino_t inode, const char* userName,
 	if (status != B_OK)
 		return status;
 
+	int result;
 	if ((openMode & O_CREAT) != 0) {
-		return file_create_entry_ref(device, inode, name, openMode, perms,
+		result = file_create_entry_ref(device, inode, name, openMode, perms,
 			false);
-	}
+	} else
+		result = file_open_entry_ref(device, inode, name, openMode, false);
 
-	return file_open_entry_ref(device, inode, name, openMode, false);
+	// see _user_open()
+	return syscall_restart_handle_post(result);
 }
 
 
@@ -9597,10 +9600,16 @@ _user_open(int fd, const char* userPath, int openMode, int perms)
 	if (status != B_OK)
 		return status;
 
+	int result;
 	if ((openMode & O_CREAT) != 0)
-		return file_create(fd, buffer, openMode, perms, false);
+		result = file_create(fd, buffer, openMode, perms, false);
+	else
+		result = file_open(fd, buffer, openMode, false);
 
-	return file_open(fd, buffer, openMode, false);
+	// An open that waited, for the other end of a FIFO for example, and was
+	// interrupted by a signal whose handler has SA_RESTART is restarted, as
+	// for flock() and F_SETLKW.
+	return syscall_restart_handle_post(result);
 }
 
 

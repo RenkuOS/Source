@@ -1330,8 +1330,6 @@ TCPEndpoint::_CancelConnectionTimers()
 status_t
 TCPEndpoint::_Disconnect(bool closing)
 {
-	tcp_state previousState = fState;
-
 	if (fState == SYNCHRONIZE_RECEIVED || fState == ESTABLISHED) {
 		// We "should send a RST if there is any unread received data,
 		// or if any new data is received" (RFC 2525 § 2.17). This
@@ -1348,8 +1346,13 @@ TCPEndpoint::_Disconnect(bool closing)
 
 	status_t status = _SendQueued();
 	if (status != B_OK) {
-		fState = previousState;
-		T(State(this));
+		// The finish stays pending in the new state: _SendQueued() arms the
+		// retransmit timer on its failure paths, and the retry then attaches
+		// the FIN to the end of the queue as it would have here. Reverting
+		// the state instead would strand the connection -- nothing ever
+		// re-enters _Disconnect(), and without the finish state no FIN is
+		// attached again, so the peer waits for an end of stream that never
+		// comes (issue #1929).
 		return status;
 	}
 
@@ -2109,6 +2112,19 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 
 			return DROP | IMMEDIATE_ACKNOWLEDGE;
 		}
+	}
+
+	if (fState == TIME_WAIT && (segment.flags & TCP_FLAG_FINISH) != 0
+		&& tcp_sequence(segment.sequence + buffer->size) < fReceiveNext) {
+		// Retransmitted FIN: its sequence number has already been consumed,
+		// so the duplicate trimming below would strip the flag unseen, and
+		// the segment would be dropped without a word. But the peer
+		// retransmits because it never received our acknowledgement, so
+		// answer again, and restart the 2MSL timeout as RFC 9293
+		// section 3.10.7.4 requires of TIME-WAIT. In every other state the
+		// sequence check above already answers this segment out of window.
+		_UpdateTimeWait();
+		return DROP | IMMEDIATE_ACKNOWLEDGE;
 	}
 
 	if ((segment.flags & TCP_FLAG_RESET) != 0) {

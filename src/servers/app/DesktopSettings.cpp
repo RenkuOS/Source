@@ -13,11 +13,13 @@
 #include "DesktopSettings.h"
 #include "DesktopSettingsPrivate.h"
 
+#include <Autolock.h>
 #include <Directory.h>
 #include <File.h>
 #include <FindDirectory.h>
 #include <Path.h>
 
+#include <AppearanceTheme.h>
 #include <DefaultColors.h>
 #include <InterfaceDefs.h>
 #include <ServerReadOnlyMemory.h>
@@ -65,6 +67,7 @@ unscaled_size(float size)
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
 	fFontSettingsLoadStatus(B_NO_INIT),
+	fAppearanceLock("desktop appearance settings"),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -133,6 +136,9 @@ DesktopSettingsPrivate::_SetDefaults()
 	fCompositedGlass = COMPOSITED_GLASS_DEFAULT;
 	fCompositedGlassOpacity = COMPOSITED_GLASS_OPACITY_DEFAULT;
 	fCompositedLampEffect = COMPOSITED_LAMP_EFFECT_DEFAULT;
+	fAppearanceMode = B_APPEARANCE_LIGHT;
+	fAccentColor = BPrivate::AppearanceTheme::DefaultAccent();
+	fAppearanceSchedule = BPrivate::AppearanceTheme::DefaultSchedule();
 	gDefaultHintingMode = HINTING_MODE_ON;
 	gSubpixelAverageWeight = 120;
 	gSubpixelOrderingRGB = true;
@@ -425,6 +431,36 @@ DesktopSettingsPrivate::_Load()
 					fShared.colors[i] = B_TRANSPARENT_COLOR;
 				}
 			}
+
+			// semantic appearance mode, accent color, and Auto schedule
+			int32 rawMode;
+			if (settings.FindInt32("appearance mode", &rawMode) == B_OK
+				&& BPrivate::AppearanceTheme::IsValidMode(
+					(appearance_mode)rawMode)) {
+				fAppearanceMode = (appearance_mode)rawMode;
+			} else {
+				const rgb_color bg = UIColor(B_PANEL_BACKGROUND_COLOR);
+				const rgb_color fg = UIColor(B_PANEL_TEXT_COLOR);
+				if (bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR
+					&& fg.Brightness() > bg.Brightness()) {
+					fAppearanceMode = B_APPEARANCE_DARK;
+				}
+			}
+
+			rgb_color accent;
+			if (settings.FindColor("accent color", &accent) == B_OK) {
+				accent.alpha = 255;
+				fAccentColor = accent;
+			}
+
+			appearance_schedule loaded;
+			if (settings.FindUInt8("auto dark start", &loaded.dark_start_hour)
+					== B_OK
+				&& settings.FindUInt8("auto dark end", &loaded.dark_end_hour)
+					== B_OK
+				&& BPrivate::AppearanceTheme::IsValidSchedule(loaded)) {
+				fAppearanceSchedule = loaded;
+			}
 		}
 	}
 
@@ -606,6 +642,16 @@ DesktopSettingsPrivate::Save(uint32 mask)
 				snprintf(colorName, sizeof(colorName), "color%" B_PRId32,
 					(int32)index_to_color_which(i));
 				settings.AddInt32(colorName, (const int32&)fShared.colors[i]);
+			}
+
+			{
+				BAutolock locker(fAppearanceLock);
+				settings.AddInt32("appearance mode", (int32)fAppearanceMode);
+				settings.AddColor("accent color", fAccentColor);
+				settings.AddUInt8("auto dark start",
+					fAppearanceSchedule.dark_start_hour);
+				settings.AddUInt8("auto dark end",
+					fAppearanceSchedule.dark_end_hour);
 			}
 
 			BFile file;
@@ -927,6 +973,45 @@ DesktopSettingsPrivate::UIColor(color_which which) const
 		return invalidColor;
 
 	return fShared.colors[index];
+}
+
+
+void
+DesktopSettingsPrivate::SetAppearanceSettings(uint32 mask,
+	appearance_mode mode, rgb_color accent,
+	const appearance_schedule& schedule, bool save)
+{
+	{
+		BAutolock locker(fAppearanceLock);
+		if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskMode) != 0
+			&& BPrivate::AppearanceTheme::IsValidMode(mode)) {
+			fAppearanceMode = mode;
+		}
+		if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskAccent) != 0) {
+			accent.alpha = 255;
+			fAccentColor = accent;
+		}
+		if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskSchedule) != 0
+			&& BPrivate::AppearanceTheme::IsValidSchedule(schedule)) {
+			fAppearanceSchedule = schedule;
+		}
+	}
+	if (save)
+		Save(kAppearanceSettings);
+}
+
+
+void
+DesktopSettingsPrivate::GetAppearanceSettings(appearance_mode* mode,
+	rgb_color* accent, appearance_schedule* schedule) const
+{
+	BAutolock locker(fAppearanceLock);
+	if (mode != NULL)
+		*mode = fAppearanceMode;
+	if (accent != NULL)
+		*accent = fAccentColor;
+	if (schedule != NULL)
+		*schedule = fAppearanceSchedule;
 }
 
 
@@ -1267,6 +1352,14 @@ DesktopSettings::UIColor(color_which which) const
 }
 
 
+void
+DesktopSettings::GetAppearanceSettings(appearance_mode* mode,
+	rgb_color* accent, appearance_schedule* schedule) const
+{
+	fSettings->GetAppearanceSettings(mode, accent, schedule);
+}
+
+
 bool
 DesktopSettings::CompositedDesktop() const
 {
@@ -1474,7 +1567,16 @@ LockedDesktopSettings::SetShowAllDraggers(bool show)
 void
 LockedDesktopSettings::SetUIColors(const BMessage& colors, bool* changed)
 {
-	fSettings->SetUIColors(colors, &changed[0]);
+	fSettings->SetUIColors(colors, changed);
+}
+
+
+void
+LockedDesktopSettings::SetAppearanceSettings(uint32 mask,
+	appearance_mode mode, rgb_color accent,
+	const appearance_schedule& schedule, bool save)
+{
+	fSettings->SetAppearanceSettings(mask, mode, accent, schedule, save);
 }
 
 

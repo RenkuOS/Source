@@ -19,6 +19,8 @@
 #include <RosterPrivate.h>
 #include <TokenSpace.h>
 
+#include "ReplySender.h"
+
 
 extern void __initialize_locale_kit();
 
@@ -36,6 +38,7 @@ initialize_forked_child()
 
 	BMessage::Private::StaticReInitForkedChild();
 	BPrivate::gLooperList.InitAfterFork();
+	BPrivate::reply_sender_init_after_fork();
 	BPrivate::init_team_after_fork();
 
 	// Continuing to use BApplication after forking is not supported.

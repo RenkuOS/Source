@@ -77,6 +77,13 @@ public:
 			status_t			AcquireBus();
 			void				ReleaseBus();
 
+			// Only the lock, without the controller's hooks. Do not call
+			// AcquireBus() or Transfer() while holding just this.
+			status_t			Lock()
+									{ return recursive_lock_lock(&fLock); }
+			void				Unlock()
+									{ recursive_lock_unlock(&fLock); }
+
 private:
 			status_t			fStatus;
 			device_node*		fNode;

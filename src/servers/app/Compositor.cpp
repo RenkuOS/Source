@@ -65,7 +65,9 @@ struct Compositor::Wobble {
 	bool				ready;
 	bool				grabPending;
 	bool				released;
+	bool				hasInitialOrigin;
 	BPoint				grab;
+	BPoint				initialOrigin;
 	uint8				wobbliness;
 
 	// Pouring into a point as it is minimized, or out of it as it is
@@ -305,8 +307,12 @@ Compositor::_Run()
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
-		_WaitForFrame();
-		_Present(present);
+		if (present_should_wait_for_retrace(present.CountRects() > 0, false)) {
+			_WaitForFrame();
+			_Present(present);
+		} else if (wobbling) {
+			snooze(kFrameInterval);
+		}
 
 		if (wobbling)
 			_ScheduleFrame();
@@ -322,7 +328,15 @@ Compositor::_Run()
 void
 Compositor::_WaitForFrame()
 {
-	status_t status = fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
+	accelerant_present_feedback feedback;
+	memset(&feedback, 0, sizeof(feedback));
+	feedback.size = sizeof(feedback);
+	bool hasFeedback = fDesktop->HWInterface()->GetPresentFeedback(&feedback)
+		== B_OK;
+	bigtime_t retraceTimeout = present_retrace_timeout(
+		hasFeedback ? feedback.refresh_interval : 0, kFrameInterval);
+
+	status_t status = fDesktop->HWInterface()->WaitForRetrace(retraceTimeout);
 	fUsesRetrace = status == B_OK || status == B_TIMED_OUT;
 
 	if (!fReportedPacing) {
@@ -338,10 +352,7 @@ Compositor::_WaitForFrame()
 			now = system_time();
 		}
 
-		accelerant_present_feedback feedback;
-		memset(&feedback, 0, sizeof(feedback));
-		feedback.size = sizeof(feedback);
-		if (fDesktop->HWInterface()->GetPresentFeedback(&feedback) == B_OK) {
+		if (hasFeedback) {
 			bigtime_t interval = present_sanitize_interval(
 				feedback.refresh_interval, kFrameInterval);
 			fNextFrame = present_next_deadline(now, feedback.flip_time,
@@ -1703,6 +1714,8 @@ Compositor::_NewWobble(Window* window)
 	wobble->zooming = false;
 	wobble->grabPending = false;
 	wobble->released = false;
+	wobble->hasInitialOrigin = false;
+	wobble->initialOrigin = B_ORIGIN;
 	wobble->flat = false;
 	fWobbles.push_back(wobble);
 	return wobble;
@@ -1710,7 +1723,8 @@ Compositor::_NewWobble(Window* window)
 
 
 void
-Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
+Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness,
+	const BPoint* initialOrigin)
 {
 	if (!can_wobble(window))
 		return;
@@ -1727,6 +1741,10 @@ Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 			return;
 
 		wobble->grab = grab;
+		if (!wobble->ready && initialOrigin != NULL) {
+			wobble->hasInitialOrigin = true;
+			wobble->initialOrigin = *initialOrigin;
+		}
 		wobble->wobbliness = wobbliness;
 		wobble->grabPending = true;
 		wobble->released = false;
@@ -1939,7 +1957,7 @@ Compositor::_StepWobbles()
 
 		if (alive) {
 			if (!wobble->ready)
-				_InitWobble(wobble);
+				_InitWobble(wobble, now);
 			else {
 				if (wobble->grabPending) {
 					wobble->model.Grab(window->Frame().LeftTop() + wobble->grab,
@@ -2016,7 +2034,7 @@ Compositor::_StepLamp(Wobble* wobble, bigtime_t now, BRegion& damage)
 			return false;
 		if (window->IsHidden() || !window->IsBufferReady())
 			return true;
-		_InitWobble(wobble);
+		_InitWobble(wobble, now);
 		damage.Include(&wobble->area);
 		return true;
 	}
@@ -2057,7 +2075,7 @@ Compositor::_WobbleFor(const Window* window) const
 /*!	Starts the springs of a window that has just been grabbed or zoomed.
 */
 void
-Compositor::_InitWobble(Wobble* wobble)
+Compositor::_InitWobble(Wobble* wobble, bigtime_t now)
 {
 	Window* window = wobble->window;
 	const BRect frame = window->Shape().Bounds();
@@ -2065,18 +2083,27 @@ Compositor::_InitWobble(Wobble* wobble)
 
 	if (wobble->isLamp) {
 		// It pours out of the point it was restored from.
-		wobble->lamp.SetTo(frame, wobble->lampPoint, false, system_time());
+		wobble->lamp.SetTo(frame, wobble->lampPoint, false, now);
 	} else if (wobble->zooming) {
 		// It starts out where it was before, and is pulled into its new
 		// frame.
 		wobble->model.SetTo(wobble->zoomFrom, wobble->zoomFrom.LeftTop(),
-			wobble->wobbliness, system_time());
+			wobble->wobbliness, now);
 		wobble->model.Release();
 		wobble->model.Zoomed();
 		wobble->model.Resize(frame);
 	} else {
-		wobble->model.SetTo(frame, window->Frame().LeftTop() + wobble->grab,
-			wobble->wobbliness, system_time());
+		BPoint moved = wobble->hasInitialOrigin
+			? (window->Frame().LeftTop() - wobble->initialOrigin) : B_ORIGIN;
+		BRect startFrame = frame;
+		if (moved != B_ORIGIN)
+			startFrame.OffsetBy(-moved.x, -moved.y);
+		wobble->model.SetTo(startFrame,
+			window->Frame().LeftTop() - moved + wobble->grab,
+			wobble->wobbliness, now);
+		if (moved != B_ORIGIN)
+			wobble->model.SetFrame(frame);
+		wobble->hasInitialOrigin = false;
 	}
 	wobble->flat = false;
 	_UpdateWobbleArea(wobble);

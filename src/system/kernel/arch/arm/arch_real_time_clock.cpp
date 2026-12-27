@@ -105,6 +105,8 @@ static spinlock sTegraRTCLock = B_SPINLOCK_INITIALIZER;
 static volatile uint8* sDVC;
 static bool sTPS6586xRead;	// only write it after a successful read
 static spinlock sDVCLock = B_SPINLOCK_INITIALIZER;
+static bool sResetPrepared;
+	// the supplies are set for the reset: no driver may change them anymore
 
 
 static inline volatile uint32*
@@ -300,6 +302,8 @@ arm_dvc_i2c_write(uint8 address, uint8 reg, const uint8* data, uint32 length)
 	memcpy(buffer + 1, data, length);
 
 	InterruptsSpinLocker locker(sDVCLock);
+	if (sResetPrepared)
+		return B_SHUTTING_DOWN;
 	return dvc_i2c_transfer(address, buffer, length + 1, false, false);
 }
 
@@ -532,11 +536,16 @@ arch_rtc_init(kernel_args *args, struct real_time_data *data)
 /*!	Before the chip is reset: the boot firmware runs the CPU at full speed
 	again, which a lowered CPU supply (a cpufreq module) may not carry, and a
 	reset of the chip leaves the power management IC as it is. Raises the
-	supplies to their nominal voltages, as Linux does before a restart.
+	supplies to their nominal voltages, as Linux does before a restart, and
+	refuses what a governor on another CPU would still write.
 */
 extern "C" void
 arm_tegra_prepare_reset(void)
 {
+	{
+		InterruptsSpinLocker locker(sDVCLock);
+		sResetPrepared = true;
+	}
 	if (sDVC != NULL && sTPS6586xRead)
 		tps6586x_set_nominal_voltages();
 }

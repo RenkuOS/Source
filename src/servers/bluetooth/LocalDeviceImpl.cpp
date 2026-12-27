@@ -14,13 +14,17 @@
 #include "bluetooth/HCI/btHCI_command.h"
 
 #include <bluetooth/bdaddrUtils.h>
+#include <bluetooth/DeviceClass.h>
 #include <bluetooth/bluetooth_error.h>
 #include <bluetooth/LinkKeyUtils.h>
 #include <bluetooth/HCI/btHCI_event.h>
 
 #include <PincodeWindow.h>
 
+#include "PairingConfirmationWindow.h"
+
 #include <Entry.h>
+#include <File.h>
 #include <FindDirectory.h>
 #include <stdio.h>
 #include <syslog.h>
@@ -359,6 +363,66 @@ LocalDeviceImpl::HandleUnexpectedEvent(struct hci_event_header* event)
 			EncryptChange(JumpEventHeader<struct hci_ev_encrypt_change>(event));
 			break;
 
+		// The controller asks for these whenever a device pairs or
+		// authenticates, also when it is the device that started it: they
+		// need an answer, or the device gives up and drops the link, also
+		// when no request of ours is waiting for them.
+		case HCI_EVENT_LINK_KEY_REQ:
+			LinkKeyRequested(
+				JumpEventHeader<struct hci_ev_link_key_req>(event), NULL);
+			break;
+
+		case HCI_EVENT_LINK_KEY_NOTIFY:
+			LinkKeyNotify(
+				JumpEventHeader<struct hci_ev_link_key_notify>(event), NULL);
+			break;
+
+		case HCI_EVENT_PIN_CODE_REQ:
+			PinCodeRequest(
+				JumpEventHeader<struct hci_ev_pin_code_req>(event), NULL);
+			break;
+
+		case HCI_EVENT_IO_CAPABILITY_REQUEST:
+			IOCapabilityRequest(
+				JumpEventHeader<struct hci_ev_io_capability_request>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_IO_CAPABILITY_RESPONSE:
+			IOCapabilityResponse(
+				JumpEventHeader<struct hci_ev_io_capability_response>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_USER_CONFIRMATION_REQUEST:
+			UserConfirmationRequest(
+				JumpEventHeader<struct hci_ev_user_confirmation_request>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_SIMPLE_PAIRING_COMPLETE:
+			SimplePairingComplete(
+				JumpEventHeader<struct hci_ev_simple_pairing_complete>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_AUTH_COMPLETE:
+			AuthComplete(JumpEventHeader<struct hci_ev_auth_complete>(event),
+				NULL);
+			break;
+
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_user_passkey_request>(event)->bdaddr,
+				NULL);
+			break;
+
+		case HCI_EVENT_OOB_DATA_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_oob_data_request>(event)->bdaddr,
+				NULL);
+			break;
+
 		default:
 			TRACE_BT("Couldn't handle the unexpected event with code: %x", event->ecode);
 			break;
@@ -501,6 +565,18 @@ LocalDeviceImpl::HandleExpectedRequest(struct hci_event_header* event,
 
 		case HCI_EVENT_PIN_CODE_REQ:
 			PinCodeRequest(JumpEventHeader<struct hci_ev_pin_code_req>(event), NULL);
+			break;
+
+		case HCI_EVENT_USER_PASSKEY_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_user_passkey_request>(event)->bdaddr,
+				request);
+			break;
+
+		case HCI_EVENT_OOB_DATA_REQUEST:
+			PairingDataRequest(event->ecode,
+				JumpEventHeader<struct hci_ev_oob_data_request>(event)->bdaddr,
+				request);
 			break;
 	}
 }
@@ -1016,6 +1092,8 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 		// place here all CC that just replies a uint8 status
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_SET_CONN_ENCRYPT):
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_CREATE_CONN_CANCEL):
+		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_USER_PASSKEY_NEG_REPLY):
+		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_REMOTE_OOB_DATA_NEG_REPLY):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE):
@@ -1467,10 +1545,13 @@ LocalDeviceImpl::RemoteNameRequestComplete(
 		bdaddrUtils::ToString(remotename->bdaddr).String(),
 		BluetoothError(remotename->status));
 
-	status_t status = request->SendReply(&reply);
-	if (status < B_OK)
-		printf("%s: Error sending reply to BMessage request: %s!\n",
-			__func__, strerror(status));
+	// RequestRemoteName() asks for it to keep the name, nobody waits
+	if (request->IsSourceWaiting()) {
+		status_t status = request->SendReply(&reply);
+		if (status < B_OK)
+			printf("%s: Error sending reply to BMessage request: %s!\n",
+				__func__, strerror(status));
+	}
 
 	// This request is not gonna be used anymore
 	ClearWantedEvent(request);
@@ -1767,6 +1848,125 @@ LocalDeviceImpl::SetConnectable(bool discoverable)
 	if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
 		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
 	free(command);
+}
+
+
+/*!	One step of the set-up of the controller. Secure Simple Pairing came
+	with Bluetooth 2.1 (LMP version 4), and its events have to be added to
+	the default event mask. libbluetooth's LocalDevice does the same when an
+	application uses the controller, but the controller refuses to turn on
+	simple pairing once a device is connected (Command Disallowed): it is
+	done here before the controller can be connected to.
+*/
+void
+LocalDeviceImpl::SetUpController(int32 step)
+{
+	if (step == kSetUpClassOfDevice) {
+		_WriteClassOfDevice();
+		return;
+	}
+
+	if (step == kSetUpReadVersion) {
+		size_t size;
+		void* command = buildReadLocalVersionInformation(&size);
+		if (command == NULL)
+			return;
+
+		BMessage* request = new BMessage;
+		request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_VERSION));
+		AddWantedEvent(request);
+		if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
+			ClearWantedEvent(request);
+		free(command);
+		return;
+	}
+
+	int8 lmpVersion;
+	if (fProperties->FindInt8("lmp_version", &lmpVersion) != B_OK
+		|| lmpVersion < 4) {
+		TRACE_BT("LocalDeviceImpl: %s: no simple pairing\n", __FUNCTION__);
+		return;
+	}
+
+	BMessage* request = new BMessage;
+	request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+
+	status_t status;
+	if (step == kSetUpEventMask) {
+		// the default of the version 2.0, and the IO capability request and
+		// response, user confirmation, passkey request, remote OOB data,
+		// pairing complete, extended inquiry result, passkey notification,
+		// keypress notification and remote host features events
+		BluetoothCommand<typed_command(hci_cp_set_event_mask)>
+			command(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
+		command->mask = B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK));
+		AddWantedEvent(request);
+		status = fHCIDelegate->IssueCommand(command.Data(), command.Size());
+	} else {
+		BluetoothCommand<typed_command(hci_cp_write_simple_pairing_mode)>
+			command(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE);
+		command->mode = 1;
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE));
+		AddWantedEvent(request);
+		status = fHCIDelegate->IssueCommand(command.Data(), command.Size());
+	}
+
+	if (status == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(request);
+	}
+}
+
+
+/*!	Tells what we are: the class chosen in the Bluetooth preferences, or a
+	laptop computer. The controller starts as an unknown device, which
+	devices show as such.
+*/
+void
+LocalDeviceImpl::_WriteClassOfDevice()
+{
+	// major class Computer, minor class Laptop, no service classes
+	uint32 record = 0x00010c;
+
+	BPath path;
+	BMessage settings;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
+		&& path.Append("Bluetooth_settings") == B_OK) {
+		BFile file(path.Path(), B_READ_ONLY);
+		const DeviceClass* stored;
+		ssize_t size;
+		if (file.InitCheck() == B_OK && settings.Unflatten(&file) == B_OK
+			&& settings.FindData("DeviceClass", B_RAW_TYPE,
+				(const void**)&stored, &size) == B_OK
+			&& size == sizeof(DeviceClass)) {
+			DeviceClass deviceClass = *stored;
+			if (!deviceClass.IsUnknownDeviceClass())
+				record = deviceClass.Record();
+		}
+	}
+
+	BluetoothCommand<typed_command(hci_write_dev_class)>
+		command(OGF_CONTROL_BASEBAND, OCF_WRITE_CLASS_OF_DEV);
+	command->dev_class[0] = record & 0xff;
+	command->dev_class[1] = (record >> 8) & 0xff;
+	command->dev_class[2] = (record >> 16) & 0xff;
+
+	BMessage* request = new BMessage;
+	request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+	request->AddInt16("opcodeExpected",
+		PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_WRITE_CLASS_OF_DEV));
+	AddWantedEvent(request);
+
+	TRACE_BT("LocalDeviceImpl: class of device %06" B_PRIx32 "\n", record);
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(request);
+	}
 }
 
 
@@ -2151,6 +2351,11 @@ LocalDeviceImpl::IOCapabilityResponse(struct hci_ev_io_capability_response* even
 	TRACE_BT("LocalDeviceImpl: %s for %s - Capability: 0x%02x, OOB: 0x%02x, Auth: 0x%02x\n",
 		__FUNCTION__, bdaddrUtils::ToString(event->bdaddr).String(), event->capability,
 		event->oob_data, event->authentication);
+
+	// it decides how the pairing is confirmed
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	if (rd != NULL)
+		rd->peer_io_capability = event->capability;
 }
 
 
@@ -2158,25 +2363,93 @@ void
 LocalDeviceImpl::UserConfirmationRequest(struct hci_ev_user_confirmation_request* event,
 	BMessage* request)
 {
-	size_t size;
-	void* command;
-
+	uint32 passkey = B_LENDIAN_TO_HOST_INT32(event->passkey);
 	TRACE_BT("LocalDeviceImpl: User Confirmation Request for %s (Passkey: %06" B_PRIu32 ")\n",
-		bdaddrUtils::ToString(event->bdaddr).String(), event->passkey);
+		bdaddrUtils::ToString(event->bdaddr).String(), passkey);
 
-	command = buildUserConfirmReply(event->bdaddr, &size);
+	// We tell DisplayYesNo. With a device that has neither display nor
+	// input, the association model is Just Works: there is no code to
+	// compare (Core specification, Vol 3, Part C, 5.2.2.6). It is accepted
+	// without asking only when we connected to the device, from the
+	// Bluetooth preferences or for its services: any device in range can
+	// claim to have no input and no display to pair with us unnoticed.
+	// Otherwise the user compares the codes, or for Just Works is asked.
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->bdaddr);
+	uint8 peerCapability = rd != NULL
+		? rd->peer_io_capability : kUnknownIOCapability;
+	bool justWorks = peerCapability == HCI_IO_CAP_NO_INPUT_NO_OUTPUT;
+	if (justWorks && rd != NULL && rd->outgoing) {
+		TRACE_BT("LocalDeviceImpl: Just Works pairing with %s, accepted\n",
+			bdaddrUtils::ToString(event->bdaddr).String());
+		UserConfirmationReply(event->bdaddr, true);
+		return;
+	}
 
+	PairingConfirmationWindow* window = new PairingConfirmationWindow(GetID(),
+		event->bdaddr, passkey,
+		rd != NULL ? rd->friendly_name.String() : NULL, !justWorks);
+	window->Show();
+}
+
+
+/*!	Tells the controller whether the user accepted the pairing with the
+	device at \a address.
+*/
+void
+LocalDeviceImpl::UserConfirmationReply(bdaddr_t address, bool accept)
+{
+	uint16 ocf = accept ? OCF_USER_CONFIRM_REPLY : OCF_USER_CONFIRM_NEG_REPLY;
+	BluetoothCommand<typed_command(hci_cp_user_confirm_reply)>
+		command(OGF_LINK_CONTROL, ocf);
+	bdaddrUtils::Copy(command->bdaddr, address);
 
 	BMessage* newrequest = new BMessage;
 	newrequest->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
-	newrequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_USER_CONFIRM_REPLY));
-
+	newrequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, ocf));
 	AddWantedEvent(newrequest);
 
-	if ((fHCIDelegate)->IssueCommand(command, size) == B_ERROR)
-		TRACE_BT("LocalDeviceImpl: Command issued error for reply %s\n", __FUNCTION__);
-	else
-		TRACE_BT("LocalDeviceImpl: Command issued in reply of  %s\n", __FUNCTION__);
+	if ((fHCIDelegate)->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(newrequest);
+	} else {
+		TRACE_BT("LocalDeviceImpl: %s pairing with %s\n",
+			accept ? "Accepted" : "Rejected",
+			bdaddrUtils::ToString(address).String());
+	}
+}
+
+
+/*!	A passkey to type in, or out of band data: we tell neither keyboard
+	(DisplayYesNo) nor OOB data in our IO capability, so we have none. The
+	negative reply ends the pairing at once instead of letting it time out.
+*/
+void
+LocalDeviceImpl::PairingDataRequest(uint8 eventCode, bdaddr_t address,
+	BMessage* request)
+{
+	bool passkey = eventCode == HCI_EVENT_USER_PASSKEY_REQUEST;
+	TRACE_BT("LocalDeviceImpl: %s request from %s: refused\n",
+		passkey ? "Passkey" : "OOB data",
+		bdaddrUtils::ToString(address).String());
+
+	uint16 ocf = passkey ? OCF_USER_PASSKEY_NEG_REPLY
+		: OCF_REMOTE_OOB_DATA_NEG_REPLY;
+	BluetoothCommand<typed_command(hci_cp_user_passkey_neg_reply)>
+		command(OGF_LINK_CONTROL, ocf);
+	bdaddrUtils::Copy(command->bdaddr, address);
+
+	BMessage* newrequest = new BMessage;
+	newrequest->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+	newrequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, ocf));
+	AddWantedEvent(newrequest);
+
+	if ((fHCIDelegate)->IssueCommand(command.Data(), command.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n", __FUNCTION__);
+		ClearWantedEvent(newrequest);
+	}
+
+	if (request != NULL)
+		ClearWantedEvent(request, eventCode);
 }
 
 

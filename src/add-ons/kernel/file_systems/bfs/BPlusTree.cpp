@@ -1020,7 +1020,9 @@ BPlusTree::RemovedFromTransaction()
 {
 	fInTransaction = false;
 
-	if (!fStream->GetVolume()->IsInitializing() && fStream != fStream->GetVolume()->IndicesNode())
+	if (!fStream->GetVolume()->IsInitializing()
+		&& fStream != fStream->GetVolume()->IndicesNode()
+		&& !fStream->IsVnodeGone())
 		put_vnode(fStream->GetVolume()->FSVolume(), fStream->ID());
 }
 

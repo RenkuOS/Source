@@ -65,4 +65,34 @@ present_next_deadline(int64_t now, int64_t flipTime, int64_t interval)
 }
 
 
+/*!	Computes the WaitForRetrace() timeout from the display refresh interval so
+	the compositor waits reliably for a real hardware VBlank (including 59.94 Hz
+	panels and IPC jitter) instead of spuriously timing out at 16.667 ms.
+*/
+static inline int64_t
+present_retrace_timeout(int64_t reportedInterval, int64_t fallbackInterval)
+{
+	int64_t interval = present_sanitize_interval(reportedInterval,
+		fallbackInterval);
+	int64_t timeout = interval * 2 + 4000;
+	if (timeout < 20000)
+		timeout = 20000;
+	if (timeout > 100000)
+		timeout = 100000;
+	return timeout;
+}
+
+
+/*!	Returns whether a compositor tick actually has work to present and should
+	wait for vertical retrace before presenting. Empty wakeups must not wait
+	on the retrace semaphore or they consume an idle token without submitting
+	a frame to replenish it.
+*/
+static inline bool
+present_should_wait_for_retrace(bool hasDesktopPresent, bool hasDirtyOverlays)
+{
+	return hasDesktopPresent || hasDirtyOverlays;
+}
+
+
 #endif	// PRESENT_PACING_H

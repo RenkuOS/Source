@@ -27,6 +27,7 @@ class TBBitmapTester : public TestCase
 
 		void BBitmap1();
 		void ArchiveChildren();
+		void BitsAlignment();
 
 		static Test* Suite();
 };

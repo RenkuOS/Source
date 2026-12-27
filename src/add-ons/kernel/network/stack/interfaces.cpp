@@ -628,7 +628,10 @@ Interface::AddressForRoute(net_domain* domain, const sockaddr* gateway)
 	if (domain->family == AF_INET) {
 		AddressList::Iterator iterator = fAddresses.GetIterator();
 		while (InterfaceAddress* address = iterator.Next()) {
-			if (address->domain != domain || !address->LocalIsDefined())
+			// An address that was unconfigured is 0.0.0.0, not undefined.
+			if (address->domain != domain || !address->LocalIsDefined()
+				|| domain->address_module->is_empty_address(address->local,
+					false))
 				continue;
 
 			if (gateway != NULL && gateway->sa_family == AF_INET
@@ -1885,12 +1888,44 @@ count_interfaces()
 status_t
 list_interfaces(int family, void* _buffer, size_t* bufferSize)
 {
-	RecursiveLocker locker(sLock);
+	// Snapshot the interface list first: copying an interface's address
+	// requires its lock (through FirstForFamily), and taking that lock
+	// while holding sLock inverts the order the address configuration
+	// paths use — add_interface_address() holds the interface lock while
+	// the IPv6 solicited-node multicast join looks the interface up
+	// through get_interface(), which needs sLock. The two orders
+	// deadlocked against each other when a router advertisement arrived
+	// while the desktop was listing interfaces. Referencing every
+	// interface under sLock and walking the snapshot without it breaks
+	// the cycle: sLock is never held while an interface lock is taken.
+	size_t count = 0;
+	Interface** interfaces = NULL;
+	{
+		RecursiveLocker locker(sLock);
+
+		InterfaceList::Iterator countIterator = sInterfaces.GetIterator();
+		while (countIterator.Next() != NULL)
+			count++;
+
+		if (count != 0) {
+			interfaces = (Interface**)malloc(count * sizeof(Interface*));
+			if (interfaces == NULL)
+				return B_NO_MEMORY;
+		}
+
+		size_t index = 0;
+		InterfaceList::Iterator iterator = sInterfaces.GetIterator();
+		while (Interface* interface = iterator.Next()) {
+			interface->AcquireReference();
+			interfaces[index++] = interface;
+		}
+	}
 
 	UserBuffer buffer(_buffer, *bufferSize);
 
-	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
-	while (Interface* interface = iterator.Next()) {
+	for (size_t i = 0; i < count; i++) {
+		Interface* interface = interfaces[i];
+
 		// Copy name
 		buffer.Push(interface->name, IF_NAMESIZE);
 
@@ -1919,8 +1954,16 @@ list_interfaces(int family, void* _buffer, size_t* bufferSize)
 		}
 
 		if (buffer.Status() != B_OK)
-			return buffer.Status();
+			break;
 	}
+
+	status_t status = buffer.Status();
+	for (size_t i = 0; i < count; i++)
+		interfaces[i]->ReleaseReference();
+	free(interfaces);
+
+	if (status != B_OK)
+		return status;
 
 	*bufferSize = buffer.BytesConsumed();
 	return B_OK;

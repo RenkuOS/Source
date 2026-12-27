@@ -9,6 +9,7 @@
 
 #include <DataIO.h>
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -221,6 +222,8 @@ BPositionIO::ReadAtExactly(off_t position, void* buffer, size_t size,
 	while (bytesRemaining > 0) {
 		ssize_t bytesRead = ReadAt(position, out, bytesRemaining);
 		if (bytesRead < 0) {
+			if (bytesRead == B_INTERRUPTED)
+				continue;
 			error = bytesRead;
 			break;
 		}
@@ -253,6 +256,8 @@ BPositionIO::WriteAtExactly(off_t position, const void* buffer, size_t size,
 	while (bytesRemaining > 0) {
 		ssize_t bytesWritten = WriteAt(position, in, bytesRemaining);
 		if (bytesWritten < 0) {
+			if (bytesWritten == B_INTERRUPTED)
+				continue;
 			error = bytesWritten;
 			break;
 		}
@@ -386,7 +391,7 @@ BMemoryIO::WriteAt(off_t pos, const void* buffer, size_t size)
 		memcpy(fBuffer + pos, buffer, sizeWritten);
 	}
 
-	if (pos + sizeWritten > (off_t)fLength)
+	if (sizeWritten > 0 && pos + sizeWritten > (off_t)fLength)
 		fLength = pos + sizeWritten;
 
 	return sizeWritten;
@@ -480,7 +485,7 @@ BMallocIO::~BMallocIO()
 ssize_t
 BMallocIO::ReadAt(off_t pos, void* buffer, size_t size)
 {
-	if (buffer == NULL)
+	if (buffer == NULL || pos < 0)
 		return B_BAD_VALUE;
 
 	ssize_t sizeRead = 0;
@@ -496,7 +501,10 @@ BMallocIO::ReadAt(off_t pos, void* buffer, size_t size)
 ssize_t
 BMallocIO::WriteAt(off_t pos, const void* buffer, size_t size)
 {
-	if (buffer == NULL)
+	if (buffer == NULL || pos < 0)
+		return B_BAD_VALUE;
+	// the new end must fit into the returned ssize_t and into memory
+	if (size > SSIZE_MAX || (uint64)pos + size > SSIZE_MAX)
 		return B_BAD_VALUE;
 
 	size_t newSize = max_c(pos + (off_t)size, (off_t)fLength);
@@ -567,8 +575,14 @@ BMallocIO::SetSize(off_t size)
 		}
 	}
 
-	if (error == B_OK)
+	if (error == B_OK) {
+		// Clear the data that was cut off, so growing again gives zeros
+		size_t end = min_c(fLength, fMallocSize);
+		if (size > 0 && (size_t)size < end)
+			memset(fData + size, 0, end - size);
+
 		fLength = size;
+	}
 
 	return error;
 }
