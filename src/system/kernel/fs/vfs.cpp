@@ -3671,6 +3671,47 @@ zero_iovecs(const iovec* vecs, size_t vecCount, size_t bytes)
 }
 
 
+/*!	Calls the read_pages() or write_pages() hook, or read() or write() if the
+	file system does not have it. That is the case for ramfs and udf, for
+	example.
+*/
+static status_t
+transfer_pages(struct vnode* vnode, void* cookie, off_t pos, const iovec* vecs,
+	size_t count, size_t* _numBytes, bool doWrite)
+{
+	if (doWrite && HAS_FS_CALL(vnode, write_pages)) {
+		return FS_CALL(vnode, write_pages, cookie, pos, vecs, count,
+			_numBytes);
+	}
+	if (!doWrite && HAS_FS_CALL(vnode, read_pages))
+		return FS_CALL(vnode, read_pages, cookie, pos, vecs, count, _numBytes);
+
+	size_t bytesLeft = *_numBytes;
+	*_numBytes = 0;
+
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		const size_t length = min_c(vecs[i].iov_len, bytesLeft);
+		if (length == 0)
+			continue;
+
+		size_t bytes = length;
+		status_t status = doWrite
+			? FS_CALL(vnode, write, cookie, pos, vecs[i].iov_base, &bytes)
+			: FS_CALL(vnode, read, cookie, pos, vecs[i].iov_base, &bytes);
+		if (status != B_OK)
+			return status;
+
+		*_numBytes += bytes;
+		if (bytes != length)
+			break;
+		pos += bytes;
+		bytesLeft -= bytes;
+	}
+
+	return B_OK;
+}
+
+
 /*!	Does the dirty work of combining the file_io_vecs with the iovecs
 	and calls the file system hooks to read/write the request to disk.
 */
@@ -3704,8 +3745,8 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 			size = numBytes;
 
 		if (fileVecs[0].offset >= 0) {
-			status = FS_CALL(vnode, read_pages, cookie, fileVecs[0].offset,
-				&vecs[vecIndex], vecCount - vecIndex, &size);
+			status = transfer_pages(vnode, cookie, fileVecs[0].offset,
+				&vecs[vecIndex], vecCount - vecIndex, &size, false);
 		} else {
 			// sparse read
 			zero_iovecs(&vecs[vecIndex], vecCount - vecIndex, size);
@@ -3804,12 +3845,9 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 					zero_iovecs(tempVecs, tempCount, bytes);
 					status = B_OK;
 				}
-			} else if (doWrite) {
-				status = FS_CALL(vnode, write_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
 			} else {
-				status = FS_CALL(vnode, read_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
+				status = transfer_pages(vnode, cookie, fileOffset, tempVecs,
+					tempCount, &bytes, doWrite);
 			}
 			if (status != B_OK)
 				return status;
