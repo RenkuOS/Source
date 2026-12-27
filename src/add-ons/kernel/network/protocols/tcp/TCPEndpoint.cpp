@@ -2115,6 +2115,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	}
 
 	if (fState == TIME_WAIT && (segment.flags & TCP_FLAG_FINISH) != 0
+		&& (segment.flags & TCP_FLAG_RESET) == 0
 		&& tcp_sequence(segment.sequence + buffer->size) < fReceiveNext) {
 		// Retransmitted FIN: its sequence number has already been consumed,
 		// so the duplicate trimming below would strip the flag unseen, and
@@ -3130,10 +3131,13 @@ TCPEndpoint::_SendQueued(bool force)
 			- tcp_options_length(segment);
 		uint32 segmentLength = min_c(length, segmentMaxSize);
 
-		if ((fSendNext + segmentLength) == fSendQueue.LastSequence() && !force) {
+		if ((fSendNext + segmentLength) == fSendQueue.LastSequence()) {
+			// The finish (or reset) marks the end of the stream and must be
+			// attached even on forced sends: the persist timer fires with
+			// force set, and would otherwise never deliver it at all.
 			if (state_needs_finish(fState))
 				segment.flags |= (fFlags & FLAG_USER_CLOSED) != 0 ? TCP_FLAG_RESET : TCP_FLAG_FINISH;
-			if (length > 0)
+			if (!force && length > 0)
 				segment.flags |= TCP_FLAG_PUSH;
 		}
 
@@ -3168,6 +3172,18 @@ TCPEndpoint::_SendQueued(bool force)
 		if (status != B_OK) {
 			_EnsureSendIsRetried();
 			return status;
+		}
+
+		if ((segment.flags & TCP_FLAG_RESET) != 0
+			&& (fFlags & FLAG_USER_CLOSED) != 0) {
+			// A reset needs no acknowledgement: once it is on the wire the
+			// connection is over. _Disconnect() already makes this transition
+			// when the close-time send succeeds; do it here for the retried
+			// send as well, or the finish state survives the reset and the
+			// retransmit machinery keeps regenerating it until the time-wait
+			// timer frees the endpoint.
+			fState = CLOSED;
+			T(State(this));
 		}
 
 		if (shouldStartRetransmitTimer) {
@@ -3352,8 +3368,16 @@ TCPEndpoint::_Acknowledged(tcp_segment_header& segment,
 		}
 	}
 
-	// if there is data left to be sent, send it now
-	if (sendQueued && fSendQueue.Used() > 0)
+	// if there is data left to be sent, send it now. Also send when a finish
+	// is still pending: the FIN consumes the sequence number right behind the
+	// queued data, so until it went out fSendMax cannot have advanced beyond
+	// the end of the queue. Without this, losing the close-time send while a
+	// retransmit timer was still running for data strands the connection: the
+	// final data acknowledgement cancels that timer, and nothing ever sends
+	// the FIN again.
+	if (sendQueued && (fSendQueue.Used() > 0
+			|| (state_needs_finish(fState)
+				&& fSendMax <= fSendQueue.LastSequence())))
 		_SendQueued();
 }
 
