@@ -129,10 +129,9 @@ HEICTranslator::DerivedIdentify(BPositionIO* source,
 	const translation_format* inFormat, BMessage* /*ioExtension*/,
 	translator_info* info, uint32 outType)
 {
-	if (outType != 0 && outType != B_TRANSLATOR_BITMAP
-		&& outType != HEIC_IMAGE_FORMAT) {
+	// writing HEIC needs a bitmap, which BaseTranslator identifies itself
+	if (outType != 0 && outType != B_TRANSLATOR_BITMAP)
 		return B_NO_TRANSLATOR;
-	}
 
 	// an ftyp box first, with one of the HEIC brands as major or
 	// compatible brand

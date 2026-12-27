@@ -624,7 +624,7 @@ IntraEncoder<P>::_CodeSlice(int qp)
 		try {
 			substreams = _EncodeWavefront(rows, cols, std::min(fThreads, rows));
 		} catch (const std::system_error&) {
-			// no thread could be started: code the picture on this one
+			// not every thread could be started: code the picture on this one
 			fWavefront = false;
 			_Reset(qp);
 		}
