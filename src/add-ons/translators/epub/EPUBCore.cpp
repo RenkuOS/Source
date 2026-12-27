@@ -86,6 +86,8 @@ public:
 			bool				SetTo(const uint8_t* data, size_t size);
 			Status				Read(const std::string& name,
 									std::string& contents);
+			bool				HasFile(const std::string& name) const
+									{ return fEntries.count(name) != 0; }
 
 private:
 			const uint8_t*		fData;
@@ -629,16 +631,20 @@ struct Element {
 const Element kElements[] = {
 	{ "address", 0, 1 }, { "article", 0, 2 }, { "aside", 0, 2 },
 	{ "b", kBold, 0 }, { "blockquote", 0, 2 }, { "body", 0, 2 },
-	{ "caption", 0, 1 }, { "code", kMonospace, 0 }, { "dd", 0, 1 },
-	{ "del", kStrikeout, 0 }, { "div", 0, 1 }, { "dl", 0, 2 }, { "dt", 0, 1 },
-	{ "em", kItalic, 0 }, { "figcaption", 0, 1 }, { "figure", 0, 2 },
-	{ "footer", 0, 2 }, { "h1", 0, 2 }, { "h2", 0, 2 }, { "h3", 0, 2 },
+	{ "caption", 0, 1 }, { "center", 0, 1 }, { "code", kMonospace, 0 },
+	{ "dd", 0, 1 }, { "del", kStrikeout, 0 }, { "details", 0, 2 },
+	{ "dialog", 0, 2 }, { "div", 0, 1 }, { "dl", 0, 2 }, { "dt", 0, 1 },
+	{ "em", kItalic, 0 }, { "fieldset", 0, 2 }, { "figcaption", 0, 1 },
+	{ "figure", 0, 2 }, { "footer", 0, 2 }, { "form", 0, 1 },
+	{ "h1", 0, 2 }, { "h2", 0, 2 }, { "h3", 0, 2 },
 	{ "h4", 0, 2 }, { "h5", 0, 2 }, { "h6", 0, 2 }, { "header", 0, 2 },
-	{ "hr", 0, 2 }, { "i", kItalic, 0 }, { "ins", kUnderline, 0 },
-	{ "kbd", kMonospace, 0 }, { "li", 0, 1 }, { "nav", 0, 2 }, { "ol", 0, 1 },
+	{ "hgroup", 0, 2 }, { "hr", 0, 2 }, { "i", kItalic, 0 },
+	{ "ins", kUnderline, 0 }, { "kbd", kMonospace, 0 }, { "legend", 0, 1 },
+	{ "li", 0, 1 }, { "main", 0, 2 }, { "nav", 0, 2 }, { "ol", 0, 1 },
 	{ "p", 0, 2 }, { "pre", kMonospace, 2 }, { "s", kStrikeout, 0 },
 	{ "samp", kMonospace, 0 }, { "section", 0, 2 },
-	{ "strike", kStrikeout, 0 }, { "strong", kBold, 0 }, { "table", 0, 2 },
+	{ "strike", kStrikeout, 0 }, { "strong", kBold, 0 }, { "summary", 0, 1 },
+	{ "table", 0, 2 },
 	{ "tr", 0, 1 }, { "tt", kMonospace, 0 }, { "u", kUnderline, 0 },
 	{ "ul", 0, 1 }
 };
@@ -723,7 +729,8 @@ WriteDocument(const std::string& source, Writer& writer)
 		}
 
 		if (name == "br") {
-			writer.AddLineBreak();
+			if (tag.opens)
+				writer.AddLineBreak();
 			continue;
 		}
 		if (name == "img" || name == "image") {
@@ -860,9 +867,9 @@ AddMetadata(const std::string& source, size_t position, const Tag& tag,
 		&& tag.name != "publisher" && tag.name != "language"
 		&& tag.name != "date")
 		return;
-	// EPUB 2 also has dates of other events, such as the last change.
+	// EPUB 2 can have the dates of several events.
 	std::string event = Attribute(tag, "event");
-	if (!event.empty() && event != "publication")
+	if (event == "modification")
 		return;
 
 	std::string raw = DecodeEntities(
@@ -881,7 +888,7 @@ AddMetadata(const std::string& source, size_t position, const Tag& tag,
 	std::string& target = metadata[tag.name];
 	if (value.empty() || target.size() + value.size() > kMaxMetadataSize)
 		return;
-	if (target.empty())
+	if (target.empty() || event == "publication")
 		target = value;
 	else if (isList)
 		target += ", " + value;
@@ -941,7 +948,10 @@ Read(const uint8_t* data, size_t size, std::string& text,
 	// Copy protection leaves the names readable. Books may encrypt only their
 	// fonts, so look at what is encrypted.
 	std::set<std::string> encrypted;
-	if (zip.Read("META-INF/encryption.xml", file) == kOk) {
+	if (zip.HasFile("META-INF/encryption.xml")) {
+		status = zip.Read("META-INF/encryption.xml", file);
+		if (status != kOk)
+			return status;
 		file = ToUTF8(file);
 		for (size_t position = 0; NextTag(file, position, tag);) {
 			if (tag.name == "cipherreference")

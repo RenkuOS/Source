@@ -197,6 +197,9 @@ TestText()
 		"11. a\n12. b\n0. c\n\n1. d\n\n1. f", "list numbers");
 	CheckText("<html><head><title>t</title><style>s</style><body><p>a</p>",
 		"a", "a head without an end tag");
+	CheckText("<p>a<br></br>b</p>", "a\nb", "a line break with an end tag");
+	CheckText("a<center>b</center>c<details><summary>d</summary>e</details>f",
+		"a\nb\nc\n\nd\ne\n\nf", "more blocks");
 	CheckText("<p>5 < 6, don't <3 <b>b</b><</p>", "5 < 6, don't <3 b<",
 		"a '<' that is not a tag");
 	CheckText("<pre>a\n  b\n\nc</pre>", "a\n  b\n\nc", "preformatted text");
@@ -327,10 +330,19 @@ TestInvalid()
 	Archive missing;
 	missing.Add("mimetype", "application/epub+zip", false);
 	missing.Add("META-INF/container.xml", "<rootfile full-path='b.opf'/>");
-	missing.Add("b.opf", "<item id='a' media-type='text/html' href='"
+	missing.Add("b.opf", "<dc:date opf:event='modification'>2020</dc:date>"
+		"<dc:date opf:event='creation'>1998</dc:date>"
+		"<item id='a' media-type='text/html' href='"
 		+ string(1000000, 'x') + "'/>" + spine);
 	Check(Read(missing.Data(), text, runs) == EPUBCore::kTooLarge,
 		"a missing document named many times");
+	Check(sMetadata["date"] == "1998", "a date of another event");
+
+	string protectedBook = MakeBook("<p>x</p>", "OPS/b% c.xhtml");
+	protectedBook[protectedBook.find("encryption.xml") + 20] ^= 0x55;
+	Check(Read(protectedBook, text, runs) == EPUBCore::kInvalid,
+		"a damaged list of what is encrypted");
+
 	string damagedBook = MakeBook("<p>x</p>");
 	damagedBook[damagedBook.find("End")] = 'e';
 	Check(Read(damagedBook, text, runs) == EPUBCore::kOk
