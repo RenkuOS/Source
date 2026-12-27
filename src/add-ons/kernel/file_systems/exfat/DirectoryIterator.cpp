@@ -303,7 +303,12 @@ DirectoryIterator::_GetNext(uint16* utf16Name, size_t* _codeUnitCount,
 			if (visitor != NULL)
 				visitor->VisitFile(fCurrent);
 		} else if (fCurrent->type == EXFAT_ENTRY_TYPE_FILEINFO) {
-			if (!inFile || fileInfoSeen || chunkCount <= 0)
+			if (!inFile) {
+				// The entries before this one were removed since the last
+				// call, and a new one that starts there reaches up to here.
+				continue;
+			}
+			if (fileInfoSeen || chunkCount <= 0)
 				return B_BAD_DATA;
 			chunkCount--;
 			expectedLength = (size_t)fCurrent->file_info.name_length;
@@ -316,6 +321,8 @@ DirectoryIterator::_GetNext(uint16* utf16Name, size_t* _codeUnitCount,
 			if (visitor != NULL)
 				visitor->VisitFileInfo(fCurrent);
 		} else if (fCurrent->type == EXFAT_ENTRY_TYPE_FILENAME) {
+			if (!inFile)
+				continue;
 			if (!fileInfoSeen || chunkCount <= 0 || nameIndex >= expectedLength)
 				return B_BAD_DATA;
 			chunkCount--;
@@ -426,6 +433,12 @@ DirectoryIterator::_NextEntry()
 	} else
 		fCurrent++;
 
+	if (fCurrent->type == 0) {
+		// Stay here: an entry can be added before the next call.
+		fCurrent = NULL;
+		return B_ENTRY_NOT_FOUND;
+	}
+
 	fOffset++;
-	return fCurrent->type == 0 ? B_ENTRY_NOT_FOUND : B_OK;
+	return B_OK;
 }
