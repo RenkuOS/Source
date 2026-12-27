@@ -461,6 +461,36 @@ Inode::InitDirectory(Transaction& transaction, Inode* parent)
 }
 
 
+/*!	Returns B_OK if the directory has no entries besides "." and "..", and
+	B_DIRECTORY_NOT_EMPTY if it has. The inode must be locked.
+*/
+status_t
+Inode::CheckEmpty()
+{
+	DirectoryIterator iterator(this);
+	status_t status = iterator.InitCheck();
+
+	while (status == B_OK) {
+		char name[EXT2_NAME_LENGTH + 1];
+		size_t length = sizeof(name);
+		ino_t id;
+
+		status = iterator.GetNext(name, &length, &id);
+		if (status != B_OK)
+			break;
+
+		bool isDot = length == 1 && name[0] == '.';
+		bool isDotDot = length == 2 && name[0] == '.' && name[1] == '.';
+		if (!isDot && !isDotDot)
+			return B_DIRECTORY_NOT_EMPTY;
+
+		status = iterator.Next();
+	}
+
+	return status == B_ENTRY_NOT_FOUND ? B_OK : status;
+}
+
+
 status_t
 Inode::Unlink(Transaction& transaction)
 {

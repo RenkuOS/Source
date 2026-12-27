@@ -889,6 +889,10 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 		if (status != B_OK)
 			return status;
 
+		// remove() relies on this error for directories
+		if (inode->IsDirectory())
+			return B_IS_A_DIRECTORY;
+
 		inode->WriteLockInTransaction(transaction);
 
 		status = inode->Unlink(transaction);
@@ -1029,6 +1033,16 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		if (existent->IsDirectory() != inode->IsDirectory()) {
 			return existent->IsDirectory() ? B_IS_A_DIRECTORY
 				: B_NOT_A_DIRECTORY;
+		}
+
+		// the directories are already locked
+		if (existent != oldDirectory && existent != newDirectory)
+			existent->WriteLockInTransaction(transaction);
+
+		if (existent->IsDirectory()) {
+			status = existent->CheckEmpty();
+			if (status != B_OK)
+				return status;
 		}
 
 		// TODO: Perhaps we have to revert this in case of error?
@@ -1395,7 +1409,14 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	if (!inode->IsDirectory())
+		return B_NOT_A_DIRECTORY;
+
 	inode->WriteLockInTransaction(transaction);
+
+	status = inode->CheckEmpty();
+	if (status != B_OK)
+		return status;
 
 	status = inode->Unlink(transaction);
 	if (status != B_OK)
