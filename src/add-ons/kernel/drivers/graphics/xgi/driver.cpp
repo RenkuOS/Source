@@ -143,6 +143,14 @@ struct DeviceInfo {
 	vuint8*		regs;
 	pci_info	pciInfo;
 	char		name[B_PATH_NAME_LENGTH];
+	/* Relocated I/O window (BAR2), kernel-private copy. The SharedInfo
+	 * fields of the same name live in an area the accelerant clones
+	 * B_READ_AREA | B_WRITE_AREA (see XGI_GET_PRIVATE_DATA) - any process
+	 * that can open this device can clone that area and overwrite them,
+	 * so xgi_pio_port_allowed() must check against this copy instead,
+	 * never against device->sharedInfo->ioBase/ioSize. */
+	uint16		ioBase;
+	uint16		ioSize;
 };
 
 static DeviceInfo		gDeviceInfo[MAX_DEVICES];
@@ -430,29 +438,6 @@ map_device(DeviceInfo& device)
 	shared.regsPCI = regsBase;
 	shared.regsSize = regsSize;
 
-	/* On some boards (confirmed on an XG20 integrated into an OEM
-	 * motherboard) BAR1 is enumerated correctly by the PCI bus manager but
-	 * never actually responds - every register, across the whole
-	 * aperture, reads back 0xFFFFFFFF regardless of chip state (PCI
-	 * command/power-management state, SR1E engine-enable, writes
-	 * immediately read back) - verified independently under another OS
-	 * reading the identical physical address, so this is a hardware/BIOS
-	 * POST limitation of that specific board, not something fixable here.
-	 * XGI_REG_CURSOR_CTRL (0x8500) and the queue hardware read pointer
-	 * (0x85C8) are both registers the refcode expects to read back as
-	 * sane, bounded values on working hardware, never all-ones - so a
-	 * passive read (no write, so this can't disturb a working chip) of
-	 * both is enough to detect a dead aperture and gate hardware
-	 * cursor/2D/overlay off cleanly instead of leaving them silently
-	 * broken. */
-	shared.regsResponsive = (*(vuint32*)(device.regs + 0x8500) != 0xFFFFFFFF)
-		|| (*(vuint32*)(device.regs + 0x85C8) != 0xFFFFFFFF);
-	if (!shared.regsResponsive) {
-		XGI_TRACE("map_device: BAR1 MMIO aperture is not responding - "
-			"hardware cursor, 2D acceleration and overlay will be "
-			"disabled\n");
-	}
-
 	shared.frameBufferArea = map_physical("xgi framebuffer", fbBase,
 		vramSize, B_ANY_KERNEL_BLOCK_ADDRESS | B_WRITE_COMBINING_MEMORY,
 		B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA,
@@ -472,10 +457,39 @@ map_device(DeviceInfo& device)
 
 	shared.frameBufferPCI = fbBase;
 	shared.frameBufferSize = vramSize;
-	shared.ioBase = pciInfo.u.h0.base_registers[2] & 0xFFFC;
-	shared.ioSize = pciInfo.u.h0.base_register_sizes[2];
+	device.ioBase = pciInfo.u.h0.base_registers[2] & 0xFFFC;
+	device.ioSize = pciInfo.u.h0.base_register_sizes[2];
+	shared.ioBase = device.ioBase;
+	shared.ioSize = device.ioSize;
 
 	init_command_queue(device, vramSize);
+
+	/* On some boards (confirmed on an XG20 integrated into an OEM
+	 * motherboard) BAR1 is enumerated correctly by the PCI bus manager but
+	 * never actually responds - every register, across the whole
+	 * aperture, reads back 0xFFFFFFFF regardless of chip state (PCI
+	 * command/power-management state, SR1E engine-enable, writes
+	 * immediately read back) - verified independently under another OS
+	 * reading the identical physical address, so this is a hardware/BIOS
+	 * POST limitation of that specific board, not something fixable here.
+	 * XGI_REG_CURSOR_CTRL (0x8500) and the queue hardware read pointer
+	 * (0x85C8) are both registers the refcode expects to read back as
+	 * sane, bounded values on working hardware, never all-ones - so a
+	 * passive read (no write, so this can't disturb a working chip) of
+	 * both is enough to detect a dead aperture and gate hardware
+	 * cursor/2D/overlay off cleanly instead of leaving them silently
+	 * broken. Must run after init_command_queue(): that call is what
+	 * enables the 0x85xx block in the first place (see the
+	 * SharedInfo::cmdQueue comment in DriverInterface.h) - probing it any
+	 * earlier reads 0xFFFFFFFF even on a perfectly healthy card and would
+	 * misdiagnose it as dead. */
+	shared.regsResponsive = (*(vuint32*)(device.regs + 0x8500) != 0xFFFFFFFF)
+		|| (*(vuint32*)(device.regs + 0x85C8) != 0xFFFFFFFF);
+	if (!shared.regsResponsive) {
+		XGI_TRACE("map_device: BAR1 MMIO aperture is not responding - "
+			"hardware cursor, 2D acceleration and overlay will be "
+			"disabled\n");
+	}
 
 	/* refcode places the cursor shape buffer directly below the command
 	 * queue (CursorOffset = cmdQueueOffset - VOLARI_CURSOR_SHAPE_SIZE,
@@ -828,8 +842,8 @@ xgi_pio_port_allowed(DeviceInfo* device, uint16 port)
 	if (port >= 0x3B0 && port <= 0x3DF)
 		return true;
 
-	uint16 ioBase = device->sharedInfo->ioBase;
-	uint16 ioSize = device->sharedInfo->ioSize;
+	uint16 ioBase = device->ioBase;
+	uint16 ioSize = device->ioSize;
 	if (ioSize != 0 && port >= ioBase && port < (uint32)ioBase + ioSize)
 		return true;
 
