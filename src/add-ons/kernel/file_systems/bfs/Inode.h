@@ -46,6 +46,7 @@ public:
 			rw_lock&			GapLock() { return fGapLock; }
 			ReadLocker			ReadLock() { return ReadLocker(fLock); }
 			void				WriteLockInTransaction(Transaction& transaction);
+			bool				IsVnodeGone() const { return fVnodeGone; }
 
 			// For fsync(): is the node open (a real fsync() always comes with
 			// an open descriptor), has file data been written to the device
@@ -321,6 +322,10 @@ private:
 
 			mutable recursive_lock fSmallDataLock;
 			SinglyLinkedList<AttributeIterator> fIterators;
+
+			bool				fVnodeGone;
+				// the VFS freed the vnode when publishing it failed, see
+				// InodeAllocator::Keep()
 };
 
 
