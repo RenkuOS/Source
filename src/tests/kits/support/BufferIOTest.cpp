@@ -228,6 +228,7 @@ public:
 			buffered.WriteAt(0, data, sizeof(data)));
 		CPPUNIT_ASSERT_EQUAL((off_t)B_NO_INIT, buffered.Seek(0, SEEK_SET));
 		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, buffered.SetSize(0));
+		CPPUNIT_ASSERT_EQUAL((off_t)B_NO_INIT, buffered.Position());
 	}
 
 	void Flush_ShortWrites_WritesEverything()
