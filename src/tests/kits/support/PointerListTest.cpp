@@ -109,6 +109,7 @@ public:
 	CPPUNIT_TEST(Lifecycle_AddAndRemove_InstancesMatch);
 	CPPUNIT_TEST(Owning_ConstructorAndClone_InstancesMatch);
 	CPPUNIT_TEST(OwningObjectList_Assign_InstancesMatch);
+	CPPUNIT_TEST(OwningObjectList_ReplaceWithSameItem_KeepsItem);
 	CPPUNIT_TEST(SortItems_RandomValues_IsSorted);
 	CPPUNIT_TEST(HSortItems_RandomValues_IsHSorted);
 	CPPUNIT_TEST(SortItems_WithState_IsSorted);
@@ -122,6 +123,7 @@ public:
 	void Lifecycle_AddAndRemove_InstancesMatch();
 	void Owning_ConstructorAndClone_InstancesMatch();
 	void OwningObjectList_Assign_InstancesMatch();
+	void OwningObjectList_ReplaceWithSameItem_KeepsItem();
 	void SortItems_RandomValues_IsSorted();
 	void HSortItems_RandomValues_IsHSorted();
 	void SortItems_WithState_IsSorted();
@@ -297,6 +299,30 @@ PointerListTest::OwningObjectList_Assign_InstancesMatch()
 		CPPUNIT_ASSERT_EQUAL(10, list.CountItems());
 		CPPUNIT_ASSERT(list.ItemAt(0) == first);
 		CPPUNIT_ASSERT_EQUAL(20, Item::GetNumberOfInstances() - numberOfInstances);
+	}
+	CPPUNIT_ASSERT_EQUAL(0, Item::GetNumberOfInstances() - numberOfInstances);
+}
+
+
+void
+PointerListTest::OwningObjectList_ReplaceWithSameItem_KeepsItem()
+{
+	int numberOfInstances = Item::GetNumberOfInstances();
+	{
+		BObjectList<Item, true> list;
+		list.AddItem(new Item(1));
+		list.AddItem(new Item(2));
+
+		// ReplaceItem() deleted the old item, which was the new one too,
+		// and kept a pointer to the deleted item.
+		CPPUNIT_ASSERT(list.ReplaceItem(0, list.ItemAt(0)));
+		CPPUNIT_ASSERT_EQUAL(2, Item::GetNumberOfInstances() - numberOfInstances);
+		CPPUNIT_ASSERT_EQUAL(1, list.ItemAt(0)->Value());
+
+		// replacing with another item still deletes the old one
+		CPPUNIT_ASSERT(list.ReplaceItem(1, new Item(3)));
+		CPPUNIT_ASSERT_EQUAL(2, Item::GetNumberOfInstances() - numberOfInstances);
+		CPPUNIT_ASSERT_EQUAL(3, list.ItemAt(1)->Value());
 	}
 	CPPUNIT_ASSERT_EQUAL(0, Item::GetNumberOfInstances() - numberOfInstances);
 }
