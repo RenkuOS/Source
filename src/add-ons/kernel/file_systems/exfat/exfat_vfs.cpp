@@ -261,13 +261,19 @@ create_entry(Volume* volume, Inode* directory, const char* name,
 		status_t status = get_vnode(volume->FSVolume(), directory->Parent(),
 			(void**)&grand.inode);
 		if (status != B_OK)
-			return status;
+			return directory->IsDeleted() ? B_ENTRY_NOT_FOUND : status;
 		grand.held = true;
 	}
 	exfat_node dir;
 	exfat_time time = current_time();
 	exfat_node created;
 	MutexLocker allocation(volume->AllocLock());
+	// a program can still be in a folder that another one removed
+	if (directory->IsDeleted()) {
+		allocation.Unlock();
+		release_parent(volume, &grand);
+		return B_ENTRY_NOT_FOUND;
+	}
 	if (grand.held)
 		fill_node(grand.inode, &grand.node, NULL);
 	fill_node(directory, &dir, grand.held ? &grand.node : NULL);
@@ -404,6 +410,8 @@ unlink_name(Volume* volume, Inode* directory, const char* name, bool directoryOn
 	if (status == B_OK) {
 		adopt(directory, &dir, grand.held ? grand.inode
 			: (directory->ID() != 1 ? volume->RootNode() : NULL));
+		// with the lock held, so that nothing is created in it anymore
+		inode->SetDeleted();
 	}
 	allocation.Unlock();
 	if (status == B_OK)
@@ -414,7 +422,6 @@ unlink_name(Volume* volume, Inode* directory, const char* name, bool directoryOn
 		return status;
 	}
 	volume->ForgetIno(id);
-	inode->SetDeleted();
 	notify_entry_removed(volume->ID(), directory->ID(), name, id);
 	remove_vnode(volume->FSVolume(), id);
 	put_vnode(volume->FSVolume(), id);
@@ -538,7 +545,8 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 			(void**)&toGrand.inode);
 		if (held != B_OK) {
 			release_parent(volume, &fromGrand);
-			return unlock_pair(first, second, held);
+			return unlock_pair(first, second,
+				toDir->IsDeleted() ? B_ENTRY_NOT_FOUND : held);
 		}
 		toGrand.held = true;
 	}
@@ -600,6 +608,23 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 			}
 		}
 	}
+	Inode* replaced = NULL;
+	if (status == B_OK && replace) {
+		/* Acquire dest vnode outside AllocLock to avoid VFS eviction deadlock.
+		   dirTo is kept stable by the write locks taken at the top of this
+		   function: all directory mutators (create, unlink, rmdir, rename)
+		   take that write lock, in-place child metadata updates never relocate
+		   entries, and get_vnode() only reads the entry set. */
+		allocation.Unlock();
+		status = get_vnode(volume->FSVolume(), destID, (void**)&replaced);
+		if (status != B_OK)
+			replaced = NULL;
+		allocation.Lock();
+	}
+	// From here on the lock stays held: toDir must not be removed, and a
+	// folder that is replaced must stay empty.
+	if (status == B_OK && toDir->IsDeleted())
+		status = B_ENTRY_NOT_FOUND;
 	exfat_time time = current_time();
 	exfat_node moved;
 	if (status == B_OK) {
@@ -610,28 +635,12 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 			dirTo, toName, &time, &moved);
 		note_disk(volume, status);
 	}
-	Inode* replaced = NULL;
 	if (status == B_OK && replace) {
-		/* Acquire dest vnode outside AllocLock to avoid VFS eviction deadlock.
-		   dirTo is kept stable by the write locks taken at the top of this
-		   function: all directory mutators (create, unlink, rmdir, rename)
-		   take that write lock, in-place child metadata updates never relocate
-		   entries, and get_vnode() only reads the entry set. */
-		allocation.Unlock();
-		if (get_vnode(volume->FSVolume(), destID, (void**)&replaced) != B_OK)
-			replaced = NULL;
-		allocation.Lock();
 		status = exfat_deactivate(volume->Store(), volume->Disk(), dirTo,
 			dest.entry_index, (uint32)dest.secondary_count + 1);
 		note_disk(volume, status);
-		if (status == B_OK && replaced != NULL)
+		if (status == B_OK)
 			replaced->SetDeleted();
-		else if (replaced != NULL) {
-			allocation.Unlock();
-			put_vnode(volume->FSVolume(), destID);
-			allocation.Lock();
-			replaced = NULL;
-		}
 	}
 	if (status == B_OK) {
 		adopt(fromDir, &fromNode, fromGrand.held ? fromGrand.inode
@@ -665,17 +674,11 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 		}
 	} else
 		allocation.Unlock();
-	if (status == B_OK && replace) {
-		if (replaced != NULL) {
+	if (replaced != NULL) {
+		if (status == B_OK)
 			remove_vnode(volume->FSVolume(), destID);
-			put_vnode(volume->FSVolume(), destID);
-		} else {
-			MutexLocker again(volume->AllocLock());
-			exfat_free_allocation(volume->Store(), volume->Disk(),
-				dest.first_cluster, dest.data_length, dest.flags);
-		}
-	} else if (replaced != NULL)
 		put_vnode(volume->FSVolume(), destID);
+	}
 	release_parent(volume, &fromGrand);
 	release_parent(volume, &toGrand);
 	if (status == B_OK) {
