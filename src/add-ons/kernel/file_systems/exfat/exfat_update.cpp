@@ -2124,10 +2124,11 @@ exfat_free_allocation(exfat_store* store, exfat_disk* disk, uint32 first,
 		uint32 next = 0;
 		if (index + 1 < count) {
 			status = fat_get(&job, cluster, &next);
-			if (status != B_OK || !cluster_ok(disk, next)) {
+			if (status != B_OK)
+				break;
+			if (!cluster_ok(disk, next)) {
 				disk->can_write = false;
-				if (status == B_OK)
-					status = B_BAD_DATA;
+				status = B_BAD_DATA;
 				break;
 			}
 		}
@@ -2252,9 +2253,11 @@ shrink_allocation(work* job, exfat_node* parent, exfat_node* node,
 		uint32 next = 0;
 		if (index + 1 < toFree) {
 			status = fat_get(job, cluster, &next);
-			if (status != B_OK || !cluster_ok(job->disk, next)) {
+			if (status != B_OK)
+				return status;
+			if (!cluster_ok(job->disk, next)) {
 				job->disk->can_write = false;
-				return status != B_OK ? status : B_BAD_DATA;
+				return B_BAD_DATA;
 			}
 		}
 		status = fat_set(job, cluster, 0);
