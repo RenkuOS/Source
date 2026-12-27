@@ -13,6 +13,7 @@
 #include "DesktopSettings.h"
 #include "DesktopSettingsPrivate.h"
 
+#include <Autolock.h>
 #include <Directory.h>
 #include <File.h>
 #include <FindDirectory.h>
@@ -66,6 +67,7 @@ unscaled_size(float size)
 DesktopSettingsPrivate::DesktopSettingsPrivate(server_read_only_memory* shared)
 	:
 	fFontSettingsLoadStatus(B_NO_INIT),
+	fAppearanceLock("desktop appearance settings"),
 	fShared(*shared)
 {
 	// if the on-disk settings are not complete, the defaults will be kept
@@ -642,12 +644,15 @@ DesktopSettingsPrivate::Save(uint32 mask)
 				settings.AddInt32(colorName, (const int32&)fShared.colors[i]);
 			}
 
-			settings.AddInt32("appearance mode", (int32)fAppearanceMode);
-			settings.AddColor("accent color", fAccentColor);
-			settings.AddUInt8("auto dark start",
-				fAppearanceSchedule.dark_start_hour);
-			settings.AddUInt8("auto dark end",
-				fAppearanceSchedule.dark_end_hour);
+			{
+				BAutolock locker(fAppearanceLock);
+				settings.AddInt32("appearance mode", (int32)fAppearanceMode);
+				settings.AddColor("accent color", fAccentColor);
+				settings.AddUInt8("auto dark start",
+					fAppearanceSchedule.dark_start_hour);
+				settings.AddUInt8("auto dark end",
+					fAppearanceSchedule.dark_end_hour);
+			}
 
 			BFile file;
 			status = file.SetTo(path.Path(), B_CREATE_FILE | B_ERASE_FILE
@@ -976,17 +981,20 @@ DesktopSettingsPrivate::SetAppearanceSettings(uint32 mask,
 	appearance_mode mode, rgb_color accent,
 	const appearance_schedule& schedule, bool save)
 {
-	if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskMode) != 0
-		&& BPrivate::AppearanceTheme::IsValidMode(mode)) {
-		fAppearanceMode = mode;
-	}
-	if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskAccent) != 0) {
-		accent.alpha = 255;
-		fAccentColor = accent;
-	}
-	if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskSchedule) != 0
-		&& BPrivate::AppearanceTheme::IsValidSchedule(schedule)) {
-		fAppearanceSchedule = schedule;
+	{
+		BAutolock locker(fAppearanceLock);
+		if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskMode) != 0
+			&& BPrivate::AppearanceTheme::IsValidMode(mode)) {
+			fAppearanceMode = mode;
+		}
+		if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskAccent) != 0) {
+			accent.alpha = 255;
+			fAccentColor = accent;
+		}
+		if ((mask & BPrivate::AppearanceTheme::kAppearanceMaskSchedule) != 0
+			&& BPrivate::AppearanceTheme::IsValidSchedule(schedule)) {
+			fAppearanceSchedule = schedule;
+		}
 	}
 	if (save)
 		Save(kAppearanceSettings);
@@ -997,6 +1005,7 @@ void
 DesktopSettingsPrivate::GetAppearanceSettings(appearance_mode* mode,
 	rgb_color* accent, appearance_schedule* schedule) const
 {
+	BAutolock locker(fAppearanceLock);
 	if (mode != NULL)
 		*mode = fAppearanceMode;
 	if (accent != NULL)
@@ -1558,7 +1567,7 @@ LockedDesktopSettings::SetShowAllDraggers(bool show)
 void
 LockedDesktopSettings::SetUIColors(const BMessage& colors, bool* changed)
 {
-	fSettings->SetUIColors(colors, &changed[0]);
+	fSettings->SetUIColors(colors, changed);
 }
 
 
