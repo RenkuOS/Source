@@ -1470,7 +1470,7 @@ BString::StartsWith(const char* string) const
 bool
 BString::StartsWith(const char* string, int32 length) const
 {
-	if (length > Length())
+	if (length < 0 || length > Length())
 		return false;
 
 	return memcmp(String(), string, length) == 0;
@@ -1494,7 +1494,7 @@ BString::IStartsWith(const char* string) const
 bool
 BString::IStartsWith(const char* string, int32 length) const
 {
-	if (length > Length() || length > (int32)strlen(safestr(string)))
+	if (length < 0 || length > Length() || length > (int32)strlen(safestr(string)))
 		return false;
 
 	return _IFindAfter(string, 0, length) == 0;
@@ -1519,7 +1519,7 @@ bool
 BString::EndsWith(const char* string, int32 length) const
 {
 	int32 offset = Length() - length;
-	if (offset < 0)
+	if (length < 0 || offset < 0)
 		return false;
 
 	return memcmp(String() + offset, string, length) == 0;
@@ -1544,7 +1544,7 @@ bool
 BString::IEndsWith(const char* string, int32 length) const
 {
 	int32 offset = Length() - length;
-	if (offset < 0)
+	if (length < 0 || offset < 0)
 		return false;
 
 	return _IFindBefore(string, Length(), length) == offset;
