@@ -877,6 +877,8 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	ObjectDeleter<DirectoryIterator> iteratorDeleter(directoryIterator);
+
 	ino_t id;
 	status = directoryIterator->FindEntry(name, &id);
 	if (status != B_OK)
@@ -1417,6 +1419,8 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	status = htree.Lookup(name, &directoryIterator);
 	if (status != B_OK)
 		return status;
+
+	ObjectDeleter<DirectoryIterator> iteratorDeleter(directoryIterator);
 
 	ino_t id;
 	status = directoryIterator->FindEntry(name, &id);
