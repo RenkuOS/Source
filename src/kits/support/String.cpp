@@ -521,7 +521,7 @@ BString::ScanWithFormat(const char* format, ...)
 int
 BString::ScanWithFormatVarArgs(const char* format, va_list args)
 {
-	return vsscanf(fPrivateData, format, args);
+	return vsscanf(String(), format, args);
 }
 
 
@@ -1844,7 +1844,7 @@ BString::IReplace(const char* replaceThis, const char* withThis,
 BString&
 BString::ReplaceSet(const char* setOfBytes, char with)
 {
-	if (!setOfBytes || strcspn(fPrivateData, setOfBytes) >= uint32(Length()))
+	if (!setOfBytes || strcspn(String(), setOfBytes) >= uint32(Length()))
 		return *this;
 
 	if (_MakeWritable() != B_OK)
@@ -1871,7 +1871,7 @@ BString&
 BString::ReplaceSet(const char* setOfBytes, const char* with)
 {
 	if (!setOfBytes || !with
-		|| strcspn(fPrivateData, setOfBytes) >= uint32(Length()))
+		|| strcspn(String(), setOfBytes) >= uint32(Length()))
 		return *this;
 
 	// delegate simple case
@@ -1966,10 +1966,10 @@ BString::operator[](int32 index)
 const char*
 BString::CharAt(int32 charIndex, int32* bytes) const
 {
-	int32 offset = UTF8CountBytes(fPrivateData, charIndex);
+	int32 offset = UTF8CountBytes(String(), charIndex);
 	if (bytes != NULL)
-		*bytes = UTF8NextCharLen(fPrivateData + offset);
-	return fPrivateData + offset;
+		*bytes = UTF8NextCharLen(String() + offset);
+	return String() + offset;
 }
 
 
@@ -2901,7 +2901,9 @@ BStringRef::operator char() const
 BStringRef&
 BStringRef::operator=(char c)
 {
-	fString._MakeWritable();
+	if (fString._MakeWritable() != B_OK)
+		return *this;
+
 	fString.fPrivateData[fPosition] = c;
 	return *this;
 }
@@ -2910,7 +2912,7 @@ BStringRef::operator=(char c)
 BStringRef&
 BStringRef::operator=(const BStringRef &rc)
 {
-	return operator=(rc.fString.fPrivateData[rc.fPosition]);
+	return operator=(char(rc));
 }
 
 
