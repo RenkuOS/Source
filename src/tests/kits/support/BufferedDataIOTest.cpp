@@ -83,6 +83,8 @@ class BufferedDataIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Write_ErrorWithFullBuffer_Returns);
 	CPPUNIT_TEST(Read_LargeAfterBuffered_ReturnsAllBytes);
 	CPPUNIT_TEST(Read_ErrorAfterBuffered_ReturnsBufferedBytes);
+	CPPUNIT_TEST(Read_AfterWrite_WritesPendingData);
+	CPPUNIT_TEST(Read_AfterWriteFlushError_ReturnsError);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -157,6 +159,45 @@ public:
 		CPPUNIT_ASSERT_EQUAL((ssize_t)502, buffered.Read(buffer, 1200));
 		CPPUNIT_ASSERT(memcmp(buffer, data + 10, 502) == 0);
 		CPPUNIT_ASSERT_EQUAL((ssize_t)B_IO_ERROR, buffered.Read(buffer, 100));
+	}
+
+	void Read_AfterWrite_WritesPendingData()
+	{
+		char data[100];
+		fill(data, sizeof(data));
+		BufferedDataIOTestStream stream(data, sizeof(data));
+		BBufferedDataIO buffered(stream, 512, false);
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.InitCheck());
+
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.Write("HELLO", 5));
+
+		// the read comes from the stream, and the write goes out first
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		CPPUNIT_ASSERT(memcmp(buffer, data, 10) == 0);
+		CPPUNIT_ASSERT_EQUAL((size_t)5, stream.WrittenLength());
+		CPPUNIT_ASSERT(memcmp(stream.Written(), "HELLO", 5) == 0);
+	}
+
+	void Read_AfterWriteFlushError_ReturnsError()
+	{
+		char data[100];
+		fill(data, sizeof(data));
+		BufferedDataIOTestStream stream(data, sizeof(data));
+		BBufferedDataIO buffered(stream, 512, false);
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.InitCheck());
+
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.Write("HELLO", 5));
+		stream.fWriteError = B_IO_ERROR;
+
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_IO_ERROR, buffered.Read(buffer, 10));
+
+		// the data is still there to be written
+		stream.fWriteError = B_OK;
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
+		CPPUNIT_ASSERT_EQUAL((size_t)5, stream.WrittenLength());
+		CPPUNIT_ASSERT(memcmp(stream.Written(), "HELLO", 5) == 0);
 	}
 };
 
