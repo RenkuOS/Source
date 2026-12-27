@@ -160,6 +160,9 @@ struct device_node : DoublyLinkedListLinkImpl<device_node> {
 
 			int32			Priority();
 
+			status_t		Suspend(int32 state);
+			void			Resume();
+
 			void			Dump(int32 level = 0);
 
 private:
@@ -206,6 +209,7 @@ enum node_flags {
 	NODE_FLAG_DEVICE_REMOVED		= 0x00020000,
 	NODE_FLAG_OBSOLETE_DRIVER		= 0x00040000,
 	NODE_FLAG_WAITING_FOR_DRIVER	= 0x00080000,
+	NODE_FLAG_SUSPENDED				= 0x00100000,
 
 	NODE_FLAG_PUBLIC_MASK			= 0x0000ffff
 };
@@ -2387,6 +2391,66 @@ device_node::Priority()
 }
 
 
+/*!	Suspends the drivers of this node's children, then this node's own
+	driver. Stops at the first driver that fails; the caller then resumes
+	the nodes that were suspended (see Resume()).
+	A driver takes part when it has a suspend() or a resume() hook; a missing
+	suspend() hook means there is nothing to do before the sleep.
+*/
+status_t
+device_node::Suspend(int32 state)
+{
+	NodeList::Iterator iterator = fChildren.GetIterator();
+	while (iterator.HasNext()) {
+		status_t status = iterator.Next()->Suspend(state);
+		if (status != B_OK)
+			return status;
+	}
+
+	if (!IsInitialized() || (fFlags & NODE_FLAG_DEVICE_REMOVED) != 0
+		|| (fDriver->suspend == NULL && fDriver->resume == NULL)) {
+		return B_OK;
+	}
+
+	dprintf("device_manager: suspend %s\n", ModuleName());
+	if (fDriver->suspend != NULL) {
+		status_t status = fDriver->suspend(fDriverData, state);
+		if (status != B_OK) {
+			dprintf("device_manager: %s failed to suspend: %s\n",
+				ModuleName(), strerror(status));
+			return status;
+		}
+	}
+
+	fFlags |= NODE_FLAG_SUSPENDED;
+	return B_OK;
+}
+
+
+/*!	Resumes this node's driver if Suspend() suspended it, then the drivers
+	of its children: a parent comes back before its children.
+*/
+void
+device_node::Resume()
+{
+	if ((fFlags & NODE_FLAG_SUSPENDED) != 0) {
+		fFlags &= ~NODE_FLAG_SUSPENDED;
+		dprintf("device_manager: resume %s\n", ModuleName());
+		if (fDriver->resume != NULL) {
+			status_t status = fDriver->resume(fDriverData);
+			if (status != B_OK) {
+				dprintf("device_manager: %s failed to resume: %s\n",
+					ModuleName(), strerror(status));
+			}
+		}
+	}
+
+	NodeList::Iterator iterator = fChildren.GetIterator();
+	while (iterator.HasNext())
+		iterator.Next()->Resume();
+}
+
+
 void
 device_node::Dump(int32 level)
 {
@@ -2468,6 +2532,112 @@ driver_module_info gDeviceGenericModule = {
 };
 
 
+//	#pragma mark - suspend to RAM
+
+
+namespace {
+
+struct sleep_device : DoublyLinkedListLinkImpl<sleep_device> {
+	const char*	name;
+	status_t	(*suspend)(void* cookie, int32 state);
+	status_t	(*resume)(void* cookie);
+	void*		cookie;
+	bool		suspended;
+	bool		platform;
+};
+
+typedef DoublyLinkedList<sleep_device> SleepDeviceList;
+
+} // unnamed namespace
+
+
+static SleepDeviceList sSleepDevices;
+static mutex sSleepDevicesLock = MUTEX_INITIALIZER("sleep devices");
+
+
+/*!	Resumes the devices outside the node tree that were suspended, in the
+	order they were registered. sSleepDevicesLock is held.
+*/
+static void
+resume_sleep_devices()
+{
+	SleepDeviceList::Iterator iterator = sSleepDevices.GetIterator();
+	while (sleep_device* device = iterator.Next()) {
+		if (!device->suspended || device->platform)
+			continue;
+
+		device->suspended = false;
+		dprintf("device_manager: resume %s\n", device->name);
+		if (device->resume != NULL) {
+			status_t status = device->resume(device->cookie);
+			if (status != B_OK) {
+				dprintf("device_manager: %s failed to resume: %s\n",
+					device->name, strerror(status));
+			}
+		}
+	}
+}
+
+
+status_t
+device_manager_register_sleep_device(const char* name,
+	status_t (*suspend)(void* cookie, int32 state),
+	status_t (*resume)(void* cookie), void* cookie)
+{
+	sleep_device* device = new(std::nothrow) sleep_device;
+	if (device == NULL)
+		return B_NO_MEMORY;
+
+	device->name = name;
+	device->suspend = suspend;
+	device->resume = resume;
+	device->cookie = cookie;
+	device->suspended = false;
+	device->platform = false;
+
+	MutexLocker _(sSleepDevicesLock);
+	sSleepDevices.Add(device);
+	return B_OK;
+}
+
+
+status_t
+device_manager_register_sleep_platform(const char* name, status_t (*resume)(void*),
+	void* cookie)
+{
+	sleep_device* device = new(std::nothrow) sleep_device;
+	if (device == NULL)
+		return B_NO_MEMORY;
+
+	device->name = name;
+	device->suspend = NULL;
+	device->resume = resume;
+	device->cookie = cookie;
+	device->suspended = false;
+	device->platform = true;
+
+	MutexLocker _(sSleepDevicesLock);
+	sSleepDevices.Add(device);
+	return B_OK;
+}
+
+
+void
+device_manager_unregister_sleep_device(void* cookie)
+{
+	MutexLocker _(sSleepDevicesLock);
+
+	SleepDeviceList::Iterator iterator = sSleepDevices.GetIterator();
+	while (sleep_device* device = iterator.Next()) {
+		if (device->cookie == cookie) {
+			iterator.Remove();
+			delete device;
+			return;
+		}
+	}
+}
+
+
 //	#pragma mark - private kernel API
 
 
@@ -2522,6 +2692,83 @@ device_manager_init_post_modules(struct kernel_args* args)
 {
 	RecursiveLocker _(sLock);
 	return sRootNode->Reprobe();
+}
+
+
+/*!	Suspends every device before a suspend to RAM: first the devices
+	outside the node tree (device_manager_register_sleep_device()), the last one
+	registered first, then the node tree, children before their parents.
+	If a driver fails, the devices suspended so far are resumed, and its
+	error is returned.
+	On success, the device manager stays locked until
+	device_manager_resume(), so that the tree does not change in between.
+*/
+status_t
+device_manager_suspend(int32 state)
+{
+	recursive_lock_lock(&sLock);
+	mutex_lock(&sSleepDevicesLock);
+
+	status_t status = B_OK;
+	SleepDeviceList::ReverseIterator iterator
+		= sSleepDevices.GetReverseIterator();
+	while (sleep_device* device = iterator.Next()) {
+		if (device->platform)
+			continue;
+
+		dprintf("device_manager: suspend %s\n", device->name);
+		if (device->suspend != NULL)
+			status = device->suspend(device->cookie, state);
+		if (status != B_OK) {
+			dprintf("device_manager: %s failed to suspend: %s\n",
+				device->name, strerror(status));
+			break;
+		}
+		device->suspended = true;
+	}
+
+	if (status == B_OK) {
+		status = sRootNode->Suspend(state);
+		if (status != B_OK)
+			sRootNode->Resume();
+	}
+
+	if (status != B_OK) {
+		resume_sleep_devices();
+		mutex_unlock(&sSleepDevicesLock);
+		recursive_lock_unlock(&sLock);
+	}
+
+	return status;
+}
+
+
+/*!	Resumes what device_manager_suspend() suspended, in the reverse order:
+	the node tree, parents before their children, then the devices outside
+	the tree.
+*/
+void
+device_manager_resume()
+{
+	// The platform state the drivers rely on comes back first.
+	SleepDeviceList::Iterator iterator = sSleepDevices.GetIterator();
+	while (sleep_device* device = iterator.Next()) {
+		if (!device->platform)
+			continue;
+
+		dprintf("device_manager: resume %s\n", device->name);
+		status_t status = device->resume(device->cookie);
+		if (status != B_OK) {
+			dprintf("device_manager: %s failed to resume: %s\n",
+				device->name, strerror(status));
+		}
+	}
+
+	sRootNode->Resume();
+	resume_sleep_devices();
+
+	mutex_unlock(&sSleepDevicesLock);
+	recursive_lock_unlock(&sLock);
 }
 
 
