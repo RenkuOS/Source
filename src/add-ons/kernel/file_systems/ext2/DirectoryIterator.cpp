@@ -380,6 +380,7 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 
 		if (fDisplacement == maxSize) {
 			previousEntry->SetInodeID(0);
+			fDirectory->SetDirEntryChecksum(block);
 			fDisplacement = 0;
 			return B_OK;
 		} else if (fDisplacement > maxSize) {
