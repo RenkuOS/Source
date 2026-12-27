@@ -65,7 +65,9 @@ int32 device_manager_wakeup_events(void);
 	interrupts, registers a resume hook with
 	device_manager_register_sleep_platform(). It runs before any driver
 	resumes, also after an aborted sleep, when nothing may have been lost;
-	it must be harmless then. */
+	it must be harmless then. As the disks aren't back yet, it must not wait
+	for anything that disk I/O can hold, such as the module lock that
+	get_module() takes. */
 status_t device_manager_suspend(int32 state);
 void device_manager_resume(void);
 
