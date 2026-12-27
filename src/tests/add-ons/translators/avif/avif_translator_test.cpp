@@ -194,7 +194,8 @@ check_saving(const char* name, color_space colors, int32 pixelFormat,
 static void
 test_saving()
 {
-	// the default settings first, as the others stay
+	// The default settings first, as the others stay. These are only the
+	// defaults if no settings of the translator were saved before.
 	check_saving("save with the default settings", B_RGB32, 0, -1, 2);
 	check_saving("save transparency", B_RGBA32, 1, 80, 2);
 	check_saving("save gray", B_GRAY8, 1, 80, 2);
