@@ -1035,6 +1035,18 @@ device_range(int fd, bool write, off_t offset, void* buffer, size_t length)
 }
 
 
+// The page hooks get the buffer of the program when the file cache is disabled
+// or memory is low.
+static status_t
+copy_buffer(void* to, const void* from, size_t bytes)
+{
+	if (IS_USER_ADDRESS(to) || IS_USER_ADDRESS(from))
+		return user_memcpy(to, from, bytes);
+	memcpy(to, from, bytes);
+	return B_OK;
+}
+
+
 // the most one pass of exfat_device_transfer() moves
 static const size_t kMaxTransfer = 256 * 1024;
 
@@ -1142,14 +1154,16 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 				break;
 		}
 		if (write) {
-			memcpy(bounce + skip, dest, piece);
-			status = device_range(volume->Device(), true, sector, bounce,
-				bsize);
+			status = copy_buffer(bounce + skip, dest, piece);
+			if (status == B_OK) {
+				status = device_range(volume->Device(), true, sector, bounce,
+					bsize);
+			}
 		} else {
 			status = device_range(volume->Device(), false, sector, bounce,
 				bsize);
 			if (status == B_OK)
-				memcpy(dest, bounce + skip, piece);
+				status = copy_buffer(dest, bounce + skip, piece);
 		}
 		if (status != B_OK)
 			break;
@@ -1309,7 +1323,7 @@ exfat_sync_volume(fs_volume* _volume)
 }
 
 
-void
+status_t
 exfat_zero_past_valid(Inode* inode, off_t pos, const iovec* vecs, size_t count,
 	size_t bytes)
 {
@@ -1317,7 +1331,7 @@ exfat_zero_past_valid(Inode* inode, off_t pos, const iovec* vecs, size_t count,
 	size_t skip = 0;
 	if (pos < valid) {
 		if (pos + (off_t)bytes <= valid)
-			return;
+			return B_OK;
 		skip = (size_t)(valid - pos);
 	}
 	size_t left = bytes - skip;
@@ -1337,9 +1351,16 @@ exfat_zero_past_valid(Inode* inode, off_t pos, const iovec* vecs, size_t count,
 	while (index < count && left > 0) {
 		size_t room = vecs[index].iov_len - offset;
 		size_t piece = room < left ? room : left;
-		memset((uint8*)vecs[index].iov_base + offset, 0, piece);
+		uint8* buffer = (uint8*)vecs[index].iov_base + offset;
+		if (IS_USER_ADDRESS(buffer)) {
+			status_t status = user_memset(buffer, 0, piece);
+			if (status != B_OK)
+				return status;
+		} else
+			memset(buffer, 0, piece);
 		left -= piece;
 		offset = 0;
 		index++;
 	}
+	return B_OK;
 }

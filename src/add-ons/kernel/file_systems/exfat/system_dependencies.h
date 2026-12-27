@@ -14,6 +14,9 @@
 
 #include <util/SplayTree.h>
 
+// the fs_shell has no userland
+#define IS_USER_ADDRESS(x)	false
+
 #else // !FS_SHELL
 
 #include <AutoDeleter.h>

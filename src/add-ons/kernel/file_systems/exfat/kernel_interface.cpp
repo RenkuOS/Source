@@ -58,7 +58,7 @@ status_t	exfat_commit(fs_volume* volume, fs_vnode* vnode);
 status_t	exfat_fsync(fs_volume* volume, fs_vnode* vnode, bool dataOnly);
 status_t	exfat_sync_volume(fs_volume* volume);
 status_t	exfat_set_file_size(Inode* inode, off_t size);
-void		exfat_zero_past_valid(Inode* inode, off_t pos, const iovec* vecs,
+status_t	exfat_zero_past_valid(Inode* inode, off_t pos, const iovec* vecs,
 				size_t count, size_t bytes);
 
 
@@ -306,7 +306,7 @@ exfat_read_pages(fs_volume* _volume, fs_vnode* _node, void*,
 		&bytes, false);
 	if (status == B_OK) {
 		*_numBytes = bytes;
-		exfat_zero_past_valid(inode, start, vecs, count, bytes);
+		status = exfat_zero_past_valid(inode, start, vecs, count, bytes);
 	}
 	inode->ReadUnlock();
 	return status;
