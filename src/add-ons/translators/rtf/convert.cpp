@@ -196,6 +196,14 @@ process_command(conversion_context &context, RTF::Command *command,
 		// escaped character
 		return write_text(context, name, target);
 	}
+	if (!strcmp(name, "~")) {
+		// non-breaking space
+		return write_unicode_char(context, 0xa0, target);
+	}
+	if (!strcmp(name, "_")) {
+		// non-breaking hyphen
+		return write_unicode_char(context, 0x2011, target);
+	}
 	if (!strcmp(name, "'")) {
 		return write_unicode_char(context, command->Option(), target);
 	}
