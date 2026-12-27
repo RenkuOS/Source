@@ -12,6 +12,7 @@ UnitTestLib libsupporttest.so
 		Base64Test.cpp
 
 		BlockCacheExerciseTest.cpp
+		BlockCacheTest.cpp
 		BlockCacheConcurrencyTest.cpp
 		BufferIOTest.cpp
 		ByteOrderTest.cpp
