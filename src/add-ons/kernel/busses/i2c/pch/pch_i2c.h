@@ -118,8 +118,10 @@ typedef struct {
 	uint32 masterConfig;
 
 	// transfer
+	// The caller owns busy through cleanup. The IRQ only reports completion.
 	int32	busy;
-	ConditionVariable wait_read, wait_write, wait_busy;
+	int32	stopped;
+	ConditionVariable wait_read, wait_busy;
 	spinlock intr_mask_lock;	// serializes the writes of IC_INTR_MASK
 	i2c_op	op;
 	void*	buffer;
