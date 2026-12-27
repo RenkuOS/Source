@@ -17,8 +17,11 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+
+#include <OS.h>
 
 
 static const size_t kFileSize = 1000000;
@@ -326,7 +329,7 @@ keep_renaming(void*)
 static void
 test_write_while_renaming()
 {
-	int fd = open("moving", O_CREAT | O_WRONLY, 0644);
+	int fd = open("moving", O_CREAT | O_RDWR, 0644);
 	pthread_t thread;
 	sStop = false;
 	pthread_create(&thread, NULL, keep_renaming, NULL);
@@ -336,11 +339,220 @@ test_write_while_renaming()
 		if (pwrite(fd, "data", 4, i * 4) != 4 || fsync(fd) != 0)
 			failed++;
 	}
+	printf("  %d writes failed\n", failed);
+	check(failed == 0, "write to a file while it is renamed");
+
+	// without fsync(), so that the data is only in the file cache
+	const int kPages = 1000;
+	int page[1024];
+	int written = 0;
+	int lost = 0;
+	bool ok = true;
+	end = time(NULL) + 10;
+	while (ok && time(NULL) < end) {
+		ok = ftruncate(fd, 0) == 0;
+		for (int i = 0; ok && i < kPages; i++) {
+			for (int k = 0; k < 1024; k++)
+				page[k] = written + i + 1;
+			ok = pwrite(fd, page, sizeof(page), (off_t)i * sizeof(page))
+				== (ssize_t)sizeof(page);
+		}
+		for (int i = 0; ok && i < kPages; i++) {
+			ok = pread(fd, page, sizeof(page), (off_t)i * sizeof(page))
+				== (ssize_t)sizeof(page);
+			if (page[0] != written + i + 1 || page[1023] != written + i + 1)
+				lost++;
+		}
+		written += kPages;
+	}
 	sStop = true;
 	pthread_join(thread, NULL);
 	close(fd);
-	printf("  %d writes failed\n", failed);
-	check(failed == 0, "write to a file while it is renamed");
+	printf("  %d of %d writes lost\n", lost, written);
+	check(ok && lost == 0,
+		"nothing is lost if a file is renamed while it grows");
+}
+
+
+static void
+test_names()
+{
+	struct stat st;
+	errno = 0;
+	bool ok = stat("*.jpg", &st) != 0 && errno == ENOENT;
+	errno = 0;
+	ok = ok && stat("a:b", &st) != 0 && errno == ENOENT;
+	check(ok, "a name that is not allowed is not found");
+	errno = 0;
+	check(open("a:b", O_CREAT | O_WRONLY, 0644) < 0 && errno == EINVAL,
+		"a name that is not allowed cannot be created");
+}
+
+
+// Reads the rest of a folder; false if that fails.
+static bool
+read_rest(DIR* directory, int* count)
+{
+	errno = 0;
+	for (*count = 0; *count < 100000; (*count)++) {
+		if (readdir(directory) == NULL)
+			return errno == 0;
+	}
+	return false;
+}
+
+
+static void
+test_list_while_changing()
+{
+	int count;
+	bool ok = mkdir("list", 0755) == 0 && create_file("list/first");
+	DIR* directory = opendir("list");
+	ok = ok && directory != NULL && read_rest(directory, &count);
+	for (int i = 0; ok && i < 10; i++) {
+		char path[64];
+		sprintf(path, "list/another file with a longer name %d", i);
+		ok = create_file(path) && read_rest(directory, &count);
+	}
+	check(ok, "read on at the end of a folder after a file is created");
+	closedir(directory);
+
+	// give all files a longer name while they are listed
+	ok = mkdir("rename", 0755) == 0;
+	char from[300];
+	char to[300];
+	for (int i = 0; ok && i < 50; i++) {
+		sprintf(from, "rename/%d", i);
+		ok = create_file(from);
+	}
+	directory = opendir("rename");
+	errno = 0;
+	count = 0;
+	while (struct dirent* entry = readdir(directory)) {
+		if (strlen(entry->d_name) < 4 && entry->d_name[0] != '.') {
+			sprintf(from, "rename/%s", entry->d_name);
+			sprintf(to, "rename/a much longer name for the file %s",
+				entry->d_name);
+			ok = rename(from, to) == 0 && ok;
+		}
+		if (++count > 100000)
+			break;
+		errno = 0;
+	}
+	int error = errno;
+	closedir(directory);
+	printf("  %d entries, %s\n", count, strerror(error));
+	check(ok && error == 0 && count <= 100000,
+		"rename the files of a folder while it is listed");
+}
+
+
+static void
+test_deleted_file(char* expected)
+{
+	bool ok = mkdir("gone", 0755) == 0;
+	int fd = open("gone/file", O_CREAT | O_RDWR, 0644);
+	ok = ok && fd >= 0 && write(fd, "data", 4) == 4
+		&& unlink("gone/file") == 0 && rmdir("gone") == 0;
+	memset(expected, 'x', kFileSize);
+	ok = ok && pwrite(fd, expected, kFileSize, 0) == (ssize_t)kFileSize
+		&& ftruncate(fd, 300000) == 0 && ftruncate(fd, 600000) == 0;
+	memset(expected + 300000, 0, 300000);
+	char* data = (char*)malloc(kFileSize);
+	ok = ok && pread(fd, data, kFileSize, 0) == 600000
+		&& memcmp(data, expected, 600000) == 0;
+	free(data);
+	close(fd);
+	check(ok, "write to a deleted file after its folder is gone");
+}
+
+
+static bigtime_t sLongest;
+
+static void*
+keep_stating(void* path)
+{
+	while (!sStop) {
+		bigtime_t start = system_time();
+		exists((const char*)path);
+		sLongest = max_c(sLongest, system_time() - start);
+		usleep(1000);
+	}
+	return NULL;
+}
+
+
+static void
+test_large_gap()
+{
+	struct statvfs info;
+	statvfs(".", &info);
+	off_t gap = min_c((off_t)info.f_bavail * info.f_frsize / 2,
+		(off_t)150000000) + 1;
+	int fd = open("gap", O_CREAT | O_RDWR, 0644);
+	pthread_t thread;
+	sStop = false;
+	sLongest = 0;
+	pthread_create(&thread, NULL, keep_stating, (void*)"gap");
+	bigtime_t start = system_time();
+	bool ok = write(fd, "x", 1) == 1 && ftruncate(fd, gap + 1) == 0
+		&& pwrite(fd, "y", 1, gap) == 1;
+	bigtime_t took = system_time() - start;
+	sStop = true;
+	pthread_join(thread, NULL);
+	printf("  gap of %d MB: %d ms, longest stat %d ms\n",
+		(int)(gap / 1000000), (int)(took / 1000), (int)(sLongest / 1000));
+	check(ok && (took < 200000 || sLongest < took / 2),
+		"stat does not wait until a gap is zeroed");
+	close(fd);
+	unlink("gap");
+}
+
+
+static void*
+touch_pages(void* map)
+{
+	// against the direction of the write, and at different times
+	volatile char* pages = (volatile char*)map;
+	usleep(rand() % 3000);
+	for (int at = (int)(kFileSize - 1); at > 0; at -= 4096)
+		pages[at];
+	return NULL;
+}
+
+
+// The buffer is a mapping of the file itself. If this goes wrong, it hangs.
+static void
+test_uncached_from_mapping(char* expected)
+{
+	memset(expected, 'm', kFileSize);
+	char* data = (char*)malloc(kFileSize);
+	bool ok = true;
+	int rounds = 0;
+	for (time_t end = time(NULL) + 5; ok && time(NULL) < end; rounds++) {
+		int fd = open("self", O_CREAT | O_RDWR | O_NOCACHE, 0644);
+		ok = write(fd, expected, kFileSize) == (ssize_t)kFileSize;
+		char* map = (char*)mmap(NULL, kFileSize, PROT_READ | PROT_WRITE,
+			MAP_SHARED, fd, 0);
+		if (map == MAP_FAILED) {
+			ok = false;
+			break;
+		}
+		pthread_t thread;
+		pthread_create(&thread, NULL, touch_pages, map);
+		ok = ok && pwrite(fd, map, kFileSize, kFileSize + 1)
+			== (ssize_t)kFileSize;
+		pthread_join(thread, NULL);
+		ok = ok && pread(fd, data, kFileSize, kFileSize + 1)
+				== (ssize_t)kFileSize
+			&& memcmp(data, expected, kFileSize) == 0;
+		munmap(map, kFileSize);
+		close(fd);
+		unlink("self");
+	}
+	free(data);
+	printf("  %d rounds\n", rounds);
+	check(ok, "write a mapping of a file to the file, without the cache");
 }
 
 
@@ -406,6 +618,11 @@ main(int argc, char** argv)
 	test_uncached(expected);
 	test_write_while_renaming();
 	test_lookup_while_writing();
+	test_names();
+	test_list_while_changing();
+	test_deleted_file(expected);
+	test_large_gap();
+	test_uncached_from_mapping(expected);
 	test_removed_folder();
 	free(expected);
 
