@@ -6,8 +6,9 @@
 
 // Has several threads load and delete fonts at once, each with font managers of
 // its own, like the applications that app_server runs a thread for. All of them
-// share one FreeType library. If its list of open faces gets mixed up, this
-// crashes sooner or later; run it with libroot_debug.so to make it sooner.
+// share one FreeType library and the glyph cache. If the library's list of open
+// faces gets mixed up, this crashes sooner or later; run it with
+// libroot_debug.so to make it sooner.
 //
 // Usage: font_threads_test [seconds] [threads]
 
@@ -22,6 +23,7 @@
 #include "AppFontManager.h"
 #include "FontManager.h"
 #include "FontStyle.h"
+#include "ServerFont.h"
 
 
 extern FT_Library gFreeTypeLibrary;
@@ -31,12 +33,15 @@ static const char* const kFonts[] = {
 	"/boot/system/data/fonts/ttfonts/NotoSansMono-Regular.ttf"
 };
 static const int32 kFontCount = sizeof(kFonts) / sizeof(kFonts[0]);
+static const char* const kText = "Will it fit?";
 static const int32 kMaxThreads = 64;
 
 static void* sFontData[kFontCount];
 static off_t sFontSize[kFontCount];
+static float sExpected[kFontCount];
 static bigtime_t sEnd;
 static int32 sManagers;
+static int32 sWrongWidths;
 
 
 static void
@@ -48,8 +53,9 @@ fail(const char* what)
 }
 
 
-// Loads a font like ServerApp does for AS_ADD_FONT_MEMORY.
-static void
+// Loads a font like ServerApp does for AS_ADD_FONT_MEMORY, and returns the width
+// of a text in it.
+static float
 add_font(AppFontManager& manager, int32 index, uint16& family, uint16& style)
 {
 	FT_Byte* data = (FT_Byte*)malloc(sFontSize[index]);
@@ -62,7 +68,9 @@ add_font(AppFontManager& manager, int32 index, uint16& family, uint16& style)
 		fail("add the font");
 	}
 
-	manager.GetStyle(family, style)->SetFontData(data, sFontSize[index]);
+	FontStyle* fontStyle = manager.GetStyle(family, style);
+	fontStyle->SetFontData(data, sFontSize[index]);
+	return ServerFont(*fontStyle).StringWidth(kText, strlen(kText));
 }
 
 
@@ -75,8 +83,10 @@ font_thread(void*)
 
 		uint16 family;
 		uint16 style;
-		for (int32 i = 0; i < kFontCount; i++)
-			add_font(manager, i, family, style);
+		for (int32 i = 0; i < kFontCount; i++) {
+			if (add_font(manager, i, family, style) != sExpected[i])
+				atomic_add(&sWrongWidths, 1);
+		}
 
 		// Unload one and load it again, from its file, and leave the fonts
 		// to the font manager.
@@ -115,6 +125,13 @@ main(int argc, char** argv)
 			|| file.Read(sFontData[i], sFontSize[i]) != sFontSize[i]) {
 			fail("read the font");
 		}
+
+		AppFontManager manager;
+		manager.Lock();
+		uint16 family;
+		uint16 style;
+		sExpected[i] = add_font(manager, i, family, style);
+		manager.Unlock();
 	}
 
 	sEnd = system_time() + seconds * 1000000LL;
@@ -130,8 +147,9 @@ main(int argc, char** argv)
 		wait_for_thread(threads[i], &result);
 	}
 
-	printf("PASSED: %" B_PRId32 " font managers in %" B_PRId32 " threads\n",
-		sManagers, threadCount);
+	printf("%s: %" B_PRId32 " font managers in %" B_PRId32 " threads, %" B_PRId32
+		" wrong widths\n", sWrongWidths == 0 ? "PASSED" : "FAILED", sManagers,
+		threadCount, sWrongWidths);
 	fflush(stdout);
-	_exit(0);
+	_exit(sWrongWidths == 0 ? 0 : 1);
 }
