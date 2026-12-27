@@ -2402,8 +2402,11 @@ directory_occupied(work* job, const exfat_node* directory)
 {
 	uint32 capacity = (uint32)(directory->data_length / 32);
 	uint8 primary[32];
+	dir_cursor cur;
+	memset(&cur, 0, sizeof(cur));
 	for (uint32 index = 0; index < capacity; index++) {
-		status_t status = read_set(job, directory, index, primary, 1);
+		status_t status = dir_read_entry_seq(job, directory, &cur, index,
+			primary);
 		if (status != B_OK)
 			return status;
 		if (primary[0] == 0)
