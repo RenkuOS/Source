@@ -7,6 +7,7 @@
 
 
 #include <debug.h>
+#include <stdlib.h>
 #include <string.h>
 #include <KernelExport.h>
 #include <util/kernel_cpp.h>
@@ -3103,6 +3104,169 @@ PCI::_EnableBusMasterOnBridges(PCIDev *device)
 			bridge->domain, bridge->bus, bridge->device, bridge->function,
 			device->bus, device->device, device->function, cmd,
 			static_cast<uint16>(cmd | PCI_command_master));
+	}
+}
+
+
+//#pragma mark - suspend to RAM
+
+
+// PCI Express capability: the control registers saved for a suspend
+enum {
+	PCIE_CAPABILITIES		= 0x02,
+	PCIE_DEVICE_CONTROL		= 0x08,
+	PCIE_LINK_CONTROL		= 0x10,
+	PCIE_DEVICE_CONTROL_2	= 0x28,
+	PCIE_LINK_CONTROL_2		= 0x30,
+};
+
+
+/*!	Saves the config space of every function on \a bus and the buses below
+	it, for RestoreState() after a suspend to RAM: the standard header, the
+	PCI Express control registers, and the MSI-X table. MSI is restored from
+	the msi_info the driver configured.
+*/
+status_t
+PCI::SaveState(PCIBus *bus)
+{
+	for (PCIDev *dev = bus->child; dev != NULL; dev = dev->next) {
+		status_t status = _SaveDeviceState(dev);
+		if (status == B_OK && dev->child != NULL)
+			status = SaveState(dev->child);
+		if (status != B_OK)
+			return status;
+	}
+	return B_OK;
+}
+
+
+/*!	Restores what SaveState() saved, after the wake. A bridge is restored
+	before the buses below it, so that their functions can be reached.
+*/
+void
+PCI::RestoreState(PCIBus *bus)
+{
+	for (PCIDev *dev = bus->child; dev != NULL; dev = dev->next) {
+		_RestoreDeviceState(dev);
+		if (dev->child != NULL)
+			RestoreState(dev->child);
+	}
+}
+
+
+status_t
+PCI::_SaveDeviceState(PCIDev *device)
+{
+	for (int i = 0; i < 16; i++)
+		device->saved_header[i] = ReadConfig(device, i * 4, 4);
+
+	device->saved_pcie_offset = 0;
+	uint8 offset;
+	if (FindCapability(device, PCI_cap_id_pcie, &offset) == B_OK) {
+		device->saved_pcie_offset = offset;
+		device->saved_pcie_control[0]
+			= ReadConfig(device, offset + PCIE_DEVICE_CONTROL, 2);
+		device->saved_pcie_control[1]
+			= ReadConfig(device, offset + PCIE_LINK_CONTROL, 2);
+		if ((ReadConfig(device, offset + PCIE_CAPABILITIES, 2) & 0xf) >= 2) {
+			device->saved_pcie_control[2]
+				= ReadConfig(device, offset + PCIE_DEVICE_CONTROL_2, 2);
+			device->saved_pcie_control[3]
+				= ReadConfig(device, offset + PCIE_LINK_CONTROL_2, 2);
+		}
+	}
+
+	free(device->saved_msix_table);
+	device->saved_msix_table = NULL;
+	msix_info *msix = &device->msix;
+	if (msix->msix_capable && msix->configured_count != 0) {
+		uint32 count = msix->configured_count * 4;
+		device->saved_msix_table = (uint32*)malloc(count * sizeof(uint32));
+		if (device->saved_msix_table == NULL)
+			return B_NO_MEMORY;
+
+		volatile uint32 *table = (uint32*)msix->table_address;
+		for (uint32 i = 0; i < count; i++)
+			device->saved_msix_table[i] = table[i];
+	}
+
+	return B_OK;
+}
+
+
+void
+PCI::_RestoreDeviceState(PCIDev *device)
+{
+	if (ReadConfig(device, PCI_vendor_id, 2) == 0xffff) {
+		dprintf("PCI: %u:%u:%u.%u is gone after the wake\n", device->domain,
+			device->bus, device->device, device->function);
+		return;
+	}
+
+	if (GetPowerstate(device) != PCI_pm_state_d0) {
+		SetPowerstate(device, PCI_pm_state_d0);
+		snooze(10000);
+	}
+
+	uint8 offset = device->saved_pcie_offset;
+	if (offset != 0) {
+		WriteConfig(device, offset + PCIE_DEVICE_CONTROL, 2,
+			device->saved_pcie_control[0]);
+		WriteConfig(device, offset + PCIE_LINK_CONTROL, 2,
+			device->saved_pcie_control[1]);
+		if ((ReadConfig(device, offset + PCIE_CAPABILITIES, 2) & 0xf) >= 2) {
+			WriteConfig(device, offset + PCIE_DEVICE_CONTROL_2, 2,
+				device->saved_pcie_control[2]);
+			WriteConfig(device, offset + PCIE_LINK_CONTROL_2, 2,
+				device->saved_pcie_control[3]);
+		}
+	}
+
+	// The BARs, bus numbers, bridge windows, interrupt line and bridge
+	// control, from the top down as Linux does. Dwords 0 to 2 are read-only
+	// but for the command register, which comes last. Of dword 3, only the
+	// cache line size and the latency timer are written, not BIST.
+	for (int i = 15; i >= 4; i--) {
+		if (ReadConfig(device, i * 4, 4) != device->saved_header[i])
+			WriteConfig(device, i * 4, 4, device->saved_header[i]);
+	}
+	WriteConfig(device, PCI_line_size, 2, device->saved_header[3] & 0xffff);
+	WriteConfig(device, PCI_command, 2, device->saved_header[1] & 0xffff);
+
+	msi_info *msi = &device->msi;
+	if (msi->msi_capable && msi->configured_count != 0) {
+		offset = msi->capability_offset;
+		WriteConfig(device, offset + PCI_msi_address, 4,
+			msi->address_value & 0xffffffff);
+		if (msi->control_value & PCI_msi_control_64bit) {
+			WriteConfig(device, offset + PCI_msi_address_high, 4,
+				msi->address_value >> 32);
+			WriteConfig(device, offset + PCI_msi_data_64bit, 2,
+				msi->data_value);
+		} else
+			WriteConfig(device, offset + PCI_msi_data, 2, msi->data_value);
+		WriteConfig(device, offset + PCI_msi_control, 2, msi->control_value);
+	}
+
+	msix_info *msix = &device->msix;
+	if (device->saved_msix_table != NULL) {
+		offset = msix->capability_offset;
+		WriteConfig(device, offset + PCI_msix_control, 2,
+			msix->control_value | PCI_msix_control_function_mask);
+		volatile uint32 *table = (uint32*)msix->table_address;
+		for (uint32 i = 0; i < msix->configured_count * 4; i++)
+			table[i] = device->saved_msix_table[i];
+		WriteConfig(device, offset + PCI_msix_control, 2,
+			msix->control_value);
+
+		free(device->saved_msix_table);
+		device->saved_msix_table = NULL;
+	}
+
+	ht_mapping_info *ht = &device->ht_mapping;
+	if (ht->ht_mapping_capable) {
+		WriteConfig(device, ht->capability_offset + PCI_ht_command, 2,
+			ht->control_value);
 	}
 }
 

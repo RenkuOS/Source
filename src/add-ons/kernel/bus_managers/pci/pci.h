@@ -63,6 +63,12 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+
+	// config space saved by PCI::SaveState() for a suspend to RAM
+	uint32				saved_header[16];
+	uint8				saved_pcie_offset;
+	uint16				saved_pcie_control[4];
+	uint32*				saved_msix_table;
 };
 
 
@@ -181,6 +187,9 @@ public:
 			status_t		ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector);
 			status_t		EnableMSIX(PCIDev *device);
 
+			status_t		SaveState(PCIBus *bus);
+			void			RestoreState(PCIBus *bus);
+
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL, uint8 depth = 0,
@@ -243,6 +252,8 @@ private:
 			status_t		_DisableMSIX(PCIDev *device);
 
 			void			_EnableBusMasterOnBridges(PCIDev *device);
+			status_t		_SaveDeviceState(PCIDev *device);
+			void			_RestoreDeviceState(PCIDev *device);
 
 private:
 	enum { MAX_PCI_DOMAINS = 8 };
