@@ -1356,8 +1356,10 @@ TCPEndpoint::_Disconnect(bool closing)
 		return status;
 	}
 
-	if ((fFlags & FLAG_USER_CLOSED) != 0)
-		fState = CLOSED;
+	// No CLOSED transition here: _SendQueued() makes it when the reset
+	// really goes out. Setting it whenever the send call succeeded dropped
+	// the reset (and the data past the window) whenever only part of the
+	// queue could be sent.
 
 	return B_OK;
 }
@@ -3177,13 +3179,16 @@ TCPEndpoint::_SendQueued(bool force)
 		if ((segment.flags & TCP_FLAG_RESET) != 0
 			&& (fFlags & FLAG_USER_CLOSED) != 0) {
 			// A reset needs no acknowledgement: once it is on the wire the
-			// connection is over. _Disconnect() already makes this transition
-			// when the close-time send succeeds; do it here for the retried
-			// send as well, or the finish state survives the reset and the
-			// retransmit machinery keeps regenerating it until the time-wait
-			// timer frees the endpoint.
+			// connection is over. Nothing may send the remaining data after
+			// it, and the retransmit timer has nothing left to do -- after
+			// an abort no state is kept, so the endpoint is released rather
+			// than kept for 2MSL, and a reset that is lost is still answered
+			// by the no-endpoint path when the peer sends again.
 			fState = CLOSED;
 			T(State(this));
+			_CancelConnectionTimers();
+			fFlags |= FLAG_DELETE_ON_CLOSE;
+			return B_OK;
 		}
 
 		if (shouldStartRetransmitTimer) {
@@ -3459,6 +3464,43 @@ TCPEndpoint::_Retransmit()
 		fRetransmitTimeout *= 2;
 		if (fRetransmitTimeout > TCP_MAX_RETRANSMIT_TIMEOUT)
 			fRetransmitTimeout = TCP_MAX_RETRANSMIT_TIMEOUT;
+	}
+
+	if ((fFlags & FLAG_USER_CLOSED) != 0 && state_needs_finish(fState)) {
+		// A reset is pending. Do not send it again attached to
+		// retransmitted data: if the peer already has that data and only
+		// its acknowledgement was lost, the segment is outside its
+		// receive window and the reset is ignored -- and with the state
+		// then CLOSED, nothing is ever sent again. Send it fresh at the
+		// end of the stream instead, the way Close() with a zero linger
+		// time does, and end the endpoint right away: after an abort no
+		// state is kept, so if this reset is lost, later segments are
+		// still answered with one by the no-endpoint path.
+		fSendNext = fSendMax;
+		if (_SendReset(true) != B_OK) {
+			gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
+			return false;
+		}
+
+		fState = CLOSED;
+		T(State(this));
+		_CancelConnectionTimers();
+		fFlags |= FLAG_DELETE_ON_CLOSE;
+
+		if ((fFlags & FLAG_CLOSED) != 0) {
+			// Free() already ran: it keeps the endpoint in the table
+			// for 2MSL through this reference, where further segments
+			// find a CLOSED endpoint that answers nothing. Hand the
+			// reference back now instead. The release can delete the
+			// endpoint, so take a reference for the timer hook first,
+			// as in the give-up arm above.
+			if (!gSocketModule->acquire_socket(socket))
+				return false;
+			fFlags &= ~FLAG_CLOSED;
+			gSocketModule->release_socket(socket);
+			return true;
+		}
+		return false;
 	}
 
 	fSendNext = fSendUnacknowledged;
