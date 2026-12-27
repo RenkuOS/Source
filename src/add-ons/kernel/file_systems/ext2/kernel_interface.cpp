@@ -934,6 +934,13 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	if (oldDirectory != newDirectory)
 		newDirectory->WriteLockInTransaction(transaction);
 
+	// don't move anything into a removed directory, it would be lost
+	bool removed;
+	if (get_vnode_removed(volume->FSVolume(), newDirectory->ID(), &removed)
+			== B_OK && removed) {
+		return B_ENTRY_NOT_FOUND;
+	}
+
 	status_t status = oldDirectory->CheckPermissions(W_OK);
 	if (status == B_OK)
 		status = newDirectory->CheckPermissions(W_OK);
