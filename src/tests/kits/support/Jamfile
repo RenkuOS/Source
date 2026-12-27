@@ -53,6 +53,7 @@ UnitTestLib libsupporttest.so
 		StringRemoveTest.cpp
 		StringReplaceTest.cpp
 		StringSearchTest.cpp
+		StringSourceOffsetTest.cpp
 		StringSplitTest.cpp
 		StringSubCopyTest.cpp
 		StringUTF8Test.cpp

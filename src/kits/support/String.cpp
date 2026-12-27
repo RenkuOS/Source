@@ -544,8 +544,10 @@ BString::ScanWithFormatVarArgs(const char* format, va_list args)
 BString&
 BString::CopyInto(BString& into, int32 fromOffset, int32 length) const
 {
-	if (this != &into)
-		into.SetTo(fPrivateData + fromOffset, length);
+	if (this != &into) {
+		fromOffset = min_clamp0(fromOffset, Length());
+		into.SetTo(String() + fromOffset, length);
+	}
 	return into;
 }
 
@@ -554,8 +556,9 @@ void
 BString::CopyInto(char* into, int32 fromOffset, int32 length) const
 {
 	if (into) {
+		fromOffset = min_clamp0(fromOffset, Length());
 		length = min_clamp0(length, Length() - fromOffset);
-		memcpy(into, fPrivateData + fromOffset, length);
+		memcpy(into, String() + fromOffset, length);
 	}
 }
 
@@ -806,8 +809,11 @@ BString&
 BString::Insert(const char* string, int32 fromOffset, int32 length,
 	int32 position)
 {
-	if (string)
+	if (string) {
+		// don't start before the string or past its end
+		fromOffset = fromOffset > 0 ? strnlen(string, fromOffset) : 0;
 		Insert(string + fromOffset, length, position);
+	}
 	return *this;
 }
 
@@ -834,8 +840,10 @@ BString&
 BString::Insert(const BString& string, int32 fromOffset, int32 length,
 	int32 position)
 {
-	if (&string != this && string.Length() > 0)
-		Insert(string.String() + fromOffset, length, position);
+	if (&string != this && string.Length() > 0) {
+		Insert(string.String() + min_clamp0(fromOffset, string.Length()),
+			length, position);
+	}
 	return *this;
 }
 
@@ -1159,6 +1167,9 @@ BString::Compare(const char* string, int32 length) const
 int
 BString::CompareAt(size_t offset, const BString& string, int32 length) const
 {
+	if (offset > (size_t)Length())
+		offset = Length();
+
 	return strncmp(String() + offset, string.String(), length);
 }
 
