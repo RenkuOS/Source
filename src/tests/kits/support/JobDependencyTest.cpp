@@ -90,6 +90,7 @@ public:
 	CPPUNIT_TEST(Close_JobsWithDependencies_DeletesAll);
 	CPPUNIT_TEST(Result_NotRun_NoInit);
 	CPPUNIT_TEST(Result_DependantOfFailedJob_Canceled);
+	CPPUNIT_TEST(CanceledJob_Dependants_Aborted);
 	CPPUNIT_TEST_SUITE_END();
 
 	void FailedJob_DependantWithOtherDependency_NoDanglingPointer();
@@ -102,6 +103,7 @@ public:
 	void Close_JobsWithDependencies_DeletesAll();
 	void Result_NotRun_NoInit();
 	void Result_DependantOfFailedJob_Canceled();
+	void CanceledJob_Dependants_Aborted();
 };
 
 
@@ -274,6 +276,36 @@ JobDependencyTest::Result_DependantOfFailedJob_Canceled()
 	CPPUNIT_ASSERT_EQUAL((status_t)B_ERROR, a.job->Result());
 	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, b.job->State());
 	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, b.job->Result());
+}
+
+
+void
+JobDependencyTest::CanceledJob_Dependants_Aborted()
+{
+	// A job that cancels itself ends like a failed one: what depends on it
+	// can never run, and must not stay in the queue
+	TestJob a("a", B_CANCELED);
+	TestJob b("b");
+	TestJob c("c");
+	b.AddDependency(&a);
+	c.AddDependency(&b);
+
+	JobQueue queue(false);
+	queue.AddJob(&a);
+	queue.AddJob(&b);
+	queue.AddJob(&c);
+
+	BJob* job = NULL;
+	CPPUNIT_ASSERT_EQUAL((status_t)B_OK, queue.Pop(100000, true, &job));
+	CPPUNIT_ASSERT(job == &a);
+	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, job->Run());
+
+	CPPUNIT_ASSERT_EQUAL((status_t)B_ENTRY_NOT_FOUND,
+		queue.Pop(100000, true, &job));
+	CPPUNIT_ASSERT_EQUAL((size_t)0, queue.CountJobs());
+	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, b.State());
+	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, c.State());
+	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, c.Result());
 }
 
 
