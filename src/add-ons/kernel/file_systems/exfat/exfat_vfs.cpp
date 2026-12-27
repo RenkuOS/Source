@@ -705,10 +705,6 @@ exfat_set_file_size(Inode* inode, off_t size)
 		return status;
 	}
 	off_t oldSize = inode->Size();
-	uint64 memoryValid = (uint64)inode->ValidSize();
-	uint64 valid = inode->CommittedValid();
-	if (size < oldSize && (uint64)size < valid)
-		valid = (uint64)size;
 	if (size < oldSize && inode->FileCache() != NULL) {
 		status = file_cache_sync(inode->FileCache());
 		if (status != B_OK) {
@@ -738,6 +734,11 @@ exfat_set_file_size(Inode* inode, off_t size)
 	if (grand.held)
 		fill_node(grand.inode, &grand.node, NULL);
 	fill_node(inode, &node, parent.held ? &parent.node : NULL);
+	// exfat_write_pages() can move the valid length until the MetaLock()
+	uint64 memoryValid = (uint64)inode->ValidSize();
+	uint64 valid = inode->CommittedValid();
+	if (size < oldSize && (uint64)size < valid)
+		valid = (uint64)size;
 	status = exfat_set_size(volume->Store(), volume->Disk(),
 		parent.held ? &parent.node : NULL, &node, (uint64)size, valid,
 		&time, true);
@@ -879,6 +880,9 @@ exfat_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 }
 
 
+static status_t zero_up_to(Inode* inode, off_t pos);
+
+
 status_t
 exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 	const void* buffer, size_t* length)
@@ -912,9 +916,7 @@ exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		return B_DEVICE_FULL;
 	}
 	off_t oldData = inode->Size();
-	off_t oldValid = inode->ValidSize();
 	status_t status = B_OK;
-	static const uint8 kZeroPage[4096] = {};
 	if (end > oldData) {
 		held_parent parent;
 		held_parent grand;
@@ -944,10 +946,11 @@ exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 					inode->CommittedValid(), NULL, false);
 				note_disk(volume, status);
 				if (status == B_OK) {
+					uint64 memoryValid = (uint64)inode->ValidSize();
 					adopt(inode, &node, parent.held ? parent.inode
 						: volume->RootNode());
-					if ((uint64)oldValid > (uint64)inode->ValidSize())
-						inode->SetValidLength((uint64)oldValid);
+					if (memoryValid > (uint64)inode->ValidSize())
+						inode->SetValidLength(memoryValid);
 					if (parent.held)
 						adopt(parent.inode, &parent.node,
 							grand.held ? grand.inode
@@ -967,35 +970,22 @@ exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		release_parent(volume, &grand);
 		release_parent(volume, &parent);
 	}
-	if (status == B_OK && pos > inode->ValidSize()) {
-		// the gap can be larger than a size_t on 32-bit; every byte of it
-		// must be zeroed, or reads would return what the reused clusters
-		// held before
-		off_t gap = pos - inode->ValidSize();
-		off_t at = inode->ValidSize();
-		while (gap > 0) {
-			size_t piece = gap > (off_t)sizeof(kZeroPage)
-				? sizeof(kZeroPage) : (size_t)gap;
-			status = file_cache_write(inode->FileCache(), NULL, at, kZeroPage, &piece);
-			if (status == B_OK && piece == 0)
-				status = B_IO_ERROR;
-			if (status != B_OK)
-				break;
-			at += (off_t)piece;
-			gap -= (off_t)piece;
-		}
+	if (status == B_OK) {
+		// Reads would return what the reused clusters held before. Not
+		// through the file cache: that would also clear what a program wrote
+		// there through a mapping.
+		inode->MetaLock();
+		status = zero_up_to(inode, pos);
+		inode->MetaUnlock();
 	}
 	size_t written = *length;
 	if (status == B_OK && written > 0)
 		status = file_cache_write(inode->FileCache(), NULL, pos, buffer, &written);
 	if (status == B_OK) {
-		off_t newValid = oldValid;
-		if (pos <= oldValid && pos + (off_t)written > oldValid)
-			newValid = pos + (off_t)written;
-		else if (pos > oldValid)
-			newValid = pos + (off_t)written;
+		// exfat_write_pages() can have moved the valid length further
 		inode->MetaLock();
-		inode->SetValidLength((uint64)newValid);
+		if (pos + (off_t)written > inode->ValidSize())
+			inode->SetValidLength((uint64)(pos + (off_t)written));
 		if (written > 0)
 			inode->SetDataDirty(true);
 		inode->MetaUnlock();
@@ -1191,6 +1181,38 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 }
 
 
+/*!	Zeroes the disk from the valid length up to \a pos, and moves the valid
+	length there. What the file cache has of that part is either zero as well,
+	or was changed through a mapping and is written later.
+	The caller holds the MetaLock() of the inode.
+*/
+static status_t
+zero_up_to(Inode* inode, off_t pos)
+{
+	static const uint8 kZeros[4096] = {};
+	static const size_t kVecCount = 16;
+	iovec vecs[kVecCount];
+	for (size_t i = 0; i < kVecCount; i++) {
+		vecs[i].iov_base = (void*)kZeros;
+		vecs[i].iov_len = sizeof(kZeros);
+	}
+	// the gap can be larger than a size_t on 32-bit
+	while (inode->ValidSize() < pos) {
+		off_t at = inode->ValidSize();
+		size_t bytes = pos - at > (off_t)(kVecCount * sizeof(kZeros))
+			? kVecCount * sizeof(kZeros) : (size_t)(pos - at);
+		status_t status = exfat_device_transfer(inode->GetVolume(), inode, at,
+			vecs, kVecCount, &bytes, true);
+		if (status != B_OK)
+			return status;
+		if (bytes == 0)
+			return B_IO_ERROR;
+		inode->SetValidLength((uint64)(at + (off_t)bytes));
+	}
+	return B_OK;
+}
+
+
 status_t
 exfat_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
@@ -1203,9 +1225,29 @@ exfat_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 		return B_BAD_VALUE;
 
 	inode->ReadLock();
-	status_t status = exfat_device_transfer(volume, inode, pos, vecs, count,
-		_numBytes, true);
+	if (min_c(pos + (off_t)*_numBytes, inode->Size()) <= inode->ValidSize()) {
+		status_t status = exfat_device_transfer(volume, inode, pos, vecs,
+			count, _numBytes, true);
+		inode->ReadUnlock();
+		return status;
+	}
 	inode->ReadUnlock();
+
+	// Pages past the valid length: the program changed them through a mapping
+	// of the file, or exfat_write() is not done yet. They would read back as
+	// zeros if the valid length stayed where it is.
+	inode->MetaLock();
+	status_t status = zero_up_to(inode, min_c(pos, inode->Size()));
+	if (status == B_OK) {
+		status = exfat_device_transfer(volume, inode, pos, vecs, count,
+			_numBytes, true);
+	}
+	if (status == B_OK) {
+		off_t end = min_c(pos + (off_t)*_numBytes, inode->Size());
+		if (end > inode->ValidSize())
+			inode->SetValidLength((uint64)end);
+	}
+	inode->MetaUnlock();
 	return status;
 }
 
