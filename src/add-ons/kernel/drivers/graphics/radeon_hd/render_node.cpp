@@ -1367,7 +1367,7 @@ gpu_timestamp(radeon_client* client, void* buffer, size_t length)
 	radeon_gpu_timestamp request;
 	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
 		return B_BAD_ADDRESS;
-	if (request.flags != 0)
+	if (request.flags != 0 || request._reserved != 0)
 		return B_BAD_VALUE;
 
 	// Lock-free once the engine runs, so that a timestamp doesn't wait
@@ -1379,6 +1379,12 @@ gpu_timestamp(radeon_client* client, void* buffer, size_t length)
 		status = lock_engine(client, engine);
 		if (status != B_OK)
 			return status;
+		if (engine->engine->IsDead()) {
+			// QueryConfig() would log this on every call, a frame's worth
+			// of syslog lines per second.
+			mutex_unlock(&engine->lock);
+			return B_DEV_NOT_READY;
+		}
 		status = engine->engine->QueryConfig(config, firmware);
 		mutex_unlock(&engine->lock);
 		if (status != B_OK)
@@ -2570,10 +2576,11 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 	// if the lock is free: another thread of the client may hold it for
 	// long (a CS_SUBMIT waiting for ring space), and RADEON_GPU_WAIT must
 	// not wait behind it; a later ioctl reaps then.
-	// Not for RADEON_GPU_WAIT: releasing ranges takes the engine lock,
-	// which another client's CS_SUBMIT may hold while it waits for ring
-	// space.
-	if (op != RADEON_GPU_WAIT && mutex_trylock(&client->lock) == B_OK) {
+	// Not for RADEON_GPU_WAIT or RADEON_GPU_TIMESTAMP: releasing ranges takes
+	// the engine lock, which another client's CS_SUBMIT may hold while it
+	// waits for ring space.
+	if (op != RADEON_GPU_WAIT && op != RADEON_GPU_TIMESTAMP
+		&& mutex_trylock(&client->lock) == B_OK) {
 		reap_zombies(client);
 		mutex_unlock(&client->lock);
 	}

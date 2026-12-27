@@ -2170,6 +2170,18 @@ test_bo_create(int fd, const radeon_gpu_debug_stats& base)
 			bo_free_raw(fd, request.handle);
 	}
 
+	// The per-client GTT limit would refuse it with B_NO_MEMORY anyway: this
+	// is the BO size check itself.
+	{
+		radeon_gpu_bo_create request;
+		status_t status = bo_create_raw(fd, RADEON_GPU_GTT_BO_MAX_SIZE + 1, 0,
+			RADEON_GPU_DOMAIN_GTT, 0, request);
+		Check(status == B_BAD_VALUE, true, "BO_CREATE of 256 MB + 1 byte in "
+			"GTT is refused as too large: %s", strerror(status));
+		if (status == B_OK)
+			bo_free_raw(fd, request.handle);
+	}
+
 	// a valid request, with the wrong length
 	static const ssize_t kLengthDelta[] = { -8, 8 };
 	for (size_t i = 0; i < B_COUNT_OF(kLengthDelta); i++) {
@@ -3051,10 +3063,21 @@ test_bo_large_gtt(const char* path)
 			Check(status == B_OK && wrong == 0, true, "large GTT BO: GPU copy "
 				"of its last page to its first: %s, %" B_PRIu32 " of %"
 				B_PRIu32 " dwords wrong", strerror(status), wrong, dwords);
-			va_unmap(fd, va, bo.size);
+			status = va_unmap(fd, va, bo.size);
+			Check(status == B_OK, true, "large GTT BO: VA_UNMAP: %s",
+				strerror(status));
 		}
 	}
 	bo_free(fd, bo, "large GTT BO");
+
+	// Its GTT is free again for the client.
+	radeon_gpu_bo_create again;
+	status = bo_create_raw(fd, RADEON_GPU_GTT_BO_MAX_SIZE, 0,
+		RADEON_GPU_DOMAIN_GTT, 0, again);
+	Check(status == B_OK, true, "large GTT BO: after BO_FREE, the same size "
+		"can be created again: %s", strerror(status));
+	if (status == B_OK)
+		bo_free_raw(fd, again.handle);
 	close(fd);
 }
 
