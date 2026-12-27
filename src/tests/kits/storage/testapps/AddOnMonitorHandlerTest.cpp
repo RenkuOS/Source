@@ -56,6 +56,20 @@ public:
 		_Record("removed", info);
 	}
 
+	/*!	Handles a late B_ENTRY_CREATED for an entry the handler knows
+		already, as AddDirectory() can get for an entry created while it
+		reads the directory; the looper must be locked.
+	*/
+	void LateEntryCreated(const char* path)
+	{
+		BEntry entry(path);
+		node_ref nodeRef;
+		entry_ref ref;
+		if (entry.GetNodeRef(&nodeRef) != B_OK || entry.GetRef(&ref) != B_OK)
+			return;
+		EntryCreated(ref.name, ref.directory, ref.device, nodeRef.node);
+	}
+
 	//! Returns and clears the hooks called so far; the looper must be locked.
 	BString TakeEvents()
 	{
@@ -240,6 +254,55 @@ test_rename_pending()
 
 
 static void
+test_rename_pending_after_pulse()
+{
+	start("rename_pending_after_pulse");
+	add_directories();
+
+	create_file("first/addon.tmp", true);
+	expect("created", "");
+
+	// a pulse that is handled before the rename notification no longer
+	// finds the old name
+	sLooper->Lock();
+	sLooper->PostMessage(B_PULSE, sHandler);
+	move_entry("first/addon.tmp", "first/addon");
+	sLooper->Unlock();
+	expect("renamed after a pulse was queued", "");
+
+	snooze(1100000);
+	pulse();
+	expect("taken under its new name",
+		"created first/addon, enabled first/addon");
+
+	stop();
+}
+
+
+static void
+test_move_out_pending_and_known()
+{
+	start("move_out_pending_and_known");
+	create_file("first/addon");
+	add_directories();
+	expect("setup", "created first/addon, enabled first/addon");
+
+	sLooper->Lock();
+	sHandler->LateEntryCreated(test_path("first/addon").String());
+	move_entry("first/addon", "outside/addon");
+	sLooper->Unlock();
+	expect("known add-on moved out", "disabled first/addon, "
+		"removed first/addon");
+
+	snooze(1100000);
+	pulse();
+	expect("nothing left pending", "");
+
+	stop();
+}
+
+
+static void
 test_move_out()
 {
 	start("move_out");
@@ -318,6 +381,8 @@ main()
 	sBasePath = path.Path();
 
 	test_rename_pending();
+	test_rename_pending_after_pulse();
+	test_move_out_pending_and_known();
 	test_move_out();
 	test_move_in_shadowed();
 	test_touch_shadowed();

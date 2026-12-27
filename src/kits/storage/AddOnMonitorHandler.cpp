@@ -302,6 +302,15 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 	node_ref entryNodeRef;
 	make_node_ref(device, node, &entryNodeRef);
 
+	// AddDirectory() starts watching before it reads the directory, so an
+	// entry can be pending and known at the same time. The known entry is
+	// handled below, and the pending copy is dropped.
+	bool isKnown = false;
+	if (watchingFromDirectory) {
+		EntryList::iterator knownIter = fromIter->entries.begin();
+		isKnown = _FindEntry(entryNodeRef, fromIter->entries, knownIter);
+	}
+
 	// An entry that is still pending is found by its name later, so follow
 	// the rename, or forget the entry, if it left our directories.
 	bool wasPending = false;
@@ -313,14 +322,14 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 		}
 
 		wasPending = true;
-		if (watchingToDirectory) {
+		if (watchingToDirectory && !isKnown) {
 			strlcpy(pendingIter->name, name, sizeof(pendingIter->name));
 			pendingIter->dir_nref = toNodeRef;
 			pendingIter++;
 		} else
 			pendingIter = fPendingEntries.erase(pendingIter);
 	}
-	if (wasPending)
+	if (wasPending && !isKnown)
 		return;
 
 	if (!watchingToDirectory) {
@@ -419,6 +428,17 @@ AddOnMonitorHandler::EntryMoved(const char* name, const char* fromName,
 		// second. We have handled everything in the first. In that case the
 		// entry was already removed from the fromDirectory and added in the
 		// toDirectory list.
+		// If the entry is not in the toDirectory list either, it was
+		// pending, and a pulse dropped it because its old name was gone
+		// before this notification arrived. Make it pending again under
+		// its new name.
+		eiter = toIter->entries.begin();
+		if (!_FindEntry(entryNodeRef, toIter->entries, eiter)) {
+			strlcpy(info.name, name, sizeof(info.name));
+			info.nref = entryNodeRef;
+			info.dir_nref = toNodeRef;
+			fPendingEntries.push_back(info);
+		}
 		return;
 	}
 
