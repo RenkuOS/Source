@@ -132,6 +132,13 @@ struct cluster_list {
 };
 
 
+static uint64
+heap_bytes(const exfat_disk* disk)
+{
+	return (uint64)disk->cluster_count * cluster_size(disk);
+}
+
+// The length can be at most heap_bytes().
 static uint32
 clusters_for(const exfat_disk* disk, uint64 length)
 {
@@ -202,6 +209,13 @@ static bool
 cluster_ok(const exfat_disk* disk, uint32 cluster)
 {
 	return cluster >= 2 && (uint64)cluster <= (uint64)disk->cluster_count + 1;
+}
+
+static bool
+run_ok(const exfat_disk* disk, uint32 first, uint32 count)
+{
+	return first >= 2
+		&& (uint64)first + count <= (uint64)disk->cluster_count + 2;
 }
 
 static bool
@@ -409,9 +423,9 @@ zero_cluster(work* job, uint32 cluster)
 static bool
 bitmap_run_free(const exfat_disk* disk, uint32 start, uint32 count)
 {
-	if (count == 0 || start < 2)
+	if (count == 0)
 		return false;
-	if ((uint64)start + count - 1 > (uint64)disk->cluster_count + 1)
+	if (!run_ok(disk, start, count))
 		return false;
 	for (uint32 index = 0; index < count; index++) {
 		if (bitmap_test(disk, start + index))
@@ -1408,7 +1422,9 @@ node_from_set(exfat_disk* disk, const uint8* bytes, uint32 index,
 	node->valid_length = r64(bytes + 32 + 8);
 	node->first_cluster = r32(bytes + 32 + 20);
 	node->data_length = r64(bytes + 32 + 24);
-	(void)disk;
+	// a damaged length would name clusters of other files
+	if (node->data_length > heap_bytes(disk))
+		return B_BAD_DATA;
 	return B_OK;
 }
 
@@ -1996,7 +2012,7 @@ exfat_set_size(exfat_store* store, exfat_disk* disk, exfat_node* parent,
 {
 	if (node->is_dir && dataLength > kDirMax)
 		return B_DEVICE_FULL;
-	if (dataLength > (uint64)disk->cluster_count * cluster_size(disk))
+	if (dataLength > heap_bytes(disk))
 		return B_DEVICE_FULL;
 	if (validLength > dataLength)
 		validLength = dataLength;
@@ -2068,6 +2084,10 @@ status_t
 exfat_free_allocation(exfat_store* store, exfat_disk* disk, uint32 first,
 	uint64 dataLength, uint8 flags)
 {
+	if (dataLength > heap_bytes(disk)) {
+		disk->can_write = false;
+		return B_BAD_DATA;
+	}
 	uint32 count = clusters_for(disk, dataLength);
 	if (count == 0 || first < 2)
 		return B_OK;
@@ -2081,8 +2101,7 @@ exfat_free_allocation(exfat_store* store, exfat_disk* disk, uint32 first,
 		return status;
 	}
 	if ((flags & kFlagNoFat) != 0) {
-		if (!cluster_ok(disk, first) || count == 0
-			|| !cluster_ok(disk, first + count - 1)) {
+		if (!run_ok(disk, first, count)) {
 			disk->can_write = false;
 			work_close(&job);
 			return B_BAD_DATA;
@@ -2156,8 +2175,7 @@ shrink_allocation(work* job, exfat_node* parent, exfat_node* node,
 
 	if (newCount > 0) {
 		if ((node->flags & kFlagNoFat) != 0) {
-			if (!cluster_ok(job->disk, node->first_cluster)
-				|| !cluster_ok(job->disk, node->first_cluster + oldCount - 1)) {
+			if (!run_ok(job->disk, node->first_cluster, oldCount)) {
 				job->disk->can_write = false;
 				return B_BAD_DATA;
 			}
@@ -2605,7 +2623,7 @@ exfat_write_bytes(exfat_store* store, exfat_disk* disk, exfat_node* parent,
 		return B_OK;
 	if (pos + length < pos)
 		return B_BAD_VALUE;
-	if (pos + length > (uint64)disk->cluster_count * cluster_size(disk))
+	if (pos + length > heap_bytes(disk))
 		return B_DEVICE_FULL;
 	uint64 end = pos + length;
 	uint64 oldValid = node->valid_length;
