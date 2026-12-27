@@ -286,11 +286,17 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 
 			if (level < 0)
 				stream = fStream;
+			else {
+				stream = (ext2_extent_stream *)cached.SetToWritable(
+					transaction, path[level]);
+				if (stream == NULL)
+					return B_IO_ERROR;
+			}
 
 			uint16 depth = stream->extent_header.Depth();
 			while (depth > 1) {
 				TRACE("Enlarge() adding an index block at depth %d\n", depth);
-				fsblock_t newBlock = path[level];
+				fsblock_t newBlock = path[level + 1];
 				uint32 _allocated;
 				status_t status = fVolume->AllocateBlocks(transaction, 1, 1,
 					blockGroup, newBlock, _allocated);
@@ -305,7 +311,7 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 				stream->extent_index[index].SetPhysicalBlock(newBlock);
 				stream->extent_header.SetNumEntries(index + 1);
 				fInode->SetExtentChecksum(stream);
-				path[level++] = newBlock;
+				path[++level] = newBlock;
 
 				depth = stream->extent_header.Depth() - 1;
 				TRACE("Enlarge() init index block %" B_PRIu64 " at depth %d\n",
