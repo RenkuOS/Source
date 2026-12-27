@@ -1638,9 +1638,10 @@ publish_new(work* job, exfat_node* parent, exfat_node* directory,
 		return status;
 	uint32 cluster = 0;
 	status = remember_cluster(job, directory, index, &cluster);
+	if (status == B_OK)
+		status = node_from_set(job->disk, bytes, index, cluster, created);
 	if (status != B_OK)
-		return status;
-	status = node_from_set(job->disk, bytes, index, cluster, created);
+		deactivate_set(job, directory, index, entries);
 	return status;
 }
 
@@ -2504,6 +2505,10 @@ exfat_rename(exfat_store* store, exfat_disk* disk, exfat_node* fromParent,
 	if (status == B_OK) {
 		status = deactivate_set(&job, fromDir, source.entry_index,
 			(uint32)source.secondary_count + 1);
+		if (status != B_OK) {
+			// two entries must not name the same clusters
+			deactivate_set(&job, toDir, published.entry_index, entries);
+		}
 		published.first_cluster = source.first_cluster;
 		published.data_length = source.data_length;
 		published.valid_length = source.valid_length;

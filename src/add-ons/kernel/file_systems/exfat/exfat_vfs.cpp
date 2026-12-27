@@ -289,16 +289,12 @@ create_entry(Volume* volume, Inode* directory, const char* name,
 		grand.held ? &grand.node : NULL, &dir, name, asDirectory, attributes,
 		&time, &created);
 	note_disk(volume, status);
-	if (status == B_OK) {
-		adopt(directory, &dir, grand.held ? grand.inode
-			: (directory->ID() != 1 ? volume->RootNode() : NULL));
-		if (grand.held)
-			adopt(grand.inode, &grand.node, NULL);
-	}
-	allocation.Unlock();
-	directory->ApplyCacheSize();
+	// also after an error: the folder can have grown before it
+	adopt(directory, &dir, grand.held ? grand.inode
+		: (directory->ID() != 1 ? volume->RootNode() : NULL));
 	if (grand.held)
-		grand.inode->ApplyCacheSize();
+		adopt(grand.inode, &grand.node, NULL);
+	allocation.Unlock();
 	if (status != B_OK) {
 		release_parent(volume, &grand);
 		return status;
@@ -635,6 +631,7 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 			fill_node(toDir, &toNode, toGrand.held ? &toGrand.node : NULL);
 		exfat_time time = current_time();
 		exfat_node moved;
+		bool renamed = false;
 		if (toDir->IsDeleted())
 			status = B_ENTRY_NOT_FOUND;
 		else {
@@ -644,15 +641,8 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 					: (toGrand.held ? &toGrand.node : NULL),
 				dirTo, toName, &time, &moved);
 			note_disk(volume, status);
-		}
-		if (status == B_OK && replace) {
-			status = exfat_deactivate(volume->Store(), volume->Disk(), dirTo,
-				dest.entry_index, (uint32)dest.secondary_count + 1);
-			note_disk(volume, status);
-			if (status == B_OK)
-				replaced->SetDeleted();
-		}
-		if (status == B_OK) {
+			renamed = status == B_OK;
+			// also after an error, see create_entry()
 			adopt(fromDir, &fromNode, fromGrand.held ? fromGrand.inode
 				: (fromDir->ID() != 1 ? volume->RootNode() : NULL));
 			if (fromDir != toDir)
@@ -660,11 +650,20 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 					: (toDir->ID() != 1 ? volume->RootNode() : NULL));
 			// exfat_rename() does not change the parents of the two folders,
 			// and their copies can be older than fromDir or toDir themselves
+		}
+		if (renamed && replace) {
+			status = exfat_deactivate(volume->Store(), volume->Disk(), dirTo,
+				dest.entry_index, (uint32)dest.secondary_count + 1);
+			note_disk(volume, status);
+			if (status == B_OK)
+				replaced->SetDeleted();
+		}
+		if (renamed) {
 			volume->MoveNode(sourceID, moved.entry_cluster, moved.entry_index,
 				toDir->ID());
 			volume->SetDir(sourceID, toDir->StartCluster(),
 				(uint64)toDir->Size(), toDir->StreamFlags(), toDir->ID() == 1);
-			if (replace)
+			if (replace && status == B_OK)
 				volume->ForgetIno(destID);
 			live->AdoptStream(moved.first_cluster, moved.data_length,
 				moved.valid_length, moved.flags, moved.attributes,
@@ -675,13 +674,8 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 		allocation.Unlock();
 		live->MetaUnlock();
 	}
-	if (status == B_OK) {
-		fromDir->ApplyCacheSize();
-		if (fromDir != toDir)
-			toDir->ApplyCacheSize();
-		// Not the moved item: its size stays the same, and a write that is
-		// going on could just be adding pages to its cache.
-	}
+	// The size of the moved item stays the same. Its file cache must not be
+	// touched: a write that is going on could just be adding pages to it.
 	if (live != NULL)
 		put_vnode(volume->FSVolume(), sourceID);
 	if (replaced != NULL) {
