@@ -448,6 +448,37 @@ bitmap_take(work* job, uint32 start, uint32 count)
 }
 
 static status_t
+mark_bad(work* job, uint32 cluster)
+{
+	bitmap_assign(job->disk, cluster, true);
+	if (job->disk->free_clusters > 0)
+		job->disk->free_clusters--;
+	return bitmap_flush(job, cluster, 1);
+}
+
+/* Takes a free run, unless the FAT marks one of its clusters as bad. That one
+   is then marked as used, so that it is not found again. */
+static status_t
+take_run(work* job, uint32 start, uint32 count, bool* taken)
+{
+	*taken = false;
+	uint32 per = job->disk->block_size / 4;
+	for (uint32 index = 0; index < count; index++) {
+		uint32 cluster = start + index;
+		if (index == 0 || cluster % per == 0) {
+			status_t status = read_block(job,
+				job->disk->fat_block + (uint64)cluster / per);
+			if (status != B_OK)
+				return status;
+		}
+		if (r32(job->block + (cluster % per) * 4) == kClusterBad)
+			return mark_bad(job, cluster);
+	}
+	*taken = true;
+	return bitmap_take(job, start, count);
+}
+
+static status_t
 bitmap_give(work* job, uint32 start, uint32 count)
 {
 	for (uint32 index = 0; index < count; index++) {
@@ -516,10 +547,7 @@ alloc_one(work* job, uint32* cluster)
 			if (status != B_OK)
 				return status;
 			if (fat == kClusterBad) {
-				bitmap_assign(disk, candidate, true);
-				if (disk->free_clusters > 0)
-					disk->free_clusters--;
-				status = bitmap_flush(job, candidate, 1);
+				status = mark_bad(job, candidate);
 				if (status != B_OK)
 					return status;
 				cursor = candidate + 1;
@@ -545,13 +573,16 @@ alloc_run(work* job, uint32 count, uint32 prefer, uint32* first)
 	if (disk->free_clusters < count)
 		return B_DEVICE_FULL;
 	uint32 last = disk->cluster_count + 1;
+	bool taken = false;
 	if (bitmap_run_free(disk, prefer, count)) {
-		status_t status = bitmap_take(job, prefer, count);
+		status_t status = take_run(job, prefer, count, &taken);
 		if (status != B_OK)
 			return status;
-		*first = prefer;
-		disk->hint = (uint64)prefer + count <= last ? prefer + count : 2;
-		return B_OK;
+		if (taken) {
+			*first = prefer;
+			disk->hint = (uint64)prefer + count <= last ? prefer + count : 2;
+			return B_OK;
+		}
 	}
 	uint32 hint = (disk->hint >= 2 && disk->hint <= last) ? disk->hint : 2;
 	for (int pass = 0; pass < 2; pass++) {
@@ -569,9 +600,13 @@ alloc_run(work* job, uint32 count, uint32 prefer, uint32* first)
 				run++;
 				start++;
 				if (run == count) {
-					status_t status = bitmap_take(job, begin, count);
+					status_t status = take_run(job, begin, count, &taken);
 					if (status != B_OK)
 						return status;
+					if (!taken) {
+						start = begin;
+						break;
+					}
 					*first = begin;
 					disk->hint = (uint64)begin + count <= last
 						? begin + count : 2;
@@ -1742,12 +1777,15 @@ link_new_clusters(work* job, exfat_node* node, uint32 extra)
 	}
 	uint32 prefer = last + 1;
 	if ((node->flags & kFlagNoFat) != 0 && bitmap_run_free(job->disk, prefer, extra)) {
-		status_t status = bitmap_take(job, prefer, extra);
+		bool taken;
+		status_t status = take_run(job, prefer, extra, &taken);
 		if (status != B_OK)
 			return status;
-		node->last_cluster = prefer + extra - 1;
-		node->last_index = oldCount + extra - 1;
-		return B_OK;
+		if (taken) {
+			node->last_cluster = prefer + extra - 1;
+			node->last_index = oldCount + extra - 1;
+			return B_OK;
+		}
 	}
 	status_t status = B_OK;
 	bool wasContiguous = (node->flags & kFlagNoFat) != 0;
@@ -1859,12 +1897,12 @@ grow_directory(work* job, exfat_node* parent, exfat_node* directory)
 	bool stayedContiguous = false;
 	if (oldCount > 0 && (oldFlags & kFlagNoFat) != 0
 		&& bitmap_run_free(job->disk, tail + 1, 1)) {
-		status = bitmap_take(job, tail + 1, 1);
+		status = take_run(job, tail + 1, 1, &stayedContiguous);
 		if (status != B_OK)
 			return status;
 		newest = tail + 1;
-		stayedContiguous = true;
-	} else {
+	}
+	if (!stayedContiguous) {
 		status = alloc_one(job, &newest);
 		if (status != B_OK)
 			return status;
