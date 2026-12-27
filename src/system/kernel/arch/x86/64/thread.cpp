@@ -753,9 +753,13 @@ arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	// created by fork() has its parent's. fork() children do not come
 	// through here: they return through arch_restore_fork_frame(), which
 	// restores the parent's values.
-	const uint16 initialControl = 0x037f;
+	// FNINIT, not FLDCW: FLDCW first raises an x87 exception that is still
+	// pending, and exec() stays on the same thread, so a program that
+	// unmasked an exception and left one pending would cause an #MF in the
+	// kernel. FNINIT sets the control word to 0x037f, clears pending
+	// exceptions and resets the x87 registers.
 	const uint32 initialMxcsr = 0x1f80;
-	asm volatile("fldcw %0" : : "m" (initialControl));
+	asm volatile("fninit");
 	asm volatile("ldmxcsr %0" : : "m" (initialMxcsr));
 
 	// Return to userland. Never returns.
