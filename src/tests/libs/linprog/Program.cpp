@@ -109,7 +109,7 @@ SoftInequalityConstraints()
 }
 
 
-void
+bool
 ReplaceLeftSide()
 {
 	LinearSpec ls;
@@ -125,9 +125,48 @@ ReplaceLeftSide()
 	c1->SetLeftSide(1, x1, 2, x3);
 	c1->SetLeftSide(2, x1, 1, x3);
 
-	ls.Solve();
+	// x2 is no longer used, x1 and x3 are
+	bool ok = true;
+	if (ls.UsedVariables().CountItems() != 2) {
+		printf("FAIL: %d used variables, expected 2\n",
+			(int)ls.UsedVariables().CountItems());
+		ok = false;
+	}
+	ResultType result = ls.Solve();
 	printf("ls: %s\n", ls.ToString().String());
 	PrintResults(ls.AllVariables());
+	if (result != kOptimal) {
+		printf("FAIL: result %d, expected kOptimal\n", (int)result);
+		ok = false;
+	}
+	return ok;
+}
+
+
+bool
+RemoveConstraintFreesVariable()
+{
+	LinearSpec ls;
+	Variable* x1 = ls.AddVariable();
+	Variable* x2 = ls.AddVariable();
+
+	ls.AddConstraint(1.0, x1, OperatorType(kLE), 108);
+	Constraint* c2 = ls.AddConstraint(1.0, x2, OperatorType(kGE), 113);
+	ls.RemoveConstraint(c2);
+
+	// only x1 is still used: the remaining constraint can be solved
+	bool ok = true;
+	if (ls.UsedVariables().CountItems() != 1) {
+		printf("FAIL: %d used variables, expected 1\n",
+			(int)ls.UsedVariables().CountItems());
+		ok = false;
+	}
+	ResultType result = ls.Solve();
+	if (result != kOptimal) {
+		printf("FAIL: result %d, expected kOptimal\n", (int)result);
+		ok = false;
+	}
+	return ok;
 }
 
 
@@ -137,6 +176,9 @@ main()
 	Test1();
 	SoftConstraints();
 	SoftInequalityConstraints();	
-	ReplaceLeftSide();
+	bool ok = ReplaceLeftSide();
+	ok = RemoveConstraintFreesVariable() && ok;
+	printf("%s\n", ok ? "PASSED" : "FAILED");
+	return ok ? 0 : 1;
 }
 
