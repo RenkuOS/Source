@@ -1209,6 +1209,49 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 }
 
 
+/*!	Calls \a function for a buffer of a program, one piece at a time, with that
+	piece locked in memory. The buffer can be a mapping of the same file: a page
+	fault on it while \a function holds the lock of the inode would wait for
+	that lock in exfat_read_pages().
+*/
+status_t
+exfat_transfer_user(exfat_transfer_func function, Volume* volume, Inode* inode,
+	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes,
+	uint32 lockFlags)
+{
+	size_t left = *_numBytes;
+	*_numBytes = 0;
+	for (size_t i = 0; i < count && left > 0; i++) {
+		uint8* buffer = (uint8*)vecs[i].iov_base;
+		size_t length = min_c(vecs[i].iov_len, left);
+		left -= length;
+		while (length > 0) {
+			iovec vec;
+			vec.iov_base = buffer;
+			vec.iov_len = min_c(length,
+				kMaxTransfer - (size_t)(pos % (off_t)kMaxTransfer));
+			status_t status = lock_memory(buffer, vec.iov_len, lockFlags);
+			if (status != B_OK)
+				return status == B_NO_MEMORY ? status : B_BAD_ADDRESS;
+			size_t bytes = vec.iov_len;
+			status = function(volume, inode, pos, &vec, 1, &bytes);
+			unlock_memory(buffer, vec.iov_len, lockFlags);
+			if (status == B_ENTRY_NOT_FOUND && *_numBytes > 0)
+				return B_OK;
+			if (status != B_OK)
+				return status;
+			*_numBytes += bytes;
+			if (bytes < vec.iov_len)
+				return B_OK;
+			buffer += bytes;
+			pos += bytes;
+			length -= bytes;
+		}
+	}
+	return B_OK;
+}
+
+
 /*!	Zeroes the disk from the valid length up to \a pos, and moves the valid
 	length there. What the file cache has of that part is either zero as well,
 	or was changed through a mapping and is written later.
@@ -1241,17 +1284,10 @@ zero_up_to(Inode* inode, off_t pos)
 }
 
 
-status_t
-exfat_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
-	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
+static status_t
+write_pages(Volume* volume, Inode* inode, off_t pos, const iovec* vecs,
+	size_t count, size_t* _numBytes)
 {
-	Volume* volume = (Volume*)_volume->private_volume;
-	Inode* inode = (Inode*)_node->private_node;
-	if (volume->IsReadOnly())
-		return B_READ_ONLY_DEVICE;
-	if (inode->Map() == NULL)
-		return B_BAD_VALUE;
-
 	inode->ReadLock();
 	if (min_c(pos + (off_t)*_numBytes, inode->Size()) <= inode->ValidSize()) {
 		status_t status = exfat_device_transfer(volume, inode, pos, vecs,
@@ -1277,6 +1313,25 @@ exfat_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	}
 	inode->MetaUnlock();
 	return status;
+}
+
+
+status_t
+exfat_write_pages(fs_volume* _volume, fs_vnode* _node, void*,
+	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
+{
+	Volume* volume = (Volume*)_volume->private_volume;
+	Inode* inode = (Inode*)_node->private_node;
+	if (volume->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+	if (inode->Map() == NULL)
+		return B_BAD_VALUE;
+
+	if (count > 0 && IS_USER_ADDRESS(vecs[0].iov_base)) {
+		return exfat_transfer_user(write_pages, volume, inode, pos, vecs,
+			count, _numBytes, 0);
+	}
+	return write_pages(volume, inode, pos, vecs, count, _numBytes);
 }
 
 

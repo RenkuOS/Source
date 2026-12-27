@@ -325,4 +325,13 @@ struct InodesClusterTreeDefinition {
 
 typedef IteratableSplayTree<InodesClusterTreeDefinition> InodesClusterTree;
 
+// what exfat_transfer_user() calls for each piece of the buffer
+typedef status_t (*exfat_transfer_func)(Volume* volume, Inode* inode,
+	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes);
+
+status_t	exfat_transfer_user(exfat_transfer_func function, Volume* volume,
+				Inode* inode, off_t pos, const iovec* vecs, size_t count,
+				size_t* _numBytes, uint32 lockFlags);
+
+
 #endif	// INODE_H

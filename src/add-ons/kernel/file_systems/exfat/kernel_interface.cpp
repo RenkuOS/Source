@@ -290,6 +290,23 @@ exfat_can_page(fs_volume* _volume, fs_vnode* _node, void*)
 
 
 static status_t
+read_pages(Volume* volume, Inode* inode, off_t pos, const iovec* vecs,
+	size_t count, size_t* _numBytes)
+{
+	size_t bytes = *_numBytes;
+	inode->ReadLock();
+	status_t status = exfat_device_transfer(volume, inode, pos, vecs, count,
+		&bytes, false);
+	if (status == B_OK) {
+		*_numBytes = bytes;
+		status = exfat_zero_past_valid(inode, pos, vecs, count, bytes);
+	}
+	inode->ReadUnlock();
+	return status;
+}
+
+
+static status_t
 exfat_read_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
 {
@@ -299,17 +316,11 @@ exfat_read_pages(fs_volume* _volume, fs_vnode* _node, void*,
 	if (inode->FileCache() == NULL)
 		return B_BAD_VALUE;
 
-	off_t start = pos;
-	size_t bytes = *_numBytes;
-	inode->ReadLock();
-	status_t status = exfat_device_transfer(volume, inode, pos, vecs, count,
-		&bytes, false);
-	if (status == B_OK) {
-		*_numBytes = bytes;
-		status = exfat_zero_past_valid(inode, start, vecs, count, bytes);
+	if (count > 0 && IS_USER_ADDRESS(vecs[0].iov_base)) {
+		return exfat_transfer_user(read_pages, volume, inode, pos, vecs, count,
+			_numBytes, B_READ_DEVICE);
 	}
-	inode->ReadUnlock();
-	return status;
+	return read_pages(volume, inode, pos, vecs, count, _numBytes);
 }
 
 
