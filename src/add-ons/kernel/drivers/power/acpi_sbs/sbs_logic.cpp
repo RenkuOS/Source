@@ -207,6 +207,8 @@ sbs_decode_battery_info(const sbs_raw_state* raw, acpi_battery_info* out)
 		out->state = BATTERY_DISCHARGING;
 	else if (raw->current > 0)
 		out->state = BATTERY_CHARGING;
+	else if ((raw->battery_status & SBS_BSTAT_DISCHARGING) != 0)
+		out->state = BATTERY_DISCHARGING;
 	if ((raw->battery_status & SBS_BSTAT_TERM_DISCH) != 0)
 		out->state |= BATTERY_CRITICAL_STATE;
 
