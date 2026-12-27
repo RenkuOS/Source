@@ -204,8 +204,8 @@ Inode::UpdateNodeFromDisk()
 		}
 	}
 
-	uint32 numLinks = fNode.NumLinks();
-	fUnlinked = numLinks == 0 || (IsDirectory() && numLinks == 1);
+	// A directory with too many subdirectories to count has a link count of 1.
+	fUnlinked = fNode.NumLinks() == 0;
 
 	return B_OK;
 }
@@ -491,6 +491,9 @@ Inode::CheckEmpty()
 }
 
 
+/*!	Should be the last change of a transaction: if the transaction fails after
+	this, the caller has to call unremove_vnode().
+*/
 status_t
 Inode::Unlink(Transaction& transaction)
 {
@@ -506,15 +509,16 @@ Inode::Unlink(Transaction& transaction)
 	// its subdirectories.
 	if (IsDirectory() || numLinks == 1) {
 		fUnlinked = true;
-
 		fNode.num_links = 0;
 
-		status_t status = remove_vnode(fVolume->FSVolume(), fID);
+		status_t status = WriteBack(transaction);
 		if (status != B_OK)
 			return status;
-	} else
-		fNode.SetNumLinks(--numLinks);
 
+		return remove_vnode(fVolume->FSVolume(), fID);
+	}
+
+	fNode.SetNumLinks(--numLinks);
 	return WriteBack(transaction);
 }
 

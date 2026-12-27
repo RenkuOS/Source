@@ -897,20 +897,21 @@ ext2_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 
 		inode->WriteLockInTransaction(transaction);
 
-		status = inode->Unlink(transaction);
+		status = directoryIterator->RemoveEntry(transaction);
 		if (status != B_OK)
 			return status;
 
-		status = directoryIterator->RemoveEntry(transaction);
+		status = inode->Unlink(transaction);
 		if (status != B_OK)
 			return status;
 	}
 	entry_cache_remove(volume->ID(), directory->ID(), name);
 
 	status = transaction.Done();
-	if (status != B_OK)
+	if (status != B_OK) {
+		unremove_vnode(volume->FSVolume(), id);
 		entry_cache_add(volume->ID(), directory->ID(), name, id);
-	else
+	} else
 		notify_entry_removed(volume->ID(), directory->ID(), name, id);
 
 	return status;
@@ -1024,7 +1025,8 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 	// Add entry in destination directory
 	ino_t existentID;
-	bool replaced = false;
+	Vnode vnodeExistent;
+	Inode* existent = NULL;
 	status = newIterator->FindEntry(newName, &existentID);
 	if (status == B_OK) {
 		TRACE("ext2_rename(): found existing new entry\n");
@@ -1034,9 +1036,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 			return B_BAD_VALUE;
 		}
 
-		Vnode vnodeExistent(volume, existentID);
-		Inode* existent;
-
+		vnodeExistent.SetTo(volume, existentID);
 		if (vnodeExistent.Get(&existent) != B_OK)
 			return B_NAME_IN_USE;
 
@@ -1060,17 +1060,11 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		if (status != B_OK)
 			return status;
 
-		status = existent->Unlink(transaction);
-		if (status != B_OK)
-			return status;
-
 		if (existent->IsDirectory()) {
 			status = newDirectory->DecrementNumLinks(transaction);
 			if (status != B_OK)
 				return status;
 		}
-
-		replaced = true;
 	} else if (status == B_ENTRY_NOT_FOUND) {
 		newIterator->Restart();
 
@@ -1132,19 +1126,28 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	if (status != B_OK)
 		return status;
 
+	if (existent != NULL) {
+		status = existent->Unlink(transaction);
+		if (status != B_OK)
+			return status;
+	}
+
 	entry_cache_remove(volume->ID(), oldDirectory->ID(), oldName);
 	entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 	entry_cache_add(volume->ID(), newDirectory->ID(), newName, oldID);
 
 	status = transaction.Done();
 	if (status != B_OK) {
+		if (existent != NULL)
+			unremove_vnode(volume->FSVolume(), existentID);
+
 		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 		entry_cache_add(volume->ID(), oldDirectory->ID(), oldName, oldID);
 
 		return status;
 	}
 
-	if (replaced) {
+	if (existent != NULL) {
 		notify_entry_removed(volume->ID(), newDirectory->ID(), newName,
 			existentID);
 	}
@@ -1442,10 +1445,6 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
-	status = inode->Unlink(transaction);
-	if (status != B_OK)
-		return status;
-
 	status = directory->DecrementNumLinks(transaction);
 	if (status != B_OK)
 		return status;
@@ -1454,11 +1453,16 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
+	status = inode->Unlink(transaction);
+	if (status != B_OK)
+		return status;
+
 	entry_cache_remove(volume->ID(), directory->ID(), name);
 	entry_cache_remove(volume->ID(), id, "..");
 
 	status = transaction.Done();
 	if (status != B_OK) {
+		unremove_vnode(volume->FSVolume(), id);
 		entry_cache_add(volume->ID(), directory->ID(), name, id);
 		entry_cache_add(volume->ID(), id, "..", id);
 	} else
