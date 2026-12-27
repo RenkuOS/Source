@@ -13,6 +13,8 @@ struct VMVirtualAddressSpace final : VMUserAddressSpace {
 public:
 								VMVirtualAddressSpace(VMTranslationMap* map,
 									addr_t base, size_t size);
+	virtual	bool				CanResizeArea(VMArea* area, size_t newSize)
+									{ return false; }
 };
 
 

@@ -115,10 +115,14 @@ int nvmm_vcpu_getstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_inject(struct nvmm_machine *, struct nvmm_vcpu *);
 int nvmm_vcpu_run(struct nvmm_machine *, struct nvmm_vcpu *);
 
+/* Aborts on kernel mapping failure (e.g. if the attached backing area was
+ * unmapped, split, or had its protection changed via mprotect()). */
 int nvmm_gpa_map(struct nvmm_machine *, uintptr_t, gpaddr_t, size_t, int);
 int nvmm_gpa_unmap(struct nvmm_machine *, uintptr_t, gpaddr_t, size_t);
 int nvmm_hva_map(struct nvmm_machine *, uintptr_t, size_t);
 int nvmm_hva_attach(struct nvmm_machine *, uintptr_t, size_t);
+/* Note: nvmm_hva_unmap() on an attached slice drops host HVA tracking;
+ * call nvmm_gpa_unmap() first to revoke existing guest GPA access. */
 int nvmm_hva_unmap(struct nvmm_machine *, uintptr_t, size_t);
 
 int nvmm_gva_to_gpa(struct nvmm_machine *, struct nvmm_vcpu *, gvaddr_t,

@@ -392,6 +392,81 @@ main(void)
 			== 0x7777777777777777ULL,
 		"host area remains writable after nvmm_machine_destroy");
 
+	/* 7. resize_area() on host area while guest mapped must fail */
+	CHECK(nvmm_machine_create(&mach) == 0, "create machine for resize/cut tests");
+	CHECK(nvmm_hva_attach(&mach, (uintptr_t)slice, 2 * PAGE_SIZE) == 0,
+		"attach slice for resize test");
+	CHECK(nvmm_gpa_map(&mach, (uintptr_t)slice, 0x10000, 2 * PAGE_SIZE,
+			PROT_READ | PROT_WRITE) == 0,
+		"gpa_map slice for resize test");
+	CHECK(resize_area(shmArea, 8 * PAGE_SIZE) != B_OK,
+		"resize_area refused while host cache mapped into guest");
+	CHECK(nvmm_gpa_unmap(&mach, (uintptr_t)slice, 0x10000,
+			2 * PAGE_SIZE) == 0,
+		"gpa_unmap after resize refusal");
+	CHECK(nvmm_hva_unmap(&mach, (uintptr_t)slice, 2 * PAGE_SIZE) == 0,
+		"hva_unmap after resize refusal");
+
+	/* 8. munmap() of unrelated head page preserves the attached slice */
+	{
+		void *cutBase = mmap(NULL, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE,
+			MAP_SHARED | MAP_ANON, -1, 0);
+		if (cutBase == MAP_FAILED)
+			err(1, "mmap(cutBase)");
+		uint8_t *cutSlice = (uint8_t *)cutBase + PAGE_SIZE;
+		*(volatile uint64_t *)cutSlice = 0x1122334455667788ULL;
+		CHECK(nvmm_hva_attach(&mach, (uintptr_t)cutSlice, 2 * PAGE_SIZE) == 0,
+			"attach slice before head munmap");
+		if (munmap(cutBase, PAGE_SIZE) != 0)
+			err(1, "munmap(cut head)");
+		CHECK(nvmm_gpa_map(&mach, (uintptr_t)cutSlice, 0x10000, 2 * PAGE_SIZE,
+				PROT_READ | PROT_WRITE) == 0,
+			"gpa_map succeeds after head cut shifted cache virtual_base");
+		CHECK(*(volatile uint64_t *)cutSlice == 0x1122334455667788ULL,
+			"attached slice data intact after head cut");
+		CHECK(nvmm_gpa_unmap(&mach, (uintptr_t)cutSlice, 0x10000,
+				2 * PAGE_SIZE) == 0,
+			"gpa_unmap after head cut");
+		CHECK(nvmm_hva_unmap(&mach, (uintptr_t)cutSlice, 2 * PAGE_SIZE) == 0,
+			"hva_unmap after head cut");
+		munmap(cutSlice, 3 * PAGE_SIZE);
+	}
+
+	/* 9. munmap() of middle page between attach and gpa_map must be refused */
+	{
+		void *midBase = mmap(NULL, 4 * PAGE_SIZE, PROT_READ | PROT_WRITE,
+			MAP_SHARED | MAP_ANON, -1, 0);
+		if (midBase == MAP_FAILED)
+			err(1, "mmap(midBase)");
+		uint8_t *mid = (uint8_t *)midBase;
+		CHECK(nvmm_hva_attach(&mach, (uintptr_t)(mid + 2 * PAGE_SIZE),
+				2 * PAGE_SIZE) == 0,
+			"attach tail slice before middle munmap");
+		if (munmap(mid + PAGE_SIZE, PAGE_SIZE) != 0)
+			err(1, "munmap(cut mid)");
+		pid_t cpid = fork();
+		if (cpid < 0)
+			err(1, "fork(cut mid)");
+		if (cpid == 0) {
+			disable_debugger(1);
+			if (nvmm_gpa_map(&mach, (uintptr_t)(mid + 2 * PAGE_SIZE),
+					0x10000, 2 * PAGE_SIZE, PROT_READ | PROT_WRITE) == 0)
+				_exit(0);
+			_exit(2);
+		}
+		int st = 0;
+		CHECK(waitpid(cpid, &st, 0) == cpid
+				&& (!WIFEXITED(st) || WEXITSTATUS(st) != 0),
+			"gpa_map refused after middle cut split cache");
+		CHECK(nvmm_hva_unmap(&mach, (uintptr_t)(mid + 2 * PAGE_SIZE),
+				2 * PAGE_SIZE) == 0,
+			"hva_unmap after middle cut refusal");
+		munmap(mid, PAGE_SIZE);
+		munmap(mid + 2 * PAGE_SIZE, 2 * PAGE_SIZE);
+	}
+
+	CHECK(nvmm_machine_destroy(&mach) == 0, "destroy machine after VM edge tests");
+
 	munmap(shmBase, 4 * PAGE_SIZE);
 
 	printf("RESULT: %d passed, %d failed\n", sPassed, sFailed);

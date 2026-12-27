@@ -281,10 +281,11 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 		os_atomic_dec_uint(&mach->ncpus);
 	}
 
-	(*nvmm_impl->machine_destroy)(mach);
-
-	/* Free the machine vmspace. */
+	/* Destroy the machine vmspace before freeing machdata so any page-daemon
+	 * flush callbacks see valid machdata until torn down. */
 	os_vmspace_destroy(mach->vm);
+
+	(*nvmm_impl->machine_destroy)(mach);
 
 	/* Free the comm vmobj. */
 	os_vmobj_rel(mach->commvmobj);

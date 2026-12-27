@@ -344,6 +344,10 @@ struct haiku_vmobj {
 	VMCache *cache;
 	int32	ref_count;
 	bool	borrowed;
+	vaddr_t	attached_hva;
+	vsize_t	attached_size;
+	voff_t	attached_cache_offset;
+	voff_t	attached_virtual_base;
 };
 
 
@@ -695,7 +699,8 @@ os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
 		return NULL;
 
 	// Require B_SHARED_AREA so fork() takes REGION_NO_PRIVATE_MAP and cannot
-	// split the host area onto a new upper cache via vm_copy_on_write_area().
+	// split the host area onto a new upper cache via vm_copy_on_write_area(),
+	// and refuse kernel areas.
 	const uint32 kRequiredProtection
 		= B_READ_AREA | B_WRITE_AREA | B_SHARED_AREA;
 	VMArea *area = addressSpace->LookupArea(addr);
@@ -704,6 +709,7 @@ os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
 			|| size > area->Size()
 			|| (addr - area->Base()) > area->Size() - size
 			|| (area->protection & kRequiredProtection) != kRequiredProtection
+			|| (area->protection & B_KERNEL_AREA) != 0
 			|| area->cache == NULL) {
 		addressSpace->ReadUnlock();
 		return NULL;
@@ -727,8 +733,9 @@ os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
 	voff_t delta = (voff_t)(addr - area->Base());
 	voff_t relBase = area->cache_offset - cache->virtual_base;
 	voff_t cacheOff = relBase + delta;
+	voff_t absOff = area->cache_offset + delta;
 	voff_t span = (voff_t)size;
-	if (delta < 0 || relBase < 0 || cacheOff < relBase
+	if (delta < 0 || relBase < 0 || cacheOff < relBase || absOff < 0
 			|| span <= 0
 			|| cache->virtual_end < cache->virtual_base
 			|| span > (cache->virtual_end - cache->virtual_base)
@@ -738,6 +745,7 @@ os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
 		return NULL;
 	}
 
+	voff_t virtualBase = cache->virtual_base;
 	cache->AcquireRefLocked();
 	cache->Unlock();
 	addressSpace->ReadUnlock();
@@ -750,6 +758,10 @@ os_vmobj_attach_user(os_vmmap_t *map, vaddr_t addr, vsize_t size,
 	ret->cache = cache;
 	ret->ref_count = 0;
 	ret->borrowed = true;
+	ret->attached_hva = addr;
+	ret->attached_size = size;
+	ret->attached_cache_offset = absOff;
+	ret->attached_virtual_base = virtualBase;
 	*offset_out = cacheOff;
 	return ret;
 }
@@ -768,13 +780,80 @@ os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 	// cache, so the other way round a guest or host fault on this cache
 	// deadlocks with us.
 	VMAddressSpace* addressSpace = address_space_for(map);
-	status_t status = addressSpace->WriteLock();
-	if (status != B_OK)
-		return status;
+	VMAddressSpace* hostSpace = NULL;
+	vaddr_t sliceHva = 0;
+	voff_t sliceDelta = 0;
+	if (vmobj->borrowed) {
+		voff_t attachedRel = vmobj->attached_cache_offset
+			- vmobj->attached_virtual_base;
+		if (offset < attachedRel)
+			return B_BAD_VALUE;
+		sliceDelta = offset - attachedRel;
+		if (size > vmobj->attached_size
+			|| (vsize_t)sliceDelta > vmobj->attached_size - size) {
+			return B_BAD_VALUE;
+		}
+		sliceHva = vmobj->attached_hva + (vsize_t)sliceDelta;
+		hostSpace = address_space_for(&sDummyCurrentProcessMap);
+		if (hostSpace == NULL || hostSpace == VMAddressSpace::GetKernel()
+			|| hostSpace == addressSpace) {
+			return B_BAD_VALUE;
+		}
+		// Match Haiku VM lock order (MultiAddressSpaceLocker::_CompareItems):
+		// address spaces are ordered by ID descending, and NVMM guest spaces
+		// have ID -1 while process spaces have positive IDs, so lock the
+		// host space first and the guest space second.
+		status_t status = hostSpace->ReadLock();
+		if (status != B_OK)
+			return status;
+		status = addressSpace->WriteLock();
+		if (status != B_OK) {
+			hostSpace->ReadUnlock();
+			return status;
+		}
+	} else {
+		status_t status = addressSpace->WriteLock();
+		if (status != B_OK)
+			return status;
+	}
 
 	if (!vmobj->cache->Lock()) {
+		if (hostSpace != NULL)
+			hostSpace->ReadUnlock();
 		addressSpace->WriteUnlock();
 		return B_ERROR;
+	}
+
+	voff_t mapOffset = vmobj->cache->virtual_base + offset;
+	if (vmobj->borrowed) {
+		const uint32 kRequiredProtection
+			= B_READ_AREA | B_WRITE_AREA | B_SHARED_AREA;
+		VMArea* hostArea = hostSpace->LookupArea(sliceHva);
+		if (hostArea == NULL
+			|| sliceHva < hostArea->Base()
+			|| size > hostArea->Size()
+			|| (sliceHva - hostArea->Base()) > hostArea->Size() - size
+			|| (hostArea->protection & kRequiredProtection) != kRequiredProtection
+			|| (hostArea->protection & B_KERNEL_AREA) != 0
+			|| hostArea->page_protections != NULL
+			|| hostArea->cache != vmobj->cache
+			|| vmobj->cache->type != CACHE_TYPE_RAM
+			|| vmobj->cache->source != NULL) {
+			vmobj->cache->Unlock();
+			hostSpace->ReadUnlock();
+			addressSpace->WriteUnlock();
+			return B_BAD_VALUE;
+		}
+		voff_t curOff = hostArea->cache_offset + (voff_t)(sliceHva - hostArea->Base());
+		if (curOff != vmobj->attached_cache_offset + sliceDelta
+			|| vmobj->cache->virtual_end < curOff
+			|| (voff_t)size > vmobj->cache->virtual_end - curOff) {
+			vmobj->cache->Unlock();
+			hostSpace->ReadUnlock();
+			addressSpace->WriteUnlock();
+			return B_BAD_VALUE;
+		}
+		mapOffset = curOff;
 	}
 
 	uint32 wiring = B_LAZY_LOCK;
@@ -792,8 +871,8 @@ os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 		.alignment = B_PAGE_SIZE,
 	};
 	VMArea *area;
-	status = vm_map_cache(addressSpace, vmobj->cache,
-		vmobj->cache->virtual_base + offset, "nvmm_vmobj_area",
+	status_t status = vm_map_cache(addressSpace, vmobj->cache,
+		mapOffset, "nvmm_vmobj_area",
 		size, wiring, prot, maxprot, REGION_NO_PRIVATE_MAP, flags,
 		&addressRestrictions, kernel, &area, (void **)addr);
 
@@ -802,6 +881,8 @@ os_vmobj_map(os_vmmap_t *map, vaddr_t *addr, vsize_t size, os_vmobj_t *vmobj,
 		vmobj->cache->AcquireRefLocked();
 
 	vmobj->cache->Unlock();
+	if (hostSpace != NULL)
+		hostSpace->ReadUnlock();
 	addressSpace->WriteUnlock();
 
 	return status;
