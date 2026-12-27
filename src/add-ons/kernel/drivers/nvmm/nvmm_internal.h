@@ -124,6 +124,7 @@ struct nvmm_machine {
 	struct nvmm_vioapic *vioapic;
 	struct nvmm_vpic *vpic;
 	struct nvmm_vpit *vpit;
+	void *pt;
 };
 
 struct nvmm_impl {
@@ -169,6 +170,7 @@ int nvmm_init(void);
 void nvmm_fini(void);
 int nvmm_ioctl(struct nvmm_owner *, unsigned long, void *);
 void nvmm_kill_machines(struct nvmm_owner *);
+void nvmm_shutdown_quiesce(void);
 
 int nvmm_vcpu_get(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_cpu **);
 void nvmm_vcpu_put(struct nvmm_cpu *);
@@ -184,4 +186,7 @@ int haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
 bool haiku_signal_pending(void);
 #endif
 
+#ifdef __HAIKU__
+bool haiku_is_privileged(void);
+#endif
 #endif /* _NVMM_INTERNAL_H_ */
