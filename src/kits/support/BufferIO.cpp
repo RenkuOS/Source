@@ -25,7 +25,7 @@ BBufferIO::BBufferIO(BPositionIO* stream, size_t bufferSize, bool ownsStream)
 
 {
 	fBufferSize = max_c(bufferSize, 512);
-	fPosition = stream->Position();
+	fPosition = stream != NULL ? stream->Position() : 0;
 
 	// What can we do if this malloc fails ?
 	// I think R5 uses new, but doesn't catch the thrown exception
