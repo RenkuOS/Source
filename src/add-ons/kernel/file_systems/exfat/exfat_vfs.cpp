@@ -189,6 +189,12 @@ exfat_lookup_id(Volume* volume, Inode* directory, const char* name, ino_t* _id)
 	exfat_node found;
 	status_t status = exfat_lookup(volume->Store(), volume->Disk(), &dir, name,
 		&found);
+	if (status == B_BAD_DATA) {
+		// the entry may be just being written
+		MutexLocker allocation(volume->AllocLock());
+		status = exfat_lookup(volume->Store(), volume->Disk(), &dir, name,
+			&found);
+	}
 	if (status != B_OK)
 		return status;
 	*_id = volume->GetIno(found.entry_cluster, found.entry_index,
