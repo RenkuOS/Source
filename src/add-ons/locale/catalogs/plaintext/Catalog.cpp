@@ -6,6 +6,7 @@
 #include <PlainTextCatalog.h>
 
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <cstdio>
@@ -82,10 +83,19 @@ parseIDKey(const std::string& comment, uint32& id)
 	if (strncmp(comment.c_str(), kIDKeyMarker, markerLength) != 0)
 		return false;
 
+	// only plain decimal digits that fit into an uint32
 	const char* digits = comment.c_str() + markerLength;
+	if (*digits < '0' || *digits > '9')
+		return false;
+
+	errno = 0;
 	char* end;
-	id = strtoul(digits, &end, 10);
-	return end != digits && *end == '\0';
+	unsigned long value = strtoul(digits, &end, 10);
+	if (errno != 0 || *end != '\0' || (uint32)value != value)
+		return false;
+
+	id = value;
+	return true;
 }
 
 
@@ -276,7 +286,7 @@ PlainTextCatalog::ReadFromFile(const char *path)
 		if (!std::getline(catalogFile, comment,'\t').good())
 			return B_ERROR;
 
-		if (!std::getline(catalogFile, translated))
+		if (!std::getline(catalogFile, translated) && !catalogFile.eof())
 			return B_ERROR;
 
 		// We could do that :

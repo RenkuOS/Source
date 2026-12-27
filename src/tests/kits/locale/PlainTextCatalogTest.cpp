@@ -27,6 +27,8 @@ class PlainTextCatalogTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(WriteRead_IDKeys_KeepsEveryID);
 	CPPUNIT_TEST(ReadFromFile_NoFinalNewline_Loads);
 	CPPUNIT_TEST(ReadFromFile_HeaderWithoutNewline_Loads);
+	CPPUNIT_TEST(ReadFromFile_EmptyLastTranslationNoNewline_Loads);
+	CPPUNIT_TEST(ReadFromFile_BadIDMarker_IsOrdinaryKey);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -93,6 +95,44 @@ public:
 		PlainTextCatalog catalog(fPath, kSignature, "de");
 		CPPUNIT_ASSERT_EQUAL(B_OK, catalog.ReadFromFile());
 		CPPUNIT_ASSERT_EQUAL((int32)0, catalog.CountItems());
+	}
+
+	void ReadFromFile_EmptyLastTranslationNoNewline_Loads()
+	{
+		// collectcatkeys writes ID keys with an empty translation
+		{
+			PlainTextCatalog catalog(fPath, kSignature, "de");
+			CPPUNIT_ASSERT_EQUAL(B_OK, catalog.SetString(12345, ""));
+			CPPUNIT_ASSERT_EQUAL(B_OK, catalog.WriteToFile());
+		}
+		_RemoveFinalNewline();
+
+		PlainTextCatalog catalog(fPath, kSignature, "de");
+		// the fingerprint check fails unless the key is CatKey(12345) again
+		CPPUNIT_ASSERT_EQUAL(B_OK, catalog.ReadFromFile());
+		CPPUNIT_ASSERT_EQUAL((int32)1, catalog.CountItems());
+	}
+
+	void ReadFromFile_BadIDMarker_IsOrdinaryKey()
+	{
+		// A comment that only looks like the ID marker stays a comment
+		static const char* kComments[] = {
+			"B_TRANSLATE_ID:4294967296",
+			"B_TRANSLATE_ID:-1",
+			"B_TRANSLATE_ID: 7",
+		};
+		{
+			PlainTextCatalog catalog(fPath, kSignature, "de");
+			for (int i = 0; i < 3; i++) {
+				CPPUNIT_ASSERT_EQUAL(B_OK,
+					catalog.SetString("", "x", "", kComments[i]));
+			}
+			CPPUNIT_ASSERT_EQUAL(B_OK, catalog.WriteToFile());
+		}
+
+		PlainTextCatalog catalog(fPath, kSignature, "de");
+		CPPUNIT_ASSERT_EQUAL(B_OK, catalog.ReadFromFile());
+		CPPUNIT_ASSERT_EQUAL((int32)3, catalog.CountItems());
 	}
 
 private:
