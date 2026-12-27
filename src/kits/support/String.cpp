@@ -21,6 +21,7 @@
 #include <String.h>
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -487,8 +488,12 @@ BString::SetToFormatVarArgs(const char* format, va_list args)
 	int32 bytes = vsnprintf(buffer, bufferSize, format, clonedArgs);
 	va_end(clonedArgs);
 
-	if (bytes < 0)
+	if (bytes < 0) {
+		// out of memory leaves the string as it was
+		if (errno == ENOMEM)
+			return *this;
 		return Truncate(0);
+	}
 
 	if (bytes < bufferSize) {
 		SetTo(buffer);
@@ -503,8 +508,11 @@ BString::SetToFormatVarArgs(const char* format, va_list args)
 		return *this;
 
 	bytes = vsnprintf(resultBuffer, bytes + 1, format, args);
-	if (bytes < 0)
-		bytes = 0;
+	if (bytes < 0) {
+		// it worked the first time, so it ran out of memory
+		result.UnlockBuffer(0);
+		return *this;
+	}
 
 	result.UnlockBuffer(bytes);
 	return Adopt(result);
@@ -2348,10 +2356,10 @@ BString::_MakeWritable()
 	if (atomic_get(&_ReferenceCount()) > 1) {
 		// It might be shared, and this requires special treatment
 		char* newData = _Clone(fPrivateData, Length());
-		_ReleasePrivateData();
 		if (newData == NULL)
 			return B_NO_MEMORY;
 
+		_ReleasePrivateData();
 		fPrivateData = newData;
 	}
 
@@ -2735,23 +2743,31 @@ BString::_DoCharacterEscape(const char* string, const char* setOfCharsToEscape,
 BString&
 BString::_DoCharacterDeescape(const char* string, char escapeChar)
 {
-	int32 sourceLength = string_length(string);
-	if (string == fPrivateData && sourceLength == Length()) {
-		// In place: the length stays, so _MakeWritable() only detaches a
-		// shared buffer, copying it while it still holds a reference.
-		if (_MakeWritable() != B_OK)
-			return *this;
-	} else {
-		SourceCopy source(fPrivateData, Length(), string, sourceLength);
-		if (source.InitCheck() != B_OK
-			|| _MakeWritable(sourceLength, false) != B_OK) {
-			return *this;
-		}
-
-		memcpy(fPrivateData, source.String(), sourceLength);
+	// Build the result in a new buffer and only then drop the old one:
+	// "string" may point into it, and on failure the string stays as it was.
+	int32 length = string_length(string);
+	int32 newLength = length;
+	for (int32 i = 0; i < length; i++) {
+		if (string[i] == escapeChar)
+			newLength--;
 	}
-	const char escape[2] = { escapeChar, '\0' };
-	return _DoReplace(escape, "", REPLACE_ALL, 0, KEEP_CASE);
+
+	if (newLength == length && string == fPrivateData && length == Length())
+		return *this;
+
+	char* newData = _Allocate(newLength);
+	if (newData == NULL)
+		return *this;
+
+	char* newString = newData;
+	for (int32 i = 0; i < length; i++) {
+		if (string[i] != escapeChar)
+			*newString++ = string[i];
+	}
+
+	_ReleasePrivateData();
+	fPrivateData = newData;
+	return *this;
 }
 
 
