@@ -109,17 +109,19 @@ hold_parent(Volume* volume, Inode* child, held_parent* parent,
 	memset(grand, 0, sizeof(*grand));
 	if (child->ID() == 1)
 		return B_OK;
+	// The folder of a deleted file can be gone. The file has no entry to
+	// update anymore, so it does not need it.
 	status_t status = get_vnode(volume->FSVolume(), child->Parent(),
 		(void**)&parent->inode);
 	if (status != B_OK)
-		return status;
+		return child->IsDeleted() ? B_OK : status;
 	parent->held = true;
 	if (parent->inode->ID() != 1) {
 		status = get_vnode(volume->FSVolume(), parent->inode->Parent(),
 			(void**)&grand->inode);
 		if (status != B_OK) {
 			release_parent(volume, parent);
-			return status;
+			return child->IsDeleted() ? B_OK : status;
 		}
 		grand->held = true;
 	}
