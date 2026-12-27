@@ -73,5 +73,7 @@ UnitTestLib libsupporttest.so
 SimpleTest current_date_time_test : current_date_time_test.cpp : be ;
 SimpleTest compression_test : compression_test.cpp : be [ TargetLibsupc++ ] ;
 SimpleTest buffer_io_test : buffer_io_test.cpp : be ;
+UsePrivateHeaders app ;
+SimpleTest beep_timeout_test : beep_timeout_test.cpp : be ;
 
 SubInclude HAIKU_TOP src tests kits support remoteobjectdef ;

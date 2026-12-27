@@ -13,6 +13,11 @@
 #include <MediaSounds.h>
 
 
+// A media server that hangs must not block the caller, often a window
+// thread, for good
+static const bigtime_t kTimeout = 3000000;
+
+
 /*!	Returns the status a media server replied with. The media add-on server
 	replies with the status as the reply's \c what code, and the media server
 	sends no reply on success (the message deleted unanswered sends a
@@ -43,7 +48,7 @@ system_beep(const char* eventName)
 	msg.AddString(MEDIA_NAME_KEY, eventName ? eventName : MEDIA_SOUNDS_BEEP);
 	msg.AddString(MEDIA_TYPE_KEY, MEDIA_TYPE_SOUNDS);
 
-	if (messenger.SendMessage(&msg, &reply) != B_OK)
+	if (messenger.SendMessage(&msg, &reply, kTimeout, kTimeout) != B_OK)
 		return B_BAD_REPLY;
 
 	return reply_status(reply);
@@ -69,7 +74,7 @@ add_system_beep_event(const char* name, uint32 flags)
 	msg.AddString(MEDIA_TYPE_KEY, MEDIA_TYPE_SOUNDS);
 	msg.AddInt32(MEDIA_FLAGS_KEY, flags);
 
-	if (messenger.SendMessage(&msg, &reply) != B_OK)
+	if (messenger.SendMessage(&msg, &reply, kTimeout, kTimeout) != B_OK)
 		return B_BAD_REPLY;
 
 	return reply_status(reply);
