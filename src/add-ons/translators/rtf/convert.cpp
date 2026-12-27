@@ -432,13 +432,20 @@ TextOutput::GroupEnd(RTF::Group *group)
 
 	// has the style been changed?
 	if (!text_runs_are_equal(last, fCurrentRun)) {
-		if (fCurrentRun != NULL && last != NULL
-			&& fCurrentRun->offset == fOffset) {
+		if (last == NULL) {
+			// no text follows the outermost group
+			if (group == &Start())
+				return;
+			// the text before the group had the default style
+			last = copy_text_run(NULL);
+		}
+
+		if (fCurrentRun != NULL && fCurrentRun->offset == fOffset) {
 			// replace the current one, we don't need it anymore
 			fCurrentRun->color = last->color;
 			fCurrentRun->font = last->font;
 			delete last;
-		} else if (last) {
+		} else {
 			// adopt the text_run from the previous group
 			last->offset = fOffset;
 			fRuns.AddItem(last);
@@ -799,6 +806,20 @@ status_t convert_styled_text_to_rtf(
 		}
 		rtfFile << "}";
 
+		// The text before the first run has the default style.
+		int32 textLength = plainText.Length();
+		int32 firstOffset = textLength;
+		if (styles->count > 0) {
+			firstOffset = std::min(std::max(styles->runs[0].offset, (int32)0),
+				textLength);
+		}
+		if (firstOffset > 0) {
+			BString segment;
+			plainText.CopyInto(segment, 0, firstOffset);
+			rtfFile << "\\pard\\plain ";
+			append_rtf_text(rtfFile, segment);
+		}
+
 		// Now we put out the actual text with styling information run by run
 		for (int i = 0; i < styles->count; i++) {
 			// Find font and color indices
@@ -826,7 +847,6 @@ status_t convert_styled_text_to_rtf(
 				<< static_cast<int>(styles->runs[i].font.Size() * 2);
 
 			// The offsets come from the file: keep them in the text.
-			int32 textLength = plainText.Length();
 			int32 start = std::min(std::max(styles->runs[i].offset,
 				(int32)0), textLength);
 			int32 end = textLength;
