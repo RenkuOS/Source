@@ -459,13 +459,43 @@ KDiskDeviceManager::FindPartition(partition_id id)
 }
 
 
+/*!	Returns whether \a filePath leads to the file of \a device. A file that was
+	looked up before the manager was locked may have been deleted since, and its
+	node used for another image. The one of \a device can't, as it is open.
+*/
+static bool
+is_path_of(const char* filePath, KFileDiskDevice* device)
+{
+	struct stat st;
+	return stat(filePath, &st) == 0 && device->IsForFile(st.st_dev, st.st_ino);
+}
+
+
+/*!	Finds the device of a file. The file counts, not its path: an image may have
+	been renamed since, and another one may have got its name.
+*/
 KFileDiskDevice*
-KDiskDeviceManager::FindFileDevice(const char* filePath)
+KDiskDeviceManager::FindFileDevice(dev_t volume, ino_t node)
 {
 	for (int32 cookie = 0; KDiskDevice* device = NextDevice(&cookie); ) {
 		KFileDiskDevice* fileDevice = dynamic_cast<KFileDiskDevice*>(device);
-		if (fileDevice && fileDevice->FilePath()
-			&& !strcmp(filePath, fileDevice->FilePath())) {
+		if (fileDevice != NULL && fileDevice->IsForFile(volume, node))
+			return fileDevice;
+	}
+	return NULL;
+}
+
+
+/*!	Finds the device of a deleted file that had the path \a filePath.
+*/
+KFileDiskDevice*
+KDiskDeviceManager::_FindDeletedFileDevice(const char* filePath)
+{
+	for (int32 cookie = 0; KDiskDevice* device = NextDevice(&cookie); ) {
+		KFileDiskDevice* fileDevice = dynamic_cast<KFileDiskDevice*>(device);
+		if (fileDevice != NULL && fileDevice->FilePath() != NULL
+			&& strcmp(filePath, fileDevice->FilePath()) == 0
+			&& fileDevice->IsFileRemoved()) {
 			return fileDevice;
 		}
 	}
@@ -560,8 +590,18 @@ KDiskDeviceManager::RegisterPartition(partition_id id)
 KFileDiskDevice*
 KDiskDeviceManager::RegisterFileDevice(const char* filePath)
 {
+	if (filePath == NULL)
+		return NULL;
+
+	// look up the path before locking the manager, as this may take a while
+	struct stat st;
+	const bool exists = stat(filePath, &st) == 0;
+
 	if (ManagerLocker locker = this) {
-		if (KFileDiskDevice* device = FindFileDevice(filePath)) {
+		KFileDiskDevice* device = exists
+			? FindFileDevice(st.st_dev, st.st_ino)
+			: _FindDeletedFileDevice(filePath);
+		if (device != NULL && (!exists || is_path_of(filePath, device))) {
 			device->Register();
 			return device;
 		}
@@ -761,10 +801,17 @@ KDiskDeviceManager::CreateFileDevice(const char* filePath, bool* newlyCreated)
 		return error;
 	filePath = normalizedFilePath.Path();
 
+	struct stat st;
+	if (stat(filePath, &st) != 0)
+		return errno;
+
 	KFileDiskDevice* device = NULL;
 	if (ManagerLocker locker = this) {
 		// check, if the device does already exist
-		if ((device = FindFileDevice(filePath))) {
+		if ((device = FindFileDevice(st.st_dev, st.st_ino))) {
+			if (!is_path_of(filePath, device))
+				return B_ENTRY_NOT_FOUND;
+
 			if (newlyCreated)
 				*newlyCreated = false;
 
@@ -778,6 +825,11 @@ KDiskDeviceManager::CreateFileDevice(const char* filePath, bool* newlyCreated)
 
 		// initialize and add the device
 		error = device->SetTo(filePath);
+
+		// If the path leads to another file by now, that one may already have a
+		// device, and could then be mounted twice.
+		if (error == B_OK && !device->IsForFile(st.st_dev, st.st_ino))
+			error = B_ENTRY_NOT_FOUND;
 
 		// Note: Here we are allowed to lock a device although already having
 		// the manager locked, since it is not yet added to the manager.

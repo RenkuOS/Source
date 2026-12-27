@@ -27,6 +27,8 @@ public:
 	void Unset();
 
 	const char *FilePath() const;
+	bool IsForFile(dev_t volume, ino_t node) const;
+	bool IsFileRemoved() const;
 
 //	virtual void Dump(bool deep = true, int32 level = 0);
 
@@ -42,6 +44,10 @@ private:
 
 private:
 	char			*fFilePath;
+	int				fFile;
+	dev_t			fFileVolume;
+	ino_t			fFileNode;
+	bool			fFileWasRemoved;
 };
 
 
