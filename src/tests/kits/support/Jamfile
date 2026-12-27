@@ -33,6 +33,7 @@ UnitTestLib libsupporttest.so
 		PointerListTest.cpp
 		PositionIOTest.cpp
 
+		StackOrHeapArrayTest.cpp
 		StopWatchTest.cpp
 		StringAccessTest.cpp
 		StringAllocFailureTest.cpp
