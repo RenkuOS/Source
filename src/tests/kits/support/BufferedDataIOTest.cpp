@@ -87,6 +87,8 @@ class BufferedDataIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Read_AfterWriteFlushError_ReturnsError);
 	CPPUNIT_TEST(Write_AfterReadAhead_KeepsUnreadData);
 	CPPUNIT_TEST(Write_AfterReadAhead_WritesAtReadPosition);
+	CPPUNIT_TEST(Write_AfterReadAheadAndSeek_WritesAtNewPosition);
+	CPPUNIT_TEST(Write_EmptyAfterReadAhead_LeavesStream);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -247,6 +249,60 @@ public:
 		CPPUNIT_ASSERT(memcmp(written + 15, data + 15, 600) == 0);
 		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
 		CPPUNIT_ASSERT(memcmp(buffer, data + 15, 10) == 0);
+	}
+
+	void Write_AfterReadAheadAndSeek_WritesAtNewPosition()
+	{
+		char data[2000];
+		fill(data, sizeof(data));
+		BMallocIO file;
+		file.Write(data, sizeof(data));
+		file.Seek(0, SEEK_SET);
+
+		BBufferedDataIO buffered(file, 512, false);
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.InitCheck());
+
+		// the caller moves the stream itself after a read
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		file.Seek(1000, SEEK_SET);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.Write("HELLO", 5));
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
+
+		const char* written = (const char*)file.Buffer();
+		CPPUNIT_ASSERT(memcmp(written, data, 1000) == 0);
+		CPPUNIT_ASSERT(memcmp(written + 1000, "HELLO", 5) == 0);
+		CPPUNIT_ASSERT_EQUAL((off_t)1005, file.Position());
+
+		// and back to the start, before what was read ahead
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		file.Seek(0, SEEK_SET);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.Write("WORLD", 5));
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
+
+		written = (const char*)file.Buffer();
+		CPPUNIT_ASSERT(memcmp(written, "WORLD", 5) == 0);
+		CPPUNIT_ASSERT_EQUAL((off_t)5, file.Position());
+		CPPUNIT_ASSERT_EQUAL((size_t)2000, file.BufferLength());
+	}
+
+	void Write_EmptyAfterReadAhead_LeavesStream()
+	{
+		char data[2000];
+		fill(data, sizeof(data));
+		BMallocIO file;
+		file.Write(data, sizeof(data));
+		file.Seek(0, SEEK_SET);
+
+		BBufferedDataIO buffered(file, 512, false);
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.InitCheck());
+
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)0, buffered.Write("x", 0));
+		CPPUNIT_ASSERT_EQUAL((off_t)512, file.Position());
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		CPPUNIT_ASSERT(memcmp(buffer, data + 10, 10) == 0);
 	}
 };
 
