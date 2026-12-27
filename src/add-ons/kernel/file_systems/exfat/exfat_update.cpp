@@ -906,15 +906,69 @@ static status_t
 shrink_allocation(work* job, exfat_node* parent, exfat_node* node,
 	uint64 dataLength, uint64 validLength, const exfat_time* now, bool stamp);
 
+struct dir_cursor {
+	uint32		cluster;
+	uint32		cluster_index;
+	uint64		cached_block;
+	bool		has_block;
+};
+
+static status_t
+dir_read_entry_seq(work* job, const exfat_node* directory, dir_cursor* cur,
+	uint32 index, uint8 out[32])
+{
+	uint64 byteOffset = (uint64)index * 32;
+	if (byteOffset + 32 > directory->data_length)
+		return B_BAD_VALUE;
+	uint32 csize = cluster_size(job->disk);
+	uint32 targetClusterIdx = (uint32)(byteOffset / csize);
+	uint32 withinCluster = (uint32)(byteOffset % csize);
+	if (!cur->has_block || targetClusterIdx < cur->cluster_index) {
+		cur->cluster = directory->first_cluster;
+		cur->cluster_index = 0;
+		cur->has_block = false;
+	}
+	if ((directory->flags & kFlagNoFat) != 0) {
+		cur->cluster = directory->first_cluster + targetClusterIdx;
+		cur->cluster_index = targetClusterIdx;
+	} else {
+		while (cur->cluster_index < targetClusterIdx) {
+			uint32 next;
+			status_t status = next_cluster(job, directory->first_cluster,
+				directory->data_length, directory->flags, cur->cluster,
+				cur->cluster_index, &next);
+			if (status != B_OK)
+				return status;
+			cur->cluster = next;
+			cur->cluster_index++;
+			cur->has_block = false;
+		}
+	}
+	uint64 block = cluster_block(job->disk, cur->cluster)
+		+ withinCluster / job->disk->block_size;
+	if (!cur->has_block || cur->cached_block != block) {
+		status_t status = read_block(job, block);
+		if (status != B_OK)
+			return status;
+		cur->cached_block = block;
+		cur->has_block = true;
+	}
+	memcpy(out, job->block + (withinCluster % job->disk->block_size), 32);
+	return B_OK;
+}
+
 static status_t
 find_slot(work* job, exfat_node* parent, exfat_node* directory, uint32 need,
 	uint32 avoidIndex, uint32 avoidCount, uint32* slot)
 {
 	uint32 capacity = (uint32)(directory->data_length / 32);
 	uint32 index = 0;
+	dir_cursor cur;
+	memset(&cur, 0, sizeof(cur));
 	while (index < capacity) {
 		uint8 primary[32];
-		status_t status = read_set(job, directory, index, primary, 1);
+		status_t status = dir_read_entry_seq(job, directory, &cur, index,
+			primary);
 		if (status != B_OK)
 			return status;
 		uint8 type = primary[0];
@@ -924,6 +978,8 @@ find_slot(work* job, exfat_node* parent, exfat_node* directory, uint32 need,
 				if (status != B_OK)
 					return status;
 				capacity = (uint32)(directory->data_length / 32);
+				// growing used the block buffer
+				cur.has_block = false;
 				continue;
 			}
 			*slot = index;
@@ -937,7 +993,8 @@ find_slot(work* job, exfat_node* parent, exfat_node* directory, uint32 need,
 			uint32 run = 0;
 			uint32 start = index;
 			while (index < capacity) {
-				status = read_set(job, directory, index, primary, 1);
+				status = dir_read_entry_seq(job, directory, &cur, index,
+					primary);
 				if (status != B_OK)
 					return status;
 				if (primary[0] == 0 || primary[0] >= 0x80)
@@ -1362,57 +1419,6 @@ entry_cluster(work* job, const exfat_node* directory, uint32 index,
 	uint32 within;
 	return cluster_at(job, directory->first_cluster, directory->data_length,
 		directory->flags, (uint64)index * 32, cluster, &within);
-}
-
-struct dir_cursor {
-	uint32		cluster;
-	uint32		cluster_index;
-	uint64		cached_block;
-	bool		has_block;
-};
-
-static status_t
-dir_read_entry_seq(work* job, const exfat_node* directory, dir_cursor* cur,
-	uint32 index, uint8 out[32])
-{
-	uint64 byteOffset = (uint64)index * 32;
-	if (byteOffset + 32 > directory->data_length)
-		return B_BAD_VALUE;
-	uint32 csize = cluster_size(job->disk);
-	uint32 targetClusterIdx = (uint32)(byteOffset / csize);
-	uint32 withinCluster = (uint32)(byteOffset % csize);
-	if (!cur->has_block || targetClusterIdx < cur->cluster_index) {
-		cur->cluster = directory->first_cluster;
-		cur->cluster_index = 0;
-		cur->has_block = false;
-	}
-	if ((directory->flags & kFlagNoFat) != 0) {
-		cur->cluster = directory->first_cluster + targetClusterIdx;
-		cur->cluster_index = targetClusterIdx;
-	} else {
-		while (cur->cluster_index < targetClusterIdx) {
-			uint32 next;
-			status_t status = next_cluster(job, directory->first_cluster,
-				directory->data_length, directory->flags, cur->cluster,
-				cur->cluster_index, &next);
-			if (status != B_OK)
-				return status;
-			cur->cluster = next;
-			cur->cluster_index++;
-			cur->has_block = false;
-		}
-	}
-	uint64 block = cluster_block(job->disk, cur->cluster)
-		+ withinCluster / job->disk->block_size;
-	if (!cur->has_block || cur->cached_block != block) {
-		status_t status = read_block(job, block);
-		if (status != B_OK)
-			return status;
-		cur->cached_block = block;
-		cur->has_block = true;
-	}
-	memcpy(out, job->block + (withinCluster % job->disk->block_size), 32);
-	return B_OK;
 }
 
 static status_t
