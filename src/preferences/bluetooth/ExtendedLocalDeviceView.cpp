@@ -9,6 +9,7 @@
 
 #include "ExtendedLocalDeviceView.h"
 
+#include <bluetooth/HCI/btHCI_command.h>
 #include <bluetooth/bdaddrUtils.h>
 
 #include "defs.h"
@@ -35,8 +36,6 @@ ExtendedLocalDeviceView::ExtendedLocalDeviceView(LocalDevice* bDevice,
 
 	fDiscoverable = new BCheckBox("Discoverable",
 		B_TRANSLATE("Discoverable"), new BMessage(SET_DISCOVERABLE));
-	fVisible = new BCheckBox("Visible",
-		B_TRANSLATE("Show name"), new BMessage(SET_VISIBLE));
 	fAuthentication = new BCheckBox("Authenticate",
 		B_TRANSLATE("Authenticate"), new BMessage(SET_AUTHENTICATION));
 	fAuthentication->SetEnabled(false);
@@ -49,7 +48,6 @@ ExtendedLocalDeviceView::ExtendedLocalDeviceView(LocalDevice* bDevice,
 		.AddGroup(B_HORIZONTAL, 0)
 			.SetInsets(5)
 			.Add(fDiscoverable)
-			.Add(fVisible)
 			.Add(fAuthentication)
 		.End()
 	.End();
@@ -72,14 +70,8 @@ ExtendedLocalDeviceView::SetLocalDevice(LocalDevice* lDevice)
 		ClearDevice();
 
 		int value = fDevice->GetDiscoverable();
-		if (value == 1)
+		if (value >= 0 && (value & HCI_SCAN_INQUIRY) != 0)
 			fDiscoverable->SetValue(true);
-		else if (value == 2)
-			fVisible->SetValue(true);
-		else if  (value == 3) {
-			fDiscoverable->SetValue(true);
-			fVisible->SetValue(true);
-		}
 #if 0
 //		TODO implement GetAuthentication in LocalDevice
 		if (fDevice->GetAuthentication())
@@ -93,7 +85,6 @@ void
 ExtendedLocalDeviceView::AttachedToWindow()
 {
 	fDiscoverable->SetTarget(this);
-	fVisible->SetTarget(this);
 	fAuthentication->SetTarget(this);
 }
 
@@ -120,17 +111,12 @@ ExtendedLocalDeviceView::MessageReceived(BMessage* message)
 
 	switch (message->what) {
 		case SET_DISCOVERABLE:
-		case SET_VISIBLE:
-			fScanMode = 0;
-
+			// Page scan always: the paired devices (keyboards, gamepads)
+			// connect to us when they are switched on. It was a "Show name"
+			// box, but it has nothing to do with the name.
+			fScanMode = HCI_SCAN_PAGE;
 			if (fDiscoverable->Value())
-				fScanMode = 1;
-
-			if (fVisible->Value())
-				fScanMode = 2;
-
-			if (fVisible->Value() && fDiscoverable->Value())
-				fScanMode = 3;
+				fScanMode |= HCI_SCAN_INQUIRY;
 
 			if (fDevice != NULL)
 				fDevice->SetDiscoverable(fScanMode);
@@ -151,7 +137,6 @@ ExtendedLocalDeviceView::MessageReceived(BMessage* message)
 void
 ExtendedLocalDeviceView::SetEnabled(bool value)
 {
-	fVisible->SetEnabled(value);
 	fAuthentication->SetEnabled(value);
 	fDiscoverable->SetEnabled(value);
 }
@@ -160,7 +145,6 @@ ExtendedLocalDeviceView::SetEnabled(bool value)
 void
 ExtendedLocalDeviceView::ClearDevice()
 {
-	fVisible->SetValue(false);
 	fAuthentication->SetValue(false);
 	fDiscoverable->SetValue(false);
 }

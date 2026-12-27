@@ -27,6 +27,8 @@ public:
 
 	status_t			RequestServiceRecords();
 	status_t			NotifyProfiles();
+	// the 16-bit service classes of the records read, up to \a max
+	int32				ServiceClasses(uint16* classes, int32 max);
 
 private:
 

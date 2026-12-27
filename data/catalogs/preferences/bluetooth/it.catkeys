@@ -1,5 +1,5 @@
-1	italian	x-vnd.Haiku-BluetoothPrefs	305903693
-Laptop	Settings view		Laptop
+1	italian	x-vnd.Haiku-BluetoothPrefs	517853420
+Laptop	Settings view		Portatile
 Only from trusted devices	Settings view		Solo da dispositivi affidabili
 15 secs	Settings view		15 secondi
 Quit	main		Esci
@@ -13,11 +13,8 @@ Remote devices	Window		Dispositivi remoti
 Settings	Window		Impostazioni
 Stop bluetooth services…	Window		Interrompi i servizi bluetooth…
 61 secs	Settings view		61 secondi
-Add…	Remote devices		Aggiungi…
-Revert	Window		Ripristina
 Refresh local devices…	Window		Aggiornamento dispositivi locali…
 Disconnect	Remote devices		Disconnetti
-Defaults	Window		Predefiniti
 From all devices	Settings view		Da tutti i dispositivi
 Start bluetooth services…	Window		Avvia servizi bluetooth…
 Launch now	main		Avvia adesso
@@ -27,11 +24,8 @@ Pick device…	Settings view		Scegli dispositivo…
 Always ask	Settings view		Chiedi sempre
 With support of:\n - Mika Lindqvist\n - Adrien Destugues\n - Maksym Yevmenkin\n\nThanks to the individuals who helped…\n\nShipping/donating hardware:\n - Henry Jair Abril Florez (el Colombian)\n\t& Stefanie Bartolich\n - Edwin Erik Amsler\n - Dennis d'Entremont\n - Luroh\n - Pieter Panman\n\nEconomically:\n - Karl vom Dorff, Andrea Bernardi (OSDrawer),\n - Matt M, Doug F, Hubert H,\n - Sebastian B, Andrew M, Jared E,\n - Frederik H, Tom S, Ferry B,\n - Greg G, David F, Richard S, Martin W:\n\nWith patches:\n - Michael Weirauch\n - Fredrik Ekdahl\n - Raynald Lesieur\n - Andreas Färber\n - Joerg Meyer\nTesting:\n - Petter H. Juliussen\nWho gave me all the knowledge:\n - the yellowTAB team	main		Con il supporto di:\n - Mika Lindqvist\n - Adrien Destugues\n - Maksym Yevmenkin\n\nGrazie a tutti coloro che hanno contributo…\n\nHanno donato dell'hardware:\n - Henry Jair Abril Florez (el Colombian)\n\t& Stefanie Bartolich\n - Edwin Erik Amsler\n - Dennis d'Entremont\n - Luroh\n - Pieter Panman\n\nHanno contribuito economicamente:\n - Karl vom Dorff, Andrea Bernardi (OSDrawer),\n - Matt M, Doug F, Hubert H,\n - Sebastian B, Andrew M, Jared E,\n - Frederik H, Tom S, Ferry B,\n - Greg G, David F, Richard S, Martin W:\n\nCon le patch di:\n - Michael Weirauch\n - Fredrik Ekdahl\n - Raynald Lesieur\n - Andreas Färber\n - Joerg Meyer\nTest:\n - Petter H. Juliussen\nUn grazie speciale a:\n - il team di yellowTAB
 Help	Window		Aiuto
-Pair…	Remote devices		Associa…
 Incoming connections policy:	Settings view		Regole per connessioni in entrata:
 Retrieving names…	Inquiry panel		Recupero nomi in corso…
-Show name	Extended local device view		Mostra nome
-Add device to list	Inquiry panel		Aggiungi dispositivo alla lista
 The Bluetooth services are not currently running on this system.	main		I servizi Bluetooth non sono al momento in esecuzione su questo sistema.
 Discoverable	Extended local device view		Individuabile
 Authenticate	Extended local device view		Autenticazione
@@ -42,3 +36,79 @@ Handheld	Settings view		Palmare
  packets: 	Device View		 pacchetti: 
 About Bluetooth…	Window		Informazioni su Bluetooth…
 Starting scan…	Inquiry panel		Avvia scansione…
+Computer	Device kind		Computer
+Phone	Device kind		Telefono
+Audio	Device kind		Audio
+Keyboard	Device kind		Tastiera
+Mouse	Device kind		Mouse
+Gamepad	Device kind		Gamepad
+Device	Device kind		Dispositivo
+Connected	Device list		Connesso
+Connecting…	Device list		Connessione…
+Not connected	Device list		Non connesso
+Connect	Remote devices		Connetti
+Cancel	Remote devices		Annulla
+Pair	Inquiry panel		Associa
+Add device	Remote devices		Aggiungi
+Services	Device window		Servizi
+Hands-free	Device window		Vivavoce
+Headset	Device window		Auricolare
+Type:	Device window		Tipo:
+Connected, encrypted	Device window		Connesso, cifrato
+Dial-up networking	Device window		Connessione remota (DUN)
+OK	Device window		OK
+Connect	Device window		Connetti
+Forget the device	Device window		Dimentica il dispositivo
+Phone book	Device window		Rubrica
+Bluetooth	Device window		Bluetooth
+Connecting…	Device window		Connessione…
+Not known until connected	Device window		Noti dopo la connessione
+SIM access	Device window		Accesso alla SIM
+Messages	Device window		Messaggi
+The audio output of the system	Device window		Uscita audio del sistema
+Use as audio output	Device window		Usa come uscita audio
+Paired, without confirmation (Just Works)	Device window		Associato, senza conferma (Just Works)
+Paired, confirmed by number	Device window		Associato, confermato col codice numerico
+Disconnecting…	Device window		Disconnessione…
+Audio	Device window		Audio
+Speakers or headphones	Device window		Altoparlanti o cuffie
+Not connected	Device window		Non connesso
+The Bluetooth server does not know this device	Device window		Il server Bluetooth non conosce questo dispositivo
+Pairing:	Device window		Associazione:
+Speaker volume	Device window		Volume dell'altoparlante
+Disconnect	Device window		Disconnetti
+Device	Device window		Dispositivo
+Forget	Device window		Dimentica
+Paired	Device window		Associato
+Connected	Device window		Connesso
+%s could not be made the audio output: %s	Device window		Impossibile usare %s come uscita audio: %s
+Audio source	Device window		Sorgente audio
+Network	Device window		Rete
+Bluetooth device	Device window		Dispositivo Bluetooth
+Cancel	Device window		Annulla
+Address:	Device window		Indirizzo:
+Battery:	Device window		Batteria:
+Input device	Device window		Dispositivo di input
+Remote control	Device window		Telecomando
+Not an audio output yet: restart the media services	Device window		Non è ancora un'uscita audio: riavvia i servizi multimediali
+Forget %s?\n\nTo use it again, it has to be paired anew, and devices that keep the old pairing have to forget this computer too.	Device window		Dimenticare %s?\n\nPer usarlo di nuovo andrà associato da capo, e i dispositivi che conservano la vecchia associazione dovranno dimenticare anche questo computer.
+Forget…	Device window		Dimentica…
+Serial port	Device window		Porta seriale
+Not paired	Device window		Non associato
+File transfer	Device window		Trasferimento file
+Not the audio output	Device window		Non è l'uscita audio
+Paired (PIN code)	Device window		Associato (codice PIN)
+This computer doesn't seem to have Bluetooth support.	Inquiry panel		Questo computer non sembra avere il supporto Bluetooth.
+Make sure Bluetooth capabilities of the remote device are activated before starting the scan.	Inquiry panel		Prima di avviare la ricerca, assicurati che il Bluetooth del dispositivo remoto sia attivo.
+Cancel	Inquiry panel		Annulla
+The scan could not start	Inquiry panel		Impossibile avviare la ricerca
+Scanning progress:	Inquiry panel		Avanzamento della ricerca:
+Friendly name:	Settings view		Nome del computer:
+Scan finished	Inquiry panel		Ricerca terminata
+Scan	Inquiry panel		Cerca
+%secs% remaining	Inquiry panel		%secs% rimanenti
+Retrieving name of '%1'	Inquiry panel		Lettura del nome di '%1'
+Canceling scan…	Inquiry panel		Annullamento della ricerca…
+Input settings…	Device window		Impostazioni di input…
+The Input preferences could not be opened: %error%	Device window		Non è stato possibile aprire le preferenze Input: %error%
+%device% could not be forgotten: %error%	Device window		Non è stato possibile dimenticare %device%: %error%

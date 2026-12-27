@@ -33,11 +33,14 @@ public:
 								{ return fCurrentSettings.policy; }
 			int32			InquiryTime() const
 								{ return fCurrentSettings.inquirytime; }
+			const BString&	LocalName() const { return fLocalName; }
 
 			void			SetPickedDevice(bdaddr_t pickeddevice);
 			void			SetLocalDeviceClass(DeviceClass localdeviceclass);
 			void			SetPolicy(int32 policy);
 			void			SetInquiryTime(int32 inquirytime);
+			void			SetLocalName(const BString& name)
+								{ fLocalName = name; }
 
 			void			LoadSettings();
 			void			SaveSettings();
@@ -53,6 +56,8 @@ private:
 			SettingsMessage		fSettingsMessage;
 
 			BTSetting			fCurrentSettings;
+			BString				fLocalName;
+				// bluetooth_server gives it to the controller at start
 };
 
 #endif // BLUETOOTH_SETTINGS_H

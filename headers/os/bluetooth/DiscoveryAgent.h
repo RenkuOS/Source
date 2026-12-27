@@ -59,7 +59,6 @@ private:
 
 	DiscoveryListener* fLastUsedListener;
 	LocalDevice*       fLocalDevice;
-	BMessenger*        fMessenger;
 
 	friend class LocalDevice;
 };
