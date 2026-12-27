@@ -252,7 +252,7 @@ static int get_portmatch(const struct addrinfo *, const char *,
 static int get_port(const struct addrinfo *, const char *, int,
     struct servent_data *);
 static const struct afd *find_afd(int);
-static int addrconfig(uint64_t *);
+static int addrconfig(uint64_t *, uint64_t *);
 static void set_source(struct ai_order *, struct policyhead *,
     struct servent_data *);
 static int comp_dst(const void *, const void *);
@@ -463,6 +463,7 @@ getaddrinfo(const char *hostname, const char *servname,
 	const struct explore *ex;
 	struct servent_data svd;
 	uint64_t mask = (uint64_t)~0ULL;
+	uint64_t rawMask = (uint64_t)~0ULL;
 	int numeric = 0;
 
 	/* hostname is allowed to be NULL */
@@ -543,7 +544,7 @@ getaddrinfo(const char *hostname, const char *servname,
 			break;
 	}
 
-	if ((pai->ai_flags & AI_ADDRCONFIG) != 0 && addrconfig(&mask) == -1)
+	if ((pai->ai_flags & AI_ADDRCONFIG) != 0 && addrconfig(&mask, &rawMask) == -1)
 		ERR(EAI_FAIL);
 
 	/*
@@ -578,8 +579,14 @@ getaddrinfo(const char *hostname, const char *servname,
 	for (ex = explore; ex->e_af >= 0; ex++) {
 		*pai = ai0;
 
-		/* ADDRCONFIG check */
-		if ((((uint64_t)1 << ex->e_af) & mask) == 0)
+		/* No ADDRCONFIG check for a numeric address: it is explicit,
+		   and the link-local and loopback ones must parse exactly on
+		   the hosts that have no other IPv6 connectivity. A NULL host
+		   name (AI_PASSIVE) is no explicit address, though: filter it
+		   with the raw mask, the behavior the wildcard order always
+		   had -- an IPv4-only host must not offer [::] before 0.0.0.0. */
+		if (hostname == NULL
+			&& (((uint64_t)1 << ex->e_af) & rawMask) == 0)
 			continue;
 
 		/* PF_UNSPEC entries are prepared for DNS queries only */
@@ -637,11 +644,10 @@ getaddrinfo(const char *hostname, const char *servname,
 		*pai = ai0;
 
 
-		/* ADDRCONFIG check */
-		/* PF_UNSPEC entries are prepared for DNS queries only */
-		if (ex->e_af != PF_UNSPEC &&
-		    (((uint64_t)1 << ex->e_af) & mask) == 0)
-			continue;
+		/* No ADDRCONFIG check here either: the lookup must run so that
+		   link-local entries (a hosts-file entry for a machine on the
+		   same link) are found at all. Which results to keep is decided
+		   per address below. */
 
 		/* require exact match for family field */
 		if (pai->ai_family != ex->e_af)
@@ -669,8 +675,30 @@ getaddrinfo(const char *hostname, const char *servname,
 			cur = cur->ai_next;
 #else
 		while (cur && cur->ai_next) {
-			if ((((uint64_t)1 << cur->ai_next->ai_family) & mask) == 0) {
-				/* entry does not match addrconfig mask, remove from list */
+			/* entry does not match addrconfig mask, remove from list.
+			   IPv6 results are judged per address: a link-local one is
+			   reachable on the link no matter what else the host has,
+			   and a v4-mapped one only needs IPv4; only the rest --
+			   global connectivity the host is missing -- is dropped. */
+			int af = cur->ai_next->ai_family;
+			uint64_t bit = (uint64_t)1 << af;
+#ifdef INET6
+			if (af == AF_INET6) {
+				const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)
+					cur->ai_next->ai_addr;
+				if (sin6 != NULL
+					&& IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr))
+					bit = (uint64_t)1 << AF_INET;	/* needs IPv4, always */
+				else if (sin6 != NULL && (bit & mask) == 0
+					&& (((uint64_t)1 << AF_INET6) & rawMask) != 0
+					&& (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
+						|| IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)))
+					bit = 0;	/* keep: needs no off-link IPv6, but only
+					   when the family exists on any real interface at
+					   all -- with none, localhost has to stay 127.0.0.1 */
+			}
+#endif
+			if (bit != 0 && (bit & mask) == 0) {
 				struct addrinfo* removed = cur->ai_next;
 				cur->ai_next = removed->ai_next;
 				removed->ai_next = NULL;
@@ -721,7 +749,9 @@ getaddrinfo(const char *hostname, const char *servname,
 		*res = sentinel.ai_next;
 		return SUCCESS;
 	} else
-		error = EAI_FAIL;
+		/* the name resolved, but every answer was filtered out --
+		   there is no usable address for it, it did not fail to resolve */
+		error = EAI_NODATA;
  free:
  bad:
 	endservent_r(&svd);
@@ -1678,7 +1708,7 @@ find_afd(int af)
  *
  */
 static int
-addrconfig(uint64_t *mask)
+addrconfig(uint64_t *mask, uint64_t *rawMask)
 {
 	struct ifaddrs *ifaddrs, *ifa;
 
@@ -1686,6 +1716,7 @@ addrconfig(uint64_t *mask)
 		return -1;
 
 	*mask = 0;
+	*rawMask = 0;
 	for (ifa = ifaddrs; ifa != NULL; ifa = ifa->ifa_next)
 #ifndef __HAIKU__
 		if (ifa->ifa_addr && (ifa->ifa_flags & IFF_UP)) {
@@ -1693,6 +1724,23 @@ addrconfig(uint64_t *mask)
  		if (ifa->ifa_addr && (ifa->ifa_flags & IFF_UP)
  				&& !(ifa->ifa_flags & IFF_LOOPBACK)) {
 			assert(ifa->ifa_addr->sa_family < 64);
+#endif
+			*rawMask |= (uint64_t)1 << ifa->ifa_addr->sa_family;
+#ifdef INET6
+			/* A link-local IPv6 address does not make the host
+			 * IPv6-capable off the link: it cannot reach anything
+			 * the AAAA lookup would return. Count only addresses
+			 * that could, so AI_ADDRCONFIG filters out unusable
+			 * IPv6 results instead of sending connects at them
+			 * (issue #1594). The unspecified address cannot
+			 * route anywhere either. */
+			if (ifa->ifa_addr->sa_family == AF_INET6) {
+				const struct sockaddr_in6 *sin6 =
+					(const struct sockaddr_in6 *)ifa->ifa_addr;
+				if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)
+					|| IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr))
+					continue;
+			}
 #endif
 			*mask |= (uint64_t)1 << ifa->ifa_addr->sa_family;
 		}
