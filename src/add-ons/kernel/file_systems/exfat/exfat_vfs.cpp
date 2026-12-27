@@ -896,7 +896,7 @@ exfat_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 }
 
 
-static status_t zero_up_to(Inode* inode, off_t pos);
+static status_t meta_lock_zeroed(Inode* inode, off_t pos);
 
 
 status_t
@@ -990,9 +990,9 @@ exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		// Reads would return what the reused clusters held before. Not
 		// through the file cache: that would also clear what a program wrote
 		// there through a mapping.
-		inode->MetaLock();
-		status = zero_up_to(inode, pos);
-		inode->MetaUnlock();
+		status = meta_lock_zeroed(inode, pos);
+		if (status == B_OK)
+			inode->MetaUnlock();
 	}
 	size_t written = *length;
 	if (status == B_OK && written > 0)
@@ -1248,13 +1248,15 @@ exfat_transfer_user(exfat_transfer_func function, Volume* volume, Inode* inode,
 }
 
 
-/*!	Zeroes the disk from the valid length up to \a pos, and moves the valid
-	length there. What the file cache has of that part is either zero as well,
-	or was changed through a mapping and is written later.
-	The caller holds the MetaLock() of the inode.
+/*!	Zeroes the disk from the valid length up to \a pos (or the end of the
+	file), and moves the valid length there. What the file cache has of that
+	part is either zero as well, or was changed through a mapping and is written
+	later.
+	Returns with the MetaLock() held if it succeeds. The lock is taken for each
+	piece, so that a large gap does not block stat() and reading for minutes.
 */
 static status_t
-zero_up_to(Inode* inode, off_t pos)
+meta_lock_zeroed(Inode* inode, off_t pos)
 {
 	static const uint8 kZeros[4096] = {};
 	static const size_t kVecCount = 16;
@@ -1263,20 +1265,27 @@ zero_up_to(Inode* inode, off_t pos)
 		vecs[i].iov_base = (void*)kZeros;
 		vecs[i].iov_len = sizeof(kZeros);
 	}
-	// the gap can be larger than a size_t on 32-bit
-	while (inode->ValidSize() < pos) {
+	while (true) {
+		inode->MetaLock();
 		off_t at = inode->ValidSize();
-		size_t bytes = pos - at > (off_t)(kVecCount * sizeof(kZeros))
-			? kVecCount * sizeof(kZeros) : (size_t)(pos - at);
+		off_t end = min_c(pos, inode->Size());
+		if (at >= end)
+			return B_OK;
+		// end each piece at a sector: only the first one can start inside of
+		// one, and needs to read it
+		off_t pieceEnd = at + (off_t)(kVecCount * sizeof(kZeros));
+		pieceEnd -= pieceEnd % inode->GetVolume()->BlockSize();
+		size_t bytes = (size_t)(min_c(end, pieceEnd) - at);
 		status_t status = exfat_device_transfer(inode->GetVolume(), inode, at,
 			vecs, kVecCount, &bytes, true);
+		if (status == B_OK && bytes == 0)
+			status = B_IO_ERROR;
+		if (status == B_OK)
+			inode->SetValidLength((uint64)(at + (off_t)bytes));
+		inode->MetaUnlock();
 		if (status != B_OK)
 			return status;
-		if (bytes == 0)
-			return B_IO_ERROR;
-		inode->SetValidLength((uint64)(at + (off_t)bytes));
 	}
-	return B_OK;
 }
 
 
@@ -1296,12 +1305,11 @@ write_pages(Volume* volume, Inode* inode, off_t pos, const iovec* vecs,
 	// Pages past the valid length: the program changed them through a mapping
 	// of the file, or exfat_write() is not done yet. They would read back as
 	// zeros if the valid length stayed where it is.
-	inode->MetaLock();
-	status_t status = zero_up_to(inode, min_c(pos, inode->Size()));
-	if (status == B_OK) {
-		status = exfat_device_transfer(volume, inode, pos, vecs, count,
-			_numBytes, true);
-	}
+	status_t status = meta_lock_zeroed(inode, pos);
+	if (status != B_OK)
+		return status;
+	status = exfat_device_transfer(volume, inode, pos, vecs, count, _numBytes,
+		true);
 	if (status == B_OK) {
 		off_t end = min_c(pos + (off_t)*_numBytes, inode->Size());
 		if (end > inode->ValidSize())
