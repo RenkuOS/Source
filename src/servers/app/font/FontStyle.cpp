@@ -101,7 +101,7 @@ FontStyle::~FontStyle()
 		fFontManager->Unlock();
 	}
 
-	FT_Done_Face(fFreeTypeFace);
+	FontManager::CloseFace(fFreeTypeFace);
 
 	if (fFontData != NULL)
 		free(fFontData);
@@ -218,7 +218,7 @@ FontStyle::UpdateFace(FT_Face face)
 	if (name != fName)
 		return B_BAD_VALUE;
 
-	FT_Done_Face(fFreeTypeFace);
+	FontManager::CloseFace(fFreeTypeFace);
 	fFreeTypeFace = face;
 	return B_OK;
 }
