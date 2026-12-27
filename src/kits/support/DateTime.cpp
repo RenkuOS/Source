@@ -691,6 +691,10 @@ BDate::AddYears(int32 years)
 		if ((tmp > 0 && fYear <= 0) || (tmp < 0 && fYear >= 0))
 			fYear += (years > 0) ? +1 : -1;
 
+		// 'missing' days between switch julian - gregorian
+		if (fYear == 1582 && fMonth == 10 && fDay > 4 && fDay < 15)
+			fDay = (years > 0) ? 15 : 4;
+
 		fDay = min_c(fDay, _DaysInMonth(fYear, fMonth));
 	}
 }
