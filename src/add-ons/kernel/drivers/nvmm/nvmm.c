@@ -46,6 +46,30 @@ struct nvmm_owner nvmm_root_owner;
 
 /* -------------------------------------------------------------------------- */
 
+static void
+nvmm_machine_wlock(struct nvmm_machine *mach)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	__atomic_add_fetch(&mach->wlock_waiters, 1, __ATOMIC_SEQ_CST);
+	/*
+	 * Wake any vCPU parked in haiku_vcpu_wait_hlt() so it drops its
+	 * read lock on mach->lock instead of blocking this writer.
+	 */
+	for (i = 0; i < NVMM_MAX_VCPUS; i++) {
+		if (__atomic_load_n(&mach->cpus[i].hlt_waiting,
+		    __ATOMIC_SEQ_CST) != 0) {
+			haiku_vcpu_wake_hlt(&mach->cpus[i]);
+		}
+	}
+#endif
+	os_rwl_wlock(&mach->lock);
+#ifdef __HAIKU__
+	__atomic_sub_fetch(&mach->wlock_waiters, 1, __ATOMIC_SEQ_CST);
+#endif
+}
+
 static int
 nvmm_machine_alloc(struct nvmm_owner *owner, struct nvmm_machine **ret)
 {
@@ -102,7 +126,7 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner &&
 		    owner != &nvmm_root_owner)
 			return EPERM;
-		os_rwl_wlock(&mach->lock);
+		nvmm_machine_wlock(mach);
 	} else {
 		os_rwl_rlock(&mach->lock);
 	}
@@ -148,6 +172,15 @@ nvmm_vcpu_alloc(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
 	vcpu->mach = mach;
 	vcpu->comm = NULL;
 	vcpu->hcpu_last = -1;
+#ifdef __HAIKU__
+	vcpu->hlt_waiting = 0;
+	vcpu->hlt_sem = create_sem(0, "nvmm vcpu hlt");
+	if (vcpu->hlt_sem < 0) {
+		vcpu->present = false;
+		os_mtx_unlock(&vcpu->lock);
+		return ENOMEM;
+	}
+#endif
 	*ret = vcpu;
 	return 0;
 }
@@ -157,6 +190,14 @@ nvmm_vcpu_free(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
 	OS_ASSERT_MTX_OWNED(&vcpu->lock);
 	vcpu->present = false;
+#ifdef __HAIKU__
+	{
+		sem_id sem = __atomic_exchange_n(&vcpu->hlt_sem, -1, __ATOMIC_ACQ_REL);
+		if (sem >= 0)
+			delete_sem(sem);
+		__atomic_store_n(&vcpu->hlt_waiting, 0, __ATOMIC_RELEASE);
+	}
+#endif
 	if (vcpu->comm != NULL) {
 		os_vmobj_unmap(os_kernel_map, (vaddr_t)vcpu->comm,
 		    (vaddr_t)vcpu->comm + NVMM_COMM_PAGE_SIZE, true);
@@ -630,6 +671,15 @@ out:
 	return error;
 }
 
+#ifdef __HAIKU__
+static bool
+nvmm_vcpu_hlt_has_work(struct nvmm_cpu *vcpu, void *arg)
+{
+	(void)arg;
+	return nvmm_vlapic_has_pending_work(vcpu);
+}
+#endif
+
 static int
 nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     struct nvmm_vcpu_exit *exit)
@@ -641,11 +691,46 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->reason = NVMM_VCPU_EXIT_NONE;
 
 	while (1) {
+		/* Got a signal? Or pending resched? Leave. */
+		if (__predict_false(os_return_needed())) {
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return 0;
+		}
+#ifdef __HAIKU__
+		if (__predict_false(__atomic_load_n(&mach->wlock_waiters,
+		    __ATOMIC_ACQUIRE) > 0)) {
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return 0;
+		}
+#endif
+
 		/* Run the VCPU. */
 		ret = (*nvmm_impl->vcpu_run)(mach, vcpu, exit);
 		if (__predict_false(ret != 0)) {
 			return ret;
 		}
+
+#ifdef __HAIKU__
+		/*
+		 * Park HLTed vCPUs in-kernel when IF=1 and in-kernel vLAPIC is
+		 * active so vLAPIC timers, IPIs, MSIs, vIOAPIC, and vPIC wake
+		 * the vCPU directly without userspace polling overhead.
+		 * Permanent halt (IF=0, `cli; hlt`) always exits to userland.
+		 */
+		if (exit->reason == NVMM_VCPU_EXIT_HALTED &&
+		    nvmm_hlt_should_park_inkernel(
+		        (exit->exitstate.rflags & 0x200ULL) != 0,
+		        vcpu->vlapic != NULL && vcpu->vlapic->present)) {
+			int wret = haiku_vcpu_wait_hlt(vcpu,
+			    nvmm_vcpu_hlt_has_work, mach);
+			if (wret == EINTR || wret == EAGAIN) {
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				return 0;
+			}
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			continue;
+		}
+#endif
 
 		/* Process nested page faults. */
 		if (__predict_true(exit->reason != NVMM_VCPU_EXIT_MEMORY)) {
@@ -1097,11 +1182,18 @@ nvmm_init(void)
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		machines[i].machid = i;
+#ifdef __HAIKU__
+		machines[i].wlock_waiters = 0;
+#endif
 		os_rwl_init(&machines[i].lock);
 		os_spinlock_init(&machines[i].irq_lock);
 		for (n = 0; n < NVMM_MAX_VCPUS; n++) {
 			machines[i].cpus[n].present = false;
 			machines[i].cpus[n].cpuid = n;
+#ifdef __HAIKU__
+			machines[i].cpus[n].hlt_sem = -1;
+			machines[i].cpus[n].hlt_waiting = 0;
+#endif
 			os_mtx_init(&machines[i].cpus[n].lock);
 		}
 	}
@@ -1143,9 +1235,20 @@ nvmm_vcpu_kick_hcpu(int hcpu)
 }
 
 void
+nvmm_vcpu_wake_hlt(struct nvmm_cpu *vcpu)
+{
+#ifdef __HAIKU__
+	haiku_vcpu_wake_hlt(vcpu);
+#else
+	(void)vcpu;
+#endif
+}
+
+void
 nvmm_vcpu_kick(struct nvmm_cpu *vcpu)
 {
 	int hcpu = __atomic_load_n(&vcpu->hcpu_last, __ATOMIC_ACQUIRE);
+	nvmm_vcpu_wake_hlt(vcpu);
 	nvmm_vcpu_kick_hcpu(hcpu);
 }
 
@@ -1326,7 +1429,7 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 		    __atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner)
 			continue;
 
-		os_rwl_wlock(&mach->lock);
+		nvmm_machine_wlock(mach);
 
 		if (!mach->present || mach->owner != owner) {
 			os_rwl_unlock(&mach->lock);

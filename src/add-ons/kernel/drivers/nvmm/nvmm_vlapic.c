@@ -60,6 +60,7 @@ nvmm_vlapic_timer_hook(struct timer *t)
 {
 	struct nvmm_vlapic *vlapic = (struct nvmm_vlapic *)t->user_data;
 	os_irq_state_t st;
+	struct nvmm_cpu *wake_vcpu = NULL;
 	int kick_hcpu = -1;
 	if (vlapic == NULL || __atomic_load_n(&vlapic->dying, __ATOMIC_ACQUIRE))
 		return B_HANDLED_INTERRUPT;
@@ -68,11 +69,19 @@ nvmm_vlapic_timer_hook(struct timer *t)
 		uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
 		if (!vlapic->timer_periodic)
 			vlapic->timer_oneshot_done = true;
-		if ((lvt & (1U << 16)) == 0 &&
-		    nvmm_vlapic_set_irr_locked(vlapic, (uint8_t)(lvt & 0xFFU)))
-			kick_hcpu = __atomic_load_n(&vlapic->vcpu->hcpu_last, __ATOMIC_ACQUIRE);
+		if ((lvt & (1U << 16)) == 0) {
+			uint8_t vec = (uint8_t)(lvt & 0xFFU);
+			if (nvmm_vlapic_set_irr_locked(vlapic, vec)) {
+				wake_vcpu = vlapic->vcpu;
+				kick_hcpu = __atomic_load_n(
+				    &vlapic->vcpu->hcpu_last, __ATOMIC_ACQUIRE);
+			}
+		}
 	}
 	os_spinlock_unlock(&vlapic->lock, st);
+
+	if (wake_vcpu != NULL)
+		nvmm_vcpu_wake_hlt(wake_vcpu);
 	if (kick_hcpu != -1)
 		nvmm_vcpu_kick_hcpu(kick_hcpu);
 	return B_HANDLED_INTERRUPT;
@@ -193,16 +202,23 @@ void
 nvmm_vlapic_set_irr(struct nvmm_cpu *vcpu, uint8_t vector)
 {
 	os_irq_state_t irq_st;
+	bool woke = false;
 	int kick_hcpu = -1;
 	if (vcpu == NULL || vcpu->mach == NULL || vector < 16U)
 		return;
 	struct nvmm_machine *mach = vcpu->mach;
 	os_spinlock_lock(&mach->irq_lock, irq_st);
 	if (vcpu->vlapic != NULL && vcpu->vlapic->present && !vcpu->vlapic->dying &&
-	    nvmm_vlapic_set_irr_locked(vcpu->vlapic, vector))
+	    nvmm_vlapic_set_irr_locked(vcpu->vlapic, vector)) {
+		woke = true;
 		kick_hcpu = __atomic_load_n(&vcpu->hcpu_last, __ATOMIC_ACQUIRE);
+	}
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
-	if (kick_hcpu != -1) nvmm_vcpu_kick_hcpu(kick_hcpu);
+
+	if (woke)
+		nvmm_vcpu_wake_hlt(vcpu);
+	if (kick_hcpu != -1)
+		nvmm_vcpu_kick_hcpu(kick_hcpu);
 }
 
 bool
@@ -226,11 +242,41 @@ nvmm_vlapic_has_pending_irr(const struct nvmm_vlapic *vlapic)
 	return nvmm_vlapic_deliverable_vector(irr, tpr, isr) != 0U;
 }
 
+bool
+nvmm_vlapic_has_pending_work(struct nvmm_cpu *vcpu)
+{
+	if (vcpu == NULL)
+		return false;
+
+	struct nvmm_vlapic *vlapic = vcpu->vlapic;
+	if (nvmm_vlapic_has_pending_irr(vlapic))
+		return true;
+
+	struct nvmm_machine *mach = vcpu->mach;
+	if (mach == NULL || mach->vpic == NULL || !nvmm_vpic_has_pending(mach))
+		return false;
+
+	if (vlapic == NULL || !__atomic_load_n(&vlapic->present,
+	    __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+
+	os_irq_state_t st;
+	uint32_t lint0;
+	os_spinlock_lock(&vlapic->lock, st);
+	lint0 = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_LINT0);
+	os_spinlock_unlock(&vlapic->lock, st);
+
+	return nvmm_vlapic_has_deliverable_work(false, true, lint0);
+}
+
 static void
 nvmm_vlapic_deliver_vector(struct nvmm_machine *mach, uint32_t src_cpuid,
     uint8_t dest, uint8_t dest_mode, uint8_t shorthand, uint8_t vector,
     uint8_t delivery_mode)
 {
+	uint8_t wake_ids[NVMM_MAX_VCPUS];
+	size_t nwakes = 0;
 	int16_t kicks[NVMM_MAX_VCPUS];
 	size_t nkicks = 0;
 	struct nvmm_cpu *best_target = NULL;
@@ -265,19 +311,27 @@ nvmm_vlapic_deliver_vector(struct nvmm_machine *mach, uint32_t src_cpuid,
 			continue;
 		}
 
-		if (nvmm_vlapic_set_irr_locked(target->vlapic, vector) && !is_self) {
-			int hcpu = __atomic_load_n(&target->hcpu_last, __ATOMIC_ACQUIRE);
-			if (hcpu >= 0 && hcpu <= INT16_MAX) kicks[nkicks++] = (int16_t)hcpu;
+		if (nvmm_vlapic_set_irr_locked(target->vlapic, vector)) {
+			wake_ids[nwakes++] = (uint8_t)i;
+			if (!is_self) {
+				int hcpu = __atomic_load_n(&target->hcpu_last, __ATOMIC_ACQUIRE);
+				if (hcpu >= 0 && hcpu <= INT16_MAX) kicks[nkicks++] = (int16_t)hcpu;
+			}
 		}
 		if (shorthand == 0 && dest_mode == 0U && dest != 0xFFU)
 			break;
 	}
-	if (best_target != NULL && nvmm_vlapic_set_irr_locked(best_target->vlapic, vector) && !best_is_self) {
-		int hcpu = __atomic_load_n(&best_target->hcpu_last, __ATOMIC_ACQUIRE);
-		if (hcpu >= 0 && hcpu <= INT16_MAX) kicks[nkicks++] = (int16_t)hcpu;
+	if (best_target != NULL && nvmm_vlapic_set_irr_locked(best_target->vlapic, vector)) {
+		wake_ids[nwakes++] = (uint8_t)best_target->cpuid;
+		if (!best_is_self) {
+			int hcpu = __atomic_load_n(&best_target->hcpu_last, __ATOMIC_ACQUIRE);
+			if (hcpu >= 0 && hcpu <= INT16_MAX) kicks[nkicks++] = (int16_t)hcpu;
+		}
 	}
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
 
+	for (size_t w = 0; w < nwakes; w++)
+		nvmm_vcpu_wake_hlt(&mach->cpus[wake_ids[w]]);
 	for (size_t k = 0; k < nkicks; k++)
 		nvmm_vcpu_kick_hcpu(kicks[k]);
 }
@@ -370,7 +424,6 @@ nvmm_vlapic_deliver_ipi(struct nvmm_cpu *src_vcpu, uint32_t icrl, uint32_t icrh)
 	uint8_t dest_mode = (uint8_t)((icrl >> 11) & 0x1U);
 	uint8_t shorthand = (uint8_t)((icrl >> 18) & 0x3U);
 	uint8_t dest = (uint8_t)((icrh >> 24) & 0xFFU);
-
 	if ((delivery_mode != 0U && delivery_mode != 1U) || vector < 16U)
 		return;
 

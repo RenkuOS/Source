@@ -1054,4 +1054,34 @@ nvmm_hlt_should_resume(bool rflags_if, bool pending_deferred_or_virq,
 	return rflags_if && (pending_deferred_or_virq || vlapic_irr_pending);
 }
 
+/*
+ * Determine whether a guest HLT exit should park in-kernel on the vCPU's
+ * HLT wait semaphore (woken directly by vLAPIC timers, IPIs, MSIs, vIOAPIC,
+ * vPIC, mach->lock writers, or signals). Permanent halt (IF=0, `cli; hlt`)
+ * and vCPUs without an in-kernel vLAPIC always exit to userland.
+ */
+static inline bool
+nvmm_hlt_should_park_inkernel(bool rflags_if, bool vlapic_present)
+{
+	return rflags_if && vlapic_present;
+}
+
+/*
+ * Determine whether a vCPU parked in-kernel has a deliverable interrupt ready,
+ * matching nvmm_vlapic_sync_interrupts() so a masked LINT0 with a stale vPIC
+ * IRQ can never livelock the HLT wait loop.
+ */
+static inline bool
+nvmm_vlapic_has_deliverable_work(bool has_vlapic_irr, bool vpic_pending,
+    uint32_t lint0)
+{
+	if (has_vlapic_irr)
+		return true;
+	if (!vpic_pending)
+		return false;
+	bool masked = (lint0 & NVMM_VLAPIC_LVT_MASKED) != 0U;
+	uint8_t delmode = (uint8_t)((lint0 >> 8) & 0x7U);
+	return !masked && delmode == 7U;
+}
+
 #endif /* _NVMM_IRQCHIP_LOGIC_H_ */
