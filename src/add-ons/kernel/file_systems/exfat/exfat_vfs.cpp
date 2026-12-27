@@ -1002,6 +1002,12 @@ exfat_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 			inode->SetDataDirty(true);
 		inode->MetaUnlock();
 	}
+	// Do not leave the file larger than what was written, or appending again
+	// would leave a hole.
+	off_t reached = status == B_OK && written > 0
+		? pos + (off_t)written : oldData;
+	if (end > oldData && reached < end && inode->Size() == end)
+		exfat_set_file_size(inode, max_c(reached, oldData));
 	inode->WriteUnlock();
 	if (status != B_OK) {
 		*length = 0;
