@@ -71,7 +71,8 @@ public:
 		if (resizeNeeded == 0)
 			return true;
 
-		return HashTable::_Resize(resizeNeeded);
+		// ResizeNeeded() returns bytes, _Resize() wants a number of slots.
+		return HashTable::_Resize(resizeNeeded / sizeof(ValueType*));
 	}
 };
 
