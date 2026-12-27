@@ -244,6 +244,13 @@ stack_interface_get_next_socket_stat(int family, uint32* cookie,
 }
 
 
+static size_t
+stack_interface_shutdown_connections()
+{
+	return socket_shutdown_tcp_connections();
+}
+
+
 static status_t
 stack_interface_std_ops(int32 op, ...)
 {
@@ -298,5 +305,6 @@ net_stack_interface_module_info gNetStackInterfaceModule = {
 	&stack_interface_select,
 	&stack_interface_deselect,
 
-	&stack_interface_get_next_socket_stat
+	&stack_interface_get_next_socket_stat,
+	&stack_interface_shutdown_connections
 };

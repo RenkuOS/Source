@@ -100,6 +100,28 @@ put_stack_interface_module()
 }
 
 
+size_t
+socket_shutdown_connections()
+{
+	ReadLocker readLocker(sLock);
+	if (sStackInterface == NULL)
+		return 0;
+
+	// Pin the consumer count while holding sLock so put_stack_interface_module()
+	// cannot unload the module before we call into it.
+	atomic_add(&sStackInterfaceConsumers, 1);
+	net_stack_interface_module_info* stack = sStackInterface;
+	readLocker.Unlock();
+
+	size_t closed = 0;
+	if (stack->shutdown_connections != NULL)
+		closed = stack->shutdown_connections();
+
+	put_stack_interface_module();
+	return closed;
+}
+
+
 static status_t
 copy_address_from_userland(const sockaddr* userAddress, socklen_t addressLength,
 	sockaddr_storage* address)

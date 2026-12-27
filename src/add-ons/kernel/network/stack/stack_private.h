@@ -54,6 +54,7 @@ void uninit_notifications();
 
 status_t init_stack();
 status_t uninit_stack();
+size_t socket_shutdown_tcp_connections();
 
 
 #endif	// STACK_PRIVATE_H

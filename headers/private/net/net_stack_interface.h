@@ -75,6 +75,8 @@ struct net_stack_interface_module_info {
 
 	status_t (*get_next_socket_stat)(int family, uint32 *cookie,
 					struct net_stat *stat);
+
+	size_t (*shutdown_connections)(void);
 };
 
 
