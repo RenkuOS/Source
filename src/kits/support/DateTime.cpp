@@ -59,9 +59,10 @@ BTime::BTime(const BTime& other)
 /*!
 	Constructs a BTime object with \c hour \c minute, \c second, \c microsecond.
 
-	\c hour must be between 0 and 23, \c minute and \c second must be between
-	0 and 59 and \c microsecond should be in the range of 0 and 999999. If the
-	specified time is invalid, the time is not set and IsValid() returns false.
+	The parts are added up, so they need not be in their usual ranges:
+	BTime(0, 90, 0) is 01:30:00 and BTime(1, -30, 0) is 00:30:00. If the sum
+	is negative or 24 hours or more, as in BTime(24, 0, 0) or BTime(0, 0, -1),
+	the time is invalid and IsValid() returns false.
 */
 BTime::BTime(int32 hour, int32 minute, int32 second, int32 microsecond)
 	:
@@ -193,10 +194,10 @@ BTime::SetTime(const BTime& time)
 /*!
 	Set the time to \c hour \c minute, \c second and \c microsecond.
 
-	\c hour must be between 0 and 23, \c minute and \c second must be between
-	0 and 59 and \c microsecond should be in the range of 0 and 999999. Returns
-	true if the time is valid; otherwise false. If the specified time is
-	invalid, the time is not set and the function returns false.
+	The parts are added up as in the constructor, so SetTime(0, 90, 0) sets
+	01:30:00. Returns true if the resulting time is valid. If the sum is
+	negative or 24 hours or more, the time becomes invalid (the previous time
+	is lost) and the function returns false.
 */
 bool
 BTime::SetTime(int32 hour, int32 minute, int32 second, int32 microsecond)
