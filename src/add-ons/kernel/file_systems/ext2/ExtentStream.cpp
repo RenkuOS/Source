@@ -414,7 +414,7 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 		B_PRIdOFF "\n", fNumBlocks, numBlocks);
 
 	off_t targetBlocks = numBlocks;
-	numBlocks = fNumBlocks - targetBlocks;
+	numBlocks = 0;
 
 	while (targetBlocks < fNumBlocks) {
 		ext2_extent_stream *stream = fStream;
@@ -444,18 +444,35 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 		status_t status = B_OK;
 		while (index >= 0 && targetBlocks < fNumBlocks) {
 			ext2_extent_entry &last = stream->extent_entries[index];
-			if (last.LogicalBlock() + last.Length() < targetBlocks) {
-				status = B_BAD_DATA;
+			if (last.Length() == 0) {
+				if (last.LogicalBlock() < targetBlocks) {
+					// Keep it: it is the only record of where the data is, and
+					// e2fsck would remove it.
+					status = B_BAD_DATA;
+					break;
+				}
+				// Older versions stored this for extents of 0x8000 blocks. Do
+				// not trust it enough to free them.
+				ERROR("Shrink(): extent without length at block %" B_PRIu64
+					", run e2fsck\n", last.PhysicalBlock());
+				index--;
+				continue;
+			}
+			off_t end = (off_t)last.LogicalBlock() + last.Length();
+			if (end <= targetBlocks) {
+				// there is only a hole after the new end
+				fNumBlocks = targetBlocks;
 				break;
 			}
-			uint16 length = min_c(last.Length(), fNumBlocks - targetBlocks);
+			uint16 length = min_c(last.Length(), end - targetBlocks);
 			fsblock_t block = last.PhysicalBlock() + last.Length() - length;
 			TRACE("Shrink() free block %" B_PRIu64 " length %d\n", block,
 				length); 
 			status = fVolume->FreeBlocks(transaction, block, length);
 			if (status != B_OK)
 				break;
-			fNumBlocks -= length;
+			numBlocks += length;
+			fNumBlocks = end - length;
 			stream->extent_entries[index].SetLength(last.Length() - length);
 			TRACE("Shrink() new length for %" B_PRId32 ": %d\n", index, last.Length());
 			if (last.Length() != 0)
@@ -498,8 +515,10 @@ ExtentStream::Shrink(Transaction& transaction, off_t& numBlocks)
 			fInode->SetExtentChecksum(stream);
 			TRACE("Shrink() new entry count: %d\n", index);
 		}
-		if (stream == fStream && stream->extent_header.NumEntries() == 0)
+		if (stream == fStream && stream->extent_header.NumEntries() == 0) {
 			stream->extent_header.SetDepth(0);
+			fNumBlocks = targetBlocks;
+		}
 
 		ASSERT(Check());
 	}
