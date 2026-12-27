@@ -5,10 +5,8 @@
 
 
 #include "VMAreaPageProtections.h"
-
 #include <new>
 #include <string.h>
-
 #include <debug.h>
 #include <heap.h>
 #include <vm/vm.h>
@@ -33,7 +31,6 @@ VMAreaPageProtections::Create(addr_t origin, uint8 defaultProtection,
 	void* memory = malloc_etc(sizeof(VMAreaPageProtections), allocationFlags);
 	if (memory == NULL)
 		return NULL;
-
 	return new(memory) VMAreaPageProtections(origin, defaultProtection);
 }
 
@@ -44,7 +41,6 @@ VMAreaPageProtections::Delete(VMAreaPageProtections* protections,
 {
 	if (protections == NULL)
 		return;
-
 	for (size_t i = 0; i < protections->fCount; i++)
 		free_etc(protections->fChunks[i], allocationFlags);
 	free_etc(protections->fChunks, allocationFlags);
@@ -61,7 +57,6 @@ VMAreaPageProtections::Get(addr_t address) const
 	const size_t i = _LowerBound(page >> kChunkShift);
 	if (i == fCount || fChunks[i]->index != (page >> kChunkShift))
 		return fDefault;
-
 	const uint32 entry = page % kChunkPages;
 	const uint8 protections = fChunks[i]->entries[entry / 2];
 	return (entry % 2 == 0) ? (protections & 0x0f) : (protections >> 4);
@@ -78,10 +73,8 @@ VMAreaPageProtections::PrepareSet(addr_t address, size_t size,
 	ASSERT((protection & ~0x0f) == 0);
 	if (size == 0 || protection == fDefault)
 		return B_OK;
-
 	const page_num_t first = _FirstChunk(address);
 	const page_num_t last = _LastChunk(address, size);
-
 	size_t missing = 0;
 	size_t i = _LowerBound(first);
 	for (page_num_t index = first; index <= last; index++) {
@@ -92,23 +85,19 @@ VMAreaPageProtections::PrepareSet(addr_t address, size_t size,
 	}
 	if (missing == 0)
 		return B_OK;
-
 	Chunk** chunks = (Chunk**)malloc_etc((fCount + missing) * sizeof(Chunk*),
 		allocationFlags);
 	if (chunks == NULL)
 		return B_NO_MEMORY;
-
 	// Merge the existing chunks with new ones for the missing indices.
 	size_t source = 0, target = 0;
 	while (source < fCount && fChunks[source]->index < first)
 		chunks[target++] = fChunks[source++];
-
 	for (page_num_t index = first; index <= last; index++) {
 		if (source < fCount && fChunks[source]->index == index) {
 			chunks[target++] = fChunks[source++];
 			continue;
 		}
-
 		Chunk* chunk = _AllocateChunk(index, allocationFlags);
 		if (chunk == NULL) {
 			// Free the chunks allocated so far. The existing ones are in the
@@ -124,10 +113,8 @@ VMAreaPageProtections::PrepareSet(addr_t address, size_t size,
 		}
 		chunks[target++] = chunk;
 	}
-
 	while (source < fCount)
 		chunks[target++] = fChunks[source++];
-
 	ASSERT(target == fCount + missing);
 	free_etc(fChunks, allocationFlags);
 	fChunks = chunks;
@@ -144,7 +131,6 @@ VMAreaPageProtections::Set(addr_t address, size_t size, uint8 protection)
 	ASSERT((protection & ~0x0f) == 0);
 	if (size == 0)
 		return;
-
 	const page_num_t first = _FirstChunk(address);
 	const page_num_t last = _LastChunk(address, size);
 	const page_num_t firstPage = _Page(address);
@@ -153,7 +139,6 @@ VMAreaPageProtections::Set(addr_t address, size_t size, uint8 protection)
 			i++) {
 		_SetEntries(fChunks[i], firstPage, lastPage, protection);
 	}
-
 	// Pages without a chunk keep the default protection.
 	ASSERT(protection == fDefault
 		|| _LowerBound(last + 1) - _LowerBound(first) == last - first + 1);
@@ -169,15 +154,12 @@ VMAreaPageProtections::AnyPageHas(addr_t address, size_t size,
 {
 	if (size == 0)
 		return false;
-
 	const page_num_t first = _FirstChunk(address);
 	const page_num_t last = _LastChunk(address, size);
 	const size_t start = _LowerBound(first);
 	const size_t end = _LowerBound(last + 1);
-
 	if ((fDefault & protectionMask) != 0 && end - start < last - first + 1)
 		return true;
-
 	const page_num_t firstPage = _Page(address);
 	const page_num_t lastPage = firstPage + size / B_PAGE_SIZE - 1;
 	for (size_t i = start; i < end; i++) {
@@ -188,7 +170,6 @@ VMAreaPageProtections::AnyPageHas(addr_t address, size_t size,
 			page = firstPage;
 		if (chunkLast > lastPage)
 			chunkLast = lastPage;
-
 		for (; page <= chunkLast; page++) {
 			const uint32 entry = page % kChunkPages;
 			uint8 protection = chunk->entries[entry / 2];
@@ -197,7 +178,6 @@ VMAreaPageProtections::AnyPageHas(addr_t address, size_t size,
 				return true;
 		}
 	}
-
 	return false;
 }
 
@@ -211,11 +191,9 @@ VMAreaPageProtections::CountPages(addr_t address, size_t size,
 {
 	if (size == 0)
 		return 0;
-
 	const page_num_t firstPage = _Page(address);
 	const page_num_t lastPage = firstPage + size / B_PAGE_SIZE - 1;
 	const size_t end = _LowerBound(_LastChunk(address, size) + 1);
-
 	size_t count = 0, inChunks = 0;
 	for (size_t i = _LowerBound(_FirstChunk(address)); i < end; i++) {
 		const Chunk* chunk = fChunks[i];
@@ -225,7 +203,6 @@ VMAreaPageProtections::CountPages(addr_t address, size_t size,
 			page = firstPage;
 		if (chunkLast > lastPage)
 			chunkLast = lastPage;
-
 		inChunks += chunkLast - page + 1;
 		for (; page <= chunkLast; page++) {
 			const uint32 entry = page % kChunkPages;
@@ -235,10 +212,8 @@ VMAreaPageProtections::CountPages(addr_t address, size_t size,
 				count++;
 		}
 	}
-
 	if ((fDefault & protectionMask) != 0)
 		count += lastPage - firstPage + 1 - inChunks;
-
 	return count;
 }
 
@@ -250,7 +225,6 @@ VMAreaPageProtections::Trim(addr_t address, size_t size,
 {
 	const page_num_t first = _FirstChunk(address);
 	const page_num_t last = _LastChunk(address, size);
-
 	size_t target = 0;
 	for (size_t i = 0; i < fCount; i++) {
 		if (size == 0 || fChunks[i]->index < first || fChunks[i]->index > last)

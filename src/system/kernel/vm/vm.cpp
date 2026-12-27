@@ -561,6 +561,35 @@ get_area_page_protection(VMArea* area, addr_t pageAddress)
 }
 
 
+static size_t
+count_cache_pages_outside_area(VMArea* area)
+{
+	VMCache* cache = area->cache;
+	const page_num_t first = area->cache_offset >> PAGE_SHIFT;
+	const page_num_t end = first + area->Size() / B_PAGE_SIZE;
+	size_t pages = 0;
+	for (VMCachePagesTree::Iterator it = cache->pages.GetIterator();
+			vm_page* page = it.Next();) {
+		if (page->cache_offset < first || page->cache_offset >= end)
+			pages++;
+	}
+
+	VMAnonymousCache* anonymous = dynamic_cast<VMAnonymousCache*>(cache);
+	if (anonymous != NULL && anonymous->HasSwappedPages()) {
+		for (off_t offset = cache->virtual_base; offset < cache->virtual_end;
+				offset += B_PAGE_SIZE) {
+			const page_num_t index = offset >> PAGE_SHIFT;
+			if ((index < first || index >= end)
+					&& cache->LookupPage(offset) == NULL
+					&& cache->StoreHasPage(offset)) {
+				pages++;
+			}
+		}
+	}
+	return pages;
+}
+
+
 /*! Computes the committed size an area's cache ought to have,
 	based on the area's page_protections and any pages already present.
 */
@@ -6804,11 +6833,8 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 						"greater than cache size, recomputing\n", area->id));
 					newCommitment = (compute_area_page_commitment(area) * B_PAGE_SIZE)
 						+ commitmentChange;
-					if (newCommitment
-						< (off_t)topCache->page_count * B_PAGE_SIZE) {
-						newCommitment = (off_t)topCache->page_count
-							* B_PAGE_SIZE;
-					}
+					newCommitment += count_cache_pages_outside_area(area)
+						* B_PAGE_SIZE;
 				}
 				status_t status = topCache->Commit(newCommitment, VM_PRIORITY_USER);
 				if (status != B_OK)

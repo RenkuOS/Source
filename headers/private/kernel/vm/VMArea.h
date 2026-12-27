@@ -122,7 +122,7 @@ public:
 	off_t					cache_offset;
 	uint32					cache_type;
 	VMAreaMappings			mappings;		// protected by the TranslationMap lock
-	VMAreaPageProtections*	page_protections;	// write: address space + cache lock
+	VMAreaPageProtections*	page_protections;	// write: address space lock; Set() also cache lock
 
 	struct VMAddressSpace*	address_space;
 
