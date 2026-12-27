@@ -1464,8 +1464,9 @@ lookup_units(work* job, const exfat_node* directory, const uint16* name,
 			status = dir_read_entry_seq(job, directory, &cur, index + 1, stream);
 			if (status != B_OK)
 				return status;
+			// without the up-case table, the hash is only right for ASCII
 			if (stream[0] == kTypeStream && stream[3] == units
-				&& r16(stream + 4) == hash) {
+				&& (r16(stream + 4) == hash || job->disk->upcase == NULL)) {
 				uint8 stackSet[19 * 32];
 				uint8* set = entries <= 19 ? stackSet
 					: (uint8*)malloc(entries * 32);
@@ -1517,6 +1518,10 @@ exfat_lookup(exfat_store* store, exfat_disk* disk, const exfat_node* directory,
 	uint16 unitsName[kNameMax];
 	uint8 units = 0;
 	status_t status = utf8_to_utf16(name, unitsName, &units);
+	if (status == B_BAD_VALUE) {
+		// no file can have this name, for example "*.jpg"
+		return B_ENTRY_NOT_FOUND;
+	}
 	if (status != B_OK)
 		return status;
 	work job;
