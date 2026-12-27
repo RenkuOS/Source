@@ -11,7 +11,9 @@
 
 #include <BufferIO.h>
 #include <Catalog.h>
+#include <FindDirectory.h>
 #include <Messenger.h>
+#include <Path.h>
 #include <TranslatorRoster.h>
 
 #include <stdio.h>
@@ -81,6 +83,8 @@ static const TranSetting sDefaultSettings[] = {
 	{ AVIF_SETTING_SPEED, TRAN_SETTING_INT32, 8 },
 };
 
+static const char* const kSettingsFile = "AVIFTranslator_Settings";
+
 const uint32 kNumInputFormats = sizeof(sInputFormats) /
 	sizeof(translation_format);
 const uint32 kNumOutputFormats = sizeof(sOutputFormats) /
@@ -99,9 +103,22 @@ AVIFTranslator::AVIFTranslator()
 		AVIF_TRANSLATOR_VERSION,
 		sInputFormats, kNumInputFormats,
 		sOutputFormats, kNumOutputFormats,
-		"AVIFTranslator_Settings", sDefaultSettings,
+		kSettingsFile, sDefaultSettings,
 		kNumDefaultSettings, B_TRANSLATOR_BITMAP, AVIF_IMAGE_FORMAT)
 {
+	// The check box "Lossless" of earlier versions is the best quality now.
+	BPath path;
+	BFile file;
+	BMessage stored;
+	if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK
+		&& path.Append(kSettingsFile) == B_OK
+		&& file.SetTo(path.Path(), B_READ_ONLY) == B_OK
+		&& stored.Unflatten(&file) == B_OK
+		&& !stored.HasInt32(AVIF_SETTING_QUALITY)
+		&& stored.GetBool("lossless", false)) {
+		int32 quality = AVIF_QUALITY_BEST;
+		fSettings->SetGetInt32(AVIF_SETTING_QUALITY, &quality);
+	}
 }
 
 
