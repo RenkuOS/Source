@@ -1268,7 +1268,7 @@ exfat_commit_inode(Inode* inode, bool flushDrive)
 		return B_OK;
 	Volume* volume = inode->GetVolume();
 	if (volume->IsReadOnly())
-		return B_OK;
+		return B_READ_ONLY_DEVICE;
 	inode->WriteLock();
 	if (!inode->NeedsCommit()) {
 		inode->WriteUnlock();

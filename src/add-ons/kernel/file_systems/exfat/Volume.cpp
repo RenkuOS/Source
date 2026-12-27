@@ -601,43 +601,51 @@ Volume::UnregisterInode(Inode* inode)
 }
 
 
+/*!	Commits the open files in the order of their IDs, each one once, so that
+	files that are written meanwhile or cannot be committed do not keep this
+	from returning. Files that are created meanwhile get higher IDs.
+*/
 status_t
 Volume::SyncOpenInodes()
 {
 	status_t result = B_OK;
+	ino_t last = 0;
+	ino_t end;
+	{
+		MutexLocker locker(fLock);
+		end = fNextId;
+	}
 	for (;;) {
 		ino_t batch[32];
 		size_t count = 0;
 		{
 			MutexLocker locker(fLock);
-			InodesInoTree::Iterator it = fInodesInoTree->GetIterator();
-			while (Inode* inode = it.Next()) {
-				if (inode->NeedsCommit()) {
+			InodesInoTree::Iterator it
+				= fInodesInoTree->GetIterator(last, true, false);
+			while (count < sizeof(batch) / sizeof(batch[0])) {
+				Inode* inode = it.Next();
+				if (inode == NULL || inode->ID() >= end)
+					break;
+				if (inode->NeedsCommit())
 					batch[count++] = inode->ID();
-					if (count == sizeof(batch) / sizeof(batch[0]))
-						break;
-				}
 			}
 		}
 		if (count == 0)
 			break;
+		last = batch[count - 1];
 		for (size_t i = 0; i < count; i++) {
 			Inode* inode = NULL;
 			if (get_vnode(fFSVolume, batch[i], (void**)&inode) != B_OK)
 				continue;
 			status_t st = exfat_commit_inode(inode, false);
 			put_vnode(fFSVolume, batch[i]);
-			if (st != B_OK) {
-				if (is_media_gone(st)) {
-					MarkReadOnly();
-					return st;
-				}
-				if (result == B_OK)
-					result = st;
-			}
+			if (is_media_gone(st))
+				MarkReadOnly();
+			if (st != B_OK && result == B_OK)
+				result = st;
+			if (IsReadOnly())
+				return result != B_OK ? result : B_READ_ONLY_DEVICE;
 		}
-		if (result != B_OK)
-			break;
 	}
 	return result;
 }
