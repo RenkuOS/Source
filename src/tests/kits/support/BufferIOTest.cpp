@@ -100,6 +100,7 @@ class BufferIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(WriteAt_Gap_IsNotFilledFromBuffer);
 	CPPUNIT_TEST(WriteAt_Large_IsNotOverwrittenByFlush);
 	CPPUNIT_TEST(WriteAt_Negative_ReturnsBadValue);
+	CPPUNIT_TEST(NoStream_ReturnsNoInit);
 	CPPUNIT_TEST(Flush_ShortWrites_WritesEverything);
 	CPPUNIT_TEST(Flush_Error_IsReturnedAndKeepsData);
 	CPPUNIT_TEST(ReadAt_FlushError_IsReturned);
@@ -217,6 +218,19 @@ public:
 		char data[4] = { 'A', 'B', 'C', 'D' };
 		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE,
 			buffered.WriteAt(-5, data, sizeof(data)));
+	}
+
+	void NoStream_ReturnsNoInit()
+	{
+		BBufferIO buffered(NULL, 512, false);
+		char data[4] = { 'A', 'B', 'C', 'D' };
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_NO_INIT,
+			buffered.ReadAt(0, data, sizeof(data)));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_NO_INIT,
+			buffered.WriteAt(0, data, sizeof(data)));
+		CPPUNIT_ASSERT_EQUAL((off_t)B_NO_INIT, buffered.Seek(0, SEEK_SET));
+		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, buffered.SetSize(0));
+		CPPUNIT_ASSERT_EQUAL((off_t)B_NO_INIT, buffered.Position());
 	}
 
 	void Flush_ShortWrites_WritesEverything()
