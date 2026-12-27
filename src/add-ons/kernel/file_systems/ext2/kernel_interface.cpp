@@ -1135,6 +1135,8 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	entry_cache_remove(volume->ID(), oldDirectory->ID(), oldName);
 	entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 	entry_cache_add(volume->ID(), newDirectory->ID(), newName, oldID);
+	if (inode->IsDirectory())
+		entry_cache_add(volume->ID(), oldID, "..", newDirectory->ID());
 
 	status = transaction.Done();
 	if (status != B_OK) {
@@ -1143,6 +1145,8 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 		entry_cache_add(volume->ID(), oldDirectory->ID(), oldName, oldID);
+		if (inode->IsDirectory())
+			entry_cache_add(volume->ID(), oldID, "..", oldDirectory->ID());
 
 		return status;
 	}
@@ -1464,7 +1468,7 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK) {
 		unremove_vnode(volume->FSVolume(), id);
 		entry_cache_add(volume->ID(), directory->ID(), name, id);
-		entry_cache_add(volume->ID(), id, "..", id);
+		entry_cache_add(volume->ID(), id, "..", directory->ID());
 	} else
 		notify_entry_removed(volume->ID(), directory->ID(), name, id);
 
