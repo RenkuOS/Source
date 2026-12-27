@@ -2263,6 +2263,12 @@ BMediaRoster::UnregisterNode(BMediaNode* node)
 	// We can't do it here because it is already to late (destructor of the node
 	// might have been called).
 
+	// The time source finds its slaves by node ID, so the node has to leave it
+	// while it still has one: ~BMediaNode() runs after the ID is invalidated
+	// below, and its RemoveMe() does not find the entry.
+	if (node->fTimeSource != NULL)
+		node->fTimeSource->RemoveMe(node);
+
 	server_unregister_node_request request;
 	request.node_id = node->ID();
 	request.team = BPrivate::current_team();
