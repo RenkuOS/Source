@@ -242,6 +242,53 @@ main()
 		"huge count, no area");
 	delete_area(other);
 
+	// A rejected length or count makes later reads fail, as a failed
+	// Read() does: callers may only check their last read.
+	{
+		struct {
+			int32 length;
+			int32 next;
+		} _PACKED payload = { 60000, 42 };
+		BPrivate::LinkReceiver receiver(port);
+		send_raw(port, receiver, &payload, sizeof(payload),
+			"read after a rejected string length");
+		char* string = NULL;
+		check(receiver.ReadString(&string, NULL) == B_BAD_DATA,
+			"read after a rejected string length", "ReadString fails");
+		free(string);
+		int32 next;
+		check(receiver.Read<int32>(&next) != B_OK,
+			"read after a rejected string length", "next Read() fails");
+	}
+	{
+		struct {
+			int32 count;
+			clipping_rect bounds;
+			int32 next;
+		} _PACKED payload = { 4000, { 0, 0, 10, 10 }, 42 };
+		BPrivate::LinkReceiver receiver(port);
+		send_raw(port, receiver, &payload, sizeof(payload),
+			"read after a rejected region count");
+		BRegion region;
+		check(receiver.ReadRegion(&region) == B_BAD_DATA,
+			"read after a rejected region count", "ReadRegion fails");
+		int32 next;
+		check(receiver.Read<int32>(&next) != B_OK,
+			"read after a rejected region count", "next Read() fails");
+	}
+
+	// INT32_MAX would overflow length + 1
+	{
+		int32 length = INT32_MAX;
+		BPrivate::LinkReceiver receiver(port);
+		send_raw(port, receiver, &length, sizeof(length), "INT32_MAX length");
+		char* string = NULL;
+		check(receiver.ReadString(&string, NULL) != B_OK, "INT32_MAX length",
+			"ReadString fails");
+		check(string == NULL, "INT32_MAX length", "nothing was allocated");
+		free(string);
+	}
+
 	check_string_round_trip(port, 100, "short string");
 	check_string_round_trip(port, 100000, "string in an area");
 

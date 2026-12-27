@@ -369,7 +369,8 @@ LinkReceiver::ReadString(char** _string, size_t* _length)
 
 	if (!data_available(fRecvBuffer + fRecvPosition,
 			fRecvStart + fReplySize - fRecvPosition, length)) {
-		status = B_BAD_DATA;
+		// Like a failed Read(): the rest of the message can't be trusted
+		status = fReadError = B_BAD_DATA;
 		goto err;
 	}
 
@@ -420,7 +421,8 @@ LinkReceiver::ReadString(BString &string, size_t* _length)
 
 	if (!data_available(fRecvBuffer + fRecvPosition,
 			fRecvStart + fReplySize - fRecvPosition, length)) {
-		status = B_BAD_DATA;
+		// Like a failed Read(): the rest of the message can't be trusted
+		status = fReadError = B_BAD_DATA;
 		goto err;
 	}
 
@@ -501,14 +503,14 @@ LinkReceiver::ReadRegion(BRegion* region)
 	status_t status = Read(&count, sizeof(int32));
 	if (status >= B_OK && (count < 0
 			|| count > (int32)(INT32_MAX / sizeof(clipping_rect)))) {
-		status = B_BAD_DATA;
+		status = fReadError = B_BAD_DATA;
 	}
 	if (status >= B_OK)
 		status = Read(&bounds, sizeof(clipping_rect));
 	if (status >= B_OK && !data_available(fRecvBuffer + fRecvPosition,
 			fRecvStart + fReplySize - fRecvPosition,
 			(size_t)count * sizeof(clipping_rect))) {
-		status = B_BAD_DATA;
+		status = fReadError = B_BAD_DATA;
 	}
 	if (status >= B_OK && !region->_SetSize(count))
 		status = B_NO_MEMORY;
