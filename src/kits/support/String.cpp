@@ -162,15 +162,16 @@ public:
 	bool Add(int32 pos)
 	{
 		if (fBuffer == NULL || fSize == fBufferSize) {
-			if (fBuffer != NULL)
-				fBufferSize *= 2;
+			int32 newBufferSize = fBuffer != NULL ? fBufferSize * 2
+				: fBufferSize;
 
 			int32* newBuffer =
-				(int32*)realloc(fBuffer, fBufferSize * sizeof(int32));
+				(int32*)realloc(fBuffer, newBufferSize * sizeof(int32));
 			if (newBuffer == NULL)
 				return false;
 
 			fBuffer = newBuffer;
+			fBufferSize = newBufferSize;
 		}
 
 		fBuffer[fSize++] = pos;
@@ -497,7 +498,11 @@ BString::SetToFormatVarArgs(const char* format, va_list args)
 	// The arguments may point into our own buffer, which LockBuffer() could
 	// move, so format into a new string.
 	BString result;
-	bytes = vsnprintf(result.LockBuffer(bytes), bytes + 1, format, args);
+	char* resultBuffer = result.LockBuffer(bytes);
+	if (resultBuffer == NULL)
+		return *this;
+
+	bytes = vsnprintf(resultBuffer, bytes + 1, format, args);
 	if (bytes < 0)
 		bytes = 0;
 
@@ -2677,72 +2682,52 @@ BString&
 BString::_DoCharacterEscape(const char* string, const char* setOfCharsToEscape,
 	char escapeChar)
 {
-	SourceCopy set(fPrivateData, Length(), setOfCharsToEscape,
-		string_length(setOfCharsToEscape));
-	if (set.InitCheck() != B_OK)
-		return *this;
-	setOfCharsToEscape = set.String();
-
-	int32 sourceLength = string_length(string);
-	if (string == fPrivateData && sourceLength == Length()) {
-		// In place: the length stays, so _MakeWritable() only detaches a
-		// shared buffer, copying it while it still holds a reference.
-		if (_MakeWritable() != B_OK)
-			return *this;
-	} else {
-		SourceCopy source(fPrivateData, Length(), string, sourceLength);
-		if (source.InitCheck() != B_OK
-			|| _MakeWritable(sourceLength, false) != B_OK) {
-			return *this;
-		}
-
-		memcpy(fPrivateData, source.String(), sourceLength);
-	}
-
+	// Build the result in a new buffer and only then drop the old one:
+	// "string" and the set may point into it, and on failure the string
+	// stays as it was.
+	int32 length = string_length(string);
 	PosVect positions;
-	int32 length = Length();
 	int32 pos;
 	for (int32 offset = 0; offset < length; offset += pos + 1) {
-		pos = strcspn(fPrivateData + offset, setOfCharsToEscape);
+		pos = strcspn(string + offset, setOfCharsToEscape);
 		if (pos < length - offset && !positions.Add(offset + pos))
 			return *this;
 	}
 
 	uint32 count = positions.CountItems();
+	if (count == 0 && string == fPrivateData && length == Length())
+		return *this;
+
 	int64 newLength = (int64)length + count;
 	if (newLength > INT32_MAX)
 		return *this;
-	if (!newLength) {
-		_Resize(0);
-		return *this;
-	}
 
 	char* newData = _Allocate(newLength);
-	if (newData) {
-		char* oldString = fPrivateData;
-		char* newString = newData;
-		int32 lastPos = 0;
+	if (newData == NULL)
+		return *this;
 
-		for (uint32 i = 0; i < count; ++i) {
-			pos = positions.ItemAt(i);
-			length = pos - lastPos;
-			if (length > 0) {
-				memcpy(newString, oldString, length);
-				oldString += length;
-				newString += length;
-			}
-			*newString++ = escapeChar;
-			*newString++ = *oldString++;
-			lastPos = pos + 1;
+	const char* oldString = string;
+	char* newString = newData;
+	int32 lastPos = 0;
+
+	for (uint32 i = 0; i < count; ++i) {
+		pos = positions.ItemAt(i);
+		int32 chunkLength = pos - lastPos;
+		if (chunkLength > 0) {
+			memcpy(newString, oldString, chunkLength);
+			oldString += chunkLength;
+			newString += chunkLength;
 		}
-
-		length = Length() + 1 - lastPos;
-		if (length > 0)
-			memcpy(newString, oldString, length);
-
-		_FreePrivateData();
-		fPrivateData = newData;
+		*newString++ = escapeChar;
+		*newString++ = *oldString++;
+		lastPos = pos + 1;
 	}
+
+	if (length > lastPos)
+		memcpy(newString, oldString, length - lastPos);
+
+	_ReleasePrivateData();
+	fPrivateData = newData;
 	return *this;
 }
 
@@ -2795,7 +2780,8 @@ BString::_DoReplace(const char* findThis, const char* replaceWith,
 	for (int32 srcPos = 0; maxReplaceCount > 0
 		&& (srcPos = (this->*findMethod)(findThis, lastSrcPos, findLen)) >= 0;
 			maxReplaceCount--) {
-		positions.Add(srcPos);
+		if (!positions.Add(srcPos))
+			return *this;
 		lastSrcPos = srcPos + findLen;
 	}
 	_ReplaceAtPositions(&positions, findLen, replaceWith, replaceLen);
