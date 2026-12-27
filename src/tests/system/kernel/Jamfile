@@ -51,6 +51,10 @@ if $(TARGET_ARCH) = arm64 || $(TARGET_ARCH) = x86_64 {
 }
 
 SimpleTest mlock_race_test : mlock_race_test.c ;
+# Its LOAD segment with no bytes in the file lies past the end of the file,
+# which mimeset's ELF parser refuses.
+DONT_USE_BEOS_RULES on map_zero_size_test = true ;
+SimpleTest map_zero_size_test : map_zero_size_test.c ;
 
 if $(TARGET_ARCH) = x86_64 {
 	UsePrivateSystemHeaders ;

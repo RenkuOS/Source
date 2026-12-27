@@ -50,7 +50,10 @@ count_regions(const char* imagePath, char const* buff, int phnum, int phentsize)
 				break;
 			case PT_LOAD:
 				count += 1;
-				if (pheaders->p_memsz != pheaders->p_filesz) {
+				// A segment with no bytes in the file is one anonymous
+				// region (see parse_program_headers()).
+				if (pheaders->p_filesz != 0
+					&& pheaders->p_memsz != pheaders->p_filesz) {
 					addr_t A = TO_PAGE_SIZE(pheaders->p_vaddr
 						+ pheaders->p_memsz);
 					addr_t B = TO_PAGE_SIZE(pheaders->p_vaddr
@@ -139,7 +142,15 @@ parse_program_headers(image_t* image, char* buff, int phnum, int phentsize)
 				region.delta = 0;
 				region.flags = flags;
 
-				if (pheader->p_memsz == pheader->p_filesz) {
+				if (pheader->p_filesz == 0) {
+					// Nothing comes from the file, as for a segment that
+					// holds only .bss: an anonymous area, no file mapping.
+					region.size = pheader->p_memsz;
+					region.vmsize = TO_PAGE_SIZE(pheader->p_memsz
+						+ PAGE_OFFSET(pheader->p_vaddr));
+					region.fdstart = 0;
+					region.flags |= RFLAG_ANON;
+				} else if (pheader->p_memsz == pheader->p_filesz) {
 					// everything in one area
 					region.size = pheader->p_memsz;
 					region.vmsize = TO_PAGE_SIZE(pheader->p_memsz
