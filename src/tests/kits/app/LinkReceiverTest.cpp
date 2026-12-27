@@ -306,7 +306,34 @@ main()
 	shapeArea.area = -1;
 	check_bad_shape(port, &shapeArea, sizeof(shapeArea),
 		"huge shape ops, no area");
+	shapeArea.opCount = 0;
+	shapeArea.ptCount = 10000;
+		// 80,000 bytes of points are passed in an area
+	shapeArea.area = other;
+	check_bad_shape(port, &shapeArea, sizeof(shapeArea),
+		"shape points, wrong area");
 	delete_area(other);
+
+	// Two shapes in one message, the first one bad: the second one must
+	// fail too, instead of being read from the middle of the first one
+	// (here as two counts of 0, an empty shape).
+	{
+		struct {
+			int32 opCount;
+			int32 ptCount;
+			uint32 op;
+			int32 nextOpCount;
+			int32 nextPtCount;
+		} _PACKED payload = { 1, 1000, 0x30000001, 0, 0 };
+		BPrivate::LinkReceiver receiver(port);
+		send_raw(port, receiver, &payload, sizeof(payload),
+			"two shapes, first bad");
+		BShape shape;
+		check(receiver.ReadShape(&shape) == B_BAD_DATA,
+			"two shapes, first bad", "first ReadShape fails");
+		check(receiver.ReadShape(&shape) < B_OK, "two shapes, first bad",
+			"second ReadShape fails");
+	}
 
 	// A rejected length or count makes later reads fail, as a failed
 	// Read() does: callers may only check their last read.
@@ -358,6 +385,10 @@ main()
 	shapeCounts.opCount = -1;
 	check_bad_shape(port, &shapeCounts, sizeof(shapeCounts),
 		"negative shape count");
+	shapeCounts.opCount = 0;
+	shapeCounts.ptCount = -1;
+	check_bad_shape(port, &shapeCounts, sizeof(shapeCounts),
+		"negative point count");
 
 	BShape shape;
 	check_shape_round_trip(port, shape, "empty shape");

@@ -544,12 +544,15 @@ LinkReceiver::ReadShape(BShape* shape)
 		|| !data_available(fRecvBuffer + fRecvPosition,
 			fRecvStart + fReplySize - fRecvPosition,
 			opCount * sizeof(uint32))) {
-		return B_BAD_DATA;
+		// Like a failed Read(): the rest of the message can't be trusted,
+		// so a caller that reads several shapes doesn't go on in the middle
+		// of this one.
+		return fReadError = B_BAD_DATA;
 	}
 
 	BStackOrHeapArray<uint32, 64> opList(opCount);
 	if (!opList.IsValid())
-		return B_NO_MEMORY;
+		return fReadError = B_NO_MEMORY;
 	if (opCount > 0)
 		status = Read(opList, opCount * sizeof(uint32));
 	if (status < B_OK)
@@ -558,12 +561,12 @@ LinkReceiver::ReadShape(BShape* shape)
 	if (!data_available(fRecvBuffer + fRecvPosition,
 			fRecvStart + fReplySize - fRecvPosition,
 			ptCount * sizeof(BPoint))) {
-		return B_BAD_DATA;
+		return fReadError = B_BAD_DATA;
 	}
 
 	BStackOrHeapArray<BPoint, 64> ptList(ptCount);
 	if (!ptList.IsValid())
-		return B_NO_MEMORY;
+		return fReadError = B_NO_MEMORY;
 	if (ptCount > 0)
 		status = Read(ptList, ptCount * sizeof(BPoint));
 	if (status < B_OK)
