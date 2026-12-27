@@ -113,7 +113,8 @@ public:
 		Unflatten(BDataIO*) of a message passed in an area
 		@case			the sender keeps a writable clone of the area and
 						writes to it after the message was received
-		@results		the received message doesn't change
+		@results		the received message doesn't change, and the
+						received area is deleted
 	 */
 	void Unflatten_ByArea_SenderCannotChangeIt()
 	{
@@ -149,6 +150,8 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK, message.Unflatten((const char*)&header));
 		CPPUNIT_ASSERT_EQUAL(std::string("original"),
 			std::string(message.GetString("name", "")));
+		area_info info;
+		CPPUNIT_ASSERT(get_area_info(area, &info) != B_OK);
 
 		char* string = (char*)memmem(cloneAddress, bodySize, "original", 8);
 		CPPUNIT_ASSERT(string != NULL);
