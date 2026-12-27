@@ -677,7 +677,8 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 		fromDir->ApplyCacheSize();
 		if (fromDir != toDir)
 			toDir->ApplyCacheSize();
-		live->ApplyCacheSize();
+		// Not the moved item: its size stays the same, and a write that is
+		// going on could just be adding pages to its cache.
 	}
 	if (live != NULL)
 		put_vnode(volume->FSVolume(), sourceID);
