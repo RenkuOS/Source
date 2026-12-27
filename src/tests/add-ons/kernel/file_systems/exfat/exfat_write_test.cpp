@@ -301,6 +301,88 @@ test_uncached(char* expected)
 			&& pwrite(fd, bad, 100, 1) < 0,
 		"a bad buffer is refused");
 	close(fd);
+
+	// a failed write must not leave a hole
+	fd = open("append", O_CREAT | O_WRONLY | O_APPEND, 0644);
+	struct stat st;
+	ok = write(fd, "one", 3) == 3 && write(fd, bad, 100) < 0
+		&& write(fd, "two", 3) == 3 && fstat(fd, &st) == 0;
+	check(ok && st.st_size == 6, "append after a failed write");
+	close(fd);
+}
+
+
+static void*
+keep_renaming(void*)
+{
+	while (!sStop) {
+		rename("moving", "moved");
+		rename("moved", "moving");
+	}
+	return NULL;
+}
+
+
+static void
+test_write_while_renaming()
+{
+	int fd = open("moving", O_CREAT | O_WRONLY, 0644);
+	pthread_t thread;
+	sStop = false;
+	pthread_create(&thread, NULL, keep_renaming, NULL);
+	int failed = 0;
+	time_t end = time(NULL) + 5;
+	for (int i = 0; time(NULL) < end; i++) {
+		if (pwrite(fd, "data", 4, i * 4) != 4 || fsync(fd) != 0)
+			failed++;
+	}
+	sStop = true;
+	pthread_join(thread, NULL);
+	close(fd);
+	printf("  %d writes failed\n", failed);
+	check(failed == 0, "write to a file while it is renamed");
+}
+
+
+static void*
+keep_growing(void* name)
+{
+	int fd = open((const char*)name, O_WRONLY | O_APPEND);
+	while (!sStop) {
+		if (write(fd, "data", 4) == 4)
+			fsync(fd);
+	}
+	close(fd);
+	return NULL;
+}
+
+
+static void
+test_lookup_while_writing()
+{
+	// Another case each time, so that the lookup is not answered from the
+	// entry cache of the kernel. The entry is larger than a block.
+	char name[201];
+	memset(name, 'a', 200);
+	name[200] = '\0';
+	create_file(name);
+	char path[201];
+	strcpy(path, name);
+	pthread_t thread;
+	sStop = false;
+	pthread_create(&thread, NULL, keep_growing, name);
+	int failed = 0;
+	time_t end = time(NULL) + 5;
+	while (time(NULL) < end) {
+		for (int i = 0; i < 200; i++)
+			path[i] = rand() % 2 == 0 ? 'a' : 'A';
+		if (!exists(path))
+			failed++;
+	}
+	sStop = true;
+	pthread_join(thread, NULL);
+	printf("  %d lookups failed\n", failed);
+	check(failed == 0, "look up a file while it is written");
 }
 
 
@@ -322,6 +404,8 @@ main(int argc, char** argv)
 	test_sync();
 	test_renames();
 	test_uncached(expected);
+	test_write_while_renaming();
+	test_lookup_while_writing();
 	test_removed_folder();
 	free(expected);
 
