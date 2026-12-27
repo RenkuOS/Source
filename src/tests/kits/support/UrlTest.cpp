@@ -981,12 +981,19 @@ public:
 	void TestAuthorityBadPort()
 	{
 		BUrl url("anything://host:aaa", true);
-		CPPUNIT_ASSERT(url.IsValid());
-		CPPUNIT_ASSERT(!url.HasUserName());
-		CPPUNIT_ASSERT(!url.HasPassword());
-		CPPUNIT_ASSERT(url.HasHost());
-		CPPUNIT_ASSERT(url.Host() == "host");
-		CPPUNIT_ASSERT(!url.HasPort());
+		CPPUNIT_ASSERT(!url.IsValid());
+
+		BUrl junkAfterPort("http://host:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterPort.IsValid());
+
+		BUrl junkAfterV6Port("http://[::1]:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterV6Port.IsValid());
+
+		// an empty port is not junk: "host:" carries no port, but stays
+		// a valid authority
+		BUrl emptyPort("anything://host:/", true);
+		CPPUNIT_ASSERT(emptyPort.IsValid());
+		CPPUNIT_ASSERT(!emptyPort.HasPort());
 	}
 
 	void TestWhitespaceBefore()
