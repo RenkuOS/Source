@@ -435,6 +435,18 @@ bitmap_run_free(const exfat_disk* disk, uint32 start, uint32 count)
 }
 
 static status_t
+bitmap_give(work* job, uint32 start, uint32 count)
+{
+	for (uint32 index = 0; index < count; index++) {
+		if (bitmap_test(job->disk, start + index)) {
+			bitmap_assign(job->disk, start + index, false);
+			job->disk->free_clusters++;
+		}
+	}
+	return bitmap_flush(job, start, count);
+}
+
+static status_t
 bitmap_take(work* job, uint32 start, uint32 count)
 {
 	for (uint32 index = 0; index < count; index++) {
@@ -444,7 +456,10 @@ bitmap_take(work* job, uint32 start, uint32 count)
 		if (job->disk->free_clusters > 0)
 			job->disk->free_clusters--;
 	}
-	return bitmap_flush(job, start, count);
+	status_t status = bitmap_flush(job, start, count);
+	if (status != B_OK)
+		bitmap_give(job, start, count);
+	return status;
 }
 
 static status_t
@@ -476,18 +491,6 @@ take_run(work* job, uint32 start, uint32 count, bool* taken)
 	}
 	*taken = true;
 	return bitmap_take(job, start, count);
-}
-
-static status_t
-bitmap_give(work* job, uint32 start, uint32 count)
-{
-	for (uint32 index = 0; index < count; index++) {
-		if (bitmap_test(job->disk, start + index)) {
-			bitmap_assign(job->disk, start + index, false);
-			job->disk->free_clusters++;
-		}
-	}
-	return bitmap_flush(job, start, count);
 }
 
 static uint32
