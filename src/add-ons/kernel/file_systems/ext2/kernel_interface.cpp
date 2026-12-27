@@ -1054,6 +1054,12 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		if (status != B_OK)
 			ERROR("Error while unlinking existing destination\n");
 
+		if (existent->IsDirectory()) {
+			status = newDirectory->DecrementNumLinks(transaction);
+			if (status != B_OK)
+				return status;
+		}
+
 		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
 
 		notify_entry_removed(volume->ID(), newDirectory->ID(), newName,
@@ -1101,7 +1107,7 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		inodeIterator.ChangeEntry(transaction, newDirectory->ID(),
 			(uint8)EXT2_TYPE_DIRECTORY);
 		// Decrement hardlink count on the source folder
-		status = oldDirectory->Unlink(transaction);
+		status = oldDirectory->DecrementNumLinks(transaction);
 		if (status != B_OK)
 			ERROR("Error while decrementing hardlink count on the source folder\n");
 		// Increment hardlink count on the destination folder
@@ -1422,7 +1428,7 @@ ext2_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 	if (status != B_OK)
 		return status;
 
-	status = directory->Unlink(transaction);
+	status = directory->DecrementNumLinks(transaction);
 	if (status != B_OK)
 		return status;
 

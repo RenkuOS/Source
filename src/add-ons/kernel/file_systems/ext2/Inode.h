@@ -81,6 +81,7 @@ public:
 			void		SetAccessTime(const struct timespec *timespec)
 						{ fNode.SetAccessTime(timespec, fHasExtraAttributes); }
 			void		IncrementNumLinks(Transaction& transaction);
+			status_t	DecrementNumLinks(Transaction& transaction);
 
 			//::Volume* _Volume() const { return fVolume; }
 			Volume*		GetVolume() const { return fVolume; }

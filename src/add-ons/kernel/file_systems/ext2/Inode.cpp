@@ -502,7 +502,9 @@ Inode::Unlink(Transaction& transaction)
 		return B_BAD_VALUE;
 	}
 
-	if ((IsDirectory() && numLinks == 2) || (numLinks == 1))  {
+	// A directory only has one entry, the other links are "." and the ".." of
+	// its subdirectories.
+	if (IsDirectory() || numLinks == 1) {
 		fUnlinked = true;
 
 		fNode.num_links = 0;
@@ -510,7 +512,7 @@ Inode::Unlink(Transaction& transaction)
 		status_t status = remove_vnode(fVolume->FSVolume(), fID);
 		if (status != B_OK)
 			return status;
-	} else if (!IsDirectory() || numLinks > 2)
+	} else
 		fNode.SetNumLinks(--numLinks);
 
 	return WriteBack(transaction);
@@ -987,6 +989,19 @@ Inode::IncrementNumLinks(Transaction& transaction)
 		fNode.SetNumLinks(1);
 		fVolume->ActivateDirNLink(transaction);
 	}
+}
+
+
+/*!	To be called when a subdirectory was removed or moved away. A link count of
+	1 means that there were too many to count, it stays like that.
+*/
+status_t
+Inode::DecrementNumLinks(Transaction& transaction)
+{
+	if (fNode.NumLinks() > 2)
+		fNode.SetNumLinks(fNode.NumLinks() - 1);
+
+	return WriteBack(transaction);
 }
 
 
