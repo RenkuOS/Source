@@ -132,6 +132,7 @@ Volume::Volume(fs_volume* volume)
 {
 	mutex_init(&fLock, "exfat volume");
 	mutex_init(&fAllocLock, "exfat allocation");
+	mutex_init(&fRenameLock, "exfat rename");
 	memset(&fStore, 0, sizeof(fStore));
 	memset(&fDisk, 0, sizeof(fDisk));
 	fInodesClusterTree = new InodesClusterTree;
@@ -151,6 +152,7 @@ Volume::~Volume()
 	delete fInodesClusterTree;
 	delete fInodesInoTree;
 	exfat_disk_close(&fDisk);
+	mutex_destroy(&fRenameLock);
 	mutex_destroy(&fAllocLock);
 	mutex_destroy(&fLock);
 }

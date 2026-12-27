@@ -509,6 +509,10 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 		return B_NOT_ALLOWED;
 	}
 
+	// Rename locks the moved item while it holds both folders, and
+	// same_tree() needs a tree that does not change.
+	MutexLocker renameLocker(volume->RenameLock());
+
 	Inode* first = fromDir->ID() <= toDir->ID() ? fromDir : toDir;
 	Inode* second = first == fromDir ? toDir : fromDir;
 	rw_lock_write_lock(first->Lock());
