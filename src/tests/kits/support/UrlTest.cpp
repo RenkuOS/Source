@@ -483,6 +483,16 @@ public:
 			{"foo://a?q", "b", "foo://a/b"},
 			{"foo://a", "b?q", "foo://a/b?q"},
 			{"foo://a?r", "b?q", "foo://a/b?q"},
+
+			// An empty query is still a query (RFC 3986, section 5.2.2)
+			{"http://a/b/c/d;p?q",	"?",			"http://a/b/c/d;p?"},
+			{"http://a/b/c/d;p?q",	"?#s",			"http://a/b/c/d;p?#s"},
+			{"http://a/b/c/d;p?q",	"g?",			"http://a/b/c/g?"},
+			{"http://a/b/c/d;p?q",	"/g?",			"http://a/g?"},
+			{"http://a/b/c/d;p?q",	"//g/h?",		"http://g/h?"},
+			{"http://a/b/c/d;p?q",	"x:g?",			"x:g?"},
+			{"http://a/b/c/d;p?",	"",				"http://a/b/c/d;p?"},
+			{"http://a/b/c/d;p?",	"#s",			"http://a/b/c/d;p?#s"},
 		};
 
 		BString message(" Base: ");
