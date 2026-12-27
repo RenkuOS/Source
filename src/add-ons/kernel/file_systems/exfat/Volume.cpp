@@ -652,8 +652,11 @@ Volume::SyncOpenInodes()
 				continue;
 			status_t st = exfat_commit_inode(inode, false);
 			put_vnode(fFSVolume, batch[i]);
-			if (is_media_gone(st))
+			if (is_media_gone(st)) {
+				dprintf("exfat: media removed while saving a file (%s), "
+					"marking read-only\n", strerror(st));
 				MarkReadOnly();
+			}
 			if (st != B_OK && result == B_OK)
 				result = st;
 			if (IsReadOnly())

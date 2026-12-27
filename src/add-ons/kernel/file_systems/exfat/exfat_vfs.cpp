@@ -1454,7 +1454,10 @@ status_t
 exfat_sync_volume(fs_volume* _volume)
 {
 	Volume* volume = (Volume*)_volume->private_volume;
-	return volume->SyncDisk();
+	status_t status = volume->SyncDisk();
+	// If the medium is gone, there is nothing left to save, and with an error
+	// fs_unmount() would give up, even if it is forced.
+	return volume->IsReadOnly() ? B_OK : status;
 }
 
 
