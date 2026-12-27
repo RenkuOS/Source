@@ -130,6 +130,7 @@ enum {
 
 static int64 sTSCAdjustDelta;
 static int32 sTSCSyncMethodReady;
+static int32 sTSCCheckNeeded;
 static int32 sTSCWarpLock;
 static int32 sTSCWarpDone;
 static volatile uint64 sTSCWarpLast;
@@ -1563,9 +1564,21 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 	// them as before.
 	// CPU 0 decides the method for all CPUs, so that CPUs reporting different
 	// features can't take different paths and wait for each other forever.
+	// The check reads the TSC between MFENCE and LFENCE, and MFENCE and LFENCE
+	// need SSE2, which 32-bit SMP CPUs without an invariant TSC (Pentium III,
+	// Athlon MP) may not have. Without an invariant TSC the TSCs are reset
+	// anyway, so the check is only run when CPU 0 reports an invariant TSC.
 	int32 cpuCount = smp_get_num_cpus();
-	if (cpuCount > 1)
-		check_tsc_monotonicity();
+	if (cpuCount > 1) {
+		if (cpu == 0)
+			atomic_set(&sTSCCheckNeeded, has_invariant_tsc() ? 1 : -1);
+		else {
+			while (atomic_get(&sTSCCheckNeeded) == 0)
+				arch_cpu_pause();
+		}
+		if (atomic_get(&sTSCCheckNeeded) > 0)
+			check_tsc_monotonicity();
+	}
 
 	if (cpu == 0) {
 		bool invariantTSC = cpuCount > 1 && has_invariant_tsc();
