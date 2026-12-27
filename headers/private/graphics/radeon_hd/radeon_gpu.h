@@ -224,13 +224,18 @@ struct radeon_gpu_debug_vm_test {
 #define RADEON_GPU_DOMAIN_VRAM		0x1
 #define RADEON_GPU_DOMAIN_GTT		0x2
 
-// The largest BO: 64 MB.
+// The largest VRAM BO: 64 MB.
 #define RADEON_GPU_BO_MAX_SIZE		(64 * 1024 * 1024)
 
 // The most GTT memory (locked system pages) one client may have; BO_CREATE
 // fails with B_NO_MEMORY beyond it. Freed BOs count until their memory is
 // released (see RADEON_GPU_BO_FREE).
 #define RADEON_GPU_GTT_MAX_BYTES	(256 * 1024 * 1024)
+
+// The largest GTT BO: all of a client's GTT. Kernels before
+// radeon_gpu_device_info::max_gtt_bo_size refuse GTT BOs over
+// RADEON_GPU_BO_MAX_SIZE too (and report max_gtt_bo_size 0).
+#define RADEON_GPU_GTT_BO_MAX_SIZE	RADEON_GPU_GTT_MAX_BYTES
 
 // RADEON_GPU_BO_CREATE: size is rounded up to 4 KB; alignment as for
 // RADEON_GPU_DEBUG_ALLOC (only applies to VRAM; GTT is page aligned). The
@@ -446,7 +451,8 @@ struct radeon_gpu_device_info {
 	uint64	vram_size;			// out
 	uint64	vram_visible_size;	// out
 	uint64	gtt_size;			// out: per client, RADEON_GPU_GTT_MAX_BYTES
-	uint64	max_bo_size;		// out: RADEON_GPU_BO_MAX_SIZE
+	uint64	max_bo_size;		// out: RADEON_GPU_BO_MAX_SIZE (VRAM; see
+								// max_gtt_bo_size for GTT)
 	uint64	va_start;			// out: as radeon_gpu_info
 	uint64	va_end;				// out
 	uint32	va_alignment;		// out: bytes (4096)
@@ -489,7 +495,8 @@ struct radeon_gpu_device_info {
 	struct radeon_gpu_fw_version	sdma;	// out: SDMA0
 	uint32	smc_version;		// out: the SMU firmware header's Version
 								// word (bits 23:0: major.minor.patch)
-	uint32	_reserved1[2];
+	uint64	max_gtt_bo_size;	// out: RADEON_GPU_GTT_BO_MAX_SIZE; 0 from
+								// kernels that cap GTT BOs at max_bo_size
 };
 
 // --- Timestamps --------------------------------------------------------------

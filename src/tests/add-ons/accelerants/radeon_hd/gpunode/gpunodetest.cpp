@@ -21,8 +21,9 @@
 // objects and the client's own GPU address space: creating, CPU mapping
 // and GPU mapping BOs, the kernel's GPU copy between them, a second
 // client's isolation, how fast the CPU reads and writes VRAM and GTT BOs,
-// that GTT is coherent with the GPU's writes, and that a dead team's BOs
-// and address space are freed. With --cs, it submits its own IBs: writes
+// that GTT is coherent with the GPU's writes, that a dead team's BOs
+// and address space are freed, and a GTT BO of all of a client's GTT.
+// With --cs, it submits its own IBs: writes
 // checked by the CPU, user fences (in VRAM and GTT), many submissions in
 // flight, two clients, waiting and timeouts, freeing and closing while
 // the GPU is busy, refused input, and last a privileged register write
@@ -1377,8 +1378,10 @@ test_query_info(int fd)
 		info.chip_external_rev);
 	Check(info.gtt_size == RADEON_GPU_GTT_MAX_BYTES
 			&& info.max_bo_size == RADEON_GPU_BO_MAX_SIZE
+			&& info.max_gtt_bo_size == RADEON_GPU_GTT_BO_MAX_SIZE
 			&& info.va_alignment == kPageSize, true,
-		"info: GTT limit, max BO size and VA alignment as the header says");
+		"info: GTT limit, max VRAM and GTT BO sizes and VA alignment as the "
+		"header says");
 
 	Check(info.gb_tile_mode[8] == 0x4, true, "info: GB_TILE_MODE8 (linear "
 		"aligned) %#" B_PRIx32 ", expected 0x4", info.gb_tile_mode[8]);
@@ -2140,8 +2143,8 @@ test_bo_create(int fd, const radeon_gpu_debug_stats& base)
 		const char*	what;
 	} kBad[] = {
 		{ 0, 0, RADEON_GPU_DOMAIN_VRAM, 0, "of size 0" },
-		{ RADEON_GPU_BO_MAX_SIZE + 1, 0, RADEON_GPU_DOMAIN_GTT, 0,
-			"of 64 MB + 1 byte" },
+		{ RADEON_GPU_GTT_BO_MAX_SIZE + 1, 0, RADEON_GPU_DOMAIN_GTT, 0,
+			"of 256 MB + 1 byte in GTT" },
 		{ RADEON_GPU_BO_MAX_SIZE + kPageSize, 0, RADEON_GPU_DOMAIN_VRAM, 0,
 			"of 64 MB + 4 KB in VRAM" },
 		{ ~0ULL - 100, 0, RADEON_GPU_DOMAIN_GTT, 0, "of 2^64 - 101 bytes" },
@@ -2996,6 +2999,66 @@ test_bo_team_death(int fd, const char* path)
 }
 
 
+// A GTT BO of all of a client's GTT (over the VRAM BO limit), on a
+// descriptor of its own: created, written by the CPU at both ends, mapped
+// in the GPU's address space, copied by the GPU from its last page to its
+// first, and then no more GTT is left for the client.
+static void
+test_bo_large_gtt(const char* path)
+{
+	Step("a GTT BO of %d MB", RADEON_GPU_GTT_BO_MAX_SIZE / (int)kMegabyte);
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(fd >= 0, true, "large GTT BO: open %s (%s)", path,
+			fd >= 0 ? "ok" : strerror(errno)))
+		return;
+
+	Bo bo;
+	if (!bo_create(fd, RADEON_GPU_GTT_BO_MAX_SIZE, 0, RADEON_GPU_DOMAIN_GTT,
+			bo, "large GTT BO")) {
+		close(fd);
+		return;
+	}
+	Check(true, true, "large GTT BO: BO_CREATE of %" B_PRIu64 " MB in GTT",
+		bo.size / kMegabyte);
+
+	radeon_gpu_bo_create request;
+	status_t status = bo_create_raw(fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT,
+		0, request);
+	Check(status == B_NO_MEMORY, true, "large GTT BO: one more GTT page for "
+		"the same client is refused: %s", strerror(status));
+	if (status == B_OK)
+		bo_free_raw(fd, request.handle);
+
+	uint64 lastPage = bo.size - kPageSize;
+	if (bo_map_cpu(fd, bo, "large GTT BO")) {
+		uint32 dwords = kPageSize / 4;
+		for (uint32 i = 0; i < dwords; i++) {
+			bo.cpu[i] = 0;
+			bo.cpu[lastPage / 4 + i] = pattern(0x1a76e, i);
+		}
+		uint64 va = sVaBase;
+		status = va_map(fd, bo.handle, kVaReadWrite, va, 0, bo.size);
+		if (Check(status == B_OK, true, "large GTT BO: VA_MAP of all %"
+				B_PRIu64 " MB at %#" B_PRIx64 ": %s", bo.size / kMegabyte, va,
+				strerror(status))) {
+			radeon_gpu_debug_copy_test copy;
+			status = copy_test(fd, va + lastPage, va, kPageSize, copy);
+			uint32 wrong = 0;
+			for (uint32 i = 0; status == B_OK && i < dwords; i++) {
+				if (bo.cpu[i] != pattern(0x1a76e, i))
+					wrong++;
+			}
+			Check(status == B_OK && wrong == 0, true, "large GTT BO: GPU copy "
+				"of its last page to its first: %s, %" B_PRIu32 " of %"
+				B_PRIu32 " dwords wrong", strerror(status), wrong, dwords);
+			va_unmap(fd, va, bo.size);
+		}
+	}
+	bo_free(fd, bo, "large GTT BO");
+	close(fd);
+}
+
+
 static int
 test_bo()
 {
@@ -3041,6 +3104,7 @@ test_bo()
 	test_bo_speed(fd);
 	test_bo_fork(fd);
 	test_bo_team_death(fd, path);
+	test_bo_large_gtt(path);
 
 	Step("IRQ_TEST count 0 (IH statistics)");
 	radeon_gpu_debug_irq_test irqEnd;

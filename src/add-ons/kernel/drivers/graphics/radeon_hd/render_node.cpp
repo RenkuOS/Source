@@ -62,6 +62,8 @@
 // The same layout for 32- and 64-bit clients, with no padding to leak.
 static_assert(sizeof(radeon_gpu_device_info) == 520,
 	"radeon_gpu_device_info changed size");
+static_assert(offsetof(radeon_gpu_device_info, max_gtt_bo_size) == 512,
+	"radeon_gpu_device_info::max_gtt_bo_size moved");
 static_assert(sizeof(radeon_gpu_timestamp) == 32,
 	"radeon_gpu_timestamp changed size");
 
@@ -1311,6 +1313,7 @@ query_info(radeon_client* client, void* buffer, size_t length)
 	out.vram_visible_size = out.vram_size;
 	out.gtt_size = RADEON_GPU_GTT_MAX_BYTES;
 	out.max_bo_size = RADEON_GPU_BO_MAX_SIZE;
+	out.max_gtt_bo_size = RADEON_GPU_GTT_BO_MAX_SIZE;
 	out.va_start = gfx8::Engine::kClientVaStart;
 	out.va_end = gfx8::Engine::kClientVaEnd;
 	out.va_alignment = B_PAGE_SIZE;
@@ -1446,7 +1449,9 @@ bo_create(radeon_client* client, void* buffer, size_t length)
 	if (request.flags != 0
 		|| (request.domain != RADEON_GPU_DOMAIN_VRAM
 			&& request.domain != RADEON_GPU_DOMAIN_GTT)
-		|| request.size == 0 || request.size > RADEON_GPU_BO_MAX_SIZE)
+		|| request.size == 0
+		|| request.size > (request.domain == RADEON_GPU_DOMAIN_GTT
+			? RADEON_GPU_GTT_BO_MAX_SIZE : RADEON_GPU_BO_MAX_SIZE))
 		return B_BAD_VALUE;
 	if (request.alignment != 0
 		&& ((request.alignment & (request.alignment - 1)) != 0
