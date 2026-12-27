@@ -563,31 +563,13 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 	bool replace = false;
 	ino_t sourceID = 0;
 	ino_t destID = 0;
+	exfat_node* dirTo = fromDir != toDir ? &toNode : &fromNode;
 	MutexLocker allocation(volume->AllocLock());
-	if (fromGrand.held)
-		fill_node(fromGrand.inode, &fromGrand.node, NULL);
-	if (toGrand.held)
-		fill_node(toGrand.inode, &toGrand.node, NULL);
-	fill_node(fromDir, &fromNode, fromGrand.held ? &fromGrand.node : NULL);
-	exfat_node* dirTo = &fromNode;
-	if (fromDir != toDir) {
-		fill_node(toDir, &toNode, toGrand.held ? &toGrand.node : NULL);
-		dirTo = &toNode;
-	}
+	fill_node(fromDir, &fromNode, NULL);
+	if (fromDir != toDir)
+		fill_node(toDir, &toNode, NULL);
 	status_t status = exfat_lookup(volume->Store(), volume->Disk(), &fromNode,
 		fromName, &source);
-	if (status == B_OK && source.is_dir) {
-		sourceID = volume->GetIno(source.entry_cluster, source.entry_index,
-			fromDir->ID(), fromDir->StartCluster(), (uint64)fromDir->Size(),
-			fromDir->StreamFlags(), fromDir->ID() == 1);
-		if (sourceID == 0)
-			status = B_NO_MEMORY;
-		else {
-			allocation.Unlock();
-			status = same_tree(volume, toDir->ID(), sourceID);
-			allocation.Lock();
-		}
-	}
 	if (status == B_OK) {
 		sourceID = volume->GetIno(source.entry_cluster, source.entry_index,
 			fromDir->ID(), fromDir->StartCluster(), (uint64)fromDir->Size(),
@@ -614,72 +596,91 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 			}
 		}
 	}
+	allocation.Unlock();
+
+	/* Acquire the vnodes outside AllocLock to avoid VFS eviction deadlock.
+	   Both entries stay where they are because of the write locks taken at
+	   the top of this function: all directory mutators (create, unlink,
+	   rmdir, rename) take that write lock, in-place child metadata updates
+	   never relocate entries, and get_vnode() only reads the entry set. */
+	if (status == B_OK && source.is_dir)
+		status = same_tree(volume, toDir->ID(), sourceID);
+	Inode* live = NULL;
 	Inode* replaced = NULL;
+	if (status == B_OK) {
+		status = get_vnode(volume->FSVolume(), sourceID, (void**)&live);
+		if (status != B_OK)
+			live = NULL;
+	}
 	if (status == B_OK && replace) {
-		/* Acquire dest vnode outside AllocLock to avoid VFS eviction deadlock.
-		   dirTo is kept stable by the write locks taken at the top of this
-		   function: all directory mutators (create, unlink, rmdir, rename)
-		   take that write lock, in-place child metadata updates never relocate
-		   entries, and get_vnode() only reads the entry set. */
-		allocation.Unlock();
 		status = get_vnode(volume->FSVolume(), destID, (void**)&replaced);
 		if (status != B_OK)
 			replaced = NULL;
+	}
+
+	if (status == B_OK) {
+		// Both locks stay held until everything is done: a write to the moved
+		// item must not see its old entry, toDir must not be removed, and a
+		// folder that is replaced must stay empty.
+		live->MetaLock();
 		allocation.Lock();
-	}
-	// From here on the lock stays held: toDir must not be removed, and a
-	// folder that is replaced must stay empty.
-	if (status == B_OK && toDir->IsDeleted())
-		status = B_ENTRY_NOT_FOUND;
-	exfat_time time = current_time();
-	exfat_node moved;
-	if (status == B_OK) {
-		status = exfat_rename(volume->Store(), volume->Disk(),
-			fromGrand.held ? &fromGrand.node : NULL, &fromNode, fromName,
-			toDir == fromDir ? (fromGrand.held ? &fromGrand.node : NULL)
-				: (toGrand.held ? &toGrand.node : NULL),
-			dirTo, toName, &time, &moved);
-		note_disk(volume, status);
-	}
-	if (status == B_OK && replace) {
-		status = exfat_deactivate(volume->Store(), volume->Disk(), dirTo,
-			dest.entry_index, (uint32)dest.secondary_count + 1);
-		note_disk(volume, status);
-		if (status == B_OK)
-			replaced->SetDeleted();
-	}
-	if (status == B_OK) {
-		adopt(fromDir, &fromNode, fromGrand.held ? fromGrand.inode
-			: (fromDir->ID() != 1 ? volume->RootNode() : NULL));
+		if (fromGrand.held)
+			fill_node(fromGrand.inode, &fromGrand.node, NULL);
+		if (toGrand.held)
+			fill_node(toGrand.inode, &toGrand.node, NULL);
+		fill_node(fromDir, &fromNode, fromGrand.held ? &fromGrand.node : NULL);
 		if (fromDir != toDir)
-			adopt(toDir, dirTo, toGrand.held ? toGrand.inode
-				: (toDir->ID() != 1 ? volume->RootNode() : NULL));
-		// exfat_rename() does not change the parents of the two folders, and
-		// their copies can be older than fromDir or toDir themselves
-		volume->MoveNode(sourceID, moved.entry_cluster, moved.entry_index,
-			toDir->ID());
-		volume->SetDir(sourceID, toDir->StartCluster(), (uint64)toDir->Size(),
-			toDir->StreamFlags(), toDir->ID() == 1);
-		if (replace)
-			volume->ForgetIno(destID);
-		allocation.Unlock();
-		fromDir->ApplyCacheSize();
-		if (fromDir != toDir)
-			toDir->ApplyCacheSize();
-		Inode* live = NULL;
-		if (get_vnode(volume->FSVolume(), sourceID, (void**)&live) == B_OK) {
-			live->MetaLock();
+			fill_node(toDir, &toNode, toGrand.held ? &toGrand.node : NULL);
+		exfat_time time = current_time();
+		exfat_node moved;
+		if (toDir->IsDeleted())
+			status = B_ENTRY_NOT_FOUND;
+		else {
+			status = exfat_rename(volume->Store(), volume->Disk(),
+				fromGrand.held ? &fromGrand.node : NULL, &fromNode, fromName,
+				toDir == fromDir ? (fromGrand.held ? &fromGrand.node : NULL)
+					: (toGrand.held ? &toGrand.node : NULL),
+				dirTo, toName, &time, &moved);
+			note_disk(volume, status);
+		}
+		if (status == B_OK && replace) {
+			status = exfat_deactivate(volume->Store(), volume->Disk(), dirTo,
+				dest.entry_index, (uint32)dest.secondary_count + 1);
+			note_disk(volume, status);
+			if (status == B_OK)
+				replaced->SetDeleted();
+		}
+		if (status == B_OK) {
+			adopt(fromDir, &fromNode, fromGrand.held ? fromGrand.inode
+				: (fromDir->ID() != 1 ? volume->RootNode() : NULL));
+			if (fromDir != toDir)
+				adopt(toDir, dirTo, toGrand.held ? toGrand.inode
+					: (toDir->ID() != 1 ? volume->RootNode() : NULL));
+			// exfat_rename() does not change the parents of the two folders,
+			// and their copies can be older than fromDir or toDir themselves
+			volume->MoveNode(sourceID, moved.entry_cluster, moved.entry_index,
+				toDir->ID());
+			volume->SetDir(sourceID, toDir->StartCluster(),
+				(uint64)toDir->Size(), toDir->StreamFlags(), toDir->ID() == 1);
+			if (replace)
+				volume->ForgetIno(destID);
 			live->AdoptStream(moved.first_cluster, moved.data_length,
 				moved.valid_length, moved.flags, moved.attributes,
 				moved.secondary_count, moved.entry_cluster,
 				moved.entry_index, moved.name_hash, true, moved.primary);
 			live->SetParent(toDir->ID());
-			live->MetaUnlock();
-			live->ApplyCacheSize();
-			put_vnode(volume->FSVolume(), sourceID);
 		}
-	} else
 		allocation.Unlock();
+		live->MetaUnlock();
+	}
+	if (status == B_OK) {
+		fromDir->ApplyCacheSize();
+		if (fromDir != toDir)
+			toDir->ApplyCacheSize();
+		live->ApplyCacheSize();
+	}
+	if (live != NULL)
+		put_vnode(volume->FSVolume(), sourceID);
 	if (replaced != NULL) {
 		if (status == B_OK)
 			remove_vnode(volume->FSVolume(), destID);
