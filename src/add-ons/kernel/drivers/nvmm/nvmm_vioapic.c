@@ -62,6 +62,8 @@ nvmm_vioapic_inject(struct nvmm_machine *mach, struct nvmm_cpu *cur_vcpu,
 	uint8_t vector = (uint8_t)(rte & NVMM_VIOAPIC_RTE_VECTOR_MASK);
 	uint8_t dest = (uint8_t)(rte >> NVMM_VIOAPIC_RTE_DEST_SHIFT);
 	uint8_t dest_mode = (rte & NVMM_VIOAPIC_RTE_DESTMODE) ? 1U : 0U;
+	uint8_t wake_ids[NVMM_MAX_VCPUS];
+	size_t nwakes = 0;
 	int16_t kicks[NVMM_MAX_VCPUS];
 	size_t nkicks = 0;
 	os_irq_state_t irq_st;
@@ -85,6 +87,7 @@ nvmm_vioapic_inject(struct nvmm_machine *mach, struct nvmm_cpu *cur_vcpu,
 		nvmm_vlapic_set_irr_locked(target->vlapic, vector);
 
 		if (cur_vcpu == NULL || i != cur_vcpu->cpuid) {
+			wake_ids[nwakes++] = (uint8_t)i;
 			int hcpu = __atomic_load_n(&target->hcpu_last,
 			    __ATOMIC_ACQUIRE);
 			if (hcpu >= 0 && hcpu <= INT16_MAX)
@@ -97,6 +100,8 @@ nvmm_vioapic_inject(struct nvmm_machine *mach, struct nvmm_cpu *cur_vcpu,
 	}
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
 
+	for (size_t w = 0; w < nwakes; w++)
+		nvmm_vcpu_wake_hlt(&mach->cpus[wake_ids[w]]);
 	for (size_t k = 0; k < nkicks; k++)
 		nvmm_vcpu_kick_hcpu(kicks[k]);
 }

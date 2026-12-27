@@ -141,6 +141,7 @@ void nvmm_vlapic_set_irr(struct nvmm_cpu *, uint8_t);
 bool nvmm_vlapic_set_irr_locked(struct nvmm_vlapic *, uint8_t);
 void nvmm_vlapic_interrupt_accepted(struct nvmm_vlapic *, uint8_t);
 bool nvmm_vlapic_has_pending_irr(const struct nvmm_vlapic *);
+bool nvmm_vlapic_has_pending_work(struct nvmm_cpu *);
 bool nvmm_vlapic_sync_interrupts(struct nvmm_cpu *, uint8_t *, bool *);
 int nvmm_vlapic_msi_inject(struct nvmm_machine *, uint64_t, uint32_t);
 int nvmm_vlapic_handle_mmio(struct nvmm_cpu *, gpaddr_t, bool, void *, size_t);

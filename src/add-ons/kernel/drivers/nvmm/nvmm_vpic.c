@@ -25,15 +25,19 @@ static void
 nvmm_vpic_kick_bsp(struct nvmm_machine *mach)
 {
 	os_irq_state_t irq_st;
+	bool wake_bsp = false;
 	int hcpu = -1;
 
 	os_spinlock_lock(&mach->irq_lock, irq_st);
 	if (mach->cpus[0].present) {
+		wake_bsp = true;
 		hcpu = __atomic_load_n(&mach->cpus[0].hcpu_last,
 		    __ATOMIC_ACQUIRE);
 	}
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
 
+	if (wake_bsp)
+		nvmm_vcpu_wake_hlt(&mach->cpus[0]);
 	nvmm_vcpu_kick_hcpu(hcpu);
 }
 

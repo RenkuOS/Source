@@ -469,6 +469,27 @@ test_vlapic_ppr_masked_irr_no_livelock(void)
 }
 
 
+static void
+test_inkernel_hlt_wait_logic(void)
+{
+	/* Only park in-kernel when IF=1 AND in-kernel vLAPIC is present. */
+	assert(nvmm_hlt_should_park_inkernel(true, true));
+	assert(!nvmm_hlt_should_park_inkernel(false, true));  /* cli; hlt -> userland shutdown */
+	assert(!nvmm_hlt_should_park_inkernel(true, false));  /* no vLAPIC -> userland HLT */
+	assert(!nvmm_hlt_should_park_inkernel(false, false));
+
+	/* Deliverable work: vLAPIC IRR always wakes. */
+	assert(nvmm_vlapic_has_deliverable_work(true, false, NVMM_VLAPIC_LVT_MASKED));
+	assert(!nvmm_vlapic_has_deliverable_work(false, false, 7U << 8));
+
+	/* vPIC pending only wakes when LINT0 is unmasked AND ExtINT (mode 7). */
+	assert(nvmm_vlapic_has_deliverable_work(false, true, 7U << 8));
+	assert(!nvmm_vlapic_has_deliverable_work(false, true,
+	    NVMM_VLAPIC_LVT_MASKED | (7U << 8)));
+	assert(!nvmm_vlapic_has_deliverable_work(false, true, 0U)); /* Fixed mode, not ExtINT */
+}
+
+
 int
 main(void)
 {
@@ -480,6 +501,7 @@ main(void)
 	test_vlapic_reset_and_msi_logic();
 	test_vlapic_security_hardening();
 	test_vlapic_ppr_masked_irr_no_livelock();
+	test_inkernel_hlt_wait_logic();
 	printf("h_irqchip_test: all tests passed\n");
 	return 0;
 }
