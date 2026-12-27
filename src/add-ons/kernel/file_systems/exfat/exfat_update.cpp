@@ -2057,8 +2057,11 @@ exfat_set_size(exfat_store* store, exfat_disk* disk, exfat_node* parent,
 	if (status != B_OK) {
 		if (newCount > oldCount && node->first_cluster >= 2) {
 			uint32 cluster = node->first_cluster;
+			uint32 tail = 0;
 			for (uint32 index = 0; index < newCount; index++) {
 				uint32 current = cluster;
+				if (index + 1 == oldCount)
+					tail = current;
 				if (index + 1 < newCount) {
 					uint32 next = 0;
 					if ((node->flags & kFlagNoFat) != 0)
@@ -2070,6 +2073,9 @@ exfat_set_size(exfat_store* store, exfat_disk* disk, exfat_node* parent,
 				if (index >= oldCount && cluster_ok(disk, current))
 					bitmap_give(&job, current, 1);
 			}
+			// the chain must not go on into clusters that are free now
+			if ((oldFlags & kFlagNoFat) == 0 && cluster_ok(disk, tail))
+				fat_set(&job, tail, kClusterEnd);
 		}
 		node->data_length = oldData;
 		node->valid_length = oldValid;
