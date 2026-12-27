@@ -35,6 +35,7 @@ UnitTestLib libsupporttest.so
 
 		StopWatchTest.cpp
 		StringAccessTest.cpp
+		StringAllocFailureTest.cpp
 		StringAppendTest.cpp
 		StringAssignTest.cpp
 		StringCaseTest.cpp
