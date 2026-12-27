@@ -7,7 +7,9 @@
 
 #include <string.h>
 
+#if __cplusplus >= 201103L
 #include <utility>
+#endif
 
 #include <String.h>
 
@@ -16,6 +18,7 @@
 #include <cppunit/extensions/HelperMacros.h>
 
 
+#if __cplusplus >= 201103L
 // BStringRef as binaries built for old BString headers use it: libbe still
 // exports its methods for them.
 class BStringRef {
@@ -30,19 +33,25 @@ private:
 			BString&			fString;
 			int32				fPosition;
 };
+#endif
 
 
 // A moved-from BString has no data at all (String() returns ""); the
-// methods must not hand that NULL buffer to libc.
+// methods must not hand that NULL buffer to libc. Only C++11 can move a
+// BString (and only gcc > 3 libbe exports BStringRef), so gcc2 builds an
+// empty suite.
 class StringNullDataTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(StringNullDataTest);
+#if __cplusplus >= 201103L
 	CPPUNIT_TEST(ScanWithFormat_MovedFrom);
 	CPPUNIT_TEST(ReplaceSet_MovedFrom);
 	CPPUNIT_TEST(CharAt_MovedFrom);
 	CPPUNIT_TEST(StringRefAssign_MovedFrom);
+#endif
 	CPPUNIT_TEST_SUITE_END();
 
 public:
+#if __cplusplus >= 201103L
 	void ScanWithFormat_MovedFrom()
 	{
 		BString string("42");
@@ -85,6 +94,7 @@ public:
 		targetRef = ref;
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(target.String(), ""));
 	}
+#endif
 };
 
 
