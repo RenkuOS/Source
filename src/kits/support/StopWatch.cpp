@@ -46,13 +46,15 @@ BStopWatch::BStopWatch(const char *name, bool silent)
 BStopWatch::~BStopWatch()
 {
 	if (!fSilent){
-		printf("StopWatch \"%s\": %d usecs.\n", fName, (int)ElapsedTime());
+		printf("StopWatch \"%s\": %" B_PRId64 " usecs.\n", fName,
+			ElapsedTime());
 	
 		if (fLap) {
 			for (int i = 1; i <= fLap; i++){
 				if (!((i-1)%4))
 					printf("\n   ");
-				printf("[%d: %d#%d] ", i, (int)(fLaps[i]-fStart), (int)(fLaps[i] - fLaps[i -1 ]));
+				printf("[%d: %" B_PRId64 "#%" B_PRId64 "] ", i,
+					fLaps[i] - fStart, fLaps[i] - fLaps[i - 1]);
 			}
 			printf("\n");
 		}
