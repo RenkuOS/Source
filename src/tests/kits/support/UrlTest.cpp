@@ -971,12 +971,16 @@ public:
 	void TestAuthorityBadPort()
 	{
 		BUrl url("anything://host:aaa", true);
-		CPPUNIT_ASSERT(url.IsValid());
-		CPPUNIT_ASSERT(!url.HasUserName());
-		CPPUNIT_ASSERT(!url.HasPassword());
-		CPPUNIT_ASSERT(url.HasHost());
-		CPPUNIT_ASSERT(url.Host() == "host");
-		CPPUNIT_ASSERT(!url.HasPort());
+		CPPUNIT_ASSERT(!url.IsValid());
+
+		BUrl junkAfterPort("http://host:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterPort.IsValid());
+
+		// an empty port is not junk: "host:" carries no port, but stays
+		// a valid authority
+		BUrl emptyPort("anything://host:/", true);
+		CPPUNIT_ASSERT(emptyPort.IsValid());
+		CPPUNIT_ASSERT(!emptyPort.HasPort() || emptyPort.Port() == 0);
 	}
 
 	void TestWhitespaceBefore()

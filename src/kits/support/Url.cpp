@@ -1263,6 +1263,13 @@ BUrl::SetAuthority(const BString& _authority)
 					int port = 0;
 					for (int32 i = offset; i < end_port && port <= 65535; i++)
 						port = port * 10 + (authority_c[i] - '0');
+					if (end_port < length) {
+						// Junk after the port: the WHATWG URL parser rejects
+						// the URL outright, and so do we -- silently dropping
+						// the tail would make "host:80abc" mean "host:80",
+						// which is not what the author of the URL wrote.
+						port = 65536;
+					}
 					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}
