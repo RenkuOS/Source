@@ -1155,7 +1155,6 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 			return error;
 		}
 
-		// The commitments below depend on the protections of both areas.
 		split_area_page_protections(area, secondArea, secondProtections,
 			allocationFlags);
 
@@ -6751,14 +6750,11 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 			}
 		}
 
-		// The page protections only contain the user protections.
 		const uint8 userProtection
 			= protection & (B_READ_AREA | B_WRITE_AREA | B_EXECUTE_AREA);
 
-		// Allocate before locking the cache, so that waiting for memory
-		// doesn't block this cache's pages from being freed or faulted in.
-		// The address space is write-locked, so nobody else can change the
-		// protections meanwhile.
+		// Allocate before locking the cache, so waiting for memory does not
+		// block this cache. The write-locked address space keeps others out.
 		if (area->page_protections != NULL) {
 			status_t status = area->page_protections->PrepareSet(
 				area->Base() + offset, rangeSize, userProtection,
@@ -6808,6 +6804,11 @@ _user_set_memory_protection(void* _address, size_t size, uint32 protection)
 						"greater than cache size, recomputing\n", area->id));
 					newCommitment = (compute_area_page_commitment(area) * B_PAGE_SIZE)
 						+ commitmentChange;
+					if (newCommitment
+						< (off_t)topCache->page_count * B_PAGE_SIZE) {
+						newCommitment = (off_t)topCache->page_count
+							* B_PAGE_SIZE;
+					}
 				}
 				status_t status = topCache->Commit(newCommitment, VM_PRIORITY_USER);
 				if (status != B_OK)
@@ -7291,8 +7292,7 @@ _user_get_memory_properties(team_id teamID, const void* address,
 	if (area == NULL)
 		return B_NO_MEMORY;
 
-	// The address comes from userland and need not be page-aligned; the
-	// protections are stored per page.
+	// The userland address need not be page-aligned; protections are per page.
 	uint32 protection = get_area_page_protection(area,
 		ROUNDDOWN((addr_t)address, B_PAGE_SIZE));
 	uint32 wiring = area->wiring;
