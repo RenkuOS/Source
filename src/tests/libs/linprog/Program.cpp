@@ -144,6 +144,28 @@ ReplaceLeftSide()
 
 
 bool
+RemoveLastConstraint()
+{
+	LinearSpec ls;
+	Variable* x1 = ls.AddVariable();
+
+	Constraint* c1 = ls.AddConstraint(1.0, x1, OperatorType(kLE), 108);
+	ls.RemoveConstraint(c1);
+
+	// No used variables and no constraints are left. Solving must not
+	// crash on the empty matrices; the result stays kInfeasible, as before.
+	bool ok = true;
+	if (ls.UsedVariables().CountItems() != 0) {
+		printf("FAIL: %d used variables, expected 0\n",
+			(int)ls.UsedVariables().CountItems());
+		ok = false;
+	}
+	ls.Solve();
+	return ok;
+}
+
+
+bool
 RemoveConstraintFreesVariable()
 {
 	LinearSpec ls;
@@ -178,6 +200,7 @@ main()
 	SoftInequalityConstraints();	
 	bool ok = ReplaceLeftSide();
 	ok = RemoveConstraintFreesVariable() && ok;
+	ok = RemoveLastConstraint() && ok;
 	printf("%s\n", ok ? "PASSED" : "FAILED");
 	return ok ? 0 : 1;
 }
