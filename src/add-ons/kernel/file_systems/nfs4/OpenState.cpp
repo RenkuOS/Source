@@ -210,11 +210,20 @@ OpenState::_ReclaimOpen(uint64 newClientID)
 	if (fDelegation != NULL)
 		fDelegation->SetData(delegation);
 
-	if (delegation.fRecall) {
-		DelegationRecallArgs* args = new(std::nothrow) DelegationRecallArgs;
-		args->fDelegation = fDelegation;
-		args->fTruncate = false;
-		gWorkQueue->EnqueueJob(DelegationRecall, args);
+	if (delegation.fRecall && fDelegation != NULL) {
+		// the job consumes a vnode reference the caller must already
+		// hold, exactly like the callback path: it put_vnode()s when
+		// done, and handing it the open's own reference would drop a
+		// reference nobody took for the job
+		Inode* inode = fDelegation->GetInode();
+		fs_volume* volume = inode->GetFileSystem()->Volume();
+		void* privateNode = NULL;
+		if (get_vnode(volume, inode->ID(), &privateNode) == B_OK) {
+			if (gWorkQueue->EnqueueDelegationRecall(inode, false) != B_OK)
+				put_vnode(volume, inode->ID());
+		}
+		// a vnode already being evicted returns its delegations itself,
+		// so a failed get_vnode() needs no fallback here
 	}
 
 	if (confirm)

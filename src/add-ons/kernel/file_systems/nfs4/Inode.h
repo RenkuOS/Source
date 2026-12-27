@@ -43,7 +43,7 @@ public:
 	inline			Delegation*	GetDelegation() const;
 					void		SetDelegation(Delegation* delegation);
 					void		RecallDelegation(bool truncate = false);
-					void		PrepareDelegationRecall(bool truncate = false);
+					bool		PrepareDelegationRecall(bool truncate = false);
 					void		RecallDelegationAsync(bool truncate = false);
 					void		RecallReadDelegation();
 					void		UnlockAndRelockStateLocks();
@@ -140,7 +140,7 @@ protected:
 									int perms, OpenState* state,
 									OpenDelegationData* data);
 
-					void		ReturnDelegation(bool truncate);
+					void		ReturnDelegation(bool truncate, bool wait = true);
 
 					status_t	ReadDirUp(struct dirent* de, uint32 pos,
 									uint32 size);

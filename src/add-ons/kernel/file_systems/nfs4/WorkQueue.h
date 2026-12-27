@@ -24,7 +24,7 @@ enum JobType {
 };
 
 struct DelegationRecallArgs {
-	Delegation*		fDelegation;
+	Inode*			fInode;
 	bool			fTruncate;
 };
 
@@ -48,6 +48,7 @@ public:
 	inline	status_t	InitStatus();
 
 			status_t	EnqueueJob(JobType type, void* args);
+			status_t	EnqueueDelegationRecall(Inode* inode, bool truncate);
 
 			void		Dump(void (*xprintf)(const char*, ...) = dprintf);
 

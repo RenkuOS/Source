@@ -988,20 +988,22 @@ Inode::RecallDelegation(bool truncate)
 }
 
 
-/*! Flush write data to the server if needed before returning the delegation.
+/*! Mark the delegation as recalled and flush write data to the server if
+	needed, unless a recall is already in progress.
 	@post If data needs to be flushed, an IO job is enqueued but may not be complete.
+	@return true if this call initiated the recall and the caller is responsible
+		for enqueueing the DelegationRecall job; false if there is no delegation
+		or its recall was already initiated by another thread.
 */
-void
+bool
 Inode::PrepareDelegationRecall(bool truncate)
 {
-	rw_lock_write_lock(&fDelegationLock);
-	if (fDelegation == NULL) {
-		rw_lock_write_unlock(&fDelegationLock);
-		return;
+	{
+		WriteLocker _(fDelegationLock);
+		if (fDelegation == NULL || fDelegation->RecallInitiated())
+			return false;
+		fDelegation->MarkRecalled();
 	}
-	fDelegation->MarkRecalled();
-	Delegation* delegation = fDelegation;
-	rw_lock_write_unlock(&fDelegationLock);
 
 	// The flush must not be performed with fDelegationLock held: the
 	// write-out is carried out by the work queue thread, which has to
@@ -1009,12 +1011,12 @@ Inode::PrepareDelegationRecall(bool truncate)
 	// block new readers as soon as a writer queues up (e.g. a concurrent
 	// recall of the same file), the lock holder would end up waiting for
 	// an io operation that can never even start - a circular wait and a
-	// deadlock. The delegation object cannot be freed concurrently here:
-	// the DelegationRecall job that eventually deletes it is only enqueued
-	// after this function returns.
-	delegation->PrepareGiveUp(truncate);
+	// deadlock. The flush itself does not touch the delegation object, so
+	// nothing here depends on its lifetime either.
+	if (!truncate)
+		Sync(true, false);
 
-	return;
+	return true;
 }
 
 
@@ -1047,19 +1049,61 @@ Inode::RecallDelegationAsync(bool truncate)
 void
 Inode::RecallReadDelegation()
 {
-	WriteLocker _(fDelegationLock);
-	if (fDelegation == NULL || fDelegation->Type() != OPEN_DELEGATE_READ)
-		return;
-	ReturnDelegation(false);
+	// GiveUp() would flush dirty data and then wait for the write-out,
+	// and the write-out is carried out by the work queue thread, which
+	// has to acquire fDelegationLock itself in ReadDirect()/WriteDirect().
+	// Waiting for io while holding the write lock therefore deadlocks
+	// against the very io operation being waited for. Flush and drain io
+	// before locking, and retry if new io slipped in during the gap.
+	// Even that is not airtight: nfs4_io() queues its job without holding
+	// fDelegationLock, so a read can end up queued behind this write
+	// lock no matter how carefully the drain is checked. The give-up
+	// itself therefore must not wait either, exactly like
+	// RecallDelegationAsync() does not -- the drain above only keeps the
+	// window for io losing the delegation stateid small, it is not what
+	// makes this correct.
+	for (;;) {
+		{
+			// check before the flush, not only after it: without a read
+			// delegation there is nothing to recall, and Sync(true, true)
+			// would write out and drain the file's io for nothing -- on a
+			// large dirty file that is seconds of pointless write-out on
+			// every open upgrade
+			ReadLocker check(fDelegationLock);
+			if (fDelegation == NULL || fDelegation->Type() != OPEN_DELEGATE_READ)
+				return;
+		}
+
+		Sync(true, true);
+
+		WriteLocker _(fDelegationLock);
+		if (fDelegation == NULL || fDelegation->Type() != OPEN_DELEGATE_READ)
+			return;
+		if (!AIOIncomplete()) {
+			ReturnDelegation(false, false);
+			return;
+		}
+	}
 }
 
 
 void
-Inode::ReturnDelegation(bool truncate)
+Inode::ReturnDelegation(bool truncate, bool wait)
 {
 	ASSERT(fDelegation != NULL);
 
-	fDelegation->GiveUp(truncate);
+	if (wait)
+		fDelegation->GiveUp(truncate);
+	else {
+		// The caller already flushed without holding the lock. Waiting
+		// here would deadlock against io that nfs4_io() queued behind
+		// this write lock after the caller's drain check: the io job
+		// needs the lock, and the lock holder would be waiting for the
+		// io. Not waiting is safe -- in-flight io completes or fails on
+		// its own, it just can no longer start new io once the
+		// delegation state is gone.
+		fDelegation->DoGiveUp(truncate, false);
+	}
 
 	fMetaCache.UnlockValid();
 	fFileSystem->RemoveDelegation(fDelegation);

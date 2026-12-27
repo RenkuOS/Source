@@ -9,7 +9,10 @@
 
 #include "WorkQueue.h"
 
+#include <fs_volume.h>
 #include <io_requests.h>
+
+#include "FileSystem.h"
 
 
 #define	MAX_BUFFER_SIZE			(1024 * 1024)
@@ -23,9 +26,8 @@ WorkQueueEntry::Dump(void (*xprintf)(const char*, ...)) const
 	if (fType == DelegationRecall) {
 		xprintf("\tType: DelegationRecall\n");
 		DelegationRecallArgs* args = reinterpret_cast<DelegationRecallArgs*>(fArguments);
-		xprintf("\t\tDelegation at %p for Inode at %p (ino %" B_PRIdINO "), truncate %d\n",
-			args->fDelegation, args->fDelegation->GetInode(), args->fDelegation->GetInode()->ID(),
-			args->fTruncate);
+		xprintf("\t\tRecall for Inode at %p (ino %" B_PRIdINO "), truncate %d\n",
+			args->fInode, args->fInode->ID(), args->fTruncate);
 	} else if (fType == IORequest) {
 		xprintf("\tType: IORequest\n");
 		IORequestArgs* args = reinterpret_cast<IORequestArgs*>(fArguments);
@@ -187,23 +189,68 @@ WorkQueue::JobRecall(DelegationRecallArgs* args)
 {
 	ASSERT(args != NULL);
 
-	Inode* inode = args->fDelegation->GetInode();
+	Inode* inode = args->fInode;
 	if (inode->AIOIncomplete()) {
-		// Re-queue and try again later.
+		// Re-queue and try again later. The vnode reference travels with
+		// the args.
 		WorkQueueEntry* entry = new(std::nothrow) WorkQueueEntry;
-		if (entry == NULL)
+		if (entry == NULL) {
+			// losing the args here would also lose the vnode reference
+			// they carry, and with it the recall itself: finish it
+			// synchronously instead. The AIO this job waited for is
+			// still in flight, so the return takes a little longer --
+			// that beats never happening.
+			inode->RecallDelegationAsync(args->fTruncate);
+			put_vnode(inode->GetFileSystem()->Volume(), inode->ID());
+			delete args;
 			return;
+		}
 
 		entry->fType = DelegationRecall;
 		entry->fArguments = args;
 
-		// The queue is already locked.
+		// DequeueJob() has already dropped the queue lock before running
+		// the job, so the re-queue has to take it itself - and wake the
+		// worker again, since without a release_sem() the re-queued job
+		// would sleep until some unrelated job arrives.
+		MutexLocker locker(fQueueLock);
 		fQueue.InsertAfter(fQueue.Tail(), entry);
-	} else {
-		args->fDelegation->GetInode()->RecallDelegationAsync(args->fTruncate);
+		locker.Unlock();
+		release_sem(fQueueSemaphore);
+		return;
 	}
 
-	return;
+	inode->RecallDelegationAsync(args->fTruncate);
+
+	// The job is done with the inode: drop the reference the enqueue
+	// acquired, and the args with it. The reference is what kept the
+	// inode (and transitively the volume) alive until now.
+	put_vnode(inode->GetFileSystem()->Volume(), inode->ID());
+	delete args;
+}
+
+
+/*!	Enqueues a delegation recall job for inode. The caller must already
+	hold a vnode reference for the inode, taken before whatever flush or
+	wait led here: the window between a lockless flush and this call is
+	exactly where an eviction could otherwise delete the inode under the
+	caller. On success the reference becomes the job's - it travels with
+	requeues and is dropped when the job completes. On failure the
+	reference stays the caller's, who must put_vnode() it.
+*/
+status_t
+WorkQueue::EnqueueDelegationRecall(Inode* inode, bool truncate)
+{
+	DelegationRecallArgs* args = new(std::nothrow) DelegationRecallArgs;
+	if (args == NULL)
+		return B_NO_MEMORY;
+	args->fInode = inode;
+	args->fTruncate = truncate;
+
+	status_t result = EnqueueJob(DelegationRecall, args);
+	if (result != B_OK)
+		delete args;
+	return result;
 }
 
 

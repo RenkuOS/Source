@@ -63,6 +63,7 @@ public:
 	inline	uint32				ExpireType() const;
 
 	inline	RPC::Server*		Server();
+	inline	fs_volume*			Volume();
 	inline	NFS4Server*			NFSServer();
 
 	inline	const char**		Path() const;
@@ -171,6 +172,13 @@ FileSystem::Server()
 	ASSERT(fServer != NULL);
 	return fServer;
 }
+
+inline fs_volume*
+FileSystem::Volume()
+{
+	return fFsVolume;
+}
+
 
 
 inline NFS4Server*
