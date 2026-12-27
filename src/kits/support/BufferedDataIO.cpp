@@ -183,6 +183,22 @@ BBufferedDataIO::Write(const void* buffer, size_t size)
 
 	TRACE("%p::Write(size %lu)\n", this, size);
 
+	if (!fDirty && fSize > 0) {
+		// The buffer holds data read ahead that the caller has not seen yet.
+		// On a stream with a position, go back to where the caller is, so
+		// that the data is written there. Otherwise, reading and writing are
+		// independent (like on a socket): keep the data for the next Read(),
+		// and write directly.
+		BPositionIO* positionIO = dynamic_cast<BPositionIO*>(&fStream);
+		if (positionIO == NULL
+			|| positionIO->Seek(-(off_t)fSize, SEEK_CUR) < 0) {
+			return fStream.Write(buffer, size);
+		}
+
+		fPosition = 0;
+		fSize = 0;
+	}
+
 	if (size > fBufferSize || fBuffer == NULL) {
 		// request is larger than our buffer, just fill it directly
 		status_t status = Flush();
@@ -193,8 +209,7 @@ BBufferedDataIO::Write(const void* buffer, size_t size)
 	}
 
 	if (!fDirty) {
-		// Throw away a read-only buffer if necessary
-		TRACE("%p: throw away previous buffer.\n", this);
+		// The buffer holds no data, start at its beginning
 		fPosition = 0;
 		fSize = 0;
 	}

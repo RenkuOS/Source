@@ -85,6 +85,8 @@ class BufferedDataIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Read_ErrorAfterBuffered_ReturnsBufferedBytes);
 	CPPUNIT_TEST(Read_AfterWrite_WritesPendingData);
 	CPPUNIT_TEST(Read_AfterWriteFlushError_ReturnsError);
+	CPPUNIT_TEST(Write_AfterReadAhead_KeepsUnreadData);
+	CPPUNIT_TEST(Write_AfterReadAhead_WritesAtReadPosition);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -198,6 +200,53 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
 		CPPUNIT_ASSERT_EQUAL((size_t)5, stream.WrittenLength());
 		CPPUNIT_ASSERT(memcmp(stream.Written(), "HELLO", 5) == 0);
+	}
+
+	void Write_AfterReadAhead_KeepsUnreadData()
+	{
+		char data[2000];
+		fill(data, sizeof(data));
+		BufferedDataIOTestStream stream(data, sizeof(data));
+		BBufferedDataIO buffered(stream, 512, false);
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.InitCheck());
+
+		// reads 512 bytes ahead from the stream
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+
+		// as on a socket, the reply to a request
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.Write("HELLO", 5));
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
+		CPPUNIT_ASSERT_EQUAL((size_t)5, stream.WrittenLength());
+		CPPUNIT_ASSERT(memcmp(stream.Written(), "HELLO", 5) == 0);
+
+		// the data read ahead is still there
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		CPPUNIT_ASSERT(memcmp(buffer, data + 10, 10) == 0);
+	}
+
+	void Write_AfterReadAhead_WritesAtReadPosition()
+	{
+		char data[2000];
+		fill(data, sizeof(data));
+		BMallocIO file;
+		file.Write(data, sizeof(data));
+		file.Seek(0, SEEK_SET);
+
+		BBufferedDataIO buffered(file, 512, false);
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.InitCheck());
+
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.Write("HELLO", 5));
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
+
+		// written right after what was read, and reading goes on behind it
+		const char* written = (const char*)file.Buffer();
+		CPPUNIT_ASSERT(memcmp(written + 10, "HELLO", 5) == 0);
+		CPPUNIT_ASSERT(memcmp(written + 15, data + 15, 600) == 0);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.Read(buffer, 10));
+		CPPUNIT_ASSERT(memcmp(buffer, data + 15, 10) == 0);
 	}
 };
 
