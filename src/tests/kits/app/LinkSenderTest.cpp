@@ -106,6 +106,46 @@ main()
 		sender.CancelMessage();
 	}
 
+	// After a cancelled reply, the same sender must still send an error,
+	// as the app_server does when the glyph shapes don't fit.
+	{
+		BShape shape;
+		shape.MoveTo(BPoint(0, 0));
+		for (int32 i = 0; i < 200; i++)
+			shape.LineTo(BPoint(i, i));
+
+		BPrivate::LinkSender sender(port);
+		sender.StartMessage(B_OK);
+		status_t status = B_OK;
+		for (int32 i = 0; i < 1000 && status == B_OK; i++)
+			status = sender.AttachShape(shape);
+		check(status != B_OK, "shapes past 64 KB report an error");
+		sender.CancelMessage();
+		sender.StartMessage(status);
+		check(sender.Flush() == B_OK, "error after cancel flushes");
+
+		BPrivate::LinkReceiver receiver(port);
+		int32 code = B_OK;
+		check(receiver.GetNextMessage(code, 1000000) == B_OK,
+			"error after cancel received");
+		check(code == status, "error after cancel is the only reply");
+		port_info info;
+		check(get_port_info(port, &info) == B_OK && info.queue_count == 0,
+			"nothing else was sent");
+	}
+
+	// Without StartMessage(), AttachGradient() must fail, as
+	// AttachShape() does.
+	{
+		BGradientLinear gradient(BPoint(0, 0), BPoint(100, 0));
+		rgb_color color = { 0, 0, 0, 255 };
+		gradient.AddColor(color, 0);
+
+		BPrivate::LinkSender sender(port);
+		check(sender.AttachGradient(gradient) != B_OK,
+			"gradient without a message reports an error");
+	}
+
 	delete_port(port);
 
 	printf("LinkSenderTest: %s\n", sFailures == 0 ? "PASS" : "FAILED");

@@ -287,7 +287,10 @@ LinkSender::AttachGradient(const BGradient& gradient)
 	int32 stopCount = gradient.CountColorStops();
 	GTRACE(("ServerLink::AttachGradient> color stop count == %d\n",
 		(int)stopCount));
-	Attach(&gradientType, sizeof(BGradient::Type));
+	// Attach() doesn't store B_NO_INIT, when no message was started
+	status_t status = Attach(&gradientType, sizeof(BGradient::Type));
+	if (status != B_OK)
+		return status;
 	Attach(&stopCount, sizeof(int32));
 	if (stopCount > 0) {
 		for (int i = 0; i < stopCount; i++) {
