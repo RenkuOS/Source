@@ -379,9 +379,10 @@
 	BUnarchiver::B_ASSUME_OWNERSHIP, you will become responsible for deleting
 	the retrieved item. If you specify BUnarchiver::B_DONT_ASSUME_OWNERSHIP,
 	you will not become responsible. You cannot take ownership of the same
-	object twice. After the unarchival process finishes, any unclaimed objects,
-	excluding the root object (the object being instantiated via
-	instantiate_object() or BUnarchiver::InstantiateObject()), will be deleted.
+	object twice. If the unarchival process fails, any unclaimed objects are
+	deleted. The root object (the object being instantiated) is only deleted
+	with them when BUnarchiver::InstantiateObject() started the session;
+	after instantiate_object() or a constructor call, the caller keeps it.
 
 	If you are updating a class that previously did not use the BArchiver and
 	BUnarchiver helper classes, and want to maintain backwards compatibility
@@ -674,7 +675,9 @@
 	on any BUnarchiver objects in this session will return your error code.
 	Furthermore, any objects that have been instantiated, but have not had
 	their ownership assumed by another object will now be deleted (excluding
-	the root object).
+	the root object, unless BUnarchiver::InstantiateObject() started the
+	session). A BLayout without a target view that is deleted this way gives
+	up its items first, so that they are deleted the same way.
 
 	\return The first error reported in this unarchiving session, or \c B_OK.
 
@@ -789,7 +792,10 @@ MyArchivableClas::MyArchivableClas(BMessage* archive)
 	If the instantiated object is not of type T, then it will be deleted,
 	and this method will return \c B_BAD_TYPE. This method is similar to
 	the instantiate_object() function, but provides error reporting and 
-	protection from memory leaks.
+	protection from memory leaks: if this call starts the unarchiving session
+	and the session fails, the object is deleted along with the other
+	unclaimed objects (unless another object of the session took ownership
+	of it), and \a object is set to \c NULL.
 
 	\param from The #BMessage to instantiate from.
 	\param object Return parameter for the retrieved object of type T.

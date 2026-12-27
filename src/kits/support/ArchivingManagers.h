@@ -147,16 +147,20 @@ public:
 			void				RelinquishOwnership(BArchivable* archivable);
 			void				AssumeOwnership(BArchivable* archivable);
 			bool				IsOwned(const BArchivable* archivable);
+
+			void				DeleteTopLevelOnError(BArchivable* object);
 private:
 								~BUnarchiveManager();
 
 			int32				_IndexOf(const BArchivable* archivable);
+			void				_ReleaseLayoutItems(BArchivable* archivable);
 
 			struct ArchiveInfo;
 
 			static const int32	kMaxNestingDepth = 128;
 
 			ArchiveInfo*		fObjects;
+			BArchivable*		fTopLevelObject;
 			int32				fObjectCount;
 			int32				fTokenInProgress;
 			int32				fRefCount;
