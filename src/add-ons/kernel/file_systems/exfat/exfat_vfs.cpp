@@ -635,10 +635,8 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 		if (fromDir != toDir)
 			adopt(toDir, dirTo, toGrand.held ? toGrand.inode
 				: (toDir->ID() != 1 ? volume->RootNode() : NULL));
-		if (fromGrand.held)
-			adopt(fromGrand.inode, &fromGrand.node, NULL);
-		if (toGrand.held)
-			adopt(toGrand.inode, &toGrand.node, NULL);
+		// exfat_rename() does not change the parents of the two folders, and
+		// their copies can be older than fromDir or toDir themselves
 		volume->MoveNode(sourceID, moved.entry_cluster, moved.entry_index,
 			toDir->ID());
 		volume->SetDir(sourceID, toDir->StartCluster(), (uint64)toDir->Size(),
@@ -649,10 +647,6 @@ exfat_rename_vnode(fs_volume* _volume, fs_vnode* _fromDir, const char* fromName,
 		fromDir->ApplyCacheSize();
 		if (fromDir != toDir)
 			toDir->ApplyCacheSize();
-		if (fromGrand.held)
-			fromGrand.inode->ApplyCacheSize();
-		if (toGrand.held)
-			toGrand.inode->ApplyCacheSize();
 		Inode* live = NULL;
 		if (get_vnode(volume->FSVolume(), sourceID, (void**)&live) == B_OK) {
 			live->MetaLock();
