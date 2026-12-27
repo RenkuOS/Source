@@ -403,8 +403,10 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 			return B_BAD_DATA;
 		}
 
-		off_t blockOffset = block << volume->BlockShift();
-		uint32 blockLength = volume->BlockSize() * count;
+		// "offset" can be in the middle of the first block
+		const uint32 inBlock = offset & (volume->BlockSize() - 1);
+		off_t blockOffset = (block << volume->BlockShift()) + inBlock;
+		uint32 blockLength = volume->BlockSize() * count - inBlock;
 
 		if (index > 0 && (vecs[index - 1].offset
 				== blockOffset - vecs[index - 1].length
