@@ -49,6 +49,7 @@ clone_protection(bool readOnly, uint32& _protection)
 		B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
 	if (serverArea < B_OK) {
 		printf("FAIL: create_area: %s\n", strerror(serverArea));
+		sFailures++;
 		return false;
 	}
 
@@ -59,6 +60,7 @@ clone_protection(bool readOnly, uint32& _protection)
 		B_PAGE_SIZE, readOnly);
 	if (status != B_OK) {
 		printf("FAIL: AddArea(readOnly=%d): %s\n", readOnly, strerror(status));
+		sFailures++;
 		delete_area(serverArea);
 		return false;
 	}
