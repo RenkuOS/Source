@@ -571,8 +571,14 @@ BMallocIO::SetSize(off_t size)
 		}
 	}
 
-	if (error == B_OK)
+	if (error == B_OK) {
+		// Clear the data that was cut off, so growing again gives zeros
+		size_t end = min_c(fLength, fMallocSize);
+		if (size > 0 && (size_t)size < end)
+			memset(fData + size, 0, end - size);
+
 		fLength = size;
+	}
 
 	return error;
 }
