@@ -422,7 +422,7 @@ struct ext2_extent_entry {
 	void SetLogicalBlock(uint32 block) {
 		logical_block = B_HOST_TO_LENDIAN_INT32(block); }
 	void SetLength(uint16 _length) {
-		length = B_HOST_TO_LENDIAN_INT16(_length) & 0x7fff; }
+		length = B_HOST_TO_LENDIAN_INT16(_length); }
 	void SetPhysicalBlock(uint64 block) {
 		physical_block = B_HOST_TO_LENDIAN_INT32(block & 0xffffffff);
 		physical_block_high = B_HOST_TO_LENDIAN_INT16((block >> 32) & 0xffff); }
