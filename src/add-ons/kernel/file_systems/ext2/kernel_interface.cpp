@@ -1296,7 +1296,7 @@ ext2_read_link(fs_volume *_volume, fs_vnode *_node, char *buffer,
 	size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
 		*_bufferSize);
 
-	if (inode->Size() > EXT2_SHORT_SYMLINK_LENGTH) {
+	if (inode->Size() >= EXT2_SHORT_SYMLINK_LENGTH) {
 		if (!inode->HasFileCache())
 			return B_BAD_DATA;
 		status_t result = inode->ReadAt(0, reinterpret_cast<uint8*>(buffer),
