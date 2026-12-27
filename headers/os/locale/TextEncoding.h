@@ -31,27 +31,18 @@ public:
 
 			status_t			Encode(const char* input, size_t& inputLength,
 									char* output, size_t& outputLength);
+			// Decode() can be called with a stream in chunks. Text that does
+			// not fit into the output buffer stays pending: at the end of the
+			// input, call Flush() until it returns 0 bytes.
 			status_t			Decode(const char* input, size_t& inputLength,
 									char* output, size_t& outputLength);
 			status_t			Flush(char* output, size_t& outputLength);
-
-private:
-			status_t			_Decode(const char*& source,
-									const char* sourceLimit, char*& target,
-									const char* targetLimit, bool flush);
 
 private:
 			BString				fName;
 
 			UConverter*			fUtf8Converter;
 			UConverter*			fConverter;
-
-			// UTF-16 pivot between fConverter and fUtf8Converter, kept
-			// across Decode() calls so that a stream can be decoded in
-			// chunks
-			uint16				fPivot[256];
-			int32				fPivotSource;
-			int32				fPivotTarget;
 };
 
 
