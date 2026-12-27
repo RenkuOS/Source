@@ -17,4 +17,9 @@ if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
 		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 		[ TargetLibstdc++ ]
 		;
+
+	SimpleTest http_session_address_fallback_test : http_session_address_fallback_test.cpp
+		: be <$(architecture)>libnetservices2.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ TargetLibstdc++ ]
+		;
 }

@@ -200,6 +200,9 @@ namespace Network {
 	3. If the request was already finished, then nothing happens. The result will keep the value it
 		had assigned. The same if the request identifier is invalid.
 
+	A request whose connection is being opened is cancelled when the connect that is in progress
+	ends.
+
 	\param identifier The identifier for the request to cancel.
 
 	\exception std::bad_alloc Error in case memory cannot be allocated.
