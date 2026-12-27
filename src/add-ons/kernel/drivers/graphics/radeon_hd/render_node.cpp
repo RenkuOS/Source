@@ -62,6 +62,8 @@
 // The same layout for 32- and 64-bit clients, with no padding to leak.
 static_assert(sizeof(radeon_gpu_device_info) == 520,
 	"radeon_gpu_device_info changed size");
+static_assert(sizeof(radeon_gpu_timestamp) == 32,
+	"radeon_gpu_timestamp changed size");
 
 
 struct radeon_allocation {
@@ -1312,6 +1314,7 @@ query_info(radeon_client* client, void* buffer, size_t length)
 	out.va_start = gfx8::Engine::kClientVaStart;
 	out.va_end = gfx8::Engine::kClientVaEnd;
 	out.va_alignment = B_PAGE_SIZE;
+	out.gpu_counter_freq = gfx8::Engine::kGpuCounterFrequency;
 
 	out.num_shader_engines = config.numShaderEngines;
 	out.num_shader_arrays_per_engine = config.numShaderArraysPerEngine;
@@ -1345,6 +1348,52 @@ query_info(radeon_client* client, void* buffer, size_t length)
 	out.smc_version = firmware->smuVersion;
 
 	if (user_memcpy(buffer, &out, sizeof(out)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+gpu_timestamp(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_timestamp));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_timestamp request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.flags != 0)
+		return B_BAD_VALUE;
+
+	// Lock-free once the engine runs, so that a timestamp doesn't wait
+	// behind a CS_SUBMIT that holds the engine lock while the ring is full.
+	radeon_engine* engine = existing_engine(client);
+	if (engine == NULL || !engine->engine->IsRunning()) {
+		gfx8::GfxConfig config;
+		const gfx8::SmuMemory* firmware;
+		status = lock_engine(client, engine);
+		if (status != B_OK)
+			return status;
+		status = engine->engine->QueryConfig(config, firmware);
+		mutex_unlock(&engine->lock);
+		if (status != B_OK)
+			return status;
+	}
+
+	uint64 counter;
+	bigtime_t before;
+	bigtime_t after;
+	status = engine->engine->ReadGpuClock(counter, before, after);
+	if (status != B_OK)
+		return status;
+
+	request._reserved = 0;
+	request.gpu_counter = counter;
+	request.system_time_before = before;
+	request.system_time_after = after;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
 		return B_BAD_ADDRESS;
 	return B_OK;
 }
@@ -2543,6 +2592,8 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return gpu_wait(client, buffer, length);
 		case RADEON_GPU_QUERY_INFO:
 			return query_info(client, buffer, length);
+		case RADEON_GPU_TIMESTAMP:
+			return gpu_timestamp(client, buffer, length);
 
 #ifdef RADEON_GPU_DEBUG_IOCTLS
 		case RADEON_GPU_DEBUG_ALLOC:

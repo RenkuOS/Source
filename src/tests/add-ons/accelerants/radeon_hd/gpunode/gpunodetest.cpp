@@ -13,7 +13,8 @@
 // --irq, it checks the engine's interrupts: fences waited for by interrupt,
 // their latency, no interrupt storm when idle, and two waiters at once.
 // With --info, it prints and checks what RADEON_GPU_QUERY_INFO reports
-// (registers as programmed, firmware versions, CUs and RBs).
+// (registers as programmed, firmware versions, CUs and RBs), and that the
+// GPU clock counter of RADEON_GPU_TIMESTAMP runs at the reported rate.
 // With --vm, it runs the kernel's GPU virtual memory self-test: writes
 // through a page table in VMID 1, and a fault that must not stall the GPU,
 // repeated with interrupt fences in between. With --bo, it tests buffer
@@ -1228,6 +1229,70 @@ log_fw(const char* name, const radeon_gpu_fw_version& fw)
 }
 
 
+static status_t
+read_timestamp(int fd, radeon_gpu_timestamp& timestamp)
+{
+	memset(&timestamp, 0, sizeof(timestamp));
+	return gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, &timestamp, sizeof(timestamp));
+}
+
+
+// RADEON_GPU_TIMESTAMP: the counter advances, and at the frequency
+// QUERY_INFO reports (measured against system_time() over 200 ms, within
+// 2 %); the system times bracket the capture closely.
+static void
+test_timestamp(int fd, uint32 frequency)
+{
+	Step("TIMESTAMP");
+	radeon_gpu_timestamp first;
+	status_t status = read_timestamp(fd, first);
+	if (!Check(status == B_OK, true, "timestamp: TIMESTAMP: %s, counter %"
+			B_PRIu64 ", captured within %" B_PRId64 " us", strerror(status),
+			first.gpu_counter,
+			first.system_time_after - first.system_time_before))
+		return;
+	Check(first.system_time_before <= first.system_time_after
+			&& first.system_time_after - first.system_time_before < 1000,
+		true, "timestamp: system times bracket the capture within 1 ms");
+
+	radeon_gpu_timestamp second;
+	status = read_timestamp(fd, second);
+	Check(status == B_OK && second.gpu_counter > first.gpu_counter, true,
+		"timestamp: a second read is later: %" B_PRIu64 " ticks after",
+		second.gpu_counter - first.gpu_counter);
+
+	snooze(200000);
+	radeon_gpu_timestamp last;
+	status = read_timestamp(fd, last);
+	if (status == B_OK && frequency != 0) {
+		bigtime_t elapsed = (last.system_time_before + last.system_time_after
+			- first.system_time_before - first.system_time_after) / 2;
+		double measured = elapsed > 0
+			? (double)(last.gpu_counter - first.gpu_counter) * 1000.0
+				/ elapsed : 0;
+		Check(fabs(measured - frequency) < frequency * 0.02, true,
+			"timestamp: counter measured at %.0f kHz over %" B_PRId64 " us, "
+			"%" B_PRIu32 " kHz reported", measured, elapsed, frequency);
+	} else {
+		Check(false, true, "timestamp: third TIMESTAMP: %s, frequency %"
+			B_PRIu32 " kHz", strerror(status), frequency);
+	}
+
+	radeon_gpu_timestamp bad;
+	memset(&bad, 0, sizeof(bad));
+	bad.flags = 1;
+	status = gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, &bad, sizeof(bad));
+	Check(status == B_BAD_VALUE, true, "timestamp: unknown flags: %s",
+		strerror(status));
+	status = gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, &bad, sizeof(bad) - 8);
+	Check(status == B_BAD_VALUE, true, "timestamp: a short length: %s",
+		strerror(status));
+	status = gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, kKernelPointer, sizeof(bad));
+	Check(status == B_BAD_ADDRESS, true, "timestamp: to a kernel address: %s",
+		strerror(status));
+}
+
+
 // RADEON_GPU_QUERY_INFO: prints what the kernel reports and checks it
 // against what it must be on Stoney.
 static void
@@ -1386,6 +1451,11 @@ test_query_info(int fd)
 		sizeof(info));
 	Check(status == B_BAD_ADDRESS, true, "info: QUERY_INFO to a kernel "
 		"address: %s", strerror(status));
+
+	Check(info.gpu_counter_freq == 100000, true, "info: GPU counter "
+		"frequency %" B_PRIu32 " kHz (Linux's 100000 for Stoney)",
+		info.gpu_counter_freq);
+	test_timestamp(fd, info.gpu_counter_freq);
 }
 
 

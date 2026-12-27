@@ -131,6 +131,9 @@
 #define mmRLC_CNTL                                                              0xec00
 #define mmRLC_STAT                                                              0xec04
 #define mmRLC_MEM_SLP_CNTL                                                      0xec06
+#define mmRLC_GPU_CLOCK_COUNT_LSB                                               0xec24
+#define mmRLC_GPU_CLOCK_COUNT_MSB                                               0xec25
+#define mmRLC_CAPTURE_GPU_CLOCK_COUNT                                           0xec26
 #define mmRLC_GPM_STAT                                                          0xec40
 #define mmRLC_PG_CNTL                                                           0xec43
 #define mmRLC_CGCG_CGLS_CTRL                                                    0xec49

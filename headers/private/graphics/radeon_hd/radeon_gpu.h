@@ -64,6 +64,8 @@ enum {
 	RADEON_GPU_WAIT,
 	// device information
 	RADEON_GPU_QUERY_INFO,
+	// the GPU's clock counter, for timestamps
+	RADEON_GPU_TIMESTAMP,
 };
 
 
@@ -448,7 +450,10 @@ struct radeon_gpu_device_info {
 	uint64	va_start;			// out: as radeon_gpu_info
 	uint64	va_end;				// out
 	uint32	va_alignment;		// out: bytes (4096)
-	uint32	gpu_counter_freq;	// out: kHz, 0 (not known)
+	uint32	gpu_counter_freq;	// out: kHz, of the counter RADEON_GPU_TIMESTAMP
+								// reads and the CP's timestamps count
+								// (Stoney: 100000; 0 from kernels without
+								// RADEON_GPU_TIMESTAMP)
 	uint64	max_engine_clock;	// out: kHz, 0 (not known)
 	uint64	max_memory_clock;	// out: kHz, 0 (not known)
 
@@ -485,6 +490,28 @@ struct radeon_gpu_device_info {
 	uint32	smc_version;		// out: the SMU firmware header's Version
 								// word (bits 23:0: major.minor.patch)
 	uint32	_reserved1[2];
+};
+
+// --- Timestamps --------------------------------------------------------------
+//
+// RADEON_GPU_TIMESTAMP: reads the GPU's 64-bit clock counter (Linux's
+// AMDGPU_INFO_TIMESTAMP: RLC_GPU_CLOCK_COUNT, captured), the counter the
+// CP's timestamp writes (EVENT_WRITE_EOP, RELEASE_MEM, COPY_DATA from
+// TIMESTAMP) and the shaders' s_memrealtime also count, at
+// radeon_gpu_device_info::gpu_counter_freq. system_time() is read just
+// before and just after the capture, with interrupts off, so the counter
+// was captured within [system_time_before, system_time_after] (for
+// calibrated timestamps). Brings the gfx engine up as RADEON_GPU_QUERY_INFO
+// does if it isn't running; B_DEV_NOT_READY if it cannot, or once the
+// engine is stopped. A kernel without this ioctl returns
+// B_DEV_INVALID_IOCTL (the ioctl version stays 1: clients find it by
+// calling it).
+struct radeon_gpu_timestamp {
+	uint32	flags;				// in: 0
+	uint32	_reserved;
+	uint64	gpu_counter;		// out
+	int64	system_time_before;	// out
+	int64	system_time_after;	// out
 };
 
 #endif	// RADEON_GPU_H

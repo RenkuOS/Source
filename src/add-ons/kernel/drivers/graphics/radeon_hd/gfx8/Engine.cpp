@@ -164,6 +164,7 @@ Engine::Engine(volatile uint32* registers, uint8* frameBuffer,
 	memset(&fConfig, 0, sizeof(fConfig));
 	memset(fSubmissions, 0, sizeof(fSubmissions));
 	recursive_lock_init(&fLock, "radeon_hd gfx engine");
+	B_INITIALIZE_SPINLOCK(&fClockLock);
 
 	// After a reset (build 16 rebooted during a VM fault test): AMD's
 	// northbridge machine-check bank 4 keeps the cause and address of a
@@ -883,6 +884,29 @@ Engine::IsGuilty(uint32 vmid) const
 {
 	return vmid < Gmc::kVmidCount
 		&& (atomic_get((int32*)&fGuiltyVmids) & (1 << vmid)) != 0;
+}
+
+
+status_t
+Engine::ReadGpuClock(uint64& counter, bigtime_t& before, bigtime_t& after)
+{
+	counter = 0;
+	before = after = 0;
+	if (!fRunning || fDead)
+		return B_DEV_NOT_READY;
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&fClockLock);
+	before = system_time();
+	fGpu.Write(mmRLC_CAPTURE_GPU_CLOCK_COUNT, 1);
+	uint32 low = fGpu.Read(mmRLC_GPU_CLOCK_COUNT_LSB);
+	uint32 high = fGpu.Read(mmRLC_GPU_CLOCK_COUNT_MSB);
+	after = system_time();
+	release_spinlock(&fClockLock);
+	restore_interrupts(state);
+
+	counter = ((uint64)high << 32) | low;
+	return B_OK;
 }
 
 
