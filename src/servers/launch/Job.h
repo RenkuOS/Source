@@ -56,6 +56,9 @@ public:
 			bool				CreateDefaultPort() const;
 			void				SetCreateDefaultPort(bool createPort);
 
+			bool				IsVitalOnShutdown() const;
+			void				SetVitalOnShutdown(bool vital);
+
 			void				AddPort(BMessage& data);
 
 			const BStringList&	Arguments() const;
@@ -132,6 +135,7 @@ private:
 			bool				fEnabled;
 			bool				fService;
 			bool				fCreateDefaultPort;
+			bool				fVitalOnShutdown;
 			bool				fLaunching;
 			PortMap				fPortMap;
 			status_t			fInitStatus;

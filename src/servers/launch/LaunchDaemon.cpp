@@ -1402,6 +1402,7 @@ LaunchDaemon::_HandleGetLaunchJobInfo(BMessage* message)
 		info.SetBool("running", job->IsRunning());
 		info.SetBool("launched", job->IsLaunched());
 		info.SetBool("service", job->IsService());
+		info.SetBool("vital_on_shutdown", job->IsVitalOnShutdown());
 
 		if (job->Target() != NULL)
 			info.SetString("target", job->Target()->Name());
@@ -1713,6 +1714,9 @@ LaunchDaemon::_AddJob(Target* target, bool service, BMessage& message)
 
 	if (message.HasBool("legacy"))
 		job->SetCreateDefaultPort(!message.GetBool("legacy", !service));
+
+	if (!fUserMode && message.HasBool("vital_on_shutdown"))
+		job->SetVitalOnShutdown(message.GetBool("vital_on_shutdown", false));
 
 	_SetCondition(job, message);
 	_SetEvent(job, message);

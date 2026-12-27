@@ -27,6 +27,7 @@ class SettingsParserTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestConditionsMultiLineFlatNot);
 	CPPUNIT_TEST(TestConditionsMultiLineFlatNotWithArgs);
 	CPPUNIT_TEST(TestConditionsMultiLineNot);
+	CPPUNIT_TEST(TestSafeModeOptionJob);
 	CPPUNIT_TEST(TestEventsEmpty);
 	CPPUNIT_TEST(TestEventsMultiLine);
 	CPPUNIT_TEST(TestEventsFlat);
@@ -221,6 +222,55 @@ public:
 		BMessage args;
 		CPPUNIT_ASSERT_EQUAL(B_OK, subMessage.FindMessage("safemode", &args));
 		CPPUNIT_ASSERT(args.IsEmpty());
+	}
+
+	void TestSafeModeOptionJob()
+	{
+		SettingsParser parser;
+		BMessage jobs;
+		status_t status = parser.Parse(
+			"job x-vnd.Test-display_host {\n"
+			"\tlaunch /system/bin/test-display-host\n"
+			"\tif {\n"
+			"\t\tfile_exists /system/bin/test-display-host\n"
+			"\t\tnot safemode native_display_only\n"
+			"\t\tnot safemode fail_safe_video_mode\n"
+			"\t}\n"
+			"\tno_safemode\n"
+			"\tvital_on_shutdown\n"
+			"\tlegacy\n"
+			"}\n", jobs);
+		CPPUNIT_ASSERT_EQUAL(B_OK, status);
+
+		BMessage job;
+		CPPUNIT_ASSERT_EQUAL(B_OK, jobs.FindMessage("job", 0, &job));
+		CPPUNIT_ASSERT_EQUAL(BString("x-vnd.Test-display_host"),
+			BString(job.GetString("name", "-")));
+		CPPUNIT_ASSERT_EQUAL(true, job.GetBool("vital_on_shutdown", false));
+
+		BMessage conditions;
+		CPPUNIT_ASSERT_EQUAL(B_OK, job.FindMessage("if", &conditions));
+
+		BMessage fileExists;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			conditions.FindMessage("file_exists", &fileExists));
+		CPPUNIT_ASSERT_EQUAL(BString("/system/bin/test-display-host"),
+			BString(fileExists.GetString("args", 0, "-")));
+
+		BMessage notCond;
+		BMessage safemodeCond;
+		CPPUNIT_ASSERT_EQUAL(B_OK, conditions.FindMessage("not", 0, &notCond));
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			notCond.FindMessage("safemode", &safemodeCond));
+		CPPUNIT_ASSERT_EQUAL(BString("native_display_only"),
+			BString(safemodeCond.GetString("args", 0, "-")));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, conditions.FindMessage("not", 1, &notCond));
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			notCond.FindMessage("safemode", &safemodeCond));
+		CPPUNIT_ASSERT_EQUAL(BString("fail_safe_video_mode"),
+			BString(safemodeCond.GetString("args", 0, "-")));
+		CPPUNIT_ASSERT_EQUAL(2, (int)_ArrayCount(conditions, "not"));
 	}
 
 	void TestEventsEmpty()

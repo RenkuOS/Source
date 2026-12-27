@@ -27,6 +27,7 @@ Job::Job(const char* name)
 	fEnabled(true),
 	fService(false),
 	fCreateDefaultPort(false),
+	fVitalOnShutdown(false),
 	fLaunching(false),
 	fInitStatus(B_NO_INIT),
 	fTeam(-1),
@@ -48,6 +49,7 @@ Job::Job(const Job& other)
 	fEnabled(other.IsEnabled()),
 	fService(other.IsService()),
 	fCreateDefaultPort(other.CreateDefaultPort()),
+	fVitalOnShutdown(other.IsVitalOnShutdown()),
 	fLaunching(other.IsLaunching()),
 	fInitStatus(B_NO_INIT),
 	fTeam(-1),
@@ -143,6 +145,20 @@ void
 Job::SetCreateDefaultPort(bool createPort)
 {
 	fCreateDefaultPort = createPort;
+}
+
+
+bool
+Job::IsVitalOnShutdown() const
+{
+	return fVitalOnShutdown;
+}
+
+
+void
+Job::SetVitalOnShutdown(bool vital)
+{
+	fVitalOnShutdown = vital;
 }
 
 
