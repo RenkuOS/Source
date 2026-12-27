@@ -157,6 +157,19 @@ init_common(int fd, bool isClone)
 
 	gInfo.sharedInfo->frameBuffer = gInfo.frameBuffer;
 
+	/* engine.lock's semaphore is created kernel-side, in the driver's
+	 * init_device() - Benaphore::Acquire()/Release() call acquire_sem()/
+	 * release_sem() on it from here (userland) instead. Haiku refuses
+	 * acquire_sem()/release_sem() from a team that isn't the semaphore's
+	 * owner, so without this, the very first time two threads actually
+	 * contend for the lock, Acquire()/Release() start failing and the 2D
+	 * engine silently stops being serialized. Re-assert ownership to
+	 * whichever team is initializing now (the only one expected to drive
+	 * the engine at a time) on every init, not just the owning instance's -
+	 * xgi_clone_accelerant() runs this same init_common() and may be a
+	 * different team. */
+	set_sem_owner(gInfo.sharedInfo->engine.lock.sem, B_CURRENT_TEAM);
+
 	/* Setup 2D Engine Token */
 	gInfo.engineToken.engine_id = 1;
 	gInfo.engineToken.capability_mask = 0;
