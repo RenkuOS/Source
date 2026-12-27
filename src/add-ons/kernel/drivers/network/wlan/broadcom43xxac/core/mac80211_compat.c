@@ -241,17 +241,40 @@ void ieee80211_tx_status_irqsafe(struct ieee80211_hw *hw, struct sk_buff *skb)
 	ieee80211_tx_status_skb(hw, skb);
 }
 
+static void b43ac_drain_tx_drop_queue(struct b43ac_pci_ctx *ctx)
+{
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&ctx->tx_drop_queue)) != NULL) {
+		void *cookie = skb->haiku_cookie;
+		skb->haiku_cookie = NULL;
+		if (cookie && ctx->info.on_tx_done)
+			ctx->info.on_tx_done(ctx->info.fbsd_dev, cookie, false, 0);
+		kfree_skb(skb);
+	}
+}
+
+static void b43ac_tx_drop_work_fn(struct work_struct *work)
+{
+	struct b43ac_pci_ctx *ctx = container_of(work, struct b43ac_pci_ctx, tx_drop_work);
+	b43ac_drain_tx_drop_queue(ctx);
+}
+
 void ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
 	if (!skb)
 		return;
 	struct b43ac_pci_ctx *ctx = hw ? (struct b43ac_pci_ctx *)hw->haiku_hw_ctx : NULL;
 	if (ctx && skb->haiku_cookie) {
-		void *cookie = skb->haiku_cookie;
-		skb->haiku_cookie = NULL;
+		/*
+		 * Defer on_tx_done() off wl->mutex and IEEE80211_TX_LOCK(ic) so
+		 * net80211 completion callbacks (M_TXCB / node unref) can never
+		 * invert locks against b43ac_newstate or recursive TX paths.
+		 */
 		b43ac_tx_inflight_dec(ctx);
-		if (ctx->info.on_tx_done)
-			ctx->info.on_tx_done(ctx->info.fbsd_dev, cookie, false, 0);
+		skb_queue_tail(&ctx->tx_drop_queue, skb);
+		schedule_work(&ctx->tx_drop_work);
+		return;
 	}
 	kfree_skb(skb);
 }
@@ -759,6 +782,8 @@ void *b43ac_core_attach_pci(const struct b43ac_pci_info *info)
 
 	ctx->info = *info;
 	spin_lock_init(&ctx->key_lock);
+	skb_queue_head_init(&ctx->tx_drop_queue);
+	INIT_WORK(&ctx->tx_drop_work, b43ac_tx_drop_work_fn);
 
 	struct pci_dev *pdev = &ctx->pdev;
 	device_initialize(&pdev->dev);
@@ -808,6 +833,8 @@ void *b43ac_core_attach_pci(const struct b43ac_pci_info *info)
 		/* Keep device attached or clean up? Clean up so Haiku doesn't register a broken net device */
 		if (g_b43ac_pci_driver && g_b43ac_pci_driver->remove)
 			g_b43ac_pci_driver->remove(pdev);
+		cancel_work_sync(&ctx->tx_drop_work);
+		b43ac_drain_tx_drop_queue(ctx);
 		b43ac_devres_release_all(&pdev->dev);
 		if (b43ac_get_active_pci_ctx() == ctx)
 			b43ac_set_active_pci_ctx(NULL);
@@ -830,6 +857,9 @@ void b43ac_core_detach_pci(void *handle)
 
 	if (g_b43ac_pci_driver && g_b43ac_pci_driver->remove)
 		g_b43ac_pci_driver->remove(&ctx->pdev);
+
+	cancel_work_sync(&ctx->tx_drop_work);
+	b43ac_drain_tx_drop_queue(ctx);
 
 	b43ac_devres_release_all(&ctx->pdev.dev);
 	kfree(ctx->ap_sta);
@@ -1041,6 +1071,8 @@ void b43ac_core_stop(void *handle)
 		hw->ops->remove_interface(hw, ctx->vif);
 	if (hw->ops->stop)
 		hw->ops->stop(hw, false);
+	cancel_work_sync(&ctx->tx_drop_work);
+	b43ac_drain_tx_drop_queue(ctx);
 	__atomic_store_n(&ctx->tx_inflight, 0, __ATOMIC_RELEASE);
 }
 
@@ -1541,10 +1573,15 @@ int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 		info->control.hw_key = (struct ieee80211_key_conf *)skb->hw_key_buf;
 	}
 
+	uint8_t cur_bw = ctx->hw->conf.chandef.chan
+		? (uint8_t)b43ac_chandef_bw_mhz(ctx->hw->conf.chandef.width) : 20U;
+	uint8_t tx_bw = b43ac_clamp_tx_bw_mhz(txp->bw_mhz, cur_bw);
+	bool tx_sgi = txp->short_gi && (tx_bw == txp->bw_mhz);
+
 	if (txp->is_vht && !txp->is_mgmt) {
 		struct b43ac_vht_rate_step chain[B43AC_VHT_MAX_FALLBACKS];
 		size_t nsteps = b43ac_build_vht_fallback_chain(
-			txp->rate_idx, txp->nss, txp->bw_mhz, txp->short_gi, chain);
+			txp->rate_idx, txp->nss, tx_bw, tx_sgi, chain);
 		size_t i;
 
 		if (txp->is_ampdu && !txp->no_ack)
@@ -1575,9 +1612,9 @@ int b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,
 		info->control.rates[0].idx = (s8)(txp->rate_idx <= 23 ? txp->rate_idx : 7);
 		info->control.rates[0].count = 4;
 		info->control.rates[0].flags = IEEE80211_TX_RC_MCS;
-		if (txp->bw_mhz == 40)
+		if (tx_bw == 40U)
 			info->control.rates[0].flags |= IEEE80211_TX_RC_40_MHZ_WIDTH;
-		if (txp->short_gi)
+		if (tx_sgi)
 			info->control.rates[0].flags |= IEEE80211_TX_RC_SHORT_GI;
 		/* Fallback to MCS 0 (keep all A-MPDU fallback rates HT MCS) */
 		info->control.rates[1].idx = 0;

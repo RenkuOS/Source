@@ -56,6 +56,10 @@ struct b43ac_pci_ctx {
 	int32_t tx_inflight;
 	/* Atomic count of threads currently submitting a frame in b43ac_core_tx */
 	int32_t tx_submitting;
+
+	/* Deferred completion queue for ieee80211_free_txskb() (lock-inversion safe) */
+	struct sk_buff_head tx_drop_queue;
+	struct work_struct tx_drop_work;
 };
 
 struct b43ac_pci_ctx *b43ac_find_pci_ctx_by_dev(struct device *dev);

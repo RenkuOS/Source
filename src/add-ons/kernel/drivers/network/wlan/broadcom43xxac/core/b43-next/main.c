@@ -2692,13 +2692,15 @@ static void b43_ac_report_phy_txerr(struct b43_wldev *dev)
 	unsigned int i;
 
 	if (!base) {
-		b43warn(dev->wl, "PHY transmission error; no TX fault copy "
-			"known for firmware %u\n", dev->fw.rev);
+		if (__ratelimit(&dev->txerr_dump_rs))
+			b43warn(dev->wl, "PHY transmission error; no TX fault copy "
+				"known for firmware %u\n", dev->fw.rev);
 		return;
 	}
 	if (!b43_shm_read16(dev, B43_SHM_SHARED, base)) {
-		b43warn(dev->wl, "PHY transmission error; the ucode saved "
-			"no TX fault\n");
+		if (__ratelimit(&dev->txerr_dump_rs))
+			b43warn(dev->wl, "PHY transmission error; the ucode saved "
+				"no TX fault\n");
 		return;
 	}
 	for (i = 0; i < ARRAY_SIZE(ctl); i++)
@@ -2707,15 +2709,16 @@ static void b43_ac_report_phy_txerr(struct b43_wldev *dev)
 	for (i = 0; i < ARRAY_SIZE(plcp); i++)
 		plcp[i] = b43_shm_read16(dev, B43_SHM_SHARED,
 					 base + B43_TXERR_PLCP + 2 * i);
-	b43warn(dev->wl, "PHY transmission error; first TX fault saved by the "
-		"ucode: reg 0x%04x, frame 0x%04x, "
-		"phyctl %04x %04x %04x, plcp %04x %04x %04x %04x %04x %04x %04x\n",
-		b43_shm_read16(dev, B43_SHM_SHARED, base + B43_TXERR_STATUS),
-		b43_shm_read16(dev, B43_SHM_SHARED, base + B43_TXERR_FRAME),
-		ctl[0], ctl[1], ctl[2], plcp[0], plcp[1], plcp[2], plcp[3],
-		plcp[4], plcp[5], plcp[6]);
-	if (__ratelimit(&dev->txerr_dump_rs))
+	if (__ratelimit(&dev->txerr_dump_rs)) {
+		b43warn(dev->wl, "PHY transmission error; first TX fault saved by the "
+			"ucode: reg 0x%04x, frame 0x%04x, "
+			"phyctl %04x %04x %04x, plcp %04x %04x %04x %04x %04x %04x %04x\n",
+			b43_shm_read16(dev, B43_SHM_SHARED, base + B43_TXERR_STATUS),
+			b43_shm_read16(dev, B43_SHM_SHARED, base + B43_TXERR_FRAME),
+			ctl[0], ctl[1], ctl[2], plcp[0], plcp[1], plcp[2], plcp[3],
+			plcp[4], plcp[5], plcp[6]);
 		b43_ac_dump_tx_state(dev, "TX fault");
+	}
 	b43_shm_write16(dev, B43_SHM_SHARED, base, 0);
 }
 

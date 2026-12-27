@@ -469,6 +469,7 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	int8_t hw_key_idx = B43AC_HW_KEY_NONE;
 	bool is_ampdu_mpdu;
 	bool is_data_frame;
+	bool is_eapol;
 	int err;
 
 	/*
@@ -501,12 +502,16 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	 */
 	wh = mtod(m, struct ieee80211_frame *);
 	is_data_frame = ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
+	is_eapol = (m->m_flags & M_EAPOL) != 0;
 	if (b43ac_should_defer_tx(
 	        __atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ||
 	            b43ac_core_tx_paused(sc->sc_core),
-	        is_raw, is_data_frame && (m->m_flags & M_EAPOL) == 0) ||
-	    (!is_raw && is_data_frame && (m->m_flags & M_EAPOL) == 0 &&
-	        b43ac_core_tx_busy(sc->sc_core))) {
+	        is_raw, is_data_frame && !is_eapol) ||
+	    (!is_raw && is_data_frame && !is_eapol &&
+	        b43ac_core_tx_busy(sc->sc_core)) ||
+	    b43ac_should_queue_tx_fifo(allow_queue, is_raw, is_eapol,
+	        !mbufq_empty(&sc->sc_txq))) {
+		bool kick_task;
 		if (!allow_queue || is_raw)
 			return ENOBUFS;
 		mtx_lock(&sc->sc_mtx);
@@ -515,7 +520,11 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 			return ENETDOWN;
 		}
 		err = (mbufq_enqueue(&sc->sc_txq, m) == 0) ? 0 : ENOBUFS;
+		kick_task = (err == 0 &&
+		    !__atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE));
 		mtx_unlock(&sc->sc_mtx);
+		if (kick_task)
+			taskqueue_enqueue(taskqueue_thread, &sc->sc_tx_task);
 		return err;
 	}
 
@@ -560,7 +569,7 @@ b43ac_send_mbuf(struct b43ac_softc *sc, struct ieee80211_node *ni,
 	txp.hw_key_idx = B43AC_HW_KEY_NONE;
 	is_data_frame = ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA);
 	txp.is_5ghz = (ic->ic_curchan != NULL && IEEE80211_IS_CHAN_5GHZ(ic->ic_curchan));
-	txp.is_mgmt = is_raw || !is_data_frame || ((m->m_flags & M_EAPOL) != 0);
+	txp.is_mgmt = is_raw || !is_data_frame || is_eapol;
 	txp.no_ack = IEEE80211_IS_MULTICAST(wh->i_addr1) ||
 		(params != NULL && (params->ibp_flags & IEEE80211_BPF_NOACK));
 	txp.short_preamble = !txp.is_5ghz && (ic->ic_flags & IEEE80211_F_SHPREAMBLE) != 0;
@@ -638,6 +647,7 @@ static void
 b43ac_tx_task_cb(void *arg, int pending)
 {
 	struct b43ac_softc *sc = (struct b43ac_softc *)arg;
+	struct ieee80211com *ic = &sc->sc_ic;
 	(void)pending;
 
 	for (;;) {
@@ -646,18 +656,21 @@ b43ac_tx_task_cb(void *arg, int pending)
 		bool running;
 		int err;
 
+		IEEE80211_TX_LOCK(ic);
 		mtx_lock(&sc->sc_mtx);
 		running = sc->sc_running && !sc->sc_detaching &&
 			sc->sc_core != NULL;
 		m = mbufq_dequeue(&sc->sc_txq);
 		if (m == NULL) {
 			mtx_unlock(&sc->sc_mtx);
+			IEEE80211_TX_UNLOCK(ic);
 			break;
 		}
 		mtx_unlock(&sc->sc_mtx);
 
 		ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
 		if (!running) {
+			IEEE80211_TX_UNLOCK(ic);
 			m->m_pkthdr.rcvif = NULL;
 			if (ni != NULL)
 				ieee80211_free_node(ni);
@@ -671,15 +684,18 @@ b43ac_tx_task_cb(void *arg, int pending)
 			if (sc->sc_running && !sc->sc_detaching) {
 				mbufq_prepend(&sc->sc_txq, m);
 				mtx_unlock(&sc->sc_mtx);
+				IEEE80211_TX_UNLOCK(ic);
 				break;
 			}
 			mtx_unlock(&sc->sc_mtx);
+			IEEE80211_TX_UNLOCK(ic);
 			m->m_pkthdr.rcvif = NULL;
 			if (ni != NULL)
 				ieee80211_free_node(ni);
 			m_freem(m);
 			break;
 		}
+		IEEE80211_TX_UNLOCK(ic);
 		if (err != 0) {
 			m->m_pkthdr.rcvif = NULL;
 			if (ni != NULL) {
@@ -760,17 +776,12 @@ b43ac_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
 }
 
 static void
-b43ac_set_channel(struct ieee80211com *ic)
+b43ac_extract_chan_params(const struct ieee80211_channel *c,
+	int *freq_out, int *bw_out, int *cf1_out)
 {
-	struct b43ac_softc *sc = ic->ic_softc;
-	struct ieee80211_channel *c = ic->ic_curchan;
 	int bw = 20;
-	int cf1;
+	int cf1 = c->ic_freq;
 
-	if (sc->sc_core == NULL || c == NULL)
-		return;
-
-	cf1 = c->ic_freq;
 	if (IEEE80211_IS_CHAN_VHT80(c)) {
 		bw = 80;
 		cf1 = (int)ieee80211_get_channel_center_freq1(c);
@@ -782,7 +793,23 @@ b43ac_set_channel(struct ieee80211com *ic)
 		cf1 = c->ic_freq - 10;
 	}
 
-	b43ac_core_set_channel(sc->sc_core, c->ic_freq, bw, cf1);
+	*freq_out = c->ic_freq;
+	*bw_out = bw;
+	*cf1_out = cf1;
+}
+
+static void
+b43ac_set_channel(struct ieee80211com *ic)
+{
+	struct b43ac_softc *sc = ic->ic_softc;
+	struct ieee80211_channel *c = ic->ic_curchan;
+	int freq, bw, cf1;
+
+	if (sc->sc_core == NULL || c == NULL)
+		return;
+
+	b43ac_extract_chan_params(c, &freq, &bw, &cf1);
+	b43ac_core_set_channel(sc->sc_core, freq, bw, cf1);
 }
 
 static void
@@ -1031,15 +1058,23 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	}
 
 	if (do_assoc || do_teardown) {
+		void *core = sc->sc_core;
+		bool have_chan = do_assoc && (ic->ic_curchan != NULL);
+		int freq = 0, bw = 20, cf1 = 0;
+
+		if (have_chan)
+			b43ac_extract_chan_params(ic->ic_curchan, &freq, &bw, &cf1);
+
 		/* Drop IEEE80211_LOCK around blocking HW flush / wl->mutex calls
 		 * so the RX/TX-completion path never deadlocks against newstate. */
 		IEEE80211_UNLOCK(ic);
 		if (do_assoc) {
-			b43ac_set_channel(ic);
-			b43ac_core_set_assoc(sc->sc_core, &ap);
+			if (have_chan)
+				b43ac_core_set_channel(core, freq, bw, cf1);
+			b43ac_core_set_assoc(core, &ap);
 		} else {
 			b43ac_drain_txq_drop(sc);
-			b43ac_core_set_assoc(sc->sc_core, NULL);
+			b43ac_core_set_assoc(core, NULL);
 		}
 		IEEE80211_LOCK(ic);
 	}

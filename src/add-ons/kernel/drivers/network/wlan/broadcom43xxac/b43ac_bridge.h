@@ -361,6 +361,18 @@ static inline bool b43ac_should_defer_tx(bool is_scanning, bool is_raw,
 	return is_scanning && !is_raw && is_data_frame;
 }
 
+static inline bool b43ac_should_queue_tx_fifo(bool allow_queue, bool is_raw,
+		bool is_eapol, bool queue_non_empty)
+{
+	/*
+	 * Enqueue non-raw normal frames behind pending sc_txq entries so data
+	 * frames cannot overtake earlier queued packets and reorder CCMP PNs or
+	 * TX sequence numbers. Exempt EAPOL handshake frames so pairwise rekeys
+	 * never stall behind queued data or off-channel scans.
+	 */
+	return allow_queue && !is_raw && !is_eapol && queue_non_empty;
+}
+
 static inline bool b43ac_should_update_oper_chandef(bool offchannel)
 {
 	/* Never clobber the BSS operating chandef while tuned off-channel. */
@@ -397,6 +409,16 @@ static inline bool b43ac_chandef_changed(int old_freq, int old_bw, int old_cf1,
 		int new_freq, int new_bw, int new_cf1)
 {
 	return old_freq != new_freq || old_bw != new_bw || old_cf1 != new_cf1;
+}
+
+static inline uint8_t b43ac_clamp_tx_bw_mhz(uint8_t requested_bw_mhz,
+		uint8_t chan_bw_mhz)
+{
+	uint8_t req = (requested_bw_mhz == 80U || requested_bw_mhz == 40U)
+		? requested_bw_mhz : 20U;
+	uint8_t chan = (chan_bw_mhz == 80U || chan_bw_mhz == 40U)
+		? chan_bw_mhz : 20U;
+	return (req <= chan) ? req : chan;
 }
 
 static inline bool b43ac_tx_hw_key_allowed(int8_t hw_key_idx, bool ptk_valid,

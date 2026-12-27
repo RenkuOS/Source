@@ -257,6 +257,13 @@ test_offchannel_scan_guards(void)
 	assert(!b43ac_should_defer_tx(true, false, false));
 	assert(!b43ac_should_defer_tx(true, true, false));
 
+	/* Non-empty sc_txq FIFO ordering: queue normal data, exempt M_EAPOL handshakes */
+	assert(b43ac_should_queue_tx_fifo(true, false, false, true));
+	assert(!b43ac_should_queue_tx_fifo(true, false, true, true));
+	assert(!b43ac_should_queue_tx_fifo(false, false, false, true));
+	assert(!b43ac_should_queue_tx_fifo(true, true, false, true));
+	assert(!b43ac_should_queue_tx_fifo(true, false, false, false));
+
 	/* Channel passive/DFS flag masks remain distinct */
 	assert(B43AC_CHAN_FLAG_NO_IR != 0U);
 	assert(B43AC_CHAN_FLAG_RADAR != 0U);
@@ -353,6 +360,29 @@ test_rx_crypto_and_reg_defaults(void)
 	assert(b43ac_chan_default_reg_flags(149) == 0U);
 }
 
+static void
+test_tx_bw_clamping(void)
+{
+	/* Requested BW must never exceed currently tuned channel BW */
+	assert(b43ac_clamp_tx_bw_mhz(80, 80) == 80);
+	assert(b43ac_clamp_tx_bw_mhz(40, 80) == 40);
+	assert(b43ac_clamp_tx_bw_mhz(20, 80) == 20);
+
+	assert(b43ac_clamp_tx_bw_mhz(80, 40) == 40);
+	assert(b43ac_clamp_tx_bw_mhz(40, 40) == 40);
+	assert(b43ac_clamp_tx_bw_mhz(20, 40) == 20);
+
+	/* 20 MHz scan channel must clamp 40/80 MHz requests down to 20 MHz */
+	assert(b43ac_clamp_tx_bw_mhz(80, 20) == 20);
+	assert(b43ac_clamp_tx_bw_mhz(40, 20) == 20);
+	assert(b43ac_clamp_tx_bw_mhz(20, 20) == 20);
+
+	/* Invalid/zero values fall back safely to 20 MHz */
+	assert(b43ac_clamp_tx_bw_mhz(0, 80) == 20);
+	assert(b43ac_clamp_tx_bw_mhz(80, 0) == 20);
+	assert(b43ac_clamp_tx_bw_mhz(160, 80) == 20);
+}
+
 int
 main(void)
 {
@@ -366,6 +396,7 @@ main(void)
 	test_offchannel_scan_guards();
 	test_tx_key_and_roam_guards();
 	test_rx_crypto_and_reg_defaults();
+	test_tx_bw_clamping();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }
