@@ -257,6 +257,10 @@ rule PrepareRepositoryCache targets : script : definitionFile
 	#	: <repository definition file> ;
 	local tool = <build>package_repo ;
 	Depends $(targets) : $(script) $(tool) $(definitionFile) ;
+	# Jam makes the cache wait for the checksum file, but not the other way
+	# round: with -j, whatever reads the checksum file could start while the
+	# script still runs. Make both wait for the script.
+	Depends $(targets[2]) : $(targets[1]) ;
 	PrepareRepositoryCache1 $(targets) : $(script) $(tool) $(definitionFile) ;
 }
 
@@ -264,8 +268,9 @@ rule PrepareRepositoryCache targets : script : definitionFile
 actions PrepareRepositoryCache1
 {
 	mkdir -p "$(HAIKU_DOWNLOAD_DIR)"
+	$(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR) \
 	bash "$(2[1])" "$(1[1])" "$(1[2])" "$(HAIKU_DOWNLOAD_DIR)" "$(2[2])" \
-		"$(2[3])"
+		"$(2[3])" $(HOST_SHA256)
 }
 
 
