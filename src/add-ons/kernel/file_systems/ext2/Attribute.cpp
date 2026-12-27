@@ -387,16 +387,29 @@ Attribute::_FindAttribute(const uint8* start, const uint8* end, const char* name
 status_t
 Attribute::_PrefixedName(ext2_xattr_entry* entry, char* _name, size_t* _nameLength)
 {
-	const char *indexNames[] = { "0", "user" };
+	// indexes follow the Linux on-disk numbering: 1 user, 2/3 the POSIX
+	// ACLs, 4 trusted; higher indexes print numerically
+	const char *indexNames[] = {
+		"0", "user", "system.posix_acl_access", "system.posix_acl_default",
+		"trusted"
+	};
 	size_t l = 0;
-	
+
+	char prefix[64];
 	if (entry->NameIndex() < ((sizeof(indexNames) / sizeof(indexNames[0]))))
-		l = snprintf(_name, *_nameLength, "%s.%s.%.*s",
-			"linux", indexNames[entry->NameIndex()], entry->NameLength(),
-			entry->name);
+		snprintf(prefix, sizeof(prefix), "linux.%s",
+			indexNames[entry->NameIndex()]);
 	else
-		l = snprintf(_name, *_nameLength, "%s.%d.%.*s",
-			"linux", entry->NameIndex(), entry->NameLength(), entry->name);
+		snprintf(prefix, sizeof(prefix), "linux.%d", entry->NameIndex());
+
+	if (entry->NameLength() > 0) {
+		l = snprintf(_name, *_nameLength, "%s.%.*s", prefix,
+			entry->NameLength(), entry->name);
+	} else {
+		// empty-name entries (the POSIX ACLs) are complete with the
+		// prefix alone -- no trailing dot
+		l = snprintf(_name, *_nameLength, "%s", prefix);
+	}
 	// the name and its terminating null byte must fit into the buffer
 	if (l < 1 || l + 1 > *_nameLength)
 		return ENOBUFS;
