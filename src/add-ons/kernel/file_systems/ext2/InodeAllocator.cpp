@@ -143,7 +143,9 @@ InodeAllocator::_AllocateInGroup(Transaction& transaction, uint32 blockGroup,
 		return B_BAD_VALUE;
 	}
 
-	_InitGroup(transaction, group, block, fVolume->InodesPerGroup());
+	status = _InitGroup(transaction, group, block, fVolume->InodesPerGroup());
+	if (status != B_OK)
+		return status;
 	uint32 freeInodes = group->FreeInodes(fVolume->Has64bitFeature());
 	if (freeInodes == 0)
 		return B_DEVICE_FULL;
@@ -164,8 +166,8 @@ InodeAllocator::_AllocateInGroup(Transaction& transaction, uint32 blockGroup,
 		return status;
 
 	if ((fVolume->HasChecksumFeature() || fVolume->HasMetaGroupChecksumFeature())
-		&& pos > (fVolume->InodesPerGroup()
-			- group->UnusedInodes(fVolume->Has64bitFeature()) - 1)) {
+		&& pos >= fVolume->InodesPerGroup()
+			- group->UnusedInodes(fVolume->Has64bitFeature())) {
 		group->SetUnusedInodes(fVolume->InodesPerGroup() - pos - 1,
 			fVolume->Has64bitFeature());
 	}
@@ -249,10 +251,15 @@ InodeAllocator::_InitGroup(Transaction& transaction, ext2_block_group* group,
 		return B_OK;
 
 	TRACE("InodeAllocator::_InitGroup() initing group\n");
-	BitmapBlock inodeBitmap(fVolume, numInodes);
+	uint32 numBits = fVolume->BlockSize() * 8;
+	BitmapBlock inodeBitmap(fVolume, numBits);
 	if (!inodeBitmap.SetToWritable(transaction, bitmapBlock))
 		return B_ERROR;
-	inodeBitmap.Unmark(0, numInodes, true);
+	if (!inodeBitmap.Unmark(0, numInodes, true)
+		|| (numInodes < numBits
+			&& !inodeBitmap.Mark(numInodes, numBits - numInodes, true))) {
+		return B_ERROR;
+	}
 	group->SetFlags(flags & ~EXT2_BLOCK_GROUP_INODE_UNINIT);
 
 	return B_OK;
