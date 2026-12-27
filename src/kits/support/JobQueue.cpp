@@ -181,6 +181,17 @@ JobQueue::JobFailed(BJob* job)
 }
 
 
+void
+JobQueue::JobAborted(BJob* job)
+{
+	// A job that was canceled will not succeed either, so its dependants
+	// can never run
+	BAutolock lock(&fLock);
+	if (lock.IsLocked())
+		_RemoveDependantJobsOf(job);
+}
+
+
 BJob*
 JobQueue::Pop()
 {
