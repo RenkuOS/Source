@@ -976,11 +976,14 @@ public:
 		BUrl junkAfterPort("http://host:80abc/", true);
 		CPPUNIT_ASSERT(!junkAfterPort.IsValid());
 
+		BUrl junkAfterV6Port("http://[::1]:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterV6Port.IsValid());
+
 		// an empty port is not junk: "host:" carries no port, but stays
 		// a valid authority
 		BUrl emptyPort("anything://host:/", true);
 		CPPUNIT_ASSERT(emptyPort.IsValid());
-		CPPUNIT_ASSERT(!emptyPort.HasPort() || emptyPort.Port() == 0);
+		CPPUNIT_ASSERT(!emptyPort.HasPort());
 	}
 
 	void TestWhitespaceBefore()
