@@ -216,6 +216,13 @@ CredentialsStorage::_LoadSettings()
 void
 CredentialsStorage::_SaveSettings() const
 {
+	// The session's credentials must never reach the disk. And a process that
+	// didn't load the file (no login prompt came up, or it is a second launch
+	// that just forwards its arguments to the running instance) would
+	// overwrite it with an empty one.
+	if (!fPersistent || !fSettingsLoaded)
+		return;
+
 	BFile settingsFile;
 	if (_OpenSettingsFile(settingsFile,
 			B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY)) {
