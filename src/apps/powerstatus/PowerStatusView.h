@@ -100,6 +100,10 @@ private:
 			BMenu*			_ChargeLimitMenu();
 			void			_SetChargeLimit(
 								const acpi_battery_charge_thresholds& limit);
+#ifdef __x86_64__
+			BMenu*			_DiscreteGpuMenu();
+			void			_SetDiscreteGpuPolicy(uint32 policy);
+#endif
 
 private:
 			BWindow*		fExtendedWindow;
