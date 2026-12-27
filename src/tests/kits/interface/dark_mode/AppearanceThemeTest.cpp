@@ -11,7 +11,11 @@
 
 #ifdef APPEARANCE_THEME_HOST_TEST
 #include <stdint.h>
-typedef int32_t int32; typedef int64_t int64; typedef uint8_t uint8; typedef uint32_t uint32; typedef int32 status_t;
+typedef int32_t int32;
+typedef int64_t int64;
+typedef uint8_t uint8;
+typedef uint32_t uint32;
+typedef int32 status_t;
 enum { B_OK = 0, B_BAD_VALUE = -2147483643 };
 struct rgb_color { uint8 red, green, blue, alpha; };
 static inline bool operator==(const rgb_color& a, const rgb_color& b)
