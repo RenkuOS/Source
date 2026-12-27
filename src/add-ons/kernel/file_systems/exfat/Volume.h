@@ -170,6 +170,15 @@ public:
 			status_t			SyncDisk(bool unmounting = false);
 			status_t			SyncOpenInodes();
 			status_t			FlushDrive();
+			// Counts what was written to the drive or the block cache, so
+			// that fsync() can skip the flushes when nothing was written
+			// since the last time all of it was flushed.
+			void				CountWrite() { atomic_add64(&fWrites, 1); }
+			int64				Writes() { return atomic_get64(&fWrites); }
+			int64				FlushedWrites()
+									{ return atomic_get64(&fFlushedWrites); }
+			void				SetFlushedWrites(int64 writes)
+									{ atomic_set64(&fFlushedWrites, writes); }
 			void				RegisterInode(Inode* inode);
 			void				UnregisterInode(Inode* inode);
 private:
@@ -194,6 +203,8 @@ private:
 			InoTree				fInoTree;
 			mutex				fAllocLock;
 			mutex				fRenameLock;
+			int64				fWrites;
+			int64				fFlushedWrites;
 			exfat_store			fStore;
 			exfat_disk			fDisk;
 };

@@ -128,7 +128,9 @@ Volume::Volume(fs_volume* volume)
 	fFSVolume(volume),
 	fFlags(0),
 	fRootNode(NULL),
-	fNextId(1)
+	fNextId(1),
+	fWrites(0),
+	fFlushedWrites(0)
 {
 	mutex_init(&fLock, "exfat volume");
 	mutex_init(&fAllocLock, "exfat allocation");
@@ -501,6 +503,7 @@ exfat_store_write(void* cookie, uint64 block, const void* buffer, uint32 blocks)
 			true, -1);
 		block_cache_put(volume->BlockCache(), (off_t)(block + index));
 		in += volume->BlockSize();
+		volume->CountWrite();
 	}
 	return B_OK;
 }

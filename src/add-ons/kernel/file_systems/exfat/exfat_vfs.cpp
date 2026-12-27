@@ -1177,6 +1177,8 @@ exfat_device_transfer(Volume* volume, Inode* inode, off_t pos,
 		}
 	}
 	free(bounce);
+	if (write)
+		volume->CountWrite();
 	if (status == B_ENTRY_NOT_FOUND && done > 0)
 		status = B_OK;
 	*_numBytes = done;
@@ -1356,6 +1358,14 @@ exfat_fsync(fs_volume* _volume, fs_vnode* _node, bool /*dataOnly*/)
 	status_t status = B_OK;
 	if (inode->FileCache() != NULL)
 		status = file_cache_sync(inode->FileCache());
+	// the kernel calls this for each node that it frees, also if it was only
+	// read
+	int64 writes = volume->Writes();
+	if (status == B_OK && !inode->NeedsCommit()
+		&& writes == volume->FlushedWrites()) {
+		inode->WriteUnlock();
+		return B_OK;
+	}
 	if (status == B_OK)
 		status = volume->FlushDrive();
 	inode->WriteUnlock();
@@ -1365,6 +1375,8 @@ exfat_fsync(fs_volume* _volume, fs_vnode* _node, bool /*dataOnly*/)
 		status = block_cache_sync(volume->BlockCache());
 	if (status == B_OK)
 		status = volume->FlushDrive();
+	if (status == B_OK)
+		volume->SetFlushedWrites(writes);
 	return status;
 }
 
