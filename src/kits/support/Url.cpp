@@ -140,24 +140,23 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		// special sequences such as '..' and '.' in it.  This way it can be
 		// later combined with the base.
 
+	// The query comes from the reference unless it has no path or query
+	const BUrl* query = &relative;
+
 	if (relative.HasProtocol()) {
 		SetProtocol(relative.Protocol());
 		if (relative.HasAuthority())
 			SetAuthority(relative.Authority());
 		SetPath(relative.Path());
-		SetRequest(relative.Request());
 	} else {
 		if (relative.HasAuthority()) {
 			SetAuthority(relative.Authority());
 			SetPath(relative.Path());
-			SetRequest(relative.Request());
 		} else {
 			if (relative.Path().IsEmpty()) {
 				_SetPathUnsafe(base.Path());
-				if (relative.HasRequest())
-					SetRequest(relative.Request());
-				else
-					SetRequest(base.Request());
+				if (!relative.HasRequest())
+					query = &base;
 			} else {
 				if (relative.Path()[0] == '/')
 					SetPath(relative.Path());
@@ -165,7 +164,6 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 					BString path = base._MergePath(relative.Path());
 					SetPath(path);
 				}
-				SetRequest(relative.Request());
 			}
 
 			if (base.HasAuthority())
@@ -173,6 +171,12 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		}
 		SetProtocol(base.Protocol());
 	}
+
+	// Not SetRequest(), which takes an empty query for none: "?" is an
+	// empty query
+	fRequest = query->fRequest;
+	fHasRequest = query->fHasRequest;
+	_RegenerateCachedStrings();
 
 	if (relative.HasFragment())
 		SetFragment(relative.Fragment());
