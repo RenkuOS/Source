@@ -1439,7 +1439,8 @@ exfat_fsync(fs_volume* _volume, fs_vnode* _node, bool /*dataOnly*/)
 		inode->WriteUnlock();
 		return B_OK;
 	}
-	if (status == B_OK)
+	// exfat_commit_inode() does it before it writes the entry
+	if (status == B_OK && !inode->NeedsCommit())
 		status = volume->FlushDrive();
 	inode->WriteUnlock();
 	if (status == B_OK)
