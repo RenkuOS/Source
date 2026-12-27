@@ -34,6 +34,39 @@ const bigtime_t		kMicrosecondsPerHour		= 3600000000LL;
 const bigtime_t		kMicrosecondsPerDay			= 86400000000LL;
 
 
+/*!	Reads the clock once, and breaks it down into \a timeinfo and
+	\a microsecond.
+*/
+static bool
+read_clock(time_type type, struct tm& timeinfo, int32& microsecond)
+{
+	struct timeval tv;
+	if (gettimeofday(&tv, NULL) != 0) {
+		// gettimeofday failed?
+		time(&tv.tv_sec);
+		tv.tv_usec = 0;
+	}
+
+	struct tm* result;
+	if (type == B_GMT_TIME)
+		result = gmtime_r(&tv.tv_sec, &timeinfo);
+	else
+		result = localtime_r(&tv.tv_sec, &timeinfo);
+
+	microsecond = tv.tv_usec;
+	return result != NULL;
+}
+
+
+static BTime
+time_from_tm(const struct tm& timeinfo, int32 microsecond)
+{
+	int32 sec = timeinfo.tm_sec;
+	return BTime(timeinfo.tm_hour, timeinfo.tm_min, (sec > 59) ? 59 : sec,
+		microsecond);
+}
+
+
 /*!
 	Constructs a new BTime object. Asked for its time representation, it will
 	return 0 for Hour(), Minute(), Second() etc. This can represent midnight,
@@ -146,25 +179,12 @@ BTime::IsValid(int32 hour, int32 minute, int32 second, int32 microsecond)
 BTime
 BTime::CurrentTime(time_type type)
 {
-	struct timeval tv;
-	if (gettimeofday(&tv, NULL) != 0) {
-		// gettimeofday failed?
-		time(&tv.tv_sec);
-	}
-
-	struct tm result;
-	struct tm* timeinfo;
-	if (type == B_GMT_TIME)
-		timeinfo = gmtime_r(&tv.tv_sec, &result);
-	else
-		timeinfo = localtime_r(&tv.tv_sec, &result);
-
-	if (timeinfo == NULL)
+	struct tm timeinfo;
+	int32 microsecond;
+	if (!read_clock(type, timeinfo, microsecond))
 		return BTime();
 
-	int32 sec = timeinfo->tm_sec;
-	return BTime(timeinfo->tm_hour, timeinfo->tm_min, (sec > 59) ? 59 : sec,
-		tv.tv_usec);
+	return time_from_tm(timeinfo, microsecond);
 }
 
 
@@ -1314,7 +1334,15 @@ BDateTime::IsValid() const
 BDateTime
 BDateTime::CurrentDateTime(time_type type)
 {
-	return BDateTime(BDate::CurrentDate(type), BTime::CurrentTime(type));
+	// Read the clock once: around midnight, a date and a time from two
+	// readings can be a day apart
+	struct tm timeinfo;
+	int32 microsecond;
+	if (!read_clock(type, timeinfo, microsecond))
+		return BDateTime();
+
+	return BDateTime(BDate(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1,
+		timeinfo.tm_mday), time_from_tm(timeinfo, microsecond));
 }
 
 
