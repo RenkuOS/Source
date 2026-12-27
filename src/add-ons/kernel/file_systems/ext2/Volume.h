@@ -166,6 +166,7 @@ private:
 			InodeAllocator		fInodeAllocator;
 			Journal*			fJournal;
 			Inode*				fJournalInode;
+			bool				fSyncFailed;
 
 			uint32				fFlags;
 			uint32				fBlockSize;
