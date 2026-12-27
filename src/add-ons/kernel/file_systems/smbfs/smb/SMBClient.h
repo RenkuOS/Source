@@ -117,7 +117,6 @@ private:
 							bool sign, uint32 extraHeaderFlags = 0);
 	status_t			_SendMessage();
 	status_t			_ReceiveMessage();
-	status_t			_VerifyResponseSignature();
 	status_t			_ReadFull(uint8* buffer, size_t size);
 	status_t			_WriteFull(const uint8* buffer, size_t size);
 

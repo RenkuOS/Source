@@ -42,6 +42,23 @@
 #	include <netdb.h>
 #	include <sys/time.h>
 #	include <unistd.h>
+#	include <OS.h>
+#endif
+
+#ifdef SMB_HOST_TEST
+#	include <time.h>
+#	include <errno.h>
+static inline bigtime_t
+smb_system_time()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (bigtime_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+#	define smb_snooze(usecs) usleep((useconds_t)(usecs))
+#else
+#	define smb_system_time system_time
+#	define smb_snooze snooze
 #endif
 
 
@@ -140,10 +157,24 @@ SMBSession::Disconnect()
 status_t
 SMBSession::_WriteFull(const uint8* buffer, size_t size)
 {
+	// The same signal that interrupts the receive interrupts a waiting
+	// send just the same -- a full write is larger than the send buffer,
+	// so sends do wait. An interrupted send consumes no byte beyond what
+	// the return value reports, so the retry is exact and the stream
+	// stays in step; without it one Ctrl-C in any program using the
+	// mount would tear the session down for everyone.
+	bigtime_t deadline = smb_system_time() + 60000000;
 	size_t sent = 0;
 	while (sent < size) {
 		ssize_t result = send(fSocket, (const char*)buffer + sent, size - sent, 0);
-		if (result <= 0)
+		if (result < 0) {
+			if (errno == B_INTERRUPTED && smb_system_time() < deadline) {
+				smb_snooze(1000);
+				continue;
+			}
+			return B_ERROR;
+		}
+		if (result == 0)
 			return B_ERROR;
 		sent += result;
 	}
@@ -154,14 +185,31 @@ SMBSession::_WriteFull(const uint8* buffer, size_t size)
 status_t
 SMBSession::_ReadFull(uint8* buffer, size_t size)
 {
+	// A signal delivered to the thread doing the io (say Ctrl-C in one
+	// program using the mount) interrupts the wait without consuming a
+	// byte, so the stream is still in step and the read can simply be
+	// retried. The retry must not spin: the pending signal re-interrupts
+	// every further wait until the thread returns to userland, which the
+	// io prevents. Cap the retries at the receive timeout overall, and
+	// snooze between them -- even a cut-short snooze reschedules, keeping
+	// the wait from burning the cpu. Interrupting this io in the first
+	// place is unavoidable at this level: the tcp layer hardwires
+	// B_CAN_INTERRUPT into its receive wait, so an uninterruptible wait
+	// is not available to a socket consumer.
+	bigtime_t deadline = smb_system_time() + 60000000;
 	size_t received = 0;
 	while (received < size) {
 		ssize_t result = recv(fSocket, (char*)buffer + received, size - received, 0);
 		if (result == 0)
 			return B_ERROR;
 			// orderly shutdown
-		if (result < 0)
+		if (result < 0) {
+			if (errno == B_INTERRUPTED && smb_system_time() < deadline) {
+				smb_snooze(1000);
+				continue;
+			}
 			return B_ERROR;
+		}
 		received += result;
 	}
 	return B_OK;
@@ -255,49 +303,6 @@ SMBSession::_SignIfNeeded()
 	}
 }
 
-/*!	MS-SMB2 3.1.5.1: when the request was signed, the matching response
-	must carry a valid signature over the exact bytes received, computed
-	with the signature field zeroed. A mismatch means the peer is not who
-	established this session (or the message was tampered with) and the
-	connection cannot be trusted further.
-	Returns B_OK when the signature is valid or verification does not
-	apply, B_ERROR when it fails.
-*/
-status_t
-SMBSession::_VerifyResponseSignature()
-{
-	if (fReceiveLength < SMB2_HEADER_SIZE)
-		return B_ERROR;
-	if ((get_le32(fReceiveBuffer + 16) & SMB2_FLAGS_SIGNED) == 0)
-		return B_ERROR;
-		// a signed request must be answered with a signed response
-
-	uint8 received[16];
-	memcpy(received, fReceiveBuffer + 48, 16);
-	memset(fReceiveBuffer + 48, 0, 16);
-
-	uint8 mac[32];
-	if (fDialect >= SMB2_DIALECT_30) {
-		aes_cmac_context cmac;
-		aes_cmac_init(cmac, fSigningKey);
-		aes_cmac_update(cmac, fReceiveBuffer, fReceiveLength);
-		aes_cmac_final(cmac, mac);
-	} else {
-		hmac_sha256(fSessionKey, 16, fReceiveBuffer, fReceiveLength, mac);
-	}
-	// constant time comparison: the signature is security-critical
-	uint8 diff = 0;
-	for (int i = 0; i < 16; i++)
-		diff |= received[i] ^ mac[i];
-	secure_zero(mac, sizeof(mac));
-	if (diff != 0) {
-		SMBDEBUG("smbfs: response signature mismatch, dropping connection\n");
-		return B_ERROR;
-	}
-	return B_OK;
-}
-
-
 /*!	Sends the prepared message body at fSendBuffer+64 (length bodyLength)
 	and receives the response. The response header status is returned in
 	fLastStatus; B_OK means a response arrived (even a failing one).
@@ -323,7 +328,11 @@ SMBSession::_SendAndReceive(uint16 command, size_t bodyLength, bool sign,
 
 	// read replies until the one answering this message arrives;
 	// STATUS_PENDING interim responses share the message id but must
-	// be waited through (Windows sends them for slow creates/writes)
+	// be waited through (Windows sends them for slow creates/writes).
+	// Waited through, but not forever: a server that answers PENDING
+	// every time just before the receive timeout would otherwise pin
+	// every io on the volume for good.
+	bigtime_t pendingDeadline = smb_system_time() + 300000000;
 	for (;;) {
 		if (_ReceiveMessage() != B_OK) {
 			// covers the receive timeout firing on a vanished server as
@@ -344,6 +353,19 @@ SMBSession::_SendAndReceive(uint16 command, size_t bodyLength, bool sign,
 			Disconnect();
 			return B_ERROR;
 		}
+		fLastStatus = get_le32(fReceiveBuffer + 8);
+		if (fLastStatus == NT_STATUS_PENDING) {
+			if (smb_system_time() < pendingDeadline)
+				continue;
+			// five minutes of interim responses is generous even for
+			// oplock breaks and offline-file recalls; past that the
+			// server is as good as dead, so treat it that way
+			Disconnect();
+			return B_ERROR;
+		}
+			// interim responses share the message id but are not signed
+			// (MS-SMB2 3.3.4.2), and the client must not check them
+			// (3.2.5.1.3) -- only the final response is verified.
 		if (sign && _VerifySignature() != B_OK) {
 			SMBDEBUG("response signature verification failed\n");
 			// the session can no longer be trusted: an on-path attacker
@@ -353,12 +375,8 @@ SMBSession::_SendAndReceive(uint16 command, size_t bodyLength, bool sign,
 			Disconnect();
 			return B_ERROR;
 		}
-		fLastStatus = get_le32(fReceiveBuffer + 8);
-		if (fLastStatus != NT_STATUS_PENDING)
-			break;
+		break;
 	}
-	if (sign && _VerifyResponseSignature() != B_OK)
-		return B_ERROR;
 	return B_OK;
 }
 
@@ -416,11 +434,19 @@ SMBSession::Connect(const sockaddr* address, size_t addressLength,
 	// as fatal to the session (see _SendAndReceive). The timeout is long
 	// because it is a dead-server backstop, not an operation timeout:
 	// slow-but-alive servers answer bytes well within it.
-	struct timeval receiveTimeout;
-	receiveTimeout.tv_sec = 60;
-	receiveTimeout.tv_usec = 0;
-	setsockopt(fSocket, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout,
-		sizeof(receiveTimeout));
+	struct timeval ioTimeout;
+	ioTimeout.tv_sec = 60;
+	ioTimeout.tv_usec = 0;
+	if (setsockopt(fSocket, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout,
+			sizeof(ioTimeout)) != 0)
+		SMBDEBUG("warning: setting SO_RCVTIMEO failed: errno %d\n", errno);
+	// the same backstop is needed on the sending side: a full message
+	// with a 64 KiB write body exceeds the default send buffer, so a
+	// send() right when the network goes away would otherwise block
+	// forever with the volume lock held -- the very hang this bounds.
+	if (setsockopt(fSocket, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout,
+			sizeof(ioTimeout)) != 0)
+		SMBDEBUG("warning: setting SO_SNDTIMEO failed: errno %d\n", errno);
 	SMBDEBUG("tcp socket=%d, connecting to %d.%d.%d.%d port %d family %d len %d\n",
 		fSocket, (int)(uint8)((const sockaddr_in*)address)->sin_addr.s_addr,
 		(int)(uint8)(((const sockaddr_in*)address)->sin_addr.s_addr >> 8),
@@ -837,6 +863,32 @@ SMBSession::_UTF16ToUTF8(const uint8* in, size_t byteLength, char* out,
 }
 
 
+/*!	Translates the NTSTATUS of a failed CREATE into a Haiku error.
+	Callers upstream rely on the distinction: probe_path() treats only
+	a genuine server-side "no such file" as absence, and programs that
+	probe before acting (cp, mv, mkdir -p) misbehave if every failure
+	comes back as a general error.
+*/
+static status_t
+map_nt_status(uint32 ntStatus)
+{
+	switch (ntStatus) {
+		case NT_STATUS_OBJECT_NAME_NOT_FOUND:
+		case NT_STATUS_OBJECT_PATH_NOT_FOUND:
+		case NT_STATUS_NO_SUCH_FILE:
+			return B_ENTRY_NOT_FOUND;
+		case NT_STATUS_ACCESS_DENIED:
+			return B_PERMISSION_DENIED;
+		case NT_STATUS_OBJECT_NAME_COLLISION:
+			return B_FILE_EXISTS;
+		case NT_STATUS_FILE_IS_A_DIRECTORY:
+			return B_IS_A_DIRECTORY;
+		default:
+			return B_ERROR;
+	}
+}
+
+
 /*!	MS-SMB2 2.2.13 CREATE. Opens or creates path (relative to the tree
 	root; "" or "." refer to the root directory itself).
 */
@@ -888,7 +940,7 @@ SMBSession::Open(const char* path, uint32 desiredAccess,
 	if (status != B_OK)
 		return status;
 	if (fLastStatus != NT_STATUS_SUCCESS)
-		return B_ERROR;
+		return map_nt_status(fLastStatus);
 
 	const uint8* response = fReceiveBuffer + SMB2_HEADER_SIZE;
 	if (get_le16(response) != 89)

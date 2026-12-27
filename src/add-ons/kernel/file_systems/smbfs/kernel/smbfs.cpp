@@ -129,21 +129,7 @@ nt_to_unix(uint64 ntTime)
 }
 
 
-static status_t
-map_nt_status(uint32 status)
-{
-	switch (status) {
-		case 0x00000000: return B_OK;
-		case 0xc000000f: return B_ENTRY_NOT_FOUND;	// NO_SUCH_FILE
-		case 0xc0000034: return B_ENTRY_NOT_FOUND;	// OBJECT_NAME_NOT_FOUND
-		case 0xc0000035: return B_FILE_EXISTS;		// OBJECT_NAME_COLLISION
-		case 0xc0000022: return B_PERMISSION_DENIED;	// ACCESS_DENIED
-		case 0xc00000bb: return B_NOT_SUPPORTED;	// NOT_SUPPORTED
-		case 0xc0000101: return B_DIRECTORY_NOT_EMPTY;	// DIRECTORY_NOT_EMPTY
-		case 0xc000007f: return B_NO_MEMORY;			// insufficient server memory hmm close enough
-		default: return B_ERROR;
-	}
-}
+
 
 
 /*!	Joins a parent path and a name into a fresh malloc'd string.
@@ -423,8 +409,15 @@ probe_path(SMBSession& session, const char* path, SMBFileInfo* info)
 	SMBFileInfo localInfo;
 	status_t status = session.Open(path, SMB2_FILE_READ_ATTRIBUTES,
 		SMB2_FILE_OPEN, 0, 0, id, &localInfo);
-	if (status != B_OK)
-		return PROBE_MISSING;
+	if (status != B_OK) {
+		// Only a server-side "no such file" answer means the path is
+		// missing. A transport or session failure must propagate: treating
+		// it as absence would make every file look deleted the moment the
+		// connection drops, which sync tools then mirror as deletions.
+		if (status == B_ENTRY_NOT_FOUND)
+			return PROBE_MISSING;
+		return (int)status;
+	}
 	bool isDir = (localInfo.attributes & SMB2_FILE_ATTRIBUTE_DIRECTORY) != 0;
 	if (info != NULL)
 		*info = localInfo;
@@ -549,12 +542,12 @@ smbfs_lookup(fs_volume* volume, fs_vnode* dir, const char* name, ino_t* _id)
 
 	SMBFileInfo info;
 	int probe = probe_path(ns->session, path, &info);
-	if (probe == PROBE_MISSING) {
-		TRACE("lookup %s: missing\n", path);
-		status_t error = map_nt_status(ns->session.LastStatus());
+	if (probe <= 0) {
+		if (probe == PROBE_MISSING)
+			TRACE("lookup %s: missing\n", path);
 		free(path);
 		mutex_unlock(&ns->lock);
-		return error != B_OK ? error : B_ENTRY_NOT_FOUND;
+		return probe < 0 ? (status_t)probe : B_ENTRY_NOT_FOUND;
 	}
 
 	ino_t id = ns->IDForPath(path, true, probe == PROBE_DIR);
@@ -658,6 +651,8 @@ smbfs_read_stat(fs_volume* volume, fs_vnode* vnode, struct stat* stat)
 	SMBFileInfo info;
 	int probe = probe_path(ns->session, path, &info);
 	mutex_unlock(&ns->lock);
+	if (probe < 0)
+		return (status_t)probe;
 	if (probe == PROBE_MISSING)
 		return B_ENTRY_NOT_FOUND;
 
@@ -1214,7 +1209,13 @@ snapshot_directory(SMBVolume* ns, const char* path, DirCookie* cookie)
 			break;
 	}
 	ns->session.Close(id);
-	return cookie->count > 0 || end ? B_OK : status;
+	// A listing that ended because the enumeration completed (end set) is
+	// complete; anything else means the connection dropped or the server
+	// failed partway through. Returning success with a partial list would
+	// look like the remaining files were deleted.
+	if (!end && status != B_OK)
+		return status;
+	return B_OK;
 }
 
 
@@ -1392,11 +1393,11 @@ smbfs_rename(fs_volume* volume, fs_vnode* fromDir, const char* fromName,
 	}
 
 	int probe = probe_path(ns->session, oldPath, NULL);
-	if (probe == PROBE_MISSING) {
+	if (probe <= 0) {
 		free(oldPath);
 		free(newPath);
 		mutex_unlock(&ns->lock);
-		return B_ENTRY_NOT_FOUND;
+		return probe < 0 ? (status_t)probe : B_ENTRY_NOT_FOUND;
 	}
 
 	SMBFileID id;
