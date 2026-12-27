@@ -770,6 +770,9 @@ exfat_set_file_size(Inode* inode, off_t size)
 }
 
 
+status_t	exfat_commit_inode(Inode* inode, bool flushDrive);
+
+
 status_t
 exfat_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	uint32 mask)
@@ -787,6 +790,12 @@ exfat_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 	status_t status = B_OK;
 	if ((mask & B_STAT_SIZE) != 0)
 		status = exfat_set_file_size(inode, stat->st_size);
+	// Committing the data sets the times to now. Do it first, or closing the
+	// file would do it later, over the times set here.
+	if (status == B_OK && (mask & (B_STAT_MODIFICATION_TIME
+			| B_STAT_ACCESS_TIME)) != 0) {
+		status = exfat_commit_inode(inode, false);
+	}
 	if (status == B_OK && !inode->IsDeleted() && (mask & (B_STAT_MODE
 		| B_STAT_MODIFICATION_TIME
 			| B_STAT_CREATION_TIME | B_STAT_ACCESS_TIME
