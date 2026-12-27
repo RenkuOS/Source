@@ -1811,7 +1811,7 @@ LocalDeviceImpl::SetConnEncryption(uint16 handle, bool encryption_enabled)
 
 
 void
-LocalDeviceImpl::Authenticate(uint16 handle)
+LocalDeviceImpl::Authenticate(uint16 handle, bool answerKeyRequest)
 {
 	TRACE_BT("LocalDeviceImpl: %s...\n", __FUNCTION__);
 
@@ -1834,6 +1834,11 @@ LocalDeviceImpl::Authenticate(uint16 handle)
 	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_STATUS);
 	newRequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_AUTH_REQUESTED));
 
+	// The controller asks for the key of the device first: when the link is
+	// authenticated long after it came up, no other request waits for it. If
+	// it does not ask, the end of the authentication removes this too.
+	if (answerKeyRequest)
+		newRequest->AddInt16("eventExpected", HCI_EVENT_LINK_KEY_REQ);
 	newRequest->AddInt16("eventExpected", HCI_EVENT_AUTH_COMPLETE);
 
 	AddWantedEvent(newRequest);
