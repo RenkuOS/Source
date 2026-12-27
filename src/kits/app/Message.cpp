@@ -130,6 +130,23 @@ ref_name_is_terminated(const uint8* item, uint32 size)
 }
 
 
+/*!	A synchronous reply could not be sent: give the reply port, which the
+	sender lent us while it waits, back to its team, or delete it if that
+	team is gone. A KMessage sender is named as B_SYSTEM_TEAM: the port is
+	then kept, so that it isn't left to the kernel team for good once the
+	sender quits, and is deleted with this team.
+*/
+static void
+return_reply_port(BMessenger::Private& replyTo)
+{
+	if (replyTo.Team() == B_SYSTEM_TEAM)
+		return;
+
+	if (set_port_owner(replyTo.Port(), replyTo.Team()) == B_BAD_TEAM_ID)
+		delete_port(replyTo.Port());
+}
+
+
 static status_t
 handle_reply(port_id replyPort, int32* _code, bigtime_t timeout,
 	BMessage* reply)
@@ -963,10 +980,8 @@ BMessage::SendReply(BMessage* reply, BMessenger replyTo, bigtime_t timeout)
 			timeout);
 		reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 
-		if (result != B_OK && set_port_owner(messengerPrivate.Port(),
-				messengerPrivate.Team()) == B_BAD_TEAM_ID) {
-			delete_port(messengerPrivate.Port());
-		}
+		if (result != B_OK)
+			return_reply_port(messengerPrivate);
 
 		return result;
 	}
@@ -1023,12 +1038,8 @@ BMessage::SendReply(BMessage* reply, BMessage* replyToReply,
 			sendTimeout, replyTimeout);
 		reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 
-		if (result != B_OK) {
-			if (set_port_owner(messengerPrivate.Port(),
-				messengerPrivate.Team()) == B_BAD_TEAM_ID) {
-				delete_port(messengerPrivate.Port());
-			}
-		}
+		if (result != B_OK)
+			return_reply_port(messengerPrivate);
 
 		return result;
 	}

@@ -136,6 +136,7 @@ class MessageTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Destructor_NoReply_ReceivedNoReply);
 	CPPUNIT_TEST(Destructor_ReplyPortFull_DoesNotBlock);
 	CPPUNIT_TEST(Destructor_KMessageReplyPortFull_DoesNotBlock);
+	CPPUNIT_TEST(SendReply_KMessageReplyFails_PortNotGivenToKernel);
 	CPPUNIT_TEST(EasyFind_OnEmpty_ReturnsDefaults);
 	CPPUNIT_TEST(Assignment_Typical_WhatMatches);
 	CPPUNIT_TEST(SendReply_ReplyPortFull_DoesNotBlock);
@@ -317,6 +318,43 @@ public:
 		} else
 			delete_port(port);
 		CPPUNIT_ASSERT_EQUAL(B_OK, status);
+	}
+
+	/**
+		SendReply()
+		@case			a message that came as a KMessage, whose reply team
+						is B_SYSTEM_TEAM, can't be answered: the reply port
+						is full
+		@results		the reply port isn't given to the kernel team
+	 */
+	void SendReply_KMessageReplyFails_PortNotGivenToKernel()
+	{
+		port_id port = create_port(1, "full reply port");
+		CPPUNIT_ASSERT(port >= 0);
+		CPPUNIT_ASSERT_EQUAL(B_OK, write_port(port, 0, NULL, 0));
+
+		BMessage source('test');
+		BMessage::message_header header;
+		CPPUNIT_ASSERT_EQUAL(B_OK, source.Flatten((char*)&header,
+			sizeof(header)));
+		header.flags |= MESSAGE_FLAG_REPLY_REQUIRED
+			| MESSAGE_FLAG_WAS_DELIVERED | MESSAGE_FLAG_REPLY_AS_KMESSAGE;
+		header.reply_port = port;
+		header.reply_team = B_SYSTEM_TEAM;
+		header.reply_target = B_NULL_TOKEN;
+
+		BMessage message;
+		CPPUNIT_ASSERT_EQUAL(B_OK, message.Unflatten((const char*)&header));
+		BMessage reply(B_NO_REPLY);
+		status_t status = message.SendReply(&reply, BMessenger(), 0);
+
+		port_info info;
+		CPPUNIT_ASSERT_EQUAL(B_OK, get_port_info(port, &info));
+		delete_port(port);
+		CPPUNIT_ASSERT_EQUAL(B_WOULD_BLOCK, status);
+		thread_info threadInfo;
+		get_thread_info(find_thread(NULL), &threadInfo);
+		CPPUNIT_ASSERT_EQUAL(threadInfo.team, info.team);
 	}
 
 	void EasyFind_OnEmpty_ReturnsDefaults()
