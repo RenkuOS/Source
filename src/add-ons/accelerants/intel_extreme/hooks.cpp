@@ -73,6 +73,14 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)intel_move_display;
 		case B_SET_INDEXED_COLORS:
 			return (void*)intel_set_indexed_colors;
+		case B_ACCELERANT_GET_COLOR_CAPABILITIES:
+			if (!gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_LAKE))
+				return (void*)intel_get_color_capabilities;
+			return NULL;
+		case B_ACCELERANT_SET_GAMMA_LUT:
+			if (!gInfo->shared_info->device_type.InFamily(INTEL_FAMILY_LAKE))
+				return (void*)intel_set_gamma_lut;
+			return NULL;
 		case B_GET_TIMING_CONSTRAINTS:
 			return (void*)intel_get_timing_constraints;
 
