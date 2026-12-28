@@ -1233,8 +1233,10 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	if (status != B_OK)
 		return status;
 
-	status = bind_if_needed(socket,
-		address == (sockaddr*)&ipv4Address ? AF_INET : socket->family);
+	// a datagram socket can still switch to the other family later
+	const int family = address == (sockaddr*)&ipv4Address
+		&& socket->type == SOCK_STREAM ? AF_INET : socket->family;
+	status = bind_if_needed(socket, family);
 	if (status != B_OK)
 		return status;
 
@@ -1550,6 +1552,7 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 
 	const sockaddr* address = NULL;
 	socklen_t addressLength = 0;
+	sockaddr_in ipv4Address;
 	if (header != NULL) {
 		address = (const sockaddr*)header->msg_name;
 		addressLength = header->msg_namelen;
@@ -1582,6 +1585,13 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		// socket is connected, we use that address
 		address = (struct sockaddr*)&socket->peer;
 		addressLength = socket->peer.ss_len;
+	} else if (address != NULL) {
+		status_t status = translate_mapped_address(socket, address,
+			addressLength, ipv4Address);
+		if (status != B_OK)
+			return status;
+		if (address == (sockaddr*)&ipv4Address)
+			addressLength = sizeof(ipv4Address);
 	}
 
 	if (address == NULL || addressLength == 0) {

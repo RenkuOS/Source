@@ -1660,7 +1660,8 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 			// RFC 3493, section 5.3: restricts the socket to IPv6 or not.
 			// Binding depends on it, so it cannot be changed afterwards.
 			// TODO: support IPv4 on other types of sockets, too
-			if (protocol->socket->type != SOCK_STREAM
+			if ((protocol->socket->type != SOCK_STREAM
+					&& protocol->socket->protocol != IPPROTO_UDP)
 				|| protocol->socket->address.ss_len != 0)
 				return B_BAD_VALUE;
 
@@ -2271,7 +2272,20 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
 	ssize_t bytesWritten = 0;
 
-	if (protocol->receive_hoplimit != 0) {
+	const bool isIPv4 = buffer->destination->sa_family == AF_INET;
+	if (isIPv4) {
+		net_protocol* ipv4 = get_ipv4_protocol(protocol);
+		if (ipv4 == NULL)
+			return 0;
+
+		bytesWritten = ipv4->module->process_ancillary_data_no_container(ipv4,
+			buffer, msgControl, msgControlLen);
+		if (bytesWritten < 0)
+			return bytesWritten;
+		msgControlLen -= bytesWritten;
+	}
+
+	if (protocol->receive_hoplimit != 0 && !isIPv4) {
 		TRACE("receive_hoplimit");
 
 		if (msgControlLen < CMSG_SPACE(sizeof(int)))
@@ -2314,9 +2328,18 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 		messageHeader->cmsg_type = IPV6_PKTINFO;
 
 		struct in6_pktinfo pi;
-		memcpy(&pi.ipi6_addr,
-			&((struct sockaddr_in6*)buffer->destination)->sin6_addr,
-			sizeof(struct in6_addr));
+		if (isIPv4) {
+			// a mapped address (::ffff:a.b.c.d)
+			memset(&pi.ipi6_addr, 0, 10);
+			memset((uint8*)&pi.ipi6_addr + 10, 0xff, 2);
+			memcpy((uint8*)&pi.ipi6_addr + 12,
+				&((struct sockaddr_in*)buffer->destination)->sin_addr,
+				sizeof(struct in_addr));
+		} else {
+			memcpy(&pi.ipi6_addr,
+				&((struct sockaddr_in6*)buffer->destination)->sin6_addr,
+				sizeof(struct in6_addr));
+		}
 		if (buffer->interface_address != NULL
 			&& buffer->interface_address->interface != NULL)
 			pi.ipi6_ifindex = buffer->interface_address->interface->index;
