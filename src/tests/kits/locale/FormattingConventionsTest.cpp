@@ -16,6 +16,7 @@ class FormattingConventionsTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(CopyConstructor_KeepsDateTimeFormats);
 	CPPUNIT_TEST(Use24HourClock_German_StaysTrue);
 	CPPUNIT_TEST(SetExplicitUse24HourClock_ChangesDateTimeFormat);
+	CPPUNIT_TEST(SetExplicitTimeFormat_ChangesClock);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -61,6 +62,28 @@ public:
 		conventions.GetDateTimeFormat(B_SHORT_DATE_FORMAT,
 			B_SHORT_TIME_FORMAT, format);
 		CPPUNIT_ASSERT_EQUAL(natural, format);
+	}
+
+	void SetExplicitTimeFormat_ChangesClock()
+	{
+		BFormattingConventions conventions("de_DE");
+		CPPUNIT_ASSERT(conventions.Use24HourClock());
+		BString format;
+		conventions.GetTimeFormat(B_SHORT_TIME_FORMAT, format);
+		CPPUNIT_ASSERT(format.FindFirst('H') >= 0);
+		conventions.GetDateTimeFormat(B_SHORT_DATE_FORMAT,
+			B_SHORT_TIME_FORMAT, format);
+		CPPUNIT_ASSERT(format.FindFirst('H') >= 0);
+
+		// The medium time format decides which clock is used, so all formats
+		// have to follow it.
+		conventions.SetExplicitTimeFormat(B_MEDIUM_TIME_FORMAT, "h:mm:ss a");
+		CPPUNIT_ASSERT(!conventions.Use24HourClock());
+		conventions.GetTimeFormat(B_SHORT_TIME_FORMAT, format);
+		CPPUNIT_ASSERT(format.FindFirst('a') >= 0);
+		conventions.GetDateTimeFormat(B_SHORT_DATE_FORMAT,
+			B_SHORT_TIME_FORMAT, format);
+		CPPUNIT_ASSERT(format.FindFirst('a') >= 0);
 	}
 };
 

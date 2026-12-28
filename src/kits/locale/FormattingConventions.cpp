@@ -565,6 +565,19 @@ BFormattingConventions::SetExplicitTimeFormat(BTimeFormatStyle style,
 	const BString& format)
 {
 	fExplicitTimeFormats[style] = format;
+
+	if (style != B_MEDIUM_TIME_FORMAT)
+		return;
+
+	// Use24HourClock() gets its answer from the medium format, and the cached
+	// formats were adjusted to that answer.
+	fCachedUse24HourClock = CLOCK_HOURS_UNSET;
+	for (int s = 0; s < B_TIME_FORMAT_STYLE_COUNT; ++s)
+		fCachedTimeFormats[s].Truncate(0);
+	for (int s = 0; s < B_DATE_FORMAT_STYLE_COUNT; ++s) {
+		for (int t = 0; t < B_TIME_FORMAT_STYLE_COUNT; ++t)
+			fCachedDateTimeFormats[s][t].Truncate(0);
+	}
 }
 
 
