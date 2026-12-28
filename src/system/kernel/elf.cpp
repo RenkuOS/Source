@@ -46,6 +46,7 @@
 
 #include <arch/cpu.h>
 #include <arch/elf.h>
+#include <arch/generic/user_memory.h>
 #include <elf_priv.h>
 #include <boot/elf.h>
 
@@ -2196,7 +2197,9 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 			// at least parts of it are the bss and have to be zeroed)
 			addr_t start = (addr_t)regionAddress + fileEnd;
 			size_t amount = memUpperBound - fileEnd;
-			memset((void *)start, 0, amount);
+			status = user_memset((void *)start, 0, amount);
+			if (status != B_OK)
+				return status;
 		} else {
 			// assume ro/text segment
 			snprintf(regionName, B_OS_NAME_LENGTH, "%s_seg%drx", baseName, i);
@@ -2235,11 +2238,15 @@ elf_load_user_image(const char *path, Team *team, uint32 flags, addr_t *entry)
 	// modify the dynamic ptr by the delta of the regions
 	image->dynamic_section += image->text_region.delta;
 
-	status = elf_parse_dynamic_section(image);
-	if (status != B_OK)
-		return status;
-
-	status = elf_relocate(image, image);
+	// The segments are accessed directly here. A page that can't be loaded
+	// (because there is no memory left, for example) must only be an error.
+	if (!user_access([=, &status] {
+			status = elf_parse_dynamic_section(image);
+			if (status == B_OK)
+				status = elf_relocate(image, image);
+		})) {
+		return B_BAD_ADDRESS;
+	}
 	if (status != B_OK)
 		return status;
 
