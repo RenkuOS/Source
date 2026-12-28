@@ -26,11 +26,11 @@ directly to `main`.
 
 ### 1. Gather Scope & Run Initial Preflight
 1. Inspect `git status`, current branch, and the full commit/diff range
-   against the upstream base (`origin/main` or `renku/main`):
+   against the upstream base (`<upstream>/main`, e.g. `origin/main`):
    ```bash
    git status -s
    git log --oneline <base>..HEAD
-   git diff --stat <base>..HEAD
+   git diff --stat <base>...HEAD
    ```
 2. Run the local preflight checker:
    ```bash
@@ -121,8 +121,10 @@ directly to `main`.
    ```bash
    git push -u <fork-remote> HEAD:refs/heads/<branch-name>
    ```
-2. Open a new PR (or update an existing PR's description) on `RenkuOS/Source`
-   using `gh pr create` / `gh pr edit`:
+2. Open a new PR on `RenkuOS/Source` using `gh pr create` (or update an
+   existing PR's body with
+   `gh api -X PATCH repos/RenkuOS/Source/pulls/<number>`, since `gh pr edit`
+   can fail on repositories with deprecated classic Projects fields):
    ```bash
    gh pr create --repo RenkuOS/Source \
      --base main \
