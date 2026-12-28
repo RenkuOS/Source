@@ -17,6 +17,7 @@ disagree, the documents win.
 | `skills/strict-code-reviewer/` | Pre-PR review of C/C++ changes: memory and lifetimes, ABI, locking and interrupts, security, architecture, and the `REVIEW.md` gates. `references/renkuos-pr-checklist.md` holds the defect catalog; `scripts/pr-preflight.sh` checks size, commits, and style locally. |
 | `skills/security-reviewer/` | Defensive security audit by subsystem. `references/kernel-vuln-patterns.md` ranks kernel bug classes from Linux CVEs by severity, FreeBSD and OpenBSD advisories, and known exploited bugs, and maps them to RenkuOS; `scripts/refresh-cve-sources.py` refreshes its tables. |
 | `skills/cpp-tdd/` | Test-first workflow for C/C++ changes with the tree's test harnesses. |
+| `skills/renku-pr-submit/` | End-to-end PR submission workflow: runs `strict-code-reviewer` and `security-reviewer`, fixes findings upfront, verifies builds/tests/`pr-preflight.sh`, and uploads the PR to `RenkuOS/Source`. |
 | `rules/` | Two short always-on rules: a preference for test-first work with hypothesis-driven debugging, and DRY/KISS/SOLID. |
 
 ## Using them
