@@ -15,8 +15,10 @@
 #include <Drivers.h>
 #include <NodeMonitor.h>
 
-#include <team.h>
+#include <file_systems/fs_ops_support.h>
 #include <fs/devfs.h>
+#include <syscalls.h>
+#include <team.h>
 
 extern "C" {
 #include <drivers/tty.h>
@@ -177,6 +179,24 @@ get_tty_index(struct tty *tty)
 }
 
 
+/*!	Gives the slave terminal \a index to the user of the current team.
+*/
+static status_t
+grant_slave(int32 index)
+{
+	char path[64];
+	snprintf(path, sizeof(path), "/dev/%s", gDeviceNames[kNumTTYs + index]);
+
+	struct stat stat = {};
+	stat.st_mode = S_IRUSR | S_IWUSR | S_IWGRP;
+	stat.st_uid = getuid();
+	stat.st_gid = getgid();
+
+	return devfs_write_stat(path, &stat,
+		B_STAT_MODE | B_STAT_UID | B_STAT_GID);
+}
+
+
 //	#pragma mark - device hooks
 
 
@@ -193,6 +213,20 @@ slave_service(struct tty *tty, uint32 op, void *buffer, size_t length)
 {
 	// nothing here yet
 	return false;
+}
+
+
+/*!	Checks whether the current user may open the slave terminal \a name.
+	devfs has already checked that, but the terminal can have been given to
+	someone else since. The caller must hold gGlobalTTYLock.
+*/
+static status_t
+check_slave_access(const char* name, uint32 flags)
+{
+	char path[64];
+	snprintf(path, sizeof(path), "/dev/%s", name);
+
+	return _kern_access(-1, path, open_mode_to_access(flags), true);
 }
 
 
@@ -224,7 +258,10 @@ master_open(const char *name, uint32 flags, void **_cookie)
 		return B_BUSY;
 	}
 
-	status_t status = B_OK;
+	// Whoever used this terminal before must not be able to open it any more.
+	status_t status = grant_slave(index);
+	if (status != B_OK)
+		return status;
 
 	if (gMasterTTYs[index] == NULL) {
 		status = gTTYModule->tty_create(master_service, NULL, &gMasterTTYs[index]);
@@ -276,6 +313,12 @@ slave_open(const char *name, uint32 flags, void **_cookie)
 	if (gMasterTTYs[index] == NULL || gMasterTTYs[index]->open_count == 0
 			|| gSlaveTTYs[index] == NULL) {
 		return B_IO_ERROR;
+	}
+
+	if (strcmp(name, "tty") != 0) {
+		status_t status = check_slave_access(name, flags);
+		if (status != B_OK)
+			return status;
 	}
 
 	bool makeControllingTTY = (flags & O_NOCTTY) == 0;
@@ -398,23 +441,7 @@ pty_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
 			if (ptyIndex < 0)
 				return B_BAD_VALUE;
 
-			// get slave path
-			char path[64];
-			snprintf(path, sizeof(path), "/dev/%s",
-				gDeviceNames[kNumTTYs + ptyIndex]);
-
-			// set owner and permissions respectively
-			struct stat stat = {};
-			stat.st_mode = S_IRUSR | S_IWUSR | S_IWGRP;
-			stat.st_uid = getuid();
-			stat.st_gid = getgid();
-
-			status_t status = devfs_write_stat(path, &stat,
-				B_STAT_MODE | B_STAT_UID | B_STAT_GID);
-			if (status != B_OK)
-				return status;
-
-			return B_OK;
+			return grant_slave(ptyIndex);
 		}
 
 		case 'pgid':				// BeOS
