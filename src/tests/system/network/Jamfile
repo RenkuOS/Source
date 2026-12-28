@@ -25,6 +25,9 @@ SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_iovec_test : empty_iovec_test.cpp : $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tunnel_nonblock_test : tunnel_nonblock_test.cpp
+	: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
+
 SimpleTest if_nameindex : if_nameindex.c : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs getifaddrs_device_count_test.c
 	: [ FDirName $(HAIKU_TOP) headers compatibility bsd ] ;
