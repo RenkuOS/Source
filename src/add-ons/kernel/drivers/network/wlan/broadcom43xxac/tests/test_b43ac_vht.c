@@ -420,6 +420,27 @@ test_beacon_diag_helpers(void)
 	assert(b43ac_rx_age_ms(1000000, 1000000) == 0U);
 }
 
+static void
+test_ampdu_cooldown_and_tx_limits(void)
+{
+	/* Never exceed the 64-frame 802.11 Block Ack window in hardware TX */
+	assert(B43AC_MAX_TX_INFLIGHT > 0 && B43AC_MAX_TX_INFLIGHT <= 64);
+	/* Deferred pre-seqno queue must absorb download TCP ACK bursts */
+	assert(B43AC_TXQ_MAXLEN >= 256);
+
+	/* Cooldown inactive when unset (0) */
+	assert(!b43ac_ampdu_cooldown_active(1000UL, 0UL));
+	/* Active before deadline */
+	assert(b43ac_ampdu_cooldown_active(1000UL, 1500UL));
+	/* Inactive at or after deadline */
+	assert(!b43ac_ampdu_cooldown_active(1500UL, 1500UL));
+	assert(!b43ac_ampdu_cooldown_active(1501UL, 1500UL));
+	/* Unsigned tick wraparound */
+	assert(b43ac_ampdu_cooldown_active(ULONG_MAX - 10UL, 5UL));
+	assert(!b43ac_ampdu_cooldown_active(5UL, 5UL));
+	assert(!b43ac_ampdu_cooldown_active(6UL, 5UL));
+}
+
 int
 main(void)
 {
@@ -435,6 +456,7 @@ main(void)
 	test_rx_crypto_and_reg_defaults();
 	test_tx_bw_clamping();
 	test_beacon_diag_helpers();
+	test_ampdu_cooldown_and_tx_limits();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

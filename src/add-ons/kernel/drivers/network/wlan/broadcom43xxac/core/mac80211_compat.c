@@ -1540,8 +1540,6 @@ void b43ac_core_get_rx_diag(void *handle, struct b43ac_rx_diag *out)
 	}
 }
 
-#define B43AC_MAX_TX_INFLIGHT 256
-
 bool b43ac_core_tx_paused(void *handle)
 {
 	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;

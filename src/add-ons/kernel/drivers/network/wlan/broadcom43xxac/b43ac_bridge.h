@@ -516,6 +516,19 @@ void b43ac_core_get_rx_diag(void *handle, struct b43ac_rx_diag *out);
 
 /* Frame transmission */
 #define B43AC_ERR_NOBUFS (-105)
+/* Keep in-flight HW frames within the 64-frame 802.11 Block Ack window;
+ * absorb burst traffic in sc_txq before sequence-number assignment. */
+#define B43AC_MAX_TX_INFLIGHT 64
+#define B43AC_TXQ_MAXLEN      512
+
+static inline bool b43ac_ampdu_cooldown_active(unsigned long now,
+		unsigned long until)
+{
+	if (until == 0UL)
+		return false;
+	return (long)(until - now) > 0;
+}
+
 bool b43ac_core_tx_paused(void *handle);
 bool b43ac_core_tx_busy(void *handle);
 int  b43ac_core_tx(void *handle, const uint8_t *frame, size_t len,

@@ -98,10 +98,13 @@ struct b43ac_softc {
 	/* Deferred TX queue & A-MPDU hooks */
 	struct mbufq         sc_txq;
 	struct task          sc_tx_task;
+	int                (*sc_ampdu_enable)(struct ieee80211_node *,
+	                        struct ieee80211_tx_ampdu *);
 	int                (*sc_addba_response)(struct ieee80211_node *,
 	                        struct ieee80211_tx_ampdu *, int, int, int);
 	void               (*sc_addba_stop)(struct ieee80211_node *,
 	                        struct ieee80211_tx_ampdu *);
+	unsigned long        sc_addba_cooldown_until[WME_NUM_TID];
 
 	/* Rate-limited beacon-miss diagnostics */
 	struct b43ac_diag_rl sc_bmiss_rl;
@@ -183,7 +186,7 @@ b43ac_drain_txq_drop(struct b43ac_softc *sc)
 	struct mbufq drop;
 	struct mbuf *m;
 
-	mbufq_init(&drop, IFQ_MAXLEN);
+	mbufq_init(&drop, B43AC_TXQ_MAXLEN);
 	mtx_lock(&sc->sc_mtx);
 	mbufq_concat(&drop, &sc->sc_txq);
 	mtx_unlock(&sc->sc_mtx);
@@ -966,6 +969,21 @@ b43ac_key_delete(struct ieee80211vap *vap, const struct ieee80211_key *k)
 }
 
 static int
+b43ac_ampdu_enable(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
+{
+	struct b43ac_softc *sc = ni->ni_ic->ic_softc;
+	uint8_t tid = tap->txa_tid;
+
+	if (tid < WME_NUM_TID) {
+		unsigned long until = __atomic_load_n(
+			&sc->sc_addba_cooldown_until[tid], __ATOMIC_ACQUIRE);
+		if (b43ac_ampdu_cooldown_active((unsigned long)ticks, until))
+			return 0;
+	}
+	return sc->sc_ampdu_enable(ni, tap);
+}
+
+static int
 b43ac_addba_response(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
 	int status, int baparamset, int batimeout)
 {
@@ -989,6 +1007,14 @@ b43ac_addba_stop(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
 {
 	struct b43ac_softc *sc = ni->ni_ic->ic_softc;
 
+	if (tap->txa_tid < WME_NUM_TID) {
+		unsigned long until = (unsigned long)ticks +
+			(unsigned long)(hz / 2 > 0 ? hz / 2 : 1);
+		if (until == 0UL)
+			until = 1UL;
+		__atomic_store_n(&sc->sc_addba_cooldown_until[tap->txa_tid],
+			until, __ATOMIC_RELEASE);
+	}
 	if (sc->sc_core != NULL)
 		b43ac_core_ampdu_tx(sc->sc_core, false, tap->txa_tid, 0, 0);
 	sc->sc_addba_stop(ni, tap);
@@ -1084,6 +1110,11 @@ b43ac_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		void *core = sc->sc_core;
 		bool have_chan = do_assoc && (ic->ic_curchan != NULL);
 		int freq = 0, bw = 20, cf1 = 0;
+		unsigned int tid;
+
+		for (tid = 0; tid < WME_NUM_TID; tid++)
+			__atomic_store_n(&sc->sc_addba_cooldown_until[tid],
+				0UL, __ATOMIC_RELEASE);
 
 		if (have_chan)
 			b43ac_extract_chan_params(ic->ic_curchan, &freq, &bw, &cf1);
@@ -1255,7 +1286,7 @@ b43ac_pci_attach(device_t dev)
 	sc->sc_dev = dev;
 	mtx_init(&sc->sc_mtx, device_get_nameunit(dev), MTX_NETWORK_LOCK, MTX_DEF);
 	sx_init(&sc->sc_state_sx, "b43ac_state");
-	mbufq_init(&sc->sc_txq, IFQ_MAXLEN);
+	mbufq_init(&sc->sc_txq, B43AC_TXQ_MAXLEN);
 	TASK_INIT(&sc->sc_tx_task, 0, b43ac_tx_task_cb, sc);
 
 	pci_enable_busmaster(dev);
@@ -1395,8 +1426,10 @@ b43ac_pci_attach(device_t dev)
 	ic->ic_update_promisc = b43ac_update_promisc;
 	ic->ic_updateslot = b43ac_updateslot;
 	ic->ic_wme.wme_update = b43ac_wme_update;
+	sc->sc_ampdu_enable = ic->ic_ampdu_enable;
 	sc->sc_addba_response = ic->ic_addba_response;
 	sc->sc_addba_stop = ic->ic_addba_stop;
+	ic->ic_ampdu_enable = b43ac_ampdu_enable;
 	ic->ic_addba_response = b43ac_addba_response;
 	ic->ic_addba_stop = b43ac_addba_stop;
 
