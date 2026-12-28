@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <Autolock.h>
 #include <MediaRoster.h>
 #include <scheduler.h>
 #include <TimeSource.h>
@@ -22,6 +23,7 @@
 #include "VideoConsumer.h"
 #include "VideoProducer.h"
 #include "VideoSupplier.h"
+#include "VideoTarget.h"
 
 
 // debugging
@@ -63,8 +65,71 @@ NodeManager::NodeManager()
 	fAudioSupplier(NULL),
 	fVideoSupplier(NULL),
 	fVideoBounds(0, 0, -1, -1),
-	fPeakListener(NULL)
+	fPeakListener(NULL),
+	fModeBZeroCopyActive(0),
+	fModeBRetiredLock("modeB retired tokens"),
+	fModeBRetiredCount(0),
+	fVideoProducerLock("node manager video producer")
 {
+}
+
+
+void
+NodeManager::SetModeBVideoZeroCopyActive(bool active)
+{
+	atomic_set(&fModeBZeroCopyActive, active ? 1 : 0);
+}
+
+
+bool
+NodeManager::IsModeBVideoZeroCopyActive() const
+{
+	return atomic_get(const_cast<int32*>(&fModeBZeroCopyActive)) != 0;
+}
+
+
+void
+NodeManager::RetireModeBToken(uint32 token)
+{
+	if (token == 0)
+		return;
+	BAutolock _(fModeBRetiredLock);
+	for (uint32 i = 0; i < fModeBRetiredCount; i++) {
+		if (fModeBRetiredTokens[i] == token)
+			return;
+	}
+	if (fModeBRetiredCount < sizeof(fModeBRetiredTokens) / sizeof(fModeBRetiredTokens[0]))
+		fModeBRetiredTokens[fModeBRetiredCount++] = token;
+}
+
+
+uint32
+NodeManager::TakeRetiredModeBTokens(uint32* outTokens, uint32 maxTokens)
+{
+	if (outTokens == NULL || maxTokens == 0)
+		return 0;
+	BAutolock _(fModeBRetiredLock);
+	uint32 take = min_c(fModeBRetiredCount, maxTokens);
+	if (take == 0)
+		return 0;
+	memcpy(outTokens, fModeBRetiredTokens, take * sizeof(uint32));
+	uint32 remain = fModeBRetiredCount - take;
+	if (remain > 0) {
+		memmove(fModeBRetiredTokens, fModeBRetiredTokens + take,
+			remain * sizeof(uint32));
+	}
+	fModeBRetiredCount = remain;
+	return take;
+}
+
+
+void
+NodeManager::RequestVideoFrameRedraw()
+{
+	SetModeBVideoZeroCopyActive(false);
+	BAutolock _(fVideoProducerLock);
+	if (fVideoProducer != NULL)
+		fVideoProducer->RequestFrameRedraw();
 }
 
 
@@ -323,8 +388,14 @@ NodeManager::_SetUpVideoNodes(color_space preferredVideoFormat,
 	bool useOverlays)
 {
 	// create the video producer node
-	fVideoProducer = new VideoProducer(NULL, "MediaPlayer video out", 0,
-		this, fVideoSupplier);
+	VideoProducer* producer = new VideoProducer(NULL, "MediaPlayer video out",
+		0, this, fVideoSupplier);
+	{
+		BAutolock _(fVideoProducerLock);
+		fVideoProducer = producer;
+	}
+	if (fVideoTarget != NULL)
+		fVideoTarget->SetNodeManager(this);
 
 	// register the producer node
 	fStatus = fMediaRoster->RegisterNode(fVideoProducer);
@@ -553,10 +624,18 @@ NodeManager::_TearDownNodes(bool disconnect)
 		}
 		fVideoConnection.connected = false;
 	}
+	if (fVideoTarget != NULL)
+		fVideoTarget->SetNodeManager(NULL);
 	if (fVideoProducer) {
 		TRACE("  releasing video producer...\n");
-		fVideoProducer->Release();
-		fVideoProducer = NULL;
+		VideoProducer* producer = NULL;
+		{
+			BAutolock _(fVideoProducerLock);
+			producer = fVideoProducer;
+			fVideoProducer = NULL;
+		}
+		if (producer != NULL)
+			producer->Release();
 	}
 	if (fVideoConsumer) {
 		TRACE("  releasing video consumer...\n");

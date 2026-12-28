@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include <Autolock.h>
+#include <VideoOverlayIO.h>
 
 #include "VideoTrackSupplier.h"
 
@@ -38,7 +39,7 @@ ProxyVideoSupplier::Format() const
 status_t
 ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 	const media_raw_video_format& format, bool forceGeneration,
-	bool& wasCached)
+	bool& wasCached, renku_video_overlay_io* overlayInfo)
 {
 	bigtime_t now = system_time();
 
@@ -47,7 +48,9 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 	if (fSupplier == NULL)
 		return B_NO_INIT;
 
-	if (fSupplier->CurrentFrame() == startFrame + 1) {
+	bool forceDecode = overlayInfo != NULL
+		&& (overlayInfo->req_flags & RENKU_VIDEO_OVERLAY_REQ_FORCE_DECODE) != 0;
+	if (!forceDecode && fSupplier->CurrentFrame() == startFrame + 1) {
 		wasCached = true;
 		return B_OK;
 	}
@@ -55,7 +58,7 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 	wasCached = false;
 	status_t ret = B_OK;
 	bigtime_t performanceTime = 0;
-	if (fSupplier->CurrentFrame() != startFrame) {
+	if (forceDecode || fSupplier->CurrentFrame() != startFrame) {
 		int64 frame = startFrame;
 		ret = fSupplier->SeekToFrame(&frame);
 		if (ret != B_OK)
@@ -68,14 +71,15 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 			return B_TIMED_OUT;
 		while (frame < startFrame) {
 			ret = fSupplier->ReadFrame(buffer, &performanceTime, format,
-				wasCached);
+				wasCached, NULL);
 			if (ret != B_OK)
 				return ret;
 			frame++;
 		}
 	}
 
-	ret = fSupplier->ReadFrame(buffer, &performanceTime, format, wasCached);
+	ret = fSupplier->ReadFrame(buffer, &performanceTime, format, wasCached,
+		overlayInfo);
 
 	fProcessingLatency = system_time() - now;
 
