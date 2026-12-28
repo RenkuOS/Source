@@ -579,20 +579,23 @@ VideoProducer::_HandleStart(bigtime_t performanceTime)
 	fFrameBase = 0;
 	fPerformanceTimeBase = performanceTime;
 
-	fFrameSync = create_sem(0, "frame synchronization");
-	if (fFrameSync < B_OK)
+	sem_id sem = create_sem(0, "frame synchronization");
+	if (sem < B_OK)
 		return;
 
 	fThread = spawn_thread(_FrameGeneratorThreadEntry, "frame generator",
 		B_NORMAL_PRIORITY, this);
 	if (fThread < B_OK) {
-		delete_sem(fFrameSync);
-		fFrameSync = -1;
+		delete_sem(sem);
 		return;
 	}
 
+	{
+		BAutolock _(fFrameSyncLock);
+		fFrameSync = sem;
+		fRunning = true;
+	}
 	resume_thread(fThread);
-	fRunning = true;
 	return;
 }
 
@@ -800,9 +803,19 @@ VideoProducer::_FrameGeneratorThread()
 					err = fSupplier->FillBuffer(playlistFrame,
 						buffer->Data(), fConnectedFormat, forceSendingBuffer,
 						wasCached, &overlayIo);
+					for (uint32 i = 0; i < overlayIo.in_release_count
+						&& i < RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS; i++) {
+						fManager->RetireModeBToken(
+							overlayIo.in_release_tokens[i]);
+					}
+					overlayIo.in_release_count = 0;
 					renku_video_overlay_pack_reserved(
 						h->u.raw_video._reserved_,
 						(err == B_OK && !wasCached) ? &overlayIo : NULL);
+					if (err != B_OK && overlayIo.out_scanout_token != 0) {
+						fManager->RetireModeBToken(overlayIo.out_scanout_token);
+						overlayIo.out_scanout_token = 0;
+					}
 					if (err == B_TIMED_OUT) {
 						// Don't send the buffer if there was insufficient
 						// time for rendering, this will leave the last

@@ -97,6 +97,34 @@ renku_video_overlay_unpack_reserved(const renku_overlay_u32_t reserved[8],
 	return 1;
 }
 
+static inline int
+renku_video_overlay_should_clear_on_fallback(int can_mode_b,
+	int apply_succeeded)
+{
+	/* Keep a successfully registered Mode-B overlay armed while waiting for
+	 * app_server's compositor to promote it asynchronously on the next frame;
+	 * clearing it immediately on active == false tears down the overlay before
+	 * promotion can occur. */
+	return (can_mode_b != 0 && apply_succeeded != 0) ? 0 : 1;
+}
+
+static inline void
+renku_video_overlay_init_discard_io(struct renku_video_overlay_io* io,
+	renku_overlay_u32_t release_token)
+{
+	if (io == NULL)
+		return;
+	memset(io, 0, sizeof(*io));
+	io->magic = (renku_overlay_u32_t)RENKU_VIDEO_OVERLAY_MAGIC;
+	io->req_flags = (renku_overlay_u32_t)(
+		RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT
+		| RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY);
+	if (release_token != 0) {
+		io->in_release_count = 1;
+		io->in_release_tokens[0] = release_token;
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif

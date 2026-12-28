@@ -300,6 +300,8 @@ void
 NodeManager::SetVideoTarget(VideoTarget* videoTarget)
 {
 	if (videoTarget != fVideoTarget) {
+		if (fVideoTarget != NULL)
+			fVideoTarget->SetNodeManager(NULL);
 		fVideoTarget = videoTarget;
 		if (fVideoConsumer)
 			fVideoConsumer->SetTarget(fVideoTarget);
@@ -626,6 +628,11 @@ NodeManager::_TearDownNodes(bool disconnect)
 	}
 	if (fVideoTarget != NULL)
 		fVideoTarget->SetNodeManager(NULL);
+	SetModeBVideoZeroCopyActive(false);
+	{
+		BAutolock _(fModeBRetiredLock);
+		fModeBRetiredCount = 0;
+	}
 	if (fVideoProducer) {
 		TRACE("  releasing video producer...\n");
 		VideoProducer* producer = NULL;

@@ -71,7 +71,9 @@ private:
 			void				_SetOverlayMode(bool overlayMode);
 			void				_LayoutSubtitle();
 			void				_ClearModeBOverlay(
-									bool requestRedrawIfPaused = false);
+									bool requestRedrawIfPaused = false,
+									bool looperLocked = false);
+			void				_RetireModeBToken(uint32 token);
 			bool				_ApplyModeBOverlayLocked(BWindow* window,
 									uint32 token, uint32 srcWidth,
 									uint32 srcHeight, bool* outActive);
@@ -106,7 +108,7 @@ private:
 			int32				fModeBOverlaySet;
 			int32				fModeBOverlayActive;
 			int32				fModeBZeroCopyActive;
-			bool				fLastFrameSkippedCpuCopy;
+			int32				fLastFrameSkippedCpuCopy;
 			uint32				fLastModeBToken;
 			uint32				fLastModeBSrcWidth;
 			uint32				fLastModeBSrcHeight;

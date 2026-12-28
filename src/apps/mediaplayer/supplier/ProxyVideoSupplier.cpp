@@ -64,17 +64,81 @@ ProxyVideoSupplier::FillBuffer(int64 startFrame, void* buffer,
 		if (ret != B_OK)
 			return ret;
 		// Read frames until we reach the frame before the one we want to read.
-		// But don't do it for more than 5 frames, or we will take too much
-		// time. Doing it this way will still catch up to the next keyframe
-		// eventually (we may return the wrong frames until the next keyframe).
-		if (!forceGeneration && startFrame - frame > 5)
+		// But don't do it for too many frames, or we will take too much
+		// time. When hardware zero-copy catch-up is available (discarding
+		// intermediate CPU copies), allow a slightly larger catch-up window so
+		// brief startup/seek hitches converge instead of stalling until the
+		// next keyframe.
+		const int64 kSoftwareCatchUpFrames = 5;
+		bool allowZeroCopyCatchUp = overlayInfo != NULL
+			&& (overlayInfo->req_flags
+				& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
+		const int64 kMaxCatchUpFrames = allowZeroCopyCatchUp ? 12
+			: kSoftwareCatchUpFrames;
+		if (!forceGeneration && startFrame - frame > kMaxCatchUpFrames)
 			return B_TIMED_OUT;
+		renku_overlay_u32_t pendingRelease = 0;
+		bool firstStep = true;
 		while (frame < startFrame) {
+			renku_video_overlay_io discardIo;
+			renku_video_overlay_io* stepOverlay = NULL;
+			if (overlayInfo != NULL) {
+				renku_video_overlay_init_discard_io(&discardIo, pendingRelease);
+				if (firstStep && overlayInfo->in_release_count > 0) {
+					uint32 count = overlayInfo->in_release_count;
+					if (count > RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS)
+						count = RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS;
+					memcpy(discardIo.in_release_tokens,
+						overlayInfo->in_release_tokens,
+						count * sizeof(renku_overlay_u32_t));
+					discardIo.in_release_count = count;
+					overlayInfo->in_release_count = 0;
+				}
+				stepOverlay = &discardIo;
+			}
 			ret = fSupplier->ReadFrame(buffer, &performanceTime, format,
-				wasCached, NULL);
-			if (ret != B_OK)
+				wasCached, stepOverlay);
+			if (stepOverlay != NULL) {
+				if (stepOverlay->in_release_count > 0) {
+					for (uint32 i = 0; i < stepOverlay->in_release_count
+						&& overlayInfo->in_release_count
+							< RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS; i++) {
+						overlayInfo->in_release_tokens[
+							overlayInfo->in_release_count++]
+							= stepOverlay->in_release_tokens[i];
+					}
+				}
+				pendingRelease = stepOverlay->out_scanout_token;
+			}
+			if (ret != B_OK) {
+				if (overlayInfo != NULL && pendingRelease != 0
+					&& overlayInfo->in_release_count
+						< RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS) {
+					overlayInfo->in_release_tokens[
+						overlayInfo->in_release_count++] = pendingRelease;
+				}
 				return ret;
+			}
 			frame++;
+			if (firstStep && !forceGeneration && stepOverlay != NULL
+				&& (stepOverlay->out_flags
+					& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) == 0
+				&& startFrame - frame > kSoftwareCatchUpFrames) {
+				if (pendingRelease != 0
+					&& overlayInfo->in_release_count
+						< RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS) {
+					overlayInfo->in_release_tokens[
+						overlayInfo->in_release_count++] = pendingRelease;
+				}
+				return B_TIMED_OUT;
+			}
+			firstStep = false;
+		}
+		if (overlayInfo != NULL && pendingRelease != 0
+			&& overlayInfo->in_release_count
+				< RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS) {
+			overlayInfo->in_release_tokens[overlayInfo->in_release_count++]
+				= pendingRelease;
 		}
 	}
 
