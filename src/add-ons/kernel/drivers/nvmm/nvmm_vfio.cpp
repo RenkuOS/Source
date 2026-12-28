@@ -12,7 +12,6 @@
 
 #include <debug.h>
 #include <frame_buffer_console.h>
-#include <graphics/venus/venus_kdl_scanout.h>
 #include <kernel.h>
 #include <lock.h>
 #include <team.h>
@@ -27,6 +26,7 @@ extern "C" {
 #include "nvmm_pt.h"
 #include "nvmm_dma_recovery.h"
 #include "nvmm_igd_display.h"
+#include "nvmm_kdl_fb.h"
 #include "nvmm_irqchip.h"
 #include "nvmm_vtd_logic.h"
 }
@@ -2245,7 +2245,7 @@ nvmm_pt_pci_kdl_fb(struct nvmm_machine *mach,
 
 	const struct nvmm_pt_bar_desc *bar = &device->bars[args->bar_index];
 	uint64_t map_size = 0;
-	if (!venus_kdl_validate_bar_fb(args->bar_index, bar->hpa, bar->size,
+	if (!nvmm_pt_validate_kdl_bar_fb(args->bar_index, bar->hpa, bar->size,
 			(bar->flags & NVMM_PT_BAR_IO) != 0,
 			(bar->flags & NVMM_PT_BAR_PREFETCH) != 0,
 			args->bar_offset, args->width, args->height, args->stride,
