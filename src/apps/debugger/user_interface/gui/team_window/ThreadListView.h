@@ -50,10 +50,12 @@ private:
 	virtual	void				TableSelectionChanged(Table* table);
 
 			void				_Init();
+			void				_SelectMainThread();
 
 private:
 			Team*				fTeam;
 			Thread*				fThread;
+			bool				fHadSelection;
 			Table*				fThreadsTable;
 			ThreadsTableModel*	fThreadsTableModel;
 			Listener*			fListener;

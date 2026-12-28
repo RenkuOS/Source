@@ -208,6 +208,7 @@ ThreadListView::ThreadListView(Team* team, Listener* listener)
 	BGroupView(B_VERTICAL),
 	fTeam(team),
 	fThread(NULL),
+	fHadSelection(false),
 	fThreadsTable(NULL),
 	fThreadsTableModel(NULL),
 	fListener(listener)
@@ -259,6 +260,7 @@ ThreadListView::SetThread(Thread* thread)
 	fThread = thread;
 
 	if (fThread != NULL) {
+		fHadSelection = true;
 		fThread->AcquireReference();
 
 		for (int32 i = 0; Thread* other = fThreadsTableModel->ThreadAt(i);
@@ -285,6 +287,7 @@ ThreadListView::MessageReceived(BMessage* message)
 				threadID = -1;
 
 			fThreadsTableModel->Update(threadID);
+			_SelectMainThread();
 			break;
 		}
 		default:
@@ -355,8 +358,29 @@ ThreadListView::TableSelectionChanged(Table* table)
 	Thread* thread = NULL;
 	TableSelectionModel* selectionModel = table->SelectionModel();
 	thread = fThreadsTableModel->ThreadAt(selectionModel->RowAt(0));
+	if (thread != NULL)
+		fHadSelection = true;
 
 	fListener->ThreadSelectionChanged(thread);
+}
+
+
+/*!	Selects the team's main thread, unless a thread has been selected before.
+	Without a thread there is nothing to pause or to step.
+*/
+void
+ThreadListView::_SelectMainThread()
+{
+	if (fHadSelection || fListener == NULL)
+		return;
+
+	for (int32 i = 0; Thread* thread = fThreadsTableModel->ThreadAt(i); i++) {
+		if (thread->IsMainThread()) {
+			// The listener calls SetThread(), which selects the row.
+			fListener->ThreadSelectionChanged(thread);
+			return;
+		}
+	}
 }
 
 
