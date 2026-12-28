@@ -101,6 +101,9 @@ struct window_transform_spec {
 status_t set_window_transforms(const window_transform_spec* specs,
 	int32 count, uint32 durationMs = 0);
 
+// RenkuOS: macOS-style elastic rubber-band bounce at workspace boundary.
+status_t bounce_workspace_edge(int32 deltaX, int32 deltaY);
+
 }	// namespace BPrivate
 
 

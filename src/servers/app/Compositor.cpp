@@ -2238,6 +2238,7 @@ Compositor::StartWorkspaceTransition(int32 fromIndex, int32 toIndex,
 		} else {
 			delete[] fWorkspaceTransition.fromPixels;
 			fWorkspaceTransition.active = true;
+			fWorkspaceTransition.bouncing = false;
 			// Anchored on first rendered frame so mode switches do not eat duration.
 			fWorkspaceTransition.startTime = 0;
 			fWorkspaceTransition.dirX = dir.dirX;
@@ -2293,9 +2294,39 @@ Compositor::_InvalidateFullScreen()
 
 
 void
+Compositor::StartWorkspaceBounce(int32 dirX, int32 dirY)
+{
+	int32 normX = dirX > 0 ? 1 : (dirX < 0 ? -1 : 0);
+	int32 normY = (normX == 0) ? (dirY > 0 ? 1 : (dirY < 0 ? -1 : 0)) : 0;
+	if (normX == 0 && normY == 0)
+		return;
+
+	{
+		BAutolock _(fWobbleLock);
+		if (fWorkspaceTransition.active && !fWorkspaceTransition.bouncing)
+			return;
+
+		fWorkspaceTransition.active = true;
+		fWorkspaceTransition.bouncing = true;
+		fWorkspaceTransition.startTime = 0;
+		fWorkspaceTransition.dirX = normX;
+		fWorkspaceTransition.dirY = normY;
+		fWorkspaceTransition.fromWidth = 0;
+		fWorkspaceTransition.fromHeight = 0;
+		delete[] fWorkspaceTransition.fromPixels;
+		fWorkspaceTransition.fromPixels = NULL;
+		fWorkspaceTransition.fromSize = 0;
+	}
+
+	_ScheduleFrame();
+}
+
+
+void
 Compositor::_ClearWorkspaceTransition()
 {
 	fWorkspaceTransition.active = false;
+	fWorkspaceTransition.bouncing = false;
 	fWorkspaceTransition.startTime = 0;
 	fWorkspaceTransition.fromWidth = 0;
 	fWorkspaceTransition.fromHeight = 0;
@@ -2316,9 +2347,11 @@ Compositor::_StepWorkspaceTransition(bigtime_t now, BRegion& damage)
 
 	damage.Include(fDesktop->VirtualScreen().Frame());
 
+	bigtime_t duration = fWorkspaceTransition.bouncing
+		? BPrivate::WorkspaceSlideSolver::kBounceDurationUs
+		: BPrivate::WorkspaceSlideSolver::kSlideDurationUs;
 	if (fWorkspaceTransition.startTime != 0
-		&& now - fWorkspaceTransition.startTime
-			>= BPrivate::WorkspaceSlideSolver::kSlideDurationUs) {
+		&& now - fWorkspaceTransition.startTime >= duration) {
 		_ClearWorkspaceTransition();
 		return false;
 	}
@@ -2414,8 +2447,10 @@ Compositor::_BlitWorkspaceTransition(RenderingBuffer* target)
 		fWorkspaceTransition.startTime = system_time();
 
 	bigtime_t elapsed = system_time() - fWorkspaceTransition.startTime;
-	BPrivate::WorkspaceSlideFrame frame
-		= BPrivate::WorkspaceSlideSolver::EvaluateSlide(elapsed,
+	BPrivate::WorkspaceSlideFrame frame = fWorkspaceTransition.bouncing
+		? BPrivate::WorkspaceSlideSolver::EvaluateBounce(elapsed,
+			fWorkspaceTransition.dirX, fWorkspaceTransition.dirY)
+		: BPrivate::WorkspaceSlideSolver::EvaluateSlide(elapsed,
 			width, height, fWorkspaceTransition.dirX,
 			fWorkspaceTransition.dirY);
 	if (frame.finished)
@@ -2444,6 +2479,44 @@ Compositor::_BlitWorkspaceTransition(RenderingBuffer* target)
 
 	// #0B0E14 in little-endian B_RGBA32 (B=0x14, G=0x0E, R=0x0B, A=0xFF)
 	static const uint32 kGutterPixel = 0xFF0B0E14U;
+	if (fWorkspaceTransition.bouncing) {
+		BPrivate::WorkspaceSpan spanX
+			= BPrivate::WorkspaceSlideSolver::ClipSpan(
+				width, width, frame.fromOffsetX);
+		BPrivate::WorkspaceSpan spanY
+			= BPrivate::WorkspaceSlideSolver::ClipSpan(
+				height, height, frame.fromOffsetY);
+
+		for (int32 y = 0; y < height; y++) {
+			uint32* dstRow = (uint32*)(dstBits + (size_t)y * dstBpr);
+			if (y < spanY.dstStart || y >= spanY.dstStart + spanY.count) {
+				for (int32 x = 0; x < width; x++)
+					dstRow[x] = kGutterPixel;
+				continue;
+			}
+
+			for (int32 x = 0; x < spanX.dstStart; x++)
+				dstRow[x] = kGutterPixel;
+
+			if (spanX.count > 0) {
+				const uint32* srcRow = (const uint32*)(liveBits
+					+ (size_t)(spanY.srcStart + (y - spanY.dstStart))
+						* rowBytes);
+				memcpy(dstRow + spanX.dstStart, srcRow + spanX.srcStart,
+					(size_t)spanX.count * 4);
+			}
+
+			int32 rightStart = spanX.dstStart + spanX.count;
+			for (int32 x = rightStart; x < width; x++)
+				dstRow[x] = kGutterPixel;
+
+			if (spanX.dstStart > 0 && spanX.count > 0)
+				darken_edge_span(dstRow, width, spanX.dstStart, true);
+			if (rightStart < width && spanX.count > 0)
+				darken_edge_span(dstRow, width, rightStart, false);
+		}
+		return;
+	}
 
 	if (fWorkspaceTransition.fromWidth != width
 		|| fWorkspaceTransition.fromHeight != height) {

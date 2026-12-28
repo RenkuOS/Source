@@ -4276,6 +4276,19 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 		}
+		case AS_BOUNCE_WORKSPACE_EDGE:
+		{
+			int32 deltaX = 0;
+			int32 deltaY = 0;
+			status_t status = B_BAD_VALUE;
+			if (link.Read<int32>(&deltaX) == B_OK
+				&& link.Read<int32>(&deltaY) == B_OK) {
+				status = fDesktop->BounceWorkspaceEdge(deltaX, deltaY);
+			}
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
 		case AS_GET_COMPOSITED_LAMP_EFFECT:
 		{
 			DesktopSettings settings(fDesktop);

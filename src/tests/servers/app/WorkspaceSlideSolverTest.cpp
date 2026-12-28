@@ -48,6 +48,27 @@ CheckTrue(const char* label, bool cond)
 }
 
 static void
+TestComputeStepLinearAndVertical()
+{
+	// Single-row 4x1 grid
+	CheckInt("4x1 left at 0", WorkspaceSlideSolver::ComputeNextIndex(4, 1, 0, -1, 0), -1);
+	CheckInt("4x1 right -> 1", WorkspaceSlideSolver::ComputeNextIndex(4, 1, 0, 1, 0), 1);
+	CheckInt("4x1 right at 3", WorkspaceSlideSolver::ComputeNextIndex(4, 1, 3, 1, 0), -1);
+	CheckInt("4x1 left -> 2", WorkspaceSlideSolver::ComputeNextIndex(4, 1, 3, -1, 0), 2);
+
+	// Default 2x2 grid: Ctrl+Left/Right and horizontal trackpad swipes traverse all 4 spaces
+	CheckInt("2x2 right 1 -> 2", WorkspaceSlideSolver::ComputeNextIndex(2, 2, 1, 1, 0), 2);
+	CheckInt("2x2 left 2 -> 1", WorkspaceSlideSolver::ComputeNextIndex(2, 2, 2, -1, 0), 1);
+	CheckInt("2x2 down 0 -> 2", WorkspaceSlideSolver::ComputeNextIndex(2, 2, 0, 0, 1), 2);
+	CheckInt("2x2 up 2 -> 0", WorkspaceSlideSolver::ComputeNextIndex(2, 2, 2, 0, -1), 0);
+	CheckInt("2x2 up at 0", WorkspaceSlideSolver::ComputeNextIndex(2, 2, 0, 0, -1), -1);
+
+	// Invalid grids
+	CheckInt("invalid cols", WorkspaceSlideSolver::ComputeNextIndex(0, 1, 0, 1, 0), -1);
+	CheckInt("invalid current", WorkspaceSlideSolver::ComputeNextIndex(2, 2, 4, -1, 0), -1);
+}
+
+static void
 TestSlideDirectionAndEasing()
 {
 	WorkspaceSlideDirection d = WorkspaceSlideSolver::ComputeSlideDirection(4, 1, 0, 1);
@@ -82,6 +103,25 @@ TestSlideDirectionAndEasing()
 }
 
 static void
+TestElasticBoundaryBounce()
+{
+	WorkspaceSlideFrame b0 = WorkspaceSlideSolver::EvaluateBounce(0, -1, 0);
+	CheckBool("bounce t=0 finished", b0.finished, false);
+	CheckBool("bounce t=0 flag", b0.bouncing, true);
+	CheckInt("bounce t=0 dx", b0.fromOffsetX, 0);
+
+	WorkspaceSlideFrame bPeak = WorkspaceSlideSolver::EvaluateBounce(70000, -1, 0);
+	CheckBool("bounce peak finished", bPeak.finished, false);
+	CheckTrue("bounce peak pushes right on left edge",
+		bPeak.fromOffsetX >= 25 && bPeak.fromOffsetX <= WorkspaceSlideSolver::kBouncePeakPixels);
+
+	WorkspaceSlideFrame bEnd = WorkspaceSlideSolver::EvaluateBounce(
+		WorkspaceSlideSolver::kBounceDurationUs, -1, 0);
+	CheckBool("bounce end finished", bEnd.finished, true);
+	CheckInt("bounce end dx", bEnd.fromOffsetX, 0);
+}
+
+static void
 TestSpanClampingHandlesMixedResolutions()
 {
 	// Outgoing 2048 shifted by -1100 on a 2880-wide target
@@ -104,7 +144,9 @@ TestSpanClampingHandlesMixedResolutions()
 int
 main()
 {
+	TestComputeStepLinearAndVertical();
 	TestSlideDirectionAndEasing();
+	TestElasticBoundaryBounce();
 	TestSpanClampingHandlesMixedResolutions();
 
 	if (sFailures > 0) {

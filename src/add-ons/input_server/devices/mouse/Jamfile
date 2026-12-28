@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src add-ons input_server devices mouse ;
 
-UsePrivateHeaders app input shared ;
+UsePrivateHeaders app input interface shared ;
 
 Addon <input>mouse :
 	MouseInputDevice.cpp

@@ -2,8 +2,9 @@
  * Copyright 2026, RenkuOS Contributors.
  * SPDX-License-Identifier: MIT
  *
- * Pure, header-only C++98 workspace slide geometry solver shared by
- * app_server (Compositor / Desktop) and host unit tests.
+ * Pure, header-only C++98 macOS-style workspace slide and elastic boundary
+ * bounce solver shared by app_server (Compositor / Desktop), input_server
+ * (MouseInputDevice), and host unit tests.
  */
 #ifndef _RENKU_WORKSPACE_SLIDE_SOLVER_H
 #define _RENKU_WORKSPACE_SLIDE_SOLVER_H
@@ -21,6 +22,7 @@ struct WorkspaceSlideFrame {
 	int32_t	toOffsetX;
 	int32_t	toOffsetY;
 	float	progress;
+	bool	bouncing;
 	bool	finished;
 };
 
@@ -40,8 +42,48 @@ class WorkspaceSlideSolver {
 public:
 	enum {
 		kSlideDurationUs = 280000,
-		kGutterPixels = 24
+		kBounceDurationUs = 200000,
+		kGutterPixels = 24,
+		kBouncePeakPixels = 52,
+		kMaxWorkspaces = 32
 	};
+
+	/*! Computes the target workspace index when stepping from \a current by
+		(\a deltaX, \a deltaY) on a \a columns x \a rows grid.
+		Horizontal steps traverse workspaces linearly across rows (0..total-1)
+		so Ctrl+Left/Right and horizontal trackpad swipes can reach every
+		workspace even on multi-row grids (e.g. default 2x2). Returns -1
+		when already at the boundary (caller should trigger an edge bounce).
+	*/
+	static int32_t ComputeNextIndex(int32_t columns, int32_t rows,
+		int32_t current, int32_t deltaX, int32_t deltaY)
+	{
+		if (columns <= 0 || rows <= 0 || columns > kMaxWorkspaces
+			|| rows > kMaxWorkspaces) {
+			return -1;
+		}
+		int32_t total = columns * rows;
+		if (total <= 0 || total > kMaxWorkspaces
+			|| current < 0 || current >= total) {
+			return -1;
+		}
+
+		if (deltaX != 0) {
+			int32_t step = deltaX > 0 ? 1 : -1;
+			int32_t candidate = current + step;
+			if (candidate < 0 || candidate >= total)
+				return -1;
+			return candidate;
+		}
+		if (deltaY != 0) {
+			int32_t step = deltaY > 0 ? 1 : -1;
+			int32_t candidate = current + step * columns;
+			if (candidate < 0 || candidate >= total)
+				return -1;
+			return candidate;
+		}
+		return -1;
+	}
 
 	/*! Computes unit slide direction (dirX, dirY) for moving from
 		\a fromIndex to \a toIndex. +1 means incoming glides in from right/bottom
@@ -77,6 +119,7 @@ public:
 		int32_t screenW, int32_t screenH, int32_t dirX, int32_t dirY)
 	{
 		WorkspaceSlideFrame f;
+		f.bouncing = false;
 		if (elapsedUs < 0)
 			elapsedUs = 0;
 
@@ -105,6 +148,38 @@ public:
 		f.fromOffsetY = -dirY * travelY;
 		f.toOffsetX = dirX * (spanX - travelX);
 		f.toOffsetY = dirY * (spanY - travelY);
+		return f;
+	}
+
+	/*! Evaluates damped sinusoidal elastic boundary rubber-band bounce. */
+	static WorkspaceSlideFrame EvaluateBounce(int64_t elapsedUs,
+		int32_t dirX, int32_t dirY)
+	{
+		WorkspaceSlideFrame f;
+		f.bouncing = true;
+		f.toOffsetX = 0;
+		f.toOffsetY = 0;
+		if (elapsedUs < 0)
+			elapsedUs = 0;
+
+		if (elapsedUs >= kBounceDurationUs) {
+			f.progress = 1.0f;
+			f.finished = true;
+			f.fromOffsetX = 0;
+			f.fromOffsetY = 0;
+			return f;
+		}
+
+		float u = (float)elapsedUs / (float)kBounceDurationUs;
+		const float kPi = 3.14159265f;
+		float wave = sinf(kPi * u) * (1.0f - 0.35f * u)
+			* (float)kBouncePeakPixels;
+		int32_t shift = (int32_t)floorf(wave + 0.5f);
+
+		f.progress = u;
+		f.finished = false;
+		f.fromOffsetX = -dirX * shift;
+		f.fromOffsetY = -dirY * shift;
 		return f;
 	}
 

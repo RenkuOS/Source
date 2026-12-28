@@ -36,6 +36,8 @@
 #include <ServerProtocol.h>
 #include <String.h>
 #include <View.h>
+#include <WindowInfo.h>
+#include <WorkspaceSlideSolver.h>
 
 #include <kb_mouse_settings.h>
 #include <keyboard_mouse_driver.h>
@@ -110,43 +112,35 @@ SwitchWorkspaceOnAppServer(int32 deltaX, int32 deltaY)
 		}
 	}
 
+	// Route horizontal trackpad swipes into Mission Control when open so
+	// spaces glide fluidly inside the Exposé view.
+	if (deltaX != 0 && be_roster != NULL
+		&& be_roster->IsRunning("application/x-vnd.RenkuOS-MissionControl")) {
+		BMessenger mc("application/x-vnd.RenkuOS-MissionControl");
+		if (mc.IsValid()) {
+			BMessage swipeMsg('MCsw');
+			swipeMsg.AddInt32("dx", deltaX);
+			swipeMsg.AddInt32("dy", deltaY);
+			if (mc.SendMessage(&swipeMsg, (BHandler*)NULL, 250000) == B_OK)
+				return;
+		}
+	}
+
 	int32 total = columns * rows;
 	int32 current = current_workspace();
 	if (current < 0 || current >= total)
 		return;
 
-	int32 next = current;
-	if (deltaX != 0 && columns == 1 && rows > 1) {
-		// In a single-column vertical workspace grid, map horizontal 4-finger
-		// swipes to row movement so left/right gestures remain useful.
-		int32 nextRow = current + deltaX;
-		if (nextRow < 0)
-			nextRow = 0;
-		else if (nextRow >= rows)
-			nextRow = rows - 1;
-		next = nextRow;
-	} else {
-		int32 nextColumn = current % columns + deltaX;
-		if (nextColumn >= columns)
-			nextColumn = columns - 1;
-		else if (nextColumn < 0)
-			nextColumn = 0;
-
-		int32 nextRow = current / columns + deltaY;
-		if (nextRow >= rows)
-			nextRow = rows - 1;
-		else if (nextRow < 0)
-			nextRow = 0;
-
-		next = nextColumn + nextRow * columns;
-	}
-
-	if (next != current) {
+	int32 next = BPrivate::WorkspaceSlideSolver::ComputeNextIndex(
+		columns, rows, current, deltaX, deltaY);
+	if (next >= 0) {
 		BPrivate::AppServerLink activateLink;
 		activateLink.StartMessage(AS_ACTIVATE_WORKSPACE);
 		activateLink.Attach<int32>(next);
 		activateLink.Attach<bool>(false);
 		activateLink.Flush();
+	} else if (deltaX != 0 || deltaY != 0) {
+		BPrivate::bounce_workspace_edge(deltaX, deltaY);
 	}
 }
 
