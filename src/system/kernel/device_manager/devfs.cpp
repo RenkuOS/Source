@@ -1995,6 +1995,9 @@ devfs_write_stat(fs_volume* _volume, fs_vnode* _vnode, const struct stat* stat,
 	TRACE(("devfs_write_stat: vnode %p (0x%" B_PRIdINO "), stat %p\n",
 		vnode, vnode->id, stat));
 
+	// The owner must not change between the check and the change.
+	RecursiveLocker locker(&fs->lock);
+
 	status_t status = check_write_stat_permissions(vnode->gid, vnode->uid,
 		vnode->stream.type, statMask, stat);
 	if (status != B_OK)
