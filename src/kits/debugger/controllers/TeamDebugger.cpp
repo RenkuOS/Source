@@ -970,6 +970,7 @@ TeamDebugger::MessageReceived(BMessage* message)
 		case MSG_RESET_USER_BACKGROUND_STATUS:
 		{
 			fUserInterface->NotifyBackgroundWorkStatus("Ready.");
+			fUserInterface->NotifyBackgroundWorkDone();
 			break;
 		}
 

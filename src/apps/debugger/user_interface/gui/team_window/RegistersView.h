@@ -14,6 +14,7 @@
 
 class Architecture;
 class BMenu;
+class StackTrace;
 
 
 class RegistersView : public BGroupView, private TableListener {
@@ -26,12 +27,14 @@ public:
 
 	virtual	void				MessageReceived(BMessage* message);
 
-			void				SetCpuState(CpuState* cpuState);
+			void				SetCpuState(CpuState* cpuState,
+									StackTrace* stackTrace);
 
 			void				LoadSettings(const BMessage& settings);
 			status_t			SaveSettings(BMessage& settings);
 
 private:
+			struct RegisterValue;
 			class RegisterValueColumn;
 			class RegisterTableModel;
 

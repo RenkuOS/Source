@@ -32,8 +32,10 @@ public:
 
 	static	ExpressionEvaluationWindow* Create(BHandler* fCloseTarget,
 									::Team* team,
-									UserInterfaceListener* listener);
-									// throws
+									UserInterfaceListener* listener,
+									::Thread* thread, StackFrame* frame);
+									// throws; the thread and frame, which can
+									// be NULL, are selected at first
 
 
 	virtual	void				Show();
@@ -66,8 +68,10 @@ public:
 									Value* newValue);
 
 private:
-			void	 			_Init();
+			void	 			_Init(::Thread* thread, StackFrame* frame);
 
+			void				_SelectFrame(::Thread* thread,
+									StackFrame* frame);
 			void				_HandleThreadSelectionChanged(int32 threadID);
 			void				_HandleFrameSelectionChanged(int32 index);
 

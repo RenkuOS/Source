@@ -73,6 +73,7 @@ public:
 	virtual	void				NotifyUser(const char* title,
 									const char* message,
 									user_notification_type type) = 0;
+	virtual	void				NotifyBackgroundWorkDone() {}
 	virtual	void				NotifyBackgroundWorkStatus(const char* message)
 									= 0;
 									// this is used to inform the user about

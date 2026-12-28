@@ -144,6 +144,7 @@ local sources =
 	ActionMenuItem.cpp
 	AlertWithCheckbox.cpp
 	GuiSettingsUtils.cpp
+	KeyMenuItem.cpp
 	SettingsMenu.cpp
 	SignalDispositionMenu.cpp
 	TargetAddressTableColumn.cpp

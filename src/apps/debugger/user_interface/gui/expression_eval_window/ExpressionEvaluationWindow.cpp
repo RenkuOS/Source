@@ -80,13 +80,13 @@ ExpressionEvaluationWindow::~ExpressionEvaluationWindow()
 
 ExpressionEvaluationWindow*
 ExpressionEvaluationWindow::Create(BHandler* closeTarget, ::Team* team,
-	UserInterfaceListener* listener)
+	UserInterfaceListener* listener, ::Thread* thread, StackFrame* frame)
 {
 	ExpressionEvaluationWindow* self = new ExpressionEvaluationWindow(
 		closeTarget, team, listener);
 
 	try {
-		self->_Init();
+		self->_Init(thread, frame);
 	} catch (...) {
 		delete self;
 		throw;
@@ -100,6 +100,9 @@ ExpressionEvaluationWindow::Create(BHandler* closeTarget, ::Team* team,
 void
 ExpressionEvaluationWindow::Show()
 {
+	// so that some rows and the types are visible
+	float unit = be_plain_font->Size();
+	ResizeTo(unit * 42, unit * 26);
 	CenterOnScreen();
 	BWindow::Show();
 }
@@ -254,7 +257,7 @@ ExpressionEvaluationWindow::ValueNodeWriteRequested(ValueNode* node,
 
 
 void
-ExpressionEvaluationWindow::_Init()
+ExpressionEvaluationWindow::_Init(::Thread* thread, StackFrame* frame)
 {
 	ValueNodeManager* nodeManager = new ValueNodeManager(false);
 	fExpressionInput = new BTextControl("Expression:", NULL, NULL);
@@ -276,7 +279,7 @@ ExpressionEvaluationWindow::_Init()
 			.Add(labelItem)
 			.Add(inputItem)
 		.End()
-		.Add(fVariablesView = VariablesView::Create(this, nodeManager))
+		.Add(fVariablesView = VariablesView::Create(this, nodeManager), 4.0f)
 		.AddGroup(B_HORIZONTAL, 4.0f)
 			.AddGlue()
 			.Add((fCloseButton = new BButton("Close",
@@ -287,6 +290,8 @@ ExpressionEvaluationWindow::_Init()
 
 	fCloseButton->SetTarget(this);
 	fEvaluateButton->SetTarget(this);
+	fExpressionInput->SetMessage(new BMessage(MSG_EVALUATE_EXPRESSION));
+	fExpressionInput->SetTarget(this);
 	fExpressionInput->TextView()->MakeFocus(true);
 
 	fThreadList->Menu()->SetLabelFromMarked(true);
@@ -298,8 +303,43 @@ ExpressionEvaluationWindow::_Init()
 			new BMessage(MSG_FRAME_SELECTION_CHANGED)));
 
 	_UpdateThreadList();
+	if (thread != NULL && frame != NULL)
+		_SelectFrame(thread, frame);
 
 	fFallbackLanguage = new CppLanguage();
+}
+
+
+void
+ExpressionEvaluationWindow::_SelectFrame(::Thread* thread, StackFrame* frame)
+{
+	BMenu* menu = fThreadList->Menu();
+	for (int32 i = 0; i < menu->CountItems(); i++) {
+		BMenuItem* item = menu->ItemAt(i);
+		if (item->Message()->GetInt32("thread", -1) != thread->ID())
+			continue;
+
+		if (fSelectedThread != thread) {
+			item->SetMarked(true);
+			_HandleThreadSelectionChanged(thread->ID());
+		}
+
+		AutoLocker< ::Team> teamLocker(fTeam);
+		StackTrace* stackTrace = thread->GetStackTrace();
+		if (stackTrace == NULL)
+			return;
+
+		for (int32 k = 0; k < stackTrace->CountFrames(); k++) {
+			// the first item is for none
+			BMenuItem* frameItem = fFrameList->Menu()->ItemAt(k + 1);
+			if (stackTrace->FrameAt(k) == frame && frameItem != NULL) {
+				frameItem->SetMarked(true);
+				_HandleFrameSelectionChanged(k);
+				return;
+			}
+		}
+		return;
+	}
 }
 
 
@@ -488,8 +528,10 @@ ExpressionEvaluationWindow::_UpdateThreadList()
 		}
 	}
 
-	if (fSelectedThread == NULL)
+	if (fSelectedThread == NULL) {
+		threadMenu->ItemAt(0L)->SetMarked(true);
 		frameMenu->ItemAt(0L)->SetMarked(true);
+	}
 
 }
 

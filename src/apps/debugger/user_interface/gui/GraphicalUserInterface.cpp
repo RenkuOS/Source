@@ -262,6 +262,13 @@ GraphicalUserInterface::NotifyUser(const char* title, const char* message,
 
 
 void
+GraphicalUserInterface::NotifyBackgroundWorkDone()
+{
+	fTeamWindow->BackgroundWorkDone();
+}
+
+
+void
 GraphicalUserInterface::NotifyBackgroundWorkStatus(const char* message)
 {
 	fTeamWindow->DisplayBackgroundStatus(message);
