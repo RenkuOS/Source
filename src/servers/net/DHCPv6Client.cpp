@@ -570,17 +570,20 @@ DHCPv6Client::_HandleReply(const uint8* packet, ssize_t bytes, uint32 ifIndex)
 		return B_ERROR;
 
 	if (type == kAdvertise) {
-		if (haveAddress) {
-			fLeaseAddress = leased;
-			fPreferred = preferred;
-			fValid = valid;
-			fT1 = t1;
-			fT2 = t2;
-			fHaveOffer = true;
-			if (serverIdLength > 0) {
-				memcpy(fServerId, serverId, serverIdLength);
-				fServerIdLength = serverIdLength;
-			}
+		// An Advertise without an address offers nothing to request (RFC 8415
+		// section 18.2.9). Another server may still answer.
+		if (!haveAddress)
+			return kIgnored;
+
+		fLeaseAddress = leased;
+		fPreferred = preferred;
+		fValid = valid;
+		fT1 = t1;
+		fT2 = t2;
+		fHaveOffer = true;
+		if (serverIdLength > 0) {
+			memcpy(fServerId, serverId, serverIdLength);
+			fServerIdLength = serverIdLength;
 		}
 		return kGotAdvertise;
 	}
