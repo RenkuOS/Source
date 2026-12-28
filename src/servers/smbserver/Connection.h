@@ -71,6 +71,10 @@ private:
 									WireWriter& response, uint32& statusInOut);
 			void				_HandleQueryDirectory(const uint8* body, size_t size,
 									WireWriter& response, uint32& statusInOut);
+			void				_HandleRead(const uint8* body, size_t size,
+									WireWriter& response, uint32& statusInOut);
+			void				_HandleQueryInfo(const uint8* body, size_t size,
+									WireWriter& response, uint32& statusInOut);
 
 			struct OpenFile {
 				bool		isDirectory;

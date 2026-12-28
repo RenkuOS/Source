@@ -300,11 +300,19 @@ static const uint32 NT_STATUS_NO_MORE_FILES		= 0x80000006;
 static const uint32 NT_STATUS_NOT_A_DIRECTORY		= 0xc0000103;
 static const uint32 NT_STATUS_FILE_IS_A_DIRECTORY	= 0xc00000ba;
 static const uint32 NT_STATUS_BUFFER_OVERFLOW		= 0x80000005;
+static const uint32 NT_STATUS_INFO_LENGTH_MISMATCH	= 0xc0000004;
+static const uint32 NT_STATUS_END_OF_FILE			= 0xc0000011;
 
 // query-directory information classes (subset, MS-FSCC 2.4)
 static const uint8 SMB2_FILE_BOTH_DIRECTORY_INFORMATION	= 0x03;
 static const uint8 SMB2_FILE_NAMES_INFORMATION		= 0x0c;
 static const uint8 SMB2_FILE_ID_BOTH_DIRECTORY_INFORMATION = 0x25;
+
+
+// query-info information classes (subset, MS-FSCC 2.4)
+static const uint8 SMB2_FILE_BASIC_INFORMATION		= 0x04;
+static const uint8 SMB2_FILE_STANDARD_INFORMATION	= 0x05;
+static const uint8 SMB2_FILE_ALL_INFORMATION		= 0x12;
 
 // create dispositions (MS-SMB2 2.2.13)
 static const uint32 SMB2_FILE_OPEN			= 1;

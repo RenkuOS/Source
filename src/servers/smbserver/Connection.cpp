@@ -441,6 +441,172 @@ Connection::_HandleClose(const uint8* body, size_t size, WireWriter& response,
 }
 
 
+
+// MARK: read
+
+void
+Connection::_HandleRead(const uint8* body, size_t size, WireWriter& response,
+	uint32& statusInOut)
+{
+	statusInOut = NT_STATUS_INVALID_PARAMETER;
+	// MS-SMB2 2.2.19: the fixed part is 48 bytes
+	if (size < 48)
+		return;
+
+	uint32 length = get_le32(body + 4);
+	uint64 offset = get_le64(body + 8);
+	uint64 volatileId = get_le64(body + 24);
+		// file id pair at 16..31, volatile half at 24
+
+	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
+	if (it == fOpenFiles.end())
+		return;
+	OpenFile& open = it->second;
+	if (open.isDirectory) {
+		statusInOut = NT_STATUS_FILE_IS_A_DIRECTORY;
+		return;
+	}
+
+	// never return more than NEGOTIATE advertised as MaxReadSize: the
+	// client sizes its receive expectations by what was offered, and
+	// oversized answers also multiply inside compounded frames
+	if (length > 65536)
+		length = 65536;
+
+	uint8* buffer = (uint8*)malloc(length == 0 ? 1 : length);
+	if (buffer == NULL) {
+		statusInOut = NT_STATUS_INSUFFICIENT_RESOURCES;
+		return;
+	}
+	ssize_t bytesRead = pread(open.fileFd, buffer, length, (off_t)offset);
+	if (bytesRead < 0) {
+		free(buffer);
+		if ((uint64)lseek(open.fileFd, 0, SEEK_END) <= offset)
+			statusInOut = NT_STATUS_END_OF_FILE;
+		else
+			statusInOut = NT_STATUS_INVALID_PARAMETER;
+		return;
+	}
+	if (bytesRead == 0 && length > 0) {
+		free(buffer);
+		statusInOut = NT_STATUS_END_OF_FILE;
+		return;
+	}
+
+	statusInOut = NT_STATUS_SUCCESS;
+
+	// MS-SMB2 2.2.20: structure size 17, data offset measured from the
+	// header start -- 64 header + 16 fixed response bytes
+	response.Put16(17);
+	response.Put8(SMB2_HEADER_SIZE + 16);
+	response.Put8(0); // reserved
+	response.Put32((uint32)bytesRead);
+	response.Put32(0); // data remaining
+	response.Put32(0); // reserved2
+	response.Put(buffer, (size_t)bytesRead);
+	free(buffer);
+}
+
+
+// MARK: query info
+
+void
+Connection::_HandleQueryInfo(const uint8* body, size_t size,
+	WireWriter& response, uint32& statusInOut)
+{
+	statusInOut = NT_STATUS_INVALID_PARAMETER;
+	if (size < 40)
+		return;
+
+	uint8 infoType = body[2];
+	uint8 infoClass = body[3];
+	uint32 outputBufferLength = get_le32(body + 4);
+	uint64 volatileId = get_le64(body + 32);
+		// file id pair at 24..39
+
+	if (infoType != 0x01) { // file information; volume/security later
+		statusInOut = NT_STATUS_NOT_SUPPORTED;
+		return;
+	}
+
+	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
+	if (it == fOpenFiles.end())
+		return;
+	OpenFile& open = it->second;
+
+	struct stat st;
+	if (stat(open.absolutePath.String(), &st) != 0) {
+		statusInOut = NT_STATUS_OBJECT_NAME_NOT_FOUND;
+		return;
+	}
+	const char* leaf = strrchr(open.absolutePath.String(), '/');
+	leaf = leaf != NULL ? leaf + 1 : open.absolutePath.String();
+
+	WireWriter info;
+	size_t expected = 0;
+	if (infoClass == SMB2_FILE_BASIC_INFORMATION
+		|| infoClass == SMB2_FILE_ALL_INFORMATION) {
+		// MS-FSCC 2.4.7: four times, attributes, reserved -- 40 bytes
+		info.Put64(FileSystemBridge::UnixToNtTime(st.st_mtime));
+		info.Put64(FileSystemBridge::UnixToNtTime(st.st_atime));
+		info.Put64(FileSystemBridge::UnixToNtTime(st.st_mtime));
+		info.Put64(FileSystemBridge::UnixToNtTime(st.st_mtime));
+		info.Put32(FileSystemBridge::AttributesFor(st, leaf));
+		info.Put32(0);
+	}
+	if (infoClass == SMB2_FILE_STANDARD_INFORMATION
+		|| infoClass == SMB2_FILE_ALL_INFORMATION) {
+		// MS-FSCC 2.4.38: allocation, eof, links, delete pending,
+		// directory flag, reserved -- 24 bytes
+		info.Put64((uint64)st.st_size);
+		info.Put64((uint64)st.st_size);
+		info.Put32((uint32)st.st_nlink);
+		info.Put8(0);
+		info.Put8(S_ISDIR(st.st_mode) ? 1 : 0);
+		info.Put16(0);
+	}
+	if (infoClass == SMB2_FILE_ALL_INFORMATION) {
+		// MS-FSCC 2.4.2 continues: internal, ea, access, position, mode,
+		// alignment, name length, then the UTF-16 name itself
+		info.Put64((uint64)st.st_ino); // internal information: index number
+		info.Put32(0); // ea size
+		info.Put32(0x001f01ff); // access flags, pragmatically full
+		info.Put64(0); // current byte offset
+		info.Put32(0); // mode
+		info.Put32(0); // alignment requirement
+		std::string utf16;
+		FileSystemBridge::Utf8ToUtf16(leaf, utf16);
+		info.Put32((uint32)utf16.size());
+		info.Put((const uint8*)utf16.data(), utf16.size());
+	}
+
+	if (info.Size() == 0) {
+		statusInOut = NT_STATUS_NOT_SUPPORTED;
+		return;
+	}
+	expected = info.Size();
+	if (expected > outputBufferLength) {
+		// the honest partial-answer rules are fiddly; clients size their
+		// buffers generously in practice, so treat a short buffer as the
+		// caller's problem. INFO_LENGTH_MISMATCH rather than
+		// BUFFER_OVERFLOW because nothing was written at all -- the
+		// latter would tell the client it holds a partial answer
+		statusInOut = NT_STATUS_INFO_LENGTH_MISMATCH;
+		return;
+	}
+
+	statusInOut = NT_STATUS_SUCCESS;
+
+	response.Put16(9); // structure size
+	response.Put16((uint16)(SMB2_HEADER_SIZE + 8)); // output buffer offset
+	size_t lengthPos = response.Size();
+	response.Put32(0); // output buffer length: a u32, patched below
+	size_t blobStart = response.Size();
+	response.Put(info.Data(), info.Size());
+	response.SetAt32(lengthPos, (uint32)(response.Size() - blobStart));
+	(void)expected;
+}
+
 // MARK: query directory
 
 void
@@ -1007,6 +1173,22 @@ Connection::_HandleMessage(const uint8* message, size_t size, WireWriter& respon
 				messageId, treeId, sessionId, creditCharge);
 			_HandleClose(body, bodySize, response, closeStatus);
 			response.SetAt32(headerStart + 8, closeStatus);
+			break;
+		}
+		case SMB2_READ: {
+			uint32 readStatus = NT_STATUS_INVALID_PARAMETER;
+			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
+				messageId, treeId, sessionId, creditCharge);
+			_HandleRead(body, bodySize, response, readStatus);
+			response.SetAt32(headerStart + 8, readStatus);
+			break;
+		}
+		case SMB2_QUERY_INFO: {
+			uint32 infoStatus = NT_STATUS_INVALID_PARAMETER;
+			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
+				messageId, treeId, sessionId, creditCharge);
+			_HandleQueryInfo(body, bodySize, response, infoStatus);
+			response.SetAt32(headerStart + 8, infoStatus);
 			break;
 		}
 		case SMB2_QUERY_DIRECTORY: {
