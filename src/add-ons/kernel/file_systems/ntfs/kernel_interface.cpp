@@ -378,6 +378,8 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 	if (utils_inode_get_name(ni, path, sizeof(path)) == 0)
 		return B_NO_MEMORY;
 	node->name = strdup(strrchr(path, '/') + 1);
+	if (node->name == NULL)
+		return B_NO_MEMORY;
 
 	if (publish) {
 		status_t status = publish_vnode(_volume, node->inode, node, &gNtfsVnodeOps, node->mode, 0);
@@ -687,10 +689,6 @@ fs_lookup(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		*_vnodeID = inode;
 	}
 
-	result = entry_cache_add(_volume->id, directory->inode, name, *_vnodeID);
-	if (result != B_OK)
-		return result;
-
 	vnode* node = NULL;
 	result = get_vnode(_volume, *_vnodeID, (void**)&node);
 	if (result != B_OK)
@@ -698,6 +696,10 @@ fs_lookup(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if (node->parent_inode == (u64)-1)
 		node->parent_inode = directory->inode;
+
+	// Only now that the parent is set: who finds the entry in the cache doesn't
+	// come through here. (Without memory for it, the next lookup does again.)
+	entry_cache_add(_volume->id, directory->inode, name, *_vnodeID);
 
 	TRACE("fs_lookup: ID %" B_PRIdINO "\n", *_vnodeID);
 	return B_OK;
@@ -1232,6 +1234,12 @@ rename_locked(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		}
 	}
 
+	// Once the entry was renamed on disk, there is no way back.
+	char* name = strdup(newName);
+	if (name == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter nameDeleter(name);
+
 	// Get the vnode before anything is changed: if it is busy, the rename is
 	// tried again, see wait_for_busy_vnode().
 	vnode* node;
@@ -1250,7 +1258,8 @@ rename_locked(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	}
 
 	free(node->name);
-	node->name = strdup(newName);
+	node->name = name;
+	nameDeleter.Detach();
 	node->parent_inode = new_directory->inode;
 
 	if ((node->mode & S_IFDIR) != 0)
