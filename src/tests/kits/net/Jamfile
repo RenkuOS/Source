@@ -59,6 +59,12 @@ if [ FIsBuildFeatureEnabled openssl ] {
 	SimpleTest http_refuse_downgrade_test : http_refuse_downgrade_test.cpp
 		: be libnetservices.a $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
 		[ TargetLibstdc++ ] [ BuildFeatureAttribute openssl : libraries ] ;
+
+	Includes [ FGristFiles secure_socket_address_test.cpp ]
+		: [ BuildFeatureAttribute openssl : headers ] ;
+	SimpleTest secure_socket_address_test : secure_socket_address_test.cpp
+		: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB)
+		[ TargetLibstdc++ ] [ BuildFeatureAttribute openssl : libraries ] ;
 }
 
 UseHeaders [ FDirName $(HAIKU_TOP) src kits network libnetapi ] ;
