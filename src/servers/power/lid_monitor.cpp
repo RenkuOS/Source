@@ -34,6 +34,7 @@
 
 
 static const bigtime_t kNetServerSendTimeout = 100000;
+static const bigtime_t kGUIInitLockTimeout = 500000;
 
 
 /*!	Switches the screen on or off. The daemon starts without a connection to
@@ -43,7 +44,11 @@ static void
 set_screen_power(bool on)
 {
 	BServer* server = dynamic_cast<BServer*>(be_app);
-	if (server == NULL || server->InitGUIContext() != B_OK)
+	if (server == NULL || be_app->LockWithTimeout(kGUIInitLockTimeout) != B_OK)
+		return;
+	status_t guiStatus = server->InitGUIContext();
+	be_app->Unlock();
+	if (guiStatus != B_OK)
 		return;
 
 	BPrivate::AppServerLink link;

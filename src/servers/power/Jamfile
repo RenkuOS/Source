@@ -1,11 +1,12 @@
 SubDir HAIKU_TOP src servers power ;
 
-UsePrivateHeaders app net shared ;
+UsePrivateHeaders app device net notification shared ;
 
 AddResources power_daemon : power_daemon.rdef ;
 
 Application power_daemon :
 	ac_monitor.cpp
+	battery_monitor.cpp
 	lid_monitor.cpp
 	power_daemon.cpp
 	power_button_monitor.cpp
