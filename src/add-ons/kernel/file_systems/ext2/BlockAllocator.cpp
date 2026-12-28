@@ -275,7 +275,9 @@ AllocationBlockGroup::Allocate(Transaction& transaction, fsblock_t _start,
 	fFreeBits -= length;
 	fGroupDescriptor->SetFreeBlocks(fFreeBits, fVolume->Has64bitFeature());
 	_SetBlockBitmapChecksum(block);
-	fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	status = fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	if (status != B_OK)
+		return status;
 
 	if (start == fLargestStart) {
 		if (fFirstFree == fLargestStart)
@@ -381,9 +383,8 @@ AllocationBlockGroup::Free(Transaction& transaction, uint32 start,
 	fFreeBits += length;
 	fGroupDescriptor->SetFreeBlocks(fFreeBits, fVolume->Has64bitFeature());
 	_SetBlockBitmapChecksum(block);
-	fVolume->WriteBlockGroup(transaction, fBlockGroup);
 
-	return B_OK;
+	return fVolume->WriteBlockGroup(transaction, fBlockGroup);
 }
 
 
@@ -488,9 +489,11 @@ AllocationBlockGroup::_InitGroup(Transaction& transaction)
 
 	fGroupDescriptor->SetFlags(flags & ~EXT2_BLOCK_GROUP_BLOCK_UNINIT);
 	_SetBlockBitmapChecksum(blockBitmap);
-	fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	status_t status = fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	if (status != B_OK)
+		return status;
 
-	status_t status = _ScanFreeRanges();
+	status = _ScanFreeRanges();
 	if (status != B_OK)
 		return status;
 
