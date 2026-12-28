@@ -50,8 +50,7 @@ nvmm_vlapic_set_irr_locked(struct nvmm_vlapic *vlapic, uint8_t vector)
 	if (vlapic == NULL || vector < 16U ||
 	    (nvmm_vlapic_read_reg32(vlapic, VLAPIC_SVR) & 0x100U) == 0U)
 		return false;
-	uint32_t *irr_reg = (uint32_t *)&vlapic->regs[
-	    VLAPIC_IRR_BASE + ((vector / 32U) * 16U)];
+	uint32_t *irr_reg = (uint32_t *)&vlapic->regs[VLAPIC_IRR_BASE + ((vector / 32U) * 16U)];
 	__sync_fetch_and_or(irr_reg, (1U << (vector % 32U)));
 	return true;
 }
@@ -62,28 +61,20 @@ nvmm_vlapic_timer_hook(struct timer *t)
 	struct nvmm_vlapic *vlapic = (struct nvmm_vlapic *)t->user_data;
 	os_irq_state_t st;
 	int kick_hcpu = -1;
-
 	if (vlapic == NULL || __atomic_load_n(&vlapic->dying, __ATOMIC_ACQUIRE))
 		return B_HANDLED_INTERRUPT;
-
 	os_spinlock_lock(&vlapic->lock, st);
 	if (!vlapic->dying && vlapic->present && vlapic->vcpu != NULL) {
 		uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
 		if (!vlapic->timer_periodic)
 			vlapic->timer_oneshot_done = true;
-		if ((lvt & (1U << 16)) == 0) {
-			uint8_t vec = (uint8_t)(lvt & 0xFFU);
-			if (nvmm_vlapic_set_irr_locked(vlapic, vec)) {
-				kick_hcpu = __atomic_load_n(
-				    &vlapic->vcpu->hcpu_last, __ATOMIC_ACQUIRE);
-			}
-		}
+		if ((lvt & (1U << 16)) == 0 &&
+		    nvmm_vlapic_set_irr_locked(vlapic, (uint8_t)(lvt & 0xFFU)))
+			kick_hcpu = __atomic_load_n(&vlapic->vcpu->hcpu_last, __ATOMIC_ACQUIRE);
 	}
 	os_spinlock_unlock(&vlapic->lock, st);
-
 	if (kick_hcpu != -1)
 		nvmm_vcpu_kick_hcpu(kick_hcpu);
-
 	return B_HANDLED_INTERRUPT;
 }
 
@@ -92,17 +83,13 @@ nvmm_vlapic_timer_reprogram(struct nvmm_vlapic *vlapic, bool stop_only,
     bool reset_count, bool from_tdcr)
 {
 	os_irq_state_t st;
-	bool should_arm = false;
-	bool periodic = false;
+	bool should_arm = false, periodic = false;
 	bigtime_t delay_us = 0;
-
 	os_spinlock_lock(&vlapic->lock, st);
 	vlapic->timer_periodic = false;
 	os_spinlock_unlock(&vlapic->lock, st);
-
 	/* Unconditionally cancel and drain any in-flight hook before re-arming. */
 	cancel_timer(&vlapic->timer);
-
 	os_spinlock_lock(&vlapic->lock, st);
 	if (reset_count) {
 		vlapic->count_load_time = system_time();
@@ -112,9 +99,7 @@ nvmm_vlapic_timer_reprogram(struct nvmm_vlapic *vlapic, bool stop_only,
 		uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
 		uint32_t tdcr = nvmm_vlapic_read_reg32(vlapic, VLAPIC_TDCR);
 		uint32_t mode = (lvt >> 17) & 0x3U;
-		uint64_t full_us = nvmm_vlapic_timer_period_us(vlapic->tmict,
-		    nvmm_vlapic_tdcr_divisor(tdcr));
-
+		uint64_t full_us = nvmm_vlapic_timer_period_us(vlapic->tmict, nvmm_vlapic_tdcr_divisor(tdcr));
 		if ((lvt & (1U << 16)) == 0 && mode != 2U) {
 			if (mode == 1U) {
 				delay_us = (bigtime_t)full_us; periodic = true; should_arm = true;
@@ -125,17 +110,14 @@ nvmm_vlapic_timer_reprogram(struct nvmm_vlapic *vlapic, bool stop_only,
 				if (nvmm_vlapic_oneshot_delay_us(full_us, el, &rem)) {
 					delay_us = (bigtime_t)rem; should_arm = true;
 				} else if (from_tdcr) {
-					delay_us = NVMM_VLAPIC_MIN_PERIOD_US;
-					should_arm = true;
-				} else {
+					delay_us = NVMM_VLAPIC_MIN_PERIOD_US; should_arm = true;
+				} else
 					vlapic->timer_oneshot_done = true;
-				}
 			}
 		}
 	}
 	if (should_arm) vlapic->timer_periodic = periodic;
 	os_spinlock_unlock(&vlapic->lock, st);
-
 	if (should_arm && !__atomic_load_n(&vlapic->dying, __ATOMIC_ACQUIRE)) {
 		uint32 flags = periodic ? B_PERIODIC_TIMER : B_ONE_SHOT_RELATIVE_TIMER;
 		vlapic->timer.user_data = vlapic;
@@ -150,26 +132,19 @@ nvmm_vlapic_timer_reprogram(struct nvmm_vlapic *vlapic, bool stop_only,
 int
 nvmm_vlapic_create(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
-	struct nvmm_vlapic *vlapic;
+	struct nvmm_vlapic *vlapic = os_mem_zalloc(sizeof(*vlapic));
 	os_irq_state_t irq_st;
-
-	vlapic = os_mem_zalloc(sizeof(*vlapic));
 	if (vlapic == NULL)
 		return ENOMEM;
-
 	os_spinlock_init(&vlapic->lock);
 	nvmm_vlapic_init_regs(vlapic->regs, vcpu->cpuid);
-	vlapic->present = true;
-	vlapic->dying = false;
-	vlapic->timer_periodic = false;
+	vlapic->present = true; vlapic->dying = false; vlapic->timer_periodic = false;
 	vlapic->vcpu = vcpu;
 	vlapic->timer.cpu = 0xffff;
 	vlapic->timer.user_data = vlapic;
-
 	os_spinlock_lock(&mach->irq_lock, irq_st);
 	vcpu->vlapic = vlapic;
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
-
 	return 0;
 }
 
@@ -177,30 +152,22 @@ void
 nvmm_vlapic_destroy(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
 	struct nvmm_vlapic *vlapic;
-	os_irq_state_t irq_st;
-	os_irq_state_t lapic_st;
-
+	os_irq_state_t irq_st, lapic_st;
 	if (mach == NULL || vcpu == NULL)
 		return;
-
 	os_spinlock_lock(&mach->irq_lock, irq_st);
 	vlapic = vcpu->vlapic;
 	vcpu->vlapic = NULL;
 	if (vlapic != NULL) {
 		os_spinlock_lock(&vlapic->lock, lapic_st);
-		vlapic->dying = true;
-		vlapic->present = false;
-		vlapic->timer_periodic = false;
+		vlapic->dying = true; vlapic->present = false; vlapic->timer_periodic = false;
 		os_spinlock_unlock(&vlapic->lock, lapic_st);
 	}
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
-
 	if (vlapic == NULL)
 		return;
-
 	__atomic_store_n(&vlapic->dying, true, __ATOMIC_RELEASE);
 	cancel_timer(&vlapic->timer);
-
 	os_spinlock_destroy(&vlapic->lock);
 	os_mem_free(vlapic, sizeof(*vlapic));
 }
@@ -209,13 +176,9 @@ void
 nvmm_vlapic_interrupt_accepted(struct nvmm_vlapic *vlapic, uint8_t vector)
 {
 	os_irq_state_t st;
-
 	if (vlapic == NULL || !vlapic->present)
 		return;
-
-	unsigned int i = vector / 32U;
-	unsigned int j = vector % 32U;
-
+	unsigned int i = vector / 32U, j = vector % 32U;
 	os_spinlock_lock(&vlapic->lock, st);
 	if (vlapic->present && !vlapic->dying) {
 		uint32_t *irr = (uint32_t *)&vlapic->regs[VLAPIC_IRR_BASE + (i * 16U)];
@@ -247,17 +210,20 @@ nvmm_vlapic_has_pending_irr(const struct nvmm_vlapic *vlapic)
 {
 	if (vlapic == NULL || !__atomic_load_n(&vlapic->present, __ATOMIC_ACQUIRE))
 		return false;
-
+	uint32_t irr[8], isr[8];
+	bool any = false;
 	for (unsigned int i = 0; i < 8U; i++) {
-		const uint32_t *irr_reg =
-		    (const uint32_t *)&vlapic->regs[VLAPIC_IRR_BASE + (i * 16U)];
-		uint32_t bits = __atomic_load_n(irr_reg, __ATOMIC_ACQUIRE);
-		if (i == 0U)
-			bits &= ~0xFFFFU;
-		if (bits != 0U)
-			return true;
+		const uint32_t *irr_reg = (const uint32_t *)&vlapic->regs[VLAPIC_IRR_BASE + (i * 16U)];
+		irr[i] = __atomic_load_n(irr_reg, __ATOMIC_ACQUIRE);
+		if (i == 0U) irr[i] &= ~0xFFFFU;
+		if (irr[i] != 0U) any = true;
 	}
-	return false;
+	if (!any)
+		return false;
+	uint32_t tpr = __atomic_load_n((const uint32_t *)&vlapic->regs[VLAPIC_TPR], __ATOMIC_ACQUIRE);
+	for (unsigned int i = 0; i < 8U; i++)
+		isr[i] = __atomic_load_n(&vlapic->isr[i], __ATOMIC_ACQUIRE);
+	return nvmm_vlapic_deliverable_vector(irr, tpr, isr) != 0U;
 }
 
 static void
@@ -526,26 +492,14 @@ int
 nvmm_vlapic_ioctl(struct nvmm_cpu *vcpu, unsigned long cmd, void *data)
 {
 	struct nvmm_ioc_lapic_ctrl *args = data;
-
-	if (cmd != NVMM_IOC_LAPIC_CTRL || args == NULL)
+	if (cmd != NVMM_IOC_LAPIC_CTRL || args == NULL || vcpu == NULL ||
+	    vcpu->vlapic == NULL || !vcpu->vlapic->present ||
+	    args->reg >= VLAPIC_SIZE || (args->reg & 3) != 0)
 		return EINVAL;
-
-	if (vcpu == NULL || vcpu->vlapic == NULL || !vcpu->vlapic->present)
-		return EINVAL;
-
-	if (args->reg >= VLAPIC_SIZE || (args->reg & 3) != 0)
-		return EINVAL;
-
-	if (args->write) {
-		uint32_t val = (uint32_t)args->val;
-		return nvmm_vlapic_handle_mmio(vcpu, VLAPIC_BASE + args->reg,
-		    true, &val, sizeof(val));
-	}
-
-	uint32_t val = 0;
+	uint32_t val = args->write ? (uint32_t)args->val : 0;
 	int error = nvmm_vlapic_handle_mmio(vcpu, VLAPIC_BASE + args->reg,
-	    false, &val, sizeof(val));
-	if (error == 0)
+	    args->write, &val, sizeof(val));
+	if (!args->write && error == 0)
 		args->val = val;
 	return error;
 }
