@@ -1454,9 +1454,17 @@ TeamWindow::_SetActiveStackTrace(StackTrace* stackTrace)
 	if (fActiveStackTrace != NULL) {
 		ThreadStackFrameSelectionEntry* entry
 			= fThreadSelectionInfoTable->Lookup(fActiveThread);
-		if (entry != NULL)
-			frame = entry->SelectedFrame();
-		else
+		// The selected frame can be from an older stack trace, if the thread
+		// stopped again before we noticed that it was running.
+		if (entry != NULL) {
+			for (int32 i = 0; i < fActiveStackTrace->CountFrames(); i++) {
+				if (fActiveStackTrace->FrameAt(i) == entry->SelectedFrame()) {
+					frame = entry->SelectedFrame();
+					break;
+				}
+			}
+		}
+		if (frame == NULL)
 			frame = fActiveStackTrace->FrameAt(0);
 	}
 
