@@ -102,8 +102,11 @@ private:
 								const sockaddr* address);
 			status_t		_BindToAddress(WriteLocker& locker,
 								TCPEndpoint* endpoint, const sockaddr* address);
+			bool			_IsPortReusable(uint16 port, bool localOnly);
 			status_t		_BindToEphemeral(TCPEndpoint* endpoint,
 								const sockaddr* address);
+			status_t		_BindToFoundPort(TCPEndpoint* endpoint,
+								const sockaddr* address, uint16 port);
 
 	typedef BOpenHashTable<ConnectionHashDefinition> ConnectionTable;
 	typedef MultiHashTable<EndpointHashDefinition> EndpointTable;
