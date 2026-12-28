@@ -120,6 +120,14 @@ struct thread_debug_info {
 		// the signals the debugger wishes not to be notified of, when they
 		// occur the next time
 
+	void*		breakpoint_step_address;
+		// address of the software breakpoint that was taken out so that the
+		// thread can execute the original instruction; NULL, if there is none.
+		// Only accessed by the thread itself, or while it is not running.
+	bool		breakpoint_step_only;
+		// the thread is single-stepped only for the above purpose; the
+		// debugger didn't ask for it and isn't notified
+
 	// profiling related part; if samples != NULL, the thread is profiled
 	struct {
 		union {
@@ -274,6 +282,7 @@ void user_debug_image_deleted(const image_info *imageInfo);
 status_t user_debug_breakpoint_hit(bool software);
 void user_debug_watchpoint_hit();
 void user_debug_single_stepped();
+void user_debug_finish_breakpoint_step();
 
 void user_debug_thread_unscheduled(Thread* thread);
 void user_debug_thread_scheduled(Thread* thread);
