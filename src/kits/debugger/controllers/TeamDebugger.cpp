@@ -1714,8 +1714,14 @@ TeamDebugger::_HandleDebuggerMessage(DebugEvent* event)
 			break;
 	}
 
-	if (!handled && event->ThreadStopped())
-		fDebuggerInterface->ContinueThread(event->Thread());
+	if (!handled && event->ThreadStopped()) {
+		// Don't lose a single step, if it is interrupted by another event, like
+		// the end of a syscall.
+		if (handler != NULL && handler->IsSingleStepping())
+			fDebuggerInterface->SingleStepThread(event->Thread());
+		else
+			fDebuggerInterface->ContinueThread(event->Thread());
+	}
 }
 
 

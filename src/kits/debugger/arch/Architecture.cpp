@@ -94,6 +94,13 @@ Architecture::InitRegisterRules(CfaContext& context) const
 }
 
 
+bool
+Architecture::IsBehindSyscall(target_addr_t address)
+{
+	return false;
+}
+
+
 status_t
 Architecture::CreateStackTrace(Team* team,
 	ImageDebugInfoProvider* imageInfoProvider, CpuState* cpuState,

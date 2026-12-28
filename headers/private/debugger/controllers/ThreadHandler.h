@@ -46,6 +46,8 @@ public:
 
 			thread_id			ThreadID() const	{ return fThread->ID(); }
 			::Thread*			GetThread() const	{ return fThread; }
+			bool				IsSingleStepping() const
+									{ return fSingleStepping; }
 
 			status_t			SetBreakpointAndRun(target_addr_t address);
 									// team lock held
@@ -120,6 +122,7 @@ private:
 
 			bool				_HasExitedFrame(target_addr_t framePointer)
 									const;
+			bool				_HasSteppedOut(CpuState* cpuState) const;
 
 private:
 			::Thread*			fThread;
@@ -133,6 +136,7 @@ private:
 			target_addr_t		fSteppedOverFunctionAddress;
 			target_addr_t		fPreviousInstructionPointer;
 			target_addr_t		fPreviousFrameAddress;
+			bool				fPreviousFrameUnwound;
 			bool				fSingleStepping;
 			sem_id				fConditionWaitSem;
 			ExpressionResult*	fConditionResult;

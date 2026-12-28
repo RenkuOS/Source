@@ -26,6 +26,7 @@
 #include "InstructionInfo.h"
 #include "Jobs.h"
 #include "MessageCodes.h"
+#include "NoOpStackFrameDebugInfo.h"
 #include "Register.h"
 #include "SignalDispositionTypes.h"
 #include "SourceCode.h"
@@ -91,6 +92,7 @@ ThreadHandler::ThreadHandler(::Thread* thread, Worker* worker,
 	fSteppedOverFunctionAddress(0),
 	fPreviousInstructionPointer(0),
 	fPreviousFrameAddress(0),
+	fPreviousFrameUnwound(false),
 	fSingleStepping(false),
 	fConditionWaitSem(-1),
 	fConditionResult(NULL)
@@ -405,6 +407,31 @@ ThreadHandler::HandleThreadAction(uint32 action, target_addr_t address)
 		return;
 	}
 
+	// The same goes for the syscall stubs of architectures that don't have
+	// syscall frames. They belong to no known function: Stop the thread when it
+	// returns to one.
+	if (frame->Function() == NULL
+		&& fDebuggerInterface->GetArchitecture()->IsBehindSyscall(frameIP)) {
+		// The instruction pointer of a caller's frame is that of the call, the
+		// thread returns behind it.
+		target_addr_t returnAddress = 0;
+		for (int32 i = 1; i < stackTrace->CountFrames(); i++) {
+			if (stackTrace->FrameAt(i)->Function() != NULL) {
+				returnAddress = stackTrace->FrameAt(i - 1)->ReturnAddress();
+				break;
+			}
+		}
+
+		if (returnAddress != 0
+			&& _InstallTemporaryBreakpoint(returnAddress) == B_OK) {
+			fPreviousFrameAddress = 0;
+			fPreviousFrameUnwound = false;
+			fStepMode = STEP_OUT;
+			_RunThread(frameIP);
+			return;
+		}
+	}
+
 	// For "step out" just set a temporary breakpoint on the return address.
 	if (action == MSG_THREAD_STEP_OUT) {
 		status_t error = _InstallTemporaryBreakpoint(frame->ReturnAddress());
@@ -414,6 +441,8 @@ ThreadHandler::HandleThreadAction(uint32 action, target_addr_t address)
 		}
 		fPreviousInstructionPointer = frameIP;
 		fPreviousFrameAddress = frame->FrameAddress();
+		fPreviousFrameUnwound = dynamic_cast<NoOpStackFrameDebugInfo*>(
+			frame->DebugInfo()) == NULL;
 		fStepMode = STEP_OUT;
 		_RunThread(frameIP);
 		return;
@@ -761,11 +790,8 @@ ThreadHandler::_HandleBreakpointHitStep(CpuState* cpuState)
 		{
 			// That's the return address, so we're done in theory,
 			// unless we're a recursive function. Check if we've actually
-			// exited the previous stack frame or not. The caller's frame
-			// pointer can be the address of the previous frame, where it
-			// points to the lower end of the frame (arm64).
-			if (cpuState->StackFramePointer() != fPreviousFrameAddress
-				&& !_HasExitedFrame(cpuState->StackFramePointer())) {
+			// exited the previous stack frame or not.
+			if (!_HasSteppedOut(cpuState)) {
 				status_t error = _InstallTemporaryBreakpoint(
 					cpuState->InstructionPointer());
 				if (error != B_OK)
@@ -1031,4 +1057,22 @@ ThreadHandler::_HasExitedFrame(target_addr_t framePointer) const
 			== STACK_GROWTH_DIRECTION_POSITIVE
 				? framePointer < fPreviousFrameAddress
 				: framePointer > fPreviousFrameAddress;
+}
+
+
+/*!	Whether a thread that is at the return address of the frame it was to step
+	out of has left that frame, and not a deeper one of the same function.
+*/
+bool
+ThreadHandler::_HasSteppedOut(CpuState* cpuState) const
+{
+	// Without call frame information the address of the frame is the value its
+	// frame pointer had. The caller's is different.
+	if (!fPreviousFrameUnwound)
+		return _HasExitedFrame(cpuState->StackFramePointer());
+
+	// Otherwise it is the value the stack pointer has in the caller. In a
+	// deeper frame it is still beyond that.
+	return cpuState->StackPointer() == fPreviousFrameAddress
+		|| _HasExitedFrame(cpuState->StackPointer());
 }

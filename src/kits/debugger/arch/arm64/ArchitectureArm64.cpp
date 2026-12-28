@@ -560,6 +560,21 @@ ArchitectureArm64::GetInstructionInfo(target_addr_t address,
 }
 
 
+bool
+ArchitectureArm64::IsBehindSyscall(target_addr_t address)
+{
+	uint32 code;
+	if (address < kInstructionSize || fTeamMemory->ReadMemory(
+			address - kInstructionSize, &code, sizeof(code))
+				!= (ssize_t)sizeof(code)) {
+		return false;
+	}
+
+	return (code & 0xffe0001f) == 0xd4000001;
+		// svc #number
+}
+
+
 status_t
 ArchitectureArm64::ResolvePICFunctionAddress(target_addr_t instructionAddress,
 	CpuState* state, target_addr_t& _targetAddress)

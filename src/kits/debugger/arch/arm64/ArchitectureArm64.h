@@ -64,6 +64,7 @@ public:
 									Statement*& _statement);
 	virtual	status_t			GetInstructionInfo(target_addr_t address,
 									InstructionInfo& _info, CpuState* state);
+	virtual	bool				IsBehindSyscall(target_addr_t address);
 	virtual	status_t			ResolvePICFunctionAddress(target_addr_t
 									instructionAddress,
 									CpuState* state,
