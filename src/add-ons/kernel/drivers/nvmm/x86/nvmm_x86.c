@@ -235,7 +235,7 @@ const struct nvmm_x86_cpuid_mask nvmm_cpuid_00000001 = {
 	    /* CPUID_0_01_ECX_X2APIC excluded */
 	    CPUID_0_01_ECX_MOVBE |
 	    CPUID_0_01_ECX_POPCNT |
-	    /* CPUID_0_01_ECX_TSC_DEADLINE excluded */
+	    CPUID_0_01_ECX_TSC_DEADLINE |
 	    CPUID_0_01_ECX_AESNI |
 	    CPUID_0_01_ECX_XSAVE |
 	    CPUID_0_01_ECX_OSXSAVE |

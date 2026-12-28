@@ -21,6 +21,46 @@
 #include "nvmm_irqchip.h"
 #include "nvmm_ioctl.h"
 
+/* Cap single TSC-deadline relative timer at 1 hour (in us) to avoid overflow. */
+#define NVMM_VLAPIC_MAX_DEADLINE_US	3600000000ULL
+
+static uint64_t g_nvmm_host_tsc_khz = 0;
+
+static inline uint64_t
+nvmm_vlapic_rdtsc(void)
+{
+	uint32_t low, high;
+	__asm __volatile("rdtsc" : "=a" (low), "=d" (high));
+	return ((uint64_t)high << 32) | (uint64_t)low;
+}
+
+static uint64_t
+nvmm_vlapic_host_tsc_khz(void)
+{
+	uint64_t khz = __atomic_load_n(&g_nvmm_host_tsc_khz, __ATOMIC_ACQUIRE);
+	if (khz != 0)
+		return khz;
+
+	/* Calibrate once over ~2 ms against Haiku's calibrated system_time(). */
+	bigtime_t t0 = system_time();
+	uint64_t c0 = nvmm_vlapic_rdtsc();
+	spin(2000);
+	uint64_t c1 = nvmm_vlapic_rdtsc();
+	bigtime_t t1 = system_time();
+
+	if (t1 > t0 && c1 > c0) {
+		uint64_t dt_us = (uint64_t)(t1 - t0);
+		uint64_t dc = c1 - c0;
+		/* kHz = (dc * 1000) / dt_us */
+		khz = (dc / dt_us) * 1000ULL + ((dc % dt_us) * 1000ULL) / dt_us;
+	}
+	if (khz < 500000ULL || khz > 10000000ULL)
+		khz = 2000000ULL;
+
+	__atomic_store_n(&g_nvmm_host_tsc_khz, khz, __ATOMIC_RELEASE);
+	return khz;
+}
+
 static uint32_t
 nvmm_vlapic_read_reg32(const struct nvmm_vlapic *vlapic, uint32_t offset)
 {
@@ -68,6 +108,9 @@ nvmm_vlapic_timer_hook(struct timer *t)
 		uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
 		if (!vlapic->timer_periodic)
 			vlapic->timer_oneshot_done = true;
+		if (nvmm_vlapic_lvt_timer_mode(lvt) ==
+		    NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE)
+			vlapic->tsc_deadline = 0ULL;
 		if ((lvt & (1U << 16)) == 0 &&
 		    nvmm_vlapic_set_irr_locked(vlapic, (uint8_t)(lvt & 0xFFU)))
 			kick_hcpu = __atomic_load_n(&vlapic->vcpu->hcpu_last, __ATOMIC_ACQUIRE);
@@ -142,6 +185,8 @@ nvmm_vlapic_create(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	vlapic->vcpu = vcpu;
 	vlapic->timer.cpu = 0xffff;
 	vlapic->timer.user_data = vlapic;
+	/* Pre-calibrate host TSC frequency outside any VMEXIT hot path. */
+	(void)nvmm_vlapic_host_tsc_khz();
 	os_spinlock_lock(&mach->irq_lock, irq_st);
 	vcpu->vlapic = vlapic;
 	os_spinlock_unlock(&mach->irq_lock, irq_st);
@@ -421,27 +466,50 @@ nvmm_vlapic_handle_mmio(struct nvmm_cpu *vcpu, gpaddr_t gpa, bool is_write,
 		os_spinlock_lock(&vlapic->lock, st);
 		uint32_t old_lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
 		nvmm_vlapic_write_reg32(vlapic, VLAPIC_LVT_TIMER, val);
+		uint32_t new_mode = nvmm_vlapic_lvt_timer_mode(val);
 		mode_changed = ((old_lvt ^ val) & (3U << 17)) != 0;
-		if (mode_changed) vlapic->timer_oneshot_done = false;
-		if ((val & (1U << 16)) != 0)
+		if (mode_changed) {
+			/* SDM: changing timer mode disarms and clears IA32_TSC_DEADLINE. */
+			vlapic->tsc_deadline = 0ULL;
+			vlapic->timer_oneshot_done = false;
 			stop_timer = true;
-		else if (vlapic->tmict != 0 && (((val >> 17) & 0x3U) == 1U || !vlapic->timer_oneshot_done)
-		    && (((old_lvt ^ val) & ((1U << 16) | (3U << 17))) != 0))
+		}
+		if (new_mode != NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE &&
+		    (val & (1U << 16)) != 0)
+			stop_timer = true;
+		else if (new_mode != NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE
+		    && (val & (1U << 16)) == 0 && vlapic->tmict != 0
+		    && (new_mode == NVMM_VLAPIC_TIMER_MODE_PERIODIC ||
+		        !vlapic->timer_oneshot_done)
+		    && (((old_lvt ^ val) & ((1U << 16) | (3U << 17))) != 0)) {
 			start_timer = true;
+			stop_timer = false;
+		}
 		os_spinlock_unlock(&vlapic->lock, st);
 		if (stop_timer || start_timer)
 			nvmm_vlapic_timer_reprogram(vlapic, stop_timer,
-			    mode_changed || (start_timer && (((val >> 17) & 0x3U) == 1U)),
+			    mode_changed || (start_timer &&
+			        (new_mode == NVMM_VLAPIC_TIMER_MODE_PERIODIC)),
 			    false);
 		break;
 	}
 	case VLAPIC_TMICT:
+	{
+		bool in_tsc_deadline;
 		os_spinlock_lock(&vlapic->lock, st);
-		nvmm_vlapic_write_reg32(vlapic, VLAPIC_TMICT, val);
-		vlapic->tmict = val; vlapic->timer_oneshot_done = false;
+		in_tsc_deadline = nvmm_vlapic_lvt_timer_mode(
+		    nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER)) ==
+		    NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE;
+		if (!in_tsc_deadline) {
+			nvmm_vlapic_write_reg32(vlapic, VLAPIC_TMICT, val);
+			vlapic->tmict = val;
+			vlapic->timer_oneshot_done = false;
+		}
 		os_spinlock_unlock(&vlapic->lock, st);
-		nvmm_vlapic_timer_reprogram(vlapic, val == 0, true, false);
+		if (!in_tsc_deadline)
+			nvmm_vlapic_timer_reprogram(vlapic, val == 0, true, false);
 		break;
+	}
 	case VLAPIC_TDCR:
 	{
 		bool reprogram = false;
@@ -486,6 +554,110 @@ nvmm_vlapic_handle_mmio(struct nvmm_cpu *vcpu, gpaddr_t gpa, bool is_write,
 	}
 
 	return 0;
+}
+
+uint64_t
+nvmm_vlapic_rdmsr_tsc_deadline(struct nvmm_cpu *vcpu)
+{
+	struct nvmm_vlapic *vlapic;
+	os_irq_state_t st;
+	uint64_t val = 0ULL;
+
+	if (vcpu == NULL)
+		return 0ULL;
+	vlapic = vcpu->vlapic;
+	if (vlapic == NULL || !vlapic->present)
+		return 0ULL;
+
+	os_spinlock_lock(&vlapic->lock, st);
+	if (!vlapic->dying && vlapic->present) {
+		uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
+		if (nvmm_vlapic_lvt_timer_mode(lvt) ==
+		    NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE) {
+			val = vlapic->tsc_deadline;
+		}
+	}
+	os_spinlock_unlock(&vlapic->lock, st);
+
+	return val;
+}
+
+void
+nvmm_vlapic_wrmsr_tsc_deadline(struct nvmm_cpu *vcpu, uint64_t val,
+    uint64_t now_guest_tsc)
+{
+	struct nvmm_vlapic *vlapic;
+	os_irq_state_t st;
+	bool should_arm = false;
+	uint64_t delay_us = 0ULL;
+
+	if (vcpu == NULL)
+		return;
+	vlapic = vcpu->vlapic;
+	if (vlapic == NULL || !vlapic->present)
+		return;
+
+	uint64_t tsc_khz = nvmm_vlapic_host_tsc_khz();
+
+	os_spinlock_lock(&vlapic->lock, st);
+	if (vlapic->dying || !vlapic->present) {
+		os_spinlock_unlock(&vlapic->lock, st);
+		return;
+	}
+	uint32_t lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
+	if (nvmm_vlapic_lvt_timer_mode(lvt) !=
+	    NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE) {
+		os_spinlock_unlock(&vlapic->lock, st);
+		return;
+	}
+	vlapic->timer_periodic = false;
+	os_spinlock_unlock(&vlapic->lock, st);
+
+	/*
+	 * Always cancel unconditionally before re-arming so any queued or
+	 * in-flight timer callback on another CPU finishes before add_timer()
+	 * mutates vlapic->timer. When unarmed, timer.cpu == 0xffff returns
+	 * immediately in O(1).
+	 */
+	cancel_timer(&vlapic->timer);
+
+	os_spinlock_lock(&vlapic->lock, st);
+	if (vlapic->dying || !vlapic->present) {
+		os_spinlock_unlock(&vlapic->lock, st);
+		return;
+	}
+	lvt = nvmm_vlapic_read_reg32(vlapic, VLAPIC_LVT_TIMER);
+	if (nvmm_vlapic_lvt_timer_mode(lvt) !=
+	    NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE) {
+		os_spinlock_unlock(&vlapic->lock, st);
+		return;
+	}
+
+	bool expired_now = false;
+	delay_us = nvmm_vlapic_tsc_deadline_delay_us(val, now_guest_tsc,
+	    tsc_khz, NVMM_VLAPIC_MIN_PERIOD_US, NVMM_VLAPIC_MAX_DEADLINE_US,
+	    &expired_now);
+
+	if (val == 0ULL) {
+		vlapic->tsc_deadline = 0ULL;
+	} else if (expired_now) {
+		vlapic->tsc_deadline = 0ULL;
+		if ((lvt & (1U << 16)) == 0) {
+			uint8_t vec = (uint8_t)(lvt & 0xFFU);
+			if (vec >= 16U)
+				nvmm_vlapic_set_irr_locked(vlapic, vec);
+		}
+	} else {
+		vlapic->tsc_deadline = val;
+		should_arm = true;
+	}
+	os_spinlock_unlock(&vlapic->lock, st);
+
+	if (should_arm && !__atomic_load_n(&vlapic->dying, __ATOMIC_ACQUIRE)) {
+		vlapic->timer.user_data = vlapic;
+		(void)add_timer(&vlapic->timer, nvmm_vlapic_timer_hook,
+		    (bigtime_t)delay_us, B_ONE_SHOT_RELATIVE_TIMER);
+	}
 }
 
 int
