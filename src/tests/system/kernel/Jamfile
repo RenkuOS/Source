@@ -28,6 +28,9 @@ SimpleTest fibo_load_image : fibo_load_image.cpp ;
 SimpleTest fibo_fork : fibo_fork.cpp ;
 SimpleTest fibo_exec : fibo_exec.cpp ;
 
+SimpleTest event_queue_race_test : event_queue_race_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest exec_from_thread_test : exec_from_thread_test.cpp ;
 
 SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
