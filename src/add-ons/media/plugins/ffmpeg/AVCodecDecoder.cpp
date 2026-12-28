@@ -14,6 +14,7 @@
 
 
 #include "AVCodecDecoder.h"
+#include <VideoOverlayIO.h>
 
 #include <new>
 
@@ -138,7 +139,24 @@ AVCodecDecoder::AVCodecDecoder()
 	fBufferSinkContext(NULL),
 	fBufferSourceContext(NULL),
 	fFilterGraph(NULL),
-	fFilterFrame(NULL)
+	fFilterFrame(NULL),
+	fHwVideo(NULL),
+	fHwOverlayIo(NULL),
+	fHwScanoutToken(0),
+	fHwSkippedCpuCopy(false),
+	fHwInterlacedSeen(false),
+	fHwFormatChangePending(false),
+	fTempPacketRecorded(false),
+	fHwGopPackets(NULL),
+	fHwGopCount(0),
+	fHwGopBytes(0),
+	fHwCurrGopStart(0),
+	fHwReplayIndex(0),
+	fHwGopDecodedCount(0),
+	fHwLastPts(AV_NOPTS_VALUE),
+	fHwSoftwareSkipPts(AV_NOPTS_VALUE),
+	fHwSoftwareSkipCount(0),
+	fHwGopOverflow(false)
 {
 	TRACE("AVCodecDecoder::AVCodecDecoder()\n");
 }
@@ -155,6 +173,10 @@ AVCodecDecoder::~AVCodecDecoder()
 			conversionTime / profileCounter, fFrame);
 	}
 #endif
+
+	_ResetHwState(true);
+	free(fHwGopPackets);
+	fHwGopPackets = NULL;
 
 	swr_free(&fResampleContext);
 	free(fChunkBuffer);
@@ -293,6 +315,9 @@ AVCodecDecoder::SeekedTo(int64 frame, bigtime_t time)
 	status_t ret = B_OK;
 	// Reset the FFmpeg codec to flush buffers, so we keep the sync
 	if (fCodecInitDone) {
+		if (fHwVideo != NULL)
+			fHwVideo->Reset();
+		_ResetHwState(false);
 		avcodec_flush_buffers(fCodecContext);
 		_ResetTempPacket();
 	}
@@ -324,6 +349,7 @@ AVCodecDecoder::NegotiateOutputFormat(media_format* inOutFormat)
 #endif
 
 	// close any previous instance
+	_ResetHwState(true);
 	if (fCodecContext != NULL) {
 		fCodecContext->extradata = NULL;
 		avcodec_free_context(&fCodecContext);
@@ -407,10 +433,17 @@ AVCodecDecoder::_AllocateCodecContext(const AVCodec* codec)
 status_t
 AVCodecDecoder::_OpenVideoCodec()
 {
+	_ResetHwState(true);
+
 	if (avcodec_open2(fCodecContext, fContextCodec, NULL) >= 0) {
 		if (fContextCodec != fCodec) {
 			TRACE("AVCodecDecoder: %s instead of %s\n", fContextCodec->name,
 				fCodec->name);
+		}
+		if (fCodec != NULL) {
+			fHwVideo = HwVideoDecoderBridge::Create(fCodec->id,
+				fCodecContext->width, fCodecContext->height,
+				reinterpret_cast<const uint8_t*>(fExtraData), fExtraDataSize);
 		}
 		return B_OK;
 	}
@@ -426,6 +459,11 @@ AVCodecDecoder::_OpenVideoCodec()
 	_ApplyEssentialVideoContainerPropertiesToContext();
 	if (avcodec_open2(fCodecContext, fCodec, NULL) < 0)
 		return B_ERROR;
+	if (fCodec != NULL) {
+		fHwVideo = HwVideoDecoderBridge::Create(fCodec->id,
+			fCodecContext->width, fCodecContext->height,
+			reinterpret_cast<const uint8_t*>(fExtraData), fExtraDataSize);
+	}
 	return B_OK;
 }
 
@@ -437,6 +475,7 @@ AVCodecDecoder::_ResetTempPacket()
 		fTempPacket = av_packet_alloc();
 	fTempPacket->size = 0;
 	fTempPacket->data = NULL;
+	fTempPacketRecorded = false;
 }
 
 
@@ -644,6 +683,9 @@ AVCodecDecoder::_NegotiateVideoOutputFormat(media_format* inOutFormat)
 
 	// The first decoded frame sets the frame size and fDecodedData anew.
 	fDecodedPixelFormat = AV_PIX_FMT_NONE;
+	_ResetHwState(false);
+	fHwOverlayIo = NULL;
+	fHwFormatChangePending = false;
 	free(fDecodedData);
 	fDecodedData = NULL;
 	fDecodedDataSizeInBytes = 0;
@@ -794,16 +836,40 @@ status_t
 AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	media_header* mediaHeader, media_decode_info* info)
 {
+	renku_video_overlay_io* overlayIo = NULL;
+	if (info != NULL && info->codec_data != NULL
+		&& info->codec_data_size == sizeof(renku_video_overlay_io)) {
+		renku_video_overlay_io* io
+			= static_cast<renku_video_overlay_io*>(info->codec_data);
+		if (io->magic == RENKU_VIDEO_OVERLAY_MAGIC) {
+			overlayIo = io;
+			if (fHwVideo != NULL) {
+				uint32 count = io->in_release_count;
+				if (count > RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS)
+					count = RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS;
+				for (uint32 i = 0; i < count; i++)
+					fHwVideo->ReleaseScanout(io->in_release_tokens[i]);
+			}
+			io->in_release_count = 0;
+			io->out_scanout_token = io->out_flags = 0;
+			io->out_src_width = io->out_src_height = 0;
+		}
+	}
+
 	// A frame decoded now can be converted straight into outBuffer, which
 	// saves a copy of the whole picture (about 11 ms for 1080p on a JH7110);
 	// the one decoded while negotiating the format is in fDecodedData.
 	bool decodeNow = fDecodedDataSizeInBytes == 0;
 	status_t videoDecodingStatus = B_OK;
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
 	if (decodeNow) {
+		fHwOverlayIo = overlayIo;
 		fConvertTarget = static_cast<uint8_t*>(outBuffer);
 		fConvertedToTarget = false;
 		videoDecodingStatus = _DecodeNextVideoFrame();
 		fConvertTarget = NULL;
+		fHwOverlayIo = NULL;
 	}
 
 	if (videoDecodingStatus != B_OK)
@@ -813,6 +879,15 @@ AVCodecDecoder::_DecodeVideo(void* outBuffer, int64* outFrameCount,
 	*mediaHeader = fHeader;
 	if (!decodeNow || !fConvertedToTarget)
 		memcpy(outBuffer, fDecodedData, mediaHeader->size_used);
+
+	if (overlayIo != NULL && decodeNow && fHwScanoutToken != 0) {
+		overlayIo->out_scanout_token = fHwScanoutToken;
+		fHwScanoutToken = 0;
+		overlayIo->out_src_width = (uint32)fOutputWidth;
+		overlayIo->out_src_height = (uint32)fOutputHeight;
+		overlayIo->out_flags = fHwSkippedCpuCopy
+			? RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY : 0;
+	}
 
 	fDecodedDataSizeInBytes = 0;
 
@@ -1442,6 +1517,351 @@ AVCodecDecoder::_UpdateMediaHeaderForAudioFrame()
 }
 
 
+void
+AVCodecDecoder::_ResetHwState(bool destroyBridge)
+{
+	_PruneHwGop(fHwGopCount);
+	if (destroyBridge) {
+		delete fHwVideo;
+		fHwVideo = NULL;
+		fHwInterlacedSeen = false;
+		fHwFormatChangePending = false;
+	}
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
+	fHwSoftwareSkipPts = AV_NOPTS_VALUE;
+	fHwSoftwareSkipCount = 0;
+}
+
+
+void
+AVCodecDecoder::_PruneHwGop(size_t dropCount)
+{
+	if (dropCount > fHwGopCount)
+		dropCount = fHwGopCount;
+	for (size_t i = 0; i < dropCount; i++) {
+		fHwGopBytes -= (size_t)fHwGopPackets[i]->size;
+		av_packet_free(&fHwGopPackets[i]);
+	}
+	size_t remain = fHwGopCount - dropCount;
+	if (remain > 0 && dropCount > 0) {
+		memmove(fHwGopPackets, fHwGopPackets + dropCount,
+			remain * sizeof(AVPacket*));
+	}
+	fHwGopCount = remain;
+	fHwCurrGopStart = fHwCurrGopStart > dropCount
+		? fHwCurrGopStart - dropCount : 0;
+	if (fHwGopCount == 0) {
+		fHwGopBytes = 0;
+		fHwReplayIndex = 0;
+		fHwGopDecodedCount = 0;
+		fHwLastPts = AV_NOPTS_VALUE;
+		fHwGopOverflow = false;
+	}
+}
+
+
+void
+AVCodecDecoder::_RecordHwGopPacket(const AVPacket* packet)
+{
+	static const size_t kMaxPackets = 300;
+	static const size_t kMaxBytes = 16 * 1024 * 1024;
+	if (packet == NULL || packet->data == NULL || packet->size <= 0)
+		return;
+	bool isKey = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+	if (isKey) {
+		size_t drop = (fHwGopOverflow || fHwGopCount == 0
+			|| (fHwLastPts == AV_NOPTS_VALUE && fHwCurrGopStart > 0))
+			? fHwGopCount : fHwCurrGopStart;
+		_PruneHwGop(drop);
+		fHwCurrGopStart = fHwGopCount;
+	} else if (fHwGopOverflow || fHwGopCount == 0) {
+		return;
+	}
+
+	size_t pktSize = (size_t)packet->size;
+	if (fHwGopCount >= kMaxPackets || pktSize > kMaxBytes - fHwGopBytes) {
+		if (fHwCurrGopStart > 0 && fHwLastPts != AV_NOPTS_VALUE)
+			_PruneHwGop(fHwCurrGopStart);
+		if (fHwGopCount >= kMaxPackets || pktSize > kMaxBytes - fHwGopBytes) {
+			_PruneHwGop(fHwGopCount);
+			if (!isKey) {
+				fHwGopOverflow = true;
+				return;
+			}
+		}
+	}
+	if (fHwGopPackets == NULL) {
+		fHwGopPackets = static_cast<AVPacket**>(
+			calloc(kMaxPackets, sizeof(AVPacket*)));
+	}
+	AVPacket* copy = fHwGopPackets != NULL ? av_packet_clone(packet) : NULL;
+	if (copy == NULL) {
+		_PruneHwGop(fHwGopCount);
+		fHwGopOverflow = true;
+		return;
+	}
+	fHwGopPackets[fHwGopCount++] = copy;
+	fHwGopBytes += pktSize;
+}
+
+
+bool
+AVCodecDecoder::_ShouldSkipHwReplayFrame()
+{
+	if (fHwSoftwareSkipPts != AV_NOPTS_VALUE) {
+		int64_t pts = fRawDecodedPicture->pts != AV_NOPTS_VALUE
+			? fRawDecodedPicture->pts
+			: fRawDecodedPicture->best_effort_timestamp;
+		if (pts != AV_NOPTS_VALUE && pts <= fHwSoftwareSkipPts)
+			return true;
+		fHwSoftwareSkipPts = AV_NOPTS_VALUE;
+		return false;
+	}
+	if (fHwSoftwareSkipCount > 0) {
+		fHwSoftwareSkipCount--;
+		return true;
+	}
+	return false;
+}
+
+
+bool
+AVCodecDecoder::_DrainHwSwReplay(bool* gotFrame)
+{
+	*gotFrame = false;
+	if (fHwReplayIndex >= fHwGopCount)
+		return false;
+	while (fHwReplayIndex < fHwGopCount) {
+		int s = avcodec_send_packet(fCodecContext,
+			fHwGopPackets[fHwReplayIndex]);
+		if (s != AVERROR(EAGAIN))
+			fHwReplayIndex++;
+		bool drained = false;
+		int r = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+		while (r == 0 && _ShouldSkipHwReplayFrame()) {
+			av_frame_unref(fRawDecodedPicture);
+			drained = true;
+			r = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+		}
+		if (r == 0) {
+			*gotFrame = true;
+			return true;
+		}
+		if (s == AVERROR(EAGAIN) && !drained)
+			break;
+	}
+	if (fHwReplayIndex >= fHwGopCount)
+		_PruneHwGop(fHwGopCount);
+	return true;
+}
+
+
+bool
+AVCodecDecoder::_ReplayHwGop(bool stayOnHw, bool* gotFrame)
+{
+	*gotFrame = false;
+	if (!stayOnHw) {
+		delete fHwVideo;
+		fHwVideo = NULL;
+		fHwScanoutToken = 0;
+		fHwSkippedCpuCopy = false;
+		fHwFormatChangePending = true;
+	}
+	if ((stayOnHw && fHwVideo == NULL) || fHwGopOverflow || fHwGopCount == 0) {
+		if (!stayOnHw)
+			_PruneHwGop(fHwGopCount);
+		return false;
+	}
+
+	size_t startIdx = 0;
+	if (fHwCurrGopStart > 0 && fHwLastPts != AV_NOPTS_VALUE) {
+		const AVPacket* kp = fHwGopPackets[fHwCurrGopStart];
+		int64_t kPts = kp->pts != AV_NOPTS_VALUE ? kp->pts : kp->dts;
+		if (kPts != AV_NOPTS_VALUE && fHwLastPts >= kPts)
+			startIdx = fHwCurrGopStart;
+	}
+	fHwSoftwareSkipPts = fHwLastPts;
+	fHwSoftwareSkipCount = fHwLastPts == AV_NOPTS_VALUE
+		? fHwGopDecodedCount : 0;
+
+	if (!stayOnHw) {
+		avcodec_flush_buffers(fCodecContext);
+		fHwReplayIndex = startIdx;
+		_ResetTempPacket();
+		return _DrainHwSwReplay(gotFrame);
+	}
+
+	fHwVideo->Reset();
+	bool ok = false;
+	for (size_t i = startIdx; i < fHwGopCount; i++) {
+		AVPacket* pkt = fHwGopPackets[i];
+		bool ready = false;
+		bool sk = false;
+		uint32 tok = 0;
+		int64_t pts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+		av_frame_unref(fRawDecodedPicture);
+		status_t st = fHwVideo->DecodePacket(pkt->data, (size_t)pkt->size,
+			pts, false, false, false, fRawDecodedPicture, &ready, &tok, &sk);
+		if (tok != 0)
+			fHwVideo->ReleaseScanout(tok);
+		if (st != B_OK)
+			break;
+		if (!ready)
+			continue;
+		if (fRawDecodedPicture->best_effort_timestamp == AV_NOPTS_VALUE)
+			fRawDecodedPicture->best_effort_timestamp = fRawDecodedPicture->pts;
+		if (!_ShouldSkipHwReplayFrame()) {
+			ok = (i == fHwGopCount - 1);
+			*gotFrame = ok;
+			break;
+		}
+		av_frame_unref(fRawDecodedPicture);
+	}
+	fHwSoftwareSkipPts = AV_NOPTS_VALUE;
+	fHwSoftwareSkipCount = 0;
+	return ok;
+}
+
+
+status_t
+AVCodecDecoder::_FinishHwFrame(bool exportScanout, bool skipCpuCopy,
+	uint32 scanoutToken, bool skippedCpu, bool* continueInSoftware)
+{
+	*continueInSoftware = false;
+	if (fRawDecodedPicture->best_effort_timestamp == AV_NOPTS_VALUE)
+		fRawDecodedPicture->best_effort_timestamp = fRawDecodedPicture->pts;
+
+	if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0) {
+		bool needRedecode = !fHwInterlacedSeen
+			|| fRawDecodedPicture->format == AV_PIX_FMT_BGRA
+			|| (skipCpuCopy && skippedCpu);
+		fHwInterlacedSeen = true;
+		exportScanout = false;
+		skipCpuCopy = false;
+		skippedCpu = false;
+		if (scanoutToken != 0)
+			fHwVideo->ReleaseScanout(scanoutToken);
+		scanoutToken = 0;
+		if (needRedecode) {
+			fHwFormatChangePending = true;
+			bool gotFrame = false;
+			if (_ReplayHwGop(true, &gotFrame) && gotFrame) {
+				fRawDecodedPicture->flags |= AV_FRAME_FLAG_INTERLACED;
+			} else if (_ReplayHwGop(false, &gotFrame)) {
+				if (gotFrame)
+					return _HandleNewVideoFrameAndUpdateSystemState();
+				*continueInSoftware = true;
+				return B_OK;
+			} else if (fRawDecodedPicture->data[0] == NULL) {
+				return B_LAST_BUFFER_ERROR;
+			}
+		}
+	}
+	if (!exportScanout && scanoutToken != 0) {
+		fHwVideo->ReleaseScanout(scanoutToken);
+		scanoutToken = 0;
+	}
+	fHwScanoutToken = scanoutToken;
+	fHwSkippedCpuCopy = skipCpuCopy && skippedCpu && (scanoutToken != 0);
+	fCodecContext->pix_fmt
+		= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+	status_t st = _HandleNewVideoFrameAndUpdateSystemState();
+	if (st == B_OK) {
+		if (fRawDecodedPicture->best_effort_timestamp != AV_NOPTS_VALUE)
+			fHwLastPts = fRawDecodedPicture->best_effort_timestamp;
+		fHwGopDecodedCount++;
+	} else {
+		if (fHwScanoutToken != 0 && fHwVideo != NULL)
+			fHwVideo->ReleaseScanout(fHwScanoutToken);
+		fHwScanoutToken = 0;
+		fHwSkippedCpuCopy = false;
+	}
+	return st;
+}
+
+
+status_t
+AVCodecDecoder::_DecodeHwVideoFrame(bool flush, bool* continueInSoftware)
+{
+	*continueInSoftware = false;
+	if (fHwVideo == NULL) {
+		bool swReady = false;
+		if (_DrainHwSwReplay(&swReady) && swReady)
+			return _HandleNewVideoFrameAndUpdateSystemState();
+		*continueInSoftware = true;
+		return B_OK;
+	}
+	if (!flush && !fHwInterlacedSeen
+		&& fCodecContext->field_order != AV_FIELD_UNKNOWN
+		&& fCodecContext->field_order != AV_FIELD_PROGRESSIVE) {
+		fHwInterlacedSeen = true;
+		fHwFormatChangePending = true;
+	}
+
+	bool wantBgra = (fOutputColorSpace == B_RGB32) && !fHwInterlacedSeen;
+	bool exportScanout = wantBgra && fHwOverlayIo != NULL
+		&& (fHwOverlayIo->req_flags
+			& RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT) != 0;
+	bool skipCpuCopy = exportScanout
+		&& (fHwOverlayIo->req_flags
+			& RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY) != 0;
+	bool frameReady = false;
+	bool skippedCpu = false;
+	uint32 scanoutToken = 0;
+	status_t rc = B_OK;
+
+	do {
+		if (!flush) {
+			status_t load = _LoadNextChunkIfNeededAndAssignStartTime();
+			if (load == B_LAST_BUFFER_ERROR)
+				return _FlushOneVideoFrameFromDecoderBuffer();
+			if (load != B_OK)
+				return load;
+			if (fTempPacket->size < 0)
+				return B_BAD_DATA;
+			if (!fTempPacketRecorded) {
+				_RecordHwGopPacket(fTempPacket);
+				fTempPacketRecorded = true;
+			}
+		}
+		int64_t pts = flush ? AV_NOPTS_VALUE
+			: (fTempPacket->pts != AV_NOPTS_VALUE
+				? fTempPacket->pts : fTempPacket->dts);
+		av_frame_unref(fRawDecodedPicture);
+		rc = fHwVideo->DecodePacket(flush ? NULL : fTempPacket->data,
+			flush ? 0 : (size_t)fTempPacket->size, pts, wantBgra,
+			exportScanout, skipCpuCopy, fRawDecodedPicture, &frameReady,
+			&scanoutToken, &skippedCpu);
+		if (rc == B_LAST_BUFFER_ERROR || (flush && rc == B_OK && !frameReady)) {
+			fHwVideo->Reset();
+			_PruneHwGop(fHwGopCount);
+			if (!flush)
+				_ResetTempPacket();
+			return B_LAST_BUFFER_ERROR;
+		}
+		if (rc != B_OK)
+			break;
+		if (!flush)
+			_ResetTempPacket();
+	} while (!flush && !frameReady);
+
+	if (rc != B_OK) {
+		bool swReady = false;
+		bool replayed = _ReplayHwGop(false, &swReady);
+		if (replayed && swReady)
+			return _HandleNewVideoFrameAndUpdateSystemState();
+		if (!replayed && flush)
+			return B_LAST_BUFFER_ERROR;
+		*continueInSoftware = true;
+		return B_OK;
+	}
+
+	return _FinishHwFrame(exportScanout, skipCpuCopy, scanoutToken, skippedCpu,
+		continueInSoftware);
+}
+
+
 /*! \brief Decodes next video frame.
 
     We decode exactly one video frame into fDecodedData. To achieve this goal,
@@ -1495,7 +1915,21 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 	bigtime_t startTime = system_time();
 #endif
 
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
+
+	if (fHwVideo != NULL || fHwReplayIndex < fHwGopCount) {
+		bool continueInSoftware = false;
+		status_t st = _DecodeHwVideoFrame(false, &continueInSoftware);
+		if (!continueInSoftware)
+			return st;
+	}
+
 	error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+	while (error == 0 && _ShouldSkipHwReplayFrame()) {
+		av_frame_unref(fRawDecodedPicture);
+		error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+	}
 
 	if (error == AVERROR_EOF)
 		return B_LAST_BUFFER_ERROR;
@@ -1527,8 +1961,14 @@ AVCodecDecoder::_DecodeNextVideoFrame()
 			// Packet is consumed, clear it
 			fTempPacket->data = NULL;
 			fTempPacket->size = 0;
+			fTempPacketRecorded = false;
 
 			error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+			while (error == 0 && _ShouldSkipHwReplayFrame()) {
+				av_frame_unref(fRawDecodedPicture);
+				error = avcodec_receive_frame(fCodecContext,
+					fRawDecodedPicture);
+			}
 			if (error != 0 && error != AVERROR(EAGAIN)) {
 				TRACE("[v] frame %" B_PRId64 " decoding error: error code: %d, chunk size: %ld\n",
 					fFrame, error, fChunkBufferSize);
@@ -1757,9 +2197,25 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 			fRawDecodedPicture->height);
 		return B_LAST_BUFFER_ERROR;
 	} else if (fRawDecodedPicture->format != fDecodedPixelFormat) {
-		fprintf(stderr, "AVCodecDecoder: video pixel format changed "
-			"mid-stream, not supported\n");
-		return B_LAST_BUFFER_ERROR;
+		if (fHwFormatChangePending) {
+			fHwFormatChangePending = false;
+			fDecodedPixelFormat
+				= static_cast<AVPixelFormat>(fRawDecodedPicture->format);
+#if USE_SWS_FOR_COLOR_SPACE_CONVERSION
+			if (fSwsContext != NULL) {
+				sws_freeContext(fSwsContext);
+				fSwsContext = NULL;
+			}
+#else
+			fFormatConversionFunc = 0;
+#endif
+		} else {
+			fprintf(stderr, "AVCodecDecoder: video pixel format changed "
+				"mid-stream, not supported\n");
+			return B_LAST_BUFFER_ERROR;
+		}
+	} else {
+		fHwFormatChangePending = false;
 	}
 
 	_UpdateMediaHeaderForVideoFrame();
@@ -1799,11 +2255,25 @@ AVCodecDecoder::_HandleNewVideoFrameAndUpdateSystemState()
 status_t
 AVCodecDecoder::_FlushOneVideoFrameFromDecoderBuffer()
 {
+	fHwScanoutToken = 0;
+	fHwSkippedCpuCopy = false;
+
+	if (fHwVideo != NULL || fHwReplayIndex < fHwGopCount) {
+		bool continueInSoftware = false;
+		status_t st = _DecodeHwVideoFrame(true, &continueInSoftware);
+		if (!continueInSoftware)
+			return st;
+	}
+
 	// Tell the decoder there is nothing to send anymore
 	avcodec_send_packet(fCodecContext, NULL);
 
 	// Get any remaining frame
 	int error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+	while (error == 0 && _ShouldSkipHwReplayFrame()) {
+		av_frame_unref(fRawDecodedPicture);
+		error = avcodec_receive_frame(fCodecContext, fRawDecodedPicture);
+	}
 
 	if (error != 0 && error != AVERROR(EAGAIN)) {
 		// video buffer is flushed successfully
@@ -1891,12 +2361,19 @@ AVCodecDecoder::_UpdateMediaHeaderForVideoFrame()
 status_t
 AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 {
+	if (fHwSkippedCpuCopy && fHwScanoutToken != 0) {
+		fDecodedDataSizeInBytes = fHeader.size_used;
+		fConvertedToTarget = true;
+		return B_OK;
+	}
+
 	int displayWidth = fRawDecodedPicture->width;
 	int displayHeight = fRawDecodedPicture->height;
 	AVFrame deinterlacedPicture;
 	bool useDeinterlacedPicture = false;
 
-	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) {
+	if ((fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED) != 0
+		&& fRawDecodedPicture->data[0] != NULL) {
 		AVFrame rawPicture;
 		rawPicture.data[0] = fRawDecodedPicture->data[0];
 		rawPicture.data[1] = fRawDecodedPicture->data[1];
@@ -1913,9 +2390,12 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 			return B_NO_MEMORY;
 
 		// deinterlace implemented using avfilter
-		_ProcessFilterGraph(&deinterlacedPicture, &rawPicture,
-			fDecodedPixelFormat, displayWidth, displayHeight);
-		useDeinterlacedPicture = true;
+		if (_ProcessFilterGraph(&deinterlacedPicture, &rawPicture,
+				fDecodedPixelFormat, displayWidth, displayHeight) == B_OK) {
+			useDeinterlacedPicture = true;
+		} else {
+			av_freep(&deinterlacedPicture.data[0]);
+		}
 	}
 
 	// Some decoders do not set pix_fmt until they have decoded 1 frame
@@ -2009,7 +2489,7 @@ AVCodecDecoder::_DeinterlaceAndColorConvertVideoFrame()
 		}
 	}
 
-	if (fRawDecodedPicture->flags & AV_FRAME_FLAG_INTERLACED)
+	if (useDeinterlacedPicture)
 		av_freep(&deinterlacedPicture.data[0]);
 
 	fConvertedToTarget = target != fDecodedData;
