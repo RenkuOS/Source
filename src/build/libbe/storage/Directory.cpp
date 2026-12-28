@@ -202,7 +202,8 @@ BDirectory::SetTo(const BDirectory* dir, const char* path)
 
 	if (dir == this) {
 		// cleanup after _SetTo(), whether it worked or not
-		_kern_close(dirFD);
+		if (dirFD >= 0)
+			_kern_close(dirFD);
 	}
 
 	if (error < 0)

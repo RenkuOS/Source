@@ -2618,9 +2618,17 @@ public:
 		CPPUNIT_ASSERT(root.Contains(&entry));
 
 		// a dir still doesn't contain a sibling starting with its name
-		BDirectory boot("/boot");
-		CPPUNIT_ASSERT(boot.Contains("/boot/home"));
-		CPPUNIT_ASSERT(!boot.Contains("/dev"));
+		mkdir("/tmp/contains-ab", 0755);
+		mkdir("/tmp/contains-abc", 0755);
+		BDirectory dir("/tmp/contains-ab");
+		status_t error = dir.InitCheck();
+		bool containsItself = dir.Contains("/tmp/contains-ab");
+		bool containsSibling = dir.Contains("/tmp/contains-abc");
+		rmdir("/tmp/contains-ab");
+		rmdir("/tmp/contains-abc");
+		CPPUNIT_ASSERT_EQUAL(B_OK, error);
+		CPPUNIT_ASSERT(containsItself);
+		CPPUNIT_ASSERT(!containsSibling);
 	}
 };
 
