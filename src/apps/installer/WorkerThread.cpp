@@ -314,10 +314,20 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 		|| destDir.InitCheck() != B_OK))
 		errText.SetTo(B_TRANSLATE("Failed to create EFI loader directory!"));
 
-	if (errText.IsEmpty() && rename
-		&& (destDir.FindEntry(archLoader, &existingEntry) != B_OK
-		|| existingEntry.Rename(archLoaderBackup, true) != B_OK))
-		errText.SetTo(B_TRANSLATE("Failed to rename existing loader!"));
+	if (errText.IsEmpty() && rename) {
+		err = destDir.FindEntry(archLoader, &existingEntry);
+		if (err == B_OK)
+			err = existingEntry.Rename(archLoaderBackup);
+		// Keep earlier backups, one may be the only copy of another system's
+		// loader.
+		for (int32 i = 2; err == B_FILE_EXISTS; i++) {
+			archLoaderBackup = arch_efi_default_prefix();
+			archLoaderBackup << "_old" << i << ".EFI";
+			err = existingEntry.Rename(archLoaderBackup);
+		}
+		if (err != B_OK)
+			errText.SetTo(B_TRANSLATE("Failed to rename existing loader!"));
+	}
 
 	if (errText.IsEmpty()
 		&& (err = destDir.CreateFile(archLoader, &loaderDest, true)) == B_FILE_EXISTS) {
