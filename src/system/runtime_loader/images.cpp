@@ -41,6 +41,10 @@
 #	define MAX_PAGE_SIZE	B_PAGE_SIZE
 #endif
 
+// The largest segment alignment honored when loading an image; a larger
+// p_align is treated as this.
+#define MAX_SEGMENT_ALIGNMENT	0x200000
+
 
 bool gInvalidImageIDs;
 
@@ -310,7 +314,8 @@ put_image_dependencies(image_t* image)
 
 
 status_t
-map_image(int fd, char const* path, image_t* image, bool fixed)
+map_image(int fd, char const* path, image_t* image, bool fixed,
+	const segment_alignment& alignment)
 {
 	// cut the file name from the path as base name for the created areas
 	const char* baseName = strrchr(path, '/');
@@ -320,6 +325,9 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 		baseName = path;
 
 	// determine how much space we need for all loaded segments
+
+	addr_t segmentAlignment = min_c(alignment.largest,
+		(addr_t)MAX_SEGMENT_ALIGNMENT);
 
 	addr_t reservedAddress = 0;
 	addr_t loadAddress;
@@ -343,13 +351,14 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 		}
 
 		// Reject an unreasonable amount of unused space before a region: more
-		// than twice MAX_PAGE_SIZE after the end of the regions before it.
-		// Aligning a segment to the linker's maximum page size leaves up to
-		// that much, before each of lld's usually four segments; the factor
-		// two is the margin this check has always allowed. The region for a
-		// segment's bss directly follows the segment's, so needs none.
-		if (i > 0 && loadAddress
-				> reservedAddress + reservedSize + MAX_PAGE_SIZE * 2)
+		// than twice MAX_PAGE_SIZE, or the largest segment alignment if that
+		// is bigger, after the end of the regions before it. Aligning a
+		// segment leaves up to that much, before each of lld's usually four
+		// segments; the factor two is the margin this check has always
+		// allowed. The region for a segment's bss directly follows the
+		// segment's, so needs none.
+		if (i > 0 && loadAddress > reservedAddress + reservedSize
+				+ max_c((addr_t)MAX_PAGE_SIZE, segmentAlignment) * 2)
 			return B_BAD_DATA;
 
 		size_t size = TO_PAGE_SIZE(loadAddress + image->regions[i].vmsize)
@@ -358,10 +367,31 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 			reservedSize = size;
 	}
 
+	// A relocatable image must be moved by a multiple of a segment's
+	// alignment, or a segment that asks for more than the others (a .bss
+	// aligned to 64 KiB, say) isn't aligned after loading. Reserve that much
+	// more, and start the image at the first suitable address in the range.
+	// When every segment asks for the same, that is the linker's maximum page
+	// size (2 MiB for many x86_64 programs), which nothing relies on: it is
+	// left alone, as honoring it would only make the load address less
+	// random.
+	size_t slack = 0;
+	if (addressSpecifier != B_EXACT_ADDRESS
+		&& segmentAlignment > alignment.smallest
+		&& segmentAlignment > B_PAGE_SIZE)
+		slack = segmentAlignment - B_PAGE_SIZE;
+	reservedSize += slack;
+
 	// reserve that space and allocate the areas from that one
 	if (_kern_reserve_address_range(&reservedAddress, addressSpecifier,
 			reservedSize) != B_OK)
 		return B_NO_MEMORY;
+
+	addr_t imageAddress = reservedAddress;
+	if (slack != 0) {
+		imageAddress += (image->regions[0].vmstart - reservedAddress)
+			& (segmentAlignment - 1);
+	}
 
 	for (uint32 i = 0; i < image->num_regions; i++) {
 		elf_region_t& region = image->regions[i];
@@ -377,9 +407,9 @@ map_image(int fd, char const* path, image_t* image, bool fixed)
 			addressSpecifier);
 
 		// If the image position is arbitrary, we must let it point to the start
-		// of the reserved address range.
+		// of the image in the reserved address range.
 		if (addressSpecifier != B_EXACT_ADDRESS)
-			loadAddress = reservedAddress;
+			loadAddress = imageAddress;
 
 		if ((region.flags & RFLAG_ANON) != 0) {
 			region.id = _kern_create_area(regionName,

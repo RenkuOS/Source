@@ -95,6 +95,7 @@ int
 main(void)
 {
 	void* address = NULL;
+	char* volatile buffer;
 	area_id area;
 	int fd, ok, i;
 
@@ -124,7 +125,10 @@ main(void)
 	check(has_bss_only_segment(),
 		"this program has a LOAD segment with FileSiz 0");
 
-	ok = ((addr_t)sBuffer & 0xffff) == 0;
+	// read the address at run time: the compiler knows sBuffer is aligned,
+	// and would leave the check out
+	buffer = sBuffer;
+	ok = ((addr_t)buffer & 0xffff) == 0;
 	for (i = 0; i < (int)sizeof(sBuffer); i++) {
 		if (((volatile char*)sBuffer)[i] != 0)
 			ok = 0;

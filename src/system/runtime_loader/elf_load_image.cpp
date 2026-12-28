@@ -105,6 +105,34 @@ count_regions(const char* imagePath, char const* buff, int phnum, int phentsize)
 }
 
 
+/*!	Gets the largest and the smallest alignment the image's LOAD segments
+	ask for, at least B_PAGE_SIZE. An alignment that isn't a power of two
+	counts as B_PAGE_SIZE.
+*/
+static void
+get_segment_alignment(char const* buff, int phnum, int phentsize,
+	segment_alignment& alignment)
+{
+	alignment.largest = 0;
+	alignment.smallest = 0;
+	for (int i = 0; i < phnum; i++) {
+		const elf_phdr* pheader = (const elf_phdr*)(buff + i * phentsize);
+		if (pheader->p_type != PT_LOAD)
+			continue;
+
+		addr_t align = pheader->p_align;
+		if (align < B_PAGE_SIZE || (align & (align - 1)) != 0)
+			align = B_PAGE_SIZE;
+		if (align > alignment.largest)
+			alignment.largest = align;
+		if (alignment.smallest == 0 || align < alignment.smallest)
+			alignment.smallest = align;
+	}
+	if (alignment.largest == 0)
+		alignment.largest = alignment.smallest = B_PAGE_SIZE;
+}
+
+
 static status_t
 parse_program_headers(image_t* image, char* buff, int phnum, int phentsize)
 {
@@ -632,7 +660,10 @@ load_image(char const* name, image_type type, const char* rpath, const char* run
 		goto err2;
 	}
 
-	status = map_image(fd, path, image, eheader.e_type == ET_EXEC);
+	segment_alignment alignment;
+	get_segment_alignment(pheaderBuffer, eheader.e_phnum, eheader.e_phentsize,
+		alignment);
+	status = map_image(fd, path, image, eheader.e_type == ET_EXEC, alignment);
 	if (status < B_OK) {
 		FATAL("%s: Could not map image: %s\n", image->path, strerror(status));
 		status = B_ERROR;

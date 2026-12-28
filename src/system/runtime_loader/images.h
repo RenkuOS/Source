@@ -60,7 +60,15 @@ void		put_image(image_t* image);
 void		put_images_kept_for_threads();
 void		put_image_dependencies(image_t* image);
 
-status_t	map_image(int fd, char const* path, image_t* image, bool fixed);
+// the alignments an image's LOAD segments ask for (their p_align)
+struct segment_alignment {
+	addr_t	largest;
+	addr_t	smallest;
+};
+
+
+status_t	map_image(int fd, char const* path, image_t* image, bool fixed,
+			const segment_alignment& alignment);
 void		unmap_image(image_t* image);
 void		remap_images();
 
