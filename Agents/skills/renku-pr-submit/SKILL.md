@@ -78,10 +78,17 @@ directly to `main`.
    works merely because it compiles.
 3. **Kernel / boot / driver QEMU verification:** Whenever the PR touches
    kernel code (`src/system/kernel/**`, `src/add-ons/kernel/**`,
-   `src/system/boot/**`, or kernel headers), build the image/kernel, boot and
-   verify it in QEMU (capturing the serial/boot log and confirming clean boot
-   plus relevant runtime checks with zero KDL/panics), and **include the
-   QEMU boot/verification log excerpt in the PR description**.
+   `src/system/boot/**`, or kernel headers):
+   - Build a clean QEMU test image from `RenkuOS/Source:main` with **only
+     this PR applied** if the PR is independent.
+   - If the PR depends on other unmerged PRs, stack all prerequisite
+     dependent PRs onto `RenkuOS/Source:main` first, apply this PR on top,
+     and build the QEMU image from that exact stack (never test only inside
+     an unrelated integration branch).
+   - Boot and verify the built image in QEMU (capturing the serial/boot log
+     and confirming clean boot plus relevant runtime checks with zero
+     KDL/panics), and **include the QEMU boot/verification log excerpt (plus
+     any stacked prerequisite PR numbers) in the PR description**.
 4. Re-run `pr-preflight.sh` on the final commits:
    ```bash
    Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh \
