@@ -16,6 +16,7 @@
 #include <net_device.h>
 
 #include <lock.h>
+#include <thread.h>
 #include <util/AutoLock.h>
 
 #include <KernelExport.h>
@@ -39,6 +40,19 @@
 static mutex sLock;
 static DeviceInterfaceList sInterfaces;
 static uint32 sDeviceIndex;
+
+// The active LocalDelivery objects, by thread
+static const uint32 kLocalDeliveryBuckets = 64;
+	// a power of two
+struct local_delivery_bucket {
+	mutex							lock;
+	DoublyLinkedList<LocalDelivery>	deliveries;
+};
+static local_delivery_bucket sLocalDeliveries[kLocalDeliveryBuckets];
+
+// A sending thread delivers at most this many buffers in a row; the consumer
+// thread does the rest.
+static const uint32 kMaxLocalDeliveries = 64;
 
 
 /*!	A service thread for each device interface. It just reads as many packets
@@ -119,6 +133,57 @@ run_device_handler(net_device_interface* interface, net_device_handler* handler,
 }
 
 
+/*!	Passes a buffer from the receive queue to its domain, or to the handlers
+	of the device.
+	You need to hold the deliver lock when calling this function.
+*/
+static void
+deliver_buffer(net_device_interface* interface, net_buffer* buffer)
+{
+	ASSERT_LOCKED_MUTEX(&interface->deliver_lock);
+
+	buffer->index = interface->device->index;
+
+	if (buffer->interface_address != NULL) {
+		// If the interface is already specified, this buffer was
+		// delivered locally.
+		if (buffer->interface_address->domain->module->receive_data(buffer)
+				== B_OK)
+			buffer = NULL;
+	} else {
+		sockaddr_dl& linkAddress = *(sockaddr_dl*)buffer->source;
+		int32 genericType = buffer->type;
+		int32 specificType = B_NET_FRAME_TYPE(linkAddress.sdl_type,
+			ntohs(linkAddress.sdl_e_type));
+
+		// Find handler for this packet
+
+		RecursiveLocker locker(interface->receive_lock);
+
+		net_device_handler* handler = interface->receive_funcs.First();
+		while (buffer != NULL && handler != NULL) {
+			// If the handler returns B_OK, it consumed the buffer - first
+			// handler wins.
+			if ((handler->type == genericType
+					|| handler->type == specificType)
+				&& run_device_handler(interface, handler, buffer) == B_OK)
+				buffer = NULL;
+
+			net_device_handler* next
+				= interface->receive_funcs.GetNext(handler);
+			if (handler->removed) {
+				interface->receive_funcs.Remove(handler);
+				delete handler;
+			}
+			handler = next;
+		}
+	}
+
+	if (buffer != NULL)
+		gNetBufferModule.free(buffer);
+}
+
+
 static status_t
 device_consumer_thread(void* _interface)
 {
@@ -126,58 +191,152 @@ device_consumer_thread(void* _interface)
 	net_buffer* buffer;
 
 	while (atomic_get(&interface->ref_count) > 0) {
-		ssize_t status = fifo_dequeue_buffer(&interface->receive_queue, 0,
-			B_INFINITE_TIMEOUT, &buffer);
-		if (status != B_OK) {
-			if (status == B_INTERRUPTED)
-				continue;
+		// Wait without the deliver lock, but only take a buffer with it: a
+		// sending thread could deliver a later one first otherwise.
+		status_t status = fifo_wait_for_buffer(&interface->receive_queue);
+		if (status == B_INTERRUPTED)
+			continue;
+		if (status != B_OK)
 			break;
+
+		MutexLocker locker(interface->deliver_lock);
+		if (fifo_dequeue_buffer(&interface->receive_queue, MSG_DONTWAIT, 0,
+				&buffer) == B_OK) {
+			deliver_buffer(interface, buffer);
 		}
-
-		if (buffer->interface_address != NULL) {
-			// If the interface is already specified, this buffer was
-			// delivered locally.
-			buffer->index = interface->device->index;
-			if (buffer->interface_address->domain->module->receive_data(buffer)
-					== B_OK)
-				buffer = NULL;
-		} else {
-			sockaddr_dl& linkAddress = *(sockaddr_dl*)buffer->source;
-			int32 genericType = buffer->type;
-			int32 specificType = B_NET_FRAME_TYPE(linkAddress.sdl_type,
-				ntohs(linkAddress.sdl_e_type));
-
-			buffer->index = interface->device->index;
-
-			// Find handler for this packet
-
-			RecursiveLocker locker(interface->receive_lock);
-
-			net_device_handler* handler = interface->receive_funcs.First();
-			while (buffer != NULL && handler != NULL) {
-				// If the handler returns B_OK, it consumed the buffer - first
-				// handler wins.
-				if ((handler->type == genericType
-						|| handler->type == specificType)
-					&& run_device_handler(interface, handler, buffer) == B_OK)
-					buffer = NULL;
-
-				net_device_handler* next
-					= interface->receive_funcs.GetNext(handler);
-				if (handler->removed) {
-					interface->receive_funcs.Remove(handler);
-					delete handler;
-				}
-				handler = next;
-			}
-		}
-
-		if (buffer != NULL)
-			gNetBufferModule.free(buffer);
 	}
 
 	return B_OK;
 }
+
+
+// #pragma mark - LocalDelivery
+
+
+static inline local_delivery_bucket&
+local_delivery_bucket_for(thread_id thread)
+{
+	return sLocalDeliveries[thread & (kLocalDeliveryBuckets - 1)];
+}
+
+
+LocalDelivery::LocalDelivery()
+	:
+	fThread(-1),
+	fInterface(NULL)
+{
+	// Kernel code may hold locks of its own while it sends. And a thread of
+	// low priority may not get to run for a while in the middle of a delivery,
+	// which would hold up everyone else's local packets.
+	Thread* thread = thread_get_current_thread();
+	if (!is_syscall() || thread->priority < B_NORMAL_PRIORITY)
+		return;
+
+	fThread = thread->id;
+
+	local_delivery_bucket& bucket = local_delivery_bucket_for(fThread);
+	MutexLocker locker(bucket.lock);
+	bucket.deliveries.Add(this, false);
+}
+
+
+LocalDelivery::~LocalDelivery()
+{
+	if (fThread < 0)
+		return;
+
+	Flush();
+
+	local_delivery_bucket& bucket = local_delivery_bucket_for(fThread);
+	MutexLocker locker(bucket.lock);
+	bucket.deliveries.Remove(this);
+}
+
+
+/*!	Delivers the buffers waiting in the receive queue, including those sent
+	in response to them.
+*/
+void
+LocalDelivery::Flush()
+{
+	net_device_interface* interface = fInterface;
+	if (interface == NULL)
+		return;
+
+	// If another thread is delivering already, it will find our buffers, too:
+	// it either gets to them, or it wakes the consumer thread below.
+	uint32 count = 0;
+	if (mutex_trylock(&interface->deliver_lock) == B_OK) {
+		net_buffer* buffer;
+		while (count++ < kMaxLocalDeliveries
+			&& fifo_dequeue_buffer(&interface->receive_queue, MSG_DONTWAIT, 0,
+				&buffer) == B_OK) {
+			deliver_buffer(interface, buffer);
+		}
+
+		mutex_unlock(&interface->deliver_lock);
+		fifo_wake_reader(&interface->receive_queue);
+	}
+
+	fInterface = NULL;
+	put_device_interface(interface);
+}
+
+
+/*static*/ LocalDelivery*
+LocalDelivery::Current()
+{
+	const thread_id thread = find_thread(NULL);
+	local_delivery_bucket& bucket = local_delivery_bucket_for(thread);
+	MutexLocker locker(bucket.lock);
+
+	DoublyLinkedList<LocalDelivery>::Iterator iterator
+		= bucket.deliveries.GetIterator();
+	while (LocalDelivery* delivery = iterator.Next()) {
+		if (delivery->fThread == thread)
+			return delivery;
+	}
+
+	return NULL;
+}
+
+
+/*!	Puts a buffer sent to this computer into the receive queue of the
+	\a interface. Wakes its consumer thread, unless the current thread is going
+	to deliver the buffer itself.
+*/
+/*static*/ status_t
+LocalDelivery::Enqueue(net_device_interface* interface, net_buffer* buffer)
+{
+	// Other devices also have packets from the network in their queue, and
+	// those must not wait for a thread of an application.
+	LocalDelivery* delivery = NULL;
+	if ((interface->device->flags & IFF_LOOPBACK) != 0)
+		delivery = Current();
+
+	if (delivery == NULL || (delivery->fInterface != NULL
+			&& delivery->fInterface != interface)) {
+		return fifo_enqueue_buffer(&interface->receive_queue, buffer);
+	}
+
+	if (delivery->fInterface == NULL)
+		delivery->fInterface = acquire_device_interface(interface);
+
+	return fifo_enqueue_buffer(&interface->receive_queue, buffer,
+		delivery->fInterface == NULL);
+}
+
+
+void
+flush_local_delivery()
+{
+	LocalDelivery* delivery = LocalDelivery::Current();
+	if (delivery != NULL)
+		delivery->Flush();
+}
+
+
+// #pragma mark -
 
 
 /*!	The domain's device receive handler - this will inject the net_buffers into
@@ -216,6 +375,7 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 
 	recursive_lock_init(&interface->receive_lock, "device interface receive");
 	recursive_lock_init(&interface->monitor_lock, "device interface monitors");
+	mutex_init(&interface->deliver_lock, "device interface deliver");
 	interface->running_handler = NULL;
 	interface->handler_done.Init(interface, "device handler");
 
@@ -252,6 +412,7 @@ allocate_device_interface(net_device* device, net_device_module_info* module)
 error2:
 	uninit_fifo(&interface->receive_queue);
 error1:
+	mutex_destroy(&interface->deliver_lock);
 	recursive_lock_destroy(&interface->receive_lock);
 	recursive_lock_destroy(&interface->monitor_lock);
 	delete interface;
@@ -913,6 +1074,11 @@ init_device_interfaces()
 	new (&sInterfaces) DeviceInterfaceList;
 		// static C++ objects are not initialized in the module startup
 
+	for (uint32 i = 0; i < kLocalDeliveryBuckets; i++) {
+		mutex_init(&sLocalDeliveries[i].lock, "local deliveries");
+		new (&sLocalDeliveries[i].deliveries) DoublyLinkedList<LocalDelivery>;
+	}
+
 #if ENABLE_DEBUGGER_COMMANDS
 	add_debugger_command("net_device_interface", &dump_device_interface,
 		"Dump the given network device interface");
@@ -930,6 +1096,9 @@ uninit_device_interfaces()
 	remove_debugger_command("net_device_interface", &dump_device_interface);
 	remove_debugger_command("net_device_interfaces", &dump_device_interfaces);
 #endif
+
+	for (uint32 i = 0; i < kLocalDeliveryBuckets; i++)
+		mutex_destroy(&sLocalDeliveries[i].lock);
 
 	mutex_destroy(&sLock);
 	return B_OK;

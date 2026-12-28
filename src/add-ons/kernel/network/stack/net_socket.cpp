@@ -7,6 +7,7 @@
  */
 
 
+#include "device_interfaces.h"
 #include "stack_private.h"
 
 #include <stdlib.h>
@@ -1136,6 +1137,7 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	if (status != B_OK)
 		return status;
 
+	LocalDelivery delivery;
 	return socket->first_info->connect(socket->first_protocol, address);
 }
 
@@ -1575,7 +1577,11 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		memcpy(buffer->destination, address, addressLength);
 		buffer->destination->sa_len = addressLength;
 
-		status = socket->first_info->send_data(socket->first_protocol, buffer);
+		{
+			LocalDelivery delivery;
+			status = socket->first_info->send_data(socket->first_protocol,
+				buffer);
+		}
 		if (status != B_OK) {
 			// we only send signals when called from userland
 			if (status == EPIPE && is_syscall() && !nosignal)

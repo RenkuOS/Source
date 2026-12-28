@@ -202,7 +202,7 @@ uninit_fifo(net_fifo* fifo)
 
 
 static inline status_t
-base_fifo_enqueue_buffer(net_fifo* fifo, net_buffer* buffer)
+base_fifo_enqueue_buffer(net_fifo* fifo, net_buffer* buffer, bool notify = true)
 {
 	if (fifo->max_bytes > 0
 		&& fifo->current_bytes + buffer->size > fifo->max_bytes)
@@ -210,7 +210,8 @@ base_fifo_enqueue_buffer(net_fifo* fifo, net_buffer* buffer)
 
 	list_add_item(&fifo->buffers, buffer);
 	fifo->current_bytes += buffer->size;
-	fifo_notify_one_reader(fifo->waiting, fifo->notify);
+	if (notify)
+		fifo_notify_one_reader(fifo->waiting, fifo->notify);
 
 	return B_OK;
 }
@@ -219,8 +220,45 @@ base_fifo_enqueue_buffer(net_fifo* fifo, net_buffer* buffer)
 status_t
 fifo_enqueue_buffer(net_fifo* fifo, net_buffer* buffer)
 {
+	return fifo_enqueue_buffer(fifo, buffer, true);
+}
+
+
+/*!	If \a notify is false, a waiting reader is not woken; the caller has to
+	take the buffer out itself, or call fifo_wake_reader().
+*/
+status_t
+fifo_enqueue_buffer(net_fifo* fifo, net_buffer* buffer, bool notify)
+{
 	MutexLocker locker(fifo->lock);
-	return base_fifo_enqueue_buffer(fifo, buffer);
+	return base_fifo_enqueue_buffer(fifo, buffer, notify);
+}
+
+
+/*!	Waits until there is a buffer in the FIFO, and leaves it there. Another
+	reader may have taken it by the time this function returns.
+*/
+status_t
+fifo_wait_for_buffer(net_fifo* fifo)
+{
+	MutexLocker locker(fifo->lock);
+	if (!list_is_empty(&fifo->buffers))
+		return B_OK;
+
+	fifo->waiting++;
+	locker.Unlock();
+
+	return acquire_sem_etc(fifo->notify, 1, B_CAN_INTERRUPT, 0);
+}
+
+
+/*!	Wakes a waiting reader if there is a buffer in the FIFO. */
+void
+fifo_wake_reader(net_fifo* fifo)
+{
+	MutexLocker locker(fifo->lock);
+	if (!list_is_empty(&fifo->buffers))
+		fifo_notify_one_reader(fifo->waiting, fifo->notify);
 }
 
 
