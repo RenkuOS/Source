@@ -20,6 +20,7 @@
 #include "ValueNodeContainer.h"
 
 
+class FunctionInstance;
 class SourceLanguage;
 class StackFrame;
 class StackTrace;
@@ -84,6 +85,8 @@ public:
 
 			status_t			EvaluateExpression(const char * expression,
 									SourceLanguage* language, target_addr_t& address);
+
+			void				LoadSourceCode(FunctionInstance* function);
 
 			status_t			GetMemoryBlock(target_addr_t address,
 									TeamMemoryBlock*& block);

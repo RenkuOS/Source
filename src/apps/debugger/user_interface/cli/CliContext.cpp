@@ -10,6 +10,8 @@
 #include <AutoDeleter.h>
 #include <AutoLocker.h>
 
+#include "Function.h"
+#include "FunctionInstance.h"
 #include "StackTrace.h"
 #include "UserInterface.h"
 #include "Value.h"
@@ -23,6 +25,10 @@
 // enough. Should that ever change, we would need a thread-safe
 // EditLine* -> CliContext* map.
 static CliContext* sCurrentContext;
+
+// how long to wait for source code: at most 5 s
+static const bigtime_t kSourceCodeLoadingCheckInterval = 5000;
+static const int32 kMaxSourceCodeLoadingChecks = 1000;
 
 
 // #pragma mark - Event
@@ -328,6 +334,30 @@ CliContext::EvaluateExpression(const char* expression,
 	}
 
 	return B_OK;
+}
+
+
+/*!	Loads the source code of the function, if it's available. The debugger
+	steps by source code statements then.
+*/
+void
+CliContext::LoadSourceCode(FunctionInstance* functionInstance)
+{
+	Function* function = functionInstance->GetFunction();
+	if (function == NULL || function->SourceFile() == NULL)
+		return;
+
+	fListener->FunctionSourceCodeRequested(functionInstance, false);
+
+	for (int32 i = 0; i < kMaxSourceCodeLoadingChecks && !fTerminating; i++) {
+		AutoLocker< ::Team> teamLocker(fTeam);
+		if (functionInstance->SourceCodeState() != FUNCTION_SOURCE_LOADING
+			&& function->SourceCodeState() != FUNCTION_SOURCE_LOADING) {
+			return;
+		}
+		teamLocker.Unlock();
+		snooze(kSourceCodeLoadingCheckInterval);
+	}
 }
 
 

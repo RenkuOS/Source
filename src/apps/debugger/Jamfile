@@ -69,15 +69,20 @@ local sources =
 	CommandLineUserInterface.cpp
 
 	# user_interface/cli/commands
+	CliBreakpointCommand.cpp
 	CliCommand.cpp
 	CliContinueCommand.cpp
 	CliDebugReportCommand.cpp
+	CliDisassembleCommand.cpp
 	CliDumpMemoryCommand.cpp
 	CliDumpStringCommand.cpp
+	CliListCommand.cpp
 	CliPrintVariableCommand.cpp
 	CliQuitCommand.cpp
+	CliRegistersCommand.cpp
 	CliStackFrameCommand.cpp
 	CliStackTraceCommand.cpp
+	CliStepCommand.cpp
 	CliStopCommand.cpp
 	CliThreadCommand.cpp
 	CliThreadsCommand.cpp
