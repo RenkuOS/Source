@@ -281,7 +281,7 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 	BFile loaderDest;
 	BPath destPath;
 	BEntry existingEntry;
-	off_t size;
+	off_t size = 0;
 	BString errText;
 	status_t err = B_OK;
 
