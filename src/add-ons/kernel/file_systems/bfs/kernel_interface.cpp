@@ -1371,6 +1371,10 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	if (oldDirectory != newDirectory)
 		newDirectory->WriteLockInTransaction(transaction);
 
+	// don't move anything into a removed directory, it would be lost
+	if (newDirectory->IsDeleted())
+		return B_ENTRY_NOT_FOUND;
+
 	// are we allowed to do what we've been told?
 	status_t status = oldDirectory->CheckPermissions(W_OK);
 	if (status == B_OK)
