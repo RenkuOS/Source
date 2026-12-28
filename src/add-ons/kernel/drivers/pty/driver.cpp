@@ -253,8 +253,11 @@ master_open(const char *name, uint32 flags, void **_cookie)
 		}
 		if (index >= (int32)kNumTTYs)
 			return ENOSPC;
-	} else if (gMasterTTYs[index] != NULL && gMasterTTYs[index]->ref_count != 0) {
-		// we're already open!
+	} else if (gMasterTTYs[index] != NULL
+		&& (gMasterTTYs[index]->ref_count != 0
+			|| (gSlaveTTYs[index] != NULL
+				&& gSlaveTTYs[index]->ref_count != 0))) {
+		// We are already open, or an old slave is still in use.
 		return B_BUSY;
 	}
 
