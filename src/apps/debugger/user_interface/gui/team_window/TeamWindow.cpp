@@ -1597,7 +1597,9 @@ TeamWindow::_SetActiveFunction(FunctionInstance* functionInstance,
 		fActiveFunction->GetFunction()->AddListener(this);
 
 		Function* function = fActiveFunction->GetFunction();
-		sourceCode = function->GetSourceCode();
+		// It still has its source code when the disassembled one is shown.
+		if (function->SourceCodeState() == FUNCTION_SOURCE_LOADED)
+			sourceCode = function->GetSourceCode();
 		if (sourceCode == NULL)
 			sourceCode = fActiveFunction->GetSourceCode();
 		sourceCodeReference.SetTo(sourceCode);
