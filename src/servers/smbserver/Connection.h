@@ -8,7 +8,16 @@
 
 #include "Wire.h"
 
+#include <map>
+
+#include <String.h>
 #include <SupportDefs.h>
+
+#include <dirent.h>
+
+#include <ShareRegistry.h>
+
+class FileSystemBridge;
 
 
 extern int32 gActiveConnections;
@@ -27,7 +36,8 @@ struct SessionSetupResult {
 // keeps real clients connected while later pieces land.
 class Connection {
 public:
-								Connection(int fd);
+								Connection(int fd,
+									BPrivate::BShareRegistry* registry);
 								~Connection();
 
 			status_t			Run();
@@ -51,10 +61,47 @@ private:
 									uint64 sessionId, WireWriter& response,
 									SessionSetupResult& result);
 
+			void				_HandleTreeConnect(const uint8* body, size_t size,
+									uint64 sessionId, WireWriter& response,
+									uint32& statusInOut, uint32& treeIdOut);
+			void				_HandleCreate(const uint8* body, size_t size,
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
+			void				_HandleClose(const uint8* body, size_t size,
+									WireWriter& response, uint32& statusInOut);
+			void				_HandleQueryDirectory(const uint8* body, size_t size,
+									WireWriter& response, uint32& statusInOut);
+
+			struct OpenFile {
+				bool		isDirectory;
+				DIR*		dirHandle;
+				int			fileFd;
+				BString		absolutePath;
+				BString		pattern;
+				uint32		entriesScanned;
+				uint32		entriesEmitted;
+			};
+
+			struct TreeConnection {
+				FileSystemBridge*	bridge;
+				bool				writeAccess;
+			};
+
+			void				_CloseOpenFile(OpenFile& file);
+			void				_FillDirEntry(WireWriter& out, uint8 infoClass,
+									const char* name, const char* absolutePath,
+									uint32& entrySizeOut);
+
 			void				_AppendSpnegoInitialBlob(WireWriter& response);
 			void				_AppendNtlmChallenge(WireWriter& response, uint32 clientFlags);
 			void				_AppendSpnegoResponseToken(WireWriter& response,
 									const uint8* token, size_t tokenSize, uint8 state);
+
+			BPrivate::BShareRegistry* fRegistry;
+			uint32				fNextTreeId;
+			uint64				fNextFileId;
+			std::map<uint32, TreeConnection> fTrees;
+			std::map<uint64, OpenFile> fOpenFiles;
 
 			int					fFd;
 			bool				fNegotiated;

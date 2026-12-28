@@ -17,10 +17,14 @@
 #include "Connection.h"
 
 #include <stdio.h>
+
+#include <vector>
 #include <stdlib.h>
 #include <string.h>
 
 #include <OS.h>
+
+#include <ShareRegistry.h>
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -79,7 +83,25 @@ main(int argc, char** argv)
 		return 1;
 	}
 
-	printf("smbserver: listening on port %u\n", kSmbPort);
+	BPrivate::BShareRegistry registry;
+	if (registry.InitCheck() != B_OK) {
+		fprintf(stderr, "smbserver: share registry unavailable\n");
+		return 1;
+	}
+
+	std::vector<BPrivate::BShareInfo> shares;
+	if (registry.ListShares(shares) == B_OK) {
+		printf("smbserver: listening on port %u, %zu share%s registered\n",
+			kSmbPort, shares.size(), shares.size() == 1 ? "" : "s");
+		for (size_t i = 0; i < shares.size(); i++) {
+			printf("  share \"%s\" -> %s%s\n", shares[i].name.String(),
+				shares[i].path.String(),
+				shares[i].guestAccess ? "" : " (no guest access -- unreachable"
+					" until authentication lands)");
+		}
+	} else {
+		printf("smbserver: listening on port %u\n", kSmbPort);
+	}
 	fflush(stdout);
 
 	// a client that vanishes mid-answer must not kill the server:
@@ -113,7 +135,7 @@ main(int argc, char** argv)
 		int noDelay = 1;
 		setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &noDelay, sizeof(noDelay));
 
-		Connection* connection = new(std::nothrow) Connection(client);
+		Connection* connection = new(std::nothrow) Connection(client, &registry);
 		if (connection == NULL) {
 			atomic_add(&gActiveConnections, -1);
 			close(client);

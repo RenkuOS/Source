@@ -223,6 +223,11 @@ public:
 									return true;
 								}
 
+			bool				Put8(uint8 v)
+								{
+									return Put(&v, 1);
+								}
+
 			bool				Put16(uint16 v)
 								{
 									uint8 bytes[2];
@@ -287,5 +292,34 @@ private:
 			bool				fFailed;
 };
 
+
+
+// additional NT status codes used by the browsing commands
+static const uint32 NT_STATUS_OBJECT_NAME_NOT_FOUND	= 0xc0000034;
+static const uint32 NT_STATUS_NO_MORE_FILES		= 0x80000006;
+static const uint32 NT_STATUS_NOT_A_DIRECTORY		= 0xc0000103;
+static const uint32 NT_STATUS_FILE_IS_A_DIRECTORY	= 0xc00000ba;
+static const uint32 NT_STATUS_BUFFER_OVERFLOW		= 0x80000005;
+
+// query-directory information classes (subset, MS-FSCC 2.4)
+static const uint8 SMB2_FILE_BOTH_DIRECTORY_INFORMATION	= 0x03;
+static const uint8 SMB2_FILE_NAMES_INFORMATION		= 0x0c;
+static const uint8 SMB2_FILE_ID_BOTH_DIRECTORY_INFORMATION = 0x25;
+
+// create dispositions (MS-SMB2 2.2.13)
+static const uint32 SMB2_FILE_OPEN			= 1;
+static const uint32 SMB2_FILE_OPEN_IF		= 3;
+
+// create options bits (subset)
+static const uint32 SMB2_FILE_DIRECTORY_FILE_OPTION	= 0x00000001;
+static const uint32 SMB2_FILE_NON_DIRECTORY_FILE_OPTION	= 0x00000040;
+
+// query-directory flags (MS-SMB2 2.2.33)
+static const uint8 SMB2_RESTART_SCANS		= 0x01;
+static const uint8 SMB2_RETURN_SINGLE_ENTRY	= 0x02;
+
+// generic access mask bits used in this implementation
+static const uint32 SMB2_FILE_READ_DATA_ACCESS	= 0x00000001;
+static const uint32 SMB2_FILE_WRITE_DATA_ACCESS	= 0x00000002;
 
 #endif // SMB_SERVER_WIRE_H

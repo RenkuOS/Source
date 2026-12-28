@@ -1,7 +1,10 @@
 SubDir HAIKU_TOP src servers smbserver ;
 
+UsePrivateHeaders sharing ;
+
 Application smbserver :
 	smbserver.cpp
 	Connection.cpp
-	: be $(TARGET_NETWORK_LIBS) [ TargetLibstdc++ ]
+	FileSystemBridge.cpp
+	: be libshareregistry.a $(TARGET_NETWORK_LIBS) [ TargetLibstdc++ ]
 ;
