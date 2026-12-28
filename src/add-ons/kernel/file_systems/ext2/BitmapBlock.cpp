@@ -159,7 +159,7 @@ BitmapBlock::_Update(uint32 start, uint32 length, bool mark, bool force)
 		       
 			TRACE("BitmapBlock::_Update(): mask: %" B_PRIx32 "\n", mask);
 
-			if ((bits & mask) != (mark ? 0 : mask)) {
+			if (!force && (bits & mask) != (mark ? 0 : mask)) {
 				ERROR("BitmapBlock::_Update() Marking failed bits %" B_PRIx32
 					" startBit %" B_PRIu32 "\n", bits, startBit);
 				return false;
