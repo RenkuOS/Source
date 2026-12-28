@@ -10,6 +10,8 @@ SimpleTest udp_disconnect_test : udp_disconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_sendmsg_size_test : udp_sendmsg_size_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
