@@ -6,6 +6,9 @@ UsePrivateHeaders storage ;
 UseBuildFeatureHeaders zlib ;
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits storage ] ;
 
+Includes [ FGristFiles EntryTest.cpp SymLinkTest.cpp ]
+	: [ BuildFeatureAttribute zlib : headers ] ;
+
 UnitTestLib libstoragetest.so
 	: StorageKitTestAddon.cpp
 		AppFileInfoTest.cpp

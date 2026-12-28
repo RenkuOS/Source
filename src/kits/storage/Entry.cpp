@@ -656,13 +656,14 @@ BEntry::_SetTo(int dirFD, const char* path, bool traverse)
 			// we need to traverse the symlink
 			if (--linkLimit < 0)
 				return B_LINK_LIMIT;
-			size_t bufferSize = B_PATH_NAME_LENGTH - 1;
+			size_t bufferSize = sizeof(tmpPath);
 			error = _kern_read_link(dirFD, leafName, tmpPath, &bufferSize);
 			if (error < 0)
 				return error;
-			if (bufferSize > B_PATH_NAME_LENGTH - 1) {
-				// The kernel returns the link's full length, which is
-				// longer than what it copied into tmpPath.
+			if (bufferSize >= sizeof(tmpPath)) {
+				// The link doesn't fit. Most file systems return its full
+				// length, some only what they copied, so a full buffer counts
+				// as too long, too.
 				return B_NAME_TOO_LONG;
 			}
 			tmpPath[bufferSize] = '\0';
