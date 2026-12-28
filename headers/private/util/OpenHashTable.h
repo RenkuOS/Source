@@ -85,8 +85,7 @@ template<typename Definition, bool AutoExpand = true,
 	bool CheckDuplicates = false, typename Allocator = MallocAllocator>
 class BOpenHashTable {
 public:
-	typedef BOpenHashTable<Definition, AutoExpand, CheckDuplicates, Allocator>
-		HashTable;
+	typedef BOpenHashTable<Definition, AutoExpand, CheckDuplicates> HashTable;
 	typedef typename Definition::KeyType	KeyType;
 	typedef typename Definition::ValueType	ValueType;
 
