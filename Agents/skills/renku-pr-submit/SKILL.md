@@ -89,11 +89,23 @@ directly to `main`.
      and confirming clean boot plus relevant runtime checks with zero
      KDL/panics), and **include the QEMU boot/verification log excerpt (plus
      any stacked prerequisite PR numbers) in the PR description**.
-4. Re-run `pr-preflight.sh` on the final commits:
-   ```bash
-   Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh \
-     --base <base> --head HEAD
-   ```
+4. **Run the CI lint phase (`.github/workflows/lint.yml`) and `pr-preflight.sh`:**
+   - Run `Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh --base <base> --head HEAD`.
+   - Replicate every check from `.github/workflows/lint.yml` locally against
+     `BASE=$(git merge-base <base> HEAD)` before pushing:
+     - **SPDX on added files (D3):** every added source file has
+       `SPDX-License-Identifier: MIT` (or inherited Haiku MIT header).
+     - **Commit trailers (`CONTRIBUTING.md §1`):** every non-merge commit in
+       `${BASE}..HEAD` has valid `Signed-off-by: Name <email>`, paired
+       `Ported-from:` / `Ported-from-license:`, non-empty `Assisted-by:` if
+       present, subject `< 72` chars, and lowercase `subsystem: ` prefix
+       (`^[a-z0-9_./+-]+: `).
+     - **PR size (`REVIEW.md §2`):** hand-reviewable lines (`git diff --numstat`,
+       excluding `3rdParty|3rdparty|vendor`) `<= 1000` (and include a
+       justification sentence in the PR body if `> 400`).
+     - **Format changed lines:** if `.clang-format` exists at the tree root,
+       run `git clang-format --diff --extensions c,cc,cpp,cxx,h,hh,hpp,hxx "${BASE}"`
+       and fix any formatting diffs.
 5. Verify commit hygiene on every commit in `<base>..HEAD`:
    - Human `Author:`, `Signed-off-by:` trailer (`git commit -s`), and
      `Assisted-by:` trailer when machine assistance substantially
@@ -129,7 +141,10 @@ directly to `main`.
      device model and PCI/USB ID for driver changes).
    - **Revert Plan:** Required when touching `REVIEW.md §4` high-risk paths.
 
-### 6. Report Back to the Contributor
-Return the PR URL, branch/commit SHA, summary of reviewer findings fixed
-upfront, verification results, and any remaining checks (e.g., CI or
-physical hardware testing) that the contributor should confirm.
+### 6. Verify CI Lint & Report Back to the Contributor
+Check the PR's `lint` (`policy checks`) GitHub Actions run via
+`gh pr checks <number> --repo RenkuOS/Source` (fixing any failure before
+handing off), then return the PR URL, branch/commit SHA, summary of reviewer
+findings fixed upfront, verification results, and any remaining checks
+(e.g., full CI builds or physical hardware testing) that the contributor
+should confirm.
