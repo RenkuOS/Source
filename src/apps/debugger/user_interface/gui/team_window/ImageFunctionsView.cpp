@@ -822,7 +822,7 @@ ImageFunctionsView::_Init()
 			MSG_FUNCTION_FILTER_CHANGED));
 	fFunctionsTable->SetSortingEnabled(false);
 
-	float addressWidth = be_plain_font->StringWidth("0x00000000")
+	float addressWidth = be_fixed_font->StringWidth("0x000000000000")
 		+ be_control_look->DefaultLabelSpacing() * 3;
 
 	// columns

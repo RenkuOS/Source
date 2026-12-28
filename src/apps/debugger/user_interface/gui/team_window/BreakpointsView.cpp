@@ -156,14 +156,14 @@ BreakpointsView::BreakpointSelectionChanged(BreakpointProxyList& proxies)
 void
 BreakpointsView::_Init()
 {
-	BLayoutBuilder::Group<>(this, B_VERTICAL, 0.0f)
+	BLayoutBuilder::Group<>(this, B_HORIZONTAL, 0.0f)
 		.Add(fListView = BreakpointListView::Create(fTeam, this, this))
-		.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
-			.SetInsets(B_USE_SMALL_SPACING)
-			.AddGlue()
-			.Add(fRemoveBreakpointButton = new BButton("Remove"))
-			.Add(fEditBreakpointButton = new BButton("Edit" B_UTF8_ELLIPSIS))
+		.AddGroup(B_VERTICAL, 2.0f, 0.0f)
+			.SetInsets(B_USE_SMALL_SPACING, 2.0f, 2.0f, 2.0f)
 			.Add(fToggleBreakpointButton = new BButton("Toggle"))
+			.Add(fEditBreakpointButton = new BButton("Edit" B_UTF8_ELLIPSIS))
+			.Add(fRemoveBreakpointButton = new BButton("Remove"))
+			.AddGlue()
 		.End();
 
 	fToggleBreakpointButton->SetMessage(new BMessage(MSG_ENABLE_BREAKPOINT));

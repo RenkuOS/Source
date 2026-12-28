@@ -396,7 +396,7 @@ ThreadListView::_Init()
 		be_plain_font->StringWidth("12345") + padding, 20, 1000,
 		B_TRUNCATE_MIDDLE, B_ALIGN_RIGHT));
 	fThreadsTable->AddColumn(new StringTableColumn(1, "State",
-		be_plain_font->StringWidth("Debugged") + padding, 40, 1000,
+		be_plain_font->StringWidth("Debugged") + padding * 2, 40, 1000,
 		B_TRUNCATE_END, B_ALIGN_LEFT));
 	fThreadsTable->AddColumn(new StringTableColumn(2, "Name", 200, 40, 1000,
 		B_TRUNCATE_END, B_ALIGN_LEFT));
