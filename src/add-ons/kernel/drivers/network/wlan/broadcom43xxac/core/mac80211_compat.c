@@ -168,13 +168,37 @@ void ieee80211_rx_list(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 		/* Strip trailing 4-byte FCS for FreeBSD net80211 */
 		if (ieee80211_hw_check(hw, RX_INCLUDES_FCS) && len >= FCS_LEN)
 			len -= FCS_LEN;
-		if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_FAILED_PLCP_CRC)) && len >= 10) {
+		bool is_bcn = b43ac_frame_is_beacon(skb->data, len);
+		bool is_bss_bcn = is_bcn && ctx->vif && ctx->vif->cfg.assoc
+			&& b43ac_frame_bssid_eq(skb->data, len, ctx->vif->cfg.ap_addr);
+		if (status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_FAILED_PLCP_CRC)) {
+			if (is_bcn) {
+				if (status->flag & RX_FLAG_FAILED_FCS_CRC)
+					__atomic_add_fetch(&ctx->rx_bcn_fcs_drop, 1, __ATOMIC_RELAXED);
+				if (status->flag & RX_FLAG_FAILED_PLCP_CRC)
+					__atomic_add_fetch(&ctx->rx_bcn_plcp_drop, 1, __ATOMIC_RELAXED);
+			} else {
+				__atomic_add_fetch(&ctx->rx_other_err_drop, 1, __ATOMIC_RELAXED);
+			}
+		} else if (len >= 10) {
 			int rssi = (status->flag & RX_FLAG_NO_SIGNAL_VAL) ? -65 : (int)status->signal;
 			int freq = status->freq ? (int)status->freq :
 				(hw->conf.chandef.chan ? (int)hw->conf.chandef.chan->center_freq : 2412);
 			int noise = b43ac_band_noise_dbm(freq);
 			uint32_t rx_flags = (status->flag & RX_FLAG_DECRYPTED) ?
 				B43AC_RX_FLAG_DECRYPTED : 0;
+			int64_t now_us = haiku_system_time_us();
+			__atomic_add_fetch(&ctx->rx_total, 1, __ATOMIC_RELAXED);
+			__atomic_store_n(&ctx->last_rx_us, now_us, __ATOMIC_RELAXED);
+			__atomic_store_n(&ctx->last_rx_rssi, rssi, __ATOMIC_RELAXED);
+			if (is_bcn) {
+				__atomic_add_fetch(&ctx->rx_bcn_all, 1, __ATOMIC_RELAXED);
+				if (is_bss_bcn) {
+					__atomic_add_fetch(&ctx->rx_bcn_bss, 1, __ATOMIC_RELAXED);
+					__atomic_store_n(&ctx->last_bcn_us, now_us, __ATOMIC_RELAXED);
+					__atomic_store_n(&ctx->last_bcn_rssi, rssi, __ATOMIC_RELAXED);
+				}
+			}
 			ctx->info.on_rx_frame(ctx->info.fbsd_dev, skb->data, len,
 				rssi, noise, freq, rx_flags);
 		}
@@ -1406,6 +1430,17 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 		vif->bss_conf.use_short_preamble = ap->short_preamble;
 		vif->bss_conf.qos = ap->qos;
 
+		__atomic_store_n(&ctx->rx_total, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->rx_bcn_all, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->rx_bcn_bss, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->rx_bcn_fcs_drop, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->rx_bcn_plcp_drop, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->rx_other_err_drop, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->last_bcn_us, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->last_rx_us, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->last_bcn_rssi, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->last_rx_rssi, 0, __ATOMIC_RELAXED);
+
 		if (!ctx->ap_sta)
 			ctx->ap_sta = kzalloc(sizeof(*ctx->ap_sta) + (size_t)hw->sta_data_size + 16, GFP_KERNEL);
 		if (ctx->ap_sta && !ctx->ap_sta_added) {
@@ -1471,6 +1506,38 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 		BSS_CHANGED_ERP_SLOT | BSS_CHANGED_BEACON_INT | BSS_CHANGED_BASIC_RATES;
 	if (hw->ops->bss_info_changed)
 		hw->ops->bss_info_changed(hw, vif, &vif->bss_conf, changed);
+}
+
+void b43ac_core_get_rx_diag(void *handle, struct b43ac_rx_diag *out)
+{
+	struct b43ac_pci_ctx *ctx = (struct b43ac_pci_ctx *)handle;
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->last_bcn_age_ms = UINT32_MAX;
+	out->last_rx_age_ms = UINT32_MAX;
+	if (!ctx)
+		return;
+
+	int64_t now_us = haiku_system_time_us();
+	out->rx_total = __atomic_load_n(&ctx->rx_total, __ATOMIC_RELAXED);
+	out->rx_bcn_all = __atomic_load_n(&ctx->rx_bcn_all, __ATOMIC_RELAXED);
+	out->rx_bcn_bss = __atomic_load_n(&ctx->rx_bcn_bss, __ATOMIC_RELAXED);
+	out->rx_bcn_fcs_drop = __atomic_load_n(&ctx->rx_bcn_fcs_drop, __ATOMIC_RELAXED);
+	out->rx_bcn_plcp_drop = __atomic_load_n(&ctx->rx_bcn_plcp_drop, __ATOMIC_RELAXED);
+	out->rx_other_err_drop = __atomic_load_n(&ctx->rx_other_err_drop, __ATOMIC_RELAXED);
+	out->last_bcn_rssi = __atomic_load_n(&ctx->last_bcn_rssi, __ATOMIC_RELAXED);
+	out->last_rx_rssi = __atomic_load_n(&ctx->last_rx_rssi, __ATOMIC_RELAXED);
+	out->last_bcn_age_ms = b43ac_rx_age_ms(now_us,
+		__atomic_load_n(&ctx->last_bcn_us, __ATOMIC_RELAXED));
+	out->last_rx_age_ms = b43ac_rx_age_ms(now_us,
+		__atomic_load_n(&ctx->last_rx_us, __ATOMIC_RELAXED));
+	out->filter_flags = ctx->rx_filter;
+	out->offchannel = __atomic_load_n(&ctx->offchannel, __ATOMIC_ACQUIRE);
+	if (ctx->hw && ctx->hw->conf.chandef.chan) {
+		out->cur_freq = ctx->hw->conf.chandef.chan->center_freq;
+		out->cur_bw = (uint16_t)b43ac_chandef_bw_mhz(ctx->hw->conf.chandef.width);
+	}
 }
 
 #define B43AC_MAX_TX_INFLIGHT 256

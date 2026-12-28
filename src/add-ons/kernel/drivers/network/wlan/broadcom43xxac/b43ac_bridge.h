@@ -469,6 +469,51 @@ static inline uint32_t b43ac_chan_default_reg_flags(uint8_t ieee_chan)
 	return 0U;
 }
 
+static inline bool b43ac_frame_is_beacon(const uint8_t *frame, size_t len)
+{
+	if (!frame || len < 24U)
+		return false;
+	/* FC0: type MGMT (0x00) and subtype BEACON (0x80) */
+	return (frame[0] & 0xfcU) == 0x80U;
+}
+
+static inline bool b43ac_frame_bssid_eq(const uint8_t *frame, size_t len,
+		const uint8_t bssid[6])
+{
+	if (!frame || !bssid || len < 22U)
+		return false;
+	return frame[16] == bssid[0] && frame[17] == bssid[1]
+		&& frame[18] == bssid[2] && frame[19] == bssid[3]
+		&& frame[20] == bssid[4] && frame[21] == bssid[5];
+}
+
+static inline uint32_t b43ac_rx_age_ms(int64_t now_us, int64_t last_us)
+{
+	if (last_us <= 0 || now_us < last_us)
+		return UINT32_MAX;
+	uint64_t delta_ms = (uint64_t)(now_us - last_us) / 1000ULL;
+	return (delta_ms > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)delta_ms;
+}
+
+struct b43ac_rx_diag {
+	uint64_t rx_total;
+	uint64_t rx_bcn_all;
+	uint64_t rx_bcn_bss;
+	uint64_t rx_bcn_fcs_drop;
+	uint64_t rx_bcn_plcp_drop;
+	uint64_t rx_other_err_drop;
+	int32_t  last_bcn_rssi;
+	int32_t  last_rx_rssi;
+	uint32_t last_bcn_age_ms;
+	uint32_t last_rx_age_ms;
+	uint32_t filter_flags;
+	uint16_t cur_freq;
+	uint16_t cur_bw;
+	bool     offchannel;
+};
+
+void b43ac_core_get_rx_diag(void *handle, struct b43ac_rx_diag *out);
+
 /* Frame transmission */
 #define B43AC_ERR_NOBUFS (-105)
 bool b43ac_core_tx_paused(void *handle);

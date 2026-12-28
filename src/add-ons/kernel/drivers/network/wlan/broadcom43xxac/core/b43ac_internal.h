@@ -60,6 +60,18 @@ struct b43ac_pci_ctx {
 	/* Deferred completion queue for ieee80211_free_txskb() (lock-inversion safe) */
 	struct sk_buff_head tx_drop_queue;
 	struct work_struct tx_drop_work;
+
+	/* RX / beacon diagnostics (updated on RX path, read on bmiss) */
+	uint64_t rx_total;
+	uint64_t rx_bcn_all;
+	uint64_t rx_bcn_bss;
+	uint64_t rx_bcn_fcs_drop;
+	uint64_t rx_bcn_plcp_drop;
+	uint64_t rx_other_err_drop;
+	int64_t  last_bcn_us;
+	int64_t  last_rx_us;
+	int32_t  last_bcn_rssi;
+	int32_t  last_rx_rssi;
 };
 
 struct b43ac_pci_ctx *b43ac_find_pci_ctx_by_dev(struct device *dev);

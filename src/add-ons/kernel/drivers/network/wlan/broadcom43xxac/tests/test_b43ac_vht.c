@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "b43ac_bridge.h"
 
@@ -383,6 +384,42 @@ test_tx_bw_clamping(void)
 	assert(b43ac_clamp_tx_bw_mhz(160, 80) == 20);
 }
 
+static void
+test_beacon_diag_helpers(void)
+{
+	uint8_t frame[32];
+	const uint8_t bssid[6] = { 0x8c, 0x90, 0x2d, 0xd3, 0xf0, 0x05 };
+	const uint8_t other[6] = { 0x8c, 0x90, 0x2d, 0xd3, 0xf0, 0x04 };
+
+	memset(frame, 0, sizeof(frame));
+	assert(!b43ac_frame_is_beacon(NULL, 32));
+	assert(!b43ac_frame_is_beacon(frame, 23));
+
+	frame[0] = 0x80;
+	assert(b43ac_frame_is_beacon(frame, 24));
+	assert(b43ac_frame_is_beacon(frame, sizeof(frame)));
+
+	frame[0] = 0x50;
+	assert(!b43ac_frame_is_beacon(frame, sizeof(frame)));
+	frame[0] = 0x88;
+	assert(!b43ac_frame_is_beacon(frame, sizeof(frame)));
+	frame[0] = 0xd4;
+	assert(!b43ac_frame_is_beacon(frame, sizeof(frame)));
+
+	frame[0] = 0x80;
+	memcpy(frame + 16, bssid, 6);
+	assert(!b43ac_frame_bssid_eq(NULL, sizeof(frame), bssid));
+	assert(!b43ac_frame_bssid_eq(frame, 21, bssid));
+	assert(!b43ac_frame_bssid_eq(frame, sizeof(frame), NULL));
+	assert(b43ac_frame_bssid_eq(frame, 24, bssid));
+	assert(!b43ac_frame_bssid_eq(frame, 24, other));
+
+	assert(b43ac_rx_age_ms(1000000, 0) == UINT32_MAX);
+	assert(b43ac_rx_age_ms(500, 1000) == UINT32_MAX);
+	assert(b43ac_rx_age_ms(1500000, 1000000) == 500U);
+	assert(b43ac_rx_age_ms(1000000, 1000000) == 0U);
+}
+
 int
 main(void)
 {
@@ -397,6 +434,7 @@ main(void)
 	test_tx_key_and_roam_guards();
 	test_rx_crypto_and_reg_defaults();
 	test_tx_bw_clamping();
+	test_beacon_diag_helpers();
 	printf("test_b43ac_vht: all tests passed\n");
 	return 0;
 }

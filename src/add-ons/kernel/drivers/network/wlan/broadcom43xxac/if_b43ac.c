@@ -45,8 +45,28 @@
 struct b43ac_vap {
 	struct ieee80211vap bv_vap;
 	int (*bv_newstate)(struct ieee80211vap *, enum ieee80211_state, int);
+	void (*bv_bmiss)(struct ieee80211vap *);
 };
 #define B43AC_VAP(vap) ((struct b43ac_vap *)(vap))
+
+struct b43ac_diag_rl {
+	unsigned long begin;
+	int           printed;
+	int           missed;
+};
+
+static inline bool
+b43ac_diag_rl_allow(struct b43ac_diag_rl *rl, int interval_ticks, int burst,
+	int *missed_out)
+{
+	int prev_missed = rl->missed;
+	unsigned long prev_begin = rl->begin;
+	if (!b43ac_ratelimit_check((unsigned long)ticks, interval_ticks, burst,
+		    &rl->begin, &rl->printed, &rl->missed))
+		return false;
+	*missed_out = (rl->begin != prev_begin) ? prev_missed : 0;
+	return true;
+}
 
 struct b43ac_tx_cookie {
 	struct ieee80211_node *ni;
@@ -82,6 +102,9 @@ struct b43ac_softc {
 	                        struct ieee80211_tx_ampdu *, int, int, int);
 	void               (*sc_addba_stop)(struct ieee80211_node *,
 	                        struct ieee80211_tx_ampdu *);
+
+	/* Rate-limited beacon-miss diagnostics */
+	struct b43ac_diag_rl sc_bmiss_rl;
 };
 
 static void b43ac_tx_task_cb(void *arg, int pending);
@@ -1101,6 +1124,44 @@ b43ac_media_change(struct ifnet *ifp)
 	return err;
 }
 
+static void
+b43ac_bmiss(struct ieee80211vap *vap)
+{
+	struct b43ac_vap *bvp = B43AC_VAP(vap);
+	struct b43ac_softc *sc = vap->iv_ic->ic_softc;
+	int missed = 0;
+
+	if (sc->sc_core != NULL &&
+	    b43ac_diag_rl_allow(&sc->sc_bmiss_rl, (int)(5 * hz), 5, &missed)) {
+		struct b43ac_rx_diag d;
+		b43ac_core_get_rx_diag(sc->sc_core, &d);
+		device_printf(sc->sc_dev,
+			"bmiss (cnt=%d/%d scan=%d offch=%d freq=%u bw=%u filt=0x%x "
+			"missed=%d): rx=%llu bcn_bss=%llu bcn_all=%llu bcn_fcs=%llu "
+			"bcn_plcp=%llu other_err=%llu bcn_age=%ums bcn_rssi=%d "
+			"rx_age=%ums rx_rssi=%d | n80211: rx_bcn=%u bad_bcn=%u "
+			"wrongbss=%u\n",
+			vap->iv_bmiss_count + 1, vap->iv_bmiss_max,
+			__atomic_load_n(&sc->sc_scanning, __ATOMIC_ACQUIRE) ? 1 : 0,
+			d.offchannel ? 1 : 0,
+			(unsigned int)d.cur_freq, (unsigned int)d.cur_bw,
+			(unsigned int)d.filter_flags, missed,
+			(unsigned long long)d.rx_total,
+			(unsigned long long)d.rx_bcn_bss,
+			(unsigned long long)d.rx_bcn_all,
+			(unsigned long long)d.rx_bcn_fcs_drop,
+			(unsigned long long)d.rx_bcn_plcp_drop,
+			(unsigned long long)d.rx_other_err_drop,
+			(unsigned int)d.last_bcn_age_ms, (int)d.last_bcn_rssi,
+			(unsigned int)d.last_rx_age_ms, (int)d.last_rx_rssi,
+			(unsigned int)vap->iv_stats.is_rx_beacon,
+			(unsigned int)vap->iv_stats.is_beacon_bad,
+			(unsigned int)vap->iv_stats.is_rx_wrongbss);
+	}
+
+	bvp->bv_bmiss(vap);
+}
+
 static struct ieee80211vap *
 b43ac_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 	enum ieee80211_opmode opmode, int flags,
@@ -1120,6 +1181,8 @@ b43ac_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 
 	bvp->bv_newstate = vap->iv_newstate;
 	vap->iv_newstate = b43ac_newstate;
+	bvp->bv_bmiss = vap->iv_bmiss;
+	vap->iv_bmiss = b43ac_bmiss;
 	vap->iv_key_alloc = b43ac_key_alloc;
 	vap->iv_key_set = b43ac_key_set;
 	vap->iv_key_delete = b43ac_key_delete;
