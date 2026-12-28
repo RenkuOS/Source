@@ -25,7 +25,6 @@
 #include "VariablesView.h"
 
 
-class BButton;
 class BFilePanel;
 class BMenuBar;
 class BMessageRunner;
@@ -33,6 +32,9 @@ class BSplitView;
 class BStringList;
 class BStringView;
 class BTabView;
+namespace BPrivate {
+	class BToolBar;
+}
 class ConsoleOutputView;
 class BreakpointEditWindow;
 class ExpressionEvaluationWindow;
@@ -240,11 +242,8 @@ private:
 			RegistersView*		fRegistersView;
 			StackTraceView*		fStackTraceView;
 			SourceView*			fSourceView;
-			BButton*			fRunButton;
-			BButton*			fStepOverButton;
-			BButton*			fStepIntoButton;
-			BButton*			fStepOutButton;
 			BMenuBar*			fMenuBar;
+			BPrivate::BToolBar*	fToolBar;
 			BStringView*		fSourcePathView;
 			BStringView*		fStatusBarView;
 			ConsoleOutputView*	fConsoleOutputView;

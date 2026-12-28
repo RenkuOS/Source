@@ -941,8 +941,12 @@ TeamDebugger::MessageReceived(BMessage* message)
 
 		case MSG_TEAM_RESTART_REQUESTED:
 		{
-			if (fCommandLineArgc == 0)
+			if (fCommandLineArgc == 0) {
+				fUserInterface->NotifyBackgroundWorkStatus(
+					"Only a team that was started by Debugger can be "
+					"restarted.");
 				break;
+			}
 
 			_SaveSettings();
 			fListener->TeamDebuggerRestartRequested(this);

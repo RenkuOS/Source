@@ -9,8 +9,9 @@
 
 #include <stdio.h>
 
+#include <algorithm>
+
 #include <Alert.h>
-#include <Button.h>
 #include <FilePanel.h>
 #include <FindDirectory.h>
 #include <LayoutBuilder.h>
@@ -25,7 +26,9 @@
 #include <Query.h>
 #include <StringView.h>
 #include <TabView.h>
+#include <Screen.h>
 #include <ScrollView.h>
+#include <SeparatorView.h>
 #include <SplitView.h>
 #include <TextView.h>
 #include <VolumeRoster.h>
@@ -55,6 +58,7 @@
 #include "StackTrace.h"
 #include "StackTraceView.h"
 #include "TeamSettingsWindow.h"
+#include "ToolBarUtils.h"
 #include "Tracing.h"
 #include "TypeComponentPath.h"
 #include "UiUtils.h"
@@ -201,7 +205,7 @@ private:
 
 TeamWindow::TeamWindow(::Team* team, UserInterfaceListener* listener)
 	:
-	BWindow(BRect(100, 100, 899, 699), "Team", B_TITLED_WINDOW,
+	BWindow(BRect(60, 60, 1059, 759), "Team", B_TITLED_WINDOW,
 		B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS),
 	fTeam(team),
 	fActiveThread(NULL),
@@ -225,11 +229,8 @@ TeamWindow::TeamWindow(::Team* team, UserInterfaceListener* listener)
 	fRegistersView(NULL),
 	fStackTraceView(NULL),
 	fSourceView(NULL),
-	fRunButton(NULL),
-	fStepOverButton(NULL),
-	fStepIntoButton(NULL),
-	fStepOutButton(NULL),
 	fMenuBar(NULL),
+	fToolBar(NULL),
 	fSourcePathView(NULL),
 	fStatusBarView(NULL),
 	fConsoleOutputView(NULL),
@@ -247,6 +248,7 @@ TeamWindow::TeamWindow(::Team* team, UserInterfaceListener* listener)
 	fActiveSourceWorker(-1)
 {
 	_UpdateTitle();
+	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 
 	fTeam->AddListener(this);
 }
@@ -1149,20 +1151,15 @@ TeamWindow::_Init()
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0.0f)
 		.Add(fMenuBar = new BMenuBar("Menu"))
+		.Add(fToolBar = new BToolBar())
+		.Add(new BSeparatorView(B_HORIZONTAL, B_PLAIN_BORDER))
 		.AddSplit(B_VERTICAL, splitSpacing)
 			.GetSplitView(&fFunctionSplitView)
 			.SetInsets(B_USE_SMALL_INSETS)
-			.Add(fTabView = new BTabView("tab view"))
-			.AddSplit(B_HORIZONTAL, splitSpacing, 2)
+			.Add(fTabView = new BTabView("tab view"), 2.0f)
+			.AddSplit(B_HORIZONTAL, splitSpacing, 5.0f)
 				.GetSplitView(&fSourceSplitView)
 				.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 6.0f)
-					.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
-						.Add(fRunButton = new BButton("Run"))
-						.Add(fStepOverButton = new BButton("Step over"))
-						.Add(fStepIntoButton = new BButton("Step into"))
-						.Add(fStepOutButton = new BButton("Step out"))
-						.AddGlue()
-					.End()
 					.Add(fSourcePathView = new BStringView(
 						"source path",
 						"Source path unavailable."), 4.0f)
@@ -1171,13 +1168,17 @@ TeamWindow::_Init()
 				.End()
 				.Add(fLocalsTabView = new BTabView("locals view"), 4.0f)
 			.End()
-			.AddSplit(B_VERTICAL, splitSpacing, 0.5f)
+			.AddSplit(B_VERTICAL, splitSpacing, 1.5f)
 				.GetSplitView(&fConsoleSplitView)
 				.SetInsets(0.0)
 				.Add(fConsoleOutputView = ConsoleOutputView::Create())
 			.End()
 		.End()
-		.Add(fStatusBarView = new BStringView("status", "Ready."));
+		.Add(new BSeparatorView(B_HORIZONTAL, B_PLAIN_BORDER))
+		.AddGroup(B_HORIZONTAL, 0.0f)
+			.SetInsets(B_USE_SMALL_INSETS, 2.0f, B_USE_SMALL_INSETS, 2.0f)
+			.Add(fStatusBarView = new BStringView("status", "Ready."))
+		.End();
 
 	fStatusBarView->SetExplicitMinSize(BSize(50.0, B_SIZE_UNSET));
 	fStatusBarView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
@@ -1222,14 +1223,30 @@ TeamWindow::_Init()
 	tab = fRegistersView = RegistersView::Create(fTeam->GetArchitecture());
 	fLocalsTabView->AddTab(tab);
 
-	fRunButton->SetMessage(new BMessage(MSG_THREAD_RUN));
-	fStepOverButton->SetMessage(new BMessage(MSG_THREAD_STEP_OVER));
-	fStepIntoButton->SetMessage(new BMessage(MSG_THREAD_STEP_INTO));
-	fStepOutButton->SetMessage(new BMessage(MSG_THREAD_STEP_OUT));
-	fRunButton->SetTarget(this);
-	fStepOverButton->SetTarget(this);
-	fStepIntoButton->SetTarget(this);
-	fStepOutButton->SetTarget(this);
+	// add the tool bar's buttons
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_RUN, this, "run",
+		"Run (F5)");
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STOP, this, "pause",
+		"Pause the thread");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STEP_OVER, this, "step over",
+		"Step over (F10)");
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STEP_INTO, this, "step into",
+		"Step into (F11)");
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STEP_OUT, this, "step out",
+		"Step out (Shift+F11)");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_TEAM_RESTART_REQUESTED, this,
+		"restart", "Restart the team");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_SHOW_INSPECTOR_WINDOW, this,
+		"memory", "Inspect memory");
+	ToolBarUtils::AddAction(fToolBar, MSG_SHOW_EXPRESSION_WINDOW, this,
+		"evaluate", "Evaluate expression");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_CHOOSE_DEBUG_REPORT_LOCATION, this,
+		"save report", "Save debug report");
+	fToolBar->AddGlue();
 
 	fSourcePathView->SetExplicitMinSize(BSize(100.0, B_SIZE_UNSET));
 	fSourcePathView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
@@ -1464,6 +1481,13 @@ TeamWindow::_SetActiveStackTrace(StackTrace* stackTrace)
 				}
 			}
 		}
+		// A thread that is paused is usually in a system call, for which there is
+		// nothing to show, so prefer the function that has made it.
+		for (int32 i = 0; frame == NULL && i < fActiveStackTrace->CountFrames();
+				i++) {
+			if (fActiveStackTrace->FrameAt(i)->Function() != NULL)
+				frame = fActiveStackTrace->FrameAt(i);
+		}
 		if (frame == NULL)
 			frame = fActiveStackTrace->FrameAt(0);
 	}
@@ -1692,32 +1716,18 @@ TeamWindow::_UpdateRunButtons()
 	uint32 threadState = fActiveThread != NULL
 		? fActiveThread->State() : THREAD_STATE_UNKNOWN;
 
-	switch (threadState) {
-		case THREAD_STATE_UNKNOWN:
-			fRunButton->SetEnabled(false);
-			fStepOverButton->SetEnabled(false);
-			fStepIntoButton->SetEnabled(false);
-			fStepOutButton->SetEnabled(false);
-			break;
-		case THREAD_STATE_RUNNING:
-			if (fTraceUpdateRunner == NULL) {
-				fRunButton->SetLabel("Debug");
-				fRunButton->SetMessage(new BMessage(MSG_THREAD_STOP));
-				fRunButton->SetEnabled(true);
-				fStepOverButton->SetEnabled(false);
-				fStepIntoButton->SetEnabled(false);
-				fStepOutButton->SetEnabled(false);
-			}
-			break;
-		case THREAD_STATE_STOPPED:
-			fRunButton->SetLabel("Run");
-			fRunButton->SetMessage(new BMessage(MSG_THREAD_RUN));
-			fRunButton->SetEnabled(true);
-			fStepOverButton->SetEnabled(true);
-			fStepIntoButton->SetEnabled(true);
-			fStepOutButton->SetEnabled(true);
-			break;
+	if (threadState == THREAD_STATE_RUNNING && fTraceUpdateRunner != NULL) {
+		// It is only stepping, so don't let the buttons flicker.
+		return;
 	}
+
+	bool stopped = threadState == THREAD_STATE_STOPPED;
+	fToolBar->SetActionEnabled(MSG_THREAD_RUN, stopped);
+	fToolBar->SetActionEnabled(MSG_THREAD_STOP,
+		threadState == THREAD_STATE_RUNNING);
+	fToolBar->SetActionEnabled(MSG_THREAD_STEP_OVER, stopped);
+	fToolBar->SetActionEnabled(MSG_THREAD_STEP_INTO, stopped);
+	fToolBar->SetActionEnabled(MSG_THREAD_STEP_OUT, stopped);
 }
 
 

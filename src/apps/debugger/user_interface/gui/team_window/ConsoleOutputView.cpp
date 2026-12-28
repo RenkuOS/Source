@@ -13,6 +13,7 @@
 #include <LayoutBuilder.h>
 #include <ScrollView.h>
 #include <String.h>
+#include <StringView.h>
 #include <TextView.h>
 
 #include <AutoDeleter.h>
@@ -188,16 +189,16 @@ ConsoleOutputView::_Init()
 
 	BScrollView* consoleScrollView;
 
-	BLayoutBuilder::Group<>(this, B_HORIZONTAL, 0.0f)
-		.Add(consoleScrollView = new BScrollView("console scroll", NULL, 0,
-			true, true), 3.0f)
-		.AddGroup(B_VERTICAL, 0.0f)
-			.SetInsets(B_USE_SMALL_SPACING)
+	BLayoutBuilder::Group<>(this, B_VERTICAL, B_USE_SMALL_SPACING)
+		.AddGroup(B_HORIZONTAL, B_USE_DEFAULT_SPACING)
+			.Add(new BStringView("output label", "Output:"))
 			.Add(fStdoutEnabled = new BCheckBox("Stdout"))
 			.Add(fStderrEnabled = new BCheckBox("Stderr"))
-			.Add(fClearButton = new BButton("Clear"))
 			.AddGlue()
+			.Add(fClearButton = new BButton("Clear"))
 		.End()
+		.Add(consoleScrollView = new BScrollView("console scroll", NULL, 0,
+			true, true))
 	.End();
 
 	consoleScrollView->SetTarget(fConsoleOutput = new BTextView("Console"));

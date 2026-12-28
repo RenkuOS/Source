@@ -147,6 +147,7 @@ local sources =
 	SettingsMenu.cpp
 	SignalDispositionMenu.cpp
 	TargetAddressTableColumn.cpp
+	ToolBarUtils.cpp
 
 	# user_interface/gui/utility_windows
 	BreakpointEditWindow.cpp
@@ -203,5 +204,5 @@ Application Debugger :
 	[ BuildFeatureAttribute ncurses : library ]
 	[ BuildFeatureAttribute libedit : library ]
 
-	: Debugger.rdef
+	: Debugger.rdef ToolBarIcons.rdef
 ;
