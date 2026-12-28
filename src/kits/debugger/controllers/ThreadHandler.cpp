@@ -761,8 +761,11 @@ ThreadHandler::_HandleBreakpointHitStep(CpuState* cpuState)
 		{
 			// That's the return address, so we're done in theory,
 			// unless we're a recursive function. Check if we've actually
-			// exited the previous stack frame or not
-			if (!_HasExitedFrame(cpuState->StackFramePointer())) {
+			// exited the previous stack frame or not. The caller's frame
+			// pointer can be the address of the previous frame, where it
+			// points to the lower end of the frame (arm64).
+			if (cpuState->StackFramePointer() != fPreviousFrameAddress
+				&& !_HasExitedFrame(cpuState->StackFramePointer())) {
 				status_t error = _InstallTemporaryBreakpoint(
 					cpuState->InstructionPointer());
 				if (error != B_OK)
