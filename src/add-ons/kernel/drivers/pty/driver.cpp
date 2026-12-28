@@ -292,8 +292,12 @@ slave_open(const char *name, uint32 flags, void **_cookie)
 {
 	// Get the tty index: Opening "/dev/tty" means opening the process'
 	// controlling tty.
-	int32 index = get_tty_index(name);
-	if (strcmp(name, "tty") == 0) {
+	int32 index;
+	bool openControllingTTY = strcmp(name, "tty") == 0;
+
+	MutexLocker globalLocker(gGlobalTTYLock);
+
+	if (openControllingTTY) {
 		struct tty *controllingTTY = (struct tty *)team_get_controlling_tty();
 		if (controllingTTY == NULL)
 			return B_NOT_ALLOWED;
@@ -310,23 +314,27 @@ slave_open(const char *name, uint32 flags, void **_cookie)
 	TRACE(("slave_open: TTY index = %" B_PRId32 " (name = %s)\n", index,
 		name));
 
-	MutexLocker globalLocker(gGlobalTTYLock);
-
 	// we may only be used if our master has already been opened
 	if (gMasterTTYs[index] == NULL || gMasterTTYs[index]->open_count == 0
 			|| gSlaveTTYs[index] == NULL) {
 		return B_IO_ERROR;
 	}
 
-	if (strcmp(name, "tty") != 0) {
+	bool makeControllingTTY = (flags & O_NOCTTY) == 0;
+	pid_t processID = getpid();
+	pid_t sessionID = getsid(processID);
+
+	if (openControllingTTY) {
+		// The session keeps its pointer when the terminal is freed. A new
+		// terminal can have the same address, or this one can belong to
+		// another session by now.
+		if (gSlaveTTYs[index]->settings->session_id != sessionID)
+			return B_NOT_ALLOWED;
+	} else {
 		status_t status = check_slave_access(name, flags);
 		if (status != B_OK)
 			return status;
 	}
-
-	bool makeControllingTTY = (flags & O_NOCTTY) == 0;
-	pid_t processID = getpid();
-	pid_t sessionID = getsid(processID);
 
 	// Only a session leader can acquire a controlling tty, and only one that
 	// is not associated with a session yet. Anyone else still opens the tty,
@@ -334,14 +342,18 @@ slave_open(const char *name, uint32 flags, void **_cookie)
 	// Terminal Interface: The Controlling Terminal").
 	if (makeControllingTTY && processID != sessionID)
 		makeControllingTTY = false;
-	if (makeControllingTTY && gSlaveTTYs[index]->open_count != 0
-		&& gSlaveTTYs[index]->settings->session_id >= 0) {
-		makeControllingTTY = false;
+	tty_settings* settings = gSlaveTTYs[index]->settings;
+	bool firstOpen = gSlaveTTYs[index]->open_count == 0;
+	if (firstOpen && !team_current_is_jailed()
+		&& getsid(settings->session_id) != settings->session_id) {
+		// The leader of the session that had the terminal is gone. (In a
+		// jail, getsid() doesn't find leaders outside of it.)
+		settings->session_id = -1;
+		settings->pgrp_id = -1;
 	}
-
-	if (gSlaveTTYs[index]->open_count == 0) {
-		gSlaveTTYs[index]->settings->session_id = -1;
-		gSlaveTTYs[index]->settings->pgrp_id = -1;
+	if (settings->session_id >= 0
+		&& (!firstOpen || settings->session_id != sessionID)) {
+		makeControllingTTY = false;
 	}
 
 	tty_cookie *cookie;

@@ -1760,8 +1760,10 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 			if (processID != sessionID)
 				return B_NOT_ALLOWED;
 			// Check if already controlling tty
-			if (team_get_controlling_tty() == tty)
+			if (team_get_controlling_tty() == tty
+				&& tty->settings->session_id == sessionID) {
 				return B_OK;
+			}
 			tty->settings->session_id = sessionID;
 			tty->settings->pgrp_id = sessionID;
 			team_set_controlling_tty(tty);
