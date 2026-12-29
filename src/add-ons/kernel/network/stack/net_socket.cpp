@@ -10,6 +10,7 @@
 #include "device_interfaces.h"
 #include "stack_private.h"
 
+#include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -75,6 +76,9 @@ struct net_socket_private : net_socket,
 
 	bool						is_connected;
 	bool						is_in_socket_list;
+	bool						is_closed;
+		// set under sSocketLock: the program closed it, though the
+		// protocol may keep it a while (TIME_WAIT)
 };
 
 
@@ -102,7 +106,8 @@ net_socket_private::net_socket_private()
 	child_count(0),
 	select_pool(NULL),
 	is_connected(false),
-	is_in_socket_list(false)
+	is_in_socket_list(false),
+	is_closed(false)
 {
 	first_protocol = NULL;
 	first_info = NULL;
@@ -523,6 +528,10 @@ status_t
 socket_close(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
+	{
+		MutexLocker _(sSocketLock);
+		socket->is_closed = true;
+	}
 	return socket->first_info->close(socket->first_protocol);
 }
 
@@ -1757,6 +1766,98 @@ socket_shutdown(net_socket* socket, int direction)
 }
 
 
+/*!	Whether \a socket is a connected IP socket of \a team (-1: any) to a
+	peer matching \a pattern (see socket_shutdown_connections()).
+	sSocketLock must be held.
+*/
+static bool
+is_connection_to(net_socket_private* socket, team_id team,
+	const sockaddr* pattern)
+{
+	const sockaddr_storage& peer = socket->peer;
+	if ((socket->family != AF_INET && socket->family != AF_INET6)
+		|| (team != -1 && socket->owner != team)
+		|| socket->is_closed || (socket->options & SO_ACCEPTCONN) != 0
+		|| peer.ss_len == 0 || peer.ss_family != pattern->sa_family) {
+		return false;
+	}
+
+	if (pattern->sa_family == AF_INET) {
+		const sockaddr_in& to = (const sockaddr_in&)peer;
+		const sockaddr_in& match = *(const sockaddr_in*)pattern;
+		return (match.sin_addr.s_addr == INADDR_ANY
+				|| match.sin_addr.s_addr == to.sin_addr.s_addr)
+			&& (match.sin_port == 0 || match.sin_port == to.sin_port);
+	}
+	if (pattern->sa_family == AF_INET6) {
+		const sockaddr_in6& to = (const sockaddr_in6&)peer;
+		const sockaddr_in6& match = *(const sockaddr_in6*)pattern;
+		static const in6_addr kAny = {};
+		return (memcmp(&match.sin6_addr, &kAny, sizeof(kAny)) == 0
+				|| memcmp(&match.sin6_addr, &to.sin6_addr,
+					sizeof(in6_addr)) == 0)
+			&& (match.sin6_port == 0 || match.sin6_port == to.sin6_port);
+	}
+	return false;
+}
+
+
+/*!	Shuts down (SHUT_RDWR) the connected IP sockets of \a team (-1: of any
+	team) whose peer matches \a peer: an empty address matches any address,
+	port 0 any port. A firewall uses this to cut connections that a changed
+	rule now denies. Returns how many sockets were shut down.
+*/
+int32
+socket_shutdown_connections(team_id team, const sockaddr* peer)
+{
+	if (peer == NULL || team < -1
+		|| (peer->sa_family != AF_INET && peer->sa_family != AF_INET6)) {
+		return B_BAD_VALUE;
+	}
+
+	// The references are taken under sSocketLock, and the protocols asked
+	// outside it, as their locks come first (TCPEndpoint::fLock ->
+	// sSocketLock). A reference keeps the protocols until it is released.
+	net_socket_private** sockets = NULL;
+	int32 count = 0;
+	{
+		MutexLocker locker(sSocketLock);
+		int32 capacity = 0;
+		SocketList::Iterator iterator = sSocketList.GetIterator();
+		while (net_socket_private* socket = iterator.Next()) {
+			if (is_connection_to(socket, team, peer))
+				capacity++;
+		}
+		if (capacity == 0)
+			return 0;
+
+		sockets = (net_socket_private**)malloc(
+			capacity * sizeof(net_socket_private*));
+		if (sockets == NULL)
+			return B_NO_MEMORY;
+
+		iterator = sSocketList.GetIterator();
+		while (net_socket_private* socket = iterator.Next()) {
+			if (count < capacity && is_connection_to(socket, team, peer)
+				&& socket_acquire(socket)) {
+				sockets[count++] = socket;
+			}
+		}
+	}
+
+	int32 shutDown = 0;
+	for (int32 i = 0; i < count; i++) {
+		if (sockets[i]->first_info->shutdown(sockets[i]->first_protocol,
+				SHUT_RDWR) == B_OK) {
+			shutDown++;
+		}
+		socket_release(sockets[i]);
+	}
+	free(sockets);
+	return shutDown;
+}
+
+
 status_t
 socket_socketpair(int family, int type, int protocol, net_socket* sockets[2])
 {
@@ -1913,5 +2014,6 @@ net_socket_module_info gNetSocketModule = {
 	socket_shutdown,
 	socket_socketpair,
 
-	socket_get_owner
+	socket_get_owner,
+	socket_shutdown_connections
 };

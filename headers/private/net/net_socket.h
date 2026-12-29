@@ -116,6 +116,12 @@ struct net_socket_module_info {
 
 	// the team that opened the socket (or its listening parent)
 	team_id		(*get_owner)(net_socket* socket);
+
+	// shuts down (SHUT_RDWR) the connected IP sockets of team (-1: of any
+	// team) whose peer matches peer: an empty address matches any address,
+	// port 0 any port; returns how many
+	int32		(*shutdown_connections)(team_id team,
+					const struct sockaddr* peer);
 };
 
 

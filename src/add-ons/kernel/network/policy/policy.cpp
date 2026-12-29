@@ -672,6 +672,37 @@ set_verdicts(void* buffer, size_t size)
 
 
 static status_t
+shutdown_connections(void* buffer, size_t size)
+{
+	net_policy_shutdown request;
+	if (size != sizeof(request) || !IS_USER_ADDRESS(buffer)
+		|| user_memcpy(&request, buffer, sizeof(request)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	{
+		MutexLocker locker(sLock);
+		if (!is_decider())
+			return B_NOT_ALLOWED;
+	}
+
+	// The sockets are the stack's: it is loaded once a protocol asked us.
+	net_socket_module_info* socketModule;
+	if (get_module(NET_SOCKET_MODULE_NAME, (module_info**)&socketModule)
+			!= B_OK) {
+		return B_ERROR;
+	}
+	request.count = socketModule->shutdown_connections(request.team,
+		(const sockaddr*)&request.peer);
+	put_module(NET_SOCKET_MODULE_NAME);
+	if (request.count < 0)
+		return request.count;
+
+	return user_memcpy(buffer, &request, sizeof(request));
+}
+
+
+static status_t
 policy_syscall(const char* subsystem, uint32 function, void* buffer,
 	size_t bufferSize)
 {
@@ -707,6 +738,9 @@ policy_syscall(const char* subsystem, uint32 function, void* buffer,
 			remove_entries(REMOVE_ANSWERED);
 			return B_OK;
 		}
+
+		case NET_POLICY_SHUTDOWN:
+			return shutdown_connections(buffer, bufferSize);
 	}
 
 	return B_BAD_VALUE;
