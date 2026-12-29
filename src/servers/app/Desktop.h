@@ -189,6 +189,9 @@ public:
 
 			void				StoreWorkspaceConfiguration(int32 index);
 
+			void				SetUIScale(int32 workspace, float scale);
+			float				UIScale(int32 workspace);
+
 			void				AddWorkspacesView(WorkspacesView* view);
 			void				RemoveWorkspacesView(WorkspacesView* view);
 
@@ -349,6 +352,7 @@ private:
 			bool				_CheckSendFakeMouseMoved(
 									const Window* lastWindowUnderMouse);
 			void				_SendFakeMouseMoved(Window* window = NULL);
+			void				_UpdateUIScale();
 			bool				_DeskbarPointFor(const Window* window,
 									BPoint& point);
 
