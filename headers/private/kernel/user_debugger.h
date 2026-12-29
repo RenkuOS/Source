@@ -271,7 +271,7 @@ void user_debug_thread_deleted(team_id teamID, thread_id threadID, status_t stat
 void user_debug_thread_exiting(Thread* thread);
 void user_debug_image_created(const image_info *imageInfo);
 void user_debug_image_deleted(const image_info *imageInfo);
-void user_debug_breakpoint_hit(bool software);
+status_t user_debug_breakpoint_hit(bool software);
 void user_debug_watchpoint_hit();
 void user_debug_single_stepped();
 

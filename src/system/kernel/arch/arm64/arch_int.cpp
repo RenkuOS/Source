@@ -8,6 +8,7 @@
 #include <boot/kernel_args.h>
 #include <device_manager.h>
 #include <kscheduler.h>
+#include <ksignal.h>
 #include <ksyscalls.h>
 #include <interrupt_controller.h>
 #include <smp.h>
@@ -397,7 +398,13 @@ do_sync_handler(iframe * frame)
 					->debug_info.flags) & B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
 				// ELR still points at the BRK, as debuggers expect
 				enable_interrupts();
-				user_debug_breakpoint_hit(true);
+				if (user_debug_breakpoint_hit(true) != B_OK) {
+					Signal signal(SIGTRAP, TRAP_BRKPT, B_OK,
+						thread_get_current_thread()->team->id);
+					signal.SetAddress((void*)frame->elr);
+					send_signal_to_thread_forced(thread_get_current_thread(),
+						signal);
+				}
 				return;
 			}
 			exceptionType = B_GENERAL_PROTECTION_FAULT;
