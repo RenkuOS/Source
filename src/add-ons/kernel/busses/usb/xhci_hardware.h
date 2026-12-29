@@ -323,7 +323,9 @@
 // the spec says 1023, however this would cross the page boundary
 #define XHCI_MAX_SCRATCHPADS	256
 #define XHCI_MAX_DEVICES		128
-#define XHCI_MAX_TRANSFERS		8
+#define XHCI_MAX_TRANSFERS		16
+	// Per endpoint; one fewer can be queued. A USB network adapter needs a
+	// read queued for each frame that arrives before the last ones are handled.
 
 
 struct xhci_trb {
