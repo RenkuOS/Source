@@ -7,34 +7,28 @@
 # list hash, so a locally changed list has no server-side snapshot. This script
 # reconstructs the solver cache from the old snapshot, replaces the affected
 # package entries and their explicit dependencies, and stages the exact
-# official Haiku Project packages that jam will use. Local x86_64 image builds
-# must run it after configure and the <build>package_repo build whenever the
-# checked-in pin file changes; the CI workflows already do. Pass the build
-# directory as the optional first argument when it is not generated.x86_64.
+# official Haiku Project packages that jam will use.
+#
+# Jam runs it in place of downloading the repository cache (RepositoryRules,
+# RemotePackageRepository), whenever the pin file or this script changes:
+#   prepare-haikuports-x86_64-repo <checksum file> <cache file> <download dir>
+#       <package_repo tool> <pin file> <sha256 command...>
+# Everything it downloads is kept in the download dir and reused while its
+# SHA-256 matches, so a later run works offline.
 # Remove it once Haiku's build-packages snapshot is regenerated.
 set -euo pipefail
 
-ARCH=x86_64
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-GENERATED="${1:-$ROOT/generated.$ARCH}"
-case "$GENERATED" in
-	/*) ;;
-	*) GENERATED="$ROOT/$GENERATED" ;;
-esac
-DL="$GENERATED/download"
-REPOSITORIES="$GENERATED/objects/haiku/$ARCH/packaging/repositories"
-CACHE="$REPOSITORIES/HaikuPorts"
-CHECKSUM_FILE="$REPOSITORIES/HaikuPorts-checksum"
-PIN="$ROOT/build/jam/repositories/HaikuPorts/$ARCH"
-HOST_PLATFORM="$(uname -s | tr '[:upper:]' '[:lower:]')"
-HOST_MACHINE="$(uname -m)"
-case "$HOST_MACHINE" in
-	x86_64|amd64) HOST_ARCH=x86_64 ;;
-	i?86) HOST_ARCH=x86 ;;
-	aarch64|arm64) HOST_ARCH=arm64 ;;
-	*) HOST_ARCH="$HOST_MACHINE" ;;
-esac
-REPO_TOOL="$GENERATED/objects/$HOST_PLATFORM/$HOST_ARCH/release/tools/package_repo/package_repo"
+[[ $# -ge 6 ]] || {
+	echo "usage: $0 <checksum file> <cache file> <download dir> <package_repo> <pin file> <sha256 command...>" >&2
+	exit 1
+}
+CHECKSUM_FILE="$1"
+CACHE="$2"
+DL="$3"
+REPO_TOOL="$4"
+PIN="$5"
+SHA256=("${@:6}")
+REPOSITORIES="$(dirname "$CACHE")"
 BASE_SNAPSHOT_SHA256=f8a8dc5f1746b8a0fee3699ffc3d026f397722635f30f4d226f4a34ea47eab83
 BASE_REPO_SHA256=cec35f0983fbd07fbd9a77c63e0ebdc526fe490c7e67d72d4b29dcac1296a4b1
 BASE_REPO_INFO_SHA256=f3f1c9a8373ed491f29b7caa8deaa9c35beb9d2ce88cc558c00a46d2c0ba0bf1
@@ -94,7 +88,7 @@ for pin in "${replacement_pins[@]}"; do
 	}
 done
 [[ -x $REPO_TOOL ]] || {
-	echo "ERROR: build <build>package_repo before running this script" >&2
+	echo "ERROR: $REPO_TOOL is not an executable package_repo" >&2
 	exit 1
 }
 
@@ -102,22 +96,32 @@ mkdir -p "$DL" "$REPOSITORIES"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-fetch_exact() {
-	local file="$1" sha256="$2" output="$3"
-	if [[ ! -f $output ]] || ! echo "$sha256  $output" | sha256sum -c --status; then
-		wget --retry-connrefused --timeout 30 -O "$output" \
-			"$CURRENT_PACKAGES_URL/$file"
-	fi
-	echo "$sha256  $output" | sha256sum -c --status
+sha256_matches() {
+	local sha256="$1" file="$2"
+	[[ -f $file ]] \
+		&& [[ $("${SHA256[@]}" "$file" | sed 's,[[:space:]].*,,') == "$sha256" ]]
 }
 
-wget --retry-connrefused --timeout 30 -O "$work/base-repo" "$BASE_REPO_URL"
-echo "$BASE_REPO_SHA256  $work/base-repo" | sha256sum -c --status
-wget --retry-connrefused --timeout 30 -O "$work/repo.info" "$BASE_REPO_URL.info"
-echo "$BASE_REPO_INFO_SHA256  $work/repo.info" | sha256sum -c --status
+fetch_exact() {
+	local url="$1" sha256="$2" output="$3"
+	sha256_matches "$sha256" "$output" && return
+	wget --retry-connrefused --timeout 30 -O "$output" "$url"
+	sha256_matches "$sha256" "$output" || {
+		echo "ERROR: $url does not have the expected SHA-256 $sha256" >&2
+		rm -f "$output"
+		exit 1
+	}
+}
+
+BASE_REPO="$DL/haikuports-x86_64-$BASE_SNAPSHOT_SHA256-repo"
+fetch_exact "$BASE_REPO_URL" "$BASE_REPO_SHA256" "$BASE_REPO"
+fetch_exact "$BASE_REPO_URL.info" "$BASE_REPO_INFO_SHA256" "$BASE_REPO.info"
+cp "$BASE_REPO" "$work/base-repo"
+cp "$BASE_REPO.info" "$work/repo.info"
 
 for i in "${!packages[@]}"; do
-	fetch_exact "${packages[$i]}" "${sha256s[$i]}" "$DL/${packages[$i]}"
+	fetch_exact "$CURRENT_PACKAGES_URL/${packages[$i]}" "${sha256s[$i]}" \
+		"$DL/${packages[$i]}"
 done
 
 "$REPO_TOOL" list -f "$work/base-repo" \
