@@ -48,6 +48,7 @@ SimpleTest signal_test : signal_test.cpp ;
 SimpleTest sigsetjmp_test : sigsetjmp_test.c ;
 SimpleTest symlink_create_test : symlink_create_test.c ;
 SimpleTest test_time : test_time.c ;
+SimpleTest timegm_pre1970_test : timegm_pre1970_test.c ;
 #SimpleTest tls_concurrency_test : tls_concurrency_test.cpp ;
 SimpleTest tst-mktime : tst-mktime.c ;
 SimpleTest <test>truncate : truncate.cpp ;
