@@ -18,6 +18,7 @@
 #include <driver_settings.h>
 #include <file_cache.h>
 #include <generic_syscall.h>
+#include <ksignal.h>
 #include <low_resource_manager.h>
 #include <thread.h>
 #include <util/AutoLock.h>
@@ -693,6 +694,12 @@ write_zeros_to_file(struct vnode* vnode, void* cookie, off_t offset,
 	size_t size = *_size;
 	status_t status = B_OK;
 	while (size > 0) {
+		// as in do_cache_io()
+		if (size > kZeroVecSize && is_fatal_signal_pending()) {
+			status = B_INTERRUPTED;
+			break;
+		}
+
 		generic_size_t length = min_c(size, kZeroVecSize);
 		generic_io_vec* vecs = sZeroVecs;
 		generic_io_vec vec;
@@ -853,6 +860,14 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 	while (bytesLeft > 0) {
 		// periodic rechecks
 		if ((pagesProcessed % MAX_IO_VECS) == 0) {
+			// Filling a large file with zeros can take minutes. Stop when a
+			// signal is going to end the program; the file system then undoes
+			// the growth. The last chunk isn't worth stopping.
+			if (doWrite && !useBuffer && bytesLeft > kMaxChunkSize
+				&& is_fatal_signal_pending()) {
+				return partial(B_INTERRUPTED);
+			}
+
 			// Re-evaluate the low memory situation and select the
 			// read/write hook accordingly
 			if (size >= BYPASS_IO_SIZE
@@ -890,13 +905,13 @@ do_cache_io(void* _cacheRef, void* cookie, off_t offset, addr_t buffer,
 					return partial(status);
 
 				// Without a buffer, this is a file system filling the new
-				// part of a growing file with zeros: if a signal ended the
-				// fill half way, the rest would show old disk contents, so
-				// only a kill may end it. The file system may hold a
-				// transaction the page writers need to get under the quota
-				// (a removed file's pages go only once its vnode is freed),
-				// so the fill waits at most a second, then goes on over the
-				// quota.
+				// part of a growing file with zeros. A caught signal must not
+				// end this wait, or a program with a timer could never grow a
+				// file; a fatal one is found before the next chunk. The file
+				// system may hold a transaction the page writers need to get
+				// under the quota (a removed file's pages go only once its
+				// vnode is freed), so the fill waits at most a second, then
+				// goes on over the quota.
 				if (useBuffer || !fillOverQuota) {
 					uint32 waitFlags = B_CAN_INTERRUPT;
 					bigtime_t timeout = 0;
