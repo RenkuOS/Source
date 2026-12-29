@@ -307,6 +307,142 @@ test_format_fans_report()
 }
 
 
+static void
+test_power_key_decode_and_labels()
+{
+	// Key classification
+	CHECK(smc_is_power_key("PSTR", "flt ", 4));
+	CHECK(smc_is_power_key("PCPC", "sp78", 2));
+	CHECK(smc_is_power_key("PB0R", "sp87", 2));
+	CHECK(smc_is_power_key("PDTR", "sp96", 2));
+	CHECK(smc_is_power_key("PGTR", "fp88", 2));
+
+	CHECK(!smc_is_power_key("TC0P", "sp78", 2));
+	CHECK(!smc_is_power_key("PSTR", "flt ", 2));
+	CHECK(!smc_is_power_key("PCPC", "sp78", 4));
+	CHECK(!smc_is_power_key("PSTR", "ui16", 2));
+	CHECK(!smc_is_power_key("P\x01\x02\x03", "flt ", 4));
+	CHECK(!smc_is_power_key(NULL, "flt ", 4));
+
+	// sp78: 8.5 W = 8 * 256 + 128 = 0x0880 -> 8500 mW
+	uint32_t mw = 0;
+	const uint8_t sp78_8_5[2] = { 0x08, 0x80 };
+	CHECK(smc_decode_power_mw("sp78", sp78_8_5, 2, &mw));
+	CHECK(mw == 8500);
+
+	// sp87: 8.5 W = 8 * 128 + 64 = 1088 = 0x0440 -> 8500 mW
+	const uint8_t sp87_8_5[2] = { 0x04, 0x40 };
+	CHECK(smc_decode_power_mw("sp87", sp87_8_5, 2, &mw));
+	CHECK(mw == 8500);
+
+	// sp96: 8.5 W = 8 * 64 + 32 = 544 = 0x0220 -> 8500 mW
+	const uint8_t sp96_8_5[2] = { 0x02, 0x20 };
+	CHECK(smc_decode_power_mw("sp96", sp96_8_5, 2, &mw));
+	CHECK(mw == 8500);
+
+	// fp88: 150.5 W = 150 * 256 + 128 = 0x9680 -> 150500 mW
+	const uint8_t fp88_150_5[2] = { 0x96, 0x80 };
+	CHECK(smc_decode_power_mw("fp88", fp88_150_5, 2, &mw));
+	CHECK(mw == 150500);
+
+	// flt : 12.34f in IEEE 754 little-endian = 0x414570A4 -> { 0xA4, 0x70, 0x45, 0x41 }
+	const uint8_t flt_12_34[4] = { 0xA4, 0x70, 0x45, 0x41 };
+	CHECK(smc_decode_power_mw("flt ", flt_12_34, 4, &mw));
+	CHECK(mw >= 12339 && mw <= 12341);
+
+	// flt : 0.0f -> 0 mW (valid idle/unplugged rail)
+	const uint8_t flt_0[4] = { 0x00, 0x00, 0x00, 0x00 };
+	CHECK(smc_decode_power_mw("flt ", flt_0, 4, &mw));
+	CHECK(mw == 0);
+
+	// flt : 0.005f = 0x3BA3D70A -> { 0x0A, 0xD7, 0xA3, 0x3B } -> 5 mW
+	const uint8_t flt_5mw[4] = { 0x0A, 0xD7, 0xA3, 0x3B };
+	CHECK(smc_decode_power_mw("flt ", flt_5mw, 4, &mw));
+	CHECK(mw == 5);
+
+	// Negative / NaN / > 300W rejected
+	const uint8_t sp78_neg[2] = { 0xFF, 0x80 };
+	CHECK(!smc_decode_power_mw("sp78", sp78_neg, 2, &mw));
+	const uint8_t flt_neg[4] = { 0x00, 0x00, 0x80, 0xBF };
+	CHECK(!smc_decode_power_mw("flt ", flt_neg, 4, &mw));
+	const uint8_t flt_nan[4] = { 0x00, 0x00, 0xC0, 0x7F };
+	CHECK(!smc_decode_power_mw("flt ", flt_nan, 4, &mw));
+	// 500.0f = 0x43FA0000 -> rejected (> 300 W)
+	const uint8_t flt_500[4] = { 0x00, 0x00, 0xFA, 0x43 };
+	CHECK(!smc_decode_power_mw("flt ", flt_500, 4, &mw));
+
+	// Boundary flt tests: 300.0f accepted, 300.1f rejected, -0.0f accepted,
+	// negative subnormal rejected, 2^-14 W (~0.06 mW -> 0 mW) accepted
+	const uint8_t flt_300[4] = { 0x00, 0x00, 0x96, 0x43 };
+	CHECK(smc_decode_power_mw("flt ", flt_300, 4, &mw));
+	CHECK(mw == 300000);
+	const uint8_t flt_300_1[4] = { 0xCD, 0x0C, 0x96, 0x43 };
+	CHECK(!smc_decode_power_mw("flt ", flt_300_1, 4, &mw));
+	const uint8_t flt_neg0[4] = { 0x00, 0x00, 0x00, 0x80 };
+	CHECK(smc_decode_power_mw("flt ", flt_neg0, 4, &mw));
+	CHECK(mw == 0);
+	const uint8_t flt_neg_sub[4] = { 0x01, 0x00, 0x00, 0x80 };
+	CHECK(!smc_decode_power_mw("flt ", flt_neg_sub, 4, &mw));
+	const uint8_t flt_tiny[4] = { 0x00, 0x00, 0x80, 0x38 };
+	CHECK(smc_decode_power_mw("flt ", flt_tiny, 4, &mw));
+	CHECK(mw == 0);
+
+	// sp96 > 300W rejected (0x7FFF = 511.98 W)
+	const uint8_t sp96_max[2] = { 0x7F, 0xFF };
+	CHECK(!smc_decode_power_mw("sp96", sp96_max, 2, &mw));
+
+	// Labels
+	CHECK(strcmp(smc_power_sensor_label("PSTR"), "System Total") == 0);
+	CHECK(strcmp(smc_power_sensor_label("PCPC"), "CPU Package") == 0);
+	CHECK(strcmp(smc_power_sensor_label("PCPG"), "CPU Graphics") == 0);
+	CHECK(strcmp(smc_power_sensor_label("PB0R"), "Battery") == 0);
+	CHECK(strcmp(smc_power_sensor_label("PDTR"), "DC In") == 0);
+	CHECK(smc_power_sensor_label("PZ9Z") == NULL);
+}
+
+
+static void
+test_format_power_report()
+{
+	smc_power_reading readings[3];
+	memset(readings, 0, sizeof(readings));
+
+	memcpy(readings[0].key, "PSTR", 5);
+	readings[0].milli_watts = 8425;
+	readings[0].valid = true;
+
+	memcpy(readings[1].key, "PCPC", 5);
+	readings[1].milli_watts = 1850;
+	readings[1].valid = false; // skipped
+
+	memcpy(readings[2].key, "PZ9Z", 5);
+	readings[2].milli_watts = 50;
+	readings[2].valid = true;
+
+	char buf[512];
+	size_t len = smc_format_power_report(readings, 3, buf, sizeof(buf));
+	CHECK(len > 0 && len < sizeof(buf));
+	CHECK(strstr(buf, "PSTR (System Total): 8.43 W\n") != NULL);
+	CHECK(strstr(buf, "PCPC") == NULL);
+	CHECK(strstr(buf, "PZ9Z: 0.05 W\n") != NULL);
+
+	char tiny[12];
+	size_t tinyLen = smc_format_power_report(readings, 3, tiny, sizeof(tiny));
+	CHECK(tinyLen < sizeof(tiny));
+	CHECK(tiny[tinyLen] == '\0');
+
+	// UINT32_MAX overflow safety in centiWatt rounding
+	smc_power_reading huge;
+	memset(&huge, 0, sizeof(huge));
+	memcpy(huge.key, "PSTR", 5);
+	huge.milli_watts = UINT32_MAX;
+	huge.valid = true;
+	size_t hugeLen = smc_format_power_report(&huge, 1, buf, sizeof(buf));
+	CHECK(hugeLen > 0);
+	CHECK(strstr(buf, "4294967.30 W\n") != NULL);
+}
+
+
 int
 main()
 {
@@ -318,6 +454,8 @@ main()
 	RUN_TEST(test_temp_key_and_labels);
 	RUN_TEST(test_format_thermal_report);
 	RUN_TEST(test_format_fans_report);
+	RUN_TEST(test_power_key_decode_and_labels);
+	RUN_TEST(test_format_power_report);
 
 	printf("AppleSmcTest: %d tests run, %d failures\n", sTests, sFailures);
 	return sFailures == 0 ? 0 : 1;
