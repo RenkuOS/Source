@@ -25,19 +25,24 @@ directly to `main`.
 ## Steps
 
 ### 1. Gather Scope & Run Initial Preflight
-1. Inspect `git status`, current branch, and the full commit/diff range
+1. Search open and recently merged PRs on `RenkuOS/Source` for overlapping
+   work to avoid duplicating an existing fix or feature:
+   ```bash
+   gh pr list --repo RenkuOS/Source --state all --search "<keywords>"
+   ```
+2. Inspect `git status`, current branch, and the full commit/diff range
    against the upstream base (`<upstream>/main`, e.g. `origin/main`):
    ```bash
    git status -s
    git log --oneline <base>..HEAD
    git diff --stat <base>...HEAD
    ```
-2. Run the local preflight checker:
+3. Run the local preflight checker:
    ```bash
    Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh \
      --base <base> --head HEAD
    ```
-3. Check `REVIEW.md` structural gates upfront:
+4. Check `REVIEW.md` structural gates upfront:
    - **Size cap (§2):** Keep total diff under 1,000 changed lines (or prepare
      an explicit split plan before proceeding).
    - **High-risk path isolation (§4):** Flag changes under
@@ -55,6 +60,12 @@ directly to `main`.
    - [security-reviewer](../security-reviewer/SKILL.md)
 2. Collect every finding (Critical, High, Medium, and policy/hygiene
    blockers) with exact file paths, line numbers, and root causes.
+3. **Pre-existing security vulnerabilities on `main`:** If `security-reviewer`
+   discovers a vulnerability that already exists on `main` independently of
+   this PR's changes, **do not** disclose or mention it in the PR
+   description, commit messages, or public PR comments. Report it privately
+   to the maintainers through the repository's private security reporting
+   channel (`RenkuOS/Source` Security Advisories) instead.
 
 ### 3. Fix All Findings Upfront (TDD + Clean Architecture)
 1. Address every Critical, High, Medium, and blocking policy finding before
@@ -90,38 +101,32 @@ directly to `main`.
      KDL/panics), and **include the QEMU boot/verification log excerpt (plus
      any stacked prerequisite PR numbers) in the PR description**.
 4. **Run the CI lint phase (`.github/workflows/lint.yml`) and `pr-preflight.sh`:**
-   - Run `Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh --base <base> --head HEAD`.
-   - Replicate every check from `.github/workflows/lint.yml` locally against
-     `BASE=$(git merge-base <base> HEAD)` before pushing:
-     - **SPDX on added files (D3):** every added source file has
-       `SPDX-License-Identifier: MIT` (or inherited Haiku MIT header).
-     - **Commit trailers (`CONTRIBUTING.md §1`):** every non-merge commit in
-       `${BASE}..HEAD` has valid `Signed-off-by: Name <email>`, paired
-       `Ported-from:` / `Ported-from-license:`, non-empty `Assisted-by:` if
-       present, subject `< 72` chars, and lowercase `subsystem: ` prefix
-       (`^[a-z0-9_./+-]+: `).
-     - **PR size (`REVIEW.md §2`):** hand-reviewable lines (`git diff --numstat`,
-       excluding `3rdParty|3rdparty|vendor`) `<= 1000` (and include a
-       justification sentence in the PR body if `> 400`).
-     - **Format changed lines:** if `.clang-format` exists at the tree root,
-       run `git clang-format --diff --extensions c,cc,cpp,cxx,h,hh,hpp,hxx "${BASE}"`
-       and fix any formatting diffs.
+   - Run `Agents/skills/strict-code-reviewer/scripts/pr-preflight.sh --base <base> --head HEAD`
+     and ensure every gate defined in `.github/workflows/lint.yml` passes
+     against `BASE=$(git merge-base <base> HEAD)` (SPDX headers, commit
+     trailers, `< 72`-char `subsystem: ` subjects, hand-reviewable line cap,
+     and `git clang-format` on changed lines when `.clang-format` is present).
 5. Verify commit hygiene on every commit in `<base>..HEAD`:
    - Human `Author:`, `Signed-off-by:` trailer (`git commit -s`), and
      `Assisted-by:` trailer when machine assistance substantially
      contributed.
-   - Imperative `subsystem: ` subject `<= 72` characters.
+   - Imperative `subsystem: ` subject `< 72` characters (CI warns at `>= 72`).
    - SPDX license header on every new file (MIT for new RenkuOS code).
    - Paired `Ported-from:` and `Ported-from-license:` trailers for any
      imported/ported code.
 
-### 5. Push to Fork & Open/Update PR on `RenkuOS/Source`
-1. Push the feature branch to the contributor's fork remote (never to
+### 5. Confirm with Contributor, Push to Fork & Open/Update PR on `RenkuOS/Source`
+1. **Require explicit contributor confirmation before uploading:** Because
+   the contributor answers for every line and claim (`Agents/README.md`,
+   `AGENTS.md`), present the final commit list, diff summary, verification
+   results, and complete drafted PR description to the contributor and wait
+   for an explicit OK before pushing or calling `gh pr create` / `PATCH`.
+2. Push the feature branch to the contributor's fork remote (never to
    upstream `main`):
    ```bash
    git push -u <fork-remote> HEAD:refs/heads/<branch-name>
    ```
-2. Open a new PR on `RenkuOS/Source` using `gh pr create` (or update an
+3. Open a new PR on `RenkuOS/Source` using `gh pr create` (or update an
    existing PR's body with
    `gh api -X PATCH repos/RenkuOS/Source/pulls/<number>`, since `gh pr edit`
    can fail on repositories with deprecated classic Projects fields):
@@ -132,10 +137,12 @@ directly to `main`.
      --title "<subsystem>: <short imperative summary>" \
      --body "<structured PR description>"
    ```
-3. Include in the PR description (for human review before merge):
+4. Include in the PR description (for human review before merge):
    - **Summary:** What changed and why.
-   - **Pre-submission review:** Brief note of any issues caught and fixed by
-     `strict-code-reviewer` and `security-reviewer`.
+   - **Pre-submission review:** Brief note of any issues introduced by this
+     PR that were caught and fixed by `strict-code-reviewer` and
+     `security-reviewer` (never include pre-existing security holes on
+     `main`; report those privately per Step 2.3).
    - **How this was tested:** Exact commands run, clearly separating compile
      checks, host unit tests, QEMU boot/smoke tests (with the captured QEMU
      serial/boot log attached or pasted in a collapsible `<details>` block
