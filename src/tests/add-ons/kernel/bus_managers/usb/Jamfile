@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel bus_managers usb ;
+
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers usb ;
+
+SimpleTest Usb3LpmTest : Usb3LpmTest.cpp ;

@@ -619,6 +619,7 @@ virtual	status_t						BuildDeviceName(char *string,
 		int8							HubAddress() const
 											{ return fHubAddress; }
 		uint8							HubPort() const { return fHubPort; }
+		bool							IsRootHub() const { return fIsRootHub; }
 
 		void							SetControllerCookie(void *cookie)
 											{ fControllerCookie = cookie; }
@@ -638,8 +639,15 @@ protected:
 		bool							fInitOK;
 
 private:
+		void							_ConfigureLinkPowerManagement(
+											bool enable);
+		void							_DisableLinkPowerManagementLocked(
+											Hub* parentHub);
+
+		mutex							fLpmLock;
 		bool							fAvailable;
 		bool							fIsRootHub;
+		bool							fLpmEnabled;
 		usb_configuration_info *		fConfigurations;
 		usb_configuration_info *		fCurrentConfiguration;
 		usb_speed						fSpeed;

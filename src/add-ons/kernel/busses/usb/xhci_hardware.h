@@ -155,8 +155,9 @@
 
 
 // Port status Registers
-// Section 5.4.8
+// Section 5.4.8 & 5.4.9
 #define XHCI_PORTSC(n)			(0x400 + (0x10 * (n)))
+#define XHCI_PORTPMSC(n)		(0x404 + (0x10 * (n)))
 #define PS_CCS					(1 << 0)
 #define PS_PED					(1 << 1)
 #define PS_OCA					(1 << 3)
