@@ -24,7 +24,12 @@
 #include "pci_fixup.h"
 #include "pci_info.h"
 #include "pci_private.h"
+#include <ACPI.h>
+#include <safemode.h>
+#include <safemode_defs.h>
+
 #include "pci.h"
+#include "pci_aspm_logic.h"
 
 
 #define TRACE_CAP(x...) dprintf(x)
@@ -657,6 +662,7 @@ PCI::InitBus(PCIBus *bus)
 	_ReserveBARs(bus);
 	_AssignBARs(bus);
 	_RefreshDeviceInfo(bus);
+	_ConfigureASPM(bus);
 }
 
 
@@ -1294,6 +1300,165 @@ PCI::_FixupDevices(uint8 domain, uint8 bus)
 		}
 	}
 	recursed--;
+}
+
+
+static bool
+pci_is_aspm_allowed()
+{
+	if (get_safemode_boolean(B_SAFEMODE_SAFE_MODE, false)
+		|| get_safemode_boolean(B_SAFEMODE_DISABLE_ASPM, false)) {
+		dprintf("PCI: ASPM disabled via safemode\n");
+		return false;
+	}
+
+	// Respect ACPI FADT IA-PC Boot Architecture Flags bit 4 (NO_ASPM).
+	// Fail closed if ACPI or FADT is unavailable so firmware opt-outs cannot
+	// be bypassed.
+	acpi_module_info* acpi = NULL;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK
+		|| acpi == NULL) {
+		dprintf("PCI: ASPM skipped (ACPI module unavailable)\n");
+		return false;
+	}
+
+	void* fadt = NULL;
+	bool allowed = false;
+	if (acpi->get_table("FACP", 0, &fadt) == B_OK && fadt != NULL) {
+		const uint8* bytes = (const uint8*)fadt;
+		uint32 length = (uint32)bytes[4] | ((uint32)bytes[5] << 8)
+			| ((uint32)bytes[6] << 16) | ((uint32)bytes[7] << 24);
+		if (length >= 111) {
+			uint16 bootFlags = (uint16)bytes[109]
+				| ((uint16)bytes[110] << 8);
+			if ((bootFlags & 0x0010u) != 0)
+				dprintf("PCI: ASPM disabled by ACPI FADT NO_ASPM flag\n");
+			else
+				allowed = true;
+		}
+	}
+	put_module(B_ACPI_MODULE_NAME);
+	return allowed;
+}
+
+
+void
+PCI::_ConfigureASPM(PCIBus *bus)
+{
+	if (bus == NULL)
+		return;
+
+	if (bus->parent == NULL && !pci_is_aspm_allowed())
+		return;
+
+	bool allowL1 = get_safemode_boolean(B_SAFEMODE_ENABLE_ASPM_L1, false);
+
+	for (PCIDev *dev = bus->child; dev != NULL; dev = dev->next) {
+		if (dev->child == NULL)
+			continue;
+
+		uint8 parentCap = 0;
+		if (FindCapability(dev, PCI_cap_id_pcie, &parentCap) == B_OK
+			&& parentCap <= PCIE_CAP_MAX_OFFSET
+			&& dev->child->child != NULL) {
+			uint16 parentPcieCaps = ReadConfig(dev,
+				parentCap + PCIE_CAP_REG_FLAGS, 2);
+			uint32 parentLnkCap = ReadConfig(dev,
+				parentCap + PCIE_CAP_REG_LNKCAP, 4);
+			uint16 parentLnkCtl = ReadConfig(dev,
+				parentCap + PCIE_CAP_REG_LNKCTL, 2);
+
+			// Per PCIe Base Spec §5.4.1.2, multi-function links require all
+			// downstream functions to agree on ASPM L1, L0s support, and
+			// CLKPM. Any function with a no-ASPM quirk disables both on the
+			// link.
+			bool allSupportL1 = allowL1;
+			bool allSupportL0s = true;
+			bool allSupportClkpm = true;
+			bool hasAnyPcieChild = false;
+			for (PCIDev *child = dev->child->child; child != NULL;
+				child = child->next) {
+				if (pci_aspm_device_has_quirk(child->info.vendor_id,
+						child->info.device_id)) {
+					allSupportL1 = false;
+					allSupportL0s = false;
+					allSupportClkpm = false;
+					continue;
+				}
+				uint8 childCap = 0;
+				if (FindCapability(child, PCI_cap_id_pcie, &childCap) != B_OK
+					|| childCap > PCIE_CAP_MAX_OFFSET) {
+					allSupportL1 = false;
+					allSupportL0s = false;
+					allSupportClkpm = false;
+					continue;
+				}
+				hasAnyPcieChild = true;
+				uint16 childPcieCaps = ReadConfig(child,
+					childCap + PCIE_CAP_REG_FLAGS, 2);
+				uint32 childDevCap = ReadConfig(child,
+					childCap + PCIE_CAP_REG_DEVCAP, 4);
+				uint32 childLnkCap = ReadConfig(child,
+					childCap + PCIE_CAP_REG_LNKCAP, 4);
+				uint16 childLnkCtl = ReadConfig(child,
+					childCap + PCIE_CAP_REG_LNKCTL, 2);
+
+				pci_aspm_link_plan plan;
+				pci_aspm_compute_link(parentPcieCaps, parentLnkCap,
+					parentLnkCtl, childPcieCaps, childDevCap,
+					childLnkCap, childLnkCtl, allowL1, &plan);
+				if (!plan.enable_l1)
+					allSupportL1 = false;
+				if (!plan.supports_l0s)
+					allSupportL0s = false;
+				if (!plan.enable_clkpm)
+					allSupportClkpm = false;
+			}
+
+			if (hasAnyPcieChild && (allSupportL1 || allSupportClkpm)) {
+				uint16 newParentCtl = pci_aspm_apply_parent_ctl(parentLnkCtl,
+					allSupportL1, allSupportL0s);
+				if (newParentCtl != parentLnkCtl) {
+					// PCIe Base Spec §5.4.1.2: enable upstream port first
+					WriteConfig(dev, parentCap + PCIE_CAP_REG_LNKCTL, 2,
+						newParentCtl);
+				}
+
+				for (PCIDev *child = dev->child->child; child != NULL;
+					child = child->next) {
+					uint8 childCap = 0;
+					if (FindCapability(child, PCI_cap_id_pcie, &childCap)
+						!= B_OK || childCap > PCIE_CAP_MAX_OFFSET) {
+						continue;
+					}
+					uint16 childLnkCtl = ReadConfig(child,
+						childCap + PCIE_CAP_REG_LNKCTL, 2);
+					uint16 newChildCtl = pci_aspm_apply_child_ctl(childLnkCtl,
+						allSupportL1, allSupportL0s, allSupportClkpm);
+
+					if (newChildCtl != childLnkCtl) {
+						WriteConfig(child, childCap + PCIE_CAP_REG_LNKCTL, 2,
+							newChildCtl);
+					}
+
+					if (newParentCtl != parentLnkCtl
+						|| newChildCtl != childLnkCtl) {
+						dprintf("PCI: ASPM %02x:%02x.%u (%04x:%04x) -> "
+							"%02x:%02x.%u (%04x:%04x) LNKCTL 0x%04x->0x%04x / "
+							"0x%04x->0x%04x\n",
+							dev->bus, dev->device, dev->function,
+							dev->info.vendor_id, dev->info.device_id,
+							child->bus, child->device, child->function,
+							child->info.vendor_id, child->info.device_id,
+							parentLnkCtl, newParentCtl,
+							childLnkCtl, newChildCtl);
+					}
+				}
+			}
+		}
+
+		_ConfigureASPM(dev->child);
+	}
 }
 
 

@@ -214,6 +214,7 @@ private:
 			void			_ReadHeaderInfo(PCIDev *dev);
 
 			void			_ConfigureBridges(PCIBus *bus);
+			void			_ConfigureASPM(PCIBus *bus);
 			void			_ReserveBARs(PCIBus *bus);
 			void			_AssignBARs(PCIBus *bus);
 			void			_ComputeBridgeRequirements(PCIBus *bus,

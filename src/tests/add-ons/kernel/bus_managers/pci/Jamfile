@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel bus_managers pci ;
+
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers pci ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers
+	pci ] ;
+
+SimpleTest PciAspmTest : PciAspmTest.cpp pci_aspm_logic.cpp ;
