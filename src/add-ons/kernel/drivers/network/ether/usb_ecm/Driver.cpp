@@ -63,6 +63,16 @@ usb_ecm_uninit_device(void* _cookie)
 	CALLED();
 	usb_ecm_driver_info* info = (usb_ecm_driver_info*)_cookie;
 
+	// A callback that is still to come would use the freed device.
+	if (!info->device->WaitForCallbacks()) {
+		TRACE_ALWAYS("transfers did not return, leaking the device\n");
+		// The callback may be late rather than lost, so keep the code, too: the
+		// reference is never put.
+		module_info* module;
+		get_module(USB_ECM_DEVICE_MODULE_NAME, &module);
+		return;
+	}
+
 	delete info->device;
 }
 

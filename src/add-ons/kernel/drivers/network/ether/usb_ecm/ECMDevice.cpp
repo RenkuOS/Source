@@ -8,6 +8,9 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include <kernel.h>
+#include <util/AutoLock.h>
+
 #include "ECMDevice.h"
 #include "Driver.h"
 
@@ -15,12 +18,27 @@
 static const uint32 kNotifyBufferSize = 64;
 // how long a device may take to report its link before one is assumed
 static const bigtime_t kLinkReportTimeout = 5000000;
+static const bigtime_t kCallbackTimeout = 5000000;
 
 
 // SetEthernetPacketFilter bits (USB CDC ECM 1.2, table 8)
 #define ECM_FILTER_ALL_MULTICAST	0x02
 #define ECM_FILTER_DIRECTED			0x04
 #define ECM_FILTER_BROADCAST		0x08
+
+
+/*!	Read() and Write() get kernel buffers from the network stack, but whoever
+	opens the device in userland passes in userland ones.
+*/
+static status_t
+copy_data(void *to, const void *from, size_t length)
+{
+	if (IS_USER_ADDRESS(to) || IS_USER_ADDRESS(from))
+		return user_memcpy(to, from, length);
+
+	memcpy(to, from, length);
+	return B_OK;
+}
 
 
 ECMDevice::ECMDevice(usb_device device)
@@ -38,8 +56,17 @@ ECMDevice::ECMDevice(usb_device device)
 		fNotifyEndpoint(0),
 		fReadEndpoint(0),
 		fWriteEndpoint(0),
-		fNotifyReadSem(-1),
-		fNotifyWriteSem(-1),
+		fQueueLength(1),
+		fWriteMaxPacketSize(0),
+		fBufferSize(0),
+		fTransfersEnabled(false),
+		fReadDoneSem(-1),
+		fReadHead(0),
+		fReadsQueued(0),
+		fReadRetry(false),
+		fWriteFreeSem(-1),
+		fWriteNext(0),
+		fWriteState(kWriteReady),
 		fNotifyBuffer(NULL),
 		fNotifyBufferLength(0),
 		fLinkStateChangeSem(-1),
@@ -51,6 +78,11 @@ ECMDevice::ECMDevice(usb_device device)
 		fUpstreamSpeed(0),
 		fReceiveMulticast(false)
 {
+	mutex_init(&fReadLock, DRIVER_NAME" read");
+	mutex_init(&fWriteLock, DRIVER_NAME" write");
+	memset(fReadSlots, 0, sizeof(fReadSlots));
+	memset(fWriteBuffers, 0, sizeof(fWriteBuffers));
+
 	const usb_device_descriptor *deviceDescriptor
 		= gUSBModule->get_device_descriptor(device);
 
@@ -68,20 +100,28 @@ ECMDevice::ECMDevice(usb_device device)
 		return;
 	}
 
-	fNotifyReadSem = create_sem(0, DRIVER_NAME"_notify_read");
-	if (fNotifyReadSem < B_OK) {
-		TRACE_ALWAYS("failed to create read notify sem\n");
+	fReadDoneSem = create_sem(0, DRIVER_NAME"_read_done");
+	if (fReadDoneSem < B_OK) {
+		TRACE_ALWAYS("failed to create read sem\n");
 		return;
 	}
 
-	fNotifyWriteSem = create_sem(0, DRIVER_NAME"_notify_write");
-	if (fNotifyWriteSem < B_OK) {
-		TRACE_ALWAYS("failed to create write notify sem\n");
+	if (_IsOnXHCI())
+		fQueueLength = kMaxQueuedTransfers;
+
+	fWriteFreeSem = create_sem(fQueueLength, DRIVER_NAME"_write_free");
+	if (fWriteFreeSem < B_OK) {
+		TRACE_ALWAYS("failed to create write sem\n");
 		return;
 	}
 
 	if (_SetupDevice() != B_OK) {
 		TRACE_ALWAYS("failed to setup device\n");
+		return;
+	}
+
+	if (_AllocateBuffers() != B_OK) {
+		TRACE_ALWAYS("out of memory for the transfer buffers\n");
 		return;
 	}
 
@@ -96,16 +136,46 @@ ECMDevice::ECMDevice(usb_device device)
 
 ECMDevice::~ECMDevice()
 {
-	if (fNotifyReadSem >= B_OK)
-		delete_sem(fNotifyReadSem);
-	if (fNotifyWriteSem >= B_OK)
-		delete_sem(fNotifyWriteSem);
+	if (fReadDoneSem >= B_OK)
+		delete_sem(fReadDoneSem);
+	if (fWriteFreeSem >= B_OK)
+		delete_sem(fWriteFreeSem);
 
-	// The callback of the cancelled notification may still be on its way.
-	while (atomic_get(&fNotifyQueued) != 0 || atomic_get(&fInsideNotify) != 0)
-		snooze(100);
-
+	for (int32 i = 0; i < fQueueLength; i++) {
+		free(fReadSlots[i].buffer);
+		free(fWriteBuffers[i]);
+	}
 	free(fNotifyBuffer);
+
+	mutex_destroy(&fReadLock);
+	mutex_destroy(&fWriteLock);
+}
+
+
+/*!	The transfers were cancelled in Close() or Removed(), but a callback may
+	still be on its way. Must be called before the device is deleted; it has to
+	stay if this returns false.
+	A transfer never returns if its pipe was destroyed under it, as happens when
+	a program sets another alternate interface through usb_raw. Without the
+	timeout, unplugging the device would then block all USB hotplugging.
+*/
+bool
+ECMDevice::WaitForCallbacks()
+{
+	const bigtime_t deadline = system_time() + kCallbackTimeout;
+
+	while (atomic_get(&fNotifyQueued) != 0 || atomic_get(&fInsideNotify) != 0) {
+		if (system_time() > deadline)
+			return false;
+		snooze(100);
+	}
+
+	if (fReadsQueued > 0 && acquire_sem_etc(fReadDoneSem, fReadsQueued,
+			B_ABSOLUTE_TIMEOUT, deadline) != B_OK) {
+		return false;
+	}
+	return acquire_sem_etc(fWriteFreeSem, fQueueLength, B_ABSOLUTE_TIMEOUT,
+		deadline) == B_OK;
 }
 
 
@@ -184,6 +254,16 @@ ECMDevice::_Open()
 		return B_ERROR;
 	}
 
+	for (int32 i = 0; i < 2; i++) {
+		usb_endpoint_descriptor *descriptor = interface->endpoint[i].descr;
+		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) == 0)
+			fWriteMaxPacketSize = descriptor->max_packet_size & 0x7ff;
+	}
+	if (fWriteMaxPacketSize == 0) {
+		TRACE_ALWAYS("invalid packet size\n");
+		return B_ERROR;
+	}
+
 	// The cable may have changed while the device was closed: start without a
 	// link and let the device report it.
 	fHasConnection = false;
@@ -217,6 +297,8 @@ ECMDevice::_Open()
 	if (fReceiveMulticast)
 		_EnableMulticast();
 
+	// the device should now be ready
+	_EnableTransfers(true);
 	return B_OK;
 }
 
@@ -235,6 +317,7 @@ ECMDevice::Close()
 	while (atomic_add(&fInsideNotify, 0) != 0)
 		snooze(100);
 
+	_EnableTransfers(false);
 	gUSBModule->cancel_queued_transfers(fNotifyEndpoint);
 	gUSBModule->cancel_queued_transfers(fReadEndpoint);
 	gUSBModule->cancel_queued_transfers(fWriteEndpoint);
@@ -261,73 +344,145 @@ ECMDevice::Free()
 status_t
 ECMDevice::Read(uint8 *buffer, size_t *numBytes)
 {
-	if (fRemoved) {
-		*numBytes = 0;
-		return B_DEVICE_NOT_FOUND;
-	}
+	const size_t bufferLength = *numBytes;
+	*numBytes = 0;
 
-	status_t result = gUSBModule->queue_bulk(fReadEndpoint, buffer, *numBytes,
-		_ReadCallback, this);
-	if (result != B_OK) {
-		*numBytes = 0;
-		return result;
-	}
+	while (true) {
+		status_t result = _QueueReads();
+		if (result != B_OK)
+			return result;
 
-	result = acquire_sem_etc(fNotifyReadSem, 1, B_CAN_INTERRUPT, 0);
-	if (result < B_OK) {
-		*numBytes = 0;
-		return result;
-	}
+		// Another reader may take the last queued transfer, so look again once
+		// in a while whether there is still one to wait for.
+		result = acquire_sem_etc(fReadDoneSem, 1,
+			B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, 1000000);
+		if (result == B_TIMED_OUT)
+			continue;
+		if (result != B_OK)
+			return result;
 
-	if (fStatusRead != B_OK && fStatusRead != B_CANCELED && !fRemoved) {
-		TRACE_ALWAYS("device status error 0x%08" B_PRIx32 "\n", fStatusRead);
-		result = gUSBModule->clear_feature(fReadEndpoint,
-			USB_FEATURE_ENDPOINT_HALT);
-		if (result != B_OK) {
-			TRACE_ALWAYS("failed to clear halt state on read\n");
-			*numBytes = 0;
+		MutexLocker locker(fReadLock);
+
+		// Reads complete in the order they were queued. But when the later ones
+		// are cancelled, their callbacks can overtake the one of a read that
+		// is just being finished: wait for that.
+		read_slot &slot = fReadSlots[fReadHead];
+		const status_t status = atomic_get(&slot.status);
+		if (status == B_BUSY) {
+			release_sem(fReadDoneSem);
+			locker.Unlock();
+			result = snooze_etc(100, B_SYSTEM_TIMEBASE,
+				B_RELATIVE_TIMEOUT | B_CAN_INTERRUPT);
+			if (result == B_INTERRUPTED)
+				return result;
+			continue;
+		}
+
+		fReadHead = (fReadHead + 1) % fQueueLength;
+		fReadsQueued--;
+
+		if (status == B_OK && slot.retry)
+			fReadRetry = false;
+
+		if (status == B_OK && !slot.stale) {
+			const size_t length = min_c(slot.length, bufferLength);
+			result = copy_data(buffer, slot.buffer, length);
+			if (result == B_OK)
+				*numBytes = length;
 			return result;
 		}
-	}
 
-	*numBytes = fActualLengthRead;
-	return B_OK;
+		// Removed() needs the lock to disable the transfers, and requests to a
+		// device that is gone can take five seconds each, so check both.
+		if (!fTransfersEnabled || fRemoved)
+			return fRemoved ? B_DEVICE_NOT_FOUND : B_CANCELED;
+
+		if (slot.stale || status == B_CANCELED) {
+			// left over from before the device was closed, or cancelled below
+			continue;
+		}
+
+		TRACE_ALWAYS("read error: %s\n", strerror(status));
+		// Clearing the halt restarts the endpoint, so the other transfers have
+		// to be off it by then. It also resets the data toggle (sequence number
+		// with USB 3) of the device, but that of the controller has moved on if
+		// any of them ran after the error. The next read then loses a packet or
+		// fails, and puts it right if it is the only one queued.
+		fReadRetry = true;
+		gUSBModule->cancel_queued_transfers(fReadEndpoint);
+		result = gUSBModule->clear_feature(fReadEndpoint,
+			USB_FEATURE_ENDPOINT_HALT);
+		if (result != B_OK)
+			TRACE_ALWAYS("failed to clear halt state on read\n");
+		return result;
+	}
 }
 
 
 status_t
 ECMDevice::Write(const uint8 *buffer, size_t *numBytes)
 {
-	if (fRemoved) {
-		*numBytes = 0;
-		return B_DEVICE_NOT_FOUND;
-	}
+	const size_t length = *numBytes;
+	*numBytes = 0;
 
-	status_t result = gUSBModule->queue_bulk(fWriteEndpoint, (uint8 *)buffer,
-		*numBytes, _WriteCallback, this);
-	if (result != B_OK) {
-		*numBytes = 0;
+	// one byte is reserved for the padding
+	if (length >= fBufferSize)
+		return B_BAD_VALUE;
+
+	status_t result = acquire_sem_etc(fWriteFreeSem, 1, B_CAN_INTERRUPT, 0);
+	if (result != B_OK)
 		return result;
-	}
 
-	result = acquire_sem_etc(fNotifyWriteSem, 1, B_CAN_INTERRUPT, 0);
-	if (result < B_OK) {
-		*numBytes = 0;
-		return result;
-	}
+	// Writes complete in the order they were queued, so the next buffer is
+	// the free one. The lock keeps that order the order of the buffers.
+	MutexLocker locker(fWriteLock);
 
-	if (fStatusWrite != B_OK && fStatusWrite != B_CANCELED && !fRemoved) {
-		TRACE_ALWAYS("device status error 0x%08" B_PRIx32 "\n", fStatusWrite);
+	result = B_OK;
+	bool retry = false;
+	// checks both for the same reason as Read()
+	if (!fTransfersEnabled || fRemoved) {
+		result = fRemoved ? B_DEVICE_NOT_FOUND : B_CANCELED;
+	} else if (atomic_get(&fWriteState) == kWriteRetrying) {
+		// drop the frame, as those queued after the failed one
+		result = B_BUSY;
+	} else if (atomic_get(&fWriteState) == kWriteFailed) {
+		// The frames queued after the failed one are lost, too. Only one is
+		// queued until it is known to work again, as in Read().
+		gUSBModule->cancel_queued_transfers(fWriteEndpoint);
 		result = gUSBModule->clear_feature(fWriteEndpoint,
 			USB_FEATURE_ENDPOINT_HALT);
-		if (result != B_OK) {
+		if (result == B_OK)
+			atomic_set(&fWriteState, kWriteRetrying);
+		else
 			TRACE_ALWAYS("failed to clear halt state on write\n");
-			*numBytes = 0;
-			return result;
-		}
+		retry = result == B_OK;
 	}
 
-	*numBytes = fActualLengthWrite;
+	uint8 *data = fWriteBuffers[fWriteNext];
+	if (result == B_OK)
+		result = copy_data(data, buffer, length);
+
+	if (result == B_OK) {
+		// A frame that fills its last packet would leave the device waiting
+		// for more. The xhci driver cannot send the empty packet meant for
+		// this, but a byte of padding ends the transfer as well.
+		size_t transferLength = length;
+		if ((length % fWriteMaxPacketSize) == 0)
+			data[transferLength++] = 0;
+
+		result = gUSBModule->queue_bulk(fWriteEndpoint, data, transferLength,
+			_WriteCallback, this);
+	}
+
+	if (result != B_OK) {
+		if (retry)
+			atomic_set(&fWriteState, kWriteFailed);
+		release_sem(fWriteFreeSem);
+		return result;
+	}
+
+	fWriteNext = (fWriteNext + 1) % fQueueLength;
+	*numBytes = length;
 	return B_OK;
 }
 
@@ -399,6 +554,8 @@ ECMDevice::Removed()
 	// any of the pipes after returning from the removed hook
 	while (atomic_add(&fInsideNotify, 0) != 0)
 		snooze(100);
+
+	_EnableTransfers(false);
 
 	gUSBModule->cancel_queued_transfers(fNotifyEndpoint);
 	gUSBModule->cancel_queued_transfers(fReadEndpoint);
@@ -682,14 +839,103 @@ ECMDevice::_ReadMACAddress(usb_device device, uint8 *buffer)
 }
 
 
+status_t
+ECMDevice::_AllocateBuffers()
+{
+	// leave room for the padding, and only use full packets
+	fBufferSize = ROUNDUP((size_t)fMaxSegmentSize + 1, 2048);
+
+	for (int32 i = 0; i < fQueueLength; i++) {
+		fReadSlots[i].device = this;
+		fReadSlots[i].buffer = (uint8 *)malloc(fBufferSize);
+		fWriteBuffers[i] = (uint8 *)malloc(fBufferSize);
+		if (fReadSlots[i].buffer == NULL || fWriteBuffers[i] == NULL)
+			return B_NO_MEMORY;
+	}
+
+	return B_OK;
+}
+
+
+bool
+ECMDevice::_IsOnXHCI()
+{
+	// The name of a device starts with the index of its bus. Only the root hubs
+	// of xhci report USB 3.
+	char name[64];
+	memset(name, 0, sizeof(name));
+	memcpy(name, &fDevice, sizeof(fDevice));
+	if (gUSBModule->usb_ioctl('DNAM', name, sizeof(name) - 1) != B_OK)
+		return false;
+
+	usb_device rootHub;
+	if (gUSBModule->get_nth_roothub(strtoul(name, NULL, 10), &rootHub) != B_OK)
+		return false;
+
+	const usb_device_descriptor *descriptor
+		= gUSBModule->get_device_descriptor(rootHub);
+	return descriptor != NULL && descriptor->usb_version >= 0x0300;
+}
+
+
+void
+ECMDevice::_EnableTransfers(bool enable)
+{
+	MutexLocker readLocker(fReadLock);
+	MutexLocker writeLocker(fWriteLock);
+	// Removed() may come in while Open() is still running
+	fTransfersEnabled = enable && !fRemoved;
+	if (fTransfersEnabled) {
+		// Open() has replaced the pipes
+		fReadRetry = false;
+		atomic_set(&fWriteState, kWriteReady);
+	}
+
+	// Frames nobody has taken yet must not show up after the next Open().
+	if (!fTransfersEnabled) {
+		for (int32 i = 0; i < fReadsQueued; i++)
+			fReadSlots[(fReadHead + i) % fQueueLength].stale = true;
+	}
+}
+
+
+/*!	Queues all reads that are not queued yet. Fails only if there is none to
+	wait for.
+*/
+status_t
+ECMDevice::_QueueReads()
+{
+	MutexLocker locker(fReadLock);
+
+	if (!fTransfersEnabled)
+		return fRemoved ? B_DEVICE_NOT_FOUND : B_CANCELED;
+
+	while (fReadsQueued < (fReadRetry ? 1 : fQueueLength)) {
+		read_slot &slot
+			= fReadSlots[(fReadHead + fReadsQueued) % fQueueLength];
+		slot.stale = false;
+		slot.retry = fReadRetry;
+		atomic_set(&slot.status, B_BUSY);
+		status_t result = gUSBModule->queue_bulk(fReadEndpoint, slot.buffer,
+			fBufferSize, _ReadCallback, &slot);
+		if (result != B_OK)
+			return fReadsQueued > 0 ? B_OK : result;
+
+		fReadsQueued++;
+	}
+
+	return B_OK;
+}
+
+
 void
 ECMDevice::_ReadCallback(void *cookie, int32 status, void *data,
 	size_t actualLength)
 {
-	ECMDevice *device = (ECMDevice *)cookie;
-	device->fActualLengthRead = actualLength;
-	device->fStatusRead = status;
-	release_sem_etc(device->fNotifyReadSem, 1, B_DO_NOT_RESCHEDULE);
+	read_slot *slot = (read_slot *)cookie;
+	slot->length = actualLength;
+	atomic_set(&slot->status, status);
+	release_sem_etc(slot->device->fReadDoneSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -698,9 +944,16 @@ ECMDevice::_WriteCallback(void *cookie, int32 status, void *data,
 	size_t actualLength)
 {
 	ECMDevice *device = (ECMDevice *)cookie;
-	device->fActualLengthWrite = actualLength;
-	device->fStatusWrite = status;
-	release_sem_etc(device->fNotifyWriteSem, 1, B_DO_NOT_RESCHEDULE);
+	if (status == B_OK) {
+		atomic_test_and_set(&device->fWriteState, kWriteReady, kWriteRetrying);
+	} else if (status == B_CANCELED) {
+		atomic_test_and_set(&device->fWriteState, kWriteFailed, kWriteRetrying);
+	} else if (!device->fRemoved) {
+		// no request can be sent from here, the next Write() clears the halt
+		TRACE_ALWAYS("write error: %s\n", strerror(status));
+		atomic_set(&device->fWriteState, kWriteFailed);
+	}
+	release_sem_etc(device->fWriteFreeSem, 1, B_DO_NOT_RESCHEDULE);
 }
 
 
@@ -787,7 +1040,7 @@ ECMDevice::_NotifyCallback(void *cookie, int32 status, void *data,
 			device->fNotifyBuffer, device->fNotifyBufferLength, _NotifyCallback,
 			device) == B_OK;
 
-	// the destructor waits for these two, in this order
+	// WaitForCallbacks() waits for these two, in this order
 	atomic_add(&device->fInsideNotify, -1);
 	if (!queued)
 		atomic_set(&device->fNotifyQueued, 0);
