@@ -38,6 +38,7 @@
 #include "HWInterface.h"
 #include "MessagePrivate.h"
 #include "PortLink.h"
+#include "PresentPacing.h"
 #include "RoundedDecorator.h"
 #include "ServerApp.h"
 #include "ServerWindow.h"
@@ -145,6 +146,8 @@ Window::Window(const BRect& frame, const char *name,
 	fDecoratorGeneration(0),
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
+	fHeldSince(0),
+	fHeldFrame(0),
 	fDeferredUpdate(kNoUpdateDeferred),
 	fUpdateFrame(0)
 {
@@ -436,12 +439,35 @@ Window::SetCompositeAlpha(uint8 alpha)
 }
 
 
+/*!	What the client is redrawing right now: the compositor leaves it as the
+	screen showed it. Not after kMaxUpdatingTime, so that a client that hangs
+	in an update can't freeze part of the screen. With \a maxHeld, also not
+	once the window was held that long in updates one after the other: one
+	that draws in step with the frames would be in an update whenever a frame
+	is built, and never be shown. It is shown as it is in that frame, and may
+	be held again from the next one on. A single update that takes long is
+	only limited by kMaxUpdatingTime, as its first frames would show it half
+	drawn. Held frames count as one after the other only when \a frame
+	follows the last one held: a frame that showed the window or left it out
+	(covered, or not in the damage) begins the count again.
+*/
 void
-Window::GetUpdatingRegion(BRegion* region)
+Window::GetUpdatingRegion(BRegion* region, bigtime_t maxHeld, uint32 frame)
 {
 	BAutolock _(fUpdatingLock);
-	if (fUpdatingRegion.CountRects() == 0
-		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
+	if (fUpdatingRegion.CountRects() == 0) {
+		fHeldSince = 0;
+		region->MakeEmpty();
+		return;
+	}
+
+	bigtime_t now = system_time();
+	fHeldSince = present_hold_since(now, fHeldSince, frame, fHeldFrame);
+	fHeldFrame = frame;
+	if (present_hold_expired(now, fUpdatingSince, fHeldSince, maxHeld,
+			kMaxUpdatingTime)) {
+		if (maxHeld > 0)
+			fHeldSince = 0;
 		region->MakeEmpty();
 	} else
 		*region = fUpdatingRegion;
