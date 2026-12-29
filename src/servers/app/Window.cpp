@@ -2272,7 +2272,12 @@ Window::BeginUpdate(BPrivate::PortLink& link)
 	fTopView->AddTokensForViewsInRegion(link, *dirty, &fContentRegion);
 	// mark the end of the token "list"
 	link.Attach<int32>(B_NULL_TOKEN);
-	link.Flush();
+	if (link.Flush() != B_OK) {
+		// Too many views for a single message. The client waits for a reply
+		// nevertheless, and ends the update after an error, too.
+		link.StartMessage(B_ERROR);
+		link.Flush();
+	}
 
 	// suppress back to front buffer copies in the drawing engine
 	fDrawingEngine->SetCopyToFrontEnabled(false);
