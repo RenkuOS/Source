@@ -369,7 +369,9 @@ Constraint::PrintToStream()
 Constraint::Constraint(LinearSpec* ls, SummandList* summands, OperatorType op,
 	double rightSide, double penaltyNeg, double penaltyPos)
 	:
-	fLS(ls),
+	// LinearSpec::AddConstraint() sets fLS and counts the references to the
+	// variables; setting it here made SetLeftSide() count them a second time
+	fLS(NULL),
 	fLeftSide(NULL),
 	fOp(op),
 	fRightSide(rightSide),
