@@ -4,7 +4,9 @@
  */
 
 
+#include <errno.h>
 #include <stdio.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 
 #include <new>
@@ -320,6 +322,9 @@ unix_add_ancillary_data(net_protocol *self, ancillary_data_container *container,
 	int count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
 	if (count == 0)
 		return B_BAD_VALUE;
+	// Linux rejects more than SCM_MAX_FD (253) descriptors with EINVAL.
+	if (count > SCM_MAX_FD)
+		return EINVAL;
 
 	BStackOrHeapArray<file_descriptor*, 8> descriptors(count);
 	if (!descriptors.IsValid())

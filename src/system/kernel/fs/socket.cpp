@@ -34,7 +34,9 @@
 // The RFC 3678 multicast group_req is 136 bytes and group_source_req is
 // 264 bytes, because sockaddr_storage is 128 bytes.
 #define MAX_SOCKET_OPTION_LENGTH	512
-#define MAX_ANCILLARY_DATA_LENGTH	1024
+// CMSG_SPACE(253 * sizeof(int)) is 1032 on this ABI, so 1024 was too small
+// for Linux's SCM_MAX_FD. 2048 leaves room for the header and alignment.
+#define MAX_ANCILLARY_DATA_LENGTH	2048
 
 #define GET_SOCKET_FD_OR_RETURN(fd, kernel, descriptor)	\
 	do {												\
