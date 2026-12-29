@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app glyph_shapes ;
+
+SimpleTest glyph_shapes_test :
+	glyph_shapes_test.cpp
+	: be [ TargetLibsupc++ ]
+;
