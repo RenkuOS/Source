@@ -26,6 +26,8 @@
 
 #include <binary_compatibility/Interface.h>
 
+#include "TextInput.h"
+
 
 enum {
 	FLAG_DEFAULT 		= 0x01,
@@ -41,16 +43,6 @@ enum {
 // what it was before the user interface scale, and still is for unarchived
 // default buttons
 static const uint32 kDefaultGrowth = 3;
-
-
-/*!	Scales \a size, a width or height at 100% as a layout uses it, that is
-	one pixel less than the pixels it covers, so that the pixels are scaled.
-*/
-static float
-scale_layout_size(float size)
-{
-	return roundf((size + 1) * ui_scale()) - 1;
-}
 
 
 BButton::BButton(BRect frame, const char* name, const char* label,
