@@ -617,8 +617,8 @@ compute_area_page_commitment(VMArea* area)
 			pages++;
 		}
 
-		// Looking up every page in the store is expensive for large areas, so
-		// only do it if the store might have any.
+		// After any page is swapped out, this looks up every page with the
+		// cache locked. The linear cost can be high for large reservations.
 		VMAnonymousCache* anonymousCache = dynamic_cast<VMAnonymousCache*>(cache);
 		const bool storeMightHavePages = anonymousCache != NULL
 			? anonymousCache->HasSwappedPages()
@@ -660,9 +660,9 @@ compute_area_page_commitment(VMArea* area)
 			pages++;
 	}
 
-	// Looking up every page in the store is expensive for large areas, so
-	// only do it if the store might have any. (Pages are only removed from
-	// the cache with the cache locked, after they were stored.)
+	// If any page is swapped out, every page is looked up with the cache
+	// locked; the linear cost can be high for large reservations. (Pages are
+	// only removed from the cache with the cache locked, after being stored.)
 	VMAnonymousCache* anonymousCache = dynamic_cast<VMAnonymousCache*>(cache);
 	const bool storeMightHavePages = anonymousCache != NULL
 		? anonymousCache->HasSwappedPages()
