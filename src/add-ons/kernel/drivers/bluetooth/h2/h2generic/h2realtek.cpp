@@ -1,4 +1,5 @@
 /*
+ * Copyright 2026, Haiku, Inc. All rights reserved.
  * Copyright 2026, The RenkuOS authors.
  * Distributed under the terms of the MIT License.
  *
@@ -11,7 +12,8 @@
 // version in vendor download commands, then resets the controller. The
 // patch is kept in RAM: it has to be sent again after every power loss.
 // The protocol follows FreeBSD's rtlbtfw (see rtlbt_firmware.cpp, which
-// parses the patch file).
+// parses the patch file); receiving events, sending commands and reading the
+// files are adapted from h2intel.cpp.
 
 
 #include "h2realtek.h"
@@ -42,6 +44,8 @@
 #define REALTEK_OP_READ_ROM_VERSION		0xfc6d
 
 #define REALTEK_MANUFACTURER			0x005d
+// The address Linux's btrtl driver reads. FreeBSD's rtlbt_hw.h has 0xb0000da4
+// (RTLBT_SEC_PROJ) instead, one digit apart.
 #define REALTEK_KEY_ID_REGISTER			0xb000ada4
 
 #define MAX_FIRMWARE_SIZE				(2 * 1024 * 1024)
@@ -462,11 +466,18 @@ setup_controller(realtek_loader* loader)
 		return B_OK;
 	}
 
+	// status and ROM version, or status and a 16 bit register value
 	uint8 reply[3];
+	size_t replyLength;
 	status = realtek_command(loader, REALTEK_OP_READ_ROM_VERSION, NULL, 0,
-		reply, sizeof(reply));
+		reply, sizeof(reply), &replyLength);
 	if (status != B_OK)
 		return status;
+	if (replyLength < 2) {
+		ERROR("realtek: ROM version reply has %" B_PRIuSIZE " bytes\n",
+			replyLength);
+		return B_BAD_DATA;
+	}
 	uint8 romVersion = reply[1];
 
 	// key id 0 is a consumer part; secure parts need patch sections this
@@ -476,9 +487,14 @@ setup_controller(realtek_loader* loader)
 		(REALTEK_KEY_ID_REGISTER >> 16) & 0xff,
 		(REALTEK_KEY_ID_REGISTER >> 24) & 0xff };
 	status = realtek_command(loader, REALTEK_OP_READ_REGISTER, kKeyIdParams,
-		sizeof(kKeyIdParams), reply, sizeof(reply));
+		sizeof(kKeyIdParams), reply, sizeof(reply), &replyLength);
 	if (status != B_OK)
 		return status;
+	if (replyLength < sizeof(reply)) {
+		ERROR("realtek: key id reply has %" B_PRIuSIZE " bytes\n",
+			replyLength);
+		return B_BAD_DATA;
+	}
 	if (reply[1] != 0) {
 		ERROR("realtek: key id %u: secure parts are not supported\n",
 			reply[1]);
