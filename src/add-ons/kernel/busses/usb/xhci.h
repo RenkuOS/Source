@@ -200,6 +200,7 @@ private:
 	static	int32				EventThread(void *data);
 			void				CompleteEvents();
 			void				ProcessEvents();
+			void				_SetEventDequeue(uint16 index, uint32 flags);
 
 			// Bay Trail quirk: deferred endpoint recovery
 	static	int32				RecoveryThread(void *data);

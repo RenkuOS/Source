@@ -4384,6 +4384,7 @@ XHCI::ProcessEvents()
 	uint16 i = fEventIdx;
 	uint8 j = fEventCcs;
 	uint8 t = 2;
+	uint16 handled = 0;
 
 	while (1) {
 		uint32 temp = B_LENDIAN_TO_HOST_INT32(fEventRing[i].flags);
@@ -4421,13 +4422,32 @@ XHCI::ProcessEvents()
 			if (!--t)
 				break;
 		}
+
+		// Under load new events can arrive as fast as they are handled. Give
+		// the handled ones back now and then, or the ring runs full: the
+		// controller stops working then, and QEMU drops the events. The busy
+		// flag stays set, this loop is not done yet.
+		if (++handled == XHCI_MAX_EVENTS / 4) {
+			handled = 0;
+			_SetEventDequeue(i, 0);
+		}
 	}
 
 	fEventIdx = i;
 	fEventCcs = j;
 
-	uint64 addr = fErst->rs_addr + i * sizeof(xhci_trb);
-	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)addr | ERDP_BUSY);
+	_SetEventDequeue(i, ERDP_BUSY);
+}
+
+
+/*!	Tells the controller which events have been handled. \a flags may be
+	ERDP_BUSY, which clears that flag.
+*/
+void
+XHCI::_SetEventDequeue(uint16 index, uint32 flags)
+{
+	const uint64 addr = fErst->rs_addr + index * sizeof(xhci_trb);
+	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)addr | flags);
 	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(addr >> 32));
 }
 
