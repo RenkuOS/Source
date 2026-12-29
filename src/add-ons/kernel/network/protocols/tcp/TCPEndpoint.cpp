@@ -3658,6 +3658,8 @@ TCPEndpoint::_WaitForCondition(ConditionVariable& condition,
 	condition.Add(&entry);
 
 	locker.Unlock();
+	gStackModule->flush_local_delivery();
+		// what we wait for may be the answer to what we just sent
 	status_t result = entry.Wait(B_ABSOLUTE_TIMEOUT | B_CAN_INTERRUPT, timeout);
 	locker.Lock();
 
