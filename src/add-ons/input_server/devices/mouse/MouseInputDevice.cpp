@@ -27,6 +27,9 @@
 #include <Entry.h>
 #include <File.h>
 #include <FindDirectory.h>
+#include <Looper.h>
+#include <MessageQueue.h>
+#include <Messenger.h>
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <Roster.h>
@@ -67,6 +70,136 @@
 const static uint32 kMouseThreadPriority = B_FIRST_REAL_TIME_PRIORITY + 4;
 const static char* kMouseDevicesDirectory = "/dev/input/mouse";
 const static char* kTouchpadDevicesDirectory = "/dev/input/touchpad";
+const static uint32 kMsgSwitchWorkspace = 'swsp';
+
+
+static void
+SwitchWorkspaceOnAppServer(int32 deltaX, int32 deltaY)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_WORKSPACE_LAYOUT);
+
+	status_t status;
+	int32 columns = 0;
+	int32 rows = 0;
+	if (link.FlushWithReply(status) != B_OK || status != B_OK)
+		return;
+
+	link.Read<int32>(&columns);
+	link.Read<int32>(&rows);
+	if (columns <= 0 || rows <= 0 || columns > 64 || rows > 64)
+		return;
+
+	// macOS-style 4-finger swipe up: launch/toggle RenkuMissionControl when
+	// installed (works on single-row horizontal workspaces regardless of
+	// natural scrolling direction, or swipe up on multi-row grids).
+	if (deltaX == 0 && (deltaY < 0 || (deltaY != 0 && rows == 1))) {
+		const char* candidates[2] = {
+			"/boot/home/config/apps/RenkuMissionControl",
+			"/boot/system/apps/RenkuMissionControl"
+		};
+		for (int i = 0; i < 2; i++) {
+			if (access(candidates[i], X_OK) == 0) {
+				entry_ref ref;
+				if (get_ref_for_path(candidates[i], &ref) == B_OK
+					&& be_roster != NULL) {
+					be_roster->Launch(&ref);
+					return;
+				}
+			}
+		}
+	}
+
+	int32 total = columns * rows;
+	int32 current = current_workspace();
+	if (current < 0 || current >= total)
+		return;
+
+	int32 next = current;
+	if (deltaX != 0 && columns == 1 && rows > 1) {
+		// In a single-column vertical workspace grid, map horizontal 4-finger
+		// swipes to row movement so left/right gestures remain useful.
+		int32 nextRow = current + deltaX;
+		if (nextRow < 0)
+			nextRow = 0;
+		else if (nextRow >= rows)
+			nextRow = rows - 1;
+		next = nextRow;
+	} else {
+		int32 nextColumn = current % columns + deltaX;
+		if (nextColumn >= columns)
+			nextColumn = columns - 1;
+		else if (nextColumn < 0)
+			nextColumn = 0;
+
+		int32 nextRow = current / columns + deltaY;
+		if (nextRow >= rows)
+			nextRow = rows - 1;
+		else if (nextRow < 0)
+			nextRow = 0;
+
+		next = nextColumn + nextRow * columns;
+	}
+
+	if (next != current) {
+		BPrivate::AppServerLink activateLink;
+		activateLink.StartMessage(AS_ACTIVATE_WORKSPACE);
+		activateLink.Attach<int32>(next);
+		activateLink.Attach<bool>(false);
+		activateLink.Flush();
+	}
+}
+
+
+class WorkspaceSwitchLooper : public BLooper {
+public:
+	WorkspaceSwitchLooper()
+		:
+		BLooper("touchpad workspace switcher"),
+		fPendingSwitch(0)
+	{
+	}
+
+	bool TryBeginSwitch()
+	{
+		return atomic_test_and_set(&fPendingSwitch, 1, 0) == 0;
+	}
+
+	void CancelPendingSwitch()
+	{
+		atomic_set(&fPendingSwitch, 0);
+	}
+
+	void ClearQueuedSwitches()
+	{
+		BMessageQueue* queue = MessageQueue();
+		if (queue != NULL && queue->Lock()) {
+			while (BMessage* queued = queue->NextMessage())
+				delete queued;
+			queue->Unlock();
+		}
+		atomic_set(&fPendingSwitch, 0);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what == kMsgSwitchWorkspace) {
+			int32 deltaX = 0;
+			int32 deltaY = 0;
+			if (message->FindInt32("dx", &deltaX) == B_OK
+				&& message->FindInt32("dy", &deltaY) == B_OK) {
+				SwitchWorkspaceOnAppServer(deltaX, deltaY);
+			}
+			atomic_set(&fPendingSwitch, 0);
+			return;
+		}
+
+		BLooper::MessageReceived(message);
+	}
+
+private:
+	int32 fPendingSwitch;
+};
 
 
 class MouseDevice {
@@ -104,7 +237,7 @@ private:
 									float& historyDeltaX,
 									float& historyDeltaY) const;
 			uint32				_RemapButtons(uint32 buttons) const;
-			void				_SwitchWorkspace(int32 deltaX,
+			void				_PostWorkspaceSwitch(int32 deltaX,
 									int32 deltaY) const;
 
 private:
@@ -124,6 +257,7 @@ private:
 			TouchpadMovement	fTouchpadMovementMaker;
 			BMessage*			fTouchpadSettingsMessage;
 			BLocker				fTouchpadSettingsLock;
+			WorkspaceSwitchLooper* fWorkspaceLooper;
 };
 
 
@@ -148,7 +282,8 @@ MouseDevice::MouseDevice(MouseInputDevice& target, const char* driverPath)
 	fUpdateSettings(false),
 	fIsTouchpad(false),
 	fTouchpadSettingsMessage(NULL),
-	fTouchpadSettingsLock("Touchpad settings lock")
+	fTouchpadSettingsLock("Touchpad settings lock"),
+	fWorkspaceLooper(NULL)
 {
 	CALLED();
 
@@ -229,6 +364,14 @@ MouseDevice::Stop()
 
 		status_t dummy;
 		wait_for_thread(fThread, &dummy);
+		fThread = -1;
+	}
+
+	if (fWorkspaceLooper != NULL) {
+		fWorkspaceLooper->ClearQueuedSwitches();
+		if (fWorkspaceLooper->Lock())
+			fWorkspaceLooper->Quit();
+		fWorkspaceLooper = NULL;
 	}
 }
 
@@ -253,16 +396,17 @@ MouseDevice::UpdateTouchpadSettings(const BMessage* message)
 {
 	if (!fIsTouchpad)
 		return B_BAD_TYPE;
-	if (fThread < 0)
-		return B_ERROR;
+	if (message == NULL)
+		return B_BAD_VALUE;
 
 	BAutolock _(fTouchpadSettingsLock);
 
-	// trigger updating the settings in the control thread
+	// Preserve and flag pending settings even while stopped so the next
+	// Start() applies them cleanly.
 	fUpdateSettings = true;
 
 	delete fTouchpadSettingsMessage;
-	fTouchpadSettingsMessage = new BMessage(*message);
+	fTouchpadSettingsMessage = new(std::nothrow) BMessage(*message);
 	if (fTouchpadSettingsMessage == NULL)
 		return B_NO_MEMORY;
 
@@ -345,6 +489,14 @@ MouseDevice::_ControlThread()
 	if (ioctl(fDevice, MS_IS_TOUCHPAD, &touchpadSpecs, sizeof(touchpadSpecs)) == B_OK) {
 		TRACE("is touchpad %s\n", fPath.String());
 		fIsTouchpad = true;
+
+		if (fWorkspaceLooper == NULL) {
+			fWorkspaceLooper = new(std::nothrow) WorkspaceSwitchLooper();
+			if (fWorkspaceLooper != NULL && fWorkspaceLooper->Run() < B_OK) {
+				delete fWorkspaceLooper;
+				fWorkspaceLooper = NULL;
+			}
+		}
 
 		touchpad_settings settings;
 		settings = kDefaultTouchpadSettings;
@@ -452,7 +604,7 @@ MouseDevice::_ControlThread()
 					int32 swipeY = 0;
 					if (fTouchpadMovementMaker.ConsumeWorkspaceSwipe(
 							swipeX, swipeY)) {
-						_SwitchWorkspace(swipeX, swipeY);
+						_PostWorkspaceSwitch(swipeX, swipeY);
 					}
 				}
 			} else if (read.event == MS_READ) {
@@ -781,77 +933,23 @@ MouseDevice::_RemapButtons(uint32 buttons) const
 
 
 void
-MouseDevice::_SwitchWorkspace(int32 deltaX, int32 deltaY) const
+MouseDevice::_PostWorkspaceSwitch(int32 deltaX, int32 deltaY) const
 {
-	BPrivate::AppServerLink link;
-	link.StartMessage(AS_GET_WORKSPACE_LAYOUT);
-
-	status_t status;
-	int32 columns = 0;
-	int32 rows = 0;
-	if (link.FlushWithReply(status) != B_OK || status != B_OK)
+	if (fWorkspaceLooper == NULL || !fWorkspaceLooper->TryBeginSwitch())
 		return;
 
-	link.Read<int32>(&columns);
-	link.Read<int32>(&rows);
-	if (columns <= 0 || rows <= 0 || columns > 64 || rows > 64)
+	BMessage message(kMsgSwitchWorkspace);
+	if (message.AddInt32("dx", deltaX) != B_OK
+		|| message.AddInt32("dy", deltaY) != B_OK) {
+		fWorkspaceLooper->CancelPendingSwitch();
 		return;
-
-	// macOS-style 4-finger swipe up: launch/toggle RenkuMissionControl when
-	// installed (works on single-row horizontal workspaces regardless of
-	// natural scrolling direction, or swipe up on multi-row grids).
-	if (deltaX == 0 && (deltaY < 0 || (deltaY != 0 && rows == 1))) {
-		const char* candidates[2] = {
-			"/boot/home/config/apps/RenkuMissionControl",
-			"/boot/system/apps/RenkuMissionControl"
-		};
-		for (int i = 0; i < 2; i++) {
-			if (access(candidates[i], X_OK) == 0) {
-				entry_ref ref;
-				if (get_ref_for_path(candidates[i], &ref) == B_OK
-					&& be_roster != NULL) {
-					be_roster->Launch(&ref);
-					return;
-				}
-			}
-		}
 	}
 
-	int32 total = columns * rows;
-	int32 current = current_workspace();
-	if (current < 0 || current >= total)
-		return;
-
-	int32 next = current;
-	if (deltaX != 0 && columns == 1 && rows > 1) {
-		int32 nextRow = current + deltaX;
-		if (nextRow < 0)
-			nextRow = 0;
-		else if (nextRow >= rows)
-			nextRow = rows - 1;
-		next = nextRow;
-	} else {
-		int32 nextColumn = current % columns + deltaX;
-		if (nextColumn >= columns)
-			nextColumn = columns - 1;
-		else if (nextColumn < 0)
-			nextColumn = 0;
-
-		int32 nextRow = current / columns + deltaY;
-		if (nextRow >= rows)
-			nextRow = rows - 1;
-		else if (nextRow < 0)
-			nextRow = 0;
-
-		next = nextColumn + nextRow * columns;
-	}
-
-	if (next != current) {
-		BPrivate::AppServerLink activateLink;
-		activateLink.StartMessage(AS_ACTIVATE_WORKSPACE);
-		activateLink.Attach<int32>(next);
-		activateLink.Attach<bool>(false);
-		activateLink.Flush();
+	// Non-blocking send (0 timeout) so _ControlThread() never stalls on
+	// app_server or be_roster->Launch() while reading hardware events.
+	if (BMessenger(fWorkspaceLooper).SendMessage(&message, (BHandler*)NULL, 0)
+			!= B_OK) {
+		fWorkspaceLooper->CancelPendingSwitch();
 	}
 }
 
