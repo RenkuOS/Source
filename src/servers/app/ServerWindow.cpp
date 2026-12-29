@@ -4096,8 +4096,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				if (pictureToDraw != NULL) {
 					// We need to make a copy of the picture, since it can
 					// change after it has been drawn
-					BReference<ServerPicture> copy(App()->CreatePicture(pictureToDraw), true);
-					int32 subPictureIndex = picture->NestPicture(copy);
+					int32 subPictureIndex = picture->NestCopy(pictureToDraw, App());
 					if (subPictureIndex >= 0)
 						picture->WriteDrawPicture(where, subPictureIndex);
 				}
@@ -4148,8 +4147,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (pictureToClip != NULL) {
 				// We need to make a copy of the picture, since it can
 				// change after it has been drawn
-				BReference<ServerPicture> copy(App()->CreatePicture(pictureToClip), true);
-				int32 subPictureIndex = picture->NestPicture(copy);
+				int32 subPictureIndex = picture->NestCopy(pictureToClip, App());
 				if (subPictureIndex >= 0)
 					picture->WriteClipToPicture(subPictureIndex, where, inverse);
 			}

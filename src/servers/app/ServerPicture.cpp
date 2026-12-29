@@ -48,6 +48,11 @@
 using std::stack;
 
 
+// Playing, copying and deleting a picture recurse into its nested pictures, on
+// the 256 kB stack of a window or application thread.
+static const int32 kMaxNestingDepth = 64;
+
+
 class ShapePainter : public BShapeIterator {
 public:
 	ShapePainter(Canvas* canvas, BGradient* gradient);
@@ -240,7 +245,7 @@ ShapePainter::Draw(BRect frame, bool filled)
 
 class CanvasCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures);
+	CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>* pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -309,11 +314,11 @@ public:
 
 private:
 	Canvas* const fCanvas;
-	BObjectList<ServerPicture>& fPictures;
+	BObjectList<ServerPicture>* const fPictures;
 };
 
 
-CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures)
+CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>* pictures)
 	:
 	fCanvas(canvas),
 	fPictures(pictures)
@@ -657,7 +662,10 @@ CanvasCallbacks::DrawPixels(const BRect& src, const BRect& _dest, uint32 width,
 void
 CanvasCallbacks::DrawPicture(const BPoint& where, int32 token)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(token), false);
+	if (fPictures == NULL)
+		return;
+
+	BReference<ServerPicture> picture(fPictures->ItemAt(token), false);
 	if (picture != NULL) {
 		fCanvas->PushState();
 		fCanvas->SetDrawingOrigin(where);
@@ -692,7 +700,10 @@ void
 CanvasCallbacks::ClipToPicture(int32 pictureToken, const BPoint& where,
 	bool clipToInverse)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(pictureToken), false);
+	if (fPictures == NULL)
+		return;
+
+	BReference<ServerPicture> picture(fPictures->ItemAt(pictureToken), false);
 	if (picture == NULL)
 		return;
 	BReference<AlphaMask> mask(new(std::nothrow) PictureAlphaMask(fCanvas->GetAlphaMask(),
@@ -1054,6 +1065,7 @@ CanvasCallbacks::ClipToShape(int32 opCount, const uint32 opList[],
 ServerPicture::ServerPicture()
 	:
 	fFile(NULL),
+	fNestingDepth(0),
 	fOwner(NULL)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
@@ -1063,10 +1075,13 @@ ServerPicture::ServerPicture()
 }
 
 
+/*!	Copies the data only, see NestCopies() for the nested pictures.
+*/
 ServerPicture::ServerPicture(const ServerPicture& picture)
 	:
 	fFile(NULL),
 	fData(NULL),
+	fNestingDepth(0),
 	fOwner(NULL)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
@@ -1092,6 +1107,7 @@ ServerPicture::ServerPicture(const char* fileName, int32 offset)
 	:
 	fFile(NULL),
 	fData(NULL),
+	fNestingDepth(0),
 	fOwner(NULL)
 {
 	fToken = gTokenSpace.NewToken(kPictureToken, this);
@@ -1252,7 +1268,7 @@ ServerPicture::Play(Canvas* target)
 	if (mallocIO == NULL)
 		return;
 
-	CanvasCallbacks callbacks(target, *fPictures.Get());
+	CanvasCallbacks callbacks(target, fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), PictureList::Private(fPictures.Get()).AsBList());
@@ -1292,9 +1308,20 @@ ServerPicture::AppendPicture(ServerPicture* picture)
 }
 
 
+/*!	Acquires a reference to the nested picture.
+	Returns its index, or -1 if it can't be nested.
+*/
 int32
 ServerPicture::NestPicture(ServerPicture* picture)
 {
+	if (picture == NULL || picture == this)
+		return -1;
+
+	if (picture->fNestingDepth >= kMaxNestingDepth) {
+		syslog(LOG_ERR, "ServerPicture: too many levels of nested pictures\n");
+		return -1;
+	}
+
 	if (!fPictures.IsSet())
 		fPictures.SetTo(new(std::nothrow) PictureList);
 
@@ -1306,7 +1333,41 @@ ServerPicture::NestPicture(ServerPicture* picture)
 		return -1;
 
 	picture->AcquireReference();
+	fNestingDepth = std::max(fNestingDepth, picture->fNestingDepth + 1);
 	return index;
+}
+
+
+/*!	Nests a copy of the picture that belongs to \a owner until this picture is
+	deleted. Returns its index, or -1 on failure.
+*/
+int32
+ServerPicture::NestCopy(const ServerPicture* original, ServerApp* owner)
+{
+	BReference<ServerPicture> copy(owner->CreatePicture(original), true);
+	int32 index = NestPicture(copy);
+	if (index < 0 && copy != NULL)
+		copy->SetOwner(NULL);
+
+	return index;
+}
+
+
+/*!	Nests copies of all pictures nested in \a other. They are not shared,
+	because a picture disowns its nested ones when it is deleted.
+	Stops at the first failure, as the picture data refers to them by index.
+*/
+bool
+ServerPicture::NestCopies(const ServerPicture& other, ServerApp* owner)
+{
+	if (!other.fPictures.IsSet())
+		return true;
+
+	for (int32 i = 0; i < other.fPictures->CountItems(); i++) {
+		if (NestCopy(other.fPictures->ItemAt(i), owner) < 0)
+			return false;
+	}
+	return true;
 }
 
 
