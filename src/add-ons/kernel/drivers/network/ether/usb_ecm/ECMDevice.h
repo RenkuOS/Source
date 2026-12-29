@@ -38,7 +38,9 @@ static	void				_WriteCallback(void *cookie, int32 status,
 static	void				_NotifyCallback(void *cookie, int32 status,
 								void *data, size_t actualLength);
 
+		status_t			_Open();
 		status_t			_SetupDevice();
+		void				_CheckNotifications();
 		status_t			_ReadMACAddress(usb_device device, uint8 *buffer);
 
 		// state tracking
@@ -46,6 +48,8 @@ static	void				_NotifyCallback(void *cookie, int32 status,
 		bool				fOpen;
 		bool				fRemoved;
 		int32				fInsideNotify;
+		int32				fNotifyQueued;
+		int32				fOpening;
 		usb_device			fDevice;
 		uint16				fVendorID;
 		uint16				fProductID;
@@ -76,6 +80,11 @@ static	void				_NotifyCallback(void *cookie, int32 status,
 		sem_id				fLinkStateChangeSem;
 		uint8				fMACAddress[6];
 		bool				fHasConnection;
+		bool				fConnectionNotified;
+			// the device reports its link with NetworkConnection
+		bool				fLinkReported;
+			// with either notification
+		bigtime_t			fOpenTime;
 		uint32				fDownstreamSpeed;
 		uint32				fUpstreamSpeed;
 };

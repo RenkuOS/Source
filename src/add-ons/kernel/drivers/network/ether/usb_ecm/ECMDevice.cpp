@@ -13,13 +13,16 @@
 
 
 static const uint32 kNotifyBufferSize = 64;
-
+// how long a device may take to report its link before one is assumed
+static const bigtime_t kLinkReportTimeout = 5000000;
 
 ECMDevice::ECMDevice(usb_device device)
 	:	fStatus(B_ERROR),
 		fOpen(false),
 		fRemoved(false),
 		fInsideNotify(0),
+		fNotifyQueued(0),
+		fOpening(0),
 		fDevice(device),
 		fControlInterfaceIndex(0),
 		fDataInterfaceIndex(0),
@@ -34,6 +37,9 @@ ECMDevice::ECMDevice(usb_device device)
 		fNotifyBufferLength(0),
 		fLinkStateChangeSem(-1),
 		fHasConnection(false),
+		fConnectionNotified(false),
+		fLinkReported(false),
+		fOpenTime(0),
 		fDownstreamSpeed(0),
 		fUpstreamSpeed(0)
 {
@@ -87,8 +93,9 @@ ECMDevice::~ECMDevice()
 	if (fNotifyWriteSem >= B_OK)
 		delete_sem(fNotifyWriteSem);
 
-	if (!fRemoved)
-		gUSBModule->cancel_queued_transfers(fNotifyEndpoint);
+	// The callback of the cancelled notification may still be on its way.
+	while (atomic_get(&fNotifyQueued) != 0 || atomic_get(&fInsideNotify) != 0)
+		snooze(100);
 
 	free(fNotifyBuffer);
 }
@@ -96,6 +103,19 @@ ECMDevice::~ECMDevice()
 
 status_t
 ECMDevice::Open()
+{
+	// a second open at the same time would replace the pipes of the first one
+	if (atomic_test_and_set(&fOpening, 1, 0) != 0)
+		return B_BUSY;
+
+	status_t status = _Open();
+	atomic_set(&fOpening, 0);
+	return status;
+}
+
+
+status_t
+ECMDevice::_Open()
 {
 	if (fOpen)
 		return B_BUSY;
@@ -110,15 +130,31 @@ ECMDevice::Open()
 	gUSBModule->set_alt_interface(fDevice,
 		&config->interface[fDataInterfaceIndex].alt[0]);
 
+	// The control interface comes before the data interface is enabled: the
+	// device may report its link right then, and setting the control interface
+	// afterwards could drop that report.
+	config = gUSBModule->get_configuration(fDevice);
+	gUSBModule->set_alt_interface(fDevice,
+		&config->interface[fControlInterfaceIndex].alt[0]);
+
 	// update to the changed config
 	config = gUSBModule->get_configuration(fDevice);
 	gUSBModule->set_alt_interface(fDevice,
 		&config->interface[fDataInterfaceIndex].alt[1]);
-	gUSBModule->set_alt_interface(fDevice,
-		&config->interface[fControlInterfaceIndex].alt[0]);
 
 	// update again
 	config = gUSBModule->get_configuration(fDevice);
+
+	// Setting an alternate interface replaces the pipes of that interface, so
+	// the notification endpoint found in _SetupDevice() is gone now.
+	usb_interface_info *control
+		= config->interface[fControlInterfaceIndex].active;
+	if (control->endpoint_count == 0) {
+		TRACE_ALWAYS("the control interface has no notification endpoint\n");
+		return B_ERROR;
+	}
+	fNotifyEndpoint = control->endpoint[0].handle;
+
 	usb_interface_info *interface = config->interface[fDataInterfaceIndex].active;
 	if (interface->endpoint_count < 2) {
 		TRACE_ALWAYS("setting the data alternate interface failed\n");
@@ -140,16 +176,35 @@ ECMDevice::Open()
 		return B_ERROR;
 	}
 
+	// The cable may have changed while the device was closed: start without a
+	// link and let the device report it.
+	fHasConnection = false;
+	fConnectionNotified = false;
+	fLinkReported = false;
+	fOpenTime = system_time();
+	fDownstreamSpeed = fUpstreamSpeed = 0;
+
+	// Removed() waits for this as for the callback, and cancels afterwards
+	atomic_add(&fInsideNotify, 1);
+	if (fRemoved) {
+		atomic_add(&fInsideNotify, -1);
+		return B_ERROR;
+	}
+
+	// the callback only queues the next notification while the device is open
+	atomic_set(&fNotifyQueued, 1);
+	fOpen = true;
 	if (gUSBModule->queue_interrupt(fNotifyEndpoint, fNotifyBuffer,
 		fNotifyBufferLength, _NotifyCallback, this) != B_OK) {
 		// we cannot use notifications - hardcode to active connection
+		TRACE_ALWAYS("cannot queue notifications, assuming a connection\n");
+		atomic_set(&fNotifyQueued, 0);
 		fHasConnection = true;
 		fDownstreamSpeed = 1000 * 1000 * 10; // 10Mbps
 		fUpstreamSpeed = 1000 * 1000 * 10; // 10Mbps
 	}
+	atomic_add(&fInsideNotify, -1);
 
-	// the device should now be ready
-	fOpen = true;
 	return B_OK;
 }
 
@@ -161,6 +216,12 @@ ECMDevice::Close()
 		fOpen = false;
 		return B_OK;
 	}
+
+	// A notification that is queued while the endpoint is being cancelled can
+	// get lost without its callback, so stop queueing them first.
+	fOpen = false;
+	while (atomic_add(&fInsideNotify, 0) != 0)
+		snooze(100);
 
 	gUSBModule->cancel_queued_transfers(fNotifyEndpoint);
 	gUSBModule->cancel_queued_transfers(fReadEndpoint);
@@ -174,7 +235,6 @@ ECMDevice::Close()
 	gUSBModule->set_alt_interface(fDevice,
 		&config->interface[fDataInterfaceIndex].alt[0]);
 
-	fOpen = false;
 	return B_OK;
 }
 
@@ -281,6 +341,9 @@ ECMDevice::Control(uint32 op, void *buffer, size_t length)
 
 		case ETHER_GET_LINK_STATE:
 		{
+			// the stack asks for this once a second
+			_CheckNotifications();
+
 			ether_link_state *state = (ether_link_state *)buffer;
 			state->media = IFM_ETHER | IFM_FULL_DUPLEX
 				| (fHasConnection ? IFM_ACTIVE : 0);
@@ -290,7 +353,9 @@ ECMDevice::Control(uint32 op, void *buffer, size_t length)
 		}
 
 		default:
-			TRACE_ALWAYS("unsupported ioctl %" B_PRIu32 "\n", op);
+			// The stack also asks for optional things, like SIOCGIFSTATS on
+			// each statistics read: not worth a syslog line each time.
+			TRACE("unsupported ioctl %" B_PRIu32 "\n", op);
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -490,6 +555,38 @@ ECMDevice::_SetupDevice()
 }
 
 
+/*!	Restarts the notifications after an error, and gives a device that never
+	reports its link one.
+*/
+void
+ECMDevice::_CheckNotifications()
+{
+	// Removed() waits for this as for the callback
+	atomic_add(&fInsideNotify, 1);
+
+	if (fOpen && !fRemoved
+		&& atomic_test_and_set(&fNotifyQueued, 1, 0) == 0) {
+		// resets the endpoint, should it still be halted
+		gUSBModule->cancel_queued_transfers(fNotifyEndpoint);
+		if (gUSBModule->clear_feature(fNotifyEndpoint,
+				USB_FEATURE_ENDPOINT_HALT) != B_OK)
+			TRACE_ALWAYS("failed to clear the halt of the notifications\n");
+
+		if (gUSBModule->queue_interrupt(fNotifyEndpoint, fNotifyBuffer,
+				fNotifyBufferLength, _NotifyCallback, this) != B_OK)
+			atomic_set(&fNotifyQueued, 0);
+	}
+
+	if (fOpen && !fRemoved && !fHasConnection && !fLinkReported
+		&& system_time() - fOpenTime > kLinkReportTimeout) {
+		fDownstreamSpeed = fUpstreamSpeed = 1000 * 1000 * 10; // 10Mbps
+		fHasConnection = true;
+	}
+
+	atomic_add(&fInsideNotify, -1);
+}
+
+
 status_t
 ECMDevice::_ReadMACAddress(usb_device device, uint8 *buffer)
 {
@@ -559,8 +656,9 @@ ECMDevice::_NotifyCallback(void *cookie, int32 status, void *data,
 {
 	ECMDevice *device = (ECMDevice *)cookie;
 	atomic_add(&device->fInsideNotify, 1);
-	if (status == B_CANCELED || device->fRemoved) {
+	if (status == B_CANCELED || device->fRemoved || !device->fOpen) {
 		atomic_add(&device->fInsideNotify, -1);
+		atomic_set(&device->fNotifyQueued, 0);
 		return;
 	}
 
@@ -571,10 +669,15 @@ ECMDevice::_NotifyCallback(void *cookie, int32 status, void *data,
 
 		switch (notification->notification_code) {
 			case CDC_NOTIFY_NETWORK_CONNECTION:
+			{
 				TRACE("connection state change to %d\n", notification->value);
-				device->fHasConnection = notification->value > 0;
-				linkStateChange = true;
+				bool hasConnection = notification->value > 0;
+				linkStateChange = hasConnection != device->fHasConnection;
+				device->fHasConnection = hasConnection;
+				device->fConnectionNotified = true;
+				device->fLinkReported = true;
 				break;
+			}
 
 			case CDC_NOTIFY_CONNECTION_SPEED_CHANGE:
 			{
@@ -587,12 +690,23 @@ ECMDevice::_NotifyCallback(void *cookie, int32 status, void *data,
 
 				cdc_connection_speed *speed;
 				speed = (cdc_connection_speed *)&notification->data[0];
+				linkStateChange
+					= speed->upstream_speed != device->fUpstreamSpeed
+						|| speed->downstream_speed != device->fDownstreamSpeed;
 				device->fUpstreamSpeed = speed->upstream_speed;
 				device->fDownstreamSpeed = speed->downstream_speed;
-				device->fHasConnection = true;
-				TRACE("connection speed change to %" B_PRId32 "/%" B_PRId32 "\n",
+				device->fLinkReported = true;
+				// The link state comes from NetworkConnection; only a device
+				// that never reports its connection gets it from the speed.
+				if (!device->fConnectionNotified) {
+					bool hasConnection = speed->downstream_speed > 0;
+					if (hasConnection != device->fHasConnection)
+						linkStateChange = true;
+					device->fHasConnection = hasConnection;
+				}
+				TRACE("connection speed change to %" B_PRIu32 "/%" B_PRIu32
+					"\n",
 					speed->downstream_speed, speed->upstream_speed);
-				linkStateChange = true;
 				break;
 			}
 
@@ -602,19 +716,25 @@ ECMDevice::_NotifyCallback(void *cookie, int32 status, void *data,
 				break;
 		}
 
+		// Realtek adapters repeat both notifications about twice a second:
+		// only a change is worth waking the stack's link checker for.
 		if (linkStateChange && device->fLinkStateChangeSem >= B_OK)
 			release_sem_etc(device->fLinkStateChangeSem, 1, B_DO_NOT_RESCHEDULE);
 	}
 
-	if (status != B_OK) {
-		TRACE_ALWAYS("device status error 0x%08" B_PRIx32 "\n", status);
-		if (gUSBModule->clear_feature(device->fNotifyEndpoint,
-			USB_FEATURE_ENDPOINT_HALT) != B_OK)
-			TRACE_ALWAYS("failed to clear halt state in notify hook\n");
-	}
+	if (status != B_OK)
+		TRACE_ALWAYS("notification error: %s\n", strerror(status));
 
-	// schedule next notification buffer
-	gUSBModule->queue_interrupt(device->fNotifyEndpoint, device->fNotifyBuffer,
-		device->fNotifyBufferLength, _NotifyCallback, device);
+	// Schedule the next notification buffer. After an error the halt has to be
+	// cleared first, but that request would wait for the thread that runs this
+	// callback: leave it to _CheckNotifications().
+	const bool queued = status == B_OK
+		&& gUSBModule->queue_interrupt(device->fNotifyEndpoint,
+			device->fNotifyBuffer, device->fNotifyBufferLength, _NotifyCallback,
+			device) == B_OK;
+
+	// the destructor waits for these two, in this order
 	atomic_add(&device->fInsideNotify, -1);
+	if (!queued)
+		atomic_set(&device->fNotifyQueued, 0);
 }
