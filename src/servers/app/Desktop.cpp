@@ -1687,8 +1687,11 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 	} else
 		_WindowChanged(window);
 
-	if (FocusWindow() == window)
+	if (FocusWindow() == window) {
+		// A focus lock of another window must not keep the focus here
+		fLockedFocusWindow = NULL;
 		SetFocusWindow();
+	}
 
 	_WindowRemoved(window);
 
@@ -2087,6 +2090,22 @@ Desktop::RemoveWindow(Window *window)
 	if (!window->IsNormal())
 		fSubsetWindows.RemoveWindow(window);
 
+	// The Window object is about to be destroyed. Drop every Desktop pointer
+	// that still names it so SetFocusWindow() cannot dereference a stale
+	// fFocus (Haiku #19134).
+	if (fFocus == window) {
+		fFocus = NULL;
+		SetFocusWindow();
+	}
+	if (fWindowUnderMouse == window)
+		fWindowUnderMouse = NULL;
+	if (fMouseEventWindow == window)
+		fMouseEventWindow = NULL;
+	for (int32 i = 0; i < kMaxWorkspaces; i++) {
+		if (fLastWorkspaceFocus[i] == window)
+			fLastWorkspaceFocus[i] = NULL;
+	}
+
 	_ChangeWindowWorkspaces(window, window->Workspaces(), 0);
 
 	NotifyWindowRemoved(window);
@@ -2429,6 +2448,13 @@ Desktop::SetFocusWindow(Window* nextFocus)
 	if (!LockAllWindows())
 		return;
 
+	// fFocus may still name a Window that RemoveWindow() already took out of
+	// fAllWindows. HasWindow() follows the list anchors on the Window object,
+	// so a destroyed pointer must not be passed to it. ValidateWindow() only
+	// compares pointers while walking the live list.
+	if (fFocus != NULL && !fAllWindows.ValidateWindow(fFocus))
+		fFocus = NULL;
+
 	// test for B_LOCK_WINDOW_FOCUS
 	if (fLockedFocusWindow && nextFocus != fLockedFocusWindow) {
 		UnlockAllWindows();
@@ -2496,14 +2522,16 @@ Desktop::SetFocusWindow(Window* nextFocus)
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(false);
-		oldActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
+		if (fFocus->ServerWindow() != NULL && fFocus->ServerWindow()->App() != NULL)
+			oldActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
 	}
 
 	fFocus = nextFocus;
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(true);
-		newActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
+		if (fFocus->ServerWindow() != NULL && fFocus->ServerWindow()->App() != NULL)
+			newActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
 
 		// move current focus to the end of the focus list
 		fFocusList.RemoveWindow(fFocus);
