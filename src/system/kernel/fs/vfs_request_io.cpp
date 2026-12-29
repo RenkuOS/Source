@@ -171,6 +171,15 @@ do_iterative_fd_io_iterate_once(iterative_io_cookie* cookie,
 
 	static const size_t kMaxSubRequests = 8;
 
+	// The request can finish while the io() hooks of this iteration run: a
+	// hook may finish a sub request itself, and the last one finishes the
+	// request. do_iterative_fd_io_finish() then puts the cookie's reference to
+	// the descriptor, even though do_iterative_fd_io_iterate() keeps the cookie
+	// itself. Keep the descriptor until the hooks have returned (see
+	// do_iterative_fd_io()).
+	inc_fd_ref_count(cookie->descriptor);
+	FileDescriptorPutter descriptorPutter(cookie->descriptor);
+
 	request->DeleteSubRequests();
 
 	off_t requestOffset = cookie->request_offset;
@@ -662,8 +671,11 @@ do_iterative_fd_io(int fd, io_request* request, iterative_io_get_vecs getVecs,
 	if (getVecs != NULL)
 		request->SetIterationCallback(&do_iterative_fd_io_iterate, iterationCookie);
 
-	descriptorPutter.Detach();
-		// From now on the descriptor is put by our finish callback.
+	inc_fd_ref_count(descriptor);
+		// The finish callback puts this reference. Ours is kept until the io()
+		// hook has returned: the hook can finish the request itself, and if
+		// putting the last reference closes a device, that can unload the
+		// driver whose hook is still running.
 
 	if (getVecs != NULL) {
 		bool partialTransfer = false;
