@@ -519,7 +519,7 @@ transfer_data(fs_volume* _volume, fs_vnode* _node, off_t pos, char* buffer,
 	if (pos >= ni->data_size)
 		return B_OK;
 
-	const size_t ioSize = min_c(length, size_t(ni->data_size - pos));
+	const size_t ioSize = min_c((off_t)length, ni->data_size - pos);
 	const int transferred = write
 		? ntfs_fuse_write(&volume->lowntfs, ni, buffer, ioSize, pos)
 		: ntfs_fuse_read(ni, pos, buffer, ioSize);
