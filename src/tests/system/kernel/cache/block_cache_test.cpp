@@ -92,6 +92,7 @@ size_t gBlockSize;
 int32 gTest;
 int32 gSubTest;
 const char* gTestName;
+bool gFailWrites;
 
 
 void
@@ -181,6 +182,11 @@ ssize_t
 block_cache_writev_pos(int fd, off_t offset, const struct iovec* vecs,
 	int count)
 {
+	if (gFailWrites) {
+		errno = B_DEVICE_FULL;
+		return -1;
+	}
+
 	// BlockWriter writes runs of blocks at once: check them block by block
 	ssize_t total = 0;
 	for (int i = 0; i < count; i++) {
@@ -813,6 +819,47 @@ test_detach_sub_transaction()
 	cache_sync_transaction(gCache, newID);
 	TEST_ASSERT(!transaction_exists(newID));
 	TEST_ASSERT(written == 1);
+
+	start_test("Discard in sub, changed in main and sub");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	change_block(id, 2, BLOCK_CHANGED_IN_MAIN, false);
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 2, BLOCK_CHANGED_IN_SUB, false);
+	TEST_ASSERT(block_cache_discard(gCache, 2, 1) == B_BAD_DATA);
+	gBlocks[2].current &= ~BLOCK_CHANGED_IN_SUB;
+	cache_abort_sub_transaction(gCache, id);
+	TEST_TRANSACTION(id, 2, 2, 0);
+	cache_end_transaction(gCache, id, NULL, NULL);
+	cache_sync_transaction(gCache, id);
+
+	start_test("Discard fails, block cannot be written");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	int32 notified = 0;
+	gFailWrites = true;
+	cache_end_transaction(gCache, id, &count_written, &notified);
+
+	int32 nextID = cache_start_transaction(gCache);
+	change_block(nextID, 2, BLOCK_CHANGED_IN_MAIN, false);
+	TEST_ASSERT(block_cache_discard(gCache, 0, 3) == B_IO_ERROR);
+	TEST_ASSERT(transaction_exists(id));
+	TEST_ASSERT(notified == 0);
+
+	// no block may have been discarded, both must still be written
+	cache_end_transaction(gCache, nextID, NULL, NULL);
+	gBlocks[1].written = false;
+	gBlocks[2].written = false;
+	gFailWrites = false;
+	cache_sync_transaction(gCache, nextID);
+	TEST_ASSERT(gBlocks[1].written);
+	TEST_ASSERT(gBlocks[2].written);
+	TEST_ASSERT(!transaction_exists(id));
+	TEST_ASSERT(!transaction_exists(nextID));
+	wait_for_notifications(gCache);
+	TEST_ASSERT(notified == 1);
 
 	stop_test();
 }

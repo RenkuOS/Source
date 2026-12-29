@@ -3924,8 +3924,13 @@ block_cache_sync_etc(void* _cache, off_t blockNumber, size_t numBlocks)
 	You have to call this function when you no longer use a block, ie. when it
 	might be reclaimed by the file cache in order to make sure they won't
 	interfere.
+	Returns B_IO_ERROR if a block still belongs to a previous transaction, and
+	could not be written. Returns B_BAD_DATA if a block has been changed in the
+	current sub transaction and in its parent. This usually means that the block
+	is still in use, and the volume damaged.
+	In both cases, the caller must abort the transaction.
 */
-void
+status_t
 block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 {
 	// TODO: this could be a nice place to issue the ATA trim command
@@ -3933,18 +3938,31 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 	TransactionLocker locker(cache);
 
 	BlockWriter writer(cache);
+	bool check = false;
 
-	for (size_t i = 0; i < numBlocks; i++, blockNumber++) {
-		cached_block* block = cache->hash.Lookup(blockNumber);
-		if (block != NULL && block->previous_transaction != NULL)
+	for (size_t i = 0; i < numBlocks; i++) {
+		cached_block* block = cache->hash.Lookup(blockNumber + i);
+		if (block != NULL && block->previous_transaction != NULL) {
 			writer.Add(block);
+			check = true;
+		}
 	}
 
 	writer.Write();
-		// TODO: this can fail, too!
 
-	blockNumber -= numBlocks;
-		// reset blockNumber to its original value
+	// Make sure that all blocks have been written before changing any of them.
+	// If the transaction is aborted later, the previous contents are needed.
+	for (size_t i = 0; check && i < numBlocks; i++) {
+		cached_block* block = cache->hash.Lookup(blockNumber + i);
+		if (block != NULL && block->busy_writing) {
+			// The cache was unlocked during the write, and another thread is
+			// writing this block now. No block is busy when this returns.
+			wait_for_busy_writing_blocks(cache);
+			block = cache->hash.Lookup(blockNumber + i);
+		}
+		if (block != NULL && block->previous_transaction != NULL)
+			return B_IO_ERROR;
+	}
 
 	for (size_t i = 0; i < numBlocks; i++, blockNumber++) {
 		cached_block* block = cache->hash.Lookup(blockNumber);
@@ -3960,14 +3978,17 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 		} else {
 			if (block->transaction != NULL && block->parent_data != NULL
 				&& block->parent_data != block->current_data) {
-				panic("Discarded block %" B_PRIdOFF " has already been changed in this "
-					"transaction!", blockNumber);
+				TRACE_ALWAYS("block_cache_discard(): block %" B_PRIdOFF " has "
+					"already been changed in this transaction!\n", blockNumber);
+				return B_BAD_DATA;
 			}
 
 			// mark it as discarded (in the current transaction only, if any)
 			block->discard = true;
 		}
 	}
+
+	return B_OK;
 }
 
 
