@@ -372,8 +372,9 @@ virtual	void							SetDataToggle(bool toggle)
 virtual	status_t						CancelQueuedTransfers(bool force);
 
 		// Set by the forced cancel of the pipe's teardown: from then on,
-		// no transfer may be queued. Host controllers check it where they
-		// link a transfer, under the lock their cancel takes as well.
+		// no transfer may be queued. SubmitTransfer() checks it without a
+		// lock. Only xhci checks it again where it links a transfer, under
+		// the lock its cancel takes as well.
 		bool							IsClosing() const
 											{ return atomic_get(
 												(int32 *)&fClosing) != 0; }
