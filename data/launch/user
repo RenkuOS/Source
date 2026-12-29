@@ -53,6 +53,14 @@ target desktop {
 		on network_available
 	}
 
+	# before Time has run there is no settings file: then only set a clock that
+	# is not set, as another system may keep the hardware clock in local time
+	job set-time {
+		launch /bin/sh -c "[ $(date +%Y) -gt 2000 ] || exec /system/preferences/Time --update"
+		if not file_exists ~/config/settings/networktime\ settings
+		on network_available
+	}
+
 	job first-login {
 		launch /bin/sh /system/boot/PostInstallScript "first login" ~/config/settings/first_login /boot/system/boot/first-login
 		if file_exists ~/config/settings/first_login
