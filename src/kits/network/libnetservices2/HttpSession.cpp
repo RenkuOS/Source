@@ -1050,7 +1050,8 @@ BHttpSession::Request::ResolveHostName()
 	BNetworkAddress prefers IPv6, which may be configured without working. When the host cannot be
 	reached at fRemoteAddress, this tries its first address of the other family, unless the request
 	was cancelled by then. Only a failed TCP connect does that: once the TCP connection is up, the
-	host can be reached, and TLS would only fail there again.
+	host can be reached, and TLS would only fail there again. A request that was cancelled during the
+	connect does not start the TLS handshake; the caller has to check for that.
 
 	This blocks the control thread, and with it all requests that are not connected yet, for at most
 	kFallbackConnectTimeout plus the timeout of the request (kDefaultConnectTimeout if it has none),
@@ -1063,16 +1064,15 @@ BHttpSession::Request::OpenConnection(const std::function<bool()>& isCancelled)
 	if (timeout <= 0 || timeout == B_INFINITE_TIMEOUT)
 		timeout = kDefaultConnectTimeout;
 
-	// Whether the host has an address of the other family. This asks the cached resolver that
-	// ResolveHostName() used: a new lookup would query DNS for every host that has none.
+	// The host's first address of the other family, if it has one. This asks the cached resolver
+	// that ResolveHostName() used: a lookup for that family only would query DNS again.
 	const BString hostName = fRemoteAddress.HostName();
-	const uint16 port = fRemoteAddress.Port();
 	const int otherFamily = fRemoteAddress.Family() == AF_INET6 ? AF_INET : AF_INET6;
-	auto resolver = BNetworkAddressResolver::Resolve(hostName.String(), port);
-	BNetworkAddress unused;
+	auto resolver = BNetworkAddressResolver::Resolve(hostName.String(), fRemoteAddress.Port());
+	BNetworkAddress other;
 	uint32 cookie = 0;
 	bool canFallBack = resolver.IsSet()
-		&& resolver->GetNextAddress(otherFamily, &cookie, unused) == B_OK;
+		&& resolver->GetNextAddress(otherFamily, &cookie, other) == B_OK;
 
 	TlsSocket* tlsSocket = nullptr;
 	while (true) {
@@ -1094,9 +1094,7 @@ BHttpSession::Request::OpenConnection(const std::function<bool()>& isCancelled)
 		if (status == B_WOULD_BLOCK)
 			status = B_TIMED_OUT;
 
-		BNetworkAddress other;
-		if (!canFallBack || !is_unreachable_error(status) || isCancelled()
-			|| other.SetTo(otherFamily, hostName.String(), port) != B_OK) {
+		if (!canFallBack || !is_unreachable_error(status) || isCancelled()) {
 			// TODO: inform listeners that the connection failed
 			throw BNetworkRequestError(
 				"BSocket::Connect()", BNetworkRequestError::NetworkError, status);
@@ -1114,6 +1112,10 @@ BHttpSession::Request::OpenConnection(const std::function<bool()>& isCancelled)
 	}
 
 	if (tlsSocket != nullptr) {
+		// The control thread sets the error of a cancelled request
+		if (isCancelled())
+			return;
+
 		// The handshake gets the whole timeout, not what was set for the connect
 		fSocket->SetTimeout(timeout);
 		if (auto status = tlsSocket->StartTls(hostName.String()); status != B_OK) {
