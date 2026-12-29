@@ -14,7 +14,10 @@
 #include <String.h>
 
 
+static const uint32 kMsgStopIdleMediaPlayer = 'msip';
+
 void PlayMediaFile(const char* media_type, const char* media_name);
+void StopIdleMediaFile(const char* media_name);
 
 
 class MediaFilePlayer
@@ -46,6 +49,7 @@ private:
 	BMediaFile*				fPlayFile;
 	BMediaTrack*			fPlayTrack;
 	media_format			fPlayFormat;
+	int32					fStopPosted;
 };
 
 #endif // _MEDIA_FILE_PLAYER_H
