@@ -149,7 +149,10 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 				B_READ_AREA | B_WRITE_AREA, 0, info->fb_area, true);
 			if (area < 0)
 				return area;
-			return _user_get_area_info(area, (area_info*)buffer);
+			status_t status = _user_get_area_info(area, (area_info*)buffer);
+			if (status != B_OK)
+				vm_delete_area(B_CURRENT_TEAM, area, true);
+			return status;
 		}
 
 		case INTEL_XE_TAKEOVER:

@@ -242,7 +242,7 @@ wopcm_size(uint32 field)
 {
 	// xe_ttm_stolen_mgr.c, get_wopcm_size()
 	if (field == 5 || field == 6)
-		field--;
+		return (uint64)(1u << (field - 1)) * 1024 * 1024;
 	if (field <= 3)
 		return (uint64)(1u << field) * 1024 * 1024;
 	return 0;
