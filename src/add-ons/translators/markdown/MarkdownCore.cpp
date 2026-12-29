@@ -20,6 +20,7 @@ extern "C" {
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,10 @@ const size_t kSniffLimit = 4096;
 // Nested quotes and list items each indent every line of their content;
 // md4c does not limit the nesting, so the indentation is capped.
 const size_t kMaxLinePrefix = 64;
+
+// md4c fills up table rows that have too few cells, so a table of 32 columns
+// can become 160 times its size in HTML. It only limits wider tables.
+const size_t kMaxOutputSize = 128 * 1024 * 1024;
 
 const Color kLinkColor = { 0, 0, 204, 255 };
 const float kHeadingScale[6] = { 2.0f, 1.6f, 1.35f, 1.15f, 1.05f, 1.0f };
@@ -266,6 +271,8 @@ Builder::AppendWithStyle(const char* text, size_t size, const Style& style)
 		return;
 
 	size_t offset = fDocument.text.size();
+	if (size > kMaxOutputSize - offset)
+		throw std::length_error("output too large");
 	fDocument.text.append(text, size);
 
 	if (fDocument.runs.empty()
@@ -977,6 +984,10 @@ void
 AppendHtml(const MD_CHAR* text, MD_SIZE size, void* userdata)
 {
 	HtmlSink* sink = static_cast<HtmlSink*>(userdata);
+	if (sink->failed || size > kMaxOutputSize - sink->html->size()) {
+		sink->failed = true;
+		return;
+	}
 	try {
 		sink->html->append(text, size);
 	} catch (...) {

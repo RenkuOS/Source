@@ -250,6 +250,36 @@ TestTables()
 }
 
 static void
+TestOutputLimit()
+{
+	// a small document with short rows still renders
+	std::string input;
+	for (int i = 0; i < 32; i++)
+		input += "|a";
+	input += "|\n";
+	for (int i = 0; i < 32; i++)
+		input += "|-";
+	input += "|\n";
+	for (int i = 0; i < 1000; i++)
+		input += "b\n";
+
+	Document document;
+	std::string html;
+	Check(MarkdownCore::Render(input.data(), input.size(), document),
+		"short table rows render to text");
+	Check(MarkdownCore::RenderHtml(input.data(), input.size(), html),
+		"short table rows render to HTML");
+
+	// 3 MB that would become 144 MB of text and 500 MB of HTML
+	for (int i = 0; i < 1500000; i++)
+		input += "b\n";
+	Check(!MarkdownCore::Render(input.data(), input.size(), document)
+		&& document.text.empty(), "too much text is refused");
+	Check(!MarkdownCore::RenderHtml(input.data(), input.size(), html)
+		&& html.empty(), "too much HTML is refused");
+}
+
+static void
 TestEntitiesAndBreaks()
 {
 	const char* input =
@@ -418,6 +448,7 @@ main()
 	TestLinksAndImages();
 	TestCodeBlocks();
 	TestTables();
+	TestOutputLimit();
 	TestEntitiesAndBreaks();
 	TestHtml();
 	TestNesting();
