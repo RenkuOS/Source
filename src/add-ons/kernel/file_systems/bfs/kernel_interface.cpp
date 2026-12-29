@@ -419,6 +419,11 @@ bfs_remove_vnode(fs_volume* _volume, fs_vnode* _node, bool reenter)
 	// situations where this does not cause any harm as the block bitmap will
 	// get fixed anyway in this case).
 	if ((inode->Flags() & INODE_DONT_FREE_SPACE) != 0) {
+		// RemovedFromTransaction() put it into the list if it is deleted.
+		// An inode that the aborted transaction created is not deleted, and
+		// was never in the list.
+		if ((inode->Flags() & INODE_DELETED) != 0)
+			volume->RemovedInodes().Remove(inode);
 		delete inode;
 		return B_OK;
 	}
