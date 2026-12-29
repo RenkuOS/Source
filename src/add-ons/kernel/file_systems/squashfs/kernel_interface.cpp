@@ -16,6 +16,7 @@
 #include <fs_cache.h>
 #include <fs_info.h>
 #include <fs_interface.h>
+#include <kernel.h>
 #include <KernelExport.h>
 
 #include <AutoDeleter.h>
@@ -260,28 +261,60 @@ squashfs_can_page(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
+/*!	When memory is low, the file cache passes on the buffer of the caller, which
+	may be in userland. Such a buffer is written to while the volume is not
+	locked, as accessing it can cause a page fault that needs this volume.
+*/
 static status_t
 squashfs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
 {
 	Inode* inode = (Inode*)_node->private_node;
 
-	size_t total = 0;
-	for (size_t i = 0; i < count && total < *_numBytes; i++) {
-		size_t length = min_c(vecs[i].iov_len, *_numBytes - total);
-		size_t bytes = length;
-		status_t status = inode->ReadAt(pos, (uint8*)vecs[i].iov_base,
-			&bytes);
-		if (status != B_OK)
-			return status;
+	size_t bounceSize = 64 * 1024;
+	uint8* bounceBuffer = NULL;
+	MemoryDeleter bounceDeleter;
 
-		total += bytes;
-		pos += bytes;
-		if (bytes < length)
-			break;
+	size_t bytesLeft = *_numBytes;
+	*_numBytes = 0;
+
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		uint8* buffer = (uint8*)vecs[i].iov_base;
+		size_t vecLeft = min_c(vecs[i].iov_len, bytesLeft);
+		const bool isUser = IS_USER_ADDRESS(buffer);
+
+		if (isUser && bounceBuffer == NULL) {
+			bounceBuffer = (uint8*)malloc(bounceSize);
+			if (bounceBuffer == NULL) {
+				bounceSize = B_PAGE_SIZE;
+				bounceBuffer = (uint8*)malloc(bounceSize);
+				if (bounceBuffer == NULL)
+					return B_NO_MEMORY;
+			}
+			bounceDeleter.SetTo(bounceBuffer);
+		}
+
+		while (vecLeft > 0) {
+			const size_t length = isUser ? min_c(vecLeft, bounceSize) : vecLeft;
+			size_t bytes = length;
+			status_t status = inode->ReadAt(pos, isUser ? bounceBuffer : buffer,
+				&bytes);
+			if (status != B_OK)
+				return status;
+			if (isUser && user_memcpy(buffer, bounceBuffer, bytes) != B_OK)
+				return B_BAD_ADDRESS;
+
+			*_numBytes += bytes;
+			if (bytes < length)
+				return B_OK;
+
+			pos += bytes;
+			buffer += bytes;
+			bytesLeft -= bytes;
+			vecLeft -= bytes;
+		}
 	}
 
-	*_numBytes = total;
 	return B_OK;
 }
 
