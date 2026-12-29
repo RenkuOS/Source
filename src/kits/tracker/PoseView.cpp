@@ -4226,18 +4226,34 @@ ResolveQuickLookFallbackPath(const char* path, entry_ref* _appRef)
 
 
 static bool
+ResolveQuickLookUserFallback(const char* appName, entry_ref* _appRef)
+{
+	BPath userAppsPath;
+	if (find_directory(B_USER_APPS_DIRECTORY, &userAppsPath) == B_OK
+		&& userAppsPath.Append(appName) == B_OK) {
+		return ResolveQuickLookFallbackPath(userAppsPath.Path(), _appRef);
+	}
+
+	return false;
+}
+
+
+static bool
 ResolveQuickLookFallback(entry_ref* _appRef)
 {
 	if (ResolveQuickLookFallbackPath(BPrivate::kQuickLookFallbackPath, _appRef))
 		return true;
 
-	BPath userAppsPath;
-	if (find_directory(B_USER_APPS_DIRECTORY, &userAppsPath) == B_OK
-		&& userAppsPath.Append(BPrivate::kQuickLookAppName) == B_OK) {
-		return ResolveQuickLookFallbackPath(userAppsPath.Path(), _appRef);
+	if (ResolveQuickLookUserFallback(BPrivate::kQuickLookAppName, _appRef))
+		return true;
+
+	if (ResolveQuickLookFallbackPath(BPrivate::kQuickLookLegacyFallbackPath,
+			_appRef)) {
+		return true;
 	}
 
-	return false;
+	return ResolveQuickLookUserFallback(BPrivate::kQuickLookLegacyAppName,
+		_appRef);
 }
 
 

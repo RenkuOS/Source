@@ -35,8 +35,12 @@ namespace BPrivate {
 static const char* const kQuickLookSignature
 	= "application/x-vnd.RenkuOS-QuickLook";
 static const char* const kQuickLookAppName
-	= "RenkuQuickLook";
+	= "QuickLook";
 static const char* const kQuickLookFallbackPath
+	= "/boot/system/apps/QuickLook";
+static const char* const kQuickLookLegacyAppName
+	= "RenkuQuickLook";
+static const char* const kQuickLookLegacyFallbackPath
 	= "/boot/system/apps/RenkuQuickLook";
 
 static const uint32 kMsgQuickLookToggle

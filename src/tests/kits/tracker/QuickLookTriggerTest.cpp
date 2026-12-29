@@ -140,9 +140,16 @@ test_selection_update_and_protocol_constants()
 	check(strcmp(BPrivate::kQuickLookSignature,
 			"application/x-vnd.RenkuOS-QuickLook") == 0,
 		"Quick Look signature matches RenkuQuickLook app_signature");
+	check(strcmp(BPrivate::kQuickLookAppName, "QuickLook") == 0,
+		"primary app name matches installed QuickLook binary name");
 	check(strcmp(BPrivate::kQuickLookFallbackPath,
+			"/boot/system/apps/QuickLook") == 0,
+		"primary fallback executable path matches installed QuickLook path");
+	check(strcmp(BPrivate::kQuickLookLegacyAppName, "RenkuQuickLook") == 0,
+		"legacy app name matches previous RenkuQuickLook binary name");
+	check(strcmp(BPrivate::kQuickLookLegacyFallbackPath,
 			"/boot/system/apps/RenkuQuickLook") == 0,
-		"fallback executable path matches installed RenkuQuickLook path");
+		"legacy fallback executable path matches previous RenkuQuickLook path");
 	check(BPrivate::kQuickLookSendTimeout > 0
 			&& BPrivate::kQuickLookSendTimeout <= 250000,
 		"Quick Look IPC send timeout is bounded to prevent Tracker stalls");
