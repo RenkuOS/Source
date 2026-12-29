@@ -799,7 +799,12 @@ ATAChannel::ExecutePIOTransfer(ATARequest *request)
 		}
 	}
 
-	if (result == B_OK && WaitDataRequest(false) != B_OK) {
+	if (result == B_OK && request->Device()->IsATAPI()) {
+		// An ATAPI device may ask for the next part right away, which
+		// SendPacket() checks. Give it a moment to clear the bit after this
+		// part, though, or SendPacket() takes a stale bit for a new part.
+		Wait(0, ATA_STATUS_DATA_REQUEST, 0, 100);
+	} else if (result == B_OK && WaitDataRequest(false) != B_OK) {
 		TRACE_ERROR("device still expects data transfer\n");
 		result = B_ERROR;
 	}
