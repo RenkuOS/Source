@@ -15,6 +15,10 @@
 #include "Inode.h"
 
 
+static const uint32 kMinLogSize = 10;
+	// Journal::fMaxTransactionSize would wrap around below that
+
+
 struct run_array {
 	int32		count;
 	int32		max_runs;
@@ -460,6 +464,22 @@ Journal::~Journal()
 	wait_for_thread(fLogFlusher, NULL);
 
 	FlushLogAndBlocks();
+	if (fUnwrittenTransactions != 0) {
+		// Only a part of it may have fit into the log
+		FlushLogAndBlocks();
+	}
+
+	if (fUnwrittenTransactions != 0) {
+		// The last transaction could not be written, for example because a
+		// block could not be read, or the log is too small for it. The block
+		// cache must not be deleted while it is open.
+		FATAL(("dropping a transaction that could not be written!\n"));
+		AbortUnwrittenChanges();
+
+		// This waits for pending notifications, which use the journal, and
+		// retires the log entries that are written back now
+		FlushLogAndBlocks();
+	}
 
 	recursive_lock_destroy(&fLock);
 	mutex_destroy(&fEntriesLock);
@@ -604,10 +624,11 @@ Journal::ReplayLog()
 	// Older versions could store a log end equal to the log size (when an
 	// entry ended exactly at the end of the log), so compare positions
 	// modulo the log size.
-	if (fLogSize == 0) {
-		// Only a damaged or crafted disk has a log of zero blocks; it can
-		// neither be replayed nor written. Volume::Mount() then mounts the
-		// volume read-only.
+	if (fLogSize < kMinLogSize) {
+		// Only a damaged or crafted disk has such a small log. Changes would
+		// seem to succeed, but may not fit into it, and get lost when
+		// unmounting. Volume::Mount() then mounts the volume read-only.
+		FATAL(("log of %" B_PRIu32 " blocks is too small!\n", fLogSize));
 		return B_BAD_DATA;
 	}
 	int32 logEnd = fVolume->LogEnd() % fLogSize;
@@ -1232,6 +1253,22 @@ status_t
 Journal::FlushLogAndBlocks()
 {
 	return _FlushLog(true, true);
+}
+
+
+/*!	Undoes all changes that are not in the log yet. There must be no owner of
+	the current transaction anymore.
+*/
+void
+Journal::AbortUnwrittenChanges()
+{
+	RecursiveLocker locker(fLock);
+
+	if (fUnwrittenTransactions == 0)
+		return;
+
+	fHasSubtransaction = false;
+	_TransactionDone(false);
 }
 
 

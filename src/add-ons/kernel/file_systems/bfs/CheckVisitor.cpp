@@ -55,6 +55,11 @@ CheckVisitor::StartBitmapPass()
 	GetVolume()->GetJournal(0)->Lock(NULL, true);
 	recursive_lock_lock(&GetVolume()->Allocator().Lock());
 
+	if (GetVolume()->IsReadOnly()) {
+		// We can't fix errors on this volume
+		Control().flags = 0;
+	}
+
 	size_t size = _BitmapSize();
 	fCheckBitmap = (uint32*)malloc(size);
 	if (fCheckBitmap == NULL) {
@@ -231,11 +236,6 @@ CheckVisitor::StartIndexPass()
 status_t
 CheckVisitor::StopChecking()
 {
-	if (GetVolume()->IsReadOnly()) {
-		// We can't fix errors on this volume
-		Control().flags = 0;
-	}
-
 	if (Control().status != B_ENTRY_NOT_FOUND)
 		FATAL(("CheckVisitor didn't run through\n"));
 
