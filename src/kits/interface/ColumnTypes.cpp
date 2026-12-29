@@ -56,12 +56,10 @@ BTitledColumn::BTitledColumn(const char* title, float width, float minWidth,
 	float maxWidth, alignment align)
 	:
 	BColumn(width, minWidth, maxWidth, align),
+	fFontHeight(0),
+		// unused: FontHeight() follows the system font
 	fTitle(title)
 {
-	font_height fh;
-
-	be_plain_font->GetHeight(&fh);
-	fFontHeight = fh.descent + fh.leading;
 }
 
 
