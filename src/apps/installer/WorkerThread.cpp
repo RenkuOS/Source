@@ -339,8 +339,15 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 			InstallEFILoader(id, true);
 		delete[] buffer;
 		return;
-	} else if (errText.IsEmpty() && (err != B_OK || loaderDest.Write(buffer, size) != size))
+	} else if (errText.IsEmpty() && (err != B_OK || loaderDest.Write(buffer, size) != size)) {
 		errText.SetTo(B_TRANSLATE("Failed to copy EFI loader to selected partition!"));
+		// Don't leave an incomplete loader, the computer could not boot with it.
+		loaderDest.Unset();
+		if (err == B_OK)
+			BEntry(&destDir, archLoader).Remove();
+		if (rename)
+			existingEntry.Rename(archLoader);
+	}
 
 	delete[] buffer;
 	BAlert* alert = new BAlert("", B_TRANSLATE("EFI loader successfully installed!"),
