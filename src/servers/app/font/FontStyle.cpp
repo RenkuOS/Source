@@ -152,14 +152,16 @@ FontStyle::Path() const
 /*!
 	\brief Updates the path of the font style in case the style
 		has been moved around.
+	\param parentNodeRef the directory the font file is in now
+	\param leaf the new name of the font file, or NULL if it kept its name
 */
 void
-FontStyle::UpdatePath(const node_ref& parentNodeRef)
+FontStyle::UpdatePath(const node_ref& parentNodeRef, const char* leaf)
 {
 	entry_ref ref;
 	ref.device = parentNodeRef.device;
 	ref.directory = parentNodeRef.node;
-	ref.set_name(fPath.Leaf());
+	ref.set_name(leaf != NULL ? leaf : fPath.Leaf());
 
 	fPath.SetTo(&ref);
 }

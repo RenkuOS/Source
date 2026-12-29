@@ -237,13 +237,19 @@ GlobalFontManager::MessageReceived(BMessage* message)
 							}
 						} else {
 							if (fromDirectory != NULL) {
-								// find style in source and move it to the target
+								// find style in source and move it to the target,
+								// which is the same if the font was only renamed
 								nodeRef.node = node;
-								FontStyle* style;
-								while ((style = fromDirectory->FindStyle(nodeRef)) != NULL) {
-									fromDirectory->styles.RemoveItem(style, false);
-									directory->styles.AddItem(style);
-									style->UpdatePath(directory->directory);
+								for (int32 i = fromDirectory->styles.CountItems(); i-- > 0;) {
+									FontStyle* style = fromDirectory->styles.ItemAt(i);
+									if (style->NodeRef() != nodeRef)
+										continue;
+
+									if (fromDirectory != directory) {
+										fromDirectory->styles.RemoveItemAt(i);
+										directory->styles.AddItem(style);
+									}
+									style->UpdatePath(directory->directory, name);
 								}
 								FTRACE(("font moved"));
 							} else {
