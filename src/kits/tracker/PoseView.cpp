@@ -38,6 +38,7 @@ All rights reserved.
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <new>
 
 #include <ctype.h>
 #include <errno.h>
@@ -54,16 +55,21 @@ All rights reserved.
 #include <ControlLook.h>
 #include <Debug.h>
 #include <Dragger.h>
+#include <Entry.h>
+#include <FindDirectory.h>
 #include <fs_attr.h>
 #include <fs_info.h>
 #include <List.h>
 #include <Locale.h>
 #include <LongAndDragTrackingFilter.h>
 #include <MenuItem.h>
+#include <Messenger.h>
+#include <MimeType.h>
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <PopUpMenu.h>
 #include <Query.h>
+#include <Roster.h>
 #include <Screen.h>
 #include <StopWatch.h>
 #include <String.h>
@@ -92,6 +98,7 @@ All rights reserved.
 #include "MimeTypes.h"
 #include "Navigator.h"
 #include "Pose.h"
+#include "QuickLookTrigger.h"
 #include "Shortcuts.h"
 #include "Tests.h"
 #include "Thread.h"
@@ -4127,6 +4134,9 @@ BPoseView::SelectPoses(int32 start, int32 end)
 }
 
 
+static void NotifyQuickLookForSelection(const BPose* pose, int32 selectedCount);
+
+
 void
 BPoseView::MoveOrChangePoseSelection(int32 to)
 {
@@ -4155,7 +4165,9 @@ BPoseView::MoveOrChangePoseSelection(int32 to)
 		if (target != NULL)
 			ScrollIntoView(target, to);
 	} else {
-		SelectPose(poseList->ItemAt(to), to);
+		BPose* pose = poseList->ItemAt(to);
+		SelectPose(pose, to);
+		NotifyQuickLookForSelection(pose, CountSelected());
 	}
 }
 
@@ -4192,6 +4204,163 @@ BPoseView::ScrollIntoView(BRect poseRect)
 
 	if (newPos != oldPos)
 		SetScrollBarsTo(newPos);
+}
+
+
+struct QuickLookLaunchArgs {
+	BString path;
+	entry_ref appRef;
+};
+
+
+static bool
+ResolveQuickLookFallbackPath(const char* path, entry_ref* _appRef)
+{
+	if (path == NULL)
+		return false;
+
+	BEntry fallbackEntry(path, true);
+	return fallbackEntry.InitCheck() == B_OK && fallbackEntry.IsFile()
+		&& (_appRef == NULL || fallbackEntry.GetRef(_appRef) == B_OK);
+}
+
+
+static bool
+ResolveQuickLookUserFallback(const char* appName, entry_ref* _appRef)
+{
+	BPath userAppsPath;
+	if (find_directory(B_USER_APPS_DIRECTORY, &userAppsPath) == B_OK
+		&& userAppsPath.Append(appName) == B_OK) {
+		return ResolveQuickLookFallbackPath(userAppsPath.Path(), _appRef);
+	}
+
+	return false;
+}
+
+
+static bool
+ResolveQuickLookFallback(entry_ref* _appRef)
+{
+	if (ResolveQuickLookFallbackPath(BPrivate::kQuickLookFallbackPath, _appRef))
+		return true;
+
+	if (ResolveQuickLookUserFallback(BPrivate::kQuickLookAppName, _appRef))
+		return true;
+
+	if (ResolveQuickLookFallbackPath(BPrivate::kQuickLookLegacyFallbackPath,
+			_appRef)) {
+		return true;
+	}
+
+	return ResolveQuickLookUserFallback(BPrivate::kQuickLookLegacyAppName,
+		_appRef);
+}
+
+
+static bool
+IsQuickLookAvailable(entry_ref* _appRef)
+{
+	if (be_roster == NULL)
+		return false;
+
+	entry_ref appRef;
+	if (BMimeType(BPrivate::kQuickLookSignature).GetAppHint(&appRef) == B_OK) {
+		BEntry appEntry(&appRef, true);
+		if (appEntry.InitCheck() == B_OK && appEntry.IsFile()) {
+			if (_appRef != NULL)
+				*_appRef = appRef;
+			return true;
+		}
+	}
+
+	return ResolveQuickLookFallback(_appRef);
+}
+
+
+static status_t
+LaunchQuickLookThread(QuickLookLaunchArgs* args)
+{
+	if (args == NULL)
+		return B_BAD_VALUE;
+
+	const char* argv[1];
+	argv[0] = args->path.String();
+
+	status_t status = B_ERROR;
+	if (be_roster != NULL)
+		status = be_roster->Launch(&args->appRef, 1, argv);
+
+	delete args;
+	return status;
+}
+
+
+static bool
+NotifyQuickLook(const BPose* pose, bool toggleOrLaunch)
+{
+	if (pose == NULL || be_roster == NULL)
+		return false;
+
+	BMessenger messenger(BPrivate::kQuickLookSignature);
+	const bool isRunning = messenger.IsValid();
+	if (!isRunning && !toggleOrLaunch)
+		return false;
+
+	entry_ref appRef;
+	if (!isRunning && !IsQuickLookAvailable(&appRef))
+		return false;
+
+	const Model* model = pose->TargetModel();
+	if (model == NULL || model->EntryRef() == NULL)
+		return false;
+
+	const entry_ref* ref = model->EntryRef();
+	BEntry entry(ref, true);
+	if (entry.InitCheck() != B_OK)
+		entry.SetTo(ref, false);
+
+	BPath path;
+	const bool hasPath = entry.InitCheck() == B_OK
+		&& entry.GetPath(&path) == B_OK && path.Path() != NULL;
+
+	if (isRunning) {
+		BMessage message(BPrivate::QuickLookMessageWhat(toggleOrLaunch));
+		message.AddRef("refs", ref);
+		if (hasPath)
+			message.AddString("path", path.Path());
+		status_t sendStatus = messenger.SendMessage(&message, (BHandler*)NULL,
+			BPrivate::kQuickLookSendTimeout);
+		// Treat timeout/would-block while running as handled so Space does not
+		// fall through into type-ahead filtering if Quick Look is busy.
+		return sendStatus == B_OK || sendStatus == B_TIMED_OUT
+			|| sendStatus == B_WOULD_BLOCK;
+	}
+
+	if (!hasPath)
+		return false;
+
+	QuickLookLaunchArgs* args = new(std::nothrow) QuickLookLaunchArgs;
+	if (args == NULL)
+		return false;
+
+	args->path = path.Path();
+	if (args->path.Length() == 0) {
+		delete args;
+		return false;
+	}
+	args->appRef = appRef;
+
+	LaunchInNewThread("QuickLookLaunch", B_NORMAL_PRIORITY,
+		LaunchQuickLookThread, args);
+	return true;
+}
+
+
+static void
+NotifyQuickLookForSelection(const BPose* pose, int32 selectedCount)
+{
+	if (BPrivate::ShouldNotifyQuickLookOnSelection(selectedCount))
+		NotifyQuickLook(pose, false);
 }
 
 
@@ -6828,10 +6997,14 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 					RemovePoseFromSelection(fSelectionList->LastItem());
 					fSelectionPivotPose = pose;
 					ScrollIntoView(pose, index);
+					NotifyQuickLookForSelection(fSelectionList->FirstItem(),
+						CountSelected());
 				} else
 					AddPoseToSelection(pose, index, true);
-			} else
+			} else {
 				SelectPose(pose, index);
+				NotifyQuickLookForSelection(pose, CountSelected());
+			}
 
 			break;
 		}
@@ -6930,6 +7103,7 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 				}
 
 				SelectPose(pose, index);
+				NotifyQuickLookForSelection(pose, CountSelected());
 			}
 			break;
 
@@ -6974,6 +7148,7 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 				break;
 
 			SelectPose(pose, index);
+			NotifyQuickLookForSelection(pose, CountSelected());
 			break;
 		}
 
@@ -6990,6 +7165,31 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 
 		case B_INSERT:
 			break;
+
+		case B_SPACE:
+		{
+			const BMessage* currentMessage = Window() != NULL
+				? Window()->CurrentMessage() : NULL;
+			const bool isKeyRepeat = currentMessage != NULL
+				&& BPrivate::IsQuickLookKeyRepeat(
+					currentMessage->GetInt32("be:key_repeat", 0));
+			const BPrivate::QuickLookKeyAction action
+				= BPrivate::ClassifyQuickLookKeyAction(key, modifiers(),
+					ActivePose() != NULL, IsTypeAheadFiltering(),
+					fKeyRunner != NULL, fSelectionList->CountItems(),
+					isKeyRepeat);
+			if (action == BPrivate::kQuickLookKeyToggle) {
+				// Multi-item selection intentionally previews only the first selected item.
+				if (NotifyQuickLook(fSelectionList->FirstItem(), true))
+					break;
+			} else if (action == BPrivate::kQuickLookKeyConsumeRepeat) {
+				if (BMessenger(BPrivate::kQuickLookSignature).IsValid()
+					|| IsQuickLookAvailable(NULL)) {
+					break;
+				}
+			}
+			// fall through
+		}
 
 		default:
 		{
@@ -7044,6 +7244,7 @@ BPoseView::KeyDown(const char* bytes, int32 count)
 				break;
 
 			SelectPose(pose, index);
+			NotifyQuickLookForSelection(pose, CountSelected());
 			break;
 		}
 	}
@@ -7647,6 +7848,7 @@ BPoseView::MouseUp(BPoint where)
 	// dispose of drag data from previous drag lazily
 	DragStop();
 
+	bool notifiedQuickLook = false;
 	int32 index;
 	BPose* clickedPose = FindPose(where, &index);
 	if (clickedPose != NULL && fLastClickedPose != NULL) {
@@ -7672,8 +7874,11 @@ BPoseView::MouseUp(BPoint where)
 			// reselect clicked pose
 			bool shouldSelect = wasSelected && !ExtendSelection();
 			bool dragging = wasDragging || wasRectSelecting;
-			if (shouldSelect && !dragging)
+			if (shouldSelect && !dragging) {
 				SelectPose(clickedPose, index);
+				NotifyQuickLookForSelection(clickedPose, CountSelected());
+				notifiedQuickLook = true;
+			}
 		} else if (SecondaryMouseButtonDown(modifiers(), lastButtons)) {
 			// Showing the pose context menu is done on mouse up (or long click)
 			// to make context-click (right-click) drag and drop possible.
@@ -7685,6 +7890,12 @@ BPoseView::MouseUp(BPoint where)
 			}
 			ShowContextMenu(where);
 		}
+	}
+
+	if (!notifiedQuickLook && !wasDragging
+		&& (wasRectSelecting || ExtendSelection())
+		&& BPrivate::ShouldNotifyQuickLookOnSelection(CountSelected())) {
+		NotifyQuickLookForSelection(fSelectionList->FirstItem(), CountSelected());
 	}
 
 	if (fTrackMouseUp)
