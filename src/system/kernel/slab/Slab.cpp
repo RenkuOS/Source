@@ -1437,6 +1437,11 @@ object_cache_get_usage(object_cache* cache, size_t* _allocatedMemory)
 void
 slab_init(kernel_args* args)
 {
+	// Before any object cache exists: vm_init() already sets minimum
+	// reserves, which queue caches for the maintainer.
+	new(&sMaintenanceQueue) MaintenanceQueue;
+	sMaintenanceCondition.Init(&sMaintenanceQueue, "object cache maintainer");
+
 	MemoryManager::Init(args);
 
 	new (&sObjectCaches) ObjectCacheList();
@@ -1503,9 +1508,6 @@ slab_init_post_sem()
 void
 slab_init_post_thread()
 {
-	new(&sMaintenanceQueue) MaintenanceQueue;
-	sMaintenanceCondition.Init(&sMaintenanceQueue, "object cache maintainer");
-
 	thread_id objectCacheResizer = spawn_kernel_thread(object_cache_maintainer,
 		"object cache resizer", B_URGENT_PRIORITY, NULL);
 	if (objectCacheResizer < 0) {
