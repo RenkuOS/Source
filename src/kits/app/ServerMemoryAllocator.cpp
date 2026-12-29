@@ -28,6 +28,20 @@ static const size_t kReservedSize = 128 * 1024 * 1024;
 static const size_t kReserveMaxSize = 32 * 1024 * 1024;
 
 
+/*!	Gives back what is left of the address space AddArea() reserved. Has to be
+	called before the area in it is deleted: afterwards, another thread could
+	already have reserved the space again.
+*/
+static void
+unreserve(void* base)
+{
+#ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	if (base != NULL)
+		_kern_unreserve_address_range((addr_t)base, kReservedSize);
+#endif
+}
+
+
 namespace BPrivate {
 
 
@@ -41,6 +55,7 @@ ServerMemoryAllocator::~ServerMemoryAllocator()
 	while (!fAreas.empty()) {
 		std::map<area_id, area_mapping>::iterator it = fAreas.begin();
 		area_mapping& mapping = it->second;
+		unreserve(mapping.reserved_base);
 		delete_area(mapping.local_area);
 		fAreas.erase(it);
 	}
@@ -76,6 +91,7 @@ ServerMemoryAllocator::AddArea(area_id serverArea, area_id& _area,
 		return B_NO_MEMORY;
 	}
 	mapping->reference_count = 1;
+	mapping->reserved_base = NULL;
 
 	status_t status = B_ERROR;
 	uint32 addressSpec = B_ANY_ADDRESS;
@@ -89,6 +105,8 @@ ServerMemoryAllocator::AddArea(area_id serverArea, area_id& _area,
 		status = _kern_reserve_address_range((addr_t*)&base, B_BASE_ADDRESS,
 			kReservedSize);
 		addressSpec = status == B_OK ? B_EXACT_ADDRESS : B_BASE_ADDRESS;
+		if (status == B_OK)
+			mapping->reserved_base = base;
 	}
 #endif
 
@@ -99,6 +117,7 @@ ServerMemoryAllocator::AddArea(area_id serverArea, area_id& _area,
 	if (mapping->local_area < B_OK) {
 		status = mapping->local_area;
 
+		unreserve(mapping->reserved_base);
 		fAreas.erase(serverArea);
 
 		return status;
@@ -121,6 +140,7 @@ ServerMemoryAllocator::RemoveArea(area_id serverArea)
 	if (it != fAreas.end()) {
 		area_mapping& mapping = it->second;
 		if (mapping.reference_count-- == 1) {
+			unreserve(mapping.reserved_base);
 			delete_area(mapping.local_area);
 			fAreas.erase(serverArea);
 		}

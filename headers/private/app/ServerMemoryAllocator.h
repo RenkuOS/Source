@@ -22,6 +22,8 @@ struct area_mapping {
 	area_id	server_area;
 	area_id local_area;
 	uint8*	local_base;
+	void*	reserved_base;
+		// NULL if no address space was reserved
 };
 
 

@@ -399,8 +399,12 @@ void*
 ClonedAreaMemory::Clone(area_id area, size_t offset)
 {
 	BAutolock locker(sLocker);
-	if (sClonedAreaMemoryAllocator.AddArea(area, fClonedArea, fBase, 0, false) != B_OK)
+	// SIZE_MAX: don't reserve address space for the area to grow into. It is the
+	// client's, and there can be a new one for each update of a window.
+	if (sClonedAreaMemoryAllocator.AddArea(area, fClonedArea, fBase, SIZE_MAX,
+			false) != B_OK) {
 		return NULL;
+	}
 
 	fArea = area;
 	fOffset = offset;
