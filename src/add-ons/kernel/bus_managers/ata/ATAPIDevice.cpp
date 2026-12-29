@@ -250,8 +250,7 @@ ATAPIDevice::_FillTaskFilePacket(ATARequest *request)
 status_t
 ATAPIDevice::_FinishRequest(ATARequest *request, uint32 flags)
 {
-	if (fChannel->FinishRequest(request, flags
-		| ATA_CHECK_DEVICE_FAULT, 0) != B_OK) {
+	if (fChannel->FinishRequest(request, flags, 0) != B_OK) {
 		// when we get an error from a packet device, we instruct the
 		// scsi layer to do a request sense. but since we don't want to
 		// return an emulated sense coming from ata, we clear our sense
