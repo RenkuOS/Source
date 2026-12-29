@@ -35,6 +35,20 @@ x86_context_switch(arch_thread* oldState, arch_thread* newState)
 	asm volatile("fninit");
 		// The kernel only needs FNCLEX (so that FLDCW won't trigger exceptions)
 		// but we must not leak x87 FPU state between teams, so reset it.
+		// FNINIT marks the x87/MMX registers as empty but keeps their
+		// contents, and a return from a syscall does not restore them, so
+		// clear them as well.
+	asm volatile(
+		"pxor	%%mm0, %%mm0;"
+		"pxor	%%mm1, %%mm1;"
+		"pxor	%%mm2, %%mm2;"
+		"pxor	%%mm3, %%mm3;"
+		"pxor	%%mm4, %%mm4;"
+		"pxor	%%mm5, %%mm5;"
+		"pxor	%%mm6, %%mm6;"
+		"pxor	%%mm7, %%mm7;"
+		"emms;"
+		: : : "memory");
 	asm volatile("ldmxcsr %0" : : "m" (sseControl));
 	asm volatile("fldcw %0" : : "m" (fpuControl));
 }
