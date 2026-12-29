@@ -324,11 +324,20 @@ ScreenBlanker::IsPasswordWindowShown() const
 void
 ScreenBlanker::_Shutdown()
 {
-	if (fWindow != NULL) {
+	if (fWindow != NULL)
 		fWindow->Hide();
 
-		if (fWindow->Lock())
-			fWindow->Quit();
+	// Stop the renderer thread first: on its way out it calls the saver's
+	// StopSaver(), which may use the views the saver added to the window
+	// (Flurry turns off the direct mode of its BGLView). Then quit the
+	// window, which deletes those views while the add-on is still loaded,
+	// and only then delete the saver and unload its add-on.
+	if (fSaverRunner != NULL)
+		fSaverRunner->Quit();
+
+	if (fWindow != NULL && fWindow->Lock()) {
+		fWindow->SetSaverRunner(NULL);
+		fWindow->Quit();
 	}
 
 	delete fSaverRunner;
