@@ -8,17 +8,25 @@
 
 #include "ac_monitor.h"
 
+#include "battery_monitor.h"
+
 #include <Messenger.h>
 #include <Roster.h>
 
 #include <stdio.h>
 
 
-ACMonitor::ACMonitor()
+ACMonitor::ACMonitor(BatteryMonitor* batteryMonitor)
+	:
+	fBatteryMonitor(batteryMonitor)
 {
 	int fd = open("/dev/power/acpi_ac/0", O_RDONLY);
-	if (fd > 0)
+	if (fd >= 0) {
 		fFDs.insert(fd);
+		uint8 status = 0;
+		if (fBatteryMonitor != NULL && read(fd, &status, 1) == 1)
+			fBatteryMonitor->SetACOnline(status != 0);
+	}
 }
 
 
@@ -38,4 +46,9 @@ ACMonitor::HandleEvent(int fd)
 
 	if (status == 1)
 		printf("ac status 1\n");
+
+	if (fBatteryMonitor != NULL) {
+		fBatteryMonitor->SetACOnline(status != 0);
+		fBatteryMonitor->TriggerCheck();
+	}
 }
