@@ -205,9 +205,9 @@ rtlbt_parse_v2(const uint8* file, size_t length, uint8 romVersion,
 					return parse_error(info, "too many subsections",
 						B_BAD_DATA);
 				}
-				// keep the file order among equal priorities
+				// a later one goes before the earlier ones of equal priority
 				uint32 j = entryCount++;
-				while (j > 0 && entries[j - 1].priority > priority) {
+				while (j > 0 && entries[j - 1].priority >= priority) {
 					entries[j] = entries[j - 1];
 					j--;
 				}
@@ -220,7 +220,7 @@ rtlbt_parse_v2(const uint8* file, size_t length, uint8 romVersion,
 		}
 	}
 
-	if (entryCount == 0)
+	if (patchLength == 0)
 		return parse_error(info, "no patch for this ROM version",
 			B_NAME_NOT_FOUND);
 

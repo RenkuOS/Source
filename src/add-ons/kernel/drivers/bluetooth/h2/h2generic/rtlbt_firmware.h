@@ -33,8 +33,8 @@
 // (rtlbt_fw.c, rtlbt_fw.h, rtlbt_hw.c) at freebsd-src commit
 // 87ed6840a0a6320295f6abb43a987d20ae126cf7: only the v2 format, plain C++
 // without the C library's lists so that it builds for the kernel with every
-// compiler, a stable order by priority, and bounds checks reported as
-// errors. Kept free of kernel interfaces, it also builds in userland.
+// compiler, and bounds checks reported as errors. Kept free of kernel
+// interfaces, it also builds in userland.
 #ifndef _RTLBT_FIRMWARE_H_
 #define _RTLBT_FIRMWARE_H_
 
@@ -62,7 +62,9 @@ uint16 rtlbt_project_lmp_subversion(int32 projectID);
 // Parses the "RTBTCore" v2 patch file \a file of \a length bytes and returns
 // in \a _patch (allocated with malloc(), the caller frees it) the
 // subsections for \a romVersion (eco == romVersion + 1), ordered by their
-// priority, followed by \a extraLength bytes of room for the config file.
+// priority, those of equal priority in the reverse of their file order (as
+// Linux does), followed by \a extraLength bytes of room for the config file.
+// \a _patchLength does not include that room.
 // Secure parts (\a keyID != 0) are not supported.
 status_t rtlbt_parse_v2(const uint8* file, size_t length, uint8 romVersion,
 	uint8 keyID, size_t extraLength, uint8** _patch, size_t* _patchLength,

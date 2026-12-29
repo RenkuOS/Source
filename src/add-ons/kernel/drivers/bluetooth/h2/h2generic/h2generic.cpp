@@ -273,9 +273,10 @@ device_added(usb_device dev, void** cookie)
 
 	// set first interface; with a single alternate setting it is already
 	// the active one, and a device may stall the request then (USB 2.0
-	// 9.4.10), as the Realtek RTL8852BU does
+	// 9.4.10), as the Realtek RTL8852BU does. With none (a malformed
+	// device) there is no active one, and set_alt_interface() fails
 	interface = &config->interface->alt[0];
-	if (config->interface->alt_count > 1) {
+	if (config->interface->alt_count != 1) {
 		err = usb->set_alt_interface(new_bt_dev->dev, interface);
 		if (err != B_OK) {
 			ERROR("%s: set_alt_interface() error.\n", __func__);

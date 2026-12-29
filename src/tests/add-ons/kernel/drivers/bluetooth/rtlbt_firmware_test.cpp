@@ -92,6 +92,10 @@ make_file(const subsection* subsections, size_t count)
 }
 
 
+// room for the config file, as the loader asks for
+static const size_t kExtraLength = 16;
+
+
 static status_t
 parse(const std::vector<uint8>& file, uint8 romVersion, uint8 keyID,
 	std::vector<uint8>* patch = NULL, rtlbt_patch_info* _info = NULL)
@@ -100,8 +104,10 @@ parse(const std::vector<uint8>& file, uint8 romVersion, uint8 keyID,
 	size_t length;
 	rtlbt_patch_info info;
 	status_t status = rtlbt_parse_v2(file.empty() ? NULL : &file[0],
-		file.size(), romVersion, keyID, 0, &data, &length, &info);
+		file.size(), romVersion, keyID, kExtraLength, &data, &length, &info);
 	if (status == B_OK) {
+		// a sanitizer notices if the room is missing
+		memset(data + length, 0xff, kExtraLength);
 		if (patch != NULL)
 			patch->assign(data, data + length);
 		free(data);
@@ -109,6 +115,15 @@ parse(const std::vector<uint8>& file, uint8 romVersion, uint8 keyID,
 	if (_info != NULL)
 		*_info = info;
 	return status;
+}
+
+
+static bool
+fails_with(const std::vector<uint8>& file, uint8 romVersion, const char* error)
+{
+	rtlbt_patch_info info;
+	return parse(file, romVersion, 0, NULL, &info) == B_BAD_DATA
+		&& strcmp(info.error, error) == 0;
 }
 
 
@@ -153,13 +168,17 @@ test_selection()
 	// no patch for ROM version 2, and none for a secure part
 	CHECK(parse(file, 2, 0) == B_NAME_NOT_FOUND);
 	CHECK(parse(file, 3, 0xef) == B_NOT_SUPPORTED);
+
+	// a patch without data is none
+	static const subsection kEmpty[] = { { 4, 15, 0xa4, 0 } };
+	CHECK(parse(make_file(kEmpty, 1), 3, 0) == B_NAME_NOT_FOUND);
 }
 
 
 static void
 test_priority()
 {
-	// taken by priority, and in the file order among equal ones
+	// taken by priority, and the later one first among equal ones
 	static const subsection kSubsections[] = {
 		{ 4, 2, 0xc2, 10 },
 		{ 4, 1, 0xc1, 20 },
@@ -172,8 +191,8 @@ test_priority()
 	CHECK(info.subsections == 3);
 	CHECK(patch.size() == 70);
 	CHECK(is_filled(patch, 0, 20, 0xc1));
-	CHECK(is_filled(patch, 20, 10, 0xc2));
-	CHECK(is_filled(patch, 30, 40, 0xd2));
+	CHECK(is_filled(patch, 20, 40, 0xd2));
+	CHECK(is_filled(patch, 60, 10, 0xc2));
 }
 
 
@@ -194,6 +213,42 @@ test_malformed()
 			accepted++;
 	}
 	CHECK(accepted == 0);
+
+	// The same with the 7 bytes of the extension put back, so that the lengths
+	// are what is wrong: first the sections (at 20, and the empty one in the
+	// last 8 bytes before the extension) ...
+	const std::vector<uint8> extension(file.end() - 7, file.end());
+	const size_t bodyLength = file.size() - extension.size();
+	int wrong = 0;
+	for (size_t length = 20; length < bodyLength; length++) {
+		std::vector<uint8> truncated(file.begin(), file.begin() + length);
+		truncated.insert(truncated.end(), extension.begin(), extension.end());
+		bool inHeader = length < 28 || length >= bodyLength - 8;
+		if (!fails_with(truncated, 3, inHeader
+				? "truncated section header" : "section past the end")) {
+			wrong++;
+		}
+	}
+	CHECK(wrong == 0);
+
+	// ... then the subsections (at 4 and 4 + 8 + 300 in the first section),
+	// with that section as the only one and its length made to match
+	wrong = 0;
+	for (size_t length = 0; length < bodyLength - 8 - 28; length++) {
+		std::vector<uint8> truncated(file.begin(), file.begin() + 28 + length);
+		truncated.insert(truncated.end(), extension.begin(), extension.end());
+		truncated[16] = 1;
+		truncated[24] = length & 0xff;
+		truncated[25] = length >> 8;
+		const char* error = "subsection past the end";
+		if (length < 4)
+			error = "section without header";
+		else if (length < 12 || (length >= 312 && length < 320))
+			error = "truncated subsection header";
+		if (!fails_with(truncated, 3, error))
+			wrong++;
+	}
+	CHECK(wrong == 0);
 
 	// lengths past the end of the file
 	std::vector<uint8> broken = file;
