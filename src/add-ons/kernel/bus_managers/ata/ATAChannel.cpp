@@ -590,8 +590,9 @@ ATAChannel::SendRequest(ATARequest *request, uint32 flags)
 
 	TRACE("SendRequest status 0x%02x\n", AltStatus());
 
-	if (request->UseDMA())
-		_WriteControl(0); // enable interrupts
+	// Only DMA uses the interrupt. It may still be enabled if an earlier packet
+	// command failed.
+	_WriteControl(request->UseDMA() ? 0 : ATA_DEVICE_CONTROL_DISABLE_INTS);
 
 	if (device->Select() != B_OK) {
 		TRACE_ERROR("device selection failed\n");
