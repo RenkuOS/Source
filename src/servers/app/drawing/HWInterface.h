@@ -140,6 +140,8 @@ public:
 
 	virtual status_t			Suspend() { return B_NOT_SUPPORTED; }
 	virtual status_t			Resume() { return B_NOT_SUPPORTED; }
+	virtual status_t			SetInternalPanelPower(bool enabled)
+									{ return B_NOT_SUPPORTED; }
 
 	virtual status_t			SetBrightness(float) = 0;
 	virtual status_t			GetBrightness(float*) = 0;

@@ -54,6 +54,7 @@ uint32 intel_dpms_mode(void);
 status_t intel_set_dpms_mode(uint32 flags);
 status_t intel_suspend(void);
 status_t intel_resume(void);
+status_t intel_set_internal_panel_power(bool enabled);
 
 // cursor
 status_t intel_set_cursor_shape(uint16 width, uint16 height, uint16 hotX,

@@ -422,10 +422,12 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
-// RenkuOS: suspend or resume the display via optional accelerant power hooks.
-// Root-only; takes a bool (suspended) and replies with status_t.
+// RenkuOS: suspend or resume the display via optional accelerant power hooks,
+// or suppress/restore the internal laptop panel for clamshell mode.
+// Root-only; takes a bool and replies with status_t.
 enum {
 	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
+	AS_SET_INTERNAL_PANEL_POWER	= 'RSip',
 };
 
 // RenkuOS: semantic appearance mode (Light / Dark / Auto), accent color, and

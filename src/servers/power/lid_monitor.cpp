@@ -59,6 +59,21 @@ set_screen_power(bool on)
 }
 
 
+static bool
+set_internal_panel_power(bool on)
+{
+	BServer* server = dynamic_cast<BServer*>(be_app);
+	if (server == NULL || server->InitGUIContext() != B_OK)
+		return false;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_INTERNAL_PANEL_POWER);
+	link.Attach<bool>(on);
+	status_t status = B_ERROR;
+	return link.FlushWithReply(status) == B_OK && status == B_OK;
+}
+
+
 // Each lid driver publishes power/<name>_lid/0 (acpi_lid for ACPI): one
 // byte, 0 while the lid is closed, readable when it changed
 static const char* const kPowerDevices = "/dev/power";
@@ -67,6 +82,7 @@ static const char* const kPowerDevices = "/dev/power";
 LidMonitor::LidMonitor()
 	:
 	fClosed(false),
+	fClamshell(false),
 	fLowPower(true),
 	fDisableWifi(false),
 	fSchedulerMode(-1)
@@ -161,6 +177,14 @@ LidMonitor::HandleEvent(int fd)
 void
 LidMonitor::_LidClosed()
 {
+	if (set_internal_panel_power(false)) {
+		fClamshell = true;
+		syslog(LOG_INFO, "power_daemon: lid closed: clamshell mode "
+			"(internal panel off, external display and wireless active)\n");
+		return;
+	}
+
+	fClamshell = false;
 	set_screen_power(false);
 
 	fSchedulerMode = get_scheduler_mode();
@@ -208,6 +232,13 @@ LidMonitor::_LidClosed()
 void
 LidMonitor::_LidOpened()
 {
+	if (fClamshell) {
+		fClamshell = false;
+		set_internal_panel_power(true);
+		set_screen_power(true);
+		return;
+	}
+
 	if (fSchedulerMode >= 0) {
 		set_scheduler_mode(fSchedulerMode);
 		fSchedulerMode = -1;
