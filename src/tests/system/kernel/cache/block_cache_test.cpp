@@ -278,6 +278,7 @@ stop_test(void)
 
 //	dump_cache();
 	block_cache_delete(gCache, true);
+	gCache = NULL;
 }
 
 
@@ -675,6 +676,148 @@ test_block_cache_discard()
 }
 
 
+bool
+transaction_exists(int32 id)
+{
+	WriteLocker locker(&gCache->lock);
+	return lookup_transaction(gCache, id) != NULL;
+}
+
+
+void
+count_written(int32 id, int32 event, void* data)
+{
+	if (event == TRANSACTION_WRITTEN)
+		(*(int32*)data)++;
+}
+
+
+void
+change_block(int32 id, int32 index, int32 value, bool empty)
+{
+	gBlocks[index].present = true;
+	gBlocks[index].read = !empty;
+	gBlocks[index].write = true;
+	gBlocks[index].current |= value;
+
+	void* block;
+	if (empty) {
+		block = block_cache_get_empty(gCache, index, id);
+		reset_block(block, index);
+	} else
+		block = block_cache_get_writable(gCache, index, id);
+	or_block(block, value);
+	block_cache_put(gCache, index);
+}
+
+
+/*!	Detaches the sub transaction, and makes sure that both transactions have the
+	right number of blocks, and are gone when their blocks have been written.
+*/
+void
+detach_and_finish(int32 id, int32 mainBlocks, int32 subBlocks)
+{
+	int32 newID = cache_detach_sub_transaction(gCache, id, NULL, NULL);
+	TEST_TRANSACTION(id, mainBlocks, mainBlocks, 0);
+	TEST_TRANSACTION(newID, subBlocks, 0, 0);
+
+	cache_end_transaction(gCache, newID, NULL, NULL);
+	cache_sync_transaction(gCache, newID);
+	TEST_ASSERT(!transaction_exists(id));
+	TEST_ASSERT(!transaction_exists(newID));
+}
+
+
+void
+test_detach_sub_transaction()
+{
+	start_test("Detach sub, empty block in main");
+
+	int32 id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	change_block(id, 2, BLOCK_CHANGED_IN_MAIN, true);
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 0, BLOCK_CHANGED_IN_SUB, false);
+	detach_and_finish(id, 2, 1);
+
+	start_test("Detach sub, empty block in main, changed in sub");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	change_block(id, 2, BLOCK_CHANGED_IN_MAIN, true);
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 2, BLOCK_CHANGED_IN_SUB, false);
+	detach_and_finish(id, 2, 1);
+
+	start_test("Detach sub, empty block in sub");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 0, BLOCK_CHANGED_IN_SUB, false);
+	change_block(id, 2, BLOCK_CHANGED_IN_SUB, true);
+	detach_and_finish(id, 1, 2);
+
+	start_test("Detach sub, block changed and discarded in sub");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 0, BLOCK_CHANGED_IN_SUB, false);
+	change_block(id, 2, BLOCK_CHANGED_IN_SUB, false);
+	block_cache_discard(gCache, 2, 1);
+	gBlocks[2].present = false;
+	gBlocks[2].write = false;
+	detach_and_finish(id, 1, 1);
+
+	start_test("Detach sub, block discarded in main, changed in sub");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	change_block(id, 2, BLOCK_CHANGED_IN_MAIN, false);
+	cache_start_sub_transaction(gCache, id);
+	block_cache_discard(gCache, 2, 1);
+	gBlocks[2].current &= ~BLOCK_CHANGED_IN_MAIN;
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 2, BLOCK_CHANGED_IN_SUB, false);
+	detach_and_finish(id, 1, 1);
+
+	start_test("End transaction, all blocks discarded");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	block_cache_discard(gCache, 1, 1);
+	gBlocks[1].present = false;
+	gBlocks[1].write = false;
+	int32 ended = 0;
+	cache_end_transaction(gCache, id, &count_written, &ended);
+	TEST_ASSERT(!transaction_exists(id));
+	cache_sync_transaction(gCache, id);
+	TEST_ASSERT(ended == 1);
+
+	start_test("Detach sub, all blocks of main discarded");
+
+	id = cache_start_transaction(gCache);
+	change_block(id, 1, BLOCK_CHANGED_IN_MAIN, false);
+	cache_start_sub_transaction(gCache, id);
+	change_block(id, 0, BLOCK_CHANGED_IN_SUB, false);
+	block_cache_discard(gCache, 1, 1);
+	gBlocks[1].present = false;
+	gBlocks[1].write = false;
+	int32 written = 0;
+	int32 newID = cache_detach_sub_transaction(gCache, id, &count_written,
+		&written);
+	TEST_ASSERT(!transaction_exists(id));
+	TEST_TRANSACTION(newID, 1, 0, 0);
+	cache_end_transaction(gCache, newID, NULL, NULL);
+	cache_sync_transaction(gCache, newID);
+	TEST_ASSERT(!transaction_exists(newID));
+	TEST_ASSERT(written == 1);
+
+	stop_test();
+}
+
+
 // #pragma mark -
 
 
@@ -688,5 +831,6 @@ main(int argc, char** argv)
 	test_abort_transaction();
 	test_abort_sub_transaction();
 	test_block_cache_discard();
+	test_detach_sub_transaction();
 	return 0;
 }
