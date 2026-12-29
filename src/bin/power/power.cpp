@@ -33,6 +33,9 @@
 
 #include <power_managment.h>
 
+#include "intel_energy.h"
+#include "intel_energy_logic.h"
+
 
 // Device directories published by the power drivers. Each one contains one
 // node per instance, e.g. /dev/power/acpi_battery/0.
@@ -60,6 +63,7 @@ static BString sThermalDrivers[kMaxThermalZones];
 static int sThermalCount = 0;
 static int sACFDs[kMaxACAdapters];
 static int sACCount = 0;
+static int sIntelEnergyFD = -1;
 
 static volatile sig_atomic_t sInterrupted = 0;
 
@@ -227,6 +231,7 @@ open_devices()
 		sBatteryCount);
 	open_thermal_devices();
 	open_devices_in(kACDirectory, sACFDs, kMaxACAdapters, sACCount);
+	sIntelEnergyFD = open(INTEL_ENERGY_DEVICE, O_RDONLY);
 }
 
 
@@ -239,6 +244,151 @@ close_devices()
 		close(sThermalFDs[index]);
 	for (int index = 0; index < sACCount; index++)
 		close(sACFDs[index]);
+	if (sIntelEnergyFD >= 0) {
+		close(sIntelEnergyFD);
+		sIntelEnergyFD = -1;
+	}
+}
+
+
+struct IntelEnergyDelta {
+	bool		valid;
+	uint32		flags;
+	uint32		pkgMw;
+	uint32		coresMw;
+	uint32		gpuMw;
+	uint32		dramMw;
+	uint32		pkgC2Tenths;
+	uint32		pkgC3Tenths;
+	uint32		pkgC6Tenths;
+	uint32		pkgC7Tenths;
+	uint32		pkgC8Tenths;
+	uint32		pkgC10Tenths;
+	uint32		coreC3Tenths;
+	uint32		coreC6Tenths;
+	uint32		coreC7Tenths;
+};
+
+
+static bool
+read_intel_energy(intel_energy_sample& sample)
+{
+	if (sIntelEnergyFD < 0)
+		return false;
+
+	memset(&sample, 0, sizeof(sample));
+	return ioctl(sIntelEnergyFD, INTEL_ENERGY_GET_SAMPLE, &sample,
+		sizeof(sample)) == 0;
+}
+
+
+static uint32
+average_core_residency_tenths(const uint64* before, const uint64* after,
+	const uint64* beforeTsc, const uint64* afterTsc, uint32 cpuCount)
+{
+	if (cpuCount == 0)
+		return 0;
+
+	uint32 sum = 0;
+	uint32 valid = 0;
+	for (uint32 i = 0; i < cpuCount; i++) {
+		if (afterTsc[i] <= beforeTsc[i])
+			continue;
+		uint64 tscDelta = afterTsc[i] - beforeTsc[i];
+		uint64 stateDelta = after[i] >= before[i] ? after[i] - before[i] : 0;
+		sum += intel_energy_residency_tenths(stateDelta, tscDelta);
+		valid++;
+	}
+
+	return valid > 0 ? (sum + valid / 2) / valid : 0;
+}
+
+
+static IntelEnergyDelta
+compute_intel_energy_delta(const intel_energy_sample& before,
+	const intel_energy_sample& after, bigtime_t elapsedUs)
+{
+	IntelEnergyDelta out;
+	memset(&out, 0, sizeof(out));
+
+	if (elapsedUs <= 0 || after.energy_unit_nj == 0)
+		return out;
+
+	out.valid = true;
+	out.flags = after.flags;
+	uint64 elapsed = (uint64)elapsedUs;
+
+	out.pkgMw = intel_energy_power_mw(
+		intel_energy_delta_u32(before.package_energy, after.package_energy),
+		after.energy_unit_nj, elapsed);
+	out.coresMw = intel_energy_power_mw(
+		intel_energy_delta_u32(before.cores_energy, after.cores_energy),
+		after.energy_unit_nj, elapsed);
+	if ((after.flags & INTEL_ENERGY_HAS_PP1) != 0) {
+		out.gpuMw = intel_energy_power_mw(
+			intel_energy_delta_u32(before.gpu_energy, after.gpu_energy),
+			after.energy_unit_nj, elapsed);
+	}
+	if ((after.flags & INTEL_ENERGY_HAS_DRAM) != 0) {
+		out.dramMw = intel_energy_power_mw(
+			intel_energy_delta_u32(before.dram_energy, after.dram_energy),
+			after.energy_unit_nj, elapsed);
+	}
+
+	uint64 pkgTsc = after.package_tsc > before.package_tsc
+		? after.package_tsc - before.package_tsc : 0;
+	if (pkgTsc > 0) {
+		if ((after.flags & INTEL_ENERGY_HAS_PKG_C2) != 0
+			&& after.package_c2 >= before.package_c2) {
+			out.pkgC2Tenths = intel_energy_residency_tenths(
+				after.package_c2 - before.package_c2, pkgTsc);
+		}
+		if ((after.flags & INTEL_ENERGY_HAS_PKG_C3) != 0
+			&& after.package_c3 >= before.package_c3) {
+			out.pkgC3Tenths = intel_energy_residency_tenths(
+				after.package_c3 - before.package_c3, pkgTsc);
+		}
+		if ((after.flags & INTEL_ENERGY_HAS_PKG_C6) != 0
+			&& after.package_c6 >= before.package_c6) {
+			out.pkgC6Tenths = intel_energy_residency_tenths(
+				after.package_c6 - before.package_c6, pkgTsc);
+		}
+		if ((after.flags & INTEL_ENERGY_HAS_PKG_C7) != 0
+			&& after.package_c7 >= before.package_c7) {
+			out.pkgC7Tenths = intel_energy_residency_tenths(
+				after.package_c7 - before.package_c7, pkgTsc);
+		}
+		if ((after.flags & INTEL_ENERGY_HAS_PKG_C8) != 0
+			&& after.package_c8 >= before.package_c8) {
+			out.pkgC8Tenths = intel_energy_residency_tenths(
+				after.package_c8 - before.package_c8, pkgTsc);
+		}
+		if ((after.flags & INTEL_ENERGY_HAS_PKG_C10) != 0
+			&& after.package_c10 >= before.package_c10) {
+			out.pkgC10Tenths = intel_energy_residency_tenths(
+				after.package_c10 - before.package_c10, pkgTsc);
+		}
+	}
+
+	uint32 cpus = after.cpu_count < before.cpu_count
+		? after.cpu_count : before.cpu_count;
+	if (cpus > INTEL_ENERGY_MAX_CPUS)
+		cpus = INTEL_ENERGY_MAX_CPUS;
+
+	if ((after.flags & INTEL_ENERGY_HAS_CORE_C3) != 0) {
+		out.coreC3Tenths = average_core_residency_tenths(before.core_c3,
+			after.core_c3, before.core_tsc, after.core_tsc, cpus);
+	}
+	if ((after.flags & INTEL_ENERGY_HAS_CORE_C6) != 0) {
+		out.coreC6Tenths = average_core_residency_tenths(before.core_c6,
+			after.core_c6, before.core_tsc, after.core_tsc, cpus);
+	}
+	if ((after.flags & INTEL_ENERGY_HAS_CORE_C7) != 0) {
+		out.coreC7Tenths = average_core_residency_tenths(before.core_c7,
+			after.core_c7, before.core_tsc, after.core_tsc, cpus);
+	}
+
+	return out;
 }
 
 
@@ -611,8 +761,12 @@ print_status()
 	uint32 countAfter = 0;
 	bigtime_t beforeTime = 0;
 	bigtime_t wallTime = 0;
+	intel_energy_sample energyBefore;
+	intel_energy_sample energyAfter;
+	bool hasEnergyBefore = read_intel_energy(energyBefore);
 	if (read_cpus(before, count, beforeTime) == B_OK) {
 		snooze(1000000);
+		bool hasEnergyAfter = hasEnergyBefore && read_intel_energy(energyAfter);
 		if (read_cpus(infos, countAfter, wallTime) == B_OK) {
 			if (countAfter < count)
 				count = countAfter;
@@ -631,6 +785,44 @@ print_status()
 			printf("  (avg %.0f%%)  %.0f MHz\n", average,
 				average_frequency(infos, count));
 			delete[] infos;
+
+			if (hasEnergyAfter) {
+				IntelEnergyDelta energy = compute_intel_energy_delta(
+					energyBefore, energyAfter, wallTime - beforeTime);
+				if (energy.valid) {
+					printf("  Intel RAPL:     Pkg %.2f W  Cores %.2f W",
+						energy.pkgMw / 1000.0, energy.coresMw / 1000.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_PP1) != 0)
+						printf("  GPU %.2f W", energy.gpuMw / 1000.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_DRAM) != 0)
+						printf("  DRAM %.2f W", energy.dramMw / 1000.0);
+					printf("\n");
+
+					printf("  Pkg C-states:  ");
+					if ((energy.flags & INTEL_ENERGY_HAS_PKG_C2) != 0)
+						printf(" C2 %.1f%%", energy.pkgC2Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_PKG_C3) != 0)
+						printf(" C3 %.1f%%", energy.pkgC3Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_PKG_C6) != 0)
+						printf(" C6 %.1f%%", energy.pkgC6Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_PKG_C7) != 0)
+						printf(" C7 %.1f%%", energy.pkgC7Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_PKG_C8) != 0)
+						printf(" C8 %.1f%%", energy.pkgC8Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_PKG_C10) != 0)
+						printf(" C10 %.1f%%", energy.pkgC10Tenths / 10.0);
+					printf("\n");
+
+					printf("  Core C-states: ");
+					if ((energy.flags & INTEL_ENERGY_HAS_CORE_C3) != 0)
+						printf(" C3 %.1f%%", energy.coreC3Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_CORE_C6) != 0)
+						printf(" C6 %.1f%%", energy.coreC6Tenths / 10.0);
+					if ((energy.flags & INTEL_ENERGY_HAS_CORE_C7) != 0)
+						printf(" C7 %.1f%%", energy.coreC7Tenths / 10.0);
+					printf("\n");
+				}
+			}
 		}
 		delete[] before;
 	}
@@ -647,6 +839,35 @@ print_status()
 
 
 static void
+print_intel_energy_csv(const IntelEnergyDelta& energyDelta)
+{
+	if (energyDelta.valid) {
+		printf(",%" B_PRIu32 ",%" B_PRIu32 ",",
+			energyDelta.pkgMw, energyDelta.coresMw);
+		if ((energyDelta.flags & INTEL_ENERGY_HAS_PP1) != 0)
+			printf("%" B_PRIu32, energyDelta.gpuMw);
+		printf(",");
+		if ((energyDelta.flags & INTEL_ENERGY_HAS_DRAM) != 0)
+			printf("%" B_PRIu32, energyDelta.dramMw);
+		printf(",");
+		if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C6) != 0)
+			printf("%.1f", energyDelta.pkgC6Tenths / 10.0);
+		printf(",");
+		if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C7) != 0)
+			printf("%.1f", energyDelta.pkgC7Tenths / 10.0);
+		printf(",");
+		if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C8) != 0)
+			printf("%.1f", energyDelta.pkgC8Tenths / 10.0);
+		printf(",");
+		if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C10) != 0)
+			printf("%.1f", energyDelta.pkgC10Tenths / 10.0);
+	} else {
+		printf(",,,,,,,,");
+	}
+}
+
+
+static void
 print_monitor(int interval, int count, bool csv)
 {
 	cpu_info* previous = NULL;
@@ -657,9 +878,19 @@ print_monitor(int interval, int count, bool csv)
 		return;
 	}
 
+	intel_energy_sample previousEnergy;
+	bool hasPreviousEnergy = read_intel_energy(previousEnergy);
+	bigtime_t previousEnergyTime = previousTime;
+	bool hasIntelEnergy = sIntelEnergyFD >= 0;
+
 	if (csv) {
 		printf("time,ac,battery,percent,rate_mw,thermal_c,idle_percent,"
-			"avg_mhz\n");
+			"avg_mhz");
+		if (hasIntelEnergy) {
+			printf(",pkg_mw,cores_mw,gpu_mw,dram_mw,pkg_c6_pct,pkg_c7_pct,"
+				"pkg_c8_pct,pkg_c10_pct");
+		}
+		printf("\n");
 		fflush(stdout);
 	}
 
@@ -675,6 +906,21 @@ print_monitor(int interval, int count, bool csv)
 		bigtime_t currentTime = 0;
 		if (read_cpus(current, currentCount, currentTime) != B_OK)
 			break;
+
+		intel_energy_sample currentEnergy;
+		IntelEnergyDelta energyDelta;
+		memset(&energyDelta, 0, sizeof(energyDelta));
+		bool hasCurrentEnergy = hasIntelEnergy
+			&& read_intel_energy(currentEnergy);
+		if (hasPreviousEnergy && hasCurrentEnergy) {
+			energyDelta = compute_intel_energy_delta(previousEnergy,
+				currentEnergy, currentTime - previousEnergyTime);
+		}
+		if (hasCurrentEnergy) {
+			previousEnergy = currentEnergy;
+			previousEnergyTime = currentTime;
+			hasPreviousEnergy = true;
+		}
 
 		double idleAverage = 0.0;
 		uint32 idleCount = currentCount < cpuCount ? currentCount : cpuCount;
@@ -708,8 +954,11 @@ print_monitor(int interval, int count, bool csv)
 				printf(",");
 				if (hasTemperature)
 					printf("%.1f", temperature);
-				printf(",%.1f,%.0f\n", idleAverage,
+				printf(",%.1f,%.0f", idleAverage,
 					average_frequency(current, currentCount));
+				if (hasIntelEnergy)
+					print_intel_energy_csv(energyDelta);
+				printf("\n");
 				printed = true;
 			}
 			if (!printed) {
@@ -718,8 +967,11 @@ print_monitor(int interval, int count, bool csv)
 				printf("%.1f,%d,,,,", elapsed, online);
 				if (hasTemperature)
 					printf("%.1f", temperature);
-				printf(",%.1f,%.0f\n", idleAverage,
+				printf(",%.1f,%.0f", idleAverage,
 					average_frequency(current, currentCount));
+				if (hasIntelEnergy)
+					print_intel_energy_csv(energyDelta);
+				printf("\n");
 			}
 			fflush(stdout);
 		} else {
@@ -739,6 +991,21 @@ print_monitor(int interval, int count, bool csv)
 				else
 					printf("?W");
 				printf(" %s", battery_state_name(battery.info.state));
+			}
+
+			if (energyDelta.valid) {
+				printf("  pkg=%.2fW", energyDelta.pkgMw / 1000.0);
+				if ((energyDelta.flags & INTEL_ENERGY_HAS_PP1) != 0)
+					printf(" gpu=%.2fW", energyDelta.gpuMw / 1000.0);
+				if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C8) != 0) {
+					printf(" pc8=%.0f%%", energyDelta.pkgC8Tenths / 10.0);
+					if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C10) != 0)
+						printf(" pc10=%.0f%%", energyDelta.pkgC10Tenths / 10.0);
+				} else if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C7) != 0) {
+					printf(" pc7=%.0f%%", energyDelta.pkgC7Tenths / 10.0);
+				} else if ((energyDelta.flags & INTEL_ENERGY_HAS_PKG_C6) != 0) {
+					printf(" pc6=%.0f%%", energyDelta.pkgC6Tenths / 10.0);
+				}
 			}
 
 			if (hasTemperature)

@@ -8,4 +8,5 @@ UsePrivateKernelHeaders ;
 
 KernelAddon intel_energy :
 	intel_energy.cpp
+	intel_energy_logic.cpp
 	;
