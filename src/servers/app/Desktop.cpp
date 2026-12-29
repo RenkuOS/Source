@@ -1687,8 +1687,11 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 	} else
 		_WindowChanged(window);
 
-	if (FocusWindow() == window)
+	if (FocusWindow() == window) {
+		// A focus lock of another window must not keep the focus here
+		fLockedFocusWindow = NULL;
 		SetFocusWindow();
+	}
 
 	_WindowRemoved(window);
 
