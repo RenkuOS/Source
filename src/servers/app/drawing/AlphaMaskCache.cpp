@@ -51,52 +51,45 @@ AlphaMaskCache::Put(ShapeAlphaMask* mask)
 {
 	AutoLocker<BLocker> locker(fLock);
 
-	size_t maskStackSize = mask->BitmapSize();
-	maskStackSize += _FindUncachedPreviousMasks(mask, true);
+	const size_t oldCacheBytes = fCurrentCacheBytes;
 
-	if (maskStackSize > kMaxCacheBytes) {
-		_FindUncachedPreviousMasks(mask, false);
-		fTooLargeMaskCount++;
-		return B_NO_MEMORY;
+	ShapeMaskElement element(mask->fShape, mask, mask->fPreviousMask.Get(),
+		mask->fInverse);
+	std::pair<ShapeMaskSet::iterator, bool> inserted
+		= fShapeMasks.insert(element);
+	if (inserted.first->fMask != mask) {
+		// There is an equal mask already
+		return B_OK;
 	}
+	if (inserted.second) {
+		mask->AcquireReference();
+		mask->fInCache = true;
+		_ReferencePreviousMasks(mask, true);
+	}
+	_UpdateByteCount(mask);
 
-	if (fCurrentCacheBytes + maskStackSize > kMaxCacheBytes) {
+	// Do not empty the cache for a mask stack that can never fit
+	if (fCurrentCacheBytes <= oldCacheBytes + kMaxCacheBytes) {
 		for (ShapeMaskSet::iterator it = fShapeMasks.begin();
-			it != fShapeMasks.end();) {
+			it != fShapeMasks.end() && fCurrentCacheBytes > kMaxCacheBytes;) {
 
-			if (atomic_get(&it->fMask->fNextMaskCount) > 0) {
+			if (it->fMask == mask
+				|| atomic_get(&it->fMask->fNextMaskCount) > 0) {
 				it++;
 				continue;
 			}
 
-			size_t removedMaskStackSize = it->fMask->BitmapSize();
-			removedMaskStackSize += _FindUncachedPreviousMasks(it->fMask,
-				false);
-			fCurrentCacheBytes -= removedMaskStackSize;
-
-			it->fMask->fInCache = false;
-			it->fMask->ReleaseReference();
+			_RemoveElement(it++);
 			fMasksReplacedCount++;
-			fShapeMasks.erase(it++);
-
-			if (fCurrentCacheBytes + maskStackSize <= kMaxCacheBytes)
-				break;
 		}
 	}
 
-	if (fCurrentCacheBytes + maskStackSize > kMaxCacheBytes) {
-		_FindUncachedPreviousMasks(mask, false);
+	if (fCurrentCacheBytes > kMaxCacheBytes) {
+		_RemoveElement(inserted.first);
 		fTooLargeMaskCount++;
 		return B_NO_MEMORY;
 	}
 
-	fCurrentCacheBytes += maskStackSize;
-
-	ShapeMaskElement element(mask->fShape, mask, mask->fPreviousMask.Get(),
-		mask->fInverse);
-	fShapeMasks.insert(element);
-	mask->AcquireReference();
-	mask->fInCache = true;
 	return B_OK;
 }
 
@@ -146,27 +139,55 @@ AlphaMaskCache::Clear()
 }
 
 
-size_t
-AlphaMaskCache::_FindUncachedPreviousMasks(AlphaMask* mask, bool reference)
+void
+AlphaMaskCache::_RemoveElement(ShapeMaskSet::iterator it)
+{
+	ShapeAlphaMask* mask = it->fMask;
+	fShapeMasks.erase(it);
+
+	_ReferencePreviousMasks(mask, false);
+	mask->fInCache = false;
+	if (mask->fIndirectCacheReferences == 0)
+		_UpdateByteCount(mask);
+	mask->ReleaseReference();
+}
+
+
+/*!	Has to be called when \a mask enters or leaves the cache: while it is there,
+	it keeps its previous masks in memory, so these are counted, too (once).
+*/
+void
+AlphaMaskCache::_ReferencePreviousMasks(AlphaMask* mask, bool reference)
 {
 	const int32 referenceModifier = reference ? 1 : -1;
-	size_t addedOrRemovedSize = 0;
 
 	for (AlphaMask* lowerMask = mask->fPreviousMask.Get(); lowerMask != NULL;
 		lowerMask = lowerMask->fPreviousMask.Get()) {
-		if (lowerMask->fInCache)
-			continue;
 		uint32 oldReferences = lowerMask->fIndirectCacheReferences;
 		lowerMask->fIndirectCacheReferences += referenceModifier;
+		if (lowerMask->fInCache)
+			continue;
 		if (lowerMask->fIndirectCacheReferences == 0 || oldReferences == 0) {
 			// We either newly referenced the mask for the first time, or
 			// released the last reference
-			addedOrRemovedSize += lowerMask->BitmapSize();
+			_UpdateByteCount(lowerMask);
 			fLowerMaskReferencedCount += referenceModifier;
 		}
 	}
+}
 
-	return addedOrRemovedSize;
+
+/*!	Counts the bitmap of \a mask if the cache keeps it in memory. Doing so reads
+	the bitmap reference, so only the thread that draws with the mask may do it.
+*/
+void
+AlphaMaskCache::_UpdateByteCount(AlphaMask* mask)
+{
+	fCurrentCacheBytes -= mask->fCachedByteCount;
+	mask->fCachedByteCount = 0;
+	if (mask->fInCache || mask->fIndirectCacheReferences > 0)
+		mask->fCachedByteCount = mask->BitmapSize();
+	fCurrentCacheBytes += mask->fCachedByteCount;
 }
 
 

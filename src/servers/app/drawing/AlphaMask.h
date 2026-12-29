@@ -90,8 +90,10 @@ private:
 			uint32				fIndirectCacheReferences;
 									// number of times this mask has been
 									// seen as "previous mask" of another
-									// one in the cache, without being
-									// in the cache itself
+									// one in the cache
+			size_t				fCachedByteCount;
+									// what this mask adds to the size of
+									// the cache at the moment
 
 			BReference<UtilityBitmap> fBits;
 			agg::rendering_buffer fBuffer;
