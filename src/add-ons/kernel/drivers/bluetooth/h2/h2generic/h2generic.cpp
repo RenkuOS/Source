@@ -249,7 +249,6 @@ device_added(usb_device dev, void** cookie)
 
 	status_t 	err = B_ERROR;
 	bt_usb_dev* new_bt_dev = spawn_device(dev);
-	int e;
 
 	TRACE("%s: device_added(%p)\n", __func__, new_bt_dev);
 
@@ -333,7 +332,11 @@ device_added(usb_device dev, void** cookie)
 	// Find endpoints that we need
 	for (size_t i = 0; i < config->interface_count; i++) {
 		uif = config->interface[i].active;
-		for (e = 0; e < uif->descr->num_endpoints; e++) {
+		if (uif == NULL)
+			continue;
+
+		// the descriptor may announce more endpoints than it describes
+		for (size_t e = 0; e < uif->endpoint_count; e++) {
 
 			ep = &uif->endpoint[e];
 			switch (ep->descr->attributes & USB_ENDPOINT_ATTR_MASK) {
@@ -376,6 +379,7 @@ device_added(usb_device dev, void** cookie)
 	if (!new_bt_dev->bulk_in_ep || !new_bt_dev->bulk_out_ep
 		|| !new_bt_dev->intr_in_ep) {
 		ERROR("%s: Minimal # endpoints for BT not found\n", __func__);
+		err = B_ERROR;
 		goto bail;
 	}
 

@@ -17,6 +17,7 @@
 class DateTimeTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(DateTimeTest);
 	CPPUNIT_TEST(NotEqual_DiffersInDateOrTime);
+	CPPUNIT_TEST(AddYears_IntoGregorianGap_StaysValid);
 	CPPUNIT_TEST(SetToMinusOne_IsValidAndReturnsCorrectProperties);
 	CPPUNIT_TEST(LongMonthName_ReturnsFullName);
 	CPPUNIT_TEST(LongDayName_ReturnsFullName);
@@ -35,6 +36,21 @@ public:
 		CPPUNIT_ASSERT(a != sameTime);
 		CPPUNIT_ASSERT(a != both);
 		CPPUNIT_ASSERT(!(a == sameDay));
+	}
+
+	void AddYears_IntoGregorianGap_StaysValid()
+	{
+		// 5 to 14 October 1582 do not exist; AddMonths() and AddDays()
+		// already step over them
+		BDate forward(1581, 10, 10);
+		forward.AddYears(1);
+		CPPUNIT_ASSERT(forward.IsValid());
+		CPPUNIT_ASSERT(forward == BDate(1582, 10, 15));
+
+		BDate backward(1583, 10, 10);
+		backward.AddYears(-1);
+		CPPUNIT_ASSERT(backward.IsValid());
+		CPPUNIT_ASSERT(backward == BDate(1582, 10, 4));
 	}
 
 	void SetToMinusOne_IsValidAndReturnsCorrectProperties()

@@ -183,6 +183,8 @@ struct replicant_data {
 	unsigned long		id;
 	status_t			error;
 	BView*				zombie_view;
+	bool				counts_image;
+		// whether it holds a use of the image in LoadedImages
 };
 
 class ShelfContainerViewFilter : public BMessageFilter {
@@ -267,7 +269,8 @@ replicant_data::replicant_data(BMessage *_message, BView *_view, BDragger *_drag
 	relation(_relation),
 	id(_id),
 	error(B_OK),
-	zombie_view(NULL)
+	zombie_view(NULL),
+	counts_image(false)
 {
 }
 
@@ -280,7 +283,8 @@ replicant_data::replicant_data()
 	relation(BDragger::TARGET_UNKNOWN),
 	id(0),
 	error(B_ERROR),
-	zombie_view(NULL)
+	zombie_view(NULL),
+	counts_image(false)
 {
 }
 
@@ -1233,7 +1237,8 @@ BShelf::_DeleteReplicant(replicant_data* item)
 
 	// Update use count for image and unload if necessary
 	const char* signature = NULL;
-	if (item->message->FindString("add_on", &signature) == B_OK
+	if (item->counts_image
+		&& item->message->FindString("add_on", &signature) == B_OK
 		&& signature != NULL) {
 		LoadedImages* loadedImages = LoadedImages::Default();
 		AutoLock<LoadedImages> lock(loadedImages);
@@ -1330,9 +1335,13 @@ BShelf::_AddReplicant(BMessage *data, BPoint *location, uint32 uniqueID)
 		return send_reply(data, B_ERROR, uniqueID);
 	}
 
-	// Update use count for image
+	// Update use count for image. When the add-on could not be loaded, or
+	// it has no such class, image is an error code: there is nothing to
+	// count, or to unload later. A zombie whose add-on did load is counted.
+	bool countsImage = false;
 	const char* signature = NULL;
-	if (data->FindString("add_on", &signature) == B_OK && signature != NULL) {
+	if (image >= 0 && data->FindString("add_on", &signature) == B_OK
+		&& signature != NULL) {
 		LoadedImages* loadedImages = LoadedImages::Default();
 		AutoLock<LoadedImages> lock(loadedImages);
 		if (lock.IsLocked()) {
@@ -1344,6 +1353,7 @@ BShelf::_AddReplicant(BMessage *data, BPoint *location, uint32 uniqueID)
 					BString(signature), std::pair<image_id, int>(image, 1)));
 			else
 				(*it).second.second++;
+			countsImage = true;
 		}
 	}
 
@@ -1357,6 +1367,7 @@ BShelf::_AddReplicant(BMessage *data, BPoint *location, uint32 uniqueID)
 
 	item->error = B_OK;
 	item->zombie_view = zombie;
+	item->counts_image = countsImage;
 
 	fReplicants.AddItem(item);
 

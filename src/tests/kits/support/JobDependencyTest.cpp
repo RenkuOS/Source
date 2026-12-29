@@ -11,6 +11,8 @@
 #include <new>
 #include <string.h>
 
+#include <OS.h>
+
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
@@ -62,6 +64,14 @@ struct GarbageJob {
 };
 
 
+status_t
+ReleaseSemaphoreLater(void* data)
+{
+	snooze(150000);
+	return release_sem(*(sem_id*)data);
+}
+
+
 void
 RunAll(JobQueue& queue)
 {
@@ -88,8 +98,10 @@ public:
 	CPPUNIT_TEST(Delete_DependencyOfQueuedJob_JobStaysBlocked);
 	CPPUNIT_TEST(RemoveDependency_AfterDependencyDeleted_NullFails);
 	CPPUNIT_TEST(Close_JobsWithDependencies_DeletesAll);
+	CPPUNIT_TEST(Pop_WakeupWithoutRunnableJob_KeepsDeadline);
 	CPPUNIT_TEST(Result_NotRun_NoInit);
 	CPPUNIT_TEST(Result_DependantOfFailedJob_Canceled);
+	CPPUNIT_TEST(CanceledJob_Dependants_Aborted);
 	CPPUNIT_TEST_SUITE_END();
 
 	void FailedJob_DependantWithOtherDependency_NoDanglingPointer();
@@ -100,8 +112,10 @@ public:
 	void Delete_DependencyOfQueuedJob_JobStaysBlocked();
 	void RemoveDependency_AfterDependencyDeleted_NullFails();
 	void Close_JobsWithDependencies_DeletesAll();
+	void Pop_WakeupWithoutRunnableJob_KeepsDeadline();
 	void Result_NotRun_NoInit();
 	void Result_DependantOfFailedJob_Canceled();
+	void CanceledJob_Dependants_Aborted();
 };
 
 
@@ -250,6 +264,44 @@ JobDependencyTest::Close_JobsWithDependencies_DeletesAll()
 
 
 void
+JobDependencyTest::Pop_WakeupWithoutRunnableJob_KeepsDeadline()
+{
+	// The queue's semaphore can count a job that was popped already. Such a
+	// wakeup finds no runnable job and must not start the timeout again.
+	TestJob a("a");
+	TestJob x("x");
+	a.AddDependency(&x);
+	JobQueue queue(false);
+	queue.AddJob(&a);
+
+	sem_id semaphore = -1;
+	sem_info info;
+	int32 cookie = 0;
+	while (get_next_sem_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+		if (strcmp(info.name, "have runnable job") == 0)
+			semaphore = info.sem;
+	}
+	CPPUNIT_ASSERT(semaphore >= 0);
+
+	thread_id thread = spawn_thread(&ReleaseSemaphoreLater, "release",
+		B_NORMAL_PRIORITY, &semaphore);
+	CPPUNIT_ASSERT(thread >= 0);
+	resume_thread(thread);
+
+	bigtime_t start = system_time();
+	BJob* job = NULL;
+	status_t status = queue.Pop(300000, false, &job);
+	bigtime_t waited = system_time() - start;
+
+	status_t threadResult;
+	wait_for_thread(thread, &threadResult);
+	CPPUNIT_ASSERT_EQUAL((status_t)B_OK, threadResult);
+	CPPUNIT_ASSERT_EQUAL((status_t)B_TIMED_OUT, status);
+	CPPUNIT_ASSERT_MESSAGE("waited longer than the timeout", waited < 400000);
+}
+
+
+void
 JobDependencyTest::Result_NotRun_NoInit()
 {
 	GarbageJob a("a");
@@ -274,6 +326,36 @@ JobDependencyTest::Result_DependantOfFailedJob_Canceled()
 	CPPUNIT_ASSERT_EQUAL((status_t)B_ERROR, a.job->Result());
 	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, b.job->State());
 	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, b.job->Result());
+}
+
+
+void
+JobDependencyTest::CanceledJob_Dependants_Aborted()
+{
+	// A job that cancels itself ends like a failed one: what depends on it
+	// can never run, and must not stay in the queue
+	TestJob a("a", B_CANCELED);
+	TestJob b("b");
+	TestJob c("c");
+	b.AddDependency(&a);
+	c.AddDependency(&b);
+
+	JobQueue queue(false);
+	queue.AddJob(&a);
+	queue.AddJob(&b);
+	queue.AddJob(&c);
+
+	BJob* job = NULL;
+	CPPUNIT_ASSERT_EQUAL((status_t)B_OK, queue.Pop(100000, true, &job));
+	CPPUNIT_ASSERT(job == &a);
+	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, job->Run());
+
+	CPPUNIT_ASSERT_EQUAL((status_t)B_ENTRY_NOT_FOUND,
+		queue.Pop(100000, true, &job));
+	CPPUNIT_ASSERT_EQUAL((size_t)0, queue.CountJobs());
+	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, b.State());
+	CPPUNIT_ASSERT_EQUAL(BSupportKit::B_JOB_STATE_ABORTED, c.State());
+	CPPUNIT_ASSERT_EQUAL((status_t)B_CANCELED, c.Result());
 }
 
 

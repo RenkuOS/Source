@@ -266,6 +266,54 @@ test_dhcp_rebooting_timeout_policy()
 }
 
 
+static void
+test_autojoin_rescan_delay_prevents_init_stall()
+{
+	const int64_t kSec = 1000000LL;
+	AutoJoinState state;
+	uint32_t seq = 0;
+
+	// While linked, no rescan timer should be armed.
+	CHECK(state.NextRescanDelay(10 * kSec, true) == -1);
+
+	// Disconnected and not currently joining: schedule retry rescan.
+	CHECK(state.NextRescanDelay(10 * kSec, false)
+		== kAutoJoinRescanRetryDelay);
+
+	// Once a join starts at t=10s (60s timeout), rescan waits for the
+	// remaining join window so we don't disrupt an in-flight handshake.
+	CHECK(state.OnScan(10 * kSec, false, seq) == true);
+	CHECK(state.NextRescanDelay(10 * kSec, false) == 60 * kSec);
+	CHECK(state.NextRescanDelay(25 * kSec, false) == 45 * kSec);
+	// Clock skew (now < fJoinStarted) clamps to fJoinTimeout; tiny remaining
+	// windows clamp up to kAutoJoinRescanMinDelay (1s) to avoid tight loops.
+	CHECK(state.NextRescanDelay(5 * kSec, false) == 60 * kSec);
+	CHECK(state.NextRescanDelay(70 * kSec - 100, false)
+		== kAutoJoinRescanMinDelay);
+
+	// Once the join window has elapsed (VAP left stuck in INIT after a
+	// failed/deauthed join), NextRescanDelay returns a bounded retry delay
+	// (never <= 0) so AutoconfigLooper triggers device.Scan(false).
+	CHECK(state.NextRescanDelay(70 * kSec, false)
+		== kAutoJoinRescanRetryDelay);
+	CHECK(state.NextRescanDelay(100 * kSec, false)
+		== kAutoJoinRescanRetryDelay);
+
+	// After a user-initiated join, rescan respects the 120s user lockout.
+	state.OnUserJoining(100 * kSec);
+	CHECK(state.NextRescanDelay(100 * kSec, false) == 120 * kSec);
+	CHECK(state.NextRescanDelay(150 * kSec, false) == 70 * kSec);
+
+	// On link up + configured + later link down, retry rescan arms quickly.
+	state.OnLinkUp();
+	state.OnInterfaceConfigured();
+	CHECK(state.NextRescanDelay(160 * kSec, true) == -1);
+	state.OnLinkDown();
+	CHECK(state.NextRescanDelay(161 * kSec, false)
+		== kAutoJoinRescanRetryDelay);
+}
+
+
 int
 main()
 {
@@ -278,6 +326,7 @@ main()
 	test_autojoin_real_join_timeout_and_backoff_preserved();
 	test_autojoin_stale_not_started_ignored_after_user_join_or_link_up();
 	test_dhcp_rebooting_timeout_policy();
+	test_autojoin_rescan_delay_prevents_init_stall();
 
 	if (sFailures > 0) {
 		fprintf(stderr, "AutoconfigPolicyTest: %d failure(s)\n", sFailures);

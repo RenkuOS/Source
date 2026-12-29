@@ -109,11 +109,34 @@ SoftInequalityConstraints()
 }
 
 
+void
+ReplaceLeftSide()
+{
+	LinearSpec ls;
+	Variable* x1 = ls.AddVariable();
+	Variable* x2 = ls.AddVariable();
+	Variable* x3 = ls.AddVariable();
+
+	Constraint* c1 = ls.AddConstraint(1, x1, 1, x2, kLE, 100);
+	ls.AddConstraint(1, x1, kGE, 10);
+
+	// Replaces the summands of a constraint that is in a specification,
+	// deleting the old ones (what ALM's Area::SetLeft() and friends do).
+	c1->SetLeftSide(1, x1, 2, x3);
+	c1->SetLeftSide(2, x1, 1, x3);
+
+	ls.Solve();
+	printf("ls: %s\n", ls.ToString().String());
+	PrintResults(ls.AllVariables());
+}
+
+
 int
 main()
 {
 	Test1();
 	SoftConstraints();
 	SoftInequalityConstraints();	
+	ReplaceLeftSide();
 }
 

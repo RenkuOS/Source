@@ -18,6 +18,9 @@
 #include <sys/socket.h>
 #include <sys/sockio.h>
 
+#include <new>
+
+#include <MessageRunner.h>
 #include <NetworkDevice.h>
 #include <NetworkInterface.h>
 #include <NetworkNotifications.h>
@@ -29,6 +32,7 @@
 
 
 static const uint32 kMsgReadyToRun = 'rdyr';
+static const uint32 kMsgAutoJoinRescan = 'ajrs';
 
 
 AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
@@ -39,7 +43,9 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 	fCurrentClient(NULL),
 	fSLAACClient(NULL),
 	fDHCPv6Client(NULL),
+	fRescanRunner(NULL),
 	fLastMediaStatus(0),
+	fIsWireless(false),
 	fAutoIPv4(autoIPv4),
 	fAutoIPv6(autoIPv6)
 {
@@ -51,6 +57,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 AutoconfigLooper::~AutoconfigLooper()
 {
 	stop_watching_network(this);
+	_CancelRescan();
 	_RemoveClient();
 	_RemoveSLAAC();
 	_RemoveDHCPv6();
@@ -215,14 +222,63 @@ AutoconfigLooper::_IsConfiguring(int family) const
 
 
 void
+AutoconfigLooper::_CancelRescan()
+{
+	delete fRescanRunner;
+	fRescanRunner = NULL;
+}
+
+
+void
+AutoconfigLooper::_ScheduleRescan()
+{
+	if (!fIsWireless)
+		return;
+
+	_CancelRescan();
+
+	int64_t delay = fAutoJoin.NextRescanDelay(system_time(),
+		(fLastMediaStatus & IFM_ACTIVE) != 0);
+	if (delay < 0)
+		return;
+
+	BMessage rescan(kMsgAutoJoinRescan);
+	fRescanRunner = new(std::nothrow) BMessageRunner(this, &rescan, delay, 1);
+	if (fRescanRunner != NULL && fRescanRunner->InitCheck() != B_OK)
+		_CancelRescan();
+}
+
+
+void
+AutoconfigLooper::_RescanIfDisconnected()
+{
+	if (!fIsWireless || (fLastMediaStatus & IFM_ACTIVE) != 0)
+		return;
+
+	BNetworkInterface interface(fDevice.String());
+	if (interface.HasLink())
+		return;
+
+	// Kick a non-blocking scan so a VAP left in INIT (IEEE80211_ROAMING_MANUAL)
+	// after a failed or deauthed join emits B_NETWORK_WLAN_SCANNED and retries.
+	BNetworkDevice device(fDevice.String());
+	device.Scan(false);
+	_ScheduleRescan();
+}
+
+
+void
 AutoconfigLooper::_RequestAutoJoin()
 {
 	uint32_t sequence = 0;
 	if (!fAutoJoin.OnScan(system_time(),
 			(fLastMediaStatus & IFM_ACTIVE) != 0, sequence)) {
 		// We already have a link or are already joining.
+		_ScheduleRescan();
 		return;
 	}
+
+	_ScheduleRescan();
 
 	BMessage message(kMsgAutoJoinNetwork);
 	message.AddString("device", fDevice);
@@ -236,6 +292,9 @@ AutoconfigLooper::_ReadyToRun()
 {
 	start_watching_network(
 		B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
+
+	BNetworkDevice device(fDevice.String());
+	fIsWireless = device.IsWireless();
 
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink()) {
@@ -255,8 +314,7 @@ AutoconfigLooper::_ReadyToRun()
 		// otherwise trigger a non-blocking scan so a VAP left in
 		// IEEE80211_ROAMING_MANUAL (e.g. after wpa_supplicant left on lid
 		// close) does not sit idle in INIT.
-		BNetworkDevice device(fDevice.String());
-		if (device.IsWireless()) {
+		if (fIsWireless) {
 			wireless_network* networks = NULL;
 			uint32 count = 0;
 			if (device.GetNetworks(networks, count) == B_OK && count > 0) {
@@ -265,6 +323,7 @@ AutoconfigLooper::_ReadyToRun()
 			} else {
 				delete[] networks;
 				device.Scan(false);
+				_ScheduleRescan();
 			}
 		}
 	}
@@ -304,6 +363,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				break;
 
 			if ((fLastMediaStatus & IFM_ACTIVE) == 0 && (media & IFM_ACTIVE) != 0) {
+				_CancelRescan();
 				fAutoJoin.OnLinkUp();
 				// Reconfigure the interface when we have a link again
 				if (fAutoIPv4)
@@ -324,6 +384,9 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 				// that never got an address (the WPA handshake failed) waits
 				// for the timeout of its attempt.
 				fAutoJoin.OnLinkDown();
+				fLastMediaStatus = media;
+				_ScheduleRescan();
+				break;
 			}
 
 			fLastMediaStatus = media;
@@ -355,6 +418,7 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 
 		case kMsgUserJoiningNetwork:
 			fAutoJoin.OnUserJoining(system_time());
+			_ScheduleRescan();
 			break;
 
 		case kMsgInterfaceConfigured:
@@ -372,10 +436,16 @@ AutoconfigLooper::MessageReceived(BMessage* message)
 		case kMsgAutoJoinNotStarted:
 		{
 			uint32 sequence = 0;
-			if (message->FindUInt32("sequence", &sequence) == B_OK)
+			if (message->FindUInt32("sequence", &sequence) == B_OK) {
 				fAutoJoin.OnAutoJoinNotStarted(sequence);
+				_ScheduleRescan();
+			}
 			break;
 		}
+
+		case kMsgAutoJoinRescan:
+			_RescanIfDisconnected();
+			break;
 
 		default:
 			BLooper::MessageReceived(message);

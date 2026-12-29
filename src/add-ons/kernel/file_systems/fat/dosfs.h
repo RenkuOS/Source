@@ -38,7 +38,9 @@
 #define BLOCKS_PER_CLUSTER(fatVolume) (fatVolume->pm_bpcluster / DEV_BSIZE)
 
 // convert a block number from DEV_BSIZE units to volume-specific sector units
-#define BLOCK_TO_SECTOR(fat_volume, block) ((block * DEV_BSIZE) / fat_volume->pm_BytesPerSec)
+// (as off_t, since the position in bytes doesn't fit into 32 bits on a volume of more than 4 GiB)
+#define BLOCK_TO_SECTOR(fat_volume, block) \
+	((((off_t)(block)) * DEV_BSIZE) / (fat_volume)->pm_BytesPerSec)
 
 #define vIS_DATA_CLUSTER(fatVolume, cluster) \
 	(((cluster) >= 2) && ((uint32)(cluster) <= fatVolume->pm_maxcluster))

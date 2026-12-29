@@ -141,6 +141,12 @@ BStringList::Remove(const BString& string, bool ignoreCase)
 bool
 BStringList::Remove(const BStringList& list, bool ignoreCase)
 {
+	if (&list == this) {
+		bool removedAnything = !IsEmpty();
+		MakeEmpty();
+		return removedAnything;
+	}
+
 	bool removedAnything = false;
 	int32 stringCount = list.CountStrings();
 	for (int32 i = 0; i < stringCount; i++)
@@ -517,9 +523,11 @@ BStringList::_Join(const char* separator, int32 length) const
 		return StringAt(0);
 
 	// determine the total length
-	int32 totalLength = length * (count - 1);
+	int64 totalLength = (int64)length * (count - 1);
 	for (int32 i = 0; i < count; i++)
 		totalLength += StringAt(i).Length();
+	if (totalLength > INT32_MAX)
+		return BString();
 
 	// compose the result string
 	BString result;

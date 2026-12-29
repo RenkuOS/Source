@@ -341,6 +341,8 @@ test_grid_version()
 	Bytes::iterator idat = std::search(file.begin(), file.end(), kIdat,
 		kIdat + 4);
 	CHECK(file.end() - idat > 4);
+	if (file.end() - idat <= 4)
+		return;
 	idat[4] = 1;
 	CHECK(heic_size(file.data(), file.size(), &width, &height)
 		== B_NOT_SUPPORTED);

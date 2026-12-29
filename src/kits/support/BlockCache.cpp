@@ -99,6 +99,7 @@ BBlockCache::~BBlockCache()
 		fFree(pointer);
 	}
 
+	pthread_mutex_unlock(&fLock);
 	pthread_mutex_destroy(&fLock);
 }
 
@@ -135,6 +136,10 @@ BBlockCache::Get(size_t blockSize)
 void
 BBlockCache::Save(void *pointer, size_t blockSize)
 {
+	// like free(NULL): putting NULL on the free list would write through it
+	if (pointer == NULL)
+		return;
+
 	if (heap_debug_get_allocation_info != NULL) {
 		fFree(pointer);
 		return;

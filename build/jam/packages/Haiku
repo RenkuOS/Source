@@ -176,6 +176,9 @@ AddNewDriversToPackage gpio :
 	baytrail_gpio@x86,x86_64
 	mars_status_led@riscv64
 	;
+AddNewDriversToPackage misc :
+	gpio_leds@arm
+	;
 AddNewDriversToPackage graphics :
 	hyperv_video@x86,x86_64,arm64
 	virtio_gpu
@@ -203,6 +206,9 @@ AddNewDriversToPackage input :
 	rmi4_smbus@x86,x86_64
 	soc_buttons@x86,x86_64
 	virtio_input
+	;
+AddNewDriversToPackage spi :
+	pch_spi@x86,x86_64
 	;
 AddNewDriversToPackage display :
 #	display_adapter@x86

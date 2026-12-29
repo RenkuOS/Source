@@ -222,6 +222,8 @@ BPositionIO::ReadAtExactly(off_t position, void* buffer, size_t size,
 	while (bytesRemaining > 0) {
 		ssize_t bytesRead = ReadAt(position, out, bytesRemaining);
 		if (bytesRead < 0) {
+			if (bytesRead == B_INTERRUPTED)
+				continue;
 			error = bytesRead;
 			break;
 		}
@@ -254,6 +256,8 @@ BPositionIO::WriteAtExactly(off_t position, const void* buffer, size_t size,
 	while (bytesRemaining > 0) {
 		ssize_t bytesWritten = WriteAt(position, in, bytesRemaining);
 		if (bytesWritten < 0) {
+			if (bytesWritten == B_INTERRUPTED)
+				continue;
 			error = bytesWritten;
 			break;
 		}
@@ -571,8 +575,14 @@ BMallocIO::SetSize(off_t size)
 		}
 	}
 
-	if (error == B_OK)
+	if (error == B_OK) {
+		// Clear the data that was cut off, so growing again gives zeros
+		size_t end = min_c(fLength, fMallocSize);
+		if (size > 0 && (size_t)size < end)
+			memset(fData + size, 0, end - size);
+
 		fLength = size;
+	}
 
 	return error;
 }

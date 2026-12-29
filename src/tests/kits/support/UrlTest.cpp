@@ -483,6 +483,16 @@ public:
 			{"foo://a?q", "b", "foo://a/b"},
 			{"foo://a", "b?q", "foo://a/b?q"},
 			{"foo://a?r", "b?q", "foo://a/b?q"},
+
+			// An empty query is still a query (RFC 3986, section 5.2.2)
+			{"http://a/b/c/d;p?q",	"?",			"http://a/b/c/d;p?"},
+			{"http://a/b/c/d;p?q",	"?#s",			"http://a/b/c/d;p?#s"},
+			{"http://a/b/c/d;p?q",	"g?",			"http://a/b/c/g?"},
+			{"http://a/b/c/d;p?q",	"/g?",			"http://a/g?"},
+			{"http://a/b/c/d;p?q",	"//g/h?",		"http://g/h?"},
+			{"http://a/b/c/d;p?q",	"x:g?",			"x:g?"},
+			{"http://a/b/c/d;p?",	"",				"http://a/b/c/d;p?"},
+			{"http://a/b/c/d;p?",	"#s",			"http://a/b/c/d;p?#s"},
 		};
 
 		BString message(" Base: ");
@@ -971,12 +981,19 @@ public:
 	void TestAuthorityBadPort()
 	{
 		BUrl url("anything://host:aaa", true);
-		CPPUNIT_ASSERT(url.IsValid());
-		CPPUNIT_ASSERT(!url.HasUserName());
-		CPPUNIT_ASSERT(!url.HasPassword());
-		CPPUNIT_ASSERT(url.HasHost());
-		CPPUNIT_ASSERT(url.Host() == "host");
-		CPPUNIT_ASSERT(!url.HasPort());
+		CPPUNIT_ASSERT(!url.IsValid());
+
+		BUrl junkAfterPort("http://host:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterPort.IsValid());
+
+		BUrl junkAfterV6Port("http://[::1]:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterV6Port.IsValid());
+
+		// an empty port is not junk: "host:" carries no port, but stays
+		// a valid authority
+		BUrl emptyPort("anything://host:/", true);
+		CPPUNIT_ASSERT(emptyPort.IsValid());
+		CPPUNIT_ASSERT(!emptyPort.HasPort());
 	}
 
 	void TestWhitespaceBefore()

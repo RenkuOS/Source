@@ -137,6 +137,8 @@ AddOnMonitorHandler::AddAddOnDirectories(const char* leafPath)
 		}
 	}
 
+	// the first call set parameterLength to the length of its value
+	parameterLength = sizeof(parameter);
 	if (_kern_get_safemode_option(B_SAFEMODE_SAFE_MODE, parameter,
 			&parameterLength) == B_OK) {
 		if (!strcasecmp(parameter, "enabled") || !strcasecmp(parameter, "on")

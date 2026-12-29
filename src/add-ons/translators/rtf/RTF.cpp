@@ -637,6 +637,7 @@ Command::Parse(char first, BDataIO &stream, char &last)
 	}
 
 	if (length == 0) {
+		bool isHex = c == '\'';
 		if (c == '\n' || c == '\r') {
 			// we're a hard return
 			fName.SetTo("par");
@@ -645,6 +646,13 @@ Command::Parse(char first, BDataIO &stream, char &last)
 
 		// read over character
 		c = read_char(stream);
+
+		if (!isHex) {
+			// What follows a control symbol belongs to the text, also a
+			// space or a digit.
+			last = c;
+			return;
+		}
 	} else
 		fName.SetTo(name, length);
 

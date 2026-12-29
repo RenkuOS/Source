@@ -21,6 +21,8 @@ class MallocIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(BufferLength_AfterSetSizeZero_IsZero);
 	CPPUNIT_TEST(BufferLength_AfterSetSizeIncrease_IsCorrectAndSeekEndIsCorrect);
 	CPPUNIT_TEST(BufferLength_AfterSetSizeDecrease_IsCorrectAndPositionIsUnchanged);
+	CPPUNIT_TEST(SetSize_ShrinkThenGrow_ReadsZeros);
+	CPPUNIT_TEST(WriteAt_AfterShrink_GapReadsZeros);
 
 	CPPUNIT_TEST(Seek_Set_ReturnsExpectedPosition);
 	CPPUNIT_TEST(Seek_Cur_ReturnsExpectedPosition);
@@ -81,6 +83,35 @@ public:
 		CPPUNIT_ASSERT_EQUAL((size_t)100, bufLen);
 		CPPUNIT_ASSERT_EQUAL(offset, fMem.Position());
 		CPPUNIT_ASSERT_EQUAL(B_OK, error);
+	}
+
+	void SetSize_ShrinkThenGrow_ReadsZeros()
+	{
+		char data[200];
+		memset(data, 'x', sizeof(data));
+		fMem.Write(data, sizeof(data));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(100));
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(200));
+		const char* buffer = (const char*)fMem.Buffer();
+		for (int i = 100; i < 200; i++)
+			CPPUNIT_ASSERT_EQUAL((char)0, buffer[i]);
+	}
+
+	void WriteAt_AfterShrink_GapReadsZeros()
+	{
+		char data[200];
+		memset(data, 'x', sizeof(data));
+		fMem.Write(data, sizeof(data));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(100));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)4, fMem.WriteAt(150, "ABCD", 4));
+
+		char readBuffer[50];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)50,
+			fMem.ReadAt(100, readBuffer, sizeof(readBuffer)));
+		for (int i = 0; i < 50; i++)
+			CPPUNIT_ASSERT_EQUAL((char)0, readBuffer[i]);
 	}
 
 	void Seek_Set_ReturnsExpectedPosition()

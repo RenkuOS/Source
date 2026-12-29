@@ -50,6 +50,8 @@
 
 	Authority consists of userinfo such as username and password, a host
 	subcomponent consisting of IP address or hostname and a port subcomponent.
+	The port must be empty or decimal digits only; an URL with anything else
+	after the colon is not valid.
 
 	The path component locates the resource inside the authority's hierarchy,
 	and can have different formats (for example, directory names separated by

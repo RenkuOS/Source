@@ -536,7 +536,8 @@ template<class T, bool Owning>
 bool
 BObjectList<T, Owning>::ReplaceItem(int32 index, T* item)
 {
-	if (Owning)
+	// replacing an item with itself must not delete it
+	if (Owning && ItemAt(index) != item)
 		delete ItemAt(index);
 
 	return _PointerList_::ReplaceItem(index, (void*)item);

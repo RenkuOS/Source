@@ -100,10 +100,13 @@ class BufferIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(WriteAt_Gap_IsNotFilledFromBuffer);
 	CPPUNIT_TEST(WriteAt_Large_IsNotOverwrittenByFlush);
 	CPPUNIT_TEST(WriteAt_Negative_ReturnsBadValue);
+	CPPUNIT_TEST(NoStream_ReturnsNoInit);
 	CPPUNIT_TEST(Flush_ShortWrites_WritesEverything);
 	CPPUNIT_TEST(Flush_Error_IsReturnedAndKeepsData);
 	CPPUNIT_TEST(ReadAt_FlushError_IsReturned);
 	CPPUNIT_TEST(Seek_End_AddsOffset);
+	CPPUNIT_TEST(SetSize_Smaller_DropsPendingData);
+	CPPUNIT_TEST(SetSize_Smaller_DropsCachedData);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -217,6 +220,19 @@ public:
 			buffered.WriteAt(-5, data, sizeof(data)));
 	}
 
+	void NoStream_ReturnsNoInit()
+	{
+		BBufferIO buffered(NULL, 512, false);
+		char data[4] = { 'A', 'B', 'C', 'D' };
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_NO_INIT,
+			buffered.ReadAt(0, data, sizeof(data)));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_NO_INIT,
+			buffered.WriteAt(0, data, sizeof(data)));
+		CPPUNIT_ASSERT_EQUAL((off_t)B_NO_INIT, buffered.Seek(0, SEEK_SET));
+		CPPUNIT_ASSERT_EQUAL(B_NO_INIT, buffered.SetSize(0));
+		CPPUNIT_ASSERT_EQUAL((off_t)B_NO_INIT, buffered.Position());
+	}
+
 	void Flush_ShortWrites_WritesEverything()
 	{
 		BufferIOTestStream stream;
@@ -291,6 +307,41 @@ public:
 		CPPUNIT_ASSERT_EQUAL((off_t)90, buffered.Seek(-10, SEEK_END));
 		CPPUNIT_ASSERT_EQUAL((off_t)110, buffered.Seek(10, SEEK_END));
 		CPPUNIT_ASSERT_EQUAL((off_t)110, buffered.Position());
+	}
+
+	void SetSize_Smaller_DropsPendingData()
+	{
+		BufferIOTestStream stream;
+		char data[100];
+		fill(data, sizeof(data), 'a');
+		{
+			BBufferIO buffered(&stream, 512, false);
+			buffered.WriteAt(0, data, sizeof(data));
+			CPPUNIT_ASSERT_EQUAL(B_OK, buffered.SetSize(10));
+			CPPUNIT_ASSERT_EQUAL(B_OK, buffered.Flush());
+		}
+
+		// the flush must not grow the stream again
+		CPPUNIT_ASSERT_EQUAL((size_t)10, stream.Length());
+		CPPUNIT_ASSERT(memcmp(stream.Data(), data, 10) == 0);
+	}
+
+	void SetSize_Smaller_DropsCachedData()
+	{
+		BufferIOTestStream stream;
+		char data[100];
+		fill(data, sizeof(data), 'a');
+		stream.WriteAt(0, data, sizeof(data));
+
+		BBufferIO buffered(&stream, 512, false);
+		char buffer[10];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)10, buffered.ReadAt(0, buffer, 10));
+		CPPUNIT_ASSERT_EQUAL(B_OK, buffered.SetSize(20));
+
+		// nothing behind the new end, and a short read across it
+		CPPUNIT_ASSERT_EQUAL((ssize_t)0, buffered.ReadAt(50, buffer, 10));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)5, buffered.ReadAt(15, buffer, 10));
+		CPPUNIT_ASSERT(memcmp(buffer, data + 15, 5) == 0);
 	}
 };
 

@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include <new>
+#include <set>
 
 #include <File.h>
 #include <Entry.h>
@@ -403,6 +404,15 @@ BPackageInfo::InitCheck() const
 			return error;
 	}
 
+	// the groups as a set, so the users' groups can be looked up quickly
+	std::set<BString> groups;
+	try {
+		for (int32 i = 0; i < fGroups.CountStrings(); i++)
+			groups.insert(fGroups.StringAt(i));
+	} catch (std::bad_alloc&) {
+		return B_NO_MEMORY;
+	}
+
 	// check users
 	int32 userCount = fUsers.CountItems();
 	for (int32 i = 0; i < userCount; i++) {
@@ -416,7 +426,7 @@ BPackageInfo::InitCheck() const
 		int32 groupCount = userGroups.CountStrings();
 		for (int32 k = 0; k < groupCount; k++) {
 			const BString& group = userGroups.StringAt(k);
-			if (!fGroups.HasString(group))
+			if (groups.find(group) == groups.end())
 				return B_BAD_VALUE;
 		}
 	}

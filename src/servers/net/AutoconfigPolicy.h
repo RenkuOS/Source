@@ -57,6 +57,8 @@ resolve_interface_autoconfig(const InterfaceAutoconfigInput& input)
 static const int64_t kAutoJoinMinTimeout = 60000000LL;
 static const int64_t kAutoJoinMaxTimeout = 300000000LL;
 static const int64_t kAutoJoinUserTimeout = 120000000LL;
+static const int64_t kAutoJoinRescanMinDelay = 1000000LL;
+static const int64_t kAutoJoinRescanRetryDelay = 15000000LL;
 
 
 class AutoJoinState {
@@ -139,6 +141,23 @@ public:
 	int64_t Timeout() const
 	{
 		return fJoinTimeout;
+	}
+
+	int64_t NextRescanDelay(int64_t now, bool linkActive) const
+	{
+		if (linkActive)
+			return -1;
+
+		if (fJoiningNetwork) {
+			int64_t elapsed = now > fJoinStarted ? now - fJoinStarted : 0;
+			if (elapsed < fJoinTimeout) {
+				int64_t remaining = fJoinTimeout - elapsed;
+				return remaining > kAutoJoinRescanMinDelay
+					? remaining : kAutoJoinRescanMinDelay;
+			}
+		}
+
+		return kAutoJoinRescanRetryDelay;
 	}
 
 private:

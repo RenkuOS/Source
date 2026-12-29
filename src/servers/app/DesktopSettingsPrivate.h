@@ -166,6 +166,7 @@ private:
 			appearance_mode		fAppearanceMode;
 			rgb_color			fAccentColor;
 			appearance_schedule	fAppearanceSchedule;
+	mutable	BLocker				fAppearanceLock;
 			BString				fControlLook;
 
 			server_read_only_memory& fShared;
