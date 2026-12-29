@@ -32,7 +32,7 @@ static bool commitment_grew(const char* tag) {
 	fprintf(stderr, "FAIL [%s] needed_memory %" B_PRIu64 " -> %" B_PRIu64 "\n", tag, sBefore.needed_memory, a.needed_memory);
 	return true;
 }
-#define FAIL_IF(c) do { if (c) return 1; } while (0)
+#define FAIL_IF(c) do { if (c) return fprintf(stderr, "FAIL at line %d\n", __LINE__), 1; } while (0)
 #define PAGE(b, p) ((b) + (p) * B_PAGE_SIZE)
 #define RW (PROT_READ | PROT_WRITE)
 #define MAP(n, p) static_cast<uint8_t*>(mmap(NULL, (n) * B_PAGE_SIZE, p, MAP_PRIVATE | MAP_ANON, -1, 0))
