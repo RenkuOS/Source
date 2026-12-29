@@ -41,6 +41,7 @@ static	void				_NotifyCallback(void *cookie, int32 status,
 		status_t			_Open();
 		status_t			_SetupDevice();
 		void				_CheckNotifications();
+		void				_EnableMulticast();
 		status_t			_ReadMACAddress(usb_device device, uint8 *buffer);
 
 		// state tracking
@@ -87,6 +88,7 @@ static	void				_NotifyCallback(void *cookie, int32 status,
 		bigtime_t			fOpenTime;
 		uint32				fDownstreamSpeed;
 		uint32				fUpstreamSpeed;
+		bool				fReceiveMulticast;
 };
 
 #endif //_USB_ECM_DEVICE_H_

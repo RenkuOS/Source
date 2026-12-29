@@ -16,6 +16,13 @@ static const uint32 kNotifyBufferSize = 64;
 // how long a device may take to report its link before one is assumed
 static const bigtime_t kLinkReportTimeout = 5000000;
 
+
+// SetEthernetPacketFilter bits (USB CDC ECM 1.2, table 8)
+#define ECM_FILTER_ALL_MULTICAST	0x02
+#define ECM_FILTER_DIRECTED			0x04
+#define ECM_FILTER_BROADCAST		0x08
+
+
 ECMDevice::ECMDevice(usb_device device)
 	:	fStatus(B_ERROR),
 		fOpen(false),
@@ -41,7 +48,8 @@ ECMDevice::ECMDevice(usb_device device)
 		fLinkReported(false),
 		fOpenTime(0),
 		fDownstreamSpeed(0),
-		fUpstreamSpeed(0)
+		fUpstreamSpeed(0),
+		fReceiveMulticast(false)
 {
 	const usb_device_descriptor *deviceDescriptor
 		= gUSBModule->get_device_descriptor(device);
@@ -205,6 +213,10 @@ ECMDevice::_Open()
 	}
 	atomic_add(&fInsideNotify, -1);
 
+	// switching the alternate settings may have reset the packet filter
+	if (fReceiveMulticast)
+		_EnableMulticast();
+
 	return B_OK;
 }
 
@@ -333,6 +345,16 @@ ECMDevice::Control(uint32 op, void *buffer, size_t length)
 
 		case ETHER_GETFRAMESIZE:
 			*(uint32 *)buffer = fMaxSegmentSize;
+			return B_OK;
+
+		case ETHER_ADDMULTI:
+			fReceiveMulticast = true;
+			_EnableMulticast();
+			return B_OK;
+
+		case ETHER_REMMULTI:
+			// The device keeps passing on all multicast packets; the stack
+			// drops those nobody asked for.
 			return B_OK;
 
 		case ETHER_SET_LINK_STATE_SEM:
@@ -581,6 +603,38 @@ ECMDevice::_CheckNotifications()
 		&& system_time() - fOpenTime > kLinkReportTimeout) {
 		fDownstreamSpeed = fUpstreamSpeed = 1000 * 1000 * 10; // 10Mbps
 		fHasConnection = true;
+	}
+
+	atomic_add(&fInsideNotify, -1);
+}
+
+
+void
+ECMDevice::_EnableMulticast()
+{
+	// Removed() waits for this as for the callback
+	atomic_add(&fInsideNotify, 1);
+
+	const usb_configuration_info *config
+		= fRemoved ? NULL : gUSBModule->get_configuration(fDevice);
+	if (config == NULL) {
+		atomic_add(&fInsideNotify, -1);
+		return;
+	}
+
+	uint8 interface = config->interface[fControlInterfaceIndex].active->descr
+		->interface_number;
+
+	// The request is optional. A device without it has no filter to change, so
+	// a failure is no reason to refuse the multicast group.
+	status_t result = gUSBModule->send_request(fDevice,
+		USB_REQTYPE_CLASS | USB_REQTYPE_INTERFACE_OUT,
+		USB_CDC_SET_ETHERNET_PACKET_FILTER,
+		ECM_FILTER_DIRECTED | ECM_FILTER_BROADCAST | ECM_FILTER_ALL_MULTICAST,
+		interface, 0, NULL, NULL);
+	if (result != B_OK) {
+		TRACE_ALWAYS("setting the packet filter failed: %s\n",
+			strerror(result));
 	}
 
 	atomic_add(&fInsideNotify, -1);
