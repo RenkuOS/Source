@@ -63,10 +63,6 @@ BluetoothRawDataPort* BluetoothRXPort;
 // forward declarations
 status_t HciPacketHandler(void* data, int32 code, size_t size);
 
-// the smallest ACL packet a controller takes on an LE link (Core 5.4,
-// Vol 4, Part E, 7.8.2)
-static const uint16 kMinimumLEPacket = 27;
-
 
 static bluetooth_device*
 FindDeviceByIDLocked(hci_id hid)
@@ -297,7 +293,7 @@ RegisterDriver(bt_hci_transport_hooks* hooks, bluetooth_device** _device)
 	device->supportedPacketTypes = (HCI_DM1 | HCI_DH1 | HCI_HV1);
 	device->linkMode = (HCI_LM_ACCEPT);
 	device->mtu = L2CAP_MTU_MINIMUM; // TODO: ensure specs min value
-	device->leMtu = kMinimumLEPacket;
+	device->leMtu = BT_LE_MINIMUM_PACKET;
 		// until LE Read Buffer Size tells
 
 	MutexLocker _(&sListLock);

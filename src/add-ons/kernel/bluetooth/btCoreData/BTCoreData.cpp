@@ -111,15 +111,17 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 			// of none going away: their channels must not wait for them
 			struct hci_ev_cmd_complete* data
 				= (struct hci_ev_cmd_complete*)(outgoingEvent + 1);
-			if (outgoingEvent->elen >= sizeof(*data) + 1
-				&& data->opcode == B_HOST_TO_LENDIAN_INT16(
+			if (outgoingEvent->elen < sizeof(*data) + 1)
+				break;
+			if (data->opcode == B_HOST_TO_LENDIAN_INT16(
 					PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET))
 				&& *(const uint8*)(data + 1) == BT_OK) {
 				RemoveConnections(ndev->index);
 			}
 
 			// the size of the ACL packets on LE links: status, length (2),
-			// count; a length of 0 shares the BR/EDR buffers
+			// count; a length of 0 shares the BR/EDR buffers, one no
+			// controller may have is ignored
 			uint16 opcode = B_LENDIAN_TO_HOST_INT16(data->opcode);
 			const uint8* reply = (const uint8*)(data + 1);
 			if ((opcode == PACK_OPCODE(OGF_LE_CONTROL, OCF_LE_READ_BUFFER_SIZE)
@@ -127,7 +129,9 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 						OCF_LE_READ_BUFFER_SIZE_V2))
 				&& outgoingEvent->elen >= sizeof(*data) + 4
 				&& reply[0] == BT_OK) {
-				ndev->leMtu = reply[1] | reply[2] << 8;
+				uint16 length = reply[1] | reply[2] << 8;
+				if (length == 0 || length >= BT_LE_MINIMUM_PACKET)
+					ndev->leMtu = length;
 				TRACE("%s: LE ACL packets of %u bytes\n", __func__,
 					ndev->leMtu);
 			}

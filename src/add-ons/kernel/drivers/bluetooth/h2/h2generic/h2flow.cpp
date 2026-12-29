@@ -28,6 +28,7 @@
 
 #include "h2debug.h"
 #include "h2upper.h"
+#include "h2util.h"
 
 
 static const uint16 kOpcodeReset = 0x0c03;
@@ -56,6 +57,9 @@ static const uint8 kEventUserPasskeyRequest = 0x34;
 static const uint8 kEventReturnLinkKeys = 0x15;
 static const uint8 kEventLinkKeyNotification = 0x18;
 static const uint8 kEventUserPasskeyNotification = 0x3b;
+static const uint8 kLESubeventLongTermKeyRequest = 0x05;
+static const uint8 kLESubeventReadLocalPublicKeyComplete = 0x08;
+static const uint8 kLESubeventGenerateDHKeyComplete = 0x09;
 
 // how long ACL data waits at most for a link to be secured: the controllers
 // between them answer in a second or two, a person typing a PIN or checking
@@ -76,11 +80,14 @@ link_by_handle(bt_usb_dev* bdev, uint16 handle)
 }
 
 
+/*!	The BR/EDR link to \a bdaddr: the events that name a link by its address
+	are about those, and a dual-mode device can have an LE link as well.
+*/
 static acl_link*
 link_by_address(bt_usb_dev* bdev, const uint8* bdaddr)
 {
 	for (int32 i = 0; i < ACL_FLOW_HANDLES; i++) {
-		if (bdev->aclLinks[i].used
+		if (bdev->aclLinks[i].used && !bdev->aclLinks[i].le
 			&& memcmp(bdev->aclLinks[i].bdaddr, bdaddr, 6) == 0)
 			return &bdev->aclLinks[i];
 	}
@@ -99,33 +106,13 @@ add_link(bt_usb_dev* bdev, uint16 handle, const uint8* bdaddr, bool le)
 	if (link == NULL)
 		return;
 	link->used = true;
+	link->id = ++bdev->lastLinkId;
 	link->handle = handle;
 	memcpy(link->bdaddr, bdaddr, 6);
 	link->holdUntil = 0;
 	link->signalingLeft = 0;
 	link->dropping = false;
 	link->le = le;
-}
-
-
-/*!	The room the ACL packets of \a handle take: the LE buffers when the
-	controller has its own for LE links (LE Read Buffer Size), the BR/EDR
-	ones otherwise, as for an LE link not in the table. Until LE Read Buffer
-	Size answers, an LE link gets one packet at a time of its own: its
-	buffers may be smaller than the BR/EDR ones. Its size goes to
-	\a maxPackets. Called with the flow lock held.
-*/
-static int32*
-credits_for(bt_usb_dev* bdev, uint16 handle, int32* maxPackets)
-{
-	acl_link* link = link_by_handle(bdev, handle);
-	if (link != NULL && link->le
-		&& (bdev->leMaxPackets > 0 || !bdev->leSizeKnown)) {
-		*maxPackets = bdev->leSizeKnown ? bdev->leMaxPackets : 1;
-		return &bdev->leCredits;
-	}
-	*maxPackets = bdev->aclMaxPackets;
-	return &bdev->aclCredits;
 }
 
 
@@ -153,10 +140,15 @@ release_link(bt_usb_dev* bdev, acl_link* link)
 
 
 static const uint16 kL2capSignalingChannel = 0x0001;
+// of LE links only: BR/EDR channels never have these numbers
+static const uint16 kL2capLESignalingChannel = 0x0005;
+static const uint16 kL2capSecurityManagerChannel = 0x0006;
 
 
 /*!	What an ACL packet carries: \a header holds its 4 bytes and the 4 of the
-	L2CAP header that follow in a first fragment.
+	L2CAP header that follow in a first fragment. The pairing of an LE link
+	counts as signaling: it must neither be dropped nor wait for another
+	link's.
 */
 static void
 packet_kind(const uint8* header, size_t length, uint16* handle, bool* start,
@@ -165,8 +157,11 @@ packet_kind(const uint8* header, size_t length, uint16* handle, bool* start,
 	*handle = (header[0] | header[1] << 8) & 0x0fff;
 	// packet boundary: 1 continues a fragmented one
 	*start = ((header[1] >> 4) & 0x3) != 0x1;
-	*signaling = *start && length >= 8
-		&& (header[6] | header[7] << 8) == kL2capSignalingChannel;
+	const uint16 channel = *start && length >= 8
+		? header[6] | header[7] << 8 : 0;
+	*signaling = channel == kL2capSignalingChannel
+		|| channel == kL2capLESignalingChannel
+		|| channel == kL2capSecurityManagerChannel;
 }
 
 
@@ -211,6 +206,44 @@ find_slot(bt_usb_dev* bdev, uint16 handle, bool create)
 }
 
 
+/*!	The room the ACL packets of \a handle take: where those in flight came
+	from, or else the LE one for an LE link, if the controller has one. An LE
+	link not in the table counts as a BR/EDR one. Called with the flow lock
+	held.
+*/
+static acl_pool*
+pool_for(bt_usb_dev* bdev, uint16 handle)
+{
+	acl_flow_slot* slot = find_slot(bdev, handle, false);
+	if (slot != NULL)
+		return slot->le ? &bdev->lePool : &bdev->aclPool;
+	acl_link* link = link_by_handle(bdev, handle);
+	return link != NULL && link->le && bdev->lePool.maxPackets > 0
+		? &bdev->lePool : &bdev->aclPool;
+}
+
+
+static bool
+has_room(const acl_pool* pool)
+{
+	return pool->maxPackets == 0 || pool->credits > 0;
+}
+
+
+/*!	Whether the link \a nbuf was queued for is gone, even if another one got
+	its handle since. Called with the flow lock held.
+*/
+static bool
+link_lost(bt_usb_dev* bdev, net_buffer* nbuf, uint16 handle)
+{
+	const uint32 id = nbuf->LINKFIELD;
+	if (id == 0)
+		return false;
+	acl_link* link = link_by_handle(bdev, handle);
+	return link == NULL || link->id != id;
+}
+
+
 static status_t
 acl_flow_thread(void* data)
 {
@@ -232,7 +265,13 @@ void
 acl_flow_init(bt_usb_dev* bdev)
 {
 	B_INITIALIZE_SPINLOCK(&bdev->aclFlowLock);
-	bdev->aclCredits = -1;
+	memset(&bdev->aclPool, 0, sizeof(bdev->aclPool));
+	memset(&bdev->lePool, 0, sizeof(bdev->lePool));
+	// the buffers of LE links can be fewer than the BR/EDR ones: one packet
+	// at a time until LE Read Buffer Size tells
+	bdev->lePool.credits = 1;
+	bdev->lePool.maxPackets = 1;
+	bdev->lastLinkId = 0;
 	bdev->aclInFlight = 0;
 	bdev->helperThreads = 0;
 	bdev->aclHoldUntil = 0;
@@ -243,19 +282,13 @@ acl_flow_init(bt_usb_dev* bdev)
 	bdev->eventPartLength = 0;
 	bdev->eventRxErrors = 0;
 	bdev->aclRxErrors = 0;
-	bdev->aclNoCreditsSince = 0;
-	bdev->aclStarvedTold = false;
 	memset(bdev->aclLinks, 0, sizeof(bdev->aclLinks));
 	bdev->aclSent = 0;
 	bdev->aclCompleted = 0;
 	bdev->aclQueued = 0;
 	bdev->aclToldAt = 0;
-	bdev->aclMaxPackets = 0;
 	bdev->aclMtu = 0;
 	bdev->aclReported = false;
-	bdev->leCredits = 1;
-	bdev->leMaxPackets = 0;
-	bdev->leSizeKnown = false;
 	memset(bdev->aclFlow, 0, sizeof(bdev->aclFlow));
 
 	bdev->txQuit = 0;
@@ -397,45 +430,25 @@ acl_flow_take(bt_usb_dev* bdev, net_buffer* nbuf)
 	bool start, signaling;
 	packet_kind(header, length, &handle, &start, &signaling);
 
-	bool starved = false;
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&bdev->aclFlowLock);
 
-	int32 maxPackets;
-	int32* credits = credits_for(bdev, handle, &maxPackets);
-	bool send = true;
-	if (*credits == 0 && maxPackets > 0
-		&& !bdev->aclStarvedTold
-		&& system_time() - bdev->aclNoCreditsSince > 5000000) {
-		// No Number Of Completed Packets for 5 s with the controller full.
-		// The room is not taken back: the controller still holds the
-		// packets (it retransmits them until the link supervision timeout
-		// when the device is gone), and sending more overran it -- the CSR
-		// then stalled every endpoint and dropped off the bus. The room of
-		// a link comes back with its Disconnection Complete, all of it
-		// with a Reset (the HCI flow control of the specification).
-		bdev->aclStarvedTold = true;
-		starved = true;
-	}
-	if (link_held(bdev, handle, start, signaling))
-		send = false;
-	else if (*credits == 0)
-		send = false;
-	else if (*credits > 0) {
-		acl_flow_slot* slot = find_slot(bdev, handle, true);
-		if (slot == NULL) {
-			// more links than slots: count it against no handle
-			(*credits)--;
-		} else {
-			(*credits)--;
-			slot->pending++;
-		}
-		if (*credits == 0) {
-			bdev->aclNoCreditsSince = system_time();
-			bdev->aclStarvedTold = false;
-		}
-	}
+	acl_pool* pool = pool_for(bdev, handle);
+	const bool send = has_room(pool) && !link_lost(bdev, nbuf, handle)
+		&& !link_held(bdev, handle, start, signaling);
 	if (send) {
+		pool->credits--;
+		acl_flow_slot* slot = find_slot(bdev, handle, true);
+		// more links than slots: counted against no handle
+		if (slot != NULL) {
+			slot->pending++;
+			slot->le = pool == &bdev->lePool;
+		}
+		if (pool->credits <= 0) {
+			pool->noCreditsSince = system_time();
+			pool->starvedTold = false;
+		}
+
 		// how much of a signaling packet its fragments still carry
 		acl_link* link = link_by_handle(bdev, handle);
 		if (link != NULL) {
@@ -451,10 +464,59 @@ acl_flow_take(bt_usb_dev* bdev, net_buffer* nbuf)
 
 	release_spinlock(&bdev->aclFlowLock);
 	restore_interrupts(state);
+	return send;
+}
+
+
+bool
+acl_flow_no_room(bt_usb_dev* bdev, uint16 handle, bool* _none)
+{
+	bool starved = false;
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
+
+	acl_pool* pool = pool_for(bdev, handle);
+	const bool noRoom = !has_room(pool);
+	if (noRoom && !pool->starvedTold
+		&& system_time() - pool->noCreditsSince > 5000000) {
+		// No Number Of Completed Packets for 5 s with the controller full.
+		// The room is not taken back: the controller still holds the
+		// packets (it retransmits them until the link supervision timeout
+		// when the device is gone), and sending more overran it -- the CSR
+		// then stalled every endpoint and dropped off the bus. The room of
+		// a link comes back with its Disconnection Complete, all of it
+		// with a Reset (the HCI flow control of the specification).
+		pool->starvedTold = true;
+		starved = true;
+	}
+
+	// the LE room counts only with an LE link to use it: without one, a full
+	// controller would have the whole queue looked through for nothing
+	*_none = !has_room(&bdev->aclPool);
+	for (int32 i = 0; *_none && i < ACL_FLOW_HANDLES; i++) {
+		acl_link& link = bdev->aclLinks[i];
+		if (link.used && link.le && has_room(pool_for(bdev, link.handle)))
+			*_none = false;
+	}
+
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
 
 	if (starved)
 		ERROR("ACL credits not returned for 5 s, waiting for the link\n");
-	return send;
+	return noRoom;
+}
+
+
+bool
+acl_flow_lost(bt_usb_dev* bdev, net_buffer* nbuf, uint16 handle)
+{
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
+	bool lost = link_lost(bdev, nbuf, handle);
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
+	return lost;
 }
 
 
@@ -505,6 +567,7 @@ acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf, int32* _left)
 bool
 acl_flow_drops(bt_usb_dev* bdev, net_buffer* nbuf, bool full)
 {
+	nbuf->LINKFIELD = 0;
 	uint8 header[8];
 	size_t length = min_c(sizeof(header), nbuf->size);
 	if (length < 4 || nb->read(nbuf, 0, header, length) != B_OK)
@@ -516,6 +579,8 @@ acl_flow_drops(bt_usb_dev* bdev, net_buffer* nbuf, bool full)
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&bdev->aclFlowLock);
 	acl_link* link = link_by_handle(bdev, handle);
+	if (link != NULL)
+		nbuf->LINKFIELD = link->id;
 	bool drop;
 	if (start) {
 		drop = full && !signaling;
@@ -561,19 +626,47 @@ acl_flow_give_back(bt_usb_dev* bdev, net_buffer* nbuf)
 
 	cpu_status state = disable_interrupts();
 	acquire_spinlock(&bdev->aclFlowLock);
-	int32 maxPackets;
-	int32* credits = credits_for(bdev, handle, &maxPackets);
-	if (*credits >= 0) {
+	// the room of a link that went away came back with it
+	if (!link_lost(bdev, nbuf, handle)) {
+		acl_pool* pool = pool_for(bdev, handle);
 		acl_flow_slot* slot = find_slot(bdev, handle, false);
 		if (slot != NULL && slot->pending > 0)
 			slot->pending--;
 		// a packet the controller refused halfway may have been counted as
 		// completed as well: never more room than the controller has
-		if (*credits < maxPackets)
-			(*credits)++;
+		if (pool->credits < pool->maxPackets)
+			pool->credits++;
 	}
 	release_spinlock(&bdev->aclFlowLock);
 	restore_interrupts(state);
+}
+
+
+/*!	The pairing of an LE link sends its keys on the Security Manager channel:
+	only the headers of those packets are shown. A continuing fragment does not
+	tell its channel, so of those the data is shown on BR/EDR links only.
+*/
+size_t
+acl_flow_shown(bt_usb_dev* bdev, const uint8* packet, size_t length)
+{
+	if (length < 4)
+		return length;
+	uint16 handle;
+	bool start, signaling;
+	packet_kind(packet, length, &handle, &start, &signaling);
+	if (start) {
+		return length >= 8
+				&& (packet[6] | packet[7] << 8) == kL2capSecurityManagerChannel
+			? 8 : length;
+	}
+
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&bdev->aclFlowLock);
+	acl_link* link = link_by_handle(bdev, handle);
+	bool show = link != NULL && !link->le;
+	release_spinlock(&bdev->aclFlowLock);
+	restore_interrupts(state);
+	return show ? length : 4;
 }
 
 
@@ -650,7 +743,12 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 			if (event[0] == kEventLinkKeyNotification
 				|| event[0] == kEventUserPasskeyNotification)
 				shown = 6;
-			else if (event[0] == kEventReturnLinkKeys)
+			else if (event[0] == kEventReturnLinkKeys
+				|| (event[0] == kEventLEMeta && size > 0
+					&& (parameters[0] == kLESubeventLongTermKeyRequest
+						|| parameters[0]
+							== kLESubeventReadLocalPublicKeyComplete
+						|| parameters[0] == kLESubeventGenerateDHKeyComplete)))
 				shown = 1;
 			for (uint8 i = 0; i < size && i < shown; i++) {
 				used += snprintf(line + used, sizeof(line) - used, " %02x",
@@ -777,12 +875,12 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 				// status, ACL MTU (2), SCO MTU (1), ACL packets (2)
 				uint16 size = reply[1] | reply[2] << 8;
 				int32 packets = reply[4] | reply[5] << 8;
-				// asked again (the preferences do) while packets are in
-				// flight: the credits stay as they are
-				if (packets > 0 && packets != bdev->aclMaxPackets) {
-					bdev->aclMaxPackets = packets;
-					bdev->aclCredits = packets;
-					memset(bdev->aclFlow, 0, sizeof(bdev->aclFlow));
+				// what is in flight stays counted: asked again (the
+				// preferences do), the credits stay as they are
+				if (packets > 0 && packets != bdev->aclPool.maxPackets) {
+					bdev->aclPool.credits
+						+= packets - bdev->aclPool.maxPackets;
+					bdev->aclPool.maxPackets = packets;
 					freed = true;
 				}
 				// the stack cuts the L2CAP packets at this size: it stayed at
@@ -799,15 +897,19 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 				// the LE links share the BR/EDR buffers
 				uint16 length = reply[1] | reply[2] << 8;
 				int32 packets = length != 0 ? reply[3] : 0;
-				if (!bdev->leSizeKnown || packets != bdev->leMaxPackets) {
-					// the packet sent with the one credit before may still
-					// be in the controller
-					int32 inFlight = bdev->leSizeKnown
-						? bdev->leMaxPackets - bdev->leCredits
-						: 1 - bdev->leCredits;
-					bdev->leMaxPackets = packets;
-					bdev->leCredits = max_c(packets - inFlight, 0);
-					bdev->leSizeKnown = true;
+				if (packets != bdev->lePool.maxPackets) {
+					bdev->lePool.credits += packets - bdev->lePool.maxPackets;
+					bdev->lePool.maxPackets = packets;
+					// shared: what is in flight is in the BR/EDR buffers
+					for (int32 i = 0; packets == 0 && i < ACL_FLOW_HANDLES;
+							i++) {
+						acl_flow_slot& slot = bdev->aclFlow[i];
+						if (slot.pending > 0 && slot.le) {
+							bdev->aclPool.credits -= slot.pending;
+							bdev->lePool.credits += slot.pending;
+							slot.le = false;
+						}
+					}
 					leReported = true;
 					freed = true;
 				}
@@ -815,11 +917,9 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 				// no links any more
 				memset(bdev->aclLinks, 0, sizeof(bdev->aclLinks));
 				bdev->aclHoldUntil = 0;
-				bdev->leCredits = bdev->leSizeKnown ? bdev->leMaxPackets : 1;
-			}
-			if (opcode == kOpcodeReset && bdev->aclMaxPackets > 0) {
 				// the controller forgot what it held
-				bdev->aclCredits = bdev->aclMaxPackets;
+				bdev->aclPool.credits = bdev->aclPool.maxPackets;
+				bdev->lePool.credits = bdev->lePool.maxPackets;
 				memset(bdev->aclFlow, 0, sizeof(bdev->aclFlow));
 				freed = true;
 			}
@@ -837,11 +937,8 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 				const uint8* entry = parameters + 1 + 4 * i;
 				uint16 handle = (entry[0] | entry[1] << 8) & 0x0fff;
 				int32 count = entry[2] | entry[3] << 8;
-				int32 maxPackets;
-				int32* credits = credits_for(bdev, handle, &maxPackets);
-				if (*credits < 0)
-					continue;
-				*credits = min_c(*credits + count, maxPackets);
+				acl_pool* pool = pool_for(bdev, handle);
+				pool->credits = min_c(pool->credits + count, pool->maxPackets);
 				bdev->aclCompleted += count;
 				acl_flow_slot* slot = find_slot(bdev, handle, false);
 				if (slot != NULL)
@@ -857,22 +954,21 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 				break;
 			uint16 handle = (parameters[1] | parameters[2] << 8) & 0x0fff;
 			// which room, while the link is still known
-			int32 maxPackets;
-			int32* credits = credits_for(bdev, handle, &maxPackets);
+			acl_pool* pool = pool_for(bdev, handle);
 			acl_link* link = link_by_handle(bdev, handle);
 			release_link(bdev, link);
 			if (link != NULL)
 				link->used = false;
 			// the packets of a link that went away are not counted as
 			// completed: their room is free all the same
-			if (*credits < 0)
-				break;
 			acl_flow_slot* slot = find_slot(bdev, handle, false);
 			if (slot != NULL) {
-				*credits = min_c(*credits + slot->pending, maxPackets);
+				pool->credits = min_c(pool->credits + slot->pending,
+					pool->maxPackets);
 				slot->pending = 0;
-				freed = true;
 			}
+			// the thread drops the packets still queued for it
+			freed = true;
 			break;
 		}
 	}
@@ -886,18 +982,19 @@ acl_flow_one_event(bt_usb_dev* bdev, const uint8* event)
 		dprintf("h2generic: ACL sent %" B_PRId32 ", completed %" B_PRId32
 			", queued %" B_PRId32 ", credits %" B_PRId32 ", hold %s\n",
 			bdev->aclSent, bdev->aclCompleted, bdev->aclQueued,
-			bdev->aclCredits, bdev->aclHoldUntil > system_time() ? "on" : "off");
+			bdev->aclPool.credits,
+			bdev->aclHoldUntil > system_time() ? "on" : "off");
 	}
 
 	if (bdev->aclReported) {
 		bdev->aclReported = false;
 		dprintf("h2generic: the controller takes %" B_PRId32 " ACL packets of "
-			"%u bytes\n", bdev->aclMaxPackets, bdev->aclMtu);
+			"%u bytes\n", bdev->aclPool.maxPackets, bdev->aclMtu);
 	}
 	if (leReported) {
 		dprintf("h2generic: the controller takes %" B_PRId32 " ACL packets "
-			"on LE links%s\n", bdev->leMaxPackets,
-			bdev->leMaxPackets == 0 ? " in the BR/EDR buffers" : "");
+			"on LE links%s\n", bdev->lePool.maxPackets,
+			bdev->lePool.maxPackets == 0 ? " in the BR/EDR buffers" : "");
 	}
 
 	// the packets that waited for room, from the thread: this is the

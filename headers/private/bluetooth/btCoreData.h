@@ -36,6 +36,10 @@ typedef enum _connection_status {
 // link (LE Connection Complete) this one, which is not an HCI value
 #define BT_LE_LINK	0x10
 
+// the smallest ACL packet a controller takes on an LE link (Core 5.4,
+// Vol 4, Part E, 7.8.2)
+#define BT_LE_MINIMUM_PACKET	27
+
 
 #ifdef __cplusplus
 
@@ -103,6 +107,8 @@ struct bluetooth_core_data_module_info {
 	// status_t				(*RemoveConnection)(bdaddr_t destination, hci_id hid);
 	status_t				(*RemoveConnection)(uint16 handle, hci_id hid);
 
+	// RouteConnection() and ConnectionByDestination() find BR/EDR links only:
+	// a dual-mode device can have an LE link with the same address
 	hci_id					(*RouteConnection)(const bdaddr_t& destination);
 
 	struct HciConnection*	(*ConnectionByHandle)(uint16 handle, hci_id hid);

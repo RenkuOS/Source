@@ -214,10 +214,12 @@ l2cap_get_mtu(net_protocol* protocol, const struct sockaddr* address)
 static HciConnection*
 connection_for(net_buffer* buffer)
 {
-	const sockaddr_l2cap* l2capAddr = (sockaddr_l2cap*)buffer->source;
+	// by the handle of the link (buffer->type, set by hci and btCoreData),
+	// not by the address: a dual-mode device can have an LE and a BR/EDR
+	// link to the same address
 	const sockaddr_dl* interfaceAddr = (sockaddr_dl*)buffer->interface_address->local;
-	struct HciConnection* connection = btCoreData->ConnectionByDestination(
-		l2capAddr->l2cap_bdaddr, interfaceAddr->sdl_index);
+	struct HciConnection* connection = btCoreData->ConnectionByHandle(
+		(uint16)buffer->type, interfaceAddr->sdl_index);
 	buffer->interface_address = NULL;
 		// This isn't a real interface_address; it could confuse the buffer module.
 		// FIXME: We probably should have an alternate interface for passing along data.

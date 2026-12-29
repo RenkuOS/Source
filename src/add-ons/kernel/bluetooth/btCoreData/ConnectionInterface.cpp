@@ -202,6 +202,7 @@ DisconnectL2capEndpoints(HciConnection* conn)
 	source.l2cap_bdaddr = conn->destination;
 	error->source = (struct sockaddr*)&source;
 	error->interface_address = &conn->interface_address;
+	error->type = conn->handle;
 	status = L2cap->error_received(B_NET_ERROR_UNREACH_HOST, NULL, error);
 	if (status != B_OK) {
 		error->interface_address = NULL;
@@ -224,7 +225,8 @@ RouteConnection(const bdaddr_t& destination)
 	while (iterator.HasNext()) {
 
 		conn = iterator.Next();
-		if (bdaddrUtils::Compare(conn->destination, destination)) {
+		if (conn->type != BT_LE_LINK
+			&& bdaddrUtils::Compare(conn->destination, destination)) {
 			return conn->Hid;
 		}
 	}
@@ -284,7 +286,7 @@ ConnectionByDestination(const bdaddr_t& destination, hci_id hid)
 	while (iterator.HasNext()) {
 
 		HciConnection* conn = iterator.Next();
-		if (conn->Hid == hid
+		if (conn->Hid == hid && conn->type != BT_LE_LINK
 			&& bdaddrUtils::Compare(conn->destination, destination)) {
 			return conn;
 		}
