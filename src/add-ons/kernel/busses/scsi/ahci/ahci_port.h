@@ -53,6 +53,7 @@ private:
 	void		ExecuteSataRequest(sata_request *request, bool isWrite = false,
 					bool locked = false);
 	void		InitRegisters();
+	void		_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData);
 
 	void		ResetDevice();
 	status_t	PortReset();
@@ -95,6 +96,8 @@ private:
 	bool							fError;
 	bool							fTrimSupported;
 	bool							fTrimReturnsZeros;
+	int32							fAlpmConfigured;
+	int32							fAlpmActive;
 	uint32							fMaxTrimRangeBlocks;
 
 	volatile fis *					fFIS;
