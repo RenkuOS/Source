@@ -1,4 +1,4 @@
-/* Copyright 2026, Haiku, Inc. Distributed under the terms of the MIT License. */
+/* Copyright 2026, Haiku, Inc. SPDX-License-Identifier: MIT */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
