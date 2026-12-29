@@ -40,6 +40,7 @@ All rights reserved.
 #include <strings.h>
 
 #include <Application.h>
+#include <Bitmap.h>
 #include <Collator.h>
 #include <ControlLook.h>
 #include <Debug.h>
@@ -219,6 +220,19 @@ TTeamMenu::MessageReceived(BMessage* message)
 				RemoveItem(itemIndex);
 				delete item;
 			}
+			break;
+		}
+
+		case B_SOME_APP_LAUNCHED:
+		{
+			// The menu is filled when it opens, so a launch while it is open
+			// isn't shown; free the copies TBarApp sent us.
+			BList* teams = NULL;
+			if (message->FindPointer("teams", (void**)&teams) == B_OK)
+				delete teams;
+			BBitmap* icon = NULL;
+			if (message->FindPointer("icon", (void**)&icon) == B_OK)
+				delete icon;
 			break;
 		}
 
