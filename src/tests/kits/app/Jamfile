@@ -141,6 +141,9 @@ SimpleTest ClipboardCommitTest : ClipboardCommitTest.cpp : be ;
 
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
 
+SimpleTest LinkReceiverTest : LinkReceiverTest.cpp : be ;
+SourceHdrs LinkReceiverTest.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;
+
 SimpleTest KeyTest : KeyTest.cpp : be ;
 
 SimpleTest DanoMessageTest :
