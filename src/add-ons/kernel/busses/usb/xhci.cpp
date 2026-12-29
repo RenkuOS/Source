@@ -1629,6 +1629,8 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 			endpoint->used, pipe, pipe->EndpointAddress());
 	}
 
+	// The finisher thread may be recovering this endpoint from a halt.
+	MutexLocker resyncLocker(endpoint->resyncLock);
 	MutexLocker endpointLocker(endpoint->lock);
 
 	// Calling the callbacks while holding the endpoint lock could potentially
@@ -1705,6 +1707,7 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	}
 
 	endpointLocker.Unlock();
+	resyncLocker.Unlock();
 
 	for (int32 i = 0; i < transfersCount; i++) {
 		// If the transfer is canceled by force, the one causing the
@@ -2232,6 +2235,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	xhci_endpoint* endpoint0 = &device->endpoints[0];
 	mutex_init(&endpoint0->lock, "xhci endpoint lock");
+	mutex_init(&endpoint0->resyncLock, "xhci endpoint resync");
 	endpoint0->device = device;
 	endpoint0->id = 0;
 	endpoint0->status = 0;
@@ -2495,6 +2499,7 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 
 		xhci_endpoint* endpoint = &device->endpoints[id];
 		mutex_init(&endpoint->lock, "xhci endpoint lock");
+		mutex_init(&endpoint->resyncLock, "xhci endpoint resync");
 		MutexLocker endpointLocker(endpoint->lock);
 
 		endpoint->device = device;
@@ -2549,6 +2554,7 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 				strerror(status));
 			endpointLocker.Unlock();
 			mutex_destroy(&endpoint->lock);
+			mutex_destroy(&endpoint->resyncLock);
 			memset((void*)endpoint, 0, sizeof(xhci_endpoint));
 			return status;
 		}
@@ -2602,6 +2608,7 @@ XHCI::_RemoveEndpointForPipe(Pipe *pipe)
 			FreeDescriptor(td);
 
 		mutex_destroy(&endpoint->lock);
+		mutex_destroy(&endpoint->resyncLock);
 		memset((void*)endpoint, 0, sizeof(xhci_endpoint));
 
 		_WriteContext(&device->input_ctx->input.dropFlags, (1 << epNumber));
@@ -3711,9 +3718,6 @@ XHCI::QueueEndpointRecovery(xhci_endpoint* endpoint)
 void
 XHCI::PurgeEndpointRecovery(xhci_endpoint* endpoint)
 {
-	if (fRecoveryThread < 0)
-		return;
-
 	mutex_lock(&fRecoveryLock);
 	endpoint->tearingDown = true;
 
@@ -3741,6 +3745,9 @@ XHCI::PurgeEndpointRecovery(xhci_endpoint* endpoint)
 	// it checks tearingDown under this lock, so this waits out one in flight.
 	mutex_lock(&fRecoveryCommandLock);
 	mutex_unlock(&fRecoveryCommandLock);
+	// The same for a CancelQueuedTransfers() that is still running.
+	mutex_lock(&endpoint->resyncLock);
+	mutex_unlock(&endpoint->resyncLock);
 }
 
 
@@ -3822,6 +3829,7 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 		return B_NO_INIT;
 
 	MutexLocker recoveryLocker(fRecoveryCommandLock);
+	MutexLocker resyncLocker(endpoint->resyncLock);
 	MutexLocker endpointLocker(endpoint->lock);
 
 	*transfersCount = 0;
@@ -4121,10 +4129,13 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	// PurgeEndpointRecovery() takes this lock after it set tearingDown, so
 	// the endpoint and its device stay while the commands run.
 	MutexLocker recoveryLocker(fRecoveryCommandLock);
-	MutexLocker endpointLocker(endpoint->lock);
 	xhci_device* device = endpoint->device;
-	if (device == NULL || endpoint->tearingDown
-			|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
+	if (device == NULL || endpoint->tearingDown)
+		return;
+
+	MutexLocker resyncLocker(endpoint->resyncLock);
+	MutexLocker endpointLocker(endpoint->lock);
+	if (_GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
 		return;
 	// The Link TRB at the end of the halted TD returns to its Event Data TRB
 	// on the ring; _LinkDescriptorForPipe() put the next TD right after that.
