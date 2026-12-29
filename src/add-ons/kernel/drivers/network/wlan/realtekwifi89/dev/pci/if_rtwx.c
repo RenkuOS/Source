@@ -1321,11 +1321,13 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 	struct ieee80211_rxinfo rxi;
 	const struct ieee80211_frame* wh
 		= mtod(m, const struct ieee80211_frame*);
+	bool beacon = false;
 
 	if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT) {
 		uint8_t subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
 		if (subtype == IEEE80211_FC0_SUBTYPE_BEACON
 			|| subtype == IEEE80211_FC0_SUBTYPE_PROBE_RESP) {
+			beacon = true;
 			sc->sc_stats.beacons++;
 			if (sc->sc_associated
 				&& IEEE80211_ADDR_EQ(wh->i_addr3, sc->sc_vif.bssid))
@@ -1334,6 +1336,17 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 			if (sc->sc_scanning && sc->sc_scan_beacons[channel] < UINT16_MAX)
 				sc->sc_scan_beacons[channel]++;
 		}
+	}
+	if (sc->sc_associated && !beacon && !IEEE80211_IS_MULTICAST(wh->i_addr1)
+		&& !IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr)) {
+		// The promiscuous filter lets these through. mac80211 drops them
+		// (ieee80211_accept_frame()); net80211 relies on the hardware's
+		// address filter: a deauthentication of another station would end
+		// our link, its data or BlockAckReq move our reorder window.
+		// rtwx_rx_wifi() made sure that address 1 is in the frame.
+		sc->sc_stats.rx_not_to_us++;
+		m_freem(m);
+		return;
 	}
 	uint8_t type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
 	if (type == IEEE80211_FC0_TYPE_CTL
@@ -1349,13 +1362,6 @@ rtwx_rx_deliver(struct rtwx_softc* sc, struct mbuf* m, int rssi,
 	} else if (type == IEEE80211_FC0_TYPE_DATA && sc->sc_associated) {
 		if (IEEE80211_IS_MULTICAST(wh->i_addr1)) {
 			// group traffic, not counted per TID
-		} else if (!IEEE80211_ADDR_EQ(wh->i_addr1, ic->ic_myaddr)) {
-			// mac80211 drops these (ieee80211_accept_frame()); net80211
-			// relies on the hardware's address filter, and such a frame
-			// would move the reorder window of our own traffic
-			sc->sc_stats.rx_not_to_us++;
-			m_freem(m);
-			return;
 		} else if (ieee80211_has_qos(wh)) {
 			// TIDs 8-15 (TSPEC) are not used without admission control
 			uint8_t tid = ieee80211_get_qos(wh) & IEEE80211_QOS_TID;

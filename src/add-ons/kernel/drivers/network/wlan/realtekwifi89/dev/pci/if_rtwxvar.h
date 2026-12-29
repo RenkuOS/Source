@@ -221,7 +221,7 @@ struct rtwx_stats {
 	uint32_t			rx_nonqos;		// non-QoS data frames to us
 	uint32_t			rx_hwdec;		// frames the hardware decrypted
 	uint32_t			rx_bar;			// BlockAckReq frames
-	uint32_t			rx_not_to_us;	// unicast data for another address
+	uint32_t			rx_not_to_us;	// unicast frames for another address
 	uint32_t			rx_nombuf;		// frames without an mbuf (in dropped)
 	uint32_t			rxq_poll_cap;	// interrupts that left RXQ buffers
 	// unhandled C2Hs by type (category << 14 | class << 8 | function), the

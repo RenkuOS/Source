@@ -792,7 +792,7 @@ rtwx_cfo_init(struct rtwx_softc* sc)
 void
 rtwx_cfo_sample(struct rtwx_softc* sc, int16_t cfo)
 {
-	if (!sc->sc_cfo.enabled)
+	if (!sc->sc_cfo.enabled || !rtwx_settings.cfo_track)
 		return;
 	sc->sc_cfo.tail += cfo;
 	sc->sc_cfo.count++;
