@@ -1719,7 +1719,9 @@ arch_cpu_init_post_vm(kernel_args* args)
 				arch_altcodepatch_replace(ALTCODEPATCH_TAG_CLEAR_FPU,
 					&_vzeroall, 3);
 			} else {
-				// Otherwise, use XRSTOR to reset every supported state.
+				// Otherwise, clear the vector registers with VZEROALL and
+				// XRSTOR only the state components after AVX, so the
+				// callee-saved x87 control word and MXCSR stay as they are.
 				arch_altcodepatch_replace(ALTCODEPATCH_TAG_CLEAR_FPU,
 					&_xrstor_initial, 24);
 			}

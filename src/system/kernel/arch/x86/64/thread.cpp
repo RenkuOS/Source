@@ -748,6 +748,20 @@ arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	frame.sp = stackTop;
 	frame.ss = USER_DATA_SELECTOR;
 
+	// A new program starts with the default x87 control word and MXCSR.
+	// exec() reuses this thread, which may have changed them, and a child
+	// created by fork() has its parent's. fork() children do not come
+	// through here: they return through arch_restore_fork_frame(), which
+	// restores the parent's values.
+	// FNINIT, not FLDCW: FLDCW first raises an x87 exception that is still
+	// pending, and exec() stays on the same thread, so a program that
+	// unmasked an exception and left one pending would cause an #MF in the
+	// kernel. FNINIT sets the control word to 0x037f, clears pending
+	// exceptions and resets the x87 registers.
+	const uint32 initialMxcsr = 0x1f80;
+	asm volatile("fninit");
+	asm volatile("ldmxcsr %0" : : "m" (initialMxcsr));
+
 	// Return to userland. Never returns.
 	x86_initial_return_to_userland(thread, &frame);
 
@@ -817,8 +831,21 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 		memcpy((void*)&signalFrameData->context.uc_mcontext.fpu, frame->fpu,
 			userFPUSaveLength);
 	} else {
-		memcpy((void*)&signalFrameData->context.uc_mcontext.fpu,
-			gInitialState.user_fpu_state, userFPUSaveLength);
+		// The user's FPU state isn't saved in a syscall frame, so use the
+		// initial one. Except for the x87 control word and MXCSR, which are
+		// callee-saved and so still the user's.
+		savefpu& fpu = signalFrameData->context.uc_mcontext.fpu;
+		memcpy((void*)&fpu, gInitialState.user_fpu_state, userFPUSaveLength);
+		asm volatile("fnstcw %0" : "=m" (fpu.fp_fxsave.control));
+		asm volatile("stmxcsr %0" : "=m" (fpu.fp_fxsave.mxcsr));
+		// XSAVEC may clear a component's bit in xstate_bv when that
+		// component is in its initial state, and gInitialState was saved
+		// right after FNINIT. XRSTOR ignores a component whose bit is
+		// clear and loads its initial state, which would drop the control
+		// word and MXCSR stored above. Mark x87 and SSE as present.
+		if (gHasXsave && userFPUSaveLength > offsetof(savefpu, fp_xstate)) {
+			fpu.fp_xstate.bv |= 0x3;
+		}
 	}
 
 	signalFrameData->context.uc_mcontext.fpu.fp_fxsave.fault_address = x86_read_cr2();
