@@ -4,6 +4,8 @@ UsePrivateHeaders kernel ;
 UsePrivateHeaders shared storage ;
 UsePrivateHeaders file_systems ;
 
+# exfat_host.cpp is not built here: it is a test program for the build host, that
+# runs exfat_update.cpp on a disk image, see the comment in it.
 KernelAddon exfat :
 	DataStream.cpp
 	DeviceOpener.cpp
@@ -12,6 +14,12 @@ KernelAddon exfat :
 	kernel_interface.cpp
 	Utility.cpp
 	Volume.cpp
+	# SPDX-SnippetBegin
+	# SPDX-SnippetCopyrightText: 2026 R5OS Contributors
+	# SPDX-License-Identifier: MIT
+	exfat_update.cpp
+	exfat_vfs.cpp
+	# SPDX-SnippetEnd
 ;
 
 SEARCH on [ FGristFiles DeviceOpener.cpp ]
