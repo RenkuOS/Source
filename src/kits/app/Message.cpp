@@ -1157,16 +1157,13 @@ BMessage::Flatten(BDataIO* stream, ssize_t* _size) const
 	eachother.
 	Therefore instead of flattening into a buffer, we copy the message data
 	into an area, put this information into the message header and only push
-	this through the port. The receiving looper then builds a BMessage from
-	the header, that only references the data in the area (not copying it),
-	allowing read only access to it.
-	Only if write access is necessary the message will be copyed from the area
-	to its own buffers (like in the unflatten step before).
-	The double copying is reduced to a single copy in most cases and we safe
-	the slower route of moving the data through a port.
-	Additionally we save us the reference counting with the use of areas that
-	are reference counted internally. So we don't have to worry about leaving
-	an area behind or deleting one that is still in use.
+	this through the port. The area is transferred to the receiving team.
+	The receiver always copies the fields and data from the area to its own
+	buffers right away in Unflatten(), before checking them, and deletes the
+	area. It can't use the area in place: transfer_area() doesn't remove
+	clones of the area the sender may have made before, so the sender could
+	still change the message after it was checked.
+	This still saves the slower route of moving the data through a port.
 */
 
 status_t
@@ -1529,6 +1526,14 @@ BMessage::Unflatten(BDataIO* stream)
 	if ((fHeader->flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
 		&& fHeader->message_area >= 0) {
 		status_t result = _Reference();
+		if (result == B_OK && fHeader->message_area >= 0) {
+			// The sender may still have the area mapped writable, through a
+			// clone it made before transferring it: copy the data, so that
+			// it can't change after it was checked.
+			result = _CopyForWrite();
+			if (result != B_OK)
+				_Dereference();
+		}
 		if (result != B_OK) {
 			_InitHeader();
 			return result;
