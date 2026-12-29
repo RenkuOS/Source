@@ -83,6 +83,7 @@ struct test_block {
 
 	bool	read;
 	bool	written;
+	int32	on_disk;
 	bool	present;
 };
 
@@ -156,6 +157,7 @@ block_cache_write_pos(int fd, off_t offset, const void* buffer, size_t size)
 	int32 index = offset / gBlockSize;
 
 	gBlocks[index].written = true;
+	gBlocks[index].on_disk = *(const int32*)buffer;
 	if (!gBlocks[index].write)
 		error(__LINE__, "Block %ld should not be written!\n", index);
 
@@ -519,6 +521,124 @@ test_abort_sub_transaction()
 }
 
 
+/*!	Changes block 1 in a transaction that is ended, but not written back yet.
+	Then starts a new transaction that changes block 0, and changes block 1 in a
+	sub transaction of it that is aborted.
+	Returns the ID of the new transaction.
+*/
+int32
+basic_test_abort_sub_pending()
+{
+	int32 id = cache_start_transaction(gCache);
+
+	gBlocks[1].present = true;
+	gBlocks[1].read = true;
+	gBlocks[1].is_dirty = true;
+	gBlocks[1].current |= BLOCK_CHANGED_IN_PREVIOUS;
+
+	void* block = block_cache_get_writable(gCache, 1, id);
+	or_block(block, BLOCK_CHANGED_IN_PREVIOUS);
+	block_cache_put(gCache, 1);
+
+	cache_end_transaction(gCache, id, NULL, NULL);
+	TEST_BLOCKS(0, 2);
+
+	id = cache_start_transaction(gCache);
+
+	gBlocks[0].present = true;
+	gBlocks[0].read = true;
+	gBlocks[0].is_dirty = true;
+	gBlocks[0].original = gBlocks[0].current;
+	gBlocks[0].current |= BLOCK_CHANGED_IN_MAIN;
+
+	block = block_cache_get_writable(gCache, 0, id);
+	or_block(block, BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 0);
+
+	cache_start_sub_transaction(gCache, id);
+	gBlocks[0].parent = gBlocks[0].current;
+
+	block = block_cache_get_writable(gCache, 1, id);
+	or_block(block, BLOCK_CHANGED_IN_SUB);
+	block_cache_put(gCache, 1);
+
+	TEST_TRANSACTION(id, 2, 1, 1);
+	cache_abort_sub_transaction(gCache, id);
+	TEST_TRANSACTION(id, 1, 1, 0);
+
+	return id;
+}
+
+
+void
+test_abort_sub_pending_written()
+{
+	start_test("Abort sub, block pending from previous");
+
+	int32 id = basic_test_abort_sub_pending();
+	int32 changedInPrevious = gBlocks[1].current;
+
+	// Block 1 is only part of the previous transaction again, and must not
+	// have any original data left
+	TEST_BLOCKS(0, 2);
+
+	gBlocks[0].write = true;
+	gBlocks[0].is_dirty = false;
+	gBlocks[1].write = true;
+	gBlocks[1].is_dirty = false;
+	cache_end_transaction(gCache, id, NULL, NULL);
+	cache_sync_transaction(gCache, id);
+	TEST_BLOCKS(0, 2);
+	TEST_ASSERT(gBlocks[1].on_disk == changedInPrevious);
+}
+
+
+void
+test_abort_sub_pending_changed()
+{
+	start_test("Abort sub, block pending from previous, changed again");
+
+	int32 id = basic_test_abort_sub_pending();
+	int32 changedInPrevious = gBlocks[1].current;
+
+	gBlocks[1].original = gBlocks[1].current;
+	gBlocks[1].current |= BLOCK_CHANGED_IN_MAIN;
+
+	void* block = block_cache_get_writable(gCache, 1, id);
+	or_block(block, BLOCK_CHANGED_IN_MAIN);
+	block_cache_put(gCache, 1);
+	TEST_BLOCKS(0, 2);
+
+	// This only writes back what the previous transaction changed
+	gBlocks[1].write = true;
+	cache_sync_transaction(gCache, id);
+	TEST_ASSERT(gBlocks[1].written);
+	TEST_ASSERT(gBlocks[1].on_disk == changedInPrevious);
+
+	gBlocks[0].write = true;
+	gBlocks[0].is_dirty = false;
+	gBlocks[1].is_dirty = false;
+	cache_end_transaction(gCache, id, NULL, NULL);
+	cache_sync_transaction(gCache, id);
+	TEST_ASSERT(gBlocks[1].on_disk == gBlocks[1].current);
+}
+
+
+void
+test_abort_sub_pending_deleted()
+{
+	start_test("Abort sub, block pending from previous, delete cache");
+
+	int32 id = basic_test_abort_sub_pending();
+	cache_abort_transaction(gCache, id);
+
+	// As when unmounting a volume whose device is gone: block 1 is never
+	// written back
+	block_cache_delete(gCache, false);
+	gCache = NULL;
+}
+
+
 void
 test_block_cache_discard()
 {
@@ -687,6 +807,9 @@ main(int argc, char** argv)
 	// TODO: test read-only block caches
 	test_abort_transaction();
 	test_abort_sub_transaction();
+	test_abort_sub_pending_written();
+	test_abort_sub_pending_changed();
+	test_abort_sub_pending_deleted();
 	test_block_cache_discard();
 	return 0;
 }
