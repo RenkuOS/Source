@@ -1611,6 +1611,33 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 }
 
 
+/*!	Takes the transfers from the TDs of an endpoint, whose lock must be held.
+	The caller finishes them once it has released the lock.
+*/
+static void
+take_transfers(xhci_endpoint* endpoint, Transfer** transfers, int32& count)
+{
+	for (xhci_td* td = endpoint->td_list.Head(); td != NULL;
+			td = endpoint->td_list.GetNext(td)) {
+		if (td->transfer == NULL)
+			continue;
+
+		transfers[count++] = td->transfer;
+		td->transfer = NULL;
+	}
+}
+
+
+/*!	Empties the ring of a stopped endpoint, whose lock must be held. */
+static void
+clear_ring(xhci_endpoint* endpoint)
+{
+	memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
+	endpoint->used = 0;
+	endpoint->next = 0;
+}
+
+
 status_t
 XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 {
@@ -1633,21 +1660,18 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	MutexLocker resyncLocker(endpoint->resyncLock);
 	MutexLocker endpointLocker(endpoint->lock);
 
+	// A doorbell would start the endpoint again before its ring is reset.
+	endpoint->resyncing = true;
+
 	// Calling the callbacks while holding the endpoint lock could potentially
 	// cause deadlocks, so we instead store them in a pointer array. We need
 	// to do this separately from freeing the TDs, for in the case we fail
 	// to stop the endpoint, we cancel the transfers but do not free the TDs.
-	Transfer* transfers[XHCI_MAX_TRANSFERS];
+	// Twice as many as fit on the ring: it is emptied, and may be filled again
+	// before the dequeue pointer is set.
+	Transfer* transfers[XHCI_MAX_TRANSFERS * 2];
 	int32 transfersCount = 0;
-
-	for (xhci_td* td = endpoint->td_list.Head(); td != NULL; td = endpoint->td_list.GetNext(td)) {
-		if (td->transfer == NULL)
-			continue;
-
-		transfers[transfersCount] = td->transfer;
-		transfersCount++;
-		td->transfer = NULL;
-	}
+	take_transfers(endpoint, transfers, transfersCount);
 
 	// It is possible that while waiting for the stop-endpoint command to
 	// complete, one of the queued transfers posts a completion event, so in
@@ -1673,18 +1697,20 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	tdList.TakeFrom(&endpoint->td_list);
 
 	if (status == B_OK) {
-		// Clear the endpoint's TRBs.
-		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
-		endpoint->used = 0;
-		endpoint->next = 0;
+		clear_ring(endpoint);
 
-		// Set dequeue pointer location to the beginning of the ring.
-		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr,
-			endpointLocker);
-		if (status == B_OK && !endpoint->td_list.IsEmpty()) {
-			// Linked while _SetEndpointDequeue() had the lock dropped for a
-			// retry: its doorbell went to the old dequeue pointer.
-			Ring(endpoint->device->slot, endpoint->id + 1);
+		// Set dequeue pointer location to the beginning of the ring. The event
+		// thread takes the endpoint's lock for each transfer event, and could
+		// not get to the completion of the command if we held it here.
+		endpointLocker.Unlock();
+		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr);
+		endpointLocker.Lock();
+		if (status != B_OK) {
+			// The dequeue pointer may still be in one of the TDs freed below,
+			// so what was linked in the meantime cannot be started.
+			take_transfers(endpoint, transfers, transfersCount);
+			tdList.TakeFrom(&endpoint->td_list);
+			clear_ring(endpoint);
 		}
 
 		// We don't need to do anything else to restart the ring, as it will resume
@@ -1706,6 +1732,13 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 		endpoint->td_list.TakeFrom(&tdList);
 	}
 
+	endpoint->resyncing = false;
+	if (!endpoint->td_list.IsEmpty()
+		&& endpoint->td_list.Tail()->transfer != NULL) {
+		// linked while the lock was dropped for the commands
+		Ring(endpoint->device->slot, endpoint->id + 1);
+	}
+
 	endpointLocker.Unlock();
 	resyncLocker.Unlock();
 
@@ -1721,7 +1754,7 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 
 	xhci_td* td;
 	while ((td = tdList.RemoveHead()) != NULL) {
-		// A TD linked while the endpoint was unlocked above still has its
+		// A TD linked while the endpoint was being stopped still has its
 		// transfer (it isn't in transfers[]). Nothing else will finish it once
 		// its TD is gone, so cancel it like the others.
 		if (td->transfer != NULL) {
@@ -1748,6 +1781,11 @@ XHCI::StartDebugTransfer(Transfer *transfer)
 	// Check all locks that we are going to hit when running transfers.
 	if (mutex_trylock(&endpoint->lock) != B_OK)
 		return B_WOULD_BLOCK;
+	if (endpoint->resyncing) {
+		// The interrupted thread is the one that would start the transfer.
+		mutex_unlock(&endpoint->lock);
+		return B_WOULD_BLOCK;
+	}
 	if (mutex_trylock(&fFinishedLock) != B_OK) {
 		mutex_unlock(&endpoint->lock);
 		return B_WOULD_BLOCK;
@@ -2740,14 +2778,15 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 		B_LENDIAN_TO_HOST_INT32(endpoint->trbs[link].flags));
 
 	endpoint->next = next;
-	endpointLocker.Unlock();
 
 	TRACE("Endpoint status 0x%08" B_PRIx32 " 0x%08" B_PRIx32 " 0x%016" B_PRIx64 "\n",
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].dwendpoint0),
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].dwendpoint1),
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].qwendpoint2));
 
-	Ring(endpoint->device->slot, endpoint->id + 1);
+	// Under the lock, or it could undo the stop of a cancel.
+	if (!endpoint->resyncing)
+		Ring(endpoint->device->slot, endpoint->id + 1);
 
 	TRACE("Endpoint status 0x%08" B_PRIx32 " 0x%08" B_PRIx32 " 0x%016" B_PRIx64 "\n",
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].dwendpoint0),
@@ -3773,7 +3812,8 @@ XHCI::ProcessRecoveryRequests()
 			if (endpoint == NULL)
 				break;
 
-			Transfer* transfers[XHCI_MAX_TRANSFERS];
+			// as many as in CancelQueuedTransfers()
+			Transfer* transfers[XHCI_MAX_TRANSFERS * 2];
 			int32 transfersCount = 0;
 			DoublyLinkedList<xhci_td> freedTDs;
 			status_t status = RecoverEndpoint(endpoint, transfers,
@@ -3796,7 +3836,7 @@ XHCI::ProcessRecoveryRequests()
 				delete transfers[i];
 			}
 
-			// TDs linked while RecoverEndpoint() had the endpoint unlocked
+			// TDs linked while RecoverEndpoint() was stopping the endpoint
 			// still have their transfers; cancel those as well.
 			xhci_td* td;
 			while ((td = freedTDs.RemoveHead()) != NULL) {
@@ -3815,11 +3855,12 @@ XHCI::ProcessRecoveryRequests()
 /*! Like CancelQueuedTransfers(), but the transfer callbacks are left to the
 	caller, and failures of the dequeue command are reported.
 
-	\param transfers Receives the transfers queued when recovery started; it
-		must have room for XHCI_MAX_TRANSFERS.
+	\param transfers Receives the transfers queued when recovery started, and
+		those linked since then if a command fails; it must have room for
+		XHCI_MAX_TRANSFERS * 2.
 	\param freedTDs Receives the TDs taken off the endpoint, for the caller
-		to free. Those linked while the endpoint was unlocked for the
-		commands still have their transfers, which the caller must cancel.
+		to free. Those linked while the endpoint was being stopped still
+		have their transfers, which the caller must cancel.
 */
 status_t
 XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
@@ -3832,14 +3873,11 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 	MutexLocker resyncLocker(endpoint->resyncLock);
 	MutexLocker endpointLocker(endpoint->lock);
 
+	// As in CancelQueuedTransfers().
+	endpoint->resyncing = true;
+
 	*transfersCount = 0;
-	for (xhci_td* td = endpoint->td_list.Head(); td != NULL;
-			td = endpoint->td_list.GetNext(td)) {
-		if (td->transfer == NULL)
-			continue;
-		transfers[(*transfersCount)++] = td->transfer;
-		td->transfer = NULL;
-	}
+	take_transfers(endpoint, transfers, *transfersCount);
 
 	endpointLocker.Unlock();
 
@@ -3854,16 +3892,29 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 	freedTDs.TakeFrom(&endpoint->td_list);
 
 	if (status == B_OK) {
-		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
-		endpoint->used = 0;
-		endpoint->next = 0;
+		clear_ring(endpoint);
 
-		status = SetTRDequeue(endpoint->trb_addr, 0, endpoint->id + 1,
-			endpoint->device->slot);
+		endpointLocker.Unlock();
+		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr);
+		endpointLocker.Lock();
+		if (status != B_OK) {
+			// as in CancelQueuedTransfers()
+			take_transfers(endpoint, transfers, *transfersCount);
+			freedTDs.TakeFrom(&endpoint->td_list);
+			clear_ring(endpoint);
+		}
 	} else {
 		// Hardware may still reference these TDs; keep them.
 		endpoint->td_list.TakeFrom(&freedTDs);
+		// Those linked meanwhile still have their transfers. Nothing would
+		// finish them, as the caller quarantines the endpoint.
+		take_transfers(endpoint, transfers, *transfersCount);
 	}
+
+	// After a failure the caller quarantines the endpoint.
+	endpoint->resyncing = false;
+	if (status == B_OK && !endpoint->td_list.IsEmpty())
+		Ring(endpoint->device->slot, endpoint->id + 1);
 
 	return status;
 }
@@ -4146,12 +4197,17 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	// Not held across the commands, as in CancelQueuedTransfers(). A halted
 	// endpoint posts no transfer events, but a submitter may link a new TD
 	// meanwhile; it goes at or after "resume", which is where the dequeue
-	// pointer is set below, and the doorbell afterwards starts it.
+	// pointer is set below. Its doorbell has to wait until then: after the
+	// reset it would start the endpoint in the halted TD again.
+	endpoint->resyncing = true;
 	endpointLocker.Unlock();
 
 	status_t status = ResetEndpoint(false, endpoint);
 	if (status == B_OK)
-		status = _SetEndpointDequeue(endpoint, resume, endpointLocker);
+		status = _SetEndpointDequeue(endpoint, resume);
+
+	endpointLocker.Lock();
+	endpoint->resyncing = false;
 	if (status != B_OK) {
 		// Leave it to the old path: the next transfer's timeout ends in
 		// CancelQueuedTransfers(), which resets the endpoint as well.
@@ -4169,7 +4225,6 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	// just moves the endpoint to Running, which the output context may not
 	// show yet when the driver's CancelQueuedTransfers() that usually follows
 	// a stall reads it (see _SetEndpointDequeue()).
-	endpointLocker.Lock();
 	if (!endpoint->td_list.IsEmpty())
 		Ring(slot, endpoint->id + 1);
 }
@@ -4184,12 +4239,11 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	about the ring position, and the next transfer would wait out its
 	timeout. So stop the endpoint for real and try again, for about 100 ms.
 
-	\a endpointLocker may be locked or not; if locked, it is unlocked around
-	the Stop Endpoint commands, as in CancelQueuedTransfers().
+	The caller must not hold the endpoint's lock, or the event thread could
+	not get past a transfer event to the completion of the command.
 */
 status_t
-XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
-	MutexLocker& endpointLocker)
+XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue)
 {
 	const uint8 slot = endpoint->device->slot;
 	uint8 completionCode;
@@ -4197,10 +4251,6 @@ XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
 		&completionCode);
 	for (int32 i = 0; status == B_IO_ERROR
 			&& completionCode == COMP_CONTEXT_STATE && i < 10; i++) {
-		const bool locked = endpointLocker.IsLocked();
-		if (locked)
-			endpointLocker.Unlock();
-
 		status_t stopStatus = StopEndpoint(false, endpoint, true);
 		if (stopStatus == B_DEV_STALLED)
 			stopStatus = ResetEndpoint(false, endpoint);
@@ -4210,8 +4260,6 @@ XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
 			snooze(10000);
 		}
 
-		if (locked)
-			endpointLocker.Lock();
 		status = SetTRDequeue(dequeue, 0, endpoint->id + 1, slot,
 			&completionCode);
 	}

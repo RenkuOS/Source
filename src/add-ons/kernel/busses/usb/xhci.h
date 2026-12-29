@@ -71,6 +71,8 @@ struct xhci_endpoint {
 	mutex			resyncLock;
 		// Held across the commands that re-sync the ring with the controller,
 		// while "lock" is dropped. Taken before "lock".
+	bool			resyncing;
+		// guarded by lock: new TDs are linked, but not started
 
 	xhci_device*	device;
 	uint8			id;
@@ -189,8 +191,7 @@ private:
 			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
 									xhci_td* td);
 			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
-									phys_addr_t dequeue,
-									MutexLocker& endpointLocker);
+									phys_addr_t dequeue);
 
 			status_t			_InsertEndpointForPipe(Pipe *pipe);
 			status_t			_RemoveEndpointForPipe(Pipe *pipe);
