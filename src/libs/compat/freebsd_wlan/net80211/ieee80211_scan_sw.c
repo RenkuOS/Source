@@ -582,6 +582,39 @@ ieee80211_swscan_cancel_scan(struct ieee80211vap *vap)
 }
 
 /*
+ * Cancel any scan currently going on for the specified vap and wait for
+ * the scan tasks to finish before returning.  Must be called unlocked.
+ */
+void
+ieee80211_cancel_scan_wait(struct ieee80211vap *vap)
+{
+	struct ieee80211com *ic = vap->iv_ic;
+	struct ieee80211_scan_state *ss;
+	struct scan_state *ss_priv = NULL;
+	int should_drain = 0;
+
+	if (ic->ic_scan == NULL)
+		return;
+
+	cancel_scan(vap, 0, __func__);
+
+	IEEE80211_LOCK(ic);
+	ss = ic->ic_scan;
+	if (ss != NULL && ss->ss_vap == vap) {
+		ss_priv = SCAN_PRIVATE(ss);
+		if ((ic->ic_flags & IEEE80211_F_SCAN) != 0
+		    || (ss_priv->ss_iflags & ISCAN_RUNNING) != 0)
+			should_drain = 1;
+	}
+	IEEE80211_UNLOCK(ic);
+
+	if (should_drain) {
+		ieee80211_draintask(ic, &ss_priv->ss_scan_start);
+		taskqueue_drain_timeout(ic->ic_tq, &ss_priv->ss_scan_curchan);
+	}
+}
+
+/*
  * Cancel any scan currently going on.
  */
 static void

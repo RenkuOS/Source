@@ -1651,6 +1651,11 @@ setmlme_assoc_sta(struct ieee80211vap *vap,
 	if (!lookup.found)
 		return ENOENT;
 	mlmedebug(vap, mac, IEEE80211_MLME_ASSOC, 0);
+	/*
+	 * Stop and drain any in-progress scan before joining so the scan
+	 * task cannot hop off-channel right after AUTH is transmitted.
+	 */
+	ieee80211_cancel_scan_wait(vap);
 	rv = ieee80211_sta_join(vap, lookup.se.se_chan, &lookup.se);
 	ieee80211_ies_cleanup(&lookup.se.se_ies);
 	if (rv == 0)

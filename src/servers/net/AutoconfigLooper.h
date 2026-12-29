@@ -19,6 +19,7 @@
 #include "AutoconfigPolicy.h"
 
 class AutoconfigClient;
+class BMessageRunner;
 class DHCPv6Client;
 class SLAACClient;
 
@@ -54,6 +55,9 @@ private:
 			void				_SetConfiguring(int family, bool configuring);
 			bool				_IsConfiguring(int family) const;
 			void				_RequestAutoJoin();
+			void				_ScheduleRescan();
+			void				_CancelRescan();
+			void				_RescanIfDisconnected();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
 
@@ -62,8 +66,10 @@ private:
 			AutoconfigClient*	fCurrentClient;
 			SLAACClient*		fSLAACClient;
 			DHCPv6Client*		fDHCPv6Client;
+			BMessageRunner*		fRescanRunner;
 			int32				fLastMediaStatus;
 			AutoJoinState		fAutoJoin;
+			bool				fIsWireless;
 			bool				fAutoIPv4;
 			bool				fAutoIPv6;
 			std::set<int>		fConfiguringFamilies;
