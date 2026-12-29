@@ -2532,6 +2532,10 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 			inputdwslot0 &= ~(SLOT_0_NUM_ENTRIES(0x1f));
 			inputdwslot0 |= SLOT_0_NUM_ENTRIES(XHCI_MAX_ENDPOINTS - 1);
 			_WriteContext(&device->input_ctx->slot.dwslot0, inputdwslot0);
+			// The flags are still those of the last command, and the controller
+			// refuses this one if any drop flag is set (XHCI 1.2 p127).
+			_WriteContext(&device->input_ctx->input.dropFlags, 0);
+			_WriteContext(&device->input_ctx->input.addFlags, (1 << 0));
 			EvaluateContext(device->input_ctx_addr, device->slot);
 		}
 
