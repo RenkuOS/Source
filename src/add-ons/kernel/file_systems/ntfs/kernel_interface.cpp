@@ -14,6 +14,7 @@
 #include <AutoDeleter.h>
 #include <fs_cache.h>
 #include <fs_info.h>
+#include <kernel.h>
 #include <vfs.h>
 #include <NodeMonitor.h>
 #include <file_systems/DeviceOpener.h>
@@ -492,40 +493,104 @@ fs_can_page(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
+/*!	Reads or writes up to \a _length bytes at \a pos, stopping at the end of
+	the file; at or after its end, \a _length is set to 0. \a buffer must be in
+	the kernel: it is accessed with the volume locked, and without a fault
+	handler.
+*/
 static status_t
-fs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
-	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
+transfer_data(fs_volume* _volume, fs_vnode* _node, off_t pos, char* buffer,
+	size_t* _length, bool write)
 {
 	volume* volume = (struct volume*)_volume->private_volume;
 	MutexLocker lock(volume->lock);
 	vnode* node = (vnode*)_node->private_node;
 
-	TRACE("read_pages inode: %" B_PRIdINO", pos: %" B_PRIdOFF "; vecs: %p; "
-		"count: %" B_PRIuSIZE "; numBytes: %" B_PRIuSIZE "\n", node->inode, pos,
-		vecs, count, *_numBytes);
+	const size_t length = *_length;
+	*_length = 0;
 
 	ntfs_inode* ni = ntfs_inode_open(volume->ntfs, node->inode);
 	if (ni == NULL)
 		return B_IO_ERROR;
 	NtfsInodeCloser niCloser(ni);
 
-	if (pos < 0 || pos >= ni->data_size)
+	if (pos < 0)
 		return B_BAD_VALUE;
+	if (pos >= ni->data_size)
+		return B_OK;
 
-	size_t bytesLeft = min_c(*_numBytes, size_t(ni->data_size - pos));
+	const size_t ioSize = min_c(length, size_t(ni->data_size - pos));
+	const int transferred = write
+		? ntfs_fuse_write(&volume->lowntfs, ni, buffer, ioSize, pos)
+		: ntfs_fuse_read(ni, pos, buffer, ioSize);
+	if (transferred < 0)
+		return errno;
+
+	*_length = transferred;
+	if (size_t(transferred) != ioSize)
+		return errno;
+
+	return B_OK;
+}
+
+
+/*!	Implements the read_pages() and write_pages() hooks.
+	When memory is low, the file cache passes on the buffer of the caller, which
+	may be in userland. Such a buffer is copied while the volume is not locked,
+	as accessing it can cause a page fault that needs this volume.
+*/
+static status_t
+transfer_pages(fs_volume* _volume, fs_vnode* _node, off_t pos,
+	const iovec* vecs, size_t count, size_t* _numBytes, bool write)
+{
+	size_t bytesLeft = *_numBytes;
 	*_numBytes = 0;
+
+	size_t bounceSize = 64 * 1024;
+	char* bounceBuffer = NULL;
+	MemoryDeleter bounceDeleter;
+
 	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
-		const size_t ioSize = min_c(bytesLeft, vecs[i].iov_len);
-		const int read = ntfs_fuse_read(ni, pos, (char*)vecs[i].iov_base, ioSize);
-		if (read < 0)
-			return errno;
+		char* buffer = (char*)vecs[i].iov_base;
+		size_t vecLeft = min_c(bytesLeft, vecs[i].iov_len);
+		const bool isUser = IS_USER_ADDRESS(buffer);
 
-		pos += read;
-		*_numBytes += read;
-		bytesLeft -= read;
+		if (isUser && bounceBuffer == NULL) {
+			bounceBuffer = (char*)malloc(bounceSize);
+			if (bounceBuffer == NULL) {
+				bounceSize = B_PAGE_SIZE;
+				bounceBuffer = (char*)malloc(bounceSize);
+				if (bounceBuffer == NULL)
+					return B_NO_MEMORY;
+			}
+			bounceDeleter.SetTo(bounceBuffer);
+		}
 
-		if (size_t(read) != ioSize)
-			return errno;
+		while (vecLeft > 0) {
+			const size_t ioSize = isUser ? min_c(vecLeft, bounceSize) : vecLeft;
+			if (isUser && write
+				&& user_memcpy(bounceBuffer, buffer, ioSize) != B_OK)
+				return B_BAD_ADDRESS;
+
+			size_t transferred = ioSize;
+			status_t status = transfer_data(_volume, _node, pos,
+				isUser ? bounceBuffer : buffer, &transferred, write);
+
+			if (isUser && !write && transferred > 0
+				&& user_memcpy(buffer, bounceBuffer, transferred) != B_OK)
+				return B_BAD_ADDRESS;
+
+			*_numBytes += transferred;
+			if (status != B_OK)
+				return status;
+			if (transferred != ioSize)
+				return *_numBytes > 0 ? B_OK : B_BAD_VALUE;
+
+			pos += transferred;
+			buffer += transferred;
+			bytesLeft -= transferred;
+			vecLeft -= transferred;
+		}
 	}
 
 	return B_OK;
@@ -533,42 +598,26 @@ fs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 
 
 static status_t
+fs_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
+	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
+{
+	TRACE("read_pages inode: %" B_PRIdINO", pos: %" B_PRIdOFF "; vecs: %p; "
+		"count: %" B_PRIuSIZE "; numBytes: %" B_PRIuSIZE "\n",
+		((vnode*)_node->private_node)->inode, pos, vecs, count, *_numBytes);
+
+	return transfer_pages(_volume, _node, pos, vecs, count, _numBytes, false);
+}
+
+
+static status_t
 fs_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
 {
-	volume* volume = (struct volume*)_volume->private_volume;
-	MutexLocker lock(volume->lock);
-	vnode* node = (vnode*)_node->private_node;
-
 	TRACE("write_pages inode: %" B_PRIdINO", pos: %" B_PRIdOFF "; vecs: %p; "
-		"count: %" B_PRIuSIZE "; numBytes: %" B_PRIuSIZE "\n", node->inode, pos,
-		vecs, count, *_numBytes);
+		"count: %" B_PRIuSIZE "; numBytes: %" B_PRIuSIZE "\n",
+		((vnode*)_node->private_node)->inode, pos, vecs, count, *_numBytes);
 
-	ntfs_inode* ni = ntfs_inode_open(volume->ntfs, node->inode);
-	if (ni == NULL)
-		return B_IO_ERROR;
-	NtfsInodeCloser niCloser(ni);
-
-	if (pos < 0 || pos >= ni->data_size)
-		return B_BAD_VALUE;
-
-	size_t bytesLeft = min_c(*_numBytes, size_t(ni->data_size - pos));
-	*_numBytes = 0;
-	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
-		const size_t ioSize = min_c(bytesLeft, vecs[i].iov_len);
-		const int written = ntfs_fuse_write(&volume->lowntfs, ni, (char*)vecs[i].iov_base, ioSize, pos);
-		if (written < 0)
-			return errno;
-
-		pos += written;
-		*_numBytes += written;
-		bytesLeft -= written;
-
-		if (size_t(written) != ioSize)
-			return errno;
-	}
-
-	return B_OK;
+	return transfer_pages(_volume, _node, pos, vecs, count, _numBytes, true);
 }
 
 
@@ -860,8 +909,8 @@ fs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 	cookie->last_size = node->size;
 	cookie->last_notification = system_time();
 
-	// We don't actually support uncached mode; it would require us to handle
-	// passing user buffers to libntfs, among other things.
+	// We don't actually support uncached mode; the handling of user buffers in
+	// transfer_pages() would not be enough for that.
 #if 0
 	if ((openMode & O_NOCACHE) != 0 && node->file_cache != NULL) {
 		status_t status = file_cache_disable(node->file_cache);
