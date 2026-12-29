@@ -64,6 +64,15 @@ public:
 
 	virtual	uint32				Revision();
 
+			// These are the only ways to open and close a face of
+			// gFreeTypeLibrary, which all font managers share.
+	static	FT_Error			OpenFace(const char* path, FT_Long index,
+									FT_Face* _face);
+	static	FT_Error			OpenMemoryFace(const FT_Byte* data,
+									size_t size, FT_Long index,
+									FT_Face* _face);
+	static	void				CloseFace(FT_Face face);
+
 
 protected:
 			FT_CharMap			_GetSupportedCharmap(const FT_Face& face);
