@@ -14,23 +14,22 @@
 /*!	The per-page user protections (B_READ_AREA, B_WRITE_AREA and
 	B_EXECUTE_AREA) of an area, 4 bits per page.
 
-	The pages are grouped into chunks of kChunkPages pages, aligned relative
-	to an origin address that never changes (the area base at the time the
-	protections were created), so that the protections never have to be
-	shifted when the area is resized or cut. Only chunks
-	with pages whose protection was changed are allocated, all other pages
-	have the default protection. This keeps the size of the protections
-	proportional to the parts of the area that were actually changed, rather
-	than to the size of the area, which matters for large reservations.
+	The pages are grouped into chunks of kChunkPages pages, aligned relative to an origin
+	address that never changes (the area base at the time the protections were created),
+	so that the protections never have to be shifted when the area is resized or cut. Only
+	chunks with pages whose protection was changed are allocated, all other pages have the
+	default protection. This keeps the size of the protections proportional to the parts
+	of the area that were actually changed, rather than to the size of the area, which
+	matters for large reservations.
 
 	Chunks at the edges of the area may contain stale entries for pages
 	outside of the area; Set() must be used for pages that become part of
 	the area again.
 
-	All addresses and sizes must be page aligned. The caller is responsible
-	for locking: changing the protections requires both the address space
-	lock and the area's cache lock, while readers such as page faults only
-	hold the address space lock.
+	All addresses and sizes must be page aligned. The caller is responsible for locking:
+	writes require the address space lock, and Set() also requires the area's cache lock.
+	Allocation, PrepareSet() and Trim() only need the address space lock. Readers such as
+	page faults hold the address space lock.
 */
 class VMAreaPageProtections {
 public:
