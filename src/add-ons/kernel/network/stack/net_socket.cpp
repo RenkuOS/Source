@@ -1611,9 +1611,10 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	if (atomic && bytesLeft > socket->send.buffer_size)
 		return EMSGSIZE;
 
-	if (socket->peer.ss_len == 0) {
-		// An unconnected datagram socket: ask the connection filter about
-		// each new destination (a connected one was asked in connect()).
+	if (socket->peer.ss_len == 0 || socket->peer.ss_family == AF_UNSPEC) {
+		// An unconnected datagram socket, or one disconnected with an
+		// AF_UNSPEC connect(): ask the connection filter about each new
+		// destination (a connected one was asked in connect()).
 		// The cache is locked against other threads sending on this socket,
 		// but not while the filter is asked.
 		net_socket_private* privateSocket = (net_socket_private*)socket;
