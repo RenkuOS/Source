@@ -55,7 +55,7 @@
 #define XE_GGC_GGMS(v)				(((v) >> 6) & 0x3)
 #define XE_DSMBASE_LO				0x1080c0
 #define XE_DSMBASE_HI				0x1080c4
-#define XE_BDSM_MASK				((uint64)0xfffffffffff00000)
+#define XE_BDSM_MASK				((uint64)0xfffffffffff00000ULL)
 #define XE_GSMBASE_LO				0x108100
 #define XE_GSMBASE_HI				0x108104
 #define XE_STOLEN_RESERVED_LO		0x1082c0
@@ -67,7 +67,7 @@
 #define XE_GGTT_PTE_DM				((uint64)1 << 1)
 #define XE_GGTT_PTE_PAT0			((uint64)1 << 52)
 #define XE_GGTT_PTE_PAT1			((uint64)1 << 53)
-#define XE_GGTT_PTE_ADDR_MASK		((uint64)0x000ffffffffff000)
+#define XE_GGTT_PTE_ADDR_MASK		((uint64)0x000ffffffffff000ULL)
 
 // PCI config space (i915_pci.h / intel_opregion.c)
 #define XE_PCI_MGGC0				0x50

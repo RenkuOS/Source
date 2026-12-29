@@ -25,11 +25,13 @@
  */
 
 
-/*!	Read-only probe for the Intel Wildcat Lake display engine (8086:fd80).
+/*!	Read-only probe for the Intel Wildcat Lake display engine (8086:fd80
+	and 8086:fd81).
 
 	It shows what the firmware left running before any driver changes the
 	display. The driver
 	- does not reserve the PCI device (the framebuffer driver keeps it),
+	- can only be opened by root,
 	- does not access the hardware when it is loaded or opened,
 	- never writes MMIO or PCI configuration space,
 	- maps BAR0 read-only and uncached only for the duration of one ioctl,
@@ -52,6 +54,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "intel_xe_probe.h"
 #include "intel_xe_regs.h"
@@ -505,6 +508,7 @@ read_ggtt(intel_xe_probe_ggtt& ggtt)
 	if (status != B_OK)
 		return status;
 
+	bool found = false;
 	uint32 surface = 0;
 	uint64 bytes = 0;
 	{
@@ -521,7 +525,7 @@ read_ggtt(intel_xe_probe_ggtt& ggtt)
 		static const uint16 kPipeGate[] = {
 			XE_GATE_PW_A, XE_GATE_PW_B, XE_GATE_PW_C
 		};
-		for (int p = 0; p < 3 && surface == 0; p++) {
+		for (int p = 0; p < 3 && !found; p++) {
 			if (!gate_open(state, kPipeGate[p]))
 				continue;
 			uint32 base = p * XE_PIPE_STRIDE;
@@ -534,9 +538,11 @@ read_ggtt(intel_xe_probe_ggtt& ggtt)
 			uint32 height = (mmio.Read32(XE_PLANE_SIZE_1 + base) >> 16) + 1;
 			surface = mmio.Read32(XE_PLANE_SURF_1 + base) & ~0xfffu;
 			bytes = (uint64)stride * height;
+			found = true;
+				// 0 is a valid surface address
 		}
 	}
-	if (surface == 0 || bytes == 0)
+	if (!found || bytes == 0)
 		return B_ENTRY_NOT_FOUND;
 
 	uint32 count = (bytes + B_PAGE_SIZE - 1) / B_PAGE_SIZE;
@@ -622,11 +628,13 @@ read_opregion(intel_xe_probe_opregion& data)
 			rvds = INTEL_XE_VBT_MAX_SIZE;
 		data.rvda_physical = rvda;
 		status = copy_physical(rvda, rvds, data.vbt);
-		if (status != B_OK)
-			return status;
-		data.vbt_source = 2;
-		data.vbt_size = rvds;
-		return B_OK;
+		if (status == B_OK) {
+			data.vbt_source = 2;
+			data.vbt_size = rvds;
+			return B_OK;
+		}
+		TRACE("cannot map the VBT at 0x%" B_PRIx64 ": %s, trying mailbox 4\n",
+			rvda, strerror(status));
 	}
 
 	uint32 end = (mboxes & XE_OPREGION_MBOX_ASLE_EXT) != 0
@@ -640,8 +648,7 @@ read_opregion(intel_xe_probe_opregion& data)
 
 template<typename Type>
 static status_t
-run_ioctl(void* buffer, size_t length, status_t (*handler)(Type&),
-	bool copyIn = false)
+run_ioctl(void* buffer, size_t length, status_t (*handler)(Type&))
 {
 	if (buffer == NULL || length < sizeof(Type))
 		return B_BAD_VALUE;
@@ -651,10 +658,6 @@ run_ioctl(void* buffer, size_t length, status_t (*handler)(Type&),
 	Type* data = (Type*)calloc(1, sizeof(Type));
 	if (data == NULL)
 		return B_NO_MEMORY;
-	if (copyIn && user_memcpy(data, buffer, sizeof(Type)) != B_OK) {
-		free(data);
-		return B_BAD_ADDRESS;
-	}
 	data->abi_version = INTEL_XE_PROBE_ABI_VERSION;
 
 	mutex_lock(&sLock);
@@ -675,6 +678,10 @@ static status_t
 probe_open(const char* name, uint32 flags, void** _cookie)
 {
 	*_cookie = NULL;
+
+	if (getuid() != 0 && geteuid() != 0)
+		return EPERM;
+
 	return B_OK;
 }
 

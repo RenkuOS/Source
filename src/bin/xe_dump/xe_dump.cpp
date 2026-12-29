@@ -138,7 +138,7 @@ wopcm_size(uint32 field)
 {
 	// xe_ttm_stolen_mgr.c, get_wopcm_size()
 	if (field == 5 || field == 6)
-		field--;
+		return (uint64)(1u << (field - 1)) * 1024 * 1024;
 	if (field <= 3)
 		return (uint64)(1u << field) * 1024 * 1024;
 	return 0;
@@ -227,7 +227,7 @@ print_base(const intel_xe_probe_info& info)
 	printf("  GSMBASE 0x%016" B_PRIx64 "\n", gsm);
 	printf("  STOLEN_RESERVED 0x%016" B_PRIx64 " -> WOPCM %" B_PRIu64
 		" MiB at the top of DSM\n", reserved, wopcm >> 20);
-	if (dsmSize != 0) {
+	if (dsmSize > wopcm) {
 		printf("  usable stolen (DSM - WOPCM) %" B_PRIu64 " MiB; CPU window "
 			"BAR2+8 MiB = 0x%" B_PRIx64 "..0x%" B_PRIx64 "\n",
 			(dsmSize - wopcm) >> 20, info.bar2_base + 0x800000,
@@ -319,7 +319,9 @@ cdclk_khz(uint32& refKhz, uint32& vcoKhz)
 	if ((squash & (1u << 31)) != 0) {
 		uint32 size = ((squash >> 24) & 0xf) + 1;
 		uint32 waveform = (squash & 0xffff) >> (16 - size);
-		uint32 ones = __builtin_popcount(waveform);
+		uint32 ones = 0;
+		for (; waveform != 0; waveform >>= 1)
+			ones += waveform & 1;
 		return (uint32)(((uint64)ones * vcoKhz + size * div / 2)
 			/ (size * div));
 	}
@@ -748,8 +750,9 @@ struct vbt_result {
 	int		backlightController;
 	int		backlightControlType;
 	int		pwmFreqHz;
-	int		minBrightness;
+	int		minBrightness;	// -1 if the block is too short to hold it
 	bool	activeLow;
+	bool	saved;
 };
 
 static vbt_result sVbt;
@@ -767,7 +770,7 @@ find_bdb_block(const uint8* bdb, uint32 bdbSize, uint32 headerSize, int id,
 		if (currentId == 53 && index + 8 <= bdbSize && bdb[index + 3] >= 3)
 			memcpy(&size, bdb + index + 4, 4);
 		index += 3;
-		if (index + size > bdbSize)
+		if (size > bdbSize - index)
 			return NULL;
 		if (currentId == id) {
 			*_size = size;
@@ -804,16 +807,22 @@ print_vbt(const intel_xe_probe_opregion& data, const char* vbtPath)
 	if (vbtPath != NULL) {
 		FILE* file = fopen(vbtPath, "wb");
 		if (file != NULL) {
-			fwrite(vbt, 1, data.vbt_size, file);
-			fclose(file);
+			sVbt.saved = fwrite(vbt, 1, data.vbt_size, file) == data.vbt_size;
+			if (fclose(file) != 0)
+				sVbt.saved = false;
+		}
+		if (sVbt.saved)
 			printf("  raw VBT saved to %s\n", vbtPath);
+		else {
+			fprintf(stderr, "cannot save the VBT to %s: %s\n", vbtPath,
+				strerror(errno));
 		}
 	}
 	uint16 vbtSize;
 	uint32 bdbOffset;
 	memcpy(&vbtSize, vbt + 24, 2);
 	memcpy(&bdbOffset, vbt + 28, 4);
-	if (bdbOffset + 22 > data.vbt_size) {
+	if (bdbOffset > data.vbt_size - 22) {
 		printf("  bad BDB offset\n");
 		return;
 	}
@@ -852,6 +861,19 @@ print_vbt(const intel_xe_probe_opregion& data, const char* vbtPath)
 		sVbt.activeLow = (entry[0] & 0x4) != 0;
 		sVbt.pwmFreqHz = entry[1] | (entry[2] << 8);
 		sVbt.minBrightness = entry[3];
+		if (bdbVersion >= 234) {
+			// brightness_min_level[]: 16 bit level, 16 bit reserved per panel
+			const uint32 kMinOffset = 1 + 16 * 6 + 16 + 16 + 16 * 4;
+			const uint32 kPrecisionOffset = kMinOffset + 16 * 4;
+			sVbt.minBrightness = -1;
+			if (size >= kPrecisionOffset) {
+				const uint8* level = block + kMinOffset + panel * 4;
+				sVbt.minBrightness = level[0] | (level[1] << 8);
+				if (bdbVersion >= 236 && size >= kPrecisionOffset + 16
+					&& block[kPrecisionOffset + panel] == 16)
+					sVbt.minBrightness /= 255;
+			}
+		}
 		printf("  LFP backlight (entry size %u, panel %d): type %d (%s), PWM "
 			"%d Hz, active low %s, min brightness %d\n", block[0], panel,
 			sVbt.backlightType,
@@ -908,6 +930,8 @@ print_summary(const intel_xe_probe_info& info)
 			? "30.02 as expected: wcl_display" : "NOT 30.02");
 
 	int active = -1;
+	uint32 value;
+	const char* why;
 	for (int i = 0; i < 3; i++) {
 		if (sPipes[i].transcoderEnabled && sPipes[i].planeEnabled) {
 			active = i;
@@ -930,7 +954,10 @@ print_summary(const intel_xe_probe_info& info)
 				sGgtt.firstAddress == info.boot_fb_physical ? "matches"
 					: "does NOT match");
 		}
-		printf("; PTEs contiguous %s\n", yes_no(sGgtt.contiguous));
+		printf("; PTEs contiguous %s (%" B_PRIu32 " checked%s)\n",
+			yes_no(sGgtt.contiguous), sGgtt.count,
+			sGgtt.count == INTEL_XE_PROBE_MAX_PTES
+				? ", the driver's limit: the surface may be larger" : "");
 	} else
 		printf(", GGTT not read\n");
 
@@ -959,6 +986,9 @@ print_summary(const intel_xe_probe_info& info)
 			tiling_name(XE_PLANE_CTL_TILED(pipe.planeControl)),
 			yes_no(pipe.planeControl & XE_PLANE_CTL_DECOMPRESSION),
 			XE_PLANE_CTL_ROTATE(pipe.planeControl) * 90);
+	} else if (!display_reg(XE_CDCLK_CTL, value, &why)) {
+		// needs only PW_1, so nothing of the display was read
+		printf("active output: unknown, display registers %s\n", why);
 	} else
 		printf("active output: no enabled pipe with an enabled plane found\n");
 
@@ -996,7 +1026,7 @@ print_summary(const intel_xe_probe_info& info)
 	printf("stolen memory: GMS 0x%02" B_PRIx32 " -> DSM %" B_PRIu64 " MiB, WOPCM %"
 		B_PRIu64 " MiB at the top, usable %" B_PRIu64 " MiB; GSCPSMI not read "
 		"(media GT register)\n", XE_GGC_GMS(ggc), dsm >> 20, wopcm >> 20,
-		(dsm - wopcm) >> 20);
+		dsm > wopcm ? (dsm - wopcm) >> 20 : 0);
 }
 
 
@@ -1055,5 +1085,5 @@ main(int argc, char** argv)
 	close(fd);
 
 	print_summary(info);
-	return 0;
+	return vbtPath != NULL && !sVbt.saved ? 1 : 0;
 }

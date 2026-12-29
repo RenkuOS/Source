@@ -28,7 +28,7 @@ enum {
 	INTEL_XE_PROBE_READ_BASE,
 	//! Display engine registers, each read only if its power well is on.
 	INTEL_XE_PROBE_READ_DISPLAY,
-	//! GGTT entries covering a range of the GGTT address space.
+	//! GGTT entries behind the lit plane's surface; the driver picks them.
 	INTEL_XE_PROBE_READ_GGTT,
 	//! ACPI OpRegion (8 KiB) and the VBT it points at.
 	INTEL_XE_PROBE_READ_OPREGION,
@@ -110,8 +110,8 @@ typedef struct {
 
 typedef struct {
 	uint32	abi_version;
-	uint32	ggtt_offset;	//!< in: GGTT address, 4 KiB aligned
-	uint32	count;			//!< in: number of PTEs, out: number read
+	uint32	ggtt_offset;	//!< GGTT address of the surface
+	uint32	count;			//!< number of PTEs read
 	uint32	_reserved;
 	uint64	ptes[INTEL_XE_PROBE_MAX_PTES];
 } intel_xe_probe_ggtt;
