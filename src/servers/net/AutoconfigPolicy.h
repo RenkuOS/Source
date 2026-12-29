@@ -126,9 +126,10 @@ public:
 
 	void OnLinkUp()
 	{
-		fSequence++;
-		if (fSequence == 0)
-			fSequence = 1;
+		// Do not bump fSequence here: OnUserJoining() bumps it on manual
+		// joins, OnScan() refuses while linked, and keeping fSequence allows
+		// OnAutoJoinNotStarted() to clear the lockout if a WPA handshake drops
+		// the link before configuration completes.
 	}
 
 	void OnLinkDown()
