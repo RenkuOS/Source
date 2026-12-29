@@ -1506,6 +1506,8 @@ read_tsc_ordered()
 	on all CPUs.
 	Offsets smaller than the time the lock needs to move from one CPU to another
 	(some 100 ns) can't be seen this way.
+	Each CPU computes end from its own TSC on entry, so the check relies on all
+	CPUs entering at about the same time.
 */
 static void
 check_tsc_monotonicity()
@@ -1564,7 +1566,7 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 	// them as before.
 	// CPU 0 decides the method for all CPUs, so that CPUs reporting different
 	// features can't take different paths and wait for each other forever.
-	// The check reads the TSC between MFENCE and LFENCE, and MFENCE and LFENCE
+	// The check reads the TSC after MFENCE and LFENCE, and both fences
 	// need SSE2, which 32-bit SMP CPUs without an invariant TSC (Pentium III,
 	// Athlon MP) may not have. Without an invariant TSC the TSCs are reset
 	// anyway, so the check is only run when CPU 0 reports an invariant TSC.
