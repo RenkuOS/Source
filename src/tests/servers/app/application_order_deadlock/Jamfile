@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app application_order_deadlock ;
+
+UsePrivateHeaders app interface ;
+
+# Tests the running app_server.
+SimpleTest application_order_deadlock_test :
+	application_order_deadlock_test.cpp
+	: be [ TargetLibsupc++ ]
+;

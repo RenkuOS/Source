@@ -685,10 +685,19 @@ Desktop::Init()
 void
 Desktop::BroadcastToAllApps(int32 code)
 {
-	BAutolock locker(fApplicationsLock);
+	// Post without holding the lock, see BroadcastToAllWindows(): whoever has
+	// the window lock may be waiting for this one in SetFocusWindow().
+	std::vector<port_id> ports;
+	{
+		BAutolock _(fApplicationsLock);
+		for (int32 i = fApplications.CountItems(); i-- > 0;)
+			ports.push_back(fApplications.ItemAt(i)->MessagePort());
+	}
 
-	for (int32 i = fApplications.CountItems(); i-- > 0;) {
-		fApplications.ItemAt(i)->PostMessage(code);
+	for (size_t i = 0; i < ports.size(); i++) {
+		BPrivate::LinkSender link(ports[i]);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
@@ -2543,13 +2552,15 @@ Desktop::SetFocusWindow(Window* nextFocus)
 		HWInterface()->SetCursorVisible(true);
 	}
 
-	UnlockAllWindows();
-
 	// change the "active" app if appropriate
-	if (oldActiveApp == newActiveApp)
+	if (oldActiveApp == newActiveApp) {
+		UnlockAllWindows();
 		return;
+	}
 
-	BAutolock locker(fApplicationsLock);
+	// Activate() may lock all windows to set the cursor. As the window lock has
+	// to be taken before the application list lock, it is kept until then.
+	fApplicationsLock.Lock();
 
 	for (int32 i = 0; i < fApplications.CountItems(); i++) {
 		ServerApp* app = fApplications.ItemAt(i);
@@ -2559,6 +2570,9 @@ Desktop::SetFocusWindow(Window* nextFocus)
 		else if (newActiveApp != -1 && app->ClientTeam() == newActiveApp)
 			app->Activate(true);
 	}
+
+	fApplicationsLock.Unlock();
+	UnlockAllWindows();
 }
 
 
@@ -3273,13 +3287,7 @@ Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
 void
 Desktop::WriteApplicationOrder(int32 workspace, BPrivate::LinkSender& sender)
 {
-	fApplicationsLock.Lock();
 	LockSingleWindow();
-
-	int32 maxCount = fApplications.CountItems();
-
-	fApplicationsLock.Unlock();
-		// as long as we hold the window lock, no new window can appear
 
 	if (workspace < 0)
 		workspace = fCurrentWorkspace;
@@ -3292,7 +3300,11 @@ Desktop::WriteApplicationOrder(int32 workspace, BPrivate::LinkSender& sender)
 
 	// compute the list of applications on this workspace
 
-	team_id* teams = (team_id*)malloc(maxCount * sizeof(team_id));
+	// Each window adds at most one entry. fApplications is no use here: its
+	// lock must never be held while waiting for the window lock. An empty
+	// workspace is no error, but malloc(0) may return NULL.
+	int32 maxCount = _Windows(workspace).Count();
+	team_id* teams = (team_id*)malloc(max_c(maxCount, 1) * sizeof(team_id));
 	if (teams == NULL) {
 		sender.StartMessage(B_NO_MEMORY);
 		sender.Flush();
@@ -3534,17 +3546,25 @@ Desktop::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_DUMP_ALLOCATOR:
 		case AS_DUMP_BITMAPS:
 		{
-			BAutolock locker(fApplicationsLock);
-
 			team_id team;
 			if (link.Read(&team) != B_OK)
 				break;
 
+			port_id port = -1;
+			fApplicationsLock.Lock();
 			for (int32 i = 0; i < fApplications.CountItems(); i++) {
 				ServerApp* app = fApplications.ItemAt(i);
 
 				if (app->ClientTeam() == team)
-					app->PostMessage(code);
+					port = app->MessagePort();
+			}
+			fApplicationsLock.Unlock();
+
+			// without the lock, see BroadcastToAllApps()
+			if (port >= 0) {
+				BPrivate::LinkSender appLink(port);
+				appLink.StartMessage(code);
+				appLink.Flush();
 			}
 			break;
 		}

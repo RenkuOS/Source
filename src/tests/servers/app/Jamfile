@@ -246,6 +246,7 @@ HaikuInstall install-test-apps : $(HAIKU_APP_TEST_DIR) : run.sh
 
 SubInclude HAIKU_TOP src tests servers app alpha_composite ;
 SubInclude HAIKU_TOP src tests servers app app_font_cache ;
+SubInclude HAIKU_TOP src tests servers app application_order_deadlock ;
 SubInclude HAIKU_TOP src tests servers app archived_view ;
 SubInclude HAIKU_TOP src tests servers app async_drawing ;
 SubInclude HAIKU_TOP src tests servers app avoid_focus ;
