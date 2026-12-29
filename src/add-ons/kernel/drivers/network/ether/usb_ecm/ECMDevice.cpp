@@ -11,6 +11,10 @@
 #include "ECMDevice.h"
 #include "Driver.h"
 
+
+static const uint32 kNotifyBufferSize = 64;
+
+
 ECMDevice::ECMDevice(usb_device device)
 	:	fStatus(B_ERROR),
 		fOpen(false),
@@ -44,8 +48,7 @@ ECMDevice::ECMDevice(usb_device device)
 	fVendorID = deviceDescriptor->vendor_id;
 	fProductID = deviceDescriptor->product_id;
 
-	fNotifyBufferLength = 64;
-	fNotifyBuffer = (uint8 *)malloc(fNotifyBufferLength);
+	fNotifyBuffer = (uint8 *)malloc(kNotifyBufferSize);
 	if (fNotifyBuffer == NULL) {
 		TRACE_ALWAYS("out of memory for notify buffer allocation\n");
 		return;
@@ -459,7 +462,8 @@ ECMDevice::_SetupDevice()
 
 	fControlInterfaceIndex = controlIndex;
 	fNotifyEndpoint = interface->endpoint[0].handle;
-	fNotifyBufferLength = interface->endpoint[0].descr->max_packet_size;
+	fNotifyBufferLength = min_c(interface->endpoint[0].descr->max_packet_size,
+		kNotifyBufferSize);
 
 	if (dataIndex >= config->interface_count) {
 		TRACE_ALWAYS("data interface index invalid\n");
