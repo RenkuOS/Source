@@ -1287,8 +1287,10 @@ BlockAllocator::_AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 	// We need to flush any remaining blocks in the new allocation to make sure
 	// they won't interfere with the file cache.
-	block_cache_discard(fVolume->BlockCache(), fVolume->ToBlock(run),
-		run.Length());
+	status_t status = block_cache_discard(fVolume->BlockCache(),
+		fVolume->ToBlock(run), run.Length());
+	if (status != B_OK)
+		RETURN_ERROR(status);
 
 	T(Allocate(run));
 	return B_OK;
