@@ -60,6 +60,11 @@ tls_set(int32 index, void *value)
 void*
 __tls_get_addr(struct tls_index* ti)
 {
+	void* address = __rld_get_tls_address_fast(
+		gSlots, ti->module, ti->offset);
+	if (address != NULL)
+		return address;
+
 	return __gRuntimeLoader->get_tls_address(ti->module, ti->offset);
 }
 
