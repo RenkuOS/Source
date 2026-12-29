@@ -270,6 +270,10 @@ ext2_remove_vnode(fs_volume* _volume, fs_vnode* _node, bool reenter)
 	if (status != B_OK)
 		return status;
 
+	// a new directory may get the same ID
+	if (inode->IsDirectory())
+		entry_cache_remove(volume->ID(), inode->ID(), "..");
+
 	TRACE("ext2_remove_vnode(): Freeing inode\n");
 	status = volume->FreeInode(transaction, inode->ID(), inode->IsDirectory());
 
@@ -1055,7 +1059,6 @@ ext2_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				return status;
 		}
 
-		// TODO: Perhaps we have to revert this in case of error?
 		status = newIterator->ChangeEntry(transaction, oldID, fileType);
 		if (status != B_OK)
 			return status;
