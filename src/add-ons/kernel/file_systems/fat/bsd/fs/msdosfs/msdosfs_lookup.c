@@ -688,7 +688,9 @@ createde(struct denode *dep, struct denode *ddep, struct denode **depp,
 		dirclust = de_clcount(pmp, diroffset);
 		error = extendfile(ddep, dirclust, 0, 0, DE_CLEAR);
 		if (error) {
-			(void)detrunc(ddep, ddep->de_FileSize, 0, NOCRED);
+			/* as in deextend(): nothing was added, and it may be a loop */
+			if (ddep->de_fc[FC_LASTFC].fc_frcn != FCE_EMPTY)
+				(void)detrunc(ddep, ddep->de_FileSize, 0, NOCRED);
 			return error;
 		}
 

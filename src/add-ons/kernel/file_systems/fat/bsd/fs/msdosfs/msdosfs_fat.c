@@ -1017,10 +1017,11 @@ extendfile(struct denode *dep, u_long count, struct buf **bpp, u_long *ncp,
 	 */
 	if (dep->de_fc[FC_LASTFC].fc_frcn == FCE_EMPTY &&
 	    dep->de_StartCluster != 0) {
-		error = pcbmap(dep, 0xffff, 0, &cn, 0);
+		/* no chain has this many clusters, unless it is a loop */
+		error = pcbmap(dep, pmp->pm_maxcluster, 0, &cn, 0);
 		/* we expect it to return E2BIG */
 		if (error != E2BIG)
-			return (error);
+			return (error != 0 ? error : EIO);
 	}
 
 	dep->de_fc[FC_NEXTTOLASTFC].fc_frcn =

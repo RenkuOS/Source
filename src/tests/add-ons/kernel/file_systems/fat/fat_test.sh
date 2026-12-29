@@ -95,8 +95,48 @@ run_fsx() # ${1} => block size ${2} => features list
 	fi
 }
 
+run_append() # append to a file of more than 65536 clusters right after mounting
+{
+	echo "Run append test ..."
+
+	mkfs.fat -F 32 -s 1 ${TEST_DEV}
+	dd if=/dev/urandom of=/tmp/append_base bs=1024 count=40000
+	dd if=/dev/urandom of=/tmp/append_tail bs=1024 count=300
+
+	mkdir -p ${TEST_MP}
+	mount -t fat ${TEST_DEV} ${TEST_MP}
+	cp /tmp/append_base ${TEST_MP}/append
+	sleep 5
+	unmount ${TEST_MP}
+
+	mount -t fat ${TEST_DEV} ${TEST_MP}
+	cat /tmp/append_tail >> ${TEST_MP}/append
+	sleep 5
+	unmount ${TEST_MP}
+	if [ "$?" -ne "0" ]; then
+		echo "Can not unmount..."
+		exit 1
+	fi
+
+	mount -t fat ${TEST_DEV} ${TEST_MP}
+	cat /tmp/append_base /tmp/append_tail | cmp - ${TEST_MP}/append
+	if [ "$?" -ne "0" ]; then
+		echo "append fail"
+		exit 1
+	fi
+	unmount ${TEST_MP}
+
+	fsck.fat -f -n ${TEST_DEV}
+	if [ "$?" -ne "0" ]; then
+		echo "fsck.fat fail"
+		exit 1
+	fi
+}
+
 # main()
 pkgman install -y cmd:fstorture cmd:fsx cmd:fsck.fat cmd:mkfs.fat
+
+run_append
 
 FEATURES=""
 run_fsx "1024" "$FEATURES"

@@ -537,8 +537,15 @@ deextend(struct denode *dep, u_long length, struct ucred *cred)
 		if (count > pmp->pm_freeclustercount)
 			return (ENOSPC);
 		error = extendfile(dep, count, NULL, NULL, DE_CLEAR);
-		if (error != 0)
+		if (error != 0) {
+			/*
+			 * If the end of the chain was not found, nothing was added. The
+			 * chain may be a loop, and detrunc() would free the file's data.
+			 */
+			if (dep->de_fc[FC_LASTFC].fc_frcn == FCE_EMPTY)
+				return (error);
 			goto rewind;
+		}
 	}
 
 	/*
