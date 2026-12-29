@@ -843,8 +843,7 @@ arch_setup_signal_frame(Thread* thread, struct sigaction* action,
 		// right after FNINIT. XRSTOR ignores a component whose bit is
 		// clear and loads its initial state, which would drop the control
 		// word and MXCSR stored above. Mark x87 and SSE as present.
-		if ((gHasXsave || gHasXsavec)
-			&& userFPUSaveLength > offsetof(savefpu, fp_xstate)) {
+		if (gHasXsave && userFPUSaveLength > offsetof(savefpu, fp_xstate)) {
 			fpu.fp_xstate.bv |= 0x3;
 		}
 	}
