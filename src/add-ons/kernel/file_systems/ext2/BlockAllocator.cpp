@@ -47,7 +47,7 @@ public:
 			status_t	Free(Transaction& transaction, uint32 start,
 							uint32 length);
 			status_t	FreeAll(Transaction& transaction);
-			status_t	Check(uint32 start, uint32 length);
+			bool		CheckAllocated(uint32 start, uint32 length);
 
 			uint32		NumBits() const;
 			uint32		FreeBits() const;
@@ -392,6 +392,20 @@ status_t
 AllocationBlockGroup::FreeAll(Transaction& transaction)
 {
 	return Free(transaction, 0, fNumBits);
+}
+
+
+/*!	Returns whether none of the blocks can be allocated. */
+bool
+AllocationBlockGroup::CheckAllocated(uint32 start, uint32 length)
+{
+	if ((fGroupDescriptor->Flags() & EXT2_BLOCK_GROUP_BLOCK_UNINIT) != 0) {
+		// Only the blocks after the metadata are used
+		return fLargestLength == 0 || start + length <= fLargestStart;
+	}
+
+	BitmapBlock block(fVolume, fNumBits);
+	return block.SetTo(fBitmapBlock) && block.CheckMarked(start, length);
 }
 
 
@@ -936,7 +950,10 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 	TRACE("BlockAllocator::_Initialize(): free blocks: %" B_PRIdOFF "\n",
 		freeBlocks);
 
+	status = allocator->_CheckMetadata();
 	mutex_unlock(&allocator->fLock);
+	if (status != B_OK)
+		return status;
 
 	if (freeBlocks != volume->NumFreeBlocks()) {
 		TRACE("Counted free blocks (%" B_PRIdOFF ") doesn't match value in the"
@@ -948,3 +965,71 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 	return B_OK;
 }
 
+
+/*!	Checks that the metadata of the volume is not marked as free, or it would
+	be overwritten by new files. With flex_bg, the metadata of a group can be in
+	another group.
+*/
+status_t
+BlockAllocator::_CheckMetadata()
+{
+	bool has64bit = fVolume->Has64bitFeature();
+	uint32 blockSize = fVolume->BlockSize();
+
+	uint32 groupsPerBlock = blockSize / fVolume->GroupDescriptorSize();
+	uint32 descriptorBlocks = ((uint64)fNumGroups + groupsPerBlock - 1)
+		/ groupsPerBlock;
+	if (!_CheckAllocated(fFirstBlock, 1 + descriptorBlocks)) {
+		ERROR("BlockAllocator: the super block or the group descriptors are "
+			"marked as free, run e2fsck\n");
+		return B_BAD_DATA;
+	}
+
+	uint32 tableBlocks = ((uint64)fVolume->InodesPerGroup()
+		* fVolume->InodeSize() + blockSize - 1) / blockSize;
+
+	for (uint32 i = 0; i < fNumGroups; i++) {
+		ext2_block_group* group;
+		status_t status = fVolume->GetBlockGroup(i, &group);
+		if (status != B_OK)
+			return status;
+
+		if (!_CheckAllocated(group->BlockBitmap(has64bit), 1)
+			|| !_CheckAllocated(group->InodeBitmap(has64bit), 1)
+			|| !_CheckAllocated(group->InodeTable(has64bit), tableBlocks)) {
+			ERROR("BlockAllocator: metadata of block group %" B_PRIu32 " is "
+				"marked as free, run e2fsck\n", i);
+			return B_BAD_DATA;
+		}
+	}
+
+	return B_OK;
+}
+
+
+/*!	Returns whether none of the blocks can be allocated. The range can cross
+	block groups.
+*/
+bool
+BlockAllocator::_CheckAllocated(fsblock_t start, uint32 length)
+{
+	if (start < fFirstBlock || start >= fNumBlocks
+		|| length > fNumBlocks - start) {
+		return false;
+	}
+
+	start -= fFirstBlock;
+	while (length > 0) {
+		AllocationBlockGroup& group = fGroups[start / fBlocksPerGroup];
+		uint32 offset = start % fBlocksPerGroup;
+		uint32 count = min_c(length, group.NumBits() - offset);
+
+		if (!group.CheckAllocated(offset, count))
+			return false;
+
+		start += count;
+		length -= count;
+	}
+
+	return true;
+}
