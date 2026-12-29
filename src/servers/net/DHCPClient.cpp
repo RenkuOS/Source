@@ -718,8 +718,6 @@ DHCPClient::_Negotiate()
 		return errno;
 	}
 
-	bigtime_t previousLeaseTime = fLeaseTime;
-
 	status_t status = B_OK;
 	while (state != BOUND && fNegotiateThread != -1) {
 		status = _StateTransition(socket, state);
@@ -728,20 +726,6 @@ DHCPClient::_Negotiate()
 	}
 
 	close(socket);
-
-	if (fLeaseTime == 0)
-		fLeaseTime = previousLeaseTime;
-	if (fLeaseTime == 0)
-		fLeaseTime = 60 * 1000000LL;
-
-	if (fRenewalTime == 0)
-		fRenewalTime = fLeaseTime / 2;
-	if (fRebindingTime == 0)
-		fRebindingTime = fLeaseTime * 7 / 8;
-	fLeaseTime += fRequestTime;
-	fRenewalTime += fRequestTime;
-	fRebindingTime += fRequestTime;
-	_RestartLease(fRenewalTime);
 
 	fStatus = status;
 	if (status != B_OK) {
@@ -754,6 +738,9 @@ DHCPClient::_Negotiate()
 	// If we were asked to quit, the interface is being configured anew.
 	if (fNegotiateThread == -1)
 		return status;
+
+	dhcp_lease_times(fRequestTime, fLeaseTime, fRenewalTime, fRebindingTime);
+	_RestartLease(fRenewalTime);
 
 	// Do not wait for the replies: the server may be waiting for our looper
 	// to quit, and our looper waits for this thread.
@@ -1007,6 +994,13 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 	message_option option;
 	const uint8* data;
 	size_t size;
+
+	// These still hold the times of the previous lease. _Negotiate() sets the
+	// ones that the server leaves out.
+	fLeaseTime = 0;
+	fRenewalTime = 0;
+	fRebindingTime = 0;
+
 	while (message.NextOption(cookie, option, data, size, receivedSize)) {
 		// iterate through all options
 		switch (option) {
