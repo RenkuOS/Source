@@ -549,6 +549,7 @@ brcms_rate_answered(bool acknowledged, uint attempts, bool mcs, uint8 rate)
 #define BRCMS_CRYPTO_COOKIE 0x524b4354U
 #define BRCMS_CRYPTO_TAG 1
 extern int renku_ccmp_key_slot(const struct ieee80211_key*);
+int renku_ccmp_tx_prepare(const struct ieee80211_key* key, struct mbuf* m);
 static uint8_t sTxKeySlot[BRCMS_IN_FLIGHT];
 static void
 brcms_crypto_tag_free(struct m_tag* tag)
@@ -2235,6 +2236,9 @@ brcms_newstate(struct ieee80211vap* vap, enum ieee80211_state nstate, int arg)
 
 // Shared by key-update callbacks and the static net80211 crypto library.
 // Lock spans key selection through PN commit, not just the AES primitive.
+void renku_crypto_enter(struct ieee80211vap* vap);
+void renku_crypto_leave(struct ieee80211vap* vap);
+
 void
 renku_crypto_enter(struct ieee80211vap* vap)
 {

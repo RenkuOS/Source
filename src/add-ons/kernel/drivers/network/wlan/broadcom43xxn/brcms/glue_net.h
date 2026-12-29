@@ -149,6 +149,7 @@ void brcms_glue_rx_report(void);
 void brcms_glue_tx_report(void);
 bool brcms_glue_probe_trace_active(void);
 void brcms_glue_dma_report(void);
+void brcms_glue_chip_report(void);
 void brcms_glue_mac_report(void);
 uint32 brcms_glue_interrupt_count(void);
 

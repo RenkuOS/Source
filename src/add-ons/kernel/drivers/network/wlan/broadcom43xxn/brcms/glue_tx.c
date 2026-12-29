@@ -33,6 +33,7 @@
 
 #include "linux/types.h"
 
+#include <stdio.h>
 #include <KernelExport.h>
 #include <stddef.h>
 

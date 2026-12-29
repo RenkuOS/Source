@@ -623,6 +623,8 @@ brcms_glue_set_channel(uint32 channel, int wide)
 
 
 // Evaluated only while establishing a key; all online CPUs must support SSSE3.
+bool renku_ccmp_vector_supported(void);
+
 bool
 renku_ccmp_vector_supported(void)
 {

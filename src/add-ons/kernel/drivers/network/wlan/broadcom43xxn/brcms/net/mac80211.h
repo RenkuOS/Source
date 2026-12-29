@@ -52,6 +52,10 @@ struct ieee80211_vif { int unused; };
 struct ieee80211_sta { int unused; };
 struct ieee80211_channel { int unused; };
 struct ieee80211_supported_band { int unused; };
+
+void wiphy_err(struct wiphy* wiphy, const char* format, ...);
+bool ieee80211_queue_stopped(struct ieee80211_hw* hw, u16 queue);
+void ieee80211_stop_queue(struct ieee80211_hw* hw, u16 queue);
 /*!	What the stack above would ask of one of the four queues.
 
 	brcmsmac reads its own defaults into one of these and then programs the
