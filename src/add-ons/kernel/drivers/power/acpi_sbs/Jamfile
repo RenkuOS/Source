@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers power acpi_sbs ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders drivers ;
+
+KernelAddon acpi_sbs :
+	acpi_sbs.cpp
+	sbs_logic.cpp
+	;
+
+Depends acpi_sbs : acpi ;
