@@ -333,6 +333,9 @@ enum {
 	FLAG_WAS_ESTABLISHED		= 0x1000,
 		// this connection reached ESTABLISHED; only then does a send() once
 		// it is CLOSED fail with the pending error or EPIPE, not ENOTCONN
+	FLAG_WAS_RESET				= 0x40000,
+		// this connection did not end orderly; reading must not report the end
+		// of the stream then, not even after SO_ERROR has cleared the error
 	FLAG_DELETING				= 0x2000,
 	FLAG_POLICY_PENDING			= 0x4000,
 		// connect()'s SYN waits for the connection policy to decide
@@ -713,7 +716,8 @@ TCPEndpoint::Connect(const sockaddr* address)
 	// forget the send-error state of any previous connection on this socket:
 	// a stale, unconsumed socket->error (e.g. from an earlier failed connect)
 	// would mislabel the first send() of this connection once it is CLOSED
-	fFlags &= ~(FLAG_SEND_ERROR_REPORTED | FLAG_WAS_ESTABLISHED);
+	fFlags &= ~(FLAG_SEND_ERROR_REPORTED | FLAG_WAS_ESTABLISHED
+		| FLAG_WAS_RESET);
 	socket->error = B_OK;
 	fState = SYNCHRONIZE_SENT;
 	T(State(this));
@@ -1046,9 +1050,13 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 	*_buffer = NULL;
 
 	if (fState == CLOSED || fState == LISTEN) {
-		if (socket->error != B_OK)
-			return socket->error;
-		return ENOTCONN;
+		// After an orderly close, what is still queued can be read below,
+		// and then the end of the stream.
+		status_t status = _ClosedReceiveStatus();
+		if (status != B_OK)
+			return status;
+		if (fState == LISTEN)
+			return ENOTCONN;
 	}
 
 	bigtime_t timeout = 0;
@@ -1079,13 +1087,11 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 
 	while (true) {
 		if (fState == CLOSED) {
-			// The connection was reset while we waited: hand out what is
-			// still queued, then report the error, as on entry.
+			// The connection was closed, or reset while we waited: hand out
+			// what is still queued, then report the end or the error.
 			if (fReceiveQueue.Available() > 0)
 				break;
-			if (socket->error != B_OK)
-				return socket->error;
-			return ENOTCONN;
+			return _ClosedReceiveStatus();
 		}
 
 		if (fState == CLOSING || fState == WAIT_FOR_FINISH_ACKNOWLEDGE
@@ -1436,6 +1442,22 @@ TCPEndpoint::_ClosedSendStatus()
 //	#pragma mark - receive
 
 
+/*!	Returns what reading from a closed connection reports once nothing is
+	queued: \c B_OK for the end of the stream, or why there is none.
+*/
+status_t
+TCPEndpoint::_ClosedReceiveStatus() const
+{
+	// read it only once: SO_ERROR clears it without holding our lock
+	status_t error = socket->error;
+	if (error != B_OK)
+		return error;
+
+	return (fFlags & (FLAG_WAS_ESTABLISHED | FLAG_WAS_RESET))
+		== FLAG_WAS_ESTABLISHED ? B_OK : ENOTCONN;
+}
+
+
 void
 TCPEndpoint::_Close()
 {
@@ -1460,9 +1482,13 @@ TCPEndpoint::_Close()
 void
 TCPEndpoint::_HandleReset(status_t error)
 {
-	_Close();
+	fFlags |= FLAG_WAS_RESET;
 
+	// This sets the error, which has to be there before _Close() wakes up a
+	// program that waits in poll(), as SO_ERROR doesn't need our lock.
 	gSocketModule->notify(socket, B_SELECT_ERROR, error);
+
+	_Close();
 }
 
 
@@ -1733,9 +1759,11 @@ TCPEndpoint::_AvailableData() const
 
 	ssize_t availableData = fReceiveQueue.Available();
 
-	// Reading was shut down: once the queue is empty, that is the end of
-	// the stream, also on an accepted socket (which has no FLAG_CAN_NOTIFY).
-	if (availableData == 0 && (fFlags & FLAG_NO_RECEIVE) != 0)
+	// Reading was shut down, or both sides are done: once the queue is empty,
+	// that is the end of the stream, also on an accepted socket (which has no
+	// FLAG_CAN_NOTIFY).
+	if (availableData == 0 && ((fFlags & FLAG_NO_RECEIVE) != 0
+			|| ((fFlags & FLAG_WAS_ESTABLISHED) != 0 && !_ShouldReceive())))
 		return ESHUTDOWN;
 	if (availableData == 0 && !_ShouldReceive() && (fFlags & FLAG_CAN_NOTIFY) != 0)
 		return ENOTCONN;
@@ -2572,7 +2600,12 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 	// answers an unacceptable ACK, so it is left to tcp_receive_data()
 	if ((segmentAction & RESET) != 0 && fState != SYNCHRONIZE_SENT
 		&& _SendReset(true) == B_OK) {
-		fState = CLOSED;
+		if ((fFlags & FLAG_WAS_ESTABLISHED) != 0 && fState != CLOSED
+			&& fState != TIME_WAIT) {
+			// the program must not take this for the end of the stream
+			_HandleReset(ECONNRESET);
+		} else
+			fState = CLOSED;
 		segmentAction &= ~RESET;
 	}
 
