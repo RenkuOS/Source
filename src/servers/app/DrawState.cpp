@@ -399,7 +399,13 @@ DrawState*
 DrawState::Squash() const
 {
 	DrawState* const squashedState = new(nothrow) DrawState(*this);
-	return squashedState->PushState();
+	if (squashedState != NULL && fPreviousState.IsSet()) {
+		// The origin, scale and transform are relative to those of the previous
+		// state, and might be set again.
+		squashedState->fPreviousState.SetTo(
+			new(nothrow) DrawState(*fPreviousState.Get()));
+	}
+	return squashedState;
 }
 
 

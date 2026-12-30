@@ -291,7 +291,11 @@ OffscreenCanvas::~OffscreenCanvas()
 void
 OffscreenCanvas::ResyncDrawState()
 {
-	fDrawingEngine->SetDrawState(fDrawState.Get());
+	// Transforms are relative to the origin, as in a view.
+	BPoint origin(0, 0);
+	PenToScreenTransform().Apply(&origin);
+	fDrawingEngine->SetDrawState(fDrawState.Get(), (int32)origin.x,
+		(int32)origin.y);
 }
 
 

@@ -470,7 +470,20 @@ BRect
 PictureAlphaMask::DetermineBoundingBox() const
 {
 	BRect boundingBox;
-	PictureBoundingBoxPlayer::Play(fPicture, fDrawState.Get(), &boundingBox);
+
+	// _RenderSource() plays the picture in a pushed state, so that the origin
+	// and scale it sets are relative to those of the view.
+	ObjectDeleter<DrawState> drawState(
+		new(std::nothrow) DrawState(*fDrawState.Get()));
+	if (!drawState.IsSet())
+		return boundingBox;
+	DrawState* const pushedState = drawState->PushState();
+	if (pushedState == NULL)
+		return boundingBox;
+	drawState.Detach();
+	drawState.SetTo(pushedState);
+
+	PictureBoundingBoxPlayer::Play(fPicture, drawState.Get(), &boundingBox);
 
 	if (!boundingBox.IsValid())
 		return boundingBox;
