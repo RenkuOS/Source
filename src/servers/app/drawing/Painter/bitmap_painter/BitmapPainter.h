@@ -53,6 +53,8 @@ private:
 			color_space				fColorSpace;
 			uint32					fOptions;
 
+			BRect					fSourceRect;
+				// within the bitmap, unless tiled
 			BRect					fDestinationRect;
 			double					fScaleX;
 			double					fScaleY;
