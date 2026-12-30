@@ -67,13 +67,14 @@ align_address(addr_t address, size_t alignment)
 }
 
 
+/*!	The search for a free spot starts behind the last area below \a start,
+	which can be an area placed lower at an exact address: never go below
+	\a start, whatever the address specification.
+*/
 static inline addr_t
-align_address(addr_t address, size_t alignment, uint32 addressSpec,
-	addr_t baseAddress)
+align_address(addr_t address, size_t alignment, addr_t start)
 {
-	if (is_base_address_spec(addressSpec))
-		address = std::max(address, baseAddress);
-	return align_address(address, alignment);
+	return align_address(std::max(address, start), alignment);
 }
 
 
@@ -654,7 +655,7 @@ second_chance:
 			// keep walking
 			while (next != NULL && next->Base() + next->Size() - 1 <= end) {
 				addr_t alignedBase = align_address(last->Base() + last->Size(),
-					alignment, addressSpec, start);
+					alignment, start);
 				addr_t nextBase = std::min(end, next->Base() - 1);
 
 				if (is_valid_spot(last->Base() + (last->Size() - 1),
@@ -678,7 +679,7 @@ second_chance:
 				break;
 
 			addr_t alignedBase = align_address(last->Base() + last->Size(),
-				alignment, addressSpec, start);
+				alignment, start);
 
 			if (next == NULL && is_valid_spot(last->Base() + (last->Size() - 1),
 					alignedBase, size, end)) {

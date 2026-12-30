@@ -23,7 +23,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <syscalls.h>
 
 
 #define LOW			0x10000ul
@@ -140,6 +143,60 @@ test_mmap(void)
 		"hint %#lx: %p", LOW, result);
 	if (result != MAP_FAILED)
 		munmap(result, B_PAGE_SIZE);
+}
+
+
+/*!	The search for room starts behind the last area below 1 MB, which can be
+	the one at LOW. In a forked child the next-insert hint is not set yet, so
+	that area is where the search starts. A guard page at ANY_BASE + 1 page
+	leaves one page free at ANY_BASE, so that the randomized search has
+	(almost) nothing but the space below 1 MB to choose from if it goes there.
+*/
+static void
+test_any_after_low_area(void)
+{
+	static const uint32 kSpecs[] = { B_ANY_ADDRESS, B_RANDOMIZED_ANY_ADDRESS };
+	static const char* const kNames[] = { "B_ANY_ADDRESS",
+		"B_RANDOMIZED_ANY_ADDRESS" };
+
+	printf("forked child: B_ANY_ADDRESS areas start at %#lx, not behind an "
+		"area at %#lx\n", ANY_BASE, LOW);
+	void* low = (void*)LOW;
+	area_id lowArea = create_area("low", &low, B_EXACT_ADDRESS, B_PAGE_SIZE,
+		B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+	void* guard = (void*)(ANY_BASE + B_PAGE_SIZE);
+	area_id guardArea = area_for((void*)ANY_BASE) < 0
+		? create_area("guard", &guard, B_EXACT_ADDRESS, B_PAGE_SIZE, B_NO_LOCK,
+			B_READ_AREA) : -1;
+	CHECK(lowArea >= 0, "area at %#lx: %s", LOW, strerror(lowArea));
+	if (guardArea < 0)
+		printf("  no guard page at %#lx\n", ANY_BASE + B_PAGE_SIZE);
+
+	for (size_t i = 0; lowArea >= 0 && i < sizeof(kSpecs) / sizeof(kSpecs[0]);
+			i++) {
+		pid_t child = fork();
+		if (child == 0) {
+			void* address = NULL;
+			area_id area = _kern_create_area("any", &address, kSpecs[i],
+				B_PAGE_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+			if (area < 0)
+				_exit(2);
+			if ((addr_t)address < ANY_BASE) {
+				printf("  %s in the child: %p\n", kNames[i], address);
+				_exit(1);
+			}
+			_exit(0);
+		}
+		int status = -1;
+		CHECK(child > 0 && waitpid(child, &status, 0) == child
+				&& WIFEXITED(status) && WEXITSTATUS(status) == 0,
+			"%s in a forked child: status %#x", kNames[i], status);
+	}
+
+	if (guardArea >= 0)
+		delete_area(guardArea);
+	if (lowArea >= 0)
+		delete_area(lowArea);
 }
 
 
@@ -263,6 +320,7 @@ main()
 	setvbuf(stdout, NULL, _IONBF, 0);
 	test_create_area();
 	test_mmap();
+	test_any_after_low_area();
 	test_reservation();
 	report_large_shared_memory();
 
