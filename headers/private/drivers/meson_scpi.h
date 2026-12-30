@@ -13,6 +13,14 @@
 
 #define MESON_SCPI_MODULE_NAME "generic/meson_scpi/v1"
 
+#define MESON_SCPI_MAX_POINTS	16
+
+
+struct meson_scpi_point {
+	uint32	hertz;
+	uint32	millivolts;
+};
+
 
 /*!	The system control processor (SCP) of the Amlogic S905X, which owns the
 	CPU clock, its supply and the temperature sensor. One lock for all
@@ -21,6 +29,14 @@
 */
 typedef struct meson_scpi_module_info {
 	module_info	info;
+
+	/*!	The operating points of the CPUs, slowest first. */
+	status_t	(*get_points)(meson_scpi_point points[MESON_SCPI_MAX_POINTS],
+					uint32* _count);
+	status_t	(*get_point)(uint32* _index);
+
+	/*!	The SCP changes the supply and the clock, in the right order. */
+	status_t	(*set_point)(uint32 index);
 
 	/*!	The temperature of the SoC, in degrees Celsius. */
 	status_t	(*get_temperature)(int32* _celsius);
