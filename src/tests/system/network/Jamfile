@@ -72,6 +72,9 @@ SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 SimpleTest tcp_reconnect_test : tcp_reconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_read_end_test : tcp_read_end_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_parallel_upload_test : tcp_parallel_upload_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
