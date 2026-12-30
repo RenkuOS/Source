@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators heic ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src libs hevc ] ;
+
+AddResources HEICTranslator : HEICTranslator.rdef ;
+
+local sources =
+	HEICMain.cpp
+	HEICTranslator.cpp
+	HEICDecoder.cpp
+	HEIFReader.cpp
+	ConfigView.cpp
+	;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		# the HEVC decoder (src/libs/hevc) is C++17, which gcc 2 cannot build
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			Translator [ MultiArchDefaultGristFiles HEICTranslator ] :
+				$(sources)
+				: be translation [ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+					[ MultiArchDefaultGristFiles libhevc.a ]
+					[ TargetLibstdc++ ] localestub
+				: true
+			;
+		}
+	}
+}
+
+DoCatalogs HEICTranslator :
+	x-vnd.Haiku-HEICTranslator
+	:
+	HEICMain.cpp
+	ConfigView.cpp
+	HEICTranslator.cpp
+;

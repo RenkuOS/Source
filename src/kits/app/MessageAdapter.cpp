@@ -20,6 +20,10 @@
 
 namespace BPrivate {
 
+
+// how deeply messages nested in a KMessage are converted
+static const int32 kMaxKMessageNesting = 32;
+
 #define R5_MESSAGE_FLAG_VALID			0x01
 #define R5_MESSAGE_FLAG_INCLUDE_TARGET	0x02
 #define R5_MESSAGE_FLAG_INCLUDE_REPLY	0x04
@@ -200,12 +204,14 @@ MessageAdapter::Unflatten(uint32 format, BMessage *into, const void *buffer, ssi
 			size = ((KMessage::Header *)buffer)->size;
 		KMessage message;
 		status_t result = message.SetTo(buffer, size);
+		if (result == B_OK)
+			result = _ConvertFromKMessage(&message, into);
 		if (result != B_OK)
-			return result;
-
-		return _ConvertFromKMessage(&message, into);
+			into->MakeEmpty();
+		return result;
 	}
 
+	status_t result = B_NOT_A_MESSAGE;
 	try {
 		switch (format) {
 			case MESSAGE_FORMAT_R5:
@@ -214,7 +220,8 @@ MessageAdapter::Unflatten(uint32 format, BMessage *into, const void *buffer, ssi
 				if (size < 0)
 					size = header->flattened_size;
 				BMemoryIO stream((uint8*)buffer + sizeof(uint32), size - sizeof(uint32));
-				return _UnflattenR5Message(format, into, &stream);
+				result = _UnflattenR5Message(format, into, &stream);
+				break;
 			}
 
 			case MESSAGE_FORMAT_R5_SWAPPED:
@@ -223,7 +230,8 @@ MessageAdapter::Unflatten(uint32 format, BMessage *into, const void *buffer, ssi
 				if (size < 0)
 					size = __swap_int32(header->flattened_size);
 				BMemoryIO stream((uint8*)buffer + sizeof(uint32), size - sizeof(uint32));
-				return _UnflattenR5Message(format, into, &stream);
+				result = _UnflattenR5Message(format, into, &stream);
+				break;
 			}
 
 			case MESSAGE_FORMAT_DANO:
@@ -237,37 +245,45 @@ MessageAdapter::Unflatten(uint32 format, BMessage *into, const void *buffer, ssi
 				}
 
 				BMemoryIO stream((uint8*)buffer + sizeof(uint32), size - sizeof(uint32));
-				return _UnflattenDanoMessage(format, into, &stream);
+				result = _UnflattenDanoMessage(format, into, &stream);
+				break;
 			}
 		}
 	} catch (status_t error) {
-		into->MakeEmpty();
-		return error;
+		result = error;
 	}
 
-	return B_NOT_A_MESSAGE;
+	// don't leave the fields read before the error in the message
+	if (result != B_OK)
+		into->MakeEmpty();
+	return result;
 }
 
 
 /*static*/ status_t
 MessageAdapter::Unflatten(uint32 format, BMessage *into, BDataIO *stream)
 {
+	status_t result = B_NOT_A_MESSAGE;
 	try {
 		switch (format) {
 			case MESSAGE_FORMAT_R5:
 			case MESSAGE_FORMAT_R5_SWAPPED:
-				return _UnflattenR5Message(format, into, stream);
+				result = _UnflattenR5Message(format, into, stream);
+				break;
 
 			case MESSAGE_FORMAT_DANO:
 			case MESSAGE_FORMAT_DANO_SWAPPED:
-				return _UnflattenDanoMessage(format, into, stream);
+				result = _UnflattenDanoMessage(format, into, stream);
+				break;
 		}
 	} catch (status_t error) {
-		into->MakeEmpty();
-		return error;
+		result = error;
 	}
 
-	return B_NOT_A_MESSAGE;
+	// don't leave the fields read before the error in the message
+	if (result != B_OK)
+		into->MakeEmpty();
+	return result;
 }
 
 
@@ -318,10 +334,15 @@ MessageAdapter::ConvertToKMessage(const BMessage* from, KMessage& to)
 
 /*static*/ status_t
 MessageAdapter::_ConvertFromKMessage(const KMessage *fromMessage,
-	BMessage *toMessage)
+	BMessage *toMessage, int32 depth)
 {
 	if (!fromMessage || !toMessage)
 		return B_BAD_VALUE;
+
+	// each nested message is converted recursively: don't let a message from
+	// a file or another team run the stack out
+	if (depth >= kMaxKMessageNesting)
+		return B_BAD_DATA;
 
 	// make empty and init what of the target message
 	toMessage->MakeEmpty();
@@ -351,7 +372,8 @@ MessageAdapter::_ConvertFromKMessage(const KMessage *fromMessage,
 					KMessage message;
 					if (message.SetTo(data, size) == B_OK) {
 						BMessage bMessage;
-						result = _ConvertFromKMessage(&message, &bMessage);
+						result = _ConvertFromKMessage(&message, &bMessage,
+							depth + 1);
 						if (result < B_OK)
 							return result;
 

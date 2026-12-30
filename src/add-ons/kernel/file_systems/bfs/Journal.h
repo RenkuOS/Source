@@ -35,6 +35,8 @@ public:
 			size_t			CurrentTransactionSize() const;
 			bool			CurrentTransactionTooLarge() const;
 
+			status_t		FlushLog(bool* _flushed = NULL,
+								bool alreadyLocked = false);
 			status_t		FlushLogAndBlocks();
 			status_t		FlushLogAndLockJournal();
 
@@ -43,6 +45,13 @@ public:
 
 	inline	uint32			FreeLogBlocks() const;
 
+			uint32			RetiredBelow() const
+								{ return (uint32)atomic_get(
+									(int32*)&fRetiredBelow); }
+								// log entries with a lower sequence number
+								// can no longer be replayed
+
+			bool			HasRoomFor(uint32 blocks, bool forLog) const;
 			status_t		MoveLog(block_run newLog);
 			void			LogResized();
 			bool			IsEmpty();
@@ -56,9 +65,15 @@ private:
 								{ return fHasSubtransaction; }
 
 			status_t		_FlushLog(bool canWait, bool flushBlocks,
-								bool alreadyLocked = false);
+								bool alreadyLocked = false,
+								bool* _flushed = NULL);
 			uint32			_TransactionSize() const;
-			status_t		_WriteTransactionToLog();
+			void			_WrapLogPositions();
+			void			_FlushAndPromoteRetired();
+			void			_RetireWrittenEntries();
+			void			_KeepAppliedFrees();
+			status_t		_WriteTransactionToLog(bool* _flushed = NULL);
+			status_t		_WriteLogEntry(bool* _flushed, bool* _moreFrees);
 			status_t		_CheckRunArray(const run_array* array);
 			status_t		_ReplayRunArray(int32* start);
 			status_t		_TransactionDone(bool success);
@@ -83,6 +98,25 @@ private:
 			int32			fTransactionID;
 			bool			fHasSubtransaction;
 			bool			fSeparateSubTransactions;
+			int32			fPendingFreesAtStart;
+				// pending block allocator frees when the current
+				// (sub-)transaction started; an abort discards the rest
+			int32			fPendingFreesAtBatchStart;
+				// ... and when the transaction that is not in the log yet
+				// started, for an abort of all of it
+
+			uint32			fNextSequence;
+				// sequence number of the next log entry
+			uint32			fRetiredPending;
+				// log start has moved past the entries below this, but
+				// that may not have reached the disk yet
+			int32			fRetiredBelow;
+				// ... and this, after a drive cache flush (atomic)
+			mutex			fRetireLock;
+				// serializes _RetireWrittenEntries()
+			int32			fRetireRequested;
+			int32			fFlushRequested;
+				// work for the log flusher thread (atomic)
 
 			thread_id		fLogFlusher;
 			sem_id			fLogFlusherSem;
@@ -210,6 +244,9 @@ private:
 	Transaction(const Transaction& other);
 	Transaction& operator=(const Transaction& other);
 		// no implementation
+
+	friend class Journal;
+		// to make changes in its current transaction while writing it
 
 	Journal*				fJournal;
 	TransactionListeners	fListeners;

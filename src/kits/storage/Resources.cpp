@@ -14,6 +14,7 @@
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "ResourceFile.h"
 #include "ResourceItem.h"
@@ -22,12 +23,6 @@
 
 using namespace BPrivate::Storage;
 using namespace std;
-
-
-// debugging
-//#define DBG(x) x
-#define DBG(x)
-#define OUT	printf
 
 
 // Creates an unitialized BResources object.
@@ -421,6 +416,10 @@ BResources::AddResource(type_code type, int32 id, const void* data,
 		error = InitCheck();
 	if (error == B_OK)
 		error = (fReadOnly ? B_NOT_ALLOWED : B_OK);
+	if (error == B_OK && name != NULL && strlen(name) >= UINT16_MAX) {
+		// the file stores the name's size, null included, in 16 bits
+		error = B_BAD_VALUE;
+	}
 	if (error == B_OK) {
 		ResourceItem* item = new(nothrow) ResourceItem;
 		if (!item)

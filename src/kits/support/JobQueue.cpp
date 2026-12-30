@@ -58,6 +58,8 @@ JobQueue::JobQueue(bool ownsJobs)
 	:
 	fLock("job queue"),
 	fNextTicketNumber(1),
+	fQueuedJobs(NULL),
+	fHaveRunnableJobSem(-1),
 	fOwnsJobs(ownsJobs)
 {
 	fInitStatus = _Init();
@@ -179,6 +181,17 @@ JobQueue::JobFailed(BJob* job)
 }
 
 
+void
+JobQueue::JobAborted(BJob* job)
+{
+	// A job that was canceled will not succeed either, so its dependants
+	// can never run
+	BAutolock lock(&fLock);
+	if (lock.IsLocked())
+		_RemoveDependantJobsOf(job);
+}
+
+
 BJob*
 JobQueue::Pop()
 {
@@ -193,6 +206,15 @@ JobQueue::Pop()
 status_t
 JobQueue::Pop(bigtime_t timeout, bool returnWhenEmpty, BJob** _job)
 {
+	// A wakeup can find no runnable job, as the semaphore may count jobs
+	// that were popped already: wait until the same deadline after one
+	uint32 timeoutFlags = B_RELATIVE_TIMEOUT;
+	bigtime_t now = system_time();
+	if (timeout > 0 && timeout < B_INFINITE_TIMEOUT - now) {
+		timeoutFlags = B_ABSOLUTE_TIMEOUT;
+		timeout += now;
+	}
+
 	BAutolock lock(&fLock);
 	if (lock.IsLocked()) {
 		while (true) {
@@ -210,8 +232,8 @@ JobQueue::Pop(bigtime_t timeout, bool returnWhenEmpty, BJob** _job)
 			status_t result;
 			do {
 				lock.Unlock();
-				result = acquire_sem_etc(fHaveRunnableJobSem, 1,
-					B_RELATIVE_TIMEOUT, timeout);
+				result = acquire_sem_etc(fHaveRunnableJobSem, 1, timeoutFlags,
+					timeout);
 				if (!lock.Lock())
 					return B_ERROR;
 			} while (result == B_INTERRUPTED);
@@ -313,6 +335,7 @@ JobQueue::_RemoveDependantJobsOf(BJob* job)
 		}
 
 		if (dependantJob->State() != B_JOB_STATE_ABORTED) {
+			BJob::Private(*dependantJob).SetResult(B_CANCELED);
 			BJob::Private(*dependantJob).SetState(B_JOB_STATE_ABORTED);
 			BJob::Private(*dependantJob).NotifyStateListeners();
 		}

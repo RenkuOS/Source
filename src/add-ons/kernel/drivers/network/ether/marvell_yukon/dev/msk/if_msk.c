@@ -156,7 +156,16 @@ static int msi_disable = 0;
 TUNABLE_INT("hw.msk.msi_disable", &msi_disable);
 static int legacy_intr = 0;
 TUNABLE_INT("hw.msk.legacy_intr", &legacy_intr);
+#ifdef __HAIKU__
+/*
+ * The network stack asks for the largest MTU a device can do, but uses 1500.
+ * Jumbo buffers are not contiguous in memory here, so each packet, however
+ * small, would cost a copy of all 9 KB from a bounce buffer.
+ */
+static int jumbo_disable = 1;
+#else
 static int jumbo_disable = 0;
+#endif
 TUNABLE_INT("hw.msk.jumbo_disable", &jumbo_disable);
 
 #define MSK_CSUM_FEATURES	(CSUM_TCP | CSUM_UDP)
@@ -3241,9 +3250,20 @@ msk_rxeof(struct msk_if_softc *sc_if, uint32_t status, uint32_t control,
 			m->m_pkthdr.ether_vtag = sc_if->msk_vtag;
 			m->m_flags |= M_VLANTAG;
 		}
+#ifdef __HAIKU__
+		/*
+		 * Keep the lock: if_input() only queues the packet here. Without
+		 * the lock, msk_tick() can enter msk_handle_events() in between,
+		 * and the two overwrite each other's position in the status ring.
+		 * It then waits for an entry that was already handled, and the
+		 * interrupt is never cleared.
+		 */
+		if_input(ifp, m);
+#else
 		MSK_IF_UNLOCK(sc_if);
 		if_input(ifp, m);
 		MSK_IF_LOCK(sc_if);
+#endif
 	} while (0);
 
 	MSK_RX_INC(sc_if->msk_cdata.msk_rx_cons, MSK_RX_RING_CNT);
@@ -3306,9 +3326,13 @@ msk_jumbo_rxeof(struct msk_if_softc *sc_if, uint32_t status, uint32_t control,
 			m->m_pkthdr.ether_vtag = sc_if->msk_vtag;
 			m->m_flags |= M_VLANTAG;
 		}
+#ifdef __HAIKU__
+		if_input(ifp, m);	/* locked, see msk_rxeof() */
+#else
 		MSK_IF_UNLOCK(sc_if);
 		if_input(ifp, m);
 		MSK_IF_LOCK(sc_if);
+#endif
 	} while (0);
 
 	MSK_RX_INC(sc_if->msk_cdata.msk_rx_cons, MSK_JUMBO_RX_RING_CNT);

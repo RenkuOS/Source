@@ -29,6 +29,10 @@
 #include "StatItem.h"
 #include "Tree.h"
 
+#if !USER
+#	include <kernel.h>
+#endif
+
 
 // min and max
 // We don't want to include <algobase.h> otherwise we also get <iostream.h>
@@ -37,6 +41,19 @@ template<typename C>
 static inline C min(const C &a, const C &b) { return (a < b ? a : b); }
 template<typename C>
 static inline C max(const C &a, const C &b) { return (a > b ? a : b); }
+
+// The read hook passes the caller's buffer, which belongs to userland when
+// the read comes from a syscall; reading a symlink passes a kernel buffer.
+static inline status_t
+copy_to_buffer(void *buffer, const void *data, size_t size)
+{
+#if !USER
+	if (IS_USER_ADDRESS(buffer))
+		return user_memcpy(buffer, data, size);
+#endif
+	memcpy(buffer, data, size);
+	return B_OK;
+}
 
 /*!
 	\class TreePath
@@ -1522,7 +1539,7 @@ StreamReader::_ReadIndirectItem(off_t offset, void *buffer, size_t bufferSize)
 			off_t blockOffset = i * (off_t)fBlockSize;
 			uint32 localOffset = max_c(0LL, offset - blockOffset);
 			uint32 toRead = min_c(fBlockSize - localOffset, bufferSize);
-			memcpy(buffer,
+			error = copy_to_buffer(buffer,
 				reinterpret_cast<uint8*>(block->GetData()) + localOffset,
 				toRead);
 
@@ -1545,8 +1562,7 @@ StreamReader::_ReadDirectItem(off_t offset, void *buffer, size_t bufferSize)
 {
 //PRINT(("StreamReader::_ReadDirectItem(%lld, %p, %lu)\n", offset, buffer, bufferSize));
 	// copy the data into the buffer
-	memcpy(buffer,
+	return copy_to_buffer(buffer,
 		reinterpret_cast<uint8*>(fItem.GetData()) + offset, bufferSize);
-	return B_OK;
 }
 

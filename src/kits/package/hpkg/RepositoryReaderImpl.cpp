@@ -19,6 +19,8 @@
 #include <Message.h>
 
 #include <FdIO.h>
+#include <MessageAdapter.h>
+#include <MessagePrivate.h>
 
 #include <package/hpkg/HPKGDefsPrivate.h>
 #include <package/hpkg/RepositoryContentHandler.h>
@@ -33,13 +35,6 @@ namespace BPrivate {
 
 //#define TRACE(format...)	printf(format)
 #define TRACE(format...)	do {} while (false)
-
-
-// maximum repository info size we support reading
-static const size_t kMaxRepositoryInfoSize		= 1 * 1024 * 1024;
-
-// maximum package attributes size we support reading
-static const size_t kMaxPackageAttributesSize	= 64 * 1024 * 1024;
 
 
 // #pragma mark - PackagesAttributeHandler
@@ -224,7 +219,7 @@ RepositoryReaderImpl::Init(BPositionIO* file, bool keepFile)
 	error = InitSection(fPackageAttributesSection,
 		UncompressedHeapSize(),
 		B_BENDIAN_TO_HOST_INT64(header.packages_length),
-		kMaxPackageAttributesSize,
+		kMaxRepositoryPackagesSize,
 		B_BENDIAN_TO_HOST_INT64(header.packages_strings_length),
 		B_BENDIAN_TO_HOST_INT64(header.packages_strings_count));
 	if (error != B_OK)
@@ -248,12 +243,23 @@ RepositoryReaderImpl::Init(BPositionIO* file, bool keepFile)
 	if (error != B_OK)
 		return error;
 
-	// unarchive repository info
+	// unarchive repository info; the writer always flattens it in the native
+	// format, and BMessage would also take the other formats (KMessage, R5,
+	// Dano), which are not meant for untrusted data. Nor is a message passed
+	// by area: Unflatten() would take over the area named in the header.
 	BMessage repositoryInfoArchive;
-	error = repositoryInfoSection.uncompressedLength < sizeof(uint32)
-		? B_BAD_DATA
-		: repositoryInfoArchive.Unflatten(repositoryInfoSection.data,
-			repositoryInfoSection.uncompressedLength);
+	BMessage::message_header messageHeader;
+	if (repositoryInfoSection.uncompressedLength < sizeof(messageHeader))
+		error = B_BAD_DATA;
+	else {
+		memcpy(&messageHeader, repositoryInfoSection.data,
+			sizeof(messageHeader));
+		error = messageHeader.format != MESSAGE_FORMAT_HAIKU
+				|| (messageHeader.flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
+			? B_BAD_DATA
+			: repositoryInfoArchive.Unflatten(repositoryInfoSection.data,
+				repositoryInfoSection.uncompressedLength);
+	}
 	if (error != B_OK) {
 		ErrorOutput()->PrintError(
 			"Error: Unable to unflatten repository info archive!\n");

@@ -66,6 +66,15 @@ public:
 			// contains an illegal character which should be ignored.
 		_TestStringGeneric("X", "\"X\"");
 			// a simple string with a single character
+		_TestStringGeneric("\xf0\x9f\x98\x80!", "\"\\ud83d\\ude00!\"");
+			// U+1F600, above U+FFFF: needs a surrogate pair
+		_TestStringGeneric("\xf0\x90\x80\x80\xf4\x8f\xbf\xbf",
+			"\"\\ud800\\udc00\\udbff\\udfff\"");
+			// the first and the last one of those, U+10000 and U+10FFFF
+		_TestStringGeneric("\xef\xbf\xbd", "\"\\ufffd\"");
+			// below U+10000: still a single escape
+		_TestStringGeneric("\xef\xbf\xbf", "\"\\uffff\"");
+			// U+FFFF, the last one of those
 	}
 
 	void TestFalse()

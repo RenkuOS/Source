@@ -77,6 +77,7 @@ const static struct type_map {
 	{{0xAF9B60A0, 0x1431, 0x4F62, 0xBC683311714A69ADLL},
 		"Microsoft LDM data"},
 	// Apple partitions
+	{{0x7C3457EF, 0x0000, 0x11AA, 0xAA1100306543ECACLL}, "Apple APFS"},
 	{{0x426F6F74, 0x0000, 0x11AA, 0xAA1100306543ECACLL}, "Apple boot"},
 	{{0x48465300, 0x0000, 0x11AA, 0xAA1100306543ECACLL}, "Apple data (HFS+)"},
 	{{0x4C616265, 0x6C00, 0x11AA, 0xAA1100306543ECACLL}, "Apple data"},

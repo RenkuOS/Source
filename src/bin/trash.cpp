@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <app/Message.h>
 #include <app/Messenger.h>
 #include <kernel/fs_attr.h>
@@ -61,7 +63,12 @@ status_t trash(const char *f)
 	const char *original_path;
 	char trash_dir[B_PATH_NAME_LENGTH];
 	char trashed_file[B_PATH_NAME_LENGTH];
-	dev = dev_for_path(f);
+	// The trash is on the volume of the entry itself, not on that of the
+	// file a symbolic link points to: dev_for_path() would follow the link.
+	struct stat st;
+	if (lstat(f, &st) < 0)
+		return errno;
+	dev = st.st_dev;
 	err = find_directory(B_TRASH_DIRECTORY, dev, false, trash_dir, B_PATH_NAME_LENGTH);
 	if (err < 0)
 		return err;

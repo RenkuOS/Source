@@ -63,6 +63,7 @@ private:
 class SPIBus {
 public:
 								SPIBus(device_node* node, uint8 id);
+								~SPIBus();
 
 			status_t			InitCheck() const { return fStatus; }
 
@@ -76,12 +77,20 @@ public:
 			status_t			AcquireBus();
 			void				ReleaseBus();
 
+			// Only the lock, without the controller's hooks. Do not call
+			// AcquireBus() or Transfer() while holding just this.
+			status_t			Lock()
+									{ return recursive_lock_lock(&fLock); }
+			void				Unlock()
+									{ recursive_lock_unlock(&fLock); }
+
 private:
 			status_t			fStatus;
 			device_node*		fNode;
 			uint8				fID;
 			spi_sim_interface*	fController;
 			void*				fCookie;
+			recursive_lock		fLock;
 };
 
 

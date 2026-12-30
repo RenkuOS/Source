@@ -54,6 +54,11 @@ static uint32 sPreloadedAddonCount = 0;
 
 static recursive_lock sLock = RECURSIVE_LOCK_INITIALIZER(kLockName);
 
+// libroot's _thread_atexit_hooks_for_each_dso(), once it has been looked up
+typedef void (*thread_atexit_hook_callback)(void* dsoHandle, void* cookie);
+static void (*sThreadAtExitHooksForEachDSO)(thread_atexit_hook_callback,
+	void*) = NULL;
+
 
 static const char *
 find_dt_string(image_t *image, int32 d_tag)
@@ -146,8 +151,17 @@ preload_images(image_t **image, int32 *_count = NULL)
 		memcpy(path, imagePath, pathLen);
 		path[pathLen] = '\0';
 
-		// load the image
-		preload_image(path, &image[count++]);
+		// Load the image. One that cannot be loaded is left out, as glibc
+		// does, so that a stale LD_PRELOAD does not keep every program
+		// from starting.
+		status_t status = preload_image(path, &image[count]);
+		if (status < B_OK) {
+			image[count] = NULL;
+			FATAL("%s from LD_PRELOAD cannot be preloaded: %s; ignored\n",
+				path, strerror(status));
+			continue;
+		}
+		count++;
 	}
 
 	KTRACE("rld: preload_images count: %d", count);
@@ -190,8 +204,13 @@ load_immediate_dependencies(image_t *image, bool preload)
 	}
 
 	memset(image->needed, 0, image->num_needed * sizeof(image_t *));
-	if (preload)
-		preload_images(image->needed);
+	if (preload) {
+		// the images that could not be loaded are not in the list
+		int32 loadedCount;
+		preload_images(image->needed, &loadedCount);
+		image->num_needed -= preloadedCount - loadedCount;
+		preloadedCount = loadedCount;
+	}
 	runpath = find_dt_runpath(image);
 	if (runpath == NULL)
 		rpath = find_dt_rpath(image);
@@ -719,6 +738,56 @@ err:
 }
 
 
+static void
+mark_image_needed_by_threads(void* dsoHandle, void* _lastHandle)
+{
+	// the hooks of a thread tend to belong to few images
+	void** lastHandle = (void**)_lastHandle;
+	if (dsoHandle == *lastHandle)
+		return;
+	*lastHandle = dsoHandle;
+
+	image_t* image = find_loaded_image_by_address((addr_t)dsoHandle);
+	if (image != NULL)
+		image->flags |= RFLAG_NEEDED_BY_THREADS;
+}
+
+
+/*!	Sets RFLAG_NEEDED_BY_THREADS for the loaded images in which a thread has
+	yet to call a hook that it registered with __cxa_thread_atexit_impl(),
+	that is the destructor of a thread_local object, and clears it for the
+	others. libroot has the list of these hooks.
+	To be called before put_image() and put_images_kept_for_threads().
+*/
+static void
+update_images_needed_by_threads()
+{
+	for (image_t* image = get_loaded_images().head; image != NULL;
+			image = image->next) {
+		image->flags &= ~RFLAG_NEEDED_BY_THREADS;
+	}
+
+	if (sThreadAtExitHooksForEachDSO == NULL) {
+		// A libroot without the function keeps no such hooks.
+		image_t* libroot = find_loaded_image_by_name("libroot.so",
+			IMAGE_TYPE_TO_MASK(B_LIBRARY_IMAGE));
+		void* function;
+		if (libroot == NULL
+			|| find_symbol(libroot,
+				SymbolLookupInfo("_thread_atexit_hooks_for_each_dso",
+					B_SYMBOL_TYPE_TEXT), &function) != B_OK) {
+			return;
+		}
+
+		sThreadAtExitHooksForEachDSO
+			= (void (*)(thread_atexit_hook_callback, void*))function;
+	}
+
+	void* lastHandle = NULL;
+	sThreadAtExitHooksForEachDSO(&mark_image_needed_by_threads, &lastHandle);
+}
+
+
 status_t
 unload_library(void* handle, image_id imageID, bool addOn)
 {
@@ -739,7 +808,18 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		update_image_ids();
 	}
 
+	// Only process images made disposable by this unload_library() call.
+	// If invoked recursively from a destructor of an outer unload, leave any
+	// images already queued by the outer unload untouched.
+	image_t* prevTail = get_disposable_images().tail;
+
 	// we only check images that have been already initialized
+
+	// An image that threads still have hooks in is kept. Those that were
+	// kept by earlier calls for threads that have called their hooks by now
+	// (or are gone) are unloaded with this one: a thread does not unload
+	// anything when it exits.
+	update_images_needed_by_threads();
 
 	if (handle != NULL) {
 		image = (image_t*)handle;
@@ -752,10 +832,20 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		// unload image
 		if (type != image->type)
 			return B_BAD_VALUE;
+
+		// an add-on that was unloaded before, and only kept for threads
+		if ((image->flags & RFLAG_KEPT_FOR_THREADS) != 0
+			&& image->ref_count == 1) {
+			return B_BAD_IMAGE_ID;
+		}
+
 		put_image(image);
 	}
 
-	while ((image = get_disposable_images().head) != NULL) {
+	put_images_kept_for_threads();
+
+	while ((image = prevTail != NULL
+			? prevTail->next : get_disposable_images().head) != NULL) {
 		dequeue_disposable_image(image);
 
 		if ((image->flags & RFLAG_INITIALIZED) != 0) {
@@ -788,6 +878,8 @@ unload_library(void* handle, image_id imageID, bool addOn)
 		unmap_image(image);
 
 		image_event(image, IMAGE_EVENT_UNLOADING);
+
+		put_image_dependencies(image);
 
 		delete_image(image);
 	}

@@ -27,16 +27,15 @@ swap_data(type_code type, void *_data, size_t length, swap_action action)
 	if (_data == NULL)
 		return B_BAD_VALUE;
 
-	// ToDo: these are not safe. If the length is smaller than the size of
-	// the type to be converted, too much data may be read. R5 behaves in the
-	// same way though.
+	// Only whole values are swapped: bytes left over at the end of a length
+	// that is not a multiple of the type's size are not touched.
 	switch (type) {
 		// 16 bit types
 		case B_INT16_TYPE:
 		case B_UINT16_TYPE:
 		{
 			uint16 *data = (uint16 *)_data;
-			uint16 *end = (uint16 *)((addr_t)_data + length);
+			uint16 *end = data + length / sizeof(uint16);
 
 			while (data < end) {
 				*data = __swap_int16(*data);
@@ -59,7 +58,7 @@ swap_data(type_code type, void *_data, size_t length, swap_action action)
 #endif
 		{
 			uint32 *data = (uint32 *)_data;
-			uint32 *end = (uint32 *)((addr_t)_data + length);
+			uint32 *end = data + length / sizeof(uint32);
 
 			while (data < end) {
 				*data = __swap_int32(*data);
@@ -80,7 +79,7 @@ swap_data(type_code type, void *_data, size_t length, swap_action action)
 #endif
 		{
 			uint64 *data = (uint64 *)_data;
-			uint64 *end = (uint64 *)((addr_t)_data + length);
+			uint64 *end = data + length / sizeof(uint64);
 
 			while (data < end) {
 				*data = __swap_int64(*data);
@@ -93,7 +92,7 @@ swap_data(type_code type, void *_data, size_t length, swap_action action)
 		case B_MESSENGER_TYPE:
 		{
 			BMessenger *messenger = (BMessenger *)_data;
-			BMessenger *end = (BMessenger *)((addr_t)_data + length);
+			BMessenger *end = messenger + length / sizeof(BMessenger);
 
 			while (messenger < end) {
 				BMessenger::Private messengerPrivate(messenger);

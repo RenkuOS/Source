@@ -34,6 +34,8 @@ struct X86VMTranslationMap64Bit : X86VMTranslationMap {
 	virtual	void				UnmapPages(VMArea* area, addr_t base,
 									size_t size, bool updatePageQueue,
 									bool deletingAddressSpace);
+	virtual	void				FreeUnusedPagingStructures(addr_t start,
+									addr_t end);
 
 	virtual	status_t			Query(addr_t virtualAddress,
 									phys_addr_t* _physicalAddress,

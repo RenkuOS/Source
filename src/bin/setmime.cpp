@@ -697,7 +697,10 @@ MimeType::_Init(char** argv)
 	}
 
 	// finally force to load mime-specific fileds
-	_SetTo(Type());
+	// _SetTo() sets the BMimeType again, which frees the string Type()
+	// returns before copying it: pass a copy.
+	BString type(Type());
+	_SetTo(type.IsEmpty() ? NULL : type.String());
 }
 
 

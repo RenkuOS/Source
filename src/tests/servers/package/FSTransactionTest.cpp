@@ -9,6 +9,7 @@
 
 #include <Directory.h>
 #include <Entry.h>
+#include <File.h>
 #include <RemoveEngine.h>
 #include <String.h>
 
@@ -26,6 +27,8 @@ class FSTransactionTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestUnregisterMiddle);
 	CPPUNIT_TEST(TestUnfinished);
 	CPPUNIT_TEST(TestRenumberModifiedOperation);
+	CPPUNIT_TEST(TestMoveBack);
+	CPPUNIT_TEST(TestMoveBackFails);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -123,7 +126,57 @@ public:
 		CPPUNIT_ASSERT(!_Exists("x"));
 	}
 
+	void TestMoveBack()
+	{
+		FSTransaction transaction;
+		_MoveIntoState(transaction);
+
+		transaction.RollBack();
+		CPPUNIT_ASSERT(_Exists("packages/a.hpkg"));
+		CPPUNIT_ASSERT(!_Exists("state"));
+	}
+
+	void TestMoveBackFails()
+	{
+		// As the package_daemon does with the packages to deactivate: when
+		// one can't be moved back, the old state directory holding it stays.
+		FSTransaction transaction;
+		_MoveIntoState(transaction);
+		// another file took the package's place meanwhile
+		BFile file(&fDirectory, "packages/a.hpkg",
+			B_CREATE_FILE | B_WRITE_ONLY);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)3, file.Write("new", 3));
+
+		transaction.RollBack();
+		CPPUNIT_ASSERT(_Exists("state/a.hpkg"));
+		off_t size;
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			BEntry(&fDirectory, "packages/a.hpkg").GetSize(&size));
+		CPPUNIT_ASSERT_EQUAL((off_t)3, size);
+	}
+
 private:
+	void _MoveIntoState(FSTransaction& transaction)
+	{
+		CPPUNIT_ASSERT_EQUAL(B_OK, fDirectory.CreateDirectory("packages",
+			NULL));
+		BFile file(&fDirectory, "packages/a.hpkg", B_CREATE_FILE | B_WRITE_ONLY);
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
+
+		FSTransaction::CreateOperation createOperation(&transaction,
+			FSTransaction::Entry(fDirectory, "state"));
+		BDirectory state;
+		CPPUNIT_ASSERT_EQUAL(B_OK, fDirectory.CreateDirectory("state", &state));
+		createOperation.Finished();
+
+		BEntry entry(&fDirectory, "packages/a.hpkg");
+		FSTransaction::MoveOperation moveOperation(&transaction,
+			FSTransaction::Entry(entry),
+			FSTransaction::Entry(state, "a.hpkg"), createOperation.Index());
+		CPPUNIT_ASSERT_EQUAL(B_OK, entry.MoveTo(&state));
+		moveOperation.Finished();
+	}
+
 	void _Create(FSTransaction& transaction, const char* name, bool finish)
 	{
 		FSTransaction::CreateOperation operation(&transaction,

@@ -8,22 +8,25 @@ SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src kits storage ] ;
 UnitTestLib libstoragetest.so
 	: StorageKitTestAddon.cpp
 		AppFileInfoTest.cpp
+		DamagedResourcesTest.cpp
 		DataIOTest.cpp
 		DirectoryTest.cpp
 		EntryTest.cpp
 		FindDirectoryTest.cpp
 		FileTest.cpp
+		MimeDatabaseTest.cpp
 		MimeSnifferTest.cpp
 		# MimeTypeTest.cpp
 		NodeInfoTest.cpp
 		PathTest.cpp
+		QueryDatesTest.cpp
 		# QueryTest.cpp # gets stuck on TestApp destruction (Lock)
 		ResourcesTest.cpp
 		ResourceStringsTest.cpp
 		SymLinkTest.cpp
 		TestApp.cpp
 		# VolumeTest.cpp # gets stuck on TestApp destruction (Lock)
-	: be [ TargetLibstdc++ ]
+	: libstorage_kit_mime.a be [ TargetLibstdc++ ]
 ;
 
 # To run the tests some test files must be around.

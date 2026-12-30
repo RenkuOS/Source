@@ -126,15 +126,18 @@
 
 /*!
 	\fn BPrivate::BTime::BTime(int32 hour, int32 minute, int32 second, int32 microsecond=0)
-	\brief Undocumented public method
+	\brief Creates a time from its parts.
 
-	\param hour Undocumented
-	\param minute Undocumented
-	\param second Undocumented
-	\param microsecond Undocumented
+	The parts are added up, so they need not be in their usual ranges:
+	\c BTime(0, 90, 0) is 01:30:00, \c BTime(1, -30, 0) is 00:30:00 and
+	\c BTime(0, 0, 0, 2500000) is 00:00:02.5. If the sum is negative or
+	24 hours or more, as in \c BTime(24, 0, 0) or \c BTime(0, 0, -1), the
+	time is invalid: IsValid() returns \c false.
 
-	\return Undocumented
-	\retval <value> Undocumented
+	\param hour The hours.
+	\param minute The minutes.
+	\param second The seconds.
+	\param microsecond The microseconds.
 
 	\since Haiku R1
 */
@@ -256,10 +259,13 @@
 
 /*!
 	\fn bool BPrivate::BTime::IsValid() const
-	\brief Undocumented public method
+	\brief Returns whether the time is valid.
 
-	\return Undocumented
-	\retval <value> Undocumented
+	A time is valid from 00:00:00 up to 23:59:59.999999. A time made from
+	parts that add up to less than zero or to 24 hours or more is not, nor is
+	a time made with the default constructor.
+
+	\return \c true if the time is valid, \c false otherwise.
 
 	\since Haiku R1
 */
@@ -402,15 +408,18 @@
 
 /*!
 	\fn bool BPrivate::BTime::SetTime(int32 hour, int32 minute, int32 second, int32 microsecond=0)
-	\brief Undocumented public method
+	\brief Sets the time from its parts.
 
-	\param hour Undocumented
-	\param minute Undocumented
-	\param second Undocumented
-	\param microsecond Undocumented
+	The parts are added up as in the constructor, so \c SetTime(0, 90, 0)
+	sets 01:30:00. If the sum is negative or 24 hours or more, the time
+	becomes invalid; the previous time is lost.
 
-	\return Undocumented
-	\retval <value> Undocumented
+	\param hour The hours.
+	\param minute The minutes.
+	\param second The seconds.
+	\param microsecond The microseconds.
+
+	\return \c true if the new time is valid, \c false otherwise.
 
 	\since Haiku R1
 */
@@ -455,15 +464,17 @@
 
 /*!
 	\fn static bool BPrivate::BTime::IsValid(int32 hour, int32 minute, int32 second, int32 microsecond=0)
-	\brief Undocumented public method
+	\brief Returns whether a time made from these parts would be valid.
 
-	\param hour Undocumented
-	\param minute Undocumented
-	\param second Undocumented
-	\param microsecond Undocumented
+	The parts are added up as in the constructor, so \c IsValid(0, 90, 0)
+	is \c true and \c IsValid(24, 0, 0) is \c false.
 
-	\return Undocumented
-	\retval <value> Undocumented
+	\param hour The hours.
+	\param minute The minutes.
+	\param second The seconds.
+	\param microsecond The microseconds.
+
+	\return \c true if the time would be valid, \c false otherwise.
 
 	\since Haiku R1
 */

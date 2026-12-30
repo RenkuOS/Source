@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons translators qoi ;
+
+SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) shared ] ;
+
+AddResources QOITranslator : QOITranslator.rdef ;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		Translator [ MultiArchDefaultGristFiles QOITranslator ] :
+			QOIMain.cpp
+			QOITranslator.cpp
+			ConfigView.cpp
+			: be translation [ MultiArchDefaultGristFiles libtranslatorsutils.a ]
+				[ TargetLibsupc++ ] localestub
+			: true
+		;
+	}
+}
+
+DoCatalogs QOITranslator :
+	x-vnd.Haiku-QOITranslator
+	:
+	QOIMain.cpp
+	ConfigView.cpp
+	QOITranslator.cpp
+;

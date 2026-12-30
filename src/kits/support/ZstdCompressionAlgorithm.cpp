@@ -146,13 +146,33 @@ struct BZstdCompressionAlgorithm::CompressionStrategy {
 		ZSTD_freeCStream(stream);
 	}
 
-	static size_t Process(ZSTD_CStream *stream, ZSTD_inBuffer *input,
-		ZSTD_outBuffer *output, bool flush)
+	static const bool kFrameOpenInitially = true;
+
+	static status_t Process(ZSTD_CStream *stream, ZSTD_inBuffer *input,
+		ZSTD_outBuffer *output, bool flush, bool& frameOpen)
 	{
-		if (flush)
-			return ZSTD_flushStream(stream, output);
-		else
-			return ZSTD_compressStream(stream, output, input);
+		if (flush) {
+			// End the frame, so that it can be decompressed. Don't add an
+			// empty frame if nothing was compressed since the last end.
+			if (!frameOpen)
+				return B_OK;
+
+			size_t zstdError = ZSTD_endStream(stream, output);
+			if (ZSTD_getErrorCode(zstdError) != ZSTD_error_no_error)
+				return _TranslateZstdError(zstdError);
+
+			// zero means the frame is complete and written out
+			frameOpen = zstdError != 0;
+			return B_OK;
+		}
+
+		size_t zstdError = ZSTD_compressStream(stream, output, input);
+		if (ZSTD_getErrorCode(zstdError) != ZSTD_error_no_error)
+			return _TranslateZstdError(zstdError);
+
+		if (input->pos > 0)
+			frameOpen = true;
+		return B_OK;
 	}
 };
 
@@ -183,10 +203,26 @@ struct BZstdCompressionAlgorithm::DecompressionStrategy {
 		ZSTD_freeDStream(stream);
 	}
 
-	static size_t Process(ZSTD_DStream *stream, ZSTD_inBuffer *input,
-		ZSTD_outBuffer *output, bool flush)
+	static const bool kFrameOpenInitially = false;
+
+	static status_t Process(ZSTD_DStream *stream, ZSTD_inBuffer *input,
+		ZSTD_outBuffer *output, bool flush, bool& frameOpen)
 	{
-		return ZSTD_decompressStream(stream, output, input);
+		size_t zstdError = ZSTD_decompressStream(stream, output, input);
+		if (ZSTD_getErrorCode(zstdError) != ZSTD_error_no_error)
+			return _TranslateZstdError(zstdError);
+
+		// Zero means a frame is completely decoded and flushed. A call that
+		// did nothing says nothing about where in the frame we are.
+		if (input->pos > 0 || output->pos > 0)
+			frameOpen = zstdError != 0;
+
+		// At the end of the input, once all decoded data is flushed, a frame
+		// that is still open was cut off.
+		if (flush && frameOpen && output->pos < output->size)
+			return B_BAD_DATA;
+
+		return B_OK;
 	}
 
 };
@@ -200,7 +236,8 @@ struct BZstdCompressionAlgorithm::Stream : BaseClass {
 	Stream(BDataIO* io)
 		:
 		BaseClass(io),
-		fStreamInitialized(false)
+		fStreamInitialized(false),
+		fFrameOpen(Strategy::kFrameOpenInitially)
 	{
 	}
 
@@ -280,9 +317,10 @@ private:
 		outBuffer.pos = 0;
 		outBuffer.size = outputSize;
 
-		size_t zstdError = Strategy::Process(fStream, &inBuffer, &outBuffer, flush);
-		if (ZSTD_getErrorCode(zstdError) != ZSTD_error_no_error)
-			return _TranslateZstdError(zstdError);
+		status_t error = Strategy::Process(fStream, &inBuffer, &outBuffer,
+			flush, fFrameOpen);
+		if (error != B_OK)
+			return error;
 
 		bytesConsumed = inBuffer.pos;
 		bytesProduced = outBuffer.pos;
@@ -291,6 +329,7 @@ private:
 
 private:
 	bool		fStreamInitialized;
+	bool		fFrameOpen;
 	StreamType	*fStream;
 	ZSTD_inBuffer inBuffer;
 	ZSTD_outBuffer outBuffer;

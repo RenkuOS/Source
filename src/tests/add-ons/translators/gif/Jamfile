@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators gif ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons translators gif ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons translators shared ] ;
+
+SimpleTest gif_save_test :
+	gif_save_test.cpp
+	GIFSave.cpp
+	SavePalette.cpp
+	SFHash.cpp
+	: be translation libtranslatorsutils.a [ TargetLibsupc++ ]
+;
+
+SEARCH on [ FGristFiles GIFSave.cpp SavePalette.cpp SFHash.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons translators gif ] ;

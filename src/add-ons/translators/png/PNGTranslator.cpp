@@ -98,8 +98,11 @@ static const translation_format sOutputFormats[] = {
 static const TranSetting sDefaultSettings[] = {
 	{B_TRANSLATOR_EXT_HEADER_ONLY, TRAN_SETTING_BOOL, false},
 	{B_TRANSLATOR_EXT_DATA_ONLY, TRAN_SETTING_BOOL, false},
-	{PNG_SETTING_INTERLACE, TRAN_SETTING_INT32, PNG_INTERLACE_NONE}
+	{PNG_SETTING_INTERLACE, TRAN_SETTING_INT32, PNG_INTERLACE_NONE},
 		// interlacing is off by default
+	{PNG_SETTING_COMPRESSION, TRAN_SETTING_INT32, -1},
+	{PNG_SETTING_FILTER, TRAN_SETTING_INT32, -1}
+		// -1: leave the choice to libpng
 };
 
 const uint32 kNumInputFormats = sizeof(sInputFormats) / sizeof(translation_format);
@@ -896,6 +899,13 @@ PNGTranslator::translate_from_bits_to_png(BPositionIO *inSource,
 			}
 
 			// Specify image info
+			int32 level = fSettings->SetGetInt32(PNG_SETTING_COMPRESSION);
+			if (level >= 0 && level <= 9)
+				png_set_compression_level(ppng, level);
+			int32 filters = fSettings->SetGetInt32(PNG_SETTING_FILTER);
+			if (filters >= 0 && (filters & ~PNG_ALL_FILTERS) == 0)
+				png_set_filter(ppng, PNG_FILTER_TYPE_BASE, filters);
+
 			png_set_IHDR(ppng, pinfo, width, height, bit_depth, color_type,
 				interlace_type, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
 			png_write_info(ppng, pinfo);

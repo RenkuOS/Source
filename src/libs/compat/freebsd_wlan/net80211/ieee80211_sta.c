@@ -147,6 +147,9 @@ sta_beacon_miss(struct ieee80211vap *vap)
 
 	callout_stop(&vap->iv_swbmiss);
 	vap->iv_bmiss_count = 0;
+#ifdef __HAIKU__
+	vap->iv_bmiss_proberesp = 0;
+#endif
 	vap->iv_stats.is_beacon_miss++;
 	if (vap->iv_roaming == IEEE80211_ROAMING_AUTO) {
 #ifdef IEEE80211_SUPPORT_SUPERG
@@ -425,6 +428,9 @@ sta_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 			ieee80211_scan_assoc_success(vap, ni->ni_macaddr);
 			ieee80211_notify_node_join(ni, 
 			    arg == IEEE80211_FC0_SUBTYPE_ASSOC_RESP);
+#ifdef __HAIKU__
+			vap->iv_bmiss_proberesp = 0;
+#endif
 			break;
 		case IEEE80211_S_SLEEP:
 			/* Wake up from sleep */
@@ -1481,8 +1487,31 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
 			memcpy(ni->ni_tstamp.data, scan.tstamp,
 				sizeof(ni->ni_tstamp));
 			/* count beacon frame for s/w bmiss handling */
+#ifdef __HAIKU__
+			if (subtype == IEEE80211_FC0_SUBTYPE_BEACON) {
+				vap->iv_swbmiss_count++;
+				vap->iv_bmiss_count = 0;
+				vap->iv_bmiss_proberesp = 0;
+			} else if (vap->iv_bmiss_count > 0
+				&& ((vap->iv_flags_ext & IEEE80211_FEXT_SWBMISS) == 0
+					|| vap->iv_bmiss_proberesp
+					< IEEE80211_BMISS_PROBERESP_MAX)) {
+				/*
+				 * Allow a bounded number of probe-response
+				 * recoveries on SWBMISS drivers (~11s total
+				 * across 3 rescues, counting each rescue once
+				 * toward iv_swbmiss_count) so real beacons
+				 * returning resets recovery while lost beacons
+				 * trigger reconnect instead of an endless loop.
+				 */
+				vap->iv_bmiss_proberesp++;
+				vap->iv_swbmiss_count++;
+				vap->iv_bmiss_count = 0;
+			}
+#else
 			vap->iv_swbmiss_count++;
 			vap->iv_bmiss_count = 0;
+#endif
 			if (ni->ni_erp != scan.erp) {
 				IEEE80211_NOTE_MAC(vap, IEEE80211_MSG_ASSOC,
 				    wh->i_addr2,
@@ -1671,7 +1700,11 @@ sta_recv_mgmt(struct ieee80211_node *ni, struct mbuf *m0, int subtype,
 				    &scan, wh, subtype, rssi, nf);
 			} else if (contbgscan(vap)) {
 				ieee80211_bg_scan(vap, 0);
-			} else if (startbgscan(vap)) {
+			} else if (
+#ifdef __HAIKU__
+				subtype == IEEE80211_FC0_SUBTYPE_BEACON &&
+#endif
+				startbgscan(vap)) {
 				vap->iv_stats.is_scan_bg++;
 #if 0
 				/* wakeup if we are sleeing */

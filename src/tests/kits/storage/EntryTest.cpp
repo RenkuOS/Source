@@ -411,6 +411,7 @@ class EntryTest : public StatableTest {
 	CPPUNIT_TEST(NullDirAndNullLeaf_DirPathConstructor_ReturnsBadValue);
 	CPPUNIT_TEST(NullDirAndAbsolutePath_DirPathConstructor_ReturnsBadValue);
 	CPPUNIT_TEST(BadlyInitializedDir_DirPathConstructor_ReturnsOk);
+	CPPUNIT_TEST(DotDotLeaf_DirPathConstructor_UsesDir);
 
 	CPPUNIT_TEST(Existing_SetToPath_ReturnsExpected);
 	CPPUNIT_TEST(Link_SetToPath_ReturnsExpected);
@@ -1636,6 +1637,38 @@ public:
 		CPPUNIT_ASSERT_EQUAL(B_ENTRY_NOT_FOUND, dir.InitCheck());
 		BEntry entry(&dir, "/tmp");
 		CPPUNIT_ASSERT_EQUAL(B_OK, entry.InitCheck());
+	}
+
+	void DotDotLeaf_DirPathConstructor_UsesDir()
+	{
+		// A path ending in "." or ".." must be resolved relative to the
+		// given directory, not the current one. Uses its own folders, so it
+		// doesn't depend on the fixture.
+		const char* dirPath = "/tmp/entry-dotdot-test";
+		const char* subPath = "/tmp/entry-dotdot-test/sub";
+		execCommand(std::string("rm -rf ") + dirPath);
+		CPPUNIT_ASSERT_EQUAL(0, mkdir(dirPath, 0755));
+		CPPUNIT_ASSERT_EQUAL(0, mkdir(subPath, 0755));
+		CPPUNIT_ASSERT_EQUAL(0, chdir("/"));
+		BDirectory dir(dirPath);
+		CPPUNIT_ASSERT_EQUAL(B_OK, dir.InitCheck());
+
+		BEntry entry(&dir, "sub/..");
+		CPPUNIT_ASSERT_EQUAL(B_OK, entry.InitCheck());
+		CPPUNIT_ASSERT(entry == BEntry(dirPath));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, entry.SetTo(&dir, "sub/."));
+		CPPUNIT_ASSERT(entry == BEntry(subPath));
+
+		// The same for the contents of a symlink, which are relative to
+		// the link's directory.
+		CPPUNIT_ASSERT_EQUAL(0,
+			symlink("sub/..", "/tmp/entry-dotdot-test/link"));
+		CPPUNIT_ASSERT_EQUAL(B_OK,
+			entry.SetTo("/tmp/entry-dotdot-test/link", true));
+		CPPUNIT_ASSERT(entry == BEntry(dirPath));
+
+		execCommand(std::string("rm -rf ") + dirPath);
 	}
 
 	void Existing_SetToPath_ReturnsExpected()

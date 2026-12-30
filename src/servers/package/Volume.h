@@ -213,6 +213,7 @@ private:
 			BMessage			fLocationInfoReply;
 									// only accessed in the application thread
 			int32				fPendingPackageJobCount;
+			BActivationTransaction* fFirstBootTransaction;
 };
 
 

@@ -89,7 +89,8 @@ extern void close_fd(struct io_context *context,
 	struct file_descriptor *descriptor);
 extern status_t close_fd_index(struct io_context *context, int fd);
 extern void put_fd(struct file_descriptor *descriptor);
-extern void disconnect_fd(struct file_descriptor *descriptor);
+extern void disconnect_fd(struct io_context *context, int fd,
+	struct file_descriptor *descriptor);
 extern bool inc_fd_ref_count(struct file_descriptor *descriptor);
 extern void inc_fd_open_count(struct file_descriptor *descriptor);
 extern int dup_foreign_fd(team_id fromTeam, int fd, bool kernel);
