@@ -339,8 +339,21 @@
 
 #ifndef ASM_NVMM
 
-#define NVMM_X86_MACH_NCONF	0
+#define NVMM_X86_MACH_NCONF	1
 #define NVMM_X86_VCPU_NCONF	2
+
+/* KVM Para-virtualization Interface (opt-in via NVMM_MACH_CONF_KVM_PV). */
+#define KVM_CPUID_SIGNATURE	0x40000000
+#define KVM_CPUID_FEATURES	0x40000001
+#define KVM_SIGNATURE_EBX	0x4b4d564b /* "KVMK" */
+#define KVM_SIGNATURE_ECX	0x564b4d56 /* "VMKV" */
+#define KVM_SIGNATURE_EDX	0x0000004d /* "M" */
+
+/* Known CPUID 0x40000001 feature bits; not advertised without kernel MSRs. */
+#define KVM_FEATURE_NONE		0U
+#define KVM_FEATURE_CLOCKSOURCE		__BIT(0)
+#define KVM_FEATURE_CLOCKSOURCE2	__BIT(3)
+#define KVM_FEATURE_CLOCKSOURCE_STABLE	__BIT(24)
 
 struct nvmm_x86_cpuid_mask {
 	uint32_t eax;
