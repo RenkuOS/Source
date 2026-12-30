@@ -517,6 +517,15 @@ NetServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgUpdateResolver:
+		{
+			// The DNS settings changed resolv.conf to the automatic mode
+			BMessage reply(B_REPLY);
+			reply.AddInt32("status", _WriteResolverConfiguration());
+			message->SendReply(&reply);
+			break;
+		}
+
 		case kMsgJoinNetwork:
 		{
 			const char* device = message->GetString("device", NULL);
