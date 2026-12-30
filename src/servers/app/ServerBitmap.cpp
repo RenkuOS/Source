@@ -237,7 +237,9 @@ UtilityBitmap::UtilityBitmap(BRect rect, color_space space, uint32 flags,
 	:
 	ServerBitmap(rect, space, flags, bytesPerRow, screen)
 {
-	AllocateBuffer();
+	// As in the BitmapManager; without a buffer, IsValid() returns false.
+	if (HasValidSize())
+		AllocateBuffer();
 }
 
 

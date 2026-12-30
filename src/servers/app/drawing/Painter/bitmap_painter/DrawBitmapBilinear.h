@@ -13,6 +13,8 @@
 
 #include <typeinfo>
 
+#include <StackOrHeapArray.h>
+
 
 // Prototypes for assembler routines
 extern "C" {
@@ -539,11 +541,18 @@ struct DrawBitmapBilinear {
 
 		// Do not calculate more filter weights than necessary and also
 		// keep the stack based allocations reasonably sized
+		// NOTE: The rects are compared as float, since the size of
+		// destinationRect may not fit an int32, or not even be a number.
 		const BRegion& clippingRegion = *painter->ClippingRegion();
-		if (clippingRegion.Frame().IntegerWidth() + 1 < (int32)dstWidth)
+		if (!(destinationRect.Width() <= clippingRegion.Frame().Width()))
 			dstWidth = clippingRegion.Frame().IntegerWidth() + 1;
-		if (clippingRegion.Frame().IntegerHeight() + 1 < (int32)dstHeight)
+		if (!(destinationRect.Height() <= clippingRegion.Frame().Height()))
 			dstHeight = clippingRegion.Frame().IntegerHeight() + 1;
+
+		if ((int32)dstWidth <= 0 || (int32)dstHeight <= 0) {
+			// cropping to the source bitmap left nothing to draw
+			return;
+		}
 
 		// When calculating less filter weights than specified by
 		// destinationRect, we need to compensate the offset.
@@ -559,24 +568,13 @@ struct DrawBitmapBilinear {
 				- destinationRect.top);
 		}
 
-//#define FILTER_INFOS_ON_HEAP
-#ifdef FILTER_INFOS_ON_HEAP
-		filterData.fWeightsX = new (nothrow) FilterInfo[dstWidth];
-		filterData.fWeightsY = new (nothrow) FilterInfo[dstHeight];
-		if (filterData.fWeightsX == NULL || filterData.fWeightsY == NULL) {
-			delete[] filterData.fWeightsX;
-			delete[] filterData.fWeightsY;
-			return;
-		}
-#else
 		// stack based saves about 200µs on 1.85 GHz Core 2 Duo
-		// should not pose a problem with stack overflows
-		// (needs around 12Kb for 1920x1200)
-		FilterInfo xWeights[dstWidth];
-		FilterInfo yWeights[dstHeight];
+		BStackOrHeapArray<FilterInfo, 4096> xWeights(dstWidth);
+		BStackOrHeapArray<FilterInfo, 4096> yWeights(dstHeight);
+		if (!xWeights.IsValid() || !yWeights.IsValid())
+			return;
 		filterData.fWeightsX = &xWeights[0];
 		filterData.fWeightsY = &yWeights[0];
-#endif
 
 		// Extract the cropping information for the source bitmap,
 		// If only a part of the source bitmap is to be drawn with scale,
@@ -681,10 +679,6 @@ struct DrawBitmapBilinear {
 #endif	// __i386__
 		}
 
-#ifdef FILTER_INFOS_ON_HEAP
-		delete[] filterData.fWeightsX;
-		delete[] filterData.fWeightsY;
-#endif
 		//printf("draw bitmap %.5fx%.5f: %lld\n", scaleX, scaleY,
 		//	system_time() - now);
 	}
