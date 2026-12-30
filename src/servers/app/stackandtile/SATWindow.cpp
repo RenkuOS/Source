@@ -230,6 +230,15 @@ SATWindow::JoinCandidates()
 
 
 void
+SATWindow::DropCandidates()
+{
+	fOngoingSnapping = NULL;
+	for (int i = 0; i < fSATSnappingBehaviourList.CountItems(); i++)
+		fSATSnappingBehaviourList.ItemAt(i)->DropCandidates();
+}
+
+
+void
 SATWindow::DoGroupLayout()
 {
 	if (!PositionManagedBySAT())

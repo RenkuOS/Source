@@ -96,6 +96,7 @@ public:
 
 			SATWindow*			GetSATWindow(Window* window);
 			SATWindow*			FindSATWindow(uint64 id);
+			void				DropCandidates();
 
 private:
 			void				_StartSAT();
@@ -173,6 +174,8 @@ public:
 	Previously visually mark should be removed here. \return true if
 	integration has been succeed. */
 	virtual bool				JoinCandidates() = 0;
+	/*! Forget the candidates, and remove their visual mark. */
+	virtual void				DropCandidates() = 0;
 	/*! Update the window tab values, solve the layout and move all windows in
 	the group accordantly. */
 	virtual void				RemovedFromArea(WindowArea* area) {}

@@ -25,6 +25,7 @@ public:
 
 		bool				FindSnappingCandidates(SATGroup* group);
 		bool				JoinCandidates();
+		void				DropCandidates() { _ResetSearchResults(); }
 
 		void				WindowLookChanged(window_look look);
 private:

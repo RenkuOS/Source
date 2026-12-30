@@ -78,12 +78,8 @@ StackAndTile::ListenerRegistered(Desktop* desktop)
 void
 StackAndTile::ListenerUnregistered()
 {
-	for (SATWindowMap::iterator it = fSATWindowMap.begin();
-		it != fSATWindowMap.end(); it++) {
-		SATWindow* satWindow = it->second;
-		delete satWindow;
-	}
-	fSATWindowMap.clear();
+	while (!fSATWindowMap.empty())
+		WindowRemoved(fSATWindowMap.begin()->first);
 }
 
 
@@ -124,6 +120,10 @@ StackAndTile::WindowRemoved(Window* window)
 		return;
 
 	SATWindow* satWindow = it->second;
+	// The mouse button may still be pressed.
+	if (fCurrentSATWindow == satWindow)
+		fCurrentSATWindow = NULL;
+
 	// delete SATWindow
 	delete satWindow;
 	fSATWindowMap.erase(it);
@@ -558,6 +558,19 @@ StackAndTile::FindSATWindow(uint64 id)
 	}
 
 	return NULL;
+}
+
+
+/*!	Makes all windows forget what they would snap to.
+	They keep pointers to a window, or to a group and its tabs, so this has to
+	be called before a window leaves its group.
+*/
+void
+StackAndTile::DropCandidates()
+{
+	for (SATWindowMap::const_iterator it = fSATWindowMap.begin();
+		it != fSATWindowMap.end(); it++)
+		it->second->DropCandidates();
 }
 
 

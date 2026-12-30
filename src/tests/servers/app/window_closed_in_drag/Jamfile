@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app window_closed_in_drag ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest window_closed_in_drag_test :
+	window_closed_in_drag_test.cpp
+	: be [ TargetLibsupc++ ]
+;

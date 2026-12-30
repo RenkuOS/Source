@@ -54,6 +54,7 @@ public:
 
 			void				FindSnappingCandidates();
 			bool				JoinCandidates();
+			void				DropCandidates();
 			void				DoGroupLayout();
 
 			void				AdjustSizeLimits(BRect targetFrame);
