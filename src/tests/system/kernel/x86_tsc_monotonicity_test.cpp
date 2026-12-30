@@ -116,7 +116,6 @@ worker(void* data)
 				return B_OK;
 			__asm__ __volatile__("pause");
 		}
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 
 		// The thread is pinned to state->cpu. RDTSCP's TSC_AUX can't be used
 		// for this: the kernel writes the CPU number there only on x86_64.
