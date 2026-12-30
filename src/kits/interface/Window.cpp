@@ -91,6 +91,19 @@ scaled_limit(float limit, float ratio)
 }
 
 
+/*!	Scales the size limits of \a window, which are in pixels, by \a ratio.
+*/
+static void
+scale_size_limits(BWindow* window, float ratio)
+{
+	float minWidth, maxWidth, minHeight, maxHeight;
+	window->GetSizeLimits(&minWidth, &maxWidth, &minHeight, &maxHeight);
+	window->SetSizeLimits(scaled_limit(minWidth, ratio),
+		scaled_limit(maxWidth, ratio), scaled_limit(minHeight, ratio),
+		scaled_limit(maxHeight, ratio));
+}
+
+
 void do_minimize_team(BRect zoomRect, team_id team, bool zoom);
 
 
@@ -1499,6 +1512,12 @@ FrameMoved(origin);
 					scaleFrame.AddBool("own limits", ownLimits);
 					PostMessage(&scaleFrame, this);
 				}
+			} else if (scale && !ownLimits
+				&& (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) == 0) {
+				// The application sized the window itself. Its limits
+				// still follow the scale, as they do when it shrinks first,
+				// or a round trip would halve them.
+				scale_size_limits(this, ratio);
 			}
 			break;
 		}
@@ -3435,12 +3454,7 @@ BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits,
 	else if (scaleSizeLimits) {
 		// limits in pixels, set by the application, or those the layout
 		// will set again
-		float minWidth, maxWidth, minHeight, maxHeight;
-		GetSizeLimits(&minWidth, &maxWidth, &minHeight, &maxHeight);
-		SetSizeLimits(scaled_limit(minWidth, ratio),
-			scaled_limit(maxWidth, ratio),
-			scaled_limit(minHeight, ratio),
-			scaled_limit(maxHeight, ratio));
+		scale_size_limits(this, ratio);
 	}
 
 	BRect target = intact ? fScaleFrame : frame;
