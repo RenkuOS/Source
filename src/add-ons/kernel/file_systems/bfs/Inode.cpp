@@ -560,11 +560,11 @@ Inode::SetFileCache(void* cache)
 	// have write locked inodes with modified pages: the file the attribute
 	// belongs to (when its attribute directory is created, or by a rename
 	// that moves an attribute out of the small_data section), a file the
-	// rename replaces, and the attribute itself when it is new. The page
-	// writer needs the read lock of an inode to write its pages (see
-	// bfs_io()), so the write must not wait for it to get the device under
-	// its modified page quota. A regular file's data is written before its
-	// inode is locked in the transaction (see WriteAt()).
+	// rename replaces. The page writer needs the read lock of an inode to
+	// write its pages (see bfs_io()), so the write must not wait for it to
+	// get the device under its modified page quota. A regular file's data is
+	// written before its inode is locked in the transaction, and the inode
+	// that is written is never locked by it meanwhile (see WriteAt()).
 	if (cache != NULL && IsAttribute())
 		file_cache_set_write_throttled(cache, false);
 }
@@ -1843,6 +1843,17 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	} else
 		writeLocker.Unlock();
 
+	// An inode that was created in this transaction is still locked by it, and
+	// must not be while its data is written: this thread may have to read a
+	// page it writes only a part of, or write pages back when memory is low.
+	// bfs_io() hands its read lock over to the thread that finishes the I/O,
+	// which cannot be done with a read lock that is nested in our write lock.
+	// As the transaction is started, no other thread can have set the flag.
+	const bool lockedInTransaction = transaction.IsStarted()
+		&& (Flags() & INODE_IN_TRANSACTION) != 0;
+	if (lockedInTransaction)
+		rw_lock_write_unlock(&fLock);
+
 	if (status == B_OK) {
 		if (oldSize < pos && gapLockedExclusively)
 			status = FillGapWithZeros(oldSize, pos);
@@ -1852,6 +1863,9 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 		if (status == B_OK && length != 0)
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
 	}
+
+	if (lockedInTransaction)
+		rw_lock_write_lock(&fLock);
 
 	// A growing write that did not get all its data into the file must not
 	// keep the new size: the part it did not write would read what its new
