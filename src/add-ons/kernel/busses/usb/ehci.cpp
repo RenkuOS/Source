@@ -468,6 +468,9 @@ tegra20_ulpi_phy_init(fdt_device_module_info* fdt, fdt_device* fdtDevice,
 	if (status == B_OK)
 		status = tegra_ulpi_write(view, 0x0b, 0x80);
 	if (status != B_OK) {
+		// Go on in this case: the IDs are only for the log, and a hub may work
+		// without the VBUS fix-up. What must not happen is that the controller
+		// is used without a clock, and that is checked below.
 		TRACE_MODULE_ERROR("ULPI PHY %02x%02x:%02x%02x: setup failed: %s\n",
 			id[1], id[0], id[3], id[2], strerror(status));
 	}
