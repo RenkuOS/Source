@@ -893,7 +893,8 @@ hda_codec_parse_audio_group(hda_audio_group* audioGroup)
 		widget.capabilities.audio = capabilities;
 		widget.node_id = nodeID;
 
-		if ((capabilities & AUDIO_CAP_POWER_CONTROL) != 0) {
+		if ((capabilities & AUDIO_CAP_POWER_CONTROL) != 0
+			&& !hda_cs4208_is_macbook8(codec)) {
 			// We support power; switch us on!
 			verbs[0] = MAKE_VERB(audioGroup->codec->addr, nodeID,
 				VID_SET_POWER_STATE, 0);
@@ -1303,6 +1304,9 @@ hda_audio_group_build_tree(hda_audio_group* audioGroup)
 			&& widget.type != WT_PIN_COMPLEX)
 			continue;
 
+		if (hda_cs4208_is_macbook8(audioGroup->codec))
+			continue;
+
 		corb_t verb = MAKE_VERB(audioGroup->codec->addr,
 			widget.node_id, VID_SET_CONNECTION_SELECT, widget.active_input);
 		if (hda_send_verbs(audioGroup->codec, &verb, NULL, 1) != B_OK)
@@ -1320,7 +1324,7 @@ hda_audio_group_build_tree(hda_audio_group* audioGroup)
 		}
 	}
 
-	if (gpio != 0) {
+	if (gpio != 0 && !hda_cs4208_is_macbook8(audioGroup->codec)) {
 		corb_t verb[] = {
 			MAKE_VERB(audioGroup->codec->addr,
 				audioGroup->widget.node_id, VID_SET_GPIO_DATA, gpio),
@@ -1349,6 +1353,8 @@ hda_audio_group_switch_init(hda_audio_group* audioGroup)
 		hda_widget& widget = audioGroup->widgets[i];
 		if (widget.type != WT_PIN_COMPLEX)
 			continue;
+		if (!hda_cs4208_use_jack_widget(audioGroup->codec, widget.node_id))
+			continue;
 
 		if ((widget.capabilities.audio & AUDIO_CAP_UNSOLICITED_RESPONSES) != 0
 			&& (widget.d.pin.capabilities & PIN_CAP_PRES_DETECT) != 0
@@ -1370,6 +1376,10 @@ hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 	// itself.
 	if (hda_cs8409_is_apple(audioGroup->codec))
 		return;
+	if (hda_cs4208_is_macbook8(audioGroup->codec)) {
+		hda_cs4208_check_headphones(audioGroup);
+		return;
+	}
 
 	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
 		hda_widget& widget = audioGroup->widgets[i];
@@ -1596,8 +1606,10 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 			continue;
 		}
 		if (stream->type == STREAM_RECORD
-			&& !hda_cs8409_use_record_widget(audioGroup->codec,
-				widget.node_id)) {
+			&& (!hda_cs8409_use_record_widget(audioGroup->codec,
+					widget.node_id)
+				|| hda_cs4208_is_macbook8(audioGroup->codec))) {
+			// Setting up the inputs of the MacBook8,1 stops its codec's clock.
 			continue;
 		}
 
@@ -1709,7 +1721,8 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 	if (hda_cs4208_has_digital_speakers(audioGroup->codec)) {
 		// The speaker amplifiers are only known to work with this. Recording
 		// follows, so that both streams run at one rate.
-		stream->sample_format &= B_FMT_24BIT;
+		stream->sample_format &= hda_cs4208_is_macbook8(audioGroup->codec)
+			? B_FMT_16BIT : B_FMT_24BIT;
 		stream->sample_rate &= B_SR_44100;
 	}
 
@@ -1847,6 +1860,8 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress,
 				codec->subsystem_id = functionResponse.subsystem;
 				hda_codec_get_quirks(codec);
 			}
+
+			hda_cs4208_init(codec, nodeID);
 
 			status_t status = hda_codec_new_audio_group(codec, nodeID,
 				allowDigital);

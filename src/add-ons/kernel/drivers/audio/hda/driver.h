@@ -83,6 +83,9 @@ struct hda_controller {
 
 	bool			pio_commands;
 		// verbs go through the immediate command registers, not the CORB
+	bool			keep_link;
+		// the firmware's link and codec setup cannot be redone: never reset
+		// the link
 	mutex			pio_lock;
 		// serializes immediate commands; initialized in init_driver()
 

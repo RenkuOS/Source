@@ -12,6 +12,7 @@
 
 #include <algorithm>
 
+#include <smbios.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
@@ -63,6 +64,7 @@
 #define HDA_QUIRK_NOINIT_MISCBDCGE		0x0020
 #define HDA_QUIRK_PIO_COMMANDS			0x0040
 #define HDA_QUIRK_INTEL_LINK			0x0080
+#define HDA_QUIRK_KEEP_LINK				0x0100
 #define HDA_QUIRKS_AMD \
 	(HDA_QUIRK_SNOOP | HDA_QUIRK_NOTCSEL | HDA_QUIRK_NO_64BITDMA)
 // Intel ACE 2.x/3.x audio (Lunar Lake and later) without the DSP: send verbs
@@ -196,6 +198,22 @@ get_controller_quirks(const pci_info& info)
 			return kControllerQuirks[i].quirks;
 	}
 	return 0;
+}
+
+
+/*!	The controller has the generic Intel subsystem ID in all Macs of that
+	generation, so the machine has to be asked for.
+*/
+static bool
+is_macbook8()
+{
+	smbios_module_info* smbios;
+	if (get_module(SMBIOS_MODULE_NAME, (module_info**)&smbios) != B_OK)
+		return false;
+
+	bool match = smbios->match_vendor_product("Apple Inc.", "MacBook8,1");
+	put_module(SMBIOS_MODULE_NAME);
+	return match;
 }
 
 
@@ -507,6 +525,13 @@ reset_controller(hda_controller* controller)
 		controller->Write32(HDAC_DMA_POSITION_BASE_UPPER, 0);
 
 		control = controller->Read32(HDAC_GLOBAL_CONTROL);
+
+		if (controller->keep_link) {
+			dprintf("hda: keeping the link as the firmware set it up\n");
+			controller->Write32(HDAC_GLOBAL_CONTROL,
+				control | GLOBAL_CONTROL_UNSOLICITED);
+			return B_OK;
+		}
 	}
 
 	// Set reset bit - it must be asserted for at least 100us
@@ -1180,6 +1205,11 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 	hda_codec* codec = audioGroup->codec;
 	uint32 channelNum = 0;
 	for (uint32 i = 0; i < stream->num_io_widgets; i++) {
+		if (hda_cs4208_is_macbook8(codec)) {
+			// hda_cs4208_playback_start() sets up the converter in use
+			break;
+		}
+
 		corb_t verb[2];
 		verb[0] = MAKE_VERB(codec->addr, stream->io_widgets[i],
 			VID_SET_CONVERTER_FORMAT, format);
@@ -1313,6 +1343,11 @@ hda_hw_init(hda_controller* controller)
 	status_t status;
 	const pci_info& pciInfo = controller->pci_info;
 	uint32 quirks = get_controller_quirks(pciInfo);
+	if (pciInfo.vendor_id == PCI_VENDOR_INTEL && pciInfo.device_id == 0x9ca0
+		&& is_macbook8()) {
+		quirks |= HDA_QUIRK_KEEP_LINK | HDA_QUIRK_PIO_COMMANDS;
+	}
+	controller->keep_link = (quirks & HDA_QUIRK_KEEP_LINK) != 0;
 
 	// enable power
 	gPci->set_powerstate(pciInfo.bus, pciInfo.device, pciInfo.function,
@@ -1514,6 +1549,11 @@ hda_hw_init(hda_controller* controller)
 	snooze(1000);
 
 	stateStatus = controller->Read16(HDAC_STATE_STATUS);
+	if (stateStatus == 0 && controller->keep_link) {
+		// Codecs only report themselves after a link reset. The one this is
+		// for is at address 0.
+		stateStatus = 1;
+	}
 	if (!stateStatus) {
 		dprintf("hda: bad codec status\n");
 		status = ENODEV;
@@ -1620,6 +1660,10 @@ hda_hw_stop(hda_controller* controller)
 		// A client may close the device without stopping first.
 		hda_cs8409_playback_stop(audioGroup);
 		hda_cs4208_playback_stop(audioGroup);
+		if (controller->keep_link) {
+			// powering down would lose the firmware's setup, too
+			continue;
+		}
 		corb_t verb = MAKE_VERB(audioGroup->codec->addr, audioGroup->widget.node_id,
 			VID_SET_POWER_STATE, 3);
 		hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
