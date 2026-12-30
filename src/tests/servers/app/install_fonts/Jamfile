@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app install_fonts ;
+
+UsePrivateHeaders app shared ;
+
+# Tests the running app_server.
+SimpleTest install_fonts_test :
+	install_fonts_test.cpp
+	: be [ TargetLibsupc++ ]
+;
