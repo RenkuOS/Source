@@ -65,6 +65,9 @@ pthread_once_t sAppResourcesInitOnce = PTHREAD_ONCE_INIT;
 BResources* BApplication::sAppResources = NULL;
 BObjectList<BLooper> sOnQuitLooperList;
 
+static BCursor* sAppCursor;
+	// what SetCursor() was last called with, protected by the AppServerLink
+
 
 enum {
 	kWindowByIndex,
@@ -336,6 +339,8 @@ BApplication::~BApplication()
 		// correctly. For example, if it's already running and it's set to
 		// exclusive launch.
 		BPrivate::AppServerLink link;
+		delete sAppCursor;
+		sAppCursor = NULL;
 		link.StartMessage(B_QUIT_REQUESTED);
 		link.Flush();
 	}
@@ -918,9 +923,16 @@ void
 BApplication::SetCursor(const BCursor* cursor, bool sync)
 {
 	BPrivate::AppServerLink link;
+
+	// Keep it for when app_server is restarted
+	if (sAppCursor != NULL)
+		*sAppCursor = *cursor;
+	else
+		sAppCursor = new(std::nothrow) BCursor(*cursor);
+
 	link.StartMessage(AS_SET_CURSOR);
 	link.Attach<bool>(sync);
-	link.Attach<int32>(cursor->fServerToken);
+	link.Attach<int32>(cursor->_ServerToken());
 
 	if (sync) {
 		int32 code;
@@ -1423,6 +1435,10 @@ BApplication::_InitGUIContext()
 	if (error != B_OK)
 		return error;
 
+	// An earlier BApplication may have left some. If app_server is still busy
+	// removing that one, it deletes these again, as it goes by the team.
+	BCursor::_ReconnectToAppServer();
+
 	// create global system cursors
 	B_CURSOR_SYSTEM_DEFAULT = new BCursor(B_HAND_CURSOR);
 	B_CURSOR_I_BEAM = new BCursor(B_I_BEAM_CURSOR);
@@ -1524,7 +1540,10 @@ BApplication::_ReconnectToServer()
 		}
 
 		// Before anybody can draw: the new app_server does not know the old
-		// tokens, or uses them for other bitmaps.
+		// tokens, or uses them for other cursors and bitmaps.
+		BCursor::_ReconnectToAppServer();
+		if (sAppCursor != NULL)
+			SetCursor(sAppCursor, false);
 		reconnect_bitmaps_to_app_server();
 	}
 

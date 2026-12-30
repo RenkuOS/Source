@@ -26,6 +26,12 @@
 	- \c loopers: many mostly idle windows reconnect, while the main thread
 	  reconnects bitmaps (order of the looper list lock and AppServerLink).
 	- \c mixed: all kinds of requests in several threads.
+	- \c cursors: a small window follows the mouse pointer, and shows the cursor
+	  of a view, that of the application, and one that is set again each time.
+	  All of them were created before the first restart. If its requests fail,
+	  the wrong cursor is shown, or one could not be created without app_server.
+	  Leave the mouse alone, and make sure that no screen saver is running or
+	  starts.
 
 	In every second round, the new app_server is killed as well as soon as the
 	first thread has reached it, while the others are still reconnecting.
@@ -47,7 +53,9 @@
 
 #include <Application.h>
 #include <Bitmap.h>
+#include <Cursor.h>
 #include <Font.h>
+#include <InterfaceDefs.h>
 #include <Message.h>
 #include <OS.h>
 #include <Picture.h>
@@ -56,7 +64,7 @@
 
 
 static const char* kKinds[] = {"main", "window", "bitmaps", "pictures",
-	"loopers", "mixed"};
+	"loopers", "mixed", "cursors"};
 static const int32 kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
 static const int32 kMaxSlots = 16;
 static const int32 kMaxRounds = 8;
@@ -82,6 +90,8 @@ struct Child {
 	Slot	slots[kMaxSlots];
 	int32	slotCount;
 	int32	ready;
+	int32	restarted;
+		// set by the parent
 
 	// used by the parent only
 	team_id	team;
@@ -248,6 +258,138 @@ private:
 };
 
 
+/*!	Has three views, each of which must have another cursor when it is below the
+	mouse pointer. The cursors are told apart by their hot spots.
+*/
+class CursorWindow : public BWindow {
+public:
+	CursorWindow()
+		:
+		BWindow(BRect(0, 0, kCount * kViewSize - 1, kViewSize - 1),
+			"restart test", B_NO_BORDER_WINDOW_LOOK,
+			B_FLOATING_ALL_WINDOW_FEEL, B_NOT_CLOSABLE | B_AVOID_FOCUS),
+		fIndex(0),
+		fCount(0),
+		fAlwaysCreated(true)
+	{
+		static const char* kNames[] = {"view's cursor", "application's cursor",
+			"cursor set again"};
+		for (int32 i = 0; i < kCount; i++) {
+			fSlots[i] = add_slot(kNames[i]);
+			fViews[i] = new BView(BRect(0, 0, kViewSize - 1, kViewSize - 1)
+				.OffsetByCopy(i * kViewSize, 0), kNames[i], B_FOLLOW_NONE,
+				B_WILL_DRAW);
+			AddChild(fViews[i]);
+		}
+		Sync();
+			// app_server must have the views to set their cursors
+
+		// The view must keep this cursor, though it is deleted here.
+		BBitmap bitmap(BRect(0, 0, 15, 15), B_RGBA32);
+		memset(bitmap.Bits(), 0xff, bitmap.BitsLength());
+		BCursor viewCursor(&bitmap, HotSpot(0));
+		fViews[0]->SetViewCursor(&viewCursor);
+
+		memset(fData, 0xff, sizeof(fData));
+		fData[0] = 16;
+		fData[1] = 1;
+		fData[2] = (uint8)HotSpot(1).y;
+		fData[3] = (uint8)HotSpot(1).x;
+		be_app->SetCursor(fData);
+
+		fData[2] = (uint8)HotSpot(2).y;
+		fData[3] = (uint8)HotSpot(2).x;
+		fCursor = new BCursor(fData);
+
+		Show();
+		PostMessage(kMsgTick);
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what != kMsgTick) {
+			BWindow::MessageReceived(message);
+			return;
+		}
+
+		begin_request(fSlots[fIndex]);
+		CreateAndDeleteCursors();
+		end_request(fSlots[fIndex], ShowsCursor(fIndex) && fAlwaysCreated);
+		fIndex = (fIndex + 1) % kCount;
+		snooze(20000);
+		PostMessage(kMsgTick);
+	}
+
+private:
+	static BPoint HotSpot(int32 index)
+	{
+		return BPoint(3 + index, 12 - index);
+	}
+
+	//!	None of this may harm fCursor, not even while app_server is gone.
+	void CreateAndDeleteCursors()
+	{
+		BCursor copy(B_CURSOR_ID_GRAB);
+		copy = *fCursor;
+
+		// An unfixed libbe breaks fCursor with this even without a restart,
+		// which must not keep the test from getting to the first one.
+		if (atomic_get(&sChild->restarted) != 0)
+			BCursor equal(fData);
+
+		uint8 data[68];
+		memcpy(data, fData, sizeof(data));
+		data[4] = (uint8)(fCount++ % 255);
+			// never 0xff, as in the others
+		BCursor different(data);
+		if (different.InitCheck() != B_OK)
+			fAlwaysCreated = false;
+	}
+
+	bool ShowsCursor(int32 index)
+	{
+		if (index == 2)
+			fViews[index]->SetViewCursor(fCursor);
+
+		BPoint where;
+		if (get_mouse(&where, NULL) != B_OK)
+			return false;
+
+		// When a window is shown, app_server looks up the cursor of the view
+		// below the pointer, even if the mouse is not moved.
+		Hide();
+		MoveTo(where.x - index * kViewSize - kViewSize / 2,
+			where.y - kViewSize / 2);
+		Show();
+		Sync();
+
+		BPoint hotSpot;
+		BBitmap* bitmap = NULL;
+		if (get_mouse_bitmap(&bitmap, &hotSpot) != B_OK)
+			return false;
+		const bool matches = bitmap->Bounds() == BRect(0, 0, 15, 15)
+			&& hotSpot == HotSpot(index);
+		delete bitmap;
+		return matches;
+	}
+
+private:
+	enum {
+		kCount = 3,
+		kViewSize = 32
+	};
+
+	BView*		fViews[kCount];
+	Slot*		fSlots[kCount];
+	uint8		fData[68];
+	BCursor*	fCursor;
+		// made from fData
+	int32		fIndex;
+	uint32		fCount;
+	bool		fAlwaysCreated;
+};
+
+
 class TestApp : public BApplication {
 public:
 	TestApp(bool makeRequests)
@@ -338,6 +480,8 @@ run_child(const char* kind, area_id sharedArea, int32 index, team_id parent)
 		: strcmp(kind, "window") == 0 ? 1 : 0;
 	for (int32 i = 0; i < windows; i++)
 		new TestWindow(i, loopers ? 20000 : 0);
+	if (strcmp(kind, "cursors") == 0)
+		new CursorWindow();
 
 	atomic_set(&sChild->ready, 1);
 	app.Run();
@@ -424,6 +568,7 @@ kill_server(team_id server)
 				child.interrupted++;
 			child.successesBefore[j] = atomic_get(&child.slots[j].successes);
 		}
+		atomic_set(&child.restarted, 1);
 	}
 	return true;
 }
