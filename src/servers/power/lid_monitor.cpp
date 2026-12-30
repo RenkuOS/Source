@@ -9,6 +9,9 @@
 
 #include "lid_monitor.h"
 
+#include "ac_monitor.h"
+#include "scheduler_policy.h"
+
 #include <Accelerant.h>
 #include <AppServerLink.h>
 #include <FindDirectory.h>
@@ -90,7 +93,10 @@ LidMonitor::LidMonitor()
 	fClamshell(false),
 	fLowPower(true),
 	fDisableWifi(false),
-	fSchedulerMode(-1)
+	fSchedulerMode(-1),
+	fACMonitor(NULL),
+	fClosedHasAC(false),
+	fClosedACOnline(false)
 {
 	DIR* dir = opendir(kPowerDevices);
 	if (dir != NULL) {
@@ -193,6 +199,8 @@ LidMonitor::_LidClosed()
 	set_screen_power(false);
 
 	fSchedulerMode = get_scheduler_mode();
+	fClosedHasAC = fACMonitor != NULL && fACMonitor->HasStatus();
+	fClosedACOnline = fClosedHasAC && fACMonitor->IsOnline();
 	set_scheduler_mode(SCHEDULER_MODE_POWER_SAVING);
 
 	fInterfacesDown.MakeEmpty();
@@ -244,10 +252,18 @@ LidMonitor::_LidOpened()
 		return;
 	}
 
-	if (fSchedulerMode >= 0) {
-		set_scheduler_mode(fSchedulerMode);
-		fSchedulerMode = -1;
-	}
+	bool autoSwitch = fACMonitor != NULL
+		&& fACMonitor->RefreshAutoSchedulerEnabled();
+	bool hasACStatus = fACMonitor != NULL && fACMonitor->HasStatus();
+	bool acOnline = hasACStatus && fACMonitor->IsOnline();
+	bool acChangedWhileClosed = hasACStatus
+		&& (!fClosedHasAC || acOnline != fClosedACOnline);
+	int32 targetMode = power_scheduler_mode_on_lid_open(autoSwitch, hasACStatus,
+		acOnline, acChangedWhileClosed, fSchedulerMode,
+		SCHEDULER_MODE_LOW_LATENCY, SCHEDULER_MODE_POWER_SAVING);
+	fSchedulerMode = -1;
+	if (targetMode >= 0 && get_scheduler_mode() != targetMode)
+		set_scheduler_mode(targetMode);
 
 	// the network server joins the known networks again, and asks for an
 	// address, as at boot

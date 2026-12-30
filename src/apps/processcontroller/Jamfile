@@ -2,6 +2,7 @@ SubDir HAIKU_TOP src apps processcontroller ;
 
 UsePrivateSystemHeaders ;
 UsePrivateHeaders app interface shared ;
+SubDirHdrs $(HAIKU_TOP) src servers power ;
 
 Application ProcessController :
 	AutoIcon.cpp

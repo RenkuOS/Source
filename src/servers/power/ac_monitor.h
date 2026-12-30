@@ -13,20 +13,34 @@
 
 
 class BatteryMonitor;
+class LidMonitor;
 
 
 class ACMonitor : public PowerMonitor {
 public:
-								ACMonitor(BatteryMonitor* batteryMonitor = NULL);
+								ACMonitor(BatteryMonitor* batteryMonitor = NULL,
+									LidMonitor* lidMonitor = NULL);
 	virtual	 					~ACMonitor();
 
 	virtual	void				HandleEvent(int fd);
 
 	virtual	const std::set<int>&
 								FDs() const { return fFDs; }
+
+			void				ApplySchedulerMode();
+			bool				RefreshAutoSchedulerEnabled();
+			bool				HasStatus() const { return fHasStatus; }
+			bool				IsOnline() const { return fACOnline; }
+
 private:
+			void				_LoadSettings();
+
 			std::set<int>		fFDs;
 			BatteryMonitor*		fBatteryMonitor;
+			LidMonitor*			fLidMonitor;
+			bool				fAutoSchedulerMode;
+			bool				fACOnline;
+			bool				fHasStatus;
 };
 
 
