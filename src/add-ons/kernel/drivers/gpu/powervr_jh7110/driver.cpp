@@ -91,7 +91,7 @@ struct Mapping : DoublyLinkedListLinkImpl<Mapping> {
 	uint64			deviceAddress;
 	uint64			offset;
 	uint64			size;
-	int32			pinCount;		// free lists in it: no unmapping
+	int32			pinCount;		// free lists and MLISTs in it: no unmapping
 };
 
 // a job of a render context: its queue and timeline value
@@ -132,6 +132,9 @@ struct FreeList : DoublyLinkedListLinkImpl<FreeList> {
 struct Dataset : DoublyLinkedListLinkImpl<Dataset> {
 	int32			handle;
 	pvr_hwrt_dataset set;
+	Mapping*		mlistMappings[2];	// hold the MLISTs
+	uint64			mlistOffsets[2];	// into the mapped buffers
+	uint64			mlistSize;
 	bool			released;
 };
 
@@ -972,6 +975,44 @@ find_mapping_containing(Client* client, uint64 address, uint64 size)
 }
 
 
+static inline bool
+ranges_overlap(uint64 offsetA, uint64 sizeA, uint64 offsetB, uint64 sizeB)
+{
+	return offsetA < offsetB + sizeB && offsetB < offsetA + sizeA;
+}
+
+
+/*!	Whether a free list or an MLIST is in [offset, offset + size) of the
+	buffer. The parameter manager reads page numbers from a free list, and
+	may do so from an MLIST, so the lists must not overwrite each other. By
+	buffer and not by device address, as a buffer can be mapped more than
+	once.
+*/
+static bool
+overlaps_page_lists(Client* client, Buffer* buffer, uint64 offset, uint64 size)
+{
+	for (FreeListList::Iterator iterator = client->freeLists.GetIterator();
+			FreeList* freeList = iterator.Next();) {
+		if (freeList->mapping->buffer == buffer
+			&& ranges_overlap(offset, size, freeList->pageListOffset,
+				(uint64)freeList->list.max_pages * PVR_FREE_LIST_ENTRY_SIZE)) {
+			return true;
+		}
+	}
+	for (DatasetList::Iterator iterator = client->datasets.GetIterator();
+			Dataset* dataset = iterator.Next();) {
+		for (int i = 0; i < 2; i++) {
+			if (dataset->mlistMappings[i]->buffer == buffer
+				&& ranges_overlap(offset, size, dataset->mlistOffsets[i],
+					dataset->mlistSize)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+
 static status_t
 create_free_list(Client* client, const powervr_create_free_list& request,
 	FreeList** _freeList)
@@ -985,6 +1026,10 @@ create_free_list(Client* client, const powervr_create_free_list& request,
 	// team nor its GPU jobs may change them.
 	if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0)
 		return B_NOT_ALLOWED;
+	if (overlaps_page_lists(client, mapping->buffer, mapping->offset
+			+ (request.free_list_address - mapping->deviceAddress), listSize)) {
+		return B_BUSY;
+	}
 
 	FreeList* freeList = new(std::nothrow) FreeList;
 	if (freeList == NULL)
@@ -1152,20 +1197,66 @@ find_dataset(Client* client, int32 handle)
 }
 
 
+static inline uint64
+div_round_up(uint64 value, uint64 divisor)
+{
+	return (value + divisor - 1) / divisor;
+}
+
+
+//!	The size of an MLIST for the pages of both free lists.
+static uint64
+mlist_size(const FreeList* local, const FreeList* global)
+{
+	uint64 pages = (uint64)local->list.max_pages + global->list.max_pages;
+	uint64 pageTables = div_round_up(pages, PVR_PM_PT_ENTRIES);
+	uint64 pageDirectories = div_round_up(pageTables, PVR_PM_PD_ENTRIES);
+	uint64 pageCatalogs = div_round_up(pageDirectories, PVR_PM_PC_ENTRIES);
+	return ROUNDUP((pageTables + pageDirectories + pageCatalogs)
+		* PVR_PM_ADDRESS_SPACES * PVR_MLIST_ENTRY_SIZE, B_PAGE_SIZE);
+}
+
+
+/*!	Finds the memory of the MLISTs. The parameter manager writes page numbers
+	there and may use them again, so the rules are those of a free list:
+	neither the team nor its GPU jobs may change them, they stay mapped, and
+	they share their memory with no other list.
+*/
+static status_t
+find_mlists(Client* client, const powervr_create_hwrt_dataset& request,
+	Dataset* dataset)
+{
+	uint64 size = dataset->mlistSize;
+	for (int i = 0; i < 2; i++) {
+		uint64 address = request.rt_data[i].pm_mlist_address;
+		Mapping* mapping = find_mapping_containing(client, address, size);
+		if (mapping == NULL)
+			return B_BAD_VALUE;
+		if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0)
+			return B_NOT_ALLOWED;
+		uint64 offset = mapping->offset + (address - mapping->deviceAddress);
+		if (overlaps_page_lists(client, mapping->buffer, offset, size)
+			|| (i == 1 && dataset->mlistMappings[0]->buffer == mapping->buffer
+				&& ranges_overlap(offset, size, dataset->mlistOffsets[0],
+					size))) {
+			return B_BUSY;
+		}
+		dataset->mlistMappings[i] = mapping;
+		dataset->mlistOffsets[i] = offset;
+	}
+	return B_OK;
+}
+
+
 static status_t
 create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 	Dataset** _dataset)
 {
 	FreeList* local = find_free_list(client,
 		request.free_lists[POWERVR_HWRT_FREE_LIST_LOCAL]);
-	FreeList* global = NULL;
-	if (request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL] >= 0) {
-		global = find_free_list(client,
-			request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL]);
-		if (global == NULL)
-			return B_BAD_VALUE;
-	}
-	if (local == NULL)
+	FreeList* global = find_free_list(client,
+		request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL]);
+	if (local == NULL || global == NULL)
 		return B_BAD_VALUE;
 
 	pvr_hwrt_create_args args;
@@ -1184,8 +1275,7 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 			= request.rt_data[i].region_header_address;
 	}
 	args.free_lists[ROGUE_FW_LOCAL_FREELIST] = &local->list;
-	args.free_lists[ROGUE_FW_GLOBAL_FREELIST]
-		= global != NULL ? &global->list : NULL;
+	args.free_lists[ROGUE_FW_GLOBAL_FREELIST] = &global->list;
 	args.width = request.width;
 	args.height = request.height;
 	args.samples = request.samples;
@@ -1202,9 +1292,15 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 	if (dataset == NULL)
 		return B_NO_MEMORY;
 	memset(&dataset->set, 0, sizeof(dataset->set));
+	dataset->mlistSize = mlist_size(local, global);
+	status_t status = find_mlists(client, request, dataset);
+	if (status != B_OK) {
+		delete dataset;
+		return status;
+	}
 
 	const pvr_ctx_env& env = sDevice->ContextEnvironment();
-	status_t status = pvr_hwrt_dataset_create(env, sDeviceDesc, args,
+	status = pvr_hwrt_dataset_create(env, sDeviceDesc, args,
 		&dataset->set);
 	if (status == B_OK) {
 		status = pvr_mmu_flush_exec(env, sDevice->Firmware(), client->mmu,
@@ -1217,6 +1313,8 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 		return status;
 	}
 
+	for (int i = 0; i < 2; i++)
+		dataset->mlistMappings[i]->pinCount++;
 	dataset->handle = ++client->nextHandle;
 	dataset->released = false;
 	client->datasets.Add(dataset);
@@ -1245,6 +1343,8 @@ release_dataset(Client* client, Dataset* dataset)
 	}
 	dataset->released = true;
 	pvr_hwrt_dataset_destroy(env, &dataset->set);
+	for (int i = 0; i < 2; i++)
+		dataset->mlistMappings[i]->pinCount--;
 	client->datasets.Remove(dataset);
 	delete dataset;
 	return true;

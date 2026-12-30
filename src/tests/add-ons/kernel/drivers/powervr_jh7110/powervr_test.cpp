@@ -44,6 +44,7 @@ static const uint32 kStreamTerminate = 0x80000000;
 static const uint64 kRenderAddress = POWERVR_GENERAL_HEAP_BASE + 0x1000000;
 static const uint32 kRenderBufferSize = 1024 * 1024;
 static const uint64 kImportAddress = POWERVR_GENERAL_HEAP_BASE + 0x2000000;
+static const uint64 kMListAddress = POWERVR_GENERAL_HEAP_BASE + 0x3000000;
 
 static int sFailures;
 static const char* sStep = "";
@@ -172,6 +173,36 @@ render_static_state(uint64* stream, uint64 stateAddress)
 }
 
 
+//!	A data set of 256 x 256 pixels with everything in the buffer mapped at
+//	kRenderAddress.
+static void
+fill_dataset(powervr_create_hwrt_dataset& dataset, int32 freeList,
+	int32 globalList)
+{
+	memset(&dataset, 0, sizeof(dataset));
+	dataset.tpc_address = kRenderAddress + 0x10000;
+	dataset.tpc_size = 0x10000;
+	dataset.tpc_stride = 0x400;
+	dataset.vheap_table_address = kRenderAddress + 0x20000;
+	dataset.rtc_address = kRenderAddress + 0x30000;
+	for (int i = 0; i < 2; i++) {
+		uint64 base = kRenderAddress + 0x40000 + i * 0x20000;
+		dataset.rt_data[i].pm_mlist_address = base;
+		dataset.rt_data[i].macrotile_array_address = base + 0x8000;
+		dataset.rt_data[i].region_header_address = base + 0x10000;
+	}
+	dataset.free_lists[POWERVR_HWRT_FREE_LIST_LOCAL] = freeList;
+	dataset.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL] = globalList;
+	dataset.width = 256;
+	dataset.height = 256;
+	dataset.samples = 1;
+	dataset.layers = 1;
+	dataset.isp_merge_scale_x = 0x3f800000;	// 1.0f
+	dataset.isp_merge_scale_y = 0x3f800000;
+	dataset.region_header_size = 0x8000;
+}
+
+
 /*!	Creates the objects of a render in the client fd: a buffer mapped at
 	kRenderAddress holding the free list (offset 0) and the data the HWRT
 	data set points to, a free list, a data set and render and transfer
@@ -234,27 +265,7 @@ create_render_objects(int fd, int32* _buffer, int32* _globalList,
 	*_freeList = freeList.handle;
 
 	powervr_create_hwrt_dataset dataset;
-	memset(&dataset, 0, sizeof(dataset));
-	dataset.tpc_address = kRenderAddress + 0x10000;
-	dataset.tpc_size = 0x10000;
-	dataset.tpc_stride = 0x400;
-	dataset.vheap_table_address = kRenderAddress + 0x20000;
-	dataset.rtc_address = kRenderAddress + 0x30000;
-	for (int i = 0; i < 2; i++) {
-		uint64 base = kRenderAddress + 0x40000 + i * 0x20000;
-		dataset.rt_data[i].pm_mlist_address = base;
-		dataset.rt_data[i].macrotile_array_address = base + 0x8000;
-		dataset.rt_data[i].region_header_address = base + 0x10000;
-	}
-	dataset.free_lists[POWERVR_HWRT_FREE_LIST_LOCAL] = freeList.handle;
-	dataset.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL] = globalList.handle;
-	dataset.width = 256;
-	dataset.height = 256;
-	dataset.samples = 1;
-	dataset.layers = 1;
-	dataset.isp_merge_scale_x = 0x3f800000;	// 1.0f
-	dataset.isp_merge_scale_y = 0x3f800000;
-	dataset.region_header_size = 0x8000;
+	fill_dataset(dataset, freeList.handle, globalList.handle);
 	sStep = "CREATE_HWRT_DATASET";
 	status = control(fd, POWERVR_CREATE_HWRT_DATASET, &dataset,
 		sizeof(dataset));
@@ -351,6 +362,123 @@ test_render_objects(int cycles)
 	status_t status = create_render_objects(fd, &buffer, &globalList,
 		&freeList, &dataset, &renderContext, &transferContext);
 	CHECK(status == B_OK, "render objects before close, %s: %s", sStep,
+		strerror(status));
+	close(fd);
+}
+
+
+static status_t
+map_new_buffer(int fd, uint32 flags, uint64 address, int32* _handle)
+{
+	powervr_create_buffer create;
+	memset(&create, 0, sizeof(create));
+	create.size = 4 * B_PAGE_SIZE;
+	create.flags = flags;
+	status_t status = control(fd, POWERVR_CREATE_BUFFER, &create,
+		sizeof(create));
+	if (status != B_OK)
+		return status;
+	*_handle = create.handle;
+	powervr_map_buffer map;
+	memset(&map, 0, sizeof(map));
+	map.handle = create.handle;
+	map.device_address = address;
+	return control(fd, POWERVR_MAP_BUFFER, &map, sizeof(map));
+}
+
+
+static status_t
+unmap_buffer(int fd, uint64 address)
+{
+	powervr_unmap_buffer unmap;
+	unmap.device_address = address;
+	unmap.size = 0;
+	return control(fd, POWERVR_UNMAP_BUFFER, &unmap, sizeof(unmap));
+}
+
+
+/*!	The MLISTs of a data set hold page numbers for the parameter manager:
+	they need a buffer the team cannot write, stay mapped, and overlap no
+	other list.
+*/
+static void
+test_mlists()
+{
+	int fd = open(POWERVR_JH7110_DEVICE, O_RDWR);
+	CHECK(fd >= 0, "open for the MLISTs: %s", strerror(errno));
+	if (fd < 0)
+		return;
+
+	int32 buffer, globalList, freeList, dataset, renderContext,
+		transferContext, writable, mlists;
+	status_t status = create_render_objects(fd, &buffer, &globalList,
+		&freeList, &dataset, &renderContext, &transferContext);
+	CHECK(status == B_OK, "render objects for the MLISTs, %s: %s", sStep,
+		strerror(status));
+	if (status == B_OK)
+		status = map_new_buffer(fd, 0, kImportAddress, &writable);
+	if (status == B_OK) {
+		status = map_new_buffer(fd, POWERVR_BUFFER_PM_FW_PROTECT,
+			kMListAddress, &mlists);
+	}
+	CHECK(status == B_OK, "buffers for the MLISTs: %s", strerror(status));
+	if (status != B_OK) {
+		close(fd);
+		return;
+	}
+
+	const uint64 first = kMListAddress;
+	const uint64 second = kMListAddress + B_PAGE_SIZE;
+	const struct {
+		const char*	name;
+		uint64		mlists[2];
+		status_t	expected;
+	} tests[] = {
+		{ "the team can write", { first, kImportAddress }, B_NOT_ALLOWED },
+		{ "not mapped", { first, kUnmappedAddress }, B_BAD_VALUE },
+		{ "past the end", { first, first + 3 * B_PAGE_SIZE + 16 },
+			B_BAD_VALUE },
+		{ "in a free list", { first, kRenderAddress }, B_BUSY },
+		{ "twice the same", { first, first }, B_BUSY },
+		{ "of another data set", { first, kRenderAddress + 0x40000 },
+			B_BUSY },
+		{ "of its own", { first, second }, B_OK }
+	};
+	for (size_t i = 0; i < B_COUNT_OF(tests); i++) {
+		powervr_create_hwrt_dataset create;
+		fill_dataset(create, freeList, globalList);
+		create.rt_data[0].pm_mlist_address = tests[i].mlists[0];
+		create.rt_data[1].pm_mlist_address = tests[i].mlists[1];
+		status = control(fd, POWERVR_CREATE_HWRT_DATASET, &create,
+			sizeof(create));
+		CHECK(status == tests[i].expected, "MLIST %s: %s", tests[i].name,
+			strerror(status));
+		if (status != B_OK)
+			continue;
+
+		if (tests[i].expected == B_OK) {
+			status = unmap_buffer(fd, kMListAddress);
+			CHECK(status == B_BUSY, "UNMAP_BUFFER of used MLISTs: %s",
+				strerror(status));
+
+			powervr_create_free_list list;
+			memset(&list, 0, sizeof(list));
+			list.free_list_address = first;
+			list.initial_pages = 64;
+			list.max_pages = 64;
+			status = control(fd, POWERVR_CREATE_FREE_LIST, &list,
+				sizeof(list));
+			CHECK(status == B_BUSY, "CREATE_FREE_LIST in an MLIST: %s",
+				strerror(status));
+		}
+		status = control(fd, POWERVR_DELETE_HWRT_DATASET, &create.handle,
+			sizeof(create.handle));
+		CHECK(status == B_OK, "DELETE_HWRT_DATASET of the MLISTs: %s",
+			strerror(status));
+	}
+
+	status = unmap_buffer(fd, kMListAddress);
+	CHECK(status == B_OK, "UNMAP_BUFFER of unused MLISTs: %s",
 		strerror(status));
 	close(fd);
 }
@@ -919,6 +1047,7 @@ main(int argc, char** argv)
 
 	if (info.api_version >= 2) {
 		test_render_objects(20);
+		test_mlists();
 		test_import(fd);
 	}
 

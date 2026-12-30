@@ -90,6 +90,19 @@
 		- 1)
 	/* page counts must be multiples of 4 */
 
+/*
+ * The MMU page list (MLIST) of a render target: the pages the parameter
+ * manager takes from the free lists for the page tables of the parameter
+ * buffer. The constants are Mesa's (rogue_hw_defs.h, pvr_arch_job_render.c).
+ * Its pvr_rt_get_mlist_size() takes the size of the free list for that of its
+ * pages and so gets less for free lists of about 1 GiB and more.
+ */
+#define PVR_PM_PT_ENTRIES						512
+#define PVR_PM_PD_ENTRIES						512
+#define PVR_PM_PC_ENTRIES						1024
+#define PVR_PM_ADDRESS_SPACES					2
+#define PVR_MLIST_ENTRY_SIZE					sizeof(uint32)
+
 
 //	#pragma mark - device derived sizes
 

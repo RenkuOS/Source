@@ -77,7 +77,7 @@ struct powervr_info {
 	// (DRM_PVR_BO_PM_FW_PROTECT): not mapped in the caller's team (area and
 	// address are -1 and NULL), every GPU mapping of it is PM_META_PROTECT.
 	// Free lists have to be in such a buffer, as their pages tell the GPU
-	// where to write.
+	// where to write, and so do MLISTs, which hold page numbers too.
 
 struct powervr_create_buffer {
 	uint64		size;				// rounded up to pages
@@ -150,7 +150,8 @@ struct powervr_create_context {
 
 // A free list of the parameter buffer (drm_pvr_ioctl_create_free_list_args).
 // The driver allocates the pages and writes their addresses into the list
-// at free_list_address, a mapped range of at least max_pages entries.
+// at free_list_address, a mapped range of at least max_pages entries that no
+// other free list or MLIST uses.
 struct powervr_create_free_list {
 	uint64		free_list_address;
 	uint32		initial_pages;
@@ -166,6 +167,10 @@ struct powervr_create_free_list {
 
 // Render target data (drm_pvr_ioctl_create_hwrt_dataset_args): two sets of
 // render data sharing one geometry data, so two frames can be in flight.
+// The two MLISTs have to be in POWERVR_BUFFER_PM_FW_PROTECT buffers, each
+// large enough for the pages of both free lists (4 KiB for up to 1,000 MiB
+// together), apart from each other and from all free lists.
+// They cannot be unmapped while the data set exists.
 struct powervr_create_hwrt_dataset {
 	uint64		tpc_address;
 	uint32		tpc_size;
