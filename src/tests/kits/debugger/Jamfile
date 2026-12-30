@@ -20,3 +20,10 @@ ObjectCcFlags DwarfSample5.c : -gdwarf-5 -O0 ;
 
 SimpleTest DebuggerDwarf4Sample : DwarfSample4.c ;
 SimpleTest DebuggerDwarf5Sample : DwarfSample5.c ;
+
+SimpleTest DebuggerWorkerTwoDependenciesTest :
+	WorkerTwoDependenciesTest.cpp
+	:
+	libdebugger.so be [ TargetLibstdc++ ]
+;
+

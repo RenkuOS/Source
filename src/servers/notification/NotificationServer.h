@@ -6,7 +6,13 @@
 #define _NOTIFICATION_SERVER_H
 
 
+#include <vector>
+
+#include <Messenger.h>
+#include <Path.h>
 #include <Server.h>
+
+#include "NotificationHistory.h"
 
 
 class NotificationWindow;
@@ -28,9 +34,20 @@ public:
 private:
 	static	status_t			_WatchOOMKiller(void* data);
 
+			void				_LoadHistory();
+			void				_SaveHistory();
+			void				_RecordNotification(const BMessage* message);
+			void				_HandleGetHistory(BMessage* message);
+			void				_HandleDismissEntry(BMessage* message);
+			void				_HandleSubscribe(BMessage* message, bool add);
+			void				_NotifySubscribers();
+
 			NotificationWindow*	fWindow;
 			port_id				fOOMKillerPort;
 			thread_id			fOOMKillerThread;
+			NotificationHistoryStore fHistory;
+			BPath				fHistoryPath;
+			std::vector<BMessenger> fSubscribers;
 };
 
 

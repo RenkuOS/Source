@@ -346,6 +346,30 @@ READ_6(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5)
 	return (((uint64_t)iv16) << 32) | iv32;
 }
 
+static uint64_t
+ccmp_key_max_rsc(const struct ieee80211_key *k)
+{
+	uint64_t max_rsc = 0;
+	int i;
+
+	for (i = 0; i < IEEE80211_TID_SIZE; i++) {
+		if (k->wk_keyrsc[i] > max_rsc)
+			max_rsc = k->wk_keyrsc[i];
+	}
+	return max_rsc;
+}
+
+
+static bool
+ccmp_pn_jump_is_anomalous(uint64_t prev_rsc, uint64_t pn)
+{
+	if (pn <= prev_rsc)
+		return false;
+	if (prev_rsc == 0)
+		return pn > 0x10000000ULL;
+	return (pn - prev_rsc) > 100000ULL;
+}
+
 /*
  * Validate and strip privacy headers (and trailer) for a
  * received frame. The specified key should be correct but
@@ -431,8 +455,15 @@ finish:
 		 * reordered (e.g., LinuxKPI drivers doing RSS which we are
 		 * not prepared for at all).
 		 */
-		if (pn > k->wk_keyrsc[tid])
+		if (pn > k->wk_keyrsc[tid]) {
+			uint64_t prev_rsc = ccmp_key_max_rsc(k);
+			if (ccmp_pn_jump_is_anomalous(prev_rsc, pn)) {
+				ieee80211_notify_pn_jump(vap,
+				    mtod(m, const struct ieee80211_frame *),
+				    k, prev_rsc, pn, (int)tid);
+			}
 			k->wk_keyrsc[tid] = pn;
+		}
 	}
 
 	return 1;

@@ -1284,7 +1284,7 @@ pll_next_available()
 
 
 status_t
-pll_pick(uint32 connectorIndex)
+pll_pick(uint32 connectorIndex, uint8 crtcID)
 {
 	pll_info* pll = &gConnector[connectorIndex]->encoder.pll;
 	radeon_shared_info &info = *gInfo->shared_info;
@@ -1331,7 +1331,8 @@ pll_pick(uint32 connectorIndex)
 		return B_OK;
 	}
 
-	// TODO: Should return the CRTCID here.
-	pll->id = ATOM_PPLL1;
+	// Before DCE 4, the AtomBIOS tables only work with PPLL1 on CRTC 0 and
+	// PPLL2 on CRTC 1 (see Linux's radeon_atom_pick_pll()).
+	pll->id = crtcID == 0 ? ATOM_PPLL1 : ATOM_PPLL2;
 	return B_OK;
 }

@@ -162,13 +162,22 @@ typedef struct {
 extern "C" status_t
 __get_cpu_info(uint32 firstCPU, uint32 cpuCount, beta2_cpu_info* beta2_info)
 {
-	cpu_info info;
-	status_t err = _get_cpu_info_etc(firstCPU, cpuCount, &info, sizeof(info));
-	if (err == B_OK) {
-		beta2_info->active_time = info.active_time;
-		beta2_info->enabled = info.enabled;
+	if (beta2_info == NULL)
+		return B_BAD_VALUE;
+
+	// The caller passes an array of cpuCount beta2_cpu_info. Fetch one CPU at
+	// a time: a single local cpu_info can only take one.
+	for (uint32 i = 0; i < cpuCount; i++) {
+		cpu_info info;
+		status_t err = _get_cpu_info_etc(firstCPU + i, 1, &info, sizeof(info));
+		if (err != B_OK) {
+			// like the kernel, clamp the count to the existing CPUs
+			return i == 0 ? err : B_OK;
+		}
+		beta2_info[i].active_time = info.active_time;
+		beta2_info[i].enabled = info.enabled;
 	}
-	return err;
+	return B_OK;
 }
 
 

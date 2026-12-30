@@ -138,6 +138,9 @@ public:
 	virtual uint32				DPMSMode() = 0;
 	virtual uint32				DPMSCapabilities() = 0;
 
+	virtual status_t			Suspend() { return B_NOT_SUPPORTED; }
+	virtual status_t			Resume() { return B_NOT_SUPPORTED; }
+
 	virtual status_t			SetBrightness(float) = 0;
 	virtual status_t			GetBrightness(float*) = 0;
 
@@ -185,6 +188,19 @@ public:
 
 	virtual void				ConfigureOverlay(Overlay* overlay);
 	virtual void				HideOverlay(Overlay* overlay);
+
+	// composition layers (atomic external buffer planes)
+	virtual status_t			GetLayerCapabilities(
+									accelerant_layer_capabilities* caps)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			ValidateLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam)
+									{ return B_NOT_SUPPORTED; }
+	virtual status_t			CommitLayers(const accelerant_layer* layers,
+									const team_id* ownerTeams, uint32 count,
+									uint64* _sequence = NULL)
+									{ return B_NOT_SUPPORTED; }
 
 	// frame buffer access (you need to ReadLock!)
 			RenderingBuffer*	DrawingBuffer() const;

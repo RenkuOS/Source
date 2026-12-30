@@ -193,14 +193,16 @@ try_open_executable(const char *dir, int dirLength, const char *name,
 	if (dirLength > 0) {
 		char *buffer = path;
 		size_t subDirLen = 0;
+		// what is left of path after a placeholder has been replaced
+		size_t remaining = pathLength;
 
 		if (programPath == NULL)
 			programPath = gProgramArgs->program_path;
 
 		if (replace_executable_path_placeholder(dir, dirLength, "%A", 2,
-				programPath, buffer, pathLength, status)
+				programPath, buffer, remaining, status)
 			|| replace_executable_path_placeholder(dir, dirLength, "$ORIGIN", 7,
-				requestingObjectPath, buffer, pathLength, status)) {
+				requestingObjectPath, buffer, remaining, status)) {
 			if (status != B_OK)
 				return status;
 		} else if (abiSpecificSubDir != NULL) {
@@ -220,7 +222,7 @@ try_open_executable(const char *dir, int dirLength, const char *name,
 			}
 		}
 
-		if (dirLength + 1 + subDirLen + nameLength >= pathLength)
+		if (dirLength + 1 + subDirLen + nameLength >= remaining)
 			return B_NAME_TOO_LONG;
 
 		memcpy(buffer, dir, dirLength);
@@ -231,7 +233,7 @@ try_open_executable(const char *dir, int dirLength, const char *name,
 		}
 		strcpy(buffer + dirLength + 1 + subDirLen, name);
 	} else {
-		if (nameLength >= pathLength)
+		if (dirLength + 1 + nameLength >= pathLength)
 			return B_NAME_TOO_LONG;
 
 		strcpy(path + dirLength + 1, name);
@@ -247,21 +249,26 @@ try_open_executable(const char *dir, int dirLength, const char *name,
 
 	if (S_ISLNK(stat.st_mode)) {
 		char buffer[PATH_MAX];
-		size_t length = PATH_MAX - 1;
-		char *lastSlash;
+		size_t length = sizeof(buffer);
 
 		// it's a link, indeed
 		status = _kern_read_link(AT_FDCWD, path, buffer, &length);
 		if (status < B_OK)
 			return status;
-		buffer[length] = '\0';
 
-		lastSlash = strrchr(path, '/');
-		if (buffer[0] != '/' && lastSlash != NULL) {
-			// relative path
-			strlcpy(lastSlash + 1, buffer, lastSlash + 1 - path + pathLength);
-		} else
-			strlcpy(path, buffer, pathLength);
+		// a relative link replaces the leaf, an absolute one the whole path
+		char* destination = path;
+		char* lastSlash = strrchr(path, '/');
+		if (length > 0 && buffer[0] != '/' && lastSlash != NULL)
+			destination = lastSlash + 1;
+
+		// length is that of the whole link, even if the buffer is smaller
+		if (length > sizeof(buffer)
+			|| length >= pathLength - (destination - path)) {
+			return B_NAME_TOO_LONG;
+		}
+		memcpy(destination, buffer, length);
+		destination[length] = '\0';
 	}
 
 	return _kern_open(AT_FDCWD, path, O_RDONLY, 0);

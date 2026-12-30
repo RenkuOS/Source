@@ -69,6 +69,11 @@ init_common(int device, bool isClone)
 
 	memset(gInfo, 0, sizeof(accelerant_info));
 
+	// radeon_uninit_accelerant() also runs when initialization fails, before
+	// radeon_retrace_init(): there is no retrace thread or semaphore yet.
+	gInfo->retraceSemaphore = -1;
+	gInfo->retraceThread = -1;
+
 	// malloc memory for active display information
 	for (uint32 id = 0; id < MAX_DISPLAY; id++) {
 		gDisplay[id] = (display_info*)malloc(sizeof(display_info));
@@ -176,6 +181,7 @@ uninit_common(void)
 			close(gInfo->device);
 
 		free(gInfo);
+		gInfo = NULL;
 	}
 
 	for (uint32 id = 0; id < MAX_DISPLAY; id++) {
@@ -203,8 +209,12 @@ radeon_init_accelerant(int device)
 	TRACE("%s enter\n", __func__);
 
 	status_t status = init_common(device, false);
-	if (status != B_OK)
+	if (status != B_OK) {
+		// init_common() freed gInfo; radeon_retrace_stop_on_unload() must
+		// not use it when the image is unloaded
+		gInfo = NULL;
 		return status;
+	}
 
 	radeon_shared_info &info = *gInfo->shared_info;
 
@@ -436,14 +446,39 @@ radeon_retrace_uninit()
 {
 	if (gInfo->retraceThread >= 0) {
 		gInfo->retraceQuit = true;
+		// A signal can interrupt the wait, as at system shutdown. The thread
+		// must be gone before returning: the caller may be unloading us.
 		status_t result;
-		wait_for_thread(gInfo->retraceThread, &result);
+		status_t status;
+		do {
+			status = wait_for_thread(gInfo->retraceThread, &result);
+		} while (status == B_INTERRUPTED);
+		if (status != B_OK && status != B_BAD_THREAD_ID) {
+			ERROR("%s: waiting for the retrace thread failed: %s\n",
+				__func__, strerror(status));
+			// kill_thread() only asks; wait until it is really gone
+			kill_thread(gInfo->retraceThread);
+			while (wait_for_thread(gInfo->retraceThread, &result)
+					== B_INTERRUPTED) {
+			}
+		}
 		gInfo->retraceThread = -1;
 	}
 	if (gInfo->retraceSemaphore >= 0) {
 		delete_sem(gInfo->retraceSemaphore);
 		gInfo->retraceSemaphore = -1;
 	}
+}
+
+
+/*!	app_server may exit without calling B_UNINIT_ACCELERANT; the retrace
+	thread must not outlive this image, or it runs unmapped code.
+*/
+static void __attribute__((destructor))
+radeon_retrace_stop_on_unload()
+{
+	if (gInfo != NULL)
+		radeon_retrace_uninit();
 }
 
 

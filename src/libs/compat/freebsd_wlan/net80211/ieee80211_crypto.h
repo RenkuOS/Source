@@ -293,6 +293,9 @@ ieee80211_crypto_resetkey(struct ieee80211vap *vap,
 void	ieee80211_notify_replay_failure(struct ieee80211vap *,
 		const struct ieee80211_frame *, const struct ieee80211_key *,
 		uint64_t rsc, int tid);
+void	ieee80211_notify_pn_jump(struct ieee80211vap *,
+		const struct ieee80211_frame *, const struct ieee80211_key *,
+		uint64_t prev_rsc, uint64_t pn, int tid);
 void	ieee80211_notify_michael_failure(struct ieee80211vap *,
 		const struct ieee80211_frame *, ieee80211_keyix keyix);
 

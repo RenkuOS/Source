@@ -59,8 +59,8 @@ private:
 				bool			referenced;
 			};
 
-			void				_Push(block_run run, bool referenced);
-			void				_AcquireAndPush(block_run run);
+			status_t			_Push(block_run run, bool referenced);
+			status_t			_AcquireAndPush(block_run run);
 			status_t			_PushAttributeDirectory(Inode* inode);
 			bool				_AlreadyPushed(block_run run);
 

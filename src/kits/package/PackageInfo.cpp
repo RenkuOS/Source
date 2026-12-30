@@ -12,14 +12,13 @@
 #include <string.h>
 
 #include <new>
+#include <set>
 
 #include <File.h>
 #include <Entry.h>
 #include <Message.h>
 #include <package/hpkg/NoErrorOutput.h>
 #include <package/hpkg/PackageReader.h>
-#include <package/hpkg/v1/PackageInfoContentHandler.h>
-#include <package/hpkg/v1/PackageReader.h>
 #include <package/PackageInfoContentHandler.h>
 
 #include "PackageInfoParser.h"
@@ -405,6 +404,15 @@ BPackageInfo::InitCheck() const
 			return error;
 	}
 
+	// the groups as a set, so the users' groups can be looked up quickly
+	std::set<BString> groups;
+	try {
+		for (int32 i = 0; i < fGroups.CountStrings(); i++)
+			groups.insert(fGroups.StringAt(i));
+	} catch (std::bad_alloc&) {
+		return B_NO_MEMORY;
+	}
+
 	// check users
 	int32 userCount = fUsers.CountItems();
 	for (int32 i = 0; i < userCount; i++) {
@@ -418,7 +426,7 @@ BPackageInfo::InitCheck() const
 		int32 groupCount = userGroups.CountStrings();
 		for (int32 k = 0; k < groupCount; k++) {
 			const BString& group = userGroups.StringAt(k);
-			if (!fGroups.HasString(group))
+			if (groups.find(group) == groups.end())
 				return B_BAD_VALUE;
 		}
 	}
@@ -1210,30 +1218,16 @@ BPackageInfo::_ReadFromPackageFile(const PackageFileLocation& fileLocation)
 {
 	BHPKG::BNoErrorOutput errorOutput;
 
-	// try current package file format version
-	{
-		BHPKG::BPackageReader packageReader(&errorOutput);
-		status_t error = fileLocation.Path() != NULL
-			? packageReader.Init(fileLocation.Path())
-			: packageReader.Init(fileLocation.FD(), false);
-		if (error == B_OK) {
-			BPackageInfoContentHandler handler(*this);
-			return packageReader.ParseContent(&handler);
-		}
-
-		if (error != B_MISMATCHED_VALUES)
-			return error;
-	}
-
-	// try package file format version 1
-	BHPKG::V1::BPackageReader packageReader(&errorOutput);
+	// Only the current package file format is read. Version 1 packages
+	// cannot be activated by packagefs anyway.
+	BHPKG::BPackageReader packageReader(&errorOutput);
 	status_t error = fileLocation.Path() != NULL
 		? packageReader.Init(fileLocation.Path())
 		: packageReader.Init(fileLocation.FD(), false);
 	if (error != B_OK)
 		return error;
 
-	BHPKG::V1::BPackageInfoContentHandler handler(*this);
+	BPackageInfoContentHandler handler(*this);
 	return packageReader.ParseContent(&handler);
 }
 

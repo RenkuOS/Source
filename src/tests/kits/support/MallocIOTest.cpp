@@ -10,6 +10,7 @@
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
 
+#include <stdint.h>
 #include <string.h>
 
 
@@ -20,6 +21,8 @@ class MallocIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(BufferLength_AfterSetSizeZero_IsZero);
 	CPPUNIT_TEST(BufferLength_AfterSetSizeIncrease_IsCorrectAndSeekEndIsCorrect);
 	CPPUNIT_TEST(BufferLength_AfterSetSizeDecrease_IsCorrectAndPositionIsUnchanged);
+	CPPUNIT_TEST(SetSize_ShrinkThenGrow_ReadsZeros);
+	CPPUNIT_TEST(WriteAt_AfterShrink_GapReadsZeros);
 
 	CPPUNIT_TEST(Seek_Set_ReturnsExpectedPosition);
 	CPPUNIT_TEST(Seek_Cur_ReturnsExpectedPosition);
@@ -31,6 +34,10 @@ class MallocIOTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Write_Normal_ReturnsWrittenLength);
 	CPPUNIT_TEST(WriteAt_ZeroOffset_ReturnsWrittenLength);
 	CPPUNIT_TEST(WriteAt_LargeOffset_ReturnsWrittenLengthAndExpandsBuffer);
+	CPPUNIT_TEST(ReadAt_NegativeOffset_ReturnsBadValue);
+	CPPUNIT_TEST(Read_AfterSeekBeforeStart_ReturnsBadValue);
+	CPPUNIT_TEST(WriteAt_NegativeOffset_ReturnsBadValue);
+	CPPUNIT_TEST(WriteAt_OverflowingOffset_ReturnsBadValue);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -76,6 +83,35 @@ public:
 		CPPUNIT_ASSERT_EQUAL((size_t)100, bufLen);
 		CPPUNIT_ASSERT_EQUAL(offset, fMem.Position());
 		CPPUNIT_ASSERT_EQUAL(B_OK, error);
+	}
+
+	void SetSize_ShrinkThenGrow_ReadsZeros()
+	{
+		char data[200];
+		memset(data, 'x', sizeof(data));
+		fMem.Write(data, sizeof(data));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(100));
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(200));
+		const char* buffer = (const char*)fMem.Buffer();
+		for (int i = 100; i < 200; i++)
+			CPPUNIT_ASSERT_EQUAL((char)0, buffer[i]);
+	}
+
+	void WriteAt_AfterShrink_GapReadsZeros()
+	{
+		char data[200];
+		memset(data, 'x', sizeof(data));
+		fMem.Write(data, sizeof(data));
+
+		CPPUNIT_ASSERT_EQUAL(B_OK, fMem.SetSize(100));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)4, fMem.WriteAt(150, "ABCD", 4));
+
+		char readBuffer[50];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)50,
+			fMem.ReadAt(100, readBuffer, sizeof(readBuffer)));
+		for (int i = 0; i < 50; i++)
+			CPPUNIT_ASSERT_EQUAL((char)0, readBuffer[i]);
 	}
 
 	void Seek_Set_ReturnsExpectedPosition()
@@ -133,6 +169,40 @@ public:
 		const char* writeBuf = "ABCDEFG";
 		ssize_t err = fMem.WriteAt(34, writeBuf, 256);
 		CPPUNIT_ASSERT_EQUAL((ssize_t)256, err);
+	}
+
+	void ReadAt_NegativeOffset_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		char readBuf[10];
+		ssize_t err = fMem.ReadAt(-5, readBuf, sizeof(readBuf));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+	}
+
+	void Read_AfterSeekBeforeStart_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		CPPUNIT_ASSERT_EQUAL((off_t)-5, fMem.Seek(-15, SEEK_END));
+		char readBuf[10];
+		ssize_t err = fMem.Read(readBuf, sizeof(readBuf));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+	}
+
+	void WriteAt_NegativeOffset_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		ssize_t err = fMem.WriteAt(-5, "ABCD", 4);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+		CPPUNIT_ASSERT_EQUAL((size_t)10, fMem.BufferLength());
+		CPPUNIT_ASSERT(memcmp(fMem.Buffer(), "0123456789", 10) == 0);
+	}
+
+	void WriteAt_OverflowingOffset_ReturnsBadValue()
+	{
+		fMem.Write("0123456789", 10);
+		ssize_t err = fMem.WriteAt(INT64_MAX - 2, "ABCD", 4);
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_BAD_VALUE, err);
+		CPPUNIT_ASSERT_EQUAL((size_t)10, fMem.BufferLength());
 	}
 
 private:

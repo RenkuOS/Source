@@ -64,6 +64,9 @@
 #define	IEEE80211_BINTVAL_DEFAULT 100	/* default beacon interval (TU's) */
 
 #define	IEEE80211_BMISS_MAX	2	/* maximum consecutive bmiss allowed */
+#ifdef __HAIKU__
+#define	IEEE80211_BMISS_PROBERESP_MAX 3	/* max consecutive probe-only bmiss recoveries */
+#endif
 #define	IEEE80211_HWBMISS_DEFAULT 7	/* h/w bmiss threshold (beacons) */
 
 #define	IEEE80211_BGSCAN_INTVAL_MIN	15	/* min bg scan intvl (secs) */
@@ -464,6 +467,9 @@ struct ieee80211vap {
 
 	uint8_t			iv_bmissthreshold;
 	uint8_t			iv_bmiss_count;	/* current beacon miss count */
+#ifdef __HAIKU__
+	uint8_t			iv_bmiss_proberesp; /* consecutive probe-only bmiss recoveries */
+#endif
 	int			iv_bmiss_max;	/* max bmiss before scan */
 	uint16_t		iv_swbmiss_count;/* beacons in last period */
 	uint16_t		iv_swbmiss_period;/* s/w bmiss period */

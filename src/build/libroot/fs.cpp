@@ -1292,9 +1292,9 @@ _haiku_build_utimensat(int fd, const char* path, const struct timespec times[2],
 			if (times[0].tv_nsec != UTIME_NOW) {
 				if (times[0].tv_nsec < 0 || times[0].tv_nsec > 999999999)
 					RETURN_AND_SET_ERRNO(EINVAL);
-			}
 
-			HAIKU_HOST_STAT_ATIM(stat) = times[0];
+				HAIKU_HOST_STAT_ATIM(stat) = times[0];
+			}
 		}
 
 		// modified time
@@ -1304,9 +1304,9 @@ _haiku_build_utimensat(int fd, const char* path, const struct timespec times[2],
 			if (times[1].tv_nsec != UTIME_NOW) {
 				if (times[1].tv_nsec < 0 || times[1].tv_nsec > 999999999)
 					RETURN_AND_SET_ERRNO(EINVAL);
-			}
 
-			HAIKU_HOST_STAT_MTIM(stat) = times[1];
+				HAIKU_HOST_STAT_MTIM(stat) = times[1];
+			}
 		}
 	} else
 		mask |= B_STAT_ACCESS_TIME | B_STAT_MODIFICATION_TIME;

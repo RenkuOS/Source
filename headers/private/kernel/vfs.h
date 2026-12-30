@@ -57,6 +57,9 @@ typedef struct io_context {
 		// all slots below it are in use; may be lower than the first free one
 	struct file_descriptor **fds;
 	struct select_info **select_infos;
+		// changed with lock write-locked, or read-locked and
+		// select_infos_lock held (select_fd(), deselect_fd())
+	spinlock	select_infos_lock;
 	uint8		*fds_close_on_exec;
 	uint8		*fds_close_on_fork;
 	struct list node_monitors;

@@ -10,6 +10,8 @@
 #include <unicode/uversion.h>
 #include <DateFormat.h>
 
+#include <math.h>
+
 #include <AutoDeleter.h>
 #include <Autolock.h>
 #include <FormattingConventionsPrivate.h>
@@ -379,21 +381,27 @@ BDateFormat::GetDayName(int day, BString& outName,
 status_t
 BDateFormat::Parse(BString source, BDateFormatStyle style, BDate& output)
 {
-	// FIXME currently this parses a date in any timezone (or the local one if
-	// none is specified) to a BDate in UTC. This may not be a good idea, we
-	// may want to parse to a "local" date instead. But BDate should be made
-	// timezone aware so things like BDate::Difference can work for dates in
-	// different timezones.
+	// FIXME currently this parses a date in any timezone (or GMT if none is
+	// specified) to a BDate in UTC. This may not be a good idea, we may want
+	// to parse to a "local" date instead. But BDate should be made timezone
+	// aware so things like BDate::Difference can work for dates in different
+	// timezones.
 	ObjectDeleter<DateFormat> dateFormatter(_CreateDateFormatter(style));
 	if (!dateFormatter.IsSet())
 		return B_NO_MEMORY;
 
+	// If no timezone is specified in the date string, assume GMT, so that
+	// the date does not depend on the local timezone
+	dateFormatter->setTimeZone(*icu::TimeZone::getGMT());
+
 	ParsePosition p(0);
 	UDate date = dateFormatter->parse(UnicodeString::fromUTF8(source.String()),
 		p);
+	if (p.getErrorIndex() >= 0 || p.getIndex() == 0)
+		return B_BAD_DATA;
 
 	output.SetDate(1970, 1, 1);
-	output.AddDays(date / U_MILLIS_PER_DAY + 0.5);
+	output.AddDays((int32)floor(date / U_MILLIS_PER_DAY + 0.5));
 
 	return B_OK;
 }

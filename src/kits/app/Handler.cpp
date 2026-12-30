@@ -739,7 +739,16 @@ ObserverList::_SendNotices(uint32 what, BMessage* notice)
 			continue;
 		}
 
-		(*iterator).SendMessage(notice);
+		// Don't wait: the observer may be any messenger, also one in another
+		// team that doesn't read its port. Drop observers that can't take
+		// the notice, or the watched handler's looper would block.
+		status_t status = (*iterator).SendMessage(notice, (BHandler*)NULL, 0);
+		if (status == B_WOULD_BLOCK || status == B_TIMED_OUT
+			|| status == B_BAD_PORT_ID) {
+			iterator = messengers.erase(iterator);
+			continue;
+		}
+
 		iterator++;
 	}
 	if (messengers.empty())

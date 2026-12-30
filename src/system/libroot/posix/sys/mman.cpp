@@ -190,14 +190,13 @@ madvise(void* address, size_t length, int advice)
 int
 posix_madvise(void* address, size_t length, int advice)
 {
-	if (advice < POSIX_MADV_NORMAL || advice > POSIX_MADV_DONTNEED)
-		return EINVAL;
-
 	// POSIX advice must not change the memory content, unlike MADV_DONTNEED:
 	// only check the arguments.
 	if (advice == POSIX_MADV_DONTNEED)
 		advice = POSIX_MADV_NORMAL;
 
+	// Like glibc, pass the madvise() extensions such as MADV_FREE on as they
+	// are (V8 asks for MADV_FREE this way); the kernel rejects unknown advice.
 	// POSIX: return the error number, don't set errno
 	return _kern_memory_advice(address, length, advice);
 }

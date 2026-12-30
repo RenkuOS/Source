@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdio>
 
+#include <Path.h>
 #include <Url.h>
 
 #include <TestSuiteAddon.h>
@@ -100,8 +101,10 @@ class UrlTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(TestWhitespaceMiddle);
 	CPPUNIT_TEST(TestEmpty);
 	CPPUNIT_TEST(TestFileUrl);
+	CPPUNIT_TEST(TestFileUrlFromPath);
 	CPPUNIT_TEST(TestValidFullUrl);
 	CPPUNIT_TEST(TestBadHosts);
+	CPPUNIT_TEST(TestHostCutAtBadChar);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -109,6 +112,9 @@ public:
 	{
 		// http://www.w3.org/2004/04/uri-rel-test.html
 		// TODO We need to decide wether to store them as UTF-8 or IDNA/punycode.
+		// WHATWG URL parsing percent-decodes the host; BUrl keeps a
+		// percent-encoded host as it is given, so this test checks what BUrl
+		// does now: decode the host to compare it with IDNAToUnicode()'s.
 
 		struct Test {
 			const char* escaped;
@@ -161,7 +167,9 @@ public:
 			status_t success = idn.IDNAToUnicode();
 
 			CPPUNIT_ASSERT_EQUAL(B_OK, success);
-			CPPUNIT_ASSERT_EQUAL(url.UrlString(), idn.UrlString());
+			CPPUNIT_ASSERT_EQUAL(BString(tests[i].escaped), url.UrlString());
+			CPPUNIT_ASSERT_EQUAL(BUrl::UrlDecode(url.Host()), idn.Host());
+			CPPUNIT_ASSERT_EQUAL(url.Path(), idn.Path());
 		}
 	}
 
@@ -475,6 +483,16 @@ public:
 			{"foo://a?q", "b", "foo://a/b"},
 			{"foo://a", "b?q", "foo://a/b?q"},
 			{"foo://a?r", "b?q", "foo://a/b?q"},
+
+			// An empty query is still a query (RFC 3986, section 5.2.2)
+			{"http://a/b/c/d;p?q",	"?",			"http://a/b/c/d;p?"},
+			{"http://a/b/c/d;p?q",	"?#s",			"http://a/b/c/d;p?#s"},
+			{"http://a/b/c/d;p?q",	"g?",			"http://a/b/c/g?"},
+			{"http://a/b/c/d;p?q",	"/g?",			"http://a/g?"},
+			{"http://a/b/c/d;p?q",	"//g/h?",		"http://g/h?"},
+			{"http://a/b/c/d;p?q",	"x:g?",			"x:g?"},
+			{"http://a/b/c/d;p?",	"",				"http://a/b/c/d;p?"},
+			{"http://a/b/c/d;p?",	"#s",			"http://a/b/c/d;p?#s"},
 		};
 
 		BString message(" Base: ");
@@ -746,6 +764,36 @@ public:
 		CPPUNIT_ASSERT(!url.HasFragment());
 	}
 
+	void TestFileUrlFromPath()
+	{
+		BUrl url(BPath("/boot/home/My Page #1?.html"));
+		CPPUNIT_ASSERT(url.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("file"), url.Protocol());
+		CPPUNIT_ASSERT(!url.HasHost());
+		CPPUNIT_ASSERT_EQUAL(BString("/boot/home/My%20Page%20%231%3F.html"),
+			url.Path());
+		CPPUNIT_ASSERT(!url.HasRequest());
+		CPPUNIT_ASSERT(!url.HasFragment());
+		CPPUNIT_ASSERT_EQUAL(
+			BString("file:/boot/home/My%20Page%20%231%3F.html"),
+			url.UrlString());
+		CPPUNIT_ASSERT_EQUAL(BString("/boot/home/My Page #1?.html"),
+			BUrl::UrlDecode(url.Path()));
+
+		// the URL string parses back to the same URL
+		BUrl parsed(url.UrlString().String(), false);
+		CPPUNIT_ASSERT_EQUAL(url.UrlString(), parsed.UrlString());
+		CPPUNIT_ASSERT_EQUAL(url.Path(), parsed.Path());
+
+		BUrl plain(BPath("/boot/home/index.html"));
+		CPPUNIT_ASSERT(plain.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("file:/boot/home/index.html"),
+			plain.UrlString());
+
+		BUrl empty((BPath()));
+		CPPUNIT_ASSERT(!empty.IsValid());
+	}
+
 	void TestDataUrl()
 	{
 		BUrl url("data:image/png;base64,iVBORw0KGI12P4//8/w38GIErkJggg==", true);
@@ -933,12 +981,19 @@ public:
 	void TestAuthorityBadPort()
 	{
 		BUrl url("anything://host:aaa", true);
-		CPPUNIT_ASSERT(url.IsValid());
-		CPPUNIT_ASSERT(!url.HasUserName());
-		CPPUNIT_ASSERT(!url.HasPassword());
-		CPPUNIT_ASSERT(url.HasHost());
-		CPPUNIT_ASSERT(url.Host() == "host");
-		CPPUNIT_ASSERT(!url.HasPort());
+		CPPUNIT_ASSERT(!url.IsValid());
+
+		BUrl junkAfterPort("http://host:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterPort.IsValid());
+
+		BUrl junkAfterV6Port("http://[::1]:80abc/", true);
+		CPPUNIT_ASSERT(!junkAfterV6Port.IsValid());
+
+		// an empty port is not junk: "host:" carries no port, but stays
+		// a valid authority
+		BUrl emptyPort("anything://host:/", true);
+		CPPUNIT_ASSERT(emptyPort.IsValid());
+		CPPUNIT_ASSERT(!emptyPort.HasPort());
 	}
 
 	void TestWhitespaceBefore()
@@ -992,6 +1047,36 @@ public:
 			!(BUrl("http://<unexpected.characters>", true).IsValid()));
 		CPPUNIT_ASSERT_MESSAGE("whitespace",
 			!(BUrl("http://host.exa ple.com", true).IsValid()));
+	}
+
+	void TestHostCutAtBadChar()
+	{
+		// The host used to end at the first bad character, and the rest of
+		// the authority was dropped: the URL was valid for another host.
+		const char* bad[] = {
+			"http://exa$mple.com/",
+			"http://good.com&.evil.com/",
+			"http://good.com!/path",
+			"http://good.com$:80/",
+			"http://[::1]x/",
+			"http://[::1]x:80/",
+			"http://[::1/",
+			NULL
+		};
+		for (int i = 0; bad[i] != NULL; i++) {
+			BUrl url(bad[i], true);
+			CPPUNIT_ASSERT_MESSAGE(bad[i], !url.IsValid());
+		}
+
+		BUrl ipv6("http://[::1]:8080/x", true);
+		CPPUNIT_ASSERT(ipv6.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("[::1]"), ipv6.Host());
+		CPPUNIT_ASSERT_EQUAL(8080, ipv6.Port());
+
+		BUrl port("http://example.com:80/", true);
+		CPPUNIT_ASSERT(port.IsValid());
+		CPPUNIT_ASSERT_EQUAL(BString("example.com"), port.Host());
+		CPPUNIT_ASSERT_EQUAL(80, port.Port());
 	}
 };
 

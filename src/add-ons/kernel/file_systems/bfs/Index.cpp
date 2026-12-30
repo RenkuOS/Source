@@ -329,7 +329,14 @@ Index::_RemoveByValue(Transaction& transaction, BPlusTree* tree, ino_t id)
 		return tree->Remove(transaction, key, length, id);
 	}
 
-	return status;
+	// B_ENTRY_NOT_FOUND is the end of the index. A walk that fails in a
+	// damaged index is no reason to fail the update either: the entry is
+	// left behind as before. Only a failed removal is passed on.
+	if (status != B_ENTRY_NOT_FOUND) {
+		INFORM(("Could not walk the index to remove inode %" B_PRIdINO
+			": %s\n", id, strerror(status)));
+	}
+	return B_ENTRY_NOT_FOUND;
 }
 
 

@@ -2676,6 +2676,16 @@ ieee80211_scanreq(struct ieee80211vap *vap, struct ieee80211_scan_req *sr)
 	for (i = 0; i < sr->sr_nssid; i++)
 		if (sr->sr_ssid[i].len > IEEE80211_NWID_LEN)
 			return EINVAL;
+#ifdef __HAIKU__
+	/*
+	 * wpa_supplicant sends a single zero-length SSID for broadcast wildcard
+	 * scans; normalize it to nssid=0 so cache lookups do not require an
+	 * empty beacon SSID (hidden AP) and broadcast probes are not duplicated.
+	 */
+	if (sr->sr_nssid == 1 && sr->sr_ssid[0].len == 0 &&
+	    (sr->sr_flags & IEEE80211_IOC_SCAN_NOBCAST) == 0)
+		sr->sr_nssid = 0;
+#endif
 	/* cleanse flags just in case, could reject if invalid flags */
 	sr->sr_flags &= IEEE80211_IOC_SCAN_FLAGS;
 
@@ -2739,7 +2749,14 @@ ieee80211_scanreq(struct ieee80211vap *vap, struct ieee80211_scan_req *sr)
 	} else {
 		vap->iv_flags_ext &= ~IEEE80211_FEXT_SCANREQ;
 		IEEE80211_UNLOCK(ic);
-		if (sr->sr_flags & IEEE80211_IOC_SCAN_CHECK) {
+		if ((sr->sr_flags & IEEE80211_IOC_SCAN_CHECK)
+#ifdef __HAIKU__
+		    || (vap->iv_opmode == IEEE80211_M_STA &&
+		        (sr->sr_flags & IEEE80211_IOC_SCAN_FLUSH) == 0 &&
+		        (sr->sr_flags & (IEEE80211_IOC_SCAN_NOJOIN |
+		            IEEE80211_IOC_SCAN_NOPICK)) != 0)
+#endif
+		    ) {
 			error = ieee80211_check_scan(vap, sr->sr_flags,
 			    sr->sr_duration, sr->sr_mindwell, sr->sr_maxdwell,
 			    sr->sr_nssid,

@@ -635,6 +635,16 @@ BSecureSocket::_SetupConnect(const char* host)
 		if (result >= 0)
 			break;
 
+		// The socket's timeout ran out with the handshake unfinished: a
+		// server that never answers must not keep us here forever.
+		int error = SSL_get_error(fPrivate->fSSL, result);
+		if (errno != EINTR && (error == SSL_ERROR_WANT_READ
+				|| error == SSL_ERROR_WANT_WRITE)) {
+			TRACE("SSLConnection handshake timed out\n");
+			BSocket::Disconnect();
+			return B_TIMED_OUT;
+		}
+
 		retry = BIO_should_retry(SSL_get_rbio(fPrivate->fSSL));
 	} while (retry != 0);
 

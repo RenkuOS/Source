@@ -725,6 +725,21 @@ unmap_pages(VMArea* area, addr_t base, size_t size)
 }
 
 
+/*!	Frees the page tables of the range that map nothing anymore, once the
+	range was unmapped for good (the area left it). The address space must be
+	write-locked.
+*/
+static inline void
+free_unused_paging_structures(VMArea* area, addr_t base, size_t size)
+{
+	if (size == 0)
+		return;
+
+	area->address_space->TranslationMap()->FreeUnusedPagingStructures(base,
+		base + (size - 1));
+}
+
+
 static inline bool
 intersect_area(VMArea* area, addr_t& address, addr_t& size, addr_t& offset)
 {
@@ -896,6 +911,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 
 		// unmap pages
 		unmap_pages(area, address, size);
+		free_unused_paging_structures(area, address, size);
 
 		if (onlyCacheUser) {
 			// Since VMCache::Resize() can temporarily drop the lock, we must
@@ -952,6 +968,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 
 		// unmap pages
 		unmap_pages(area, address, size);
+		free_unused_paging_structures(area, address, size);
 
 		if (onlyCacheUser) {
 			// Since VMCache::Rebase() can temporarily drop the lock, we must
@@ -1024,6 +1041,7 @@ cut_area(VMAddressSpace* addressSpace, VMArea* area, addr_t address,
 	// the second area below: an I/O may have them wired (lock_memory_etc())
 	// and find them through the page tables while it runs.
 	unmap_pages(area, address, size);
+	free_unused_paging_structures(area, address, size);
 
 	// resize the area
 	status_t error = addressSpace->ResizeArea(area, firstNewSize,
@@ -3182,6 +3200,10 @@ delete_area(VMAddressSpace* addressSpace, VMArea* area,
 			deletingAddressSpace, ignoreTopCachePageFlags);
 	}
 
+	// The address space is deleted as a whole otherwise, with all its tables.
+	if (!deletingAddressSpace)
+		free_unused_paging_structures(area, area->Base(), area->Size());
+
 	if (!area->cache->temporary) {
 		// UnmapArea() has moved the area's modified flags to its pages, so
 		// write back only the area's range, and only the pages marked
@@ -5284,6 +5306,8 @@ vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 			cacheChainLocker.LockAllSourceCaches();
 
 			unmap_pages(current, current->Base() + newSize,
+				oldSize - newSize);
+			free_unused_paging_structures(current, current->Base() + newSize,
 				oldSize - newSize);
 
 			cacheChainLocker.Unlock(cache);

@@ -167,6 +167,8 @@ X86VMTranslationMapEPT::Flush()
 
 	if (fFlushCallback != NULL && *fFlushCallback != NULL)
 		(*fFlushCallback)(fFlushCallbackArg);
+
+	fInvalidPagesCount = 0;
 }
 
 
@@ -480,18 +482,23 @@ X86VMTranslationMapEPT::Protect(addr_t start, addr_t end, uint32 attributes,
 			// dirty flags.
 			uint64 oldEntry;
 			uint64 newEntry;
+			bool changed = false;
 			while (true) {
 				newEntry = (entry & ~protectionMask) | newProtectionFlags;
 				if (newEntry == entry)
 					break;
 				oldEntry = X86PagingMethodEPT::TestAndSetTableEntry(
 					&pageTable[index], newEntry, entry);
-				if (oldEntry == entry)
+				if (oldEntry == entry) {
+					changed = true;
 					break;
+				}
 				entry = oldEntry;
+				if ((entry & EPT_PTE_PRESENT) == 0)
+					break;
 			}
 
-			if (newEntry != entry) {
+			if (changed) {
 				// A changed entry may still be cached by a CPU running the
 				// guest.
 				InvalidatePage(start);
