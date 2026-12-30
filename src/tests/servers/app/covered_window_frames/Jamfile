@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app covered_window_frames ;
+
+UsePrivateHeaders app shared ;
+
+# Tests the running app_server.
+SimpleTest covered_window_frames_test :
+	covered_window_frames_test.cpp
+	: game be [ TargetLibsupc++ ]
+;

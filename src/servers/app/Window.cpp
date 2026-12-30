@@ -2372,9 +2372,9 @@ Window::EndUpdate()
 			atomic_set(&fDeferredUpdate, kUpdateWaiting);
 			// CopyToFront() has woken the compositor already, and the frame
 			// that shows what was drawn may have been presented before the
-			// update was waiting for it. This damage is only taken by a frame
-			// that starts from now on, which is at least fUpdateFrame.
-			compositor->Composite(shown);
+			// update was waiting for it. Even if a frame that has started takes
+			// this damage and shows it, fUpdateFrame follows and ends the wait.
+			compositor->WindowDrawn(this, shown);
 		} else {
 			// send this to client
 			_SendUpdateMessage();

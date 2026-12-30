@@ -151,6 +151,9 @@ public:
 			// in frames one after the other up to frame.
 			void				GetUpdatingRegion(BRegion* region,
 									bigtime_t maxHeld = 0, uint32 frame = 0);
+			// What has been drawn to the buffer since the last frame. Only for
+			// the compositor, which holds its damage lock for this.
+			BRegion&			DrawnRegion() { return fDrawnRegion; }
 			// Called by the compositor after each frame.
 			void				FramePresented(uint32 frame);
 			// When compositing, clicks go through what is cut off at a corner,
@@ -561,6 +564,8 @@ private:
 			uint32				fUpdateFrame;
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
+			// See DrawnRegion().
+			BRegion				fDrawnRegion;
 };
 
 

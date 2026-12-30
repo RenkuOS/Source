@@ -50,6 +50,11 @@ public:
 			// anywhere, and doesn't wait for anything.
 			void				Composite(const BRegion& damage);
 
+			// The same for what a window has drawn to its buffer: where opaque
+			// windows cover it, the screen isn't drawn again.
+			void				WindowDrawn(Window* window,
+									const BRegion& region);
+
 			// The frame that will show what is passed to Composite() from now
 			// on. Windows hear about each frame through FramePresented().
 			uint32				NextFrame();
@@ -130,7 +135,7 @@ private:
 			void				_Run();
 			bool				_WaitForFrame(bigtime_t timeout);
 			bigtime_t			_RefreshInterval();
-			void				_CompositeDamage(BRegion* present = NULL);
+			bool				_CompositeDamage(BRegion* present = NULL);
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
 									BRegion* present = NULL);
@@ -202,6 +207,8 @@ private:
 			void				_GetGlassDamage(const BRegion& damage,
 									BRegion& changed, BRegion& drawn,
 									BRegion& glassReach);
+			bool				_GetWindowDamage(BRegion& damage,
+									BRegion& direct);
 			const GlassWindow*	_GlassFor(const Window* window,
 									size_t& index) const;
 			void				_SavePixels(RenderingBuffer* target,

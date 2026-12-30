@@ -228,6 +228,18 @@ Compositor::Composite(const BRegion& damage)
 }
 
 
+void
+Compositor::WindowDrawn(Window* window, const BRegion& region)
+{
+	if (region.CountRects() == 0)
+		return;
+
+	BAutolock _(fDamageLock);
+	window->DrawnRegion().Include(&region);
+	_ScheduleFrame();
+}
+
+
 uint32
 Compositor::NextFrame()
 {
@@ -327,9 +339,10 @@ Compositor::_Run()
 
 		BRegion present;
 		bool wobbling = false;
+		bool drawn = false;
 		if (fDesktop->LockSingleWindow()) {
 			wobbling = _StepWobbles();
-			_CompositeDamage(&present);
+			drawn = _CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
 		if (present_should_wait_for_retrace(present.CountRects() > 0, false)) {
@@ -350,11 +363,13 @@ Compositor::_Run()
 			} else
 				fLastRetrace = 0;
 			_Present(present);
-		} else if (wobbling) {
+		} else if (wobbling || drawn) {
 			// Nothing was built, so there is nothing to learn from this frame:
 			// the estimate and the last retrace seen stay as they are. The
 			// springs are looked at again after the next retrace is expected;
 			// a whole frame from here would end past the next build's time.
+			// The same goes for a window that can't be seen, but waits for each
+			// frame to draw again: it would draw without a pause otherwise.
 			snooze_until(present_next_deadline(system_time(), fLastRetrace,
 				interval), B_SYSTEM_TIMEBASE);
 		}
@@ -453,7 +468,8 @@ Compositor::_RefreshInterval()
 }
 
 
-void
+//!	Returns whether windows have drawn anything, even where it can't be seen.
+bool
 Compositor::_CompositeDamage(BRegion* present)
 {
 	BRegion damage;
@@ -470,19 +486,10 @@ Compositor::_CompositeDamage(BRegion* present)
 	}
 
 	// A window with direct access draws to its buffer on its own, and doesn't
-	// say when: while it may, its contents are put on the screen every frame.
+	// say when: while it may, what can be seen of its contents is put on the
+	// screen every frame.
 	BRegion direct;
-	WindowList& windows = fDesktop->CurrentWindows();
-	int32 workspace = fDesktop->CurrentWorkspace();
-	for (Window* window = windows.FirstWindow(); window != NULL;
-			window = window->NextWindow(workspace)) {
-		if (!window->IsHidden()
-			&& window->ServerWindow()->IsDirectlyAccessing()) {
-			// We only hold the window lock for reading: use the region
-			// SetClipping() stored, not the lazily rebuilt one.
-			direct.Include(&window->CompositeContentRegion());
-		}
-	}
+	bool drawn = _GetWindowDamage(damage, direct);
 	damage.Include(&direct);
 
 	_Composite(damage, moved, present);
@@ -495,6 +502,7 @@ Compositor::_CompositeDamage(BRegion* present)
 
 	// and again in the next one
 	Composite(direct);
+	return drawn;
 }
 
 
@@ -1241,6 +1249,85 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 		drawn.Include(&around);
 		glassReach.Include(&around);
 	}
+}
+
+
+/*!	Adds what the windows have drawn since the last frame to \a damage, and the
+	contents of those with direct access to \a direct, both only where no
+	opaque window in front hides it: the screen looks the same there. Whatever
+	uncovers it later is damage by itself, and shows what is in the buffer then.
+	What covers is found out as in _Composite() and _GetGlassDamage().
+	The window lock must be held at least for reading. Returns whether anything
+	has been drawn, left out or not.
+*/
+bool
+Compositor::_GetWindowDamage(BRegion& damage, BRegion& direct)
+{
+	BAutolock _(fLock);
+	BAutolock wobbleLocker(fWobbleLock);
+
+	BRegion hidden;
+	bool hasDrawn = false;
+
+	WindowList& windows = fDesktop->CurrentWindows();
+	int32 workspace = fDesktop->CurrentWorkspace();
+	for (Window* window = windows.LastWindow(); window != NULL;
+			window = window->PreviousWindow(workspace)) {
+		BRegion drawn;
+		{
+			BAutolock damageLocker(fDamageLock);
+			drawn = window->DrawnRegion();
+			window->DrawnRegion().MakeEmpty();
+		}
+		if (drawn.CountRects() > 0) {
+			hasDrawn = true;
+			drawn.Exclude(&hidden);
+			damage.Include(&drawn);
+		}
+
+		if (window->IsHidden())
+			continue;
+
+		if (window->ServerWindow()->IsDirectlyAccessing()) {
+			// We only hold the window lock for reading: use the region
+			// SetClipping() stored, not the lazily rebuilt one.
+			BRegion content(window->CompositeContentRegion());
+			content.Exclude(&hidden);
+			direct.Include(&content);
+		}
+
+		if (!window->IsBufferReady()
+			|| window->TopLayerStackWindow() != window) {
+			continue;
+		}
+
+		const Wobble* wobble = _WobbleFor(window);
+		if (wobble != NULL && ((wobble->ready && !wobble->flat)
+				|| (wobble->isLamp && !wobble->ready))) {
+			continue;
+		}
+
+		BRegion glass;
+		BRegion tinted;
+		_GetGlass(window, glass, tinted);
+		glass.Exclude(&hidden);
+
+		if (window->CompositeAlpha() == 255) {
+			BRegion opaque(window->Shape().OpaqueRegion());
+			if (window->IsTransparent())
+				opaque.Exclude(&window->TransparentRegion());
+			hidden.Include(&opaque);
+		}
+
+		// Glass that can be seen takes in what is behind it, and around it
+		// even where the windows in front hide that. This also takes out the
+		// tinted part, which isn't opaque.
+		if (glass.CountRects() > 0) {
+			extend_region(glass, kBlurReach);
+			hidden.Exclude(&glass);
+		}
+	}
+	return hasDrawn;
 }
 
 
