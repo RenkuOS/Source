@@ -322,6 +322,43 @@ test_autojoin_rescan_delay_prevents_init_stall()
 }
 
 
+static void
+test_dhcp_lease_times()
+{
+	const int64_t kSec = 1000000LL;
+
+	// Without times from the server: 1/2 and 7/8 of the lease, for every lease
+	for (int64_t requested = 20 * kSec; requested < 10000 * kSec;
+			requested += 1800 * kSec) {
+		int64_t lease = 3600 * kSec;
+		int64_t renewal = 0;
+		int64_t rebinding = 0;
+		dhcp_lease_times(requested, lease, renewal, rebinding);
+		CHECK(renewal == requested + 1800 * kSec);
+		CHECK(rebinding == requested + 3150 * kSec);
+		CHECK(lease == requested + 3600 * kSec);
+	}
+
+	// The server's own times
+	int64_t lease = 1000 * kSec;
+	int64_t renewal = 100 * kSec;
+	int64_t rebinding = 200 * kSec;
+	dhcp_lease_times(kSec, lease, renewal, rebinding);
+	CHECK(renewal == 101 * kSec);
+	CHECK(rebinding == 201 * kSec);
+	CHECK(lease == 1001 * kSec);
+
+	// Times past the end of the lease
+	lease = 100 * kSec;
+	renewal = 500 * kSec;
+	rebinding = 600 * kSec;
+	dhcp_lease_times(0, lease, renewal, rebinding);
+	CHECK(renewal == 50 * kSec);
+	CHECK(rebinding == 87500000LL);
+	CHECK(lease == 100 * kSec);
+}
+
+
 int
 main()
 {
@@ -335,6 +372,7 @@ main()
 	test_autojoin_stale_not_started_ignored_after_user_join_or_link_up();
 	test_dhcp_rebooting_timeout_policy();
 	test_autojoin_rescan_delay_prevents_init_stall();
+	test_dhcp_lease_times();
 
 	if (sFailures > 0) {
 		fprintf(stderr, "AutoconfigPolicyTest: %d failure(s)\n", sFailures);

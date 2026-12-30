@@ -202,6 +202,30 @@ dhcp_state_max_time(DhcpPolicyState state, int64_t requestTime,
 }
 
 
+/*!	Turns the times a DHCP server sent, in microseconds since the request, into
+	the points in time to renew, rebind and give up the lease. A time of 0 means
+	that the server didn't send it.
+*/
+inline void
+dhcp_lease_times(int64_t requestTime, int64_t& leaseTime, int64_t& renewalTime,
+	int64_t& rebindingTime)
+{
+	if (leaseTime == 0)
+		leaseTime = 60 * 1000000LL;
+
+	// RFC 2131, section 4.4.5: the defaults, also for times out of order
+	if (rebindingTime == 0 || rebindingTime > leaseTime)
+		rebindingTime = leaseTime * 7 / 8;
+	if (renewalTime == 0 || renewalTime > rebindingTime)
+		renewalTime = leaseTime / 2 < rebindingTime
+			? leaseTime / 2 : rebindingTime;
+
+	leaseTime += requestTime;
+	renewalTime += requestTime;
+	rebindingTime += requestTime;
+}
+
+
 inline DhcpPolicyState
 dhcp_rebooting_timed_out_next_state(DhcpPolicyState state)
 {
