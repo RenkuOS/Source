@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app clipped_color_glyphs ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest clipped_color_glyphs_test :
+	clipped_color_glyphs_test.cpp
+	: be [ TargetLibsupc++ ]
+;

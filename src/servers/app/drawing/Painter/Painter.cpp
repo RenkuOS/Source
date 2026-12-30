@@ -220,7 +220,7 @@ Painter::Painter()
 	fPatternHandler(),
 	fTextRenderer(fBaseRenderer, fSubpixRenderer, fRenderer, fRendererBin,
 		fUnpackedScanline, fSubpixUnpackedScanline, fSubpixRasterizer,
-		fMaskedUnpackedScanline, fTransform),
+		fMaskedUnpackedScanline, fClippedAlphaMask, fTransform),
 	fInternal(fPatternHandler)
 {
 	fPixelFormat.SetDrawingMode(fDrawingMode, fAlphaSrcMode, fAlphaFncMode);
