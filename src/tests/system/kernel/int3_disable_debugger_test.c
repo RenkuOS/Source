@@ -54,7 +54,8 @@ trap_handler(int signal)
 static int
 wait_child(pid_t child, int timeoutSeconds, int* _status)
 {
-	for (int i = 0; i < timeoutSeconds * 10; i++) {
+	int i;
+	for (i = 0; i < timeoutSeconds * 10; i++) {
 		pid_t waited = waitpid(child, _status, WNOHANG);
 		if (waited == child)
 			return 0;
@@ -71,7 +72,10 @@ wait_child(pid_t child, int timeoutSeconds, int* _status)
 static void
 test_disable_debugger_dies(void)
 {
-	pid_t child = fork();
+	pid_t child;
+	int status = 0;
+	int waited;
+	child = fork();
 	if (child < 0) {
 		perror("fork");
 		sFailures++;
@@ -83,8 +87,7 @@ test_disable_debugger_dies(void)
 		_exit(99);
 	}
 
-	int status = 0;
-	int waited = wait_child(child, 3, &status);
+	waited = wait_child(child, 3, &status);
 	if (waited != 0) {
 		fprintf(stderr, "FAIL: child hung after disable_debugger(1) + int3\n");
 		sFailures++;
@@ -103,7 +106,11 @@ test_disable_debugger_dies(void)
 static void
 test_handler_still_runs(void)
 {
-	pid_t child = fork();
+	struct sigaction action;
+	pid_t child;
+	int status = 0;
+	int waited;
+	child = fork();
 	if (child < 0) {
 		perror("fork");
 		sFailures++;
@@ -111,7 +118,6 @@ test_handler_still_runs(void)
 	}
 	if (child == 0) {
 		disable_debugger(1);
-		struct sigaction action;
 		memset(&action, 0, sizeof(action));
 		action.sa_handler = trap_handler;
 		sigemptyset(&action.sa_mask);
@@ -121,8 +127,7 @@ test_handler_still_runs(void)
 		_exit(sCaughtTrap ? 42 : 97);
 	}
 
-	int status = 0;
-	int waited = wait_child(child, 3, &status);
+	waited = wait_child(child, 3, &status);
 	if (waited != 0) {
 		fprintf(stderr, "FAIL: child hung with a SIGTRAP handler\n");
 		sFailures++;
