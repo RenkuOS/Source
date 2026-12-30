@@ -35,7 +35,12 @@ boot_timeline_now(void)
 	// The kernel's system_time() is CNTVCT_EL0 in microseconds. Entered at
 	// EL2, the loader sets CNTVOFF_EL2 to 0 before the kernel runs, so the
 	// physical count read now is what the kernel's virtual count will be.
+	// With VHE it leaves CNTVOFF_EL2 alone, but the kernel stays at EL2 with
+	// HCR_EL2.E2H set, where CNTVCT_EL0 ignores the offset.
 	// Entered at EL1, nothing changes the virtual count.
+	// The kernel filters the counter for the Allwinner A64 erratum (see
+	// arm64_read_counter() in arch_cpu.h), this direct read doesn't: on those
+	// boards a loader mark can occasionally be wrong. It is diagnostic only.
 	uint64 el;
 	uint64 ticks;
 	uint64 frequency;
