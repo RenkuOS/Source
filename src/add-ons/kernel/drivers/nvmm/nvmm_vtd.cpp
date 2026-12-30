@@ -1,0 +1,718 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 RenkuOS Contributors
+ * All rights reserved.
+ *
+ * Intel VT-d (DMAR) kernel IOMMU driver: DRHD hardware unit lifecycle,
+ * page pool, cache invalidation, and fault logging.
+ */
+
+#include <ACPI.h>
+#include <KernelExport.h>
+#include <OS.h>
+#include <PCI.h>
+
+#include <lock.h>
+#include <vm/vm.h>
+#include <vm/VMAddressSpace.h>
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nvmm_vtd_priv.h"
+
+static mutex sVtdInitLock = MUTEX_INITIALIZER("nvmm_vtd_init");
+mutex gVtdLock = MUTEX_INITIALIZER("nvmm_vtd");
+static bool sVtdInitialized = false;
+bool gVtdAvailable = false;
+bool gUseAmdvi = false;
+struct vtd_dmar_info gDmarInfo;
+struct vtd_unit gVtdUnits[VTD_DMAR_MAX_DRHD];
+static uint32_t sUnitCount = 0;
+static uint32_t sFaultCount = 0;
+
+void
+vtd_clflush_range(void *va, size_t len)
+{
+	uintptr_t start = (uintptr_t)va & ~63ULL;
+	uintptr_t end = (uintptr_t)va + len;
+	for (uintptr_t p = start; p < end; p += 64) {
+		asm volatile("clflush (%0)" :: "r"(p) : "memory");
+	}
+	asm volatile("mfence" ::: "memory");
+}
+
+
+static status_t
+vtd_alloc_dma_page(const char *name, area_id *area_out, void **va_out,
+	phys_addr_t *pa_out)
+{
+	void *va = NULL;
+	area_id area = create_area(name, &va, B_ANY_KERNEL_ADDRESS,
+		B_PAGE_SIZE, B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
+	if (area < 0)
+		return area;
+
+	memset(va, 0, B_PAGE_SIZE);
+
+	physical_entry entry;
+	status_t st = get_memory_map(va, B_PAGE_SIZE, &entry, 1);
+	if (st != B_OK) {
+		delete_area(area);
+		return st;
+	}
+
+	*area_out = area;
+	*va_out = va;
+	*pa_out = entry.address;
+	return B_OK;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Page Pool (PA <-> VA lookup for vtd_slpt via backward-shift hash table)    */
+/* -------------------------------------------------------------------------- */
+
+static bool
+vtd_pool_grow(struct vtd_page_pool *pool)
+{
+	uint32_t new_cap = (pool->capacity == 0) ? VTD_PA_MAP_INIT_CAP
+		: (pool->capacity * 2U);
+	struct vtd_pa_slot *ns = (struct vtd_pa_slot *)calloc(new_cap,
+		sizeof(struct vtd_pa_slot));
+	if (ns == NULL)
+		return false;
+
+	for (uint32_t i = 0; i < pool->capacity; i++) {
+		if (pool->slots[i].va == NULL)
+			continue;
+		(void)vtd_pa_table_insert(ns, new_cap, pool->slots[i].pa,
+			pool->slots[i].va, pool->slots[i].cookie);
+	}
+
+	free(pool->slots);
+	pool->slots = ns;
+	pool->capacity = new_cap;
+	return true;
+}
+
+
+void *
+vtd_pool_alloc_page(void *ctx, uint64_t *pa_out)
+{
+	struct vtd_page_pool *pool = (struct vtd_page_pool *)ctx;
+	if (pool->count * 2U >= pool->capacity) {
+		if (!vtd_pool_grow(pool))
+			return NULL;
+	}
+
+	area_id area = -1;
+	void *va = NULL;
+	phys_addr_t pa = 0;
+	if (vtd_alloc_dma_page("nvmm_vtd_slpt", &area, &va, &pa) != B_OK)
+		return NULL;
+
+	if (!vtd_pa_table_insert(pool->slots, pool->capacity, (uint64_t)pa,
+	    va, (int64_t)area)) {
+		delete_area(area);
+		return NULL;
+	}
+	pool->count++;
+	*pa_out = (uint64_t)pa;
+	return va;
+}
+
+
+void *
+vtd_pool_pa_to_va(void *ctx, uint64_t pa)
+{
+	struct vtd_page_pool *pool = (struct vtd_page_pool *)ctx;
+	return vtd_pa_table_lookup(pool->slots, pool->capacity, pa);
+}
+
+
+void
+vtd_pool_free_page(void *ctx, void *va, uint64_t pa)
+{
+	struct vtd_page_pool *pool = (struct vtd_page_pool *)ctx;
+	(void)va;
+	int64_t area = -1;
+	if (vtd_pa_table_remove(pool->slots, pool->capacity, pa, &area)) {
+		if (area >= 0)
+			delete_area((area_id)area);
+		if (pool->count > 0)
+			pool->count--;
+	}
+}
+
+
+void
+vtd_pool_clflush(void *ctx, void *va, size_t len)
+{
+	struct vtd_page_pool *pool = (struct vtd_page_pool *)ctx;
+	if (!pool->coherent)
+		vtd_clflush_range(va, len);
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* VT-d Hardware Commands & Cache Invalidation                                */
+/* -------------------------------------------------------------------------- */
+
+static int
+vtd_wait_gsts(const struct vtd_unit *u, uint32_t mask, uint32_t expected)
+{
+	for (int i = 0; i < VTD_SPIN_TIMEOUT_US / 10; i++) {
+		uint32_t status = vtd_mmio_read32(u, VTD_REG_GSTS);
+		if (status == UINT32_MAX)
+			return EIO;
+		if ((status & mask) == expected)
+			return 0;
+		spin(10);
+	}
+	return ETIMEDOUT;
+}
+
+
+static int
+vtd_write_buffer_flush(struct vtd_unit *u)
+{
+	if (!u->caps.rwbf)
+		return 0;
+	int error = vtd_wait_gsts(u, VTD_GCMD_WBF, 0);
+	if (error != 0)
+		return error;
+	uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
+	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_WBF);
+	return vtd_wait_gsts(u, VTD_GCMD_WBF, 0);
+}
+
+
+static int
+vtd_wait_command(const struct vtd_unit *u, uint32_t reg, uint64_t pending,
+	uint64_t *result)
+{
+	for (int i = 0; i < VTD_SPIN_TIMEOUT_US / 10; i++) {
+		uint64_t value = vtd_mmio_read64(u, reg);
+		if (value == UINT64_MAX)
+			return EIO;
+		if ((value & pending) == 0) {
+			*result = value;
+			return 0;
+		}
+		spin(10);
+	}
+	return ETIMEDOUT;
+}
+
+
+static int
+vtd_invalidate(struct vtd_unit *u, uint32_t reg, uint64_t pending,
+	uint64_t command, unsigned int requested, unsigned int actual_shift)
+{
+	if (u->faulted)
+		return EIO;
+
+	uint64_t result;
+	int error = vtd_wait_command(u, reg, pending, &result);
+	if (error == 0)
+		error = vtd_write_buffer_flush(u);
+	if (error == 0) {
+		vtd_mmio_write64(u, reg, command | pending);
+		error = vtd_wait_command(u, reg, pending, &result);
+		if (error == 0) {
+			// A broader invalidation is valid; a zero or narrower one is not.
+			unsigned int actual = (result >> actual_shift) & 3U;
+			if (actual == 0 || actual > requested)
+				error = EIO;
+		}
+	}
+	if (error != 0) {
+		u->faulted = true;
+		dprintf("nvmm_vtd: unconfirmed invalidation on unit pa=%#" B_PRIxPHYSADDR
+			" reg=%#" B_PRIx32 " error=%d\n", u->reg_pa, reg, error);
+	}
+	return error;
+}
+
+
+int
+vtd_invalidate_context_cache(struct vtd_unit *u, uint64_t command)
+{
+	return vtd_invalidate(u, VTD_REG_CCMD, VTD_CCMD_ICC,
+		command, (unsigned int)((command >> 61) & 3U), 59);
+}
+
+
+int
+vtd_invalidate_iotlb(struct vtd_unit *u, uint64_t command)
+{
+	uint32_t reg = (uint32_t)u->caps.iro_offset + 8U;
+	if (reg + 8U > u->reg_size) {
+		u->faulted = true;
+		return EIO;
+	}
+	return vtd_invalidate(u, reg, VTD_IOTLB_IVT,
+		command | VTD_IOTLB_DRAIN_READS | VTD_IOTLB_DRAIN_WRITES,
+		(unsigned int)((command >> 60) & 3U), 57);
+}
+
+
+int
+vtd_ensure_bus_context_table(struct vtd_unit *u, uint8_t bus)
+{
+	if (u->ctx_va[bus] != NULL)
+		return 0;
+
+	void *va = NULL;
+	phys_addr_t pa = 0;
+	area_id area = -1;
+	if (vtd_alloc_dma_page("nvmm_vtd_ctx", &area, &va, &pa) != B_OK)
+		return ENOMEM;
+
+	struct vtd_context_entry *ctx = (struct vtd_context_entry *)va;
+
+	/*
+	 * Pre-populate every devfn on this bus with Pass-Through (TT=0b10) when
+	 * ECAP.PT is supported so host-owned PCI devices sharing this DRHD keep
+	 * full DMA access once GCMD.TE is enabled. Dedicated single-device DRHDs
+	 * without ECAP.PT (such as Intel IGD IOMMUs) leave other entries absent.
+	 */
+	if (u->caps.passthrough) {
+		struct vtd_context_entry pt_ent = vtd_encode_context_passthrough(
+			VTD_DOMAIN_ID_PASSTHROUGH, u->caps.aw_code);
+		for (uint32_t devfn = 0; devfn < 256; devfn++)
+			ctx[devfn] = pt_ent;
+	}
+
+	if (!u->caps.coherent)
+		vtd_clflush_range(ctx, B_PAGE_SIZE);
+
+	u->ctx_areas[bus] = area;
+	u->ctx_va[bus] = ctx;
+	u->ctx_pa[bus] = pa;
+
+	u->root_va[bus] = vtd_encode_root_entry((uint64_t)pa);
+	if (!u->caps.coherent)
+		vtd_clflush_range(&u->root_va[bus], sizeof(u->root_va[bus]));
+
+	return 0;
+}
+
+
+int
+vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
+{
+	if (u->faulted)
+		return EIO;
+	uint32_t status = vtd_mmio_read32(u, VTD_REG_GSTS);
+	if (status == UINT32_MAX)
+		return EIO;
+	if ((status & VTD_GCMD_QIE) != 0)
+		return ENOTSUP; // This driver uses register-based invalidations.
+	if (u->translation_enabled)
+		return 0;
+
+	if (!u->caps.passthrough && !dedicated_single_device) {
+		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
+			" lacks ECAP.PT pass-through; refusing to enable TE safely\n",
+			u->reg_pa);
+		return ENOTSUP;
+	}
+
+	/* Refuse to stomp an already-active firmware/pre-boot DMA remapping table */
+	if ((status & VTD_GCMD_TE) != 0) {
+		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
+			" already has GSTS.TE enabled by firmware; refusing takeover\n",
+			u->reg_pa);
+		return EBUSY;
+	}
+
+
+	/* Program Root Table Pointer & issue SRTP */
+	vtd_mmio_write64(u, VTD_REG_RTADDR, (uint64_t)u->root_pa);
+	uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
+	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_SRTP);
+	int err = vtd_wait_gsts(u, VTD_GCMD_SRTP, VTD_GCMD_SRTP);
+	if (err != 0) {
+		u->faulted = true;
+		return err;
+	}
+
+	/* Global Context-Cache & IOTLB flush per VT-d spec before TE=1 */
+	err = vtd_invalidate_context_cache(u, VTD_CCMD_CIRG_GLOBAL);
+	if (err == 0)
+		err = vtd_invalidate_iotlb(u, VTD_IOTLB_IIRG_GLOBAL);
+	if (err != 0)
+		return err;
+
+	/* Enable DMA Remapping (TE=1) */
+	gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
+	vtd_mmio_write32(u, VTD_REG_GCMD, gsts | VTD_GCMD_TE);
+	err = vtd_wait_gsts(u, VTD_GCMD_TE, VTD_GCMD_TE);
+	if (err != 0) {
+		u->faulted = true;
+		return err;
+	}
+
+	u->translation_enabled = true;
+	dprintf("nvmm_vtd: enabled DMA remapping on DRHD pa=%#" B_PRIxPHYSADDR
+		" (levels=%u, PT=%d, coherent=%d)\n",
+		u->reg_pa, u->caps.levels, u->caps.passthrough ? 1 : 0,
+		u->caps.coherent ? 1 : 0);
+	return 0;
+}
+
+
+void
+vtd_log_unit_faults(struct vtd_unit *u)
+{
+	uint32_t fsts = vtd_mmio_read32(u, VTD_REG_FSTS);
+	if ((fsts & (VTD_FSTS_PPF | VTD_FSTS_PFO)) == 0)
+		return;
+
+	for (uint16_t i = 0; i < u->caps.nfr; i++) {
+		uint32_t off = (uint32_t)u->caps.fro_offset + (uint32_t)i * 16U;
+		if (off + 16U > u->reg_size)
+			break;
+		uint64_t lo = vtd_mmio_read64(u, off);
+		uint64_t hi = vtd_mmio_read64(u, off + 8U);
+		struct vtd_fault_info fi;
+		vtd_decode_frcd(lo, hi, &fi);
+		if (!fi.valid)
+			continue;
+		sFaultCount++;
+		dprintf("nvmm_vtd: DMA FAULT sid=%02x:%02x.%u %s addr=%#"
+			B_PRIx64 " reason=0x%02x\n",
+			fi.source_id >> 8, (fi.source_id >> 3) & 0x1FU,
+			fi.source_id & 7U, fi.is_read ? "READ" : "WRITE",
+			fi.fault_addr, fi.reason);
+		/* Clear Fault bit (bit 63 of FRCD_HI, RW1C) */
+		vtd_mmio_write64(u, off + 8U, (1ULL << 63));
+	}
+	if ((fsts & VTD_FSTS_PFO) != 0)
+		vtd_mmio_write32(u, VTD_REG_FSTS, VTD_FSTS_PFO);
+}
+
+
+static bool
+vtd_pci_lookup_bridge_buses(void *ctx, uint16_t segment, uint8_t bus,
+	uint8_t dev, uint8_t func, uint8_t *sec_bus_out, uint8_t *sub_bus_out)
+{
+	pci_module_info *pci = (pci_module_info *)ctx;
+	if (pci == NULL || segment != 0 || dev >= 32U || func >= 8U)
+		return false;
+
+	uint32_t vendor = pci->read_pci_config(bus, dev, func, PCI_vendor_id, 2);
+	if (vendor == 0xFFFFU || vendor == 0x0000U)
+		return false;
+	uint8_t hdr = (uint8_t)pci->read_pci_config(bus, dev, func,
+		PCI_header_type, 1);
+	if ((hdr & PCI_header_type_mask) != PCI_header_type_PCI_to_PCI_bridge)
+		return false;
+
+	*sec_bus_out = (uint8_t)pci->read_pci_config(bus, dev, func,
+		PCI_secondary_bus, 1);
+	*sub_bus_out = (uint8_t)pci->read_pci_config(bus, dev, func,
+		PCI_subordinate_bus, 1);
+	return true;
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Public Kernel VT-d API                                                     */
+/* -------------------------------------------------------------------------- */
+
+extern "C" int
+nvmm_vtd_init(void)
+{
+	mutex_lock(&sVtdInitLock);
+	mutex_lock(&gVtdLock);
+	if (sVtdInitialized) {
+		mutex_unlock(&gVtdLock);
+		mutex_unlock(&sVtdInitLock);
+		return 0;
+	}
+	gVtdAvailable = false;
+	gUseAmdvi = false;
+	sUnitCount = 0;
+	memset(&gDmarInfo, 0, sizeof(gDmarInfo));
+	memset(gVtdUnits, 0, sizeof(gVtdUnits));
+
+	acpi_module_info *acpi = NULL;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info **)&acpi) != B_OK ||
+	    acpi == NULL) {
+		dprintf("nvmm_vtd: ACPI module unavailable; VT-d disabled\n");
+		sVtdInitialized = true;
+		mutex_unlock(&gVtdLock);
+		mutex_unlock(&sVtdInitLock);
+		return 0;
+	}
+
+	void *dmarTable = NULL;
+	status_t st = acpi->get_table("DMAR", 0, &dmarTable);
+	put_module(B_ACPI_MODULE_NAME);
+	if (st != B_OK || dmarTable == NULL) {
+		dprintf("nvmm_vtd: no ACPI DMAR table found; probing AMD-Vi IVRS\n");
+		mutex_unlock(&gVtdLock);
+		nvmm_amdvi_init();
+		mutex_lock(&gVtdLock);
+		gUseAmdvi = nvmm_amdvi_is_available();
+		sVtdInitialized = true;
+		mutex_unlock(&gVtdLock);
+		mutex_unlock(&sVtdInitLock);
+		return 0;
+	}
+
+	/* Read ACPI table length from header bytes 4..7 */
+	uint32_t tableLen = vtd_rd32((const uint8_t *)dmarTable + 4);
+	if (tableLen < 48 || tableLen > 65536 ||
+	    vtd_parse_dmar(dmarTable, tableLen, &gDmarInfo) != 0) {
+		dprintf("nvmm_vtd: invalid ACPI DMAR table; probing AMD-Vi IVRS\n");
+		mutex_unlock(&gVtdLock);
+		nvmm_amdvi_init();
+		mutex_lock(&gVtdLock);
+		gUseAmdvi = nvmm_amdvi_is_available();
+		sVtdInitialized = true;
+		mutex_unlock(&gVtdLock);
+		mutex_unlock(&sVtdInitLock);
+		return 0;
+	}
+
+	/* Resolve multi-hop and PCI sub-hierarchy DMAR scopes via live PCI bridges. */
+	pci_module_info *pci = NULL;
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) == B_OK
+		&& pci != NULL) {
+		vtd_resolve_dmar_scopes(&gDmarInfo, vtd_pci_lookup_bridge_buses, pci);
+		put_module(B_PCI_MODULE_NAME);
+	}
+
+	for (uint32_t i = 0; i < gDmarInfo.drhd_count; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		u->segment = gDmarInfo.drhds[i].segment;
+		u->flags = gDmarInfo.drhds[i].flags;
+		u->reg_pa = (phys_addr_t)gDmarInfo.drhds[i].reg_base;
+		u->reg_area = -1;
+		u->root_area = -1;
+		for (uint32_t b = 0; b < 256; b++)
+			u->ctx_areas[b] = -1;
+
+		void *regVa = NULL;
+		u->reg_area = map_physical_memory("nvmm_vtd_regs", u->reg_pa,
+			B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &regVa);
+		if (u->reg_area < 0) {
+			dprintf("nvmm_vtd: DRHD %u map_physical_memory(%#" B_PRIxPHYSADDR
+				") failed: %" B_PRId32 "\n", i, u->reg_pa, u->reg_area);
+			continue;
+		}
+		u->regs = (volatile uint8_t *)regVa;
+		u->reg_size = B_PAGE_SIZE;
+
+		uint32_t ver = vtd_mmio_read32(u, VTD_REG_VER);
+		uint64_t cap = vtd_mmio_read64(u, VTD_REG_CAP);
+		uint64_t ecap = vtd_mmio_read64(u, VTD_REG_ECAP);
+		if (ver == 0 || ver == 0xFFFFFFFFU ||
+		    cap == 0 || cap == ~0ULL || ecap == ~0ULL) {
+			dprintf("nvmm_vtd: DRHD %u invalid MMIO ver=%#x cap=%#" B_PRIx64
+				" ecap=%#" B_PRIx64 "\n", i, ver, cap, ecap);
+			delete_area(u->reg_area);
+			u->reg_area = -1;
+			u->regs = NULL;
+			u->reg_size = 0;
+			continue;
+		}
+		vtd_decode_caps(cap, ecap, &u->caps);
+
+		size_t reqRegSize = 0;
+		if (!vtd_caps_required_reg_size(&u->caps, &reqRegSize)) {
+			dprintf("nvmm_vtd: DRHD %u rejected caps levels=%u iro=%#x "
+				"fro=%#x nfr=%u\n", i, u->caps.levels, u->caps.iro_offset,
+				u->caps.fro_offset, u->caps.nfr);
+			delete_area(u->reg_area);
+			u->reg_area = -1;
+			u->regs = NULL;
+			u->reg_size = 0;
+			continue;
+		}
+		if (reqRegSize > B_PAGE_SIZE) {
+			delete_area(u->reg_area);
+			u->reg_area = -1;
+			u->regs = NULL;
+			u->reg_size = 0;
+			u->reg_area = map_physical_memory("nvmm_vtd_regs", u->reg_pa,
+				reqRegSize, B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
+				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &regVa);
+			if (u->reg_area < 0)
+				continue;
+			u->regs = (volatile uint8_t *)regVa;
+			u->reg_size = reqRegSize;
+		}
+
+		void *rootVa = NULL;
+		if (vtd_alloc_dma_page("nvmm_vtd_root", &u->root_area,
+			&rootVa, &u->root_pa) != B_OK) {
+			delete_area(u->reg_area);
+			u->reg_area = -1;
+			continue;
+		}
+		u->root_va = (struct vtd_root_entry *)rootVa;
+		u->present = true;
+		sUnitCount++;
+		dprintf("nvmm_vtd: DRHD[%u] seg=%u pa=%#" B_PRIxPHYSADDR
+			" flags=0x%02x scopes=%u levels=%u PT=%d C=%d SC=%d TE=%d\n",
+			i, u->segment, u->reg_pa, u->flags,
+			gDmarInfo.drhds[i].scope_count, u->caps.levels,
+			u->caps.passthrough ? 1 : 0, u->caps.coherent ? 1 : 0,
+			u->caps.snoop_control ? 1 : 0,
+			(vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GCMD_TE) ? 1 : 0);
+	}
+
+	for (uint32_t i = 0; i < gDmarInfo.rmrr_count; i++) {
+		dprintf("nvmm_vtd: RMRR[%u] seg=%u [%#" B_PRIx64 "..%#" B_PRIx64
+			"] scopes=%u\n",
+			i, gDmarInfo.rmrrs[i].segment, gDmarInfo.rmrrs[i].base_addr,
+			gDmarInfo.rmrrs[i].limit_addr, gDmarInfo.rmrrs[i].scope_count);
+	}
+
+	gVtdAvailable = (sUnitCount > 0);
+	if (gVtdAvailable) {
+		dprintf("nvmm_vtd: discovered %u Intel VT-d DRHD unit(s) (HAW=%u bits)\n",
+			sUnitCount, gDmarInfo.host_addr_width);
+		sVtdInitialized = true;
+		mutex_unlock(&gVtdLock);
+	} else {
+		mutex_unlock(&gVtdLock);
+		nvmm_amdvi_init();
+		mutex_lock(&gVtdLock);
+		gUseAmdvi = nvmm_amdvi_is_available();
+		sVtdInitialized = true;
+		mutex_unlock(&gVtdLock);
+	}
+	mutex_unlock(&sVtdInitLock);
+	return 0;
+}
+
+
+extern "C" void
+nvmm_vtd_fini(void)
+{
+	mutex_lock(&sVtdInitLock);
+	mutex_lock(&gVtdLock);
+	bool useAmdvi = gUseAmdvi;
+	gUseAmdvi = false;
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		if (!u->present)
+			continue;
+		bool canFreeTables = (u->attached_devices == 0);
+		if (u->translation_enabled) {
+			uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
+				& VTD_GSTS_PRESERVE_MASK;
+			vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
+			if (vtd_wait_gsts(u, VTD_GCMD_TE, 0) == 0)
+				u->translation_enabled = false;
+			else
+				canFreeTables = false;
+		}
+		if (canFreeTables) {
+			for (uint32_t b = 0; b < 256; b++) {
+				if (u->ctx_areas[b] >= 0) {
+					delete_area(u->ctx_areas[b]);
+					u->ctx_areas[b] = -1;
+					u->ctx_va[b] = NULL;
+				}
+			}
+			if (u->root_area >= 0) {
+				delete_area(u->root_area);
+				u->root_area = -1;
+			}
+		} else {
+			dprintf("nvmm_vtd: DRHD %u retaining root/ctx tables until reset "
+				"(te=%u attached=%u)\n", i, u->translation_enabled ? 1U : 0U,
+				u->attached_devices);
+		}
+		if (u->reg_area >= 0) {
+			delete_area(u->reg_area);
+			u->reg_area = -1;
+		}
+		u->present = false;
+	}
+	sUnitCount = 0;
+	gVtdAvailable = false;
+	sVtdInitialized = false;
+	mutex_unlock(&gVtdLock);
+
+	if (useAmdvi)
+		nvmm_amdvi_fini();
+	mutex_unlock(&sVtdInitLock);
+}
+
+
+extern "C" void
+nvmm_vtd_quiesce_all(void)
+{
+	/* Called during kernel shutdown right before hardware reset/power-off. */
+	if (gUseAmdvi) {
+		nvmm_amdvi_quiesce_all();
+		return;
+	}
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		if (!u->present || u->regs == NULL || !u->translation_enabled)
+			continue;
+		uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
+			& VTD_GSTS_PRESERVE_MASK;
+		vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
+		(void)vtd_wait_gsts(u, VTD_GCMD_TE, 0);
+		u->translation_enabled = false;
+	}
+}
+
+
+extern "C" uint32_t
+nvmm_vtd_get_kind(void)
+{
+	mutex_lock(&gVtdLock);
+	uint32_t kind = NVMM_IOMMU_NONE;
+	if (gUseAmdvi)
+		kind = NVMM_IOMMU_AMD_VI;
+	else if (gVtdAvailable)
+		kind = NVMM_IOMMU_INTEL_VTD;
+	mutex_unlock(&gVtdLock);
+	return kind;
+}
+
+
+extern "C" void
+nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	mutex_lock(&gVtdLock);
+	if (gUseAmdvi) {
+		mutex_unlock(&gVtdLock);
+		nvmm_amdvi_get_info(info);
+		return;
+	}
+	info->available = gVtdAvailable ? NVMM_IOMMU_INTEL_VTD : NVMM_IOMMU_NONE;
+	info->drhd_count = sUnitCount;
+	info->host_addr_width = gDmarInfo.host_addr_width;
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		if (!gVtdUnits[i].present)
+			continue;
+		if (gVtdUnits[i].translation_enabled)
+			info->enabled = 1U;
+		if (info->agaw_bits == 0)
+			info->agaw_bits = (gVtdUnits[i].caps.levels == 4) ? 48U : 39U;
+		if (gVtdUnits[i].caps.coherent)
+			info->snoop_coherent = 1U;
+		if (gVtdUnits[i].caps.passthrough)
+			info->passthrough_supported = 1U;
+	}
+	info->fault_count = sFaultCount;
+	mutex_unlock(&gVtdLock);
+}
+
+
+/* A VM domain may map devices from more than one active DRHD. */
