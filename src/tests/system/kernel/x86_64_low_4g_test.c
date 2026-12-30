@@ -17,6 +17,7 @@
 	  4 GB
 	- images loaded as add-ons
 	- areas, mappings and reservations at exact addresses below 4 GB
+	- areas made in a forked child, behind an exact area below 4 GB
 */
 
 
@@ -27,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <syscalls.h>
@@ -367,6 +369,60 @@ test_exact(void)
 }
 
 
+/*!	The search for room starts behind the last area below 4 GB, which can be
+	one at an exact address. In a forked child the next-insert hint is not set
+	yet, so that area is where the search starts. A guard page leaves room for
+	one area at 4 GB, so that the randomized search has (almost) nothing but
+	the space below 4 GB to choose from if it goes there.
+*/
+static void
+test_any_after_exact(void)
+{
+	static const uint32 kSpecs[] = { B_ANY_ADDRESS, B_RANDOMIZED_ANY_ADDRESS };
+	static const char* const kNames[] = { "B_ANY_ADDRESS",
+		"B_RANDOMIZED_ANY_ADDRESS" };
+
+	printf("forked child: B_ANY_ADDRESS areas not behind an exact one below "
+		"4 GB\n");
+	void* exact = (void*)0x40000000;
+	area_id exactArea = create_area("low 4g exact", &exact, B_EXACT_ADDRESS,
+		AREA_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+	void* guard = (void*)(LOW_4G + AREA_SIZE);
+	area_id guardArea = area_for((void*)LOW_4G) < 0
+		? create_area("low 4g guard", &guard, B_EXACT_ADDRESS, B_PAGE_SIZE,
+			B_NO_LOCK, B_READ_AREA) : -1;
+	CHECK(exactArea >= 0, "area at %p: %s", exact, strerror(exactArea));
+	if (guardArea < 0)
+		printf("  no guard page at %p\n", guard);
+
+	for (size_t i = 0;
+			exactArea >= 0 && i < sizeof(kSpecs) / sizeof(kSpecs[0]); i++) {
+		pid_t child = fork();
+		if (child == 0) {
+			void* address = NULL;
+			area_id area = _kern_create_area("low 4g", &address, kSpecs[i],
+				AREA_SIZE, B_NO_LOCK, B_READ_AREA | B_WRITE_AREA);
+			if (area < 0)
+				_exit(2);
+			if (is_low(address)) {
+				printf("  %s in the child: %p\n", kNames[i], address);
+				_exit(1);
+			}
+			_exit(0);
+		}
+		int status = -1;
+		CHECK(child > 0 && waitpid(child, &status, 0) == child
+				&& WIFEXITED(status) && WEXITSTATUS(status) == 0,
+			"%s in a forked child: status %#x", kNames[i], status);
+	}
+
+	if (guardArea >= 0)
+		delete_area(guardArea);
+	if (exactArea >= 0)
+		delete_area(exactArea);
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -382,6 +438,7 @@ main(int argc, char** argv)
 	test_areas();
 	test_images();
 	test_exact();
+	test_any_after_exact();
 
 	if (sFailures != 0) {
 		printf("%d check(s) failed\n", sFailures);
