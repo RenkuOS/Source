@@ -170,7 +170,9 @@ struct powervr_create_free_list {
 // The two MLISTs have to be in POWERVR_BUFFER_PM_FW_PROTECT buffers, each
 // large enough for the pages of both free lists (4 KiB for up to 1,000 MiB
 // together), apart from each other and from all free lists.
-// They cannot be unmapped while the data set exists.
+// Everything else has to be in other buffers, without that flag. The render
+// target cache is optional (0) and the macrotile arrays have to be 0, as the
+// BXE-4-32 has none. Nothing of this can be unmapped while the data set exists.
 struct powervr_create_hwrt_dataset {
 	uint64		tpc_address;
 	uint32		tpc_size;

@@ -91,7 +91,7 @@ struct Mapping : DoublyLinkedListLinkImpl<Mapping> {
 	uint64			deviceAddress;
 	uint64			offset;
 	uint64			size;
-	int32			pinCount;		// free lists and MLISTs in it: no unmapping
+	int32			pinCount;		// free lists, data sets: no unmapping
 };
 
 // a job of a render context: its queue and timeline value
@@ -135,6 +135,7 @@ struct Dataset : DoublyLinkedListLinkImpl<Dataset> {
 	Mapping*		mlistMappings[2];	// hold the MLISTs
 	uint64			mlistOffsets[2];	// into the mapped buffers
 	uint64			mlistSize;
+	Mapping*		dataMappings[5];	// hold the other data, or NULL
 	bool			released;
 };
 
@@ -1248,6 +1249,73 @@ find_mlists(Client* client, const powervr_create_hwrt_dataset& request,
 }
 
 
+/*!	Finds the memory of everything else in the data set. None of it may be in
+	a protected buffer: the parameter manager can write there, so its virtual
+	heap table could land on a free list or an MLIST. The mappings stay, so
+	that no such buffer takes their place.
+*/
+static status_t
+find_dataset_memory(Client* client, const powervr_create_hwrt_dataset& request,
+	Dataset* dataset)
+{
+	// this core has none
+	if (request.rt_data[0].macrotile_array_address != 0
+		|| request.rt_data[1].macrotile_array_address != 0) {
+		return B_BAD_VALUE;
+	}
+	// as pvr_hwrt_dataset_create(), here to keep the sizes in range
+	if (request.layers > 0xFFFF)
+		return B_BAD_VALUE;
+
+	// region_header_size counts the headers of a layer
+	uint64 layers = max_c(request.layers, 1);
+	uint64 regionHeaderSize = layers * request.region_header_size
+		* PVR_REGION_HEADER_SIZE;
+	uint64 tpcSize = request.tpc_size;
+	if (layers > 1) {
+		uint64 layersSize = layers * request.tpc_stride * PVR_PM_PAGE_SIZE;
+		tpcSize = max_c(tpcSize, layersSize);
+	}
+	const struct {
+		uint64	address;
+		uint64	size;
+		bool	optional;
+	} ranges[] = {
+		{ request.vheap_table_address, PVR_VHEAP_TABLE_SIZE, false },
+		{ request.rtc_address, PVR_RTC_SIZE, true },
+			// only used with more than one layer
+		{ request.tpc_address, tpcSize, false },
+		{ request.rt_data[0].region_header_address, regionHeaderSize, false },
+		{ request.rt_data[1].region_header_address, regionHeaderSize, false }
+	};
+	for (size_t i = 0; i < B_COUNT_OF(ranges); i++) {
+		dataset->dataMappings[i] = NULL;
+		if (ranges[i].optional && ranges[i].address == 0)
+			continue;
+		Mapping* mapping = find_mapping_containing(client, ranges[i].address,
+			max_c(ranges[i].size, 1));
+		if (mapping == NULL)
+			return B_BAD_VALUE;
+		if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0)
+			return B_NOT_ALLOWED;
+		dataset->dataMappings[i] = mapping;
+	}
+	return B_OK;
+}
+
+
+static void
+pin_dataset_mappings(Dataset* dataset, int32 count)
+{
+	for (size_t i = 0; i < B_COUNT_OF(dataset->mlistMappings); i++)
+		dataset->mlistMappings[i]->pinCount += count;
+	for (size_t i = 0; i < B_COUNT_OF(dataset->dataMappings); i++) {
+		if (dataset->dataMappings[i] != NULL)
+			dataset->dataMappings[i]->pinCount += count;
+	}
+}
+
+
 static status_t
 create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 	Dataset** _dataset)
@@ -1294,6 +1362,8 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 	memset(&dataset->set, 0, sizeof(dataset->set));
 	dataset->mlistSize = mlist_size(local, global);
 	status_t status = find_mlists(client, request, dataset);
+	if (status == B_OK)
+		status = find_dataset_memory(client, request, dataset);
 	if (status != B_OK) {
 		delete dataset;
 		return status;
@@ -1313,8 +1383,7 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 		return status;
 	}
 
-	for (int i = 0; i < 2; i++)
-		dataset->mlistMappings[i]->pinCount++;
+	pin_dataset_mappings(dataset, 1);
 	dataset->handle = ++client->nextHandle;
 	dataset->released = false;
 	client->datasets.Add(dataset);
@@ -1343,8 +1412,7 @@ release_dataset(Client* client, Dataset* dataset)
 	}
 	dataset->released = true;
 	pvr_hwrt_dataset_destroy(env, &dataset->set);
-	for (int i = 0; i < 2; i++)
-		dataset->mlistMappings[i]->pinCount--;
+	pin_dataset_mappings(dataset, -1);
 	client->datasets.Remove(dataset);
 	delete dataset;
 	return true;
