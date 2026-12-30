@@ -79,6 +79,7 @@ private:
 			touchpad_movement	fQueue[APPLE_SPI_TP_QUEUE];
 			uint32				fQueueHead;
 			uint32				fQueueCount;
+			uint32				fCloseCount;	// times all were closed
 };
 
 

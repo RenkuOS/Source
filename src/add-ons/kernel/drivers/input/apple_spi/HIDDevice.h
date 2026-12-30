@@ -50,6 +50,9 @@ public:
 			void				QueueReport(const uint8* report);
 
 private:
+			void				_WakeReader(status_t reason);
+
+private:
 			status_t			fStatus;
 			AppleSPIDevice*		fTransport;
 

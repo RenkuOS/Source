@@ -112,11 +112,13 @@ HIDDevice::Open(ProtocolHandler* handler, uint32 flags)
 status_t
 HIDDevice::Close(ProtocolHandler* handler)
 {
-	if (atomic_add(&fOpenCount, -1) == 1) {
-		MutexLocker locker(fQueueLock);
+	MutexLocker locker(fQueueLock);
+	if (atomic_add(&fOpenCount, -1) == 1)
 		fQueueCount = 0;
-		fTransferPending = false;
-	}
+
+	// The reader of this handler finds it closed and returns, another one
+	// waits again.
+	_WakeReader(B_CANCELED);
 	return B_OK;
 }
 
@@ -124,7 +126,24 @@ HIDDevice::Close(ProtocolHandler* handler)
 void
 HIDDevice::Removed()
 {
+	MutexLocker locker(fQueueLock);
 	fRemoved = true;
+	_WakeReader(B_DEV_NOT_READY);
+}
+
+
+/*!	Ends the wait for a report, as usb_hid does by cancelling its transfers.
+	Without a pending transfer nobody waits, but someone may still be reading
+	the last report: leave it alone. The queue must be locked.
+*/
+void
+HIDDevice::_WakeReader(status_t reason)
+{
+	if (!fTransferPending)
+		return;
+
+	fTransferPending = false;
+	fParser.SetReport(reason, NULL, 0);
 }
 
 
@@ -137,12 +156,16 @@ HIDDevice::Removed()
 status_t
 HIDDevice::MaybeScheduleTransfer(HIDReport* report)
 {
+	if (report->Type() != HID_REPORT_TYPE_INPUT)
+		return fRemoved ? ENODEV : B_OK;
+
+	// Check with the queue locked: Close() and Removed() either find the
+	// transfer pending, or are noticed here.
+	MutexLocker locker(fQueueLock);
 	if (fRemoved)
 		return ENODEV;
-	if (report->Type() != HID_REPORT_TYPE_INPUT)
-		return B_OK;
-
-	MutexLocker locker(fQueueLock);
+	if (!IsOpen())
+		return B_FILE_ERROR;
 	if (fQueueCount == 0) {
 		fTransferPending = true;
 		return B_OK;

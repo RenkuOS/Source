@@ -58,7 +58,8 @@ AppleSPITouchpad::AppleSPITouchpad()
 	fPublishPath(NULL),
 	fLoggedProblems(0),
 	fQueueHead(0),
-	fQueueCount(0)
+	fQueueCount(0),
+	fCloseCount(0)
 {
 	mutex_init(&fLock, "apple_spi touchpad");
 	SetModel(kTouchpadModels[kDefaultModel].model);
@@ -80,7 +81,13 @@ AppleSPITouchpad::~AppleSPITouchpad()
 status_t
 AppleSPITouchpad::Open(uint32 flags)
 {
-	atomic_add(&fOpenCount, 1);
+	MutexLocker locker(fLock);
+	if (atomic_add(&fOpenCount, 1) == 0) {
+		// drop what woke the readers in Close()
+		fQueueCount = 0;
+		while (acquire_sem_etc(fQueueSem, 1, B_RELATIVE_TIMEOUT, 0) == B_OK)
+			;
+	}
 	return B_OK;
 }
 
@@ -88,11 +95,12 @@ AppleSPITouchpad::Open(uint32 flags)
 status_t
 AppleSPITouchpad::Close()
 {
+	MutexLocker locker(fLock);
 	if (atomic_add(&fOpenCount, -1) == 1) {
-		MutexLocker locker(fLock);
-		if (fQueueCount > 0)
-			acquire_sem_etc(fQueueSem, fQueueCount, B_RELATIVE_TIMEOUT, 0);
 		fQueueCount = 0;
+		fCloseCount++;
+		// wake up a reader, it will see that the trackpad was closed
+		release_sem_etc(fQueueSem, 1, B_DO_NOT_RESCHEDULE);
 	}
 	return B_OK;
 }
@@ -348,6 +356,10 @@ AppleSPITouchpad::_Queue(const touchpad_movement& movement)
 status_t
 AppleSPITouchpad::_Dequeue(touchpad_movement* movement, bigtime_t timeout)
 {
+	MutexLocker locker(fLock);
+	const uint32 closeCount = fCloseCount;
+	locker.Unlock();
+
 	while (true) {
 		if (fRemoved)
 			return B_DEV_NOT_READY;
@@ -359,9 +371,14 @@ AppleSPITouchpad::_Dequeue(touchpad_movement* movement, bigtime_t timeout)
 		if (status != B_OK)
 			return status == B_WOULD_BLOCK ? B_TIMED_OUT : status;
 
-		MutexLocker locker(fLock);
+		locker.Lock();
+		if (fRemoved || !IsOpen() || fCloseCount != closeCount) {
+			// Woken by Removed() or Close(): pass it on to the next reader.
+			release_sem_etc(fQueueSem, 1, B_DO_NOT_RESCHEDULE);
+			return fRemoved ? B_DEV_NOT_READY : B_FILE_ERROR;
+		}
 		if (fQueueCount == 0) {
-			// woken by Removed(), or by a Close() racing with us
+			locker.Unlock();
 			continue;
 		}
 

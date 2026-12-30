@@ -346,11 +346,8 @@ AppleSPIDevice::_InstallGPE()
 void
 AppleSPIDevice::_Stop()
 {
-	if (fGPE >= 0) {
+	if (fGPE >= 0)
 		fACPI->disable_gpe(NULL, fGPE);
-		fACPI->remove_gpe_handler(NULL, fGPE, &_GPEHandler);
-		fGPE = -1;
-	}
 
 	if (fThread >= 0) {
 		fStopping = true;
@@ -358,6 +355,12 @@ AppleSPIDevice::_Stop()
 		status_t result;
 		wait_for_thread(fThread, &result);
 		fThread = -1;
+	}
+
+	// only now: the thread uses fGPE, and would poll without it
+	if (fGPE >= 0) {
+		fACPI->remove_gpe_handler(NULL, fGPE, &_GPEHandler);
+		fGPE = -1;
 	}
 
 	if (fEvent >= 0) {
