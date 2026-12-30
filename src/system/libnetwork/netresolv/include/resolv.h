@@ -119,6 +119,7 @@ union res_sockaddr_union {
 /* Things involving an internal (static) resolver context. */
 __BEGIN_DECLS
 extern struct __res_state *__res_get_state(void);
+extern struct __res_state *__res_get_state_unchecked(void);
 extern void __res_put_state(struct __res_state *);
 
 /*

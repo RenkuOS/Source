@@ -85,6 +85,7 @@ static pthread_mutex_t res_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 res_state __res_state(void);
 res_state __res_get_state(void);
+res_state __res_get_state_unchecked(void);
 void __res_put_state(res_state);
 
 #ifdef RES_STATE_DEBUG
@@ -132,8 +133,8 @@ same_conf(const struct _res_conf *a, const struct _res_conf *b)
 }
 
 
-res_state
-__res_get_state(void)
+static res_state
+get_state(int check)
 {
 	res_state res;
 	struct _res_st *st;
@@ -163,8 +164,12 @@ __res_get_state(void)
 	 * running program would never see the DNS servers of a new network or VPN.
 	 * This comes before reading it: a change in between is seen next time.
 	 */
+	if ((res->options & RES_INIT) != 0 && !check)
+		return res;
 	get_conf(&conf);
 	if ((res->options & RES_INIT) == 0 || !same_conf(&conf, &st->st_conf)) {
+		/* res_ninit() keeps the old domain if the new file has none. */
+		res->defdname[0] = '\0';
 		if (res_ninit(res) == -1) {
 			h_errno = NETDB_INTERNAL;
 			free(st);
@@ -173,6 +178,22 @@ __res_get_state(void)
 		st->st_conf = conf;
 	}
 	return res;
+}
+
+res_state
+__res_get_state(void)
+{
+	return get_state(1);
+}
+
+/*
+ * For callers that take a state very often and don't ask a server: this one
+ * may come from an older resolv.conf.
+ */
+res_state
+__res_get_state_unchecked(void)
+{
+	return get_state(0);
 }
 
 void
