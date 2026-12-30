@@ -23,6 +23,7 @@
 #define kMsgLeaveNetwork			'LVnw'
 #define kMsgAutoJoinNetwork			'AJnw'
 #define kMsgIsServiceRunning		'IRsv'
+#define kMsgUpdateResolver			'UPrs'
 
 /* Resolver configuration ownership. */
 #define kResolverFieldSource		"resolver_source"
