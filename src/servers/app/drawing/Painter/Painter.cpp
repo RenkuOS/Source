@@ -286,8 +286,11 @@ BRect
 Painter::Bounds() const
 {
 	// The buffer's size is unsigned: without one, it is empty.
-	return BRect(0, 0, (int32)fBuffer.width() - 1,
+	BRect bounds(0, 0, (int32)fBuffer.width() - 1,
 		(int32)fBuffer.height() - 1);
+	bounds.OffsetBy(fBaseRenderer.translate_from_base_ren_x(0),
+		fBaseRenderer.translate_from_base_ren_y(0));
+	return bounds;
 }
 
 
@@ -636,7 +639,6 @@ Painter::StraightLine(BPoint a, BPoint b, const rgb_color& c) const
 		uint8* dst = fBuffer.row_ptr(0);
 		uint32 bpr = fBuffer.stride();
 		int32 x = (int32)a.x;
-		dst += x * 4;
 		int32 y1 = (int32)min_c(a.y, b.y);
 		int32 y2 = (int32)max_c(a.y, b.y);
 		pixel32 color;
@@ -651,7 +653,10 @@ Painter::StraightLine(BPoint a, BPoint b, const rgb_color& c) const
 				fBaseRenderer.xmax() >= x) {
 				int32 i = max_c(fBaseRenderer.ymin(), y1);
 				int32 end = min_c(fBaseRenderer.ymax(), y2);
-				uint8* handle = dst + i * bpr;
+				int bufferX = x;
+				int bufferY = i;
+				fBaseRenderer.translate_to_base_ren(bufferX, bufferY);
+				uint8* handle = dst + bufferY * bpr + bufferX * 4;
 				for (; i <= end; i++) {
 					*(uint32*)handle = color.data32;
 					handle += bpr;
@@ -665,10 +670,12 @@ Painter::StraightLine(BPoint a, BPoint b, const rgb_color& c) const
 	if (a.y == b.y) {
 		// horizontal
 		int32 y = (int32)a.y;
-		if (y < 0 || y >= (int32)fBuffer.height())
+		int bufferY = y;
+		fBaseRenderer.translate_to_base_ren_y(bufferY);
+		if (bufferY < 0 || bufferY >= (int32)fBuffer.height())
 			return true;
 
-		uint8* dst = fBuffer.row_ptr(y);
+		uint8* dst = fBuffer.row_ptr(bufferY);
 		int32 x1 = (int32)min_c(a.x, b.x);
 		int32 x2 = (int32)max_c(a.x, b.x);
 		pixel32 color;
@@ -683,7 +690,9 @@ Painter::StraightLine(BPoint a, BPoint b, const rgb_color& c) const
 				fBaseRenderer.ymax() >= y) {
 				int32 i = max_c(fBaseRenderer.xmin(), x1);
 				int32 end = min_c(fBaseRenderer.xmax(), x2);
-				uint32* handle = (uint32*)(dst + i * 4);
+				int bufferX = i;
+				fBaseRenderer.translate_to_base_ren_x(bufferX);
+				uint32* handle = (uint32*)(dst + bufferX * 4);
 				for (; i <= end; i++) {
 					*handle++ = color.data32;
 				}
@@ -1197,14 +1206,18 @@ Painter::FillRectVerticalGradient(BRect r,
 		if (x1 <= x2) {
 			int32 y1 = max_c(fBaseRenderer.ymin(), top);
 			int32 y2 = min_c(fBaseRenderer.ymax(), bottom);
-			uint8* offset = dst + x1 * 4;
+			int bufferX = x1;
+			int bufferY = y1;
+			fBaseRenderer.translate_to_base_ren(bufferX, bufferY);
+			uint8* offset = dst + bufferY * bpr + bufferX * 4;
 			for (; y1 <= y2; y1++) {
-//					uint32* handle = (uint32*)(offset + y1 * bpr);
+//					uint32* handle = (uint32*)offset;
 //					for (int32 x = x1; x <= x2; x++) {
 //						*handle++ = gradientArray[y1 - top];
 //					}
-				gfxset32(offset + y1 * bpr, gradientArray[y1 - top],
+				gfxset32(offset, gradientArray[y1 - top],
 					(x2 - x1 + 1) * 4);
+				offset += bpr;
 			}
 		}
 	} while (fBaseRenderer.next_clip_box());
@@ -1217,7 +1230,10 @@ Painter::FillRectNoClipping(const clipping_rect& r, const rgb_color& c) const
 {
 	int32 y = (int32)r.top;
 
-	uint8* dst = fBuffer.row_ptr(y) + r.left * 4;
+	int bufferX = r.left;
+	int bufferY = y;
+	fBaseRenderer.translate_to_base_ren(bufferX, bufferY);
+	uint8* dst = fBuffer.row_ptr(bufferY) + bufferX * 4;
 	uint32 bpr = fBuffer.stride();
 	int32 bytes = (r.right - r.left + 1) * 4;
 
@@ -1945,8 +1961,10 @@ Painter::_InvertRect32(BRect r) const
 {
 	int32 width = r.IntegerWidth() + 1;
 	for (int32 y = (int32)r.top; y <= (int32)r.bottom; y++) {
-		uint8* dst = fBuffer.row_ptr(y);
-		dst += (int32)r.left * 4;
+		int bufferX = (int)r.left;
+		int bufferY = y;
+		fBaseRenderer.translate_to_base_ren(bufferX, bufferY);
+		uint8* dst = fBuffer.row_ptr(bufferY) + bufferX * 4;
 		for (int32 i = 0; i < width; i++) {
 			dst[0] = 255 - dst[0];
 			dst[1] = 255 - dst[1];
@@ -1981,7 +1999,10 @@ Painter::_BlendRect32(const BRect& r, const rgb_color& c) const
 			int32 y1 = max_c(fBaseRenderer.ymin(), top);
 			int32 y2 = min_c(fBaseRenderer.ymax(), bottom);
 
-			uint8* offset = dst + x1 * 4 + y1 * bpr;
+			int bufferX = x1;
+			int bufferY = y1;
+			fBaseRenderer.translate_to_base_ren(bufferX, bufferY);
+			uint8* offset = dst + bufferY * bpr + bufferX * 4;
 			for (; y1 <= y2; y1++) {
 				blend_line32(offset, x2 - x1 + 1, c.red, c.green, c.blue,
 					c.alpha);

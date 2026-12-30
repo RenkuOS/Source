@@ -135,8 +135,12 @@ struct DrawBitmapNearestNeighborCopy {
 			if (y1 > y2)
 				continue;
 
-			// buffer offset into destination
-			uint8* dst = aggInterface.fBuffer.row_ptr(y1) + x1 * 4;
+			// buffer offset into destination (the buffer may start at a
+			// renderer offset)
+			int bufferX = x1;
+			int bufferY = y1;
+			baseRenderer.translate_to_base_ren(bufferX, bufferY);
+			uint8* dst = aggInterface.fBuffer.row_ptr(bufferY) + bufferX * 4;
 
 			// x and y are needed as indices into the weight arrays, so the
 			// offset into the target buffer needs to be compensated
