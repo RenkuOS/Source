@@ -7,10 +7,18 @@
 
 #include "MediaFilePlayer.h"
 
+#include <Application.h>
 #include <MediaFiles.h>
+#include <Message.h>
 #include <ObjectList.h>
 
+#include <MediaSounds.h>
+
 #include <stdlib.h>
+#include <string.h>
+
+static const size_t kDefaultMediaPlayerBufferSize = 4096;
+static const size_t kMaxMediaPlayerBufferSize = 256 * 1024;
 
 
 BObjectList<MediaFilePlayer> list;
@@ -57,6 +65,19 @@ PlayMediaFile(const char* media_type, const char* media_name)
 }
 
 
+void
+StopIdleMediaFile(const char* media_name)
+{
+	if (media_name == NULL)
+		return;
+
+	MediaFilePlayer* player = list.EachElement(FindMediaFilePlayer,
+		(void*)media_name);
+	if (player != NULL && !player->IsPlaying())
+		player->Stop();
+}
+
+
 
 MediaFilePlayer::MediaFilePlayer(const char* media_type,
 	const char* media_name, entry_ref* ref)
@@ -65,7 +86,8 @@ MediaFilePlayer::MediaFilePlayer(const char* media_type,
 	fInitCheck(B_ERROR),
 	fRef(*ref),
 	fSoundPlayer(NULL),
-	fPlayTrack(NULL)
+	fPlayTrack(NULL),
+	fStopPosted(0)
 {
 	fPlayFile = new BMediaFile(&fRef);
 	fInitCheck = fPlayFile->InitCheck();
@@ -79,11 +101,18 @@ MediaFilePlayer::MediaFilePlayer(const char* media_type,
 		if (track == NULL)
 			continue;
 		fPlayFormat.type = B_MEDIA_RAW_AUDIO;
-		fPlayFormat.u.raw_audio.buffer_size = 256;
+		fPlayFormat.u.raw_audio.buffer_size = kDefaultMediaPlayerBufferSize;
 		if ((track->DecodedFormat(&fPlayFormat) == B_OK)
 			&& (fPlayFormat.type == B_MEDIA_RAW_AUDIO)) {
-			fPlayTrack = track;
-			break;
+			const media_raw_audio_format& raw = fPlayFormat.u.raw_audio;
+			size_t sampleSize = raw.format
+				& media_raw_audio_format::B_AUDIO_SIZE_MASK;
+			if (raw.frame_rate > 0 && raw.channel_count > 0 && sampleSize > 0
+				&& raw.buffer_size > 0
+				&& raw.buffer_size <= kMaxMediaPlayerBufferSize) {
+				fPlayTrack = track;
+				break;
+			}
 		}
 		fPlayFile->ReleaseTrack(track);
 	}
@@ -99,6 +128,12 @@ MediaFilePlayer::MediaFilePlayer(const char* media_type,
 	fInitCheck = fSoundPlayer->InitCheck();
 	if (fInitCheck != B_OK)
 		return;
+
+	if (fSoundPlayer->Format().buffer_size
+			< fPlayFormat.u.raw_audio.buffer_size) {
+		fInitCheck = B_BAD_VALUE;
+		return;
+	}
 
 	fSoundPlayer->SetHasData(true);
 	fSoundPlayer->Start();
@@ -145,6 +180,7 @@ MediaFilePlayer::Restart()
 	fSoundPlayer->Stop();
 	int64 frame = 0;
 	fPlayTrack->SeekToFrame(&frame);
+	atomic_set(&fStopPosted, 0);
 	fSoundPlayer->SetHasData(true);
 	fSoundPlayer->Start();
 }
@@ -162,9 +198,35 @@ MediaFilePlayer::PlayFunction(void* cookie, void* buffer,
 	size_t size, const media_raw_audio_format& format)
 {
 	MediaFilePlayer* player = (MediaFilePlayer*)cookie;
-	int64 frames = 0;
-	player->fPlayTrack->ReadFrames(buffer, &frames);
+	uint8 silence = format.format == media_raw_audio_format::B_AUDIO_UCHAR
+		? 0x80 : 0;
 
-	if (frames <= 0)
+	int64 frames = 0;
+	status_t status = size >= player->fPlayFormat.u.raw_audio.buffer_size
+		? player->fPlayTrack->ReadFrames(buffer, &frames)
+		: B_BUFFER_OVERFLOW;
+
+	if (status != B_OK || frames <= 0) {
+		memset(buffer, silence, size);
 		player->fSoundPlayer->SetHasData(false);
+		if (atomic_test_and_set(&player->fStopPosted, 1, 0) == 0
+			&& be_app != NULL) {
+			BMessage stopMsg(kMsgStopIdleMediaPlayer);
+			if (stopMsg.AddString(MEDIA_NAME_KEY, player->fName) == B_OK)
+				be_app->PostMessage(&stopMsg);
+		}
+		return;
+	}
+
+	size_t sampleSize = format.format
+		& media_raw_audio_format::B_AUDIO_SIZE_MASK;
+	if (sampleSize > 0 && format.channel_count > 0
+		&& format.channel_count <= size / sampleSize) {
+		size_t frameSize = sampleSize * format.channel_count;
+		if ((uint64)frames <= size / frameSize) {
+			size_t bytesRead = (size_t)frames * frameSize;
+			if (bytesRead < size)
+				memset((uint8*)buffer + bytesRead, silence, size - bytesRead);
+		}
+	}
 }
