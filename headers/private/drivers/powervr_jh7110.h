@@ -72,6 +72,12 @@ struct powervr_info {
 #define POWERVR_BUFFER_UNCACHED			0x02
 	// the clone in the caller's team bypasses the CPU caches (the uncached
 	// port of the DDR): never synced, fast for the CPU to write, slow to read
+#define POWERVR_BUFFER_PM_FW_PROTECT	0x04
+	// only the parameter manager and the firmware reach it
+	// (DRM_PVR_BO_PM_FW_PROTECT): not mapped in the caller's team (area and
+	// address are -1 and NULL), every GPU mapping of it is PM_META_PROTECT.
+	// Free lists have to be in such a buffer, as their pages tell the GPU
+	// where to write.
 
 struct powervr_create_buffer {
 	uint64		size;				// rounded up to pages

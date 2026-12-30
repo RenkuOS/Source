@@ -254,7 +254,9 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 {
 	if (size == 0 || size > 512 * 1024 * 1024
 		|| (flags & ~(POWERVR_BUFFER_SYNC_WHEN_MAPPED
-			| POWERVR_BUFFER_UNCACHED)) != 0) {
+			| POWERVR_BUFFER_UNCACHED | POWERVR_BUFFER_PM_FW_PROTECT)) != 0
+		|| ((flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0
+			&& flags != POWERVR_BUFFER_PM_FW_PROTECT)) {
 		return B_BAD_VALUE;
 	}
 	size = ROUNDUP(size, B_PAGE_SIZE);
@@ -299,7 +301,19 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 	sync_buffer(buffer);
 
 	buffer->team = team_get_current_team_id();
-	if ((flags & POWERVR_BUFFER_UNCACHED) != 0) {
+	// The team's mapping is B_KERNEL_AREA: the team can neither clone it
+	// (a clone of the uncached mapping, a physical one, would outlive the
+	// pages, and a clone of the other would stay there with them) nor
+	// import it (which would wire it), nor delete, resize or reprotect it.
+	// B_NO_FORK_AREA: a fork()ed child gets no copy, which would outlive
+	// the buffer.
+	const uint32 userProtection = B_READ_AREA | B_WRITE_AREA | B_KERNEL_AREA
+		| B_NO_FORK_AREA;
+	if ((flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0) {
+		// only the kernel's mapping
+		buffer->userArea = -1;
+		*_address = NULL;
+	} else if ((flags & POWERVR_BUFFER_UNCACHED) != 0) {
 		// the same pages through the uncached port
 		generic_io_vec* vecs = (generic_io_vec*)malloc(
 			runCount * sizeof(generic_io_vec));
@@ -315,14 +329,14 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 		addr_t mappedSize = size;
 		buffer->userArea = vm_map_physical_memory_vecs(buffer->team,
 			"powervr buffer", _address, B_ANY_ADDRESS, &mappedSize,
-			B_READ_AREA | B_WRITE_AREA, vecs, runCount);
+			userProtection, vecs, runCount);
 		free(vecs);
 	} else {
 		buffer->userArea = vm_clone_area(buffer->team, "powervr buffer",
-			_address, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA,
+			_address, B_ANY_ADDRESS, userProtection,
 			REGION_NO_PRIVATE_MAP, buffer->kernelArea, true);
 	}
-	if (buffer->userArea < 0) {
+	if (buffer->userArea < 0 && (flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0) {
 		status = buffer->userArea;
 		free(buffer->runs);
 		delete_area(buffer->kernelArea);
@@ -428,23 +442,35 @@ import_area(Client* client, area_id area, uint64 offset, uint64 size,
 }
 
 
+/*!	Moves the buffer from the client to \a deleted, for free_buffers() once
+	the device lock is released.
+*/
 static void
-delete_buffer(Client* client, Buffer* buffer)
+delete_buffer(Client* client, Buffer* buffer, BufferList& deleted)
 {
 	client->buffers.Remove(buffer);
-	if (buffer->imported) {
-		unlock_memory(buffer->kernelAddress, buffer->size, 0);
+	deleted.Add(buffer);
+}
+
+
+/*!	Frees deleted buffers. Called without the device lock: deleting the
+	team's area waits while the team has it wired (a thread blocked on a
+	shared mutex in it, for one), which must not stop the other clients.
+	Nobody else has a mapping of the pages: the team cannot clone its area,
+	and fork() does not copy it.
+*/
+static void
+free_buffers(BufferList& buffers)
+{
+	while (Buffer* buffer = buffers.RemoveHead()) {
+		if (buffer->imported)
+			unlock_memory(buffer->kernelAddress, buffer->size, 0);
+		else if (buffer->userArea >= 0)
+			vm_delete_area(buffer->team, buffer->userArea, true);
 		delete_area(buffer->kernelArea);
 		free(buffer->runs);
 		delete buffer;
-		return;
 	}
-	vm_change_clones_to_null_areas(buffer->kernelArea);
-	if (buffer->userArea >= 0)
-		vm_delete_area(buffer->team, buffer->userArea, true);
-	delete_area(buffer->kernelArea);
-	free(buffer->runs);
-	delete buffer;
 }
 
 
@@ -955,6 +981,10 @@ create_free_list(Client* client, const powervr_create_free_list& request,
 		request.free_list_address, listSize);
 	if (mapping == NULL || listSize == 0)
 		return B_BAD_VALUE;
+	// The parameter manager writes to the pages the list names: neither the
+	// team nor its GPU jobs may change them.
+	if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0)
+		return B_NOT_ALLOWED;
 
 	FreeList* freeList = new(std::nothrow) FreeList;
 	if (freeList == NULL)
@@ -1438,10 +1468,11 @@ create_client(Client** _client)
 
 /*!	Frees a client, unless the firmware keeps one of its contexts: then
 	returns false and leaves everything (page tables, memory context,
-	buffers) to free_parked_clients().
+	buffers) to free_parked_clients(). The caller passes \a deleted to
+	free_buffers() after releasing the device lock.
 */
 static bool
-release_client(Client* client)
+release_client(Client* client, BufferList& deleted)
 {
 	const pvr_ctx_env& env = sDevice->ContextEnvironment();
 	// jobs reference their contexts and data sets, data sets their free
@@ -1469,7 +1500,7 @@ release_client(Client* client)
 	if (client->mmu != NULL)
 		pvr_mmu_context_destroy(client->mmu);
 	while (Buffer* buffer = client->buffers.Head())
-		delete_buffer(client, buffer);
+		delete_buffer(client, buffer, deleted);
 	delete client;
 	return true;
 }
@@ -1477,7 +1508,7 @@ release_client(Client* client)
 
 //!	With the firmware halted: nothing can use their memory any more.
 static void
-free_parked_clients()
+free_parked_clients(BufferList& deleted)
 {
 	while (Client* client = sParkedClients.RemoveHead()) {
 		for (ContextList::Iterator iterator = client->contexts.GetIterator();
@@ -1493,7 +1524,7 @@ free_parked_clients()
 				FreeList* freeList = iterator.Next();) {
 			freeList->released = true;
 		}
-		release_client(client);
+		release_client(client, deleted);
 	}
 }
 
@@ -1502,10 +1533,10 @@ free_parked_clients()
 
 
 static void
-stop_device()
+stop_device(BufferList& deleted)
 {
 	sDevice->Stop();
-	free_parked_clients();
+	free_parked_clients(deleted);
 	sDevice->ReleaseMemory();
 }
 
@@ -1524,8 +1555,11 @@ powervr_open(const char* name, uint32 flags, void** _cookie)
 	Client* client;
 	status = create_client(&client);
 	if (status != B_OK) {
-		if (sClients.IsEmpty() && sParkedClients.IsEmpty())
-			stop_device();
+		if (sClients.IsEmpty() && sParkedClients.IsEmpty()) {
+			BufferList deleted;
+			stop_device(deleted);
+				// no parked clients, so no buffers
+		}
 		return status;
 	}
 	sClients.Add(client);
@@ -1544,14 +1578,17 @@ powervr_close(void* cookie)
 static status_t
 powervr_free(void* cookie)
 {
+	BufferList deleted;
 	MutexLocker locker(sDevice->LockObject());
 	Client* client = (Client*)cookie;
 	sDevice->ProcessFirmwareEvents();
 	sClients.Remove(client);
-	if (!release_client(client))
+	if (!release_client(client, deleted))
 		sParkedClients.Add(client);
 	if (sClients.IsEmpty())
-		stop_device();
+		stop_device(deleted);
+	locker.Unlock();
+	free_buffers(deleted);
 	return B_OK;
 }
 
@@ -1662,7 +1699,10 @@ powervr_control(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_VALUE;
 			if (found->mappingCount > 0)
 				return B_BUSY;
-			delete_buffer(client, found);
+			BufferList deleted;
+			delete_buffer(client, found, deleted);
+			locker.Unlock();
+			free_buffers(deleted);
 			return B_OK;
 		}
 
@@ -1723,10 +1763,12 @@ powervr_control(void* cookie, uint32 op, void* buffer, size_t length)
 			Mapping* mapping = new(std::nothrow) Mapping;
 			if (mapping == NULL)
 				return B_NO_MEMORY;
+			uint32 mapFlags = (request.flags & POWERVR_MAP_READ_ONLY) != 0
+				? PVR_MMU_MAP_READ_ONLY : 0;
+			if ((found->flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0)
+				mapFlags |= PVR_MMU_MAP_PM_FW_PROTECT;
 			status = map_buffer(client, found, request.offset, size,
-				request.device_address,
-				(request.flags & POWERVR_MAP_READ_ONLY) != 0
-					? PVR_MMU_MAP_READ_ONLY : 0);
+				request.device_address, mapFlags);
 			if (status != B_OK) {
 				delete mapping;
 				return status;

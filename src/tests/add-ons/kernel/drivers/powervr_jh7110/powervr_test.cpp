@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <OS.h>
@@ -184,6 +185,8 @@ create_render_objects(int fd, int32* _buffer, int32* _globalList,
 	powervr_create_buffer buffer;
 	memset(&buffer, 0, sizeof(buffer));
 	buffer.size = kRenderBufferSize;
+	buffer.flags = POWERVR_BUFFER_PM_FW_PROTECT;
+		// the free lists are in it
 	sStep = "CREATE_BUFFER";
 	status_t status = control(fd, POWERVR_CREATE_BUFFER, &buffer,
 		sizeof(buffer));
@@ -375,6 +378,139 @@ import_area(int fd, area_id area, uint64 offset, uint64 size,
 }
 
 
+/*!	A fork()ed child gets no copy of a buffer's area: it could keep the pages
+	after the buffer is deleted.
+*/
+static void
+test_fork(int fd, uint32 flags)
+{
+	powervr_create_buffer create;
+	memset(&create, 0, sizeof(create));
+	create.size = 4 * B_PAGE_SIZE;
+	create.flags = flags;
+	status_t status = control(fd, POWERVR_CREATE_BUFFER, &create,
+		sizeof(create));
+	CHECK(status == B_OK, "CREATE_BUFFER (flags %#" B_PRIx32 "): %s", flags,
+		strerror(status));
+	if (status != B_OK)
+		return;
+
+	pid_t child = fork();
+	if (child == 0)
+		_exit(area_for(create.address) < 0 ? 0 : 1);
+	int childStatus = -1;
+	if (child > 0)
+		waitpid(child, &childStatus, 0);
+	CHECK(child > 0 && childStatus == 0, "a child has a copy of a buffer "
+		"(flags %#" B_PRIx32 "): status %#x", flags, childStatus);
+
+	// the parent's mapping still works
+	*(volatile uint32*)create.address = 1;
+
+	status = control(fd, POWERVR_DELETE_BUFFER, &create.handle,
+		sizeof(create.handle));
+	CHECK(status == B_OK, "DELETE_BUFFER after fork: %s", strerror(status));
+}
+
+
+/*!	The team's mapping of a buffer belongs to the driver: the team can
+	neither clone it nor import it, and a free list needs a buffer only the
+	parameter manager and the firmware reach, which is not mapped in the
+	team.
+*/
+static void
+test_buffer_areas(int fd)
+{
+	const uint32 flags[] = { 0, POWERVR_BUFFER_UNCACHED };
+	for (size_t i = 0; i < B_COUNT_OF(flags); i++) {
+		powervr_create_buffer create;
+		memset(&create, 0, sizeof(create));
+		create.size = 4 * B_PAGE_SIZE;
+		create.flags = flags[i];
+		status_t status = control(fd, POWERVR_CREATE_BUFFER, &create,
+			sizeof(create));
+		CHECK(status == B_OK, "CREATE_BUFFER (flags %#" B_PRIx32 "): %s",
+			flags[i], strerror(status));
+		if (status != B_OK)
+			continue;
+
+		void* address;
+		area_id clone = clone_area("powervr_test clone", &address,
+			B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, create.area);
+		CHECK(clone == B_NOT_ALLOWED, "clone_area of a buffer (flags %#"
+			B_PRIx32 "): %s", flags[i], strerror(clone));
+		if (clone >= 0)
+			delete_area(clone);
+
+		status = import_area(fd, create.area, 0, B_PAGE_SIZE);
+		CHECK(status == B_NOT_ALLOWED, "IMPORT_AREA of a buffer (flags %#"
+			B_PRIx32 "): %s", flags[i], strerror(status));
+
+		status = control(fd, POWERVR_DELETE_BUFFER, &create.handle,
+			sizeof(create.handle));
+		CHECK(status == B_OK, "DELETE_BUFFER: %s", strerror(status));
+
+		test_fork(fd, flags[i]);
+	}
+
+	// a free list in a buffer the team can write
+	powervr_create_buffer create;
+	memset(&create, 0, sizeof(create));
+	create.size = 4 * B_PAGE_SIZE;
+	status_t status = control(fd, POWERVR_CREATE_BUFFER, &create,
+		sizeof(create));
+	CHECK(status == B_OK, "CREATE_BUFFER: %s", strerror(status));
+	if (status != B_OK)
+		return;
+	powervr_map_buffer map;
+	memset(&map, 0, sizeof(map));
+	map.handle = create.handle;
+	map.device_address = kImportAddress;
+	status = control(fd, POWERVR_MAP_BUFFER, &map, sizeof(map));
+	CHECK(status == B_OK, "MAP_BUFFER: %s", strerror(status));
+	if (status == B_OK) {
+		powervr_create_free_list freeList;
+		memset(&freeList, 0, sizeof(freeList));
+		freeList.free_list_address = kImportAddress;
+		freeList.initial_pages = 64;
+		freeList.max_pages = 256;
+		freeList.grow_pages = 32;
+		freeList.grow_threshold = 13;
+		status = control(fd, POWERVR_CREATE_FREE_LIST, &freeList,
+			sizeof(freeList));
+		CHECK(status == B_NOT_ALLOWED, "CREATE_FREE_LIST in a buffer the "
+			"team can write: %s", strerror(status));
+		if (status == B_OK) {
+			control(fd, POWERVR_DELETE_FREE_LIST, &freeList.handle,
+				sizeof(freeList.handle));
+		}
+
+		powervr_unmap_buffer unmap;
+		unmap.device_address = kImportAddress;
+		unmap.size = 0;
+		control(fd, POWERVR_UNMAP_BUFFER, &unmap, sizeof(unmap));
+	}
+	control(fd, POWERVR_DELETE_BUFFER, &create.handle, sizeof(create.handle));
+
+	// one for the parameter manager: not in the team, alone
+	memset(&create, 0, sizeof(create));
+	create.size = 4 * B_PAGE_SIZE;
+	create.flags = POWERVR_BUFFER_PM_FW_PROTECT;
+	status = control(fd, POWERVR_CREATE_BUFFER, &create, sizeof(create));
+	CHECK(status == B_OK && create.area < 0 && create.address == NULL,
+		"CREATE_BUFFER PM_FW_PROTECT: %s, area %" B_PRId32, strerror(status),
+		create.area);
+	if (status == B_OK) {
+		control(fd, POWERVR_DELETE_BUFFER, &create.handle,
+			sizeof(create.handle));
+	}
+	create.flags = POWERVR_BUFFER_PM_FW_PROTECT | POWERVR_BUFFER_UNCACHED;
+	status = control(fd, POWERVR_CREATE_BUFFER, &create, sizeof(create));
+	CHECK(status == B_BAD_VALUE, "CREATE_BUFFER PM_FW_PROTECT | UNCACHED: %s",
+		strerror(status));
+}
+
+
 /*!	POWERVR_IMPORT_AREA takes a range of a B_FULL_LOCK area the team can
 	write, and nothing else: not a B_CONTIGUOUS one (its clone would not be
 	mapped in, and the kernel would panic), not a read-only one such as the
@@ -463,6 +599,8 @@ test_import(int fd)
 		CHECK(status == B_BAD_VALUE, "IMPORT_AREA of a kernel area: %s",
 			strerror(status));
 	}
+
+	test_buffer_areas(fd);
 }
 
 
