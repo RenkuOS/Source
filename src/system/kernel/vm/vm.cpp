@@ -1629,11 +1629,17 @@ vm_map_cache(VMAddressSpace* addressSpace, VMCache* cache, off_t offset,
 	if (mapping == REGION_PRIVATE_MAP) {
 		VMCache* newCache;
 
+		// The new cache may be merged with an anonymous source, so it must be
+		// of the same kind. (The caches of ramfs files are not swappable,
+		// either, but they are never merged.)
+		const bool swappable = cache->type != CACHE_TYPE_RAM
+			|| dynamic_cast<VMAnonymousNoSwapCache*>(cache) == NULL;
+
 		// create an anonymous cache
 		status = VMCacheFactory::CreateAnonymousCache(newCache,
 			(protection & B_STACK_AREA) != 0
 				|| (protection & B_OVERCOMMITTING_AREA) != 0, 0,
-			cache->GuardSize() / B_PAGE_SIZE, true, VM_PRIORITY_USER);
+			cache->GuardSize() / B_PAGE_SIZE, swappable, VM_PRIORITY_USER);
 		if (status != B_OK)
 			goto err1;
 
