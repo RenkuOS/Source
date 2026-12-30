@@ -626,11 +626,8 @@ void
 BoundingBoxCallbacks::SetFontFamily(const char* _family, size_t length)
 {
 	BString family(_family, length);
-	gFontManager->Lock();
-	FontStyle* fontStyle = gFontManager->GetStyleByIndex(family, 0);
 	ServerFont font;
-	font.SetStyle(fontStyle);
-	gFontManager->Unlock();
+	font.SetStyle(family, NULL, fState->GetDrawState()->FontManager());
 	fState->GetDrawState()->SetFont(font, B_FONT_FAMILY_AND_STYLE);
 }
 
@@ -640,10 +637,7 @@ BoundingBoxCallbacks::SetFontStyle(const char* _style, size_t length)
 {
 	BString style(_style, length);
 	ServerFont font(fState->GetDrawState()->Font());
-	gFontManager->Lock();
-	FontStyle* fontStyle = gFontManager->GetStyle(font.Family(), style);
-	font.SetStyle(fontStyle);
-	gFontManager->Unlock();
+	font.SetStyle(font.Family(), style, fState->GetDrawState()->FontManager());
 	fState->GetDrawState()->SetFont(font, B_FONT_FAMILY_AND_STYLE);
 }
 

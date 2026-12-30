@@ -49,8 +49,7 @@ public:
 		DrawState*			PreviousState() const
 								{ return fPreviousState.Get(); }
 
-		uint16				ReadFontFromLink(BPrivate::LinkReceiver& link,
-								AppFontManager* fontManager = NULL);
+		uint16				ReadFontFromLink(BPrivate::LinkReceiver& link);
 								// NOTE: ReadFromLink() does not read Font state!!
 								// It was separate in ServerWindow, and I didn't
 								// want to change it without knowing implications.
@@ -138,6 +137,13 @@ public:
 		float				UnscaledPenSize() const;
 
 							// font
+							// The fonts the application of the view has loaded
+							// for itself, NULL if there is none.
+		void				SetFontManager(AppFontManager* fontManager)
+								{ fFontManager = fontManager; }
+		AppFontManager*		FontManager() const
+								{ return fFontManager; }
+
 		void				SetFont(const ServerFont& font,
 								uint32 flags = B_FONT_ALL);
 		const ServerFont&	Font() const
@@ -203,6 +209,7 @@ protected:
 		float				fPenSize;
 
 		ServerFont			fFont;
+		AppFontManager*		fFontManager;
 		// overrides font aliasing flag
 		bool				fFontAliasing;
 

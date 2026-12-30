@@ -839,11 +839,8 @@ CanvasCallbacks::SetFontFamily(const char* _family, size_t length)
 {
 	BString family(_family, length);
 
-	gFontManager->Lock();
-	FontStyle* fontStyle = gFontManager->GetStyleByIndex(family, 0);
 	ServerFont font;
-	font.SetStyle(fontStyle);
-	gFontManager->Unlock();
+	font.SetStyle(family, NULL, fCanvas->CurrentState()->FontManager());
 	fCanvas->CurrentState()->SetFont(font, B_FONT_FAMILY_AND_STYLE);
 }
 
@@ -854,12 +851,7 @@ CanvasCallbacks::SetFontStyle(const char* _style, size_t length)
 	BString style(_style, length);
 
 	ServerFont font(fCanvas->CurrentState()->Font());
-
-	gFontManager->Lock();
-	FontStyle* fontStyle = gFontManager->GetStyle(font.Family(), style);
-
-	font.SetStyle(fontStyle);
-	gFontManager->Unlock();
+	font.SetStyle(font.Family(), style, fCanvas->CurrentState()->FontManager());
 	fCanvas->CurrentState()->SetFont(font, B_FONT_FAMILY_AND_STYLE);
 }
 
