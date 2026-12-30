@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app scaled_composite ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest scaled_composite_test :
+	scaled_composite_test.cpp
+	: be [ TargetLibsupc++ ]
+;

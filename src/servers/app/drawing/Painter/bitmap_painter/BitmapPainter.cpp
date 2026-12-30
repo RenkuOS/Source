@@ -16,6 +16,7 @@
 #include <agg_span_image_filter_rgba.h>
 
 #include "DrawBitmapBilinear.h"
+#include "DrawBitmapBilinearComposite.h"
 #include "DrawBitmapGeneric.h"
 #include "DrawBitmapNearestNeighbor.h"
 #include "DrawBitmapNoScale.h"
@@ -212,6 +213,17 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 			(int32)ceilf(fSourceRect.right) - left + 1,
 			(int32)ceilf(fSourceRect.bottom) - top + 1, fBitmap.stride());
 		fOffset += BPoint(left, top);
+
+		if (fPainter->fDrawingMode == B_OP_ALPHA
+			&& fPainter->fAlphaSrcMode == B_PIXEL_ALPHA
+			&& fPainter->fAlphaFncMode == B_ALPHA_COMPOSITE
+			&& !_HasAffineTransform() && !_HasAlphaMask()
+			&& (fOptions & B_FILTER_BITMAP_BILINEAR) != 0
+			&& DrawBitmapBilinearComposite::Draw(fPainter, fPainter->fInternal,
+				fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect)) {
+			return;
+		}
+
 		DrawBitmapGeneric<Fill>::Draw(fPainter, fPainter->fInternal, fBitmap,
 			fOffset, fScaleX, fScaleY, fDestinationRect, fOptions);
 	}
