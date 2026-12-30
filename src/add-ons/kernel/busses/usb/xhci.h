@@ -28,8 +28,9 @@ struct xhci_endpoint;
 class XHCIRootHub;
 
 
-/* The endpoint ring needs space for 2 TRBs per transfer
- * (one for the link TRB, and one for the Event Data TRB). */
+/* The endpoint ring needs space for 2 TRBs per transfer (one for the Link TRB,
+ * or the TRB of the transfer if it has only one, and one for the Event Data
+ * TRB). */
 #define XHCI_ENDPOINT_RING_SIZE	(XHCI_MAX_TRANSFERS * 2)
 // Some controllers (e.g. the VIA VL805 on the Raspberry Pi 4) prefetch and
 // cache TRBs past the end of a ring or TD, including past Link TRBs. For
