@@ -271,6 +271,12 @@ test_dhcp_rebooting_timeout_policy()
 		== kDhcpStateInit);
 	CHECK(dhcp_rebooting_timed_out_next_state(kDhcpStateRenewing)
 		== kDhcpStateRebinding);
+
+	// SELECTING and REQUESTING have no address yet, so they start over.
+	CHECK(dhcp_rebooting_timed_out_next_state(kDhcpStateSelecting)
+		== kDhcpStateInit);
+	CHECK(dhcp_rebooting_timed_out_next_state(kDhcpStateRequesting)
+		== kDhcpStateInit);
 }
 
 

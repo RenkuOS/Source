@@ -229,9 +229,8 @@ dhcp_lease_times(int64_t requestTime, int64_t& leaseTime, int64_t& renewalTime,
 inline DhcpPolicyState
 dhcp_rebooting_timed_out_next_state(DhcpPolicyState state)
 {
-	if (state == kDhcpStateRebooting || state == kDhcpStateRebinding)
-		return kDhcpStateInit;
-	return kDhcpStateRebinding;
+	// Only a client that is renewing its lease has an address to rebind.
+	return state == kDhcpStateRenewing ? kDhcpStateRebinding : kDhcpStateInit;
 }
 
 

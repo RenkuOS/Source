@@ -169,7 +169,8 @@ struct socket_timeout {
 	bigtime_t timeout; // in micro secs
 	uint8 tries;
 
-	bool Shift(int socket, bigtime_t stateMaxTime, const char* device);
+	bool Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+		const char* device);
 	void UpdateSocket(int socket) const;
 };
 
@@ -536,7 +537,8 @@ socket_timeout::UpdateSocket(int socket) const
 
 
 bool
-socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
+socket_timeout::Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+	const char* device)
 {
 	if (tries == UINT8_MAX)
 		return false;
@@ -547,8 +549,16 @@ socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
 		bigtime_t now = system_time();
 		if (stateMaxTime == -1 || stateMaxTime < now)
 			return false;
-		bigtime_t remaining = (stateMaxTime - now) / 2 + 1;
-		timeout = std::max(remaining, bigtime_t(AS_USECS(60)));
+		bigtime_t remaining = stateMaxTime - now;
+		if (renewing) {
+			// We still have an address: RFC 2131, section 4.4.5 asks for half
+			// of the remaining time, but at least 60 seconds.
+			timeout = std::max(remaining / 2 + 1, bigtime_t(AS_USECS(60)));
+		} else {
+			// Keep doubling (section 4.1), but start over when the time for
+			// this state is up.
+			timeout = std::min(timeout * 2, remaining + 1);
+		}
 	} else
 		timeout += timeout;
 
@@ -1232,7 +1242,8 @@ DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 		return false;
 	}
 
-	return timeout.Shift(socket, stateMaxTime, Device());
+	return timeout.Shift(socket, stateMaxTime,
+		state == RENEWING || state == REBINDING, Device());
 }
 
 
