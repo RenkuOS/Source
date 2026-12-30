@@ -35,6 +35,10 @@
 #define MAX_NODE_INFOS 64
 #define MAX_INPUT_INFOS 10
 
+// The hda driver names a device with only HDMI or DisplayPort outputs like this,
+// see get_description() in its hda_multi_audio.cpp.
+static const char* const kDigitalOnlyName = "HD Audio (digital)";
+
 const uint32 kMsgHeader = 'sepx';
 const uint32 kMsgTypeVideoIn = 0xffffffef;
 const uint32 kMsgTypeVideoOut = 0xffffffee;
@@ -552,6 +556,13 @@ DefaultManager::_RescanThread()
 }
 
 
+static bool
+_IsDigitalOnly(const char* name)
+{
+	return strcmp(name, kDigitalOnlyName) == 0;
+}
+
+
 void
 DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 	bool isInput, media_type type, bool savedOnly, bool quiet)
@@ -661,11 +672,18 @@ DefaultManager::_FindPhysical(volatile media_node_id *id, uint32 default_type,
 					continue;
 			}
 		}
-		if (firstReal < 0)
+		// A digital-only HD Audio device is the one of a display output. Where
+		// its controller comes first, it hid the speakers.
+		if (firstReal < 0
+			|| (_IsDigitalOnly(info[firstReal].name)
+				&& !_IsDigitalOnly(info[i].name))) {
 			firstReal = i;
+		}
 
 		if (msg == NULL) {
-			// Nothing saved: the first real device, as before.
+			// Nothing saved: the first real device that is not digital only.
+			if (_IsDigitalOnly(info[i].name))
+				continue;
 			break;
 		}
 

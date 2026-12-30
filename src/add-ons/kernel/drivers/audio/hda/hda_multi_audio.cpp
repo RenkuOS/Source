@@ -139,6 +139,7 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 	data->interface_version = B_CURRENT_INTERFACE_VERSION;
 	data->interface_minimum = B_CURRENT_INTERFACE_VERSION;
 
+	// The media_server's DefaultManager recognizes the digital one by its name.
 	strcpy(data->friendly_name, audioGroup->digital
 		? "HD Audio (digital)" : "HD Audio");
 	strcpy(data->vendor_info, "Haiku");
