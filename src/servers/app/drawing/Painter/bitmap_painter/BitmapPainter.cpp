@@ -217,7 +217,6 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 		if (fPainter->fDrawingMode == B_OP_ALPHA
 			&& fPainter->fAlphaSrcMode == B_PIXEL_ALPHA
 			&& fPainter->fAlphaFncMode == B_ALPHA_COMPOSITE
-			&& !_HasAffineTransform() && !_HasAlphaMask()
 			&& (fOptions & B_FILTER_BITMAP_BILINEAR) != 0
 			&& DrawBitmapBilinearComposite::Draw(fPainter, fPainter->fInternal,
 				fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect)) {

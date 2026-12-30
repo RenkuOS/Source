@@ -10,9 +10,9 @@
 
 	app_server has a fast path for B_FILTER_BITMAP_BILINEAR with B_PIXEL_ALPHA
 	and B_ALPHA_COMPOSITE, which must draw the same as its generic path. A view
-	transform always takes the generic path. So everything is drawn twice: as it
-	is, and one pixel further left with a transform that moves it back. A few
-	pixels are also compared with values calculated by hand.
+	transform with a shear always takes the generic path. So everything is drawn
+	twice: as it is, and with a tiny shear (see kTinyShear). A few pixels are
+	also compared with values calculated by hand.
 
 	The pixel checks pass without the fast path, too. Only the speed check then
 	fails, since both ways of drawing are the same.
@@ -34,6 +34,7 @@
 #include <Bitmap.h>
 #include <OS.h>
 #include <Region.h>
+#include <Shape.h>
 #include <View.h>
 
 #include <AppServerLink.h>
@@ -55,6 +56,10 @@ struct check {
 	uint32		background;
 	bool		subpixelPrecise;
 	bool		clipped;
+	// view transform; a scale of 0 is none
+	double		viewScale;
+	double		viewOffset;
+	bool		masked;
 };
 
 static const uint32 kOpaque = 0xff204060;
@@ -91,16 +96,50 @@ static const check kChecks[] = {
 		kOpaque, false, false },
 	{ "one column", 1, 16, B_RGBA32, BRect(0, 0, 0, 15), BRect(10, 10, 14, 57),
 		kOpaque, false, false },
+	{ "one column, stretched", 1, 20, B_RGBA32, BRect(0, 0, 0, 19),
+		BRect(10, 10, 109, 29), kOpaque, false, false },
+	{ "scaled horizontally only", 48, 48, B_RGBA32, kAll48,
+		BRect(10, 10, 81, 57), kOpaque, false, false },
+	{ "scaled vertically only", 48, 48, B_RGBA32, kAll48,
+		BRect(10, 10, 57, 81), kOpaque, false, false },
 	{ "scale 10000", 4, 4, B_RGBA32, BRect(0, 0, 3, 3),
-		BRect(-20000, -20000, 19999, 19999), kOpaque, false, false }
+		BRect(-20000, -20000, 19999, 19999), kOpaque, false, false },
+	{ "moved view", 48, 48, B_RGBA32, kAll48, kTo72, kOpaque, false, false, 1,
+		13 },
+	{ "moved view, rounding error", 48, 48, B_RGBA32, kAll48, kTo72, kOpaque,
+		false, false, 1, 13 + 1e-9 },
+	{ "moved view, fractional", 48, 48, B_RGBA32, kAll48, kTo72, kOpaque, false,
+		false, 1, 13.25 },
+	{ "unscaled, view scaled by 1.1", 40, 40, B_RGBA32, BRect(0, 0, 39, 39),
+		BRect(10, 10, 49, 49), kOpaque, false, false, 1.1, 0 },
+	{ "unscaled, view scaled by 1.25", 40, 40, B_RGBA32, BRect(0, 0, 39, 39),
+		BRect(12, 12, 51, 51), kOpaque, false, false, 1.25, 5 },
+	{ "unscaled, view scaled by 1.5", 48, 48, B_RGBA32, kAll48,
+		BRect(10, 10, 57, 57), kOpaque, false, true, 1.5, 0 },
+	{ "scaled, view scaled by 0.5", 48, 48, B_RGBA32, kAll48, kTo72, kOpaque,
+		false, false, 0.5, 3 },
+	{ "masked", 48, 48, B_RGBA32, kAll48, kTo72, kOpaque, false, false, 0, 0,
+		true },
+	{ "masked, clipped, on translucent", 48, 48, B_RGBA32, kAll48, kTo72,
+		kTranslucent, false, true, 0, 0, true },
+	{ "masked, view scaled by 1.5", 48, 48, B_RGBA32, kAll48,
+		BRect(10, 10, 57, 57), kOpaque, false, false, 1.5, 0, true }
 };
+
+static const int32 kMaxNarrowWidth = 17;
+
+// Keeps app_server on its generic path: any shear does, if it is above the
+// 1e-14 that BAffineTransform::IsIdentity() ignores. The pixels stay the same:
+// it moves nothing by more than 128 * 1e-12 pixels, while edges and positions
+// are rounded to 1/256 pixel.
+static const double kTinyShear = 1e-12;
 
 // of 255
 static const int32 kTolerance = 2;
 
-// The fast path needs about 40 % of the time of the generic one on the
-// development machine, or 55 % if the compiler does not vectorize it. Without
-// it, both take the same time.
+// The fast path needs about 25 % of the time of the generic one on the
+// development machine, or 55 % with its plain C++ loops. Without it, both take
+// the same time.
 static const int32 kMaxPercent = 70;
 
 static const int32 kDrawCount = 500;
@@ -233,18 +272,34 @@ public:
 		fView->ConstrainClippingRegion(region);
 	}
 
+	/*!	Sets an alpha mask with slanted, and so antialiased, edges. Call it
+		before SetTransform(), which would apply to it, too.
+	*/
+	void SetMask()
+	{
+		BShape shape;
+		shape.MoveTo(BPoint(15, 5));
+		shape.LineTo(BPoint(95, 40));
+		shape.LineTo(BPoint(30, 90));
+		shape.Close();
+		fView->ClipToShape(&shape);
+	}
+
+	void SetTransform(double scale, double offset)
+	{
+		fTransform = BAffineTransform(scale, 0, 0, scale, offset, offset);
+	}
+
 	/*!	Draws \a count times. With \a generic, app_server can't use its fast
 		path. Returns the time in microseconds.
 	*/
 	bigtime_t Draw(const BBitmap& source, BRect from, BRect to, bool generic,
 		int32 count = 1)
 	{
-		if (generic) {
-			BAffineTransform transform;
-			transform.TranslateBy(1, 0);
-			fView->SetTransform(transform);
-			to.OffsetBy(-1, 0);
-		}
+		BAffineTransform transform = fTransform;
+		if (generic)
+			transform.shx = kTinyShear;
+		fView->SetTransform(transform);
 		fView->Sync();
 
 		const bigtime_t start = system_time();
@@ -262,8 +317,9 @@ public:
 	}
 
 private:
-	BBitmap	fBitmap;
-	BView*	fView;
+	BBitmap				fBitmap;
+	BView*				fView;
+	BAffineTransform	fTransform;
 };
 
 
@@ -284,6 +340,14 @@ run_check(const check& which)
 		clipping.Include(BRect(35, 21, 90, 50));
 		canvas.Clip(&clipping);
 		expected.Clip(&clipping);
+	}
+	if (which.masked) {
+		canvas.SetMask();
+		expected.SetMask();
+	}
+	if (which.viewScale != 0) {
+		canvas.SetTransform(which.viewScale, which.viewOffset);
+		expected.SetTransform(which.viewScale, which.viewOffset);
 	}
 	canvas.Draw(source, which.from, which.to, false);
 	expected.Draw(source, which.from, which.to, true);
@@ -386,27 +450,26 @@ run_calculated_check()
 }
 
 
-/*!	Prints the time for a bitmap of \a size pixels scaled to \a scaledSize,
-	and for an unscaled one of that size. Returns the time of the direct drawing
-	in percent of the generic one.
+/*!	Prints the time for a bitmap of \a size pixels scaled to \a scaledSize, in
+	a view with the given transform. Returns the time of the direct drawing in
+	percent of the generic one.
 */
 static int32
-measure(int32 size, int32 scaledSize)
+measure(const char* name, int32 size, int32 scaledSize, double viewScale = 1,
+	double viewOffset = 0)
 {
 	sStep = "speed";
 	BBitmap source(BRect(0, 0, size - 1, size - 1), B_RGBA32);
-	BBitmap unscaledSource(BRect(0, 0, scaledSize - 1, scaledSize - 1),
-		B_RGBA32);
 	fill_random(source);
-	fill_random(unscaledSource);
 	Canvas canvas(kOpaque);
 	Canvas genericCanvas(kOpaque);
+	canvas.SetTransform(viewScale, viewOffset);
+	genericCanvas.SetTransform(viewScale, viewOffset);
 	const BRect to(10, 10, 10 + scaledSize - 1, 10 + scaledSize - 1);
 
 	// The shortest times, since other threads may get in between.
 	bigtime_t direct = B_INFINITE_TIMEOUT;
 	bigtime_t generic = B_INFINITE_TIMEOUT;
-	bigtime_t unscaled = B_INFINITE_TIMEOUT;
 	for (int32 i = 0; i < kRounds; i++) {
 		// not within min_c(), which would draw twice
 		bigtime_t time = canvas.Draw(source, source.Bounds(), to, false,
@@ -415,18 +478,25 @@ measure(int32 size, int32 scaledSize)
 		time = genericCanvas.Draw(source, source.Bounds(), to, true,
 			kDrawCount);
 		generic = min_c(generic, time);
-		time = canvas.Draw(unscaledSource, unscaledSource.Bounds(), to, false,
-			kDrawCount);
-		unscaled = min_c(unscaled, time);
 	}
 
 	const int32 percent = generic > 0 ? direct * 100 / generic : 100;
-	printf("%d to %d pixels: %.2f us per bitmap, generic %.2f us (%d %%), "
-		"unscaled %.2f us\n", (int)size, (int)scaledSize,
-		(double)direct / kDrawCount, (double)generic / kDrawCount, (int)percent,
-		(double)unscaled / kDrawCount);
+	printf("%s: %.2f us per bitmap, generic %.2f us (%d %%)\n", name,
+		(double)direct / kDrawCount, (double)generic / kDrawCount,
+		(int)percent);
 	fflush(stdout);
 	return percent;
+}
+
+
+/*!	Like measure(), for 48 to 72 pixels, and checks the result. */
+static bool
+is_fast(const char* name, double viewOffset)
+{
+	const bool fast = measure(name, 48, 72, 1, viewOffset) <= kMaxPercent;
+	printf("%s: %s (expected at most %d %%)\n", name, fast ? "ok" : "TOO SLOW",
+		(int)kMaxPercent);
+	return fast;
 }
 
 
@@ -460,15 +530,28 @@ main()
 			failed++;
 	}
 
-	// Only printed: for a smaller result, filtering the source rows prevails.
-	measure(72, 48);
-	const bool fast = measure(48, 72) <= kMaxPercent;
-	printf("speed of 48 to 72 pixels: %s (expected at most %d %%)\n",
-		fast ? "ok" : "TOO SLOW", (int)kMaxPercent);
-	if (!fast)
+	// app_server blends several pixels at once, and the rest one by one.
+	for (int32 width = 1; width <= kMaxNarrowWidth; width++) {
+		char name[32];
+		snprintf(name, sizeof(name), "%d pixels wide", (int)width);
+		const check narrow = { name, 9, 9, B_RGBA32, BRect(0, 0, 8, 8),
+			BRect(10, 10, 9 + width, 29), kOpaque, false, false };
+		if (!run_check(narrow))
+			failed++;
+	}
+	sStep = "speed";
+
+	// Only printed: for a smaller result, filtering the source rows prevails,
+	// and an unscaled bitmap has its own fast path.
+	measure("72 to 48 pixels", 72, 48);
+	measure("72 pixels, unscaled", 72, 72);
+	measure("48 pixels, unscaled, in a view scaled by 1.5", 48, 48, 1.5);
+	if (!is_fast("48 to 72 pixels", 0))
+		failed++;
+	if (!is_fast("48 to 72 pixels in a moved view", 13))
 		failed++;
 
 	finish(failed == 0 ? kPassed : kFailed, "%d of %d checks failed", failed,
-		(int)count + 2);
+		(int)(count + kMaxNarrowWidth + 3));
 	return kCannotRun;
 }
