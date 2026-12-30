@@ -142,7 +142,7 @@ public:
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
 			status_t			LockDirectScreen(team_id team);
-			status_t			UnlockDirectScreen(team_id team);
+			status_t			UnlockDirectScreen();
 			bool				IsDirectScreenLocked() const
 									{ return fDirectScreenTeam != -1; }
 			bool				HasDirectFrontBufferAccess();

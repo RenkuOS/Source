@@ -178,6 +178,8 @@ ServerApp::~ServerApp()
 	// wait for the windows to quit
 	snooze(20000);
 
+	// A BWindowScreen that didn't quit regularly still has the screen.
+	fDesktop->UnlockDirectScreen();
 	fDesktop->RevertScreenModes(fTemporaryDisplayModeChange);
 	if (fKeepsWindowPreviews)
 		fDesktop->KeepWindowPreviews(false);
@@ -595,8 +597,10 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		}
 
 		case AS_APP_CRASHED:
-			// Allow the debugger to show its window: if needed, remove any
+			// Allow the debugger to show its window: if needed, take the
+			// screen back from a BWindowScreen, and remove any
 			// kWindowScreenFeels from the windows of this application
+			fDesktop->UnlockDirectScreen();
 			if (fDesktop->LockAllWindows()) {
 				if (fWindowListLock.Lock()) {
 					for (int32 i = fWindowList.CountItems(); i-- > 0;) {
@@ -3917,7 +3921,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (lock)
 				status = fDesktop->LockDirectScreen(ClientTeam());
 			else
-				status = fDesktop->UnlockDirectScreen(ClientTeam());
+				status = fDesktop->UnlockDirectScreen();
 
 			fLink.StartMessage(status);
 			fLink.Flush();

@@ -1181,19 +1181,26 @@ Desktop::LockDirectScreen(team_id team)
 }
 
 
+/*!	Gives up the screen, no matter how often the application locked it. Must be
+	called in the thread that locked it, the one of its ServerApp.
+*/
 status_t
-Desktop::UnlockDirectScreen(team_id team)
+Desktop::UnlockDirectScreen()
 {
-	if (fDirectScreenTeam == team) {
-		fDirectScreenLock.Unlock();
-		fDirectScreenTeam = -1;
-		_UpdateDamageReporting();
-		if (fCompositor.IsSet())
-			fCompositor->ScreenReleased();
-		return B_OK;
-	}
+	// This can't look at fDirectScreenTeam: it is reset when the application
+	// doesn't give up the screen in time, but the lock is still held then.
+	if (!fDirectScreenLock.IsLocked())
+		return B_PERMISSION_DENIED;
 
-	return B_PERMISSION_DENIED;
+	fDirectScreenTeam = -1;
+	_UpdateDamageReporting();
+	if (fCompositor.IsSet())
+		fCompositor->ScreenReleased();
+
+	// The next owner may do the opposite of the above as soon as it is free.
+	while (fDirectScreenLock.IsLocked())
+		fDirectScreenLock.Unlock();
+	return B_OK;
 }
 
 
