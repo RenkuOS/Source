@@ -109,8 +109,44 @@ Layer::PopLayer()
 }
 
 
+void
+Layer::SetBeginState(const DrawState* state)
+{
+	fBeginState.SetTo(state->CloneStack());
+}
+
+
 UtilityBitmap*
 Layer::RenderToBitmap(Canvas* canvas)
+{
+	if (!fBeginState.IsSet())
+		return _RenderToBitmap(canvas);
+
+	// While the layer was recorded, most changes were also made to the state of
+	// the canvas, which is what the client expects after the layer. Play it in
+	// the state it began with instead, but for what cannot be recorded.
+	DrawState* const state = canvas->DetachDrawState();
+	fBeginState->SetFont(state->Font(), B_FONT_FALSE_BOLD_WIDTH);
+	fBeginState->SetForceFontAliasing(state->ForceFontAliasing());
+	fBeginState->SetSubPixelPrecise(state->SubPixelPrecise());
+
+	const BReference<AlphaMask> mask(fBeginState->GetAlphaMask());
+		// the layer might pop the state that owns it
+	canvas->SetDrawState(fBeginState.Detach());
+
+	UtilityBitmap* const bitmap = _RenderToBitmap(canvas);
+
+	const ObjectDeleter<DrawState> playedState(canvas->DetachDrawState());
+	canvas->SetDrawState(state);
+	if (state->TakeOverPlayed(playedState.Get()))
+		canvas->RebuildClipping(false);
+
+	return bitmap;
+}
+
+
+UtilityBitmap*
+Layer::_RenderToBitmap(Canvas* canvas)
 {
 	BRect boundingBox = _DetermineBoundingBox(canvas);
 	if (!boundingBox.IsValid())

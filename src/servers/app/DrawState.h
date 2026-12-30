@@ -78,6 +78,8 @@ public:
 		void				SetTransformEnabled(bool enabled);
 
 		DrawState*			Squash() const;
+		DrawState*			CloneStack() const;
+		bool				TakeOverPlayed(const DrawState* played);
 
 							// additional clipping as requested by client
 		void				SetClippingRegion(const BRegion* region);
@@ -173,6 +175,9 @@ public:
 		void				SetSubPixelPrecise(bool precise);
 		bool				SubPixelPrecise() const
 								{ return fSubPixelPrecise; }
+
+private:
+		void				_CopyClipping(const DrawState& other);
 
 protected:
 		BPoint				fOrigin;

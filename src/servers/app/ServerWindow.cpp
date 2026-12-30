@@ -1851,6 +1851,8 @@ fDesktop->LockSingleWindow();
 
 				fCurrentView->CurrentState()->SetHighColor(color);
 				fWindow->GetDrawingEngine()->SetHighColor(color);
+				if (fCurrentView->Picture() != NULL)
+					fCurrentView->Picture()->WriteSetHighColor(color);
 			}
 			break;
 		}
@@ -1872,6 +1874,8 @@ fDesktop->LockSingleWindow();
 
 				fCurrentView->CurrentState()->SetLowColor(color);
 				fWindow->GetDrawingEngine()->SetLowColor(color);
+				if (fCurrentView->Picture() != NULL)
+					fCurrentView->Picture()->WriteSetLowColor(color);
 			}
 			break;
 		}
@@ -2484,6 +2488,7 @@ fDesktop->LockSingleWindow();
 
 			layer->SetBeginDrawingMode(
 				fCurrentView->CurrentState()->GetDrawingMode());
+			layer->SetBeginState(fCurrentView->CurrentState());
 
 			fCurrentView->SetPicture(layer);
 			break;
