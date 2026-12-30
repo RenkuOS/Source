@@ -41,6 +41,7 @@
 
 #include <AppearanceTheme.h>
 #include <FontPrivate.h>
+#include <InterfacePrivate.h>
 #include <MessengerPrivate.h>
 #include <PrivateScreen.h>
 #include <RosterPrivate.h>
@@ -1243,10 +1244,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 //				fLink.StartMessage(status);
 
 			if (link.Read(cursorData, sizeof(cursorData)) >= B_OK) {
-				cursor = fDesktop->GetCursorManager().CreateCursor(fClientTeam,
-					cursorData);
-				if (cursor == NULL)
-					status = B_NO_MEMORY;
+				if (cursorData[0] != 16 || cursorData[1] != 1
+					|| cursorData[2] >= 16 || cursorData[3] >= 16) {
+					// size, color depth, or hot spot
+					status = B_BAD_VALUE;
+				} else {
+					cursor = fDesktop->GetCursorManager().CreateCursor(
+						fClientTeam, cursorData);
+					if (cursor == NULL)
+						status = B_NO_MEMORY;
+				}
 			}
 
 			if (cursor != NULL) {
@@ -1280,16 +1287,36 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				&& link.Read<int32>(&size) == B_OK
 				&& size > 0) {
 
+				// Up to this size, all positions are exact in a float.
+				const float kMaxSize = 1 << 24;
+
 				BStackOrHeapArray<uint8, 256> byteArray(size);
 				if (!byteArray.IsValid()) {
 					status = B_NO_MEMORY;
+				} else if (!cursorRect.IsValid()
+					|| !(cursorRect.Width() < kMaxSize)
+					|| !(cursorRect.Height() < kMaxSize)
+					|| isnan(hotspot.x) || isnan(hotspot.y)
+					|| bytesPerRow < BPrivate::get_bytes_per_row(colorspace,
+						cursorRect.IntegerWidth() + 1)
+					|| (int64)bytesPerRow * (cursorRect.IntegerHeight() + 1)
+						> size) {
+					status = B_BAD_VALUE;
 				} else if (link.Read(byteArray, size) == B_OK) {
+					// Everything that draws a cursor expects 32 bit pixels.
 					cursor = fDesktop->GetCursorManager().CreateCursor(
-						fClientTeam, cursorRect, colorspace, 0, hotspot);
+						fClientTeam, cursorRect,
+						colorspace == B_RGB32 ? B_RGB32 : B_RGBA32, 0, hotspot);
 					if (cursor == NULL)
 						status = B_NO_MEMORY;
-					else
-						cursor->ImportBits(byteArray, size, bytesPerRow, colorspace);
+					else {
+						status = cursor->ImportBits(byteArray, size,
+							bytesPerRow, colorspace);
+						if (status != B_OK) {
+							fDesktop->GetCursorManager().RemoveCursor(cursor);
+							cursor = NULL;
+						}
+					}
 				}
 			}
 
