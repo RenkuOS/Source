@@ -220,7 +220,8 @@ ServerWindow::~ServerWindow()
 
 	_SetWritesFrontBuffer(false);
 
-	if (!fWindow->IsOffscreenWindow()) {
+	// There is no window if Init() failed.
+	if (fWindow.IsSet() && !fWindow->IsOffscreenWindow()) {
 		fWindowAddedToDesktop = false;
 		fDesktop->RemoveWindow(fWindow.Get());
 	} else {
