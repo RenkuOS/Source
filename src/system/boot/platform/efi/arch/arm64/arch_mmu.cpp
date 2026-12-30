@@ -188,8 +188,8 @@ map_region(addr_t virt_addr, addr_t  phys_addr, size_t size,
 				uint64* page = CurrentRegime.AllocatePage();
 				ttd.SetToTable(page, flags);
 			}
-			sizeMapped = size - map_region(virt_addr, phys_addr, size, level + 1, flags,
-				ttd.Dereference(), allowBlocks);
+			sizeMapped = size - map_region(virt_addr, phys_addr, size,
+				level + 1, flags, ttd.Dereference(), allowBlocks);
 		}
 
 		virt_addr += sizeMapped;
