@@ -931,6 +931,12 @@ BScrollView::_Init(bool horizontal, bool vertical)
 		}
 	}
 
+	if (fTarget != NULL && (Flags() & B_SUPPORTS_LAYOUT) == 0) {
+		// The scroll view may have grown to the scroll bars' minimum
+		// length: the target fills it, as after a font change.
+		targetFrame = _InnerFrame();
+		fTarget->ResizeTo(targetFrame.Size());
+	}
 	_AlignScrollBars(horizontal, vertical, targetFrame);
 
 	fPreviousWidth = uint16(Bounds().Width());
