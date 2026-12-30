@@ -202,26 +202,18 @@ ECMDevice::_Open()
 
 	// reset the device by switching the data interface to the disabled first
 	// interface and then enable it by setting the second actual data interface
-	const usb_configuration_info *config
-		= gUSBModule->get_configuration(fDevice);
-
-	gUSBModule->set_alt_interface(fDevice,
-		&config->interface[fDataInterfaceIndex].alt[0]);
+	_SetAlternate(fDataInterfaceIndex, 0);
 
 	// The control interface comes before the data interface is enabled: the
 	// device may report its link right then, and setting the control interface
 	// afterwards could drop that report.
-	config = gUSBModule->get_configuration(fDevice);
-	gUSBModule->set_alt_interface(fDevice,
-		&config->interface[fControlInterfaceIndex].alt[0]);
+	_SetAlternate(fControlInterfaceIndex, 0);
+	_SetAlternate(fDataInterfaceIndex, 1);
 
-	// update to the changed config
-	config = gUSBModule->get_configuration(fDevice);
-	gUSBModule->set_alt_interface(fDevice,
-		&config->interface[fDataInterfaceIndex].alt[1]);
-
-	// update again
-	config = gUSBModule->get_configuration(fDevice);
+	const usb_configuration_info *config
+		= gUSBModule->get_configuration(fDevice);
+	if (config == NULL)
+		return B_ERROR;
 
 	// Setting an alternate interface replaces the pipes of that interface, so
 	// the notification endpoint found in _SetupDevice() is gone now.
@@ -324,11 +316,7 @@ ECMDevice::Close()
 
 	// put the device into non-connected mode again by switching the data
 	// interface to the disabled alternate
-	const usb_configuration_info *config
-		= gUSBModule->get_configuration(fDevice);
-
-	gUSBModule->set_alt_interface(fDevice,
-		&config->interface[fDataInterfaceIndex].alt[0]);
+	_SetAlternate(fDataInterfaceIndex, 0);
 
 	return B_OK;
 }
@@ -763,6 +751,20 @@ ECMDevice::_CheckNotifications()
 	}
 
 	atomic_add(&fInsideNotify, -1);
+}
+
+
+void
+ECMDevice::_SetAlternate(uint8 interface, uint8 alternate)
+{
+	// each switch changes the configuration, so it is looked up every time; it
+	// is NULL once the device is gone
+	const usb_configuration_info *config
+		= gUSBModule->get_configuration(fDevice);
+	if (config != NULL) {
+		gUSBModule->set_alt_interface(fDevice,
+			&config->interface[interface].alt[alternate]);
+	}
 }
 
 

@@ -48,6 +48,7 @@ static	void				_NotifyCallback(void *cookie, int32 status,
 		bool				_IsOnXHCI();
 		void				_EnableTransfers(bool enable);
 		status_t			_QueueReads();
+		void				_SetAlternate(uint8 interface, uint8 alternate);
 		void				_EnableMulticast();
 		status_t			_ReadMACAddress(usb_device device, uint8 *buffer);
 
