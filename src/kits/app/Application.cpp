@@ -37,6 +37,7 @@
 #include <Window.h>
 
 #include <AppMisc.h>
+#include <ApplicationPrivate.h>
 #include <AppServerLink.h>
 #include <AutoLocker.h>
 #include <BitmapPrivate.h>
@@ -51,6 +52,7 @@
 #include <RosterPrivate.h>
 #include <ServerMemoryAllocator.h>
 #include <ServerProtocol.h>
+#include <ServerReadOnlyMemory.h>
 
 
 using namespace BPrivate;
@@ -64,6 +66,13 @@ BMessenger be_app_messenger;
 pthread_once_t sAppResourcesInitOnce = PTHREAD_ONCE_INIT;
 BResources* BApplication::sAppResources = NULL;
 BObjectList<BLooper> sOnQuitLooperList;
+
+// The read-only memory of the first app_server we were connected to stays, as
+// programs keep pointers into its color map. These are the server's areas of
+// the current one after a restart, and of the one before that.
+static const color_map* sServerColorMap = NULL;
+static area_id sReadOnlyArea = -1;
+static area_id sReplacedReadOnlyArea = -1;
 
 
 enum {
@@ -362,6 +371,9 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	fServerLink = new BPrivate::PortLink(-1, -1);
 	fServerAllocator = NULL;
 	fServerReadOnlyMemory = NULL;
+	sServerColorMap = NULL;
+	sReadOnlyArea = -1;
+	sReplacedReadOnlyArea = -1;
 	fInitialWorkspace = 0;
 	//fDraggedMessage = NULL;
 	fReadyToRunCalled = false;
@@ -1400,6 +1412,11 @@ BApplication::EndRectTracking()
 status_t
 BApplication::_SetupServerAllocator()
 {
+	// After a restart of app_server, bitmaps still use the memory they got from
+	// the old one, so there is one allocator for all.
+	if (fServerAllocator != NULL)
+		return B_OK;
+
 	fServerAllocator = new (std::nothrow) BPrivate::ServerMemoryAllocator();
 	if (fServerAllocator == NULL)
 		return B_NO_MEMORY;
@@ -1489,7 +1506,27 @@ BApplication::_ConnectToServer()
 
 	fServerReadOnlyMemory = base;
 
+	if (sServerColorMap == NULL)
+		sServerColorMap = &((server_read_only_memory*)base)->colormap;
+	else {
+		// Another thread may just be reading a color from the memory we have
+		// replaced, so that is only deleted after the next restart.
+		fServerAllocator->RemoveArea(sReplacedReadOnlyArea);
+		sReplacedReadOnlyArea = sReadOnlyArea;
+		sReadOnlyArea = sharedReadOnlyArea;
+	}
+
 	return B_OK;
+}
+
+
+/*!	Returns the color map, which is the same in each app_server. The pointer
+	stays valid when app_server is restarted.
+*/
+/*static*/ const color_map*
+BApplication::Private::ServerColorMap()
+{
+	return sServerColorMap;
 }
 
 

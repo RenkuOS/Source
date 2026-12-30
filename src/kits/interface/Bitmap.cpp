@@ -1368,6 +1368,7 @@ BBitmap::_ReconnectToAppServer()
 		// Get token
 		link.Read<int32>(&fServerToken);
 
-		link.Read<area_id>(&fServerArea);
+		// The area that follows is app_server's clone of ours. Keep fServerArea:
+		// the ServerMemoryAllocator knows our clone by that.
 	}
 }

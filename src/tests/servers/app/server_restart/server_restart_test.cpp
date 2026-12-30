@@ -26,6 +26,9 @@
 	- \c loopers: many mostly idle windows reconnect, while the main thread
 	  reconnects bitmaps (order of the looper list lock and AppServerLink).
 	- \c mixed: all kinds of requests in several threads.
+	- \c memory: a thread replaces some bitmaps all the time and keeps others,
+	  and checks the pixels of all. Memory that none of them uses must not pile
+	  up with each restart.
 
 	In every second round, the new app_server is killed as well as soon as the
 	first thread has reached it, while the others are still reconnecting.
@@ -54,9 +57,11 @@
 #include <View.h>
 #include <Window.h>
 
+#include <AppServerLink.h>
+
 
 static const char* kKinds[] = {"main", "window", "bitmaps", "pictures",
-	"loopers", "mixed"};
+	"loopers", "mixed", "memory"};
 static const int32 kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
 static const int32 kMaxSlots = 16;
 static const int32 kMaxRounds = 8;
@@ -161,6 +166,99 @@ bitmap_thread(void* _slot)
 				memset(bitmap.Bits(), 0x55, bitmap.BitsLength());
 		}
 		end_request(slot, success);
+	}
+	return B_OK;
+}
+
+
+static bool
+has_pattern(const BBitmap* bitmap, uint8 pattern)
+{
+	const uint8* bits = (const uint8*)bitmap->Bits();
+	for (int32 i = 0; i < bitmap->BitsLength(); i++) {
+		if (bits[i] != pattern)
+			return false;
+	}
+	return true;
+}
+
+
+//!	Counts the areas shared with app_server that belong to none of the bitmaps.
+static int32
+count_other_areas(BBitmap** bitmaps, int32 bitmapCount)
+{
+	// The main thread must not reconnect meanwhile.
+	BPrivate::AppServerLink lockLink;
+
+	int32 count = 0;
+	area_info info;
+	ssize_t cookie = 0;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+		if (strcmp(info.name, "server_memory") != 0
+			&& strcmp(info.name, "server read-only memory") != 0) {
+			continue;
+		}
+		int32 i = 0;
+		while (i < bitmapCount
+			&& (bitmaps[i] == NULL || bitmaps[i]->Area() != info.area)) {
+			i++;
+		}
+		if (i == bitmapCount)
+			count++;
+	}
+	return count;
+}
+
+
+static status_t
+memory_thread(void* _slot)
+{
+	// The first half is kept, the others are replaced in turn. They share areas.
+	static const int32 kCount = 16;
+	// The colors of the first app_server, the current one, and the one before
+	static const int32 kMaxOtherAreas = 3;
+
+	Slot* slot = (Slot*)_slot;
+	BBitmap* bitmaps[kCount];
+	for (int32 i = 0; i < kCount; i++) {
+		bitmaps[i] = new BBitmap(BRect(0, 0, 15, 15), B_RGB32);
+		if (bitmaps[i]->InitCheck() != B_OK)
+			exit(1);
+		memset(bitmaps[i]->Bits(), i + 1, bitmaps[i]->BitsLength());
+	}
+
+	bool reported = false;
+	for (int32 next = kCount / 2; true;
+			next = next + 1 < kCount ? next + 1 : kCount / 2) {
+		begin_request(slot);
+		delete bitmaps[next];
+		bitmaps[next] = new BBitmap(BRect(0, 0, 15, 15), B_RGB32);
+		bool success = bitmaps[next]->InitCheck() == B_OK;
+		if (success)
+			memset(bitmaps[next]->Bits(), next + 1, bitmaps[next]->BitsLength());
+		else {
+			delete bitmaps[next];
+			bitmaps[next] = NULL;
+		}
+
+		bool intact = true;
+		for (int32 i = 0; i < kCount; i++) {
+			if (bitmaps[i] != NULL && !has_pattern(bitmaps[i], i + 1))
+				intact = false;
+		}
+		const int32 otherAreas = count_other_areas(bitmaps, kCount);
+		if (!intact || otherAreas > kMaxOtherAreas) {
+			success = false;
+			if (!reported) {
+				printf("memory: bitmaps %s, %d areas that none of them uses "
+					"(at most %d)\n", intact ? "intact" : "damaged",
+					(int)otherAreas, (int)kMaxOtherAreas);
+				fflush(stdout);
+				reported = true;
+			}
+		}
+		end_request(slot, success);
+		snooze(500);
 	}
 	return B_OK;
 }
@@ -333,6 +431,8 @@ run_child(const char* kind, area_id sharedArea, int32 index, team_id parent)
 		start_thread(picture_thread, "pictures");
 	if (mixed)
 		start_thread(string_width_thread, "string widths");
+	if (strcmp(kind, "memory") == 0)
+		start_thread(memory_thread, "replace bitmaps");
 
 	const int32 windows = loopers ? 12 : mixed ? 3
 		: strcmp(kind, "window") == 0 ? 1 : 0;

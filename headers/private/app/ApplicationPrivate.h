@@ -10,6 +10,7 @@
 
 
 #include <Application.h>
+#include <GraphicsDefs.h>
 
 struct server_read_only_memory;
 
@@ -24,6 +25,8 @@ class BApplication::Private {
 		
 		static inline server_read_only_memory* ServerReadOnlyMemory()
 			{ return (server_read_only_memory*)be_app->fServerReadOnlyMemory; }
+
+		static const color_map* ServerColorMap();
 };
 
 #endif	// _APPLICATION_PRIVATE_H
