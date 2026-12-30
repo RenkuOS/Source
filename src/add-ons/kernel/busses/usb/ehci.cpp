@@ -598,8 +598,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// Create the isochronous finisher service thread
-	// Above the real-time threads of media applications (audio runs at up
-	// to 115, MIDI at 120), as xHCI's finisher: this thread runs the
+	// At the priority of xHCI's isochronous finisher: this thread runs the
 	// completions that queue the next isochronous transfers (streams
 	// requeue from their callback), and while it waits the endpoint has
 	// holes of several milliseconds that a camera fills with lost data.
@@ -2582,18 +2581,32 @@ EHCI::FinishIsochronousTransfers()
 		if (fStopThreads)
 			return;
 
+		// One pass handles everything that has completed until now. Take the
+		// other wakeups, too, before the frame index is read: a transfer that
+		// completes later releases the semaphore again.
+		int32 semCount = 0;
+		get_sem_count(fFinishIsochronousTransfersSem, &semCount);
+		if (semCount > 0) {
+			acquire_sem_etc(fFinishIsochronousTransfersSem, semCount,
+				B_RELATIVE_TIMEOUT, 0);
+		}
+
 		uint32 frame = (ReadOpReg(EHCI_FRINDEX) / 8 )
 			& (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
 		// Walk up to and including the frame the controller is in now: the
 		// interrupt may arrive before it has left the frame that completed.
 		uint32 endFrame = (frame + 1) & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
+		// Resume where the last pass stopped. If that is more than half of the
+		// list behind (the thread was held up, or the stream stopped a while
+		// ago), it can't be told from a frame ahead. Then start a few frames
+		// behind the controller, enough for the transfer that woke us up. What
+		// is left in the frames before is found when the walk comes to them
+		// again, one round of the list later.
 		uint32 currentFrame = (frame + EHCI_VFRAMELIST_ENTRIES_COUNT - 5)
 			& (EHCI_VFRAMELIST_ENTRIES_COUNT - 1);
 		if (nextFrame < EHCI_VFRAMELIST_ENTRIES_COUNT
 			&& ((endFrame - nextFrame) & (EHCI_VFRAMELIST_ENTRIES_COUNT - 1))
 				<= EHCI_VFRAMELIST_ENTRIES_COUNT / 2) {
-			// Resume. Far behind (the thread was held up, or the stream
-			// stopped a while ago) start close to the controller instead.
 			currentFrame = nextFrame;
 		}
 		uint32 loop = 0;
