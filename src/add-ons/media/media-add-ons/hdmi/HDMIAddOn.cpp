@@ -57,6 +57,9 @@ static const char* kModeValues[] = { NULL, "preferred", "720p" };
 static const uint32 kDefaultWidth = 640;
 static const uint32 kDefaultHeight = 480;
 
+// a frame shows from the next vertical blank
+static const bigtime_t kLatency = 20000;
+
 
 static bool
 is_valid_size(uint32 width, uint32 height)
@@ -297,6 +300,7 @@ HDMINode::NodeRegistered()
 
 	_UpdateWeb();
 	SetPriority(B_DISPLAY_PRIORITY);
+	SetEventLatency(kLatency);
 	Run();
 }
 
@@ -409,8 +413,7 @@ HDMINode::GetLatencyFor(const media_destination& destination,
 {
 	if (destination != fInput.destination)
 		return B_MEDIA_BAD_DESTINATION;
-	// the frame shows from the next vertical blank
-	*_latency = 20000;
+	*_latency = kLatency;
 	*_timeSource = TimeSource()->ID();
 	return B_OK;
 }
@@ -423,6 +426,8 @@ HDMINode::Connected(const media_source& source,
 {
 	if (destination != fInput.destination)
 		return B_MEDIA_BAD_DESTINATION;
+	if (fInput.source != media_source::null)
+		return B_MEDIA_ALREADY_CONNECTED;
 
 	status_t status = _CreateBuffers(format);
 	if (status != B_OK)
