@@ -23,7 +23,9 @@ struct node_ref;
 
 // font areas should be less than 20MB
 #define MAX_FONT_DATA_SIZE_BYTES	20 * 1024 * 1024
-#define MAX_USER_FONTS				128
+// Counted in families. A web page may load a hundred parts of a single CJK font,
+// each of which gets its own family.
+#define MAX_USER_FONTS				512
 
 /*!
 	\class AppFontManager AppFontManager.h

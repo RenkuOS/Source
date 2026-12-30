@@ -1680,7 +1680,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			AutoLocker< ::FontManager> fontLock(fAppFontManager);
 
-			if (fAppFontManager->CountFamilies() > MAX_USER_FONTS) {
+			if (fAppFontManager->CountFamilies() >= MAX_USER_FONTS) {
 				fLink.StartMessage(B_NOT_ALLOWED);
 				fLink.Flush();
 				break;
@@ -1736,7 +1736,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			AutoLocker< ::FontManager> fontLock(fAppFontManager);
 
-			if (fAppFontManager->CountFamilies() > MAX_USER_FONTS) {
+			if (fAppFontManager->CountFamilies() >= MAX_USER_FONTS) {
 				fLink.StartMessage(B_NOT_ALLOWED);
 				fLink.Flush();
 				break;
