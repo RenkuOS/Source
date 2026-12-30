@@ -1368,7 +1368,7 @@ Desktop::StoreWorkspaceConfiguration(int32 index)
 }
 
 
-/*!	Sets the scale of a workspace, or with  workspace -1 the system's,
+/*!	Sets the scale of a workspace, or with \a workspace -1 the system's,
 	which every workspace then uses: workspaces lose their own scales, as
 	they lose their own screen modes when Screen applies one to all.
 	A workspace's scale of 0 makes it use the system's again.
@@ -1387,7 +1387,8 @@ Desktop::SetUIScale(int32 workspace, float scale)
 					StoreWorkspaceConfiguration(i);
 				}
 			}
-		} else if (workspace < settings.WorkspacesCount()) {
+		} else if (workspace < kMaxWorkspaces) {
+			// also a hidden workspace, so that Screen can revert its scale
 			fWorkspaces[workspace].SetUIScale(scale);
 			StoreWorkspaceConfiguration(workspace);
 		} else
@@ -1399,7 +1400,7 @@ Desktop::SetUIScale(int32 workspace, float scale)
 
 
 /*!	Returns the scale of a workspace, 0 if it uses the system's, or with
-	 workspace -1 the system's.
+	\a workspace -1 the system's.
 */
 float
 Desktop::UIScale(int32 workspace)
@@ -4795,9 +4796,6 @@ Desktop::_SetCurrentWorkspaceConfiguration()
 }
 
 
-/*!	Changes the current workspace to the one specified by \a index.
-	You must hold the all window lock when calling this method.
-*/
 /*!	Applies the current workspace's scale, or the system's, and tells the
 	applications when that changes the scale in use.
 	You must not hold any window lock when calling this method.
@@ -4822,6 +4820,9 @@ Desktop::_UpdateUIScale()
 }
 
 
+/*!	Changes the current workspace to the one specified by \a index.
+	You must hold the all window lock when calling this method.
+*/
 void
 Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 {

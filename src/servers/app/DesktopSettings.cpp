@@ -747,7 +747,7 @@ DesktopSettingsPrivate::SetSystemUIScale(float scale)
 }
 
 
-/*!	Makes  scale the one in use, which may be a workspace's own, without
+/*!	Makes \a scale the one in use, which may be a workspace's own, without
 	saving it. Returns whether it changed.
 */
 bool
