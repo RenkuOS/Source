@@ -49,6 +49,7 @@
 #include <ServerReadOnlyMemory.h>
 #include <ViewPrivate.h>
 #include <WindowInfo.h>
+#include <WindowTransformSolver.h>
 #include <driver_settings.h>
 #include <syscalls.h>
 
@@ -2151,7 +2152,10 @@ Desktop::RemoveWindow(Window *window)
 
 	// The Window object is about to be destroyed. Drop every Desktop pointer
 	// that still names it so SetFocusWindow() cannot dereference a stale
-	// fFocus (Haiku #19134).
+	// fFocus (Haiku #19134), and detach any active compositor transform while
+	// fWindowLock is still held for writing.
+	if (fCompositor.IsSet())
+		fCompositor->ForgetWindowTransform(window);
 	if (fFocus == window) {
 		fFocus = NULL;
 		SetFocusWindow();
@@ -2275,6 +2279,8 @@ Desktop::SetWindowFeel(Window* window, window_feel newFeel)
 	bool wasNormal = window->IsNormal();
 
 	window->SetFeel(newFeel);
+	if (newFeel != B_NORMAL_WINDOW_FEEL && fCompositor.IsSet())
+		fCompositor->ForgetWindowTransform(window);
 
 	// move the window out of or into the subset window list as needed
 	if (window->IsNormal() && !wasNormal)
@@ -3095,6 +3101,57 @@ Desktop::KeepWindowPreviews(bool keep)
 		if (window->IsBufferKept())
 			window->ReleaseBuffer();
 	}
+}
+
+
+status_t
+Desktop::SetWindowTransforms(team_id ownerTeam,
+	const BPrivate::window_transform_spec* specs, int32 count,
+	uint32 durationMs, int32* outAppliedCount)
+{
+	if (outAppliedCount != NULL)
+		*outAppliedCount = 0;
+	if (!fCompositor.IsSet())
+		return B_NOT_SUPPORTED;
+	if (count < 0 || count > BPrivate::kMaxWindowTransforms
+		|| (count > 0 && specs == NULL))
+		return B_BAD_VALUE;
+	for (int32 i = 0; i < count; i++) {
+		if (!BPrivate::ValidateWindowTransformTarget(specs[i].target_frame))
+			return B_BAD_VALUE;
+	}
+
+	AutoReadLocker locker(fWindowLock);
+	Compositor::TransformInput resolved[BPrivate::kMaxWindowTransforms];
+	int32 validCount = 0;
+	if (count > 0) {
+		PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
+		for (int32 i = 0; i < count; i++) {
+			::ServerWindow* serverWindow = NULL;
+			if (BPrivate::gDefaultTokens.GetToken(specs[i].window_token,
+					B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+				|| serverWindow == NULL || serverWindow->Desktop() != this)
+				continue;
+			::Window* window = serverWindow->Window();
+			if (window == NULL || window->Desktop() != this
+				|| window->IsOffscreenWindow()
+				|| window->Feel() != B_NORMAL_WINDOW_FEEL)
+				continue;
+			Compositor::TransformInput& dst = resolved[validCount++];
+			dst.window = window;
+			dst.targetFrame = specs[i].target_frame;
+			dst.alpha = specs[i].alpha;
+			dst.zOrder = specs[i].z_order;
+		}
+	}
+
+	if (durationMs > BPrivate::kMaxWindowTransformDurationMs)
+		durationMs = BPrivate::kMaxWindowTransformDurationMs;
+	fCompositor->SetWindowTransforms(ownerTeam, resolved, validCount,
+		durationMs);
+	if (outAppliedCount != NULL)
+		*outAppliedCount = validCount;
+	return B_OK;
 }
 
 

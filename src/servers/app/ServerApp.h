@@ -165,6 +165,7 @@ private:
 
 			bool				fIsActive;
 			bool				fKeepsWindowPreviews;
+			bool				fHasWindowTransforms;
 
 			BReference<ClientMemoryAllocator> fMemoryAllocator;
 

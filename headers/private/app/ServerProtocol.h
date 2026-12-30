@@ -438,6 +438,13 @@ enum {
 	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
 	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
 };
+// RenkuOS: animate and render normal desktop windows at scaled/repositioned
+// compositor rects (e.g., live Mission Control Exposé / Quick-Zoom).
+// Fixed FourCC outside sequential range so older app_server replies B_ERROR.
+enum {
+	AS_SET_WINDOW_TRANSFORMS	= 'RSzt',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

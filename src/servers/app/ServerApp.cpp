@@ -45,7 +45,9 @@
 #include <PrivateScreen.h>
 #include <RosterPrivate.h>
 #include <ServerProtocol.h>
+#include <WindowInfo.h>
 #include <WindowPrivate.h>
+#include <WindowTransformSolver.h>
 
 #include "AppFontManager.h"
 #include "AppServer.h"
@@ -113,6 +115,7 @@ ServerApp::ServerApp(Desktop* desktop, port_id clientReplyPort,
 	fCursorHideLevel(0),
 	fIsActive(false),
 	fKeepsWindowPreviews(false),
+	fHasWindowTransforms(false),
 	fMemoryAllocator(new (std::nothrow) ClientMemoryAllocator(this), true),
 	fAppFontManager(NULL),
 	fScreenObserver(NULL),
@@ -181,6 +184,8 @@ ServerApp::~ServerApp()
 	fDesktop->RevertScreenModes(fTemporaryDisplayModeChange);
 	if (fKeepsWindowPreviews)
 		fDesktop->KeepWindowPreviews(false);
+	if (fHasWindowTransforms)
+		fDesktop->SetWindowTransforms(fClientTeam, NULL, 0, 0);
 
 	_StopScreenObserver();
 
@@ -4080,6 +4085,44 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 
 			fLink.StartMessage(B_OK);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_SET_WINDOW_TRANSFORMS:
+		{
+			uint32 durationMs = 0;
+			int32 count = 0;
+			status_t status = B_BAD_VALUE;
+			team_info teamInfo;
+			if (get_team_info(fClientTeam, &teamInfo) != B_OK
+				|| (teamInfo.uid != 0 && teamInfo.uid != fDesktop->UserID())) {
+				status = B_PERMISSION_DENIED;
+			} else if (link.Read<uint32>(&durationMs) == B_OK
+				&& link.Read<int32>(&count) == B_OK
+				&& count >= 0 && count <= BPrivate::kMaxWindowTransforms) {
+				BPrivate::window_transform_spec
+					specs[BPrivate::kMaxWindowTransforms];
+				bool readOk = true;
+				for (int32 i = 0; i < count && readOk; i++) {
+					readOk = link.Read<int32>(&specs[i].window_token) == B_OK
+						&& link.Read<BRect>(&specs[i].target_frame) == B_OK
+						&& link.Read<uint8>(&specs[i].alpha) == B_OK
+						&& link.Read<int32>(&specs[i].z_order) == B_OK;
+				}
+				if (readOk) {
+					int32 appliedCount = 0;
+					status = fDesktop->SetWindowTransforms(fClientTeam, specs,
+						count, durationMs, &appliedCount);
+					if (status == B_OK) {
+						if (appliedCount > 0)
+							fHasWindowTransforms = true;
+						else if (durationMs == 0)
+							fHasWindowTransforms = false;
+					}
+				}
+			}
+			fLink.StartMessage(status);
 			fLink.Flush();
 			break;
 		}

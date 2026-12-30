@@ -9,6 +9,7 @@
 #define _WINDOW_INFO_H_
 
 
+#include <Rect.h>
 #include <SupportDefs.h>
 
 
@@ -84,6 +85,21 @@ status_t get_window_preview(int32 windowToken, BBitmap* bitmap,
 // RenkuOS: while this application wants it, hidden windows and windows on
 // other workspaces keep their last picture for get_window_preview().
 status_t keep_window_previews(bool keep);
+
+// RenkuOS: compositor-native live window zoom/repositioning transform.
+struct window_transform_spec {
+	int32	window_token;
+	BRect	target_frame;
+	uint8	alpha;
+	uint8	_reserved[3];
+	int32	z_order;
+};
+
+// RenkuOS: smoothly animate and render normal desktop windows at scaled
+// compositor target frames without resizing or redrawing them. Passing
+// count == 0 restores all transforms owned by the calling team over durationMs.
+status_t set_window_transforms(const window_transform_spec* specs,
+	int32 count, uint32 durationMs = 0);
 
 }	// namespace BPrivate
 
