@@ -320,8 +320,10 @@ RemoteMessage::Read(T& value)
 		return B_NO_INIT;
 
 	int32 readSize = fSource->Read(&value, sizeof(T));
-	if (readSize < 0)
+	if (readSize < 0) {
+		fDataLeft = 0;
 		return readSize;
+	}
 
 	if (readSize != sizeof(T))
 		return B_ERROR;

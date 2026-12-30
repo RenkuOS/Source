@@ -122,6 +122,7 @@ static	status_t					_NewConnectionCallback(void *cookie,
 		ObjectDeleter<StreamingRingBuffer>
 									fReceiveBuffer;
 
+		ObjectDeleter<BNetEndpoint>	fSendEndpoint;
 		ObjectDeleter<NetSender>	fSender;
 		ObjectDeleter<NetReceiver>	fReceiver;
 

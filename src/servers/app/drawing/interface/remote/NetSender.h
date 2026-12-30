@@ -20,6 +20,8 @@ public:
 									StreamingRingBuffer *source);
 								~NetSender();
 
+		void					Stop();
+
 private:
 static	int32					_NetworkSenderEntry(void *data);
 		status_t				_NetworkSender();
