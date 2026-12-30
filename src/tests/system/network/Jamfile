@@ -8,6 +8,8 @@ SimpleTest socket_bind_race_test : socket_bind_race_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_reuseaddr_rebind_test : tcp_reuseaddr_rebind_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_bind_connected_test : udp_bind_connected_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_disconnect_test : udp_disconnect_test.c

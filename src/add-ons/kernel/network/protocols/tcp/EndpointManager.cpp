@@ -460,8 +460,18 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 				if ((endpoint->socket->options & SO_REUSEADDR) == 0)
 					return EADDRINUSE;
 
-				if (userState != TIME_WAIT && userState != CLOSED)
+				// A listener always holds the address. A connection that is
+				// open or closing gives it up only if its socket has
+				// SO_REUSEADDR as well, as on Linux: a server that sets it
+				// can bind its port again after a client's connection, or
+				// while one is still going, but nobody can take the port of
+				// a socket that didn't ask for this.
+				if (userState == LISTEN)
 					return EADDRINUSE;
+				if (userState != TIME_WAIT && userState != CLOSED
+					&& (user->socket->options & SO_REUSEADDR) == 0) {
+					return EADDRINUSE;
+				}
 			}
 		}
 	} while (retry-- > 0);
