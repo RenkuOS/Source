@@ -5652,6 +5652,25 @@ vm_unwire_page(VMPageWiringInfo* info)
 }
 
 
+/*!	Returns whether the given range is in the direct mapping of the physical
+	memory, for architectures that have it outside of the kernel address space.
+	There is no area for it, but it is always mapped and never paged out, so it
+	needs no locking.
+	vm_get_physical_page() returns such addresses, and buffers of I/O requests
+	can end up in lock_memory_etc() and get_memory_map_etc() with them.
+*/
+static inline bool
+is_physical_map_range(addr_t address, size_t size)
+{
+#if defined(KERNEL_PMAP_BASE) && KERNEL_PMAP_BASE > KERNEL_TOP
+	return address >= KERNEL_PMAP_BASE && size <= KERNEL_PMAP_SIZE
+		&& address - KERNEL_PMAP_BASE <= KERNEL_PMAP_SIZE - size;
+#else
+	return false;
+#endif
+}
+
+
 /*!	Wires down the given address range in the specified team's address space.
 
 	If successful the function
@@ -5681,6 +5700,9 @@ vm_unwire_page(VMPageWiringInfo* info)
 status_t
 lock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 {
+	if (is_physical_map_range((addr_t)address, numBytes))
+		return B_OK;
+
 	addr_t lockBaseAddress = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
 	addr_t lockEndAddress = ROUNDUP((addr_t)address + numBytes, B_PAGE_SIZE);
 
@@ -5860,6 +5882,9 @@ lock_memory(void* address, size_t numBytes, uint32 flags)
 status_t
 unlock_memory_etc(team_id team, void* address, size_t numBytes, uint32 flags)
 {
+	if (is_physical_map_range((addr_t)address, numBytes))
+		return B_OK;
+
 	addr_t lockBaseAddress = ROUNDDOWN((addr_t)address, B_PAGE_SIZE);
 	addr_t lockEndAddress = ROUNDUP((addr_t)address + numBytes, B_PAGE_SIZE);
 
@@ -6016,6 +6041,15 @@ get_memory_map_etc(team_id team, const void* address, size_t numBytes,
 
 	addr_t virtualAddress = (addr_t)address;
 	addr_t pageOffset = virtualAddress % B_PAGE_SIZE;
+
+#ifdef KERNEL_PMAP_BASE
+	if (is_physical_map_range(virtualAddress, numBytes)) {
+		table[0].address = virtualAddress - KERNEL_PMAP_BASE;
+		table[0].size = numBytes;
+		*_numEntries = 1;
+		return B_OK;
+	}
+#endif
 
 	// get the address space
 	VMAddressSpace* addressSpace;
