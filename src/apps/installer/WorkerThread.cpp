@@ -345,8 +345,11 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 		loaderDest.Unset();
 		if (err == B_OK)
 			BEntry(&destDir, archLoader).Remove();
-		if (rename)
-			existingEntry.Rename(archLoader);
+		if (rename && existingEntry.Rename(archLoader) != B_OK) {
+			errText.SetTo(B_TRANSLATE("Failed to copy EFI loader to selected partition! The "
+				"computer may not start, as the existing loader is now named \"%name%\"."));
+			errText.ReplaceFirst("%name%", archLoaderBackup);
+		}
 	}
 
 	delete[] buffer;
