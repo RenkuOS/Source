@@ -13,6 +13,7 @@
 
 
 class CheckVisitor;
+class DeviceOpener;
 class Journal;
 class Inode;
 class Query;
@@ -157,7 +158,8 @@ public:
 			DoublyLinkedListLink<Volume> fMountedLink;
 
 private:
-			status_t		_MountFailed(status_t status);
+			status_t		_MountFailed(DeviceOpener& opener,
+								status_t status);
 			status_t		_EraseUnusedBootBlock();
 
 protected:
