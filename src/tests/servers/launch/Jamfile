@@ -17,12 +17,15 @@ UnitTestLib liblaunch_daemontest.so :
 	SettingsParserTest.cpp
 	ConditionsTest.cpp
 	UtilityTest.cpp
+	WatcherTest.cpp
 
 	# from the launch_daemon
+	FileWatcher.cpp
 	NetworkWatcher.cpp
 	SettingsParser.cpp
 	Conditions.cpp
 	Utility.cpp
+	VolumeWatcher.cpp
 
 	: be network bnetapi shared [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
