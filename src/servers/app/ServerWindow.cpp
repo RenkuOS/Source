@@ -144,6 +144,8 @@ static profile sRedrawProcessingTime;
 //static profile sNextMessageTime;
 #endif
 
+static const bigtime_t kUpdateResendDelay = 50000;
+
 
 //	#pragma mark -
 
@@ -4333,8 +4335,20 @@ ServerWindow::_MessageLooper()
 		//STRACE(("info: ServerWindow::MonitorWin listening on port %ld.\n",
 		//	fMessagePort));
 
+		// The client gets an _UPDATE_ its port had no room for later, even if
+		// nothing else wakes us up.
+		bool resendUpdate = fWindow->IsUpdateUnsent();
+
 		int32 code;
-		status_t status = receiver.GetNextMessage(code);
+		status_t status = receiver.GetNextMessage(code,
+			resendUpdate ? kUpdateResendDelay : B_INFINITE_TIMEOUT);
+		if (resendUpdate) {
+			atomic_add(&fRedrawRequested, 1);
+			if (status == B_TIMED_OUT) {
+				code = AS_REDRAW;
+				status = B_OK;
+			}
+		}
 		if (status != B_OK) {
 			// that shouldn't happen, it's our port
 			printf("Someone deleted our message port!\n");

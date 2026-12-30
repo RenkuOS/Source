@@ -237,6 +237,9 @@ public:
 
 			bool				NeedsUpdate() const
 									{ return fUpdateRequested; }
+			// The client's port was full, RedrawDirtyRegion() tries again.
+			bool				IsUpdateUnsent()
+									{ return atomic_get(&fUpdateUnsent) != 0; }
 
 			DrawingEngine*		GetDrawingEngine() const
 									{ return fDrawingEngine.Get(); }
@@ -552,6 +555,8 @@ private:
 			// one: kUpdateWaiting until frame fUpdateFrame, then kUpdateDue.
 			int32				fDeferredUpdate;
 			uint32				fUpdateFrame;
+			// see IsUpdateUnsent()
+			int32				fUpdateUnsent;
 			// See CompositeContentRegion().
 			BRegion				fCompositeContentRegion;
 };
