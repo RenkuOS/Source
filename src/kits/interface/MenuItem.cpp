@@ -431,6 +431,8 @@ BMenuItem::DrawContent()
 
 	if (fSuper->AreTriggersEnabled() && fTriggerIndex != -1) {
 		float escapements[fTriggerIndex + 1];
+		// GetEscapements() leaves it alone when it fails
+		memset(escapements, 0, sizeof(float) * (fTriggerIndex + 1));
 		BFont font;
 		fSuper->GetFont(&font);
 

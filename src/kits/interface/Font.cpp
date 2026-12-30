@@ -1003,6 +1003,8 @@ BFont::GetTruncatedStrings(const char* stringArray[], int32 numStrings,
 
 			// get the escapement of each glyph in font units
 			float* escapementArray = new float[numChars];
+			// GetEscapements() leaves it alone when it fails
+			memset(escapementArray, 0, sizeof(float) * numChars);
 			GetEscapements(stringArray[i], numChars, NULL, escapementArray);
 
 			truncate_string(resultArray[i], mode, width, escapementArray,
