@@ -43,13 +43,15 @@ static int
 connect_pair(int* _connecting, int* _accepted)
 {
 	struct sockaddr_in address;
+	socklen_t length = sizeof(address);
+	int server;
+
 	memset(&address, 0, sizeof(address));
 	address.sin_len = sizeof(address);
 	address.sin_family = AF_INET;
 	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	socklen_t length = sizeof(address);
 
-	int server = socket(AF_INET, SOCK_STREAM, 0);
+	server = socket(AF_INET, SOCK_STREAM, 0);
 	if (server < 0 || bind(server, (struct sockaddr*)&address, length) != 0
 		|| listen(server, 1) != 0
 		|| getsockname(server, (struct sockaddr*)&address, &length) != 0) {
@@ -80,6 +82,7 @@ static void
 run(const char* side, int reader, int writer)
 {
 	char buffer[16];
+	ssize_t bytes;
 
 	errno = 0;
 	check(recv(reader, buffer, sizeof(buffer), MSG_DONTWAIT) == -1
@@ -91,7 +94,7 @@ run(const char* side, int reader, int writer)
 		side, "three bytes arrive, then reading is shut down");
 
 	errno = 0;
-	ssize_t bytes = recv(reader, buffer, sizeof(buffer), MSG_DONTWAIT);
+	bytes = recv(reader, buffer, sizeof(buffer), MSG_DONTWAIT);
 	check(bytes == 3 && memcmp(buffer, "abc", 3) == 0,
 		side, "MSG_DONTWAIT still reads what was queued");
 
