@@ -348,7 +348,6 @@ enum dcache_op {
 	DCACHE_INVALIDATE,
 		// drop lines: the controller wrote, the CPU will read. Discards
 		// dirty data, so only for buffers the CPU never writes (RX).
-	DCACHE_CLEAN_INVALIDATE,
 };
 
 
@@ -368,10 +367,8 @@ sync_dcache(const void* address, size_t size, dcache_op op)
 	for (addr_t p = (addr_t)address & ~(line - 1); p < end; p += line) {
 		if (op == DCACHE_CLEAN)
 			asm volatile("dc cvac, %0" : : "r"(p) : "memory");
-		else if (op == DCACHE_INVALIDATE)
-			asm volatile("dc ivac, %0" : : "r"(p) : "memory");
 		else
-			asm volatile("dc civac, %0" : : "r"(p) : "memory");
+			asm volatile("dc ivac, %0" : : "r"(p) : "memory");
 	}
 	asm volatile("dsb sy" : : : "memory");
 #endif	// the BCM2711 is arm64 only, so is this driver's package
@@ -403,6 +400,12 @@ dma_read_barrier()
 static status_t
 genet_alloc_buffers(genet_info* info)
 {
+#ifndef __aarch64__
+	// sync_dcache() does nothing here, so the cacheable buffers would
+	// silently corrupt frames.
+	return B_NOT_SUPPORTED;
+#endif
+
 	size_t size = 2 * kDescCount * kBufferSize;
 	void* address;
 	info->bufferArea = create_area("genet buffers", &address,
@@ -421,9 +424,11 @@ genet_alloc_buffers(genet_info* info)
 	// The buffers stay cacheable; the data path keeps them coherent with
 	// sync_dcache(). Each one is kBufferSize aligned, so a line never spans
 	// two buffers. The CPU never writes an RX buffer after this, which is
-	// what makes invalidating them without a write-back safe.
+	// what makes invalidating them without a write-back safe. Cleaning is
+	// enough here: no dirty line is left to be evicted over a received frame,
+	// and genet_receive() drops the clean ones before it reads.
 	memset(address, 0, size);
-	sync_dcache(address, size, DCACHE_CLEAN_INVALIDATE);
+	sync_dcache(address, size, DCACHE_CLEAN);
 
 	info->rxBuffers = (uint8*)address;
 	info->txBuffers = (uint8*)address + kDescCount * kBufferSize;
@@ -790,9 +795,11 @@ genet_enable(genet_info* info)
 
 /*!	Clears and unmasks \a irq before a reader or writer goes to sleep.
 	Call it after adding the entry to the condition variable, and check the
-	ring index again afterwards: genet_interrupt() masks the source again
-	before it notifies, so a re-mask after this point always wakes the
-	caller, and anything that completed before it is seen by the re-check.
+	ring index again afterwards: genet_interrupt() makes sure that its mask
+	has reached the controller before it notifies, so either it finds the
+	entry and wakes the caller, or its mask came before this unmask. Anything
+	that completed before the unmask is seen by the re-check, which needs no
+	read-back of its own: accesses to the registers stay in program order.
 */
 static inline void
 genet_unmask_interrupt(genet_info* info, uint32 irq)
@@ -816,6 +823,12 @@ genet_interrupt(void* data)
 	// has room; they unmask them again before they wait (see
 	// genet_unmask_interrupt()).
 	genet_write(info, INTRL2_CPU_SET_MASK, status);
+	// The write is posted: read back so that it has reached the controller
+	// before NotifyAll(). Otherwise it could land after the unmask of a
+	// waiter on another CPU that NotifyAll() did not see yet, and leave that
+	// waiter asleep with its interrupt masked.
+	genet_read(info, INTRL2_CPU_STAT_MASK);
+	dma_read_barrier();
 
 	if ((status & IRQ_RXDMA_DONE) != 0)
 		info->rxCondition.NotifyAll();
@@ -892,6 +905,9 @@ retry:
 			result = B_NO_MEMORY;
 		}
 	}
+
+	// Finish reading the buffer before the controller may refill it.
+	dma_read_barrier();
 
 	info->rxConsumer = (info->rxConsumer + 1) & kProdConsMask;
 	genet_write(info, RX_CONS_INDEX(kDefaultQueue), info->rxConsumer);
