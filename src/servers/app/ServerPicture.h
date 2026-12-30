@@ -52,7 +52,7 @@ public:
 
 			void				SyncState(Canvas* canvas);
 			void				WriteFontState(const ServerFont& font,
-									uint16 mask);
+									float unscaledSize, uint16 mask);
 
 			void				Play(Canvas* target);
 

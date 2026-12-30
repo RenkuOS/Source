@@ -3532,7 +3532,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			fWindow->GetDrawingEngine()->SetFont(
 				fCurrentView->CurrentState());
 
-			picture->WriteFontState(fCurrentView->CurrentState()->Font(), mask);
+			picture->WriteFontState(fCurrentView->CurrentState()->Font(),
+				fCurrentView->CurrentState()->UnscaledFontSize(), mask);
 			break;
 		}
 

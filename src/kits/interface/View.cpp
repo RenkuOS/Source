@@ -4678,6 +4678,9 @@ BView::BeginPicture(BPicture* picture)
 		&& picture && picture->fUsurped == NULL) {
 		picture->Usurp(fCurrentPicture);
 		fCurrentPicture = picture;
+		// app_server only records the pattern, and doesn't set that of the view:
+		// send it again in the picture, and after it
+		fState->valid_flags &= ~B_VIEW_PATTERN_BIT;
 
 		fOwner->fLink->StartMessage(AS_VIEW_BEGIN_PICTURE);
 	}
@@ -4698,6 +4701,7 @@ BView::AppendToPicture(BPicture* picture)
 			picture->SetToken(-1);
 			picture->Usurp(fCurrentPicture);
 			fCurrentPicture = picture;
+			fState->valid_flags &= ~B_VIEW_PATTERN_BIT;
 			fOwner->fLink->StartMessage(AS_VIEW_APPEND_TO_PICTURE);
 			fOwner->fLink->Attach<int32>(token);
 		}
@@ -4711,6 +4715,7 @@ BView::EndPicture()
 	if (_CheckOwnerLockAndSwitchCurrent() && fCurrentPicture) {
 		int32 token;
 
+		fState->valid_flags &= ~B_VIEW_PATTERN_BIT;
 		fOwner->fLink->StartMessage(AS_VIEW_END_PICTURE);
 
 		int32 code;
