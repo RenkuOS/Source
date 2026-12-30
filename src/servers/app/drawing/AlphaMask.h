@@ -57,6 +57,9 @@ public:
 			uint8				OutsideOpacity() const
 								{ return fOutsideOpacity; }
 
+			bool				HasShape(const shape_data& shape,
+									bool inverse) const;
+
 protected:
 			ServerBitmap*		_CreateTemporaryBitmap(BRect bounds) const;
 			void				_Generate();
@@ -64,11 +67,14 @@ protected:
 			const IntRect&		_PreviousMaskBounds() const;
 	virtual	void				_AddToCache() = 0;
 			void				_SetOutsideOpacity();
+			bool				_IsChainFull() const;
 
 private:
 	virtual	ServerBitmap*		_RenderSource(const IntRect& canvasBounds) = 0;
  	virtual	IntPoint			_Offset() = 0;
+	virtual	bool				_IsShape(const shape_data& shape) const;
 
+			void				_DropPreviousMask();
 			bool				_PreviousMaskChanged() const;
 			void				_AttachMaskToBuffer();
 
@@ -193,6 +199,7 @@ public:
 
 private:
 	virtual void				_AddToCache();
+	virtual	bool				_IsShape(const shape_data& shape) const;
 
 private:
 	friend class AlphaMaskCache;
