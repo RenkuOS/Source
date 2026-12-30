@@ -31,6 +31,7 @@
 #include <Shape.h>
 #include <ShapePrivate.h>
 
+#include <AutoDeleter.h>
 #include <StackOrHeapArray.h>
 
 #include "link_message.h"
@@ -529,6 +530,8 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 {
 	GTRACE(("LinkReceiver::ReadGradient\n"));
 
+	*_gradient = NULL;
+
 	BGradient::Type gradientType;
 	int32 colorsCount;
 	Read(&gradientType, sizeof(BGradient::Type));
@@ -540,7 +543,7 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 	if (!gradient)
 		return B_NO_MEMORY;
 
-	*_gradient = gradient;
+	ObjectDeleter<BGradient> gradientDeleter(gradient);
 
 	if (colorsCount > 0) {
 		BGradient::ColorStop stop;
@@ -564,7 +567,7 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 				return status;
 			linear->SetStart(start);
 			linear->SetEnd(end);
-			return B_OK;
+			break;
 		}
 		case BGradient::TYPE_RADIAL:
 		{
@@ -577,7 +580,7 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 				return status;
 			radial->SetCenter(center);
 			radial->SetRadius(radius);
-			return B_OK;
+			break;
 		}
 		case BGradient::TYPE_RADIAL_FOCUS:
 		{
@@ -594,7 +597,7 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 			radialFocus->SetCenter(center);
 			radialFocus->SetFocal(focal);
 			radialFocus->SetRadius(radius);
-			return B_OK;
+			break;
 		}
 		case BGradient::TYPE_DIAMOND:
 		{
@@ -604,7 +607,7 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 			if ((status = Read(&center, sizeof(BPoint))) != B_OK)
 				return status;
 			diamond->SetCenter(center);
-			return B_OK;
+			break;
 		}
 		case BGradient::TYPE_CONIC:
 		{
@@ -617,16 +620,17 @@ LinkReceiver::ReadGradient(BGradient** _gradient)
 				return status;
 			conic->SetCenter(center);
 			conic->SetAngle(angle);
-			return B_OK;
+			break;
 		}
 		case BGradient::TYPE_NONE:
 		{
 			GTRACE(("LinkReceiver::ReadGradient> type == TYPE_NONE\n"));
-			break;
+			return B_ERROR;
 		}
 	}
 
-	return B_ERROR;
+	*_gradient = gradientDeleter.Detach();
+	return B_OK;
 }
 
 
