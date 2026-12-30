@@ -9,6 +9,7 @@
 
 #include "Workspace.h"
 
+#include <algorithm>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,12 +48,30 @@ Workspace::Private::SetColor(const rgb_color& color)
 }
 
 
+/*!	Sets the scale this workspace uses instead of the system's, or 0 to use
+	the system's. A scale under 100%, or one that isn't a number, counts
+	as 0.
+*/
+void
+Workspace::Private::SetUIScale(float scale)
+{
+	if (!(scale >= kMinUIScale))
+		fUIScale = 0.0f;
+	else
+		fUIScale = std::min(scale, kMaxUIScale);
+}
+
+
 void
 Workspace::Private::RestoreConfiguration(const BMessage& settings)
 {
 	rgb_color color;
 	if (settings.FindInt32("color", (int32 *)&color) == B_OK)
 		fColor = color;
+
+	float scale;
+	if (settings.FindFloat("ui scale", &scale) == B_OK)
+		SetUIScale(scale);
 
 	fStoredScreenConfiguration.Restore(settings);
 	fCurrentScreenConfiguration.Restore(BMessage());
@@ -66,6 +85,8 @@ Workspace::Private::StoreConfiguration(BMessage& settings)
 {
 	fStoredScreenConfiguration.Store(settings);
 	settings.AddInt32("color", *(int32 *)&fColor);
+	if (fUIScale > 0.0f)
+		settings.AddFloat("ui scale", fUIScale);
 }
 
 
@@ -73,6 +94,7 @@ void
 Workspace::Private::_SetDefaults()
 {
 	fColor = kDefaultColor;
+	fUIScale = 0.0f;
 }
 
 

@@ -276,6 +276,39 @@ set_workspaces_layout(uint32 columns, uint32 rows)
 }
 
 
+/*!	Returns the scale of \a workspace, 1.0 = 100%, or 0 if it uses the
+	system's. With \a workspace -1, returns the system's scale.
+*/
+float
+get_workspace_ui_scale(int32 workspace)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_GET_WORKSPACE_UI_SCALE);
+	link.Attach<int32>(workspace);
+
+	float scale = 0.0f;
+	int32 code;
+	if (link.FlushWithReply(code) == B_OK && code == B_OK)
+		link.Read<float>(&scale);
+	return scale;
+}
+
+
+/*!	Sets the scale of \a workspace, or 0 to make it use the system's. With
+	\a workspace -1, sets the system's scale, which every workspace then
+	uses, as set_ui_scale() does.
+*/
+void
+set_workspace_ui_scale(int32 workspace, float scale)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_WORKSPACE_UI_SCALE);
+	link.Attach<int32>(workspace);
+	link.Attach<float>(scale);
+	link.Flush();
+}
+
+
 }	// namespace BPrivate
 
 
