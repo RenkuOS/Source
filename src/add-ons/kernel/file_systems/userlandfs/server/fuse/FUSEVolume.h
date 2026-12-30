@@ -212,6 +212,8 @@ private:
 			int					_AddReadDirEntry(ReadDirBuffer* buffer,
 									const char* name, int type, ino_t nodeID,
 									off_t offset);			
+			status_t			_GetFileSize(FUSENode* node,
+									FileCookie* cookie, off_t& _size);
 			status_t			_InternalIO(FUSENode* node, FileCookie* cookie, const char* path,
 									off_t pos, char* buffer, size_t& bytes, bool isWrite);
 
