@@ -411,7 +411,9 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	info->apst_table = NULL;
 	info->apst_enable = false;
 
-	if (info->ctrlr->feature_supported[NVME_FEAT_INTERRUPT_COALESCING]) {
+	// With one command at a time, there is nothing to coalesce.
+	if (info->ctrlr->feature_supported[NVME_FEAT_INTERRUPT_COALESCING]
+		&& (info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) == 0) {
 		uint32 microseconds = 16, threshold = 32;
 		info->interrupt_coalescing = ((microseconds / 100) << 8) | threshold;
 		info->interrupt_coalescing_set = true;

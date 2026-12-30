@@ -15,7 +15,6 @@
 
 
 #define NVME_ARCH_64 __HAIKU_ARCH_64_BIT
-#define NVME_MMIO_64BIT NVME_ARCH_64
 #define PAGE_SIZE B_PAGE_SIZE
 
 
@@ -46,12 +45,13 @@ nvme_mmio_write_4(volatile __u32 *addr, __u32 val)
 }
 
 
+/*
+ * 64 bit registers are always accessed in two halves, as Apple's 106b:2001
+ * answers a 64 bit read with all ones.
+ */
 static inline __u64
 nvme_mmio_read_8(volatile __u64 *addr)
 {
-#ifdef NVME_MMIO_64BIT
-	return *addr;
-#else
 	volatile __u32 *addr32 = (volatile __u32 *)addr;
 	__u64 val;
 
@@ -65,22 +65,16 @@ nvme_mmio_read_8(volatile __u64 *addr)
 	val |= (__u64)addr32[1] << 32;
 
 	return val;
-#endif
 }
 
 
 static inline void
 nvme_mmio_write_8(volatile __u64 *addr, __u64 val)
 {
-
-#ifdef NVME_MMIO_64BIT
-	*addr = val;
-#else
 	volatile __u32 *addr32 = (volatile __u32 *)addr;
 
 	addr32[0] = (__u32)val;
 	addr32[1] = (__u32)(val >> 32);
-#endif
 }
 
 #endif /* __NVME_ARCH_H__ */
