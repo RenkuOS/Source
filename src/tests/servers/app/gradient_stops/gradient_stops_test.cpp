@@ -405,6 +405,8 @@ main()
 		check_one_offset(kLine, (geometry)i);
 		check_no_stops(kRect, (geometry)i);
 	}
+	check_one_offset(kRect, kHorizontal);
+	check_one_offset(kRect, kRadial);
 	check_one_offset(kPictureShape, kHorizontal);
 	check_no_stops(kPictureRect, kVertical);
 	check_no_stops(kPictureRect, kHorizontal);

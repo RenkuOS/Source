@@ -2407,6 +2407,10 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 			}
 		}
 	}
+
+	// With several stops at the last offset, the segment before them ended
+	// with the color of the first one.
+	array[lastIndex] = lastColor;
 }
 
 
