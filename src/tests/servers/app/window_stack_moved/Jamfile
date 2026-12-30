@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app window_stack_moved ;
+
+UsePrivateHeaders interface ;
+
+# Tests the running app_server.
+SimpleTest window_stack_moved_test :
+	window_stack_moved_test.cpp
+	: be [ TargetLibsupc++ ]
+;

@@ -1068,6 +1068,9 @@ SATGroup::RestoreGroup(const BMessage& archive, StackAndTile* sat)
 				continue;
 
 			if (prevWindow == NULL) {
+				WindowArea* oldArea = window->GetWindowArea();
+				if (oldArea != NULL)
+					oldArea->Group()->RemoveWindow(window, false);
 				if (!group->AddWindow(window, left, top, right, bottom))
 					continue;
 				prevWindow = window;

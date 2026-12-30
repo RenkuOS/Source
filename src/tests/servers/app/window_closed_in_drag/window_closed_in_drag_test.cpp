@@ -11,7 +11,8 @@
 	it and the window it would snap to. When one of them closes by itself, the
 	other one must lose its highlight: if it doesn't, app_server still has a
 	pointer to the closed window, and uses it with the next event. A window is
-	also closed while its tab is slid; there, only a crash is noticed.
+	also closed while its tab is slid; there, only a crash is noticed. At last,
+	windows are stacked and tiled that way, and nothing closes.
 
 	The input events are simulated, don't use the mouse meanwhile.
 
@@ -32,6 +33,7 @@
 
 #include <AppServerLink.h>
 #include <MessagePrivate.h>
+#include <WindowStack.h>
 
 
 enum { kPassed = 0, kFailed = 1, kCannotRun = 2 };
@@ -265,6 +267,90 @@ check_sliding()
 }
 
 
+//!	Drags a window with the Option key held; releasing the button joins it.
+static void
+option_drag(BWindow* window, BPoint to)
+{
+	const BRect tab = tab_frame(window);
+	const BPoint grab(2 * floorf(tab.Height()), floorf(tab.Height() / 2));
+	set_mouse(tab.LeftTop() + grab, 0);
+	set_mouse(tab.LeftTop() + grab, B_PRIMARY_MOUSE_BUTTON);
+	write_event(B_MODIFIERS_CHANGED, B_OPTION_KEY);
+	// While a window moves, Stack & Tile still sees the mouse where it was
+	// before, and that has to be over the tab: end with a small step.
+	set_mouse(to + grab - BPoint(4, 0), B_PRIMARY_MOUSE_BUTTON);
+	set_mouse(to + grab, B_PRIMARY_MOUSE_BUTTON);
+	set_mouse(to + grab, 0);
+	write_event(B_MODIFIERS_CHANGED, 0);
+	snooze(kSettleTime);
+}
+
+
+static bool
+has_window(BWindow* stack, BWindow* window)
+{
+	BAutolock _(stack);
+	return BWindowStack(stack).HasWindow(window);
+}
+
+
+static void
+check_stacked(const char* name, BWindow* stack, BWindow* window, BWindow* old)
+{
+	const bool inStack = has_window(stack, window);
+	const bool inOld = has_window(old, window);
+	const BRect a = tab_frame(stack);
+	const BRect b = tab_frame(window);
+	const bool ok = inStack && !inOld && a == b;
+	printf("%s: %s", name, ok ? "ok\n" : "WRONG");
+	if (!ok) {
+		printf(", HasWindow %d, in the other %d, tabs (%g, %g, %g, %g) and "
+			"(%g, %g, %g, %g)\n", inStack, inOld, a.left, a.top, a.right,
+			a.bottom, b.left, b.top, b.right, b.bottom);
+	}
+	sFailures += !ok;
+}
+
+
+//!	Moves a window, and checks how far the tab of another one moves with it.
+static void
+check_moved(const char* name, BWindow* window, BWindow* other, bool together)
+{
+	const BPoint old = tab_frame(other).LeftTop();
+	window->MoveBy(-20, 20);
+	const BPoint moved = tab_frame(other).LeftTop() - old;
+	const BPoint expected = together ? BPoint(-20, 20) : B_ORIGIN;
+	const bool ok = fabsf(moved.x - expected.x) <= 1
+		&& fabsf(moved.y - expected.y) <= 1;
+	printf("%s: %s, moved by %g, %g\n", name, ok ? "ok" : "WRONG", moved.x,
+		moved.y);
+	sFailures += !ok;
+}
+
+
+static void
+check_joining()
+{
+	BWindow* first = open_window(BRect(640, 300, 920, 400), 0);
+	BWindow* second = open_window(kDraggedFrame, 0);
+	BWindow* third = open_window(kTargetFrame, 0);
+	const BRect tab = tab_frame(third);
+	const BPoint overTab(-floorf(tab.Height()), floorf(tab.Height() * 0.8));
+
+	option_drag(first, tab_frame(second).LeftTop() + overTab);
+	check_stacked("dragged onto a tab", second, first, third);
+
+	// The second window has the left tab of the stack.
+	option_drag(second, tab.LeftTop() + overTab);
+	check_stacked("dragged to another stack", third, second, first);
+	check_moved("the new stack stays", first, third, false);
+
+	const float border = kTargetFrame.left - tab.left;
+	option_drag(first, BPoint(kTargetFrame.right + border + 5, tab.top + 4));
+	check_moved("tiled windows move together", first, third, true);
+}
+
+
 int
 main()
 {
@@ -291,6 +377,7 @@ main()
 	check_snapping("dragged window closes over a tab", false, true);
 	check_snapping("dragged window closes next to another", true, true);
 	check_sliding();
+	check_joining();
 
 	// a crash may take a moment to show
 	snooze(kSettleTime);

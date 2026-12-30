@@ -149,6 +149,14 @@ SATWindow::RemovedFromGroup(SATGroup* group, bool stayBelowMouse)
 bool
 SATWindow::StackWindow(SATWindow* child)
 {
+	// The child has to leave its old group first, which can also split ours.
+	WindowArea* childArea = child->GetWindowArea();
+	if (childArea != NULL) {
+		if (childArea == fWindowArea)
+			return false;
+		childArea->Group()->RemoveWindow(child, false);
+	}
+
 	SATGroup* group = GetGroup();
 	WindowArea* area = GetWindowArea();
 	if (!group || !area)
