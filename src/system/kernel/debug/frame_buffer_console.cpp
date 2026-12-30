@@ -25,7 +25,14 @@
 #include <edid.h>
 #include <safemode.h>
 #include <team.h>
+#include <util/AutoLock.h>
+
+// Keeps the frame buffer from being replaced (and unmapped) while drawing. KDL
+// and the debug screen output draw with interrupts disabled and must not block.
+#define DRAW_LOCKER() \
+	MutexLocker locker(sConsole.lock, false, are_interrupts_enabled())
 #else
+#define DRAW_LOCKER()
 #define mutex_lock(...)
 #define mutex_unlock(...)
 #undef arch_cpu_enable_user_access
@@ -223,7 +230,7 @@ render_glyph(int32 column, int32 row, uint8 glyph, uint8 attr)
 static void
 draw_cursor(int32 x, int32 y)
 {
-	if (x < 0 || y < 0)
+	if (x < 0 || y < 0 || x >= sConsole.columns || y >= sConsole.rows)
 		return;
 
 	x *= sConsole.font->glyphWidth * sConsole.bytes_per_pixel;
@@ -261,6 +268,8 @@ console_get_size(int32* _width, int32* _height)
 static void
 console_move_cursor(int32 x, int32 y)
 {
+	DRAW_LOCKER();
+
 	if (!frame_buffer_console_available())
 		return;
 
@@ -275,6 +284,8 @@ console_move_cursor(int32 x, int32 y)
 static void
 console_put_glyph(int32 x, int32 y, uint8 glyph, uint8 attr)
 {
+	DRAW_LOCKER();
+
 	if (x >= sConsole.columns || y >= sConsole.rows
 		|| !frame_buffer_console_available())
 		return;
@@ -287,6 +298,8 @@ static void
 console_fill_glyph(int32 x, int32 y, int32 width, int32 height, uint8 glyph,
 	uint8 attr)
 {
+	DRAW_LOCKER();
+
 	if (x >= sConsole.columns || y >= sConsole.rows
 		|| !frame_buffer_console_available())
 		return;
@@ -311,7 +324,15 @@ static void
 console_blit(int32 srcx, int32 srcy, int32 width, int32 height, int32 destx,
 	int32 desty)
 {
+	DRAW_LOCKER();
+
 	if (!frame_buffer_console_available())
+		return;
+
+	// The caller may have cached the size of a larger, previous frame buffer.
+	width = min_c(width, sConsole.columns - max_c(srcx, destx));
+	height = min_c(height, sConsole.rows - max_c(srcy, desty));
+	if (width <= 0 || height <= 0)
 		return;
 
 	height *= sConsole.font->glyphHeight;
@@ -343,6 +364,8 @@ console_blit(int32 srcx, int32 srcy, int32 width, int32 height, int32 destx,
 static void
 console_clear(uint8 attr)
 {
+	DRAW_LOCKER();
+
 	if (!frame_buffer_console_available())
 		return;
 

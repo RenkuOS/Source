@@ -18,6 +18,7 @@
 
 #include <boot_item.h>
 #include <driver_settings.h>
+#include <frame_buffer_console.h>
 #include <util/AreaKeeper.h>
 #include <util/kernel_cpp.h>
 
@@ -1032,6 +1033,8 @@ intel_extreme_uninit(intel_info &info)
 		}
 	}
 
+	// the kernel console may still draw to the mapping app_server gave it
+	frame_buffer_update(0, 0, 0, 0, 0);
 	gGART->unmap_aperture(info.aperture);
 
 	delete_area(info.registers_area);

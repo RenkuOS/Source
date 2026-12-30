@@ -28,6 +28,7 @@
 #include <ACPI.h>
 #include <boot_item.h>
 #include <driver_settings.h>
+#include <frame_buffer_console.h>
 #include <radeon_gpu.h>
 #include <util/AreaKeeper.h>
 #include <util/kernel_cpp.h>
@@ -1010,6 +1011,9 @@ void
 radeon_hd_uninit(radeon_info &info)
 {
 	TRACE("card(%" B_PRId32 "): %s called\n", info.id, __func__);
+
+	// the kernel console may still draw to the mapping app_server gave it
+	frame_buffer_update(0, 0, 0, 0, 0);
 
 	delete_area(info.shared_area);
 	delete_area(info.registers_area);

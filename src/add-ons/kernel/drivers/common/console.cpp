@@ -669,6 +669,8 @@ console_open(const char *name, uint32 flags, void **cookie)
 	status_t status = get_module(sConsole.module_name, (module_info **)&sConsole.module);
 	if (status == B_OK)
 		sConsole.module->clear(0x0f);
+	else
+		atomic_and(&sOpenMask, ~1);
 
 	return status;
 }

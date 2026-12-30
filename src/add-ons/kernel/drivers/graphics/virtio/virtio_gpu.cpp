@@ -7,6 +7,7 @@
 #include <new>
 #include <stddef.h>
 
+#include <frame_buffer_console.h>
 #include <graphic_driver.h>
 
 #include <lock.h>
@@ -657,6 +658,10 @@ virtio_gpu_teardown_display(virtio_gpu_driver_info* info)
 	}
 	virtio_gpu_drain_queues(info);
 
+	if (info->framebufferArea >= 0) {
+		// the kernel console may still draw to the mapping app_server gave it
+		frame_buffer_update(0, 0, 0, 0, 0);
+	}
 	delete_area(info->framebufferArea);
 	info->framebufferArea = -1;
 	info->framebuffer = 0;
