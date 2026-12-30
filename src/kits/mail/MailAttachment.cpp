@@ -700,10 +700,16 @@ BAttributedMailAttachment::SetToRFC822(BPositionIO *data, size_t length,
 	if (_attributes_attach->GetDecodedData()->ReadAt(0, start, len) < len)
 		return B_IO_ERROR;
 
+	const size_t kInfoSize = sizeof(type_code) + sizeof(int64);
 	int32 index = 0;
 	while (index < len) {
+		// The lengths come from the mail: stop at the first attribute that
+		// doesn't fit, and keep the ones before it.
 		char *name = &start[index];
-		index += strlen(name) + 1;
+		size_t nameLength = strnlen(name, len - index);
+		if (nameLength + 1 + kInfoSize > (size_t)(len - index))
+			break;
+		index += nameLength + 1;
 
 		type_code code;
 		memcpy(&code, &start[index], sizeof(type_code));
@@ -714,6 +720,8 @@ BAttributedMailAttachment::SetToRFC822(BPositionIO *data, size_t length,
 		memcpy(&buf_length, &start[index], sizeof(buf_length));
 		buf_length = B_BENDIAN_TO_HOST_INT64(buf_length);
 		index += sizeof(buf_length);
+		if (buf_length < 0 || buf_length > len - index)
+			break;
 
 		swap_data(code, &start[index], buf_length, B_SWAP_BENDIAN_TO_HOST);
 		_attributes.AddData(name, code, &start[index], buf_length);
