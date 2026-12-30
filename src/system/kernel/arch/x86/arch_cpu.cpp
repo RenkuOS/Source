@@ -161,6 +161,7 @@ static uint32 sCacheSharingMask[CPU_MAX_CACHE_LEVEL];
 static void* sUcodeData = NULL;
 static size_t sUcodeDataSize = 0;
 static void* sLoadedUcodeUpdate;
+static size_t sLoadedUcodeUpdateSize;
 static spinlock sUcodeUpdateLock = B_SPINLOCK_INITIALIZER;
 
 static bool sUsePAT = false;
@@ -1048,8 +1049,11 @@ load_microcode_intel(int currentCPU, cpu_ent* cpu)
 		if (revision == cpu->arch.patch_level) {
 			dprintf("CPU %d: update failed\n", currentCPU);
 		} else {
-			if (sLoadedUcodeUpdate == NULL)
+			if (sLoadedUcodeUpdate == NULL) {
 				sLoadedUcodeUpdate = update;
+				sLoadedUcodeUpdateSize = update->total_size != 0
+					? update->total_size : 2048;
+			}
 			dprintf("CPU %d: updated from revision 0x%" B_PRIx32 " to 0x%" B_PRIx32
 				"\n", currentCPU, revision, cpu->arch.patch_level);
 		}
@@ -1060,7 +1064,8 @@ load_microcode_intel(int currentCPU, cpu_ent* cpu)
 
 
 static struct amd_microcode_header*
-find_microcode_amd(addr_t data, size_t size, uint32 patchLevel)
+find_microcode_amd(addr_t data, size_t size, uint32 patchLevel,
+	size_t* _updateSize)
 {
 	// 9.11.3 Processor Identification
 	cpuid_info cpuid;
@@ -1138,6 +1143,7 @@ find_microcode_amd(addr_t data, size_t size, uint32 patchLevel)
 			continue;
 		}
 
+		*_updateSize = section->size;
 		return header;
 	}
 	dprintf("find_microcode_amd no fw update found for this cpu\n");
@@ -1154,9 +1160,10 @@ load_microcode_amd(int currentCPU, cpu_ent* cpu)
 	detect_amd_patch_level(cpu);
 	uint32 revision = cpu->arch.patch_level;
 	struct amd_microcode_header* update = (struct amd_microcode_header*)sLoadedUcodeUpdate;
+	size_t updateSize = sLoadedUcodeUpdateSize;
 	if (update == NULL) {
 		update = find_microcode_amd((addr_t)sUcodeData, sUcodeDataSize,
-			revision);
+			revision, &updateSize);
 	}
 	if (update != NULL) {
 		addr_t data = (addr_t)update;
@@ -1168,8 +1175,10 @@ load_microcode_amd(int currentCPU, cpu_ent* cpu)
 		if (revision == cpu->arch.patch_level) {
 			dprintf("CPU %d: update failed\n", currentCPU);
 		} else {
-			if (sLoadedUcodeUpdate == NULL)
+			if (sLoadedUcodeUpdate == NULL) {
 				sLoadedUcodeUpdate = update;
+				sLoadedUcodeUpdateSize = updateSize;
+			}
 			dprintf("CPU %d: updated from revision 0x%" B_PRIx32 " to 0x%" B_PRIx32
 				"\n", currentCPU, revision, cpu->arch.patch_level);
 		}
@@ -1186,7 +1195,7 @@ load_microcode_amd(int currentCPU, cpu_ent* cpu)
 static void
 load_microcode(int currentCPU)
 {
-	if (sUcodeData == NULL)
+	if (sUcodeData == NULL && sLoadedUcodeUpdate == NULL)
 		return;
 	cpu_ent* cpu = get_cpu_struct();
 	if ((cpu->arch.feature[FEATURE_EXT] & IA32_FEATURE_EXT_HYPERVISOR) != 0)
@@ -1195,6 +1204,34 @@ load_microcode(int currentCPU)
 		load_microcode_intel(currentCPU, cpu);
 	else if (cpu->arch.vendor == VENDOR_AMD)
 		load_microcode_amd(currentCPU, cpu);
+}
+
+
+/*!	The boot loader's microcode goes away with the kernel args. Keeps a copy
+	of the update the CPUs loaded, so that x86_reload_microcode() can load
+	it again after a suspend to RAM.
+*/
+static void
+keep_microcode()
+{
+	if (sLoadedUcodeUpdate != NULL) {
+		void* copy = memalign(16, sLoadedUcodeUpdateSize);
+		if (copy != NULL)
+			memcpy(copy, sLoadedUcodeUpdate, sLoadedUcodeUpdateSize);
+		sLoadedUcodeUpdate = copy;
+	}
+
+	sUcodeData = NULL;
+	sUcodeDataSize = 0;
+}
+
+
+/*!	Loads the microcode update again on the current CPU, after it lost it
+	in a suspend to RAM. Interrupts must be disabled. */
+void
+x86_reload_microcode(int currentCPU)
+{
+	load_microcode(currentCPU);
 }
 
 
@@ -1935,6 +1972,8 @@ arch_cpu_init_post_modules(kernel_args* args)
 	}
 
 	close_module_list(cookie);
+
+	keep_microcode();
 
 	// initialize MTRRs if available
 	if (x86_count_mtrrs() > 0) {

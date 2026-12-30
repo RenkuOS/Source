@@ -13,9 +13,25 @@
 #include <real_time_clock.h>
 #include <real_time_data.h>
 
+#include <ACPI.h>
+#include <debug.h>
+
+#include "acpi.h"
+
 
 #define CMOS_ADDR_PORT 0x70
 #define CMOS_DATA_PORT 0x71
+
+#define CMOS_SECOND_ALARM	0x01
+#define CMOS_MINUTE_ALARM	0x03
+#define CMOS_HOUR_ALARM		0x05
+#define CMOS_STATUS_B		0x0b
+#define CMOS_STATUS_C		0x0c
+
+#define CMOS_ALARM_INTERRUPT_ENABLE	0x20
+	// in status register B
+#define CMOS_ALARM_FLAG				0x20
+	// in status register C
 
 typedef struct	{
 	uint8 second;
@@ -229,4 +245,120 @@ bigtime_t
 arch_rtc_get_system_time_offset(struct real_time_data *data)
 {
 	return atomic_get64(&data->arch_data.system_time_offset);
+}
+
+
+//	#pragma mark - wake alarm
+
+
+static acpi_module_info* sWakeAlarmACPI;
+static bool sWakeAlarmFired;
+
+
+static uint32
+wake_alarm_handler(void* /*context*/)
+{
+	sWakeAlarmFired = true;
+	return ACPI_INTERRUPT_HANDLED;
+}
+
+
+/*!	Turns the RTC's alarm interrupt off and clears its flags, so that IRQ 8
+	is no longer asserted. Returns whether the alarm had gone off.
+*/
+static bool
+disable_cmos_alarm(void)
+{
+	cmos_write(CMOS_STATUS_B,
+		cmos_read(CMOS_STATUS_B) & ~CMOS_ALARM_INTERRUPT_ENABLE);
+	return (cmos_read(CMOS_STATUS_C) & CMOS_ALARM_FLAG) != 0;
+}
+
+
+/*!	Has the RTC wake the system from suspend to RAM after \a seconds
+	(at least 1, less than a day). The alarm compares the time of day, plus
+	the day and month where the FADT says the RTC has alarm registers for
+	them. It goes off when the RTC's seconds tick over to the target, so
+	the system wakes between \a seconds - 1 and \a seconds from now.
+
+	The wake goes through the ACPI RTC fixed event; its status is cleared
+	when the system enters the sleep state, so an alarm that goes off
+	before that is lost. The caller should give itself some leeway.
+*/
+status_t
+arch_rtc_set_wake_alarm(uint32 seconds)
+{
+	if (seconds == 0 || seconds >= 24 * 60 * 60)
+		return B_BAD_VALUE;
+
+	if (sWakeAlarmACPI == NULL) {
+		if (get_module(B_ACPI_MODULE_NAME, (module_info**)&sWakeAlarmACPI)
+				!= B_OK) {
+			sWakeAlarmACPI = NULL;
+			return B_NOT_SUPPORTED;
+		}
+	}
+
+	uint8 dayAlarm = 0;
+	uint8 monthAlarm = 0;
+	ACPI_TABLE_FADT* fadt;
+	if (sWakeAlarmACPI->get_table(ACPI_SIG_FADT, 0, (void**)&fadt) == B_OK) {
+		dayAlarm = fadt->DayAlarm;
+		monthAlarm = fadt->MonthAlarm;
+	}
+
+	disable_cmos_alarm();
+
+	cmos_time alarm;
+	secs_to_cmos(arch_rtc_get_hw_time() + seconds, &alarm);
+	cmos_write(CMOS_SECOND_ALARM, alarm.second);
+	cmos_write(CMOS_MINUTE_ALARM, alarm.minute);
+	cmos_write(CMOS_HOUR_ALARM, alarm.hour);
+	if (dayAlarm != 0)
+		cmos_write(dayAlarm, alarm.day);
+	if (monthAlarm != 0)
+		cmos_write(monthAlarm, alarm.month);
+
+	cmos_write(CMOS_STATUS_B,
+		cmos_read(CMOS_STATUS_B) | CMOS_ALARM_INTERRUPT_ENABLE);
+
+	// A status left over from before must not count as this alarm.
+	sWakeAlarmFired = false;
+	sWakeAlarmACPI->reset_fixed_event(ACPI_EVENT_RTC);
+	if (sWakeAlarmACPI->install_fixed_event_handler(ACPI_EVENT_RTC,
+			&wake_alarm_handler, NULL) != B_OK) {
+			// this also enables the event
+		disable_cmos_alarm();
+		return B_NOT_SUPPORTED;
+	}
+
+	dprintf("rtc: wake alarm set for %02x:%02x:%02x, in %" B_PRIu32 " s\n",
+		alarm.hour, alarm.minute, alarm.second, seconds);
+	return B_OK;
+}
+
+
+/*!	Disarms the alarm set by arch_rtc_set_wake_alarm(), and returns whether
+	it went off, that is, whether it woke the system.
+*/
+bool
+arch_rtc_clear_wake_alarm(void)
+{
+	if (sWakeAlarmACPI == NULL)
+		return false;
+
+	// The handler may have run already when the SCI came after the wake;
+	// otherwise the status is still set.
+	bool fired = sWakeAlarmFired
+		|| (sWakeAlarmACPI->fixed_event_status(ACPI_EVENT_RTC)
+			& ACPI_EVENT_FLAG_STATUS_SET) != 0;
+
+	sWakeAlarmACPI->remove_fixed_event_handler(ACPI_EVENT_RTC,
+		&wake_alarm_handler);
+		// this also disables the event
+	sWakeAlarmACPI->reset_fixed_event(ACPI_EVENT_RTC);
+	disable_cmos_alarm();
+	sWakeAlarmFired = false;
+
+	return fired;
 }
