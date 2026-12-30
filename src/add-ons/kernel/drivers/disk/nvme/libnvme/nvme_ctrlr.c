@@ -605,6 +605,16 @@ static void nvme_ctrlr_async_event_cb(void *arg, const struct nvme_cpl *cpl)
 		 */
 		return;
 
+	if (nvme_cpl_is_error(cpl)) {
+		/*
+		 * The controller refused the request, and would refuse it again.
+		 * Each refusal is a completion that nobody waits for; Apple's
+		 * 106b:2001 does not send any interrupt while one is unprocessed.
+		 */
+		nvme_notice("Asynchronous event request failed, giving up on it\n");
+		return;
+	}
+
 	if (ctrlr->aer_cb_fn != NULL)
 		ctrlr->aer_cb_fn(ctrlr->aer_cb_arg, cpl);
 
