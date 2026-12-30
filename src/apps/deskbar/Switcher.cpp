@@ -513,6 +513,11 @@ TSwitchManager::MessageReceived(BMessage* message)
 
 		case B_SOME_APP_LAUNCHED:
 		{
+			// The icon is a copy for us to free: TTeamGroup caches its own.
+			BBitmap* icon = NULL;
+			if (message->FindPointer("icon", (void**)&icon) == B_OK)
+				delete icon;
+
 			const char* name;
 			uint32 flags;
 			const char* signature;
