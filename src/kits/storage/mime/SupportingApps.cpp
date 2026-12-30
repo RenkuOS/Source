@@ -66,6 +66,16 @@ SupportingApps::~SupportingApps()
 }
 
 
+/*!	\brief Forgets what was read from the database, after it was changed by
+	something else than this object. It is read again when it is needed.
+*/
+void
+SupportingApps::Invalidate()
+{
+	fHaveDoneFullBuild = false;
+}
+
+
 /*! \brief Returns a list of signatures of supporting applications for the
 	given type in the pre-allocated \c BMessage pointed to by \c apps.
 

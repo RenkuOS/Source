@@ -31,6 +31,8 @@ public:
 	SupportingApps(DatabaseLocation* databaseLocation);
 	~SupportingApps();
 
+	void Invalidate();
+
 	status_t GetSupportingApps(const char *type, BMessage *apps);	
 
 	status_t SetSupportedTypes(const char *app, const BMessage *types, bool fullSync);

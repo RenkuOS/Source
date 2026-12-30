@@ -31,6 +31,8 @@ public:
 	AssociatedTypes(DatabaseLocation* databaseLocation,
 		MimeSniffer* mimeSniffer);
 	~AssociatedTypes();
+
+	void Invalidate();
 		
 	status_t GetAssociatedTypes(const char *extension, BMessage *types);	
 	status_t GuessMimeType(const char *filename, BString *result);
