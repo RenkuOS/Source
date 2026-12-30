@@ -1379,13 +1379,11 @@ synaptics_close(void *_cookie)
 	status_t status;
 	synaptics_cookie *cookie = (synaptics_cookie*)_cookie;
 
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
+	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
+
 	ps2_dev_command_timeout(cookie->dev, PS2_CMD_DISABLE, NULL, 0, NULL, 0,
 		150000);
-
-	// Stop the interrupt handler from using the buffer and semaphore
-	// before they are deleted.
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_ENABLED);
-	atomic_and(&cookie->dev->flags, ~PS2_FLAG_OPEN);
 
 	delete_packet_buffer(cookie->synaptics_ring_buffer);
 	cookie->synaptics_ring_buffer = NULL;
