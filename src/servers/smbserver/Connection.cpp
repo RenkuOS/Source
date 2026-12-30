@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 
@@ -112,7 +113,7 @@ Connection::~Connection()
 }
 
 
-void
+status_t
 Connection::_CloseOpenFile(OpenFile& file)
 {
 	if (file.dirHandle != NULL)
@@ -121,8 +122,55 @@ Connection::_CloseOpenFile(OpenFile& file)
 		close(file.fileFd);
 	if (file.dirHandle != NULL || file.fileFd >= 0)
 		atomic_add(&sOpenFilesGlobalCount, -1);
+	status_t deleteStatus = B_OK;
+	if (file.deleteOnClose && file.writeAccess) {
+		// write access was verified when the handle was opened; the
+		// path is inside the share because it passed ResolvePath then.
+		// failure matters: a non-empty directory must not report a
+		// deletion that never happened
+		if (file.isDirectory)
+			deleteStatus = rmdir(file.absolutePath.String()) == 0 ? B_OK : errno;
+		else
+			deleteStatus = unlink(file.absolutePath.String()) == 0 ? B_OK : errno;
+	}
 	file.dirHandle = NULL;
 	file.fileFd = -1;
+	return deleteStatus;
+}
+
+
+void
+Connection::_CloseFilesOfTree(uint32 treeId)
+{
+	// a tree disconnect invalidates every handle opened through it;
+	// clients must not keep reading or writing past the disconnect
+	for (std::map<uint64, OpenFile>::iterator it = fOpenFiles.begin();
+			it != fOpenFiles.end();) {
+		if (it->second.treeId == treeId) {
+			_CloseOpenFile(it->second);
+			// gcc 2.95's map::erase returns nothing, hence the classic
+			// post-increment form instead of the C++11 one
+			fOpenFiles.erase(it++);
+		} else {
+			++it;
+		}
+	}
+}
+
+
+void
+Connection::_CloseAllFilesAndTrees()
+{
+	for (std::map<uint64, OpenFile>::iterator it = fOpenFiles.begin();
+			it != fOpenFiles.end(); ++it) {
+		_CloseOpenFile(it->second);
+	}
+	fOpenFiles.clear();
+	for (std::map<uint32, TreeConnection>::iterator it = fTrees.begin();
+			it != fTrees.end(); ++it) {
+		delete it->second.bridge;
+	}
+	fTrees.clear();
 }
 
 
@@ -321,48 +369,161 @@ Connection::_HandleCreate(const uint8* body, size_t size, uint32 treeId,
 	struct stat st;
 	bool exists = stat(absolute.String(), &st) == 0;
 
-	if (createDisposition != SMB2_FILE_OPEN) {
-		// creating new files is the write path's business; this iteration
-		// of the server is read-only
-		statusInOut = NT_STATUS_ACCESS_DENIED;
+	// write intent: either explicitly requested access or a disposition
+	// that creates or truncates
+	bool writeIntent = (desiredAccess & (SMB2_FILE_WRITE_DATA_ACCESS
+			| 0x00000004 // FILE_APPEND_DATA
+			| 0x40000000 // GENERIC_WRITE
+			| 0x10000000)) != 0 // GENERIC_ALL
+		|| createDisposition != SMB2_FILE_OPEN;
+	if (writeIntent && !treeIt->second.writeAccess) {
+		statusInOut = NT_STATUS_MEDIA_WRITE_PROTECTED;
 		return;
 	}
-	if (!exists) {
-		statusInOut = NT_STATUS_OBJECT_NAME_NOT_FOUND;
+
+	// delete-on-close is how SMB clients delete at all; it is a write
+	// operation in disguise, so it requires write access just like
+	// creating or truncating does
+	bool deleteOnClose = (createOptions & 0x00001000) != 0;
+		// SMB2_FILE_DELETE_ON_CLOSE
+	if (deleteOnClose && !treeIt->second.writeAccess) {
+		statusInOut = NT_STATUS_MEDIA_WRITE_PROTECTED;
+		return;
+	}
+	if (deleteOnClose && absolute == treeIt->second.bridge->RootPath()) {
+		// an empty name opens the root of the share; deleting it would
+		// unshare the folder by destroying it, which no client may ever
+		// do through this protocol
+		statusInOut = NT_STATUS_ACCESS_DENIED;
 		return;
 	}
 
 	bool wantDirectory = (createOptions & SMB2_FILE_DIRECTORY_FILE_OPTION) != 0;
 	bool wantFile = (createOptions & SMB2_FILE_NON_DIRECTORY_FILE_OPTION) != 0;
 
+	// dispositions, MS-SMB2 2.2.13 semantics. createAction reports back
+	// what actually happened
+	uint32 createAction = 1; // FILE_OPENED
+	bool mustCreate = false;
+	bool mustTruncate = false;
+	switch (createDisposition) {
+		case 0: // FILE_SUPERSEDE
+			mustTruncate = exists;
+			mustCreate = !exists;
+			createAction = exists ? 0 : 2;
+			break;
+		case SMB2_FILE_OPEN:
+			if (!exists) {
+				statusInOut = NT_STATUS_OBJECT_NAME_NOT_FOUND;
+				return;
+			}
+			createAction = 1;
+			break;
+		case 2: // FILE_CREATE
+			if (exists) {
+				statusInOut = NT_STATUS_OBJECT_NAME_COLLISION;
+				return;
+			}
+			mustCreate = true;
+			createAction = 2;
+			break;
+		case SMB2_FILE_OPEN_IF:
+			mustCreate = !exists;
+			createAction = exists ? 1 : 2;
+			break;
+		case 4: // FILE_OVERWRITE
+			if (!exists) {
+				statusInOut = NT_STATUS_OBJECT_NAME_NOT_FOUND;
+				return;
+			}
+			mustTruncate = true;
+			createAction = 3;
+			break;
+		case 5: // FILE_OVERWRITE_IF
+			mustTruncate = exists;
+			mustCreate = !exists;
+			createAction = exists ? 3 : 2;
+			break;
+		default:
+			statusInOut = NT_STATUS_INVALID_PARAMETER;
+			return;
+	}
+
 	OpenFile opened;
-	opened.isDirectory = S_ISDIR(st.st_mode);
+	opened.writeAccess = treeIt->second.writeAccess;
 	opened.dirHandle = NULL;
 	opened.fileFd = -1;
 	opened.absolutePath = absolute;
+	opened.treeId = treeId;
+	opened.deleteOnClose = deleteOnClose;
 	opened.entriesScanned = 0;
 	opened.entriesEmitted = 0;
 
+	// reserve a place in the global descriptor budget before anything
+	// touches the disk. atomic_add returns the value before the
+	// addition, so reaching the ceiling means this reservation is one
+	// too many and goes back at once; every failure path before the
+	// store hands it back too, and once the handle is in fOpenFiles the
+	// place belongs to it until _CloseOpenFile() releases it. reserving
+	// first and checking the result is what keeps concurrent CREATEs
+	// from all passing the check at once -- the accept loop counts
+	// connections the same way. this must run before mustCreate: a
+	// create that makes the file and is then refused for the limit
+	// leaves the object on disk, and the client's FILE_CREATE retry
+	// collides with it instead of succeeding
+	if (atomic_add(&sOpenFilesGlobalCount, 1) >= kMaxOpenFilesGlobal) {
+		atomic_add(&sOpenFilesGlobalCount, -1);
+		statusInOut = NT_STATUS_INSUFFICIENT_RESOURCES;
+		return;
+	}
+
+	if (mustCreate) {
+		if (wantDirectory) {
+			if (mkdir(absolute.String(), 0755) != 0) {
+				// a full disk is not a permission problem; the client
+				// stops retrying a write that can never succeed
+				statusInOut = errno == ENOSPC
+					? NT_STATUS_DISK_FULL : NT_STATUS_ACCESS_DENIED;
+				atomic_add(&sOpenFilesGlobalCount, -1);
+				return;
+			}
+			exists = stat(absolute.String(), &st) == 0;
+		} else {
+			int created = ::open(absolute.String(),
+				O_WRONLY | O_CREAT | O_EXCL, 0644);
+			if (created < 0) {
+				statusInOut = errno == ENOSPC
+					? NT_STATUS_DISK_FULL : NT_STATUS_ACCESS_DENIED;
+				atomic_add(&sOpenFilesGlobalCount, -1);
+				return;
+			}
+			// close and let the regular open path below attach the fd
+			// with the right access mode -- creation only needed the
+			// exclusive-create semantics
+			close(created);
+			exists = stat(absolute.String(), &st) == 0;
+		}
+	}
+	if (!exists) {
+		statusInOut = NT_STATUS_OBJECT_NAME_NOT_FOUND;
+		atomic_add(&sOpenFilesGlobalCount, -1);
+		return;
+	}
+
+	opened.isDirectory = S_ISDIR(st.st_mode);
+
 	if (wantDirectory && !opened.isDirectory) {
 		statusInOut = NT_STATUS_NOT_A_DIRECTORY;
+		if (opened.fileFd >= 0)
+			close(opened.fileFd);
+		atomic_add(&sOpenFilesGlobalCount, -1);
 		return;
 	}
 	if (wantFile && opened.isDirectory) {
 		statusInOut = NT_STATUS_FILE_IS_A_DIRECTORY;
-		return;
-	}
-
-	// reserve a place in the global descriptor budget before opening.
-	// atomic_add returns the value before the addition, so reaching the
-	// ceiling means this reservation is one too many and goes back at
-	// once; a failed open hands it back too, and once the handle is
-	// stored in fOpenFiles the place belongs to it until _CloseOpenFile()
-	// releases it. reserving first and checking the result is what keeps
-	// concurrent CREATEs from all passing the check at once -- the
-	// accept loop counts connections the same way
-	if (atomic_add(&sOpenFilesGlobalCount, 1) >= kMaxOpenFilesGlobal) {
+		if (opened.fileFd >= 0)
+			close(opened.fileFd);
 		atomic_add(&sOpenFilesGlobalCount, -1);
-		statusInOut = NT_STATUS_INSUFFICIENT_RESOURCES;
 		return;
 	}
 
@@ -373,14 +534,23 @@ Connection::_HandleCreate(const uint8* body, size_t size, uint32 treeId,
 			atomic_add(&sOpenFilesGlobalCount, -1);
 			return;
 		}
-	} else {
-		if ((desiredAccess & SMB2_FILE_WRITE_DATA_ACCESS) != 0
-			&& !treeIt->second.writeAccess) {
-			statusInOut = NT_STATUS_ACCESS_DENIED;
-			atomic_add(&sOpenFilesGlobalCount, -1);
-			return;
-		}
-		opened.fileFd = ::open(absolute.String(), O_RDONLY);
+	} else if (opened.fileFd < 0) {
+		// GENERIC_READ/GENERIC_ALL imply read access just as much as
+		// FILE_READ_DATA does; missing that would hand out handles that
+		// open but can never be read
+		bool readAccess = (desiredAccess & (SMB2_FILE_READ_DATA_ACCESS
+				| 0x80000000 // GENERIC_READ
+				| 0x10000000)) != 0; // GENERIC_ALL
+		int flags;
+		if (writeIntent && !readAccess)
+			flags = O_WRONLY;
+		else if (writeIntent)
+			flags = O_RDWR;
+		else
+			flags = O_RDONLY;
+		if (mustTruncate)
+			flags |= O_TRUNC;
+		opened.fileFd = ::open(absolute.String(), flags);
 		if (opened.fileFd < 0) {
 			statusInOut = NT_STATUS_ACCESS_DENIED;
 			atomic_add(&sOpenFilesGlobalCount, -1);
@@ -396,7 +566,7 @@ Connection::_HandleCreate(const uint8* body, size_t size, uint32 treeId,
 	response.Put16(89);
 	response.Put8(0); // oplock level: none
 	response.Put8(0); // flags
-	response.Put32(1); // create action: FILE_OPENED (the only disposition)
+	response.Put32(createAction);
 	response.Put64(FileSystemBridge::UnixToNtTime(st.st_mtime)); // creation
 		// time: no birth time in POSIX stat; mtime is the honest fallback
 	response.Put64(FileSystemBridge::UnixToNtTime(st.st_atime));
@@ -418,8 +588,8 @@ Connection::_HandleCreate(const uint8* body, size_t size, uint32 treeId,
 // MARK: close
 
 void
-Connection::_HandleClose(const uint8* body, size_t size, WireWriter& response,
-	uint32& statusInOut)
+Connection::_HandleClose(const uint8* body, size_t size, uint32 treeId,
+	WireWriter& response, uint32& statusInOut)
 {
 	statusInOut = NT_STATUS_INVALID_PARAMETER;
 	if (size < 24)
@@ -427,11 +597,16 @@ Connection::_HandleClose(const uint8* body, size_t size, WireWriter& response,
 
 	uint64 volatileId = get_le64(body + 16);
 	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
-	if (it == fOpenFiles.end())
+	if (it == fOpenFiles.end() || it->second.treeId != treeId)
 		return;
-	_CloseOpenFile(it->second);
+	status_t deleteStatus = _CloseOpenFile(it->second);
 	fOpenFiles.erase(it);
-	statusInOut = NT_STATUS_SUCCESS;
+	if (deleteStatus != B_OK) {
+		statusInOut = deleteStatus == ENOTEMPTY
+			? NT_STATUS_DIRECTORY_NOT_EMPTY : NT_STATUS_ACCESS_DENIED;
+	} else {
+		statusInOut = NT_STATUS_SUCCESS;
+	}
 
 	// MS-SMB2 2.2.16: structure size 60, attributes optional -- zeroed
 	response.Put16(60);
@@ -442,11 +617,104 @@ Connection::_HandleClose(const uint8* body, size_t size, WireWriter& response,
 
 
 
+
+// MARK: write
+
+void
+Connection::_HandleWrite(const uint8* body, size_t size, uint32 treeId,
+	WireWriter& response, uint32& statusInOut)
+{
+	statusInOut = NT_STATUS_INVALID_PARAMETER;
+	// MS-SMB2 2.2.21: fixed part 48 bytes, data where DataOffset says
+	if (size < 48)
+		return;
+
+	uint16 dataOffset = get_le16(body + 2);
+	uint32 length = get_le32(body + 4);
+	uint64 offset = get_le64(body + 8);
+	uint64 volatileId = get_le64(body + 24);
+
+	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
+	if (it == fOpenFiles.end() || it->second.treeId != treeId)
+		return;
+	OpenFile& open = it->second;
+	if (open.isDirectory) {
+		statusInOut = NT_STATUS_FILE_IS_A_DIRECTORY;
+		return;
+	}
+	if (!open.writeAccess) {
+		statusInOut = NT_STATUS_MEDIA_WRITE_PROTECTED;
+		return;
+	}
+
+	if (dataOffset < SMB2_HEADER_SIZE || dataOffset > SMB2_HEADER_SIZE + size
+		|| (size_t)(dataOffset - SMB2_HEADER_SIZE) + length > size) {
+		statusInOut = NT_STATUS_INVALID_PARAMETER;
+		return;
+	}
+	if (length > 1024 * 1024) {
+		statusInOut = NT_STATUS_INVALID_PARAMETER;
+		return;
+	}
+
+	const uint8* data = body + (dataOffset - SMB2_HEADER_SIZE);
+	ssize_t written = pwrite(open.fileFd, data, length, (off_t)offset);
+	if (written < 0) {
+		// the client deserves the real failure class: a full disk is
+		// not a permission problem, and the difference decides whether
+		// it retries or gives up
+		if (errno == ENOSPC)
+			statusInOut = NT_STATUS_DISK_FULL;
+		else if (errno == EACCES || errno == EROFS)
+			statusInOut = NT_STATUS_MEDIA_WRITE_PROTECTED;
+		else
+			statusInOut = NT_STATUS_UNEXPECTED_IO_ERROR;
+		return;
+	}
+
+	statusInOut = NT_STATUS_SUCCESS;
+
+	// MS-SMB2 2.2.22: structure size 17
+	response.Put16(17);
+	response.Put16(0); // reserved
+	response.Put32((uint32)written);
+	response.Put32(0); // remaining
+	response.Put16(0); // channel info offset
+	response.Put16(0); // channel info length
+}
+
+
+// MARK: flush
+
+void
+Connection::_HandleFlush(const uint8* body, size_t size, uint32 treeId,
+	WireWriter& response, uint32& statusInOut)
+{
+	statusInOut = NT_STATUS_INVALID_PARAMETER;
+	if (size < 24)
+		return;
+	uint64 volatileId = get_le64(body + 16);
+	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
+	if (it == fOpenFiles.end() || it->second.treeId != treeId)
+		return;
+	// FLUSH is the client's durability contract: reporting success when
+	// the disk never confirmed the write would be lying
+	if (!it->second.isDirectory && it->second.fileFd >= 0
+		&& fsync(it->second.fileFd) != 0) {
+		statusInOut = NT_STATUS_UNEXPECTED_IO_ERROR;
+		return;
+	}
+	statusInOut = NT_STATUS_SUCCESS;
+
+	response.Put16(4); // structure size
+	response.Put16(0); // reserved
+}
+
 // MARK: read
 
 void
-Connection::_HandleRead(const uint8* body, size_t size, WireWriter& response,
-	uint32& statusInOut)
+Connection::_HandleRead(const uint8* body, size_t size, uint32 treeId,
+	WireWriter& response, uint32& statusInOut)
 {
 	statusInOut = NT_STATUS_INVALID_PARAMETER;
 	// MS-SMB2 2.2.19: the fixed part is 48 bytes
@@ -459,7 +727,7 @@ Connection::_HandleRead(const uint8* body, size_t size, WireWriter& response,
 		// file id pair at 16..31, volatile half at 24
 
 	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
-	if (it == fOpenFiles.end())
+	if (it == fOpenFiles.end() || it->second.treeId != treeId)
 		return;
 	OpenFile& open = it->second;
 	if (open.isDirectory) {
@@ -511,7 +779,7 @@ Connection::_HandleRead(const uint8* body, size_t size, WireWriter& response,
 // MARK: query info
 
 void
-Connection::_HandleQueryInfo(const uint8* body, size_t size,
+Connection::_HandleQueryInfo(const uint8* body, size_t size, uint32 treeId,
 	WireWriter& response, uint32& statusInOut)
 {
 	statusInOut = NT_STATUS_INVALID_PARAMETER;
@@ -530,7 +798,7 @@ Connection::_HandleQueryInfo(const uint8* body, size_t size,
 	}
 
 	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
-	if (it == fOpenFiles.end())
+	if (it == fOpenFiles.end() || it->second.treeId != treeId)
 		return;
 	OpenFile& open = it->second;
 
@@ -657,7 +925,7 @@ Connection::_FillDirEntry(WireWriter& out, uint8 infoClass, const char* name,
 
 void
 Connection::_HandleQueryDirectory(const uint8* body, size_t size,
-	WireWriter& response, uint32& statusInOut)
+	uint32 treeId, WireWriter& response, uint32& statusInOut)
 {
 	statusInOut = NT_STATUS_INVALID_PARAMETER;
 	if (size < 32)
@@ -679,8 +947,10 @@ Connection::_HandleQueryDirectory(const uint8* body, size_t size,
 	}
 
 	std::map<uint64, OpenFile>::iterator it = fOpenFiles.find(volatileId);
-	if (it == fOpenFiles.end() || !it->second.isDirectory)
+	if (it == fOpenFiles.end() || it->second.treeId != treeId
+		|| !it->second.isDirectory) {
 		return;
+	}
 	OpenFile& open = it->second;
 
 	BString patternUtf8;
@@ -1171,15 +1441,31 @@ Connection::_HandleMessage(const uint8* message, size_t size, WireWriter& respon
 			uint32 closeStatus = NT_STATUS_INVALID_PARAMETER;
 			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
 				messageId, treeId, sessionId, creditCharge);
-			_HandleClose(body, bodySize, response, closeStatus);
+			_HandleClose(body, bodySize, treeId, response, closeStatus);
 			response.SetAt32(headerStart + 8, closeStatus);
+			break;
+		}
+		case SMB2_WRITE: {
+			uint32 writeStatus = NT_STATUS_INVALID_PARAMETER;
+			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
+				messageId, treeId, sessionId, creditCharge);
+			_HandleWrite(body, bodySize, treeId, response, writeStatus);
+			response.SetAt32(headerStart + 8, writeStatus);
+			break;
+		}
+		case SMB2_FLUSH: {
+			uint32 flushStatus = NT_STATUS_INVALID_PARAMETER;
+			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
+				messageId, treeId, sessionId, creditCharge);
+			_HandleFlush(body, bodySize, treeId, response, flushStatus);
+			response.SetAt32(headerStart + 8, flushStatus);
 			break;
 		}
 		case SMB2_READ: {
 			uint32 readStatus = NT_STATUS_INVALID_PARAMETER;
 			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
 				messageId, treeId, sessionId, creditCharge);
-			_HandleRead(body, bodySize, response, readStatus);
+			_HandleRead(body, bodySize, treeId, response, readStatus);
 			response.SetAt32(headerStart + 8, readStatus);
 			break;
 		}
@@ -1187,7 +1473,7 @@ Connection::_HandleMessage(const uint8* message, size_t size, WireWriter& respon
 			uint32 infoStatus = NT_STATUS_INVALID_PARAMETER;
 			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
 				messageId, treeId, sessionId, creditCharge);
-			_HandleQueryInfo(body, bodySize, response, infoStatus);
+			_HandleQueryInfo(body, bodySize, treeId, response, infoStatus);
 			response.SetAt32(headerStart + 8, infoStatus);
 			break;
 		}
@@ -1195,7 +1481,7 @@ Connection::_HandleMessage(const uint8* message, size_t size, WireWriter& respon
 			uint32 queryStatus = NT_STATUS_INVALID_PARAMETER;
 			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
 				messageId, treeId, sessionId, creditCharge);
-			_HandleQueryDirectory(body, bodySize, response, queryStatus);
+			_HandleQueryDirectory(body, bodySize, treeId, response, queryStatus);
 			response.SetAt32(headerStart + 8, queryStatus);
 			break;
 		}
@@ -1205,9 +1491,30 @@ Connection::_HandleMessage(const uint8* message, size_t size, WireWriter& respon
 			response.Put16(4); // structure size
 			response.Put16(0); // reserved
 			break;
+		case SMB2_TREE_DISCONNECT: {
+			std::map<uint32, TreeConnection>::iterator treeIt =
+				fTrees.find(treeId);
+			uint32 discStatus = NT_STATUS_INVALID_PARAMETER;
+			_WriteResponseHeader(response, command, NT_STATUS_INVALID_PARAMETER,
+				messageId, treeId, sessionId, creditCharge);
+			if (treeIt != fTrees.end()) {
+				_CloseFilesOfTree(treeId);
+				delete treeIt->second.bridge;
+				fTrees.erase(treeIt);
+				discStatus = NT_STATUS_SUCCESS;
+			}
+			response.SetAt32(headerStart + 8, discStatus);
+			response.Put16(4); // structure size
+			response.Put16(0); // reserved
+			break;
+		}
 		case SMB2_LOGOFF:
-			// the session carries no state worth tearing down yet; accepting
-			// the logoff keeps client-side disconnect paths clean
+			// logging off invalidates everything the session ever
+			// opened: handles must not outlive the session they belong
+			// to (with guest sessions this is nearly theoretical, but
+			// the lifetime rules are the same ones real auth will need)
+			_CloseAllFilesAndTrees();
+			fSessionEstablished = false;
 			_WriteResponseHeader(response, command, NT_STATUS_SUCCESS,
 				messageId, treeId, sessionId, creditCharge);
 			response.Put16(4); // structure size

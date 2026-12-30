@@ -70,6 +70,8 @@ static const uint32 NT_STATUS_INSUFFICIENT_RESOURCES	= 0xc000009a;
 static const uint32 NT_STATUS_USER_SESSION_DELETED	= 0xc0000203;
 static const uint32 NT_STATUS_NETWORK_NAME_DELETED	= 0xc00000c9;
 static const uint32 NT_STATUS_NO_SUCH_FILE			= 0xc000000f;
+static const uint32 NT_STATUS_UNEXPECTED_IO_ERROR	= 0xc00000e9;
+static const uint32 NT_STATUS_DISK_FULL				= 0xc000007f;
 
 // NEGOTIATE security modes (MS-SMB2 2.2.3)
 static const uint16 SMB2_NEGOTIATE_SIGNING_ENABLED	= 0x0001;
@@ -301,7 +303,10 @@ static const uint32 NT_STATUS_NOT_A_DIRECTORY		= 0xc0000103;
 static const uint32 NT_STATUS_FILE_IS_A_DIRECTORY	= 0xc00000ba;
 static const uint32 NT_STATUS_BUFFER_OVERFLOW		= 0x80000005;
 static const uint32 NT_STATUS_INFO_LENGTH_MISMATCH	= 0xc0000004;
+static const uint32 NT_STATUS_DIRECTORY_NOT_EMPTY	= 0xc0000101;
 static const uint32 NT_STATUS_END_OF_FILE			= 0xc0000011;
+static const uint32 NT_STATUS_OBJECT_NAME_COLLISION	= 0xc0000035;
+static const uint32 NT_STATUS_MEDIA_WRITE_PROTECTED	= 0xc00000a2;
 
 // query-directory information classes (subset, MS-FSCC 2.4)
 static const uint8 SMB2_FILE_BOTH_DIRECTORY_INFORMATION	= 0x03;

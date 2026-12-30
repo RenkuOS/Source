@@ -68,16 +68,29 @@ private:
 									uint32 treeId, WireWriter& response,
 									uint32& statusInOut);
 			void				_HandleClose(const uint8* body, size_t size,
-									WireWriter& response, uint32& statusInOut);
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
 			void				_HandleQueryDirectory(const uint8* body, size_t size,
-									WireWriter& response, uint32& statusInOut);
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
 			void				_HandleRead(const uint8* body, size_t size,
-									WireWriter& response, uint32& statusInOut);
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
+			void				_HandleWrite(const uint8* body, size_t size,
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
+			void				_HandleFlush(const uint8* body, size_t size,
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
 			void				_HandleQueryInfo(const uint8* body, size_t size,
-									WireWriter& response, uint32& statusInOut);
+									uint32 treeId, WireWriter& response,
+									uint32& statusInOut);
 
 			struct OpenFile {
+				bool		writeAccess;
 				bool		isDirectory;
+				bool		deleteOnClose;
+				uint32		treeId;
 				DIR*		dirHandle;
 				int			fileFd;
 				BString		absolutePath;
@@ -91,7 +104,9 @@ private:
 				bool				writeAccess;
 			};
 
-			void				_CloseOpenFile(OpenFile& file);
+			status_t			_CloseOpenFile(OpenFile& file);
+			void				_CloseFilesOfTree(uint32 treeId);
+			void				_CloseAllFilesAndTrees();
 			void				_FillDirEntry(WireWriter& out, uint8 infoClass,
 									const char* name, const char* absolutePath,
 									uint32& entrySizeOut);
