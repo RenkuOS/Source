@@ -104,6 +104,15 @@ arm64_common_cpu_startup(uint32 cpu)
 	uint64 el = arch_exception_level();
 	bool e2h = false;
 	if (el == 2) {
+		// Not all of MDCR_EL2 has a defined reset value. Clear it, so that EL1
+		// can use the performance monitors without a trap and the cycle counter
+		// also counts at EL2, and leave all event counters to the kernel.
+		uint64 mdcr = 0;
+		uint64 pmu = ID_AA64DFR0_PMU_VER(READ_SPECIALREG(ID_AA64DFR0_EL1));
+		if (pmu != ID_AA64DFR0_PMU_VER_NONE && pmu != ID_AA64DFR0_PMU_VER_IMPL)
+			mdcr = (READ_SPECIALREG(PMCR_EL0) & PMCR_N_MASK) >> PMCR_N_SHIFT;
+		WRITE_SPECIALREG(MDCR_EL2, mdcr);
+
 		uint64 id_aa64mmfr1_el1 = READ_SPECIALREG(ID_AA64MMFR1_EL1);
 		if (ID_AA64MMFR1_VH(id_aa64mmfr1_el1) == ID_AA64MMFR1_VH_IMPL) {
 			e2h = true;

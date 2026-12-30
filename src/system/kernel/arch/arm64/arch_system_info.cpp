@@ -33,11 +33,18 @@ static bigtime_t sFrequencyTime[SMP_MAX_CPUS];
 
 
 /*!	The clock of the calling CPU, measured: the cycle counter of its PMU against
-	the generic timer, for about 50 us. Interrupts are disabled.
+	the generic timer, for about 50 us. 0 if it has no architectural PMU.
+	Interrupts are disabled.
 */
 static void
 measure_frequency(void* _frequency, int cpu)
 {
+	uint64 pmu = ID_AA64DFR0_PMU_VER(READ_SPECIALREG(ID_AA64DFR0_EL1));
+	if (pmu == ID_AA64DFR0_PMU_VER_NONE || pmu == ID_AA64DFR0_PMU_VER_IMPL) {
+		*(uint64*)_frequency = 0;
+		return;
+	}
+
 	// count at EL0, EL1 and, for a kernel that runs there, EL2
 	WRITE_SPECIALREG(PMCCFILTR_EL0, 1 << 27);
 	WRITE_SPECIALREG(PMCNTENSET_EL0, 1u << 31);
@@ -97,9 +104,7 @@ arch_system_info_init(struct kernel_args *args)
 status_t
 arch_get_frequency(uint64 *frequency, int32 cpu)
 {
-	uint64 pmu = ID_AA64DFR0_PMU_VER(READ_SPECIALREG(ID_AA64DFR0_EL1));
-	if (pmu == ID_AA64DFR0_PMU_VER_NONE || pmu == ID_AA64DFR0_PMU_VER_IMPL
-		|| gCPU[cpu].disabled) {
+	if (gCPU[cpu].disabled) {
 		*frequency = 0;
 		return B_OK;
 	}
