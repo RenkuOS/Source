@@ -29,6 +29,7 @@
 
 #include <ByteOrder.h>
 #include <KernelExport.h>
+#include <kernel.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 
@@ -44,6 +45,12 @@ extern void* gFDT;
 
 static const phys_addr_t kDoorbellBase = 0xc883c000;
 static const phys_addr_t kMemoryBase = 0xc8013000;
+
+// The pins of bank GPIOAO, as in NetBSD's mesongxl_pinctrl.c. A set bit makes
+// the pin an input.
+static const phys_addr_t kAlwaysOnBase = 0xc8100000;
+static const uint32 kPinDirection = 0x24 / 4;
+static const uint32 kPowerKey = 1 << 2;		// GPIOAO_2
 
 // registers of a doorbell
 static const uint32 kSet = 0x0 / 4;
@@ -157,9 +164,35 @@ get_temperature(int32* _celsius)
 // #pragma mark - module
 
 
+/*!	Releases the power key: a low level of its pin is a pressed key, which starts
+	the machine again as soon as it is off, and the boot loader can leave the pin
+	as an output that is low. As an input it has a pull-up (S905X datasheet, page
+	18).
+*/
+static void
+prepare_power_off(bool reboot, void*)
+{
+	if (reboot || fdt_node_check_compatible(gFDT, 0, "amlogic,s905x") != 0)
+		return;
+
+	volatile uint32* registers;
+	area_id area = map_physical_memory("meson always-on", kAlwaysOnBase,
+		B_PAGE_SIZE, B_ANY_KERNEL_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&registers);
+	if (area < 0)
+		return;
+	registers[kPinDirection] |= kPowerKey;
+	device_barrier();
+	snooze(10000);
+		// the pin was high by then on the Beelink Mini MXIII II
+	delete_area(area);
+}
+
+
 static void
 uninit()
 {
+	unregister_kernel_shutdown_hook(&prepare_power_off, NULL);
 	if (sDoorbellArea >= 0)
 		delete_area(sDoorbellArea);
 	if (sMemoryArea >= 0)
@@ -191,6 +224,10 @@ init()
 	// whatever the boot loader left behind
 	volatile uint32* toSCP = sDoorbells + sLowPriority.toSCP / 4;
 	toSCP[kClear] = toSCP[kState];
+
+	// without it the machine works, but may not stay off
+	if (register_kernel_shutdown_hook(&prepare_power_off, NULL, NULL) != B_OK)
+		ERROR("the power key will not be released before a power off\n");
 	return B_OK;
 }
 
