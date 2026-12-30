@@ -28,6 +28,10 @@
 #define ERROR(x...) dprintf("\33[34mext2:\33[0m " x)
 
 
+// block bitmap, inode bitmap, and inode table
+static const uint32 kNumMetadataRanges = 3;
+
+
 class AllocationBlockGroup : public TransactionListener {
 public:
 						AllocationBlockGroup();
@@ -61,8 +65,8 @@ private:
 			void		_AddFreeRange(uint32 start, uint32 length);
 			void		_LockInTransaction(Transaction& transaction);
 			status_t	_InitGroup(Transaction& transaction);
-			bool		_IsSparse();
-			uint32		_FirstFreeBlock();
+			uint32		_GetMetadataRange(uint32 index, uint32& _start) const;
+			void		_SaveState();
 			void		_SetBlockBitmapChecksum(BitmapBlock& block);
 			bool		_VerifyBlockBitmapChecksum(BitmapBlock& block);
 
@@ -141,10 +145,33 @@ AllocationBlockGroup::Initialize(Volume* volume, uint32 blockGroup,
 	}
 
 	if (fGroupDescriptor->Flags() & EXT2_BLOCK_GROUP_BLOCK_UNINIT) {
-		fFreeBits = fGroupDescriptor->FreeBlocks(fVolume->Has64bitFeature());
-		fLargestLength = fFreeBits;
-		fLargestStart = _FirstFreeBlock();
+		// The bitmap is only valid after _InitGroup(). Until then, use the
+		// blocks after the metadata.
 		TRACE("Group %" B_PRIu32 " is uninit\n", fBlockGroup);
+		fFreeBits = fGroupDescriptor->FreeBlocks(fVolume->Has64bitFeature());
+
+		uint32 metadataBlocks = 0;
+		uint32 start = 0;
+		for (uint32 i = 0; i < kNumMetadataRanges; i++) {
+			uint32 rangeStart = 0;
+			uint32 length = _GetMetadataRange(i, rangeStart);
+			metadataBlocks += length;
+			start = max_c(start, rangeStart + length);
+		}
+
+		if (fFreeBits + metadataBlocks == fNumBits) {
+			fFirstFree = start;
+			fLargestStart = start;
+			fLargestLength = fNumBits - start;
+		} else {
+			// There is something else in this group, don't allocate from it
+			ERROR("AllocationBlockGroup(%" B_PRIu32 ")::Initialize(): "
+				"%" B_PRIu32 " free blocks in uninitialized group, but %"
+				B_PRIu32 " metadata blocks\n", fBlockGroup, fFreeBits,
+				metadataBlocks);
+		}
+
+		_SaveState();
 		return B_OK;
 	}
 	
@@ -162,11 +189,7 @@ AllocationBlockGroup::Initialize(Volume* volume, uint32 blockGroup,
 		return B_BAD_DATA;
 	}
 
-	fPreviousFreeBits = fFreeBits;
-	fPreviousFirstFree = fFirstFree;
-	fPreviousLargestStart = fLargestStart;
-	fPreviousLargestLength = fLargestLength;
-	
+	_SaveState();
 	return status;
 }
 
@@ -230,7 +253,9 @@ AllocationBlockGroup::Allocate(Transaction& transaction, fsblock_t _start,
 		return B_BAD_VALUE;
 
 	_LockInTransaction(transaction);
-	_InitGroup(transaction);
+	status_t status = _InitGroup(transaction);
+	if (status != B_OK)
+		return status;
 
 	BitmapBlock block(fVolume, fNumBits);
 
@@ -250,7 +275,9 @@ AllocationBlockGroup::Allocate(Transaction& transaction, fsblock_t _start,
 	fFreeBits -= length;
 	fGroupDescriptor->SetFreeBlocks(fFreeBits, fVolume->Has64bitFeature());
 	_SetBlockBitmapChecksum(block);
-	fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	status = fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	if (status != B_OK)
+		return status;
 
 	if (start == fLargestStart) {
 		if (fFirstFree == fLargestStart)
@@ -356,9 +383,8 @@ AllocationBlockGroup::Free(Transaction& transaction, uint32 start,
 	fFreeBits += length;
 	fGroupDescriptor->SetFreeBlocks(fFreeBits, fVolume->Has64bitFeature());
 	_SetBlockBitmapChecksum(block);
-	fVolume->WriteBlockGroup(transaction, fBlockGroup);
 
-	return B_OK;
+	return fVolume->WriteBlockGroup(transaction, fBlockGroup);
 }
 
 
@@ -453,14 +479,21 @@ AllocationBlockGroup::_InitGroup(Transaction& transaction)
 	if (!blockBitmap.SetToWritable(transaction, fBitmapBlock))
 		return B_ERROR;
 
-	blockBitmap.Mark(0, _FirstFreeBlock(), true);
 	blockBitmap.Unmark(0, fNumBits, true);
-	
+	for (uint32 i = 0; i < kNumMetadataRanges; i++) {
+		uint32 start = 0;
+		uint32 length = _GetMetadataRange(i, start);
+		if (length > 0)
+			blockBitmap.Mark(start, length, true);
+	}
+
 	fGroupDescriptor->SetFlags(flags & ~EXT2_BLOCK_GROUP_BLOCK_UNINIT);
 	_SetBlockBitmapChecksum(blockBitmap);
-	fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	status_t status = fVolume->WriteBlockGroup(transaction, fBlockGroup);
+	if (status != B_OK)
+		return status;
 
-	status_t status = _ScanFreeRanges();
+	status = _ScanFreeRanges();
 	if (status != B_OK)
 		return status;
 
@@ -480,47 +513,46 @@ AllocationBlockGroup::_InitGroup(Transaction& transaction)
 }
 
 
-bool
-AllocationBlockGroup::_IsSparse()
+/*!	Returns the length of a range of blocks in this group that its own
+	metadata uses, 0 if there is none: with flex_bg, it can be in another group.
+*/
+uint32
+AllocationBlockGroup::_GetMetadataRange(uint32 index, uint32& _start) const
 {
-	if (fBlockGroup <= 1)
-		return true;
-	if (fBlockGroup & 0x1)
-		return false;
+	bool has64bit = fVolume->Has64bitFeature();
+	fsblock_t block;
+	uint32 length = 1;
 
-	uint32 i = fBlockGroup;
-	while (i % 7 == 0)
-		i /= 7;
-	if (i == 1)
-		return true;
+	switch (index) {
+		case 0:
+			block = fBitmapBlock;
+			break;
+		case 1:
+			block = fGroupDescriptor->InodeBitmap(has64bit);
+			break;
+		default:
+			block = fGroupDescriptor->InodeTable(has64bit);
+			length = ((uint64)fVolume->InodesPerGroup() * fVolume->InodeSize()
+				+ fVolume->BlockSize() - 1) / fVolume->BlockSize();
+			break;
+	}
 
-	i = fBlockGroup;
-	while (i % 5 == 0)
-		i /= 5;
-	if (i == 1)
-		return true;
+	if (block < fStart || block >= fStart + fNumBits)
+		return 0;
 
-	i = fBlockGroup;
-	while (i % 3 == 0)
-		i /= 3;
-	if (i == 1)
-		return true;
-
-	return false;
+	_start = block - fStart;
+	return min_c(length, fNumBits - _start);
 }
 
 
-uint32
-AllocationBlockGroup::_FirstFreeBlock()
+/*!	Remembers the state to go back to if a transaction fails. */
+void
+AllocationBlockGroup::_SaveState()
 {
-	uint32 first = 1;
-	if (_IsSparse())
-		first = 0;
-	else if (!fVolume->HasMetaGroupFeature()) {
-		first += fVolume->SuperBlock().ReservedGDTBlocks();
-		first += fVolume->NumGroups();
-	}
-	return first;
+	fPreviousFreeBits = fFreeBits;
+	fPreviousFirstFree = fFirstFree;
+	fPreviousLargestStart = fLargestStart;
+	fPreviousLargestLength = fLargestLength;
 }
 
 
@@ -560,10 +592,7 @@ AllocationBlockGroup::TransactionDone(bool success)
 	if (success) {
 		TRACE("AllocationBlockGroup::TransactionDone(): The transaction "
 			"succeeded, discarding previous state\n");
-		fPreviousFreeBits = fFreeBits;
-		fPreviousFirstFree = fFirstFree;
-		fPreviousLargestStart = fLargestStart;
-		fPreviousLargestLength = fLargestLength;
+		_SaveState();
 	} else {
 		TRACE("AllocationBlockGroup::TransactionDone(): The transaction "
 			"failed, restoring to previous state\n");

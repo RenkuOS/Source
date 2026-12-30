@@ -266,6 +266,8 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions)
 
 		cache_add_transaction_listener(fFilesystemBlockCache, fTransactionID,
 			TRANSACTION_IDLE, _TransactionIdle, this);
+
+		fFilesystemVolume->TransactionStarted();
 	}
 
 	return B_OK;
@@ -287,6 +289,8 @@ Journal::Unlock(Transaction* owner, bool success)
 				return status;
 
 			TRACE("Journal::Unlock(): Returned from _TransactionDone\n");
+			fFilesystemVolume->TransactionDone(success);
+
 			bool separateSubTransactions = fSeparateSubTransactions;
 			fSeparateSubTransactions = true;
 			TRACE("Journal::Unlock(): Notifying listeners for: %p\n", owner);
@@ -513,7 +517,6 @@ Journal::_WriteTransactionToLog()
 	TRACE("Journal::_WriteTransactionToLog(): finished managing space for "
 		"the transaction\n");
 
-	fHasSubTransaction = false;
 	if (!fIsStarted)
 		StartLog();
 
@@ -558,6 +561,7 @@ Journal::_WriteTransactionToLog()
 	if (status != B_OK) {
 		TRACE("Journal::_WriteTransactionToLog(): Transaction has no blocks to "
 			"write\n");
+		fHasSubTransaction = false;
 		return B_OK;
 	}
 
@@ -645,6 +649,9 @@ Journal::_WriteTransactionToLog()
 	mutex_lock(&fLogEntriesLock);
 	fLogEntries.Add(logEntry);
 	mutex_unlock(&fLogEntriesLock);
+
+	// Only now: if writing the log fails, just the sub transaction is aborted.
+	fHasSubTransaction = false;
 
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fFilesystemBlockCache,

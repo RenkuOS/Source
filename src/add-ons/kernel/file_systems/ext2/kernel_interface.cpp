@@ -178,15 +178,18 @@ ext2_write_fs_info(fs_volume* _volume, const struct fs_info* info, uint32 mask)
 	if (volume->IsReadOnly())
 		return B_READ_ONLY_DEVICE;
 
-	MutexLocker locker(volume->Lock());
-
 	status_t status = B_BAD_VALUE;
 
 	if (mask & FS_WRITE_FSINFO_NAME) {
 		Transaction transaction(volume->GetJournal());
+		MutexLocker locker(volume->Lock());
+
 		volume->SetName(info->volume_name);
 		status = volume->WriteSuperBlock(transaction);
-		transaction.Done();
+		locker.Unlock();
+
+		if (status == B_OK)
+			status = transaction.Done();
 	}
 	return status;
 }
