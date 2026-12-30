@@ -1163,7 +1163,8 @@ void
 Painter::FillRectVerticalGradient(BRect r,
 	const BGradientLinear& gradient) const
 {
-	if (!fValidClipping)
+	// Without color stops, there is nothing to draw.
+	if (!fValidClipping || gradient.CountColorStops() == 0)
 		return;
 
 	// Make sure the color array is no larger than the screen height.
@@ -2163,6 +2164,10 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient)
 {
 	GTRACE("Painter::_RasterizePath\n");
 
+	// Without color stops, there is nothing to draw.
+	if (gradient.CountColorStops() == 0)
+		return BRect(0, 0, -1, -1);
+
 	agg::trans_affine gradientTransform;
 
 	switch (gradient.GetType()) {
@@ -2277,16 +2282,15 @@ Painter::_MakeGradient(const BGradient& gradient, int32 colorCount,
 		+ arrayOffset;
 	if (index > arraySize)
 		index = arraySize;
-	// Make sure we fill the entire array in case the gradient is outside.
-	if (index > 0) {
-		uint8* c = (uint8*)&colors[0];
-		for (int32 i = 0; i < index; i++) {
-			c[0] = from->color.blue;
-			c[1] = from->color.green;
-			c[2] = from->color.red;
-			c[3] = from->color.alpha;
-			c += 4;
-		}
+	// Make sure we fill the entire array in case the gradient is outside, or an
+	// offset is not a number.
+	uint8* c = (uint8*)&colors[0];
+	for (int32 i = 0; i < arraySize; i++) {
+		c[0] = from->color.blue;
+		c[1] = from->color.green;
+		c[2] = from->color.red;
+		c[3] = from->color.alpha;
+		c += 4;
 	}
 
 	// interpolate "from" to "to"
@@ -2362,7 +2366,8 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 	if (stopCount == 0)
 		return;
 
-	// The stops don't have to cover the whole array, make sure we fill it.
+	// The stops don't have to cover the whole array, make sure we fill it. If
+	// they are all at one offset, the last one is used from there on.
 	const BGradient::ColorStop* first = gradient.ColorStopAtFast(0);
 	const BGradient::ColorStop* last = gradient.ColorStopAtFast(stopCount - 1);
 	agg::rgba8 firstColor(first->color.red, first->color.green,
@@ -2371,12 +2376,10 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		last->color.blue, last->color.alpha);
 	// The offsets come from the client and are not checked anywhere else.
 	const int arraySize = (int)array.size();
-	for (int j = 0; j < clamp_gradient_offset(first->offset, arraySize); j++)
-		array[j] = firstColor;
-	for (int j = clamp_gradient_offset(last->offset, arraySize) + 1;
-			j < arraySize; j++) {
-		array[j] = lastColor;
-	}
+	const int firstIndex = clamp_gradient_offset(first->offset, arraySize);
+	const int lastIndex = clamp_gradient_offset(last->offset, arraySize);
+	for (int j = 0; j < arraySize; j++)
+		array[j] = j < firstIndex && j <= lastIndex ? firstColor : lastColor;
 
 	for (int i = 0; i < stopCount - 1; i++) {
 		BGradient::ColorStop* from = gradient.ColorStopAtFast(i);
