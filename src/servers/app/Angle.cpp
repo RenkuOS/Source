@@ -43,6 +43,7 @@ static float sTanTable[360];
 Angle::Angle(float angle)
 	: fAngleValue(angle)
 {
+	Normalize();
 	_InitTrigTables();
 }
 
@@ -67,6 +68,9 @@ Angle::Normalize()
     fAngleValue = fmodf(fAngleValue, 360);
     if (fAngleValue < 0)
         fAngleValue += 360;
+    // NaN, or a tiny negative value that was rounded up to 360
+    if (!(fAngleValue < 360))
+        fAngleValue = 0;
 }
 
 /*!

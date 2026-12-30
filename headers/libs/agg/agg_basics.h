@@ -217,7 +217,7 @@ namespace agg
     {
         AGG_INLINE static int iround(double v)
         {
-            if(v < double(-Limit)) return -Limit;
+            if(!(v >= double(-Limit))) return -Limit; // NaN, too
             if(v > double( Limit)) return  Limit;
             return agg::iround(v);
         }

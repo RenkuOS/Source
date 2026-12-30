@@ -74,8 +74,12 @@
 	typedef agg::renderer_scanline_bin_solid<renderer_base>		renderer_bin_type;
 	typedef agg::renderer_scanline_subpix_solid<renderer_base>  renderer_subpix_type;
 
-	typedef agg::rasterizer_scanline_aa<>						rasterizer_type;
-	typedef agg::rasterizer_scanline_aa_subpix<>				rasterizer_subpix_type;
+	// These clamp coordinates that don't fit into an int, the default ones
+	// overflow and then don't clip.
+	typedef agg::rasterizer_scanline_aa<
+		agg::rasterizer_sl_clip_int_sat>						rasterizer_type;
+	typedef agg::rasterizer_scanline_aa_subpix<
+		agg::rasterizer_sl_clip_int_sat>						rasterizer_subpix_type;
 
 #endif // DEFINES_H
 

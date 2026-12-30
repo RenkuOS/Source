@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app odd_numbers ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest odd_numbers_test :
+	odd_numbers_test.cpp
+	: be [ TargetLibsupc++ ]
+;

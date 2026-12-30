@@ -227,12 +227,24 @@ namespace agg
     }
 
     //------------------------------------------------------------------------
+    // The subdivision ends early only if the points are finite and not too far
+    // apart, else it makes up to 2^33 calls. False for NaN, too.
+    static inline bool can_subdivide(double size, double scale)
+    {
+        return size * scale < 1e10;
+    }
+
+    //------------------------------------------------------------------------
     void curve3_div::bezier(double x1, double y1, 
                             double x2, double y2, 
                             double x3, double y3)
     {
         m_points.add(point_d(x1, y1));
-        recursive_bezier(x1, y1, x2, y2, x3, y3, 0);
+        if(can_subdivide(fabs(x1) + fabs(y1) + fabs(x2) + fabs(y2) +
+                         fabs(x3) + fabs(y3), m_approximation_scale))
+        {
+            recursive_bezier(x1, y1, x2, y2, x3, y3, 0);
+        }
         m_points.add(point_d(x3, y3));
     }
 
@@ -605,7 +617,12 @@ namespace agg
                             double x4, double y4)
     {
         m_points.add(point_d(x1, y1));
-        recursive_bezier(x1, y1, x2, y2, x3, y3, x4, y4, 0);
+        if(can_subdivide(fabs(x1) + fabs(y1) + fabs(x2) + fabs(y2) +
+                         fabs(x3) + fabs(y3) + fabs(x4) + fabs(y4),
+                         m_approximation_scale))
+        {
+            recursive_bezier(x1, y1, x2, y2, x3, y3, x4, y4, 0);
+        }
         m_points.add(point_d(x4, y4));
     }
 
