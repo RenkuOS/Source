@@ -11,6 +11,7 @@
 #include "AbstractProcess.h"
 
 #include <String.h>
+#include <StringList.h>
 
 #include <package/Context.h>
 #include <package/PackageRoster.h>
@@ -50,6 +51,9 @@ private:
 									BPackageKit::BPackageRoster& roster,
 									BPackageKit::BRepositoryCache* cache);
 
+			void				_LoadRefreshedNames();
+			void				_StoreRefreshedName(const BString& repoName);
+
 			void				_NotifyError(const BString& error) const;
 			void				_NotifyError(const BString& error,
 									const BString& details) const;
@@ -57,6 +61,8 @@ private:
 private:
 			Model*				fModel;
 			bool				fForce;
+			BStringList			fRefreshedNames;
+			int32				fFailureCount;
 };
 
 #endif // LOCAL_REPOSITORY_UPDATE_PROCESS__H

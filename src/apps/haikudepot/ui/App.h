@@ -21,7 +21,6 @@ public:
 
 	virtual	bool				QuitRequested();
 	virtual	void				ReadyToRun();
-			bool				IsFirstRun();
 
 	virtual	void				MessageReceived(BMessage* message);
 	virtual void				RefsReceived(BMessage* message);
@@ -39,7 +38,6 @@ private:
 			bool				_LaunchPackageDaemon();
 
 			bool				_CheckTestFile();
-	static	bool				_CheckIsFirstRun();
 			void				_ClearCacheOnVersionChange();
 
 private:
@@ -48,8 +46,6 @@ private:
 
 			BMessage			fSettings;
 			bool				fSettingsRead;
-
-			bool				fIsFirstRun;
 };
 
 

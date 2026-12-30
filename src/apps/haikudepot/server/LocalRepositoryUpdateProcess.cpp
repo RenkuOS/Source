@@ -16,12 +16,12 @@
 #include <package/PackageRoster.h>
 #include <package/RefreshRepositoryRequest.h>
 
-#include "App.h"
 #include "AppUtils.h"
 #include "DecisionProvider.h"
 #include "JobStateListener.h"
 #include "Logger.h"
 #include "HaikuDepotConstants.h"
+#include "StorageUtils.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -32,12 +32,21 @@ using namespace BPackageKit;
 using namespace BPackageKit::BManager::BPrivate;
 
 
+/*!	This file has the names of the repositories that were refreshed successfully
+	at least once, one in each line. The caches that are part of an installation
+	image only cover the packages of that image, so that until then, the existing
+	cache of a repository is not good enough.
+*/
+static const char* const kRefreshedFileName = "repositories-refreshed.txt";
+
+
 LocalRepositoryUpdateProcess::LocalRepositoryUpdateProcess(
 	Model *model, bool force)
 	:
 	AbstractProcess(),
 	fModel(model),
-	fForce(force)
+	fForce(force),
+	fFailureCount(0)
 {
 }
 
@@ -68,6 +77,9 @@ LocalRepositoryUpdateProcess::RunInternal()
 	BStringList repoNames;
 	HDINFO("[%s] will update local repositories' caches", Name());
 
+	_LoadRefreshedNames();
+	fFailureCount = 0;
+
 	status_t result = roster.GetRepositoryNames(repoNames);
 
 	if (result == B_OK) {
@@ -89,8 +101,8 @@ LocalRepositoryUpdateProcess::RunInternal()
 	}
 
 	if (result == B_OK) {
-		HDINFO("[%s] did update %" B_PRIi32 " local repositories' caches",
-			Name(), repoNames.CountStrings());
+		HDINFO("[%s] did process %" B_PRIi32 " local repositories' caches; %" B_PRIi32 " failed",
+			Name(), repoNames.CountStrings(), fFailureCount);
 	}
 
 	return result;
@@ -114,9 +126,11 @@ LocalRepositoryUpdateProcess::_ShouldRunForRepositoryName(
 		return true;
 	}
 
-	if (static_cast<App*>(be_app)->IsFirstRun()) {
-		HDINFO("[%s] am updating cache for repo [%s] as this is the first"
-			" time that the application has run", Name(), repoName.String());
+	// If it could not be refreshed, for example because there was no network yet,
+	// it is tried again each time the application is started.
+	if (!fRefreshedNames.HasString(repoName)) {
+		HDINFO("[%s] am updating cache for repo [%s] as it has not been refreshed yet",
+			Name(), repoName.String());
 		return true;
 	}
 
@@ -141,12 +155,21 @@ LocalRepositoryUpdateProcess::_RunForRepositoryName(const BString& repoName,
 		if (_ShouldRunForRepositoryName(repoName, roster, cache)) {
 			try {
 				BRefreshRepositoryRequest refreshRequest(context, repoConfig);
-				result = refreshRequest.Process();
-				HDINFO("[%s] did update local repo [%s] cache", Name(), repoName.String());
-				result = B_OK;
+				status_t refreshResult = refreshRequest.Process();
+				if (refreshResult == B_OK) {
+					HDINFO("[%s] did update local repo [%s] cache", Name(), repoName.String());
+					_StoreRefreshedName(repoName);
+				} else {
+					// carry on with the cache that is there already
+					HDERROR("[%s] failed to update local repo [%s] cache: %s", Name(),
+						repoName.String(), strerror(refreshResult));
+					fFailureCount++;
+				}
 			} catch (BFatalErrorException& ex) {
+				fFailureCount++;
 				_NotifyError(ex.Message(), ex.Details());
 			} catch (BException& ex) {
+				fFailureCount++;
 				_NotifyError(ex.Message());
 			}
 		}
@@ -155,6 +178,43 @@ LocalRepositoryUpdateProcess::_RunForRepositoryName(const BString& repoName,
 	}
 
 	return result;
+}
+
+
+void
+LocalRepositoryUpdateProcess::_LoadRefreshedNames()
+{
+	fRefreshedNames.MakeEmpty();
+
+	BPath path;
+	bool exists = false;
+	if (StorageUtils::LocalWorkingFilesPath(kRefreshedFileName, path, false) != B_OK
+		|| StorageUtils::ExistsObject(path, &exists, NULL, NULL) != B_OK || !exists) {
+		return;
+	}
+
+	BString names;
+	if (StorageUtils::AppendToString(path, names) == B_OK)
+		names.Split("\n", true, fRefreshedNames);
+}
+
+
+void
+LocalRepositoryUpdateProcess::_StoreRefreshedName(const BString& repoName)
+{
+	if (fRefreshedNames.HasString(repoName))
+		return;
+
+	fRefreshedNames.Add(repoName);
+
+	BString line(repoName);
+	line << "\n";
+
+	BPath path;
+	if (StorageUtils::LocalWorkingFilesPath(kRefreshedFileName, path, false) != B_OK
+		|| StorageUtils::AppendToFile(line, path) != B_OK) {
+		HDERROR("unable to store that the repo [%s] has been refreshed", repoName.String());
+	}
 }
 
 
