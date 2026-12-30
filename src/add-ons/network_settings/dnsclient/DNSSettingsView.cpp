@@ -141,8 +141,12 @@ DNSSettingsView::Revert()
 	file.SetTo(fOriginalText);
 
 	status_t status = _Write(fOriginalText);
-	if (status == B_OK && !file.IsStatic())
+	if (status == B_OK && !file.IsStatic()
+		&& (file.IsFromNetServer() || file.Servers().IsEmpty())) {
+		// The network may have changed since the file was written. Servers
+		// that are not from net_server must stay, as it would remove them.
 		status = _UpdateResolver();
+	}
 	_Load();
 
 	if (status == B_OK) {
@@ -265,6 +269,7 @@ DNSSettingsView::_Apply()
 
 	BString path;
 	BString text;
+	BStringList removedServers;
 	status_t status = ResolverFile::GetPath(path);
 	if (status == B_OK) {
 		status = ResolverFile::Read(path, text);
@@ -285,6 +290,7 @@ DNSSettingsView::_Apply()
 		}
 		file.SetServers(servers);
 		file.SetDomain(fDomain->Text());
+		removedServers = file.InvalidServers();
 
 		status = _Write(file.ToString());
 	}
@@ -303,6 +309,15 @@ DNSSettingsView::_Apply()
 
 	if (status != B_OK)
 		_ShowSaveError(status);
+	else if (!isStatic && fServerListView->IsEmpty()) {
+		_ShowError(B_TRANSLATE("No DNS servers are set yet. The network may "
+			"provide them later. To enter your own, choose the static mode."));
+	} else if (isStatic && !removedServers.IsEmpty()) {
+		BString error(B_TRANSLATE("These entries are not addresses of DNS "
+			"servers and have been removed:"));
+		error << "\n\n" << removedServers.Join("\n");
+		_ShowError(error);
+	}
 }
 
 
@@ -392,7 +407,7 @@ DNSSettingsView::_UpdateControls()
 void
 DNSSettingsView::_ShowError(const char* text)
 {
-	BAlert* alert = new BAlert(B_TRANSLATE("DNS settings error"), text,
+	BAlert* alert = new BAlert(B_TRANSLATE("DNS settings"), text,
 		B_TRANSLATE("OK"));
 	alert->Go(NULL);
 }

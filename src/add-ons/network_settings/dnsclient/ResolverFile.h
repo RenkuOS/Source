@@ -25,9 +25,14 @@ public:
 			void				SetStatic(bool isStatic)
 									{ fStatic = isStatic; }
 
+			bool				IsFromNetServer() const
+									{ return fFromNetServer; }
+
 			const BStringList&	Servers() const { return fServers; }
 			void				SetServers(const BStringList& servers)
 									{ fServers = servers; }
+			const BStringList&	InvalidServers() const
+									{ return fInvalidServers; }
 
 			const BString&		Domain() const { return fDomain; }
 			void				SetDomain(const char* domain);
@@ -41,8 +46,10 @@ public:
 
 private:
 			bool				fStatic;
+			bool				fFromNetServer;
 			bool				fIsSearch;
 			BStringList			fServers;
+			BStringList			fInvalidServers;
 			BString				fDomain;
 			BStringList			fOtherLines;
 };

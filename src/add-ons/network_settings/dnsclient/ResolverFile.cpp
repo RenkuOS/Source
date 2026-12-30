@@ -25,6 +25,10 @@
 static const char* const kStaticMarker = "# Static DNS Only";
 static const char* const kDynamicMarker = "# Dynamic DNS entries";
 
+// The first line of a file written by net_server
+static const char* const kNetServerHeader
+	= "# Added automatically by net_server";
+
 // The lines that make net_server treat the file as its own
 static const char* const kAutomaticLines[] = {
 	kDynamicMarker,
@@ -86,6 +90,7 @@ match_keyword(const BString& line, const char* keyword, BString& value)
 ResolverFile::ResolverFile()
 	:
 	fStatic(false),
+	fFromNetServer(false),
 	fIsSearch(false)
 {
 }
@@ -95,8 +100,10 @@ void
 ResolverFile::SetTo(const char* text)
 {
 	fStatic = false;
+	fFromNetServer = BString(text).StartsWith(kNetServerHeader);
 	fIsSearch = false;
 	fServers.MakeEmpty();
+	fInvalidServers.MakeEmpty();
 	fDomain = "";
 	fOtherLines.MakeEmpty();
 
@@ -115,9 +122,10 @@ ResolverFile::SetTo(const char* text)
 		if (match_keyword(line, "nameserver", value)) {
 			hasRecords = true;
 			value.Truncate(strcspn(value.String(), ";# \t"));
-			// The resolver ignores malformed addresses as well
-			if (IsValidServer(value) && !fServers.HasString(value))
-				fServers.Add(value);
+			BStringList& servers
+				= IsValidServer(value) ? fServers : fInvalidServers;
+			if (!value.IsEmpty() && !servers.HasString(value))
+				servers.Add(value);
 			continue;
 		}
 		if (match_keyword(line, "domain", value)) {
