@@ -92,6 +92,12 @@ Layer::Layer(uint8 opacity)
 
 Layer::~Layer()
 {
+	// Release the layers this one was begun in, if it was never ended. A client
+	// that forgets EndLayer() can pile up any number of them, so this must not
+	// recurse.
+	BReference<Layer> layer(PopLayer(), true);
+	while (layer != NULL)
+		layer.SetTo(layer->PopLayer(), true);
 }
 
 
