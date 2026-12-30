@@ -689,12 +689,6 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 	{
 		MutexLocker commandLocker(&info->commandLock);
 
-		// so we can fit every mode
-		info->framebufferWidth = 3840;
-		info->framebufferHeight = 2160;
-		info->sharedInfo->max_width = info->framebufferWidth;
-		info->sharedInfo->max_height = info->framebufferHeight;
-
 		status = virtio_gpu_get_display_info(info, info->displayWidth,
 			info->displayHeight, enabled);
 		if (status == B_OK && !enabled) {
@@ -707,15 +701,27 @@ virtio_gpu_setup_display(virtio_gpu_driver_info* info)
 		if ((info->features & VIRTIO_GPU_F_EDID) != 0)
 			virtio_gpu_get_edids(info, 0);
 
-		// create framebuffer area
-		info->framebufferSize = 4 * info->framebufferWidth * info->framebufferHeight;
-		info->framebufferArea = create_area("virtio_gpu framebuffer",
-			(void**)&info->framebuffer, B_ANY_KERNEL_ADDRESS, info->framebufferSize,
-			B_FULL_LOCK | B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA);
+		// create framebuffer area, so we can fit every mode: the window of a
+		// virtual machine can have any size, up to that of the host's screen
+		static const struct { uint32 width, height; } kMaxSizes[] = {
+			{5120, 2880}, {3840, 2160}
+		};
+		for (size_t i = 0; i < B_COUNT_OF(kMaxSizes); i++) {
+			info->framebufferWidth = kMaxSizes[i].width;
+			info->framebufferHeight = kMaxSizes[i].height;
+			info->framebufferSize = 4 * info->framebufferWidth * info->framebufferHeight;
+			info->framebufferArea = create_area("virtio_gpu framebuffer",
+				(void**)&info->framebuffer, B_ANY_KERNEL_ADDRESS, info->framebufferSize,
+				B_FULL_LOCK | B_CONTIGUOUS, B_READ_AREA | B_WRITE_AREA);
+			if (info->framebufferArea >= B_OK)
+				break;
+		}
 		if (info->framebufferArea < B_OK) {
 			status = info->framebufferArea;
 			goto error;
 		}
+		info->sharedInfo->max_width = info->framebufferWidth;
+		info->sharedInfo->max_height = info->framebufferHeight;
 
 		status = virtio_gpu_create_2d(info, 1, info->displayWidth,
 			info->displayHeight);
