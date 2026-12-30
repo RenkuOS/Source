@@ -594,6 +594,8 @@ store_mmx(uint64* values)
 	asm volatile("movq %%mm5, %0" : "=m"(values[5]) : : "memory");
 	asm volatile("movq %%mm6, %0" : "=m"(values[6]) : : "memory");
 	asm volatile("movq %%mm7, %0" : "=m"(values[7]) : : "memory");
+	// Leave the x87 tag word empty again, as it was before the movq reads.
+	asm volatile("emms" : : : "memory");
 }
 
 
