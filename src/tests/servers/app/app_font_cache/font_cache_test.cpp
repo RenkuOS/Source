@@ -5,8 +5,9 @@
  */
 
 // Checks that the glyph cache never serves the glyphs of a font that is gone,
-// and doesn't keep entries that read from its memory. This links the font code
-// of app_server, so that it can put a font manager where another one was.
+// doesn't keep entries that read from its memory, and keeps those that were used
+// last. This links the font code of app_server, so that it can put a font
+// manager where another one was.
 
 
 #include <new>
@@ -163,6 +164,49 @@ test_same_id_in_one_manager()
 }
 
 
+static void
+test_new_entries_stay()
+{
+	AppFontManager manager;
+	manager.Lock();
+	ServerFont font(*add_font(manager, 0));
+	FontCache* cache = FontCache::Default();
+
+	// Use more fonts than fit into the cache, and each of them often.
+	for (int32 i = 0; i < 140; i++) {
+		font.SetSize(60 + i);
+		for (int32 j = 0; j < 1000; j++)
+			cache->Recycle(cache->FontCacheEntryFor(font, false));
+	}
+
+	// Our references keep the new entries from being deleted, but not from
+	// being removed from the cache.
+	FontCacheEntry* entries[5];
+	for (int32 i = 0; i < 5; i++) {
+		font.SetSize(50 + i);
+		entries[i] = cache->FontCacheEntryFor(font, false);
+		if (entries[i] == NULL)
+			fail("get a cache entry");
+	}
+	int32 cached = 0;
+	for (int32 i = 0; i < 5; i++) {
+		if (entries[i]->CountReferences() == 2)
+			cached++;
+	}
+	printf("    %d of 5 new entries are cached\n", (int)cached);
+	check(cached == 5, "new entries replace old ones that were used more often");
+
+	font.SetFace(font.Face() | B_UNDERSCORE_FACE | B_STRIKEOUT_FACE);
+	FontCacheEntry* underscored = cache->FontCacheEntryFor(font, false);
+	check(underscored == entries[4], "underscored text has the same entry");
+	cache->Recycle(underscored);
+
+	for (int32 i = 0; i < 5; i++)
+		cache->Recycle(entries[i]);
+	manager.Unlock();
+}
+
+
 int
 main()
 {
@@ -191,6 +235,7 @@ main()
 	test_new_manager_at_same_address();
 	test_entry_goes_with_font();
 	test_same_id_in_one_manager();
+	test_new_entries_stay();
 
 	printf("%s\n", sPassed ? "PASSED" : "FAILED");
 	fflush(stdout);

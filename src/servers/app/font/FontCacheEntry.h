@@ -28,7 +28,6 @@
 
 
 #include <AutoDeleter.h>
-#include <Locker.h>
 
 #include <agg_conv_curve.h>
 #include <agg_conv_contour.h>
@@ -133,10 +132,8 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 			int64				StyleUniqueID() const
 									{ return fStyleUniqueID; }
 			void				UpdateUsage();
-			bigtime_t			LastUsed() const
-									{ return fLastUsedTime; }
-			uint64				UsedCount() const
-									{ return fUseCounter; }
+			bigtime_t			LastUsed()
+									{ return atomic_get64(&fLastUsedTime); }
 
  private:
 								FontCacheEntry(const FontCacheEntry&);
@@ -152,9 +149,7 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 			FontEngine			fEngine;
 			int64				fStyleUniqueID;
 
-	static	BLocker				sUsageUpdateLock;
 			bigtime_t			fLastUsedTime;
-			uint64				fUseCounter;
 };
 
 #endif // FONT_CACHE_ENTRY_H
