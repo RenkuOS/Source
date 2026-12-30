@@ -74,6 +74,9 @@ SimpleTest tcp_shutdown_send_test : tcp_shutdown_send_test.c
 SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_close_reset_test : tcp_close_reset_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_reconnect_test : tcp_reconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
