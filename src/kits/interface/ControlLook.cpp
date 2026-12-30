@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <binary_compatibility/Interface.h>
+#include <InterfacePrivate.h>
 
 
 namespace BPrivate {
@@ -27,23 +28,36 @@ BControlLook::~BControlLook()
 float
 BControlLook::ComposeSpacing(float spacing)
 {
+	if (spacing > B_USE_DEFAULT_SPACING || spacing < B_USE_BORDER_SPACING)
+		return spacing;
+
+	return compose_spacing(spacing, be_control_look->DefaultItemSpacing());
+}
+
+
+/*!	What a B_USE_*_SPACING constant stands for with the given item spacing,
+	other values are returned as they are.
+*/
+float
+compose_spacing(float spacing, float itemSpacing)
+{
 	switch ((int)spacing) {
 		case B_USE_DEFAULT_SPACING:
 		case B_USE_ITEM_SPACING:
-			return be_control_look->DefaultItemSpacing();
+			return itemSpacing;
 		case B_USE_HALF_ITEM_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 0.5f);
+			return ceilf(itemSpacing * 0.5f);
 		case B_USE_WINDOW_SPACING:
-			return be_control_look->DefaultItemSpacing();
+			return itemSpacing;
 		case B_USE_SMALL_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 0.7f);
+			return ceilf(itemSpacing * 0.7f);
 		case B_USE_CORNER_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 1.272f);
+			return ceilf(itemSpacing * 1.272f);
 		case B_USE_BIG_SPACING:
-			return ceilf(be_control_look->DefaultItemSpacing() * 1.8f);
+			return ceilf(itemSpacing * 1.8f);
 
 		case B_USE_BORDER_SPACING:
-			return std::max(1.0f, floorf(be_control_look->DefaultItemSpacing() / 11.0f));
+			return std::max(1.0f, floorf(itemSpacing / 11.0f));
 	}
 
 	return spacing;

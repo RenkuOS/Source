@@ -34,6 +34,8 @@ bool		get_control_look(BString& path);
 status_t	set_control_look(const BString& path);
 bool		update_control_look();
 
+float		compose_spacing(float spacing, float itemSpacing);
+
 const BFont*	menu_font();
 bool		update_system_fonts();
 
