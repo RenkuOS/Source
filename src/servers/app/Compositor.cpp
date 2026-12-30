@@ -767,7 +767,12 @@ Compositor::_DrawBands(const BRegion& damage)
 	int32 helperCount = (int32)fHelpers.size();
 	release_sem_etc(fHelpSem, helperCount, 0);
 	_DrawNextBands(fShadowColumns);
-	acquire_sem_etc(fHelpDoneSem, helperCount, 0, 0);
+
+	// The helpers must be done, even if a signal arrives (like from a debugger)
+	status_t status;
+	do {
+		status = acquire_sem_etc(fHelpDoneSem, helperCount, 0, 0);
+	} while (status == B_INTERRUPTED);
 }
 
 

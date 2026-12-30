@@ -58,6 +58,7 @@
 #include "AlphaMask.h"
 #include "AppServer.h"
 #include "AutoDeleter.h"
+#include "AutoLocker.h"
 #include "BBitmapBuffer.h"
 #include "BitmapManager.h"
 #include "Compositor.h"
@@ -80,6 +81,19 @@
 
 
 using std::nothrow;
+
+
+struct ParallelAccessLocking {
+	bool Lock(DrawingEngine* engine)
+	{
+		return engine->LockParallelAccess();
+	}
+
+	void Unlock(DrawingEngine* engine)
+	{
+		engine->UnlockParallelAccess();
+	}
+};
 
 
 /*!	Returns whether a count of elements read from a client is not negative,
@@ -2563,7 +2577,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		return;
 	}
 
-	drawingEngine->LockParallelAccess();
+	// Drawing may throw std::bad_alloc, and must not leave the engine locked then
+	AutoLocker<DrawingEngine, ParallelAccessLocking> engineLocker(drawingEngine);
 	// NOTE: the region is not copied, Painter keeps a pointer,
 	// that's why you need to use the clipping only for as long
 	// as you have it locked
@@ -3333,8 +3348,6 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			}
 			break;
 	}
-
-	drawingEngine->UnlockParallelAccess();
 }
 
 
@@ -4387,6 +4400,18 @@ ServerWindow::_MessageLooper()
 			// Acquire the appropriate lock
 			bool needsAllWindowsLocked = _MessageNeedsAllWindowsLocked(code);
 			if (needsAllWindowsLocked) {
+				// Don't keep all other windows waiting for a pending redraw:
+				// do it with the read-lock first, as if AS_REDRAW had come
+				// before this message. What is requested until we have the
+				// write-lock is redrawn below.
+				if (atomic_get(&fRedrawRequested) != 0) {
+					if (!lockedDesktopSingleWindow) {
+						fDesktop->LockSingleWindow();
+						lockedDesktopSingleWindow = true;
+					}
+					_RedrawIfRequested();
+				}
+
 				// We may already still hold the read-lock from the previous
 				// inner-loop iteration.
 				if (lockedDesktopSingleWindow) {
@@ -4404,21 +4429,7 @@ ServerWindow::_MessageLooper()
 				}
 			}
 
-			if (atomic_and(&fRedrawRequested, 0) != 0) {
-#ifdef PROFILE_MESSAGE_LOOP
-				bigtime_t redrawStart = system_time();
-#endif
-				fWindow->RedrawDirtyRegion();
-#ifdef PROFILE_MESSAGE_LOOP
-				diff = system_time() - redrawStart;
-				atomic_add(&sRedrawProcessingTime.count, 1);
-# ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
-				atomic_add64(&sRedrawProcessingTime.time, diff);
-# else
-				sRedrawProcessingTime.time += diff;
-# endif
-#endif
-			}
+			_RedrawIfRequested();
 
 #ifdef PROFILE_MESSAGE_LOOP
 			bigtime_t dispatchStart = system_time();
@@ -4474,6 +4485,31 @@ ServerWindow::_MessageLooper()
 	// an error.
 	Quit();
 		// does not return
+}
+
+
+/*!	Redraws what became dirty since the last time. The window lock must be held,
+	for reading or writing.
+*/
+void
+ServerWindow::_RedrawIfRequested()
+{
+	if (atomic_and(&fRedrawRequested, 0) == 0)
+		return;
+
+#ifdef PROFILE_MESSAGE_LOOP
+	bigtime_t redrawStart = system_time();
+#endif
+	fWindow->RedrawDirtyRegion();
+#ifdef PROFILE_MESSAGE_LOOP
+	bigtime_t diff = system_time() - redrawStart;
+	atomic_add(&sRedrawProcessingTime.count, 1);
+# ifndef HAIKU_TARGET_PLATFORM_LIBBE_TEST
+	atomic_add64(&sRedrawProcessingTime.time, diff);
+# else
+	sRedrawProcessingTime.time += diff;
+# endif
+#endif
 }
 
 
