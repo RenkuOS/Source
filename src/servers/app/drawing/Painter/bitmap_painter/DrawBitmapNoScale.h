@@ -371,8 +371,17 @@ struct Bgr32CopyMasked : public DrawBitmapNoScale<Bgr32CopyMasked>
 		uint8* mask = (uint8*)&covers[0];
 
 		while (numPixels--) {
-			if (*mask != 0)
+			if (*mask == 255)
 				*destination = *source;
+			else if (*mask != 0) {
+				// the same math as blend_color_hspan_copy_solid(), but a full
+				// cover copies the alpha channel, so blend that, too
+				uint8* d = (uint8*)destination;
+				const uint8* s = (const uint8*)source;
+				const int32 alpha = d[3];
+				BLEND(d, s[2], s[1], s[0], *mask);
+				d[3] = ((s[3] - alpha) * *mask + (alpha << 8)) >> 8;
+			}
 			destination++;
 			source++;
 			mask++;
