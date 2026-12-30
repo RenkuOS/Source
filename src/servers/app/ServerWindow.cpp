@@ -1259,6 +1259,8 @@ ServerWindow::_DispatchViewMessage(int32 code,
 			DTRACE(("ServerWindow %s: Message AS_VIEW_SCROLL: View name: "
 				"%s, %.1f x %.1f\n", fTitle, fCurrentView->Name(), dh, dv));
 			fWindow->ScrollViewBy(fCurrentView, dh, dv);
+			// the clip mask and the transform have moved on the screen
+			_UpdateDrawState(fCurrentView);
 			break;
 		}
 		case AS_VIEW_COPY_BITS:

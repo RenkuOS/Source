@@ -119,24 +119,21 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 {
 	RecursiveLocker locker(fLock);
 
-	if (origin == fCanvasOrigin && bounds.Width() == fCanvasBounds.Width()
-		&& bounds.Height() == fCanvasBounds.Height())
+	// A mask that is cut to the canvas is only good for what was visible when
+	// it was drawn. The bounds move when the view is scrolled.
+	const bool needsRedraw = fClippedToCanvas
+		&& !fCanvasBounds.Contains(bounds);
+	if (origin == fCanvasOrigin && !needsRedraw)
 		return fCanvasOrigin;
 
 	IntPoint oldOrigin = fCanvasOrigin;
 	fCanvasOrigin = origin;
-	IntRect oldBounds = fCanvasBounds;
-	fCanvasBounds = IntRect(0, 0, bounds.Width(), bounds.Height());
 
 	if (fPreviousMask != NULL)
 		fPreviousMask->SetCanvasGeometry(origin, bounds);
 
-	if (fClippedToCanvas && (fCanvasBounds.Width() > oldBounds.Width()
-		|| fCanvasBounds.Height() > oldBounds.Height())) {
-		// The canvas is now larger than before and we previously
-		// drew the alpha mask clipped to the (old) bounds of the
-		// canvas. So we now have to redraw the alpha mask with the
-		// new size.
+	if (needsRedraw) {
+		fCanvasBounds = bounds;
 		_Generate();
 	}
 
@@ -371,13 +368,7 @@ ServerBitmap*
 VectorAlphaMask<VectorMaskType>::_RenderSource(const IntRect& canvasBounds)
 {
 	fBounds = static_cast<VectorMaskType*>(this)->DetermineBoundingBox();
-
-	if (fBounds.Width() > canvasBounds.Width()
-		|| fBounds.Height() > canvasBounds.Height()) {
-		fBounds = fBounds & canvasBounds;
-		fClippedToCanvas = true;
-	} else
-		fClippedToCanvas = false;
+	fClippedToCanvas = false;
 
 	if (fPreviousMask != NULL) {
 		if (IsInverted()) {
@@ -387,9 +378,19 @@ VectorAlphaMask<VectorMaskType>::_RenderSource(const IntRect& canvasBounds)
 					fBounds = fBounds | previousBounds;
 			} else
 				fBounds = _PreviousMaskBounds();
-			fClippedToCanvas = fClippedToCanvas || fPreviousMask->IsClipped();
 		} else if (fPreviousMask->OutsideOpacity() == 0)
 			fBounds = fBounds & _PreviousMaskBounds();
+		fClippedToCanvas = fPreviousMask->IsClipped();
+	}
+
+	// Cut it last: the union with the previous mask can be larger than both.
+	if (fBounds.Width() > canvasBounds.Width()
+		|| fBounds.Height() > canvasBounds.Height()) {
+		const IntPoint offset = _Offset();
+		IntRect visibleBounds(canvasBounds);
+		visibleBounds.OffsetBy(-offset.x, -offset.y);
+		fBounds = fBounds & visibleBounds;
+		fClippedToCanvas = true;
 	}
 	if (!fBounds.IsValid())
 		return NULL;
