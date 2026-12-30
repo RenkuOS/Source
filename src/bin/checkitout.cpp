@@ -27,6 +27,7 @@
 #include <Url.h>
 
 #include "checkitout.h"
+#include "shell_quote.h"
 
 
 const char* kAppSig = "application/x-vnd.Haiku-checkitout";
@@ -169,12 +170,17 @@ CheckItOut::_DoCheckItOut(entry_ref *ref, const char *name)
 	PRINT(("url %s\n", url.UrlString().String()));
 	BPath refPath(ref);
 
+	// The name is taken from the URL, too, unless the user changes it.
+	BString source = shell_quote(url.UrlString());
+	BString target(refPath.Path());
+	target << "/" << name;
+	target = shell_quote(target);
+
 	if (proto == "git") {
 		BString cmd("git clone ");
-		cmd << url;
-		cmd << " '" << refPath.Path() << "/" << name << "'";
+		cmd << source << " " << target;
 		PRINT(("CMD='%s'\n", cmd.String()));
-		cmd << " && open '" << refPath.Path() << "/" << name << "'";
+		cmd << " && open " << target;
 		cmd << failc;
 		PRINT(("CMD='%s'\n", cmd.String()));
 		args[2] = (char*)cmd.String();
@@ -183,10 +189,9 @@ CheckItOut::_DoCheckItOut(entry_ref *ref, const char *name)
 	}
 	if (proto == "rsync") {
 		BString cmd("rsync ");
-		cmd << url;
-		cmd << " '" << refPath.Path() << "/" << name << "'";
+		cmd << source << " " << target;
 		PRINT(("CMD='%s'\n", cmd.String()));
-		cmd << " && open '" << refPath.Path() << "/" << name << "'";
+		cmd << " && open " << target;
 		cmd << failc;
 		PRINT(("CMD='%s'\n", cmd.String()));
 		args[2] = (char*)cmd.String();
@@ -195,10 +200,9 @@ CheckItOut::_DoCheckItOut(entry_ref *ref, const char *name)
 	}
 	if (proto == "svn" || proto == "svn+ssh") {
 		BString cmd("svn checkout ");
-		cmd << url;
-		cmd << " '" << refPath.Path() << "/" << name << "'";
+		cmd << source << " " << target;
 		PRINT(("CMD='%s'\n", cmd.String()));
-		cmd << " && open '" << refPath.Path() << "/" << name << "'";
+		cmd << " && open " << target;
 		cmd << failc;
 		PRINT(("CMD='%s'\n", cmd.String()));
 		args[2] = (char*)cmd.String();

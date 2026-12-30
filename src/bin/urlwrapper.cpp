@@ -26,6 +26,7 @@
 #include <String.h>
 #include <Url.h>
 
+#include "shell_quote.h"
 #include "urlwrapper.h"
 
 
@@ -278,8 +279,8 @@ UrlWrapper::ArgvReceived(int32 argc, char** argv)
 	if (proto == "telnet") {
 		BString cmd("telnet ");
 		if (url.HasUserInfo())
-			cmd << "-l " << user << " ";
-		cmd << host;
+			cmd << "-l " << shell_quote(user) << " ";
+		cmd << "-- " << shell_quote(host);
 		if (url.HasPort())
 			cmd << " " << port;
 		PRINT(("CMD='%s'\n", cmd.String()));
@@ -295,10 +296,10 @@ UrlWrapper::ArgvReceived(int32 argc, char** argv)
 		BString cmd("ssh ");
 
 		if (url.HasUserInfo())
-			cmd << "-l " << user << " ";
+			cmd << "-l " << shell_quote(user) << " ";
 		if (url.HasPort())
 			cmd << "-oPort=" << port << " ";
-		cmd << host;
+		cmd << "-- " << shell_quote(host);
 		PRINT(("CMD='%s'\n", cmd.String()));
 		cmd << failc;
 		args[2] = (char*)cmd.String();
@@ -310,13 +311,7 @@ UrlWrapper::ArgvReceived(int32 argc, char** argv)
 	if (proto == "ftp") {
 		BString cmd("ftp ");
 
-		cmd << proto << "://";
-		/*
-		if (user.Length())
-			cmd << "-l " << user << " ";
-		cmd << host;
-		*/
-		cmd << full;
+		cmd << shell_quote(url.UrlString());
 		PRINT(("CMD='%s'\n", cmd.String()));
 		cmd << failc;
 		args[2] = (char*)cmd.String();
@@ -331,11 +326,13 @@ UrlWrapper::ArgvReceived(int32 argc, char** argv)
 		//cmd << url;
 		if (url.HasPort())
 			cmd << "-oPort=" << port << " ";
+		BString target;
 		if (url.HasUserInfo())
-			cmd << user << "@";
-		cmd << host;
+			target << user << "@";
+		target << host;
 		if (url.HasPath())
-			cmd << ":" << path;
+			target << ":" << path;
+		cmd << "-- " << shell_quote(target);
 		PRINT(("CMD='%s'\n", cmd.String()));
 		cmd << failc;
 		args[2] = (char*)cmd.String();
@@ -345,13 +342,15 @@ UrlWrapper::ArgvReceived(int32 argc, char** argv)
 	}
 
 	if (proto == "finger") {
-		BString cmd("/bin/finger ");
+		BString cmd("/bin/finger -- ");
+		BString target;
 
 		if (url.HasUserInfo())
-			cmd << user;
+			target << user;
 		if (url.HasHost() == 0)
 			host = "127.0.0.1";
-		cmd << "@" << host;
+		target << "@" << host;
+		cmd << shell_quote(target);
 		PRINT(("CMD='%s'\n", cmd.String()));
 		cmd << pausec;
 		args[2] = (char*)cmd.String();
@@ -363,11 +362,7 @@ UrlWrapper::ArgvReceived(int32 argc, char** argv)
 	if (proto == "http" || proto == "https" /*|| proto == "ftp"*/) {
 		BString cmd("/bin/wget ");
 
-		//cmd << url;
-		cmd << proto << "://";
-		if (url.HasUserInfo())
-			cmd << user << "@";
-		cmd << full;
+		cmd << shell_quote(url.UrlString());
 		PRINT(("CMD='%s'\n", cmd.String()));
 		cmd << pausec;
 		args[2] = (char*)cmd.String();
