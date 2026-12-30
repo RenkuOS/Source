@@ -155,7 +155,6 @@ struct cmsghdr {
 
 /* SOL_SOCKET control message types */
 #define SCM_RIGHTS	0x01
-#define SCM_MAX_FD	253
 
 /* parameter to SO_PEERCRED */
 struct ucred {

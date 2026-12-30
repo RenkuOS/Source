@@ -7,8 +7,9 @@
 
 
 /*!	Pass 1, 32, 33 and 253 descriptors over AF_UNIX SOCK_STREAM and
-	SOCK_DGRAM, check that 254 is rejected, and that a short receive
-	buffer still reports MSG_CTRUNC.
+	SOCK_DGRAM, check that 254 is rejected, that descriptors in several
+	SCM_RIGHTS headers of one message are counted together, and that a
+	short receive buffer still reports MSG_CTRUNC.
 */
 
 
@@ -252,6 +253,138 @@ pass_n(int type, int count)
 
 
 static int
+send_fds_headers(int sock, const int* fds, int count, int headers)
+{
+	char byte = 'x';
+	struct iovec iov = { &byte, 1 };
+	int perHeader = (count + headers - 1) / headers;
+	size_t controlLength = headers * CMSG_SPACE(sizeof(int) * perHeader);
+	char* control = (char*)calloc(1, controlLength);
+	if (control == NULL)
+		return -1;
+
+	struct msghdr msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = control;
+	msg.msg_controllen = controlLength;
+
+	struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+	size_t used = 0;
+	int sent = 0;
+	for (int h = 0; h < headers && cmsg != NULL; h++) {
+		int n = count - sent;
+		if (n > perHeader)
+			n = perHeader;
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int) * n);
+		memcpy(CMSG_DATA(cmsg), fds + sent, sizeof(int) * n);
+		sent += n;
+		used += CMSG_SPACE(sizeof(int) * n);
+		cmsg = CMSG_NXTHDR(&msg, cmsg);
+	}
+	msg.msg_controllen = used;
+
+	ssize_t result = sendmsg(sock, &msg, 0);
+	int saved = errno;
+	free(control);
+	errno = saved;
+	return result == 1 ? 0 : -1;
+}
+
+
+static int
+check_multi_header(int type, int count, int headers, bool expectSuccess)
+{
+	int pair[2];
+	if (socketpair(AF_UNIX, type, 0, pair) != 0) {
+		fail("socketpair(%d) failed: %s", type, strerror(errno));
+		return -1;
+	}
+
+	int pipes[2];
+	if (pipe(pipes) != 0) {
+		fail("pipe() failed: %s", strerror(errno));
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
+	int* fds = (int*)calloc(count, sizeof(int));
+	if (fds == NULL) {
+		fail("out of memory");
+		close(pipes[0]);
+		close(pipes[1]);
+		close(pair[0]);
+		close(pair[1]);
+		return -1;
+	}
+	for (int i = 0; i < count; i++)
+		fds[i] = pipes[1];
+
+	int status = 0;
+	int result = send_fds_headers(pair[0], fds, count, headers);
+	if (expectSuccess) {
+		if (result != 0) {
+			fail("type %d: sendmsg() of %d fds in %d headers failed: %s",
+				type, count, headers, strerror(errno));
+			status = -1;
+		} else {
+			int* got = (int*)calloc(count, sizeof(int));
+			int received = 0;
+			int flags = 0;
+			if (got == NULL
+				|| receive_fds(pair[1], got, count, &received, &flags,
+					CMSG_SPACE(sizeof(int) * count)) != 0) {
+				fail("type %d: recvmsg() of %d fds in %d headers failed",
+					type, count, headers);
+				status = -1;
+			} else if (received != count) {
+				fail("type %d: received %d fds, expected %d from %d headers",
+					type, received, count, headers);
+				status = -1;
+			} else {
+				printf("  type %d: %d fds in %d headers: ok\n", type, count,
+					headers);
+			}
+			for (int i = 0; i < received && got != NULL; i++)
+				close(got[i]);
+			free(got);
+		}
+	} else if (result == 0) {
+		fail("type %d: sendmsg() of %d fds in %d headers succeeded, expected "
+			"failure", type, count, headers);
+		status = -1;
+		int* got = (int*)calloc(count, sizeof(int));
+		int received = 0;
+		int flags = 0;
+		if (got != NULL) {
+			receive_fds(pair[1], got, count, &received, &flags,
+				CMSG_SPACE(sizeof(int) * count));
+			for (int i = 0; i < received; i++)
+				close(got[i]);
+			free(got);
+		}
+	} else if (errno != EINVAL) {
+		fail("type %d: sendmsg() of %d fds in %d headers failed with %s, "
+			"expected EINVAL", type, count, headers, strerror(errno));
+		status = -1;
+	} else {
+		printf("  type %d: %d fds in %d headers rejected with EINVAL\n", type,
+			count, headers);
+	}
+
+	free(fds);
+	close(pipes[0]);
+	close(pipes[1]);
+	close(pair[0]);
+	close(pair[1]);
+	return status;
+}
+
+
+static int
 check_254(int type)
 {
 	int pair[2];
@@ -376,6 +509,8 @@ main()
 				printf("  %d fds: ok\n", counts[c]);
 		}
 		check_254(types[t]);
+		check_multi_header(types[t], 252, 4, true);
+		check_multi_header(types[t], 400, 4, false);
 		int before = sFailures;
 		check_ctrunc(types[t]);
 		if (sFailures == before)
