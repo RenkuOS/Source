@@ -712,7 +712,7 @@ Journal::_SaveSuperBlock()
 	superblock.SetFirstCommitID(fFirstCommitID);
 	superblock.SetLogStart(fLogStart);
 
-	if (fChecksumEnabled)
+	if (fChecksumV3Enabled)
 		superblock.SetChecksum(_Checksum(&superblock));
 
 	TRACE("Journal::SaveSuperBlock(): Write to %" B_PRIdOFF "\n",

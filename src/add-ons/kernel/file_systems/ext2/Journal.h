@@ -212,7 +212,7 @@ struct JournalSuperBlock {
 	void			SetFirstCommitID(uint32 firstCommitID)
 		{ first_commit_id = B_HOST_TO_BENDIAN_INT32(firstCommitID); }
 	void			SetChecksum(uint32 checksum)
-		{ log_start = B_HOST_TO_BENDIAN_INT32(checksum); }
+		{ this->checksum = B_HOST_TO_BENDIAN_INT32(checksum); }
 
 
 } _PACKED;
