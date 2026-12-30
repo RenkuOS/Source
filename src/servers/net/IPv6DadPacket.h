@@ -71,8 +71,8 @@ ipv6_dad_icmp(const uint8_t* data, ssize_t length, ssize_t& icmpLen)
 
 static inline ipv6_dad_event
 ipv6_dad_event_for(const uint8_t* icmp, ssize_t icmpLen,
-	const in6_addr& tentative, const uint8_t* ownNs, size_t ownNsLen,
-	bool ownNsSeen)
+	const in6_addr& source, const in6_addr& tentative, const uint8_t* ownNs,
+	size_t ownNsLen, bool ownNsSeen)
 {
 	if (icmp == NULL || icmpLen < (ssize_t)sizeof(struct nd_neighbor_solicit))
 		return IPV6_DAD_IGNORE;
@@ -100,6 +100,11 @@ ipv6_dad_event_for(const uint8_t* icmp, ssize_t icmpLen,
 		&& (size_t)icmpLen >= ownNsLen
 		&& memcmp(icmp, ownNs, ownNsLen) == 0 && !ownNsSeen)
 		return IPV6_DAD_OWN_NS;
+
+	// Only a host that checks the address, too, asks without one of its own.
+	// Others just want to reach it (RFC 4862, 5.4.3).
+	if (!IN6_IS_ADDR_UNSPECIFIED(&source))
+		return IPV6_DAD_IGNORE;
 
 	return IPV6_DAD_DUP_NS;
 }

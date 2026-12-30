@@ -232,7 +232,7 @@ ipv6_dad_until(const char* device, uint32 ifIndex, const uint8* /*mac*/,
 			slice = 200000;
 		int ready = wait_readable(socket, slice);
 		if (ready == 0)
-			break;
+			continue;
 		if (ready < 0) {
 			if (errno == EINTR)
 				continue;
@@ -257,7 +257,7 @@ ipv6_dad_until(const char* device, uint32 ifIndex, const uint8* /*mac*/,
 		ssize_t icmpLen = 0;
 		const uint8* icmp = ipv6_dad_icmp(incoming, bytes, icmpLen);
 		ipv6_dad_event event = ipv6_dad_event_for(icmp, icmpLen,
-			tentative, packet, (size_t)packetLen, ownNsSeen);
+			from.sin6_addr, tentative, packet, (size_t)packetLen, ownNsSeen);
 		if (event == IPV6_DAD_OWN_NS) {
 			ownNsSeen = true;
 			continue;

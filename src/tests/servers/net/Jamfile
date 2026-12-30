@@ -5,3 +5,8 @@ UseHeaders [ FDirName $(HAIKU_TOP) src servers net ] ;
 SimpleTest AutoconfigPolicyTest :
 	AutoconfigPolicyTest.cpp
 ;
+
+SimpleTest IPv6DadPacketTest :
+	IPv6DadPacketTest.cpp
+	: network
+;
