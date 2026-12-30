@@ -70,7 +70,7 @@ HostnameItem::HostnameItem(BNetworkSettings& settings)
 
 HostnameItem::~HostnameItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;

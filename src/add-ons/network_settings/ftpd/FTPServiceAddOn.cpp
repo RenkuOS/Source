@@ -70,7 +70,7 @@ FTPServiceItem::FTPServiceItem(BNetworkSettings& settings)
 
 FTPServiceItem::~FTPServiceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;

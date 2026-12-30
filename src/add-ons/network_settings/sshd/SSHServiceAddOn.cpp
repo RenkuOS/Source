@@ -181,7 +181,7 @@ SSHServiceItem::SSHServiceItem(BNetworkSettings& settings)
 
 SSHServiceItem::~SSHServiceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;

@@ -71,7 +71,7 @@ TelnetServiceItem::TelnetServiceItem(BNetworkSettings& settings)
 
 TelnetServiceItem::~TelnetServiceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;
