@@ -74,6 +74,7 @@ public:
 			status_t		Init();
 
 			TCPEndpoint*	FindConnection(sockaddr* local, sockaddr* peer);
+			TCPEndpoint*	FindDualStackListener(uint16 port);
 
 			status_t		SetConnection(TCPEndpoint* endpoint,
 								const sockaddr* local, const sockaddr* peer,
@@ -98,6 +99,9 @@ public:
 private:
 			TCPEndpoint*	_LookupConnection(const sockaddr* local,
 								const sockaddr* peer);
+			TCPEndpoint*	_LookupListener(uint16 port);
+			bool			_IsPortShared(TCPEndpoint* endpoint,
+								bool listening);
 			status_t		_Bind(TCPEndpoint* endpoint,
 								const sockaddr* address);
 			status_t		_BindToAddress(WriteLocker& locker,

@@ -343,8 +343,10 @@ enum {
 		// the send buffer grows with the connection (no SO_SNDBUF set)
 	FLAG_RTO_RECOVERY			= 0x10000,
 		// retransmission-timeout recovery is still waiting for its recovery point
-	FLAG_NO_READER				= 0x20000
+	FLAG_NO_READER				= 0x20000,
 		// Close() was called, so nobody can read what is received from now on
+	FLAG_DUAL_STACK				= 0x80000
+		// an IPv6 socket that can use IPv4, too (no IPV6_V6ONLY)
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
@@ -675,10 +677,12 @@ TCPEndpoint::Free()
 status_t
 TCPEndpoint::Connect(const sockaddr* address)
 {
-	if (!AddressModule()->is_same_family(address))
-		return EAFNOSUPPORT;
-
 	MutexLocker locker(fLock);
+
+	// (an IPv6 socket may switch to the other family below)
+	if (socket->family != AF_INET6
+		&& !AddressModule()->is_same_family(address))
+		return EAFNOSUPPORT;
 
 	TRACE("Connect() on address %s", PrintAddress(address));
 	T(APICall(this, "connect"));
@@ -701,6 +705,10 @@ TCPEndpoint::Connect(const sockaddr* address)
 	} else if (fState != CLOSED)
 		return EALREADY;
 
+	status_t status = _SwitchFamily(address->sa_family);
+	if (status != B_OK)
+		return status;
+
 	// consider destination address INADDR_ANY as INADDR_LOOPBACK
 	sockaddr_storage _address;
 	if (AddressModule()->is_empty_address(address, false)) {
@@ -710,7 +718,7 @@ TCPEndpoint::Connect(const sockaddr* address)
 		address = (sockaddr *)&_address;
 	}
 
-	status_t status = _PrepareSendPath(address);
+	status = _PrepareSendPath(address);
 	if (status < B_OK)
 		return status;
 
@@ -831,7 +839,14 @@ TCPEndpoint::Bind(const sockaddr *address)
 
 	if (fState != CLOSED)
 		return EISCONN;
+	if (IsBound())
+		return EINVAL;
 
+	status_t status = _SetFamily(address->sa_family);
+	if (status != B_OK)
+		return status;
+
+	_UpdateDualStack();
 	return fManager->Bind(this, address);
 }
 
@@ -860,6 +875,9 @@ TCPEndpoint::Listen(int count)
 		return B_BAD_VALUE;
 
 	if (fState == CLOSED) {
+		if (!IsBound())
+			_UpdateDualStack();
+
 		fAcceptSemaphore = create_sem(0, "tcp accept");
 		if (fAcceptSemaphore < B_OK)
 			return ENOBUFS;
@@ -1281,6 +1299,122 @@ TCPEndpoint::IsReusable() const
 	return (fFlags & FLAG_CLOSED) != 0
 		&& (fState == TIME_WAIT || fState == CLOSED)
 		&& tcp_diff_timestamp(fTimeWaitStart) >= kReuseDelay;
+}
+
+
+/*!	Returns whether this endpoint of the IPv6 domain also gets the IPv4
+	connections, if it listens on any address.
+*/
+bool
+TCPEndpoint::IsDualStack() const
+{
+	return (fFlags & FLAG_DUAL_STACK) != 0;
+}
+
+
+/*!	Finds the domain and the manager for the given \a family. Only an IPv6 socket
+	that isn't restricted to IPv6 has a choice.
+*/
+status_t
+TCPEndpoint::_FindFamily(int family, net_domain*& domain,
+	EndpointManager*& manager)
+{
+	domain = NULL;
+	if (socket->family == AF_INET6) {
+		if (family == AF_INET6)
+			domain = next->module->get_domain(next);
+		else if (family == AF_INET)
+			domain = gStackModule->get_domain(AF_INET);
+	}
+	if (domain == NULL)
+		return EAFNOSUPPORT;
+
+	manager = get_endpoint_manager(domain);
+	return manager != NULL ? B_OK : B_NO_MEMORY;
+}
+
+
+/*!	Lets the endpoint use the domain of the given \a family.
+	The endpoint must not be bound, and fLock must be held.
+*/
+status_t
+TCPEndpoint::_SetFamily(int family)
+{
+	if (Domain()->family == family)
+		return B_OK;
+
+	net_domain* domain;
+	EndpointManager* manager;
+	status_t status = _FindFamily(family, domain, manager);
+	if (status != B_OK)
+		return status;
+
+	if (fRoute != NULL) {
+		gDatalinkModule->put_route(Domain(), fRoute);
+		fRoute = NULL;
+		fFlags &= ~FLAG_LOCAL;
+	}
+
+	fDomain = domain;
+	fManager = manager;
+	return B_OK;
+}
+
+
+/*!	Like _SetFamily(), but keeps the port of an endpoint that is bound. */
+status_t
+TCPEndpoint::_SwitchFamily(int family)
+{
+	if (Domain()->family == family)
+		return B_OK;
+	if (!IsBound())
+		return _SetFamily(family);
+
+	// An address the program asked for cannot be used with the other family.
+	// (One that was filled in by a previous connect() doesn't matter.)
+	if (!LocalAddress().IsEmpty(false) && PeerAddress().IsEmpty(true))
+		return EADDRNOTAVAIL;
+
+	// the endpoint must not lose its port if the family can't be used
+	net_domain* domain;
+	EndpointManager* manager;
+	status_t status = _FindFamily(family, domain, manager);
+	if (status != B_OK)
+		return status;
+
+	const uint16 port = LocalAddress().Port();
+	fManager->Unbind(this);
+
+	status = _SetFamily(family);
+	if (status != B_OK)
+		return status;
+
+	SocketAddressStorage address(AddressModule());
+	address.SetToEmpty();
+	address.SetPort(port);
+	return fManager->Bind(this, *address);
+}
+
+
+/*!	Finds out whether the socket is restricted to IPv6. This cannot be changed
+	anymore once it is bound.
+*/
+void
+TCPEndpoint::_UpdateDualStack()
+{
+	fFlags &= ~FLAG_DUAL_STACK;
+	if (Domain()->family != AF_INET6)
+		return;
+
+	int v6Only;
+	int length = sizeof(v6Only);
+	net_domain* ipv4Domain = gStackModule->get_domain(AF_INET);
+	if (next->module->getsockopt(next, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only,
+			&length) == B_OK && v6Only == 0
+		&& ipv4Domain != NULL && get_endpoint_manager(ipv4Domain) != NULL) {
+		// IPv4 segments are only accepted if there is a manager for them
+		fFlags |= FLAG_DUAL_STACK;
+	}
 }
 
 
@@ -1919,6 +2053,22 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 	T(Spawn(parent, this));
 
 	fManager = parent->fManager;
+
+	if (parent->IsDualStack()
+		|| Domain()->family != parent->Domain()->family) {
+		// accept() returns an IPv6 socket in any case, but it is an endpoint
+		// of the domain the connection is made with. The listener is one of
+		// the IPv4 domain itself if it is bound to a mapped address.
+		int v6Only = 0;
+		next->module->setsockopt(next, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only,
+			sizeof(v6Only));
+		if (_SetFamily(buffer->destination->sa_family) != B_OK) {
+			T(Error(this, "setting family failed", __LINE__));
+			fState = CLOSED;
+			T(State(this));
+			return DROP;
+		}
+	}
 
 	if (fManager->BindChild(this, buffer->destination) != B_OK) {
 		T(Error(this, "binding failed", __LINE__));

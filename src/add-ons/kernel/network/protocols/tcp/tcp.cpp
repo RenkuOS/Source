@@ -72,13 +72,20 @@ endpoint_manager_for_locked(int family)
 }
 
 
-/*!	Returns an endpoint manager for the specified domain, if any */
-static inline EndpointManager*
-endpoint_manager_for(net_domain* domain)
+/*!	Returns an endpoint manager for the specified family, if any */
+EndpointManager*
+endpoint_manager_for(int family)
 {
 	ReadLocker _(sEndpointManagersLock);
 
-	return endpoint_manager_for_locked(domain->family);
+	return endpoint_manager_for_locked(family);
+}
+
+
+static inline EndpointManager*
+endpoint_manager_for(net_domain* domain)
+{
+	return endpoint_manager_for(domain->family);
 }
 
 
@@ -735,6 +742,8 @@ tcp_receive_data(net_buffer* buffer)
 	segment.urgent_offset = header.UrgentOffset();
 	process_options(segment, buffer, headerLength - sizeof(tcp_header));
 
+	const uint16 localPort = header.destination_port;
+
 	bufferHeader.Remove(headerLength);
 		// we no longer need to keep the header around
 
@@ -753,6 +762,13 @@ tcp_receive_data(net_buffer* buffer)
 
 		TCPEndpoint* endpoint = endpointManager->FindConnection(
 			buffer->destination, buffer->source);
+		if (endpoint == NULL && domain->family == AF_INET) {
+			// An IPv6 socket may accept IPv4 connections, too
+			EndpointManager* ipv6Manager = endpoint_manager_for(AF_INET6);
+			if (ipv6Manager != NULL) {
+				endpoint = ipv6Manager->FindDualStackListener(localPort);
+			}
+		}
 		if (endpoint != NULL) {
 			segmentAction = endpoint->SegmentReceived(segment, buffer);
 

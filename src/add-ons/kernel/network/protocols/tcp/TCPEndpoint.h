@@ -76,6 +76,7 @@ public:
 			bool		IsBound() const;
 			bool		IsLocal() const;
 			bool		IsReusable() const;
+			bool		IsDualStack() const;
 
 			status_t	DelayedAcknowledge();
 
@@ -87,6 +88,11 @@ public:
 			void		Dump() const;
 
 private:
+			status_t	_FindFamily(int family, net_domain*& domain,
+							EndpointManager*& manager);
+			status_t	_SetFamily(int family);
+			status_t	_SwitchFamily(int family);
+			void		_UpdateDualStack();
 			void		_StartPersistTimer();
 			void		_EnterTimeWait();
 			void		_UpdateTimeWait();
