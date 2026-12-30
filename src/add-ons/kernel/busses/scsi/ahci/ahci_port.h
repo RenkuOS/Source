@@ -23,6 +23,11 @@ public:
 	status_t	Init2();
 	void		Uninit();
 
+	status_t	Suspend();
+	void		SuspendAborted();
+	void		Resume1();
+	void		Resume2();
+
 	void		Interrupt();
 	void		InterruptErrorHandler(uint32 is);
 
@@ -45,7 +50,9 @@ private:
 	void		ScsiUnmap(scsi_ccb* request,
 					struct scsi_unmap_parameter_list* unmapBlocks);
 
-	void		ExecuteSataRequest(sata_request *request, bool isWrite = false);
+	void		ExecuteSataRequest(sata_request *request, bool isWrite = false,
+					bool locked = false);
+	void		InitRegisters();
 
 	void		ResetDevice();
 	status_t	PortReset();
@@ -94,6 +101,7 @@ private:
 	volatile command_list_entry *	fCommandList;
 	volatile command_table *		fCommandTable;
 	volatile prd *					fPRDTable;
+	phys_addr_t						fCommandListPhysical;
 };
 
 
