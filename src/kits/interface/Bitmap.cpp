@@ -1233,6 +1233,13 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 
 
 			if (error < B_OK) {
+				if (fServerToken != -1) {
+					// The server has created the bitmap, but we can't use it.
+					link.StartMessage(AS_DELETE_BITMAP);
+					link.Attach<int32>(fServerToken);
+					link.Flush();
+				}
+
 				fBasePointer = NULL;
 				fServerToken = -1;
 				fArea = -1;
