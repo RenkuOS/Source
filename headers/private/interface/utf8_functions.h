@@ -227,4 +227,24 @@ UTF8ToCharCode(const char **bytes)
 	#undef UTF8_SUBSTITUTE_CHARACTER
 }
 
+
+/*!	UTF8CountCharCodes gets the number of char codes that UTF8ToCharCode()
+	returns for the numBytes bytes of a string, or up to the terminating 0.
+	app_server draws a glyph for each of them. For invalid UTF-8,
+	UTF8CountChars() can return less: it ignores stray continuation bytes.
+*/
+static inline int32
+UTF8CountCharCodes(const char *bytes, int32 numBytes)
+{
+	const char *start = bytes;
+	int32 count = 0;
+	while (UTF8ToCharCode(&bytes) != 0) {
+		count++;
+		if (bytes - start >= numBytes)
+			break;
+	}
+
+	return count;
+}
+
 #endif	// _UTF8_FUNCTIONS_H

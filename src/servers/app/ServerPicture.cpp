@@ -38,6 +38,7 @@
 #include <ServerProtocol.h>
 #include <ShapePrivate.h>
 #include <StackOrHeapArray.h>
+#include <utf8_functions.h>
 
 #include <Bitmap.h>
 #include <Debug.h>
@@ -612,6 +613,12 @@ void
 CanvasCallbacks::DrawStringLocations(const char* string, size_t length,
 	const BPoint* _locations, size_t locationsCount)
 {
+	// The picture data comes from a client.
+	if (locationsCount == 0
+		|| (size_t)UTF8CountCharCodes(string, length) > locationsCount) {
+		return;
+	}
+
 	BStackOrHeapArray<BPoint, 200> locations(locationsCount);
 	if (!locations.IsValid())
 		return;

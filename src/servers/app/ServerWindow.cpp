@@ -3260,14 +3260,13 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			if (link.Read(string, stringLength) != B_OK)
 				break;
+			// Terminate the string
+			string[stringLength] = '\0';
 			// Count UTF8 glyphs and make sure we have enough locations
-			if ((int32)UTF8CountChars(string, stringLength) > glyphCount)
+			if (UTF8CountCharCodes(string, stringLength) > glyphCount)
 				break;
 			if (link.Read(locations, glyphCount * sizeof(BPoint)) != B_OK)
 				break;
-			// Terminate the string, if nothing else, it's important
-			// for the DTRACE call below...
-			string[stringLength] = '\0';
 
 			DTRACE(("ServerWindow %s: Message AS_DRAW_STRING_WITH_OFFSETS, View: %s "
 				"-> %s\n", Title(), fCurrentView->Name(), string));
@@ -4009,13 +4008,13 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			if (link.Read(string, stringLength) != B_OK)
 				break;
+			// Terminate the string
+			string[stringLength] = '\0';
 			// Count UTF8 glyphs and make sure we have enough locations
-			if ((int32)UTF8CountChars(string, stringLength) > glyphCount)
+			if (UTF8CountCharCodes(string, stringLength) > glyphCount)
 				break;
 			if (link.Read(locations, glyphCount * sizeof(BPoint)) != B_OK)
 				break;
-			// Terminate the string
-			string[stringLength] = '\0';
 
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();

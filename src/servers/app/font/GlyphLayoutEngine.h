@@ -154,6 +154,14 @@ public:
 		return true;
 	}
 
+	/*!	Must be called before the fallback given to SetFallback() is deleted,
+		which also unlocks it.
+	*/
+	void ForgetFallback()
+	{
+		fFallbackReference = NULL;
+	}
+
 	inline FontCacheEntry* Entry() const
 	{
 		return fCacheEntry;
@@ -368,6 +376,9 @@ GlyphLayoutEngine::LayoutGlyphs(GlyphConsumer& consumer,
 	x += advanceX;
 	y += advanceY;
 	consumer.Finish(x, y);
+
+	// The caller's reference outlives fallbacksList.
+	pCacheReference->ForgetFallback();
 
 	return true;
 }

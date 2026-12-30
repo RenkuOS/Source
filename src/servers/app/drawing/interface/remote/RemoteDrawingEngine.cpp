@@ -918,7 +918,7 @@ RemoteDrawingEngine::DrawString(const char* string, int32 length,
 	message.Start(RP_DRAW_STRING_WITH_OFFSETS);
 	message.Add(fToken);
 	message.AddString(string, length);
-	message.AddList(offsets, UTF8CountChars(string, length));
+	message.AddList(offsets, UTF8CountCharCodes(string, length));
 
 	status_t result = _AddCallback();
 	if (message.Flush() != B_OK)
