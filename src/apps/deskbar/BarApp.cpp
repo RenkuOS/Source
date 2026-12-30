@@ -1118,33 +1118,6 @@ TBarApp::Unsubscribe(const BMessenger &subscriber)
 
 
 BBitmap*
-TBarApp::FetchTeamIcon(team_id team, int32 size)
-{
-	BAutolock autolock(sSubscriberLock);
-	if (!autolock.IsLocked())
-		return NULL;
-
-	int32 teamCount = sBarTeamInfoList.CountItems();
-	for (int32 i = 0; i < teamCount; i++) {
-		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
-		if (barInfo->teams->HasItem((void*)(addr_t)team)) {
-			if (_CacheTeamIcon(barInfo, size) != B_OK)
-				return NULL;
-			BBitmap* icon = barInfo->icon;
-
-			// restore icon pointer back to setting
-			if (size != fSettings.iconSize)
-				_CacheTeamIcon(barInfo);
-
-			return icon;
-		}
-	}
-
-	return NULL;
-}
-
-
-BBitmap*
 TBarApp::CopyTeamIcon(team_id team, int32 size)
 {
 	BAutolock autolock(sSubscriberLock);
@@ -1155,21 +1128,16 @@ TBarApp::CopyTeamIcon(team_id team, int32 size)
 	for (int32 i = 0; i < teamCount; i++) {
 		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
 		if (barInfo->teams->HasItem((void*)(addr_t)team)) {
-			if (_CacheTeamIcon(barInfo, size) != B_OK)
+			if (_CacheTeamIcon(barInfo, size) != B_OK
+				|| barInfo->icon == NULL) {
 				return NULL;
-			BBitmap* icon = barInfo->icon;
-
-			// restore icon pointer back to setting
-			if (size != fSettings.iconSize) {
-				int32 index = (fSettings.iconSize - kMinimumIconSize)
-					/ kIconSizeInterval;
-				barInfo->icon = barInfo->iconCache[index];
 			}
 
-			if (icon == NULL)
-				return NULL;
+			// copied first: going back to the setting's size can free it
+			BBitmap* copy = new(std::nothrow) BBitmap(barInfo->icon);
+			if (size != fSettings.iconSize)
+				_CacheTeamIcon(barInfo);
 
-			BBitmap* copy = new(std::nothrow) BBitmap(icon);
 			if (copy == NULL || copy->InitCheck() != B_OK) {
 				delete copy;
 				return NULL;
@@ -1456,8 +1424,9 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 
 	// icon index based on the size in pixels, which follows the scale
 	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
-	// shortcut: sizes past kMaximumIconSize share the last slot (and leak the
-	// bitmap they replace), fine until the cache holds scaled sizes
+	// sizes past kMaximumIconSize share the last slot, and a size from
+	// another scale can take a slot: the bitmap there is then replaced. Only
+	// barInfo->icon points into the cache; everyone else gets a copy.
 	const int32 index = std::min((composed - kMinimumIconSize)
 		/ kIconSizeInterval, kIconCacheCount - 1);
 
@@ -1467,6 +1436,9 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 		&& barInfo->icon->Bounds().IntegerWidth() + 1 == composed) {
 		return B_OK;
 	}
+	delete barInfo->iconCache[index];
+	barInfo->iconCache[index] = barInfo->icon = NULL;
+
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
 

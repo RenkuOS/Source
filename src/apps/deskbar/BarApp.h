@@ -160,7 +160,6 @@ public:
 
 			int32					TeamIconSize();
 
-			BBitmap*				FetchTeamIcon(team_id team, int32 size);
 			BBitmap*				CopyTeamIcon(team_id team, int32 size);
 			BBitmap*				FetchWindowIcon(bool local = true,
 										bool minimized = false);

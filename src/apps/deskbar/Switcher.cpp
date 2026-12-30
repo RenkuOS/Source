@@ -362,6 +362,8 @@ TTeamGroup::~TTeamGroup()
 {
 	delete fTeams;
 	free(fName);
+	delete fSmallIcon;
+	delete fLargeIcon;
 }
 
 
@@ -393,8 +395,11 @@ TTeamGroup::CacheTeamIcons(int32 smallIconSize, int32 largeIconSize)
 	int32 teamCount = TeamList()->CountItems();
 	for (int32 index = 0; index < teamCount; index++) {
 		team_id team = (addr_t)TeamList()->ItemAt(index);
-		fSmallIcon = app->FetchTeamIcon(team, smallIconSize);
-		fLargeIcon = app->FetchTeamIcon(team, largeIconSize);
+		// copies: the cache can replace its own when the scale changes
+		delete fSmallIcon;
+		fSmallIcon = app->CopyTeamIcon(team, smallIconSize);
+		delete fLargeIcon;
+		fLargeIcon = app->CopyTeamIcon(team, largeIconSize);
 	}
 
 	if (fLargeIcon == NULL || fSmallIcon == NULL)
@@ -585,9 +590,13 @@ TSwitchManager::MessageReceived(BMessage* message)
 				TTeamGroup* group = (TTeamGroup*)fGroupList.ItemAt(index);
 				ASSERT(group);
 				if (group->TeamList()->HasItem((void*)(addr_t)team)) {
-					if (group->CacheTeamIcons(fSmallIconSize, fLargeIconSize)
-							== B_OK) {
-						fWindow->Redraw(index);
+					// the window draws the icons this replaces
+					if (fWindow->Lock()) {
+						if (group->CacheTeamIcons(fSmallIconSize,
+								fLargeIconSize) == B_OK) {
+							fWindow->Redraw(index);
+						}
+						fWindow->Unlock();
 					}
 					break;
 				}
