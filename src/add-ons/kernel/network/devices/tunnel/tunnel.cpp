@@ -201,7 +201,9 @@ tunnel_read(void* _cookie, off_t position, void* data, size_t* _length)
 
 	net_buffer* buffer = NULL;
 	status_t status = gStackModule->fifo_dequeue_buffer(
-		&cookie->device->send_queue, 0, B_INFINITE_TIMEOUT, &buffer);
+		&cookie->device->send_queue,
+		(cookie->flags & O_NONBLOCK) != 0 ? MSG_DONTWAIT : 0,
+		B_INFINITE_TIMEOUT, &buffer);
 	if (status != B_OK)
 		return atomic_get(&cookie->device->detached) != 0 ? ENXIO : status;
 
