@@ -64,6 +64,10 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		return B_BAD_DATA;
 	}
 
+	// the end of a hole after the last extent of the block we will find
+	fileblock_t logicalEndIndex
+		= (fSize + fVolume->BlockSize() - 1) >> fVolume->BlockShift();
+
 	CachedBlock cached(fVolume);
 	while (stream->extent_header.Depth() != 0) {
 		TRACE("FindBlock() depth %d\n",
@@ -74,6 +78,9 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 			&& stream->extent_index[i].LogicalBlock() <= index) {
 			i++;
 		}
+		if (i < stream->extent_header.NumEntries())
+			logicalEndIndex = stream->extent_index[i].LogicalBlock();
+
 		TRACE("FindBlock() getting index %" B_PRId32 " at %" B_PRIu64 "\n",
 			i - 1, stream->extent_index[i - 1].PhysicalBlock());
 		stream = (ext2_extent_stream *)cached.SetTo(
@@ -104,7 +111,9 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 				low = middle;
 		}
 
-		extentIndex = low + 1;
+		// all extents can be after the block, too
+		extentIndex = stream->extent_entries[low].LogicalBlock() > index
+			? low : low + 1;
 	} else {
 		extentIndex = stream->extent_header.NumEntries();
 		for (int32 i = 0; i < stream->extent_header.NumEntries(); i++) {
@@ -114,9 +123,6 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 			}
 		}
 	}
-
-	fileblock_t logicalEndIndex
-		= (fSize + fVolume->BlockSize() - 1) >> fVolume->BlockShift();
 
 	if (extentIndex == 0) {
 		// sparse block at the beginning of the stream
