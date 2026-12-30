@@ -16,7 +16,9 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -53,6 +55,7 @@ static status_t
 cut(team_id team, int family, const char* address, int port, int32* _count)
 {
 	net_policy_shutdown request;
+	status_t status;
 	memset(&request, 0, sizeof(request));
 	request.team = team;
 	request.count = -1;
@@ -70,22 +73,23 @@ cut(team_id team, int family, const char* address, int port, int32* _count)
 		inet_pton(AF_INET6, address, &peer->sin6_addr);
 	}
 
-	status_t status = _kern_generic_syscall(NET_POLICY_SYSCALLS,
+	status = _kern_generic_syscall(NET_POLICY_SYSCALLS,
 		NET_POLICY_SHUTDOWN, &request, sizeof(request));
 	*_count = sLastCount = request.count;
 	return status;
 }
 
 
-/*!	Opens a listening socket on a free loopback port of \a family and
-	returns it; its port in \a _port.
+/*!	Opens a listening socket with \a backlog on a free loopback port of
+	\a family and returns it; its port in \a _port.
 */
 static int
-listen_on(int family, int* _port)
+listen_on(int family, int backlog, int* _port)
 {
 	struct sockaddr_storage address;
-	memset(&address, 0, sizeof(address));
 	socklen_t length;
+	int fd;
+	memset(&address, 0, sizeof(address));
 	if (family == AF_INET) {
 		struct sockaddr_in* in = (struct sockaddr_in*)&address;
 		in->sin_len = length = sizeof(*in);
@@ -98,9 +102,9 @@ listen_on(int family, int* _port)
 		in6->sin6_addr = in6addr_loopback;
 	}
 
-	int fd = socket(family, SOCK_STREAM, 0);
+	fd = socket(family, SOCK_STREAM, 0);
 	if (fd < 0 || bind(fd, (struct sockaddr*)&address, length) != 0
-		|| listen(fd, 8) != 0
+		|| listen(fd, backlog) != 0
 		|| getsockname(fd, (struct sockaddr*)&address, &length) != 0) {
 		return -1;
 	}
@@ -118,8 +122,9 @@ static int
 connect_to(int server, int family, int port, int* _accepted)
 {
 	struct sockaddr_storage address;
-	memset(&address, 0, sizeof(address));
 	socklen_t length;
+	int fd;
+	memset(&address, 0, sizeof(address));
 	if (family == AF_INET) {
 		struct sockaddr_in* in = (struct sockaddr_in*)&address;
 		in->sin_len = length = sizeof(*in);
@@ -134,11 +139,69 @@ connect_to(int server, int family, int port, int* _accepted)
 		in6->sin6_addr = in6addr_loopback;
 	}
 
-	int fd = socket(family, SOCK_STREAM, 0);
+	fd = socket(family, SOCK_STREAM, 0);
 	if (fd < 0 || connect(fd, (struct sockaddr*)&address, length) != 0)
 		return -1;
 	*_accepted = accept(server, NULL, NULL);
 	return *_accepted < 0 ? -1 : fd;
+}
+
+
+/*!	Returns the local port of \a fd. */
+static int
+local_port(int fd)
+{
+	struct sockaddr_in address;
+	socklen_t length = sizeof(address);
+	if (getsockname(fd, (struct sockaddr*)&address, &length) != 0)
+		return -1;
+	return ntohs(address.sin_port);
+}
+
+
+/*!	Starts connecting to loopback \a port without waiting; returns the
+	socket.
+*/
+static int
+start_connect(int port)
+{
+	struct sockaddr_in address;
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	memset(&address, 0, sizeof(address));
+	address.sin_len = sizeof(address);
+	address.sin_family = AF_INET;
+	address.sin_port = htons(port);
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	if (connect(fd, (struct sockaddr*)&address, sizeof(address)) != 0
+		&& errno != EINPROGRESS) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+
+/*!	Waits up to \a timeout ms for the connect() started on \a fd to end,
+	and returns its result: 0, an error, or EINPROGRESS if it didn't end.
+*/
+static int
+connect_result(int fd, int timeout)
+{
+	struct pollfd poller = { fd, POLLOUT, 0 };
+	int error = 0;
+	socklen_t length = sizeof(error);
+	if (poll(&poller, 1, timeout) != 1)
+		return EINPROGRESS;
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0)
+		return errno;
+	if (error == 0) {
+		// blocking again, for is_cut()
+		fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+	}
+	return error;
 }
 
 
@@ -151,8 +214,8 @@ static bool
 is_cut(int fd)
 {
 	struct timeval timeout = { 0, 200000 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	char byte;
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 	return recv(fd, &byte, 1, 0) == 0;
 }
 
@@ -160,17 +223,24 @@ is_cut(int fd)
 int
 main()
 {
+	int32 count;
+	port_id port;
+	status_t status;
+	int port4, port6, server4, server6, peer4a, peer4b, peer6;
+	int client4a, client4b, client6;
+	int portFull, serverFull, wait1, wait2, connecting;
+	team_id team;
+
 	if (geteuid() != 0) {
 		puts("net_policy_shutdown_test: run as root");
 		return 2;
 	}
 
-	int32 count;
 	check(cut(-1, AF_INET, "0.0.0.0", 0, &count) == B_NOT_ALLOWED,
 		"refused to a program that is not the decider");
 
-	port_id port = create_port(16, "net_policy_shutdown_test");
-	status_t status = _kern_generic_syscall(NET_POLICY_SYSCALLS,
+	port = create_port(16, "net_policy_shutdown_test");
+	status = _kern_generic_syscall(NET_POLICY_SYSCALLS,
 		NET_POLICY_ATTACH, &port, sizeof(port));
 	if (status != B_OK) {
 		printf("net_policy_shutdown_test: cannot attach as the decider: %s "
@@ -178,10 +248,8 @@ main()
 		return 2;
 	}
 
-	int port4, port6, server4, server6, peer4a, peer4b, peer6;
-	int client4a, client4b, client6;
-	server4 = listen_on(AF_INET, &port4);
-	server6 = listen_on(AF_INET6, &port6);
+	server4 = listen_on(AF_INET, 8, &port4);
+	server6 = listen_on(AF_INET6, 8, &port6);
 	client4a = server4 < 0 ? -1 : connect_to(server4, AF_INET, port4, &peer4a);
 	client4b = server4 < 0 ? -1 : connect_to(server4, AF_INET, port4, &peer4b);
 	client6 = server6 < 0 ? -1 : connect_to(server6, AF_INET6, port6, &peer6);
@@ -191,7 +259,7 @@ main()
 		_kern_generic_syscall(NET_POLICY_SYSCALLS, NET_POLICY_DETACH, NULL, 0);
 		return 2;
 	}
-	team_id team = getpid();
+	team = getpid();
 
 	check(cut(-1, AF_INET, "127.0.0.1", port4 + 1, &count) == B_OK
 			&& count == 0 && !is_cut(client4a) && !is_cut(client4b),
@@ -218,6 +286,36 @@ main()
 	check(cut(-1, AF_INET6, "::", port6, &count) == B_OK && count == 1
 			&& is_cut(client6),
 		"IPv6: any address, the port");
+	// A listener with a backlog of 1 takes two connections; it drops the SYN
+	// of a third, which then stays in SYN_SENT.
+	serverFull = listen_on(AF_INET, 1, &portFull);
+	wait1 = serverFull < 0 ? -1 : start_connect(portFull);
+	wait2 = serverFull < 0 ? -1 : start_connect(portFull);
+	if (wait1 < 0 || wait2 < 0 || connect_result(wait1, 1000) != 0
+		|| connect_result(wait2, 1000) != 0) {
+		printf("net_policy_shutdown_test: connections to a full listener: "
+			"%s\n", strerror(errno));
+		_kern_generic_syscall(NET_POLICY_SYSCALLS, NET_POLICY_DETACH, NULL, 0);
+		return 2;
+	}
+	connecting = start_connect(portFull);
+	check(connecting >= 0 && connect_result(connecting, 300) == EINPROGRESS,
+		"a connection to a full listener is still being made");
+
+	// The accepted end of wait1 is connected to wait1's port, and waits for
+	// accept(): cutting it ends wait1's stream.
+	check(cut(team, AF_INET, "127.0.0.1", local_port(wait1), &count) == B_OK
+			&& count == 1 && is_cut(wait1),
+		"a connection waiting for accept() is cut");
+	// wait1, wait2 and the one still being made
+	check(cut(team, AF_INET, "127.0.0.1", portFull, &count) == B_OK
+			&& count == 3 && connect_result(connecting, 1000) == ECONNABORTED,
+		"a connection still being made is given up");
+	close(connecting);
+	close(wait1);
+	close(wait2);
+	close(serverFull);
+
 	// the two accepted ends, and client4a again (it is still open)
 	check(cut(team, AF_INET, "0.0.0.0", 0, &count) == B_OK && count == 3,
 		"any address and port: all of the team's open IPv4 connections");

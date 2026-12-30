@@ -883,6 +883,14 @@ TCPEndpoint::Shutdown(int direction)
 		_NotifyReader();
 	}
 
+	if ((direction == SHUT_WR || direction == SHUT_RDWR)
+		&& fState == SYNCHRONIZE_SENT) {
+		// As on Linux, a connection that isn't made yet is given up, so that
+		// it can't be made after all; connect() fails with ECONNABORTED.
+		_HandleReset(ECONNABORTED);
+		return B_OK;
+	}
+
 	if (direction == SHUT_WR || direction == SHUT_RDWR) {
 		// TODO: That's not correct. After read/write shutting down the socket
 		// one should still be able to read previously arrived data.

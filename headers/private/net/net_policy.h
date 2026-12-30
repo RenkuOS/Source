@@ -96,6 +96,10 @@ typedef struct net_policy_verdict_info {
 	(SHUT_RDWR) the connected TCP and UDP sockets of \a team (-1: of every
 	team) whose peer matches \a peer. An empty address in \a peer matches
 	any address, port 0 any port. Returns how many in \a count.
+	Connections waiting for accept() are cut too, and a connection still
+	being made is given up. It's an orderly shutdown: what is already
+	queued to send still goes out. \a team is the team that opened the
+	socket, which may not be the one that connected it.
 */
 typedef struct net_policy_shutdown {
 	team_id					team;

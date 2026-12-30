@@ -1768,7 +1768,8 @@ socket_shutdown(net_socket* socket, int direction)
 
 /*!	Whether \a socket is a connected IP socket of \a team (-1: any) to a
 	peer matching \a pattern (see socket_shutdown_connections()).
-	sSocketLock must be held.
+	sSocketLock must be held, or for a child waiting for accept(), its
+	parent's lock: its program can't close it before accepting it.
 */
 static bool
 is_connection_to(net_socket_private* socket, team_id team,
@@ -1802,10 +1803,66 @@ is_connection_to(net_socket_private* socket, team_id team,
 }
 
 
+/*!	Whether \a socket is a listening IP socket of \a team (-1: any), whose
+	children waiting for accept() socket_shutdown_connections() looks at.
+	sSocketLock must be held.
+*/
+static bool
+is_listener_of(net_socket_private* socket, team_id team)
+{
+	return (socket->family == AF_INET || socket->family == AF_INET6)
+		&& (team == -1 || socket->owner == team) && !socket->is_closed
+		&& (socket->options & SO_ACCEPTCONN) != 0;
+}
+
+
+/*!	References to sockets, released when it goes away: with no lock held,
+	as releasing the last one takes sSocketLock.
+*/
+struct SocketReferences {
+	SocketReferences()
+		:
+		sockets(NULL),
+		count(0),
+		capacity(0)
+	{
+	}
+
+	~SocketReferences()
+	{
+		for (int32 i = 0; i < count; i++)
+			socket_release(sockets[i]);
+		free(sockets);
+	}
+
+	//! Returns false when out of memory; a socket being destroyed is skipped.
+	bool Add(net_socket_private* socket)
+	{
+		if (count == capacity) {
+			int32 newCapacity = capacity == 0 ? 16 : capacity * 2;
+			net_socket_private** newSockets = (net_socket_private**)realloc(
+				sockets, newCapacity * sizeof(net_socket_private*));
+			if (newSockets == NULL)
+				return false;
+			sockets = newSockets;
+			capacity = newCapacity;
+		}
+		if (socket_acquire(socket))
+			sockets[count++] = socket;
+		return true;
+	}
+
+	net_socket_private**	sockets;
+	int32					count;
+	int32					capacity;
+};
+
+
 /*!	Shuts down (SHUT_RDWR) the connected IP sockets of \a team (-1: of any
 	team) whose peer matches \a peer: an empty address matches any address,
 	port 0 any port. A firewall uses this to cut connections that a changed
-	rule now denies. Returns how many sockets were shut down.
+	rule now denies. Connections waiting for accept() are cut too, and so is
+	a connection still being made. Returns how many sockets were shut down.
 */
 int32
 socket_shutdown_connections(team_id team, const sockaddr* peer)
@@ -1818,42 +1875,47 @@ socket_shutdown_connections(team_id team, const sockaddr* peer)
 	// The references are taken under sSocketLock, and the protocols asked
 	// outside it, as their locks come first (TCPEndpoint::fLock ->
 	// sSocketLock). A reference keeps the protocols until it is released.
-	net_socket_private** sockets = NULL;
-	int32 count = 0;
+	SocketReferences connections;
+	SocketReferences listeners;
 	{
 		MutexLocker locker(sSocketLock);
-		int32 capacity = 0;
 		SocketList::Iterator iterator = sSocketList.GetIterator();
 		while (net_socket_private* socket = iterator.Next()) {
-			if (is_connection_to(socket, team, peer))
-				capacity++;
+			if ((is_connection_to(socket, team, peer)
+					&& !connections.Add(socket))
+				|| (is_listener_of(socket, team) && !listeners.Add(socket))) {
+				return B_NO_MEMORY;
+			}
 		}
-		if (capacity == 0)
-			return 0;
+	}
 
-		sockets = (net_socket_private**)malloc(
-			capacity * sizeof(net_socket_private*));
-		if (sockets == NULL)
-			return B_NO_MEMORY;
-
-		iterator = sSocketList.GetIterator();
-		while (net_socket_private* socket = iterator.Next()) {
-			if (count < capacity && is_connection_to(socket, team, peer)
-				&& socket_acquire(socket)) {
-				sockets[count++] = socket;
+	// A listener's children waiting for accept() aren't in sSocketList.
+	// They are looked at under the listener's lock, which comes before
+	// sSocketLock (see RemoveFromParent()).
+	for (int32 i = 0; i < listeners.count; i++) {
+		net_socket_private* listener = listeners.sockets[i];
+		MutexLocker locker(listener->lock);
+		SocketList* lists[] = {
+			&listener->pending_children, &listener->connected_children };
+		for (size_t j = 0; j < B_COUNT_OF(lists); j++) {
+			SocketList::Iterator iterator = lists[j]->GetIterator();
+			while (net_socket_private* child = iterator.Next()) {
+				if (is_connection_to(child, team, peer)
+					&& !connections.Add(child)) {
+					return B_NO_MEMORY;
+				}
 			}
 		}
 	}
 
 	int32 shutDown = 0;
-	for (int32 i = 0; i < count; i++) {
-		if (sockets[i]->first_info->shutdown(sockets[i]->first_protocol,
-				SHUT_RDWR) == B_OK) {
+	for (int32 i = 0; i < connections.count; i++) {
+		net_socket_private* socket = connections.sockets[i];
+		if (socket->first_info->shutdown(socket->first_protocol, SHUT_RDWR)
+				== B_OK) {
 			shutDown++;
 		}
-		socket_release(sockets[i]);
 	}
-	free(sockets);
 	return shutDown;
 }
 
