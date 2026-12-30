@@ -282,6 +282,7 @@ protected:
 			uint32				fVersion;
 			
 			bool				fIsStarted;
+			bool				fMarkedClean;
 			uint32				fLogStart;
 			uint32				fLogEnd;
 			uint32				fFreeBlocks;

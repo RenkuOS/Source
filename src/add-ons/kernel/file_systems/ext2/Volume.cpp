@@ -84,6 +84,7 @@ Volume::Volume(fs_volume* volume)
 	fInodeAllocator(this),
 	fJournal(NULL),
 	fJournalInode(NULL),
+	fSyncFailed(false),
 	fFlags(0),
 	fBlockSize(0),
 	fBlockShift(0),
@@ -863,7 +864,20 @@ status_t
 Volume::Sync()
 {
 	TRACE("Volume::Sync()\n");
-	return fJournal->Uninit();
+	status_t status = fJournal->FlushLogAndBlocks();
+
+	// fs_unmount() stops if this fails, even if the unmount is forced. Only
+	// report the first failure in a row, or a volume whose device is gone could
+	// never be unmounted.
+	bool failedBefore = fSyncFailed;
+	fSyncFailed = status != B_OK;
+	if (status != B_OK) {
+		FATAL("Volume::Sync(): failed: %s\n", strerror(status));
+		if (failedBefore)
+			return B_OK;
+	}
+
+	return status;
 }
 
 
