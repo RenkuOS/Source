@@ -58,6 +58,45 @@ static int nvme_admin_submit_cmd(struct nvme_ctrlr *ctrlr,
 }
 
 /*
+ * How long a command of the driver itself may take. A controller that does not
+ * answer must not hold up the system, which waits for it when booting.
+ */
+#define NVME_ADMIN_TIMEOUT_US		(10 * 1000 * 1000)
+
+/*
+ * Give up on a controller that did not complete an admin command. It is
+ * disabled, so that it does not write to memory anymore, and what it still had
+ * to do is completed with an error, as the caller's status goes away.
+ */
+static void nvme_admin_give_up(struct nvme_ctrlr *ctrlr)
+{
+	struct nvme_tracker *tr;
+	union nvme_cc_register cc;
+
+	pthread_mutex_lock(&ctrlr->adminq.lock);
+	LIST_FOREACH(tr, &ctrlr->adminq.outstanding_tr, list) {
+		if (tr->req->cmd.opc == NVME_OPC_ASYNC_EVENT_REQUEST)
+			continue;
+		nvme_crit("Admin command %02x (cdw10 %08x, cdw11 %08x) was not "
+			  "completed\n", (unsigned int)tr->req->cmd.opc,
+			  (unsigned int)tr->req->cmd.cdw10,
+			  (unsigned int)tr->req->cmd.cdw11);
+	}
+	pthread_mutex_unlock(&ctrlr->adminq.lock);
+
+	cc.raw = nvme_reg_mmio_read_4(ctrlr, cc.raw);
+	nvme_crit("Giving up on the controller: cap %llx, cc %x, csts %x\n",
+		  (unsigned long long)nvme_reg_mmio_read_8(ctrlr, cap.raw),
+		  (unsigned int)cc.raw,
+		  (unsigned int)nvme_reg_mmio_read_4(ctrlr, csts.raw));
+	cc.bits.en = 0;
+	nvme_reg_mmio_write_4(ctrlr, cc.raw, cc.raw);
+
+	ctrlr->failed = true;
+	nvme_qpair_fail(&ctrlr->adminq);
+}
+
+/*
  * Poll the controller admin queue waiting for a
  * command completion.
  */
@@ -65,9 +104,16 @@ static int nvme_admin_wait_cmd(struct nvme_ctrlr *ctrlr,
 			       struct nvme_completion_poll_status *status)
 {
 
+	const bigtime_t deadline = system_time() + NVME_ADMIN_TIMEOUT_US;
+
 	/* Wait for completion and check result */
-	while (status->done == false)
+	while (status->done == false) {
 		nvme_qpair_poll(&ctrlr->adminq, 0);
+		if (status->done == false && system_time() > deadline) {
+			nvme_admin_give_up(ctrlr);
+			return ETIMEDOUT;
+		}
+	}
 
 	if (nvme_cpl_is_error(&status->cpl)) {
 		nvme_notice("Admin command failed\n");

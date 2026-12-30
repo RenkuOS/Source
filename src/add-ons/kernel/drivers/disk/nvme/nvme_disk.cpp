@@ -46,6 +46,10 @@ extern "C" {
 // the controller is reset (Linux uses the same default I/O timeout).
 #define NVME_COMMAND_TIMEOUT	(30 * 1000 * 1000)
 
+// The same for a controller that is not known to work with this driver. It is
+// given up after it had to be reset once, so that it does not hold up booting.
+#define NVME_UNTESTED_COMMAND_TIMEOUT	(5 * 1000 * 1000)
+
 
 static const uint8 kDriveIcon[] = {
 	0x6e, 0x63, 0x69, 0x66, 0x08, 0x03, 0x01, 0x00, 0x00, 0x02, 0x00, 0x16,
@@ -120,6 +124,7 @@ typedef struct {
 	uint32					block_size;
 	uint32					max_io_blocks;
 	status_t				media_status;
+	bool					untested;
 	bool					read_only;
 
 	DMAResource				dma_resource;
@@ -314,6 +319,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		return B_ERROR;
 	}
 
+	info->untested = (info->ctrlr->quirks & NVME_QUIRK_READ_ONLY) != 0;
 	info->read_only = is_read_only(info);
 
 	if ((info->ctrlr->quirks & NVME_QUIRK_NO_ASPM) != 0)
@@ -704,7 +710,9 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 
 	ConditionVariableEntry entry;
 	int timeouts = 0;
-	bigtime_t deadline = system_time() + NVME_COMMAND_TIMEOUT;
+	const bigtime_t timeout = info->untested
+		? NVME_UNTESTED_COMMAND_TIMEOUT : NVME_COMMAND_TIMEOUT;
+	bigtime_t deadline = system_time() + timeout;
 	while (status == EINPROGRESS) {
 		info->interrupt.Add(&entry);
 
@@ -758,7 +766,7 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 		// submitted (it would have completed otherwise): give the command
 		// the full time on the reset controller.
 		resetCount = atomic_get(&info->reset_count);
-		deadline = system_time() + NVME_COMMAND_TIMEOUT;
+		deadline = system_time() + timeout;
 	}
 }
 
@@ -820,6 +828,11 @@ do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 		request->status = B_READ_ONLY_DEVICE;
 		request->lba_count = 0;
 		return B_READ_ONLY_DEVICE;
+	}
+	if (info->untested && atomic_get(&info->reset_count) > 2) {
+		request->status = B_DEV_NOT_READY;
+		request->lba_count = 0;
+		return B_DEV_NOT_READY;
 	}
 
 	for (int attempt = 0; ; attempt++) {
