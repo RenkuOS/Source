@@ -80,6 +80,11 @@ struct devfs_stream {
 		struct stream_dev {
 			BaseDevice*				device;
 			struct devfs_partition*	partition;
+			// B_GET_DEVICE_IO_STATS; only a raw device's are used
+			int64					bytes_read;
+			int64					bytes_written;
+			int64					read_count;
+			int64					write_count;
 		} dev;
 		struct stream_symlink {
 			const char*				path;
@@ -504,6 +509,25 @@ err2:
 err1:
 	free(partition);
 	return status;
+}
+
+
+/*!	Counts a transfer for B_GET_DEVICE_IO_STATS. A partition's traffic is
+	counted on its disk, which it holds a reference to.
+*/
+static void
+count_device_io(struct devfs_vnode* vnode, bool write, size_t bytes)
+{
+	if (vnode->stream.u.dev.partition != NULL)
+		vnode = vnode->stream.u.dev.partition->raw_device;
+
+	if (write) {
+		atomic_add64(&vnode->stream.u.dev.bytes_written, bytes);
+		atomic_add64(&vnode->stream.u.dev.write_count, 1);
+	} else {
+		atomic_add64(&vnode->stream.u.dev.bytes_read, bytes);
+		atomic_add64(&vnode->stream.u.dev.read_count, 1);
+	}
 }
 
 
@@ -1308,8 +1332,11 @@ devfs_read(fs_volume* _volume, fs_vnode* _vnode, void* _cookie, off_t pos,
 		return B_OK;
 
 	// pass the call through to the device
-	return vnode->stream.u.dev.device->Read(cookie->device_cookie, pos, buffer,
-		_length);
+	status_t status = vnode->stream.u.dev.device->Read(cookie->device_cookie,
+		pos, buffer, _length);
+	if (status == B_OK)
+		count_device_io(vnode, false, *_length);
+	return status;
 }
 
 
@@ -1340,8 +1367,11 @@ devfs_write(fs_volume* _volume, fs_vnode* _vnode, void* _cookie, off_t pos,
 	if (*_length == 0)
 		return B_OK;
 
-	return vnode->stream.u.dev.device->Write(cookie->device_cookie, pos, buffer,
-		_length);
+	status_t status = vnode->stream.u.dev.device->Write(cookie->device_cookie,
+		pos, buffer, _length);
+	if (status == B_OK)
+		count_device_io(vnode, true, *_length);
+	return status;
 }
 
 
@@ -1533,6 +1563,27 @@ devfs_ioctl(fs_volume* _volume, fs_vnode* _vnode, void* _cookie, uint32 op,
 	// distinction between char and block devices
 	if (S_ISCHR(vnode->stream.type)) {
 		switch (op) {
+			case B_GET_DEVICE_IO_STATS:
+			{
+				if (length < sizeof(device_io_stats))
+					return B_BAD_VALUE;
+
+				struct devfs_vnode* disk = vnode;
+				if (disk->stream.u.dev.partition != NULL)
+					disk = disk->stream.u.dev.partition->raw_device;
+
+				device_io_stats stats;
+				stats.bytes_read
+					= atomic_get64(&disk->stream.u.dev.bytes_read);
+				stats.bytes_written
+					= atomic_get64(&disk->stream.u.dev.bytes_written);
+				stats.read_count
+					= atomic_get64(&disk->stream.u.dev.read_count);
+				stats.write_count
+					= atomic_get64(&disk->stream.u.dev.write_count);
+				return user_memcpy(buffer, &stats, sizeof(stats));
+			}
+
 			case B_GET_GEOMETRY:
 			{
 				struct devfs_partition* partition
@@ -1797,6 +1848,8 @@ devfs_read_pages(fs_volume* _volume, fs_vnode* _vnode, void* _cookie,
 	}
 
 	*_numBytes = bytesTransferred;
+	if (bytesTransferred > 0)
+		count_device_io(vnode, false, bytesTransferred);
 
 	return bytesTransferred > 0 ? B_OK : error;
 }
@@ -1856,6 +1909,8 @@ devfs_write_pages(fs_volume* _volume, fs_vnode* _vnode, void* _cookie,
 	}
 
 	*_numBytes = bytesTransferred;
+	if (bytesTransferred > 0)
+		count_device_io(vnode, true, bytesTransferred);
 
 	return bytesTransferred > 0 ? B_OK : error;
 }
@@ -1887,6 +1942,8 @@ devfs_io(fs_volume* volume, fs_vnode* _vnode, void* _cookie,
 		translate_partition_access(vnode->stream.u.dev.partition, request);
 	}
 
+	// counted when submitted: the request completes later, elsewhere
+	count_device_io(vnode, request->IsWrite(), request->Length());
 	return vnode->stream.u.dev.device->IO(cookie->device_cookie, request);
 }
 

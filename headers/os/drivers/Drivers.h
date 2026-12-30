@@ -109,6 +109,8 @@ enum {
 	B_TRIM_DEVICE,					/* trims blocks, see fs_trim_data */
 	B_GET_DEVICE_SERIAL_NUMBER,		/* get SN (or any other UUID), string buffer */
 	B_GET_DEVICE_FIRMWARE_REVISION,	/* get firmware revision, string buffer */
+	B_GET_DEVICE_IO_STATS,			/* bytes and requests a disk has served, */
+									/* see device_io_stats */
 
 	B_GET_NEXT_OPEN_DEVICE = 1000,	/* obsolete, will be removed */
 	B_ADD_FIXED_DRIVER,				/* obsolete, will be removed */
@@ -123,6 +125,15 @@ enum {
 
 	B_DEVICE_OP_CODES_END = 9999	/* end of Be-defined control ids */
 };
+
+/* B_GET_DEVICE_IO_STATS data structure: totals since the device appeared,
+   a partition's traffic included in its disk's */
+typedef struct {
+	uint64	bytes_read;
+	uint64	bytes_written;
+	uint64	read_count;				/* requests, not sectors */
+	uint64	write_count;
+} device_io_stats;
 
 /* B_GET_GEOMETRY data structure */
 typedef struct {
