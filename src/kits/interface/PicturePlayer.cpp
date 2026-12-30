@@ -792,7 +792,7 @@ public:
 		bool
 		Get(const T*& typed, size_t count = 1)
 		{
-			if (fRemaining < sizeof(T) * count)
+			if (count > fRemaining / sizeof(T))
 				return false;
 
 			typed = reinterpret_cast<const T *>(fBuffer);

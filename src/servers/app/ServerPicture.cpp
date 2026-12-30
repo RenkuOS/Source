@@ -1015,7 +1015,13 @@ CanvasCallbacks::RotateBy(double angleRadians)
 void
 CanvasCallbacks::BlendLayer(Layer* layer)
 {
-	fCanvas->BlendLayer(layer);
+	// The data may come from a client: don't use the pointer unless it is that of
+	// a layer nested in this picture.
+	if (fPictures == NULL)
+		return;
+	layer = dynamic_cast<Layer*>(fPictures->ItemAt(fPictures->IndexOf(layer)));
+	if (layer != NULL)
+		fCanvas->BlendLayer(layer);
 }
 
 
