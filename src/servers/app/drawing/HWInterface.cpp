@@ -522,8 +522,7 @@ HWInterface::_TakeCursorDamage(BRegion& update)
 status_t
 HWInterface::Invalidate(const BRect& frame)
 {
-	if (atomic_get(&fScreenObserverCount) > 0)
-		_ScreenChanged(frame);
+	_ScreenChanged(frame);
 
 	if (IsDoubleBuffered())
 		return CopyBackToFront(frame);
@@ -1490,12 +1489,16 @@ HWInterface::IncludeAllScreenChanges(ScreenObserver* observer)
 }
 
 
-/*!	Called from Invalidate(), which runs with the interface locked, often
-	only for parallel access by several threads at once.
+/*!	Tells the observers that \a frame of the drawing buffer has changed: they
+	may read it from now on. Runs with the interface locked, often only for
+	parallel access by several threads at once.
 */
 void
 HWInterface::_ScreenChanged(const BRect& frame)
 {
+	if (atomic_get(&fScreenObserverCount) == 0)
+		return;
+
 	BAutolock _(fScreenObserverLock);
 	int32 count = fScreenObservers.CountItems();
 	for (int32 i = 0; i < count; i++)

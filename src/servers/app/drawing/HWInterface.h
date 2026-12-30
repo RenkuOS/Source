@@ -36,8 +36,8 @@ class ServerBitmap;
 
 // RenkuOS: collects the parts of the screen that changed, for a client that
 // copies the screen, such as a remote desktop server. HWInterface adds to it
-// from Invalidate(). It is only touched with HWInterface's observer lock
-// held.
+// from Invalidate(), and where a frame is flipped to. It is only touched with
+// HWInterface's observer lock held.
 class ScreenObserver {
 public:
 								ScreenObserver() : fAll(true) {}
@@ -302,6 +302,7 @@ protected:
 			void				_NotifyFrameBufferChanged();
 			void				_NotifyScreenChanged();
 			void				_NotifyDisplaysChanged();
+			void				_ScreenChanged(const BRect& frame);
 
 	static	bool				_IsValidMode(const display_mode& mode);
 
@@ -362,7 +363,6 @@ protected:
 			int32				fRotation;
 
 private:
-			void				_ScreenChanged(const BRect& frame);
 			void				_WholeScreenChanged();
 
 			BList				fListeners;

@@ -1990,6 +1990,11 @@ AccelerantHWInterface::PresentRegion(const BRegion& region)
 	if (!fFlipping)
 		return InvalidateRegion(frame);
 
+	// Observers read the back buffer, which has the whole frame already. What
+	// only the hidden page missed was reported with the frame before.
+	for (int32 i = 0; i < frame.CountRects(); i++)
+		_ScreenChanged(frame.RectAt(i));
+
 	int32 page = 1 - fShownPage;
 	BRegion update(frame);
 	update.Include(&fPageBehind);
