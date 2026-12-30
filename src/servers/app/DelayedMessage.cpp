@@ -28,6 +28,12 @@ static const char* kName = "DMT is here for you, eventually...";
 static int32 kPriority = B_URGENT_DISPLAY_PRIORITY;
 static int32 kPortCapacity = 10;
 
+static const bigtime_t kSendTimeout = 20000;
+	// The sender is locked meanwhile. Don't use 0: that never succeeds while
+	// other threads wait to write to the same port.
+static const bigtime_t kRetryDelay = DM_LONG_DELAY;
+static const bigtime_t kGiveUpDelay = DM_ONE_MINUTE_DELAY;
+
 
 //! Data attachment structure.
 struct Attachment {
@@ -58,11 +64,13 @@ public:
 			int32				SendMessage();
 			bool				IsValid() const;
 			bool				Merge(DelayedMessage& message);
+			bool				Reschedule();
 
 			status_t			SendMessageToPort(port_id port);
 			bool 				operator<(const ScheduledMessage& other) const;
 
 			DelayedMessageData*	fData;
+			bigtime_t			fFirstFailure;
 };
 
 
@@ -528,7 +536,8 @@ DelayedMessageData::SetFailureCallback(FailureCallback callback, void* data)
 
 ScheduledMessage::ScheduledMessage(DelayedMessage& message)
 	:
-	fData(message.HandOff())
+	fData(message.HandOff()),
+	fFirstFailure(0)
 {
 }
 
@@ -567,7 +576,8 @@ ScheduledMessage::SendMessage()
 		return 0;
 
 	int32 sent = 0;
-	for (int32 index = 0; index < fData->Targets().CountItems(); ++index) {
+	// Backwards, since SendMessageToPort() removes the targets it is done with.
+	for (int32 index = fData->CountTargets() - 1; index >= 0; --index) {
 		port_id port = *(fData->Targets().ItemAt(index));
 		status_t error = SendMessageToPort(port);
 
@@ -612,10 +622,9 @@ ScheduledMessage::SendMessageToPort(port_id port)
 		}
 	}
 
-	// We do not want to ever hold up the sender thread for too long, we
-	// set a 1 second sending delay, which should be more than enough for
-	// 99.992% of all cases.  Approximately.
-	error = sender.Flush(1000000);
+	// We do not want to ever hold up the sender thread for too long. If the
+	// port stays full, the message is sent again later.
+	error = sender.Flush(kSendTimeout);
 
 	if (error == B_OK || error == B_BAD_PORT_ID)
 		fData->RemoveTarget(port);
@@ -641,6 +650,27 @@ ScheduledMessage::Merge(DelayedMessage& other)
 }
 
 
+/*!	Schedules another attempt to reach the remaining targets.
+	Returns \c false if it is time to give up on them.
+*/
+bool
+ScheduledMessage::Reschedule()
+{
+	const bigtime_t now = system_time();
+	if (fFirstFailure == 0)
+		fFirstFailure = now;
+
+	if (now - fFirstFailure >= kGiveUpDelay) {
+		for (int32 index = 0; index < fData->CountTargets(); ++index)
+			fData->SendFailed(*fData->Targets().ItemAt(index));
+		return false;
+	}
+
+	fData->ScheduledTime() = now + kRetryDelay;
+	return true;
+}
+
+
 bool
 ScheduledMessage::operator<(const ScheduledMessage& other) const
 {
@@ -654,7 +684,9 @@ ScheduledMessage::operator<(const ScheduledMessage& other) const
 int
 CompareMessages(const ScheduledMessage* one, const ScheduledMessage* two)
 {
-	return *one < *two;
+	if (*one < *two)
+		return -1;
+	return *two < *one ? 1 : 0;
 }
 
 
@@ -820,16 +852,14 @@ DelayedMessageSender::_SendDelayedMessages()
 	for (int32 index = 0; index < fMessages.CountItems(); ++index) {
 		message = fMessages.ItemAt(index);
 
-		if (message->ScheduledTime() > time) {
-			atomic_set64(&fScheduledWakeup, message->ScheduledTime());
+		if (message->ScheduledTime() > time)
 			break;
-		}
 
 		int32 sendCount = message->SendMessage();
 		if (sendCount > 0)
 			sent += sendCount;
 
-		if (message->CountTargets() == 0)
+		if (message->CountTargets() == 0 || !message->Reschedule())
 			remove.AddItem(message);
 	}
 
@@ -839,18 +869,10 @@ DelayedMessageSender::_SendDelayedMessages()
 
 	atomic_add64(&fSentCount, sent);
 
-	// catch any partly-failed messages (possibly late):
-	if (fMessages.CountItems() > 0
-		&& atomic_get64(&fScheduledWakeup) == B_INFINITE_TIMEOUT) {
-
+	if (fMessages.CountItems() > 0) {
+		// Those that are sent again have a new time.
 		fMessages.SortItems(&CompareMessages);
-		message = fMessages.ItemAt(0);
-		bigtime_t timeout = message->ScheduledTime() - time;
-
-		if (timeout < 0)
-			timeout = DM_MINIMUM_DELAY;
-
-		atomic_set64(&fScheduledWakeup, timeout);
+		atomic_set64(&fScheduledWakeup, fMessages.ItemAt(0)->ScheduledTime());
 	}
 
 	fLock.Unlock();
