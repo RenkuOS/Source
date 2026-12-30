@@ -58,6 +58,14 @@ public:
 			BString("foo(int) [clone .part.1.123456] [clone .constprop.777.54321]"),
 			Demangler::Demangle("_Z3fooi.part.1.123456.constprop.777.54321"));
 
+		// Unicode character types
+		CPPUNIT_ASSERT_EQUAL(
+			BString("foo(char8_t, char16_t, char32_t, wchar_t)"),
+			Demangler::Demangle("_Z3fooDuDsDiw"));
+		CPPUNIT_ASSERT_EQUAL(
+			BString("bar(char16_t const*, char32_t*)"),
+			Demangler::Demangle("_Z3barPKDsPDi"));
+
 		// Names independent of the full symbol
 		char buffer[1024];
 		demangle_symbol_gcc3("_Z3fooi.part.1.123456.constprop.777.1", buffer, sizeof(buffer), NULL);
