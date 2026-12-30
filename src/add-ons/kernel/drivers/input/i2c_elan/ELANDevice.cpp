@@ -550,7 +550,7 @@ ELANDevice::_ClickFingers(int count, const elan_finger** presser) const
 		// Elan Y grows upwards, as movement_maker expects.
 		if (lowest == NULL || fSample.fingers[i].y < lowest->y)
 			lowest = &fSample.fingers[i];
-		if (fSample.fingers[i].y < fMaxY / 5)
+		if (fSample.fingers[i].y < fMaxY / 5U)
 			low++;
 	}
 
@@ -613,8 +613,8 @@ ELANDevice::_EmulateButtons(touchpad_movement* movement, int count)
 				fClickButton = BUTTON_MIDDLE;
 			else if (fingers == 2)
 				fClickButton = BUTTON_RIGHT;
-			else if (fingers == 1 && presser->y < fMaxY / 5
-				&& presser->x > fMaxX / 2)
+			else if (fingers == 1 && presser != NULL
+				&& presser->y < fMaxY / 5U && presser->x > fMaxX / 2U)
 				fClickButton = BUTTON_RIGHT;
 			else
 				fClickButton = BUTTON_LEFT;
