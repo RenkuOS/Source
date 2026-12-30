@@ -28,6 +28,16 @@
 // #pragma mark - AlphaMask
 
 
+static int64 sLastContentNumber = 0;
+
+
+static int64
+next_content_number()
+{
+	return atomic_add64(&sLastContentNumber, 1) + 1;
+}
+
+
 AlphaMask::AlphaMask(AlphaMask* previousMask, bool inverse)
 	:
 	fPreviousMask(previousMask),
@@ -37,9 +47,12 @@ AlphaMask::AlphaMask(AlphaMask* previousMask, bool inverse)
 	fCanvasBounds(),
 	fInverse(inverse),
 	fBackgroundOpacity(0),
+	fContentNumber(next_content_number()),
+	fPreviousContentNumber(0),
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCountedContentNumber(0),
 	fCachedByteCount(0),
 	fBits(NULL),
 	fBuffer(),
@@ -64,9 +77,12 @@ AlphaMask::AlphaMask(AlphaMask* previousMask, AlphaMask* other)
 	fCanvasBounds(other->fCanvasBounds),
 	fInverse(other->fInverse),
 	fBackgroundOpacity(other->fBackgroundOpacity),
+	fContentNumber(other->fContentNumber),
+	fPreviousContentNumber(other->fPreviousContentNumber),
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCountedContentNumber(0),
 	fCachedByteCount(0),
 	fBits(other->fBits),
 	fBuffer(other->fBuffer),
@@ -93,9 +109,12 @@ AlphaMask::AlphaMask(uint8 backgroundOpacity)
 	fCanvasBounds(),
 	fInverse(false),
 	fBackgroundOpacity(backgroundOpacity),
+	fContentNumber(next_content_number()),
+	fPreviousContentNumber(0),
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCountedContentNumber(0),
 	fCachedByteCount(0),
 	fBits(NULL),
 	fBuffer(),
@@ -123,7 +142,8 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 	RecursiveLocker locker(fLock);
 
 	if (origin == fCanvasOrigin && bounds.Width() == fCanvasBounds.Width()
-		&& bounds.Height() == fCanvasBounds.Height())
+		&& bounds.Height() == fCanvasBounds.Height()
+		&& !_PreviousMaskChanged())
 		return fCanvasOrigin;
 
 	IntPoint oldOrigin = fCanvasOrigin;
@@ -134,12 +154,14 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 	if (fPreviousMask != NULL)
 		fPreviousMask->SetCanvasGeometry(origin, bounds);
 
-	if (fClippedToCanvas && (fCanvasBounds.Width() > oldBounds.Width()
-		|| fCanvasBounds.Height() > oldBounds.Height())) {
+	if (_PreviousMaskChanged()
+		|| (fClippedToCanvas && (fCanvasBounds.Width() > oldBounds.Width()
+			|| fCanvasBounds.Height() > oldBounds.Height()))) {
 		// The canvas is now larger than before and we previously
 		// drew the alpha mask clipped to the (old) bounds of the
 		// canvas. So we now have to redraw the alpha mask with the
-		// new size.
+		// new size. The same goes if that happened to the previous mask,
+		// which is part of this one.
 		_Generate();
 	}
 
@@ -181,6 +203,13 @@ AlphaMask::_Generate()
 	if (fPreviousMask != NULL)
 		previousLocker.SetTo(fPreviousMask->fLock, false);
 
+	// The cache must neither hand out the new content for the old key, nor
+	// lose the key.
+	AlphaMaskCache::Default()->Remove(this);
+	fContentNumber = next_content_number();
+	fPreviousContentNumber = fPreviousMask != NULL
+		? fPreviousMask->fContentNumber : 0;
+
 	ServerBitmap* const bitmap = _RenderSource(fCanvasBounds);
 	BReference<ServerBitmap> bitmapRef(bitmap, true);
 	if (bitmap == NULL) {
@@ -189,8 +218,10 @@ AlphaMask::_Generate()
 	}
 
 	fBits.SetTo(new(std::nothrow) UtilityBitmap(fBounds, B_GRAY8, 0), true);
-	if (fBits == NULL)
+	if (fBits == NULL) {
+		_SetNoClipping();
 		return;
+	}
 
 	const int32 width = fBits->Width();
 	const int32 height = fBits->Height();
@@ -287,6 +318,14 @@ const IntRect&
 AlphaMask::_PreviousMaskBounds() const
 {
 	return fPreviousMask->fBounds;
+}
+
+
+bool
+AlphaMask::_PreviousMaskChanged() const
+{
+	return fPreviousMask != NULL
+		&& fPreviousMask->fContentNumber != fPreviousContentNumber;
 }
 
 

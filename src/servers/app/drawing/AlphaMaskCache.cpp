@@ -51,41 +51,42 @@ AlphaMaskCache::Put(ShapeAlphaMask* mask)
 {
 	AutoLocker<BLocker> locker(fLock);
 
-	const size_t oldCacheBytes = fCurrentCacheBytes;
-
-	ShapeMaskElement element(mask->fShape, mask, mask->fPreviousMask.Get(),
+	ShapeMaskElement element(mask->fShape, mask, mask->fPreviousContentNumber,
 		mask->fInverse);
 	std::pair<ShapeMaskSet::iterator, bool> inserted
 		= fShapeMasks.insert(element);
 	if (inserted.first->fMask != mask) {
-		// There is an equal mask already
-		return B_OK;
+		// The equal mask was drawn for a canvas that did not suffice this time.
+		// It is found on every use, so it would never be evicted.
+		_RemoveMask(inserted.first->fMask);
+		inserted = fShapeMasks.insert(element);
 	}
+
+	const size_t oldCacheBytes = fCurrentCacheBytes;
 	if (inserted.second) {
 		mask->AcquireReference();
 		mask->fInCache = true;
+		fMasksByUse.Add(mask);
 		_ReferencePreviousMasks(mask, true);
 	}
 	_UpdateByteCount(mask);
+	_MarkUsed(mask);
 
 	// Do not empty the cache for a mask stack that can never fit
 	if (fCurrentCacheBytes <= oldCacheBytes + kMaxCacheBytes) {
-		for (ShapeMaskSet::iterator it = fShapeMasks.begin();
-			it != fShapeMasks.end() && fCurrentCacheBytes > kMaxCacheBytes;) {
-
-			if (it->fMask == mask
-				|| atomic_get(&it->fMask->fNextMaskCount) > 0) {
-				it++;
+		ShapeMaskList::Iterator it = fMasksByUse.GetIterator();
+		while (it.HasNext() && fCurrentCacheBytes > kMaxCacheBytes) {
+			ShapeAlphaMask* oldMask = it.Next();
+			if (oldMask == mask || atomic_get(&oldMask->fNextMaskCount) > 0)
 				continue;
-			}
 
-			_RemoveElement(it++);
+			_RemoveMask(oldMask);
 			fMasksReplacedCount++;
 		}
 	}
 
 	if (fCurrentCacheBytes > kMaxCacheBytes) {
-		_RemoveElement(inserted.first);
+		_RemoveMask(mask);
 		fTooLargeMaskCount++;
 		return B_NO_MEMORY;
 	}
@@ -107,15 +108,31 @@ AlphaMaskCache::Get(const shape_data& shape, AlphaMask* previousMask,
 	}
 #endif
 
-	ShapeMaskElement element(&shape, NULL, previousMask, inverse);
+	ShapeMaskElement element(&shape, NULL,
+		previousMask != NULL ? previousMask->fContentNumber : 0, inverse);
 	ShapeMaskSet::iterator it = fShapeMasks.find(element);
  	if (it == fShapeMasks.end()) {
 		fMissCount++;
 		return NULL;
  	}
 	fHitCount++;
+	_MarkUsed(it->fMask);
 	it->fMask->AcquireReference();
 	return it->fMask;
+}
+
+
+/*!	Has to be called before the content of \a mask changes, as the key it is
+	found by may change with it. The caller must hold a reference to it.
+*/
+void
+AlphaMaskCache::Remove(AlphaMask* mask)
+{
+	AutoLocker<BLocker> locker(fLock);
+
+	// Only shape masks get into the cache
+	if (mask->fInCache)
+		_RemoveMask(static_cast<ShapeAlphaMask*>(mask));
 }
 
 
@@ -124,6 +141,7 @@ AlphaMaskCache::Clear()
 {
 	AutoLocker<BLocker> locker(fLock);
 
+	fMasksByUse.RemoveAll();
 	for (ShapeMaskSet::iterator it = fShapeMasks.begin();
 		it != fShapeMasks.end(); it++) {
 		it->fMask->fInCache = false;
@@ -139,11 +157,31 @@ AlphaMaskCache::Clear()
 }
 
 
+/*!	Moves \a mask to the end of the eviction order, and its previous masks
+	behind it: they can only be evicted once \a mask is gone.
+*/
 void
-AlphaMaskCache::_RemoveElement(ShapeMaskSet::iterator it)
+AlphaMaskCache::_MarkUsed(ShapeAlphaMask* mask)
 {
-	ShapeAlphaMask* mask = it->fMask;
-	fShapeMasks.erase(it);
+	for (AlphaMask* usedMask = mask; usedMask != NULL;
+		usedMask = usedMask->fPreviousMask.Get()) {
+		if (!usedMask->fInCache)
+			continue;
+
+		// Only shape masks get into the cache
+		ShapeAlphaMask* shapeMask = static_cast<ShapeAlphaMask*>(usedMask);
+		fMasksByUse.Remove(shapeMask);
+		fMasksByUse.Add(shapeMask);
+	}
+}
+
+
+void
+AlphaMaskCache::_RemoveMask(ShapeAlphaMask* mask)
+{
+	fShapeMasks.erase(ShapeMaskElement(mask->fShape, mask,
+		mask->fPreviousContentNumber, mask->fInverse));
+	fMasksByUse.Remove(mask);
 
 	_ReferencePreviousMasks(mask, false);
 	mask->fInCache = false;
@@ -177,17 +215,28 @@ AlphaMaskCache::_ReferencePreviousMasks(AlphaMask* mask, bool reference)
 }
 
 
-/*!	Counts the bitmap of \a mask if the cache keeps it in memory. Doing so reads
-	the bitmap reference, so only the thread that draws with the mask may do it.
+/*!	Counts the bitmap of \a mask if the cache keeps it in memory, but only
+	once for all masks that share it. Doing so reads the bitmap reference, so
+	only the thread that draws with the mask may do it.
 */
 void
 AlphaMaskCache::_UpdateByteCount(AlphaMask* mask)
 {
-	fCurrentCacheBytes -= mask->fCachedByteCount;
-	mask->fCachedByteCount = 0;
-	if (mask->fInCache || mask->fIndirectCacheReferences > 0)
+	if (mask->fCountedContentNumber != 0) {
+		ContentCountMap::iterator it
+			= fCountedContents.find(mask->fCountedContentNumber);
+		if (--it->second == 0) {
+			fCurrentCacheBytes -= mask->fCachedByteCount;
+			fCountedContents.erase(it);
+		}
+		mask->fCountedContentNumber = 0;
+	}
+	if (mask->fInCache || mask->fIndirectCacheReferences > 0) {
+		mask->fCountedContentNumber = mask->fContentNumber;
 		mask->fCachedByteCount = mask->BitmapSize();
-	fCurrentCacheBytes += mask->fCachedByteCount;
+		if (++fCountedContents[mask->fCountedContentNumber] == 1)
+			fCurrentCacheBytes += mask->fCachedByteCount;
+	}
 }
 
 
