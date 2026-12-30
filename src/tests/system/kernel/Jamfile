@@ -56,8 +56,11 @@ if $(TARGET_ARCH) = arm64 || $(TARGET_ARCH) = x86_64 {
 
 SimpleTest mlock_race_test : mlock_race_test.c ;
 
-if $(TARGET_ARCH) = x86_64 {
+if $(TARGET_ARCH) = x86 || $(TARGET_ARCH) = x86_64 {
 	SimpleTest x86_tsc_monotonicity_test : x86_tsc_monotonicity_test.cpp ;
+}
+
+if $(TARGET_ARCH) = x86_64 {
 
 	UsePrivateSystemHeaders ;
 	UsePrivateHeaders libroot ;
