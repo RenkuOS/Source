@@ -465,6 +465,10 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		while ((smp_get_num_cpus() % try_qpairs) != 0)
 			try_qpairs--;
 	}
+	if ((info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) != 0) {
+		TRACE_ALWAYS("\tone command at a time for this controller (quirk)\n");
+		try_qpairs = 1;
+	}
 	info->qpair_count = 0;
 	for (uint32 i = 0; i < try_qpairs; i++) {
 		info->qpairs[i].qpair = nvme_ioqp_get(info->ctrlr,
@@ -1369,8 +1373,18 @@ nvme_disk_supports_device(device_node *parent)
 	if (strcmp(bus, "pci") != 0 || baseClass != PCI_mass_storage)
 		return 0.0f;
 
-	if (subClass != PCI_nvm)
-		return 0.0f;
+	if (subClass != PCI_nvm) {
+		// Apple's own controllers are NVMe ones, but don't say so.
+		uint16 vendorID, deviceID;
+		if (sDeviceManager->get_attr_uint16(parent, B_DEVICE_VENDOR_ID,
+				&vendorID, false) != B_OK
+			|| sDeviceManager->get_attr_uint16(parent, B_DEVICE_ID,
+				&deviceID, false) != B_OK) {
+			return 0.0f;
+		}
+		if (vendorID != 0x106b || (deviceID != 0x2001 && deviceID != 0x2003))
+			return 0.0f;
+	}
 
 	TRACE("NVMe device found!\n");
 	return 1.0f;

@@ -103,6 +103,12 @@
 #define NVME_QUIRK_NO_ASPM		0x20
 
 /*
+ * Some controllers reset themselves and lose data when more than one I/O
+ * command is outstanding: use a single I/O queue holding a single command.
+ */
+#define NVME_QUIRK_QDEPTH_ONE		0x40
+
+/*
  * Queues may consist of a contiguous block of physical
  * memory or optionally a non-contiguous set of physical
  * memory pages (defined by a Physical Region Pages List)

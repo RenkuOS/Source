@@ -264,6 +264,10 @@ static int nvme_ctrlr_init_io_qpairs(struct nvme_ctrlr *ctrlr)
 	ctrlr->io_qpairs_max_entries =
 		nvme_min(NVME_IO_ENTRIES, (unsigned int)cap.bits.mqes + 1);
 
+	/* A queue of N entries holds at most N - 1 commands */
+	if (ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE)
+		ctrlr->io_qpairs_max_entries = 2;
+
 	ctrlr->ioq = calloc(ctrlr->io_queues, sizeof(struct nvme_qpair));
 	if (!ctrlr->ioq)
 		return ENOMEM;

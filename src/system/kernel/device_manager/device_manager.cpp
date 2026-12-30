@@ -1696,6 +1696,11 @@ device_node::_GetNextDriverPath(void*& cookie, KPath& _path)
 					case PCI_nvm:
 						_AddPath(*stack, "drivers", "disk");
 						break;
+					case PCI_mass_storage_other:
+						// Apple's NVMe controllers
+						_AddPath(*stack, "busses");
+						_AddPath(*stack, "drivers", "disk");
+						break;
 					default:
 						_AddPath(*stack, "busses");
 						break;

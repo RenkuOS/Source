@@ -81,6 +81,11 @@ static const struct nvme_quirk nvme_quirks[] = {
 		NVME_QUIRK_NO_APST | NVME_QUIRK_NO_ASPM
 	},
 	{
+		/* Apple SSD of the MacBook8,1 (12", 2015) and some MacBookAir7,x */
+		{ 0x106b, 0x2001, NVME_PCI_ANY_ID, NVME_PCI_ANY_ID },
+		NVME_QUIRK_QDEPTH_ONE
+	},
+	{
 		{ 0x0000, 0x0000, 0x0000, 0x0000 },
 		0
 	}
