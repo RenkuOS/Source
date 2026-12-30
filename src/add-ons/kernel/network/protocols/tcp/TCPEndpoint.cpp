@@ -338,8 +338,10 @@ enum {
 		// connect()'s SYN waits for the connection policy to decide
 	FLAG_AUTO_SEND_BUFFER_SIZE	= 0x8000,
 		// the send buffer grows with the connection (no SO_SNDBUF set)
-	FLAG_RTO_RECOVERY			= 0x10000
+	FLAG_RTO_RECOVERY			= 0x10000,
 		// retransmission-timeout recovery is still waiting for its recovery point
+	FLAG_NO_READER				= 0x20000
+		// Close() was called, so nobody can read what is received from now on
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
@@ -580,6 +582,8 @@ TCPEndpoint::Close()
 	TRACE("Close()");
 	T(APICall(this, "close"));
 
+	fFlags |= FLAG_NO_READER;
+
 	if (fState == LISTEN)
 		delete_sem(fAcceptSemaphore);
 
@@ -619,7 +623,8 @@ TCPEndpoint::Close()
 
 		bigtime_t maximum = system_time() + (socket->linger * 1000000LL);
 
-		while (fSendQueue.Used() > 0) {
+		// a reset doesn't empty the queue
+		while (fState != CLOSED && fSendQueue.Used() > 0) {
 			status = _WaitForCondition(fSendCondition, locker, maximum);
 			if (status == B_TIMED_OUT || status == B_WOULD_BLOCK)
 				break;
@@ -2189,6 +2194,20 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		TRACE("* remove %" B_PRId32 " bytes from the start", drop);
 		gBufferModule->remove_header(buffer, drop);
 		segment.sequence += drop;
+	}
+
+	if ((fFlags & FLAG_NO_READER) != 0 && buffer->size > 0
+		&& (fState == FINISH_SENT || fState == FINISH_ACKNOWLEDGED)
+		&& (segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
+		&& fSendMax >= segment.acknowledge) {
+		// New data nobody will ever read: tell the peer by resetting the
+		// connection (RFC 1122 section 4.2.2.13, RFC 2525 section 2.17).
+		// The RST must carry the highest sequence sent, as in Close().
+		TRACE("  Receive(): new data after close, resetting");
+		fSendNext = fSendMax;
+		_SendReset(true);
+		_Close();
+		return DROP;
 	}
 
 	int32 action = KEEP;
