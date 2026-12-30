@@ -1114,8 +1114,8 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 					// tile across entire view
 
 					float start = rect.left;
-					while (rect.top < redraw->Frame().bottom) {
-						while (rect.left < redraw->Frame().right) {
+					while (rect.top <= redraw->Frame().bottom) {
+						while (rect.left <= redraw->Frame().right) {
 							drawingEngine->DrawBitmap(fViewBitmap,
 								fBitmapSource, rect, fBitmapOptions);
 							rect.OffsetBy(rect.Width() + 1, 0.0);
@@ -1127,7 +1127,7 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 				} else if ((fBitmapOptions & B_TILE_BITMAP_X) != 0) {
 					// tile in x direction
 
-					while (rect.left < redraw->Frame().right) {
+					while (rect.left <= redraw->Frame().right) {
 						drawingEngine->DrawBitmap(fViewBitmap, fBitmapSource,
 							rect, fBitmapOptions);
 						rect.OffsetBy(rect.Width() + 1, 0.0);
@@ -1139,7 +1139,7 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 				} else if ((fBitmapOptions & B_TILE_BITMAP_Y) != 0) {
 					// tile in y direction
 
-					while (rect.top < redraw->Frame().bottom) {
+					while (rect.top <= redraw->Frame().bottom) {
 						drawingEngine->DrawBitmap(fViewBitmap, fBitmapSource,
 							rect, fBitmapOptions);
 						rect.OffsetBy(0.0, rect.Height() + 1);
