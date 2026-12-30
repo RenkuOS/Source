@@ -10,3 +10,7 @@ SimpleTest LinearGradientSpanTest :
 SimpleTest GradientHashTest :
 	GradientHashTest.cpp
 	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest GradientSpeedTest :
+	GradientSpeedTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;

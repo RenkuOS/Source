@@ -12,6 +12,8 @@
 #include <agg_span_gradient.h>
 #include <agg_span_interpolator_linear.h>
 
+#include <SupportDefs.h>
+
 
 /*!	Span generator for linear gradients. It produces exactly what
 	agg::span_gradient<ColorT, agg::span_interpolator_linear<>,
@@ -50,7 +52,9 @@ public:
 		fTransform(interpolator.transformer()),
 		fColors(colors),
 		fD1(agg::iround(d1 * agg::gradient_subpixel_scale)),
-		fD2(agg::iround(d2 * agg::gradient_subpixel_scale)),
+		fLength(max_c(1,
+			agg::iround(d2 * agg::gradient_subpixel_scale) - fD1)),
+		fIndexPerUnit(((uint64)colors.size() << 32) / fLength + 1),
 		fLastSpan(NULL)
 	{
 	}
@@ -103,27 +107,25 @@ public:
 	}
 
 private:
-	//! The color index of span_gradient::generate() for a subpixel x.
+	/*!	The color index of span_gradient::generate() for a subpixel x: d * size
+		/ fLength, clamped. Multiplying with the rounded up reciprocal is exact,
+		since d and fLength are below 1 << 16 (100 << 4 in app_server).
+	*/
 	int _Index(int x) const
 	{
-		int dd = fD2 - fD1;
-		if (dd < 1)
-			dd = 1;
-		int size = (int)fColors.size();
-		int d = (agg::gradient_x::calculate(x >> downscale_shift, 0, fD2)
-			- fD1) * size / dd;
-		if (d < 0)
-			d = 0;
-		if (d >= size)
-			d = size - 1;
-		return d;
+		const int d = (x >> downscale_shift) - fD1;
+		if (d <= 0)
+			return 0;
+		if (d >= fLength)
+			return (int)fColors.size() - 1;
+		return (int)((d * fIndexPerUnit) >> 32);
 	}
 
 private:
 	typedef agg::span_gradient<ColorT, interpolator_type, agg::gradient_x,
 		ColorArray> generic_type;
 
-	// Ends below this (in subpixels) keep the DDA and _Index() from
+	// Ends below this (in subpixels) keep the DDA and span_gradient from
 	// overflowing (for d1 = 0 and up to 256 colors, as in app_server), so
 	// both are monotonic.
 	static const int			kLimit = 1 << 26;
@@ -132,7 +134,8 @@ private:
 	const agg::trans_affine&	fTransform;
 	const ColorArray&			fColors;
 	int							fD1;
-	int							fD2;
+	int							fLength;
+	uint64						fIndexPerUnit;
 
 	// the last span generated with the DDA
 	const color_type*			fLastSpan;

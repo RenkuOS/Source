@@ -2158,6 +2158,24 @@ Painter::_FillPath(VertexSource& path, const BGradient& gradient)
 }
 
 
+/*!	The same as agg::gradient_radial_focus with its default values, which has
+	its focus at the center. There, all that remains of its equation is the
+	distance from the center.
+*/
+struct gradient_centered_focus {
+	int calculate(int x, int y, int d) const
+	{
+		const double square = (double)x * x + (double)y * y;
+		// Farther away, the result may differ by 1, and span_gradient overflows.
+		if (square < (double)(1LL << 46))
+			return agg::iround(sqrt(square));
+		return fFar.calculate(x, y, d);
+	}
+
+	agg::gradient_radial_focus	fFar;
+};
+
+
 // _FillPath
 template<class VertexSource>
 BRect
@@ -2200,7 +2218,7 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient)
 			GTRACE(("Painter::_FillPathGradient> type == TYPE_RADIAL_FOCUS\n"));
 			const BGradientRadialFocus& radialGradient
 				= (const BGradientRadialFocus&) gradient;
-			agg::gradient_radial_focus gradientFunction;
+			gradient_centered_focus gradientFunction;
 			_CalcRadialGradientTransform(radialGradient.Center(),
 				gradientTransform);
 			_RasterizePath(path, gradient, gradientFunction, gradientTransform,

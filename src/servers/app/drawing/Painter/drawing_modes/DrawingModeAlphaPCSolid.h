@@ -117,19 +117,7 @@ blend_color_hspan_alpha_pc_solid(int x, int y, unsigned len,
 	uint8* p = buffer->row_ptr(y) + (x << 2);
 	if (covers) {
 		// non-solid opacity
-		do {
-			uint16 alpha = colors->a * *covers;
-			if (alpha) {
-				if (alpha == 255 * 255) {
-					ASSIGN_ALPHA_PC(p, colors->r, colors->g, colors->b);
-				} else {
-					BLEND_ALPHA_PC(p, colors->r, colors->g, colors->b, alpha);
-				}
-			}
-			covers++;
-			p += 4;
-			++colors;
-		} while(--len);
+		composite_color_row(p, colors, covers, len);
 	} else {
 		// solid full opcacity
 		uint16 alpha = colors->a * cover;
