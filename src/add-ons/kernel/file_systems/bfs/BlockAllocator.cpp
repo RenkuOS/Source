@@ -925,6 +925,12 @@ BlockAllocator::_InitializeAndRepair()
 	const off_t reservedBlocks = _ReservedBlocks();
 	if (CheckBlocks(0, reservedBlocks) == B_OK)
 		return B_OK;
+	if (fVolume->IsReadOnly()) {
+		// an error made it read-only while it was being grown
+		FATAL(("Space for block bitmap or log area is not reserved "
+			"(volume is read-only)!\n"));
+		return B_OK;
+	}
 
 	Transaction transaction;
 	status = transaction.Start(fVolume, 0);
