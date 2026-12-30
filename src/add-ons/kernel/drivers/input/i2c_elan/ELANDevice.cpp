@@ -332,7 +332,7 @@ ELANDevice::_Wake()
 
 	// Drop any report left over from before the touchpad slept.
 	memset(fLastReport, 0, sizeof(fLastReport));
-	fSample = {};
+	memset(&fSample, 0, sizeof(fSample));
 	fLastFingerMask = 0;
 	_ResetContact();
 	if (fInputReady != NULL && fInputReady->IsAsserted())
