@@ -73,6 +73,8 @@ struct xhci_endpoint {
 		// while "lock" is dropped. Taken before "lock".
 	bool			resyncing;
 		// guarded by lock: new TDs are linked, but not started
+	bool			ring_emptied;
+		// guarded by lock: new TDs are not linked either, see _ResetRing()
 
 	xhci_device*	device;
 	uint8			id;
@@ -190,6 +192,7 @@ private:
 									xhci_endpoint* endpoint);
 			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
 									xhci_td* td);
+			status_t			_ResetRing(xhci_endpoint* endpoint);
 			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
 									phys_addr_t dequeue);
 
