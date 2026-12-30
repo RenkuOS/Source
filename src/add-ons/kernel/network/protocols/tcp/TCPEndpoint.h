@@ -75,6 +75,7 @@ public:
 			tcp_state	State() const { return fState; }
 			bool		IsBound() const;
 			bool		IsLocal() const;
+			bool		IsReusable() const;
 
 			status_t	DelayedAcknowledge();
 
@@ -239,6 +240,7 @@ private:
 	net_timer		fPersistTimer;
 	net_timer		fDelayedAcknowledgeTimer;
 	net_timer		fTimeWaitTimer;
+	uint32			fTimeWaitStart;
 };
 
 #endif	// TCP_ENDPOINT_H

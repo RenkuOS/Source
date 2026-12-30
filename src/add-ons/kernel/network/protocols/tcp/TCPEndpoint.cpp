@@ -354,6 +354,9 @@ static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
 static const int kTimestampFactor = 1000;
 	// conversion factor between usec system time and msec tcp time
 
+static const uint32 kReuseDelay = 1000;
+	// msecs a closed connection keeps its port to itself
+
 
 static inline status_t
 posix_error(status_t error)
@@ -496,6 +499,7 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 		TCPEndpoint::_DelayedAcknowledgeTimer, this);
 	gStackModule->init_timer(&fTimeWaitTimer, TCPEndpoint::_TimeWaitTimer,
 		this);
+	fTimeWaitStart = 0;
 
 	T(APICall(this, "constructor"));
 }
@@ -1268,6 +1272,18 @@ TCPEndpoint::IsLocal() const
 }
 
 
+/*!	Returns whether the connection has been closed on both sides for a while,
+	and by the user, too, so that a new connection may use its port.
+*/
+bool
+TCPEndpoint::IsReusable() const
+{
+	return (fFlags & FLAG_CLOSED) != 0
+		&& (fState == TIME_WAIT || fState == CLOSED)
+		&& tcp_diff_timestamp(fTimeWaitStart) >= kReuseDelay;
+}
+
+
 status_t
 TCPEndpoint::DelayedAcknowledge()
 {
@@ -1318,6 +1334,7 @@ TCPEndpoint::_EnterTimeWait()
 void
 TCPEndpoint::_UpdateTimeWait()
 {
+	fTimeWaitStart = tcp_now();
 	gStackModule->set_timer(&fTimeWaitTimer, TCP_MAX_SEGMENT_LIFETIME << 1);
 	T(TimerSet(this, "time-wait", TCP_MAX_SEGMENT_LIFETIME << 1));
 }
@@ -2512,6 +2529,8 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	whose timestamp is not older than the last one received and that is
 	beyond the old connection, by timestamp or sequence number, retires this
 	endpoint, so that tcp_receive_data() can hand the SYN to the listener.
+	The same goes for an endpoint that is CLOSED: when the other side closed
+	the connection first, that side is the one in TIME_WAIT.
 	Only an endpoint the user has closed can be retired, and only while its
 	2MSL timer is still pending, as cancelling it hands us the reference
 	Free() acquired for it, released by SegmentReceived() on return.
@@ -2568,6 +2587,7 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 			break;
 
 		case TIME_WAIT:
+		case CLOSED:
 			if (_RetireForSynchronize(segment)) {
 				segmentAction = REDISPATCH;
 				break;
@@ -2581,7 +2601,6 @@ TCPEndpoint::SegmentReceived(tcp_segment_header& segment, net_buffer* buffer)
 		case FINISH_SENT:
 		case FINISH_ACKNOWLEDGED:
 		case CLOSING:
-		case CLOSED:
 			segmentAction = _Receive(segment, buffer);
 			break;
 	}
