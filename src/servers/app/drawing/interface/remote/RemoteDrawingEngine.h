@@ -152,6 +152,7 @@ public:
 									int32 yOffset) const;
 
 private:
+			bool				_SendStateToNewClient();
 			status_t			_AddCallback();
 
 	static	bool				_DrawingEngineResult(void* cookie,
@@ -166,8 +167,12 @@ private:
 
 			RemoteHWInterface*	fHWInterface;
 			int32				fToken;
+			int32				fConnection;
+			bool				fSendAll;
 
 			DrawState			fState;
+			int32				fXOffset;
+			int32				fYOffset;
 			BRegion				fClippingRegion;
 			float				fExtendWidth;
 

@@ -41,6 +41,7 @@ RemoteHWInterface::RemoteHWInterface(const char* target)
 	HWInterface(),
 	fTarget(target),
 	fIsConnected(false),
+	fConnections(0),
 	fProtocolVersion(100),
 	fConnectionSpeed(0),
 	fListenPort(10901),
@@ -253,6 +254,10 @@ RemoteHWInterface::_EventThread()
 		switch (code) {
 			case RP_INIT_CONNECTION:
 			{
+				// The drawing engines have to send their state again. The send
+				// buffer was emptied before, so nothing of it is lost.
+				atomic_add(&fConnections, 1);
+
 				RemoteMessage reply(NULL, fSendBuffer.Get());
 				reply.Start(RP_INIT_CONNECTION);
 				status_t result = reply.Flush();
