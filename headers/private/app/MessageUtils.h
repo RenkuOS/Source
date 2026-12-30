@@ -85,29 +85,6 @@ private:
 };
 
 
-class TChecksumHelper {
-public:
-	TChecksumHelper(uchar* buffer)
-		:	fBuffer(buffer),
-			fBufPtr(buffer)
-	{
-	}
-
-	template<class T>
-	inline void Cache(const T &data)
-	{
-		*((T*)fBufPtr) = data;
-		fBufPtr += sizeof (T);
-	}
-
-	int32    			CheckSum();
-
-private:
-	uchar				*fBuffer;
-	uchar				*fBufPtr;
-};
-
-
 template<>
 inline void
 byte_swap(double &data)

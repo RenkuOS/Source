@@ -14,6 +14,8 @@
 #include "mode.h"
 
 #include <create_display_modes.h>
+#include <radeon/accelerant_ext.h>
+#include <validate_display_mode.h>
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -42,6 +44,10 @@ extern "C" void _sPrintf(const char* format, ...);
 #define ERROR(x...) _sPrintf("radeon_hd: " x)
 
 
+static bool combine_capable();
+static bool is_mode_supported_on_display(uint32 crtid, display_mode* mode);
+
+
 status_t
 create_mode_list(void)
 {
@@ -58,9 +64,96 @@ create_mode_list(void)
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
 
+	if (combine_capable()) {
+		// Offer the modes a second time with both displays side by side,
+		// each showing one half of a twice as wide frame buffer. Both get
+		// the same timing, so these too come from display 0's EDID.
+		uint32 count = gInfo->shared_info->mode_count;
+		size_t size = (2 * count * sizeof(display_mode) + B_PAGE_SIZE - 1)
+			& ~(B_PAGE_SIZE - 1);
+		display_mode* list;
+		area_id area = create_area("radeon HD modes", (void**)&list,
+			B_ANY_ADDRESS, size, B_NO_LOCK,
+			B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+		if (area >= B_OK) {
+			memcpy(list, gInfo->mode_list, count * sizeof(display_mode));
+			uint32 combined = 0;
+			for (uint32 i = 0; i < count; i++) {
+				display_mode& mode = list[count + combined];
+				mode = list[i];
+				mode.virtual_width = 2 * mode.timing.h_display;
+				mode.flags |= B_SCROLL;
+				// the wider frame buffer may not fit
+				if (is_mode_supported(&mode))
+					combined++;
+			}
+			delete_area(gInfo->mode_list_area);
+			gInfo->mode_list_area = area;
+			gInfo->mode_list = list;
+			gInfo->shared_info->mode_count = count + combined;
+			TRACE("%s: added %" B_PRIu32 " combined modes\n", __func__,
+				combined);
+		} else
+			ERROR("%s: no memory for the combined modes\n", __func__);
+	}
+
 	gInfo->shared_info->mode_list_area = gInfo->mode_list_area;
 
 	return B_OK;
+}
+
+
+/*!	Whether two displays are attached, which can then show the two halves
+	of a twice as wide frame buffer ("Combine displays" in the Screen
+	preferences).
+*/
+static bool
+combine_capable()
+{
+	uint32 count = 0;
+	for (uint8 crtcID = 0; crtcID < MAX_DISPLAY; crtcID++) {
+		if (gDisplay[crtcID]->attached)
+			count++;
+	}
+	return count == 2;
+}
+
+
+//! Displays side by side, each showing one half of the frame buffer
+bool
+is_combine_mode(const display_mode* mode)
+{
+	return mode->virtual_width == 2 * mode->timing.h_display
+		&& combine_capable();
+}
+
+
+//! First frame buffer column the display shows
+uint16
+display_x_offset(uint8 crtcID, const display_mode* mode)
+{
+	if (!is_combine_mode(mode))
+		return 0;
+
+	// detect_displays() fills the displays in order, so with two attached
+	// they are 0 and 1. is_mode_supported() only combines widths that are
+	// a multiple of 4, as the viewport start has to be.
+	bool rightHalf = (crtcID != 0) != gInfo->swapDisplays;
+	return rightHalf ? mode->timing.h_display : 0;
+}
+
+
+//! Point every attached display at its part of the frame buffer
+static void
+set_viewport_starts()
+{
+	display_mode* mode = &gInfo->shared_info->current_mode;
+	for (uint8 crtcID = 0; crtcID < MAX_DISPLAY; crtcID++) {
+		if (gDisplay[crtcID]->attached) {
+			Write32(CRT, gDisplay[crtcID]->regs->viewportStart,
+				(uint32)display_x_offset(crtcID, mode) << 16);
+		}
+	}
 }
 
 
@@ -92,7 +185,6 @@ status_t
 radeon_get_preferred_mode(display_mode* preferredMode)
 {
 	TRACE("%s\n", __func__);
-	// TODO: multi-monitor?  we need crtcid here
 
 	uint8_t crtc = 0;
 
@@ -166,39 +258,26 @@ radeon_dpms_set(uint8 id, int mode)
 void
 radeon_dpms_set_hook(int mode)
 {
-	// TODO: multi-monitor? 
-
-	uint8 crtcID = 0;
-
-	if (gDisplay[crtcID]->attached)
+	// Power every display that mirrors the frame buffer; one that was left
+	// out of the mirror has no current mode and stays off.
+	for (uint8 crtcID = 0; crtcID < MAX_DISPLAY; crtcID++) {
+		if (!gDisplay[crtcID]->attached)
+			continue;
+		if (crtcID != 0
+			&& gDisplay[crtcID]->currentMode.timing.pixel_clock == 0) {
+			continue;
+		}
 		radeon_dpms_set(crtcID, mode);
+	}
 }
 
 
-status_t
-radeon_set_display_mode(display_mode* mode)
+/*! Program one CRTC and its encoder chain with the given mode, scanning
+	out of the shared frame buffer.
+*/
+static void
+radeon_set_display_mode_on(uint8 crtcID, display_mode* mode)
 {
-	// TODO: multi-monitor? For now we set the mode on
-	// the first display found.
-
-	TRACE("%s\n", __func__);
-	TRACE("  mode->space: %#" B_PRIx32 "\n", mode->space);
-	TRACE("  mode->virtual_width: %" B_PRIu16 "\n", mode->virtual_width);
-	TRACE("  mode->virtual_height: %" B_PRIu16 "\n", mode->virtual_height);
-	TRACE("  mode->h_display_start: %" B_PRIu16 "\n", mode->h_display_start);
-	TRACE("  mode->v_display_start: %" B_PRIu16 "\n", mode->v_display_start);
-	TRACE("  mode->flags: %#" B_PRIx32 "\n", mode->flags);
-
-	uint8 crtcID = 0;
-
-	if (gDisplay[crtcID]->attached == false)
-		return B_ERROR;
-
-	// app_server can restore a saved mode that is no longer in the mode
-	// list, so check it against the same limits.
-	if (!is_mode_supported(mode))
-		return B_BAD_VALUE;
-
 	// Copy this display mode into the "current mode" for the display
 	memcpy(&gDisplay[crtcID]->currentMode, mode, sizeof(display_mode));
 
@@ -225,11 +304,15 @@ radeon_set_display_mode(display_mode* mode)
 
 	// *** CRT controler mode set
 	// Set up PLL for connector
-	pll_pick(connectorIndex);
+	pll_pick(connectorIndex, crtcID);
 	pll_info* pll = &gConnector[connectorIndex]->encoder.pll;
 	TRACE("%s: pll %d selected for connector %" B_PRIu32 "\n", __func__,
 		pll->id, connectorIndex);
-	pll_set(mode, crtcID);
+	if (pll_set(mode, crtcID) != B_OK) {
+		// as before, carry on: the rest of the mode is still set up
+		ERROR("%s: setting the PLL failed for display %" B_PRIu8 "\n",
+			__func__, crtcID);
+	}
 
 	display_crtc_set_dtd(crtcID, mode);
 
@@ -248,6 +331,126 @@ radeon_set_display_mode(display_mode* mode)
 	if (display_get_encoder_mode(connectorIndex) == ATOM_ENCODER_MODE_HDMI) {
 		hdmi_avi_infoframe_program(crtcID, mode);
 		hdmi_registers_dump(crtcID);
+	}
+}
+
+
+/*!	The Screen preferences' multi-monitor settings tunnel
+	(preferences/screen/multimon.cpp), as in the intel_extreme accelerant.
+	Returns false if this is a normal mode proposal.
+*/
+static bool
+handle_multimon_tunnel(display_mode* target, const display_mode* low,
+	const display_mode* high, status_t& result)
+{
+	// TestMultiMonSupport(): only answered with two displays, which makes
+	// the Screen preferences show the combine options
+	if ((target->timing.flags & RADEON_MODE_MULTIMON_REQUEST) != 0
+		&& (target->timing.flags & RADEON_MODE_MULTIMON_REPLY) == 0) {
+		if (!combine_capable())
+			return false;
+		target->timing.flags &= ~RADEON_MODE_MULTIMON_REQUEST;
+		target->timing.flags |= RADEON_MODE_MULTIMON_REPLY;
+		result = B_OK;
+		return true;
+	}
+
+	if (target->space != 0 || low->space != 0 || high->space != 0
+		|| low->virtual_width != 0xffff || low->virtual_height != 0xffff
+		|| high->virtual_width != 0 || high->virtual_height != 0
+		|| target->timing.pixel_clock != 0
+		|| low->timing.pixel_clock != 'TKTK'
+		|| high->timing.pixel_clock != 'KTKT')
+		return false;
+
+	result = B_ERROR;
+	if (!combine_capable() || target->h_display_start != ms_swap)
+		return true;
+		// there is no laptop panel or TV out to choose here
+
+	switch (target->v_display_start) {
+		case 0:
+			target->timing.flags = gInfo->swapDisplays ? 1 : 0;
+			result = B_OK;
+			break;
+		case 1:
+			gInfo->swapDisplays = target->timing.flags != 0;
+			TRACE("%s: swap displays: %d\n", __func__, gInfo->swapDisplays);
+			// only which half each display shows changes
+			set_viewport_starts();
+			result = B_OK;
+			break;
+	}
+	return true;
+}
+
+
+status_t
+radeon_propose_display_mode(display_mode* target, const display_mode* low,
+	const display_mode* high)
+{
+	status_t tunnelResult;
+	if (handle_multimon_tunnel(target, low, high, tunnelResult))
+		return tunnelResult;
+
+	// The Screen preferences ask for a twice as high frame buffer to put
+	// the displays one above the other, which isn't supported. Only refuse
+	// it here: a set mode that high is a double buffered one.
+	if (target->virtual_height == 2 * target->timing.v_display
+		&& target->virtual_width == target->timing.h_display
+		&& combine_capable()) {
+		TRACE("%s: combining displays vertically isn't supported\n",
+			__func__);
+		return B_BAD_VALUE;
+	}
+
+	if (!is_mode_supported(target))
+		return B_BAD_VALUE;
+
+	return is_display_mode_within_bounds(*target, *low, *high)
+		? B_OK : B_BAD_VALUE;
+}
+
+
+status_t
+radeon_set_display_mode(display_mode* mode)
+{
+	TRACE("%s\n", __func__);
+	TRACE("  mode->space: %#" B_PRIx32 "\n", mode->space);
+	TRACE("  mode->virtual_width: %" B_PRIu16 "\n", mode->virtual_width);
+	TRACE("  mode->virtual_height: %" B_PRIu16 "\n", mode->virtual_height);
+	TRACE("  mode->h_display_start: %" B_PRIu16 "\n", mode->h_display_start);
+	TRACE("  mode->v_display_start: %" B_PRIu16 "\n", mode->v_display_start);
+	TRACE("  mode->flags: %#" B_PRIx32 "\n", mode->flags);
+
+	if (gDisplay[0]->attached == false)
+		return B_ERROR;
+
+	// app_server can restore a saved mode that is no longer in the mode
+	// list, so check it against the same limits.
+	if (!is_mode_supported(mode))
+		return B_BAD_VALUE;
+
+	// Mirror mode: every attached display that can show the mode scans the
+	// same frame buffer out with it. Display 0 decides which modes there are;
+	// another display that can't show this one (a laptop panel only takes
+	// its native timing) is left out and switched off. Each CRTC is
+	// programmed independently, so a failure on one leaves the others
+	// running.
+	for (uint8 crtcID = 0; crtcID < MAX_DISPLAY; crtcID++) {
+		if (!gDisplay[crtcID]->attached)
+			continue;
+		if (crtcID != 0 && !is_mode_supported_on_display(crtcID, mode)) {
+			TRACE("%s: display %" B_PRIu8 " can't show this mode, switching "
+				"it off\n", __func__, crtcID);
+			if (gDisplay[crtcID]->powered) {
+				encoder_dpms_set(crtcID, B_DPMS_OFF);
+				display_crtc_dpms(crtcID, B_DPMS_OFF);
+			}
+			memset(&gDisplay[crtcID]->currentMode, 0, sizeof(display_mode));
+			continue;
+		}
+		radeon_set_display_mode_on(crtcID, mode);
 	}
 
 	#ifdef TRACE_MODE
@@ -319,18 +522,11 @@ radeon_get_pixel_clock_limits(display_mode* mode, uint32* _low, uint32* _high)
 }
 
 
-bool
-is_mode_supported(display_mode* mode)
+/*! Whether the display at \a crtid can show the given mode. */
+static bool
+is_mode_supported_on_display(uint32 crtid, display_mode* mode)
 {
 	bool sane = true;
-
-	// Validate modeline is within a sane range. The checks below divide
-	// by the totals, so stop here if it isn't.
-	if (is_mode_sane(mode) != B_OK)
-		return false;
-
-	// TODO: is_mode_supported on *which* display?
-	uint32 crtid = 0;
 
 	radeon_shared_info &info = *gInfo->shared_info;
 	uint32 pixelClock = mode->timing.pixel_clock;
@@ -355,16 +551,20 @@ is_mode_supported(display_mode* mode)
 	}
 
 	// With the render node, GPU clients own the memory above the display's
-	// part of the frame buffer, and the screen starts at offset 0.
-	if (info.display_memory_size != 0) {
+	// part of the frame buffer, and the screen starts at offset 0. Without
+	// it, the display has all of the mapped frame buffer (in kB). A combined
+	// mode's frame buffer is twice as wide, so it may not fit either way.
+	uint64 displayMemory = info.display_memory_size != 0
+		? info.display_memory_size : (uint64)info.frame_buffer_size * 1024;
+	if (displayMemory != 0) {
 		uint32 bytesPerPixel = (get_mode_bpp(mode) + 7) / 8;
 		uint64 size = (uint64)display_crtc_pitch(mode->virtual_width,
 			bytesPerPixel) * bytesPerPixel * mode->virtual_height;
-		if (size > info.display_memory_size) {
+		if (size > displayMemory) {
 			TRACE("%s: rejecting %" B_PRIu32 "x%" B_PRIu32 ", its frame "
 				"buffer (%" B_PRIu64 " bytes) is over the display's %"
-				B_PRIu32 " bytes\n", __func__, (uint32)mode->virtual_width,
-				(uint32)mode->virtual_height, size, info.display_memory_size);
+				B_PRIu64 " bytes\n", __func__, (uint32)mode->virtual_width,
+				(uint32)mode->virtual_height, size, displayMemory);
 			return false;
 		}
 	}
@@ -382,6 +582,16 @@ is_mode_supported(display_mode* mode)
 				break;
 			case CONNECTOR_OBJECT_ID_HDMI_TYPE_A:
 				tmdsMaxKHz = info.dceMajor >= 6 ? 340000 : 165000;
+				break;
+			case CONNECTOR_OBJECT_ID_DISPLAYPORT:
+				// An HDMI or DVI sink on a dual-mode port, or behind a
+				// passive adapter, is driven with TMDS too (as Linux
+				// radeon_dp_mode_valid())
+				if (!connector->dualModeTMDS)
+					break;
+				tmdsMaxKHz = info.dceMajor >= 6
+					&& edid_is_hdmi_sink(&gDisplay[crtid]->edidData)
+					? 340000 : 165000;
 				break;
 		}
 		if (tmdsMaxKHz != 0 && pixelClock > tmdsMaxKHz) {
@@ -453,6 +663,46 @@ is_mode_supported(display_mode* mode)
 	#endif
 
 	return sane;
+}
+
+
+bool
+is_mode_supported(display_mode* mode)
+{
+	// Validate modeline is within a sane range. The checks below divide
+	// by the totals, so stop here if it isn't.
+	if (is_mode_sane(mode) != B_OK)
+		return false;
+
+	// A twice as wide frame buffer is the Screen preferences' combine
+	// mode, which needs two displays.
+	if (mode->virtual_width == 2 * mode->timing.h_display
+		&& !combine_capable()) {
+		TRACE("%s: combining displays needs two of them\n", __func__);
+		return false;
+	}
+	if (mode->virtual_width == 2 * mode->timing.h_display
+		&& (mode->timing.h_display & 3) != 0) {
+		// the right half's viewport start has to be a multiple of 4 (as
+		// Linux's dce4_crtc_do_set_base())
+		TRACE("%s: can't combine displays %" B_PRIu16 " pixels wide\n",
+			__func__, mode->timing.h_display);
+		return false;
+	}
+	// Combined, each display shows one half, so both have to be able to.
+	if (is_combine_mode(mode)) {
+		for (uint32 crtid = 0; crtid < MAX_DISPLAY; crtid++) {
+			if (gDisplay[crtid]->attached
+				&& !is_mode_supported_on_display(crtid, mode)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Display 0 decides which modes there are; the other displays mirror
+	// a mode only if they can show it (see radeon_set_display_mode()).
+	return is_mode_supported_on_display(0, mode);
 }
 
 

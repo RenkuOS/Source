@@ -15,6 +15,8 @@
 #include <heap.h>
 #include <vm/VMAddressSpace.h>
 
+#include "VMAreaPageProtections.h"
+
 
 rw_lock VMAreas::sLock = RW_LOCK_INITIALIZER("areas tree");
 VMAreasTree VMAreas::sTree;
@@ -42,8 +44,9 @@ VMArea::VMArea(VMAddressSpace* addressSpace, uint32 wiring, uint32 protection)
 
 VMArea::~VMArea()
 {
-	free_etc(page_protections, address_space == VMAddressSpace::Kernel()
-		? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0);
+	VMAreaPageProtections::Delete(page_protections,
+		address_space == VMAddressSpace::Kernel()
+			? HEAP_DONT_WAIT_FOR_MEMORY | HEAP_DONT_LOCK_KERNEL_SPACE : 0);
 	address_space->Put();
 }
 

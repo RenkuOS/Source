@@ -3423,6 +3423,20 @@ re_ioctl(if_t ifp, u_long command, caddr_t data)
 			error = EINVAL;
 			break;
 		}
+#ifdef __HAIKU__
+		if (ifr->ifr_mtu > ETHERMTU) {
+			/* The network stack asks for the largest MTU a device can
+			 * do, but uses 1500. Jumbo buffers are not contiguous in
+			 * memory here, so each packet, however small, would cost
+			 * a copy of all 9 KB from a bounce buffer. Refusing a
+			 * larger MTU keeps the driver on its standard receive
+			 * ring; jumbo mode would also cost checksum offload and
+			 * TSO on this chip.
+			 */
+			error = EINVAL;
+			break;
+		}
+#endif
 		RL_LOCK(sc);
 		if (if_getmtu(ifp) != ifr->ifr_mtu) {
 			if_setmtu(ifp, ifr->ifr_mtu);

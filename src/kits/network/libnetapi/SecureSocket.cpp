@@ -605,8 +605,20 @@ BSecureSocket::_SetupCommon(const char* host)
 
 	SSL_set_ex_data(fPrivate->fSSL, Private::sDataIndex, this);
 	if (host != NULL && host[0] != '\0') {
-		if (SSL_set_tlsext_host_name(fPrivate->fSSL, host) != 1
-			|| X509_VERIFY_PARAM_set1_host(SSL_get0_param(fPrivate->fSSL), host, 0) != 1) {
+		// An IP address is compared with the addresses in the certificate, not
+		// with its names, and is not sent to the server (RFC 6066 section 3).
+		BString address(host);
+		if (address.StartsWith("[") && address.EndsWith("]"))
+			address.Remove(address.Length() - 1, 1).Remove(0, 1);
+		// The zone of an IPv6 address only means something on this machine
+		int32 zone = address.FindFirst('%');
+		if (zone >= 0 && address.FindFirst(':') >= 0)
+			address.Truncate(zone);
+
+		X509_VERIFY_PARAM* parameters = SSL_get0_param(fPrivate->fSSL);
+		if (X509_VERIFY_PARAM_set1_ip_asc(parameters, address.String()) != 1
+			&& (SSL_set_tlsext_host_name(fPrivate->fSSL, host) != 1
+				|| X509_VERIFY_PARAM_set1_host(parameters, host, 0) != 1)) {
 			SSL_free(fPrivate->fSSL);
 			fPrivate->fSSL = NULL;
 			// SSL_free() also released the BIO passed to SSL_set_bio(). Clear
@@ -634,6 +646,16 @@ BSecureSocket::_SetupConnect(const char* host)
 		result = SSL_connect(fPrivate->fSSL);
 		if (result >= 0)
 			break;
+
+		// The socket's timeout ran out with the handshake unfinished: a
+		// server that never answers must not keep us here forever.
+		int error = SSL_get_error(fPrivate->fSSL, result);
+		if (errno != EINTR && (error == SSL_ERROR_WANT_READ
+				|| error == SSL_ERROR_WANT_WRITE)) {
+			TRACE("SSLConnection handshake timed out\n");
+			BSocket::Disconnect();
+			return B_TIMED_OUT;
+		}
 
 		retry = BIO_should_retry(SSL_get_rbio(fPrivate->fSSL));
 	} while (retry != 0);

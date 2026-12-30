@@ -1233,8 +1233,14 @@ ipv4_delta_membership(ipv4_protocol* protocol, int option,
 	status_t status = B_OK;
 
 	switch (option) {
-		case IP_ADD_MEMBERSHIP:
 		case IP_ADD_SOURCE_MEMBERSHIP:
+			// The group is already joined if this isn't its first source
+			filter.GetState(*groupAddr, interface, state, false);
+			if (state != NULL)
+				break;
+			// fall through
+
+		case IP_ADD_MEMBERSHIP:
 			status = filter.GetState(*groupAddr, interface, state, true);
 			break;
 

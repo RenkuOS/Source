@@ -8,6 +8,7 @@
 
 
 #include "AutoIcon.h"
+#include "BarDrawState.h"
 
 #include <View.h>
 
@@ -53,8 +54,8 @@ class ProcessController : public BView {
 		const int32		kCPUCount;
 		bool			fTemp;
 		float			fMemoryUsage;
-		float*			fLastBarHeight;
-		float			fLastMemoryHeight;
+		BarDrawState*	fLastBarState;
+		BarDrawState	fLastMemoryState;
 		double*			fCPUTimes;
 		bigtime_t*		fPrevActive;
 		bigtime_t		fPrevTime;

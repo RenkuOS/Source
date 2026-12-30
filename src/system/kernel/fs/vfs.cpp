@@ -43,6 +43,7 @@
 #include <fd.h>
 #include <file_cache.h>
 #include <fs/node_monitor.h>
+#include <heap.h>
 #include <KPath.h>
 #include <lock.h>
 #include <low_resource_manager.h>
@@ -302,7 +303,24 @@ struct VnodeHash {
 	}
 };
 
-typedef BOpenHashTable<VnodeHash> VnodeTable;
+/*!	Allocates the vnode and the mount table without waiting for memory. They are
+	resized with sVnodeLock or sMountLock write locked. Finishing I/O, which is
+	what frees memory, needs sVnodeLock, and its holder may wait for sMountLock.
+	A failed resize only leaves the table at its old size.
+*/
+struct VFSTableAllocator {
+	void* Allocate(size_t size) const
+	{
+		return malloc_etc(size, HEAP_DONT_WAIT_FOR_MEMORY);
+	}
+
+	void Free(void* memory) const
+	{
+		free(memory);
+	}
+};
+
+typedef BOpenHashTable<VnodeHash, true, false, VFSTableAllocator> VnodeTable;
 
 
 struct MountHash {
@@ -330,7 +348,7 @@ struct MountHash {
 	}
 };
 
-typedef BOpenHashTable<MountHash> MountTable;
+typedef BOpenHashTable<MountHash, true, false, VFSTableAllocator> MountTable;
 
 } // namespace
 
@@ -1722,6 +1740,9 @@ advisory_lock_intersects(struct advisory_lock* lock, struct flock* flock)
 static status_t
 test_advisory_lock(struct vnode* vnode, struct flock* flock)
 {
+	// the type asked for decides what collides; F_UNLCK is the answer if
+	// nothing does
+	const bool shared = flock->l_type == F_RDLCK;
 	flock->l_type = F_UNLCK;
 
 	struct advisory_locking* locking = get_advisory_locking(vnode);
@@ -1736,7 +1757,7 @@ test_advisory_lock(struct vnode* vnode, struct flock* flock)
 
 		 if (lock->team != team && advisory_lock_intersects(lock, flock)) {
 			// locks do overlap
-			if (flock->l_type != F_RDLCK || !lock->shared) {
+			if (!shared || !lock->shared) {
 				// collision
 				flock->l_type = lock->shared ? F_RDLCK : F_WRLCK;
 				flock->l_whence = SEEK_SET;
@@ -1805,15 +1826,16 @@ release_advisory_lock(struct vnode* vnode, struct io_context* context,
 					return B_NO_MEMORY;
 				}
 
-				lock->end = flock->l_start - 1;
-
 				secondLock->bound_to = context;
 				secondLock->team = lock->team;
 				secondLock->session = lock->session;
 				// values must already be normalized when getting here
 				secondLock->start = flock->l_start + flock->l_len;
+				// the second part keeps the old end, so take it before the cut
 				secondLock->end = lock->end;
 				secondLock->shared = lock->shared;
+
+				lock->end = flock->l_start - 1;
 
 				locking->locks.Add(secondLock);
 			}
@@ -2081,8 +2103,17 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 
 		for (uint32 i = 0; i < context->table_size; i++) {
 			struct file_descriptor* descriptor = context->fds[i];
-			if (descriptor == NULL || (descriptor->open_mode & O_DISCONNECTED) != 0)
+			if (descriptor == NULL)
 				continue;
+
+			if ((atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0) {
+				// Disconnected through another slot or team that shares it
+				// (dup(), fork()): the select infos of this slot still have
+				// to be deselected.
+				if (context->select_infos[i] != NULL)
+					disconnect_fd(context, i, descriptor);
+				continue;
+			}
 
 			if (!inc_fd_ref_count(descriptor)) {
 				// disconnected and closed via another team in the meantime
@@ -2095,10 +2126,10 @@ disconnect_mount_or_vnode_fds(struct fs_mount* mount,
 			struct vnode* vnode = fd_vnode(descriptor);
 			if (vnodeToDisconnect != NULL) {
 				if (vnode == vnodeToDisconnect)
-					disconnect_fd(descriptor);
+					disconnect_fd(context, i, descriptor);
 			} else if ((vnode != NULL && vnode->mount == mount)
 				|| (vnode == NULL && descriptor->u.mount == mount))
-				disconnect_fd(descriptor);
+				disconnect_fd(context, i, descriptor);
 
 			put_fd(descriptor);
 		}
@@ -3658,6 +3689,47 @@ zero_iovecs(const iovec* vecs, size_t vecCount, size_t bytes)
 }
 
 
+/*!	Calls the read_pages() or write_pages() hook, or read() or write() if the
+	file system does not have it. That is the case for ramfs and udf, for
+	example.
+*/
+static status_t
+transfer_pages(struct vnode* vnode, void* cookie, off_t pos, const iovec* vecs,
+	size_t count, size_t* _numBytes, bool doWrite)
+{
+	if (doWrite && HAS_FS_CALL(vnode, write_pages)) {
+		return FS_CALL(vnode, write_pages, cookie, pos, vecs, count,
+			_numBytes);
+	}
+	if (!doWrite && HAS_FS_CALL(vnode, read_pages))
+		return FS_CALL(vnode, read_pages, cookie, pos, vecs, count, _numBytes);
+
+	size_t bytesLeft = *_numBytes;
+	*_numBytes = 0;
+
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		const size_t length = min_c(vecs[i].iov_len, bytesLeft);
+		if (length == 0)
+			continue;
+
+		size_t bytes = length;
+		status_t status = doWrite
+			? FS_CALL(vnode, write, cookie, pos, vecs[i].iov_base, &bytes)
+			: FS_CALL(vnode, read, cookie, pos, vecs[i].iov_base, &bytes);
+		if (status != B_OK)
+			return status;
+
+		*_numBytes += bytes;
+		if (bytes != length)
+			break;
+		pos += bytes;
+		bytesLeft -= bytes;
+	}
+
+	return B_OK;
+}
+
+
 /*!	Does the dirty work of combining the file_io_vecs with the iovecs
 	and calls the file system hooks to read/write the request to disk.
 */
@@ -3691,8 +3763,8 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 			size = numBytes;
 
 		if (fileVecs[0].offset >= 0) {
-			status = FS_CALL(vnode, read_pages, cookie, fileVecs[0].offset,
-				&vecs[vecIndex], vecCount - vecIndex, &size);
+			status = transfer_pages(vnode, cookie, fileVecs[0].offset,
+				&vecs[vecIndex], vecCount - vecIndex, &size, false);
 		} else {
 			// sparse read
 			zero_iovecs(&vecs[vecIndex], vecCount - vecIndex, size);
@@ -3791,12 +3863,9 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 					zero_iovecs(tempVecs, tempCount, bytes);
 					status = B_OK;
 				}
-			} else if (doWrite) {
-				status = FS_CALL(vnode, write_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
 			} else {
-				status = FS_CALL(vnode, read_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
+				status = transfer_pages(vnode, cookie, fileOffset, tempVecs,
+					tempCount, &bytes, doWrite);
 			}
 			if (status != B_OK)
 				return status;
@@ -3836,11 +3905,12 @@ free_io_context(io_context* context)
 
 	rw_lock_write_lock(&context->lock);
 
+	// close_fd_index() also takes off the select infos still registered for
+	// a descriptor (an event queue keeps them after the syscall), and with
+	// them the references they hold
 	for (uint32 i = 0; i < context->table_size; i++) {
-		if (struct file_descriptor* descriptor = context->fds[i]) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		if (context->fds[i] != NULL)
+			close_fd_index(context, i);
 	}
 
 	rw_lock_destroy(&context->lock);
@@ -4933,7 +5003,8 @@ vfs_read_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(ReadPages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -4961,7 +5032,8 @@ vfs_write_pages(struct vnode* vnode, void* cookie, off_t pos,
 		if (status == B_OK)
 			status = request.Wait();
 		*_numBytes = request.TransferredBytes();
-	}
+	} else
+		*_numBytes = 0;
 
 	TPIO(WritePages(vnode, cookie, pos, vecs, count, flags, bytesRequested,
 		status, *_numBytes));
@@ -5220,26 +5292,14 @@ void
 vfs_exec_io_context(io_context* context)
 {
 	for (uint32 i = 0; i < context->table_size; i++) {
-		rw_lock_write_lock(&context->lock);
+		rw_lock_read_lock(&context->lock);
+		bool remove = context->fds[i] != NULL && fd_close_on_exec(context, i);
+		rw_lock_read_unlock(&context->lock);
 
-		struct file_descriptor* descriptor = context->fds[i];
-		bool remove = false;
-
-		if (descriptor != NULL && fd_close_on_exec(context, i)) {
-			context->fds[i] = NULL;
-			context->num_used_fds--;
-			if (i < context->first_free_fd)
-				context->first_free_fd = i;
-
-			remove = true;
-		}
-
-		rw_lock_write_unlock(&context->lock);
-
-		if (remove) {
-			close_fd(context, descriptor);
-			put_fd(descriptor);
-		}
+		// close_fd_index() also takes off the descriptor's select infos, so
+		// that the next descriptor in this slot does not inherit them
+		if (remove)
+			close_fd_index(context, i);
 	}
 }
 
@@ -5259,6 +5319,7 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 	memset(context, 0, sizeof(io_context));
 	context->ref_count = 1;
 	rw_lock_init(&context->lock, "I/O context");
+	B_INITIALIZE_SPINLOCK(&context->select_infos_lock);
 
 	WriteLocker contextLocker(context->lock);
 	ReadLocker parentLocker;
@@ -6111,15 +6172,28 @@ file_vector_io(struct file_descriptor* descriptor, off_t pos,
 	if (!iovecs.IsValid())
 		return B_NO_MEMORY;
 
+	// Leave out the vectors nothing is transferred to or from: the empty
+	// ones, whose base may be any address, and the ones with a NULL base,
+	// which common_vector_io() skips as well. The I/O request decides by the
+	// base of its first vector whether the memory is userland's, so neither
+	// kind may get there.
 	generic_size_t length = 0;
+	int ioCount = 0;
 	for (int i = 0; i < count; i++) {
-		iovecs[i].base = (generic_addr_t)vecs[i].iov_base;
-		iovecs[i].length = vecs[i].iov_len;
+		if (vecs[i].iov_base == NULL || vecs[i].iov_len == 0)
+			continue;
+
+		iovecs[ioCount].base = (generic_addr_t)vecs[i].iov_base;
+		iovecs[ioCount].length = vecs[i].iov_len;
 		length += vecs[i].iov_len;
+		ioCount++;
 	}
 
+	if (ioCount == 0)
+		return 0;
+
 	status_t status = (write ? vfs_write_pages : vfs_read_pages)(vnode,
-		descriptor->cookie, pos, iovecs, count, 0, &length);
+		descriptor->cookie, pos, iovecs, ioCount, 0, &length);
 	if (length > 0)
 		return length;
 	return status;
@@ -9555,12 +9629,15 @@ _user_open_entry_ref(dev_t device, ino_t inode, const char* userName,
 	if (status != B_OK)
 		return status;
 
+	int result;
 	if ((openMode & O_CREAT) != 0) {
-		return file_create_entry_ref(device, inode, name, openMode, perms,
+		result = file_create_entry_ref(device, inode, name, openMode, perms,
 			false);
-	}
+	} else
+		result = file_open_entry_ref(device, inode, name, openMode, false);
 
-	return file_open_entry_ref(device, inode, name, openMode, false);
+	// see _user_open()
+	return syscall_restart_handle_post(result);
 }
 
 
@@ -9579,10 +9656,16 @@ _user_open(int fd, const char* userPath, int openMode, int perms)
 	if (status != B_OK)
 		return status;
 
+	int result;
 	if ((openMode & O_CREAT) != 0)
-		return file_create(fd, buffer, openMode, perms, false);
+		result = file_create(fd, buffer, openMode, perms, false);
+	else
+		result = file_open(fd, buffer, openMode, false);
 
-	return file_open(fd, buffer, openMode, false);
+	// An open that waited, for the other end of a FIFO for example, and was
+	// interrupted by a signal whose handler has SA_RESTART is restarted, as
+	// for flock() and F_SETLKW.
+	return syscall_restart_handle_post(result);
 }
 
 

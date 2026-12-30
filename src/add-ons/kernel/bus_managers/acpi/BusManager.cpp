@@ -834,15 +834,25 @@ enter_sleep_state(uint8 state)
 	cpu_status cpu = disable_interrupts();
 	status = AcpiEnterSleepState(state);
 	restore_interrupts(cpu);
-	panic("AcpiEnterSleepState should not return.");
-	if (status != AE_OK)
-		return B_ERROR;
+	if (state == ACPI_POWER_STATE_OFF)
+		panic("AcpiEnterSleepState should not return.");
 
-	/*status = AcpiLeaveSleepState(state);
-	if (status != AE_OK)
-		return B_ERROR;*/
+	// From S1 to S3 it only returns if entering the state failed: the
+	// system wakes up through the waking vector given to
+	// prepare_sleep_state().
+	return status == AE_OK ? B_OK : B_ERROR;
+}
 
-	return B_OK;
+
+status_t
+leave_sleep_state(uint8 state)
+{
+	TRACE("leave_sleep_state %d\n", state);
+
+	ACPI_STATUS status = AcpiLeaveSleepStatePrep(state);
+	if (status == AE_OK)
+		status = AcpiLeaveSleepState(state);
+	return status == AE_OK ? B_OK : B_ERROR;
 }
 
 
@@ -940,5 +950,6 @@ struct acpi_module_info gACPIModule = {
 	reboot,
 	get_table,
 	read_bit_register,
-	write_bit_register
+	write_bit_register,
+	leave_sleep_state
 };

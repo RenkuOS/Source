@@ -245,7 +245,11 @@ scsi_create_autosense_request(scsi_device_info *device)
 
 	memset(cmd, 0, sizeof(*cmd));
 	cmd->opcode = SCSI_OP_REQUEST_SENSE;
-	cmd->lun = device->target_lun;
+	// only devices that do not claim SCSI-3 or later take the LUN here, as
+	// for any other command (see scsi_async_io()); this request is queued
+	// directly and bypasses that code
+	if (device->inquiry_data.ansi_version <= 2)
+		cmd->lun = device->target_lun;
 	cmd->allocation_length = SCSI_MAX_SENSE_SIZE;
 
 	return B_OK;

@@ -7,6 +7,11 @@ SimpleTest app_server_debug :
 	: be
 ;
 
+UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+SimpleTest DisplayPowerStateTest :
+	DisplayPowerStateTest.cpp
+;
+
 SetSubDirSupportedPlatforms libbe_test ;
 
 # No need to define any of those targets, when not building for libbe_test
@@ -240,6 +245,7 @@ HaikuInstall install-test-apps : $(HAIKU_APP_TEST_DIR) : run.sh
 } # if $(TARGET_PLATFORM) = libbe_test
 
 SubInclude HAIKU_TOP src tests servers app alpha_composite ;
+SubInclude HAIKU_TOP src tests servers app app_font_cache ;
 SubInclude HAIKU_TOP src tests servers app archived_view ;
 SubInclude HAIKU_TOP src tests servers app async_drawing ;
 SubInclude HAIKU_TOP src tests servers app avoid_focus ;
@@ -260,6 +266,7 @@ SubInclude HAIKU_TOP src tests servers app event_mask ;
 SubInclude HAIKU_TOP src tests servers app find_view ;
 SubInclude HAIKU_TOP src tests servers app following ;
 SubInclude HAIKU_TOP src tests servers app font_spacing ;
+SubInclude HAIKU_TOP src tests servers app glyph_shapes ;
 SubInclude HAIKU_TOP src tests servers app gradients ;
 SubInclude HAIKU_TOP src tests servers app hide_and_show ;
 SubInclude HAIKU_TOP src tests servers app idle_test ;

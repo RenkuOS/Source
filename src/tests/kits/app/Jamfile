@@ -2,7 +2,7 @@ SubDir HAIKU_TOP src tests kits app ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
-UsePrivateHeaders app ;
+UsePrivateHeaders app shared ;
 UseHeaders [ FDirName $(HAIKU_TOP) src servers registrar mime ] ;
 
 # Let Jam know where to find some of our source files
@@ -17,6 +17,7 @@ local architecture = $(TARGET_PACKAGING_ARCH) ;
 local messageSourceFiles =
 	MessageTest.cpp 
 	MessageSpeedTest.cpp
+	MessageUnflattenTest.cpp
 ;
 local rosterSourceFiles =
 	RosterBroadcastTest.cpp
@@ -117,6 +118,7 @@ UnitTestLib libapptest.so
 		PropertyConstructionTest.cpp
 		PropertyFindMatchTest.cpp
 		PropertyFlattenTest.cpp
+		PropertyUnflattenTest.cpp
 		PropertyInfoTest.cpp
 
 		# BRoster
@@ -135,7 +137,14 @@ UnitTestLib libapptest.so
 	: be [ TargetLibstdc++ ]
 ;
 
+SimpleTest ClipboardCommitTest : ClipboardCommitTest.cpp : be ;
+
 SimpleTest DanoMessageUnflattenTest : DanoMessageUnflattenTest.cpp : be ;
+
+SimpleTest LinkReceiverTest : LinkReceiverTest.cpp : be ;
+SourceHdrs LinkReceiverTest.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;
+
+SimpleTest KeyTest : KeyTest.cpp : be ;
 
 SimpleTest DanoMessageTest :
 	DanoMessageTest.cpp

@@ -21,6 +21,9 @@ public:
 	virtual ssize_t				Write(const void *buffer, size_t size);
 	virtual void				PacketsLost();
 
+								// forgets the frames of an earlier stream
+			void				Reset();
+
 private:
 	void						_PrintBuffer(const void* buffer, size_t size);
 	void						_FinishFrame();

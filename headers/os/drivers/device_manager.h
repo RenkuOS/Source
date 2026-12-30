@@ -126,6 +126,9 @@ struct driver_module_info {
 	status_t (*rescan_child_devices)(void *driverCookie);
 
 	void (*device_removed)(void *driverCookie);
+
+	/* suspend to RAM: suspend() is called after the children's drivers,
+	   resume() before them; either may be NULL */
 	status_t (*suspend)(void *driverCookie, int32 state);
 	status_t (*resume)(void *driverCookie);
 };

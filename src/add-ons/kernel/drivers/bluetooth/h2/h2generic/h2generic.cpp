@@ -95,9 +95,6 @@ usb_support_descriptor supported_devices[] = {
 	// Ericsson with non-standard id
 	{ 0, 0, 0, 0x0bdb, 0x1002 },
 
-	// Canyon CN-BTU1 with HID interfaces
-	{ 0, 0, 0, 0x0c10, 0x0000 },
-
 	// Broadcom BCM20702A0
 	{ 0, 0, 0, 0x413c, 0x8197 },
 
@@ -249,7 +246,6 @@ device_added(usb_device dev, void** cookie)
 
 	status_t 	err = B_ERROR;
 	bt_usb_dev* new_bt_dev = spawn_device(dev);
-	int e;
 
 	TRACE("%s: device_added(%p)\n", __func__, new_bt_dev);
 
@@ -333,7 +329,11 @@ device_added(usb_device dev, void** cookie)
 	// Find endpoints that we need
 	for (size_t i = 0; i < config->interface_count; i++) {
 		uif = config->interface[i].active;
-		for (e = 0; e < uif->descr->num_endpoints; e++) {
+		if (uif == NULL)
+			continue;
+
+		// the descriptor may announce more endpoints than it describes
+		for (size_t e = 0; e < uif->endpoint_count; e++) {
 
 			ep = &uif->endpoint[e];
 			switch (ep->descr->attributes & USB_ENDPOINT_ATTR_MASK) {
@@ -376,6 +376,7 @@ device_added(usb_device dev, void** cookie)
 	if (!new_bt_dev->bulk_in_ep || !new_bt_dev->bulk_out_ep
 		|| !new_bt_dev->intr_in_ep) {
 		ERROR("%s: Minimal # endpoints for BT not found\n", __func__);
+		err = B_ERROR;
 		goto bail;
 	}
 
@@ -961,7 +962,8 @@ init_driver(void)
 	}
 
 	// Note: After here device_added and publish devices hooks are called
-	usb->register_driver(BLUETOOTH_DEVICE_DEVFS_NAME, supported_devices, 1, NULL);
+	usb->register_driver(BLUETOOTH_DEVICE_DEVFS_NAME, supported_devices,
+		B_COUNT_OF(supported_devices), NULL);
 	usb->install_notify(BLUETOOTH_DEVICE_DEVFS_NAME, &notify_hooks);
 
 	add_debugger_command("bth2generic", &dump_driver,

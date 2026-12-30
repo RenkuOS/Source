@@ -38,7 +38,9 @@
 #define BLOCKS_PER_CLUSTER(fatVolume) (fatVolume->pm_bpcluster / DEV_BSIZE)
 
 // convert a block number from DEV_BSIZE units to volume-specific sector units
-#define BLOCK_TO_SECTOR(fat_volume, block) ((block * DEV_BSIZE) / fat_volume->pm_BytesPerSec)
+// (as off_t, since the position in bytes doesn't fit into 32 bits on a volume of more than 4 GiB)
+#define BLOCK_TO_SECTOR(fat_volume, block) \
+	((((off_t)(block)) * DEV_BSIZE) / (fat_volume)->pm_BytesPerSec)
 
 #define vIS_DATA_CLUSTER(fatVolume, cluster) \
 	(((cluster) >= 2) && ((uint32)(cluster) <= fatVolume->pm_maxcluster))
@@ -49,6 +51,12 @@
 		|| (fatVolume->pm_mountp->mnt_flag & MNT_RDONLY) != 0)
 // these 2 flags are redundant (a side effect of simulating pieces of the FreeBSD VFS);
 // both are checked to err on the side of caution
+
+// Whether new changes must be refused. Unlike with MOUNTED_READ_ONLY, there can still be changes in
+// the caches that have to be written back. An operation must check this before it changes anything,
+// but not later, so that it is not left half done.
+#define CHANGES_REFUSED(fatVolume) \
+	(MOUNTED_READ_ONLY(fatVolume) || (fatVolume)->pm_mountp->mnt_integrity_error != 0)
 
 /* Unfortunately, ino_t's are defined as signed. This causes problems with
  * programs (notably cp) that use the modulo of a ino_t as a
@@ -100,6 +108,8 @@ extern "C"
 {
 #endif
 status_t _dosfs_access(const struct mount* bsdVolume, const struct vnode* bsdNode,
+	const int mode);
+status_t _dosfs_check_permissions(const struct mount* bsdVolume, const struct vnode* bsdNode,
 	const int mode);
 status_t assign_inode(struct mount* volume, ino_t* inode);
 bool node_exists(struct mount* bsdVolume, uint64_t inode);

@@ -241,10 +241,20 @@ public:
 		if (alignment <= Alignment)
 			alignment = 0;
 
-		if ((size + alignment) > fAvailable)
+		const uint32 alignedFreeChunkSize = Align(sizeof(FreeChunk));
+
+		// An aligned allocation may need up to alignment + alignedFreeChunkSize
+		// bytes in front of it (see below), so only look at chunks that are
+		// guaranteed to be large enough. Searching for size + alignment could
+		// return a chunk that is too small, and since FindClosest() returns the
+		// same chunk again after the caller grew the heap, the allocation kept
+		// failing.
+		const uint32 neededSize = alignment != 0
+			? size + alignment + alignedFreeChunkSize : size;
+		if (neededSize > fAvailable)
 			return NULL;
 
-		FreeChunk* chunk = fFreeChunkTree.FindClosest(FreeChunkKey(size + alignment),
+		FreeChunk* chunk = fFreeChunkTree.FindClosest(FreeChunkKey(neededSize),
 			true, true);
 		if (chunk == NULL) {
 			// could not find a free chunk as large as needed
@@ -256,7 +266,6 @@ public:
 
 		void* allocated = chunk->AllocatedAddress();
 
-		const uint32 alignedFreeChunkSize = Align(sizeof(FreeChunk));
 		uint32 offsetToAligned = 0;
 		if (alignment != 0)
 			offsetToAligned = alignment - ((addr_t)allocated % alignment);

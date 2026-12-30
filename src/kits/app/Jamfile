@@ -57,6 +57,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			PropertyInfo.cpp
 			PortLink.cpp
 			RegistrarDefs.cpp
+			ReplySender.cpp
 			Roster.cpp
 			RosterPrivate.cpp
 			Server.cpp

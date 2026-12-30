@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		설치 진행 중입니다.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Installer 창을 닫기 전에 DriveSetup 창을 먼저 닫아 주십시오.
 No optional packages available.	PackagesView		사용 가능한 선택적 패키지가 없습니다.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		이 운영체제는 Be 파일 시스템을 사용하는 파티션에 설치되어야 합니다. 하지만 현재 시스템에 사용 가능한 파티션이 없습니다.
 The mount point could not be retrieved.	InstallProgress		마운트 지점을 가져올 수 없습니다.
 <none>	InstallerWindow	No partition available	<없음>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		설치가 완료되었습니다. '%s'에 부트 섹터가 기록되었습니다. '재시작' 버튼을 눌러 컴퓨터를 재시작 하거나 OS를 설치할 또 다른 파티션을 선택하십시오.

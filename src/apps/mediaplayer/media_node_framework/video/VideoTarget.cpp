@@ -40,6 +40,27 @@ VideoTarget::SetBitmap(const BBitmap* bitmap)
 }
 
 
+void
+VideoTarget::SetBitmap(const BBitmap* bitmap,
+	const renku_video_overlay_io* /*overlayInfo*/)
+{
+	SetBitmap(bitmap);
+}
+
+
+bool
+VideoTarget::IsModeBZeroCopyActive() const
+{
+	return false;
+}
+
+
+void
+VideoTarget::SetNodeManager(NodeManager* /*manager*/)
+{
+}
+
+
 const BBitmap*
 VideoTarget::GetBitmap() const
 {

@@ -1,5 +1,6 @@
 /*
  * Copyright 2011, Haiku Inc. All rights reserved.
+ * Copyright 2026 R5OS Contributors.
  * This file may be used under the terms of the MIT License.
  *
  * Authors:
@@ -24,8 +25,10 @@ public:
 								~DataStream();
 
 			status_t			FindBlock(off_t pos, off_t& physical,
-									off_t *_length = NULL);
+									off_t *_length = NULL, off_t maxRun = 0);
 private:
+			status_t			_CheckChain(cluster_t start, uint32 heap);
+
 			const uint32		kBlockSize;
 			const uint32		kClusterSize;
 			Volume*				fVolume;

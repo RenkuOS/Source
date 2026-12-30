@@ -64,6 +64,13 @@
 #define atomic_and			fssh_atomic_and
 #define atomic_or			fssh_atomic_or
 #define atomic_get			fssh_atomic_get
+#define atomic_set64		fssh_atomic_set64
+#define atomic_get_and_set64	fssh_atomic_get_and_set64
+#define atomic_test_and_set64	fssh_atomic_test_and_set64
+#define atomic_add64		fssh_atomic_add64
+#define atomic_and64		fssh_atomic_and64
+#define atomic_or64			fssh_atomic_or64
+#define atomic_get64		fssh_atomic_get64
 
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -874,6 +881,7 @@
 #define file_cache_enable				fssh_file_cache_enable
 #define file_cache_disable				fssh_file_cache_disable
 #define file_cache_set_size				fssh_file_cache_set_size
+#define file_cache_set_write_throttled	fssh_file_cache_set_write_throttled
 #define file_cache_sync					fssh_file_cache_sync
 
 #define file_cache_read					fssh_file_cache_read
@@ -1548,6 +1556,8 @@
 
 #define size_t			fssh_size_t
 #define ssize_t			fssh_ssize_t
+
+#define OFF_MAX			FSSH_OFF_MAX
 #define off_t			fssh_off_t
 
 #define bigtime_t		fssh_bigtime_t

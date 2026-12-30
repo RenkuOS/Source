@@ -127,8 +127,11 @@ public:
 
 	~MediaRosterUndertaker()
 	{
-		MutexLocker _(sInitLocker);
-		if (BMediaRoster::CurrentRoster() != NULL) {
+		thread_id roster = -1;
+		{
+			MutexLocker _(sInitLocker);
+			if (BMediaRoster::CurrentRoster() == NULL)
+				return;
 
 			// Detect any forgotten node
 			if (sRegisteredNodes.CountItems() > 0) {
@@ -145,18 +148,23 @@ public:
 			if (be_app != NULL)
 				be_app->UnregisterLooper(BMediaRoster::CurrentRoster());
 
-			status_t err = B_ERROR;
-			thread_id roster = BMediaRoster::CurrentRoster()->Thread();
+			roster = BMediaRoster::CurrentRoster()->Thread();
 
 			BMediaRoster::CurrentRoster()->PostMessage(B_QUIT_REQUESTED);
-
-			wait_for_thread(roster, &err);
-			if (err != B_OK)
-				ERROR("BMediaRoster: wait_for_thread returned error");
-
-			// Only now delete the port pool
-			delete gPortPool;
 		}
+
+		// Wait without holding sInitLocker: the roster's destructor releases
+		// the time sources it still holds, and BMediaNode::Release() calls
+		// BMediaRoster::Roster(), which takes the lock. Holding it here
+		// deadlocked every application that called exit() while it still
+		// had a time source, e.g. SDL 1.2 games using BSoundPlayer.
+		status_t err = B_ERROR;
+		wait_for_thread(roster, &err);
+		if (err != B_OK)
+			ERROR("BMediaRoster: wait_for_thread returned error");
+
+		// Only now delete the port pool
+		delete gPortPool;
 	}
 };
 

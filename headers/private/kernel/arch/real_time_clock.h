@@ -31,6 +31,11 @@ void arch_rtc_set_system_time_offset(struct real_time_data *data,
 bigtime_t arch_rtc_get_system_time_offset(struct real_time_data *data);
 	// Return the system time offset as stored in data.
 
+status_t arch_rtc_set_wake_alarm(uint32 seconds);
+	// Have the RTC wake the system from suspend to RAM after 'seconds'
+bool arch_rtc_clear_wake_alarm(void);
+	// Disarm that alarm; returns whether it went off
+
 #ifdef __cplusplus
 }
 #endif

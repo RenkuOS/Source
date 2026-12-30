@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "ReplySender.h"
 #include "tracing_config.h"
 	// kernel tracing configuration
 
@@ -113,6 +114,36 @@ print_type3(const char* format, uint8* pointer)
 	Type item;
 	memcpy(&item, pointer, sizeof(Type));
 	printf(format, item, item, item);
+}
+
+
+/*!	Returns whether the name of a flattened entry_ref of \a size bytes, if
+	it has one, ends within it: entry_ref_unflatten() reads it up to the
+	NUL.
+*/
+static bool
+ref_name_is_terminated(const uint8* item, uint32 size)
+{
+	const uint32 nameOffset = sizeof(dev_t) + sizeof(ino_t);
+	return size <= nameOffset
+		|| memchr(item + nameOffset, '\0', size - nameOffset) != NULL;
+}
+
+
+/*!	A synchronous reply could not be sent: give the reply port, which the
+	sender lent us while it waits, back to its team, or delete it if that
+	team is gone. A KMessage sender is named as B_SYSTEM_TEAM: the port is
+	then kept, so that it isn't left to the kernel team for good once the
+	sender quits, and is deleted with this team.
+*/
+static void
+return_reply_port(BMessenger::Private& replyTo)
+{
+	if (replyTo.Team() == B_SYSTEM_TEAM)
+		return;
+
+	if (set_port_owner(replyTo.Port(), replyTo.Team()) == B_BAD_TEAM_ID)
+		delete_port(replyTo.Port());
 }
 
 
@@ -945,13 +976,12 @@ BMessage::SendReply(BMessage* reply, BMessenger replyTo, bigtime_t timeout)
 
 		fHeader->flags |= MESSAGE_FLAG_REPLY_DONE;
 		reply->fHeader->flags |= MESSAGE_FLAG_IS_REPLY;
-		status_t result = messenger.SendMessage(reply, replyTo, timeout);
+		status_t result = BPrivate::send_reply(messenger, reply, replyTo,
+			timeout);
 		reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 
-		if (result != B_OK && set_port_owner(messengerPrivate.Port(),
-				messengerPrivate.Team()) == B_BAD_TEAM_ID) {
-			delete_port(messengerPrivate.Port());
-		}
+		if (result != B_OK)
+			return_reply_port(messengerPrivate);
 
 		return result;
 	}
@@ -962,7 +992,7 @@ BMessage::SendReply(BMessage* reply, BMessenger replyTo, bigtime_t timeout)
 
 	reply->AddMessage("_previous_", this);
 	reply->fHeader->flags |= MESSAGE_FLAG_IS_REPLY;
-	status_t result = messenger.SendMessage(reply, replyTo, timeout);
+	status_t result = BPrivate::send_reply(messenger, reply, replyTo, timeout);
 	reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 	reply->RemoveName("_previous_");
 	return result;
@@ -995,18 +1025,21 @@ BMessage::SendReply(BMessage* reply, BMessage* replyToReply,
 		if ((fHeader->flags & MESSAGE_FLAG_REPLY_DONE) != 0)
 			return B_DUPLICATE_REPLY;
 
+		// This reply waits for an answer, so it can't be queued. The sender
+		// waits in SendMessage() on a reply port that is empty, so the reply
+		// fits at once. If it doesn't, nobody is waiting, and the port may
+		// belong to a team that filled it to block us forever.
+		if (sendTimeout == B_INFINITE_TIMEOUT)
+			sendTimeout = 0;
+
 		fHeader->flags |= MESSAGE_FLAG_REPLY_DONE;
 		reply->fHeader->flags |= MESSAGE_FLAG_IS_REPLY;
 		status_t result = messenger.SendMessage(reply, replyToReply,
 			sendTimeout, replyTimeout);
 		reply->fHeader->flags &= ~MESSAGE_FLAG_IS_REPLY;
 
-		if (result != B_OK) {
-			if (set_port_owner(messengerPrivate.Port(),
-				messengerPrivate.Team()) == B_BAD_TEAM_ID) {
-				delete_port(messengerPrivate.Port());
-			}
-		}
+		if (result != B_OK)
+			return_reply_port(messengerPrivate);
 
 		return result;
 	}
@@ -1124,16 +1157,13 @@ BMessage::Flatten(BDataIO* stream, ssize_t* _size) const
 	eachother.
 	Therefore instead of flattening into a buffer, we copy the message data
 	into an area, put this information into the message header and only push
-	this through the port. The receiving looper then builds a BMessage from
-	the header, that only references the data in the area (not copying it),
-	allowing read only access to it.
-	Only if write access is necessary the message will be copyed from the area
-	to its own buffers (like in the unflatten step before).
-	The double copying is reduced to a single copy in most cases and we safe
-	the slower route of moving the data through a port.
-	Additionally we save us the reference counting with the use of areas that
-	are reference counted internally. So we don't have to worry about leaving
-	an area behind or deleting one that is still in use.
+	this through the port. The area is transferred to the receiving team.
+	The receiver always copies the fields and data from the area to its own
+	buffers right away in Unflatten(), before checking them, and deletes the
+	area. It can't use the area in place: transfer_area() doesn't remove
+	clones of the area the sender may have made before, so the sender could
+	still change the message after it was checked.
+	This still saves the slower route of moving the data through a port.
 */
 
 status_t
@@ -1368,6 +1398,14 @@ BMessage::_ValidateFieldData(const field_header* field) const
 					return false;
 			}
 		}
+		if (field->type == B_REF_TYPE
+			&& itemSize > sizeof(dev_t) + sizeof(ino_t)) {
+			for (uint32 i = 0; i < field->count; i++) {
+				if (!ref_name_is_terminated(items + (uint64)i * itemSize,
+						itemSize))
+					return false;
+			}
+		}
 		return true;
 	}
 
@@ -1383,6 +1421,9 @@ BMessage::_ValidateFieldData(const field_header* field) const
 			return false;
 		if (field->type == B_STRING_TYPE
 			&& (itemSize == 0 || items[position + itemSize - 1] != '\0'))
+			return false;
+		if (field->type == B_REF_TYPE
+			&& !ref_name_is_terminated(items + position, itemSize))
 			return false;
 		position += itemSize;
 	}
@@ -1425,6 +1466,21 @@ BMessage::Unflatten(const void* flatBuffer, size_t flatBufferSize)
 		status_t status = BPrivate::MessageAdapter::Unflatten(format, this,
 			flatBuffer, (ssize_t)flatBufferSize);
 		return status == B_OK ? _ValidateMessage() : status;
+	}
+
+	// The fields and data follow the header: don't allocate them from sizes
+	// the buffer can't hold.
+	message_header header;
+	if (flatBufferSize >= sizeof(message_header)) {
+		memcpy(&header, flatBuffer, sizeof(message_header));
+		bool passedByArea = (header.flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
+			&& header.message_area >= 0;
+		if (!passedByArea
+			&& (uint64)header.field_count * sizeof(field_header)
+					+ header.data_size
+				> flatBufferSize - sizeof(message_header)) {
+			return B_BAD_VALUE;
+		}
 	}
 
 	BMemoryIO io(flatBuffer, flatBufferSize);
@@ -1470,6 +1526,14 @@ BMessage::Unflatten(BDataIO* stream)
 	if ((fHeader->flags & MESSAGE_FLAG_PASS_BY_AREA) != 0
 		&& fHeader->message_area >= 0) {
 		status_t result = _Reference();
+		if (result == B_OK && fHeader->message_area >= 0) {
+			// The sender may still have the area mapped writable, through a
+			// clone it made before transferring it: copy the data, so that
+			// it can't change after it was checked.
+			result = _CopyForWrite();
+			if (result != B_OK)
+				_Dereference();
+		}
 		if (result != B_OK) {
 			_InitHeader();
 			return result;
@@ -2305,7 +2369,7 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 		if (result != B_OK)
 			return result;
 
-		return toMessage.SendTo(port, token);
+		return toMessage.SendTo(port, token, -1, -1, timeout);
 	} else if (fHeader->data_size > B_PAGE_SIZE * 10) {
 		// ToDo: bind the above size to the max port message size
 		// use message passing by area for such a large message
@@ -2465,42 +2529,6 @@ BMessage::_SendMessage(port_id port, team_id portOwner, int32 token,
 	result = set_port_owner(replyPort, portOwner);
 	if (result != B_OK)
 		goto error;
-
-	// tests if the queue of the reply port is really empty
-#if 0
-	port_info portInfo;
-	if (get_port_info(replyPort, &portInfo) == B_OK
-		&& portInfo.queue_count > 0) {
-		debugger("reply port not empty!");
-		printf("  reply port not empty! %ld message(s) in queue\n",
-			portInfo.queue_count);
-
-		// fetch and print the messages
-		for (int32 i = 0; i < portInfo.queue_count; i++) {
-			char buffer[1024];
-			int32 code;
-			ssize_t size = read_port(replyPort, &code, buffer, sizeof(buffer));
-			if (size < 0) {
-				printf("failed to read message from reply port\n");
-				continue;
-			}
-			if (size >= (ssize_t)sizeof(buffer)) {
-				printf("message from reply port too big\n");
-				continue;
-			}
-
-			BMemoryIO stream(buffer, size);
-			BMessage reply;
-			if (reply.Unflatten(&stream) != B_OK) {
-				printf("failed to unflatten message from reply port\n");
-				continue;
-			}
-
-			printf("message %ld from reply port:\n", i);
-			reply.PrintToStream();
-		}
-	}
-#endif
 
 	{
 		BMessenger replyTarget;

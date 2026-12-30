@@ -83,6 +83,8 @@ class ServerFont {
 			uint16				FamilyID() const
 									{ return fStyle->Family()->ID(); }
 			uint32				GetFamilyAndStyle() const;
+			int64				StyleUniqueID() const
+									{ return fStyle->UniqueID(); }
 
 			void				SetDirection(font_direction dir)
 									{ fDirection = dir; }
@@ -172,9 +174,6 @@ class ServerFont {
 			status_t			GetUnicodeBlocks(unicode_block &blocksForFont);
 			status_t			IncludesUnicodeBlock(uint32 start, uint32 end,
 									bool &hasBlock);
-
-			FontManager*		Manager() const
-									{ return fStyle->Manager(); }
 
 			void  				SetFontData(FT_Byte* location, uint32 size);
 			uint32				FontDataSize() const

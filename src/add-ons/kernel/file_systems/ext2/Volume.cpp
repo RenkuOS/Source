@@ -51,12 +51,16 @@ ext2_super_block::IsMagicValid()
 bool
 ext2_super_block::IsValid()
 {
+	bool has64bits = (IncompatibleFeatures()
+		& EXT2_INCOMPATIBLE_FEATURE_64BIT) != 0;
 	if (!IsMagicValid()
+			|| B_LENDIAN_TO_HOST_INT32(block_shift) > 6
 			|| BlockShift() < 10 || BlockShift() > 16
 			|| BlocksPerGroup() != (1UL << BlockShift()) * 8
 			|| InodeSize() > (1UL << BlockShift())
 			|| RevisionLevel() > EXT2_MAX_REVISION
 			|| ReservedGDTBlocks() > (1UL << BlockShift()) / 4
+			|| NumBlocks(has64bits) == 0
 			|| NumInodes() == 0
 			|| InodeSize() < EXT2_INODE_NORMAL_SIZE
 			|| InodesPerGroup() == 0
@@ -75,12 +79,29 @@ ext2_super_block::IsValid()
 Volume::Volume(fs_volume* volume)
 	:
 	fFSVolume(volume),
+	fDevice(-1),
 	fBlockAllocator(NULL),
 	fInodeAllocator(this),
+	fJournal(NULL),
 	fJournalInode(NULL),
+	fSyncFailed(false),
 	fFlags(0),
+	fBlockSize(0),
+	fBlockShift(0),
+	fFirstDataBlock(0),
+	fNumInodes(0),
+	fNumGroups(0),
+	fFreeBlocks(0),
+	fFreeInodes(0),
+	fGroupsPerBlock(1),
 	fGroupBlocks(NULL),
-	fRootNode(NULL)
+	fReloadOnAbort(false),
+	fCountsInvalid(false),
+	fInodesPerBlock(0),
+	fGroupDescriptorSize(0),
+	fBlockCache(NULL),
+	fRootNode(NULL),
+	fChecksumSeed(0)
 {
 	mutex_init(&fLock, "ext2 volume");
 }
@@ -90,10 +111,10 @@ Volume::~Volume()
 {
 	TRACE("Volume destructor.\n");
 	delete fBlockAllocator;
-	if (fGroupBlocks != NULL) {
-		uint32 blockCount = (fNumGroups + fGroupsPerBlock - 1)
+	if (fGroupBlocks != NULL && fGroupsPerBlock != 0) {
+		uint64 blockCount = ((uint64)fNumGroups + fGroupsPerBlock - 1)
 			/ fGroupsPerBlock;
-		for (uint32 i = 0; i < blockCount; i++)
+		for (uint64 i = 0; i < blockCount; i++)
 			free(fGroupBlocks[i]);
 
 		free(fGroupBlocks);
@@ -202,21 +223,24 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	if (fFirstDataBlock > fSuperBlock.NumBlocks(Has64bitFeature()))
 		return B_ERROR;
 
-	off_t numBlocks = fSuperBlock.NumBlocks(Has64bitFeature()) - fFirstDataBlock;
 	uint32 blocksPerGroup = fSuperBlock.BlocksPerGroup();
 	if (blocksPerGroup == 0 || fSuperBlock.FragmentsPerGroup() == 0) {
 		FATAL("zero blocksPerGroup or fragmentsPerGroup!\n");
 		return B_UNSUPPORTED;
 	}
 
+	uint64 totalBlocks = fSuperBlock.NumBlocks(Has64bitFeature());
+	if (totalBlocks == 0 || totalBlocks > (((uint64)1 << 63) - 1)
+		|| fFirstDataBlock >= totalBlocks)
+		return B_ERROR;
+
+	uint64 numBlocks = totalBlocks - fFirstDataBlock;
 	uint64 numGroups = numBlocks / blocksPerGroup;
 	if (numBlocks % blocksPerGroup != 0)
 		numGroups++;
-	if (numGroups == 0 || numGroups > 0xffffffff) {
-		FATAL("invalid number of block groups!\n");
-		return B_BAD_DATA;
-	}
-	fNumGroups = numGroups;
+	if (numGroups == 0 || numGroups > 0x7fffffff)
+		return B_UNSUPPORTED;
+	fNumGroups = (uint32)numGroups;
 
 	// all inodes must be reachable through the block groups
 	if (fSuperBlock.NumInodes()
@@ -246,7 +270,12 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		B_PRIu32 "\n", fBlockSize, fNumGroups,
 		fGroupsPerBlock, fFirstDataBlock, fGroupDescriptorSize);
 
-	uint32 blockCount = (fNumGroups + fGroupsPerBlock - 1) / fGroupsPerBlock;
+	uint64 blockCount64 = ((uint64)fNumGroups + fGroupsPerBlock - 1)
+		/ fGroupsPerBlock;
+	if (blockCount64 == 0 || blockCount64 > 0xffffffffULL
+		|| blockCount64 > ((uint64)-1) / sizeof(uint8*))
+		return B_UNSUPPORTED;
+	uint32 blockCount = (uint32)blockCount64;
 
 	fGroupBlocks = (uint8**)malloc(blockCount * sizeof(uint8*));
 	if (fGroupBlocks == NULL)
@@ -262,7 +291,12 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	status = opener.GetSize(&diskSize);
 	if (status != B_OK)
 		return status;
-	if ((diskSize + fBlockSize) <= ((off_t)NumBlocks() << BlockShift())) {
+	if (totalBlocks > ((((uint64)1 << 63) - 1) >> BlockShift())) {
+		FATAL("invalid number of blocks!\n");
+		return B_BAD_VALUE;
+	}
+	uint64 fileSystemSize = totalBlocks << BlockShift();
+	if (diskSize < 0 || (uint64)diskSize < fileSystemSize) {
 		FATAL("diskSize is too small for the number of blocks!\n");
 		return B_BAD_VALUE;
 	}
@@ -383,7 +417,7 @@ Volume::Unmount()
 status_t
 Volume::GetInodeBlock(ino_t id, off_t& block)
 {
-	if (id < 1 || id > fNumInodes)
+	if (id < 1 || (uint64)id > fNumInodes || fSuperBlock.InodesPerGroup() == 0)
 		return B_BAD_VALUE;
 
 	ext2_block_group* group;
@@ -612,6 +646,10 @@ status_t
 Volume::AllocateInode(Transaction& transaction, Inode* parent, int32 mode,
 	ino_t& id)
 {
+	if (fCountsInvalid)
+		return B_IO_ERROR;
+
+	fReloadOnAbort = true;
 	status_t status = fInodeAllocator.New(transaction, parent, mode, id);
 	if (status != B_OK)
 		return status;
@@ -625,6 +663,10 @@ Volume::AllocateInode(Transaction& transaction, Inode* parent, int32 mode,
 status_t
 Volume::FreeInode(Transaction& transaction, ino_t id, bool isDirectory)
 {
+	if (fCountsInvalid)
+		return B_IO_ERROR;
+
+	fReloadOnAbort = true;
 	status_t status = fInodeAllocator.Free(transaction, id, isDirectory);
 	if (status != B_OK)
 		return status;
@@ -642,9 +684,12 @@ Volume::AllocateBlocks(Transaction& transaction, uint32 minimum, uint32 maximum,
 	TRACE("Volume::AllocateBlocks()\n");
 	if (IsReadOnly())
 		return B_READ_ONLY_DEVICE;
+	if (fCountsInvalid)
+		return B_IO_ERROR;
 
 	TRACE("Volume::AllocateBlocks(): Calling the block allocator\n");
 
+	fReloadOnAbort = true;
 	status_t status = fBlockAllocator->AllocateBlocks(transaction, minimum,
 		maximum, blockGroup, start, length);
 	if (status != B_OK)
@@ -665,7 +710,10 @@ Volume::FreeBlocks(Transaction& transaction, fsblock_t start, uint32 length)
 	TRACE("Volume::FreeBlocks(%" B_PRIu64 ", %" B_PRIu32 ")\n", start, length);
 	if (IsReadOnly())
 		return B_READ_ONLY_DEVICE;
+	if (fCountsInvalid)
+		return B_IO_ERROR;
 
+	fReloadOnAbort = true;
 	status_t status = fBlockAllocator->Free(transaction, start, length);
 	if (status != B_OK)
 		return status;
@@ -681,7 +729,7 @@ Volume::FreeBlocks(Transaction& transaction, fsblock_t start, uint32 length)
 
 
 status_t
-Volume::LoadSuperBlock()
+Volume::_ReloadSuperBlock()
 {
 	CachedBlock cached(this);
 	const uint8* block = cached.SetTo(fFirstDataBlock);
@@ -689,10 +737,16 @@ Volume::LoadSuperBlock()
 	if (block == NULL)
 		return B_IO_ERROR;
 
-	if (fFirstDataBlock == 0)
-		memcpy(&fSuperBlock, block + 1024, sizeof(fSuperBlock));
-	else
-		memcpy(&fSuperBlock, block, sizeof(fSuperBlock));
+	const ext2_super_block* superBlock = (const ext2_super_block*)
+		(fFirstDataBlock == 0 ? block + 1024 : block);
+
+	// Only these fields are changed while the volume is mounted, apart from the
+	// checksum, which is calculated again before each write.
+	fSuperBlock.free_blocks = superBlock->free_blocks;
+	fSuperBlock.free_blocks_high = superBlock->free_blocks_high;
+	fSuperBlock.free_inodes = superBlock->free_inodes;
+	fSuperBlock.read_only_features = superBlock->read_only_features;
+	memcpy(fSuperBlock.name, superBlock->name, sizeof(fSuperBlock.name));
 
 	fFreeBlocks = fSuperBlock.FreeBlocks(Has64bitFeature());
 	fFreeInodes = fSuperBlock.FreeInodes();
@@ -701,10 +755,45 @@ Volume::LoadSuperBlock()
 }
 
 
+void
+Volume::_ReloadCounts()
+{
+	MutexLocker locker(fLock);
+
+	status_t status = _ReloadSuperBlock();
+
+	// An error can leave a descriptor changed without WriteBlockGroup() having
+	// been called, so all of them are read again.
+	uint32 blockCount = ((uint64)fNumGroups + fGroupsPerBlock - 1)
+		/ fGroupsPerBlock;
+	for (uint32 i = 0; i < blockCount; i++) {
+		if (fGroupBlocks[i] == NULL)
+			continue;
+
+		CachedBlock cached(this);
+		const uint8* block = cached.SetTo(_GroupDescriptorBlock(i));
+		if (block != NULL)
+			memcpy(fGroupBlocks[i], block, fBlockSize);
+		else
+			status = B_IO_ERROR;
+	}
+
+	// If this failed, the counts in memory are wrong and must not be written.
+	// The next transaction tries this again.
+	if (status != B_OK && !fCountsInvalid)
+		FATAL("Failed to reload the free counts, refusing to change them!\n");
+	fCountsInvalid = status != B_OK;
+}
+
+
 status_t
 Volume::WriteSuperBlock(Transaction& transaction)
 {
 	TRACE("Volume::WriteSuperBlock()\n");
+	if (fCountsInvalid)
+		return B_IO_ERROR;
+
+	fReloadOnAbort = true;
 	fSuperBlock.SetFreeBlocks(fFreeBlocks, Has64bitFeature());
 	fSuperBlock.SetFreeInodes(fFreeInodes);
 	// TODO: Rest of fields that can be modified
@@ -775,7 +864,20 @@ status_t
 Volume::Sync()
 {
 	TRACE("Volume::Sync()\n");
-	return fJournal->Uninit();
+	status_t status = fJournal->FlushLogAndBlocks();
+
+	// fs_unmount() stops if this fails, even if the unmount is forced. Only
+	// report the first failure in a row, or a volume whose device is gone could
+	// never be unmounted.
+	bool failedBefore = fSyncFailed;
+	fSyncFailed = status != B_OK;
+	if (status != B_OK) {
+		FATAL("Volume::Sync(): failed: %s\n", strerror(status));
+		if (failedBefore)
+			return B_OK;
+	}
+
+	return status;
 }
 
 
@@ -804,19 +906,27 @@ Volume::Identify(int fd, ext2_super_block* superBlock)
 }
 
 
+/*!	Called by the journal at the start of every transaction. If the counts could
+	not be read after an earlier one failed, try that again.
+*/
 void
-Volume::TransactionDone(bool success)
+Volume::TransactionStarted()
 {
-	if (!success) {
-		status_t status = LoadSuperBlock();
-		if (status != B_OK)
-			panic("Failed to reload ext2 superblock.\n");
-	}
+	if (fCountsInvalid)
+		_ReloadCounts();
 }
 
 
+/*!	Called by the journal at the end of every transaction. If it failed, its
+	changes were already undone in the block cache: read the copies of the super
+	block and the group descriptors again, unless nothing was changed there.
+*/
 void
-Volume::RemovedFromTransaction()
+Volume::TransactionDone(bool success)
 {
-	// TODO: Does it make a difference?
+	bool reload = !success && (fReloadOnAbort || fCountsInvalid);
+	fReloadOnAbort = false;
+
+	if (reload)
+		_ReloadCounts();
 }

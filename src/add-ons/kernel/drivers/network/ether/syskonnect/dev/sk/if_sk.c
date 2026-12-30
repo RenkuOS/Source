@@ -261,7 +261,16 @@ static int sysctl_int_range(SYSCTL_HANDLER_ARGS, int low, int high);
 static int sysctl_hw_sk_int_mod(SYSCTL_HANDLER_ARGS);
 
 /* Tunables. */
+#ifdef __HAIKU__
+/*
+ * The network stack asks for the largest MTU a device can do, but uses 1500.
+ * Jumbo buffers are not contiguous in memory here, so each packet, however
+ * small, would cost a copy of all 9 KB from a bounce buffer.
+ */
+static int jumbo_disable = 1;
+#else
 static int jumbo_disable = 0;
+#endif
 TUNABLE_INT("hw.skc.jumbo_disable", &jumbo_disable);
  
 #ifdef __HAIKU__
@@ -3048,7 +3057,7 @@ sk_intr(void *xsc)
 			    SK_RXBMU_CLR_IRQ_EOF|SK_RXBMU_RX_START);
 		}
 		if (status & SK_ISR_RX2_EOF) {
-			if (if_getflags(ifp1) > SK_MAX_FRAMELEN)
+			if (if_getmtu(ifp1) > SK_MAX_FRAMELEN)
 				sk_jumbo_rxeof(sc_if1);
 			else
 				sk_rxeof(sc_if1);

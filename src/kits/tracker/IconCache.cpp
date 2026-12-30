@@ -1508,7 +1508,14 @@ SharedIconCache::AddItem(const char* fileType, const char* appSignature)
 	if (fileType == NULL)
 		fileType = B_FILE_MIMETYPE;
 
-	SharedCacheEntry* entry = new SharedCacheEntry(fileType, appSignature);
+	// A second entry under the same key would hide the first, which would
+	// keep its icons until Tracker quits: that happened at every change of
+	// the icon size, as the interface scale changed.
+	SharedCacheEntry* entry = FindItem(fileType, appSignature);
+	if (entry != NULL)
+		return entry;
+
+	entry = new SharedCacheEntry(fileType, appSignature);
 	if (fHashTable.Insert(entry) == B_OK)
 		return entry;
 
@@ -1788,7 +1795,14 @@ NodeIconCache::FindItem(const node_ref* node) const
 NodeCacheEntry*
 NodeIconCache::AddItem(const node_ref* node, bool permanent)
 {
-	NodeCacheEntry* entry = new NodeCacheEntry(node, permanent);
+	// as in SharedIconCache::AddItem()
+	NodeCacheEntry* entry = FindItem(node);
+	if (entry != NULL) {
+		entry->fPermanent |= permanent;
+		return entry;
+	}
+
+	entry = new NodeCacheEntry(node, permanent);
 	if (fHashTable.Insert(entry) == B_OK)
 		return entry;
 

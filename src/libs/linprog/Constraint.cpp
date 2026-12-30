@@ -87,7 +87,7 @@ Constraint::LeftSide()
 
 /**
  * Sets the summands on the left side of the constraint.
- * The old summands are NOT deleted.
+ * The old summands are deleted if deleteOldSummands is true.
  *
  * @param summands	a BList containing the Summand objects that make up the new left side
  */
@@ -118,7 +118,8 @@ Constraint::SetLeftSide(SummandList* summands, bool deleteOldSummands)
 		return true;
 	}
 
-	// notify the solver
+	// notify the solver; oldSummands owns copies of the old summands and
+	// deletes them when it goes out of scope
 	SummandList oldSummands;
 	if (fLeftSide != NULL)
 		oldSummands = *fLeftSide;
@@ -128,10 +129,6 @@ Constraint::SetLeftSide(SummandList* summands, bool deleteOldSummands)
 	if (fLS != NULL)
 		fLS->UpdateLeftSide(this, &oldSummands);
 
-	if (deleteOldSummands) {
-		for (int32 i = 0; i < oldSummands.CountItems(); i++)
-			delete oldSummands.ItemAt(i);
-	}
 	return true;
 }
 
@@ -372,7 +369,9 @@ Constraint::PrintToStream()
 Constraint::Constraint(LinearSpec* ls, SummandList* summands, OperatorType op,
 	double rightSide, double penaltyNeg, double penaltyPos)
 	:
-	fLS(ls),
+	// LinearSpec::AddConstraint() sets fLS and counts the references to the
+	// variables; setting it here made SetLeftSide() count them a second time
+	fLS(NULL),
 	fLeftSide(NULL),
 	fOp(op),
 	fRightSide(rightSide),

@@ -281,7 +281,6 @@ private:
 	std::string ErrorMessage(Err *err, const char *rule);
 
 	// Things that get done a lot :-)
-	void ThrowEndOfStreamError();
 	inline void ThrowOutOfMemError(ssize_t pos);
 	void ThrowUnexpectedTokenError(TokenType expected, const Token *found);
 	void ThrowUnexpectedTokenError(TokenType expected1, TokenType expected2, const Token *found);

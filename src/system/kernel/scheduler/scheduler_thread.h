@@ -40,6 +40,7 @@ public:
 	inline	int32		GetPriority() const	{ return fThread->priority; }
 	inline	Thread*		GetThread() const	{ return fThread; }
 	inline	CPUSet		GetCPUMask() const	{ return fThread->cpumask.And(gCPUEnabled); }
+	inline	bool		MayRunOn(int32 cpu) const;
 
 	inline	bool		IsRealTime() const;
 	inline	bool		IsIdle() const;
@@ -53,6 +54,7 @@ public:
 	inline	void		StopCPUTime();
 
 	inline	void		CancelPenalty();
+	inline	void		CreditSleep();
 	inline	bool		ShouldCancelPenalty() const;
 
 			bool		ChooseCoreAndCPU(CoreEntry*& targetCore,
@@ -160,6 +162,19 @@ ThreadData::_GetMinimalPriority() const
 
 	int32 priority = GetPriority() / kDivisor;
 	return std::max(std::min(priority, kMaximalPriority), kMinimalPriority);
+}
+
+
+/*!	Whether the thread's CPU mask allows \a cpu; a mask without any enabled
+	CPU allows all of them.
+*/
+inline bool
+ThreadData::MayRunOn(int32 cpu) const
+{
+	if (fThread->cpumask.IsEmpty())
+		return true;
+	CPUSet mask = GetCPUMask();
+	return mask.IsEmpty() || mask.GetBit(cpu);
 }
 
 
@@ -277,6 +292,19 @@ ThreadData::CancelPenalty()
 }
 
 
+inline void
+ThreadData::CreditSleep()
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	// The time a thread used is counted against its quantum across sleeps.
+	// Take the time it slept off again, so that only a thread that runs for
+	// longer than it sleeps uses up its quantum and is penalized.
+	bigtime_t slept = system_time() - fWentSleep;
+	fTimeUsed = std::max(bigtime_t(0), fTimeUsed - slept);
+}
+
+
 inline bool
 ThreadData::ShouldCancelPenalty() const
 {
@@ -372,7 +400,8 @@ ThreadData::GoesAway()
 
 	ASSERT(fReady);
 
-	if (!HasQuantumEnded(false, false)) {
+	// (HasQuantumEnded() also accounts the time used)
+	if (!HasQuantumEnded(false, false) && gSleeperPenalty) {
 		fAdditionalPenalty++;
 		_ComputeEffectivePriority();
 	}

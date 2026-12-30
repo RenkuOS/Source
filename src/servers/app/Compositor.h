@@ -78,7 +78,8 @@ public:
 			// frame: it wobbles until it has been let go and has come to rest.
 			// The wobbliness goes from 0 to 100.
 			void				StartWobble(Window* window, BPoint grab,
-									uint8 wobbliness);
+									uint8 wobbliness,
+									const BPoint* initialOrigin = NULL);
 			void				ReleaseWobble(Window* window);
 			// The window's zoom button has been clicked: once the application
 			// has zoomed it, it wobbles into its new frame.
@@ -127,7 +128,8 @@ private:
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
-			void				_WaitForFrame();
+			bool				_WaitForFrame(bigtime_t timeout);
+			bigtime_t			_RefreshInterval();
 			void				_CompositeDamage(BRegion* present = NULL);
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
@@ -167,7 +169,7 @@ private:
 			void				_WobbleMesh(const Wobble* wobble,
 									BPoint* points, int32& columns,
 									int32& rows) const;
-			void				_InitWobble(Wobble* wobble);
+			void				_InitWobble(Wobble* wobble, bigtime_t now);
 			void				_InitWobbleMasks(Wobble* wobble);
 			bool				_WobbleBufferMoved(const Wobble* wobble,
 									Window* window) const;
@@ -229,6 +231,13 @@ private:
 			volatile bool		fQuit;
 			bigtime_t			fNextFrame;
 			bool				fUsesRetrace;
+			// With the retrace: when the last one was seen, the time between
+			// two as measured, what a build takes, and how long a window may
+			// be left as it was while it draws again
+			bigtime_t			fLastRetrace;
+			bigtime_t			fMeasuredInterval;
+			bigtime_t			fBuildTime;
+			bigtime_t			fMaxHeld;
 			bool				fReportedPacing;
 
 			std::vector<Layer*>	fLayers;

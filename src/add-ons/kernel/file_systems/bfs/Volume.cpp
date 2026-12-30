@@ -300,7 +300,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	status_t status = fJournal->InitCheck();
 	if (status < B_OK) {
 		FATAL(("could not initialize journal: %s!\n", strerror(status)));
-		return status;
+		return _MountFailed(opener, status);
 	}
 
 	// replaying the log is the first thing we will do on this disk
@@ -318,7 +318,7 @@ Volume::Mount(const char* deviceName, uint32 flags)
 	status = fBlockAllocator.Initialize();
 	if (status != B_OK) {
 		FATAL(("could not initialize block bitmap allocator!\n"));
-		return status;
+		return _MountFailed(opener, status);
 	}
 
 	fRootNode = new(std::nothrow) Inode(this, ToVnode(Root()));
@@ -351,20 +351,44 @@ Volume::Mount(const char* deviceName, uint32 flags)
 		} else {
 			FATAL(("could not create root node: publish_vnode() failed!\n"));
 			delete fRootNode;
-			return status;
+			return _MountFailed(opener, status);
 		}
 	} else {
 		status = B_BAD_VALUE;
 		FATAL(("could not create root node!\n"));
-
-		// We need to wait for the block allocator to finish
-		fBlockAllocator.Uninitialize();
-		return status;
+		delete fRootNode;
+		return _MountFailed(opener, status);
 	}
 
 	// all went fine
 	opener.Keep();
 	return B_OK;
+}
+
+
+/*!	Cleans up when Mount() fails after it created the journal. This also
+	deletes the block cache \a opener created. Returns \a status.
+*/
+status_t
+Volume::_MountFailed(DeviceOpener& opener, status_t status)
+{
+	// We need to wait for the block allocator to finish
+	fBlockAllocator.Uninitialize();
+
+	// It may have repaired the block bitmap. If that is not in the log yet,
+	// don't write it to a volume that is refused.
+	fJournal->AbortUnwrittenChanges();
+
+	// This also stops the log flusher thread
+	fJournal->Uninit();
+
+	opener.RemoveCache(false);
+
+	// The block cache may have notified the journal until now
+	delete fJournal;
+	fJournal = NULL;
+
+	return status;
 }
 
 
@@ -376,12 +400,16 @@ Volume::Unmount()
 	fBlockAllocator.Uninitialize();
 
 	// This will also flush the log & all blocks to disk
-	delete fJournal;
-	fJournal = NULL;
+	fJournal->Uninit();
 
 	delete fIndicesNode;
 
 	block_cache_delete(fBlockCache, !IsReadOnly());
+
+	// The block cache may have notified the journal until now
+	delete fJournal;
+	fJournal = NULL;
+
 	close(fDevice);
 
 	return B_OK;

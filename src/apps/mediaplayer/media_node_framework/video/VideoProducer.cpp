@@ -16,6 +16,7 @@
 #include <Buffer.h>
 #include <BufferGroup.h>
 #include <TimeSource.h>
+#include <VideoOverlayIO.h>
 
 #include "NodeManager.h"
 #include "VideoSupplier.h"
@@ -51,6 +52,8 @@ VideoProducer::VideoProducer(BMediaAddOn* addon, const char* name,
 	  fUsedBufferGroup(NULL),
 	  fThread(-1),
 	  fFrameSync(-1),
+	  fFrameSyncLock("frame sync"),
+	  fRedrawRequested(0),
 	  fFrame(0),
 	  fFrameBase(0),
 	  fPerformanceTimeBase(0),
@@ -86,6 +89,16 @@ VideoProducer::AddOn(int32* _internalId) const
 	if (_internalId)
 		*_internalId = fInternalID;
 	return fAddOn;
+}
+
+
+void
+VideoProducer::RequestFrameRedraw()
+{
+	BAutolock _(fFrameSyncLock);
+	atomic_set(&fRedrawRequested, 1);
+	if (fRunning && fFrameSync >= 0)
+		release_sem(fFrameSync);
 }
 
 
@@ -566,19 +579,23 @@ VideoProducer::_HandleStart(bigtime_t performanceTime)
 	fFrameBase = 0;
 	fPerformanceTimeBase = performanceTime;
 
-	fFrameSync = create_sem(0, "frame synchronization");
-	if (fFrameSync < B_OK)
+	sem_id sem = create_sem(0, "frame synchronization");
+	if (sem < B_OK)
 		return;
 
 	fThread = spawn_thread(_FrameGeneratorThreadEntry, "frame generator",
 		B_NORMAL_PRIORITY, this);
 	if (fThread < B_OK) {
-		delete_sem(fFrameSync);
+		delete_sem(sem);
 		return;
 	}
 
+	{
+		BAutolock _(fFrameSyncLock);
+		fFrameSync = sem;
+		fRunning = true;
+	}
 	resume_thread(fThread);
-	fRunning = true;
 	return;
 }
 
@@ -593,10 +610,16 @@ VideoProducer::_HandleStop()
 		return;
 	}
 
-	delete_sem(fFrameSync);
+	sem_id sem = -1;
+	{
+		BAutolock _(fFrameSyncLock);
+		sem = fFrameSync;
+		fFrameSync = -1;
+		fRunning = false;
+	}
+	if (sem >= 0)
+		delete_sem(sem);
 	wait_for_thread(fThread, &fThread);
-
-	fRunning = false;
 }
 
 
@@ -691,6 +714,9 @@ VideoProducer::_FrameGeneratorThread()
 		TRACE("_FrameGeneratorThread: waiting (%lld)...\n", waitUntil);
 		// wait until...
 		err = acquire_sem_etc(fFrameSync, 1, B_ABSOLUTE_TIMEOUT, waitUntil);
+		bool redrawRequested = (atomic_get_and_set(&fRedrawRequested, 0) != 0);
+		if (err == B_OK && redrawRequested)
+			err = B_TIMED_OUT;
 		// The only acceptable responses are B_OK and B_TIMED_OUT. Everything
 		// else means the thread should quit. Deleting the semaphore, as in
 		// VideoProducer::_HandleStop(), will trigger this behavior.
@@ -700,6 +726,8 @@ VideoProducer::_FrameGeneratorThread()
 				break;
 			case B_TIMED_OUT:
 				TRACE("_FrameGeneratorThread: timed out => event\n");
+				if (redrawRequested)
+					forceSendingBuffer = true;
 				// Catch the cases in which the node manager could not be
 				// locked and we therefore have no valid data to work with,
 				// or the producer is not running or enabled.
@@ -757,10 +785,37 @@ VideoProducer::_FrameGeneratorThread()
 					// Fill in a frame
 					TRACE("_FrameGeneratorThread: frame: %lld, "
 						"playlistFrame: %lld\n", fFrame, playlistFrame);
+					renku_video_overlay_io overlayIo;
+					memset(&overlayIo, 0, sizeof(overlayIo));
+					overlayIo.magic = RENKU_VIDEO_OVERLAY_MAGIC;
+					overlayIo.req_flags = RENKU_VIDEO_OVERLAY_REQ_EXPORT_SCANOUT;
+					if (redrawRequested) {
+						overlayIo.req_flags |= RENKU_VIDEO_OVERLAY_REQ_FORCE_DECODE;
+					} else if (!forceSendingBuffer
+						&& fManager->IsModeBVideoZeroCopyActive()) {
+						overlayIo.req_flags
+							|= RENKU_VIDEO_OVERLAY_REQ_SKIP_CPU_COPY;
+					}
+					overlayIo.in_release_count = fManager->TakeRetiredModeBTokens(
+						overlayIo.in_release_tokens,
+						(uint32)RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS);
 					bool wasCached = false;
 					err = fSupplier->FillBuffer(playlistFrame,
 						buffer->Data(), fConnectedFormat, forceSendingBuffer,
-						wasCached);
+						wasCached, &overlayIo);
+					for (uint32 i = 0; i < overlayIo.in_release_count
+						&& i < RENKU_VIDEO_OVERLAY_MAX_RELEASE_TOKENS; i++) {
+						fManager->RetireModeBToken(
+							overlayIo.in_release_tokens[i]);
+					}
+					overlayIo.in_release_count = 0;
+					renku_video_overlay_pack_reserved(
+						h->u.raw_video._reserved_,
+						(err == B_OK && !wasCached) ? &overlayIo : NULL);
+					if (err != B_OK && overlayIo.out_scanout_token != 0) {
+						fManager->RetireModeBToken(overlayIo.out_scanout_token);
+						overlayIo.out_scanout_token = 0;
+					}
 					if (err == B_TIMED_OUT) {
 						// Don't send the buffer if there was insufficient
 						// time for rendering, this will leave the last
@@ -783,6 +838,8 @@ VideoProducer::_FrameGeneratorThread()
 					// Send the buffer on down to the consumer
 					if (wasCached || ((err = SendBuffer(buffer, fOutput.source,
 							fOutput.destination)) != B_OK)) {
+						if (overlayIo.out_scanout_token != 0)
+							fManager->RetireModeBToken(overlayIo.out_scanout_token);
 						// If there is a problem sending the buffer,
 						// or if we don't send the buffer because its
 						// contents are the same as the last one,
@@ -802,8 +859,9 @@ VideoProducer::_FrameGeneratorThread()
 					// playing.
 					if (err == B_OK)
 						forceSendingBuffer = false;
-					// next frame
-					fFrame++;
+					// next frame (unless this was an in-place redraw)
+					if (!redrawRequested || playingDirection != 0)
+						fFrame++;
 					droppedFrames = 0;
 				} else {
 					TRACE("_FrameGeneratorThread: not playing\n");

@@ -94,6 +94,14 @@ BArchiveManager::BArchiveManager(const BArchiver* creator)
 
 BArchiveManager::~BArchiveManager()
 {
+	// The top-level archive belongs to the caller: don't let fTokenMap
+	// delete it. ArchiverLeaving() only takes care of that on success.
+	for (TokenMap::iterator it = fTokenMap.begin(); it != fTokenMap.end();
+			it++) {
+		if (it->second.archive == fTopLevelArchive)
+			it->second.archive = NULL;
+	}
+
 	fTopLevelArchive->AddBool(kManagedField, true);
 }
 
@@ -138,6 +146,12 @@ BArchiveManager::ArchiveObject(BArchivable* archivable,
 	}
 
 	if (err != B_OK) {
+		// Objects that archivable archived before failing took the tokens
+		// after its own. Dropping it leaves a hole, and the next object
+		// would get a token that is in use: the whole archive is broken.
+		if (info.token != (int32)fTokenMap.size() - 1 && fError == B_OK)
+			fError = err;
+
 		fTokenMap.erase(archivable);
 			// info.archive gets deleted here
 		_token = NULL_TOKEN;
@@ -168,9 +182,11 @@ BArchiveManager::ArchiverLeaving(const BArchiver* archiver, status_t err)
 		// first, we must sort the objects into the order they were archived in
 		typedef std::pair<BMessage*, const BArchivable*> ArchivePair;
 		BStackOrHeapArray<ArchivePair, 64> pairs(fTokenMap.size());
+		if (!pairs.IsValid())
+			fError = B_NO_MEMORY;
 
 		for(TokenMap::iterator it = fTokenMap.begin(), end = fTokenMap.end();
-				it != end; it++) {
+				it != end && fError == B_OK; it++) {
 			ArchiveInfo& info = it->second;
 			pairs[info.token].first = info.archive;
 			pairs[info.token].second = it->first;
@@ -181,7 +197,7 @@ BArchiveManager::ArchiverLeaving(const BArchiver* archiver, status_t err)
 		}
 
 		int32 count = fTokenMap.size();
-		for (int32 i = 0; i < count; i++) {
+		for (int32 i = 0; i < count && fError == B_OK; i++) {
 			const ArchivePair& pair = pairs[i];
 			fError = pair.second->AllArchived(pair.first);
 
@@ -251,6 +267,7 @@ BUnarchiveManager::BUnarchiveManager(BMessage* archive)
 	fObjectCount(0),
 	fTokenInProgress(0),
 	fRefCount(0),
+	fNestingDepth(0),
 	fError(B_OK)
 {
 	archive->GetInfo(kArchivableField, NULL, &fObjectCount);
@@ -292,10 +309,20 @@ BUnarchiveManager::GetArchivableForToken(int32 token,
 	status_t err = B_OK;
 	ArchiveInfo& info = fObjects[token];
 	if (!info.archivable) {
-		if (fRefCount > 0) {
+		if (fRefCount > 0 && fNestingDepth >= kMaxNestingDepth) {
+			// Each object instantiates the ones it refers to from its
+			// constructor, one level deeper on the stack: a long enough
+			// chain of references would overflow it.
+			syslog(LOG_ERR, "Managed archive nests objects deeper than %d "
+				"levels", kMaxNestingDepth);
+			fError = B_BAD_DATA;
+			err = B_BAD_DATA;
+		} else if (fRefCount > 0) {
+			fNestingDepth++;
 			fTokenInProgress = token;
 			if(!instantiate_object(&info.archive))
 				err = B_ERROR;
+			fNestingDepth--;
 		} else {
 			syslog(LOG_ERR, "Object requested from AllUnarchived()"
 				" was not previously instantiated");

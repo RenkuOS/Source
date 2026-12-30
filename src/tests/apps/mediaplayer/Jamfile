@@ -2,11 +2,17 @@ SubDir HAIKU_TOP src tests apps mediaplayer ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
+UsePrivateHeaders media ;
+
 SubDirHdrs [ FDirName $(HAIKU_TOP) src apps mediaplayer ] ;
 SubDirHdrs [ FDirName $(HAIKU_TOP) src apps mediaplayer support ] ;
 
 # Let Jam know where to find some of our source files
 SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src apps mediaplayer support ] ;
+
+SimpleTest video_overlay_modeb_test
+	: video_overlay_modeb_test.c
+;
 
 UnitTestLib libmediaplayertest.so
 	: MediaPlayerTestAddon.cpp

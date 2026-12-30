@@ -422,6 +422,17 @@ BLooper::RemoveHandler(BHandler* handler)
 		if (handler == fPreferred)
 			fPreferred = NULL;
 
+		// Handlers that passed messages on to the removed one pass them on
+		// to its next handler now, so that none keeps pointing at it.
+		BHandler* next = handler->NextHandler();
+		if (next == handler)
+			next = NULL;
+		for (int32 i = 0; i < fHandlers.CountItems(); i++) {
+			BHandler* other = (BHandler*)fHandlers.ItemAtFast(i);
+			if (other->NextHandler() == handler)
+				other->SetNextHandler(other != next ? next : NULL);
+		}
+
 		handler->SetNextHandler(NULL);
 		handler->SetLooper(NULL);
 		return true;
@@ -558,6 +569,12 @@ BLooper::Quit()
 		// disappears before we get to the wait_for_thread() below
 		thread_id thread = Thread();
 
+		// Once we unlock, the looper may quit and delete itself before we
+		// get to post the _QUIT_ message (a B_QUIT_REQUESTED in the queue),
+		// so take the messenger while we still hold the lock, and don't
+		// touch "this" after unlocking.
+		BMessenger messenger(this);
+
 		// We need to unlock here. Otherwise the looper thread can't
 		// dispatch the _QUIT_ message we're going to post.
 		UnlockFully();
@@ -567,7 +584,7 @@ BLooper::Quit()
 		// we put this in the queue, and when it shows up, we'll call Quit()
 		// from our own thread.
 		// QuitRequested() will not be called in this case.
-		PostMessage(_QUIT_);
+		messenger.SendMessage(_QUIT_);
 
 		// We have to wait until the looper is done processing any remaining
 		// messages.

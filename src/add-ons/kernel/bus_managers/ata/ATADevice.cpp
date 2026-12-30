@@ -642,6 +642,19 @@ status_t
 ATADevice::ExecuteReadWrite(ATARequest *request, uint64 address,
 	uint32 sectorCount)
 {
+	// DMA and PIO both follow the S/G list: it has to hold every sector, or
+	// the controller would be left with no or old entries to transfer with
+	if ((uint64)sectorCount * fBlockSize > request->CCB()->data_length) {
+		// not TRACE_ERROR: a program could fill the syslog with raw commands
+		TRACE("transfer of %" B_PRIu32 " sectors does not fit the %"
+			B_PRIu32 " byte buffer\n", sectorCount,
+			request->CCB()->data_length);
+		request->CCB()->data_resid = request->CCB()->data_length;
+			// nothing was transferred; data_resid is only an int32
+		request->SetStatus(SCSI_DATA_RUN_ERR);
+		return B_BAD_VALUE;
+	}
+
 	request->SetUseDMA(fUseDMA && fChannel->PrepareDMA(request) == B_OK);
 	if (!request->UseDMA())
 		request->PrepareSGInfo();

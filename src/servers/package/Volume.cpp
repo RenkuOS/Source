@@ -160,7 +160,8 @@ Volume::Volume(BLooper* looper)
 	fPackagesToBeActivated(),
 	fPackagesToBeDeactivated(),
 	fLocationInfoReply(B_MESSAGE_GET_INSTALLATION_LOCATION_INFO_REPLY),
-	fPendingPackageJobCount(0)
+	fPendingPackageJobCount(0),
+	fFirstBootTransaction(NULL)
 {
 	looper->AddHandler(this);
 }
@@ -175,6 +176,7 @@ Volume::~Volume()
 
 	delete[] fPackagesDirectories;
 	delete fPackageFileManager;
+	delete fFirstBootTransaction;
 }
 
 
@@ -399,6 +401,13 @@ Volume::InitPackages(Listener* listener)
 			}
 			transaction.SetFirstBootProcessing(true);
 
+			// Keep it here, since the flag can't be trusted in a request.
+			delete fFirstBootTransaction;
+			fFirstBootTransaction
+				= new(std::nothrow) BActivationTransaction(transaction);
+			if (fFirstBootTransaction == NULL)
+				RETURN_ERROR(B_NO_MEMORY);
+
 			// Queue up the transaction as a BMessage for processing a bit
 			// later, once the package daemon has finished initialising.
 			BMessage commitMessage(B_MESSAGE_COMMIT_TRANSACTION);
@@ -611,7 +620,20 @@ Volume::HandleCommitTransactionRequest(BMessage* message)
 {
 	BCommitTransactionResult result;
 	PackageSet dummy;
-	_CommitTransaction(message, NULL, dummy, dummy, result);
+
+	// Only the first boot processing InitPackages() queued is done: any
+	// other team could send a request asking for it.
+	ObjectDeleter<BActivationTransaction> firstBootTransaction;
+	if (message->GetBool("first boot processing", false)) {
+		firstBootTransaction.SetTo(fFirstBootTransaction);
+		fFirstBootTransaction = NULL;
+	}
+
+	if (firstBootTransaction.IsSet()) {
+		_CommitTransaction(NULL, firstBootTransaction.Get(), dummy, dummy,
+			result);
+	} else
+		_CommitTransaction(message, NULL, dummy, dummy, result);
 
 	BMessage reply(B_MESSAGE_COMMIT_TRANSACTION_REPLY);
 	status_t error = result.AddToMessage(reply);

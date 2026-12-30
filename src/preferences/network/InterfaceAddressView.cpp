@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include <arpa/inet.h>
+#include <net/if.h>
 
 #include <Alert.h>
 #include <Button.h>
@@ -49,7 +50,8 @@ valid_address_text(int family, const char* text, BNetworkAddress* result)
 		return false;
 
 	BNetworkAddress address;
-	if (address.SetTo(family, string.String(), (char*)NULL,
+	if (!IPAddressControl::IsValidAddress(family, string.String())
+		|| address.SetTo(family, string.String(), (char*)NULL,
 			B_NO_ADDRESS_RESOLUTION) != B_OK || address.IsEmpty())
 		return false;
 
@@ -199,7 +201,9 @@ InterfaceAddressView::MessageReceived(BMessage* message)
 				break;
 
 			_SetModeField(message->what);
-			if (message->what != kModeStatic)
+			if (message->what == kModeStatic)
+				fAddressField->MakeFocus(true);
+			else
 				_UpdateSettings();
 			break;
 
@@ -219,7 +223,11 @@ InterfaceAddressView::MessageReceived(BMessage* message)
 status_t
 InterfaceAddressView::Revert()
 {
-	return fSettings.AddInterface(fOriginalSettings);
+	status_t status = fSettings.AddInterface(fOriginalSettings);
+
+	// Give up what has been entered, but not saved
+	_UpdateFields();
+	return status;
 }
 
 
@@ -240,7 +248,8 @@ InterfaceAddressView::ConfigurationUpdated(const BMessage& message)
 	if (interface == NULL || strcmp(interface, fInterface.Name()) != 0)
 		return;
 
-	_UpdateFields();
+	if (!_HasUnsavedEdits())
+		_UpdateFields();
 }
 
 
@@ -284,6 +293,7 @@ InterfaceAddressView::_UpdateFields()
 	if (!autoConfigure && (index < 0 || status != B_OK
 			|| address.Address().IsEmpty())) {
 		_SetModeField(kModeDisabled);
+		_RememberFields();
 		return;
 	}
 
@@ -310,6 +320,8 @@ InterfaceAddressView::_UpdateFields()
 		} else
 			fGatewayField->SetText(NULL);
 	}
+
+	_RememberFields();
 }
 
 
@@ -326,10 +338,33 @@ InterfaceAddressView::_SetModeField(uint32 mode)
 		fAddressField->SetText(NULL);
 		fNetmaskField->SetText(NULL);
 		fGatewayField->SetText(NULL);
-	} else if (mode == kModeStatic)
-		fAddressField->MakeFocus(true);
+	}
 
 	fLastMode = mode;
+}
+
+
+/*!	Returns whether the user has entered something that hasn't been saved yet.
+	This is only possible in static mode, as the other modes are saved at once.
+*/
+bool
+InterfaceAddressView::_HasUnsavedEdits() const
+{
+	return fLastMode == kModeStatic
+		&& (fKnownMode != kModeStatic
+			|| fKnownAddress != fAddressField->Text()
+			|| fKnownNetmask != fNetmaskField->Text()
+			|| fKnownGateway != fGatewayField->Text());
+}
+
+
+void
+InterfaceAddressView::_RememberFields()
+{
+	fKnownMode = fLastMode;
+	fKnownAddress = fAddressField->Text();
+	fKnownNetmask = fNetmaskField->Text();
+	fKnownGateway = fGatewayField->Text();
 }
 
 
@@ -351,6 +386,17 @@ InterfaceAddressView::_UpdateSettings()
 
 	settings.SetName(fInterface.Name());
 
+	// If no settings were saved for this interface yet, preserve the default
+	// automatic configuration for the sibling address family so changing one
+	// family (e.g. disabling IPv6) does not silently disable the other.
+	if (settings.CountAddresses() == 0
+		&& (fFamily == AF_INET || fFamily == AF_INET6)) {
+		BNetworkInterfaceAddressSettings siblingAddress;
+		siblingAddress.SetFamily(fFamily == AF_INET ? AF_INET6 : AF_INET);
+		siblingAddress.SetAutoConfigure(true);
+		settings.AddAddress(siblingAddress);
+	}
+
 	// Remove previous address for family
 
 	int32 index = settings.FindFirstAddress(fFamily);
@@ -365,7 +411,13 @@ InterfaceAddressView::_UpdateSettings()
 		settings.AddAddress(address);
 	}
 
-	interface.MakeEmpty();
+	// Only replace the addresses, as BNetworkInterfaceSettings does not know
+	// everything that can be saved for an interface.
+	interface.RemoveName("address");
+
+	// An interface that has been enabled again must not be taken down by this
+	if ((fInterface.Flags() & IFF_UP) != 0)
+		interface.RemoveName("disabled");
 
 	status_t status = settings.GetMessage(interface);
 	if (status == B_OK)
@@ -378,7 +430,10 @@ InterfaceAddressView::_UpdateSettings()
 		BAlert* alert = new BAlert(B_TRANSLATE("Network settings error"),
 			text.String(), B_TRANSLATE("OK"));
 		alert->Go(NULL);
+		return;
 	}
+
+	_RememberFields();
 }
 
 

@@ -22,6 +22,9 @@ public:
 			status_t		Init();
 			void			Uninit();
 
+			status_t		Suspend();
+			status_t		Resume();
+
 			void			ExecuteRequest(scsi_ccb *request);
 			uchar			AbortRequest(scsi_ccb *request);
 			uchar			TerminateRequest(scsi_ccb *request);

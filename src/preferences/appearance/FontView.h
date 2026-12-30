@@ -39,6 +39,8 @@ public:
 
 
 private:
+			void				_UpdateLabelColumn();
+
 			FontSelectionView*	fPlainView;
 			FontSelectionView*	fBoldView;
 			FontSelectionView*	fFixedView;

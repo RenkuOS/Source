@@ -12,6 +12,7 @@
 
 
 struct media_raw_video_format;
+struct renku_video_overlay_io;
 
 
 class VideoSupplier {
@@ -22,7 +23,8 @@ public:
 	virtual	const media_format&	Format() const = 0;
 	virtual	status_t			FillBuffer(int64 startFrame, void* buffer,
 									const media_raw_video_format& format,
-									bool forceGeneration, bool& wasCached) = 0;
+									bool forceGeneration, bool& wasCached,
+									renku_video_overlay_io* overlayInfo = NULL) = 0;
 
 	virtual	void				DeleteCaches();
 

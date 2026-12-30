@@ -371,6 +371,14 @@ virtual	void							SetDataToggle(bool toggle)
 		status_t						SubmitTransfer(Transfer *transfer);
 virtual	status_t						CancelQueuedTransfers(bool force);
 
+		// Set by the forced cancel of the pipe's teardown: from then on,
+		// no transfer may be queued. SubmitTransfer() checks it without a
+		// lock. Only xhci checks it again where it links a transfer, under
+		// the lock its cancel takes as well.
+		bool							IsClosing() const
+											{ return atomic_get(
+												(int32 *)&fClosing) != 0; }
+
 		void							SetControllerCookie(void *cookie)
 											{ fControllerCookie = cookie; }
 		void *							ControllerCookie() const
@@ -397,6 +405,7 @@ private:
 		uint8							fHubPort;
 		bool							fDataToggle;
 		void *							fControllerCookie;
+		int32							fClosing;
 };
 
 

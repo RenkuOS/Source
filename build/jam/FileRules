@@ -466,7 +466,16 @@ if $(HAIKU_NO_DOWNLOADS) = 1 {
 	actions DownloadLocatedFile1
 	{
 		source="$(2)"
-		wget $(WGET_RETRY_FLAGS) --timeout 30 -O "$(1)" $(URL) || exit 1
+		if [ -n "$(DOWNLOAD_KEEP_EXISTING:E)" ] && [ -f "$(1)" ]; then
+			exit 0
+		fi
+		wget $(WGET_RETRY_FLAGS) --timeout 30 -O "$(1)" $(URL) || {
+			if [ -n "$(DOWNLOAD_KEEP_EXISTING:E)" ]; then
+				echo "If the download folder was emptied, delete $source" \
+					"so the repository's prepare script runs again." >&2
+			fi
+			exit 1
+		}
 		touch "$(1)"
 		expected=
 		expected="$(SHA256)"

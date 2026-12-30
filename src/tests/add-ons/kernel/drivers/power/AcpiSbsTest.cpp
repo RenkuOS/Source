@@ -282,6 +282,13 @@ test_decode_state_and_scaling()
 	sbs_decode_battery_info(&raw, &info);
 	CHECK(info.state == 0 && info.current_rate == 0);
 
+	// Discharging status bit without a non-zero current reading must still
+	// report BATTERY_DISCHARGING (e.g. idle/transient zero-current poll).
+	raw.current = 0;
+	raw.battery_status = SBS_BSTAT_DISCHARGING;
+	sbs_decode_battery_info(&raw, &info);
+	CHECK(info.state == BATTERY_DISCHARGING && info.current_rate == 0);
+
 	raw.current = -32768;
 	raw.battery_status = SBS_BSTAT_DISCHARGING | SBS_BSTAT_TERM_DISCH;
 	sbs_decode_battery_info(&raw, &info);

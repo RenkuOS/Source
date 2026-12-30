@@ -151,7 +151,16 @@ static int nfedebug = 0;
 /* Tunables. */
 static int msi_disable = 0;
 static int msix_disable = 0;
+#ifdef __HAIKU__
+/*
+ * The network stack asks for the largest MTU a device can do, but uses 1500.
+ * Jumbo buffers are not contiguous in memory here, so each packet, however
+ * small, would cost a copy of all 9 KB from a bounce buffer.
+ */
+static int jumbo_disable = 1;
+#else
 static int jumbo_disable = 0;
+#endif
 TUNABLE_INT("hw.nfe.msi_disable", &msi_disable);
 TUNABLE_INT("hw.nfe.msix_disable", &msix_disable);
 TUNABLE_INT("hw.nfe.jumbo_disable", &jumbo_disable);

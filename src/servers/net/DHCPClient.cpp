@@ -32,6 +32,7 @@
 #include <MessageRunner.h>
 #include <Looper.h>
 
+#include "AutoconfigPolicy.h"
 #include "NetServer.h"
 
 
@@ -168,7 +169,8 @@ struct socket_timeout {
 	bigtime_t timeout; // in micro secs
 	uint8 tries;
 
-	bool Shift(int socket, bigtime_t stateMaxTime, const char* device);
+	bool Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+		const char* device);
 	void UpdateSocket(int socket) const;
 };
 
@@ -535,7 +537,8 @@ socket_timeout::UpdateSocket(int socket) const
 
 
 bool
-socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
+socket_timeout::Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+	const char* device)
 {
 	if (tries == UINT8_MAX)
 		return false;
@@ -546,8 +549,16 @@ socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
 		bigtime_t now = system_time();
 		if (stateMaxTime == -1 || stateMaxTime < now)
 			return false;
-		bigtime_t remaining = (stateMaxTime - now) / 2 + 1;
-		timeout = std::max(remaining, bigtime_t(AS_USECS(60)));
+		bigtime_t remaining = stateMaxTime - now;
+		if (renewing) {
+			// We still have an address: RFC 2131, section 4.4.5 asks for half
+			// of the remaining time, but at least 60 seconds.
+			timeout = std::max(remaining / 2 + 1, bigtime_t(AS_USECS(60)));
+		} else {
+			// Keep doubling (section 4.1), but start over when the time for
+			// this state is up.
+			timeout = std::min(timeout * 2, remaining + 1);
+		}
 	} else
 		timeout += timeout;
 
@@ -717,8 +728,6 @@ DHCPClient::_Negotiate()
 		return errno;
 	}
 
-	bigtime_t previousLeaseTime = fLeaseTime;
-
 	status_t status = B_OK;
 	while (state != BOUND && fNegotiateThread != -1) {
 		status = _StateTransition(socket, state);
@@ -727,20 +736,6 @@ DHCPClient::_Negotiate()
 	}
 
 	close(socket);
-
-	if (fLeaseTime == 0)
-		fLeaseTime = previousLeaseTime;
-	if (fLeaseTime == 0)
-		fLeaseTime = 60 * 1000000LL;
-
-	if (fRenewalTime == 0)
-		fRenewalTime = fLeaseTime / 2;
-	if (fRebindingTime == 0)
-		fRebindingTime = fLeaseTime * 7 / 8;
-	fLeaseTime += fRequestTime;
-	fRenewalTime += fRequestTime;
-	fRebindingTime += fRequestTime;
-	_RestartLease(fRenewalTime);
 
 	fStatus = status;
 	if (status != B_OK) {
@@ -754,6 +749,9 @@ DHCPClient::_Negotiate()
 	if (fNegotiateThread == -1)
 		return status;
 
+	dhcp_lease_times(fRequestTime, fLeaseTime, fRenewalTime, fRebindingTime);
+	_RestartLease(fRenewalTime);
+
 	// Do not wait for the replies: the server may be waiting for our looper
 	// to quit, and our looper waits for this thread.
 
@@ -761,10 +759,10 @@ DHCPClient::_Negotiate()
 	status = Target().SendMessage(&fConfiguration, this);
 
 	// configure resolver
-	fResolverConfiguration.AddString("device", Device());
-	fResolverConfiguration.AddString(kResolverFieldSource,
+	fResolverConfiguration.SetString("device", Device());
+	fResolverConfiguration.SetString(kResolverFieldSource,
 		kResolverSourceDHCPv4);
-	fResolverConfiguration.AddBool(kResolverFieldActive, true);
+	fResolverConfiguration.SetBool(kResolverFieldActive, true);
 	if (status == B_OK)
 		status = Target().SendMessage(&fResolverConfiguration, this);
 	return status;
@@ -810,13 +808,75 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message,
 		case RENEWING:
 		case REQUESTING:
 			if (type == DHCP_ACK) {
-				// TODO: we might want to configure the stuff, don't we?
-				BMessage address;
-				fResolverConfiguration.MakeEmpty();
-				_ParseOptions(*message, address, fResolverConfiguration,
-					receivedSize);
-					// TODO: currently, only lease time and DNS is updated this
-					// way
+				if (!is_valid_unicast_ipv4_address(
+						reinterpret_cast<const uint8*>(&message->your_address)))
+					return B_BAD_VALUE;
+
+				fAssignedAddress = message->your_address;
+
+				if (state == REBOOTING || state == REQUESTING) {
+					// Rebuild fConfiguration from the authoritative DHCP_ACK
+					// (essential in REBOOTING, which bypasses SELECTING, and
+					// restores gateway/subnet routes after link down/up).
+					fConfiguration.MakeEmpty();
+					fConfiguration.AddString("device", Device());
+					fConfiguration.AddBool("auto_configured", true);
+
+					BMessage address;
+					address.AddString("family", "inet");
+					address.AddString("address",
+						_AddressToString(fAssignedAddress));
+					fResolverConfiguration.MakeEmpty();
+					_ParseOptions(*message, address, fResolverConfiguration,
+						receivedSize);
+					fConfiguration.AddMessage("address", &address);
+				} else {
+					// On RENEWING/REBINDING, merge options from the renewal
+					// ACK into the existing configuration so servers that omit
+					// unchanged options (mask, gateway, DNS) do not wipe them.
+					BMessage renewalAddress;
+					BMessage renewalResolver;
+					_ParseOptions(*message, renewalAddress, renewalResolver,
+						receivedSize);
+
+					BMessage existingAddress;
+					if (fConfiguration.FindMessage("address",
+							&existingAddress) != B_OK) {
+						fConfiguration.MakeEmpty();
+						fConfiguration.AddString("device", Device());
+						fConfiguration.AddBool("auto_configured", true);
+						existingAddress.AddString("family", "inet");
+					}
+					existingAddress.SetString("address",
+						_AddressToString(fAssignedAddress));
+					const char* value;
+					if (renewalAddress.FindString("mask", &value) == B_OK)
+						existingAddress.SetString("mask", value);
+					if (renewalAddress.FindString("gateway", &value) == B_OK)
+						existingAddress.SetString("gateway", value);
+					if (renewalAddress.FindString("broadcast", &value) == B_OK)
+						existingAddress.SetString("broadcast", value);
+					fConfiguration.RemoveName("address");
+					fConfiguration.AddMessage("address", &existingAddress);
+
+					int32 nameserverCount;
+					if (renewalResolver.FindInt32("nameserver_count",
+							&nameserverCount) == B_OK && nameserverCount > 0) {
+						fResolverConfiguration.RemoveName("nameserver");
+						fResolverConfiguration.RemoveName("nameserver_count");
+						const char* nameserver;
+						for (int32 i = 0; renewalResolver.FindString(
+								"nameserver", i, &nameserver) == B_OK; i++) {
+							fResolverConfiguration.AddString("nameserver",
+								nameserver);
+						}
+						fResolverConfiguration.AddInt32("nameserver_count",
+							nameserverCount);
+					}
+					const char* domain;
+					if (renewalResolver.FindString("domain", &domain) == B_OK)
+						fResolverConfiguration.SetString("domain", domain);
+				}
 
 				// our address request has been acknowledged
 				state = BOUND;
@@ -841,9 +901,9 @@ DHCPClient::_GotMessage(dhcp_state& state, dhcp_message* message,
 status_t
 DHCPClient::_StateTransition(int socket, dhcp_state& state)
 {
-	if (state == INIT) {
-		// The local interface does not have an address yet, bind the socket
-		// to the device directly.
+	if (state == INIT || state == INIT_REBOOT) {
+		// The local interface may not have an address or routes yet, bind the
+		// socket to the device directly.
 		BNetworkDevice device(Device());
 		int index = device.Index();
 
@@ -944,6 +1004,13 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 	message_option option;
 	const uint8* data;
 	size_t size;
+
+	// These still hold the times of the previous lease. _Negotiate() sets the
+	// ones that the server leaves out.
+	fLeaseTime = 0;
+	fRenewalTime = 0;
+	fRebindingTime = 0;
+
 	while (message.NextOption(cookie, option, data, size, receivedSize)) {
 		// iterate through all options
 		switch (option) {
@@ -1150,32 +1217,33 @@ bool
 DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 	socket_timeout& timeout)
 {
-	bigtime_t stateMaxTime = -1;
+	DhcpPolicyState policyState = kDhcpStateInit;
+	switch (state) {
+		case INIT:			policyState = kDhcpStateInit; break;
+		case SELECTING:		policyState = kDhcpStateSelecting; break;
+		case INIT_REBOOT:	policyState = kDhcpStateInitReboot; break;
+		case REBOOTING:		policyState = kDhcpStateRebooting; break;
+		case REQUESTING:	policyState = kDhcpStateRequesting; break;
+		case BOUND:			policyState = kDhcpStateBound; break;
+		case RENEWING:		policyState = kDhcpStateRenewing; break;
+		case REBINDING:		policyState = kDhcpStateRebinding; break;
+	}
 
-	// Compute the date at which we must consider the DHCP negociation failed.
-	// This varies depending on the current state. In renewing and rebinding
-	// states, it is based on the lease expiration.
-	// We can stay for up to 1 minute in the selecting and requesting states
-	// (these correspond to sending DHCP_DISCOVER and DHCP_REQUEST,
-	// respectively).
-	// All other states time out immediately after a single try.
-	// If this timeout expires, the DHCP negociation is aborted and starts
-	// over. As long as the timeout is not expired, we repeat the message with
-	// increasing delays (the delay is computed in timeout.shift below, and is
-	// at most equal to the timeout, but usually much shorter).
-	if (state == RENEWING)
-		stateMaxTime = fRebindingTime;
-	else if (state == REBINDING)
-		stateMaxTime = fLeaseTime;
-	else if (state == SELECTING || state == REQUESTING)
-		stateMaxTime = fRequestTime + AS_USECS(MAX_TIMEOUT);
+	bigtime_t stateMaxTime = dhcp_state_max_time(policyState, fRequestTime,
+		fRebindingTime, fLeaseTime);
 
 	if (system_time() > stateMaxTime) {
-		state = state == REBINDING ? INIT : REBINDING;
+		if (dhcp_rebooting_timed_out_next_state(policyState) == kDhcpStateInit) {
+			fAssignedAddress = 0;
+			state = INIT;
+		} else {
+			state = REBINDING;
+		}
 		return false;
 	}
 
-	return timeout.Shift(socket, stateMaxTime, Device());
+	return timeout.Shift(socket, stateMaxTime,
+		state == RENEWING || state == REBINDING, Device());
 }
 
 

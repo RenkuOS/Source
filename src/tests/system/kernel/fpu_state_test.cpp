@@ -28,11 +28,12 @@
 	between 0 and non-zero, so only the kernel's signal frame can bring them
 	back.
 
-	On x86_64 the syscall steps keep MXCSR and the x87 control word at their
-	initial values: the kernel gives userland the initial FPU state, those
-	included, after a syscall on CPUs with AVX-512 (CLEAR_FPU_STATE becomes
-	an XRSTOR of it), and to a fork child and the return from a signal
-	handler that ran on the way out of a syscall.
+	On x86_64 the syscall steps, fork() and a signal handled on the way out
+	of a syscall keep MXCSR and the x87 control word: both are callee-saved.
+	A program started by exec() starts with the defaults (0x37f and 0x1f80),
+	even when the program that called exec() had changed them: the child of
+	fork() sets non-default values and exec()s this program with
+	--exec-check, which checks them.
 */
 
 
@@ -79,7 +80,6 @@ struct fp_state {
 };
 
 static const int kVectorWords = 64;
-static const bool kSyscallsResetControl = false;
 
 #define FP_REGISTERS(op, base) \
 	"	" op " {v0.2d-v3.2d}, [" base "], #64\n" \
@@ -179,7 +179,6 @@ struct fp_state {
 };
 
 static const int kVectorWords = 32;
-static const bool kSyscallsResetControl = true;
 
 #define FP_LOAD(base) \
 	".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n" \
@@ -310,13 +309,13 @@ fail(const char* format, ...)
 
 
 static void
-make_pattern(fp_state& state, int32 thread, uint32 counter, bool syscall)
+make_pattern(fp_state& state, int32 thread, uint32 counter)
 {
 	for (int i = 0; i < kVectorWords; i++)
 		state.v[i] = (uint64)(thread + 1) << 56 | (uint64)counter << 8 | i;
 
 	uint32 rounding = 0;
-	if (thread % 2 == 1 && !(syscall && kSyscallsResetControl))
+	if (thread % 2 == 1)
 		rounding = 1 + counter % 3;
 	set_status_control(state, counter * 0x9e3779b9, rounding);
 }
@@ -357,7 +356,7 @@ signal_handler(int signal)
 
 	fp_state junk;
 	fp_state out;
-	make_pattern(junk, 0x7e, (uint32)system_time(), false);
+	make_pattern(junk, 0x7e, (uint32)system_time());
 	// Rounding 0 every other time: on arm64 the return from the handler is
 	// then a syscall entered with FPCR 0, for which the kernel may save and
 	// restore less, yet it must restore the whole signal frame.
@@ -433,7 +432,7 @@ worker(void* data)
 			args[1] = (uintptr_t)pages;
 		}
 
-		make_pattern(in, index, ++counter, step != STEP_SPIN);
+		make_pattern(in, index, ++counter);
 		memset(&out, 0, sizeof(out));
 		intptr_t result = fp_call(&in, &out, steps[step].function, args);
 
@@ -475,9 +474,83 @@ worker(void* data)
 }
 
 
+#if defined(__x86_64__)
+
+static const char* sSelf;
+
+/*!	The image started by exec(): it must see the default control words, not
+	the ones the program that called exec() had set.
+*/
+static int
+check_exec_defaults()
+{
+	uint32 mxcsr;
+	uint16 fcw;
+	asm volatile("stmxcsr %0" : "=m" (mxcsr));
+	asm volatile("fnstcw %0" : "=m" (fcw));
+	if (mxcsr != 0x1f80 || fcw != 0x037f) {
+		fail("exec: MXCSR %#x, x87 control word %#x, expected "
+			"0x1f80 and 0x37f", mxcsr, fcw);
+		return 1;
+	}
+	return 0;
+}
+
+
+/*!	fork() and exec() this program with --exec-check. The child sets a
+	non-default rounding mode and unmasks the divide-by-zero exception
+	before exec(), so inheriting them would be visible.
+*/
+static bool
+check_exec()
+{
+	if (strchr(sSelf, '/') == NULL) {
+		printf("exec: skipped; start the test with a path to include this check\n");
+		return false;
+	}
+
+	pid_t child = fork();
+	if (child < 0) {
+		fail("exec: fork: %s", strerror(errno));
+		return false;
+	}
+	if (child == 0) {
+		const uint32 mxcsr = (0x1f80 | 3 << 13) & ~(uint32)0x200;
+			// round toward zero, divide-by-zero unmasked
+		const uint16 fcw = (0x037f | 3 << 10) & ~(uint16)0x4;
+		asm volatile("ldmxcsr %0" : : "m" (mxcsr));
+		asm volatile("fldcw %0" : : "m" (fcw));
+
+		char* const args[] = { (char*)sSelf, (char*)"--exec-check", NULL };
+		execv(sSelf, args);
+		fail("exec: execv %s: %s", sSelf, strerror(errno));
+		_exit(2);
+	}
+
+	int status = 0;
+	pid_t waited;
+	do {
+		waited = waitpid(child, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fail("exec: the exec()ed child failed (status %#x)", status);
+		return false;
+	}
+	return true;
+}
+
+#endif
+
+
 int
 main(int argc, char** argv)
 {
+#if defined(__x86_64__)
+	sSelf = argv[0];
+	if (argc > 1 && strcmp(argv[1], "--exec-check") == 0)
+		return check_exec_defaults();
+#endif
+
 	int seconds = argc > 1 ? atoi(argv[1]) : 5;
 	int threadCount = argc > 2 ? atoi(argv[2]) : 8;
 	if (seconds <= 0 || threadCount <= 0 || threadCount > 64) {
@@ -519,6 +592,11 @@ main(int argc, char** argv)
 		status_t exitValue;
 		wait_for_thread(workers[i], &exitValue);
 	}
+
+#if defined(__x86_64__)
+	if (sFailed == 0 && check_exec())
+		printf("%-22s %8d\n", "fork and exec", 1);
+#endif
 
 	for (int i = 0; i < kStepCount; i++)
 		printf("%-22s %8" B_PRId64 "\n", kStepNames[i], sStepCounts[i]);

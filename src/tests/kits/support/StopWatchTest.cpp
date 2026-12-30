@@ -5,10 +5,17 @@
  */
 
 
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <unistd.h>
 
+#include <SupportDefs.h>
+
+// The test needs a time longer than it can wait for
+#define private public
 #include <StopWatch.h>
+#undef private
 
 #include <TestSuiteAddon.h>
 #include <cppunit/TestFixture.h>
@@ -27,6 +34,7 @@ class StopWatchTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(LapWhenSuspended_ReturnsZero);
 	CPPUNIT_TEST(ResetAfterRunning_ClearsElapsedTime);
 	CPPUNIT_TEST(ElapsedTimeAfterMultipleSuspendResume_OnlyCountsActivePeriods);
+	CPPUNIT_TEST(DestructorPrintout_OverHalfAnHour_IsNotTruncated);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -144,6 +152,44 @@ public:
 		CPPUNIT_ASSERT(elapsed >= 6000);
 		CPPUNIT_ASSERT(elapsed < 7000);
 	}
+
+	void DestructorPrintout_OverHalfAnHour_IsNotTruncated()
+	{
+		// 40 minutes is more microseconds than an int holds
+		const bigtime_t kElapsed = 40LL * 60 * 1000000;
+
+		BStopWatch* sw = new BStopWatch("long");
+		sw->Suspend();
+		sw->fStart = sw->fSuspendTime - kElapsed;
+		sw->fLap = 1;
+		sw->fLaps[0] = sw->fStart;
+		sw->fLaps[1] = sw->fSuspendTime;
+
+		// Catch what the destructor prints
+		int fds[2];
+		CPPUNIT_ASSERT_EQUAL(0, pipe(fds));
+		fflush(stdout);
+		int savedStdout = dup(STDOUT_FILENO);
+		dup2(fds[1], STDOUT_FILENO);
+		close(fds[1]);
+
+		delete sw;
+
+		fflush(stdout);
+		dup2(savedStdout, STDOUT_FILENO);
+		close(savedStdout);
+		char output[256];
+		ssize_t length = read(fds[0], output, sizeof(output) - 1);
+		close(fds[0]);
+		CPPUNIT_ASSERT(length > 0);
+		output[length] = '\0';
+
+		CPPUNIT_ASSERT_EQUAL(
+			std::string("StopWatch \"long\": 2400000000 usecs.\n"
+				"\n   [1: 2400000000#2400000000] \n"),
+			std::string(output));
+	}
+
 };
 
 

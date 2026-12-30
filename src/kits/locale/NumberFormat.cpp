@@ -41,6 +41,10 @@ public:
 						const double value);
 
 private:
+	NumberFormat*	_GetFormat(NumberFormat*& format,
+						BFormattingConventions* convention,
+						UNumberFormatStyle style);
+
 	NumberFormat*	fIntegerFormat;
 	NumberFormat*	fFloatFormat;
 	NumberFormat*	fCurrencyFormat;
@@ -70,88 +74,28 @@ BNumberFormatImpl::~BNumberFormatImpl()
 NumberFormat*
 BNumberFormatImpl::GetInteger(BFormattingConventions* convention)
 {
-	if (fIntegerFormat == NULL) {
-		UErrorCode err = U_ZERO_ERROR;
-		fIntegerFormat = NumberFormat::createInstance(
-			*BFormattingConventions::Private(convention).ICULocale(),
-			UNUM_DECIMAL, err);
-
-		if (fIntegerFormat == NULL)
-			return NULL;
-		if (U_FAILURE(err)) {
-			delete fIntegerFormat;
-			fIntegerFormat = NULL;
-			return NULL;
-		}
-	}
-
-	return fIntegerFormat;
+	return _GetFormat(fIntegerFormat, convention, UNUM_DECIMAL);
 }
 
 
 NumberFormat*
 BNumberFormatImpl::GetFloat(BFormattingConventions* convention)
 {
-	if (fFloatFormat == NULL) {
-		UErrorCode err = U_ZERO_ERROR;
-		fFloatFormat = NumberFormat::createInstance(
-			*BFormattingConventions::Private(convention).ICULocale(),
-			UNUM_DECIMAL, err);
-
-		if (fFloatFormat == NULL)
-			return NULL;
-		if (U_FAILURE(err)) {
-			delete fFloatFormat;
-			fFloatFormat = NULL;
-			return NULL;
-		}
-	}
-
-	return fFloatFormat;
+	return _GetFormat(fFloatFormat, convention, UNUM_DECIMAL);
 }
 
 
 NumberFormat*
 BNumberFormatImpl::GetCurrency(BFormattingConventions* convention)
 {
-	if (fCurrencyFormat == NULL) {
-		UErrorCode err = U_ZERO_ERROR;
-		fCurrencyFormat = NumberFormat::createCurrencyInstance(
-			*BFormattingConventions::Private(convention).ICULocale(),
-			err);
-
-		if (fCurrencyFormat == NULL)
-			return NULL;
-		if (U_FAILURE(err)) {
-			delete fCurrencyFormat;
-			fCurrencyFormat = NULL;
-			return NULL;
-		}
-	}
-
-	return fCurrencyFormat;
+	return _GetFormat(fCurrencyFormat, convention, UNUM_CURRENCY);
 }
 
 
 NumberFormat*
 BNumberFormatImpl::GetPercent(BFormattingConventions* convention)
 {
-	if (fPercentFormat == NULL) {
-		UErrorCode err = U_ZERO_ERROR;
-		fPercentFormat = NumberFormat::createInstance(
-			*BFormattingConventions::Private(convention).ICULocale(),
-			UNUM_PERCENT, err);
-
-		if (fPercentFormat == NULL)
-			return NULL;
-		if (U_FAILURE(err)) {
-			delete fPercentFormat;
-			fPercentFormat = NULL;
-			return NULL;
-		}
-	}
-
-	return fPercentFormat;
+	return _GetFormat(fPercentFormat, convention, UNUM_PERCENT);
 }
 
 
@@ -186,6 +130,29 @@ BNumberFormatImpl::ApplyFormatter(NumberFormat* formatter, BString& string,
 }
 
 
+NumberFormat*
+BNumberFormatImpl::_GetFormat(NumberFormat*& format,
+	BFormattingConventions* convention, UNumberFormatStyle style)
+{
+	if (format == NULL) {
+		UErrorCode err = U_ZERO_ERROR;
+		format = NumberFormat::createInstance(
+			*BFormattingConventions::Private(convention).ICULocale(), style,
+			err);
+
+		if (format == NULL)
+			return NULL;
+		if (U_FAILURE(err)) {
+			delete format;
+			format = NULL;
+			return NULL;
+		}
+	}
+
+	return format;
+}
+
+
 BNumberFormat::BNumberFormat()
 	: BFormat()
 {
@@ -197,13 +164,6 @@ BNumberFormat::BNumberFormat(const BLocale* locale)
 	: BFormat(locale)
 {
 	fPrivateData = new BNumberFormatImpl();
-}
-
-
-BNumberFormat::BNumberFormat(const BNumberFormat &other)
-	: BFormat(other)
-{
-	fPrivateData = new BNumberFormatImpl(*other.fPrivateData);
 }
 
 
@@ -219,31 +179,16 @@ BNumberFormat::~BNumberFormat()
 ssize_t
 BNumberFormat::Format(char* string, size_t maxSize, const double value)
 {
-	BString fullString;
-	status_t status = Format(fullString, value);
-	if (status != B_OK)
-		return status;
-
-	return strlcpy(string, fullString.String(), maxSize);
+	return fPrivateData->ApplyFormatter(
+		fPrivateData->GetFloat(&fConventions), string, maxSize, value);
 }
 
 
 status_t
 BNumberFormat::Format(BString& string, const double value)
 {
-	NumberFormat* formatter = fPrivateData->GetFloat(&fConventions);
-
-	if (formatter == NULL)
-		return B_NO_MEMORY;
-
-	UnicodeString icuString;
-	formatter->format(value, icuString);
-
-	string.Truncate(0);
-	BStringByteSink stringConverter(&string);
-	icuString.toUTF8(stringConverter);
-
-	return B_OK;
+	return fPrivateData->ApplyFormatter(
+		fPrivateData->GetFloat(&fConventions), string, value);
 }
 
 

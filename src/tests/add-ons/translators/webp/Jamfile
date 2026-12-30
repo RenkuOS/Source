@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators webp ;
+
+SimpleTest webp_translator_test :
+	webp_translator_test.cpp
+	: be translation [ TargetLibsupc++ ]
+;

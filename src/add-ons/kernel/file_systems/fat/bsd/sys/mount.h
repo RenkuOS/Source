@@ -71,6 +71,8 @@ struct mount {
 		// Haiku block cache
 	int32 mnt_volentry;
 		// index of volume label entry in root directory, or -1 if no such entry was found
+	int32 mnt_integrity_error;
+		// set once the volume is found to be damaged; no new changes are accepted then
 	struct {
 		rw_lock lock;
 		ino_t cur_vnid;

@@ -58,6 +58,9 @@ public:
 #endif
 
 private:
+			void				_Clear();
+
+private:
 			SegmentList			fList;
 			size_t				fMaxBytes;
 			size_t				fNumBytes;

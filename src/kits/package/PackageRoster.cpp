@@ -170,9 +170,26 @@ BPackageRoster::GetRepositoryCache(const BString& name,
 	if (repositoryCache == NULL)
 		return B_BAD_VALUE;
 
-	// user path has higher precedence than common path
+	// Use the cache next to the repository's config, as that is where
+	// BRefreshRepositoryRequest writes it, so that a stale copy in the other
+	// location can't shadow it.
 	BPath path;
-	status_t result = GetUserRepositoryCachePath(&path);
+	status_t result;
+	BRepositoryConfig repositoryConfig;
+	if (GetRepositoryConfig(name, &repositoryConfig) == B_OK) {
+		result = repositoryConfig.IsUserSpecific()
+			? GetUserRepositoryCachePath(&path, true)
+			: GetCommonRepositoryCachePath(&path, true);
+		if (result != B_OK)
+			return result;
+		path.Append(name.String());
+
+		BEntry repoCacheEntry(path.Path());
+		return repositoryCache->SetTo(repoCacheEntry);
+	}
+
+	// user path has higher precedence than common path
+	result = GetUserRepositoryCachePath(&path);
 	if (result != B_OK)
 		return result;
 	path.Append(name.String());

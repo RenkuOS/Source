@@ -24,7 +24,6 @@
 #include <ResourceItem.h>
 #include <ResourcesContainer.h>
 #include <ResourcesDefs.h>
-//#include <Warnings.h>
 
 
 namespace BPrivate {
@@ -41,7 +40,7 @@ static const uint32	kMaxResourceCount			= 10000;
 static const uint32	kELFMaxResourceAlignment	= 1024 * 1024 * 10;	// 10 MB
 
 
-// recognized file types (indices into kFileTypeNames)
+// recognized file types
 enum {
 	FILE_TYPE_UNKNOWN		= 0,
 	FILE_TYPE_X86_RESOURCE	= 1,
@@ -51,21 +50,6 @@ enum {
 	FILE_TYPE_EMPTY			= 5,
 };
 
-
-const char* kFileTypeNames[] = {
-	"unknown",
-	"x86 resource file",
-	"PPC resource file",
-	"ELF object file",
-	"PEF object file",
-	"empty file",
-};
-
-
-// debugging
-//#define DBG(x) x
-#define DBG(x)
-#define OUT	printf
 
 #define B_VERSION_INFO_TYPE 'APPV'
 
@@ -131,6 +115,20 @@ calculate_checksum(const void* data, uint32 size)
 		checkSum += word;
 	}
 	return checkSum;
+}
+
+
+static void
+swap_resource_data(type_code type, void* data, size_t size)
+{
+	if (type == B_VERSION_INFO_TYPE) {
+		// Only the integers at the start of a version info are swapped.
+		// A damaged file may have a shorter resource, even an empty one.
+		size = std::min(size, (size_t)kVersionInfoIntCount * sizeof(uint32));
+		size -= size % sizeof(uint32);
+		type = B_UINT32_TYPE;
+	}
+	swap_data(type, data, size, B_SWAP_ALWAYS);
 }
 
 
@@ -327,13 +325,7 @@ ResourceFile::ReadResource(ResourceItem& resource, bool force)
 		if (error == B_OK) {
 			// convert the data, if necessary
 			if (!fHostEndianess) {
-				if (resource.Type() == B_VERSION_INFO_TYPE) {
-					// Version info contains integers that need to be swapped
-					swap_data(B_UINT32_TYPE, data,
-						kVersionInfoIntCount * sizeof(uint32),
-						B_SWAP_ALWAYS);
-				} else
-					swap_data(resource.Type(), data, size, B_SWAP_ALWAYS);
+				swap_resource_data(resource.Type(), data, size);
 			}
 			resource.SetLoaded(true);
 			resource.SetModified(false);
@@ -422,16 +414,6 @@ ResourceFile::_InitFile(BFile& file, bool clobber)
 		// ELF file
 		fFileType = FILE_TYPE_ELF;
 		_InitELFFile(file);
-	} else if (!memcmp(magic, kX86ResourceFileMagic, 2)) {
-		// x86 resource file with screwed magic?
-//		Warnings::AddCurrentWarning("File magic is 0x%08lx. Should be 0x%08lx "
-//									"for x86 resource file. Try anyway.",
-//									ntohl(*(uint32*)magic),
-//									ntohl(*(uint32*)kX86ResourceFileMagic));
-		fHostEndianess = B_HOST_IS_LENDIAN;
-		fFileType = FILE_TYPE_X86_RESOURCE;
-		fFile.SetTo(&file, kX86ResourcesOffset);
-		fEmptyResources = true;
 	} else {
 		if (clobber) {
 			// make it an x86 resource file
@@ -578,11 +560,11 @@ ResourceFile::_InitELFXFile(BFile& file, uint64 fileSize)
 					throw Exception(B_IO_ERROR, "Invalid ELF program header: "
 						"invalid program offset: %lu.", offset);
 				}
-				uint64 segmentEnd = offset + size;
-				if (segmentEnd > fileSize) {
+				if (size > fileSize - offset) {
 					throw Exception(B_IO_ERROR, "Invalid ELF section header: "
-						"segment exceeds file: %lu.", segmentEnd);
+						"segment exceeds file: %lu.", offset + size);
 				}
+				uint64 segmentEnd = offset + size;
 				resourceOffset = std::max(resourceOffset, segmentEnd);
 				resourceAlignment = std::max(resourceAlignment, alignment);
 			}
@@ -636,11 +618,11 @@ ResourceFile::_InitELFXFile(BFile& file, uint64 fileSize)
 					throw Exception(B_IO_ERROR, "Invalid ELF section header: "
 						"invalid section offset: %lu.", offset);
 				}
-				uint64 sectionEnd = offset + size;
-				if (sectionEnd > fileSize) {
+				if (size > fileSize - offset) {
 					throw Exception(B_IO_ERROR, "Invalid ELF section header: "
-						"section exceeds file: %lu.", sectionEnd);
+						"section exceeds file: %lu.", offset + size);
 				}
+				uint64 sectionEnd = offset + size;
 				resourceOffset = std::max(resourceOffset, sectionEnd);
 			}
 		}
@@ -666,11 +648,7 @@ ResourceFile::_InitELFXFile(BFile& file, uint64 fileSize)
 	}
 
 	resourceOffset = align_value(resourceOffset, resourceAlignment);
-	if (resourceOffset >= fileSize) {
-//		throw Exception("The ELF object file does not contain resources.");
-		fEmptyResources = true;
-	} else
-		fEmptyResources = false;
+	fEmptyResources = resourceOffset >= fileSize;
 
 	// fine, init the offset file
 	fFile.SetTo(&file, resourceOffset);
@@ -710,18 +688,14 @@ ResourceFile::_InitPEFFile(BFile& file, const PEFContainerHeader& pefHeader)
 			throw Exception(B_IO_ERROR, "Invalid PEF section header: invalid "
 				"section offset: %" B_PRIu32 ".", offset);
 		}
-		uint32 sectionEnd = offset + size;
-		if (sectionEnd > fileSize) {
+		if (size > fileSize - offset) {
 			throw Exception(B_IO_ERROR, "Invalid PEF section header: section "
-				"exceeds file: %" B_PRIu32 ".", sectionEnd);
+				"exceeds file: %" B_PRIu32 ".", offset + size);
 		}
+		uint32 sectionEnd = offset + size;
 		resourceOffset = std::max(resourceOffset, sectionEnd);
 	}
-	if (resourceOffset >= fileSize) {
-//		throw Exception("The PEF object file does not contain resources.");
-		fEmptyResources = true;
-	} else
-		fEmptyResources = false;
+	fEmptyResources = resourceOffset >= fileSize;
 	// init the offset file
 	fFile.SetTo(&file, resourceOffset);
 }
@@ -740,13 +714,6 @@ ResourceFile::_ReadHeader(resource_parse_info& parseInfo)
 	if (magic == kResourcesHeaderMagic) {
 		// everything is fine
 	} else if (B_SWAP_INT32(magic) == kResourcesHeaderMagic) {
-//		const char* endianessStr[2] = { "little", "big" };
-//		int32 endianess
-//			= (fHostEndianess == ((bool)B_HOST_IS_LENDIAN ? 0 : 1));
-//		Warnings::AddCurrentWarning("Endianess seems to be %s, although %s "
-//									"was expected.",
-//									endianessStr[1 - endianess],
-//									endianessStr[endianess]);
 		fHostEndianess = !fHostEndianess;
 	} else
 		throw Exception(B_IO_ERROR, "Invalid resources header magic.");
@@ -827,8 +794,10 @@ ResourceFile::_ReadIndex(resource_parse_info& parseInfo)
 	// info table offset and size
 	uint32 infoTableOffset = _GetInt(header.rish_info_table_offset);
 	uint32 infoTableSize = _GetInt(header.rish_info_table_size);
-	if (infoTableOffset + infoTableSize > fileSize)
+	if (infoTableOffset > fileSize
+		|| infoTableSize > fileSize - infoTableOffset) {
 		throw Exception(B_IO_ERROR, "Invalid info table location.");
+	}
 	parseInfo.info_table_offset = infoTableOffset;
 	parseInfo.info_table_size = infoTableSize;
 
@@ -846,16 +815,7 @@ ResourceFile::_ReadIndex(resource_parse_info& parseInfo)
 		if (!tableEndReached)
 			actualResourceCount++;
 	}
-	// check resource count
-	if (actualResourceCount != resourceCount) {
-		if (actualResourceCount > resourceCount) {
-//			Warnings::AddCurrentWarning("Resource index table contains "
-//										"%ld entries, although it should be "
-//										"%ld only.", actualResourceCount,
-//										resourceCount);
-		}
-		resourceCount = actualResourceCount;
-	}
+	resourceCount = actualResourceCount;
 }
 
 
@@ -874,7 +834,7 @@ ResourceFile::_ReadIndexEntry(BPositionIO& buffer,
 		"Failed to read a resource index entry.");
 
 	// check, if the end is reached early
-	if (result && check_pattern(entryOffset, &entry,
+	if (check_pattern(entryOffset, &entry,
 			kResourceIndexEntrySize / 4, fHostEndianess)) {
 		result = false;
 	}
@@ -882,7 +842,7 @@ ResourceFile::_ReadIndexEntry(BPositionIO& buffer,
 	uint32 size = _GetInt(entry.rie_size);
 
 	// check the location
-	if (result && offset + size > fileSize) {
+	if (result && (offset > fileSize || size > fileSize - offset)) {
 		if (!peekAhead) {
 			throw Exception(B_IO_ERROR, "Invalid resource index entry: index: "
 				"%" B_PRId32 ", offset: %" B_PRIu32 " (%" B_PRIx32 "), "
@@ -929,11 +889,11 @@ ResourceFile::_ReadInfoTable(resource_parse_info& parseInfo)
 	ArrayDeleter<bool> readIndicesDeleter(readIndices);
 	for (int32 i = 0; i < resourceCount; i++)
 		readIndices[i] = false;
-	MemArea area(tableData, dataSize);
 	const void* data = tableData;
 	// check the table end/check sum
 	if (_ReadInfoTableEnd(data, dataSize))
 		dataSize -= kResourceInfoTableEndSize;
+	MemArea area(tableData, dataSize);
 	// read the infos
 	int32 resourceIndex = 1;
 	uint32 minRemainderSize
@@ -965,6 +925,10 @@ ResourceFile::_ReadInfoTable(resource_parse_info& parseInfo)
 				data = skip_bytes(data, kResourceInfoSeparatorSize);
 			} else {
 				// another info follows
+				if (!area.check(data, kMinResourceInfoSize)) {
+					throw Exception(B_IO_ERROR, "Unexpected end of resource "
+						"info table after index %" B_PRId32 ".", resourceIndex);
+				}
 				info = (const resource_info*)data;
 			}
 			resourceIndex++;
@@ -995,8 +959,6 @@ ResourceFile::_ReadInfoTable(resource_parse_info& parseInfo)
 	// check, if all items have been initialized
 	for (int32 i = resourceCount - 1; i >= 0; i--) {
 		if (!readIndices[i]) {
-//			Warnings::AddCurrentWarning("Resource item at index %ld "
-//										"has no info. Item removed.", i + 1);
 			if (ResourceItem* item = parseInfo.container->RemoveResource(i))
 				delete item;
 			resourceCount--;
@@ -1031,8 +993,6 @@ ResourceFile::_ReadInfoTableEnd(const void* data, int32 dataSize)
 			}
 		}
 	}
-//	if (!hasTableEnd)
-//		Warnings::AddCurrentWarning("resource info table has no check sum.");
 	return hasTableEnd;
 }
 
@@ -1050,11 +1010,8 @@ ResourceFile::_ReadResourceInfo(resource_parse_info& parseInfo,
 	// check the values
 	bool ignore = false;
 	// index
-	if (index < 1 || index > resourceCount) {
-//		Warnings::AddCurrentWarning("Invalid index field in resource "
-//									"info table: %lu.", index);
+	if (index < 1 || index > resourceCount)
 		ignore = true;
-	}
 	if (!ignore) {
 		if (readIndices[index - 1]) {
 			throw Exception(B_IO_ERROR, "Multiple resource infos with the "
@@ -1067,12 +1024,6 @@ ResourceFile::_ReadResourceInfo(resource_parse_info& parseInfo,
 		throw Exception(B_IO_ERROR, "Invalid name size (%" B_PRIu16 ") "
 			"for index %" B_PRId32 " in resource info table.",
 			nameSize, index);
-	}
-	// check, if name is null terminated
-	if (name[nameSize - 1] != 0) {
-//		Warnings::AddCurrentWarning("Name for index %ld in "
-//									"resource info table is not null "
-//									"terminated.", index);
 	}
 	// set the values
 	if (!ignore) {
@@ -1120,7 +1071,6 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 			if (!item->IsLoaded())
 				throw Exception(B_IO_ERROR, "Resource is not loaded.");
 			dataSize += item->DataSize();
-			bufferSize = std::max(bufferSize, item->DataSize());
 		}
 		size += dataSize;
 		// info table
@@ -1204,26 +1154,12 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 		// data
 		uint32 itemOffset = dataOffset;
 		for (int32 i = 0; i < resourceCount; i++) {
-			data = buffer;
 			ResourceItem* item = container.ResourceAt(i);
 			const void* itemData = item->Data();
 			uint32 itemSize = item->DataSize();
 			if (!itemData && itemSize > 0)
 				throw Exception(error, "Invalid resource item data.");
 			if (itemData) {
-				// swap data, if necessary
-				if (!fHostEndianess) {
-					memcpy(data, itemData, itemSize);
-					if (item->Type() == B_VERSION_INFO_TYPE) {
-						// Version info contains integers
-						// that need to be swapped
-						swap_data(B_UINT32_TYPE, data,
-							kVersionInfoIntCount * sizeof(uint32),
-							B_SWAP_ALWAYS);
-					} else
-						swap_data(item->Type(), data, itemSize, B_SWAP_ALWAYS);
-					itemData = data;
-				}
 				write_exactly(fFile, itemOffset, itemData, itemSize,
 					"Failed to write resource item data.");
 			}
@@ -1276,6 +1212,8 @@ ResourceFile::_WriteResources(ResourcesContainer& container)
 		tableEnd->rite_terminator = 0;
 		write_exactly(fFile, infoTableOffset, buffer, infoTableSize,
 			"Failed to write info table.");
+		// everything above, data included, is in host byte order
+		fHostEndianess = true;
 	} catch (Exception& exception) {
 		if (exception.Error() != B_OK)
 			error = exception.Error();

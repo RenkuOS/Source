@@ -2,7 +2,6 @@
 Performing installation.	InstallProgress		Se execută instalarea.
 Please close the DriveSetup window before closing the Installer window.	InstallerWindow		Închideți fereastra DriveSetup înainte de a închide fereastra Installer.
 No optional packages available.	PackagesView		Nu sunt disponibile pachete opționale.
-This operating system has to be installed on a partition that uses the Be File System, but there are currently no such partitions available on your system.	InstallerWindow		Acest sistem de operare trebuie instalat pe o partiție care utilizează sistemul de fișiere Be, dar în prezent nu există astfel de partiții disponibile pe sistem.
 The mount point could not be retrieved.	InstallProgress		Punctul de montare nu a putut fi obținut.
 <none>	InstallerWindow	No partition available	<none>
 Installation completed. Boot sector has been written to '%s'. Press 'Restart' to restart the computer or choose a new target volume to perform another installation.	InstallerWindow		Instalare completă. Sectorul de boot a fost scris la „%s”. Apăsați „Repornire” pentru a reporni calculatorul sau alegeți un nou volum țintă pentru a efectua o altă instalare.

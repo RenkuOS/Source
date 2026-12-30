@@ -34,6 +34,39 @@ const bigtime_t		kMicrosecondsPerHour		= 3600000000LL;
 const bigtime_t		kMicrosecondsPerDay			= 86400000000LL;
 
 
+/*!	Reads the clock once, and breaks it down into \a timeinfo and
+	\a microsecond.
+*/
+static bool
+read_clock(time_type type, struct tm& timeinfo, int32& microsecond)
+{
+	struct timeval tv;
+	if (gettimeofday(&tv, NULL) != 0) {
+		// gettimeofday failed?
+		time(&tv.tv_sec);
+		tv.tv_usec = 0;
+	}
+
+	struct tm* result;
+	if (type == B_GMT_TIME)
+		result = gmtime_r(&tv.tv_sec, &timeinfo);
+	else
+		result = localtime_r(&tv.tv_sec, &timeinfo);
+
+	microsecond = tv.tv_usec;
+	return result != NULL;
+}
+
+
+static BTime
+time_from_tm(const struct tm& timeinfo, int32 microsecond)
+{
+	int32 sec = timeinfo.tm_sec;
+	return BTime(timeinfo.tm_hour, timeinfo.tm_min, (sec > 59) ? 59 : sec,
+		microsecond);
+}
+
+
 /*!
 	Constructs a new BTime object. Asked for its time representation, it will
 	return 0 for Hour(), Minute(), Second() etc. This can represent midnight,
@@ -59,9 +92,10 @@ BTime::BTime(const BTime& other)
 /*!
 	Constructs a BTime object with \c hour \c minute, \c second, \c microsecond.
 
-	\c hour must be between 0 and 23, \c minute and \c second must be between
-	0 and 59 and \c microsecond should be in the range of 0 and 999999. If the
-	specified time is invalid, the time is not set and IsValid() returns false.
+	The parts are added up, so they need not be in their usual ranges:
+	BTime(0, 90, 0) is 01:30:00 and BTime(1, -30, 0) is 00:30:00. If the sum
+	is negative or 24 hours or more, as in BTime(24, 0, 0) or BTime(0, 0, -1),
+	the time is invalid and IsValid() returns false.
 */
 BTime::BTime(int32 hour, int32 minute, int32 second, int32 microsecond)
 	:
@@ -146,25 +180,12 @@ BTime::IsValid(int32 hour, int32 minute, int32 second, int32 microsecond)
 BTime
 BTime::CurrentTime(time_type type)
 {
-	struct timeval tv;
-	if (gettimeofday(&tv, NULL) != 0) {
-		// gettimeofday failed?
-		time(&tv.tv_sec);
-	}
-
-	struct tm result;
-	struct tm* timeinfo;
-	if (type == B_GMT_TIME)
-		timeinfo = gmtime_r(&tv.tv_sec, &result);
-	else
-		timeinfo = localtime_r(&tv.tv_sec, &result);
-
-	if (timeinfo == NULL)
+	struct tm timeinfo;
+	int32 microsecond;
+	if (!read_clock(type, timeinfo, microsecond))
 		return BTime();
 
-	int32 sec = timeinfo->tm_sec;
-	return BTime(timeinfo->tm_hour, timeinfo->tm_min, (sec > 59) ? 59 : sec,
-		tv.tv_usec);
+	return time_from_tm(timeinfo, microsecond);
 }
 
 
@@ -193,10 +214,10 @@ BTime::SetTime(const BTime& time)
 /*!
 	Set the time to \c hour \c minute, \c second and \c microsecond.
 
-	\c hour must be between 0 and 23, \c minute and \c second must be between
-	0 and 59 and \c microsecond should be in the range of 0 and 999999. Returns
-	true if the time is valid; otherwise false. If the specified time is
-	invalid, the time is not set and the function returns false.
+	The parts are added up as in the constructor, so SetTime(0, 90, 0) sets
+	01:30:00. Returns true if the resulting time is valid. If the sum is
+	negative or 24 hours or more, the time becomes invalid (the previous time
+	is lost) and the function returns false.
 */
 bool
 BTime::SetTime(int32 hour, int32 minute, int32 second, int32 microsecond)
@@ -691,6 +712,10 @@ BDate::AddYears(int32 years)
 		if ((tmp > 0 && fYear <= 0) || (tmp < 0 && fYear >= 0))
 			fYear += (years > 0) ? +1 : -1;
 
+		// 'missing' days between switch julian - gregorian
+		if (fYear == 1582 && fMonth == 10 && fDay > 4 && fDay < 15)
+			fDay = (years > 0) ? 15 : 4;
+
 		fDay = min_c(fDay, _DaysInMonth(fYear, fMonth));
 	}
 }
@@ -1054,7 +1079,7 @@ BDate::LongMonthName(int32 month)
 	const BLocale* locale = BLocaleRoster::Default()->GetDefaultLocale();
 	BDateFormat format(locale);
 	BString out;
-	if (format.GetMonthName(month, out, B_LONG_DATE_FORMAT) != B_OK)
+	if (format.GetMonthName(month, out, B_FULL_DATE_FORMAT) != B_OK)
 		return BString();
 
 	return out;
@@ -1314,7 +1339,15 @@ BDateTime::IsValid() const
 BDateTime
 BDateTime::CurrentDateTime(time_type type)
 {
-	return BDateTime(BDate::CurrentDate(type), BTime::CurrentTime(type));
+	// Read the clock once: around midnight, a date and a time from two
+	// readings can be a day apart
+	struct tm timeinfo;
+	int32 microsecond;
+	if (!read_clock(type, timeinfo, microsecond))
+		return BDateTime();
+
+	return BDateTime(BDate(timeinfo.tm_year + 1900, timeinfo.tm_mon + 1,
+		timeinfo.tm_mday), time_from_tm(timeinfo, microsecond));
 }
 
 
@@ -1448,7 +1481,7 @@ BDateTime::SetTime_t(time_t seconds)
 bool
 BDateTime::operator!=(const BDateTime& dateTime) const
 {
-	return fTime != dateTime.fTime && fDate != dateTime.fDate;
+	return !(*this == dateTime);
 }
 
 

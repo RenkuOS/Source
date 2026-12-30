@@ -132,7 +132,7 @@ ControllerView::SkipForward()
 	BAutolock _(fPlaylist);
 	int32 index = fPlaylist->CurrentItemIndex() + 1;
 	if (index >= fPlaylist->CountItems())
-		index = fPlaylist->CountItems() - 1;
+		return;
 	fPlaylist->SetCurrentItemIndex(index, true);
 }
 

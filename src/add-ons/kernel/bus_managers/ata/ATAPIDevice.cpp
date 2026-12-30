@@ -158,6 +158,12 @@ ATAPIDevice::SendPacket(ATARequest *request)
 
 		size_t length = fTaskFile.packet_res.byte_count_0_7
 			| ((size_t)fTaskFile.packet_res.byte_count_8_15 << 8);
+		if (length == 0) {
+			// nothing to transfer, the device would ask again forever
+			TRACE_ERROR("device asks for data with a byte count of 0\n");
+			request->SetStatus(SCSI_SEQUENCE_FAIL);
+			return B_ERROR;
+		}
 		TRACE("about to transfer %lu bytes\n", length);
 
 		request->SetBytesLeft(length);
@@ -237,11 +243,18 @@ status_t
 ATAPIDevice::_FillTaskFilePacket(ATARequest *request)
 {
 	scsi_ccb *ccb = request->CCB();
+
+	// In PIO mode, the device splits the data into parts of at most this size.
+	// Round an odd length up, a limit below the length has to be even.
+	uint32 byteCount = ATAPI_MAX_PIO_BYTE_COUNT;
+	if (ccb->data_length < byteCount)
+		byteCount = (ccb->data_length + 1) & ~(uint32)1;
+
 	fRegisterMask = ATA_MASK_FEATURES | ATA_MASK_BYTE_COUNT;
 	fTaskFile.packet.dma = request->UseDMA() ? 1 : 0;
 	fTaskFile.packet.ovl = 0;
-	fTaskFile.packet.byte_count_0_7 = ccb->data_length & 0xff;
-	fTaskFile.packet.byte_count_8_15 = ccb->data_length >> 8;
+	fTaskFile.packet.byte_count_0_7 = byteCount & 0xff;
+	fTaskFile.packet.byte_count_8_15 = byteCount >> 8;
 	fTaskFile.packet.command = ATA_COMMAND_PACKET;
 	return B_OK;
 }
@@ -250,8 +263,7 @@ ATAPIDevice::_FillTaskFilePacket(ATARequest *request)
 status_t
 ATAPIDevice::_FinishRequest(ATARequest *request, uint32 flags)
 {
-	if (fChannel->FinishRequest(request, flags
-		| ATA_CHECK_DEVICE_FAULT, 0) != B_OK) {
+	if (fChannel->FinishRequest(request, flags, 0) != B_OK) {
 		// when we get an error from a packet device, we instruct the
 		// scsi layer to do a request sense. but since we don't want to
 		// return an emulated sense coming from ata, we clear our sense

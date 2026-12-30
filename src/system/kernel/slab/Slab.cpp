@@ -1011,18 +1011,16 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 
 	MutexLocker cacheListLocker(sObjectCacheListLock);
 
-	// Append the first cache to the end of the queue. We assume that it is
-	// one of the caches that will never be deleted and thus we use it as a
-	// marker.
-	ObjectCache* firstCache = sObjectCaches.RemoveHead();
-	sObjectCaches.Add(firstCache);
+	// Go through the list once. The caches are counted, as any of them can be
+	// deleted while the list is not locked, so that none can mark the end. If
+	// one is deleted, another one is just visited twice.
+	int32 count = sObjectCaches.Count();
 	cacheListLocker.Unlock();
 
-	ObjectCache* cache;
-	do {
+	for (; count > 0; count--) {
 		cacheListLocker.Lock();
 
-		cache = sObjectCaches.RemoveHead();
+		ObjectCache* cache = sObjectCaches.RemoveHead();
 		sObjectCaches.Add(cache);
 
 		MutexLocker maintenanceLocker(sMaintenanceLock);
@@ -1090,11 +1088,12 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 
 		cache->maintenance_in_progress = false;
 
-		if (cache->maintenance_resize)
+		if (cache->maintenance_resize) {
 			sMaintenanceQueue.Add(cache);
-		else
+			sMaintenanceCondition.NotifyAll();
+		} else
 			cache->maintenance_pending = false;
-	} while (cache != firstCache);
+	}
 }
 
 
@@ -1437,6 +1436,11 @@ object_cache_get_usage(object_cache* cache, size_t* _allocatedMemory)
 void
 slab_init(kernel_args* args)
 {
+	// Before any object cache exists: vm_init() already sets minimum
+	// reserves, which queue caches for the maintainer.
+	new(&sMaintenanceQueue) MaintenanceQueue;
+	sMaintenanceCondition.Init(&sMaintenanceQueue, "object cache maintainer");
+
 	MemoryManager::Init(args);
 
 	new (&sObjectCaches) ObjectCacheList();
@@ -1503,9 +1507,6 @@ slab_init_post_sem()
 void
 slab_init_post_thread()
 {
-	new(&sMaintenanceQueue) MaintenanceQueue;
-	sMaintenanceCondition.Init(&sMaintenanceQueue, "object cache maintainer");
-
 	thread_id objectCacheResizer = spawn_kernel_thread(object_cache_maintainer,
 		"object cache resizer", B_URGENT_PRIORITY, NULL);
 	if (objectCacheResizer < 0) {

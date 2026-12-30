@@ -401,6 +401,28 @@ list_routes(net_domain_private* domain, void* buffer, size_t size)
 }
 
 
+/*!	Like remove_route(), but if \a removeRoute has a gateway, a default route
+	is only removed when it goes through that gateway: find_route() matches a
+	default route by its interface address alone, since add_route() allows
+	only one default route for each of them.
+*/
+static status_t
+remove_route_through_gateway(net_domain* _domain,
+	const net_route* removeRoute)
+{
+	net_domain_private* domain = (net_domain_private*)_domain;
+	RecursiveLocker locker(domain->lock);
+
+	net_route_private* route = find_route(domain, removeRoute);
+	if (route == NULL || (removeRoute->gateway != NULL
+			&& !domain->address_module->equal_addresses(route->gateway,
+				removeRoute->gateway)))
+		return B_ENTRY_NOT_FOUND;
+
+	return remove_route(domain, removeRoute);
+}
+
+
 status_t
 control_routes(struct net_interface* _interface, net_domain* domain,
 	int32 option, void* argument, size_t length)
@@ -434,8 +456,10 @@ control_routes(struct net_interface* _interface, net_domain* domain,
 					!= B_OK)
 				return status;
 
+			// The address gives the source of what the route sends: an
+			// unconfigured first address would make it 0.0.0.0.
 			InterfaceAddress* address
-				= interface->FirstForFamily(domain->family);
+				= interface->AddressForRoute(domain, route.gateway);
 
 			route.mtu = entry.mtu;
 			route.flags = entry.flags;
@@ -445,6 +469,20 @@ control_routes(struct net_interface* _interface, net_domain* domain,
 				status = add_route(domain, &route);
 			else
 				status = remove_route(domain, &route);
+
+			// The addresses may have changed since the route was added, so
+			// it may have another address of this interface.
+			for (size_t i = 0; option == SIOCDELRT
+					&& status == B_ENTRY_NOT_FOUND; i++) {
+				InterfaceAddress* other = interface->AddressAt(i);
+				if (other == NULL)
+					break;
+				if (other != address && other->domain == domain) {
+					route.interface_address = other;
+					status = remove_route_through_gateway(domain, &route);
+				}
+				other->ReleaseReference();
+			}
 
 			if (address != NULL)
 				address->ReleaseReference();
@@ -513,8 +551,15 @@ add_route(struct net_domain* _domain, const struct net_route* newRoute)
 	while ((before = iterator.Next()) != NULL) {
 		// if the before mask is less specific than the one of the route,
 		// we can insert it before that route.
-		if (domain->address_module->first_mask_bit(before->mask)
-				> domain->address_module->first_mask_bit(route->mask))
+		int32 beforeBit = domain->address_module->first_mask_bit(before->mask);
+		int32 routeBit = domain->address_module->first_mask_bit(route->mask);
+		if (beforeBit > routeBit)
+			break;
+
+		// A full mask (/32, or /128 as for ::1) is as specific as a host route,
+		// but only the latter delivers to the local host.
+		if (beforeBit == routeBit && (route->flags & RTF_HOST) != 0
+			&& (before->flags & RTF_HOST) == 0)
 			break;
 
 		if ((route->flags & RTF_DEFAULT) != 0

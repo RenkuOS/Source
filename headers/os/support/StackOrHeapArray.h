@@ -36,6 +36,11 @@ public:
 	}
 
 private:
+	// Not copyable: a copy would point into the other object's stack data,
+	// or delete its heap data a second time.
+	BStackOrHeapArray(const BStackOrHeapArray&);
+	BStackOrHeapArray& operator=(const BStackOrHeapArray&);
+
 	Type	fStackData[StackSize];
 	Type*	fData;
 };

@@ -15,6 +15,7 @@ SimpleTest SyslogTest : SyslogTest.cpp ;
 SimpleTest brk_test : brk_test.c ;
 SimpleTest brk_foreign_area_test : brk_foreign_area_test.c ;
 SimpleTest calloc_test : calloc_test.c ;
+SimpleTest calloc_reuse_test : calloc_reuse_test.c ;
 SimpleTest <test>chmod : chmod.cpp ;
 SimpleTest clearenv : clearenv.cpp ;
 SimpleTest dirent_test : dirent_test.cpp ;
@@ -27,9 +28,11 @@ SimpleTest locale_test : locale_test.cpp ;
 SimpleTest locale_startup_race_test : locale_startup_race_test.c ;
 SimpleTest locale_thread_exit_test : locale_thread_exit_test.cpp
 	: [ TargetLibstdc++ ] ;
+SimpleTest malloc_pages_stress_test : malloc_pages_stress_test.c ;
 SimpleTest malloc_usable_size_test : malloc_usable_size_test.c ;
 SimpleTest memalign_test : memalign_test.cpp : [ TargetLibsupc++ ] ;
 SimpleTest mprotect_test : mprotect_test.cpp ;
+SimpleTest posix_madvise_test : posix_madvise_test.c ;
 SimpleTest pthread_key_exit_test : pthread_key_exit_test.c ;
 SimpleTest pthread_signal_test : pthread_signal_test.cpp ;
 SimpleTest realtime_sem_test1 : realtime_sem_test1.cpp ;
@@ -60,7 +63,10 @@ SimpleTest pthread_clock_test : pthread_clock_test.cpp ;
 SourceHdrs pthread_mutex_contention_test.cpp
 	: [ FDirName $(HAIKU_TOP) headers private shared ] ;
 SimpleTest pthread_mutex_contention_test : pthread_mutex_contention_test.cpp ;
+SimpleTest pthread_join_no_eintr_test : pthread_join_no_eintr_test.cpp ;
+SimpleTest suspend_wait_for_thread_test : suspend_wait_for_thread_test.cpp ;
 SimpleTest posix_spawn_test : posix_spawn_test.cpp ;
+SimpleTest posix_spawn_file_actions_test : posix_spawn_file_actions_test.c ;
 SimpleTest posix_spawn_threads_test : posix_spawn_threads_test.c ;
 SimpleTest posix_spawn_redir_test : posix_spawn_redir_test.c ;
 SimpleTest posix_spawn_redir_err : posix_spawn_redir_err.c ;
@@ -105,6 +111,7 @@ SimpleTest tst-wprintf2 : tst-wprintf2.c ;
 SimpleTest tst-wscanf : tst-wscanf.c ;
 SimpleTest test_wcfuncs : test_wcfuncs.c ;
 SimpleTest test_wctype : test_wctype.c ;
+SimpleTest utimensat_now_test : utimensat_now_test.c ;
 SimpleTest wcs_test : wcs_test.cpp ;
 SimpleTest pthread_sigqueue : pthread_sigqueue.cpp : [ TargetLibstdc++ ] libbsd.so ;
 

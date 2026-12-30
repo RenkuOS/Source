@@ -76,6 +76,8 @@ class MimeSnifferTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(OctalSecondByteMasked_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(OctalFirstByteMasked_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(OctalBothBytesMatch_Sniffer_ReturnsExpected);
+	CPPUNIT_TEST(MaskedPatternPastRangeEnd_Sniffer_ReturnsFalse);
+	CPPUNIT_TEST(CaseInsensitiveMaskedPattern_Sniffer_ReturnsExpected);
 	CPPUNIT_TEST(InvalidPatterns_Parser_ReturnsExpected);
 	CPPUNIT_TEST(Null_Parser_ReturnsExpected);
 #endif
@@ -172,13 +174,28 @@ class MimeSnifferTest : public CppUnit::TestFixture {
 			CPPUNIT_ASSERT_EQUAL(B_OK, err);
 			if (!err) {
 				Data data;
-				data.from = 0;
 				data.buffer = (const uint8*)dataStr.data();
 				data.length = dataStr.length();
 				bool match = rule.Sniff(data);
 				CPPUNIT_ASSERT_EQUAL_MESSAGE(rules[i], expected[i], match);
 			}
 		}
+	}
+
+	void _SniffOneTestHelper(const char* ruleString,
+		const std::string& dataStr, bool expected)
+	{
+		Rule rule;
+		BString errorMsg;
+		CPPUNIT_ASSERT_EQUAL(B_OK, parse(ruleString, &rule, &errorMsg));
+
+		Data data;
+		data.buffer = (const uint8*)dataStr.data();
+		data.length = dataStr.length();
+		BString message;
+		message << ruleString << " on \"" << dataStr.c_str() << "\"";
+		CPPUNIT_ASSERT_EQUAL_MESSAGE(message.String(), expected,
+			rule.Sniff(data));
 	}
 
 public:
@@ -432,8 +449,10 @@ public:
 		_ScannerTestHelper("-1e25 ('ABCD')", 4, t5);
 		_ScannerTestHelper("-1E+25 ('ABCD')", 4, t5);
 		_ScannerTestHelper("-1e+25 ('ABCD')", 4, t5);
-		_ScannerTestHelper("-1E-25 ('ABCD')", 4, t5);
-		_ScannerTestHelper("-1e-25 ('ABCD')", 4, t5);
+		Token* t5b[] = {_F(-1e-25), _T(LeftParen), _S("ABCD"), _T(RightParen)};
+		TokenArrayDeleter d5b(t5b, sizeof(t5b));
+		_ScannerTestHelper("-1E-25 ('ABCD')", 4, t5b);
+		_ScannerTestHelper("-1e-25 ('ABCD')", 4, t5b);
 		Token* t6[] = {_F(-0.1e-25), _T(LeftParen), _S("ABCD"), _T(RightParen)};
 		TokenArrayDeleter d6(t6, sizeof(t6));
 		_ScannerTestHelper("-.1E-25 ('ABCD')", 4, t6);
@@ -562,7 +581,6 @@ public:
 		_ParserTestHelper("0.8 [0:3] (\"ab\\A\" & 'abc')", NULL);
 		_ParserTestHelper("0.8 [0:3] (\"ab'\" & 'abc')", NULL);
 		_ParserTestHelper("0.8 [0:3] (\"ab\\\\\" & 'abc')", NULL);
-		_ParserTestHelper("0.8 [-5:-3] (\"abc\" & 'abc')", NULL);
 		_ParserTestHelper("1.0 ('ABCD')", NULL);
 		_ParserTestHelper(".2 ('ABCD')", NULL);
 		_ParserTestHelper("0. ('ABCD')", NULL);
@@ -628,6 +646,18 @@ public:
 						  "Sniffer pattern error: missing pattern"
 #endif
 		);
+#if !TEST_R5
+		// A rule needs as many bytes of a file as its pattern is long.
+		BString rule("1.0 ('");
+		rule.Append('a', 64 * 1024);
+		rule << "')";
+		_ParserTestHelper(rule.String(), NULL);
+		rule.SetTo("1.0 ('");
+		rule.Append('a', 64 * 1024 + 1);
+		rule << "')";
+		_ParserTestHelper(rule.String(),
+			"Sniffer pattern error: pattern too long");
+#endif
 	}
 
 	void InvalidUnterminated_Parser_ReturnsExpected()
@@ -656,6 +686,8 @@ public:
 						  "Sniffer pattern error: invalid character 'A'"
 #endif
 		);
+		_ParserTestHelper("0.8 [-5:-3] (\"abc\" & 'abc')",
+						  "Sniffer pattern error: negative pattern offset");
 	}
 
 	void InvalidConjunctions_Parser_ReturnsExpected()
@@ -914,7 +946,7 @@ public:
 
 	void RockOnly_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	 rock&");
+		const std::string data("     rock&roll");
 		const bool expected[] = {
 			false, false, false, false, false,
 			true, false, true, true, false, false, true,
@@ -927,7 +959,7 @@ public:
 
 	void RockThenRoll_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	rock&roll");
+		const std::string data("    rock&roll");
 		const bool expected[] = {
 			false, false, false, false, false,
 			true, true, true, true, false, true, false,
@@ -940,7 +972,7 @@ public:
 
 	void RollThenRockPadded_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	 roll&rock");
+		const std::string data("     roll&rock");
 		const bool expected[] = {
 			false, false, false, false, false,
 			false, true, true, true, false, true, false,
@@ -953,7 +985,7 @@ public:
 
 	void RollThenRock_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	roll&rock");
+		const std::string data("    roll&rock");
 		const bool expected[] = {
 			false, false, false, false, false,
 			true, true, true, true, false, true, true,
@@ -966,7 +998,7 @@ public:
 
 	void UpperCaseRockRoll_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	ROCK&ROLL");
+		const std::string data("    ROCK&ROLL");
 		const bool expected[] = {
 			false, false, false, false, false,
 			false, false, false, false, false, false, false,
@@ -979,7 +1011,7 @@ public:
 
 	void MixedCaseRockRoll_Sniffer_ReturnsExpected()
 	{
-		const std::string data("	rOlL&RoCk");
+		const std::string data("    rOlL&RoCk");
 		const bool expected[] = {
 			false, false, false, false, false,
 			false, false, false, false, false, false, false,
@@ -1068,6 +1100,40 @@ public:
 			false, false, false, false
 		};
 		_SnifferTestHelper(data, expected);
+	}
+
+	void MaskedPatternPastRangeEnd_Sniffer_ReturnsFalse()
+	{
+		// With a mask, only the unmasked start of the pattern ('A') is
+		// searched for, and it could be found past the end of the range.
+		const char* rules[] = {
+			"1.0 ('AB' & \\xFF\\x00)",
+			"1.0 ([0] 'AB' & \\xFF\\x00)",
+		};
+		for (size_t i = 0; i < sizeof(rules) / sizeof(rules[0]); i++) {
+			_SniffOneTestHelper(rules[i], "AB", true);
+			_SniffOneTestHelper(rules[i], "AX", true);
+			_SniffOneTestHelper(rules[i], "xAB", false);
+			_SniffOneTestHelper(rules[i], "xxAB", false);
+		}
+
+		_SniffOneTestHelper("1.0 [0:1] ('AB' & \\xFF\\x00)", "xAB", true);
+		_SniffOneTestHelper("1.0 [0:1] ('AB' & \\xFF\\x00)", "xxAB", false);
+		_SniffOneTestHelper("1.0 [1] ('ABC' & \\xFF\\xFF\\x00)", "xxABC",
+			false);
+	}
+
+	void CaseInsensitiveMaskedPattern_Sniffer_ReturnsExpected()
+	{
+		// The unmasked start of the pattern was searched for
+		// case-sensitively, even with -i.
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "AB", true);
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "ab", true);
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "aC", false);
+		_SniffOneTestHelper("1.0 (-i '#AB' & \\xFF\\xFF\\x00)", "#ax", true);
+		_SniffOneTestHelper("1.0 (-i '#AB' & \\xFF\\xFF\\x00)", "#bx", false);
+		_SniffOneTestHelper("1.0 [0:2] (-i 'AB' & \\xFF\\xFF)", "xxab", true);
+		_SniffOneTestHelper("1.0 (-i 'AB' & \\xFF\\xFF)", "xab", false);
 	}
 };
 

@@ -717,23 +717,23 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 		return status;
 
 	FT_Face face;
-	FT_Error error = FT_New_Face(gFreeTypeLibrary, path.Path(), -1, &face);
+	FT_Error error = OpenFace(path.Path(), -1, &face);
 	if (error != 0)
 		return B_ERROR;
 	FT_Long count = face->num_faces;
-	FT_Done_Face(face);
+	CloseFace(face);
 
 	for (FT_Long i = 0; i < count; i++) {
-		FT_Error error = FT_New_Face(gFreeTypeLibrary, path.Path(), -(i + 1), &face);
+		FT_Error error = OpenFace(path.Path(), -(i + 1), &face);
 		if (error != 0)
 			return B_ERROR;
 		uint32 variableCount = (face->style_flags & 0x7fff0000) >> 16;
-		FT_Done_Face(face);
+		CloseFace(face);
 
 		uint32 j = variableCount == 0 ? 0 : 1;
 		do {
 			FT_Long faceIndex = i | (j << 16);
-			error = FT_New_Face(gFreeTypeLibrary, path.Path(), faceIndex, &face);
+			error = OpenFace(path.Path(), faceIndex, &face);
 			if (error != 0)
 				return B_ERROR;
 

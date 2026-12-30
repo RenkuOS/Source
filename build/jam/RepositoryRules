@@ -128,6 +128,10 @@ rule RemoteRepositoryFetchPackage repository : package : fileName
 	NoUpdate $(downloadedFile) ;
 		# Don't download the file again when something in the repository
 		# changes. It is (supposed to be) still the same file.
+	if [ on $(repository) return $(HAIKU_REPOSITORY_PREPARED) ] {
+		# The prepare script has staged the packages the server lacks.
+		DOWNLOAD_KEEP_EXISTING on $(downloadedFile) = 1 ;
+	}
 	return $(downloadedFile) ;
 }
 
@@ -177,7 +181,20 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 			$(HAIKU_PACKAGING_ARCH) ] ;
 	MakeLocate $(packagesChecksumFile) : $(repositoriesDir) ;
 	Depends $(packagesChecksumFile) : $(thisPackageRepositoryFile) ;
-	ChecksumFileSHA256 $(packagesChecksumFile) : $(thisPackageRepositoryFile) ;
+
+	# A pin list changed here has no snapshot on the server. If a script
+	# build/scripts/prepare-<repository>-<architecture>-repo exists, it
+	# rebuilds the cache from an older snapshot and writes that snapshot's
+	# checksum, so the unchanged packages are still found there.
+	local prepareScript ;
+	if $(HAIKU_NO_DOWNLOADS) != 1 {
+		prepareScript = [ Glob $(HAIKU_TOP)/build/scripts
+			: prepare-$(repository:G=:L)-$(architecture)-repo ] ;
+	}
+	if ! $(prepareScript) {
+		ChecksumFileSHA256 $(packagesChecksumFile)
+			: $(thisPackageRepositoryFile) ;
+	}
 
 	local repositoryInfo = $(repository:G=repository-info)-info ;
 	local repositoryFile = $(repository:G=repository-cache) ;
@@ -199,6 +216,10 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 		}
 		RepositoryCache $(repositoryFile) : $(repositoryInfo)
 			: $(packageFiles) ;
+	} else if $(prepareScript) {
+		HAIKU_REPOSITORY_PREPARED on $(repository) = 1 ;
+		PrepareRepositoryCache $(packagesChecksumFile) $(repositoryFile)
+			: $(prepareScript) : $(thisPackageRepositoryFile) ;
 	} else {
 		# download repository file
 		local repoUrl
@@ -227,6 +248,29 @@ rule RemotePackageRepository repository : architecture : repositoryUrl
 	HAIKU_REPOSITORY_CONFIG_FILE on $(repository) = $(repositoryConfig) ;
 	HAIKU_REPOSITORY_PACKAGES_CHECKSUM_FILE on $(repository)
 		= $(packagesChecksumFile) ;
+}
+
+
+rule PrepareRepositoryCache targets : script : definitionFile
+{
+	# PrepareRepositoryCache <checksum file> <cache file> : <script>
+	#	: <repository definition file> ;
+	local tool = <build>package_repo ;
+	Depends $(targets) : $(script) $(tool) $(definitionFile) ;
+	# Jam makes the cache wait for the checksum file, but not the other way
+	# round: with -j, whatever reads the checksum file could start while the
+	# script still runs. Make both wait for the script.
+	Depends $(targets[2]) : $(targets[1]) ;
+	PrepareRepositoryCache1 $(targets) : $(script) $(tool) $(definitionFile) ;
+}
+
+
+actions PrepareRepositoryCache1
+{
+	mkdir -p "$(HAIKU_DOWNLOAD_DIR)"
+	$(HOST_ADD_BUILD_COMPATIBILITY_LIB_DIR) \
+	bash "$(2[1])" "$(1[1])" "$(1[2])" "$(HAIKU_DOWNLOAD_DIR)" "$(2[2])" \
+		"$(2[3])" $(HOST_SHA256)
 }
 
 
