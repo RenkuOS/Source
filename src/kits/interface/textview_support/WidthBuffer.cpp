@@ -18,6 +18,7 @@
 #include <Font.h>
 #include <Locker.h>
 
+#include <float.h>
 #include <stdio.h>
 
 
@@ -279,7 +280,7 @@ WidthBuffer::Hash(uint32 val)
 		should be put.
 	\param inStyle the font.
 	\return The width of the supplied string (which should be multiplied by
-		the size of the font).
+		the size of the font), or 0 if it could not be measured.
 */
 float
 WidthBuffer::HashEscapements(const char* inText, int32 numChars, int32 textLen,
@@ -289,8 +290,17 @@ WidthBuffer::HashEscapements(const char* inText, int32 numChars, int32 textLen,
 	ASSERT(numChars > 0);
 	ASSERT(textLen > 0);
 
+	// GetEscapements() does not tell when it fails, for example because
+	// app_server is gone. It leaves the array alone then, and what is in there
+	// must not be cached. No character is that wide.
+	const float kNoEscapement = -FLT_MAX;
 	float* escapements = new float[numChars];
+	escapements[0] = kNoEscapement;
 	inStyle->GetEscapements(inText, numChars, escapements);
+	if (escapements[0] == kNoEscapement) {
+		delete[] escapements;
+		return 0;
+	}
 
 	_width_table_ &table = fBuffer[tableIndex];
 	hashed_escapement* widths = static_cast<hashed_escapement*>(table.widths);

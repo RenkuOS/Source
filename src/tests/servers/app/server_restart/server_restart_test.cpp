@@ -26,6 +26,11 @@
 	- \c loopers: many mostly idle windows reconnect, while the main thread
 	  reconnects bitmaps (order of the looper list lock and AppServerLink).
 	- \c mixed: all kinds of requests in several threads.
+	- \c text: a BTextView lays out characters it has not seen before, so the
+	  first ones after a kill are measured without app_server. Once it is back,
+	  they must be as wide as BFont says; too narrow letters would overlap.
+	  Another thread asks for the height of a font, which must be set even if
+	  app_server is gone. If their requests fail, they got a wrong value then.
 
 	In every second round, the new app_server is killed as well as soon as the
 	first thread has reached it, while the others are still reconnecting.
@@ -40,6 +45,7 @@
 
 
 #include <image.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,12 +57,13 @@
 #include <Message.h>
 #include <OS.h>
 #include <Picture.h>
+#include <TextView.h>
 #include <View.h>
 #include <Window.h>
 
 
 static const char* kKinds[] = {"main", "window", "bitmaps", "pictures",
-	"loopers", "mixed"};
+	"loopers", "mixed", "text"};
 static const int32 kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
 static const int32 kMaxSlots = 16;
 static const int32 kMaxRounds = 8;
@@ -142,6 +149,97 @@ string_width_thread(void* slot)
 	while (true) {
 		request_string_width((Slot*)slot);
 		snooze(500);
+	}
+	return B_OK;
+}
+
+
+/*!	Writes characters nobody has asked for yet to \a text. They are for
+	private use, and no font has them, so their width is the one of the missing
+	glyph, no matter which fallback fonts app_server has found already.
+*/
+static void
+get_new_text(char* text, int32 length)
+{
+	static uint32 sNext = 0xf0000;
+	for (int32 i = 0; i < length; i++, sNext++) {
+		*text++ = 0xf0 | (sNext >> 18);
+		*text++ = 0x80 | ((sNext >> 12) & 0x3f);
+		*text++ = 0x80 | ((sNext >> 6) & 0x3f);
+		*text++ = 0x80 | (sNext & 0x3f);
+	}
+	*text = '\0';
+}
+
+
+/*!	Makes sure that new memory of that size does not happen to contain the
+	right widths of the text before.
+*/
+static void
+overwrite_free_memory(size_t size)
+{
+	static void* volatile sBlocks[64];
+		// volatile, or the compiler leaves all of this out
+	for (int32 i = 0; i < 64; i++) {
+		sBlocks[i] = malloc(size);
+		if (sBlocks[i] != NULL)
+			memset(sBlocks[i], 0, size);
+	}
+	for (int32 i = 0; i < 64; i++)
+		free(sBlocks[i]);
+}
+
+
+static status_t
+text_width_thread(void* _slot)
+{
+	Slot* slot = (Slot*)_slot;
+	const int32 kLength = 16;
+	char text[kLength * 4 + 1];
+	get_new_text(text, kLength);
+
+	BRect frame(0, 0, 999, 99);
+	BTextView view(frame, "text", frame, B_FOLLOW_NONE, B_WILL_DRAW);
+	view.SetWordWrap(false);
+	BFont font;
+	view.GetFontAndColor(0, &font);
+
+	while (true) {
+		begin_request(slot);
+		overwrite_free_memory(kLength * sizeof(float));
+		view.SetText(text);
+		const float width = view.LineWidth(0);
+		const float expected = font.StringWidth(text);
+			// 0 without app_server
+		const bool success = expected > 0 && fabsf(width - expected) < 0.1f;
+		end_request(slot, success);
+
+		// Go on with the same text until it is right. A wrong width in the
+		// cache of BTextView stays there.
+		if (success)
+			get_new_text(text, kLength);
+		snooze(5000);
+	}
+	return B_OK;
+}
+
+
+static status_t
+font_height_thread(void* _slot)
+{
+	Slot* slot = (Slot*)_slot;
+	bool alwaysSet = true;
+	while (true) {
+		begin_request(slot);
+		BFont font;
+		font.SetSize(font.Size());
+			// makes it forget the height
+		font_height height = {-1, -1, -1};
+		font.GetHeight(&height);
+		if (height.ascent < 0)
+			alwaysSet = false;
+		end_request(slot, alwaysSet && height.ascent > 0);
+		snooze(5000);
 	}
 	return B_OK;
 }
@@ -333,6 +431,10 @@ run_child(const char* kind, area_id sharedArea, int32 index, team_id parent)
 		start_thread(picture_thread, "pictures");
 	if (mixed)
 		start_thread(string_width_thread, "string widths");
+	if (strcmp(kind, "text") == 0) {
+		start_thread(text_width_thread, "text widths");
+		start_thread(font_height_thread, "font heights");
+	}
 
 	const int32 windows = loopers ? 12 : mixed ? 3
 		: strcmp(kind, "window") == 0 ? 1 : 0;
