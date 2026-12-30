@@ -323,10 +323,10 @@ RemoteView::_SendMouseMessage(uint16 code, BPoint where)
 	event->FindInt32("buttons", &buttons);
 	message.Add(buttons);
 
-	if (code == RP_MOUSE_DOWN)
+	if (code == RP_MOUSE_UP)
 		return;
 
-	int32 clicks;
+	int32 clicks = 1;
 	event->FindInt32("clicks", &clicks);
 	message.Add(clicks);
 }
@@ -819,7 +819,6 @@ RemoteView::_DrawThread()
 				if (message.Read(span) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_ARC_GRADIENT || code == RP_FILL_ARC_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
@@ -855,7 +854,6 @@ RemoteView::_DrawThread()
 				if (message.ReadList(points, 4) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_BEZIER_GRADIENT || code == RP_FILL_BEZIER_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
@@ -891,7 +889,6 @@ RemoteView::_DrawThread()
 				if (message.Read(rect) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_ELLIPSE_GRADIENT || code == RP_FILL_ELLIPSE_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
@@ -935,7 +932,6 @@ RemoteView::_DrawThread()
 				for (int32 i = 0; i < numPoints; i++)
 					message.Read(points[i]);
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_POLYGON_GRADIENT || code == RP_FILL_POLYGON_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
@@ -971,8 +967,7 @@ RemoteView::_DrawThread()
 				if (message.Read(rect) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
-				if (code == RP_STROKE_ARC_GRADIENT || code == RP_FILL_ARC_GRADIENT) {
+				if (code == RP_STROKE_RECT_GRADIENT || code == RP_FILL_RECT_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
 
@@ -1010,8 +1005,7 @@ RemoteView::_DrawThread()
 				if (message.Read(yRadius) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
-				if (code == RP_STROKE_ARC_GRADIENT || code == RP_FILL_ARC_GRADIENT) {
+				if (code == RP_STROKE_ROUND_RECT_GRADIENT || code == RP_FILL_ROUND_RECT_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
 
@@ -1072,7 +1066,6 @@ RemoteView::_DrawThread()
 				BGradient *gradient = NULL;
 				ObjectDeleter<BGradient> gradientDeleter;
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_SHAPE_GRADIENT || code == RP_FILL_SHAPE_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
@@ -1116,7 +1109,6 @@ RemoteView::_DrawThread()
 				if (message.Read(bounds) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_TRIANGLE_GRADIENT || code == RP_FILL_TRIANGLE_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;
@@ -1154,7 +1146,6 @@ RemoteView::_DrawThread()
 				if (message.ReadList(points, 2) != B_OK)
 					continue;
 
-				message.ReadGradient(&gradient);
 				if (code == RP_STROKE_LINE_GRADIENT) {
 					if (message.ReadGradient(&gradient) != B_OK)
 						continue;

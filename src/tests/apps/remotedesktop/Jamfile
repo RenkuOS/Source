@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests apps remotedesktop ;
+
+local serverDir = [ FDirName $(HAIKU_TOP) src servers app drawing interface
+	remote ] ;
+
+SubDirC++Flags [ FDefines CLIENT_COMPILE ] ;
+
+UsePrivateHeaders interface shared ;
+UseHeaders $(serverDir) ;
+
+# Tests the installed RemoteDesktop, or the one given as its argument.
+SimpleTest remote_desktop_client_test :
+	remote_desktop_client_test.cpp
+
+	RemoteMessage.cpp
+	StreamingRingBuffer.cpp
+
+	: be bnetapi [ TargetLibsupc++ ]
+;
+
+SEARCH on [ FGristFiles RemoteMessage.cpp StreamingRingBuffer.cpp ]
+	= $(serverDir) ;
