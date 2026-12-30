@@ -369,7 +369,8 @@ private:
 			void				_GetDecoratorSize(float* _borderWidth,
 									float* _tabHeight) const;
 			void				_ScaleFrame(BRect frame, float ratio,
-									bool updateSizeLimits);
+									bool updateSizeLimits,
+									bool scaleSizeLimits = true);
 			void				_ScaleFrameDone();
 			bool				_MergeFontsUpdated(BMessage* message);
 			void				_SendShowOrHideMessage();

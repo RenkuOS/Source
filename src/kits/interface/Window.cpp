@@ -1454,12 +1454,23 @@ FrameMoved(origin);
 			bool atMinHeight = followMin
 				&& Frame().Height() <= ceilf(fMinHeight);
 
-			fTopView->_FontsUpdated(message);
-
+			// Taken before the views are told, as they may size the window
+			// in their own handlers: the change mustn't size it again then.
+			// Their layouts only ask to be laid out again, later.
 			BRect frame = Frame();
+			float limits[4];
+			GetSizeLimits(&limits[0], &limits[1], &limits[2], &limits[3]);
+
+			fTopView->_FontsUpdated(message);
 			target->MessageReceived(message);
 
-			if (atMinWidth || atMinHeight) {
+			// limits the application set for the new fonts aren't scaled
+			float newLimits[4];
+			GetSizeLimits(&newLimits[0], &newLimits[1], &newLimits[2],
+				&newLimits[3]);
+			bool ownLimits = !std::equal(limits, limits + 4, newLimits);
+
+			if ((atMinWidth || atMinHeight) && frame == Frame()) {
 				UpdateSizeLimits();
 				ResizeTo(atMinWidth ? fMinWidth : Frame().Width(),
 					atMinHeight ? fMinHeight : Frame().Height());
@@ -1477,12 +1488,15 @@ FrameMoved(origin);
 					&& waiting->FindFloat("ratio", &waitingRatio) == B_OK
 					&& waiting->ReplaceFloat("ratio", waitingRatio * ratio)
 						== B_OK;
+				if (merged && ownLimits)
+					waiting->SetBool("own limits", true);
 				queue->Unlock();
 
 				if (!merged) {
 					// once the views have taken their new sizes
 					BMessage scaleFrame(kMsgScaleFrame);
 					scaleFrame.AddFloat("ratio", ratio);
+					scaleFrame.AddBool("own limits", ownLimits);
 					PostMessage(&scaleFrame, this);
 				}
 			}
@@ -1497,7 +1511,8 @@ FrameMoved(origin);
 			if (message->FindFloat("ratio", &ratio) != B_OK)
 				break;
 
-			_ScaleFrame(Frame(), ratio, true);
+			_ScaleFrame(Frame(), ratio, true,
+				!message->GetBool("own limits", false));
 			_ScaleFrameDone();
 			break;
 		}
@@ -3376,11 +3391,13 @@ BWindow::_CreateTopView()
 
 
 /*!	Resizes the window from \a frame by the \a ratio of a change of the user
-	interface scale, and the size limits with it. _ScaleFrameDone() finishes
-	the change.
+	interface scale, and the size limits with it, unless \a scaleSizeLimits is
+	false: the application has set them for the new scale. _ScaleFrameDone()
+	finishes the change.
 */
 void
-BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
+BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits,
+	bool scaleSizeLimits)
 {
 	// Start from the frame an earlier change meant the window to have
 	// before size limits, rounding and the screen got in the way, unless it
@@ -3415,7 +3432,7 @@ BWindow::_ScaleFrame(BRect frame, float ratio, bool updateSizeLimits)
 
 	if (updateSizeLimits && (fFlags & B_AUTO_UPDATE_SIZE_LIMITS) != 0)
 		UpdateSizeLimits();
-	else {
+	else if (scaleSizeLimits) {
 		// limits in pixels, set by the application, or those the layout
 		// will set again
 		float minWidth, maxWidth, minHeight, maxHeight;
