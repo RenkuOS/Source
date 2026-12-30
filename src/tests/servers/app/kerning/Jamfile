@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app kerning ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest kerning_test :
+	kerning_test.cpp
+	: be [ TargetLibsupc++ ]
+;
