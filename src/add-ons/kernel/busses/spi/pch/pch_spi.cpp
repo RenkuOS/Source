@@ -257,6 +257,15 @@ transfer(spi_bus_cookie cookie, const spi_device_config* config,
 {
 	pch_spi_info* bus = (pch_spi_info*)cookie;
 
+	// Releasing chip select between two transfers has not been shown to work:
+	// on a MacBookPro14,1, the keyboard then often answered commands wrong,
+	// with every pause tried. Refuse it, before anything is sent. After the
+	// last transfer, chip select is released anyway.
+	for (size_t i = 0; i + 1 < count; i++) {
+		if (transfers[i].cs_change)
+			return B_NOT_SUPPORTED;
+	}
+
 	status_t status = configure_port(bus, config);
 	if (status != B_OK)
 		return status;
@@ -269,12 +278,6 @@ transfer(spi_bus_cookie cookie, const spi_device_config* config,
 			break;
 
 		delay(transfers[i].delay_us);
-
-		if (transfers[i].cs_change && i + 1 < count) {
-			set_chip_select(bus, config, false);
-			spin(10);
-			set_chip_select(bus, config, true);
-		}
 	}
 	set_chip_select(bus, config, false);
 

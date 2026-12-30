@@ -40,7 +40,8 @@ typedef struct spi_transfer {
 	size_t		length;
 	uint32		delay_us;			// wait after this transfer
 	bool		cs_change;			// release chip select after this transfer
-									// and assert it again before the next
+									// and assert it again before the next;
+									// a controller may not support this
 } spi_transfer;
 
 
