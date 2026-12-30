@@ -11,12 +11,10 @@
 #include "DrawingEngine.h"
 
 #include <Bitmap.h>
-#include <StackOrHeapArray.h>
 
 #include <stdio.h>
 
 #include <algorithm>
-#include <stack>
 
 #include "DrawState.h"
 #include "GlyphLayoutEngine.h"
@@ -415,123 +413,16 @@ DrawingEngine::SetTransform(const BAffineTransform& transform, int32 xOffset,
 // #pragma mark -
 
 
-// CopyRegion() does a topological sort of the rects in the
-// region. The algorithm was suggested by Ingo Weinhold.
-// It compares each rect with each rect and builds a tree
-// of successors so we know the order in which they can be copied.
-// For example, let's suppose these rects are in a BRegion:
-//                        ************
-//                        *    B     *
-//                        ************
-//      *************
-//      *           *
-//      *     A     ****************
-//      *           **             *
-//      **************             *
-//                   *     C       *
-//                   *             *
-//                   *             *
-//                   ***************
-// When copying stuff from LEFT TO RIGHT, TOP TO BOTTOM, the
-// result of the sort will be C, A, B. For this direction, we search
-// for the rects that have no neighbors to their right and to their
-// bottom, These can be copied without drawing into the area of
-// rects yet to be copied. If you move from RIGHT TO LEFT, BOTTOM TO TOP,
-// you go look for the ones that have no neighbors to their top and left.
-//
-// Here I draw some rays to illustrate LEFT TO RIGHT, TOP TO BOTTOM:
-//                        ************
-//                        *    B     *
-//                        ************
-//      *************
-//      *           *
-//      *     A     ****************-----------------
-//      *           **             *
-//      **************             *
-//                   *     C       *
-//                   *             *
-//                   *             *
-//                   ***************
-//                   |
-//                   |
-//                   |
-//                   |
-// There are no rects in the area defined by the rays to the right
-// and bottom of rect C, so that's the one we want to copy first
-// (for positive x and y offsets).
-// Since A is to the left of C and B is to the top of C, The "node"
-// for C will point to the nodes of A and B as its "successors". Therefore,
-// A and B will have an "indegree" of 1 for C pointing to them. C will
-// have an "indegree" of 0, because there was no rect to which C
-// was to the left or top of. When comparing A and B, neither is left
-// or top from the other and in the sense that the algorithm cares about.
+/*!	Copies the rects of \a region so that none is drawn over another one that
+	has yet to be copied.
 
-// NOTE: comparison of coordinates assumes that rects don't overlap
-// and don't share the actual edge either (as is the case in BRegions).
-
-struct node {
-	node()
-	{
-		pointers = NULL;
-	}
-
-	node(const BRect& r, int32 maxPointers)
-	{
-		init(r, maxPointers);
-	}
-
-	~node()
-	{
-		delete [] pointers;
-	}
-
-	void init(const BRect& r, int32 maxPointers)
-	{
-		rect = r;
-		pointers = new(std::nothrow) node*[maxPointers];
-		in_degree = 0;
-		next_pointer = 0;
-	}
-
-	void push(node* node)
-	{
-		pointers[next_pointer] = node;
-		next_pointer++;
-	}
-
-	node* top()
-	{
-		return pointers[next_pointer];
-	}
-
-	node* pop()
-	{
-		node* ret = top();
-		next_pointer--;
-		return ret;
-	}
-
-	BRect	rect;
-	int32	in_degree;
-	node**	pointers;
-	int32	next_pointer;
-};
-
-
-static bool
-is_left_of(const BRect& a, const BRect& b)
-{
-	return (a.right < b.left);
-}
-
-
-static bool
-is_above(const BRect& a, const BRect& b)
-{
-	return (a.bottom < b.top);
-}
-
-
+	A BRegion keeps its rects in bands from top to bottom. The rects of a band
+	have the same top and bottom, and are sorted from left to right. Moving
+	down, it is therefore enough to start with the lowest band, and moving to
+	the right, to start with the last rect of each band. Rects in different
+	bands have no rows in common, so if only xOffset is set, the order of the
+	bands doesn't matter.
+*/
 void
 DrawingEngine::CopyRegion(/*const*/ BRegion* region, int32 xOffset,
 	int32 yOffset)
@@ -544,86 +435,41 @@ DrawingEngine::CopyRegion(/*const*/ BRegion* region, int32 xOffset,
 
 	AutoFloatingOverlaysHider _(fGraphicsCard, frame);
 
-	int32 count = region->CountRects();
+	// the rects from begin up to, but without, end are yet to be copied
+	int32 begin = 0;
+	int32 end = region->CountRects();
+	while (begin < end) {
+		// find the first and last rect of the next band
+		int32 first;
+		int32 last;
+		if (yOffset > 0) {
+			first = last = end - 1;
+			const int32 top = region->RectAtInt(last).top;
+			while (first > begin && region->RectAtInt(first - 1).top == top)
+				first--;
+			end = first;
+		} else {
+			first = last = begin;
+			const int32 top = region->RectAtInt(first).top;
+			while (last + 1 < end && region->RectAtInt(last + 1).top == top)
+				last++;
+			begin = last + 1;
+		}
 
-	// TODO: make this step unnecessary
-	// (by using different stack impl inside node)
-	BStackOrHeapArray<node, 64> nodes(count);
-	for (int32 i= 0; i < count; i++) {
-		nodes[i].init(region->RectAt(i), count);
-		if (nodes[i].pointers == NULL)
-			return;
-	}
-
-	for (int32 i = 0; i < count; i++) {
-		BRect a = region->RectAt(i);
-		for (int32 k = i + 1; k < count; k++) {
-			BRect b = region->RectAt(k);
-			int cmp = 0;
-			// compare horizontally
-			if (xOffset > 0) {
-				if (is_left_of(a, b)) {
-					cmp -= 1;
-				} else if (is_left_of(b, a)) {
-					cmp += 1;
-				}
-			} else if (xOffset < 0) {
-				if (is_left_of(a, b)) {
-					cmp += 1;
-				} else if (is_left_of(b, a)) {
-					cmp -= 1;
-				}
-			}
-			// compare vertically
-			if (yOffset > 0) {
-				if (is_above(a, b)) {
-					cmp -= 1;
-				} else if (is_above(b, a)) {
-					cmp += 1;
-				}
-			} else if (yOffset < 0) {
-				if (is_above(a, b)) {
-					cmp += 1;
-				} else if (is_above(b, a)) {
-					cmp -= 1;
-				}
-			}
-			// add appropriate node as successor
-			if (cmp > 0) {
-				nodes[i].push(&nodes[k]);
-				nodes[k].in_degree++;
-			} else if (cmp < 0) {
-				nodes[k].push(&nodes[i]);
-				nodes[i].in_degree++;
-			}
+		if (xOffset > 0) {
+			for (int32 i = last; i >= first; i--)
+				CopyRect(region->RectAt(i), xOffset, yOffset);
+		} else {
+			for (int32 i = first; i <= last; i++)
+				CopyRect(region->RectAt(i), xOffset, yOffset);
 		}
 	}
-	// put all nodes onto a stack that have an "indegree" count of zero
-	std::stack<node*> inDegreeZeroNodes;
-	for (int32 i = 0; i < count; i++) {
-		if (nodes[i].in_degree == 0) {
-			inDegreeZeroNodes.push(&nodes[i]);
-		}
-	}
-	// pop the rects from the stack, do the actual copy operation
-	// and decrease the "indegree" count of the other rects not
-	// currently on the stack and to which the current rect pointed
-	// to. If their "indegree" count reaches zero, put them onto the
-	// stack as well.
 
-	while (!inDegreeZeroNodes.empty()) {
-		node* n = inDegreeZeroNodes.top();
-		inDegreeZeroNodes.pop();
-
-		BRect touched = CopyRect(n->rect, xOffset, yOffset);
-		fGraphicsCard->Invalidate(touched);
-
-		for (int32 k = 0; k < n->next_pointer; k++) {
-			n->pointers[k]->in_degree--;
-			if (n->pointers[k]->in_degree == 0)
-				inDegreeZeroNodes.push(n->pointers[k]);
-		}
-	}
+	// All at once: the compositor merges each call into its damage region,
+	// which takes longer the more rects that has.
+	region->OffsetBy(xOffset, yOffset);
+	fGraphicsCard->InvalidateRegion(*region);
+	region->OffsetBy(-xOffset, -yOffset);
 }
 
 
