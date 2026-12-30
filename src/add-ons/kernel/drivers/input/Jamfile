@@ -1,5 +1,6 @@
 SubDir HAIKU_TOP src add-ons kernel drivers input ;
 
+SubInclude HAIKU_TOP src add-ons kernel drivers input apple_spi ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input bluetooth_hid ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input goodix_touch ;
 SubInclude HAIKU_TOP src add-ons kernel drivers input hyperv_hid ;
