@@ -706,6 +706,19 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 
 	Volume* volume = (Volume*)_volume->private_volume;
 
+	// Only root may check, repair, or resize the volume, or change its boot
+	// code. bfs_create_index()/bfs_remove_index() check the same way.
+	switch (cmd) {
+		case BFS_IOCTL_START_CHECKING:
+		case BFS_IOCTL_STOP_CHECKING:
+		case BFS_IOCTL_CHECK_NEXT_NODE:
+		case BFS_IOCTL_UPDATE_BOOT_BLOCK:
+		case BFS_IOCTL_RESIZE:
+			if (geteuid() != 0)
+				return B_NOT_ALLOWED;
+			break;
+	}
+
 	switch (cmd) {
 #ifndef FS_SHELL
 		case B_TRIM_DEVICE:
@@ -769,9 +782,12 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		case BFS_IOCTL_STOP_CHECKING:
 		{
 			// stop checking
+			file_cookie* cookie = (file_cookie*)_cookie;
 			CheckVisitor* checker = volume->CheckVisitor();
-			if (checker == NULL)
+			if (checker == NULL
+				|| (cookie->open_mode & BFS_OPEN_MODE_CHECKING) == 0) {
 				return B_NO_INIT;
+			}
 
 			// before the visitor is deleted, as another check can start then,
 			// and set its own thread
@@ -779,7 +795,6 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			status_t status = checker->StopChecking();
 
 			if (status == B_OK) {
-				file_cookie* cookie = (file_cookie*)_cookie;
 				cookie->open_mode &= ~BFS_OPEN_MODE_CHECKING;
 
 				status = user_memcpy(buffer, &checker->Control(),
@@ -793,9 +808,12 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 		case BFS_IOCTL_CHECK_NEXT_NODE:
 		{
 			// check next
+			file_cookie* cookie = (file_cookie*)_cookie;
 			CheckVisitor* checker = volume->CheckVisitor();
-			if (checker == NULL)
+			if (checker == NULL
+				|| (cookie->open_mode & BFS_OPEN_MODE_CHECKING) == 0) {
 				return B_NO_INIT;
+			}
 
 			volume->SetCheckingThread(find_thread(NULL));
 
@@ -1186,7 +1204,7 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		RETURN_ERROR(B_NO_MEMORY);
 
 	// initialize the cookie
-	cookie->open_mode = openMode;
+	cookie->open_mode = openMode & BFS_OPEN_MODE_USER_MASK;
 	cookie->last_size = 0;
 	cookie->last_notification = system_time();
 
@@ -1838,8 +1856,10 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 		// "chkbfs" exited abnormally, so we have to stop it here...
 		FATAL(("check process was aborted!\n"));
 		volume->SetCheckingThread(-1);
-		volume->CheckVisitor()->StopChecking();
-		volume->DeleteCheckVisitor();
+		if (volume->CheckVisitor() != NULL) {
+			volume->CheckVisitor()->StopChecking();
+			volume->DeleteCheckVisitor();
+		}
 	}
 
 	if ((cookie->open_mode & O_NOCACHE) != 0 && inode->FileCache() != NULL)
