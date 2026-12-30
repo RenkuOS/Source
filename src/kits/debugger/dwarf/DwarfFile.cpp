@@ -1042,9 +1042,12 @@ DwarfFile::_ParseDebugInfoSection(uint8 _addressSize, bool isBigEndian)
 		if (version >= 5) {
 			uint8 unitType = dataReader.Read<uint8>(0);
 			if (unitType != DW_UT_compile) {
+				// Type, partial and skeleton units are not loaded. Stop
+				// here as for an invalid length: the units before this one
+				// are kept, the file still loads.
 				WARNING("\"%s\": Unsupported unit type %d\n",
 					fName, unitType);
-				return B_UNSUPPORTED;
+				break;
 			}
 		}
 
