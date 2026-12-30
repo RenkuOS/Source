@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <condition_variable.h>
+#include <driver_settings.h>
 #include <AutoDeleter.h>
 #include <kernel.h>
 #include <smp.h>
@@ -119,6 +120,7 @@ typedef struct {
 	uint32					block_size;
 	uint32					max_io_blocks;
 	status_t				media_status;
+	bool					read_only;
 
 	DMAResource				dma_resource;
 	sem_id					dma_buffers_sem;
@@ -164,7 +166,7 @@ get_geometry(nvme_disk_handle* handle, device_geometry* geometry)
 	geometry->device_type = B_DISK;
 	geometry->removable = false;
 
-	geometry->read_only = false;
+	geometry->read_only = info->read_only;
 	geometry->write_once = false;
 
 	TRACE("get_geometry(): %" B_PRId32 ", %" B_PRId32 ", %" B_PRId32 ", %" B_PRId32 ", %d, %d, %d, %d\n",
@@ -192,6 +194,29 @@ nvme_disk_set_capacity(nvme_disk_driver_info* info, uint64 capacity,
 
 
 static int32 nvme_interrupt_handler(void* _info);
+
+
+/*!	Returns whether the controller must not be written to: it is one that is
+	not trusted with it yet, and the driver settings file "nvme_disk" does not
+	contain "allow_untested_writes true".
+*/
+static bool
+is_read_only(nvme_disk_driver_info* info)
+{
+	if ((info->ctrlr->quirks & NVME_QUIRK_READ_ONLY) == 0)
+		return false;
+
+	bool allowWrites = false;
+	void* settings = load_driver_settings("nvme_disk");
+	if (settings != NULL) {
+		allowWrites = get_driver_boolean_parameter(settings,
+			"allow_untested_writes", false, false);
+		unload_driver_settings(settings);
+	}
+	TRACE_ALWAYS("\twriting to this controller is untested: %s\n",
+		allowWrites ? "allowed by the settings" : "read-only");
+	return !allowWrites;
+}
 
 
 /*!	Sets the controller features the driver uses: once at init, and again
@@ -288,6 +313,8 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		TRACE_ERROR("failed to open the controller!\n");
 		return B_ERROR;
 	}
+
+	info->read_only = is_read_only(info);
 
 	if ((info->ctrlr->quirks & NVME_QUIRK_NO_ASPM) != 0)
 		disable_link_power_saving(pci, pcidev);
@@ -789,6 +816,12 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 static status_t
 do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 {
+	if (request->write && info->read_only) {
+		request->status = B_READ_ONLY_DEVICE;
+		request->lba_count = 0;
+		return B_READ_ONLY_DEVICE;
+	}
+
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
 		request->status = EINPROGRESS;
@@ -925,6 +958,11 @@ static void
 do_io(nvme_disk_handle* handle, io_request* request)
 {
 	CALLED();
+
+	if (request->IsWrite() && handle->info->read_only) {
+		request->SetStatusAndNotify(B_READ_ONLY_DEVICE);
+		return;
+	}
 
 	const off_t ns_end = (handle->info->capacity * handle->info->block_size);
 	if ((request->Offset() + (off_t)request->Length()) > ns_end) {
@@ -1159,6 +1197,9 @@ nvme_disk_write(void* cookie, off_t pos, const void* buffer, size_t* length)
 	CALLED();
 	nvme_disk_handle* handle = (nvme_disk_handle*)cookie;
 
+	if (handle->info->read_only)
+		return B_READ_ONLY_DEVICE;
+
 	const off_t ns_end = (handle->info->capacity * handle->info->block_size);
 	if (pos >= ns_end)
 		return B_BAD_VALUE;
@@ -1180,6 +1221,9 @@ static status_t
 nvme_disk_flush(nvme_disk_driver_info* info)
 {
 	CALLED();
+
+	if (info->read_only)
+		return B_OK;
 
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
@@ -1207,6 +1251,9 @@ nvme_disk_trim(nvme_disk_driver_info* info, fs_trim_data* trimData)
 {
 	CALLED();
 	trimData->trimmed_size = 0;
+
+	if (info->read_only)
+		return B_READ_ONLY_DEVICE;
 
 	const off_t deviceSize = info->capacity * info->block_size; // in bytes
 	if (deviceSize < 0)

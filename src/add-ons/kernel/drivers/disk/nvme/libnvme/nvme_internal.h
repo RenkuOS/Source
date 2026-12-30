@@ -109,6 +109,12 @@
 #define NVME_QUIRK_QDEPTH_ONE		0x40
 
 /*
+ * Writing to these controllers has not been tested enough: they are read-only
+ * unless the user allows more.
+ */
+#define NVME_QUIRK_READ_ONLY		0x80
+
+/*
  * Queues may consist of a contiguous block of physical
  * memory or optionally a non-contiguous set of physical
  * memory pages (defined by a Physical Region Pages List)
