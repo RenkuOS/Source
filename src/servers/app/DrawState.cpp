@@ -16,6 +16,7 @@
 
 #include "DrawState.h"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 
@@ -598,11 +599,26 @@ DrawState::ClipToRect(BRect rect, bool inverse)
 	}
 
 	if (!fCombinedTransform.IsIdentity()) {
-		if (fCombinedTransform.IsDilation()) {
-			BPoint points[2] = { rect.LeftTop(), rect.RightBottom() };
-			fCombinedTransform.Apply(&points[0], 2);
-			rect.Set(points[0].x, points[0].y, points[1].x, points[1].y);
+		// The scale is applied to the clipping region later, but has to come
+		// before the transform. That only works out without a scale.
+		if (fCombinedTransform.IsDilation() && fCombinedScale == 1.0) {
+			// Transform the area of the pixels, it might get mirrored.
+			BPoint a = rect.LeftTop();
+			BPoint b = rect.RightBottom() + BPoint(1, 1);
+			fCombinedTransform.Apply(&a);
+			fCombinedTransform.Apply(&b);
+			// Rounding errors must not add pixels: Painter has 1/256 of one.
+			const float kTolerance = 1.0f / 256;
+			rect.left = floorf(min_c(a.x, b.x) + kTolerance);
+			rect.top = floorf(min_c(a.y, b.y) + kTolerance);
+			rect.right = max_c(rect.left,
+				ceilf(max_c(a.x, b.x) - kTolerance) - 1);
+			rect.bottom = max_c(rect.top,
+				ceilf(max_c(a.y, b.y) - kTolerance) - 1);
 		} else {
+			// include the right and bottom pixels
+			rect.right++;
+			rect.bottom++;
 			uint32 ops[] = {
 				OP_MOVETO | OP_LINETO | 3,
 				OP_CLOSE
@@ -647,6 +663,10 @@ DrawState::ClipToRect(BRect rect, bool inverse)
 }
 
 
+/*!	Clips to where Painter would fill the shape: it applies the scale and origin
+	first, and then the transform around the origin in whole pixels.
+	This changes the points of \a shape.
+*/
 void
 DrawState::ClipToShape(shape_data* shape, bool inverse)
 {
@@ -657,8 +677,18 @@ DrawState::ClipToShape(shape_data* shape, bool inverse)
 	if (convert_arcs(*shape, converted))
 		shape = &converted;
 
-	if (!fCombinedTransform.IsIdentity())
-		fCombinedTransform.Apply(shape->ptList, shape->ptCount);
+	const BPoint center(floorf(fCombinedOrigin.x), floorf(fCombinedOrigin.y));
+	const BPoint offset = fCombinedOrigin - center;
+	if (!fCombinedTransform.IsIdentity() || fCombinedScale != 1.0
+		|| fCombinedOrigin != B_ORIGIN) {
+		for (int32 i = 0; i < shape->ptCount; i++) {
+			BPoint point = shape->ptList[i];
+			point.x = point.x * fCombinedScale + offset.x;
+			point.y = point.y * fCombinedScale + offset.y;
+			fCombinedTransform.Apply(&point);
+			shape->ptList[i] = point + center;
+		}
+	}
 
 	BReference<AlphaMask> const mask(ShapeAlphaMask::Create(GetAlphaMask(), *shape,
 		BPoint(0, 0), inverse), true);
