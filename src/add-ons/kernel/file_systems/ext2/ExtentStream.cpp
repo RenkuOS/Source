@@ -220,6 +220,7 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 			TRACE("Enlarge() last %" B_PRIu64 " allocatedPos %" B_PRIu64 "\n",
 				last.PhysicalBlock() + last.Length(), fAllocatedPos);
 			if (last.PhysicalBlock() + last.Length() == fAllocatedPos
+				&& (off_t)last.LogicalBlock() + last.Length() >= fNumBlocks
 				&& (last.Length() + allocated) <= EXT2_EXTENT_MAX_LENGTH) {
 				if (stream != fStream) {
 					stream = (ext2_extent_stream *)cached.SetToWritable(
