@@ -623,6 +623,17 @@ extern int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr);
 extern void nvme_ctrlr_flush_posted_writes(struct nvme_ctrlr *ctrlr);
 
 /**
+ * @brief Tell a controller that its power is about to go off
+ *
+ * @param ctrlr	Controller handle
+ *
+ * The controller writes what it holds in volatile memory to the medium. No
+ * command may be outstanding, and none may be submitted afterwards, unless the
+ * controller was reset with nvme_ctrlr_reset_hung().
+ */
+extern void nvme_ctrlr_prepare_power_off(struct nvme_ctrlr *ctrlr);
+
+/**
  * @brief Get a specific feature of a controller
  *
  * @param ctrlr		Controller handle

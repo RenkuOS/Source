@@ -1179,6 +1179,17 @@ void nvme_ctrlr_detach(struct nvme_ctrlr *ctrlr)
 }
 
 /*
+ * Tell a controller that its power is about to go off.
+ */
+void nvme_ctrlr_prepare_power_off(struct nvme_ctrlr *ctrlr)
+{
+	pthread_mutex_lock(&ctrlr->lock);
+	if (!ctrlr->failed)
+		nvme_ctrlr_shutdown(ctrlr);
+	pthread_mutex_unlock(&ctrlr->lock);
+}
+
+/*
  * Reset a controller that stopped completing commands.
  */
 int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr)

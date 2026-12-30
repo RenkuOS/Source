@@ -128,6 +128,11 @@ typedef struct {
 
 	rw_lock					rounded_write_lock;
 
+	// held for reading while a command is outstanding, and for writing from
+	// when the controller was told that the power goes off, until it did or
+	// turned out not to
+	rw_lock					power_off_lock;
+
 	ConditionVariable		interrupt;
 	int32					polling;
 
@@ -192,6 +197,8 @@ nvme_disk_set_capacity(nvme_disk_driver_info* info, uint64 capacity,
 
 
 static int32 nvme_interrupt_handler(void* _info);
+static void nvme_disk_power_off(bool reboot, void* _info);
+static void nvme_disk_power_off_failed(bool reboot, void* _info);
 
 
 /*!	Sets the controller features the driver uses: once at init, and again
@@ -517,6 +524,15 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	// set up rounded-write lock
 	rw_lock_init(&info->rounded_write_lock, "nvme rounded writes");
 
+	rw_lock_init(&info->power_off_lock, "nvme power off");
+	status_t hookStatus = register_kernel_shutdown_hook(nvme_disk_power_off,
+		nvme_disk_power_off_failed, info);
+	if (hookStatus != B_OK) {
+		TRACE_ERROR("could not register the shutdown hook, the write cache "
+			"will not be flushed before power off: %s\n",
+			strerror(hookStatus));
+	}
+
 	*_cookie = info;
 	return B_OK;
 }
@@ -528,9 +544,13 @@ nvme_disk_uninit_device(void* _cookie)
 	CALLED();
 	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_cookie;
 
+	// this waits for a hook that is running
+	unregister_kernel_shutdown_hook(nvme_disk_power_off, info);
+
 	remove_io_interrupt_handler(info->info.u.h0.interrupt_line,
 		nvme_interrupt_handler, (void*)info);
 
+	rw_lock_destroy(&info->power_off_lock);
 	rw_lock_destroy(&info->rounded_write_lock);
 	mutex_destroy(&info->reset_lock);
 
@@ -609,14 +629,15 @@ io_finished_callback(status_t* status, const struct nvme_cpl* cpl)
 }
 
 
-/*!	Resets the controller after a command did not complete in time, unless
-	another thread has already reset it since \a resetCount was read.
+/*!	Resets the controller, for the given \a reason, unless another thread has
+	already reset it since \a resetCount was read.
 	Returns whether the controller was reset (or found failed) by this call.
 	Afterwards, every command that was queued or outstanding has been
 	completed with an error.
 */
 static bool
-reset_hung_controller(nvme_disk_driver_info* info, int32 resetCount)
+reset_controller(nvme_disk_driver_info* info, int32 resetCount,
+	const char* reason)
 {
 	MutexLocker locker(info->reset_lock);
 	if (atomic_get(&info->reset_count) != resetCount)
@@ -626,7 +647,7 @@ reset_hung_controller(nvme_disk_driver_info* info, int32 resetCount)
 	// pending or submitted at any time during the reset sees it changed.
 	atomic_add(&info->reset_count, 1);
 
-	TRACE_ERROR("command timed out, resetting the controller\n");
+	TRACE_ERROR("%s, resetting the controller\n", reason);
 	if (nvme_ctrlr_reset_hung(info->ctrlr) != 0) {
 		TRACE_ERROR("controller reset failed!\n");
 	} else {
@@ -715,7 +736,7 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 
 		// The controller has not completed the command in time; it has
 		// probably stopped processing commands altogether.
-		if (reset_hung_controller(info, resetCount)) {
+		if (reset_controller(info, resetCount, "command timed out")) {
 			// The reset completed all commands it knew about. If this one
 			// is still pending, no queue holds it anymore.
 			if (status == EINPROGRESS)
@@ -785,6 +806,8 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 static status_t
 do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 {
+	ReadLocker powerOffLocker(info->power_off_lock);
+
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
 		request->status = EINPROGRESS;
@@ -1177,6 +1200,8 @@ nvme_disk_flush(nvme_disk_driver_info* info)
 {
 	CALLED();
 
+	ReadLocker powerOffLocker(info->power_off_lock);
+
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
 		status_t status = EINPROGRESS;
@@ -1195,6 +1220,42 @@ nvme_disk_flush(nvme_disk_driver_info* info)
 			continue;
 		return status;
 	}
+}
+
+
+/*!	Called when the system is about to be switched off or restarted: lets the
+	device write its volatile cache to the medium. What is written after the
+	last sync would be lost otherwise.
+*/
+static void
+nvme_disk_power_off(bool reboot, void* _info)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_info;
+
+	// Wait for the outstanding commands, which await_status() does not let take
+	// for ever. The lock is kept, so that whatever needs the device from now on
+	// waits for the power to go off. The flush below may still lock it for
+	// reading, as this thread is the writer.
+	rw_lock_write_lock(&info->power_off_lock);
+
+	status_t status = nvme_disk_flush(info);
+	nvme_ctrlr_prepare_power_off(info->ctrlr);
+	TRACE_ALWAYS("ready for power off: %s\n", strerror(status));
+}
+
+
+/*!	Called by the same thread when the system could not be switched off or
+	restarted after all: a controller that was shut down processes commands
+	again only after a reset.
+*/
+static void
+nvme_disk_power_off_failed(bool reboot, void* _info)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_info;
+
+	reset_controller(info, atomic_get(&info->reset_count),
+		"the power did not go off");
+	rw_lock_write_unlock(&info->power_off_lock);
 }
 
 
@@ -1253,6 +1314,8 @@ nvme_disk_trim(nvme_disk_driver_info* info, fs_trim_data* trimData)
 
 		trimmingSize += length;
 	}
+
+	ReadLocker powerOffLocker(info->power_off_lock);
 
 	int32 resetCount = atomic_get(&info->reset_count);
 	status_t status = EINPROGRESS;
