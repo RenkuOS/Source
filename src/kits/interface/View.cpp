@@ -375,6 +375,32 @@ ViewState::UpdateFrom(BPrivate::PortLink &link)
 }	// namespace BPrivate
 
 
+/*!	Whether \a state holds all that ViewState::UpdateFrom() would ask app_server
+	for, so that the view can be removed without asking.
+*/
+static bool
+is_state_known(const BPrivate::ViewState* state)
+{
+	// UpdateFrom() doesn't get these from app_server.
+	const uint32 kNotAsked = B_VIEW_CLIP_REGION_BIT | B_VIEW_VIEW_COLOR_BIT
+		| B_VIEW_WHICH_VIEW_COLOR_BIT | B_VIEW_WHICH_LOW_COLOR_BIT
+		| B_VIEW_WHICH_HIGH_COLOR_BIT | B_VIEW_PARENT_COMPOSITE_BIT;
+	const uint32 kNeeded
+		= (B_VIEW_ALL_BITS | B_VIEW_SERVER_STATE_BIT) & ~kNotAsked;
+	if ((state->valid_flags & kNeeded) != kNeeded)
+		return false;
+
+	// app_server answers with the font size times the scale of all states, and
+	// AS_VIEW_SET_STATE relies on getting it back like that.
+	if (state->scale != 1.0f || state->pushed_state != NULL)
+		return false;
+
+	// Given only a face, app_server chooses the style by itself.
+	return (state->font_flags & (B_FONT_FACE | B_FONT_FAMILY_AND_STYLE))
+		!= B_FONT_FACE;
+}
+
+
 static void
 free_pushed_states(BPrivate::ViewState* state)
 {
@@ -1909,8 +1935,10 @@ BView::PushState()
 	BPrivate::ViewState* below = new(std::nothrow) BPrivate::ViewState(*fState);
 	if (below != NULL)
 		fState->pushed_state = below;
-	else
+	else {
 		free_pushed_states(fState);
+		fState->valid_flags &= ~B_VIEW_SERVER_STATE_BIT;
+	}
 
 	// The composite of the state below is the new parent composite, as in
 	// app_server's DrawState: TransformTo() then needs no round trip, which
@@ -3155,7 +3183,8 @@ BView::ConstrainClippingRegion(BRegion* region)
 
 		_FlushIfNotInTransaction();
 
-		fState->valid_flags &= ~B_VIEW_CLIP_REGION_BIT;
+		fState->valid_flags
+			&= ~(B_VIEW_CLIP_REGION_BIT | B_VIEW_SERVER_STATE_BIT);
 		fState->archiving_flags |= B_VIEW_CLIP_REGION_BIT;
 	}
 }
@@ -4680,6 +4709,9 @@ BView::BeginPicture(BPicture* picture)
 		fCurrentPicture = picture;
 
 		fOwner->fLink->StartMessage(AS_VIEW_BEGIN_PICTURE);
+
+		// app_server only records some of the following state changes
+		fState->valid_flags &= ~B_VIEW_SERVER_STATE_BIT;
 	}
 }
 
@@ -4700,6 +4732,8 @@ BView::AppendToPicture(BPicture* picture)
 			fCurrentPicture = picture;
 			fOwner->fLink->StartMessage(AS_VIEW_APPEND_TO_PICTURE);
 			fOwner->fLink->Attach<int32>(token);
+
+			fState->valid_flags &= ~B_VIEW_SERVER_STATE_BIT;
 		}
 	}
 }
@@ -4905,6 +4939,9 @@ BView::BeginLayer(uint8 opacity)
 		fOwner->fLink->StartMessage(AS_VIEW_BEGIN_LAYER);
 		fOwner->fLink->Attach<uint8>(opacity);
 		_FlushIfNotInTransaction();
+
+		// app_server changes the drawing and blending mode for the layer
+		fState->valid_flags &= ~B_VIEW_SERVER_STATE_BIT;
 	}
 }
 
@@ -5188,6 +5225,11 @@ BView::_RemoveSelf()
 	_CheckLock();
 
 	if (owner != NULL) {
+		// Removing a view from a bitmap has always waited for the drawing, and
+		// applications may read the bits next. Asking for the state waits, too.
+		if (owner->IsOffscreenWindow() && is_state_known(fState))
+			owner->Sync();
+
 		_UpdateStateForRemove();
 		_Detach();
 	}
@@ -6440,6 +6482,8 @@ BView::_ClipToRect(BRect rect, bool inverse)
 		fOwner->fLink->Attach<bool>(inverse);
 		fOwner->fLink->Attach<BRect>(rect);
 		_FlushIfNotInTransaction();
+
+		fState->valid_flags &= ~B_VIEW_SERVER_STATE_BIT;
 	}
 }
 
@@ -6988,11 +7032,19 @@ BView::_Pulse()
 void
 BView::_UpdateStateForRemove()
 {
-	// TODO: _CheckLockAndSwitchCurrent() would be good enough, no?
-	if (!_CheckOwnerLockAndSwitchCurrent())
-		return;
+	if (is_state_known(fState)) {
+		// what UpdateFrom() does besides getting the values
+		fState->font_flags = B_FONT_ALL;
+		fState->valid_flags |= ~(B_VIEW_CLIP_REGION_BIT
+			| B_VIEW_PARENT_COMPOSITE_BIT);
+		fState->valid_flags &= ~B_VIEW_CLIP_REGION_BIT;
+	} else {
+		// TODO: _CheckLockAndSwitchCurrent() would be good enough, no?
+		if (!_CheckOwnerLockAndSwitchCurrent())
+			return;
 
-	fState->UpdateFrom(*fOwner->fLink);
+		fState->UpdateFrom(*fOwner->fLink);
+	}
 //	if (!fState->IsValid(B_VIEW_FRAME_BIT)) {
 //		fOwner->fLink->StartMessage(AS_VIEW_GET_COORD);
 //

@@ -49,6 +49,10 @@ enum {
 
 	B_VIEW_ALL_BITS				= 0x00ffffff,
 
+	// not valid: app_server may hold state of the view that the client doesn't
+	// know, like its user clipping
+	B_VIEW_SERVER_STATE_BIT		= 0x01000000,
+
 	// these used for archiving only
 	B_VIEW_RESIZE_BIT			= 0x00001000,
 	B_VIEW_FLAGS_BIT			= 0x00002000,
