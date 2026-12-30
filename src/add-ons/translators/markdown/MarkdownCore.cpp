@@ -169,6 +169,7 @@ public:
 	void LeaveSpan(MD_SPANTYPE type, void* detail);
 	void Text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size);
 	void Finish();
+	bool TooLarge() const { return fTooLarge; }
 
 private:
 	struct ListState {
@@ -229,6 +230,7 @@ private:
 	int fLink = 0;
 	bool fAtLineStart = true;
 	bool fLineHasText = false;
+	bool fTooLarge = false;
 	bool fInTable = false;
 	bool fInTableHeader = false;
 	unsigned fTableCellIndex = 0;
@@ -271,8 +273,10 @@ Builder::AppendWithStyle(const char* text, size_t size, const Style& style)
 		return;
 
 	size_t offset = fDocument.text.size();
-	if (size > kMaxOutputSize - offset)
+	if (size > kMaxOutputSize - offset) {
+		fTooLarge = true;
 		throw std::length_error("output too large");
+	}
 	fDocument.text.append(text, size);
 
 	if (fDocument.runs.empty()
@@ -977,6 +981,7 @@ MakeParser()
 struct HtmlSink {
 	std::string* html;
 	bool failed;
+	bool tooLarge;
 };
 
 
@@ -984,8 +989,10 @@ void
 AppendHtml(const MD_CHAR* text, MD_SIZE size, void* userdata)
 {
 	HtmlSink* sink = static_cast<HtmlSink*>(userdata);
-	if (sink->failed || size > kMaxOutputSize - sink->html->size()) {
-		sink->failed = true;
+	if (sink->failed)
+		return;
+	if (size > kMaxOutputSize - sink->html->size()) {
+		sink->failed = sink->tooLarge = true;
 		return;
 	}
 	try {
@@ -1045,8 +1052,10 @@ NeutralizeUrls(std::string& html)
 
 
 bool
-Render(const char* input, size_t size, Document& document)
+Render(const char* input, size_t size, Document& document, bool* tooLarge)
 {
+	if (tooLarge != NULL)
+		*tooLarge = false;
 	document.text.clear();
 	document.runs.clear();
 
@@ -1065,6 +1074,8 @@ Render(const char* input, size_t size, Document& document)
 	int result = md_parse(input, static_cast<MD_SIZE>(size), &parser,
 		&builder);
 	if (result != 0) {
+		if (tooLarge != NULL)
+			*tooLarge = builder.TooLarge();
 		document.text.clear();
 		document.runs.clear();
 		return false;
@@ -1076,8 +1087,10 @@ Render(const char* input, size_t size, Document& document)
 
 
 bool
-RenderHtml(const char* input, size_t size, std::string& html)
+RenderHtml(const char* input, size_t size, std::string& html, bool* tooLarge)
 {
+	if (tooLarge != NULL)
+		*tooLarge = false;
 	html.clear();
 	if (input == NULL || size > std::numeric_limits<unsigned>::max())
 		return false;
@@ -1085,10 +1098,12 @@ RenderHtml(const char* input, size_t size, std::string& html)
 	html = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n"
 		"</head>\n<body>\n";
 
-	HtmlSink sink = { &html, false };
+	HtmlSink sink = { &html, false, false };
 	int result = md_html(input, static_cast<MD_SIZE>(size), AppendHtml, &sink,
 		kParserFlags, MD_HTML_FLAG_SKIP_UTF8_BOM);
 	if (result != 0 || sink.failed) {
+		if (tooLarge != NULL)
+			*tooLarge = sink.tooLarge;
 		html.clear();
 		return false;
 	}

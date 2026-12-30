@@ -47,14 +47,17 @@ struct Document {
 
 // Renders Markdown to plain UTF-8 text plus a style run per formatting change.
 // The first run is always at offset 0 when the text is not empty.
-bool Render(const char* input, size_t size, Document& document);
+// When it fails, tooLarge tells whether the output got over the size limit.
+bool Render(const char* input, size_t size, Document& document,
+	bool* tooLarge = NULL);
 
 // True when the start of the input is UTF-8 text without NUL bytes. Any
 // such text is valid Markdown.
 bool LooksLikeText(const char* input, size_t size);
 
 // Renders Markdown to a standalone HTML document (UTF-8).
-bool RenderHtml(const char* input, size_t size, std::string& html);
+bool RenderHtml(const char* input, size_t size, std::string& html,
+	bool* tooLarge = NULL);
 
 } // namespace MarkdownCore
 

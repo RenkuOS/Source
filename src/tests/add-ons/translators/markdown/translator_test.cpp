@@ -383,6 +383,30 @@ TestRoster(BTranslatorRoster& roster, const char* path)
 			B_TRANSLATOR_TEXT);
 		Check(status == B_FILE_TOO_LARGE && largeOutput.BufferLength() == 0,
 			"input over 16 MiB is refused");
+
+		// 3 MB that would become over 128 MiB of text and HTML
+		std::string table;
+		for (int i = 0; i < 32; i++)
+			table += "|a";
+		table += "|\n";
+		for (int i = 0; i < 32; i++)
+			table += "|-";
+		table += "|\n";
+		for (int i = 0; i < 1500000; i++)
+			table += "b\n";
+		BMallocIO tableInput;
+		Fill(tableInput, table);
+		const uint32 formats[] = { B_TRANSLATOR_TEXT, B_STYLED_TEXT_FORMAT,
+			kHtmlFormat };
+		for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+			BMallocIO tableOutput;
+			tableInput.Seek(0, SEEK_SET);
+			status = roster.Translate(&tableInput, &plainInfo, NULL,
+				&tableOutput, formats[i]);
+			Check(status == B_FILE_TOO_LARGE
+				&& tableOutput.BufferLength() == 0,
+				"output over 128 MiB is refused as too large");
+		}
 	}
 
 	markdownInput.Seek(0, SEEK_SET);

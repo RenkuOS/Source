@@ -462,16 +462,21 @@ MarkdownTranslator::Translate(BPositionIO* inSource,
 		}
 		input.resize(total);
 
+		bool tooLarge;
 		if (outType == HTML_TEXT_FORMAT) {
 			std::string html;
-			if (!MarkdownCore::RenderHtml(input.data(), input.size(), html))
-				return B_NO_MEMORY;
+			if (!MarkdownCore::RenderHtml(input.data(), input.size(), html,
+					&tooLarge)) {
+				return tooLarge ? B_FILE_TOO_LARGE : B_NO_MEMORY;
+			}
 			return WriteAll(outDestination, html.data(), html.size());
 		}
 
 		MarkdownCore::Document document;
-		if (!MarkdownCore::Render(input.data(), input.size(), document))
-			return B_NO_MEMORY;
+		if (!MarkdownCore::Render(input.data(), input.size(), document,
+				&tooLarge)) {
+			return tooLarge ? B_FILE_TOO_LARGE : B_NO_MEMORY;
+		}
 
 		if (outType == B_TRANSLATOR_TEXT) {
 			return WriteAll(outDestination, document.text.data(),

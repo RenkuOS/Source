@@ -273,10 +273,14 @@ TestOutputLimit()
 	// 3 MB that would become 144 MB of text and 500 MB of HTML
 	for (int i = 0; i < 1500000; i++)
 		input += "b\n";
-	Check(!MarkdownCore::Render(input.data(), input.size(), document)
-		&& document.text.empty(), "too much text is refused");
-	Check(!MarkdownCore::RenderHtml(input.data(), input.size(), html)
-		&& html.empty(), "too much HTML is refused");
+	bool tooLarge = false;
+	Check(!MarkdownCore::Render(input.data(), input.size(), document,
+			&tooLarge)
+		&& tooLarge && document.text.empty(), "too much text is refused");
+	tooLarge = false;
+	Check(!MarkdownCore::RenderHtml(input.data(), input.size(), html,
+			&tooLarge)
+		&& tooLarge && html.empty(), "too much HTML is refused");
 }
 
 static void
