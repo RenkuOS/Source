@@ -3560,7 +3560,18 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			uint32 mode;
 			link.Read<uint32>(&mode);
 
+			// Nobody sees what is drawn while the display is off. This order
+			// makes sure that the compositor draws for a display that is on,
+			// even if another application sets the mode at the same time.
+			Compositor* compositor = fDesktop->GetCompositor();
+			if (mode == B_DPMS_OFF && compositor != NULL)
+				compositor->SetSuspended(true);
+
 			status_t status = fDesktop->HWInterface()->SetDPMSMode(mode);
+			if (compositor != NULL
+				&& fDesktop->HWInterface()->DPMSMode() != B_DPMS_OFF) {
+				compositor->SetSuspended(false);
+			}
 			fLink.StartMessage(status);
 
 			fLink.Flush();
@@ -3787,6 +3798,11 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				// A new area holds nothing yet.
 				interface->IncludeAllScreenChanges(fScreenObserver);
 			}
+
+			// Nothing else draws the screen while the display is suspended.
+			Compositor* compositor = fDesktop->GetCompositor();
+			if (compositor != NULL && compositor->IsSuspended())
+				compositor->Flush();
 
 			// Take the changes before reading: whatever is drawn while
 			// we copy is reported again by the next read.

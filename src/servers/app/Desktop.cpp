@@ -2639,8 +2639,19 @@ Desktop::SetDisplaySuspended(bool suspended)
 		if (suspended) {
 			_SuspendDirectFrameBufferAccess();
 
+			// Set first, so that a client that turns the display on right
+			// after it was suspended has the last word (see AS_SET_DPMS).
+			if (fCompositor.IsSet())
+				fCompositor->SetSuspended(true);
+
 			AutoWriteLocker screenLocker(fScreenLock);
 			status_t status = HWInterface()->Suspend();
+			// The framebuffer driver suspends nothing: a screen connected to a
+			// closed laptop still shows the picture.
+			if (fCompositor.IsSet() && (status != B_OK
+					|| HWInterface()->DPMSMode() != B_DPMS_OFF)) {
+				fCompositor->SetSuspended(false);
+			}
 			if (status != B_OK) {
 				screenLocker.Unlock();
 				_ResumeDirectFrameBufferAccess();
@@ -2649,6 +2660,11 @@ Desktop::SetDisplaySuspended(bool suspended)
 		}
 
 		_SuspendDirectFrameBufferAccess();
+
+		// Also if this fails, as the display may be turned on in another way.
+		// The compositor waits for the window lock before it draws.
+		if (fCompositor.IsSet())
+			fCompositor->SetSuspended(false);
 
 		AutoWriteLocker screenLocker(fScreenLock);
 		status_t status = HWInterface()->Resume();
@@ -4620,6 +4636,10 @@ void
 Desktop::_ScreenChanged(Screen* screen)
 {
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
+
+	// Setting a mode turns a suspended display on.
+	if (fCompositor.IsSet())
+		fCompositor->SetSuspended(false);
 
 	// the entire screen is dirty, because we're actually
 	// operating on an all new buffer in memory
