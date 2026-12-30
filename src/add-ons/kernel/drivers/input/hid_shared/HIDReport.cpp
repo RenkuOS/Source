@@ -39,7 +39,8 @@ HIDReport::HIDReport(HIDParser *parser, uint8 type, uint8 id)
 		fReportStatus(B_NO_INIT),
 		fCurrentReport(NULL),
 		fCurrentReportLength(0),
-		fBusyCount(0)
+		fBusyCount(0),
+		fScheduleErrors(0)
 {
 #ifndef USERLAND_HID
 	fConditionVariable.Init(this, "hid report");
@@ -290,7 +291,9 @@ HIDReport::WaitForReport(bigtime_t timeout)
 	fConditionVariable.Add(&conditionVariableEntry);
 	status_t result = fParser->Device()->MaybeScheduleTransfer(this);
 	if (result != B_OK) {
-		TRACE_ALWAYS("scheduling transfer failed\n");
+		// a failed bus fails each transfer: log the first ones only
+		if (atomic_add(&fScheduleErrors, 1) < 10)
+			TRACE_ALWAYS("scheduling transfer failed\n");
 		// listeners take "busy" for a status stored by SetReport(), not for a
 		// busy bus
 		return result == B_BUSY ? B_DEV_NOT_READY : result;

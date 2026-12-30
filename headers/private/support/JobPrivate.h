@@ -35,6 +35,11 @@ public:
 		fJob.SetState(state);
 	}
 
+	void SetResult(status_t result)
+	{
+		fJob.fResult = result;
+	}
+
 	void NotifyStateListeners()
 	{
 		fJob.NotifyStateListeners();

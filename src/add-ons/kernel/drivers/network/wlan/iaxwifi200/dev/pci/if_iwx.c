@@ -4532,7 +4532,6 @@ iwx_rx_addbuf(struct iwx_softc *sc, int size, int idx)
 	struct iwx_rx_data *data = &ring->data[idx];
 	struct mbuf *m;
 	int err;
-	int fatal = 0;
 
 	m = m_gethdr(M_DONTWAIT, MT_DATA);
 	if (m == NULL)
@@ -4548,19 +4547,28 @@ iwx_rx_addbuf(struct iwx_softc *sc, int size, int idx)
 		return ENOBUFS;
 	}
 
-	if (data->m != NULL) {
+	if (data->m != NULL)
 		bus_dmamap_unload(sc->sc_dmat, data->map);
-		fatal = 1;
-	}
 
 	m->m_len = m->m_pkthdr.len = m->m_ext.ext_size;
 	err = bus_dmamap_load_mbuf(sc->sc_dmat, data->map, m,
 	    BUS_DMA_READ|BUS_DMA_NOWAIT);
 	if (err) {
-		/* XXX */
-		if (fatal)
-			panic("%s: could not load RX mbuf", DEVNAME(sc));
 		m_freem(m);
+
+		/*
+		 * There was no memory for a bounce buffer. Keep the old mbuf
+		 * in the ring. The map has no bounce buffer, so the old mbuf
+		 * was loaded without one and can be loaded like that again.
+		 */
+		if (data->m != NULL) {
+			if (bus_dmamap_load_mbuf(sc->sc_dmat, data->map,
+			    data->m, BUS_DMA_READ|BUS_DMA_NOWAIT) != 0)
+				panic("%s: could not reload RX mbuf",
+				    DEVNAME(sc));
+			bus_dmamap_sync(sc->sc_dmat, data->map, 0, size,
+			    BUS_DMASYNC_PREREAD);
+		}
 		return err;
 	}
 	data->m = m;
@@ -10400,7 +10408,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 			/* Take mbuf m0 off the RX ring. */
 			if (iwx_rx_addbuf(sc, IWX_RBUF_SIZE, sc->rxq.cur)) {
 				ifp->if_ierrors++;
-				break;
+				/* Skip this frame, m0 stays in the ring. */
+				nmpdu = 0;
+				goto next;
 			}
 			KASSERT(data->m != m0);
 		}
@@ -10789,6 +10799,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 			iwx_cmd_done(sc, qid, idx, code);
 		}
 
+next:
 		offset += roundup(len, IWX_FH_RSCSR_FRAME_ALIGN);
 
 		/* AX210 devices ship only one packet per Rx buffer. */

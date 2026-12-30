@@ -29,6 +29,9 @@
 
 
 #define ATA_MAX_DMA_FAILURES		3
+#define ATAPI_MAX_PIO_BYTE_COUNT	0xf800
+	// most bytes to ask for at once: even, fits the 16 bit register, and
+	// holds whole 2048 byte sectors
 #define ATA_STANDARD_TIMEOUT		10 * 1000 * 1000
 #define ATA_RELEASE_TIMEOUT			10 * 1000 * 1000
 #define ATA_SIGNATURE_ATA			0x0000

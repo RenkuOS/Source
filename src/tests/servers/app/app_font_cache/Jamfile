@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app app_font_cache ;
+
+UseLibraryHeaders agg ;
+UsePrivateHeaders app graphics interface shared support ;
+
+local appServerDir = [ FDirName $(HAIKU_TOP) src servers app ] ;
+UseHeaders [ FDirName $(appServerDir) ] ;
+UseHeaders [ FDirName $(appServerDir) drawing ] ;
+UseHeaders [ FDirName $(appServerDir) drawing Painter ] ;
+UseHeaders [ FDirName $(appServerDir) font ] ;
+UseBuildFeatureHeaders freetype ;
+
+SEARCH_SOURCE += $(appServerDir) ;
+SEARCH_SOURCE += [ FDirName $(appServerDir) font ] ;
+
+local font_src =
+	Angle.cpp
+	AppFontManager.cpp
+	FontCache.cpp
+	FontCacheEntry.cpp
+	FontEngine.cpp
+	FontFamily.cpp
+	FontManager.cpp
+	FontStyle.cpp
+	GlobalFontManager.cpp
+	MultiLocker.cpp
+	ServerFont.cpp
+	;
+
+Includes [ FGristFiles font_cache_test.cpp font_threads_test.cpp $(font_src) ]
+	: [ BuildFeatureAttribute freetype : headers ] ;
+
+# The font code of app_server, for tests that don't need a running one.
+StaticLibrary libtestfont.a :
+	$(font_src)
+;
+
+SimpleTest font_cache_test :
+	font_cache_test.cpp
+	: libtestfont.a be libpainter.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	libtextencoding.so shared [ TargetLibstdc++ ]
+;
+
+SimpleTest font_threads_test :
+	font_threads_test.cpp
+	: libtestfont.a be libpainter.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	libtextencoding.so shared [ TargetLibstdc++ ]
+;
+
+# Tests the running app_server.
+SimpleTest app_font_test :
+	app_font_test.cpp
+	: be [ TargetLibsupc++ ]
+;

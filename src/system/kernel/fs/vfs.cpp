@@ -43,6 +43,7 @@
 #include <fd.h>
 #include <file_cache.h>
 #include <fs/node_monitor.h>
+#include <heap.h>
 #include <KPath.h>
 #include <lock.h>
 #include <low_resource_manager.h>
@@ -302,7 +303,24 @@ struct VnodeHash {
 	}
 };
 
-typedef BOpenHashTable<VnodeHash> VnodeTable;
+/*!	Allocates the vnode and the mount table without waiting for memory. They are
+	resized with sVnodeLock or sMountLock write locked. Finishing I/O, which is
+	what frees memory, needs sVnodeLock, and its holder may wait for sMountLock.
+	A failed resize only leaves the table at its old size.
+*/
+struct VFSTableAllocator {
+	void* Allocate(size_t size) const
+	{
+		return malloc_etc(size, HEAP_DONT_WAIT_FOR_MEMORY);
+	}
+
+	void Free(void* memory) const
+	{
+		free(memory);
+	}
+};
+
+typedef BOpenHashTable<VnodeHash, true, false, VFSTableAllocator> VnodeTable;
 
 
 struct MountHash {
@@ -330,7 +348,7 @@ struct MountHash {
 	}
 };
 
-typedef BOpenHashTable<MountHash> MountTable;
+typedef BOpenHashTable<MountHash, true, false, VFSTableAllocator> MountTable;
 
 } // namespace
 
@@ -3671,6 +3689,47 @@ zero_iovecs(const iovec* vecs, size_t vecCount, size_t bytes)
 }
 
 
+/*!	Calls the read_pages() or write_pages() hook, or read() or write() if the
+	file system does not have it. That is the case for ramfs and udf, for
+	example.
+*/
+static status_t
+transfer_pages(struct vnode* vnode, void* cookie, off_t pos, const iovec* vecs,
+	size_t count, size_t* _numBytes, bool doWrite)
+{
+	if (doWrite && HAS_FS_CALL(vnode, write_pages)) {
+		return FS_CALL(vnode, write_pages, cookie, pos, vecs, count,
+			_numBytes);
+	}
+	if (!doWrite && HAS_FS_CALL(vnode, read_pages))
+		return FS_CALL(vnode, read_pages, cookie, pos, vecs, count, _numBytes);
+
+	size_t bytesLeft = *_numBytes;
+	*_numBytes = 0;
+
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		const size_t length = min_c(vecs[i].iov_len, bytesLeft);
+		if (length == 0)
+			continue;
+
+		size_t bytes = length;
+		status_t status = doWrite
+			? FS_CALL(vnode, write, cookie, pos, vecs[i].iov_base, &bytes)
+			: FS_CALL(vnode, read, cookie, pos, vecs[i].iov_base, &bytes);
+		if (status != B_OK)
+			return status;
+
+		*_numBytes += bytes;
+		if (bytes != length)
+			break;
+		pos += bytes;
+		bytesLeft -= bytes;
+	}
+
+	return B_OK;
+}
+
+
 /*!	Does the dirty work of combining the file_io_vecs with the iovecs
 	and calls the file system hooks to read/write the request to disk.
 */
@@ -3704,8 +3763,8 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 			size = numBytes;
 
 		if (fileVecs[0].offset >= 0) {
-			status = FS_CALL(vnode, read_pages, cookie, fileVecs[0].offset,
-				&vecs[vecIndex], vecCount - vecIndex, &size);
+			status = transfer_pages(vnode, cookie, fileVecs[0].offset,
+				&vecs[vecIndex], vecCount - vecIndex, &size, false);
 		} else {
 			// sparse read
 			zero_iovecs(&vecs[vecIndex], vecCount - vecIndex, size);
@@ -3804,12 +3863,9 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 					zero_iovecs(tempVecs, tempCount, bytes);
 					status = B_OK;
 				}
-			} else if (doWrite) {
-				status = FS_CALL(vnode, write_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
 			} else {
-				status = FS_CALL(vnode, read_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
+				status = transfer_pages(vnode, cookie, fileOffset, tempVecs,
+					tempCount, &bytes, doWrite);
 			}
 			if (status != B_OK)
 				return status;
@@ -5263,6 +5319,7 @@ vfs_new_io_context(const io_context* parentContext, bool purgeCloseOnExec)
 	memset(context, 0, sizeof(io_context));
 	context->ref_count = 1;
 	rw_lock_init(&context->lock, "I/O context");
+	B_INITIALIZE_SPINLOCK(&context->select_infos_lock);
 
 	WriteLocker contextLocker(context->lock);
 	ReadLocker parentLocker;
@@ -9572,12 +9629,15 @@ _user_open_entry_ref(dev_t device, ino_t inode, const char* userName,
 	if (status != B_OK)
 		return status;
 
+	int result;
 	if ((openMode & O_CREAT) != 0) {
-		return file_create_entry_ref(device, inode, name, openMode, perms,
+		result = file_create_entry_ref(device, inode, name, openMode, perms,
 			false);
-	}
+	} else
+		result = file_open_entry_ref(device, inode, name, openMode, false);
 
-	return file_open_entry_ref(device, inode, name, openMode, false);
+	// see _user_open()
+	return syscall_restart_handle_post(result);
 }
 
 
@@ -9596,10 +9656,16 @@ _user_open(int fd, const char* userPath, int openMode, int perms)
 	if (status != B_OK)
 		return status;
 
+	int result;
 	if ((openMode & O_CREAT) != 0)
-		return file_create(fd, buffer, openMode, perms, false);
+		result = file_create(fd, buffer, openMode, perms, false);
+	else
+		result = file_open(fd, buffer, openMode, false);
 
-	return file_open(fd, buffer, openMode, false);
+	// An open that waited, for the other end of a FIFO for example, and was
+	// interrupted by a signal whose handler has SA_RESTART is restarted, as
+	// for flock() and F_SETLKW.
+	return syscall_restart_handle_post(result);
 }
 
 

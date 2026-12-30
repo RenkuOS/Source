@@ -116,6 +116,9 @@ struct ioapic {
 };
 
 
+static bool sIOAPICsInUse = false;
+
+
 // A mask has one bit per pin of an io-apic.
 static inline bool
 pin_mask_test(const uint64* mask, uint8 pin)
@@ -834,6 +837,7 @@ ioapic_init(kernel_args* args)
 
 	// prefer the ioapic over the normal pic
 	dprintf("using io-apics for interrupt routing\n");
+	sIOAPICsInUse = true;
 	arch_int_set_interrupt_controller(ioapicController);
 }
 
@@ -885,5 +889,64 @@ ioapic_routing_init()
 	for (int i = 0; i < table.Count(); i++) {
 		irq_routing_entry& entry = table.ElementAt(i);
 		ioapic_configure_io_interrupt(entry.irq, entry.trigger_mode, entry.polarity);
+	}
+}
+
+
+//	#pragma mark - suspend to RAM
+
+
+// The redirection tables of all io-apics, one after the other.
+static const int32 kMaxSavedRedirections = 1024;
+static uint64 sSavedRedirections[kMaxSavedRedirections];
+
+
+/*!	Saves the io-apics' redirection tables for ioapic_resume(). Interrupts
+	must be disabled. Fails unless the io-apics route the interrupts.
+*/
+status_t
+ioapic_suspend()
+{
+	if (!sIOAPICsInUse)
+		return B_NOT_SUPPORTED;
+
+	int32 index = 0;
+	for (struct ioapic* current = sIOAPICs; current != NULL;
+			current = current->next) {
+		if (index + current->max_redirection_entry + 1
+				> kMaxSavedRedirections) {
+			return B_NO_MEMORY;
+		}
+
+		for (int32 pin = 0; pin <= current->max_redirection_entry; pin++) {
+			sSavedRedirections[index++] = ioapic_read_64(*current,
+				IO_APIC_REDIRECTION_TABLE + pin * 2);
+		}
+	}
+
+	return B_OK;
+}
+
+
+/*!	Restores the io-apics after a suspend to RAM: their ID and the
+	redirection tables ioapic_suspend() saved. Interrupts must be disabled.
+*/
+void
+ioapic_resume()
+{
+	int32 index = 0;
+	for (struct ioapic* current = sIOAPICs; current != NULL;
+			current = current->next) {
+		uint32 id = ioapic_read_32(*current, IO_APIC_ID);
+		id &= ~(IO_APIC_ID_MASK << IO_APIC_ID_SHIFT);
+		ioapic_write_32(*current, IO_APIC_ID,
+			id | ((uint32)current->apic_id << IO_APIC_ID_SHIFT));
+
+		for (int32 pin = 0; pin <= current->max_redirection_entry; pin++) {
+			// An unmasked entry gets its destination before it is unmasked.
+			uint64 entry = sSavedRedirections[index++];
+			ioapic_write_64(*current, IO_APIC_REDIRECTION_TABLE + pin * 2,
+				entry, (entry & IO_APIC_INTERRUPT_MASKED) != 0);
+		}
 	}
 }

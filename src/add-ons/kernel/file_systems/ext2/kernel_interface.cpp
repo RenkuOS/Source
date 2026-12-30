@@ -178,15 +178,18 @@ ext2_write_fs_info(fs_volume* _volume, const struct fs_info* info, uint32 mask)
 	if (volume->IsReadOnly())
 		return B_READ_ONLY_DEVICE;
 
-	MutexLocker locker(volume->Lock());
-
 	status_t status = B_BAD_VALUE;
 
 	if (mask & FS_WRITE_FSINFO_NAME) {
 		Transaction transaction(volume->GetJournal());
+		MutexLocker locker(volume->Lock());
+
 		volume->SetName(info->volume_name);
 		status = volume->WriteSuperBlock(transaction);
-		transaction.Done();
+		locker.Unlock();
+
+		if (status == B_OK)
+			status = transaction.Done();
 	}
 	return status;
 }
@@ -403,8 +406,10 @@ ext2_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset,
 			return B_BAD_DATA;
 		}
 
-		off_t blockOffset = block << volume->BlockShift();
-		uint32 blockLength = volume->BlockSize() * count;
+		// "offset" can be in the middle of the first block
+		const uint32 inBlock = offset & (volume->BlockSize() - 1);
+		off_t blockOffset = (block << volume->BlockShift()) + inBlock;
+		uint32 blockLength = volume->BlockSize() * count - inBlock;
 
 		if (index > 0 && (vecs[index - 1].offset
 				== blockOffset - vecs[index - 1].length
@@ -643,8 +648,15 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		if ((mask & B_STAT_SIZE_INSECURE) == 0) {
 			rw_lock_write_unlock(inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
+			status = inode->FillGapWithZeros(oldSize, inode->Size());
 			rw_lock_write_lock(inode->Lock());
+			if (status != B_OK) {
+				// the new part may still hold old data: don't keep it (the
+				// aborted transaction only reloads the inode, not the size
+				// of the file cache and map)
+				inode->Resize(transaction, oldSize);
+				return status;
+			}
 		}
 
 		updateTime = true;
@@ -1289,7 +1301,7 @@ ext2_read_link(fs_volume *_volume, fs_vnode *_node, char *buffer,
 	size_t bytesToCopy = std::min(static_cast<size_t>(inode->Size()),
 		*_bufferSize);
 
-	if (inode->Size() > EXT2_SHORT_SYMLINK_LENGTH) {
+	if (inode->Size() >= EXT2_SHORT_SYMLINK_LENGTH) {
 		if (!inode->HasFileCache())
 			return B_BAD_DATA;
 		status_t result = inode->ReadAt(0, reinterpret_cast<uint8*>(buffer),

@@ -14,6 +14,12 @@
 
 #include <util/SplayTree.h>
 
+// the fs_shell has no userland
+#define IS_USER_ADDRESS(x)	false
+#define B_READ_DEVICE		0
+#define lock_memory(buffer, size, flags)	B_OK
+#define unlock_memory(buffer, size, flags)	do {} while (false)
+
 #else // !FS_SHELL
 
 #include <AutoDeleter.h>

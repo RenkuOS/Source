@@ -108,6 +108,23 @@ pci_root_init(device_node* node, void** _cookie)
 }
 
 
+static status_t
+pci_root_suspend(void* cookie, int32 state)
+{
+	domain_data* domainData = (domain_data*)cookie;
+	return gPCI->SaveState(domainData->bus);
+}
+
+
+static status_t
+pci_root_resume(void* cookie)
+{
+	domain_data* domainData = (domain_data*)cookie;
+	gPCI->RestoreState(domainData->bus);
+	return B_OK;
+}
+
+
 static int32
 pci_root_std_ops(int32 op, ...)
 {
@@ -138,6 +155,8 @@ struct pci_root_module_info gPCIRootModule = {
 		pci_root_register_child_devices,
 		NULL,	// rescan devices
 		NULL,	// device removed
+		pci_root_suspend,
+		pci_root_resume,
 	},
 
 	&pci_read_config,

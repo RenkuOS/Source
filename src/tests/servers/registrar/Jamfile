@@ -17,6 +17,10 @@ SimpleTest RosterShell
 
 SimpleTest message_deliverer_test : message_deliverer_test.cpp : be ;
 
+UsePrivateHeaders app ;
+
+SimpleTest is_app_registered_test : is_app_registered_test.cpp : be ;
+
 
 # libbe_test related stuff
 

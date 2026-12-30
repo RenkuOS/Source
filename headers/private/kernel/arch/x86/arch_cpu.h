@@ -37,6 +37,7 @@
 #define IA32_MSR_TSC					0x10
 #define IA32_MSR_PLATFORM_ID			0x17
 #define IA32_MSR_APIC_BASE				0x1b
+#define IA32_MSR_TSC_ADJUST				0x3b
 #define IA32_MSR_SPEC_CTRL				0x48
 #define IA32_MSR_PRED_CMD				0x49
 #define IA32_MSR_UCODE_WRITE			0x79	// IA32_BIOS_UPDT_TRIG
@@ -717,6 +718,7 @@ void x86_set_mtrrs(uint8 defaultType, const x86_mtrr_info* infos,
 void x86_init_fpu();
 bool x86_check_feature(uint32 feature, enum x86_feature_type type);
 bool x86_use_pat();
+void x86_reload_microcode(int currentCPU);
 void* x86_get_double_fault_stack(int32 cpu, size_t* _size);
 void* x86_get_debug_exception_stack(int32 cpu, size_t* _size);
 int32 x86_double_fault_get_cpu(void);

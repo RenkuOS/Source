@@ -298,6 +298,22 @@ ahci_sim_bus_removed(void *cookie)
 
 
 static status_t
+ahci_sim_suspend(void *cookie, int32 state)
+{
+	TRACE("ahci_sim_suspend, cookie %p\n", cookie);
+	return static_cast<AHCIController *>(cookie)->Suspend();
+}
+
+
+static status_t
+ahci_sim_resume(void *cookie)
+{
+	TRACE("ahci_sim_resume, cookie %p\n", cookie);
+	return static_cast<AHCIController *>(cookie)->Resume();
+}
+
+
+static status_t
 std_ops(int32 op, ...)
 {
 	switch (op) {
@@ -324,7 +340,9 @@ scsi_sim_interface gAHCISimInterface = {
 		ahci_sim_uninit_bus,
 		NULL,	// register child devices
 		NULL,	// rescan
-		ahci_sim_bus_removed
+		ahci_sim_bus_removed,
+		ahci_sim_suspend,
+		ahci_sim_resume
 	},
 	ahci_set_scsi_bus,
 	ahci_scsi_io,

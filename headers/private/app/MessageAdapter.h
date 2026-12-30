@@ -45,7 +45,7 @@ public:
 
 private:
 	static	status_t			_ConvertFromKMessage(const KMessage* from,
-									BMessage* to);
+									BMessage* to, int32 depth = 0);
 
 	static	ssize_t				_R5FlattenedSize(const BMessage* from);
 

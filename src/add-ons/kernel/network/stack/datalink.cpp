@@ -411,8 +411,8 @@ datalink_send_routed_data(struct net_route* route, net_buffer* buffer)
 
 		// this one goes back to the domain directly
 		const size_t packetSize = buffer->size;
-		status_t status = fifo_enqueue_buffer(
-			&interface->DeviceInterface()->receive_queue, buffer);
+		status_t status = LocalDelivery::Enqueue(interface->DeviceInterface(),
+			buffer);
 		update_device_send_stats(interface->DeviceInterface()->device,
 			status, packetSize);
 		return status;

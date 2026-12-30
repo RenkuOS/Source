@@ -64,6 +64,10 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 		return B_BAD_DATA;
 	}
 
+	// the end of a hole after the last extent of the block we will find
+	fileblock_t logicalEndIndex
+		= (fSize + fVolume->BlockSize() - 1) >> fVolume->BlockShift();
+
 	CachedBlock cached(fVolume);
 	while (stream->extent_header.Depth() != 0) {
 		TRACE("FindBlock() depth %d\n",
@@ -74,6 +78,9 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 			&& stream->extent_index[i].LogicalBlock() <= index) {
 			i++;
 		}
+		if (i < stream->extent_header.NumEntries())
+			logicalEndIndex = stream->extent_index[i].LogicalBlock();
+
 		TRACE("FindBlock() getting index %" B_PRId32 " at %" B_PRIu64 "\n",
 			i - 1, stream->extent_index[i - 1].PhysicalBlock());
 		stream = (ext2_extent_stream *)cached.SetTo(
@@ -104,7 +111,9 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 				low = middle;
 		}
 
-		extentIndex = low + 1;
+		// all extents can be after the block, too
+		extentIndex = stream->extent_entries[low].LogicalBlock() > index
+			? low : low + 1;
 	} else {
 		extentIndex = stream->extent_header.NumEntries();
 		for (int32 i = 0; i < stream->extent_header.NumEntries(); i++) {
@@ -114,9 +123,6 @@ ExtentStream::FindBlock(off_t offset, fsblock_t& block, uint32 *_count)
 			}
 		}
 	}
-
-	fileblock_t logicalEndIndex
-		= (fSize + fVolume->BlockSize() - 1) >> fVolume->BlockShift();
 
 	if (extentIndex == 0) {
 		// sparse block at the beginning of the stream
@@ -214,6 +220,7 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 			TRACE("Enlarge() last %" B_PRIu64 " allocatedPos %" B_PRIu64 "\n",
 				last.PhysicalBlock() + last.Length(), fAllocatedPos);
 			if (last.PhysicalBlock() + last.Length() == fAllocatedPos
+				&& (off_t)last.LogicalBlock() + last.Length() >= fNumBlocks
 				&& (last.Length() + allocated) <= EXT2_EXTENT_MAX_LENGTH) {
 				if (stream != fStream) {
 					stream = (ext2_extent_stream *)cached.SetToWritable(
@@ -286,11 +293,17 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 
 			if (level < 0)
 				stream = fStream;
+			else {
+				stream = (ext2_extent_stream *)cached.SetToWritable(
+					transaction, path[level]);
+				if (stream == NULL)
+					return B_IO_ERROR;
+			}
 
 			uint16 depth = stream->extent_header.Depth();
 			while (depth > 1) {
 				TRACE("Enlarge() adding an index block at depth %d\n", depth);
-				fsblock_t newBlock = path[level];
+				fsblock_t newBlock = path[level + 1];
 				uint32 _allocated;
 				status_t status = fVolume->AllocateBlocks(transaction, 1, 1,
 					blockGroup, newBlock, _allocated);
@@ -305,7 +318,7 @@ ExtentStream::Enlarge(Transaction& transaction, off_t& numBlocks)
 				stream->extent_index[index].SetPhysicalBlock(newBlock);
 				stream->extent_header.SetNumEntries(index + 1);
 				fInode->SetExtentChecksum(stream);
-				path[level++] = newBlock;
+				path[++level] = newBlock;
 
 				depth = stream->extent_header.Depth() - 1;
 				TRACE("Enlarge() init index block %" B_PRIu64 " at depth %d\n",

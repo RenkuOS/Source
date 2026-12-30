@@ -81,7 +81,10 @@ FileSystemVisitor::Next()
 					NULL, NULL, NULL);
 			}
 
-			if (inode->IsContainer()) {
+			// An index only gets here if it was removed but is still in use,
+			// for example by a query. The nodes in it are not its children:
+			// do not go into it, only visit the index itself.
+			if (inode->IsContainer() && !inode->IsIndex()) {
 				// open directory
 				BPlusTree* tree = inode->Tree();
 				if (tree == NULL) {

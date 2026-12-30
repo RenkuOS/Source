@@ -19,6 +19,7 @@ Application bluetooth_server
 	LocalDeviceHandler.cpp
 	LocalDeviceImpl.cpp
 	Notifications.cpp
+	PairingConfirmationWindow.cpp
 	Scripting.cpp
 	SDPServer.cpp
 	SDPClient.cpp
@@ -32,4 +33,5 @@ DoCatalogs bluetooth_server :
 	:
 	DeskbarReplicant.cpp
 	Notifications.cpp
+	PairingConfirmationWindow.cpp
 ;

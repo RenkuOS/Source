@@ -185,8 +185,10 @@ port_on_pipe(pipe_index pipe)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
-		if (port != NULL && port->GetPipe() != NULL && port->GetPipe()->Index() == pipe)
+		if (is_port_connected(port) && port->GetPipe() != NULL
+			&& port->GetPipe()->Index() == pipe) {
 			return port;
+		}
 	}
 	return NULL;
 }
@@ -308,12 +310,150 @@ is_only_display(Port* panelPort)
 {
 	uint32 count = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
+		if (!is_port_connected(gInfo->ports[i]))
 			continue;
 		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
 			return false;
 	}
 	return true;
+}
+
+
+//! Refresh live hot-plug state under accelerant_lock and assign pipes if needed
+static void
+refresh_hotplug_ports_locked(bool allowTeardown)
+{
+	bool changed = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL
+			&& gInfo->ports[i]->RefreshConnection(allowTeardown)) {
+			changed = true;
+		}
+	}
+	if (changed || allowTeardown)
+		assign_pipes();
+}
+
+
+//! Refresh live hot-plug state; hardware teardown runs only in intel_set_display_mode()
+static void
+refresh_hotplug_ports(bool allowTeardown)
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+	refresh_hotplug_ports_locked(allowTeardown);
+}
+
+
+//! Whether any port stays in gInfo->ports[] when disconnected (hot-pluggable)
+static bool
+has_hotpluggable_port()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->KeepWhenDisconnected())
+			return true;
+	}
+	return false;
+}
+
+
+//! Whether any connected port drives an internal panel (LVDS/eDP)
+static bool
+has_internal_panel()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (is_port_connected(gInfo->ports[i])
+			&& gInfo->ports[i]->IsInternalPanel()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+/*!	The internal panel, if it is the only display and no other one can be
+	plugged in later, or NULL. The mode list and the current mode stay when a
+	monitor is plugged in, and it must not get the panel's refresh rate.
+*/
+static Port*
+only_internal_panel()
+{
+	if (has_hotpluggable_port())
+		return NULL;
+
+	Port* panel = NULL;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		Port* port = gInfo->ports[i];
+		if (!is_port_connected(port))
+			continue;
+		if (panel != NULL || !port->IsInternalPanel())
+			return NULL;
+		panel = port;
+	}
+	return panel;
+}
+
+
+/*!	Gives \a mode the refresh rate of the timing \a panel really sends for
+	it: a panel that scales a mode runs at its own timing. Only the pixel
+	clock changes.
+*/
+static void
+use_panel_refresh(Port* panel, display_mode& mode)
+{
+	display_timing hardware;
+	panel->ScaledTiming(mode, hardware, true);
+
+	const uint64 hardwareTotal = (uint64)hardware.h_total * hardware.v_total;
+	if (hardwareTotal == 0)
+		return;
+
+	mode.timing.pixel_clock = ((uint64)hardware.pixel_clock
+		* mode.timing.h_total * mode.timing.v_total + hardwareTotal / 2)
+		/ hardwareTotal;
+}
+
+
+//! Refresh rate of \a mode in tenths of a Hz.
+static uint32
+refresh_tenths(const display_mode& mode)
+{
+	const uint64 total = (uint64)mode.timing.h_total * mode.timing.v_total;
+	if (total == 0)
+		return 0;
+	return ((uint64)mode.timing.pixel_clock * 10000 + total / 2) / total;
+}
+
+
+/*!	When an internal panel is the only display, lists every mode with the
+	refresh rate the panel really runs it at, and each such mode once.
+	Returns the new mode count.
+*/
+static uint32
+list_panel_refresh(display_mode* list, uint32 count)
+{
+	Port* panel = only_internal_panel();
+	if (panel == NULL)
+		return count;
+
+	uint32 kept = 0;
+	for (uint32 i = 0; i < count; i++) {
+		display_mode mode = list[i];
+		use_panel_refresh(panel, mode);
+
+		bool duplicate = false;
+		for (uint32 j = 0; j < kept && !duplicate; j++) {
+			const display_mode& other = list[j];
+			duplicate = other.timing.h_display == mode.timing.h_display
+				&& other.timing.v_display == mode.timing.v_display
+				&& other.virtual_width == mode.virtual_width
+				&& other.virtual_height == mode.virtual_height
+				&& other.space == mode.space
+				&& refresh_tenths(other) == refresh_tenths(mode);
+		}
+		if (!duplicate)
+			list[kept++] = mode;
+	}
+	return kept;
 }
 
 
@@ -323,7 +463,9 @@ max_port_pixel_clock()
 {
 	uint32 limit = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		uint32 portLimit = gInfo->ports[i] != NULL ? gInfo->ports[i]->MaxPixelClock() : 0;
+		if (!is_port_connected(gInfo->ports[i]))
+			continue;
+		uint32 portLimit = gInfo->ports[i]->MaxPixelClock();
 		if (portLimit != 0 && (limit == 0 || portLimit < limit))
 			limit = portLimit;
 	}
@@ -336,8 +478,10 @@ static bool
 ports_support_pixel_clock(uint32 pixelClock)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && !gInfo->ports[i]->SupportsPixelClock(pixelClock))
+		if (is_port_connected(gInfo->ports[i])
+			&& !gInfo->ports[i]->SupportsPixelClock(pixelClock)) {
 			return false;
+		}
 	}
 	return true;
 }
@@ -361,7 +505,7 @@ create_mode_list(void)
 	Port* edidPort = NULL;
 
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
+		if (!is_port_connected(gInfo->ports[i]))
 			continue;
 
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
@@ -429,15 +573,26 @@ create_mode_list(void)
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
 		}
 
+		// Keep full internal panel modes in the static list when a hot-pluggable
+		// port is present next to an internal panel; intel_propose_display_mode()
+		// enforces the live clock limit while HDMI is connected. Without an
+		// internal panel, keep static filtering so refused modes are omitted.
+		check_display_mode_hook modeFilter = NULL;
+		if (max_port_pixel_clock() != 0
+			&& (!has_hotpluggable_port() || !has_internal_panel())) {
+			modeFilter = limit_modes_for_ports;
+		}
+
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
 			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
 			scaledModeCount, supportedSpaces, colorSpaceCount,
-			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list,
-			&count);
+			modeFilter, &list, &count);
 	}
 
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
+
+	count = list_panel_refresh(list, count);
 
 	if (combine_capable()) {
 		// Offer every mode a second time with both screens side by side (same timing on both).
@@ -563,6 +718,11 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
 
+	// Refresh connection state and EDID for live clock/mode validation
+	// without tearing down display hardware during a query; unplugged port
+	// teardown happens in intel_set_display_mode().
+	refresh_hotplug_ports(false);
+
 	display_mode mode = *target;
 
 	if (sanitize_display_mode(*target)) {
@@ -636,6 +796,8 @@ intel_set_display_mode(display_mode* mode)
 
 	intel_shared_info &sharedInfo = *gInfo->shared_info;
 	Autolock locker(sharedInfo.accelerant_lock);
+
+	refresh_hotplug_ports_locked(true);
 
 	// First register dump
 	//dump_registers();
@@ -755,14 +917,22 @@ intel_set_display_mode(display_mode* mode)
 
 	// Go over each port and set the display mode
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
-			continue;
-		if (!gInfo->ports[i]->IsConnected())
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 
 		status_t status = gInfo->ports[i]->SetDisplayMode(&target, colorMode);
 		if (status != B_OK)
 			ERROR("%s: Unable to set display mode!\n", __func__);
+	}
+
+	// A panel that scales the mode runs at its own timing: report the refresh
+	// rate it really has, also to the caller (app_server keeps this mode).
+	// The whole timing goes back: intel_propose_display_mode() may have
+	// changed the totals the pixel clock was computed for.
+	Port* panel = only_internal_panel();
+	if (panel != NULL) {
+		use_panel_refresh(panel, target);
+		mode->timing = target.timing;
 	}
 
 	// Valleyview: the panel has pipe A without a port of its own; it shows
@@ -775,7 +945,7 @@ intel_set_display_mode(display_mode* mode)
 
 	TRACE("%s: Port configuration completed successfully!\n", __func__);
 
-	// We set the same color mode across all pipes
+	// We set the same color mode across all pipes, and make them linear
 	program_pipe_color_modes(colorMode);
 
 	// TODO: This may not be neccesary (see DPMS OFF at top)

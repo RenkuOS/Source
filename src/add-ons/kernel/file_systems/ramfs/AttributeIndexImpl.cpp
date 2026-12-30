@@ -284,8 +284,8 @@ AttributeIndexImpl::Added(Attribute *attribute)
 
 	status_t error = (attribute ? B_OK : B_BAD_VALUE);
 	if (error == B_OK) {
-		size_t size = attribute->GetSize();
-		if (fKeyLength > 0 && size != fKeyLength) {
+		off_t size = attribute->GetSize();
+		if (fKeyLength > 0 && size != (off_t)fKeyLength) {
 			attribute->SetIndex(this, false);
 		} else {
 			error = fAttributes->Insert(attribute);

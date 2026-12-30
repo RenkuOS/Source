@@ -122,8 +122,8 @@ DataContainer::GetCache(struct vnode* vnode)
 {
 	// TODO: Because we always get the cache for files on creation vs. on demand,
 	// this means files (no matter how small) always use cache mode at present.
-	if (!_IsCacheMode())
-		_SwitchToCacheMode();
+	if (!_IsCacheMode() && _SwitchToCacheMode() != B_OK)
+		return NULL;
 	((VMForVnodeCache*)fCache)->fVnode = vnode;
 	return fCache;
 }
@@ -133,6 +133,13 @@ status_t
 DataContainer::Resize(off_t newSize)
 {
 //	PRINT("DataContainer::Resize(%lld), fSize: %lld\n", newSize, fSize);
+
+	// The cache rounds its size up to whole pages (VMCache::Resize()), which
+	// a size in the last page an off_t can hold does not survive. A write
+	// that would end beyond the largest offset arrives here as a negative
+	// size.
+	if (newSize < 0 || newSize > INT64_MAX - (off_t)B_PAGE_SIZE)
+		return B_FILE_TOO_LARGE;
 
 	if (_RequiresCacheMode(newSize)) {
 		if (newSize < fSize) {
@@ -170,6 +177,12 @@ DataContainer::Resize(off_t newSize)
 		fSmallBuffer = (uint8*)newBuffer;
 	}
 
+	// What a container grows by reads as zeros. The cache sees to that
+	// itself; the small buffer holds whatever the heap had there, or what
+	// the container held before it was shrunk.
+	if (!_IsCacheMode() && newSize > fSize)
+		memset(fSmallBuffer + fSize, 0, newSize - fSize);
+
 	fSize = newSize;
 	return B_OK;
 }
@@ -187,7 +200,8 @@ DataContainer::ReadAt(off_t offset, void *_buffer, size_t size,
 
 	// read not more than we have to offer
 	offset = min(offset, fSize);
-	size = min(size, size_t(fSize - offset));
+	if ((uint64)size > (uint64)(fSize - offset))
+		size = fSize - offset;
 
 	if (!_IsCacheMode()) {
 		// in non-cache mode, use the "small buffer"
@@ -222,6 +236,12 @@ DataContainer::WriteAt(off_t offset, const void *_buffer, size_t size,
 		? B_OK : B_BAD_VALUE);
 	if (error != B_OK)
 		return error;
+
+	// A write that would end beyond the largest offset: "offset + size"
+	// below would wrap, the container would not be resized, and the data
+	// would be copied to where the wrapped offset points.
+	if ((uint64)size > (uint64)INT64_MAX - (uint64)offset)
+		return B_FILE_TOO_LARGE;
 
 	// resize the container, if necessary
 	if ((offset + (off_t)size) > fSize)
@@ -263,8 +283,11 @@ DataContainer::GetCommittedSize() const
 
 
 inline bool
-DataContainer::_RequiresCacheMode(size_t size)
+DataContainer::_RequiresCacheMode(off_t size)
 {
+	// The size must not be narrowed on the way here: where a size_t has 32
+	// bits, 4 GiB and a few bytes would look like a few bytes, and the
+	// container would stay with a small buffer that is far too small.
 	// we cannot back out of cache mode after entering it,
 	// as there may be other consumers of our VMCache
 	return _IsCacheMode() || (size > kMaximumSmallBufferSize);
@@ -302,14 +325,23 @@ DataContainer::_SwitchToCacheMode()
 
 	AutoLocker<VMCache> locker(cache);
 
-	fCache = cache;
-	fCache->temporary = 1;
-	fCache->type = 0;
-	fCache->virtual_end = fSize;
+	cache->temporary = 1;
+	cache->type = 0;
+	cache->virtual_end = fSize;
 
-	error = fCache->Commit(fSize, VM_PRIORITY_USER);
-	if (error != B_OK)
+	// Memory is committed in whole pages, as VMCache::Resize() does it. If
+	// there is none, stay with the small buffer and what is in it.
+	error = cache->Commit(PAGE_ALIGN(fSize), VM_PRIORITY_USER);
+	if (error != B_OK) {
+		locker.Detach();
+		cache->ReleaseRefAndUnlock();
 		return error;
+	}
+
+	fCache = cache;
+
+	// _DoCacheIO() locks the cache itself
+	locker.Unlock();
 
 	if (fSize != 0)
 		error = _DoCacheIO(0, fSmallBuffer, fSize, NULL, true);
@@ -326,6 +358,8 @@ status_t
 DataContainer::_DoCacheIO(off_t offset, uint8* buffer, ssize_t length,
 	size_t* bytesProcessed, bool isWrite, bool retriesAllowed)
 {
+	const off_t originalOffset = offset;
+	uint8* const originalBuffer = buffer;
 	const size_t originalLength = length;
 	const bool user = IS_USER_ADDRESS(buffer);
 
@@ -379,19 +413,29 @@ DataContainer::_DoCacheIO(off_t offset, uint8* buffer, ssize_t length,
 	thread_get_current_thread()->page_fault_waits_allowed++;
 	cache_put_pages(fCache, rounded_offset, rounded_len, pages, error == B_OK);
 
-	if (error == B_BUSY && retriesAllowed) {
-		// See comment in the file_cache's cache_io() routine.
-		if (user) {
-			error = user_memset(buffer, 0, length);
-		} else {
-			memset(buffer, 0, length);
-			error = B_OK;
+	if ((error == B_BUSY || error == B_BAD_ADDRESS) && retriesAllowed) {
+		// See comment in the file_cache's cache_io() routine: fault the rest
+		// of the buffer in, and try again. For a write, the buffer is the
+		// source, and must not be changed.
+		// The second try starts from the beginning: cache_put_pages() has
+		// just freed the pages this write had added, with what was copied
+		// into them, so going on behind them would leave zeros there.
+		error = B_OK;
+		const addr_t end = (addr_t)buffer + length;
+		for (addr_t address = (addr_t)buffer; address < end && error == B_OK;
+				address = ROUNDDOWN(address, B_PAGE_SIZE) + B_PAGE_SIZE) {
+			uint8 value;
+			error = user_memcpy(&value, (void*)address, 1);
+			if (error == B_OK && !isWrite)
+				error = user_memcpy((void*)address, &value, 1);
 		}
 		if (error == B_OK) {
-			size_t processed;
-			error = _DoCacheIO(offset, buffer, length, &processed, isWrite, false);
-			length -= processed;
-		}
+			size_t processed = 0;
+			error = _DoCacheIO(originalOffset, originalBuffer, originalLength,
+				&processed, isWrite, false);
+			length = originalLength - processed;
+		} else
+			length = originalLength;
 	}
 
 	if (bytesProcessed != NULL)

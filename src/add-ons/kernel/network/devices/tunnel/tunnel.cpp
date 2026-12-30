@@ -201,7 +201,9 @@ tunnel_read(void* _cookie, off_t position, void* data, size_t* _length)
 
 	net_buffer* buffer = NULL;
 	status_t status = gStackModule->fifo_dequeue_buffer(
-		&cookie->device->send_queue, 0, B_INFINITE_TIMEOUT, &buffer);
+		&cookie->device->send_queue,
+		(cookie->flags & O_NONBLOCK) != 0 ? MSG_DONTWAIT : 0,
+		B_INFINITE_TIMEOUT, &buffer);
 	if (status != B_OK)
 		return atomic_get(&cookie->device->detached) != 0 ? ENXIO : status;
 
@@ -433,9 +435,17 @@ tunnel_uninit(net_device* _device)
 	if (status != B_OK)
 		panic("devfs_unpublish_device failed: %" B_PRId32, status);
 
-	// Wake a reader in tunnel_read() and threads in select().
+	// Wake a reader in tunnel_read() and threads in select(). Releasing the
+	// semaphore would only wake the readers that already wait on it, not
+	// one that has checked "detached" but not started to wait yet; once it
+	// is deleted, that reader's wait fails as well, and it returns ENXIO.
+	// "detached" has to be set first, or the reader could return the error
+	// of its wait instead. The later releases and the uninit_fifo() of the
+	// queue then get -1 instead of a semaphore ID that may be in use again.
 	atomic_set(&device->detached, 1);
-	release_sem_etc(device->send_queue.notify, B_INTERRUPTED, B_RELEASE_ALL);
+	sem_id notify = device->send_queue.notify;
+	device->send_queue.notify = -1;
+	delete_sem(notify);
 	MutexLocker selectLocker(device->select_lock);
 	notify_select_event_pool(device->select_pool, B_SELECT_READ);
 	selectLocker.Unlock();

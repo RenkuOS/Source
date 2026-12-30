@@ -14,6 +14,7 @@
 #include <debug.h>
 #include <kernel.h>
 #include <real_time_clock.h>
+#include <smp.h>
 #include <syscall_clock_info.h>
 #include <team.h>
 #include <thread_types.h>
@@ -338,9 +339,13 @@ SystemTimeUserTimer::GetInfo(bigtime_t& _remainingTime, bigtime_t& _interval,
 void
 SystemTimeUserTimer::HandleTimer()
 {
+	int32 currentCPU = smp_get_current_cpu();
 	while (!try_acquire_write_seqlock(&fLock)) {
 		if (!fScheduled)
 			return;
+		// Drain pending ICIs while waiting in timer_interrupt() so CPUs stay
+		// responsive to KDL halts and synchronous ICIs (e.g. MTRR updates).
+		smp_intercpu_interrupt_handler(currentCPU);
 		cpu_pause();
 	}
 	WriteSequentialLocker locker(fLock, true);
@@ -476,9 +481,11 @@ RealTimeUserTimer::TimeWarped()
 void
 RealTimeUserTimer::HandleTimer()
 {
+	int32 currentCPU = smp_get_current_cpu();
 	while (!try_acquire_write_seqlock(&fLock)) {
 		if (!fScheduled)
 			return;
+		smp_intercpu_interrupt_handler(currentCPU);
 		cpu_pause();
 	}
 	WriteSequentialLocker locker(fLock, true);
@@ -664,9 +671,11 @@ TeamTimeUserTimer::TimeWarped(bigtime_t changedBy)
 void
 TeamTimeUserTimer::HandleTimer()
 {
+	int32 currentCPU = smp_get_current_cpu();
 	while (!try_acquire_spinlock(&fTeam->time_lock)) {
 		if (!fScheduled)
 			return;
+		smp_intercpu_interrupt_handler(currentCPU);
 		cpu_pause();
 	}
 	SpinLocker timeLocker(fTeam->time_lock, true);
@@ -1118,9 +1127,11 @@ ThreadTimeUserTimer::TimeWarped(bigtime_t changedBy)
 void
 ThreadTimeUserTimer::HandleTimer()
 {
+	int32 currentCPU = smp_get_current_cpu();
 	while (!try_acquire_spinlock(&fThread->time_lock)) {
 		if (!fScheduled)
 			return;
+		smp_intercpu_interrupt_handler(currentCPU);
 		cpu_pause();
 	}
 	SpinLocker timeLocker(fThread->time_lock, true);

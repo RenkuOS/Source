@@ -768,12 +768,21 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 
 	// Add the info to the IO context. Even if nothing has been selected -- we
 	// always support B_EVENT_INVALID.
-	WriteLocker writeLocker(context->lock);
+	// The table is only read-locked: remove_fd(), dup2_fd() and
+	// disconnect_fd(), which take the lists away (and the last also sets
+	// O_DISCONNECTED), write-lock it, and select_infos_lock orders the
+	// selecting threads among themselves. A write lock here, once per
+	// descriptor and call, queued every read(), write() and get_fd() of the
+	// team's other threads behind each poll() (air/OS #227).
+	readLocker.Lock();
 	if (context->fds[fd] != descriptor.Get()
 		|| (atomic_get(&descriptor->open_mode) & O_DISCONNECTED) != 0) {
+		readLocker.Unlock();
+
 		// Someone close()d the index in the meantime, or the descriptor has
 		// been disconnected, and disconnect_fd() would not find the info
-		// anymore. deselect() all events.
+		// anymore. deselect() all events. The info is on no list, nobody else
+		// sees it.
 		info->next = NULL;
 		deselect_select_infos(descriptor.Get(), info, false);
 
@@ -785,14 +794,16 @@ select_fd(int32 fd, struct select_info* info, bool kernel)
 
 	// The FD index hasn't changed, so we add the select info to the table.
 
-	info->next = context->select_infos[fd];
-	context->select_infos[fd] = info;
-
 	// As long as the info is in the list, we keep a reference to the sync
 	// object, and our additional reference to the descriptor: with it,
 	// put_fd() does not close the object of a disconnected descriptor before
 	// the info has been deselected.
 	acquire_select_sync(info->sync);
+
+	InterruptsSpinLocker listLocker(context->select_infos_lock);
+	info->next = context->select_infos[fd];
+	context->select_infos[fd] = info;
+	listLocker.Unlock();
 
 	// Finally release our open reference. It is safe just to decrement,
 	// since as long as the descriptor is associated with the slot,
@@ -810,7 +821,8 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 		info->sync, info->selected_events));
 
 	io_context* context = get_current_io_context(kernel);
-	WriteLocker locker(context->lock);
+	ReadLocker locker(context->lock);
+		// see select_fd()
 
 	// Not get_fd_locked(): the info has to be removed from the slot of a
 	// disconnected descriptor as well, or else close() would find it after
@@ -826,6 +838,7 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 
 	// remove the info from the IO context
 
+	InterruptsSpinLocker listLocker(context->select_infos_lock);
 	select_info** infoLocation = &context->select_infos[fd];
 	while (*infoLocation != NULL && *infoLocation != info)
 		infoLocation = &(*infoLocation)->next;
@@ -836,6 +849,7 @@ deselect_fd(int32 fd, struct select_info* info, bool kernel)
 
 	*infoLocation = info->next;
 
+	listLocker.Unlock();
 	locker.Unlock();
 
 	// The info's reference to the descriptor is ours now. It keeps the

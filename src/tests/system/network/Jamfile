@@ -2,14 +2,22 @@ SubDir HAIKU_TOP src tests system network ;
 
 SimpleTest firefox_crash : firefox_crash.cpp : $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest loopback_delivery_test : loopback_delivery_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest socket_bind_race_test : socket_bind_race_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_reuseaddr_rebind_test : tcp_reuseaddr_rebind_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_bind_connected_test : udp_bind_connected_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_disconnect_test : udp_disconnect_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_echo : udp_echo.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_server : udp_server.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest udp_sendmsg_size_test : udp_sendmsg_size_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
@@ -24,6 +32,9 @@ SimpleTest ipv46_client : ipv46_client.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest getpeername : getpeername.cpp : $(TARGET_NETWORK_LIBS) ;
 SimpleTest send_copy_error_test : send_copy_error_test.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest empty_iovec_test : empty_iovec_test.cpp : $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tunnel_nonblock_test : tunnel_nonblock_test.cpp
+	: be $(TARGET_NETWORK_LIBS) $(HAIKU_NETAPI_LIB) ;
 
 SimpleTest if_nameindex : if_nameindex.c : $(TARGET_NETWORK_LIBS) ;
 ObjectSysHdrs getifaddrs_device_count_test.c
@@ -65,7 +76,19 @@ SimpleTest tcp_shutdown_send_test : tcp_shutdown_send_test.c
 SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_close_reset_test : tcp_close_reset_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_reconnect_test : tcp_reconnect_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_read_end_test : tcp_read_end_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_parallel_upload_test : tcp_parallel_upload_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_port_reuse_test : tcp_port_reuse_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest test4 : test4.c

@@ -38,6 +38,9 @@ static struct real_time_data *sRealTimeData;
 static struct real_time_data *sRealTimeDataCompat;
 #endif
 static bool sIsGMT = false;
+static bool sHasHWClock = false;
+	// Without one, the system time is set in GMT, and doesn't depend on the
+	// timezone.
 static bigtime_t sTimezoneOffset = 0;
 static char sTimezoneName[B_FILE_NAME_LENGTH] = "GMT";
 
@@ -70,6 +73,7 @@ rtc_hw_to_system(void)
 	uint64 current_time;
 
 	current_time = arch_rtc_get_hw_time();
+	sHasHWClock = current_time != 0;
 	set_real_time_clock(current_time + (sIsGMT ? 0 : sTimezoneOffset));
 }
 
@@ -272,7 +276,7 @@ _user_set_timezone(int32 timezoneOffset, const char *name, size_t nameLength)
 	// We only need to update our time offset if the hardware clock
 	// does not run in the local timezone.
 	// Since this is shared data, we need to update it atomically.
-	if (!sIsGMT) {
+	if (!sIsGMT && sHasHWClock) {
 		arch_rtc_set_system_time_offset(sRealTimeData,
 			arch_rtc_get_system_time_offset(sRealTimeData) + sTimezoneOffset
 				- offset);
@@ -322,7 +326,7 @@ _user_set_real_time_clock_is_gmt(bool isGMT)
 
 	sIsGMT = isGMT;
 
-	if (wasGMT != sIsGMT) {
+	if (wasGMT != sIsGMT && sHasHWClock) {
 		arch_rtc_set_system_time_offset(sRealTimeData,
 			arch_rtc_get_system_time_offset(sRealTimeData)
 				+ (sIsGMT ? 1 : -1) * sTimezoneOffset);

@@ -44,6 +44,7 @@
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <Slider.h>
 #include <SpaceLayoutItem.h>
 #include <Spinner.h>
 #include <String.h>
@@ -76,6 +77,17 @@
 
 
 const char* kBackgroundsSignature = "application/x-vnd.Haiku-Backgrounds";
+
+// The scale slider counts in 5% steps: 20 = 100%, 60 = 300%
+static const int32 kScaleStep = 5;
+
+
+static int32
+slider_value(float scale)
+{
+	return (int32)roundf(scale * 100 / kScaleStep);
+}
+
 
 // list of officially supported colour spaces
 static const struct {
@@ -269,6 +281,21 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 		fBrightnessSlider->Hide();
 		fOriginalBrightness = -1;
 	}
+
+	// user interface scale, applied when the slider is let go
+	fOriginalScale = ui_scale();
+	fRequestedScale = 0.0f;
+	fScaleSlider = new BSlider("scale", NULL, new BMessage(SLIDER_SCALE_MSG),
+		100 / kScaleStep, 300 / kScaleStep, B_HORIZONTAL);
+	fScaleSlider->SetModificationMessage(
+		new BMessage(SLIDER_SCALE_MODIFIED_MSG));
+	fScaleSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
+	fScaleSlider->SetHashMarkCount(5);
+	fScaleSlider->SetLimitLabels("100%", "300%");
+	fScaleSlider->SetValue(slider_value(fOriginalScale));
+	fScaleSlider->SetToolTip(
+		B_TRANSLATE("Applies at once, to all workspaces"));
+	_UpdateScaleLabel();
 
 	// box on the left below the screen box with workspaces
 
@@ -614,14 +641,15 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 			.Add(fRefreshField->CreateMenuBarLayoutItem(), 1, 2)
 			.Add(fRotationField->CreateLabelLayoutItem(), 0, 3)
 			.Add(fRotationField->CreateMenuBarLayoutItem(), 1, 3)
-			.Add(fCombineField->CreateLabelLayoutItem(), 0, 4)
-			.Add(fCombineField->CreateMenuBarLayoutItem(), 1, 4)
-			.Add(fSwapDisplaysField->CreateLabelLayoutItem(), 0, 5)
-			.Add(fSwapDisplaysField->CreateMenuBarLayoutItem(), 1, 5)
-			.Add(fUseLaptopPanelField->CreateLabelLayoutItem(), 0, 6)
-			.Add(fUseLaptopPanelField->CreateMenuBarLayoutItem(), 1, 6)
-			.Add(fTVStandardField->CreateLabelLayoutItem(), 0, 7)
-			.Add(fTVStandardField->CreateMenuBarLayoutItem(), 1, 7)
+			.Add(fScaleSlider, 0, 4, 2)
+			.Add(fCombineField->CreateLabelLayoutItem(), 0, 5)
+			.Add(fCombineField->CreateMenuBarLayoutItem(), 1, 5)
+			.Add(fSwapDisplaysField->CreateLabelLayoutItem(), 0, 6)
+			.Add(fSwapDisplaysField->CreateMenuBarLayoutItem(), 1, 6)
+			.Add(fUseLaptopPanelField->CreateLabelLayoutItem(), 0, 7)
+			.Add(fUseLaptopPanelField->CreateMenuBarLayoutItem(), 1, 7)
+			.Add(fTVStandardField->CreateLabelLayoutItem(), 0, 8)
+			.Add(fTVStandardField->CreateMenuBarLayoutItem(), 1, 8)
 		.End();
 
 	// TODO: we don't support getting the screen's preferred settings
@@ -1416,6 +1444,10 @@ ScreenWindow::MessageReceived(BMessage* message)
 			screen.SetBrightness(fOriginalBrightness);
 			fBrightnessSlider->SetValue(fOriginalBrightness * 255);
 
+			fScaleSlider->SetValue(slider_value(fOriginalScale));
+			_UpdateScaleLabel();
+			_SetScale(fOriginalScale);
+
 			_UpdateActiveMode();
 			break;
 		}
@@ -1451,6 +1483,31 @@ ScreenWindow::MessageReceived(BMessage* message)
 			BScreen screen(this);
 			screen.SetBrightness(message->FindInt32("be:value") / 255.f);
 			_CheckApplyEnabled();
+			break;
+		}
+
+		case SLIDER_SCALE_MODIFIED_MSG:
+			_UpdateScaleLabel();
+			break;
+
+		case SLIDER_SCALE_MSG:
+			_UpdateScaleLabel();
+			_SetScale(fScaleSlider->Value() * kScaleStep / 100.0f);
+			_CheckApplyEnabled();
+			break;
+
+		case B_FONTS_UPDATED:
+		{
+			// The scale may have been changed elsewhere. Until the system
+			// announces the one asked for here, the slider stays at it.
+			if (fRequestedScale == ui_scale())
+				fRequestedScale = 0.0f;
+			const float scale = fRequestedScale > 0.0f
+				? fRequestedScale : ui_scale();
+			fScaleSlider->SetValue(slider_value(scale));
+			_UpdateScaleLabel();
+			_CheckApplyEnabled();
+			BWindow::MessageReceived(message);
 			break;
 		}
 
@@ -1540,7 +1597,30 @@ ScreenWindow::_CheckApplyEnabled()
 	fRevertButton->SetEnabled(columns != fOriginalWorkspacesColumns
 		|| rows != fOriginalWorkspacesRows
 		|| brightness != fOriginalBrightness
+		|| (fRequestedScale > 0.0f ? fRequestedScale : ui_scale())
+			!= fOriginalScale
 		|| fSelected != fOriginal);
+}
+
+
+//!	Asks the system for a scale, 1.0 = 100%.
+void
+ScreenWindow::_SetScale(float scale)
+{
+	// The system announces only a change: don't wait for an unchanged scale
+	fRequestedScale = scale != ui_scale() ? scale : 0.0f;
+	set_ui_scale(scale);
+}
+
+
+void
+ScreenWindow::_UpdateScaleLabel()
+{
+	BString value;
+	value << fScaleSlider->Value() * kScaleStep;
+	BString label(B_TRANSLATE("Scale: %value%%"));
+	label.ReplaceFirst("%value%", value);
+	fScaleSlider->SetLabel(label);
 }
 
 

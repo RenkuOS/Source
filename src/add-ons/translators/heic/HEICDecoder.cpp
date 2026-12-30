@@ -481,6 +481,11 @@ image_size(const HEIFReader& reader, const HEIFItem* item, uint32* _width,
 			delete[] data;
 			return B_BAD_DATA;
 		}
+		// 6.6.2.3.2: only version 0 is defined
+		if (data[0] != 0) {
+			delete[] data;
+			return B_NOT_SUPPORTED;
+		}
 		*_width = read_be(data + 4, fieldSize);
 		*_height = read_be(data + 4 + fieldSize, fieldSize);
 		delete[] data;
@@ -674,16 +679,15 @@ apply_clean_aperture(const HEIFProperty* clap, Image& image)
 			&height)) {
 		return;
 	}
-	Image cropped;
-	if (!cropped.Allocate(width, height, image.channels))
-		return;
+	// in place: no row moves to a later position
 	for (uint32 y = 0; y < height; y++) {
-		memcpy(cropped.bits + (size_t)y * width * image.channels,
+		memmove(image.bits + (size_t)y * width * image.channels,
 			image.bits + ((size_t)(top + y) * image.width + left)
 				* image.channels,
 			(size_t)width * image.channels);
 	}
-	image.Swap(cropped);
+	image.width = width;
+	image.height = height;
 }
 
 
@@ -819,16 +823,25 @@ decode_heic(const uint8* data, size_t size, HEICImage& image)
 	const HEIFItem* alpha = alpha_item(reader, primary);
 	uint32 alphaWidth;
 	uint32 alphaHeight;
-	if (alpha != NULL
-		&& image_size(reader, alpha, &alphaWidth, &alphaHeight) == B_OK
-		&& alphaWidth == width && alphaHeight == height) {
+	if (alpha != NULL)
+		status = image_size(reader, alpha, &alphaWidth, &alphaHeight);
+	if (status == B_NO_MEMORY)
+		return status;
+	if (alpha != NULL && status == B_OK && alphaWidth == width
+		&& alphaHeight == height) {
 		Image plane;
-		if (plane.Allocate(width, height, 1)
-			&& decode_image(reader, alpha, size, plane) == B_OK) {
+		if (!plane.Allocate(width, height, 1))
+			return B_NO_MEMORY;
+		status = decode_image(reader, alpha, size, plane);
+		if (status == B_NO_MEMORY)
+			return status;
+		// without a usable alpha plane, the image is opaque
+		if (status == B_OK) {
 			for (size_t i = 0; i < (size_t)width * height; i++)
 				image.bits[i * 4 + 3] = plane.bits[i];
 		}
 	}
+	status = B_OK;
 
 	// the transformations, in the order of the item's properties
 	const HEIFProperty* property;

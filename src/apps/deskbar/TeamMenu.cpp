@@ -40,6 +40,7 @@ All rights reserved.
 #include <strings.h>
 
 #include <Application.h>
+#include <Bitmap.h>
 #include <Collator.h>
 #include <ControlLook.h>
 #include <Debug.h>
@@ -218,6 +219,43 @@ TTeamMenu::MessageReceived(BMessage* message)
 				item->Teams()->RemoveItem(team);
 				RemoveItem(itemIndex);
 				delete item;
+			}
+			break;
+		}
+
+		case B_SOME_APP_LAUNCHED:
+		{
+			// The menu is filled when it opens, so a launch while it is open
+			// isn't shown; free the copies TBarApp sent us.
+			BList* teams = NULL;
+			if (message->FindPointer("teams", (void**)&teams) == B_OK)
+				delete teams;
+			BBitmap* icon = NULL;
+			if (message->FindPointer("icon", (void**)&icon) == B_OK)
+				delete icon;
+			break;
+		}
+
+		case kUpdateTeamIcon:
+		{
+			team_id team = -1;
+			if (message->FindInt32("team", &team) != B_OK)
+				break;
+
+			TBarApp* app = static_cast<TBarApp*>(be_app);
+			int32 iconSize = app->Settings()->iconSize;
+			int32 itemCount = CountItems();
+			for (int32 i = 0; i < itemCount; i++) {
+				item = dynamic_cast<TTeamMenuItem*>(ItemAt(i));
+				if (item != NULL && item->Teams() != NULL
+					&& item->Teams()->HasItem((void*)(addr_t)team)) {
+					BBitmap* icon = app->CopyTeamIcon(team, iconSize);
+					if (icon != NULL) {
+						item->SetIcon(icon);
+						Invalidate(item->Frame());
+					}
+					break;
+				}
 			}
 			break;
 		}

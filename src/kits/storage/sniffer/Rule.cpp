@@ -103,6 +103,9 @@ void
 Rule::Unset()
 {
 	if (fConjList) {
+		std::vector<DisjList*>::iterator i;
+		for (i = fConjList->begin(); i != fConjList->end(); i++)
+			delete *i;
 		delete fConjList;
 		fConjList = NULL;
 	}
@@ -114,9 +117,11 @@ void
 Rule::SetTo(double priority, std::vector<DisjList*>* list)
 {
 	Unset();
+	fConjList = list;
 	if (0.0 <= priority && priority <= 1.0)
 		fPriority = priority;
-	else
+	else {
+		Unset();
 		throw new Err("Sniffer pattern error: invalid priority", -1);
-	fConjList = list;
+	}
 }

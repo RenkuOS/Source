@@ -105,16 +105,18 @@ InodeAllocator::_Allocate(Transaction& transaction, uint32 preferredBlockGroup,
 	uint32 lastBlockGroup = fVolume->NumGroups() - 1;
 
 	for (int i = 0; i < 2; ++i) {
+		// The counts of a group that fails are not changed, so the next one can
+		// be tried. An error of WriteBlockGroup() has to abort the transaction.
 		for (; blockGroup < lastBlockGroup; ++blockGroup) {
 			if (_AllocateInGroup(transaction, blockGroup,
 				isDirectory, id, fVolume->InodesPerGroup()) == B_OK)
-				return B_OK;
+				return fVolume->WriteBlockGroup(transaction, blockGroup);
 		}
 
 		if (i == 0 && _AllocateInGroup(transaction, blockGroup,
 			isDirectory, id, fVolume->NumInodes() - blockGroup
 				* fVolume->InodesPerGroup()) == B_OK)
-			return B_OK;
+			return fVolume->WriteBlockGroup(transaction, blockGroup);
 
 		blockGroup = 0;
 		lastBlockGroup = preferredBlockGroup;
@@ -125,6 +127,8 @@ InodeAllocator::_Allocate(Transaction& transaction, uint32 preferredBlockGroup,
 }
 
 
+/*!	Allocates an inode in the group, but does not write the group descriptor.
+*/
 status_t
 InodeAllocator::_AllocateInGroup(Transaction& transaction, uint32 blockGroup,
 	bool isDirectory, ino_t& id, uint32 numInodes)
@@ -149,13 +153,7 @@ InodeAllocator::_AllocateInGroup(Transaction& transaction, uint32 blockGroup,
 		return B_DEVICE_FULL;
 	TRACE("InodeAllocator::_Allocate() freeInodes %" B_PRId32 "\n",
 		freeInodes);
-	group->SetFreeInodes(freeInodes - 1, fVolume->Has64bitFeature());
-	if (isDirectory) {
-		group->SetUsedDirectories(group->UsedDirectories(
-			fVolume->Has64bitFeature()) + 1,
-			fVolume->Has64bitFeature());
-	}
-	
+
 	uint32 pos = 0;
 	uint32 checksum = 0;
 	status = _MarkInBitmap(transaction, block, blockGroup, 
@@ -169,14 +167,17 @@ InodeAllocator::_AllocateInGroup(Transaction& transaction, uint32 blockGroup,
 		group->SetUnusedInodes(fVolume->InodesPerGroup() - pos - 1,
 			fVolume->Has64bitFeature());
 	}
+	group->SetFreeInodes(freeInodes - 1, fVolume->Has64bitFeature());
+	if (isDirectory) {
+		group->SetUsedDirectories(group->UsedDirectories(
+			fVolume->Has64bitFeature()) + 1,
+			fVolume->Has64bitFeature());
+	}
 	_SetInodeBitmapChecksum(group, checksum);
-	status = fVolume->WriteBlockGroup(transaction, blockGroup);
-	if (status != B_OK)
-		return status;
 
 	id = pos + blockGroup * fVolume->InodesPerGroup() + 1;
 
-	return status;
+	return B_OK;
 }
 
 

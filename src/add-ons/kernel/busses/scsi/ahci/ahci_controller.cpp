@@ -357,6 +357,66 @@ AHCIController::Uninit()
 }
 
 
+/*!	Before a suspend to RAM: quiesces every port (see AHCIPort::Suspend())
+	and turns the HBA's interrupts off. The ports hold new requests back
+	until Resume().
+*/
+status_t
+AHCIController::Suspend()
+{
+	for (int i = 0; i < fPortCount; i++) {
+		if (fPort[i] == NULL)
+			continue;
+
+		status_t status = fPort[i]->Suspend();
+		if (status != B_OK) {
+			// let the ports suspended so far run again; nothing was reset
+			while (--i >= 0) {
+				if (fPort[i] != NULL)
+					fPort[i]->SuspendAborted();
+			}
+			return status;
+		}
+	}
+
+	fRegs->ghc &= ~GHC_IE;
+	FlushPostedWrites();
+	return B_OK;
+}
+
+
+/*!	After a suspend to RAM, the HBA is in its power-on state (the PCI bus
+	manager restored its config space and MSI): resets it and sets the
+	ports up again as Init() does, then lets the held back requests through.
+*/
+status_t
+AHCIController::Resume()
+{
+	fRegs->ghc &= ~GHC_IE;
+	FlushPostedWrites();
+
+	status_t status = ResetController();
+	if (status != B_OK)
+		TRACE("Resume: controller reset failed\n");
+
+	for (int i = 0; i < fPortCount; i++) {
+		if (fPort[i] != NULL)
+			fPort[i]->Resume1();
+	}
+
+	fRegs->is = fRegs->is;
+	fRegs->ghc |= GHC_IE;
+	FlushPostedWrites();
+
+	for (int i = 0; i < fPortCount; i++) {
+		if (fPort[i] != NULL)
+			fPort[i]->Resume2();
+	}
+
+	return status;
+}
+
+
 status_t
 AHCIController::ResetController()
 {

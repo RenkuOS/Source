@@ -432,8 +432,14 @@ cancel_timer(timer* event)
 	if (cpu != smp_get_current_cpu()) {
 		spinLocker.Unlock();
 
-		while (atomic_get(&cpuData.current_event_in_progress) == 1)
+		int32 currentCPU = smp_get_current_cpu();
+		while (atomic_get(&cpuData.current_event_in_progress) == 1) {
+			// Process pending ICIs while waiting with interrupts disabled so a
+			// remote timer hook cannot deadlock on ICI exhaustion and KDL halts
+			// can still trap this CPU.
+			smp_intercpu_interrupt_handler(currentCPU);
 			cpu_wait(&cpuData.current_event_in_progress, 0);
+		}
 	}
 
 	return true;

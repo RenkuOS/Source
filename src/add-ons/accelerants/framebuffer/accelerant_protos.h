@@ -23,6 +23,8 @@ status_t framebuffer_clone_accelerant(void *data);
 void framebuffer_uninit_accelerant(void);
 status_t framebuffer_get_accelerant_device_info(accelerant_device_info *adi);
 sem_id framebuffer_accelerant_retrace_semaphore(void);
+status_t framebuffer_suspend(void);
+status_t framebuffer_resume(void);
 
 // modes & constraints
 uint32 framebuffer_accelerant_mode_count(void);

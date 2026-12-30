@@ -22,6 +22,7 @@
 struct rld_export *__gRuntimeLoader = NULL;
 	// This little bugger is set to something meaningful by the runtime loader
 	// Ugly, eh?
+int32 __gImageUnloadRequested = 0;
 
 const void* __gCommPageAddress;
 

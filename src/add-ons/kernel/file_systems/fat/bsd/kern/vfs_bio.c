@@ -445,7 +445,8 @@ getblkx(struct vnode* vp, daddr_t blkno, daddr_t dblkno, int size, int slpflag, 
 				newBuf->b_bcpointers[i] = block_cache_get_writable(blockCache, cachedBlock + i,
 					-1);
 			if (newBuf->b_bcpointers[i] == NULL) {
-				put_buf(newBuf);
+				// also puts the blocks we already got
+				brelse(newBuf);
 				return EIO;
 			}
 		}

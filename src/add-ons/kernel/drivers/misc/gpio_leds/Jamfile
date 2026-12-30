@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src add-ons kernel drivers misc gpio_leds ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders gpio ;
+
+KernelAddon gpio_leds :
+	gpio_leds.cpp
+	;

@@ -29,12 +29,16 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			USING_LIBGCC=1
 		;
 
-		# arm64 gets memchr, memmove, strcmp, strlen, strncmp and strnlen from
-		# libruntime_loader_arm64.a instead.
+		# arm64 gets memchr, memcmp, memmove, stpcpy, strcmp, strcpy, strlen,
+		# strncmp and strnlen from libruntime_loader_arm64.a instead.
 		local muslString
 			= <src!system!libroot!posix!musl!string!$(architecture)> ;
 		local memchrObject = $(muslString)memchr.o ;
+		local memcmpObject
+			= <src!system!libroot!posix!string!$(architecture)>memcmp.o ;
 		local memmoveObject = $(muslString)memmove.o ;
+		local stpcpyObject = $(muslString)stpcpy.o ;
+		local strcpyObject = $(muslString)strcpy.o ;
 		local strlenObject = $(muslString)strlen.o ;
 		local strnlenObject = $(muslString)strnlen.o ;
 		local strcmpObject
@@ -43,7 +47,10 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			= <src!system!libroot!posix!string!$(architecture)>strncmp.o ;
 		if $(TARGET_ARCH) = arm64 {
 			memchrObject = ;
+			memcmpObject = ;
 			memmoveObject = ;
+			stpcpyObject = ;
+			strcpyObject = ;
 			strlenObject = ;
 			strnlenObject = ;
 			strcmpObject = ;
@@ -75,11 +82,11 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 			$(memchrObject)
 			$(memmoveObject)
-			<src!system!libroot!posix!musl!string!$(architecture)>stpcpy.o
+			$(stpcpyObject)
 			<src!system!libroot!posix!musl!string!$(architecture)>strcat.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strchr.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strchrnul.o
-			<src!system!libroot!posix!musl!string!$(architecture)>strcpy.o
+			$(strcpyObject)
 			<src!system!libroot!posix!musl!string!$(architecture)>strcspn.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strlcat.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strlcpy.o
@@ -89,7 +96,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			<src!system!libroot!posix!musl!string!$(architecture)>strspn.o
 			<src!system!libroot!posix!musl!string!$(architecture)>strstr.o
 
-			<src!system!libroot!posix!string!$(architecture)>memcmp.o
+			$(memcmpObject)
 			<src!system!libroot!posix!string!$(architecture)>strcasecmp.o
 			$(strcmpObject)
 			<src!system!libroot!posix!string!$(architecture)>strdup.o

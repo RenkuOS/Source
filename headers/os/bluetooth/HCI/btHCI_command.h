@@ -233,6 +233,11 @@ struct hci_command_header {
 		bdaddr_t    bdaddr;
 	} __attribute__((packed));
 
+#define OCF_REMOTE_OOB_DATA_NEG_REPLY 0x0033
+	struct hci_cp_remote_oob_data_neg_reply {
+		bdaddr_t    bdaddr;
+	} __attribute__((packed));
+
 #define OCF_HOST_BUFFER_SIZE 0x0033
 	struct hci_cp_host_buffer_size {
 		uint16		acl_mtu;

@@ -36,6 +36,14 @@
 // 60 Hz, for screens where the driver can't tell
 static const bigtime_t kFrameInterval = 16667;
 
+// A frame is built this long before the retrace, on top of what the slowest
+// recent build took.
+static const bigtime_t kBuildMargin = 2000;
+
+// A window drawing again is left as the screen showed it for at most this
+// many frames in a row; see _Composite().
+static const int32 kMaxHeldFrames = 3;
+
 // Drawing is shared out between at most this many threads, in about twice as
 // many bands, so that one that takes longer doesn't hold the others up. Waking
 // them up costs more than drawing less than kMinBandedPixels.
@@ -65,7 +73,9 @@ struct Compositor::Wobble {
 	bool				ready;
 	bool				grabPending;
 	bool				released;
+	bool				hasInitialOrigin;
 	BPoint				grab;
+	BPoint				initialOrigin;
 	uint8				wobbliness;
 
 	// Pouring into a point as it is minimized, or out of it as it is
@@ -128,6 +138,10 @@ Compositor::Compositor(Desktop* desktop)
 	fQuit(false),
 	fNextFrame(0),
 	fUsesRetrace(false),
+	fLastRetrace(0),
+	fMeasuredInterval(0),
+	fBuildTime(0),
+	fMaxHeld(0),
 	fReportedPacing(false),
 	fHelpSem(create_sem(0, "compositor help")),
 	fHelpDoneSem(create_sem(0, "compositor help done")),
@@ -279,7 +293,7 @@ Compositor::_Run()
 			break;
 
 		if (!fUsesRetrace) {
-			_WaitForFrame();
+			_WaitForFrame(present_retrace_timeout(0, kFrameInterval));
 
 			bool wobbling = false;
 			if (fDesktop->LockSingleWindow()) {
@@ -298,6 +312,19 @@ Compositor::_Run()
 		// screen in the vertical blank. Building it takes longer than the
 		// blank lasts, so building it after the retrace left the top of the
 		// screen to tear; the copy alone runs ahead of the scanout.
+		// It is built as late as the slowest recent build allows. Built as
+		// soon as anything changed, damage coming in a moment later waited
+		// for the next frame, and a window that draws right after the
+		// retrace was always in the middle of it, and never shown. A frame
+		// that isn't done in time waits for the retrace after, as before.
+		bigtime_t interval = _RefreshInterval();
+		fMaxHeld = kMaxHeldFrames * interval;
+		bigtime_t now = system_time();
+		bigtime_t buildAt = present_build_deadline(now, fLastRetrace,
+			interval, fBuildTime, kBuildMargin);
+		if (buildAt > now)
+			snooze_until(buildAt, B_SYSTEM_TIMEBASE);
+
 		BRegion present;
 		bool wobbling = false;
 		if (fDesktop->LockSingleWindow()) {
@@ -305,8 +332,32 @@ Compositor::_Run()
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
-		_WaitForFrame();
-		_Present(present);
+		if (present_should_wait_for_retrace(present.CountRects() > 0, false)) {
+			// Taken from when the build was due, not from when it started: a
+			// late wake from the snooze counts, and the next build starts that
+			// much earlier.
+			fBuildTime = present_build_estimate(fBuildTime,
+				system_time() - buildAt, interval);
+
+			if (_WaitForFrame(present_retrace_timeout(interval,
+					kFrameInterval))) {
+				now = system_time();
+				if (fLastRetrace > 0) {
+					fMeasuredInterval = present_measure_interval(
+						fMeasuredInterval, now - fLastRetrace, interval);
+				}
+				fLastRetrace = now;
+			} else
+				fLastRetrace = 0;
+			_Present(present);
+		} else if (wobbling) {
+			// Nothing was built, so there is nothing to learn from this frame:
+			// the estimate and the last retrace seen stay as they are. The
+			// springs are looked at again after the next retrace is expected;
+			// a whole frame from here would end past the next build's time.
+			snooze_until(present_next_deadline(system_time(), fLastRetrace,
+				interval), B_SYSTEM_TIMEBASE);
+		}
 
 		if (wobbling)
 			_ScheduleFrame();
@@ -314,15 +365,26 @@ Compositor::_Run()
 }
 
 
+static bool
+get_present_feedback(::HWInterface* interface,
+	accelerant_present_feedback& feedback)
+{
+	memset(&feedback, 0, sizeof(feedback));
+	feedback.size = sizeof(feedback);
+	return interface->GetPresentFeedback(&feedback) == B_OK;
+}
+
+
 /*!	Paces the updates of the screen. When the driver knows about the vertical
 	retrace, the screen is updated right after it, which keeps a window from
 	tearing while the update is done. Otherwise this just limits the rate, and
 	what comes after an idle moment goes straight to the screen.
+	\return Whether a retrace was seen, rather than the wait timing out.
 */
-void
-Compositor::_WaitForFrame()
+bool
+Compositor::_WaitForFrame(bigtime_t timeout)
 {
-	status_t status = fDesktop->HWInterface()->WaitForRetrace(kFrameInterval);
+	status_t status = fDesktop->HWInterface()->WaitForRetrace(timeout);
 	fUsesRetrace = status == B_OK || status == B_TIMED_OUT;
 
 	if (!fReportedPacing) {
@@ -332,16 +394,17 @@ Compositor::_WaitForFrame()
 	}
 
 	if (!fUsesRetrace) {
+		accelerant_present_feedback feedback;
+		bool hasFeedback = get_present_feedback(fDesktop->HWInterface(),
+			feedback);
+
 		bigtime_t now = system_time();
 		if (now < fNextFrame) {
 			snooze_until(fNextFrame, B_SYSTEM_TIMEBASE);
 			now = system_time();
 		}
 
-		accelerant_present_feedback feedback;
-		memset(&feedback, 0, sizeof(feedback));
-		feedback.size = sizeof(feedback);
-		if (fDesktop->HWInterface()->GetPresentFeedback(&feedback) == B_OK) {
+		if (hasFeedback) {
 			bigtime_t interval = present_sanitize_interval(
 				feedback.refresh_interval, kFrameInterval);
 			fNextFrame = present_next_deadline(now, feedback.flip_time,
@@ -350,6 +413,43 @@ Compositor::_WaitForFrame()
 			fNextFrame = now + kFrameInterval;
 		}
 	}
+	return status == B_OK;
+}
+
+
+/*!	How long a frame lasts: as the driver says, as measured between the
+	retraces, or as the display mode says. A measurement that doesn't fit
+	the mode is of another mode: it is dropped, with the retrace it was
+	taken from, and measured again.
+*/
+bigtime_t
+Compositor::_RefreshInterval()
+{
+	accelerant_present_feedback feedback;
+	if (get_present_feedback(fDesktop->HWInterface(), feedback)) {
+		bigtime_t interval = present_sanitize_interval(
+			feedback.refresh_interval, 0);
+		if (interval > 0)
+			return interval;
+	}
+
+	// GetMode() leaves the mode as it is when it can't lock: zeroed, its
+	// timing is unknown, and the measurement is kept.
+	display_mode mode;
+	memset(&mode, 0, sizeof(mode));
+	fDesktop->HWInterface()->GetMode(&mode);
+	bigtime_t modeInterval = present_mode_interval(mode.timing.h_total,
+		mode.timing.v_total, mode.timing.pixel_clock);
+
+	bigtime_t measured = present_interval_for_mode(fMeasuredInterval,
+		modeInterval);
+	if (measured != fMeasuredInterval) {
+		fMeasuredInterval = 0;
+		fLastRetrace = 0;
+	}
+	if (measured > 0)
+		return measured;
+	return modeInterval > 0 ? modeInterval : kFrameInterval;
 }
 
 
@@ -547,7 +647,10 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		// isn't kept either.
 		if (wobble == NULL && window->CompositeAlpha() == 255
 			&& !window->IsTransparent()) {
-			window->GetUpdatingRegion(&updating);
+			// Built for the retrace, a window drawing in step with it would
+			// be held in every frame; it is shown after a few.
+			window->GetUpdatingRegion(&updating,
+				present != NULL ? fMaxHeld : 0, fFrame);
 			if (updating.CountRects() > 0) {
 				updating.Exclude(&moved);
 				updating.IntersectWith(&remaining);
@@ -1703,6 +1806,8 @@ Compositor::_NewWobble(Window* window)
 	wobble->zooming = false;
 	wobble->grabPending = false;
 	wobble->released = false;
+	wobble->hasInitialOrigin = false;
+	wobble->initialOrigin = B_ORIGIN;
 	wobble->flat = false;
 	fWobbles.push_back(wobble);
 	return wobble;
@@ -1710,7 +1815,8 @@ Compositor::_NewWobble(Window* window)
 
 
 void
-Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
+Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness,
+	const BPoint* initialOrigin)
 {
 	if (!can_wobble(window))
 		return;
@@ -1727,6 +1833,10 @@ Compositor::StartWobble(Window* window, BPoint grab, uint8 wobbliness)
 			return;
 
 		wobble->grab = grab;
+		if (!wobble->ready && initialOrigin != NULL) {
+			wobble->hasInitialOrigin = true;
+			wobble->initialOrigin = *initialOrigin;
+		}
 		wobble->wobbliness = wobbliness;
 		wobble->grabPending = true;
 		wobble->released = false;
@@ -1939,7 +2049,7 @@ Compositor::_StepWobbles()
 
 		if (alive) {
 			if (!wobble->ready)
-				_InitWobble(wobble);
+				_InitWobble(wobble, now);
 			else {
 				if (wobble->grabPending) {
 					wobble->model.Grab(window->Frame().LeftTop() + wobble->grab,
@@ -2016,7 +2126,7 @@ Compositor::_StepLamp(Wobble* wobble, bigtime_t now, BRegion& damage)
 			return false;
 		if (window->IsHidden() || !window->IsBufferReady())
 			return true;
-		_InitWobble(wobble);
+		_InitWobble(wobble, now);
 		damage.Include(&wobble->area);
 		return true;
 	}
@@ -2057,7 +2167,7 @@ Compositor::_WobbleFor(const Window* window) const
 /*!	Starts the springs of a window that has just been grabbed or zoomed.
 */
 void
-Compositor::_InitWobble(Wobble* wobble)
+Compositor::_InitWobble(Wobble* wobble, bigtime_t now)
 {
 	Window* window = wobble->window;
 	const BRect frame = window->Shape().Bounds();
@@ -2065,18 +2175,27 @@ Compositor::_InitWobble(Wobble* wobble)
 
 	if (wobble->isLamp) {
 		// It pours out of the point it was restored from.
-		wobble->lamp.SetTo(frame, wobble->lampPoint, false, system_time());
+		wobble->lamp.SetTo(frame, wobble->lampPoint, false, now);
 	} else if (wobble->zooming) {
 		// It starts out where it was before, and is pulled into its new
 		// frame.
 		wobble->model.SetTo(wobble->zoomFrom, wobble->zoomFrom.LeftTop(),
-			wobble->wobbliness, system_time());
+			wobble->wobbliness, now);
 		wobble->model.Release();
 		wobble->model.Zoomed();
 		wobble->model.Resize(frame);
 	} else {
-		wobble->model.SetTo(frame, window->Frame().LeftTop() + wobble->grab,
-			wobble->wobbliness, system_time());
+		BPoint moved = wobble->hasInitialOrigin
+			? (window->Frame().LeftTop() - wobble->initialOrigin) : B_ORIGIN;
+		BRect startFrame = frame;
+		if (moved != B_ORIGIN)
+			startFrame.OffsetBy(-moved.x, -moved.y);
+		wobble->model.SetTo(startFrame,
+			window->Frame().LeftTop() - moved + wobble->grab,
+			wobble->wobbliness, now);
+		if (moved != B_ORIGIN)
+			wobble->model.SetFrame(frame);
+		wobble->hasInitialOrigin = false;
 	}
 	wobble->flat = false;
 	_UpdateWobbleArea(wobble);

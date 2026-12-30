@@ -41,12 +41,7 @@ BufferQueue::BufferQueue(size_t maxBytes)
 
 BufferQueue::~BufferQueue()
 {
-	// free up any buffers left in the queue
-
-	net_buffer *buffer;
-	while ((buffer = fList.RemoveHead()) != NULL) {
-		gBufferModule->free(buffer);
-	}
+	_Clear();
 }
 
 
@@ -57,13 +52,18 @@ BufferQueue::SetMaxBytes(size_t maxBytes)
 }
 
 
+/*!	Starts a new connection at \a sequence. Whatever is left in the queue
+	belongs to a previous connection of the socket, and is dropped.
+*/
 void
 BufferQueue::SetInitialSequence(tcp_sequence sequence)
 {
 	TRACE(("BufferQueue@%p::SetInitialSequence(%" B_PRIu32 ")\n", this,
 		sequence.Number()));
 
+	_Clear();
 	fFirstSequence = fLastSequence = sequence;
+	fPushPointer = 0;
 }
 
 
@@ -474,6 +474,19 @@ BufferQueue::PopulateSackInfo(tcp_sequence sequence, int maxSackCount,
 
 	return sackCount;
 }
+
+
+/*!	Frees all buffers in the queue. */
+void
+BufferQueue::_Clear()
+{
+	while (net_buffer* buffer = fList.RemoveHead())
+		gBufferModule->free(buffer);
+
+	fNumBytes = 0;
+	fContiguousBytes = 0;
+}
+
 
 #if DEBUG_TCP_BUFFER_QUEUE
 

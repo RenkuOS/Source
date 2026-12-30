@@ -371,10 +371,11 @@ BPackageInfo::Parser::_ParseVersionValue(Token& word, BPackageVersion* value,
 	uint32 revision = 0;
 	int32 dashPos = word.text.FindLast('-');
 	if (dashPos >= 0) {
+		const char* revisionString = word.text.String() + dashPos + 1;
 		char* end;
-		long long number = strtoll(word.text.String() + dashPos + 1, &end,
-			0);
-		if (*end != '\0' || number < 0 || number > UINT_MAX) {
+		long long number = strtoll(revisionString, &end, 10);
+		if (!isdigit((unsigned char)revisionString[0]) || *end != '\0'
+			|| number < 0 || number > UINT_MAX) {
 			throw ParseError("revision must be a number > 0 and < UINT_MAX",
 				word.pos + dashPos + 1);
 		}

@@ -26,6 +26,22 @@
 #include <stddef.h>
 
 
+// Forward RTO-Recovery (RFC 5682) states
+enum {
+	FRTO_NONE = 0,
+	FRTO_FIRST_ACK,
+	FRTO_SECOND_ACK
+};
+
+// actions decided by _FRTOAcknowledgeAction()
+enum {
+	FRTO_ACTION_NONE = 0,
+	FRTO_ACTION_CONVENTIONAL,
+	FRTO_ACTION_SEND_NEW,
+	FRTO_ACTION_SPURIOUS
+};
+
+
 class TCPEndpoint : public net_protocol, public ProtocolSocket {
 public:
 						TCPEndpoint(net_socket* socket);
@@ -59,6 +75,7 @@ public:
 			tcp_state	State() const { return fState; }
 			bool		IsBound() const;
 			bool		IsLocal() const;
+			bool		IsReusable() const;
 
 			status_t	DelayedAcknowledge();
 
@@ -85,6 +102,7 @@ private:
 			status_t	_SendAcknowledge(bool force = false);
 			status_t	_SendReset(bool force = false);
 			void		_EnsureSendIsRetried();
+			status_t	_SendFRTONewData();
 			status_t	_SendQueued(bool force = false);
 			status_t	_RetransmitSynchronizeAcknowledge();
 
@@ -93,6 +111,7 @@ private:
 			void		_NotifyReader();
 			bool		_ShouldReceive() const;
 			status_t	_ClosedSendStatus();
+			status_t	_ClosedReceiveStatus() const;
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 							net_buffer* buffer);
@@ -117,12 +136,16 @@ private:
 			int			_MaxSegmentSize(const struct sockaddr* address) const;
 			void		_PrepareReceivePath(tcp_segment_header& segment);
 			status_t	_PrepareSendPath(const sockaddr* peer);
-			void		_Acknowledged(tcp_segment_header& segment);
+			void		_Acknowledged(tcp_segment_header& segment,
+							bool updateCongestionWindow = true,
+							bool sendQueued = true);
 			bool		_Retransmit();
 			int			_CheckPolicy();
 			void		_UpdateRoundTripTime(int32 roundTripTime, int32 expectedSamples);
 			void		_ResetSlowStart();
 			void		_DuplicateAcknowledge(tcp_segment_header& segment);
+			int32		_FRTOAcknowledgeAction(tcp_sequence acknowledge,
+							bool duplicate, bool windowOpen, bool newDataAvailable);
 
 	static	void		_TimeWaitTimer(net_timer* timer, void* _endpoint);
 	static	void		_RetransmitTimer(net_timer* timer, void* _endpoint);
@@ -205,6 +228,10 @@ private:
 	uint32			fCongestionWindow;
 	uint32			fSlowStartThreshold;
 
+	uint8			fFRTOState;
+	uint32			fFRTOPipePrevious;
+	tcp_sequence	fFRTORetransmitEnd;
+
 	tcp_state		fState;
 	uint32			fFlags;
 
@@ -213,6 +240,7 @@ private:
 	net_timer		fPersistTimer;
 	net_timer		fDelayedAcknowledgeTimer;
 	net_timer		fTimeWaitTimer;
+	uint32			fTimeWaitStart;
 };
 
 #endif	// TCP_ENDPOINT_H

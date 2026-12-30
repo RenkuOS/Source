@@ -266,10 +266,17 @@ make_l2cap_information_rsp(uint8& code, uint16 type, uint16 result, uint16 _mtu)
 			break;
 		}
 		case l2cap_information_req::TYPE_EXTENDED_FEATURES: {
-			// basic mode only: no retransmission, flow control or fixed
-			// channels. Required from L2CAP 1.2 on, even when empty.
-			uint32 features = htole32(0);
+			// Basic mode only: no retransmission or flow control. The fixed
+			// channels bit tells that TYPE_FIXED_CHANNELS is answered.
+			// Required from L2CAP 1.2 on.
+			uint32 features = htole32(L2CAP_FEATURE_FIXED_CHANNELS);
 			gBufferModule->append(buffer.Get(), &features, sizeof(features));
+			break;
+		}
+		case l2cap_information_req::TYPE_FIXED_CHANNELS: {
+			// 64 bits, bit n for channel ID n: only the signaling channel
+			uint8 channels[8] = { 1 << L2CAP_SIGNALING_CID };
+			gBufferModule->append(buffer.Get(), channels, sizeof(channels));
 			break;
 		}
 		}

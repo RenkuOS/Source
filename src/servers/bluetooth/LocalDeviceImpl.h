@@ -140,8 +140,7 @@ public:
 	void				ServicesRead(ServerRemoteDevice* rd);
 
 	// the user answered the confirmation of a pairing
-	void				UserConfirmationAnswer(const bdaddr_t& address,
-							bool accept);
+	void				UserConfirmationReply(bdaddr_t address, bool accept);
 
 private:
 
@@ -217,7 +216,8 @@ private:
 		BMessage* request);
 	void UserConfirmationRequest(struct hci_ev_user_confirmation_request* event, BMessage* request);
 	void UserPasskeyNotification(struct hci_ev_user_passkey_notification* event);
-	void UserPasskeyRequest(const bdaddr_t& address);
+	void PairingDataRequest(uint8 eventCode, bdaddr_t address,
+		BMessage* request);
 	void SimplePairingComplete(struct hci_ev_simple_pairing_complete* event,
 		BMessage* request);
 	void AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* request);

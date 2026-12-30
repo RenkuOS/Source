@@ -252,12 +252,30 @@ void TBBitmapTester::ArchiveChildren()
 }
 
 
+// The bits have to be aligned for vector instructions, whatever the sizes of
+// the other bitmaps are.
+void TBBitmapTester::BitsAlignment()
+{
+	BApplication app("application/x-vnd.obos.bitmap-alignment-test");
+	BBitmap* bitmaps[100];
+	for (int32 i = 0; i < 100; i++) {
+		bitmaps[i] = new BBitmap(BRect(0, 0, i % 13, i % 7),
+			i % 3 == 0 ? B_GRAY8 : B_RGB32);
+		CHK(bitmaps[i]->InitCheck() == B_OK);
+		CHK(((addr_t)bitmaps[i]->Bits() & 63) == 0);
+	}
+	for (int32 i = 0; i < 100; i++)
+		delete bitmaps[i];
+}
+
+
 Test* TBBitmapTester::Suite()
 {
 	TestSuite* SuiteOfTests = new TestSuite;
 
 	ADD_TEST4(BBitmap, SuiteOfTests, TBBitmapTester, BBitmap1);
 	ADD_TEST4(BBitmap, SuiteOfTests, TBBitmapTester, ArchiveChildren);
+	ADD_TEST4(BBitmap, SuiteOfTests, TBBitmapTester, BitsAlignment);
 
 	return SuiteOfTests;
 }

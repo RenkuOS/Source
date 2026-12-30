@@ -7,17 +7,18 @@
 #include "Notifications.h"
 
 #include <Alert.h>
-#include <Application.h>
 #include <Catalog.h>
-#include <Invoker.h>
 #include <Messenger.h>
 #include <Notification.h>
 #include <String.h>
+
+#include <syslog.h>
 
 #include <bluetooth/bdaddrUtils.h>
 #include <bluetoothserver_p.h>
 
 #include "LocalDeviceImpl.h"
+#include "PairingConfirmationWindow.h"
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -128,69 +129,33 @@ FormatPasskey(uint32 passkey)
 }
 
 
-void
-ShowPairingWindow(const bdaddr_t& address, BAlert* alert, BInvoker* invoker)
-{
-	Notifications::ClosePairingWindows(sPairingAddress);
-	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
-	sPairingAddress = address;
-	sPairingWindow = BMessenger(alert);
-	alert->Go(invoker);
-}
-
-
-/*!	Asks whether to pair \a device; the answer goes to the server. Escape
-	and closing the window refuse.
+/*!	Whether the user is looking at the window of another device: it must not
+	be replaced by one that looks the same.
 */
-void
-AskPairing(const ServerRemoteDevice* device, const BString& text,
-	int32 hciId)
+bool
+IsAskingAboutOther(const bdaddr_t& address)
 {
-	BAlert* alert = new BAlert(B_TRANSLATE("Bluetooth pairing"), text.String(),
-		B_TRANSLATE("Cancel"), B_TRANSLATE("Pair"), NULL, B_WIDTH_AS_USUAL,
-		B_IDEA_ALERT);
-	alert->SetShortcut(0, B_ESCAPE);
-	// the window can come up while the user types: Enter must not pair
-	alert->SetDefaultButton(alert->ButtonAt(0));
-
-	BMessage* message = new BMessage(kMsgPairingConfirmation);
-	message->AddInt32("hci_id", hciId);
-	message->AddData("bdaddr", B_ANY_TYPE, &device->bdaddr, sizeof(bdaddr_t));
-	ShowPairingWindow(device->bdaddr, alert,
-		new BInvoker(message, be_app_messenger));
+	return sPairingWindow.IsValid()
+		&& !bdaddrUtils::Compare(address, sPairingAddress);
 }
 
 }	// namespace
 
 
-void
+bool
 Notifications::ConfirmPairing(const ServerRemoteDevice* device,
-	uint32 passkey, int32 hciId)
+	uint32 passkey, bool showCode, int32 hciId)
 {
-	if (device == NULL)
-		return;
+	if (IsAskingAboutOther(device->bdaddr))
+		return false;
+	ClosePairingWindows(device->bdaddr);
 
-	BString text(B_TRANSLATE("%device% wants to pair.\n\nCheck that it shows "
-		"the same number:\n\n%passkey%"));
-	text.ReplaceAll("%device%", DeviceName(device).String());
-	text.ReplaceAll("%passkey%", FormatPasskey(passkey).String());
-	AskPairing(device, text, hciId);
-}
-
-
-void
-Notifications::AuthorizePairing(const ServerRemoteDevice* device, int32 hciId)
-{
-	if (device == NULL)
-		return;
-
-	BString text(B_TRANSLATE("%device% (%address%) connected to this computer "
-		"and wants to pair.\n\nPair it only if you started this on the "
-		"device. A paired device can act as a keyboard or a mouse."));
-	text.ReplaceAll("%device%", DeviceName(device).String());
-	text.ReplaceAll("%address%",
-		bdaddrUtils::ToString(device->bdaddr).String());
-	AskPairing(device, text, hciId);
+	PairingConfirmationWindow* window = new PairingConfirmationWindow(hciId,
+		device->bdaddr, passkey, device->friendly_name.String(), showCode);
+	sPairingAddress = device->bdaddr;
+	sPairingWindow = BMessenger(window);
+	window->Show();
+	return true;
 }
 
 
@@ -199,6 +164,13 @@ Notifications::ShowPasskey(const ServerRemoteDevice* device, uint32 passkey)
 {
 	if (device == NULL)
 		return;
+	if (IsAskingAboutOther(device->bdaddr)) {
+		syslog(LOG_WARNING, "bluetooth_server: the passkey for %s is not shown "
+			"while the user is asked about another device\n",
+			bdaddrUtils::ToString(device->bdaddr).String());
+		return;
+	}
+	ClosePairingWindows(device->bdaddr);
 
 	BString text(B_TRANSLATE("To pair %device%, type on it:\n\n%passkey%\n\n"
 		"then press Enter."));
@@ -207,7 +179,10 @@ Notifications::ShowPasskey(const ServerRemoteDevice* device, uint32 passkey)
 
 	BAlert* alert = new BAlert(B_TRANSLATE("Bluetooth pairing"), text.String(),
 		B_TRANSLATE("OK"), NULL, NULL, B_WIDTH_AS_USUAL, B_INFO_ALERT);
-	ShowPairingWindow(device->bdaddr, alert, NULL);
+	alert->SetFlags(alert->Flags() | B_CLOSE_ON_ESCAPE);
+	sPairingAddress = device->bdaddr;
+	sPairingWindow = BMessenger(alert);
+	alert->Go(NULL);
 }
 
 
@@ -216,7 +191,11 @@ Notifications::ClosePairingWindows(const bdaddr_t& address)
 {
 	if (!bdaddrUtils::Compare(address, sPairingAddress))
 		return;
-	if (sPairingWindow.IsValid())
+	if (sPairingWindow.IsValid()) {
+		// the first is for a PairingConfirmationWindow, which would send an
+		// answer otherwise, the second for the alert with a passkey
+		sPairingWindow.SendMessage(kMsgPairingEnded);
 		sPairingWindow.SendMessage(B_QUIT_REQUESTED);
+	}
 	sPairingWindow = BMessenger();
 }

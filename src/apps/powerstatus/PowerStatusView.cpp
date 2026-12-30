@@ -549,7 +549,15 @@ PowerStatusView::Update(bool force, bool notify)
 
 	if ((fBatteryInfo.state & BATTERY_DISCHARGING) != 0 && notify && fHasBattery
 		&& !fHasNotifiedLowBattery && justTurnedLowBattery) {
-		_NotifyLowBattery();
+		// power_daemon owns system-wide low/critical battery notifications for
+		// ACPI batteries; keep PowerStatus's fallback for APM or when
+		// power_daemon is not running.
+		bool handledByPowerDaemon
+			= dynamic_cast<ACPIDriverInterface*>(fDriverInterface) != NULL
+			&& be_roster != NULL
+			&& be_roster->IsRunning("application/x-vnd.Haiku-powermanagement");
+		if (!handledByPowerDaemon)
+			_NotifyLowBattery();
 		fHasNotifiedLowBattery = true;
 	}
 

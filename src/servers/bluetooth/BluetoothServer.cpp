@@ -38,6 +38,7 @@
 #include "HIDProfile.h"
 #include "LocalDeviceImpl.h"
 #include "Notifications.h"
+#include "PairingConfirmationWindow.h"
 #include "SDPServer.h"
 #include "SDPClient.h"
 #include "SettingsFile.h"
@@ -326,29 +327,28 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			_RescanDevices();
 			break;
 
-		case kMsgPairingConfirmation:
-		{
-			// the answer of the user to a pairing window
-			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
-			const bdaddr_t* address;
-			ssize_t size;
-			int32 which;
-			if (lDeviceImpl != NULL
-				&& message->FindData("bdaddr", B_ANY_TYPE,
-					(const void**)&address, &size) == B_OK
-				&& size == sizeof(bdaddr_t)
-				&& message->FindInt32("which", &which) == B_OK) {
-				lDeviceImpl->UserConfirmationAnswer(*address, which == 1);
-			}
-			break;
-		}
-
 		case kMsgInitTimeout:
 		{
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
 			if (lDeviceImpl != NULL) {
 				lDeviceImpl->InitTimeout(message->GetInt32("step", -1),
 					message->GetInt32("tries", -1));
+			}
+			return;
+		}
+
+		case kMsgUserConfirmationReply:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			const bdaddr_t* address;
+			ssize_t size;
+			bool accept;
+			if (lDeviceImpl != NULL
+				&& message->FindData("bdaddr", B_ANY_TYPE,
+					(const void**)&address, &size) == B_OK
+				&& size == sizeof(bdaddr_t)
+				&& message->FindBool("accept", &accept) == B_OK) {
+				lDeviceImpl->UserConfirmationReply(*address, accept);
 			}
 			return;
 		}

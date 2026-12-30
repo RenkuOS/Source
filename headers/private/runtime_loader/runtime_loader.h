@@ -16,6 +16,7 @@
 #include <OS.h>
 
 #include <elf_private.h>
+#include <tls.h>
 
 
 // #pragma mark - runtime loader libroot interface
@@ -62,6 +63,60 @@ struct rld_export {
 };
 
 extern struct rld_export *__gRuntimeLoader;
+
+
+// #pragma mark - dynamic TLS fast path of libroot's __tls_get_addr()
+
+
+// A thread's dynamic thread vector (TLS slot TLS_DYNAMIC_THREAD_VECTOR) is
+// owned by runtime_loader (elf_tls.cpp): entry 0 points to the vector's
+// generation, entry dso + 1 holds the thread's TLS block of module dso or NULL.
+struct rld_dtv_generation {
+	unsigned	counter;
+	unsigned	size;
+		// number of module entries after entry 0
+};
+
+extern int32 __gImageUnloadRequested;
+	// set by dlclose() and unload_add_on() before they unload anything,
+	// never cleared
+
+#if !defined(__GNUC__) || __GNUC__ > 2
+	// (gcc 2 builds of libroot have no __tls_get_addr())
+
+/*!	Returns the address of \a offset in the calling thread's TLS block of
+	module \a module, or NULL if runtime_loader's get_tls_address() has to be
+	asked: the thread has no block for the module yet, or an image may have
+	been unloaded, so that the block may belong to an unloaded image.
+	Until something is unloaded, get_tls_address() returns the same address:
+	only a library that fails to load can increase the TLS generation then,
+	and that never invalidates a block that a thread already holds.
+	\a tls is the calling thread's TLS array (see tls.h).
+*/
+static inline void*
+__rld_get_tls_address_fast(void* const* tls, unsigned long module,
+	unsigned long offset)
+{
+	void** vector;
+	char* block;
+
+	// A relaxed load is enough: only the calling thread's own vector is read
+	// below, and an unload that happened before this call is visible anyway.
+	if (__atomic_load_n(&__gImageUnloadRequested, __ATOMIC_RELAXED) != 0)
+		return NULL;
+
+	vector = (void**)tls[TLS_DYNAMIC_THREAD_VECTOR];
+	if (vector == NULL
+		|| module >= ((struct rld_dtv_generation*)vector[0])->size)
+		return NULL;
+
+	block = (char*)vector[module + 1];
+	if (block == NULL)
+		return NULL;
+	return block + TLS_DTV_OFFSET + offset;
+}
+
+#endif
 
 
 // #pragma mark - runtime loader debugger interface

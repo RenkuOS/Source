@@ -14,6 +14,7 @@
 #include <NetworkInterface.h>
 #include <NetworkSettings.h>
 #include <NetworkSettingsAddOn.h>
+#include <String.h>
 
 
 class BButton;
@@ -47,6 +48,8 @@ private:
 			void				_EnableFields(bool enable);
 			void				_UpdateFields();
 			void				_SetModeField(uint32 mode);
+			bool				_HasUnsavedEdits() const;
+			void				_RememberFields();
 			void				_UpdateSettings();
 			uint32				_Mode() const;
 			bool				_ValidateStaticFields();
@@ -61,6 +64,12 @@ private:
 			BNetworkInterface	fInterface;
 			BNetworkSettings&	fSettings;
 			uint32				fLastMode;
+
+			// What the fields contained when they were last filled in or saved
+			uint32				fKnownMode;
+			BString				fKnownAddress;
+			BString				fKnownNetmask;
+			BString				fKnownGateway;
 
 			BMessage			fOriginalSettings;
 

@@ -7,6 +7,7 @@
  */
 
 
+#include "device_interfaces.h"
 #include "stack_private.h"
 
 #include <stdlib.h>
@@ -68,14 +69,15 @@ struct net_socket_private : net_socket,
 
 	struct select_sync_pool*	select_pool;
 	mutex						lock;
+	mutex						bind_lock;
+		// so that only one thread binds the socket; nothing else is locked
+		// when it is acquired
 
 	bool						is_connected;
 	bool						is_in_socket_list;
 };
 
 
-int socket_bind(net_socket* socket, const struct sockaddr* address,
-	socklen_t addressLength);
 int socket_setsockopt(net_socket* socket, int level, int option,
 	const void* value, int length);
 ssize_t socket_read_avail(net_socket* socket);
@@ -113,6 +115,7 @@ net_socket_private::net_socket_private()
 	peer.ss_len = 0;
 
 	mutex_init(&lock, "socket");
+	mutex_init(&bind_lock, "socket bind");
 
 	// set defaults (may be overridden by the protocols)
 	send.buffer_size = 65535;
@@ -150,6 +153,7 @@ net_socket_private::~net_socket_private()
 
 	put_domain_protocols(this);
 
+	mutex_destroy(&bind_lock);
 	mutex_destroy(&lock);
 }
 
@@ -773,7 +777,8 @@ socket_spawn_pending(net_socket* _parent, net_socket** _socket)
 	// inherit parent's properties
 	socket->send = parent->send;
 	socket->receive = parent->receive;
-	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER | SO_OOBINLINE);
+	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER
+		| SO_OOBINLINE | SO_REUSEADDR);
 	socket->linger = parent->linger;
 	socket->owner = parent->owner;
 	memcpy(&socket->address, &parent->address, parent->address.ss_len);
@@ -1087,35 +1092,38 @@ socket_accept(net_socket* socket, struct sockaddr* address,
 }
 
 
+/*!	Binds the socket to an empty address, like INADDR_ANY, unless it is already
+	bound.
+*/
+static status_t
+bind_if_needed(net_socket* socket)
+{
+	MutexLocker _(((net_socket_private*)socket)->bind_lock);
+
+	if (socket->address.ss_len != 0)
+		return B_OK;
+
+	sockaddr empty;
+	memset(&empty, 0, sizeof(sockaddr));
+	empty.sa_len = sizeof(sockaddr);
+	empty.sa_family = socket->family;
+
+	return socket->first_info->bind(socket->first_protocol, &empty);
+}
+
+
 int
 socket_bind(net_socket* socket, const struct sockaddr* address,
 	socklen_t addressLength)
 {
-	sockaddr empty;
-	if (address == NULL) {
-		// special - try to bind to an empty address, like INADDR_ANY
-		memset(&empty, 0, sizeof(sockaddr));
-		empty.sa_len = sizeof(sockaddr);
-		empty.sa_family = socket->family;
-
-		address = &empty;
-		addressLength = sizeof(sockaddr);
-	}
+	MutexLocker _(((net_socket_private*)socket)->bind_lock);
 
 	if (socket->address.ss_len != 0)
 		return B_BAD_VALUE;
 
-	memcpy(&socket->address, address, sizeof(sockaddr));
-	socket->address.ss_len = sizeof(sockaddr_storage);
-
-	status_t status = socket->first_info->bind(socket->first_protocol,
-		(sockaddr*)address);
-	if (status != B_OK) {
-		// clear address again, as binding failed
-		socket->address.ss_len = 0;
-	}
-
-	return status;
+	// The protocol sets the socket's address, and has it in its hash tables
+	// from then on. So the address must not be touched here.
+	return socket->first_info->bind(socket->first_protocol, address);
 }
 
 
@@ -1126,13 +1134,11 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	if (address == NULL || addressLength == 0)
 		return ENETUNREACH;
 
-	if (socket->address.ss_len == 0) {
-		// try to bind first
-		status_t status = socket_bind(socket, NULL, 0);
-		if (status != B_OK)
-			return status;
-	}
+	status_t status = bind_if_needed(socket);
+	if (status != B_OK)
+		return status;
 
+	LocalDelivery delivery;
 	return socket->first_info->connect(socket->first_protocol, address);
 }
 
@@ -1424,9 +1430,19 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	const bool nosignal = ((flags & MSG_NOSIGNAL) != 0);
 	flags &= ~MSG_NOSIGNAL;
 
-	size_t bytesLeft = length;
 	if (length > SSIZE_MAX)
 		return B_BAD_VALUE;
+
+	// By convention, if a header is given, the (data, length) equals the first
+	// iovec.
+	size_t bytesLeft = length;
+	if (header != NULL) {
+		for (int i = 1; i < header->msg_iovlen; i++) {
+			if (header->msg_iov[i].iov_len > SSIZE_MAX - bytesLeft)
+				return B_BAD_VALUE;
+			bytesLeft += header->msg_iov[i].iov_len;
+		}
+	}
 
 	ancillary_data_container* ancillaryData = NULL;
 	CObjectDeleter<
@@ -1478,12 +1494,9 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	if (atomic && bytesLeft > socket->send.buffer_size)
 		return EMSGSIZE;
 
-	if (socket->address.ss_len == 0) {
-		// try to bind first
-		status_t status = socket_bind(socket, NULL, 0);
-		if (status != B_OK)
-			return status;
-	}
+	status_t status = bind_if_needed(socket);
+	if (status != B_OK)
+		return status;
 
 	// If the protocol has a send_data_no_buffer() hook, we use that one.
 	if (socket->first_info->send_data_no_buffer != NULL) {
@@ -1504,17 +1517,9 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		return written;
 	}
 
-	// By convention, if a header is given, the (data, length) equals the first
-	// iovec. So drop the header, if it is the only iovec. Otherwise compute
-	// the size of the remaining ones.
-	if (header != NULL) {
-		if (header->msg_iovlen <= 1) {
-			header = NULL;
-		} else {
-			for (int i = 1; i < header->msg_iovlen; i++)
-				bytesLeft += header->msg_iov[i].iov_len;
-		}
-	}
+	// Drop the header, if (data, length) is the only iovec.
+	if (header != NULL && header->msg_iovlen <= 1)
+		header = NULL;
 
 	ssize_t bytesSent = 0;
 	size_t vecOffset = 0;
@@ -1575,7 +1580,11 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		memcpy(buffer->destination, address, addressLength);
 		buffer->destination->sa_len = addressLength;
 
-		status = socket->first_info->send_data(socket->first_protocol, buffer);
+		{
+			LocalDelivery delivery;
+			status = socket->first_info->send_data(socket->first_protocol,
+				buffer);
+		}
 		if (status != B_OK) {
 			// we only send signals when called from userland
 			if (status == EPIPE && is_syscall() && !nosignal)
@@ -1766,7 +1775,7 @@ socket_socketpair(int family, int type, int protocol, net_socket* sockets[2])
 
 	// bind one
 	if (error == B_OK)
-		error = socket_bind(sockets[0], NULL, 0);
+		error = bind_if_needed(sockets[0]);
 
 	// start listening
 	if (error == B_OK && (type == SOCK_STREAM || type == SOCK_SEQPACKET))

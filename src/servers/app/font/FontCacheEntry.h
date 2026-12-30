@@ -130,6 +130,8 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 									const ServerFont& font, bool forceVector);
 
 	// private to FontCache class:
+			int64				StyleUniqueID() const
+									{ return fStyleUniqueID; }
 			void				UpdateUsage();
 			bigtime_t			LastUsed() const
 									{ return fLastUsedTime; }
@@ -148,6 +150,7 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 			ObjectDeleter<GlyphCachePool>
 								fGlyphCache;
 			FontEngine			fEngine;
+			int64				fStyleUniqueID;
 
 	static	BLocker				sUsageUpdateLock;
 			bigtime_t			fLastUsedTime;

@@ -8,3 +8,8 @@ SimpleTest AttributeEditNarrowColumnTest :
 	AttributeEditNarrowColumnTest.cpp
 	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;
+
+SimpleTest QuickLookTriggerTest :
+	QuickLookTriggerTest.cpp
+	: [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

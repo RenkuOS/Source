@@ -134,6 +134,7 @@ FontCacheEntry::FontCacheEntry()
 	MultiLocker("FontCacheEntry lock"),
 	fGlyphCache(new(std::nothrow) GlyphCachePool()),
 	fEngine(),
+	fStyleUniqueID(-1),
 	fLastUsedTime(LONGLONG_MIN),
 	fUseCounter(0)
 {
@@ -151,6 +152,8 @@ FontCacheEntry::Init(const ServerFont& font, bool forceVector)
 {
 	if (!fGlyphCache.IsSet())
 		return false;
+
+	fStyleUniqueID = font.StyleUniqueID();
 
 	glyph_rendering renderingType = _RenderTypeFor(font, forceVector);
 
@@ -399,10 +402,12 @@ FontCacheEntry::GenerateSignature(char* signature, size_t signatureSize,
 	bool hinting = font.Hinting();
 	uint8 averageWeight = gSubpixelAverageWeight;
 
+	// Not the family and style IDs: those of application fonts start over in
+	// each application.
 	// The whole size: sizes that round alike can still differ in the
 	// pixel size and the advances the engine takes from them.
-	snprintf(signature, signatureSize, "%" B_PRId32 ",%p,%u,%d,%d,%.9g,%d,%d",
-		font.GetFamilyAndStyle(), font.Manager(), charMap,
+	snprintf(signature, signatureSize, "%" B_PRId64 ",%u,%d,%d,%.9g,%d,%d",
+		font.StyleUniqueID(), charMap,
 		font.Face(), int(renderingType), font.Size(), hinting, averageWeight);
 }
 

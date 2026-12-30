@@ -8,13 +8,14 @@ SEARCH on [ FGristFiles userguide quicktour welcome ]
 SYSTEM_BIN += userguide quicktour welcome ;
 
 SYSTEM_BIN += [ FFilterByBuildFeatures
+	autobrightness
 	cddb_lookup
 	clipboard
 	CortexAddOnHost
 	dpms
 	fatfixname
 	FirstBootPrompt
-	<bin>i2c@x86,x86_64,riscv64
+	<bin>i2c@x86,x86_64,arm,riscv64
 	installsound
 	kbdbacklight
 	mail
@@ -154,6 +155,7 @@ rule HaikuImageGetPrivateSystemLibs
 
 
 SYSTEM_SERVERS += [ FFilterByBuildFeatures
+	led_server@arm
 	mail_daemon
 	media_addon_server
 	media_server
@@ -351,6 +353,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER += [ FFilterByBuildFeatures
 	acpi_ac@x86,x86_64
 	acpi_battery@x86,x86_64
 	acpi_lid@x86,x86_64
+	acpi_sbs@x86,x86_64
 	apple_smc@x86,x86_64
 	axp288@x86,x86_64
 	sony_snc@x86,x86_64

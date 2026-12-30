@@ -39,6 +39,7 @@
 #include <unicode/locdspnm.h>
 #include <unicode/locid.h>
 #include <unicode/timezone.h>
+#include <unicode/uloc.h>
 
 
 using BPrivate::CatalogAddOnInfo;
@@ -70,6 +71,10 @@ country_code_for_language(const BLanguage& language)
 {
 	if (language.IsCountrySpecific())
 		return language.CountryCode();
+
+	// The list below is keyed on two-letter codes: "fil" is not "fi"
+	if (strlen(language.Code()) != 2)
+		return NULL;
 
 	// TODO: implement for real! For now, we just map some well known
 	// languages to countries to make FirstBootPrompt happy.
@@ -404,19 +409,23 @@ BLocaleRoster::GetFlagIconForLanguage(BBitmap* flagIcon,
 	if (status != B_OK)
 		return status;
 
-	// Normalize the language code: first two letters, lowercase
+	// Language flags are named after two-letter language codes: lowercase,
+	// without the country ("pt_BR" -> "pt"). A longer code ("fil") has none.
 
-	char normalizedCode[3];
-	normalizedCode[0] = tolower(languageCode[0]);
-	normalizedCode[1] = tolower(languageCode[1]);
-	normalizedCode[2] = '\0';
+	if (languageCode[2] == '\0' || languageCode[2] == '_'
+		|| languageCode[2] == '-') {
+		char normalizedCode[3];
+		normalizedCode[0] = tolower(languageCode[0]);
+		normalizedCode[1] = tolower(languageCode[1]);
+		normalizedCode[2] = '\0';
 
-	size_t size;
-	const void* buffer = resources->LoadResource(B_VECTOR_ICON_TYPE,
-		normalizedCode, &size);
-	if (buffer != NULL && size != 0) {
-		return BIconUtils::GetVectorIcon(static_cast<const uint8*>(buffer),
-			size, flagIcon);
+		size_t size;
+		const void* buffer = resources->LoadResource(B_VECTOR_ICON_TYPE,
+			normalizedCode, &size);
+		if (buffer != NULL && size != 0) {
+			return BIconUtils::GetVectorIcon(
+				static_cast<const uint8*>(buffer), size, flagIcon);
+		}
 	}
 
 	// There is no language flag, try to get the default country's flag for
@@ -424,10 +433,21 @@ BLocaleRoster::GetFlagIconForLanguage(BBitmap* flagIcon,
 
 	BLanguage language(languageCode);
 	const char* countryCode = country_code_for_language(language);
-	if (countryCode == NULL)
+	if (countryCode != NULL)
+		return GetFlagIconForCountry(flagIcon, countryCode);
+
+	// Not in our list: use the country ICU considers most likely. The C API,
+	// because Locale::addLikelySubtags() is newer than the ICU of gcc2 builds.
+	UErrorCode error = U_ZERO_ERROR;
+	char likely[ULOC_FULLNAME_CAPACITY];
+	uloc_addLikelySubtags(language.Code(), likely, sizeof(likely), &error);
+	char country[ULOC_COUNTRY_CAPACITY];
+	uloc_getCountry(likely, country, sizeof(country), &error);
+	if (U_FAILURE(error) || error == U_STRING_NOT_TERMINATED_WARNING
+		|| country[0] == '\0')
 		return B_NAME_NOT_FOUND;
 
-	return GetFlagIconForCountry(flagIcon, countryCode);
+	return GetFlagIconForCountry(flagIcon, country);
 }
 
 

@@ -16,7 +16,10 @@
 
 #include <set>
 
+#include "AutoconfigPolicy.h"
+
 class AutoconfigClient;
+class BMessageRunner;
 class DHCPv6Client;
 class SLAACClient;
 
@@ -26,7 +29,8 @@ static const uint32 kMsgUserJoiningNetwork = 'ujnw';
 // from the net_server: the interface got its address by DHCP, for the
 // address families in "family"
 static const uint32 kMsgInterfaceConfigured = 'ifcf';
-// from the net_server: an auto-join request found no network to join
+// from the net_server: an auto-join attempt did not start (e.g. no known AP
+// in scan results), so the next scan may retry immediately without backoff
 static const uint32 kMsgAutoJoinNotStarted = 'ajns';
 
 class AutoconfigLooper : public BLooper {
@@ -51,6 +55,9 @@ private:
 			void				_SetConfiguring(int family, bool configuring);
 			bool				_IsConfiguring(int family) const;
 			void				_RequestAutoJoin();
+			void				_ScheduleRescan();
+			void				_CancelRescan();
+			void				_RescanIfDisconnected();
 			void				_ReadyToRun();
 			void				_NetworkMonitorNotification(BMessage* message);
 
@@ -59,11 +66,10 @@ private:
 			AutoconfigClient*	fCurrentClient;
 			SLAACClient*		fSLAACClient;
 			DHCPv6Client*		fDHCPv6Client;
+			BMessageRunner*		fRescanRunner;
 			int32				fLastMediaStatus;
-			bool				fJoiningNetwork;
-			bool				fConfigured;
-			bigtime_t			fJoinStarted;
-			bigtime_t			fJoinTimeout;
+			AutoJoinState		fAutoJoin;
+			bool				fIsWireless;
 			bool				fAutoIPv4;
 			bool				fAutoIPv6;
 			std::set<int>		fConfiguringFamilies;

@@ -4,6 +4,8 @@ UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers nvmm ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers nvmm x86 ] ;
 
 UsePrivateKernelHeaders ;
 
@@ -22,4 +24,12 @@ SimpleTest libnvmm_mem_assist :
 SimpleTest libnvmm_preempt_race :
 	h_preempt_race.c
 	: libnvmm.so libbsd.so
+;
+
+SimpleTest libnvmm_irqchip_test :
+	h_irqchip_test.c
+;
+
+SimpleTest libnvmm_x86_logic_test :
+	h_x86_logic_test.c
 ;

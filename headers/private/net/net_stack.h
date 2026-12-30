@@ -188,6 +188,11 @@ struct net_stack_module_info {
 					void* previousData, ancillary_data_header* _header);
 	status_t	(*clone_ancillary_data)(const ancillary_data_container* from,
 					ancillary_data_container* to);
+
+	// Delivers the packets the current thread sent to this computer. To be
+	// called without any locks held, before the thread waits for something
+	// that may depend on them.
+	void		(*flush_local_delivery)();
 };
 
 

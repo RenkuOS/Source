@@ -33,7 +33,9 @@ CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
 	fCheckBitmap(NULL),
-	fIncompleteStatus(B_OK)
+	fIncompleteStatus(B_OK),
+	fRepairStatus(B_OK),
+	fChangedRunsApplied(false)
 {
 }
 
@@ -54,6 +56,11 @@ CheckVisitor::StartBitmapPass()
 	GetVolume()->GetJournal(0)->Lock(NULL, true);
 	recursive_lock_lock(&GetVolume()->Allocator().Lock());
 
+	if (GetVolume()->IsReadOnly()) {
+		// We can't fix errors on this volume
+		Control().flags = 0;
+	}
+
 	size_t size = _BitmapSize();
 	fCheckBitmap = (uint32*)malloc(size);
 	if (fCheckBitmap == NULL) {
@@ -63,6 +70,7 @@ CheckVisitor::StartBitmapPass()
 	}
 
 	fIncompleteStatus = B_OK;
+	fRepairStatus = B_OK;
 	memset(&Control().stats, 0, sizeof(check_control::stats));
 
 	// initialize bitmap
@@ -110,11 +118,22 @@ CheckVisitor::WriteBackCheckBitmap()
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
 
-	// calculate the number of used blocks in the check bitmap
-	size_t size = _BitmapSize();
-	off_t usedBlocks = 0LL;
+	// Write the log first, so that the blocks freed before are no longer
+	// pending: normally, nothing is left to mark below. The journal is
+	// locked by us already.
+	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) != 0)
+		GetVolume()->GetJournal(0)->FlushLog(NULL, true);
 
-	// TODO: update the allocation groups used blocks info
+	status_t status = _ApplyChangedRuns();
+	if (status != B_OK)
+		return status;
+
+	// calculate the number of used blocks in the check bitmap; blocks freed
+	// since the last log write are not in it, and the super block's
+	// used_blocks does not count them either
+	size_t size = _BitmapSize();
+	off_t usedBlocks = 0;
+
 	for (uint32 i = size >> 2; i-- > 0;) {
 		uint32 compare = 1;
 		// Count the number of bits set
@@ -157,27 +176,50 @@ CheckVisitor::WriteBackCheckBitmap()
 		GetVolume()->SuperBlock().used_blocks
 			= HOST_ENDIAN_TO_BFS_INT64(usedBlocks);
 
-		size_t blockSize = GetVolume()->BlockSize();
-		off_t numBitmapBlocks = GetVolume()->NumBitmapBlocks();
+		status = _WriteCheckBitmap();
 
-		for (uint32 i = 0; i < numBitmapBlocks; i += 512) {
-			Transaction transaction(GetVolume(), 1 + i);
-
-			uint32 blocksToWrite = 512;
-			if (blocksToWrite + i > numBitmapBlocks)
-				blocksToWrite = numBitmapBlocks - i;
-
-			status_t status = transaction.WriteBlocks(1 + i,
-				(uint8*)fCheckBitmap + i * blockSize, blocksToWrite);
-			if (status < B_OK) {
-				FATAL(("error writing bitmap: %s\n", strerror(status)));
-				return status;
-			}
-			transaction.Done();
-		}
+		// The allocation groups still describe the bitmap as it was before.
+		// If writing it failed, parts of it can still have been replaced, and
+		// used_blocks is wrong, too.
+		GetVolume()->Allocator().RebuildGroups();
+		return status;
 	}
 
 	return B_OK;
+}
+
+
+/*!	Called by the block allocator, with its lock held, when the checking
+	thread itself allocates blocks during the check. No other thread can
+	do that while the check holds the allocator's lock.
+	Only the run is kept: a transaction that is aborted later puts the
+	bitmap back without going through the block allocator, so the state of
+	the run is read from the bitmap when the check bitmap is written back.
+*/
+void
+CheckVisitor::NoteChangedRun(block_run run)
+{
+	if (Pass() != BFS_CHECK_PASS_BITMAP || fChangedRunsApplied)
+		return;
+
+	int32 count = fChangedRuns.CountItems();
+	if (count > 0) {
+		// a growing file often continues its last run
+		block_run& last = fChangedRuns.Array()[count - 1];
+		if (last == run)
+			return;
+		if (last.MergeableWith(run)) {
+			last.length = HOST_ENDIAN_TO_BFS_INT16(
+				last.Length() + run.Length());
+			return;
+		}
+	}
+
+	status_t status = fChangedRuns.Push(run);
+	if (status != B_OK && fIncompleteStatus == B_OK) {
+		FATAL(("no memory to note blocks allocated during the check\n"));
+		fIncompleteStatus = status;
+	}
 }
 
 
@@ -208,11 +250,6 @@ CheckVisitor::StartIndexPass()
 status_t
 CheckVisitor::StopChecking()
 {
-	if (GetVolume()->IsReadOnly()) {
-		// We can't fix errors on this volume
-		Control().flags = 0;
-	}
-
 	if (Control().status != B_ENTRY_NOT_FOUND)
 		FATAL(("CheckVisitor didn't run through\n"));
 
@@ -264,6 +301,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 					status = transaction.Done();
 				if (status != B_OK) {
 					Control().status = status;
+					_RepairFailed(status);
 					return B_OK;
 				}
 			}
@@ -287,6 +325,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 			&& (Control().flags & BFS_FIX_BITMAP_ERRORS) != 0) {
 			Control().status = _RemoveInvalidNode(parent, NULL, inode,
 				treeName);
+			_RepairFailed(Control().status);
 		} else
 			Control().status = B_ERROR;
 
@@ -488,10 +527,22 @@ CheckVisitor::_RemoveInvalidNode(Inode* parent, BPlusTree* tree,
 
 	if (status == B_OK) {
 		entry_cache_remove(GetVolume()->ID(), parent->ID(), name);
-		transaction.Done();
+		status = transaction.Done();
 	}
 
 	return status;
+}
+
+
+/*!	Remembers that repairing an entry failed with \a status (if it is not
+	B_OK), so that the check reports it when it ends. Control().status alone
+	is overwritten by the next node that is visited.
+*/
+void
+CheckVisitor::_RepairFailed(status_t status)
+{
+	if (status != B_OK && fRepairStatus == B_OK)
+		fRepairStatus = status;
 }
 
 
@@ -529,6 +580,143 @@ CheckVisitor::_SetCheckBitmapAt(off_t block)
 		return;
 
 	fCheckBitmap[index] |= HOST_ENDIAN_TO_BFS_INT32(1UL << (block & 0x1f));
+}
+
+
+/*!	Marks the blocks from \a first to before \a end that were freed since the
+	last log write, and that the bitmap still shows as used (see
+	BlockAllocator::Free()), as used in the check bitmap.
+	No file refers to them anymore, but writing them back as free would let
+	them be allocated again before the change that freed them is in the log;
+	BlockAllocator::ApplyPendingFrees() then frees them under their new owner.
+	A log write applies them, so this is called for each part of the bitmap
+	right before it is written.
+	The caller holds the block allocator lock.
+*/
+void
+CheckVisitor::_MarkUnappliedFrees(off_t first, off_t end)
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < allocator.CountUnappliedFrees(); i++) {
+		block_run run = allocator.UnappliedFreeAt(i);
+		off_t start = max_c(GetVolume()->ToBlock(run), first);
+		off_t stop = min_c(GetVolume()->ToBlock(run) + run.Length(), end);
+		for (off_t block = start; block < stop; block++)
+			_SetCheckBitmapAt(block);
+	}
+}
+
+
+/*!	Writes the check bitmap back over the one of the volume. It ends with
+	writing the log, so that the last parts do not stay in an open transaction
+	that a later failure to write the log would abort.
+*/
+status_t
+CheckVisitor::_WriteCheckBitmap()
+{
+	size_t blockSize = GetVolume()->BlockSize();
+	off_t numBitmapBlocks = GetVolume()->NumBitmapBlocks();
+	off_t bitsPerBlock = (off_t)blockSize * 8;
+	status_t status = B_OK;
+
+	for (uint32 i = 0; i < numBitmapBlocks; i += 512) {
+		Transaction transaction(GetVolume(), 1 + i);
+
+		uint32 blocksToWrite = 512;
+		if (blocksToWrite + i > numBitmapBlocks)
+			blocksToWrite = numBitmapBlocks - i;
+
+		// The transactions may write the log, which applies the pending
+		// frees: mark only those that are still pending now.
+		_MarkUnappliedFrees(i * bitsPerBlock,
+			(i + blocksToWrite) * bitsPerBlock);
+
+		status = transaction.WriteBlocks(1 + i,
+			(uint8*)fCheckBitmap + i * blockSize, blocksToWrite);
+		if (status < B_OK) {
+			FATAL(("error writing bitmap: %s\n", strerror(status)));
+			break;
+		}
+
+		status = transaction.Done();
+		if (status != B_OK) {
+			// the log could not be written: these bitmap blocks are not
+			// repaired
+			FATAL(("could not write bitmap: %s\n", strerror(status)));
+			break;
+		}
+	}
+
+	status_t flushStatus = GetVolume()->GetJournal(0)->FlushLog(NULL, true);
+	return status != B_OK ? status : flushStatus;
+}
+
+
+/*!	Returns whether \a block was freed, but the block bitmap still shows it
+	as used, because the log was not written since (see
+	BlockAllocator::Free()).
+	The caller holds the block allocator lock.
+*/
+bool
+CheckVisitor::_IsFreePending(off_t block) const
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < allocator.CountUnappliedFrees(); i++) {
+		block_run run = allocator.UnappliedFreeAt(i);
+		off_t start = GetVolume()->ToBlock(run);
+		if (block >= start && block < start + run.Length())
+			return true;
+	}
+	return false;
+}
+
+
+/*!	The check bitmap holds the blocks of the inodes as they were when they
+	were visited. Blocks that the checking thread itself allocated since
+	then, for example by writing the output of checkfs to this volume, are
+	marked if the bitmap still has them in use; no other thread can change
+	it during the check. Blocks it freed again are left as they are: on a
+	damaged volume a visited file can own them, which the bitmap cannot
+	tell, so at worst they stay in use until the next check. Those whose
+	free is still pending are used in the bitmap, but no longer counted as
+	used; _MarkUnappliedFrees() takes care of them when a repair is written.
+	CheckBlocks() relies on the block allocator's lock, which the check
+	holds.
+*/
+status_t
+CheckVisitor::_ApplyChangedRuns()
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < fChangedRuns.CountItems(); i++) {
+		block_run run = fChangedRuns.Array()[i];
+		off_t block = GetVolume()->ToBlock(run);
+		off_t end = block + run.Length();
+		bool used = true;
+
+		while (block < end) {
+			// find the end of the blocks that are all used, or all free
+			off_t next = end;
+			status_t status = allocator.CheckBlocks(block, end - block, used,
+				&next);
+			if (status == B_OK)
+				next = end;
+			else if (status != B_BAD_DATA)
+				return status;
+
+			for (; used && block < next; block++) {
+				if (!_IsFreePending(block))
+					_SetCheckBitmapAt(block);
+			}
+			block = next;
+			used = !used;
+		}
+	}
+
+	fChangedRunsApplied = true;
+	return B_OK;
 }
 
 

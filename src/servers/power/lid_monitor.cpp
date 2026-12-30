@@ -10,6 +10,7 @@
 #include "lid_monitor.h"
 
 #include <Accelerant.h>
+#include <AppServerLink.h>
 #include <FindDirectory.h>
 #include <Messenger.h>
 #include <NetServer.h>
@@ -19,6 +20,7 @@
 #include <Path.h>
 #include <Screen.h>
 #include <Server.h>
+#include <ServerProtocol.h>
 
 #include <dirent.h>
 #include <driver_settings.h>
@@ -32,6 +34,7 @@
 
 
 static const bigtime_t kNetServerSendTimeout = 100000;
+static const bigtime_t kGUIInitLockTimeout = 500000;
 
 
 /*!	Switches the screen on or off. The daemon starts without a connection to
@@ -41,7 +44,18 @@ static void
 set_screen_power(bool on)
 {
 	BServer* server = dynamic_cast<BServer*>(be_app);
-	if (server == NULL || server->InitGUIContext() != B_OK)
+	if (server == NULL || be_app->LockWithTimeout(kGUIInitLockTimeout) != B_OK)
+		return;
+	status_t guiStatus = server->InitGUIContext();
+	be_app->Unlock();
+	if (guiStatus != B_OK)
+		return;
+
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_DISPLAY_SUSPENDED);
+	link.Attach<bool>(!on);
+	status_t status = B_ERROR;
+	if (link.FlushWithReply(status) == B_OK && status == B_OK)
 		return;
 
 	BScreen screen(B_MAIN_SCREEN_ID);

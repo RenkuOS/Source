@@ -426,6 +426,11 @@ scsi_async_io(scsi_ccb *request)
 		goto err;
 	}
 
+	// without data there is no S/G list to use, but sg_count may still be
+	// left from an earlier use of the CCB, and SIMs trust it
+	if (request->data_length == 0)
+		request->sg_count = 0;
+
 	request->buffered = request->emulated = 0;
 
 	// make data DMA safe
