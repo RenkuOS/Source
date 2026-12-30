@@ -11,6 +11,7 @@
 #include <driver_settings.h>
 
 #include "driver.h"
+#include "hda_cs4208.h"
 #include "hda_cs8409.h"
 
 #include <kernel.h>
@@ -1333,6 +1334,8 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 	// be more than what the user side fills.
 	uint32 playbackChannels = data->return_playback_channels;
 	uint32 codecChannels = hda_cs8409_playback_channels(audioGroup->codec);
+	if (hda_cs4208_has_digital_speakers(audioGroup->codec))
+		codecChannels = 4;
 	if (codecChannels != 0) {
 		if (audioGroup->playback_stream != NULL
 			&& playbackChannels > codecChannels) {
@@ -1430,10 +1433,13 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 
 	if (!audioGroup->playback_stream->running) {
 		hda_cs8409_playback_start(audioGroup);
+		hda_cs4208_playback_start(audioGroup);
 		hda_stream_start(audioGroup->codec->controller,
 			audioGroup->playback_stream);
 	}
 	hda_cs8409_playback_running(audioGroup);
+	if (hda_cs4208_has_digital_speakers(audioGroup->codec))
+		hda_copy_to_second_pair(audioGroup->playback_stream);
 	if (audioGroup->record_stream && !audioGroup->record_stream->running) {
 		hda_stream_start(audioGroup->codec->controller,
 			audioGroup->record_stream);
@@ -1504,6 +1510,7 @@ buffer_force_stop(hda_audio_group* audioGroup)
 		hda_stream_stop(audioGroup->codec->controller,
 			audioGroup->playback_stream);
 		hda_cs8409_playback_stop(audioGroup);
+		hda_cs4208_playback_stop(audioGroup);
 	}
 	if (audioGroup->record_stream != NULL) {
 		hda_stream_stop(audioGroup->codec->controller,

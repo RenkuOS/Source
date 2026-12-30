@@ -691,8 +691,8 @@ sync_converters(hda_codec* codec, bool start)
 	time; the buffers are mapped into it, so they are only accessed through
 	user_memcpy().
 */
-static void
-copy_to_second_pair(hda_stream* stream)
+void
+hda_copy_to_second_pair(hda_stream* stream)
 {
 	if (stream->sample_size != 4 || stream->num_channels != 4)
 		return;
@@ -1313,7 +1313,7 @@ hda_cs8409_playback_running(hda_audio_group* audioGroup)
 		return;
 
 	if (sOutput == OUTPUT_SPEAKERS && !sTestTone)
-		copy_to_second_pair(audioGroup->playback_stream);
+		hda_copy_to_second_pair(audioGroup->playback_stream);
 
 	// Follow the jack, once two checks in a row agree.
 	if (sHeadphoneCodec && ++sJackExchanges >= kJackCheckEveryExchanges) {

@@ -11,6 +11,7 @@
 
 #include "driver.h"
 #include "hda_codec_defs.h"
+#include "hda_cs4208.h"
 #include "hda_cs8409.h"
 
 
@@ -1588,8 +1589,10 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 		hda_widget& widget = audioGroup->widgets[i];
 
 		if (stream->type == STREAM_PLAYBACK
-			&& !hda_cs8409_use_playback_widget(audioGroup->codec,
-				widget.node_id)) {
+			&& (!hda_cs8409_use_playback_widget(audioGroup->codec,
+					widget.node_id)
+				|| !hda_cs4208_use_playback_widget(audioGroup->codec,
+					widget.node_id))) {
 			continue;
 		}
 		if (stream->type == STREAM_RECORD
@@ -1678,7 +1681,8 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 		}
 
 		if (widget.type != type || (widget.flags & flags) == 0
-			|| !hda_widget_is_usable_converter(widget, audioGroup->digital))
+			|| !hda_widget_is_usable_converter(widget, audioGroup->digital
+				|| hda_cs4208_has_digital_speakers(audioGroup->codec)))
 			continue;
 
 		if (count == 0) {
@@ -1698,6 +1702,13 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 	if (hda_cs8409_is_apple(audioGroup->codec)) {
 		// The amplifiers are set up for 44.1 kHz, 24 bit only, and the
 		// bridge's clocks with them.
+		stream->sample_format &= B_FMT_24BIT;
+		stream->sample_rate &= B_SR_44100;
+	}
+
+	if (hda_cs4208_has_digital_speakers(audioGroup->codec)) {
+		// The speaker amplifiers are only known to work with this. Recording
+		// follows, so that both streams run at one rate.
 		stream->sample_format &= B_FMT_24BIT;
 		stream->sample_rate &= B_SR_44100;
 	}
