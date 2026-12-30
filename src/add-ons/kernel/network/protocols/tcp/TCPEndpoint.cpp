@@ -1852,6 +1852,8 @@ TCPEndpoint::_PrepareReceivePath(tcp_segment_header& segment)
 			// the largest transmission size permitted by the IP layer:
 			fSendMaxSegmentSize = min_c(segment.max_segment_size,
 				_MaxSegmentSize(*PeerAddress()));
+			fSendMaxSegmentSize = max_c(fSendMaxSegmentSize,
+				(uint32)TCP_MIN_SEND_SEGMENT_SIZE);
 		}
 
 		if (segment.options & TCP_HAS_WINDOW_SCALE) {
@@ -2690,7 +2692,10 @@ TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
 	MutexLocker locker(fLock);
 
 	if (error == B_NET_ERROR_MESSAGE_SIZE && errorData != NULL) {
-		uint32 newMaxSegmentSize = errorData->mtu - sizeof(tcp_header);
+		// the MTU comes from the network, and may be smaller than our header
+		uint32 newMaxSegmentSize = TCP_MIN_SEND_SEGMENT_SIZE;
+		if (errorData->mtu > newMaxSegmentSize + sizeof(tcp_header))
+			newMaxSegmentSize = errorData->mtu - sizeof(tcp_header);
 		if (fSendMaxSegmentSize > newMaxSegmentSize) {
 			fSendMaxSegmentSize = newMaxSegmentSize;
 			gStackModule->set_timer(&fRetransmitTimer, 0);
