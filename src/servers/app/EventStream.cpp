@@ -127,12 +127,12 @@ InputServerStream::UpdateScreenBounds(BRect bounds, int32 rotation,
 
 
 bool
-InputServerStream::GetNextEvent(BMessage** _event)
+InputServerStream::GetNextEvent(BMessage** _event, bigtime_t timeout)
 {
 	while (fEvents.IsEmpty()) {
 		// wait for new events
 		BMessage* event;
-		status_t status = _MessageFromPort(&event);
+		status_t status = _MessageFromPort(&event, timeout);
 		if (status == B_OK) {
 			if (event->what == B_MOUSE_MOVED)
 				fLatestMouseMoved = event;
@@ -142,6 +142,9 @@ InputServerStream::GetNextEvent(BMessage** _event)
 			// our port got deleted - the input_server must have died
 			fPort = -1;
 			return false;
+		} else if (status == B_TIMED_OUT) {
+			*_event = NULL;
+			return true;
 		}
 
 		int32 count = port_count(fPort);

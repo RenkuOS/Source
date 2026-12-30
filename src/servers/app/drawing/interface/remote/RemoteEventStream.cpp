@@ -45,7 +45,7 @@ RemoteEventStream::UpdateScreenBounds(BRect bounds, int32 rotation,
 
 
 bool
-RemoteEventStream::GetNextEvent(BMessage** _event)
+RemoteEventStream::GetNextEvent(BMessage** _event, bigtime_t timeout)
 {
 	BAutolock lock(fEventListLocker);
 	while (fEventList.CountItems() == 0) {
@@ -54,12 +54,18 @@ RemoteEventStream::GetNextEvent(BMessage** _event)
 
 		status_t result;
 		do {
-			result = acquire_sem(fEventNotification);
+			result = acquire_sem_etc(fEventNotification, 1, B_RELATIVE_TIMEOUT,
+				timeout);
 		} while (result == B_INTERRUPTED);
 
 		lock.Lock();
 		if (!lock.IsLocked())
 			return false;
+
+		if (result == B_TIMED_OUT && fEventList.CountItems() == 0) {
+			*_event = NULL;
+			return true;
+		}
 	}
 
 	*_event = fEventList.RemoveItemAt(0);
