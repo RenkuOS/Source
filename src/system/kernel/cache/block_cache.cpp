@@ -1558,7 +1558,8 @@ BlockPrefetcher::Allocate()
 
 
 /*!	Schedules reads from disk to cache.
-	\post The calling object will eventually be deleted by IOFinishedCallback.
+	\post The object is deleted, also on an error: by _IOFinishedCallback(), or here if
+	the request could not be set up. The caller must not use it anymore.
 */
 status_t
 BlockPrefetcher::ReadAsync(WriteLocker& cacheLocker)
@@ -1583,6 +1584,7 @@ BlockPrefetcher::ReadAsync(WriteLocker& cacheLocker)
 
 		_RemoveAllocated(fNumAllocated, fNumAllocated);
 		delete request;
+		delete this;
 		return status;
 	}
 
