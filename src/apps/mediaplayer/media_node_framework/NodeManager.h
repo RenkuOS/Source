@@ -7,6 +7,7 @@
 #define NODE_MANAGER_H
 
 
+#include <Locker.h>
 #include <MediaNode.h>
 
 #include "PlaybackManager.h"
@@ -75,6 +76,13 @@ public:
 
 			void				SetPeakListener(BHandler* handler);
 
+			void				SetModeBVideoZeroCopyActive(bool active);
+			bool				IsModeBVideoZeroCopyActive() const;
+			void				RetireModeBToken(uint32 token);
+			uint32				TakeRetiredModeBTokens(uint32* outTokens,
+									uint32 maxTokens);
+			void				RequestVideoFrameRedraw();
+
  private:
 			status_t			_SetUpNodes(color_space preferredVideoFormat,
 									uint32 enabledNodes, bool useOverlays,
@@ -123,6 +131,11 @@ private:
 			BRect				fVideoBounds;
 
 			BHandler*			fPeakListener;
+			int32				fModeBZeroCopyActive;
+			BLocker				fModeBRetiredLock;
+			uint32				fModeBRetiredTokens[16];
+			uint32				fModeBRetiredCount;
+			BLocker				fVideoProducerLock;
 };
 
 

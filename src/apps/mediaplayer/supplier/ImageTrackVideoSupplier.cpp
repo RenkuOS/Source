@@ -86,8 +86,10 @@ ImageTrackVideoSupplier::GetCodecInfo(media_codec_info* info) const
 
 status_t
 ImageTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
-	const media_raw_video_format& format, bool& wasCached)
+	const media_raw_video_format& format, bool& wasCached,
+	renku_video_overlay_io* overlayInfo)
 {
+	(void)overlayInfo;
 	// The buffer has the format the nodes were connected with, which is not
 	// the size of the image when the image was selected as another video
 	// track: copy the part that fits.
