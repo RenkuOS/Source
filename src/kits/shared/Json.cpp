@@ -353,6 +353,7 @@ BJson::NextNonWhitespaceChar(JsonParseContext& jsonParseContext, char* c)
 			case 0x0a: // newline
 			case 0x0d: // cr
 				jsonParseContext.IncrementLineNumber();
+			case 0x09: // tab
 			case ' ': // space
 					// swallow whitespace as it is not syntactically
 					// significant.
@@ -611,7 +612,8 @@ BJson::ParseArray(JsonParseContext& jsonParseContext)
 
 
 bool
-BJson::ParseEscapeUnicodeSequence(JsonParseContext& jsonParseContext)
+BJson::ParseEscapeUnicodeCodeUnit(JsonParseContext& jsonParseContext,
+	uint32* _codeUnit)
 {
 	char ch;
 	uint32 unicodeCh = 0;
@@ -639,7 +641,56 @@ BJson::ParseEscapeUnicodeSequence(JsonParseContext& jsonParseContext)
 		}
 	}
 
+	*_codeUnit = unicodeCh;
+	return true;
+}
+
+
+/*!	Characters outside the BMP are escaped as a UTF-16 surrogate pair, such
+	as \ud83d\ude00 for U+1F600: the two halves are combined into one code
+	point. A surrogate that is not part of a pair is stored as U+FFFD.
+*/
+bool
+BJson::ParseEscapeUnicodeSequence(JsonParseContext& jsonParseContext)
+{
 	JsonParseAssemblyBuffer* assemblyBuffer = jsonParseContext.AssemblyBuffer();
+	uint32 unicodeCh;
+
+	if (!ParseEscapeUnicodeCodeUnit(jsonParseContext, &unicodeCh))
+		return false;
+
+	while (unicodeCh >= 0xd800 && unicodeCh <= 0xdbff) {
+		char ch;
+		if (!NextChar(jsonParseContext, &ch))
+			return false;
+		if (ch != '\\') {
+			jsonParseContext.PushbackChar(ch);
+			break;
+		}
+
+		if (!NextChar(jsonParseContext, &ch))
+			return false;
+		if (ch != 'u') {
+			// a different escape sequence follows the high surrogate
+			assemblyBuffer->AppendUnicodeCharacter(unicodeCh);
+			jsonParseContext.PushbackChar(ch);
+			return ParseStringEscapeSequence(jsonParseContext);
+		}
+
+		uint32 nextCh;
+		if (!ParseEscapeUnicodeCodeUnit(jsonParseContext, &nextCh))
+			return false;
+		if (nextCh >= 0xdc00 && nextCh <= 0xdfff) {
+			unicodeCh = 0x10000 + ((unicodeCh - 0xd800) << 10)
+				+ (nextCh - 0xdc00);
+			break;
+		}
+
+		// the high surrogate is alone, but the next one may start a pair
+		assemblyBuffer->AppendUnicodeCharacter(unicodeCh);
+		unicodeCh = nextCh;
+	}
+
 	status_t result = assemblyBuffer->AppendUnicodeCharacter(unicodeCh);
 
 	if (result != B_OK) {

@@ -70,6 +70,7 @@ typedef struct acl_link {
 	bigtime_t	holdUntil;
 	int32		signalingLeft;	// bytes of an L2CAP signaling packet still
 								// to go in its fragments
+	bool		dropping;		// the L2CAP packet being queued is dropped
 } acl_link;
 
 typedef struct bt_usb_dev bt_usb_dev;
@@ -148,9 +149,13 @@ struct bt_usb_dev {
 	bigtime_t		aclHoldUntil;	// a link being secured, not known which
 	int32			cmdCredits;		// commands the controller takes now
 	bigtime_t		cmdSentAt;
+	bool			cmdTaken;		// a credit was taken since the controller
+									// last told how many it gives
 	void*			cmdRetried;		// the command sent again once
 	uint8			eventPart[2 + 255];	// an event cut by a transfer,
 	size_t			eventPartLength;	// waiting for the rest
+	int32			eventRxErrors;		// failed receives in a row
+	int32			aclRxErrors;
 	bigtime_t		aclNoCreditsSince;
 	bool			aclStarvedTold;		// no credits for long, told
 	int32			aclSent;		// for the syslog: ACL packets sent,

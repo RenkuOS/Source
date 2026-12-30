@@ -206,6 +206,10 @@ public:
 	uint32 NumBitmapBlocks() const { return fNumBitmapBlocks; }
 	int32 Start() const { return fStart; }
 
+	void SaveState(AllocationGroup*& savedGroups);
+	void RestoreState();
+	AllocationGroup* ForgetState();
+
 private:
 	friend class BlockAllocator;
 
@@ -218,6 +222,15 @@ private:
 	int32	fLargestStart;
 	int32	fLargestLength;
 	bool	fLargestValid;
+
+	// as they were before the last transaction changed the group
+	bool	fSaved;
+	bool	fSavedLargestValid;
+	int32	fSavedFirstFree;
+	int32	fSavedFreeBits;
+	int32	fSavedLargestStart;
+	int32	fSavedLargestLength;
+	AllocationGroup* fNextSaved;
 };
 
 
@@ -370,8 +383,56 @@ AllocationGroup::AllocationGroup()
 	:
 	fFirstFree(-1),
 	fFreeBits(0),
-	fLargestValid(false)
+	fLargestValid(false),
+	fSaved(false),
+	fNextSaved(NULL)
 {
+}
+
+
+/*!	Remembers the allocation group info, unless the last transaction has
+	already changed it, and adds the group to the \a savedGroups list.
+*/
+void
+AllocationGroup::SaveState(AllocationGroup*& savedGroups)
+{
+	if (fSaved)
+		return;
+
+	fSavedFirstFree = fFirstFree;
+	fSavedFreeBits = fFreeBits;
+	fSavedLargestStart = fLargestStart;
+	fSavedLargestLength = fLargestLength;
+	fSavedLargestValid = fLargestValid;
+
+	fSaved = true;
+	fNextSaved = savedGroups;
+	savedGroups = this;
+}
+
+
+/*!	Brings back the remembered allocation group info. */
+void
+AllocationGroup::RestoreState()
+{
+	fFirstFree = fSavedFirstFree;
+	fFreeBits = fSavedFreeBits;
+	fLargestStart = fSavedLargestStart;
+	fLargestLength = fSavedLargestLength;
+	fLargestValid = fSavedLargestValid;
+}
+
+
+/*!	Forgets the remembered allocation group info, and returns the next group in
+	the list.
+*/
+AllocationGroup*
+AllocationGroup::ForgetState()
+{
+	AllocationGroup* next = fNextSaved;
+	fSaved = false;
+	fNextSaved = NULL;
+	return next;
 }
 
 
@@ -406,7 +467,7 @@ AllocationGroup::Allocate(Transaction& transaction, uint16 start, int32 length)
 	ASSERT(start + length <= (int32)fNumBits);
 
 	// Update the allocation group info
-	// TODO: this info will be incorrect if something goes wrong later
+	transaction.GetVolume()->Allocator().SaveGroup(*this);
 	// Note, the fFirstFree block doesn't have to be really free
 	if (start == fFirstFree)
 		fFirstFree = start + length;
@@ -475,7 +536,7 @@ AllocationGroup::Free(Transaction& transaction, uint16 start, int32 length)
 	ASSERT(start + length <= (int32)fNumBits);
 
 	// Update the allocation group info
-	// TODO: this info will be incorrect if something goes wrong later
+	transaction.GetVolume()->Allocator().SaveGroup(*this);
 	if (fFirstFree > start)
 		fFirstFree = start;
 	fFreeBits += length;
@@ -523,6 +584,16 @@ AllocationGroup::Free(Transaction& transaction, uint16 start, int32 length)
 }
 
 
+struct BlockAllocator::busy_run {
+	block_run	run;
+	uint32		sequence;
+	bool		assigned;
+		// false: the log entry is not written yet
+	bool		overlaps;
+		// added over an older run: see _PruneBusyRuns()
+};
+
+
 //	#pragma mark -
 
 
@@ -530,8 +601,28 @@ BlockAllocator::BlockAllocator(Volume* volume)
 	:
 	fVolume(volume),
 	fGroups(NULL),
+	fSavedGroups(NULL),
+	fSavedUsedBlocks(0),
+	fUsedBlocksSaved(false),
 	fAllowedBeginBlock(0),
-	fAllowedEndBlock(0)
+	fAllowedEndBlock(0),
+	fPendingFrees(NULL),
+	fNumPendingFrees(0),
+	fPendingBlocks(0),
+	fBusyBlocks(0),
+	fMaxPendingFrees(0),
+	fNumAppliedFrees(0),
+	fBatchAllocations(NULL),
+	fBatchDataAllocations(NULL),
+	fNumBatchGroups(0),
+	fBusyRuns(NULL),
+	fNumBusyRuns(0),
+	fMaxBusyRuns(0),
+	fBusyBits(NULL),
+	fBusyRunCounts(NULL),
+	fNumBusyGroups(0),
+	fBusyPrunedAt(0),
+	fNumOverlappingRuns(0)
 {
 	recursive_lock_init(&fLock, "bfs allocator");
 }
@@ -539,6 +630,21 @@ BlockAllocator::BlockAllocator(Volume* volume)
 
 BlockAllocator::~BlockAllocator()
 {
+	if (fNumPendingFrees != fNumAppliedFrees) {
+		FATAL(("%" B_PRId32 " freed block runs were never written back\n",
+			fNumPendingFrees - fNumAppliedFrees));
+	}
+	free(fPendingFrees);
+	ForgetBatchAllocations();
+	free(fBatchAllocations);
+	free(fBatchDataAllocations);
+	free(fBusyRuns);
+	if (fBusyBits != NULL) {
+		for (int32 i = 0; i < fNumBusyGroups; i++)
+			free(fBusyBits[i]);
+		free(fBusyBits);
+	}
+	free(fBusyRunCounts);
 	recursive_lock_destroy(&fLock);
 	delete[] fGroups;
 }
@@ -650,6 +756,9 @@ BlockAllocator::Reinitialize()
 	recursive_lock_lock(&fLock);
 		// the lock will be unlocked by _Initialize()
 
+	TransactionStarted();
+		// the groups in the list are about to be deleted
+
 	fVolume->GetJournal(0)->Unlock(NULL, true);
 		// unlock the journal here: we only need to make sure that no one
 		// starts a transaction before we get the allocator lock, as that
@@ -659,7 +768,9 @@ BlockAllocator::Reinitialize()
 	// which a recursive lock can't do; scan the bitmap here instead, still
 	// holding the lock, so no one sees the groups half built.
 	delete[] fGroups;
-	status = Initialize(false);
+	status = _GroupsAdded(fVolume->AllocationGroups());
+	if (status == B_OK)
+		status = Initialize(false);
 	if (status != B_OK) {
 		fGroups = NULL;
 		recursive_lock_unlock(&fLock);
@@ -667,6 +778,44 @@ BlockAllocator::Reinitialize()
 	}
 
 	return _Initialize(this);
+}
+
+
+/*!	Adapts the tables that have an entry per allocation group to
+	\a numGroups groups, after the volume has grown.
+*/
+status_t
+BlockAllocator::_GroupsAdded(int32 numGroups)
+{
+	// _RecordBatchAllocation() allocates these again, with the new size
+	ForgetBatchAllocations();
+	free(fBatchAllocations);
+	free(fBatchDataAllocations);
+	fBatchAllocations = fBatchDataAllocations = NULL;
+	fNumBatchGroups = 0;
+
+	if (fBusyBits == NULL || numGroups <= fNumBusyGroups)
+		return B_OK;
+
+	// Blocks can still be busy, so these must be kept
+	int32* counts
+		= (int32*)realloc(fBusyRunCounts, numGroups * sizeof(int32));
+	if (counts == NULL)
+		return B_NO_MEMORY;
+	memset(counts + fNumBusyGroups, 0,
+		(numGroups - fNumBusyGroups) * sizeof(int32));
+	fBusyRunCounts = counts;
+
+	uint8** busyBits
+		= (uint8**)realloc(fBusyBits, numGroups * sizeof(uint8*));
+	if (busyBits == NULL)
+		return B_NO_MEMORY;
+
+	memset(busyBits + fNumBusyGroups, 0,
+		(numGroups - fNumBusyGroups) * sizeof(uint8*));
+	fBusyBits = busyBits;
+	fNumBusyGroups = numGroups;
+	return B_OK;
 }
 
 
@@ -743,7 +892,45 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 				"(volume is mounted read-only)!\n"));
 		} else {
 			Transaction transaction(volume, 0);
-			if (groups[0].Allocate(transaction, 0, reservedBlocks) != B_OK) {
+
+			// Allocate only the blocks that are marked free: allocating a
+			// used one again would count it twice (and panics under KDEBUG).
+			uint32 groupShift = volume->AllocationGroupShift();
+			off_t block = 0;
+			status_t status = B_OK;
+			while (block < reservedBlocks) {
+				off_t freeStart = block;
+				status = allocator->CheckBlocks(block, reservedBlocks - block,
+					true, &freeStart);
+				if (status != B_BAD_DATA)
+					break;
+
+				off_t freeEnd = reservedBlocks;
+				status = allocator->CheckBlocks(freeStart,
+					reservedBlocks - freeStart, false, &freeEnd);
+				if (status != B_OK && status != B_BAD_DATA)
+					break;
+				status = B_OK;
+
+				// the run may span allocation groups
+				for (block = freeStart; block < freeEnd && status == B_OK;) {
+					int32 group = block >> groupShift;
+					off_t groupStart = block - ((off_t)group << groupShift);
+					int32 length = min_c(freeEnd - block,
+						((off_t)1 << groupShift) - groupStart);
+
+					status = groups[group].Allocate(transaction, groupStart,
+						length);
+					if (status == B_OK) {
+						freeBlocks -= length;
+						block += length;
+					}
+				}
+				if (status != B_OK)
+					break;
+			}
+
+			if (status != B_OK) {
 				FATAL(("Could not allocate reserved space for block "
 					"bitmap/log!\n"));
 				volume->Panic();
@@ -772,8 +959,10 @@ void
 BlockAllocator::Uninitialize()
 {
 	// We only have to make sure that the initializer thread isn't running
-	// anymore.
+	// anymore. The lock must not stay held: the log flusher needs it to
+	// write the last transactions while the journal is deleted.
 	recursive_lock_lock(&fLock);
+	recursive_lock_unlock(&fLock);
 }
 
 
@@ -822,7 +1011,32 @@ BlockAllocator::IsCompletelyOutsideAllowedRange(block_run run) const
 */
 status_t
 BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
-	uint16 start, uint16 maximum, uint16 minimum, block_run& run)
+	uint16 start, uint16 maximum, uint16 minimum, block_run& run,
+	bool forData)
+{
+	RecursiveLocker lock(fLock);
+
+	status_t status = _AllocateBlocks(transaction, groupIndex, start, maximum,
+		minimum, run, forData);
+	if (status == B_DEVICE_FULL && !forData
+		&& fNumPendingFrees > fNumAppliedFrees) {
+		// Only the blocks freed since the last log write are left. Metadata
+		// may use them now: it is only written in place after this
+		// transaction is in the log (see Free()).
+		// File data may not; the caller can write back the log and all
+		// blocks, and try again (see HasDelayedFrees()).
+		if (ApplyPendingFrees(transaction) == B_OK) {
+			status = _AllocateBlocks(transaction, groupIndex, start, maximum,
+				minimum, run, false);
+		}
+	}
+	return status;
+}
+
+
+status_t
+BlockAllocator::_AllocateBlocks(Transaction& transaction, int32 groupIndex,
+	uint16 start, uint16 maximum, uint16 minimum, block_run& run, bool forData)
 {
 	if (maximum == 0)
 		return B_BAD_VALUE;
@@ -835,6 +1049,9 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 	AllocationBlock cached(fVolume);
 	RecursiveLocker lock(fLock);
+
+	if (forData)
+		_PruneBusyRuns();
 
 	uint32 bitsPerFullBlock = fVolume->BlockSize() << 3;
 
@@ -891,7 +1108,11 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		if (start < group.fFirstFree)
 			start = group.fFirstFree;
 
-		if (group.fLargestValid) {
+		// File data must not use busy blocks (see Free()); the cached
+		// largest free range does not know about them.
+		const uint8* busy = forData ? _BusyBits(groupIndex) : NULL;
+
+		if (group.fLargestValid && busy == NULL) {
 			if (group.fLargestLength < bestLength)
 				continue;
 
@@ -921,7 +1142,8 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 		int32 groupLargestStart = -1;
 		int32 groupLargestLength = -1;
 		int32 currentBit = start;
-		bool canFindGroupLargest = start == 0 && end == group.NumBits();
+		bool canFindGroupLargest = start == 0 && end == group.NumBits()
+			&& busy == NULL;
 
 		// If end is the first bit in a block, the last block considered is the
 		// previous one, and the end bit is bitsPerFullBlock.
@@ -945,7 +1167,9 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 			// find a block large enough to hold the allocation
 			for (uint32 bit = start % bitsPerFullBlock; bit < endBit; bit++) {
-				if (!cached.IsUsed(bit)) {
+				bool isBusy = busy != NULL && !cached.IsUsed(bit)
+					&& (busy[currentBit >> 3] & (1 << (currentBit & 7))) != 0;
+				if (!isBusy && !cached.IsUsed(bit)) {
 					if (currentLength == 0) {
 						// start new range
 						currentStart = currentBit;
@@ -982,9 +1206,13 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 					// Advance the current bit to one before the next free (or last) bit,
 					// so that the next loop iteration will check the next free bit.
-					const uint32 nextFreeOffset = cached.NextFree(bit) - bit;
-					bit += nextFreeOffset - 1;
-					currentBit += nextFreeOffset - 1;
+					// (A busy bit is free in the bitmap: go on with the next.)
+					if (!isBusy) {
+						const uint32 nextFreeOffset
+							= cached.NextFree(bit) - bit;
+						bit += nextFreeOffset - 1;
+						currentBit += nextFreeOffset - 1;
+					}
 				}
 				currentBit++;
 			}
@@ -1044,6 +1272,7 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 	run.allocation_group = HOST_ENDIAN_TO_BFS_INT32(bestGroup);
 	run.start = HOST_ENDIAN_TO_BFS_INT16(bestStart);
 	run.length = HOST_ENDIAN_TO_BFS_INT16(bestLength);
+	_RecordBatchAllocation(run, forData);
 
 	ASSERT(fVolume->ToBlock(run) >= fAllowedBeginBlock);
 	ASSERT(fAllowedEndBlock == 0 || fVolume->ToBlock(run) + run.Length() <= fAllowedEndBlock);
@@ -1063,6 +1292,54 @@ BlockAllocator::AllocateBlocks(Transaction& transaction, int32 groupIndex,
 
 	T(Allocate(run));
 	return B_OK;
+}
+
+
+/*!	Called by AllocationGroup before a transaction changes its info. The count
+	of used blocks is only changed after that, too.
+*/
+void
+BlockAllocator::SaveGroup(AllocationGroup& group)
+{
+	_SaveUsedBlocks();
+	group.SaveState(fSavedGroups);
+}
+
+
+/*!	Called by the journal when a (sub) transaction has been started in the block
+	cache, which is what an abort goes back to from now on.
+	Only the owner of the journal lock changes the list of saved groups.
+*/
+void
+BlockAllocator::TransactionStarted()
+{
+	while (fSavedGroups != NULL)
+		fSavedGroups = fSavedGroups->ForgetState();
+	fUsedBlocksSaved = false;
+}
+
+
+/*!	Called by the journal when a transaction has been aborted: the block bitmap
+	is back to what it was when the transaction was started, so the info of the
+	allocation groups and the count of used blocks in the super block, which are
+	not in the block cache, have to follow.
+*/
+void
+BlockAllocator::TransactionAborted()
+{
+	if (!fUsedBlocksSaved)
+		return;
+
+	RecursiveLocker lock(fLock);
+
+	fVolume->SuperBlock().used_blocks
+		= HOST_ENDIAN_TO_BFS_INT64(fSavedUsedBlocks);
+	fUsedBlocksSaved = false;
+
+	while (fSavedGroups != NULL) {
+		fSavedGroups->RestoreState();
+		fSavedGroups = fSavedGroups->ForgetState();
+	}
 }
 
 
@@ -1140,7 +1417,11 @@ BlockAllocator::Allocate(Transaction& transaction, Inode* inode,
 		group = inode->BlockRun().AllocationGroup() + 1;
 	}
 
-	return AllocateBlocks(transaction, group, start, numBlocks, minimum, run);
+	// Directory and index contents are metadata (written through the log);
+	// everything else, file and attribute contents in particular, is
+	// written in place (symbolic links are treated alike, to be safe)
+	return AllocateBlocks(transaction, group, start, numBlocks, minimum, run,
+		!inode->IsContainer());
 }
 
 
@@ -1176,6 +1457,7 @@ BlockAllocator::AllocateBlockRun(Transaction& transaction, block_run run)
 	status_t status = group.Allocate(transaction, run.Start(), run.Length());
 	if (status != B_OK)
 		return status;
+	_RecordBatchAllocation(run, false);
 
 	fVolume->SuperBlock().used_blocks
 		= HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() + run.Length());
@@ -1225,9 +1507,177 @@ BlockAllocator::Free(Transaction& transaction, block_run run)
 		return B_BAD_DATA;
 #endif
 
+	// The blocks must not be used again before this transaction is in the
+	// log: their new contents (file data is written in place, not logged)
+	// could reach the disk before the change that freed them, and a crash
+	// would then leave them with the wrong contents in their old owner.
+	// So they are only marked free in the bitmap right before the journal
+	// writes the transaction (see ApplyPendingFrees()), which also keeps the
+	// bitmap change in the same log entry as the change that freed them.
+	// Blocks allocated since the last log write had no owner in the state
+	// the log describes, though, and are freed right away: deferring the
+	// preallocated blocks trimmed whenever a file is closed would spread
+	// new files far apart.
+	//
+	// Once free, blocks that may have been metadata stay "busy" until the
+	// log entry with the change that freed them is retired: that entry, or
+	// an earlier one, may hold a copy of their old contents, and replaying
+	// it after a crash would overwrite the file data written to them in
+	// place since. So they are only reused for metadata (which is logged,
+	// and replayed after the old copy) until then.
+	// Blocks allocated for file data since the last log write cannot be in
+	// the log (busy blocks are not used for file data).
+	bool inBatch = _AllocatedInBatch(run);
+	if (inBatch && _AllocatedInBatch(run, true)) {
+		status_t status = _FreeNow(transaction, run);
+		if (status == B_OK) {
+			_SetUsedBlocks(fVolume->UsedBlocks() - run.Length());
+		}
+		return status;
+	}
+	if (inBatch && _ReserveBusyRun(run) == B_OK) {
+		status_t status = _FreeNow(transaction, run);
+		if (status == B_OK) {
+			_AddBusyRun(run);
+			_SetUsedBlocks(fVolume->UsedBlocks() - run.Length());
+		}
+		return status;
+	}
+
+	if (fNumPendingFrees == fMaxPendingFrees) {
+		int32 newMax = max_c(64, fMaxPendingFrees * 2);
+		block_run* pending = (block_run*)realloc(fPendingFrees,
+			newMax * sizeof(block_run));
+		if (pending == NULL) {
+			// Free the run right away, as we always used to
+			status_t status = _ReserveBusyRun(run);
+			if (status == B_OK)
+				status = _FreeNow(transaction, run);
+			if (status == B_OK) {
+				_AddBusyRun(run);
+				_SetUsedBlocks(fVolume->UsedBlocks() - run.Length());
+			}
+			return status;
+		}
+		fPendingFrees = pending;
+		fMaxPendingFrees = newMax;
+	}
+	fPendingFrees[fNumPendingFrees++] = run;
+	fPendingBlocks += run.Length();
+
+	// The space counts as free already, so that statfs() and the free space
+	// checks are unchanged; AllocateBlocks() applies the pending runs when it
+	// runs out of space.
+	_SetUsedBlocks(fVolume->UsedBlocks() - run.Length());
+	return B_OK;
+}
+
+
+/*!	Marks all pending runs free in the block bitmap, as part of
+	\a transaction. The journal calls this right before it writes the current
+	transaction to the log (and then KeepAppliedFrees()); AllocateBlocks()
+	calls it when the disk is otherwise full.
+	The runs stay at the start of the list until KeepAppliedFrees(): if the
+	(sub-)transaction is aborted, the block cache undoes the bitmap change,
+	and DiscardPendingFrees() makes them pending again.
+	If this fails, or the transaction would get too large, the runs not freed
+	yet stay pending. \a forLog tells whether the transaction is about to be
+	written, and may use the whole log.
+*/
+status_t
+BlockAllocator::ApplyPendingFrees(Transaction& transaction, bool forLog)
+{
+	RecursiveLocker lock(fLock);
+
+	status_t status = B_OK;
+	for (; fNumAppliedFrees < fNumPendingFrees; fNumAppliedFrees++) {
+		block_run run = fPendingFrees[fNumAppliedFrees];
+		if (!fVolume->GetJournal(0)->HasRoomFor(
+				run.Length() / (fVolume->BlockSize() << 3) + 2, forLog))
+			break;
+
+		status = _ReserveBusyRun(run);
+		if (status == B_OK)
+			status = _FreeNow(transaction, run);
+		if (status != B_OK)
+			break;
+		_AddBusyRun(run);
+	}
+	return status;
+}
+
+
+/*!	The runs applied so far can no longer be undone: the journal calls this
+	once the transaction is written to the log, and when it starts a new
+	(sub-)transaction (an abort then only undoes the new one).
+	Returns how many runs it took off the start of the list.
+*/
+int32
+BlockAllocator::KeepAppliedFrees()
+{
+	RecursiveLocker lock(fLock);
+
+	int32 kept = fNumAppliedFrees;
+	if (kept == 0)
+		return 0;
+
+	for (int32 i = 0; i < fNumAppliedFrees; i++)
+		fPendingBlocks -= fPendingFrees[i].Length();
+
+	memmove(fPendingFrees, fPendingFrees + fNumAppliedFrees,
+		(fNumPendingFrees - fNumAppliedFrees) * sizeof(block_run));
+	fNumPendingFrees -= fNumAppliedFrees;
+	fNumAppliedFrees = 0;
+	return kept;
+}
+
+
+/*!	Returns the run at \a index of those that are freed but not marked free
+	in the bitmap yet; \a index goes up to CountUnappliedFrees(). The caller
+	holds the lock.
+*/
+block_run
+BlockAllocator::UnappliedFreeAt(int32 index) const
+{
+	ASSERT(index >= 0 && index < CountUnappliedFrees());
+	return fPendingFrees[fNumAppliedFrees + index];
+}
+
+
+/*!	Forgets the pending runs after the first \a keep ones; the journal calls
+	this when the transaction (or sub-transaction) that freed them is aborted.
+	The runs applied in it are pending again, since the abort restores their
+	bits in the bitmap; the runs freed in it are still in use.
+*/
+void
+BlockAllocator::DiscardPendingFrees(int32 keep)
+{
+	RecursiveLocker lock(fLock);
+
+	fNumAppliedFrees = 0;
+
+	if (keep >= fNumPendingFrees)
+		return;
+
+	off_t blocks = 0;
+	for (int32 i = keep; i < fNumPendingFrees; i++)
+		blocks += fPendingFrees[i].Length();
+
+	fNumPendingFrees = keep;
+	fPendingBlocks -= blocks;
+	fVolume->SuperBlock().used_blocks
+		= HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() + blocks);
+}
+
+
+status_t
+BlockAllocator::_FreeNow(Transaction& transaction, block_run run)
+{
+	int32 group = run.AllocationGroup();
+
 	CHECK_ALLOCATION_GROUP(group);
 
-	if (fGroups[group].Free(transaction, start, length) != B_OK)
+	if (fGroups[group].Free(transaction, run.Start(), run.Length()) != B_OK)
 		RETURN_ERROR(B_IO_ERROR);
 
 	CHECK_ALLOCATION_GROUP(group);
@@ -1239,9 +1689,313 @@ BlockAllocator::Free(Transaction& transaction, block_run run)
 	}
 #endif
 
-	fVolume->SuperBlock().used_blocks =
-		HOST_ENDIAN_TO_BFS_INT64(fVolume->UsedBlocks() - run.Length());
 	return B_OK;
+}
+
+
+/*!	Remembers the count of used blocks before the current transaction first
+	changes it, see TransactionAborted(). It must not be read when the
+	transaction starts: after mounting, _Initialize() may still be about to
+	correct it. The allocator must be locked.
+*/
+void
+BlockAllocator::_SaveUsedBlocks()
+{
+	if (!fUsedBlocksSaved) {
+		fSavedUsedBlocks = fVolume->UsedBlocks();
+		fUsedBlocksSaved = true;
+	}
+}
+
+
+/*!	Sets the count of used blocks, for changes that are not made through an
+	allocation group (see Free()). The allocator must be locked.
+*/
+void
+BlockAllocator::_SetUsedBlocks(off_t usedBlocks)
+{
+	_SaveUsedBlocks();
+	fVolume->SuperBlock().used_blocks = HOST_ENDIAN_TO_BFS_INT64(usedBlocks);
+}
+
+
+/*!	The journal calls this whenever it writes the log: the blocks allocated
+	so far are now part of the state the log describes. (It is also used to
+	clear the list when the allocator goes away or the groups change.)
+*/
+void
+BlockAllocator::ForgetBatchAllocations()
+{
+	RecursiveLocker lock(fLock);
+
+	if (fBatchAllocations == NULL)
+		return;
+
+	for (int32 i = 0; i < fNumBatchGroups; i++) {
+		free(fBatchAllocations[i]);
+		fBatchAllocations[i] = NULL;
+		free(fBatchDataAllocations[i]);
+		fBatchDataAllocations[i] = NULL;
+	}
+}
+
+
+void
+BlockAllocator::_RecordBatchAllocation(block_run run, bool forData)
+{
+	int32 group = run.AllocationGroup();
+	if (fBatchAllocations == NULL) {
+		fBatchAllocations = (uint8**)calloc(fNumGroups, sizeof(uint8*));
+		fBatchDataAllocations = (uint8**)calloc(fNumGroups, sizeof(uint8*));
+		if (fBatchAllocations == NULL || fBatchDataAllocations == NULL) {
+			free(fBatchAllocations);
+			free(fBatchDataAllocations);
+			fBatchAllocations = fBatchDataAllocations = NULL;
+			return;
+		}
+		fNumBatchGroups = fNumGroups;
+	}
+	if (group < 0 || group >= fNumBatchGroups)
+		return;
+
+	// Without these bitmaps, the blocks are only freed later (see Free())
+	size_t size = fBlocksPerGroup * fVolume->BlockSize();
+	uint8* bits = fBatchAllocations[group];
+	if (bits == NULL) {
+		bits = (uint8*)calloc(1, size);
+		if (bits == NULL)
+			return;
+		fBatchAllocations[group] = bits;
+	}
+	uint8* dataBits = fBatchDataAllocations[group];
+	if (forData && dataBits == NULL) {
+		dataBits = (uint8*)calloc(1, size);
+		fBatchDataAllocations[group] = dataBits;
+	}
+
+	for (uint32 i = run.Start(); i < uint32(run.Start() + run.Length()); i++) {
+		bits[i >> 3] |= 1 << (i & 7);
+		if (dataBits != NULL) {
+			if (forData)
+				dataBits[i >> 3] |= 1 << (i & 7);
+			else
+				dataBits[i >> 3] &= ~(1 << (i & 7));
+		}
+	}
+}
+
+
+bool
+BlockAllocator::_AllocatedInBatch(block_run run, bool forDataOnly) const
+{
+	int32 group = run.AllocationGroup();
+	if (fBatchAllocations == NULL || group < 0 || group >= fNumBatchGroups)
+		return false;
+
+	const uint8* bits = forDataOnly
+		? fBatchDataAllocations[group] : fBatchAllocations[group];
+	if (bits == NULL)
+		return false;
+
+	for (uint32 i = run.Start(); i < uint32(run.Start() + run.Length()); i++) {
+		if ((bits[i >> 3] & (1 << (i & 7))) == 0)
+			return false;
+	}
+	return true;
+}
+
+
+/*!	Makes sure that _AddBusyRun() can record \a run without allocating
+	memory.
+*/
+status_t
+BlockAllocator::_ReserveBusyRun(block_run run)
+{
+	if (fBusyBits == NULL) {
+		fBusyBits = (uint8**)calloc(fNumGroups, sizeof(uint8*));
+		fBusyRunCounts = (int32*)calloc(fNumGroups, sizeof(int32));
+		if (fBusyBits == NULL || fBusyRunCounts == NULL) {
+			free(fBusyBits);
+			free(fBusyRunCounts);
+			fBusyBits = NULL;
+			fBusyRunCounts = NULL;
+			return B_NO_MEMORY;
+		}
+		fNumBusyGroups = fNumGroups;
+	}
+
+	int32 group = run.AllocationGroup();
+	if (group < 0 || group >= fNumBusyGroups)
+		return B_BAD_VALUE;
+	if (fBusyBits[group] == NULL) {
+		fBusyBits[group]
+			= (uint8*)calloc(1, fBlocksPerGroup * fVolume->BlockSize());
+		if (fBusyBits[group] == NULL)
+			return B_NO_MEMORY;
+	}
+
+	if (fNumBusyRuns == fMaxBusyRuns) {
+		int32 newMax = max_c(64, fMaxBusyRuns * 2);
+		busy_run* runs = (busy_run*)realloc(fBusyRuns,
+			newMax * sizeof(busy_run));
+		if (runs == NULL)
+			return B_NO_MEMORY;
+		fBusyRuns = runs;
+		fMaxBusyRuns = newMax;
+	}
+	return B_OK;
+}
+
+
+/*!	Records that the just freed \a run must not be used for file data until
+	the log entry it ends up in is retired (see Free()). _ReserveBusyRun()
+	must have been called for it.
+*/
+void
+BlockAllocator::_AddBusyRun(block_run run)
+{
+	busy_run& busy = fBusyRuns[fNumBusyRuns++];
+	busy.run = run;
+	busy.sequence = 0;
+	busy.assigned = false;
+	fBusyBlocks += run.Length();
+	fBusyRunCounts[run.AllocationGroup()]++;
+	busy.overlaps = _SetBusyBits(run);
+	if (busy.overlaps)
+		fNumOverlappingRuns++;
+}
+
+
+bool
+BlockAllocator::_SetBusyBits(block_run run)
+{
+	uint8* bits = fBusyBits[run.AllocationGroup()];
+	bool wasSet = false;
+	for (uint32 i = run.Start(); i < uint32(run.Start() + run.Length()); i++) {
+		if ((bits[i >> 3] & (1 << (i & 7))) != 0)
+			wasSet = true;
+		bits[i >> 3] |= 1 << (i & 7);
+	}
+	return wasSet;
+}
+
+
+/*!	The journal calls this after it wrote the log entry \a sequence that
+	holds the current transaction: all busy runs not assigned to an entry
+	yet were freed in it, or in an earlier one.
+	It also forgets the runs of the entries retired by now: without file data
+	allocations, nothing else would, and a volume where files are only
+	deleted would collect them without limit.
+*/
+void
+BlockAllocator::AssignBusyRuns(uint32 sequence)
+{
+	RecursiveLocker lock(fLock);
+	_PruneBusyRuns();
+
+	for (int32 i = fNumBusyRuns - 1; i >= 0; i--) {
+		if (fBusyRuns[i].assigned)
+			break;
+		fBusyRuns[i].sequence = sequence;
+		fBusyRuns[i].assigned = true;
+	}
+}
+
+
+/*!	Forgets the busy runs whose log entry is retired, ie. can no longer be
+	replayed.
+*/
+void
+BlockAllocator::_PruneBusyRuns()
+{
+	if (fNumBusyRuns == 0)
+		return;
+
+	Journal* journal = fVolume->GetJournal(0);
+	if (journal == NULL)
+		return;
+
+	uint32 retiredBelow = journal->RetiredBelow();
+	if (retiredBelow == fBusyPrunedAt)
+		return;
+	fBusyPrunedAt = retiredBelow;
+
+	// The runs are in the order they were freed, so the assigned ones come
+	// first, in ascending order
+	int32 pruned = 0;
+	while (pruned < fNumBusyRuns && fBusyRuns[pruned].assigned
+		&& (int32)(fBusyRuns[pruned].sequence - retiredBelow) < 0) {
+		pruned++;
+	}
+	if (pruned == 0)
+		return;
+
+	for (int32 i = 0; i < pruned; i++) {
+		block_run run = fBusyRuns[i].run;
+		if (fBusyRuns[i].overlaps)
+			fNumOverlappingRuns--;
+		fBusyBlocks -= run.Length();
+		int32 group = run.AllocationGroup();
+		uint8* bits = fBusyBits[group];
+		if (--fBusyRunCounts[group] == 0) {
+			// The bitmap has one bit per block of the group: don't keep it
+			// for every group that ever had busy blocks
+			free(bits);
+			fBusyBits[group] = NULL;
+			continue;
+		}
+		for (uint32 bit = run.Start();
+				bit < uint32(run.Start() + run.Length()); bit++) {
+			bits[bit >> 3] &= ~(1 << (bit & 7));
+		}
+	}
+
+	fNumBusyRuns -= pruned;
+	memmove(fBusyRuns, fBusyRuns + pruned, fNumBusyRuns * sizeof(busy_run));
+
+	// A remaining run may overlap a pruned one, whose bits were cleared. The
+	// runs are pruned in the order they were added, so such a run found bits
+	// set when it was added: only those have to be set again.
+	int32 overlapping = fNumOverlappingRuns;
+	for (int32 i = 0; overlapping > 0 && i < fNumBusyRuns; i++) {
+		if (fBusyRuns[i].overlaps) {
+			_SetBusyBits(fBusyRuns[i].run);
+			overlapping--;
+		}
+	}
+}
+
+
+/*!	Returns whether blocks freed recently are not available for file data
+	yet. Writing back the log and all blocks (Journal::FlushLogAndBlocks())
+	makes them available.
+*/
+bool
+BlockAllocator::HasDelayedFrees()
+{
+	RecursiveLocker lock(fLock);
+	_PruneBusyRuns();
+	return fNumBusyRuns > 0 || fNumPendingFrees > fNumAppliedFrees;
+}
+
+
+/*!	Makes sure that \a blocks can be allocated for file data if there is
+	enough free space. Must not be called from inside a transaction. Other
+	threads can still use up the space before the caller allocates it, so
+	the caller also flushes the log and tries again once when it runs out
+	of space (see retry_after_delayed_frees() in kernel_interface.cpp).
+*/
+void
+BlockAllocator::PrepareDataAllocation(off_t blocks)
+{
+	RecursiveLocker lock(fLock);
+	_PruneBusyRuns();
+	off_t delayed = fPendingBlocks + fBusyBlocks;
+	if (delayed == 0 || fVolume->FreeBlocks() - delayed >= blocks + 64)
+		return;
+	lock.Unlock();
+
+	fVolume->GetJournal(0)->FlushLogAndBlocks();
 }
 
 
@@ -1389,7 +2143,9 @@ BlockAllocator::Trim(uint64 offset, uint64 size, uint64& trimmedSize)
 		AllocationGroup& group = fGroups[groupIndex];
 
 		for (uint32 block = firstBlock; block < group.NumBitmapBlocks(); block++) {
-			cached.SetTo(group, block);
+			status_t setStatus = cached.SetTo(group, block);
+			if (setStatus != B_OK)
+				return setStatus;
 
 			for (uint32 i = firstBit; i < cached.NumBlockBits(); i++) {
 				if (cached.IsUsed(i)) {
@@ -1453,7 +2209,9 @@ BlockAllocator::CheckBlocks(off_t start, off_t length, bool allocated,
 
 	AllocationBlock cached(fVolume);
 
-	while (groupBlock < fGroups[group].NumBitmapBlocks() && length > 0) {
+	// group is fNumGroups after the last bitmap block of the last group
+	while (length > 0 && group < fNumGroups
+		&& groupBlock < fGroups[group].NumBitmapBlocks()) {
 		if (cached.SetTo(fGroups[group], groupBlock) != B_OK)
 			RETURN_ERROR(B_IO_ERROR);
 

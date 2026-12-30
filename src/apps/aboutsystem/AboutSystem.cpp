@@ -1634,10 +1634,8 @@ AboutView::_CreateCreditsView()
 	int32 year = tm->tm_year + 1900;
 	if (year < 2008)
 		year = 2008;
-	BString text;
-	text.SetToFormat(
-		B_TRANSLATE(COPYRIGHT_STRING "2001-%" B_PRId32 " The RenkuOS authors. "),
-		year);
+	BString text(
+		B_TRANSLATE(COPYRIGHT_STRING "2026-present The RenkuOS authors. "));
 
 	fCreditsView->SetFontAndColor(be_plain_font, B_FONT_ALL, &fTextColor);
 	fCreditsView->Insert(text.String());

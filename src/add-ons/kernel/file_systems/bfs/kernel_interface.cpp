@@ -22,6 +22,7 @@
 // TODO: temporary solution as long as there is no public I/O requests API
 #ifndef FS_SHELL
 #	include <io_requests.h>
+#	include <kernel.h>
 #	include <util/fs_trim_support.h>
 #endif
 
@@ -112,8 +113,16 @@ iterative_io_finished_hook(void* cookie, io_request* request, status_t status,
 	bool partialTransfer, size_t bytesTransferred)
 {
 	Inode* inode = (Inode*)cookie;
+#ifndef FS_SHELL
+	if (io_request_is_write(request))
+		inode->SetDataWritten();
+		// again now that the data reached the device: a fsync() that
+		// started while the request was running must flush it as well
+#endif
 	rw_lock_read_unlock(&inode->Lock());
-	put_vnode(inode->GetVolume()->FSVolume(), inode->ID());
+	// This thread reports finished I/O. Freeing a removed node could make it
+	// wait for a lock whose holder waits for that I/O.
+	put_vnode_async(inode->GetVolume()->FSVolume(), inode->ID());
 	return B_OK;
 }
 
@@ -338,6 +347,14 @@ bfs_get_vnode(fs_volume* _volume, ino_t id, fs_vnode* _node, int* _type,
 		return status;
 	}
 
+	// The inode's block_run is used for its block from now on (to free it,
+	// and by the file system walkers to get it again), so it must name the
+	// block it was read from.
+	if (node->inode_num != volume->ToBlockRun(id)) {
+		FATAL(("inode at %" B_PRIdINO " has another block_run!\n", id));
+		return B_BAD_DATA;
+	}
+
 	Inode* inode = new(std::nothrow) Inode(volume, id);
 	if (inode == NULL)
 		return B_NO_MEMORY;
@@ -365,7 +382,9 @@ bfs_put_vnode(fs_volume* _volume, fs_vnode* _node, bool reenter)
 
 	// since a directory's size can be changed without having it opened,
 	// we need to take care about their preallocated blocks here
-	if (!volume->IsReadOnly() && !volume->IsCheckingThread()
+	// While checkfs runs, leave them to the next time: it holds the journal we
+	// would wait for, and it may wait for this (busy) vnode itself.
+	if (!volume->IsReadOnly() && volume->CheckVisitor() == NULL
 		&& inode->NeedsTrimming()) {
 		Transaction transaction(volume, inode->BlockNumber());
 
@@ -514,6 +533,7 @@ bfs_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 		bytesLeft -= bytes;
 	}
 
+	inode->SetDataWritten();
 	return status;
 }
 
@@ -542,6 +562,11 @@ bfs_io(fs_volume* _volume, fs_vnode* _node, void* _cookie, io_request* request)
 #endif
 		RETURN_ERROR(B_BAD_VALUE);
 	}
+
+#ifndef FS_SHELL
+	if (io_request_is_write(request))
+		inode->SetDataWritten();
+#endif
 
 	// We lock the node here and will unlock it in the "finished" hook.
 	rw_lock_read_lock(&inode->Lock());
@@ -587,9 +612,10 @@ bfs_get_file_map(fs_volume* _volume, fs_vnode* _node, off_t offset, size_t size,
 			if ((uint64)offset + (uint64)vecs[index].length
 					> (uint64)inode->Size()) {
 				// make sure the extent ends with the last official file
-				// block (without taking any preallocations into account)
-				vecs[index].length = round_up(inode->Size() - offset,
-					volume->BlockSize());
+				// block (without taking any preallocations into account);
+				// the offset does not have to be aligned to a block
+				vecs[index].length = round_up(inode->Size(),
+					volume->BlockSize()) - offset;
 			}
 			*_count = index + 1;
 			return B_OK;
@@ -719,6 +745,7 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 
 			if (user_memcpy(&checker->Control(), buffer,
 					sizeof(check_control)) != B_OK) {
+				volume->DeleteCheckVisitor();
 				return B_BAD_ADDRESS;
 			}
 
@@ -726,7 +753,8 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 			if (status == B_OK) {
 				file_cookie* cookie = (file_cookie*)_cookie;
 				cookie->open_mode |= BFS_OPEN_MODE_CHECKING;
-			}
+			} else
+				volume->DeleteCheckVisitor();
 
 			return status;
 		}
@@ -769,9 +797,29 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 					// tells StopChecking() that we finished the pass
 
 				if (checker->Pass() == BFS_CHECK_PASS_BITMAP) {
-					if (checker->WriteBackCheckBitmap() == B_OK)
+					status_t writeStatus = checker->WriteBackCheckBitmap();
+					if (writeStatus == B_OK) {
+						// this also visits the first node of the index pass
 						status = checker->StartIndexPass();
+					} else
+						checker->Control().status = writeStatus;
 				}
+
+				if (status == B_ENTRY_NOT_FOUND
+					&& checker->IncompleteStatus() != B_OK) {
+					// a rebuilt index may lack an inode
+					checker->Control().status = checker->IncompleteStatus();
+				} else if (status == B_ENTRY_NOT_FOUND
+					&& checker->Control().status == B_ENTRY_NOT_FOUND
+					&& checker->RepairStatus() != B_OK) {
+					// an entry could not be renamed or removed
+					checker->Control().status = checker->RepairStatus();
+				}
+			}
+
+			if (status != B_OK && status != B_ENTRY_NOT_FOUND) {
+				// the traversal stopped before it was complete
+				checker->Control().status = status;
 			}
 
 			if (status == B_OK) {
@@ -797,6 +845,13 @@ bfs_ioctl(fs_volume* _volume, fs_vnode* _node, void* _cookie, uint32 cmd,
 				|| update.length + update.offset > 512) {
 				return B_BAD_VALUE;
 			}
+#ifndef FS_SHELL
+			// the data comes from userland, all of it
+			if (update.data == NULL
+				|| !is_user_address_range(update.data, update.length)) {
+				return B_BAD_ADDRESS;
+			}
+#endif
 			if (user_memcpy((uint8*)&volume->SuperBlock() + update.offset,
 					update.data, update.length) != B_OK) {
 				return B_BAD_ADDRESS;
@@ -876,8 +931,39 @@ bfs_fsync(fs_volume* _volume, fs_vnode* _node, bool dataOnly)
 {
 	FUNCTION();
 
+	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_node->private_node;
-	return inode->Sync();
+
+	status_t status = inode->Sync();
+	if (status != B_OK)
+		return status;
+
+	if (volume->IsReadOnly())
+		return B_OK;
+
+	// The VFS also calls fsync() for every unused vnode it frees (after
+	// each unlink() even for the directory). Writing the log for those
+	// would make large deletes and copies crawl; they only need the caches
+	// written back. A real fsync() always comes with an open descriptor.
+	if (!inode->IsOpen())
+		return B_OK;
+
+	// The file size, block allocations and directory entries changed by
+	// recent transactions only reach the disk when the log is written.
+	// Write it now, so that they survive a crash as well. Writing the log
+	// ends with flushing the drive's cache, which also covers the file data
+	// written by Sync() above; if there was nothing to write, flush it here.
+	int32 dataWritten = inode->DataWritten();
+	bool flushed;
+	status = volume->GetJournal(inode->BlockNumber())->FlushLog(&flushed);
+	if (status == B_OK && !flushed && !inode->DataSynced(dataWritten)) {
+		if (ioctl(volume->Device(), B_FLUSH_DRIVE_CACHE) == 0)
+			flushed = true;
+	}
+	if (status == B_OK && flushed)
+		inode->SetDataSynced(dataWritten);
+
+	return status;
 }
 
 
@@ -892,23 +978,47 @@ bfs_read_stat(fs_volume* _volume, fs_vnode* _node, struct stat* stat)
 }
 
 
-static status_t
-bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
-	uint32 mask)
+/*!	Returns whether an operation that failed with \a status should be done
+	again. Blocks freed recently are only used for file data once the log no
+	longer holds a copy of their old contents (see BlockAllocator::Free()).
+	PrepareDataAllocation() makes them available before the operation, but
+	other threads can use up the space in between. So when the operation ran
+	out of space while such blocks are held back, this writes back the log
+	and all blocks, once (\a attempt counts the tries so far).
+	The caller must not be in a transaction.
+*/
+static bool
+retry_after_delayed_frees(Volume* volume, status_t status, int32 attempt)
 {
-	FUNCTION();
+	if (status != B_DEVICE_FULL || attempt > 0
+		|| !volume->Allocator().HasDelayedFrees())
+		return false;
 
-	Volume* volume = (Volume*)_volume->private_volume;
-	Inode* inode = (Inode*)_node->private_node;
+	volume->GetJournal(0)->FlushLogAndBlocks();
+	return true;
+}
 
-	if (volume->IsReadOnly())
-		return B_READ_ONLY_DEVICE;
 
+static status_t
+write_stat(Volume* volume, Inode* inode, const struct stat* stat, uint32 mask)
+{
 	// TODO: we should definitely check a bit more if the new stats are
 	//	valid - or even better, the VFS should check this before calling us
 
 	bfs_inode& node = inode->Node();
 	bool updateChangeTime = false, updateModificationTime = false;
+
+	// Before the gap lock: it may wait for the log to be written, and readers
+	// of this file would wait with it.
+	if ((mask & B_STAT_SIZE) != 0 && stat->st_size > inode->Size()) {
+		volume->Allocator().PrepareDataAllocation(
+			(stat->st_size - inode->Size()) >> volume->BlockShift());
+	}
+
+	// A size change holds the gap lock like a write that grows the file: a
+	// read must not find the new blocks before they are zeroed, and a write
+	// must not land in them before. It comes before the transaction.
+	WriteLocker gapLocker((mask & B_STAT_SIZE) != 0 ? &inode->GapLock() : NULL);
 
 	Transaction transaction(volume, inode->BlockNumber());
 	inode->WriteLockInTransaction(transaction);
@@ -937,8 +1047,13 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 			// We must not keep the inode locked during a write operation,
 			// or else we might deadlock.
 			rw_lock_write_unlock(&inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
+			status = inode->FillGapWithZeros(oldSize, inode->Size());
 			rw_lock_write_lock(&inode->Lock());
+
+			// Blocks that were not zeroed would show what they held
+			// before: fail, and the aborted transaction takes the size back
+			if (status != B_OK)
+				return status;
 		}
 
 		if (!inode->IsDeleted()) {
@@ -1015,6 +1130,29 @@ bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 }
 
 
+static status_t
+bfs_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
+	uint32 mask)
+{
+	FUNCTION();
+
+	Volume* volume = (Volume*)_volume->private_volume;
+	Inode* inode = (Inode*)_node->private_node;
+
+	if (volume->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
+	status_t status;
+	for (int32 attempt = 0; ; attempt++) {
+		status = write_stat(volume, inode, stat, mask);
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
+	}
+
+	return status;
+}
+
+
 status_t
 bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	int openMode, int mode, void** _cookie, ino_t* _vnodeID)
@@ -1048,6 +1186,8 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	bool created;
 	status_t status = Inode::Create(transaction, directory, name,
 		S_FILE | (mode & S_IUMSK), openMode, 0, &created, _vnodeID, &inode);
+	bool haveVnode = status == B_OK;
+		// the reference goes to the caller only if we succeed
 
 	// Disable the file cache, if requested?
 	if (status == B_OK && (openMode & O_NOCACHE) != 0
@@ -1055,14 +1195,18 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		status = file_cache_disable(inode->FileCache());
 	}
 
-	entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
-
-	if (status == B_OK)
+	// Only a successful Inode::Create() sets the ID; on failure it is the
+	// caller's uninitialized variable, and other threads could look it up
+	// until the entry is removed again below.
+	if (status == B_OK) {
+		entry_cache_add(volume->ID(), directory->ID(), name, *_vnodeID);
 		status = transaction.Done();
+	}
 
 	if (status == B_OK) {
 		// register the cookie
 		*_cookie = cookie;
+		inode->Opened();
 
 		if (created) {
 			notify_entry_created(volume->ID(), directory->ID(), name,
@@ -1071,6 +1215,8 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 	} else {
 		entry_cache_remove(volume->ID(), directory->ID(), name);
 		delete cookie;
+		if (haveVnode)
+			put_vnode(volume->FSVolume(), *_vnodeID);
 	}
 
 	return status;
@@ -1078,30 +1224,20 @@ bfs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 
 static status_t
-bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
-	const char* path, int mode)
+create_symlink(Volume* volume, Inode* directory, const char* name,
+	const char* path)
 {
-	FUNCTION_START(("name = \"%s\", path = \"%s\"\n", name, path));
-
-	Volume* volume = (Volume*)_volume->private_volume;
-	Inode* directory = (Inode*)_directory->private_node;
-
-	if (volume->IsReadOnly())
-		return B_READ_ONLY_DEVICE;
-
-	if (!directory->IsDirectory())
-		RETURN_ERROR(B_BAD_TYPE);
-
-	status_t status = directory->CheckPermissions(W_OK);
-	if (status < B_OK)
-		RETURN_ERROR(status);
+	if (strlen(path) >= SHORT_SYMLINK_NAME_LENGTH) {
+		volume->Allocator().PrepareDataAllocation(
+			strlen(path) >> volume->BlockShift());
+	}
 
 	Transaction transaction(volume, directory->BlockNumber());
 
 	Inode* link;
 	off_t id;
-	status = Inode::Create(transaction, directory, name, S_SYMLINK | 0777,
-		0, 0, NULL, &id, &link);
+	status_t status = Inode::Create(transaction, directory, name,
+		S_SYMLINK | 0777, 0, 0, NULL, &id, &link);
 	if (status < B_OK)
 		RETURN_ERROR(status);
 
@@ -1137,6 +1273,35 @@ bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
 			notify_entry_created(volume->ID(), directory->ID(), name, id);
 		else
 			entry_cache_remove(volume->ID(), directory->ID(), name);
+	}
+
+	return status;
+}
+
+
+static status_t
+bfs_create_symlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
+	const char* path, int mode)
+{
+	FUNCTION_START(("name = \"%s\", path = \"%s\"\n", name, path));
+
+	Volume* volume = (Volume*)_volume->private_volume;
+	Inode* directory = (Inode*)_directory->private_node;
+
+	if (volume->IsReadOnly())
+		return B_READ_ONLY_DEVICE;
+
+	if (!directory->IsDirectory())
+		RETURN_ERROR(B_BAD_TYPE);
+
+	status_t status = directory->CheckPermissions(W_OK);
+	if (status < B_OK)
+		RETURN_ERROR(status);
+
+	for (int32 attempt = 0; ; attempt++) {
+		status = create_symlink(volume, directory, name, path);
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
 	}
 
 	return status;
@@ -1265,6 +1430,9 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 			RETURN_ERROR(B_BAD_VALUE);
 	}
 
+	// the file replaced by the new name, if any
+	ino_t replaced = -1;
+
 	status = newTree->Insert(transaction, (const uint8*)newName,
 		strlen(newName), id);
 	if (status == B_NAME_IN_USE) {
@@ -1292,9 +1460,7 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 			return status;
 
 		entry_cache_remove(volume->ID(), newDirectory->ID(), newName);
-
-		notify_entry_removed(volume->ID(), newDirectory->ID(), newName,
-			clobber);
+		replaced = clobber;
 
 		status = newTree->Insert(transaction, (const uint8*)newName,
 			strlen(newName), id);
@@ -1316,6 +1482,7 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		}
 	}
 
+	bool parentCached = false;
 	if (status == B_OK) {
 		status = tree->Remove(transaction, (const uint8*)oldName,
 			strlen(oldName), id);
@@ -1334,6 +1501,7 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				if (status == B_OK) {
 					// update/add the cache entry for the parent
 					entry_cache_add(volume->ID(), id, "..", newDirectory->ID());
+					parentCached = true;
 				}
 			}
 
@@ -1351,6 +1519,12 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 
 				status = transaction.Done();
 				if (status == B_OK) {
+					// Only now is the replaced file really gone: if the
+					// move failed, it would have been kept.
+					if (replaced >= 0) {
+						notify_entry_removed(volume->ID(), newDirectory->ID(),
+							newName, replaced);
+					}
 					notify_entry_moved(volume->ID(), oldDirectory->ID(),
 						oldName, newDirectory->ID(), newName, id);
 					volume->UpdateLiveQueriesRenameMove(inode, oldDirectory->ID(), oldName,
@@ -1362,6 +1536,12 @@ bfs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 				entry_cache_add(volume->ID(), oldDirectory->ID(), oldName, id);
 			}
 		}
+	}
+
+	if (parentCached) {
+		// The move failed, and its abort gives the directory its old
+		// parent back: so must the entry cache.
+		entry_cache_add(volume->ID(), id, "..", oldDirectory->ID());
 	}
 
 	return status;
@@ -1409,6 +1589,12 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 		if ((openMode & O_RWMASK) == O_RDONLY)
 			return B_NOT_ALLOWED;
 
+		// Like a size change through bfs_write_stat(), this waits for the
+		// writes in progress: one that is cut while it copies its data into
+		// the file cache returns a short count. It comes before the
+		// transaction.
+		WriteLocker gapLocker(inode->GapLock());
+
 		Transaction transaction(volume, inode->BlockNumber());
 		inode->WriteLockInTransaction(transaction);
 
@@ -1432,6 +1618,7 @@ bfs_open(fs_volume* _volume, fs_vnode* _node, int openMode, void** _cookie)
 	fileCacheEnabler.Detach();
 	cookieDeleter.Detach();
 	*_cookie = cookie;
+	inode->Opened();
 	return B_OK;
 }
 
@@ -1448,7 +1635,7 @@ bfs_read(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 		return inode->IsDirectory() ? B_IS_A_DIRECTORY : B_BAD_VALUE;
 	}
 
-	return inode->ReadAt(pos, (uint8*)buffer, _length);
+	return inode->ReadFileAt(pos, (uint8*)buffer, _length);
 }
 
 
@@ -1470,18 +1657,29 @@ bfs_write(fs_volume* _volume, fs_vnode* _node, void* _cookie, off_t pos,
 
 	file_cookie* cookie = (file_cookie*)_cookie;
 
-	if (cookie->open_mode & O_APPEND)
-		pos = inode->Size();
+	status_t status;
+	size_t length = *_length;
+	for (int32 attempt = 0; ; attempt++) {
+		{
+			Transaction transaction;
+				// We are not starting the transaction here, since
+				// it might not be needed at all (the contents of
+				// regular files aren't logged)
 
-	Transaction transaction;
-		// We are not starting the transaction here, since
-		// it might not be needed at all (the contents of
-		// regular files aren't logged)
-
-	status_t status = inode->WriteAt(transaction, pos, (const uint8*)buffer,
-		_length);
-	if (status == B_OK)
-		status = transaction.Done();
+			*_length = length;
+			if ((cookie->open_mode & O_APPEND) != 0) {
+				status = inode->Append(transaction, (const uint8*)buffer,
+					_length);
+			} else {
+				status = inode->WriteAt(transaction, pos,
+					(const uint8*)buffer, _length);
+			}
+			if (status == B_OK)
+				status = transaction.Done();
+		}
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
+	}
 	if (status == B_OK) {
 		InodeReadLocker locker(inode);
 
@@ -1570,7 +1768,13 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 					inode->WriteLockInTransaction(transaction);
 			}
 		}
-		if (status == B_OK && inode->OldSize() != inode->Size()) {
+
+		// The inode may have been removed after the check above, while we did
+		// not have its lock: Inode::Remove() took it out of the indices then,
+		// so it must not be put back in.
+		bool deleted = inode->IsDeleted();
+
+		if (status == B_OK && !deleted && inode->OldSize() != inode->Size()) {
 			if (inode->InSizeIndex()) {
 				status = index.UpdateSize(transaction, inode);
 				if (status == B_BAD_INDEX)
@@ -1578,7 +1782,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 			}
 			changedSize = true;
 		}
-		if (status == B_OK
+		if (status == B_OK && !deleted
 			&& inode->OldLastModified() != inode->LastModified()) {
 			if (inode->InLastModifiedIndex()) {
 				status = index.UpdateLastModified(transaction, inode,
@@ -1621,6 +1825,7 @@ bfs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 	if ((cookie->open_mode & O_NOCACHE) != 0 && inode->FileCache() != NULL)
 		file_cache_enable(inode->FileCache());
 
+	inode->Closed();
 	delete cookie;
 	return B_OK;
 }
@@ -1742,7 +1947,7 @@ bfs_remove_dir(fs_volume* _volume, fs_vnode* _directory, const char* name)
 			notify_entry_removed(volume->ID(), directory->ID(), name, id);
 		else {
 			entry_cache_add(volume->ID(), directory->ID(), name, id);
-			entry_cache_add(volume->ID(), id, "..", id);
+			entry_cache_add(volume->ID(), id, "..", directory->ID());
 		}
 	}
 
@@ -1777,6 +1982,7 @@ bfs_open_dir(fs_volume* _volume, fs_vnode* _node, void** _cookie)
 		RETURN_ERROR(B_NO_MEMORY);
 
 	*_cookie = iterator;
+	inode->Opened();
 	return B_OK;
 }
 
@@ -1848,6 +2054,7 @@ bfs_close_dir(fs_volume* /*_volume*/, fs_vnode* /*node*/, void* /*_cookie*/)
 static status_t
 bfs_free_dir_cookie(fs_volume* _volume, fs_vnode* node, void* _cookie)
 {
+	((Inode*)node->private_node)->Closed();
 	delete (TreeIterator*)_cookie;
 	return B_OK;
 }
@@ -1942,7 +2149,11 @@ bfs_create_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Create(name, type, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Create(name, type, openMode,
+		(attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -1955,7 +2166,10 @@ bfs_open_attr(fs_volume* _volume, fs_vnode* _node, const char* name,
 	Inode* inode = (Inode*)_node->private_node;
 	Attribute attribute(inode);
 
-	return attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	status_t status = attribute.Open(name, openMode, (attr_cookie**)_cookie);
+	if (status == B_OK)
+		inode->Opened();
+	return status;
 }
 
 
@@ -1969,6 +2183,7 @@ bfs_close_attr(fs_volume* _volume, fs_vnode* _file, void* cookie)
 static status_t
 bfs_free_attr_cookie(fs_volume* _volume, fs_vnode* _file, void* cookie)
 {
+	((Inode*)_file->private_node)->Closed();
 	delete (attr_cookie*)cookie;
 	return B_OK;
 }
@@ -1999,21 +2214,32 @@ bfs_write_attr(fs_volume* _volume, fs_vnode* _file, void* _cookie,
 	Volume* volume = (Volume*)_volume->private_volume;
 	Inode* inode = (Inode*)_file->private_node;
 
-	Transaction transaction(volume, inode->BlockNumber());
-	Attribute attribute(inode, cookie);
+	status_t status;
+	bool created = false;
+	size_t length = *_length;
+	for (int32 attempt = 0; ; attempt++) {
+		volume->Allocator().PrepareDataAllocation(
+			length >> volume->BlockShift());
 
-	bool created;
-	status_t status = attribute.Write(transaction, cookie, pos,
-		(const uint8*)buffer, _length, &created);
-	if (status == B_OK) {
-		status = transaction.Done();
-		if (status == B_OK) {
-			notify_attribute_changed(volume->ID(), inode->ParentID(),
-				inode->ID(), cookie->name,
-				created ? B_ATTR_CREATED : B_ATTR_CHANGED);
-			notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
-				B_STAT_CHANGE_TIME);
+		{
+			Transaction transaction(volume, inode->BlockNumber());
+			Attribute attribute(inode, cookie);
+
+			*_length = length;
+			status = attribute.Write(transaction, cookie, pos,
+				(const uint8*)buffer, _length, &created);
+			if (status == B_OK)
+				status = transaction.Done();
 		}
+		if (!retry_after_delayed_frees(volume, status, attempt))
+			break;
+	}
+	if (status == B_OK) {
+		notify_attribute_changed(volume->ID(), inode->ParentID(),
+			inode->ID(), cookie->name,
+			created ? B_ATTR_CREATED : B_ATTR_CHANGED);
+		notify_stat_changed(volume->ID(), inode->ParentID(), inode->ID(),
+			B_STAT_CHANGE_TIME);
 	}
 
 	return status;
@@ -2071,6 +2297,7 @@ bfs_remove_attr(fs_volume* _volume, fs_vnode* _node, const char* name)
 		return status;
 
 	Transaction transaction(volume, inode->BlockNumber());
+	inode->WriteLockInTransaction(transaction);
 
 	status = inode->RemoveAttribute(transaction, name);
 	if (status == B_OK)
@@ -2128,8 +2355,11 @@ bfs_create_special_node(fs_volume* _volume, fs_vnode* _directory,
 		status = transaction.Done();
 		if (status == B_OK)
 			notify_entry_created(volume->ID(), directory->ID(), name, id);
-		else
+		else {
 			entry_cache_remove(volume->ID(), directory->ID(), name);
+			put_vnode(volume->FSVolume(), id);
+				// the reference goes to the caller only if we succeed
+		}
 	}
 
 	return status;

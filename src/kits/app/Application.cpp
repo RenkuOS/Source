@@ -434,6 +434,10 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 		// we are pre-registered => the app info has been filled in
 		// Check whether we need to replace the looper port with a port
 		// created by the roster.
+		// (IsAppRegistered() says we are pre-registered only if that port
+		// still exists and is ours: exec() deletes a team's ports, so an app
+		// exec()ed by a launched script registers as if it was not
+		// pre-registered.)
 		if (appInfo.port >= 0 && appInfo.port != fMsgPort) {
 			delete_port(fMsgPort);
 			fMsgPort = appInfo.port;

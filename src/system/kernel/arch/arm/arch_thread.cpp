@@ -135,10 +135,14 @@ static ARMPagingStructures* sActivePagingStructures[SMP_MAX_CPUS];
 void
 arm_swap_pgdir(uint32_t pageDirectoryAddress)
 {
-	arm_set_ttbr0(pageDirectoryAddress);
+	// table walks are inner and outer write-back cacheable and shareable, as
+	// set up by the boot loader: they see the page table updates in the
+	// caches, which only reach the outer cache
+	arm_set_ttbr0(pageDirectoryAddress | 0x5b);
 	isb();
 
-	arch_cpu_global_tlb_invalidate();
+	// only this CPU switches to the new page tables
+	arm_local_tlb_invalidate();
 
 	//TODO: update Context ID (incl. ASID)
 	//TODO: check if any additional TLB or Cache maintenance is needed

@@ -1,12 +1,15 @@
 /*
  * Copyright 2008-2009, Axel Dörfler, axeld@pinc-software.de.
+ * Copyright 2026, air/OS (suspend trace and wake events).
  * Distributed under the terms of the MIT License.
  */
 
 
 #include <kdevice_manager.h>
 
+#include <algorithm>
 #include <new>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -335,6 +338,11 @@ publish_directories(const char* subPath)
 		close_module_list(list);
 	} else {
 		// TODO: implement module directory traversal!
+		// Stopgap until generic traversal exists: publish /dev/video so
+		// on-demand PCI video drivers (e.g. facetimehd) can be discovered
+		// without a legacy drivers/dev/video entry.
+		if (subPath[0] == '\0')
+			devfs_publish_directory("video");
 	}
 }
 
@@ -1720,6 +1728,10 @@ device_node::_GetNextDriverPath(void*& cookie, KPath& _path)
 					case PCI_video:
 						_AddPath(*stack, "drivers", "video");
 						break;
+					case PCI_multimedia_other:
+						_AddPath(*stack, "drivers", "video");
+						_AddPath(*stack, "drivers");
+						break;
 					default:
 						_AddPath(*stack, "drivers");
 						break;
@@ -2076,7 +2088,9 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 			} else if (!strcmp(devicePath, "graphics")) {
 				matches = type == PCI_display;
 			} else if (!strcmp(devicePath, "video")) {
-				matches = type == PCI_multimedia && subType == PCI_video;
+				matches = type == PCI_multimedia
+					&& (subType == PCI_video
+						|| subType == PCI_multimedia_other);
 			} else if (!strcmp(devicePath, "power")) {
 				matches = type == PCI_data_acquisition;
 			} else if (!strcmp(devicePath, "input")) {
@@ -2515,4 +2529,84 @@ recursive_lock*
 device_manager_get_lock()
 {
 	return &sLock;
+}
+
+
+// A short trace of the last suspend and resume. Kept in memory, because a
+// machine that resumed badly often cannot write its log to disk any more.
+static char sSuspendTrace[16384];
+static size_t sSuspendTraceLength;
+static spinlock sSuspendTraceLock = B_SPINLOCK_INITIALIZER;
+
+static int32 sWakeupEvents;
+
+
+void
+device_manager_suspend_trace(const char* format, ...)
+{
+	char buffer[256];
+	va_list args;
+	va_start(args, format);
+	ssize_t length = vsnprintf(buffer, sizeof(buffer), format, args);
+	va_end(args);
+	if (length <= 0)
+		return;
+	length = std::min(length, (ssize_t)sizeof(buffer) - 1);
+	if (buffer[length - 1] == '\n')
+		length--;
+
+	InterruptsSpinLocker locker(sSuspendTraceLock);
+	// the line, cut to what fits, its newline and the terminating NUL; a
+	// full trace takes no more lines
+	if (sSuspendTraceLength + 2 > sizeof(sSuspendTrace))
+		return;
+	size_t count = std::min((size_t)length,
+		sizeof(sSuspendTrace) - 2 - sSuspendTraceLength);
+	memcpy(sSuspendTrace + sSuspendTraceLength, buffer, count);
+	sSuspendTraceLength += count;
+	sSuspendTrace[sSuspendTraceLength++] = '\n';
+	sSuspendTrace[sSuspendTraceLength] = '\0';
+}
+
+
+void
+device_manager_clear_suspend_trace()
+{
+	InterruptsSpinLocker locker(sSuspendTraceLock);
+	sSuspendTraceLength = 0;
+	sSuspendTrace[0] = '\0';
+}
+
+
+size_t
+device_manager_get_suspend_trace(char* buffer, size_t size)
+{
+	if (size == 0)
+		return 0;
+
+	InterruptsSpinLocker locker(sSuspendTraceLock);
+	size_t length = std::min(size - 1, sSuspendTraceLength);
+	memcpy(buffer, sSuspendTrace, length);
+	buffer[length] = '\0';
+	return length;
+}
+
+
+/*!	Drivers report what wakes the system from a sleep: a power or sleep
+	button pressed, a lid opened. The sleeping CPU wakes up for any
+	interrupt, but the system only resumes when an event was reported
+	meanwhile. Can be called from interrupt handlers.
+*/
+void
+device_manager_wakeup_event(const char* source)
+{
+	atomic_add(&sWakeupEvents, 1);
+	device_manager_suspend_trace("wakeup event: %s", source);
+}
+
+
+int32
+device_manager_wakeup_events()
+{
+	return atomic_get(&sWakeupEvents);
 }

@@ -475,6 +475,25 @@ icmp_get_mtu(net_protocol* protocol, const struct sockaddr* address)
 }
 
 
+/*!	Returns whether an echo request is addressed to one of our own unicast
+	addresses, i.e. whether we may reply to it.
+
+	Requests sent to a broadcast or multicast address are not answered
+	(RFC 1122 3.2.2.6). Neither are requests that reached us in a link layer
+	broadcast or multicast frame but were addressed to someone else:
+	ipv4_receive_data() passes such packets up and leaves
+	buffer->interface_address NULL.
+*/
+static bool
+icmp_echo_request_is_for_us(net_buffer* buffer, net_domain* domain)
+{
+	return buffer->interface_address != NULL
+		&& (buffer->msg_flags & (MSG_BCAST | MSG_MCAST)) == 0
+		&& domain->address_module->equal_addresses(
+			buffer->interface_address->local, buffer->destination);
+}
+
+
 status_t
 icmp_receive_data(net_buffer* buffer)
 {
@@ -505,17 +524,8 @@ icmp_receive_data(net_buffer* buffer)
 
 		case ICMP_TYPE_ECHO_REQUEST:
 		{
-			net_domain* domain = get_domain(buffer);
-			if (domain == NULL)
+			if (!icmp_echo_request_is_for_us(buffer, domain))
 				break;
-
-			if (buffer->interface_address != NULL) {
-				// We only reply to echo requests of our local interface; we
-				// don't reply to broadcast requests
-				if (!domain->address_module->equal_addresses(
-						buffer->interface_address->local, buffer->destination))
-					break;
-			}
 
 			net_buffer* reply = gBufferModule->duplicate(buffer);
 			if (reply == NULL)
@@ -526,7 +536,7 @@ icmp_receive_data(net_buffer* buffer)
 			// There already is an ICMP header, and we'll reuse it
 			NetBufferHeaderReader<icmp_header> newHeader(reply);
 
-			newHeader->type = type == ICMP_TYPE_ECHO_REPLY;
+			newHeader->type = ICMP_TYPE_ECHO_REPLY;
 			newHeader->code = 0;
 			newHeader->checksum = 0;
 

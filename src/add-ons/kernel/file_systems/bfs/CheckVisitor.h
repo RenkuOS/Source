@@ -42,18 +42,28 @@ public:
 	virtual status_t			OpenInodeFailed(status_t reason, ino_t id,
 									Inode* parent, char* treeName,
 									TreeIterator* iterator);
+	virtual status_t			OpenRemovedInodeFailed(status_t reason,
+									Inode* inode);
+	virtual status_t			DuplicateDirectoryFound(block_run run,
+									Inode* parent, const char* treeName);
 	virtual status_t			OpenBPlusTreeFailed(Inode* inode);
 	virtual status_t			TreeIterationFailed(status_t reason,
 									Inode* parent);
+			status_t			IncompleteStatus() const
+									{ return fIncompleteStatus; }
+			status_t			RepairStatus() const
+									{ return fRepairStatus; }
 
 private:
 			status_t			_RemoveInvalidNode(Inode* parent,
 									BPlusTree* tree, Inode* inode,
 									const char* name);
+			void				_RepairFailed(status_t status);
 
 			bool				_ControlValid();
 			bool				_CheckBitmapIsUsedAt(off_t block) const;
 			void				_SetCheckBitmapAt(off_t block);
+			void				_MarkUnappliedFrees(off_t first, off_t end);
 			status_t			_CheckInodeBlocks(Inode* inode,
 									const char* name);
 			status_t			_CheckAllocated(block_run run,
@@ -70,6 +80,12 @@ private:
 			IndexStack			indices;
 
 			uint32*				fCheckBitmap;
+			status_t			fIncompleteStatus;
+									// why fCheckBitmap lacks blocks in use,
+									// or B_OK
+			status_t			fRepairStatus;
+									// why the first failed repair of an
+									// entry failed, or B_OK
 };
 
 

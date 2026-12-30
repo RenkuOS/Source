@@ -48,7 +48,7 @@ encode_base64(char *out, const char *in, off_t length, int headerMode)
 
 		if (i >= length) {
 			int v;
-			for (v = 0; v <= (i - length); v++)
+			for (v = 1; v <= (i - length); v++)
 				out[k-v] = '=';
 		}
 
@@ -110,6 +110,8 @@ decode_base64(char *out, const char *in, off_t length)
 				while (i < length && in[i] != '\n' && in[i] != '\r')
 					i++;
 				concat = 0;
+				j = -1;
+				continue;
 			}
 
 			value = value << ((3-j)*6);

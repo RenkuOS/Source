@@ -497,9 +497,11 @@ FontEngine::PrepareGlyph(uint32 glyphIndex)
 	if (fColorBitmaps)
 		return _PrepareColorGlyph(glyphIndex);
 
+	// Light hinting snaps only vertically and keeps glyph shapes; full
+	// TrueType hinting can merge details such as the dot of an "i".
 	FT_Int32 loadFlags = fHinting ? FT_LOAD_DEFAULT : FT_LOAD_NO_HINTING;
-	loadFlags |= fGlyphRendering == glyph_ren_subpix ?
-		FT_LOAD_TARGET_LCD : FT_LOAD_TARGET_NORMAL;
+	loadFlags |= fGlyphRendering == glyph_ren_native_mono ?
+		FT_LOAD_TARGET_NORMAL : FT_LOAD_TARGET_LIGHT;
 
 	// Load unscaled and without hinting to get precise advance values
 	// for B_CHAR_SPACING

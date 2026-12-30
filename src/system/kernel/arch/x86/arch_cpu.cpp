@@ -33,6 +33,7 @@
 
 #include <arch_system_info.h>
 #include <arch/x86/apic.h>
+#include <arch/x86/arch_acpi_processor.h>
 #include <arch/x86/timer.h>
 #include <boot/kernel_args.h>
 
@@ -93,6 +94,10 @@ extern addr_t _vzeroall;
 extern addr_t _xrstor_initial;
 uint64 gXsaveMask;
 uint64 gFPUSaveLength = 512;
+// What an interrupt or exception in kernel mode saves on the kernel stack
+// (see intr_bottom): the state kernel code uses, x87 and SSE.
+uint64 gKernelXsaveMask;
+uint64 gKernelFPUSaveLength = 512;
 bool gHasXsave = false;
 bool gHasXsavec = false;
 #endif
@@ -1699,6 +1704,10 @@ arch_cpu_init_post_vm(kernel_args* args)
 		if (gFPUSaveLength > sizeof(((struct arch_thread *)0)->user_fpu_state))
 			gFPUSaveLength = 832;
 
+		// the legacy region and the XSAVE header
+		gKernelXsaveMask = IA32_XCR0_X87 | IA32_XCR0_SSE;
+		gKernelFPUSaveLength = 512 + 64;
+
 		arch_altcodepatch_replace(ALTCODEPATCH_TAG_XSAVE,
 			gHasXsavec ? &_xsavec : &_xsave, 4);
 		arch_altcodepatch_replace(ALTCODEPATCH_TAG_XRSTOR,
@@ -1748,6 +1757,11 @@ arch_cpu_init_post_modules(kernel_args* args)
 		sCpuRendezvous = sCpuRendezvous2 = 0;
 		call_all_cpus(&init_mtrrs, NULL);
 	}
+
+	// Tell the firmware what the OS handles (processor _OSC or _PDC), before
+	// cpu.cpp loads the cpufreq module, which may enable HWP, and the cpuidle
+	// module.
+	x86_acpi_processor_handshake();
 
 	size_t threadExitLen = (addr_t)x86_end_userspace_thread_exit
 		- (addr_t)x86_userspace_thread_exit;

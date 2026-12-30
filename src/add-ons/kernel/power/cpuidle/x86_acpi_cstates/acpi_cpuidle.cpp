@@ -17,6 +17,7 @@
 #include <KernelExport.h>
 
 #include <arch_system_info.h>
+#include <arch/x86/arch_acpi_processor.h>
 #include <cpu.h>
 #include <cpuidle.h>
 #include <smp.h>
@@ -24,21 +25,6 @@
 
 #include "x86_mwait.h"
 
-
-#define ACPI_PDC_REVID		0x1
-#define ACPI_OSC_QUERY		(1 << 0)
-
-#define ACPI_PDC_P_FFH		(1 << 0)
-#define ACPI_PDC_C_C1_HALT	(1 << 1)
-#define ACPI_PDC_T_FFH		(1 << 2)
-#define ACPI_PDC_SMP_C1PT	(1 << 3)
-#define ACPI_PDC_SMP_C2C3	(1 << 4)
-#define ACPI_PDC_SMP_P_SW	(1 << 5)
-#define ACPI_PDC_SMP_C_SW	(1 << 6)
-#define ACPI_PDC_SMP_T_SW	(1 << 7)
-#define ACPI_PDC_C_C1_FFH	(1 << 8)
-#define ACPI_PDC_C_C2C3_FFH	(1 << 9)
-#define ACPI_PDC_P_HWCOORD	(1 << 11)
 
 // Bus Master check required
 #define ACPI_PDC_GAS_BM		(1 << 1)
@@ -105,81 +91,6 @@ static device_manager_info *sDeviceManager;
 static acpi_module_info *sAcpi;
 
 static int32 sStateIndex = -1;
-
-
-static status_t
-acpi_eval_pdc(acpi_cpuidle_driver_info *device)
-{
-	acpi_objects arg;
-	acpi_object_type obj;
-	uint32 cap[3];
-
-	arg.count = 1;
-	arg.pointer = &obj;
-	cap[0] = 1;
-	cap[1] = 1;
-	cap[2] = ACPI_PDC_C_C1_HALT | ACPI_PDC_SMP_C1PT | ACPI_PDC_SMP_C2C3;
-	cap[2] |= ACPI_PDC_SMP_P_SW | ACPI_PDC_SMP_C_SW | ACPI_PDC_SMP_T_SW;
-	cap[2] |= ACPI_PDC_C_C1_FFH | ACPI_PDC_C_C2C3_FFH;
-	cap[2] |= ACPI_PDC_SMP_T_SW | ACPI_PDC_P_FFH | ACPI_PDC_P_HWCOORD
-		| ACPI_PDC_T_FFH;
-	obj.object_type = ACPI_TYPE_BUFFER;
-	obj.buffer.length = sizeof(cap);
-	obj.buffer.buffer = cap;
-	status_t status = device->acpi->evaluate_method(device->acpi_cookie, "_PDC",
-		&arg, NULL);
-	return status;
-}
-
-
-static status_t
-acpi_eval_osc(acpi_cpuidle_driver_info *device)
-{
-	// guid for intel platform
-	dprintf("%s@%p\n", __func__, device->acpi_cookie);
-	static uint8 uuid[] = {
-		0x16, 0xA6, 0x77, 0x40, 0x0C, 0x29, 0xBE, 0x47,
-		0x9E, 0xBD, 0xD8, 0x70, 0x58, 0x71, 0x39, 0x53
-	};
-	uint32 cap[2];
-	cap[0] = 0;
-	cap[1] = ACPI_PDC_C_C1_HALT | ACPI_PDC_SMP_C1PT | ACPI_PDC_SMP_C2C3;
-	cap[1] |= ACPI_PDC_SMP_P_SW | ACPI_PDC_SMP_C_SW | ACPI_PDC_SMP_T_SW;
-	cap[1] |= ACPI_PDC_C_C1_FFH | ACPI_PDC_C_C2C3_FFH;
-	cap[1] |= ACPI_PDC_SMP_T_SW | ACPI_PDC_P_FFH | ACPI_PDC_P_HWCOORD
-		| ACPI_PDC_T_FFH;
-
-	acpi_objects arg;
-	acpi_object_type obj[4];
-
-	arg.count = 4;
-	arg.pointer = obj;
-
-	obj[0].object_type = ACPI_TYPE_BUFFER;
-	obj[0].buffer.length = sizeof(uuid);
-	obj[0].buffer.buffer = uuid;
-	obj[1].object_type = ACPI_TYPE_INTEGER;
-	obj[1].integer.integer = ACPI_PDC_REVID;
-	obj[2].object_type = ACPI_TYPE_INTEGER;
-	obj[2].integer.integer = sizeof(cap)/sizeof(cap[0]);
-	obj[3].object_type = ACPI_TYPE_BUFFER;
-	obj[3].buffer.length = sizeof(cap);
-	obj[3].buffer.buffer = (void *)cap;
-
-	acpi_data buf;
-	buf.pointer = NULL;
-	buf.length = ACPI_ALLOCATE_LOCAL_BUFFER;
-	status_t status = device->acpi->evaluate_method(device->acpi_cookie, "_OSC",
-		&arg, &buf);
-	if (status != B_OK)
-		return status;
-	acpi_object_type *osc = (acpi_object_type *)buf.pointer;
-	if (osc->object_type != ACPI_TYPE_BUFFER)
-		return B_BAD_TYPE;
-	if (osc->buffer.length != sizeof(cap))
-		return B_BUFFER_OVERFLOW;
-	return status;
-}
 
 
 static inline bool
@@ -463,14 +374,14 @@ acpi_cstate_quirks(acpi_cpuidle_driver_info *device)
 static status_t
 acpi_cpuidle_setup(acpi_cpuidle_driver_info *device)
 {
-	// _PDC is deprecated in the ACPI 3.0, we will try _OSC firstly
-	// and fall back to _PDC if _OSC fail
-	status_t status = acpi_eval_osc(device);
-	if (status != B_OK)
-		status = acpi_eval_pdc(device);
-	if (status != B_OK) {
-		dprintf("failed to eval _OSC and _PDC\n");
-		return status;
+	// The kernel already evaluated _OSC or _PDC for every processor, before
+	// the cpufreq module was loaded (x86_acpi_processor_handshake()).
+	int32 handshake = x86_acpi_processor_result(NULL);
+	if (handshake != X86_ACPI_PROCESSOR_OSC
+		&& handshake != X86_ACPI_PROCESSOR_PDC
+		&& handshake != X86_ACPI_PROCESSOR_NO_METHODS) {
+		dprintf("x86_acpi_cstates: not every CPU got _OSC or _PDC; firmware "
+			"that loads _CST only then gives no C-states for those CPUs\n");
 	}
 
 	acpi_data buffer;
@@ -478,8 +389,8 @@ acpi_cpuidle_setup(acpi_cpuidle_driver_info *device)
 	buffer.length = ACPI_ALLOCATE_BUFFER;
 
 	dprintf("evaluate _CST @%p\n", device->acpi_cookie);
-	status = device->acpi->evaluate_method(device->acpi_cookie, "_CST", NULL,
-		&buffer);
+	status_t status = device->acpi->evaluate_method(device->acpi_cookie, "_CST",
+		NULL, &buffer);
 	if (status != B_OK) {
 		dprintf("failed to get _CST\n");
 		return B_IO_ERROR;

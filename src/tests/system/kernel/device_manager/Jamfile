@@ -12,6 +12,12 @@ KernelAddon <test_driver>config :
 SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
 UsePrivateKernelHeaders ;
 
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src system kernel device_manager ] ;
+SimpleTest io_resources_test :
+	io_resources_test.cpp
+	io_resources.cpp
+;
+
 KernelAddon <test_driver>dma_resource_test :
 	dma_resource_test.cpp
 ;

@@ -18,6 +18,7 @@
 #include <edid.h>
 #include <util/list.h>
 
+#include "console.h"
 #include "efi_platform.h"
 #ifdef __aarch64__
 #	include "arch/arm64/pinephone_display.h"
@@ -185,6 +186,9 @@ depth_from_mode_info(efi_graphics_output_mode_information* info)
 }
 
 
+uint64_t gFrameBufferAliasOffset = 0;
+
+
 extern "C" status_t
 platform_init_video(void)
 {
@@ -264,6 +268,21 @@ platform_init_video(void)
 	sModeChosen = false;
 	sSettingsLoaded = false;
 
+	if (sGraphicsOutput->Mode != NULL && sGraphicsOutput->Mode->Info != NULL) {
+		int curDepth = depth_from_mode_info(sGraphicsOutput->Mode->Info);
+		if (curDepth > 0) {
+			gKernelArgs.frame_buffer.physical_buffer.start =
+				sGraphicsOutput->Mode->FrameBufferBase + gFrameBufferAliasOffset;
+			gKernelArgs.frame_buffer.physical_buffer.size =
+				sGraphicsOutput->Mode->FrameBufferSize;
+			gKernelArgs.frame_buffer.width = sGraphicsOutput->Mode->Info->HorizontalResolution;
+			gKernelArgs.frame_buffer.height = sGraphicsOutput->Mode->Info->VerticalResolution;
+			gKernelArgs.frame_buffer.depth = curDepth;
+			gKernelArgs.frame_buffer.bytes_per_row =
+				sGraphicsOutput->Mode->Info->PixelsPerScanLine * ((curDepth + 7) / 8);
+		}
+	}
+
 	status = kBootServices->LocateProtocol(&sEdidActiveGuid, NULL, (void **)&sEdidActiveProtocol);
 	if ((sEdidActiveProtocol != NULL) && (status == EFI_SUCCESS)
 		&& (sEdidActiveProtocol->SizeOfEdid) != 0) {
@@ -278,9 +297,6 @@ platform_init_video(void)
 }
 
 
-uint64_t gFrameBufferAliasOffset = 0;
-
-
 extern "C" void
 platform_switch_to_logo(void)
 {
@@ -293,6 +309,8 @@ platform_switch_to_logo(void)
 #endif
 	if (sGraphicsOutput == NULL || !gKernelArgs.frame_buffer.enabled)
 		return;
+
+	set_console_control_mode(EfiConsoleControlScreenGraphics);
 
 	if (!sModeChosen)
 		get_mode_from_settings();

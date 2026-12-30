@@ -2645,6 +2645,44 @@ spawn_kernel_thread_etc(thread_func function, const char *name, int32 priority,
 }
 
 
+/*!	Resumes the thread with the given ID, if it is suspended or about to
+	suspend itself: suspend_thread() only makes a stop signal pending, which
+	the thread may not have handled yet. Unlike resume_thread() this leaves a
+	thread that is running or waiting alone.
+*/
+static void
+resume_thread_if_suspended(thread_id id)
+{
+	Thread* thread = Thread::Get(id);
+	if (thread == NULL)
+		return;
+	BReference<Thread> threadReference(thread, true);
+
+	{
+		// On its way from a pending stop signal to being suspended the thread
+		// is in one of the states checked here at any time, if they are looked
+		// at with the signal lock held: handle_signals() sets going_to_suspend
+		// before it releases the lock it has dequeued the signal with.
+		InterruptsReadSpinLocker teamLocker(thread->team_lock);
+		SpinLocker signalLocker(thread->team->signal_lock);
+		SpinLocker schedulerLocker(thread->scheduler_lock);
+
+		const bool suspended = thread->state == B_THREAD_SUSPENDED
+			|| thread->going_to_suspend;
+		schedulerLocker.Unlock();
+
+		if (!suspended && !is_stop_signal_pending(thread))
+			return;
+
+		// This is what resume_thread() does. The signal is not queued, so
+		// that a pending stop signal is handled first.
+		send_signal_to_thread_locked(thread, SIGNAL_CONTINUE_THREAD, NULL, 0);
+	}
+
+	scheduler_reschedule_if_necessary();
+}
+
+
 status_t
 wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 	status_t *_returnCode)
@@ -2661,23 +2699,24 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	Thread* thread = Thread::GetAndLock(id);
 	if (thread != NULL) {
-		if (!team_is_visible(thread->team)) {
-			thread->UnlockAndReleaseReference();
-			return B_BAD_THREAD_ID;
+		// thread_exit() moves the thread to the kernel team, which a jailed
+		// team can't see. Such a thread is handled like one that is gone.
+		if (team_is_visible(thread->team)) {
+			// remember the semaphore we have to wait on and place our death
+			// entry
+			exitSem = thread->exit.sem;
+			if (exitSem >= 0)
+				thread->exit.waiters.Add(&death, false);
 		}
 
-		// remember the semaphore we have to wait on and place our death entry
-		exitSem = thread->exit.sem;
-		if (exitSem >= 0)
-			thread->exit.waiters.Add(&death, false);
-
 		thread->UnlockAndReleaseReference();
+	}
 
-		if (exitSem < 0)
-			return B_BAD_THREAD_ID;
-	} else {
-		// we couldn't find this thread -- maybe it's already gone, and we'll
-		// find its death entry in our team
+	if (exitSem < 0) {
+		// We couldn't find this thread, or it is exiting and no longer accepts
+		// waiters. Either way it is gone or about to be, and if it is one of
+		// our threads or a child team's main thread, thread_exit() has
+		// already put its death entry into our team.
 		Team* team = thread_get_current_thread()->team;
 		TeamLocker teamLocker(team);
 
@@ -2716,8 +2755,12 @@ wait_for_thread_etc(thread_id id, uint32 flags, bigtime_t timeout,
 
 	// we need to wait for the death of the thread
 
-	resume_thread(id);
-		// make sure we don't wait forever on a suspended thread
+	// Make sure we don't wait forever on a suspended thread. Only resume it if
+	// it is suspended: resuming a running thread makes the next wait in its
+	// current syscall fail with B_INTERRUPTED, and the syscall is not
+	// restarted, so a thread writing to a pipe while another thread joined
+	// it got a short write or EINTR.
+	resume_thread_if_suspended(id);
 
 	status_t status = acquire_sem_etc(exitSem, 1, flags, timeout);
 
@@ -3350,6 +3393,9 @@ has_data(thread_id thread)
 static void
 fill_thread_info(Thread *thread, thread_info *info, size_t size)
 {
+	// clear the name tail and any padding before it reaches userland
+	memset(info, 0, sizeof(thread_info));
+
 	info->thread = thread->id;
 	info->team = thread->team->id;
 
@@ -4232,23 +4278,11 @@ _user_set_thread_affinity(thread_id id, const void* userMask, size_t size)
 	if (thread->team != thread_get_current_thread()->team && geteuid() != 0)
 		return B_NOT_ALLOWED;
 
-	{
-		// The scheduler reads the mask more than once while it chooses a
-		// CPU for the thread (ChooseCoreAndCPU(), then _ChooseCPU()), with
-		// this lock held: a mask that changed in between left it with a core
-		// none of whose CPUs the thread may use, and a NULL CPU.
-		InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
-		thread->cpumask = mask;
-	}
-	const bool self = thread == thread_get_current_thread();
 	threadLocker.Unlock();
 
-	// The caller itself moves at once if it runs on a CPU it has just
-	// excluded. Another thread is not looked at: it has no CPU while it does
-	// not run (thread->cpu is NULL then, and this used to read through it),
-	// and one that runs leaves a masked CPU when it is next rescheduled.
-	if (self && !mask.IsEmpty() && !mask.GetBit(thread->cpu->cpu_num))
-		thread_yield();
+	// (the reference keeps the thread, and the scheduler looks at its state
+	// with its scheduler lock held)
+	scheduler_set_thread_affinity(thread, mask);
 
 	return B_OK;
 }

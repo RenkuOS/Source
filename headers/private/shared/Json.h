@@ -40,6 +40,9 @@ private:
 	static	bool				ParseObject(JsonParseContext& jsonParseContext);
 	static	bool				ParseArray(JsonParseContext& jsonParseContext);
 
+	static	bool				ParseEscapeUnicodeCodeUnit(
+									JsonParseContext& jsonParseContext,
+									uint32* _codeUnit);
 	static	bool				ParseEscapeUnicodeSequence(JsonParseContext& jsonParseContext);
 	static	bool				ParseStringEscapeSequence(JsonParseContext& jsonParseContext);
 	static	bool				ParseString(JsonParseContext& jsonParseContext,

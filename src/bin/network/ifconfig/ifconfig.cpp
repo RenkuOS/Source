@@ -484,6 +484,11 @@ list_interface_addresses(BNetworkInterface& interface, uint32 flags)
 				break;
 		}
 
+		if ((address.Flags() & IFAF_AUTO_CONFIGURED) != 0)
+			fputs(", auto-configured", stdout);
+		if ((address.Flags() & IFAF_CONFIGURING) != 0)
+			fputs(", configuring", stdout);
+
 		putchar('\n');
 	}
 }

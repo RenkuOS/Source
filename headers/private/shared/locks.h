@@ -39,14 +39,22 @@ typedef struct rw_lock {
 	struct rw_lock_waiter *	waiters;
 	struct rw_lock_waiter *	last_waiter;
 	thread_id				holder;
-	int32					reader_count;
-	int32					writer_count;
+	int32					count;
+		// readers + RW_LOCK_WRITER_COUNT_BASE * writers; readers that find
+		// no writer only change this, and do not take "lock"
 	int32					owner_count;
+	int16					active_readers;
+		// only > 0 while a writer is waiting: readers it waits for
+	int16					pending_readers;
+		// readers that counted themselves in "count" but had not reached
+		// "lock" yet when the last writer unlocked
 } rw_lock;
+
+#define RW_LOCK_WRITER_COUNT_BASE		0x10000
 
 #define RW_LOCK_FLAG_CLONE_NAME			MUTEX_FLAG_CLONE_NAME
 #define RW_LOCK_INITIALIZER(name)		{ MUTEX_INITIALIZER(name), NULL, \
-											NULL, -1, 0, 0, 0 }
+											NULL, -1, 0, 0, 0, 0 }
 
 #define rw_lock_init(lock, name)   __rw_lock_init(lock, name)
 #define rw_lock_init_etc(lock, name, flags) \

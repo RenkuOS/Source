@@ -34,6 +34,8 @@
 #define HDAC_WAKE_ENABLE_MASK			0x7fff
 #define HDAC_STATE_STATUS				0x0e	// 16bits, STATESTS
 
+#define HDAC_CAPABILITY_LIST			0x14	// 16bits, LLCH (Intel)
+
 #define HDAC_INTR_CONTROL				0x20	// 32bits, INTCTL
 #define INTR_CONTROL_GLOBAL_ENABLE		(1U << 31)
 #define INTR_CONTROL_CONTROLLER_ENABLE	(1 << 30)
@@ -96,6 +98,13 @@
 #define RIRB_SIZE_16_ENTRIES			0x01
 #define RIRB_SIZE_256_ENTRIES			0x02
 
+/* Immediate command interface (HDA spec section 3.4.3) */
+#define HDAC_IMMEDIATE_COMMAND			0x60	// 32bits, ICOI
+#define HDAC_IMMEDIATE_RESPONSE			0x64	// 32bits, ICII
+#define HDAC_IMMEDIATE_STATUS			0x68	// 16bits, ICIS
+#define IMMEDIATE_STATUS_BUSY			(1 << 0)	// ICB
+#define IMMEDIATE_STATUS_VALID			(1 << 1)	// IRV, write 1 to clear
+
 #define HDAC_DMA_POSITION_BASE_LOWER	0x70	// 32bits, DPLBASE
 #define HDAC_DMA_POSITION_BASE_UPPER	0x74	// 32bits, DPUBASE
 #define DMA_POSITION_ENABLED			1
@@ -137,6 +146,26 @@
 #define FORMAT_DIVIDE_RATE_SHIFT		8
 #define HDAC_STREAM_BUFFERS_BASE_LOWER	0x18	// 32bits, BDPL
 #define HDAC_STREAM_BUFFERS_BASE_UPPER	0x1c	// 32bits, BDPU
+
+/* Intel extended capability structures, chained from HDAC_CAPABILITY_LIST */
+#define CAPABILITY_HEADER_ID(header)	(((header) >> 16) & 0xfff)
+#define CAPABILITY_HEADER_NEXT(header)	((header) & 0xffff)
+#define CAPABILITY_ID_PROCESSING_PIPE	0x3
+#define CAPABILITY_ID_MULTI_LINK		0x2
+
+// Processing pipe capability: hands the stream DMA engines to the DSP
+#define HDAC_PP_CONTROL					0x04	// 32bits, PPCTL
+#define PP_CONTROL_DSP_OWNS_DMA			(1 << 30)	// GPROCEN
+
+// Multi-link capability; the first link block describes the HDA link
+#define HDAC_ML_LINK0					0x40
+#define HDAC_ML_LINK_CAP				0x00	// 32bits, LCAP
+#define ML_LINK_CAP_ALTERNATE			(1 << 28)	// not a plain HDA link
+#define HDAC_ML_LINK_CONTROL			0x04	// 32bits, LCTL
+#define ML_LINK_CONTROL_SCF_MASK		0xf		// sync clock, 0 = 6 MHz
+#define ML_LINK_CONTROL_SPA				(1 << 16)	// set power active
+#define ML_LINK_CONTROL_CPA				(1 << 23)	// current power active
+#define HDAC_ML_LINK_OUTPUT_STREAMS		0x08	// 32bits, LOSIDV
 
 /* PCI space register definitions */
 #define PCI_HDA_TCSEL					0x44

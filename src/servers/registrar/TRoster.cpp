@@ -57,12 +57,11 @@ using namespace BPrivate;
 	whereas the infos of registered and pre-registered applications with a
 	team ID are to be found in \a fRegisteredApps.
 
-	When an application asks whether it is pre-registered or not and there
-	are one or more instances of the application that are pre-registered, but
-	have no team ID assigned yet, the reply to the request has to be
-	postponed until the status of the requesting team is clear. The request
-	message is dequeued from the registrar's message queue and added to
-	\a fIARRequestsByID for a later reply.
+	When BRoster::Launch() asks about an application that is pre-registered,
+	but has no team ID assigned yet, the reply to the request has to be
+	postponed until the launch of that instance has completed or failed. The
+	request message is dequeued from the registrar's message queue and added
+	to \a fIARRequestsByToken for a later reply.
 
 	The field \a fActiveApp identifies the currently active application
 	and \a fLastToken is a counter used to generate unique tokens for
@@ -128,7 +127,6 @@ TRoster::TRoster()
 	fLock("roster"),
 	fRegisteredApps(),
 	fEarlyPreRegisteredApps(),
-	fIARRequestsByID(),
 	fIARRequestsByToken(),
 	fActiveApp(NULL),
 	fWatchingService(),
@@ -412,16 +410,12 @@ TRoster::HandleIsAppRegistered(BMessage* request)
 			// request
 			be_app->DetachCurrentMessage();
 			_AddIARRequest(fIARRequestsByToken, token, request);
-		} else if (team >= 0
-			&& (info = fEarlyPreRegisteredApps.InfoFor(&ref)) != NULL) {
-			PRINT("found ref in fEarlyRegisteredApps (by ref)\n");
-			// pre-registered and has no team ID assigned yet -- queue the
-			// request
-			be_app->DetachCurrentMessage();
-			_AddIARRequest(fIARRequestsByID, team, request);
 		} else {
-			PRINT("didn't find team or ref\n");
-			// team not registered, ref/token not early pre-registered
+			PRINT("didn't find team or token\n");
+			// Team not registered, token not early pre-registered. An early
+			// pre-registered instance of the same executable doesn't matter:
+			// the team it gets is created by its launcher, and runs only
+			// after SetThreadAndTeam() moved the info to fRegisteredApps.
 			_ReplyToIARRequest(request, NULL);
 		}
 	} else {
@@ -456,6 +450,7 @@ TRoster::HandleRemovePreRegApp(BMessage* request)
 		if (info) {
 			fEarlyPreRegisteredApps.RemoveInfo(info);
 			delete info;
+			_ReplyToIARRequests(token, NULL);
 		} else
 			SET_ERROR(error, B_REG_APP_NOT_PRE_REGISTERED);
 	}
@@ -572,23 +567,7 @@ TRoster::HandleSetThreadAndTeam(BMessage* request)
 				info = NULL;
 			}
 			// handle pending IsAppRegistered() requests
-			IARRequestMap::iterator it = fIARRequestsByID.find(team);
-			if (it != fIARRequestsByID.end()) {
-				BMessageQueue* requests = it->second;
-				if (error == B_OK)
-					_ReplyToIARRequests(requests, info);
-				delete requests;
-				fIARRequestsByID.erase(it);
-			}
-
-			it = fIARRequestsByToken.find((int32)token);
-			if (it != fIARRequestsByToken.end()) {
-				BMessageQueue* requests = it->second;
-				if (error == B_OK)
-					_ReplyToIARRequests(requests, info);
-				delete requests;
-				fIARRequestsByToken.erase(it);
-			}
+			_ReplyToIARRequests(token, info);
 		} else
 			SET_ERROR(error, B_REG_APP_NOT_PRE_REGISTERED);
 	}
@@ -1339,6 +1318,7 @@ TRoster::CheckSanity()
 	// remove the apps
 	for (AppInfoList::Iterator it = obsoleteApps.It(); it.IsValid(); ++it) {
 		fEarlyPreRegisteredApps.RemoveInfo(*it);
+		_ReplyToIARRequests((*it)->token, NULL);
 		delete *it;
 	}
 	obsoleteApps.MakeEmpty(false);
@@ -1677,20 +1657,27 @@ TRoster::_AddIARRequest(IARRequestMap& map, int32 key, BMessage* request)
 }
 
 
-/*!	\brief Invokes _ReplyToIARRequest() for all messages in the given
-		   message queue.
+/*!	\brief Invokes _ReplyToIARRequest() for all requests queued for the
+		   given early pre-registration token, and removes them.
 
-	\param requests The request messages to be replied to
+	\param token The token of the early pre-registered application
 	\param info The RosterAppInfo of the application in question
-		   (may be \c NULL)
+		   (may be \c NULL, if the pre-registration is gone)
 */
 void
-TRoster::_ReplyToIARRequests(BMessageQueue* requests, const RosterAppInfo* info)
+TRoster::_ReplyToIARRequests(uint32 token, const RosterAppInfo* info)
 {
+	IARRequestMap::iterator it = fIARRequestsByToken.find((int32)token);
+	if (it == fIARRequestsByToken.end())
+		return;
+
+	BMessageQueue* requests = it->second;
 	while (BMessage* request = requests->NextMessage()) {
 		_ReplyToIARRequest(request, info);
 		delete request;
 	}
+	delete requests;
+	fIARRequestsByToken.erase(it);
 }
 
 

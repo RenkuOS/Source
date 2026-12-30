@@ -643,8 +643,15 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		if ((mask & B_STAT_SIZE_INSECURE) == 0) {
 			rw_lock_write_unlock(inode->Lock());
-			inode->FillGapWithZeros(oldSize, inode->Size());
+			status = inode->FillGapWithZeros(oldSize, inode->Size());
 			rw_lock_write_lock(inode->Lock());
+			if (status != B_OK) {
+				// the new part may still hold old data: don't keep it (the
+				// aborted transaction only reloads the inode, not the size
+				// of the file cache and map)
+				inode->Resize(transaction, oldSize);
+				return status;
+			}
 		}
 
 		updateTime = true;

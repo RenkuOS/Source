@@ -21,6 +21,7 @@
 
 #include <btModules.h>
 
+#include <bluetooth/HCI/btHCI_command.h>
 #include "bluetooth/HCI/btHCI_transport.h"
 #include "h2cfg.h"
 #include "h2debug.h"
@@ -749,15 +750,28 @@ device_control(void* cookie, uint32 msg, void* params, size_t size)
 
 	switch (msg) {
 		case ISSUE_BT_COMMAND: {
-			if (size == 0) {
+			// an HCI command is its header and at most 255 bytes of
+			// parameters: the size comes from userland, and goes on the stack
+			if (size < HCI_COMMAND_HDR_SIZE
+				|| size > HCI_COMMAND_HDR_SIZE + 255) {
 				TRACE("%s: Invalid size control\n", __func__);
 				err = B_BAD_VALUE;
 				break;
 			}
 
 			void* _params = alloca(size);
-			if (user_memcpy(_params, params, size) != B_OK)
-				return B_BAD_ADDRESS;
+			if (user_memcpy(_params, params, size) != B_OK) {
+				err = B_BAD_ADDRESS;
+				break;
+			}
+
+			// a controller would wait for the parameters the header promises
+			if (((hci_command_header*)_params)->clen
+					!= size - HCI_COMMAND_HDR_SIZE) {
+				TRACE("%s: Invalid command length\n", __func__);
+				err = B_BAD_VALUE;
+				break;
+			}
 
 			// TODO: Reuse from some TXcompleted queue
 			// snbuf = snb_create(size);
@@ -947,7 +961,8 @@ init_driver(void)
 	}
 
 	// Note: After here device_added and publish devices hooks are called
-	usb->register_driver(BLUETOOTH_DEVICE_DEVFS_NAME, supported_devices, 1, NULL);
+	usb->register_driver(BLUETOOTH_DEVICE_DEVFS_NAME, supported_devices,
+		B_COUNT_OF(supported_devices), NULL);
 	usb->install_notify(BLUETOOTH_DEVICE_DEVFS_NAME, &notify_hooks);
 
 	add_debugger_command("bth2generic", &dump_driver,

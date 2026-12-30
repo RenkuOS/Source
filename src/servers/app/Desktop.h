@@ -134,6 +134,10 @@ public:
 
 			status_t			SetBrightness(int32 id, float brightness);
 			status_t			SetScreenRotation(int32 id, int32 degrees);
+			status_t			SetDisplaySuspended(bool suspended);
+			status_t			SetAppearanceSettings(uint32 mask,
+									appearance_mode mode, rgb_color accent,
+									const appearance_schedule& schedule);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -142,6 +146,9 @@ public:
 			bool				IsDirectScreenLocked() const
 									{ return fDirectScreenTeam != -1; }
 			bool				HasDirectFrontBufferAccess();
+	// A window started (+1) or stopped (-1) drawing to the front buffer
+	// itself, which app_server then can't report to the driver.
+			void				FrontBufferWritersChanged(int32 delta);
 
 			const ::VirtualScreen& VirtualScreen() const
 									{ return fVirtualScreen; }
@@ -298,6 +305,16 @@ private:
 			WindowList&			_Windows(int32 index);
 
 			void				_FlushPendingColors();
+			void				_NotifyColorChanges(const BMessage& colors,
+									const bool* changed);
+			bool				_ApplyPaletteLocked(
+									LockedDesktopSettings& settings,
+									bool dark, rgb_color accent,
+									BMessage& colors,
+									ArrayDeleter<bool>& changed,
+									bool trackChanged);
+			void				_ApplyInitialAutoAppearance();
+			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();
 			void				_GetLooperName(char* name, size_t size);
@@ -377,6 +394,8 @@ private:
 			MultiLocker			fScreenLock;
 			BLocker				fDirectScreenLock;
 			team_id				fDirectScreenTeam;
+			int32				fFrontBufferWriters;
+			BLocker				fDamageReportingLock;
 			int32				fCurrentWorkspace;
 			int32				fPreviousWorkspace;
 

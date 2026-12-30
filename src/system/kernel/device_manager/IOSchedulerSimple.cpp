@@ -484,7 +484,7 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 				continue;
 			}
 
-			off_t bandwidth = operation->Length();
+			off_t bandwidth = _OperationBandwidth(operation);
 			quantum -= bandwidth;
 			usedBandwidth += bandwidth;
 
@@ -514,7 +514,7 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 			return true;
 		}
 
-		off_t bandwidth = operation->Length();
+		off_t bandwidth = _OperationBandwidth(operation);
 		quantum -= bandwidth;
 		usedBandwidth += bandwidth;
 
@@ -523,6 +523,21 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 	}
 
 	return true;
+}
+
+
+/*!	What \a operation takes of its owner's quantum and of the iteration: its
+	length, but no less than what a command costs by itself. A command has a
+	fixed cost on every device, so an owner of many small operations (the page
+	writer with a fragmented file, a page per extent) would otherwise keep a
+	slow device for a hundred commands and more per turn.
+	Computed rather than kept in a field: drivers allocate the scheduler, and
+	its size stays what they were built with.
+*/
+off_t
+IOSchedulerSimple::_OperationBandwidth(IOOperation* operation) const
+{
+	return max_c((off_t)operation->Length(), fMinOwnerBandwidth / 8);
 }
 
 
@@ -582,6 +597,152 @@ IOSchedulerSimple::_CheckAndBlockWrites(IOOperationList& operations, IOOperation
 	}
 
 	return true;
+}
+
+
+/*!	Moves the operations that wait in the active owners' lists for their
+	next phase (or for a write block to go) into \a operations, as far as
+	no write block holds them back. They already have their DMA buffers.
+	Returns how many were moved.
+*/
+int32
+IOSchedulerSimple::_AddParkedOperations(IOOperationList& operations)
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	int32 count = 0;
+	IOOperationList blocked;
+	for (RequestOwnerList::Iterator it = fActiveRequestOwners.GetIterator();
+			RequestOwner* owner = it.Next();) {
+		while (IOOperation* operation = owner->operations.RemoveHead()) {
+			if (!_CheckAndBlockWrites(operations, operation)) {
+				blocked.Add(operation);
+				continue;
+			}
+			operations.Add(operation);
+			count++;
+		}
+		owner->operations.TakeFrom(&blocked);
+	}
+	return count;
+}
+
+
+static const int64 kStallIterations = 1000;
+static const bigtime_t kStallReportInterval = 10000000;
+
+
+/*!	The scheduler's iterations in a row that started no operation. (Kept by
+	_Scheduler() rather than in the class: drivers allocate the scheduler, and
+	its size stays what they were built with.)
+*/
+struct IOSchedulerSimple::Stall {
+	int64		iterations;
+	bigtime_t	start;
+	bigtime_t	lastReport;
+
+	Stall() : iterations(0), start(0), lastReport(0) {}
+};
+
+
+/*!	Counts an iteration that started nothing. Returns whether the scheduler
+	should pause before the next one: from the kStallIterations' empty
+	iteration in a row on, when the state is also logged (and every
+	kStallReportInterval after that while it lasts).
+*/
+bool
+IOSchedulerSimple::_NoProgress(Stall& stall, bool resourcesAvailable,
+	const RequestOwner* marker)
+{
+	ASSERT_LOCKED_MUTEX(&fLock);
+
+	if (++stall.iterations < kStallIterations)
+		return false;
+
+	bigtime_t now = system_time();
+	if (stall.iterations == kStallIterations) {
+		stall.start = now;
+		stall.lastReport = now;
+		_DumpStall(stall, resourcesAvailable, marker);
+	} else if (now - stall.lastReport >= kStallReportInterval) {
+		stall.lastReport = now;
+		dprintf("I/O scheduler %s %" B_PRId32 ": still no operation after %"
+			B_PRId64 " iterations (%" B_PRId64 " s)\n", Name(), ID(),
+			stall.iterations, (now - stall.start) / 1000000);
+		_DumpStall(stall, resourcesAvailable, marker);
+	}
+	return true;
+}
+
+
+void
+IOSchedulerSimple::_DumpStall(const Stall& stall, bool resourcesAvailable,
+	const RequestOwner* marker)
+{
+	int32 owners = 0;
+	for (RequestOwnerList::Iterator it = fActiveRequestOwners.GetIterator();
+			RequestOwner* owner = it.Next();) {
+		if (owner != marker)
+			owners++;
+	}
+	uint32 freeBuffers = 0, freeBounceBuffers = 0;
+	if (fDMAResource != NULL)
+		fDMAResource->GetFreeBufferCounts(freeBuffers, freeBounceBuffers);
+
+	uint32 buffers = fDMAResource != NULL ? fDMAResource->BufferCount() : 0;
+	uint32 bounceBuffers = fDMAResource != NULL
+		? fDMAResource->BounceBufferCount() : 0;
+	// Init() allocates one operation per DMA buffer, or 16 without them.
+	uint32 operationTotal = fDMAResource != NULL ? buffers : 16;
+
+	dprintf("I/O scheduler %s %" B_PRId32 ": %" B_PRId64 " iterations in a "
+		"row started no operation (resources %s): %" B_PRId32 " active "
+		"owners, operations %" B_PRId32 " of %" B_PRIu32 " free, DMA buffers %"
+		B_PRIu32 " of %" B_PRIu32 ", bounce buffers %" B_PRIu32 " of %"
+		B_PRIu32 ", %" B_PRId32 " write blocks, %" B_PRId32 " pending\n",
+		Name(), ID(), stall.iterations,
+		resourcesAvailable ? "available" : "used up", owners,
+		fUnusedOperations.Count(), operationTotal, freeBuffers, buffers,
+		freeBounceBuffers, bounceBuffers, fWriteBlocks.Count(),
+		fPendingOperations);
+
+	int32 shown = 0;
+	for (RequestOwnerList::Iterator it = fActiveRequestOwners.GetIterator();
+			RequestOwner* owner = it.Next();) {
+		if (owner == marker)
+			continue;
+		if (shown++ == 8) {
+			dprintf("  ...\n");
+			break;
+		}
+		IORequest* request = owner->requests.Head();
+		IOOperation* operation = owner->operations.Head();
+		dprintf("  owner thread %" B_PRId32 " team %" B_PRId32 ": %" B_PRId32
+			" requests, %" B_PRId32 " prepared, %" B_PRId32 " waiting "
+			"operations\n", owner->thread, owner->team,
+			owner->requests.Count(), owner->completed_requests.Count(),
+			owner->operations.Count());
+		if (request != NULL) {
+			dprintf("    request %p: %s %" B_PRIdOFF " + %" B_PRIuGENADDR
+				", %" B_PRIuGENADDR " left, status %#" B_PRIx32 ", %s\n",
+				request, request->IsWrite() ? "write" : "read",
+				request->Offset(), request->Length(),
+				request->RemainingBytes(), request->Status(),
+				request->Buffer()->IsVirtual() ? "virtual" : "physical");
+		}
+		if (operation != NULL) {
+			dprintf("    operation %p: %s %" B_PRIdOFF " + %" B_PRIuGENADDR
+				", partial %d/%d, status %#" B_PRIx32 "\n", operation,
+				operation->IsWrite() ? "write" : "read", operation->Offset(),
+				operation->Length(), operation->HasPartialBegin(),
+				operation->HasPartialEnd(), operation->Status());
+		}
+	}
+	for (WriteBlockList::Iterator it = fWriteBlocks.GetIterator();
+			WriteBlock* block = it.Next();) {
+		dprintf("  write block %" B_PRIdOFF " to %" B_PRIdOFF " of operation "
+			"%p\n", block->begin, block->end, block->operation);
+	}
 }
 
 
@@ -720,9 +881,14 @@ IOSchedulerSimple::_Scheduler()
 	}
 
 	off_t lastOffset = 0;
+	Stall stall;
 
 	RequestOwner* owner = NULL;
 	off_t quantum = 0;
+	RequestOwner* turnOwner = NULL;
+		// The owner the last iteration stopped at with part of its quantum
+		// left; it sits right behind the marker. Only ever compared: the
+		// owner may be gone by the time the lock is held again.
 
 	while (!fTerminating) {
 //dprintf("IOSchedulerSimple::_Scheduler(): next iteration: request owner: %p, quantum: %lld\n", owner, quantum);
@@ -735,8 +901,26 @@ IOSchedulerSimple::_Scheduler()
 		off_t iterationBandwidth = fIterationBandwidth;
 
 		if (owner == NULL) {
-			owner = fActiveRequestOwners.GetPrevious(&marker);
-			quantum = 0;
+			// Go on where the last iteration stopped: with the owner behind
+			// the marker and what is left of its quantum, if it is still
+			// that owner. Giving it a new quantum with every iteration, as
+			// this did before, means that the turn never passes on while the
+			// owner has something queued whenever an iteration starts. With a
+			// device that takes one operation per iteration (usb_disk has a
+			// single DMA buffer) that is all a busy owner needs: the page
+			// writer, with two runs in flight, kept the disk for as long as
+			// pages were being modified, and the block cache's writer and the
+			// journal (and with them every fsync() and every change of a
+			// directory) waited for it to pause (airos-works/haiku#152).
+			RequestOwner* next = fActiveRequestOwners.GetNext(&marker);
+			if (turnOwner != NULL && next == turnOwner
+				&& quantum >= (off_t)fBlockSize) {
+				owner = next;
+			} else {
+				owner = fActiveRequestOwners.GetPrevious(&marker);
+				quantum = 0;
+			}
+			turnOwner = NULL;
 			fActiveRequestOwners.Remove(&marker);
 		}
 
@@ -747,10 +931,18 @@ IOSchedulerSimple::_Scheduler()
 			}
 		}
 
+		// An iteration takes operations from the active owners in turn, a
+		// quantum each, until its bandwidth is used up, the operations or DMA
+		// buffers run out, or no owner has anything left to add.
+		const int32 activeOwnerCount = fActiveRequestOwners.Count();
+		int32 ownersWithoutWork = 0;
+			// the owners in a row that had nothing (more) to add
+
 		while (resourcesAvailable && iterationBandwidth >= (off_t)fBlockSize) {
 //dprintf("IOSchedulerSimple::_Scheduler(): request owner: %p (thread %ld)\n",
 //owner, owner->thread);
 			// Prepare operations for the owner.
+			const int32 previousOperationCount = operationCount;
 
 			// There might still be unfinished ones.
 			while (IOOperation* operation = owner->operations.RemoveHead()) {
@@ -763,7 +955,7 @@ IOSchedulerSimple::_Scheduler()
 
 				operations.Add(operation);
 				operationCount++;
-				off_t bandwidth = operation->Length();
+				off_t bandwidth = _OperationBandwidth(operation);
 				quantum -= bandwidth;
 				iterationBandwidth -= bandwidth;
 
@@ -780,9 +972,9 @@ IOSchedulerSimple::_Scheduler()
 					&& iterationBandwidth >= (off_t)fBlockSize) {
 				IORequest* request = owner->requests.Head();
 				if (request == NULL) {
-					resourcesAvailable = false;
-if (operationCount == 0)
-panic("no more requests for owner %p (thread %" B_PRId32 ")", owner, owner->thread);
+					// All this owner has for now: on to the next one. (This
+					// ended the iteration, and the next one started with
+					// the same owner again.)
 					break;
 				}
 
@@ -800,20 +992,74 @@ panic("no more requests for owner %p (thread %" B_PRId32 ")", owner, owner->thre
 				}
 			}
 
+			if (!resourcesAvailable) {
+				// This owner goes on in the next iteration.
+				break;
+			}
+
+			if (operationCount != previousOperationCount) {
+				ownersWithoutWork = 0;
+			} else if (++ownersWithoutWork >= activeOwnerCount) {
+				// once around the owners, and nobody had anything to add
+				if (operationCount == 0) {
+					panic("IOSchedulerSimple: no requests for any of the %"
+						B_PRId32 " active owners (owner %p, thread %" B_PRId32
+						")", activeOwnerCount, owner, owner->thread);
+				}
+				break;
+			}
+
 			// Get the next owner.
-			if (resourcesAvailable)
-				_NextActiveRequestOwner(owner, quantum);
+			if (!_NextActiveRequestOwner(owner, quantum))
+				break;
+		}
+
+		if (operationCount == 0 && !resourcesAvailable) {
+			// Every operation or DMA buffer is held by an operation that
+			// waits in its owner's list: one that writes part of a block
+			// and has read the block in its first phase, or one held back
+			// by such a write (a 512 byte write to a disk with 4 KiB blocks:
+			// BFS's superblock). Those can run, they need nothing new, but
+			// their owners may not get a turn: the next iteration starts
+			// with this owner again, which finds nothing free again. With
+			// a single DMA buffer (apple_nvme, usb_disk) that was a loop
+			// without end: the scheduler thread spun, and every request of
+			// the device waited (airos-works/haiku#269).
+			operationCount = _AddParkedOperations(operations);
 		}
 
 		// Since we're going to drop the lock, we have to use the marker to
-		// keep track of where we are in the ActiveRequestOwners list.
+		// keep track of where we are in the ActiveRequestOwners list: in
+		// front of the owner whose turn it still is, or behind the one whose
+		// quantum is used up.
 		if (owner != NULL) {
-			fActiveRequestOwners.InsertBefore(owner, &marker);
+			if (quantum >= (off_t)fBlockSize) {
+				fActiveRequestOwners.InsertBefore(owner, &marker);
+				turnOwner = owner;
+			} else
+				fActiveRequestOwners.InsertAfter(owner, &marker);
 			owner = NULL;
 		}
 
-		if (operations.IsEmpty())
+		if (operations.IsEmpty()) {
+			// Nothing could be started, and nothing is in flight that would
+			// free anything: a state no later iteration gets out of by
+			// itself. Say so, and do not spin while it lasts.
+			if (_NoProgress(stall, resourcesAvailable, &marker)) {
+				locker.Unlock();
+				snooze(10000);
+			}
 			continue;
+		}
+		if (stall.iterations != 0) {
+			if (stall.start != 0) {
+				dprintf("I/O scheduler %s %" B_PRId32 ": going on after %"
+					B_PRId64 " iterations (%" B_PRId64 " ms) without an "
+					"operation\n", Name(), ID(), stall.iterations,
+					(system_time() - stall.start) / 1000);
+			}
+			stall = Stall();
+		}
 
 		fPendingOperations = operationCount;
 

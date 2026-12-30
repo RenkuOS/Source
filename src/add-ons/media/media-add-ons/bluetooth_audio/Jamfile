@@ -1,0 +1,30 @@
+SubDir HAIKU_TOP src add-ons media media-add-ons bluetooth_audio ;
+
+UsePrivateHeaders bluetooth ;
+
+SubDirC++Flags -D__STDC_CONSTANT_MACROS ;
+
+local sources =
+	A2dpStream.cpp
+	;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		UseBuildFeatureHeaders ffmpeg ;
+		Includes [ FGristFiles $(sources) ]
+			: [ BuildFeatureAttribute ffmpeg : headers ] ;
+
+		# gcc2 builds with -I-, so the FFmpeg headers only find their
+		# neighbours through these
+		local ffmpegHeaders = [ BuildFeatureAttribute ffmpeg : headers : path ] ;
+		UseHeaders $(ffmpegHeaders) ;
+		UseHeaders [ FDirName $(ffmpegHeaders) libavcodec ] ;
+		UseHeaders [ FDirName $(ffmpegHeaders) libavutil ] ;
+
+		# the media add-on that uses it comes next
+		StaticLibrary [ MultiArchDefaultGristFiles libbluetooth_a2dp.a ] :
+			$(sources)
+		;
+	}
+}

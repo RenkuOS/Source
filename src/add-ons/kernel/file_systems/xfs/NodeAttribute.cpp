@@ -14,6 +14,7 @@ NodeAttribute::NodeAttribute(Inode* inode)
 	:
 	fInode(inode),
 	fName(NULL),
+	fMap(NULL),
 	fLeafBuffer(NULL),
 	fNodeBuffer(NULL)
 {
@@ -208,53 +209,10 @@ NodeAttribute::Read(attr_cookie* cookie, off_t pos, uint8* buffer, size_t* lengt
 	if (status != B_OK)
 		return status;
 
-	uint32 lengthToRead = 0;
+	if (fLocalEntry != NULL)
+		return xfs_attr_read_local(fLocalEntry, pos, buffer, length);
 
-	if (fLocalEntry != NULL) {
-		uint16 valuelen = B_BENDIAN_TO_HOST_INT16(fLocalEntry->valuelen);
-		if (pos + *length > valuelen)
-			lengthToRead = valuelen - pos;
-		else
-			lengthToRead = *length;
-
-		char* ptrToOffset = (char*) fLocalEntry + sizeof(uint16)
-		+ sizeof(uint8) + fLocalEntry->namelen;
-
-		if (user_memcpy(buffer, ptrToOffset, lengthToRead) != B_OK)
-			return B_BAD_ADDRESS;
-
-		*length = lengthToRead;
-
-		return B_OK;
-	} else {
-		uint32 valuelen = B_BENDIAN_TO_HOST_INT32(fRemoteEntry->valuelen);
-		if (pos + *length > valuelen)
-			lengthToRead = valuelen - pos;
-		else
-			lengthToRead = *length;
-
-		// For remote value blocks, value is stored in seperate file system block
-		uint32 blkno = B_BENDIAN_TO_HOST_INT32(fRemoteEntry->valueblk);
-
-		xfs_daddr_t readPos =
-			fInode->FileSystemBlockToAddr(blkno);
-
-		if (fInode->Version() == 3)
-			pos += sizeof(AttrRemoteHeader);
-
-		readPos += pos;
-
-		// TODO : Implement remote header checks for V5 file system
-		if (read_pos(fInode->GetVolume()->Device(), readPos, buffer, lengthToRead)
-			!= lengthToRead) {
-			ERROR("Extent::FillBlockBuffer(): IO Error");
-			return B_IO_ERROR;
-		}
-
-		*length = lengthToRead;
-
-		return B_OK;
-	}
+	return xfs_attr_read_remote(fInode, fRemoteEntry, pos, buffer, length);
 }
 
 
@@ -264,11 +222,19 @@ NodeAttribute::GetNext(char* name, size_t* nameLength)
 	TRACE("NodeAttribute::GetNext\n");
 
 	NodeHeader* node = NodeHeader::Create(fInode, fNodeBuffer);
+	if (node == NULL)
+		return B_NO_MEMORY;
 	NodeEntry* firstNodeEntry = (NodeEntry*)(fNodeBuffer + NodeHeader::Size(fInode));
 
 	int totalNodeEntries = node->Count();
 
 	delete node;
+
+	if ((uint32)totalNodeEntries
+			> (fInode->BlockSize() - NodeHeader::Size(fInode))
+				/ sizeof(NodeEntry)) {
+		return B_BAD_DATA;
+	}
 
 	for (int i = fLastNodeOffset; i < totalNodeEntries; i++) {
 
@@ -282,12 +248,16 @@ NodeAttribute::GetNext(char* name, size_t* nameLength)
 			TRACE("Logical block : %d", logicalBlock);
 			// Now calculate File system Block of This logical block
 			xfs_fsblock_t block = _LogicalToFileSystemBlock(logicalBlock);
-			_FillBuffer(fLeafBuffer, block);
+			status_t status = _FillBuffer(fLeafBuffer, block);
+			if (status != B_OK)
+				return status;
 			fNodeFlag = 1;
 			fLastEntryOffset = 0;
 		}
 
 		AttrLeafHeader* header  = AttrLeafHeader::Create(fInode, fLeafBuffer);
+		if (header == NULL)
+			return B_NO_MEMORY;
 		AttrLeafEntry* firstLeafEntry =
 			(AttrLeafEntry*)(fLeafBuffer + AttrLeafHeader::Size(fInode));
 
@@ -295,31 +265,21 @@ NodeAttribute::GetNext(char* name, size_t* nameLength)
 
 		delete header;
 
+		if (!xfs_attr_leaf_count_valid(fInode, totalEntries))
+			return B_BAD_DATA;
+
 		for (int j = fLastEntryOffset; j < totalEntries; j++) {
 
 			AttrLeafEntry* entry = (AttrLeafEntry*)(
 				(char*)firstLeafEntry + j * sizeof(AttrLeafEntry));
 
-			uint32 offset = B_BENDIAN_TO_HOST_INT16(entry->nameidx);
-			TRACE("offset:(%" B_PRIu16 ")\n", offset);
-			fLastEntryOffset = j + 1;
+			status_t status = xfs_attr_leaf_get_name(fInode, fLeafBuffer,
+				entry, name, nameLength);
+			if (status != B_OK)
+				return status;
 
-			// First check if its local or remote value
-			if (entry->flags & XFS_ATTR_LOCAL) {
-				AttrLeafNameLocal* local  = (AttrLeafNameLocal*)(fLeafBuffer + offset);
-				memcpy(name, local->nameval, local->namelen);
-				name[local->namelen] = '\0';
-				*nameLength = local->namelen + 1;
-				TRACE("Entry found name : %s, namelength : %ld", name, *nameLength);
-				return B_OK;
-			} else {
-				AttrLeafNameRemote* remote  = (AttrLeafNameRemote*)(fLeafBuffer + offset);
-				memcpy(name, remote->name, remote->namelen);
-				name[remote->namelen] = '\0';
-				*nameLength = remote->namelen + 1;
-				TRACE("Entry found name : %s, namelength : %ld", name, *nameLength);
-				return B_OK;
-			}
+			fLastEntryOffset = j + 1;
+			return B_OK;
 		}
 
 		// we are now at next nodeEntry initialize it as 0
@@ -339,6 +299,8 @@ NodeAttribute::Lookup(const char* name, size_t* nameLength)
 
 	// first we need to find leaf block which might contain our entry
 	NodeHeader* node = NodeHeader::Create(fInode, fNodeBuffer);
+	if (node == NULL)
+		return B_NO_MEMORY;
 	NodeEntry* nodeEntry = (NodeEntry*)(fNodeBuffer + NodeHeader::Size(fInode));
 
 	int TotalNodeEntries = node->Count();
@@ -347,6 +309,14 @@ NodeAttribute::Lookup(const char* name, size_t* nameLength)
 
 	delete node;
 
+	if (TotalNodeEntries == 0)
+		return B_ENTRY_NOT_FOUND;
+	if ((uint32)TotalNodeEntries
+			> (fInode->BlockSize() - NodeHeader::Size(fInode))
+				/ sizeof(NodeEntry)) {
+		return B_BAD_DATA;
+	}
+
 	hashLowerBound<NodeEntry>(nodeEntry, left, right, hashValueOfRequest);
 
 	// We found our potential leaf block, now read leaf buffer
@@ -354,9 +324,13 @@ NodeAttribute::Lookup(const char* name, size_t* nameLength)
 	uint32 logicalBlock = B_BENDIAN_TO_HOST_INT32(nodeEntry[left].before);
 	// Now calculate File system Block of This logical block
 	xfs_fsblock_t block = _LogicalToFileSystemBlock(logicalBlock);
-	_FillBuffer(fLeafBuffer, block);
+	status_t status = _FillBuffer(fLeafBuffer, block);
+	if (status != B_OK)
+		return status;
 
 	AttrLeafHeader* header = AttrLeafHeader::Create(fInode, fLeafBuffer);
+	if (header == NULL)
+		return B_NO_MEMORY;
 	AttrLeafEntry* entry = (AttrLeafEntry*)(fLeafBuffer + AttrLeafHeader::Size(fInode));
 
 	int numberOfLeafEntries = header->Count();
@@ -364,6 +338,9 @@ NodeAttribute::Lookup(const char* name, size_t* nameLength)
 	right = numberOfLeafEntries - 1;
 
 	delete header;
+
+	if (!xfs_attr_leaf_count_valid(fInode, numberOfLeafEntries))
+		return B_BAD_DATA;
 
 	hashLowerBound<AttrLeafEntry>(entry, left, right, hashValueOfRequest);
 
@@ -373,6 +350,10 @@ NodeAttribute::Lookup(const char* name, size_t* nameLength)
 
 		uint32 offset = B_BENDIAN_TO_HOST_INT16(entry[left].nameidx);
 		TRACE("offset:(%" B_PRIu16 ")\n", offset);
+		if (!xfs_attr_leaf_name_valid(fInode, fLeafBuffer, offset,
+				(entry[left].flags & XFS_ATTR_LOCAL) != 0)) {
+			return B_BAD_DATA;
+		}
 
 		// First check if its local or remote value
 		if (entry[left].flags & XFS_ATTR_LOCAL) {

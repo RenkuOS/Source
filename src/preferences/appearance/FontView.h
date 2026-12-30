@@ -17,6 +17,7 @@
 
 
 class BMessageRunner;
+class BSlider;
 class FontSelectionView;
 
 
@@ -39,6 +40,13 @@ public:
 
 
 private:
+			void				_UpdateLabelColumn();
+			void				_SetScale(int32 percent);
+			void				_UpdateScaleLabel();
+
+			BSlider*			fScaleSlider;
+			int32				fSavedScale;
+
 			FontSelectionView*	fPlainView;
 			FontSelectionView*	fBoldView;
 			FontSelectionView*	fFixedView;

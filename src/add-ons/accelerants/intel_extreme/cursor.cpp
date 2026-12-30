@@ -13,11 +13,29 @@
 #include <string.h>
 
 
-//! Alder Lake mirrors the cursor on pipe B (TGL_CURSOR_OFFSETS: pipe B at +0x1000)
+static bool
+vlv_pipe_b_runs()
+{
+	return gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)
+		&& (read32(INTEL_DISPLAY_B_PIPE_CONTROL) & INTEL_PIPE_ENABLED) != 0;
+}
+
+
+//! Alder Lake mirrors the cursor on pipe B (TGL_CURSOR_OFFSETS: pipe B at +0x1000), Valleyview
+//! while a monitor runs on pipe B (Linux CURSOR_B_OFFSET: +0x40)
 static uint32
 cursor_pipe_count()
 {
-	return gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ALD) ? 2 : 1;
+	return gInfo->shared_info->device_type.InGroup(INTEL_GROUP_ALD)
+		|| vlv_pipe_b_runs() ? 2 : 1;
+}
+
+
+static uint32
+cursor_offset(uint32 pipe)
+{
+	return pipe * (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)
+		? 0x40 : INTEL_DISPLAY_OFFSET);
 }
 
 
@@ -25,7 +43,7 @@ static void
 write_cursor_register(uint32 reg, uint32 value)
 {
 	for (uint32 pipe = 0; pipe < cursor_pipe_count(); pipe++)
-		write32(reg + pipe * INTEL_DISPLAY_OFFSET, value);
+		write32(reg + cursor_offset(pipe), value);
 }
 
 
@@ -68,7 +86,9 @@ intel_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 
 	write_cursor_register(INTEL_CURSOR_CONTROL,
 		CURSOR_ENABLED | gInfo->shared_info->cursor_format);
-	write_cursor_register(INTEL_CURSOR_SIZE, height << 12 | width);
+	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV))
+		write_cursor_register(INTEL_CURSOR_SIZE, height << 12 | width);
+			// Valleyview has no CURSIZE (Linux i915_reg.h)
 
 	write_cursor_register(INTEL_CURSOR_BASE,
 		(uint32)gInfo->shared_info->physical_graphics_memory
@@ -100,6 +120,20 @@ intel_set_cursor_shape(uint16 width, uint16 height, uint16 hotX, uint16 hotY,
 }
 
 
+/*!	Valleyview: gives pipe B the cursor of pipe A while pipe B runs, and
+	turns it off otherwise (a plane needs a running pipe).
+*/
+void
+vlv_update_cursor_b()
+{
+	const uint32 offset = cursor_offset(1);
+	write32(INTEL_CURSOR_CONTROL + offset,
+		vlv_pipe_b_runs() ? read32(INTEL_CURSOR_CONTROL) : 0);
+	write32(INTEL_CURSOR_POSITION + offset, read32(INTEL_CURSOR_POSITION));
+	write32(INTEL_CURSOR_BASE + offset, read32(INTEL_CURSOR_BASE));
+}
+
+
 void
 intel_move_cursor(uint16 _x, uint16 _y)
 {
@@ -114,7 +148,7 @@ intel_move_cursor(uint16 _x, uint16 _y)
 		if (y < 0)
 			y = -y | CURSOR_POSITION_NEGATIVE;
 
-		const uint32 offset = pipe * INTEL_DISPLAY_OFFSET;
+		const uint32 offset = cursor_offset(pipe);
 		write32(INTEL_CURSOR_POSITION + offset, (y << 16) | x);
 		if (cursor_pipe_count() > 1) {
 			// CURBASE arms the position update (Linux i9xx_cursor_update_arm())

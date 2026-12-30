@@ -500,6 +500,33 @@ BBitmap::IsValid() const
 }
 
 
+/*!	Returns the client's address of an overlay buffer: a clone of the
+	buffer's area when app_server gives one, as the buffer address in the
+	client data is only valid in app_server.
+*/
+static uint8*
+overlay_bits(overlay_client_data* data)
+{
+	if (data->buffer == NULL || data->area < 0)
+		return data->buffer;
+
+	if (data->client_source != data->area) {
+		if (data->client_area >= 0)
+			delete_area(data->client_area);
+		// cloneable: media nodes pass it on as a buffer (VideoConsumer)
+		data->client_area = clone_area("overlay bitmap",
+			(void**)&data->client_base, B_ANY_ADDRESS,
+			B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA, data->area);
+		if (data->client_area < 0) {
+			data->client_source = -1;
+			return NULL;
+		}
+		data->client_source = data->area;
+	}
+	return data->client_base + data->offset;
+}
+
+
 /*!	\brief Locks the bitmap bits so that they cannot be relocated.
 
 	This is currently only used for overlay bitmaps - whenever you
@@ -574,7 +601,7 @@ BBitmap::Bits() const
 
 	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
 		overlay_client_data* data = (overlay_client_data*)fBasePointer;
-		return data->buffer;
+		return overlay_bits(data);
 	}
 
 	return (void*)fBasePointer;
@@ -1273,6 +1300,13 @@ BBitmap::_CleanUp()
 	if ((fFlags & B_BITMAP_NO_SERVER_LINK) != 0) {
 		free(fBasePointer);
 	} else if (fServerToken != -1) {
+		if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
+			overlay_client_data* data = (overlay_client_data*)fBasePointer;
+			if (data->client_area >= 0)
+				delete_area(data->client_area);
+			data->client_area = -1;
+		}
+
 		BPrivate::AppServerLink link;
 		// AS_DELETE_BITMAP:
 		// Attached Data:

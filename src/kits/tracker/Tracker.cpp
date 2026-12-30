@@ -192,6 +192,24 @@ InitIconPreloader()
 	atomic_add(&lock, -1);
 }
 
+
+void
+StopIconPreloader()
+{
+	NodePreloader* preloader = gPreloader;
+	if (preloader == NULL)
+		return;
+
+	gPreloader = NULL;
+	BLooper* looper = preloader->Looper();
+	if (looper != NULL && looper->Lock()) {
+		looper->RemoveHandler(preloader);
+		looper->Unlock();
+	}
+	delete preloader;
+		// waits for the preloader's thread to finish
+}
+
 }	// namespace BPrivate
 
 

@@ -17,6 +17,12 @@ using BPrivate::Storage::Mime::DatabaseLocation;
 static int file_ascmagic(DatabaseLocation* databaseLocation,
 	const unsigned char *buf, size_t nbytes, BMimeType* mimeType);
 
+// The most bytes looked at. The buffer can come from any application
+// through BMimeType::GuessMimeType(), and file_ascmagic() allocates about
+// nine times its size; a file is never sniffed past about this much
+// either.
+static const int32 kMaxBufferSize = 64 * 1024;
+
 
 namespace BPrivate {
 namespace Storage {
@@ -55,6 +61,9 @@ float
 TextSnifferAddon::GuessMimeType(BFile* file, const void* buffer, int32 length,
 	BMimeType* type)
 {
+	if (length > kMaxBufferSize)
+		length = kMaxBufferSize;
+
 	if (file_ascmagic(fDatabaseLocation, (const unsigned char*)buffer, length,
 			type)) {
 		// If the buffer is very short, we return a lower priority. Maybe
@@ -149,7 +158,7 @@ file_ascmagic(DatabaseLocation* databaseLocation, const unsigned char *buf,
 	my_unichar *ubuf = NULL;	
 	size_t ulen;
 	struct names *p;
-	int rv = -1;
+	int rv = 0;
 
 	const char *code = NULL;
 	const char *code_mime = NULL;
@@ -227,6 +236,9 @@ file_ascmagic(DatabaseLocation* databaseLocation, const unsigned char *buf,
 		goto done;
 	}
 
+	// The troff check below reads until it finds a non-space character.
+	ubuf[ulen] = 0;
+
 	/*
 	 * for troff, look for . + letter + letter or .\";
 	 * this must be done to disambiguate tar archives' ./file
@@ -277,7 +289,7 @@ file_ascmagic(DatabaseLocation* databaseLocation, const unsigned char *buf,
 		/*
 		 * find the next whitespace
 		 */
-		for (end = i + 1; end < nbytes; end++)
+		for (end = i + 1; end < ulen; end++)
 			if (ISSPC(ubuf[end]))
 				break;
 

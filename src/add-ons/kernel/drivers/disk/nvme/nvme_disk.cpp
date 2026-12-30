@@ -220,6 +220,34 @@ set_controller_features(nvme_disk_driver_info* info)
 }
 
 
+/*!	Switches off the power saving of the controller's PCIe link (ASPM, and
+	stopping the reference clock), which the firmware may have switched on.
+	The link enters L1 only when the device asks for it, so that it is enough
+	to do this on the device's side.
+*/
+static void
+disable_link_power_saving(pci_device_module_info* pci, pci_device* device)
+{
+	const uint8 kLinkControlOffset = 0x10;
+	const uint16 kASPMMask = 0x0003;
+	const uint16 kEnableClockPowerManagement = 0x0100;
+
+	uint8 offset;
+	if (pci->find_pci_capability(device, PCI_cap_id_pcie, &offset) != B_OK)
+		return;
+	offset += kLinkControlOffset;
+
+	uint16 control = pci->read_pci_config(device, offset, 2);
+	if ((control & (kASPMMask | kEnableClockPowerManagement)) == 0)
+		return;
+
+	pci->write_pci_config(device, offset, 2,
+		control & ~(kASPMMask | kEnableClockPowerManagement));
+	TRACE_ALWAYS("PCIe link power saving disabled for this controller (quirk,"
+		" link control was %#x)\n", control);
+}
+
+
 static status_t
 nvme_disk_init_device(void* _info, void** _cookie)
 {
@@ -260,6 +288,9 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		TRACE_ERROR("failed to open the controller!\n");
 		return B_ERROR;
 	}
+
+	if ((info->ctrlr->quirks & NVME_QUIRK_NO_ASPM) != 0)
+		disable_link_power_saving(pci, pcidev);
 
 	struct nvme_ctrlr_stat* cstat = (struct nvme_ctrlr_stat*)malloc(sizeof(struct nvme_ctrlr_stat));
 	if (cstat == NULL)
@@ -652,8 +683,10 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			return;
 
 		if (info->polling > 0) {
-			entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
-				(1 << timeouts) * 1000));
+			if (entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
+					(1 << timeouts) * 1000)) != B_OK) {
+				nvme_ctrlr_flush_posted_writes(info->ctrlr);
+			}
 			if (timeouts < 12)
 				timeouts++;
 		} else if (entry.Wait(B_RELATIVE_TIMEOUT, 5 * 1000 * 1000) != B_OK) {
@@ -663,6 +696,11 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			// generate interrupts at all.
 
 			TRACE_ERROR("timed out waiting for interrupt!\n");
+
+			// The completion may only be held up on its way to memory, see
+			// nvme_ctrlr_flush_posted_writes(). It can still take a moment
+			// to arrive then; the polling below finds it.
+			nvme_ctrlr_flush_posted_writes(info->ctrlr);
 
 			info->polling++;
 			if (info->polling > 0) {

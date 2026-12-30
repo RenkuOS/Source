@@ -36,6 +36,10 @@ status_t __flatten_process_args(const char* const* args, int32 argCount,
 thread_id __load_image_at_path(const char* path, int32 argCount,
 			const char **args, const char **environ);
 void _call_atexit_hooks_for_range(addr_t start, addr_t size);
+void _thread_atexit_hooks_for_each_dso(
+			void (*callback)(void* dsoHandle, void* cookie), void* cookie);
+void _thread_call_atexit_hooks(void);
+void __thread_atexit_after_fork_child(void);
 void __init_env(const struct user_space_program_args *args);
 void __env_before_fork(void);
 void __env_after_fork_child(void);

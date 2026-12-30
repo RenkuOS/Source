@@ -48,6 +48,14 @@ _IMPEXP_TRACKER
 #endif
 void InitIconPreloader();
 
+#ifdef _IMPEXP_TRACKER
+_IMPEXP_TRACKER
+#endif
+void StopIconPreloader();
+	// stops the preloader InitIconPreloader() started, waiting for its
+	// thread: an application that quits with it still running has its
+	// libraries' static objects destroyed under it
+
 // commands that may be issued to the tracker by other apps using messengers
 
 const uint32 kFindButton = 'Tfnd';

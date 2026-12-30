@@ -37,6 +37,8 @@ static const char* pefFile = "/tmp/testDir/pef";
 static const char* pefNoResFile = "/tmp/testDir/pef-no-res";
 static const char* emptyFile = "/tmp/testDir/empty-file";
 static const char* noResFile = "/tmp/testDir/no-res-file";
+static const char* rsTextFile = "/tmp/testDir/rs-text-file";
+static const char* rsText = "RSVP by Friday, please.";
 static const char* testFile1 = "/tmp/testDir/testFile1";
 static const char* testFile2 = "/tmp/testDir/testFile2";
 static const char* noSuchFile = "/tmp/testDir/no-such-file";
@@ -417,6 +419,7 @@ class ResourcesTest : public BasicTest {
 	CPPUNIT_TEST(ReadWrite_SetTo_pefNoResFile_ReturnsOk);
 	CPPUNIT_TEST(ReadWrite_SetTo_emptyFile_ReturnsOk);
 	CPPUNIT_TEST(ReadWrite_SetTo_noResFile_ReturnsIoError);
+	CPPUNIT_TEST(ReadWrite_SetTo_rsTextFile_ReturnsIoErrorKeepsFile);
 	CPPUNIT_TEST(ReadWriteClobber_SetTo_x86ResFile_ReturnsOk);
 	CPPUNIT_TEST(ReadWriteClobber_SetTo_ppcResFile_ReturnsOk);
 	CPPUNIT_TEST(ReadWriteClobber_SetTo_elfFile_ReturnsOk);
@@ -487,7 +490,8 @@ public:
 			+ " " + resourcesTestDir + "/" + ppcResName + " " + resourcesTestDir + "/" + elfName
 			+ " " + resourcesTestDir + "/" + elfNoResName + " " + resourcesTestDir + "/" + pefName
 			+ " " + resourcesTestDir + "/" + pefNoResName + " " + testDir + " ; touch " + emptyFile
-			+ " ; echo \"That's not a resource file.\" > " + noResFile);
+			+ " ; echo \"That's not a resource file.\" > " + noResFile
+			+ " ; echo \"" + rsText + "\" > " + rsTextFile);
 	}
 
 	void tearDown()
@@ -686,6 +690,28 @@ public:
 		BFile file(noResFile, B_READ_WRITE);
 		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
 		CPPUNIT_ASSERT(equals(resources.SetTo(&file, false), B_ERROR, B_IO_ERROR));
+	}
+
+	void ReadWrite_SetTo_rsTextFile_ReturnsIoErrorKeepsFile()
+	{
+		// A file that only starts like an x86 resource file ("RS") is not
+		// one: adding a resource must not overwrite it from byte 4 on.
+		BFile file(rsTextFile, B_READ_WRITE);
+		CPPUNIT_ASSERT_EQUAL(B_OK, file.InitCheck());
+		status_t error;
+		{
+			BResources resources;
+			error = resources.SetTo(&file, false);
+			if (error == B_OK) {
+				resources.AddResource(B_STRING_TYPE, 1, "x", 2);
+				resources.Sync();
+			}
+		}
+		char buffer[64];
+		ssize_t size = file.ReadAt(0, buffer, sizeof(buffer));
+		CPPUNIT_ASSERT_EQUAL((ssize_t)strlen(rsText) + 1, size);
+		CPPUNIT_ASSERT(memcmp(buffer, rsText, strlen(rsText)) == 0);
+		CPPUNIT_ASSERT(equals(error, B_ERROR, B_IO_ERROR));
 	}
 
 	void ReadWriteClobber_SetTo_x86ResFile_ReturnsOk()

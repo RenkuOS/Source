@@ -210,6 +210,7 @@ SLAACClient::_EnsureLinkLocal(BNetworkInterface& interface)
 	BNetworkInterfaceAddress address;
 	address.SetAddress(local);
 	address.SetMask(mask);
+	address.SetFlags(IFAF_AUTO_CONFIGURED);
 	return interface.AddAddress(address);
 }
 
@@ -790,6 +791,7 @@ SLAACClient::_ApplyPrefix(const in6_addr& rawPrefix, uint8 length, uint8 flags,
 	BNetworkInterfaceAddress slotAddress;
 	slotAddress.SetAddress(address);
 	slotAddress.SetMask(mask);
+	slotAddress.SetFlags(IFAF_AUTO_CONFIGURED);
 	status_t status = interface.AddAddress(slotAddress);
 	if (status != B_OK && status != B_FILE_EXISTS) {
 		syslog(LOG_ERR, "slaac %s: add %s failed: %s\n", Device(),

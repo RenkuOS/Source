@@ -49,6 +49,7 @@
 #include <posix/xsi_message_queue.h>
 #include <posix/xsi_semaphore.h>
 #include <real_time_clock.h>
+#include <s2idle.h>
 #include <sem.h>
 #include <smp.h>
 #include <stack_protector.h>
@@ -368,6 +369,7 @@ main2(void* /*unused*/)
 
 	TRACE("device_manager_init_post_modules\n");
 	device_manager_init_post_modules(&sKernelArgs);
+	s2idle_init();
 
 	boot_splash_set_stage(BOOT_SPLASH_STAGE_7_RUN_BOOT_SCRIPT);
 	boot_splash_uninit();

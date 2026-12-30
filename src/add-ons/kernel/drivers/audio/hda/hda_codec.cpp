@@ -11,6 +11,7 @@
 
 #include "driver.h"
 #include "hda_codec_defs.h"
+#include "hda_cs8409.h"
 
 
 #undef TRACE
@@ -40,6 +41,7 @@
 #define HDA_QUIRK_OVREF80	(1 << 12)
 #define HDA_QUIRK_OVREF100	(1 << 13)
 #define HDA_QUIRK_RECORD_GAIN	(1 << 14)
+#define HDA_QUIRK_STRICT_PINS	(1 << 15)
 #define HDA_QUIRK_IVREF (HDA_QUIRK_IVREF50 | HDA_QUIRK_IVREF80 \
 	| HDA_QUIRK_IVREF100)
 #define HDA_QUIRK_OVREF (HDA_QUIRK_OVREF50 | HDA_QUIRK_OVREF80 \
@@ -106,6 +108,8 @@ static const struct {
 	{ HDA_ALL, HDA_ALL, IDT_VENDORID, 0x76b2, HDA_QUIRK_GPIO0, 0},
 	{ HDA_ALL, HDA_ALL, PARALLELS_VENDORID, 0x0001,
 		HDA_QUIRK_RECORD_GAIN, 0},					// Parallels Desktop VM
+	{ HDA_ALL, HDA_ALL, REALTEK_VENDORID, 0x0257,
+		HDA_QUIRK_STRICT_PINS, 0},					// ALC257
 };
 
 
@@ -702,6 +706,19 @@ hda_widget_get_associations(hda_audio_group* audioGroup)
 }
 
 
+/*!	Returns whether \a widget is a pin the BIOS marks as not connected and
+	that must therefore not be driven. Only codecs with
+	HDA_QUIRK_STRICT_PINS skip such pins; others keep using them as before.
+*/
+static bool
+hda_widget_is_unused_pin(hda_audio_group* audioGroup, const hda_widget& widget)
+{
+	return (audioGroup->codec->quirks & HDA_QUIRK_STRICT_PINS) != 0
+		&& widget.type == WT_PIN_COMPLEX
+		&& CONF_DEFAULT_CONNECTIVITY(widget.d.pin.config) == PIN_CONN_NONE;
+}
+
+
 static uint32
 hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 	bool isOutput)
@@ -711,6 +728,14 @@ hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 		ctrl = PIN_ENABLE_HEAD_PHONE | PIN_ENABLE_OUTPUT;
 	else
 		ctrl = PIN_ENABLE_INPUT;
+
+	// The headphone amplifier is meant for headphone jacks only; speaker
+	// and line out pins are driven without it
+	if (isOutput && (audioGroup->codec->quirks & HDA_QUIRK_STRICT_PINS) != 0
+		&& CONF_DEFAULT_DEVICE(widget->d.pin.config)
+			!= PIN_DEV_HEAD_PHONE_OUT) {
+		ctrl = PIN_ENABLE_OUTPUT;
+	}
 
 	if (PIN_CAP_IS_VREF_CTRL_50_CAP(widget->d.pin.capabilities)
 		&& (audioGroup->codec->quirks & (isOutput ? HDA_QUIRK_OVREF50
@@ -732,6 +757,29 @@ hda_widget_prepare_pin_ctrl(hda_audio_group* audioGroup, hda_widget* widget,
 	}
 
 	return ctrl;
+}
+
+
+/*!	Changes the bits \a mask of coefficient \a index of a Realtek codec's
+	vendor widget (node 0x20) to \a value.
+*/
+static void
+hda_realtek_update_coefficient(hda_codec* codec, uint16 index, uint16 mask,
+	uint16 value)
+{
+	uint32 current;
+	if (hda_verb_write(codec, 0x20, VID_SET_COEFFICIENT_INDEX, index) != B_OK
+		|| hda_verb_read(codec, 0x20, VID_GET_PROCESSING_COEFFICIENT,
+			&current) != B_OK) {
+		ERROR("reading Realtek coefficient 0x%x failed\n", index);
+		return;
+	}
+
+	hda_verb_write(codec, 0x20, VID_SET_COEFFICIENT_INDEX, index);
+	hda_verb_write(codec, 0x20, VID_SET_PROCESSING_COEFFICIENT,
+		(current & ~mask) | value);
+	TRACE("Realtek coefficient 0x%x: 0x%04" B_PRIx32 " -> 0x%04" B_PRIx32 "\n",
+		index, current & 0xffff, ((current & ~mask) | value) & 0xffff);
 }
 
 
@@ -933,6 +981,17 @@ hda_codec_parse_audio_group(hda_audio_group* audioGroup)
 				(tmp & 0xf0) == 0x20 ? 0x830 : 0x3030);
 			break;
 		}
+		case 0x10ec0257:
+			// The defaults Linux sets up for the ALC256 family: coefficient
+			// 0x10 bit 9 cleared as part of its EAPD setup, the 3k pull-down
+			// of the headset jack off, and (0x36) neither PC beep nor the
+			// 0x1a input mixed into the outputs. Playback starts at 0 dB as
+			// with other codecs; Linux does not limit this speaker amplifier
+			// either, and 12 dB less proved too quiet.
+			hda_realtek_update_coefficient(codec, 0x10, 1 << 9, 0);
+			hda_realtek_update_coefficient(codec, 0x46, 3 << 12, 0);
+			hda_realtek_update_coefficient(codec, 0x36, 0xffff, 0x5757);
+			break;
 	}
 
 	return B_OK;
@@ -1091,7 +1150,10 @@ hda_audio_group_build_output_tree(hda_audio_group* audioGroup, bool useMixer)
 		if (device != PIN_DEV_HEAD_PHONE_OUT
 			&& device != PIN_DEV_DIGITAL_OTHER_OUT
 			&& device != PIN_DEV_SPEAKER
-			&& device != PIN_DEV_LINE_OUT)
+			&& device != PIN_DEV_LINE_OUT
+			&& !(audioGroup->digital && device == PIN_DEV_SPDIF_OUT))
+			continue;
+		if (hda_widget_is_unused_pin(audioGroup, widget))
 			continue;
 
 		TRACE("  look at pin widget %" B_PRIu32 " (%" B_PRIu32 " inputs)\n",
@@ -1303,6 +1365,11 @@ hda_audio_group_switch_init(hda_audio_group* audioGroup)
 static void
 hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 {
+	// That codec's jack is not sensed through its pin; it switches outputs
+	// itself.
+	if (hda_cs8409_is_apple(audioGroup->codec))
+		return;
+
 	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
 		hda_widget& widget = audioGroup->widgets[i];
 
@@ -1338,6 +1405,8 @@ hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 		if (device != PIN_DEV_AUX
 			&& device != PIN_DEV_SPEAKER
 			&& device != PIN_DEV_LINE_OUT)
+			continue;
+		if (hda_widget_is_unused_pin(audioGroup, widget))
 			continue;
 
 		uint32 ctrl = hda_widget_prepare_pin_ctrl(audioGroup, &widget,
@@ -1381,28 +1450,50 @@ hda_codec_delete_audio_group(hda_audio_group* audioGroup)
 }
 
 
-/*!	Returns whether \a widget is a converter a stream can use: an analog
-	stereo audio output or input with at least one sample format. Digital
-	converters, such as the ones of HDMI and DisplayPort codecs, are not
-	supported.
+/*!	Returns whether \a widget is a converter a stream can use: a stereo
+	audio output or input with at least one sample format. Digital
+	converters, such as the ones of HDMI and DisplayPort codecs, are only
+	accepted when \a digital is \c true, and only in the output direction;
+	digital capture (S/PDIF in) remains unsupported.
 */
 static bool
-hda_widget_is_usable_converter(const hda_widget& widget)
+hda_widget_is_usable_converter(const hda_widget& widget, bool digital)
 {
-	return (widget.type == WT_AUDIO_OUTPUT || widget.type == WT_AUDIO_INPUT)
-		&& (widget.capabilities.audio
-			& (AUDIO_CAP_STEREO | AUDIO_CAP_DIGITAL)) == AUDIO_CAP_STEREO
-		&& widget.d.io.formats != 0;
+	if ((widget.capabilities.audio & AUDIO_CAP_STEREO) == 0
+		|| widget.d.io.formats == 0)
+		return false;
+
+	if ((widget.capabilities.audio & AUDIO_CAP_DIGITAL) != 0)
+		return digital && widget.type == WT_AUDIO_OUTPUT;
+
+	return widget.type == WT_AUDIO_OUTPUT || widget.type == WT_AUDIO_INPUT;
 }
 
 
-/*!	Returns whether \a audioGroup has a converter that a stream can use. */
+/*!	Returns whether \a audioGroup has a converter that a stream can use,
+	and sets its \c digital flag when only digital converters are present
+	and \a allowDigital is \c true, so that an HDMI/DisplayPort-only
+	function group (as found on graphics cards) is published instead of
+	skipped. Analog converters are preferred: a group with any usable
+	analog converter keeps its previous, analog-only behavior.
+*/
 static bool
-hda_audio_group_has_usable_converter(hda_audio_group* audioGroup)
+hda_audio_group_has_usable_converter(hda_audio_group* audioGroup,
+	bool allowDigital)
 {
 	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
-		if (hda_widget_is_usable_converter(audioGroup->widgets[i]))
+		if (hda_widget_is_usable_converter(audioGroup->widgets[i], false))
 			return true;
+	}
+
+	if (!allowDigital)
+		return false;
+
+	for (uint32 i = 0; i < audioGroup->widget_count; i++) {
+		if (hda_widget_is_usable_converter(audioGroup->widgets[i], true)) {
+			audioGroup->digital = true;
+			return true;
+		}
 	}
 
 	return false;
@@ -1410,7 +1501,8 @@ hda_audio_group_has_usable_converter(hda_audio_group* audioGroup)
 
 
 static status_t
-hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
+hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID,
+	bool allowDigital)
 {
 	hda_audio_group* audioGroup = (hda_audio_group*)calloc(1,
 		sizeof(hda_audio_group));
@@ -1434,7 +1526,7 @@ hda_codec_new_audio_group(hda_codec* codec, uint32 audioGroupNodeID)
 		goto err;
 
 	// Skip the group before touching its pins if no stream could use it
-	if (!hda_audio_group_has_usable_converter(audioGroup)) {
+	if (!hda_audio_group_has_usable_converter(audioGroup, allowDigital)) {
 		status = B_NOT_SUPPORTED;
 		goto err;
 	}
@@ -1494,6 +1586,17 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 	for (uint32 i = 0; i < audioGroup->widget_count && count < MAX_IO_WIDGETS;
 			i++) {
 		hda_widget& widget = audioGroup->widgets[i];
+
+		if (stream->type == STREAM_PLAYBACK
+			&& !hda_cs8409_use_playback_widget(audioGroup->codec,
+				widget.node_id)) {
+			continue;
+		}
+		if (stream->type == STREAM_RECORD
+			&& !hda_cs8409_use_record_widget(audioGroup->codec,
+				widget.node_id)) {
+			continue;
+		}
 
 		if ((widget.flags & flags) != 0) {
 			if (widget.type == WT_PIN_COMPLEX) {
@@ -1575,7 +1678,7 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 		}
 
 		if (widget.type != type || (widget.flags & flags) == 0
-			|| !hda_widget_is_usable_converter(widget))
+			|| !hda_widget_is_usable_converter(widget, audioGroup->digital))
 			continue;
 
 		if (count == 0) {
@@ -1591,6 +1694,13 @@ hda_audio_group_get_widgets(hda_audio_group* audioGroup, hda_stream* stream)
 
 	if (count == 0)
 		return B_ENTRY_NOT_FOUND;
+
+	if (hda_cs8409_is_apple(audioGroup->codec)) {
+		// The amplifiers are set up for 44.1 kHz, 24 bit only, and the
+		// bridge's clocks with them.
+		stream->sample_format &= B_FMT_24BIT;
+		stream->sample_rate &= B_SR_44100;
+	}
 
 	stream->num_io_widgets = count;
 	return B_OK;
@@ -1618,9 +1728,18 @@ hda_codec_delete(hda_codec* codec)
 }
 
 
+/*!	Creates the codec at \a codecAddress. When it has no usable audio group,
+	NULL is returned, and \a _allGroupsSkipped, if given, is set when that
+	was decided by hda_audio_group_has_usable_converter() alone -- the codec
+	answered everything, and recreating it with \a allowDigital set may
+	succeed.
+*/
 hda_codec*
-hda_codec_new(hda_controller* controller, uint32 codecAddress)
+hda_codec_new(hda_controller* controller, uint32 codecAddress,
+	bool allowDigital, bool* _allGroupsSkipped)
 {
+	if (_allGroupsSkipped != NULL)
+		*_allGroupsSkipped = false;
 	if (codecAddress > HDA_MAX_CODECS)
 		return NULL;
 
@@ -1706,19 +1825,26 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 		if ((functionResponse.groupType & FUNCTION_GROUP_NODETYPE_MASK)
 				== FUNCTION_GROUP_NODETYPE_AUDIO) {
 			// Found an Audio Function Group!
+			if (allowDigital && codec->num_audio_groups > 0) {
+				// One digital group is enough: a second playback stream
+				// would overwrite the published one's dispatch slot
+				continue;
+			}
+
 			if (response.subsystem == 0 && functionResponse.subsystem != 0) {
 				// Update our subsystem, and re-check quirks for this codec
 				codec->subsystem_id = functionResponse.subsystem;
 				hda_codec_get_quirks(codec);
 			}
 
-			status_t status = hda_codec_new_audio_group(codec, nodeID);
+			status_t status = hda_codec_new_audio_group(codec, nodeID,
+				allowDigital);
 			if (status == B_NOT_SUPPORTED) {
 				dprintf("hda: codec %" B_PRIu32 " (%04" B_PRIx16 ":%04"
 					B_PRIx16 "): audio function group %" B_PRIu32 " has no "
-					"analog stereo converter (HDMI/DisplayPort audio is not "
-					"supported), skipped\n", codecAddress,
-					response.vendor, response.device, nodeID);
+					"usable %sstereo converter, skipped\n", codecAddress,
+					response.vendor, response.device, nodeID,
+					allowDigital ? "" : "analog ");
 				skippedAudioGroups++;
 				continue;
 			}
@@ -1741,9 +1867,15 @@ hda_codec_new(hda_controller* controller, uint32 codecAddress)
 
 	if (codec->num_audio_groups == 0 && skippedAudioGroups > 0) {
 		// Nothing left to drive, and the unsolicited response handler expects
-		// an audio group
+		// an audio group. Only report a clean skip if every verb got its
+		// answer: parsing tolerates timeouts, but a response still in
+		// flight must not meet a re-created codec at this address.
+		if (_allGroupsSkipped != NULL)
+			*_allGroupsSkipped = !codec->verb_timeout;
 		goto err;
 	}
+
+	hda_cs8409_init(codec);
 
 	codec->unsol_response_thread = spawn_kernel_thread(
 		(status_t(*)(void*))hda_codec_switch_handler,

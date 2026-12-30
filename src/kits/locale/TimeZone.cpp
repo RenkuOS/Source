@@ -81,10 +81,14 @@ BTimeZone::~BTimeZone()
 
 BTimeZone& BTimeZone::operator=(const BTimeZone& source)
 {
+	if (this == &source)
+		return *this;
+
 	delete fICUTimeZone;
 	fICUTimeZone = source.fICUTimeZone == NULL
 		? NULL
 		: source.fICUTimeZone->clone();
+	delete fICULocale;
 	fICULocale = source.fICULocale == NULL
 		? NULL
 		: source.fICULocale->clone();
@@ -258,6 +262,20 @@ BTimeZone::SetTo(const char* zoneID, const BLanguage* language)
 		return fInitStatus;
 	}
 
+	// ICU returns a copy of the "Etc/Unknown" zone (which behaves like GMT)
+	// for an ID it does not know. Keep it, so that the getters still work,
+	// but report the error.
+	bool unknown = zoneID != NULL && zoneID[0] != '\0'
+		&& *fICUTimeZone == TimeZone::getUnknown();
+
+	// zoneID may point into fZoneID (see SetLanguage()), so the cached
+	// strings are only cleared once it has been used.
+	fZoneID.Truncate(0);
+	fName.Truncate(0);
+	fDaylightSavingName.Truncate(0);
+	fShortName.Truncate(0);
+	fShortDaylightSavingName.Truncate(0);
+
 	if (language != NULL) {
 		fICULocale = new Locale(language->Code());
 		if (fICULocale == NULL) {
@@ -271,7 +289,7 @@ BTimeZone::SetTo(const char* zoneID, const BLanguage* language)
 	BStringByteSink sink(&fZoneID);
 	unicodeString.toUTF8(sink);
 
-	fInitStatus = B_OK;
+	fInitStatus = unknown ? B_NAME_NOT_FOUND : B_OK;
 
 	return fInitStatus;
 }

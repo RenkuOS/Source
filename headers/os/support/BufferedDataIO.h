@@ -45,8 +45,9 @@ private:
 			size_t				fBufferSize;
 			size_t				fPosition;
 			size_t				fSize;
+			off_t				fReadAheadEnd;
 
-			uint32				_reserved_ints[4];
+			uint32				_reserved_ints[2];
 
 			bool				fDirty;
 			bool				fOwnsStream;

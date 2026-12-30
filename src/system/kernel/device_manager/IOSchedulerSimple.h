@@ -53,6 +53,7 @@ private:
 
 			struct RequestOwnerHashDefinition;
 			struct RequestOwnerHashTable;
+			struct Stall;
 
 			void				_Finisher();
 			bool				_FinisherWorkPending();
@@ -67,7 +68,17 @@ private:
 									IOOperationList& operations,
 									int32& operationsPrepared, off_t quantum,
 									off_t& usedBandwidth);
+			off_t				_OperationBandwidth(IOOperation* operation)
+									const;
 			bool				_CheckAndBlockWrites(IOOperationList& operations, IOOperation* operation);
+			int32				_AddParkedOperations(
+									IOOperationList& operations);
+			bool				_NoProgress(Stall& stall,
+									bool resourcesAvailable,
+									const RequestOwner* marker);
+			void				_DumpStall(const Stall& stall,
+									bool resourcesAvailable,
+									const RequestOwner* marker);
 			void				_RemoveWriteBlocksForOperation(IOOperation* operation);
 			void				_SortOperations(IOOperationList& operations,
 									off_t& lastOffset);

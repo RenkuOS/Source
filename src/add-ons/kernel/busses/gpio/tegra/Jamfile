@@ -1,0 +1,13 @@
+SubDir HAIKU_TOP src add-ons kernel busses gpio tegra ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders gpio ;
+UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
+
+KernelAddon tegra_gpio :
+	tegra_gpio.cpp
+	:
+	kernel_fdt.a
+	;

@@ -124,10 +124,41 @@ arm_get_fp(void)
 }
 
 
+/*!	Cleans the data cache lines covering the given range to the point of
+	coherency. The translation table walker does not necessarily look into the
+	L1 data cache (e.g. on Cortex-A9 without ACTLR.SMP), so page table updates
+	must be pushed out before they are used.
+*/
+static inline void
+arm_clean_dcache_range(const void* address, size_t size)
+{
+	uint32 ctr;
+	asm volatile ("mrc p15, 0, %0, c0, c0, 1" : "=r" (ctr));
+	addr_t lineSize = 4 << ((ctr >> 16) & 0xf);
+
+	addr_t line = (addr_t)address & ~(lineSize - 1);
+	addr_t end = (addr_t)address + size;
+	dsb();
+	for (; line < end; line += lineSize)
+		asm volatile ("mcr p15, 0, %0, c7, c10, 1" : : "r" (line) : "memory");
+	dsb();
+}
+
+
 void arch_cpu_invalidate_TLB_page(addr_t page);
 void arm_sync_icache_page(phys_addr_t physicalAddress);
 status_t arm_clean_dcache_range_pou(addr_t start, addr_t end,
 	addr_t lineSize, void (**faultHandler)(void));
+void arm_local_tlb_invalidate(void);
+void arm_clean_invalidate_dcache_all(void);
+
+// The outer (level 2) cache is not reached by the CP15 cache maintenance
+// operations: memory shared with a DMA engine must also be cleaned or
+// invalidated there, by physical address. No-ops without an outer cache.
+void arm_outer_cache_clean_range(phys_addr_t address, size_t size);
+void arm_outer_cache_flush_range(phys_addr_t address, size_t size);
+	// clean and invalidate
+void arm_outer_cache_idle_sync(void);
 
 static inline void
 arch_cpu_pause(void)
@@ -139,7 +170,24 @@ arch_cpu_pause(void)
 static inline void
 arch_cpu_idle(void)
 {
+	// PL310 erratum 769419: the outer cache does not drain its store buffer
+	// by itself, so a store could stay invisible to the other CPUs and to
+	// devices for as long as this one sleeps
+	arm_outer_cache_idle_sync();
 	wfi();
+}
+
+
+/*!	Waits for an interrupt with interrupts disabled: returns once one is
+	pending (it is handled when interrupts are enabled again). For suspend
+	to idle (s2idle.cpp), which must not miss the wake-up between deciding
+	to wait and waiting.
+*/
+static inline void
+arch_cpu_wait_for_interrupt(void)
+{
+	// WFI also ends on a masked interrupt
+	arch_cpu_idle();
 }
 
 

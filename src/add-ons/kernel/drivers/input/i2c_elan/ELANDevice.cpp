@@ -68,6 +68,11 @@
 static const bigtime_t kInputReadyPollInterval = 1000;
 static const bigtime_t kBlindPollInterval = 8000;
 
+// The touchpad reports about every 10 ms while it is touched. When its line
+// stays quiet for this long, it is read anyway: an edge may have been missed,
+// or the interrupt may not work at all.
+static const bigtime_t kLineSilentTimeout = 100000;
+
 // A touch of two or more fingers that ends within this time, without moving
 // or pressing the pad, is a tap for the right (or middle) button.
 static const bigtime_t kMultiFingerTapTimeout = 250000;
@@ -93,6 +98,7 @@ ELANDevice::ELANDevice(device_node* parent, i2c_device_interface* i2c,
 		fMaxY(0),
 		fPressureAdjustment(0),
 		fBadReports(0),
+		fLineSilent(false),
 		fFingerMask(0),
 		fLastFingerMask(0),
 		fPositionX(0),
@@ -356,11 +362,15 @@ ELANDevice::_Sleep()
 status_t
 ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 {
-	bigtime_t deadline = timeout < 0
-		? B_INFINITE_TIMEOUT : system_time() + timeout;
+	// The input server waits with B_INFINITE_TIMEOUT; adding that to the
+	// current time would overflow, and every call would time out at once.
+	bigtime_t start = system_time();
+	bigtime_t deadline = timeout < 0 || timeout >= B_INFINITE_TIMEOUT - start
+		? B_INFINITE_TIMEOUT : start + timeout;
 
 	// Without an input ready line the touchpad is read at a fixed rate.
 	bool mustWait = fInputReady == NULL;
+	bigtime_t nextBlindRead = _NextBlindRead();
 
 	while (true) {
 		if (fRemoved)
@@ -374,8 +384,9 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 			return B_OK;
 		}
 
-		bool ready = !mustWait
-			&& (fInputReady == NULL || fInputReady->IsAsserted());
+		bool asserted = fInputReady != NULL && fInputReady->IsAsserted();
+		bool ready = !mustWait && (fInputReady == NULL || asserted
+			|| system_time() >= nextBlindRead);
 		if (!ready) {
 			bigtime_t now = system_time();
 			if (now >= deadline)
@@ -398,6 +409,7 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 		mustWait = fInputReady == NULL;
 
 		status_t status = _Receive(fReport, fReportLength);
+		nextBlindRead = _NextBlindRead();
 		if (status != B_OK) {
 			if (fBadReports++ < 10)
 				ERROR("failed to read report: %s\n", strerror(status));
@@ -422,9 +434,14 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 
 		// Some touchpads repeat their last report when read without one
 		// pending; only pass on changes then.
-		if (fInputReady == NULL
+		if (!asserted
 			&& memcmp(fReport, fLastReport, fReportLength) == 0) {
 			continue;
+		}
+		if (fInputReady != NULL && fLineSilent == asserted) {
+			// A report without the line: poll until the line works.
+			fLineSilent = !asserted;
+			nextBlindRead = _NextBlindRead();
 		}
 		memcpy(fLastReport, fReport, fReportLength);
 
@@ -434,6 +451,19 @@ ELANDevice::_ReadReport(touchpad_movement* movement, bigtime_t timeout)
 			continue;
 		return B_OK;
 	}
+}
+
+
+/*!	When to read the touchpad although its line is quiet. A line that is read
+	as a level always tells; the edge of an interrupt can be missed.
+*/
+bigtime_t
+ELANDevice::_NextBlindRead() const
+{
+	if (fInputReady == NULL || !fInputReady->IsInterrupt())
+		return B_INFINITE_TIMEOUT;
+	return system_time()
+		+ (fLineSilent ? kBlindPollInterval : kLineSilentTimeout);
 }
 
 
@@ -714,9 +744,15 @@ ELANDevice::_Exec(const uint8* cmd, size_t cmdLength, void* buffer,
 	status_t status = fI2C->acquire_bus(fI2CCookie);
 	if (status != B_OK)
 		return status;
+	// A plain read takes the report the line stands for.
+	bool readsReport = fInputReady != NULL && cmdLength == 0;
+	if (readsReport)
+		fInputReady->BeginRead();
 	status = fI2C->exec_command(fI2CCookie,
 		length > 0 ? I2C_OP_READ_STOP : I2C_OP_WRITE_STOP, cmd, cmdLength,
 		buffer, length);
+	if (readsReport)
+		fInputReady->EndRead();
 	fI2C->release_bus(fI2CCookie);
 	return status;
 }

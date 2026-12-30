@@ -171,6 +171,8 @@ ResizeParametersPanel::_CreateControls()
 	fSizeSlider->UseFillColor(true, &fillColor);
 	fSizeSlider->SetModificationMessage(new BMessage(MSG_SIZE_SLIDER));
 	fSizeSlider->SetEnabled(steps > 0);
+	// An arrow key moves the size by 1% of the range, like in Create
+	fSizeSlider->SetKeyIncrementValue(steps >= 100 ? steps / 100 : 1);
 
 	char minString[64];
 	char maxString[64];
@@ -188,6 +190,7 @@ ResizeParametersPanel::_CreateControls()
 	_UpdateSizeTextControl();
 	fSizeTextControl->SetModificationMessage(
 		new BMessage(MSG_SIZE_TEXTCONTROL));
+	fInitialFocus = fSizeTextControl;
 
 	fResultView = new BStringView("result", "");
 }

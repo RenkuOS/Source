@@ -64,6 +64,22 @@ static const int32 kLargeIconForTypeResourceID	= 0;
 static const int32 kIconForTypeResourceID		= 0;
 static const int32 kCatalogEntryResourceID		= 1;
 
+
+/*!	Makes sure that a string read with _ReadData() into a buffer of
+	\a bufferSize bytes is null terminated. \a read may be 0.
+*/
+static status_t
+terminate_string(char* string, size_t read, size_t bufferSize)
+{
+	if (read > 0 && string[read - 1] == '\0')
+		return B_OK;
+	if (read >= bufferSize)
+		return B_ERROR;
+	string[read] = '\0';
+	return B_OK;
+}
+
+
 // R5 also exports these (Tracker is using them):
 // (maybe we better want to drop them silently and declare
 // the above in a public Haiku header - and use that one in
@@ -166,12 +182,8 @@ BAppFileInfo::GetType(char* type) const
 			type, B_MIME_TYPE_LENGTH, read);
 	}
 	// check the read data -- null terminate the string
-	if (error == B_OK && type[read - 1] != '\0') {
-		if (read == B_MIME_TYPE_LENGTH)
-			error = B_ERROR;
-		else
-			type[read] = '\0';
-	}
+	if (error == B_OK)
+		error = terminate_string(type, read, B_MIME_TYPE_LENGTH);
 	return error;
 }
 
@@ -215,12 +227,8 @@ BAppFileInfo::GetSignature(char* signature) const
 			B_MIME_STRING_TYPE, signature, B_MIME_TYPE_LENGTH, read);
 	}
 	// check the read data -- null terminate the string
-	if (error == B_OK && signature[read - 1] != '\0') {
-		if (read == B_MIME_TYPE_LENGTH)
-			error = B_ERROR;
-		else
-			signature[read] = '\0';
-	}
+	if (error == B_OK)
+		error = terminate_string(signature, read, B_MIME_TYPE_LENGTH);
 	return error;
 }
 
@@ -266,12 +274,7 @@ BAppFileInfo::GetCatalogEntry(char* catalogEntry) const
 	if (error != B_OK)
 		return error;
 
-	if (read >= B_MIME_TYPE_LENGTH * 3)
-		return B_ERROR;
-
-	catalogEntry[read] = '\0';
-
-	return B_OK;
+	return terminate_string(catalogEntry, read, B_MIME_TYPE_LENGTH * 3);
 }
 
 
@@ -285,7 +288,7 @@ BAppFileInfo::SetCatalogEntry(const char* catalogEntry)
 		return _RemoveData(kCatalogEntryAttribute, B_STRING_TYPE);
 
 	size_t nameLength = strlen(catalogEntry);
-	if (nameLength > B_MIME_TYPE_LENGTH * 3)
+	if (nameLength >= B_MIME_TYPE_LENGTH * 3)
 		return B_BAD_VALUE;
 
 	return _WriteData(kCatalogEntryAttribute, kCatalogEntryResourceID,
@@ -579,6 +582,10 @@ BAppFileInfo::GetVersionInfo(version_info* info, version_kind kind) const
 		*info = infos[index];
 	} else
 		return B_ERROR;
+
+	// the strings in the file don't have to be null terminated
+	info->short_info[sizeof(info->short_info) - 1] = '\0';
+	info->long_info[sizeof(info->long_info) - 1] = '\0';
 
 	// return result
 	return B_OK;

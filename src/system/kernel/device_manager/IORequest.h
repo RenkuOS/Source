@@ -39,7 +39,7 @@ public:
 			bool				IsPhysical() const { return fPhysical; }
 			bool				IsUser() const { return fUser; }
 
-			void				SetVecs(generic_size_t firstVecOffset,
+			status_t			SetVecs(generic_size_t firstVecOffset,
 									generic_size_t lastVecSize,
 									const generic_io_vec* vecs, uint32 count,
 									generic_size_t length, uint32 flags);

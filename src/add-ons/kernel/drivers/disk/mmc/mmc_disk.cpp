@@ -733,6 +733,28 @@ mmc_disk_select_speed(mmc_disk_driver_info* info, const uint8* extCsd)
 }
 
 
+/*!	A card that takes byte offsets has a 32 bit address: what is beyond 4 GB
+	cannot be reached, and would wrap around to the start of the card.
+*/
+static void
+mmc_disk_cap_byte_addressed(mmc_disk_driver_info* info,
+	device_geometry* geometry)
+{
+	if ((info->flags & kIoCommandOffsetAsSectors) != 0)
+		return;
+
+	const uint64 kMaxSize = (uint64)1 << 32;
+	uint64 cylinderSize = (uint64)geometry->bytes_per_sector
+		* geometry->sectors_per_track * geometry->head_count;
+	if (cylinderSize == 0
+		|| cylinderSize * geometry->cylinder_count <= kMaxSize)
+		return;
+
+	ERROR("byte addressed card larger than 4 GB, only 4 GB are used\n");
+	geometry->cylinder_count = kMaxSize / cylinderSize;
+}
+
+
 static status_t
 mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 	device_geometry* geometry)
@@ -794,6 +816,8 @@ mmc_disk_get_emmc_geometry(mmc_disk_driver_info* info, mmc_disk_csd& csd,
 	geometry->read_only = info->readOnly;
 	geometry->write_once = false;
 
+	mmc_disk_cap_byte_addressed(info, geometry);
+
 	TRACE_ALWAYS("%" B_PRIu64 " sectors of %" B_PRIu32 " bytes, %d-bit bus, "
 		"%s, %s\n", sectorCount, kBlockSize, info->busWidth,
 		mmc_timing_name(info->timing),
@@ -823,8 +847,10 @@ mmc_block_get_geometry(mmc_disk_driver_info* info, device_geometry* geometry)
 	}
 
 	// SD cards: unchanged from before
-	if (csd.structure_version() >= 3) {
-		TRACE("unknown CSD version %d\n", csd.structure_version());
+	// CSD version 3.0 (structure 2) is SDUC: more than 2 TB, which 32 bit
+	// sector addresses do not reach
+	if (csd.structure_version() >= 2) {
+		TRACE("unsupported CSD version %d\n", csd.structure_version());
 		return B_NOT_SUPPORTED;
 	}
 
@@ -836,6 +862,8 @@ mmc_block_get_geometry(mmc_disk_driver_info* info, device_geometry* geometry)
 	geometry->removable = true;
 	geometry->read_only = false; // TODO check write protect switch?
 	geometry->write_once = false;
+
+	mmc_disk_cap_byte_addressed(info, geometry);
 
 	// This function will be called before all data transfers, so we use this
 	// opportunity to switch the card to 4-bit data transfers (instead of the

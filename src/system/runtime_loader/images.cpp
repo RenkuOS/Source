@@ -273,22 +273,38 @@ delete_image(image_t* image)
 void
 put_image(image_t* image)
 {
-	// If all references to the image are gone, add it to the disposable list
-	// and remove all dependencies
+	// An image that threads still have hooks in must stay, with all it
+	// depends on, as if it was still referenced. The reference is given up
+	// in put_images_kept_for_threads(), by a later unload_library(), when
+	// the hooks have been called.
+	if (image->ref_count == 1
+		&& (image->flags & RFLAG_NEEDED_BY_THREADS) != 0) {
+		image->flags |= RFLAG_KEPT_FOR_THREADS;
+		return;
+	}
 
+	// If all references to the image are gone, move it to the disposable list.
+	// Dependencies are released by put_image_dependencies() after the image's
+	// termination functions have run so they stay mapped during teardown.
 	if (atomic_add(&image->ref_count, -1) == 1) {
 		dequeue_image(&sLoadedImages, image);
 		enqueue_image(&sDisposableImages, image);
 		sLoadedImageCount--;
+	}
+}
 
-		// If the image wasn't fully loaded, its NEEDED may be incomplete.
-		if (image->needed == NULL)
-			image->num_needed = 0;
-		for (size_t i = 0; i < image->num_needed; i++) {
-			if (image->needed[i] == NULL)
-				continue;
-			put_image(image->needed[i]);
-		}
+
+void
+put_image_dependencies(image_t* image)
+{
+	// If the image wasn't fully loaded, its NEEDED may be incomplete.
+	if (image->needed == NULL)
+		return;
+
+	for (size_t i = 0; i < image->num_needed; i++) {
+		if (image->needed[i] == NULL)
+			continue;
+		put_image(image->needed[i]);
 	}
 }
 
@@ -570,6 +586,29 @@ update_image_ids()
 
 	gInvalidImageIDs = false;
 	return B_OK;
+}
+
+
+/*!	Gives up the reference of all images that put_image() kept for threads
+	that have called their hooks by now.
+*/
+void
+put_images_kept_for_threads()
+{
+	image_t* image = sLoadedImages.head;
+	while (image != NULL) {
+		if ((image->flags & RFLAG_KEPT_FOR_THREADS) == 0
+			|| (image->flags & RFLAG_NEEDED_BY_THREADS) != 0) {
+			image = image->next;
+			continue;
+		}
+
+		image->flags &= ~RFLAG_KEPT_FOR_THREADS;
+		put_image(image);
+
+		// this may have removed any number of images from the list
+		image = sLoadedImages.head;
+	}
 }
 
 

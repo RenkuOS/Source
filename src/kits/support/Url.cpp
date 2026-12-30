@@ -140,24 +140,23 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		// special sequences such as '..' and '.' in it.  This way it can be
 		// later combined with the base.
 
+	// The query comes from the reference unless it has no path or query
+	const BUrl* query = &relative;
+
 	if (relative.HasProtocol()) {
 		SetProtocol(relative.Protocol());
 		if (relative.HasAuthority())
 			SetAuthority(relative.Authority());
 		SetPath(relative.Path());
-		SetRequest(relative.Request());
 	} else {
 		if (relative.HasAuthority()) {
 			SetAuthority(relative.Authority());
 			SetPath(relative.Path());
-			SetRequest(relative.Request());
 		} else {
 			if (relative.Path().IsEmpty()) {
 				_SetPathUnsafe(base.Path());
-				if (relative.HasRequest())
-					SetRequest(relative.Request());
-				else
-					SetRequest(base.Request());
+				if (!relative.HasRequest())
+					query = &base;
 			} else {
 				if (relative.Path()[0] == '/')
 					SetPath(relative.Path());
@@ -165,7 +164,6 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 					BString path = base._MergePath(relative.Path());
 					SetPath(path);
 				}
-				SetRequest(relative.Request());
 			}
 
 			if (base.HasAuthority())
@@ -173,6 +171,12 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		}
 		SetProtocol(base.Protocol());
 	}
+
+	// Not SetRequest(), which takes an empty query for none: "?" is an
+	// empty query
+	fRequest = query->fRequest;
+	fHasRequest = query->fHasRequest;
+	_RegenerateCachedStrings();
 
 	if (relative.HasFragment())
 		SetFragment(relative.Fragment());
@@ -209,8 +213,13 @@ BUrl::BUrl(const BPath& path)
 	fHasHost(false),
 	fHasFragment(false)
 {
-	SetUrlString(path.Path(), true);
+	_ResetFields();
 	SetProtocol("file");
+
+	// A file name may hold any character: percent-encode the path instead of
+	// parsing it, so that a space, '#' or '?' stays part of the path.
+	if (path.Path() != NULL)
+		_SetPathUnsafe(UrlEncode(path.Path(), true, true));
 }
 
 
@@ -223,11 +232,8 @@ BUrl::~BUrl()
 
 
 BUrl&
-BUrl::SetUrlString(const BString& url, bool encode)
+BUrl::SetUrlString(const BString& url, bool /*encode*/)
 {
-	if (encode)
-		UrlEncode(url, true, true);
-
 	_ExplodeUrlString(url, PARSE_NO_MASK_BIT);
 	return *this;
 }
@@ -344,11 +350,6 @@ BUrl::SetPath(const BString& path)
 		// 2.D.
 		if (input == "." || input == "..") {
 			break;
-		}
-
-		if (input == "/.") {
-			input.Remove(1, 1);
-			continue;
 		}
 
 		// 2.E.
@@ -1226,7 +1227,10 @@ BUrl::SetAuthority(const BString& _authority)
 					int32 end_ipv6_host = char_offset_until_fn_false(
 						authority_c, length, offset + 1, _IsIPV6Char);
 
-					if (authority_c[end_ipv6_host] == ']') {
+					// The port, if any, must follow the closing bracket.
+					if (authority_c[end_ipv6_host] == ']'
+						&& (end_ipv6_host + 1 == length
+							|| authority_c[end_ipv6_host + 1] == ':')) {
 						SetHost(BString(&authority_c[offset],
 							(end_ipv6_host - offset) + 1));
 						state = AUTHORITY_PORT;
@@ -1234,11 +1238,14 @@ BUrl::SetAuthority(const BString& _authority)
 					}
 				}
 
-				// if an IPV6 host was not found.
-
+				// if an IPV6 host was not found. The host runs up to the
+				// port: a character that is not allowed in a host stays in
+				// it, so that IsValid() fails instead of the rest being
+				// dropped.
 				if (AUTHORITY_HOST == state) {
-					int32 end_host = char_offset_until_fn_false(
-						authority_c, length, offset, _IsHostChar);
+					int32 end_host = offset;
+					while (end_host < length && authority_c[end_host] != ':')
+						end_host++;
 
 					SetHost(BString(&authority_c[offset], end_host - offset));
 					state = AUTHORITY_PORT;
@@ -1260,6 +1267,13 @@ BUrl::SetAuthority(const BString& _authority)
 					int port = 0;
 					for (int32 i = offset; i < end_port && port <= 65535; i++)
 						port = port * 10 + (authority_c[i] - '0');
+					if (end_port < length) {
+						// Junk after the port: the WHATWG URL parser rejects
+						// the URL outright, and so do we -- silently dropping
+						// the tail would make "host:80abc" mean "host:80",
+						// which is not what the author of the URL wrote.
+						port = 65536;
+					}
 					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}

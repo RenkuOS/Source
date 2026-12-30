@@ -24,6 +24,16 @@ status_t device_manager_init_post_modules(struct kernel_args *args);
 
 recursive_lock* device_manager_get_lock();
 
+// The trace of the last sleep and resume, kept in memory.
+void device_manager_suspend_trace(const char* format, ...)
+	__attribute__((format(__printf__, 1, 2)));
+void device_manager_clear_suspend_trace(void);
+size_t device_manager_get_suspend_trace(char* buffer, size_t size);
+
+// What wakes the system from a sleep (see s2idle.cpp): drivers report it.
+void device_manager_wakeup_event(const char* source);
+int32 device_manager_wakeup_events(void);
+
 #ifdef __cplusplus
 }
 #endif

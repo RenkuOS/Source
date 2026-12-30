@@ -33,8 +33,8 @@
 
 
 // defined in arch_exceptions.S
-extern int __irqvec_start;
-extern int __irqvec_end;
+extern const uint8 __irqvec_start[];
+extern const uint8 __irqvec_end[];
 
 extern"C" void ppc_exception_tail(void);
 
@@ -189,7 +189,7 @@ dprintf("handling I/O interrupts...\n");
 			int irq;
 			while ((irq = sPIC->acknowledge_io_interrupt(sPICCookie)) >= 0) {
 // TODO: correctly pass level-triggered vs. edge-triggered to the handler!
-				io_interrupt_handler(irq, true);
+				io_interrupt_handler(irq, B_LEVEL_TRIGGERED);
 			}
 dprintf("handling I/O interrupts done\n");
 			break;
@@ -282,6 +282,11 @@ status_t
 arch_int_init_post_vm(kernel_args *args)
 {
 	void *handlers = (void *)args->arch_args.exception_handlers.start;
+	size_t vectorSize = (addr_t)__irqvec_end - (addr_t)__irqvec_start;
+	if (vectorSize > args->arch_args.exception_handlers.size) {
+		panic("arch_int_init_post_vm(): Exception vector area too small!");
+		return B_BAD_VALUE;
+	}
 
 	// We may need to remap the exception handler area into the kernel address
 	// space.
@@ -307,7 +312,7 @@ arch_int_init_post_vm(kernel_args *args)
 	dprintf("exception handlers at %p\n", handlers);
 
 	// copy the handlers into this area
-	memcpy(handlers, &__irqvec_start, args->arch_args.exception_handlers.size);
+	memcpy(handlers, __irqvec_start, vectorSize);
 	arch_cpu_sync_icache(handlers, args->arch_args.exception_handlers.size);
 
 	// init the CPU exception contexts

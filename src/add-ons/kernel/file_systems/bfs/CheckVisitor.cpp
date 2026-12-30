@@ -32,7 +32,9 @@ struct check_index {
 CheckVisitor::CheckVisitor(Volume* volume)
 	:
 	FileSystemVisitor(volume),
-	fCheckBitmap(NULL)
+	fCheckBitmap(NULL),
+	fIncompleteStatus(B_OK),
+	fRepairStatus(B_OK)
 {
 }
 
@@ -61,6 +63,8 @@ CheckVisitor::StartBitmapPass()
 		return B_NO_MEMORY;
 	}
 
+	fIncompleteStatus = B_OK;
+	fRepairStatus = B_OK;
 	memset(&Control().stats, 0, sizeof(check_control::stats));
 
 	// initialize bitmap
@@ -80,21 +84,45 @@ CheckVisitor::StartBitmapPass()
 	if (!GetVolume()->Indices().IsZero())
 		flags |= VISIT_INDICES;
 
-	Start(flags);
+	status_t status = Start(flags);
+	if (status != B_OK) {
+		Stop();
+		free(fCheckBitmap);
+		fCheckBitmap = NULL;
+		recursive_lock_unlock(&GetVolume()->Allocator().Lock());
+		GetVolume()->GetJournal(0)->Unlock(NULL, true);
+	}
 
-	return B_OK;
+	return status;
 }
 
 
 status_t
 CheckVisitor::WriteBackCheckBitmap()
 {
+	if (fIncompleteStatus != B_OK) {
+		// The blocks of an inode we could not visit would be marked free, and
+		// it would be missing in a rebuilt index. For the same reason, the
+		// number of blocks that could be freed is not known.
+		FATAL(("not all inodes could be checked (%s), nothing more is "
+			"repaired\n", strerror(fIncompleteStatus)));
+		return fIncompleteStatus;
+	}
+
 	if (GetVolume()->IsReadOnly())
 		return B_OK;
 
-	// calculate the number of used blocks in the check bitmap
+	// Write the log first, so that the blocks freed before are no longer
+	// pending: normally, nothing is left to mark below. The journal is
+	// locked by us already.
+	if ((Control().flags & BFS_FIX_BITMAP_ERRORS) != 0)
+		GetVolume()->GetJournal(0)->FlushLog(NULL, true);
+
+	// calculate the number of used blocks in the check bitmap; blocks freed
+	// since the last log write are not in it, and the super block's
+	// used_blocks does not count them either
 	size_t size = _BitmapSize();
-	off_t usedBlocks = 0LL;
+	off_t usedBlocks = 0;
 
 	// TODO: update the allocation groups used blocks info
 	for (uint32 i = size >> 2; i-- > 0;) {
@@ -141,6 +169,7 @@ CheckVisitor::WriteBackCheckBitmap()
 
 		size_t blockSize = GetVolume()->BlockSize();
 		off_t numBitmapBlocks = GetVolume()->NumBitmapBlocks();
+		off_t bitsPerBlock = (off_t)blockSize * 8;
 
 		for (uint32 i = 0; i < numBitmapBlocks; i += 512) {
 			Transaction transaction(GetVolume(), 1 + i);
@@ -149,13 +178,25 @@ CheckVisitor::WriteBackCheckBitmap()
 			if (blocksToWrite + i > numBitmapBlocks)
 				blocksToWrite = numBitmapBlocks - i;
 
+			// The transactions may write the log, which applies the pending
+			// frees: mark only those that are still pending now.
+			_MarkUnappliedFrees(i * bitsPerBlock,
+				(i + blocksToWrite) * bitsPerBlock);
+
 			status_t status = transaction.WriteBlocks(1 + i,
 				(uint8*)fCheckBitmap + i * blockSize, blocksToWrite);
 			if (status < B_OK) {
 				FATAL(("error writing bitmap: %s\n", strerror(status)));
 				return status;
 			}
-			transaction.Done();
+
+			status = transaction.Done();
+			if (status != B_OK) {
+				// the log could not be written: these bitmap blocks are not
+				// repaired
+				FATAL(("could not write bitmap: %s\n", strerror(status)));
+				return status;
+			}
 		}
 	}
 
@@ -178,7 +219,11 @@ CheckVisitor::StartIndexPass()
 		return status;
 	}
 
-	Start(VISIT_REGULAR);
+	status = Start(VISIT_REGULAR);
+	if (status != B_OK) {
+		Control().status = status;
+		return status;
+	}
 	return Next();
 }
 
@@ -242,6 +287,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 					status = transaction.Done();
 				if (status != B_OK) {
 					Control().status = status;
+					_RepairFailed(status);
 					return B_OK;
 				}
 			}
@@ -265,6 +311,7 @@ CheckVisitor::VisitDirectoryEntry(Inode* inode, Inode* parent,
 			&& (Control().flags & BFS_FIX_BITMAP_ERRORS) != 0) {
 			Control().status = _RemoveInvalidNode(parent, NULL, inode,
 				treeName);
+			_RepairFailed(Control().status);
 		} else
 			Control().status = B_ERROR;
 
@@ -328,6 +375,10 @@ CheckVisitor::VisitInode(Inode* inode, const char* treeName)
 
 		case BFS_CHECK_PASS_INDEX:
 			status = _AddInodeToIndex(inode);
+			if (status != B_OK) {
+				// the rebuilt index lacks this inode
+				fIncompleteStatus = status;
+			}
 			break;
 	}
 
@@ -349,7 +400,8 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 		strcpy(Control().name, "(node has no name)");
 
 	Control().inode = id;
-	Control().errors = BFS_COULD_NOT_OPEN;
+	Control().mode = 0;
+	Control().errors |= BFS_COULD_NOT_OPEN;
 
 	// TODO: check other error codes; B_IO_ERROR might be a temporary
 	// issue, so it should be guarded by a force mode
@@ -361,10 +413,51 @@ CheckVisitor::OpenInodeFailed(status_t reason, ino_t id, Inode* parent,
 				NULL, treeName);
 		} else
 			Control().status = B_ERROR;
+
+		// if it stays where it is, its blocks are not known
+		if (Control().status != B_OK)
+			fIncompleteStatus = reason;
 	} else {
+		// the inode may be fine, for example if there is not enough memory
+		fIncompleteStatus = reason;
 		Control().status = B_OK;
 	}
 
+	return B_OK;
+}
+
+
+status_t
+CheckVisitor::OpenRemovedInodeFailed(status_t reason, Inode* inode)
+{
+	// The thread that frees the inode waits for the journal, and frees the
+	// inode's blocks once we are done. If they were not in our bitmap, a repair
+	// would free them first, and they could be in use again by then.
+	return _CheckInodeBlocks(inode, NULL);
+}
+
+
+status_t
+CheckVisitor::DuplicateDirectoryFound(block_run run, Inode* parent,
+	const char* treeName)
+{
+	if (Pass() != BFS_CHECK_PASS_BITMAP)
+		return B_OK;
+
+	if (treeName != NULL) {
+		strlcpy(Control().name, treeName, B_FILE_NAME_LENGTH);
+		FATAL(("directory %" B_PRIdOFF " has another entry \"%s\" in inode %"
+			B_PRIdINO "\n", GetVolume()->ToBlock(run), treeName, parent->ID()));
+	} else {
+		FATAL(("attribute directory %" B_PRIdOFF " of inode %" B_PRIdINO
+			" is already in use\n", GetVolume()->ToBlock(run), parent->ID()));
+	}
+
+	// The directory is not visited a second time, so its blocks have to be
+	// reported here. If it is an attribute directory, VisitInode() follows for
+	// the inode that refers to it, and keeps this error.
+	Control().errors |= BFS_BLOCKS_ALREADY_SET;
+	Control().stats.already_set += run.Length();
 	return B_OK;
 }
 
@@ -374,6 +467,9 @@ CheckVisitor::OpenBPlusTreeFailed(Inode* inode)
 {
 	FATAL(("Could not open b+tree from inode at %" B_PRIdOFF "\n",
 		inode->ID()));
+
+	// We don't know what is in this directory
+	fIncompleteStatus = B_BAD_DATA;
 	return B_OK;
 }
 
@@ -417,10 +513,22 @@ CheckVisitor::_RemoveInvalidNode(Inode* parent, BPlusTree* tree,
 
 	if (status == B_OK) {
 		entry_cache_remove(GetVolume()->ID(), parent->ID(), name);
-		transaction.Done();
+		status = transaction.Done();
 	}
 
 	return status;
+}
+
+
+/*!	Remembers that repairing an entry failed with \a status (if it is not
+	B_OK), so that the check reports it when it ends. Control().status alone
+	is overwritten by the next node that is visited.
+*/
+void
+CheckVisitor::_RepairFailed(status_t status)
+{
+	if (status != B_OK && fRepairStatus == B_OK)
+		fRepairStatus = status;
 }
 
 
@@ -458,6 +566,31 @@ CheckVisitor::_SetCheckBitmapAt(off_t block)
 		return;
 
 	fCheckBitmap[index] |= HOST_ENDIAN_TO_BFS_INT32(1UL << (block & 0x1f));
+}
+
+
+/*!	Marks the blocks from \a first to before \a end that were freed since the
+	last log write, and that the bitmap still shows as used (see
+	BlockAllocator::Free()), as used in the check bitmap.
+	No file refers to them anymore, but writing them back as free would let
+	them be allocated again before the change that freed them is in the log;
+	BlockAllocator::ApplyPendingFrees() then frees them under their new owner.
+	A log write applies them, so this is called for each part of the bitmap
+	right before it is written.
+	The caller holds the block allocator lock.
+*/
+void
+CheckVisitor::_MarkUnappliedFrees(off_t first, off_t end)
+{
+	BlockAllocator& allocator = GetVolume()->Allocator();
+
+	for (int32 i = 0; i < allocator.CountUnappliedFrees(); i++) {
+		block_run run = allocator.UnappliedFreeAt(i);
+		off_t start = max_c(GetVolume()->ToBlock(run), first);
+		off_t stop = min_c(GetVolume()->ToBlock(run) + run.Length(), end);
+		for (off_t block = start; block < stop; block++)
+			_SetCheckBitmapAt(block);
+	}
 }
 
 
@@ -764,14 +897,12 @@ CheckVisitor::_AddInodeToIndex(Inode* inode)
 		} else {
 			uint8 key[MAX_INDEX_KEY_LENGTH];
 			size_t keyLength = sizeof(key);
+			// A value too short for this index is not indexed (see
+			// BPlusTree::IsValidKeyLength())
 			if (inode->ReadAttribute(index->name, B_ANY_TYPE, 0, key,
-					&keyLength) == B_OK) {
+					&keyLength) == B_OK
+				&& tree->IsValidKeyLength(keyLength)) {
 				status = tree->Insert(transaction, key, keyLength, inode->ID());
-				if (status == B_BAD_VALUE) {
-					// Too short for this index (see
-					// BPlusTree::_IsValidKeyLength()): not indexed
-					status = B_OK;
-				}
 			}
 		}
 

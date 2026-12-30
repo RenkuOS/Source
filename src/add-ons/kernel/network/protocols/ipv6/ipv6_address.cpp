@@ -235,7 +235,7 @@ ipv6_equal_masked_addresses(const sockaddr *a, const sockaddr *b,
 
 /*!	Routing utility function: determines the least significant bit that is set
 	in the given \a mask.
-	\return the number of the first bit that is set (0-32, where 32 means
+	\return the number of the first bit that is set (0-128, where 128 means
 		that there's no bit set in the mask).
 */
 static int32
@@ -244,6 +244,8 @@ ipv6_first_mask_bit(const sockaddr *_mask)
 	if (_mask == NULL)
 		return 0;
 
+	// the mask is contiguous (see ipv6_check_mask()), so the least significant
+	// set bit follows from the prefix length
 	const uint8 *pmask = ((const sockaddr_in6 *)_mask)->sin6_addr.s6_addr;
 	for (uint8 i = 0; i < sizeof(in6_addr); ++i) {
 		if (pmask[i] == 0xff)
@@ -251,11 +253,11 @@ ipv6_first_mask_bit(const sockaddr *_mask)
 
 		for (uint8 bit = 0; bit < 8; bit++) {
 			if ((pmask[i] & (1 << (7 - bit))) == 0)
-				return i * 8 + bit;
+				return 128 - (i * 8 + bit);
 		}
 	}
 
-	return 128;
+	return 0;
 }
 
 

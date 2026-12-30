@@ -15,6 +15,7 @@ struct ancillary_data_header;
 struct iovec;
 typedef struct net_domain net_domain;
 typedef struct net_route net_route;
+typedef struct net_interface_address net_interface_address;
 
 
 // level flags to pass to control()
@@ -127,6 +128,13 @@ struct net_protocol_module_info {
 					size_t vecCount, ancillary_data_container** _ancillaryData,
 					struct sockaddr* _address, socklen_t* _addressLength,
 					int flags);
+
+	// Domain protocols only: the interface address that multicast datagrams
+	// to the given destination go out from (IP_MULTICAST_IF), referenced, or
+	// NULL to route them like any other datagram.
+	status_t	(*get_multicast_interface_address)(net_protocol* self,
+					const struct sockaddr* destination,
+					net_interface_address** _address);
 };
 
 

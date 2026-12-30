@@ -219,7 +219,9 @@ struct ipv6_protocol : net_protocol {
 	uint8		multicast_time_to_live;
 	uint8		receive_hoplimit;
 	uint8		receive_pktinfo;
-	struct sockaddr* multicast_address; // for IPV6_MULTICAST_IF
+	bool		multicast_loopback;
+	uint32		multicast_interface;
+		// for IPV6_MULTICAST_IF, the index of the interface, or 0 if not set
 
 	IPv6MulticastFilter multicast_filter;
 };
@@ -227,6 +229,7 @@ struct ipv6_protocol : net_protocol {
 
 static const int kDefaultTTL = IPV6_DEFHLIM;
 static const int kDefaultMulticastTTL = 1;
+static const bool kDefaultMulticastLoopback = true;
 
 
 extern net_protocol_module_info gIPv6Module;
@@ -839,25 +842,27 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 	if (mtu < (uint32)headersLength + sizeof(ip6_frag) + 8)
 		return EMSGSIZE;
 
-	// TODO: this is rather inefficient
-	net_buffer* headerBuffer = gBufferModule->clone(buffer, false);
-	if (headerBuffer == NULL)
+	// The headers go in front of every fragment; each fragment gets its own
+	// copy, as the fragments may still be queued when the next one is made.
+	BStackOrHeapArray<uint8, 128> headers(headersLength);
+	if (!headers.IsValid())
 		return B_NO_MEMORY;
-
-	status = gBufferModule->remove_trailer(headerBuffer, bytesLeft);
+	status = gBufferModule->read(buffer, 0, headers, headersLength);
 	if (status != B_OK)
 		return status;
 
-	BStackOrHeapArray<uint8, 128> data(bytesLeft);
-	if (!data.IsValid())
-		return B_NO_MEMORY;
-	status = gBufferModule->read(buffer, headersLength, data, bytesLeft);
+	ip6_frag fragmentHeader;
+	fragmentHeader.ip6f_nxt = originalHeader->NextHeader();
+	fragmentHeader.ip6f_reserved = 0;
+	// one identification for all fragments of the packet [RFC 8200 4.5]
+	fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
+
+	ip6_hdr* header = (ip6_hdr*)(uint8*)headers;
+	header->ip6_nxt = IPPROTO_FRAGMENT;
+
+	status = gBufferModule->remove_header(buffer, headersLength);
 	if (status != B_OK)
 		return status;
-
-	// TODO (from ipv4): we need to make sure all header space is contiguous or
-	// use another construct.
-	NetBufferHeaderReader<IPv6Header> bufferHeader(headerBuffer);
 
 	// Adapt MTU to be a multiple of 8 (fragment offsets can only be specified
 	// this way)
@@ -871,48 +876,31 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 		bytesLeft -= fragmentLength;
 		bool lastFragment = bytesLeft == 0;
 
-		bufferHeader->header.ip6_nxt = IPPROTO_FRAGMENT;
-		bufferHeader->header.ip6_plen
-			= htons(fragmentLength + extensionHeadersLength);
-		bufferHeader.Sync();
-
-		ip6_frag fragmentHeader;
-		fragmentHeader.ip6f_nxt = originalHeader->NextHeader();
-		fragmentHeader.ip6f_reserved = 0;
+		header->ip6_plen = htons(fragmentLength + extensionHeadersLength);
 		fragmentHeader.ip6f_offlg = htons(fragmentOffset) & IP6F_OFF_MASK;
 		if (!lastFragment)
 			fragmentHeader.ip6f_offlg |= IP6F_MORE_FRAG;
-		fragmentHeader.ip6f_ident = htonl(atomic_add(&sFragmentID, 1));
 
 		TRACE("  send fragment of %" B_PRIu32 " bytes (%" B_PRIu32
 			" bytes left)", fragmentLength, bytesLeft);
 
-		net_buffer* fragmentBuffer;
+		// The last fragment is what is left of the buffer.
+		net_buffer* fragmentBuffer = buffer;
 		if (!lastFragment)
-			fragmentBuffer = gBufferModule->clone(headerBuffer, false);
-		else
-			fragmentBuffer = buffer;
-
+			fragmentBuffer = gBufferModule->split(buffer, fragmentLength);
 		if (fragmentBuffer == NULL) {
 			status = B_NO_MEMORY;
 			break;
 		}
 
-		// copy data to fragment
-		do {
-			status = gBufferModule->append(
-				fragmentBuffer, &fragmentHeader, sizeof(ip6_frag));
-			if (status != B_OK)
-				break;
-
-			status = gBufferModule->append(
-				fragmentBuffer, &data[fragmentOffset], fragmentLength);
-			if (status != B_OK)
-				break;
-
-			// send fragment
+		status = gBufferModule->prepend(fragmentBuffer, &fragmentHeader,
+			sizeof(ip6_frag));
+		if (status == B_OK) {
+			status = gBufferModule->prepend(fragmentBuffer, headers,
+				headersLength);
+		}
+		if (status == B_OK)
 			status = sDatalinkModule->send_routed_data(route, fragmentBuffer);
-		} while (false);
 
 		if (lastFragment) {
 			// we don't own the last buffer, so we don't have to free it
@@ -927,7 +915,6 @@ send_fragments(ipv6_protocol* protocol, struct net_route* route,
 		fragmentOffset += fragmentLength;
 	}
 
-	gBufferModule->free(headerBuffer);
 	return status;
 }
 
@@ -1368,7 +1355,8 @@ ipv6_init_protocol(net_socket* socket)
 	protocol->multicast_time_to_live = kDefaultMulticastTTL;
 	protocol->receive_hoplimit = 0;
 	protocol->receive_pktinfo = 0;
-	protocol->multicast_address = NULL;
+	protocol->multicast_loopback = kDefaultMulticastLoopback;
+	protocol->multicast_interface = 0;
 	return protocol;
 }
 
@@ -1414,7 +1402,6 @@ ipv6_open(net_protocol* _protocol)
 ipv6_protocol::~ipv6_protocol()
 {
 	delete raw;
-	delete multicast_address;
 
 	MulticastGroupsLocker _;
 	multicast_filter.ClearStates();
@@ -1504,12 +1491,18 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 	if (level == IPPROTO_IPV6) {
 		// TODO: support more of these options
 
+		if (option == IPV6_MULTICAST_IF) {
+			return get_int_option(value, *_length,
+				protocol->multicast_interface);
+		}
 		if (option == IPV6_MULTICAST_HOPS) {
 			return get_int_option(value, *_length,
 				protocol->multicast_time_to_live);
 		}
-		if (option == IPV6_MULTICAST_LOOP)
-			return EOPNOTSUPP;
+		if (option == IPV6_MULTICAST_LOOP) {
+			return get_int_option(value, *_length,
+				protocol->multicast_loopback ? 1 : 0);
+		}
 		if (option == IPV6_UNICAST_HOPS)
 			return get_int_option(value, *_length, protocol->time_to_live);
 		if (option == IPV6_V6ONLY) {
@@ -1551,47 +1544,40 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 		// TODO: support more of these options
 
 		if (option == IPV6_MULTICAST_IF) {
-			if (length != sizeof(struct in6_addr))
-				return B_BAD_VALUE;
+			// RFC 3493, section 5.2: the index of the interface, or 0 to
+			// remove the previous setting
+			uint32 index;
+			status_t status = set_int_option(index, value, length);
+			if (status != B_OK)
+				return status;
 
-			struct sockaddr_in6* address = new (std::nothrow) sockaddr_in6;
-			if (address == NULL)
-				return B_NO_MEMORY;
-
-			if (user_memcpy(&address->sin6_addr, value, sizeof(in6_addr))
-					!= B_OK) {
-				delete address;
-				return B_BAD_ADDRESS;
+			if (index != 0) {
+				net_interface* interface
+					= sDatalinkModule->get_interface(sDomain, index);
+				if (interface == NULL)
+					return EADDRNOTAVAIL;
+				sDatalinkModule->put_interface(interface);
 			}
 
-			// Using the unspecifed address to remove the previous setting.
-			if (IN6_IS_ADDR_UNSPECIFIED(&address->sin6_addr)) {
-				delete address;
-				delete protocol->multicast_address;
-				protocol->multicast_address = NULL;
-				return B_OK;
-			}
-
-			struct net_interface* interface
-				= sDatalinkModule->get_interface_with_address(
-					(sockaddr*)address);
-			if (interface == NULL) {
-				delete address;
-				return EADDRNOTAVAIL;
-			}
-
-			delete protocol->multicast_address;
-			protocol->multicast_address = (struct sockaddr*)address;
-
-			sDatalinkModule->put_interface(interface);
+			// the send path reads it without a lock
+			protocol->multicast_interface = index;
 			return B_OK;
 		}
 		if (option == IPV6_MULTICAST_HOPS) {
 			return set_int_option(protocol->multicast_time_to_live,
 				value, length);
 		}
-		if (option == IPV6_MULTICAST_LOOP)
-			return EOPNOTSUPP;
+		if (option == IPV6_MULTICAST_LOOP) {
+			// RFC 3493, section 5.2: 1 (the default) or 0
+			int loop;
+			status_t status = set_int_option(loop, value, length);
+			if (status != B_OK)
+				return status;
+			if (loop != 0 && loop != 1)
+				return B_BAD_VALUE;
+			protocol->multicast_loopback = loop != 0;
+			return B_OK;
+		}
 		if (option == IPV6_UNICAST_HOPS)
 			return set_int_option(protocol->time_to_live, value, length);
 		if (option == IPV6_V6ONLY) {
@@ -1665,8 +1651,8 @@ ipv6_bind(net_protocol* protocol, const sockaddr* _address)
 		return B_OK;
 	}
 
-	return B_ERROR;
-		// address is unknown on this host
+	// the address is not one of this host's
+	return EADDRNOTAVAIL;
 }
 
 
@@ -1690,6 +1676,9 @@ ipv6_shutdown(net_protocol* protocol, int direction)
 {
 	return EOPNOTSUPP;
 }
+
+
+status_t ipv6_receive_data(net_buffer* buffer);
 
 
 static uint8
@@ -1789,6 +1778,32 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		*icmpChecksum = checksum;
 	}
 
+	if ((buffer->msg_flags & MSG_MCAST) != 0 && protocol != NULL
+		&& protocol->multicast_loopback
+		&& (interface->flags & IFF_LOOPBACK) == 0
+		&& route->interface_address->local != NULL) {
+		// IPV6_MULTICAST_LOOP: deliver a copy to the members of the group on
+		// the outgoing interface on this host, as if it had been received
+		// there. On a loopback interface, the packet itself comes back.
+		net_buffer* loopbackBuffer = gBufferModule->duplicate(buffer);
+		if (loopbackBuffer == NULL)
+			return B_NO_MEMORY;
+
+		status_t status = B_ERROR;
+		net_interface_address* address = sDatalinkModule->get_interface_address(
+			route->interface_address->local);
+		if (address != NULL) {
+			sDatalinkModule->put_interface_address(
+				loopbackBuffer->interface_address);
+			loopbackBuffer->interface_address = address;
+				// the buffer takes over ownership of the address
+			status = ipv6_receive_data(loopbackBuffer);
+		}
+
+		if (status != B_OK)
+			gBufferModule->free(loopbackBuffer);
+	}
+
 	char addrbuf[INET6_ADDRSTRLEN];
 	ip6_sprintf(&destination.sin6_addr, addrbuf);
 	TRACE_SK(protocol, "  SendRoutedData(): destination: %s", addrbuf);
@@ -1811,30 +1826,76 @@ ipv6_send_data(net_protocol* _protocol, net_buffer* buffer)
 	TRACE_SK(protocol, "SendData(%p [%" B_PRIu32 " bytes])", buffer,
 		buffer->size);
 
-	sockaddr_in6* destination = (sockaddr_in6*)buffer->destination;
+	// the datalink module sends multicast datagrams out of the interface
+	// IPV6_MULTICAST_IF chose, see ipv6_get_multicast_interface_address()
+	return sDatalinkModule->send_data(protocol, sDomain, buffer);
+}
 
-	// handle IPV6_MULTICAST_IF
-	if (IN6_IS_ADDR_MULTICAST(&destination->sin6_addr)
-		&& protocol != NULL && protocol->multicast_address != NULL) {
-		net_interface_address* address = sDatalinkModule->get_interface_address(
-			protocol->multicast_address);
-		if (address == NULL || (address->interface->flags & IFF_UP) == 0) {
-			sDatalinkModule->put_interface_address(address);
-			return EADDRNOTAVAIL;
-		}
 
-		sDatalinkModule->put_interface_address(buffer->interface_address);
-		buffer->interface_address = address;
-			// the buffer takes over ownership of the address
+/*!	Returns a reference to the first IPv6 address of \a interface that is
+	link-local if \a linkLocal is true, or not link-local otherwise. With
+	\a anyScope, the first IPv6 address of any scope is returned.
+*/
+static net_interface_address*
+get_interface_address_for_scope(net_interface* interface, bool linkLocal,
+	bool anyScope)
+{
+	net_interface_address* address = NULL;
+	while (sDatalinkModule->get_next_interface_address(interface, &address)) {
+		const sockaddr_in6* local = (const sockaddr_in6*)address->local;
+		if (local == NULL || local->sin6_family != AF_INET6
+			|| IN6_IS_ADDR_UNSPECIFIED(&local->sin6_addr))
+			continue;
 
-		net_route* route = sDatalinkModule->get_route(sDomain, address->local);
-		if (route == NULL)
-			return ENETUNREACH;
-
-		return sDatalinkModule->send_routed_data(route, buffer);
+		if (anyScope || IN6_IS_ADDR_LINKLOCAL(&local->sin6_addr) == linkLocal)
+			return address;
+				// the reference goes to the caller
 	}
 
-	return sDatalinkModule->send_data(protocol, sDomain, buffer);
+	return NULL;
+}
+
+
+status_t
+ipv6_get_multicast_interface_address(net_protocol* _protocol,
+	const struct sockaddr* _destination, net_interface_address** _address)
+{
+	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+	const sockaddr_in6* destination = (const sockaddr_in6*)_destination;
+	*_address = NULL;
+
+	if (destination == NULL || destination->sin6_family != AF_INET6
+		|| !IN6_IS_ADDR_MULTICAST(&destination->sin6_addr))
+		return B_OK;
+
+	// setsockopt() only ever changes the index as a whole, so it can be
+	// read without a lock
+	uint32 index = protocol->multicast_interface;
+	if (index == 0)
+		return B_OK;
+
+	net_interface* interface = sDatalinkModule->get_interface(sDomain, index);
+	if (interface == NULL)
+		return EADDRNOTAVAIL;
+
+	// Send from an address of the group's scope (RFC 6724, section 5,
+	// rule 2): a link-local one for an interface- or link-local group, and
+	// preferably another one for any other group.
+	net_interface_address* address = NULL;
+	if ((interface->flags & IFF_UP) != 0) {
+		bool linkLocal = IN6_IS_ADDR_MC_NODELOCAL(&destination->sin6_addr)
+			|| IN6_IS_ADDR_MC_LINKLOCAL(&destination->sin6_addr);
+		address = get_interface_address_for_scope(interface, linkLocal, false);
+		if (address == NULL)
+			address = get_interface_address_for_scope(interface, false, true);
+	}
+	sDatalinkModule->put_interface(interface);
+
+	if (address == NULL)
+		return EADDRNOTAVAIL;
+
+	*_address = address;
+	return B_OK;
 }
 
 
@@ -2311,7 +2372,8 @@ net_protocol_module_info gIPv6Module = {
 	NULL,		// process_ancillary_data()
 	ipv6_process_ancillary_data_no_container,
 	NULL,		// send_data_no_buffer()
-	NULL		// read_data_no_buffer()
+	NULL,		// read_data_no_buffer()
+	ipv6_get_multicast_interface_address
 };
 
 module_dependency module_dependencies[] = {

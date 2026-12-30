@@ -512,6 +512,9 @@ usb_disk_operation_interrupt(device_lun *lun, uint8* operation,
 			if (device->status == B_DEV_STALLED) {
 				TRACE("stall while transfering data\n");
 				usb_disk_clear_halt(directionIn ? device->bulk_in : device->bulk_out);
+				// let the caller know how much data actually arrived
+				if (transferedData < *dataLength)
+					*dataLength = transferedData;
 			} else {
 				TRACE_ALWAYS("sending or receiving of the data failed\n");
 				usb_disk_reset_recovery(device, _action);
@@ -1040,12 +1043,21 @@ usb_disk_inquiry(device_lun *lun)
 	for (uint32 tries = 0; tries < 3; tries++) {
 		// a failed try leaves dataLength at the bytes received
 		dataLength = sizeof(scsi_inquiry_6_parameter);
+		memset(&parameter, 0, sizeof(parameter));
 		result = usb_disk_operation(lun, commandBlock, 6, &parameter,
 			&dataLength, true, &action);
 		if (result == B_OK || (action != err_act_retry
 				&& action != err_act_many_retries)) {
 			break;
 		}
+	}
+	if (result == B_OK && dataLength < 2) {
+		// The rest was zeroed above, but the type and removable bits in the
+		// first two bytes are needed. Some devices send less than the
+		// 36 bytes SPC asks for.
+		TRACE_ALWAYS("short inquiry data: %" B_PRIuSIZE " bytes\n",
+			dataLength);
+		result = B_BAD_DATA;
 	}
 	if (result != B_OK) {
 		TRACE_ALWAYS("getting inquiry data failed: %s\n", strerror(result));
@@ -1137,6 +1149,7 @@ usb_disk_update_capacity_16(device_lun *lun)
 	for (int32 i = 0; i < 5; i++) {
 		// a failed try leaves dataLength at the bytes received
 		dataLength = sizeof(scsi_read_capacity_16_parameter);
+		memset(&parameter, 0, sizeof(parameter));
 		result = usb_disk_operation(lun, commandBlock, 16, &parameter,
 			&dataLength, true, &action);
 
@@ -1155,6 +1168,17 @@ usb_disk_update_capacity_16(device_lun *lun)
 		lun->media_changed = false;
 		usb_disk_reset_capacity(lun);
 		return result;
+	}
+
+	// We only use the block address and length, the first 12 bytes; some
+	// devices return less than the full 32 bytes.
+	if (dataLength < 12) {
+		TRACE_ALWAYS("short read capacity 16 data: %" B_PRIuSIZE " bytes\n",
+			dataLength);
+		lun->media_present = false;
+		lun->media_changed = false;
+		usb_disk_reset_capacity(lun);
+		return B_BAD_DATA;
 	}
 
 	uint32 blockSize = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);
@@ -1199,6 +1223,7 @@ usb_disk_update_capacity(device_lun *lun)
 	for (int32 i = 0; i < 5; i++) {
 		// a failed try leaves dataLength at the bytes received
 		dataLength = sizeof(scsi_read_capacity_10_parameter);
+		memset(&parameter, 0, sizeof(parameter));
 		result = usb_disk_operation(lun, commandBlock, 10, &parameter,
 			&dataLength, true, &action);
 
@@ -1223,6 +1248,15 @@ usb_disk_update_capacity(device_lun *lun)
 		lun->media_changed = false;
 		usb_disk_reset_capacity(lun);
 		return result;
+	}
+
+	if (dataLength < sizeof(scsi_read_capacity_10_parameter)) {
+		TRACE_ALWAYS("short read capacity data: %" B_PRIuSIZE " bytes\n",
+			dataLength);
+		lun->media_present = false;
+		lun->media_changed = false;
+		usb_disk_reset_capacity(lun);
+		return B_BAD_DATA;
 	}
 
 	uint32 blockSize = B_BENDIAN_TO_HOST_INT32(parameter.logical_block_length);

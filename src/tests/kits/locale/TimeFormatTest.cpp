@@ -42,6 +42,7 @@ class TimeFormatTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(EnUSLocale0325_ParseWithShortTimeFormat_ReturnsCorrectTime);
 	CPPUNIT_TEST(EnUSLocale1618_ParseWithShortTimeFormat_ReturnsCorrectTime);
 	CPPUNIT_TEST(EnUSLocale2359_ParseWithShortTimeFormat_ReturnsCorrectTime);
+	CPPUNIT_TEST(FrFRLocaleGarbage_ParseWithShortTimeFormat_ReturnsBadData);
 	CPPUNIT_TEST_SUITE_END();
 
 	void _TestFormat(const char* lang, const char* conv, const char* tz, time_t time,
@@ -104,6 +105,20 @@ public:
 	void EnUSLocale2359_ParseWithShortTimeFormat_ReturnsCorrectTime()
 	{
 		_TestParseTime("23:59", BTime(23, 59, 0));
+	}
+
+	void FrFRLocaleGarbage_ParseWithShortTimeFormat_ReturnsBadData()
+	{
+		BLanguage language("fr");
+		BFormattingConventions formatting("fr_FR");
+		BTimeFormat format(language, formatting);
+		BTime time(1, 2, 3);
+
+		CPPUNIT_ASSERT_EQUAL(B_BAD_DATA,
+			format.Parse("hello", B_SHORT_TIME_FORMAT, time));
+		CPPUNIT_ASSERT_EQUAL(B_BAD_DATA,
+			format.Parse("", B_SHORT_TIME_FORMAT, time));
+		CPPUNIT_ASSERT_EQUAL(BTime(1, 2, 3), time);
 	}
 };
 

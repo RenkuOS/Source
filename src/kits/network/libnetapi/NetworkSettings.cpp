@@ -1241,31 +1241,34 @@ bool
 BNetworkInterfaceSettings::IsAutoConfigure(int family) const
 {
 	BNetworkInterface interface(fName);
-	// TODO: this needs to happen at protocol level
-	if ((interface.Flags() & (IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) != 0)
-		return true;
 
-	BNetworkInterfaceAddress address;
-	status_t status = B_ERROR;
+	bool hasAddress = false;
+	int32 count = interface.CountAddresses();
+	for (int32 index = 0; index < count; index++) {
+		BNetworkInterfaceAddress address;
+		if (interface.GetAddressAt(index, address) != B_OK
+			|| address.Address().Family() != family)
+			continue;
 
-	int32 index = interface.FindFirstAddress(family);
-	if (index >= 0)
-		status = interface.GetAddressAt(index, address);
-	if (index < 0 || status != B_OK || address.Address().IsEmpty()) {
-		if (status == B_OK) {
-			// Check persistent settings for the mode -- the address
-			// can also be empty if the automatic configuration hasn't
-			// started yet (for example, because there is no link).
-			int32 index = FindFirstAddress(family);
-			if (index < 0)
-				index = FindFirstAddress(AF_UNSPEC);
-			if (index >= 0) {
-				const BNetworkInterfaceAddressSettings& address
-					= AddressAt(index);
-				return address.IsAutoConfigure();
-			}
-		}
+		if ((address.Flags() & (IFAF_AUTO_CONFIGURED | IFAF_CONFIGURING))
+				!= 0)
+			return true;
+		if (!address.Address().IsEmpty())
+			hasAddress = true;
 	}
+
+	if (hasAddress && (interface.Flags() & IFF_CONFIGURING) == 0)
+		return false;
+
+	// Check persistent settings for the mode -- there may be no address
+	// yet if the automatic configuration hasn't finished (or started, for
+	// example, because there is no link), or a configuration replacing the
+	// current address may still be running.
+	int32 index = FindFirstAddress(family);
+	if (index < 0)
+		index = FindFirstAddress(AF_UNSPEC);
+	if (index >= 0)
+		return AddressAt(index).IsAutoConfigure();
 
 	return false;
 }

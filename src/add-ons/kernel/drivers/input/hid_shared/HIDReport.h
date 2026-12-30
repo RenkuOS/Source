@@ -87,6 +87,7 @@ private:
 		uint8 *					fCurrentReport;
 		size_t					fCurrentReportLength;
 		int32					fBusyCount;
+		int32					fScheduleErrors;
 
 		Vector<uint32>			fUsages;
 

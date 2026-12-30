@@ -926,12 +926,133 @@ ieee80211_notify_scan_done(struct ieee80211vap* vap)
 }
 
 
+struct ReplayLogLimiter {
+	spinlock	lock;
+	uint32_t	logged;
+	uint32_t	suppressed;
+	bigtime_t	last_log;
+};
+
+
+static bool
+ieee80211_replay_log_allow(bigtime_t now, bigtime_t interval,
+	uint32_t initial_burst, uint32_t* logged, uint32_t* suppressed,
+	bigtime_t* last_log, uint32_t* suppressed_out)
+{
+	if (*logged < initial_burst || (now - *last_log) >= interval
+		|| now < *last_log) {
+		*suppressed_out = *suppressed;
+		*suppressed = 0;
+		*last_log = now;
+		(*logged)++;
+		return true;
+	}
+	(*suppressed)++;
+	return false;
+}
+
+
+static bool
+ieee80211_replay_log_check(ReplayLogLimiter* limiter, uint32_t* suppressed_out)
+{
+	cpu_status state = disable_interrupts();
+	acquire_spinlock(&limiter->lock);
+	bool shouldLog = ieee80211_replay_log_allow(system_time(), 5000000, 10,
+		&limiter->logged, &limiter->suppressed, &limiter->last_log,
+		suppressed_out);
+	release_spinlock(&limiter->lock);
+	restore_interrupts(state);
+	return shouldLog;
+}
+
+
+static void
+ieee80211_log_crypto_frame(const char* event, struct ieee80211vap* vap,
+	const struct ieee80211_frame* wh, const struct ieee80211_key* k,
+	const char* detail, int tid, uint32_t suppressed)
+{
+	const char* ifname = (vap != NULL && vap->iv_ifp != NULL)
+		? if_name(vap->iv_ifp) : "?";
+	int isGlobal = (vap != NULL && k != NULL)
+		? ieee80211_is_key_global(vap, k) : -1;
+	const char* keyScope = isGlobal < 0 ? "?" : (isGlobal ? "GTK" : "PTK");
+	int scanning = (vap != NULL && vap->iv_ic != NULL
+		&& (vap->iv_ic->ic_flags & IEEE80211_F_SCAN) != 0);
+
+	if (wh != NULL && k != NULL) {
+		uint16_t seq = (((uint16_t)wh->i_seq[0]
+			| ((uint16_t)wh->i_seq[1] << 8))) >> IEEE80211_SEQ_SEQ_SHIFT;
+		dprintf("wlan[%s]: %s (%s keyix=%u flags=0x%x tid=%d "
+			"mc=%d scan=%d): %s fc=0x%02x:%02x seq=%u "
+			"a1=%02x:%02x:%02x:%02x:%02x:%02x "
+			"a2=%02x:%02x:%02x:%02x:%02x:%02x (suppressed=%u)\n",
+			ifname, event, keyScope,
+			(unsigned int)k->wk_keyix, (unsigned int)k->wk_flags, tid,
+			IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 0, scanning, detail,
+			wh->i_fc[0], wh->i_fc[1], (unsigned int)seq,
+			wh->i_addr1[0], wh->i_addr1[1], wh->i_addr1[2],
+			wh->i_addr1[3], wh->i_addr1[4], wh->i_addr1[5],
+			wh->i_addr2[0], wh->i_addr2[1], wh->i_addr2[2],
+			wh->i_addr2[3], wh->i_addr2[4], wh->i_addr2[5],
+			(unsigned int)suppressed);
+	} else {
+		dprintf("wlan[%s]: %s (tid=%d): %s (suppressed=%u)\n",
+			ifname, event, tid, detail, (unsigned int)suppressed);
+	}
+}
+
+
+extern "C" void
+ieee80211_notify_pn_jump(struct ieee80211vap* vap,
+	const struct ieee80211_frame* wh, const struct ieee80211_key* k,
+	uint64_t prev_rsc, uint64_t pn, int tid)
+{
+	static ReplayLogLimiter sLimiter = { B_SPINLOCK_INITIALIZER, 0, 0, 0 };
+
+	uint32_t suppressed = 0;
+	if (!ieee80211_replay_log_check(&sLimiter, &suppressed))
+		return;
+
+	char detail[128];
+	snprintf(detail, sizeof(detail),
+		"%llu (0x%llx) -> %llu (0x%llx) delta=%llu",
+		(unsigned long long)prev_rsc, (unsigned long long)prev_rsc,
+		(unsigned long long)pn, (unsigned long long)pn,
+		(unsigned long long)(pn - prev_rsc));
+	ieee80211_log_crypto_frame("CCMP large PN jump", vap, wh, k, detail, tid,
+		suppressed);
+}
+
+
 void
 ieee80211_notify_replay_failure(struct ieee80211vap* vap,
 	const struct ieee80211_frame* wh, const struct ieee80211_key* k,
 	u_int64_t rsc, int tid)
 {
-	dprintf("%s not implemented, yet.\n", __func__);
+	static ReplayLogLimiter sLimiter = { B_SPINLOCK_INITIALIZER, 0, 0, 0 };
+
+	uint32_t suppressed = 0;
+	if (!ieee80211_replay_log_check(&sLimiter, &suppressed))
+		return;
+
+	uint64_t expected = (k != NULL && tid >= 0 && tid < IEEE80211_TID_SIZE)
+		? k->wk_keyrsc[tid] : 0;
+	uint32_t total = 0;
+	if (vap != NULL) {
+		bool isTkip = (k != NULL && k->wk_cipher != NULL
+			&& k->wk_cipher->ic_cipher == IEEE80211_CIPHER_TKIP);
+		total = (isTkip ? vap->iv_stats.is_rx_tkipreplay
+			: vap->iv_stats.is_rx_ccmpreplay) + 1;
+	}
+
+	char detail[128];
+	snprintf(detail, sizeof(detail),
+		"rx_pn=%llu (0x%llx) <= rsc=%llu (0x%llx) total=%u",
+		(unsigned long long)rsc, (unsigned long long)rsc,
+		(unsigned long long)expected, (unsigned long long)expected,
+		(unsigned int)total);
+	ieee80211_log_crypto_frame("replay failure", vap, wh, k, detail, tid,
+		suppressed);
 }
 
 

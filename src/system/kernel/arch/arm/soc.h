@@ -34,6 +34,11 @@ public:
 		return B_OK;
 	}
 
+	// Routes an interrupt to a CPU, returns the CPU it now goes to.
+	virtual int32 AssignToCpu(int32 irq, int32 cpu) {
+		return 0;
+	}
+
 	static InterruptController* Get() {
 		return sInstance;
 	}
@@ -58,6 +63,11 @@ public:
 	virtual void SetTimeout(bigtime_t timeout) = 0;
 	virtual bigtime_t Time() = 0;
 	virtual void Clear() = 0;
+
+	// called on each CPU but the boot one, whose timer the constructor sets up
+	virtual status_t PerCpuInit() {
+		return B_OK;
+	}
 
 	static HardwareTimer* Get() {
 		return sInstance;

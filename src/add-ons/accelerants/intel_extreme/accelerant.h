@@ -102,6 +102,9 @@ write32(uint32 encodedRegister, uint32 value)
 
 void dump_registers(void);
 
+// cursor.cpp
+extern void vlv_update_cursor_b(void);
+
 // dpms.cpp
 extern void enable_display_plane(bool enable);
 extern void set_display_power_mode(uint32 mode);

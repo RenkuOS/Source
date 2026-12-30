@@ -2333,8 +2333,12 @@ debug_nub_thread(void *)
 					InterruptsSpinLocker threadDebugInfoLocker(
 						thread->debug_info.lock);
 
-					ignore = thread->debug_info.ignore_signals;
-					ignoreOnce = thread->debug_info.ignore_signals_once;
+					// only threads of the debugged team
+					if (thread->team == nubThread->team) {
+						ignore = thread->debug_info.ignore_signals;
+						ignoreOnce = thread->debug_info.ignore_signals_once;
+					} else
+						result = B_BAD_THREAD_ID;
 				} else
 					result = B_BAD_THREAD_ID;
 

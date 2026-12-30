@@ -234,7 +234,7 @@ dump_full_table_of_contents(uchar* data, uint16 dataLength)
 
 static status_t
 read_table_of_contents(int deviceFD, uint32 first_session, uchar* buffer,
-	uint16 buffer_length, bool msf)
+	uint16 buffer_length, bool msf, size_t* _length)
 {
 	scsi_table_of_contents_command scsi_command;
 	raw_device_command raw_command;
@@ -281,7 +281,12 @@ read_table_of_contents(int deviceFD, uint32 first_session, uchar* buffer,
 				sizeof(raw_command)) == 0) {
 			if (raw_command.scsi_status == 0 && raw_command.cam_status == 1) {
 				// SUCCESS!!!
-				DBG(dump_full_table_of_contents(buffer, buffer_length));
+				// With B_RAW_DEVICE_REPORT_RESIDUAL, data_length now holds
+				// the number of bytes actually returned.
+				*_length = raw_command.data_length;
+				if (*_length > buffer_length)
+					*_length = buffer_length;
+				DBG(dump_full_table_of_contents(buffer, *_length));
 				return B_OK;
 			} else {
 				error = B_IO_ERROR;
@@ -534,15 +539,16 @@ Disc::Disc(int fd)
 */
 
 	status_t error = fSessionList ? B_OK : B_NO_MEMORY;
+	size_t length = 0;
 
 	// Attempt to read the table of contents, first in lba mode, then in msf
 	// mode
 	if (!error)
-		error = read_table_of_contents(fd, 1, data, kBlockSize, false);
+		error = read_table_of_contents(fd, 1, data, kBlockSize, false, &length);
 	if (error) {
 		TRACE(("%s: lba read_toc failed, trying msf instead\n",
 			kModuleDebugName));
-		error = read_table_of_contents(fd, 1, data, kBlockSize, true);
+		error = read_table_of_contents(fd, 1, data, kBlockSize, true, &length);
 	}
 
 	// Interpret the data returned, if successful
@@ -555,8 +561,22 @@ Disc::Disc(int fd)
 		entries = (cdrom_full_table_of_contents_entry*)(data + 4);
 		header->length = B_BENDIAN_TO_HOST_INT16(header->length);
 
-		count = (header->length - 2)
-			/ sizeof(cdrom_full_table_of_contents_entry);
+		// The length field does not count itself. Only trust as much data
+		// as the device claims and actually returned.
+		size_t dataLength = (size_t)header->length + 2;
+		if (dataLength > length)
+			dataLength = length;
+		if (dataLength < 4)
+			dataLength = 4;
+
+		count = (dataLength - 4) / sizeof(cdrom_full_table_of_contents_entry);
+
+		// _AdjustForYellowBook() may append one more entry, so always keep
+		// room for it in the buffer.
+		const int kMaxEntries = (kBlockSize - 4)
+			/ sizeof(cdrom_full_table_of_contents_entry) - 1;
+		if (count > kMaxEntries)
+			count = kMaxEntries;
 
 		count = _AdjustForYellowBook(entries, count);
 		error = _ParseTableOfContents(entries, count);

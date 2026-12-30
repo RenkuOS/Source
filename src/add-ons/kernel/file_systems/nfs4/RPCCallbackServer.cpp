@@ -111,8 +111,10 @@ CallbackServer::RegisterCallback(Callback* callback)
 		if (fCallbackArray != NULL)
 			memcpy(array, fCallbackArray, fArraySize * sizeof(CallbackSlot));
 
-		for (uint32 i = fArraySize; i < newSize; i++)
+		for (uint32 i = fArraySize; i < newSize; i++) {
+			array[i].fCallback = NULL;
 			array[i].fNext = i + 1;
+		}
 
 		array[newSize - 1].fNext = -1;
 
@@ -141,6 +143,7 @@ CallbackServer::UnregisterCallback(Callback* callback)
 	int32 id = callback->ID();
 
 	WriteLocker _(fArrayLock);
+	fCallbackArray[id].fCallback = NULL;
 	fCallbackArray[id].fNext = fFreeSlot;
 	fFreeSlot = id;
 
@@ -324,8 +327,18 @@ CallbackServer::ConnectionThread(ConnectionEntry* entry)
 
 		switch (request->Procedure()) {
 			case CallbackProcCompound:
-				GetCallback(request->ID())->EnqueueRequest(request, connection);
+			{
+				// Drop requests for unknown callbacks and requests that do
+				// not come from the server the callback was set up for.
+				Callback* callback = GetCallback(request->ID());
+				if (callback == NULL || !callback->IsFromServer(
+						connection->GetPeerAddress())) {
+					delete request;
+					break;
+				}
+				callback->EnqueueRequest(request, connection);
 				break;
+			}
 
 			case CallbackProcNull:
 				reply = CallbackReply::Create(request->XID());

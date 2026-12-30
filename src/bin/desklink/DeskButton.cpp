@@ -26,6 +26,7 @@
 
 #define OPEN_REF	'opre'
 #define DO_ACTION	'doac'
+#define REMOVE_LINK	'rmln'
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -37,11 +38,13 @@ extern const char *kAppSignature;
 
 
 DeskButton::DeskButton(BRect frame, entry_ref* ref, const char* name,
-		BList& titles, BList& actions, uint32 resizeMask, uint32 flags)
+		BList& titles, BList& actions, bool removable, uint32 resizeMask,
+		uint32 flags)
 	: BView(frame, name, resizeMask, flags),
 	fRef(*ref),
 	fActionList(actions),
-	fTitleList(titles)
+	fTitleList(titles),
+	fRemovable(removable)
 {
 	fSegments = new BBitmap(frame, B_RGBA32);
 	BNodeInfo::GetTrackerIcon(&fRef, fSegments, (icon_size)-1);
@@ -61,6 +64,9 @@ DeskButton::DeskButton(BMessage *message)
 		fActionList.AddItem(new BString(action));
 		index++;
 	}
+
+	if (message->FindBool("removable", &fRemovable) != B_OK)
+		fRemovable = false;
 
 	BRect bounds;
 	message->FindRect("bounds", &bounds);
@@ -100,6 +106,8 @@ DeskButton::Archive(BMessage *data, bool deep) const
 		data->AddString("action", *(BString*)fActionList.ItemAt(i));
 	}
 
+	data->AddBool("removable", fRemovable);
+
 	data->AddRect("bounds", fSegments->Bounds());
 
 	data->AddString("add_on", kAppSignature);
@@ -122,6 +130,18 @@ DeskButton::MessageReceived(BMessage *message)
 				action += " &";
 				system(action.String());
 			}
+			break;
+		}
+
+		case REMOVE_LINK:
+		{
+			// The name is a file name and may contain any character, so
+			// desklink gets it as an argument of its own instead of in a
+			// command line for the shell.
+			BString argument("--remove=");
+			argument << Name();
+			const char* arguments[] = { argument.String() };
+			be_roster->Launch(kAppSignature, 1, arguments);
 			break;
 		}
 
@@ -182,6 +202,12 @@ DeskButton::MouseDown(BPoint point)
 				message->AddString("action", *(BString*)fActionList.ItemAt(i));
 				menu->AddItem(new BMenuItem(((BString*)fTitleList.ItemAt(i))->String(), message));
 			}
+		}
+		if (fRemovable) {
+			if (fTitleList.CountItems() == 0 || fActionList.CountItems() == 0)
+				menu->AddSeparatorItem();
+			menu->AddItem(new BMenuItem(B_TRANSLATE("Remove replicant"),
+				new BMessage(REMOVE_LINK)));
 		}
 
 		menu->SetTargetForItems(this);

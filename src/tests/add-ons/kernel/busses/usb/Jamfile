@@ -4,3 +4,4 @@ SimpleTest uhci_decode : uhci_decode.cpp ;
 
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel busses usb ;
 SimpleTest XhciIsochronousTest : XhciIsochronousTest.cpp ;
+SimpleTest XhciRouteTest : XhciRouteTest.cpp ;
