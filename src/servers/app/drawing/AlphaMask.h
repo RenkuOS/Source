@@ -58,7 +58,7 @@ public:
 								{ return fOutsideOpacity; }
 
 			bool				HasShape(const shape_data& shape,
-									bool inverse) const;
+									int32 fillRule, bool inverse) const;
 
 protected:
 			ServerBitmap*		_CreateTemporaryBitmap(BRect bounds) const;
@@ -72,7 +72,8 @@ protected:
 private:
 	virtual	ServerBitmap*		_RenderSource(const IntRect& canvasBounds) = 0;
  	virtual	IntPoint			_Offset() = 0;
-	virtual	bool				_IsShape(const shape_data& shape) const;
+	virtual	bool				_IsShape(const shape_data& shape,
+									int32 fillRule) const;
 
 			void				_DropPreviousMask();
 			bool				_PreviousMaskChanged() const;
@@ -181,8 +182,8 @@ class ShapeAlphaMask : public VectorAlphaMask<ShapeAlphaMask>,
 	public DoublyLinkedListLinkImpl<ShapeAlphaMask> {
 private:
 								ShapeAlphaMask(AlphaMask* previousMask,
-									const shape_data& shape,
-									BPoint where, bool inverse);
+									const shape_data& shape, BPoint where,
+									int32 fillRule, bool inverse);
 								ShapeAlphaMask(AlphaMask* previousMask,
 									ShapeAlphaMask* other);
 
@@ -190,8 +191,8 @@ public:
 	virtual						~ShapeAlphaMask();
 
 	static	ShapeAlphaMask*		Create(AlphaMask* previousMask,
-									const shape_data& shape,
-									BPoint where, bool inverse);
+									const shape_data& shape, BPoint where,
+									int32 fillRule, bool inverse);
 
 			void				DrawVectors(Canvas* canvas);
 			BRect				DetermineBoundingBox() const;
@@ -199,13 +200,15 @@ public:
 
 private:
 	virtual void				_AddToCache();
-	virtual	bool				_IsShape(const shape_data& shape) const;
+	virtual	bool				_IsShape(const shape_data& shape,
+									int32 fillRule) const;
 
 private:
 	friend class AlphaMaskCache;
 
 			BReference<shape_data> fShape;
 			BRect				fShapeBounds;
+			const int32			fFillRule;
 	static	DrawState*			fDrawState;
 };
 

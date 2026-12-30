@@ -52,7 +52,7 @@ AlphaMaskCache::Put(ShapeAlphaMask* mask)
 	AutoLocker<BLocker> locker(fLock);
 
 	ShapeMaskElement element(mask->fShape, mask, mask->fPreviousContentNumber,
-		mask->fInverse);
+		mask->fFillRule, mask->fInverse);
 	std::pair<ShapeMaskSet::iterator, bool> inserted
 		= fShapeMasks.insert(element);
 	if (inserted.first->fMask != mask) {
@@ -97,7 +97,7 @@ AlphaMaskCache::Put(ShapeAlphaMask* mask)
 
 ShapeAlphaMask*
 AlphaMaskCache::Get(const shape_data& shape, AlphaMask* previousMask,
-	bool inverse)
+	int32 fillRule, bool inverse)
 {
 	AutoLocker<BLocker> locker(fLock);
 
@@ -109,7 +109,8 @@ AlphaMaskCache::Get(const shape_data& shape, AlphaMask* previousMask,
 #endif
 
 	ShapeMaskElement element(&shape, NULL,
-		previousMask != NULL ? previousMask->fContentNumber : 0, inverse);
+		previousMask != NULL ? previousMask->fContentNumber : 0, fillRule,
+		inverse);
 	ShapeMaskSet::iterator it = fShapeMasks.find(element);
  	if (it == fShapeMasks.end()) {
 		fMissCount++;
@@ -180,7 +181,7 @@ void
 AlphaMaskCache::_RemoveMask(ShapeAlphaMask* mask)
 {
 	fShapeMasks.erase(ShapeMaskElement(mask->fShape, mask,
-		mask->fPreviousContentNumber, mask->fInverse));
+		mask->fPreviousContentNumber, mask->fFillRule, mask->fInverse));
 	fMasksByUse.Remove(mask);
 
 	_ReferencePreviousMasks(mask, false);

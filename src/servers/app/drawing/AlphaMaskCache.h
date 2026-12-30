@@ -33,7 +33,7 @@ public:
 			status_t			Put(ShapeAlphaMask* mask);
 			ShapeAlphaMask*		Get(const shape_data& shape,
 									AlphaMask* previousMask,
-									bool inverse);
+									int32 fillRule, bool inverse);
 
 			void				Remove(AlphaMask* mask);
 
@@ -51,9 +51,10 @@ private:
 	struct ShapeMaskElement {
 		ShapeMaskElement(const shape_data* shape,
 			ShapeAlphaMask* mask, int64 previousContentNumber,
-			bool inverse)
+			int32 fillRule, bool inverse)
 			:
 			fShape(shape),
+			fFillRule(fillRule),
 			fInverse(inverse),
 			fMask(mask),
 			fPreviousContentNumber(previousContentNumber)
@@ -64,6 +65,8 @@ private:
 		{
 			if (fInverse != other.fInverse)
 				return fInverse < other.fInverse;
+			if (fFillRule != other.fFillRule)
+				return fFillRule < other.fFillRule;
 			if (fPreviousContentNumber != other.fPreviousContentNumber)
 				return fPreviousContentNumber < other.fPreviousContentNumber;
 
@@ -86,6 +89,7 @@ private:
 		}
 
 		const shape_data*	fShape;
+		int32				fFillRule;
 		bool				fInverse;
 		ShapeAlphaMask*		fMask;
 		int64				fPreviousContentNumber;

@@ -191,11 +191,12 @@ AlphaMask::BitmapSize() const
 	of its previous masks. Doing so again would not change the intersection.
 */
 bool
-AlphaMask::HasShape(const shape_data& shape, bool inverse) const
+AlphaMask::HasShape(const shape_data& shape, int32 fillRule,
+	bool inverse) const
 {
 	for (const AlphaMask* mask = this; mask != NULL;
 		mask = mask->fPreviousMask.Get()) {
-		if (mask->fInverse == inverse && mask->_IsShape(shape))
+		if (mask->fInverse == inverse && mask->_IsShape(shape, fillRule))
 			return true;
 	}
 	return false;
@@ -411,7 +412,7 @@ AlphaMask::_DropPreviousMask()
 
 
 bool
-AlphaMask::_IsShape(const shape_data& shape) const
+AlphaMask::_IsShape(const shape_data& shape, int32 fillRule) const
 {
 	return false;
 }
@@ -621,10 +622,11 @@ DrawState* ShapeAlphaMask::fDrawState = NULL;
 
 
 ShapeAlphaMask::ShapeAlphaMask(AlphaMask* previousMask,
-	const shape_data& shape, BPoint where, bool inverse)
+	const shape_data& shape, BPoint where, int32 fillRule, bool inverse)
 	:
 	VectorAlphaMask<ShapeAlphaMask>(previousMask, where, inverse),
-	fShape(new(std::nothrow) shape_data(shape), true)
+	fShape(new(std::nothrow) shape_data(shape), true),
+	fFillRule(fillRule)
 {
 	if (fDrawState == NULL)
 		fDrawState = new(std::nothrow) DrawState();
@@ -638,7 +640,8 @@ ShapeAlphaMask::ShapeAlphaMask(AlphaMask* previousMask,
 	:
 	VectorAlphaMask<ShapeAlphaMask>(previousMask, other),
 	fShape(other->fShape),
-	fShapeBounds(other->fShapeBounds)
+	fShapeBounds(other->fShapeBounds),
+	fFillRule(other->fFillRule)
 {
 }
 
@@ -650,16 +653,16 @@ ShapeAlphaMask::~ShapeAlphaMask()
 
 /* static */ ShapeAlphaMask*
 ShapeAlphaMask::Create(AlphaMask* previousMask, const shape_data& shape,
-	BPoint where, bool inverse)
+	BPoint where, int32 fillRule, bool inverse)
 {
 	// Look if we have a suitable cached mask
 	BReference<ShapeAlphaMask> mask(AlphaMaskCache::Default()->Get(shape,
-		previousMask, inverse), true);
+		previousMask, fillRule, inverse), true);
 
 	if (mask == NULL) {
 		// No cached mask, create new one
 		mask.SetTo(new(std::nothrow) ShapeAlphaMask(previousMask, shape,
-			BPoint(0, 0), inverse), true);
+			BPoint(0, 0), fillRule, inverse), true);
 	} else {
 		// Create new mask which reuses the parameters and the mask bitmap
 		// of the cache entry
@@ -678,6 +681,8 @@ ShapeAlphaMask::Create(AlphaMask* previousMask, const shape_data& shape,
 void
 ShapeAlphaMask::DrawVectors(Canvas* canvas)
 {
+	// The draw state is shared by all masks, so it cannot have the rule.
+	canvas->GetDrawingEngine()->SetFillRule(fFillRule);
 	canvas->GetDrawingEngine()->DrawShape(fBounds,
 		fShape->opCount, fShape->opList,
 		fShape->ptCount, fShape->ptList,
@@ -707,9 +712,10 @@ ShapeAlphaMask::_AddToCache()
 
 
 bool
-ShapeAlphaMask::_IsShape(const shape_data& shape) const
+ShapeAlphaMask::_IsShape(const shape_data& shape, int32 fillRule) const
 {
-	return fShape->opCount == shape.opCount && fShape->ptCount == shape.ptCount
+	return fFillRule == fillRule
+		&& fShape->opCount == shape.opCount && fShape->ptCount == shape.ptCount
 		&& memcmp(fShape->opList, shape.opList, shape.opSize) == 0
 		&& memcmp(fShape->ptList, shape.ptList, shape.ptSize) == 0;
 }
