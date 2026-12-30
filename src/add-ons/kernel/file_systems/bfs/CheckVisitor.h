@@ -65,6 +65,7 @@ private:
 			bool				_ControlValid();
 			bool				_CheckBitmapIsUsedAt(off_t block) const;
 			void				_SetCheckBitmapAt(off_t block);
+			status_t			_WriteCheckBitmap();
 			void				_MarkUnappliedFrees(off_t first, off_t end);
 			bool				_IsFreePending(off_t block) const;
 			status_t			_ApplyChangedRuns();
