@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src add-ons kernel busses gpio ;
+
+# the NVIDIA Tegra 2 driver reads the device tree the ARM kernel was given
+if $(TARGET_ARCH) = arm {
+	SubInclude HAIKU_TOP src add-ons kernel busses gpio tegra ;
+}

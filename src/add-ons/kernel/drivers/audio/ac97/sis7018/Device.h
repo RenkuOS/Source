@@ -51,6 +51,17 @@ public:
 		status_t			Read(uint8 *buffer, size_t *numBytes);
 		status_t			Write(const uint8 *buffer, size_t *numBytes);
 		status_t			Control(uint32 op, void *buffer, size_t length);
+
+		// for generic/multi.c, on kernel copies of the arguments
+		status_t			MultiGetDescription(multi_description *Description);
+		status_t			MultiGetEnabledChannels(multi_channel_enable *Enable);
+		status_t			MultiGetBuffers(multi_buffer_list* List);
+		status_t			MultiGetGlobalFormat(multi_format_info *Format);
+		status_t			MultiSetGlobalFormat(multi_format_info *Format);
+		status_t			MultiGetMix(multi_mix_value_info *Info);
+		status_t			MultiSetMix(multi_mix_value_info *Info);
+		status_t			MultiListMixControls(multi_mix_control_info* Info);
+		status_t			MultiBufferExchange(multi_buffer_info* Info);
 		status_t			Close();
 		status_t			Free();
 
@@ -73,16 +84,6 @@ private:
 		status_t			_ReserveDeviceOnBus(bool reserve);
 		void				_ResetCard(uint32 resetMask, uint32 releaseMask);
 
-		status_t			_MultiGetDescription(multi_description *Description);
-		status_t			_MultiGetEnabledChannels(multi_channel_enable *Enable);
-		status_t			_MultiSetEnabledChannels(multi_channel_enable *Enable);
-		status_t			_MultiGetBuffers(multi_buffer_list* List);
-		status_t			_MultiGetGlobalFormat(multi_format_info *Format);
-		status_t			_MultiSetGlobalFormat(multi_format_info *Format);
-		status_t			_MultiGetMix(multi_mix_value_info *Info);
-		status_t			_MultiSetMix(multi_mix_value_info *Info);
-		status_t			_MultiListMixControls(multi_mix_control_info* Info);
-		status_t			_MultiBufferExchange(multi_buffer_info* Info);
 
 		status_t			fStatus;
 		pci_info			fPCIInfo;

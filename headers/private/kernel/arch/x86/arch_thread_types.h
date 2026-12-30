@@ -109,6 +109,10 @@ struct arch_team {
 
 struct arch_fork_arg {
 	struct iframe	iframe;
+#ifdef __x86_64__
+	uint32			mxcsr;
+	uint16			fpu_control;
+#endif
 };
 
 

@@ -161,7 +161,8 @@
 SYMBOL(isr_array):
 	// Exceptions (0-19) and reserved interrupts (20-31).
 	DEFINE_ISR(0)
-	DEFINE_ISR(1)
+	.align 16
+	jmp		debug_exception_entry
 	DEFINE_ISR(2)
 	DEFINE_ISR(3)
 	DEFINE_ISR(4)
@@ -201,6 +202,92 @@ SYMBOL(isr_array):
 	.endr
 
 
+// The debug exception (1) starts on a stack of its own (IST 2), because it can
+// arrive before the stack pointer is a kernel stack. Loading SS (mov or pop)
+// holds a debug exception, such as a data watchpoint hit, until after the next
+// instruction. When that instruction enters the kernel (syscall, sysenter, an
+// "int n", or one that faults), the exception is delivered at the first
+// instruction of that entry: in kernel mode, but before the entry could
+// swapgs, and for syscall still on the user's stack. Without a stack of its
+// own the CPU would push the frame on the user's stack, and in any case the
+// handler would run with the user's GS.
+//
+// That stack is per CPU, and the handler can block, so leave it at once:
+//  - From userland, continue on the thread's kernel stack, where the frame
+//    would have gone without an IST stack.
+//  - In kernel mode with the user's GS base, nothing can be handled yet: the
+//    exception belongs to the instruction before the entry. Drop it and
+//    return there. The GS base tells this apart from any kernel code: the
+//    kernel's is a kernel address (bit 63 set), and userland cannot set one
+//    (THREAD_SET_GS_BASE refuses it, and FSGSBASE is not enabled).
+//  - In any other kernel code, continue on the interrupted stack.
+STATIC_FUNCTION(debug_exception_entry):
+	ASM_CLAC
+	push	%rax
+	push	%rcx
+	// The hardware frame is at 16(%rsp): RIP, CS, RFLAGS, RSP, SS.
+
+	testl	$3, 24(%rsp)
+	jnz		.Ldebug_from_user
+
+	// rdmsr returns the high half in %edx: bit 63 is its sign bit. pop
+	// leaves the flags alone.
+	push	%rdx
+	movl	$IA32_MSR_GS_BASE, %ecx
+	rdmsr
+	testl	%edx, %edx
+	pop		%rdx
+	jns		.Ldebug_with_user_gs
+
+	// Kernel code: continue on the interrupted stack.
+	movq	40(%rsp), %rax
+	jmp		.Ldebug_switch_stack
+
+.Ldebug_from_user:
+	swapgs
+	lfence
+	movq	%gs:ARCH_THREAD_syscall_rsp, %rax
+	swapgs
+
+.Ldebug_switch_stack:
+	// Copy the hardware frame to the new stack, 16-byte aligned as the CPU
+	// does, restore RAX and RCX, and go on like any other interrupt.
+	andq	$~15, %rax
+	subq	$40, %rax
+	movq	16(%rsp), %rcx
+	movq	%rcx, 0(%rax)
+	movq	24(%rsp), %rcx
+	movq	%rcx, 8(%rax)
+	movq	32(%rsp), %rcx
+	movq	%rcx, 16(%rax)
+	movq	40(%rsp), %rcx
+	movq	%rcx, 24(%rax)
+	movq	48(%rsp), %rcx
+	movq	%rcx, 32(%rax)
+	movq	8(%rsp), %rcx
+	movq	%rcx, -8(%rax)
+	movq	(%rsp), %rcx
+	leaq	-8(%rax), %rsp
+	pop		%rax
+	push	$0
+	push	$1
+	jmp		intr_bottom
+
+.Ldebug_with_user_gs:
+	// SYSENTER keeps TF, so a single step would trap again at the next
+	// instruction (SYSCALL clears it through IA32_MSR_FMASK). RF keeps an
+	// instruction breakpoint on the entry from raising the exception again.
+	andq	$~X86_EFLAGS_TRAP, 32(%rsp)
+	orq		$X86_EFLAGS_RESUME, 32(%rsp)
+	// Clear the status of the exception we drop.
+	movq	$0xffff0ff0, %rax
+	movq	%rax, %dr6
+	pop		%rcx
+	pop		%rax
+	iretq
+FUNCTION_END(debug_exception_entry)
+
+
 // Common interrupt handling code.
 STATIC_FUNCTION(intr_bottom):
 	// Coming from user-mode requires special handling.
@@ -219,16 +306,24 @@ STATIC_FUNCTION(intr_bottom):
 	// exception.
 	orq		$X86_EFLAGS_RESUME, IFRAME_flags(%rbp)
 
+	// Save the FPU state the interrupted kernel code may be using: x87 and
+	// SSE only (gKernelXsaveMask). The other states XSAVE knows (AVX,
+	// AVX-512: 2.7 kB with those, on a kernel stack of 16 kB, for every
+	// interrupt and page fault nested in kernel mode) are not used by kernel
+	// code, and userland's are not live here: they were saved to the thread
+	// when it entered the kernel through an interrupt, and are not preserved
+	// across a syscall. Kernel code that loads such state must keep
+	// interrupts disabled while it is live.
 	// xsave needs a 64-byte alignment
 	andq	$~63, %rsp
-	movq	(gFPUSaveLength), %rcx
+	movq	(gKernelFPUSaveLength), %rcx
 	subq	%rcx, %rsp
 	leaq	(%rsp), %rdi
 	shrq	$3, %rcx
 	movq	$0, %rax
 	rep stosq
-	movl	(gXsaveMask), %eax
-	movl	(gXsaveMask+4), %edx
+	movl	(gKernelXsaveMask), %eax
+	movl	(gKernelXsaveMask+4), %edx
 	movq	%rsp, %rdi
 	CODEPATCH_START
 	fxsaveq	(%rdi)
@@ -239,8 +334,8 @@ STATIC_FUNCTION(intr_bottom):
 	movq	IFRAME_vector(%rbp), %rax
 	call	*gInterruptHandlerTable(, %rax, 8)
 
-	movl	(gXsaveMask), %eax
-	movl	(gXsaveMask+4), %edx
+	movl	(gKernelXsaveMask), %eax
+	movl	(gKernelXsaveMask+4), %edx
 	movq	%rsp, %rdi
 	CODEPATCH_START
 	fxrstorq	(%rdi)

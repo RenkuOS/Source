@@ -194,6 +194,11 @@ PackageFileHeapAccessorBase::PackageFileHeapAccessorBase(
 	fCompressedHeapSize(0),
 	fUncompressedHeapSize(0),
 	fDecompressionAlgorithm(decompressionAlgorithm)
+#if defined(_BOOT_MODE)
+	,
+	fChunkBuffers(NULL),
+	fCachedChunkIndex(kNoCachedChunk)
+#endif
 {
 	if (fDecompressionAlgorithm != NULL)
 		fDecompressionAlgorithm->AcquireReference();
@@ -204,6 +209,9 @@ PackageFileHeapAccessorBase::~PackageFileHeapAccessorBase()
 {
 	if (fDecompressionAlgorithm != NULL)
 		fDecompressionAlgorithm->ReleaseReference();
+#if defined(_BOOT_MODE)
+	free(fChunkBuffers);
+#endif
 }
 
 
@@ -259,6 +267,20 @@ PackageFileHeapAccessorBase::ReadDataToOutput(off_t offset, size_t size,
 	localScratch.iov_base = (quadChunkBuffer + (kChunkSize * 2));
 	localScratch.iov_len = kChunkSize * 2;
 	scratch = &localScratch;
+#elif defined(_BOOT_MODE)
+	// The boot loader reads each file in several small pieces (ELF headers,
+	// segments, symbols), most of them in the same chunk, and consecutive
+	// files often share a chunk. Firmware block I/O can be slow (about
+	// 0.7 MB/s on the Raspberry Pi 4), so keep the buffers and remember which
+	// chunk the uncompressed one holds instead of reading and decompressing
+	// that chunk again for every read.
+	if (fChunkBuffers == NULL) {
+		fChunkBuffers = malloc(2 * kChunkSize);
+		if (fChunkBuffers == NULL)
+			return B_NO_MEMORY;
+	}
+	compressedDataBuffer = (uint16*)fChunkBuffers;
+	uncompressedDataBuffer = (uint16*)((uint8*)fChunkBuffers + kChunkSize);
 #else
 	MemoryDeleter compressedMemoryDeleter, uncompressedMemoryDeleter;
 	compressedDataBuffer = (uint16*)malloc(kChunkSize);
@@ -276,8 +298,19 @@ PackageFileHeapAccessorBase::ReadDataToOutput(off_t offset, size_t size,
 	size_t remainingBytes = size;
 
 	while (remainingBytes > 0) {
+#if defined(_BOOT_MODE)
+		status_t error = B_OK;
+		if (chunkIndex != fCachedChunkIndex) {
+			fCachedChunkIndex = kNoCachedChunk;
+			error = ReadAndDecompressChunk(chunkIndex, compressedDataBuffer,
+				uncompressedDataBuffer, scratch);
+			if (error == B_OK)
+				fCachedChunkIndex = chunkIndex;
+		}
+#else
 		status_t error = ReadAndDecompressChunk(chunkIndex,
 			compressedDataBuffer, uncompressedDataBuffer, scratch);
+#endif
 		if (error != B_OK)
 			return error;
 

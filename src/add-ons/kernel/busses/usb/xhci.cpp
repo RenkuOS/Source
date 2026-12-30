@@ -30,6 +30,7 @@
 #include "xhci_jh7110.h"
 #endif
 #include "xhci_isochronous.h"
+#include "xhci_route.h"
 
 
 #define CALLED(x...)	TRACE_MODULE("CALLED %s\n", __PRETTY_FUNCTION__)
@@ -684,6 +685,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fDcbaArea(-1),
 		fCmdCompSem(-1),
 		fStopThreads(false),
+		fGone(0),
 		fRootHub(NULL),
 		fPortCount(0),
 		fSlotCount(0),
@@ -921,6 +923,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	install_io_interrupt_handler(fIRQ, InterruptHandler, (void *)this, 0);
 
 	memset(fPortSpeeds, 0, sizeof(fPortSpeeds));
+	memset(fPortGoneChange, 0, sizeof(fPortGoneChange));
 	memset((void*)fDevices, 0, sizeof(fDevices));
 
 	fInitOK = true;
@@ -1207,6 +1210,9 @@ XHCI::SubmitTransfer(Transfer *transfer)
 	// short circuit the root hub
 	if (transfer->TransferPipe()->DeviceAddress() == 1)
 		return fRootHub->ProcessTransfer(this, transfer);
+
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	TRACE("SubmitTransfer(%p)\n", transfer);
 	Pipe *pipe = transfer->TransferPipe();
@@ -1671,11 +1677,19 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 		endpoint->next = 0;
 
 		// Set dequeue pointer location to the beginning of the ring.
-		SetTRDequeue(endpoint->trb_addr, 0, endpoint->id + 1,
-			endpoint->device->slot);
+		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr,
+			endpointLocker);
+		if (status == B_OK && !endpoint->td_list.IsEmpty()) {
+			// Linked while _SetEndpointDequeue() had the lock dropped for a
+			// retry: its doorbell went to the old dequeue pointer.
+			Ring(endpoint->device->slot, endpoint->id + 1);
+		}
 
 		// We don't need to do anything else to restart the ring, as it will resume
 		// operation as normal upon the next doorbell. (XHCI 1.2 § 4.6.9 p136.)
+	} else if (atomic_get(&fGone) != 0) {
+		// The controller has left the bus and will not touch the ring again:
+		// the TDs are freed below.
 	} else {
 		// We couldn't stop the endpoint. Most likely the device has been
 		// removed and the endpoint was stopped by the hardware, or is
@@ -1703,8 +1717,18 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	}
 
 	xhci_td* td;
-	while ((td = tdList.RemoveHead()) != NULL)
+	while ((td = tdList.RemoveHead()) != NULL) {
+		// A TD linked while the endpoint was unlocked above still has its
+		// transfer (it isn't in transfers[]). Nothing else will finish it once
+		// its TD is gone, so cancel it like the others.
+		if (td->transfer != NULL) {
+			if (!force)
+				td->transfer->Finished(B_CANCELED, 0);
+			delete td->transfer;
+			td->transfer = NULL;
+		}
 		FreeDescriptor(td);
+	}
 
 	return B_OK;
 }
@@ -2025,10 +2049,29 @@ XHCI::ReadDescriptor(xhci_td *descriptor, generic_io_vec *vector, size_t vectorC
 
 Device *
 XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
-	usb_speed speed)
+	uint8 parentPort, usb_speed speed)
 {
-	TRACE("AllocateDevice hubAddress %d hubPort %d speed %d\n", hubAddress,
-		hubPort, speed);
+	TRACE("AllocateDevice hubAddress %d hubPort %d parentPort %d speed %d\n",
+		hubAddress, hubPort, parentPort, speed);
+
+	// The route string names the port of every hub on the way from the root
+	// hub port to the device. hubAddress and hubPort cannot be used for it:
+	// behind a full or low speed hub they are those of the hub that holds
+	// the transaction translator, and not the hub and port the device is
+	// attached to.
+	uint8 rhPort = parentPort;
+	uint32 route = 0;
+	if (parent->Parent() != RootObject()) {
+		struct xhci_device *parentDevice
+			= (struct xhci_device *)parent->ControllerCookie();
+		if (parentDevice == NULL
+			|| !xhci_child_route(parentDevice->route, parentPort, &route)) {
+			TRACE_ERROR("AllocateDevice: no route to port %d of hub %d\n",
+				parentPort, parent->DeviceAddress());
+			return NULL;
+		}
+		rhPort = parentDevice->rh_port;
+	}
 
 	uint8 slot = XHCI_MAX_SLOTS;
 	status_t status = EnableSlot(&slot);
@@ -2068,27 +2111,15 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 	_WriteContext(&device->input_ctx->input.dropFlags, 0);
 	_WriteContext(&device->input_ctx->input.addFlags, 3);
 
-	uint8 rhPort = hubPort;
-	uint32 route = 0;
-	for (Device *hubDevice = parent; hubDevice != RootObject();
-			hubDevice = (Device *)hubDevice->Parent()) {
-		if (hubDevice->Parent() == RootObject())
-			break;
-
-		if (rhPort > 15)
-			rhPort = 15;
-		route = route << 4;
-		route |= rhPort;
-
-		rhPort = hubDevice->HubPort();
-	}
+	device->rh_port = rhPort;
+	device->route = route;
 
 	uint32 dwslot0 = SLOT_0_NUM_ENTRIES(1) | SLOT_0_ROUTE(route);
 
 	// Get speed of port, only if device connected to root hub port
 	// else we have to rely on value reported by the Hub Explore thread
 	if (route == 0) {
-		GetPortSpeed(hubPort - 1, &speed);
+		GetPortSpeed(rhPort - 1, &speed);
 		TRACE("speed updated %d\n", speed);
 	}
 
@@ -2598,6 +2629,13 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 	if (endpoint->quarantined)
 		return B_DEV_STALLED;
 
+	// The pipe's teardown marks it closing before CancelQueuedTransfers()
+	// takes this lock to collect the queued TDs: one linked after that would
+	// be left behind, holding a reference to the pipe.
+	if (descriptor->transfer != NULL
+		&& descriptor->transfer->TransferPipe()->IsClosing())
+		return B_DEV_NOT_READY;
+
 	// "used" refers to the number of currently linked TDs, not the number of
 	// used TRBs on the ring (we use 2 TRBs on the ring per transfer.)
 	// Furthermore, we have to leave an empty item between the head and tail.
@@ -2910,6 +2948,18 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
 
+	if (atomic_get(&fGone) != 0
+		|| (portStatus == 0xffffffff && _ControllerGone())) {
+		// All ones would read as connected, enabled and over current, with
+		// every change bit set. Report the port as empty instead, with one
+		// connection change, so that the hub removes the device on it.
+		if (fPortGoneChange[index]) {
+			fPortGoneChange[index] = false;
+			status->change = PORT_STATUS_CONNECTION;
+		}
+		return B_OK;
+	}
+
 	// build the status
 	switch (PS_SPEED_GET(portStatus)) {
 	case 3:
@@ -2966,6 +3016,8 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 	TRACE("set port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
 	uint32 portStatus = ReadOpReg(portRegister) & ~PS_CLEAR;
@@ -3002,6 +3054,8 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 	TRACE("clear port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
 	uint32 portStatus = ReadOpReg(portRegister) & ~PS_CLEAR;
@@ -3093,6 +3147,33 @@ XHCI::ControllerReset()
 }
 
 
+/*!	Returns whether the controller has left the bus. A controller behind a
+	Thunderbolt bridge is powered off by the firmware when the last device is
+	unplugged from its port, and its registers then read as all ones, which
+	no real status register holds. Without this, the root hub reports all its
+	ports as connected and over current over and over, and every command and
+	transfer waits for its timeout. Once the controller is gone, the root hub
+	reports each port as disconnected once, so that the devices behind it are
+	removed, and commands and transfers fail at once.
+*/
+bool
+XHCI::_ControllerGone()
+{
+	if (atomic_get(&fGone) != 0)
+		return true;
+	if (ReadOpReg(XHCI_STS) != 0xffffffff)
+		return false;
+
+	for (uint8 i = 0; i < fPortCount; i++)
+		fPortGoneChange[i] = true;
+	if (atomic_get_and_set(&fGone, 1) == 0) {
+		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
+			"its devices\n");
+	}
+	return true;
+}
+
+
 int32
 XHCI::InterruptHandler(void* data)
 {
@@ -3106,6 +3187,11 @@ XHCI::Interrupt()
 	SpinLocker _(&fSpinlock);
 
 	uint32 status = ReadOpReg(XHCI_STS);
+	if (status == 0xffffffff) {
+		// The controller has left the bus: the interrupt is not ours.
+		_ControllerGone();
+		return B_UNHANDLED_INTERRUPT;
+	}
 	uint32 temp = ReadRunReg32(XHCI_IMAN(0));
 	WriteOpReg(XHCI_STS, status);
 	WriteRunReg32(XHCI_IMAN(0), temp);
@@ -3145,6 +3231,8 @@ XHCI::Ring(uint8 slot, uint8 endpoint)
 		panic("Ring() invalid slot/endpoint combination\n");
 	if (slot > fSlotCount || endpoint >= XHCI_MAX_ENDPOINTS)
 		panic("Ring() invalid slot or endpoint\n");
+	if (atomic_get(&fGone) != 0)
+		return;
 
 	// Make sure the controller sees the TRBs before the doorbell.
 	xhci_dma_write_barrier();
@@ -3680,8 +3768,9 @@ XHCI::ProcessRecoveryRequests()
 
 			Transfer* transfers[XHCI_MAX_TRANSFERS];
 			int32 transfersCount = 0;
+			DoublyLinkedList<xhci_td> freedTDs;
 			status_t status = RecoverEndpoint(endpoint, transfers,
-				&transfersCount);
+				&transfersCount, freedTDs);
 
 			// Quarantine while the endpoint is still protected from pipe
 			// teardown; after clearing fRecoveryRunning it must not be touched.
@@ -3699,6 +3788,18 @@ XHCI::ProcessRecoveryRequests()
 				transfers[i]->Finished(B_CANCELED, 0);
 				delete transfers[i];
 			}
+
+			// TDs linked while RecoverEndpoint() had the endpoint unlocked
+			// still have their transfers; cancel those as well.
+			xhci_td* td;
+			while ((td = freedTDs.RemoveHead()) != NULL) {
+				if (td->transfer != NULL) {
+					td->transfer->Finished(B_CANCELED, 0);
+					delete td->transfer;
+					td->transfer = NULL;
+				}
+				FreeDescriptor(td);
+			}
 		}
 	}
 }
@@ -3706,10 +3807,16 @@ XHCI::ProcessRecoveryRequests()
 
 /*! Like CancelQueuedTransfers(), but the transfer callbacks are left to the
 	caller, and failures of the dequeue command are reported.
+
+	\param transfers Receives the transfers queued when recovery started; it
+		must have room for XHCI_MAX_TRANSFERS.
+	\param freedTDs Receives the TDs taken off the endpoint, for the caller
+		to free. Those linked while the endpoint was unlocked for the
+		commands still have their transfers, which the caller must cancel.
 */
 status_t
 XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
-	int32* transfersCount)
+	int32* transfersCount, DoublyLinkedList<xhci_td>& freedTDs)
 {
 	if (endpoint->trbs == NULL || endpoint->device == NULL)
 		return B_NO_INIT;
@@ -3736,8 +3843,7 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 
 	endpointLocker.Lock();
 
-	DoublyLinkedList<xhci_td> tdList;
-	tdList.TakeFrom(&endpoint->td_list);
+	freedTDs.TakeFrom(&endpoint->td_list);
 
 	if (status == B_OK) {
 		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
@@ -3748,14 +3854,8 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 			endpoint->device->slot);
 	} else {
 		// Hardware may still reference these TDs; keep them.
-		endpoint->td_list.TakeFrom(&tdList);
+		endpoint->td_list.TakeFrom(&freedTDs);
 	}
-
-	endpointLocker.Unlock();
-
-	xhci_td* td;
-	while ((td = tdList.RemoveHead()) != NULL)
-		FreeDescriptor(td);
 
 	return status;
 }
@@ -3783,6 +3883,9 @@ XHCI::DumpRing(xhci_trb *trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb)
 {
+	if (atomic_get(&fGone) != 0)
+		return B_DEV_NOT_READY;
+
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
@@ -3793,6 +3896,13 @@ XHCI::DoCommand(xhci_trb* trb)
 
 	// Begin with a 50ms timeout.
 	if (acquire_sem_etc(fCmdCompSem, 1, B_RELATIVE_TIMEOUT, 50 * 1000) != B_OK) {
+		if (_ControllerGone()) {
+			// no answer will ever come
+			fCmdAddr = 0;
+			Unlock();
+			return B_DEV_NOT_READY;
+		}
+
 		// We've hit the timeout. In some error cases, interrupts are not
 		// generated; so here we force the event ring to be polled once.
 		release_sem(fEventSem);
@@ -4001,12 +4111,12 @@ XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
 	endpoint, never runs, and waits out the whole control timeout (5 s,
 	Pipe.cpp) before CancelQueuedTransfers() finally resets it.
 
-	The ring is not cleared. The dequeue pointer is moved to where the next TD
-	will be (or already was) linked: after the reset it still points into the
-	halted TD, whose TRBs have just been freed.
+	The ring is not cleared. The dequeue pointer is moved past the halted TD
+	\a td, to where the next TD is (or will be) linked: after the reset it
+	still points into the halted TD, whose TRBs are freed after this returns.
 */
 void
-XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
+XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 {
 	// PurgeEndpointRecovery() takes this lock after it set tearingDown, so
 	// the endpoint and its device stay while the commands run.
@@ -4016,20 +4126,21 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 	if (device == NULL || endpoint->tearingDown
 			|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
 		return;
-	const uint32 resume = endpoint->next;
+	// The Link TRB at the end of the halted TD returns to its Event Data TRB
+	// on the ring; _LinkDescriptorForPipe() put the next TD right after that.
+	const phys_addr_t resume = B_LENDIAN_TO_HOST_INT64(
+		td->trbs[td->trb_used].address) + sizeof(xhci_trb);
 	const uint8 slot = device->slot;
 
 	// Not held across the commands, as in CancelQueuedTransfers(). A halted
 	// endpoint posts no transfer events, but a submitter may link a new TD
-	// meanwhile; it goes at "resume", which is where the dequeue pointer is
-	// set below, and the doorbell afterwards starts it.
+	// meanwhile; it goes at or after "resume", which is where the dequeue
+	// pointer is set below, and the doorbell afterwards starts it.
 	endpointLocker.Unlock();
 
 	status_t status = ResetEndpoint(false, endpoint);
-	if (status == B_OK) {
-		status = SetTRDequeue(endpoint->trb_addr + resume * sizeof(xhci_trb),
-			0, endpoint->id + 1, slot);
-	}
+	if (status == B_OK)
+		status = _SetEndpointDequeue(endpoint, resume, endpointLocker);
 	if (status != B_OK) {
 		// Leave it to the old path: the next transfer's timeout ends in
 		// CancelQueuedTransfers(), which resets the endpoint as well.
@@ -4042,12 +4153,72 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint)
 
 	TRACE_ALWAYS("recovered halted endpoint %" B_PRIu32 " on slot %" B_PRIu8
 		"\n", (uint32)endpoint->id + 1, slot);
-	Ring(slot, endpoint->id + 1);
+
+	// Only ring if there is something to run. A doorbell on an empty ring
+	// just moves the endpoint to Running, which the output context may not
+	// show yet when the driver's CancelQueuedTransfers() that usually follows
+	// a stall reads it (see _SetEndpointDequeue()).
+	endpointLocker.Lock();
+	if (!endpoint->td_list.IsEmpty())
+		Ring(slot, endpoint->id + 1);
 }
 
 
+/*!	Moves the dequeue pointer of an endpoint that has just been stopped or
+	reset. StopEndpoint() sends no command when the output context reads
+	Stopped, but on some controllers that state lags a doorbell ring by up to
+	a few ms (Linux's xhci-ring.c notes the same). The endpoint is then
+	Running, and Set TR Dequeue Pointer fails with a Context State Error
+	(XHCI 1.2 § 4.6.10 p142). Software and controller would then disagree
+	about the ring position, and the next transfer would wait out its
+	timeout. So stop the endpoint for real and try again, for about 100 ms.
+
+	\a endpointLocker may be locked or not; if locked, it is unlocked around
+	the Stop Endpoint commands, as in CancelQueuedTransfers().
+*/
 status_t
-XHCI::StopEndpoint(bool suspend, xhci_endpoint* endpoint)
+XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
+	MutexLocker& endpointLocker)
+{
+	const uint8 slot = endpoint->device->slot;
+	uint8 completionCode;
+	status_t status = SetTRDequeue(dequeue, 0, endpoint->id + 1, slot,
+		&completionCode);
+	for (int32 i = 0; status == B_IO_ERROR
+			&& completionCode == COMP_CONTEXT_STATE && i < 10; i++) {
+		const bool locked = endpointLocker.IsLocked();
+		if (locked)
+			endpointLocker.Unlock();
+
+		status_t stopStatus = StopEndpoint(false, endpoint, true);
+		if (stopStatus == B_DEV_STALLED)
+			stopStatus = ResetEndpoint(false, endpoint);
+		if (stopStatus != B_OK) {
+			// While the endpoint is still starting, Stop Endpoint fails with
+			// a Context State Error as well.
+			snooze(10000);
+		}
+
+		if (locked)
+			endpointLocker.Lock();
+		status = SetTRDequeue(dequeue, 0, endpoint->id + 1, slot,
+			&completionCode);
+	}
+
+	if (status != B_OK) {
+		TRACE_ERROR("could not set the dequeue pointer of endpoint %" B_PRIu32
+			" on slot %" B_PRIu8 ": %s\n", (uint32)endpoint->id + 1, slot,
+			strerror(status));
+	}
+	return status;
+}
+
+
+/*!	With \a force, the command is sent even if the output context reads
+	Stopped, which may be stale (see _SetEndpointDequeue()).
+*/
+status_t
+XHCI::StopEndpoint(bool suspend, xhci_endpoint* endpoint, bool force)
 {
 	TRACE("Stop Endpoint\n");
 
@@ -4056,6 +4227,8 @@ XHCI::StopEndpoint(bool suspend, xhci_endpoint* endpoint)
 			TRACE("Stop Endpoint: error, halted");
 			return B_DEV_STALLED;
 		case ENDPOINT_STATE_STOPPED:
+			if (force)
+				break;
 			TRACE("Stop Endpoint: already stopped");
 			return B_OK;
 		default:
@@ -4074,8 +4247,12 @@ XHCI::StopEndpoint(bool suspend, xhci_endpoint* endpoint)
 }
 
 
+/*!	\a completionCode, if given, is set to the command's completion code when
+	the command failed with one (B_IO_ERROR), to 0 otherwise.
+*/
 status_t
-XHCI::SetTRDequeue(uint64 dequeue, uint16 stream, uint8 endpoint, uint8 slot)
+XHCI::SetTRDequeue(uint64 dequeue, uint16 stream, uint8 endpoint, uint8 slot,
+	uint8* completionCode)
 {
 	TRACE("Set TR Dequeue\n");
 	xhci_trb trb;
@@ -4086,7 +4263,12 @@ XHCI::SetTRDequeue(uint64 dequeue, uint16 stream, uint8 endpoint, uint8 slot)
 	trb.flags = TRB_3_TYPE(TRB_TYPE_SET_TR_DEQUEUE)
 		| TRB_3_SLOT(slot) | TRB_3_ENDPOINT(endpoint);
 
-	return DoCommand(&trb);
+	status_t status = DoCommand(&trb);
+	if (completionCode != NULL) {
+		*completionCode = status == B_IO_ERROR
+			? TRB_2_COMP_CODE_GET(trb.status) : 0;
+	}
+	return status;
 }
 
 
@@ -4256,7 +4438,7 @@ XHCI::FinishTransfers()
 				} else if (transfer->IsochronousData() == NULL
 					&& (completionCode == COMP_STALL
 						|| _MayRecoverHaltedEndpoint(endpoint))) {
-					_RecoverHaltedEndpoint(endpoint);
+					_RecoverHaltedEndpoint(endpoint, td);
 				}
 			}
 

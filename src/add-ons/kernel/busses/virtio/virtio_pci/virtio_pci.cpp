@@ -58,6 +58,8 @@ typedef struct {
 	addr_t isrAddr;
 	addr_t notifyAddr;
 	uint32 notifyOffsetMultiplier;
+	uint32 notifyLength;
+	uint32 deviceConfigLength;
 	uint32 irq;
 	virtio_irq_type irq_type;
 	virtio_sim sim;
@@ -136,37 +138,126 @@ legacy_write_32(virtio_pci_sim_info* bus, addr_t address, uint32 value)
 }
 
 
+static void
+modern_write_64(addr_t address, uint64 value)
+{
+	volatile uint32* reg = (volatile uint32*)address;
+	reg[0] = (uint32)value;
+	reg[1] = (uint32)(value >> 32);
+}
+
+
 static status_t
 virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
 	void* buffer, size_t size)
 {
 	uint8 capabilityOffset;
-	if (bus->pci->find_pci_capability(bus->device, PCI_cap_id_vendspec, &capabilityOffset) != B_OK)
+	if (bus->pci->find_pci_capability(bus->device, PCI_cap_id_vendspec,
+		&capabilityOffset) != B_OK)
 		return B_ENTRY_NOT_FOUND;
 
-	if (size < sizeof(virtio_pci_cap))
+	if (size < sizeof(virtio_pci_cap) || size > 32
+		|| (size & (sizeof(uint32) - 1)) != 0)
 		return B_RESULT_NOT_REPRESENTABLE;
-	union regs {
-		uint32 reg[8];
+
+	union {
 		struct virtio_pci_cap capability;
-	} * v = (union regs*)buffer;
+		uint32 reg[8];
+	} data;
 
-	while (capabilityOffset != 0) {
-		for (int i = 0; i < 4; i++) {
-			v->reg[i] = bus->pci->read_pci_config(bus->device, capabilityOffset + i * 4, 4);
-		}
-		if (v->capability.cfg_type == cfgType)
+	for (uint32 pass = 0; capabilityOffset != 0 && pass < 64; pass++) {
+		capabilityOffset &= ~3;
+		if (capabilityOffset == 0)
 			break;
-		capabilityOffset = v->capability.cap_next;
-	}
-	if (capabilityOffset == 0)
-		return B_ENTRY_NOT_FOUND;
+		if (capabilityOffset > 256 - sizeof(uint32))
+			return B_BAD_DATA;
 
-	if (v->capability.length > sizeof(virtio_pci_cap)) {
-		size_t length = min_c(ROUNDUP(v->capability.length, sizeof(uint32)), size);
-		for (size_t i = 4; i < length / sizeof(uint32); i++)
-			v->reg[i] = bus->pci->read_pci_config(bus->device, capabilityOffset + i * 4, 4);
+		data.reg[0] = bus->pci->read_pci_config(bus->device,
+			capabilityOffset, sizeof(uint32));
+		if (data.capability.cap_vndr != PCI_cap_id_vendspec) {
+			capabilityOffset = data.capability.cap_next;
+			continue;
+		}
+
+		if (capabilityOffset > 256 - sizeof(struct virtio_pci_cap))
+			return B_BAD_DATA;
+
+		for (size_t i = 1; i < sizeof(struct virtio_pci_cap) / sizeof(uint32); i++) {
+			data.reg[i] = bus->pci->read_pci_config(bus->device,
+				(uint16)(capabilityOffset + i * sizeof(uint32)), sizeof(uint32));
+		}
+
+		if (data.capability.cfg_type == cfgType
+			&& data.capability.cap_len >= size) {
+			for (size_t i = sizeof(struct virtio_pci_cap) / sizeof(uint32);
+				i < size / sizeof(uint32); i++) {
+				data.reg[i] = bus->pci->read_pci_config(bus->device,
+					(uint16)(capabilityOffset + i * sizeof(uint32)), sizeof(uint32));
+			}
+
+			memcpy(buffer, &data, size);
+			return B_OK;
+		}
+
+		capabilityOffset = data.capability.cap_next;
 	}
+
+	return B_ENTRY_NOT_FOUND;
+}
+
+
+static bool
+virtio_pci_bar_info(const pci_info& info, uint8 bar, phys_addr_t* _address,
+	uint64* _size)
+{
+	if (bar >= 6)
+		return false;
+
+	if (bar > 0 && (info.u.h0.base_register_flags[bar - 1] & PCI_address_type)
+		== PCI_address_type_64) {
+		return false;
+	}
+
+	phys_addr_t address = info.u.h0.base_registers[bar];
+	uint64 size = info.u.h0.base_register_sizes[bar];
+	if ((info.u.h0.base_register_flags[bar] & PCI_address_type)
+		== PCI_address_type_64) {
+		if (bar == 5)
+			return false;
+		address |= (phys_addr_t)info.u.h0.base_registers[bar + 1] << 32;
+		size |= (uint64)info.u.h0.base_register_sizes[bar + 1] << 32;
+	}
+
+	if (address == 0 || size == 0)
+		return false;
+
+	if (_address != NULL)
+		*_address = address;
+	if (_size != NULL)
+		*_size = size;
+	return true;
+}
+
+
+static status_t
+virtio_pci_validate_capability(const pci_info& info,
+	const struct virtio_pci_cap* capability, uint32 minimumLength, const char* name)
+{
+	uint64 barSize;
+	if (!virtio_pci_bar_info(info, capability->bar, NULL, &barSize)) {
+		TRACE_ALWAYS("virtio_pci: invalid %s BAR %u\n", name, capability->bar);
+		return B_BAD_DATA;
+	}
+
+	uint64 end = (uint64)capability->offset + capability->length;
+	if (capability->length < minimumLength || end < capability->offset
+		|| end == 0 || end > barSize) {
+		TRACE_ALWAYS("virtio_pci: invalid %s range bar %u offset %#x "
+			"length %#x (BAR size %#" B_PRIx64 ")\n", name, capability->bar,
+			capability->offset, capability->length, barSize);
+		return B_BAD_DATA;
+	}
+
 	return B_OK;
 }
 
@@ -318,16 +409,16 @@ write_guest_features(void* cookie, uint64 features)
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 	if (bus->virtio1) {
 		volatile uint32 *select = (uint32*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, device_feature_select));
+			+ offsetof(struct virtio_pci_common_cfg, driver_feature_select));
 		volatile uint32 *feature = (uint32*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, device_feature));
+			+ offsetof(struct virtio_pci_common_cfg, driver_feature));
 		*select = 0;
-		*feature = features & 0xffffffff;
+		*feature = (uint32)features;
 		*select = 1;
-		*feature = (features >> 32) ;
+		*feature = (uint32)(features >> 32);
 	} else {
 		legacy_write_32(bus, bus->base_addr
-			+ VIRTIO_PCI_GUEST_FEATURES, features);
+			+ VIRTIO_PCI_GUEST_FEATURES, (uint32)features);
 	}
 	return B_OK;
 }
@@ -386,6 +477,10 @@ read_device_config(void* cookie, uint8 _offset, void* _buffer,
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
 
+	if (bus->virtio1
+		&& (uint64)_offset + bufferSize > bus->deviceConfigLength)
+		return B_BAD_VALUE;
+
 	addr_t offset = bus->base_addr + _offset;
 	if (!bus->virtio1)
 		offset += VIRTIO_PCI_CONFIG(bus);
@@ -429,6 +524,10 @@ write_device_config(void* cookie, uint8 _offset, const void* _buffer,
 {
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
+
+	if (bus->virtio1
+		&& (uint64)_offset + bufferSize > bus->deviceConfigLength)
+		return B_BAD_VALUE;
 
 	addr_t offset = bus->base_addr + _offset;
 	if (!bus->virtio1)
@@ -487,8 +586,8 @@ get_queue_ring_size(void* cookie, uint16 queue)
 
 
 static status_t
-setup_queue(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
-	phys_addr_t phyUsed)
+setup_queue(void* cookie, uint16 queue, uint16 ringSize, phys_addr_t phy,
+	phys_addr_t phyAvail, phys_addr_t phyUsed)
 {
 	CALLED();
 	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
@@ -499,24 +598,37 @@ setup_queue(void* cookie, uint16 queue, phys_addr_t phy, phys_addr_t phyAvail,
 			+ offsetof(struct virtio_pci_common_cfg, queue_select));
 		*queueSelect = queue;
 
-		volatile uint64* queueDesc = (volatile uint64*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_desc));
-		*queueDesc = phy;
-		volatile uint64* queueAvail = (volatile uint64*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_avail));
-		*queueAvail = phyAvail;
-		volatile uint64* queueUsed = (volatile uint64*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_used));
-		*queueUsed = phyUsed;
+		volatile uint16* queueNotifyOffset = (volatile uint16*)(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_notify_off));
+		uint64 notifyOffset = (uint64)*queueNotifyOffset
+			* bus->notifyOffsetMultiplier;
+		if (notifyOffset + sizeof(uint16) > bus->notifyLength)
+			return B_BAD_DATA;
+
+		volatile uint16* queueSize = (volatile uint16*)(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_size));
+		*queueSize = ringSize;
+
+		modern_write_64(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_desc), phy);
+		modern_write_64(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_avail), phyAvail);
+		modern_write_64(bus->commonCfgAddr
+			+ offsetof(struct virtio_pci_common_cfg, queue_used), phyUsed);
 		volatile uint16* queueEnable = (volatile uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, queue_enable));
 		*queueEnable = 1;
 
-		volatile uint16* queueNotifyOffset = (volatile uint16*)(bus->commonCfgAddr
-			+ offsetof(struct virtio_pci_common_cfg, queue_notify_off));
-		bus->notifyOffsets[queue] = *queueNotifyOffset * bus->notifyOffsetMultiplier;
+		bus->notifyOffsets[queue] = notifyOffset;
 	} else {
 		legacy_write_16(bus, bus->base_addr + VIRTIO_PCI_QUEUE_SEL, queue);
+		uint16 deviceRingSize = legacy_read_16(bus, bus->base_addr
+			+ VIRTIO_PCI_QUEUE_NUM);
+		if (deviceRingSize != ringSize) {
+			ERROR("legacy queue %u size mismatch: device %u, driver %u\n",
+				queue, deviceRingSize, ringSize);
+			return B_NOT_SUPPORTED;
+		}
 		legacy_write_32(bus, bus->base_addr + VIRTIO_PCI_QUEUE_PFN,
 			(uint32)(phy >> VIRTIO_PCI_QUEUE_ADDR_SHIFT));
 	}
@@ -666,6 +778,17 @@ notify_queue(void* cookie, uint16 queue)
 }
 
 
+static void
+virtio_pci_unmap_registers(virtio_pci_sim_info* bus)
+{
+	for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++) {
+		if (bus->registersArea[i] >= 0) {
+			delete_area(bus->registersArea[i]);
+			bus->registersArea[i] = -1;
+		}
+	}
+}
+
 //	#pragma mark -
 
 
@@ -680,6 +803,8 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_NO_MEMORY;
 	}
 	memset(bus, 0, sizeof(virtio_pci_sim_info));
+	for (size_t i = 0; i < B_COUNT_OF(bus->registersArea); i++)
+		bus->registersArea[i] = -1;
 
 	pci_device_module_info* pci;
 	pci_device* device;
@@ -710,62 +835,86 @@ init_bus(device_node* node, void** bus_cookie)
 		bool deviceCfgFound = false;
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_COMMON_CFG, &common,
 			sizeof(common)) != B_OK) {
+			delete bus;
 			return B_DEVICE_NOT_FOUND;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_ISR_CFG, &isr,
 			sizeof(isr)) != B_OK) {
+			delete bus;
 			return B_DEVICE_NOT_FOUND;
-		}
-		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_DEVICE_CFG, &deviceCap,
-			sizeof(deviceCap)) != B_OK) {
-			memset(&deviceCap, 0, sizeof(deviceCap));
-		} else {
-			deviceCfgFound = true;
 		}
 		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_NOTIFY_CFG, &notify,
 			sizeof(notify)) != B_OK) {
+			delete bus;
 			return B_DEVICE_NOT_FOUND;
 		}
-
-		size_t bars[6] = {0};
-		if (common.length > 0)
-			bars[common.bar] = common.offset + common.length;
-		if (isr.length > 0)
-			bars[isr.bar] = max_c(bars[isr.bar], isr.offset + isr.length);
-		if (notify.cap.length > 0) {
-			bars[notify.cap.bar] = max_c(bars[notify.cap.bar], notify.cap.offset
-				+ notify.cap.length);
+		if (virtio_pci_find_capability(bus, VIRTIO_PCI_CAP_DEVICE_CFG, &deviceCap,
+			sizeof(deviceCap)) == B_OK && deviceCap.length != 0) {
+			deviceCfgFound = true;
+		} else {
+			memset(&deviceCap, 0, sizeof(deviceCap));
 		}
-		if (deviceCfgFound && deviceCap.length > 0)
-			bars[deviceCap.bar] = max_c(bars[deviceCap.bar], deviceCap.offset + deviceCap.length);
 
-		size_t index = 0;
-		addr_t registers[B_COUNT_OF(bars)] = {0};
-		for (size_t i = 0; i < B_COUNT_OF(bars); i++, index++) {
-			if (bars[index] == 0) {
-				bus->registersArea[index] = -1;
+		status_t error = virtio_pci_validate_capability(bus->info, &common,
+			sizeof(struct virtio_pci_common_cfg), "virtio common registers");
+		if (error == B_OK) {
+			error = virtio_pci_validate_capability(bus->info, &isr, sizeof(uint8),
+				"virtio ISR registers");
+		}
+		if (error == B_OK) {
+			error = virtio_pci_validate_capability(bus->info, &notify.cap,
+				sizeof(uint16), "virtio notify registers");
+		}
+		if (error == B_OK && deviceCfgFound) {
+			error = virtio_pci_validate_capability(bus->info, &deviceCap, 1,
+				"virtio device configuration");
+		}
+		if (error != B_OK) {
+			delete bus;
+			return error;
+		}
+
+		addr_t registers[6] = {};
+		for (uint8 bar = 0; bar < 6; bar++) {
+			if (common.bar != bar && isr.bar != bar && notify.cap.bar != bar
+				&& (!deviceCfgFound || deviceCap.bar != bar)) {
 				continue;
 			}
-			phys_addr_t barAddr = pciInfo->u.h0.base_registers[i];
-			size_t barSize = pciInfo->u.h0.base_register_sizes[i];
-			if ((pciInfo->u.h0.base_register_flags[i] & PCI_address_type) == PCI_address_type_64
-				&& i < (B_COUNT_OF(bars) - 1)) {
-				i++;
-				barAddr |= (uint64)pciInfo->u.h0.base_registers[i] << 32;
-				barSize |= (uint64)pciInfo->u.h0.base_register_sizes[i] << 32;
+
+			phys_addr_t barAddress;
+			uint64 barSize;
+			if (!virtio_pci_bar_info(bus->info, bar, &barAddress, &barSize)) {
+				error = B_BAD_DATA;
+				break;
 			}
 
-			bus->registersArea[index] = map_physical_memory("Virtio PCI memory mapped registers",
-				barAddr, barSize, B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-				(void**)&registers[index]);
+			bus->registersArea[bar] = map_physical_memory(
+				"Virtio PCI memory mapped registers", barAddress, barSize,
+				B_ANY_KERNEL_ADDRESS,
+				B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+				(void**)&registers[bar]);
+			if (bus->registersArea[bar] < 0) {
+				error = bus->registersArea[bar];
+				bus->registersArea[bar] = -1;
+				break;
+			}
+		}
+
+		if (error != B_OK) {
+			virtio_pci_unmap_registers(bus);
+			delete bus;
+			return error;
 		}
 
 		bus->commonCfgAddr = registers[common.bar] + common.offset;
 		bus->isrAddr = registers[isr.bar] + isr.offset;
 		bus->notifyAddr = registers[notify.cap.bar] + notify.cap.offset;
 		bus->notifyOffsetMultiplier = notify.notify_off_multiplier;
-		if (deviceCfgFound)
+		bus->notifyLength = notify.cap.length;
+		if (deviceCfgFound) {
 			bus->base_addr = registers[deviceCap.bar] + deviceCap.offset;
+			bus->deviceConfigLength = deviceCap.length;
+		}
 
 		// enable bus master and memory
 		uint16 pcicmd = pci->read_pci_config(device, PCI_command, 2);
@@ -776,8 +925,12 @@ init_bus(device_node* node, void** bus_cookie)
 		volatile uint16 *queueCount = (uint16*)(bus->commonCfgAddr
 			+ offsetof(struct virtio_pci_common_cfg, num_queues));
 		bus->queue_count = *queueCount;
-		bus->notifyOffsets = new addr_t[bus->queue_count];
-
+		bus->notifyOffsets = new(std::nothrow) addr_t[bus->queue_count];
+		if (bus->notifyOffsets == NULL) {
+			virtio_pci_unmap_registers(bus);
+			delete bus;
+			return B_NO_MEMORY;
+		}
 	} else {
 		// legacy interrupt
 		bus->base_addr = pciInfo->u.h0.base_registers[0];
@@ -851,12 +1004,7 @@ uninit_bus(void* bus_cookie)
 		remove_io_interrupt_handler(bus->irq, virtio_pci_interrupt, bus);
 
 	if (bus->virtio1) {
-		for (int i = 0; i < 6; i++) {
-			if (bus->registersArea[i] >= 0)
-				delete_area(bus->registersArea[i]);
-			else
-				break;
-		}
+		virtio_pci_unmap_registers(bus);
 		delete[] bus->notifyOffsets;
 	} else if (bus->legacyMmio)
 		delete_area(bus->registersArea[0]);

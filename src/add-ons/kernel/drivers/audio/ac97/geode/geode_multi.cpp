@@ -10,6 +10,8 @@
 #include "hmulti_audio.h"
 #include "driver.h"
 
+#include <kernel.h>
+
 
 #ifdef TRACE
 #	undef TRACE
@@ -545,7 +547,10 @@ static status_t
 list_mix_connections(geode_controller* controller,
 	multi_mix_connection_info* data)
 {
-	data->actual_count = 0;
+	// data points to userland
+	int32 count = 0;
+	if (user_memcpy(&data->actual_count, &count, sizeof(count)) != B_OK)
+		return B_BAD_ADDRESS;
 	return B_OK;
 }
 
@@ -658,6 +663,23 @@ set_mix(geode_controller *controller, multi_mix_value_info * mmvi)
 }
 
 
+/*!	Writes a descriptor to a row of the caller's buffer list. */
+static status_t
+set_buffer_desc(buffer_desc* row, int32 index, char* base, uint32 stride)
+{
+	buffer_desc desc;
+	desc.base = base;
+	desc.stride = stride;
+	if (row == NULL || !IS_USER_ADDRESS(row + index)
+		|| user_memcpy(row + index, &desc, sizeof(desc)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+/*!	The arguments are copied in and out by ../generic/multi.c, except for the
+	rows of the buffer list, which are the caller's.
+*/
 static status_t
 get_buffers(geode_controller* controller, multi_buffer_list* data)
 {
@@ -688,11 +710,22 @@ get_buffers(geode_controller* controller, multi_buffer_list* data)
 		|| data->return_record_buffers < STREAM_MIN_BUFFERS)
 		data->return_record_buffers = STREAM_MIN_BUFFERS;
 
-	if (data->return_playback_buffer_size == 0)
+	// The buffer sizes are computed in 32 bit, and the AC'97 link has two
+	// channels each way.
+	if (data->return_playback_buffer_size == 0
+		|| data->return_playback_buffer_size > 65536)
 		data->return_playback_buffer_size = DEFAULT_FRAMES_PER_BUFFER;
 
-	if (data->return_record_buffer_size == 0)
+	if (data->return_record_buffer_size == 0
+		|| data->return_record_buffer_size > 65536)
 		data->return_record_buffer_size = DEFAULT_FRAMES_PER_BUFFER;
+
+	if (data->return_playback_channels < 1
+		|| data->return_playback_channels > 2)
+		data->return_playback_channels = 2;
+	if (data->return_record_channels < 1
+		|| data->return_record_channels > 2)
+		data->return_record_channels = 2;
 
 	/* ... from here on, we can assume again that a reasonable request is
 	   being made */
@@ -739,11 +772,12 @@ get_buffers(geode_controller* controller, multi_buffer_list* data)
 		for (int32 i = 0; i < data->return_playback_buffers; i++) {
 			for (int32 channelIndex = 0;
 					channelIndex < data->return_playback_channels; channelIndex++) {
-				data->playback_buffers[i][channelIndex].base
-					= (char*)controller->playback_stream->buffers[i]
-						+ playbackSampleSize * channelIndex;
-				data->playback_buffers[i][channelIndex].stride
-					= playbackSampleSize * data->return_playback_channels;
+				status_t status = set_buffer_desc(data->playback_buffers[i],
+					channelIndex, (char*)controller->playback_stream->buffers[i]
+						+ playbackSampleSize * channelIndex,
+					playbackSampleSize * data->return_playback_channels);
+				if (status != B_OK)
+					return status;
 			}
 		}
 	}
@@ -754,11 +788,12 @@ get_buffers(geode_controller* controller, multi_buffer_list* data)
 		for (int32 i = 0; i < data->return_record_buffers; i++) {
 			for (int32 channelIndex = 0;
 					channelIndex < data->return_record_channels; channelIndex++) {
-				data->record_buffers[i][channelIndex].base
-					= (char*)controller->record_stream->buffers[i]
-						+ recordSampleSize * channelIndex;
-				data->record_buffers[i][channelIndex].stride
-					= recordSampleSize * data->return_record_channels;
+				status_t status = set_buffer_desc(data->record_buffers[i],
+					channelIndex, (char*)controller->record_stream->buffers[i]
+						+ recordSampleSize * channelIndex,
+					recordSampleSize * data->return_record_channels);
+				if (status != B_OK)
+					return status;
 			}
 		}
 	}
@@ -851,82 +886,12 @@ buffer_force_stop(geode_controller* controller)
 }
 
 
+#define cookie_type geode_controller
+#include "../generic/multi.c"
+
+
 status_t
 multi_audio_control(geode_controller* controller, uint32 op, void* arg, size_t len)
 {
-	// TODO: make userland-safe when built for Haiku!
-
-	switch (op) {
-		case B_MULTI_GET_DESCRIPTION:
-		{
-#ifdef __HAIKU__
-			multi_description description;
-			multi_channel_info channels[16];
-			multi_channel_info* originalChannels;
-
-			if (user_memcpy(&description, arg, sizeof(multi_description))
-					!= B_OK)
-				return B_BAD_ADDRESS;
-
-			originalChannels = description.channels;
-			description.channels = channels;
-			if (description.request_channel_count > 16)
-				description.request_channel_count = 16;
-
-			status_t status = get_description(controller, &description);
-			if (status != B_OK)
-				return status;
-
-			description.channels = originalChannels;
-			if (user_memcpy(arg, &description, sizeof(multi_description))
-					!= B_OK)
-				return B_BAD_ADDRESS;
-			return user_memcpy(originalChannels, channels, sizeof(multi_channel_info)
-					* description.request_channel_count);
-#else
-			return get_description(controller, (multi_description*)arg);
-#endif
-		}
-
-		case B_MULTI_GET_ENABLED_CHANNELS:
-			return get_enabled_channels(controller, (multi_channel_enable*)arg);
-		case B_MULTI_SET_ENABLED_CHANNELS:
-			return B_OK;
-
-		case B_MULTI_GET_GLOBAL_FORMAT:
-			return get_global_format(controller, (multi_format_info*)arg);
-		case B_MULTI_SET_GLOBAL_FORMAT:
-			return set_global_format(controller, (multi_format_info*)arg);
-
-		case B_MULTI_LIST_MIX_CHANNELS:
-			return list_mix_channels(controller, (multi_mix_channel_info*)arg);
-		case B_MULTI_LIST_MIX_CONTROLS:
-			return list_mix_controls(controller, (multi_mix_control_info*)arg);
-		case B_MULTI_LIST_MIX_CONNECTIONS:
-			return list_mix_connections(controller,
-				(multi_mix_connection_info*)arg);
-		case B_MULTI_GET_MIX:
-			return get_mix(controller, (multi_mix_value_info *)arg);
-		case B_MULTI_SET_MIX:
-			return set_mix(controller, (multi_mix_value_info *)arg);
-
-		case B_MULTI_GET_BUFFERS:
-			return get_buffers(controller, (multi_buffer_list*)arg);
-
-		case B_MULTI_BUFFER_EXCHANGE:
-			return buffer_exchange(controller, (multi_buffer_info*)arg);
-		case B_MULTI_BUFFER_FORCE_STOP:
-			return buffer_force_stop(controller);
-
-		case B_MULTI_GET_EVENT_INFO:
-		case B_MULTI_SET_EVENT_INFO:
-		case B_MULTI_GET_EVENT:
-		case B_MULTI_GET_CHANNEL_FORMATS:
-		case B_MULTI_SET_CHANNEL_FORMATS:
-		case B_MULTI_SET_BUFFERS:
-		case B_MULTI_SET_START_TIME:
-			return B_ERROR;
-	}
-
-	return B_BAD_VALUE;
+	return multi_audio_control_generic(controller, op, arg, len);
 }

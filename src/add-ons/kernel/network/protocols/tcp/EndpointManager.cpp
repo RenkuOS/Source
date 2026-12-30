@@ -273,13 +273,11 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 	}
 
 	// We want to create a connection for (local, peer), so check to make sure
-	// that this pair is not already in use by an existing connection.
-	if (_LookupConnection(*local, peer) != NULL)
+	// that this pair is not already in use by an existing connection. (The
+	// endpoint itself has it when it retries a connect() that failed.)
+	TCPEndpoint* other = _LookupConnection(*local, peer);
+	if (other != NULL && other != endpoint)
 		return EADDRINUSE;
-
-	endpoint->LocalAddress().SetTo(*local);
-	endpoint->PeerAddress().SetTo(peer);
-	T(Connect(endpoint));
 
 	// BOpenHashTable doesn't support inserting duplicate objects. Since
 	// BOpenHashTable is a chained hash table where the items are required to
@@ -291,10 +289,17 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 	// socket to connect to a different remote (address, port) than it was
 	// originally used for.
 	//
+	// This has to be done before changing the addresses: the table looks for
+	// the endpoint by them.
+	//
 	// We use RemoveUnchecked here because we don't want the hash table to
 	// resize itself after this removal when we are planning to just add
 	// another.
 	fConnectionHash.RemoveUnchecked(endpoint);
+
+	endpoint->LocalAddress().SetTo(*local);
+	endpoint->PeerAddress().SetTo(peer);
+	T(Connect(endpoint));
 
 	fConnectionHash.Insert(endpoint);
 	return B_OK;
@@ -321,6 +326,10 @@ EndpointManager::SetPassive(TCPEndpoint* endpoint)
 
 	if (_LookupConnection(*endpoint->LocalAddress(), *passive))
 		return EADDRINUSE;
+
+	// It may still be in the table from a connect() that failed, see
+	// SetConnection()
+	fConnectionHash.RemoveUnchecked(endpoint);
 
 	endpoint->PeerAddress().SetTo(*passive);
 	fConnectionHash.Insert(endpoint);

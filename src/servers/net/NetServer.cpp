@@ -112,7 +112,8 @@ private:
 			status_t			_RemoveInterface(const char* name);
 			status_t			_DisableInterface(const char* name);
 			bool				_TestForInterface(const char* name);
-			status_t			_ConfigureInterface(BMessage& interface);
+			status_t			_ConfigureInterface(BMessage& interface,
+									bool fromSettings = false);
 			status_t			_ConfigureResolver(
 									BMessage& resolverConfiguration);
 			status_t			_WriteResolverConfiguration();
@@ -120,6 +121,8 @@ private:
 			void				_ClearResolverInterface(const char* device);
 			bool				_QuitLooperForDevice(const char* device);
 			AutoconfigLooper*	_LooperForDevice(const char* device);
+			bool				_IsFromLooperForDevice(const BMessage& message,
+									const char* device);
 			status_t			_ConfigureDevice(const char* path);
 			void				_ConfigureDevices(const char* path,
 									BStringList& devicesAlreadyConfigured,
@@ -139,7 +142,12 @@ private:
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
 			void				_RememberNetwork(const BMessage& message);
-			void				_InterfaceConfigured(const char* device);
+			void				_ApplyWifiScanHint(const char* device);
+			void				_SaveWifiScanHint(const char* device);
+			void				_NotifyAutoJoinNotStarted(const char* device,
+									uint32 sequence);
+			void				_InterfaceConfigured(
+									const BMessage& configuration);
 			status_t			_LeaveNetwork(const BMessage& message);
 
 			status_t			_ConvertNetworkToSettings(BMessage& message);
@@ -153,6 +161,7 @@ private:
 			uint32				fNextResolverOrder;
 			std::map<std::string, BMessage> fPendingJoins;
 			std::set<std::string> fCanceledJoins;
+			std::map<std::string, uint32> fHintedDevices;
 };
 
 
@@ -179,6 +188,230 @@ set_80211(const char* name, int32 type, void* data,
 		return errno;
 
 	return B_OK;
+}
+
+
+static status_t
+get_80211(const char* name, int32 type, void* data, int32 length)
+{
+	FileDescriptorCloser socket(::socket(AF_INET, SOCK_DGRAM, 0));
+	if (!socket.IsSet())
+		return errno;
+
+	struct ieee80211req ireq;
+	memset(&ireq, 0, sizeof(ireq));
+	strlcpy(ireq.i_name, name, IF_NAMESIZE);
+	ireq.i_type = type;
+	ireq.i_len = length;
+	ireq.i_data = data;
+
+	if (ioctl(socket.Get(), SIOCG80211, &ireq, sizeof(struct ieee80211req))
+		< 0)
+		return errno;
+
+	return B_OK;
+}
+
+
+bool
+wifi_scan_pending(const char* name)
+{
+	FileDescriptorCloser socket(::socket(AF_INET, SOCK_DGRAM, 0));
+	if (!socket.IsSet())
+		return false;
+
+	struct ieee80211req ireq;
+	memset(&ireq, 0, sizeof(ireq));
+	strlcpy(ireq.i_name, name, IF_NAMESIZE);
+	ireq.i_type = IEEE80211_IOC_HAIKU_SCAN_HINT;
+	if (ioctl(socket.Get(), SIOCG80211, &ireq, sizeof(struct ieee80211req))
+		< 0) {
+		return false;
+	}
+	return ireq.i_val != 0;
+}
+
+
+static bool
+wifi_hint_path(BPath& path)
+{
+	return find_directory(B_SYSTEM_CACHE_DIRECTORY, &path, true) == B_OK
+		&& path.Append("net_server_wifi_hint") == B_OK;
+}
+
+
+static bool
+valid_wifi_hint_token(const char* text, size_t maxLength)
+{
+	if (text == NULL || text[0] == '\0')
+		return false;
+	size_t length = 0;
+	for (; text[length] != '\0'; length++) {
+		unsigned char c = (unsigned char)text[length];
+		if (c < 0x20 || c == 0x7f || c == '\t')
+			return false;
+		if (length >= maxLength)
+			return false;
+	}
+	return length > 0;
+}
+
+
+static bool
+parse_wifi_hint_line(char* line, const char*& outDevice, uint16& outFreq,
+	const char*& outSsid)
+{
+	size_t len = strlen(line);
+	while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+		line[--len] = '\0';
+
+	char* tab1 = strchr(line, '\t');
+	if (tab1 == NULL)
+		return false;
+	*tab1++ = '\0';
+	char* tab2 = strchr(tab1, '\t');
+	if (tab2 == NULL)
+		return false;
+	*tab2++ = '\0';
+
+	char* end = NULL;
+	long freq = strtol(tab1, &end, 10);
+	if (end == tab1 || *end != '\0' || freq < 2300 || freq > 6000)
+		return false;
+	if (!valid_wifi_hint_token(line, IF_NAMESIZE - 1)
+		|| !valid_wifi_hint_token(tab2, IEEE80211_NWID_LEN))
+		return false;
+
+	outDevice = line;
+	outFreq = (uint16)freq;
+	outSsid = tab2;
+	return true;
+}
+
+
+static bool
+load_wifi_hint(const char* device, uint16& outFreq, BString& outSsid)
+{
+	if (!valid_wifi_hint_token(device, IF_NAMESIZE - 1))
+		return false;
+
+	BPath path;
+	if (!wifi_hint_path(path))
+		return false;
+
+	int fd = open(path.Path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	FILE* file = fdopen(fd, "r");
+	if (file == NULL) {
+		close(fd);
+		return false;
+	}
+
+	bool found = false;
+	char line[256];
+	int32 count = 0;
+	while (count < 64 && fgets(line, sizeof(line), file) != NULL) {
+		count++;
+		const char* parsedDevice = NULL;
+		const char* parsedSsid = NULL;
+		uint16 parsedFreq = 0;
+		if (!parse_wifi_hint_line(line, parsedDevice, parsedFreq, parsedSsid)
+			|| strcmp(parsedDevice, device) != 0)
+			continue;
+
+		outFreq = parsedFreq;
+		outSsid = parsedSsid;
+		found = true;
+		break;
+	}
+	fclose(file);
+	return found;
+}
+
+
+static void
+save_wifi_hint(const char* device, uint16 freq, const char* ssid)
+{
+	if (!valid_wifi_hint_token(device, IF_NAMESIZE - 1)
+		|| freq < 2300 || freq > 6000
+		|| !valid_wifi_hint_token(ssid, IEEE80211_NWID_LEN)) {
+		return;
+	}
+
+	BPath path;
+	if (!wifi_hint_path(path))
+		return;
+
+	typedef std::map<std::string, std::pair<uint16, std::string> > HintMap;
+	HintMap hints;
+	int inFd = open(path.Path(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (inFd >= 0) {
+		FILE* file = fdopen(inFd, "r");
+		if (file == NULL) {
+			close(inFd);
+		} else {
+			char line[256];
+			while (hints.size() < 64
+				&& fgets(line, sizeof(line), file) != NULL) {
+				const char* parsedDevice = NULL;
+				const char* parsedSsid = NULL;
+				uint16 parsedFreq = 0;
+				if (!parse_wifi_hint_line(line, parsedDevice, parsedFreq,
+						parsedSsid))
+					continue;
+				hints[parsedDevice] = std::make_pair(parsedFreq,
+					std::string(parsedSsid));
+			}
+			fclose(file);
+		}
+	}
+
+	HintMap::const_iterator existing = hints.find(device);
+	if (existing != hints.end() && existing->second.first == freq
+		&& existing->second.second == ssid) {
+		return;
+	}
+
+	hints[device] = std::make_pair(freq, std::string(ssid));
+
+	char temporary[B_PATH_NAME_LENGTH + 16];
+	snprintf(temporary, sizeof(temporary), "%s.new", path.Path());
+	unlink(temporary);
+	int outFd = open(temporary,
+		O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+	if (outFd < 0)
+		return;
+	FILE* out = fdopen(outFd, "w");
+	if (out == NULL) {
+		close(outFd);
+		unlink(temporary);
+		return;
+	}
+
+	for (HintMap::const_iterator it = hints.begin(); it != hints.end(); ++it) {
+		fprintf(out, "%s\t%u\t%s\n", it->first.c_str(),
+			(unsigned)it->second.first, it->second.second.c_str());
+	}
+
+	bool ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
+	if (fclose(out) != 0)
+		ok = false;
+	if (!ok || rename(temporary, path.Path()) != 0)
+		unlink(temporary);
+}
+
+
+static bool
+is_link_local_address(const BNetworkAddress& address)
+{
+	if (address.IsLinkLocal())
+		return true;
+	if (address.Family() != AF_INET)
+		return false;
+	const sockaddr_in& sin = (const sockaddr_in&)address.SockAddr();
+	return sin.sin_family == AF_INET
+		&& (ntohl(sin.sin_addr.s_addr) & 0xffff0000) == 0xa9fe0000;
 }
 
 
@@ -245,7 +478,7 @@ NetServer::MessageReceived(BMessage* message)
 		{
 			status_t status = _ConfigureInterface(*message);
 			if (status == B_OK && message->GetBool("auto_configured", false))
-				_InterfaceConfigured(message->GetString("device", ""));
+				_InterfaceConfigured(*message);
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -253,9 +486,30 @@ NetServer::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgDisableInterface:
+		{
+			const char* device = NULL;
+			status_t status = message->FindString("device", &device);
+			if (status == B_OK)
+				status = _DisableInterface(device);
+
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddInt32("status", status);
+				message->SendReply(&reply);
+			}
+			break;
+		}
+
 		case kMsgConfigureResolver:
 		{
-			status_t status = _ConfigureResolver(*message);
+			// The auto-configuration client does not wait for the reply.
+			// Ignore its message if the interface has been configured anew
+			// since.
+			status_t status = B_INTERRUPTED;
+			if (_IsFromLooperForDevice(*message,
+					message->GetString("device", "")))
+				status = _ConfigureResolver(*message);
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
@@ -265,8 +519,12 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgJoinNetwork:
 		{
+			const char* device = message->GetString("device", NULL);
 			status_t status = _JoinNetwork(*message);
 			if (status == B_OK) {
+				if (device != NULL && device[0] != '\0')
+					fHintedDevices.erase(device);
+
 				// remembered once DHCP configured the interface
 				fPendingJoins[message->GetString("device", "")] = *message;
 
@@ -294,7 +552,32 @@ NetServer::MessageReceived(BMessage* message)
 
 		case kMsgAutoJoinNetwork:
 		{
-			_AutoJoinNetwork(*message);
+			const char* device = message->GetString("device", NULL);
+			status_t status = _AutoJoinNetwork(*message);
+			bool hinted = device != NULL
+				&& fHintedDevices.find(device) != fHintedDevices.end();
+			uint32 sequence = 0;
+			if (device != NULL && _IsFromLooperForDevice(*message, device))
+				message->FindUInt32("sequence", &sequence);
+
+			if (status == B_ENTRY_NOT_FOUND || (hinted && status == B_NO_INIT)) {
+				// No known network appeared in this scan (e.g. initial boot
+				// scan before all channels were probed), or a hinted short
+				// scan only saw a network whose join failed synchronously.
+				// Clear the in-flight join lockout so the full-scan fallback
+				// can act on the next scan result.
+				_NotifyAutoJoinNotStarted(device, sequence);
+			}
+			if (hinted) {
+				if (status == B_ENTRY_NOT_FOUND || status == B_NO_INIT) {
+					if (!wifi_scan_pending(device)) {
+						fHintedDevices.erase(device);
+						BNetworkDevice(device).Scan(false, true);
+					}
+				} else {
+					fHintedDevices[device] = sequence;
+				}
+			}
 			break;
 		}
 
@@ -322,6 +605,18 @@ NetServer::MessageReceived(BMessage* message)
 				fCanceledJoins.erase(join_key(device, name));
 				syslog(LOG_INFO, "net_server: auto join of \"%s\" on %s "
 					"re-enabled after user join\n", name, device);
+			}
+			std::map<std::string, uint32>::iterator hinted
+				= fHintedDevices.find(device);
+			if (status == B_OK) {
+				if (hinted != fHintedDevices.end())
+					fHintedDevices.erase(hinted);
+			} else if (automatic && hinted != fHintedDevices.end()) {
+				uint32 sequence = hinted->second;
+				fHintedDevices.erase(hinted);
+				_NotifyAutoJoinNotStarted(device, sequence);
+				if (!wifi_scan_pending(device))
+					BNetworkDevice(device).Scan(false, true);
 			}
 			break;
 		}
@@ -507,6 +802,23 @@ NetServer::_RemoveInterface(const char* name)
 status_t
 NetServer::_DisableInterface(const char* name)
 {
+	if (name == NULL || name[0] == '\0')
+		return B_BAD_VALUE;
+
+	// Quit the autoconfig looper first so no scan notification starts an
+	// auto-join while leaving or bringing the interface down.
+	_QuitLooperForDevice(name);
+	fPendingJoins.erase(name);
+	fHintedDevices.erase(name);
+
+	BNetworkDevice device(name);
+	if (device.IsWireless()) {
+		BMessage leave(kMsgLeaveNetwork);
+		if (leave.AddString("device", name) == B_OK
+			&& leave.AddInt32("reason", IEEE80211_REASON_UNSPECIFIED) == B_OK)
+			_LeaveNetwork(leave);
+	}
+
 	BNetworkInterface interface(name);
 	int32 flags = interface.Flags();
 
@@ -521,14 +833,13 @@ NetServer::_DisableInterface(const char* name)
 	}
 
 	fprintf(stderr, "%s: set %s interface down...\n", Name(), name);
-	_QuitLooperForDevice(name);
 	_ClearResolverInterface(name);
 	return B_OK;
 }
 
 
 status_t
-NetServer::_ConfigureInterface(BMessage& message)
+NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 {
 	const char* name;
 	if (message.FindString("device", &name) != B_OK)
@@ -536,19 +847,33 @@ NetServer::_ConfigureInterface(BMessage& message)
 
 	_RememberResolverInterface(name);
 
-	bool startAutoConfig = false;
-	bool autoIPv4 = false;
-	bool autoIPv6 = false;
-	bool sawIPv6 = false;
+	InterfaceAutoconfigInput policyInput;
+	policyInput.sawIPv4 = false;
+	policyInput.sawIPv6 = false;
+	policyInput.explicitAutoIPv4 = false;
+	policyInput.explicitAutoIPv6 = false;
+	policyInput.isWireless = false;
+	policyInput.isEthernetOrWireless = false;
+	policyInput.isLoopback = false;
+	policyInput.fromSettings = fromSettings;
 
 	int32 flags;
 	if (message.FindInt32("flags", &flags) != B_OK)
 		flags = IFF_UP;
 
+	// The flags of the addresses set from this message
+	uint32 addressFlags = 0;
+
 	bool autoConfigured = false;
 	if (message.FindBool("auto_configured", &autoConfigured) == B_OK
 			&& autoConfigured) {
+		// The auto-configuration client does not wait for the reply. Ignore
+		// its message if the interface has been configured anew since.
+		if (!_IsFromLooperForDevice(message, name))
+			return B_INTERRUPTED;
+
 		flags |= IFF_AUTO_CONFIGURED;
+		addressFlags |= IFAF_AUTO_CONFIGURED;
 	} else {
 		_QuitLooperForDevice(name);
 	}
@@ -586,23 +911,27 @@ NetServer::_ConfigureInterface(BMessage& message)
 			&addressMessage) == B_OK; index++) {
 		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
 
-		if (addressSettings.Family() == AF_INET6)
-			sawIPv6 = true;
+		if (addressSettings.Family() == AF_INET)
+			policyInput.sawIPv4 = true;
+		else if (addressSettings.Family() == AF_INET6)
+			policyInput.sawIPv6 = true;
 		if (addressSettings.IsAutoConfigure()) {
-			startAutoConfig = true;
 			if (addressSettings.Family() == AF_INET6)
-				autoIPv6 = true;
+				policyInput.explicitAutoIPv6 = true;
 			else
-				autoIPv4 = true;
+				policyInput.explicitAutoIPv4 = true;
 		}
 
 		// set address/mask/broadcast/peer
 
-		if (!addressSettings.Address().IsEmpty()
+		bool hasAddressFields = !addressSettings.Address().IsEmpty()
 			|| !addressSettings.Mask().IsEmpty()
 			|| !addressSettings.Broadcast().IsEmpty()
-			|| !addressSettings.Peer().IsEmpty()
-			|| !addressSettings.IsAutoConfigure()) {
+			|| !addressSettings.Peer().IsEmpty();
+		bool shouldClearExisting = !addressSettings.IsAutoConfigure()
+			&& addressSettings.Family() != AF_UNSPEC
+			&& interface.FindFirstAddress(addressSettings.Family()) >= 0;
+		if (hasAddressFields || shouldClearExisting) {
 			BNetworkInterfaceAddress interfaceAddress;
 			interfaceAddress.SetAddress(addressSettings.Address());
 			interfaceAddress.SetMask(addressSettings.Mask());
@@ -610,6 +939,7 @@ NetServer::_ConfigureInterface(BMessage& message)
 				interfaceAddress.SetBroadcast(addressSettings.Broadcast());
 			else if (!addressSettings.Peer().IsEmpty())
 				interfaceAddress.SetDestination(addressSettings.Peer());
+			interfaceAddress.SetFlags(addressFlags);
 
 			status_t status = interface.SetAddress(interfaceAddress);
 			if (status != B_OK) {
@@ -638,10 +968,13 @@ NetServer::_ConfigureInterface(BMessage& message)
 		// set flags
 
 		if (flags != 0) {
-			int32 newFlags = interface.Flags();
-			newFlags = (newFlags & ~IFF_CONFIGURING) | flags;
-			if (!autoConfigured)
-				newFlags &= ~IFF_AUTO_CONFIGURED;
+			int32 newFlags = interface.Flags() | flags;
+			if (!autoConfigured) {
+				// The auto-configuration looper has been stopped. When it runs,
+				// it clears IFF_CONFIGURING itself once it no longer configures
+				// any address family.
+				newFlags &= ~(IFF_AUTO_CONFIGURED | IFF_CONFIGURING);
+			}
 
 			status_t status = interface.SetFlags(newFlags);
 			if (status != B_OK) {
@@ -690,21 +1023,35 @@ NetServer::_ConfigureInterface(BMessage& message)
 		}
 	}
 
-	if (!sawIPv6)
-		autoIPv6 = true;
+	BNetworkDevice networkDevice(name);
+	if (!autoConfigured && !message.HasMessage("network")
+		&& (interface.Flags() & IFF_UP) != 0
+		&& networkDevice.IsWireless() && !networkDevice.HasLink()) {
+		_ApplyWifiScanHint(name);
+	}
+
+	policyInput.isWireless = networkDevice.IsWireless();
+	policyInput.isLoopback = (interface.Flags() & IFF_LOOPBACK) != 0;
+	policyInput.isEthernetOrWireless = policyInput.isWireless
+		|| (!policyInput.isLoopback
+			&& (interface.Flags() & IFF_POINTOPOINT) == 0
+			&& strncmp(name, "/dev/net/", 9) == 0);
+
+	InterfaceAutoconfigDecision policy
+		= resolve_interface_autoconfig(policyInput);
 
 	// When automatic IPv6 configuration runs, SLAACClient creates the
 	// link-local address itself after duplicate-address detection. Static
 	// interfaces and interfaces without IPv6 configuration retain the legacy
 	// immediate link-local address.
-	if (!autoIPv6)
+	if (!policy.autoIPv6)
 		_ConfigureIPv6LinkLocal(name);
 
-	if (startAutoConfig || autoIPv6) {
+	if (policy.needsLooper) {
 		// start auto configuration
 		if (_LooperForDevice(name) == NULL) {
 			AutoconfigLooper* looper = new AutoconfigLooper(this, name,
-				autoIPv4, autoIPv6);
+				policy.autoIPv4, policy.autoIPv6);
 			looper->Run();
 			fDeviceMap[name] = looper;
 		}
@@ -1070,6 +1417,23 @@ NetServer::_LooperForDevice(const char* device)
 }
 
 
+/*!	Returns whether \a message may configure \a device. The DHCPv4 client
+	does not wait for the reply to its configuration, and names its looper as
+	the reply target instead: such a message is only accepted from the
+	auto-configuration looper currently in charge of \a device. Messages sent
+	without a reply target (resolver updates and withdrawals) reply to
+	net_server itself, and are always accepted.
+*/
+bool
+NetServer::_IsFromLooperForDevice(const BMessage& message, const char* device)
+{
+	BLooper* looper = NULL;
+	message.ReturnAddress().Target(&looper);
+	return looper == this || (looper != NULL
+		&& looper == _LooperForDevice(device));
+}
+
+
 status_t
 NetServer::_ConfigureDevice(const char* device)
 {
@@ -1119,7 +1483,7 @@ NetServer::_ConfigureDevices(const char* startPath,
 		if (S_ISBLK(stat.st_mode) || S_ISCHR(stat.st_mode)) {
 			if (suggestedInterface != NULL
 				&& suggestedInterface->SetString("device", path.Path()) == B_OK
-				&& _ConfigureInterface(*suggestedInterface) == B_OK)
+				&& _ConfigureInterface(*suggestedInterface, true) == B_OK)
 				suggestedInterface = NULL;
 			else
 				_ConfigureDevice(path.Path());
@@ -1162,7 +1526,7 @@ NetServer::_ConfigureInterfacesFromSettings(BStringList& devicesSet,
 			}
 		}
 
-		if (_ConfigureInterface(interface) == B_OK)
+		if (_ConfigureInterface(interface, true) == B_OK)
 			devicesSet.Add(device);
 	}
 }
@@ -1392,6 +1756,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 	// Choose among configured networks
 
+	bool attemptedJoin = false;
 	uint32 cookie = 0;
 	BMessage networkMessage;
 	while (fSettings.GetNextNetwork(cookie, networkMessage) == B_OK) {
@@ -1432,6 +1797,7 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 				continue;
 			}
 
+			attemptedJoin = true;
 			status = _JoinNetwork(message, mac != NULL ? &link : NULL,
 				network.name);
 			printf("auto join network \"%s\": %s\n", network.name,
@@ -1441,7 +1807,67 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		}
 	}
 
-	return B_NO_INIT;
+	return attemptedJoin ? B_NO_INIT : B_ENTRY_NOT_FOUND;
+}
+
+
+static bool
+parse_authentication_mode(const char* string, uint32& authenticationMode)
+{
+	if (string == NULL || string[0] == '\0')
+		return false;
+	if (strcasecmp(string, "wpa2") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_WPA2;
+		return true;
+	}
+	if (strcasecmp(string, "wpa") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_WPA;
+		return true;
+	}
+	if (strcasecmp(string, "wep") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_WEP;
+		return true;
+	}
+	if (strcasecmp(string, "eap") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_EAP;
+		return true;
+	}
+	if (strcasecmp(string, "none") == 0 || strcasecmp(string, "open") == 0) {
+		authenticationMode = B_NETWORK_AUTHENTICATION_NONE;
+		return true;
+	}
+	return false;
+}
+
+
+static bool
+apply_authentication_mode(uint32 authenticationMode, wireless_network& network)
+{
+	switch (authenticationMode) {
+		case B_NETWORK_AUTHENTICATION_WPA2:
+		case B_NETWORK_AUTHENTICATION_EAP:
+			network.authentication_mode = authenticationMode;
+			network.key_mode = B_KEY_MODE_IEEE802_1X;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_CCMP;
+			return true;
+		case B_NETWORK_AUTHENTICATION_WPA:
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA;
+			network.key_mode = B_KEY_MODE_IEEE802_1X;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_TKIP;
+			return true;
+		case B_NETWORK_AUTHENTICATION_WEP:
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_WEP;
+			network.key_mode = B_KEY_MODE_NONE;
+			network.cipher = network.group_cipher = B_NETWORK_CIPHER_WEP_40;
+			return true;
+		case B_NETWORK_AUTHENTICATION_NONE:
+			network.authentication_mode = B_NETWORK_AUTHENTICATION_NONE;
+			network.key_mode = B_KEY_MODE_NONE;
+			network.cipher = network.group_cipher = 0;
+			return true;
+		default:
+			return false;
+	}
 }
 
 
@@ -1515,26 +1941,42 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 	}
 
 	BString string;
-	if ((message.FindString("authentication", &string) == B_OK
-			&& !string.IsEmpty())
-		|| (found && networkMessage.FindString("authentication", &string)
-				== B_OK && !string.IsEmpty())) {
-		askForConfig = false;
-		if (string.ICompare("wpa2") == 0) {
-			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA2;
-			network.key_mode = B_KEY_MODE_IEEE802_1X;
-			network.cipher = network.group_cipher = B_NETWORK_CIPHER_CCMP;
-		} else if (string.ICompare("wpa") == 0) {
-			network.authentication_mode = B_NETWORK_AUTHENTICATION_WPA;
-			network.key_mode = B_KEY_MODE_IEEE802_1X;
-			network.cipher = network.group_cipher = B_NETWORK_CIPHER_TKIP;
-		} else if (string.ICompare("wep") == 0) {
-			network.authentication_mode = B_NETWORK_AUTHENTICATION_WEP;
-			network.key_mode = B_KEY_MODE_NONE;
-			network.cipher = network.group_cipher = B_NETWORK_CIPHER_WEP_40;
-		} else if (string.ICompare("none") != 0 && string.ICompare("open") != 0) {
-			fprintf(stderr, "%s: invalid authentication mode.\n", name);
+	uint32 authenticationMode = 0;
+	if (message.FindString("authentication", &string) == B_OK
+		&& !string.IsEmpty()) {
+		if (parse_authentication_mode(string.String(), authenticationMode)
+			&& apply_authentication_mode(authenticationMode, network)) {
+			askForConfig = false;
+		} else {
+			fprintf(stderr, "%s: invalid authentication mode.\n",
+				name != NULL ? name : "");
 			askForConfig = true;
+		}
+	} else if (askForConfig && found) {
+		// Only fall back to saved security settings when the live scan lookup
+		// missed the AP, so stale settings never override live scan IEs.
+		bool hasSavedMode = false;
+		bool validSavedMode = false;
+		if (networkMessage.FindUInt32("authentication_mode",
+				&authenticationMode) == B_OK) {
+			hasSavedMode = true;
+			validSavedMode = apply_authentication_mode(authenticationMode,
+				network);
+		} else if (networkMessage.FindString("authentication", &string) == B_OK
+			&& !string.IsEmpty()) {
+			hasSavedMode = true;
+			validSavedMode = parse_authentication_mode(string.String(),
+					authenticationMode)
+				&& apply_authentication_mode(authenticationMode, network);
+		}
+
+		if (hasSavedMode) {
+			if (validSavedMode) {
+				askForConfig = false;
+			} else {
+				fprintf(stderr, "%s: invalid authentication mode.\n",
+					name != NULL ? name : "");
+			}
 		}
 	}
 
@@ -1640,10 +2082,114 @@ NetServer::_RememberNetwork(const BMessage& message)
 }
 
 
-/*!	The DHCP client configured \a device: whatever network it is on works. */
 void
-NetServer::_InterfaceConfigured(const char* device)
+NetServer::_ApplyWifiScanHint(const char* device)
 {
+	uint16 freq = 0;
+	BString ssid;
+	if (!load_wifi_hint(device, freq, ssid))
+		return;
+
+	// Only apply the early-stop hint when the hinted network is still the
+	// highest-priority eligible saved network, so preference order is preserved.
+	bool isTopPriority = false;
+	uint32 cookie = 0;
+	BMessage networkMessage;
+	while (fSettings.GetNextNetwork(cookie, networkMessage) == B_OK) {
+		if (networkMessage.HasString("mac"))
+			break;
+		const char* networkName = NULL;
+		if (networkMessage.FindString("name", &networkName) != B_OK)
+			continue;
+		if (fCanceledJoins.find(join_key(device, networkName))
+				!= fCanceledJoins.end()) {
+			continue;
+		}
+		isTopPriority = (ssid == networkName);
+		break;
+	}
+	if (!isTopPriority)
+		return;
+
+	struct ieee80211_haiku_scan_hint hint;
+	memset(&hint, 0, sizeof(hint));
+	hint.i_freq = freq;
+	size_t ssidLength = ssid.Length();
+	if (ssidLength > IEEE80211_NWID_LEN)
+		ssidLength = IEEE80211_NWID_LEN;
+	hint.i_ssid_len = (uint8_t)ssidLength;
+	memcpy(hint.i_ssid, ssid.String(), ssidLength);
+
+	if (set_80211(device, IEEE80211_IOC_HAIKU_SCAN_HINT, &hint,
+			sizeof(hint)) == B_OK) {
+		fHintedDevices[device] = 0;
+		syslog(LOG_INFO, "net_server: applied Wi-Fi scan hint for %s "
+			"(%u MHz, \"%s\")\n", device, (unsigned)freq, ssid.String());
+	}
+}
+
+
+void
+NetServer::_SaveWifiScanHint(const char* device)
+{
+	BNetworkDevice networkDevice(device);
+	if (!networkDevice.IsWireless() || !networkDevice.HasLink())
+		return;
+
+	wireless_network network;
+	uint32 cookie = 0;
+	if (networkDevice.GetNextAssociatedNetwork(cookie, network) != B_OK)
+		return;
+
+	size_t length = strnlen(network.name, sizeof(network.name));
+	if (length == 0)
+		return;
+	BString ssid(network.name, length);
+
+	BMessage saved;
+	if (fSettings.GetNetwork(ssid.String(), saved) != B_OK)
+		return;
+	if (network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
+		&& !saved.HasUInt32("authentication_mode")
+		&& !saved.HasString("password")) {
+		return;
+	}
+
+	struct ieee80211_channel chan;
+	memset(&chan, 0, sizeof(chan));
+	if (get_80211(device, IEEE80211_IOC_CURCHAN, &chan, sizeof(chan)) != B_OK)
+		return;
+
+	save_wifi_hint(device, chan.ic_freq, ssid.String());
+}
+
+
+void
+NetServer::_NotifyAutoJoinNotStarted(const char* device, uint32 sequence)
+{
+	if (device == NULL || sequence == 0)
+		return;
+
+	AutoconfigLooper* looper = _LooperForDevice(device);
+	if (looper == NULL)
+		return;
+
+	BMessage notStarted(kMsgAutoJoinNotStarted);
+	notStarted.AddUInt32("sequence", sequence);
+	looper->PostMessage(&notStarted);
+}
+
+
+/*!	The device of \a configuration was configured automatically:
+	whatever network it is on works.
+*/
+void
+NetServer::_InterfaceConfigured(const BMessage& configuration)
+{
+	const char* device = configuration.GetString("device", "");
+	if (device[0] != '\0')
+		fHintedDevices.erase(device);
+
 	std::map<std::string, BMessage>::iterator pending
 		= fPendingJoins.find(device);
 	if (pending != fPendingJoins.end()) {
@@ -1651,9 +2197,26 @@ NetServer::_InterfaceConfigured(const char* device)
 		fPendingJoins.erase(pending);
 	}
 
+	// Tell the looper which address families are configured now
+	bool hasRoutableAddress = false;
+	BMessage configured(kMsgInterfaceConfigured);
+	BMessage addressMessage;
+	for (int32 index = 0; configuration.FindMessage("address", index,
+			&addressMessage) == B_OK; index++) {
+		BNetworkInterfaceAddressSettings addressSettings(addressMessage);
+		configured.AddInt32("family", addressSettings.Family());
+		if (!addressSettings.Address().IsEmpty()
+			&& !is_link_local_address(addressSettings.Address())) {
+			hasRoutableAddress = true;
+		}
+	}
+	if (hasRoutableAddress)
+		_SaveWifiScanHint(device);
+
 	AutoconfigLooper* looper = _LooperForDevice(device);
-	if (looper != NULL)
-		looper->PostMessage(kMsgInterfaceConfigured);
+	if (looper == NULL)
+		return;
+	looper->PostMessage(&configured);
 }
 
 

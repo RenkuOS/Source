@@ -48,7 +48,7 @@ get_accelerant_hook(uint32 feature, void* data)
 		case B_GET_EDID_INFO:
 			return (void*)intel_get_edid_info;
 
-		/* laptop panel backlight */
+		/* laptop panel backlight, or the monitor's own brightness (DDC/CI) */
 		case B_SET_BRIGHTNESS:
 			if (gInfo->shared_info->device_type.IsMobile())
 				return (void*)intel_set_brightness;
@@ -56,6 +56,13 @@ get_accelerant_hook(uint32 feature, void* data)
 			if (gInfo->shared_info->device_type.IsMobile())
 				return (void*)intel_get_brightness;
 
+			return NULL;
+
+		case B_UPDATE_CONNECTED_DISPLAYS:
+			if (!gInfo->is_clone
+				&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+				return (void*)intel_update_connected_displays;
+			}
 			return NULL;
 #endif
 		case B_GET_FRAME_BUFFER_CONFIG:
@@ -76,6 +83,10 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)intel_dpms_mode;
 		case B_SET_DPMS_MODE:
 			return (void*)intel_set_dpms_mode;
+		case B_ACCELERANT_SUSPEND:
+			return (void*)intel_suspend;
+		case B_ACCELERANT_RESUME:
+			return (void*)intel_resume;
 
 		/* cursor managment */
 		case B_SET_CURSOR_SHAPE:

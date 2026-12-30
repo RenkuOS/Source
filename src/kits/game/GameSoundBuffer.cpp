@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <Autolock.h>
 #include <MediaRoster.h>
 #include <MediaAddOn.h>
 #include <MediaTheme.h>
@@ -58,6 +59,7 @@ ApplyMod(T* data, int64 index, float* pan)
 GameSoundBuffer::GameSoundBuffer(const gs_audio_format * format)
 	:
 	fLooping(false),
+	fLock("GameSoundBuffer"),
 	fIsConnected(false),
 	fIsPlaying(false),
 	fGain(1.0),
@@ -113,6 +115,7 @@ GameSoundBuffer::Format() const
 bool
 GameSoundBuffer::IsLooping() const
 {
+	BAutolock _(fLock);
 	return fLooping;
 }
 
@@ -120,6 +123,7 @@ GameSoundBuffer::IsLooping() const
 void
 GameSoundBuffer::SetLooping(bool looping)
 {
+	BAutolock _(fLock);
 	fLooping = looping;
 }
 
@@ -127,6 +131,7 @@ GameSoundBuffer::SetLooping(bool looping)
 float
 GameSoundBuffer::Gain() const
 {
+	BAutolock _(fLock);
 	return fGain;
 }
 
@@ -136,6 +141,8 @@ GameSoundBuffer::SetGain(float gain, bigtime_t duration)
 {
 	if (gain < 0.0 || gain > 1.0)
 		return B_BAD_VALUE;
+
+	BAutolock _(fLock);
 
 	delete fGainRamp;
 	fGainRamp = NULL;
@@ -152,6 +159,7 @@ GameSoundBuffer::SetGain(float gain, bigtime_t duration)
 float
 GameSoundBuffer::Pan() const
 {
+	BAutolock _(fLock);
 	return fPan;
 }
 
@@ -161,6 +169,8 @@ GameSoundBuffer::SetPan(float pan, bigtime_t duration)
 {
 	if (pan < -1.0 || pan > 1.0)
 		return B_BAD_VALUE;
+
+	BAutolock _(fLock);
 
 	delete fPanRamp;
 	fPanRamp = NULL;
@@ -186,6 +196,8 @@ status_t
 GameSoundBuffer::GetAttributes(gs_attribute * attributes,
 	size_t attributeCount)
 {
+	BAutolock _(fLock);
+
 	for (size_t i = 0; i < attributeCount; i++) {
 		switch (attributes[i].attribute) {
 			case B_GS_GAIN:
@@ -220,6 +232,8 @@ status_t
 GameSoundBuffer::SetAttributes(gs_attribute * attributes,
 	size_t attributeCount)
 {
+	BAutolock _(fLock);
+
 	status_t error = B_OK;
 
 	for (size_t i = 0; i < attributeCount; i++) {
@@ -248,7 +262,7 @@ GameSoundBuffer::SetAttributes(gs_attribute * attributes,
 void
 GameSoundBuffer::Play(void * data, int64 frames)
 {
-	// Mh... should we add some locking?
+	BAutolock _(fLock);
 	if (!fIsPlaying)
 		return;
 
@@ -346,6 +360,8 @@ GameSoundBuffer::UpdateMods()
 void
 GameSoundBuffer::Reset()
 {
+	BAutolock _(fLock);
+
 	fGain = 1.0;
 	delete fGainRamp;
 	fGainRamp = NULL;
@@ -428,8 +444,11 @@ GameSoundBuffer::Connect(media_node * consumer)
 status_t
 GameSoundBuffer::StartPlaying()
 {
-	if (fIsPlaying)
-		return EALREADY;
+	{
+		BAutolock _(fLock);
+		if (fIsPlaying)
+			return EALREADY;
+	}
 
 	BMediaRoster* roster = BMediaRoster::Roster();
 	BTimeSource* source = roster->MakeTimeSourceFor(fConnection->producer);
@@ -439,12 +458,18 @@ GameSoundBuffer::StartPlaying()
 	bigtime_t latency = 0;
 	status_t status = roster->GetLatencyFor(fConnection->producer, &latency);
 	if (status == B_OK) {
-		status = roster->StartNode(fConnection->producer,
-			source->Now() + latency);
+		bigtime_t startTime = source->Now() + latency;
+		BAutolock _(fLock);
+		if (fIsPlaying) {
+			source->Release();
+			return EALREADY;
+		}
+		fIsPlaying = true;
+		status = roster->StartNode(fConnection->producer, startTime);
+		if (status != B_OK)
+			fIsPlaying = false;
 	}
 	source->Release();
-
-	fIsPlaying = true;
 
 	return status;
 }
@@ -453,12 +478,14 @@ GameSoundBuffer::StartPlaying()
 status_t
 GameSoundBuffer::StopPlaying()
 {
+	BAutolock _(fLock);
+
 	if (!fIsPlaying)
 		return EALREADY;
 
 	BMediaRoster* roster = BMediaRoster::Roster();
 	roster->StopNode(fConnection->producer, 0, true);
-		// synchronous stop
+		// asynchronous port message; fLock serializes against Play()
 
 	Reset();
 	fIsPlaying = false;
@@ -470,6 +497,7 @@ GameSoundBuffer::StopPlaying()
 bool
 GameSoundBuffer::IsPlaying()
 {
+	BAutolock _(fLock);
 	return fIsPlaying;
 }
 

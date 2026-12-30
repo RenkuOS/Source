@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src add-ons kernel file_systems erofs ;
+
+UsePrivateHeaders [ FDirName kernel util ] ;
+UsePrivateHeaders shared file_systems ;
+UsePrivateKernelHeaders ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ]
+	: true ;
+
+KernelAddon erofs :
+	kernel_interface.cpp
+	DirectoryIterator.cpp
+	Inode.cpp
+	Volume.cpp
+
+	crc32.cpp
+	DeviceOpener.cpp
+;
+
+SEARCH on [ FGristFiles crc32.cpp DeviceOpener.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons kernel file_systems shared ] ;

@@ -246,18 +246,21 @@ BMenuItem::SetTrigger(char trigger)
 {
 	fUserTrigger = trigger;
 
+	// An item can have no label.
+	const char* label = Label();
+
 	// try uppercase letters first
 
-	const char* pos = strchr(Label(), toupper(trigger));
+	const char* pos = label != NULL ? strchr(label, toupper(trigger)) : NULL;
 	trigger = tolower(trigger);
 
-	if (pos == NULL) {
+	if (pos == NULL && label != NULL) {
 		// take lowercase, too
-		pos = strchr(Label(), trigger);
+		pos = strchr(label, trigger);
 	}
 
 	if (pos != NULL) {
-		fTriggerIndex = UTF8CountChars(Label(), pos - Label());
+		fTriggerIndex = UTF8CountChars(label, pos - label);
 		fTrigger = trigger;
 	} else {
 		fTrigger = 0;
@@ -394,6 +397,11 @@ BMenuItem::TruncateLabel(float maxWidth, char* newLabel)
 void
 BMenuItem::DrawContent()
 {
+	// An item can have no label (BMenuItem(NULL, ...), or an archive
+	// without "_label" from another team): there is nothing to draw.
+	if (fLabel == NULL)
+		return;
+
 	MenuPrivate menuPrivate(fSuper);
 	menuPrivate.CacheFontInfo();
 

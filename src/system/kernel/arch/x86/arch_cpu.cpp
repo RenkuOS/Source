@@ -33,6 +33,7 @@
 
 #include <arch_system_info.h>
 #include <arch/x86/apic.h>
+#include <arch/x86/arch_acpi_processor.h>
 #include <arch/x86/timer.h>
 #include <boot/kernel_args.h>
 
@@ -93,6 +94,10 @@ extern addr_t _vzeroall;
 extern addr_t _xrstor_initial;
 uint64 gXsaveMask;
 uint64 gFPUSaveLength = 512;
+// What an interrupt or exception in kernel mode saves on the kernel stack
+// (see intr_bottom): the state kernel code uses, x87 and SSE.
+uint64 gKernelXsaveMask;
+uint64 gKernelFPUSaveLength = 512;
 bool gHasXsave = false;
 bool gHasXsavec = false;
 #endif
@@ -110,10 +115,37 @@ static uint32 sCpuRendezvous;
 static uint32 sCpuRendezvous2;
 static uint32 sCpuRendezvous3;
 static vint32 sTSCSyncRendezvous;
+// How long every CPU runs check_tsc_monotonicity(), in TSC cycles, since the
+// TSC frequency is only measured later, in x86_init_tsc(). 4M cycles are about
+// 1 ms at 4 GHz, 4 ms at 1 GHz. All CPUs share one lock, so both limits are
+// multiplied by the number of CPUs to give each CPU about the same number of
+// turns on a large machine as on a small one. The loop limit bounds the time
+// as well (and ends the loop in case the TSC doesn't advance).
+static const uint64 kTSCWarpCycles = 4000000;
+static const int32 kTSCWarpMaxLoops = 200000;
+
+enum {
+	kTSCSyncNone,
+	kTSCSyncAdjust,
+	kTSCSyncKept,
+	kTSCSyncResetNoInvariantTSC,
+	kTSCSyncResetWarp
+};
+
+static int64 sTSCAdjustDelta;
+static int32 sTSCSyncMethodReady;
+static int32 sTSCCheckNeeded;
+static int32 sTSCWarpLock;
+static int32 sTSCWarpDone;
+static volatile uint64 sTSCWarpLast;
+static volatile int64 sTSCWarpMax;
+static int32 sTSCSyncMethod;
 
 /* Some specials for the double fault handler */
 static addr_t sDoubleFaultStacks = 0;
 static const size_t kDoubleFaultStackSize = 4096;	// size per CPU
+	// The same area also holds one debug exception stack per CPU, after the
+	// double fault stacks (see x86_get_debug_exception_stack()).
 
 static x86_cpu_module_info* sCpuModule;
 
@@ -129,6 +161,7 @@ static uint32 sCacheSharingMask[CPU_MAX_CACHE_LEVEL];
 static void* sUcodeData = NULL;
 static size_t sUcodeDataSize = 0;
 static void* sLoadedUcodeUpdate;
+static size_t sLoadedUcodeUpdateSize;
 static spinlock sUcodeUpdateLock = B_SPINLOCK_INITIALIZER;
 
 static bool sUsePAT = false;
@@ -1016,8 +1049,11 @@ load_microcode_intel(int currentCPU, cpu_ent* cpu)
 		if (revision == cpu->arch.patch_level) {
 			dprintf("CPU %d: update failed\n", currentCPU);
 		} else {
-			if (sLoadedUcodeUpdate == NULL)
+			if (sLoadedUcodeUpdate == NULL) {
 				sLoadedUcodeUpdate = update;
+				sLoadedUcodeUpdateSize = update->total_size != 0
+					? update->total_size : 2048;
+			}
 			dprintf("CPU %d: updated from revision 0x%" B_PRIx32 " to 0x%" B_PRIx32
 				"\n", currentCPU, revision, cpu->arch.patch_level);
 		}
@@ -1028,7 +1064,8 @@ load_microcode_intel(int currentCPU, cpu_ent* cpu)
 
 
 static struct amd_microcode_header*
-find_microcode_amd(addr_t data, size_t size, uint32 patchLevel)
+find_microcode_amd(addr_t data, size_t size, uint32 patchLevel,
+	size_t* _updateSize)
 {
 	// 9.11.3 Processor Identification
 	cpuid_info cpuid;
@@ -1106,6 +1143,7 @@ find_microcode_amd(addr_t data, size_t size, uint32 patchLevel)
 			continue;
 		}
 
+		*_updateSize = section->size;
 		return header;
 	}
 	dprintf("find_microcode_amd no fw update found for this cpu\n");
@@ -1122,9 +1160,10 @@ load_microcode_amd(int currentCPU, cpu_ent* cpu)
 	detect_amd_patch_level(cpu);
 	uint32 revision = cpu->arch.patch_level;
 	struct amd_microcode_header* update = (struct amd_microcode_header*)sLoadedUcodeUpdate;
+	size_t updateSize = sLoadedUcodeUpdateSize;
 	if (update == NULL) {
 		update = find_microcode_amd((addr_t)sUcodeData, sUcodeDataSize,
-			revision);
+			revision, &updateSize);
 	}
 	if (update != NULL) {
 		addr_t data = (addr_t)update;
@@ -1136,8 +1175,10 @@ load_microcode_amd(int currentCPU, cpu_ent* cpu)
 		if (revision == cpu->arch.patch_level) {
 			dprintf("CPU %d: update failed\n", currentCPU);
 		} else {
-			if (sLoadedUcodeUpdate == NULL)
+			if (sLoadedUcodeUpdate == NULL) {
 				sLoadedUcodeUpdate = update;
+				sLoadedUcodeUpdateSize = updateSize;
+			}
 			dprintf("CPU %d: updated from revision 0x%" B_PRIx32 " to 0x%" B_PRIx32
 				"\n", currentCPU, revision, cpu->arch.patch_level);
 		}
@@ -1154,7 +1195,7 @@ load_microcode_amd(int currentCPU, cpu_ent* cpu)
 static void
 load_microcode(int currentCPU)
 {
-	if (sUcodeData == NULL)
+	if (sUcodeData == NULL && sLoadedUcodeUpdate == NULL)
 		return;
 	cpu_ent* cpu = get_cpu_struct();
 	if ((cpu->arch.feature[FEATURE_EXT] & IA32_FEATURE_EXT_HYPERVISOR) != 0)
@@ -1163,6 +1204,34 @@ load_microcode(int currentCPU)
 		load_microcode_intel(currentCPU, cpu);
 	else if (cpu->arch.vendor == VENDOR_AMD)
 		load_microcode_amd(currentCPU, cpu);
+}
+
+
+/*!	The boot loader's microcode goes away with the kernel args. Keeps a copy
+	of the update the CPUs loaded, so that x86_reload_microcode() can load
+	it again after a suspend to RAM.
+*/
+static void
+keep_microcode()
+{
+	if (sLoadedUcodeUpdate != NULL) {
+		void* copy = memalign(16, sLoadedUcodeUpdateSize);
+		if (copy != NULL)
+			memcpy(copy, sLoadedUcodeUpdate, sLoadedUcodeUpdateSize);
+		sLoadedUcodeUpdate = copy;
+	}
+
+	sUcodeData = NULL;
+	sUcodeDataSize = 0;
+}
+
+
+/*!	Loads the microcode update again on the current CPU, after it lost it
+	in a suspend to RAM. Interrupts must be disabled. */
+void
+x86_reload_microcode(int currentCPU)
+{
+	load_microcode(currentCPU);
 }
 
 
@@ -1400,6 +1469,18 @@ x86_get_double_fault_stack(int32 cpu, size_t* _size)
 }
 
 
+/*!	Returns the stack the debug exception (vector 1) starts on. Its handler
+	leaves it at once (see debug_exception_entry in interrupts.S).
+*/
+void*
+x86_get_debug_exception_stack(int32 cpu, size_t* _size)
+{
+	*_size = kDoubleFaultStackSize;
+	return (void*)(sDoubleFaultStacks
+		+ kDoubleFaultStackSize * (smp_get_num_cpus() + cpu));
+}
+
+
 /*!	If on a double fault stack, returns the index of the current CPU.
 	Otherwise, returns -1.
 */
@@ -1417,6 +1498,86 @@ x86_double_fault_get_cpu()
 //	#pragma mark -
 
 
+static bool
+has_tsc_adjust()
+{
+	cpuid_info cpuid;
+	get_current_cpuid(&cpuid, 0, 0);
+	if (cpuid.eax_0.max_eax < 7)
+		return false;
+
+	get_current_cpuid(&cpuid, 7, 0);
+	return (cpuid.regs.ebx & IA32_FEATURE_TSC_ADJUST) != 0;
+}
+
+
+static bool
+has_invariant_tsc()
+{
+	cpuid_info cpuid;
+	get_current_cpuid(&cpuid, 0x80000000, 0);
+	if (cpuid.regs.eax < 0x80000007)
+		return false;
+
+	get_current_cpuid(&cpuid, 0x80000007, 0);
+	return (cpuid.regs.edx & IA32_FEATURE_INVARIANT_TSC) != 0;
+}
+
+
+static inline uint64
+read_tsc_ordered()
+{
+	// MFENCE first: this runs before arch_cpu_init_percpu() makes LFENCE
+	// serializing on AMD, and without it RDTSC could be executed before the
+	// lock was taken.
+	uint32 low;
+	uint32 high;
+	asm volatile("mfence; lfence; rdtsc" : "=a"(low), "=d"(high) : : "memory");
+	return ((uint64)high << 32) | low;
+}
+
+
+/*!	Checks whether the TSCs of all CPUs are in sync. All CPUs run the check at
+	the same time.
+	Every CPU repeatedly takes a lock, reads its TSC and compares it with the
+	TSC read last under that lock, by whichever CPU. Since the TSC only counts
+	forward, a read that is lower than the read before it means that the CPU
+	that reads now is behind the CPU that read before, by at least that much.
+	The result, the largest step back, is in sTSCWarpMax once this has returned
+	on all CPUs.
+	Offsets smaller than the time the lock needs to move from one CPU to another
+	(some 100 ns) can't be seen this way.
+	Each CPU computes end from its own TSC on entry, so the check relies on all
+	CPUs entering at about the same time.
+*/
+static void
+check_tsc_monotonicity()
+{
+	int32 cpuCount = smp_get_num_cpus();
+	uint64 end = read_tsc_ordered() + kTSCWarpCycles * cpuCount;
+
+	for (int32 i = 0; i < kTSCWarpMaxLoops * cpuCount; i++) {
+		while (atomic_test_and_set(&sTSCWarpLock, 1, 0) != 0)
+			arch_cpu_pause();
+
+		uint64 previous = sTSCWarpLast;
+		uint64 now = read_tsc_ordered();
+		sTSCWarpLast = now;
+		if (previous > now && (int64)(previous - now) > sTSCWarpMax)
+			sTSCWarpMax = (int64)(previous - now);
+
+		atomic_set(&sTSCWarpLock, 0);
+
+		if (now > end)
+			break;
+	}
+
+	atomic_add(&sTSCWarpDone, 1);
+	while (atomic_get(&sTSCWarpDone) != smp_get_num_cpus())
+		arch_cpu_pause();
+}
+
+
 status_t
 arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 {
@@ -1426,15 +1587,71 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 	if (cpu == 0) {
 		// We can't allocate pages at this stage in the boot process, only virtual addresses.
 		sDoubleFaultStacks = vm_allocate_early(args,
-			kDoubleFaultStackSize * smp_get_num_cpus(), 0, 0, 0);
+			kDoubleFaultStackSize * 2 * smp_get_num_cpus(), 0, 0, 0);
 	}
 
 	// On SMP system we want to synchronize the CPUs' TSCs, so system_time()
 	// will return consistent values.
-	if (smp_get_num_cpus() > 1) {
+	// Writing 0 to IA32_TSC on every CPU after a rendezvous leaves the TSCs
+	// apart by the time between the writes (a few hundred ns, or more in a VM
+	// where each WRMSR traps). The TSCs of the CPUs are normally started
+	// together by the firmware or the hypervisor and, if the TSC is invariant
+	// (runs at a constant rate in all power states), stay in sync. So first
+	// check whether they are in sync already. If they are, keep them: either
+	// leave them alone, or, if IA32_TSC_ADJUST is available, add the same
+	// difference to every CPU's IA32_TSC_ADJUST, which shifts all TSCs by the
+	// same amount whenever it is written and lets system_time() start at about
+	// 0. Adding to each CPU's own value keeps the per-CPU offsets that the
+	// firmware or the hypervisor may have set, e.g. on a machine with two
+	// sockets. If the TSCs are not in sync, or the TSC is not invariant, reset
+	// them as before.
+	// CPU 0 decides the method for all CPUs, so that CPUs reporting different
+	// features can't take different paths and wait for each other forever.
+	// The check reads the TSC after MFENCE and LFENCE, and both fences
+	// need SSE2, which 32-bit SMP CPUs without an invariant TSC (Pentium III,
+	// Athlon MP) may not have. Without an invariant TSC the TSCs are reset
+	// anyway, so the check is only run when CPU 0 reports an invariant TSC.
+	int32 cpuCount = smp_get_num_cpus();
+	if (cpuCount > 1) {
+		if (cpu == 0)
+			atomic_set(&sTSCCheckNeeded, has_invariant_tsc() ? 1 : -1);
+		else {
+			while (atomic_get(&sTSCCheckNeeded) == 0)
+				arch_cpu_pause();
+		}
+		if (atomic_get(&sTSCCheckNeeded) > 0)
+			check_tsc_monotonicity();
+	}
+
+	if (cpu == 0) {
+		bool invariantTSC = cpuCount > 1 && has_invariant_tsc();
+		if (cpuCount <= 1)
+			sTSCSyncMethod = kTSCSyncNone;
+		else if (invariantTSC && sTSCWarpMax == 0) {
+			if (has_tsc_adjust()) {
+				// The value that brings CPU 0's TSC to about 0.
+				sTSCAdjustDelta = -(int64)x86_read_msr(IA32_MSR_TSC);
+				sTSCSyncMethod = kTSCSyncAdjust;
+			} else
+				sTSCSyncMethod = kTSCSyncKept;
+		} else {
+			sTSCSyncMethod = invariantTSC
+				? kTSCSyncResetWarp : kTSCSyncResetNoInvariantTSC;
+		}
+		atomic_set(&sTSCSyncMethodReady, 1);
+	} else {
+		while (atomic_get(&sTSCSyncMethodReady) == 0)
+			arch_cpu_pause();
+	}
+
+	if (sTSCSyncMethod == kTSCSyncAdjust) {
+		x86_write_msr(IA32_MSR_TSC_ADJUST,
+			x86_read_msr(IA32_MSR_TSC_ADJUST) + (uint64)sTSCAdjustDelta);
+	} else if (sTSCSyncMethod == kTSCSyncResetNoInvariantTSC
+		|| sTSCSyncMethod == kTSCSyncResetWarp) {
 		// let the first CPU prepare the rendezvous point
 		if (cpu == 0)
-			sTSCSyncRendezvous = smp_get_num_cpus() - 1;
+			sTSCSyncRendezvous = cpuCount - 1;
 
 		// One CPU after the other will drop out of this loop and be caught by
 		// the loop below, until the last CPU (0) gets there. Save for +/- a few
@@ -1450,6 +1667,9 @@ arch_cpu_preboot_init_percpu(kernel_args* args, int cpu)
 		// reset TSC to 0
 		x86_write_msr(IA32_MSR_TSC, 0);
 	}
+	// kTSCSyncKept: the TSCs are in sync already, leave them alone.
+	// system_time() then doesn't start at 0 on SMP systems, just like on a
+	// single CPU system.
 
 	x86_descriptors_preboot_init_percpu(args, cpu);
 
@@ -1583,6 +1803,24 @@ arch_cpu_init(kernel_args* args)
 
 	x86_init_tsc(args);
 
+	switch (sTSCSyncMethod) {
+		case kTSCSyncAdjust:
+			dprintf("TSC: invariant TSCs of all CPUs are in sync, shifted by %"
+				B_PRId64 " through IA32_TSC_ADJUST\n", sTSCAdjustDelta);
+			break;
+		case kTSCSyncKept:
+			dprintf("TSC: invariant TSCs of all CPUs are in sync, not "
+				"resetting them\n");
+			break;
+		case kTSCSyncResetNoInvariantTSC:
+			dprintf("TSC: no invariant TSC, reset to 0 on every CPU\n");
+			break;
+		case kTSCSyncResetWarp:
+			dprintf("TSC: warp of %" B_PRId64 " cycles between CPUs, reset to "
+				"0 on every CPU\n", sTSCWarpMax);
+			break;
+	}
+
 	if (detect_amdc1e_noarat())
 		gCpuIdleFunc = amdc1e_noarat_idle;
 	else
@@ -1614,7 +1852,7 @@ arch_cpu_init_post_vm(kernel_args* args)
 	// allocate the area for the double fault stacks
 	area_id stacks = create_area("double fault stacks",
 		(void**)&sDoubleFaultStacks, B_EXACT_ADDRESS,
-		kDoubleFaultStackSize * smp_get_num_cpus(),
+		kDoubleFaultStackSize * 2 * smp_get_num_cpus(),
 		B_FULL_LOCK, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA);
 	if (stacks < B_OK)
 		panic("failed to create double fault stacks area: %" B_PRId32, stacks);
@@ -1685,6 +1923,10 @@ arch_cpu_init_post_vm(kernel_args* args)
 		if (gFPUSaveLength > sizeof(((struct arch_thread *)0)->user_fpu_state))
 			gFPUSaveLength = 832;
 
+		// the legacy region and the XSAVE header
+		gKernelXsaveMask = IA32_XCR0_X87 | IA32_XCR0_SSE;
+		gKernelFPUSaveLength = 512 + 64;
+
 		arch_altcodepatch_replace(ALTCODEPATCH_TAG_XSAVE,
 			gHasXsavec ? &_xsavec : &_xsave, 4);
 		arch_altcodepatch_replace(ALTCODEPATCH_TAG_XRSTOR,
@@ -1696,7 +1938,9 @@ arch_cpu_init_post_vm(kernel_args* args)
 				arch_altcodepatch_replace(ALTCODEPATCH_TAG_CLEAR_FPU,
 					&_vzeroall, 3);
 			} else {
-				// Otherwise, use XRSTOR to reset every supported state.
+				// Otherwise, clear the vector registers with VZEROALL and
+				// XRSTOR only the state components after AVX, so the
+				// callee-saved x87 control word and MXCSR stay as they are.
 				arch_altcodepatch_replace(ALTCODEPATCH_TAG_CLEAR_FPU,
 					&_xrstor_initial, 24);
 			}
@@ -1729,11 +1973,18 @@ arch_cpu_init_post_modules(kernel_args* args)
 
 	close_module_list(cookie);
 
+	keep_microcode();
+
 	// initialize MTRRs if available
 	if (x86_count_mtrrs() > 0) {
 		sCpuRendezvous = sCpuRendezvous2 = 0;
 		call_all_cpus(&init_mtrrs, NULL);
 	}
+
+	// Tell the firmware what the OS handles (processor _OSC or _PDC), before
+	// cpu.cpp loads the cpufreq module, which may enable HWP, and the cpuidle
+	// module.
+	x86_acpi_processor_handshake();
 
 	size_t threadExitLen = (addr_t)x86_end_userspace_thread_exit
 		- (addr_t)x86_userspace_thread_exit;
@@ -1819,8 +2070,9 @@ arch_cpu_shutdown(bool rebootSystem)
 	// try to reset the system using the keyboard controller
 	out8(0xfe, 0x64);
 
-	// Give some time to the controller to do its job (0.5s)
-	snooze(500000);
+	// Give some time to the controller to do its job (0.5s). Busy-wait:
+	// interrupts are off, and this also runs in the kernel debugger.
+	spin(500000);
 
 	// if that didn't help, try it this way
 	x86_reboot();

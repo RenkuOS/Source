@@ -31,6 +31,8 @@
 #include <GradientDiamond.h>
 #include <GradientConic.h>
 #include <InterfaceDefs.h>
+#include <GridLayout.h>
+#include <GroupLayout.h>
 #include <Layout.h>
 #include <LayoutContext.h>
 #include <LayoutUtils.h>
@@ -46,6 +48,7 @@
 #include <ScrollBar.h>
 #include <Shape.h>
 #include <Shelf.h>
+#include <SpaceLayoutItem.h>
 #include <String.h>
 #include <Window.h>
 
@@ -63,7 +66,10 @@
 #include <ToolTip.h>
 #include <ToolTipManager.h>
 #include <TokenSpace.h>
+#include <UnarchivingPrivate.h>
 #include <ViewPrivate.h>
+
+#include "SplitLayout.h"
 
 using std::nothrow;
 
@@ -219,6 +225,8 @@ ViewState::ViewState()
 	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
+
+	pushed_state = NULL;
 }
 
 
@@ -370,6 +378,17 @@ ViewState::UpdateFrom(BPrivate::PortLink &link)
 }
 
 }	// namespace BPrivate
+
+
+static void
+free_pushed_states(BPrivate::ViewState* state)
+{
+	while (state->pushed_state != NULL) {
+		BPrivate::ViewState* below = state->pushed_state;
+		state->pushed_state = below->pushed_state;
+		delete below;
+	}
+}
 
 
 //	#pragma mark -
@@ -759,12 +778,37 @@ BView::AllUnarchived(const BMessage* from)
 
 	for (int32 i = 0; err == B_OK && i < count; i++) {
 		BView* child;
-		err = unarchiver.FindObject<BView>("_views", i, child);
+		err = unarchiver.FindObject<BView>("_views", i,
+			BUnarchiver::B_DONT_ASSUME_OWNERSHIP, child);
+		if (err != B_OK)
+			break;
+
+		// BTabView::AllUnarchived() adds the views of its tabs to its
+		// container view before the container's AllUnarchived() runs.
+		if (child != NULL && child->fParent == this)
+			continue;
+
+		// The archive may come from another team: it may name no view, a
+		// view that has a parent, a view that another object owns (the view
+		// of a tab), or this view or one above it. _AddChild() cannot take
+		// some of them, and the others would be deleted twice.
+		if (child == NULL || child->fParent != NULL
+			|| BPrivate::Archiving::IsOwned(from, child)) {
+			err = B_BAD_DATA;
+			break;
+		}
+		for (BView* view = this; view != NULL; view = view->fParent) {
+			if (view == child)
+				err = B_BAD_DATA;
+		}
 		if (err == B_OK)
 			err = _AddChild(child, NULL) ? B_OK : B_ERROR;
+		if (err == B_OK)
+			unarchiver.AssumeOwnership(child);
 	}
 
-	if (err == B_OK) {
+	// Archive() adds the layout only to deep archives.
+	if (err == B_OK && from->HasInt32(kLayoutField)) {
 		BLayout*& layout = fLayoutData->fLayout;
 		err = unarchiver.FindObject(kLayoutField, layout);
 		if (err == B_OK && layout) {
@@ -821,6 +865,7 @@ BView::~BView()
 	SetName(NULL);
 
 	_RemoveCommArray();
+	free_pushed_states(fState);
 	delete fState;
 }
 
@@ -1863,7 +1908,31 @@ BView::PushState()
 
 	fOwner->fLink->StartMessage(AS_VIEW_PUSH_STATE);
 
-	fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
+	// Keep what is known of the state below for PopState(). The copy takes
+	// over the rest of the stack. Without it, PopState() asks app_server
+	// again, so the stack is dropped to keep it in step with app_server's.
+	BPrivate::ViewState* below = new(std::nothrow) BPrivate::ViewState(*fState);
+	if (below != NULL)
+		fState->pushed_state = below;
+	else
+		free_pushed_states(fState);
+
+	// The composite of the state below is the new parent composite, as in
+	// app_server's DrawState: TransformTo() then needs no round trip, which
+	// would wait for app_server to draw everything sent before it.
+	if (fState->IsValid(B_VIEW_PARENT_COMPOSITE_BIT)
+		&& fState->IsValid(B_VIEW_TRANSFORM_BIT)
+		&& fState->IsValid(B_VIEW_SCALE_BIT)
+		&& fState->IsValid(B_VIEW_ORIGIN_BIT)) {
+		fState->parent_composite_origin.x
+			+= fState->origin.x * fState->parent_composite_scale;
+		fState->parent_composite_origin.y
+			+= fState->origin.y * fState->parent_composite_scale;
+		fState->parent_composite_scale *= fState->scale;
+		fState->parent_composite_transform
+			= fState->parent_composite_transform * fState->transform;
+	} else
+		fState->valid_flags &= ~B_VIEW_PARENT_COMPOSITE_BIT;
 
 	// initialize origin, scale and transform, new states start "clean".
 	fState->valid_flags |= B_VIEW_SCALE_BIT | B_VIEW_ORIGIN_BIT
@@ -1882,8 +1951,35 @@ BView::PopState()
 	fOwner->fLink->StartMessage(AS_VIEW_POP_STATE);
 	_FlushIfNotInTransaction();
 
-	// invalidate all flags (except those that are not part of pop/push)
-	fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+	BPrivate::ViewState* below = fState->pushed_state;
+	if (below == NULL) {
+		// invalidate all flags (except those that are not part of pop/push)
+		fState->valid_flags = B_VIEW_VIEW_COLOR_BIT;
+		return;
+	}
+
+	// app_server is back to the state below, as it was when it was pushed:
+	// go back to what was known of it then, except for what is not part of
+	// pop/push. The clipping region also depends on the view's frame.
+	rgb_color viewColor = fState->view_color;
+	color_which whichViewColor = fState->which_view_color;
+	float whichViewColorTint = fState->which_view_color_tint;
+	uint32 keptFlags = B_VIEW_VIEW_COLOR_BIT
+		| (fState->valid_flags & B_VIEW_WHICH_VIEW_COLOR_BIT);
+	uint32 archivingFlags = fState->archiving_flags;
+	BRect printRect = fState->print_rect;
+
+	*fState = *below;
+		// also takes below->pushed_state, the rest of the stack
+	delete below;
+
+	fState->view_color = viewColor;
+	fState->which_view_color = whichViewColor;
+	fState->which_view_color_tint = whichViewColorTint;
+	fState->valid_flags = (fState->valid_flags & ~(B_VIEW_CLIP_REGION_BIT
+		| B_VIEW_VIEW_COLOR_BIT | B_VIEW_WHICH_VIEW_COLOR_BIT)) | keptFlags;
+	fState->archiving_flags = archivingFlags;
+	fState->print_rect = printRect;
 }
 
 
@@ -5122,8 +5218,13 @@ BView::_RemoveSelf()
 void
 BView::_RemoveLayoutItemsFromLayout(bool deleteItems)
 {
-	if (fParent == NULL || fParent->fLayoutData->fLayout == NULL)
+	// A view that is deleted takes its layout items with it, wherever it
+	// is: they point to it. A layout without a target view, or a layout
+	// from an archive, can have items for views without a parent.
+	if (!deleteItems
+		&& (fParent == NULL || fParent->fLayoutData->fLayout == NULL)) {
 		return;
+	}
 
 	int32 index = fLayoutData->fLayoutItems.CountItems();
 	while (index-- > 0) {
@@ -5738,6 +5839,11 @@ BView::MinSize()
 	// TODO: make sure this works correctly when some methods are overridden
 	float width, height;
 	GetPreferredSize(&width, &height);
+	if (fLayoutData->fLayout == NULL) {
+		// The sizes are up to date now: a change from now on has to reach the
+		// parent's layout, even if this view isn't laid out, while hidden.
+		fLayoutData->fMinMaxValid = true;
+	}
 
 	return BLayoutUtils::ComposeSize(fLayoutData->fMinSize,
 		(fLayoutData->fLayout ? fLayoutData->fLayout->MinSize()
@@ -5760,6 +5866,8 @@ BView::PreferredSize()
 	// TODO: make sure this works correctly when some methods are overridden
 	float width, height;
 	GetPreferredSize(&width, &height);
+	if (fLayoutData->fLayout == NULL)
+		fLayoutData->fMinMaxValid = true;
 
 	return BLayoutUtils::ComposeSize(fLayoutData->fPreferredSize,
 		(fLayoutData->fLayout ? fLayoutData->fLayout->PreferredSize()
@@ -6705,6 +6813,13 @@ BView::_Detach()
 	DetachedFromWindow();
 	fAttached = false;
 
+	// app_server deletes the view with its state stack. Attached again, its
+	// current state is the only one, with nothing below it.
+	free_pushed_states(fState);
+	fState->parent_composite_transform.Reset();
+	fState->parent_composite_scale = 1.0f;
+	fState->parent_composite_origin.Set(0, 0);
+
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
 		child->_Detach();
@@ -6790,10 +6905,151 @@ BView::_DrawAfterChildren(BRect updateRect)
 }
 
 
+namespace {
+
+/*!	A size multiplied by the ratios of a chain of scale changes that ends at
+	the scale it was made at is a little off the whole number it was: the
+	product of the ratios isn't exactly 1. Sizes made at a scale in steps of
+	0.05 are a twentieth of a pixel or more away from a whole number, unless
+	they are one, so anything closer is taken to be that number.
+*/
+float
+snap_scaled(float size)
+{
+	const float whole = roundf(size);
+	return fabsf(size - whole) < 0.001f ? whole : size;
+}
+
+
+/*!	A change of the user interface scale: the ratio between the new and the
+	old one, and the item spacing of the control look at both.
+*/
+struct scale_change {
+	float	ratio;
+	float	oldItemSpacing;
+	float	itemSpacing;
+
+	float Scale(float spacing) const;
+};
+
+
+/*!	Spacing the control look composed from a B_USE_*_SPACING constant at the
+	old scale becomes what it composes at the new one, as in a layout made at
+	that scale. The control look rounds them, so multiplying them by the ratio
+	would leave them a little off. Other sizes are multiplied.
+*/
+float
+scale_change::Scale(float spacing) const
+{
+	static const float kSpacings[] = {
+		B_USE_ITEM_SPACING, B_USE_SMALL_SPACING, B_USE_CORNER_SPACING,
+		B_USE_BIG_SPACING
+	};
+		// Not B_USE_HALF_ITEM_SPACING: at 100% it is the label spacing as
+		// well, which applications use as much, and that would then be
+		// set to the half item spacing at the new scale. Not
+		// B_USE_BORDER_SPACING either: it stays at 1 pixel, as would an
+		// inset of 1 the application set.
+
+	// A pixel, as an inset of -1 that lets a border overlap its parent's,
+	// is one at any scale, as in a new window.
+	if (fabsf(spacing) <= 1)
+		return spacing;
+
+	if (spacing > 0 && oldItemSpacing > 0 && itemSpacing > 0) {
+		for (size_t i = 0; i < B_COUNT_OF(kSpacings); i++) {
+			if (spacing == BPrivate::compose_spacing(kSpacings[i],
+					oldItemSpacing)) {
+				return BPrivate::compose_spacing(kSpacings[i], itemSpacing);
+			}
+		}
+	}
+
+	return snap_scaled(spacing * ratio);
+}
+
+}	// namespace
+
+
+/*!	A strut covers one pixel more than its size, and BSpaceLayoutItem gives
+	it that pixel scaled; the pixels it covers are scaled, so that it is as
+	large as one made at the new scale, and the size comes back exactly.
+*/
+static float
+scale_strut_size(float size, const scale_change& change)
+{
+	return size > 0 && size < B_SIZE_UNLIMITED
+		? snap_scaled((size + 1) * change.ratio - 1) : size;
+}
+
+
+static BSize
+scale_strut_size(BSize size, const scale_change& change)
+{
+	return BSize(scale_strut_size(size.width, change),
+		scale_strut_size(size.height, change));
+}
+
+
+/*!	Scales a layout's insets, spacing and struts with the user interface
+	scale, and those of the layouts in it. The views in it do so for their
+	own layouts.
+*/
+static void
+scale_layout(BLayout* layout, const scale_change& change)
+{
+	float left, top, right, bottom;
+	if (BTwoDimensionalLayout* twoDimensional
+			= dynamic_cast<BTwoDimensionalLayout*>(layout)) {
+		twoDimensional->GetInsets(&left, &top, &right, &bottom);
+		twoDimensional->SetInsets(change.Scale(left), change.Scale(top),
+			change.Scale(right), change.Scale(bottom));
+	} else if (BSplitLayout* split = dynamic_cast<BSplitLayout*>(layout)) {
+		split->GetInsets(&left, &top, &right, &bottom);
+		split->SetInsets(change.Scale(left), change.Scale(top),
+			change.Scale(right), change.Scale(bottom));
+		split->SetSpacing(change.Scale(split->Spacing()));
+	}
+
+	if (BGroupLayout* group = dynamic_cast<BGroupLayout*>(layout))
+		group->SetSpacing(change.Scale(group->Spacing()));
+	else if (BGridLayout* grid = dynamic_cast<BGridLayout*>(layout)) {
+		grid->SetSpacing(change.Scale(grid->HorizontalSpacing()),
+			change.Scale(grid->VerticalSpacing()));
+	}
+
+	for (int32 i = 0; BLayoutItem* item = layout->ItemAt(i); i++) {
+		BLayout* nested = dynamic_cast<BLayout*>(item);
+		if (nested != NULL) {
+			// a view's own layout is scaled by that view, a layout nested in
+			// this one has no owner
+			if (nested->Owner() == NULL)
+				scale_layout(nested, change);
+		} else if (BSpaceLayoutItem* space
+				= dynamic_cast<BSpaceLayoutItem*>(item)) {
+			space->SetExplicitMinSize(
+				scale_strut_size(space->MinSize(), change));
+			space->SetExplicitMaxSize(
+				scale_strut_size(space->MaxSize(), change));
+			space->SetExplicitPreferredSize(
+				scale_strut_size(space->PreferredSize(), change));
+		}
+	}
+}
+
+
 void
 BView::_FontsUpdated(BMessage* message)
 {
 	_UpdateSystemFont();
+
+	scale_change change;
+	if (GetLayout() != NULL
+		&& message->FindFloat("be:ui scale ratio", &change.ratio) == B_OK) {
+		change.oldItemSpacing = message->GetFloat("be:old item spacing", 0);
+		change.itemSpacing = message->GetFloat("be:item spacing", 0);
+		scale_layout(GetLayout(), change);
+	}
 
 	// As in _ControlLookUpdated(): every view invalidates for itself, and does
 	// so before it's told.

@@ -7,6 +7,7 @@
 #include <package/hpkg/PackageFileHeapReader.h>
 
 #include <algorithm>
+#include <limits.h>
 #include <new>
 
 #include <package/hpkg/ErrorOutput.h>
@@ -57,9 +58,18 @@ PackageFileHeapReader::Init()
 	// Determine number of chunks and adjust the compressed heap size (subtract
 	// the size of the chunk size array at the end). Note that the size of the
 	// last chunk has not been saved, since its size is implied.
-	ssize_t chunkCount = (fUncompressedHeapSize + kChunkSize - 1) / kChunkSize;
-	if (chunkCount == 0)
-		return B_OK;
+	// The uncompressed size comes from the file: count in 64 bits without
+	// wrapping, and refuse a count that does not fit, as on 32 bit it would
+	// be cut down and leave too few chunk offsets.
+	uint64 chunkCount64 = fUncompressedHeapSize / kChunkSize
+		+ (fUncompressedHeapSize % kChunkSize != 0 ? 1 : 0);
+	if (chunkCount64 > (uint64)SSIZE_MAX / sizeof(uint64)) {
+		fErrorOutput->PrintError(
+			"Invalid uncompressed heap size (%" B_PRIu64 ")\n",
+			fUncompressedHeapSize);
+		return B_BAD_DATA;
+	}
+	ssize_t chunkCount = (ssize_t)chunkCount64;
 
 	// If no compression is used at all, the chunk size table is omitted. Handle
 	// this case.

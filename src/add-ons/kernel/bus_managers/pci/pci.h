@@ -63,8 +63,24 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+
+	// config space saved by PCI::SaveState() for a suspend to RAM
+	uint32				saved_header[16];
+	uint8				saved_pcie_offset;
+	uint16				saved_pcie_control[4];
+	uint32*				saved_msix_table;
 };
 
+
+struct bridge_bus_windows;
+
+struct PCIBridgeResourceRequirements {
+	uint64				memorySize;
+	uint64				memoryAlignment;
+	uint64				ioSize;
+	uint64				ioAlignment;
+	bool				overflow;
+};
 
 struct domain_data {
 	~domain_data()
@@ -83,6 +99,8 @@ struct domain_data {
 
 	// All the rest is set in PCI::InitDomainData
 	int					max_bus_devices;
+	uint8				start_bus;
+	uint8				end_bus;
 	Vector<pci_resource_range> ranges;
 
 #if !(defined(__i386__) || defined(__x86_64__))
@@ -169,9 +187,15 @@ public:
 			status_t		ConfigureMSIX(PCIDev *device, uint32 count, uint32 *startVector);
 			status_t		EnableMSIX(PCIDev *device);
 
+			status_t		SaveState(PCIBus *bus);
+			void			RestoreState(PCIBus *bus);
+
 private:
 			void			_EnumerateBus(uint8 domain, uint8 bus,
-								uint8 *subordinateBus = NULL);
+								uint8 *subordinateBus = NULL, uint8 depth = 0,
+								uint8 maxBus = 0xff);
+			bool			_ScanBridgeTopology(uint8 domain, uint8 bus,
+								bool assignInvalid, bridge_bus_windows *windows);
 
 			void			_FixupDevices(uint8 domain, uint8 bus);
 
@@ -192,6 +216,9 @@ private:
 			void			_ConfigureBridges(PCIBus *bus);
 			void			_ReserveBARs(PCIBus *bus);
 			void			_AssignBARs(PCIBus *bus);
+			void			_ComputeBridgeRequirements(PCIBus *bus,
+								PCIBridgeResourceRequirements &requirements);
+			void			_AssignBridgeWindows(PCIDev *dev);
 			void			_RefreshDeviceInfo(PCIBus *bus);
 
 			uint64			_BarSize(uint64 bits);
@@ -225,6 +252,8 @@ private:
 			status_t		_DisableMSIX(PCIDev *device);
 
 			void			_EnableBusMasterOnBridges(PCIDev *device);
+			status_t		_SaveDeviceState(PCIDev *device);
+			void			_RestoreDeviceState(PCIDev *device);
 
 private:
 	enum { MAX_PCI_DOMAINS = 8 };

@@ -34,15 +34,17 @@ platform_add_boot_device(struct stage2_args *args, NodeList *devicesList)
 {
 	// print out the boot path (to be removed later?)
 
-	int length = of_getprop(gChosen, "bootpath", sBootPath, sizeof(sBootPath));
-	if (length <= 1)
+	int length = of_getprop(gChosen, "bootpath", sBootPath,
+		sizeof(sBootPath));
+	if (length <= 1 || length >= (int)sizeof(sBootPath))
 		return B_ENTRY_NOT_FOUND;
+	sBootPath[length] = '\0';
 	printf("boot path = \"%s\"\n", sBootPath);
 
 	intptr_t node = of_finddevice(sBootPath);
 	if (node != OF_FAILED) {
-		char type[16];
-		of_getprop(node, "device_type", type, sizeof(type));
+		char type[16] = {};
+		of_getprop(node, "device_type", type, sizeof(type) - 1);
 		printf("boot type = %s\n", type);
 
 		// If the boot device is a network device, we try to find a
@@ -88,6 +90,19 @@ platform_add_boot_device(struct stage2_args *args, NodeList *devicesList)
 		if (strcmp("block", type) != 0) {
 			printf("boot device is not a block device!\n");
 			return B_ENTRY_NOT_FOUND;
+		}
+
+		// Strip the loader filename but keep any partition selector. The
+		// filename itself may contain a colon, as in the Mac \\:tbxi form.
+		char* component = strrchr(sBootPath, '/');
+		char* arguments = strchr(component != NULL ? component : sBootPath,
+			':');
+		if (arguments != NULL) {
+			char* comma = strchr(arguments + 1, ',');
+			if (arguments[1] == '\\' || comma == arguments + 1)
+				*arguments = '\0';
+			else if (comma != NULL)
+				*comma = '\0';
 		}
 	} else
 		printf("could not open boot path.\n");

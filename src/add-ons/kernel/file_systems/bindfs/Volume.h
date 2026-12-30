@@ -30,6 +30,10 @@ public:
 			status_t			Mount(const char* parameterString);
 			void				Unmount();
 
+			bool				IsFiltered() const
+									{ return fInclude != NULL || fExclude != NULL; }
+			bool				IsAllowed(const char* name) const;
+
 			const fs_vnode_ops*	VnodeOps() const	{ return &fVnodeOps; }
 
 private:
@@ -38,6 +42,12 @@ private:
 
 private:
 			status_t			_InitVnodeOpsFrom(fs_vnode* sourceNode);
+			status_t			_SetFilter(const char* include,
+									const char* exclude);
+			static bool			_MatchesAny(const char* patterns,
+									const char* name);
+			static bool			_MatchPattern(const char* pattern,
+									const char* name);
 
 private:
 			fs_volume*			fFSVolume;
@@ -48,6 +58,8 @@ private:
 			fs_vnode_ops		fVnodeOps;
 
 			char				fName[B_PATH_NAME_LENGTH];
+			char*				fInclude;
+			char*				fExclude;
 };
 
 

@@ -230,6 +230,10 @@ private:
 				void			_InitialScanDone();
 				bool			_ProbeSDIO();
 				void			_SwitchSdioHighSpeed();
+				status_t		_ReadScr(uint16_t rca, uint8_t* scr);
+				status_t		_SwitchFunction(uint16_t rca, bool set,
+									uint8_t function, uint8_t* status);
+				void			_SwitchSdHighSpeed(const card_info& card);
 				status_t		_ReadDirect(uint16_t rca, uint8_t function,
 									uint32_t address, uint8_t* _value);
 				status_t		_ReadCISManufacturer(uint16_t rca,
@@ -256,6 +260,7 @@ private:
 		bool					fDeferRegistration;
 		uint16_t				fSdioRca;
 		bool					fSdioHighSpeedSupported;
+		bool					fSdHighSpeed;
 		mutex					fRegistrationLock;
 		card_info				fPendingCards[kMaxPendingCards];
 		int32					fPendingCount;

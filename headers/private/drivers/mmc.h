@@ -98,6 +98,8 @@ enum SD_COMMANDS {
 	SD_SEND_RELATIVE_ADDR = 3,
 	MMC_SET_RELATIVE_ADDR = 3,
 	MMC_SWITCH = 6, // Same command number as SD_SET_BUS_WIDTH, but this one is not an ACMD
+	SD_SWITCH_FUNC = 6,
+		// On SD it reads the 64 byte switch status through read_data()
 	SELECT_DESELECT_CARD = 7,
 	SD_SEND_IF_COND = 8,
 	MMC_SEND_EXT_CSD = 8,
@@ -137,6 +139,8 @@ enum SD_COMMANDS {
 enum SDHCI_APPLICATION_COMMANDS {
 	SD_SET_BUS_WIDTH = 6,
 	SD_SEND_OP_COND = 41,
+	SD_SEND_SCR = 51,
+		// Reads the 8 byte SCR through read_data()
 };
 
 
@@ -173,7 +177,10 @@ typedef struct mmc_bus_interface {
 		// switched to that timing. For HS200 this includes tuning. Returns an
 		// error if the controller does not support the timing, or if tuning or
 		// data transfers fail with it (the timing is then left as requested,
-		// the caller decides what to do).
+		// the caller decides what to do). For an SD memory card, the bus
+		// manager reads the SCR and the CMD6 status with read_data() if
+		// MMC_TIMING_HS is supported: a controller that cannot do these
+		// reads must return B_NOT_SUPPORTED for that query.
 	status_t (*transfer_io)(void* controller, uint32_t argument,
 		bool isWrite, void* buffer, uint32_t blockCount, uint32_t blockSize);
 		// Execute an SDIO CMD53 (IO_RW_EXTENDED) with the given argument and

@@ -51,6 +51,8 @@ protected:
 			status_t			fReturnStatus;
 
 			BPartitionParameterEditor* fEditor;
+			BView*				fInitialFocus;
+				// focused when the panel opens; NULL: the first control
 
 private:
 	class EscapeFilter;

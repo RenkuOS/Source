@@ -15,9 +15,11 @@
 #endif
 
 #include <new>
+#include <string.h>
 
 #include <Bitmap.h>
 #include <FindDirectory.h>
+#include <MimeType.h>
 #include <Path.h>
 
 #include <mime/DatabaseLocation.h>
@@ -220,6 +222,29 @@ get_icon_data(const BBitmap *icon, icon_size which, void **data,
 	if (otherColorSpace)
 		delete icon8;
 	return err;
+}
+
+
+/*!	Returns whether \a type is a valid MIME type that may be used as a path in
+	the database: neither part may be "." or "..".
+*/
+bool
+is_valid_type(const char* type)
+{
+	if (type == NULL || !BMimeType::IsValid(type))
+		return false;
+
+	const char* slash = strchr(type, '/');
+	size_t superLength = slash != NULL ? slash - type : strlen(type);
+	if ((superLength == 1 && type[0] == '.')
+		|| (superLength == 2 && type[0] == '.' && type[1] == '.')) {
+		return false;
+	}
+	if (slash != NULL && (strcmp(slash + 1, ".") == 0
+			|| strcmp(slash + 1, "..") == 0)) {
+		return false;
+	}
+	return true;
 }
 
 

@@ -7,6 +7,7 @@
 //!	Driver for USB Human Interface Devices.
 
 
+#include "AppleTouchpadProtocolHandler.h"
 #include "Driver.h"
 #include "HIDDevice.h"
 #include "HIDReport.h"
@@ -27,7 +28,9 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 	size_t interfaceIndex, int32 quirkyIndex)
 	:	fStatus(B_NO_INIT),
 		fDevice(device),
+		fInterruptPipe(0),
 		fInterfaceIndex(interfaceIndex),
+		fEndpointAddress(0),
 		fTransferScheduled(0),
 		fRetryDelay(0),
 		fFirstError(0),
@@ -39,13 +42,71 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fRemoved(false),
 		fParser(this),
 		fProtocolHandlerCount(0),
-		fProtocolHandlerList(NULL)
+		fProtocolHandlerList(NULL),
+		fAppleTouchpadHandler(NULL)
 {
 	uint8 *reportDescriptor = NULL;
 	size_t descriptorLength = 0;
 
 	const usb_device_descriptor *deviceDescriptor
 		= gUSBModule->get_device_descriptor(device);
+
+	// Check for an Apple Wellspring raw multitouch trackpad interface before
+	// requesting the HID report descriptor, since its raw packets do not use
+	// the vendor descriptor's report ID.
+	usb_interface_info *activeInterface
+		= config->interface[interfaceIndex].active;
+	for (size_t i = 0; i < activeInterface->endpoint_count; i++) {
+		usb_endpoint_descriptor *descriptor
+			= activeInterface->endpoint[i].descr;
+		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN)
+			&& (descriptor->attributes & USB_ENDPOINT_ATTR_MASK)
+				== USB_ENDPOINT_ATTR_INTERRUPT) {
+			fEndpointAddress = descriptor->endpoint_address;
+			fInterruptPipe = activeInterface->endpoint[i].handle;
+			break;
+		}
+	}
+
+	const wellspring_config *wellspringConfig = fInterruptPipe != 0
+		? AppleTouchpadProtocolHandler::Match(deviceDescriptor->vendor_id,
+			deviceDescriptor->product_id, fEndpointAddress)
+		: NULL;
+	if (wellspringConfig != NULL) {
+		if (AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+				*wellspringConfig, true) == B_OK) {
+			fTransferBufferSize
+				= AppleTouchpadProtocolHandler::PacketSize(*wellspringConfig);
+			fTransferBuffer = (uint8 *)malloc(fTransferBufferSize);
+			if (fTransferBuffer == NULL) {
+				TRACE_ALWAYS("failed to allocate wellspring transfer buffer\n");
+				AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+					*wellspringConfig, false);
+				fStatus = B_NO_MEMORY;
+				return;
+			}
+
+			fAppleTouchpadHandler = new(std::nothrow)
+				AppleTouchpadProtocolHandler(this, device, *wellspringConfig);
+			if (fAppleTouchpadHandler == NULL
+				|| fAppleTouchpadHandler->InitCheck() != B_OK) {
+				if (fAppleTouchpadHandler != NULL)
+					delete fAppleTouchpadHandler;
+				else {
+					AppleTouchpadProtocolHandler::SetMultitouchMode(device,
+						*wellspringConfig, false);
+				}
+				fAppleTouchpadHandler = NULL;
+				fStatus = B_NO_MEMORY;
+				return;
+			}
+
+			fProtocolHandlerList = fAppleTouchpadHandler;
+			fProtocolHandlerCount = 1;
+			fStatus = B_OK;
+			return;
+		}
+	}
 
 	HIDWriter descriptorWriter;
 	bool hasFixedDescriptor = false;
@@ -176,19 +237,7 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fParser.ReportAt(HID_REPORT_TYPE_ANY, i)->PrintToStream();
 #endif
 
-	// find the interrupt in pipe
-	usb_interface_info *interface = config->interface[interfaceIndex].active;
-	for (size_t i = 0; i < interface->endpoint_count; i++) {
-		usb_endpoint_descriptor *descriptor = interface->endpoint[i].descr;
-		if ((descriptor->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN)
-			&& (descriptor->attributes & USB_ENDPOINT_ATTR_MASK)
-				== USB_ENDPOINT_ATTR_INTERRUPT) {
-			fEndpointAddress = descriptor->endpoint_address;
-			fInterruptPipe = interface->endpoint[i].handle;
-			break;
-		}
-	}
-
+	// fInterruptPipe was already located above; verify it was found.
 	if (fInterruptPipe == 0) {
 		TRACE_ALWAYS("didn't find a suitable interrupt pipe\n");
 		return;
@@ -388,5 +437,11 @@ HIDDevice::_TransferCallback(void *cookie, status_t status, void *data,
 	}
 
 	atomic_set(&device->fTransferScheduled, 0);
-	device->fParser.SetReport(status, device->fTransferBuffer, actualLength);
+	if (device->fAppleTouchpadHandler != NULL) {
+		device->fAppleTouchpadHandler->HandlePacket(status,
+			device->fTransferBuffer, actualLength);
+	} else {
+		device->fParser.SetReport(status, device->fTransferBuffer,
+			actualLength);
+	}
 }

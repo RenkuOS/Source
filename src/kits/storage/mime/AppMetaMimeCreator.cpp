@@ -73,7 +73,8 @@ AppMetaMimeCreator::Do(const entry_ref& entry, bool* _entryIsDir)
 	if (status != B_OK)
 		return B_BAD_TYPE;
 
-	if (!BMimeType::IsValid(signature))
+	// The signature is used as a path in the database.
+	if (!is_valid_type(signature))
 		return B_BAD_TYPE;
 
 	InstallNotificationDeferrer _(fDatabase, signature.String());

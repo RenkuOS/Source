@@ -300,20 +300,43 @@ ramfs_ioctl(fs_volume* _volume, fs_vnode* /*node*/, void* /*cookie*/,
 			if (buffer == NULL)
 				RETURN_ERROR(B_BAD_VALUE);
 
-			VolumeReadLocker locker(volume);
-			if (!locker.IsLocked())
-				RETURN_ERROR(B_ERROR);
+			// The buffer is the caller's, which is userland for ioctl():
+			// collect the numbers here and copy them out.
+			AllocationInfo info;
+			{
+				VolumeReadLocker locker(volume);
+				if (!locker.IsLocked())
+					RETURN_ERROR(B_ERROR);
 
-			AllocationInfo *info = (AllocationInfo*)buffer;
-			volume->GetAllocationInfo(*info);
+				volume->GetAllocationInfo(info);
+			}
+
+			if (IS_USER_ADDRESS(buffer)) {
+				if (user_memcpy(buffer, &info, sizeof(info)) != B_OK)
+					RETURN_ERROR(B_BAD_ADDRESS);
+			} else
+				memcpy(buffer, (void*)&info, sizeof(info));
 			break;
 		}
 		case RAMFS_IOCTL_DUMP_INDEX:
 		{
 			if (buffer) {
+				// the name is the caller's, see above
+				char name[B_FILE_NAME_LENGTH];
+				if (IS_USER_ADDRESS(buffer)) {
+					ssize_t length = user_strlcpy(name, (const char*)buffer,
+						sizeof(name));
+					if (length < 0)
+						RETURN_ERROR(B_BAD_ADDRESS);
+					if ((size_t)length >= sizeof(name))
+						RETURN_ERROR(B_NAME_TOO_LONG);
+				} else if (strlcpy(name, (const char*)buffer, sizeof(name))
+						>= sizeof(name)) {
+					RETURN_ERROR(B_NAME_TOO_LONG);
+				}
+
 				VolumeReadLocker locker(volume);
 				if (locker.IsLocked()) {
-					const char *name = (const char*)buffer;
 PRINT("  RAMFS_IOCTL_DUMP_INDEX, `%s'\n", name);
 					IndexDirectory *indexDir = volume->GetIndexDirectory();
 					if (indexDir) {
@@ -856,7 +879,10 @@ ramfs_create(fs_volume* _volume, fs_vnode* _dir, const char *name, int openMode,
 				// set cache in vnode
 				struct vnode* vnode;
 				if (vfs_lookup_vnode(_volume->id, node->GetID(), &vnode) == B_OK) {
-					vfs_set_vnode_cache(vnode, file->GetCache(vnode));
+					// without memory for a cache the file stays as it is
+					VMCache* cache = file->GetCache(vnode);
+					if (cache != NULL)
+						vfs_set_vnode_cache(vnode, cache);
 				}
 			}
 		}

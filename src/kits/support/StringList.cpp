@@ -91,10 +91,13 @@ BStringList::Add(const BString& _string)
 bool
 BStringList::Add(const BStringList& list, int32 index)
 {
+	int32 count = list.CountStrings();
+		// "list" may be this list
 	if (!fStrings.AddList(&list.fStrings, index))
 		return false;
 
-	list._IncrementRefCounts();
+	for (int32 i = index; i < index + count; i++)
+		BString::Private::IncrementDataRefCount((char*)fStrings.ItemAt(i));
 	return true;
 }
 
@@ -102,11 +105,7 @@ BStringList::Add(const BStringList& list, int32 index)
 bool
 BStringList::Add(const BStringList& list)
 {
-	if (!fStrings.AddList(&list.fStrings))
-		return false;
-
-	list._IncrementRefCounts();
-	return true;
+	return Add(list, CountStrings());
 }
 
 
@@ -142,6 +141,12 @@ BStringList::Remove(const BString& string, bool ignoreCase)
 bool
 BStringList::Remove(const BStringList& list, bool ignoreCase)
 {
+	if (&list == this) {
+		bool removedAnything = !IsEmpty();
+		MakeEmpty();
+		return removedAnything;
+	}
+
 	bool removedAnything = false;
 	int32 stringCount = list.CountStrings();
 	for (int32 i = 0; i < stringCount; i++)
@@ -181,9 +186,14 @@ BStringList::Remove(int32 index, int32 count)
 
 
 bool
-BStringList::Replace(int32 index, const BString& string)
+BStringList::Replace(int32 index, const BString& _string)
 {
 	if (index < 0 || index >= fStrings.CountItems())
+		return false;
+
+	BString string(_string);
+		// makes sure the string is shareable
+	if (string.Length() != _string.Length())
 		return false;
 
 	BString::Private::DecrementDataRefCount((char*)fStrings.ItemAt(index));
@@ -513,9 +523,11 @@ BStringList::_Join(const char* separator, int32 length) const
 		return StringAt(0);
 
 	// determine the total length
-	int32 totalLength = length * (count - 1);
+	int64 totalLength = (int64)length * (count - 1);
 	for (int32 i = 0; i < count; i++)
 		totalLength += StringAt(i).Length();
+	if (totalLength > INT32_MAX)
+		return BString();
 
 	// compose the result string
 	BString result;

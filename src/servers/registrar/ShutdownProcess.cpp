@@ -25,6 +25,7 @@
 #include <ControlLook.h>
 #include <Catalog.h>
 #include <File.h>
+#include <LaunchRoster.h>
 #include <Message.h>
 #include <MessagePrivate.h>
 #include <RegistrarDefs.h>
@@ -76,6 +77,10 @@ static const bigtime_t kDisplayAbortingAppTimeout = 3000000; // 3 s
 // The speed of the animation played when an application is blocked on a modal
 // panel.
 static const bigtime_t kIconAnimateInterval = 50000 * B_LARGE_ICON; // 0.05 s
+
+// The app_server team the registrar's GUI context is connected to; the
+// context is created by the first shutdown process and kept.
+static team_id sGUIContextAppServer = -1;
 
 // message what fields (must not clobber the registrar's message namespace)
 enum {
@@ -744,8 +749,25 @@ ShutdownProcess::Init(BMessage* request)
 	if (fInternalEventSemaphore < 0)
 		RETURN_ERROR(fInternalEventSemaphore);
 
-	// init the app server connection
-	fHasGUI = Registrar::App()->InitGUIContext() == B_OK;
+	// init the app server connection, but only if the launch_daemon knows
+	// the app_server: without it, BMessenger asks the roster for the
+	// app_server's port. That is a synchronous request to ourselves, and
+	// this thread would wait for its own reply forever.
+	BMessage appServerData;
+	if (BLaunchRoster().GetData("application/x-vnd.Haiku-app_server",
+			appServerData) == B_OK) {
+		team_id appServer = appServerData.GetInt32("team", -1);
+		if (sGUIContextAppServer >= 0 && appServer != sGUIContextAppServer) {
+			// The app_server was restarted since an earlier shutdown
+			// process connected to it. Our server port is owned by us, so
+			// it outlived the old app_server: creating a window would wait
+			// for a reply that never comes. Go on without a GUI.
+			fHasGUI = false;
+		} else if (Registrar::App()->InitGUIContext() == B_OK) {
+			fHasGUI = true;
+			sGUIContextAppServer = appServer;
+		}
+	}
 
 	// start watching application quits
 	status_t error = fRoster->AddWatcher(this);
@@ -1759,8 +1781,11 @@ ShutdownProcess::_QuitBlockingApp(AppInfoList& list, team_id team,
 		if (fDebuggedTeams.Contains(team))
 			debugged = true;
 	}
-	if (!debugged)
+	if (!debugged && fHasGUI) {
+		// Without a GUI no one can see the window or press "Kill"; and after
+		// an app_server restart, asking the server would never return.
 		modal = BPrivate::is_app_showing_modal_window(team);
+	}
 
 	if (modal) {
 		// app blocks on a modal window

@@ -86,9 +86,30 @@ udf_identify_partition(int fd, partition_data *partition, void **_cookie)
 	partition_descriptor partitionDescriptors[kMaxPartitionDescriptors];
 	uint8 descriptorCount = kMaxPartitionDescriptors;
 	uint32 blockShift;
-	status_t error = udf_recognize(fd, partition->offset, partition->size,
-		partition->block_size, blockShift, primaryVolumeDescriptor,
-		logicalVolumeDescriptor, partitionDescriptors, descriptorCount);
+	uint32 blockSize = partition->block_size;
+	status_t error = B_BAD_VALUE;
+	bool validBlockSizeHint = blockSize != 0 && (blockSize & (blockSize - 1)) == 0;
+	if (validBlockSizeHint) {
+		error = udf_recognize(fd, 0, partition->size,
+			blockSize, blockShift, primaryVolumeDescriptor,
+			logicalVolumeDescriptor, partitionDescriptors, descriptorCount);
+	} else {
+		// The partition block size is not always meaningful for raw optical
+		// images, and another filesystem probe may have replaced it with a
+		// filesystem-specific value.  Try the standard sector sizes rather
+		// than rejecting the volume merely because that hint is unusable.
+		static const uint32 kFallbackBlockSizes[] = { 2048, 512, 1024, 4096 };
+		for (uint32 i = 0; i < sizeof(kFallbackBlockSizes)
+				/ sizeof(kFallbackBlockSizes[0]); i++) {
+			blockSize = kFallbackBlockSizes[i];
+			descriptorCount = kMaxPartitionDescriptors;
+			error = udf_recognize(fd, 0, partition->size,
+				blockSize, blockShift, primaryVolumeDescriptor,
+				logicalVolumeDescriptor, partitionDescriptors, descriptorCount);
+			if (error == B_OK)
+				break;
+		}
+	}
 	if (error != B_OK)
 		return -1;
 
@@ -578,8 +599,8 @@ udf_mount(fs_volume *_volume, const char *_device, uint32 flags,
 			TRACE(("\tpartition:          %ld\n", info.partition));
 			TRACE(("\tdevice:             `%s'\n", info.device));
 			_device = info.device;
-			deviceOffset = info.offset / info.logical_block_size;
-			numBlock = deviceOffset + info.size / info.logical_block_size;
+			deviceOffset = info.offset;
+			numBlock = info.size;
 		} else if (ioctl(device, B_GET_GEOMETRY, &geometry, sizeof(device_geometry)) == 0) {
 			TRACE(("geometry_info:\n"));
 			TRACE(("\tsectors_per_track: %ld\n", geometry.sectors_per_track));
@@ -587,7 +608,8 @@ udf_mount(fs_volume *_volume, const char *_device, uint32 flags,
 			TRACE(("\thead_count:        %ld\n", geometry.head_count));
 			deviceOffset = 0;
 			numBlock = (off_t)geometry.sectors_per_track
-				* geometry.cylinder_count * geometry.head_count;
+				* geometry.cylinder_count * geometry.head_count
+				* geometry.bytes_per_physical_sector;
 		} else {
 			struct stat stat;
 			status = fstat(device, &stat) < 0 ? B_ERROR : B_OK;
@@ -595,14 +617,15 @@ udf_mount(fs_volume *_volume, const char *_device, uint32 flags,
 				TRACE(("stat_info:\n"));
 				TRACE(("\tst_size: %lld\n", stat.st_size));
 				deviceOffset = 0;
-				numBlock = stat.st_size / 2048;
+				numBlock = stat.st_size;
 			}
 		}
 		// Close the device
 		close(device);
 	}
 
-	// Create and mount the volume
+	// Create and mount the volume. Volumes detected with a non-2048-byte
+	// fallback sector size are not supported by the mount path yet.
 	volume = new(std::nothrow) Volume(_volume);
 	status = volume->Mount(_device, deviceOffset, numBlock, 2048, flags);
 	if (status != B_OK) {

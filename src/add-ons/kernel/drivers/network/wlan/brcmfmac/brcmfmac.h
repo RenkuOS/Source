@@ -56,7 +56,8 @@ extern net_buffer_module_info* gBufferModule;
 
 
 bool		is_raspberry_pi_firmware();
-status_t	vc_mailbox_property(uint32 tag, uint32* values, uint32 valueWords);
+status_t	vc_mailbox_init();
+void		vc_mailbox_uninit();
 uint32		vc_get_clock_rate(uint32 clockId);
 status_t	vc_set_gpio(uint32 gpio, uint32 state);
 status_t	vc_get_gpio(uint32 gpio, uint32* state);

@@ -18,7 +18,7 @@
 #include <elf_priv.h>
 
 
-#define TRACE_ARCH_ELF
+//#define TRACE_ARCH_ELF
 #ifdef TRACE_ARCH_ELF
 #	define TRACE(x) dprintf x
 #else
@@ -133,9 +133,17 @@ arch_elf_relocate_rela(struct elf_image_info* image, struct elf_image_info* reso
 	Elf32_Dyn* dynamic_section = (Elf32_Dyn*)image->dynamic_section;
 #endif
 
-	// there are two styles of PLTs. The new style is an array of
-	// addresses
-	if (((Elf32_Word*)dynamic_section)[DT_NUM + DT_PPC_GOT] != 0) {
+	// DT_PPC_GOT identifies a PLT containing addresses instead of branches.
+	// The dynamic section is a list of tagged entries, not an indexed array.
+	bool securePLT = false;
+	for (Elf32_Dyn* entry = dynamic_section;
+			entry != NULL && entry->d_tag != DT_NULL; entry++) {
+		if (entry->d_tag == DT_LOPROC + DT_PPC_GOT) {
+			securePLT = true;
+			break;
+		}
+	}
+	if (securePLT) {
 		TRACE(("detected new style PLT\n"));
 		for (i = 0; i * (int)sizeof(Elf32_Rela) < rel_len; i++) {
 			int symIndex = ELF32_R_SYM(rel[i].r_info);

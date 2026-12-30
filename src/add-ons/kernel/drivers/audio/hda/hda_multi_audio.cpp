@@ -11,6 +11,7 @@
 #include <driver_settings.h>
 
 #include "driver.h"
+#include "hda_cs8409.h"
 
 #include <kernel.h>
 
@@ -70,6 +71,9 @@ format2size(uint32 format)
 
 
 #define HDA_SETTINGS "hda.settings"
+
+static const uint32 kMaxBufferFrames = 65536;
+	// the most frames per buffer a caller may ask for
 
 static struct {
 	int32 play_buffer_frames;
@@ -135,7 +139,8 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 	data->interface_version = B_CURRENT_INTERFACE_VERSION;
 	data->interface_minimum = B_CURRENT_INTERFACE_VERSION;
 
-	strcpy(data->friendly_name, "HD Audio");
+	strcpy(data->friendly_name, audioGroup->digital
+		? "HD Audio (digital)" : "HD Audio");
 	strcpy(data->vendor_info, "Haiku");
 
 	int32 inChannels = 0;
@@ -187,8 +192,11 @@ get_description(hda_audio_group* audioGroup, multi_description* data)
 
 	data->lock_sources = B_MULTI_LOCK_INTERNAL;
 	data->timecode_sources = 0;
-	data->interface_flags
-		= B_MULTI_INTERFACE_PLAYBACK | B_MULTI_INTERFACE_RECORD;
+	data->interface_flags = 0;
+	if (audioGroup->playback_stream != NULL)
+		data->interface_flags |= B_MULTI_INTERFACE_PLAYBACK;
+	if (audioGroup->record_stream != NULL)
+		data->interface_flags |= B_MULTI_INTERFACE_RECORD;
 	data->start_latency = 30000;
 
 	strcpy(data->control_panel, "");
@@ -255,6 +263,17 @@ set_global_format(hda_audio_group* audioGroup, multi_format_info* data)
 		|| (data->output.rate & audioGroup->supported_rates) == 0)
 		return B_BAD_VALUE;
 #endif
+
+	// Some codecs only work in the one format they offer; the stream keeps
+	// its format then.
+	if ((audioGroup->playback_stream != NULL
+			&& !hda_cs8409_format_supported(audioGroup->codec,
+				data->output.format, data->output.rate))
+		|| (audioGroup->record_stream != NULL
+			&& !hda_cs8409_format_supported(audioGroup->codec,
+				data->input.format, data->input.rate))) {
+		return B_BAD_VALUE;
+	}
 
 	if (audioGroup->playback_stream != NULL) {
 		audioGroup->playback_stream->sample_format = data->output.format;
@@ -398,6 +417,10 @@ static int32
 hda_create_group_control(hda_multi *multi, uint32 *index, int32 parent,
 	enum strind_id string, const char* name)
 {
+	// The codec decides how many controls there are: no more than fit.
+	if (*index >= MULTI_MAX_CONTROLS)
+		return parent;
+
 	uint32 i = *index;
 	(*index)++;
 	multi->controls[i].mix_control.id = MULTI_CONTROL_FIRSTID + i;
@@ -419,6 +442,10 @@ hda_create_channel_control(hda_multi* multi, uint32* index, int32 parent,
 {
 	uint32 i = *index, id;
 	hda_multi_mixer_control control;
+
+	// mute and two gains at most
+	if (i + 3 > MULTI_MAX_CONTROLS)
+		return;
 
 	control.nid = widget.node_id;
 	control.input = input;
@@ -491,6 +518,10 @@ hda_create_mux_control(hda_multi *multi, uint32 *index, int32 parent,
 	uint32 i = *index, parent2;
 	hda_multi_mixer_control control;
 	hda_audio_group *audioGroup = multi->group;
+
+	// the mux and one value per input at most
+	if ((uint64)i + 1 + widget.num_inputs > MULTI_MAX_CONTROLS)
+		return;
 
 	control.nid = widget.node_id;
 	control.input = true;
@@ -840,6 +871,8 @@ list_mix_controls(hda_audio_group* audioGroup, multi_mix_control_info* mmci)
 
 	if (hda_create_controls_list(audioGroup->multi) < B_OK)
 		return B_ERROR;
+	if (audioGroup->multi->control_count > (uint32)mmci->control_count)
+		return B_BAD_VALUE;
 	for (uint32 i = 0; i < audioGroup->multi->control_count; i++) {
 		mmc[i] = audioGroup->multi->controls[i].mix_control;
 	}
@@ -853,7 +886,10 @@ static status_t
 list_mix_connections(hda_audio_group* audioGroup,
 	multi_mix_connection_info* data)
 {
-	data->actual_count = 0;
+	// data points to userland
+	int32 count = 0;
+	if (user_memcpy(&data->actual_count, &count, sizeof(count)) != B_OK)
+		return B_BAD_ADDRESS;
 	return B_OK;
 }
 
@@ -1270,11 +1306,44 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 
 	data->flags = B_MULTI_BUFFER_PLAYBACK | B_MULTI_BUFFER_RECORD;
 
+	// The channel counts come from userland and size arrays on the stack
+	// below. A stream format holds 1 to 16 channels (CHAN, bits 3:0, HDA
+	// specification 1.0a, page 61).
+	if (audioGroup->playback_stream != NULL
+		&& (data->return_playback_channels < 1
+			|| data->return_playback_channels > 16)) {
+		return B_BAD_VALUE;
+	}
+	if (audioGroup->record_stream != NULL
+		&& (data->return_record_channels < 1
+			|| data->return_record_channels > 16)) {
+		return B_BAD_VALUE;
+	}
+
+	// The buffer sizes in frames come from userland too: bounded, the
+	// stream's buffer size times the buffer count cannot wrap around.
+	if (data->return_playback_buffer_size > kMaxBufferFrames
+		|| data->return_record_buffer_size > kMaxBufferFrames) {
+		return B_BAD_VALUE;
+	}
+
 	/* Copy the settings into the streams */
+
+	// Some codecs need a fixed number of channels in the stream, which may
+	// be more than what the user side fills.
+	uint32 playbackChannels = data->return_playback_channels;
+	uint32 codecChannels = hda_cs8409_playback_channels(audioGroup->codec);
+	if (codecChannels != 0) {
+		if (audioGroup->playback_stream != NULL
+			&& playbackChannels > codecChannels) {
+			return B_BAD_VALUE;
+		}
+		playbackChannels = codecChannels;
+	}
 
 	if (audioGroup->playback_stream != NULL) {
 		audioGroup->playback_stream->num_buffers = data->return_playback_buffers;
-		audioGroup->playback_stream->num_channels = data->return_playback_channels;
+		audioGroup->playback_stream->num_channels = playbackChannels;
 		audioGroup->playback_stream->buffer_length
 			= data->return_playback_buffer_size;
 
@@ -1314,7 +1383,7 @@ get_buffers(hda_audio_group* audioGroup, multi_buffer_list* data)
 				descs[channelIndex].base = (char*)audioGroup->playback_stream->buffers[i]
 					+ playbackSampleSize * channelIndex;
 				descs[channelIndex].stride = playbackSampleSize
-					* data->return_playback_channels;
+					* playbackChannels;
 			}
 			if (!IS_USER_ADDRESS(data->playback_buffers[i])
 				|| user_memcpy(data->playback_buffers[i], descs, sizeof(descs))
@@ -1360,9 +1429,11 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 		return B_ERROR;
 
 	if (!audioGroup->playback_stream->running) {
+		hda_cs8409_playback_start(audioGroup);
 		hda_stream_start(audioGroup->codec->controller,
 			audioGroup->playback_stream);
 	}
+	hda_cs8409_playback_running(audioGroup);
 	if (audioGroup->record_stream && !audioGroup->record_stream->running) {
 		hda_stream_start(audioGroup->codec->controller,
 			audioGroup->record_stream);
@@ -1432,6 +1503,7 @@ buffer_force_stop(hda_audio_group* audioGroup)
 	if (audioGroup->playback_stream != NULL) {
 		hda_stream_stop(audioGroup->codec->controller,
 			audioGroup->playback_stream);
+		hda_cs8409_playback_stop(audioGroup);
 	}
 	if (audioGroup->record_stream != NULL) {
 		hda_stream_stop(audioGroup->codec->controller,

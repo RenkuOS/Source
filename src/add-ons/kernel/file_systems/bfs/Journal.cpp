@@ -15,6 +15,10 @@
 #include "Inode.h"
 
 
+static const uint32 kMinLogSize = 10;
+	// Journal::fMaxTransactionSize would wrap around below that
+
+
 struct run_array {
 	int32		count;
 	int32		max_runs;
@@ -71,6 +75,22 @@ public:
 			uint32			Start() const { return fStart; }
 			uint32			Length() const { return fLength; }
 
+			void			SetSequence(uint32 sequence)
+								{ fSequence = sequence; }
+			uint32			Sequence() const { return fSequence; }
+
+			// states, changed under the journal's fEntriesLock
+			enum {
+				kInLog,
+					// the blocks are not all written back in place yet
+				kWritten,
+					// they are, but may still be in the drive's cache
+				kFlushing
+					// a drive cache flush that covers them has started
+			};
+			int32			State() const { return fState; }
+			void			SetState(int32 state) { fState = state; }
+
 #ifdef BFS_DEBUGGER_COMMANDS
 			void			SetTransactionID(int32 id) { fTransactionID = id; }
 			int32			TransactionID() const { return fTransactionID; }
@@ -82,6 +102,8 @@ private:
 			Journal*		fJournal;
 			uint32			fStart;
 			uint32			fLength;
+			uint32			fSequence;
+			int32			fState;
 #ifdef BFS_DEBUGGER_COMMANDS
 			int32			fTransactionID;
 #endif
@@ -171,7 +193,9 @@ LogEntry::LogEntry(Journal* journal, uint32 start, uint32 length)
 	:
 	fJournal(journal),
 	fStart(start),
-	fLength(length)
+	fLength(length),
+	fSequence(0),
+	fState(kInLog)
 {
 }
 
@@ -407,10 +431,20 @@ Journal::Journal(Volume* volume)
 	fUsed(0),
 	fUnwrittenTransactions(0),
 	fHasSubtransaction(false),
-	fSeparateSubTransactions(false)
+	fSeparateSubTransactions(false),
+	fPendingFreesAtStart(0),
+	fPendingFreesAtBatchStart(0),
+	fNextSequence(1),
+	fRetiredPending(1),
+	fRetiredBelow(1),
+	fRetireRequested(0),
+	fFlushRequested(0)
 {
+	_WrapLogPositions();
+
 	recursive_lock_init(&fLock, "bfs journal");
 	mutex_init(&fEntriesLock, "bfs journal entries");
+	mutex_init(&fRetireLock, "bfs journal retire");
 
 	fLogFlusherSem = create_sem(0, "bfs log flusher");
 	fLogFlusher = spawn_kernel_thread(&Journal::_LogFlusher, "bfs log flusher",
@@ -420,17 +454,50 @@ Journal::Journal(Volume* volume)
 }
 
 
+/*!	Uninit() must have been called, and the block cache must be gone: it
+	calls _TransactionWritten() for the entries that are still in the log.
+*/
 Journal::~Journal()
 {
-	FlushLogAndBlocks();
+	while (LogEntry* entry = fEntries.RemoveHead())
+		delete entry;
 
 	recursive_lock_destroy(&fLock);
 	mutex_destroy(&fEntriesLock);
+	mutex_destroy(&fRetireLock);
+}
 
+
+/*!	Stops the log flusher, and writes back the log and all blocks. If that
+	fails, log entries remain that the block cache may still write back, and
+	notify the journal about, until it is deleted.
+*/
+void
+Journal::Uninit()
+{
+	// Stop the log flusher first; the last flush retires the remaining log
+	// entries itself.
 	sem_id logFlusher = fLogFlusherSem;
 	fLogFlusherSem = -1;
 	delete_sem(logFlusher);
 	wait_for_thread(fLogFlusher, NULL);
+
+	FlushLogAndBlocks();
+	if (fUnwrittenTransactions != 0) {
+		// Only a part of it may have fit into the log
+		FlushLogAndBlocks();
+	}
+
+	if (fUnwrittenTransactions != 0) {
+		// The last transaction could not be written, for example because a
+		// block could not be read, or the log is too small for it. The block
+		// cache must not be deleted while it is open.
+		FATAL(("dropping a transaction that could not be written!\n"));
+		AbortUnwrittenChanges();
+
+		// This retires the log entries that are written back now
+		FlushLogAndBlocks();
+	}
 }
 
 
@@ -571,10 +638,11 @@ Journal::ReplayLog()
 	// Older versions could store a log end equal to the log size (when an
 	// entry ended exactly at the end of the log), so compare positions
 	// modulo the log size.
-	if (fLogSize == 0) {
-		// Only a damaged or crafted disk has a log of zero blocks; it can
-		// neither be replayed nor written. Volume::Mount() then mounts the
-		// volume read-only.
+	if (fLogSize < kMinLogSize) {
+		// Only a damaged or crafted disk has such a small log. Changes would
+		// seem to succeed, but may not fit into it, and get lost when
+		// unmounting. Volume::Mount() then mounts the volume read-only.
+		FATAL(("log of %" B_PRIu32 " blocks is too small!\n", fLogSize));
 		return B_BAD_DATA;
 	}
 	int32 logEnd = fVolume->LogEnd() % fLogSize;
@@ -614,6 +682,12 @@ Journal::ReplayLog()
 	}
 
 	PRINT(("replaying worked fine!\n"));
+
+	// The replayed blocks must be on disk before the log is marked as empty,
+	// or a crash could lose them without another replay. If that call fails,
+	// we can't do anything about it anyway.
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
 	fVolume->SuperBlock().log_start = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logEnd);
 	fVolume->LogStart() = logEnd;
@@ -647,9 +721,12 @@ Journal::CurrentTransactionTooLarge() const
 
 /*!	This is a callback function that is called by the cache, whenever
 	all blocks of a transaction have been flushed to disk.
-	This lets us keep track of completed transactions, and update
-	the log start pointer as needed. Note, the transactions may not be
-	completed in the order they were written.
+	It runs in the block cache's notifier thread, with the cache's global
+	lock held, so it must not wait for anything that could need the block
+	cache: the drive cache flush that has to come before the log start can
+	move past the entry may be an fsync() of an image file on another BFS
+	volume, which waits for that volume's journal. So it only marks the entry
+	written, and leaves the rest to _RetireWrittenEntries().
 */
 /*static*/ void
 Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
@@ -660,48 +737,108 @@ Journal::_TransactionWritten(int32 transactionID, int32 event, void* _logEntry)
 		logEntry, transactionID));
 
 	Journal* journal = logEntry->GetJournal();
-	disk_super_block& superBlock = journal->fVolume->SuperBlock();
-	bool update = false;
+
+	mutex_lock(&journal->fEntriesLock);
+	logEntry->SetState(LogEntry::kWritten);
+	mutex_unlock(&journal->fEntriesLock);
+
+	atomic_set(&journal->fRetireRequested, 1);
+	release_sem_etc(journal->fLogFlusherSem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+/*!	Frees the log entries whose blocks have all been written back in place,
+	and moves the log start past them, if possible. Note, the transactions
+	may not be completed in the order they were written.
+	The blocks may still sit in the drive's cache. They must be on disk
+	before the log start moves past the entry, or a crash could leave a
+	transaction that is neither replayed nor complete on disk; so the drive's
+	cache is flushed first, and only the entries marked written before the
+	flush are freed. The flush also brings the log start written last time
+	to the disk, so the entries it retired can no longer be replayed.
+	Must not be called from the block cache's notifier thread, nor with the
+	journal's fEntriesLock held.
+*/
+void
+Journal::_RetireWrittenEntries()
+{
+	MutexLocker retireLocker(fRetireLock);
+
+	mutex_lock(&fEntriesLock);
+	bool found = false;
+	LogEntryList::Iterator iterator = fEntries.GetIterator();
+	while (LogEntry* entry = iterator.Next()) {
+		if (entry->State() == LogEntry::kWritten) {
+			entry->SetState(LogEntry::kFlushing);
+			found = true;
+		}
+	}
+	uint32 flushedRetired = fRetiredPending;
+	mutex_unlock(&fEntriesLock);
+
+	if (!found)
+		return;
+
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	atomic_set(&fRetiredBelow, (int32)flushedRetired);
 
 	// Set log_start pointer if possible...
 
-	mutex_lock(&journal->fEntriesLock);
+	disk_super_block& superBlock = fVolume->SuperBlock();
+	LogEntryList retired;
+	bool update = false;
+	uint32 retiredBelow = 0;
 
-	if (logEntry == journal->fEntries.First()) {
-		LogEntry* next = journal->fEntries.GetNext(logEntry);
-		if (next != NULL) {
-			superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(next->Start()
-				% journal->fLogSize);
-		} else {
-			superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(
-				journal->fVolume->LogEnd());
+	mutex_lock(&fEntriesLock);
+
+	iterator = fEntries.GetIterator();
+	while (LogEntry* entry = iterator.Next()) {
+		if (entry->State() != LogEntry::kFlushing)
+			continue;
+
+		if (entry == fEntries.First()) {
+			LogEntry* next = fEntries.GetNext(entry);
+			if (next != NULL) {
+				superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(next->Start()
+					% fLogSize);
+				retiredBelow = next->Sequence();
+			} else {
+				superBlock.log_start = HOST_ENDIAN_TO_BFS_INT64(
+					fVolume->LogEnd());
+				retiredBelow = fNextSequence;
+			}
+
+			update = true;
 		}
 
-		update = true;
+		T(LogEntry(entry, superBlock.LogStart(), false));
+
+		fUsed -= entry->Length();
+		iterator.Remove();
+		retired.Add(entry);
 	}
 
-	T(LogEntry(logEntry, superBlock.LogStart(), false));
-
-	journal->fUsed -= logEntry->Length();
-	journal->fEntries.Remove(logEntry);
-	mutex_unlock(&journal->fEntriesLock);
-
-	delete logEntry;
-
 	// update the superblock, and change the disk's state, if necessary
+	// (still under fEntriesLock, so that this cannot interleave with
+	// _WriteTransactionToLog() publishing a new entry)
 
 	if (update) {
 		if (superBlock.log_start == superBlock.log_end)
 			superBlock.flags = HOST_ENDIAN_TO_BFS_INT32(SUPER_BLOCK_DISK_CLEAN);
 
-		status_t status = journal->fVolume->WriteSuperBlock();
+		status_t status = fVolume->WriteSuperBlock();
 		if (status != B_OK) {
-			FATAL(("_TransactionWritten: could not write back superblock: %s\n",
-				strerror(status)));
-		}
+			FATAL(("_RetireWrittenEntries: could not write back superblock: "
+				"%s\n", strerror(status)));
+		} else
+			fRetiredPending = retiredBelow;
 
-		journal->fVolume->LogStart() = superBlock.LogStart();
+		fVolume->LogStart() = superBlock.LogStart();
 	}
+	mutex_unlock(&fEntriesLock);
+
+	while (LogEntry* entry = retired.RemoveHead())
+		delete entry;
 }
 
 
@@ -712,6 +849,7 @@ Journal::_TransactionIdle(int32 transactionID, int32 event, void* _journal)
 	// The current transaction seems to be idle - flush it. (We can't do this
 	// in this thread, as flushing the log can produce new transaction events.)
 	Journal* journal = (Journal*)_journal;
+	atomic_set(&journal->fFlushRequested, 1);
 	release_sem(journal->fLogFlusherSem);
 }
 
@@ -724,7 +862,10 @@ Journal::_LogFlusher(void* _journal)
 		if (acquire_sem(journal->fLogFlusherSem) != B_OK)
 			continue;
 
-		journal->_FlushLog(false, false);
+		if (atomic_get_and_set(&journal->fRetireRequested, 0) != 0)
+			journal->_RetireWrittenEntries();
+		if (atomic_get_and_set(&journal->fFlushRequested, 0) != 0)
+			journal->_FlushLog(false, false);
 	}
 	return B_OK;
 }
@@ -734,10 +875,57 @@ Journal::_LogFlusher(void* _journal)
 	and ends the current transaction.
 	If the current transaction is too large to fit into the log, it will
 	try to detach an existing sub-transaction.
+	When not all the blocks freed so far fit into the entry, it writes more
+	entries for them, one after the other.
 */
 status_t
-Journal::_WriteTransactionToLog()
+Journal::_WriteTransactionToLog(bool* _flushed)
 {
+	bool moreFrees;
+	status_t status = _WriteLogEntry(_flushed, &moreFrees);
+
+	while (moreFrees) {
+		int32 id = cache_start_transaction(fVolume->BlockCache());
+		if (id < B_OK)
+			break;
+
+		fTransactionID = id;
+		fUnwrittenTransactions = 1;
+		// The changes that freed the remaining runs are in the log
+		// already: if this entry fails, the runs it did not get to
+		// stay pending. The ones it applied are lost until the next
+		// checkfs then, as after any failed log write: they are
+		// taken off the list before the write.
+		fPendingFreesAtStart = fVolume->Allocator().CountPendingFrees();
+		fPendingFreesAtBatchStart = fPendingFreesAtStart;
+		if (_WriteLogEntry(NULL, &moreFrees) != B_OK
+			&& fUnwrittenTransactions != 0) {
+			// Only this entry failed: abort it here, as the caller's
+			// changes are in the log already, and must not be
+			// reverted. Not TransactionAborted(): the allocation
+			// state it restores is from before the first entry.
+			// The abort marks the runs applied in this entry used
+			// again (see above).
+			_TransactionDone(false);
+			break;
+		}
+		// An entry that ended, even if the super block could not be
+		// written, may leave more freed blocks for another one
+	}
+
+	return status;
+}
+
+
+/*!	Writes one log entry for _WriteTransactionToLog(). \a _moreFrees is set
+	when the entry ended the transaction, and there are freed blocks left
+	that did not fit into it.
+*/
+status_t
+Journal::_WriteLogEntry(bool* _flushed, bool* _moreFrees)
+{
+	*_moreFrees = false;
+
 	// TODO: in case of a failure, we need a backup plan like writing all
 	//	changed blocks back to disk immediately (hello disk corruption!)
 
@@ -761,6 +949,32 @@ Journal::_WriteTransactionToLog()
 	}
 
 	fHasSubtransaction = false;
+
+	bool moreFrees = false;
+	if (!detached) {
+		// Mark the blocks freed by this transaction free in the bitmap now,
+		// so that they become usable only once the transaction is in the
+		// log (see BlockAllocator::Free()). If the current sub-transaction
+		// is detached, the runs freed in it would end up in the new
+		// transaction, so they are all kept for the next write then.
+		Transaction transaction;
+		transaction.fJournal = this;
+		status_t freeStatus
+			= fVolume->Allocator().ApplyPendingFrees(transaction, true);
+		transaction.fJournal = NULL;
+		moreFrees = freeStatus == B_OK
+			&& fVolume->Allocator().HasUnappliedFrees();
+		if (freeStatus != B_OK) {
+			FATAL(("could not free blocks: %s\n", strerror(freeStatus)));
+				// they stay allocated until the next write; nothing is lost
+		}
+	}
+	// From now on, the blocks allocated so far have an owner in the state
+	// the log describes, and must not be reused right away when freed.
+	// (Forgetting them also for a detached sub-transaction only delays
+	// their reuse.)
+	fVolume->Allocator().ForgetBatchAllocations();
+	_KeepAppliedFrees();
 
 	int32 blockShift = fVolume->BlockShift();
 	off_t logOffset = fVolume->ToBlock(fVolume->Log()) << blockShift;
@@ -790,6 +1004,7 @@ Journal::_WriteTransactionToLog()
 			fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
 				fTransactionID, NULL, NULL);
 			fUnwrittenTransactions = 1;
+			fPendingFreesAtBatchStart = fPendingFreesAtStart;
 		} else {
 			cache_end_transaction(fVolume->BlockCache(), fTransactionID, NULL,
 				NULL);
@@ -804,6 +1019,7 @@ Journal::_WriteTransactionToLog()
 	// replay nothing, and later entries would overwrite pending ones.
 	if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
 		cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
+		_RetireWrittenEntries();
 		if (runArrays.LogEntryLength() >= FreeLogBlocks()) {
 			panic("no space in log after sync (%ld for %ld blocks)!",
 				(long)FreeLogBlocks(), (long)runArrays.LogEntryLength());
@@ -896,7 +1112,23 @@ Journal::_WriteTransactionToLog()
 	logEntry->SetTransactionID(fTransactionID);
 #endif
 
-	// Update the log end pointer in the superblock
+	// The log entry must be on disk before the superblock points to it,
+	// or a crash could leave a log end that covers garbage, which would then
+	// be "replayed". If that call fails, we can't do anything about it anyway.
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+
+	// Update the log end pointer in the superblock. Add the entry to the
+	// list at the same time, under the lock _TransactionWritten() holds: it
+	// moves the log start to the next listed entry, or to the log end if
+	// there is none, so the entry must never be missing from the list once
+	// the log end includes it, or the log start could skip over it.
+	// Holding the lock also keeps the superblock writes from both places
+	// from overlapping.
+
+	mutex_lock(&fEntriesLock);
+	logEntry->SetSequence(fNextSequence++);
+	fEntries.Add(logEntry);
+	fUsed += logEntry->Length();
 
 	fVolume->SuperBlock().flags = SUPER_BLOCK_DISK_DIRTY;
 	fVolume->SuperBlock().log_end = HOST_ENDIAN_TO_BFS_INT64(logPosition);
@@ -905,24 +1137,31 @@ Journal::_WriteTransactionToLog()
 
 	fVolume->LogEnd() = logPosition;
 	T(LogEntry(logEntry, fVolume->LogEnd(), true));
+	uint32 flushedRetired = fRetiredPending;
+	mutex_unlock(&fEntriesLock);
 
-	// We need to flush the drives own cache here to ensure
-	// disk consistency.
-	// If that call fails, we can't do anything about it anyway
-	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	// The superblock must be on disk before any block of this transaction
+	// is written back in place (that can start once it has ended).
+	if (ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE) == 0 && _flushed != NULL)
+		*_flushed = true;
+	atomic_set(&fRetiredBelow, (int32)flushedRetired);
+
+	if (!detached) {
+		// The blocks freed so far are in this entry or earlier ones; they
+		// can be used for file data once it is retired (see
+		// BlockAllocator::Free()).
+		fVolume->Allocator().AssignBusyRuns(logEntry->Sequence());
+	}
 
 	// at this point, we can finally end the transaction - we're in
 	// a guaranteed valid state
-
-	mutex_lock(&fEntriesLock);
-	fEntries.Add(logEntry);
-	fUsed += logEntry->Length();
-	mutex_unlock(&fEntriesLock);
 
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fVolume->BlockCache(),
 			fTransactionID, _TransactionWritten, logEntry);
 		fUnwrittenTransactions = 1;
+		fPendingFreesAtBatchStart = fPendingFreesAtStart;
+			// the detached sub-transaction is all that is not in the log
 
 		if (status == B_OK && _TransactionSize() >= fLogSize) {
 			// If the transaction is too large after writing, there is no way to
@@ -935,6 +1174,10 @@ Journal::_WriteTransactionToLog()
 		cache_end_transaction(fVolume->BlockCache(), fTransactionID,
 			_TransactionWritten, logEntry);
 		fUnwrittenTransactions = 0;
+
+		// Not all freed blocks fit into this entry: the caller writes
+		// another one
+		*_moreFrees = moreFrees;
 	}
 
 	return status;
@@ -946,8 +1189,12 @@ Journal::_WriteTransactionToLog()
 	true, we allow the lock to be held when the function is called.
 */
 status_t
-Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
+Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked,
+	bool* _flushed)
 {
+	if (_flushed != NULL)
+		*_flushed = false;
+
 	status_t status = canWait ? recursive_lock_lock(&fLock)
 		: recursive_lock_trylock(&fLock);
 	if (status != B_OK)
@@ -963,16 +1210,53 @@ Journal::_FlushLog(bool canWait, bool flushBlocks, bool alreadyLocked)
 	// write the current log entry to disk
 
 	if (fUnwrittenTransactions != 0) {
-		status = _WriteTransactionToLog();
+		status = _WriteTransactionToLog(_flushed);
 		if (status < B_OK)
 			FATAL(("writing current log entry failed: %s\n", strerror(status)));
 	}
 
-	if (flushBlocks)
+	if (flushBlocks) {
 		status = fVolume->FlushDevice();
+		// the log entries of the blocks just written back can go now
+		_RetireWrittenEntries();
+		if (status == B_OK)
+			_FlushAndPromoteRetired();
+	}
 
 	recursive_lock_unlock(&fLock);
 	return status;
+}
+
+
+/*!	Flushes the drive's cache, so that the log start written last is on
+	disk, and the log entries before it are retired for good.
+*/
+void
+Journal::_FlushAndPromoteRetired()
+{
+	mutex_lock(&fEntriesLock);
+	uint32 flushedRetired = fRetiredPending;
+	mutex_unlock(&fEntriesLock);
+
+	if ((uint32)atomic_get(&fRetiredBelow) == flushedRetired)
+		return;
+
+	ioctl(fVolume->Device(), B_FLUSH_DRIVE_CACHE);
+	atomic_set(&fRetiredBelow, (int32)flushedRetired);
+}
+
+
+/*!	Writes the current log entry to disk, so that all changes made so far
+	survive a crash (they will be replayed from the log). Writing it ends
+	with flushing the drive's cache; \a _flushed tells whether that happened
+	(there may have been nothing to write, or nothing that changed blocks).
+	Pass \a alreadyLocked if the caller holds the journal lock, but is not in
+	a transaction; otherwise, nothing is written then.
+*/
+status_t
+Journal::FlushLog(bool* _flushed, bool alreadyLocked)
+{
+	return _FlushLog(true, false, alreadyLocked, _flushed);
 }
 
 
@@ -983,6 +1267,22 @@ status_t
 Journal::FlushLogAndBlocks()
 {
 	return _FlushLog(true, true);
+}
+
+
+/*!	Undoes all changes that are not in the log yet. There must be no owner of
+	the current transaction anymore.
+*/
+void
+Journal::AbortUnwrittenChanges()
+{
+	RecursiveLocker locker(fLock);
+
+	if (fUnwrittenTransactions == 0)
+		return;
+
+	fHasSubtransaction = false;
+	_TransactionDone(false);
 }
 
 
@@ -1046,6 +1346,15 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions)
 			return fTransactionID;
 		}
 
+		fVolume->Allocator().TransactionStarted();
+
+		// Blocks freed earlier in this transaction stay free if only the new
+		// part is aborted
+		_KeepAppliedFrees();
+		fPendingFreesAtStart = fVolume->Allocator().CountPendingFrees();
+		if (!fHasSubtransaction)
+			fPendingFreesAtBatchStart = fPendingFreesAtStart;
+
 		cache_add_transaction_listener(fVolume->BlockCache(), fTransactionID,
 			TRANSACTION_IDLE, _TransactionIdle, this);
 	}
@@ -1064,6 +1373,9 @@ Journal::Unlock(Transaction* owner, bool success)
 			status_t status = _TransactionDone(success);
 			if (status != B_OK)
 				return status;
+
+			if (!success)
+				fVolume->Allocator().TransactionAborted();
 
 			// Unlocking the inodes might trigger new transactions, but we
 			// cannot reuse the current one anymore, as this one is already
@@ -1105,10 +1417,42 @@ Journal::_TransactionSize() const
 }
 
 
+/*!	The pending frees applied so far stay applied (see
+	BlockAllocator::KeepAppliedFrees()). They are taken off the start of the
+	allocator's list, so the positions remembered for an abort move down.
+*/
+void
+Journal::_KeepAppliedFrees()
+{
+	int32 kept = fVolume->Allocator().KeepAppliedFrees();
+	fPendingFreesAtStart = max_c(fPendingFreesAtStart - kept, 0);
+	fPendingFreesAtBatchStart = max_c(fPendingFreesAtBatchStart - kept, 0);
+}
+
+
+/*!	Returns whether the current transaction can grow by \a blocks. If it is
+	not written to the log right away (\a forLog), there must be enough room
+	left for the rest of it.
+*/
+bool
+Journal::HasRoomFor(uint32 blocks, bool forLog) const
+{
+	// the entry may need one more array block, and must not fill the log
+	return _TransactionSize() + blocks + 2
+		< (forLog ? fLogSize : fMaxTransactionSize);
+}
+
+
 status_t
 Journal::_TransactionDone(bool success)
 {
 	if (!success) {
+		// The blocks freed by the aborted changes are still in use. If
+		// there is no sub-transaction (also after a failed log write),
+		// everything since the last log write is undone.
+		fVolume->Allocator().DiscardPendingFrees(_HasSubTransaction()
+			? fPendingFreesAtStart : fPendingFreesAtBatchStart);
+
 		if (_HasSubTransaction()) {
 			cache_abort_sub_transaction(fVolume->BlockCache(), fTransactionID);
 			// We can continue to use the parent transaction afterwards
@@ -1126,14 +1470,54 @@ Journal::_TransactionDone(bool success)
 	if (size < fMaxTransactionSize) {
 		// Flush the log from time to time, so that we have enough space
 		// for this transaction
-		if (size >= FreeLogBlocks())
+		if (size >= FreeLogBlocks()) {
 			cache_sync_transaction(fVolume->BlockCache(), fTransactionID);
+			_RetireWrittenEntries();
+		}
 
 		fUnwrittenTransactions++;
 		return B_OK;
 	}
 
 	return _WriteTransactionToLog();
+}
+
+
+/*!	Takes over the volume's new journal size; the journal must be locked
+	and empty.
+*/
+void
+Journal::LogResized()
+{
+	fLogSize = fVolume->Log().Length();
+	fMaxTransactionSize = fLogSize / 2 - 5;
+	_WrapLogPositions();
+}
+
+
+/*!	The super block may have the log's first block as log start and end, or a
+	position past the log, see disk_super_block::IsValid(). FreeLogBlocks()
+	needs positions within the log.
+*/
+void
+Journal::_WrapLogPositions()
+{
+	if (fLogSize == 0)
+		return;
+
+	fVolume->LogStart() = fVolume->LogStart() % fLogSize;
+	fVolume->LogEnd() = fVolume->LogEnd() % fLogSize;
+}
+
+
+/*!	Returns whether every log entry has been written back and freed, so
+	that the log holds nothing a replay would need.
+*/
+bool
+Journal::IsEmpty()
+{
+	MutexLocker _(fEntriesLock);
+	return fEntries.IsEmpty() && fVolume->LogStart() == fVolume->LogEnd();
 }
 
 

@@ -3,6 +3,9 @@
  * All rights reserved. Distributed under the terms of the MIT License.
  */
 
+
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -13,8 +16,9 @@
 static void
 DumpInfo(LocalDevice* device)
 {
-	printf("[LocalDevice] %s\t%s\n", (device->GetFriendlyName()).String(),
-		bdaddrUtils::ToString(device->GetBluetoothAddress()));
+	printf("[LocalDevice %" B_PRId32 "] %s\t%s\n", device->ID(),
+		(device->GetFriendlyName()).String(),
+		bdaddrUtils::ToString(device->GetBluetoothAddress()).String());
 
 	BString classString;
 	DeviceClass cod = device->GetDeviceClass();
@@ -24,49 +28,69 @@ DumpInfo(LocalDevice* device)
 	cod.GetMajorDeviceClass(classString);
 	classString << " |";
 	cod.GetMinorDeviceClass(classString);
-	printf("\t\t%s: \n", classString.String());
-
+	printf("\t\t%s\n", classString.String());
 }
 
 
-static status_t
-LocalDeviceError(status_t status)
+static int
+LocalDeviceError()
 {
-    fprintf(stderr,"No Device/s found");
+	fprintf(stderr, "No Device/s found\n");
+	return EXIT_FAILURE;
+}
 
-    return status;
+
+static bool
+ParseDeviceId(const char* arg, hci_id* outId)
+{
+	if (arg == NULL || arg[0] == '\0')
+		return false;
+
+	errno = 0;
+	char* end = NULL;
+	long value = strtol(arg, &end, 0);
+	if (errno != 0 || end == arg || *end != '\0' || value < 0
+		|| value > INT32_MAX) {
+		return false;
+	}
+
+	*outId = static_cast<hci_id>(value);
+	return true;
 }
 
 
 int
-main(int argc, char *argv[])
+main(int argc, char* argv[])
 {
 	if (argc == 2) {
 		// device specified
-		LocalDevice* ld = LocalDevice::GetLocalDevice(atoi(argv[0]));
+		hci_id hid;
+		if (!ParseDeviceId(argv[1], &hid)) {
+			fprintf(stderr, "Usage: bt_dev_info [device]\n");
+			return EXIT_FAILURE;
+		}
+
+		LocalDevice* ld = LocalDevice::GetLocalDevice(hid);
 		if (ld == NULL)
-			return LocalDeviceError(ENODEV);
+			return LocalDeviceError();
 
 		DumpInfo(ld);
-
+		return EXIT_SUCCESS;
 	} else if (argc == 1) {
 		// show all devices
-		LocalDevice* ld = NULL;
+		uint32 count = LocalDevice::GetLocalDeviceCount();
+		printf("Listing %" B_PRIu32 " Bluetooth Local Devices ...\n", count);
 
-		printf("Listing %ld Bluetooth Local Devices ...\n",
-			LocalDevice::GetLocalDeviceCount());
-		for (uint32 index = 0 ; index < LocalDevice::GetLocalDeviceCount() ; index++) {
-
-			ld = LocalDevice::GetLocalDevice();
+		for (uint32 index = 0; index < count; index++) {
+			LocalDevice* ld = LocalDevice::GetLocalDevice();
 			if (ld == NULL)
-				return LocalDeviceError(ENODEV);
+				return LocalDeviceError();
 			DumpInfo(ld);
 		}
 
-		return B_OK;
-	
+		return EXIT_SUCCESS;
 	} else {
-		fprintf(stderr,"Usage: bt_dev_info [device]\n");
-		return B_ERROR;
+		fprintf(stderr, "Usage: bt_dev_info [device]\n");
+		return EXIT_FAILURE;
 	}
 }

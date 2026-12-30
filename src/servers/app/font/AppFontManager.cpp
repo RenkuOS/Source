@@ -30,9 +30,6 @@
 #endif
 
 
-extern FT_Library gFreeTypeLibrary;
-
-
 //	#pragma mark -
 
 
@@ -66,7 +63,7 @@ AppFontManager::AddUserFontFromFile(const char* path, uint16 index, uint16 insta
 		return status;
 
 	FT_Face face;
-	FT_Error error = FT_New_Face(gFreeTypeLibrary, path, index | (instance << 16), &face);
+	FT_Error error = OpenFace(path, index | (instance << 16), &face);
 	if (error != 0)
 		return B_ERROR;
 
@@ -87,8 +84,8 @@ AppFontManager::AddUserFontFromMemory(const FT_Byte* fontAddress, size_t size, u
 	status_t status;
 
 	FT_Face face;
-	FT_Error error = FT_New_Memory_Face(gFreeTypeLibrary, fontAddress, size,
-		index | (instance << 16), &face);
+	FT_Error error = OpenMemoryFace(fontAddress, size, index | (instance << 16),
+		&face);
 	if (error != 0)
 		return B_ERROR;
 

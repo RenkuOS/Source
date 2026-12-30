@@ -499,6 +499,8 @@ Inode::GetNodefromTree(uint16& levelsInTree, Volume* volume,
 	ArrayDeleter<char> nodeDeleter(node);
 
 	TRACE("levels:(%" B_PRIu16 ")\n", levelsInTree);
+	if (levelsInTree == 0 || levelsInTree > MAX_TREE_DEPTH)
+		return B_BAD_DATA;
 
 	TreePointer* ptrToNode = GetPtrFromRoot(1);
 	uint64 fileSystemBlockNo = B_BENDIAN_TO_HOST_INT64(*ptrToNode);
@@ -539,7 +541,12 @@ Inode::GetNodefromTree(uint16& levelsInTree, Volume* volume,
 status_t
 Inode::ReadExtentsFromTreeInode()
 {
-	fExtents = new(std::nothrow) ExtentMapEntry[DataExtentsCount()];
+	xfs_extnum_t extentsCount = DataExtentsCount();
+	ExtentMapEntry* extents = new(std::nothrow) ExtentMapEntry[extentsCount];
+	if (extents == NULL)
+		return B_NO_MEMORY;
+	ArrayDeleter<ExtentMapEntry> extentsDeleter(extents);
+
 	BlockInDataFork* root = new(std::nothrow) BlockInDataFork;
 	if (root == NULL)
 		return B_NO_MEMORY;
@@ -559,14 +566,25 @@ Inode::ReadExtentsFromTreeInode()
 
 	ArrayDeleter<char> blockDeleter(block);
 
-	GetNodefromTree(levelsInTree, volume, len, DirBlockSize(), block);
+	status_t status = GetNodefromTree(levelsInTree, volume, len,
+		DirBlockSize(), block);
+	if (status != B_OK)
+		return status;
 
 	uint64 fileSystemBlockNo;
 	uint64 wrappedExtent[2];
 	int indexIntoExtents = 0;
+	// Records that fit in one B+Tree leaf block
+	int maxRecs = (BlockSize() - SizeOfLongBlock()) / sizeof(ExtentMapUnwrap);
+	// Every leaf holds at least one record, so a longer sibling chain
+	// means the tree is corrupt (or loops).
+	int leavesLeft = extentsCount + 1;
 	// We should be at the left most leaf node.
 	// This could be a multilevel node type directory
 	while (1) {
+		if (leavesLeft-- <= 0)
+			return B_BAD_DATA;
+
 		// Run till you have leaf blocks to checkout
 		char* leafBuffer = block;
 		if (!VerifyHeader<LongBlock>((LongBlock*)leafBuffer, leafBuffer, this,
@@ -577,6 +595,8 @@ Inode::ReadExtentsFromTreeInode()
 
 		uint32 offset = SizeOfLongBlock();
 		int numRecs = ((LongBlock*)leafBuffer)->NumRecs();
+		if (numRecs > maxRecs || numRecs > extentsCount - indexIntoExtents)
+			return B_BAD_DATA;
 
 		for (int i = 0; i < numRecs; i++) {
 			wrappedExtent[0] = *(uint64*)(leafBuffer + offset);
@@ -584,7 +604,7 @@ Inode::ReadExtentsFromTreeInode()
 				= *(uint64*)(leafBuffer + offset + sizeof(uint64));
 			offset += sizeof(ExtentMapUnwrap);
 			UnWrapExtentFromWrappedEntry(wrappedExtent,
-				&fExtents[indexIntoExtents]);
+				&extents[indexIntoExtents]);
 			indexIntoExtents++;
 		}
 
@@ -600,6 +620,12 @@ Inode::ReadExtentsFromTreeInode()
 		}
 	}
 	TRACE("Total covered: (%" B_PRId32 ")\n", indexIntoExtents);
+	if (indexIntoExtents != extentsCount) {
+		// The rest of the array would be left uninitialized
+		return B_BAD_DATA;
+	}
+
+	fExtents = extentsDeleter.Detach();
 	return B_OK;
 }
 
@@ -747,7 +773,7 @@ Inode::_GetFromDisk()
 
 	xfs_daddr_t readPos = blockToRead * XFS_MIN_BLOCKSIZE + offset * len;
 
-	if (read_pos(fVolume->Device(), readPos, fBuffer, len) != len) {
+	if (read_pos(fVolume->Device(), readPos, fBuffer, len) != (ssize_t)len) {
 		ERROR("Inode::Inode(): IO Error");
 		return B_IO_ERROR;
 	}
@@ -778,4 +804,25 @@ Inode::FileSystemBlockToAddr(uint64 block)
 
 	uint64 readPos = actualBlockToRead * (XFS_MIN_BLOCKSIZE);
 	return readPos;
+}
+
+
+/*!	Returns the number of blocks mapped by the data fork extents. Unlike
+	BlockCount() (di_nblocks), it does not count the blocks of the attribute
+	fork, which a directory with extended attributes also has.
+*/
+uint64
+Inode::DataBlockCount()
+{
+	if (Format() != XFS_DINODE_FMT_EXTENTS)
+		return BlockCount();
+
+	const char* fork = (const char*)DIR_DFORK_PTR(Buffer(), CoreInodeSize());
+	uint64 count = 0;
+	for (xfs_extnum_t i = 0; i < DataExtentsCount(); i++) {
+		uint64 secondHalf;
+		memcpy(&secondHalf, fork + i * 16 + 8, sizeof(secondHalf));
+		count += B_BENDIAN_TO_HOST_INT64(secondHalf) & MASK(21);
+	}
+	return count;
 }

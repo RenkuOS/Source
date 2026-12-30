@@ -6,6 +6,9 @@
 #include <PlainTextCatalog.h>
 
 #include <assert.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 #include <cstdio>
 #include <iostream>
 #include <fstream>
@@ -64,6 +67,35 @@ escapeQuotedChars(BString& stringToEscape)
 	stringToEscape.ReplaceAll("\n","\\n");
 	stringToEscape.ReplaceAll("\t","\\t");
 	stringToEscape.ReplaceAll("\"","\\\"");
+}
+
+
+// Keys made with B_TRANSLATE_ID() have no strings, only the id as their
+// hash value. Such a key is written with empty string and context columns
+// and the id in the comment column, after this marker.
+static const char* kIDKeyMarker = "B_TRANSLATE_ID:";
+
+
+static bool
+parseIDKey(const std::string& comment, uint32& id)
+{
+	size_t markerLength = strlen(kIDKeyMarker);
+	if (strncmp(comment.c_str(), kIDKeyMarker, markerLength) != 0)
+		return false;
+
+	// only plain decimal digits that fit into an uint32
+	const char* digits = comment.c_str() + markerLength;
+	if (*digits < '0' || *digits > '9')
+		return false;
+
+	errno = 0;
+	char* end;
+	unsigned long value = strtoul(digits, &end, 10);
+	if (errno != 0 || *end != '\0' || (uint32)value != value)
+		return false;
+
+	id = value;
+	return true;
 }
 
 
@@ -220,7 +252,7 @@ PlainTextCatalog::ReadFromFile(const char *path)
 	} else
 		return B_ERROR;
 
-	if (std::getline(catalogFile, currentItem).good()) {
+	if (std::getline(catalogFile, currentItem)) {
 		// Get the fingerprint
 		std::istringstream ss(currentItem);
 		uint32 foundFingerprint;
@@ -254,15 +286,21 @@ PlainTextCatalog::ReadFromFile(const char *path)
 		if (!std::getline(catalogFile, comment,'\t').good())
 			return B_ERROR;
 
-		if (!std::getline(catalogFile, translated).good())
+		if (!std::getline(catalogFile, translated) && !catalogFile.eof())
 			return B_ERROR;
 
 		// We could do that :
 		// SetString(key, translated.c_str());
 		// but we want to keep the strings in the new catkey. Hash collisions
 		// happen, you know. (and CatKey::== will fail)
-		SetString(originalString.c_str(), translated.c_str(), context.c_str(),
-			comment.c_str());
+		uint32 id;
+		if (originalString.empty() && context.empty()
+			&& parseIDKey(comment, id)) {
+			SetString((int32)id, translated.c_str());
+		} else {
+			SetString(originalString.c_str(), translated.c_str(),
+				context.c_str(), comment.c_str());
+		}
 	}
 
 	catalogFile.close();
@@ -317,6 +355,12 @@ PlainTextCatalog::WriteToFile(const char *path)
 		escapeQuotedChars(original);
 		escapeQuotedChars(comment);
 		escapeQuotedChars(translated);
+
+		if (original.IsEmpty() && entry.key.fContext.IsEmpty()
+			&& comment.IsEmpty()) {
+			comment = kIDKeyMarker;
+			comment << entry.key.fHashVal;
+		}
 
 		textContent.Truncate(0);
 		textContent << original.String() << "\t"

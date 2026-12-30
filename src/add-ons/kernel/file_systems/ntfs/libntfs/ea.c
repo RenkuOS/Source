@@ -74,7 +74,8 @@ static const char lxmod[] = "$LXMOD";
 
 static int ntfs_need_ea(ntfs_inode *ni, ATTR_TYPES type, int size, int flags)
 {
-	u8 dummy;
+	static const u8 dummy[sizeof(EA_INFORMATION)] =
+		{ 0, 0, 0, 0, 0, 0, 0, 0 };
 	int res;
 
 	res = 0;
@@ -86,12 +87,25 @@ static int ntfs_need_ea(ntfs_inode *ni, ATTR_TYPES type, int size, int flags)
 			 * Note : NTFS version must be >= 3
 			 */
 			if (ni->vol->major_ver >= 3) {
-				res = ntfs_attr_add(ni,	type,
-					AT_UNNAMED,0,&dummy,(s64)size);
-				if (!res) {
-					    NInoFileNameSetDirty(ni);
+				if (size >= 0 && size <= sizeof(EA_INFORMATION))
+				{
+					res = ntfs_attr_add(ni, type,
+						AT_UNNAMED, 0, dummy,
+						(s64)size);
+					if (!res) {
+						NInoFileNameSetDirty(ni);
+					}
+					NInoSetDirty(ni);
 				}
-				NInoSetDirty(ni);
+				else {
+					ntfs_log_error("Too large EA size for "
+							"needed attribute: %d "
+							"(EA_INFORMATION: %zu)",
+							size,
+							sizeof(EA_INFORMATION));
+					errno = EINVAL;
+					res = -1;
+				}
 			} else {
 				errno = EOPNOTSUPP;
 				res = -1;
@@ -183,6 +197,60 @@ static int ntfs_update_ea(ntfs_inode *ni, const char *value, size_t size,
 	return (res);
 }
 
+/**
+ * ntfs_ea_inconsistent - check that one EA record is sane
+ * @p_ea:	the EA record to check
+ * @offs:	where the record starts in the EA buffer
+ * @size:	size of the EA buffer
+ *
+ * Every EA record says where the next one starts. Check that the record fits
+ * in the buffer and that its name and value fit in the record :
+ *
+ *      offs                                                  nextoffs
+ *       |                                                        |
+ *       | header |      name      | NUL |     value      |  pad  |
+ *       |========|================|=====|================|=======|
+ *       |        |                |     |                |       |
+ *       |<- 8 -->|<- name_length->|<-1->|<-value_length->|<-0..3>|
+ *       |<---------------- next_entry_offset ------------------->|
+ *
+ * nextoffs is @offs + next_entry_offset. It has to move forward & be a
+ * multiple of 4 and stay inside the buffer. The name must not be empty and
+ * must be null terminated. Also the name and value must end at nextoffs or
+ * at most 3 bytes before it. The rest of it being padding.
+ *
+ * These are the checks which used to be inlined in ntfs_set_ntfs_ea(). The
+ * caller must have checked that @offs is inside the buffer and that the 8
+ * byte header fits.
+ *
+ * Return 0 if the record is sane and -1 if it is not.
+ */
+
+static int ntfs_ea_inconsistent(const EA_ATTR *p_ea, size_t offs, size_t size)
+{
+	size_t nextoffs;
+	BOOL ok;
+
+	nextoffs = offs + le32_to_cpu(p_ea->next_entry_offset);
+		/* null offset to next not allowed */
+	ok = (nextoffs > offs)
+			&& (nextoffs <= size)
+			&& !(nextoffs & 3)
+			&& p_ea->name_length
+				/* zero sized value are allowed */
+			&& ((offs + offsetof(EA_ATTR, name_and_value)
+				+ p_ea->name_length + 1
+				+ le16_to_cpu(p_ea->value_length))
+					<= nextoffs)
+			&& ((offs + offsetof(EA_ATTR, name_and_value)
+				+ p_ea->name_length + 1
+				+ le16_to_cpu(p_ea->value_length))
+					>= (nextoffs - 3))
+			&& !p_ea->name_and_value[p_ea->name_length];
+	/* name not checked, as chkdsk accepts any chars */
+	return ok ? 0 : -1;
+}
+
 /*
  *		Return the existing EA
  *
@@ -206,11 +274,17 @@ int ntfs_get_ntfs_ea(ntfs_inode *ni, char *value, size_t size)
 	if (ntfs_attr_exist(ni, AT_EA, AT_UNNAMED, 0)) {
 		ea_buf = ntfs_attr_readall(ni, AT_EA, (ntfschar*)NULL, 0,
 					&ea_size);
-		if (ea_buf) {
+		if (ea_size > INT_MAX) {
+			ntfs_log_error("Unreasonably large EA in inode %lld: "
+					"%lld\n",
+					(long long)ni->mft_no,
+					(long long)ea_size);
+			res = -EINVAL;
+		} else if (ea_buf) {
 			if (value && (ea_size <= (s64)size))
 				memcpy(value, ea_buf, ea_size);
 			free(ea_buf);
-			res = ea_size;
+			res = (int)ea_size;
 		} else {
 			ntfs_log_error("Failed to read EA from inode %lld\n",
 					(long long)ni->mft_no);
@@ -262,24 +336,13 @@ int ntfs_set_ntfs_ea(ntfs_inode *ni, const char *value, size_t size, int flags)
 		nextoffs = 0;
 		while (ok && (offs < size)) {
 			p_ea = (const EA_ATTR*)&value[offs];
-			nextoffs = offs + le32_to_cpu(p_ea->next_entry_offset);
-				/* null offset to next not allowed */
-			ok = (nextoffs > offs)
-			    && (nextoffs <= size)
-			    && !(nextoffs & 3)
-			    && p_ea->name_length
-				/* zero sized value are allowed */
-			    && ((offs + offsetof(EA_ATTR,name)
-				+ p_ea->name_length + 1
-				+ le16_to_cpu(p_ea->value_length))
-				    <= nextoffs)
-			    && ((offs + offsetof(EA_ATTR,name)
-				+ p_ea->name_length + 1
-				+ le16_to_cpu(p_ea->value_length))
-				    >= (nextoffs - 3))
-			    && !p_ea->name[p_ea->name_length];
-			/* name not checked, as chkdsk accepts any chars */
+				/* the fixed header must fit in the buffer */
+			ok = ((size - offs) >=
+				offsetof(EA_ATTR, name_and_value)) &&
+				!ntfs_ea_inconsistent(p_ea, offs, size);
 			if (ok) {
+				nextoffs = offs
+					+ le32_to_cpu(p_ea->next_entry_offset);
 				if (p_ea->flags & NEED_EA)
 					ea_count++;
 				/*
@@ -444,20 +507,28 @@ int ntfs_ea_check_wsldev(ntfs_inode *ni, dev_t *rdevp)
 		offset = 0;
 		found = FALSE;
 		do {
+			/* The fixed header must fit in the remaining buffer. */
+			if ((lth - offset) <
+					(int)offsetof(EA_ATTR, name_and_value))
+			{
+				break;
+			}
 			p_ea = (const EA_ATTR*)&buf[offset];
+			if (ntfs_ea_inconsistent(p_ea, offset, lth))
+				break;
 			next = le32_to_cpu(p_ea->next_entry_offset);
-			found = ((next > (int)(sizeof(lxdev) + sizeof(device)))
-				&& (p_ea->name_length == (sizeof(lxdev) - 1))
+			found = ((p_ea->name_length == (sizeof(lxdev) - 1))
 				&& (p_ea->value_length
 					== const_cpu_to_le16(sizeof(device)))
-				&& !memcmp(p_ea->name, lxdev, sizeof(lxdev)));
+				&& !memcmp(p_ea->name_and_value, lxdev,
+					sizeof(lxdev)));
 			if (!found)
 				offset += next;
-		} while (!found && (next > 0) && (offset < lth));
+		} while (!found && (offset < lth));
 		if (found) {
 				/* beware of alignment */
-			memcpy(&device, &p_ea->name[p_ea->name_length + 1],
-					sizeof(device));
+			memcpy(&device, &p_ea->name_and_value[p_ea->
+					name_length + 1], sizeof(device));
 			*rdevp = makedev(le32_to_cpu(device.major),
 					le32_to_cpu(device.minor));
 			res = 0;
@@ -513,7 +584,7 @@ int ntfs_ea_set_wsl_not_symlink(ntfs_inode *ni, mode_t type, dev_t dev)
 		memcpy(attr.dev.name, lxdev, sizeof(lxdev));
 		memcpy(attr.dev.value, &device, sizeof(device));
 		len += sizeof(attr.dev);
-		}
+	}
 	res = ntfs_set_ntfs_ea(ni, (char*)&attr, len, 0);
 	return (res);
 }

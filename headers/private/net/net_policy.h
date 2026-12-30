@@ -36,7 +36,9 @@
 
 #define NET_POLICY_SYSCALLS			"network/policy"
 
-// The version of this interface.
+// The version of this interface. The haiku package provides it as the
+// resolvable net_policy (src/data/package_infos/generic/haiku), so that a
+// firewall's package can require it; change both together.
 #define NET_POLICY_VERSION			1
 
 // generic syscall functions

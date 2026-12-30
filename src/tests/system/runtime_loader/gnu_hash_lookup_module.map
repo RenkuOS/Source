@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: MIT */
+GH_1 {
+	global:
+		gh_fn_*;
+		gh_weak;
+		gh_data;
+		gh_only_v1;
+		gh_ver;
+	local:
+		*;
+};
+
+GH_2 {
+} GH_1;

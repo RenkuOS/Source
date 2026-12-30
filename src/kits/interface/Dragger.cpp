@@ -12,6 +12,9 @@
 //!	BDragger represents a replicant "handle".
 
 
+#include <algorithm>
+
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -235,6 +238,17 @@ BDragger::AttachedToWindow()
 	_DetermineRelationship();
 	_AddToList();
 
+	if (fRelation != TARGET_IS_CHILD) {
+		// Apps make the handle 8x8, too small to grab on a scaled screen.
+		// Grow it with the scale, keeping its bottom right corner.
+		const float size = ceilf(8 * ui_scale()) - 1;
+		BRect frame(Frame());
+		const float width = std::max(frame.Width(), size);
+		const float height = std::max(frame.Height(), size);
+		MoveTo(frame.right - width, frame.bottom - height);
+		ResizeTo(width, height);
+	}
+
 	AddFilter(new DragTrackingFilter(this, kMsgDragStarted));
 }
 
@@ -252,8 +266,13 @@ BDragger::Draw(BRect update)
 	BRect bounds(Bounds());
 
 	if (AreDraggersDrawn() && (fShelf == NULL || fShelf->AllowsDragging())) {
-		BPoint where = bounds.RightBottom() - BPoint(fBitmap->Bounds().Width(),
-			fBitmap->Bounds().Height());
+		// A handle attached before the scale went up keeps its size: client
+		// side, its frame may not have followed its parent, so it can't be
+		// moved safely. Draw it whole at that size instead of cutting it off.
+		const float size = std::min(ceilf(8 * ui_scale()),
+			std::min(bounds.Width(), bounds.Height()) + 1);
+		BRect where(bounds.right - size + 1, bounds.bottom - size + 1,
+			bounds.right, bounds.bottom);
 		SetDrawingMode(B_OP_OVER);
 		DrawBitmap(fBitmap, where);
 		SetDrawingMode(B_OP_COPY);
@@ -330,15 +349,17 @@ BDragger::MessageReceived(BMessage* msg)
 			if (fTarget != NULL) {
 				BMessage archive(B_ARCHIVED_OBJECT);
 
-				if (fRelation == TARGET_IS_PARENT)
-					fTarget->Archive(&archive);
-				else if (fRelation == TARGET_IS_CHILD)
-					Archive(&archive);
-				else if (fTarget->Archive(&archive)) {
-					BMessage archivedSelf(B_ARCHIVED_OBJECT);
+				status_t status = fRelation == TARGET_IS_CHILD
+					? Archive(&archive) : fTarget->Archive(&archive);
+				if (status != B_OK)
+					break;
 
-					if (Archive(&archivedSelf))
-						archive.AddMessage("__widget", &archivedSelf);
+				if (fRelation == TARGET_IS_SIBLING) {
+					BMessage archivedSelf(B_ARCHIVED_OBJECT);
+					if (Archive(&archivedSelf) != B_OK
+						|| archive.AddMessage("__widget", &archivedSelf) != B_OK) {
+						break;
+					}
 				}
 
 				archive.AddInt32("be:actions", B_TRASH_TARGET);
@@ -674,7 +695,11 @@ BDragger::_DetermineRelationship()
 			fTarget = Parent();
 		else if (fRelation == TARGET_IS_CHILD)
 			fTarget = ChildAt(0);
-		else
+
+		// The relation can come from an archive: without the parent or
+		// child it names, the dragger has no target (a view added to a
+		// window directly has no parent).
+		if (fTarget == NULL)
 			return B_ERROR;
 	}
 

@@ -62,7 +62,7 @@
 					(void*)((char*)DIR_DFORK_PTR(dir_ino_ptr, DATA_FORK_OFFSET) + \
 					(((uint32)forkoff)<<3))
 
-#define MASK(n)	((1UL << n) - 1)
+#define MASK(n)	((1ULL << (n)) - 1)
 #define FSBLOCKS_TO_AGNO(n, volume)	((n) >> volume->AgBlocksLog())
 #define FSBLOCKS_TO_AGBLOCKNO(n, volume)	((n) & MASK(volume->AgBlocksLog()))
 #define BLOCKNO_FROM_POSITION(n, volume) \
@@ -389,6 +389,7 @@ public:
 									{ return fNode->di_nextents; }
 			xfs_extnum_t		AttrExtentsCount() const
 									{ return fNode->di_naextents; }
+			uint64				DataBlockCount();
 			uint64				FileSystemBlockToAddr(uint64 block);
 			uint8				ForkOffset() const
 									{ return fNode->di_forkoff; }

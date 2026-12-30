@@ -12,6 +12,8 @@
 #include <MediaDefs.h>
 #include <MediaFormats.h>
 
+struct renku_video_overlay_io;
+
 class VideoTrackSupplier {
 public:
 								VideoTrackSupplier();
@@ -24,7 +26,8 @@ public:
 	virtual	status_t			ReadFrame(void* buffer,
 									bigtime_t* performanceTime,
 									const media_raw_video_format& format,
-									bool& wasCached) = 0;
+									bool& wasCached,
+									renku_video_overlay_io* overlayInfo = NULL) = 0;
 	virtual	status_t			FindKeyFrameForFrame(int64* frame) = 0;
 	virtual	status_t			SeekToTime(bigtime_t* performanceTime) = 0;
 	virtual	status_t			SeekToFrame(int64* frame) = 0;

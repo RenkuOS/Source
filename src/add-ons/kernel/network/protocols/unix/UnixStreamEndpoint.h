@@ -76,6 +76,9 @@ private:
 			void				_Disconnect();
 			status_t			_LockConnectedEndpoints(UnixStreamEndpointLocker& locker,
 									UnixStreamEndpointLocker& peerLocker);
+			ssize_t				_SendChunk(const iovec* vecs, size_t vecCount,
+									ancillary_data_container* ancillaryData,
+									bigtime_t timeout);
 
 			status_t			_Unbind();
 

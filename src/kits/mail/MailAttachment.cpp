@@ -362,14 +362,22 @@ BSimpleMailAttachment::ParseNow()
 	if (src == NULL)
 		return;
 
-	size_t size = _raw_length;
+	ssize_t bytesRead = _raw_data->Read(src, _raw_length);
+	if (bytesRead < 0) {
+		free(src);
+		return;
+	}
+	size_t size = bytesRead;
 
-	size = _raw_data->Read(src, _raw_length);
-
+	// 8bit is *always* more efficient than an encoding, so the buffer
+	// will *never* be larger than before; the extra byte is for the
+	// terminating NUL that decode_qp() writes
 	BMallocIO *buffer = new BMallocIO;
-	buffer->SetSize(size);
-		// 8bit is *always* more efficient than an encoding, so the buffer
-		// will *never* be larger than before
+	if (buffer->SetSize(size + 1) != B_OK) {
+		delete buffer;
+		free(src);
+		return;
+	}
 
 	size = decode(_encoding,(char *)(buffer->Buffer()),src,size,0);
 	free(src);

@@ -321,6 +321,9 @@ public:
 								uint32* response);
 			status_t		DoIO(uint8 command, IOOperation* operation,
 								bool offsetAsSectors);
+			status_t		ReadData(uint8 command, uint32 argument,
+								void* buffer, size_t length);
+			status_t		SetTiming(int timing, uint32 flags);
 			void			SetClock(uint32 kilohertz);
 			void			SetBusWidth(int width);
 			void			SetCardType(card_type type) { fCardType = type; }
@@ -337,10 +340,11 @@ private:
 			status_t		_WaitStatusClear(uint32 bits, bigtime_t timeout);
 			status_t		_WaitInterrupt(uint32 bits, bigtime_t timeout,
 								uint32* _status);
-			uint32			_ResponseType(uint8 command, bool& isData,
-								uint32& transferMode);
+			uint32			_ResponseType(uint8 command, uint32 argument,
+								bool& isData, uint32& transferMode);
 			status_t		_SendCommand(uint8 command, uint32 argument,
-								uint32* response, uint32 blockCount);
+								uint32* response, uint32 blockCount,
+								uint32 readLength = 0);
 			status_t		_TransferBlocks(bool isWrite, phys_addr_t address,
 								uint32 count);
 
@@ -467,7 +471,8 @@ Emmc2Bus::_WaitInterrupt(uint32 bits, bigtime_t timeout, uint32* _status)
 
 
 uint32
-Emmc2Bus::_ResponseType(uint8 command, bool& isData, uint32& transferMode)
+Emmc2Bus::_ResponseType(uint8 command, uint32 argument, bool& isData,
+	uint32& transferMode)
 {
 	bool isMMC = fCardType == CARD_TYPE_MMC
 		|| fCardType == CARD_TYPE_MMC_EXTENDED_CAPACITY;
@@ -484,6 +489,8 @@ Emmc2Bus::_ResponseType(uint8 command, bool& isData, uint32& transferMode)
 		case SD_SEND_OP_COND:
 			return RESP_R3;
 		case SELECT_DESELECT_CARD:
+			// The card answers only when it is selected, not to RCA 0
+			return argument == 0 ? RESP_R0 : RESP_R1b;
 		case SD_ERASE:
 		case SD_STOP_TRANSMISSION:
 			return RESP_R1b;
@@ -518,13 +525,23 @@ Emmc2Bus::_ResponseType(uint8 command, bool& isData, uint32& transferMode)
 }
 
 
+/*!	Sends \a command. A \a readLength other than 0 makes it a command that
+	reads one block of that many bytes, see ReadData().
+*/
 status_t
 Emmc2Bus::_SendCommand(uint8 command, uint32 argument, uint32* response,
-	uint32 blockCount)
+	uint32 blockCount, uint32 readLength)
 {
 	bool isData;
 	uint32 transferMode;
-	uint32 type = _ResponseType(command, isData, transferMode);
+	uint32 type = _ResponseType(command, argument, isData, transferMode);
+	uint32 blockSize = kBlockSize;
+	if (readLength != 0) {
+		isData = true;
+		transferMode = TM_READ;
+		type = RESP_R1 | CMD_DATA;
+		blockSize = readLength;
+	}
 
 	uint32 inhibit = STATUS_CMD_INHIBIT;
 	if (isData || (type & 3) == CMD_RESP_48_BUSY)
@@ -539,7 +556,7 @@ Emmc2Bus::_SendCommand(uint8 command, uint32 argument, uint32* response,
 	_Write(REG_INTERRUPT, 0xffffffff);
 
 	if (isData)
-		_Write(REG_BLKSIZECNT, (blockCount << 16) | kBlockSize);
+		_Write(REG_BLKSIZECNT, (blockCount << 16) | blockSize);
 
 	_Write(REG_ARG1, argument);
 	_Write(REG_CMDTM, ((uint32)command << 24) | (type << 16) | transferMode);
@@ -690,6 +707,85 @@ Emmc2Bus::DoIO(uint8 command, IOOperation* operation, bool offsetAsSectors)
 		offset += toTransfer;
 	}
 
+	return B_OK;
+}
+
+
+/*!	Executes a command that reads one block of \a length bytes into the
+	kernel buffer \a buffer, such as ACMD51 (SCR) or CMD6 (switch status) of
+	an SD card. Only used for SD cards: with eMMC devices (Compute Module 4)
+	this has not been tested.
+*/
+status_t
+Emmc2Bus::ReadData(uint8 command, uint32 argument, void* buffer,
+	size_t length)
+{
+	if (is_mmc_card_type(fCardType))
+		return B_NOT_SUPPORTED;
+	if (buffer == NULL || length == 0 || length > kBlockSize
+		|| (length % 4) != 0) {
+		return B_BAD_VALUE;
+	}
+
+	uint32 response;
+	uint32 status = 0;
+	status_t result = _SendCommand(command, argument, &response, 1, length);
+	if (result == B_OK)
+		result = _WaitInterrupt(INT_READ_READY, 1000000, &status);
+	if (result == B_OK) {
+		for (uint32 i = 0; i < length / 4; i++)
+			fBuffer[i] = _Read(REG_DATA);
+		result = _WaitInterrupt(INT_DATA_DONE, 1000000, &status);
+	}
+	if (result != B_OK) {
+		ERROR("read of %" B_PRIuSIZE " bytes with command %u failed, "
+			"status %#" B_PRIx32 "\n", length, command, status);
+		_Reset(CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
+		_Write(REG_INTERRUPT, 0xffffffff);
+		return result == B_TIMED_OUT ? B_TIMED_OUT : B_IO_ERROR;
+	}
+
+	memcpy(buffer, fBuffer, length);
+	return B_OK;
+}
+
+
+/*!	Sets the high speed enable bit for the high speed timing, and the clock
+	that goes with the timing. The SD card must already have been switched.
+	Transfers are not checked here: the bus manager does that.
+*/
+status_t
+Emmc2Bus::SetTiming(int timing, uint32 flags)
+{
+	uint32 kilohertz;
+	switch (timing) {
+		case MMC_TIMING_LEGACY:
+			kilohertz = 25000;
+			break;
+		case MMC_TIMING_HS:
+			kilohertz = 50000;
+			break;
+		default:
+			return B_NOT_SUPPORTED;
+	}
+	if (is_mmc_card_type(fCardType))
+		return B_NOT_SUPPORTED;
+	if ((flags & MMC_TIMING_QUERY) != 0)
+		return B_OK;
+
+	// Stop the clock to the card while the output timing changes
+	uint32 control1 = _Read(REG_CONTROL1) & ~(CONTROL1_CLK_SD_EN
+		| CONTROL1_RESET_ALL | CONTROL1_RESET_CMD | CONTROL1_RESET_DATA);
+	_Write(REG_CONTROL1, control1);
+
+	uint32 control0 = _Read(REG_CONTROL0) & ~CONTROL0_HIGH_SPEED;
+	if (timing == MMC_TIMING_HS)
+		control0 |= CONTROL0_HIGH_SPEED;
+	_Write(REG_CONTROL0, control0);
+
+	SetClock(kilohertz);
+	TRACE("timing %s, control0 %#" B_PRIx32 "\n", mmc_timing_name(timing),
+		_Read(REG_CONTROL0));
 	return B_OK;
 }
 
@@ -1003,6 +1099,22 @@ do_io(void* controller, uint8_t command, IOOperation* operation,
 }
 
 
+static status_t
+read_data(void* controller, uint8_t command, uint32_t argument, void* buffer,
+	size_t length)
+{
+	return ((Emmc2Bus*)controller)->ReadData(command, argument, buffer,
+		length);
+}
+
+
+static status_t
+set_timing(void* controller, int timing, uint32_t flags)
+{
+	return ((Emmc2Bus*)controller)->SetTiming(timing, flags);
+}
+
+
 static void
 set_scan_semaphore(void* controller, sem_id sem)
 {
@@ -1070,6 +1182,8 @@ static mmc_bus_interface sEmmc2BusModule = {
 	.set_bus_width = set_bus_width,
 	.terminate_bus = terminate_bus,
 	.set_card_type = set_card_type,
+	.read_data = read_data,
+	.set_timing = set_timing,
 };
 
 

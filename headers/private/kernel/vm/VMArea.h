@@ -20,6 +20,7 @@
 
 
 struct VMAddressSpace;
+class VMAreaPageProtections;
 struct VMCache;
 struct VMKernelAddressSpace;
 struct VMUserAddressSpace;
@@ -117,11 +118,12 @@ private:
 	uint16					memory_type;	// >> shifted by MEMORY_TYPE_SHIFT
 
 public:
-	VMCache*				cache;			// protected by sAreaCacheLock
+	VMCache*				cache;			// protected by gAreaCacheLock
 	off_t					cache_offset;
 	uint32					cache_type;
 	VMAreaMappings			mappings;		// protected by the TranslationMap lock
-	uint8*					page_protections; // protected by cache lock
+	// write: address space lock; Set() also cache lock
+	VMAreaPageProtections*	page_protections;
 
 	struct VMAddressSpace*	address_space;
 

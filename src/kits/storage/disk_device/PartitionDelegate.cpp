@@ -33,6 +33,9 @@ BPartition::Delegate::Delegate(BPartition* partition)
 // destructor
 BPartition::Delegate::~Delegate()
 {
+	// BPartition::_DeleteDelegates() deletes the delegates of the children
+	// first, so their handles are gone before the one of their parent.
+	_FreeHandle();
 }
 
 

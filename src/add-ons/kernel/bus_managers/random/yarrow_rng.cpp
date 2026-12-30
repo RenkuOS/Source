@@ -10,6 +10,7 @@
 
 #include <stdlib.h>
 #include <thread.h>
+#include <util/Random.h>
 
 
 //#define TRACE_DRIVER
@@ -140,25 +141,34 @@ chseed(ch_randgen *prandgen, const uint64 seed)
  *	cache and pipes.
  *	If you make clock_counter() (system_time()) return all 0's, still produces a
  *	stream indistinguishable from random.
+ *	Only yield when seeding the generator: a reader holds the lock, and in a busy
+ *	system each yield can take as long as the other threads' time slices.
  */
 
 static void
-reseed(ch_randgen *prandgen, const uint32 initTimes)
+reseed(ch_randgen *prandgen, const uint32 initTimes, bool yield)
 {
 	volatile uint32 i, j;
 	OCTET x, y;
 
 	x.Q[0] = 0;
 
+	// Seed values from the CPU's random number instructions first, if it has
+	// working ones: unlike the timing below, they are real entropy.
+	for (i = 4 * initTimes; i; i--) {
+		uint64 value;
+		if (!hardware_random_value(&value))
+			break;
+		chseed(prandgen, value);
+	}
+
 	for (j = initTimes; j; j--) {
 		for (i = NK * initTimes; i; i--) {
 			// TODO: Yielding sounds all nice in principle, but this will take
 			// ages (at least initTimes * initTimes * NK * quantum, i.e. ca. 49s
-			// for initTimes == 8) in a busy system. Since perl initializes its
-			// random seed on startup by reading from /dev/urandom, perl
-			// programs are all but unusable when at least one other thread
-			// hogs the CPU.
-			thread_yield();
+			// for initTimes == 8) in a busy system.
+			if (yield)
+				thread_yield();
 
 			// TODO: Introduce a clock_counter() function that directly returns
 			// the value of the hardware clock counter. This will be cheaper
@@ -182,7 +192,7 @@ chrand(ch_randgen *prandgen)
 	prandgen->rndptrB += NB;
 	if (prandgen->rndptrX >= (prandgen->ira + NK)) {
 		prandgen->rndptrX -= NK;
-		reseed (prandgen, 1);
+		reseed(prandgen, 1, false);
 	}
 
 	if (prandgen->rndptrA >= (prandgen->ira + NK))
@@ -266,7 +276,7 @@ new_chrand(const unsigned int inittimes)
 	prandgen->rndptrB = prandgen->ira;
 	prandgen->rndLeft.Q[0] = 0x1A4B385C72D69E0FULL;
 	prandgen->rndRite.Q[0] = 0x9C805FE7361A42DBULL;
-	reseed (prandgen, inittimes);
+	reseed(prandgen, inittimes, true);
 
 	prandgen->seedptr = prandgen->ira + chrand (prandgen) % NK;
 	prandgen->rndptrX = prandgen->ira + chrand (prandgen) % NK;
@@ -295,6 +305,15 @@ yarrow_init()
 	sRandomEnv = new_chrand(8);
 	if (sRandomEnv == NULL)
 		return B_NO_MEMORY;
+
+	// The kernel's secure_get_random() has no generator of its own.
+	for (int i = 0; i < 4; i++)
+		secure_random_add_entropy(chrand(sRandomEnv));
+
+	uint64 value;
+	dprintf("random: %s\n", hardware_random_value(&value)
+		? "seeded from the CPU's random number instructions"
+		: "no CPU random number instructions, seeded from timing only");
 	return B_OK;
 }
 
@@ -318,7 +337,8 @@ yarrow_rng_read(void* cookie, void *_buffer, size_t *_numBytes)
 	/* Reseed if we have or are gonna use up > 1/16th the entropy around */
 	if (sRandomCount >= NK/8) {
 		sRandomCount = 0;
-		reseed(sRandomEnv, 1);
+		reseed(sRandomEnv, 1, false);
+		secure_random_add_entropy(chrand(sRandomEnv));
 	}
 
 	/* ToDo: Yes, i know this is not the way we should do it. What we really should do is
@@ -365,4 +385,5 @@ yarrow_enqueue_randomness(const uint64 value)
 {
 	CALLED();
 	chseed(sRandomEnv, value);
+	secure_random_add_entropy(value);
 }

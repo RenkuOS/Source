@@ -8,6 +8,7 @@
 #include "MediaConverterWindow.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -32,6 +33,7 @@
 #include <ScrollBar.h>
 #include <ScrollView.h>
 #include <Slider.h>
+#include <StringFormat.h>
 #include <StringView.h>
 #include <TextControl.h>
 
@@ -357,8 +359,19 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 		case CONVERSION_DONE_MESSAGE:
 		{
-			SetStatusMessage(fCancelling ? B_TRANSLATE("Conversion cancelled")
-				: B_TRANSLATE("Conversion completed"));
+			int32 failed = message->GetInt32("failed", 0);
+			if (fCancelling)
+				SetStatusMessage(B_TRANSLATE("Conversion cancelled"));
+			else if (failed > 0) {
+				static BStringFormat format(B_TRANSLATE("{0, plural, "
+					"one{Conversion completed, # file could not be converted} "
+					"other{Conversion completed, # files could not be "
+					"converted}}"));
+				BString text;
+				format.Format(text, failed);
+				SetStatusMessage(text.String());
+			} else
+				SetStatusMessage(B_TRANSLATE("Conversion completed"));
 			fConverting = false;
 			fCancelling = false;
 			bool enable = CountSourceFiles() > 0;
@@ -430,8 +443,6 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 		case B_REFS_RECEIVED:
 			// Media Files Seleced by Open Panel
-			DetachCurrentMessage();
-			message->what = B_REFS_RECEIVED;
 			BMessenger(be_app).SendMessage(message);
 			// fall through
 
@@ -501,7 +512,7 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 			buffer.SetToFormat(B_TRANSLATE("Video quality: %s"), data.String());
 			fVideoQualitySlider->SetLabel(buffer.String());
-			fVideoQuality = (int)percentValue;
+			fVideoQuality = value;
 			break;
 		}
 
@@ -518,7 +529,7 @@ MediaConverterWindow::MessageReceived(BMessage* message)
 
 			buffer.SetToFormat(B_TRANSLATE("Audio quality: %s"), data.String());
 			fAudioQualitySlider->SetLabel(buffer.String());
-			fAudioQuality = (int)percentValue;
+			fAudioQuality = value;
 			break;
 		}
 
@@ -753,9 +764,14 @@ MediaConverterWindow::AddSourceFile(BMediaFile* file, const entry_ref& ref)
 		return false;
 
 	if (!fOutputDirSpecified) {
+		// Follow the source file's folder only if it can be written to.
+		// Otherwise keep the current output folder: _SetOutputFolder()
+		// would show an alert for every file added from such a folder.
 		BEntry entry(&ref);
 		entry.GetParent(&entry);
-		_SetOutputFolder(entry);
+		BPath path;
+		if (entry.GetPath(&path) == B_OK && access(path.Path(), W_OK) == 0)
+			_SetOutputFolder(entry);
 	}
 
 	return true;
@@ -809,7 +825,7 @@ MediaConverterWindow::SourceFileSelectionChanged()
 
 	BString duration;
 	if (enabled) {
-		fInfoView->Update(file, &ref);
+		fInfoView->Update(&ref);
 		// HACK: get the fInfoView to update the duration "synchronously"
 		UpdateIfNeeded();
 		duration << fInfoView->Duration() / 1000;
@@ -819,6 +835,7 @@ MediaConverterWindow::SourceFileSelectionChanged()
 	// update duration text controls
 	fStartDurationTC->SetText("0");
 	fEndDurationTC->SetText(duration.String());
+	fFullEndText = duration;
 }
 
 
@@ -850,17 +867,30 @@ MediaConverterWindow::IsEnabled()
 }
 
 
-const char*
-MediaConverterWindow::StartDuration() const
+/*!	Returns the selected file and the start and end times (in microseconds)
+	the user chose for it; an end time of 0 means "to the end of the file".
+	Returns false if no file is selected.
+*/
+bool
+MediaConverterWindow::GetTrim(entry_ref* ref, bigtime_t* _start,
+	bigtime_t* _end)
 {
-	return fStartDurationTC->Text();
-}
+	BMediaFile* file;
+	if (GetSourceFileAt(fListView->CurrentSelection(), &file, ref) != B_OK)
+		return false;
 
+	int64 start = strtoll(fStartDurationTC->Text(), NULL, 10);
+	int64 end = strtoll(fEndDurationTC->Text(), NULL, 10);
+	if (fFullEndText == fEndDurationTC->Text()) {
+		// This is the length of the file, as filled in when it was
+		// selected. It is rounded down to milliseconds, so use the end of
+		// the file instead of cutting off its last frame.
+		end = 0;
+	}
 
-const char*
-MediaConverterWindow::EndDuration() const
-{
-	return fEndDurationTC->Text();
+	*_start = max_c(start, 0) * 1000;
+	*_end = max_c(end, 0) * 1000;
+	return true;
 }
 
 
@@ -943,7 +973,6 @@ MediaConverterWindow::_UpdateLabels()
 			data.SetToFormat("%d%%", (int8)fVideoQuality);
 
 		buffer.SetToFormat(B_TRANSLATE("Video quality: %s"), data.String());
-		fVideoQuality = (int)percentValue;
 		fVideoQualitySlider->SetLabel(buffer.String());
 		fVideoQualitySlider->SetLimitLabels(B_TRANSLATE("Low"), B_TRANSLATE("High"));
 	}
@@ -958,7 +987,6 @@ MediaConverterWindow::_UpdateLabels()
 		}
 
 		buffer.SetToFormat(B_TRANSLATE("Audio quality: %s"), data.String());
-		fAudioQuality = (int)percentValue;
 		fAudioQualitySlider->SetLabel(buffer.String());
 		fAudioQualitySlider->SetLimitLabels(B_TRANSLATE("Low"), B_TRANSLATE("High"));
 	}

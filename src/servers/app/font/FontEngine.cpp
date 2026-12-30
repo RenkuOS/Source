@@ -497,9 +497,11 @@ FontEngine::PrepareGlyph(uint32 glyphIndex)
 	if (fColorBitmaps)
 		return _PrepareColorGlyph(glyphIndex);
 
+	// Light hinting snaps only vertically and keeps glyph shapes; full
+	// TrueType hinting can merge details such as the dot of an "i".
 	FT_Int32 loadFlags = fHinting ? FT_LOAD_DEFAULT : FT_LOAD_NO_HINTING;
-	loadFlags |= fGlyphRendering == glyph_ren_subpix ?
-		FT_LOAD_TARGET_LCD : FT_LOAD_TARGET_NORMAL;
+	loadFlags |= fGlyphRendering == glyph_ren_native_mono ?
+		FT_LOAD_TARGET_NORMAL : FT_LOAD_TARGET_LIGHT;
 
 	// Load unscaled and without hinting to get precise advance values
 	// for B_CHAR_SPACING
@@ -832,9 +834,16 @@ FontEngine::Init(const char* fontFilePath, unsigned faceIndex, double size,
 	fColorBitmaps = FT_HAS_COLOR(fFace) && !FT_IS_SCALABLE(fFace)
 		&& _SelectBitmapSize(size);
 	if (!fColorBitmaps) {
-		FT_Set_Pixel_Sizes(fFace,
-			unsigned(size * 64.0) >> 6,		// pixel_width
-			unsigned(size * 64.0) >> 6);	// pixel_height
+		// The size comes from a client. Converting a size that is not above
+		// 0 (or NaN) or too big to unsigned is undefined: on x86 a negative
+		// size became more than 65535 pixels, the biggest FreeType takes,
+		// and a bitmap glyph needed gigabytes. 0 gives FreeType's smallest.
+		FT_UInt pixelSize = 0;
+		if (size >= 65535.0)
+			pixelSize = 65535;
+		else if (size > 0.0)
+			pixelSize = FT_UInt(size * 64.0) >> 6;
+		FT_Set_Pixel_Sizes(fFace, pixelSize, pixelSize);
 	}
 
 	if (charMap != FT_ENCODING_NONE) {

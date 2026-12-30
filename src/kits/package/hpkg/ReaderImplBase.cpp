@@ -34,6 +34,10 @@ namespace BHPKG {
 namespace BPrivate {
 
 
+// the maximum nesting depth of an attribute tree; real packages stay far
+// below it (a path of B_PATH_NAME_LENGTH has at most 512 components)
+static const int kMaxAttributeTreeLevel = 1024;
+
 static const uint16 kAttributeTypes[B_HPKG_ATTRIBUTE_ID_ENUM_COUNT] = {
 	#define B_DEFINE_HPKG_ATTRIBUTE(id, type, name, constant)	\
 		B_HPKG_ATTRIBUTE_TYPE_##type,
@@ -128,7 +132,8 @@ ReaderImplBase::AttributeHandler::NotifyDone(
 
 
 void*
-ReaderImplBase::AttributeHandler::operator new(size_t size, AttributeHandlerContext* context)
+ReaderImplBase::AttributeHandler::operator new(size_t size,
+	AttributeHandlerContext* context) throw()
 {
 	return context->handlersAllocator.Allocate(size);
 }
@@ -311,7 +316,8 @@ ReaderImplBase::PackageResolvableExpressionAttributeHandler
 	::PackageResolvableExpressionAttributeHandler(
 		BPackageInfoAttributeValue& packageInfoValue)
 	:
-	super(packageInfoValue)
+	super(packageInfoValue),
+	fHaveOperator(false)
 {
 }
 
@@ -332,6 +338,7 @@ ReaderImplBase::PackageResolvableExpressionAttributeHandler::HandleAttribute(
 			}
 			fPackageInfoValue.resolvableExpression.op
 				= (BPackageResolvableOperator)value.unsignedInt;
+			fHaveOperator = true;
 			break;
 
 		case B_HPKG_ATTRIBUTE_ID_PACKAGE_VERSION_MAJOR:
@@ -361,6 +368,23 @@ ReaderImplBase::PackageResolvableExpressionAttributeHandler::HandleAttribute(
 	}
 
 	return B_OK;
+}
+
+
+status_t
+ReaderImplBase::PackageResolvableExpressionAttributeHandler::NotifyDone(
+	AttributeHandlerContext* context)
+{
+	// A version without an operator would silently become "<".
+	if (fPackageInfoValue.resolvableExpression.haveOpAndVersion
+		&& !fHaveOperator) {
+		context->errorOutput->PrintError("Error: Invalid package attribute "
+			"section: package resolvable-expression has a version but no "
+			"operator\n");
+		return B_BAD_DATA;
+	}
+
+	return super::NotifyDone(context);
 }
 
 
@@ -939,8 +963,11 @@ ReaderImplBase::InitSection(PackageFileSection& section, uint64 endOffset,
 		return B_NOT_SUPPORTED;
 	}
 
-	// check strings subsection size/count
-	if ((stringsLength <= 1) != (stringsCount == 0) || stringsLength > length) {
+	// check strings subsection size/count; each string has at least one
+	// character and its null, so there are at most stringsLength / 2:
+	// a bigger count from the file would only size the string table
+	if ((stringsLength <= 1) != (stringsCount == 0) || stringsLength > length
+		|| stringsCount > stringsLength / 2) {
 		ErrorOutput()->PrintError("Error: strings subsection description of %s "
 			"file %s section is invalid (%" B_PRIu64 " strings, length: %"
 			B_PRIu64 ", section length: %" B_PRIu64 ")\n",
@@ -1147,8 +1174,13 @@ ReaderImplBase::_ParseAttributeTree(AttributeHandlerContext* context)
 		if (tag == 0) {
 			AttributeHandler* handler = PopAttributeHandler();
 			error = handler->NotifyDone(context);
-			if (error != B_OK)
+			if (error != B_OK) {
+				// The handler is no longer on the stack, so the cleanup won't
+				// free it. Free it now, before its parent.
+				if (level > 0)
+					handler->Delete(context);
 				return error;
+			}
 			if (level-- == 0)
 				return B_OK;
 
@@ -1157,6 +1189,12 @@ ReaderImplBase::_ParseAttributeTree(AttributeHandlerContext* context)
 				return error;
 
 			continue;
+		}
+
+		if (hasChildren && level >= kMaxAttributeTreeLevel) {
+			fErrorOutput->PrintError("Error: Invalid %s section: "
+				"attributes nested too deeply\n", fCurrentSection->name);
+			return B_BAD_DATA;
 		}
 
 		AttributeHandler* childHandler = NULL;

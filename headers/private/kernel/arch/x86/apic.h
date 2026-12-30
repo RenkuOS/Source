@@ -135,6 +135,9 @@ void		apic_set_lvt_timer_divide_config(uint32 config);
 status_t	apic_init(kernel_args *args);
 status_t	apic_per_cpu_init(kernel_args *args, int32 cpu);
 
+void		apic_suspend();
+void		apic_resume();
+
 #endif // !_BOOT_MODE
 
 #endif	/* _KERNEL_ARCH_x86_APIC_H */

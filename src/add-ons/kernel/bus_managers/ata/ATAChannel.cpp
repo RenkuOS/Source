@@ -590,8 +590,9 @@ ATAChannel::SendRequest(ATARequest *request, uint32 flags)
 
 	TRACE("SendRequest status 0x%02x\n", AltStatus());
 
-	if (request->UseDMA())
-		_WriteControl(0); // enable interrupts
+	// Only DMA uses the interrupt. It may still be enabled if an earlier packet
+	// command failed.
+	_WriteControl(request->UseDMA() ? 0 : ATA_DEVICE_CONTROL_DISABLE_INTS);
 
 	if (device->Select() != B_OK) {
 		TRACE_ERROR("device selection failed\n");
@@ -632,8 +633,10 @@ ATAChannel::FinishRequest(ATARequest *request, uint32 flags, uint8 errorMask)
 {
 	TRACE_FUNCTION("\n");
 	if (flags & ATA_WAIT_FINISH) {
-		// wait for the device to finish current command (device no longer busy)
-		status_t result = Wait(0, ATA_STATUS_BUSY, flags, request->Timeout());
+		// Wait for the device to finish the current command (no longer busy).
+		// Don't let Wait() check for errors or device faults: they are not
+		// timeouts, and are reported below.
+		status_t result = Wait(0, ATA_STATUS_BUSY, 0, request->Timeout());
 		if (result != B_OK) {
 			TRACE_ERROR("timeout waiting for request finish\n");
 			request->SetStatus(SCSI_CMD_TIMEOUT);
@@ -657,27 +660,32 @@ ATAChannel::FinishRequest(ATARequest *request, uint32 flags, uint8 errorMask)
 		return B_ERROR;
 	}
 
+	// a device with a fault may not be ready, that is reported below
 	if ((flags & ATA_DEVICE_READY_REQUIRED)
-		&& (taskFile->read.status & ATA_STATUS_DEVICE_READY) == 0) {
+		&& (taskFile->read.status
+			& (ATA_STATUS_DEVICE_READY | ATA_STATUS_DEVICE_FAULT)) == 0) {
 		TRACE("command failed, device ready required but not set\n");
 		request->SetStatus(SCSI_SEQUENCE_FAIL);
 		return B_ERROR;
 	}
 
-	uint8 checkFlags = ATA_STATUS_ERROR;
-	if (flags & ATA_CHECK_DEVICE_FAULT)
-		checkFlags |= ATA_STATUS_DEVICE_FAULT;
-
-	if ((taskFile->read.status & checkFlags) == 0)
+	// a device fault may be reported without the error bit
+	if ((taskFile->read.status
+			& (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) == 0) {
 		return B_OK;
-
-	if ((taskFile->read.error & ATA_ERROR_MEDIUM_CHANGED)
-			!= ATA_ERROR_MEDIUM_CHANGED) {
-		TRACE_ERROR("command failed, error bit is set. status 0x%02x, error 0x%02x\n",
-			taskFile->read.status, taskFile->read.error);
 	}
 
-	uint8 error = taskFile->read.error & errorMask;
+	// the error register is only valid if the error bit is set
+	uint8 error = 0;
+	if ((taskFile->read.status & ATA_STATUS_ERROR) != 0)
+		error = taskFile->read.error;
+
+	if ((error & ATA_ERROR_MEDIUM_CHANGED) != ATA_ERROR_MEDIUM_CHANGED) {
+		TRACE_ERROR("command failed, status 0x%02x, error 0x%02x\n",
+			taskFile->read.status, error);
+	}
+
+	error &= errorMask;
 	if (error & ATA_ERROR_INTERFACE_CRC) {
 		TRACE_ERROR("interface crc error\n");
 		request->SetSense(SCSIS_KEY_HARDWARE_ERROR, SCSIS_ASC_LUN_COM_CRC);
@@ -722,7 +730,7 @@ ATAChannel::FinishRequest(ATARequest *request, uint32 flags, uint8 errorMask)
 		return B_ERROR;
 	}
 
-	// either there was no error bit set or it was masked out
+	// a device fault, or an error with no bit set or only masked ones
 	request->SetSense(SCSIS_KEY_HARDWARE_ERROR, SCSIS_ASC_INTERNAL_FAILURE);
 	return B_ERROR;
 }
@@ -732,6 +740,10 @@ status_t
 ATAChannel::PrepareDMA(ATARequest *request)
 {
 	scsi_ccb *ccb = request->CCB();
+	if (ccb->sg_list == NULL || ccb->sg_count == 0)
+		return B_BAD_VALUE;
+			// prepare_dma() would leave the old entries in the PRD table
+
 	return fController->prepare_dma(fCookie, ccb->sg_list, ccb->sg_count,
 		request->IsWrite());
 }
@@ -787,7 +799,12 @@ ATAChannel::ExecutePIOTransfer(ATARequest *request)
 		}
 	}
 
-	if (result == B_OK && WaitDataRequest(false) != B_OK) {
+	if (result == B_OK && request->Device()->IsATAPI()) {
+		// An ATAPI device may ask for the next part right away, which
+		// SendPacket() checks. Give it a moment to clear the bit after this
+		// part, though, or SendPacket() takes a stale bit for a new part.
+		Wait(0, ATA_STATUS_DATA_REQUEST, 0, 100);
+	} else if (result == B_OK && WaitDataRequest(false) != B_OK) {
 		TRACE_ERROR("device still expects data transfer\n");
 		result = B_ERROR;
 	}

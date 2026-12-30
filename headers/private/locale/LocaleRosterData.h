@@ -45,8 +45,6 @@ struct LocaleRosterData {
 									const BFormattingConventions& conventions);
 								~LocaleRosterData();
 
-			status_t			InitCheck() const;
-
 			status_t			Refresh();
 
 	static	int					CompareInfos(const void* left,
@@ -61,8 +59,6 @@ struct LocaleRosterData {
 			status_t			SetFilesystemTranslationPreferred(
 									bool preferred);
 private:
-			status_t			_Initialize();
-
 			status_t			_InitializeCatalogAddOns();
 			void				_CleanupCatalogAddOns();
 
@@ -71,6 +67,10 @@ private:
 
 			status_t			_LoadTimeSettings();
 			status_t			_SaveTimeSettings();
+			status_t			_SaveAndBroadcast(
+									status_t (LocaleRosterData::*save)(),
+									status_t (LocaleRosterData::*addToMessage)(
+										BMessage* message) const);
 
 			status_t			_SetDefaultFormattingConventions(
 									const BFormattingConventions& conventions);
@@ -89,8 +89,6 @@ private:
 									BMessage* message) const;
 
 private:
-			status_t			fInitStatus;
-
 			bool				fAreResourcesLoaded;
 			BResources			fResources;
 };
@@ -101,9 +99,6 @@ typedef BCatalogData* (*InstantiateCatalogFunc)(const entry_ref& catalogOwner,
 
 typedef BCatalogData* (*CreateCatalogFunc)(const char* name,
 	const char* language);
-
-typedef BCatalogData* (*InstantiateEmbeddedCatalogFunc)(
-	entry_ref* appOrAddOnRef);
 
 typedef status_t (*GetAvailableLanguagesFunc)(BMessage*, const char*,
 	const char*, int32);

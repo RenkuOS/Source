@@ -12,9 +12,12 @@
 #include "power_monitor.h"
 
 
+class BatteryMonitor;
+
+
 class ACMonitor : public PowerMonitor {
 public:
-								ACMonitor();
+								ACMonitor(BatteryMonitor* batteryMonitor = NULL);
 	virtual	 					~ACMonitor();
 
 	virtual	void				HandleEvent(int fd);
@@ -23,6 +26,7 @@ public:
 								FDs() const { return fFDs; }
 private:
 			std::set<int>		fFDs;
+			BatteryMonitor*		fBatteryMonitor;
 };
 
 

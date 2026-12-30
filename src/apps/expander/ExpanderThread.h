@@ -45,9 +45,14 @@ private:
 
 			status_t			ProcessRefs(BMessage* message);
 
+			void				_SendOutput(BMessage& message);
+
 			thread_id			PipeCommand(int argc, const char** argv,
 									int& in, int& out, int& err,
 									const char** envp = (const char**)environ);
+
+	static void 				ReplacePlaceHolders(BString& cmd, const entry_ref& srcRef,
+									const entry_ref& destRef);
 
 			BMessenger*			fWindowMessenger;
 

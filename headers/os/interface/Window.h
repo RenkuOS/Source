@@ -80,6 +80,7 @@ enum {
 	// RenkuOS extensions take their bits from the top down, to stay clear of
 	// the ones Haiku assigns from the bottom up.
 	B_TRANSPARENT_WINDOW				= 0x80000000,
+	B_ROUNDED_WINDOW					= 0x20000000,
 	B_NO_SERVER_SIDE_WINDOW_MODIFIERS	= 0x00000200
 };
 
@@ -367,6 +368,11 @@ private:
 
 			void				_GetDecoratorSize(float* _borderWidth,
 									float* _tabHeight) const;
+			void				_ScaleFrame(BRect frame, float ratio,
+									bool updateSizeLimits,
+									bool scaleSizeLimits = true);
+			void				_ScaleFrameDone();
+			bool				_MergeFontsUpdated(BMessage* message);
 			void				_SendShowOrHideMessage();
 			void				_PropagateMessageToChildViews(BMessage*);
 
@@ -391,9 +397,9 @@ private:
 			bool				fUpdateRequested;
 			bool				fOffscreen;
 			bool				fIsFilePanel;
-			bool				_unused4;
+			bool				fScaleAtMinWidth;
 			bigtime_t			fPulseRate;
-			bool				_unused5;
+			bool				fScaleAtMinHeight;
 			bool				fMinimized;
 			bool				fNoQuitShortcut;
 			bool				_unused6;
@@ -411,8 +417,10 @@ private:
 			::BPrivate::PortLink* fLink;
 			BMessageRunner*		fPulseRunner;
 			BRect				fPreviousFrame;
+			BRect				fScaleFrame;
+			BRect				fScaleTakenFrame;
 
-			uint32				_reserved[9];
+			uint32				_reserved[1];
 };
 
 

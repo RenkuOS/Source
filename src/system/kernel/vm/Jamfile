@@ -13,11 +13,13 @@ KernelMergeObject kernel_vm.o :
 	vm_init.cpp
 	vm_page.cpp
 	vm_page_writer.cpp
+	oom_killer.cpp
 	VMAddressSpace.cpp
 	VMAddressSpaceLocking.cpp
 	VMAnonymousCache.cpp
 	VMAnonymousNoSwapCache.cpp
 	VMArea.cpp
+	VMAreaPageProtections.cpp
 	VMCache.cpp
 	VMDeviceCache.cpp
 	VMKernelAddressSpace.cpp

@@ -142,9 +142,15 @@ HashedObjectCache::ReturnSlab(slab* _slab, uint32 flags)
 	HashedSlab* slab = static_cast<HashedSlab*>(_slab);
 
 	hash_table.RemoveUnchecked(slab);
-	_ResizeHashTableIfNeeded(flags);
-
 	UninitSlab(slab);
+		// before resizing the hash table, which may unlock: until then the
+		// slab, in no list anymore, would still count as free objects, and
+		// object_cache_alloc() would loop forever looking for them
+
+	// Never wait for memory to shrink the table: this frees a slab, and the
+	// thread freeing may be the one memory waits for. Without a new table
+	// the old one stays.
+	_ResizeHashTableIfNeeded(flags | CACHE_DONT_WAIT_FOR_MEMORY);
 
 	Unlock();
 	FreeTrackingInfos(slab, flags);

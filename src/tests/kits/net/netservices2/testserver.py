@@ -71,7 +71,14 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
     behaved.
     """
     def do_GET(self, write_response=True):
-        if self.path.startswith('/malformed/'):
+        if self.path == '/redirect/decompression-bomb':
+            self.send_response(302)
+            self.send_header('Location', '/malformed/decompression-bomb')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+
+        if self.path.startswith(('/malformed/', '/valid/')):
             self._malformed_response()
             return
 

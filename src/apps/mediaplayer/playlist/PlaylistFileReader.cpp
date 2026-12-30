@@ -39,11 +39,19 @@ PlaylistFileReader::GenerateReader(const entry_ref& ref)
 
 
 int32
-PlaylistFileReader::_AppendItemToPlaylist(const BString& entry, Playlist* playlist)
+PlaylistFileReader::_AppendItemToPlaylist(const BString& entry,
+	const BPath& directory, Playlist* playlist)
 {
+	if (BString(entry).Trim().IsEmpty())
+		return -1;
+
 	bool validItem = true;
 	int32 assignedIndex = -1;
-	BPath path(entry.String());
+	BPath path;
+	if (entry[0] == '/' || directory.InitCheck() != B_OK)
+		path.SetTo(entry.String());
+	else
+		path.SetTo(directory.Path(), entry.String());
 	entry_ref refPath;
 	status_t err = get_ref_for_path(path.Path(), &refPath);
 	PlaylistItem* item = NULL;
@@ -78,15 +86,25 @@ PlaylistFileReader::_AppendItemToPlaylist(const BString& entry, Playlist* playli
 }
 
 
+/*static*/ status_t
+PlaylistFileReader::_GetDirectory(const entry_ref& ref, BPath& directory)
+{
+	BPath path(&ref);
+	status_t status = path.InitCheck();
+	if (status != B_OK)
+		return status;
+	return path.GetParent(&directory);
+}
+
+
 /*static*/ PlaylistFileType
 PlaylistFileReader::_IdentifyType(const entry_ref& ref)
 {
-	BString path(BPath(&ref).Path());
+	BString name(ref.name);
 	PlaylistFileType type = unknown;
-	if (path.FindLast(".m3u") == path.CountChars() - 4
-		|| path.FindLast(".m3u8") == path.CountChars() - 5)
+	if (name.IEndsWith(".m3u") || name.IEndsWith(".m3u8"))
 		type = m3u;
-	else if (path.FindLast(".pls") == path.CountChars() - 4)
+	else if (name.IEndsWith(".pls"))
 		type = pls;
 	return type;
 }
@@ -97,12 +115,14 @@ M3uReader::AppendToPlaylist(const entry_ref& ref, Playlist* playlist)
 {
 	BFile file(&ref, B_READ_ONLY);
 	FileReadWrite lineReader(&file);
+	BPath directory;
+	_GetDirectory(ref, directory);
 
 	BString line;
 	while (lineReader.Next(line)) {
 		if (line.FindFirst("#") != 0)
 			// Current version of this function ignores all comment lines
-			_AppendItemToPlaylist(line, playlist);
+			_AppendItemToPlaylist(line, directory, playlist);
 		line.Truncate(0);
 	}
 }
@@ -123,11 +143,14 @@ PlsReader::AppendToPlaylist(const entry_ref& ref, Playlist* playlist)
 
 	BFile file(&ref, B_READ_ONLY);
 	FileReadWrite lineReader(&file);
+	BPath directory;
+	_GetDirectory(ref, directory);
 	BString line;
 
 	// Check for the "[playlist]" header on the first line
 	lineReader.Next(line);
-	if (line != "[playlist]") {
+	line.Trim();
+	if (line.ICompare("[playlist]") != 0) {
 		printf("Error - Invalid .pls file\n");
 		return;
 	}
@@ -150,12 +173,14 @@ PlsReader::AppendToPlaylist(const entry_ref& ref, Playlist* playlist)
 		BString trackNumber;
 			// Number of the track being processed, using the (one-based) explicit numbering
 			// from the .pls file
-		if (isdigit(line[equalIndex - 1])) {
+		if (equalIndex > 0 && isdigit((unsigned char)line[equalIndex - 1])) {
 			// Distinguish between lines that specify a track number, and those that don't
 			int32 trackIndex = equalIndex - 1;
 				// The string index where the track number begins
-			while (isdigit(line[trackIndex - 1]))
+			while (trackIndex > 0
+				&& isdigit((unsigned char)line[trackIndex - 1])) {
 				trackIndex--;
+			}
 			line.CopyInto(lineType, 0, trackIndex);
 			line.CopyInto(trackNumber, trackIndex, equalIndex - trackIndex);
 		} else {
@@ -167,7 +192,8 @@ PlsReader::AppendToPlaylist(const entry_ref& ref, Playlist* playlist)
 		line.CopyInto(lineContent, equalIndex + 1, line.Length() - (equalIndex + 1));
 
 		if (lineType == "File") {
-			lastAssignedIndex = _AppendItemToPlaylist(lineContent, playlist);
+			lastAssignedIndex = _AppendItemToPlaylist(lineContent, directory,
+				playlist);
 		// A File line may be followed by optional Title and/or Length lines.
 		} else if (lineType == "Title") {
 			_ParseTitleLine(lineContent, playlist, lastAssignedIndex);
@@ -216,8 +242,14 @@ PlsReader::_ParseLengthLine(const BString& length, Playlist* playlist,
 		int64 lengthInt = strtoll(length.String(), NULL, 10);
 			// Track length in seconds, or -1 for an infinite streaming track.
 
+		// Leave the duration unknown for streams, and for a length too large
+		// to give in microseconds.
+		if (lengthInt <= 0 || lengthInt > INT64_MAX / 1000000)
+			return B_OK;
+
 		err = playlist->ItemAt(lastAssignedIndex)->SetAttribute(
-			PlaylistItem::ATTR_INT64_DURATION, lengthInt);
+			PlaylistItem::ATTR_INT64_DURATION, lengthInt * 1000000);
+			// The duration attribute is in microseconds.
 			// This does nothing if the track in question is streaming, because
 			// UrlPlaylistItem::SetAttribute(const Attribute&, const int32&) is not implemented.
 	} else

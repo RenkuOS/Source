@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests servers input touchpad ;
+
+UsePrivateHeaders input shared ;
+SubDirHdrs $(HAIKU_TOP) src add-ons input_server devices mouse ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers input hid_shared ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons input_server devices mouse ] ;
+
+SimpleTest touchpad_movement_test :
+	touchpad_movement_test.cpp
+	movement_maker.cpp
+	: be [ TargetLibsupc++ ]
+;

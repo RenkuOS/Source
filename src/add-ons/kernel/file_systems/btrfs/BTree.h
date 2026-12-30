@@ -205,6 +205,7 @@ public:
 		void	_Copy(const Node* origin, uint32 at, uint32 from, uint32 to,
 					int length) const;
 		status_t	_SpaceCheck(int length) const;
+		bool		_IsHeaderValid() const;
 
 		/*!
 		 * calculate used space except the header.

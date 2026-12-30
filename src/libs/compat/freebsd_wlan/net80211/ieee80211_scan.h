@@ -136,6 +136,9 @@ struct ieee80211_scan_state {
 #define	IEEE80211_SCAN_NOJOIN	0x0040		/* no auto-sequencing */
 #define	IEEE80211_SCAN_PUBLIC_MASK	0x0fff	/* top 4 bits for internal use */
 #define	IEEE80211_SCAN_GOTPICK	0x1000		/* got candidate, can stop */
+#ifdef __HAIKU__
+#define	IEEE80211_SCAN_CHKCACHE	0x2000		/* consulting cache, no scan ran */
+#endif
 	uint8_t		ss_nssid;		/* # ssid's to probe/match */
 	struct ieee80211_scan_ssid ss_ssid[IEEE80211_SCAN_MAX_SSID];
 						/* ssid's to probe/match */
@@ -176,6 +179,7 @@ int	ieee80211_check_scan(struct ieee80211vap *, int flags,
 int	ieee80211_check_scan_current(struct ieee80211vap *);
 int	ieee80211_bg_scan(struct ieee80211vap *, int);
 void	ieee80211_cancel_scan(struct ieee80211vap *);
+void	ieee80211_cancel_scan_wait(struct ieee80211vap *);
 void	ieee80211_cancel_anyscan(struct ieee80211vap *);
 void	ieee80211_scan_next(struct ieee80211vap *);
 void	ieee80211_scan_done(struct ieee80211vap *);

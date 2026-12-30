@@ -44,7 +44,9 @@ const int kLoadDifference = kMaxLoad * 20 / 100;
 
 extern bool gSingleCore;
 extern bool gTrackCoreLoad;
+extern bool gBurstScheduling;
 extern bool gTrackCPULoad;
+extern bool gSleeperPenalty;
 
 
 void init_debug_commands();

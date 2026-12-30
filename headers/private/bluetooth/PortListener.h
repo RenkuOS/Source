@@ -143,16 +143,20 @@ private:
 
 
 		TYPE* buffer = (TYPE*)malloc(MAX_MESSAGE_SIZE);
+		if (buffer == NULL)
+			return B_NO_MEMORY;
 
 		while ((ssizePort = port_buffer_size(*port)) != B_BAD_PORT_ID) {
 
-			if (ssizePort <= 0) {
+			if (ssizePort < 0) {
 				snooze(500 * 1000);
 				continue;
 			}
 
-			if (ssizePort >	MAX_MESSAGE_SIZE) {
-				snooze(500 * 1000);
+			if (ssizePort == 0 || ssizePort > MAX_MESSAGE_SIZE) {
+				// read it to drop it: left in the port, it would come
+				// back here forever and block everything behind it
+				read_port(*port, &code, (void*)buffer, MAX_MESSAGE_SIZE);
 				continue;
 			}
 
@@ -161,11 +165,8 @@ private:
 			if (ssizeRead != ssizePort)
 				continue;
 
+			// one bad packet must not stop the reception for good
 			status = handler(buffer, code,	ssizePort);
-
-			if (status != B_OK)
-				break;
-
 		}
 
 		#ifdef DEBUG_PORTLISTENER

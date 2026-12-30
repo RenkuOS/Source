@@ -520,6 +520,8 @@ static const Translation kTranslations[] = {
 	"\n"
 
 #define kRenkuOSCurrentContributors \
+	"Alan Shearer\n" \
+	"Ian Dumych\n" \
 	"Jimmy Shaka\n" \
 	"Michiel van Dijk\n" \
 	"\n"

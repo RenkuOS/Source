@@ -114,6 +114,8 @@ class StringSearchTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(IFindLast_CString_ValidOffset_Found);
 	CPPUNIT_TEST(IFindLast_CString_NegativeOffset_NotFound);
 	CPPUNIT_TEST(IFindLast_CString_ValidOffset_Found_2);
+	CPPUNIT_TEST(StartsWith_NegativeLength_ReturnsFalse);
+	CPPUNIT_TEST(EndsWith_NegativeLength_ReturnsFalse);
 	CPPUNIT_TEST_SUITE_END();
 
 public:
@@ -673,6 +675,37 @@ public:
 	{
 		BString string1("abc def ghi");
 		CPPUNIT_ASSERT_EQUAL(0, string1.IFindLast("abc", 4));
+	}
+
+	// The strings' malloc() blocks are exactly 4096 bytes, so with
+	// MALLOC_DEBUG=g (the guarded heap) reading past them faults.
+	void StartsWith_NegativeLength_ReturnsFalse()
+	{
+		BString string1(_PageSizedString());
+		BString string2(string1.String());
+		CPPUNIT_ASSERT(!string1.StartsWith(string2.String(), -1));
+		CPPUNIT_ASSERT(!string1.IStartsWith(string2.String(), -1));
+
+		BString string3("abc");
+		CPPUNIT_ASSERT(!string3.IStartsWith("abc", -1));
+	}
+
+	void EndsWith_NegativeLength_ReturnsFalse()
+	{
+		BString string1(_PageSizedString());
+		BString string2(string1.String());
+		CPPUNIT_ASSERT(!string1.EndsWith(string2.String(), -1));
+		CPPUNIT_ASSERT(!string1.IEndsWith(string2.String(), -1));
+	}
+
+private:
+	static BString _PageSizedString()
+	{
+		BString string;
+		char* buffer = string.LockBuffer(4087);
+		memset(buffer, 'a', 4087);
+		string.UnlockBuffer(4087);
+		return string;
 	}
 };
 

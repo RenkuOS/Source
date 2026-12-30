@@ -24,6 +24,7 @@
  */
 
 #ifndef BIF_5_0_D_H
+#define BIF_5_0_D_H
 
 #define mmINTERRUPT_CNTL                                                        0x151a
 #define mmINTERRUPT_CNTL2                                                       0x151b

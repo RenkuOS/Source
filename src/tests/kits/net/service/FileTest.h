@@ -23,6 +23,7 @@ public:
 						ServiceFileTest() {};
 
 			void		StopTest();
+			void		EncodedPathTest();
 
 	static	void		AddTests(BTestSuite& suite);
 };

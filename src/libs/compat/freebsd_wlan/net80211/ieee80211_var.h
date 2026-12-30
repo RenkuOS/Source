@@ -64,6 +64,9 @@
 #define	IEEE80211_BINTVAL_DEFAULT 100	/* default beacon interval (TU's) */
 
 #define	IEEE80211_BMISS_MAX	2	/* maximum consecutive bmiss allowed */
+#ifdef __HAIKU__
+#define	IEEE80211_BMISS_PROBERESP_MAX 3	/* max consecutive probe-only bmiss recoveries */
+#endif
 #define	IEEE80211_HWBMISS_DEFAULT 7	/* h/w bmiss threshold (beacons) */
 
 #define	IEEE80211_BGSCAN_INTVAL_MIN	15	/* min bg scan intvl (secs) */
@@ -464,6 +467,9 @@ struct ieee80211vap {
 
 	uint8_t			iv_bmissthreshold;
 	uint8_t			iv_bmiss_count;	/* current beacon miss count */
+#ifdef __HAIKU__
+	uint8_t			iv_bmiss_proberesp; /* consecutive probe-only bmiss recoveries */
+#endif
 	int			iv_bmiss_max;	/* max bmiss before scan */
 	uint16_t		iv_swbmiss_count;/* beacons in last period */
 	uint16_t		iv_swbmiss_period;/* s/w bmiss period */
@@ -619,7 +625,19 @@ struct ieee80211vap {
 	struct ieee80211_rx_histogram	*rx_histogram;
 	struct ieee80211_tx_histogram	*tx_histogram;
 
+#ifdef __HAIKU__
+	uint16_t		iv_scan_hint_freq;
+	uint16_t		iv_scan_hint_flags;
+#define	IEEE80211_SCAN_HINT_ACTIVE	0x0001	/* scan narrowed by the hint */
+#define	IEEE80211_SCAN_HINT_NOJOIN	0x0002	/* the hint added SCAN_NOJOIN */
+#define	IEEE80211_SCAN_HINT_ONCE	0x0004	/* the hint added SCAN_ONCE */
+	uint8_t			iv_scan_hint_ssid_len;
+	uint8_t			iv_scan_hint_pad[3];
+	uint8_t			iv_scan_hint_ssid[IEEE80211_NWID_LEN];
+	uint64_t		iv_spare[31];
+#else
 	uint64_t		iv_spare[36];
+#endif
 };
 MALLOC_DECLARE(M_80211_VAP);
 

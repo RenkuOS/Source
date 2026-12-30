@@ -21,6 +21,7 @@ public:
 
 private:
         static int32        _ListenThread(void* data);
+        static int32        _ClientThread(void* data);
         int32               _Run();
 
         thread_id           fThreadID;

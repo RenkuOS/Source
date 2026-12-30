@@ -1,5 +1,6 @@
 /*
  * Copyright 2013, 2018, Jérôme Duval, jerome.duval@gmail.com.
+ * Copyright 2026, Haiku, Inc. All rights reserved.
  * Distributed under the terms of the MIT License.
  */
 
@@ -15,124 +16,53 @@
 #include <drivers/ACPI.h>
 #include <drivers/bus/FDT.h>
 
-#include <debug.h>
+#include <cpu.h>
+#include <kernel.h>
 #include <AutoDeleterDrivers.h>
+#include <AutoDeleterOS.h>
 
 #include <acpi.h>
 
 #include <virtio.h>
 #include <virtio_defs.h>
-#include "VirtioDevice.h"
+
+
+//#define TRACE_VIRTIO
+#ifdef TRACE_VIRTIO
+#	define TRACE(x...) dprintf("\33[33mvirtio_mmio:\33[0m " x)
+#else
+#	define TRACE(x...) ;
+#endif
+#define TRACE_ALWAYS(x...)	dprintf("\33[33mvirtio_mmio:\33[0m " x)
+#define ERROR(x...)			dprintf("\33[33mvirtio_mmio:\33[0m " x)
+#define CALLED()			TRACE("CALLED %s\n", __PRETTY_FUNCTION__)
 
 
 #define VIRTIO_MMIO_DEVICE_MODULE_NAME "busses/virtio/virtio_mmio/driver_v1"
-#define VIRTIO_MMIO_CONTROLLER_TYPE_NAME "virtio MMIO controller"
+#define VIRTIO_MMIO_SIM_MODULE_NAME "busses/virtio/virtio_mmio/device/v1"
+
+#define VIRTIO_MMIO_VRING_ALIGN	4096
 
 
 device_manager_info* gDeviceManager;
+virtio_for_controller_interface* gVirtio;
 
 
-static const char *
-virtio_get_feature_name(uint64 feature)
-{
-	switch (feature) {
-		case VIRTIO_FEATURE_NOTIFY_ON_EMPTY:
-			return "notify on empty";
-		case VIRTIO_FEATURE_ANY_LAYOUT:
-			return "any layout";
-		case VIRTIO_FEATURE_RING_INDIRECT_DESC:
-			return "ring indirect";
-		case VIRTIO_FEATURE_RING_EVENT_IDX:
-			return "ring event index";
-		case VIRTIO_FEATURE_BAD_FEATURE:
-			return "bad feature";
-	}
-	return NULL;
-}
-
-
-static void
-virtio_dump_features(const char* title, uint64 features,
-	const char* (*get_feature_name)(uint64))
-{
-	char features_string[512] = "";
-	for (uint64 i = 0; i < 32; i++) {
-		uint64 feature = features & (1 << i);
-		if (feature == 0)
-			continue;
-		const char* name = virtio_get_feature_name(feature);
-		if (name == NULL && get_feature_name != NULL)
-			name = get_feature_name(feature);
-		if (name != NULL) {
-			strlcat(features_string, "[", sizeof(features_string));
-			strlcat(features_string, name, sizeof(features_string));
-			strlcat(features_string, "] ", sizeof(features_string));
-		}
-	}
-	TRACE("%s: %s\n", title, features_string);
-}
-
-
-//#pragma mark Device
-
-
-static float
-virtio_device_supports_device(device_node* parent)
-{
-	TRACE("supports_device(%p)\n", parent);
-
-	const char* name;
-	const char* bus;
-
-	status_t status = gDeviceManager->get_attr_string(parent,
-		B_DEVICE_PRETTY_NAME, &name, false);
-
-	if (status >= B_OK)
-		TRACE("  name: %s\n", name);
-
-	status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-
-	if (status < B_OK)
-		return -1.0f;
-
-	// detect virtio device from FDT
-	if (strcmp(bus, "fdt") == 0) {
-		const char* compatible;
-		status = gDeviceManager->get_attr_string(parent, "fdt/compatible",
-			&compatible, false);
-
-		if (status < B_OK)
-			return -1.0f;
-
-		if (strcmp(compatible, "virtio,mmio") != 0)
-			return 0.0f;
-
-		return 1.0f;
-	}
-
-	// detect virtio device from ACPI
-	if (strcmp(bus, "acpi") == 0) {
-		const char* hid;
-		status = gDeviceManager->get_attr_string(parent, "acpi/hid",
-			&hid, false);
-
-		if (status < B_OK)
-			return -1.0f;
-
-		if (strcmp(hid, "LNRO0005") != 0)
-			return 0.0f;
-
-		return 1.0f;
-	}
-
-	return 0.0f;
-}
+typedef struct {
+	virtio_sim sim;
+	device_node* node;
+	area_id regsArea;
+	volatile VirtioRegs* regs;
+	int32 irq;
+	bool modern;
+} virtio_mmio_sim_info;
 
 
 struct virtio_memory_range {
 	uint64 base;
 	uint64 length;
 };
+
 
 static acpi_status
 virtio_crs_find_address(acpi_resource *res, void *context)
@@ -160,258 +90,181 @@ virtio_crs_find_interrupt(acpi_resource *res, void *context)
 }
 
 
+/*!	Reads the register base, length and interrupt of a virtio-mmio device
+	from its parent FDT or ACPI device node.
+*/
 static status_t
-virtio_device_register_device(device_node* parent)
+virtio_mmio_get_resources(device_node* parent, uint64& regs, uint64& regsLen,
+	uint64& interrupt)
 {
-	TRACE("register_device(%p)\n", parent);
-
 	const char* bus;
-
-	status_t status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS, &bus, false);
-
+	status_t status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS,
+		&bus, false);
 	if (status < B_OK)
-		return -1.0f;
+		return status;
 
-	uint64 regs = 0;
-	uint64 regsLen = 0;
-
-	// initialize virtio device from FDT
 	if (strcmp(bus, "fdt") == 0) {
-		fdt_device_module_info *parentModule;
+		fdt_device_module_info* parentModule;
 		fdt_device* parentDev;
-		if (gDeviceManager->get_driver(parent, (driver_module_info**)&parentModule,
-				(void**)&parentDev)) {
-			ERROR("can't get parent node driver");
+		if (gDeviceManager->get_driver(parent,
+				(driver_module_info**)&parentModule, (void**)&parentDev) != B_OK) {
+			ERROR("can't get parent node driver\n");
 			return B_ERROR;
 		}
 
 		if (!parentModule->get_reg(parentDev, 0, &regs, &regsLen)) {
-			ERROR("no regs");
+			ERROR("no regs\n");
 			return B_ERROR;
-		}
-	}
-
-	// initialize virtio device from ACPI
-	if (strcmp(bus, "acpi") == 0) {
-		acpi_device_module_info *parentModule;
-		acpi_device parentDev;
-		if (gDeviceManager->get_driver(parent, (driver_module_info**)&parentModule,
-				(void**)&parentDev)) {
-			ERROR("can't get parent node driver");
-			return B_ERROR;
-		}
-
-		virtio_memory_range range = { 0, 0 };
-		parentModule->walk_resources(parentDev, (char *)"_CRS",
-			virtio_crs_find_address, &range);
-		regs = range.base;
-		regsLen = range.length;
-	}
-
-	VirtioRegs *volatile mappedRegs;
-	AreaDeleter fRegsArea(map_physical_memory("Virtio MMIO", regs, regsLen,
-		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
-		(void **)&mappedRegs));
-
-	if (!fRegsArea.IsSet()) {
-		ERROR("cant't map regs");
-		return B_ERROR;
-	}
-
-	if (mappedRegs->signature != kVirtioSignature) {
-		ERROR("bad signature: 0x%08" B_PRIx32 ", should be 0x%08" B_PRIx32 "\n",
-			mappedRegs->signature, (uint32)kVirtioSignature);
-		return B_ERROR;
-	}
-
-	TRACE("  version: 0x%08" B_PRIx32 "\n",   mappedRegs->version);
-	TRACE("  deviceId: 0x%08" B_PRIx32 "\n",  mappedRegs->deviceId);
-	TRACE("  vendorId: 0x%08" B_PRIx32 "\n",  mappedRegs->vendorId);
-
-	device_attr attrs[] = {
-		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE, {.string = "Virtio MMIO"} },
-		{ B_DEVICE_BUS,         B_STRING_TYPE, {.string = "virtio"} },
-		{ "virtio/version",     B_UINT32_TYPE, {.ui32 = mappedRegs->version} },
-		{ "virtio/device_id",   B_UINT32_TYPE, {.ui32 = mappedRegs->deviceId} },
-		{ "virtio/type",        B_UINT16_TYPE, {.ui16 = (uint16)mappedRegs->deviceId} },
-		{ "virtio/vendor_id",   B_UINT32_TYPE, {.ui32 = mappedRegs->vendorId} },
-		{ NULL }
-	};
-
-	return gDeviceManager->register_node(parent, VIRTIO_MMIO_DEVICE_MODULE_NAME,
-		attrs, NULL, NULL);
-}
-
-
-static status_t
-virtio_device_init_device(device_node* node, void** cookie)
-{
-	TRACE("init_device(%p)\n", node);
-
-	DeviceNodePutter<&gDeviceManager>
-		parent(gDeviceManager->get_parent_node(node));
-
-	const char* bus;
-
-	status_t status = gDeviceManager->get_attr_string(parent.Get(), B_DEVICE_BUS, &bus, false);
-
-	if (status < B_OK)
-		return -1.0f;
-
-	uint64 regs = 0;
-	uint64 regsLen = 0;
-	uint64 interrupt = 0;
-
-	// initialize virtio device from FDT
-	if (strcmp(bus, "fdt") == 0) {
-		fdt_device_module_info *parentModule;
-		fdt_device* parentDev;
-		if (gDeviceManager->get_driver(parent.Get(),
-				(driver_module_info**)&parentModule, (void**)&parentDev))
-			panic("can't get parent node driver");
-
-		TRACE("  bus: %p\n", parentModule->get_bus(parentDev));
-		TRACE("  compatible: %s\n", (const char*)parentModule->get_prop(parentDev,
-			"compatible", NULL));
-
-		for (uint32 i = 0; parentModule->get_reg(parentDev, i, &regs, &regsLen);
-				i++) {
-			TRACE("  reg[%" B_PRIu32 "]: (0x%" B_PRIx64 ", 0x%" B_PRIx64 ")\n",
-				i, regs, regsLen);
 		}
 
 		device_node* interruptController;
-		for (uint32 i = 0; parentModule->get_interrupt(parentDev,
-				i, &interruptController, &interrupt); i++) {
-
-			const char* name;
-			if (interruptController == NULL
-				|| gDeviceManager->get_attr_string(interruptController, "fdt/name",
-					&name, false) < B_OK) {
-				name = NULL;
-			}
-
-			TRACE("  interrupt[%" B_PRIu32 "]: ('%s', 0x%" B_PRIx64 ")\n", i,
-				name, interrupt);
-		}
-
-		if (!parentModule->get_reg(parentDev, 0, &regs, &regsLen)) {
-			TRACE("  no regs\n");
-			return B_ERROR;
-		}
-
 		if (!parentModule->get_interrupt(parentDev, 0, &interruptController,
 				&interrupt)) {
-			TRACE("  no interrupts\n");
+			ERROR("no interrupts\n");
 			return B_ERROR;
 		}
+
+		return B_OK;
 	}
 
-	// initialize virtio device from ACPI
 	if (strcmp(bus, "acpi") == 0) {
-		acpi_device_module_info *parentModule;
+		acpi_device_module_info* parentModule;
 		acpi_device parentDev;
-		if (gDeviceManager->get_driver(parent.Get(), (driver_module_info**)&parentModule,
-				(void**)&parentDev)) {
-			ERROR("can't get parent node driver");
+		if (gDeviceManager->get_driver(parent,
+				(driver_module_info**)&parentModule, (void**)&parentDev) != B_OK) {
+			ERROR("can't get parent node driver\n");
 			return B_ERROR;
 		}
 
 		virtio_memory_range range = { 0, 0 };
-		parentModule->walk_resources(parentDev, (char *)"_CRS",
+		parentModule->walk_resources(parentDev, (char*)"_CRS",
 			virtio_crs_find_address, &range);
 		regs = range.base;
 		regsLen = range.length;
 
-		parentModule->walk_resources(parentDev, (char *)"_CRS",
+		interrupt = 0;
+		parentModule->walk_resources(parentDev, (char*)"_CRS",
 			virtio_crs_find_interrupt, &interrupt);
 
-		TRACE("  regs: (0x%" B_PRIx64 ", 0x%" B_PRIx64 ")\n",
-			regs, regsLen);
-		TRACE("  interrupt: 0x%" B_PRIx64 "\n",
-			interrupt);
+		if (regs == 0 || regsLen == 0) {
+			ERROR("no memory resource\n");
+			return B_ERROR;
+		}
+		if (interrupt == 0) {
+			ERROR("no interrupt resource\n");
+			return B_ERROR;
+		}
+
+		return B_OK;
 	}
 
-	ObjectDeleter<VirtioDevice> dev(new(std::nothrow) VirtioDevice());
-	if (!dev.IsSet())
-		return B_NO_MEMORY;
-
-	status_t res = dev->Init(regs, regsLen, interrupt, 1);
-	if (res < B_OK)
-		return res;
-
-	*cookie = dev.Detach();
-	return B_OK;
-}
-
-
-static void
-virtio_device_uninit_device(void* cookie)
-{
-	TRACE("uninit_device(%p)\n", cookie);
-	ObjectDeleter<VirtioDevice> dev((VirtioDevice*)cookie);
-}
-
-
-static status_t
-virtio_device_register_child_devices(void* cookie)
-{
-	TRACE("register_child_devices(%p)\n", cookie);
-	return B_OK;
-}
-
-
-//#pragma mark driver API
-
-
-static status_t
-virtio_device_negotiate_features(virtio_device cookie, uint64 supported,
-	uint64* negotiated, const char* (*get_feature_name)(uint64))
-{
-	TRACE("virtio_device_negotiate_features(%p)\n", cookie);
-	VirtioDevice* dev = (VirtioDevice*)cookie;
-
-	dev->fRegs->status |= kVirtioConfigSAcknowledge;
-	dev->fRegs->status |= kVirtioConfigSDriver;
-
-	uint64 features = dev->fRegs->deviceFeatures;
-	virtio_dump_features("read features", features, get_feature_name);
-	features &= supported;
-
-	// filter our own features
-	features &= (VIRTIO_FEATURE_TRANSPORT_MASK
-		| VIRTIO_FEATURE_RING_INDIRECT_DESC | VIRTIO_FEATURE_RING_EVENT_IDX);
-	*negotiated = features;
-
-	virtio_dump_features("negotiated features", features, get_feature_name);
-
-	dev->fRegs->driverFeatures = features;
-	dev->fRegs->status |= kVirtioConfigSFeaturesOk;
-	dev->fRegs->status |= kVirtioConfigSDriverOk;
-	dev->fRegs->guestPageSize = B_PAGE_SIZE;
-
-	return B_OK;
-}
-
-
-static status_t
-virtio_device_clear_feature(virtio_device cookie, uint64 feature)
-{
-	panic("not implemented");
 	return B_ERROR;
 }
 
 
-static status_t
-virtio_device_read_device_config(virtio_device cookie, uint8 offset,
-	void* buffer, size_t bufferSize)
-{
-	TRACE("virtio_device_read_device_config(%p, %d, %" B_PRIuSIZE ")\n", cookie,
-		offset, bufferSize);
-	VirtioDevice* dev = (VirtioDevice*)cookie;
+//	#pragma mark - virtio_sim_interface
 
-	// TODO: check ARM support, ARM seems support only 32 bit aligned MMIO access.
-	vuint8* src = &dev->fRegs->config[offset];
+
+static int32
+virtio_mmio_interrupt(void* data)
+{
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)data;
+
+	uint32 status = bus->regs->interruptStatus;
+	if (status == 0)
+		return B_UNHANDLED_INTERRUPT;
+
+	bus->regs->interruptAck = status;
+
+	if ((status & kVirtioIntQueue) != 0)
+		gVirtio->queue_interrupt_handler(bus->sim, INT16_MAX);
+
+	if ((status & kVirtioIntConfig) != 0)
+		gVirtio->config_interrupt_handler(bus->sim);
+
+	return B_HANDLED_INTERRUPT;
+}
+
+
+static void
+set_sim(void* cookie, virtio_sim sim)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+	bus->sim = sim;
+}
+
+
+static status_t
+read_host_features(void* cookie, uint64* features)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+
+	if (bus->modern) {
+		bus->regs->deviceFeaturesSel = 0;
+		*features = bus->regs->deviceFeatures;
+		bus->regs->deviceFeaturesSel = 1;
+		*features |= ((uint64)bus->regs->deviceFeatures << 32);
+		TRACE("read_host_features() %#" B_PRIx64 "\n", *features);
+	} else {
+		*features = bus->regs->deviceFeatures;
+	}
+	return B_OK;
+}
+
+
+static status_t
+write_guest_features(void* cookie, uint64 features)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+
+	if (bus->modern) {
+		bus->regs->driverFeaturesSel = 0;
+		bus->regs->driverFeatures = (uint32)features;
+		bus->regs->driverFeaturesSel = 1;
+		bus->regs->driverFeatures = (uint32)(features >> 32);
+	} else {
+		bus->regs->driverFeatures = (uint32)features;
+	}
+	return B_OK;
+}
+
+
+static uint8
+get_status(void* cookie)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+	return bus->regs->status;
+}
+
+
+static void
+set_status(void* cookie, uint8 status)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+
+	if (status == 0) {
+		bus->regs->status = 0;
+		while (bus->regs->status != 0)
+			cpu_pause();
+	} else {
+		bus->regs->status = status | bus->regs->status;
+	}
+}
+
+
+static status_t
+read_device_config(void* cookie, uint8 offset, void* buffer,
+	size_t bufferSize)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+
+	vuint8* src = &bus->regs->config[offset];
 	uint8* dst = (uint8*)buffer;
 	while (bufferSize > 0) {
 		uint8 size = 4;
@@ -434,16 +287,14 @@ virtio_device_read_device_config(virtio_device cookie, uint8 offset,
 
 
 static status_t
-virtio_device_write_device_config(virtio_device cookie, uint8 offset,
-	const void* buffer, size_t bufferSize)
+write_device_config(void* cookie, uint8 offset, const void* buffer,
+	size_t bufferSize)
 {
-	TRACE("virtio_device_write_device_config(%p, %d, %" B_PRIuSIZE ")\n",
-		cookie, offset, bufferSize);
-	VirtioDevice* dev = (VirtioDevice*)cookie;
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
 
-	// See virtio_device_read_device_config
-	uint8* src = (uint8*)buffer;
-	vuint8* dst = &dev->fRegs->config[offset];
+	const uint8* src = (const uint8*)buffer;
+	vuint8* dst = &bus->regs->config[offset];
 	while (bufferSize > 0) {
 		uint8 size = 4;
 		if (bufferSize == 1) {
@@ -464,220 +315,395 @@ virtio_device_write_device_config(virtio_device cookie, uint8 offset,
 }
 
 
-static status_t
-virtio_device_alloc_queues(virtio_device cookie, size_t count,
-	virtio_queue* queues, uint16* requestedSizes)
+static uint16
+get_queue_ring_size(void* cookie, uint16 queue)
 {
-	TRACE("virtio_device_alloc_queues(%p, %" B_PRIuSIZE ")\n", cookie, count);
-	VirtioDevice* dev = (VirtioDevice*)cookie;
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
 
-	ArrayDeleter<ObjectDeleter<VirtioQueue> > newQueues(new(std::nothrow)
-		ObjectDeleter<VirtioQueue>[count]);
+	bus->regs->queueSel = queue;
+	return bus->regs->queueNumMax;
+}
 
-	if (!newQueues.IsSet())
-		return B_NO_MEMORY;
 
-	for (size_t i = 0; i < count; i++) {
-		newQueues[i].SetTo(new(std::nothrow) VirtioQueue(dev, i));
+static status_t
+setup_queue(void* cookie, uint16 queue, uint16 ringSize, phys_addr_t phy,
+	phys_addr_t phyAvail, phys_addr_t phyUsed)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
 
-		if (!newQueues[i].IsSet())
-			return B_NO_MEMORY;
-
-		status_t res = newQueues[i]->Init(
-			requestedSizes != NULL ? requestedSizes[i] : 0);
-		if (res < B_OK)
-			return res;
+	bus->regs->queueSel = queue;
+	uint32 queueNumMax = bus->regs->queueNumMax;
+	if (queueNumMax == 0) {
+		ERROR("setup_queue() queue %u does not exist\n", queue);
+		return B_BAD_VALUE;
+	}
+	if (ringSize == 0 || (ringSize & (ringSize - 1)) != 0
+			|| ringSize > queueNumMax) {
+		ERROR("setup_queue() invalid ring size %u for queue %u (maximum %u)\n",
+			ringSize, queue, (uint32)queueNumMax);
+		return B_BAD_VALUE;
 	}
 
-	dev->fQueueCnt = count;
-	dev->fQueues.SetTo(newQueues.Detach());
+	if (bus->modern) {
+		bus->regs->queueNum = ringSize;
+		bus->regs->queueDescLow = (uint32)phy;
+		bus->regs->queueDescHi = (uint32)(phy >> 32);
+		bus->regs->queueAvailLow = (uint32)phyAvail;
+		bus->regs->queueAvailHi = (uint32)(phyAvail >> 32);
+		bus->regs->queueUsedLow = (uint32)phyUsed;
+		bus->regs->queueUsedHi = (uint32)(phyUsed >> 32);
+		bus->regs->queueReady = 1;
+	} else {
+		// The legacy transport uses a single contiguous ring layout. The
+		// bus manager lays the rings out with VIRTIO_MMIO_VRING_ALIGN,
+		// matching the alignment programmed here.
+		bus->regs->queueNum = ringSize;
+		bus->regs->queueAlign = VIRTIO_MMIO_VRING_ALIGN;
+		bus->regs->queuePfn = (uint32)(phy / VIRTIO_MMIO_VRING_ALIGN);
+	}
 
-	for (size_t i = 0; i < count; i++)
-		queues[i] = dev->fQueues[i].Get();
+	return B_OK;
+}
 
+
+static status_t
+setup_interrupt(void* cookie, uint16 queueCount)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+
+	status_t status = install_io_interrupt_handler(bus->irq,
+		virtio_mmio_interrupt, bus, 0);
+	if (status != B_OK) {
+		ERROR("can't install interrupt handler\n");
+		return status;
+	}
+
+	TRACE("setup_interrupt() installed interrupt handler on irq %" B_PRId32
+		"\n", bus->irq);
+	return B_OK;
+}
+
+
+static status_t
+free_interrupt(void* cookie)
+{
+	CALLED();
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
+
+	remove_io_interrupt_handler(bus->irq, virtio_mmio_interrupt, bus);
 	return B_OK;
 }
 
 
 static void
-virtio_device_free_queues(virtio_device cookie)
+notify_queue(void* cookie, uint16 queue)
 {
-	TRACE("virtio_device_free_queues(%p)\n", cookie);
-	VirtioDevice* dev = (VirtioDevice*)cookie;
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)cookie;
 
-	dev->fQueues.Unset();
-	dev->fQueueCnt = 0;
+	memory_write_barrier();
+	bus->regs->queueNotify = queue;
 }
 
 
-static status_t
-virtio_device_setup_interrupt(virtio_device cookie,
-	virtio_intr_func config_handler, void* driverCookie)
-{
-	VirtioDevice* dev = (VirtioDevice*)cookie;
-	TRACE("virtio_device_setup_interrupt(%p, %#" B_PRIxADDR ")\n", dev,
-		(addr_t)config_handler);
-
-	dev->fConfigHandler = config_handler;
-	dev->fConfigHandlerCookie = driverCookie;
-	dev->fConfigHandlerRef.SetTo((config_handler == NULL)
-		? NULL : &dev->fIrqHandler);
-
-	return B_OK;
-}
+//	#pragma mark - driver module
 
 
 static status_t
-virtio_device_free_interrupts(virtio_device cookie)
+init_bus(device_node* node, void** bus_cookie)
 {
-	VirtioDevice* dev = (VirtioDevice*)cookie;
-	TRACE("virtio_device_free_interrupts(%p)\n", dev);
+	CALLED();
 
-	for (int32 i = 0; i < dev->fQueueCnt; i++) {
-		VirtioQueue* queue = dev->fQueues[i].Get();
-		queue->fQueueHandler = NULL;
-		queue->fQueueHandlerCookie = NULL;
-		queue->fQueueHandlerRef.Unset();
+	device_node* parent = gDeviceManager->get_parent_node(node);
+	device_node* busParent = gDeviceManager->get_parent_node(parent);
+	gDeviceManager->put_node(parent);
+
+	uint64 regs = 0;
+	uint64 regsLen = 0;
+	uint64 interrupt = 0;
+	status_t status = virtio_mmio_get_resources(busParent, regs, regsLen,
+		interrupt);
+	gDeviceManager->put_node(busParent);
+	if (status != B_OK)
+		return status;
+
+	if (regsLen < sizeof(VirtioRegs) - sizeof(((VirtioRegs*)NULL)->config)) {
+		ERROR("register range too small: %#" B_PRIx64 "\n", regsLen);
+		return B_ERROR;
 	}
 
-	dev->fConfigHandler = NULL;
-	dev->fConfigHandlerCookie = NULL;
-	dev->fConfigHandlerRef.Unset();
+	virtio_mmio_sim_info* bus = new(std::nothrow) virtio_mmio_sim_info;
+	if (bus == NULL)
+		return B_NO_MEMORY;
+	memset(bus, 0, sizeof(virtio_mmio_sim_info));
 
+	ObjectDeleter<virtio_mmio_sim_info> busDeleter(bus);
+
+	bus->node = node;
+	bus->irq = (int32)interrupt;
+	AreaDeleter regsArea(map_physical_memory("Virtio MMIO", regs, regsLen,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		(void**)&bus->regs));
+	if (!regsArea.IsSet()) {
+		ERROR("can't map registers\n");
+		return regsArea.Get();
+	}
+	bus->regsArea = regsArea.Get();
+
+	if (bus->regs->signature != kVirtioSignature) {
+		ERROR("bad signature: %#08" B_PRIx32 ", should be %#08" B_PRIx32 "\n",
+			bus->regs->signature, (uint32)kVirtioSignature);
+		return B_ERROR;
+	}
+
+	if (bus->regs->version == 2) {
+		bus->modern = true;
+	} else if (bus->regs->version == 1) {
+		bus->modern = false;
+	} else {
+		ERROR("unsupported virtio mmio version %" B_PRIu32 "\n",
+			bus->regs->version);
+		return B_ERROR;
+	}
+
+	set_status(bus, VIRTIO_CONFIG_STATUS_RESET);
+	set_status(bus, VIRTIO_CONFIG_STATUS_ACK);
+
+	if (!bus->modern) {
+		// legacy only register, must be written before the queues are set up
+		bus->regs->guestPageSize = VIRTIO_MMIO_VRING_ALIGN;
+	}
+
+	TRACE("init_bus() %p node %p\n", bus, node);
+
+	regsArea.Detach();
+	busDeleter.Detach();
+	*bus_cookie = bus;
+	return B_OK;
+}
+
+
+static void
+uninit_bus(void* bus_cookie)
+{
+	virtio_mmio_sim_info* bus = (virtio_mmio_sim_info*)bus_cookie;
+
+	set_status(bus, VIRTIO_CONFIG_STATUS_RESET);
+
+	delete_area(bus->regsArea);
+	delete bus;
+}
+
+
+static void
+bus_removed(void* bus_cookie)
+{
+}
+
+
+//	#pragma mark - device module
+
+
+static status_t
+register_child_devices(void* cookie)
+{
+	CALLED();
+	device_node* node = (device_node*)cookie;
+	device_node* parent = gDeviceManager->get_parent_node(node);
+
+	uint64 regs = 0;
+	uint64 regsLen = 0;
+	uint64 interrupt = 0;
+	status_t status = virtio_mmio_get_resources(parent, regs, regsLen,
+		interrupt);
+	gDeviceManager->put_node(parent);
+	if (status != B_OK)
+		return status;
+
+	// probe the device registers for the device type and transport version
+	volatile VirtioRegs* mappedRegs;
+	AreaDeleter regsArea(map_physical_memory("Virtio MMIO", regs, regsLen,
+		B_ANY_KERNEL_ADDRESS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA,
+		(void**)&mappedRegs));
+	if (!regsArea.IsSet()) {
+		ERROR("can't map registers\n");
+		return B_ERROR;
+	}
+
+	if (regsLen < 16) {
+		ERROR("register range too small: %#" B_PRIx64 "\n", regsLen);
+		return B_ERROR;
+	}
+
+	if (mappedRegs->signature != kVirtioSignature) {
+		ERROR("bad signature: %#08" B_PRIx32 ", should be %#08" B_PRIx32 "\n",
+			mappedRegs->signature, (uint32)kVirtioSignature);
+		return B_ERROR;
+	}
+
+	uint16 virtioDeviceId = (uint16)mappedRegs->deviceId;
+	if (virtioDeviceId == 0) {
+		TRACE("ignoring placeholder device\n");
+		return B_OK;
+	}
+	uint8 virtioVersion = mappedRegs->version >= 2 ? 1 : 0;
+
+	TRACE("  version: %#08" B_PRIx32 "\n", mappedRegs->version);
+	TRACE("  deviceId: %#08" B_PRIx32 "\n", mappedRegs->deviceId);
+	TRACE("  vendorId: %#08" B_PRIx32 "\n", mappedRegs->vendorId);
+
+	char prettyName[25];
+	sprintf(prettyName, "Virtio Device %" B_PRIu16, virtioDeviceId);
+
+	device_attr attrs[] = {
+		// properties of this controller for virtio bus manager
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE,
+			{ .string = prettyName }},
+		{ B_DEVICE_FIXED_CHILD, B_STRING_TYPE,
+			{ .string = VIRTIO_FOR_CONTROLLER_MODULE_NAME }},
+
+		// private data to identify the device
+		{ VIRTIO_DEVICE_TYPE_ITEM, B_UINT16_TYPE,
+			{ .ui16 = virtioDeviceId }},
+		{ VIRTIO_VRING_ALIGNMENT_ITEM, B_UINT16_TYPE,
+			{ .ui16 = VIRTIO_MMIO_VRING_ALIGN }},
+		{ VIRTIO_VERSION_ITEM, B_UINT8_TYPE,
+			{ .ui8 = virtioVersion }},
+		{ NULL }
+	};
+
+	return gDeviceManager->register_node(node, VIRTIO_MMIO_SIM_MODULE_NAME,
+		attrs, NULL, &node);
+}
+
+
+static status_t
+init_device(device_node* node, void** device_cookie)
+{
+	CALLED();
+	*device_cookie = node;
 	return B_OK;
 }
 
 
 static status_t
-virtio_device_queue_setup_interrupt(virtio_queue aQueue,
-	virtio_callback_func handler, void* cookie)
+register_device(device_node* parent)
 {
-	TRACE("virtio_device_queue_setup_interrupt(%p, %p)\n", aQueue, handler);
+	device_attr attrs[] = {
+		{ B_DEVICE_PRETTY_NAME, B_STRING_TYPE, { .string = "Virtio MMIO" } },
+		{ NULL }
+	};
 
-	VirtioQueue* queue = (VirtioQueue*)aQueue;
-	VirtioDevice* dev = queue->fDev;
-
-	queue->fQueueHandler = handler;
-	queue->fQueueHandlerCookie = cookie;
-	queue->fQueueHandlerRef.SetTo((handler == NULL) ? NULL : &dev->fIrqHandler);
-
-	return B_OK;
+	return gDeviceManager->register_node(parent, VIRTIO_MMIO_DEVICE_MODULE_NAME,
+		attrs, NULL, NULL);
 }
 
 
-static status_t
-virtio_device_queue_request_v(virtio_queue aQueue,
-	const physical_entry* vector,
-	size_t readVectorCount, size_t writtenVectorCount,
-	void* cookie)
+static float
+supports_device(device_node* parent)
 {
-	// TRACE("virtio_device_queue_request_v(%p, %" B_PRIuSIZE ", %" B_PRIuSIZE
-	//	", %p)\n", aQueue, readVectorCount, writtenVectorCount, cookie);
-	VirtioQueue* queue = (VirtioQueue*)aQueue;
+	CALLED();
+	const char* bus;
+	status_t status = gDeviceManager->get_attr_string(parent, B_DEVICE_BUS,
+		&bus, false);
+	if (status < B_OK)
+		return -1.0f;
 
-	return queue->Enqueue(vector, readVectorCount, writtenVectorCount, cookie);
+	// detect virtio device from FDT
+	if (strcmp(bus, "fdt") == 0) {
+		const char* compatible;
+		status = gDeviceManager->get_attr_string(parent, "fdt/compatible",
+			&compatible, false);
+		if (status < B_OK)
+			return -1.0f;
+
+		if (strcmp(compatible, "virtio,mmio") != 0)
+			return 0.0f;
+
+		return 0.8f;
+	}
+
+	// detect virtio device from ACPI
+	if (strcmp(bus, "acpi") == 0) {
+		const char* hid;
+		status = gDeviceManager->get_attr_string(parent, "acpi/hid", &hid,
+			false);
+		if (status < B_OK)
+			return -1.0f;
+
+		if (strcmp(hid, "LNRO0005") != 0)
+			return 0.0f;
+
+		return 0.8f;
+	}
+
+	return 0.0f;
 }
 
 
-static status_t
-virtio_device_queue_request(virtio_queue aQueue,
-	const physical_entry* readEntry,
-	const physical_entry* writtenEntry, void* cookie)
-{
-	VirtioQueue* queue = (VirtioQueue*)aQueue;
-
-	physical_entry vector[2];
-	physical_entry* vectorEnd = vector;
-
-	if (readEntry != NULL)
-		*vectorEnd++ = *readEntry;
-
-	if (writtenEntry != NULL)
-		*vectorEnd++ = *writtenEntry;
-
-	return queue->Enqueue(vector, (readEntry != NULL) ? 1 : 0,
-		(writtenEntry != NULL) ? 1 : 0, cookie);
-}
-
-
-static bool
-virtio_device_queue_is_full(virtio_queue queue)
-{
-	panic("not implemented");
-	return false;
-}
-
-
-static bool
-virtio_device_queue_is_empty(virtio_queue aQueue)
-{
-	VirtioQueue *queue = (VirtioQueue *)aQueue;
-	return queue->fUsed->idx == queue->fLastUsed;
-}
-
-
-static uint16
-virtio_device_queue_size(virtio_queue aQueue)
-{
-	VirtioQueue *queue = (VirtioQueue *)aQueue;
-	return (uint16)queue->fQueueLen;
-}
-
-
-static bool
-virtio_device_queue_dequeue(virtio_queue aQueue, void** _cookie,
-	uint32* _usedLength)
-{
-	// TRACE("virtio_device_queue_dequeue(%p)\n", aQueue);
-	VirtioQueue* queue = (VirtioQueue*)aQueue;
-	return queue->Dequeue(_cookie, _usedLength);
-}
-
-
-//#pragma mark -
+//	#pragma mark -
 
 
 module_dependency module_dependencies[] = {
+	{ VIRTIO_FOR_CONTROLLER_MODULE_NAME, (module_info**)&gVirtio },
 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info**)&gDeviceManager },
 	{ NULL }
 };
 
 
-static virtio_device_interface sVirtioDevice = {
+static virtio_sim_interface gVirtioMMIOSimModule = {
 	{
 		{
-			VIRTIO_MMIO_DEVICE_MODULE_NAME,
+			VIRTIO_MMIO_SIM_MODULE_NAME,
 			0,
 			NULL
 		},
 
-		virtio_device_supports_device,
-		virtio_device_register_device,
-		virtio_device_init_device,
-		virtio_device_uninit_device,
-		virtio_device_register_child_devices,
+		NULL,	// supports device
+		NULL,	// register device
+		init_bus,
+		uninit_bus,
+		NULL,	// register child devices
 		NULL,	// rescan
-		NULL,	// device removed
+		bus_removed,
 	},
-	virtio_device_negotiate_features,
-	virtio_device_clear_feature,
-	virtio_device_read_device_config,
-	virtio_device_write_device_config,
-	virtio_device_alloc_queues,
-	virtio_device_free_queues,
-	virtio_device_setup_interrupt,
-	virtio_device_free_interrupts,
-	virtio_device_queue_setup_interrupt,
-	virtio_device_queue_request,
-	virtio_device_queue_request_v,
-	virtio_device_queue_is_full,
-	virtio_device_queue_is_empty,
-	virtio_device_queue_size,
-	virtio_device_queue_dequeue,
+
+	set_sim,
+	read_host_features,
+	write_guest_features,
+	get_status,
+	set_status,
+	read_device_config,
+	write_device_config,
+	get_queue_ring_size,
+	setup_queue,
+	setup_interrupt,
+	free_interrupt,
+	notify_queue
+};
+
+
+static driver_module_info sVirtioMMIODeviceModule = {
+	{
+		VIRTIO_MMIO_DEVICE_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	supports_device,
+	register_device,
+	init_device,
+	NULL,	// uninit
+	register_child_devices,
+	NULL,	// rescan
+	NULL,	// device removed
 };
 
 
 module_info* modules[] = {
-	(module_info* )&sVirtioDevice,
+	(module_info*)&sVirtioMMIODeviceModule,
+	(module_info*)&gVirtioMMIOSimModule,
 	NULL
 };

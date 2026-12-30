@@ -6,44 +6,20 @@ UseBuildFeatureHeaders icu ;
 
 AddSubDirSupportedPlatforms libbe_test ;
 
+# for the plaintext catalog add-on used by PlainTextCatalogTest
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons locale catalogs plaintext ] ;
+
 # Pseudo target to build all locale kit tests
 NotFile LocaleKitTests ;
 Depends LocaleKitTests
 	:
-	catalogSpeed
-	catalogTest
-	catalogTestAddOn
-	collatorSpeed
-	collatorTest
-	ICUTest
-	localekittest.so
+	liblocaletest.so
 	;
 
-rule LocaleTest
-{
-	# LocaleTest <sources> ;
-	local sources = $(1) ;
-	local name = $(sources[1]:B) ;
-	Application $(name) : $(sources) : be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
-}
-
-LocaleTest catalogSpeed.cpp ;
-LocaleTest catalogTest.cpp ;
-LocaleTest collatorSpeed.cpp ;
-LocaleTest collatorTest.cpp ;
-
-Includes [ FGristFiles ICUTest.cpp ] : [ BuildFeatureAttribute icu : headers ] ;
+Includes [ FGristFiles RelativeDateTimeFormatTest.cpp ]
+	: [ BuildFeatureAttribute icu : headers ] ;
 	# Dependency needed to trigger downloading/unzipping the package before
 	# compiling the files.
-
-Application ICUTest :
-	ICUTest.cpp :
-	be [ TargetLibsupc++ ] [ BuildFeatureAttribute icu : libraries ] ;
-
-Addon catalogTestAddOn
-	: catalogTestAddOn.cpp
-	: be
-	;
 
 UnitTestLib liblocaletest.so :
 	LocaleKitTestAddon.cpp
@@ -51,15 +27,22 @@ UnitTestLib liblocaletest.so :
 	CollatorTest.cpp
 	DateFormatTest.cpp 
 	DateTimeFormatTest.cpp
+	DefaultCatalogTest.cpp
 	DurationFormatTest.cpp
+	LanguageIconTest.cpp
 	LanguageTest.cpp
+	LocaleTest.cpp
 	NumberFormatTest.cpp
+	PlainTextCatalogTest.cpp
 	RelativeDateTimeFormatTest.cpp
 	StringFormatTest.cpp
 	TimeFormatTest.cpp
+	TimeZoneTest.cpp
 	UnicodeCharTest.cpp
 
-	: be [ TargetLibstdc++ ]
+	Catalog.cpp
+
+	: be [ TargetLibstdc++ ] [ BuildFeatureAttribute icu : libraries ]
 	;
 
 # SubInclude HAIKU_TOP src tests kits locale number_format ;

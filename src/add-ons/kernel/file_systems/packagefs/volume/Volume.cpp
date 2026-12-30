@@ -810,6 +810,10 @@ Volume::_AddInitialPackages()
 					break;
 				_RemovePackageContent(activePackage, NULL, false);
 			}
+
+			// None of the packages is in the node tree anymore. Forget them, so
+			// that the destructor doesn't try to remove their content again.
+			_RemoveAllPackages();
 			RETURN_ERROR(error);
 		}
 	}
@@ -1120,7 +1124,8 @@ Volume::_AddPackageContentRootNode(Package* package,
 
 /*!	Recursively iterates through the descendents of the given package root node
 	and removes all package nodes from the node tree in post-order, until
-	encountering \a endPackageNode (if non-null).
+	encountering \a endPackageNode (if non-null), the node that could not be
+	added. Its ancestors are removed as well.
 	Due to limited kernel stack space we avoid deep recursive function calls
 	and rather use the package node stack implied by the tree.
 */
@@ -1136,10 +1141,18 @@ Volume::_RemovePackageContentRootNode(Package* package,
 
 	do {
 		if (packageNode == endPackageNode) {
-			// unlock all directories
-			while (directory != NULL) {
+			// The end node itself hasn't been added, but its ancestors have.
+			// Remove them on the way up, unlocking all directories.
+			while (true) {
+				packageNode = packageNode->Parent();
 				directory->WriteUnlock();
 				directory = directory->GetParentUnchecked();
+					// the parent is still locked, so this is safe
+				if (packageNode == NULL)
+					break;
+
+				_RemovePackageNode(directory, packageNode,
+					directory->FindChild(packageNode->Name()), notify);
 			}
 			break;
 		}
@@ -1462,9 +1475,9 @@ Volume::_RemoveNodeAndVNode(Node* node)
 		parent = node->GetParentUnchecked();
 
 	// Remove the node from its parent and the volume. This makes the node
-	// inaccessible via the get_vnode() and lookup() hooks, and (if this
-	// is not a directory) prevents any future accesses, since regular Nodes
-	// do not have a lock of their own.
+	// inaccessible via the get_vnode() and lookup() hooks. If this is not a
+	// directory, a vnode the VFS still has reads it without a lock from now
+	// on (lock_directory_for_node()): its package node is final.
 	_RemoveNode(node);
 
 	const bool isKnownToVFS = node->IsKnownToVFS();

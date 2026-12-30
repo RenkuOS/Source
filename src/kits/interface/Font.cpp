@@ -30,6 +30,7 @@
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <pthread.h>
 
 
@@ -42,6 +43,7 @@ const uint32 kUninitializedExtraFlags = 0xffffffff;
 static BFont sPlainFont;
 static BFont sBoldFont;
 static BFont sFixedFont;
+static float sUIScale = 1.0f;
 
 const BFont* be_plain_font = &sPlainFont;
 const BFont* be_bold_font = &sBoldFont;
@@ -355,6 +357,11 @@ _init_global_fonts_()
 	char type[B_OS_NAME_LENGTH];
 
 	while (link.ReadString(type, sizeof(type)) >= B_OK && type[0]) {
+		if (!strcmp(type, "ui scale")) {
+			link.Read<float>(&sUIScale);
+			continue;
+		}
+
 		BFont dummy;
 		BFont* font = &dummy;
 
@@ -394,6 +401,26 @@ status_t
 set_font_cache_info(uint32 id, void* set)
 {
 	return B_ERROR;
+}
+
+
+/*!	The user interface scale chosen in Appearance, 1.0 = 100%. Sizes in pixels
+	are multiplied by it; the system fonts already are.
+*/
+float
+ui_scale()
+{
+	return sUIScale;
+}
+
+
+void
+set_ui_scale(float scale)
+{
+	BPrivate::AppServerLink link;
+	link.StartMessage(AS_SET_UI_SCALE);
+	link.Attach<float>(scale);
+	link.Flush();
 }
 
 
@@ -1056,8 +1083,12 @@ BFont::GetStringWidths(const char* stringArray[], const int32 lengthArray[],
 		link.AttachString(stringArray[i], lengthArray[i]);
 
 	status_t status;
-	if (link.FlushWithReply(status) != B_OK || status != B_OK)
+	if (link.FlushWithReply(status) != B_OK || status != B_OK) {
+		// app_server cannot measure with this font (its size is not above
+		// 0): do not leave the caller's widths unset
+		memset(widthArray, 0, sizeof(float) * numStrings);
 		return;
+	}
 
 	link.Read(widthArray, sizeof(float) * numStrings);
 }

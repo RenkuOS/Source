@@ -40,6 +40,16 @@ typedef struct {
 	uart_info			uart;
 	intc_info			interrupt_controller;
 	boot_timer_info		timer;
+	addr_range			l2Cache;	// PL310 outer cache controller
+	uint32				l2TagLatency;	// as in its latency registers, 0 if
+	uint32				l2DataLatency;	// the device tree does not say
+	uint32				timerFrequency;	// in Hz, if the timer needs it
+	addr_range			twd;	// Cortex-A9 private timer, when another one is
+								// chosen (per CPU events of a multiprocessor)
+	uint32				twdInterrupt;
+	addr_range			pmc;	// NVIDIA Tegra power management controller
+	addr_range			rtc;	// NVIDIA Tegra real time clock
+	addr_range			pmicI2C;	// NVIDIA Tegra DVC I2C controller (PMIC)
 } _PACKED arch_kernel_args;
 
 #endif	/* KERNEL_ARCH_ARM_KERNEL_ARGS_H */

@@ -344,6 +344,76 @@ PartitionMapHandle::GetParameterEditor(B_PARAMETER_EDITOR_TYPE type,
 }
 
 
+/*!	Returns where \a child could end at most: at the end of the free space
+	that follows it directly, or where it ends now.
+*/
+static off_t
+max_child_end(const BPartitioningInfo& info, BMutablePartition* parent,
+	const BMutablePartition* child)
+{
+	off_t childEnd = child->Offset() + child->Size();
+	off_t nextChild = parent->Offset() + parent->Size();
+	for (int32 i = 0; i < parent->CountChildren(); i++) {
+		off_t offset = parent->ChildAt(i)->Offset();
+		if (offset >= childEnd && offset < nextChild)
+			nextChild = offset;
+	}
+
+	for (int32 i = 0; i < info.CountPartitionableSpaces(); i++) {
+		off_t spaceOffset, spaceSize;
+		info.GetPartitionableSpaceAt(i, &spaceOffset, &spaceSize);
+		if (spaceOffset >= childEnd && spaceOffset < nextChild)
+			return spaceOffset + spaceSize;
+	}
+	return childEnd;
+}
+
+
+status_t
+PartitionMapHandle::ValidateResizeChild(const BMutablePartition* child,
+	off_t* size)
+{
+	// An extended partition would need its logical partitions' table
+	// entries changed as well
+	PrimaryPartition* primary = (PrimaryPartition*)child->ChildCookie();
+	if (primary == NULL || primary->IsExtended())
+		return B_NOT_SUPPORTED;
+
+	BPartitioningInfo info;
+	status_t error = GetPartitioningInfo(&info);
+	if (error != B_OK)
+		return error;
+
+	const off_t blockSize = Partition()->BlockSize();
+	off_t maxSize = max_child_end(info, Partition(), child) - child->Offset();
+	// the table stores the size in 32 bits of sectors
+	maxSize = min_c(maxSize, (off_t)UINT32_MAX * blockSize);
+	off_t newSize = sector_align(min_c(*size, maxSize), blockSize);
+	if (newSize < blockSize)
+		return B_BAD_VALUE;
+
+	*size = newSize;
+	return B_OK;
+}
+
+
+status_t
+PartitionMapHandle::ResizeChild(BMutablePartition* child, off_t size)
+{
+	off_t validated = size;
+	status_t error = ValidateResizeChild(child, &validated);
+	if (error != B_OK)
+		return error;
+	if (validated != size)
+		return B_BAD_VALUE;
+
+	PrimaryPartition* primary = (PrimaryPartition*)child->ChildCookie();
+	primary->SetSize(size);
+	child->SetSize(size);
+	return B_OK;
+}
+
+
 status_t
 PartitionMapHandle::ValidateCreateChild(off_t* _offset, off_t* _size,
 	const char* typeString, BString* name, const char* parameters)

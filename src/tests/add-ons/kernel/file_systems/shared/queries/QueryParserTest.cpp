@@ -232,9 +232,106 @@ Query::_Init(const char* queryString, uint32 flags, port_id port, uint32 token)
 }
 
 
+static int gTestFailures = 0;
+
+
+static void
+checkCompare(const char* what, uint32 type, const void* key1, size_t length1,
+	const void* key2, size_t length2, int expected)
+{
+	int result = QueryParser::compareKeys(type, key1, length1, key2, length2);
+	int sign = result < 0 ? -1 : result > 0 ? 1 : 0;
+	if (sign != expected) {
+		printf("FAIL: %s: compareKeys() == %d, expected sign %d\n", what,
+			result, expected);
+		gTestFailures++;
+	}
+}
+
+
+/*!	Tests that fixed-size keys longer than the index type are still
+	compared by their leading value, as BFS trees written before the
+	length validation was tightened depend on that ordering (renkuos
+	issue #1308: MAIL:when is an int32 index holding 8-byte time_t keys).
+*/
+static void
+testCompareKeys()
+{
+	// int32 index type, keys stored as 8-byte time_t values
+	int64 bigA = 255;
+	int64 bigB = 256;
+	checkCompare("int32 type, two 8-byte keys, 256 > 255",
+		B_INT32_TYPE, &bigB, sizeof(bigB), &bigA, sizeof(bigA), 1);
+	checkCompare("int32 type, two 8-byte keys, 255 < 256",
+		B_INT32_TYPE, &bigA, sizeof(bigA), &bigB, sizeof(bigB), -1);
+	checkCompare("int32 type, two equal 8-byte keys",
+		B_INT32_TYPE, &bigA, sizeof(bigA), &bigA, sizeof(bigA), 0);
+
+	// an int32 query constant against an 8-byte tree key
+	int32 small = 255;
+	checkCompare("int32 type, 8-byte key 256 vs 4-byte key 255",
+		B_INT32_TYPE, &bigB, sizeof(bigB), &small, sizeof(small), 1);
+	checkCompare("int32 type, 4-byte key 255 vs 8-byte key 256",
+		B_INT32_TYPE, &small, sizeof(small), &bigB, sizeof(bigB), -1);
+
+	// negative numbers still order numerically, not bytewise
+	int64 negative = -1;
+	int64 positive = 1;
+	checkCompare("int32 type, two 8-byte keys, 1 > -1",
+		B_INT32_TYPE, &positive, sizeof(positive), &negative,
+		sizeof(negative), 1);
+	checkCompare("int32 type, two 8-byte keys, -1 < 1",
+		B_INT32_TYPE, &negative, sizeof(negative), &positive,
+		sizeof(positive), -1);
+
+	// exact-size keys keep their numeric comparison
+	int32 intA = 255;
+	int32 intB = 256;
+	checkCompare("int32 type, two 4-byte keys, 256 > 255",
+		B_INT32_TYPE, &intB, sizeof(intB), &intA, sizeof(intA), 1);
+
+	// a key shorter than the type falls back to the byte comparison
+	uint8 shortKey[2] = {0, 0};
+	int32 one = 1;
+	if (QueryParser::compareKeys(B_INT32_TYPE, shortKey, sizeof(shortKey),
+			&one, sizeof(one)) >= 0) {
+		printf("FAIL: short key must not compare as a number\n");
+		gTestFailures++;
+	}
+
+	// int64 type with exact keys is unaffected
+	int64 longA = 255;
+	int64 longB = 256;
+	checkCompare("int64 type, two 8-byte keys, 256 > 255",
+		B_INT64_TYPE, &longB, sizeof(longB), &longA, sizeof(longA), 1);
+
+	// double type with exact keys is unaffected
+	double doubleA = 1.5;
+	double doubleB = 2.5;
+	checkCompare("double type, 2.5 > 1.5",
+		B_DOUBLE_TYPE, &doubleB, sizeof(doubleB), &doubleA, sizeof(doubleA),
+		1);
+	checkCompare("double type, equal keys",
+		B_DOUBLE_TYPE, &doubleA, sizeof(doubleA), &doubleA, sizeof(doubleA),
+		0);
+
+	// strings are unaffected
+	const char* stringA = "alpha";
+	const char* stringB = "beta";
+	checkCompare("string type, beta > alpha",
+		B_STRING_TYPE, stringB, strlen(stringB) + 1, stringA,
+		strlen(stringA) + 1, 1);
+
+	if (gTestFailures == 0)
+		printf("compareKeys tests passed\n");
+}
+
+
 int
 main(int argc, char* argv[])
 {
+	testCompareKeys();
+
 	for (int i = 1; i < argc; i++) {
 		Query* query;
 		status_t error = Query::Create(NULL, argv[i], 0, 0, 0, query);
@@ -245,5 +342,5 @@ main(int argc, char* argv[])
 		delete query;
 	}
 
-	return 0;
+	return gTestFailures == 0 ? 0 : 1;
 }

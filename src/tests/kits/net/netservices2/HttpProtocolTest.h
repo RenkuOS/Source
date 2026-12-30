@@ -43,6 +43,7 @@ public:
 			void				HostAndNetworkFailTest();
 			void				GetTest();
 			void				GetWithBufferTest();
+			void				GetLargeCompressedWithBufferTest();
 			void				HeadTest();
 			void				NoContentTest();
 			void				AutoRedirectTest();

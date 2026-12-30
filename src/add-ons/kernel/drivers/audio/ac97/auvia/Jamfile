@@ -2,6 +2,7 @@ SubDir HAIKU_TOP src add-ons kernel drivers audio ac97 auvia ;
 
 UsePrivateHeaders audio ;
 UsePrivateSystemHeaders ;
+UsePrivateKernelHeaders ;
 SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) ] ;
 SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) $(DOTDOT) generic ] ;
 SEARCH_SOURCE += [ FDirName $(SUBDIR) $(DOTDOT) ] ;

@@ -79,7 +79,8 @@ MediaFileInfo::LoadInfo(BMediaFile* file)
 				B_TRANSLATE_COMMENT("%u × %u, %.2ffps", "Width × Height, fps;"
 				"The '×' is the Unicode multiplication sign U+00D7"),
 				(unsigned)format.Width(), (unsigned)format.Height(),
-				rvf->field_rate / rvf->interlace);
+				rvf->interlace > 0
+					? rvf->field_rate / rvf->interlace : rvf->field_rate);
 
 			details << " / ";
 			frameFormat.Format(details, videoFrames);
@@ -101,7 +102,6 @@ MediaFileInfo::LoadInfo(BMediaFile* file)
 				static BStringFormat bitFormat(
 					B_TRANSLATE("{0, plural, one{# bit} other{# bits}}"));
 				bitFormat.Format(details, bytesPerSample * 8);
-				details.SetToFormat(B_TRANSLATE("%d bit "), bytesPerSample * 8);
 			} else {
 				static BStringFormat bitFormat(
 					B_TRANSLATE("{0, plural, one{# byte} other{# bytes}}"));

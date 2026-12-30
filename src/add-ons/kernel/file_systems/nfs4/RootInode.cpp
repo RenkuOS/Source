@@ -87,23 +87,23 @@ RootInode::_UpdateInfo(bool force)
 		if (result != B_OK)
 			return result;
 
-		if (count >= next && values[next].fAttribute == FATTR4_FILES_FREE) {
+		if (count > next && values[next].fAttribute == FATTR4_FILES_FREE) {
 			fInfoCache.free_nodes = values[next].fData.fValue64;
 			next++;
 		}
 
-		if (count >= next && values[next].fAttribute == FATTR4_FILES_TOTAL) {
+		if (count > next && values[next].fAttribute == FATTR4_FILES_TOTAL) {
 			fInfoCache.total_nodes = values[next].fData.fValue64;
 			next++;
 		}
 
 		uint64 ioSize = LONGLONG_MAX;
-		if (count >= next && values[next].fAttribute == FATTR4_MAXREAD) {
+		if (count > next && values[next].fAttribute == FATTR4_MAXREAD) {
 			ioSize = min_c(ioSize, values[next].fData.fValue64);
 			next++;
 		}
 
-		if (count >= next && values[next].fAttribute == FATTR4_MAXWRITE) {
+		if (count > next && values[next].fAttribute == FATTR4_MAXWRITE) {
 			ioSize = min_c(ioSize, values[next].fData.fValue64);
 			next++;
 		}
@@ -112,16 +112,18 @@ RootInode::_UpdateInfo(bool force)
 			ioSize = 32768;
 		if (ioSize == 0)
 			ioSize = 4096;
+		if (ioSize > kNFS4MaxIOSize)
+			ioSize = kNFS4MaxIOSize;
 		fInfoCache.io_size = ioSize;
 		fInfoCache.block_size = ioSize;
 		fIOSize = ioSize;
 
-		if (count >= next && values[next].fAttribute == FATTR4_SPACE_FREE) {
+		if (count > next && values[next].fAttribute == FATTR4_SPACE_FREE) {
 			fInfoCache.free_blocks = values[next].fData.fValue64 / ioSize;
 			next++;
 		}
 
-		if (count >= next && values[next].fAttribute == FATTR4_SPACE_TOTAL) {
+		if (count > next && values[next].fAttribute == FATTR4_SPACE_TOTAL) {
 			fInfoCache.total_blocks = values[next].fData.fValue64 / ioSize;
 			next++;
 		}
@@ -208,6 +210,10 @@ RootInode::GetLocations(AttrValue** attrv)
 		if (count < 1) {
 			delete[] *attrv;
 			return B_ERROR;
+		}
+		if ((*attrv)[0].fAttribute != FATTR4_FS_LOCATIONS) {
+			delete[] *attrv;
+			return B_BAD_DATA;
 		}
 
 		return B_OK;

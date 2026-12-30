@@ -686,7 +686,13 @@ ReaderLocker::AcquireReader(bigtime_t timeout, size_t bytesNeeded)
 		&& fCookie->other_tty->opened_count > 0) {
 		TRACE(("ReaderLocker::AcquireReader() opened_count %" B_PRId32 "\n",
 			fCookie->other_tty->opened_count));
-		return B_FILE_ERROR;
+		// The other end was open and has been closed: that is an I/O error,
+		// not a bad descriptor. Ours is perfectly valid. POSIX read():
+		// "the master side of a pseudo-terminal [...] shall fail and set
+		// errno to [EIO]" once the slave side is closed; Linux and the BSDs
+		// return EIO here, and programs rely on it to detect the child going
+		// away.
+		return B_IO_ERROR;
 	}
 
 	// We are not the first in queue or currently there's nothing to read:
@@ -773,8 +779,8 @@ reset_termios(struct termios& termios)
 	termios.c_cc[VEOF] = CTRL('D');
 	termios.c_cc[VEOL] = '\0';
 	termios.c_cc[VEOL2] = '\0';
-	termios.c_cc[VSTART] = CTRL('S');
-	termios.c_cc[VSTOP] = CTRL('Q');
+	termios.c_cc[VSTART] = CTRL('Q');
+	termios.c_cc[VSTOP] = CTRL('S');
 	termios.c_cc[VSUSP] = CTRL('Z');
 }
 
@@ -1493,8 +1499,10 @@ tty_close_cookie(tty_cookie* cookie)
 		// an own request.
 
 		// Notify the other TTY first; it doesn't accept any read/writes
-		// while there is only one end.
-		cookie->other_tty->reader_queue.NotifyError(B_FILE_ERROR);
+		// while there is only one end. Its readers get B_IO_ERROR, the same
+		// as ReaderLocker::AcquireReader() returns for a read that starts
+		// after this end is gone: their own descriptors are still valid.
+		cookie->other_tty->reader_queue.NotifyError(B_IO_ERROR);
 		cookie->other_tty->writer_queue.NotifyError(B_FILE_ERROR);
 
 		RecursiveLocker requestLocker(gTTYRequestLock);
@@ -1930,18 +1938,41 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 
 		case TIOCSBRK:
 		case TIOCCBRK:
+		{
+			bool set = op == TIOCSBRK;
+			if (tty->service_func(tty, TTYSETBREAK, &set, sizeof(set)))
+				return B_OK;
+
+			return B_ERROR;
+		}
+
 		case TCSBRK:
 		{
-			bool set;
-			if (op == TIOCSBRK)
-				set = true;
-			else if (op == TIOCCBRK)
-				set = false;
-			else {
-				int value = (int)(uintptr_t)buffer;
-				set = value != 0;
+			// A non-zero argument means tcdrain(), zero tcsendbreak() (see
+			// libroot's termios.c).
+			if ((int)(uintptr_t)buffer != 0) {
+				// Wait until the output has been transmitted. On a pty,
+				// written data is handed to the other side as it is written,
+				// so there is nothing to wait for (as on Linux).
+				// TODO: On a serial port, wait until the driver has taken the
+				// queued output (it reads it in its interrupt handler) and
+				// its transmitter is empty. TTYOSYNC cannot be used for the
+				// latter as it is: its result does not tell "not empty" from
+				// "not supported".
+				return B_OK;
 			}
 
+			// Send a break: hold the line in break state for 0.25 s, as
+			// POSIX suggests (and Linux does) for a duration of 0.
+			bool set = true;
+			if (!tty->service_func(tty, TTYSETBREAK, &set, sizeof(set)))
+				return B_ERROR;
+
+			locker.Unlock();
+			snooze(250000);
+			locker.Lock();
+
+			set = false;
 			if (tty->service_func(tty, TTYSETBREAK, &set, sizeof(set)))
 				return B_OK;
 
@@ -1951,6 +1982,9 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 		case TCFLSH:
 		{
 			int value = (int)(uintptr_t)buffer;
+			if (value == 0 || (value & ~TCIOFLUSH) != 0)
+				return B_BAD_VALUE;
+
 			if (value & TCOFLUSH) {
 				struct tty* otherTTY = cookie->other_tty;
 				if (otherTTY->open_count <= 0)
@@ -1962,10 +1996,11 @@ tty_control(tty_cookie* cookie, uint32 op, void* buffer, size_t length)
 			if (value & TCIFLUSH)
 				clear_line_buffer(tty->input_buffer);
 
-			if (tty->service_func(tty, TTYFLUSH, &value, sizeof(value)))
-				return B_OK;
-
-			return B_ERROR;
+			// Let the driver flush its own buffers as well; a driver without
+			// any (like the pty one) doesn't handle TTYFLUSH, and the queues
+			// have been flushed all the same.
+			tty->service_func(tty, TTYFLUSH, &value, sizeof(value));
+			return B_OK;
 		}
 
 		case TIOCEXCL:

@@ -23,7 +23,7 @@ enum volume_flags {
 };
 
 
-class Volume : public TransactionListener {
+class Volume {
 public:
 								Volume(fs_volume* volume);
 								~Volume();
@@ -125,7 +125,6 @@ public:
 			status_t			FreeBlocks(Transaction& transaction,
 									fsblock_t start, uint32 length);
 
-			status_t			LoadSuperBlock();
 			status_t			WriteSuperBlock(Transaction& transaction);
 
 			// cache access
@@ -141,15 +140,16 @@ public:
 
 	static	status_t			Identify(int fd, ext2_super_block* superBlock);
 
-			// TransactionListener functions
+			void				TransactionStarted();
 			void				TransactionDone(bool success);
-			void				RemovedFromTransaction();
 
 private:
 	static	uint32				_UnsupportedIncompatibleFeatures(
 									ext2_super_block& superBlock);
 	static	uint32				_UnsupportedReadOnlyFeatures(
 									ext2_super_block& superBlock);
+			status_t			_ReloadSuperBlock();
+			void				_ReloadCounts();
 			uint32				_GroupDescriptorBlock(uint32 blockIndex);
 			uint16				_GroupCheckSum(ext2_block_group *group,
 									int32 index);
@@ -166,6 +166,7 @@ private:
 			InodeAllocator		fInodeAllocator;
 			Journal*			fJournal;
 			Inode*				fJournalInode;
+			bool				fSyncFailed;
 
 			uint32				fFlags;
 			uint32				fBlockSize;
@@ -178,6 +179,8 @@ private:
 			uint32				fFreeInodes;
 			uint32				fGroupsPerBlock;
 			uint8**				fGroupBlocks;
+			bool				fReloadOnAbort;
+			bool				fCountsInvalid;
 			uint32				fInodesPerBlock;
 			uint16				fGroupDescriptorSize;
 

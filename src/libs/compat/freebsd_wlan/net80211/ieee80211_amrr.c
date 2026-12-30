@@ -144,9 +144,21 @@ amrr_node_init_vht(struct ieee80211_node *ni)
 {
 	struct ieee80211_amrr_node *amn = ni->ni_rctls;
 
-	/* Default to VHT NSS 1 MCS 2; should be reliable! */
-	amn->amn_vht_mcs = 2;
-	amn->amn_vht_nss = 1;
+	/*
+	 * Start at 2SS MCS 3 (16-QAM, reliable) when 2+ streams are negotiated,
+	 * otherwise 1SS MCS 4, to avoid a multi-second ramp from low 1SS rates.
+	 */
+	if (ieee80211_vht_node_check_tx_valid_mcs(ni, ni->ni_chw, 2, 3)) {
+		amn->amn_vht_nss = 2;
+		amn->amn_vht_mcs = 3;
+	} else if (ieee80211_vht_node_check_tx_valid_mcs(ni, ni->ni_chw,
+	    1, 4)) {
+		amn->amn_vht_nss = 1;
+		amn->amn_vht_mcs = 4;
+	} else {
+		amn->amn_vht_mcs = 2;
+		amn->amn_vht_nss = 1;
+	}
 	ieee80211_node_set_txrate_vht_rate(ni, amn->amn_vht_nss,
 	    amn->amn_vht_mcs);
 
@@ -271,31 +283,42 @@ amrr_node_deinit(struct ieee80211_node *ni)
 	IEEE80211_FREE(ni->ni_rctls, M_80211_RATECTL);
 }
 
+/*
+ * Relative VHT PHY data rate per spatial stream (bits/subcarrier * 6):
+ * MCS 0..9 = 1/2, 1, 3/2, 2, 3, 4, 9/2, 5, 6, 20/3.
+ */
+static const int vht_mcs_rate_unit[10] = {
+	3, 6, 9, 12, 18, 24, 27, 30, 36, 40
+};
+
 static void
 amrr_update_vht_inc(struct ieee80211_node *ni)
 {
 	struct ieee80211_amrr_node *amn = ni->ni_rctls;
 	uint8_t nss, mcs;
+	int cur_rate;
 
 	/*
-	 * For now just keep looping over MCS to 9, then NSS up, checking if
-	 * it's valid via ieee80211_vht_node_check_tx_valid_mcs(),
-	 * until we hit max.  This at least tests the VHT MCS rates,
-	 * but definitely is suboptimal (in the same way the 11n MCS selection
-	 * is suboptimal.)
+	 * Step monotonically upward across MCS 0..9 and NSS 1..8, picking the
+	 * lowest MCS on the next spatial stream whose relative PHY rate is
+	 * strictly greater than the previous stream's MCS 9 (e.g. 1SS MCS 9 ->
+	 * 2SS MCS 5, 2SS MCS 9 -> 3SS MCS 6).
 	 */
 	nss = amn->amn_vht_nss;
 	mcs = amn->amn_vht_mcs;
 
 	while (nss <= 8 && mcs <= 9) {
-		/* Increment MCS 0..9, NSS 1..8 */
 		if (mcs == 9) {
-			mcs = 0;
+			cur_rate = nss * vht_mcs_rate_unit[9];
 			nss++;
+			if (nss > 8)
+				break;
+			mcs = 0;
+			while (mcs < 9 &&
+			    nss * vht_mcs_rate_unit[mcs] <= cur_rate)
+				mcs++;
 		} else
 			mcs++;
-		if (nss > 8)
-			break;
 
 		if (ieee80211_vht_node_check_tx_valid_mcs(ni, ni->ni_chw, nss,
 		    mcs)) {
@@ -311,26 +334,38 @@ amrr_update_vht_dec(struct ieee80211_node *ni)
 {
 	struct ieee80211_amrr_node *amn = ni->ni_rctls;
 	uint8_t nss, mcs;
+	int cur_rate, prev_max;
 
 	/*
-	 * For now just keep looping over MCS 9 .. 0 then NSS down, checking if
-	 * it's valid via ieee80211_vht_node_check_tx_valid_mcs(),
-	 * until we hit min.  This at least tests the VHT MCS rates,
-	 * but definitely is suboptimal (in the same way the 11n MCS selection
-	 * is suboptimal.
+	 * Reverse of amrr_update_vht_inc(): step monotonically downward across
+	 * MCS and NSS boundaries (e.g. 2SS MCS 5 -> 1SS MCS 9, 3SS MCS 6 ->
+	 * 2SS MCS 9). If starting below the crossover (e.g. initial 2SS MCS 3),
+	 * drop to the highest MCS on nss - 1 with a strictly lower rate.
 	 */
 	nss = amn->amn_vht_nss;
 	mcs = amn->amn_vht_mcs;
 
-	while (nss >= 1 && mcs >= 0) {
+	while (nss >= 1) {
+		cur_rate = nss * vht_mcs_rate_unit[mcs];
+		prev_max = (nss > 1) ? (nss - 1) * vht_mcs_rate_unit[9] : 0;
 
-		if (mcs == 0) {
-			mcs = 9;
+		if (nss > 1 && mcs > 0 && prev_max < cur_rate &&
+		    nss * vht_mcs_rate_unit[mcs - 1] <= prev_max) {
 			nss--;
-		} else
+			mcs = 9;
+		} else if (nss > 1 && cur_rate <= prev_max) {
+			int m;
+			nss--;
+			m = 9;
+			while (m > 0 &&
+			    nss * vht_mcs_rate_unit[m] >= cur_rate)
+				m--;
+			mcs = m;
+		} else if (mcs > 0) {
 			mcs--;
-		if (nss < 1)
+		} else {
 			break;
+		}
 
 		if (ieee80211_vht_node_check_tx_valid_mcs(ni, ni->ni_chw, nss,
 		    mcs)) {
@@ -555,8 +590,10 @@ amrr_rate_vht(struct ieee80211_node *ni)
 	struct ieee80211_amrr *amrr = ni->ni_vap->iv_rs;
 	struct ieee80211_amrr_node *amn = ni->ni_rctls;
 
-	if (is_enough(amn) && (ticks - amn->amn_ticks) > amrr->amrr_interval)
+	if (is_enough(amn) && (ticks - amn->amn_ticks) > amrr->amrr_interval) {
 		amrr_update_vht(ni);
+		amn->amn_ticks = ticks;
+	}
 
 	ieee80211_node_set_txrate_vht_rate(ni, amn->amn_vht_nss,
 	    amn->amn_vht_mcs);

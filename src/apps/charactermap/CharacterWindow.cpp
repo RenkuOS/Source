@@ -28,6 +28,7 @@
 #include <Slider.h>
 #include <StringView.h>
 #include <TextControl.h>
+#include <TextView.h>
 #include <UnicodeChar.h>
 
 #include "CharacterView.h"
@@ -46,6 +47,7 @@ static const uint32 kMsgPrivateBlocks = 'prbl';
 static const uint32 kMsgContainedBlocks = 'cnbl';
 static const uint32 kMsgFilterChanged = 'fltr';
 static const uint32 kMsgClearFilter = 'clrf';
+static const uint32 kMsgCopy = 'copy';
 
 static const int32 kMinFontSize = 10;
 static const int32 kMaxFontSize = 72;
@@ -279,6 +281,11 @@ CharacterWindow::CharacterWindow()
 	// TODO: why is this needed?
 	fUnicodeBlockView->SetTarget(this);
 
+	// The character view's context menu offers Alt-C to copy the character.
+	// The window's default B_COPY shortcut goes to the focus view, which is
+	// usually the filter text control, so replace it.
+	AddShortcut('C', B_COMMAND_KEY, new BMessage(kMsgCopy), this);
+
 	fFilterControl->MakeFocus();
 
 	fUnicodeBlockView->SelectBlockForCharacter(0);
@@ -311,6 +318,23 @@ CharacterWindow::MessageReceived(BMessage* message)
 		case B_COPY:
 			PostMessage(message, fCharacterView);
 			break;
+
+		case kMsgCopy:
+		{
+			// Copy selected text in a focused text view (the filter), and
+			// the character in the character view otherwise.
+			BTextView* textView = dynamic_cast<BTextView*>(CurrentFocus());
+			int32 start = 0;
+			int32 end = 0;
+			if (textView != NULL)
+				textView->GetSelection(&start, &end);
+
+			if (start < end)
+				PostMessage(B_COPY, textView);
+			else
+				PostMessage(B_COPY, fCharacterView);
+			break;
+		}
 
 		case kMsgUnicodeBlockSelected:
 		{

@@ -18,6 +18,7 @@
 #include "ScreenMode.h"
 
 
+class BMessageRunner;
 class BBox;
 class BPopUpMenu;
 class BMenuField;
@@ -44,6 +45,8 @@ private:
 			void			_BuildSupportedColorSpaces();
 
 			void			_CheckApplyEnabled();
+			void			_SetScale(float scale);
+			void			_UpdateScaleLabel();
 			void			_CheckResolutionMenu();
 			void			_CheckColorMenu();
 			void			_CheckRefreshMenu();
@@ -102,6 +105,9 @@ private:
 			BMenuField*		fTVStandardField;
 
 			BSlider*		fBrightnessSlider;
+			BMessageRunner*	fBrightnessRunner;
+				// follows brightness changes made elsewhere
+			BSlider*		fScaleSlider;
 
 			BButton*		fDefaultsButton;
 			BButton*		fApplyButton;
@@ -117,6 +123,10 @@ private:
 			uint32			fOriginalWorkspacesColumns;
 			uint32			fOriginalWorkspacesRows;
 			float			fOriginalBrightness;
+			float			fOriginalScale;
+				// exact, as the system had it
+			float			fRequestedScale;
+				// asked for, until the system announces it
 			bool			fModified;
 };
 

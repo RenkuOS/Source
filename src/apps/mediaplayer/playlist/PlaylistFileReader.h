@@ -13,6 +13,7 @@
 
 #include <SupportDefs.h>
 
+class BPath;
 class BString;
 struct entry_ref;
 class Playlist;
@@ -32,9 +33,13 @@ public:
 		// or returns NULL if the argument is not a valid playlist file.
 
 protected:
-			int32				_AppendItemToPlaylist(const BString& entry, Playlist* playlist);
+			int32				_AppendItemToPlaylist(const BString& entry,
+									const BPath& directory, Playlist* playlist);
 		// Returns the track's playlist index if it was successfully added, else returns -1.
-		// BString& entry is a (absolute or relative) file path or URL
+		// BString& entry is a (absolute or relative) file path or URL. A
+		// relative path is relative to directory, the playlist file's folder.
+	static	status_t			_GetDirectory(const entry_ref& ref,
+									BPath& directory);
 
 private:
 	static	PlaylistFileType	_IdentifyType(const entry_ref& ref);

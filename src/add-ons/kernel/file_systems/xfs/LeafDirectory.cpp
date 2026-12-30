@@ -83,10 +83,11 @@ bool
 LeafDirectory::IsLeafType()
 {
 	bool status = true;
-	if (fInode->BlockCount() == 1
+	uint64 blockCount = fInode->DataBlockCount();
+	if (blockCount == 1
 		|| fInode->DataExtentsCount() < 2
 		|| (uint64) fInode->Size() !=
-			(fInode->BlockCount() - 1) * fInode->DirBlockSize())
+			(blockCount - 1) * fInode->DirBlockSize())
 		status = false;
 
 	if (status == false)

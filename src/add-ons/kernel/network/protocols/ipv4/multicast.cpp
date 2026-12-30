@@ -112,10 +112,11 @@ MulticastGroupInterface<Addressing>::AddSSM(const AddressType &sourceAddress)
 	if (fFilterMode == kExclude)
 		return EINVAL;
 
-	if (!fAddresses.Has(sourceAddress)
-		&& fAddresses.Count() >= kMaxMulticastSourcesPerGroup) {
+	if (fAddresses.Has(sourceAddress))
+		return EADDRNOTAVAIL;
+
+	if (fAddresses.Count() >= kMaxMulticastSourcesPerGroup)
 		return ENOBUFS;
-	}
 
 	return fAddresses.Add(sourceAddress);
 }

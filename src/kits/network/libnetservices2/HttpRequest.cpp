@@ -189,6 +189,26 @@ build_basic_http_header(const BString& username, const BString& password)
 }
 
 
+/*!
+	\brief Whether \a string can go into the request line or Host field as is
+
+	Parsing a URL string refuses spaces, tabs, CR and LF, but the BUrl setters
+	do not, so a URL built from untrusted parts could add lines of its own to
+	the request. Other control characters are not allowed in a request line
+	either (RFC 9112 section 3).
+*/
+static bool
+is_safe_in_request(const BString& string)
+{
+	for (int32 i = 0; i < string.Length(); i++) {
+		unsigned char c = string.ByteAt(i);
+		if (c <= 0x20 || c == 0x7f)
+			return false;
+	}
+	return true;
+}
+
+
 // #pragma mark -- BHttpRequest
 
 
@@ -406,6 +426,9 @@ BHttpRequest::SetUrl(const BUrl& url)
 		list.Add("https");
 		throw BUnsupportedProtocol(__PRETTY_FUNCTION__, BUrl(url), list);
 	}
+	if (!is_safe_in_request(url.Host()) || !is_safe_in_request(url.Path())
+		|| !is_safe_in_request(url.Request()))
+		throw BInvalidUrl(__PRETTY_FUNCTION__, BUrl(url));
 	fData->url = url;
 }
 

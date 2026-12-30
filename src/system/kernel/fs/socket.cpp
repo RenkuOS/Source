@@ -30,7 +30,10 @@
 
 
 #define MAX_SOCKET_ADDRESS_LENGTH	(sizeof(sockaddr_storage))
-#define MAX_SOCKET_OPTION_LENGTH	128
+// Must be large enough for the largest standard socket option structure.
+// The RFC 3678 multicast group_req is 136 bytes and group_source_req is
+// 264 bytes, because sockaddr_storage is 128 bytes.
+#define MAX_SOCKET_OPTION_LENGTH	512
 #define MAX_ANCILLARY_DATA_LENGTH	1024
 
 #define GET_SOCKET_FD_OR_RETURN(fd, kernel, descriptor)	\
@@ -394,6 +397,19 @@ create_socket_fd(net_socket* socket, int flags, bool kernel)
 		SO_NONBLOCK, &nonBlock, &nonBlockLen);
 	if (error != B_OK)
 		return error;
+	// SOCK_NONBLOCK has to reach the socket, not just the descriptor's open
+	// mode: the stack decides whether connect(), recv() and friends block,
+	// and it never looks at the open mode. Setting only O_NONBLOCK left a
+	// socket that F_GETFL reported non-blocking but that blocked anyway, so
+	// callers that trust it (curl) sat in recv() until the peer closed.
+	// fcntl(F_SETFL, O_NONBLOCK) goes through socket_set_flags(), which does
+	// the same.
+	if ((flags & SOCK_NONBLOCK) != 0 && !nonBlock) {
+		error = sStackInterface->ioctl(socket, B_SET_NONBLOCKING_IO, NULL, 0);
+		if (error != B_OK)
+			return error;
+	}
+
 	int oflags = 0;
 	if ((flags & SOCK_CLOEXEC) != 0)
 		oflags |= O_CLOEXEC;
@@ -1216,8 +1232,10 @@ _user_getsockopt(int socket, int level, int option, void *userValue,
 	if (length > MAX_SOCKET_OPTION_LENGTH)
 		return B_BAD_VALUE;
 
-	// getsockopt()
-	char value[MAX_SOCKET_OPTION_LENGTH];
+	// getsockopt(); zero the buffer first so that handlers which report
+	// success without writing the full length cannot leak uninitialized
+	// kernel stack memory to userland
+	char value[MAX_SOCKET_OPTION_LENGTH] = {};
 	const socklen_t userLength = length;
 	SyscallRestartWrapper<status_t> error;
 	error = common_getsockopt(socket, level, option, value, &length,
@@ -1227,6 +1245,12 @@ _user_getsockopt(int socket, int level, int option, void *userValue,
 
 	// copy value back to userland, not more than the caller's buffer holds
 	if (user_memcpy(userValue, value, min_c(length, userLength)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	// update the value-result length parameter, clamped to what was
+	// actually copied into the caller's buffer
+	socklen_t copiedLength = min_c(length, userLength);
+	if (user_memcpy(_length, &copiedLength, sizeof(socklen_t)) != B_OK)
 		return B_BAD_ADDRESS;
 
 	return B_OK;

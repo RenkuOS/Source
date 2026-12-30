@@ -26,6 +26,7 @@ MMCBus::MMCBus(device_node* node)
 	fDeferRegistration(true),
 	fSdioRca(0),
 	fSdioHighSpeedSupported(false),
+	fSdHighSpeed(false),
 	fPendingCount(0),
 	fActiveDevice(0),
 	fCardType(CARD_TYPE_UNKNOWN)
@@ -486,6 +487,112 @@ MMCBus::_SwitchSdioHighSpeed()
 }
 
 
+/*!	Reads the 8 byte SD Configuration Register with ACMD51 (Physical Layer
+	Simplified Specification 9.10, 5.6), most significant byte first.
+*/
+status_t
+MMCBus::_ReadScr(uint16_t rca, uint8_t* scr)
+{
+	uint32_t cardStatus;
+	status_t status = ExecuteCommand(rca, SD_APP_CMD, (uint32_t)rca << 16,
+		&cardStatus);
+	if (status != B_OK)
+		return status;
+	return ReadData(rca, SD_SEND_SCR, 0, scr, 8);
+}
+
+
+/*!	CMD6 (Physical Layer Simplified Specification 9.10, 4.3.10): checks
+	(\a set false) or selects \a function in function group 1, the bus speed,
+	and leaves the other groups alone. \a status gets the 64 byte switch
+	status, most significant byte first.
+*/
+status_t
+MMCBus::_SwitchFunction(uint16_t rca, bool set, uint8_t function,
+	uint8_t* status)
+{
+	uint32_t argument = 0x00FFFFF0 | function;
+	if (set)
+		argument |= 1u << 31;
+	return ReadData(rca, SD_SWITCH_FUNC, argument, status, 64);
+}
+
+
+/*!	Switches an SD memory card to high speed, 50MHz (Physical Layer
+	Simplified Specification 9.10, 4.3.10 and 5.6). Cards older than
+	specification 1.10 (SD_SPEC 0 in the SCR) have no CMD6. The SCR is read
+	again at the new clock to check that data still arrives intact. On any
+	failure the card and the host stay at, or go back to, 25MHz.
+*/
+void
+MMCBus::_SwitchSdHighSpeed(const card_info& card)
+{
+	const uint16_t rca = card.rca;
+	// Ask the controller directly: the query must not select the card
+	if (fController->read_data == NULL || fController->set_timing == NULL
+		|| fController->set_timing(fCookie, MMC_TIMING_HS, MMC_TIMING_QUERY)
+			!= B_OK) {
+		TRACE_ALWAYS("SD card \"%s\": default speed, 25MHz (the host has no "
+			"high speed for SD cards)\n", card.name);
+		return;
+	}
+
+	uint8_t scr[8];
+	status_t status = _ReadScr(rca, scr);
+	if (status != B_OK) {
+		ERROR("SD card \"%s\": reading the SCR failed (%s), staying at "
+			"25MHz\n", card.name, strerror(status));
+		return;
+	}
+	const uint8_t specVersion = scr[0] & 0x0F;
+	if (specVersion == 0) {
+		TRACE_ALWAYS("SD card \"%s\": specification 1.0x, no CMD6, staying "
+			"at 25MHz\n", card.name);
+		return;
+	}
+
+	// Group 1 support bits are status bits 415:400 (bytes 12 and 13), the
+	// group 1 result is bits 379:376 (low nibble of byte 16). 0xF is an
+	// error.
+	uint8_t switchStatus[64] = {};
+	status = _SwitchFunction(rca, false, 1, switchStatus);
+	if (status != B_OK || (switchStatus[13] & (1 << 1)) == 0
+		|| (switchStatus[16] & 0x0F) != 1) {
+		TRACE_ALWAYS("SD card \"%s\": no high speed (CMD6 check %s, support "
+			"%02x%02x, result %x), staying at 25MHz\n", card.name,
+			strerror(status), switchStatus[12], switchStatus[13],
+			switchStatus[16] & 0x0F);
+		return;
+	}
+
+	status = _SwitchFunction(rca, true, 1, switchStatus);
+	if (status == B_OK && (switchStatus[16] & 0x0F) != 1)
+		status = B_ERROR;
+	if (status == B_OK)
+		status = SetTiming(rca, MMC_TIMING_HS, MMC_TIMING_NO_VERIFY);
+
+	uint8_t check[8];
+	if (status == B_OK)
+		status = _ReadScr(rca, check);
+	if (status == B_OK && memcmp(check, scr, sizeof(scr)) != 0)
+		status = B_BAD_DATA;
+	if (status != B_OK) {
+		ERROR("SD card \"%s\": switching to high speed failed (%s), back to "
+			"25MHz\n", card.name, strerror(status));
+		SetTiming(rca, MMC_TIMING_LEGACY, MMC_TIMING_NO_VERIFY);
+		_SwitchFunction(rca, true, 0, switchStatus);
+		return;
+	}
+
+	fSdHighSpeed = true;
+	TRACE_ALWAYS("SD card \"%s\" (MID %02" B_PRIx32 ", PSN %08" B_PRIx32
+		", PRV %u.%u, MDT %u/%u): SCR %02x%02x%02x%02x%02x%02x%02x%02x, high "
+		"speed, 50MHz\n", card.name, card.vendor, card.serial,
+		card.revision / 100, card.revision % 100, card.month, card.year,
+		scr[0], scr[1], scr[2], scr[3], scr[4], scr[5], scr[6], scr[7]);
+}
+
+
 bool
 MMCBus::_ProbeSDIO()
 {
@@ -730,6 +837,13 @@ MMCBus::_WorkerThread(void* cookie)
 
 		TRACE("Scanning the bus\n");
 
+		// A newly found card starts at the default speed
+		if (bus->fSdHighSpeed) {
+			bus->fController->set_timing(bus->fCookie, MMC_TIMING_LEGACY,
+				MMC_TIMING_NO_VERIFY);
+			bus->fSdHighSpeed = false;
+		}
+
 		// Use the low speed clock and 1bit bus width for scanning
 		bus->SetClock(400);
 		bus->SetBusWidth(1);
@@ -784,21 +898,37 @@ MMCBus::_WorkerThread(void* cookie)
 			hcs = 0;
 
 			TRACE("Trying MMC CMD1 initialization...\n");
+			// The first commands after power up can get lost (seen with the
+			// eMMC of the Toshiba AC100), and a device may take up to one
+			// second to become ready (JEDEC 84-B51, 6.4.3): keep asking, also
+			// when a command got no reply, but not forever.
+			const bigtime_t kMMCReadyTimeout = 1000000;
+			bigtime_t mmcStart = system_time();
+			bool replied = false;
+			ocr = 0;
 			do {
 				// Full voltage window (2.7-3.6V and 1.70-1.95V), and bit 30 to
 				// tell the device the host supports sector addressing, which
 				// devices larger than 2GB require (JEDEC 84-B51, 7.1). Devices
 				// that only do byte addressing ignore that bit.
 				status = bus->ExecuteCommand(0, MMC_SEND_OP_COND, 0x40FF8080, &ocr);
-				if (status != B_OK) {
-					TRACE("MMC CMD1 failed\n");
-					break;
-				}
+				if (status == B_OK)
+					replied = true;
+				else
+					ocr = 0;
 				if ((ocr & (1 << 31)) == 0) {
-					TRACE("MMC card is busy\n");
-					snooze(100000);
+					TRACE("MMC card is busy or did not reply\n");
+					snooze(10000);
 				}
-			} while ((ocr & (1 << 31)) == 0);
+			} while ((ocr & (1 << 31)) == 0
+				&& system_time() - mmcStart < kMMCReadyTimeout);
+
+			if (!replied)
+				TRACE("MMC CMD1 got no reply\n");
+			else if ((ocr & (1 << 31)) == 0)
+				ERROR("MMC device did not become ready\n");
+			else
+				status = B_OK;
 
 			if (status == B_OK && (ocr & (1 << 31)) != 0) {
 				TRACE("Detected MMC card after CMD1\n");
@@ -956,6 +1086,8 @@ MMCBus::_WorkerThread(void* cookie)
 			cardFound = true;
 		}
 
+		bus->SetClock(25000);
+
 		if (cardFound) {
 			card_info card;
 			card.vendor = vendor;
@@ -966,13 +1098,12 @@ MMCBus::_WorkerThread(void* cookie)
 			card.year = year;
 			card.rca = rca;
 			card.type = cardType;
+			// Only one card per bus is supported, so it is the only one the
+			// clock has to suit
+			if (!is_mmc_card_type((card_type)cardType))
+				bus->_SwitchSdHighSpeed(card);
 			bus->_PublishCard(card);
 		}
-
-		// TODO if there is a single card active, check if it supports CMD6
-		// (spec version 1.10 or later in SCR). If it does, check if CMD6 can
-		// enable high speed mode, use that to go to 50MHz instead of 25.
-		bus->SetClock(25000);
 
 		// The first scan is over, whether it found something or not
 		bus->_InitialScanDone();

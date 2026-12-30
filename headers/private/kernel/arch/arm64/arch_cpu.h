@@ -125,7 +125,7 @@
  * about three 24 MHz counter periods. On a sound counter this only costs a
  * second read 2 times in 512.
  */
-static inline uint64 arm64_read_counter(void)
+static inline uint64 arm64_read_counter_filtered(void)
 {
 	uint64 value;
 	int retries = 150;
@@ -135,9 +135,21 @@ static inline uint64 arm64_read_counter(void)
 	return value;
 }
 
+/*
+ * Reads the virtual counter, filtered only when the erratum applies (the
+ * device tree's timer node has "allwinner,erratum-unknown1", see
+ * arm64_system_time_conversion::counter_erratum).
+ */
+static inline uint64 arm64_read_counter(bool erratum)
+{
+	if (__builtin_expect(erratum, 0))
+		return arm64_read_counter_filtered();
+	return READ_SPECIALREG(cntvct_el0);
+}
+
 static inline uint64 arm64_get_cyclecount(void)
 {
-	return arm64_read_counter();
+	return arm64_read_counter_filtered();
 }
 
 #define	ADDRESS_TRANSLATE_FUNC(stage)					\
@@ -190,6 +202,19 @@ static inline void arch_cpu_pause(void)
 
 static inline void arch_cpu_idle(void)
 {
+	arm64_wfi();
+}
+
+
+/*!	Waits for an interrupt with interrupts disabled: returns once one is
+	pending (it is handled when interrupts are enabled again). For suspend
+	to idle (s2idle.cpp), which must not miss the wake-up between deciding
+	to wait and waiting.
+*/
+static inline void
+arch_cpu_wait_for_interrupt(void)
+{
+	// WFI also ends on a masked interrupt
 	arm64_wfi();
 }
 

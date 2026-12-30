@@ -25,7 +25,12 @@
 #include <string.h>
 #include <strings.h>
 #include <syslog.h>
+#include <time.h>
 
+#include <vector>
+
+#include <AutoDeleter.h>
+#include <AppearanceTheme.h>
 #include <Debug.h>
 #include <debugger.h>
 #include <DirectWindow.h>
@@ -437,6 +442,8 @@ Desktop::Desktop(uid_t userID, const char* targetScreen)
 	fScreenLock("screen lock"),
 	fDirectScreenLock("direct screen lock"),
 	fDirectScreenTeam(-1),
+	fFrontBufferWriters(0),
+	fDamageReportingLock("damage reporting"),
 	fCurrentWorkspace(0),
 	fPreviousWorkspace(0),
 	fAllWindows(kAllWindowList),
@@ -521,6 +528,10 @@ Desktop::Init()
 		return fSharedReadOnlyArea;
 
 	fSettings.SetTo(new DesktopSettingsPrivate(fServerReadOnlyMemory));
+	appearance_mode initialMode = B_APPEARANCE_LIGHT;
+	fSettings->GetAppearanceSettings(&initialMode, NULL, NULL);
+	if (initialMode == B_APPEARANCE_AUTO)
+		_ApplyInitialAutoAppearance();
 
 	for (int32 i = 0; i < kMaxWorkspaces; i++) {
 		_Windows(i).SetIndex(i);
@@ -579,6 +590,8 @@ Desktop::Init()
 	debug_printf("app_server: desktop is %scomposited\n",
 		fCompositor.IsSet() ? "" : "not ");
 
+	_UpdateDamageReporting();
+
 	// Restore brightness
 	{
 		Screen* screen = fVirtualScreen.ScreenAt(0);
@@ -592,10 +605,10 @@ Desktop::Init()
 			HWInterface()->SetBrightness(stored->brightness);
 	}
 
-	// now that the mode is set, see if we should increase the default font size
+	// now that the mode is set, pick a scale for high resolution screens
 	if (fSettings->DefaultPlainFont() == *gFontManager->DefaultPlainFont()
 			&& !fSettings->DidLoadFontSettings()) {
-		float fontSize = fSettings->DefaultPlainFont().Size();
+		float scale = 1.0f;
 		gScreenManager->Lock();
 		Screen* screen = gScreenManager->ScreenAt(0);
 		if (screen != NULL) {
@@ -603,17 +616,13 @@ Desktop::Init()
 			screen->GetMode(mode);
 
 			if (mode.virtual_width > 3840 && mode.virtual_height > 2160)
-				fontSize *= 2.0f;
+				scale = 2.0f;
 			else if (mode.virtual_width > 1920 && mode.virtual_height > 1080)
-				fontSize *= 1.5f;
+				scale = 1.5f;
 		}
 		gScreenManager->Unlock();
 
-		// modify settings without saving them
-		const_cast<ServerFont&>(fSettings->DefaultPlainFont()).SetSize(fontSize);
-		const_cast<ServerFont&>(fSettings->DefaultBoldFont()).SetSize(fontSize);
-		const_cast<ServerFont&>(fSettings->DefaultFixedFont()).SetSize(fontSize);
-		const_cast<menu_info&>(fSettings->MenuInfo()).font_size = fontSize;
+		fSettings->SetAutoUIScale(scale);
 	}
 
 #if 1
@@ -627,7 +636,7 @@ Desktop::Init()
 	}
 #endif
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f);
+	fCursorManager.InitializeCursors(gUIScale);
 
 	fVirtualScreen.HWInterface()->MoveCursorTo(
 		fVirtualScreen.Frame().Width() / 2,
@@ -701,11 +710,21 @@ Desktop::SendMessageToAllClients(BMessage* message)
 void
 Desktop::BroadcastToAllWindows(int32 code)
 {
-	AutoReadLocker _(fWindowLock);
+	// Post without holding the lock: a window thread waiting for it cannot
+	// drain its port, and a full port would block us forever.
+	std::vector<port_id> ports;
+	{
+		AutoReadLocker _(fWindowLock);
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			ports.push_back(window->ServerWindow()->MessagePort());
+		}
+	}
 
-	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-			window = window->NextWindow(kAllWindowList)) {
-		window->ServerWindow()->PostMessage(code);
+	for (size_t i = 0; i < ports.size(); i++) {
+		BPrivate::LinkSender link(ports[i]);
+		link.StartMessage(code);
+		link.Flush();
 	}
 }
 
@@ -772,6 +791,8 @@ Desktop::SetCursor(ServerCursor* newCursor)
 
 	if (newCursor == NULL)
 		newCursor = fCursorManager.GetCursor(B_CURSOR_ID_SYSTEM_DEFAULT);
+	else
+		newCursor = fCursorManager.CurrentCursorFor(newCursor);
 
 	if (newCursor == fCursor)
 		return;
@@ -795,6 +816,7 @@ Desktop::SetManagementCursor(ServerCursor* newCursor)
 {
 	AutoWriteLocker _(fWindowLock);
 
+	newCursor = fCursorManager.CurrentCursorFor(newCursor);
 	if (newCursor == fManagementCursor)
 		return;
 
@@ -1150,6 +1172,7 @@ Desktop::LockDirectScreen(team_id team)
 	status_t status = fDirectScreenLock.LockWithTimeout(1000000L);
 	if (status == B_OK) {
 		fDirectScreenTeam = team;
+		_UpdateDamageReporting();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenTaken();
 	}
@@ -1164,12 +1187,62 @@ Desktop::UnlockDirectScreen(team_id team)
 	if (fDirectScreenTeam == team) {
 		fDirectScreenLock.Unlock();
 		fDirectScreenTeam = -1;
+		_UpdateDamageReporting();
 		if (fCompositor.IsSet())
 			fCompositor->ScreenReleased();
 		return B_OK;
 	}
 
 	return B_PERMISSION_DENIED;
+}
+
+
+bool
+Desktop::HasDirectFrontBufferAccess()
+{
+	if (IsDirectScreenLocked())
+		return true;
+
+	if (!LockSingleWindow())
+		return true;
+
+	bool direct = false;
+	for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+			window = window->NextWindow(kAllWindowList)) {
+		// Composited direct windows draw into their own WindowBuffer, which
+		// the compositor composites into DrawingBuffer(). Only non-composited
+		// direct windows write straight to HWInterface::FrontBuffer().
+		if (window->ServerWindow()->IsDirectlyAccessing()
+			&& window->BufferInterface() == NULL) {
+			direct = true;
+			break;
+		}
+	}
+
+	UnlockSingleWindow();
+	return direct;
+}
+
+
+void
+Desktop::FrontBufferWritersChanged(int32 delta)
+{
+	atomic_add(&fFrontBufferWriters, delta);
+	_UpdateDamageReporting();
+}
+
+
+/*!	Tells the driver whether app_server reports every change to the front
+	buffer: it does unless an application draws to it itself. Serialized, so
+	that the last state set is the current one.
+*/
+void
+Desktop::_UpdateDamageReporting()
+{
+	BAutolock _(fDamageReportingLock);
+	bool complete = atomic_get(&fFrontBufferWriters) == 0
+		&& !IsDirectScreenLocked();
+	HWInterface()->SetDamageReporting(complete);
 }
 
 
@@ -1614,8 +1687,11 @@ Desktop::HideWindow(Window* window, bool fromMinimize)
 	} else
 		_WindowChanged(window);
 
-	if (FocusWindow() == window)
+	if (FocusWindow() == window) {
+		// A focus lock of another window must not keep the focus here
+		fLockedFocusWindow = NULL;
 		SetFocusWindow();
+	}
 
 	_WindowRemoved(window);
 
@@ -2014,6 +2090,22 @@ Desktop::RemoveWindow(Window *window)
 	if (!window->IsNormal())
 		fSubsetWindows.RemoveWindow(window);
 
+	// The Window object is about to be destroyed. Drop every Desktop pointer
+	// that still names it so SetFocusWindow() cannot dereference a stale
+	// fFocus (Haiku #19134).
+	if (fFocus == window) {
+		fFocus = NULL;
+		SetFocusWindow();
+	}
+	if (fWindowUnderMouse == window)
+		fWindowUnderMouse = NULL;
+	if (fMouseEventWindow == window)
+		fMouseEventWindow = NULL;
+	for (int32 i = 0; i < kMaxWorkspaces; i++) {
+		if (fLastWorkspaceFocus[i] == window)
+			fLastWorkspaceFocus[i] = NULL;
+	}
+
 	_ChangeWindowWorkspaces(window, window->Workspaces(), 0);
 
 	NotifyWindowRemoved(window);
@@ -2057,7 +2149,12 @@ Desktop::FontsChanged(Window* window)
 
 	RebuildAndRedrawAfterWindowChange(window, dirty);
 
-	fCursorManager.InitializeCursors(fSettings->DefaultBoldFont().Size() / 12.0f);
+	if (fCursorManager.InitializeCursors(gUIScale)) {
+		// The cursors shown still have the old scale; replace them
+		SetCursor(fCursor.Get());
+		if (fManagementCursor.IsSet())
+			SetManagementCursor(fManagementCursor.Get());
+	}
 }
 
 
@@ -2351,6 +2448,13 @@ Desktop::SetFocusWindow(Window* nextFocus)
 	if (!LockAllWindows())
 		return;
 
+	// fFocus may still name a Window that RemoveWindow() already took out of
+	// fAllWindows. HasWindow() follows the list anchors on the Window object,
+	// so a destroyed pointer must not be passed to it. ValidateWindow() only
+	// compares pointers while walking the live list.
+	if (fFocus != NULL && !fAllWindows.ValidateWindow(fFocus))
+		fFocus = NULL;
+
 	// test for B_LOCK_WINDOW_FOCUS
 	if (fLockedFocusWindow && nextFocus != fLockedFocusWindow) {
 		UnlockAllWindows();
@@ -2418,14 +2522,16 @@ Desktop::SetFocusWindow(Window* nextFocus)
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(false);
-		oldActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
+		if (fFocus->ServerWindow() != NULL && fFocus->ServerWindow()->App() != NULL)
+			oldActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
 	}
 
 	fFocus = nextFocus;
 
 	if (fFocus != NULL) {
 		fFocus->SetFocus(true);
-		newActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
+		if (fFocus->ServerWindow() != NULL && fFocus->ServerWindow()->App() != NULL)
+			newActiveApp = fFocus->ServerWindow()->App()->ClientTeam();
 
 		// move current focus to the end of the focus list
 		fFocusList.RemoveWindow(fFocus);
@@ -2524,6 +2630,62 @@ Desktop::Redraw()
 }
 
 
+status_t
+Desktop::SetDisplaySuspended(bool suspended)
+{
+	{
+		AutoWriteLocker windowLocker(fWindowLock);
+
+		if (suspended) {
+			_SuspendDirectFrameBufferAccess();
+
+			AutoWriteLocker screenLocker(fScreenLock);
+			status_t status = HWInterface()->Suspend();
+			if (status != B_OK) {
+				screenLocker.Unlock();
+				_ResumeDirectFrameBufferAccess();
+			}
+			return status;
+		}
+
+		_SuspendDirectFrameBufferAccess();
+
+		AutoWriteLocker screenLocker(fScreenLock);
+		status_t status = HWInterface()->Resume();
+		if (status != B_OK) {
+			screenLocker.Unlock();
+			_ResumeDirectFrameBufferAccess();
+			return status;
+		}
+
+		if (HWInterface()->ModeSetPending()) {
+			for (int32 i = 0; i < fVirtualScreen.CountScreens(); i++) {
+				Screen* screen = fVirtualScreen.ScreenAt(i);
+				if (screen == NULL || screen->HWInterface() != HWInterface())
+					continue;
+
+				display_mode mode;
+				screen->GetMode(mode);
+				status_t modeStatus = screen->SetMode(mode);
+				if (modeStatus != B_OK) {
+					status = modeStatus;
+					break;
+				}
+				_ScreenChanged(screen);
+			}
+		}
+
+		screenLocker.Unlock();
+		_ResumeDirectFrameBufferAccess();
+		if (status != B_OK)
+			return status;
+	}
+
+	Redraw();
+	return B_OK;
+}
+
+
 /*!	The windows' shadows or rounded corners have been switched on or off. The
 	windows on other workspaces follow when their clipping is rebuilt.
 */
@@ -2543,6 +2705,27 @@ Desktop::WindowShapesChanged()
 	// can't see that anything has changed.
 	BRegion dirty(fVirtualScreen.Frame());
 	fCompositor->Composite(dirty);
+}
+
+
+/*!	Rounded corners have been switched on or off. A rounded panel
+	(B_ROUNDED_WINDOW) has no frame while they are on, so the decorators lay
+	out their windows again before the shapes are updated.
+*/
+void
+Desktop::RoundedCornersChanged()
+{
+	AutoWriteLocker _(fWindowLock);
+
+	if (fCompositor.IsSet()) {
+		// FontsChanged() is what lays a decorator out again.
+		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			window->FontsChanged(NULL);
+		}
+	}
+
+	WindowShapesChanged();
 }
 
 
@@ -3535,54 +3718,172 @@ Desktop::_Windows(int32 index)
 }
 
 
+static uint8
+current_local_hour()
+{
+	time_t now = time(NULL);
+	struct tm localTime;
+	return localtime_r(&now, &localTime) != NULL
+		? (uint8)(localTime.tm_hour % 24) : 12;
+}
+
+
 void
 Desktop::_FlushPendingColors()
 {
-	// Update all windows while we are holding the write lock.
-
 	int32 count = fPendingColors.CountNames(B_RGB_32_BIT_TYPE);
-	if (count == 0)
+	if (count <= 0)
 		return;
 
-	bool changed[count];
-	LockedDesktopSettings settings(this);
-	settings.SetUIColors(fPendingColors, &changed[0]);
+	ArrayDeleter<bool> changed(new(std::nothrow) bool[count]);
+	if (!changed.IsSet())
+		return;
+	memset(changed.Get(), 0, sizeof(bool) * count);
 
-	int32 index = 0;
-	char* name = NULL;
-	type_code type = B_RGB_32_BIT_TYPE;
-	rgb_color color;
-	color_which which = B_NO_COLOR;
-	BMessage clientMessage(B_COLORS_UPDATED);
-
-	while (fPendingColors.GetInfo(type, index, &name, &type) == B_OK) {
-		which = which_ui_color(name);
-		if (which == B_NO_COLOR || fPendingColors.FindColor(name,
-				&color) != B_OK || !changed[index]) {
-			++index;
-			continue;
-		}
-
-		for (Window* window = fAllWindows.FirstWindow(); window != NULL;
-				window = window->NextWindow(kAllWindowList)) {
-			ColorUpdated(window, which, color);
-		}
-
-		// Ensure client only gets list of changed colors
-		clientMessage.AddColor(name, color);
-		++index;
+	{
+		LockedDesktopSettings settings(this);
+		settings.SetUIColors(fPendingColors, changed.Get());
 	}
 
-	// Notify client applications
-	BAutolock appListLock(fApplicationsLock);
-	for (int32 index = 0; index < fApplications.CountItems(); ++index) {
-		fApplications.ItemAt(index)->SendMessageToClient(&clientMessage);
-	}
-
+	_NotifyColorChanges(fPendingColors, changed.Get());
 	fPendingColors.MakeEmpty();
+}
 
-	// A window's shadow goes with how dark the colors are.
-	WindowShapesChanged();
+
+void
+Desktop::_NotifyColorChanges(const BMessage& colors, const bool* changed)
+{
+	BMessage clientMessage(B_COLORS_UPDATED);
+	{
+		AutoWriteLocker windowLocker(fWindowLock);
+		int32 index = 0;
+		char* name = NULL;
+		type_code type = B_RGB_32_BIT_TYPE;
+		rgb_color color;
+
+		while (colors.GetInfo(B_RGB_32_BIT_TYPE, index, &name, &type) == B_OK) {
+			color_which which = which_ui_color(name);
+			if (which != B_NO_COLOR && changed[index]
+				&& colors.FindColor(name, &color) == B_OK) {
+				for (Window* w = fAllWindows.FirstWindow(); w != NULL;
+						w = w->NextWindow(kAllWindowList)) {
+					ColorUpdated(w, which, color);
+				}
+				clientMessage.AddColor(name, color);
+			}
+			++index;
+		}
+	}
+
+	if (clientMessage.CountNames(B_RGB_32_BIT_TYPE) > 0) {
+		{
+			BAutolock appListLock(fApplicationsLock);
+			for (int32 i = 0; i < fApplications.CountItems(); ++i)
+				fApplications.ItemAt(i)->SendMessageToClient(&clientMessage);
+		}
+		WindowShapesChanged();
+	}
+}
+
+
+bool
+Desktop::_ApplyPaletteLocked(LockedDesktopSettings& settings, bool dark,
+	rgb_color accent, BMessage& colors, ArrayDeleter<bool>& changed,
+	bool trackChanged)
+{
+	rgb_color palette[kColorWhichCount];
+	BPrivate::AppearanceTheme::BuildPalette(dark, accent, palette);
+
+	for (int32 i = 0; i < kColorWhichCount; ++i) {
+		color_which which = index_to_color_which(i);
+		const char* name = color_which_to_index(which) >= 0
+			? ui_color_name(which) : NULL;
+		if (name != NULL)
+			colors.AddColor(name, palette[i]);
+	}
+
+	int32 count = colors.CountNames(B_RGB_32_BIT_TYPE);
+	if (count <= 0)
+		return false;
+
+	if (trackChanged) {
+		changed.SetTo(new(std::nothrow) bool[count]);
+		if (changed.IsSet())
+			memset(changed.Get(), 0, sizeof(bool) * count);
+	}
+	settings.SetUIColors(colors, changed.Get());
+	return true;
+}
+
+
+void
+Desktop::_ApplyInitialAutoAppearance()
+{
+	LockedDesktopSettings settings(this);
+	appearance_mode curMode = B_APPEARANCE_LIGHT;
+	rgb_color curAccent = BPrivate::AppearanceTheme::DefaultAccent();
+	appearance_schedule curSched = BPrivate::AppearanceTheme::DefaultSchedule();
+	settings.GetAppearanceSettings(&curMode, &curAccent, &curSched);
+	bool dark = BPrivate::AppearanceTheme::ResolveEffectiveDark(curMode,
+		curSched, current_local_hour());
+
+	rgb_color bg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
+	rgb_color fg = settings.UIColor(B_PANEL_TEXT_COLOR);
+	bool valid = bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR;
+	if (!valid || (fg.Brightness() > bg.Brightness()) != dark) {
+		BMessage colors;
+		ArrayDeleter<bool> unused;
+		_ApplyPaletteLocked(settings, dark, curAccent, colors, unused, false);
+	}
+}
+
+
+status_t
+Desktop::SetAppearanceSettings(uint32 mask, appearance_mode mode,
+	rgb_color accent, const appearance_schedule& schedule)
+{
+	using namespace BPrivate::AppearanceTheme;
+
+	if (!IsValidAppearanceSettings(mask, mode, schedule))
+		return B_BAD_VALUE;
+
+	uint8 localHour = current_local_hour();
+	BMessage colors;
+	ArrayDeleter<bool> changed;
+	bool applied = false;
+
+	{
+		LockedDesktopSettings settings(this);
+		appearance_mode curMode = B_APPEARANCE_LIGHT;
+		rgb_color curAccent = DefaultAccent();
+		appearance_schedule curSched = DefaultSchedule();
+		settings.GetAppearanceSettings(&curMode, &curAccent, &curSched);
+
+		bool wasDark = ResolveEffectiveDark(curMode, curSched, localHour);
+		appearance_mode newMode = (mask & kAppearanceMaskMode) != 0
+			? mode : curMode;
+		rgb_color newAccent = (mask & kAppearanceMaskAccent) != 0
+			? accent : curAccent;
+		appearance_schedule newSched = (mask & kAppearanceMaskSchedule) != 0
+			? schedule : curSched;
+		bool isDark = ResolveEffectiveDark(newMode, newSched, localHour);
+
+		bool applyPalette
+			= (mask & (kAppearanceMaskMode | kAppearanceMaskAccent)) != 0
+				|| (newMode == B_APPEARANCE_AUTO && isDark != wasDark);
+
+		settings.SetAppearanceSettings(mask, mode, accent, schedule,
+			!applyPalette);
+		if (applyPalette) {
+			applied = _ApplyPaletteLocked(settings, isDark, newAccent, colors,
+				changed, true);
+		}
+	}
+
+	if (applied && changed.IsSet())
+		_NotifyColorChanges(colors, changed.Get());
+
+	return B_OK;
 }
 
 
@@ -4275,6 +4576,46 @@ Desktop::ScreenChanged(Screen* screen)
 }
 
 
+/*!	A display was connected or disconnected. The screen gets what is stored
+	for the monitor connected now, as at boot: its mode and rotation, or the
+	preferred mode without rotation for a monitor that has nothing stored.
+*/
+void
+Desktop::DisplaysChanged(Screen* screen)
+{
+	AutoWriteLocker windowLocker(fWindowLock);
+
+	_SuspendDirectFrameBufferAccess();
+
+	// The rotation belongs to the screen, not to a workspace: it is stored in
+	// the first workspace only (see SetScreenRotation()).
+	monitor_info info;
+	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
+	screen_configuration* stored = fWorkspaces[0].StoredScreenConfiguration()
+		.BestFit(screen->ID(), hasInfo ? &info : NULL);
+	int32 rotation = stored != NULL ? stored->rotation : 0;
+
+	if (screen->Rotation() != rotation) {
+		AutoWriteLocker screenLocker(fScreenLock);
+		screen->SetRotation(rotation);
+	}
+
+	// A new mode already went through _ScreenChanged(); otherwise the
+	// rotation or the panel state may still have changed, which the input
+	// server also needs to know (it ignores a dark panel's touch screen).
+	uint32 changedScreens = _SetCurrentWorkspaceConfiguration();
+	int32 index = 0;
+	while (index < fVirtualScreen.CountScreens()
+		&& fVirtualScreen.ScreenAt(index) != screen) {
+		index++;
+	}
+	if ((changedScreens & (1 << index)) == 0)
+		_ScreenChanged(screen);
+
+	_ResumeDirectFrameBufferAccess();
+}
+
+
 void
 Desktop::_ScreenChanged(Screen* screen)
 {
@@ -4286,7 +4627,8 @@ Desktop::_ScreenChanged(Screen* screen)
 
 	// update our cached screen region
 	fScreenRegion.Set(screen->Frame());
-	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation());
+	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation(),
+		screen->HWInterface()->InternalPanelOn());
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
@@ -4354,7 +4696,10 @@ Desktop::_ActivateApp(team_id team)
 }
 
 
-void
+/*!	Returns a mask of the screens whose mode changed, by their index in the
+	virtual screen.
+*/
+uint32
 Desktop::_SetCurrentWorkspaceConfiguration()
 {
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
@@ -4379,10 +4724,12 @@ Desktop::_SetCurrentWorkspaceConfiguration()
 		fWorkspaces[fCurrentWorkspace].CurrentScreenConfiguration(),
 		&changedScreens);
 
-	for (int32 i = 0; changedScreens != 0; i++, changedScreens /= 2) {
-		if ((changedScreens & (1 << i)) != 0)
+	uint32 changed = changedScreens;
+	for (int32 i = 0; changed != 0; i++, changed /= 2) {
+		if ((changed & (1 << i)) != 0)
 			_ScreenChanged(fVirtualScreen.ScreenAt(i));
 	}
+	return changedScreens;
 }
 
 

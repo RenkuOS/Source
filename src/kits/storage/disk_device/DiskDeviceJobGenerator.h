@@ -33,6 +33,10 @@ private:
 			status_t			_AddJob(DiskDeviceJob* job);
 
 			status_t			_GenerateCleanupJobs(BPartition* partition);
+	static	off_t				_CommittedOffset(BPartition* partition,
+									BMutablePartition* shadow);
+	static	off_t				_CommittedSize(BPartition* partition,
+									BMutablePartition* shadow);
 			status_t			_GeneratePlacementJobs(BPartition* partition);
 			status_t			_GenerateChildPlacementJobs(
 									BPartition* partition);

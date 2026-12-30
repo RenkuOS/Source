@@ -6,6 +6,9 @@
 
 #include "TestContext.h"
 
+#include <new>
+#include <stdlib.h>
+
 #include <util/AutoLock.h>
 
 #include "Test.h"
@@ -261,7 +264,11 @@ TestContext::TestDone(bool success)
 void
 TestContext::ErrorArgs(const char* format, va_list args)
 {
-	int size = vsnprintf(NULL, 0, format, args) + 1;
+	// The first vsnprintf() uses up args.
+	va_list argsCopy;
+	va_copy(argsCopy, args);
+	int size = vsnprintf(NULL, 0, format, argsCopy) + 1;
+	va_end(argsCopy);
 	char* buffer = (char*)malloc(size);
 	if (buffer == NULL)
 		return;

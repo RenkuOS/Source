@@ -1349,6 +1349,13 @@ add_safe_mode_menu()
 	item->SetHelpText("Prevents all user installed add-ons from being loaded. "
 		"Only the add-ons in the system directory will be used.");
 
+	safeMenu->AddItem(item = new(nothrow) MenuItem(
+		"Load all file system modules"));
+	item->SetData(B_SAFEMODE_LOAD_ALL_FILE_SYSTEMS);
+	item->SetType(MENU_ITEM_MARKABLE);
+	item->SetHelpText("Preloads every file system add-on, as before. Use "
+		"when the boot volume fails to mount.");
+
 	safeMenu->AddItem(item = new(nothrow) MenuItem("Disable IDE DMA"));
 	item->SetData(B_SAFEMODE_DISABLE_IDE_DMA);
 	item->SetType(MENU_ITEM_MARKABLE);

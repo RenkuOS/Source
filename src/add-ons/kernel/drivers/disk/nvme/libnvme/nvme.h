@@ -611,6 +611,18 @@ extern int nvme_ctrlr_data(struct nvme_ctrlr *ctrlr,
 extern int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr);
 
 /**
+ * @brief Read a register, to get pending writes of the controller to memory
+ *
+ * @param ctrlr Controller handle
+ *
+ * The controller writes completion queue entries and message signaled
+ * interrupts to memory, and on some systems such a write can be held up until
+ * the controller is accessed the next time. The answer to a register read may
+ * not pass them, so that they have to make progress.
+ */
+extern void nvme_ctrlr_flush_posted_writes(struct nvme_ctrlr *ctrlr);
+
+/**
  * @brief Get a specific feature of a controller
  *
  * @param ctrlr		Controller handle

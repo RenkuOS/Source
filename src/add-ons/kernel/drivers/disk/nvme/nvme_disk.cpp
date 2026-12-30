@@ -220,6 +220,34 @@ set_controller_features(nvme_disk_driver_info* info)
 }
 
 
+/*!	Switches off the power saving of the controller's PCIe link (ASPM, and
+	stopping the reference clock), which the firmware may have switched on.
+	The link enters L1 only when the device asks for it, so that it is enough
+	to do this on the device's side.
+*/
+static void
+disable_link_power_saving(pci_device_module_info* pci, pci_device* device)
+{
+	const uint8 kLinkControlOffset = 0x10;
+	const uint16 kASPMMask = 0x0003;
+	const uint16 kEnableClockPowerManagement = 0x0100;
+
+	uint8 offset;
+	if (pci->find_pci_capability(device, PCI_cap_id_pcie, &offset) != B_OK)
+		return;
+	offset += kLinkControlOffset;
+
+	uint16 control = pci->read_pci_config(device, offset, 2);
+	if ((control & (kASPMMask | kEnableClockPowerManagement)) == 0)
+		return;
+
+	pci->write_pci_config(device, offset, 2,
+		control & ~(kASPMMask | kEnableClockPowerManagement));
+	TRACE_ALWAYS("PCIe link power saving disabled for this controller (quirk,"
+		" link control was %#x)\n", control);
+}
+
+
 static status_t
 nvme_disk_init_device(void* _info, void** _cookie)
 {
@@ -260,6 +288,9 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		TRACE_ERROR("failed to open the controller!\n");
 		return B_ERROR;
 	}
+
+	if ((info->ctrlr->quirks & NVME_QUIRK_NO_ASPM) != 0)
+		disable_link_power_saving(pci, pcidev);
 
 	struct nvme_ctrlr_stat* cstat = (struct nvme_ctrlr_stat*)malloc(sizeof(struct nvme_ctrlr_stat));
 	if (cstat == NULL)
@@ -652,8 +683,10 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			return;
 
 		if (info->polling > 0) {
-			entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
-				(1 << timeouts) * 1000));
+			if (entry.Wait(B_RELATIVE_TIMEOUT, min_c(5 * 1000 * 1000,
+					(1 << timeouts) * 1000)) != B_OK) {
+				nvme_ctrlr_flush_posted_writes(info->ctrlr);
+			}
 			if (timeouts < 12)
 				timeouts++;
 		} else if (entry.Wait(B_RELATIVE_TIMEOUT, 5 * 1000 * 1000) != B_OK) {
@@ -663,6 +696,11 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			// generate interrupts at all.
 
 			TRACE_ERROR("timed out waiting for interrupt!\n");
+
+			// The completion may only be held up on its way to memory, see
+			// nvme_ctrlr_flush_posted_writes(). It can still take a moment
+			// to arrive then; the polling below finds it.
+			nvme_ctrlr_flush_posted_writes(info->ctrlr);
 
 			info->polling++;
 			if (info->polling > 0) {
@@ -858,12 +896,17 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request)
 			strerror(status), request->RemainingBytes());
 		if (status != B_OK)
 			break;
+
+		// OperationFinished() has set the status: reset it, or a failure of the
+		// next operation would not be reported.
+		if (request->RemainingBytes() > 0)
+			request->SetUnfinished();
 	}
 
 	release_sem(handle->info->dma_buffers_sem);
 
 	// Notify() also takes care of UnlockMemory().
-	if (status != B_OK && request->Status() == B_OK)
+	if (!request->IsFinished())
 		request->SetStatusAndNotify(status);
 	else
 		request->NotifyFinished();
@@ -871,14 +914,19 @@ nvme_disk_bounced_io(nvme_disk_handle* handle, io_request* request)
 }
 
 
-static status_t
+/*!	Executes \a request, and always reports it as finished, also on failure.
+	The report may delete the request, so the caller must not touch it after.
+*/
+static void
 do_io(nvme_disk_handle* handle, io_request* request)
 {
 	CALLED();
 
 	const off_t ns_end = (handle->info->capacity * handle->info->block_size);
-	if ((request->Offset() + (off_t)request->Length()) > ns_end)
-		return ERANGE;
+	if ((request->Offset() + (off_t)request->Length()) > ns_end) {
+		request->SetStatusAndNotify(ERANGE);
+		return;
+	}
 
 	nvme_io_request nvme_request;
 	memset(&nvme_request, 0, sizeof(nvme_io_request));
@@ -894,7 +942,8 @@ do_io(nvme_disk_handle* handle, io_request* request)
 		status = buffer->LockMemory(request->TeamID(), request->IsWrite());
 		if (status != B_OK) {
 			TRACE_ERROR("failed to lock memory: %s\n", strerror(status));
-			return status;
+			request->SetStatusAndNotify(status);
+			return;
 		}
 		// SetStatusAndNotify() takes care of unlocking memory if necessary.
 
@@ -908,7 +957,7 @@ do_io(nvme_disk_handle* handle, io_request* request)
 		if (vtophys == NULL) {
 			TRACE_ERROR("failed to allocate memory for iovecs\n");
 			request->SetStatusAndNotify(B_NO_MEMORY);
-			return B_NO_MEMORY;
+			return;
 		}
 
 		for (size_t i = 0; i < buffer->VecCount(); i++) {
@@ -930,7 +979,7 @@ do_io(nvme_disk_handle* handle, io_request* request)
 			if (status != B_OK) {
 				TRACE_ERROR("I/O get_memory_map failed: %s\n", strerror(status));
 				request->SetStatusAndNotify(status);
-				return status;
+				return;
 			}
 
 			nvme_request.iovec_count += entries;
@@ -983,7 +1032,8 @@ do_io(nvme_disk_handle* handle, io_request* request)
 
 	if (bounceAll) {
 		// Let the bounced I/O routine take care of everything from here.
-		return nvme_disk_bounced_io(handle, request);
+		nvme_disk_bounced_io(handle, request);
+		return;
 	}
 
 	// No bouncing was required.
@@ -995,7 +1045,7 @@ do_io(nvme_disk_handle* handle, io_request* request)
 	if (status != B_OK) {
 		TRACE_ERROR("I/O failed early: %s\n", strerror(status));
 		request->SetStatusAndNotify(status);
-		return status;
+		return;
 	}
 
 	const uint32 max_io_blocks = handle->info->max_io_blocks;
@@ -1036,7 +1086,6 @@ do_io(nvme_disk_handle* handle, io_request* request)
 	request->SetTransferredBytes(status != B_OK,
 		(nvme_request.lba_start * block_size) - rounded_pos);
 	request->SetStatusAndNotify(status);
-	return status;
 }
 
 
@@ -1068,9 +1117,7 @@ nvme_disk_io(void* cookie, io_request* request)
 
 	while (!owner.requests_queue.IsEmpty()) {
 		request = owner.requests_queue.RemoveHead();
-		status_t status = do_io(handle, request);
-		if (status != B_OK && !request->IsFinished())
-			request->SetStatusAndNotify(status);
+		do_io(handle, request);
 	}
 
 	requestOwnersLocker.Lock();

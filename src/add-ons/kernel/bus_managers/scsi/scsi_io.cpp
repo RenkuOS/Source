@@ -426,6 +426,11 @@ scsi_async_io(scsi_ccb *request)
 		goto err;
 	}
 
+	// without data there is no S/G list to use, but sg_count may still be
+	// left from an earlier use of the CCB, and SIMs trust it
+	if (request->data_length == 0)
+		request->sg_count = 0;
+
 	request->buffered = request->emulated = 0;
 
 	// make data DMA safe
@@ -457,8 +462,11 @@ scsi_async_io(scsi_ccb *request)
 	// SCSI-3 doesn't use command packet for LUN anymore
 	// ATAPI uses 3 bits of command packet for LUN
 
-	// currently, we always copy LUN into command packet as a safe bet
-	{
+	// so copy the LUN into the command packet only for devices that do not
+	// claim SCSI-3 or later (version 0 means "unknown" and covers ATAPI and
+	// a device that is still being scanned); later standards use these bits
+	// for other fields, such as RDPROTECT in READ(10); Linux does the same
+	if (request->device->inquiry_data.ansi_version <= 2) {
 		// abuse TUR to find proper spot in command packet for LUN
 		scsi_cmd_tur *cmd = (scsi_cmd_tur *)request->cdb;
 

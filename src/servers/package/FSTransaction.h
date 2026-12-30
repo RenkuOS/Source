@@ -66,6 +66,11 @@ public:
 			fTransaction->RemoveOperationAt(fOperation);
 	}
 
+	int32 Index() const
+	{
+		return fOperation;
+	}
+
 	/*!	Arms the operation rollback, i.e. rolling back the transaction will
 		revert this operation.
 	*/

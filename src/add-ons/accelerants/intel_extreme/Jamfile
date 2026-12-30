@@ -19,6 +19,7 @@ Addon intel_extreme.accelerant :
 	pll.cpp
 	# classes
 	FlexibleDisplayInterface.cpp
+	HaswellHDMI.cpp
 	PanelFitter.cpp
 	Ports.cpp
 	Pipes.cpp

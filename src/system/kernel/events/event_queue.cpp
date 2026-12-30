@@ -269,8 +269,12 @@ EventQueue::Select(int32 object, uint16 type, int32* _events, void* userData)
 	locker.Unlock();
 
 	status_t status = select_object(event->type, event->object, event, fKernel);
+
+	// While B_EVENT_SELECTING is set, _Notify() only records the events, so
+	// the event is still ours and not in the list.
+	locker.Lock();
+
 	if (status < 0) {
-		locker.Lock();
 		fEventTree.Remove(event);
 		fEventCondition.NotifyAll();
 		return status;
@@ -279,7 +283,16 @@ EventQueue::Select(int32 object, uint16 type, int32* _events, void* userData)
 	eventDeleter.Detach();
 
 	*_events &= event->selected_events | event->behavior;
-	atomic_and(&event->events, ~B_EVENT_SELECTING);
+	const int32 pending = atomic_and(&event->events, ~B_EVENT_SELECTING);
+
+	if ((pending & B_EVENT_INVALID) != 0)
+		fEventTree.Remove(event);
+	if (USER_EVENTS(pending) != 0) {
+		atomic_or(&event->events, B_EVENT_QUEUED);
+		fEventList.Add(event);
+		fQueueCondition.NotifyAll();
+	}
+
 	fEventCondition.NotifyAll();
 
 	return B_OK;
@@ -370,6 +383,19 @@ EventQueue::_Notify(select_event* event, uint16 events)
 		// We need to recheck B_EVENT_DELETING now we have the lock.
 		if ((event->events & B_EVENT_DELETING) != 0)
 			return;
+
+		// Select() is not done with the event yet, and will queue it.
+		if ((event->events & B_EVENT_SELECTING) != 0) {
+			atomic_or(&event->events, events & B_EVENT_INVALID);
+			return;
+		}
+
+		// Someone else may have queued the event with what we just recorded,
+		// and it may have been delivered already.
+		if ((events & B_EVENT_INVALID) == 0
+				&& (event->events & events & event->selected_events) == 0) {
+			return;
+		}
 
 		// If we get B_EVENT_INVALID it means the object we were monitoring was
 		// deleted. The object's ID may now be reused, so we must remove it
@@ -467,17 +493,18 @@ EventQueue::_DequeueEvents(event_wait_info* infos, int numInfos)
 			}
 			mutex_lock(&fQueueLock);
 
-			if (status == B_OK) {
-				// Is the event still queued?
-				event = _GetEvent(tmp.object, tmp.type);
-				if (event == NULL)
-					continue;
-				events = atomic_get(&event->events);
-				if ((events & B_EVENT_QUEUED) == 0)
-					continue;
-			} else if (event == NULL) {
+			// If this failed, the event is gone, or it has become invalid
+			// and was queued again.
+			if (status != B_OK)
 				continue;
-			}
+
+			// Is the event still queued?
+			event = _GetEvent(tmp.object, tmp.type);
+			if (event == NULL)
+				continue;
+			events = atomic_get(&event->events);
+			if ((events & B_EVENT_QUEUED) == 0)
+				continue;
 		}
 
 		infos[count].object = event->object;

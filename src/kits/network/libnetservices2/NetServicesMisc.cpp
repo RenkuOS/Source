@@ -175,7 +175,7 @@ BNetworkRequestError::CustomMessage() const noexcept
 
 
 static const char* kBase64Symbols
-	= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+	= "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 
 BString
@@ -187,7 +187,7 @@ encode_to_base64(const BString& string)
 	while (tmpString.Length()) {
 		char in[3] = {0, 0, 0};
 		char out[4] = {0, 0, 0, 0};
-		int8 remaining = tmpString.Length();
+		int32 remaining = tmpString.Length();
 
 		tmpString.MoveInto(in, 0, 3);
 

@@ -17,12 +17,15 @@
  *
  * An ELF executable may contain multiple writable segments that make up a
  * program's data segment, each of which may be placed by Haiku's \c
- * runtime_loader in either one or two areas in memory. Additionally, nothing
- * stops a program from adding onto its data segment directly using \c
- * create_area.  For these reasons this implementation avoids making
- * assumptions about the process' data segment except that it is contiguous.
- * \c brk and \c sbrk will function correctly regardless of the number of
- * (adjacent) areas used to hold the process' data.
+ * runtime_loader in either one or two areas in memory. \c brk and \c sbrk
+ * therefore treat the data segment as the contiguous set of areas that start
+ * within the app image's data, as \c get_image_info reports it. Any other area
+ * that happens to follow it, such as one the runtime loader, \c malloc or
+ * \c mmap placed there, ends the data segment and is never resized or deleted.
+ * The break may not be moved below the end of the image's data, as on Linux
+ * (which refuses a break below the end of bss): the areas holding it are never
+ * deleted, so nothing else can be placed in that range and then be taken for
+ * part of the data segment.
  *
  * Note this implementation never creates new areas; its operation is limited
  * to expanding, contracting or deleting areas as necessary.
@@ -46,10 +49,12 @@
  *
  * \param base_area_info A pointer to an \c area_info structure to receive
  *                       information about the area.
+ * \param data_end Receives the end of the app image's data as loaded. Only
+ *                 areas that start below it belong to the data segment.
  * \return \c B_OK on success; \c B_BAD_VALUE otherwise.
  */
 static status_t
-get_data_segment_base_area_info(area_info *base_area_info)
+get_data_segment_base_area_info(area_info *base_area_info, addr_t *data_end)
 {
 	status_t result = B_ERROR;
 	bool app_image_found = false;
@@ -64,11 +69,28 @@ get_data_segment_base_area_info(area_info *base_area_info)
 		if (i_info.type == B_APP_IMAGE) {
 			app_image_found = true;
 
+			*data_end = (addr_t)i_info.data + i_info.data_size;
 			result = get_area_info(area_for(i_info.data), base_area_info);
 		}
 	}
 
 	return result;
+}
+
+
+/*!
+ * Returns the area that directly follows \a a_info in the data segment, or
+ * \c B_ERROR if \a a_info is the segment's last area. An area that starts at or
+ * above \a data_end is not part of the data segment, even if it is adjacent.
+ */
+static area_id
+next_data_segment_area(const area_info *a_info, addr_t data_end)
+{
+	addr_t next_address = (addr_t)a_info->address + a_info->size;
+	if (next_address >= data_end)
+		return B_ERROR;
+
+	return area_for((void *)next_address);
 }
 
 
@@ -131,10 +153,12 @@ resize_area_to_address(area_info *a_info, void *address)
  * \param base_area_info An \c area_info structure corresponding to the base
  *                       (lowest in memory) area of the contiguous set of areas
  *                       that hold the calling process' data segment.
+ * \param data_end The end of the app image's data, from
+ *                 \c get_data_segment_base_area_info.
  * \return 0 on success; -1 otherwise.
  */
 static int
-brk_internal(void *addr, area_info *base_area_info)
+brk_internal(void *addr, area_info *base_area_info, addr_t data_end)
 {
 	int result = 0;
 
@@ -142,13 +166,14 @@ brk_internal(void *addr, area_info *base_area_info)
 	area_id next_area;
 	area_info next_area_info;
 
-	/* First, recursively process the next (higher) adjacent area, if any */
+	/* First, recursively process the next (higher) area of the data segment,
+	 * if any */
 	next_area_address = (uint8_t *)base_area_info->address
 		+ base_area_info->size;
-	next_area = area_for(next_area_address);
+	next_area = next_data_segment_area(base_area_info, data_end);
 	if (next_area != B_ERROR) {
 		result = get_area_info(next_area, &next_area_info) == B_OK ?
-			brk_internal(addr, &next_area_info) : -1;
+			brk_internal(addr, &next_area_info, data_end) : -1;
 	} else {
 		/* This is the highest ("last") area in the data segment, so any
 		 * increase in size needs to occur on this area */
@@ -180,7 +205,8 @@ brk_internal(void *addr, area_info *base_area_info)
  * and within the limits of available resources, expanding or contracting the
  * process' data segment as necessary.
  *
- * \param addr The requested new program break.
+ * \param addr The requested new program break. It may not lie below the end
+ *             of the app image's data.
  * \return 0 on success; -1 on error (in which case \c errno will be set to
  *         \c ENOMEM).
  */
@@ -190,11 +216,12 @@ brk(void *addr)
 	int result = -1;
 
 	area_info base_area_info;
+	addr_t data_end;
 
-	if (get_data_segment_base_area_info(&base_area_info) == B_OK
-		&& addr > base_area_info.address
+	if (get_data_segment_base_area_info(&base_area_info, &data_end) == B_OK
+		&& (addr_t)addr >= data_end
 		&& program_break_within_resource_limits(addr, base_area_info.address))
-		result = brk_internal(addr, &base_area_info);
+		result = brk_internal(addr, &base_area_info, data_end);
 
 	if (result == -1)
 		__set_errno(ENOMEM);
@@ -220,6 +247,7 @@ sbrk(intptr_t increment)
 	void *result = NULL;
 
 	area_info base_area_info;
+	addr_t data_end;
 
 	area_id next_area;
 	area_info next_area_info;
@@ -227,15 +255,14 @@ sbrk(intptr_t increment)
 	uint8_t *program_break;
 	uint8_t *new_program_break;
 
-	if (get_data_segment_base_area_info(&base_area_info) == B_OK) {
+	if (get_data_segment_base_area_info(&base_area_info, &data_end) == B_OK) {
 		/* Find the current program break, which will be the memory address
 		 * just past the end of the highest ("last") of the areas that hold the
 		 * data segment */
 		next_area = base_area_info.area;
 		do {
 			if (get_area_info(next_area, &next_area_info) == B_OK) {
-				next_area = area_for((uint8_t *)(next_area_info.address)
-					+ next_area_info.size);
+				next_area = next_data_segment_area(&next_area_info, data_end);
 			} else {
 				result = (void *)-1;
 			}
@@ -248,11 +275,16 @@ sbrk(intptr_t increment)
 
 			/* If the requested increment is zero, just return the address of
 			 * the current program break; otherwise, set a new program break
-			 * and return the address of the old one */
-			if (increment == 0
+			 * and return the address of the old one. As in brk(), the break
+			 * may not move below the end of the image's data. */
+			if (increment < 0
+				&& (addr_t)program_break - data_end < (addr_t)-increment)
+				result = (void *)-1;
+			else if (increment == 0
 				|| (program_break_within_resource_limits(new_program_break,
 						base_area_info.address)
-					&& brk_internal(new_program_break, &base_area_info) == 0))
+					&& brk_internal(new_program_break, &base_area_info,
+						data_end) == 0))
 				result = program_break;
 			else
 				result = (void *)-1;

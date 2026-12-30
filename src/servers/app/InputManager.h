@@ -20,7 +20,8 @@ class InputManager : public BLocker {
 		InputManager();
 		virtual ~InputManager();
 
-		void UpdateScreenBounds(BRect bounds, int32 rotation);
+		void UpdateScreenBounds(BRect bounds, int32 rotation,
+			bool internalPanelOn);
 
 		bool AddStream(EventStream* stream);
 		void RemoveStream(EventStream* stream);

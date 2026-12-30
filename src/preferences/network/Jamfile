@@ -25,7 +25,7 @@ Application Network :
 	WirelessNetworkMenuItem.cpp
 
 	: <src!bin!network!ifconfig>MediaTypes.o
-	be bnetapi shared [ TargetLibstdc++ ] localestub
+	be bnetapi $(TARGET_NETWORK_LIBS) shared [ TargetLibstdc++ ] localestub
 	: Network.rdef InterfaceIcons.rdef
 ;
 

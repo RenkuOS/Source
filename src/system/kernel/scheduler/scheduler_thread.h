@@ -40,6 +40,7 @@ public:
 	inline	int32		GetPriority() const	{ return fThread->priority; }
 	inline	Thread*		GetThread() const	{ return fThread; }
 	inline	CPUSet		GetCPUMask() const	{ return fThread->cpumask.And(gCPUEnabled); }
+	inline	bool		MayRunOn(int32 cpu) const;
 
 	inline	bool		IsRealTime() const;
 	inline	bool		IsIdle() const;
@@ -53,6 +54,7 @@ public:
 	inline	void		StopCPUTime();
 
 	inline	void		CancelPenalty();
+	inline	void		CreditSleep();
 	inline	bool		ShouldCancelPenalty() const;
 
 			bool		ChooseCoreAndCPU(CoreEntry*& targetCore,
@@ -90,6 +92,9 @@ public:
 
 	static	void		ComputeQuantumLengths();
 
+	inline	bigtime_t	BurstForInheritance() const
+							{ return std::max(fBurst, fBurstHistory); }
+
 private:
 	inline	void		_IncreasePenalty();
 	inline	int32		_GetPenalty() const;
@@ -122,6 +127,11 @@ private:
 
 			bigtime_t	fTimeUsed;
 
+			// CPU time used since the thread last went to sleep, and an
+			// average of those bursts (see _GetPenalty())
+			bigtime_t	fBurst;
+			bigtime_t	fBurstHistory;
+
 			bigtime_t	fMeasureAvailableActiveTime;
 			bigtime_t	fMeasureAvailableTime;
 			bigtime_t	fLastMeasureAvailableTime;
@@ -152,6 +162,19 @@ ThreadData::_GetMinimalPriority() const
 
 	int32 priority = GetPriority() / kDivisor;
 	return std::max(std::min(priority, kMaximalPriority), kMinimalPriority);
+}
+
+
+/*!	Whether the thread's CPU mask allows \a cpu; a mask without any enabled
+	CPU allows all of them.
+*/
+inline bool
+ThreadData::MayRunOn(int32 cpu) const
+{
+	if (fThread->cpumask.IsEmpty())
+		return true;
+	CPUSet mask = GetCPUMask();
+	return mask.IsEmpty() || mask.GetBit(cpu);
 }
 
 
@@ -203,6 +226,12 @@ ThreadData::_IncreasePenalty()
 	if (IsIdle() || IsRealTime())
 		return;
 
+	if (gBurstScheduling) {
+		// the penalty follows the burst, which has grown
+		_ComputeEffectivePriority();
+		return;
+	}
+
 	TRACE("increasing thread %ld penalty\n", fThread->id);
 
 	int32 oldPenalty = fPriorityPenalty++;
@@ -248,13 +277,31 @@ ThreadData::CancelPenalty()
 {
 	SCHEDULER_ENTER_FUNCTION();
 
-	int32 oldPenalty = fPriorityPenalty;
+	// The additional penalty grows by one at every sleep and lowers the
+	// effective priority by its remainder, so it has to go too: otherwise a
+	// thread that sleeps a lot wakes at every priority down to 1 in turn, and
+	// then waits behind lower priority threads.
+	int32 oldPenalty = fPriorityPenalty + fAdditionalPenalty;
 	fPriorityPenalty = 0;
+	fAdditionalPenalty = 0;
 
 	if (oldPenalty != 0) {
 		TRACE("cancelling thread %ld penalty\n", fThread->id);
 		_ComputeEffectivePriority();
 	}
+}
+
+
+inline void
+ThreadData::CreditSleep()
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	// The time a thread used is counted against its quantum across sleeps.
+	// Take the time it slept off again, so that only a thread that runs for
+	// longer than it sleeps uses up its quantum and is penalized.
+	bigtime_t slept = system_time() - fWentSleep;
+	fTimeUsed = std::max(bigtime_t(0), fTimeUsed - slept);
 }
 
 
@@ -312,6 +359,7 @@ ThreadData::HasQuantumEnded(bool wasPreempted, bool hasYielded)
 	bigtime_t timeUsed = system_time() - fQuantumStart;
 	ASSERT(timeUsed >= 0);
 	fTimeUsed += timeUsed;
+	fBurst += timeUsed;
 
 	bigtime_t timeLeft = ComputeQuantum() - fTimeUsed;
 	timeLeft = std::max(bigtime_t(0), timeLeft);
@@ -352,8 +400,17 @@ ThreadData::GoesAway()
 
 	ASSERT(fReady);
 
-	if (!HasQuantumEnded(false, false)) {
+	// (HasQuantumEnded() also accounts the time used)
+	if (!HasQuantumEnded(false, false) && gSleeperPenalty) {
 		fAdditionalPenalty++;
+		_ComputeEffectivePriority();
+	}
+
+	if (gBurstScheduling) {
+		// Going to sleep ends the burst. Keep half of the history, so that
+		// one short burst doesn't make a CPU-bound thread look interactive.
+		fBurstHistory = (fBurstHistory + fBurst) / 2;
+		fBurst = 0;
 		_ComputeEffectivePriority();
 	}
 

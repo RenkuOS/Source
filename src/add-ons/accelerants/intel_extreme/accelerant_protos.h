@@ -39,6 +39,7 @@ status_t intel_get_display_mode(display_mode* currentMode);
 status_t intel_get_edid_info(void* info, size_t size, uint32* _version);
 status_t intel_set_brightness(float brightness);
 status_t intel_get_brightness(float* brightness);
+bool intel_update_connected_displays(bool* internalPanelOn);
 status_t intel_get_frame_buffer_config(frame_buffer_config* config);
 status_t intel_get_pixel_clock_limits(display_mode* mode, uint32* low,
 	uint32* high);
@@ -51,6 +52,8 @@ void intel_set_indexed_colors(uint count, uint8 first, uint8* colorData,
 uint32 intel_dpms_capabilities(void);
 uint32 intel_dpms_mode(void);
 status_t intel_set_dpms_mode(uint32 flags);
+status_t intel_suspend(void);
+status_t intel_resume(void);
 
 // cursor
 status_t intel_set_cursor_shape(uint16 width, uint16 height, uint16 hotX,

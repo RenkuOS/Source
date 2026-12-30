@@ -7,6 +7,8 @@
  */
 #include "BitmapPainter.h"
 
+#include <math.h>
+
 #include <Bitmap.h>
 
 #include <agg_image_accessors.h>
@@ -107,6 +109,40 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 
 	ObjectDeleter<BBitmap> convertedBitmapDeleter;
 	_ConvertColorSpace(convertedBitmapDeleter);
+
+	// Tiled or not, filtered or not: on whole device pixels the generic path
+	// samples exactly one source pixel for each destination pixel, at full
+	// cover (times the alpha mask).
+	IntPoint offset;
+	BRect destination;
+	if (_IsWholePixel(offset, destination)) {
+		const bool tile = (fOptions & B_TILE_BITMAP) != 0;
+		// Generic B_OP_COPY with a solid pattern writes alpha 255
+		// (blend_color_hspan_copy_solid()). The identity Bgr32Copy path
+		// below copies the source alpha instead; it is left as it was.
+		if (fPainter->fDrawingMode == B_OP_COPY && !_HasAlphaMask()
+			&& fPainter->fPatternHandler.IsSolid()
+			&& (tile || _HasAffineTransform())) {
+			DrawBitmapNoScale<Bgr32CopyOpaque> drawNoScale;
+			drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, offset,
+				destination, tile);
+			return;
+		}
+		if (fPainter->fDrawingMode == B_OP_ALPHA
+			&& fPainter->fAlphaSrcMode == B_PIXEL_ALPHA
+			&& fPainter->fAlphaFncMode == B_ALPHA_COMPOSITE) {
+			if (_HasAlphaMask()) {
+				DrawBitmapNoScale<Bgr32AlphaCompositeMasked> drawNoScale;
+				drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, offset,
+					destination, tile);
+			} else {
+				DrawBitmapNoScale<Bgr32AlphaComposite> drawNoScale;
+				drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, offset,
+					destination, tile);
+			}
+			return;
+		}
+	}
 
 	if ((fOptions & B_TILE_BITMAP) == 0) {
 		// optimized version if there is no scale
@@ -245,6 +281,42 @@ bool
 Painter::BitmapPainter::_HasAffineTransform()
 {
 	return !fPainter->fIdentityTransform;
+}
+
+
+/*!	Whether the draw lands on whole device pixels: no scale, an identity or
+	pure translation transform, and whole-pixel offset and destination edges
+	once translated. If so, returns those in device space in \a offset and
+	\a destination.
+*/
+bool
+Painter::BitmapPainter::_IsWholePixel(IntPoint& offset, BRect& destination)
+{
+	if (_HasScale())
+		return false;
+
+	const agg::trans_affine& transform = fPainter->Transform();
+	if (transform.sx != 1.0 || transform.shy != 0.0 || transform.shx != 0.0
+		|| transform.sy != 1.0) {
+		return false;
+	}
+
+	const double values[] = {
+		fOffset.x + transform.tx, fOffset.y + transform.ty,
+		fDestinationRect.left + transform.tx,
+		fDestinationRect.top + transform.ty,
+		fDestinationRect.right + transform.tx,
+		fDestinationRect.bottom + transform.ty
+	};
+	for (size_t i = 0; i < B_COUNT_OF(values); i++) {
+		// far out coordinates would overflow the int32 math
+		if (values[i] != floor(values[i]) || fabs(values[i]) > 0x3fffffff)
+			return false;
+	}
+
+	offset = IntPoint((int32)values[0], (int32)values[1]);
+	destination.Set(values[2], values[3], values[4], values[5]);
+	return true;
 }
 
 

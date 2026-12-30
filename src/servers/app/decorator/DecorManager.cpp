@@ -11,6 +11,7 @@
 
 #include "DecorManager.h"
 
+#include <Autolock.h>
 #include <Directory.h>
 #include <Entry.h>
 #include <File.h>
@@ -151,6 +152,7 @@ DecorAddOn::_AllocateDecorator(DesktopSettings& settings, BRect rect,
 
 DecorManager::DecorManager()
 	:
+	fLock("decor manager"),
 	fDefaultDecor(-1, "Default"),
 	fCurrentDecor(&fDefaultDecor),
 	fPreviewDecor(NULL),
@@ -158,6 +160,7 @@ DecorManager::DecorManager()
 	fCurrentDecorPath("Default"),
 	fGeneration(0)
 {
+	BAutolock locker(fLock);
 	_LoadSettingsFromDisk();
 }
 
@@ -173,24 +176,31 @@ DecorManager::AllocateDecorator(Window* window)
 	// Create a new instance of the current decorator.
 	// Ownership is that of the caller
 
-	if (!fCurrentDecor) {
-		// We should *never* be here. If we do, it's a bug.
-		debugger("DecorManager::AllocateDecorator has a NULL decorator");
-		return NULL;
-	}
+	DecorAddOn* decor;
+	{
+		BAutolock locker(fLock);
 
-	// Are we previewing a specific decorator?
-	if (window == fPreviewWindow) {
-		if (fPreviewDecor != NULL) {
-			return fPreviewDecor->AllocateDecorator(window->Desktop(),
-				window->GetDrawingEngine(), window->Frame(), window->Title(),
-				window->Look(), window->Flags());
-		} else {
-			fPreviewWindow = NULL;
+		if (!fCurrentDecor) {
+			// We should *never* be here. If we do, it's a bug.
+			debugger("DecorManager::AllocateDecorator has a NULL decorator");
+			return NULL;
+		}
+
+		decor = fCurrentDecor;
+
+		// Are we previewing a specific decorator?
+		if (window == fPreviewWindow) {
+			if (fPreviewDecor != NULL)
+				decor = fPreviewDecor;
+			else
+				fPreviewWindow = NULL;
 		}
 	}
 
-	return fCurrentDecor->AllocateDecorator(window->Desktop(),
+	// The add-on stays loaded (see _LoadDecor()), so it can be used without
+	// the lock; it locks the desktop, which must not happen while we hold
+	// fLock.
+	return decor->AllocateDecorator(window->Desktop(),
 		window->GetDrawingEngine(), window->Frame(), window->Title(),
 		window->Look(), window->Flags());
 }
@@ -199,13 +209,19 @@ DecorManager::AllocateDecorator(Window* window)
 WindowBehaviour*
 DecorManager::AllocateWindowBehaviour(Window* window)
 {
-	if (!fCurrentDecor) {
+	DecorAddOn* decor;
+	{
+		BAutolock locker(fLock);
+		decor = fCurrentDecor;
+	}
+
+	if (!decor) {
 		// We should *never* be here. If we do, it's a bug.
 		debugger("DecorManager::AllocateDecorator has a NULL decorator");
 		return NULL;
 	}
 
-	return fCurrentDecor->AllocateWindowBehaviour(window);
+	return decor->AllocateWindowBehaviour(window);
 }
 
 
@@ -213,6 +229,7 @@ void
 DecorManager::CleanupForWindow(Window* window)
 {
 	// Given window is being deleted, do any cleanup needed
+	BAutolock locker(fLock);
 	if (fPreviewWindow == window && window != NULL){
 		fPreviewWindow = NULL;
 		// the add-on stays loaded, as all of them do (see _LoadDecor())
@@ -224,28 +241,39 @@ DecorManager::CleanupForWindow(Window* window)
 status_t
 DecorManager::PreviewDecorator(BString path, Window* window)
 {
-	if (fPreviewWindow != NULL && fPreviewWindow != window){
-		// Reset other window to current decorator - only one can preview
-		Window* oldPreviewWindow = fPreviewWindow;
-		fPreviewWindow = NULL;
-		oldPreviewWindow->ReloadDecor();
+	// fLock is never held while a window reloads its decorator: that calls
+	// back into AllocateDecorator() and locks the desktop.
+	Window* oldPreviewWindow = NULL;
+	{
+		BAutolock locker(fLock);
+		if (fPreviewWindow != NULL && fPreviewWindow != window) {
+			// Reset other window to current decorator - only one can preview
+			oldPreviewWindow = fPreviewWindow;
+			fPreviewWindow = NULL;
+		}
 	}
+	if (oldPreviewWindow != NULL)
+		oldPreviewWindow->ReloadDecor();
 
 	if (window == NULL)
 		return B_BAD_VALUE;
 
-	status_t error = B_OK;
-	DecorAddOn* decorPtr = _LoadDecor(path, error);
-	if (decorPtr == NULL)
-		return error == B_OK ? B_ERROR : error;
-
 	BRegion border;
 	window->GetBorderRegion(&border);
 
-	fPreviewDecor = decorPtr;
-	fPreviewWindow = window;
+	{
+		BAutolock locker(fLock);
+
+		status_t error = B_OK;
+		DecorAddOn* decorPtr = _LoadDecor(path, error);
+		if (decorPtr == NULL)
+			return error == B_OK ? B_ERROR : error;
+
+		fPreviewDecor = decorPtr;
+		fPreviewWindow = window;
+	}
 	// After this call, the window has deleted its decorator.
-	fPreviewWindow->ReloadDecor();
+	window->ReloadDecor();
 
 	BRegion newBorder;
 	window->GetBorderRegion(&newBorder);
@@ -260,33 +288,48 @@ DecorManager::PreviewDecorator(BString path, Window* window)
 const DesktopListenerList&
 DecorManager::GetDesktopListeners()
 {
-	return fCurrentDecor->GetDesktopListeners();
+	DecorAddOn* decor;
+	{
+		BAutolock locker(fLock);
+		decor = fCurrentDecor;
+	}
+	// the add-on is never unloaded, so its list stays valid
+	return decor->GetDesktopListeners();
 }
 
 
+//!	Returns a copy of the current decorator's path, taken under the lock.
 BString
 DecorManager::GetCurrentDecorator() const
 {
-	return fCurrentDecorPath.String();
+	BAutolock locker(fLock);
+	return BString(fCurrentDecorPath.String());
 }
 
 
 status_t
 DecorManager::SetDecorator(BString path, Desktop* desktop)
 {
-	status_t error = B_OK;
-	DecorAddOn* newDecor = _LoadDecor(path, error);
-	if (newDecor == NULL)
-		return error == B_OK ? B_ERROR : error;
+	DecorAddOn* oldDecor;
+	BString oldPath;
+	{
+		BAutolock locker(fLock);
 
-	DecorAddOn* oldDecor = fCurrentDecor;
+		status_t error = B_OK;
+		DecorAddOn* newDecor = _LoadDecor(path, error);
+		if (newDecor == NULL)
+			return error == B_OK ? B_ERROR : error;
 
-	BString oldPath = fCurrentDecorPath;
+		oldDecor = fCurrentDecor;
+		oldPath = fCurrentDecorPath;
 
-	fCurrentDecor = newDecor;
-	fCurrentDecorPath = path.String();
-	atomic_add((int32*)&fGeneration, 1);
+		fCurrentDecor = newDecor;
+		fCurrentDecorPath = path.String();
+		atomic_add((int32*)&fGeneration, 1);
+	}
 
+	// The desktop reloads the windows' decorators, which locks windows and
+	// calls back into AllocateDecorator(): fLock must not be held here.
 	if (desktop->ReloadDecor(oldDecor)) {
 		// The old add-on stays loaded: a window that was being made, not
 		// yet among the desktop's windows, may still be drawn by it until
@@ -299,11 +342,15 @@ DecorManager::SetDecorator(BString path, Desktop* desktop)
 	// problem is we don't know how many windows failed... or why they failed...
 	syslog(LOG_WARNING,
 		"app_server:DecorManager:SetDecorator:\"%s\" *partly* failed\n",
-		fCurrentDecorPath.String());
+		path.String());
 
-	fCurrentDecor = oldDecor;
-	fCurrentDecorPath = oldPath;
-	atomic_add((int32*)&fGeneration, 1);
+	BAutolock locker(fLock);
+	if (fCurrentDecorPath == path) {
+		// only go back if no one else changed it in the meantime
+		fCurrentDecor = oldDecor;
+		fCurrentDecorPath = oldPath;
+		atomic_add((int32*)&fGeneration, 1);
+	}
 	return B_ERROR;
 }
 
@@ -449,7 +496,8 @@ DecorManager::_SaveSettingsToDisk()
 		return false;
 
 	BMessage settings;
-	if (settings.AddString("decorator", fCurrentDecorPath.String()) != B_OK)
+	if (settings.AddString("decorator", GetCurrentDecorator().String())
+			!= B_OK)
 		return false;
 	if (settings.Flatten(&file) != B_OK)
 		return false;

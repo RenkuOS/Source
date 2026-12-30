@@ -12,6 +12,10 @@
 
 #include <stdio.h>
 
+#include <arpa/inet.h>
+#include <net/if.h>
+
+#include <Alert.h>
 #include <Button.h>
 #include <Catalog.h>
 #include <ControlLook.h>
@@ -35,6 +39,60 @@ const uint32 kModeAuto = 'iato';
 const uint32 kModeStatic = 'istc';
 const uint32 kModeDisabled = 'ioff';
 const uint32 kMsgApply = 'aply';
+
+
+static bool
+valid_address_text(int family, const char* text, BNetworkAddress* result)
+{
+	BString string(text);
+	string.Trim();
+	if (string.IsEmpty())
+		return false;
+
+	BNetworkAddress address;
+	if (!IPAddressControl::IsValidAddress(family, string.String())
+		|| address.SetTo(family, string.String(), (char*)NULL,
+			B_NO_ADDRESS_RESOLUTION) != B_OK || address.IsEmpty())
+		return false;
+
+	if (result != NULL)
+		*result = address;
+	return true;
+}
+
+
+static bool
+valid_ipv4_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET)
+		return false;
+
+	const sockaddr_in& in = (const sockaddr_in&)mask.SockAddr();
+	uint32 inverse = ~ntohl(in.sin_addr.s_addr);
+	return (inverse & (inverse + 1)) == 0;
+}
+
+
+static bool
+valid_ipv6_netmask(const BNetworkAddress& mask)
+{
+	if (mask.Family() != AF_INET6)
+		return false;
+
+	const sockaddr_in6& in6 = (const sockaddr_in6&)mask.SockAddr();
+	bool zero = false;
+	for (int i = 0; i < 16; i++) {
+		uint8 byte = in6.sin6_addr.s6_addr[i];
+		for (int bit = 7; bit >= 0; bit--) {
+			bool one = (byte & (1 << bit)) != 0;
+			if (one && zero)
+				return false;
+			if (!one)
+				zero = true;
+		}
+	}
+	return true;
+}
 
 
 // #pragma mark - InterfaceAddressView
@@ -88,6 +146,7 @@ InterfaceAddressView::InterfaceAddressView(int family,
 		"The netmask defines your local network"));
 	fNetmaskField->TextView()->SetExplicitMinSize(
 		BSize(minimumWidth, B_SIZE_UNSET));
+	fNetmaskField->SetAllowEmpty(false);
 	fGatewayField = new IPAddressControl(fFamily, B_TRANSLATE("Gateway:"),
 		NULL);
 	fGatewayField->SetToolTip(B_TRANSLATE("Your gateway to the internet"));
@@ -142,7 +201,9 @@ InterfaceAddressView::MessageReceived(BMessage* message)
 				break;
 
 			_SetModeField(message->what);
-			if (message->what != kModeStatic)
+			if (message->what == kModeStatic)
+				fAddressField->MakeFocus(true);
+			else
 				_UpdateSettings();
 			break;
 
@@ -162,7 +223,11 @@ InterfaceAddressView::MessageReceived(BMessage* message)
 status_t
 InterfaceAddressView::Revert()
 {
-	return fSettings.AddInterface(fOriginalSettings);
+	status_t status = fSettings.AddInterface(fOriginalSettings);
+
+	// Give up what has been entered, but not saved
+	_UpdateFields();
+	return status;
 }
 
 
@@ -183,7 +248,8 @@ InterfaceAddressView::ConfigurationUpdated(const BMessage& message)
 	if (interface == NULL || strcmp(interface, fInterface.Name()) != 0)
 		return;
 
-	_UpdateFields();
+	if (!_HasUnsavedEdits())
+		_UpdateFields();
 }
 
 
@@ -227,6 +293,7 @@ InterfaceAddressView::_UpdateFields()
 	if (!autoConfigure && (index < 0 || status != B_OK
 			|| address.Address().IsEmpty())) {
 		_SetModeField(kModeDisabled);
+		_RememberFields();
 		return;
 	}
 
@@ -253,6 +320,8 @@ InterfaceAddressView::_UpdateFields()
 		} else
 			fGatewayField->SetText(NULL);
 	}
+
+	_RememberFields();
 }
 
 
@@ -269,10 +338,33 @@ InterfaceAddressView::_SetModeField(uint32 mode)
 		fAddressField->SetText(NULL);
 		fNetmaskField->SetText(NULL);
 		fGatewayField->SetText(NULL);
-	} else if (mode == kModeStatic)
-		fAddressField->MakeFocus(true);
+	}
 
 	fLastMode = mode;
+}
+
+
+/*!	Returns whether the user has entered something that hasn't been saved yet.
+	This is only possible in static mode, as the other modes are saved at once.
+*/
+bool
+InterfaceAddressView::_HasUnsavedEdits() const
+{
+	return fLastMode == kModeStatic
+		&& (fKnownMode != kModeStatic
+			|| fKnownAddress != fAddressField->Text()
+			|| fKnownNetmask != fNetmaskField->Text()
+			|| fKnownGateway != fGatewayField->Text());
+}
+
+
+void
+InterfaceAddressView::_RememberFields()
+{
+	fKnownMode = fLastMode;
+	fKnownAddress = fAddressField->Text();
+	fKnownNetmask = fNetmaskField->Text();
+	fKnownGateway = fGatewayField->Text();
 }
 
 
@@ -280,11 +372,30 @@ InterfaceAddressView::_SetModeField(uint32 mode)
 void
 InterfaceAddressView::_UpdateSettings()
 {
+	if (_Mode() == kModeStatic && !_ValidateStaticFields()) {
+		BAlert* alert = new BAlert(B_TRANSLATE("Invalid network settings"),
+			B_TRANSLATE("The static address, netmask, or gateway is invalid. "
+				"Please correct the highlighted fields."), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+		return;
+	}
+
 	BMessage interface;
 	fSettings.GetInterface(fInterface.Name(), interface);
 	BNetworkInterfaceSettings settings(interface);
 
 	settings.SetName(fInterface.Name());
+
+	// If no settings were saved for this interface yet, preserve the default
+	// automatic configuration for the sibling address family so changing one
+	// family (e.g. disabling IPv6) does not silently disable the other.
+	if (settings.CountAddresses() == 0
+		&& (fFamily == AF_INET || fFamily == AF_INET6)) {
+		BNetworkInterfaceAddressSettings siblingAddress;
+		siblingAddress.SetFamily(fFamily == AF_INET ? AF_INET6 : AF_INET);
+		siblingAddress.SetAutoConfigure(true);
+		settings.AddAddress(siblingAddress);
+	}
 
 	// Remove previous address for family
 
@@ -300,14 +411,58 @@ InterfaceAddressView::_UpdateSettings()
 		settings.AddAddress(address);
 	}
 
-	interface.MakeEmpty();
+	// Only replace the addresses, as BNetworkInterfaceSettings does not know
+	// everything that can be saved for an interface.
+	interface.RemoveName("address");
 
-	// TODO: better error reporting!
+	// An interface that has been enabled again must not be taken down by this
+	if ((fInterface.Flags() & IFF_UP) != 0)
+		interface.RemoveName("disabled");
+
 	status_t status = settings.GetMessage(interface);
 	if (status == B_OK)
-		fSettings.AddInterface(interface);
-	else
-		fprintf(stderr, "Could not add interface: %s\n", strerror(status));
+		status = fSettings.AddInterface(interface);
+
+	if (status != B_OK) {
+		BString text;
+		text.SetToFormat(B_TRANSLATE("Could not save the network settings: %s"),
+			strerror(status));
+		BAlert* alert = new BAlert(B_TRANSLATE("Network settings error"),
+			text.String(), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+		return;
+	}
+
+	_RememberFields();
+}
+
+
+bool
+InterfaceAddressView::_ValidateStaticFields()
+{
+	BNetworkAddress mask;
+	bool validAddress = valid_address_text(fFamily, fAddressField->Text(),
+		NULL);
+	bool validMask = valid_address_text(fFamily, fNetmaskField->Text(), &mask);
+	if (validMask) {
+		if (fFamily == AF_INET)
+			validMask = valid_ipv4_netmask(mask);
+		else if (fFamily == AF_INET6)
+			validMask = valid_ipv6_netmask(mask);
+	}
+
+	bool validGateway = true;
+	BString gatewayText(fGatewayField->Text());
+	gatewayText.Trim();
+	if (!gatewayText.IsEmpty()) {
+		validGateway = valid_address_text(fFamily, gatewayText.String(),
+			NULL);
+	}
+
+	fAddressField->MarkAsInvalid(!validAddress);
+	fNetmaskField->MarkAsInvalid(!validMask);
+	fGatewayField->MarkAsInvalid(!validGateway);
+	return validAddress && validMask && validGateway;
 }
 
 

@@ -52,11 +52,6 @@
 
 // Modified to support the Haiku FAT driver.
 
-#ifndef FS_SHELL
-#include <fs_volume.h>
-#include <syscalls.h>
-#endif
-
 #include "sys/param.h"
 #include "sys/systm.h"
 #include "sys/buf.h"
@@ -73,64 +68,16 @@
 #endif
 
 
-#ifdef _KERNEL_MODE
-
-
-static status_t
-_remount_ro(void* voidVolume)
-{
-	struct mount* bsdVolume = (struct mount*)voidVolume;
-	struct msdosfsmount* fatVolume = VFSTOMSDOSFS(bsdVolume);
-
-	char mntpoint[B_PATH_NAME_LENGTH];
-	strlcpy(mntpoint, bsdVolume->mnt_stat.f_mntonname, B_PATH_NAME_LENGTH);
-	char device[B_DEV_NAME_LENGTH];
-	strlcpy(device, fatVolume->pm_dev->si_device, B_DEV_NAME_LENGTH);
-	char fs_name[B_FILE_NAME_LENGTH];
-	strlcpy(fs_name, bsdVolume->mnt_fsvolume->file_system_name, B_FILE_NAME_LENGTH);
-
-	status_t status = _kern_unmount(bsdVolume->mnt_stat.f_mntonname, B_FORCE_UNMOUNT);
-	if (status == B_OK)
-		status = _kern_mount(mntpoint, device, fs_name, B_MOUNT_READ_ONLY, "", 0);
-
-	return status;
-}
-#endif // _KERNEL_MODE
-
-
 void
 msdosfs_integrity_error(struct msdosfsmount* fatVolume)
 {
-	// In fs_shell and userlandfs, there is no way to get the mount point, which would be needed
-	// to unmount and remount.
-#ifdef _KERNEL_MODE
-	if (MOUNTED_READ_ONLY(fatVolume) == 0) {
-		status_t status;
-		thread_id thread;
-
-		// alert the user
-		panic("%s will be switched to read-only mode due to possible corruption.\n"
-			"Install dosfstools and use fsck.fat to inspect it.\n",
-			fatVolume->pm_dev->si_device);
-
-		status = spawn_kernel_thread(_remount_ro, "FAT fault unmount", B_URGENT_PRIORITY,
-			fatVolume->pm_mountp);
-		if (status < B_OK) {
-			dprintf("msdosfs_integrity_error:  failed to spawn thread (%s)\n", strerror(status));
-			return;
-		}
-		thread = status;
-
-		status = resume_thread(thread);
-		if (status != B_OK)
-			dprintf("msdosfs_integrity_error:  failed to resume thread (%s)\n", strerror(status));
-
+	// Refuse further changes, which could spread the damage. The volume stays mounted, so that its
+	// files can still be read, and data that was already accepted is still written back.
+	if (MOUNTED_READ_ONLY(fatVolume)
+		|| atomic_get_and_set(&fatVolume->pm_mountp->mnt_integrity_error, 1) != 0) {
 		return;
 	}
-#endif // _KERNEL_MODE
 
-	dprintf("Possible corruption on %s. Install dosfstools and use fsck.fat to inspect it.\n",
-		fatVolume->pm_dev->si_device);
-
-	return;
+	dprintf("fat: %s is now read-only due to possible corruption. "
+		"Install dosfstools and use fsck.fat to inspect it.\n", fatVolume->pm_dev->si_device);
 }

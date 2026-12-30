@@ -11,6 +11,8 @@
 
 #include <MediaFormats.h>
 
+#include <binary_compatibility/Global.h>
+
 
 Encoder::Encoder()
 	:
@@ -89,6 +91,17 @@ Encoder::WriteChunk(const void* chunkBuffer, size_t chunkSize,
 }
 
 
+status_t
+Encoder::WriteTrackInfo(uint32 code, const void* data, size_t size,
+	uint32 flags)
+{
+	if (fChunkWriter == NULL)
+		return B_NO_INIT;
+
+	return fChunkWriter->AddTrackInfo(code, data, size, flags);
+}
+
+
 void
 Encoder::SetChunkWriter(ChunkWriter* writer)
 {
@@ -107,7 +120,24 @@ Encoder::Perform(perform_code code, void* data)
 }
 
 
-void Encoder::_ReservedEncoder1() {}
+status_t
+Encoder::Flush()
+{
+	return B_OK;
+}
+
+
+// Flush() took the virtual slot of _ReservedEncoder1(). Encoder add-ons
+// built before refer to the old symbol in their vtables and would not load
+// without it. Called in place of Flush(), it does what Flush() does.
+extern "C" status_t
+B_IF_GCC_2(_ReservedEncoder1__Q38BPrivate5media7Encoder,
+	_ZN8BPrivate5media7Encoder17_ReservedEncoder1Ev)(Encoder* encoder)
+{
+	return B_OK;
+}
+
+
 void Encoder::_ReservedEncoder2() {}
 void Encoder::_ReservedEncoder3() {}
 void Encoder::_ReservedEncoder4() {}

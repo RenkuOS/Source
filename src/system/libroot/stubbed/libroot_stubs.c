@@ -639,6 +639,8 @@ void __cxa_guard_acquire() {}
 void __cxa_guard_release() {}
 void __cxa_init_primary_exception() {}
 void __cxa_rethrow() {}
+void __cxa_thread_atexit() {}
+void __cxa_thread_atexit_impl() {}
 void __cxa_throw() {}
 void __cxa_throw_bad_array_new_length() {}
 void __des_setkey() {}
@@ -1063,6 +1065,7 @@ void _kern_delete_timer() {}
 void _kern_disable_debugger() {}
 void _kern_dup() {}
 void _kern_dup2() {}
+void _kern_enter_team_jail() {}
 void _kern_entry_ref_to_path() {}
 void _kern_estimate_max_scheduling_latency() {}
 void _kern_event_queue_create() {}
@@ -1566,6 +1569,7 @@ void endgrent() {}
 void endpwent() {}
 void endspent() {}
 void endutxent() {}
+void enter_team_jail() {}
 void erand48() {}
 void erand48_r() {}
 void erf() {}

@@ -13,6 +13,8 @@
 #define		TIMER_KIND_ARMV7	"armv7"
 #define		TIMER_KIND_OMAP3	"omap3"
 #define		TIMER_KIND_PXA		"pxa"
+#define		TIMER_KIND_TEGRA	"tegra20"
+#define		TIMER_KIND_A9_TWD	"a9twd"
 
 
 typedef struct {

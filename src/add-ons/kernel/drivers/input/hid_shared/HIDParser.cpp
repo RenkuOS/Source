@@ -18,6 +18,12 @@
 #include <string.h>
 
 
+// The descriptor comes from the device, so the parser bounds what it is
+// willing to build from it.
+static const int32 kMaxUsagesPerMainItem = 12288;
+	// same as Linux' HID_MAX_USAGES
+static const uint32 kMaxCollectionDepth = 32;
+
 static uint8 sItemSize[4] = { 0, 1, 2, 4 };
 static int8 sUnitExponent[16] = {
 	// really just a 4 bit signed value
@@ -61,6 +67,8 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 	}
 
 	HIDCollection *collection = fRootCollection;
+	uint32 collectionDepth = 0;
+	status_t result = B_OK;
 	const uint8 *pointer = reportDescriptor;
 	const uint8 *end = pointer + descriptorLength;
 
@@ -69,9 +77,20 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 		size_t itemSize = sItemSize[item->size];
 		uint32 data = 0;
 
+		// never read item data past the end of the descriptor; a truncated
+		// trailing item is dropped like the rest of a cut off descriptor
+		if ((size_t)(end - pointer) < sizeof(item_prefix) + itemSize) {
+			TRACE_ALWAYS("descriptor truncated in item header\n");
+			break;
+		}
+
 		if (item->type == ITEM_TYPE_LONG) {
 			long_item *longItem = (long_item *)item;
 			itemSize += longItem->data_size;
+			if ((size_t)(end - pointer) < sizeof(item_prefix) + itemSize) {
+				TRACE_ALWAYS("descriptor truncated in long item\n");
+				break;
+			}
 		} else {
 			short_item *shortItem = (short_item *)item;
 			switch (itemSize) {
@@ -117,6 +136,13 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 				}
 
 				if (item->tag == ITEM_TAG_MAIN_COLLECTION) {
+					// the collection tree is walked recursively later on
+					if (collectionDepth >= kMaxCollectionDepth) {
+						TRACE_ALWAYS("collections nested too deeply\n");
+						result = B_BAD_DATA;
+						break;
+					}
+
 					HIDCollection *newCollection
 						= new(std::nothrow) HIDCollection(collection,
 							(uint8)data, localState);
@@ -127,6 +153,7 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 
 					collection->AddChild(newCollection);
 					collection = newCollection;
+					collectionDepth++;
 				} else if (item->tag == ITEM_TAG_MAIN_END_COLLECTION) {
 					if (collection == fRootCollection) {
 						TRACE_ALWAYS("end collection with no open one\n");
@@ -134,6 +161,7 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 					}
 
 					collection = collection->Parent();
+					collectionDepth--;
 				} else {
 					uint8 reportType = HID_REPORT_TYPE_ANY;
 					switch (item->tag) {
@@ -173,8 +201,10 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 						localState.string_index = localState.string_minimum;
 
 					main_item_data *mainData = (main_item_data *)&data;
-					target->AddMainItem(globalState, localState, *mainData,
-						collection);
+					result = target->AddMainItem(globalState, localState,
+						*mainData, collection);
+					if (result != B_OK)
+						break;
 				}
 
 				// reset the local item state
@@ -268,6 +298,11 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 				switch (item->tag) {
 					case ITEM_TAG_LOCAL_USAGE:
 					{
+						if (usageStack.Count() >= kMaxUsagesPerMainItem) {
+							TRACE_ALWAYS("too many usages, ignoring usage\n");
+							break;
+						}
+
 						usage_value value;
 						value.is_extended = itemSize == sizeof(uint32);
 						value.u.extended = data;
@@ -296,11 +331,20 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 						if (localState.usage_minimum.u.extended
 							<= localState.usage_maximum.u.extended) {
 
-							uint32 count = localState.usage_maximum.u.extended
-								- localState.usage_minimum.u.extended + 1;
+							// a range can span up to 2^32 usages, only expand
+							// what can still be used by one main item
+							uint64 count
+								= (uint64)localState.usage_maximum.u.extended
+									- localState.usage_minimum.u.extended + 1;
+							uint64 room = kMaxUsagesPerMainItem
+								- min_c(usageStack.Count(), kMaxUsagesPerMainItem);
+							if (count > room) {
+								TRACE_ALWAYS("usage range too large, truncating\n");
+								count = room;
+							}
 							usage_value value = localState.usage_minimum;
 
-							for (uint32 n = 0; n < count ; n++) {
+							for (uint64 n = 0; n < count ; n++) {
 								if (usageStack.PushBack(value) == B_NO_MEMORY) {
 									TRACE_ALWAYS(
 										"no memory when growing usages\n");
@@ -365,6 +409,9 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 			}
 		}
 
+		if (result != B_OK)
+			break;
+
 		pointer += itemSize + sizeof(item_prefix);
 	}
 
@@ -375,7 +422,7 @@ HIDParser::ParseReportDescriptor(const uint8 *reportDescriptor,
 		state = next;
 	}
 
-	return B_OK;
+	return result;
 }
 
 

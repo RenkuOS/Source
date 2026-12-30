@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators shared ;
+
+SubDirHdrs $(HAIKU_TOP) src add-ons translators shared ;
+
+SimpleTest stream_buffer_test :
+	stream_buffer_test.cpp
+	StreamBuffer.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+SEARCH on [ FGristFiles StreamBuffer.cpp ]
+	= [ FDirName $(HAIKU_TOP) src add-ons translators shared ] ;

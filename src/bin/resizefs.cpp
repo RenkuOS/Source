@@ -5,7 +5,9 @@
  */
 
 
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <DiskDevice.h>
 #include <DiskDeviceRoster.h>
@@ -23,12 +25,15 @@ main(int argc, char** argv)
 	if (argc != 3) {
 		fprintf(stderr, "Usage: %s <device> <size>\n"
 			"Resize volume on <device> to new size <size> (in bytes, suffixes "
-			"'k', 'm', 'g', 't' are interpreted as KiB, Mib, GiB, TiB).\n",
+			"'k', 'm', 'g', 't' are interpreted as KiB, Mib, GiB, TiB), or "
+			"to\nthe largest size possible with \"max\".\n",
 			kProgramName);
 		return 1;
 	}
 
-	int64 size = parse_size(argv[2]);
+	// The disk systems trim the largest size to what they can do
+	const bool maxSize = strcmp(argv[2], "max") == 0;
+	int64 size = maxSize ? INT64_MAX : parse_size(argv[2]);
 	if (size <= 0) {
 		fprintf(stderr, "%s: The new size \"%s\" is not a number\n",
 			kProgramName, argv[2]);
@@ -63,7 +68,7 @@ main(int argc, char** argv)
 	if (status != B_OK) {
 		fprintf(stderr, "%s: Could not prepare the device for modifications: "
 			"%s\n", kProgramName, strerror(status));
-		return false;
+		return 1;
 	}
 
 	// Check if the partition supports resizing
@@ -98,7 +103,10 @@ main(int argc, char** argv)
 		return 1;
 	}
 
-	if (validatedSize != size) {
+	if (maxSize) {
+		printf("Resizing from %" B_PRId64 " to %" B_PRId64 " bytes.\n",
+			partition->Size(), (int64)validatedSize);
+	} else if (validatedSize != size) {
 		printf("The requested size (%" B_PRId64 " bytes) was not accepted.\n"
 			"Resize to %" B_PRId64 " bytes instead? (y/N): ", size,
 			(int64)validatedSize);

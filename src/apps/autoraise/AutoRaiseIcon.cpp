@@ -3,6 +3,7 @@
 
 #include "AutoRaiseIcon.h"
 #include <stdlib.h>
+#include <string.h>
 #include <Catalog.h>
 #include <DataIO.h>
 #include <Screen.h>
@@ -219,6 +220,9 @@ void TrayView::_init()
 	polling_delay = 100000;
 	fPollerSem = create_sem(0, "AutoRaise poller sync");
 	last_raiser_thread = 0;
+	fFronterSem = create_sem(0, "AutoRaise fronter stop");
+	memset(fFronterThreads, 0, sizeof(fFronterThreads));
+	fFronterCount = 0;
 	fNormalMM = mouse_mode();
 
 	_activeIcon = NULL;
@@ -296,6 +300,15 @@ TrayView::~TrayView(){
 	}
 	delete_sem(fPollerSem);
 	wait_for_thread(poller_thread, &ret);
+	// A fronter thread runs this add-on's code for up to the raise delay.
+	// Deskbar unloads the add-on once this view is gone, so they must be
+	// done first. The poller thread is gone, so no new one starts.
+	// Deleting the semaphore ends their wait at once.
+	delete_sem(fFronterSem);
+	for (int32 i = 0; i < kMaxFronters; i++) {
+		if (fFronterThreads[i] > 0)
+			wait_for_thread(fFronterThreads[i], &ret);
+	}
 	if (_activeIcon) delete _activeIcon;
 	if (_inactiveIcon) delete _inactiveIcon;
 	if (_settings) delete _settings;
@@ -398,8 +411,13 @@ int32 fronter(void *arg)
 	int32 ws = current_workspace();
 	volatile int32 tok = tv->current_window;
 	sem_id sem = tv->fPollerSem;
+	sem_id stopSem = tv->fFronterSem;
 
-	snooze(tv->raise_delay);
+	// The raise delay, cut short when the view is being removed.
+	if (acquire_sem_etc(stopSem, 1, B_RELATIVE_TIMEOUT, tv->raise_delay)
+			!= B_TIMED_OUT) {
+		return B_OK;
+	}
 
 	if (acquire_sem(sem) != B_OK)
 		return B_OK; // this really needs a better locking model...
@@ -477,7 +495,11 @@ PRINT(("if (!%s && (%li, %li)isin(%" B_PRId32 ")(%" B_PRId32 ", %" B_PRId32
 					if ((tv->_settings->Mode() == Mode_All) || (wi->team == tv->fDeskbarTeam)) {
 						tv->current_window = wi->server_token;
 						tok = wi->server_token;
-						resume_thread(tv->last_raiser_thread = spawn_thread(fronter, "fronter", B_NORMAL_PRIORITY, (void *)tv));
+						thread_id raiser = spawn_thread(fronter, "fronter", B_NORMAL_PRIORITY, (void *)tv);
+						tv->last_raiser_thread = raiser;
+						if (raiser >= 0)
+							tv->RememberFronter(raiser);
+						resume_thread(raiser);
 						goto zzz;
 					} else if (tv->_settings->Mode() == Mode_DeskbarTouch) // give up, before we find Deskbar under it
 						goto zzz;
@@ -543,9 +565,9 @@ void TrayView::MessageReceived(BMessage* message)
 		}
 		case REMOVE_FROM_TRAY:
 		{
-			thread_id tid = spawn_thread(removeFromDeskbar, "RemoveFromDeskbar", B_NORMAL_PRIORITY, (void*)this);
-			if (tid != 0) resume_thread(tid);
-
+			// RemoveItem() by name only posts a request. A thread of its own
+			// would still run here while Deskbar unloads the add-on.
+			removeFromDeskbar(NULL);
 			break;
 		}
 		case B_ABOUT_REQUESTED:
@@ -570,6 +592,19 @@ AutoRaiseSettings *TrayView::Settings() const
 {
 	return _settings;
 }
+
+// Called by the poller thread only, so the list needs no lock: the
+// destructor reads it after that thread has ended.
+void TrayView::RememberFronter(thread_id thread)
+{
+	int32 slot = fFronterCount++ % kMaxFronters;
+	if (fFronterThreads[slot] > 0) {
+		status_t ignored;
+		wait_for_thread(fFronterThreads[slot], &ignored);
+	}
+	fFronterThreads[slot] = thread;
+}
+
 
 void TrayView::SetActive(bool st)
 {

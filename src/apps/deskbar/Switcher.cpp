@@ -513,6 +513,11 @@ TSwitchManager::MessageReceived(BMessage* message)
 
 		case B_SOME_APP_LAUNCHED:
 		{
+			// The icon is a copy for us to free: TTeamGroup caches its own.
+			BBitmap* icon = NULL;
+			if (message->FindPointer("icon", (void**)&icon) == B_OK)
+				delete icon;
+
 			const char* name;
 			uint32 flags;
 			const char* signature;
@@ -568,6 +573,27 @@ TSwitchManager::MessageReceived(BMessage* message)
 				ASSERT(group);
 				if (group->TeamList()->HasItem((void*)(addr_t)team)) {
 					group->TeamList()->RemoveItem((void*)(addr_t)team);
+					break;
+				}
+			}
+			break;
+		}
+
+		case kUpdateTeamIcon:
+		{
+			team_id team = -1;
+			if (message->FindInt32("team", &team) != B_OK)
+				break;
+
+			int32 teamCount = fGroupList.CountItems();
+			for (int32 index = 0; index < teamCount; index++) {
+				TTeamGroup* group = (TTeamGroup*)fGroupList.ItemAt(index);
+				ASSERT(group);
+				if (group->TeamList()->HasItem((void*)(addr_t)team)) {
+					if (group->CacheTeamIcons(fSmallIconSize, fLargeIconSize)
+							== B_OK) {
+						fWindow->Redraw(index);
+					}
 					break;
 				}
 			}

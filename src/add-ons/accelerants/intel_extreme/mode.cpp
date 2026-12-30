@@ -142,14 +142,13 @@ set_frame_buffer_registers(uint32 offset, uint32 hStart)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SER5)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)
 		|| sharedInfo.device_type.InFamily(INTEL_FAMILY_SOC0)) {
-		// Alder Lake's PLANE_OFFSET is the same x/y register (PLANE_SURF needs 4K alignment)
+		// From Skylake on, the planes have no linear offset register any more,
+		// only PLANE_OFFSET with x and y (PLANE_SURF needs 4K alignment).
 		if (sharedInfo.device_type.InGroup(INTEL_GROUP_HAS)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_VLV)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_CHV)
 			|| sharedInfo.device_type.InGroup(INTEL_GROUP_BDW)
-//			|| sharedInfo.device_type.InGroup(INTEL_GROUP_SKY)
-			|| sharedInfo.device_type.InGroup(INTEL_GROUP_KBY)
-			|| sharedInfo.device_type.InGroup(INTEL_GROUP_ALD)) {
+			|| sharedInfo.device_type.InFamily(INTEL_FAMILY_LAKE)) {
 			uint32 offsetValue = ((uint32)mode.v_display_start << 16) | hStart;
 			write32(INTEL_DISPLAY_A_OFFSET_HAS + offset, offsetValue);
 			read32(INTEL_DISPLAY_A_OFFSET_HAS + offset);
@@ -186,8 +185,10 @@ port_on_pipe(pipe_index pipe)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
 		Port* port = gInfo->ports[i];
-		if (port != NULL && port->GetPipe() != NULL && port->GetPipe()->Index() == pipe)
+		if (is_port_connected(port) && port->GetPipe() != NULL
+			&& port->GetPipe()->Index() == pipe) {
 			return port;
+		}
 	}
 	return NULL;
 }
@@ -263,29 +264,196 @@ static const display_mode kScaledHighDPIModes[] = {
 /*!	Returns whether the EDID the mode list is built from is that of a
 	high-DPI internal panel. Only then is a smaller mode scaled by the panel
 	fitter; an external monitor would be sent the nominal timings directly.
+	\a edidPort is the port the EDID was read from, or NULL for the EDID the
+	VESA BIOS gave at boot.
 */
 static bool
-edid_is_high_dpi_internal_panel()
+edid_is_high_dpi_internal_panel(Port* edidPort)
 {
-	const display_timing& panel = gInfo->shared_info->panel_timing;
-	if (!gInfo->has_edid || !gInfo->shared_info->got_vbt
-		|| panel.h_display < 3000) {
+	if (!gInfo->has_edid)
 		return false;
-	}
 
 	// The first detailed timing is the preferred, native one.
+	const edid1_detailed_timing* native = NULL;
 	for (uint32 i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; i++) {
 		const edid1_detailed_monitor& monitor
 			= gInfo->edid_info.detailed_monitor[i];
-		if (monitor.monitor_desc_type != EDID1_IS_DETAILED_TIMING)
-			continue;
-
-		const edid1_detailed_timing& timing = monitor.data.detailed_timing;
-		return timing.h_active == panel.h_display
-			&& timing.v_active == panel.v_display;
+		if (monitor.monitor_desc_type == EDID1_IS_DETAILED_TIMING) {
+			native = &monitor.data.detailed_timing;
+			break;
+		}
 	}
+	if (native == NULL || native->h_active < 3000)
+		return false;
 
+	// Ask the port, as its SetDisplayMode() does before it scales: the VBT
+	// panel timing can be a placeholder (1366x768 on a Dell XPS 15 9560 with
+	// a 3840x2160 panel).
+	if (edidPort != NULL)
+		return edidPort->IsInternalPanel();
+
+	// Without the port, the EDID is the panel's if the VBT has its size.
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	return gInfo->shared_info->got_vbt
+		&& native->h_active == panel.h_display
+		&& native->v_active == panel.v_display;
+}
+
+
+/*!	Returns whether \a panelPort is the only display. The mode set gives
+	every port in gInfo->ports (the ones found connected) the same mode, and
+	only the panel scales a smaller one; a monitor next to it would be sent
+	the nominal timings. Without the port, allow at most one display.
+*/
+static bool
+is_only_display(Port* panelPort)
+{
+	uint32 count = 0;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (!is_port_connected(gInfo->ports[i]))
+			continue;
+		if (panelPort != NULL ? gInfo->ports[i] != panelPort : ++count > 1)
+			return false;
+	}
+	return true;
+}
+
+
+//! Refresh live hot-plug state under accelerant_lock and assign pipes if needed
+static void
+refresh_hotplug_ports_locked(bool allowTeardown)
+{
+	bool changed = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL
+			&& gInfo->ports[i]->RefreshConnection(allowTeardown)) {
+			changed = true;
+		}
+	}
+	if (changed || allowTeardown)
+		assign_pipes();
+}
+
+
+//! Refresh live hot-plug state; hardware teardown runs only in intel_set_display_mode()
+static void
+refresh_hotplug_ports(bool allowTeardown)
+{
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+	refresh_hotplug_ports_locked(allowTeardown);
+}
+
+
+//! Whether any port stays in gInfo->ports[] when disconnected (hot-pluggable)
+static bool
+has_hotpluggable_port()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->KeepWhenDisconnected())
+			return true;
+	}
 	return false;
+}
+
+
+//! Whether any connected port drives an internal panel (LVDS/eDP)
+static bool
+has_internal_panel()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (is_port_connected(gInfo->ports[i])
+			&& gInfo->ports[i]->IsInternalPanel()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+
+/*!	The internal panel, if it is the only display and no other one can be
+	plugged in later, or NULL. The mode list and the current mode stay when a
+	monitor is plugged in, and it must not get the panel's refresh rate.
+*/
+static Port*
+only_internal_panel()
+{
+	if (has_hotpluggable_port())
+		return NULL;
+
+	Port* panel = NULL;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		Port* port = gInfo->ports[i];
+		if (!is_port_connected(port))
+			continue;
+		if (panel != NULL || !port->IsInternalPanel())
+			return NULL;
+		panel = port;
+	}
+	return panel;
+}
+
+
+/*!	Gives \a mode the refresh rate of the timing \a panel really sends for
+	it: a panel that scales a mode runs at its own timing. Only the pixel
+	clock changes.
+*/
+static void
+use_panel_refresh(Port* panel, display_mode& mode)
+{
+	display_timing hardware;
+	panel->ScaledTiming(mode, hardware, true);
+
+	const uint64 hardwareTotal = (uint64)hardware.h_total * hardware.v_total;
+	if (hardwareTotal == 0)
+		return;
+
+	mode.timing.pixel_clock = ((uint64)hardware.pixel_clock
+		* mode.timing.h_total * mode.timing.v_total + hardwareTotal / 2)
+		/ hardwareTotal;
+}
+
+
+//! Refresh rate of \a mode in tenths of a Hz.
+static uint32
+refresh_tenths(const display_mode& mode)
+{
+	const uint64 total = (uint64)mode.timing.h_total * mode.timing.v_total;
+	if (total == 0)
+		return 0;
+	return ((uint64)mode.timing.pixel_clock * 10000 + total / 2) / total;
+}
+
+
+/*!	When an internal panel is the only display, lists every mode with the
+	refresh rate the panel really runs it at, and each such mode once.
+	Returns the new mode count.
+*/
+static uint32
+list_panel_refresh(display_mode* list, uint32 count)
+{
+	Port* panel = only_internal_panel();
+	if (panel == NULL)
+		return count;
+
+	uint32 kept = 0;
+	for (uint32 i = 0; i < count; i++) {
+		display_mode mode = list[i];
+		use_panel_refresh(panel, mode);
+
+		bool duplicate = false;
+		for (uint32 j = 0; j < kept && !duplicate; j++) {
+			const display_mode& other = list[j];
+			duplicate = other.timing.h_display == mode.timing.h_display
+				&& other.timing.v_display == mode.timing.v_display
+				&& other.virtual_width == mode.virtual_width
+				&& other.virtual_height == mode.virtual_height
+				&& other.space == mode.space
+				&& refresh_tenths(other) == refresh_tenths(mode);
+		}
+		if (!duplicate)
+			list[kept++] = mode;
+	}
+	return kept;
 }
 
 
@@ -295,7 +463,9 @@ max_port_pixel_clock()
 {
 	uint32 limit = 0;
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		uint32 portLimit = gInfo->ports[i] != NULL ? gInfo->ports[i]->MaxPixelClock() : 0;
+		if (!is_port_connected(gInfo->ports[i]))
+			continue;
+		uint32 portLimit = gInfo->ports[i]->MaxPixelClock();
 		if (portLimit != 0 && (limit == 0 || portLimit < limit))
 			limit = portLimit;
 	}
@@ -308,8 +478,10 @@ static bool
 ports_support_pixel_clock(uint32 pixelClock)
 {
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] != NULL && !gInfo->ports[i]->SupportsPixelClock(pixelClock))
+		if (is_port_connected(gInfo->ports[i])
+			&& !gInfo->ports[i]->SupportsPixelClock(pixelClock)) {
 			return false;
+		}
 	}
 	return true;
 }
@@ -330,13 +502,16 @@ create_mode_list(void)
 {
 	CALLED();
 
+	Port* edidPort = NULL;
+
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
+		if (!is_port_connected(gInfo->ports[i]))
 			continue;
 
 		status_t status = gInfo->ports[i]->GetEDID(&gInfo->edid_info);
 		if (status == B_OK) {
 			gInfo->has_edid = true;
+			edidPort = gInfo->ports[i];
 			break;
 		}
 	}
@@ -392,20 +567,32 @@ create_mode_list(void)
 		// Otherwise return the 'real' list of modes
 		const display_mode* scaledModes = NULL;
 		uint32 scaledModeCount = 0;
-		if (edid_is_high_dpi_internal_panel()) {
+		if (edid_is_high_dpi_internal_panel(edidPort)
+			&& is_only_display(edidPort)) {
 			scaledModes = kScaledHighDPIModes;
 			scaledModeCount = B_COUNT_OF(kScaledHighDPIModes);
+		}
+
+		// Keep full internal panel modes in the static list when a hot-pluggable
+		// port is present next to an internal panel; intel_propose_display_mode()
+		// enforces the live clock limit while HDMI is connected. Without an
+		// internal panel, keep static filtering so refused modes are omitted.
+		check_display_mode_hook modeFilter = NULL;
+		if (max_port_pixel_clock() != 0
+			&& (!has_hotpluggable_port() || !has_internal_panel())) {
+			modeFilter = limit_modes_for_ports;
 		}
 
 		gInfo->mode_list_area = create_display_modes("intel extreme modes",
 			gInfo->has_edid ? &gInfo->edid_info : NULL, scaledModes,
 			scaledModeCount, supportedSpaces, colorSpaceCount,
-			max_port_pixel_clock() != 0 ? limit_modes_for_ports : NULL, &list,
-			&count);
+			modeFilter, &list, &count);
 	}
 
 	if (gInfo->mode_list_area < B_OK)
 		return gInfo->mode_list_area;
+
+	count = list_panel_refresh(list, count);
 
 	if (combine_capable()) {
 		// Offer every mode a second time with both screens side by side (same timing on both).
@@ -531,6 +718,11 @@ intel_propose_display_mode(display_mode* target, const display_mode* low,
 	if (handle_multimon_tunnel(target, low, high, tunnelResult))
 		return tunnelResult;
 
+	// Refresh connection state and EDID for live clock/mode validation
+	// without tearing down display hardware during a query; unplugged port
+	// teardown happens in intel_set_display_mode().
+	refresh_hotplug_ports(false);
+
 	display_mode mode = *target;
 
 	if (sanitize_display_mode(*target)) {
@@ -604,6 +796,8 @@ intel_set_display_mode(display_mode* mode)
 
 	intel_shared_info &sharedInfo = *gInfo->shared_info;
 	Autolock locker(sharedInfo.accelerant_lock);
+
+	refresh_hotplug_ports_locked(true);
 
 	// First register dump
 	//dump_registers();
@@ -723,9 +917,7 @@ intel_set_display_mode(display_mode* mode)
 
 	// Go over each port and set the display mode
 	for (uint32 i = 0; i < gInfo->port_count; i++) {
-		if (gInfo->ports[i] == NULL)
-			continue;
-		if (!gInfo->ports[i]->IsConnected())
+		if (gInfo->ports[i] == NULL || !gInfo->ports[i]->IsConnected())
 			continue;
 
 		status_t status = gInfo->ports[i]->SetDisplayMode(&target, colorMode);
@@ -733,9 +925,27 @@ intel_set_display_mode(display_mode* mode)
 			ERROR("%s: Unable to set display mode!\n", __func__);
 	}
 
+	// A panel that scales the mode runs at its own timing: report the refresh
+	// rate it really has, also to the caller (app_server keeps this mode).
+	// The whole timing goes back: intel_propose_display_mode() may have
+	// changed the totals the pixel clock was computed for.
+	Port* panel = only_internal_panel();
+	if (panel != NULL) {
+		use_panel_refresh(panel, target);
+		mode->timing = target.timing;
+	}
+
+	// Valleyview: the panel has pipe A without a port of its own; it shows
+	// nothing while a monitor runs on another pipe. Its backlight stays on:
+	// a duty cycle of 0 outlives a crash and a warm restart.
+	if (sharedInfo.device_type.InGroup(INTEL_GROUP_VLV) && gInfo->port_count > 0
+		&& port_on_pipe(INTEL_PIPE_A) == NULL) {
+		gInfo->pipes[0]->Enable(false);
+	}
+
 	TRACE("%s: Port configuration completed successfully!\n", __func__);
 
-	// We set the same color mode across all pipes
+	// We set the same color mode across all pipes, and make them linear
 	program_pipe_color_modes(colorMode);
 
 	// TODO: This may not be neccesary (see DPMS OFF at top)
@@ -774,6 +984,9 @@ intel_set_display_mode(display_mode* mode)
 	set_frame_buffer_base();
 		// triggers writing back double-buffered registers
 		// which is INTEL_DISPLAY_X_BYTES_PER_ROW only apparantly
+
+	if (sharedInfo.device_type.InGroup(INTEL_GROUP_VLV))
+		vlv_update_cursor_b();
 
 	// Second register dump
 	//dump_registers();
@@ -860,6 +1073,155 @@ intel_get_backlight_register(bool period)
 }
 
 
+static const bigtime_t kMonitorCommandInterval = 50000;
+	// DDC/CI: what a monitor needs between two commands
+static const bigtime_t kMonitorBrightnessLifetime = 2000000;
+	// how long the monitor's answer, or its silence, is taken for granted
+
+static i2c_bus sMonitorBus;
+static status_t sMonitorBusStatus = B_NO_INIT;
+static bigtime_t sMonitorCommandTime = 0;
+static status_t sMonitorBrightnessStatus = B_NO_INIT;
+static bigtime_t sMonitorBrightnessTime = 0;
+static uint16 sMonitorBrightness = 0;
+static uint16 sMonitorMaxBrightness = 0;
+
+
+/*!	Without a built-in panel, the brightness is the monitor's own, set over DDC/CI.
+	Sets up the channel to the first monitor that can have one.
+*/
+static status_t
+init_monitor_bus()
+{
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i]->IsInternalPanel())
+			return B_UNSUPPORTED;
+	}
+
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		Port* port = gInfo->ports[i];
+		// only the DDC pins of a TMDS sink (HDMI, DVI): DDC/CI over a DisplayPort AUX
+		// channel is untested
+		if (port == NULL || (port->Type() != INTEL_PORT_TYPE_DVI
+				&& port->Type() != INTEL_PORT_TYPE_HDMI)) {
+			continue;
+		}
+		if (port->SetupI2c(&sMonitorBus) == B_OK && sMonitorBus.send_receive == NULL)
+			return B_OK;
+	}
+	return B_UNSUPPORTED;
+}
+
+
+static void
+wait_for_monitor()
+{
+	bigtime_t wait = sMonitorCommandTime + kMonitorCommandInterval - system_time();
+	if (wait > 0)
+		snooze(wait);
+}
+
+
+/*!	Asks the monitor for its brightness, unless its last answer is recent.
+	The caller holds the accelerant lock.
+*/
+static status_t
+update_monitor_brightness()
+{
+	if (sMonitorBusStatus == B_NO_INIT)
+		sMonitorBusStatus = init_monitor_bus();
+	if (sMonitorBusStatus != B_OK)
+		return sMonitorBusStatus;
+
+	if (sMonitorBrightnessStatus != B_NO_INIT
+		&& system_time() - sMonitorBrightnessTime < kMonitorBrightnessLifetime) {
+		return sMonitorBrightnessStatus;
+	}
+
+	uint16 value = 0;
+	uint16 maximum = 0;
+	wait_for_monitor();
+	status_t status = ddc2_get_vcp_feature(&sMonitorBus, DDC_VCP_LUMINANCE, &value, &maximum);
+	sMonitorCommandTime = system_time();
+	if (status == B_OK && maximum == 0)
+		status = B_BAD_DATA;
+
+	if (status == B_OK) {
+		sMonitorBrightness = std::min(value, maximum);
+		sMonitorMaxBrightness = maximum;
+	} else if (sMonitorBrightnessStatus == B_OK) {
+		// a monitor that has answered keeps the brightness, at its last known value
+		status = B_OK;
+	}
+	if (status != sMonitorBrightnessStatus) {
+		if (status == B_OK) {
+			TRACE("%s: the monitor's brightness is %u of %u (DDC/CI)\n", __func__, value,
+				maximum);
+		} else {
+			TRACE("%s: the monitor gives no brightness over DDC/CI: %s\n", __func__,
+				strerror(status));
+		}
+	}
+	sMonitorBrightnessStatus = status;
+	sMonitorBrightnessTime = system_time();
+	return status;
+}
+
+
+//! The caller holds the accelerant lock, and update_monitor_brightness() succeeded.
+static status_t
+set_monitor_brightness(float brightness)
+{
+	uint16 value = (uint16)(brightness * sMonitorMaxBrightness + 0.5f);
+	if (value == sMonitorBrightness)
+		return B_OK;
+
+	wait_for_monitor();
+	status_t status = ddc2_set_vcp_feature(&sMonitorBus, DDC_VCP_LUMINANCE, value);
+	sMonitorCommandTime = system_time();
+	if (status != B_OK)
+		return status;
+
+	sMonitorBrightness = value;
+	sMonitorBrightnessTime = sMonitorCommandTime;
+	return B_OK;
+}
+
+
+// On Lynx Point (Haswell) PCH, firmware such as Apple EFI may leave backlight
+// PWM driven by the CPU registers with BLM_PCH_OVERRIDE_ENABLE cleared, in
+// which case writes to BLC_PWM_PCH_CTL2 are ignored by the hardware. Hand off
+// the current CPU duty cycle to the PCH override register and disable the CPU
+// PWM enable bit so native PCH backlight control takes effect.
+static void
+intel_lpt_ensure_pch_override()
+{
+	if (gInfo->shared_info->pch_info != INTEL_PCH_LPT)
+		return;
+
+	uint32 pchCtl1 = read32(BLC_PWM_PCH_CTL1);
+	uint32 cpuCtl2 = read32(PCH_BLC_PWM_CTL2);
+	if ((pchCtl1 & BLM_PCH_PWM_ENABLE) != 0
+		&& (pchCtl1 & BLM_PCH_OVERRIDE_ENABLE) == 0
+		&& (cpuCtl2 & BLM_CPU_PWM_ENABLE) != 0) {
+		uint32 pchCtl2 = read32(BLC_PWM_PCH_CTL2);
+		uint32 pchPeriod = pchCtl2 >> 16;
+		if (pchPeriod == 0)
+			return;
+		uint32 cpuDuty = read32(PCH_BLC_PWM_CTL) & 0xffff;
+		if (cpuDuty > pchPeriod)
+			cpuDuty = pchPeriod;
+		TRACE("LPT backlight in CPU mode (pchCtl1=%#" B_PRIx32
+			", pchCtl2=%#" B_PRIx32 ", cpuCtl2=%#" B_PRIx32
+			", cpuDuty=%#" B_PRIx32 "), switching to PCH override\n",
+			pchCtl1, pchCtl2, cpuCtl2, cpuDuty);
+		write32(BLC_PWM_PCH_CTL2, (pchCtl2 & 0xffff0000) | cpuDuty);
+		write32(BLC_PWM_PCH_CTL1, pchCtl1 | BLM_PCH_OVERRIDE_ENABLE);
+		write32(PCH_BLC_PWM_CTL2, cpuCtl2 & ~BLM_CPU_PWM_ENABLE);
+	}
+}
+
+
 status_t
 intel_set_brightness(float brightness)
 {
@@ -867,6 +1229,14 @@ intel_set_brightness(float brightness)
 
 	if (brightness < 0 || brightness > 1)
 		return B_BAD_VALUE;
+
+	{
+		Autolock locker(gInfo->shared_info->accelerant_lock);
+		if (update_monitor_brightness() == B_OK)
+			return set_monitor_brightness(brightness);
+	}
+
+	intel_lpt_ensure_pch_override();
 
 	// The "duty cycle" is a proportion of the period (0 = backlight off,
 	// period = maximum brightness).
@@ -877,6 +1247,8 @@ intel_set_brightness(float brightness)
 
 	if (gInfo->shared_info->pch_info >= INTEL_PCH_CNP) {
 		uint32_t period = read32(intel_get_backlight_register(true));
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness);
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
@@ -884,6 +1256,8 @@ intel_set_brightness(float brightness)
 		write32(intel_get_backlight_register(false), duty);
 	} else if (gInfo->shared_info->pch_info >= INTEL_PCH_LPT) {
 		uint32_t period = read32(intel_get_backlight_register(true)) >> 16;
+		if (period == 0)
+			return B_UNSUPPORTED;
 
 		uint32_t duty = (uint32_t)(period * brightness) & 0xffff;
 		duty = std::max(duty, (uint32_t)gInfo->shared_info->min_brightness);
@@ -944,6 +1318,16 @@ intel_get_brightness(float* brightness)
 	if (brightness == NULL)
 		return B_BAD_VALUE;
 
+	{
+		Autolock locker(gInfo->shared_info->accelerant_lock);
+		if (update_monitor_brightness() == B_OK) {
+			*brightness = (float)sMonitorBrightness / sMonitorMaxBrightness;
+			return B_OK;
+		}
+	}
+
+	intel_lpt_ensure_pch_override();
+
 	uint32_t duty;
 	uint32_t period;
 
@@ -975,6 +1359,9 @@ intel_get_brightness(float* brightness)
 			duty >>= 1;
 		}
 	}
+	if (period == 0)
+		return B_UNSUPPORTED;
+
 	*brightness = (float)duty / period;
 
 	return B_OK;

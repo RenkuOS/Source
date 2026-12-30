@@ -6,6 +6,8 @@
 
 #include "ResizeVisitor.h"
 
+#include "Volume.h"
+
 
 ResizeVisitor::ResizeVisitor(Volume* volume)
 	:
@@ -17,5 +19,6 @@ ResizeVisitor::ResizeVisitor(Volume* volume)
 status_t
 ResizeVisitor::Resize(off_t size, disk_job_id job)
 {
-	return B_NOT_SUPPORTED;
+	// Only growing is supported, which doesn't need to visit any nodes
+	return GetVolume()->Grow(size);
 }

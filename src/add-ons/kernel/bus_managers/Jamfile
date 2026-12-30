@@ -5,7 +5,9 @@ SubInclude HAIKU_TOP src add-ons kernel bus_managers agp_gart ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers ata ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers fdt ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers firewire ;
-SubInclude HAIKU_TOP src add-ons kernel bus_managers hyperv ;
+if $(TARGET_KERNEL_ARCH_DIR) in x86 arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel bus_managers hyperv ;
+}
 SubInclude HAIKU_TOP src add-ons kernel bus_managers i2c ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers isa ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers mmc ;
@@ -13,5 +15,6 @@ SubInclude HAIKU_TOP src add-ons kernel bus_managers pci ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers ps2 ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers random ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers scsi ;
+SubInclude HAIKU_TOP src add-ons kernel bus_managers spi ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers usb ;
 SubInclude HAIKU_TOP src add-ons kernel bus_managers virtio ;

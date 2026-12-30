@@ -36,6 +36,9 @@ public:
 			BHttpSession&		operator=(BHttpSession&&) noexcept = delete;
 
 	// Requests
+	// When a target is supplied, decompressed bodies are streamed to it without
+	// the in-memory decompressed-body limit. If the target is memory-backed,
+	// the caller must enforce an appropriate size limit.
 			BHttpResult			Execute(BHttpRequest&& request, BBorrow<BDataIO> target = nullptr,
 									BMessenger observer = BMessenger());
 			void				Cancel(int32 identifier);

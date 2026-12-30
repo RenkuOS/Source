@@ -143,7 +143,7 @@ bool
 Extent::IsBlockType()
 {
 	bool status = true;
-	if (fInode->BlockCount() != 1)
+	if (fInode->DataExtentsCount() != 1)
 		status = false;
 	if (fInode->Size() != fInode->DirBlockSize())
 		status = false;

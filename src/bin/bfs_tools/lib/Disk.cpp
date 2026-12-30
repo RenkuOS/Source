@@ -356,11 +356,12 @@ Disk::ScanForSuperBlock(off_t start, off_t stop)
 	fRawDiskOffset = info->offset;
 	fBufferedFile->Seek(fRawDiskOffset, SEEK_SET);
 
-	if (ValidateSuperBlock(info->super_block))
-		fSize = info->super_block.block_size * info->super_block.block_size;
-	else {
-		// just make it open-end
-		fSize -= fRawDiskOffset;
+	// Fall back to the remaining disk size for an invalid or truncated volume.
+	fSize -= fRawDiskOffset;
+	disk_super_block& superBlock = info->super_block;
+	if (ValidateSuperBlock(superBlock) == B_OK
+		&& superBlock.num_blocks <= fSize / superBlock.block_size) {
+		fSize = superBlock.num_blocks * superBlock.block_size;
 	}
 
 	return B_OK;

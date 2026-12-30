@@ -22,6 +22,7 @@
 
 struct kernel_args;
 struct ObjectCache;
+struct vm_page_reservation;
 class ModifiedPageQueue;
 
 
@@ -116,7 +117,18 @@ public:
 									{ if (fPageEventWaiters != NULL)
 										_NotifyPageEvents(page, events); }
 	inline	void				MarkPageUnbusy(vm_page* page);
-			void				FreeRemovedPage(vm_page* page);
+			void				FreeRemovedPage(vm_page* page,
+									vm_page_reservation* reservation = NULL);
+
+								// While blocked (counted, under the cache
+								// lock), the page writer doesn't start writing
+								// any page of this cache.
+			void				BlockPageWrites()
+									{ AssertLocked(); fPageWriteBlockers++; }
+			void				UnblockPageWrites()
+									{ AssertLocked(); fPageWriteBlockers--; }
+			bool				PageWritesBlocked() const
+									{ return fPageWriteBlockers > 0; }
 
 			vm_page*			LookupPage(off_t offset);
 			void				InsertPage(vm_page* page, off_t offset);
@@ -245,6 +257,7 @@ private:
 			void*				fUserData;
 			VMCacheRef*			fCacheRef;
 			RemovedPagesQueue	fRemovedBusyPages;
+			int32				fPageWriteBlockers;
 
 			page_num_t			fWiredPagesCount;
 			uint64				fFaultCount;

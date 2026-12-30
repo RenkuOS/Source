@@ -41,9 +41,17 @@ ReadLines(BFile* file, BStringList& lines)
 	size_t decodedLength = size * 4;
 	BString content;
 	char* decoded = content.LockBuffer(decodedLength);
+	if (decoded == NULL)
+		return;
 	size_t consumed = size;
-	decoder.Decode(buffer.Get(), consumed, decoded, decodedLength);
-	content.UnlockBuffer(decodedLength);
+	if (decoder.InitCheck() != B_OK
+		|| decoder.Decode(buffer.Get(), consumed, decoded, decodedLength)
+			!= B_OK) {
+		// Use the file as it is, it is most likely UTF-8 already
+		content.UnlockBuffer(0);
+		content.SetTo(buffer.Get(), size);
+	} else
+		content.UnlockBuffer(decodedLength);
 
 	content.Split("\n", false, lines);
 }
@@ -141,12 +149,8 @@ SubTitlesSRT::SubTitlesSRT(BFile* file, const char* name)
 
 			case EXPECT_TEXT:
 				if (line.IsEmpty()) {
-					int32 index = _IndexFor(subTitle.startTime);
-					SubTitle* clone = new(std::nothrow) SubTitle(subTitle);
-					if (clone == NULL || !fSubTitles.AddItem(clone, index)) {
-						delete clone;
+					if (!_AddSubTitle(subTitle))
 						return;
-					}
 					subTitle.text = "";
 					subTitle.placement = BPoint(-1, -1);
 					subTitle.startTime = 0;
@@ -159,6 +163,10 @@ SubTitlesSRT::SubTitlesSRT(BFile* file, const char* name)
 				break;
 		}
 	}
+
+	// The last subtitle may not be followed by an empty line
+	if (state == EXPECT_TEXT)
+		_AddSubTitle(subTitle);
 }
 
 
@@ -184,6 +192,19 @@ SubTitlesSRT::SubTitleAt(bigtime_t time) const
 	if (subTitle != NULL && subTitle->startTime + subTitle->duration > time)
 		return subTitle;
 	return NULL;
+}
+
+
+bool
+SubTitlesSRT::_AddSubTitle(const SubTitle& subTitle)
+{
+	int32 index = _IndexFor(subTitle.startTime);
+	SubTitle* clone = new(std::nothrow) SubTitle(subTitle);
+	if (clone == NULL || !fSubTitles.AddItem(clone, index)) {
+		delete clone;
+		return false;
+	}
+	return true;
 }
 
 

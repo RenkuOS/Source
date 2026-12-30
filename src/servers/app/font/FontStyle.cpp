@@ -10,6 +10,7 @@
 /**	Classes to represent font styles and families */
 
 
+#include "FontCache.h"
 #include "FontFamily.h"
 #include "FontManager.h"
 #include "ServerFont.h"
@@ -20,6 +21,7 @@
 
 
 static BLocker sFontLock("font lock");
+static int64 sNextUniqueID = 0;
 
 
 /*!
@@ -37,6 +39,7 @@ FontStyle::FontStyle(node_ref& nodeRef, const char* path, FT_Face face,
 	fNodeRef(nodeRef),
 	fFamily(NULL),
 	fID(0),
+	fUniqueID(atomic_add64(&sNextUniqueID, 1)),
 	fBounds(0, 0, 0, 0),
 	fFace(_TranslateStyleToFace(face->style_name)),
 	fFullAndHalfFixed(false),
@@ -101,7 +104,11 @@ FontStyle::~FontStyle()
 		fFontManager->Unlock();
 	}
 
-	FT_Done_Face(fFreeTypeFace);
+	// The cache entries of a memory font read from fFontData. Nobody can create
+	// new ones: that takes a ServerFont, which would hold a reference to us.
+	FontCache::Default()->RemoveEntriesFor(this);
+
+	FontManager::CloseFace(fFreeTypeFace);
 
 	if (fFontData != NULL)
 		free(fFontData);
@@ -218,7 +225,7 @@ FontStyle::UpdateFace(FT_Face face)
 	if (name != fName)
 		return B_BAD_VALUE;
 
-	FT_Done_Face(fFreeTypeFace);
+	FontManager::CloseFace(fFreeTypeFace);
 	fFreeTypeFace = face;
 	return B_OK;
 }

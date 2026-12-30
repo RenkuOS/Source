@@ -74,6 +74,7 @@ sPropertyInfo[] = {
 
 
 const static float kPadding = 3.0;
+const static int32 kMaxChannelCount = 32;
 
 
 BChannelSlider::BChannelSlider(BRect area, const char* name, const char* label,
@@ -130,10 +131,18 @@ BChannelSlider::~BChannelSlider()
 BArchivable*
 BChannelSlider::Instantiate(BMessage* archive)
 {
-	if (validate_instantiation(archive, "BChannelSlider"))
-		return new (std::nothrow) BChannelSlider(archive);
+	if (!validate_instantiation(archive, "BChannelSlider"))
+		return NULL;
 
-	return NULL;
+	// The archive may come from another team: the constructor allocates
+	// and loops over the channels it gives.
+	int32 channelCount;
+	if (archive->FindInt32("be:_m_channel_count", &channelCount) != B_OK
+		|| channelCount < 1 || channelCount > kMaxChannelCount) {
+		return NULL;
+	}
+
+	return new (std::nothrow) BChannelSlider(archive);
 }
 
 
@@ -531,7 +540,7 @@ BChannelSlider::SetOrientation(orientation orientation)
 int32
 BChannelSlider::MaxChannelCount() const
 {
-	return 32;
+	return kMaxChannelCount;
 }
 
 

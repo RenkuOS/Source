@@ -2068,6 +2068,11 @@ AudioControlInterface::_ListFeatureUnitOption(uint32 controlType,
 
 	multi_mix_control* Controls = Info->controls;
 
+	// Info->controls holds Info->control_count controls; how many a device
+	// has depends on its descriptors.
+	if (index + (channels == 2 ? 2 : 1) > Info->control_count)
+		return 0;
+
 	if (unit->HasControl(channel, controlType)) {
 		uint32 masterIndex = CTL_ID(id, channel, unit->ID(), fInterface);
 		Controls[index].id  = masterIndex;
@@ -2169,6 +2174,8 @@ AudioControlInterface::_ListFeatureUnitControl(int32& index, int32 parentIndex,
 		}
 
 		if (masterIndex == 0) {
+			if (index >= Info->control_count)
+				break;
 			groupIndex = index;
 			Controls[index].id = groupIndex;
 			Controls[index].flags = B_MULTI_MIX_GROUP;
@@ -2539,6 +2546,8 @@ AudioControlInterface::_ListMixControlsPage(int32& index,
 		multi_mix_control_info* Info, AudioControlsMap& Map, const char* Name)
 {
 	multi_mix_control* Controls = Info->controls;
+	if (index >= Info->control_count)
+		return;
 	int32 groupIndex = index | 0x10000;
 	Controls[index].id	= groupIndex;
 	Controls[index].flags = B_MULTI_MIX_GROUP;

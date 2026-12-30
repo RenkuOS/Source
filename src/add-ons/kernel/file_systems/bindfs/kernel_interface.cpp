@@ -5,10 +5,12 @@
 
 
 #include <new>
+#include <string.h>
 
 #include <fs_info.h>
 #include <fs_interface.h>
 #include <KernelExport.h>
+#include <NodeMonitor.h>
 
 #include <vfs.h>
 
@@ -24,10 +26,22 @@
 	folder, too). All requests to the mounted path will be passed to the
 	corresponding node of the bound (source) filesystem.
 
-	TODO: node monitoring!
+	Mount parameters:
+	- "source": the folder to bind (required)
+	- "include": comma-separated list of patterns; only matching entries in
+	  the mount root are visible
+	- "exclude": comma-separated list of patterns; matching entries in the
+	  mount root are hidden
 
-	TODO: path filter, such that /dev can be bind-mounted with only a subset
-		  of entries
+	Patterns support '*' and '?'. The filter applies to names directly below
+	the mount root; once a directory is visible, its whole subtree is visible.
+	Hidden directories are also rejected by get_vnode(), so they cannot be
+	opened by (device, inode) and their subtrees remain unreachable.
+	This makes it possible to expose a subset of /dev, for example:
+
+		source=/dev;include=null,zero,full,random,urandom,tty,ptmx,pt,tt,fd
+
+	TODO: node monitoring!
 
 	TODO: Since the source node IDs are used for our nodes, this doesn't work
 		  for source trees with submounts.
@@ -58,6 +72,208 @@
 		RETURN_ERROR(B_ERROR);										\
 	status_t error;													\
 	FETCH_SOURCE_NODE(source, sourceVolume, nodeID);
+
+
+/*!	Like FETCH_SOURCE_VOLUME_AND_NODE(), but also fails with
+	B_ENTRY_NOT_FOUND if the source node with \a node's ID is no longer the
+	one \a node was created for. See check_source_identity().
+*/
+#define FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node)			\
+	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());				\
+	error = check_source_identity(fsVolume, volume, node, sourceVolume,	\
+		sourceNode);												\
+	if (error != B_OK)												\
+		RETURN_ERROR(error);
+
+
+/*!	Checks that \a sourceNode is still the source node \a node was created
+	for.
+
+	Our nodes use the source node IDs, and an unused node does not keep its
+	source vnode referenced. The source file system can therefore delete the
+	source node and give its ID to a new node, while the VFS still caches our
+	node for that ID. The VFS then hands out the cached node, with the old
+	type, without calling bindfs_get_vnode(), which checks whether a
+	directory may be seen through a filtered mount.
+
+	If the source node has changed, the cached node is marked removed, so
+	that the VFS frees it as soon as it is no longer used, and the next access
+	gets a new node through bindfs_get_vnode().
+*/
+static status_t
+check_source_identity(fs_volume* fsVolume, Volume* volume, Node* node,
+	fs_volume* sourceVolume, fs_vnode* sourceNode)
+{
+	if (node == volume->RootNode())
+		return B_OK;
+
+	struct stat st;
+	status_t error = sourceNode->ops->read_stat(sourceVolume, sourceNode, &st);
+	if (error != B_OK)
+		return error;
+
+	if (node->MatchesSource(st))
+		return B_OK;
+
+	remove_vnode(fsVolume, node->ID());
+	return B_ENTRY_NOT_FOUND;
+}
+
+
+/*!	Returns whether \a name should be hidden in directory \a dir.
+
+	The filter only applies to entries directly below the mount root. Deeper
+	directories are passed through unchanged.
+*/
+static bool
+is_name_filtered(Volume* volume, Node* dir, const char* name)
+{
+	return volume->IsFiltered() && dir == volume->RootNode()
+		&& !volume->IsAllowed(name);
+}
+
+
+/*!	Returns the name of \a childNode, whose source ID is \a childID and which
+	is an entry in \a parentNode.
+*/
+static status_t
+get_source_child_name(fs_volume* sourceVolume, fs_vnode* parentNode,
+	fs_vnode* childNode, ino_t childID, char* buffer, size_t bufferSize)
+{
+	// Prefer the optional hook, which is cheap and does not require read
+	// access to the parent directory.
+	if (childNode->ops->get_vnode_name != NULL) {
+		status_t error = childNode->ops->get_vnode_name(sourceVolume,
+			childNode, buffer, bufferSize);
+		if (error == B_OK)
+			return B_OK;
+	}
+
+	// Several file systems do not implement get_vnode_name(). Fall back to
+	// looking the child up by its ID in the parent directory.
+	if (parentNode->ops->open_dir == NULL
+		|| parentNode->ops->read_dir == NULL
+		|| parentNode->ops->close_dir == NULL)
+		return B_NOT_SUPPORTED;
+
+	void* cookie;
+	status_t error = parentNode->ops->open_dir(sourceVolume, parentNode,
+		&cookie);
+	if (error != B_OK)
+		return error;
+
+	char entryBuffer[sizeof(struct dirent) + B_FILE_NAME_LENGTH + 1];
+	while (true) {
+		uint32 count = 1;
+		error = parentNode->ops->read_dir(sourceVolume, parentNode, cookie,
+			(struct dirent*)entryBuffer, sizeof(entryBuffer), &count);
+		if (error != B_OK)
+			break;
+		if (count == 0) {
+			error = B_ENTRY_NOT_FOUND;
+			break;
+		}
+
+		struct dirent* entry = (struct dirent*)entryBuffer;
+		if (entry->d_reclen == 0 || entry->d_reclen > sizeof(entryBuffer)) {
+			error = B_BAD_VALUE;
+			break;
+		}
+		if (entry->d_ino == childID) {
+			if (strlcpy(buffer, entry->d_name, bufferSize) >= bufferSize)
+				error = B_NAME_TOO_LONG;
+			else
+				error = B_OK;
+			break;
+		}
+	}
+
+	parentNode->ops->close_dir(sourceVolume, parentNode, cookie);
+	if (parentNode->ops->free_dir_cookie != NULL)
+		parentNode->ops->free_dir_cookie(sourceVolume, parentNode, cookie);
+
+	return error;
+}
+
+
+/*!	Returns whether the source directory \a sourceNode may be exposed through
+	this bind mount.
+
+	The filter is applied to the names directly below the mount root, but a
+	hidden directory's whole subtree must be unreachable as well: without
+	this check, a directory could be opened by (device, inode) alone, without
+	a lookup, and its descendants could then be accessed through it. Walk up
+	via ".." until the mount root or the file system root is reached, and
+	check the name of the mount root's child.
+*/
+static bool
+is_source_directory_visible(Volume* volume, fs_volume* sourceVolume,
+	fs_vnode* sourceNode, ino_t vnid)
+{
+	if (!volume->IsFiltered())
+		return true;
+
+	ino_t rootID = volume->RootNode()->ID();
+	if (vnid == rootID)
+		return true;
+
+	ino_t currentID = vnid;
+	fs_vnode* currentNode = sourceNode;
+	VnodePutter currentVnodePutter;
+
+	// A path cannot have more components than this, so a tree that is deeper
+	// is either corrupted or contains a loop. In either case, don't expose it.
+	for (int depth = 0; depth < B_PATH_NAME_LENGTH; depth++) {
+		ino_t parentID;
+		status_t error = currentNode->ops->lookup(sourceVolume, currentNode,
+			"..", &parentID);
+		if (error != B_OK)
+			return false;
+
+		// lookup() gave us a reference to the parent vnode, which we don't
+		// need unless we continue walking upwards.
+		vnode* parentVnode;
+		if (vfs_lookup_vnode(sourceVolume->id, parentID, &parentVnode) == B_OK)
+			vfs_put_vnode(parentVnode);
+
+		if (parentID == currentID) {
+			// We reached the source file system's root without encountering
+			// the mount root, so this node is not part of the bind mount.
+			return false;
+		}
+
+		if (parentID == rootID) {
+			// The current node is a direct child of the mount root.
+			vnode* rootVnode;
+			error = vfs_get_vnode(sourceVolume->id, rootID, true, &rootVnode);
+			if (error != B_OK)
+				return false;
+			VnodePutter rootVnodePutter(rootVnode);
+			fs_vnode* rootNode = vfs_fsnode_for_vnode(rootVnode);
+			if (rootNode == NULL)
+				return false;
+
+			char name[B_FILE_NAME_LENGTH + 1];
+			error = get_source_child_name(sourceVolume, rootNode, currentNode,
+				currentID, name, sizeof(name));
+			if (error != B_OK)
+				return false;
+
+			return volume->IsAllowed(name);
+		}
+
+		error = vfs_get_vnode(sourceVolume->id, parentID, true, &parentVnode);
+		if (error != B_OK)
+			return false;
+		currentVnodePutter.SetTo(parentVnode);
+		currentNode = vfs_fsnode_for_vnode(parentVnode);
+		if (currentNode == NULL)
+			return false;
+		currentID = parentID;
+	}
+
+	return false;
+}
 
 
 // #pragma mark - Volume
@@ -146,17 +362,40 @@ bindfs_lookup(fs_volume* fsVolume, fs_vnode* fsDir, const char* entryName,
 	FUNCTION("volume: %p, dir: %p (%" B_PRIdINO "), entry: \"%s\"\n",
 		volume, node, node->ID(), entryName);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, entryName))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	error = sourceNode->ops->lookup(sourceVolume, sourceNode, entryName, _vnid);
 	if (error != B_OK)
 		RETURN_ERROR(error);
 
-	error = get_vnode(fsVolume, *_vnid, NULL);
-
-	// lookup() on the source gave us a reference we don't need any longer
+	// lookup() on the source gave us a reference, which we drop below
 	vnode* sourceChildVnode;
-	if (vfs_lookup_vnode(sourceVolume->id, *_vnid, &sourceChildVnode) == B_OK)
+	if (vfs_lookup_vnode(sourceVolume->id, *_vnid, &sourceChildVnode) != B_OK)
+		sourceChildVnode = NULL;
+
+	Node* childNode;
+	error = get_vnode(fsVolume, *_vnid, (void**)&childNode);
+
+	fs_vnode* sourceChildNode = sourceChildVnode != NULL
+		? vfs_fsnode_for_vnode(sourceChildVnode) : NULL;
+	if (error == B_OK && sourceChildNode != NULL) {
+		error = check_source_identity(fsVolume, volume, childNode,
+			sourceVolume, sourceChildNode);
+		if (error != B_OK) {
+			put_vnode(fsVolume, *_vnid);
+			if (error == B_ENTRY_NOT_FOUND) {
+				// The cached node was for a deleted source node whose ID has
+				// been reused. It is marked removed now, so once we let go of
+				// it, we get a new node.
+				error = get_vnode(fsVolume, *_vnid, NULL);
+			}
+		}
+	}
+
+	if (sourceChildVnode != NULL)
 		vfs_put_vnode(sourceChildVnode);
 
 	return error;
@@ -175,10 +414,19 @@ bindfs_get_vnode(fs_volume* fsVolume, ino_t vnid, fs_vnode* fsNode,
 
 	struct stat st;
 	error = sourceNode->ops->read_stat(sourceVolume, sourceNode, &st);
+	if (error != B_OK)
+		RETURN_ERROR(error);
+
+	if (S_ISDIR(st.st_mode)
+		&& !is_source_directory_visible(volume, sourceVolume, sourceNode,
+			vnid)) {
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+	}
 
 	Node* node = new(std::nothrow) Node(vnid, st.st_mode);
 	if (node == NULL)
 		RETURN_ERROR(B_NO_MEMORY);
+	node->SetCreationTime(st.st_crtim);
 
 	fsNode->private_node = node;
 	fsNode->ops = const_cast<fs_vnode_ops*>(volume->VnodeOps());
@@ -198,7 +446,7 @@ bindfs_get_vnode_name(fs_volume* fsVolume, fs_vnode* fsNode, char* buffer,
 
 	FUNCTION("volume: %p, node: %p\n", volume, node);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->get_vnode_name(sourceVolume, sourceNode, buffer,
 		bufferSize);
@@ -211,8 +459,7 @@ bindfs_put_vnode(fs_volume* fsVolume, fs_vnode* fsNode, bool reenter)
 	Node* node = (Node*)fsNode->private_node;
 
 	FUNCTION("volume: %p, node: %p\n", volume, node);
-
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	TOUCH(volume);
 
 	delete node;
 
@@ -227,12 +474,13 @@ bindfs_remove_vnode(fs_volume* fsVolume, fs_vnode* fsNode, bool reenter)
 	Node* node = (Node*)fsNode->private_node;
 
 	FUNCTION("volume: %p, node: %p\n", volume, node);
+	TOUCH(volume);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
-
+	// We only remove our own node, when check_source_identity() found that
+	// its source node is gone. The source file system removes its own nodes.
 	delete node;
 
-	return sourceNode->ops->remove_vnode(sourceVolume, sourceNode, reenter);
+	return B_OK;
 }
 
 
@@ -454,7 +702,7 @@ bindfs_read_symlink(fs_volume* fsVolume, fs_vnode* fsNode, char* buffer,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->read_symlink(sourceVolume, sourceNode, buffer,
 		_bufferSize);
@@ -472,7 +720,10 @@ bindfs_create_symlink(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"name: %s, path: %s, mode: %x\n",
 		volume, node, node->ID(), name, path, mode);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->create_symlink(sourceVolume, sourceNode, name, path,
 		mode);
@@ -490,7 +741,10 @@ bindfs_link(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"name: %s, tonode: %p\n",
 		volume, node, node->ID(), name, toNode);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->link(sourceVolume, sourceNode, name, toNode);
 }
@@ -505,7 +759,10 @@ bindfs_unlink(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s\n",
 		volume, node, node->ID(), name);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->unlink(sourceVolume, sourceNode, name);
 }
@@ -523,8 +780,17 @@ bindfs_rename(fs_volume* fsVolume, fs_vnode* fromDir, const char* fromName,
 			"from: %s, toDir: %p, to: %s\n",
 		volume, fromDir, fromNode->ID(), fromName, toDir, toName);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, fromNode->ID());
+	if (is_name_filtered(volume, fromNode, fromName))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+	if (is_name_filtered(volume, toNode, toName))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, fromNode);
 	FETCH_SOURCE_NODE(toSource, sourceVolume, toNode->ID());
+	error = check_source_identity(fsVolume, volume, toNode, sourceVolume,
+		toSourceNode);
+	if (error != B_OK)
+		RETURN_ERROR(error);
 
 	return sourceNode->ops->rename(sourceVolume, sourceNode, fromName,
 		toSourceNode, toName);
@@ -540,7 +806,7 @@ bindfs_access(fs_volume* fsVolume, fs_vnode* fsNode, int mode)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO" )\n",
 		volume, node, node->ID());
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->access(sourceVolume, sourceNode, mode);
 }
@@ -561,6 +827,12 @@ bindfs_read_stat(fs_volume* fsVolume, fs_vnode* fsNode, struct stat* st)
 	if (error != B_OK)
 		RETURN_ERROR(error);
 
+	// the same check as check_source_identity(), without a second read_stat()
+	if (node != volume->RootNode() && !node->MatchesSource(*st)) {
+		remove_vnode(fsVolume, node->ID());
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+	}
+
 	st->st_dev = volume->ID();
 
 	return B_OK;
@@ -577,13 +849,22 @@ bindfs_write_stat(fs_volume* fsVolume, fs_vnode* fsNode,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	struct stat st;
 	memcpy(&st, _st, sizeof(st));
 	st.st_dev = sourceVolume->id;
 
-	return sourceNode->ops->write_stat(sourceVolume, sourceNode, &st, statMask);
+	error = sourceNode->ops->write_stat(sourceVolume, sourceNode, &st,
+		statMask);
+	if (error == B_OK && (statMask & B_STAT_CREATION_TIME) != 0) {
+		// Remember the new creation time, as the source stores it, so that
+		// check_source_identity() still recognizes the node.
+		if (sourceNode->ops->read_stat(sourceVolume, sourceNode, &st) == B_OK)
+			node->SetCreationTime(st.st_crtim);
+	}
+
+	return error;
 }
 
 
@@ -598,7 +879,7 @@ bindfs_preallocate(fs_volume* fsVolume, fs_vnode* fsNode, off_t pos,
 			"length: %" B_PRIdOFF "\n",
 		volume, node, node->ID(), pos, length);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->preallocate(sourceVolume, sourceNode, pos, length);
 }
@@ -618,23 +899,51 @@ bindfs_create(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"name: %s, openMode %#x, perms: %x\n",
 		volume, node, node->ID(), name, openMode, perms);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	error = sourceNode->ops->create(sourceVolume, sourceNode, name, openMode,
 		perms, _cookie, _newVnodeID);
 	if (error != B_OK)
 		return error;
 
-	error = get_vnode(fsVolume, *_newVnodeID, NULL);
+	// create() on the source gave us a reference, which we drop below
+	vnode* newSourceVnode;
+	if (vfs_lookup_vnode(sourceVolume->id, *_newVnodeID, &newSourceVnode)
+			!= B_OK) {
+		newSourceVnode = NULL;
+	}
+
+	Node* newNode = NULL;
+	error = get_vnode(fsVolume, *_newVnodeID, (void**)&newNode);
+
+	fs_vnode* newSourceNode = newSourceVnode != NULL
+		? vfs_fsnode_for_vnode(newSourceVnode) : NULL;
+	if (error == B_OK && newSourceNode != NULL) {
+		error = check_source_identity(fsVolume, volume, newNode, sourceVolume,
+			newSourceNode);
+		if (error != B_OK) {
+			put_vnode(fsVolume, *_newVnodeID);
+			if (error == B_ENTRY_NOT_FOUND) {
+				// The new source node got the ID of a deleted one, for which
+				// we still had a node cached. See bindfs_lookup().
+				error = get_vnode(fsVolume, *_newVnodeID, (void**)&newNode);
+			}
+		}
+	}
 
 	// on error remove the newly created source entry
 	if (error != B_OK)
 		sourceNode->ops->unlink(sourceVolume, sourceNode, name);
 
-	// create() on the source gave us a reference we don't need any longer
-	vnode* newSourceVnode;
-	if (vfs_lookup_vnode(sourceVolume->id, *_newVnodeID, &newSourceVnode)
-			== B_OK) {
+	// The VFS uses the cookie returned by create() directly for the new file
+	// descriptor, so open() will not be called for it. Keep the source vnode
+	// referenced for the cookie's lifetime, just like bindfs_open() does.
+	if (newSourceVnode != NULL) {
+		if (error == B_OK)
+			newNode->AcquireSourceVnode(newSourceVnode);
 		vfs_put_vnode(newSourceVnode);
 	}
 
@@ -653,9 +962,13 @@ bindfs_open(fs_volume* fsVolume, fs_vnode* fsNode, int openMode,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), openMode %#x\n",
 		volume, node, node->ID(), openMode);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
-	return sourceNode->ops->open(sourceVolume, sourceNode, openMode, _cookie);
+	error = sourceNode->ops->open(sourceVolume, sourceNode, openMode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -685,7 +998,11 @@ bindfs_free_cookie(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_cookie(sourceVolume, sourceNode, cookie);
+	status_t status = sourceNode->ops->free_cookie(sourceVolume, sourceNode,
+		cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -738,7 +1055,10 @@ bindfs_create_dir(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s, perms: %x\n",
 		volume, node, node->ID(), name, perms);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_NOT_ALLOWED);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->create_dir(sourceVolume, sourceNode, name, perms);
 }
@@ -753,7 +1073,10 @@ bindfs_remove_dir(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s\n", volume, node,
 		node->ID(), name);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	if (is_name_filtered(volume, node, name))
+		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->remove_dir(sourceVolume, sourceNode, name);
 }
@@ -768,9 +1091,13 @@ bindfs_open_dir(fs_volume* fsVolume, fs_vnode* fsNode, void** _cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
-	return sourceNode->ops->open_dir(sourceVolume, sourceNode, _cookie);
+	error = sourceNode->ops->open_dir(sourceVolume, sourceNode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -800,7 +1127,11 @@ bindfs_free_dir_cookie(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_dir_cookie(sourceVolume, sourceNode, cookie);
+	status_t status = sourceNode->ops->free_dir_cookie(sourceVolume, sourceNode,
+		cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -816,8 +1147,56 @@ bindfs_read_dir(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie,
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->read_dir(sourceVolume, sourceNode, cookie, buffer,
-		bufferSize, _count);
+	if (!volume->IsFiltered() || node != volume->RootNode()) {
+		return sourceNode->ops->read_dir(sourceVolume, sourceNode, cookie,
+			buffer, bufferSize, _count);
+	}
+
+	// Drop filtered entries from the result. Since the caller must not see
+	// them at all, keep reading from the source until at least one entry
+	// remains or the directory is exhausted.
+	//
+	// *_count is an in/out parameter: the caller passes the maximum number of
+	// entries it wants, and the source file system must not return more. Keep
+	// that limit for every batch, since "count" is reset per source call.
+	uint32 maxCount = *_count;
+	while (true) {
+		uint32 count = maxCount;
+		status_t status = sourceNode->ops->read_dir(sourceVolume, sourceNode,
+			cookie, buffer, bufferSize, &count);
+		if (status != B_OK)
+			return status;
+		if (count == 0) {
+			*_count = 0;
+			return B_OK;
+		}
+
+		char* base = (char*)buffer;
+		char* end = base + bufferSize;
+		char* read = base;
+		char* write = base;
+		uint32 kept = 0;
+
+		for (uint32 i = 0; i < count; i++) {
+			struct dirent* entry = (struct dirent*)read;
+			if (entry->d_reclen == 0 || read + entry->d_reclen > end)
+				return B_BAD_VALUE;
+
+			if (volume->IsAllowed(entry->d_name)) {
+				if (write != read)
+					memmove(write, read, entry->d_reclen);
+				write += entry->d_reclen;
+				kept++;
+			}
+
+			read += entry->d_reclen;
+		}
+
+		if (kept > 0) {
+			*_count = kept;
+			return B_OK;
+		}
+	}
 }
 
 
@@ -848,9 +1227,13 @@ bindfs_open_attr_dir(fs_volume* fsVolume, fs_vnode* fsNode, void** _cookie)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO ")\n",
 		volume, node, node->ID());
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
-	return sourceNode->ops->open_attr_dir(sourceVolume, sourceNode, _cookie);
+	error = sourceNode->ops->open_attr_dir(sourceVolume, sourceNode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -881,8 +1264,11 @@ bindfs_free_attr_dir_cookie(fs_volume* fsVolume, fs_vnode* fsNode,
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_attr_dir_cookie(sourceVolume, sourceNode,
-		cookie);
+	status_t status = sourceNode->ops->free_attr_dir_cookie(sourceVolume,
+		sourceNode, cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -932,10 +1318,14 @@ bindfs_create_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"type: %" B_PRIx32 ", openMode %#x\n",
 		volume, node, node->ID(), name, type, openMode);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
-	return sourceNode->ops->create_attr(sourceVolume, sourceNode, name, type,
+	error = sourceNode->ops->create_attr(sourceVolume, sourceNode, name, type,
 		openMode, _cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -950,10 +1340,14 @@ bindfs_open_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* name,
 			"openMode %#x\n",
 		volume, node, node->ID(), name, openMode);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
-	return sourceNode->ops->open_attr(sourceVolume, sourceNode, name, openMode,
+	error = sourceNode->ops->open_attr(sourceVolume, sourceNode, name, openMode,
 		_cookie);
+	if (error == B_OK)
+		node->AcquireSourceVnode(sourceVnode);
+
+	return error;
 }
 
 
@@ -983,7 +1377,11 @@ bindfs_free_attr_cookie(fs_volume* fsVolume, fs_vnode* fsNode, void* cookie)
 
 	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
 
-	return sourceNode->ops->free_attr_cookie(sourceVolume, sourceNode, cookie);
+	status_t status = sourceNode->ops->free_attr_cookie(sourceVolume,
+		sourceNode, cookie);
+	node->ReleaseSourceVnode();
+
+	return status;
 }
 
 
@@ -1076,7 +1474,7 @@ bindfs_rename_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* fromName,
 			"to: %s\n",
 		volume, node, node->ID(), fromName, toDir, toName);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->rename_attr(sourceVolume, sourceNode, fromName,
 		toDir, toName);
@@ -1092,7 +1490,7 @@ bindfs_remove_attr(fs_volume* fsVolume, fs_vnode* fsNode, const char* name)
 	FUNCTION("volume: %p, node: %p (%" B_PRIdINO "), name: %s\n",
 		volume, node, node->ID(), name);
 
-	FETCH_SOURCE_VOLUME_AND_NODE(volume, node->ID());
+	FETCH_CHECKED_SOURCE_VOLUME_AND_NODE(volume, node);
 
 	return sourceNode->ops->remove_attr(sourceVolume, sourceNode, name);
 }

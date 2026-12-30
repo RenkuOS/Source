@@ -114,6 +114,13 @@ Symlink::_ReadExtentLink(off_t pos, char* buffer, size_t* _length)
 		offset += sizeof(SymlinkHeader);
 	}
 
+	// The link must fit in the block _FillBuffer() read, links spanning
+	// more than one block are not supported.
+	if ((uint64)fInode->Size() > fInode->BlockSize() - offset) {
+		ERROR("Symlink::_ReadExtentLink(): link too long for one block\n");
+		return B_BAD_DATA;
+	}
+
 	size_t lengthToRead = fInode->Size();
 
 	if (*_length < lengthToRead)

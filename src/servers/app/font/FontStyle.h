@@ -112,6 +112,14 @@ class FontStyle : public BReferenceable {
 							{ return fFamily; }
 		uint16			ID() const
 							{ return fID; }
+
+/*!
+	\fn int64 FontStyle::UniqueID(void)
+	\brief Identifies this object for as long as the server runs
+	\return An ID that, unlike family and style IDs, is never used again
+*/
+		int64			UniqueID() const
+							{ return fUniqueID; }
 		uint32			Flags() const;
 
 		uint16			Face() const
@@ -156,6 +164,7 @@ class FontStyle : public BReferenceable {
 		BReference<FontFamily>
 						fFamily;
 		uint16			fID;
+		const int64		fUniqueID;
 
 		BRect			fBounds;
 

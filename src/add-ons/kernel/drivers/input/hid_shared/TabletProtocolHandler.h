@@ -62,6 +62,8 @@ private:
 			uint32				fClickCount;
 			bigtime_t			fLastClickTime;
 			bigtime_t			fClickSpeed;
+
+			int32				fReadErrors;
 };
 
 #endif // USB_TABLET_PROTOCOL_HANDLER_H

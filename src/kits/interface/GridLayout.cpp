@@ -41,6 +41,11 @@ namespace {
 	const char* const kColumnWeightField = "BGridLayout:columnweight";
 	const char* const kItemDimensionsField = "BGridLayout:item:dimensions";
 		// kItemDimensionsField = {x, y, width, height}
+
+	// the most columns and rows a grid from an archive can have: the time
+	// the layout takes grows with their cube (512 columns take a quarter of
+	// a second, 2048 about 17 seconds)
+	const int32 kMaxArchivedGridSize = 256;
 }
 
 
@@ -547,9 +552,14 @@ status_t
 BGridLayout::ItemUnarchived(const BMessage* from,
 	BLayoutItem* item, int32 index)
 {
+	// Until the item is entered in the grid, it covers no cells: when this
+	// fails, the item is removed again, and ItemRemoved() clears the cells
+	// it covers.
 	ItemLayoutData* data = _LayoutDataForItem(item);
-	Dimensions& dimensions = data->dimensions;
+	data->dimensions.width = 0;
+	data->dimensions.height = 0;
 
+	Dimensions dimensions;
 	index *= 4;
 		// each item stores 4 int32s into kItemDimensionsField
 	status_t result = from->FindInt32(kItemDimensionsField, index, &dimensions.x);
@@ -567,12 +577,25 @@ BGridLayout::ItemUnarchived(const BMessage* from,
 	if (result != B_OK)
 		return result;
 
+	// The archive may come from another team: the grid is resized for the
+	// item, which must not overflow and must not make it huge.
+	if (dimensions.x < 0 || dimensions.y < 0 || dimensions.width < 1
+		|| dimensions.height < 1
+		|| dimensions.width > kMaxArchivedGridSize - dimensions.x
+		|| dimensions.height > kMaxArchivedGridSize - dimensions.y) {
+		return B_BAD_DATA;
+	}
+
 	if (!_AreGridCellsEmpty(dimensions.x, dimensions.y,
 		dimensions.width, dimensions.height))
 		return B_BAD_DATA;
 
-	if (!_InsertItemIntoGrid(item))
+	data->dimensions = dimensions;
+	if (!_InsertItemIntoGrid(item)) {
+		data->dimensions.width = 0;
+		data->dimensions.height = 0;
 		return B_NO_MEMORY;
+	}
 
 	if (dimensions.width > 1)
 		fMultiColumnItems++;

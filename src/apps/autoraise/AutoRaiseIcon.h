@@ -52,6 +52,15 @@ class TrayView:public BView{
 		sem_id fPollerSem;
 		thread_id poller_thread;
 
+		// The fronter threads run this add-on's code for up to the raise
+		// delay. Only the poller thread starts them and remembers them.
+		// The destructor deletes fFronterSem, which ends their wait at
+		// once, and waits for the remembered threads.
+		enum { kMaxFronters = 64 };
+		sem_id fFronterSem;
+		thread_id fFronterThreads[kMaxFronters];
+		int32 fFronterCount;
+
 		TrayView(BRect frame);
 		TrayView(BMessage *mdArchive);
 		virtual ~TrayView();
@@ -66,6 +75,7 @@ class TrayView:public BView{
 
 		AutoRaiseSettings *Settings() const;
 		void SetActive(bool);
+		void RememberFronter(thread_id thread);
 };
 
 int32 fronter(void *);

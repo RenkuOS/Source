@@ -15,6 +15,7 @@
 
 #include "intel_extreme.h"
 
+#include "HaswellHDMI.h"
 #include "Pipes.h"
 #include "pll.h"
 
@@ -49,6 +50,8 @@ virtual	uint32						Type() const = 0;
 										{ return fPortIndex; }
 
 virtual	bool						IsConnected() = 0;
+								// a panel built into the machine
+virtual	bool						IsInternalPanel() { return false; }
 
 virtual	status_t					SetPipe(Pipe* pipe);
 		::Pipe*						GetPipe()
@@ -67,12 +70,21 @@ virtual	status_t					GetPLLLimits(pll_limits& limits);
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode) { return B_ERROR; };
 
+								// the timing the port sends for the mode; true
+								// when a panel scales it from its own timing;
+								// quiet: no trace (called for each listed mode)
+virtual	bool						ScaledTiming(const display_mode& mode,
+										display_timing& hardware, bool quiet);
+
 virtual pipe_index					PipePreference();
 
 								// highest pixel clock (kHz) the sink path allows, 0 = no limit
 virtual	uint32						MaxPixelClock() { return 0; }
 								// whether a PLL setting exists for the pixel clock (kHz)
 virtual	bool						SupportsPixelClock(uint32 pixelClock) { return true; }
+virtual	bool						KeepWhenDisconnected() { return false; }
+virtual	bool						RefreshConnection(bool allowTeardown = true)
+										{ return false; }
 
 protected:
 		void						_SetName(const char* name);
@@ -141,9 +153,12 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_LVDS; }
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return true; }
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
+virtual	bool						ScaledTiming(const display_mode& mode,
+										display_timing& hardware, bool quiet);
 
 virtual pipe_index					PipePreference();
 
@@ -181,6 +196,8 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_HDMI; }
 
 virtual	bool						IsConnected();
+virtual	status_t					Power(bool enabled);
+virtual	pipe_index					PipePreference();
 
 virtual	uint32						MaxPixelClock();
 
@@ -201,9 +218,12 @@ virtual	status_t					SetPipe(Pipe* pipe);
 virtual	status_t					SetupI2c(i2c_bus *bus);
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel();
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
+virtual	bool						ScaledTiming(const display_mode& mode,
+										display_timing& hardware, bool quiet);
 
 virtual pipe_index					PipePreference();
 
@@ -225,6 +245,7 @@ virtual	uint32						Type() const
 										{ return INTEL_PORT_TYPE_eDP; }
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return true; }
 };
 
 
@@ -244,9 +265,14 @@ virtual	status_t					SetupI2c(i2c_bus *bus);
 virtual status_t					SetupI2cFallback(struct i2c_bus *bus);
 
 virtual	bool						IsConnected();
+virtual	bool						IsInternalPanel() { return _IsInternalPanel(); }
+virtual	bool						KeepWhenDisconnected();
+virtual	bool						RefreshConnection(bool allowTeardown = true);
 
 virtual status_t					SetDisplayMode(display_mode* mode,
 										uint32 colorMode);
+virtual	bool						ScaledTiming(const display_mode& mode,
+										display_timing& hardware, bool quiet);
 
 virtual	uint32						MaxPixelClock();
 virtual	bool						SupportsPixelClock(uint32 pixelClock);
@@ -266,12 +292,19 @@ private:
 		uint32						fLinkRate;
 		uint32						fLaneCount;
 		uint8						fTrainSet[4];
+		bool						fUsedDdcI2c;
+		hsw_hotplug_state			fHaswellHotplug;
 
 		status_t					_SetPortLinkGen8(const display_timing& timing,
 										uint32 pllSel);
 		bool						_IsInternalPanel();
 
 		bool						_IsComboPhyPort();
+		bool						_IsHaswellHdmiPort();
+		bool						_HasEnabledTranscoder();
+static	bool						_HswProbeEdidAndCanLight(void* ctx,
+										bool* _edidOk);
+static	bool						_HswHasEnabledTranscoder(void* ctx);
 		bool						_CanLightPort();
 		bool						_IsPortLit(uint32 transcoder);
 		void						_ProbeSink();

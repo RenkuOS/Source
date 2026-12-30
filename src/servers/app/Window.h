@@ -136,12 +136,21 @@ public:
 			// What the compositor shows of this window, on or off screen.
 			const BRegion&		CompositeRegion() const
 									{ return fCompositeRegion; }
+			// The content region as of the last SetClipping(), which runs
+			// with the window lock held for writing; the compositor reads
+			// it holding the lock only for reading, so it must not use
+			// GetContentRegion(), which may rebuild its cached region.
+			const BRegion&		CompositeContentRegion() const
+									{ return fCompositeContentRegion; }
 			const WindowShape&	Shape() const { return fShape; }
 			// What the client is drawing again in an update right now. Until
 			// it is done, the compositor keeps what the screen showed there,
 			// rather than the background the update started with. Empty when
-			// there is no update, or it has taken too long.
-			void				GetUpdatingRegion(BRegion* region);
+			// there is no update, or it has taken too long, or, with maxHeld,
+			// the window was held that long in updates one after the other,
+			// in frames one after the other up to frame.
+			void				GetUpdatingRegion(BRegion* region,
+									bigtime_t maxHeld = 0, uint32 frame = 0);
 			// Called by the compositor after each frame.
 			void				FramePresented(uint32 frame);
 			// When compositing, clicks go through what is cut off at a corner,
@@ -539,6 +548,10 @@ private:
 			BLocker				fUpdatingLock;
 			BRegion				fUpdatingRegion;
 			bigtime_t			fUpdatingSince;
+			// since when it is held in one update after the other, or 0, and
+			// the frame it was last held in
+			bigtime_t			fHeldSince;
+			uint32				fHeldFrame;
 			// The background drawn to newly exposed parts, which has to
 			// reach the screen at once.
 			BRegion				fExposedRegion;
@@ -546,6 +559,8 @@ private:
 			// one: kUpdateWaiting until frame fUpdateFrame, then kUpdateDue.
 			int32				fDeferredUpdate;
 			uint32				fUpdateFrame;
+			// See CompositeContentRegion().
+			BRegion				fCompositeContentRegion;
 };
 
 

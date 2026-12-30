@@ -38,6 +38,13 @@ SimpleTest rfc3501_encoding_test :
 	: be $(TARGET_LIBSTDC++) $(TARGET_LIBSUPC++) bnetapi
 ;
 
+SimpleTest imap_quoted_string_test :
+	imap_quoted_string_test.cpp
+	$(libSources)
+
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] bnetapi
+;
+
 SEARCH on [ FGristFiles $(libSources) ]
 	= [ FDirName $(HAIKU_TOP) src add-ons mail_daemon inbound_protocols imap
 		imap_lib ] ;

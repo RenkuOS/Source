@@ -110,6 +110,11 @@ BChannelControl::BChannelControl(BMessage* archive)
 	archive->FindInt32("be:_m_channel_count", &fChannelCount);
 	archive->FindInt32("be:_m_value_channel", &fCurrentChannel);
 
+	// The archive may come from another team: the current channel indexes
+	// the channel arrays.
+	if (fCurrentChannel < 0 || fCurrentChannel >= fChannelCount)
+		fCurrentChannel = 0;
+
 	if (fChannelCount > 0) {
 		fChannelMin = new int32[fChannelCount];
 		memset(fChannelMin, 0, sizeof(int32) * fChannelCount);

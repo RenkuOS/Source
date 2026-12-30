@@ -6,12 +6,14 @@
 
 #include "ImageCache.h"
 
+#include <limits.h>
 #include <new>
 
 #include <Autolock.h>
 #include <Bitmap.h>
 #include <BitmapStream.h>
 #include <Debug.h>
+#include <Entry.h>
 #include <File.h>
 #include <Messenger.h>
 #include <TranslatorRoster.h>
@@ -19,6 +21,10 @@
 #include <AutoDeleter.h>
 
 #include "ShowImageConstants.h"
+
+
+// BBitmap refuses bitmaps of more than about this many pixels
+static const int64 kMaxBitmapPixels = INT_MAX / 4;
 
 
 //#define TRACE_CACHE
@@ -90,6 +96,12 @@ ImageCache::RetrieveImage(const entry_ref& ref, int32 page,
 	BAutolock locker(fLocker);
 
 	CacheMap::iterator find = fCacheMap.find(std::make_pair(ref, page));
+	if (find != fCacheMap.end() && !_IsUpToDate(find->second)) {
+		// The file was changed or replaced since it was read
+		TRACE("drop outdated entry %s\n", ref.name);
+		_RemoveFromCache(find->second);
+		find = fCacheMap.end();
+	}
 	if (find != fCacheMap.end()) {
 		CacheEntry* entry = find->second;
 
@@ -241,6 +253,14 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 	if (status != B_OK)
 		return status;
 
+	struct stat stat;
+	status = file.GetStat(&stat);
+	if (status != B_OK)
+		return status;
+	entry->node = stat.st_ino;
+	entry->size = stat.st_size;
+	entry->modified = stat.st_mtim;
+
 	translator_info info;
 	memset(&info, 0, sizeof(translator_info));
 	BMessage ioExtension;
@@ -260,6 +280,11 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 	}
 
 	// Translate image data and create a new ShowImage window
+
+	// let the translator decode a reduced image of a picture too large
+	// for a BBitmap (if it can)
+	if (ioExtension.AddInt64("bitmap:maxPixels", kMaxBitmapPixels) != B_OK)
+		return B_NO_MEMORY;
 
 	BBitmapStream outstream;
 
@@ -287,6 +312,8 @@ ImageCache::_RetrieveImage(QueueEntry* queueEntry, CacheEntry** _entry)
 	entry->bitmap = bitmap;
 	entry->type = info.name;
 	entry->mimeType = info.MIME;
+	entry->fullWidth = ioExtension.GetInt32("bitmap:fullWidth", 0);
+	entry->fullHeight = ioExtension.GetInt32("bitmap:fullHeight", 0);
 
 	// get the number of documents (pages) if it has been supplied
 	int32 documentCount = 0;
@@ -325,15 +352,43 @@ ImageCache::_AddToCache(CacheEntry* entry)
 			break;
 
 		// Remove the oldest entry
-		CacheEntry* oldest = fCacheEntriesByAge.RemoveHead();
+		CacheEntry* oldest = fCacheEntriesByAge.Head();
 		TRACE("%ld: purge cached entry %s from queue.\n", find_thread(NULL),
 			oldest->ref.name);
-		fBytes -= oldest->bitmap->BitsLength();
-		fCacheMap.erase(std::make_pair(oldest->ref, oldest->page));
-
-		oldest->bitmapOwner->ReleaseReference();
-		delete oldest;
+		_RemoveFromCache(oldest);
 	}
+}
+
+
+/*!	Returns whether the file of \a entry is still the one its bitmap was
+	read from, unchanged.
+*/
+bool
+ImageCache::_IsUpToDate(const CacheEntry* entry) const
+{
+	BEntry file(&entry->ref);
+	struct stat stat;
+	if (file.GetStat(&stat) != B_OK)
+		return false;
+
+	return stat.st_ino == entry->node && stat.st_size == entry->size
+		&& stat.st_mtim.tv_sec == entry->modified.tv_sec
+		&& stat.st_mtim.tv_nsec == entry->modified.tv_nsec;
+}
+
+
+void
+ImageCache::_RemoveFromCache(CacheEntry* entry)
+{
+	ASSERT(fLocker.IsLocked());
+
+	fCacheEntriesByAge.Remove(entry);
+	fBytes -= entry->bitmap->BitsLength();
+	fCacheMap.erase(std::make_pair(entry->ref, entry->page));
+
+	// windows showing the bitmap keep their own reference
+	entry->bitmapOwner->ReleaseReference();
+	delete entry;
 }
 
 
@@ -390,4 +445,9 @@ ImageCache::_BuildNotification(CacheEntry* entry, BMessage& message)
 	message.AddInt32("pageCount", entry->pageCount);
 	message.AddPointer("bitmap", (void*)entry->bitmap);
 	message.AddPointer("bitmapOwner", (void*)entry->bitmapOwner);
+	if (entry->fullWidth > 0 && entry->fullHeight > 0) {
+		// the bitmap is a reduced image of a larger picture
+		message.AddInt32("fullWidth", entry->fullWidth);
+		message.AddInt32("fullHeight", entry->fullHeight);
+	}
 }

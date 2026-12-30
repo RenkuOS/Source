@@ -72,6 +72,195 @@ All rights reserved.
 
 #include "icons.h"
 
+#include <algorithm>
+#include <math.h>
+#include <new>
+#include <string.h>
+
+
+static BBitmap*
+ExtractCustomIcon(const BMessage* message)
+{
+	int32 width = 0;
+	int32 height = 0;
+	const void* rawData = NULL;
+	ssize_t rawSize = 0;
+	if (message->FindInt32("width", &width) != B_OK
+		|| message->FindInt32("height", &height) != B_OK
+		|| message->FindData("rgba", B_RAW_TYPE, &rawData, &rawSize) != B_OK) {
+		return NULL;
+	}
+	if (width <= 0 || height <= 0 || width > 128 || height > 128
+		|| rawData == NULL) {
+		return NULL;
+	}
+	const ssize_t rowBytes = (ssize_t)width * 4;
+	if (rawSize != rowBytes * (ssize_t)height)
+		return NULL;
+
+	BBitmap* bitmap = new(std::nothrow) BBitmap(
+		BRect(0, 0, width - 1, height - 1), B_RGBA32);
+	if (bitmap == NULL || bitmap->InitCheck() != B_OK) {
+		delete bitmap;
+		return NULL;
+	}
+
+	const uint8* src = static_cast<const uint8*>(rawData);
+	uint8* dst = static_cast<uint8*>(bitmap->Bits());
+	const int32 dstBpr = bitmap->BytesPerRow();
+	if (dst == NULL || dstBpr < rowBytes
+		|| bitmap->BitsLength() < (size_t)height * (size_t)dstBpr) {
+		delete bitmap;
+		return NULL;
+	}
+	for (int32 y = 0; y < height; y++)
+		memcpy(dst + y * dstBpr, src + y * rowBytes, rowBytes);
+
+	return bitmap;
+}
+
+
+static bool
+ScaleBitmapRGBA32(const BBitmap* src, BBitmap* dst)
+{
+	if (src == NULL || dst == NULL || src->InitCheck() != B_OK
+		|| dst->InitCheck() != B_OK || src->ColorSpace() != B_RGBA32
+		|| dst->ColorSpace() != B_RGBA32) {
+		return false;
+	}
+	const int32 srcW = src->Bounds().IntegerWidth() + 1;
+	const int32 srcH = src->Bounds().IntegerHeight() + 1;
+	const int32 dstW = dst->Bounds().IntegerWidth() + 1;
+	const int32 dstH = dst->Bounds().IntegerHeight() + 1;
+	const uint8* srcBits = (const uint8*)src->Bits();
+	uint8* dstBits = (uint8*)dst->Bits();
+	const int32 srcBpr = src->BytesPerRow();
+	const int32 dstBpr = dst->BytesPerRow();
+	if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || srcBits == NULL
+		|| dstBits == NULL || srcBpr < srcW * 4 || dstBpr < dstW * 4
+		|| src->BitsLength() < (size_t)srcH * (size_t)srcBpr
+		|| dst->BitsLength() < (size_t)dstH * (size_t)dstBpr) {
+		return false;
+	}
+
+	// Preserve aspect ratio by letterboxing non-square icons into dst.
+	int32 scaledW = dstW;
+	int32 scaledH = dstH;
+	if ((int64)srcW * dstH >= (int64)srcH * dstW) {
+		scaledH = std::max((int32)1,
+			(int32)(((int64)srcH * dstW + srcW / 2) / srcW));
+	} else {
+		scaledW = std::max((int32)1,
+			(int32)(((int64)srcW * dstH + srcH / 2) / srcH));
+	}
+	const int32 offsetX = (dstW - scaledW) / 2;
+	const int32 offsetY = (dstH - scaledH) / 2;
+
+	for (int32 y = 0; y < dstH; y++)
+		memset(dstBits + y * dstBpr, 0, (size_t)dstW * 4);
+
+	if (srcW == scaledW && srcH == scaledH) {
+		for (int32 y = 0; y < scaledH; y++) {
+			memcpy(dstBits + (offsetY + y) * dstBpr + offsetX * 4,
+				srcBits + y * srcBpr, (size_t)scaledW * 4);
+		}
+		return true;
+	}
+
+	if (srcW >= scaledW && srcH >= scaledH) {
+		// Premultiplied area/box downsampling preserves crisp anti-aliased edges.
+		for (int32 dy = 0; dy < scaledH; dy++) {
+			const int32 y0 = (dy * srcH) / scaledH;
+			const int32 y1 = std::min(srcH,
+				std::max(y0 + 1, ((dy + 1) * srcH + scaledH - 1) / scaledH));
+			uint8* drow = dstBits + (offsetY + dy) * dstBpr + offsetX * 4;
+			for (int32 dx = 0; dx < scaledW; dx++) {
+				const int32 x0 = (dx * srcW) / scaledW;
+				const int32 x1 = std::min(srcW,
+					std::max(x0 + 1,
+						((dx + 1) * srcW + scaledW - 1) / scaledW));
+				uint64 sumB = 0;
+				uint64 sumG = 0;
+				uint64 sumR = 0;
+				uint64 sumA = 0;
+				uint64 count = 0;
+				for (int32 sy = y0; sy < y1; sy++) {
+					const uint8* srow = srcBits + sy * srcBpr;
+					for (int32 sx = x0; sx < x1; sx++) {
+						const uint8* px = srow + sx * 4;
+						const uint64 a = px[3];
+						sumB += (uint64)px[0] * a;
+						sumG += (uint64)px[1] * a;
+						sumR += (uint64)px[2] * a;
+						sumA += a;
+						count++;
+					}
+				}
+				uint8* dp = drow + dx * 4;
+				if (count > 0 && sumA > 0) {
+					dp[0] = (uint8)std::min((uint64)255,
+						(sumB + sumA / 2) / sumA);
+					dp[1] = (uint8)std::min((uint64)255,
+						(sumG + sumA / 2) / sumA);
+					dp[2] = (uint8)std::min((uint64)255,
+						(sumR + sumA / 2) / sumA);
+					dp[3] = (uint8)std::min((uint64)255,
+						(sumA + count / 2) / count);
+				} else {
+					dp[0] = dp[1] = dp[2] = dp[3] = 0;
+				}
+			}
+		}
+		return true;
+	}
+
+	// Premultiplied bilinear interpolation for upscaling or mixed-axis scaling.
+	for (int32 dy = 0; dy < scaledH; dy++) {
+		const float fy = ((float)dy + 0.5f) * (float)srcH / (float)scaledH
+			- 0.5f;
+		const int32 y0 = std::max((int32)0,
+			std::min(srcH - 1, (int32)floorf(fy)));
+		const int32 y1 = std::min(srcH - 1, y0 + 1);
+		const float wy = std::max(0.0f, std::min(1.0f, fy - (float)y0));
+		uint8* drow = dstBits + (offsetY + dy) * dstBpr + offsetX * 4;
+		for (int32 dx = 0; dx < scaledW; dx++) {
+			const float fx = ((float)dx + 0.5f) * (float)srcW / (float)scaledW
+				- 0.5f;
+			const int32 x0 = std::max((int32)0,
+				std::min(srcW - 1, (int32)floorf(fx)));
+			const int32 x1 = std::min(srcW - 1, x0 + 1);
+			const float wx = std::max(0.0f, std::min(1.0f, fx - (float)x0));
+
+			const uint8* p00 = srcBits + y0 * srcBpr + x0 * 4;
+			const uint8* p10 = srcBits + y0 * srcBpr + x1 * 4;
+			const uint8* p01 = srcBits + y1 * srcBpr + x0 * 4;
+			const uint8* p11 = srcBits + y1 * srcBpr + x1 * 4;
+			const float w00 = (1.0f - wx) * (1.0f - wy);
+			const float w10 = wx * (1.0f - wy);
+			const float w01 = (1.0f - wx) * wy;
+			const float w11 = wx * wy;
+
+			const float a00 = p00[3] * w00;
+			const float a10 = p10[3] * w10;
+			const float a01 = p01[3] * w01;
+			const float a11 = p11[3] * w11;
+			const float sumA = a00 + a10 + a01 + a11;
+			uint8* dp = drow + dx * 4;
+			if (sumA > 0.001f) {
+				for (int32 c = 0; c < 3; c++) {
+					float v = (p00[c] * a00 + p10[c] * a10 + p01[c] * a01
+						+ p11[c] * a11) / sumA;
+					dp[c] = (uint8)std::max(0.0f, std::min(255.0f, v + 0.5f));
+				}
+				dp[3] = (uint8)std::max(0.0f, std::min(255.0f, sumA + 0.5f));
+			} else {
+				dp[0] = dp[1] = dp[2] = dp[3] = 0;
+			}
+		}
+	}
+	return true;
+}
+
 
 BLocker TBarApp::sSubscriberLock;
 BList TBarApp::sBarTeamInfoList;
@@ -154,6 +343,11 @@ TBarApp::TBarApp()
 
 TBarApp::~TBarApp()
 {
+	// Its thread would otherwise still be preloading icons, through
+	// libbe's MIME database, while exit() destroys that database's static
+	// objects: a double free in Deskbar as the system shuts down.
+	StopIconPreloader();
+
 	be_roster->StopWatching(this);
 
 	int32 teamCount = sBarTeamInfoList.CountItems();
@@ -505,6 +699,30 @@ TBarApp::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case kMsgSetTeamIcon:
+		{
+			status_t status = B_BAD_VALUE;
+			team_id team = -1;
+			status_t findTeam = message->FindInt32("team", &team);
+			if (findTeam == B_NAME_NOT_FOUND)
+				team = message->ReturnAddress().Team();
+			else if (findTeam != B_OK)
+				team = -1;
+
+			if (team >= 0) {
+				BBitmap* customIcon = ExtractCustomIcon(message);
+				if (customIcon != NULL)
+					status = SetTeamIcon(team, customIcon);
+			}
+
+			if (message->IsSourceWaiting()) {
+				BMessage reply(B_REPLY);
+				reply.AddInt32("error", status);
+				message->SendReply(&reply);
+			}
+			break;
+		}
+
 		case B_SOME_APP_QUIT:
 		{
 			team_id team = -1;
@@ -814,7 +1032,8 @@ TBarApp::FetchTeamIcon(team_id team, int32 size)
 	for (int32 i = 0; i < teamCount; i++) {
 		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
 		if (barInfo->teams->HasItem((void*)(addr_t)team)) {
-			_CacheTeamIcon(barInfo, size);
+			if (_CacheTeamIcon(barInfo, size) != B_OK)
+				return NULL;
 			BBitmap* icon = barInfo->icon;
 
 			// restore icon pointer back to setting
@@ -825,6 +1044,44 @@ TBarApp::FetchTeamIcon(team_id team, int32 size)
 			}
 
 			return icon;
+		}
+	}
+
+	return NULL;
+}
+
+
+BBitmap*
+TBarApp::CopyTeamIcon(team_id team, int32 size)
+{
+	BAutolock autolock(sSubscriberLock);
+	if (!autolock.IsLocked())
+		return NULL;
+
+	int32 teamCount = sBarTeamInfoList.CountItems();
+	for (int32 i = 0; i < teamCount; i++) {
+		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
+		if (barInfo->teams->HasItem((void*)(addr_t)team)) {
+			if (_CacheTeamIcon(barInfo, size) != B_OK)
+				return NULL;
+			BBitmap* icon = barInfo->icon;
+
+			// restore icon pointer back to setting
+			if (size != fSettings.iconSize) {
+				int32 index = (fSettings.iconSize - kMinimumIconSize)
+					/ kIconSizeInterval;
+				barInfo->icon = barInfo->iconCache[index];
+			}
+
+			if (icon == NULL)
+				return NULL;
+
+			BBitmap* copy = new(std::nothrow) BBitmap(icon);
+			if (copy == NULL || copy->InitCheck() != B_OK) {
+				delete copy;
+				return NULL;
+			}
+			return copy;
 		}
 	}
 
@@ -980,6 +1237,58 @@ TBarApp::RemoveTeam(team_id team)
 }
 
 
+status_t
+TBarApp::SetTeamIcon(team_id team, BBitmap* customIcon)
+{
+	if (customIcon == NULL)
+		return B_BAD_VALUE;
+
+	BAutolock autolock(sSubscriberLock);
+	if (!autolock.IsLocked()) {
+		delete customIcon;
+		return B_ERROR;
+	}
+
+	BarTeamInfo* target = NULL;
+	int32 teamCount = sBarTeamInfoList.CountItems();
+	for (int32 i = 0; i < teamCount; i++) {
+		BarTeamInfo* barInfo = (BarTeamInfo*)sBarTeamInfoList.ItemAt(i);
+		if (barInfo->teams->HasItem((void*)(addr_t)team)) {
+			target = barInfo;
+			break;
+		}
+	}
+
+	if (target == NULL) {
+		delete customIcon;
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	delete target->customIcon;
+	target->customIcon = customIcon;
+
+	// Refresh already-cached sizes in place so borrowed pointers held by
+	// subscribers (such as TTeamGroup in Switcher) stay valid.
+	for (int32 i = 0; i < kIconCacheCount; i++) {
+		if (target->iconCache[i] != NULL)
+			ScaleBitmapRGBA32(target->customIcon, target->iconCache[i]);
+	}
+	_CacheTeamIcon(target);
+
+	int32 subsCount = sSubscribers.CountItems();
+	if (subsCount > 0) {
+		BMessage message(kUpdateTeamIcon);
+		message.AddInt32("team", team);
+		message.AddString("sig", target->sig);
+
+		for (int32 i = 0; i < subsCount; i++)
+			((BMessenger*)sSubscribers.ItemAt(i))->SendMessage(&message);
+	}
+
+	return B_OK;
+}
+
+
 void
 TBarApp::ResizeTeamIcons()
 {
@@ -1069,6 +1378,12 @@ TBarApp::_CacheTeamIcon(BarTeamInfo* barInfo, int32 size)
 	int32 composed = be_control_look->ComposeIconSize(size).IntegerWidth() + 1;
 	BRect iconRect = BRect(0, 0, composed - 1, composed - 1);
 	BBitmap* icon = new BBitmap(iconRect, B_RGBA32);
+
+	if (barInfo->customIcon != NULL
+		&& ScaleBitmapRGBA32(barInfo->customIcon, icon)) {
+		barInfo->iconCache[index] = barInfo->icon = icon;
+		return B_OK;
+	}
 
 	// icon wasn't in cache, get it from be_roster and cache it
 	app_info appInfo;
@@ -1172,13 +1487,14 @@ TBarApp::_CacheWindowIcon(WindowIconCache* winCache)
 
 
 BarTeamInfo::BarTeamInfo(BList* teams, uint32 flags, char* sig, char* name,
-	BBitmap* icon)
+	BBitmap* icon, BBitmap* customIcon)
 	:
 	teams(teams),
 	flags(flags),
 	sig(sig),
 	name(name),
-	icon(icon)
+	icon(icon),
+	customIcon(customIcon)
 {
 	_Init();
 }
@@ -1190,7 +1506,8 @@ BarTeamInfo::BarTeamInfo(const BarTeamInfo &info)
 	flags(info.flags),
 	sig(strdup(info.sig)),
 	name(strdup(info.name)),
-	icon(new BBitmap(*info.icon))
+	icon(new BBitmap(*info.icon)),
+	customIcon(NULL)
 {
 	_Init();
 }
@@ -1201,6 +1518,7 @@ BarTeamInfo::~BarTeamInfo()
 	delete teams;
 	free(sig);
 	free(name);
+	delete customIcon;
 	for (int32 i = 0; i < kIconCacheCount; i++)
 		delete iconCache[i];
 }

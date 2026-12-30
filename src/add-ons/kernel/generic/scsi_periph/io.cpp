@@ -227,6 +227,23 @@ bad_address:
 }
 
 
+/*! Returns whether the sense data of \a request says that the device does
+	not support the command (INVALID COMMAND OPERATION CODE).
+*/
+static bool
+is_invalid_opcode(scsi_ccb* request)
+{
+	if ((request->subsys_status & SCSI_AUTOSNS_VALID) == 0
+		|| SCSI_MAX_SENSE_SIZE - request->sense_resid
+			< (int)offsetof(scsi_sense, ascq) + 1) {
+		return false;
+	}
+
+	const scsi_sense* sense = (const scsi_sense*)request->sense;
+	return ((sense->asc << 8) | sense->ascq) == SCSIS_ASC_INV_OPCODE;
+}
+
+
 /*! Universal read/write function */
 static status_t
 read_write(scsi_periph_device_info *device, scsi_ccb *request,
@@ -374,9 +391,10 @@ read_write(scsi_periph_device_info *device, scsi_ccb *request,
 				break;
 
 			case err_act_invalid_req:
-				// if this was a 10 byte command, the device probably doesn't
-				// support them, so disable them and retry
-				if (isReadWrite10) {
+				// if the device does not know this 10 byte command, disable
+				// them and retry; any other illegal request, such as an LBA
+				// past the end of the medium, fails this transfer only
+				if (isReadWrite10 && is_invalid_opcode(request)) {
 					atomic_and(&device->rw10_enabled, 0);
 					res.action = err_act_retry;
 				} else

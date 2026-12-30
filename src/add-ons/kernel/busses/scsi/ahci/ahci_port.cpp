@@ -126,15 +126,31 @@ AHCIPort::Init1()
 	fPRDTable = (prd*)virtAddr;
 	TRACE("PRD table is at %p\n", fPRDTable);
 
+	fCommandListPhysical = physAddr;
+	physAddr += sizeof(command_list_entry) * COMMAND_LIST_ENTRY_COUNT
+		+ sizeof(fis);
+	fCommandList[0].ctba  = LO32(physAddr);
+	fCommandList[0].ctbau = HI32(physAddr);
+	// prdt follows after command table
+
+	InitRegisters();
+	return B_OK;
+}
+
+
+/*!	Points the port at its command list and received FIS area, and powers
+	the device and the link up. Part of Init1(), and of Resume1() after a
+	suspend to RAM reset the port.
+*/
+void
+AHCIPort::InitRegisters()
+{
+	phys_addr_t physAddr = fCommandListPhysical;
 	fRegs->clb  = LO32(physAddr);
 	fRegs->clbu = HI32(physAddr);
 	physAddr += sizeof(command_list_entry) * COMMAND_LIST_ENTRY_COUNT;
 	fRegs->fb   = LO32(physAddr);
 	fRegs->fbu  = HI32(physAddr);
-	physAddr += sizeof(fis);
-	fCommandList[0].ctba  = LO32(physAddr);
-	fCommandList[0].ctbau = HI32(physAddr);
-	// prdt follows after command table
 
 	// disable transitions to partial or slumber state
 	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
@@ -158,8 +174,6 @@ AHCIPort::Init1()
 	fRegs->cmd |= PORT_CMD_FRE;
 
 	FlushPostedWrites();
-
-	return B_OK;
 }
 
 
@@ -221,6 +235,78 @@ AHCIPort::Uninit()
 	fRegs->fbu  = 0;
 
 	delete_area(fArea);
+}
+
+
+/*!	Before a suspend to RAM: waits for the request in flight, holds back
+	new ones until Resume2(), and has the drive write its cache out, as it
+	loses power. If that fails, the port is released again and the sleep
+	aborted.
+*/
+status_t
+AHCIPort::Suspend()
+{
+	StartTransfer();
+
+	if (!fDevicePresent || fIsATAPI)
+		return B_OK;
+
+	sata_request request;
+	request.SetATACommand(fUse48BitCommands
+		? ATA_COMMAND_FLUSH_CACHE_EXT : ATA_COMMAND_FLUSH_CACHE);
+	ExecuteSataRequest(&request, false, true);
+	request.WaitForCompletion();
+
+	const int status = request.CompletionStatus();
+	if ((status & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) == 0)
+		return B_OK;
+
+	// A drive that refuses the command outright (the error register says
+	// only "aborted", and no device fault) doesn't support it. Don't let one
+	// such drive block every suspend: a sync is not failed for it either
+	// (see sata_request::Finish()). Any other failure may leave data in the
+	// cache, so the sleep is aborted.
+	const uint8 error = (status >> 8) & 0xff;
+	if ((status & ATA_STATUS_DEVICE_FAULT) == 0
+		&& error == ATA_ERROR_ABORTED) {
+		ERROR("%s: port %d: the drive refused the cache flush, suspending "
+			"anyway\n", __func__, fIndex);
+		return B_OK;
+	}
+
+	ERROR("%s: port %d: flushing the drive cache failed\n", __func__, fIndex);
+	FinishTransfer();
+	return B_IO_ERROR;
+}
+
+
+/*!	Undoes a Suspend() when the sleep is aborted before the port was reset.
+*/
+void
+AHCIPort::SuspendAborted()
+{
+	FinishTransfer();
+}
+
+
+/*!	After a suspend to RAM, once the HBA is reset: sets the port up as
+	Init1() did. Resume2() follows once the HBA's interrupts are enabled.
+*/
+void
+AHCIPort::Resume1()
+{
+	InitRegisters();
+}
+
+
+/*!	Starts the port and probes the device again as Init2() does, then lets
+	the requests Suspend() held back through.
+*/
+void
+AHCIPort::Resume2()
+{
+	Init2();
+	FinishTransfer();
 }
 
 
@@ -992,7 +1078,19 @@ AHCIPort::ScsiReadWrite(scsi_ccb* request, uint64 lba, size_t sectorCount,
 	}
 #endif
 
-	ASSERT(request->data_length == sectorCount * 512);
+	if (fSectorSize == 0 || sectorCount == 0
+		|| sectorCount > (fUse48BitCommands ? 65536u : 256u)
+		|| sectorCount > SIZE_MAX / fSectorSize
+		|| request->data_length < sectorCount * fSectorSize
+		|| lba > (fUse48BitCommands ? MAX_SECTOR_LBA_48 : MAX_SECTOR_LBA_28)) {
+		TRACE("ScsiReadWrite: invalid request: lba %" B_PRIu64 ", %" B_PRIuSIZE
+			" sectors, %" B_PRIu32 " bytes\n", lba, sectorCount,
+			request->data_length);
+		request->subsys_status = SCSI_REQ_INVALID;
+		gSCSI->finished(request, 1);
+		return;
+	}
+
 	sata_request* sreq = new(std::nothrow) sata_request(request);
 	if (sreq == NULL) {
 		TRACE("out of memory when allocating read/write request\n");
@@ -1178,12 +1276,16 @@ AHCIPort::ScsiUnmap(scsi_ccb* request, scsi_unmap_parameter_list* unmapBlocks)
 }
 
 
+/*!	\param locked The caller already holds the port (see StartTransfer()),
+		and keeps it.
+*/
 void
-AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
+AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite, bool locked)
 {
 	FLOW("ExecuteAtaRequest port %d\n", fIndex);
 
-	StartTransfer();
+	if (!locked)
+		StartTransfer();
 
 	int prdEntrys;
 
@@ -1224,7 +1326,8 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 			1000000) < B_OK) {
 		ERROR("ExecuteAtaRequest port %d: device is busy\n", fIndex);
 		PortReset();
-		FinishTransfer();
+		if (!locked)
+			FinishTransfer();
 		request->Abort();
 		return;
 	}
@@ -1266,7 +1369,8 @@ AHCIPort::ExecuteSataRequest(sata_request* request, bool isWrite)
 
 	size_t bytesTransfered = fCommandList->prdbc;
 
-	FinishTransfer();
+	if (!locked)
+		FinishTransfer();
 
 	if (status == B_TIMED_OUT) {
 		ERROR("ExecuteAtaRequest port %d: device timeout\n", fIndex);

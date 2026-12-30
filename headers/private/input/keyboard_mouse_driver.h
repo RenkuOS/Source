@@ -138,6 +138,8 @@ typedef struct {
 typedef struct {
 	uint16		edgeMotionWidth;
 
+	// the physical width of the area in tenths of a millimetre, or 0 if it is
+	// not known; when it is set, x and y have the same resolution
 	uint16		width;
 	uint16		areaStartX;
 	uint16		areaEndX;
@@ -145,7 +147,8 @@ typedef struct {
 	uint16		areaEndY;
 
 	uint16		minPressure;
-	// the value you reach when you hammer really hard on the touchpad
+	// the value you reach when you hammer really hard on the touchpad; the
+	// same as minPressure for a touchpad that reports no pressure
 	uint16		realMaxPressure;
 	uint16		maxPressure;
 } touchpad_specs;

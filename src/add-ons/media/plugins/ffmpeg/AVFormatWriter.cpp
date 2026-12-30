@@ -6,6 +6,7 @@
 
 #include "AVFormatWriter.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -117,6 +118,16 @@ AVFormatWriter::StreamCookie::Init(media_format* format,
 
 	BAutolock _(fStreamLock);
 
+	// The media kit offers a file format every encoder of its family, and
+	// those of any family, but an MP3 file can only hold MP3 audio. Refuse
+	// the others now, rather than when the muxer fails at the first write.
+	if (strcmp(fFormatContext->oformat->name, "mp3") == 0
+		&& codecInfo->sub_id != AV_CODEC_ID_MP3) {
+		fprintf(stderr, "AVFormatWriter: an MP3 file can only hold MP3 "
+			"audio\n");
+		return B_MEDIA_BAD_FORMAT;
+	}
+
 	fPacket->stream_index = fFormatContext->nb_streams;
 	fStream = avformat_new_stream(fFormatContext, NULL);
 
@@ -199,51 +210,16 @@ AVFormatWriter::StreamCookie::Init(media_format* format,
 				break;
 		}
 
-		// Now negociate the actual format with the encoder
-		// First check if the requested format is acceptable
+		// The encoder converts the samples into a format its codec takes
+		// (see AVCodecEncoder::_Setup()), so the caller keeps its format.
+		// The stream gets the format the codec is given.
 		const AVCodec* codec = avcodec_find_encoder(fStream->codecpar->codec_id);
 
 		if (codec == NULL)
 			return B_MEDIA_BAD_FORMAT;
 
-		const enum AVSampleFormat *p = codec->sample_fmts;
-		for (; *p != -1; p++) {
-			if (*p == fStream->codecpar->format)
-				break;
-		}
-		// If not, force one of the acceptable ones
-		if (*p == -1) {
-			fStream->codecpar->format = codec->sample_fmts[0];
-
-			// And finally set the format struct to the accepted format. It is
-			// then up to the caller to make sure we get data matching that
-			// format.
-			switch (fStream->codecpar->format) {
-				case AV_SAMPLE_FMT_FLT:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_FLOAT;
-					break;
-				case AV_SAMPLE_FMT_DBL:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_DOUBLE;
-					break;
-				case AV_SAMPLE_FMT_S32:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_INT;
-					break;
-				case AV_SAMPLE_FMT_S16:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_SHORT;
-					break;
-				case AV_SAMPLE_FMT_U8:
-					format->u.raw_audio.format
-						= media_raw_audio_format::B_AUDIO_UCHAR;
-					break;
-				default:
-					return B_MEDIA_BAD_FORMAT;
-					break;
-			}
-		}
+		fStream->codecpar->format = encoder_sample_format(codec,
+			(AVSampleFormat)fStream->codecpar->format);
 
 #if LIBAVCODEC_VERSION_MAJOR >= 60
 		if (format->u.raw_audio.channel_mask == 0) {
@@ -371,7 +347,39 @@ AVFormatWriter::StreamCookie::AddTrackInfo(uint32 code,
 
 	BAutolock _(fStreamLock);
 
-	return B_NOT_SUPPORTED;
+	if (code == kCodecFrameSizeTrackInfo) {
+		// The encoder's frame size. The AVI muxer derives the stream's time
+		// base from it; without it, FLAC got a time base of one sample and
+		// an empty chunk for every sample between two packets.
+		if (data == NULL || size != sizeof(int) || *(const int*)data < 0)
+			return B_BAD_VALUE;
+		fStream->codecpar->frame_size = *(const int*)data;
+		return B_OK;
+	}
+
+	if (code != kCodecHeaderTrackInfo)
+		return B_NOT_SUPPORTED;
+
+	// The encoder's codec header data, which some file formats store in
+	// their header (FLAC and AAC in Matroska, FLAC in Ogg, ...).
+	if ((data == NULL && size > 0)
+		|| size > (size_t)INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+		return B_BAD_VALUE;
+	}
+
+	uint8_t* extradata = NULL;
+	if (size > 0) {
+		extradata = (uint8_t*)av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+		if (extradata == NULL)
+			return B_NO_MEMORY;
+		memcpy(extradata, data, size);
+	}
+
+	av_freep(&fStream->codecpar->extradata);
+	fStream->codecpar->extradata = extradata;
+	fStream->codecpar->extradata_size = (int)size;
+
+	return B_OK;
 }
 
 
@@ -587,10 +595,19 @@ AVFormatWriter::AddTrackInfo(void* _cookie, uint32 code,
 	TRACE("AVFormatWriter::AddTrackInfo(%" B_PRIu32 ", %p, %ld, %" B_PRIu32 ")\n",
 		code, data, size, flags);
 
+	StreamCookie* cookie = reinterpret_cast<StreamCookie*>(_cookie);
+
+	if (code == kCodecHeaderTrackInfo || code == kCodecFrameSizeTrackInfo) {
+		// Goes into the file header, so it is only taken before that is
+		// written.
+		if (fCodecOpened)
+			return B_NOT_ALLOWED;
+		return cookie->AddTrackInfo(code, data, size, flags);
+	}
+
 	if (fHeaderError != 0)
 		return B_ERROR;
 
-	StreamCookie* cookie = reinterpret_cast<StreamCookie*>(_cookie);
 	return cookie->AddTrackInfo(code, data, size, flags);
 }
 

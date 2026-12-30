@@ -34,6 +34,11 @@ static const struct {
 	{ 0x8086, 0xa171},	// CM238 HD Audio
 	{ 0x8086, 0x3198},	// GeminiLake HD Audio
 	{ 0x8086, 0x9d70},	// Sunrise Point-LP HD Audio
+	// The following controllers present PCI class 04/01 when the audio DSP
+	// is enabled, but also work as plain HD Audio without it
+	{ 0x8086, 0x4d28},	// Wildcat Lake HD Audio
+	{ 0x8086, 0xe328},	// Panther Lake-H HD Audio
+	{ 0x8086, 0xe428},	// Panther Lake HD Audio
 };
 
 
@@ -99,8 +104,10 @@ init_driver(void)
 			}
 #endif
 			memset(&gCards[gNumCards], 0, sizeof(hda_controller));
+			mutex_init(&gCards[gNumCards].pio_lock, "hda immediate command");
 			gCards[gNumCards].pci_info = info;
 			gCards[gNumCards].opened = 0;
+			mutex_init(&gCards[gNumCards].verb_lock, "hda verbs");
 			sprintf(path, DEVFS_PATH_FORMAT, gNumCards);
 			gCards[gNumCards++].devfs_path = strdup(path);
 
@@ -130,8 +137,10 @@ uninit_driver(void)
 			gCards[i].pci_info.device, gCards[i].pci_info.function, "hda",
 			&gCards[i]);
 #endif
+		mutex_destroy(&gCards[i].pio_lock);
 		free((void*)gCards[i].devfs_path);
 		gCards[i].devfs_path = NULL;
+		mutex_destroy(&gCards[i].verb_lock);
 	}
 
 	put_module(B_PCI_MODULE_NAME);

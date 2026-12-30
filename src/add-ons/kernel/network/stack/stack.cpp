@@ -995,7 +995,9 @@ net_stack_module_info gNetStackModule = {
 	remove_ancillary_data,
 	move_ancillary_data,
 	next_ancillary_data,
-	clone_ancillary_data
+	clone_ancillary_data,
+
+	flush_local_delivery
 };
 
 module_info* modules[] = {

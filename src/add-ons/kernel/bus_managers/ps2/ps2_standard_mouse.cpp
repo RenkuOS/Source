@@ -237,7 +237,10 @@ standard_mouse_handle_int(ps2_dev* dev)
 
 	cookie->buffer[cookie->packet_index++] = data;
 
-	if (cookie->packet_index != dev->packet_size) {
+	// dev->packet_size may shrink while a packet is assembled (when the
+	// device is probed again): end the packet then rather than running past
+	// cookie->buffer
+	if (cookie->packet_index < dev->packet_size) {
 		// packet not yet complete
 		return B_HANDLED_INTERRUPT;
 	}

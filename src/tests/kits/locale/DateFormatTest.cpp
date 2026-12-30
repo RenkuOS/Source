@@ -54,6 +54,9 @@ class DateFormatTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(EnUSLocale01011970_ParseWithShortDateFormat_ReturnsCorrectDate);
 	CPPUNIT_TEST(EnUSLocale05071988_ParseWithShortDateFormat_ReturnsCorrectDate);
 	CPPUNIT_TEST(EnUSLocale07312345_ParseWithShortDateFormat_ReturnsCorrectDate);
+	CPPUNIT_TEST(EnUSLocale12311969_ParseWithShortDateFormat_ReturnsCorrectDate);
+	CPPUNIT_TEST(EnUSLocale07201969_ParseWithShortDateFormat_ReturnsCorrectDate);
+	CPPUNIT_TEST(EnUSLocaleGarbage_ParseWithShortDateFormat_ReturnsBadData);
 	CPPUNIT_TEST_SUITE_END();
 
 	void _TestFormatTimeT(const char* lang, const char* conv, const char* tz, time_t time,
@@ -263,6 +266,30 @@ public:
 	void EnUSLocale07312345_ParseWithShortDateFormat_ReturnsCorrectDate()
 	{
 		_TestParse("07/31/2345", BDate(2345, 7, 31));
+	}
+
+	void EnUSLocale12311969_ParseWithShortDateFormat_ReturnsCorrectDate()
+	{
+		_TestParse("12/31/1969", BDate(1969, 12, 31));
+	}
+
+	void EnUSLocale07201969_ParseWithShortDateFormat_ReturnsCorrectDate()
+	{
+		_TestParse("07/20/1969", BDate(1969, 7, 20));
+	}
+
+	void EnUSLocaleGarbage_ParseWithShortDateFormat_ReturnsBadData()
+	{
+		BLanguage language("en");
+		BFormattingConventions formatting("en_US");
+		BDateFormat format(language, formatting);
+		BDate date(2000, 2, 3);
+
+		CPPUNIT_ASSERT_EQUAL(B_BAD_DATA,
+			format.Parse("hello", B_SHORT_DATE_FORMAT, date));
+		CPPUNIT_ASSERT_EQUAL(B_BAD_DATA,
+			format.Parse("", B_SHORT_DATE_FORMAT, date));
+		CPPUNIT_ASSERT_EQUAL(BDate(2000, 2, 3), date);
 	}
 };
 

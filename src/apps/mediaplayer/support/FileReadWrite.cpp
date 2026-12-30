@@ -8,15 +8,21 @@
  */
 #include "FileReadWrite.h"
 
+#include <string.h>
+
 #include <UTF8.h>
 #include <Path.h>
+
+
+static const char kUTF8ByteOrderMark[] = "\xEF\xBB\xBF";
 
 
 FileReadWrite::FileReadWrite(BFile* file, int32 sourceEncoding)
 	: fFile(file),
 	  fSourceEncoding(sourceEncoding),
 	  fPositionInBuffer(0),
-	  fAmtRead(0)
+	  fAmtRead(0),
+	  fAtStart(true)
 {
 }
 
@@ -46,44 +52,85 @@ FileReadWrite::Write(const BString& contents) const
 }
 
 
-// returns true when '\n' found and false otherwise
 bool
 FileReadWrite::Next(BString& string)
 {
-	// Fill up the buffer with the first chunk of data
-	if (fPositionInBuffer == 0)
-		fAmtRead = fFile->Read(&fBuffer, sizeof(fBuffer));
-	while (fAmtRead > 0) {
-		// TODO: If the source file is expected to have different encoding,
-		// don't we need to check for the line endings in that encoding?!
+	// TODO: If the source file is expected to have different encoding,
+	// don't we need to check for the line endings in that encoding?!
+	bool gotLine = false;
+	while (true) {
+		if (fPositionInBuffer >= fAmtRead) {
+			fAmtRead = fFile->Read(fBuffer, sizeof(fBuffer));
+			fPositionInBuffer = 0;
+			if (fAmtRead <= 0)
+				break;
 
-		int32 remainingLength = fAmtRead - fPositionInBuffer;
-		char* currentPosition = fBuffer + fPositionInBuffer;
-		char* endLinePosition = (char*)memchr(currentPosition, '\n', remainingLength);
-
-		if (endLinePosition != NULL) {
-			int32 appendLength = endLinePosition - currentPosition;
-			string.Append(currentPosition, appendLength);
-
-			if (fSourceEncoding != -1) {
-				int32 state = 0;
-				int32 bufferLen = string.Length();
-				int32 destBufferLen = bufferLen;
-				char destination[destBufferLen];
-				convert_to_utf8(fSourceEncoding, string.String(), &bufferLen, destination,
-					&destBufferLen, &state);
-				string = destination;
+			// Skip a UTF-8 byte order mark at the start of the file
+			if (fAtStart && fSourceEncoding == -1
+				&& fAmtRead >= (ssize_t)strlen(kUTF8ByteOrderMark)
+				&& memcmp(fBuffer, kUTF8ByteOrderMark,
+					strlen(kUTF8ByteOrderMark)) == 0) {
+				fPositionInBuffer = strlen(kUTF8ByteOrderMark);
 			}
+			fAtStart = false;
+			if (fPositionInBuffer >= fAmtRead)
+				continue;
+		}
 
-			fPositionInBuffer += (appendLength + 1) % fAmtRead;
-
-			return true;
-		} else
+		char* currentPosition = fBuffer + fPositionInBuffer;
+		int32 remainingLength = fAmtRead - fPositionInBuffer;
+		char* endLinePosition
+			= (char*)memchr(currentPosition, '\n', remainingLength);
+		gotLine = true;
+		if (endLinePosition == NULL) {
+			// The line continues in the next chunk, or ends without a
+			// line ending at the end of the file
 			string.Append(currentPosition, remainingLength);
+			fPositionInBuffer = fAmtRead;
+			continue;
+		}
 
-		// Once the buffer runs out, grab some more and start again
-		fAmtRead = fFile->Read(&fBuffer, sizeof(fBuffer));
-		fPositionInBuffer = 0;
+		int32 appendLength = endLinePosition - currentPosition;
+		string.Append(currentPosition, appendLength);
+		fPositionInBuffer += appendLength + 1;
+		break;
 	}
-	return false;
+
+	if (!gotLine)
+		return false;
+
+	int32 length = string.Length();
+	if (length > 0 && string[length - 1] == '\r')
+		string.Truncate(length - 1);
+
+	if (fSourceEncoding != -1)
+		_ConvertToUTF8(string);
+
+	return true;
+}
+
+
+void
+FileReadWrite::_ConvertToUTF8(BString& string) const
+{
+	int32 sourceLength = string.Length();
+	if (sourceLength == 0)
+		return;
+
+	// A character takes at most 3 bytes in UTF-8, and at least one byte in
+	// any of the supported encodings
+	int32 destinationLength = sourceLength * 3;
+	BString converted;
+	char* destination = converted.LockBuffer(destinationLength);
+	if (destination == NULL)
+		return;
+
+	int32 state = 0;
+	if (convert_to_utf8(fSourceEncoding, string.String(), &sourceLength,
+			destination, &destinationLength, &state) != B_OK) {
+		converted.UnlockBuffer(0);
+		return;
+	}
+	converted.UnlockBuffer(destinationLength);
+	string = converted;
 }

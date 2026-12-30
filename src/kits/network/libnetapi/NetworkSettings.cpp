@@ -72,6 +72,7 @@ const static settings_template kInterfaceAddressTemplate[] = {
 const static settings_template kInterfaceNetworkTemplate[] = {
 	{B_STRING_TYPE, "name", NULL, true},
 	{B_STRING_TYPE, "mac", NULL},
+	{0, NULL, NULL}
 };
 
 const static settings_template kInterfaceTemplate[] = {
@@ -710,7 +711,7 @@ BNetworkSettings::_ConvertNetworkToSettings(BMessage& message)
 			if (index > 0)
 				formatted.Append(":");
 			char buffer[3];
-			snprintf(buffer, sizeof(buffer), "%2x", macAddress[index]);
+			snprintf(buffer, sizeof(buffer), "%02x", macAddress[index]);
 			formatted.Append(buffer, sizeof(buffer));
 
 			if (macAddress[index] != 0)
@@ -1240,31 +1241,34 @@ bool
 BNetworkInterfaceSettings::IsAutoConfigure(int family) const
 {
 	BNetworkInterface interface(fName);
-	// TODO: this needs to happen at protocol level
-	if ((interface.Flags() & (IFF_AUTO_CONFIGURED | IFF_CONFIGURING)) != 0)
-		return true;
 
-	BNetworkInterfaceAddress address;
-	status_t status = B_ERROR;
+	bool hasAddress = false;
+	int32 count = interface.CountAddresses();
+	for (int32 index = 0; index < count; index++) {
+		BNetworkInterfaceAddress address;
+		if (interface.GetAddressAt(index, address) != B_OK
+			|| address.Address().Family() != family)
+			continue;
 
-	int32 index = interface.FindFirstAddress(family);
-	if (index >= 0)
-		status = interface.GetAddressAt(index, address);
-	if (index < 0 || status != B_OK || address.Address().IsEmpty()) {
-		if (status == B_OK) {
-			// Check persistent settings for the mode -- the address
-			// can also be empty if the automatic configuration hasn't
-			// started yet (for example, because there is no link).
-			int32 index = FindFirstAddress(family);
-			if (index < 0)
-				index = FindFirstAddress(AF_UNSPEC);
-			if (index >= 0) {
-				const BNetworkInterfaceAddressSettings& address
-					= AddressAt(index);
-				return address.IsAutoConfigure();
-			}
-		}
+		if ((address.Flags() & (IFAF_AUTO_CONFIGURED | IFAF_CONFIGURING))
+				!= 0)
+			return true;
+		if (!address.Address().IsEmpty())
+			hasAddress = true;
 	}
+
+	if (hasAddress && (interface.Flags() & IFF_CONFIGURING) == 0)
+		return false;
+
+	// Check persistent settings for the mode -- there may be no address
+	// yet if the automatic configuration hasn't finished (or started, for
+	// example, because there is no link), or a configuration replacing the
+	// current address may still be running.
+	int32 index = FindFirstAddress(family);
+	if (index < 0)
+		index = FindFirstAddress(AF_UNSPEC);
+	if (index >= 0)
+		return AddressAt(index).IsAutoConfigure();
 
 	return false;
 }
@@ -1446,6 +1450,7 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 	// TODO: user/group is currently ignored!
 
 	fName = message.GetString("name");
+	fEnabled = !message.GetBool("disabled", false);
 
 	// Default family/port/protocol/type for all addresses
 
@@ -1481,6 +1486,7 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 		fType = type_for_protocol(fProtocol);
 
 	fStandAlone = message.GetBool("stand_alone");
+	fEnabled = !message.GetBool("disabled", false);
 
 	const char* argument;
 	for (int i = 0; message.FindString("launch", i, &argument) == B_OK; i++) {
@@ -1495,21 +1501,24 @@ BNetworkServiceSettings::BNetworkServiceSettings(const BMessage& message)
 		fAddresses.push_back(address);
 	}
 
-	if (i == 0 && (fFamily < 0 || fPort < 0)) {
-		// no address specified
-		printf("service %s has no address specified\n", Name());
-		return;
-	}
+	if (!fStandAlone) {
+		if (i == 0 && (fFamily < 0 || fPort < 0)) {
+			// no address specified
+			printf("service %s has no address specified\n", Name());
+			return;
+		}
 
-	if (i == 0) {
-		// no address specified, but family/port were given; add empty address
-		BNetworkServiceAddressSettings address;
-		address.SetFamily(fFamily);
-		address.SetType(fType);
-		address.SetProtocol(fProtocol);
-		address.Address().SetToWildcard(fFamily, fPort);
+		if (i == 0) {
+			// no address specified, but family/port were given;
+			// add empty address
+			BNetworkServiceAddressSettings address;
+			address.SetFamily(fFamily);
+			address.SetType(fType);
+			address.SetProtocol(fProtocol);
+			address.Address().SetToWildcard(fFamily, fPort);
 
-		fAddresses.push_back(address);
+			fAddresses.push_back(address);
+		}
 	}
 }
 
@@ -1522,7 +1531,8 @@ BNetworkServiceSettings::~BNetworkServiceSettings()
 status_t
 BNetworkServiceSettings::InitCheck() const
 {
-	if (!fName.IsEmpty() && !fArguments.IsEmpty() && CountAddresses() > 0)
+	if (!fName.IsEmpty() && !fArguments.IsEmpty()
+		&& (fStandAlone || CountAddresses() > 0))
 		return B_OK;
 
 	return B_BAD_VALUE;

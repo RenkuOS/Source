@@ -88,11 +88,16 @@ UnixEndpoint::_Bind(const struct sockaddr_un* address)
 		if (internalID < 0)
 			RETURN_ERROR(internalID);
 
+		// an explicitly chosen address may already be in use
+		if (gAddressManager.Lookup(UnixAddress(internalID)) != NULL)
+			RETURN_ERROR(EADDRINUSE);
+
 		status_t error = _Bind(internalID);
 		if (error != B_OK)
 			RETURN_ERROR(error);
 
 		sockaddr_un* outAddress = (sockaddr_un*)&socket->address;
+		outAddress->sun_family = AF_UNIX;
 		outAddress->sun_path[0] = '\0';
 		sprintf(outAddress->sun_path + 1, "%05" B_PRIx32, internalID);
 		outAddress->sun_len = INTERNAL_UNIX_ADDRESS_LEN;

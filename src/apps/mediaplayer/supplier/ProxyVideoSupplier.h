@@ -21,7 +21,8 @@ public:
 	virtual	const media_format&	Format() const;
 	virtual	status_t			FillBuffer(int64 startFrame, void* buffer,
 									const media_raw_video_format& format,
-									bool forceGeneration, bool& wasCached);
+									bool forceGeneration, bool& wasCached,
+									renku_video_overlay_io* overlayInfo = NULL);
 
 	virtual	void				DeleteCaches();
 

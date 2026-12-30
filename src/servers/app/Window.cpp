@@ -38,6 +38,7 @@
 #include "HWInterface.h"
 #include "MessagePrivate.h"
 #include "PortLink.h"
+#include "PresentPacing.h"
 #include "RoundedDecorator.h"
 #include "ServerApp.h"
 #include "ServerWindow.h"
@@ -145,6 +146,8 @@ Window::Window(const BRect& frame, const char *name,
 	fDecoratorGeneration(0),
 	fUpdatingLock("window updating"),
 	fUpdatingSince(0),
+	fHeldSince(0),
+	fHeldFrame(0),
 	fDeferredUpdate(kNoUpdateDeferred),
 	fUpdateFrame(0)
 {
@@ -272,15 +275,9 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 		std::vector< ::Decorator::ShapeRect> shape;
 		bool hasRoundedCorners = false;
 		if (::Decorator* decorator = Decorator()) {
-			DefaultDecorator* standard = dynamic_cast<DefaultDecorator*>(decorator);
-			RoundedDecorator* rounded = dynamic_cast<RoundedDecorator*>(decorator);
-			if (standard != NULL && standard->HasRoundedCorners()) {
-				hasRoundedCorners = true;
-				standard->GetRoundedShape(shape);
-			} else if (rounded != NULL && RoundedDecorator::IsActive(fDesktop)) {
-				hasRoundedCorners = true;
-				rounded->GetRoundedShape(shape);
-			} else
+			hasRoundedCorners
+				= RoundedDecorator::RoundsCorners(decorator, &shape);
+			if (!hasRoundedCorners)
 				decorator->GetShape(shape);
 		}
 		if (shape.empty()) {
@@ -296,9 +293,11 @@ Window::SetClipping(BRegion* stillAvailableOnScreen)
 			settings.UIColor(B_PANEL_BACKGROUND_COLOR).IsDark(),
 			settings.UIColor(B_PANEL_TEXT_COLOR));
 
+		GetContentRegion(&fCompositeContentRegion);
+
 		fTransparentRegion.MakeEmpty();
 		if (IsTransparent()) {
-			GetContentRegion(&fTransparentRegion);
+			fTransparentRegion = fCompositeContentRegion;
 			fTransparentRegion.IntersectWith(&fCompositeRegion);
 		}
 
@@ -440,12 +439,35 @@ Window::SetCompositeAlpha(uint8 alpha)
 }
 
 
+/*!	What the client is redrawing right now: the compositor leaves it as the
+	screen showed it. Not after kMaxUpdatingTime, so that a client that hangs
+	in an update can't freeze part of the screen. With \a maxHeld, also not
+	once the window was held that long in updates one after the other: one
+	that draws in step with the frames would be in an update whenever a frame
+	is built, and never be shown. It is shown as it is in that frame, and may
+	be held again from the next one on. A single update that takes long is
+	only limited by kMaxUpdatingTime, as its first frames would show it half
+	drawn. Held frames count as one after the other only when \a frame
+	follows the last one held: a frame that showed the window or left it out
+	(covered, or not in the damage) begins the count again.
+*/
 void
-Window::GetUpdatingRegion(BRegion* region)
+Window::GetUpdatingRegion(BRegion* region, bigtime_t maxHeld, uint32 frame)
 {
 	BAutolock _(fUpdatingLock);
-	if (fUpdatingRegion.CountRects() == 0
-		|| system_time() - fUpdatingSince > kMaxUpdatingTime) {
+	if (fUpdatingRegion.CountRects() == 0) {
+		fHeldSince = 0;
+		region->MakeEmpty();
+		return;
+	}
+
+	bigtime_t now = system_time();
+	fHeldSince = present_hold_since(now, fHeldSince, frame, fHeldFrame);
+	fHeldFrame = frame;
+	if (present_hold_expired(now, fUpdatingSince, fHeldSince, maxHeld,
+			kMaxUpdatingTime)) {
+		if (maxHeld > 0)
+			fHeldSince = 0;
 		region->MakeEmpty();
 	} else
 		*region = fUpdatingRegion;
@@ -2045,6 +2067,7 @@ Window::ValidWindowFlags()
 		| B_AUTO_UPDATE_SIZE_LIMITS
 		| B_CLOSE_ON_ESCAPE
 		| B_TRANSPARENT_WINDOW
+		| B_ROUNDED_WINDOW
 		| B_NO_SERVER_SIDE_WINDOW_MODIFIERS
 		| kWindowScreenFlag
 		| kAcceptKeyboardFocusFlag;

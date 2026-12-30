@@ -40,7 +40,10 @@ typedef struct net_fifo {
 typedef void (*net_timer_func)(struct net_timer* timer, void* data);
 
 typedef struct net_timer {
-	struct list_link link;
+	// pairing heap links, ordered by due time (private to the stack)
+	struct net_timer* heap_next;
+	struct net_timer* heap_previous;
+	struct net_timer* heap_child;
 	net_timer_func	hook;
 	void*			data;
 	bigtime_t		due;
@@ -185,6 +188,11 @@ struct net_stack_module_info {
 					void* previousData, ancillary_data_header* _header);
 	status_t	(*clone_ancillary_data)(const ancillary_data_container* from,
 					ancillary_data_container* to);
+
+	// Delivers the packets the current thread sent to this computer. To be
+	// called without any locks held, before the thread waits for something
+	// that may depend on them.
+	void		(*flush_local_delivery)();
 };
 
 

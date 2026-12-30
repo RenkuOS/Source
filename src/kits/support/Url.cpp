@@ -25,6 +25,18 @@
 #if defined(HAIKU_TARGET_PLATFORM_HAIKU) || defined(HAIKU_TARGET_PLATFORM_LIBBE_TEST)
 	#include <unicode/idna.h>
 	#include <unicode/stringpiece.h>
+
+// Host names are converted as browsers do, following "domain to ASCII" in the
+// WHATWG URL standard: UTS #46 non-transitional processing, with CheckBidi
+// and CheckJoiners. CheckHyphens and VerifyDnsLength are off there, so those
+// errors are ignored: hosts like "r3---sn-x.example.com" and a trailing dot
+// are valid.
+static const uint32_t kIDNAOptions = UIDNA_CHECK_BIDI | UIDNA_CHECK_CONTEXTJ
+	| UIDNA_NONTRANSITIONAL_TO_ASCII | UIDNA_NONTRANSITIONAL_TO_UNICODE;
+static const uint32_t kIgnoredIDNAErrors = UIDNA_ERROR_EMPTY_LABEL
+	| UIDNA_ERROR_LABEL_TOO_LONG | UIDNA_ERROR_DOMAIN_NAME_TOO_LONG
+	| UIDNA_ERROR_LEADING_HYPHEN | UIDNA_ERROR_TRAILING_HYPHEN
+	| UIDNA_ERROR_HYPHEN_3_4;
 #endif
 
 
@@ -128,24 +140,23 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		// special sequences such as '..' and '.' in it.  This way it can be
 		// later combined with the base.
 
+	// The query comes from the reference unless it has no path or query
+	const BUrl* query = &relative;
+
 	if (relative.HasProtocol()) {
 		SetProtocol(relative.Protocol());
 		if (relative.HasAuthority())
 			SetAuthority(relative.Authority());
 		SetPath(relative.Path());
-		SetRequest(relative.Request());
 	} else {
 		if (relative.HasAuthority()) {
 			SetAuthority(relative.Authority());
 			SetPath(relative.Path());
-			SetRequest(relative.Request());
 		} else {
 			if (relative.Path().IsEmpty()) {
 				_SetPathUnsafe(base.Path());
-				if (relative.HasRequest())
-					SetRequest(relative.Request());
-				else
-					SetRequest(base.Request());
+				if (!relative.HasRequest())
+					query = &base;
 			} else {
 				if (relative.Path()[0] == '/')
 					SetPath(relative.Path());
@@ -153,7 +164,6 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 					BString path = base._MergePath(relative.Path());
 					SetPath(path);
 				}
-				SetRequest(relative.Request());
 			}
 
 			if (base.HasAuthority())
@@ -161,6 +171,12 @@ BUrl::BUrl(const BUrl& base, const BString& location)
 		}
 		SetProtocol(base.Protocol());
 	}
+
+	// Not SetRequest(), which takes an empty query for none: "?" is an
+	// empty query
+	fRequest = query->fRequest;
+	fHasRequest = query->fHasRequest;
+	_RegenerateCachedStrings();
 
 	if (relative.HasFragment())
 		SetFragment(relative.Fragment());
@@ -197,8 +213,13 @@ BUrl::BUrl(const BPath& path)
 	fHasHost(false),
 	fHasFragment(false)
 {
-	SetUrlString(path.Path(), true);
+	_ResetFields();
 	SetProtocol("file");
+
+	// A file name may hold any character: percent-encode the path instead of
+	// parsing it, so that a space, '#' or '?' stays part of the path.
+	if (path.Path() != NULL)
+		_SetPathUnsafe(UrlEncode(path.Path(), true, true));
 }
 
 
@@ -211,11 +232,8 @@ BUrl::~BUrl()
 
 
 BUrl&
-BUrl::SetUrlString(const BString& url, bool encode)
+BUrl::SetUrlString(const BString& url, bool /*encode*/)
 {
-	if (encode)
-		UrlEncode(url, true, true);
-
 	_ExplodeUrlString(url, PARSE_NO_MASK_BIT);
 	return *this;
 }
@@ -332,11 +350,6 @@ BUrl::SetPath(const BString& path)
 		// 2.D.
 		if (input == "." || input == "..") {
 			break;
-		}
-
-		if (input == "/.") {
-			input.Remove(1, 1);
-			continue;
 		}
 
 		// 2.E.
@@ -464,6 +477,9 @@ BUrl::IsValid() const
 	if (!fHasProtocol)
 		return false;
 
+	if (fHasPort && (fPort < 0 || fPort > 65535))
+		return false;
+
 	if (!_IsProtocolValid())
 		return false;
 
@@ -561,7 +577,10 @@ status_t
 BUrl::IDNAToAscii()
 {
 	UErrorCode err = U_ZERO_ERROR;
-	icu::IDNA* converter = icu::IDNA::createUTS46Instance(0, err);
+	icu::IDNA* converter = icu::IDNA::createUTS46Instance(kIDNAOptions, err);
+	if (U_FAILURE(err))
+		return B_ERROR;
+
 	icu::IDNAInfo info;
 
 	BString result;
@@ -571,7 +590,7 @@ BUrl::IDNAToAscii()
 
 	delete converter;
 
-	if (U_FAILURE(err))
+	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
 	fHost = result;
@@ -586,7 +605,10 @@ status_t
 BUrl::IDNAToUnicode()
 {
 	UErrorCode err = U_ZERO_ERROR;
-	icu::IDNA* converter = icu::IDNA::createUTS46Instance(0, err);
+	icu::IDNA* converter = icu::IDNA::createUTS46Instance(kIDNAOptions, err);
+	if (U_FAILURE(err))
+		return B_ERROR;
+
 	icu::IDNAInfo info;
 
 	BString result;
@@ -596,7 +618,7 @@ BUrl::IDNAToUnicode()
 
 	delete converter;
 
-	if (U_FAILURE(err))
+	if (U_FAILURE(err) || (info.getErrors() & ~kIgnoredIDNAErrors) != 0)
 		return B_ERROR;
 
 	fHost = result;
@@ -1140,7 +1162,10 @@ BUrl::SetAuthority(const BString& _authority)
 	fHasUserName = false;
 	fHasPassword = false;
 
-	bool hasUsernamePassword = B_ERROR != authority.FindFirst('@');
+	// The user information ends at the last '@', as in the WHATWG URL
+	// parser: "http://a@b.com@c.com/" is for host c.com, not b.com.
+	int32 lastAt = authority.FindLast('@');
+	bool hasUsernamePassword = lastAt >= 0;
 	authority_parse_state state = AUTHORITY_USERNAME;
 	int32 offset = 0;
 	int32 length = authority.Length();
@@ -1153,8 +1178,10 @@ BUrl::SetAuthority(const BString& _authority)
 			case AUTHORITY_USERNAME:
 			{
 				if (hasUsernamePassword) {
-					int32 end_username = char_offset_until_fn_false(
-						authority_c, length, offset, _IsUsernameChar);
+					int32 end_username = offset;
+					while (end_username < lastAt
+						&& authority_c[end_username] != ':')
+						end_username++;
 
 					SetUserName(BString(&authority_c[offset],
 						end_username - offset));
@@ -1171,8 +1198,7 @@ BUrl::SetAuthority(const BString& _authority)
 			{
 				if (hasUsernamePassword && ':' == authority[offset]) {
 					offset++; // move past the delimiter
-					int32 end_password = char_offset_until_fn_false(
-						authority_c, length, offset, _IsPasswordChar);
+					int32 end_password = lastAt;
 
 					SetPassword(BString(&authority_c[offset],
 						end_password - offset));
@@ -1201,7 +1227,10 @@ BUrl::SetAuthority(const BString& _authority)
 					int32 end_ipv6_host = char_offset_until_fn_false(
 						authority_c, length, offset + 1, _IsIPV6Char);
 
-					if (authority_c[end_ipv6_host] == ']') {
+					// The port, if any, must follow the closing bracket.
+					if (authority_c[end_ipv6_host] == ']'
+						&& (end_ipv6_host + 1 == length
+							|| authority_c[end_ipv6_host + 1] == ':')) {
 						SetHost(BString(&authority_c[offset],
 							(end_ipv6_host - offset) + 1));
 						state = AUTHORITY_PORT;
@@ -1209,11 +1238,14 @@ BUrl::SetAuthority(const BString& _authority)
 					}
 				}
 
-				// if an IPV6 host was not found.
-
+				// if an IPV6 host was not found. The host runs up to the
+				// port: a character that is not allowed in a host stays in
+				// it, so that IsValid() fails instead of the rest being
+				// dropped.
 				if (AUTHORITY_HOST == state) {
-					int32 end_host = char_offset_until_fn_false(
-						authority_c, length, offset, _IsHostChar);
+					int32 end_host = offset;
+					while (end_host < length && authority_c[end_host] != ':')
+						end_host++;
 
 					SetHost(BString(&authority_c[offset], end_host - offset));
 					state = AUTHORITY_PORT;
@@ -1229,7 +1261,20 @@ BUrl::SetAuthority(const BString& _authority)
 					offset++;
 					int32 end_port = char_offset_until_fn_false(
 						authority_c, length, offset, _IsPortChar);
-					SetPort(atoi(&authority_c[offset]));
+					// Not atoi(): it overflows. A port above 65535 is kept
+					// (as 65536), so that IsValid() fails instead of the
+					// port being cut to 16 bits later.
+					int port = 0;
+					for (int32 i = offset; i < end_port && port <= 65535; i++)
+						port = port * 10 + (authority_c[i] - '0');
+					if (end_port < length) {
+						// Junk after the port: the WHATWG URL parser rejects
+						// the URL outright, and so do we -- silently dropping
+						// the tail would make "host:80abc" mean "host:80",
+						// which is not what the author of the URL wrote.
+						port = 65536;
+					}
+					SetPort(port > 65535 ? 65536 : port);
 					offset = end_port;
 				}
 
@@ -1267,8 +1312,9 @@ BUrl::_DoUrlEncodeChunk(const BString& chunk, bool strict, bool directory)
 				result << '+';
 					// In non-strict mode, spaces are encoded by a plus sign
 			} else {
-				char hexString[5];
-				snprintf(hexString, 5, "%X", chunk[i]);
+				char hexString[3];
+				snprintf(hexString, sizeof(hexString), "%02X",
+					(uint8)chunk[i]);
 
 				result << '%' << hexString;
 			}
@@ -1357,7 +1403,7 @@ BUrl::_IsHostValid() const
 bool
 BUrl::_IsProtocolValid() const
 {
-	for (int8 index = 0; index < fProtocol.Length(); index++) {
+	for (int32 index = 0; index < fProtocol.Length(); index++) {
 		char c = fProtocol[index];
 
 		if (index == 0 && !isalpha(c))
@@ -1373,7 +1419,10 @@ BUrl::_IsProtocolValid() const
 bool
 BUrl::_IsUnreserved(char c)
 {
-	return isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~';
+	// RFC 3986 2.3: ASCII letters and digits only, whatever the locale
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		|| (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_'
+		|| c == '~';
 }
 
 

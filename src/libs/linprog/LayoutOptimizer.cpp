@@ -121,7 +121,9 @@ negate_vector(double* x, int n)
 double**
 allocate_matrix(int m, int n)
 {
-	double** matrix = new(nothrow) double*[m];
+	// At least one row pointer: free_matrix() finds the values through
+	// matrix[0], also when there are no rows.
+	double** matrix = new(nothrow) double*[m > 0 ? m : 1];
 	if (!matrix)
 		return NULL;
 
@@ -131,6 +133,7 @@ allocate_matrix(int m, int n)
 		return NULL;
 	}
 
+	matrix[0] = values;
 	double* row = values;
 	for (int i = 0; i < m; i++, row += n)
 		matrix[i] = row;

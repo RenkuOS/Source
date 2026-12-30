@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <string.h>
 #include <KernelExport.h>
+#include <kernel.h>
 #include <driver_settings.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -233,7 +234,17 @@ postoffice_func(fs_nspace *ns)
 
 			if (call) {
 				call->buffer=(uint8 *)malloc(bytes);
-				memcpy(call->buffer, buffer, bytes);
+				if (call->buffer != NULL) {
+					memcpy(call->buffer, buffer, bytes);
+					call->bytes=bytes;
+				} else {
+					// the call was already removed from the pending list, so
+					// nobody else can wake the sender: release the semaphore
+					// ourselves with a NULL buffer so the sender fails fast
+					// instead of sitting through the full retry/timeout cycle
+					ERROR("postoffice: out of memory for reply buffer\n");
+					call->bytes=0;
+				}
 
 				while (release_sem (call->sem) == B_INTERRUPTED);
 			} else {
@@ -251,7 +262,8 @@ postoffice_func(fs_nspace *ns)
 
 uint8 *
 send_rpc_call(fs_nspace *ns, const struct sockaddr_in *addr, int32 prog,
-	int32 vers, int32 proc, const struct XDROutPacket *packet)
+	int32 vers, int32 proc, const struct XDROutPacket *packet,
+	size_t *_replyLen)
 {
 	CALLED();
 
@@ -321,6 +333,7 @@ send_rpc_call(fs_nspace *ns, const struct sockaddr_in *addr, int32 prog,
 
 	if (result >= B_OK) {
 		uint8 *buffer = pending->buffer;
+		*_replyLen = pending->bytes;
 		pending->buffer = NULL;
 		SemaphorePoolPut(&ns->pendingCalls.fPool, pending->sem);
 
@@ -401,7 +414,7 @@ is_successful_reply(struct XDRInPacket *reply)
 		rpc_auth_flavor flavor = (rpc_auth_flavor)XDRInPacketGetInt32(reply);
 		char body[400];
 		size_t bodyLength;
-		XDRInPacketGetDynamic(reply, body, &bodyLength);
+		XDRInPacketGetDynamic(reply, body, sizeof(body), &bodyLength);
 
 		rpc_accept_stat acceptStat = (rpc_accept_stat)XDRInPacketGetInt32(reply);
 		(void)flavor;
@@ -440,14 +453,15 @@ get_remote_address(fs_nspace *ns, int32 prog, int32 vers, int32 prot,
 	XDROutPacketAddInt32(&call, prot);
 	XDROutPacketAddInt32(&call, 0);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, addr, PMAP_PROGRAM, PMAP_VERSION,
-		PMAPPROC_GETPORT, &call);
+		PMAPPROC_GETPORT, &call, &replyLen);
 
 	if (replyBuf) {
 		struct XDRInPacket reply;
 		XDRInPacketInit(&reply);
 
-		XDRInPacketSetTo(&reply,replyBuf,0);
+		XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 		if (is_successful_reply(&reply)) {
 			addr->sin_port = htons(XDRInPacketGetInt32(&reply));
@@ -480,8 +494,9 @@ nfs_mount(fs_nspace *ns, const char *path, nfs_fhandle *fhandle)
 
 	XDROutPacketAddString(&call,path);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->mountAddr, MOUNT_PROGRAM, MOUNT_VERSION,
-		MOUNTPROC_MNT, &call);
+		MOUNTPROC_MNT, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -489,7 +504,7 @@ nfs_mount(fs_nspace *ns, const char *path, nfs_fhandle *fhandle)
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -507,12 +522,16 @@ nfs_mount(fs_nspace *ns, const char *path, nfs_fhandle *fhandle)
 		return map_nfs_to_system_error(fhstatus);
 	}
 
-	fhstatus = XDRInPacketGetFixed(&reply, fhandle->opaque, NFS_FHSIZE);
+	if (XDRInPacketGetFixed(&reply, fhandle->opaque, NFS_FHSIZE) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
 
-	return map_nfs_to_system_error(fhstatus);
+	return B_OK;
 }
 
 
@@ -533,8 +552,9 @@ nfs_lookup(fs_nspace *ns, const nfs_fhandle *dir, const char *filename,
 	XDROutPacketAddFixed(&call, dir->opaque, NFS_FHSIZE);
 	XDROutPacketAddString(&call, filename);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_LOOKUP, &call);
+		NFSPROC_LOOKUP, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -542,7 +562,7 @@ nfs_lookup(fs_nspace *ns, const nfs_fhandle *dir, const char *filename,
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -569,8 +589,11 @@ nfs_lookup(fs_nspace *ns, const nfs_fhandle *dir, const char *filename,
 		return map_nfs_to_system_error(status);
 	}
 
-	if (st)
-		get_nfs_attr(&reply, st);
+	if (st && get_nfs_attr(&reply, st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
@@ -593,8 +616,9 @@ nfs_getattr(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 
 	XDROutPacketAddFixed(&call, fhandle->opaque, NFS_FHSIZE);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_GETATTR, &call);
+		NFSPROC_GETATTR, &call, &replyLen);
 	if (replyBuf == NULL) {
 		XDRInPacketDestroy(&reply);
 		XDROutPacketDestroy(&call);
@@ -602,7 +626,7 @@ nfs_getattr(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -619,7 +643,11 @@ nfs_getattr(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 		return map_nfs_to_system_error(status);
 	}
 
-	get_nfs_attr(&reply, st);
+	if (get_nfs_attr(&reply, st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
@@ -651,8 +679,9 @@ nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 	XDROutPacketAddInt32(&call, time(NULL));
 	XDROutPacketAddInt32(&call, 0);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_SETATTR, &call);
+		NFSPROC_SETATTR, &call, &replyLen);
 	if (replyBuf == NULL) {
 		XDRInPacketDestroy(&reply);
 		XDROutPacketDestroy(&call);
@@ -660,7 +689,7 @@ nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -677,8 +706,11 @@ nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 		return map_nfs_to_system_error(status);
 	}
 
-	if (st)
-		get_nfs_attr(&reply,st);
+	if (st && get_nfs_attr(&reply, st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	XDRInPacketDestroy(&reply);
 	XDROutPacketDestroy(&call);
@@ -686,7 +718,7 @@ nfs_truncate_file(fs_nspace *ns, const nfs_fhandle *fhandle, struct stat *st)
 }
 
 
-void
+status_t
 get_nfs_attr(struct XDRInPacket *reply, struct stat *st)
 {
 	CALLED();
@@ -711,6 +743,8 @@ get_nfs_attr(struct XDRInPacket *reply, struct stat *st)
 	XDRInPacketGetInt32(reply);	// usecs
 	st->st_ctime=XDRInPacketGetInt32(reply);
 	XDRInPacketGetInt32(reply);	// usecs
+
+	return XDRInPacketError(reply) ? B_BAD_DATA : B_OK;
 }
 
 
@@ -1031,8 +1065,9 @@ fs_readdir(fs_volume *_volume, fs_vnode *_node, void *_cookie,
 		XDROutPacketAddFixed(&call, cookie->opaque, NFS_COOKIESIZE);
 		XDROutPacketAddInt32(&call, count);
 
-		replyBuf = send_rpc_call (ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-			NFSPROC_READDIR, &call);
+		size_t replyLen = 0;
+		replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
+			NFSPROC_READDIR, &call, &replyLen);
 
 		if (!replyBuf) {
 			XDRInPacketDestroy(&reply);
@@ -1040,7 +1075,7 @@ fs_readdir(fs_volume *_volume, fs_vnode *_node, void *_cookie,
 			return B_ERROR;
 		}
 
-		XDRInPacketSetTo(&reply, replyBuf, 0);
+		XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 		if (!is_successful_reply(&reply)) {
 			XDRInPacketDestroy(&reply);
@@ -1062,11 +1097,21 @@ fs_readdir(fs_volume *_volume, fs_vnode *_node, void *_cookie,
 			vnid=XDRInPacketGetInt32(&reply);
 			filename=XDRInPacketGetString(&reply);
 
+			if (filename == NULL) {
+				XDRInPacketDestroy(&reply);
+				XDROutPacketDestroy(&call);
+				return B_BAD_DATA;
+			}
+
 			status = XDRInPacketGetFixed(&reply, newCookie.opaque,
 				NFS_COOKIESIZE);
 
-			if (status != NFS_OK)
-				return map_nfs_to_system_error(status);
+			if (status != NFS_OK) {
+				free(filename);
+				XDRInPacketDestroy(&reply);
+				XDROutPacketDestroy(&call);
+				return B_BAD_DATA;
+			}
 
 			//if (strcmp(".",filename)&&strcmp("..",filename))
 			//if ((ns->rootid != node->vnid) || (strcmp(".",filename)&&strcmp("..",filename)))
@@ -1457,15 +1502,16 @@ fs_rfsstat(fs_volume *_volume, struct fs_info *info)
 
 	XDROutPacketAddFixed(&call, rootHandle.opaque, NFS_FHSIZE);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_STATFS, &call);
+		NFSPROC_STATFS, &call, &replyLen);
 	if (replyBuf == NULL) {
 		XDRInPacketDestroy(&reply);
 		XDROutPacketDestroy(&call);
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -1491,6 +1537,13 @@ fs_rfsstat(fs_volume *_volume, struct fs_info *info)
 	info->io_size = 8192;
 	info->total_blocks = XDRInPacketGetInt32(&reply);
 	info->free_blocks = XDRInPacketGetInt32(&reply);
+
+	if (XDRInPacketError(&reply)) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
+
 	info->total_nodes = 100;
 	info->free_nodes = 100;
 	strcpy(info->volume_name, "nfs://");
@@ -1604,15 +1657,16 @@ fs_read(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 		XDROutPacketAddInt32(&call, count);
 		XDROutPacketAddInt32(&call, 0);
 
+		size_t replyLen = 0;
 		replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-			NFSPROC_READ, &call);
+			NFSPROC_READ, &call, &replyLen);
 		if (replyBuf == NULL) {
 			XDRInPacketDestroy(&reply);
 			XDROutPacketDestroy(&call);
 			return B_ERROR;
 		}
 
-		XDRInPacketSetTo(&reply, replyBuf, 0);
+		XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 		if (!is_successful_reply(&reply)) {
 			XDRInPacketDestroy(&reply);
@@ -1627,12 +1681,19 @@ fs_read(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 			return map_nfs_to_system_error(status);
 		}
 
-		get_nfs_attr(&reply, &st);
+		if (get_nfs_attr(&reply, &st) != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
+			return B_BAD_DATA;
+		}
 		cookie->st = st;
 
-		status_t err = XDRInPacketGetDynamic(&reply, buf, &readbytes);
-		if (err != B_OK)
+		status_t err = XDRInPacketGetDynamic(&reply, buf, count, &readbytes);
+		if (err != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
 			return err;
+		}
 
 		buf = (char *)buf + readbytes;
 		(*len) += readbytes;
@@ -1689,8 +1750,9 @@ fs_write(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 		if (err != B_OK)
 			return err;
 
+		size_t replyLen = 0;
 		replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-			NFSPROC_WRITE, &call);
+			NFSPROC_WRITE, &call, &replyLen);
 
 		if (!replyBuf) {
 			XDRInPacketDestroy(&reply);
@@ -1698,7 +1760,7 @@ fs_write(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 			return B_ERROR;
 		}
 
-		XDRInPacketSetTo(&reply, replyBuf, 0);
+		XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 		if (!is_successful_reply(&reply)) {
 			XDRInPacketDestroy(&reply);
@@ -1714,7 +1776,11 @@ fs_write(fs_volume *_volume, fs_vnode *_node, void *_cookie, off_t pos,
 			return map_nfs_to_system_error(status);
 		}
 
-		get_nfs_attr(&reply, &st);
+		if (get_nfs_attr(&reply, &st) != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
+			return B_BAD_DATA;
+		}
 
 		cookie->st = st;
 
@@ -1758,8 +1824,9 @@ fs_wstat(fs_volume *_volume, fs_vnode *_node, const struct stat *st, uint32 mask
 	XDROutPacketAddInt32(&call, (mask & WSTAT_MTIME) ? st->st_mtime : -1);
 	XDROutPacketAddInt32(&call, (mask & WSTAT_MTIME) ? 0 : UINT32_MAX);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_SETATTR, &call);
+		NFSPROC_SETATTR, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -1767,7 +1834,7 @@ fs_wstat(fs_volume *_volume, fs_vnode *_node, const struct stat *st, uint32 mask
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -1883,8 +1950,9 @@ fs_create(fs_volume *_volume, fs_vnode *_dir, const char *name, int omode,
 		XDROutPacketAddInt32(&call, time(NULL));
 		XDROutPacketAddInt32(&call, 0);
 
+		size_t replyLen = 0;
 		replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-			NFSPROC_CREATE, &call);
+			NFSPROC_CREATE, &call, &replyLen);
 
 		if (!replyBuf) {
 			XDRInPacketDestroy(&reply);
@@ -1892,7 +1960,7 @@ fs_create(fs_volume *_volume, fs_vnode *_dir, const char *name, int omode,
 			return B_ERROR;
 		}
 
-		XDRInPacketSetTo(&reply, replyBuf, 0);
+		XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 		if (!is_successful_reply(&reply)) {
 			XDRInPacketDestroy(&reply);
@@ -1916,7 +1984,11 @@ fs_create(fs_volume *_volume, fs_vnode *_dir, const char *name, int omode,
 			return map_nfs_to_system_error(status);
 		}
 
-		get_nfs_attr(&reply,&st);
+		if (get_nfs_attr(&reply, &st) != B_OK) {
+			XDRInPacketDestroy(&reply);
+			XDROutPacketDestroy(&call);
+			return B_BAD_DATA;
+		}
 
 		newNode = (fs_node *)malloc(sizeof(fs_node));
 		if (newNode == NULL) {
@@ -2027,7 +2099,8 @@ fs_unlink(fs_volume *_volume, fs_vnode *_dir, const char *name)
 	XDROutPacketAddFixed(&call, dir->fhandle.opaque, NFS_FHSIZE);
 	XDROutPacketAddString(&call, name);
 
-	replyBuf=send_rpc_call (ns,&ns->nfsAddr,NFS_PROGRAM,NFS_VERSION,NFSPROC_REMOVE,&call);
+	size_t replyLen = 0;
+	replyBuf = send_rpc_call(ns,&ns->nfsAddr,NFS_PROGRAM,NFS_VERSION,NFSPROC_REMOVE,&call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -2035,7 +2108,7 @@ fs_unlink(fs_volume *_volume, fs_vnode *_dir, const char *name)
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -2127,8 +2200,9 @@ fs_mkdir(fs_volume *_volume, fs_vnode *_dir, const char *name, int perms)
 	XDROutPacketAddInt32(&call, time(NULL));
 	XDROutPacketAddInt32(&call, 0);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_MKDIR, &call);
+		NFSPROC_MKDIR, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -2136,7 +2210,7 @@ fs_mkdir(fs_volume *_volume, fs_vnode *_dir, const char *name, int perms)
 		return B_ERROR;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -2158,7 +2232,11 @@ fs_mkdir(fs_volume *_volume, fs_vnode *_dir, const char *name, int perms)
 		return map_nfs_to_system_error(status);
 	}
 
-	get_nfs_attr(&reply, &st);
+	if (get_nfs_attr(&reply, &st) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
 	newNode=(fs_node *)malloc(sizeof(fs_node));
 	if (newNode == NULL) {
@@ -2226,8 +2304,9 @@ fs_rename(fs_volume *_volume, fs_vnode *_olddir, const char *oldname,
 	XDROutPacketAddFixed(&call, newdir->fhandle.opaque, NFS_FHSIZE);
 	XDROutPacketAddString(&call, newname);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_RENAME, &call);
+		NFSPROC_RENAME, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -2235,7 +2314,7 @@ fs_rename(fs_volume *_volume, fs_vnode *_olddir, const char *oldname,
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -2329,8 +2408,9 @@ fs_rmdir(fs_volume *_volume, fs_vnode *_dir, const char *name)
 	XDROutPacketAddFixed (&call, dir->fhandle.opaque, NFS_FHSIZE);
 	XDROutPacketAddString(&call, name);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_RMDIR, &call);
+		NFSPROC_RMDIR, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -2338,7 +2418,7 @@ fs_rmdir(fs_volume *_volume, fs_vnode *_dir, const char *name)
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo (&reply,replyBuf,0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -2382,8 +2462,9 @@ fs_readlink(fs_volume *_volume, fs_vnode *_node, char *buf, size_t *bufsize)
 
 	XDROutPacketAddFixed(&call, node->fhandle.opaque, NFS_FHSIZE);
 
+	size_t replyLen = 0;
 	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_READLINK, &call);
+		NFSPROC_READLINK, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -2391,7 +2472,7 @@ fs_readlink(fs_volume *_volume, fs_vnode *_node, char *buf, size_t *bufsize)
 		return EHOSTUNREACH;
 	}
 
-	XDRInPacketSetTo (&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);
@@ -2407,9 +2488,22 @@ fs_readlink(fs_volume *_volume, fs_vnode *_node, char *buf, size_t *bufsize)
 		return map_nfs_to_system_error(status);
 	}
 
-	XDRInPacketGetDynamic(&reply, data, &length);
+	if (XDRInPacketGetDynamic(&reply, data, sizeof(data), &length) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_DATA;
+	}
 
-	memcpy(buf, data, min_c(length, *bufsize));
+	if (length > *bufsize)
+		length = *bufsize;
+
+	if (!IS_USER_ADDRESS(buf))
+		memcpy(buf, data, length);
+	else if (user_memcpy(buf, data, length) != B_OK) {
+		XDRInPacketDestroy(&reply);
+		XDROutPacketDestroy(&call);
+		return B_BAD_ADDRESS;
+	}
 	*bufsize = length;
 
 	XDRInPacketDestroy(&reply);
@@ -2468,8 +2562,9 @@ fs_symlink(fs_volume *_volume, fs_vnode *_dir, const char *name,
 	XDROutPacketAddInt32(&call, time(NULL));
 	XDROutPacketAddInt32(&call, 0);
 
-	replyBuf = send_rpc_call (ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
-		NFSPROC_SYMLINK, &call);
+	size_t replyLen = 0;
+	replyBuf = send_rpc_call(ns, &ns->nfsAddr, NFS_PROGRAM, NFS_VERSION,
+		NFSPROC_SYMLINK, &call, &replyLen);
 
 	if (!replyBuf) {
 		XDRInPacketDestroy(&reply);
@@ -2477,7 +2572,7 @@ fs_symlink(fs_volume *_volume, fs_vnode *_dir, const char *name,
 		return B_ERROR;
 	}
 
-	XDRInPacketSetTo(&reply, replyBuf, 0);
+	XDRInPacketSetTo(&reply, replyBuf, replyLen, 0);
 
 	if (!is_successful_reply(&reply)) {
 		XDRInPacketDestroy(&reply);

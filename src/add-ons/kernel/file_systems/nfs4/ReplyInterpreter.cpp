@@ -12,9 +12,20 @@
 #include <string.h>
 
 #include <AutoDeleter.h>
+#include <StorageDefs.h>
 #include <util/kernel_cpp.h>
 
 #include "Cookie.h"
+
+
+// Upper bounds for the counts found in a fs_locations4 attribute. Real
+// servers send only a handful of entries.
+static const uint32 kMaxPathComponents = 256;
+static const uint32 kMaxLocations = 256;
+static const uint32 kMaxLocationServers = 256;
+
+// Upper bound for the number of words in an attribute bitmap.
+static const uint32 kMaxBitmapWords = 8;
 
 
 static status_t
@@ -37,8 +48,10 @@ FSLocation::~FSLocation()
 	}
 	delete[] fRootPath;
 	
-	for (uint32 i = 0; i < fCount; i++)
-		free(const_cast<char*>(fLocations[i]));
+	if (fLocations != NULL) {
+		for (uint32 i = 0; i < fCount; i++)
+			free(const_cast<char*>(fLocations[i]));
+	}
 	delete[] fLocations;
 }
 
@@ -425,9 +438,20 @@ ReplyInterpreter::Read(void* buffer, uint32* size, bool* eof)
 	if (res != B_OK)
 		return res;
 
+	uint32 requested = *size;
+
 	*eof = fReply->Stream().GetBoolean();
-	const void* ptr = fReply->Stream().GetOpaque(size);
-	memcpy(buffer, ptr, *size);
+	uint32 length;
+	const void* ptr = fReply->Stream().GetOpaque(&length);
+	if (fReply->Stream().IsEOF() || length > requested
+		|| (ptr == NULL && length != 0)) {
+		ERROR("Unable to %s!\n", __func__);
+		return B_BAD_DATA;
+	}
+
+	if (length != 0)
+		memcpy(buffer, ptr, length);
+	*size = length;
 
 	return ProcessStream(fReply, __func__);
 }
@@ -456,9 +480,11 @@ ReplyInterpreter::ReadDir(uint64* cookie, uint64* cookieVerf,
 		fReply->Stream().GetUHyper();
 
 		free(fReply->Stream().GetString());
-		AttrValue* values;
+		AttrValue* values = NULL;
 		uint32 attrCount;
-		_DecodeAttrs(fReply->Stream(), &values,	&attrCount);
+		res = _DecodeAttrs(fReply->Stream(), &values, &attrCount);
+		if (res != B_OK)
+			return res;
 		delete[] values;
 
 		count++;
@@ -477,8 +503,12 @@ ReplyInterpreter::ReadDir(uint64* cookie, uint64* cookieVerf,
 		*cookie = fReply->Stream().GetUHyper();
 
 		entries[count].fName = fReply->Stream().GetString();
-		_DecodeAttrs(fReply->Stream(), &entries[count].fAttrs,
+		res = _DecodeAttrs(fReply->Stream(), &entries[count].fAttrs,
 			&entries[count].fAttrCount);
+		if (res != B_OK) {
+			delete[] entries;
+			return res;
+		}
 
 		count++;
 
@@ -508,8 +538,22 @@ ReplyInterpreter::ReadLink(void* buffer, uint32* size, uint32 maxSize)
 	if (res != B_OK)
 		return res;
 
-	const void* ptr = fReply->Stream().GetOpaque(size);
-	memcpy(buffer, ptr, min_c(*size, maxSize));
+	uint32 length;
+	const void* ptr = fReply->Stream().GetOpaque(&length);
+	if (fReply->Stream().IsEOF() || (ptr == NULL && length != 0)) {
+		ERROR("Unable to %s!\n", __func__);
+		return B_BAD_DATA;
+	}
+
+	// The VFS only null-terminates link contents shorter than
+	// B_PATH_NAME_LENGTH, and such a link cannot be resolved anyway.
+	if (length >= B_PATH_NAME_LENGTH)
+		return B_NAME_TOO_LONG;
+
+	// Like other file systems, copy what fits and report the full length.
+	if (length != 0)
+		memcpy(buffer, ptr, min_c(length, maxSize));
+	*size = length;
 
 	return ProcessStream(fReply, __func__);
 }
@@ -610,7 +654,12 @@ ReplyInterpreter::_GetPath(XDR::ReadStream& stream)
 	CALLED();
 
 	uint32 count = stream.GetUInt();
-	char** path = new char*[count + 1];
+	// Each component takes at least one word of the stream.
+	if (stream.IsEOF() || count > kMaxPathComponents
+		|| count > stream.BytesLeft() / sizeof(uint32))
+		return NULL;
+
+	char** path = new(std::nothrow) char*[count + 1];
 	if (path == NULL)
 		return NULL;
 
@@ -626,7 +675,7 @@ ReplyInterpreter::_GetPath(XDR::ReadStream& stream)
 
 out:
 	for (uint32 j = 0; j < i; j++)
-		free(path[i]);
+		free(path[j]);
 	delete[] path;
 	return NULL;
 }
@@ -638,7 +687,15 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 {
 	CALLED();
 
-	uint32 bcount = fReply->Stream().GetUInt();
+	*attrs = NULL;
+	*count = 0;
+
+	uint32 bcount = str.GetUInt();
+	if (str.IsEOF() || bcount > kMaxBitmapWords) {
+		ERROR("bad attribute bitmap!\n");
+		return B_BAD_DATA;
+	}
+
 	uint32* bitmap = new(std::nothrow) uint32[bcount];
 	if (bitmap == NULL)
 		return B_NO_MEMORY;
@@ -650,11 +707,9 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		attr_count += CountBits(bitmap[i]);
 	}
 
-	if (attr_count == 0) {
-		*attrs = NULL;
-		*count = 0;
+	if (attr_count == 0)
 		return B_OK;
-	} else if (attr_count > FATTR4_MAXIMUM_ATTR_ID) {
+	else if (attr_count > FATTR4_MAXIMUM_ATTR_ID) {
 		ERROR("too many attr!\n");
 		return B_BAD_VALUE;
 	}
@@ -676,7 +731,7 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		// two uint32 are enough for NFS4, not for NFS4.1
 		for (i = 0; i < min_c(count, 2); i++)
 			((uint32*)&values[current].fData.fValue64)[i] = stream.GetUInt();
-		for (; i < count; i++)
+		for (; i < count && !stream.IsEOF(); i++)
 			stream.GetUInt();
 		current++;
 	}
@@ -714,6 +769,10 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		fsid.fMinor = stream.GetUHyper();
 		
 		values[current].fData.fPointer = malloc(sizeof(fsid));
+		if (values[current].fData.fPointer == NULL) {
+			delete[] values;
+			return B_NO_MEMORY;
+		}
 		memcpy(values[current].fData.fPointer, &fsid, sizeof(fsid));
 		current++;
 	}
@@ -745,20 +804,73 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 	if (sIsAttrSet(FATTR4_FS_LOCATIONS, bitmap, bcount)) {
 		values[current].fAttribute = FATTR4_FS_LOCATIONS;
 
-		FSLocations* locs = new FSLocations;
-		locs->fRootPath = _GetPath(stream);
-		locs->fCount = stream.GetUInt();
-		locs->fLocations = new FSLocation[locs->fCount];
-		for (uint32 i = 0; i < locs->fCount; i++) {
-			locs->fLocations[i].fRootPath = _GetPath(stream);
-			locs->fLocations[i].fCount = stream.GetUInt();
-			locs->fLocations[i].fLocations
-				= new const char*[locs->fLocations[i].fCount];
-			for (uint32 j = 0; j < locs->fLocations[i].fCount; j++)
-				locs->fLocations[i].fLocations[j] = stream.GetString();
+		FSLocations* locs = new(std::nothrow) FSLocations;
+		if (locs == NULL) {
+			values[current].fAttribute = 0;
+			delete[] values;
+			return B_NO_MEMORY;
 		}
+		locs->fRootPath = NULL;
+		locs->fLocations = NULL;
+		locs->fCount = 0;
+
+		// From here on deleting values also deletes locs.
 		values[current].fData.fLocations = locs;
 		current++;
+
+		locs->fRootPath = _GetPath(stream);
+
+		// Each location takes at least two words of the stream.
+		uint32 locCount = stream.GetUInt();
+		if (stream.IsEOF() || locCount > kMaxLocations
+			|| locCount > stream.BytesLeft() / (2 * sizeof(uint32))) {
+			delete[] values;
+			return B_BAD_DATA;
+		}
+
+		locs->fLocations = new(std::nothrow) FSLocation[locCount];
+		if (locs->fLocations == NULL) {
+			delete[] values;
+			return B_NO_MEMORY;
+		}
+		for (uint32 i = 0; i < locCount; i++) {
+			locs->fLocations[i].fRootPath = NULL;
+			locs->fLocations[i].fLocations = NULL;
+			locs->fLocations[i].fCount = 0;
+		}
+		locs->fCount = locCount;
+
+		for (uint32 i = 0; i < locCount; i++) {
+			FSLocation& location = locs->fLocations[i];
+
+			// Each server name takes at least one word of the stream.
+			uint32 serverCount = stream.GetUInt();
+			if (stream.IsEOF() || serverCount > kMaxLocationServers
+				|| serverCount > stream.BytesLeft() / sizeof(uint32)) {
+				delete[] values;
+				return B_BAD_DATA;
+			}
+
+			location.fLocations
+				= new(std::nothrow) const char*[serverCount];
+			if (location.fLocations == NULL) {
+				delete[] values;
+				return B_NO_MEMORY;
+			}
+			for (uint32 j = 0; j < serverCount; j++)
+				location.fLocations[j] = NULL;
+			location.fCount = serverCount;
+
+			for (uint32 j = 0; j < serverCount; j++) {
+				location.fLocations[j] = stream.GetString();
+				if (location.fLocations[j] == NULL) {
+					delete[] values;
+					return B_BAD_DATA;
+				}
+			}
+
+			location.fRootPath = _GetPath(stream);
+		}
 	}
 
 	if (sIsAttrSet(FATTR4_MAXREAD, bitmap, bcount)) {
@@ -820,6 +932,10 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		ts.tv_nsec = static_cast<long>(stream.GetUInt());
 		
 		values[current].fData.fPointer = malloc(sizeof(ts));
+		if (values[current].fData.fPointer == NULL) {
+			delete[] values;
+			return B_NO_MEMORY;
+		}
 		memcpy(values[current].fData.fPointer, &ts, sizeof(ts));
 		current++;
 	}
@@ -833,6 +949,10 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		ts.tv_nsec = static_cast<long>(stream.GetUInt());
 		
 		values[current].fData.fPointer = malloc(sizeof(ts));
+		if (values[current].fData.fPointer == NULL) {
+			delete[] values;
+			return B_NO_MEMORY;
+		}
 		memcpy(values[current].fData.fPointer, &ts, sizeof(ts));
 		current++;
 	}
@@ -846,6 +966,10 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		ts.tv_nsec = static_cast<long>(stream.GetUInt());
 		
 		values[current].fData.fPointer = malloc(sizeof(ts));
+		if (values[current].fData.fPointer == NULL) {
+			delete[] values;
+			return B_NO_MEMORY;
+		}
 		memcpy(values[current].fData.fPointer, &ts, sizeof(ts));
 		current++;
 	}
@@ -859,17 +983,21 @@ ReplyInterpreter::_DecodeAttrs(XDR::ReadStream& str, AttrValue** attrs,
 		ts.tv_nsec = static_cast<long>(stream.GetUInt());
 		
 		values[current].fData.fPointer = malloc(sizeof(ts));
+		if (values[current].fData.fPointer == NULL) {
+			delete[] values;
+			return B_NO_MEMORY;
+		}
 		memcpy(values[current].fData.fPointer, &ts, sizeof(ts));
 		current++;
 	}
 
-	*count = attr_count;
-	*attrs = values;
 	if (str.IsEOF()) {
 		delete[] values;
 		ERROR("call %s failed!\n", __func__);
 		return B_BAD_VALUE;
 	}
+	*count = attr_count;
+	*attrs = values;
 	return B_OK;
 }
 

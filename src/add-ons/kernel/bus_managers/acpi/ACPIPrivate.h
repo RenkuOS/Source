@@ -12,6 +12,7 @@
 #include <device_manager.h>
 #include <KernelExport.h>
 #include <ACPI.h>
+#include <acpi_ec.h>
 #include <PCI.h>
 
 // name of ACPI root module
@@ -166,6 +167,7 @@ extern struct device_module_info acpi_ns_dump_module;
 
 extern struct driver_module_info embedded_controller_driver_module;
 extern struct device_module_info embedded_controller_device_module;
+extern acpi_ec_module_info gAcpiEcModule;
 
 extern acpi_device_module_info gACPIDeviceModule;
 
@@ -249,6 +251,7 @@ status_t walk_resources(acpi_handle busDeviceHandle, char* method,
 
 status_t prepare_sleep_state(uint8 state, void (*wakeFunc)(void), size_t size);
 status_t enter_sleep_state(uint8 state);
+status_t leave_sleep_state(uint8 state);
 
 status_t reboot(void);
 

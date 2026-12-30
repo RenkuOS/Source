@@ -757,6 +757,9 @@ get_port_message(int32 code, size_t bufferSize, uint32 flags, bigtime_t timeout,
 static void
 fill_port_info(Port* port, port_info* info, size_t size)
 {
+	// clear the name tail and any padding before it reaches userland
+	memset(info, 0, sizeof(port_info));
+
 	info->port = port->id;
 	info->team = port->owner;
 	info->capacity = port->capacity;
@@ -1648,7 +1651,7 @@ writev_port_etc(port_id id, int32 msgCode, const iovec* msgVecs,
 				bytes = bufferSize;
 
 			if (userCopy) {
-				status_t status = user_memcpy(message->buffer + offset,
+				status = user_memcpy(message->buffer + offset,
 					msgVecs[i].iov_base, bytes);
 				if (status != B_OK) {
 					put_port_message(message);

@@ -21,48 +21,53 @@ using std::nothrow;
 #endif
 
 
+template<typename Type>
+static inline Type
+silence()
+{
+	return 0;
+}
+
+
+template<>
+inline uint8
+silence<uint8>()
+{
+	// unsigned 8 bit samples are centered around 128
+	return 128;
+}
+
+
 template<typename Type, typename BigType>
 static void
 convert(Type* inBuffer, Type* outBuffer, int32 inChannels, int32 outChannels,
-	int32 frames)
+	int64 frames)
 {
-	// TODO: more conversions!
-	switch (inChannels) {
-		case 0:
-			break;
-		case 1:
-			switch (outChannels) {
-				case 2:
-					for (int32 i = 0; i < frames; i++) {
-						*outBuffer++ = *inBuffer;
-						*outBuffer++ = *inBuffer++;
-					}
-					break;
+	if (inChannels <= 0 || outChannels <= 0)
+		return;
+
+	for (int64 i = 0; i < frames; i++) {
+		if (inChannels == 1) {
+			// mono goes to every channel
+			for (int32 c = 0; c < outChannels; c++)
+				outBuffer[c] = inBuffer[0];
+		} else if (outChannels == 1) {
+			// mix all channels down to mono
+			BigType sum = 0;
+			for (int32 c = 0; c < inChannels; c++)
+				sum += inBuffer[c];
+			outBuffer[0] = (Type)(sum / inChannels);
+		} else {
+			// keep the channels both formats have, silence the others
+			// TODO: mix the other channels (center, surround) into the
+			// front channels when there are fewer output channels
+			for (int32 c = 0; c < outChannels; c++) {
+				outBuffer[c] = c < inChannels
+					? inBuffer[c] : silence<Type>();
 			}
-			break;
-		case 2:
-			switch (outChannels) {
-				case 1:
-					for (int32 i = 0; i < frames; i++) {
-						*outBuffer++
-							= (Type)((BigType)inBuffer[0] + inBuffer[1]) / 2;
-						inBuffer += 2;
-					}
-					break;
-			}
-			break;
-		default:
-			switch (outChannels) {
-				case 2:
-					for (int32 i = 0; i < frames; i++) {
-						outBuffer[0] = inBuffer[0];
-						outBuffer[1] = inBuffer[1];
-						inBuffer += outChannels;
-						outBuffer += 2;
-					}
-					break;
-			}
-			break;
+		}
+		inBuffer += inChannels;
+		outBuffer += outChannels;
 	}
 }
 
@@ -109,6 +114,8 @@ AudioChannelConverter::Read(void* outBuffer, int64 pos, int64 frames)
 		& media_raw_audio_format::B_AUDIO_SIZE_MASK;
 	int32 inFrameSize = inSampleSize * inChannels;
 	uint8* inBuffer = new (nothrow) uint8[inFrameSize * frames];
+	if (inBuffer == NULL)
+		return B_NO_MEMORY;
 
 	TRACE("   fSource->Read()\n");
 	status_t ret = fSource->Read(inBuffer, pos, frames);

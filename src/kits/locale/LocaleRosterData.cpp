@@ -124,6 +124,50 @@ static const char* kTimezoneField = "timezone";
 static const char* kTranslateFilesystemField = "filesys";
 
 
+/*!	Writes \a settings to a temporary file next to the settings file
+	\a name, and only replaces the settings file when that succeeded, so a
+	full disk or a crash cannot leave an empty or partial settings file.
+*/
+status_t
+write_settings_file(const char* name, const BMessage& settings)
+{
+	BPath path;
+	status_t status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+	if (status == B_OK)
+		status = path.Append(name);
+	if (status != B_OK)
+		return status;
+
+	BString tempPath(path.Path());
+	tempPath << "~";
+
+	// Remove a stale temporary file first; if it is a symlink, this removes
+	// the link, not its target.
+	BEntry entry(tempPath.String());
+	if (entry.Exists())
+		entry.Remove();
+
+	BFile file(tempPath.String(),
+		B_CREATE_FILE | B_FAIL_IF_EXISTS | B_WRITE_ONLY);
+	status = file.InitCheck();
+	if (status != B_OK)
+		return status;
+
+	status = settings.Flatten(&file);
+	if (status == B_OK)
+		status = file.Sync();
+	file.Unset();
+
+	entry.SetTo(tempPath.String());
+	if (status == B_OK)
+		status = entry.Rename(path.Path(), true);
+	if (status != B_OK)
+		entry.Remove();
+
+	return status;
+}
+
+
 }	// anonymous namespace
 
 
@@ -135,7 +179,8 @@ LocaleRosterData::LocaleRosterData(const BLanguage& language,
 	fIsFilesystemTranslationPreferred(true),
 	fAreResourcesLoaded(false)
 {
-	fInitStatus = _Initialize();
+	if (_InitializeCatalogAddOns() == B_OK)
+		Refresh();
 }
 
 
@@ -144,13 +189,6 @@ LocaleRosterData::~LocaleRosterData()
 	BAutolock lock(fLock);
 
 	_CleanupCatalogAddOns();
-}
-
-
-status_t
-LocaleRosterData::InitCheck() const
-{
-	return fAreResourcesLoaded ? B_OK : B_NO_INIT;
 }
 
 
@@ -184,22 +222,14 @@ status_t
 LocaleRosterData::SetDefaultFormattingConventions(
 	const BFormattingConventions& newFormattingConventions)
 {
-	status_t status = B_OK;
-
 	BAutolock lock(fLock);
 	if (!lock.IsLocked())
 		return B_ERROR;
 
-	status = _SetDefaultFormattingConventions(newFormattingConventions);
-
-	if (status == B_OK)
-		status = _SaveLocaleSettings();
-
+	status_t status = _SetDefaultFormattingConventions(newFormattingConventions);
 	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddDefaultFormattingConventionsToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
+		status = _SaveAndBroadcast(&LocaleRosterData::_SaveLocaleSettings,
+			&LocaleRosterData::_AddDefaultFormattingConventionsToMessage);
 	}
 
 	return status;
@@ -209,22 +239,14 @@ LocaleRosterData::SetDefaultFormattingConventions(
 status_t
 LocaleRosterData::SetDefaultTimeZone(const BTimeZone& newZone)
 {
-	status_t status = B_OK;
-
 	BAutolock lock(fLock);
 	if (!lock.IsLocked())
 		return B_ERROR;
 
-	status = _SetDefaultTimeZone(newZone);
-
-	if (status == B_OK)
-		status = _SaveTimeSettings();
-
+	status_t status = _SetDefaultTimeZone(newZone);
 	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddDefaultTimeZoneToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
+		status = _SaveAndBroadcast(&LocaleRosterData::_SaveTimeSettings,
+			&LocaleRosterData::_AddDefaultTimeZoneToMessage);
 	}
 
 	return status;
@@ -234,22 +256,14 @@ LocaleRosterData::SetDefaultTimeZone(const BTimeZone& newZone)
 status_t
 LocaleRosterData::SetPreferredLanguages(const BMessage* languages)
 {
-	status_t status = B_OK;
-
 	BAutolock lock(fLock);
 	if (!lock.IsLocked())
 		return B_ERROR;
 
-	status = _SetPreferredLanguages(languages);
-
-	if (status == B_OK)
-		status = _SaveLocaleSettings();
-
+	status_t status = _SetPreferredLanguages(languages);
 	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddPreferredLanguagesToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
+		status = _SaveAndBroadcast(&LocaleRosterData::_SaveLocaleSettings,
+			&LocaleRosterData::_AddPreferredLanguagesToMessage);
 	}
 
 	return status;
@@ -265,14 +279,27 @@ LocaleRosterData::SetFilesystemTranslationPreferred(bool preferred)
 
 	_SetFilesystemTranslationPreferred(preferred);
 
-	status_t status = _SaveLocaleSettings();
+	return _SaveAndBroadcast(&LocaleRosterData::_SaveLocaleSettings,
+		&LocaleRosterData::_AddFilesystemTranslationPreferenceToMessage);
+}
 
-	if (status == B_OK) {
-		BMessage updateMessage(B_LOCALE_CHANGED);
-		status = _AddFilesystemTranslationPreferenceToMessage(&updateMessage);
-		if (status == B_OK)
-			status = be_roster->Broadcast(&updateMessage);
-	}
+
+/*!	Saves the settings with \a save, then tells all applications about the
+	change in a B_LOCALE_CHANGED message filled in by \a addToMessage.
+	The caller must hold fLock.
+*/
+status_t
+LocaleRosterData::_SaveAndBroadcast(status_t (LocaleRosterData::*save)(),
+	status_t (LocaleRosterData::*addToMessage)(BMessage*) const)
+{
+	status_t status = (this->*save)();
+	if (status != B_OK)
+		return status;
+
+	BMessage updateMessage(B_LOCALE_CHANGED);
+	status = (this->*addToMessage)(&updateMessage);
+	if (status == B_OK)
+		status = be_roster->Broadcast(&updateMessage);
 
 	return status;
 }
@@ -298,21 +325,6 @@ LocaleRosterData::GetResources(BResources** resources)
 	}
 
 	*resources = &fResources;
-	return B_OK;
-}
-
-
-status_t
-LocaleRosterData::_Initialize()
-{
-	status_t result = _InitializeCatalogAddOns();
-	if (result != B_OK)
-		return result;
-
-	if ((result = Refresh()) != B_OK)
-		return result;
-
-	fInitStatus = B_OK;
 	return B_OK;
 }
 
@@ -499,10 +511,13 @@ LocaleRosterData::_LoadTimeSettings()
 		status = settings.Unflatten(&file);
 	if (status == B_OK) {
 		BString timeZoneID;
-		if (settings.FindString(kTimezoneField, &timeZoneID) == B_OK)
-			_SetDefaultTimeZone(BTimeZone(timeZoneID.String()));
-		else
-			_SetDefaultTimeZone(BTimeZone(BTimeZone::kNameOfGmtZone));
+		BTimeZone timeZone(BTimeZone::kNameOfGmtZone);
+		if (settings.FindString(kTimezoneField, &timeZoneID) == B_OK) {
+			BTimeZone savedZone(timeZoneID.String());
+			if (savedZone.InitCheck() == B_OK)
+				timeZone = savedZone;
+		}
+		_SetDefaultTimeZone(timeZone);
 
 		return B_OK;
 	}
@@ -525,20 +540,8 @@ LocaleRosterData::_SaveLocaleSettings()
 	if (status == B_OK)
 		_AddFilesystemTranslationPreferenceToMessage(&settings);
 
-	BPath path;
 	if (status == B_OK)
-		status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
-
-	BFile file;
-	if (status == B_OK) {
-		path.Append("Locale settings");
-		status = file.SetTo(path.Path(),
-			B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
-	}
-	if (status == B_OK)
-		status = settings.Flatten(&file);
-	if (status == B_OK)
-		status = file.Sync();
+		status = write_settings_file("Locale settings", settings);
 
 	return status;
 }
@@ -550,20 +553,8 @@ LocaleRosterData::_SaveTimeSettings()
 	BMessage settings;
 	status_t status = _AddDefaultTimeZoneToMessage(&settings);
 
-	BPath path;
 	if (status == B_OK)
-		status = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
-
-	BFile file;
-	if (status == B_OK) {
-		path.Append("Time settings");
-		status = file.SetTo(path.Path(),
-			B_CREATE_FILE | B_ERASE_FILE | B_WRITE_ONLY);
-	}
-	if (status == B_OK)
-		status = settings.Flatten(&file);
-	if (status == B_OK)
-		status = file.Sync();
+		status = write_settings_file("Time settings", settings);
 
 	return status;
 }
@@ -620,6 +611,7 @@ LocaleRosterData::_SetPreferredLanguages(const BMessage* languages)
 		fPreferredLanguages.MakeEmpty();
 		fPreferredLanguages.AddString(kLanguageField, "en");
 		fDefaultLocale.SetCollator(BCollator("en"));
+		fDefaultLocale.SetLanguage(BLanguage("en"));
 	}
 
 	return B_OK;

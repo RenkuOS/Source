@@ -233,7 +233,7 @@ virtual	status_t						InitCheck();
 
 virtual	Device *						AllocateDevice(Hub *parent,
 											int8 hubAddress, uint8 hubPort,
-											usb_speed speed);
+											uint8 parentPort, usb_speed speed);
 virtual void							FreeDevice(Device *device);
 
 virtual	status_t						Start();
@@ -371,6 +371,14 @@ virtual	void							SetDataToggle(bool toggle)
 		status_t						SubmitTransfer(Transfer *transfer);
 virtual	status_t						CancelQueuedTransfers(bool force);
 
+		// Set by the forced cancel of the pipe's teardown: from then on,
+		// no transfer may be queued. SubmitTransfer() checks it without a
+		// lock. Only xhci checks it again where it links a transfer, under
+		// the lock its cancel takes as well.
+		bool							IsClosing() const
+											{ return atomic_get(
+												(int32 *)&fClosing) != 0; }
+
 		void							SetControllerCookie(void *cookie)
 											{ fControllerCookie = cookie; }
 		void *							ControllerCookie() const
@@ -397,6 +405,7 @@ private:
 		uint8							fHubPort;
 		bool							fDataToggle;
 		void *							fControllerCookie;
+		int32							fClosing;
 };
 
 
@@ -671,6 +680,8 @@ virtual	status_t						GetDescriptor(uint8 descriptorType,
 		status_t						DisablePort(uint8 index);
 		status_t						PowerCyclePort(uint8 index);
 		void							RequestReenumerate(uint8 index);
+		void							RequestHubReset(Hub* child);
+		void							HubAnswering(Hub* child);
 
 		void							Explore(change_item **changeList);
 static	void							InterruptCallback(void *cookie,
@@ -703,6 +714,9 @@ private:
 		uint8							fRearmCount[USB_MAX_PORT_COUNT];
 		uint8							fOverCurrentRepowers[USB_MAX_PORT_COUNT];
 		bool							fReenumerate[USB_MAX_PORT_COUNT];
+		uint8							fHubResets[USB_MAX_PORT_COUNT];
+		uint8							fStatusFailures;
+		uint8							fAnswerPasses;
 
 		bool							_PortPowered(int32 index) const;
 };

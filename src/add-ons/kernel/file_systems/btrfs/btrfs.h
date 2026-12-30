@@ -370,8 +370,8 @@ struct btrfs_dir_entry {
 	uint16 DataLength() const { return B_LENDIAN_TO_HOST_INT16(data_length); }
 	uint16 NameLength() const { return B_LENDIAN_TO_HOST_INT16(name_length); }
 	ino_t InodeID() const { return location.ObjectID(); }
-	uint16 Length() const
-		{ return sizeof(*this) + NameLength() + DataLength(); }
+	uint32 Length() const
+		{ return sizeof(*this) + (uint32)NameLength() + DataLength(); }
 	void SetTransactionID(uint64 id)
 		{ transaction_id = B_HOST_TO_LENDIAN_INT64(id); }
 	void SetAttributeData(void* data, uint16 dataLength)

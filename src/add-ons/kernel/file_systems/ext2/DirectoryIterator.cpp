@@ -56,6 +56,7 @@ DirectoryIterator::DirectoryIterator(Inode* directory, off_t start,
 	fNumBlocks(directory->Size() == 0 ? 0
 		: (directory->Size() - 1) / fBlockSize + 1),
 	fLogicalBlock(start / fBlockSize),
+	fValidatedBlock((fsblock_t)-1),
 	fDisplacement(start % fBlockSize),
 	fPreviousDisplacement(fDisplacement),
 	fStartLogicalBlock(fLogicalBlock),
@@ -99,7 +100,9 @@ DirectoryIterator::Get(char* name, size_t* _nameLength, ino_t* _id)
 	if (block == NULL)
 		return B_IO_ERROR;
 
-	ASSERT(_CheckBlock(block) == B_OK);
+	status_t blockStatus = _ValidateBlockOnce(block);
+	if (blockStatus != B_OK)
+		return blockStatus;
 
 	TRACE("DirectoryIterator::Get(): Displacement: %" B_PRIu32 "\n",
 		fDisplacement);
@@ -168,7 +171,9 @@ DirectoryIterator::Next()
 	if (block == NULL)
 		return B_IO_ERROR;
 
-	ASSERT(_CheckBlock(block) == B_OK);
+	status_t blockStatus = _ValidateBlockOnce(block);
+	if (blockStatus != B_OK)
+		return blockStatus;
 
 	entry = (ext2_dir_entry*)(block + fDisplacement);
 
@@ -208,7 +213,9 @@ DirectoryIterator::Next()
 			block = cached.SetTo(fPhysicalBlock);
 			if (block == NULL)
 				return B_IO_ERROR;
-			ASSERT(_CheckBlock(block) == B_OK);
+			blockStatus = _ValidateBlockOnce(block);
+			if (blockStatus != B_OK)
+				return blockStatus;
 
 		} else if (fDisplacement > fBlockSize) {
 			TRACE("The entry isn't block aligned.\n");
@@ -235,6 +242,7 @@ DirectoryIterator::Rewind()
 	fDisplacement = 0;
 	fPreviousDisplacement = 0;
 	fLogicalBlock = 0;
+	fValidatedBlock = (fsblock_t)-1;
 
 	return fDirectory->FindBlock(0, fPhysicalBlock);
 }
@@ -250,6 +258,7 @@ DirectoryIterator::Restart()
 		fStartDisplacement);
 	fLogicalBlock = fStartLogicalBlock;
 	fPhysicalBlock = fStartPhysicalBlock;
+	fValidatedBlock = (fsblock_t)-1;
 	fDisplacement = fPreviousDisplacement = fStartDisplacement;
 }
 
@@ -328,7 +337,7 @@ DirectoryIterator::FindEntry(const char* name, ino_t* _id)
 	status_t status = B_OK;
 	size_t length = strlen(name);
 	while (status == B_OK) {
-		size_t nameLength = EXT2_NAME_LENGTH;
+		size_t nameLength = sizeof(buffer);
 		status = Get(buffer, &nameLength, &id);
 		if (status == B_OK) {
 			if (length == nameLength 
@@ -357,6 +366,10 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 	uint8* block = cached.SetToWritable(transaction, fPhysicalBlock);
 	if (block == NULL)
 		return B_IO_ERROR;
+	status_t blockStatus = _CheckBlock(block);
+	if (blockStatus != B_OK)
+		return blockStatus;
+
 	uint32 maxSize = _MaxSize();
 
 	if (fDisplacement == 0) {
@@ -367,6 +380,7 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 
 		if (fDisplacement == maxSize) {
 			previousEntry->SetInodeID(0);
+			fDirectory->SetDirEntryChecksum(block);
 			fDisplacement = 0;
 			return B_OK;
 		} else if (fDisplacement > maxSize) {
@@ -376,7 +390,7 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 		}
 
 		dirEntry = (ext2_dir_entry*)&block[fDisplacement];
-		memcpy(&block[fPreviousDisplacement], &block[fDisplacement],
+		memmove(&block[fPreviousDisplacement], &block[fDisplacement],
 			dirEntry->Length());
 
 		previousEntry->SetLength(fDisplacement - fPreviousDisplacement
@@ -398,9 +412,10 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 		dirEntry = (ext2_dir_entry*)&block[fDisplacement];
 
 		memcpy(buffer, dirEntry->name, (uint32)dirEntry->name_length);
+		buffer[dirEntry->name_length] = '\0';
 
 		fDisplacement = 0;
-		status_t status = FindEntry(dirEntry->name);
+		status_t status = FindEntry(buffer);
 		if (status == B_ENTRY_NOT_FOUND)
 			return B_BAD_DATA;
 		if (status != B_OK)
@@ -433,6 +448,10 @@ DirectoryIterator::ChangeEntry(Transaction& transaction, ino_t id,
 	if (block == NULL)
 		return B_IO_ERROR;
 
+	status_t blockStatus = _CheckBlock(block);
+	if (blockStatus != B_OK)
+		return blockStatus;
+
 	ext2_dir_entry* dirEntry = (ext2_dir_entry*)&block[fDisplacement];
 	dirEntry->SetInodeID(id);
 	dirEntry->file_type = fileType;
@@ -455,7 +474,9 @@ DirectoryIterator::_AllocateBestEntryInBlock(uint8 nameLength, uint16& pos,
 	if (block == NULL)
 		return B_IO_ERROR;
 
-	ASSERT(_CheckBlock(block) == B_OK);
+	status_t blockStatus = _CheckBlock(block);
+	if (blockStatus != B_OK)
+		return blockStatus;
 
 	uint16 requiredLength = EXT2_DIR_REC_LEN(nameLength);
 	uint32 maxSize = _MaxSize();
@@ -518,6 +539,12 @@ DirectoryIterator::_AddEntry(Transaction& transaction, const char* name,
 	uint8* block = cached.SetToWritable(transaction, fPhysicalBlock);
 	if (block == NULL)
 		return B_IO_ERROR;
+
+	if (hasPrevious) {
+		status_t blockStatus = _CheckBlock(block);
+		if (blockStatus != B_OK)
+			return blockStatus;
+	}
 
 	ext2_dir_entry* dirEntry = (ext2_dir_entry*)&block[pos];
 
@@ -632,6 +659,10 @@ DirectoryIterator::_SplitIndexedBlock(Transaction& transaction,
 
 	HTree htree(fVolume, fDirectory);
 	status = htree.PrepareForHash();
+	if (status != B_OK)
+		return status;
+
+	status = _CheckBlock(buffer);
 	if (status != B_OK)
 		return status;
 
@@ -861,26 +892,43 @@ DirectoryIterator::_CheckDirEntry(const ext2_dir_entry* dirEntry, const uint8* b
 
 
 status_t
+DirectoryIterator::_ValidateBlockOnce(const uint8* buffer)
+{
+	if (fValidatedBlock == fPhysicalBlock)
+		return B_OK;
+
+	status_t status = _CheckBlock(buffer);
+	if (status != B_OK)
+		return status;
+
+	fValidatedBlock = fPhysicalBlock;
+	return B_OK;
+}
+
+
+status_t
 DirectoryIterator::_CheckBlock(const uint8* buffer)
 {
 	uint32 maxSize = fBlockSize;
 	if (fVolume->HasMetaGroupChecksumFeature())
 		maxSize -= sizeof(ext2_dir_entry_tail);
 
-	status_t err = B_OK;
-	uint16 pos = 0;
+	uint32 pos = 0;
 	while (pos < maxSize) {
+		if (maxSize - pos < ext2_dir_entry::MinimumSize())
+			return B_BAD_DATA;
+
 		const ext2_dir_entry *dirEntry = (const ext2_dir_entry*)&buffer[pos];
 
 		if (!_CheckDirEntry(dirEntry, buffer)) {
 			TRACE("DirectoryIterator::_CheckBlock(): invalid "
 				"dirEntry pos %d\n", pos);
-			err = B_BAD_DATA;
+			return B_BAD_DATA;
 		}
 
 		pos += dirEntry->Length();
 	}
-	return err;
+	return B_OK;
 }
 
 

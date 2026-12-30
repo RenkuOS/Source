@@ -28,3 +28,6 @@ SimpleTest pages_io_test :
 	pages_io_test.cpp
 ;
 
+SimpleTest file_cache_busy_test :
+	file_cache_busy_test.cpp
+;

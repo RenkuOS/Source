@@ -97,7 +97,7 @@ struct ext2_super_block {
 
 	uint16 Magic() const { return B_LENDIAN_TO_HOST_INT16(magic); }
 	uint16 State() const { return B_LENDIAN_TO_HOST_INT16(state); }
-	uint32 RevisionLevel() const { return B_LENDIAN_TO_HOST_INT16(revision_level); }
+	uint32 RevisionLevel() const { return B_LENDIAN_TO_HOST_INT32(revision_level); }
 	uint32 BlockShift() const { return B_LENDIAN_TO_HOST_INT32(block_shift) + 10; }
 	uint32 NumInodes() const { return B_LENDIAN_TO_HOST_INT32(num_inodes); }
 	uint64 NumBlocks(bool has64bits) const
@@ -422,7 +422,7 @@ struct ext2_extent_entry {
 	void SetLogicalBlock(uint32 block) {
 		logical_block = B_HOST_TO_LENDIAN_INT32(block); }
 	void SetLength(uint16 _length) {
-		length = B_HOST_TO_LENDIAN_INT16(_length) & 0x7fff; }
+		length = B_HOST_TO_LENDIAN_INT16(_length); }
 	void SetPhysicalBlock(uint64 block) {
 		physical_block = B_HOST_TO_LENDIAN_INT32(block & 0xffffffff);
 		physical_block_high = B_HOST_TO_LENDIAN_INT16((block >> 32) & 0xffff); }
@@ -832,9 +832,10 @@ struct ext2_xattr_entry {
 
 	bool IsValid() const
 	{
-		return NameLength() > 0 && value_block == 0;
-			// There is no maximum size, as the last entry spans until the
-			// end of the block
+		return value_block == 0;
+			// A zero-length name is valid: Linux stores POSIX ACLs as
+			// empty-name entries (name index 2 or 3). There is no maximum
+			// size, as the last entry spans until the end of the block
 	}
 
 	void Dump(bool full=false) const {

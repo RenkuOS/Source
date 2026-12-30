@@ -1,0 +1,17 @@
+/*
+ * SPDX-License-Identifier: MIT
+ */
+
+resource app_signature "application/x-vnd.RenkuOS-rotation_daemon";
+
+resource app_flags B_EXCLUSIVE_LAUNCH | B_BACKGROUND_APP;
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+	variety = B_APPV_FINAL,
+	internal = 0,
+	short_info = "rotation_daemon",
+	long_info = "Turns the picture the way the tablet is held"
+};

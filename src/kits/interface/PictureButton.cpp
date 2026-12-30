@@ -86,14 +86,16 @@ BPictureButton::Archive(BMessage* data, bool deep) const
 	// Fill out message, depending on whether a deep copy is required or not.
 	if (deep) {
 		BMessage pictureArchive;
-		if (fEnabledOn->Archive(&pictureArchive, deep) == B_OK) {
+		if (fEnabledOn != NULL
+			&& fEnabledOn->Archive(&pictureArchive, deep) == B_OK) {
 			err = data->AddMessage("_e_on", &pictureArchive);
 			if (err != B_OK)
 				return err;
 		}
 
 		pictureArchive.MakeEmpty();
-		if (fEnabledOff->Archive(&pictureArchive, deep) == B_OK) {
+		if (fEnabledOff != NULL
+			&& fEnabledOff->Archive(&pictureArchive, deep) == B_OK) {
 			err = data->AddMessage("_e_off", &pictureArchive);
 			if (err != B_OK)
 				return err;
@@ -197,15 +199,14 @@ BPictureButton::Draw(BRect updateRect)
 		else
 			DrawPicture(fEnabledOff);
 	} else {
-
-		if (fDisabledOff == NULL
-			|| (fDisabledOn == NULL && fBehavior == B_TWO_STATE_BUTTON))
-			debugger("Need to set the 'disabled' pictures for this BPictureButton ");
-
-		if (Value() == B_CONTROL_ON)
-			DrawPicture(fDisabledOn);
-		else
-			DrawPicture(fDisabledOff);
+		// Without the 'disabled' pictures (a button unarchived from another
+		// team's message may have none), draw the enabled ones instead of
+		// stopping the team.
+		const BPicture* picture = Value() == B_CONTROL_ON
+			? fDisabledOn : fDisabledOff;
+		if (picture == NULL)
+			picture = Value() == B_CONTROL_ON ? fEnabledOn : fEnabledOff;
+		DrawPicture(picture);
 	}
 
 	if (IsFocus()) {

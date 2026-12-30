@@ -24,6 +24,7 @@
 #include "intel_extreme.h"
 
 #include "FlexibleDisplayInterface.h"
+#include "HaswellHDMI.h"
 #include "PanelFitter.h"
 #include "TigerLakePLL.h"
 #include "ValleyViewPLL.h"
@@ -203,6 +204,15 @@ Port::SetPipe(Pipe* pipe)
 	read32(portRegister);
 
 	return B_OK;
+}
+
+
+bool
+Port::ScaledTiming(const display_mode& mode, display_timing& hardware,
+	bool quiet)
+{
+	hardware = mode.timing;
+	return false;
 }
 
 
@@ -1268,6 +1278,37 @@ LVDSPort::_PortRegister()
 }
 
 
+bool
+LVDSPort::ScaledTiming(const display_mode& mode, display_timing& hardware,
+	bool quiet)
+{
+	hardware = mode.timing;
+
+	// TODO figure out how it's done (or if we need to configure something at
+	// all) for other generations
+	if (gInfo->shared_info->device_type.Generation() > 6
+		|| gInfo->shared_info->device_type.Generation() < 3
+		|| !gInfo->shared_info->got_vbt) {
+		// We don't have VBT data, try to set the requested mode directly
+		// and hope for the best
+		if (!quiet)
+			TRACE("Setting LVDS mode without VBT info or on unhandled hardware "
+				"generation, scaling may not work\n");
+		return false;
+	}
+
+	// At the native size, the requested timing (and refresh) is used.
+	const display_timing& panel = gInfo->shared_info->panel_timing;
+	if (panel.h_display == mode.timing.h_display
+		&& panel.v_display == mode.timing.v_display)
+		return false;
+
+	// Otherwise the panel fitter scales to the VBT's panel mode.
+	hardware = panel;
+	return true;
+}
+
+
 status_t
 LVDSPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 {
@@ -1309,40 +1350,12 @@ LVDSPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 	// native video mode, and let the panel fitter do the scaling. But the
 	// place where the scaling happens varies accross generations of devices.
 	display_timing hardwareTarget;
-	bool needsScaling = false;
-
-	// TODO figure out how it's done (or if we need to configure something at
-	// all) for other generations
-	if (gInfo->shared_info->device_type.Generation() <= 6
-		&& gInfo->shared_info->device_type.Generation() >= 3
-		&& gInfo->shared_info->got_vbt) {
-		// Set vbios hardware panel mode as base
-		hardwareTarget = gInfo->shared_info->panel_timing;
-
-		if (hardwareTarget.h_display == target->timing.h_display
-				&& hardwareTarget.v_display == target->timing.v_display) {
-			// We are setting the native video mode, nothing special to do
-			// Note: this means refresh and timing might vary according to requested mode.
-			hardwareTarget = target->timing;
-			TRACE("%s: Setting LVDS to native resolution at %" B_PRIu32 "Hz\n", __func__,
-				hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-		} else {
-			// We need to enable the panel fitter
-			TRACE("%s: Hardware mode will actually be %dx%d at %" B_PRIu32 "Hz\n", __func__,
-				hardwareTarget.h_display, hardwareTarget.v_display,
-				hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-
-			// FIXME we should also get the refresh frequency from the target
-			// mode, and then "sanitize" the resulting mode we made up.
-			needsScaling = true;
-		}
-	} else {
-		TRACE("Setting LVDS mode without VBT info or on unhandled hardware "
-			"generation, scaling may not work\n");
-		// We don't have VBT data, try to set the requested mode directly
-		// and hope for the best
-		hardwareTarget = target->timing;
-	}
+	bool needsScaling = ScaledTiming(*target, hardwareTarget, false);
+	TRACE("%s: hardware mode %dx%d at %" B_PRIu32 "Hz%s\n", __func__,
+		hardwareTarget.h_display, hardwareTarget.v_display,
+		hardwareTarget.pixel_clock * 1000
+			/ (hardwareTarget.h_total * hardwareTarget.v_total),
+		needsScaling ? ", scaled" : "");
 
 	// Setup PanelFitter and Train FDI if it exists
 	PanelFitter* fitter = fPipe->PFT();
@@ -1638,10 +1651,54 @@ HDMIPort::IsConnected()
 	//  is only programmed for LVDS, DVI and VGA while we detect presence only for DP and HDMI.
 	//
 	//if ((read32(portRegister) & DISPLAY_MONITOR_PORT_DETECTED) == 0)
-	if ((read32(portRegister) & DISPLAY_MONITOR_PORT_ENABLED) == 0)
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)) {
+		// The live hot plug level, so that a monitor the firmware did not
+		// light, or one plugged in later, counts too
+		if ((read32(INTEL_PORT_HOTPLUG_STATUS)
+				& PORT_HOTPLUG_LIVE_STATUS(PortIndex() - INTEL_PORT_B)) == 0) {
+			return false;
+		}
+	} else if ((read32(portRegister) & DISPLAY_MONITOR_PORT_ENABLED) == 0)
 		return false;
 
 	return HasEDID();
+}
+
+
+status_t
+HDMIPort::Power(bool enabled)
+{
+	if (!gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV))
+		return DigitalPort::Power(enabled);
+
+	// Valleyview: the port is off while its plane is, so that a monitor
+	// sees no signal (and one that was pulled out gets none)
+	addr_t portRegister = _PortRegister();
+	if (!enabled) {
+		write32(portRegister,
+			read32(portRegister) & ~DISPLAY_MONITOR_PORT_ENABLED);
+	}
+
+	status_t status = DigitalPort::Power(enabled);
+	if (enabled && status == B_OK) {
+		write32(portRegister,
+			read32(portRegister) | DISPLAY_MONITOR_PORT_ENABLED);
+	}
+	read32(portRegister);
+	return status;
+}
+
+
+pipe_index
+HDMIPort::PipePreference()
+{
+	// Valleyview: the panel keeps pipe A, a port the firmware did not light
+	// gets pipe B
+	if (gInfo->shared_info->device_type.InGroup(INTEL_GROUP_VLV)
+		&& (read32(_PortRegister()) & DISPLAY_MONITOR_PORT_ENABLED) == 0) {
+		return INTEL_PIPE_B;
+	}
+	return DigitalPort::PipePreference();
 }
 
 
@@ -1878,6 +1935,16 @@ DisplayPort::IsConnected()
 }
 
 
+bool
+DisplayPort::IsInternalPanel()
+{
+	// As IsConnected() assumes, a laptop's panel is on port A; while the eDP probe is
+	// disabled it is one of these plain DisplayPort objects.
+	return PortIndex() == INTEL_PORT_A
+		&& (gInfo->shared_info->device_type.IsMobile() || _IsEDPPort());
+}
+
+
 addr_t
 DisplayPort::_DDCRegister()
 {
@@ -2100,6 +2167,37 @@ DisplayPort::_SetPortLinkGen6(const display_timing& timing)
 }
 
 
+bool
+DisplayPort::ScaledTiming(const display_mode& mode, display_timing& hardware,
+	bool quiet)
+{
+	hardware = mode.timing;
+
+	// note: upto/including generation 5 laptop panels are still LVDS types,
+	// handled elsewhere.
+	if (gInfo->shared_info->device_type.Generation() <= 4
+		|| PortIndex() != INTEL_PORT_A
+		|| (!gInfo->shared_info->device_type.IsMobile() && !_IsEDPPort()))
+		return false;
+
+	if (!gInfo->shared_info->got_vbt) {
+		//fixme: We should now first try for EDID info detailed timing, highest
+		//res in list: that's the native mode as well. If we also have no EDID,
+		//then fallback to setting mode directly as below.
+		if (!quiet)
+			TRACE("%s: Setting internal panel mode without VBT info "
+				"generation, scaling may not work\n", __func__);
+		return false;
+	}
+
+	// The internal panel gets the VBT's panel mode, also at its native size;
+	// the panel fitter scales any other size to it.
+	hardware = gInfo->shared_info->panel_timing;
+	return hardware.h_display != mode.timing.h_display
+		|| hardware.v_display != mode.timing.v_display;
+}
+
+
 status_t
 DisplayPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 {
@@ -2117,38 +2215,11 @@ DisplayPort::SetDisplayMode(display_mode* target, uint32 colorMode)
 		fPipe->ConfigureTimings(target);
 		result = _SetPortLinkGen4(target->timing);
 	} else {
-		display_timing hardwareTarget = target->timing;
-		bool needsScaling = false;
-		if ((PortIndex() == INTEL_PORT_A)
-			&& (gInfo->shared_info->device_type.IsMobile() || _IsEDPPort())) {
-			// For internal panels, we may need to set the timings according to the panel
-			// native video mode, and let the panel fitter do the scaling.
-			// note: upto/including generation 5 laptop panels are still LVDS types, handled elsewhere.
-
-			if (gInfo->shared_info->got_vbt) {
-				// Set vbios hardware panel mode as base
-				hardwareTarget = gInfo->shared_info->panel_timing;
-
-				if (hardwareTarget.h_display == target->timing.h_display
-						&& hardwareTarget.v_display == target->timing.v_display) {
-					// We are feeding the native video mode, nothing to do: disable scaling
-					TRACE("%s: Requested mode is panel's native resolution: disabling scaling\n", __func__);
-				} else {
-					// We need to enable the panel fitter
-					TRACE("%s: Requested mode is not panel's native resolution: enabling scaling\n", __func__);
-					needsScaling = true;
-				}
-			} else {
-				//fixme: We should now first try for EDID info detailed timing, highest res in list: that's the
-				//native mode as well. If we also have no EDID, then fallback to setting mode directly as below.
-
-				TRACE("%s: Setting internal panel mode without VBT info generation, scaling may not work\n",
-					__func__);
-				// We don't have VBT data, try to set the requested mode directly
-				// and hope for the best
-				hardwareTarget = target->timing;
-			}
-		}
+		display_timing hardwareTarget;
+		bool needsScaling = ScaledTiming(*target, hardwareTarget, false);
+		TRACE("%s: hardware mode %dx%d%s\n", __func__,
+			hardwareTarget.h_display, hardwareTarget.v_display,
+			needsScaling ? ", scaled" : "");
 
 		result = B_OK;
 		if (PortIndex() != INTEL_PORT_A)
@@ -2528,12 +2599,46 @@ DigitalDisplayInterface::DigitalDisplayInterface(port_index index,
 	fDualModeType(0),
 	fMaxTmdsClock(0),
 	fLinkRate(0),
-	fLaneCount(0)
+	fLaneCount(0),
+	fUsedDdcI2c(false)
 {
+	memset(&fHaswellHotplug, 0, sizeof(fHaswellHotplug));
+	fHaswellHotplug.lastHpd = -1;
 	// As of Haswell, Intel decided to change eDP ports to a "DDI" bus...
 	// on a dare because the hardware engineers were drunk one night.
 	memset(fDpcd, 0, sizeof(fDpcd));
 	memset(fTrainSet, 0, sizeof(fTrainSet));
+}
+
+
+static uint32
+hsw_accelerant_read32(void*, addr_t reg)
+{
+	return read32(reg);
+}
+
+
+static void
+hsw_accelerant_write32(void*, addr_t reg, uint32 value)
+{
+	write32(reg, value);
+}
+
+
+static void
+hsw_accelerant_delay_us(void*, uint32 us)
+{
+	snooze(us);
+}
+
+
+static void
+init_hsw_mmio_ops(hsw_mmio_ops* ops)
+{
+	ops->read32 = hsw_accelerant_read32;
+	ops->write32 = hsw_accelerant_write32;
+	ops->delay_us = hsw_accelerant_delay_us;
+	ops->ctx = NULL;
 }
 
 
@@ -2587,7 +2692,8 @@ DigitalDisplayInterface::Power(bool enabled)
 		enabled ? "true" : "false");
 
 	// Never run a transcoder without a port clock behind it (a port we failed to light)
-	if (enabled && _IsComboPhyPort() && !_IsPortLit(fPipe->Index() - INTEL_PIPE_A)) {
+	if (enabled && (_IsComboPhyPort() || _IsHaswellHdmiPort())
+		&& !_IsPortLit(fPipe->Index() - INTEL_PIPE_A)) {
 		ERROR("%s: %s is not lit, keeping its pipe off\n", __func__, PortName());
 		return B_ERROR;
 	}
@@ -2631,7 +2737,7 @@ DigitalDisplayInterface::SetPipe(Pipe* pipe)
 	if (ddi_func_ctl_port(funcCtl) == (uint32)PortIndex()) {
 		TRACE("%s: %s: transcoder %c is routed to it by the BIOS\n", __func__, PortName(),
 			(char)('A' + transcoder));
-	} else if (_IsComboPhyPort()) {
+	} else if (_IsComboPhyPort() || _IsHaswellHdmiPort()) {
 		TRACE("%s: %s: transcoder %c not routed yet, will be set up at mode set\n", __func__,
 			PortName(), (char)('A' + transcoder));
 	} else {
@@ -2657,10 +2763,15 @@ DigitalDisplayInterface::SetupI2c(i2c_bus *bus)
 {
 	CALLED();
 
+	fUsedDdcI2c = false;
 	const uint32 deviceConfigCount = gInfo->shared_info->device_config_count;
 	if (gInfo->shared_info->device_type.Generation() >= 6 && deviceConfigCount > 0) {
-		if (!_IsDisplayPortInVBT())
-			return Port::SetupI2c(bus);
+		if (!_IsDisplayPortInVBT()) {
+			status_t status = Port::SetupI2c(bus);
+			if (status == B_OK)
+				fUsedDdcI2c = true;
+			return status;
+		}
 	}
 
 	return _SetupDpAuxI2c(bus);
@@ -2675,7 +2786,10 @@ DigitalDisplayInterface::SetupI2cFallback(i2c_bus *bus)
 	const uint32 deviceConfigCount = gInfo->shared_info->device_config_count;
 	if (gInfo->shared_info->device_type.Generation() >= 6 && deviceConfigCount > 0
 		&& _IsDisplayPortInVBT() && _IsHdmiInVBT()) {
-		return Port::SetupI2c(bus);
+		status_t status = Port::SetupI2c(bus);
+		if (status == B_OK)
+			fUsedDdcI2c = true;
+		return status;
 	}
 
 	return B_ERROR;
@@ -2699,8 +2813,115 @@ DigitalDisplayInterface::_IsInternalPanel()
 
 
 bool
+DigitalDisplayInterface::KeepWhenDisconnected()
+{
+	return _IsHaswellHdmiPort() && !_IsInternalPanel();
+}
+
+
+bool
+DigitalDisplayInterface::_HasEnabledTranscoder()
+{
+	// scan all our non-eDP pipes to find the one connected to the current port and check it's enabled
+	// (Gen12 has no eDP transcoder, its 4th one is a regular transcoder D)
+	const uint32 transcoderCount
+		= gInfo->shared_info->device_type.Generation() >= 12 ? 4 : 3;
+	for (uint32 pipeCnt = 0; pipeCnt < transcoderCount; pipeCnt++) {
+		uint32 pipeState = read32(ddi_func_ctl_register(pipeCnt));
+		if (ddi_func_ctl_port(pipeState) == (uint32)PortIndex()) {
+			TRACE("%s: PIPE_DDI_FUNC_CTL nr %" B_PRIx32 ": 0x%" B_PRIx32 "\n",
+				__func__, pipeCnt + 1, pipeState);
+			// See if the BIOS enabled our output as it indicates it's in use
+			if ((pipeState & PIPE_DDI_FUNC_CTL_ENABLE) != 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+
+bool
+DigitalDisplayInterface::_HswProbeEdidAndCanLight(void* ctx, bool* _edidOk)
+{
+	DigitalDisplayInterface* self = (DigitalDisplayInterface*)ctx;
+	self->fEDIDState = B_NO_INIT;
+	self->fUsedDdcI2c = false;
+	bool edidOk = self->HasEDID();
+	if (_edidOk != NULL)
+		*_edidOk = edidOk;
+	return edidOk && self->_CanLightPort();
+}
+
+
+bool
+DigitalDisplayInterface::_HswHasEnabledTranscoder(void* ctx)
+{
+	return ((DigitalDisplayInterface*)ctx)->_HasEnabledTranscoder();
+}
+
+
+bool
+DigitalDisplayInterface::RefreshConnection(bool allowTeardown)
+{
+	if (!_IsHaswellHdmiPort() || _IsInternalPanel())
+		return false;
+
+	const uint32 ddi = PortIndex() - INTEL_PORT_A;
+	hsw_mmio_ops ops;
+	init_hsw_mmio_ops(&ops);
+
+	const hsw_hpd_state hpdState = hsw_hdmi_hpd_state(&ops, ddi);
+
+	bool otherConnectedDisplays = false;
+	for (uint32 i = 0; i < gInfo->port_count; i++) {
+		if (gInfo->ports[i] != NULL && gInfo->ports[i] != this
+			&& is_port_connected(gInfo->ports[i])) {
+			otherConnectedDisplays = true;
+			break;
+		}
+	}
+
+	hsw_hotplug_probe_ops probeOps;
+	probeOps.read_edid_and_can_light = _HswProbeEdidAndCanLight;
+	probeOps.has_enabled_transcoder = _HswHasEnabledTranscoder;
+	probeOps.ctx = this;
+
+	hsw_hotplug_result result;
+	hsw_hotplug_step(&fHaswellHotplug, hpdState, otherConnectedDisplays,
+		allowTeardown, fPipe != NULL, &probeOps, &result);
+
+	if (result.clearCachedEdid) {
+		fEDIDState = B_NO_INIT;
+		fUsedDdcI2c = false;
+	}
+
+	if (result.teardownHardware && fPipe != NULL) {
+		const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
+		if (_IsPortLit(transcoder))
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+		fPipe->Enable(false);
+		fPipe = NULL;
+		TRACE("%s: Haswell %s torn down on unplug (HPD low)\n", __func__,
+			PortName());
+	}
+
+	if (result.changed) {
+		TRACE("%s: Haswell %s hpd=%d connected=%d\n", __func__, PortName(),
+			hpdState, fHaswellHotplug.connected);
+	}
+	return result.changed;
+}
+
+
+bool
 DigitalDisplayInterface::IsConnected()
 {
+	if (_IsHaswellHdmiPort() && !_IsInternalPanel()) {
+		if (!fHaswellHotplug.valid)
+			RefreshConnection(false);
+		return fHaswellHotplug.connected;
+	}
+
 	addr_t portRegister = _PortRegister();
 
 	TRACE("%s: %s PortRegister: 0x%" B_PRIxADDR "\n", __func__, PortName(),
@@ -2794,20 +3015,9 @@ DigitalDisplayInterface::IsConnected()
 		return false;
 	}
 
-	// scan all our non-eDP pipes to find the one connected to the current port and check it's enabled
-	// (Gen12 has no eDP transcoder, its 4th one is a regular transcoder D)
-	const uint32 transcoderCount
-		= gInfo->shared_info->device_type.Generation() >= 12 ? 4 : 3;
-	for (uint32 pipeCnt = 0; pipeCnt < transcoderCount; pipeCnt++) {
-		pipeState = read32(ddi_func_ctl_register(pipeCnt));
-		if (ddi_func_ctl_port(pipeState) == (uint32)PortIndex()) {
-			TRACE("%s: PIPE_DDI_FUNC_CTL nr %" B_PRIx32 ": 0x%" B_PRIx32 "\n", __func__, pipeCnt + 1, pipeState);
-			// See if the BIOS enabled our output as it indicates it's in use
-			if (pipeState & PIPE_DDI_FUNC_CTL_ENABLE) {
-				TRACE("%s: Connected\n", __func__);
-				return true;
-			}
-		}
+	if (_HasEnabledTranscoder()) {
+		TRACE("%s: Connected\n", __func__);
+		return true;
 	}
 
 	// A screen on a port the BIOS left dark: Gen12 combo PHYs can be lit at mode set
@@ -2966,6 +3176,74 @@ DigitalDisplayInterface::_SetPortLinkGen8(const display_timing& timing, uint32 p
 	return B_OK;
 }
 
+
+bool
+DigitalDisplayInterface::ScaledTiming(const display_mode& mode,
+	display_timing& hardware, bool quiet)
+{
+	hardware = mode.timing;
+	if (!_IsInternalPanel())
+		return false;
+
+	// For internal panels, we may need to set the timings according to the
+	// panel native video mode, and let the panel fitter do the scaling.
+	if (!gInfo->shared_info->got_vbt && !HasEDID()) {
+		if (!quiet)
+			TRACE("%s: Setting internal panel mode without VBT info "
+				"generation, scaling may not work\n", __func__);
+		// We don't have VBT data, try to set the requested mode directly
+		// and hope for the best
+		return false;
+	}
+
+	// Set vbios hardware panel mode as base
+	display_timing panel = gInfo->shared_info->panel_timing;
+	if (HasEDID()) {
+		// the first detailed timing supposed to be the best supported one
+		int i;
+		for (i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; ++i) {
+			edid1_detailed_monitor *monitor = &fEDIDInfo.detailed_monitor[i];
+			if (monitor->monitor_desc_type == EDID1_IS_DETAILED_TIMING)
+				break;
+		}
+		if (i < EDID1_NUM_DETAILED_MONITOR_DESC) {
+			if (!quiet)
+				TRACE("%s: Using EDID detailed timing %d for the internal "
+					"panel\n", __func__, i);
+			const edid1_detailed_timing& timing
+				= fEDIDInfo.detailed_monitor[i].data.detailed_timing;
+			panel.pixel_clock = timing.pixel_clock * 10;
+			panel.h_display = timing.h_active;
+			panel.h_sync_start = timing.h_active + timing.h_sync_off;
+			panel.h_sync_end = panel.h_sync_start + timing.h_sync_width;
+			panel.h_total = timing.h_active + timing.h_blank;
+			panel.v_display = timing.v_active;
+			panel.v_sync_start = timing.v_active + timing.v_sync_off;
+			panel.v_sync_end = panel.v_sync_start + timing.v_sync_width;
+			panel.v_total = timing.v_active + timing.v_blank;
+			panel.flags = 0;
+			if (timing.sync == 3) {
+				if (timing.misc & 1)
+					panel.flags |= B_POSITIVE_HSYNC;
+				if (timing.misc & 2)
+					panel.flags |= B_POSITIVE_VSYNC;
+			}
+			if (timing.interlaced)
+				panel.flags |= B_TIMING_INTERLACED;
+		}
+	}
+
+	// At the native size, the requested timing (and refresh) is used.
+	if (panel.h_display == mode.timing.h_display
+		&& panel.v_display == mode.timing.v_display)
+		return false;
+
+	// Otherwise the panel fitter scales to the panel's native mode.
+	hardware = panel;
+	return true;
+}
+
+
 status_t
 DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 {
@@ -2978,77 +3256,68 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		return B_ERROR;
 	}
 
-	display_timing hardwareTarget = target->timing;
-	bool needsScaling = false;
-	if (_IsInternalPanel()) {
-		// For internal panels, we may need to set the timings according to the panel
-		// native video mode, and let the panel fitter do the scaling.
-
-		if (gInfo->shared_info->got_vbt || HasEDID()) {
-			// Set vbios hardware panel mode as base
-			hardwareTarget = gInfo->shared_info->panel_timing;
-			if (HasEDID()) {
-				// the first detailed timing supposed to be the best supported one
-				int i;
-				for (i = 0; i < EDID1_NUM_DETAILED_MONITOR_DESC; ++i) {
-					edid1_detailed_monitor *monitor = &fEDIDInfo.detailed_monitor[i];
-					if (monitor->monitor_desc_type == EDID1_IS_DETAILED_TIMING)
-						break;
-				}
-				if (i < EDID1_NUM_DETAILED_MONITOR_DESC) {
-					TRACE("%s: Using EDID detailed timing %d for the internal panel\n",
-						__func__, i);
-					const edid1_detailed_timing& timing
-						= fEDIDInfo.detailed_monitor[i].data.detailed_timing;
-					hardwareTarget.pixel_clock = timing.pixel_clock * 10;
-					hardwareTarget.h_display = timing.h_active;
-					hardwareTarget.h_sync_start = timing.h_active + timing.h_sync_off;
-					hardwareTarget.h_sync_end = hardwareTarget.h_sync_start + timing.h_sync_width;
-					hardwareTarget.h_total = timing.h_active + timing.h_blank;
-					hardwareTarget.v_display = timing.v_active;
-					hardwareTarget.v_sync_start = timing.v_active + timing.v_sync_off;
-					hardwareTarget.v_sync_end = hardwareTarget.v_sync_start + timing.v_sync_width;
-					hardwareTarget.v_total = timing.v_active + timing.v_blank;
-					hardwareTarget.flags = 0;
-					if (timing.sync == 3) {
-						if (timing.misc & 1)
-							hardwareTarget.flags |= B_POSITIVE_HSYNC;
-						if (timing.misc & 2)
-							hardwareTarget.flags |= B_POSITIVE_VSYNC;
-					}
-					if (timing.interlaced)
-						hardwareTarget.flags |= B_TIMING_INTERLACED;
-				}
-			}
-			if (hardwareTarget.h_display == target->timing.h_display
-					&& hardwareTarget.v_display == target->timing.v_display) {
-				// We are setting the native video mode, nothing special to do
-				// Note: this means refresh and timing might vary according to requested mode.
-				hardwareTarget = target->timing;
-				TRACE("%s: Setting internal panel to native resolution at %" B_PRIu32 "Hz\n", __func__,
-					hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-			} else {
-				// We need to enable the panel fitter
-				TRACE("%s: Hardware mode will actually be %dx%d at %" B_PRIu32 "Hz\n", __func__,
-					hardwareTarget.h_display, hardwareTarget.v_display,
-					hardwareTarget.pixel_clock * 1000 / (hardwareTarget.h_total * hardwareTarget.v_total));
-
-				// FIXME we should also get the refresh frequency from the target
-				// mode, and then "sanitize" the resulting mode we made up.
-				needsScaling = true;
-			}
-		} else {
-			TRACE("%s: Setting internal panel mode without VBT info generation, scaling may not work\n",
-				__func__);
-			// We don't have VBT data, try to set the requested mode directly
-			// and hope for the best
-			hardwareTarget = target->timing;
-		}
-	}
+	display_timing hardwareTarget;
+	bool needsScaling = ScaledTiming(*target, hardwareTarget, false);
+	TRACE("%s: hardware mode %dx%d at %" B_PRIu32 "Hz%s\n", __func__,
+		hardwareTarget.h_display, hardwareTarget.v_display,
+		hardwareTarget.pixel_clock * 1000
+			/ (hardwareTarget.h_total * hardwareTarget.v_total),
+		needsScaling ? ", scaled" : "");
 
 	// Gen12 combo PHY: keep what the BIOS lit when possible (a TMDS port only gets a new pixel
 	// clock below, a DP link is kept if the mode fits it), else bring the port up ourselves.
 	const uint32 transcoder = fPipe->Index() - INTEL_PIPE_A;
+
+	if (_IsHaswellHdmiPort() && fUsedDdcI2c && !_IsInternalPanel()) {
+		const uint32 ddi = PortIndex() - INTEL_PORT_A;
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+
+		if (_IsPortLit(transcoder))
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+
+		uint32 wrpllIndex = 0;
+		status_t status = hsw_select_wrpll(&ops, ddi, &wrpllIndex);
+		if (status != B_OK) {
+			ERROR("%s: no free WRPLL available for Haswell %s: %s\n", __func__,
+				PortName(), strerror(status));
+			return status;
+		}
+
+		status = hsw_pre_enable_hdmi(&ops, ddi, transcoder,
+			hardwareTarget.h_total, hardwareTarget.pixel_clock,
+			hardwareTarget.flags, wrpllIndex);
+		if (status != B_OK) {
+			ERROR("%s: Haswell HDMI pre-enable failed on %s: %s\n", __func__,
+				PortName(), strerror(status));
+			return status;
+		}
+
+		PanelFitter* fitter = fPipe->PFT();
+		if (fitter != NULL)
+			fitter->Disable();
+
+		fPipe->ConfigureTimings(target, true);
+
+		status = hsw_finish_enable_hdmi(&ops, ddi, transcoder,
+			_BufferControlBits());
+		if (status != B_OK) {
+			ERROR("%s: Haswell HDMI enable failed on %s: %s\n", __func__,
+				PortName(), strerror(status));
+			hsw_disable_hdmi(&ops, ddi, transcoder);
+			return status;
+		}
+
+		TRACE("%s: Haswell %s lit on transcoder %c (WRPLL%u): "
+			"DDI_BUF_CTL 0x%" B_PRIx32 ", TRANS_DDI_FUNC_CTL 0x%" B_PRIx32
+			", PIPE_CONF 0x%" B_PRIx32 "\n", __func__, PortName(),
+			(char)('A' + transcoder), (unsigned)(wrpllIndex + 1),
+			read32(_PortRegister()), read32(ddi_func_ctl_register(transcoder)),
+			read32(INTEL_DISPLAY_A_PIPE_CONTROL + 0x1000 * transcoder));
+
+		memcpy(&fCurrentMode, target, sizeof(display_mode));
+		return B_OK;
+	}
 	bool enablePort = false;
 	bool keepLink = false;
 	if (_IsComboPhyPort()) {
@@ -3079,9 +3348,14 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 		}
 	}
 
-	// Setup PanelFitter
+	const bool haswellEdp = _IsInternalPanel()
+		&& gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& hsw_edp_uses_pipe_a(read32(PIPE_DDI_FUNC_CTL_EDP));
+
+	// Setup PanelFitter (Haswell eDP reprograms PIPESRC_A, Panel Fitter A,
+	// and TRANS_DDI_FUNC_CTL_EDP atomically while Transcoder eDP is off below).
 	PanelFitter* fitter = fPipe->PFT();
-	if (fitter != NULL)
+	if (!haswellEdp && fitter != NULL)
 		fitter->Enable(hardwareTarget);
 
 	// skip FDI as it never applies to DDI (on gen7 and 8 only for the real analog VGA port)
@@ -3145,7 +3419,25 @@ DigitalDisplayInterface::SetDisplayMode(display_mode* target, uint32 colorMode)
 	}
 
 	// Program target display mode
-	fPipe->ConfigureTimings(target, !needsScaling);
+	if (haswellEdp) {
+		hsw_mmio_ops ops;
+		init_hsw_mmio_ops(&ops);
+		status_t status = hsw_configure_edp_panel_fitter(&ops, needsScaling,
+			target->timing.h_display, target->timing.v_display,
+			hardwareTarget.h_display, hardwareTarget.v_display,
+			hardwareTarget.h_total, hardwareTarget.pixel_clock);
+		if (status != B_OK) {
+			ERROR("%s: Haswell eDP panel fitter setup failed: %s\n", __func__,
+				strerror(status));
+			// On timeout, hsw_configure_edp_panel_fitter() restored Transcoder
+			// eDP and Plane A; fPipe->Configure() already ran, leave fCurrentMode unchanged.
+			return status;
+		}
+		if (!needsScaling)
+			fPipe->ConfigureTimings(target, true);
+	} else {
+		fPipe->ConfigureTimings(target, !needsScaling);
+	}
 	_SetPortLinkGen8(hardwareTarget, pllSel);
 	if (enablePort)
 		_FinishEnablePort(transcoder);
@@ -3189,13 +3481,18 @@ DigitalDisplayInterface::MaxPixelClock()
 		return dp_max_link_rate(fDpcd) * lanes / 3;
 	}
 
-	// TMDS: the dual mode adaptor's limit and, on a combo PHY port, the monitor's own
+	// TMDS: the dual mode adaptor's limit and, on a combo PHY or Haswell
+	// HDMI port, the monitor's own.
+	const bool isHaswellHdmi = _IsHaswellHdmiPort() && fUsedDdcI2c
+		&& !_IsInternalPanel();
 	uint32 limit = fMaxTmdsClock;
-	if (_IsComboPhyPort() && fEDIDState == B_OK) {
+	if ((_IsComboPhyPort() || isHaswellHdmi) && fEDIDState == B_OK) {
 		uint32 monitorLimit = edid_max_pixel_clock(fEDIDInfo);
 		if (monitorLimit != 0 && (limit == 0 || monitorLimit < limit))
 			limit = monitorLimit;
 	}
+	if (isHaswellHdmi && (limit == 0 || limit > HSW_HDMI_MAX_PIXEL_CLOCK))
+		limit = HSW_HDMI_MAX_PIXEL_CLOCK;
 	return limit;
 }
 
@@ -3206,6 +3503,9 @@ DigitalDisplayInterface::MaxPixelClock()
 bool
 DigitalDisplayInterface::SupportsPixelClock(uint32 pixelClock)
 {
+	if (_IsHaswellHdmiPort() && fUsedDdcI2c && !_IsInternalPanel())
+		return hsw_wrpll_ctl_value(pixelClock, NULL, NULL, NULL) != 0;
+
 	if (!_IsComboPhyPort() || fPipe == NULL || _IsInternalPanel())
 		return true;
 
@@ -3239,10 +3539,23 @@ DigitalDisplayInterface::_IsComboPhyPort()
 }
 
 
-//! Whether this port can be lit by us: a BIOS-initialized combo PHY and a sink we can drive.
+bool
+DigitalDisplayInterface::_IsHaswellHdmiPort()
+{
+	return gInfo->shared_info->device_type.InGroup(INTEL_GROUP_HAS)
+		&& PortIndex() >= INTEL_PORT_B && PortIndex() <= INTEL_PORT_D
+		&& _IsHdmiInVBT();
+}
+
+
+//! Whether this port can be lit by us: a BIOS-initialized combo PHY or
+//! Haswell HDMI port, and a sink we can drive.
 bool
 DigitalDisplayInterface::_CanLightPort()
 {
+	if (_IsHaswellHdmiPort())
+		return fUsedDdcI2c;
+
 	if (!_IsComboPhyPort() || fDualModeType == kDualModeLspcon)
 		return false;
 

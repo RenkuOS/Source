@@ -69,6 +69,9 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	netstat
 	notify
 	open
+	openvpn_client
+	wireguard_client
+	ipsec_client
 	package
 	package_repo
 	passwd
@@ -107,6 +110,7 @@ SYSTEM_BIN = [ FFilterByBuildFeatures
 	su
 	sysinfo
 	system_time
+	systemsleep
 	tcptester
 	telnet
 	telnetd
@@ -235,6 +239,7 @@ SYSTEM_SERVERS = [ FFilterByBuildFeatures
 	package_daemon
 	power_daemon
 	registrar
+	rotation_daemon
 	syslog_daemon
 ] ;
 
@@ -359,6 +364,7 @@ SYSTEM_ADD_ONS_DRIVERS_POWER = [ FFilterByBuildFeatures
 
 SYSTEM_ADD_ONS_DRIVERS_SENSOR = [ FFilterByBuildFeatures
 	acpi_als@x86,x86_64
+	kionix_accel@x86,x86_64
 ] ;
 
 
@@ -367,10 +373,11 @@ SYSTEM_ADD_ONS_BUS_MANAGERS = [ FFilterByBuildFeatures
 	agp_gart@x86,x86_64
 	ata
 	hyperv@x86,x86_64,arm64
-	i2c@x86,x86_64,riscv64
+	i2c@x86,x86_64,arm,riscv64
 	isa@x86,x86_64
 	mmc
 	scsi
+	spi@x86,x86_64
 	pci
 	ps2@x86,x86_64
 	fdt@riscv64,arm,arm64
@@ -384,6 +391,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS =
 	bfs
 	bindfs
 	btrfs
+	erofs
 	exfat
 	ext2
 	fat
@@ -393,6 +401,7 @@ SYSTEM_ADD_ONS_FILE_SYSTEMS =
 	packagefs
 	ramfs
 	reiserfs
+	squashfs
 	udf
 	write_overlay
 ;
@@ -413,7 +422,7 @@ SEARCH on <user-first-login>first_login
 AddFilesToHaikuImage home config settings : <user-first-login>first_login ;
 
 local etcDir = [ FDirName $(HAIKU_TOP) data etc ] ;
-local etcFiles = inputrc profile ;
+local etcFiles = inputrc os-release profile ;
 etcFiles = $(etcFiles:G=etc) ;
 SEARCH on $(etcFiles) = $(etcDir) ;
 AddFilesToHaikuImage system settings etc : $(etcFiles) ;

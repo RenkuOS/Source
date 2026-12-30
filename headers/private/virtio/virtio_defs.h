@@ -49,9 +49,10 @@ struct VirtioRegs {
 	uint32 deviceId;
 	uint32 vendorId;
 	uint32 deviceFeatures;
-	uint32 unknown1[3];
+	uint32 deviceFeaturesSel; /* version 2 only */
+	uint32 unknown1[2];
 	uint32 driverFeatures;
-	uint32 unknown2[1];
+	uint32 driverFeaturesSel; /* version 2 only */
 	uint32 guestPageSize; /* version 1 only */
 	uint32 unknown3[1];
 	uint32 queueSel;

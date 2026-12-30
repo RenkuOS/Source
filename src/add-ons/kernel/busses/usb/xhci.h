@@ -103,6 +103,8 @@ struct xhci_endpoint {
 struct xhci_device {
 	uint8 slot;
 	uint8 address;
+	uint8 rh_port;	// root hub port the device is reached through
+	uint32 route;	// route string, see xhci_child_route()
 	area_id trb_area;
 	phys_addr_t trb_addr;
 	struct xhci_trb *trbs; // [XHCI_MAX_ENDPOINTS - 1][XHCI_ENDPOINT_RING_SIZE]
@@ -147,7 +149,7 @@ public:
 
 	virtual	Device *			AllocateDevice(Hub *parent,
 									int8 hubAddress, uint8 hubPort,
-									usb_speed speed);
+									uint8 parentPort, usb_speed speed);
 	virtual	void				FreeDevice(Device *device);
 
 			// Port operations for root hub
@@ -163,6 +165,7 @@ private:
 			// Controller resets
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
+			bool				_ControllerGone();
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);
@@ -180,7 +183,11 @@ private:
 			uint8				_GetEndpointState(xhci_endpoint* ep);
 			bool				_MayRecoverHaltedEndpoint(
 									xhci_endpoint* endpoint);
-			void				_RecoverHaltedEndpoint(xhci_endpoint* ep);
+			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
+									xhci_td* td);
+			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
+									phys_addr_t dequeue,
+									MutexLocker& endpointLocker);
 
 			status_t			_InsertEndpointForPipe(Pipe *pipe);
 			status_t			_RemoveEndpointForPipe(Pipe *pipe);
@@ -196,7 +203,8 @@ private:
 			void				QueueEndpointRecovery(xhci_endpoint* endpoint);
 			void				PurgeEndpointRecovery(xhci_endpoint* endpoint);
 			status_t			RecoverEndpoint(xhci_endpoint* endpoint,
-									Transfer** transfers, int32* transfersCount);
+									Transfer** transfers, int32* transfersCount,
+									DoublyLinkedList<xhci_td>& freedTDs);
 			bool				_IsRecoveryPending(xhci_endpoint* endpoint);
 			void				_StartEndpointRecovery(xhci_endpoint* endpoint,
 									MutexLocker& locker, phys_addr_t source);
@@ -248,9 +256,11 @@ private:
 			status_t			EvaluateContext(uint64 inputContext,
 									uint8 slot);
 			status_t			ResetEndpoint(bool preserve, xhci_endpoint* endpoint);
-			status_t			StopEndpoint(bool suspend, xhci_endpoint* endpoint);
+			status_t			StopEndpoint(bool suspend, xhci_endpoint* endpoint,
+									bool force = false);
 			status_t			SetTRDequeue(uint64 dequeue, uint16 stream,
-									uint8 endpoint, uint8 slot);
+									uint8 endpoint, uint8 slot,
+									uint8* completionCode = NULL);
 			status_t			ResetDevice(uint8 slot);
 
 			// Operational register functions
@@ -313,6 +323,8 @@ private:
 
 			sem_id				fCmdCompSem;
 			bool				fStopThreads;
+			int32				fGone;
+				// the controller has disappeared from the bus
 
 			// Root Hub
 			XHCIRootHub *		fRootHub;
@@ -321,6 +333,8 @@ private:
 			uint8				fPortCount;
 			uint8				fSlotCount;
 			usb_speed			fPortSpeeds[XHCI_MAX_PORTS];
+			bool				fPortGoneChange[XHCI_MAX_PORTS];
+				// a disconnect still to be reported after the controller left
 
 			// Scratchpad
 			uint32				fScratchpadCount;

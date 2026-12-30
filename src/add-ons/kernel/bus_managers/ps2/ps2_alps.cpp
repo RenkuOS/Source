@@ -135,6 +135,9 @@ get_alps_movment(alps_cookie *cookie, touchpad_read *_read)
 	touchpad_movement event;
 	uint8 event_buffer[PS2_PACKET_ALPS];
 
+	// not all fields are set below, but all are copied to userland
+	memset(&event, 0, sizeof(event));
+
 	status = acquire_sem_etc(cookie->sem, 1, B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT,
 		_read->timeout);
 	if (status < B_OK)
@@ -179,6 +182,7 @@ get_alps_movment(alps_cookie *cookie, touchpad_read *_read)
 	// check for trackpoint even (z pressure 127)
 	if (sFoundModel->flags & ALPS_DUALPOINT && event.zPressure == 127) {
 		mouse_movement movement;
+		memset(&movement, 0, sizeof(movement));
 		movement.xdelta = event.xPosition > 383 ? event.xPosition - 768
 			: event.xPosition;
 		movement.ydelta = event.yPosition > 255
@@ -456,6 +460,8 @@ alps_ioctl(void *_cookie, uint32 op, void *buffer, size_t length)
 
 		case MS_READ_TOUCHPAD:
 			TRACE("ALPS: MS_READ get event\n");
+			// all of it is copied out, don't leak kernel stack contents
+			memset(&read, 0, sizeof(read));
 			if (user_memcpy(&read.timeout, &(((touchpad_read*)buffer)->timeout),
 					sizeof(bigtime_t)) != B_OK)
 				return B_BAD_ADDRESS;

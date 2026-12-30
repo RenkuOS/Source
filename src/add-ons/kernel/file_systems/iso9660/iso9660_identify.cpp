@@ -130,7 +130,9 @@ static void dump_directory_record(iso9660_directory_record *record,
 iso9660_info::iso9660_info()
 	:
 	iso9660_name(NULL),
-	joliet_name(NULL)
+	joliet_name(NULL),
+	max_blocks(0),
+	logical_block_size(0)
 {
 }
 
@@ -433,7 +435,9 @@ iso9660_fs_identify(int deviceFD, iso9660_info *info)
 				}
 
 				info->SetISO9660Name(primary->identifier, i + 1);
-				info->max_blocks = B_LENDIAN_TO_HOST_INT32(primary->set_size);
+				info->max_blocks = B_LENDIAN_TO_HOST_INT32(primary->size);
+				info->logical_block_size
+					= B_LENDIAN_TO_HOST_INT16(primary->logical_block_size);
 				break;
 			}
 

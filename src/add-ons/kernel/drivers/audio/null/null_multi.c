@@ -7,6 +7,8 @@
  */
 #include "driver.h"
 
+#include <kernel.h>
+
 
 // Convenience function to determine the byte count
 // of a sample for a given format.
@@ -45,51 +47,47 @@ multi_channel_info channel_descriptions[] = {
 };
 
 
+/*!	The ioctls come through ../generic/multi.c, which copies the arguments
+	in and out: the functions here get kernel copies, except for the rows of
+	the buffer list and the buffer_exchange() argument, which are the
+	caller's.
+*/
 static status_t
-get_description(void* cookie, multi_description* data)
+get_description(device_t* device, multi_description* description)
 {
-	multi_description description;
-
 	dprintf("null_audio: %s\n", __func__ );
 
-	if (user_memcpy(&description, data, sizeof(multi_description)) != B_OK) {
-		return B_BAD_ADDRESS;
-	}
+	description->interface_version = B_CURRENT_INTERFACE_VERSION;
+	description->interface_minimum = B_CURRENT_INTERFACE_VERSION;
 
-	description.interface_version = B_CURRENT_INTERFACE_VERSION;
-	description.interface_minimum = B_CURRENT_INTERFACE_VERSION;
+	strcpy(description->friendly_name,"Virtual audio (null_audio)");
+	strcpy(description->vendor_info,"Host/Haiku");
 
-	strcpy(description.friendly_name,"Virtual audio (null_audio)");
-	strcpy(description.vendor_info,"Host/Haiku");
+	description->output_channel_count = 2;
+	description->input_channel_count = 2;
+	description->output_bus_channel_count = 2;
+	description->input_bus_channel_count = 2;
+	description->aux_bus_channel_count = 0;
 
-	description.output_channel_count = 2;
-	description.input_channel_count = 2;
-	description.output_bus_channel_count = 2;
-	description.input_bus_channel_count = 2;
-	description.aux_bus_channel_count = 0;
+	description->output_rates = B_SR_44100;
+	description->input_rates = B_SR_44100;
 
-	description.output_rates = B_SR_44100;
-	description.input_rates = B_SR_44100;
+	description->max_cvsr_rate = 0;
+	description->min_cvsr_rate = 0;
 
-	description.max_cvsr_rate = 0;
-	description.min_cvsr_rate = 0;
+	description->output_formats = B_FMT_16BIT;
+	description->input_formats = B_FMT_16BIT;
+	description->lock_sources = B_MULTI_LOCK_INTERNAL;
+	description->timecode_sources = 0;
+	description->interface_flags = B_MULTI_INTERFACE_PLAYBACK | B_MULTI_INTERFACE_RECORD;
+	description->start_latency = 30000;
 
-	description.output_formats = B_FMT_16BIT;
-	description.input_formats = B_FMT_16BIT;
-	description.lock_sources = B_MULTI_LOCK_INTERNAL;
-	description.timecode_sources = 0;
-	description.interface_flags = B_MULTI_INTERFACE_PLAYBACK | B_MULTI_INTERFACE_RECORD;
-	description.start_latency = 30000;
+	strcpy(description->control_panel,"");
 
-	strcpy(description.control_panel,"");
-
-	if (user_memcpy(data, &description, sizeof(multi_description)) != B_OK)
-		return B_BAD_ADDRESS;
-
-	if ((size_t)description.request_channel_count >= B_COUNT_OF(channel_descriptions)) {
-		if (user_memcpy(data->channels,
-					&channel_descriptions, sizeof(channel_descriptions)) != B_OK)
-			return B_BAD_ADDRESS;
+	if ((size_t)description->request_channel_count
+			>= B_COUNT_OF(channel_descriptions)) {
+		memcpy(description->channels, &channel_descriptions,
+			sizeof(channel_descriptions));
 	}
 
 	return B_OK;
@@ -190,6 +188,20 @@ list_mix_channels(void* cookie, multi_mix_channel_info* channel_info)
 }
 
 
+/*!	Writes a descriptor to a row of the caller's buffer list. */
+static status_t
+set_buffer_desc(buffer_desc* row, int32 index, char* base, uint32 stride)
+{
+	buffer_desc desc;
+	desc.base = base;
+	desc.stride = stride;
+	if (row == NULL || !IS_USER_ADDRESS(row + index)
+		|| user_memcpy(row + index, &desc, sizeof(desc)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
 static status_t
 get_buffers(device_t* device, multi_buffer_list* data)
 {
@@ -210,10 +222,13 @@ get_buffers(device_t* device, multi_buffer_list* data)
 	if (data->request_record_buffers > STRMAXBUF || data->request_record_buffers < STRMINBUF)
 		data->request_record_buffers = STRMINBUF;
 
-	if (data->request_playback_buffer_size == 0)
+	// the size of the buffer area is computed in an int
+	if (data->request_playback_buffer_size == 0
+		|| data->request_playback_buffer_size > 65536)
 		data->request_playback_buffer_size = FRAMES_PER_BUFFER;
 
-	if (data->request_record_buffer_size == 0)
+	if (data->request_record_buffer_size == 0
+		|| data->request_record_buffer_size > 65536)
 		data->request_record_buffer_size = FRAMES_PER_BUFFER;
 
 	// ... from here on, we can assume again that
@@ -223,6 +238,14 @@ get_buffers(device_t* device, multi_buffer_list* data)
 
 	// Copy the requested settings into the streams
 	// and initialize the virtual buffers properly
+	// the channels are the driver's: two each way
+	if (data->request_playback_channels < 1
+		|| data->request_playback_channels > 2)
+		data->request_playback_channels = 2;
+	if (data->request_record_channels < 1
+		|| data->request_record_channels > 2)
+		data->request_record_channels = 2;
+
 	device->playback_stream.num_buffers = data->request_playback_buffers;
 	device->playback_stream.num_channels = data->request_playback_channels;
 	device->playback_stream.buffer_length = data->request_playback_buffer_size;
@@ -252,10 +275,12 @@ get_buffers(device_t* device, multi_buffer_list* data)
 
 	for (bidx = 0; bidx < data->return_playback_buffers; bidx++) {
 		for (cidx = 0; cidx < data->return_playback_channels; cidx++) {
-			data->playback_buffers[bidx][cidx].base
-				= (char*)device->playback_stream.buffers[bidx] + (playback_sample_size * cidx);
-			data->playback_buffers[bidx][cidx].stride
-				= playback_sample_size * data->return_playback_channels;
+			result = set_buffer_desc(data->playback_buffers[bidx], cidx,
+				(char*)device->playback_stream.buffers[bidx]
+					+ (playback_sample_size * cidx),
+				playback_sample_size * data->return_playback_channels);
+			if (result != B_OK)
+				return result;
 		}
 	}
 
@@ -265,10 +290,12 @@ get_buffers(device_t* device, multi_buffer_list* data)
 
 	for (bidx = 0; bidx < data->return_record_buffers; bidx++) {
 		for (cidx = 0; cidx < data->return_record_channels; cidx++) {
-			data->record_buffers[bidx][cidx].base
-				= (char*)device->record_stream.buffers[bidx] + (record_sample_size * cidx);
-			data->record_buffers[bidx][cidx].stride
-				= record_sample_size * data->return_record_channels;
+			result = set_buffer_desc(data->record_buffers[bidx], cidx,
+				(char*)device->record_stream.buffers[bidx]
+					+ (record_sample_size * cidx),
+				record_sample_size * data->return_record_channels);
+			if (result != B_OK)
+				return result;
 		}
 	}
 
@@ -285,7 +312,8 @@ buffer_exchange(device_t* device, multi_buffer_info* info)
 	status_t result;
 
 	multi_buffer_info buffer_info;
-	if (user_memcpy(&buffer_info, info, sizeof(multi_buffer_info)) != B_OK)
+	if (!IS_USER_ADDRESS(info)
+		|| user_memcpy(&buffer_info, info, sizeof(multi_buffer_info)) != B_OK)
 		return B_BAD_ADDRESS;
 
 	// On first call, we start our fake hardware.
@@ -353,33 +381,26 @@ buffer_force_stop(device_t* device)
 }
 
 
+static status_t
+get_mix(device_t* device, multi_mix_value_info* data)
+{
+	return B_ERROR;
+}
+
+
+static status_t
+set_mix(device_t* device, multi_mix_value_info* data)
+{
+	return B_ERROR;
+}
+
+
+#define cookie_type device_t
+#include "../generic/multi.c"
+
+
 status_t
 multi_audio_control(void* cookie, uint32 op, void* arg, size_t len)
 {
-	switch(op) {
-		case B_MULTI_GET_DESCRIPTION:		return get_description(cookie, arg);
-		case B_MULTI_GET_EVENT_INFO:		return B_ERROR;
-		case B_MULTI_SET_EVENT_INFO:		return B_ERROR;
-		case B_MULTI_GET_EVENT:				return B_ERROR;
-		case B_MULTI_GET_ENABLED_CHANNELS:	return get_enabled_channels(cookie, arg);
-		case B_MULTI_SET_ENABLED_CHANNELS:	return B_OK;
-		case B_MULTI_GET_GLOBAL_FORMAT:		return get_global_format(cookie, arg);
-		case B_MULTI_SET_GLOBAL_FORMAT:		return set_global_format(cookie, arg);
-		case B_MULTI_GET_CHANNEL_FORMATS:	return B_ERROR;
-		case B_MULTI_SET_CHANNEL_FORMATS:	return B_ERROR;
-		case B_MULTI_GET_MIX:				return B_ERROR;
-		case B_MULTI_SET_MIX:				return B_ERROR;
-		case B_MULTI_LIST_MIX_CHANNELS:		return list_mix_channels(cookie, arg);
-		case B_MULTI_LIST_MIX_CONTROLS:		return list_mix_controls(cookie, arg);
-		case B_MULTI_LIST_MIX_CONNECTIONS:	return list_mix_connections(cookie, arg);
-		case B_MULTI_GET_BUFFERS:			return get_buffers(cookie, arg);
-		case B_MULTI_SET_BUFFERS:			return B_ERROR;
-		case B_MULTI_SET_START_TIME:		return B_ERROR;
-		case B_MULTI_BUFFER_EXCHANGE:		return buffer_exchange(cookie, arg);
-		case B_MULTI_BUFFER_FORCE_STOP:		return buffer_force_stop(cookie);
-	}
-
-	dprintf("null_audio: %s - unknown op\n", __func__);
-	return B_BAD_VALUE;
+	return multi_audio_control_generic((device_t*)cookie, op, arg, len);
 }
-

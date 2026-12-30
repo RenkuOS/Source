@@ -216,7 +216,8 @@ void
 DefaultDecorator::GetRoundedShape(std::vector<ShapeRect>& shape) const
 {
 	GetShape(shape);
-	RoundedDecorator::RoundShape(shape, fTopTab->look, kFrameCornerRadius,
+	RoundedDecorator::RoundShape(shape, fTopTab->look, fTopTab->flags,
+		const_cast<DefaultDecorator*>(this)->GetDesktop(), kFrameCornerRadius,
 		kTabCornerRadius);
 }
 
@@ -267,6 +268,49 @@ DefaultDecorator::_DrawFrameCorners(BRect rect)
 }
 
 
+/*!	The bottom row of each tab lies on the outer line of the frame. When
+	the border is scaled up for a large font, that line is several pixels
+	thick: carry the tabs on over the rest of it, so that the frame does not
+	show through below them. The tabs at the back stop a row short, above
+	the frame's line, and get the grey line below the frame instead.
+*/
+void
+DefaultDecorator::_DrawTabFoot(int32 rows, const rgb_color& grey)
+{
+	if (rows <= 1 || fTopTab == NULL || fTopTab->look == kLeftTitledWindowLook)
+		return;
+
+	// stacked windows have a tab for each window
+	for (int32 i = 0; i < fTabList.CountItems(); i++) {
+		Decorator::Tab* tab = fTabList.ItemAt(i);
+		const BRect& tabRect = tab->tabRect;
+		if (!tabRect.IsValid())
+			continue;
+
+		ComponentColors colors;
+		_GetComponentColors(COMPONENT_TAB, colors, tab);
+
+		const BRect foot(tabRect.left, tabRect.bottom + 1, tabRect.right,
+			tabRect.bottom + rows - 1);
+		if (tab != fTopTab) {
+			fDrawingEngine->FillRect(foot, grey);
+			continue;
+		}
+
+		fDrawingEngine->FillRect(BRect(foot.left + 2, foot.top,
+			foot.right - 2, foot.bottom), colors[COLOR_TAB]);
+		fDrawingEngine->StrokeLine(foot.LeftTop(), foot.LeftBottom(),
+			colors[COLOR_TAB_FRAME_LIGHT]);
+		fDrawingEngine->StrokeLine(BPoint(foot.left + 1, foot.top),
+			BPoint(foot.left + 1, foot.bottom), colors[COLOR_TAB_BEVEL]);
+		fDrawingEngine->StrokeLine(BPoint(foot.right - 1, foot.top),
+			BPoint(foot.right - 1, foot.bottom), colors[COLOR_TAB_SHADOW]);
+		fDrawingEngine->StrokeLine(foot.RightTop(), foot.RightBottom(),
+			colors[COLOR_TAB_FRAME_DARK]);
+	}
+}
+
+
 void
 DefaultDecorator::_DrawFrame(BRect rect)
 {
@@ -305,13 +349,17 @@ DefaultDecorator::_DrawFrame(BRect rect)
 						colors[colorsIndex]);
 				}
 				if (fTitleBarRect.IsValid()) {
-					// grey along the bottom of the tab
+					// the tab covers the outer line of the frame
+					const int outer = (int)ceilf(fBorderWidth / 5.0f);
+					_DrawTabFoot(outer, colors[2]);
+
+					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
-					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
-					for (int i = 1; i <= overdraw; i++) {
+					const int overdraw = outer;
+					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
-							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.right, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
 				}
@@ -374,13 +422,17 @@ DefaultDecorator::_DrawFrame(BRect rect)
 						colors[colorsIndex * 2]);
 				}
 				if (fTitleBarRect.IsValid() && fTopTab->look != kLeftTitledWindowLook) {
-					// grey along the bottom of the tab
+					// the tab covers the outer line of the frame
+					const int outer = (int)ceilf(fBorderWidth / 3.0f);
+					_DrawTabFoot(outer, colors[2]);
+
+					// grey along the whole bottom of the tab
 					// (overwrites "white" from frame)
 					const int overdraw = (int)ceilf(fBorderWidth / 5.0f);
-					for (int i = 1; i <= overdraw; i++) {
+					for (int i = outer; i < outer + overdraw; i++) {
 						fDrawingEngine->StrokeLine(
-							BPoint(fTitleBarRect.left + 2, fTitleBarRect.bottom + i),
-							BPoint(fTitleBarRect.right - 2, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.left, fTitleBarRect.bottom + i),
+							BPoint(fTitleBarRect.right, fTitleBarRect.bottom + i),
 							colors[2]);
 					}
 				}
@@ -577,42 +629,45 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 	ComponentColors colors;
 	_GetComponentColors(COMPONENT_TAB, colors, tab);
 
+	// the lines are a pixel wide at 100%, scaled
+	const float line = std::max(1.0f, roundf(gUIScale));
+	const bool leftTitled = tab->look == kLeftTitledWindowLook;
+
 	// outer frame
-	fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.LeftBottom(),
+	fDrawingEngine->FillRect(BRect(tabRect.left, tabRect.top,
+		tabRect.left + line - 1, tabRect.bottom),
 		colors[COLOR_TAB_FRAME_LIGHT]);
-	fDrawingEngine->StrokeLine(tabRect.LeftTop(), tabRect.RightTop(),
-		colors[COLOR_TAB_FRAME_LIGHT]);
-	if (tab->look != kLeftTitledWindowLook) {
-		fDrawingEngine->StrokeLine(tabRect.RightTop(), tabRect.RightBottom(),
-			colors[COLOR_TAB_FRAME_DARK]);
+	fDrawingEngine->FillRect(BRect(tabRect.left, tabRect.top, tabRect.right,
+		tabRect.top + line - 1), colors[COLOR_TAB_FRAME_LIGHT]);
+	if (!leftTitled) {
+		fDrawingEngine->FillRect(BRect(tabRect.right - line + 1, tabRect.top,
+			tabRect.right, tabRect.bottom), colors[COLOR_TAB_FRAME_DARK]);
 	} else {
-		fDrawingEngine->StrokeLine(tabRect.LeftBottom(),
-			tabRect.RightBottom(), colors[COLOR_TAB_FRAME_DARK]);
+		fDrawingEngine->FillRect(BRect(tabRect.left,
+			tabRect.bottom - line + 1, tabRect.right, tabRect.bottom),
+			colors[COLOR_TAB_FRAME_DARK]);
 	}
 
 	float tabBotton = tabRect.bottom;
 	if (fTopTab != tab)
-		tabBotton -= 1;
+		tabBotton -= line;
 
 	// bevel
-	fDrawingEngine->StrokeLine(BPoint(tabRect.left + 1, tabRect.top + 1),
-		BPoint(tabRect.left + 1,
-			tabBotton - (tab->look == kLeftTitledWindowLook ? 1 : 0)),
+	fDrawingEngine->FillRect(BRect(tabRect.left + line, tabRect.top + line,
+		tabRect.left + 2 * line - 1, tabBotton - (leftTitled ? line : 0)),
 		colors[COLOR_TAB_BEVEL]);
-	fDrawingEngine->StrokeLine(BPoint(tabRect.left + 1, tabRect.top + 1),
-		BPoint(tabRect.right - (tab->look == kLeftTitledWindowLook ? 0 : 1),
-			tabRect.top + 1),
+	fDrawingEngine->FillRect(BRect(tabRect.left + line, tabRect.top + line,
+		tabRect.right - (leftTitled ? 0 : line), tabRect.top + 2 * line - 1),
 		colors[COLOR_TAB_BEVEL]);
 
-	if (tab->look != kLeftTitledWindowLook) {
-		fDrawingEngine->StrokeLine(BPoint(tabRect.right - 1, tabRect.top + 2),
-			BPoint(tabRect.right - 1, tabBotton),
+	if (!leftTitled) {
+		fDrawingEngine->FillRect(BRect(tabRect.right - 2 * line + 1,
+			tabRect.top + 2 * line, tabRect.right - line, tabBotton),
 			colors[COLOR_TAB_SHADOW]);
 	} else {
-		fDrawingEngine->StrokeLine(
-			BPoint(tabRect.left + 2, tabRect.bottom - 1),
-			BPoint(tabRect.right, tabRect.bottom - 1),
-			colors[COLOR_TAB_SHADOW]);
+		fDrawingEngine->FillRect(BRect(tabRect.left + 2 * line,
+			tabRect.bottom - 2 * line + 1, tabRect.right,
+			tabRect.bottom - line), colors[COLOR_TAB_SHADOW]);
 	}
 
 	// fill
@@ -621,14 +676,16 @@ DefaultDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 	gradient.AddColor(colors[COLOR_TAB_LIGHT], 0);
 	gradient.AddColor(colors[COLOR_TAB], 255);
 
-	if (tab->look != kLeftTitledWindowLook) {
+	if (!leftTitled) {
 		gradient.SetEnd(tabRect.LeftBottom());
-		fDrawingEngine->FillRect(BRect(tabRect.left + 2, tabRect.top + 2,
-			tabRect.right - 2, tabBotton), gradient);
+		fDrawingEngine->FillRect(BRect(tabRect.left + 2 * line,
+			tabRect.top + 2 * line, tabRect.right - 2 * line, tabBotton),
+			gradient);
 	} else {
 		gradient.SetEnd(tabRect.RightTop());
-		fDrawingEngine->FillRect(BRect(tabRect.left + 2, tabRect.top + 2,
-			tabRect.right, tabRect.bottom - 2), gradient);
+		fDrawingEngine->FillRect(BRect(tabRect.left + 2 * line,
+			tabRect.top + 2 * line, tabRect.right,
+			tabRect.bottom - 2 * line), gradient);
 	}
 
 	// The compositor cuts off the corners, the border follows them.
@@ -680,20 +737,13 @@ DefaultDecorator::_DrawTitle(Decorator::Tab* _tab, BRect rect)
 	fDrawingEngine->SetFont(fDrawState.Font());
 
 	// figure out position of text
-	font_height fontHeight;
-	fDrawState.Font().GetHeight(fontHeight);
-
 	BPoint titlePos;
 	if (tab->look != kLeftTitledWindowLook) {
 		titlePos.x = closeRect.IsValid() ? closeRect.right + tab->textOffset
 			: tabRect.left + tab->textOffset;
-		titlePos.y = floorf(((tabRect.top + 2.0) + tabRect.bottom
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.y = _TitleBaseline(tabRect.top, tabRect.bottom);
 	} else {
-		titlePos.x = floorf(((tabRect.left + 2.0) + tabRect.right
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+		titlePos.x = _TitleBaseline(tabRect.left, tabRect.right);
 		titlePos.y = zoomRect.IsValid() ? zoomRect.top - tab->textOffset
 			: tabRect.bottom - tab->textOffset;
 	}
@@ -812,8 +862,11 @@ DefaultDecorator::_DrawBlendedRect(DrawingEngine* engine, const BRect rect,
 		endColor = colors[COLOR_BUTTON];
 	}
 
+	// the outline is a pixel wide at 100%, scaled
+	const float outline = std::max(1.0f, roundf(gUIScale));
+
 	// fill
-	BRect fillRect(rect.InsetByCopy(1.0f, 1.0f));
+	BRect fillRect(rect.InsetByCopy(outline, outline));
 
 	BGradientLinear gradient;
 	gradient.SetStart(fillRect.LeftTop());
@@ -824,7 +877,12 @@ DefaultDecorator::_DrawBlendedRect(DrawingEngine* engine, const BRect rect,
 	engine->FillRect(fillRect, gradient);
 
 	// outline
-	engine->StrokeRect(rect, tint_color(colors[COLOR_BUTTON], B_DARKEN_2_TINT));
+	BRect outlineRect(rect);
+	for (int32 i = 0; i < outline; i++) {
+		engine->StrokeRect(outlineRect,
+			tint_color(colors[COLOR_BUTTON], B_DARKEN_2_TINT));
+		outlineRect.InsetBy(1, 1);
+	}
 }
 
 
@@ -838,6 +896,7 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 		bool				down;
 		int32				width;
 		int32				height;
+		float				scale;
 		rgb_color			baseColor;
 		rgb_color			lightColor;
 		UtilityBitmap*		bitmap;
@@ -858,6 +917,7 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 	while (current) {
 		if (current->item == item && current->down == down
 			&& current->width == width && current->height == height
+			&& current->scale == gUIScale
 			&& current->baseColor == colors[COLOR_BUTTON]
 			&& current->lightColor == colors[COLOR_BUTTON_LIGHT]) {
 			return current->bitmap;
@@ -890,13 +950,15 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 			sBitmapDrawingEngine->FillRect(rect, B_TRANSPARENT_COLOR);
 				// init the background
 
-			float inset = floorf(width / 4.0);
+			// the insets at 100%, scaled
+			const float width100 = roundf(width / gUIScale);
+			float inset = roundf(floorf(width100 / 4.0) * gUIScale);
 			BRect zoomRect(rect);
 			zoomRect.left += inset;
 			zoomRect.top += inset;
 			_DrawBlendedRect(sBitmapDrawingEngine, zoomRect, down, colors);
 
-			inset = floorf(width / 2.1);
+			inset = roundf(floorf(width100 / 2.1) * gUIScale);
 			zoomRect = rect;
 			zoomRect.right -= inset;
 			zoomRect.bottom -= inset;
@@ -924,6 +986,7 @@ DefaultDecorator::_GetBitmapForButton(Decorator::Tab* tab, Component item,
 	entry->down = down;
 	entry->width = width;
 	entry->height = height;
+	entry->scale = gUIScale;
 	entry->bitmap = bitmap;
 	entry->baseColor = colors[COLOR_BUTTON];
 	entry->lightColor = colors[COLOR_BUTTON_LIGHT];

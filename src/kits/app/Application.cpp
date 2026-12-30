@@ -21,6 +21,7 @@
 
 #include <Alert.h>
 #include <AppFileInfo.h>
+#include <ControlLook.h>
 #include <Cursor.h>
 #include <Debug.h>
 #include <Entry.h>
@@ -434,6 +435,10 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 		// we are pre-registered => the app info has been filled in
 		// Check whether we need to replace the looper port with a port
 		// created by the roster.
+		// (IsAppRegistered() says we are pre-registered only if that port
+		// still exists and is ours: exec() deletes a team's ports, so an app
+		// exec()ed by a launched script registers as if it was not
+		// pre-registered.)
 		if (appInfo.port >= 0 && appInfo.port != fMsgPort) {
 			delete_port(fMsgPort);
 			fMsgPort = appInfo.port;
@@ -509,6 +514,7 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	PostMessage(B_READY_TO_RUN, this);
 #endif	// ifndef RUN_WITHOUT_REGISTRAR
 
+	bool guiFailed = false;
 	if (fInitError == B_OK) {
 		// TODO: Not completely sure about the order, but this should be close.
 
@@ -526,8 +532,10 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 
 #ifndef RUN_WITHOUT_APP_SERVER
 		// app server connection and IK initialization
-		if (initGUI)
+		if (initGUI) {
 			fInitError = _InitGUIContext();
+			guiFailed = fInitError != B_OK;
+		}
 #endif	// RUN_WITHOUT_APP_SERVER
 	}
 
@@ -535,9 +543,18 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 	// has been supplied.
 	if (_error != NULL) {
 		*_error = fInitError;
+	} else if (fInitError == B_ALREADY_RUNNING) {
+		// A second instance of a single launch application: its arguments
+		// went to the running one, so this is not a failure.
+		exit(0);
 	} else if (fInitError != B_OK) {
 		DBG(OUT("BApplication::InitData() failed: %s\n", strerror(fInitError)));
-		exit(0);
+		fprintf(stderr, "%s: %s: %s\n",
+			__libc_argc > 0 ? __libc_argv[0] : "BApplication",
+			guiFailed ? "could not connect to the app_server"
+				: "could not initialize the application",
+			strerror(fInitError));
+		exit(1);
 	}
 DBG(OUT("BApplication::InitData() done\n"));
 }
@@ -1092,9 +1109,24 @@ BApplication::DispatchMessage(BMessage* message, BHandler* handler)
 				break;
 			// fall through
 		case B_FONTS_UPDATED:
-			if (message->what == B_FONTS_UPDATED
-				&& !BPrivate::update_system_fonts()) {
-				break;
+			if (message->what == B_FONTS_UPDATED) {
+				float oldScale = ui_scale();
+				float oldItemSpacing = be_control_look != NULL
+					? be_control_look->DefaultItemSpacing() : 0;
+				if (!BPrivate::update_system_fonts())
+					break;
+				// the windows grow or shrink with the scale
+				if (ui_scale() != oldScale) {
+					message->AddFloat("be:ui scale ratio",
+						ui_scale() / oldScale);
+					// for the layout spacing, see BView::_FontsUpdated()
+					if (be_control_look != NULL) {
+						message->AddFloat("be:old item spacing",
+							oldItemSpacing);
+						message->AddFloat("be:item spacing",
+							be_control_look->DefaultItemSpacing());
+					}
+				}
 			}
 			// fall through
 		case B_COLORS_UPDATED:

@@ -81,6 +81,9 @@ DatabaseLocation* default_database_location();
 status_t get_icon_data(const BBitmap* icon, icon_size size, void** data,
 	int32* dataSize);
 
+// Whether a type may be used as a path in the database
+bool is_valid_type(const char* type);
+
 
 } // namespace Mime
 } // namespace Storage

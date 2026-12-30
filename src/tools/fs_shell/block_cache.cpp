@@ -1532,6 +1532,20 @@ fssh_block_cache_create(int fd, fssh_off_t numBlocks, fssh_size_t blockSize, boo
 	return cache;
 }
 
+fssh_status_t
+fssh_block_cache_set_num_blocks(void* _cache, fssh_off_t numBlocks)
+{
+	block_cache* cache = (block_cache*)_cache;
+
+	MutexLocker locker(&cache->lock);
+	if (numBlocks < cache->max_blocks)
+		return FSSH_B_BAD_VALUE;
+
+	cache->max_blocks = numBlocks;
+	return FSSH_B_OK;
+}
+
+
 
 fssh_status_t
 fssh_block_cache_sync(void* _cache)

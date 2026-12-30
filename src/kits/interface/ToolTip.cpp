@@ -158,8 +158,12 @@ BTextToolTip::BTextToolTip(const char* text)
 
 
 BTextToolTip::BTextToolTip(BMessage* archive)
+	:
+	BToolTip(archive)
 {
-	// TODO!
+	// Archive() does not add the text yet, but the text view is needed:
+	// View(), Text(), SetText() and the destructor use it.
+	_InitData(NULL);
 }
 
 

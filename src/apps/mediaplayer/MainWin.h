@@ -101,6 +101,7 @@ private:
 			void				_MouseUp(BMessage* message);
 			void				_ShowContextMenu(const BPoint& screenPoint);
 			bool				_KeyDown(BMessage* message);
+			bool				_MediaKeyDown(BMessage* message);
 
 			void				_ToggleFullscreen();
 			void				_ToggleAlwaysOnTop();

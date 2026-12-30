@@ -458,10 +458,11 @@ BBitmap::Archive(BMessage* data, bool deep) const
 		if ((fFlags & B_BITMAP_ACCEPTS_VIEWS) != 0) {
 			BMessage views;
 			for (int32 i = 0; i < CountChildren(); i++) {
-				if (ChildAt(i)->Archive(&views, deep))
+				ret = ChildAt(i)->Archive(&views, deep);
+				if (ret == B_OK)
 					ret = data->AddMessage("_views", &views);
 				views.MakeEmpty();
-				if (ret < B_OK)
+				if (ret != B_OK)
 					break;
 			}
 		}
@@ -496,6 +497,33 @@ bool
 BBitmap::IsValid() const
 {
 	return InitCheck() == B_OK;
+}
+
+
+/*!	Returns the client's address of an overlay buffer: a clone of the
+	buffer's area when app_server gives one, as the buffer address in the
+	client data is only valid in app_server.
+*/
+static uint8*
+overlay_bits(overlay_client_data* data)
+{
+	if (data->buffer == NULL || data->area < 0)
+		return data->buffer;
+
+	if (data->client_source != data->area) {
+		if (data->client_area >= 0)
+			delete_area(data->client_area);
+		// cloneable: media nodes pass it on as a buffer (VideoConsumer)
+		data->client_area = clone_area("overlay bitmap",
+			(void**)&data->client_base, B_ANY_ADDRESS,
+			B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA, data->area);
+		if (data->client_area < 0) {
+			data->client_source = -1;
+			return NULL;
+		}
+		data->client_source = data->area;
+	}
+	return data->client_base + data->offset;
 }
 
 
@@ -573,7 +601,7 @@ BBitmap::Bits() const
 
 	if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
 		overlay_client_data* data = (overlay_client_data*)fBasePointer;
-		return data->buffer;
+		return overlay_bits(data);
 	}
 
 	return (void*)fBasePointer;
@@ -1088,6 +1116,12 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 		else if (bytesPerRow < bpr)
 // NOTE: How does R5 behave?
 			error = B_BAD_VALUE;
+		else if ((int64)bytesPerRow * (bounds.IntegerHeight() + 1) > INT_MAX) {
+			// The size below is computed in int32 and would wrap around (the
+			// app_server refuses such bitmaps too); bytesPerRow can come
+			// from an archive of another team.
+			error = B_BAD_VALUE;
+		}
 	}
 	// allocate the bitmap buffer
 	if (error == B_OK) {
@@ -1266,6 +1300,13 @@ BBitmap::_CleanUp()
 	if ((fFlags & B_BITMAP_NO_SERVER_LINK) != 0) {
 		free(fBasePointer);
 	} else if (fServerToken != -1) {
+		if ((fFlags & B_BITMAP_WILL_OVERLAY) != 0) {
+			overlay_client_data* data = (overlay_client_data*)fBasePointer;
+			if (data->client_area >= 0)
+				delete_area(data->client_area);
+			data->client_area = -1;
+		}
+
 		BPrivate::AppServerLink link;
 		// AS_DELETE_BITMAP:
 		// Attached Data:

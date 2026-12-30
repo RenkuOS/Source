@@ -32,6 +32,7 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "JPEGTranslator.h"
 
+#include <stdint.h>
 #include <syslog.h>
 
 #include <Alignment.h>
@@ -1088,19 +1089,22 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 	// It will point to proper function if needed
 	void (*converter)(uchar* inScanLine, uchar* outScanLine,
 		int32 inRowBytes, int32 xStep) = convert_from_24_to_32;
+	// The number of components per pixel the converter reads
+	int inColorComponents = 3;
 
 	// If color space isn't rgb
 	if (cinfo.out_color_space != JCS_RGB) {
 		switch (cinfo.out_color_space) {
 			case JCS_UNKNOWN:		/* error/unspecified */
 				syslog(LOG_ERR, "From Type: Jpeg uses unknown color type\n");
-				break;
+				return Error((j_common_ptr)&cinfo, B_NO_TRANSLATOR);
 			case JCS_GRAYSCALE:		/* monochrome */
 				// Check if user wants to read only as RGB32 or not
 				if (!fSettings->SetGetBool(JPEG_SET_ALWAYS_RGB32, NULL)) {
 					// Grayscale
 					outColorSpace = B_GRAY8;
 					outColorComponents = 1;
+					inColorComponents = 1;
 					converter = translate_8;
 				} else {
 					// RGB
@@ -1123,16 +1127,47 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 					converter = convert_from_CMYK_to_32_photoshop;
 				else
 					converter = convert_from_CMYK_to_32;
+				inColorComponents = 4;
 				break;
 			default:
 				syslog(LOG_ERR,
 						"From Type: Jpeg uses hmm... i don't know really :(\n");
+				return Error((j_common_ptr)&cinfo, B_NO_TRANSLATOR);
+		}
+	}
+
+	// If the caller cannot take a bitmap of more than "bitmap:maxPixels"
+	// pixels, decode a reduced image (libjpeg scales by M/8), and report the
+	// size of the full image in "bitmap:fullWidth" and "bitmap:fullHeight".
+	bool reduced = false;
+	int64 maxPixels;
+	if (ioExtension != NULL
+		&& ioExtension->FindInt64("bitmap:maxPixels", &maxPixels) == B_OK
+		&& maxPixels > 0
+		&& (int64)cinfo.image_width * cinfo.image_height > maxPixels) {
+		cinfo.scale_denom = 8;
+		for (cinfo.scale_num = 7; cinfo.scale_num > 1; cinfo.scale_num--) {
+			jpeg_calc_output_dimensions(&cinfo);
+			if ((int64)cinfo.output_width * cinfo.output_height <= maxPixels)
 				break;
 		}
+		reduced = true;
 	}
 
 	// Initialize decompression
 	jpeg_start_decompress(&cinfo);
+
+	// The converter must get the number of components it expects, or it
+	// would write more pixels than a row holds.
+	if (cinfo.output_components != inColorComponents)
+		return Error((j_common_ptr)&cinfo, B_NO_TRANSLATOR);
+
+	// The whole image must fit into the int32 sizes used below.
+	uint64 imageSize = (uint64)cinfo.output_width * cinfo.output_height
+		* outColorComponents;
+	if (cinfo.output_width == 0 || cinfo.output_height == 0
+		|| imageSize > INT32_MAX)
+		return Error((j_common_ptr)&cinfo, B_NO_TRANSLATOR);
 
 	// retrieve orientation from settings/EXIF
 	int32 orientation;
@@ -1147,6 +1182,15 @@ JPEGTranslator::Decompress(BPositionIO* in, BPositionIO* out,
 
 	int32 outputWidth = orientation > 4 ? cinfo.output_height : cinfo.output_width;
 	int32 outputHeight = orientation > 4 ? cinfo.output_width : cinfo.output_height;
+
+	if (reduced) {
+		ioExtension->RemoveName("bitmap:fullWidth");
+		ioExtension->RemoveName("bitmap:fullHeight");
+		ioExtension->AddInt32("bitmap:fullWidth",
+			orientation > 4 ? cinfo.image_height : cinfo.image_width);
+		ioExtension->AddInt32("bitmap:fullHeight",
+			orientation > 4 ? cinfo.image_width : cinfo.image_height);
+	}
 
 	int32 destOffset = dest_index(outputWidth, outputHeight,
 		0, 0, orientation) * outColorComponents;
@@ -1168,8 +1212,12 @@ printf("destOffset = %ld, xStep = %ld, yStep = %ld, input: %ld x %ld, output: %l
 	// Bytes count in one line of image (scanline)
 	int32 inRowBytes = cinfo.output_width * cinfo.output_components;
 	int32 rowBytes = (bounds.IntegerWidth() + 1) * outColorComponents;
-	int32 dataSize = cinfo.output_width * cinfo.output_height
-		* outColorComponents;
+	uint64 fullDataSize = (uint64)rowBytes * (bounds.IntegerHeight() + 1);
+	if (fullDataSize > INT32_MAX) {
+		// the offsets into the image below are int32
+		return Error((j_common_ptr)&cinfo, B_NO_MEMORY);
+	}
+	ssize_t dataSize = (ssize_t)fullDataSize;
 
 	// Fill out the B_TRANSLATOR_BITMAP's header
 	TranslatorBitmap header;

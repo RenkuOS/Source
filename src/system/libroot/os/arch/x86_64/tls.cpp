@@ -67,9 +67,18 @@ tls_set(int32 index, void* value)
 }
 
 
-extern "C" void*
+// GCC can call this with the stack 8 bytes off the ABI's 16-byte alignment:
+// it may put the call between the pushes of another call's stack arguments.
+// So realign it here: runtime_loader allocates a thread's first TLS block
+// with SSE stores that fault on a misaligned stack.
+extern "C" __attribute__((force_align_arg_pointer)) void*
 __tls_get_addr(tls_index* ti)
 {
+	void* address = __rld_get_tls_address_fast(
+		get_tls(), ti->module, ti->offset);
+	if (address != NULL)
+		return address;
+
 	return __gRuntimeLoader->get_tls_address(ti->module, ti->offset);
 }
 

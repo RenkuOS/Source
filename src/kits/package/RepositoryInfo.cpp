@@ -11,6 +11,7 @@
 #include <package/RepositoryInfo.h>
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <new>
 
@@ -24,6 +25,30 @@
 
 
 namespace BPackageKit {
+
+
+// The name, identifier and base URL come from a downloaded repository info.
+// They end up as lines in a settings file, and the name is also used as a
+// file name, so they must not contain control characters.
+static bool
+contains_control_characters(const char* string)
+{
+	for (; *string != '\0'; string++) {
+		uint8 c = (uint8)*string;
+		if (c < 0x20 || c == 0x7f)
+			return true;
+	}
+	return false;
+}
+
+
+static bool
+is_valid_repository_name(const char* name)
+{
+	return name[0] != '\0' && strcmp(name, ".") != 0
+		&& strcmp(name, "..") != 0 && strchr(name, '/') == NULL
+		&& !contains_control_characters(name);
+}
 
 
 const uint8 BRepositoryInfo::kDefaultPriority	= 50;
@@ -295,12 +320,18 @@ BRepositoryInfo::_SetTo(const BMessage* data)
 		return result;
 	if ((result = data->FindUInt8(kPriorityField, &fPriority)) != B_OK)
 		return result;
-	if ((result = data->FindUInt8(
-			kArchitectureField, (uint8*)&fArchitecture)) != B_OK) {
+	uint8 architecture;
+	if ((result = data->FindUInt8(kArchitectureField, &architecture)) != B_OK)
 		return result;
-	}
-	if (fArchitecture == B_PACKAGE_ARCHITECTURE_ANY)
+	if (architecture == B_PACKAGE_ARCHITECTURE_ANY
+		|| architecture >= B_PACKAGE_ARCHITECTURE_ENUM_COUNT) {
 		return B_BAD_DATA;
+	}
+	fArchitecture = (BPackageArchitecture)architecture;
+	if (!is_valid_repository_name(fName.String())
+		|| contains_control_characters(fIdentifier.String())) {
+		return B_BAD_DATA;
+	}
 
 	// this field is optional because earlier versions did not support this
 	// field.
@@ -318,6 +349,8 @@ BRepositoryInfo::_SetTo(const BMessage* data)
 		default:
 			return baseUrlResult;
 	}
+	if (contains_control_characters(fBaseURL.String()))
+		return B_BAD_DATA;
 
 	const char* licenseName;
 	const char* licenseText;
@@ -388,6 +421,12 @@ BRepositoryInfo::_SetTo(const BEntry& entry)
 		|| summary == NULL || *summary == '\0'
 		|| priorityString == NULL || *priorityString == '\0'
 		|| architectureString == NULL || *architectureString == '\0') {
+		return B_BAD_DATA;
+	}
+
+	if (!is_valid_repository_name(name)
+		|| contains_control_characters(identifier)
+		|| (baseUrl != NULL && contains_control_characters(baseUrl))) {
 		return B_BAD_DATA;
 	}
 

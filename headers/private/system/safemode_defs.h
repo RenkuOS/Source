@@ -10,6 +10,7 @@
 #define B_SAFEMODE_256_TB_MEMORY_LIMIT		"256tb_memory_limit"
 #define B_SAFEMODE_DISABLE_USER_ADD_ONS		"disable_user_addons"
 #define B_SAFEMODE_FAIL_SAFE_VIDEO_MODE		"fail_safe_video_mode"
+#define B_SAFEMODE_LOAD_ALL_FILE_SYSTEMS	"load_all_file_systems"
 
 #define B_SAFEMODE_DISABLE_ACPI				"disable_acpi"
 #define B_SAFEMODE_DISABLE_APIC				"disable_apic"

@@ -27,7 +27,8 @@ class EventStream {
 
 		virtual bool SupportsCursorThread() const;
 
-		virtual void UpdateScreenBounds(BRect bounds, int32 rotation) = 0;
+		virtual void UpdateScreenBounds(BRect bounds, int32 rotation,
+			bool internalPanelOn) = 0;
 
 		virtual bool GetNextEvent(BMessage** _event) = 0;
 		virtual status_t GetNextCursorPosition(BPoint& where,
@@ -53,7 +54,8 @@ class InputServerStream : public EventStream {
 
 		virtual bool SupportsCursorThread() const { return fCursorSemaphore >= B_OK; }
 
-		virtual void UpdateScreenBounds(BRect bounds, int32 rotation);
+		virtual void UpdateScreenBounds(BRect bounds, int32 rotation,
+			bool internalPanelOn);
 
 		virtual bool GetNextEvent(BMessage** _event);
 		virtual status_t GetNextCursorPosition(BPoint& where,

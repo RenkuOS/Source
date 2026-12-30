@@ -6,6 +6,7 @@
 
 #include "DirectoryIterator.h"
 
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -76,9 +77,14 @@ DirectoryIterator::GetNext(char* name, size_t* _nameLength, ino_t* _id)
 		fOffset += direct.reclen;
 
 		if (direct.next_ino > 0) {
+			// the name must have been read completely; it does not need
+			// to be null terminated
+			if (direct.namlen > size - offsetof(dir, name))
+				return B_BAD_DATA;
 			if ((size_t) (direct.namlen + 1) > *_nameLength)
 				return B_BUFFER_OVERFLOW;
-			strlcpy(name, direct.name, direct.namlen + 1);
+			memcpy(name, direct.name, direct.namlen);
+			name[direct.namlen] = '\0';
 			*_id = direct.next_ino;
 			*_nameLength = direct.namlen;
 			return B_OK;
