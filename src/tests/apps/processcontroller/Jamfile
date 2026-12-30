@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests apps processcontroller ;
+
+SubDirHdrs $(HAIKU_TOP) src apps processcontroller ;
+
+SimpleTest BarDrawStateTest : BarDrawStateTest.cpp ;
