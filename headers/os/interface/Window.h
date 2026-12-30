@@ -346,6 +346,8 @@ private:
 			void				SetIsFilePanel(bool yes);
 			bool				IsFilePanel() const;
 
+			void				_CreateServerWindow(uint32 workspace,
+									int32 bitmapToken = -1);
 			void				_CreateTopView();
 			void				_AdoptResize();
 			void				_SetFocus(BView* focusView,

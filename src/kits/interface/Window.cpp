@@ -819,48 +819,7 @@ BWindow::MessageReceived(BMessage* message)
 		if (message->what == kMsgAppServerStarted
 			&& (fLink->SenderPort() < 0
 				|| get_team_info(fLink->TargetTeam(), &serverInfo) != B_OK)) {
-			BPrivate::AppServerLink lockLink;
-				// we're talking to the server application using our own
-				// communication channel (fLink) - we better make sure no one
-				// interferes by locking that channel (which AppServerLink does
-				// implicitly)
-
-			fLink->SetSenderPort(lockLink.SenderPort());
-			fLink->SetTargetTeam(lockLink.TargetTeam());
-
-			fLink->StartMessage(AS_CREATE_WINDOW);
-
-			fLink->Attach<BRect>(fFrame);
-			fLink->Attach<uint32>((uint32)fLook);
-			fLink->Attach<uint32>((uint32)fFeel);
-			fLink->Attach<uint32>(fFlags);
-			fLink->Attach<uint32>(0);
-			fLink->Attach<int32>(_get_object_token_(this));
-			fLink->Attach<port_id>(fLink->ReceiverPort());
-			fLink->Attach<port_id>(fMsgPort);
-			fLink->AttachString(fTitle);
-
-			port_id sendPort;
-			int32 code;
-			if (fLink->FlushWithReply(code) == B_OK
-				&& code == B_OK
-				&& fLink->Read<port_id>(&sendPort) == B_OK) {
-				// read the frame size and its limits that were really
-				// enforced on the server side
-
-				fLink->Read<BRect>(&fFrame);
-				fLink->Read<float>(&fMinWidth);
-				fLink->Read<float>(&fMaxWidth);
-				fLink->Read<float>(&fMinHeight);
-				fLink->Read<float>(&fMaxHeight);
-
-				fMaxZoomWidth = fMaxWidth;
-				fMaxZoomHeight = fMaxHeight;
-			} else
-				sendPort = -1;
-
-			// Redirect our link to the new window connection
-			fLink->SetSenderPort(sendPort);
+			_CreateServerWindow(0);
 
 			// connect all views to the server again
 			fTopView->_CreateSelf();
@@ -3062,7 +3021,7 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 	fLastViewToken = B_NULL_TOKEN;
 
 	// TODO: other initializations!
-	fOffscreen = false;
+	fOffscreen = bitmapToken >= 0;
 
 	// Create the server-side window
 
@@ -3085,61 +3044,70 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 		return;
 	}
 
-	{
-		BPrivate::AppServerLink lockLink;
-			// we're talking to the server application using our own
-			// communication channel (fLink) - we better make sure no one
-			// interferes by locking that channel (which AppServerLink does
-			// implicetly)
-
-		fLink->SetSenderPort(lockLink.SenderPort());
-		fLink->SetTargetTeam(lockLink.TargetTeam());
-
-		if (bitmapToken < 0) {
-			fLink->StartMessage(AS_CREATE_WINDOW);
-		} else {
-			fLink->StartMessage(AS_CREATE_OFFSCREEN_WINDOW);
-			fLink->Attach<int32>(bitmapToken);
-			fOffscreen = true;
-		}
-
-		fLink->Attach<BRect>(fFrame);
-		fLink->Attach<uint32>((uint32)fLook);
-		fLink->Attach<uint32>((uint32)fFeel);
-		fLink->Attach<uint32>(fFlags);
-		fLink->Attach<uint32>(workspace);
-		fLink->Attach<int32>(_get_object_token_(this));
-		fLink->Attach<port_id>(receivePort);
-		fLink->Attach<port_id>(fMsgPort);
-		fLink->AttachString(title);
-
-		port_id sendPort;
-		int32 code;
-		if (fLink->FlushWithReply(code) == B_OK
-			&& code == B_OK
-			&& fLink->Read<port_id>(&sendPort) == B_OK) {
-			// read the frame size and its limits that were really
-			// enforced on the server side
-
-			fLink->Read<BRect>(&fFrame);
-			fLink->Read<float>(&fMinWidth);
-			fLink->Read<float>(&fMaxWidth);
-			fLink->Read<float>(&fMinHeight);
-			fLink->Read<float>(&fMaxHeight);
-
-			fMaxZoomWidth = fMaxWidth;
-			fMaxZoomHeight = fMaxHeight;
-		} else
-			sendPort = -1;
-
-		// Redirect our link to the new window connection
-		fLink->SetSenderPort(sendPort);
-		STRACE(("Server says that our send port is %ld\n", sendPort));
-	}
+	_CreateServerWindow(workspace, bitmapToken);
 
 	STRACE(("Window locked?: %s\n", IsLocked() ? "True" : "False"));
 
 	_CreateTopView();
+}
+
+
+/*!	Creates the window in the app_server the application is connected to, and
+	redirects our link to it. Does not create the views. If it fails, the link
+	has no sender port.
+	\param workspace The workspaces of the window, 0 for the current one.
+	\param bitmapToken The server token of the bitmap of an offscreen window.
+*/
+void
+BWindow::_CreateServerWindow(uint32 workspace, int32 bitmapToken)
+{
+	BPrivate::AppServerLink lockLink;
+		// we're talking to the server application using our own
+		// communication channel (fLink) - we better make sure no one
+		// interferes by locking that channel (which AppServerLink does
+		// implicitly)
+
+	fLink->SetSenderPort(lockLink.SenderPort());
+	fLink->SetTargetTeam(lockLink.TargetTeam());
+
+	if (fOffscreen) {
+		fLink->StartMessage(AS_CREATE_OFFSCREEN_WINDOW);
+		fLink->Attach<int32>(bitmapToken);
+	} else
+		fLink->StartMessage(AS_CREATE_WINDOW);
+
+	fLink->Attach<BRect>(fFrame);
+	fLink->Attach<uint32>((uint32)fLook);
+	fLink->Attach<uint32>((uint32)fFeel);
+	fLink->Attach<uint32>(fFlags);
+	fLink->Attach<uint32>(workspace);
+	fLink->Attach<int32>(_get_object_token_(this));
+	fLink->Attach<port_id>(fLink->ReceiverPort());
+	fLink->Attach<port_id>(fMsgPort);
+	fLink->AttachString(fTitle);
+
+	port_id sendPort;
+	int32 code;
+	if (fLink->FlushWithReply(code) == B_OK
+		&& code == B_OK
+		&& fLink->Read<port_id>(&sendPort) == B_OK) {
+		// read the frame size and its limits that were really
+		// enforced on the server side
+
+		fLink->Read<BRect>(&fFrame);
+		fLink->Read<float>(&fMinWidth);
+		fLink->Read<float>(&fMaxWidth);
+		fLink->Read<float>(&fMinHeight);
+		fLink->Read<float>(&fMaxHeight);
+
+		fMaxZoomWidth = fMaxWidth;
+		fMaxZoomHeight = fMaxHeight;
+	} else
+		sendPort = -1;
+
+	// Redirect our link to the new window connection
+	fLink->SetSenderPort(sendPort);
+	STRACE(("Server says that our send port is %ld\n", sendPort));
 }
 
 

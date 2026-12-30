@@ -23,6 +23,9 @@
 	- \c bitmaps: threads create and delete bitmaps, while the main thread
 	  reconnects many others (order of the bitmap list lock and AppServerLink).
 	- \c pictures: the same for the list of pictures.
+	- \c offscreen: a thread draws into a bitmap that it made before the first
+	  restart, and checks the pixels. Nobody tells the hidden window of such a
+	  bitmap that app_server was restarted.
 	- \c loopers: many mostly idle windows reconnect, while the main thread
 	  reconnects bitmaps (order of the looper list lock and AppServerLink).
 	- \c mixed: all kinds of requests in several threads.
@@ -56,7 +59,7 @@
 
 
 static const char* kKinds[] = {"main", "window", "bitmaps", "pictures",
-	"loopers", "mixed"};
+	"offscreen", "loopers", "mixed"};
 static const int32 kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
 static const int32 kMaxSlots = 16;
 static const int32 kMaxRounds = 8;
@@ -208,6 +211,55 @@ picture_thread(void* _slot)
 }
 
 
+static bool
+has_color(const BBitmap& bitmap, int32 x, int32 y, rgb_color color)
+{
+	const uint8* pixel = (const uint8*)bitmap.Bits()
+		+ y * bitmap.BytesPerRow() + x * 4;
+	return pixel[0] == color.blue && pixel[1] == color.green
+		&& pixel[2] == color.red;
+}
+
+
+static status_t
+offscreen_thread(void* _slot)
+{
+	Slot* slot = (Slot*)_slot;
+	BRect bounds(0, 0, 15, 15);
+	BBitmap bitmap(bounds, B_RGB32, true);
+	BView* view = new BView(bounds, "canvas", B_FOLLOW_NONE, B_WILL_DRAW);
+	bitmap.AddChild(view);
+
+	// Set only once, so the view must still have it after a restart.
+	const rgb_color lowColor = make_color(10, 20, 30);
+	if (bitmap.Lock()) {
+		view->SetLowColor(lowColor);
+		bitmap.Unlock();
+	}
+
+	for (uint32 i = 1; true; i++) {
+		// Never the same twice, so that what an earlier request has drawn, or
+		// failed to draw, does not count.
+		const rgb_color color = make_color(i & 0xff, (i >> 8) & 0xff,
+			(i >> 16) & 0xff);
+		begin_request(slot);
+		bool success = bitmap.Lock();
+		if (success) {
+			view->SetHighColor(color);
+			view->FillRect(bounds);
+			view->FillRect(BRect(8, 0, 15, 15), B_SOLID_LOW);
+			view->Sync();
+			bitmap.Unlock();
+			success = has_color(bitmap, 0, 0, color)
+				&& has_color(bitmap, 15, 15, lowColor);
+		}
+		end_request(slot, success);
+		snooze(500);
+	}
+	return B_OK;
+}
+
+
 class TestWindow : public BWindow {
 public:
 	TestWindow(int32 index, bigtime_t pause)
@@ -331,6 +383,8 @@ run_child(const char* kind, area_id sharedArea, int32 index, team_id parent)
 	}
 	if (mixed || strcmp(kind, "pictures") == 0)
 		start_thread(picture_thread, "pictures");
+	if (strcmp(kind, "offscreen") == 0)
+		start_thread(offscreen_thread, "draw into old bitmap");
 	if (mixed)
 		start_thread(string_width_thread, "string widths");
 
