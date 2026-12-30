@@ -152,6 +152,14 @@ Node::Size() const
 }
 
 
+/*!	The size of the blocks of a device; 512 if it does not say. */
+uint32
+Node::BlockSize() const
+{
+	return 512;
+}
+
+
 ino_t
 Node::Inode() const
 {
@@ -165,6 +173,7 @@ Node::Stat(struct stat& stat)
 	stat.st_mode = Type();
 	stat.st_size = Size();
 	stat.st_ino = Inode();
+	stat.st_blksize = BlockSize();
 }
 
 

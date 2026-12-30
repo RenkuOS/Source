@@ -42,6 +42,7 @@ class Node : public DoublyLinkedListLinkImpl<Node> {
 		virtual status_t GetFileMap(struct file_map_run *runs, int32 *count);
 		virtual int32 Type() const;
 		virtual off_t Size() const;
+		virtual uint32 BlockSize() const;
 		virtual ino_t Inode() const;
 
 		void Stat(struct stat& stat);
