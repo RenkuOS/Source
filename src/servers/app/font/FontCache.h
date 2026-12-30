@@ -25,7 +25,7 @@ class FontCache : public MultiLocker {
 	static	FontCache*			Default();
 
 			FontCacheEntry*		FontCacheEntryFor(const ServerFont& font,
-									bool forceVector);
+									bool forceVector, bool forceGray);
 			void				Recycle(FontCacheEntry* entry);
 			void				RemoveEntriesFor(const FontStyle* style);
 

@@ -105,7 +105,8 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 								FontCacheEntry();
 	virtual						~FontCacheEntry();
 
-			bool				Init(const ServerFont& font, bool forceVector);
+			bool				Init(const ServerFont& font, bool forceVector,
+									bool forceGray);
 
 			bool				HasGlyphs(const char* utf8String,
 									ssize_t glyphCount) const;
@@ -127,7 +128,8 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 
 	static	void				GenerateSignature(char* signature,
 									size_t signatureSize,
-									const ServerFont& font, bool forceVector);
+									const ServerFont& font, bool forceVector,
+									bool forceGray);
 
 	// private to FontCache class:
 			int64				StyleUniqueID() const
@@ -143,7 +145,7 @@ class FontCacheEntry : public MultiLocker, public BReferenceable {
 			const FontCacheEntry& operator=(const FontCacheEntry&);
 
 	static	glyph_rendering		_RenderTypeFor(const ServerFont& font,
-									bool forceVector);
+									bool forceVector, bool forceGray);
 
 			class GlyphCachePool;
 
