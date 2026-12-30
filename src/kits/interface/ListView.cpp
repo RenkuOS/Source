@@ -1044,6 +1044,7 @@ BListView::RemoveItems(int32 index, int32 count)
 		fAnchorIndex = index;
 
 	fList.RemoveItems(index, count);
+	fScrollAnchorIndex = -1;
 	if (index < fList.CountItems())
 		_RecalcItemTops(index);
 
@@ -1202,6 +1203,7 @@ BListView::MakeEmpty()
 
 	_DeselectAll(-1, -1);
 	fList.MakeEmpty();
+	fScrollAnchorIndex = -1;
 
 	if (Window()) {
 		_FixupScrollBar();
@@ -2174,6 +2176,10 @@ BListView::_RescanSelection(int32 from, int32 to)
 void
 BListView::_RecalcItemTops(int32 start, int32 end)
 {
+	// The items have changed: the remembered top item may be gone, or
+	// another one may have its index.
+	fScrollAnchorIndex = -1;
+
 	int32 count = CountItems();
 	if ((start < 0) || (start >= count))
 		return;
