@@ -146,7 +146,6 @@ private:
 			void				_AssertPointer();
 
 			void				_ReconnectToAppServer();
-			void				_ReconnectWindow();
 
 private:
 			uint8*				fBasePointer;

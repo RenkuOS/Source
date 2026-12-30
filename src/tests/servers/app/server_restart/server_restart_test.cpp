@@ -26,6 +26,8 @@
 	- \c offscreen: a thread draws into a bitmap that it made before the first
 	  restart, and checks the pixels. Nobody tells the hidden window of such a
 	  bitmap that app_server was restarted.
+	- \c held: the same without BBitmap::Lock(): one thread locks the bitmap
+	  only once and keeps the lock, the other one uses BView::LockLooper().
 	- \c loopers: many mostly idle windows reconnect, while the main thread
 	  reconnects bitmaps (order of the looper list lock and AppServerLink).
 	- \c mixed: all kinds of requests in several threads.
@@ -59,7 +61,7 @@
 
 
 static const char* kKinds[] = {"main", "window", "bitmaps", "pictures",
-	"offscreen", "loopers", "mixed"};
+	"offscreen", "held", "loopers", "mixed"};
 static const int32 kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
 static const int32 kMaxSlots = 16;
 static const int32 kMaxRounds = 8;
@@ -221,20 +223,38 @@ has_color(const BBitmap& bitmap, int32 x, int32 y, rgb_color color)
 }
 
 
-static status_t
-offscreen_thread(void* _slot)
+enum lock_mode {
+	LOCK_BITMAP,
+	LOCK_BITMAP_ONCE,
+	LOCK_LOOPER
+};
+
+
+static void
+draw_into_old_bitmap(Slot* slot, lock_mode mode)
 {
-	Slot* slot = (Slot*)_slot;
 	BRect bounds(0, 0, 15, 15);
-	BBitmap bitmap(bounds, B_RGB32, true);
+	const BRect scaledFrame(16, 0, 47, 15);
+	BBitmap bitmap(bounds | scaledFrame, B_RGB32, true);
 	BView* view = new BView(bounds, "canvas", B_FOLLOW_NONE, B_WILL_DRAW);
 	bitmap.AddChild(view);
+	BView* scaledView = new BView(scaledFrame, "scaled", B_FOLLOW_NONE,
+		B_WILL_DRAW);
+	bitmap.AddChild(scaledView);
 
-	// Set only once, so the view must still have it after a restart.
+	// Set only once, so the view must still have it after a restart, below the
+	// state that is pushed nearly all the time.
 	const rgb_color lowColor = make_color(10, 20, 30);
+	const rgb_color pushedLowColor = make_color(200, 100, 50);
 	if (bitmap.Lock()) {
 		view->SetLowColor(lowColor);
-		bitmap.Unlock();
+		view->PushState();
+		view->SetLowColor(pushedLowColor);
+		scaledView->SetScale(4);
+		scaledView->PushState();
+		scaledView->SetOrigin(4, 0);
+		if (mode != LOCK_BITMAP_ONCE)
+			bitmap.Unlock();
 	}
 
 	for (uint32 i = 1; true; i++) {
@@ -243,19 +263,54 @@ offscreen_thread(void* _slot)
 		const rgb_color color = make_color(i & 0xff, (i >> 8) & 0xff,
 			(i >> 16) & 0xff);
 		begin_request(slot);
-		bool success = bitmap.Lock();
+		bool success = mode == LOCK_BITMAP ? bitmap.Lock()
+			: mode == LOCK_LOOPER ? view->LockLooper() : bitmap.IsLocked();
 		if (success) {
 			view->SetHighColor(color);
 			view->FillRect(bounds);
+			view->PopState();
 			view->FillRect(BRect(8, 0, 15, 15), B_SOLID_LOW);
+			view->PushState();
+			view->SetLowColor(pushedLowColor);
+			scaledView->SetHighColor(color);
+			scaledView->FillRect(BRect(-32, 0, 32, 32));
+			scaledView->FillRect(BRect(0, 0, 32, 32), B_SOLID_LOW);
 			view->Sync();
-			bitmap.Unlock();
+			if (mode != LOCK_BITMAP_ONCE)
+				view->UnlockLooper();
 			success = has_color(bitmap, 0, 0, color)
 				&& has_color(bitmap, 15, 15, lowColor);
+
+			// The origin is at 16 pixels, or at 4 without the scale.
+			success = success && has_color(bitmap, 16 + 8, 8, color)
+				&& has_color(bitmap, 16 + 24, 8, make_color(255, 255, 255));
 		}
 		end_request(slot, success);
 		snooze(500);
 	}
+}
+
+
+static status_t
+offscreen_thread(void* slot)
+{
+	draw_into_old_bitmap((Slot*)slot, LOCK_BITMAP);
+	return B_OK;
+}
+
+
+static status_t
+lock_once_thread(void* slot)
+{
+	draw_into_old_bitmap((Slot*)slot, LOCK_BITMAP_ONCE);
+	return B_OK;
+}
+
+
+static status_t
+lock_looper_thread(void* slot)
+{
+	draw_into_old_bitmap((Slot*)slot, LOCK_LOOPER);
 	return B_OK;
 }
 
@@ -385,6 +440,10 @@ run_child(const char* kind, area_id sharedArea, int32 index, team_id parent)
 		start_thread(picture_thread, "pictures");
 	if (strcmp(kind, "offscreen") == 0)
 		start_thread(offscreen_thread, "draw into old bitmap");
+	if (strcmp(kind, "held") == 0) {
+		start_thread(lock_once_thread, "lock bitmap once");
+		start_thread(lock_looper_thread, "lock looper of view");
+	}
 	if (mixed)
 		start_thread(string_width_thread, "string widths");
 

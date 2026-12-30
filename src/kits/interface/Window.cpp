@@ -25,6 +25,7 @@
 #include <ApplicationPrivate.h>
 #include <Autolock.h>
 #include <Bitmap.h>
+#include <BitmapPrivate.h>
 #include <Button.h>
 #include <Debug.h>
 #include <Deskbar.h>
@@ -3108,6 +3109,35 @@ BWindow::_CreateServerWindow(uint32 workspace, int32 bitmapToken)
 	// Redirect our link to the new window connection
 	fLink->SetSenderPort(sendPort);
 	STRACE(("Server says that our send port is %ld\n", sendPort));
+}
+
+
+/*!	Creates the off-screen window and its views again if app_server was
+	restarted. Nobody reads the messages of such a window, and its lock may be
+	held forever, so the thread that holds it does this before it uses fLink.
+	If it fails, the next call tries again.
+*/
+void
+BWindow::_ReconnectOffscreenWindow()
+{
+	// This is read without holding the AppServerLink, as every drawing call
+	// gets here. At worst, only the next one notices a reconnect.
+	if (be_app == NULL || (fLink->SenderPort() >= 0 && fLink->TargetTeam()
+			== BApplication::Private::ServerLink()->TargetTeam())) {
+		return;
+	}
+
+	{
+		// The token must be the one that belongs to this connection.
+		BPrivate::AppServerLink lockLink;
+		const int32 token = BBitmap::Private::ServerTokenFor(this);
+		if (token <= 0)
+			return;
+		_CreateServerWindow(0, token);
+	}
+
+	if (fLink->SenderPort() >= 0)
+		fTopView->_CreateSelf();
 }
 
 

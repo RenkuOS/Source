@@ -82,6 +82,22 @@ BBitmap::Private::ServerToken() const
 }
 
 
+/*!	Returns the server token of the bitmap that the off-screen \a window belongs
+	to, or -1. It is valid as long as the caller holds the AppServerLink.
+*/
+/*static*/ int32
+BBitmap::Private::ServerTokenFor(const BWindow* window)
+{
+	MutexLocker _(sBitmapListLock);
+	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
+		BBitmap* bitmap = sBitmapList.ItemAt(i);
+		if (bitmap->fWindow == window)
+			return bitmap->fServerToken;
+	}
+	return -1;
+}
+
+
 /*!	\brief Returns the number of bytes per row needed to store the actual
 		   bitmap data (not including any padding) given a color space and a
 		   row width.
@@ -993,11 +1009,7 @@ BBitmap::FindView(BPoint point) const
 bool
 BBitmap::Lock()
 {
-	if (fWindow == NULL || !fWindow->Lock())
-		return false;
-
-	_ReconnectWindow();
-	return true;
+	return fWindow != NULL ? fWindow->Lock() : false;
 }
 
 
@@ -1378,34 +1390,4 @@ BBitmap::_ReconnectToAppServer()
 
 		link.Read<area_id>(&fServerArea);
 	}
-}
-
-
-/*!	Creates the off-screen window again if app_server was restarted. Nobody
-	reads the messages of that window, so it is not told like others are, and
-	the application cannot wait for its lock, as that may be held forever.
-	The window must be locked. If this fails, the next Lock() tries again.
-*/
-void
-BBitmap::_ReconnectWindow()
-{
-	if (be_app == NULL)
-		return;
-
-	// To keep Lock() cheap, this is read without holding the AppServerLink. At
-	// worst we miss a reconnect that happens just now, like one after Lock().
-	BPrivate::PortLink* link = fWindow->fLink;
-	if (link->SenderPort() >= 0 && link->TargetTeam()
-			== BApplication::Private::ServerLink()->TargetTeam()) {
-		return;
-	}
-
-	{
-		// The token must be the one that belongs to this connection.
-		BPrivate::AppServerLink lockLink;
-		fWindow->_CreateServerWindow(0, fServerToken);
-	}
-
-	if (link->SenderPort() >= 0)
-		fWindow->fTopView->_CreateSelf();
 }
