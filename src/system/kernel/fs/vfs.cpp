@@ -8290,6 +8290,11 @@ err1:
 }
 
 
+// How long a forced unmount waits for the last users of the volume, after it
+// has closed their file descriptors.
+static const bigtime_t kForcedUnmountTimeout = 10 * 1000000LL;
+
+
 static status_t
 fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 {
@@ -8363,16 +8368,28 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 	WriteLocker vnodesWriteLocker(&sVnodeLock);
 
 	bool disconnectedDescriptors = false;
+	bigtime_t waitEnd = 0;
+	bool giveUp = false;
+	// When a device or its medium is gone, KPartition::UninitializeContents()
+	// takes the partition as unmounted, whatever we return. A volume that stays
+	// mounted could be mounted or initialized a second time then, so keep
+	// waiting for its last user.
+	const bool mayGiveUp = (flags & B_UNMOUNT_BUSY_PARTITION) == 0;
 
 	while (true) {
 		bool busy = false;
+		// tell what is in the way, but not with every try
+		const bool print = !disconnectedDescriptors || giveUp;
 
 		// cycle through the list of vnodes associated with this mount and
 		// make sure all of them are not busy or have refs on them
 		VnodeList::Iterator iterator = mount->vnodes.GetIterator();
 		while (struct vnode* vnode = iterator.Next()) {
 			if (vnode->IsBusy()) {
-				dprintf("fs_unmount(): inode %" B_PRIdINO " is busy\n", vnode->id);
+				if (print) {
+					dprintf("fs_unmount(): inode %" B_PRIdINO " is busy\n",
+						vnode->id);
+				}
 				busy = true;
 				break;
 			}
@@ -8388,7 +8405,10 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 				refCount--;
 
 			if (refCount != 0) {
-				dprintf("fs_unmount(): inode %" B_PRIdINO " is still referenced\n", vnode->id);
+				if (print) {
+					dprintf("fs_unmount(): inode %" B_PRIdINO " is still "
+						"referenced\n", vnode->id);
+				}
 				// there are still vnodes in use on this mount, so we cannot
 				// unmount yet
 				busy = true;
@@ -8403,11 +8423,23 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 			return B_BUSY;
 
 		if (disconnectedDescriptors) {
+			if (giveUp) {
+				// The volume is still used by something that is not a file
+				// descriptor: a running program from it, a mapped file, or
+				// a volume that is mounted in it. Let it be used again,
+				// instead of keeping everyone else from mounting anything.
+				// The descriptors stay closed, and processes that had their
+				// root or current directory on the volume stay moved to "/".
+				mount->unmounting = false;
+				return B_BUSY;
+			}
+
 			// wait a bit until the last access is finished, and then try again
 			vnodesWriteLocker.Unlock();
-			snooze(100000);
-			// TODO: if there is some kind of bug that prevents the ref counts
-			// from getting back to zero, this will fall into an endless loop...
+			status_t status = snooze_etc(100000, B_SYSTEM_TIMEBASE,
+				B_RELATIVE_TIMEOUT | (mayGiveUp ? B_KILL_CAN_INTERRUPT : 0));
+			giveUp = mayGiveUp
+				&& (status == B_INTERRUPTED || system_time() >= waitEnd);
 			vnodesWriteLocker.Lock();
 			continue;
 		}
@@ -8422,6 +8454,7 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 
 		disconnect_mount_or_vnode_fds(mount, NULL);
 		disconnectedDescriptors = true;
+		waitEnd = system_time() + kForcedUnmountTimeout;
 
 		vnodesWriteLocker.Lock();
 	}
