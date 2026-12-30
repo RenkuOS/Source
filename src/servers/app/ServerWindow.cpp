@@ -93,6 +93,10 @@ valid_count(int32 count, size_t elementSize)
 }
 
 
+// Leaves room to terminate a string and to round up the size of its buffer.
+static const int32 kMaxStringLength = INT32_MAX - 64;
+
+
 //#define TRACE_SERVER_WINDOW
 #ifdef TRACE_SERVER_WINDOW
 #	include <stdio.h>
@@ -3204,7 +3208,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		{
 			ViewDrawStringInfo info;
 			if (link.Read<ViewDrawStringInfo>(&info) != B_OK
-				|| info.stringLength <= 0) {
+				|| info.stringLength <= 0
+				|| info.stringLength > kMaxStringLength) {
 				break;
 			}
 
@@ -3242,8 +3247,10 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		case AS_DRAW_STRING_WITH_OFFSETS:
 		{
 			int32 stringLength;
-			if (link.Read<int32>(&stringLength) != B_OK || stringLength <= 0)
+			if (link.Read<int32>(&stringLength) != B_OK || stringLength <= 0
+				|| stringLength > kMaxStringLength) {
 				break;
+			}
 
 			int32 glyphCount;
 			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0
@@ -3991,8 +3998,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_DRAW_STRING_WITH_OFFSETS:
 		{
 			int32 stringLength;
-			if (link.Read<int32>(&stringLength) != B_OK || stringLength <= 0)
+			if (link.Read<int32>(&stringLength) != B_OK || stringLength <= 0
+				|| stringLength > kMaxStringLength) {
 				break;
+			}
 
 			int32 glyphCount;
 			if (link.Read<int32>(&glyphCount) != B_OK || glyphCount <= 0

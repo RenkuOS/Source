@@ -129,15 +129,14 @@ CursorManager::CreateCursor(team_id clientTeam, const uint8* cursorData)
 	if (!Lock())
 		return NULL;
 
-	ServerCursorReference cursor(_FindCursor(clientTeam, cursorData), false);
-
-	if (!cursor) {
-		cursor.SetTo(new (std::nothrow) ServerCursor(cursorData), true);
-		if (cursor) {
-			cursor->SetOwningTeam(clientTeam);
-			if (AddCursor(cursor) < B_OK)
-				cursor = NULL;
-		}
+	// Never an existing cursor with the same data: the client deletes each
+	// cursor it has created, which must not remove another one.
+	ServerCursorReference cursor(new (std::nothrow) ServerCursor(cursorData),
+		true);
+	if (cursor) {
+		cursor->SetOwningTeam(clientTeam);
+		if (AddCursor(cursor) < B_OK)
+			cursor = NULL;
 	}
 
 	Unlock();
@@ -522,22 +521,6 @@ CursorManager::_LoadCursor(ServerCursor*& cursorMember, const CursorSet& set,
 		AddCursor(cursor, id);
 		cursorMember = cursor;
 	}
-}
-
-
-ServerCursor*
-CursorManager::_FindCursor(team_id clientTeam, const uint8* cursorData)
-{
-	int32 count = fCursorList.CountItems();
-	for (int32 i = 0; i < count; i++) {
-		ServerCursor* cursor = (ServerCursor*)fCursorList.ItemAtFast(i);
-		if (cursor->OwningTeam() == clientTeam
-			&& cursor->CursorData()
-			&& memcmp(cursor->CursorData(), cursorData, 68) == 0) {
-			return cursor;
-		}
-	}
-	return NULL;
 }
 
 

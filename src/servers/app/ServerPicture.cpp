@@ -1320,8 +1320,9 @@ ServerPicture::DataLength() const
 status_t
 ServerPicture::ImportData(BPrivate::LinkReceiver& link)
 {
-	int32 size = 0;
-	link.Read<int32>(&size);
+	int32 size;
+	if (link.Read<int32>(&size) != B_OK || size <= 0)
+		return B_BAD_DATA;
 
 	off_t oldPosition = fData->Position();
 	fData->Seek(0, SEEK_SET);
