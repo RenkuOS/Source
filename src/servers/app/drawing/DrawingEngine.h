@@ -69,7 +69,6 @@ public:
 	// clipping for all drawing functions, passing a NULL region
 	// will remove any clipping (drawing allowed everywhere)
 	virtual	void			ConstrainClippingRegion(const BRegion* region);
-			void			ClippingRegionChanged();
 
 	virtual	void			SetDrawState(const DrawState* state,
 								int32 xOffset = 0, int32 yOffset = 0);
@@ -198,6 +197,9 @@ public:
 	// individual rects
 	virtual	BRect			CopyRect(BRect rect, int32 xOffset,
 								int32 yOffset) const;
+
+	// Last of the virtual methods, so that existing decorators still work.
+	virtual	void			ClippingRegionChanged(const BRegion* region);
 
 			void			SetRendererOffset(int32 offsetX, int32 offsetY);
 

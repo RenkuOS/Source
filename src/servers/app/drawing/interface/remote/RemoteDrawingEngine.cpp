@@ -100,6 +100,14 @@ RemoteDrawingEngine::ConstrainClippingRegion(const BRegion* region)
 
 
 void
+RemoteDrawingEngine::ClippingRegionChanged(const BRegion* region)
+{
+	// The client has a copy of the region, too.
+	ConstrainClippingRegion(region);
+}
+
+
+void
 RemoteDrawingEngine::SetDrawState(const DrawState* state, int32 xOffset,
 	int32 yOffset)
 {
