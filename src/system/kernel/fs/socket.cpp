@@ -127,12 +127,13 @@ prepare_userland_address_result(struct sockaddr*& userAddress,
 	// check parameters
 	if (_addressLength == NULL)
 		return B_BAD_VALUE;
+	// The length is copied back even if there is no address
+	if (!IS_USER_ADDRESS(_addressLength))
+		return B_BAD_ADDRESS;
 	if (userAddress == NULL) {
 		if (addressRequired)
 			return B_BAD_VALUE;
 	} else {
-		if (!IS_USER_ADDRESS(_addressLength))
-			return B_BAD_ADDRESS;
 		if (!IS_USER_ADDRESS(userAddress)) {
 			if (addressRequired)
 				return B_BAD_ADDRESS;
@@ -1014,6 +1015,8 @@ _user_accept(int socket, struct sockaddr *userAddress,
 	char address[MAX_SOCKET_ADDRESS_LENGTH] = {};
 	result = common_accept(socket,
 		userAddress != NULL ? (sockaddr*)address : NULL, &addressLength, flags, false);
+	if (result < 0)
+		return result;
 
 	// copy address size and address back to userland
 	if (copy_address_to_userland(address, addressLength, userAddress,
