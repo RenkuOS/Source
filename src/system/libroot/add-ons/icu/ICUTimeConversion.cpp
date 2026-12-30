@@ -284,7 +284,7 @@ ICUTimeConversion::_Mktime(const TimeZone* icuTimeZone,
 		return B_ERROR;
 	// UDate is milliseconds. Casting a negative value toward zero and then
 	// dividing truncates toward zero, which is one second late before 1970.
-	timeOut = (time_t)floor(timeInMillis / 1000.0);
+	timeOut = (time_t)(int64_t)floor(timeInMillis / 1000.0);
 
 	return _FillTmValues(icuTimeZone, &timeOut, inOutTm);
 }

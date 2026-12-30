@@ -34,6 +34,7 @@ expect_timegm(int year, int mon, int mday, int hour, int min, int sec,
 	time_t expected)
 {
 	struct tm tm;
+	time_t got;
 	memset(&tm, 0, sizeof(tm));
 	tm.tm_year = year - 1900;
 	tm.tm_mon = mon - 1;
@@ -42,8 +43,7 @@ expect_timegm(int year, int mon, int mday, int hour, int min, int sec,
 	tm.tm_min = min;
 	tm.tm_sec = sec;
 	tm.tm_isdst = 0;
-
-	time_t got = timegm(&tm);
+	got = timegm(&tm);
 	if (got != expected) {
 		char buf[160];
 		snprintf(buf, sizeof(buf),
@@ -62,6 +62,8 @@ static void
 round_trip(time_t value)
 {
 	struct tm tm;
+	time_t back;
+	struct tm copy;
 	if (gmtime_r(&value, &tm) == NULL) {
 		char buf[80];
 		snprintf(buf, sizeof(buf), "gmtime_r(%lld) failed", (long long)value);
@@ -69,8 +71,8 @@ round_trip(time_t value)
 		return;
 	}
 
-	struct tm copy = tm;
-	time_t back = timegm(&copy);
+	copy = tm;
+	back = timegm(&copy);
 	if (back != value) {
 		char buf[160];
 		snprintf(buf, sizeof(buf),
@@ -85,6 +87,15 @@ round_trip(time_t value)
 int
 main(void)
 {
+	const time_t samples[] = {
+		0, 1, -1, -2, -86400, 86400, -2208988800LL, -58060800LL,
+		68169600LL, 951825600LL, 1234567890, -1234567890
+	};
+	unsigned i;
+	int before;
+	struct tm tm;
+	time_t mk;
+
 	setenv("TZ", "GMT", 1);
 	tzset();
 
@@ -93,27 +104,28 @@ main(void)
 	expect_timegm(1969, 12, 31, 23, 59, 59, -1);
 	expect_timegm(1969, 12, 31, 23, 59, 58, -2);
 	expect_timegm(1969, 12, 31, 0, 0, 0, -86400);
-	expect_timegm(1900, 1, 1, 0, 0, 0, -2208988800LL);
+	if (sizeof(time_t) > 4)
+		expect_timegm(1900, 1, 1, 0, 0, 0, -2208988800LL);
 	/* 1900 is not a leap year; 1968, 1972 and 2000 are. */
 	expect_timegm(1968, 2, 29, 0, 0, 0, -58060800LL);
 	expect_timegm(1972, 2, 29, 0, 0, 0, 68169600LL);
 	expect_timegm(2000, 2, 29, 12, 0, 0, 951825600LL);
-	expect_timegm(1900, 3, 1, 0, 0, 0, -2203891200LL);
+	if (sizeof(time_t) > 4)
+		expect_timegm(1900, 3, 1, 0, 0, 0, -2203891200LL);
 
 	printf("round-trip:\n");
-	const time_t samples[] = {
-		0, 1, -1, -2, -86400, 86400, -2208988800LL, -58060800LL,
-		68169600LL, 951825600LL, 1234567890, -1234567890
-	};
-	int before = sFailures;
-	for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); i++)
+	before = sFailures;
+	for (i = 0; i < sizeof(samples) / sizeof(samples[0]); i++) {
+		/* 1900-01-01 does not fit a 32-bit time_t. */
+		if (sizeof(time_t) <= 4 && samples[i] < -2147483647 - 1)
+			continue;
 		round_trip(samples[i]);
+	}
 	if (sFailures == before)
 		printf("  %u samples ok\n",
 			(unsigned)(sizeof(samples) / sizeof(samples[0])));
 
 	printf("mktime GMT:\n");
-	struct tm tm;
 	memset(&tm, 0, sizeof(tm));
 	tm.tm_year = 69;
 	tm.tm_mon = 11;
@@ -122,7 +134,7 @@ main(void)
 	tm.tm_min = 59;
 	tm.tm_sec = 59;
 	tm.tm_isdst = 0;
-	time_t mk = mktime(&tm);
+	mk = mktime(&tm);
 	if (mk != -1) {
 		char buf[80];
 		snprintf(buf, sizeof(buf), "mktime(1969-12-31 23:59:59 GMT) = %lld, "
