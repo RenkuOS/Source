@@ -87,7 +87,7 @@ round_trip(time_t value)
 int
 main(void)
 {
-	const time_t samples[] = {
+	const long long samples[] = {
 		0, 1, -1, -2, -86400, 86400, -2208988800LL, -58060800LL,
 		68169600LL, 951825600LL, 1234567890, -1234567890
 	};
@@ -119,7 +119,7 @@ main(void)
 		/* 1900-01-01 does not fit a 32-bit time_t. */
 		if (sizeof(time_t) <= 4 && samples[i] < -2147483647 - 1)
 			continue;
-		round_trip(samples[i]);
+		round_trip((time_t)samples[i]);
 	}
 	if (sFailures == before)
 		printf("  %u samples ok\n",
