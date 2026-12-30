@@ -69,6 +69,7 @@ public:
 								{ return fScale; }
 		float				CombinedScale() const
 								{ return fCombinedScale; }
+		escapement_delta	ScaledDelta(const escapement_delta& delta) const;
 
 		void				SetTransform(BAffineTransform transform);
 		BAffineTransform	Transform() const

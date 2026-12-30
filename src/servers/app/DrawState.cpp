@@ -362,6 +362,18 @@ DrawState::SetScale(float scale)
 }
 
 
+/*!	Returns the \a delta to use with Font(), whose size is already scaled.
+*/
+escapement_delta
+DrawState::ScaledDelta(const escapement_delta& delta) const
+{
+	escapement_delta scaled = delta;
+	scaled.nonspace *= fCombinedScale;
+	scaled.space *= fCombinedScale;
+	return scaled;
+}
+
+
 void
 DrawState::SetTransform(BAffineTransform transform)
 {
@@ -568,7 +580,7 @@ DrawState::InverseTransform(SimpleTransform& transform) const
 {
 	transform.AddOffset(-fCombinedOrigin.x, -fCombinedOrigin.y);
 	if (fCombinedScale != 0.0)
-		transform.SetScale(1.0 / fCombinedScale);
+		transform.ScaleBy(1.0 / fCombinedScale);
 }
 
 

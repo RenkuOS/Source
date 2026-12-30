@@ -129,6 +129,7 @@ public:
 		specimen.SetScale(2.5);
 		specimen.Apply(&gradient);
 		CPPUNIT_ASSERT(gradient.Center() == BPoint(35.0, 70.0));
+		CPPUNIT_ASSERT(gradient.Radius() == 25.0);
 	}
 
 	void TransformGradientRadialFocus()
@@ -140,6 +141,7 @@ public:
 		specimen.Apply(&gradient);
 		CPPUNIT_ASSERT(gradient.Center() == BPoint(35.0, 70.0));
 		CPPUNIT_ASSERT(gradient.Focal()  == BPoint(85.0, 120.0));
+		CPPUNIT_ASSERT(gradient.Radius() == 25.0);
 	}
 
 	void TransformGradientDiamond()
