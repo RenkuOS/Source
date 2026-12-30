@@ -233,7 +233,7 @@ virtual	status_t						InitCheck();
 
 virtual	Device *						AllocateDevice(Hub *parent,
 											int8 hubAddress, uint8 hubPort,
-											usb_speed speed);
+											uint8 parentPort, usb_speed speed);
 virtual void							FreeDevice(Device *device);
 
 virtual	status_t						Start();

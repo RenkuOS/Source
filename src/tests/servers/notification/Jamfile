@@ -1,0 +1,9 @@
+SubDir HAIKU_TOP src tests servers notification ;
+
+UsePrivateHeaders app notification ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src servers notification ] ;
+
+SimpleTest NotificationHistoryTest :
+	NotificationHistoryTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+	;

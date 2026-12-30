@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src libs hevc ;
+
+# The HEVC decoder of hevc.js (https://github.com/lid-labs/hevc.js), used by
+# the HEIC translator. It is C++17, so it is not built for gcc 2.
+
+local sources =
+	bitstream_reader.cpp
+	nal_parser.cpp
+	picture.cpp
+	thread_pool.cpp
+	profile_tier_level.cpp
+	vps.cpp
+	sps.cpp
+	pps.cpp
+	slice_header.cpp
+	parameter_sets.cpp
+	cabac.cpp
+	syntax_elements.cpp
+	coding_tree.cpp
+	residual_coding.cpp
+	transform.cpp
+	intra_prediction.cpp
+	inter_prediction.cpp
+	interpolation.cpp
+	dpb.cpp
+	decoder.cpp
+	deblocking.cpp
+	sao.cpp
+	;
+
+local architectureObject ;
+for architectureObject in [ MultiArchSubDirSetup ] {
+	on $(architectureObject) {
+		SubDirHdrs $(SUBDIR) ;
+		SEARCH_SOURCE += [ FDirName $(SUBDIR) bitstream ] ;
+		SEARCH_SOURCE += [ FDirName $(SUBDIR) common ] ;
+		SEARCH_SOURCE += [ FDirName $(SUBDIR) decoding ] ;
+		SEARCH_SOURCE += [ FDirName $(SUBDIR) filters ] ;
+		SEARCH_SOURCE += [ FDirName $(SUBDIR) syntax ] ;
+
+		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
+			StaticLibrary [ MultiArchDefaultGristFiles libhevc.a ] : $(sources) ;
+		}
+	}
+}

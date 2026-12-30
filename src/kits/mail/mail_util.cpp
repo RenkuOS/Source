@@ -1333,6 +1333,15 @@ ParseDateWithTimeZone(const char *DateString)
 		}
 	}
 
+	// RFC 2822 obsolete zone "UT" (universal time), which parsedate() does
+	// not know: make it "GMT".
+	size_t length = strlen(tempDateString);
+	if (length >= 3 && isspace(tempDateString[length - 3])
+		&& strcasecmp(tempDateString + length - 2, "UT") == 0
+		&& length + 1 < sizeof(tempDateString)) {
+		strcpy(tempDateString + length - 2, "GMT");
+	}
+
 	// Look for a numeric time zone like  Tue, 30 Dec 2003 05:01:40 +0000
 	for (zoneIndex = strlen (tempDateString); zoneIndex >= 0; zoneIndex--)
 	{

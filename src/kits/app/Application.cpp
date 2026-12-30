@@ -434,17 +434,11 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 		// we are pre-registered => the app info has been filled in
 		// Check whether we need to replace the looper port with a port
 		// created by the roster.
-		// The roster gives that port to the team it launched, and exec()
-		// deletes a team's ports: an app started by a launcher script that
-		// exec()s it would adopt a dead port and spin in task_looper() on
-		// B_BAD_PORT_ID. Keep our own port then; the registrar takes
-		// whatever port CompleteRegistration() reports.
-		port_info portInfo;
-		bool rosterPortGone = appInfo.port >= 0 && appInfo.port != fMsgPort
-			&& (get_port_info(appInfo.port, &portInfo) != B_OK
-				|| portInfo.team != team);
-		if (appInfo.port >= 0 && appInfo.port != fMsgPort
-			&& !rosterPortGone) {
+		// (IsAppRegistered() says we are pre-registered only if that port
+		// still exists and is ours: exec() deletes a team's ports, so an app
+		// exec()ed by a launched script registers as if it was not
+		// pre-registered.)
+		if (appInfo.port >= 0 && appInfo.port != fMsgPort) {
 			delete_port(fMsgPort);
 			fMsgPort = appInfo.port;
 		} else
@@ -455,17 +449,6 @@ BApplication::_InitData(const char* signature, bool initGUI, status_t* _error)
 		// complete the registration
 		fInitError = BRoster::Private().CompleteRegistration(team, thread,
 						appInfo.port);
-		if (fInitError == B_OK && rosterPortGone) {
-			// The launch messages the roster sent (B_ARGV_RECEIVED,
-			// B_READY_TO_RUN) went down with its port; send them ourselves,
-			// as an app that was not pre-registered does.
-			if (__libc_argc > 1) {
-				BMessage argvMessage(B_ARGV_RECEIVED);
-				fill_argv_message(argvMessage);
-				PostMessage(&argvMessage, this);
-			}
-			PostMessage(B_READY_TO_RUN, this);
-		}
 	} else if (fInitError == B_OK) {
 		// not pre-registered -- try to register the application
 		team_id otherTeam = -1;

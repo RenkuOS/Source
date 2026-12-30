@@ -49,6 +49,8 @@
 #include <TextControl.h>
 #include <TextView.h>
 #include <TranslationUtils.h>
+#include <TranslatorFormats.h>
+#include <TranslatorRoster.h>
 #include <UnicodeChar.h>
 #include <UTF8.h>
 #include <Volume.h>
@@ -149,7 +151,7 @@ StyledEditWindow::QuitRequested()
 	if (index == 1)
 		return true;	// "don't save": just close the window
 
-	if (!fSaveMessage) {
+	if (fSaveMessage == NULL || fIsConverted) {
 		SaveAs(new BMessage(SAVE_THEN_QUIT));
 		return false;
 	}
@@ -630,7 +632,8 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			message->AddBool("readOnly", readOnly);
 			if (readOnly) {
 				BVolume volume(fNodeRef.device);
-				message->AddBool("canUnlock", !volume.IsReadOnly());
+				message->AddBool("canUnlock",
+					!volume.IsReadOnly() && !fIsConverted);
 			}
 			fStatusView->SetStatus(message);
 			break;
@@ -827,6 +830,13 @@ StyledEditWindow::Save(BMessage* message)
 	if (!message)
 		return B_ERROR;
 
+	if (message == fSaveMessage && fIsConverted) {
+		// The file holds more than this text. Only replace it when the user
+		// chooses it in the save panel.
+		SaveAs();
+		return B_CANCELED;
+	}
+
 	entry_ref dirRef;
 	const char* name;
 	if (message->FindRef("directory", &dirRef) != B_OK
@@ -836,14 +846,46 @@ StyledEditWindow::Save(BMessage* message)
 	BDirectory dir(&dirRef);
 	BEntry entry(&dir, name);
 
+	// The entry the user chose in the save panel may be a symbolic link (the
+	// panel asked whether to replace it). Replace the link itself: write a
+	// new file next to it and move that over the link. Opening the link
+	// would follow it and overwrite the file it points to.
+	// A plain "Save" has no such confirmation. If the document's own name
+	// has become a link in the meantime, the link is followed, as it was
+	// before links were replaced at all.
+	const bool replaceLink = message != fSaveMessage
+		&& entry.InitCheck() == B_OK && entry.IsSymLink();
+	bool tempCreated = false;
+
 	status_t status = B_ERROR;
 	if (dir.InitCheck() == B_OK && entry.InitCheck() == B_OK) {
 		struct stat st;
-		BFile file(&entry, B_READ_WRITE | B_CREATE_FILE);
+		BFile file;
+		if (replaceLink) {
+			// The new file must be one that is created here: an entry that
+			// already has the name is not ours to erase or to remove, and if
+			// it is a link, opening it would follow it as well.
+			for (int32 i = 0; i < 100; i++) {
+				BString tempName;
+				tempName.SetToFormat(".StyledEdit-save-%" B_PRId32 "-%"
+					B_PRId32, find_thread(NULL), i);
+				status = entry.SetTo(&dir, tempName.String());
+				if (status != B_OK)
+					break;
+				status = file.SetTo(&entry, B_READ_WRITE | B_CREATE_FILE
+					| B_FAIL_IF_EXISTS);
+				if (status != B_FILE_EXISTS)
+					break;
+			}
+			tempCreated = status == B_OK;
+		} else
+			file.SetTo(&entry, B_READ_WRITE | B_CREATE_FILE);
+
 		if (file.InitCheck() == B_OK
 			&& (status = file.GetStat(&st)) == B_OK) {
 			// check the file permissions
-			if (!((getuid() == st.st_uid && (S_IWUSR & st.st_mode))
+			if (!replaceLink
+				&& !((getuid() == st.st_uid && (S_IWUSR & st.st_mode))
 				|| (getgid() == st.st_gid && (S_IWGRP & st.st_mode))
 				|| (S_IWOTH & st.st_mode))) {
 				BString alertText = B_TRANSLATE("This file is marked read-only."
@@ -863,6 +905,12 @@ StyledEditWindow::Save(BMessage* message)
 
 			status = fTextView->WriteStyledEditFile(&file);
 		}
+		if (tempCreated) {
+			if (status == B_OK)
+				status = entry.Rename(name, true);
+			if (status != B_OK)
+				entry.Remove();
+		}
 	}
 
 	if (status != B_OK) {
@@ -880,6 +928,12 @@ StyledEditWindow::Save(BMessage* message)
 	if (fSaveMessage != message) {
 		delete fSaveMessage;
 		fSaveMessage = new BMessage(*message);
+	}
+
+	if (fIsConverted) {
+		// from here on, this is the text file that was just written
+		fIsConverted = false;
+		_SetReadOnly(false);
 	}
 
 	// clear clean modes
@@ -1154,6 +1208,8 @@ StyledEditWindow::_InitWindow(uint32 encoding)
 	fUndoCleans = false;
 	fRedoCleans = false;
 	fClean = true;
+
+	fIsConverted = false;
 
 	// search- state
 	fReplaceString = "";
@@ -1567,7 +1623,16 @@ StyledEditWindow::_LoadFile(entry_ref* ref, const char* forceEncoding)
 					|| (S_IWOTH & st.st_mode);
 		BVolume volume(ref->device);
 		editable = editable && !volume.IsReadOnly();
-		_SetReadOnly(!editable);
+
+		// Saving writes text. If a translator made that from another format,
+		// such as RTF, it would replace the original. The type code does not
+		// tell: the RTF translator reports B_TRANSLATOR_TEXT for its files.
+		translator_info info;
+		fIsConverted = BTranslatorRoster::Default()->Identify(&file, NULL,
+				&info, 0, NULL, B_STYLED_TEXT_FORMAT) == B_OK
+			&& strcmp(info.MIME, "text/plain") != 0
+			&& strcmp(info.MIME, "text/x-vnd.Be-stxt") != 0;
+		_SetReadOnly(!editable || fIsConverted);
 	}
 
 	// update alignment

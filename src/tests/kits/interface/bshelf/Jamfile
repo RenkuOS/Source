@@ -10,3 +10,14 @@ SimpleTest ShelfTest :
 SEARCH on [ FGristFiles
                 Shelf.cpp
         ] = [ FDirName $(HAIKU_TOP) src kits interface ] ;
+
+SimpleTest ShelfImageTest :
+	ShelfImageTest.cpp
+	: be
+	;
+
+AddResources libShelfTestReplicant.so : ShelfTestReplicant.rdef ;
+SharedLibrary libShelfTestReplicant.so :
+	ShelfTestReplicant.cpp
+	: be [ TargetLibsupc++ ]
+	;

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests kits tracker ;
+
+UsePrivateHeaders interface mount shared storage support tracker ;
+SubDirHdrs $(HAIKU_TOP) src kits tracker ;
+
+SimpleTest AttributeEditNarrowColumnTest :
+	AttributeEditNarrowColumnTest.cpp
+	: be tracker [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

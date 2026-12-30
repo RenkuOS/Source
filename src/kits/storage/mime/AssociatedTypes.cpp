@@ -34,6 +34,18 @@ namespace BPrivate {
 namespace Storage {
 namespace Mime {
 
+//! Looks \a key up without adding it to \a map.
+static const std::set<std::string>&
+find_set(const std::map<std::string, std::set<std::string> >& map,
+	const std::string& key)
+{
+	static const std::set<std::string> kEmptySet;
+	std::map<std::string, std::set<std::string> >::const_iterator i
+		= map.find(key);
+	return i != map.end() ? i->second : kEmptySet;
+}
+
+
 /*!
 	\class AssociatedTypes
 	\brief Information about file extensions and their associated types
@@ -83,7 +95,8 @@ AssociatedTypes::GetAssociatedTypes(const char *extension, BMessage *types)
 		types->MakeEmpty();
 
 		// Add the types associated with this extension
-		std::set<std::string> &assTypes = fAssociatedTypes[extStr];
+		const std::set<std::string> &assTypes = find_set(fAssociatedTypes,
+			extStr);
 		std::set<std::string>::const_iterator i;
 		for (i = assTypes.begin(); i != assTypes.end() && !err; i++) {
 			err = types->AddString(kTypesField, i->c_str());
@@ -133,7 +146,8 @@ AssociatedTypes::GuessMimeType(const char *filename, BString *result)
 			/*! \todo I'm just grabbing the first item in the set here. Should we perhaps
 				do something different?
 			*/
-			std::set<std::string> &types = fAssociatedTypes[extension];
+			const std::set<std::string> &types = find_set(fAssociatedTypes,
+				extension);
 			std::set<std::string>::const_iterator i = types.begin();
 			if (i != types.end())
 				result->SetTo(i->c_str());
@@ -189,11 +203,15 @@ status_t
 AssociatedTypes::SetFileExtensions(const char *type, const BMessage *extensions)
 {
 	status_t err = type && extensions ? B_OK : B_BAD_VALUE;
-	if (!fHaveDoneFullBuild)
+	if (err != B_OK || !fHaveDoneFullBuild)
 		return err;
 
+	// The table is built with lowercase types
+	std::string lowerType = BPrivate::Storage::to_lower(type);
+	type = lowerType.c_str();
+
 	std::set<std::string> oldExtensions;
-	std::set<std::string> &newExtensions = fFileExtensions[type];
+	std::set<std::string> &newExtensions = fFileExtensions[lowerType];
 	// Make a copy of the previous extensions
 	if (!err) {
 		oldExtensions = newExtensions;
@@ -204,11 +222,14 @@ AssociatedTypes::SetFileExtensions(const char *type, const BMessage *extensions)
 		newExtensions.clear();
 		const char *extension;
 		for (int32 i = 0;
-			   extensions->FindString(kTypesField, i, &extension) == B_OK;
+			   extensions->FindString(kExtensionsField, i, &extension) == B_OK;
 			     i++)
 		{
-			newExtensions.insert(extension);
-			AddAssociatedType(extension, type);
+			std::string extStr = PrepExtension(extension);
+			if (extStr.length() > 0) {
+				newExtensions.insert(extStr);
+				AddAssociatedType(extStr.c_str(), type);
+			}
 		}
 
 		// Remove any extensions that are still associated from the list
@@ -228,6 +249,10 @@ AssociatedTypes::SetFileExtensions(const char *type, const BMessage *extensions)
 		{
 			RemoveAssociatedType(i->c_str(), type);
 		}
+
+		// Don't keep an empty entry for a type without extensions
+		if (newExtensions.empty())
+			fFileExtensions.erase(lowerType);
 	}
 	return err;
 }
@@ -319,8 +344,15 @@ AssociatedTypes::RemoveAssociatedType(const char *extension, const char *type)
 		extStr = PrepExtension(extension);
 		err = extStr.length() > 0 ? B_OK : B_BAD_VALUE;
 	}
-	if (!err)
-		fAssociatedTypes[extension].erase(type);
+	if (!err) {
+		std::map<std::string, std::set<std::string> >::iterator i
+			= fAssociatedTypes.find(extStr);
+		if (i != fAssociatedTypes.end()) {
+			i->second.erase(type);
+			if (i->second.empty())
+				fAssociatedTypes.erase(i);
+		}
+	}
 	return err;
 }
 

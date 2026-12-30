@@ -510,8 +510,17 @@ BIOSDrive::ReadAt(void *cookie, off_t pos, void *buffer, size_t bufferSize)
 			regs.esi = (addr_t)packet - kDataSegmentBase;
 			call_bios(0x13, &regs);
 
-			if (regs.flags & CARRY_FLAG)
+			if (regs.flags & CARRY_FLAG) {
+				if (fParameters.sectors_per_track == 0
+					|| fParameters.heads == 0) {
+					// The BIOS does not have to know a geometry for a drive
+					// with extensions; without one, there is no CHS address.
+					dprintf("reading %" B_PRIu32 " blocks from drive %u failed "
+						"at %" B_PRIdOFF "\n", blocksRead, fDriveID, pos);
+					return B_ERROR;
+				}
 				goto chs_read;
+			}
 		} else {
 	chs_read:
 			// Old style CHS read routine

@@ -27,7 +27,7 @@ public:
 			fRequest(NULL),
 			fAdapterIO(owner),
 			fInitSem(-1),
-			fRunning(false)
+			fRunning(0)
 		{
 			fInputAdapter = fAdapterIO->BuildInputAdapter();
 			fInitSem = create_sem(0, "http_streamer init sem");
@@ -46,7 +46,7 @@ public:
 		void ConnectionOpened(BUrlRequest* request)
 		{
 			fRequest = request;
-			fRunning = true;
+			atomic_set(&fRunning, 1);
 		}
 
 		void HeadersReceived(BUrlRequest* request)
@@ -61,12 +61,14 @@ public:
 
 		void RequestCompleted(BUrlRequest* request, bool success)
 		{
+			if (request == fRequest) {
+				fRequest = NULL;
+				// Nothing more will arrive: let reads waiting for data fail
+				// now, rather than after HTTP_TIMEOUT.
+				atomic_set(&fRunning, 0);
+			}
+
 			_ReleaseInit();
-
-			if (request != fRequest)
-				return;
-
-			fRequest = NULL;
 		}
 
 		ssize_t Write(const void* data, size_t size)
@@ -83,7 +85,7 @@ public:
 
 		bool IsRunning()
 		{
-			return fRunning;
+			return atomic_get(&fRunning) != 0;
 		}
 
 private:
@@ -100,7 +102,8 @@ private:
 		HTTPMediaIO*	fAdapterIO;
 		BInputAdapter*	fInputAdapter;
 		sem_id			fInitSem;
-		bool			fRunning;
+		int32			fRunning;
+			// read by the media reader thread, written by the request thread
 };
 
 

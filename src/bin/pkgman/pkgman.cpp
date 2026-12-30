@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <package/manager/Exceptions.h>
 
@@ -73,6 +74,11 @@ main(int argc, const char* const* argv)
 {
 	CommandManager::Default()->InitCommands(kProgramName);
 
+	// Prompts check for input on the file descriptor before reading an answer
+	// that isn't typed on a terminal, so stdio mustn't buffer ahead of it.
+	if (!isatty(STDIN_FILENO))
+		setvbuf(stdin, NULL, _IONBF, 0);
+
 	if (argc < 2)
 		print_usage_and_exit(true);
 
@@ -84,6 +90,11 @@ main(int argc, const char* const* argv)
 	CommandManager::Default()->GetCommands(command, commands);
 	if (commands.CountItems() != 1)
 		print_usage_and_exit(true);
+
+	// Print each line as it is written, also when stdout is a pipe or a file
+	// that another program shows while pkgman runs.
+	if (!isatty(STDOUT_FILENO))
+		setvbuf(stdout, NULL, _IOLBF, 0);
 
 	try {
 		return commands.ItemAt(0)->Execute(argc - 1, argv + 1);
@@ -103,7 +114,5 @@ main(int argc, const char* const* argv)
 				strerror(exception.Error()));
 		}
 		return 1;
-	} catch (BAbortedByUserException&) {
-		return 0;
 	}
 }

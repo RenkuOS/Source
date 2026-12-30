@@ -179,8 +179,9 @@ InodeAllocator::~InodeAllocator()
 			fTransaction->RemoveListener(fInode);
 
 			// While the volume is initialized, New() made no vnode, and
-			// there is no fs_volume to remove one from.
-			if (!volume->IsInitializing())
+			// there is no fs_volume to remove one from. If Keep() could not
+			// publish it, the VFS freed it already.
+			if (!volume->IsInitializing() && !fInode->fVnodeGone)
 				remove_vnode(volume->FSVolume(), fInode->ID());
 		} else
 			volume->Free(*fTransaction, fRun);
@@ -304,9 +305,19 @@ InodeAllocator::Keep(fs_vnode_ops* vnodeOps, uint32 publishFlags)
 		status = publish_vnode(volume->FSVolume(), fInode->ID(), fInode,
 			vnodeOps != NULL ? vnodeOps : &gBFSVnodeOps, fInode->Mode(),
 			publishFlags);
+		if (status != B_OK) {
+			// The destructor frees the inode, as after any other error. New()
+			// made the vnode busy and unpublished, with this inode, so this
+			// only fails when the VFS cannot create its sub vnodes (a FIFO,
+			// for example), and then the VFS has freed the vnode: there is
+			// no reference left to put, and nothing to remove. (Looking for
+			// the vnode would race with a get_vnode() that makes a new one.)
+			fInode->fVnodeGone = true;
+			return status;
+		}
 	}
 
-	if (status == B_OK && !volume->IsInitializing()
+	if (!volume->IsInitializing()
 		&& (publishFlags & BFS_DO_NOT_PUBLISH_VNODE) == 0) {
 		// The caller may still fail after this, and abort the transaction:
 		// then the inode has to go again (see Inode::TransactionDone()).
@@ -392,7 +403,10 @@ Inode::Inode(Volume* volume, ino_t id)
 	fAttributes(NULL),
 	fCache(NULL),
 	fMap(NULL),
-	fCreatedInTransaction(false)
+	fCreatedInTransaction(false),
+	fOpenCount(0),
+	fDataWritten(0),
+	fDataSynced(0)
 {
 	PRINT(("Inode::Inode(volume = %p, id = %" B_PRIdINO ") @ %p\n",
 		volume, id, this));
@@ -400,9 +414,11 @@ Inode::Inode(Volume* volume, ino_t id)
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
+	fVnodeGone = false;
 
+	memset(&fNode, 0, sizeof(fNode));
 	if (UpdateNodeFromDisk() != B_OK) {
-		// TODO: the error code gets eaten
+		// TODO: the error code gets eaten; InitCheck() notices the empty node
 		return;
 	}
 
@@ -428,7 +444,10 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	fAttributes(NULL),
 	fCache(NULL),
 	fMap(NULL),
-	fCreatedInTransaction(false)
+	fCreatedInTransaction(false),
+	fOpenCount(0),
+	fDataWritten(0),
+	fDataSynced(0)
 {
 	PRINT(("Inode::Inode(volume = %p, transaction = %p, id = %" B_PRIdINO
 		") @ %p\n", volume, &transaction, id, this));
@@ -436,6 +455,7 @@ Inode::Inode(Volume* volume, Transaction& transaction, ino_t id, mode_t mode,
 	rw_lock_init(&fLock, "bfs inode");
 	rw_lock_init(&fGapLock, "bfs inode gap");
 	recursive_lock_init(&fSmallDataLock, "bfs inode small data");
+	fVnodeGone = false;
 
 	// (InodeAllocator::New() sees from the magic if this failed)
 	memset(&fNode, 0, sizeof(bfs_inode));
@@ -487,7 +507,14 @@ Inode::InitCheck(bool checkNode) const
 {
 	// test inode magic and flags
 	if (checkNode) {
-		status_t status = Node().InitCheck(fVolume);
+		// Check the inode in its block: fNode does not have the small_data
+		// section. It is empty if the constructor could not read the block.
+		NodeGetter node(fVolume);
+		status_t status = B_BAD_DATA;
+		if (Node().Magic1() == INODE_MAGIC1)
+			status = node.SetTo(this);
+		if (status == B_OK)
+			status = node.Node()->InitCheck(fVolume);
 		if (status == B_BUSY)
 			return B_BUSY;
 
@@ -521,6 +548,25 @@ Inode::InitCheck(bool checkNode) const
 		return B_NO_MEMORY;
 
 	return B_OK;
+}
+
+
+void
+Inode::SetFileCache(void* cache)
+{
+	fCache = cache;
+
+	// The data of an attribute is always written in a transaction that may
+	// have write locked inodes with modified pages: the file the attribute
+	// belongs to (when its attribute directory is created, or by a rename
+	// that moves an attribute out of the small_data section), a file the
+	// rename replaces, and the attribute itself when it is new. The page
+	// writer needs the read lock of an inode to write its pages (see
+	// bfs_io()), so the write must not wait for it to get the device under
+	// its modified page quota. A regular file's data is written before its
+	// inode is locked in the transaction (see WriteAt()).
+	if (cache != NULL && IsAttribute())
+		file_cache_set_write_throttled(cache, false);
 }
 
 
@@ -628,6 +674,7 @@ Inode::_RemoveIterator(AttributeIterator* iterator)
 
 /*!	Tries to free up "bytes" space in the small_data section by moving
 	attributes to real files. Used for system attributes like the name.
+	If that is not possible, nothing is moved, and B_DEVICE_FULL is returned.
 	You need to hold the fSmallDataLock when you call this method
 */
 status_t
@@ -636,7 +683,20 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 {
 	ASSERT_LOCKED_RECURSIVE(&fSmallDataLock);
 
+	// Check first if moving all attributes we may move would be enough, so
+	// that we don't move any in vain
+	int32 movable = 0;
+	for (small_data* item = node->SmallDataStart(); !item->IsLast(node);
+			item = item->Next()) {
+		if (*item->Name() != FILE_NAME_NAME && strcmp(name, item->Name()))
+			movable += item->Size();
+	}
+	if (movable < bytes)
+		return B_DEVICE_FULL;
+
 	while (bytes > 0) {
+		// Move the first attribute that is large enough, or the largest one
+		// if none is
 		small_data* item = node->SmallDataStart();
 		small_data* max = NULL;
 		int32 index = 0, maxIndex = 0;
@@ -650,14 +710,12 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 				max = item;
 			}
 
-			// Remove the first one large enough to free the needed amount of
-			// bytes
 			if (bytes < (int32)item->Size())
 				break;
 		}
 
-		if (item->IsLast(node) || (int32)item->Size() < bytes || max == NULL)
-			return B_ERROR;
+		if (max == NULL)
+			return B_DEVICE_FULL;
 
 		bytes -= max->Size();
 
@@ -665,13 +723,13 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 		// Luckily, this doesn't cause any index updates
 
 		Inode* attribute;
-		status_t status = CreateAttribute(transaction, item->Name(),
-			item->Type(), &attribute);
+		status_t status = CreateAttribute(transaction, max->Name(),
+			max->Type(), &attribute);
 		if (status != B_OK)
 			RETURN_ERROR(status);
 
-		size_t length = item->DataSize();
-		status = attribute->WriteAt(transaction, 0, item->Data(), &length);
+		size_t length = max->DataSize();
+		status = attribute->WriteAt(transaction, 0, max->Data(), &length);
 
 		ReleaseAttribute(attribute);
 
@@ -679,7 +737,7 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 			Vnode vnode(fVolume, Attributes());
 			Inode* attributes;
 			if (vnode.Get(&attributes) < B_OK
-				|| attributes->Remove(transaction, name) < B_OK) {
+				|| attributes->Remove(transaction, max->Name()) < B_OK) {
 				FATAL(("Could not remove newly created attribute!\n"));
 			}
 
@@ -836,9 +894,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 					(uint32)((uint8*)node + fVolume->InodeSize()
 						- (uint8*)last);
 
-				if (_MakeSpaceForSmallData(transaction, node, name, needed)
-						!= B_OK)
-					return B_ERROR;
+				status = _MakeSpaceForSmallData(transaction, node, name,
+					needed);
+				if (status != B_OK)
+					return status;
 
 				// reset our pointers
 				item = node->SmallDataStart();
@@ -901,8 +960,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			return B_DEVICE_FULL;
 
 		// make room for the new attribute
-		if (_MakeSpaceForSmallData(transaction, node, name, spaceNeeded) < B_OK)
-			return B_ERROR;
+		status = _MakeSpaceForSmallData(transaction, node, name,
+			spaceNeeded);
+		if (status != B_OK)
+			return status;
 
 		// get new last item!
 		item = node->SmallDataStart();
@@ -995,6 +1056,9 @@ Inode::FindSmallData(const bfs_inode* node, const char* name) const
 
 /*!	Returns a pointer to the node's name if present in the small data
 	section, NULL otherwise.
+	A name that is not terminated is treated as missing: such an inode must
+	still be accessible, so that checkfs can restore its name from the parent
+	directory.
 	You need to hold the fSmallDataLock when you call this method
 */
 const char*
@@ -1005,8 +1069,11 @@ Inode::Name(const bfs_inode* node) const
 	small_data* smallData = NULL;
 	while (_GetNextSmallData((bfs_inode*)node, &smallData) == B_OK) {
 		if (*smallData->Name() == FILE_NAME_NAME
-			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH)
+			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH) {
+			if (smallData->Data()[smallData->DataSize()] != '\0')
+				return NULL;
 			return (const char*)smallData->Data();
+		}
 	}
 	return NULL;
 }
@@ -1753,6 +1820,7 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	off_t oldSize = Size();
 	status_t status = B_OK;
 
+	bool grown = false;
 	if ((uint64)pos + (uint64)length > (uint64)oldSize) {
 		// let's grow the data stream to the size needed
 		status = SetFileSize(transaction, pos + length);
@@ -1760,6 +1828,8 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			*_length = 0;
 			writeLocker.Unlock();
 		} else {
+			grown = true;
+
 			// TODO: In theory we would need to update the file size
 			// index here as part of the current transaction - this might
 			// just be a bit too expensive, but worth a try.
@@ -1783,6 +1853,26 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
 	}
 
+	// A growing write that did not get all its data into the file must not
+	// keep the new size: the part it did not write would read what its new
+	// blocks held before, data of deleted files, for example. Take the size
+	// back to the end of what was written, or to the old size on an error
+	// (the caller aborts the transaction then, but readers must not see the
+	// new size until it has), while fGapLock still keeps other writers out.
+	if (grown) {
+		off_t keepSize = status == B_OK
+			? max_c(oldSize, pos + (off_t)*_length) : oldSize;
+		if (keepSize < pos + (off_t)length) {
+			writeLocker.Lock();
+			if (Size() > keepSize) {
+				status_t shrinkStatus = SetFileSize(transaction, keepSize);
+				if (status == B_OK)
+					status = shrinkStatus;
+			}
+			writeLocker.Unlock();
+		}
+	}
+
 	if (gapLockedExclusively)
 		rw_lock_write_unlock(&fGapLock);
 	else
@@ -1794,6 +1884,28 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	if (status != B_OK)
 		RETURN_ERROR(status);
 	return B_OK;
+}
+
+
+/*!	Writes at the end of the file (O_APPEND). Holding fGapLock exclusively
+	from reading the size to the end of the write keeps another write from
+	growing the file in between: two appending writers would otherwise both
+	write at the same old end (POSIX.1-2017 XSH write(): no modification
+	between moving to the end and writing). WriteAt() takes fGapLock again,
+	which its write holder may do.
+*/
+status_t
+Inode::Append(Transaction& transaction, const uint8* buffer, size_t* _length)
+{
+	WriteLocker gapLocker(fGapLock);
+
+	off_t pos;
+	{
+		InodeReadLocker locker(this);
+		pos = Size();
+	}
+
+	return WriteAt(transaction, pos, buffer, _length);
 }
 
 
@@ -2619,6 +2731,22 @@ sync_block_run(Volume* volume, block_run run)
 }
 
 
+/*!	Marks the data written up to generation \a written (see DataWritten()) as
+	being on disk. Never goes back, if a later fsync() was faster.
+*/
+void
+Inode::SetDataSynced(int32 written)
+{
+	while (true) {
+		int32 synced = atomic_get(&fDataSynced);
+		if ((int32)((uint32)written - (uint32)synced) <= 0)
+			return;
+		if (atomic_test_and_set(&fDataSynced, written, synced) == synced)
+			return;
+	}
+}
+
+
 //!	Synchronizes (writes back to disk) the file stream of the inode.
 status_t
 Inode::Sync()
@@ -2789,7 +2917,8 @@ Inode::RemovedFromTransaction()
 
 	rw_lock_write_unlock(&Lock());
 
-	if (!fVolume->IsInitializing() && this != fVolume->IndicesNode())
+	if (!fVolume->IsInitializing() && this != fVolume->IndicesNode()
+		&& !fVnodeGone)
 		put_vnode(fVolume->FSVolume(), ID());
 }
 
@@ -3116,8 +3245,9 @@ Inode::Create(Transaction& transaction, Inode* parent, const char* name,
 	}
 
 	// Everything worked well until this point, we have a fully
-	// initialized inode, and we want to keep it. If it cannot be written,
-	// the allocator still owns it, and frees it with the transaction.
+	// initialized inode, and we want to keep it. If it cannot be written or
+	// published, the allocator still owns it, and frees it with the
+	// transaction.
 	status = allocator.Keep(vnodeOps, publishFlags);
 	if (status != B_OK)
 		RETURN_ERROR(status);

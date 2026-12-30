@@ -173,6 +173,7 @@ private:
 			void				_UpdateTitle(const BString &title);
 			void				_UpdateTabGroupVisibility();
 			bool				_TabGroupShouldBeVisible() const;
+			bool				_IsShutDown() const;
 			void				_ShutdownTab(int32 index);
 			void				_TabChanged(int32 index);
 			void				_UpdateStopReloadButton(bool canStop);

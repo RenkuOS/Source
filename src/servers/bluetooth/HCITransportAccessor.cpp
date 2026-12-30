@@ -44,6 +44,12 @@ HCITransportAccessor::IssueCommand(raw_command rc, size_t size)
 {
 	if (Id() < 0 || fDescriptor < 0)
 		return B_ERROR;
+	// header and at most 255 bytes of parameters, as many as the header
+	// says: the drivers refuse anything else
+	if (rc == NULL || size < 3 || size > 3 + 255
+		|| ((const uint8*)rc)[2] != size - 3) {
+		return B_BAD_VALUE;
+	}
 /*
 printf("### Command going: len = %ld\n", size);
 for (uint16 index = 0 ; index < size; index++ ) {

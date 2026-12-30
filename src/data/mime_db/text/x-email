@@ -9,6 +9,12 @@ resource(3, "META:EXTENS") message(234) {
 	"type" = "text/x-email"
 };
 
+resource(7, "META:SNIFF_RULE") #'CSTR' array {
+	"0.50 ( \"Return-Path:\" | \"Received:\" | \"Delivered-To:\" | "
+	"\"From:\" | \"Message-ID:\" | \"Message-Id:\" | \"MIME-Version:\" | "
+	"\"Mime-Version:\" )"
+};
+
 resource(4, "META:PREF_APP") #'MSIG' "application/x-vnd.Be-MAIL";
 
 resource(5, "META:ICON") #'VICN' array {

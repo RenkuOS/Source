@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel file_systems ramfs ;
+
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel file_systems ramfs ;
+
+SimpleTest ramfs_ioctl_test : ramfs_ioctl_test.c ;

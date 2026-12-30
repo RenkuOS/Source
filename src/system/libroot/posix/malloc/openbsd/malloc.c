@@ -1012,7 +1012,17 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 			return p;
 		}
 		if (psz <= 1) {
+#ifdef __HAIKU__
+			/* Pages recycled by the pages allocator are not zero.
+			   Don't clear the whole refill: cached pages are cleared
+			   on reuse if the caller wants zeroes (above), so only
+			   the page returned now may need it (below). */
+			uint8 cleared;
+			p = malloc_mmap_uncleared(cache->max * sz,
+			    MAP_ANON | MAP_PRIVATE | d->mmap_flag, &cleared);
+#else
 			p = MMAP(cache->max * sz, d->mmap_flag);
+#endif
 			if (p != MAP_FAILED) {
 				STATS_ADD(d->malloc_used, cache->max * sz);
 				cache->length = cache->max - 1;
@@ -1026,7 +1036,12 @@ map(struct dir_info *d, size_t sz, int zero_fill)
 					mprotect(p, (cache->max - 1) * sz,
 					    PROT_NONE);
 				p = (char*)p + (cache->max - 1) * sz;
+#ifdef __HAIKU__
+				if (zero_fill && !cleared)
+					memset(p, 0, sz);
+#else
 				/* zero fill not needed, freshly mmapped */
+#endif
 				return p;
 			}
 		}

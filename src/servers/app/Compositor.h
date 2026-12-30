@@ -78,7 +78,8 @@ public:
 			// frame: it wobbles until it has been let go and has come to rest.
 			// The wobbliness goes from 0 to 100.
 			void				StartWobble(Window* window, BPoint grab,
-									uint8 wobbliness);
+									uint8 wobbliness,
+									const BPoint* initialOrigin = NULL);
 			void				ReleaseWobble(Window* window);
 			// The window's zoom button has been clicked: once the application
 			// has zoomed it, it wobbles into its new frame.
@@ -167,7 +168,7 @@ private:
 			void				_WobbleMesh(const Wobble* wobble,
 									BPoint* points, int32& columns,
 									int32& rows) const;
-			void				_InitWobble(Wobble* wobble);
+			void				_InitWobble(Wobble* wobble, bigtime_t now);
 			void				_InitWobbleMasks(Wobble* wobble);
 			bool				_WobbleBufferMoved(const Wobble* wobble,
 									Window* window) const;

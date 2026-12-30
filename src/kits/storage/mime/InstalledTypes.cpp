@@ -173,13 +173,14 @@ InstalledTypes::AddType(const char *type)
 	}
 	if (i == len) {
 		// Supertype only
-		return _AddSupertype(type);
+		return _AddSupertype(BPrivate::Storage::to_lower(type).c_str());
 	}
 
-	// Copy the supertype
+	// Copy the supertype; the map is built with lowercase supertypes
 	char super[B_PATH_NAME_LENGTH];
 	strncpy(super, type, i);
 	super[i] = 0;
+	BPrivate::Storage::to_lower(super);
 
 	// Get a pointer to the subtype
 	const char *sub = &(type[i+1]);
@@ -212,13 +213,14 @@ InstalledTypes::RemoveType(const char *type)
 	}
 	if (i == len) {
 		// Supertype only
-		return _RemoveSupertype(type);
+		return _RemoveSupertype(BPrivate::Storage::to_lower(type).c_str());
 	}
 
-	// Copy the supertype
+	// Copy the supertype; the map is built with lowercase supertypes
 	char super[B_PATH_NAME_LENGTH];
 	strncpy(super, type, i);
 	super[i] = 0;
+	BPrivate::Storage::to_lower(super);
 
 	// Get a pointer to the subtype
 	const char *sub = &(type[i+1]);
@@ -296,8 +298,8 @@ InstalledTypes::_AddSubtype(Supertype &super, const char *sub)
 
 	status_t err = super.AddSubtype(sub);
 	if (!err && fCachedMessage) {
-		char type[B_PATH_NAME_LENGTH];
-		sprintf(type, "%s/%s", super.GetName(), sub);
+		BString type;
+		type << super.GetName() << '/' << sub;
 		err = fCachedMessage->AddString("types", type);
 	}
 	return err;

@@ -23,6 +23,7 @@
 #include <low_resource_manager.h>
 #include <thread.h>
 #include <vfs.h>
+#include <vm/swap_discard.h>
 #include <vm/vm.h>
 #include <vm/vm_priv.h>
 #include <vm/vm_page.h>
@@ -400,7 +401,8 @@ void
 PageWriteTransfer::SetStatus(status_t status, size_t transferred)
 {
 	// only succeed if all pages up to the last one have been written fully
-	// and the last page has at least been written partially
+	// and the last page has at least been written partially. A short write
+	// means that the file was cut meanwhile, not that the disk failed.
 	if (status == B_OK && transferred <= (fPageCount - 1) * B_PAGE_SIZE)
 		status = B_PARTIAL_WRITE;
 
@@ -424,6 +426,11 @@ PageWriterRun::Init(uint32 maxPages)
 	fWrapperCount = 0;
 	fTransferCount = 0;
 	fPendingTransfers = 0;
+
+	// The writer can start the next batch while the last completion is
+	// still returning from NotifyAll() on another CPU. Reuse the condition
+	// so Add() takes its lock instead of reinitializing a held spinlock.
+	fAllFinishedCondition.Init(this, "page writer wait for I/O");
 
 	fWrappers = new(std::nothrow) PageWriteWrapper[maxPages];
 	fTransfers = new(std::nothrow) PageWriteTransfer[maxPages];
@@ -467,6 +474,8 @@ PageWriterRun::AddPage(vm_page* page)
 /*!	Writes all pages previously added.
 	\param _failedPages Set to the number of pages whose write failed. Pages
 		of a short write are not counted: the file was cut after we took them.
+		Nor are pages a swap device refused (B_SWAP_PAGE_REFUSED): they stay
+		in RAM, and the device works.
 	\param _error Set to the error of the last such page.
 	\return The number of pages that could not be written or otherwise handled.
 */
@@ -478,7 +487,6 @@ PageWriterRun::Go(uint32& _failedPages, status_t& _error)
 
 	atomic_set(&fPendingTransfers, fTransferCount);
 
-	fAllFinishedCondition.Init(this, "page writer wait for I/O");
 	ConditionVariableEntry waitEntry;
 	fAllFinishedCondition.Add(&waitEntry);
 
@@ -501,7 +509,8 @@ PageWriterRun::Go(uint32& _failedPages, status_t& _error)
 		for (uint32 j = 0; j < transfer.PageCount(); j++) {
 			if (!fWrappers[wrapperIndex++].Done(status)) {
 				unwrittenPages++;
-				if (status != B_PARTIAL_WRITE) {
+				if (status != B_PARTIAL_WRITE
+					&& status != B_SWAP_PAGE_REFUSED) {
 					_failedPages++;
 					_error = status;
 				}
@@ -873,6 +882,9 @@ ModifiedPageQueue::_WriterThreadEntry(void* _this)
 		at this offset is not included.
 	\param markedOnly Write only pages already known to be modified, without
 		asking the translation maps of all their mappings.
+	\return \c B_OK, or the first error of a page that could not be
+		written. Such pages stay modified. Pages behind the end of a file
+		that was cut meanwhile are no error.
 */
 status_t
 vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
@@ -966,10 +978,13 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 
 		for (int32 i = 0; i < usedWrappers; i++) {
 			// (a short write is no error of the disk: the file was cut after we
-			// took its pages, and those behind its new end are about to go)
-			if (!wrappers[i]->Done(status) && status != B_PARTIAL_WRITE) {
+			// took its pages, and those behind its new end are about to go; a
+			// page a swap device refused stays in RAM)
+			if (!wrappers[i]->Done(status) && status != B_PARTIAL_WRITE
+				&& status != B_SWAP_PAGE_REFUSED) {
 				failedPages++;
-				error = status;
+				if (error == B_OK)
+					error = status;
 			}
 		}
 
@@ -1009,7 +1024,7 @@ vm_page_write_modified_page_range(struct VMCache* cache, uint32 firstPage,
 		delete[] wrappers;
 	}
 
-	return B_OK;
+	return error;
 }
 
 

@@ -486,11 +486,7 @@ x86_curthread_restore_dbregs(uint64_t *drs)
 #define x86_set_dr6(v)		load_dr6(v)
 #define x86_set_dr7(v)		load_dr7(v)
 
-static inline void
-x86_curthread_save_dbregs()
-{
-	/* not needed */
-}
+void x86_curthread_save_dbregs();
 void x86_curthread_restore_dbregs();
 #endif
 

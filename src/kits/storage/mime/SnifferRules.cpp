@@ -246,7 +246,8 @@ SnifferRules::SetSnifferRule(const char *type, const char *rule)
 		err = item.rule ? B_OK : B_NO_MEMORY;
 	// Prepare the sniffer_rule
 	if (!err) {
-		item.type = type;
+		// The list is built with lowercase types
+		item.type = BPrivate::Storage::to_lower(type);
 		item.rule_string = rule;
 		err = Sniffer::parse(rule, item.rule, &parseError);
 		if (err)
@@ -256,6 +257,8 @@ SnifferRules::SetSnifferRule(const char *type, const char *rule)
 	// Remove any previous rule for this type
 	if (!err)
 		err = DeleteSnifferRule(type);
+	if (err)
+		delete item.rule;
 	// Insert the new rule at the proper position in
 	// the sorted rule list (remembering that our list
 	// is sorted in ascending order using
@@ -270,6 +273,10 @@ SnifferRules::SetSnifferRule(const char *type, const char *rule)
 		}
 		if (i == fRuleList.end())
 			fRuleList.push_back(item);
+
+		ssize_t bytesNeeded = item.rule->BytesNeeded();
+		if (bytesNeeded > fMaxBytesNeeded)
+			fMaxBytesNeeded = bytesNeeded;
 	}
 
 	return err;
@@ -290,9 +297,11 @@ SnifferRules::DeleteSnifferRule(const char *type)
 		return B_OK;
 
 	// Find the rule in the list and remove it
+	std::string lowerType = BPrivate::Storage::to_lower(type);
 	for (std::list<sniffer_rule>::iterator i = fRuleList.begin();
 		   i != fRuleList.end(); i++) {
-		if (i->type == type) {
+		if (i->type == lowerType) {
+			delete i->rule;
 			fRuleList.erase(i);
 			break;
 		}
@@ -330,6 +339,10 @@ SnifferRules::PrintToStream() const
 status_t
 SnifferRules::BuildRuleList()
 {
+	for (std::list<sniffer_rule>::iterator i = fRuleList.begin();
+		   i != fRuleList.end(); i++) {
+		delete i->rule;
+	}
 	fRuleList.clear();
 
 	ssize_t maxBytesNeeded = 0;
@@ -445,7 +458,6 @@ SnifferRules::GuessMimeType(BFile* file, const void *buffer, int32 length,
 
 	// wrap the buffer in Sniffer::Data
 	Sniffer::Data data;
-	data.from = 0;
 	data.buffer = (const uint8*)buffer;
 	data.length = length;
 
@@ -517,12 +529,12 @@ SnifferRules::MaxBytesNeeded()
 {
 	ssize_t err = fHaveDoneFullBuild ? B_OK : BuildRuleList();
 	if (!err) {
-		err = fMaxBytesNeeded;
-
 		if (fMimeSniffer != NULL) {
 			fMaxBytesNeeded = max_c(fMaxBytesNeeded,
 				(ssize_t)fMimeSniffer->MinimalBufferSize());
 		}
+
+		err = fMaxBytesNeeded;
 	}
 	return err;
 }
@@ -578,7 +590,8 @@ SnifferRules::ProcessType(const char *type, ssize_t *bytesNeeded)
 		rule.type = type;
 		rule.rule_string = str.String();
 		fRuleList.push_back(rule);
-	}
+	} else
+		delete rule.rule;
 	return err;
 }
 

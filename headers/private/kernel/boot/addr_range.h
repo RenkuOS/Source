@@ -36,6 +36,7 @@ status_t remove_physical_memory_range(uint64 start, uint64 size);
 uint64 total_physical_memory();
 
 status_t insert_physical_allocated_range(uint64 start, uint64 size);
+void insert_physical_allocated_range_or_merge(uint64 start, uint64 size);
 status_t remove_physical_allocated_range(uint64 start, uint64 size);
 
 status_t insert_virtual_allocated_range(uint64 start, uint64 size);

@@ -13,6 +13,7 @@
 #include <Drivers.h>
 #include <PCI.h>
 #include <debug.h>
+#include <lock.h>
 
 #include <string.h>
 #include <stdlib.h>
@@ -74,10 +75,16 @@ struct hda_controller {
 	uint32			rirb_length;
 	uint32			rirb_read_pos;
 	uint32			corb_write_pos;
+	mutex			verb_lock;		// hda_send_verbs(), as the CORB is shared
 	area_id			corb_rirb_pos_area;
 	corb_t*			corb;
 	rirb_t*			rirb;
 	uint32*			stream_positions;
+
+	bool			pio_commands;
+		// verbs go through the immediate command registers, not the CORB
+	mutex			pio_lock;
+		// serializes immediate commands; initialized in init_driver()
 
 	hda_codec*		codecs[HDA_MAX_CODECS + 1];
 	hda_codec*		active_codec;
@@ -275,6 +282,8 @@ struct hda_audio_group {
 
 	uint32			association_count;
 	uint32			gpio;
+	// no usable analog converter; streams use digital (HDMI/DP) outputs
+	bool			digital;
 
 	hda_widget*		widgets;
 	hda_association		associations[MAX_ASSOCIATIONS];
@@ -304,6 +313,8 @@ struct hda_codec {
 	sem_id		response_sem;
 	uint32		responses[MAX_CODEC_RESPONSES];
 	uint32		response_count;
+	// a verb went unanswered; its response may still be in flight
+	bool		verb_timeout;
 
 	sem_id		unsol_response_sem;
 	thread_id	unsol_response_thread;
@@ -361,7 +372,8 @@ hda_widget* hda_audio_group_get_widget(hda_audio_group* audioGroup, uint32 nodeI
 
 status_t hda_audio_group_get_widgets(hda_audio_group* audioGroup,
 	hda_stream* stream);
-hda_codec* hda_codec_new(hda_controller* controller, uint32 cad);
+hda_codec* hda_codec_new(hda_controller* controller, uint32 cad,
+	bool allowDigital, bool* _allGroupsSkipped);
 void hda_codec_delete(hda_codec* codec);
 
 /* hda_multi_audio.c */

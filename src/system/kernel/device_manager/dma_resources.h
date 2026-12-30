@@ -108,6 +108,10 @@ public:
 
 			generic_size_t		BlockSize() const	{ return fBlockSize; }
 			uint32				BufferCount() const { return fBufferCount; }
+			uint32				BounceBufferCount() const
+									{ return fBounceBufferCount; }
+			void				GetFreeBufferCounts(uint32& buffers,
+									uint32& bounceBuffers);
 
 private:
 			bool				_NeedsBoundsBuffers() const;

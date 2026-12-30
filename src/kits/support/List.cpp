@@ -147,8 +147,16 @@ BList::AddList(const BList* list, int32 index)
 		if (result) {
 			fItemCount += count;
 			move_items(fObjectList + index, count, fItemCount - index - count);
-			memcpy(fObjectList + index, list->fObjectList,
-				list->fItemCount * sizeof(void*));
+			if (list == this) {
+				// the items from index on have just been moved up by count
+				memcpy(fObjectList + index, fObjectList,
+					index * sizeof(void*));
+				memcpy(fObjectList + 2 * index, fObjectList + index + count,
+					(count - index) * sizeof(void*));
+			} else {
+				memcpy(fObjectList + index, list->fObjectList,
+					count * sizeof(void*));
+			}
 		}
 	}
 
@@ -169,7 +177,7 @@ BList::AddList(const BList* list)
 		if (result) {
 			fItemCount += count;
 			memcpy(fObjectList + index, list->fObjectList,
-				list->fItemCount * sizeof(void*));
+				count * sizeof(void*));
 		}
 	}
 
@@ -208,7 +216,7 @@ BList::RemoveItems(int32 index, int32 count)
 {
 	bool result = (index >= 0 && index <= fItemCount);
 	if (result) {
-		if (index + count > fItemCount)
+		if (count > fItemCount - index)
 			count = fItemCount - index;
 		if (count > 0) {
 			move_items(fObjectList + index + count, -count,
@@ -485,14 +493,23 @@ BList::_ResizeArray(int32 count)
 		targetSize = fBlockSize;
 
 	if (targetSize > fPhysicalSize) {
-		while (newSize < targetSize)
+		while (newSize < targetSize) {
+			if (newSize > INT32_MAX / 2) {
+				// doubling would overflow
+				newSize = targetSize;
+				break;
+			}
 			newSize <<= 1;
+		}
 	} else if (targetSize <= fResizeThreshold)
 		newSize = fResizeThreshold;
 
 	// resize if necessary
 	bool result = true;
 	if (newSize != fPhysicalSize) {
+		if ((size_t)newSize > SIZE_MAX / sizeof(void*))
+			return false;
+
 		void** newObjectList
 			= (void**)realloc(fObjectList, newSize * sizeof(void*));
 		if (newObjectList) {

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests apps showimage ;
+
+UsePrivateHeaders shared ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src apps showimage ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src apps showimage ] ;
+
+SimpleTest ShowImageReplacedFileTest :
+	ReplacedFileTest.cpp
+	ImageCache.cpp
+	: be translation [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;

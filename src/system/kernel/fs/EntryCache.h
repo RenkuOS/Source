@@ -39,14 +39,20 @@ struct EntryCacheKey {
 };
 
 
+// The node ID of an entry that is cached as missing
+static const ino_t kMissingNodeID = -1;
+
+
 struct EntryCacheEntry {
 	EntryCacheEntry*	hash_link;
-	ino_t				node_id;
+	ino_t				node_id __attribute__((aligned(8)));
+		// kMissingNodeID, if the entry is missing; changed and read in one
+		// atomic step (EntryCache.cpp get_node_id()), which on 32-bit x86
+		// needs the value to be 8-byte aligned
 	ino_t				dir_id;
 	uint32				hash;
 	int32				generation;
 	int32				index;
-	bool				missing;
 	char				name[1];
 };
 

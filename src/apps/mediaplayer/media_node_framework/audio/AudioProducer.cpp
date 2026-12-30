@@ -15,9 +15,11 @@
 #include <string.h>
 #include <stdio.h>
 
+#include <Autolock.h>
 #include <BufferGroup.h>
 #include <Buffer.h>
 #include <MediaDefs.h>
+#include <Messenger.h>
 #include <ParameterWeb.h>
 #include <TimeSource.h>
 
@@ -147,7 +149,7 @@ AudioProducer::AudioProducer(const char* name, AudioSupplier* supplier,
 	fStartTime(0),
 	fSupplier(supplier),
 
-	fPeakListener(NULL)
+	fPeakListenerLock("peak listener")
 {
 	TRACE("%p->AudioProducer::AudioProducer(%s, %p, %d)\n", this, name,
 		supplier, lowLatency);
@@ -681,7 +683,10 @@ AudioProducer::HandleEvent(const media_timed_event* event, bigtime_t lateness,
 void
 AudioProducer::SetPeakListener(BHandler* handler)
 {
-	fPeakListener = handler;
+	BMessenger listener(handler);
+		// invalid when handler is NULL or has no looper
+	BAutolock locker(fPeakListenerLock);
+	fPeakListener = listener;
 }
 
 
@@ -861,7 +866,13 @@ AudioProducer::_FillNextBuffer(bigtime_t eventTime)
 		track->WriteFrames(buffer->Data(), frameCount);
 #endif // DEBUG_TO_FILE
 
-	if (fPeakListener
+	BMessenger peakListener;
+	{
+		BAutolock locker(fPeakListenerLock);
+		peakListener = fPeakListener;
+	}
+
+	if (peakListener.IsValid()
 		&& fOutput.format.u.raw_audio.format
 			== media_raw_audio_format::B_AUDIO_FLOAT) {
 		// TODO: extend the peak notifier for other sample formats
@@ -889,8 +900,10 @@ AudioProducer::_FillNextBuffer(bigtime_t eventTime)
 		}
 		bigtime_t realTime = TimeSource()->RealTimeFor(
 			fStartTime + startTime, 0);
+		// The event runs up to the output latency later, when the window of
+		// the listener may be gone. A messenger then just fails to deliver.
 		MessageEvent* event = new (std::nothrow) MessageEvent(realTime,
-			fPeakListener, message);
+			peakListener, message);
 		if (event != NULL)
 			EventQueue::Default().AddEvent(event);
 	}

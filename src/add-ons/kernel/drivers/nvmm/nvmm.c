@@ -46,7 +46,7 @@ struct nvmm_owner nvmm_root_owner;
 /* -------------------------------------------------------------------------- */
 
 static int
-nvmm_machine_alloc(struct nvmm_machine **ret)
+nvmm_machine_alloc(struct nvmm_owner *owner, struct nvmm_machine **ret)
 {
 	struct nvmm_machine *mach;
 	size_t i;
@@ -54,13 +54,17 @@ nvmm_machine_alloc(struct nvmm_machine **ret)
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
 
+		if (__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			continue;
+
 		os_rwl_wlock(&mach->lock);
 		if (mach->present) {
 			os_rwl_unlock(&mach->lock);
 			continue;
 		}
 
-		mach->present = true;
+		__atomic_store_n(&mach->owner, owner, __ATOMIC_RELAXED);
+		__atomic_store_n(&mach->present, true, __ATOMIC_RELEASE);
 		mach->time = os_time();
 		*ret = mach;
 		os_atomic_inc_uint(&nvmm_nmachines);
@@ -75,7 +79,8 @@ nvmm_machine_free(struct nvmm_machine *mach)
 {
 	OS_ASSERT(os_rwl_wheld(&mach->lock));
 	OS_ASSERT(mach->present);
-	mach->present = false;
+	__atomic_store_n(&mach->present, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&mach->owner, NULL, __ATOMIC_RELEASE);
 	os_atomic_dec_uint(&nvmm_nmachines);
 }
 
@@ -91,6 +96,11 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 	mach = &machines[machid];
 
 	if (__predict_false(writer)) {
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			return ENOENT;
+		if (__atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner &&
+		    owner != &nvmm_root_owner)
+			return EPERM;
 		os_rwl_wlock(&mach->lock);
 	} else {
 		os_rwl_rlock(&mach->lock);
@@ -99,8 +109,7 @@ nvmm_machine_get(struct nvmm_owner *owner, nvmm_machid_t machid,
 		os_rwl_unlock(&mach->lock);
 		return ENOENT;
 	}
-	if (__predict_false(mach->owner != owner &&
-	    owner != &nvmm_root_owner)) {
+	if (__predict_false(mach->owner == NULL || mach->owner != owner)) {
 		os_rwl_unlock(&mach->lock);
 		return EPERM;
 	}
@@ -208,12 +217,9 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	struct nvmm_machine *mach;
 	int error;
 
-	error = nvmm_machine_alloc(&mach);
+	error = nvmm_machine_alloc(owner, &mach);
 	if (error)
 		return error;
-
-	/* Curproc owns the machine. */
-	mach->owner = owner;
 
 	/* Zero out the host mappings. */
 	memset(&mach->hmap, 0, sizeof(mach->hmap));
@@ -222,10 +228,18 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	mach->gpa_begin = 0;
 	mach->gpa_end = NVMM_MAX_RAM;
 	mach->vm = os_vmspace_create(mach->gpa_begin, mach->gpa_end);
+	if (mach->vm == NULL) {
+		error = ENOMEM;
+		goto fail_vm;
+	}
 
 	/* Create the comm vmobj. */
 	mach->commvmobj = os_vmobj_create(
 	    NVMM_MAX_VCPUS * NVMM_COMM_PAGE_SIZE);
+	if (mach->commvmobj == NULL) {
+		error = ENOMEM;
+		goto fail_comm;
+	}
 
 	(*nvmm_impl->machine_create)(mach);
 
@@ -233,6 +247,15 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	nvmm_machine_put(mach);
 
 	return 0;
+
+fail_comm:
+	os_vmspace_destroy(mach->vm);
+	mach->vm = NULL;
+fail_vm:
+	mach->owner = NULL;
+	nvmm_machine_free(mach);
+	nvmm_machine_put(mach);
+	return error;
 }
 
 static void
@@ -306,6 +329,8 @@ nvmm_machine_configure(struct nvmm_owner *owner,
 
 	allocsz = nvmm_impl->mach_conf_sizes[op];
 	data = os_mem_alloc(allocsz);
+	if (data == NULL)
+		return ENOMEM;
 
 	error = nvmm_machine_get(owner, args->machid, &mach, true);
 	if (error) {
@@ -369,6 +394,9 @@ nvmm_vcpu_create(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_create *args)
 
 	error = (*nvmm_impl->vcpu_create)(mach, vcpu);
 	if (error) {
+		os_vmobj_unmap(os_curproc_map, (vaddr_t)args->comm,
+		    (vaddr_t)args->comm + NVMM_COMM_PAGE_SIZE, false);
+		args->comm = NULL;
 		nvmm_vcpu_free(mach, vcpu);
 		nvmm_vcpu_put(vcpu);
 		goto out;
@@ -424,6 +452,8 @@ nvmm_vcpu_configure(struct nvmm_owner *owner,
 
 	allocsz = nvmm_impl->vcpu_conf_sizes[op];
 	data = os_mem_alloc(allocsz);
+	if (data == NULL)
+		return ENOMEM;
 
 	error = nvmm_machine_get(owner, args->machid, &mach, false);
 	if (error) {
@@ -506,6 +536,9 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 {
 	os_vmspace_t *vm = mach->vm;
 	int ret;
+
+	memset(exit, 0, sizeof(*exit));
+	exit->reason = NVMM_VCPU_EXIT_NONE;
 
 	while (1) {
 		/* Run the VCPU. */
@@ -593,7 +626,7 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	if ((hva % PAGE_SIZE) != 0 || (size % PAGE_SIZE) != 0) {
 		return EINVAL;
 	}
-	if (hva == 0) {
+	if (hva == 0 || size == 0 || size > NVMM_MAX_RAM) {
 		return EINVAL;
 	}
 
@@ -604,6 +637,10 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 	hva_end = hva + size;
 	if (hva_end <= hva)
 		return EINVAL;
+#ifdef __HAIKU__
+	if (!IS_USER_ADDRESS(hva) || !IS_USER_ADDRESS(hva_end - 1))
+		return EINVAL;
+#endif
 
 	/*
 	 * Overlap tests
@@ -617,7 +654,7 @@ nvmm_hmapping_validate(struct nvmm_machine *mach, uintptr_t hva, size_t size)
 		hmap_end = hmapping->hva + hmapping->size;
 
 		if (hva >= hmapping->hva && hva_end <= hmap_end)
-			break;
+			return EEXIST;
 		if (hva >= hmapping->hva && hva < hmap_end)
 			return EEXIST;
 		if (hva_end > hmapping->hva && hva_end <= hmap_end)
@@ -703,6 +740,11 @@ nvmm_hva_map(struct nvmm_owner *owner, struct nvmm_ioc_hva_map *args)
 	hmapping->hva = args->hva;
 	hmapping->size = args->size;
 	hmapping->vmobj = os_vmobj_create(hmapping->size);
+	if (hmapping->vmobj == NULL) {
+		hmapping->present = false;
+		error = ENOMEM;
+		goto out;
+	}
 	uva = hmapping->hva;
 
 	/* Map the vmobj into the user address space, as pageable. */
@@ -852,53 +894,11 @@ out:
 /* -------------------------------------------------------------------------- */
 
 static int
-nvmm_ctl_mach_info(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
-{
-	struct nvmm_ctl_mach_info ctl;
-	struct nvmm_machine *mach;
-	int error;
-	size_t i;
-
-	if (args->size != sizeof(ctl))
-		return EINVAL;
-	error = os_copy_from_user(args->data, &ctl, sizeof(ctl));
-	if (error)
-		return error;
-
-	error = nvmm_machine_get(owner, ctl.machid, &mach, true);
-	if (error)
-		return error;
-
-	ctl.nvcpus = mach->ncpus;
-
-	ctl.nram = 0;
-	for (i = 0; i < NVMM_MAX_HMAPPINGS; i++) {
-		if (!mach->hmap[i].present)
-			continue;
-		ctl.nram += mach->hmap[i].size;
-	}
-
-	ctl.pid = mach->owner->pid;
-	ctl.time = mach->time;
-
-	nvmm_machine_put(mach);
-
-	error = os_copy_to_user(&ctl, args->data, sizeof(ctl));
-	if (error)
-		return error;
-
-	return 0;
-}
-
-static int
 nvmm_ctl(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 {
-	switch (args->op) {
-	case NVMM_CTL_MACH_INFO:
-		return nvmm_ctl_mach_info(owner, args);
-	default:
-		return EINVAL;
-	}
+	(void)owner;
+	(void)args;
+	return EPERM;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1007,6 +1007,10 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		mach = &machines[i];
+
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&mach->owner, __ATOMIC_ACQUIRE) != owner)
+			continue;
 
 		os_rwl_wlock(&mach->lock);
 
