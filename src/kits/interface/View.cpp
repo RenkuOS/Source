@@ -1263,19 +1263,28 @@ BView::SetViewCursor(const BCursor* cursor, bool sync)
 
 	_CheckLock();
 
+	if (!fState->IsValid(B_VIEW_SERVER_CREATED_BIT)) {
+		// The view is created through the window's link to app_server, but its
+		// cursor is set through the application's. app_server ignores that if
+		// it doesn't have the view yet.
+		fOwner->Sync();
+		fState->valid_flags |= B_VIEW_SERVER_CREATED_BIT;
+	}
+
 	ViewSetViewCursorInfo info;
 	info.cursorToken = cursor->fServerToken;
 	info.viewToken = _get_object_token_(this);
-	info.sync = sync;
+	info.sync = false;
+		// app_server would send a reply
 
 	BPrivate::AppServerLink link;
 	link.StartMessage(AS_SET_VIEW_CURSOR);
 	link.Attach<ViewSetViewCursorInfo>(info);
 
 	if (sync) {
-		// Make sure the server has processed the message.
-		int32 code;
-		link.FlushWithReply(code);
+		// There is no need to wait: the cursor may be deleted now, as that
+		// uses the same link, and app_server gets to it later.
+		link.Flush();
 	}
 }
 
@@ -6570,6 +6579,7 @@ BView::_CreateSelf()
 
 	_CheckOwnerLockAndSwitchCurrent();
 	fState->UpdateServerState(*fOwner->fLink);
+	fState->valid_flags &= ~B_VIEW_SERVER_CREATED_BIT;
 
 	// we create all its children, too
 
