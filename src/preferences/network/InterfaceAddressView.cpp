@@ -11,6 +11,7 @@
 #include "InterfaceAddressView.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -95,6 +96,17 @@ valid_ipv6_netmask(const BNetworkAddress& mask)
 }
 
 
+static bool
+same_address(const BNetworkInterfaceAddressSettings& a,
+	const BNetworkInterfaceAddressSettings& b)
+{
+	BMessage messageA;
+	BMessage messageB;
+	return a.GetMessage(messageA) == B_OK && b.GetMessage(messageB) == B_OK
+		&& messageA.HasSameData(messageB);
+}
+
+
 // #pragma mark - InterfaceAddressView
 
 
@@ -156,7 +168,7 @@ InterfaceAddressView::InterfaceAddressView(int family,
 	fApplyButton = new BButton("apply", B_TRANSLATE("Apply"),
 		new BMessage(kMsgApply));
 
-	fSettings.GetInterface(interface, fOriginalSettings);
+	fOriginalAddress = _SavedAddress();
 	_UpdateFields();
 
 	BLayoutBuilder::Group<>(this)
@@ -220,10 +232,15 @@ InterfaceAddressView::MessageReceived(BMessage* message)
 // #pragma mark - InterfaceAddressView public methods
 
 
+/*!	Only restores the address of this family, as the rest of the interface
+	settings may have been changed elsewhere.
+*/
 status_t
 InterfaceAddressView::Revert()
 {
-	status_t status = fSettings.AddInterface(fOriginalSettings);
+	status_t status = B_OK;
+	if (IsRevertable())
+		status = _SaveAddress(fOriginalAddress);
 
 	// Give up what has been entered, but not saved
 	_UpdateFields();
@@ -234,10 +251,7 @@ InterfaceAddressView::Revert()
 bool
 InterfaceAddressView::IsRevertable() const
 {
-	BMessage settings;
-	fSettings.GetInterface(fInterface.Name(), settings);
-
-	return !settings.HasSameData(fOriginalSettings);
+	return !same_address(_SavedAddress(), fOriginalAddress);
 }
 
 
@@ -380,6 +394,59 @@ InterfaceAddressView::_UpdateSettings()
 		return;
 	}
 
+	BNetworkInterfaceAddressSettings address;
+	_ConfigureAddress(address);
+
+	if (_SaveAddress(address) == B_OK)
+		_RememberFields();
+}
+
+
+/*!	Returns whether net_server configures the \a family automatically if there
+	is no saved address for it. This is not the case for IPv4 on interfaces that
+	are neither Ethernet nor wireless.
+*/
+bool
+InterfaceAddressView::_IsAutomaticByDefault(int family) const
+{
+	return family != AF_INET
+		|| (strncmp(fInterface.Name(), "/dev/net/", 9) == 0
+			&& (fInterface.Flags() & IFF_POINTOPOINT) == 0);
+}
+
+
+/*!	Returns the saved address for the family of this view. If there is none,
+	this is what net_server does then.
+*/
+BNetworkInterfaceAddressSettings
+InterfaceAddressView::_SavedAddress() const
+{
+	BMessage interface;
+	fSettings.GetInterface(fInterface.Name(), interface);
+	BNetworkInterfaceSettings settings(interface);
+
+	int32 index = settings.FindFirstAddress(fFamily);
+	if (index < 0)
+		index = settings.FindFirstAddress(AF_UNSPEC);
+
+	BNetworkInterfaceAddressSettings address;
+	if (index >= 0)
+		address = settings.AddressAt(index);
+	else
+		address.SetAutoConfigure(_IsAutomaticByDefault(fFamily));
+
+	address.SetFamily(fFamily);
+	return address;
+}
+
+
+/*!	Replaces the saved address for the family of this view, and leaves the
+	other settings of the interface alone. Shows an alert if that fails.
+*/
+status_t
+InterfaceAddressView::_SaveAddress(
+	const BNetworkInterfaceAddressSettings& address)
+{
 	BMessage interface;
 	fSettings.GetInterface(fInterface.Name(), interface);
 	BNetworkInterfaceSettings settings(interface);
@@ -389,10 +456,10 @@ InterfaceAddressView::_UpdateSettings()
 	// If no settings were saved for this interface yet, preserve the default
 	// automatic configuration for the sibling address family so changing one
 	// family (e.g. disabling IPv6) does not silently disable the other.
-	if (settings.CountAddresses() == 0
-		&& (fFamily == AF_INET || fFamily == AF_INET6)) {
+	int sibling = fFamily == AF_INET ? AF_INET6 : AF_INET;
+	if (settings.CountAddresses() == 0 && _IsAutomaticByDefault(sibling)) {
 		BNetworkInterfaceAddressSettings siblingAddress;
-		siblingAddress.SetFamily(fFamily == AF_INET ? AF_INET6 : AF_INET);
+		siblingAddress.SetFamily(sibling);
 		siblingAddress.SetAutoConfigure(true);
 		settings.AddAddress(siblingAddress);
 	}
@@ -402,14 +469,10 @@ InterfaceAddressView::_UpdateSettings()
 	int32 index = settings.FindFirstAddress(fFamily);
 	if (index < 0)
 		index = settings.FindFirstAddress(AF_UNSPEC);
-	if (index >= 0 && index < settings.CountAddresses()) {
-		BNetworkInterfaceAddressSettings& address = settings.AddressAt(index);
-		_ConfigureAddress(address);
-	} else {
-		BNetworkInterfaceAddressSettings address;
-		_ConfigureAddress(address);
+	if (index >= 0)
+		settings.AddressAt(index) = address;
+	else
 		settings.AddAddress(address);
-	}
 
 	// Only replace the addresses, as BNetworkInterfaceSettings does not know
 	// everything that can be saved for an interface.
@@ -430,10 +493,9 @@ InterfaceAddressView::_UpdateSettings()
 		BAlert* alert = new BAlert(B_TRANSLATE("Network settings error"),
 			text.String(), B_TRANSLATE("OK"));
 		alert->Go(NULL);
-		return;
 	}
 
-	_RememberFields();
+	return status;
 }
 
 

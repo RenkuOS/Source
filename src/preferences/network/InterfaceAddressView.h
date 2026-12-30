@@ -51,6 +51,12 @@ private:
 			bool				_HasUnsavedEdits() const;
 			void				_RememberFields();
 			void				_UpdateSettings();
+			bool				_IsAutomaticByDefault(int family) const;
+			BNetworkInterfaceAddressSettings
+								_SavedAddress() const;
+			status_t			_SaveAddress(
+									const BNetworkInterfaceAddressSettings&
+										address);
 			uint32				_Mode() const;
 			bool				_ValidateStaticFields();
 
@@ -71,7 +77,8 @@ private:
 			BString				fKnownNetmask;
 			BString				fKnownGateway;
 
-			BMessage			fOriginalSettings;
+			BNetworkInterfaceAddressSettings
+								fOriginalAddress;
 
 			BPopUpMenu*			fModePopUpMenu;
 			BMenuField*			fModeField;
