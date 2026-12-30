@@ -1522,7 +1522,14 @@ BApplication::_ReconnectToServer()
 				Name());
 			return;
 		}
+
+		// Before anybody can draw: the new app_server does not know the old
+		// tokens, or uses them for other bitmaps.
+		reconnect_bitmaps_to_app_server();
 	}
+
+	// BPicture locks its list before the AppServerLink, so not in there
+	reconnect_pictures_to_app_server();
 
 	int32 count = gLooperList.CountLoopers();
 	for (int32 i = 0; i < count; i++) {
@@ -1538,9 +1545,6 @@ BApplication::_ReconnectToServer()
 		}
 		windowMessenger.SendMessage(kMsgAppServerStarted);
 	}
-
-	reconnect_bitmaps_to_app_server();
-	reconnect_pictures_to_app_server();
 }
 
 
