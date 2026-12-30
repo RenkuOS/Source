@@ -666,7 +666,7 @@ CanvasCallbacks::DrawPicture(const BPoint& where, int32 token)
 		picture->Play(fCanvas);
 		fCanvas->PopState();
 
-		fCanvas->PopState();
+		PopState();
 	}
 }
 
@@ -720,6 +720,7 @@ CanvasCallbacks::PopState()
 	fCanvas->PenToScreenTransform().Apply(&p);
 	fCanvas->GetDrawingEngine()->SetDrawState(fCanvas->CurrentState(),
 		(int32)p.x, (int32)p.y);
+	fCanvas->UpdateCurrentDrawingRegion();
 }
 
 
@@ -754,7 +755,9 @@ CanvasCallbacks::ExitFontState()
 void
 CanvasCallbacks::SetOrigin(const BPoint& pt)
 {
-	fCanvas->CurrentState()->SetOrigin(pt);
+	// (this also moves the clipping)
+	fCanvas->SetDrawingOrigin(pt);
+	fCanvas->UpdateCurrentDrawingRegion();
 }
 
 
@@ -826,7 +829,8 @@ CanvasCallbacks::SetStipplePattern(const pattern& pattern)
 void
 CanvasCallbacks::SetScale(float scale)
 {
-	fCanvas->CurrentState()->SetScale(scale);
+	fCanvas->SetScale(scale);
+	fCanvas->UpdateCurrentDrawingRegion();
 	fCanvas->ResyncDrawState();
 
 	// Update the drawing engine draw state, since some stuff

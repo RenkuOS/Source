@@ -24,6 +24,13 @@ public:
 			void				PushLayer(Layer* layer);
 			Layer*				PopLayer();
 
+			// The drawing mode the client has set when it begins and ends the
+			// layer. It stays in effect after the layer if it was changed.
+			void				SetBeginDrawingMode(drawing_mode mode)
+									{ fBeginDrawingMode = mode; }
+			void				SetEndDrawingMode(drawing_mode mode)
+									{ fEndDrawingMode = mode; }
+
 			UtilityBitmap*		RenderToBitmap(Canvas* canvas);
 
 			IntPoint			LeftTopOffset() const;
@@ -35,6 +42,8 @@ private:
 
 private:
 			uint8				fOpacity;
+			drawing_mode		fBeginDrawingMode;
+			drawing_mode		fEndDrawingMode;
 			IntPoint			fLeftTopOffset;
 };
 

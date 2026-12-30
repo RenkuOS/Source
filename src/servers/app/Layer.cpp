@@ -83,6 +83,8 @@ private:
 Layer::Layer(uint8 opacity)
 	:
 	fOpacity(opacity),
+	fBeginDrawingMode(B_OP_COPY),
+	fEndDrawingMode(B_OP_COPY),
 	fLeftTopOffset(0, 0)
 {
 }
@@ -116,6 +118,16 @@ Layer::RenderToBitmap(Canvas* canvas)
 
 	fLeftTopOffset = boundingBox.LeftTop();
 
+	// The layer is drawn with the modes set below. The client doesn't know about
+	// them: afterwards, restore the ones it expects.
+	const DrawState* const oldState = canvas->CurrentState();
+	const bool modeLocked = oldState->IsDrawingModeLocked();
+	const drawing_mode drawingMode
+		= !modeLocked && fEndDrawingMode != fBeginDrawingMode
+			? fEndDrawingMode : oldState->GetDrawingMode();
+	const source_alpha alphaSrcMode = oldState->AlphaSrcMode();
+	const alpha_function alphaFncMode = oldState->AlphaFncMode();
+
 	BReference<UtilityBitmap> layerBitmap(_AllocateBitmap(boundingBox), true);
 	if (layerBitmap == NULL)
 		return NULL;
@@ -147,6 +159,8 @@ Layer::RenderToBitmap(Canvas* canvas)
 
 	layerCanvas.CurrentState()->SetDrawingMode(B_OP_ALPHA);
 	layerCanvas.CurrentState()->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE);
+	if (fOpacity != 255)
+		layerCanvas.CurrentState()->SetDrawingModeLocked(true);
 
 	layerCanvas.ResyncDrawState();
 		// Apply state to the new drawing engine of the layer canvas
@@ -173,6 +187,12 @@ Layer::RenderToBitmap(Canvas* canvas)
 		// Update state in canvas (the top-of-stack state could be a different
 		// state instance now, if the picture commands contained push/pop
 		// commands)
+
+	DrawState* const newState = canvas->CurrentState();
+	newState->SetDrawingModeLocked(false);
+	newState->SetDrawingMode(drawingMode);
+	newState->SetBlendingMode(alphaSrcMode, alphaFncMode);
+	newState->SetDrawingModeLocked(modeLocked);
 
 	return layerBitmap.Detach();
 }

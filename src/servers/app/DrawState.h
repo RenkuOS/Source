@@ -128,6 +128,8 @@ public:
 								{ return fAlphaFncMode; }
 
 		void				SetDrawingModeLocked(bool locked);
+		bool				IsDrawingModeLocked() const
+								{ return fDrawingModeLocked; }
 
 							// pen
 		void				SetPenLocation(BPoint location);
