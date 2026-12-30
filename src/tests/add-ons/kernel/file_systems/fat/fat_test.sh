@@ -98,6 +98,7 @@ run_fsx() # ${1} => block size ${2} => features list
 run_append() # append to a file of more than 65536 clusters right after mounting
 {
 	echo "Run append test ..."
+	trap 'rm -f /tmp/append_base /tmp/append_tail' EXIT
 
 	mkfs.fat -F 32 -s 1 ${TEST_DEV}
 	dd if=/dev/urandom of=/tmp/append_base bs=1024 count=40000
