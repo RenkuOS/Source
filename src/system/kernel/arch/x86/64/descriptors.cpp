@@ -403,6 +403,9 @@ InterruptDescriptor::Generate(unsigned index)
 static void
 x86_64_general_protection_fault(iframe* frame)
 {
+	if (x86_handle_safe_msr_fault(frame))
+		return;
+
 	if (debug_debugger_running()) {
 		// Handle GPFs if there is a debugger fault handler installed, for
 		// non-canonical address accesses.

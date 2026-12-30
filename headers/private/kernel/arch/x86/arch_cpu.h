@@ -717,6 +717,8 @@ void x86_set_mtrrs(uint8 defaultType, const x86_mtrr_info* infos,
 	uint32 count);
 void x86_init_fpu();
 bool x86_check_feature(uint32 feature, enum x86_feature_type type);
+status_t x86_read_msr_safe(uint32 msr, uint64* _value);
+bool x86_handle_safe_msr_fault(iframe* frame);
 bool x86_use_pat();
 void x86_reload_microcode(int currentCPU);
 void* x86_get_double_fault_stack(int32 cpu, size_t* _size);

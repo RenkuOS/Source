@@ -124,3 +124,19 @@ FUNCTION(arch_debug_call_with_fault_handler):
 	movq	$1, %rsi
 	call	longjmp
 FUNCTION_END(arch_debug_call_with_fault_handler)
+
+
+/* bool _x86_read_msr_safe(uint32 msr, uint64* value); */
+FUNCTION(_x86_read_msr_safe):
+	movl	%edi, %ecx
+SYMBOL(_x86_read_msr_safe_ip):
+	rdmsr
+	shlq	$32, %rdx
+	orq		%rdx, %rax
+	movq	%rax, (%rsi)
+	movl	$1, %eax
+	ret
+SYMBOL(_x86_read_msr_safe_fault):
+	xorl	%eax, %eax
+	ret
+FUNCTION_END(_x86_read_msr_safe)
