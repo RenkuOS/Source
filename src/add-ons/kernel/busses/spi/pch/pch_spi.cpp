@@ -82,7 +82,8 @@ configure_port(pch_spi_info* bus, const spi_device_config* config)
 	if ((config->mode & SPI_LSB_FIRST) != 0)
 		return B_NOT_SUPPORTED;
 	if (config->chip_select != 0) {
-		// Sunrise Point ports have a single chip select.
+		// This driver only drives the first chip select. Whether a port has
+		// more was not checked.
 		return B_NOT_SUPPORTED;
 	}
 	if (config->bits_per_word < 4 || config->bits_per_word > 32)
@@ -137,24 +138,22 @@ configure_port(pch_spi_info* bus, const spi_device_config* config)
 }
 
 
-//!	Waits until the port is done with the last word: it may arrive in the
-//	receive FIFO before its last clock is over.
+//!	Waits until the port has sent the words that are left, at most \a words.
 static void
-wait_until_idle(pch_spi_info* bus, const spi_device_config* config)
+wait_until_idle(pch_spi_info* bus, const spi_device_config* config,
+	uint32 words)
 {
-	// No more than a word can be left on the wire. The port may run slower
-	// than asked, see configure_port().
+	// The port may run slower than asked, see configure_port().
 	uint32 speed = min_c(config->speed_hz, bus->clock);
 	bigtime_t deadline = system_time() + 10
-		+ (bigtime_t)config->bits_per_word * 1000000 / speed;
+		+ (bigtime_t)words * config->bits_per_word * 1000000 / speed;
 	while (true) {
 		// Take the time first, see pio_transfer().
 		bigtime_t now = system_time();
 		if ((read32(bus, PCH_SSP_SSSR) & SSSR_BSY) == 0)
 			return;
 		if (now > deadline) {
-			// All words are in, so the message is still good.
-			ERROR("port still busy after the last word\n");
+			ERROR("port still busy at the end of a transfer\n");
 			return;
 		}
 	}
@@ -235,7 +234,10 @@ pio_transfer(pch_spi_info* bus, const spi_device_config* config,
 		}
 	}
 
-	wait_until_idle(bus, config);
+	// The last word may arrive in the receive FIFO before its last clock is
+	// over. Should the port stay busy, the message is still good: all words
+	// are in.
+	wait_until_idle(bus, config, 1);
 	return B_OK;
 }
 
@@ -278,6 +280,12 @@ transfer(spi_bus_cookie cookie, const spi_device_config* config,
 			break;
 
 		delay(transfers[i].delay_us);
+	}
+	if (status != B_OK) {
+		// Let the transmit FIFO run empty, so that no word of this message
+		// goes out with the next one. What is received meanwhile is dropped
+		// by configure_port().
+		wait_until_idle(bus, config, PCH_SSP_FIFO_WINDOW);
 	}
 	set_chip_select(bus, config, false);
 
@@ -573,7 +581,10 @@ init_bus(device_node* node, void** busCookie)
 
 	// Software chip select, released.
 	write32(bus, PCH_LPSS_CS_CONTROL, LPSS_CS_SW_MODE | LPSS_CS_HIGH);
+
+	// Turn the port off, and the interrupts the firmware may have left on.
 	write32(bus, PCH_SSP_SSCR0, 0);
+	write32(bus, PCH_SSP_SSCR1, 0);
 
 	TRACE_ALWAYS("controller at 0x%" B_PRIxPHYSADDR ", clock %" B_PRIu32
 		" Hz\n", bus->base_addr, bus->clock);

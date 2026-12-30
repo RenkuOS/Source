@@ -131,6 +131,9 @@ init_device(device_node* node, void** deviceCookie)
 
 	uint16 command = bus->pci->read_pci_config(bus->device, PCI_command, 2);
 	command |= PCI_command_memory;
+	// Transfers are polled, and there is no handler: a port that the firmware
+	// left with interrupts on must not raise one on a shared line.
+	command |= PCI_command_int_disable;
 	bus->pci->write_pci_config(bus->device, PCI_command, 2, command);
 
 	bus->acpiHandle = find_acpi_handle(*pciInfo);

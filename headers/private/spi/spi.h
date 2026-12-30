@@ -65,7 +65,7 @@ typedef struct {
 
 	// The configuration starts out as described by the firmware. A driver
 	// that knows better, from the device itself or from its _DSM, may
-	// change it.
+	// change it. Both calls wait while another thread holds the bus.
 	status_t (*get_config)(spi_device cookie, spi_device_config* config);
 	status_t (*set_config)(spi_device cookie, const spi_device_config* config);
 
