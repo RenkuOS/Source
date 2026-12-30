@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app clip_picture_bounds ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest clip_picture_bounds_test :
+	clip_picture_bounds_test.cpp
+	: be [ TargetLibsupc++ ]
+;
