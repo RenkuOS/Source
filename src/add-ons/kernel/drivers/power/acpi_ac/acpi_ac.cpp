@@ -8,10 +8,14 @@
 #include <ACPI.h>
 
 #include <fs/select_sync_pool.h>
+#include <lock.h>
+#include <util/AutoLock.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "acpi_ac_state.h"
 
 
 #define ACPI_AC_MODULE_NAME "drivers/power/acpi_ac/driver_v1"
@@ -41,30 +45,40 @@ typedef struct acpi_ns_device_info {
 	device_node *node;
 	acpi_device_module_info *acpi;
 	acpi_device acpi_cookie;
-	uint8 last_status;
-	bool updated;
+	mutex lock;
+	acpi_ac_state state;
 	select_sync_pool* select_pool;
+	bool notify_installed;
 } acpi_ac_device_info;
 
 
-static void
-acpi_ac_update_status(acpi_ac_device_info* device)
+typedef struct acpi_ac_cookie {
+	acpi_ac_device_info* device;
+	acpi_ac_reader_state reader;
+} acpi_ac_cookie;
+
+
+static status_t
+acpi_ac_evaluate_status(acpi_ac_device_info* device, uint64* statusOut)
 {
 	acpi_data buf;
 	buf.pointer = NULL;
 	buf.length = ACPI_ALLOCATE_BUFFER;
 
-	if (device->acpi->evaluate_method(device->acpi_cookie, "_PSR", NULL, &buf) != B_OK
-		|| buf.pointer == NULL
-		|| ((acpi_object_type*)buf.pointer)->object_type != ACPI_TYPE_INTEGER) {
+	status_t result = device->acpi->evaluate_method(device->acpi_cookie,
+		"_PSR", NULL, &buf);
+	if (result != B_OK || buf.pointer == NULL
+		|| ((acpi_object_type*)buf.pointer)->object_type
+			!= ACPI_TYPE_INTEGER) {
 		ERROR("couldn't get status\n");
-	} else {
-		acpi_object_type* object = (acpi_object_type*)buf.pointer;
-		device->last_status = object->integer.integer;
-		device->updated = true;
-		TRACE("status %d\n", device->last_status);
+		free(buf.pointer);
+		return result != B_OK ? result : B_ERROR;
 	}
+
+	acpi_object_type* object = (acpi_object_type*)buf.pointer;
+	*statusOut = object->integer.integer;
 	free(buf.pointer);
+	return B_OK;
 }
 
 
@@ -77,8 +91,14 @@ acpi_ac_notify_handler(acpi_handle _device, uint32 value, void *context)
 	if (value != ACPI_NOTIFY_STATUS_CHANGED)
 		TRACE("notification 0x%" B_PRIx32 ", re-reading status\n", value);
 
-	acpi_ac_device_info* device = (acpi_ac_device_info*) context;
-	acpi_ac_update_status(device);
+	acpi_ac_device_info* device = (acpi_ac_device_info*)context;
+	uint64 rawStatus = 0;
+	if (acpi_ac_evaluate_status(device, &rawStatus) != B_OK)
+		return;
+
+	MutexLocker locker(device->lock);
+	acpi_ac_state_update(&device->state, rawStatus);
+	TRACE("status %u\n", device->state.last_status);
 
 	if (device->select_pool != NULL)
 		notify_select_event_pool(device->select_pool, B_SELECT_READ);
@@ -106,8 +126,19 @@ acpi_ac_uninit_device(void *_cookie)
 static status_t
 acpi_ac_open(void *_cookie, const char *path, int flags, void** cookie)
 {
-	acpi_ac_device_info *device = (acpi_ac_device_info *)_cookie;
-	*cookie = device;
+	acpi_ac_device_info* device = (acpi_ac_device_info*)_cookie;
+	acpi_ac_cookie* openCookie
+		= (acpi_ac_cookie*)malloc(sizeof(acpi_ac_cookie));
+	if (openCookie == NULL)
+		return B_NO_MEMORY;
+
+	openCookie->device = device;
+	{
+		MutexLocker locker(device->lock);
+		acpi_ac_reader_init(&openCookie->reader, &device->state);
+	}
+
+	*cookie = openCookie;
 	return B_OK;
 }
 
@@ -115,15 +146,45 @@ acpi_ac_open(void *_cookie, const char *path, int flags, void** cookie)
 static status_t
 acpi_ac_read(void* _cookie, off_t position, void *buf, size_t* num_bytes)
 {
-	acpi_ac_device_info* device = (acpi_ac_device_info*)_cookie;
+	acpi_ac_cookie* cookie = (acpi_ac_cookie*)_cookie;
+	acpi_ac_device_info* device = cookie->device;
 	if (*num_bytes < 1)
 		return B_IO_ERROR;
 
-	if (user_memcpy(buf, &device->last_status, sizeof(uint8)) < B_OK)
+	uint64 generation = 0;
+	uint8 status = 0;
+	bool hasStatus = false;
+	{
+		MutexLocker locker(device->lock);
+		hasStatus = acpi_ac_state_snapshot(&device->state, &status,
+			&generation);
+	}
+
+	if (!hasStatus) {
+		uint64 rawStatus = 0;
+		status_t evalStatus = acpi_ac_evaluate_status(device, &rawStatus);
+		if (evalStatus != B_OK) {
+			*num_bytes = 0;
+			return B_IO_ERROR;
+		}
+		MutexLocker locker(device->lock);
+		acpi_ac_state_set_initial_if_unmodified(&device->state, rawStatus);
+		hasStatus = acpi_ac_state_snapshot(&device->state, &status,
+			&generation);
+		if (!hasStatus) {
+			*num_bytes = 0;
+			return B_IO_ERROR;
+		}
+	}
+
+	if (user_memcpy(buf, &status, sizeof(uint8)) < B_OK)
 		return B_BAD_ADDRESS;
 
 	*num_bytes = 1;
-	device->updated = false;
+	{
+		MutexLocker locker(device->lock);
+		acpi_ac_reader_acknowledge(&cookie->reader, generation);
+	}
 	return B_OK;
 }
 
@@ -145,10 +206,13 @@ acpi_ac_control(void* _cookie, uint32 op, void* arg, size_t len)
 static status_t
 acpi_ac_select(void *_cookie, uint8 event, selectsync *sync)
 {
-	acpi_ac_device_info* device = (acpi_ac_device_info*)_cookie;
+	acpi_ac_cookie* cookie = (acpi_ac_cookie*)_cookie;
+	acpi_ac_device_info* device = cookie->device;
 
 	if (event != B_SELECT_READ)
 		return B_BAD_VALUE;
+
+	MutexLocker locker(device->lock);
 
 	// add the event to the pool
 	status_t error = add_select_sync_pool_entry(&device->select_pool, sync,
@@ -158,7 +222,7 @@ acpi_ac_select(void *_cookie, uint8 event, selectsync *sync)
 		return error;
 	}
 
-	if (device->updated)
+	if (acpi_ac_reader_has_update(&cookie->reader, &device->state))
 		notify_select_event(sync, event);
 
 	return B_OK;
@@ -168,11 +232,13 @@ acpi_ac_select(void *_cookie, uint8 event, selectsync *sync)
 static status_t
 acpi_ac_deselect(void *_cookie, uint8 event, selectsync *sync)
 {
-	acpi_ac_device_info* device = (acpi_ac_device_info*)_cookie;
+	acpi_ac_cookie* cookie = (acpi_ac_cookie*)_cookie;
+	acpi_ac_device_info* device = cookie->device;
 
 	if (event != B_SELECT_READ)
 		return B_BAD_VALUE;
 
+	MutexLocker locker(device->lock);
 	return remove_select_sync_pool_entry(&device->select_pool, sync, event);
 }
 
@@ -186,6 +252,7 @@ acpi_ac_close (void* cookie)
 static status_t
 acpi_ac_free (void* cookie)
 {
+	free(cookie);
 	return B_OK;
 }
 
@@ -257,18 +324,27 @@ acpi_ac_init_driver(device_node *node, void **_driverCookie)
 		(void **)&device->acpi_cookie);
 	sDeviceManager->put_node(parent);
 
-	device->last_status = 0;
+	mutex_init(&device->lock, "acpi_ac");
+	acpi_ac_state_init_unknown(&device->state);
 	device->select_pool = NULL;
-
-	// Read the current state; until now it was only read on a notify, so
-	// booting on AC reported "offline" until the adapter was replugged.
-	acpi_ac_update_status(device);
-	device->updated = false;
+	device->notify_installed = false;
 
 	status = device->acpi->install_notify_handler(device->acpi_cookie,
 		ACPI_DEVICE_NOTIFY, acpi_ac_notify_handler, device);
 	if (status != B_OK) {
 		ERROR("can't install notify handler\n");
+	} else {
+		device->notify_installed = true;
+	}
+
+	// Read the current state after installing the notify handler so no
+	// notification can be missed in between, without clobbering an early
+	// notify if one already arrived.
+	uint64 rawStatus = 0;
+	if (acpi_ac_evaluate_status(device, &rawStatus) == B_OK) {
+		MutexLocker locker(device->lock);
+		acpi_ac_state_set_initial_if_unmodified(&device->state, rawStatus);
+		TRACE("status %u\n", device->state.last_status);
 	}
 
 	*_driverCookie = device;
@@ -281,9 +357,13 @@ acpi_ac_uninit_driver(void *driverCookie)
 {
 	acpi_ac_device_info *device = (acpi_ac_device_info *)driverCookie;
 
-	device->acpi->remove_notify_handler(device->acpi_cookie,
-		ACPI_DEVICE_NOTIFY, acpi_ac_notify_handler);
+	if (device->notify_installed) {
+		device->acpi->remove_notify_handler(device->acpi_cookie,
+			ACPI_DEVICE_NOTIFY, acpi_ac_notify_handler);
+	}
 
+	delete_select_sync_pool(device->select_pool);
+	mutex_destroy(&device->lock);
 	free(device);
 }
 
