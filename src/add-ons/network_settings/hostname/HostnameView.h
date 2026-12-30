@@ -11,7 +11,7 @@
 
 
 #include <NetworkSettingsAddOn.h>
-#include <StringList.h>
+#include <String.h>
 #include <View.h>
 
 
@@ -34,12 +34,16 @@ public:
 
 private:
 			status_t			_LoadHostname();
-			status_t			_SaveHostname();
+			status_t			_SaveHostname(const BString& hostname);
+			void				_Apply();
+	static	bool				_IsValidHostname(const BString& hostname);
 
 private:
 			BNetworkSettingsItem*
 								fItem;
 			BTextControl*		fHostname;
+			BString				fOriginalHostname;
+			BString				fSavedHostname;
 
 			BButton*			fApplyButton;
 };
