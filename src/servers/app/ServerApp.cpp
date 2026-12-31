@@ -91,6 +91,12 @@ using std::nothrow;
 static const uint32 kMsgUpdateShowAllDraggers = '_adg';
 static const uint32 kMsgAppQuit = 'appQ';
 
+/*!	How many characters or strings a client can ask about at once. The size of
+	a reply with that many BRects, the largest kind of entry, still fits in an
+	int32 (and doesn't wrap around in 32 bit).
+*/
+static const int32 kMaxCount = INT32_MAX / sizeof(BRect);
+
 
 ServerApp::ServerApp(Desktop* desktop, port_id clientReplyPort,
 		port_id clientLooperPort, team_id clientTeam,
@@ -2279,7 +2285,8 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<float>(&size);
 			link.Read<uint8>(&spacing);
 			int32 numStrings;
-			if (link.Read<int32>(&numStrings) != B_OK || numStrings < 0) {
+			if (link.Read<int32>(&numStrings) != B_OK || numStrings < 0
+				|| numStrings > kMaxCount) {
 				// this results in a B_BAD_VALUE return
 				numStrings = 0;
 				size = 0.0f;
@@ -2609,7 +2616,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if (readStatus != B_OK || numChars < 0
+			if (readStatus != B_OK || numChars < 0 || numChars > kMaxCount
 				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
@@ -2682,7 +2689,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if (readStatus != B_OK || numChars < 0
+			if (readStatus != B_OK || numChars < 0 || numChars > kMaxCount
 				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
@@ -2748,7 +2755,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if (readStatus != B_OK || numChars < 0
+			if (readStatus != B_OK || numChars < 0 || numChars > kMaxCount
 				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
@@ -2835,7 +2842,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if (readStatus != B_OK || numChars < 0
+			if (readStatus != B_OK || numChars < 0 || numChars > kMaxCount
 				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
@@ -2940,7 +2947,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if (readStatus != B_OK || numChars < 0
+			if (readStatus != B_OK || numChars < 0 || numChars > kMaxCount
 				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
@@ -3042,7 +3049,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			// one more byte to terminate the characters, so that reading
 			// them stops in the array
-			if (readStatus != B_OK || numChars < 0
+			if (readStatus != B_OK || numChars < 0 || numChars > kMaxCount
 				|| (uint32)numBytes >= INT32_MAX) {
 				fLink.StartMessage(B_BAD_DATA);
 				fLink.Flush();
