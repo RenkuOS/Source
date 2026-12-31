@@ -250,6 +250,23 @@ test_autojoin_stale_not_started_ignored_after_user_join_or_link_up()
 	state.OnLinkDown();
 	state.OnAutoJoinNotStarted(seq2);
 	CHECK(state.OnScan(26 * kSec, false, seq1) == true);
+
+	// Taking the interface down ends a join, also one of the user, and the
+	// next one starts right away when it is up again.
+	CHECK(state.OnScan(27 * kSec, false, seq2) == false);
+	state.OnInterfaceDown();
+	CHECK(state.Timeout() == kAutoJoinMinTimeout);
+	CHECK(state.OnScan(28 * kSec, false, seq2) == true);
+	CHECK(seq2 != seq1);
+
+	// The late answer to the join from before must not end the new one.
+	state.OnAutoJoinNotStarted(seq1);
+	CHECK(state.OnScan(29 * kSec, false, seq1) == false);
+
+	state.OnUserJoining(30 * kSec);
+	state.OnInterfaceDown();
+	CHECK(state.Timeout() == kAutoJoinMinTimeout);
+	CHECK(state.OnScan(31 * kSec, false, seq1) == true);
 }
 
 

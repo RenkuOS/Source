@@ -213,7 +213,7 @@ InterfaceView::_Update(bool updateWirelessNetworks)
 
 	if ((flags & IFF_LINK) == 0)
 		fStatusField->SetText(B_TRANSLATE("no link"));
-	else if ((flags & (IFF_UP | IFF_CONFIGURING)) == 0)
+	else if ((flags & IFF_UP) == 0)
 		fStatusField->SetText(B_TRANSLATE("no stateful configuration"));
 	else if ((flags & IFF_CONFIGURING) == IFF_CONFIGURING)
 		fStatusField->SetText(B_TRANSLATE("configuring"));

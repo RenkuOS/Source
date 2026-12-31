@@ -49,6 +49,7 @@ AutoconfigLooper::AutoconfigLooper(BMessenger target, const char* device,
 	fRescanRunner(NULL),
 	fLastMediaStatus(0),
 	fIsWireless(false),
+	fInterfaceDown(false),
 	fAutoIPv4(autoIPv4),
 	fAutoIPv6(autoIPv6)
 {
@@ -235,7 +236,7 @@ AutoconfigLooper::_CancelRescan()
 void
 AutoconfigLooper::_ScheduleRescan()
 {
-	if (!fIsWireless)
+	if (!fIsWireless || fInterfaceDown)
 		return;
 
 	_CancelRescan();
@@ -255,8 +256,10 @@ AutoconfigLooper::_ScheduleRescan()
 void
 AutoconfigLooper::_RescanIfDisconnected()
 {
-	if (!fIsWireless || (fLastMediaStatus & IFM_ACTIVE) != 0)
+	if (!fIsWireless || fInterfaceDown
+		|| (fLastMediaStatus & IFM_ACTIVE) != 0) {
 		return;
+	}
 
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink())
@@ -293,12 +296,23 @@ AutoconfigLooper::_RequestAutoJoin()
 void
 AutoconfigLooper::_ReadyToRun()
 {
-	start_watching_network(
-		B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
+	start_watching_network(B_WATCH_NETWORK_INTERFACE_CHANGES
+		| B_WATCH_NETWORK_LINK_CHANGES | B_WATCH_NETWORK_WLAN_CHANGES, this);
 
 	BNetworkDevice device(fDevice.String());
 	fIsWireless = device.IsWireless();
 
+	_StartConfiguration();
+}
+
+
+/*!	Configures the interface if it has a link, or else looks for a network to
+	join if it is a wireless one.
+*/
+void
+AutoconfigLooper::_StartConfiguration()
+{
+	BNetworkDevice device(fDevice.String());
 	BNetworkInterface interface(fDevice.String());
 	if (interface.HasLink()) {
 		if (fAutoIPv4)
@@ -334,10 +348,77 @@ AutoconfigLooper::_ReadyToRun()
 }
 
 
+/*!	The routes of the interface were removed when it went down, and the stack
+	only restores those of its addresses. The link may have been there all the
+	time, or its changes went unnoticed, so start over as for a new interface.
+*/
+void
+AutoconfigLooper::_InterfaceWentUp()
+{
+	BNetworkInterface interface(fDevice.String());
+	if ((interface.Flags() & IFF_UP) == 0) {
+		// It went down again in the mean time
+		return;
+	}
+
+	if (!fInterfaceDown) {
+		// It was already down when we started to watch it
+		_InterfaceWentDown();
+	}
+
+	fInterfaceDown = false;
+	_StartConfiguration();
+}
+
+
+void
+AutoconfigLooper::_InterfaceWentDown()
+{
+	fInterfaceDown = true;
+	fLastMediaStatus = 0;
+
+	_CancelRescan();
+	_RemoveClient();
+	_RemoveSLAAC();
+	_RemoveDHCPv6();
+
+	// Nobody waits for an address any more, not even the default one that is
+	// set when DHCP fails: that would bring the interface up again.
+	fConfiguringFamilies.clear();
+
+	fAutoJoin.OnInterfaceDown();
+}
+
+
 void
 AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 {
 	int32 opcode;
+	if (message->FindInt32("opcode", &opcode) != B_OK)
+		return;
+
+	if (opcode == B_NETWORK_INTERFACE_CHANGED) {
+		const char* name;
+		int32 oldFlags;
+		int32 newFlags;
+		if (message->FindString("interface", &name) != B_OK || fDevice != name
+			|| message->FindInt32("old flags", &oldFlags) != B_OK
+			|| message->FindInt32("new flags", &newFlags) != B_OK) {
+			return;
+		}
+
+		if ((oldFlags & IFF_UP) != 0 && (newFlags & IFF_UP) == 0)
+			_InterfaceWentDown();
+		else if ((oldFlags & IFF_UP) == 0 && (newFlags & IFF_UP) != 0)
+			_InterfaceWentUp();
+		return;
+	}
+
+	if (fInterfaceDown) {
+		// _InterfaceWentUp() looks at the link itself
+		return;
+	}
+
 	BString device;
 	if (message->FindString("device", &device) != B_OK) {
 		if (message->FindString("interface", &device) != B_OK)
@@ -356,7 +437,7 @@ AutoconfigLooper::_NetworkMonitorNotification(BMessage* message)
 		device.Prepend("/dev/");
 	}
 
-	if (device != fDevice || message->FindInt32("opcode", &opcode) != B_OK)
+	if (device != fDevice)
 		return;
 
 	switch (opcode) {
