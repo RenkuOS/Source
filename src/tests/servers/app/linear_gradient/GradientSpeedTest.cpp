@@ -33,10 +33,10 @@
 static const int32 kFillCount = 300;
 static const int32 kRounds = 10;
 
-// The focus gradient needs up to 1.5 times as long as the diamond one, and up to
-// twice as long with the focus off the center. Solving the quadratic equation of
-// AGG for each pixel took 4 times as long.
-static const int32 kMaxFocusPercent = 200;
+// The focus gradient needs up to 2.2 times as long as the diamond one (on a
+// Raspberry Pi 4), with the focus off the center, too. Solving the quadratic
+// equation of AGG for each pixel took 2.8 to 4 times as long.
+static const int32 kMaxFocusPercent = 250;
 static const int32 kMaxOffCenterPercent = 300;
 
 static const BRect kSquare(10, 10, 109, 109);
