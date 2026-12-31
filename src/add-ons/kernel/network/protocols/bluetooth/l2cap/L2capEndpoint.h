@@ -22,7 +22,8 @@
 class L2capEndpoint;
 
 
-class L2capEndpoint : public net_protocol, public ProtocolSocket, public AVLTreeNode {
+class L2capEndpoint : public net_protocol, public ProtocolSocket, public AVLTreeNode,
+	public DoublyLinkedListLinkImpl<L2capEndpoint> {
 public:
 						L2capEndpoint(net_socket* socket);
 	virtual				~L2capEndpoint();
@@ -116,6 +117,9 @@ private:
 	} fState;
 
 	HciConnection*	fConnection;
+	bool			fFixedChannel;
+		// bound to a fixed channel (ATT, SMP) of fConnection: it was open
+		// with the link and needs no signaling, close() just unbinds
 
 	ConditionVariable fCommandWait;
 	ConditionVariable fSendWait;

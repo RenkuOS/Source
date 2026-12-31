@@ -10,6 +10,7 @@
 
 #include <bluetooth/bluetooth.h>
 #include <bluetooth/bdaddrUtils.h>
+#include <bluetooth/HCI/btHCI_command.h>
 #include <bluetooth/L2CAP/btL2CAP.h>
 
 #include <btDebug.h>
@@ -45,6 +46,8 @@ HciConnection::HciConnection(hci_id hid)
 	authenticatingUntil = 0;
 	securityRequests = 0;
 	encryptionRequests = 0;
+	isLE = false;
+	peerAddressType = HCI_LE_ADDR_TYPE_PUBLIC;
 }
 
 
@@ -120,6 +123,11 @@ DeleteConnection(HciConnection* conn)
 			&& conn->GetDoublyLinkedListLink()->previous == NULL
 			&& conn != sConnectionList.Head())
 			return B_ERROR;
+
+		conn->status = HCI_CONN_CLOSED;
+			// under the list lock: whoever looks the connection up and still
+			// finds it open has not missed the L2CAP notification below (see
+			// L2capEndpointManager::BindToFixedChannel)
 	}
 
 	DisconnectL2capEndpoints(conn);
@@ -201,6 +209,9 @@ DisconnectL2capEndpoints(HciConnection* conn)
 	source.l2cap_bdaddr = conn->destination;
 	error->source = (struct sockaddr*)&source;
 	error->interface_address = &conn->interface_address;
+	error->type = conn->handle;
+		// one device can have a classic and an LE link up at once, under
+		// the same address: only the handle names the exact link going away
 	status = L2cap->error_received(B_NET_ERROR_UNREACH_HOST, NULL, error);
 	if (status != B_OK) {
 		error->interface_address = NULL;
