@@ -47,8 +47,10 @@ target desktop {
 		launch /system/bin/dstcheck
 	}
 
+	# a network that has just come up may not reach a time server yet, so
+	# both of these try again
 	job update-time {
-		launch /system/preferences/Time --update
+		launch /bin/sh -c "for i in 1 2 3 4 5 6; do /system/preferences/Time --update && break; sleep 10; done"
 		if setting ~/config/settings/networktime\ settings "synchronize at boot"
 		on network_available
 	}
@@ -56,7 +58,7 @@ target desktop {
 	# before Time has run there is no settings file: then only set a clock that
 	# is not set, as another system may keep the hardware clock in local time
 	job set-time {
-		launch /bin/sh -c "[ $(date +%Y) -gt 2000 ] || exec /system/preferences/Time --update"
+		launch /bin/sh -c "for i in 1 2 3 4 5 6; do [ $(date +%Y) -gt 2000 ] && break; /system/preferences/Time --update; sleep 10; done"
 		if not file_exists ~/config/settings/networktime\ settings
 		on network_available
 	}
