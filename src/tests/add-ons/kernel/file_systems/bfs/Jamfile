@@ -12,6 +12,10 @@ SimpleTest bfs_attribute_iterator_test :
 	bfs_attribute_iterator_test.cpp
 	: be ;
 
+SimpleTest bfs_attr_partial_write_test :
+	bfs_attr_partial_write_test.cpp
+	: be ;
+
 SimpleTest bfs_attr_write_quota_test :
 	bfs_attr_write_quota_test.c
 ;
