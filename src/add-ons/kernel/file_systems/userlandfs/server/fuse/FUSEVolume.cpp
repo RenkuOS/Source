@@ -400,6 +400,7 @@ struct FUSEVolume::LockIterator {
 	FUSENode*	nextNode;
 	FUSENode*	stopBeforeNode;
 	bool		writeLock;
+	bool		nodeMoved;
 
 	LockIterator(FUSEVolume* volume, FUSENode* node, bool writeLock,
 		FUSENode* stopBeforeNode)
@@ -409,7 +410,8 @@ struct FUSEVolume::LockIterator {
 		lastLockedNode(NULL),
 		nextNode(node),
 		stopBeforeNode(stopBeforeNode),
-		writeLock(writeLock)
+		writeLock(writeLock),
+		nodeMoved(false)
 	{
 	}
 
@@ -418,41 +420,47 @@ struct FUSEVolume::LockIterator {
 		Unlock();
 	}
 
-	void SetTo(FUSEVolume* volume, FUSENode* node, bool writeLock,
-		FUSENode* stopBeforeNode)
-	{
-		Unlock();
-
-		this->volume = volume;
-		this->firstNode = node;
-		this->lastLockedNode = NULL;
-		this->nextNode = node;
-		this->stopBeforeNode = stopBeforeNode;
-		this->writeLock = writeLock;
-	}
-
+	/*!	Locks the next node. If that had to be waited for, the volume lock was
+		released meanwhile, and \a _volumeUnlocked is set to \c true. If the
+		node locked before has another parent by now, nothing is locked and
+		nodeMoved is set, too: the caller has to unlock everything and to start
+		again.
+	*/
 	status_t LockNext(bool* _done, bool* _volumeUnlocked)
 	{
+		*_done = false;
+
+		if (_CheckNodeMoved()) {
+			*_volumeUnlocked = true;
+			return B_OK;
+		}
+
 		// increment the ref count first
 		nextNode->refCount++;
 
-		if (volume->fLockManager.TryGenericLock(
-				nextNode == firstNode && writeLock, nextNode)) {
+		const bool write = nextNode == firstNode && writeLock;
+		if (volume->fLockManager.TryGenericLock(write, nextNode)) {
 			// got the lock
 			*_volumeUnlocked = false;
 		} else {
 			// node is locked -- we need to unlock the volume and wait for
 			// the lock
 			volume->fLock.Unlock();
-			status_t error = volume->fLockManager.GenericLock(
-				nextNode == firstNode && writeLock, nextNode);
+			status_t error = volume->fLockManager.GenericLockWithTimeout(write,
+				nextNode, B_INFINITE_TIMEOUT);
 			volume->fLock.Lock();
 
-			*_volumeUnlocked = false;
+			*_volumeUnlocked = true;
 
 			if (error != B_OK) {
 				volume->_PutNode(nextNode);
 				return error;
+			}
+
+			if (_CheckNodeMoved()) {
+				volume->fLockManager.GenericUnlock(write, nextNode);
+				volume->_PutNode(nextNode);
+				return B_OK;
 			}
 		}
 
@@ -493,6 +501,14 @@ struct FUSEVolume::LockIterator {
 	{
 		lastLockedNode = NULL;
 		nextNode = firstNode;
+	}
+
+private:
+	bool _CheckNodeMoved()
+	{
+		nodeMoved = lastLockedNode != NULL
+			&& lastLockedNode->Parent() != nextNode;
+		return nodeMoved;
 	}
 };
 
@@ -2939,37 +2955,40 @@ FUSEVolume::_LockNodeChain(FUSENode* node, bool lockParent, bool writeLock)
 
 	FUSENode* originalNode = node;
 
-	if (lockParent && node != NULL)
-		node = node->Parent();
+	while (true) {
+		node = originalNode;
+		if (lockParent && node != NULL)
+			node = node->Parent();
 
-	if (node == NULL)
-		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+		if (node == NULL)
+			RETURN_ERROR(B_ENTRY_NOT_FOUND);
 
-	LockIterator iterator(this, node, writeLock, NULL);
+		LockIterator iterator(this, node, writeLock, NULL);
 
-	bool done;
-	do {
-		bool volumeUnlocked;
-		status_t error = iterator.LockNext(&done, &volumeUnlocked);
-		if (error != B_OK)
-			RETURN_ERROR(error);
+		bool retry = false;
+		bool done;
+		do {
+			bool volumeUnlocked;
+			status_t error = iterator.LockNext(&done, &volumeUnlocked);
+			if (error != B_OK)
+				RETURN_ERROR(error);
 
-		if (volumeUnlocked) {
-			// check whether we're still locking the right node
-			if (lockParent && originalNode->Parent() != node) {
-				// We don't -- unlock everything and try again.
-				node = originalNode->Parent();
-				iterator.SetTo(this, node, writeLock, NULL);
-			}
-		}
-	} while (!done);
+			// If we had to wait, check whether we're still locking the right
+			// nodes. If we don't, unlock everything and try again.
+			retry = volumeUnlocked && (iterator.nodeMoved
+				|| (lockParent && originalNode->Parent() != node));
+		} while (!done && !retry);
 
-	// Fail, if we couldn't lock all nodes up to the root.
-	if (iterator.lastLockedNode != fRootNode)
-		RETURN_ERROR(B_ENTRY_NOT_FOUND);
+		if (retry)
+			continue;
 
-	iterator.Detach();
-	return B_OK;
+		// Fail, if we couldn't lock all nodes up to the root.
+		if (iterator.lastLockedNode != fRootNode)
+			RETURN_ERROR(B_ENTRY_NOT_FOUND);
+
+		iterator.Detach();
+		return B_OK;
+	}
 }
 
 
@@ -3095,7 +3114,8 @@ FUSEVolume::_LockNodeChainsInternal(FUSENode* node1, bool lockParent1,
 
 			if (volumeUnlocked) {
 				// check whether we're still locking the right nodes
-				if ((lockParent1 && originalNode1->Parent() != node1)
+				if (iterator.nodeMoved
+					|| (lockParent1 && originalNode1->Parent() != node1)
 					|| (lockParent2 && originalNode2->Parent() != node2)) {
 					// We don't -- unlock everything and retry.
 					*_retry = true;
@@ -3125,6 +3145,8 @@ FUSEVolume::_LockNodeChainsInternal(FUSENode* node1, bool lockParent1,
 	// use the respective iterator.
 	LockIterator& iterator = node2 == commonAncestor && writeLock2
 		? iterator2 : iterator1;
+	FUSENode* top1 = iterator1.lastLockedNode;
+	FUSENode* top2 = iterator2.lastLockedNode;
 	iterator.SetStopBeforeNode(NULL);
 
 	bool done;
@@ -3136,7 +3158,8 @@ FUSEVolume::_LockNodeChainsInternal(FUSENode* node1, bool lockParent1,
 
 		if (volumeUnlocked) {
 			// check whether we're still locking the right nodes
-			if ((lockParent1 && originalNode1->Parent() != node1)
+			if (iterator.nodeMoved
+				|| (lockParent1 && originalNode1->Parent() != node1)
 				|| (lockParent2 && originalNode2->Parent() != node2)) {
 				// We don't -- unlock everything and retry.
 				*_retry = true;
@@ -3161,6 +3184,15 @@ FUSEVolume::_LockNodeChainsInternal(FUSENode* node1, bool lockParent1,
 					return B_OK;
 				}
 			}
+		}
+
+		// Until the common ancestor was locked, the upper end of the other
+		// branch could still be moved, even to a place below the same ancestor.
+		if (iterator.lastLockedNode == commonAncestor
+			&& ((top1 != NULL && top1->Parent() != commonAncestor)
+				|| (top2 != NULL && top2->Parent() != commonAncestor))) {
+			*_retry = true;
+			return B_OK;
 		}
 	} while (!done);
 
