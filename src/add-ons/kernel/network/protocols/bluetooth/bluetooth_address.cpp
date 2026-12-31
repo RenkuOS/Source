@@ -20,6 +20,7 @@
 #include <NetUtilities.h>
 
 #include <memory.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -33,12 +34,23 @@ extern net_stack_module_info* gStackModule;
 extern status_t bluetooth_std_ops(int32 op, ...);
 
 
+static inline bool
+is_l2cap_address(const sockaddr* address)
+{
+	// The minimum length that holds the address field: an older, shorter
+	// sockaddr_l2cap, without the trailing l2cap_cid, is still taken.
+	// (A sockaddr_sco is shorter than that, there is no overlap.)
+	return address->sa_len
+		>= offsetof(sockaddr_l2cap, l2cap_bdaddr) + sizeof(bdaddr_t);
+}
+
+
 static inline const bdaddr_t*
 get_bdaddr(const sockaddr* address)
 {
 	if (address == NULL)
 		return NULL;
-	if (address->sa_len == sizeof(sockaddr_l2cap))
+	if (is_l2cap_address(address))
 		return &((const sockaddr_l2cap*)address)->l2cap_bdaddr;
 	if (address->sa_len == sizeof(sockaddr_sco))
 		return &((const sockaddr_sco*)address)->sco_bdaddr;
@@ -51,7 +63,7 @@ get_bdaddr(sockaddr* address)
 {
 	if (address == NULL)
 		return NULL;
-	if (address->sa_len == sizeof(sockaddr_l2cap))
+	if (is_l2cap_address(address))
 		return &((sockaddr_l2cap*)address)->l2cap_bdaddr;
 	if (address->sa_len == sizeof(sockaddr_sco))
 		return &((sockaddr_sco*)address)->sco_bdaddr;
@@ -81,7 +93,7 @@ bluetooth_is_empty_address(const sockaddr* address, bool checkPort)
 	if (!emptyAddr)
 		return false;
 
-	if (checkPort && address->sa_len == sizeof(sockaddr_l2cap))
+	if (checkPort && is_l2cap_address(address))
 		return ((const sockaddr_l2cap*)address)->l2cap_psm == 0;
 
 	return true;

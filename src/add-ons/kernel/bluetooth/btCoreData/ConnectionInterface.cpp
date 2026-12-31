@@ -123,6 +123,11 @@ DeleteConnection(HciConnection* conn)
 			&& conn->GetDoublyLinkedListLink()->previous == NULL
 			&& conn != sConnectionList.Head())
 			return B_ERROR;
+
+		conn->status = HCI_CONN_CLOSED;
+			// under the list lock: whoever looks the connection up and still
+			// finds it open has not missed the L2CAP notification below (see
+			// L2capEndpointManager::BindToFixedChannel)
 	}
 
 	DisconnectL2capEndpoints(conn);
