@@ -1337,6 +1337,10 @@ dosfs_fsync(fs_volume* volume, fs_vnode* vnode, bool dataOnly)
 }
 
 
+/*! The caller must not hold the node lock, except for the write lock on a volume
+	mounted with op sync: there the pages are written by the calling thread, which
+	may read-lock the node again.
+*/
 static status_t
 _dosfs_fsync(struct vnode* bsdNode)
 {
@@ -1344,15 +1348,19 @@ _dosfs_fsync(struct vnode* bsdNode)
 	msdosfsmount* fatVolume = reinterpret_cast<msdosfsmount*>(bsdVolume->mnt_data);
 	denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
 
-	ReadLocker locker(bsdNode->v_vnlock->haikuRW);
-
 	status_t status = B_OK;
 	if (bsdNode->v_cache != NULL) {
+		// Do not hold the node lock here: writing the pages read-locks the node
+		// (see dosfs_io() and dosfs_write_pages()). Read-locking it twice would
+		// deadlock when another thread asks for the write lock in between.
 		PRINT("fsync:  file_cache_sync\n");
 		status = file_cache_sync(bsdNode->v_cache);
-	} else {
-		status = sync_clusters(bsdNode);
 	}
+
+	ReadLocker locker(bsdNode->v_vnlock->haikuRW);
+
+	if (bsdNode->v_cache == NULL)
+		status = sync_clusters(bsdNode);
 
 	// If user chose op sync mode, flush the whole block cache. This will ensure that
 	// the metadata that is external to the direntry (FAT chain for this file and all directory
