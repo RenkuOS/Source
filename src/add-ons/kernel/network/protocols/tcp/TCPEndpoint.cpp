@@ -1117,11 +1117,16 @@ TCPEndpoint::ReadData(size_t numBytes, uint32 flags, net_buffer** _buffer)
 			return B_OK;
 		}
 
+		// Reading was shut down: hand out what is queued, then the end of
+		// the stream, also to a caller that won't wait.
+		if ((fFlags & FLAG_NO_RECEIVE) != 0) {
+			if (fReceiveQueue.Available() > 0)
+				break;
+			return B_OK;
+		}
+
 		if (timeout == 0)
 			return B_WOULD_BLOCK;
-
-		if ((fFlags & FLAG_NO_RECEIVE) != 0)
-			return B_OK;
 
 		status_t status = _WaitForCondition(fReceiveCondition, locker, timeout);
 		if (status < B_OK) {
