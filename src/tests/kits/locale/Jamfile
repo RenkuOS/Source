@@ -29,6 +29,7 @@ UnitTestLib liblocaletest.so :
 	DateTimeFormatTest.cpp
 	DefaultCatalogTest.cpp
 	DurationFormatTest.cpp
+	FormatBufferTest.cpp
 	LanguageIconTest.cpp
 	LanguageTest.cpp
 	LocaleTest.cpp
