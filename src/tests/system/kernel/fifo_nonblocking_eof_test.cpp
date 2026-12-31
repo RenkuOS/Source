@@ -114,7 +114,42 @@ test_unread_data_discarded(void)
 }
 
 
-/*!	poll() already reports POLLHUP here; read() must agree with it. */
+/*!	A reader that opened before any writer must not see the FIFO
+	disconnected yet, or poll() wakes it for an end of file before a writer
+	could come (as Linux and FreeBSD do). Once a writer has opened and closed
+	again, poll() reports POLLHUP and read() returns 0. */
+static int
+test_poll_waits_for_writer(void)
+{
+	int fd = open(kFifoPath, O_RDONLY | O_NONBLOCK);
+	if (fd < 0)
+		return check("open for poll before a writer", false, strerror(errno));
+
+	struct pollfd pollFD = { fd, POLLIN, 0 };
+	int count = poll(&pollFD, 1, 0);
+	int failed = check("poll before any writer reports nothing",
+		count == 0, "POLLHUP before a writer came");
+
+	int writer = open(kFifoPath, O_WRONLY | O_NONBLOCK);
+	if (writer < 0) {
+		close(fd);
+		return check("open O_WRONLY|O_NONBLOCK", false, strerror(errno));
+	}
+	close(writer);
+
+	pollFD.revents = 0;
+	poll(&pollFD, 1, 0);
+	char buffer[64];
+	ssize_t bytesRead = read(fd, buffer, sizeof(buffer));
+	failed |= check("POLLHUP and end of file after the writer left",
+		(pollFD.revents & POLLHUP) != 0 && bytesRead == 0,
+		"no POLLHUP or no end of file");
+	close(fd);
+	return failed;
+}
+
+
+/*!	If poll() reports POLLHUP, read() must agree with it. */
 static int
 test_poll_agrees(void)
 {
@@ -149,6 +184,7 @@ main(void)
 	failed |= test_writer_gone();
 	failed |= test_unread_data_discarded();
 	failed |= test_poll_agrees();
+	failed |= test_poll_waits_for_writer();
 
 	unlink(kFifoPath);
 	printf("%s\n", failed != 0 ? "FAILED" : "all ok");
