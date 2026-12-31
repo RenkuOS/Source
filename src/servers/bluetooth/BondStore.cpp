@@ -528,6 +528,24 @@ BondStore::Describe(BMessage& bonds) const
 }
 
 
+/*!	The addresses of the bonds that have an LE part: the devices a
+	reconnect watch waits for. Copies, like everything the store gives out.
+*/
+void
+BondStore::LeBondedAddresses(BObjectList<bdaddr_t, true>& _addresses) const
+{
+	BAutolock locker(fLock);
+	for (int32 i = 0; i < fBonds.CountItems(); i++) {
+		const BondRecord& record = fBonds.ItemAt(i)->record;
+		if (record.leAddressType == kLeAddressNone)
+			continue;
+		bdaddr_t* address = new(std::nothrow) bdaddr_t(record.address);
+		if (address != NULL && !_addresses.AddItem(address))
+			delete address;
+	}
+}
+
+
 status_t
 BondStore::Import(const bdaddr_t& remote, const linkkey_t& key,
 	uint8 keyType)

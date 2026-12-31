@@ -21,6 +21,8 @@
 
 // The HID service and what is in it (HOGP 1.0, HID Service 2.*)
 static const uint16 kUuidHidService = 0x1812;
+static const uint16 kUuidGapService = 0x1800;
+static const uint16 kUuidPreferredConnectionParameters = 0x2a04;
 static const uint16 kUuidReportMap = 0x2a4b;
 static const uint16 kUuidReport = 0x2a4d;
 static const uint16 kUuidProtocolMode = 0x2a4e;
@@ -257,7 +259,110 @@ HogpDriver::_Setup()
 
 	TRACE_BT("HOGP: %" B_PRId32 " input report(s) running, report IDs %s\n",
 		enabled, fUsesReportIDs ? "on" : "off");
+
+	// the device is running: let it have the connection parameters it
+	// needs to sleep without losing the link
+	_UpdateConnectionParameters();
 	return B_OK;
+}
+
+
+/*!	Grants the device the connection parameters it prefers - above all the
+	slave latency that lets it sleep. The link came up with latency 0: an
+	idle mouse that naps misses connection events until the controller
+	times the link out within minutes. What the device wants is in the GAP
+	Peripheral Preferred Connection Parameters characteristic (0x2a04);
+	without one it still gets a latency good for a HID device. (The device
+	also asks by an L2CAP Connection Parameter Update Request, which the
+	kernel accepts but nobody acts on - no path leads from that handler up
+	here yet; the read covers the HID devices in practice, they advertise
+	their preferences there.)
+*/
+void
+HogpDriver::_UpdateConnectionParameters()
+{
+	if (fPairing == NULL)
+		return;
+
+	// what is granted when the device does not say: the intervals the LE
+	// Create Connection asked for, latency for ~1.5 s naps, a timeout
+	// with room to spare
+	uint16 intervalMin = 0x0018;	// 30 ms, in units of 1.25 ms
+	uint16 intervalMax = 0x0028;	// 50 ms
+	uint16 latency = 30;			// connection events the device may skip
+	uint16 timeout = 0x0258;		// 6 s, in units of 10 ms
+
+	BObjectList<GattService, true> services(1);
+	if (fClient.DiscoverPrimaryServices(kUuidGapService, services) == B_OK
+		&& services.CountItems() > 0) {
+		GattService* gap = services.ItemAt(0);
+		BObjectList<GattCharacteristic, true> characteristics(8);
+		if (fClient.DiscoverCharacteristics(gap->startHandle,
+				gap->endHandle, characteristics) != B_OK)
+			characteristics.MakeEmpty();
+		for (int32 i = 0; i < characteristics.CountItems(); i++) {
+			GattCharacteristic* characteristic = characteristics.ItemAt(i);
+			if (characteristic->uuid16 != kUuidPreferredConnectionParameters)
+				continue;
+
+			BMallocIO value;
+			if (fClient.ReadValue(characteristic->valueHandle, value) == B_OK
+				&& value.BufferLength() >= 8) {
+				// min and max interval, latency, timeout: four little-endian
+				// uint16, 0xffff where the device has no preference
+				const uint8* bytes = (const uint8*)value.Buffer();
+				uint16 given[4];
+				for (int32 j = 0; j < 4; j++)
+					given[j] = bytes[2 * j] | (bytes[2 * j + 1] << 8);
+				TRACE_BT("HOGP: the device prefers interval %u-%u latency %u"
+					" timeout %u\n", given[0], given[1], given[2], given[3]);
+
+				// each field in the range the spec allows replaces the
+				// default (intervals 7.5 ms to 4 s, latency to 499,
+				// timeout 100 ms to 32 s)
+				if (given[0] >= 0x0006 && given[0] <= 0x0c80)
+					intervalMin = given[0];
+				if (given[1] >= 0x0006 && given[1] <= 0x0c80)
+					intervalMax = given[1];
+				if (given[2] <= 0x01f3)
+					latency = given[2];
+				if (given[3] >= 0x000a && given[3] <= 0x0c80)
+					timeout = given[3];
+			}
+			break;
+		}
+	}
+
+	// a device that names only its minimum (max absent or 0xffff) means
+	// "at least this slow": raise the ceiling to it, never undercut it
+	if (intervalMin > intervalMax)
+		intervalMax = intervalMin;
+
+	// The controller refuses parameters the link cannot survive: the
+	// supervision timeout must cover two full latency stretches,
+	// timeout * 10 ms > 2 * (1 + latency) * intervalMax * 1.25 ms, that
+	// is timeout * 4 > (1 + latency) * intervalMax. A device whose own
+	// numbers break it gets a longer timeout, or less latency when not
+	// even the longest (32 s) is enough.
+	uint32 stretch = (uint32)(latency + 1) * intervalMax;
+	if ((uint32)timeout * 4 <= stretch) {
+		if (stretch / 4 < 0x0c80)
+			timeout = (uint16)(stretch / 4 + 1);
+		else {
+			timeout = 0x0c80;
+			latency = (uint16)((uint32)timeout * 2 / intervalMax);
+			if (latency > 0x01f3)
+				latency = 0x01f3;
+		}
+	}
+
+	status_t status = fPairing->UpdateConnectionParameters(fPeer,
+		intervalMin, intervalMax, latency, timeout);
+	if (status == B_OK) {
+		TRACE_BT("HOGP: asked for interval %u-%u latency %u timeout %u\n",
+			intervalMin, intervalMax, latency, timeout);
+	} else
+		TRACE_BT("HOGP: no connection update: %s\n", strerror(status));
 }
 
 

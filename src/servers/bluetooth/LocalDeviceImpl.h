@@ -47,7 +47,8 @@ struct ServerRemoteDevice
 							outgoing(false),
 							services_running(0),
 							peer_io_capability(kUnknownIOCapability),
-							hogp_running(0)
+							hogp_running(0),
+							hogp_failures(0)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
 							memset(classOfDevice, 0, sizeof(classOfDevice));
@@ -81,6 +82,11 @@ struct ServerRemoteDevice
 	int32				hogp_running;
 		// a HID-over-GATT worker drives the device now (set and cleared
 		// atomically: the worker runs on a thread of its own)
+	int32				hogp_failures;
+		// workers in a row that gave the device up (no HID service, setup
+		// failed); zeroed by one that served it out. The reconnect watch
+		// stops trying a device after a few: without this, a bonded non-HID
+		// device in range would be reconnected and dropped in a loop.
 };
 
 // no link uses it: the handles go up to 0x0eff
@@ -203,6 +209,18 @@ private:
 		// through it, to this object, so the destructor cancels them and
 		// waits for the count to drop before tearing anything down
 
+	// The reconnect watch: a low-duty passive LE scan that waits for a
+	// bonded LE input device (they sleep and drop the link) to advertise
+	// again, so it can be connected and driven without the user asking.
+	// It must not fight whoever else wants the radio: see
+	// _UpdateReconnectWatch(), the one method that moves this.
+	enum {
+		kWatchOff,		// nothing bonded and disconnected to wait for
+		kWatchArmed,	// the watch scan runs in the controller
+		kWatchPaused	// an inquiry or an LE connect owns the radio
+	};
+	int32				fReconnectWatch;
+
 	void SaveRemoteDevices();
 	void _WriteClassOfDevice();
 	void LoadRemoteDevices();
@@ -236,7 +254,13 @@ private:
 	// LE scan, ridden along with the inquiry
 	bool _IsLESupported();
 	void _StartLEScan();
+	void _StartLEScanWith(uint16 interval, uint16 window);
 	void _StopLEScan();
+
+	// the reconnect watch over the bonded LE input devices
+	bool _WantsReconnect(const bdaddr_t& address);
+	bool _HasWatchedLEDevices();
+	void _UpdateReconnectWatch();
 	void LEMetaEvent(struct hci_event_header* event, BMessage* request);
 	void LEAdvertisingReport(uint8* data, size_t length, BMessage* request);
 	void RemoteNameRequestComplete(struct hci_ev_remote_name_request_complete_reply*

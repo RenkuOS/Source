@@ -42,6 +42,7 @@ private:
 			struct Report;
 
 			status_t			_Setup();
+			void				_UpdateConnectionParameters();
 			status_t			_DiscoverReports(uint16 serviceStart,
 									uint16 serviceEnd, uint16* reportMapHandle,
 									uint16* protocolModeHandle);
@@ -70,8 +71,8 @@ private:
 	Read BD_ADDR made it: the link then stays in the clear). \a aborted,
 	polled in the receive loops, calls the thread back home: the owner sets
 	it (and SmpPairing::Abort()) before anything the worker uses goes away.
-	TODO: reconnecting when the device comes back (it advertises again);
-	nothing here remembers the device.
+	When the device sleeps and comes back, the reconnect watch of
+	LocalDeviceImpl catches its advertising and runs a new worker.
 */
 status_t run_hogp_device(const bdaddr_t& peer, uint8 addressType,
 	SmpPairing* pairing, int32* aborted);

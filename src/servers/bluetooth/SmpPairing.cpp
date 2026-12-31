@@ -337,6 +337,34 @@ SmpPairing::IsBonded(const bdaddr_t& peer) const
 }
 
 
+/*!	LE Connection Update on the open link to \a peer (intervals in
+	1.25 ms units, the timeout in 10 ms units). Lives here for its
+	delegate: the raw HCI command goes the same way as LE Start
+	Encryption. Fire and forget - the controller answers with the LE
+	Connection Update Complete subevent, to the server's event thread.
+*/
+status_t
+SmpPairing::UpdateConnectionParameters(const bdaddr_t& peer,
+	uint16 intervalMin, uint16 intervalMax, uint16 latency, uint16 timeout)
+{
+	uint16 handle;
+	status_t status = fDelegate->LeConnectionOf(peer, handle);
+	if (status != B_OK)
+		return status;
+
+	BluetoothCommand<typed_command(hci_cp_le_connection_update)> command(
+		OGF_LE_CONTROLLER, OCF_LE_CONNECTION_UPDATE);
+	command->handle = B_HOST_TO_LENDIAN_INT16(handle);
+	command->conn_interval_min = B_HOST_TO_LENDIAN_INT16(intervalMin);
+	command->conn_interval_max = B_HOST_TO_LENDIAN_INT16(intervalMax);
+	command->conn_latency = B_HOST_TO_LENDIAN_INT16(latency);
+	command->supervision_timeout = B_HOST_TO_LENDIAN_INT16(timeout);
+	command->min_ce_length = 0;
+	command->max_ce_length = 0;
+	return fDelegate->IssueCommand(command.Data(), command.Size());
+}
+
+
 void
 SmpPairing::HandleEncryptionChange(uint16 handle, uint8 status, uint8 enabled)
 {

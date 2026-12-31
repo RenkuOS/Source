@@ -62,6 +62,12 @@ public:
 									// a later connection, with the kept LTK
 			bool				IsBonded(const bdaddr_t& peer) const;
 									// whether the bond has an LE part
+			status_t			UpdateConnectionParameters(
+									const bdaddr_t& peer,
+									uint16 intervalMin, uint16 intervalMax,
+									uint16 latency, uint16 timeout);
+									// LE Connection Update on the open link,
+									// through the delegate kept here
 
 			// the events of the controller, fed by its event thread
 			void				HandleEncryptionChange(uint16 handle,

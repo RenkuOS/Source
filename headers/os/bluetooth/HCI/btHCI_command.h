@@ -510,6 +510,17 @@ struct hci_command_header {
 	#define OCF_LE_CREATE_CONN_CANCEL	0x000E
 	/* no parameters (§7.8.13) */
 
+	#define OCF_LE_CONNECTION_UPDATE	0x0013
+	struct hci_cp_le_connection_update {
+		uint16		handle;
+		uint16		conn_interval_min;		/* units of 1.25 ms */
+		uint16		conn_interval_max;		/* units of 1.25 ms */
+		uint16		conn_latency;			/* in connection events */
+		uint16		supervision_timeout;	/* units of 10 ms */
+		uint16		min_ce_length;			/* units of 0.625 ms */
+		uint16		max_ce_length;			/* units of 0.625 ms */
+	} __attribute__ ((packed));
+
 	#define OCF_LE_START_ENCRYPTION		0x0019
 	struct hci_cp_le_start_encryption {
 		uint16		handle;

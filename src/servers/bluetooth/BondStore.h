@@ -170,6 +170,9 @@ public:
 			status_t			Remove(const bdaddr_t& remote);
 			void				Describe(BMessage& bonds) const;
 				// a "bond" message for each, never with the key
+			void				LeBondedAddresses(BObjectList<bdaddr_t,
+									true>& _addresses) const;
+				// of every bond with an LE part: whom a reconnect watches
 
 			// a bond kept by a version before this store
 			status_t			Import(const bdaddr_t& remote,

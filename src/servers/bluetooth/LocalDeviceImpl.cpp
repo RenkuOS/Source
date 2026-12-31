@@ -45,6 +45,10 @@
 // the size of one response in an inquiry result event, with or without RSSI
 static const size_t kInquiryResponseSize = 14;
 
+// HOGP workers in a row that may give a device up before the reconnect
+// watch stops trying it (see ServerRemoteDevice::hogp_failures)
+static const int32 kHogpGiveUp = 3;
+
 
 // Factory methods
 LocalDeviceImpl*
@@ -93,7 +97,8 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	fLEConnectAttempt(0),
 	fLEConnectPending(false),
 	fRunningWorkers(0),
-	fWorkersAborted(0)
+	fWorkersAborted(0),
+	fReconnectWatch(kWatchOff)
 {
 	fLEConnectPeer = bdaddrUtils::NullAddress();
 	LoadRemoteDevices();
@@ -681,6 +686,21 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 				BMessage done(kMsgResetComplete);
 				done.AddInt32("hci_id", GetID());
 				be_app_messenger.SendMessage(&done);
+			}
+
+			// The watch scan is fire and forget (no petition): a controller
+			// that refuses the Scan Enable (say, while it initiates a
+			// connection) must not leave the watch believing it listens.
+			if (commandComplete->opcode
+					== PACK_OPCODE(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_ENABLE)
+				&& event->elen >= sizeof(struct hci_ev_cmd_complete) + 1
+				&& *(uint8*)(commandComplete + 1) != BT_OK
+				&& fReconnectWatch == kWatchArmed) {
+				TRACE_BT("LocalDeviceImpl: the watch scan was refused "
+					"(%#x)\n", *(uint8*)(commandComplete + 1));
+				fLEScanActive = false;
+				fReconnectWatch = kWatchPaused;
+					// re-armed on the next change of its inputs
 			}
 
 			request = FindPetition(event->ecode, commandComplete->opcode,
@@ -1338,6 +1358,7 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 					reply.AddData("bdaddr", B_ANY_TYPE, bdaddr,
 						sizeof(bdaddr_t));
 				}
+				_UpdateReconnectWatch();
 
 				reply.what = BT_MSG_CONN_FAILED;
 				reply.AddUInt8("status", event->status);
@@ -1651,6 +1672,7 @@ void
 LocalDeviceImpl::InquiryComplete(uint8* status, BMessage* request)
 {
 	_StopLEScan();
+	_UpdateReconnectWatch();
 
 	BMessage reply(BT_MSG_INQUIRY_COMPLETED);
 
@@ -1692,16 +1714,39 @@ LocalDeviceImpl::_IsLESupported()
 void
 LocalDeviceImpl::_StartLEScan()
 {
-	if (!_IsLESupported() || fLEScanActive)
+	if (!_IsLESupported())
+		return;
+
+	// the inquiry owns the radio now: a running watch scan makes way (its
+	// long idle stretches would miss most of the discovery), until
+	// InquiryComplete() re-arms it
+	if (fReconnectWatch == kWatchArmed) {
+		_StopLEScan();
+		fReconnectWatch = kWatchPaused;
+	}
+	if (fLEScanActive)
 		return;
 
 	fLEReportedDevices.MakeEmpty();
+	_StartLEScanWith(0x0060, 0x0030);	// 30 ms of every 60 ms
+	if (fLEScanActive)
+		TRACE_BT("LocalDeviceImpl: LE scan started\n");
+}
 
+
+/*!	Asks the controller for a passive LE scan of \a window every
+	\a interval (both in 0.625 ms units). Both commands are fire and
+	forget: a controller that refuses them leaves everything else
+	untouched, and fLEScanActive stays as it was.
+*/
+void
+LocalDeviceImpl::_StartLEScanWith(uint16 interval, uint16 window)
+{
 	BluetoothCommand<typed_command(hci_cp_le_set_scan_parameters)>
 		parameters(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_PARAMETERS);
 	parameters->le_scan_type = 0x00;	// passive
-	parameters->le_scan_interval = B_HOST_TO_LENDIAN_INT16(0x0060);	// 60 ms
-	parameters->le_scan_window = B_HOST_TO_LENDIAN_INT16(0x0030);	// 30 ms
+	parameters->le_scan_interval = B_HOST_TO_LENDIAN_INT16(interval);
+	parameters->le_scan_window = B_HOST_TO_LENDIAN_INT16(window);
 	parameters->own_address_type = 0x00;	// public
 	parameters->scanning_filter_policy = 0x00;	// accept all
 	if (fHCIDelegate->IssueCommand(parameters.Data(), parameters.Size())
@@ -1721,7 +1766,6 @@ LocalDeviceImpl::_StartLEScan()
 	}
 
 	fLEScanActive = true;
-	TRACE_BT("LocalDeviceImpl: LE scan started\n");
 }
 
 
@@ -1744,6 +1788,91 @@ LocalDeviceImpl::_StopLEScan()
 }
 
 
+/*!	Whether the reconnect watch waits for \a address: a bonded LE device
+	(the bond store remembers them across restarts) whose link is down. A
+	bonded device that never spoke HID is watched too: reconnecting it is
+	harmless, the HOGP worker finds no HID service and lets it go again.
+*/
+bool
+LocalDeviceImpl::_WantsReconnect(const bdaddr_t& address)
+{
+	if (fSmpPairing == NULL || !fSmpPairing->IsBonded(address))
+		return false;
+
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(address);
+	if (rd == NULL)
+		return true;
+	return rd->conn_state == RemoteDevice::DISCONNECTED
+		&& rd->hogp_failures < kHogpGiveUp;
+}
+
+
+bool
+LocalDeviceImpl::_HasWatchedLEDevices()
+{
+	if (fBondStore == NULL)
+		return false;
+
+	BObjectList<bdaddr_t, true> bonded(4);
+	fBondStore->LeBondedAddresses(bonded);
+	for (int32 i = 0; i < bonded.CountItems(); i++) {
+		if (_WantsReconnect(*bonded.ItemAt(i)))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	The one decision point of the reconnect watch, called wherever its
+	inputs change: a link went up or down, an inquiry or an LE connection
+	attempt began or ended, the controller finished its setup. The watch
+	never fights whoever else uses the radio: while an inquiry scans or an
+	LE Create Connection is pending it stays paused - whoever took the
+	radio stopped the watch scan - and the ends of those
+	(InquiryComplete(), HandleLEConnectionComplete(), the refusals in
+	CommandStatus()) come here to re-arm it.
+*/
+void
+LocalDeviceImpl::_UpdateReconnectWatch()
+{
+	if (!_IsLESupported())
+		return;
+
+	if (!_HasWatchedLEDevices()) {
+		if (fReconnectWatch == kWatchArmed)
+			_StopLEScan();
+		fReconnectWatch = kWatchOff;
+		return;
+	}
+
+	// an inquiry's LE scan (any scan the watch does not own) or a pending
+	// LE connect holds the controller
+	if (fLEConnectPending
+		|| (fLEScanActive && fReconnectWatch != kWatchArmed)) {
+		fReconnectWatch = kWatchPaused;
+		return;
+	}
+
+	if (fReconnectWatch == kWatchArmed)
+		return;
+
+	// A low-duty passive scan: 11.25 ms of every 1.28 s (the background
+	// scanning the spec suggests, under 1% of the radio) costs the running
+	// links nothing, and a woken mouse advertises every few tens of ms for
+	// seconds - caught within a few intervals. Duplicates are filtered:
+	// one report ends the watch anyway, and every re-arm (a fresh Scan
+	// Enable) resets the controller's filter.
+	_StartLEScanWith(0x0800, 0x0012);
+	if (fLEScanActive) {
+		fReconnectWatch = kWatchArmed;
+		TRACE_BT("LocalDeviceImpl: the reconnect watch is armed\n");
+	} else {
+		// the controller refused the scan: tried again on the next change
+		fReconnectWatch = kWatchPaused;
+	}
+}
+
+
 void
 LocalDeviceImpl::LEMetaEvent(struct hci_event_header* event, BMessage* request)
 {
@@ -1761,6 +1890,19 @@ LocalDeviceImpl::LEMetaEvent(struct hci_event_header* event, BMessage* request)
 					>= 1 + sizeof(struct hci_ev_le_connection_complete)) {
 				HandleLEConnectionComplete(
 					(struct hci_ev_le_connection_complete*)(subevent + 1));
+			}
+			break;
+
+		case HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE:
+			if (event->elen >= 1
+					+ sizeof(struct hci_ev_le_connection_update_complete)) {
+				struct hci_ev_le_connection_update_complete* update
+					= (struct hci_ev_le_connection_update_complete*)
+						(subevent + 1);
+				TRACE_BT("LocalDeviceImpl: LE connection update of handle %#x:"
+					" %s, interval=%d latency=%d timeout=%d\n", update->handle,
+					BluetoothError(update->status), update->conn_interval,
+					update->conn_latency, update->supervision_timeout);
 			}
 			break;
 
@@ -1789,15 +1931,16 @@ LocalDeviceImpl::LEMetaEvent(struct hci_event_header* event, BMessage* request)
 
 /*!	Answers each report of an LE Advertising Report subevent through the
 	petition of the running inquiry, as a BT_MSG_INQUIRY_DEVICE like a
-	classic inquiry result. All the lengths come from the air and are
-	checked before use; a malformed batch is dropped from the bad report
-	on.
+	classic inquiry result; without an inquiry (\a request NULL, the watch
+	scan) only the reconnect watch looks at the reports. All the lengths
+	come from the air and are checked before use; a malformed batch is
+	dropped from the bad report on.
 */
 void
 LocalDeviceImpl::LEAdvertisingReport(uint8* data, size_t length,
 	BMessage* request)
 {
-	if (request == NULL || length < 1)
+	if (length < 1)
 		return;
 
 	uint8 numReports = data[0];
@@ -1817,6 +1960,30 @@ LocalDeviceImpl::LEAdvertisingReport(uint8* data, size_t length,
 		}
 		int8 rssi = (int8)info->data[info->data_length];
 		offset += sizeof(*info) + info->data_length + 1;
+
+		// A bonded LE input device advertising again wants its link back:
+		// connect and drive it. Before the petition check below - the
+		// watch scan runs with no inquiry, there is no petition then. Only
+		// connectable advertising (ADV_IND, ADV_DIRECT_IND) is acted on: an
+		// initiator can never reach a beacon, the attempt would only time
+		// out and repeat.
+		if (fReconnectWatch == kWatchArmed && info->event_type <= 0x01
+			&& _WantsReconnect(info->bdaddr)) {
+			TRACE_BT("LocalDeviceImpl: %s advertises again, reconnecting\n",
+				bdaddrUtils::ToString(info->bdaddr).String());
+
+			BMessage connect(BT_REQ_CREATE_CONN);
+			connect.AddData("bdaddr", B_ANY_TYPE, &info->bdaddr,
+				sizeof(bdaddr_t));
+			connect.AddUInt8("address_type", info->address_type);
+			LECreateConnection(&connect);
+				// stops the watch scan and pauses the watch;
+				// HandleLEConnectionComplete() re-arms it when it must
+			continue;
+		}
+
+		if (request == NULL)
+			continue;
 
 		// Only undirected connectable advertising (ADV_IND) is a device to
 		// offer: directed advertising names a former peer (the old address
@@ -2254,12 +2421,15 @@ LocalDeviceImpl::LECreateConnection(BMessage* message)
 	AddRemoteDevice(rdConn);
 
 	// A running LE scan holds the controller: it answers an LE Create
-	// Connection with Command Disallowed. Whoever scanned got their reports.
+	// Connection with Command Disallowed. Whoever scanned got their
+	// reports; a reconnect watch is re-armed when this attempt ends.
 	if (fLEScanActive) {
 		TRACE_BT("LocalDeviceImpl: %s: stopping the LE scan first\n",
 			__FUNCTION__);
 		_StopLEScan();
 	}
+	if (fReconnectWatch == kWatchArmed)
+		fReconnectWatch = kWatchPaused;
 
 	BluetoothCommand<typed_command(hci_cp_le_create_conn)>
 		command(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN);
@@ -2273,7 +2443,10 @@ LocalDeviceImpl::LECreateConnection(BMessage* message)
 	command->conn_interval_min = B_HOST_TO_LENDIAN_INT16(0x0018);	// 30 ms
 	command->conn_interval_max = B_HOST_TO_LENDIAN_INT16(0x0028);	// 50 ms
 	command->conn_latency = 0;
-	command->supervision_timeout = B_HOST_TO_LENDIAN_INT16(0x01F4);	// 5 s
+	// 6 s: room over the 5 s of before, until the HOGP setup grants the
+	// device the latency it prefers (a parameter-less device sleeps
+	// against this timeout alone)
+	command->supervision_timeout = B_HOST_TO_LENDIAN_INT16(0x0258);
 	command->min_ce_length = 0;
 	command->max_ce_length = 0;
 
@@ -2284,8 +2457,10 @@ LocalDeviceImpl::LECreateConnection(BMessage* message)
 		// the device must not stay CONNECTING, nothing is coming for it
 		if (rdConn->conn_state == RemoteDevice::CONNECTING)
 			_LinkDown(rdConn);
+		_UpdateReconnectWatch();
 		return;
 	}
+	fLEConnectPending = true;
 
 	// Only the Command Status is a petition: the completion is an LE Meta
 	// event, whose event code the scan results hold, and petitions are
@@ -2326,8 +2501,14 @@ LocalDeviceImpl::LEConnectTimedOut(BMessage* message)
 		return;		// the timeout of an earlier attempt, a later one runs
 
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(fLEConnectPeer);
-	if (rd == NULL || rd->conn_state != RemoteDevice::CONNECTING)
-		return;		// the attempt ended in time, one way or the other
+	if ((rd == NULL || rd->conn_state != RemoteDevice::CONNECTING)
+		&& !fLEConnectPending) {
+		// the attempt ended in time, one way or the other. The pending
+		// flag catches a peer that was not CONNECTING to begin with (its
+		// classic link was up): without the cancel the controller would
+		// initiate, and the reconnect watch pause, forever.
+		return;
+	}
 
 	// The controller stays in its initiator state until the cancel's LE
 	// Connection Complete (status 0x02), which clears fLEConnectPending:
@@ -2427,6 +2608,7 @@ LocalDeviceImpl::Reset()
 	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
 	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
 	fLEScanActive = false;
+	fReconnectWatch = kWatchOff;
 	fLEConnectPending = false;
 		// the reset turns any scan, and the initiator state, off with
 		// everything else
@@ -2482,6 +2664,10 @@ LocalDeviceImpl::SetUpController(int32 step)
 {
 	if (step == kSetUpClassOfDevice) {
 		_WriteClassOfDevice();
+		// the last step: the bond store (kSetUpLocalAddress) and the LE
+		// event mask (kSetUpEventMask) are in place, the watch over the
+		// bonded LE input devices can start
+		_UpdateReconnectWatch();
 		return;
 	}
 
@@ -2822,6 +3008,7 @@ struct hogp_worker_data {
 	int32*		running;
 	int32*		runningWorkers;
 	int32*		aborted;
+	int32*		failures;
 };
 
 
@@ -2831,6 +3018,16 @@ hogp_worker(void* data)
 	hogp_worker_data* workerData = (hogp_worker_data*)data;
 	status_t status = run_hogp_device(workerData->peer,
 		workerData->addressType, workerData->pairing, workerData->aborted);
+
+	// what the reconnect watch judges the device by: a worker that served
+	// the device out clears the strikes of earlier failures; a called-back
+	// worker judges nothing
+	if (atomic_get(workerData->aborted) == 0) {
+		if (status != B_OK)
+			atomic_add(workerData->failures, 1);
+		else
+			atomic_set(workerData->failures, 0);
+	}
 
 	if (status != B_OK && status != kHogpNotHidDevice
 		&& atomic_get(workerData->aborted) == 0) {
@@ -2894,7 +3091,8 @@ LocalDeviceImpl::_SpawnHogpWorker(ServerRemoteDevice* rd)
 	data->pairing = fSmpPairing;
 	data->hciId = fHCIDelegate->Id();
 	data->running = &rd->hogp_running;
-		// outlives the worker: remote devices are never deleted
+	data->failures = &rd->hogp_failures;
+		// outlive the worker: remote devices are never deleted
 	data->runningWorkers = &fRunningWorkers;
 	data->aborted = &fWorkersAborted;
 
@@ -3008,6 +3206,10 @@ LocalDeviceImpl::HandleLEConnectionComplete(
 		reply.what = BT_MSG_CONN_FAILED;
 	}
 
+	// the attempt is over, however it went: a reconnect watch paused for
+	// it can scan again (and a connected device is watched no more)
+	_UpdateReconnectWatch();
+
 	((BluetoothServer*)be_app)->NotifyWatchers(&reply);
 }
 
@@ -3021,7 +3223,21 @@ LocalDeviceImpl::DisconnectionComplete(hci_ev_disconnection_complete_reply* even
 	ServerRemoteDevice* rd = RemoteDeviceByHandle(event->handle);
 	bool linkGone = event->status == BT_OK || event->status == BT_NO_CONNECTION;
 	if (rd != NULL && linkGone) {
+		bool wasLE = rd->is_le;
+			// _LinkDown() clears it
 		_LinkDown(rd);
+		// a bonded LE input device that dropped its link (it sleeps, or
+		// went out of range) is waited for from now on. A scan already
+		// running (armed for another device) is cycled: only a fresh Scan
+		// Enable resets the controller's duplicate filter, and this device
+		// may have advertised during the current scan session already.
+		if (wasLE) {
+			if (fReconnectWatch == kWatchArmed) {
+				_StopLEScan();
+				fReconnectWatch = kWatchPaused;
+			}
+			_UpdateReconnectWatch();
+		}
 		return;
 	}
 
@@ -3472,7 +3688,10 @@ LocalDeviceImpl::ProcessSimpleRequest(BMessage* request)
 					_StartLEScan();
 				else if (opcode
 						== PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY_CANCEL)) {
+					// no Inquiry Complete comes for a cancelled inquiry:
+					// the watch is re-armed here
 					_StopLEScan();
+					_UpdateReconnectWatch();
 				}
 			}
 			return B_OK;
