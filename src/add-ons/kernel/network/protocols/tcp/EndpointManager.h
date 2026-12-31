@@ -19,6 +19,7 @@
 #include <util/DoublyLinkedList.h>
 #include <util/MultiHashTable.h>
 #include <util/OpenHashTable.h>
+#include <util/SipHash.h>
 
 #include <utility>
 
@@ -75,6 +76,8 @@ public:
 
 			TCPEndpoint*	FindConnection(sockaddr* local, sockaddr* peer);
 
+			uint32			InitialSendSequence(const sockaddr* local,
+								const sockaddr* peer);
 			status_t		SetConnection(TCPEndpoint* endpoint,
 								const sockaddr* local, const sockaddr* peer,
 								const sockaddr* interfaceLocal);
@@ -115,7 +118,8 @@ private:
 	net_domain*				fDomain;
 	ConnectionTable			fConnectionHash;
 	EndpointTable			fEndpointHash;
-	uint16					fLastPort;
+	sip_hash_key			fSequenceKey;
+	bool					fHasSequenceKey;
 };
 
 #endif	// ENDPOINT_MANAGER_H
