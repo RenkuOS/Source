@@ -271,6 +271,16 @@ send_sgi_for_cluster(unsigned int irq, uint64_t aff321, uint64_t aff0_mask)
 
 
 void
+GICv3InterruptController::SetEdgeTriggered(int32 irq, bool edge)
+{
+	// 2 bits per IRQ, the upper one is the mode
+	uint32_t bit = 2u << (irq % 16 * 2);
+	uint32_t value = GICD_ICFGR(irq / 16);
+	GICD_ICFGR(irq / 16) = edge ? value | bit : value & ~bit;
+}
+
+
+void
 GICv3InterruptController::SendMulticastIci(CPUSet& cpu_mask)
 {
 	memory_write_barrier();

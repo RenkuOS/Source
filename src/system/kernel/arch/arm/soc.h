@@ -13,6 +13,7 @@ public:
 
 	virtual void EnableInterrupt(int32 irq) = 0;
 	virtual void DisableInterrupt(int32 irq) = 0;
+	virtual void SetEdgeTriggered(int32 irq, bool edge) {}
 
 	virtual void HandleInterrupt() = 0;
 

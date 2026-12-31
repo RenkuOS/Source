@@ -120,6 +120,16 @@ GICv2InterruptController::DisableInterrupt(int32 irq)
 }
 
 
+void
+GICv2InterruptController::SetEdgeTriggered(int32 irq, bool edge)
+{
+	// 2 bits per IRQ, the upper one is the mode
+	uint32_t bit = 2u << (irq % 16 * 2);
+	uint32_t value = fGicdRegs[GICD_REG_ICFGR + irq / 16];
+	fGicdRegs[GICD_REG_ICFGR + irq / 16] = edge ? value | bit : value & ~bit;
+}
+
+
 int32
 GICv2InterruptController::AssignToCpu(int32 irq, int32 cpu)
 {
