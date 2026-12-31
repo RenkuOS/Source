@@ -18,6 +18,7 @@
 #include <util/AutoLock.h>
 #include <util/DoublyLinkedList.h>
 #include <util/OpenHashTable.h>
+#include <util/Random.h>
 
 #include <AutoDeleter.h>
 #include <KernelExport.h>
@@ -218,7 +219,6 @@ private:
 
 	mutex			fLock;
 	net_domain		*fDomain;
-	uint16			fLastUsedEphemeral;
 	EndpointTable	fActiveEndpoints;
 	uint32			fEndpointCount;
 
@@ -284,8 +284,6 @@ UdpDomainSupport::UdpDomainSupport(net_domain *domain)
 	fEndpointCount(0)
 {
 	mutex_init(&fLock, "udp domain");
-
-	fLastUsedEphemeral = kFirst + rand() % (kLast - kFirst);
 }
 
 
@@ -681,26 +679,26 @@ UdpDomainSupport::_DemuxUnicast(net_buffer* buffer)
 uint16
 UdpDomainSupport::_GetNextEphemeral()
 {
-	uint16 stop, curr;
-	if (fLastUsedEphemeral < kLast) {
-		stop = fLastUsedEphemeral;
-		curr = fLastUsedEphemeral + 1;
-	} else {
-		stop = kLast;
-		curr = kFirst;
+	// The port must not be predictable (RFC 6056): whoever knows it can forge
+	// the reply to a DNS query, for instance. If the random one is in use, try
+	// another, and only look at them in order once that failed many times.
+	const uint32 count = kLast - kFirst + 1;
+	for (int i = 0; i < 32; i++) {
+		uint16 port = kFirst + secure_get_random<uint32>() % count;
+		if (_EndpointWithPort(htons(port)) == NULL)
+			return port;
 	}
 
-	TRACE_DOMAIN("_GetNextEphemeral(), last %hu, curr %hu, stop %hu",
-		fLastUsedEphemeral, curr, stop);
+	uint16 curr = kFirst + secure_get_random<uint32>() % count;
 
 	// TODO: a free list could be used to avoid the impact of these two
 	//        nested loops most of the time... let's see how bad this really is
-	for (; curr != stop; curr = (curr < kLast) ? (curr + 1) : kFirst) {
+	for (uint32 i = 0; i < count;
+			i++, curr = (curr < kLast) ? (curr + 1) : kFirst) {
 		TRACE_DOMAIN("  _GetNextEphemeral(): trying port %hu...", curr);
 
 		if (_EndpointWithPort(htons(curr)) == NULL) {
 			TRACE_DOMAIN("  _GetNextEphemeral(): ...using port %hu", curr);
-			fLastUsedEphemeral = curr;
 			return curr;
 		}
 	}
