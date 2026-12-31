@@ -9,6 +9,9 @@
 
 #include "ATAPrivate.h"
 
+// how long the failures of a device that did not recover cause no other reset
+static const bigtime_t kMinResetInterval = 60 * 1000 * 1000;
+
 
 ATAChannel::ATAChannel(device_node *node)
 	:
@@ -22,7 +25,8 @@ ATAChannel::ATAChannel(device_node *node)
 	fDeviceCount(0),
 	fDevices(NULL),
 	fUseDMA(true),
-	fRequest(NULL)
+	fRequest(NULL),
+	fLastReset(0)
 {
 	B_INITIALIZE_SPINLOCK(&fInterruptLock);
 	fInterruptCondition.Init(this, "ata dma transfer");
@@ -325,7 +329,19 @@ ATAChannel::ExecuteIO(scsi_ccb *ccb)
 	fRequest->SetTimeout(ccb->timeout > 0 ? ccb->timeout * 1000 * 1000
 		: ATA_STANDARD_TIMEOUT);
 
-	result = device->ExecuteIO(fRequest);
+	if (device->NeedsRestore() && !_RestoreDevice(device)) {
+		// it did not come back since the last reset
+		fRequest->SetStatus(SCSI_SEL_TIMEOUT);
+		result = B_TIMED_OUT;
+	} else
+		result = device->ExecuteIO(fRequest);
+
+	// not every failure is returned, a timeout with DMA may only set the status
+	if (result != B_OK || fRequest->Status() != SCSI_REQ_CMP
+		|| fRequest->HasSense()) {
+		_RecoverDevices(device);
+	}
+
 	fRequest->Finish(false);
 	return result;
 }
@@ -412,6 +428,73 @@ ATAChannel::Reset()
 	_Status();
 
 	return B_OK;
+}
+
+
+/*!	Resets the channel if the device is still busy with a failed
+	command, or still wants to transfer data for it. It could not be used
+	anymore otherwise, and neither could the other device on the channel.
+*/
+void
+ATAChannel::_RecoverDevices(ATADevice *failedDevice)
+{
+	if (failedDevice->Select() == B_OK && WaitForIdle() == B_OK)
+		return;
+
+	uint8 status = AltStatus();
+	if (status == 0xff || status == 0x7f || SelectedDevice() > 1) {
+		// there is no device or no controller anymore
+		return;
+	}
+
+	if (failedDevice->NeedsRestore()
+		&& system_time() - fLastReset < kMinResetInterval) {
+		// it may still be busy with the last reset, don't start over
+		return;
+	}
+
+	TRACE_ALWAYS("device doesn't get idle, status 0x%02x, resetting\n", status);
+
+	if (Reset() != B_OK)
+		return;
+
+	for (uint8 i = 0; i < fDeviceCount; i++) {
+		ATADevice *device = fDevices[i];
+		if (device == NULL)
+			continue;
+
+		// A device may need up to 31 seconds. Don't block the other one that
+		// long again if it did not come back after the last reset.
+		bigtime_t timeout = device->NeedsRestore()
+			? 1000 * 1000 : 31 * 1000 * 1000;
+		device->SetNeedsRestore();
+
+		// the registers may only be valid when the device is no longer busy
+		SelectDevice(i);
+		status_t result = Wait(0, ATA_STATUS_BUSY, 0, timeout);
+		if (result == B_OK && !device->IsATAPI()) {
+			SelectDevice(i);
+			WaitDeviceReady();
+		}
+
+		if (result != B_OK || !_RestoreDevice(device)) {
+			TRACE_ERROR("device %u did not recover, status 0x%02x\n", i,
+				AltStatus());
+		}
+	}
+
+	fLastReset = system_time();
+}
+
+
+/*!	Sets up a device again after a reset, if it is idle. */
+bool
+ATAChannel::_RestoreDevice(ATADevice *device)
+{
+	if (device->Select() != B_OK || WaitForIdle() != B_OK)
+		return false;
+
+	return device->RestoreSettings() == B_OK;
 }
 
 
@@ -581,10 +664,6 @@ ATAChannel::RecoverLostInterrupt()
 status_t
 ATAChannel::SendRequest(ATARequest *request, uint32 flags)
 {
-	// TODO: implement this:
-	// resetting the device here would discard current configuration,
-	// it's better when the SCSI bus manager requests an external reset.
-
 	TRACE_FUNCTION("\n");
 	ATADevice *device = request->Device();
 

@@ -130,6 +130,8 @@ private:
 			uint8				_Status();
 
 			void				_FlushAndWait(bigtime_t waitTime);
+			void				_RecoverDevices(ATADevice *failedDevice);
+			bool				_RestoreDevice(ATADevice *device);
 
 			bool				_DevicePresent(int device);
 
@@ -165,6 +167,7 @@ private:
 			ATADevice **		fDevices;
 			bool				fUseDMA;
 			ATARequest *		fRequest;
+			bigtime_t			fLastReset;
 
 			char				fDebugContext[16];
 };
@@ -201,9 +204,13 @@ public:
 			ata_task_file *		TaskFile() { return &fTaskFile; }
 			ata_reg_mask		RegisterMask() const { return fRegisterMask; }
 
-			status_t			SetFeature(int feature);
+			status_t			SetFeature(int feature,
+									uint8 sectorCount = 0);
 			status_t			DisableCommandQueueing();
 			status_t			ConfigureDMA();
+			status_t			RestoreSettings();
+			void				SetNeedsRestore() { fNeedsRestore = true; }
+			bool				NeedsRestore() const { return fNeedsRestore; }
 
 	virtual	status_t			Configure();
 			status_t			Identify();
@@ -233,6 +240,7 @@ public:
 			size_t				fBlockOffset;
 			uint8				fIndex;
 			bool				fUse48Bits;
+			bool				fNeedsRestore;
 
 			char				fDebugContext[16];
 };
@@ -254,9 +262,11 @@ public:
 			status_t			_FillTaskFilePacket(ATARequest *request);
 			status_t			_FinishRequest(ATARequest *request,
 									uint32 flags);
+			void				_CountDMAFailure();
 
 private:
 			uint8				fPacket[12];
+			bool				fDMAWorked;
 };
 
 

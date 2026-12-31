@@ -10,7 +10,9 @@
 #include "ATAPrivate.h"
 
 ATAPIDevice::ATAPIDevice(ATAChannel *channel, uint8 index)
-	:	ATADevice(channel, index)
+	:
+	ATADevice(channel, index),
+	fDMAWorked(false)
 {
 }
 
@@ -106,6 +108,10 @@ ATAPIDevice::SendPacket(ATARequest *request)
 		status_t dmaResult = fChannel->FinishDMA();
 		if (result != B_OK) {
 			request->SetStatus(SCSI_CMD_TIMEOUT);
+			// A damaged disc can cause timeouts as well. That is no reason to
+			// turn off DMA if it has worked before.
+			if (!fDMAWorked)
+				_CountDMAFailure();
 			return B_TIMED_OUT;
 		}
 
@@ -118,6 +124,8 @@ ATAPIDevice::SendPacket(ATARequest *request)
 		// for ATAPI it's ok for the device to send too much
 		if (dmaResult == B_OK || dmaResult == B_DEV_DATA_OVERRUN) {
 			fDMAFailures = 0;
+			if (dmaResult == B_OK)
+				fDMAWorked = true;
 			request->CCB()->data_resid = 0;
 			return B_OK;
 		}
@@ -125,11 +133,7 @@ ATAPIDevice::SendPacket(ATARequest *request)
 		TRACE_ERROR("dma transfer failed\n");
 		request->SetSense(SCSIS_KEY_HARDWARE_ERROR,
 			SCSIS_ASC_LUN_COM_FAILURE);
-		fDMAFailures++;
-		if (fDMAFailures >= ATA_MAX_DMA_FAILURES) {
-			TRACE_ALWAYS("disabling DMA after %u failures\n", fDMAFailures);
-			fUseDMA = false;
-		}
+		_CountDMAFailure();
 
 		return B_ERROR;
 	}
@@ -276,4 +280,15 @@ ATAPIDevice::_FinishRequest(ATARequest *request, uint32 flags)
 	}
 
 	return B_OK;
+}
+
+
+void
+ATAPIDevice::_CountDMAFailure()
+{
+	fDMAFailures++;
+	if (fDMAFailures >= ATA_MAX_DMA_FAILURES) {
+		TRACE_ALWAYS("disabling DMA after %u failures\n", fDMAFailures);
+		fUseDMA = false;
+	}
 }
