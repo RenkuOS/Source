@@ -402,10 +402,11 @@ name_for_state(tcp_state state)
 
 /*!	Constructs a TCP header on \a buffer with the specified values
 	for \a flags, \a seq \a ack and \a advertisedWindow.
+	\a isLocal must only be set if the buffer is then sent on a local route.
 */
 status_t
 add_tcp_header(net_address_module_info* addressModule,
-	tcp_segment_header& segment, net_buffer* buffer)
+	tcp_segment_header& segment, net_buffer* buffer, bool isLocal)
 {
 	buffer->protocol = IPPROTO_TCP;
 
@@ -445,8 +446,12 @@ add_tcp_header(net_address_module_info* addressModule,
 		"win %u\n", buffer, segment.flags, segment.sequence,
 		segment.acknowledge, segment.urgent_offset, segment.advertised_window));
 
-	*TCPChecksumField(buffer) = Checksum::PseudoHeader(addressModule,
-		gBufferModule, buffer, IPPROTO_TCP);
+	// A segment on a local route never leaves the memory of this computer: the
+	// receiver only looks at the flag, and the checksum field stays 0.
+	if (!isLocal) {
+		*TCPChecksumField(buffer) = Checksum::PseudoHeader(addressModule,
+			gBufferModule, buffer, IPPROTO_TCP);
+	}
 	buffer->buffer_flags |= NET_BUFFER_L4_CHECKSUM_VALID;
 
 	return B_OK;
