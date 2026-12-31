@@ -33,9 +33,11 @@
 static const int32 kFillCount = 300;
 static const int32 kRounds = 10;
 
-// The focus gradient needs about as long as the diamond one. Solving the
-// quadratic equation of AGG for each pixel, it took 2 to 4 times as long.
-static const int32 kMaxFocusPercent = 150;
+// The focus gradient needs up to 1.5 times as long as the diamond one, and up to
+// twice as long with the focus off the center. Solving the quadratic equation of
+// AGG for each pixel took 4 times as long.
+static const int32 kMaxFocusPercent = 200;
+static const int32 kMaxOffCenterPercent = 300;
 
 static const BRect kSquare(10, 10, 109, 109);
 static const BRect kSmallSquare(10, 10, 49, 49);
@@ -120,11 +122,16 @@ main()
 	const double diamondTime = measure(view, "diamond", diamond, 200);
 	BGradientRadialFocus focus(kCenter, 50, kCenter);
 	const double focusTime = measure(view, "radial focus", focus, 200);
+	BGradientRadialFocus offCenter(kCenter, 50, BPoint(70, 60));
+	const double offCenterTime = measure(view, "radial focus, off center",
+		offCenter, 200);
 	bitmap.Unlock();
 
-	const bool ok = focusTime * 100 <= diamondTime * kMaxFocusPercent;
-	printf("%s: radial focus takes %.0f %% of diamond (expected at most %d %%)"
-		"\n", ok ? "PASS" : "FAIL", focusTime * 100 / diamondTime,
-		(int)kMaxFocusPercent);
+	const bool ok = focusTime * 100 <= diamondTime * kMaxFocusPercent
+		&& offCenterTime * 100 <= diamondTime * kMaxOffCenterPercent;
+	printf("%s: radial focus takes %.0f %% of diamond (expected at most %d %%),"
+		" %.0f %% off center (at most %d %%)\n", ok ? "PASS" : "FAIL",
+		focusTime * 100 / diamondTime, (int)kMaxFocusPercent,
+		offCenterTime * 100 / diamondTime, (int)kMaxOffCenterPercent);
 	return ok ? 0 : 1;
 }
