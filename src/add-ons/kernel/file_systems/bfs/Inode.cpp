@@ -377,9 +377,11 @@ bfs_inode::InitCheck(Volume* volume) const
 	// The small_data items must lie within the inode, and their names must
 	// be terminated: their sizes come from the disk, and the code that
 	// walks, compares and removes them trusts them.
+	// Size() includes a byte after the data. BeOS leaves it out if the last
+	// item fills the inode, so only the data has to be in the inode.
 	const small_data* item = const_cast<bfs_inode*>(this)->SmallDataStart();
 	while (!item->IsLast(this)) {
-		if ((addr_t)item + item->Size() > (addr_t)this + InodeSize()
+		if ((addr_t)item + item->Size() - 1 > (addr_t)this + InodeSize()
 			|| item->Name()[item->NameSize()] != '\0')
 			RETURN_ERROR(B_BAD_DATA);
 		item = item->Next();
@@ -750,6 +752,17 @@ Inode::_MakeSpaceForSmallData(Transaction& transaction, bfs_inode* node,
 }
 
 
+/*!	Returns the end of the items in the small_data section, where \a last is
+	the location after the last one. This can be a byte after the inode, see
+	bfs_inode::InitCheck(), and must not be accessed then.
+*/
+static uint8*
+small_data_end(bfs_inode* node, small_data* last)
+{
+	return min_c((uint8*)last, (uint8*)node + node->InodeSize());
+}
+
+
 /*!	Private function which removes the given attribute from the small_data
 	section.
 	You need to hold the fSmallDataLock when you call this method
@@ -766,19 +779,18 @@ Inode::_RemoveSmallData(bfs_inode* node, small_data* item, int32 index)
 		while (!last->IsLast(node))
 			last = last->Next();
 
-		int32 size = (uint8*)last - (uint8*)next;
-		if (size < 0
-			|| size > (uint8*)node + fVolume->BlockSize() - (uint8*)next)
+		int32 size = small_data_end(node, last) - (uint8*)next;
+		if (size < 0)
 			return B_BAD_DATA;
 
 		memmove(item, next, size);
 
 		// Move the "last" one to its new location and
 		// correctly terminate the small_data section
-		last = (small_data*)((uint8*)last - ((uint8*)next - (uint8*)item));
-		memset(last, 0, (uint8*)node + fVolume->BlockSize() - (uint8*)last);
+		last = (small_data*)((uint8*)item + size);
+		memset(last, 0, (uint8*)node + node->InodeSize() - (uint8*)last);
 	} else
-		memset(item, 0, item->Size());
+		memset(item, 0, small_data_end(node, next) - (uint8*)item);
 
 	// update all current iterators
 	SinglyLinkedList<AttributeIterator>::ConstIterator iterator
@@ -888,10 +900,13 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 		// try to change the attributes value
 		if (item->data_size > pos + length
 			|| force
-			|| ((uint8*)last + pos + length - item->DataSize())
+			|| (small_data_end(node, last) + pos + length - item->DataSize())
 					<= ((uint8*)node + fVolume->InodeSize())) {
 			// Make room for the new attribute if needed (and we are forced
 			// to do so)
+			// This includes the byte the last item may lack: moving items
+			// frees a byte less than their sizes in this case, and the file
+			// name must be terminated within the inode.
 			if (force && ((uint8*)last + pos + length - item->DataSize())
 					> ((uint8*)node + fVolume->InodeSize())) {
 				// We also take the free space at the end of the small_data
@@ -925,15 +940,15 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			if (newDataSize != item->DataSize()) {
 				// move the attributes after the current one
 				small_data* next = item->Next();
+				size_t size = 0;
 				if (!next->IsLast(node)) {
-					memmove((uint8*)item + spaceNeeded, next,
-						(uint8*)last - (uint8*)next);
+					size = small_data_end(node, last) - (uint8*)next;
+					memmove((uint8*)item + spaceNeeded, next, size);
 				}
 
 				// Move the "last" one to its new location and
 				// correctly terminate the small_data section
-				last = (small_data*)((uint8*)last
-					- ((uint8*)next - ((uint8*)item + spaceNeeded)));
+				last = (small_data*)((uint8*)item + spaceNeeded + size);
 				if ((uint8*)last < (uint8*)node + fVolume->BlockSize()) {
 					memset(last, 0, (uint8*)node + fVolume->BlockSize()
 						- (uint8*)last);
@@ -950,7 +965,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			}
 			if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 				return B_BAD_ADDRESS;
-			item->Data()[newDataSize] = '\0';
+			if (item->Data() + newDataSize
+					< (uint8*)node + fVolume->InodeSize()) {
+				item->Data()[newDataSize] = '\0';
+			}
 
 			return B_OK;
 		}
@@ -965,9 +983,10 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 		if (!force)
 			return B_DEVICE_FULL;
 
-		// make room for the new attribute
+		// make room for the new attribute, and for the byte the last item
+		// may lack
 		status = _MakeSpaceForSmallData(transaction, node, name,
-			spaceNeeded);
+			spaceNeeded + ((uint8*)item - small_data_end(node, item)));
 		if (status != B_OK)
 			return status;
 
@@ -1076,7 +1095,9 @@ Inode::Name(const bfs_inode* node) const
 	while (_GetNextSmallData((bfs_inode*)node, &smallData) == B_OK) {
 		if (*smallData->Name() == FILE_NAME_NAME
 			&& smallData->NameSize() == FILE_NAME_NAME_LENGTH) {
-			if (smallData->Data()[smallData->DataSize()] != '\0')
+			// The null byte may be missing if the item fills the inode
+			const uint8* end = smallData->Data() + smallData->DataSize();
+			if (end >= (const uint8*)node + node->InodeSize() || *end != '\0')
 				return NULL;
 			return (const char*)smallData->Data();
 		}
