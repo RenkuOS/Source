@@ -289,12 +289,12 @@ forge_segment(int raw, struct tcp_segment segment, uint8_t flags,
 }
 
 
-/*!	We reset the connection ourselves if a SYN arrives in the middle of it. That
-	must not look like the end of the stream, neither if the program is already
-	waiting for data.
+/*!	A SYN in the middle of the connection must neither end it nor look like the
+	end of the stream, also if the program is already waiting for data: anyone
+	could forge it (RFC 5961 section 4.2).
 */
 static void
-test_own_reset(int waiting)
+test_stray_synchronize(int waiting)
 {
 	const char* who = waiting ? "waiting" : "not waiting";
 	struct timeval timeout = {3, 0};
@@ -314,16 +314,18 @@ test_own_reset(int waiting)
 		child = fork();
 		if (child == 0) {
 			usleep(100000);
-			_exit(forge_segment(raw, segment, FLAG_SYN | FLAG_ACK, 0, 0)
-				? 0 : 1);
+			if (!forge_segment(raw, segment, FLAG_SYN | FLAG_ACK, 0, 0))
+				_exit(1);
+			usleep(20000);
+			_exit(send(client, "x", 1, 0) == 1 ? 0 : 1);
 		}
 	} else {
 		check(forge_segment(raw, segment, FLAG_SYN | FLAG_ACK, 0, 0),
 			"forge a SYN", who, 0);
 		usleep(20000);
+		check(send(client, "x", 1, 0) == 1, "send after a SYN", who, 1);
 	}
-	check(recv(peer, &byte, 1, 0) < 0 && errno == ECONNRESET,
-		"read after our own reset", who, 1);
+	check(recv(peer, &byte, 1, 0) == 1, "read after a SYN", who, 1);
 	if (child > 0)
 		waitpid(child, NULL, 0);
 
@@ -364,8 +366,8 @@ main(void)
 		test_errors();
 	}
 
-	test_own_reset(0);
-	test_own_reset(1);
+	test_stray_synchronize(0);
+	test_stray_synchronize(1);
 
 	printf("%d passed, %d failed\n", sPassed, sFailed);
 	return sFailed == 0 ? 0 : 1;

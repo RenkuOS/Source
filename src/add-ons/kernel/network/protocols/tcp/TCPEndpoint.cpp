@@ -2190,10 +2190,14 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 	if ((segment.flags & TCP_FLAG_RESET) != 0) {
 		// Is this a valid reset?
 		// We generally ignore resets in time wait state (see RFC 1337)
-		if (fLastAcknowledgeSent <= segment.sequence
-			&& tcp_sequence(segment.sequence) < (fLastAcknowledgeSent
-				+ fReceiveWindow)
-			&& fState != TIME_WAIT) {
+		if (fState != TIME_WAIT) {
+			// Only the exact sequence number we expect next may reset the
+			// connection. Any other one in the window may be a guess, and is
+			// answered with an acknowledgement: a peer that did mean it
+			// repeats its reset with the right number (RFC 5961 section 3.2).
+			if (fReceiveNext != segment.sequence)
+				return DROP | IMMEDIATE_ACKNOWLEDGE;
+
 			status_t error;
 			if (fState == SYNCHRONIZE_RECEIVED)
 				error = ECONNREFUSED;
@@ -2216,6 +2220,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		// reset the connection - received another ack packet
 		// while finish acknowledged and zero receive window
 		return DROP | RESET;
+	}
+
+	if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0
+		&& fState != SYNCHRONIZE_RECEIVED && fState != TIME_WAIT
+		&& fState != CLOSED) {
+		// Don't let a SYN end an established connection. If the peer did lose
+		// it and starts over, it answers our acknowledgement with a reset
+		// (RFC 5961 section 4.2).
+		return DROP | IMMEDIATE_ACKNOWLEDGE;
 	}
 
 	if ((segment.flags & TCP_FLAG_SYNCHRONIZE) != 0
