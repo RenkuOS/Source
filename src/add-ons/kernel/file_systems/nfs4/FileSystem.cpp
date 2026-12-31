@@ -386,6 +386,7 @@ FileSystem::AddOpenFile(OpenState* state)
 	MutexLocker _(fOpenLock);
 
 	fOpenFiles.InsertBefore(fOpenFiles.Head(), state);
+	fOpenCount++;
 
 	NFSServer()->IncUsage();
 }
@@ -401,6 +402,7 @@ FileSystem::RemoveOpenFile(OpenState* state)
 	MutexLocker _(fOpenLock);
 
 	fOpenFiles.Remove(state);
+	fOpenCount--;
 
 	NFSServer()->DecUsage();
 }
