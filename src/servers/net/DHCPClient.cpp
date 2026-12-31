@@ -728,6 +728,19 @@ DHCPClient::_Negotiate()
 		return errno;
 	}
 
+	// The replies are usually sent to the address the server offers. The stack
+	// accepts them only while the interface has an unconfigured IPv4 address,
+	// which is gone when the last address was deleted. An interface that
+	// was removed must not come back, though.
+	BNetworkInterface interface(Device());
+	if (interface.Exists() && interface.FindFirstAddress(AF_INET) < 0) {
+		status_t status = interface.AddAddress(BNetworkInterfaceAddress());
+		if (status != B_OK) {
+			syslog(LOG_ERR, "%s: Could not add an empty address: %s\n",
+				Device(), strerror(status));
+		}
+	}
+
 	status_t status = B_OK;
 	while (state != BOUND && fNegotiateThread != -1) {
 		status = _StateTransition(socket, state);
