@@ -48,7 +48,9 @@ public:
 			status_t			Migrate(const RPC::Server* serv);
 
 			DoublyLinkedList<OpenState>&	OpenFilesLock();
+	inline	DoublyLinkedList<OpenState>&	OpenFiles();
 			void				OpenFilesUnlock();
+	inline	mutex&				OpenFilesMutex();
 	inline	uint32				OpenFilesCount();
 			void				AddOpenFile(OpenState* state);
 			void				RemoveOpenFile(OpenState* state);
@@ -149,6 +151,22 @@ inline uint32
 FileSystem::OpenFilesCount()
 {
 	return fOpenCount;
+}
+
+
+inline DoublyLinkedList<OpenState>&
+FileSystem::OpenFiles()
+{
+	// the caller must hold fOpenLock, whether it came from
+	// OpenFilesLock() or a validated trylock as in ServerRebooted()
+	return fOpenFiles;
+}
+
+
+inline mutex&
+FileSystem::OpenFilesMutex()
+{
+	return fOpenLock;
 }
 
 

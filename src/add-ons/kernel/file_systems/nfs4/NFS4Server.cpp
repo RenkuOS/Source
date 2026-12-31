@@ -60,11 +60,78 @@ NFS4Server::ServerRebooted(uint64 clientId)
 	fClientId = ClientId(clientId, true);
 
 	// reclaim all opened files and held locks from all filesystems
-	MutexLocker _(fFSLock);
-	FileSystem* fs = fFileSystems.Head();
-	while (fs != NULL) {
+	//
+	// the close path acquires fOpenLock first and then fFSLock (through
+	// RemoveOpenFile() -> DecUsage()), so this walk must not hold fFSLock
+	// while locking fOpenLock: that inversion deadlocks against any
+	// concurrent close, the reclaim never completes, and every later
+	// open or close wedges behind the locks the renewal thread then
+	// holds forever. collect the filesystems under fFSLock alone, then
+	// validate each pointer - by comparison only, never dereferenced -
+	// before locking it; reclaims are idempotent per OpenState since
+	// they early-out once fClientID matches, so any filesystem added or
+	// skipped meanwhile is simply covered by the next reboot pass.
+	int32 count = 0;
+	{
+		MutexLocker _(fFSLock);
+		for (FileSystem* fs = fFileSystems.Head(); fs != NULL;
+				fs = fFileSystems.GetNext(fs))
+			count++;
+	}
+	if (count == 0)
+		return fClientId;
+
+	FileSystem** list = new(std::nothrow) FileSystem*[count];
+	if (list == NULL)
+		return fClientId;
+	{
+		MutexLocker _(fFSLock);
+		int32 i = 0;
+		for (FileSystem* fs = fFileSystems.Head(); fs != NULL && i < count;
+				fs = fFileSystems.GetNext(fs))
+			list[i++] = fs;
+		count = i;
+	}
+
+	for (int32 i = 0; i < count; i++) {
+		FileSystem* fs = list[i];
+
+		// the count check alone does not pin the object: the last file
+		// can close right after it, and the volume's destruction then
+		// frees the FileSystem before fOpenLock is even taken. Removal
+		// from the list runs under fFSLock, so membership validated and
+		// the open-files lock acquired inside one fFSLock critical
+		// section is what actually keeps the object alive. The lock is
+		// only trylocked because the close path acquires fFSLock while
+		// holding it (RemoveOpenFile() -> DecUsage()), which makes any
+		// blocking acquisition here the same ABBA deadlock this walk
+		// exists to avoid. Contention only comes from list updates that
+		// take microseconds, so brief retries suffice; if they somehow
+		// do not, the filesystem is skipped and its opens error out,
+		// which is still better than deadlocking the renewer.
+		bool locked = false;
+		for (int32 attempt = 0; attempt < 100 && !locked; attempt++) {
+			{
+				MutexLocker _(fFSLock);
+				for (FileSystem* f = fFileSystems.Head(); f != NULL;
+						f = fFileSystems.GetNext(f)) {
+					if (f == fs) {
+						if (fs->OpenFilesCount() > 0
+							&& mutex_trylock(&fs->OpenFilesMutex())
+								== B_OK)
+							locked = true;
+						break;
+					}
+				}
+			}
+			if (!locked)
+				snooze(1000);
+		}
+		if (!locked)
+			continue;
+
 		DoublyLinkedList<OpenState>::Iterator iterator
-			= fs->OpenFilesLock().GetIterator();
+			= fs->OpenFiles().GetIterator();
 		OpenState* current = iterator.Next();
 		while (current != NULL) {
 			current->Reclaim(fClientId);
@@ -72,9 +139,9 @@ NFS4Server::ServerRebooted(uint64 clientId)
 			current = iterator.Next();
 		}
 		fs->OpenFilesUnlock();
-
-		fs = fFileSystems.GetNext(fs);
 	}
+
+	delete[] list;
 
 	return fClientId;
 }
