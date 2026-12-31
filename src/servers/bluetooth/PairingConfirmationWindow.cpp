@@ -40,7 +40,8 @@ PairingConfirmationWindow::PairingConfirmationWindow(hci_id hid,
 	:
 	BWindow(BRect(700, 200, 1000, 400), B_TRANSLATE("Bluetooth pairing"),
 		B_FLOATING_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
-		B_NOT_ZOOMABLE | B_NOT_RESIZABLE | B_AUTO_UPDATE_SIZE_LIMITS),
+		B_NOT_ZOOMABLE | B_NOT_RESIZABLE | B_AUTO_UPDATE_SIZE_LIMITS
+			| B_CLOSE_ON_ESCAPE),
 	fHid(hid),
 	fAddress(address),
 	fAnswered(false),
@@ -68,8 +69,8 @@ PairingConfirmationWindow::PairingConfirmationWindow(hci_id hid,
 		message.SetToFormat(B_TRANSLATE("Pair with %s?"), device.String());
 	BStringView* deviceView = new BStringView("device", device.String());
 
-	BButton* acceptButton = new BButton("accept", B_TRANSLATE("Pair"),
-		new BMessage(kMsgAccept));
+	BButton* rejectButton = new BButton("reject", B_TRANSLATE("Reject"),
+		new BMessage(kMsgReject));
 
 	BLayoutBuilder::Group<>(this, B_HORIZONTAL)
 		.SetInsets(B_USE_WINDOW_SPACING)
@@ -80,12 +81,13 @@ PairingConfirmationWindow::PairingConfirmationWindow(hci_id hid,
 			.Add(codeView)
 			.AddGroup(B_HORIZONTAL)
 				.AddGlue()
-				.Add(new BButton("reject", B_TRANSLATE("Reject"),
-					new BMessage(kMsgReject)))
-				.Add(acceptButton)
+				.Add(rejectButton)
+				.Add(new BButton("accept", B_TRANSLATE("Pair"),
+					new BMessage(kMsgAccept)))
 			.End()
 		.End();
-	acceptButton->MakeDefault(true);
+	// The window can come up while the user types: Enter must not pair.
+	rejectButton->MakeDefault(true);
 	if (!showCode) {
 		// Just Works: there is no code, the device is in the question
 		deviceView->Hide();
@@ -118,6 +120,11 @@ PairingConfirmationWindow::MessageReceived(BMessage* message)
 		case kMsgReject:
 		case kMsgTimeout:
 			_Answer(false);
+			Quit();
+			break;
+
+		case kMsgPairingEnded:
+			fAnswered = true;
 			Quit();
 			break;
 

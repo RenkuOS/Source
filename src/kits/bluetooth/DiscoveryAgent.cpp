@@ -120,7 +120,9 @@ DiscoveryAgent::CancelInquiry(DiscoveryListener* listener)
     request.AddInt16("opcodeExpected",
 		PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY_CANCEL));
 
-    if (fMessenger->SendMessage(&request, &reply) == B_OK) {
+	// a controller that does not answer must not block the caller for good
+	if (fMessenger->SendMessage(&request, &reply, B_INFINITE_TIMEOUT, 5000000)
+			== B_OK) {
         if (reply.FindUInt8("status", &bt_status ) == B_OK ) {
 			return bt_status;
 		}

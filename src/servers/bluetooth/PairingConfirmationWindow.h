@@ -20,6 +20,9 @@ class BMessageRunner;
 // What the window tells the application: "hci_id", "bdaddr" and "accept".
 static const uint32 kMsgUserConfirmationReply = 'btUc';
 
+// Tells the window that the pairing has ended: it closes without an answer.
+static const uint32 kMsgPairingEnded = 'btPe';
+
 
 /*!	Shows the six digit code of a numeric comparison and asks whether it
 	matches the one the device shows, or, without \a showCode, only asks
