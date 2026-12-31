@@ -10,19 +10,23 @@
 
 #include "HostnameView.h"
 
-#include <stdio.h>
+#include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
-#include <Box.h>
+#include <Alert.h>
 #include <Button.h>
 #include <Catalog.h>
-#include <ControlLook.h>
 #include <LayoutBuilder.h>
-#include <SeparatorView.h>
 #include <StringView.h>
+#include <TextControl.h>
 
 
 static const int32 kMsgApply = 'aply';
+
+// The limits of RFC 1035 for a name in its textual form
+static const int kMaxHostnameLength = 253;
+static const int kMaxLabelLength = 63;
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -51,6 +55,7 @@ HostnameView::HostnameView(BNetworkSettingsItem* item)
 			.Add(fApplyButton);
 
 	_LoadHostname();
+	fOriginalHostname = fSavedHostname;
 }
 
 
@@ -58,16 +63,29 @@ HostnameView::~HostnameView()
 {
 }
 
+
 status_t
 HostnameView::Revert()
 {
-	return B_OK;
+	status_t status = B_OK;
+	if (IsRevertable()) {
+		status = _SaveHostname(fOriginalHostname);
+		if (status == B_OK)
+			fItem->NotifySettingsUpdated();
+	}
+
+	// Give up what has been entered, but not saved
+	fHostname->SetText(fSavedHostname);
+	fHostname->MarkAsInvalid(false);
+	return status;
 }
+
 
 bool
 HostnameView::IsRevertable() const
 {
-	return false;
+	// If there was no hostname, there is nothing to go back to
+	return !fOriginalHostname.IsEmpty() && fSavedHostname != fOriginalHostname;
 }
 
 
@@ -83,8 +101,7 @@ HostnameView::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case kMsgApply:
-			if (_SaveHostname() == B_OK)
-				fItem->NotifySettingsUpdated();
+			_Apply();
 			break;
 
 		default:
@@ -97,40 +114,90 @@ HostnameView::MessageReceived(BMessage* message)
 status_t
 HostnameView::_LoadHostname()
 {
-	BString fHostnameString;
 	char hostname[MAXHOSTNAMELEN];
+	if (gethostname(hostname, sizeof(hostname)) != 0)
+		return errno;
 
-	if (gethostname(hostname, MAXHOSTNAMELEN) == 0) {
-
-		fHostnameString.SetTo(hostname, MAXHOSTNAMELEN);
-		fHostname->SetText(fHostnameString);
-
-		return B_OK;
-	}
-
-	return B_ERROR;
+	fSavedHostname = hostname;
+	fHostname->SetText(fSavedHostname);
+	return B_OK;
 }
 
 
 status_t
-HostnameView::_SaveHostname()
+HostnameView::_SaveHostname(const BString& hostname)
 {
-	BString hostnamestring("");
+	if (sethostname(hostname.String(), hostname.Length()) != 0) {
+		status_t status = errno;
 
-	size_t hostnamelen(strlen(fHostname->Text()));
-
-	if (hostnamelen == 0)
-		return B_ERROR;
-
-	if (hostnamelen > MAXHOSTNAMELEN) {
-		hostnamestring.Truncate(MAXHOSTNAMELEN);
-		hostnamelen = MAXHOSTNAMELEN;
+		BString text;
+		text.SetToFormat(B_TRANSLATE("Could not save the hostname: %s"),
+			strerror(status));
+		BAlert* alert = new BAlert(B_TRANSLATE("Hostname error"),
+			text.String(), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+		return status;
 	}
 
-	hostnamestring << fHostname->Text();
+	fSavedHostname = hostname;
+	return B_OK;
+}
 
-	if (sethostname(hostnamestring, hostnamelen) == 0)
-		return B_OK;
 
-	return B_ERROR;
+void
+HostnameView::_Apply()
+{
+	BString hostname(fHostname->Text());
+	hostname.Trim();
+
+	bool valid = _IsValidHostname(hostname);
+	fHostname->MarkAsInvalid(!valid);
+	if (!valid) {
+		BString text;
+		text.SetToFormat(B_TRANSLATE("A hostname can have up to %d "
+			"characters, and can only contain the letters A to Z, digits, and "
+			"hyphens. Dots can separate several parts of up to %d characters "
+			"each, and no part can start or end with a hyphen."),
+			kMaxHostnameLength, kMaxLabelLength);
+		BAlert* alert = new BAlert(B_TRANSLATE("Invalid hostname"),
+			text.String(), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+		return;
+	}
+
+	if (_SaveHostname(hostname) != B_OK)
+		return;
+
+	fHostname->SetText(hostname);
+	fItem->NotifySettingsUpdated();
+}
+
+
+/*!	Checks the name against the rules of RFC 952, and RFC 1123 section 2.1. */
+/*static*/ bool
+HostnameView::_IsValidHostname(const BString& hostname)
+{
+	if (hostname.IsEmpty() || hostname.Length() > kMaxHostnameLength)
+		return false;
+
+	int32 labelLength = 0;
+	for (int32 i = 0; i <= hostname.Length(); i++) {
+		// The terminating null byte ends the last label
+		char c = hostname.String()[i];
+		if (c == '.' || c == '\0') {
+			if (labelLength == 0 || labelLength > kMaxLabelLength
+				|| hostname[i - 1] == '-')
+				return false;
+			labelLength = 0;
+			continue;
+		}
+
+		bool alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			|| (c >= '0' && c <= '9');
+		if (!alphanumeric && (c != '-' || labelLength == 0))
+			return false;
+		labelLength++;
+	}
+
+	return true;
 }
