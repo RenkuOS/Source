@@ -22,6 +22,13 @@ public:
 	status_t			BindToChannel(L2capEndpoint* endpoint);
 	status_t			UnbindFromChannel(L2capEndpoint* endpoint);
 	L2capEndpoint*		GetForChannel(uint16 cid);
+
+	status_t			BindToFixedChannel(L2capEndpoint* endpoint,
+							const bdaddr_t& address, hci_id hid, uint16 cid);
+	status_t			UnbindFromFixedChannel(L2capEndpoint* endpoint);
+	L2capEndpoint*		GetForFixedChannel(HciConnection* connection,
+							uint16 cid);
+
 	void				Disconnected(HciConnection* connection);
 
 private:
@@ -68,6 +75,12 @@ private:
 	rw_lock fChannelEndpointsLock;
 	uint16 fNextChannelID;
 	AVLTree<EndpointChannelTreeDefinition> fChannelEndpoints;
+
+	// The fixed channels (ATT, SMP) have the same ID on every link: bound
+	// to a (link, channel) pair, these cannot live in the channel tree.
+	// There are only a few fixed channels for a few links: a list will do.
+	DoublyLinkedList<L2capEndpoint> fFixedEndpoints;
+		// protected by fChannelEndpointsLock
 };
 
 extern L2capEndpointManager gL2capEndpointManager;

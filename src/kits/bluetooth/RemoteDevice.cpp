@@ -70,6 +70,11 @@ RemoteDevice::GetRemoteDevices(LocalDevice* localDevice)
 		device.FindUInt16("clock_offset", &rd->fClockOffset);
 		device.FindUInt8("pscan_rep_mode", &rd->fPageRepetitionMode);
 
+		// an LE device carries its address type; a classic one has none
+		uint8 addressType;
+		if (device.FindUInt8("address_type", &addressType) == B_OK)
+			rd->fAddressType = addressType;
+
 		rdList.AddItem(rd);
 	}
 
@@ -94,6 +99,11 @@ RemoteDevice::ParseRemoteDevice(LocalDevice* localDevice, BMessage* message)
 		rd->fFriendlyName = name;
 		rd->fFriendlyNameIsComplete = true;
 	}
+
+	// an LE device carries its address type; a classic one has none
+	uint8 addressType;
+	if (message->FindUInt8("address_type", &addressType) == B_OK)
+		rd->fAddressType = addressType;
 
 	rd->fDiscovererLocalDevice = localDevice != NULL
 		? localDevice : LocalDevice::GetLocalDevice();
@@ -245,6 +255,12 @@ RemoteDevice::Connect()
 	request.AddUInt8("pscan_mode", fScanMode);
 	request.AddUInt16("clock_offset", fClockOffset);
 
+	// An "address_type" (0 public, 1 random) asks the server for a Low
+	// Energy connection. A classic device was seen without one, and its
+	// request must not carry the field at all.
+	if (fAddressType != kNoAddressType)
+		request.AddUInt8("address_type", fAddressType);
+
 	uint32 roleSwitch = 0;
 	fDiscovererLocalDevice->GetProperty("role_switch_capable", &roleSwitch);
 	request.AddUInt8("role_switch", roleSwitch != 0 ? 1 : 0);
@@ -370,7 +386,8 @@ RemoteDevice::RemoteDevice(const bdaddr_t address, uint8 record[3])
 	fDiscovererLocalDevice(NULL),
 	fPageRepetitionMode(1),
 	fScanMode(0),
-	fClockOffset(0)
+	fClockOffset(0),
+	fAddressType(kNoAddressType)
 {
 	CALLED();
 	fBdaddr = address;
@@ -385,7 +402,8 @@ RemoteDevice::RemoteDevice(const BString& address)
 	fDiscovererLocalDevice(NULL),
 	fPageRepetitionMode(1),
 	fScanMode(0),
-	fClockOffset(0)
+	fClockOffset(0),
+	fAddressType(kNoAddressType)
 {
 	CALLED();
 	fBdaddr = bdaddrUtils::FromString((const char*)address.String());

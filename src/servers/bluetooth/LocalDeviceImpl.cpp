@@ -23,9 +23,13 @@
 
 #include "PairingConfirmationWindow.h"
 
+#include "BondStore.h"
+
+#include <Directory.h>
 #include <Entry.h>
 #include <File.h>
 #include <FindDirectory.h>
+#include <MessageRunner.h>
 #include <stdio.h>
 #include <syslog.h>
 #include <new>
@@ -79,8 +83,14 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
 	fDiscoverable(false),
-	fResetPending(0)
+	fResetPending(0),
+	fLEScanActive(false),
+	fBondStore(NULL),
+	fSmpPairing(NULL),
+	fLEConnectAttempt(0),
+	fLEConnectPending(false)
 {
+	fLEConnectPeer = bdaddrUtils::NullAddress();
 	LoadRemoteDevices();
 }
 
@@ -95,6 +105,9 @@ LocalDeviceImpl::~LocalDeviceImpl()
 	}
 
 	SaveRemoteDevices();
+
+	delete fSmpPairing;
+	BondStore::Release(fBondStore);
 }
 
 
@@ -222,6 +235,22 @@ LocalDeviceImpl::RemoteDeviceByHandle(uint16 handle)
 }
 
 
+/*!	The handle of the open Low Energy link to \a peer, or B_ERROR when
+	there is none (closed, classic, or never seen).
+*/
+status_t
+LocalDeviceImpl::LEConnectionOf(const bdaddr_t& peer, uint16& _handle)
+{
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(peer);
+	if (rd == NULL || !rd->is_le
+		|| rd->conn_state != RemoteDevice::CONNECTED)
+		return B_ERROR;
+
+	_handle = rd->handle;
+	return B_OK;
+}
+
+
 void
 LocalDeviceImpl::AddRemoteDevice(ServerRemoteDevice* rd)
 {
@@ -272,6 +301,7 @@ LocalDeviceImpl::_LinkDown(ServerRemoteDevice* rd)
 	rd->conn_state = RemoteDevice::DISCONNECTED;
 	rd->handle = kInvalidHandle;
 	rd->encryption_enabled = 0;
+	rd->is_le = false;
 	rd->outgoing = false;
 
 	if (!wasConnected)
@@ -670,6 +700,17 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			break;
 		}
+		case HCI_EVENT_LE_META:
+		{
+			// Every LE Meta event comes with the same event code: the
+			// subevent code picks the handler. Advertising reports answer
+			// the petition of the running inquiry, so an LE device turns
+			// up in the same search as the classic ones; without an
+			// inquiry they are dropped.
+			LEMetaEvent(event, FindPetition(HCI_EVENT_INQUIRY_RESULT));
+			return;
+		}
+
 		default:
 			TRACE_BT("LocalDeviceImpl: Incoming %s event\n", BluetoothEvent(event->ecode));
 
@@ -901,6 +942,28 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 			if (readbdaddr->status == BT_OK) {
 				reply.AddData("bdaddr", B_ANY_TYPE, &readbdaddr->bdaddr,
 					sizeof(bdaddr_t));
+
+				// the address the bonds belong to is known now: take their
+				// store and make the LE pairing that fills it (once; the
+				// server reads the address of a controller only while
+				// setting up). The registry hands out the store already
+				// serving the address when the same controller came back
+				// on the bus before its old node was gone.
+				if (fSmpPairing == NULL) {
+					BPath path;
+					if (find_directory(B_USER_SETTINGS_DIRECTORY, &path)
+							== B_OK
+						&& path.Append("bluetooth") == B_OK) {
+						create_directory(path.Path(), 0700);
+						fBondStore = BondStore::Acquire(path,
+							readbdaddr->bdaddr);
+						if (fBondStore != NULL) {
+							fSmpPairing = new(std::nothrow) SmpPairing(
+								fBondStore, this, readbdaddr->bdaddr,
+								HCI_LE_ADDR_TYPE_PUBLIC);
+						}
+					}
+				}
 			}
 
 			TRACE_BT("LocalDeviceImpl: Read bdaddr status = %x\n", readbdaddr->status);
@@ -1092,6 +1155,7 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 		// place here all CC that just replies a uint8 status
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_SET_CONN_ENCRYPT):
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_CREATE_CONN_CANCEL):
+		case PACK_OPCODE(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN_CANCEL):
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_USER_PASSKEY_NEG_REPLY):
 		case PACK_OPCODE(OGF_LINK_CONTROL, OCF_REMOTE_OOB_DATA_NEG_REPLY):
 		case PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_RESET):
@@ -1147,6 +1211,11 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 			reply.what = BT_MSG_INQUIRY_STARTED;
 
 			TRACE_BT("LocalDeviceImpl: Inquiry status %x\n", event->status);
+
+			// a refused inquiry gets no Inquiry Complete: the LE scan
+			// that rode along with it must not keep running
+			if (event->status != BT_OK)
+				_StopLEScan();
 
 			reply.AddUInt8("status", event->status);
 			request->SendReply(&reply);
@@ -1212,6 +1281,41 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 					break;
 				}
 			}
+		}
+		break;
+
+		case PACK_OPCODE(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN):
+		{
+			TRACE_BT("LocalDeviceImpl: Command Status for LE create connection"
+				" %x\n", event->status);
+
+			if (event->status != BT_OK) {
+				// the controller refused to try: no LE Connection Complete
+				// will come
+				fLEConnectPending = false;
+				const bdaddr_t* bdaddr;
+				ssize_t size;
+				if (request->FindData("bdaddr", B_ANY_TYPE,
+						(const void**)&bdaddr, &size) == B_OK) {
+					ServerRemoteDevice* rd = RemoteDeviceByAddr(*bdaddr);
+					if (rd != NULL
+						&& rd->conn_state == RemoteDevice::CONNECTING)
+						_LinkDown(rd);
+					reply.AddData("bdaddr", B_ANY_TYPE, bdaddr,
+						sizeof(bdaddr_t));
+				}
+
+				reply.what = BT_MSG_CONN_FAILED;
+				reply.AddUInt8("status", event->status);
+				((BluetoothServer*)be_app)->NotifyWatchers(&reply);
+
+				ClearWantedEvent(request);
+				break;
+			}
+
+			// underway; the petition expects nothing else, the completion
+			// is an LE Meta event matched by address
+			ClearWantedEvent(request);
 		}
 		break;
 
@@ -1472,6 +1576,16 @@ LocalDeviceImpl::ParseEIR(const uint8* eir, BMessage& reply)
 						data[0], data[1], data[2]);
 				}
 				break;
+			case EIR_APPEARANCE:
+				// an advertising data type: an LE device tells what it is
+				if (dataLen >= 2) {
+					uint16 appearance
+						= B_LENDIAN_TO_HOST_INT16(*(const uint16*)data);
+					reply.AddUInt16("appearance", appearance);
+					TRACE_BT("LocalDeviceImpl: Parsed AD Appearance: 0x%04X\n",
+						appearance);
+				}
+				break;
 			case EIR_MANUFACTURER_DATA:
 				if (dataLen >= 2) {
 					reply.AddData("manufacturer_data", B_ANY_TYPE, data, dataLen);
@@ -1502,6 +1616,8 @@ LocalDeviceImpl::ParseEIR(const uint8* eir, BMessage& reply)
 void
 LocalDeviceImpl::InquiryComplete(uint8* status, BMessage* request)
 {
+	_StopLEScan();
+
 	BMessage reply(BT_MSG_INQUIRY_COMPLETED);
 
 	reply.AddUInt8("status", *status);
@@ -1512,6 +1628,220 @@ LocalDeviceImpl::InquiryComplete(uint8* status, BMessage* request)
 		printf("%s: Error sending reply!\n", __func__);
 
 	ClearWantedEvent(request);
+}
+
+
+/*!	Tells whether the controller supports Bluetooth Low Energy, from the
+	local features read when it was set up (byte 4 bit 6, LE Supported
+	(Controller)).
+*/
+bool
+LocalDeviceImpl::_IsLESupported()
+{
+	const uint8* features;
+	ssize_t size;
+	if (fProperties->FindData("features", B_ANY_TYPE,
+			(const void**)&features, &size) != B_OK || size < 5)
+		return false;
+
+	return (features[4] & LMP_LE) != 0;
+}
+
+
+/*!	Starts a passive LE scan next to the inquiry that just started: an
+	inquiry finds only classic devices, and a device that is LE-only (most
+	mice and keyboards of today) never answers one. The advertising
+	reports go out through the petition of the inquiry. Both commands are
+	fire and forget: a controller that refuses them leaves the classic
+	inquiry untouched.
+*/
+void
+LocalDeviceImpl::_StartLEScan()
+{
+	if (!_IsLESupported() || fLEScanActive)
+		return;
+
+	fLEReportedDevices.MakeEmpty();
+
+	BluetoothCommand<typed_command(hci_cp_le_set_scan_parameters)>
+		parameters(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_PARAMETERS);
+	parameters->le_scan_type = 0x00;	// passive
+	parameters->le_scan_interval = B_HOST_TO_LENDIAN_INT16(0x0060);	// 60 ms
+	parameters->le_scan_window = B_HOST_TO_LENDIAN_INT16(0x0030);	// 30 ms
+	parameters->own_address_type = 0x00;	// public
+	parameters->scanning_filter_policy = 0x00;	// accept all
+	if (fHCIDelegate->IssueCommand(parameters.Data(), parameters.Size())
+			== B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for LE scan "
+			"parameters\n");
+		return;
+	}
+
+	BluetoothCommand<typed_command(hci_cp_le_set_scan_enable)>
+		enable(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_ENABLE);
+	enable->le_scan_enable = 0x01;
+	enable->filter_duplicates = 0x01;
+	if (fHCIDelegate->IssueCommand(enable.Data(), enable.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for LE scan enable\n");
+		return;
+	}
+
+	fLEScanActive = true;
+	TRACE_BT("LocalDeviceImpl: LE scan started\n");
+}
+
+
+void
+LocalDeviceImpl::_StopLEScan()
+{
+	if (!fLEScanActive)
+		return;
+	fLEScanActive = false;
+
+	BluetoothCommand<typed_command(hci_cp_le_set_scan_enable)>
+		enable(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_ENABLE);
+	enable->le_scan_enable = 0x00;
+	enable->filter_duplicates = 0x00;
+	if (fHCIDelegate->IssueCommand(enable.Data(), enable.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for LE scan "
+			"disable\n");
+	} else
+		TRACE_BT("LocalDeviceImpl: LE scan stopped\n");
+}
+
+
+void
+LocalDeviceImpl::LEMetaEvent(struct hci_event_header* event, BMessage* request)
+{
+	if (event->elen < 1)
+		return;
+
+	uint8* subevent = JumpEventHeader<uint8>(event);
+	switch (*subevent) {
+		case HCI_SUBEVENT_LE_ADVERTISING_REPORT:
+			LEAdvertisingReport(subevent + 1, event->elen - 1, request);
+			break;
+
+		case HCI_SUBEVENT_LE_CONNECTION_COMPLETE:
+			if (event->elen
+					>= 1 + sizeof(struct hci_ev_le_connection_complete)) {
+				HandleLEConnectionComplete(
+					(struct hci_ev_le_connection_complete*)(subevent + 1));
+			}
+			break;
+
+		case HCI_SUBEVENT_LE_LONG_TERM_KEY_REQUEST:
+			if (fSmpPairing != NULL && event->elen
+					>= 1 + sizeof(struct hci_ev_le_long_term_key_request)) {
+				struct hci_ev_le_long_term_key_request* ltkRequest
+					= (struct hci_ev_le_long_term_key_request*)(subevent + 1);
+				ServerRemoteDevice* rd
+					= RemoteDeviceByHandle(ltkRequest->handle);
+				if (rd != NULL) {
+					fSmpPairing->HandleLongTermKeyRequest(rd->bdaddr,
+						ltkRequest->handle, ltkRequest->rand,
+						ltkRequest->ediv);
+				}
+			}
+			break;
+
+		default:
+			TRACE_BT("LocalDeviceImpl: unhandled LE subevent %#x\n",
+				*subevent);
+			break;
+	}
+}
+
+
+/*!	Answers each report of an LE Advertising Report subevent through the
+	petition of the running inquiry, as a BT_MSG_INQUIRY_DEVICE like a
+	classic inquiry result. All the lengths come from the air and are
+	checked before use; a malformed batch is dropped from the bad report
+	on.
+*/
+void
+LocalDeviceImpl::LEAdvertisingReport(uint8* data, size_t length,
+	BMessage* request)
+{
+	if (request == NULL || length < 1)
+		return;
+
+	uint8 numReports = data[0];
+	size_t offset = 1;
+
+	for (uint8 i = 0; i < numReports; i++) {
+		if (offset + sizeof(struct hci_le_advertising_info) > length) {
+			TRACE_BT("LocalDeviceImpl: truncated LE advertising report\n");
+			return;
+		}
+		struct hci_le_advertising_info* info
+			= (struct hci_le_advertising_info*)(data + offset);
+		// the data, and the byte of RSSI after it, must fit in the event
+		if (offset + sizeof(*info) + info->data_length + 1 > length) {
+			TRACE_BT("LocalDeviceImpl: truncated LE advertising report\n");
+			return;
+		}
+		int8 rssi = (int8)info->data[info->data_length];
+		offset += sizeof(*info) + info->data_length + 1;
+
+		// Only undirected connectable advertising (ADV_IND) is a device to
+		// offer: directed advertising names a former peer (the old address
+		// of a re-paired device came back as a phantom entry), and a beacon
+		// cannot be connected to.
+		if (info->event_type != 0x00)
+			continue;
+
+		// one answer per device per scan; the controller filters
+		// duplicates too, but does not have to
+		bool known = false;
+		for (int32 j = 0; j < fLEReportedDevices.CountItems(); j++) {
+			if (bdaddrUtils::Compare(*fLEReportedDevices.ItemAt(j),
+					info->bdaddr)) {
+				known = true;
+				break;
+			}
+		}
+		if (known)
+			continue;
+		fLEReportedDevices.AddItem(new bdaddr_t(info->bdaddr));
+
+		BMessage reply(BT_MSG_INQUIRY_DEVICE);
+		reply.AddUInt8("count", 1);
+		reply.AddData("bdaddr", B_ANY_TYPE, &info->bdaddr, sizeof(bdaddr_t));
+		// a (static) random address is not a public bdaddr: connecting to
+		// the device must know which kind it saw
+		reply.AddUInt8("address_type", info->address_type);
+		reply.AddInt8("rssi", rssi);
+
+		// the advertising data uses the format of the EIR, only shorter:
+		// zero-padded it parses the same (name, appearance, UUIDs)
+		uint8 eir[HCI_MAX_EIR_LENGTH];
+		memset(eir, 0, sizeof(eir));
+		memcpy(eir, info->data,
+			min_c((size_t)info->data_length, sizeof(eir)));
+		ParseEIR(eir, reply);
+
+		// An LE advertiser carries no class of device, and the kit drops
+		// a result without one. Peripheral/pointing unless the appearance
+		// says keyboard: the scan is there for the input devices, for now.
+		uint32 record = 0x000580;
+		uint16 appearance;
+		if (reply.FindUInt16("appearance", &appearance) == B_OK
+			&& appearance == 0x03c1) {
+			record = 0x000540;	// peripheral/keyboard
+		}
+		uint8 devClass[3] = { (uint8)(record & 0xff),
+			(uint8)((record >> 8) & 0xff), (uint8)((record >> 16) & 0xff) };
+		reply.AddData("dev_class", B_ANY_TYPE, devClass, 3);
+
+		TRACE_BT("LocalDeviceImpl: LE advertiser %s event_type=%d "
+			"addr_type=%d rssi=%d\n",
+			bdaddrUtils::ToString(info->bdaddr).String(), info->event_type,
+			info->address_type, rssi);
+
+		if (request->SendReply(&reply) < B_OK)
+			TRACE_BT("LocalDeviceImpl: error replying an LE report\n");
+	}
 }
 
 
@@ -1583,6 +1913,37 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 		// A SCO or eSCO link rides on the ACL link of the device, which
 		// stays as it is.
 		if (event->link_type == HCI_ACL_CONN) {
+			// A dual-mode peer pages classic while our LE link to it is up:
+			// the one record keeps one handle, so accepting would orphan the
+			// running LE session. One transport at a time per device, as on
+			// the outgoing side: refuse the page and keep the LE link.
+			if (serverRd->conn_state == RemoteDevice::CONNECTED
+				&& serverRd->is_le) {
+				TRACE_BT("LocalDeviceImpl: %s: %s has an LE link up, "
+					"rejecting\n", __FUNCTION__,
+					bdaddrUtils::ToString(event->bdaddr).String());
+
+				BluetoothCommand<typed_command(hci_cp_reject_conn_req)>
+					reject(OGF_LINK_CONTROL, OCF_REJECT_CONN_REQ);
+				reject->bdaddr = event->bdaddr;
+				reject->reason = BT_REJECTED_LIMITED_RESOURCES;
+
+				BMessage* rejectRequest = new BMessage;
+				rejectRequest->AddInt16("eventExpected",
+					HCI_EVENT_CMD_STATUS);
+				rejectRequest->AddInt16("opcodeExpected",
+					PACK_OPCODE(OGF_LINK_CONTROL, OCF_REJECT_CONN_REQ));
+				AddWantedEvent(rejectRequest);
+
+				if (fHCIDelegate->IssueCommand(reject.Data(), reject.Size())
+						== B_ERROR) {
+					TRACE_BT("LocalDeviceImpl: Command issued error for "
+						"rejecting connection\n");
+					ClearWantedEvent(rejectRequest);
+				}
+				return;
+			}
+
 			// the controller does not ask for an ACL link to a device it
 			// still has one with: that link went away without our hearing
 			// of it
@@ -1599,6 +1960,10 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 		notice.AddData("bdaddr", B_ANY_TYPE, &serverRd->bdaddr, sizeof(bdaddr_t));
 		notice.AddData("class_of_device", B_RAW_TYPE, serverRd->classOfDevice,
 			sizeof(serverRd->classOfDevice));
+		// of an LE device only; connecting to one must know the kind of
+		// address it saw
+		if (serverRd->address_type != kNoAddressType)
+			notice.AddUInt8("address_type", serverRd->address_type);
 
 		((BluetoothServer*)be_app)->NotifyWatchers(&notice);
 		AddRemoteDevice(serverRd);
@@ -1636,6 +2001,15 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 void
 LocalDeviceImpl::CreateConnection(BMessage* message)
 {
+	// A BT_REQ_CREATE_CONN with an "address_type" field asks for a Low
+	// Energy link (the scan results of LE devices carry their address
+	// type); without one it is a classic connection, as always.
+	uint8 addressType;
+	if (message->FindUInt8("address_type", &addressType) == B_OK) {
+		LECreateConnection(message);
+		return;
+	}
+
 	const bdaddr_t* bdaddr;
 	ssize_t addr_size;
 	message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &addr_size);
@@ -1718,6 +2092,28 @@ LocalDeviceImpl::CancelConnection(BMessage* message)
 	TRACE_BT("LocalDeviceImpl: Cancel Connection to %s...\n",
 		bdaddrUtils::ToString(*bdaddr).String());
 
+	// a pending LE attempt has a cancel command of its own; its outcome
+	// comes as an LE Connection Complete with a failure status
+	if (fLEConnectPending && bdaddrUtils::Compare(*bdaddr, fLEConnectPeer)) {
+		BluetoothCommand<> leCancel(OGF_LE_CONTROLLER,
+			OCF_LE_CREATE_CONN_CANCEL);
+
+		if (fHCIDelegate->IssueCommand(leCancel.Data(), leCancel.Size())
+				== B_ERROR) {
+			TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+				__FUNCTION__);
+			return;
+		}
+
+		BMessage* leRequest = new BMessage(BT_MSG_HANDLE_SIMPLE_REQUEST);
+		leRequest->AddInt32("hci_id", fHCIDelegate->Id());
+		leRequest->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		leRequest->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN_CANCEL));
+		AddWantedEvent(leRequest);
+		return;
+	}
+
 	BluetoothCommand<typed_command(hci_cp_create_conn_cancel)> command(OGF_LINK_CONTROL,
 		OCF_CREATE_CONN_CANCEL);
 
@@ -1737,6 +2133,187 @@ LocalDeviceImpl::CancelConnection(BMessage* message)
 	newRequest->AddInt16("opcodeExpected", PACK_OPCODE(OGF_LINK_CONTROL, OCF_CREATE_CONN_CANCEL));
 
 	AddWantedEvent(newRequest);
+}
+
+
+/*!	Starts a Low Energy connection to the device of \a message: "bdaddr"
+	(bdaddr_t) and "address_type" (uint8, 0 public, 1 random - random is
+	what most LE peripherals use). The outcome arrives as the LE Connection
+	Complete subevent, in HandleLEConnectionComplete(); the controller runs
+	only one LE Create Connection at a time and refuses a second one.
+*/
+void
+LocalDeviceImpl::LECreateConnection(BMessage* message)
+{
+	const bdaddr_t* bdaddr;
+	ssize_t addrSize;
+	uint8 addressType;
+	if (message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr,
+			&addrSize) != B_OK || addrSize != (ssize_t)sizeof(bdaddr_t)
+		|| message->FindUInt8("address_type", &addressType) != B_OK)
+		return;
+
+	TRACE_BT("LocalDeviceImpl: LE Create Connection to %s (type %d)...\n",
+		bdaddrUtils::ToString(*bdaddr).String(), addressType);
+
+	ServerRemoteDevice* rdConn = RemoteDeviceByAddr(*bdaddr);
+
+	// An LE link to the device is up already: the controller would refuse a
+	// second one (ACL Connection Exists). The link is as good as a new one:
+	// answer as a completed connection.
+	if (rdConn != NULL && rdConn->conn_state == RemoteDevice::CONNECTED
+		&& rdConn->is_le) {
+		TRACE_BT("LocalDeviceImpl: %s: already connected, reusing the link\n",
+			__FUNCTION__);
+		BMessage reply(BT_MSG_CONN_COMPLETED);
+		reply.AddUInt8("status", BT_OK);
+		reply.AddUInt8("address_type", rdConn->address_type);
+		reply.AddData("bdaddr", B_ANY_TYPE, &rdConn->bdaddr,
+			sizeof(bdaddr_t));
+		((BluetoothServer*)be_app)->NotifyWatchers(&reply);
+		return;
+	}
+
+	// A classic (BR/EDR) link to the device is up: the one record keeps one
+	// handle, so an LE link would clobber it and strand the classic session.
+	// One transport at a time per device.
+	if (rdConn != NULL && rdConn->conn_state == RemoteDevice::CONNECTED) {
+		TRACE_BT("LocalDeviceImpl: %s: %s has a classic link up, refused\n",
+			__FUNCTION__, bdaddrUtils::ToString(*bdaddr).String());
+		BMessage reply(BT_MSG_CONN_FAILED);
+		reply.AddUInt8("status", BT_ACL_CONNECTION_EXISTS);
+		reply.AddUInt8("address_type", addressType);
+		reply.AddData("bdaddr", B_ANY_TYPE, bdaddr, sizeof(bdaddr_t));
+		((BluetoothServer*)be_app)->NotifyWatchers(&reply);
+		return;
+	}
+
+	// The controller runs one LE Create Connection at a time and refuses a
+	// second one with Command Disallowed, which would also disarm the
+	// timeout of the attempt underway: refuse here instead, leaving that
+	// attempt as it is.
+	if (fLEConnectPending) {
+		TRACE_BT("LocalDeviceImpl: %s: an LE connection attempt is already "
+			"pending\n", __FUNCTION__);
+		BMessage reply(BT_MSG_CONN_FAILED);
+		reply.AddUInt8("status", BT_COMMAND_DISALLOWED);
+		reply.AddUInt8("address_type", addressType);
+		reply.AddData("bdaddr", B_ANY_TYPE, bdaddr, sizeof(bdaddr_t));
+		((BluetoothServer*)be_app)->NotifyWatchers(&reply);
+		return;
+	}
+
+	if (rdConn == NULL) {
+		rdConn = new ServerRemoteDevice();
+		rdConn->bdaddr = *bdaddr;
+		rdConn->link_key = LinkKeyUtils::NullKey();
+	}
+
+	rdConn->outgoing = true;
+	rdConn->address_type = addressType;
+	message->FindString("name", &rdConn->friendly_name);
+	rdConn->conn_state = RemoteDevice::CONNECTING;
+	AddRemoteDevice(rdConn);
+
+	// A running LE scan holds the controller: it answers an LE Create
+	// Connection with Command Disallowed. Whoever scanned got their reports.
+	if (fLEScanActive) {
+		TRACE_BT("LocalDeviceImpl: %s: stopping the LE scan first\n",
+			__FUNCTION__);
+		_StopLEScan();
+	}
+
+	BluetoothCommand<typed_command(hci_cp_le_create_conn)>
+		command(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN);
+
+	command->scan_interval = B_HOST_TO_LENDIAN_INT16(0x0060);	// 60 ms
+	command->scan_window = B_HOST_TO_LENDIAN_INT16(0x0030);		// 30 ms
+	command->filter_policy = 0;		// the peer address given here
+	command->peer_address_type = addressType;
+	command->peer_address = *bdaddr;
+	command->own_address_type = HCI_LE_ADDR_TYPE_PUBLIC;
+	command->conn_interval_min = B_HOST_TO_LENDIAN_INT16(0x0018);	// 30 ms
+	command->conn_interval_max = B_HOST_TO_LENDIAN_INT16(0x0028);	// 50 ms
+	command->conn_latency = 0;
+	command->supervision_timeout = B_HOST_TO_LENDIAN_INT16(0x01F4);	// 5 s
+	command->min_ce_length = 0;
+	command->max_ce_length = 0;
+
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size())
+			== B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+			__FUNCTION__);
+		// the device must not stay CONNECTING, nothing is coming for it
+		if (rdConn->conn_state == RemoteDevice::CONNECTING)
+			_LinkDown(rdConn);
+		return;
+	}
+
+	// Only the Command Status is a petition: the completion is an LE Meta
+	// event, whose event code the scan results hold, and petitions are
+	// keyed on the event code alone. HandleLEConnectionComplete() matches
+	// the attempt by the peer address in the subevent instead.
+	BMessage* newRequest = new BMessage;
+	newRequest->AddInt32("hci_id", fHCIDelegate->Id());
+	newRequest->AddData("bdaddr", B_ANY_TYPE, bdaddr, sizeof(bdaddr_t));
+	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_STATUS);
+	newRequest->AddInt16("opcodeExpected",
+		PACK_OPCODE(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN));
+	AddWantedEvent(newRequest);
+
+	// No event comes at all while the device does not advertise: give the
+	// attempt a deadline, the classic page timeout has no LE counterpart.
+	fLEConnectAttempt++;
+	fLEConnectPeer = *bdaddr;
+	fLEConnectPending = true;
+	BMessage timeout(kMsgLEConnectTimeout);
+	timeout.AddInt32("hci_id", fHCIDelegate->Id());
+	timeout.AddInt32("attempt", fLEConnectAttempt);
+	BMessageRunner::StartSending(be_app_messenger, &timeout,
+		kLEConnectTimeout, 1);
+}
+
+
+/*!	The LE Create Connection of \a message got no LE Connection Complete
+	within kLEConnectTimeout: ask the controller to let go. The cancel is
+	answered by an LE Connection Complete with a failure status, which ends
+	the attempt in HandleLEConnectionComplete().
+*/
+void
+LocalDeviceImpl::LEConnectTimedOut(BMessage* message)
+{
+	int32 attempt;
+	if (message->FindInt32("attempt", &attempt) != B_OK
+		|| attempt != fLEConnectAttempt)
+		return;		// the timeout of an earlier attempt, a later one runs
+
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(fLEConnectPeer);
+	if (rd == NULL || rd->conn_state != RemoteDevice::CONNECTING)
+		return;		// the attempt ended in time, one way or the other
+
+	// The controller stays in its initiator state until the cancel's LE
+	// Connection Complete (status 0x02), which clears fLEConnectPending:
+	// clearing it here would let a new LE Create Connection in while the
+	// controller still initiates, and hand that attempt the cancel's
+	// completion.
+	TRACE_BT("LocalDeviceImpl: LE connection to %s timed out, cancelling\n",
+		bdaddrUtils::ToString(fLEConnectPeer).String());
+
+	BluetoothCommand<> command(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN_CANCEL);
+
+	BMessage* newRequest = new BMessage;
+	newRequest->AddInt32("hci_id", fHCIDelegate->Id());
+	newRequest->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+	newRequest->AddInt16("opcodeExpected",
+		PACK_OPCODE(OGF_LE_CONTROLLER, OCF_LE_CREATE_CONN_CANCEL));
+	AddWantedEvent(newRequest);
+
+	if (fHCIDelegate->IssueCommand(command.Data(), command.Size())
+			== B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for %s\n",
+			__FUNCTION__);
+		ClearWantedEvent(newRequest);
+	}
 }
 
 
@@ -1811,6 +2388,10 @@ LocalDeviceImpl::Reset()
 	// Reset the controller into clean HCI state (required by Bluetooth Core
 	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
 	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
+	fLEScanActive = false;
+	fLEConnectPending = false;
+		// the reset turns any scan, and the initiator state, off with
+		// everything else
 	atomic_set(&fResetPending, 1);
 	status_t status = fHCIDelegate->IssueCommand(reset.Data(), reset.Size());
 	if (status != B_OK) {
@@ -1880,6 +2461,40 @@ LocalDeviceImpl::SetUpController(int32 step)
 		if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
 			ClearWantedEvent(request);
 		free(command);
+
+		// the features say whether the controller does Low Energy, which
+		// the event mask step must know; only the kit asked for them before
+		BluetoothCommand<> features(OGF_INFORMATIONAL_PARAM,
+			OCF_READ_LOCAL_FEATURES);
+		request = new BMessage;
+		request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_FEATURES));
+		AddWantedEvent(request);
+		if (fHCIDelegate->IssueCommand(features.Data(), features.Size())
+				== B_ERROR) {
+			ClearWantedEvent(request);
+		}
+		return;
+	}
+
+	if (step == kSetUpLocalAddress) {
+		// the Command Complete of Read BD_ADDR makes the bond store and the
+		// SMP pairing: they must not wait for an application to ask for the
+		// address, a mouse can be connected before any does
+		size_t size;
+		void* command = buildReadBdAddr(&size);
+		if (command == NULL)
+			return;
+
+		BMessage* request = new BMessage;
+		request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_BD_ADDR));
+		AddWantedEvent(request);
+		if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
+			ClearWantedEvent(request);
+		free(command);
 		return;
 	}
 
@@ -1901,11 +2516,43 @@ LocalDeviceImpl::SetUpController(int32 step)
 		// keypress notification and remote host features events
 		BluetoothCommand<typed_command(hci_cp_set_event_mask)>
 			command(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
-		command->mask = B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL);
+		uint64 mask = 0x1c7f1fffffffffffULL;
+		// and bit 61, the LE Meta event, on a controller that does LE
+		if (_IsLESupported())
+			mask |= 0x2000000000000000ULL;
+		command->mask = B_HOST_TO_LENDIAN_INT64(mask);
 		request->AddInt16("opcodeExpected",
 			PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK));
 		AddWantedEvent(request);
 		status = fHCIDelegate->IssueCommand(command.Data(), command.Size());
+
+		if (_IsLESupported()) {
+			// the default LE event mask: the LE advertising report
+			// subevent, among others. Nothing waits for the answer; a
+			// controller that refuses it costs nothing classic.
+			BluetoothCommand<typed_command(hci_cp_le_set_event_mask)>
+				leMask(OGF_LE_CONTROLLER, OCF_LE_SET_EVENT_MASK);
+			leMask->mask = B_HOST_TO_LENDIAN_INT64(0x000000000000001fULL);
+			if (fHCIDelegate->IssueCommand(leMask.Data(), leMask.Size())
+					== B_ERROR) {
+				TRACE_BT("LocalDeviceImpl: Command issued error for LE "
+					"event mask\n");
+			}
+
+			// tell the peers that the host does LE too: the extended
+			// features of the controller say LE Supported (Host) = 0
+			// otherwise, and a dual-mode peer refuses LE connections to
+			// such a host
+			BluetoothCommand<typed_command(hci_cp_write_le_host_support)>
+				leHost(OGF_CONTROL_BASEBAND, OCF_WRITE_LE_HOST_SUPPORT);
+			leHost->le_supported_host = 1;
+			leHost->simultaneous_le_host = 0;
+			if (fHCIDelegate->IssueCommand(leHost.Data(), leHost.Size())
+					== B_ERROR) {
+				TRACE_BT("LocalDeviceImpl: Command issued error for LE "
+					"host support\n");
+			}
+		}
 	} else {
 		BluetoothCommand<typed_command(hci_cp_write_simple_pairing_mode)>
 			command(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE);
@@ -2118,6 +2765,72 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 
 		TRACE_BT("LocalDeviceImpl: %s: failed with error %s\n", __FUNCTION__,
 			BluetoothError(event->status));
+
+		reply.what = BT_MSG_CONN_FAILED;
+	}
+
+	((BluetoothServer*)be_app)->NotifyWatchers(&reply);
+}
+
+
+/*!	LE Meta subevent 0x01: the end of an LE Create Connection, or of its
+	cancel. Wired into HandleLEMetaEvent's subevent switch on stacking.
+	Petitions are keyed on the event code alone and the LE Meta code is
+	taken by the scan requests, so the attempt is matched here by the peer
+	address of the subevent; a successful cancel reports no address (status
+	0x02, unknown connection identifier), then the pending attempt's peer
+	is the one meant.
+*/
+void
+LocalDeviceImpl::HandleLEConnectionComplete(
+	struct hci_ev_le_connection_complete* event)
+{
+	// the attempt ended, well or not; a connection a peer made to us
+	// (as the slave) ends nothing
+	if (event->status != BT_OK || event->role == 0)
+		fLEConnectPending = false;
+
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(event->peer_address);
+	if (rd == NULL && event->status != BT_OK)
+		rd = RemoteDeviceByAddr(fLEConnectPeer);
+
+	BMessage reply;
+	reply.AddUInt8("status", event->status);
+	reply.AddUInt8("address_type", event->peer_address_type);
+	if (rd != NULL)
+		reply.AddData("bdaddr", B_ANY_TYPE, &rd->bdaddr, sizeof(bdaddr_t));
+
+	if (event->status == BT_OK) {
+		TRACE_BT("LocalDeviceImpl: %s: Address %s (type %d) handle=%#x "
+			"role=%d interval=%d\n", __FUNCTION__,
+			bdaddrUtils::ToString(event->peer_address).String(),
+			event->peer_address_type, event->handle, event->role,
+			event->conn_interval);
+
+		if (rd != NULL) {
+			rd->link_type = HCI_ACL_CONN;
+				// LE data rides in ACL packets
+			rd->is_le = true;
+			rd->address_type = event->peer_address_type;
+			_LinkUp(rd, event->handle);
+		}
+
+		reply.what = BT_MSG_CONN_COMPLETED;
+	} else {
+		TRACE_BT("LocalDeviceImpl: %s: failed with error %s\n", __FUNCTION__,
+			BluetoothError(event->status));
+
+		if (rd != NULL && rd->conn_state == RemoteDevice::CONNECTING) {
+			_LinkDown(rd);
+
+			// Like the classic path: a failed attempt leaves no record
+			// behind unless a key holds it, or the saved device list grows
+			// a ghost entry for every address once tried.
+			linkkey_t nullLinkKey = LinkKeyUtils::NullKey();
+			if (LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey)
+				&& (fBondStore == NULL || !fBondStore->IsBonded(rd->bdaddr)))
+				RemoveRemoteDevice(rd);
+		}
 
 		reply.what = BT_MSG_CONN_FAILED;
 	}
@@ -2512,18 +3225,33 @@ LocalDeviceImpl::AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* 
 }
 
 
+status_t
+LocalDeviceImpl::IssueCommand(void* command, size_t size)
+{
+	return fHCIDelegate->IssueCommand(command, size);
+}
+
+
 void
 LocalDeviceImpl::EncryptChange(struct hci_ev_encrypt_change* event)
 {
 	TRACE_BT("LocalDeviceImpl: %s: Handle=%#x, encrypt=%x, status=%x\n",
 		__FUNCTION__, event->handle, event->encrypt, event->status);
 
+	// the pairing waits for the outcome of its LE Start Encryption
+	if (fSmpPairing != NULL) {
+		fSmpPairing->HandleEncryptionChange(event->handle, event->status,
+			event->encrypt);
+	}
+
 	ServerRemoteDevice* rd = RemoteDeviceByHandle(event->handle);
 	if (rd == NULL)
 		return;
 
 	rd->encryption_enabled = event->encrypt;
-	if (event->status == BT_OK && rd->encryption_enabled != 0) {
+	if (event->status == BT_OK && rd->encryption_enabled != 0 && !rd->is_le) {
+		// SDP service discovery speaks classic L2CAP; an LE link got
+		// encrypted by the SMP pairing, whose caller goes on by itself
 		if (rd->outgoing)
 			((BluetoothServer*)be_app)->StartServices(rd);
 		else {
@@ -2562,6 +3290,18 @@ LocalDeviceImpl::ProcessSimpleRequest(BMessage* request)
 			ClearWantedEvent(request);
 
 		} else {
+			// an inquiry finds classic devices only: scan for the LE ones
+			// alongside, into the same petition
+			if (size >= (ssize_t)sizeof(struct hci_command_header)) {
+				uint16 opcode = B_LENDIAN_TO_HOST_INT16(
+					((struct hci_command_header*)command)->opcode);
+				if (opcode == PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY))
+					_StartLEScan();
+				else if (opcode
+						== PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY_CANCEL)) {
+					_StopLEScan();
+				}
+			}
 			return B_OK;
 		}
 	} else {
