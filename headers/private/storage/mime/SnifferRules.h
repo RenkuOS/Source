@@ -34,6 +34,8 @@ class SnifferRules {
 public:
 	SnifferRules(DatabaseLocation* databaseLocation, MimeSniffer* mimeSniffer);
 	~SnifferRules();
+
+	void Invalidate();
 	
 	status_t GuessMimeType(const entry_ref *ref, BString *type);
 	status_t GuessMimeType(const void *buffer, int32 length, BString *type);

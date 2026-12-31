@@ -59,6 +59,8 @@ class Database {
 
 		DatabaseLocation* Location() const	{ return fLocation; }
 
+		void Invalidate();
+
 		// Type management
 		status_t Install(const char *type);
 		status_t Delete(const char *type);
