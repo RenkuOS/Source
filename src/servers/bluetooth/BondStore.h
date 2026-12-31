@@ -33,8 +33,13 @@ enum {
 };
 
 
-/*!	What is kept of a pairing that lasts (a bond): everything but the key,
-	which is in the KeyVault.
+// A bond without an LE part carries this as its LE address type
+static const uint8 kLeAddressNone = 0xff;
+
+
+/*!	What is kept of a pairing that lasts (a bond): everything but the keys,
+	which are in the KeyVault. A dual-mode device may have a BR/EDR part
+	(keyType) and an LE part (the le* fields) in the one bond.
 */
 struct BondRecord {
 								BondRecord();
@@ -52,6 +57,13 @@ struct BondRecord {
 			int64				created;
 			int64				lastUsed;
 				// seconds since the epoch
+
+			// the LE (SMP) part; kLeAddressNone when there is none
+			uint8				leAddressType;
+			uint16				leEdiv;
+			uint64				leRand;
+			uint8				leKeySize;
+			bool				leAuthenticated;
 };
 
 
@@ -121,6 +133,14 @@ public:
 									KeyVault* vault);
 								~BondStore();
 
+			// the registry of the stores: one per adapter address, shared.
+			// Acquire() makes the store (and its FileKeyVault) and loads it,
+			// or hands out the one already serving the address; the last
+			// Release() flushes and deletes it.
+	static	BondStore*			Acquire(const BPath& directory,
+									const bdaddr_t& adapter);
+	static	void				Release(BondStore* store);
+
 			status_t			Load();
 			status_t			Flush();
 				// writes what changed without hurry (last use, key size)
@@ -150,10 +170,24 @@ public:
 			status_t			Remove(const bdaddr_t& remote);
 			void				Describe(BMessage& bonds) const;
 				// a "bond" message for each, never with the key
+			void				LeBondedAddresses(BObjectList<bdaddr_t,
+									true>& _addresses) const;
+				// of every bond with an LE part: whom a reconnect watches
 
 			// a bond kept by a version before this store
 			status_t			Import(const bdaddr_t& remote,
 									const linkkey_t& key, uint8 keyType);
+
+			// the LE (SMP) part of a bond — PR4
+			status_t			LePairingFinished(const bdaddr_t& remote,
+									uint8 addressType, const linkkey_t& key,
+									uint16 ediv, uint64 rand, uint8 keySize,
+									bool authenticated,
+									const linkkey_t* identityKey);
+									// identityKey may be NULL
+			status_t			LeKeyOf(const bdaddr_t& remote,
+									linkkey_t& _key, uint16& _ediv,
+									uint64& _rand, uint8& _keySize);
 
 private:
 			struct Bond;
@@ -181,6 +215,9 @@ private:
 			BObjectList<Bond, true> fBonds;
 			BObjectList<TemporaryKey, true> fTemporaryKeys;
 			bool				fDirty;
+			int32				fReferences;
+			KeyVault*			fOwnedVault;
+				// the vault Acquire() made, deleted with the store
 };
 
 

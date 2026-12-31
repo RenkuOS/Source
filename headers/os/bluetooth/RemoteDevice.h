@@ -75,6 +75,9 @@ protected:
 	friend class DiscoveryListener;
 
 private:
+	// fAddressType of a device seen without one: it was found by a classic
+	// inquiry, and connecting to it pages it as BR/EDR
+	static const uint8 kNoAddressType = 0xff;
 
 	LocalDevice* 	fDiscovererLocalDevice;
 	BMessenger*	 	fMessenger;
@@ -84,6 +87,7 @@ private:
 	uint8			fScanMode;
 	uint16			fClockOffset;
 	int8        	fRSSI;
+	uint8			fAddressType;
 	BString     	fFriendlyName;
 	bool        	fFriendlyNameIsComplete;
 };

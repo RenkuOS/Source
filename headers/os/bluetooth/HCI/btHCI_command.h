@@ -141,6 +141,12 @@ struct hci_command_header {
 		uint8		mode;
 	} __attribute__ ((packed));
 
+	#define OCF_WRITE_LE_HOST_SUPPORT	0x006D
+	struct hci_cp_write_le_host_support {
+		uint8		le_supported_host;
+		uint8		simultaneous_le_host;	/* shall be 0 since 4.1 */
+	} __attribute__ ((packed));
+
 	#define OCF_READ_SCAN_ENABLE		0x0019
 	struct hci_read_scan_enable {
 		uint8		status;
@@ -444,6 +450,95 @@ struct hci_command_header {
 
 /* Testing commands */
 #define OGF_TESTING_CMD					0x06
+
+/* LE Controller commands (Bluetooth 4.0, Vol 2, Part E, 7.8) */
+#define OGF_LE_CONTROLLER				0x08
+
+	/* LE address types (BT Core 4.0 Vol 2 Part E, §7.8.12) */
+	#define HCI_LE_ADDR_TYPE_PUBLIC		0x00
+	#define HCI_LE_ADDR_TYPE_RANDOM		0x01
+
+	#define OCF_LE_SET_EVENT_MASK		0x0001
+	struct hci_cp_le_set_event_mask {
+		uint64		mask;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_BUFFER_SIZE		0x0002
+	struct hci_rp_le_read_buffer_size {
+		uint8		status;
+		uint16		le_data_packet_length;
+		uint8		total_num_le_data_packets;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_LOCAL_SUPPORTED_FEATURES	0x0003
+	struct hci_rp_le_read_local_supported_features {
+		uint8		status;
+		uint8		le_features[8];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_SET_SCAN_PARAMETERS	0x000B
+	struct hci_cp_le_set_scan_parameters {
+		uint8		le_scan_type;		/* 0x00 passive, 0x01 active */
+		uint16		le_scan_interval;	/* 0.625 ms units */
+		uint16		le_scan_window;		/* 0.625 ms units */
+		uint8		own_address_type;	/* 0x00 public, 0x01 random */
+		uint8		scanning_filter_policy;	/* 0x00 accept all */
+	} __attribute__ ((packed));
+
+	#define OCF_LE_SET_SCAN_ENABLE		0x000C
+	struct hci_cp_le_set_scan_enable {
+		uint8		le_scan_enable;
+		uint8		filter_duplicates;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_CREATE_CONN			0x000D
+	struct hci_cp_le_create_conn {
+		uint16		scan_interval;
+		uint16		scan_window;
+		uint8		filter_policy;			/* 0 = peer address given below */
+		uint8		peer_address_type;		/* HCI_LE_ADDR_TYPE_* */
+		bdaddr_t	peer_address;
+		uint8		own_address_type;		/* HCI_LE_ADDR_TYPE_* */
+		uint16		conn_interval_min;		/* units of 1.25 ms */
+		uint16		conn_interval_max;		/* units of 1.25 ms */
+		uint16		conn_latency;			/* in connection events */
+		uint16		supervision_timeout;	/* units of 10 ms */
+		uint16		min_ce_length;			/* units of 0.625 ms */
+		uint16		max_ce_length;			/* units of 0.625 ms */
+	} __attribute__ ((packed));
+
+	#define OCF_LE_CREATE_CONN_CANCEL	0x000E
+	/* no parameters (§7.8.13) */
+
+	#define OCF_LE_CONNECTION_UPDATE	0x0013
+	struct hci_cp_le_connection_update {
+		uint16		handle;
+		uint16		conn_interval_min;		/* units of 1.25 ms */
+		uint16		conn_interval_max;		/* units of 1.25 ms */
+		uint16		conn_latency;			/* in connection events */
+		uint16		supervision_timeout;	/* units of 10 ms */
+		uint16		min_ce_length;			/* units of 0.625 ms */
+		uint16		max_ce_length;			/* units of 0.625 ms */
+	} __attribute__ ((packed));
+
+	#define OCF_LE_START_ENCRYPTION		0x0019
+	struct hci_cp_le_start_encryption {
+		uint16		handle;
+		uint64		rand;
+		uint16		ediv;
+		uint8		ltk[16];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_LTK_REPLY			0x001A
+	struct hci_cp_le_ltk_reply {
+		uint16		handle;
+		uint8		ltk[16];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_LTK_NEGATIVE_REPLY	0x001B
+	struct hci_cp_le_ltk_negative_reply {
+		uint16		handle;
+	} __attribute__ ((packed));
 
 /* Vendor specific commands */
 #define OGF_VENDOR_CMD					0x3F
