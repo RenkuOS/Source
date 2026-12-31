@@ -8,6 +8,7 @@
 /*!	Regression test: app_server must check the tab counts of an archived
 	Stack & Tile group before it creates the tabs. It did so for any count,
 	with all windows locked, in a time that grows with the square of the count.
+	Also, bad messages must get a reply if, and only if, the sender waits.
 
 	Usage: RestoreGroupTest [--vm] [count]
 
@@ -297,6 +298,33 @@ test_windows(bool vm)
 }
 
 
+static void
+test_replies()
+{
+	// The message ends before the archive that it announces.
+	DesktopLink link;
+	start_message(link, kRestoreGroup);
+	link.Attach<int32>(100);
+	int32 code = B_OK;
+	status_t status = link.Flush(kReplyTimeout, true);
+	if (status == B_OK)
+		status = link.GetNextMessage(code, 5000000);
+	check(status == B_OK && code != B_OK,
+		"a group without an archive gets an error");
+
+	int64 id;
+	BWindow* window = create_window(100, "Replies", &id);
+	window->Lock();
+	{
+		BWindowStack stack(window);
+		stack.RemoveWindow(BMessenger());
+		check(stack.CountWindows() == 1,
+			"removing an unknown window does not leave a reply behind");
+	}
+	window->Quit();
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -317,6 +345,7 @@ main(int argc, char** argv)
 
 	test_bad_counts(count);
 	test_windows(vm);
+	test_replies();
 
 	printf("%s\n", sFailures == 0 ? "all passed" : "FAILED");
 	return sFailures == 0 ? 0 : 1;
