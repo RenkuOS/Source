@@ -149,7 +149,11 @@ public:
 	bool					busy_io : 1;
 	bool					accessed : 1;
 	bool					modified : 1;
-	uint8					_unused : 1;
+	bool					icache_synced : 1;
+		// The contents have been made coherent for instruction fetch and
+		// can't have changed since. Only set for pages of vnode caches, see
+		// VMSAv8TranslationMap::Map(). Protected by the cache lock, like the
+		// other bits of this byte.
 
 	uint8					usage_count;
 
@@ -210,7 +214,7 @@ vm_page::vm_page(page_num_t pageNumber)
 	InitState(PAGE_STATE_FREE);
 	busy = busy_io = false;
 	accessed = modified = false;
-	_unused = 0;
+	icache_synced = false;
 	usage_count = 0;
 
 	fWiredCount = 0;
