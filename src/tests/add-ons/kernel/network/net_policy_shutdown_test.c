@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <OS.h>
@@ -229,7 +230,9 @@ main()
 	int port4, port6, server4, server6, peer4a, peer4b, peer6;
 	int client4a, client4b, client6;
 	int portFull, serverFull, wait1, wait2, connecting;
+	int portShared, serverShared, shared, sharedPeer, childStatus, refused;
 	team_id team;
+	pid_t child;
 
 	if (geteuid() != 0) {
 		puts("net_policy_shutdown_test: run as root");
@@ -319,6 +322,47 @@ main()
 	// the two accepted ends, and client4a again (it is still open)
 	check(cut(team, AF_INET, "0.0.0.0", 0, &count) == B_OK && count == 3,
 		"any address and port: all of the team's open IPv4 connections");
+
+	// A socket that this team opens and a child connects is the child's:
+	// the policy was asked about the child.
+	serverShared = listen_on(AF_INET, 8, &portShared);
+	shared = socket(AF_INET, SOCK_STREAM, 0);
+	child = serverShared < 0 || shared < 0 ? -1 : fork();
+	if (child == 0) {
+		struct sockaddr_in address;
+		memset(&address, 0, sizeof(address));
+		address.sin_len = sizeof(address);
+		address.sin_family = AF_INET;
+		address.sin_port = htons(portShared);
+		address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		_exit(connect(shared, (struct sockaddr*)&address, sizeof(address))
+			== 0 ? 0 : 1);
+	}
+	sharedPeer = -1;
+	if (child > 0 && waitpid(child, &childStatus, 0) == child
+		&& WIFEXITED(childStatus) && WEXITSTATUS(childStatus) == 0) {
+		sharedPeer = accept(serverShared, NULL, NULL);
+	}
+	check(sharedPeer >= 0
+			&& cut(team, AF_INET, "127.0.0.1", portShared, &count) == B_OK
+			&& count == 0 && !is_cut(shared),
+		"a socket this team opened and a child connected isn't this team's");
+	check(sharedPeer >= 0
+			&& cut(child, AF_INET, "127.0.0.1", portShared, &count) == B_OK
+			&& count == 1 && is_cut(shared),
+		"it is the child's");
+
+	// Nothing listens there any more: the connection is refused, and the
+	// socket keeps its peer.
+	close(serverShared);
+	refused = start_connect(portShared);
+	check(refused >= 0 && connect_result(refused, 1000) == ECONNREFUSED
+			&& cut(team, AF_INET, "127.0.0.1", portShared, &count) == B_OK
+			&& count == 0,
+		"a refused connection is not counted");
+	close(refused);
+	close(shared);
+	close(sharedPeer);
 
 	_kern_generic_syscall(NET_POLICY_SYSCALLS, NET_POLICY_DETACH, NULL, 0);
 	delete_port(port);

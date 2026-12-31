@@ -876,6 +876,10 @@ TCPEndpoint::Shutdown(int direction)
 	TRACE("Shutdown(%i)", direction);
 	T(APICall(this, "shutdown"));
 
+	// As on Linux, a connection that failed or is over isn't connected; the
+	// flags below still change.
+	const bool closed = fState == CLOSED;
+
 	if (direction == SHUT_RD || direction == SHUT_RDWR) {
 		fFlags |= FLAG_NO_RECEIVE;
 		// Wake anyone waiting to read: recv() now returns the end of the
@@ -885,8 +889,9 @@ TCPEndpoint::Shutdown(int direction)
 
 	if ((direction == SHUT_WR || direction == SHUT_RDWR)
 		&& fState == SYNCHRONIZE_SENT) {
-		// As on Linux, a connection that isn't made yet is given up, so that
-		// it can't be made after all; connect() fails with ECONNABORTED.
+		// A connection that isn't made yet is given up, so that it can't be
+		// made after all; connect() fails with ECONNABORTED. (Linux resets
+		// it with ECONNRESET instead, and for SHUT_RD as well.)
 		_HandleReset(ECONNABORTED);
 		return B_OK;
 	}
@@ -903,7 +908,7 @@ TCPEndpoint::Shutdown(int direction)
 		fSendCondition.NotifyAll();
 	}
 
-	return B_OK;
+	return closed ? ENOTCONN : B_OK;
 }
 
 

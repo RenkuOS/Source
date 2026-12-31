@@ -79,6 +79,9 @@ struct net_socket_private : net_socket,
 	bool						is_closed;
 		// set under sSocketLock: the program closed it, though the
 		// protocol may keep it a while (TIME_WAIT)
+	team_id						connect_team;
+		// set under sSocketLock: the team that called connect(), which the
+		// policy is asked about; -1 if none did
 };
 
 
@@ -107,7 +110,8 @@ net_socket_private::net_socket_private()
 	select_pool(NULL),
 	is_connected(false),
 	is_in_socket_list(false),
-	is_closed(false)
+	is_closed(false),
+	connect_team(-1)
 {
 	first_protocol = NULL;
 	first_info = NULL;
@@ -1146,6 +1150,12 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	if (status != B_OK)
 		return status;
 
+	{
+		MutexLocker _(sSocketLock);
+		((net_socket_private*)socket)->connect_team
+			= team_get_current_team_id();
+	}
+
 	LocalDelivery delivery;
 	return socket->first_info->connect(socket->first_protocol, address);
 }
@@ -1767,7 +1777,9 @@ socket_shutdown(net_socket* socket, int direction)
 
 
 /*!	Whether \a socket is a connected IP socket of \a team (-1: any) to a
-	peer matching \a pattern (see socket_shutdown_connections()).
+	peer matching \a pattern (see socket_shutdown_connections()). Its team
+	is the one the policy was asked about: the team that connected it, or
+	the one that opened it (for an accepted one, its listener's).
 	sSocketLock must be held, or for a child waiting for accept(), its
 	parent's lock: its program can't close it before accepting it.
 */
@@ -1776,8 +1788,10 @@ is_connection_to(net_socket_private* socket, team_id team,
 	const sockaddr* pattern)
 {
 	const sockaddr_storage& peer = socket->peer;
+	const team_id socketTeam = socket->connect_team >= 0
+		? socket->connect_team : socket->owner;
 	if ((socket->family != AF_INET && socket->family != AF_INET6)
-		|| (team != -1 && socket->owner != team)
+		|| (team != -1 && socketTeam != team)
 		|| socket->is_closed || (socket->options & SO_ACCEPTCONN) != 0
 		|| peer.ss_len == 0 || peer.ss_family != pattern->sa_family) {
 		return false;
@@ -1862,7 +1876,8 @@ struct SocketReferences {
 	team) whose peer matches \a peer: an empty address matches any address,
 	port 0 any port. A firewall uses this to cut connections that a changed
 	rule now denies. Connections waiting for accept() are cut too, and so is
-	a connection still being made. Returns how many sockets were shut down.
+	a connection still being made. A connection that failed or is over isn't
+	counted. Returns how many sockets were shut down.
 */
 int32
 socket_shutdown_connections(team_id team, const sockaddr* peer)

@@ -98,8 +98,12 @@ typedef struct net_policy_verdict_info {
 	any address, port 0 any port. Returns how many in \a count.
 	Connections waiting for accept() are cut too, and a connection still
 	being made is given up. It's an orderly shutdown: what is already
-	queued to send still goes out. \a team is the team that opened the
-	socket, which may not be the one that connected it.
+	queued to send still goes out. \a team is the team the decider was
+	asked about: the one that called connect(), or for an accepted
+	connection the team of the listening socket. This holds for UDP too,
+	although UDP asks the decider about the team that sends, which can
+	differ from the one that connected. A connection that failed or is
+	over isn't counted.
 */
 typedef struct net_policy_shutdown {
 	team_id					team;
