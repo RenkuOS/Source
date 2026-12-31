@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app window_stack_errors ;
+
+UsePrivateHeaders interface ;
+
+# Tests libbe with the running app_server.
+SimpleTest window_stack_errors_test :
+	window_stack_errors_test.cpp
+	: be [ TargetLibsupc++ ]
+;
