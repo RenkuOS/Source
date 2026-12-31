@@ -42,6 +42,7 @@
 #include <Path.h>
 #include <PortLink.h>
 #include <PropertyInfo.h>
+#include <PthreadMutexLocker.h>
 #include <Roster.h>
 #include <RosterPrivate.h>
 #include <Screen.h>
@@ -101,6 +102,116 @@ scale_size_limits(BWindow* window, float ratio)
 	window->SetSizeLimits(scaled_limit(minWidth, ratio),
 		scaled_limit(maxWidth, ratio), scaled_limit(minHeight, ratio),
 		scaled_limit(maxHeight, ratio));
+}
+
+
+/*!	A window in the subset of another one. A new app_server has to be told
+	again, once it knows both and \c window is shown: it doesn't always update
+	the workspaces of \c subset when that happens later.
+*/
+struct subset_member {
+	BWindow*		subset;
+	BWindow*		window;
+	bool			windowReady;
+	bool			sent;
+	subset_member*	next;
+};
+
+static pthread_mutex_t sSubsetLock = PTHREAD_MUTEX_INITIALIZER;
+	// No window may be locked while holding this.
+static subset_member* sSubsetMembers;
+
+
+static void
+remember_subset_member(BWindow* subset, BWindow* window)
+{
+	PthreadMutexLocker locker(sSubsetLock);
+	for (subset_member* member = sSubsetMembers; member != NULL;
+			member = member->next) {
+		if (member->subset == subset && member->window == window)
+			return;
+	}
+
+	subset_member* member = new(std::nothrow) subset_member;
+	if (member == NULL)
+		return;
+	member->subset = subset;
+	member->window = window;
+	member->windowReady = true;
+	member->sent = true;
+	member->next = sSubsetMembers;
+	sSubsetMembers = member;
+}
+
+
+/*!	Forgets that \a window is in the subset of \a subset. NULL stands for any
+	window.
+*/
+static void
+forget_subset_members(BWindow* subset, BWindow* window)
+{
+	PthreadMutexLocker locker(sSubsetLock);
+	subset_member** link = &sSubsetMembers;
+	while (subset_member* member = *link) {
+		if ((subset == NULL || member->subset == subset)
+			&& (window == NULL || member->window == window)) {
+			*link = member->next;
+			delete member;
+		} else
+			link = &member->next;
+	}
+}
+
+
+//!	To be called before the new app_server gets to know \a window.
+static void
+reset_subset_members(BWindow* window)
+{
+	PthreadMutexLocker locker(sSubsetLock);
+	for (subset_member* member = sSubsetMembers; member != NULL;
+			member = member->next) {
+		if (member->window == window)
+			member->windowReady = false;
+		if (member->subset == window || member->window == window)
+			member->sent = false;
+	}
+}
+
+
+/*!	Tells app_server which windows are in the subset of \a subset, except for
+	those that aren't back yet: see subset_member_ready().
+*/
+static void
+send_subset_members(BWindow* subset, BPrivate::PortLink& link)
+{
+	PthreadMutexLocker locker(sSubsetLock);
+	for (subset_member* member = sSubsetMembers; member != NULL;
+			member = member->next) {
+		if (member->subset != subset || !member->windowReady || member->sent)
+			continue;
+
+		link.StartMessage(AS_ADD_TO_SUBSET);
+		link.Attach<int32>(_get_object_token_(member->window));
+		int32 code;
+		member->sent = link.FlushWithReply(code) == B_OK && code == B_OK;
+	}
+}
+
+
+/*!	Lets the windows that have \a window in their subset send that. We can't do
+	it for them: only they may use their link, and locking them could deadlock.
+*/
+static void
+subset_member_ready(BWindow* window)
+{
+	PthreadMutexLocker locker(sSubsetLock);
+	for (subset_member* member = sSubsetMembers; member != NULL;
+			member = member->next) {
+		if (member->window == window) {
+			member->windowReady = true;
+			member->subset->PostMessage(kMsgAppServerStarted);
+		}
+	}
 }
 
 
@@ -494,6 +605,9 @@ BWindow::~BWindow()
 
 	Lock();
 
+	forget_subset_members(this, NULL);
+	forget_subset_members(NULL, this);
+
 	fTopView->RemoveSelf();
 	delete fTopView;
 
@@ -819,6 +933,8 @@ BWindow::MessageReceived(BMessage* message)
 		if (message->what == kMsgAppServerStarted
 			&& (fLink->SenderPort() < 0
 				|| get_team_info(fLink->TargetTeam(), &serverInfo) != B_OK)) {
+			reset_subset_members(this);
+
 			BPrivate::AppServerLink lockLink;
 				// we're talking to the server application using our own
 				// communication channel (fLink) - we better make sure no one
@@ -864,7 +980,15 @@ BWindow::MessageReceived(BMessage* message)
 			}
 
 			EnableUpdates();
+			send_subset_members(this, *fLink);
 			_SendShowOrHideMessage();
+
+			Sync();
+				// it has to be shown first
+			subset_member_ready(this);
+		} else if (message->what == kMsgAppServerStarted) {
+			// A window in our subset is back.
+			send_subset_members(this, *fLink);
 		}
 
 		return BLooper::MessageReceived(message);
@@ -2351,7 +2475,8 @@ BWindow::AddToSubset(BWindow* window)
 	status_t status = B_ERROR;
 	fLink->StartMessage(AS_ADD_TO_SUBSET);
 	fLink->Attach<int32>(_get_object_token_(window));
-	fLink->FlushWithReply(status);
+	if (fLink->FlushWithReply(status) == B_OK && status == B_OK)
+		remember_subset_member(this, window);
 
 	Unlock();
 
@@ -2371,6 +2496,8 @@ BWindow::RemoveFromSubset(BWindow* window)
 		return B_ERROR;
 
 	status_t status = B_ERROR;
+	forget_subset_members(this, window);
+
 	fLink->StartMessage(AS_REMOVE_FROM_SUBSET);
 	fLink->Attach<int32>(_get_object_token_(window));
 	fLink->FlushWithReply(status);
@@ -2458,8 +2585,14 @@ BWindow::SetFeel(window_feel feel)
 	fLink->Attach<int32>((int32)feel);
 
 	status_t status = B_ERROR;
-	if (fLink->FlushWithReply(status) == B_OK && status == B_OK)
+	if (fLink->FlushWithReply(status) == B_OK && status == B_OK) {
 		fFeel = feel;
+
+		// app_server does the same
+		if (feel != B_MODAL_SUBSET_WINDOW_FEEL
+			&& feel != B_FLOATING_SUBSET_WINDOW_FEEL)
+			forget_subset_members(this, NULL);
+	}
 
 	return status;
 }
