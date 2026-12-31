@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers network wlan broadcom43xxac core ;
+
+# Strictly isolate the Linux compatibility environment from FreeBSD headers.
+UseHeaders [ FDirName $(SUBDIR) .. compat ] : true ;
+UseHeaders [ FDirName $(SUBDIR) .. include ] : true ;
+UseHeaders [ FDirName $(SUBDIR) .. ] : true ;
+UseHeaders [ FDirName $(SUBDIR) bcma-next ] : true ;
+UseHeaders [ FDirName $(SUBDIR) b43-next ] : true ;
+UsePrivateKernelHeaders ;
+UsePrivateHeaders system ;
+
+local compatHeader = [ FDirName $(SUBDIR) .. compat b43_compat.h ] ;
+
+SubDirCcFlags
+	[ FDefines
+		_KERNEL=1
+		CONFIG_BCMN_HOST_PCI=1
+		CONFIG_BCMN_DRIVER_PCI=1
+		CONFIG_BCMN_BLOCKIO=1
+		CONFIG_B43_NEXT_PCI_AUTOSELECT=1
+		CONFIG_B43_NEXT_BCMA=1
+		CONFIG_B43_NEXT_PHY_AC=1
+	]
+	-include $(compatHeader)
+	-std=gnu11
+	-Wno-unused
+	-Wno-uninitialized
+	-Wno-format
+	-Wno-sign-compare
+	-Wno-missing-field-initializers
+	-Wno-pointer-sign
+	-Wno-discarded-qualifiers
+	-Wno-int-conversion
+	-Wno-incompatible-pointer-types
+	-Wno-shift-count-overflow
+	;
+
+SEARCH_SOURCE += [ FDirName $(SUBDIR) bcma-next ] ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) b43-next ] ;
+
+KernelStaticLibrary b43ac_core.a :
+	# Linux runtime & mac80211-to-bridge implementation
+	linux_compat.c
+	mac80211_compat.c
+
+	# bcma-next (Broadcom AMBA bus + SROM rev 11 + ChipCommon + PCIe2)
+	bcmn_main.c
+	scan.c
+	core.c
+	sprom.c
+	driver_chipcommon.c
+	driver_chipcommon_pmu.c
+	driver_chipcommon_b.c
+	driver_pci.c
+	driver_pcie2.c
+	host_pci.c
+
+	# b43-next core
+	main.c
+	beacon.c
+	bus.c
+	fw_layout.c
+	xmit.c
+	dma.c
+	rfkill.c
+	ampdu.c
+	fw.c
+
+	# b43-next AC-PHY + Radio 2069
+	phy_common.c
+	ppr.c
+	calibrate.c
+	phy_ac.c
+	tables_phy_ac.c
+	radio_2069.c
+	;

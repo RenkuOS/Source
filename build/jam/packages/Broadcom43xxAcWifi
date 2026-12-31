@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+#
+# Standalone package for the GPL-2.0 broadcom43xxac 802.11ac Wi-Fi driver,
+# kept separate from haiku.hpkg per DECISIONS.md D3.
+
+local broadcom43xxAcPackage = broadcom43xxac_wifi.hpkg ;
+HaikuPackage $(broadcom43xxAcPackage) ;
+
+AddDriversToPackage net : broadcom43xxac ;
+
+BuildHaikuPackage $(broadcom43xxAcPackage) : broadcom43xxac_wifi ;

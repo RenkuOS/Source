@@ -1,0 +1,25 @@
+name			broadcom43xxac_wifi
+version			%HAIKU_VERSION%
+architecture	%HAIKU_PACKAGING_ARCH%
+summary			"Broadcom BCM4352/BCM4360 802.11ac Wi-Fi kernel driver"
+description		"Loadable kernel driver (broadcom43xxac) for Broadcom BCM4352/BCM4360 802.11ac PCIe Wi-Fi adapters, ported from b43-next/bcma-next behind a pure-C bridge and FreeBSD net80211 front-end."
+
+packager		"The Haiku build system"
+vendor			"Haiku Project"
+
+copyrights {
+	"2005-2026 Broadcom/Linux b43 contributors"
+	"2026 RenkuOS Contributors"
+}
+licenses {
+	"GNU GPL v2"
+	"MIT"
+}
+
+provides {
+	broadcom43xxac_wifi = %HAIKU_VERSION% compat>=R1~beta1
+}
+
+requires {
+	haiku >= R1~beta1
+}
