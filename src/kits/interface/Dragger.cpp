@@ -399,11 +399,15 @@ BDragger::FrameResized(float newWidth, float newHeight)
 status_t
 BDragger::ShowAllDraggers()
 {
-	BPrivate::AppServerLink link;
-	link.StartMessage(AS_SET_SHOW_ALL_DRAGGERS);
-	link.Attach<bool>(true);
+	status_t status;
+	{
+		// AreDraggersDrawn() locks the manager first, and then the link.
+		BPrivate::AppServerLink link;
+		link.StartMessage(AS_SET_SHOW_ALL_DRAGGERS);
+		link.Attach<bool>(true);
+		status = link.Flush();
+	}
 
-	status_t status = link.Flush();
 	if (status == B_OK) {
 		DraggerManager* manager = DraggerManager::Default();
 		AutoLocker<DraggerManager> locker(manager);
@@ -418,11 +422,15 @@ BDragger::ShowAllDraggers()
 status_t
 BDragger::HideAllDraggers()
 {
-	BPrivate::AppServerLink link;
-	link.StartMessage(AS_SET_SHOW_ALL_DRAGGERS);
-	link.Attach<bool>(false);
+	status_t status;
+	{
+		// AreDraggersDrawn() locks the manager first, and then the link.
+		BPrivate::AppServerLink link;
+		link.StartMessage(AS_SET_SHOW_ALL_DRAGGERS);
+		link.Attach<bool>(false);
+		status = link.Flush();
+	}
 
-	status_t status = link.Flush();
 	if (status == B_OK) {
 		DraggerManager* manager = DraggerManager::Default();
 		AutoLocker<DraggerManager> locker(manager);

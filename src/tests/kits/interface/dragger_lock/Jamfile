@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits interface dragger_lock ;
+
+UsePrivateHeaders app interface ;
+
+SimpleTest dragger_lock_test :
+	dragger_lock_test.cpp
+	: be [ TargetLibsupc++ ]
+;
