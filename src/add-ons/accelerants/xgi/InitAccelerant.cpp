@@ -157,19 +157,6 @@ init_common(int fd, bool isClone)
 
 	gInfo.sharedInfo->frameBuffer = gInfo.frameBuffer;
 
-	/* engine.lock's semaphore is created kernel-side, in the driver's
-	 * init_device() - Benaphore::Acquire()/Release() call acquire_sem()/
-	 * release_sem() on it from here (userland) instead. Haiku refuses
-	 * acquire_sem()/release_sem() from a team that isn't the semaphore's
-	 * owner, so without this, the very first time two threads actually
-	 * contend for the lock, Acquire()/Release() start failing and the 2D
-	 * engine silently stops being serialized. Re-assert ownership to
-	 * whichever team is initializing now (the only one expected to drive
-	 * the engine at a time) on every init, not just the owning instance's -
-	 * xgi_clone_accelerant() runs this same init_common() and may be a
-	 * different team. */
-	set_sem_owner(gInfo.sharedInfo->engine.lock.sem, B_CURRENT_TEAM);
-
 	/* Setup 2D Engine Token */
 	gInfo.engineToken.engine_id = 1;
 	gInfo.engineToken.capability_mask = 0;
@@ -204,6 +191,25 @@ xgi_init_accelerant(int fd)
 		return B_NOT_ALLOWED;
 	}
 	gInfo.sharedInfo->accelerantInUse = true;
+
+	/* engine.lock's semaphore is created kernel-side, in the driver's
+	 * init_device() - Benaphore::Acquire()/Release() call acquire_sem()/
+	 * release_sem() on it from here (userland) instead. Haiku refuses
+	 * acquire_sem()/release_sem() only when the semaphore is still owned
+	 * by the *kernel* team; any userland owner is fine for every other
+	 * userland team to acquire/release, so this only needs to run once,
+	 * here in the single owning instance - never in
+	 * xgi_clone_accelerant()'s path through init_common(). A clone (e.g.
+	 * a BWindowScreen user) becoming the owner instead would be actively
+	 * harmful: when that team exits, the kernel deletes every semaphore
+	 * it still owns, pulling engine.lock out from under every other
+	 * instance (app_server included) from then on. */
+	status_t semOwnerStatus = set_sem_owner(gInfo.sharedInfo->engine.lock.sem,
+		B_CURRENT_TEAM);
+	if (semOwnerStatus != B_OK) {
+		XGI_ACCEL_TRACE("xgi_init_accelerant: set_sem_owner(engine.lock) "
+			"failed: %s\n", strerror(semOwnerStatus));
+	}
 
 	/* Initial display mode setup, now that we know we're the owner */
 	display_mode targetMode;
