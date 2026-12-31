@@ -21,6 +21,7 @@
 
 #include "glue_net.h"
 
+#include "linux/pci.h"
 #include "linux/bcma/bcma.h"
 #include "phy_shim.h"
 #include "pub.h"

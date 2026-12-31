@@ -30,6 +30,7 @@
 
 #include "linux/types.h"
 
+#include <stdio.h>
 #include <KernelExport.h>
 
 #include "net/mac80211.h"
@@ -43,6 +44,7 @@
 #include "ampdu.h"
 #include "pub.h"
 #include "types.h"
+#include "phy/phy_hal.h"
 
 
 #define TRACE(x...)	dprintf("broadcom43xxn: " x)
@@ -662,16 +664,18 @@ brcms_c_ampdu_finalize(struct brcms_ampdu_session* session)
 }
 
 
-void
+bool
 brcms_b_txstatus(struct brcms_hardware* wlc_hw, bool bound, bool* fatal)
 {
 	*fatal = false;
+	return false;
 }
 
 
-void
-brcms_c_stf_phytxchain_sel(struct brcms_c_info* wlc, u16 chanspec)
+u16
+brcms_c_stf_phytxchain_sel(struct brcms_c_info* wlc, u32 ratespec)
 {
+	return 0;
 }
 
 
