@@ -29,6 +29,10 @@ RemoteDrawingEngine::RemoteDrawingEngine(RemoteHWInterface* interface)
 	DrawingEngine(interface),
 	fHWInterface(interface),
 	fToken(gTokenSpace.NewToken(kRemoteDrawingEngineToken, this)),
+	fConnection(fHWInterface->ConnectionCount()),
+	fSendAll(false),
+	fXOffset(0),
+	fYOffset(0),
 	fExtendWidth(0),
 	fCallbackAdded(false),
 	fResultNotify(-1),
@@ -87,7 +91,9 @@ RemoteDrawingEngine::SetCopyToFrontEnabled(bool enabled)
 void
 RemoteDrawingEngine::ConstrainClippingRegion(const BRegion* region)
 {
-	if (fClippingRegion == *region)
+	// All drawing that uses our state is preceded by a call of this method.
+	const bool newClient = _SendStateToNewClient();
+	if (!newClient && fClippingRegion == *region)
 		return;
 
 	fClippingRegion = *region;
@@ -114,6 +120,9 @@ RemoteDrawingEngine::SetDrawState(const DrawState* state, int32 xOffset,
 	SetFont(state->Font());
 	SetTransform(state->CombinedTransform(), xOffset, yOffset);
 
+	fXOffset = xOffset;
+	fYOffset = yOffset;
+
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
 	message.Start(RP_SET_OFFSETS);
 	message.Add(fToken);
@@ -125,7 +134,7 @@ RemoteDrawingEngine::SetDrawState(const DrawState* state, int32 xOffset,
 void
 RemoteDrawingEngine::SetHighColor(const rgb_color& color)
 {
-	if (fState.HighColor() == color)
+	if (!fSendAll && fState.HighColor() == color)
 		return;
 
 	fState.SetHighColor(color);
@@ -140,7 +149,7 @@ RemoteDrawingEngine::SetHighColor(const rgb_color& color)
 void
 RemoteDrawingEngine::SetLowColor(const rgb_color& color)
 {
-	if (fState.LowColor() == color)
+	if (!fSendAll && fState.LowColor() == color)
 		return;
 
 	fState.SetLowColor(color);
@@ -155,7 +164,7 @@ RemoteDrawingEngine::SetLowColor(const rgb_color& color)
 void
 RemoteDrawingEngine::SetPenSize(float size)
 {
-	if (fState.PenSize() == size)
+	if (!fSendAll && fState.PenSize() == size)
 		return;
 
 	fState.SetPenSize(size);
@@ -172,7 +181,8 @@ void
 RemoteDrawingEngine::SetStrokeMode(cap_mode lineCap, join_mode joinMode,
 	float miterLimit)
 {
-	if (fState.LineCapMode() == lineCap && fState.LineJoinMode() == joinMode
+	if (!fSendAll && fState.LineCapMode() == lineCap
+		&& fState.LineJoinMode() == joinMode
 		&& fState.MiterLimit() == miterLimit)
 		return;
 
@@ -193,7 +203,7 @@ void
 RemoteDrawingEngine::SetBlendingMode(source_alpha sourceAlpha,
 	alpha_function alphaFunc)
 {
-	if (fState.AlphaSrcMode() == sourceAlpha
+	if (!fSendAll && fState.AlphaSrcMode() == sourceAlpha
 		&& fState.AlphaFncMode() == alphaFunc)
 		return;
 
@@ -210,7 +220,7 @@ RemoteDrawingEngine::SetBlendingMode(source_alpha sourceAlpha,
 void
 RemoteDrawingEngine::SetPattern(const struct pattern& pattern)
 {
-	if (fState.GetPattern() == pattern)
+	if (!fSendAll && fState.GetPattern() == pattern)
 		return;
 
 	fState.SetPattern(pattern);
@@ -225,7 +235,7 @@ RemoteDrawingEngine::SetPattern(const struct pattern& pattern)
 void
 RemoteDrawingEngine::SetDrawingMode(drawing_mode mode)
 {
-	if (fState.GetDrawingMode() == mode)
+	if (!fSendAll && fState.GetDrawingMode() == mode)
 		return;
 
 	fState.SetDrawingMode(mode);
@@ -248,7 +258,7 @@ RemoteDrawingEngine::SetDrawingMode(drawing_mode mode, drawing_mode& oldMode)
 void
 RemoteDrawingEngine::SetFont(const ServerFont& font)
 {
-	if (fState.Font() == font)
+	if (!fSendAll && fState.Font() == font)
 		return;
 
 	fState.SetFont(font);
@@ -273,7 +283,7 @@ RemoteDrawingEngine::SetTransform(const BAffineTransform& transform,
 {
 	// TODO: take offset into account
 
-	if (fState.Transform() == transform)
+	if (!fSendAll && fState.Transform() == transform)
 		return;
 
 	fState.SetTransform(transform);
@@ -1016,6 +1026,31 @@ RemoteDrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor,
 
 
 // #pragma mark -
+
+
+/*!	Only changes of the state are sent, but a client that has connected since
+	the last call doesn't know any of it. In this case, sends all of it, except
+	for the clipping region, and returns true.
+*/
+bool
+RemoteDrawingEngine::_SendStateToNewClient()
+{
+	const int32 connection = fHWInterface->ConnectionCount();
+	if (connection == fConnection)
+		return false;
+
+	fConnection = connection;
+
+	RemoteMessage message(NULL, fHWInterface->SendBuffer());
+	message.Start(RP_CREATE_STATE);
+	message.Add(fToken);
+	message.Flush();
+
+	fSendAll = true;
+	SetDrawState(&fState, fXOffset, fYOffset);
+	fSendAll = false;
+	return true;
+}
 
 
 status_t
