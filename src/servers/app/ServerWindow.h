@@ -105,6 +105,7 @@ public:
 									{ return fDirectWindowInfo.IsSet(); }
 			bool				IsDirectlyAccessing() const
 									{ return fIsDirectlyAccessing; }
+			bool				IsDirectFullScreen() const;
 
 			void				ResyncDrawState();
 
@@ -133,7 +134,6 @@ private:
 	virtual void				_GetLooperName(char* name, size_t size);
 
 			void				_ResizeToFullScreen();
-			void				_RestoreCursor();
 			status_t			_EnableDirectWindowMode();
 			void				_DirectWindowSetFullScreen(bool set);
 

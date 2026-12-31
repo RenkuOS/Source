@@ -2597,9 +2597,9 @@ Desktop::SetFocusWindow(Window* nextFocus)
 		fFocusList.AddWindow(fFocus);
 	}
 
-	if (newActiveApp == -1) {
-		// make sure the cursor is visible
-		HWInterface()->SetCursorVisible(true);
+	if (newActiveApp == -1 || newActiveApp != oldActiveApp) {
+		// the cursor may have been hidden by the previous application
+		UpdateCursorVisibility();
 	}
 
 	UnlockAllWindows();
@@ -2635,6 +2635,19 @@ Desktop::SetFocusLocked(const Window* window)
 	}
 
 	fLockedFocusWindow = window;
+}
+
+
+/*!	Shows the cursor, unless the active application or a full screen direct
+	window hides it.
+	The window lock must be held.
+*/
+void
+Desktop::UpdateCursorVisibility()
+{
+	const bool hidden = _HasFullScreenWindow() || (fFocus != NULL
+		&& fFocus->ServerWindow()->App()->IsCursorHidden());
+	HWInterface()->SetCursorVisible(!hidden);
 }
 
 
@@ -4153,6 +4166,9 @@ Desktop::_ShowWindow(Window* window, bool affectsOtherWindows)
 		window->ServerWindow()->HandleDirectConnection(
 			B_DIRECT_START | B_BUFFER_RESET);
 	}
+
+	if (window->ServerWindow()->IsDirectFullScreen())
+		UpdateCursorVisibility();
 }
 
 
@@ -4181,6 +4197,24 @@ Desktop::_HideWindow(Window* window)
 
 	if (!fCompositor.IsSet())
 		MarkDirty(dirty);
+
+	if (window->ServerWindow()->IsDirectFullScreen())
+		UpdateCursorVisibility();
+}
+
+
+/*!	Whether a full screen direct window is visible on the current workspace.
+	The window lock must be held.
+*/
+bool
+Desktop::_HasFullScreenWindow()
+{
+	for (Window* window = CurrentWindows().FirstWindow(); window != NULL;
+			window = window->NextWindow(fCurrentWorkspace)) {
+		if (!window->IsHidden() && window->ServerWindow()->IsDirectFullScreen())
+			return true;
+	}
+	return false;
 }
 
 
@@ -4828,6 +4862,7 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 {
 	ASSERT_MULTI_WRITE_LOCKED(fWindowLock);
 
+	const bool hadFullScreenWindow = _HasFullScreenWindow();
 	int32 previousIndex = fCurrentWorkspace;
 	rgb_color previousColor = fWorkspaces[fCurrentWorkspace].Color();
 	bool movedMouseEventWindow = false;
@@ -5016,6 +5051,9 @@ Desktop::_SetWorkspace(int32 index, bool moveFocusWindow)
 	else if (!_Windows(index).HasWindow(FocusWindow())
 		|| (FocusWindow() != NULL && !FocusWindow()->IsFloating()))
 		SetFocusWindow(fLastWorkspaceFocus[index]);
+
+	if (_HasFullScreenWindow() != hadFullScreenWindow)
+		UpdateCursorVisibility();
 
 	_WindowChanged(NULL);
 	MarkDirty(dirty);

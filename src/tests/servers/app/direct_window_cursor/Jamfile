@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app direct_window_cursor ;
+
+# Tests the running app_server, not a library of its code.
+SimpleTest direct_window_cursor_test
+	: direct_window_cursor_test.cpp
+	: game be [ TargetLibsupc++ ]
+;
