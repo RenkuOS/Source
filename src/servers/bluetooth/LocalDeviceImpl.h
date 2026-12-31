@@ -24,6 +24,9 @@
 // the IO capability of a device that has not told it yet
 static const uint8 kUnknownIOCapability = 0xff;
 
+// the LE address type of a device never seen on LE
+static const uint8 kNoAddressType = 0xff;
+
 struct ServerRemoteDevice
 {
 						ServerRemoteDevice()
@@ -33,6 +36,8 @@ struct ServerRemoteDevice
 							link_type(0),
 							encryption_enabled(0),
 							handle(0),
+							is_le(false),
+							address_type(kNoAddressType),
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
 							services_running(0),
@@ -53,6 +58,12 @@ struct ServerRemoteDevice
 	uint8				encryption_enabled;
 
 	uint16				handle;
+	bool				is_le;
+		// the running link is a Low Energy one (not saved: cleared when
+		// the link goes down, set again by each LE Connection Complete)
+	uint8				address_type;
+		// of an LE peer: 0 public, 1 (static) random; kNoAddressType
+		// until the device is seen on LE
 	RemoteDevice::ConnectionState			conn_state;
 	BMessage			services;
 	bool				outgoing;
@@ -69,6 +80,13 @@ static const uint16 kInvalidHandle = 0xffff;
 typedef BObjectList<ServerRemoteDevice> RemoteDevicesList;
 
 static const uint32 kMsgResetComplete = 'rsCm';
+
+// an LE Create Connection that got no LE Connection Complete in time
+static const uint32 kMsgLEConnectTimeout = 'leCt';
+static const bigtime_t kLEConnectTimeout = 10000000;
+	// 10 s: an LE peer that advertises is found within a scan interval or
+	// two, one that does not would keep the attempt (and the controller's
+	// initiator state) pending forever
 
 
 class LocalDeviceImpl : public LocalDeviceHandler {
@@ -91,6 +109,8 @@ public:
 
 	// Connection
 	void CreateConnection(BMessage* message);
+	void LECreateConnection(BMessage* message);
+	void LEConnectTimedOut(BMessage* message);
 	void CancelConnection(BMessage* message);
 	void Disconnect(BMessage* message);
 	void DisconnectAll();
@@ -115,6 +135,8 @@ public:
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
 	ServerRemoteDevice*	RemoteDeviceByHandle(uint16 handle);
+	status_t			LEConnectionOf(const bdaddr_t& peer, uint16& _handle);
+							// the handle of the open LE link to \a peer
 	void				AddRemoteDevice(ServerRemoteDevice* rd);
 	void				RemoveRemoteDevice(ServerRemoteDevice* rd);
 	RemoteDevicesList*	GetRemoteDevicesList();
@@ -124,6 +146,20 @@ private:
 	RemoteDevicesList	fRemoteDevicesList;
 	bool				fDiscoverable;
 	int32				fResetPending;
+	bool				fLEScanActive;
+	BObjectList<bdaddr_t, true>	fLEReportedDevices;
+		// addresses already replied during the running LE scan
+
+	bdaddr_t			fLEConnectPeer;
+	int32				fLEConnectAttempt;
+	bool				fLEConnectPending;
+		// the pending LE connection attempt (the controller allows only one
+		// at a time: a new one is refused while this is set) and its number,
+		// so the timeout of an attempt cannot cancel a later one. Set
+		// exactly while the controller initiates: from the issued LE Create
+		// Connection to the LE Connection Complete that ends the attempt -
+		// a timed-out attempt stays pending until its cancel's completion
+		// (status 0x02) arrives
 
 	void SaveRemoteDevices();
 	void _WriteClassOfDevice();
@@ -153,12 +189,21 @@ private:
 		BMessage* request);
 	void ParseEIR(const uint8* eir, BMessage& reply);
 	void InquiryComplete(uint8* status, BMessage* request);
+
+	// LE scan, ridden along with the inquiry
+	bool _IsLESupported();
+	void _StartLEScan();
+	void _StopLEScan();
+	void LEMetaEvent(struct hci_event_header* event, BMessage* request);
+	void LEAdvertisingReport(uint8* data, size_t length, BMessage* request);
 	void RemoteNameRequestComplete(struct hci_ev_remote_name_request_complete_reply*
 		remotename, BMessage* request);
 
 	// Connection
 	void Authenticate(uint16 handle);
 	void ConnectionComplete(struct hci_ev_conn_complete* event);
+	void HandleLEConnectionComplete(
+		struct hci_ev_le_connection_complete* event);
 	void ConnectionRequest(struct hci_ev_conn_request* event, BMessage* request);
 	void DisconnectionComplete(struct hci_ev_disconnection_complete_reply* event);
 

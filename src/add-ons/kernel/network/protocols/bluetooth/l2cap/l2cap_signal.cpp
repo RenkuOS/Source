@@ -435,7 +435,8 @@ trace_signaling_command(const char* direction, uint8 code, uint8 ident,
 
 
 status_t
-send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* command)
+send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* command,
+	uint16 cid)
 {
 	// TODO: Command timeouts (probably in L2capEndpoint.)
 	trace_signaling_command("out", code, ident, command, 0);
@@ -447,7 +448,7 @@ send_l2cap_command(HciConnection* conn, uint8 code, uint8 ident, net_buffer* com
 	} {
 		NetBufferPrepend<l2cap_basic_header> basicHeader(command);
 		basicHeader->length = htole16(command->size - sizeof(l2cap_basic_header));
-		basicHeader->dcid = htole16(L2CAP_SIGNALING_CID);
+		basicHeader->dcid = htole16(cid);
 	}
 	command->type = conn->handle;
 	// PostACL() frees the command if it fails
@@ -656,6 +657,102 @@ l2cap_handle_signaling_command(HciConnection* connection, net_buffer* buffer)
 
 		// Advance to the next command (if any.)
 		gBufferModule->remove_header(buffer, length);
+	}
+
+	gBufferModule->free(buffer);
+	return B_OK;
+}
+
+
+static status_t
+send_l2cap_le_conn_param_update_rsp(HciConnection* conn, uint8 ident, uint16 result)
+{
+	NetBufferDeleter<> buffer(gBufferModule->create(128));
+	if (!buffer.IsSet())
+		return ENOMEM;
+
+	NetBufferPrepend<l2cap_le_conn_param_update_rsp> response(buffer.Get());
+	if (response.Status() != B_OK)
+		return ENOMEM;
+	response->result = htole16(result);
+
+	return send_l2cap_command(conn, L2CAP_LE_CONN_PARAM_UPDATE_RSP, ident,
+		buffer.Detach(), L2CAP_LE_SIGNALING_CID);
+}
+
+
+/*!	The LE signaling channel (a fixed one, never a socket's.) Only the
+	Connection Parameter Update Request is answered, with "accepted" and
+	nothing more: the parameters the device asks for are no worse for us
+	than any. Everything else is rejected as not understood.
+*/
+status_t
+l2cap_le_handle_signaling(HciConnection* connection, net_buffer* buffer)
+{
+	TRACE("%s: signal size=%" B_PRIu32 "\n", __func__, buffer->size);
+
+	while (buffer->size != 0) {
+		NetBufferHeaderReader<l2cap_command_header> commandHeader(buffer);
+		if (commandHeader.Status() != B_OK) {
+			gBufferModule->free(buffer);
+			return ENOBUFS;
+		}
+
+		const uint8 code = commandHeader->code;
+		const uint8 ident = commandHeader->ident;
+		const uint16 length = le16toh(commandHeader->length);
+		trace_signaling_command("in ", code, ident, buffer,
+			sizeof(l2cap_command_header));
+
+		commandHeader.Remove();
+
+		// only now, with the header removed, is buffer->size the payload
+		if (buffer->size < length) {
+			ERROR("%s: invalid LE signaling command packet, code=%#x, "
+				"ident=%d, length=%d, buffer size=%" B_PRIu32 "\n", __func__,
+				code, ident, length, buffer->size);
+			gBufferModule->free(buffer);
+			return EMSGSIZE;
+		}
+
+		if (ident == L2CAP_NULL_IDENT) {
+			// malformed: no answer could ever be matched to it
+			TRACE("l2cap: LE signaling command %#x with a null ident dropped\n",
+				code);
+			if (gBufferModule->remove_header(buffer, length) != B_OK)
+				break;
+			continue;
+		}
+
+		switch (code) {
+			case L2CAP_LE_CONN_PARAM_UPDATE_REQ:
+				if (length < sizeof(l2cap_le_conn_param_update_req)) {
+					TRACE("l2cap: LE parameter update request too short "
+						"(%d), dropped\n", length);
+					break;
+				}
+				send_l2cap_le_conn_param_update_rsp(connection, ident,
+					l2cap_le_conn_param_update_rsp::RESULT_ACCEPTED);
+				break;
+
+			default:
+			{
+				ERROR("l2cap: unknown LE signaling command, code=%#x\n", code);
+				uint8 rejectCode = 0;
+				net_buffer* reject = make_l2cap_command_reject(rejectCode,
+					l2cap_command_reject::REJECTED_NOT_UNDERSTOOD, 0, 0, 0);
+				if (reject != NULL) {
+					send_l2cap_command(connection, rejectCode, ident, reject,
+						L2CAP_LE_SIGNALING_CID);
+				}
+				break;
+			}
+		}
+
+		// Advance to the next command (if any); what cannot be removed
+		// must not be parsed as one either.
+		if (gBufferModule->remove_header(buffer, length) != B_OK)
+			break;
 	}
 
 	gBufferModule->free(buffer);
