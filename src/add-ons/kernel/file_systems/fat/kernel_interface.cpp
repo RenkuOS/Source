@@ -1059,6 +1059,16 @@ dosfs_write_pages(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, c
 
 		bufferOverflow = status == B_BUFFER_OVERFLOW;
 
+		if (fileVecCount == 0 && !bsdNode->v_sync) {
+			// The file was cut after the caller took its pages. That is a
+			// short write, not an error, as in do_iterative_fd_io(). But
+			// vn_fsync_buf() (v_sync) needs the error: it retries until no
+			// page is left.
+			*_numBytes -= bytesLeft;
+			status = B_OK;
+			break;
+		}
+
 		status = write_file_io_vec_pages(fatVolume->pm_dev->si_fd, fileVecs, fileVecCount, vecs,
 			count, &vecIndex, &vecOffset, &bytes);
 		if (status != B_OK || !bufferOverflow)
