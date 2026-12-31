@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+
+# program
+#
+# dlopen():
+# liba.so (no Haiku ABI symbol, no .comment: looks like ancient gcc2)
+# libnetwork.so (by name, from the system library directory)
+#
+# Expected: Both succeed. A library without ABI information, loaded after
+# the program, must not switch the team's library search to the gcc2
+# subdirectories (x86_gcc2), where libnetwork.so isn't.
+
+
+. ./test_setup
+
+if [ $os != Haiku ]; then
+	exit 0
+fi
+
+
+# create liba.so: its ABI symbols hidden, its .comment removed
+cat > liba.c << EOI
+int a() { return 42; }
+EOI
+cat > liba.map << EOI
+{ global: a; local: *; };
+EOI
+
+# build
+compile_lib -o liba.so liba.c -Wl,--version-script=liba.map
+objcopy --remove-section .comment liba.so
+
+
+# create program
+cat > program.c << EOI
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int
+main()
+{
+	void* liba;
+	void* libnetwork;
+	int (*a)();
+
+	liba = dlopen("./liba.so", RTLD_LAZY);
+	if (liba == NULL) {
+		fprintf(stderr, "Error opening liba.so: %s\n", dlerror());
+		exit(117);
+	}
+
+	libnetwork = dlopen("libnetwork.so", RTLD_LAZY);
+	if (libnetwork == NULL) {
+		fprintf(stderr, "Error opening libnetwork.so after liba.so: %s\n",
+			dlerror());
+		exit(116);
+	}
+
+	a = (int (*)())dlsym(liba, "a");
+	if (a == NULL) {
+		fprintf(stderr, "Error getting symbol a: %s\n", dlerror());
+		exit(115);
+	}
+
+	return a();
+}
+EOI
+
+# build
+compile_program_dl -o program program.c
+
+# run
+test_run_ok ./program 42
