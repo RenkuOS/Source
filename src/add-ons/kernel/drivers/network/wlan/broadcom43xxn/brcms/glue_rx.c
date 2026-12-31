@@ -31,6 +31,7 @@
 #include "linux/types.h"
 
 #include <KernelExport.h>
+#include <stdio.h>
 
 #include "net/mac80211.h"
 #include "linux/ieee80211.h"
@@ -41,6 +42,7 @@
 #include "glue_net.h"
 #include "main.h"
 #include "ampdu.h"
+#include "phy/phy_hal.h"
 #include "pub.h"
 #include "types.h"
 
@@ -662,16 +664,11 @@ brcms_c_ampdu_finalize(struct brcms_ampdu_session* session)
 }
 
 
-void
+bool
 brcms_b_txstatus(struct brcms_hardware* wlc_hw, bool bound, bool* fatal)
 {
 	*fatal = false;
-}
-
-
-void
-brcms_c_stf_phytxchain_sel(struct brcms_c_info* wlc, u16 chanspec)
-{
+	return false;
 }
 
 
