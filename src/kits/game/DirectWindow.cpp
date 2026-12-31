@@ -17,10 +17,8 @@
 
 #include <clipping.h>
 #include <AppServerLink.h>
-#include <ApplicationPrivate.h>
 #include <DirectWindowPrivate.h>
 #include <ServerProtocol.h>
-#include <ServerMemoryAllocator.h>
 
 
 //#define DEBUG		1
@@ -485,22 +483,21 @@ BDirectWindow::_DirectDaemon()
 		if (_LockDirect()) {
 			if (fBufferDesc->bits == NULL) {
 				// (re-)clone the bits area
-				BPrivate::AppServerLink linkLocker;
-					// protects ServerAllocator
-				BPrivate::ServerMemoryAllocator* allocator
-					= BApplication::Private::ServerAllocator();
-				allocator->RemoveArea(fSourceBitsArea);
-				area_id localArea;
-				uint8* bits;
-				status_t status = allocator->AddArea(fBufferDesc->bits_area,
-					localArea, bits, (size_t)-1);
-				if (status != B_OK) {
+				// This must not wait for the AppServerLink, and so can't use
+				// the ServerMemoryAllocator: another thread may hold the link
+				// until the app_server replies, which waits for us.
+				delete_area(fClonedBitsArea);
+				void* bits;
+				fClonedBitsArea = clone_area("cloned direct bits", &bits,
+					B_ANY_ADDRESS,
+					B_CLONEABLE_AREA | B_READ_AREA | B_WRITE_AREA,
+					fBufferDesc->bits_area);
+				if (fClonedBitsArea < B_OK) {
 					_UnlockDirect();
 					break;
 				}
 
-				fBufferDesc->bits = (void*)bits;
-				fSourceBitsArea = fBufferDesc->bits_area;
+				fBufferDesc->bits = bits;
 			}
 
 			if ((fBufferDesc->buffer_state & B_DIRECT_MODE_MASK)
@@ -625,7 +622,7 @@ BDirectWindow::_InitData()
 	fClonedDirectArea = clone_area("cloned direct area", (void**)&fBufferDesc,
 		B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, fSourceDirectArea);
 
-	fSourceBitsArea = -1;
+	fClonedBitsArea = -1;
 
 	if (fClonedDirectArea > 0) {
 		fInitStatus |= DW_STATUS_AREA_CLONED;
@@ -662,6 +659,8 @@ BDirectWindow::_DisposeData()
 		delete_sem(fDisableSem);
 		status_t retVal;
 		wait_for_thread(fDirectDaemonId, &retVal);
+
+		delete_area(fClonedBitsArea);
 	}
 
 #if DW_NEEDS_LOCKING

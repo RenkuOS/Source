@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits game direct_window_map_lock_test ;
+
+UsePrivateHeaders interface ;
+
+SimpleTest direct_window_map_lock_test
+	: direct_window_map_lock_test.cpp
+	: game be [ TargetLibsupc++ ]
+;
