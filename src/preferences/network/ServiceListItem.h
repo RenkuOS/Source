@@ -12,6 +12,7 @@
 #include <ListItem.h>
 #include <NetworkSettings.h>
 #include <NetworkSettingsAddOn.h>
+#include <String.h>
 
 
 using namespace BNetworkKit;
@@ -40,7 +41,7 @@ protected:
 
 private:
 			const char*			fName;
-			const char*			fLabel;
+			BString				fLabel;
 			const BNetworkSettings&
 								fSettings;
 
