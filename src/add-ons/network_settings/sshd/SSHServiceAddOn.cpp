@@ -34,9 +34,6 @@ using namespace BNetworkKit;
 #define B_TRANSLATION_CONTEXT "SSHServiceAddOn"
 
 
-static const uint32 kMsgToggleService = 'tgls';
-
-
 class SSHServiceAddOn : public BNetworkSettingsAddOn {
 public:
 								SSHServiceAddOn(image_id image,
@@ -54,7 +51,9 @@ public:
 	virtual						~SSHServiceView();
 
 protected:
-	virtual	void				Enable();
+	virtual	status_t			Enable();
+	virtual	void				GetDefaults(
+									BNetworkServiceSettings& settings) const;
 };
 
 
@@ -99,7 +98,7 @@ SSHServiceView::~SSHServiceView()
 }
 
 
-void
+status_t
 SSHServiceView::Enable()
 {
 	if (getpwnam("sshd") == NULL) {
@@ -125,43 +124,46 @@ SSHServiceView::Enable()
 
 		// prepare request for the registrar
 		KMessage message(BPrivate::B_REG_UPDATE_USER);
-		if (message.AddInt32("uid", userID) == B_OK
-			&& message.AddInt32("gid", groupID) == B_OK
-			&& message.AddString("name", "sshd") == B_OK
-			&& message.AddString("password", "x") == B_OK
-			&& message.AddString("home", home) == B_OK
-			&& message.AddString("shell", shell) == B_OK
-			&& message.AddString("real name", realName) == B_OK
-			&& message.AddString("shadow password", "!") == B_OK
-			&& message.AddInt32("last changed", time(NULL)) == B_OK
-			&& message.AddInt32("min", min) == B_OK
-			&& message.AddInt32("max", max) == B_OK
-			&& message.AddInt32("warn", warn) == B_OK
-			&& message.AddInt32("inactive", inactive) == B_OK
-			&& message.AddInt32("expiration", expiration) == B_OK
-			&& message.AddInt32("flags", 0) == B_OK
-			&& message.AddBool("add user", true) == B_OK) {
-			// send the request
-			KMessage reply;
-			status_t error = send_authentication_request_to_registrar(message,
-				reply);
-			if (error != B_OK) {
-				fprintf(stderr, "Error: Failed to create user: %s\n",
-					strerror(error));
-			}
+		if (message.AddInt32("uid", userID) != B_OK
+			|| message.AddInt32("gid", groupID) != B_OK
+			|| message.AddString("name", "sshd") != B_OK
+			|| message.AddString("password", "x") != B_OK
+			|| message.AddString("home", home) != B_OK
+			|| message.AddString("shell", shell) != B_OK
+			|| message.AddString("real name", realName) != B_OK
+			|| message.AddString("shadow password", "!") != B_OK
+			|| message.AddInt32("last changed", time(NULL)) != B_OK
+			|| message.AddInt32("min", min) != B_OK
+			|| message.AddInt32("max", max) != B_OK
+			|| message.AddInt32("warn", warn) != B_OK
+			|| message.AddInt32("inactive", inactive) != B_OK
+			|| message.AddInt32("expiration", expiration) != B_OK
+			|| message.AddInt32("flags", 0) != B_OK
+			|| message.AddBool("add user", true) != B_OK) {
+			return B_NO_MEMORY;
+		}
+
+		// send the request
+		KMessage reply;
+		status_t error = send_authentication_request_to_registrar(message,
+			reply);
+		if (error != B_OK) {
+			fprintf(stderr, "Error: Failed to create user: %s\n",
+				strerror(error));
+			return error;
 		}
 	}
 
-	BNetworkServiceSettings settings;
-	settings.SetName("ssh");
-	settings.SetStandAlone(true);
+	return ServiceView::Enable();
+}
 
+
+void
+SSHServiceView::GetDefaults(BNetworkServiceSettings& settings) const
+{
+	settings.SetStandAlone(true);
 	settings.AddArgument("/bin/sshd");
 	settings.AddArgument("-D");
-
-	BMessage service;
-	if (settings.GetMessage(service) == B_OK)
-		fSettings.AddService(service);
 }
 
 
@@ -179,7 +181,7 @@ SSHServiceItem::SSHServiceItem(BNetworkSettings& settings)
 
 SSHServiceItem::~SSHServiceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;

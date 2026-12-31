@@ -36,11 +36,13 @@ public:
 
 protected:
 	virtual	bool				IsEnabled() const;
-	virtual	void				Enable();
-	virtual	void				Disable();
+	virtual	status_t			Enable();
+	virtual	status_t			Disable();
+	virtual	void				GetDefaults(
+									BNetworkServiceSettings& settings) const;
 
 private:
-			void				_Toggle();
+			status_t			_Toggle();
 			void				_UpdateEnableButton();
 
 protected:

@@ -9,18 +9,17 @@
 
 #include "ServiceView.h"
 
+#include <string.h>
+
+#include <Alert.h>
 #include <Button.h>
 #include <Catalog.h>
 #include <LayoutBuilder.h>
-#include <MessageRunner.h>
 #include <StringView.h>
 #include <TextView.h>
 
 
 static const uint32 kMsgToggleService = 'tgls';
-static const uint32 kMsgEnableToggleButton = 'entg';
-
-static const bigtime_t kDisableDuration = 500000;
 
 
 #undef B_TRANSLATION_CONTEXT
@@ -78,7 +77,7 @@ status_t
 ServiceView::Revert()
 {
 	if (IsRevertable())
-		_Toggle();
+		return _Toggle();
 
 	return B_OK;
 }
@@ -107,11 +106,6 @@ ServiceView::MessageReceived(BMessage* message)
 			_Toggle();
 			break;
 
-		case kMsgEnableToggleButton:
-			fEnableButton->SetEnabled(true);
-			_UpdateEnableButton();
-			break;
-
 		default:
 			BView::MessageReceived(message);
 			break;
@@ -119,44 +113,91 @@ ServiceView::MessageReceived(BMessage* message)
 }
 
 
+/*!	Returns whether the service is enabled in the settings. The net_server
+	only starts or stops it some time after they have been changed.
+*/
 bool
 ServiceView::IsEnabled() const
 {
-	return fSettings.Service(fName).IsRunning();
+	return fSettings.Service(fName).IsEnabled();
 }
 
 
-void
+/*!	Enables the service with the settings it already has, or with the default
+	ones, if there are none that could be used.
+*/
+status_t
 ServiceView::Enable()
 {
+	BMessage service;
+	if (fSettings.GetService(fName, service) == B_OK) {
+		service.RemoveName("disabled");
+		if (BNetworkServiceSettings(service).InitCheck() == B_OK)
+			return fSettings.AddService(service);
+	}
+
 	BNetworkServiceSettings settings;
 	settings.SetName(fName);
-	settings.AddArgument(fExecutable);
+	GetDefaults(settings);
 
-	BMessage service;
-	if (settings.GetMessage(service) == B_OK)
-		fSettings.AddService(service);
+	service.MakeEmpty();
+	status_t status = settings.GetMessage(service);
+	if (status != B_OK)
+		return status;
+
+	return fSettings.AddService(service);
 }
 
 
-void
+/*!	Only marks the service as disabled, so that its other settings are still
+	there when it is enabled again.
+*/
+status_t
 ServiceView::Disable()
 {
-	fSettings.RemoveService(fName);
+	BMessage service;
+	status_t status = fSettings.GetService(fName, service);
+	if (status == B_OK)
+		status = service.SetBool("disabled", true);
+	if (status != B_OK)
+		return status;
+
+	return fSettings.AddService(service);
 }
 
 
 void
+ServiceView::GetDefaults(BNetworkServiceSettings& settings) const
+{
+	settings.AddArgument(fExecutable);
+}
+
+
+status_t
 ServiceView::_Toggle()
 {
-	if (IsEnabled())
-		Disable();
-	else
-		Enable();
+	BMessage previous;
+	bool hadSettings = fSettings.GetService(fName, previous) == B_OK;
 
-	fEnableButton->SetEnabled(false);
-	BMessage reenable(kMsgEnableToggleButton);
-	BMessageRunner::StartSending(this, &reenable, kDisableDuration, 1);
+	status_t status = IsEnabled() ? Disable() : Enable();
+	if (status != B_OK) {
+		// Don't pretend that the change has been made
+		if (hadSettings)
+			fSettings.AddService(previous);
+		else
+			fSettings.RemoveService(fName);
+
+		BString text;
+		text.SetToFormat(
+			B_TRANSLATE("Could not change the service settings: %s"),
+			strerror(status));
+		BAlert* alert = new BAlert(B_TRANSLATE("Service settings error"),
+			text.String(), B_TRANSLATE("OK"));
+		alert->Go(NULL);
+	}
+
+	_UpdateEnableButton();
+	return status;
 }
 
 
