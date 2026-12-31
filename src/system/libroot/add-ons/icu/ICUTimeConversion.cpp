@@ -274,11 +274,17 @@ ICUTimeConversion::_Mktime(const TimeZone* icuTimeZone,
 	calendar.setLenient(TRUE);
 	calendar.set(inOutTm->tm_year + 1900, inOutTm->tm_mon, inOutTm->tm_mday,
 		inOutTm->tm_hour, inOutTm->tm_min, inOutTm->tm_sec);
+	// GregorianCalendar starts at the current time, including milliseconds.
+	// set() above does not clear that field, so a conversion is otherwise
+	// offset by the current fraction of a second.
+	calendar.set(UCAL_MILLISECOND, 0);
 
 	UDate timeInMillis = calendar.getTime(icuStatus);
 	if (!U_SUCCESS(icuStatus))
 		return B_ERROR;
-	timeOut = (time_t)((int64_t)timeInMillis / 1000);
+	// UDate is milliseconds. Casting a negative value toward zero and then
+	// dividing truncates toward zero, which is one second late before 1970.
+	timeOut = (time_t)(int64_t)floor(timeInMillis / 1000.0);
 
 	return _FillTmValues(icuTimeZone, &timeOut, inOutTm);
 }
