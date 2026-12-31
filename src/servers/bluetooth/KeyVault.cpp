@@ -18,6 +18,10 @@
 static const uint32 kMsgKeys = 'btKy';
 static const int32 kKeysVersion = 1;
 
+const char* const kKeyLink = "link key";
+const char* const kKeyLeLongTerm = "le long term key";
+const char* const kKeyLeIdentity = "le identity key";
+
 
 KeyVault::~KeyVault()
 {
@@ -62,6 +66,22 @@ status_t
 FileKeyVault::Get(const bdaddr_t& adapter, const bdaddr_t& remote,
 	linkkey_t& _key)
 {
+	return GetNamed(adapter, remote, kKeyLink, _key);
+}
+
+
+status_t
+FileKeyVault::Put(const bdaddr_t& adapter, const bdaddr_t& remote,
+	const linkkey_t& key)
+{
+	return PutNamed(adapter, remote, kKeyLink, key);
+}
+
+
+status_t
+FileKeyVault::GetNamed(const bdaddr_t& adapter, const bdaddr_t& remote,
+	const char* name, linkkey_t& _key)
+{
 	BAutolock locker(fLock);
 	status_t status = _Load(adapter);
 	if (status != B_OK)
@@ -74,19 +94,20 @@ FileKeyVault::Get(const bdaddr_t& adapter, const bdaddr_t& remote,
 	BMessage entry;
 	const void* data;
 	ssize_t size;
-	if (fKeys.FindMessage("key", index, &entry) != B_OK
-		|| entry.FindData("link key", B_RAW_TYPE, &data, &size) != B_OK
-		|| size != sizeof(linkkey_t)) {
+	if (fKeys.FindMessage("key", index, &entry) != B_OK)
 		return B_BAD_DATA;
-	}
+	if (entry.FindData(name, B_RAW_TYPE, &data, &size) != B_OK)
+		return name == kKeyLink ? B_BAD_DATA : B_ENTRY_NOT_FOUND;
+	if (size != sizeof(linkkey_t))
+		return B_BAD_DATA;
 	memcpy(&_key, data, sizeof(linkkey_t));
 	return B_OK;
 }
 
 
 status_t
-FileKeyVault::Put(const bdaddr_t& adapter, const bdaddr_t& remote,
-	const linkkey_t& key)
+FileKeyVault::PutNamed(const bdaddr_t& adapter, const bdaddr_t& remote,
+	const char* name, const linkkey_t& key)
 {
 	BAutolock locker(fLock);
 	status_t status = _Load(adapter);
@@ -94,10 +115,14 @@ FileKeyVault::Put(const bdaddr_t& adapter, const bdaddr_t& remote,
 		return status;
 
 	BMessage entry;
-	entry.AddData("address", B_RAW_TYPE, &remote, sizeof(bdaddr_t));
-	entry.AddData("link key", B_RAW_TYPE, &key, sizeof(linkkey_t));
-
 	int32 index = _IndexOf(remote);
+	if (index >= 0)
+		fKeys.FindMessage("key", index, &entry);
+	else
+		entry.AddData("address", B_RAW_TYPE, &remote, sizeof(bdaddr_t));
+	entry.RemoveName(name);
+	entry.AddData(name, B_RAW_TYPE, &key, sizeof(linkkey_t));
+
 	if (index >= 0)
 		status = fKeys.ReplaceMessage("key", index, &entry);
 	else
@@ -106,6 +131,8 @@ FileKeyVault::Put(const bdaddr_t& adapter, const bdaddr_t& remote,
 		return status;
 	return _Save();
 }
+
+
 
 
 status_t

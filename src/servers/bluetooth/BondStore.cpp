@@ -63,7 +63,12 @@ BondRecord::BondRecord()
 	encryptionKeySize(0),
 	pairedByUs(false),
 	created(0),
-	lastUsed(0)
+	lastUsed(0),
+	leAddressType(kLeAddressNone),
+	leEdiv(0),
+	leRand(0),
+	leKeySize(0),
+	leAuthenticated(false)
 {
 }
 
@@ -111,7 +116,9 @@ BondStore::BondStore(const BPath& directory, const bdaddr_t& adapter,
 	fListener(NULL),
 	fBonds(10),
 	fTemporaryKeys(4),
-	fDirty(false)
+	fDirty(false),
+	fReferences(1),
+	fOwnedVault(NULL)
 {
 	BPath adapterDirectory;
 	if (SettingsFile::AdapterDirectory(directory, adapter, adapterDirectory)
@@ -124,6 +131,61 @@ BondStore::BondStore(const BPath& directory, const bdaddr_t& adapter,
 BondStore::~BondStore()
 {
 	Flush();
+}
+
+
+// The registry of the documented contract: one store serves an adapter
+// address for as long as anything uses it. The node monitor can announce a
+// re-enumerated controller before the old node is gone, so two
+// LocalDeviceImpl for the same address can live at once: they must share
+// the one store, or the stale one's destructor would rewrite the files
+// from stale memory.
+static BLocker sBondStores("bond store registry");
+static BObjectList<BondStore> sBondStoreList(4);
+
+
+/*static*/ BondStore*
+BondStore::Acquire(const BPath& directory, const bdaddr_t& adapter)
+{
+	BAutolock locker(sBondStores);
+
+	for (int32 i = 0; i < sBondStoreList.CountItems(); i++) {
+		BondStore* store = sBondStoreList.ItemAt(i);
+		if (bdaddrUtils::Compare(store->fAdapter, adapter)) {
+			store->fReferences++;
+			return store;
+		}
+	}
+
+	FileKeyVault* vault = new(std::nothrow) FileKeyVault(directory);
+	if (vault == NULL)
+		return NULL;
+	BondStore* store = new(std::nothrow) BondStore(directory, adapter, vault);
+	if (store == NULL || !sBondStoreList.AddItem(store)) {
+		delete store;
+		delete vault;
+		return NULL;
+	}
+	store->fOwnedVault = vault;
+	store->Load();
+	return store;
+}
+
+
+/*static*/ void
+BondStore::Release(BondStore* store)
+{
+	if (store == NULL)
+		return;
+
+	BAutolock locker(sBondStores);
+	if (--store->fReferences > 0)
+		return;
+
+	sBondStoreList.RemoveItem(store);
+	KeyVault* vault = store->fOwnedVault;
+	delete store;
+	delete vault;
 }
 
 
@@ -168,10 +230,19 @@ BondStore::Load()
 		record.pairedByUs = archive.GetBool("paired by us", false);
 		record.created = archive.GetInt64("created", 0);
 		record.lastUsed = archive.GetInt64("last used", 0);
+		record.leAddressType
+			= archive.GetUInt8("le address type", kLeAddressNone);
+		record.leEdiv = archive.GetUInt16("le ediv", 0);
+		record.leRand = archive.GetUInt64("le rand", 0);
+		record.leKeySize = archive.GetUInt8("le key size", 0);
+		record.leAuthenticated = archive.GetBool("le authenticated", false);
 		bond->archive = archive;
 
 		linkkey_t key;
-		if (fVault->Get(fAdapter, record.address, key) != B_OK) {
+		if (fVault->Get(fAdapter, record.address, key) != B_OK
+			&& (record.leAddressType == kLeAddressNone
+				|| fVault->GetNamed(fAdapter, record.address,
+					kKeyLeLongTerm, key) != B_OK)) {
 			syslog(LOG_WARNING, "bluetooth_server: the key of %s is "
 				"missing, the bond is dropped\n",
 				address_string(record.address).String());
@@ -450,6 +521,8 @@ BondStore::Describe(BMessage& bonds) const
 		bond.AddBool("paired by us", record.pairedByUs);
 		bond.AddInt64("created", record.created);
 		bond.AddInt64("last used", record.lastUsed);
+		if (record.leAddressType != kLeAddressNone)
+			bond.AddUInt8("le address type", record.leAddressType);
 		bonds.AddMessage("bond", &bond);
 	}
 }
@@ -468,6 +541,79 @@ BondStore::Import(const bdaddr_t& remote, const linkkey_t& key,
 	if (change >= 0)
 		_Notify(remote, change);
 	return status;
+}
+
+
+//	#pragma mark - LE (SMP) bonds
+
+
+/*!	An LE pairing ended with the peer's keys distributed: they become
+	the LE part of the bond, \a key being the peer's LTK.
+*/
+status_t
+BondStore::LePairingFinished(const bdaddr_t& remote, uint8 addressType,
+	const linkkey_t& key, uint16 ediv, uint64 rand, uint8 keySize,
+	bool authenticated, const linkkey_t* identityKey)
+{
+	int32 change = -1;
+	status_t status;
+	{
+		BAutolock locker(fLock);
+		status = fVault->PutNamed(fAdapter, remote, kKeyLeLongTerm, key);
+		if (status != B_OK)
+			return status;
+		if (identityKey != NULL) {
+			fVault->PutNamed(fAdapter, remote, kKeyLeIdentity,
+				*identityKey);	// losing an IRK loses no bond
+		}
+
+		Bond* bond = _FindBond(remote);
+		if (bond == NULL) {
+			bond = new(std::nothrow) Bond;
+			if (bond == NULL || !fBonds.AddItem(bond)) {
+				delete bond;
+				return B_NO_MEMORY;
+			}
+			bond->record.address = remote;
+			bond->record.created = now();
+			bond->record.pairedByUs = true;	// SMP here: we started it
+			change = kBondAdded;
+		} else
+			change = kBondChanged;
+
+		BondRecord& record = bond->record;
+		record.leAddressType = addressType;
+		record.leEdiv = ediv;
+		record.leRand = rand;
+		record.leKeySize = keySize;
+		record.leAuthenticated = authenticated;
+		record.lastUsed = now();
+		status = _Save();
+	}
+	if (change >= 0)
+		_Notify(remote, change);
+	return status;
+}
+
+
+status_t
+BondStore::LeKeyOf(const bdaddr_t& remote, linkkey_t& _key, uint16& _ediv,
+	uint64& _rand, uint8& _keySize)
+{
+	BAutolock locker(fLock);
+	Bond* bond = _FindBond(remote);
+	if (bond == NULL || bond->record.leAddressType == kLeAddressNone)
+		return B_ENTRY_NOT_FOUND;
+	status_t status = fVault->GetNamed(fAdapter, remote, kKeyLeLongTerm,
+		_key);
+	if (status != B_OK)
+		return status;
+	_ediv = bond->record.leEdiv;
+	_rand = bond->record.leRand;
+	_keySize = bond->record.leKeySize;
+	bond->record.lastUsed = now();
+	fDirty = true;
+	return B_OK;
 }
 
 
@@ -570,6 +716,11 @@ BondStore::_Save()
 		archive.RemoveName("paired by us");
 		archive.RemoveName("created");
 		archive.RemoveName("last used");
+		archive.RemoveName("le address type");
+		archive.RemoveName("le ediv");
+		archive.RemoveName("le rand");
+		archive.RemoveName("le key size");
+		archive.RemoveName("le authenticated");
 		archive.AddData("address", B_RAW_TYPE, &record.address,
 			sizeof(bdaddr_t));
 		archive.AddUInt8("key type", record.keyType);
@@ -577,6 +728,14 @@ BondStore::_Save()
 		archive.AddBool("paired by us", record.pairedByUs);
 		archive.AddInt64("created", record.created);
 		archive.AddInt64("last used", record.lastUsed);
+		if (record.leAddressType != kLeAddressNone) {
+			// a bond without an LE part keeps its file as it was
+			archive.AddUInt8("le address type", record.leAddressType);
+			archive.AddUInt16("le ediv", record.leEdiv);
+			archive.AddUInt64("le rand", record.leRand);
+			archive.AddUInt8("le key size", record.leKeySize);
+			archive.AddBool("le authenticated", record.leAuthenticated);
+		}
 		file.AddMessage("bond", &archive);
 	}
 
