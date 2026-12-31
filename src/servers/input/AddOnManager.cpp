@@ -904,6 +904,11 @@ AddOnManager::_HandleMethodReplicant(BMessage* message, BMessage* reply)
 {
 	CALLED();
 
+	if (message->GetBool("only if missing", false)
+		&& gInputServer->MethodReplicant() != NULL) {
+		return B_OK;
+	}
+
 	if (InputServer::gInputMethodList.CountItems() == 0) {
 		_UnloadReplicant();
 		return B_OK;

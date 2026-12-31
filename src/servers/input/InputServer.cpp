@@ -15,6 +15,7 @@
 #include <syscalls.h>
 
 #include <AppServerLink.h>
+#include <DeskbarPrivate.h>
 #include <MessagePrivate.h>
 #include <ObjectListPrivate.h>
 #include <PrivateScreen.h>
@@ -28,6 +29,7 @@
 #include <FindDirectory.h>
 #include <Locker.h>
 #include <Message.h>
+#include <MessageRunner.h>
 #include <OS.h>
 #include <Path.h>
 #include <Resources.h>
@@ -639,8 +641,17 @@ InputServer::MessageReceived(BMessage* message)
 
 		case B_SOME_APP_LAUNCHED:
 		{
-			// The message contains a be:signature with the app signature
-			// TODO: what's this for?
+			// The input method icon could not be added if the Deskbar was not
+			// running yet, as on the first start of a live system. Try again
+			// now, giving the Deskbar some time to restore its own items.
+			const char* signature;
+			if (fAddOnManager != NULL && fReplicantMessenger == NULL
+				&& message->FindString("be:signature", &signature) == B_OK
+				&& strcasecmp(signature, kDeskbarSignature) == 0) {
+				BMessage add(IS_METHOD_REGISTER);
+				add.AddBool("only if missing", true);
+				BMessageRunner::StartSending(fAddOnManager, &add, 1000000, 1);
+			}
 			return;
 		}
 
