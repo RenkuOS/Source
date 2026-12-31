@@ -159,6 +159,9 @@ struct TeamUserTimeUserTimer : public UserTimer {
 
 private:
 			Team*				fTeam;
+			bigtime_t			fCheckedUserTime;
+				// the team's user time at system time fCheckedAt (0: never)
+			bigtime_t			fCheckedAt;
 
 public:
 			// conceptually package private

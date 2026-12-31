@@ -772,7 +772,9 @@ TeamTimeUserTimer::_Update(Thread* unscheduledThread, bool checkRunning, Thread*
 
 TeamUserTimeUserTimer::TeamUserTimeUserTimer(Team* team)
 	:
-	fTeam(team)
+	fTeam(team),
+	fCheckedUserTime(0),
+	fCheckedAt(0)
 {
 	if (fTeam != NULL)
 		fTeam->AcquireReference();
@@ -900,8 +902,20 @@ TeamUserTimeUserTimer::Check()
 	if (fTeam == NULL)
 		return;
 
+	// This runs whenever a thread of the team stops running, and summing
+	// the times of all its threads is slow for a team with many. Since the
+	// last sum, the team gained at most the time passed on every CPU: while
+	// even that can't reach fNextTime, there's no need to sum.
+	bigtime_t checkTime = system_time();
+	if (fCheckedAt != 0 && fCheckedUserTime
+			+ (checkTime - fCheckedAt) * smp_get_num_cpus() < fNextTime) {
+		return;
+	}
+
 	// check whether we need to fire the event yet
 	bigtime_t now = fTeam->UserCPUTime();
+	fCheckedUserTime = now;
+	fCheckedAt = checkTime;
 	if (now < fNextTime)
 		return;
 
