@@ -242,6 +242,14 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			return;
 		}
 
+		case kMsgLEConnectTimeout:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			if (lDeviceImpl != NULL)
+				lDeviceImpl->LEConnectTimedOut(message);
+			return;
+		}
+
 		case kMsgSetUpController:
 		{
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
@@ -392,6 +400,10 @@ void BluetoothServer::MessageReceived(BMessage* message)
 					sizeof(rd->classOfDevice));
 				device.AddUInt16("clock_offset", rd->clock_offset);
 				device.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
+				// of an LE device only; connecting to one must know the
+				// kind of address it saw
+				if (rd->address_type != kNoAddressType)
+					device.AddUInt8("address_type", rd->address_type);
 
 				reply.AddMessage("remote", &device);
 			}
@@ -516,9 +528,12 @@ void
 BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 {
 	// Steps are sent one at a time, a bit later each. Simple pairing is
-	// set up before the controller can be connected to.
+	// set up before the controller can be connected to; the local address
+	// makes the bond store and the SMP pairing, which the first LE
+	// connection already needs.
 	static const int32 kSetUpSteps[] = {
 		LocalDeviceImpl::kSetUpReadVersion,
+		LocalDeviceImpl::kSetUpLocalAddress,
 		LocalDeviceImpl::kSetUpEventMask,
 		LocalDeviceImpl::kSetUpSimplePairing,
 		LocalDeviceImpl::kSetUpClassOfDevice

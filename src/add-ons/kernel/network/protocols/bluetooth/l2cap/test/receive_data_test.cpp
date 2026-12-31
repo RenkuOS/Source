@@ -51,6 +51,7 @@ typedef int32_t hci_id;
 #define L2CAP_ATT_CID				0x0004
 #define L2CAP_LE_SIGNALING_CID		0x0005
 #define L2CAP_SMP_CID				0x0006
+#define L2CAP_FIRST_CID				0x0040
 
 struct bdaddr_t {
 	uint8 b[6];
@@ -254,6 +255,8 @@ static net_socket sKeyboardSocket;
 static L2capEndpoint sKeyboardEndpoint = { &sKeyboardSocket, &sKeyboardLink };
 static net_socket sConnectionlessSocket;
 static L2capEndpoint sConnectionlessEndpoint = { &sConnectionlessSocket, NULL };
+static net_socket sATTSocket;
+static L2capEndpoint sATTEndpoint = { &sATTSocket, &sKeyboardLink };
 
 struct EndpointManager {
 	L2capEndpoint* GetForChannel(uint16 cid)
@@ -272,9 +275,12 @@ struct EndpointManager {
 		return &sConnectionlessEndpoint;
 	}
 
-	L2capEndpoint* GetForFixedChannel(HciConnection*, uint16)
+	L2capEndpoint* GetForFixedChannel(HciConnection* connection, uint16 cid)
 	{
-		return NULL;
+		if (connection != sATTEndpoint.connection || cid != L2CAP_ATT_CID)
+			return NULL;
+		sATTSocket.references++;
+		return &sATTEndpoint;
 	}
 };
 
@@ -293,9 +299,12 @@ l2cap_handle_signaling_command(HciConnection*, net_buffer* buffer)
 	return B_OK;
 }
 
+static int sLESignals;
+
 static status_t
 l2cap_le_handle_signaling(HciConnection*, net_buffer* buffer)
 {
+	sLESignals++;
 	gBufferModule->free(buffer);
 	return B_OK;
 }
@@ -372,10 +381,14 @@ reset()
 	sKeyboardEndpoint.received = 0;
 	sConnectionlessEndpoint.queueFull = false;
 	sConnectionlessEndpoint.received = 0;
+	sATTEndpoint.queueFull = false;
+	sATTEndpoint.received = 0;
 	sKeyboardSocket.references = 0;
 	sConnectionlessSocket.references = 0;
+	sATTSocket.references = 0;
 	sPanicked = false;
 	sSignalingCommands = 0;
+	sLESignals = 0;
 }
 
 
@@ -383,7 +396,8 @@ static bool
 nothing_lost()
 {
 	return sLiveBuffers == 0 && sKeyboardSocket.references == 0
-		&& sConnectionlessSocket.references == 0 && !sPanicked;
+		&& sConnectionlessSocket.references == 0
+		&& sATTSocket.references == 0 && !sPanicked;
 }
 
 
@@ -475,6 +489,43 @@ main()
 		"gone: %s", sPanicked ? "PANIC" : sLiveBuffers == 0 ? "an error, "
 			"freed" : "LEAKED");
 	check(status != B_OK && sSignalingCommands == 0 && nothing_lost(), text);
+
+	// the fixed channels
+	reset();
+	status = l2cap_receive_data(make_frame(&sKeyboardLink, L2CAP_ATT_CID, 9,
+		9));
+	check(status == B_OK && sATTEndpoint.received == 1 && nothing_lost(),
+		"a fixed-channel frame goes to the socket bound on its link");
+
+	reset();
+	status = l2cap_receive_data(make_frame(&sOtherLink, L2CAP_ATT_CID, 9, 9));
+	check(status != B_OK && sATTEndpoint.received == 0 && nothing_lost(),
+		"a fixed-channel frame from a link without a socket is dropped");
+
+	reset();
+	status = l2cap_receive_data(make_frame(&sKeyboardLink, L2CAP_ATT_CID, 0,
+		0));
+	check(status != B_OK && sATTEndpoint.received == 0 && nothing_lost(),
+		"an empty fixed-channel frame is dropped");
+
+	reset();
+	status = l2cap_receive_data(make_frame(&sKeyboardLink, L2CAP_SMP_CID, 9,
+		9));
+	check(status != B_OK && nothing_lost(),
+		"a fixed-channel frame nobody bound is dropped");
+
+	// LE signaling
+	reset();
+	status = l2cap_receive_data(make_frame(&sKeyboardLink,
+		L2CAP_LE_SIGNALING_CID, 8, 8));
+	check(status == B_OK && sLESignals == 1 && nothing_lost(),
+		"an LE signaling frame goes to the LE signaling code");
+
+	reset();
+	status = l2cap_receive_data(make_frame(&gone, L2CAP_LE_SIGNALING_CID, 8,
+		8));
+	check(status != B_OK && sLESignals == 0 && nothing_lost(),
+		"an LE signaling frame from a link that is gone is dropped");
 
 	printf("%d failed\n", sFailures);
 	return sFailures == 0 ? 0 : 1;

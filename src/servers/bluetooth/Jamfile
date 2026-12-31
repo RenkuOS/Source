@@ -4,20 +4,38 @@ UsePrivateHeaders shared bluetooth net ;
 
 AddResources bluetooth_server : bluetooth_server.rdef ;
 
+# LE pairing (SMP) takes its AES-128 from OpenSSL
+if $(TARGET_PACKAGING_ARCH) = x86_gcc2 {
+	# gcc2 warns on the attribute directives in the OpenSSL 3 headers
+	SubDirC++Flags -Wno-error ;
+}
+local sslLibraries ;
+if [ FIsBuildFeatureEnabled openssl ] {
+	SubDirC++Flags -DOPENSSL_ENABLED ;
+	UseBuildFeatureHeaders openssl ;
+	Includes [ FGristFiles SmpPairing.cpp ]
+		: [ BuildFeatureAttribute openssl : headers ] ;
+	sslLibraries = [ BuildFeatureAttribute openssl : libraries ] ;
+}
+
 Application bluetooth_server
  	:
 	BluetoothServer.cpp
+	BondStore.cpp
 	DeskbarReplicant.cpp
 	DeviceManager.cpp
 	HCIControllerAccessor.cpp
 	HCITransportAccessor.cpp
+	KeyVault.cpp
 	LocalDeviceHandler.cpp
 	LocalDeviceImpl.cpp
 	Notifications.cpp
 	PairingConfirmationWindow.cpp
 	SDPServer.cpp
 	SDPClient.cpp
-	: be network libbluetooth.so localestub
+	SettingsFile.cpp
+	SmpPairing.cpp
+	: be network libbluetooth.so localestub $(sslLibraries)
 	[ TargetLibstdc++ ]
 ;
 

@@ -5,6 +5,7 @@
  */
 #include "L2capEndpoint.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -50,6 +51,7 @@ L2capEndpoint::L2capEndpoint(net_socket* socket)
 	fAcceptSemaphore(-1),
 	fState(CLOSED),
 	fConnection(NULL),
+	fFixedChannel(false),
 	fChannelID(L2CAP_NULL_CID),
 	fDestinationChannelID(L2CAP_NULL_CID)
 {
@@ -156,6 +158,14 @@ L2capEndpoint::Shutdown()
 		return Unbind();
 	}
 
+	if (fFixedChannel) {
+		// A fixed channel is open as long as its link: closing the socket
+		// just unbinds it, there is no signaling for it on the wire.
+		_MarkClosed();
+		fCommandWait.NotifyAll();
+		return B_OK;
+	}
+
 	if (fState == WAIT_FOR_CONNECTION_RSP || fDestinationChannelID == 0) {
 		// The remote side never gave us a channel: there is nothing to
 		// disconnect. A late response finds the endpoint closed.
@@ -239,8 +249,11 @@ L2capEndpoint::Bind(const struct sockaddr* _address)
 		return B_OK; // We don't need to bind to empty.
 	if (!AddressModule()->is_same_family(_address))
 		return EAFNOSUPPORT;
-	if (address->l2cap_len != sizeof(struct sockaddr_l2cap))
+	if (address->l2cap_len != sizeof(struct sockaddr_l2cap)
+		&& address->l2cap_len != offsetof(struct sockaddr_l2cap, l2cap_cid)) {
+		// the older layout, without l2cap_cid, is still taken
 		return EAFNOSUPPORT;
+	}
 
 	CALLED();
 	MutexLocker _(fLock);
@@ -305,8 +318,11 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 		= reinterpret_cast<const sockaddr_l2cap*>(_address);
 	if (!AddressModule()->is_same_family(_address))
 		return EAFNOSUPPORT;
-	if (address->l2cap_len != sizeof(struct sockaddr_l2cap))
+	if (address->l2cap_len != sizeof(struct sockaddr_l2cap)
+		&& address->l2cap_len != offsetof(struct sockaddr_l2cap, l2cap_cid)) {
+		// the older layout, without l2cap_cid, is still taken
 		return EAFNOSUPPORT;
+	}
 
 	TRACE("l2cap: connect(\"%s\")\n",
 		ConstSocketAddress(AddressModule(), _address).AsString().Data());
@@ -334,6 +350,53 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 	if (fState != CLOSED || fSecuring)
 		return EALREADY;
 
+	// PSM 0 and a channel ID: bind to that fixed channel (ATT, SMP) of the
+	// existing link, which was open with it. There is nothing to exchange,
+	// and nobody to wait for: the link is there, or the connect fails.
+	// (Only an address of the new, longer layout can carry a channel ID.)
+	uint16 fixedChannelID = 0;
+	if (address->l2cap_len >= (int)sizeof(struct sockaddr_l2cap))
+		fixedChannelID = address->l2cap_cid;
+	if (address->l2cap_psm == 0 && fixedChannelID != 0) {
+		if (fixedChannelID >= L2CAP_FIRST_CID
+			|| fixedChannelID == L2CAP_SIGNALING_CID
+			|| fixedChannelID == L2CAP_CONNECTIONLESS_CID
+			|| fixedChannelID == L2CAP_LE_SIGNALING_CID) {
+			// not a fixed channel, or one the stack keeps for itself
+			return EINVAL;
+		}
+
+		// an existing link only: making one is not L2CAP's job
+		hci_id hid = btCoreData->RouteConnection(address->l2cap_bdaddr);
+		if (hid <= 0)
+			return ENOTCONN;
+
+		// The manager looks the link up and binds to it in one step, and
+		// sets fConnection: a connection pointer held across the bind could
+		// be freed under us, the link has no reference count.
+		status = gL2capEndpointManager.BindToFixedChannel(this,
+			address->l2cap_bdaddr, hid, fixedChannelID);
+		if (status != B_OK)
+			return status;
+
+		fFixedChannel = true;
+		fDestinationChannelID = fixedChannelID;
+		// No configuration either: frames pass through whole, as the
+		// channel's minimum (23 bytes on LE) and anything negotiated above
+		// us (the ATT MTU) are no business of this layer.
+		fChannelConfig.outgoing_mtu = L2CAP_MTU_MAXIMUM;
+
+		sockaddr_l2cap* peer = (sockaddr_l2cap*)&socket->peer;
+		memset(peer, 0, sizeof(sockaddr_l2cap));
+		peer->l2cap_len = sizeof(sockaddr_l2cap);
+		peer->l2cap_family = AF_BLUETOOTH;
+		peer->l2cap_bdaddr = address->l2cap_bdaddr;
+		peer->l2cap_cid = fixedChannelID;
+
+		fState = OPEN;
+		return B_OK;
+	}
+
 	// Set up route.
 	hci_id hid = btCoreData->RouteConnection(address->l2cap_bdaddr);
 	if (hid <= 0)
@@ -349,6 +412,13 @@ L2capEndpoint::Connect(const struct sockaddr* _address)
 		return EHOSTUNREACH;
 
 	memcpy(&socket->peer, _address, sizeof(struct sockaddr_l2cap));
+	{
+		// not a fixed channel; and an address of the older layout brought
+		// no l2cap_cid at all
+		sockaddr_l2cap* peer = (sockaddr_l2cap*)&socket->peer;
+		peer->l2cap_len = sizeof(struct sockaddr_l2cap);
+		peer->l2cap_cid = 0;
+	}
 
 	status = gL2capEndpointManager.BindToChannel(this);
 	if (status != B_OK)
@@ -1261,8 +1331,12 @@ L2capEndpoint::_MarkClosed()
 	_WakeReaders();
 	fSendWait.NotifyAll();
 
-	if (fChannelID != 0)
-		gL2capEndpointManager.UnbindFromChannel(this);
+	if (fChannelID != 0) {
+		if (fFixedChannel)
+			gL2capEndpointManager.UnbindFromFixedChannel(this);
+		else
+			gL2capEndpointManager.UnbindFromChannel(this);
+	}
 }
 
 

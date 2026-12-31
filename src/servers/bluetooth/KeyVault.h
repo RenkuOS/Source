@@ -13,13 +13,21 @@
 #include <bluetooth/bluetooth.h>
 
 
+// The keys a device may have in the vault, each by a name; they are all
+// 128 bits, so a linkkey_t carries any of them.
+extern const char* const kKeyLink;			// BR/EDR link key
+extern const char* const kKeyLeLongTerm;	// LE LTK, as the peer gave it
+extern const char* const kKeyLeIdentity;	// LE IRK
+
+
 /*!	Where the link keys are kept, apart from everything else known of the
 	paired devices: the BondStore asks it for a key, and tells it to keep or
 	forget one, and knows nothing more of how it is done. The key store of
 	the system (BKeyStore) is meant to be one, once it encrypts the keys.
 
 	A key belongs to the pair of an adapter (controller) and a device, as
-	the specification has it.
+	the specification has it; a device may have keys of several kinds,
+	each under its name, in one entry.
 */
 class KeyVault {
 public:
@@ -36,6 +44,13 @@ public:
 									const linkkey_t& key) = 0;
 	virtual	status_t			Remove(const bdaddr_t& adapter,
 									const bdaddr_t& remote) = 0;
+		// every key of the device goes
+	virtual	status_t			GetNamed(const bdaddr_t& adapter,
+									const bdaddr_t& remote, const char* name,
+									linkkey_t& _key) = 0;
+	virtual	status_t			PutNamed(const bdaddr_t& adapter,
+									const bdaddr_t& remote, const char* name,
+									const linkkey_t& key) = 0;
 
 	// adds an "address" (B_RAW_TYPE, bdaddr_t) to \a remotes for each key
 	// kept for \a adapter
@@ -64,6 +79,12 @@ public:
 									const linkkey_t& key);
 	virtual	status_t			Remove(const bdaddr_t& adapter,
 									const bdaddr_t& remote);
+	virtual	status_t			GetNamed(const bdaddr_t& adapter,
+									const bdaddr_t& remote, const char* name,
+									linkkey_t& _key);
+	virtual	status_t			PutNamed(const bdaddr_t& adapter,
+									const bdaddr_t& remote, const char* name,
+									const linkkey_t& key);
 	virtual	status_t			GetRemotes(const bdaddr_t& adapter,
 									BMessage& remotes);
 
