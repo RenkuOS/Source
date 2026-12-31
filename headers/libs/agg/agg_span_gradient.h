@@ -88,19 +88,27 @@ namespace agg
         //--------------------------------------------------------------------
         void generate(color_type* span, int x, int y, unsigned len)
         {   
-            int dd = m_d2 - m_d1;
+            // Work on copies: the compiler has to expect that writing a color
+            // changes the originals, and would load them again for each pixel.
+            interpolator_type interpolator(*m_interpolator);
+            const GradientF gradient_function(*m_gradient_function);
+            const ColorF& color_function = *m_color_function;
+            const int size = color_function.size();
+            const int d1 = m_d1;
+            const int d2 = m_d2;
+            int dd = d2 - d1;
             if(dd < 1) dd = 1;
-            m_interpolator->begin(x+0.5, y+0.5, len);
+            interpolator.begin(x+0.5, y+0.5, len);
             do
             {
-                m_interpolator->coordinates(&x, &y);
-                int d = m_gradient_function->calculate(x >> downscale_shift, 
-                                                       y >> downscale_shift, m_d2);
-                d = ((d - m_d1) * (int)m_color_function->size()) / dd;
+                interpolator.coordinates(&x, &y);
+                int d = gradient_function.calculate(x >> downscale_shift, 
+                                                    y >> downscale_shift, d2);
+                d = ((d - d1) * size) / dd;
                 if(d < 0) d = 0;
-                if(d >= (int)m_color_function->size()) d = m_color_function->size() - 1;
-                *span++ = (*m_color_function)[d];
-                ++(*m_interpolator);
+                if(d >= size) d = size - 1;
+                *span++ = color_function[d];
+                ++interpolator;
             }
             while(--len);
         }
