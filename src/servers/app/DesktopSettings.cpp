@@ -88,6 +88,7 @@ DesktopSettingsPrivate::_SetDefaults()
 	fBoldFont = *gFontManager->DefaultBoldFont();
 	fFixedFont = *gFontManager->DefaultFixedFont();
 	gUIScale = 1.0f;
+	fSystemUIScale = 1.0f;
 
 	fMouseMode = B_NORMAL_MOUSE;
 	fFocusFollowsMouseMode = B_NORMAL_FOCUS_FOLLOWS_MOUSE;
@@ -485,6 +486,7 @@ DesktopSettingsPrivate::_Load()
 		float scale = fPlainFont.Size()
 			/ gFontManager->DefaultPlainFont()->Size();
 		gUIScale = clamp_ui_scale(roundf(scale * 4) / 4);
+		fSystemUIScale = gUIScale;
 	}
 
 	fPlainSize = unscaled_size(fPlainFont.Size());
@@ -554,7 +556,7 @@ DesktopSettingsPrivate::Save(uint32 mask)
 			settings.AddFloat("fixed size", fFixedSize);
 
 			settings.AddInt32("hinting", gDefaultHintingMode);
-			settings.AddFloat("ui scale", gUIScale);
+			settings.AddFloat("ui scale", fSystemUIScale);
 
 			BFile file;
 			status = file.SetTo(path.Path(), B_CREATE_FILE | B_ERASE_FILE
@@ -725,6 +727,32 @@ DesktopSettingsPrivate::DefaultFixedFont() const
 void
 DesktopSettingsPrivate::SetUIScale(float scale, bool save)
 {
+	const bool changed = ApplyUIScale(scale);
+	fSystemUIScale = gUIScale;
+	if (save && changed)
+		Save(kFontSettings | kAppearanceSettings);
+}
+
+
+//!	Sets the scale saved for the system, without applying it.
+void
+DesktopSettingsPrivate::SetSystemUIScale(float scale)
+{
+	scale = clamp_ui_scale(scale);
+	if (scale == fSystemUIScale)
+		return;
+
+	fSystemUIScale = scale;
+	Save(kFontSettings | kAppearanceSettings);
+}
+
+
+/*!	Makes \a scale the one in use, which may be a workspace's own, without
+	saving it. Returns whether it changed.
+*/
+bool
+DesktopSettingsPrivate::ApplyUIScale(float scale)
+{
 	scale = clamp_ui_scale(scale);
 	const bool changed = scale != gUIScale;
 
@@ -733,9 +761,7 @@ DesktopSettingsPrivate::SetUIScale(float scale, bool save)
 	fBoldFont.SetSize(fBoldSize * scale);
 	fFixedFont.SetSize(fFixedSize * scale);
 	fMenuInfo.font_size = fMenuFontSize * scale;
-
-	if (save && changed)
-		Save(kFontSettings | kAppearanceSettings);
+	return changed;
 }
 
 
@@ -1324,6 +1350,13 @@ DesktopSettings::WorkspacesCount() const
 }
 
 
+float
+DesktopSettings::SystemUIScale() const
+{
+	return fSettings->SystemUIScale();
+}
+
+
 int32
 DesktopSettings::WorkspacesColumns() const
 {
@@ -1509,12 +1542,18 @@ LockedDesktopSettings::SetDefaultFixedFont(const ServerFont &font)
 }
 
 
-bool
-LockedDesktopSettings::SetUIScale(float scale)
+void
+LockedDesktopSettings::SetSystemUIScale(float scale)
 {
-	const float old = gUIScale;
-	fSettings->SetUIScale(scale, true);
-	if (gUIScale == old)
+	fSettings->SetSystemUIScale(scale);
+}
+
+
+//!	Returns whether the scale in use changed.
+bool
+LockedDesktopSettings::ApplyUIScale(float scale)
+{
+	if (!fSettings->ApplyUIScale(scale))
 		return false;
 
 	fFontsChanged = true;

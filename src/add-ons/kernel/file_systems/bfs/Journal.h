@@ -24,6 +24,7 @@ public:
 							~Journal();
 
 			status_t		InitCheck();
+			void			Uninit();
 
 			status_t		Lock(Transaction* owner,
 								bool separateSubTransactions);

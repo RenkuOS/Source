@@ -133,6 +133,11 @@ command_checkfs(int argc, const char* const* argv)
 		result.stats.double_indirect_array_blocks,
 		result.stats.blocks_in_double_indirect * result.stats.block_size);
 
+	if ((result.errors & BFS_USED_BLOCKS_TOO_LOW) != 0) {
+		fssh_dprintf("\nThe number of used blocks stored on the volume %s too "
+			"low.\n", checkOnly ? "is" : "was");
+	}
+
 	if (result.status != B_OK && result.status != B_ENTRY_NOT_FOUND) {
 		if (result.pass == BFS_CHECK_PASS_BITMAP) {
 			fssh_dprintf("\nThe check could not be completed: %s\n"

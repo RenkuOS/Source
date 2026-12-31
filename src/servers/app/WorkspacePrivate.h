@@ -48,6 +48,10 @@ public:
 			const rgb_color&	Color() const { return fColor; }
 			void				SetColor(const rgb_color& color);
 
+			float				UIScale() const { return fUIScale; }
+									// 0: the system's scale
+			void				SetUIScale(float scale);
+
 			ScreenConfigurations& CurrentScreenConfiguration()
 									{ return fCurrentScreenConfiguration; }
 			ScreenConfigurations& StoredScreenConfiguration()
@@ -66,6 +70,7 @@ private:
 			ScreenConfigurations fStoredScreenConfiguration;
 			ScreenConfigurations fCurrentScreenConfiguration;
 			rgb_color			fColor;
+			float				fUIScale;
 };
 
 #endif	/* WORKSPACE_PRIVATE_H */

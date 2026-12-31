@@ -79,6 +79,24 @@ check "its block bitmap is repaired" 'log area was not reserved'
 shell "ls /myfs"
 checknot "the bitmap repair is on the disk" 'log area was not reserved'
 
+# Only some of the reserved blocks are marked free, in two places: these, and
+# no others, must be counted as used again. (Mounting an intact volume can
+# change the number of used blocks, too, so compare with that.)
+cp "$W/good" "$W/img" || die "cp"
+shell "ls /myfs"
+used=$(number $((512 + 56)) 8)
+cp "$W/good" "$W/img" || die "cp"
+printf '\017' | poke $((BS + 1))
+printf '\000\000' | poke $((BS + 4))
+shell "ls /myfs"
+check "partly damaged block bitmap is repaired" 'log area was not reserved'
+[ "$(number $((512 + 56)) 8)" = "$used" ] \
+	&& echo "ok: the number of used blocks is right" \
+	|| { echo "FAIL: the number of used blocks is wrong"; fails=$((fails+1)); }
+shell "checkfs"
+check "checkfs finds nothing to repair" '[^0-9]0 blocks not allocated'
+checknot "checkfs finds no blocks to free" '[1-9][0-9]* blocks could be freed'
+
 # An entry whose inode has another name, which checkfs repairs. The name is in
 # the first small_data of the inode, after its type and sizes, and a 0x13.
 cp "$W/good" "$W/img" || die "cp"

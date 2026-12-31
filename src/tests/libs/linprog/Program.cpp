@@ -8,6 +8,7 @@
 
 #include "LinearSpec.h"
 
+#include <math.h>
 #include <stdio.h>
 
 
@@ -192,6 +193,38 @@ RemoveConstraintFreesVariable()
 }
 
 
+bool
+SameVariableTwice()
+{
+	// ALM builds left sides like this: the same variable in two summands.
+	// The constraint merges them into one summand, 2 * x1 + 1 * x2.
+	LinearSpec ls;
+	Variable* x1 = ls.AddVariable();
+	Variable* x2 = ls.AddVariable();
+
+	Constraint* c = ls.AddConstraint(1.0, x1, 1.0, x2, 1.0, x1,
+		OperatorType(kEQ), 10);
+	ls.AddConstraint(1.0, x2, OperatorType(kEQ), 4);
+
+	bool ok = true;
+	SummandList* leftSide = c->LeftSide();
+	if (leftSide->CountItems() != 2 || leftSide->ItemAt(0)->Var() != x1
+		|| leftSide->ItemAt(0)->Coeff() != 2.0) {
+		printf("FAIL: the summands of x1 were not merged into 2 * x1\n");
+		ok = false;
+	}
+	ResultType result = ls.Solve();
+	if (result != kOptimal) {
+		printf("FAIL: result %d, expected kOptimal\n", (int)result);
+		ok = false;
+	} else if (fabs(x1->Value() - 3.0) > 1e-6) {
+		printf("FAIL: x1 = %f, expected 3\n", x1->Value());
+		ok = false;
+	}
+	return ok;
+}
+
+
 int
 main()
 {
@@ -201,6 +234,7 @@ main()
 	bool ok = ReplaceLeftSide();
 	ok = RemoveConstraintFreesVariable() && ok;
 	ok = RemoveLastConstraint() && ok;
+	ok = SameVariableTwice() && ok;
 	printf("%s\n", ok ? "PASSED" : "FAILED");
 	return ok ? 0 : 1;
 }

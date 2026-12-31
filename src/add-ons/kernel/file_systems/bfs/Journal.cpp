@@ -454,10 +454,29 @@ Journal::Journal(Volume* volume)
 }
 
 
+/*!	Uninit() must have been called, and the block cache must be gone: it
+	calls _TransactionWritten() for the entries that are still in the log.
+*/
 Journal::~Journal()
 {
-	// Stop the log flusher first: it uses the locks destroyed below. The
-	// last flush retires the remaining log entries itself.
+	while (LogEntry* entry = fEntries.RemoveHead())
+		delete entry;
+
+	recursive_lock_destroy(&fLock);
+	mutex_destroy(&fEntriesLock);
+	mutex_destroy(&fRetireLock);
+}
+
+
+/*!	Stops the log flusher, and writes back the log and all blocks. If that
+	fails, log entries remain that the block cache may still write back, and
+	notify the journal about, until it is deleted.
+*/
+void
+Journal::Uninit()
+{
+	// Stop the log flusher first; the last flush retires the remaining log
+	// entries itself.
 	sem_id logFlusher = fLogFlusherSem;
 	fLogFlusherSem = -1;
 	delete_sem(logFlusher);
@@ -476,14 +495,9 @@ Journal::~Journal()
 		FATAL(("dropping a transaction that could not be written!\n"));
 		AbortUnwrittenChanges();
 
-		// This waits for pending notifications, which use the journal, and
-		// retires the log entries that are written back now
+		// This retires the log entries that are written back now
 		FlushLogAndBlocks();
 	}
-
-	recursive_lock_destroy(&fLock);
-	mutex_destroy(&fEntriesLock);
-	mutex_destroy(&fRetireLock);
 }
 
 

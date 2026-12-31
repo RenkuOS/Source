@@ -540,7 +540,8 @@ jobs:
           # Any failure from here on withdraws the pass marker.
           trap 'rm -f pass/*' ERR
           sudo apt-get install -y -qq ovmf-ia32
-          IMG="$(find . -maxdepth 2 -name 'RenkuOS-*.iso' | head -1)"
+          # The pass marker has the same name as the ISO, so leave out pass/.
+          IMG="$(find . -maxdepth 2 -name 'RenkuOS-*.iso' ! -path './pass/*' | head -1)"
           cp /usr/share/OVMF/OVMF32_VARS_4M.fd vars32.fd
           .github/scripts/boot-check.sh serial-uefi32.log qemu-system-x86_64 \
             -machine q35 -cpu qemu64 -accel tcg,thread=multi -smp "$(nproc)" -m 2048 \

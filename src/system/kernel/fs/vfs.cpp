@@ -366,6 +366,21 @@ static spinlock sToBeFreedVnodesLock;
 static int32 sFreeUnusedVnodes;
 static ConditionVariable sVnodeUndertakerCondition;
 
+// Work the low resource manager hands to the unused vnode freer
+static ConditionVariable sFreeVnodesRequestCondition;
+static ConditionVariable sFreeVnodesDoneCondition;
+static int32 sFreeVnodesLevel;
+static int32 sFreeVnodesRequests;
+	// only written by the low resource manager, after sFreeVnodesLevel
+static int32 sFreeVnodesDone;
+	// the last request that was finished
+static int32 sFreedVnodesCount;
+	// vnodes the freer has gone through
+
+// The low resource manager stops waiting for the freer when it has not gone
+// through a single vnode for that long, or up to twice as long.
+static const bigtime_t kFreeVnodeTimeout = 5000000;
+
 #define MOUNTS_HASH_TABLE_SIZE 16
 static MountTable* sMountsTable;
 static dev_t sNextMountID = 1;
@@ -1399,7 +1414,7 @@ put_vnode(struct vnode* vnode)
 
 
 static void
-free_unused_vnodes(int32 level)
+free_unused_vnodes(int32 level, int32* _count = NULL)
 {
 	unused_vnodes_check_started();
 
@@ -1478,6 +1493,8 @@ free_unused_vnodes(int32 level)
 
 		dec_vnode_ref_count(vnode, true, false);
 			// this should free the vnode when it's still unused
+		if (_count != NULL)
+			atomic_add(_count, 1);
 	}
 
 	unused_vnodes_check_done();
@@ -1625,12 +1642,75 @@ free_unused_vnodes()
 }
 
 
+/*!	Frees unused vnodes for the low resource manager. Freeing one calls into
+	its file system, which can wait for a thread that waits for memory itself.
+	The low resource manager must not get stuck there, as nothing would call
+	the other handlers and the OOM killer anymore.
+*/
+static status_t
+unused_vnode_freer(void* /*data*/)
+{
+	int32 done = 0;
+	while (true) {
+		{
+			ConditionVariableEntry entry;
+			sFreeVnodesRequestCondition.Add(&entry);
+			if (atomic_get(&sFreeVnodesRequests) == done)
+				entry.Wait();
+		}
+
+		const int32 request = atomic_get(&sFreeVnodesRequests);
+		if (request == done)
+			continue;
+
+		free_unused_vnodes(atomic_get(&sFreeVnodesLevel), &sFreedVnodesCount);
+
+		done = request;
+		atomic_set(&sFreeVnodesDone, done);
+		sFreeVnodesDoneCondition.NotifyAll();
+	}
+	return B_OK;
+}
+
+
+/*!	Has the unused vnode freer do the work, and waits for it as long as it
+	gets anywhere. Only the low resource manager calls this.
+*/
 static void
 vnode_low_resource_handler(void* /*data*/, uint32 resources, int32 level)
 {
 	TRACE(("vnode_low_resource_handler(level = %" B_PRId32 ")\n", level));
 
-	free_unused_vnodes(level);
+	static int32 sStuckCount = 0;
+
+	int32 count = atomic_get(&sFreedVnodesCount);
+	if (atomic_get(&sFreeVnodesDone) != sFreeVnodesRequests
+		&& count == sStuckCount) {
+		// still at the vnode we gave up on last time
+		return;
+	}
+
+	atomic_set(&sFreeVnodesLevel, level);
+	const int32 request = atomic_add(&sFreeVnodesRequests, 1) + 1;
+	sFreeVnodesRequestCondition.NotifyAll();
+
+	while (true) {
+		ConditionVariableEntry entry;
+		sFreeVnodesDoneCondition.Add(&entry);
+		if (atomic_get(&sFreeVnodesDone) == request)
+			return;
+		if (entry.Wait(B_RELATIVE_TIMEOUT, kFreeVnodeTimeout) == B_OK)
+			continue;
+
+		const int32 newCount = atomic_get(&sFreedVnodesCount);
+		if (newCount == count) {
+			sStuckCount = count;
+			// A request the freer has not started yet may be outdated by then.
+			atomic_set(&sFreeVnodesLevel, B_NO_LOW_RESOURCE);
+			return;
+		}
+		count = newCount;
+	}
 }
 
 
@@ -4966,10 +5046,7 @@ vfs_disconnect_vnode(dev_t mountID, ino_t vnodeID)
 extern "C" void
 vfs_free_unused_vnodes(int32 level)
 {
-	vnode_low_resource_handler(NULL,
-		B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
-			| B_KERNEL_RESOURCE_ADDRESS_SPACE,
-		level);
+	free_unused_vnodes(level);
 }
 
 
@@ -5672,6 +5749,8 @@ vfs_init(kernel_args* args)
 		panic("vfs_init: error creating vnode hash table\n");
 
 	sVnodeUndertakerCondition.Init(NULL, "vnode undertaker");
+	sFreeVnodesRequestCondition.Init(NULL, "unused vnode freer");
+	sFreeVnodesDoneCondition.Init(NULL, "unused vnodes freed");
 	thread_id vnodeUndertaker = spawn_kernel_thread(vnode_undertaker, "vnode undertaker",
 		B_NORMAL_PRIORITY, NULL);
 	if (vnodeUndertaker < 0)
@@ -5679,6 +5758,14 @@ vfs_init(kernel_args* args)
 	vnodeUndertaker = resume_thread(vnodeUndertaker);
 	if (vnodeUndertaker < 0)
 		panic("vfs_init: error creating vnode undertaker");
+
+	thread_id vnodeFreer = spawn_kernel_thread(unused_vnode_freer,
+		"unused vnode freer", B_NORMAL_PRIORITY, NULL);
+	if (vnodeFreer < 0)
+		panic("vfs_init: error spawning unused vnode freer");
+	vnodeFreer = resume_thread(vnodeFreer);
+	if (vnodeFreer < 0)
+		panic("vfs_init: error resuming unused vnode freer");
 
 	sMountsTable = new(std::nothrow) MountTable();
 	if (sMountsTable == NULL

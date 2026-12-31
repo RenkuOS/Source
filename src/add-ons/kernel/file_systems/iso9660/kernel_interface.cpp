@@ -324,10 +324,9 @@ fs_walk(fs_volume* _volume, fs_vnode* _base, const char* file, ino_t* _vnodeID)
 					TRACE(("fs_walk - New vnode id is %lld\n", *_vnodeID));
 
 					result = get_vnode(_volume, *_vnodeID, (void**)&newNode);
-					if (result == B_OK) {
+					if (result == B_OK)
 						newNode->parID = baseNode->id;
-						done = true;
-					}
+					done = true;
 				} else {
 					free(node.name);
 					free(node.attr.slName);
@@ -412,6 +411,12 @@ fs_read_vnode(fs_volume* _volume, ino_t vnodeID, fs_vnode* _node,
 	if ((newNode->flags & ISO_IS_DIR) == 0) {
 		newNode->cache = file_cache_create(volume->id, vnodeID,
 			newNode->dataLen[FS_DATA_FORMAT]);
+		if (newNode->cache == NULL) {
+			free(newNode->name);
+			free(newNode->attr.slName);
+			free(newNode);
+			return B_NO_MEMORY;
+		}
 	}
 
 	return B_OK;

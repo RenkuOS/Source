@@ -775,7 +775,8 @@ gethostent_r(FILE *hf, struct hostent *hent, char *buf, size_t buflen, int *he)
 				continue;
 
 			{
-			res_state res = __res_get_state();
+			/* once per line of the file, so without a look at resolv.conf */
+			res_state res = __res_get_state_unchecked();
 			if (res == NULL)
 				goto nospc;
 			if (res->options & RES_USE_INET6) {

@@ -104,8 +104,8 @@ Constraint::SetLeftSide(SummandList* summands, bool deleteOldSummands)
 			Summand* nextSummand = summands->ItemAt(a);
 			if (summand->Var() == nextSummand->Var()) {
 				summand->SetCoeff(summand->Coeff() + nextSummand->Coeff());
+				// the list owns its summands: RemoveItem() deletes nextSummand
 				summands->RemoveItem(nextSummand);
-				delete nextSummand;
 				a--;	
 			}
 		}

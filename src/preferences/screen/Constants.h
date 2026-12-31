@@ -40,6 +40,9 @@ static const uint32 SLIDER_INVOKE_MSG = 'sldi';
 static const uint32 SLIDER_BRIGHTNESS_MSG = 'brig';
 static const uint32 UPDATE_BRIGHTNESS_MSG = 'ubrg';
 static const uint32 SLIDER_SCALE_MSG = 'scal';
+
+// app_server's limit
+static const int32 kMaxWorkspaces = 32;
 static const uint32 SLIDER_SCALE_MODIFIED_MSG = 'scmd';
 static const uint32 SET_CUSTOM_REFRESH_MSG = 'scrf';
 static const uint32 DIM_COUNT_MSG = 'scrf';

@@ -124,7 +124,8 @@ private:
 			bool				_IsFromLooperForDevice(const BMessage& message,
 									const char* device);
 			status_t			_ConfigureDevice(const char* path);
-			void				_ConfigureDevices(const char* path,
+			status_t			_ConfigureSavedInterface(BMessage& interface);
+			bool				_ConfigureDevices(const char* path,
 									BStringList& devicesAlreadyConfigured,
 									BMessage* suggestedInterface = NULL);
 			void				_ConfigureInterfacesFromSettings(
@@ -162,6 +163,8 @@ private:
 			std::map<std::string, BMessage> fPendingJoins;
 			std::set<std::string> fCanceledJoins;
 			std::map<std::string, uint32> fHintedDevices;
+			BString				fLentInterface;
+				// missing at boot, another device got its settings
 };
 
 
@@ -513,6 +516,15 @@ NetServer::MessageReceived(BMessage* message)
 
 			BMessage reply(B_REPLY);
 			reply.AddInt32("status", status);
+			message->SendReply(&reply);
+			break;
+		}
+
+		case kMsgUpdateResolver:
+		{
+			// The DNS settings changed resolv.conf to the automatic mode
+			BMessage reply(B_REPLY);
+			reply.AddInt32("status", _WriteResolverConfiguration());
 			message->SendReply(&reply);
 			break;
 		}
@@ -1456,6 +1468,32 @@ NetServer::_ConfigureDevice(const char* device)
 }
 
 
+/*!	Configures an interface as it is saved in the settings. If it is disabled
+	there, it is only added, and left down, so that it can still be seen and
+	enabled.
+*/
+status_t
+NetServer::_ConfigureSavedInterface(BMessage& interface)
+{
+	if (!interface.GetBool("disabled", false))
+		return _ConfigureInterface(interface, true);
+
+	const char* device;
+	if (interface.FindString("device", &device) != B_OK)
+		return B_BAD_VALUE;
+
+	BNetworkInterface networkInterface(device);
+	if (!networkInterface.Exists() && !strncmp(device, "/dev/net/", 9)) {
+		status_t status
+			= BNetworkRoster::Default().AddInterface(networkInterface);
+		if (status != B_OK)
+			return status;
+	}
+
+	return _DisableInterface(device);
+}
+
+
 /*! \brief Traverses the device tree starting from \a startPath, and configures
 		everything that has not yet been configured via settings before.
 
@@ -1463,11 +1501,14 @@ NetServer::_ConfigureDevice(const char* device)
 		does not have any hardware left. It is used to configure the first
 		unconfigured device. This allows to move a Haiku configuration around
 		without losing the network configuration.
+
+	\return true, if a device has been configured with \a suggestedInterface.
 */
-void
+bool
 NetServer::_ConfigureDevices(const char* startPath,
 	BStringList& devicesAlreadyConfigured, BMessage* suggestedInterface)
 {
+	bool suggestionUsed = false;
 	BDirectory directory(startPath);
 	BEntry entry;
 	while (directory.GetNextEntry(&entry) == B_OK) {
@@ -1483,15 +1524,19 @@ NetServer::_ConfigureDevices(const char* startPath,
 		if (S_ISBLK(stat.st_mode) || S_ISCHR(stat.st_mode)) {
 			if (suggestedInterface != NULL
 				&& suggestedInterface->SetString("device", path.Path()) == B_OK
-				&& _ConfigureInterface(*suggestedInterface, true) == B_OK)
+				&& _ConfigureInterface(*suggestedInterface, true) == B_OK) {
+				suggestionUsed = true;
 				suggestedInterface = NULL;
-			else
+			} else
 				_ConfigureDevice(path.Path());
 		} else if (entry.IsDirectory()) {
-			_ConfigureDevices(path.Path(), devicesAlreadyConfigured,
-				suggestedInterface);
+			if (_ConfigureDevices(path.Path(), devicesAlreadyConfigured,
+					suggestedInterface))
+				suggestionUsed = true;
 		}
 	}
+
+	return suggestionUsed;
 }
 
 
@@ -1507,10 +1552,11 @@ NetServer::_ConfigureInterfacesFromSettings(BStringList& devicesSet,
 		if (interface.FindString("device", &device) != B_OK)
 			continue;
 
-		bool disabled = false;
-		if (interface.FindBool("disabled", &disabled) == B_OK && disabled) {
-			// disabled by user request
-			_DisableInterface(device);
+		if (interface.GetBool("disabled", false)) {
+			// Disabled by user request. It still counts as configured, as it
+			// would be brought up with the defaults otherwise.
+			_ConfigureSavedInterface(interface);
+			devicesSet.Add(device);
 			continue;
 		}
 
@@ -1577,8 +1623,13 @@ NetServer::_BringUpInterfaces()
 	//	(and check for other devices to take over its configuration)
 
 	// There is no driver configured - see if there is one and try to use it
-	_ConfigureDevices("/dev/net", devicesAlreadyConfigured,
-		missingDevice.HasString("device") ? &missingDevice : NULL);
+	BString missingName = missingDevice.GetString("device", "");
+	if (_ConfigureDevices("/dev/net", devicesAlreadyConfigured,
+			missingDevice.HasString("device") ? &missingDevice : NULL)
+		&& missingName != missingDevice.GetString("device", "")) {
+		// another device than the missing one got its settings
+		fLentInterface = missingName;
+	}
 }
 
 
@@ -1736,9 +1787,22 @@ NetServer::_HandleDeviceMonitor(BMessage* message)
 		return B_NAME_NOT_FOUND;
 	}
 
-	if (opcode == B_ENTRY_CREATED)
+	if (opcode == B_ENTRY_CREATED) {
+		BMessage interface;
+		if (fSettings.GetInterface(path, interface) == B_OK) {
+			bool disabled = interface.GetBool("disabled", false);
+			if (disabled || (interface.HasMessage("address")
+					&& fLentInterface != path)) {
+				status_t status = _ConfigureSavedInterface(interface);
+				if (disabled || status == B_OK)
+					return status;
+			}
+		}
+
+		// There are no saved addresses, they could not be set, or they may be
+		// in use by the device that got them at boot
 		_ConfigureDevice(path);
-	else
+	} else
 		_RemoveInterface(path);
 
 	return B_OK;

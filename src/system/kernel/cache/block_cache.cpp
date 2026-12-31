@@ -3485,6 +3485,8 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 				// The block might not have original data if was empty
 				memcpy(block->current_data, block->original_data,
 					cache->block_size);
+				cache->Free(block->original_data);
+				block->original_data = NULL;
 			}
 
 			if (last != NULL)
@@ -3497,8 +3499,6 @@ cache_abort_sub_transaction(void* _cache, int32 id)
 			transaction->num_blocks--;
 
 			if (block->previous_transaction == NULL) {
-				cache->Free(block->original_data);
-				block->original_data = NULL;
 				block->is_dirty = false;
 
 				if (block->ref_count == 0) {

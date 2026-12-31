@@ -133,6 +133,9 @@ protected:
 static const uint16 kLastReservedPort = 1023;
 static const uint16 kFirstEphemeralPort = 40000;
 
+// Looking for a free port, take one of closed local connections after this many
+static const uint32 kMaxBusyPorts = 512;
+
 
 ConnectionHashDefinition::ConnectionHashDefinition(EndpointManager* manager)
 	:
@@ -276,8 +279,15 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 	// that this pair is not already in use by an existing connection. (The
 	// endpoint itself has it when it retries a connect() that failed.)
 	TCPEndpoint* other = _LookupConnection(*local, peer);
-	if (other != NULL && other != endpoint)
-		return EADDRINUSE;
+	if (other != NULL && other != endpoint) {
+		// A closed connection within this computer has no more segments under
+		// way, and can be replaced (as Linux does with net.ipv4.tcp_tw_reuse).
+		// It is out of reach then, and is deleted by its 2MSL timer as before.
+		if (!endpoint->IsLocal() || !other->IsReusable())
+			return EADDRINUSE;
+
+		fConnectionHash.RemoveUnchecked(other);
+	}
 
 	// BOpenHashTable doesn't support inserting duplicate objects. Since
 	// BOpenHashTable is a chained hash table where the items are required to
@@ -460,8 +470,18 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 				if ((endpoint->socket->options & SO_REUSEADDR) == 0)
 					return EADDRINUSE;
 
-				if (userState != TIME_WAIT && userState != CLOSED)
+				// A listener always holds the address. A connection that is
+				// open or closing gives it up only if its socket has
+				// SO_REUSEADDR as well, as on Linux: a server that sets it
+				// can bind its port again after a client's connection, or
+				// while one is still going, but nobody can take the port of
+				// a socket that didn't ask for this.
+				if (userState == LISTEN)
 					return EADDRINUSE;
+				if (userState != TIME_WAIT && userState != CLOSED
+					&& (user->socket->options & SO_REUSEADDR) == 0) {
+					return EADDRINUSE;
+				}
 			}
 		}
 	} while (retry-- > 0);
@@ -470,7 +490,33 @@ EndpointManager::_BindToAddress(WriteLocker& locker, TCPEndpoint* endpoint,
 }
 
 
-/*! You must have fLock write locked when calling this method. */
+/*!	Returns whether the port is only used by closed connections, and, if
+	\a localOnly is set, only by those within this computer.
+	You must have fLock write locked when calling this method.
+*/
+bool
+EndpointManager::_IsPortReusable(uint16 port, bool localOnly)
+{
+	EndpointTable::ValueIterator portUsers = fEndpointHash.Lookup(port);
+	while (portUsers.HasNext()) {
+		TCPEndpoint* user = portUsers.Next();
+		if (!user->IsReusable() || (localOnly && !user->IsLocal()))
+			return false;
+	}
+
+	return true;
+}
+
+
+/*!	Binds the endpoint to a port nobody uses. If those are hard to find, it
+	takes one that is only used by connections that have been closed: these keep
+	their port for minutes, and would use up all of them if many connections are
+	made in that time.
+	SetConnection() can replace a closed connection within this computer, but
+	not one to another: connecting to the same address again would fail. Such a
+	port is only taken if there is no other.
+	You must have fLock write locked when calling this method.
+*/
 status_t
 EndpointManager::_BindToEphemeral(TCPEndpoint* endpoint,
 	const sockaddr* address)
@@ -478,6 +524,8 @@ EndpointManager::_BindToEphemeral(TCPEndpoint* endpoint,
 	TRACE(("EndpointManager::BindToEphemeral(%p)\n", endpoint));
 
 	uint32 max = fLastPort + 65536;
+	uint32 busyPorts = 0;
+	uint16 lastResort = 0;
 
 	for (int32 i = 1; i < 5; i++) {
 		// try to retrieve a more or less random port
@@ -492,26 +540,42 @@ EndpointManager::_BindToEphemeral(TCPEndpoint* endpoint,
 			fLastPort = port;
 			port = htons(port);
 
-			if (!fEndpointHash.Lookup(port).HasNext()) {
-				// found a port
-				SocketAddressStorage newAddress(AddressModule());
-				newAddress.SetTo(address);
-				newAddress.SetPort(port);
+			if (!fEndpointHash.Lookup(port).HasNext()
+				|| (++busyPorts > kMaxBusyPorts && _IsPortReusable(port, true)))
+				return _BindToFoundPort(endpoint, address, port);
 
-				TRACE(("   EndpointManager::BindToEphemeral(%p) -> %s\n",
-					endpoint, AddressString(Domain(), *newAddress,
-					true).Data()));
-				T(Bind(endpoint, newAddress, true));
-
-				return _Bind(endpoint, *newAddress);
-			}
+			// the last round looks at every port
+			if (i == 4 && lastResort == 0 && _IsPortReusable(port, false))
+				lastResort = port;
 
 			counter += step;
 		}
 	}
 
+	if (lastResort != 0) {
+		fLastPort = ntohs(lastResort);
+		return _BindToFoundPort(endpoint, address, lastResort);
+	}
+
 	// could not find a port!
 	return EADDRINUSE;
+}
+
+
+/*! You must have fLock write locked when calling this method. */
+status_t
+EndpointManager::_BindToFoundPort(TCPEndpoint* endpoint,
+	const sockaddr* address, uint16 port)
+{
+	SocketAddressStorage newAddress(AddressModule());
+	newAddress.SetTo(address);
+	newAddress.SetPort(port);
+
+	TRACE(("   EndpointManager::BindToEphemeral(%p) -> %s\n", endpoint,
+		AddressString(Domain(), *newAddress, true).Data()));
+	T(Bind(endpoint, newAddress, true));
+
+	return _Bind(endpoint, *newAddress);
 }
 
 

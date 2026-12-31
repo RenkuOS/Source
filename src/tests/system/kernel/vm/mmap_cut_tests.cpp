@@ -141,9 +141,8 @@ map_cut_protect_test()
 int
 map_cut_fork_test()
 {
-	char name[24];
-	sprintf(name, "/shm-mmap-cut-fork-test-%d", getpid());
-	name[sizeof(name) - 1] = '\0';
+	char name[64];
+	snprintf(name, sizeof(name), "/shm-mmap-cut-fork-test-%d", (int)getpid());
 	shm_unlink(name);
 	int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
 	shm_unlink(name);

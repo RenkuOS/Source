@@ -129,6 +129,8 @@ private:
 										? fBusyBits[group] : NULL; }
 
 	static	status_t		_Initialize(BlockAllocator* self);
+			status_t		_InitializeAndRepair();
+			off_t			_ReservedBlocks() const;
 
 private:
 			Volume*			fVolume;

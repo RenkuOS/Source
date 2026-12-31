@@ -15,6 +15,7 @@
 
 #include <Window.h>
 
+#include "Constants.h"
 #include "ScreenMode.h"
 
 
@@ -45,7 +46,8 @@ private:
 			void			_BuildSupportedColorSpaces();
 
 			void			_CheckApplyEnabled();
-			void			_SetScale(float scale);
+			int32			_ScaleWorkspace() const;
+			void			_UpdateScaleSlider();
 			void			_UpdateScaleLabel();
 			void			_CheckResolutionMenu();
 			void			_CheckColorMenu();
@@ -123,10 +125,10 @@ private:
 			uint32			fOriginalWorkspacesColumns;
 			uint32			fOriginalWorkspacesRows;
 			float			fOriginalBrightness;
-			float			fOriginalScale;
-				// exact, as the system had it
-			float			fRequestedScale;
-				// asked for, until the system announces it
+			float			fOriginalSystemScale;
+			float			fOriginalWorkspaceScales[kMaxWorkspaces];
+				// 0 where a workspace uses the system's scale
+			bool			fScaleChanged;
 			bool			fModified;
 };
 

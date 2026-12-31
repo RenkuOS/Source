@@ -356,6 +356,8 @@ Registrar::_MessageReceived(BMessage *message)
 			fPackageWatchingManager->HandleStartStopWatching(message);
 			break;
 		case B_PACKAGE_UPDATE:
+			// before the watchers, as they might ask for the new types
+			fMIMEManager->PostMessage(message);
 			fPackageWatchingManager->NotifyWatchers(message);
 			break;
 

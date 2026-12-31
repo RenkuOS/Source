@@ -42,6 +42,10 @@ public:
 
 			void				SetUIScale(float scale, bool save);
 			void				SetAutoUIScale(float scale);
+			float				SystemUIScale() const
+									{ return fSystemUIScale; }
+			void				SetSystemUIScale(float scale);
+			bool				ApplyUIScale(float scale);
 
 			void				SetScrollBarInfo(const scroll_bar_info &info);
 			const scroll_bar_info& ScrollBarInfo() const;
@@ -143,6 +147,8 @@ private:
 			float				fBoldSize;
 			float				fFixedSize;
 			float				fMenuFontSize;
+			float				fSystemUIScale;
+				// saved; gUIScale may be a workspace's own scale
 				// the font sizes at 100%
 
 			scroll_bar_info		fScrollBarInfo;

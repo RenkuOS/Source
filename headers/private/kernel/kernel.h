@@ -100,6 +100,14 @@ extern bool gKernelShutdown;
 extern "C" {
 #endif
 
+typedef void (*kernel_shutdown_hook)(bool reboot, void* cookie);
+typedef void (*kernel_shutdown_abort_hook)(bool reboot, void* cookie);
+
+status_t register_kernel_shutdown_hook(kernel_shutdown_hook hook,
+	kernel_shutdown_abort_hook abortHook, void* cookie);
+/* Must not be called from a shutdown hook or with interrupts disabled. */
+status_t unregister_kernel_shutdown_hook(kernel_shutdown_hook hook,
+	void* cookie);
 status_t system_shutdown(bool reboot);
 status_t _user_shutdown(bool reboot);
 

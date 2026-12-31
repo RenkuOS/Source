@@ -8,6 +8,8 @@ SimpleTest socket_bind_race_test : socket_bind_race_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_client : udp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_connect : udp_connect.cpp : $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_reuseaddr_rebind_test : tcp_reuseaddr_rebind_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_bind_connected_test : udp_bind_connected_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest udp_disconnect_test : udp_disconnect_test.c
@@ -71,6 +73,9 @@ SimpleTest tcp_shutdown_select_test : tcp_shutdown_select_test.cpp
 SimpleTest tcp_shutdown_send_test : tcp_shutdown_send_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_shutdown_read_test : tcp_shutdown_read_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest tcp_loopback_stall_test : tcp_loopback_stall_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
@@ -84,6 +89,9 @@ SimpleTest tcp_read_end_test : tcp_read_end_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_parallel_upload_test : tcp_parallel_upload_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
+SimpleTest tcp_port_reuse_test : tcp_port_reuse_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest test4 : test4.c
