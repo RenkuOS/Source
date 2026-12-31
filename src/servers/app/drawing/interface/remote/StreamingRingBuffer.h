@@ -25,12 +25,14 @@ public:
 		status_t				Write(const void *buffer, size_t length);
 
 		void					MakeEmpty();
+		void					SetWritable(bool writable);
 
 private:
 		bool					fReaderWaiting;
 		bool					fWriterWaiting;
 		bool					fCancelRead;
 		bool					fCancelWrite;
+		bool					fWritable;
 		sem_id					fReaderNotifier;
 		sem_id					fWriterNotifier;
 

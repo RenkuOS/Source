@@ -87,6 +87,9 @@ RemoteHWInterface::RemoteHWInterface(const char* target)
 	if (fInitStatus != B_OK)
 		return;
 
+	// There is no sender yet.
+	fSendBuffer->SetWritable(false);
+
 	fReceiveBuffer.SetTo(new(std::nothrow) StreamingRingBuffer(16 * 1024));
 	if (!fReceiveBuffer.IsSet()) {
 		fInitStatus = B_NO_MEMORY;
@@ -261,7 +264,10 @@ RemoteHWInterface::_EventThread()
 			case RP_INIT_CONNECTION:
 			{
 				// The drawing engines have to send their state again. The send
-				// buffer was emptied before, so nothing of it is lost.
+				// buffer was emptied before, so nothing of it is lost. It must
+				// be writable by then, but not much earlier: the client would
+				// get drawing commands without the state.
+				fSendBuffer->SetWritable(true);
 				atomic_add(&fConnections, 1);
 
 				RemoteMessage reply(NULL, fSendBuffer.Get());
@@ -351,6 +357,8 @@ RemoteHWInterface::_NewConnectionCallback(void *cookie, BNetEndpoint &endpoint)
 status_t
 RemoteHWInterface::_NewConnection(BNetEndpoint &endpoint)
 {
+	fSendBuffer->SetWritable(false);
+
 	// The old sender must be gone before the buffer is emptied: it could take a
 	// part of the first message for the new client.
 	if (fSender.IsSet())

@@ -93,6 +93,11 @@ NetSender::_NetworkSender()
 			int32 sendSize = fEndpoint->Send(buffer, readSize);
 			if (sendSize < 0) {
 				TRACE_ERROR("sending data failed: %s\n", strerror(sendSize));
+#ifndef CLIENT_COMPILE
+				// Don't let programs wait until there is a new client. (The
+				// client may have deleted the source already.)
+				fSource->SetWritable(false);
+#endif
 				return sendSize;
 			}
 

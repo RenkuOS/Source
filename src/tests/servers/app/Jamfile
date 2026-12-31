@@ -284,6 +284,7 @@ SubInclude HAIKU_TOP src tests servers app pulsed_drawing ;
 SubInclude HAIKU_TOP src tests servers app regularapps ;
 SubInclude HAIKU_TOP src tests servers app remote_new_client_state ;
 SubInclude HAIKU_TOP src tests servers app remote_reconnect ;
+SubInclude HAIKU_TOP src tests servers app remote_without_client ;
 SubInclude HAIKU_TOP src tests servers app resize_limits ;
 SubInclude HAIKU_TOP src tests servers app scrollbar ;
 SubInclude HAIKU_TOP src tests servers app scrolling ;
