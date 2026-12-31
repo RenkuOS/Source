@@ -351,33 +351,27 @@ add_to_vcache(mount* vol, ino_t vnid, ino_t loc)
 }
 
 
-static status_t
-_update_loc_in_vcache_(mount* vol, ino_t vnid, ino_t loc)
+/*! Move an entry to another location. This cannot fail: it does not allocate a new entry.
+*/
+static void
+_update_loc_in_vcache_(mount* vol, vcache_entry* entry, ino_t loc)
 {
-	status_t result;
-	bool constructed;
-	result = vcache_get_constructed(vol, vnid, &constructed);
-	if (result != B_OK)
-		return result;
-#if DEBUG
-	struct vnode *node;
-	result = vcache_get_node(vol, vnid, &node);
-	if (result != B_OK)
-		return result;
-#endif // DEBUG
+	vcache_entry** link = &vol->vcache.by_loc[hash(entry->loc)];
+	while (*link != NULL && *link != entry)
+		link = &(*link)->next_loc;
+	ASSERT(*link == entry);
+	if (*link != NULL)
+		*link = entry->next_loc;
 
-	result = _remove_from_vcache_(vol, vnid);
-	if (result == 0) {
-		result = _add_to_vcache_(vol, vnid, loc);
-		if (result == B_OK && constructed == true)
-			result = vcache_set_constructed(vol, vnid);
-#if DEBUG
-		if (result == B_OK)
-			result = vcache_set_node(vol, vnid, node);
-#endif // DEBUG
-	}
+	entry->loc = loc;
 
-	return result;
+	// the lists are sorted by location
+	link = &vol->vcache.by_loc[hash(loc)];
+	while (*link != NULL && (*link)->loc < loc)
+		link = &(*link)->next_loc;
+	ASSERT(*link == NULL || (*link)->loc != loc);
+	entry->next_loc = *link;
+	*link = entry;
 }
 
 
@@ -442,7 +436,7 @@ vcache_set_entry(mount* vol, ino_t vnid, ino_t loc)
 	e = _find_vnid_in_vcache_(vol, vnid);
 
 	if (e)
-		result = _update_loc_in_vcache_(vol, vnid, loc);
+		_update_loc_in_vcache_(vol, e, loc);
 	else
 		result = _add_to_vcache_(vol,vnid,loc);
 

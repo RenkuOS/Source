@@ -735,6 +735,31 @@ dosfs_read_vnode(fs_volume* volume, ino_t id, fs_vnode* vnode, int* _type, uint3
 }
 
 
+/*! Set up the file cache and the file map of a regular file. The VFS must know the node already.
+	If this fails, the node has neither of them.
+*/
+static status_t
+create_file_cache(vnode* bsdNode)
+{
+	denode* fatNode = reinterpret_cast<denode*>(bsdNode->v_data);
+	const dev_t device = fatNode->de_pmp->pm_dev->si_id;
+
+	// The map comes first: the VFS keeps its own reference to a cache once it is created.
+	bsdNode->v_file_map = file_map_create(device, fatNode->de_inode, fatNode->de_FileSize);
+	if (bsdNode->v_file_map == NULL)
+		return B_NO_MEMORY;
+
+	bsdNode->v_cache = file_cache_create(device, fatNode->de_inode, fatNode->de_FileSize);
+	if (bsdNode->v_cache == NULL) {
+		file_map_delete(bsdNode->v_file_map);
+		bsdNode->v_file_map = NULL;
+		return B_NO_MEMORY;
+	}
+
+	return B_OK;
+}
+
+
 /*! Can be used internally by the FS to generate a private node.
 
  */
@@ -761,19 +786,19 @@ _dosfs_read_vnode(mount* bsdVolume, const ino_t id, vnode** newNode, bool create
 
 	vnode* bsdNode = fatNode->de_vnode;
 	if (bsdNode->v_type == VREG) {
-		if (createFileCache) {
-			bsdNode->v_cache
-				= file_cache_create(fatVolume->pm_dev->si_id, fatNode->de_inode, fatNode->de_FileSize);
-			bsdNode->v_file_map
-				= file_map_create(fatVolume->pm_dev->si_id, fatNode->de_inode, fatNode->de_FileSize);
-		}
+		if (createFileCache)
+			status = create_file_cache(bsdNode);
 	}
 
 	bsdNode->v_state = VSTATE_CONSTRUCTED;
 
-	status = vcache_set_constructed(bsdVolume, fatNode->de_inode);
+	if (status == B_OK)
+		status = vcache_set_constructed(bsdVolume, fatNode->de_inode);
 	if (status != B_OK) {
+		file_cache_delete(bsdNode->v_cache);
+		file_map_delete(bsdNode->v_file_map);
 		free(fatNode);
+		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
 		free(bsdNode);
 		return status;
 	}
@@ -2293,21 +2318,31 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 	u_long newCluster;
 	status = B_FROM_POSIX_ERROR(
 		pcbmap(fatDir, de_cluster(fatVolume, fndoffset), NULL, &newCluster, NULL));
-	if (status != B_OK)
+	if (status != B_OK) {
+		fatDir->de_fndoffset = fndoffset;
+		removede(fatDir, &newDirentry);
 		RETURN_ERROR(status);
+	}
 	uint32 newOffset = fndoffset;
 	if (newCluster != MSDOSFSROOT)
 		newOffset = fndoffset % fatVolume->pm_bpcluster;
 	ino_t inode = DETOI(fatVolume, newCluster, newOffset);
 	status = assign_inode(bsdVolume, &inode);
-	if (status != B_OK)
+	if (status != B_OK) {
+		fatDir->de_fndoffset = fndoffset;
+		removede(fatDir, &newDirentry);
 		RETURN_ERROR(status);
+	}
 
 	// set up the actual node
 	vnode* bsdNode;
 	status = _dosfs_read_vnode(bsdVolume, inode, &bsdNode, false);
-	if (status != B_OK)
+	if (status != B_OK) {
+		remove_from_vcache(bsdVolume, inode);
+		fatDir->de_fndoffset = fndoffset;
+		removede(fatDir, &newDirentry);
 		RETURN_ERROR(status);
+	}
 
 	// parent ino is not accessible in _dosfs_read_vnode
 	bsdNode->v_parent = fatDir->de_inode;
@@ -2330,13 +2365,30 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 	*_cookie = cookie;
 
 	status = publish_vnode(volume, inode, bsdNode, &gFATVnodeOps, nodeType, 0);
+	if (status != B_OK) {
+		remove_from_vcache(bsdVolume, inode);
+		free(fatNode);
+		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		free(bsdNode);
+		fatDir->de_fndoffset = fndoffset;
+		removede(fatDir, &newDirentry);
+		RETURN_ERROR(status);
+	}
 
 	// This is usually done in _dosfs_read_vnode. However, the node wasn't published yet,
 	// so it would not have worked there.
-	bsdNode->v_cache
-		= file_cache_create(fatVolume->pm_dev->si_id, fatNode->de_inode, fatNode->de_FileSize);
-	bsdNode->v_file_map
-		= file_map_create(fatVolume->pm_dev->si_id, fatNode->de_inode, fatNode->de_FileSize);
+	status = create_file_cache(bsdNode);
+	if (status != B_OK) {
+		// Remove the new file again, like dosfs_unlink() does. Remove the node even if the
+		// entry cannot be removed (the empty file then stays on the disk): a node of a regular
+		// file must not stay in memory without a file cache.
+		fatDir->de_fndoffset = fndoffset;
+		removede(fatDir, fatNode);
+		vcache_set_entry(bsdVolume, inode, generate_unique_vnid(bsdVolume));
+		remove_vnode(volume, inode);
+		put_vnode(volume, inode);
+		RETURN_ERROR(status);
+	}
 
 	ASSERT(static_cast<ino_t>(fatNode->de_inode) == inode);
 	*_newVnodeID = fatNode->de_inode;
