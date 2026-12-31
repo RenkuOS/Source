@@ -701,14 +701,41 @@ ATADevice::ExecuteReadWrite(ATARequest *request, uint64 address,
 			}
 		}
 	} else {
-		if (fChannel->Wait(ATA_STATUS_DATA_REQUEST, 0, ATA_CHECK_ERROR_BIT
-				| ATA_CHECK_DEVICE_FAULT, request->Timeout()) != B_OK) {
+		result = fChannel->Wait(ATA_STATUS_DATA_REQUEST, 0, ATA_CHECK_ERROR_BIT
+			| ATA_CHECK_DEVICE_FAULT, request->Timeout());
+		if (result == B_TIMED_OUT) {
 			TRACE_ERROR("timeout waiting for device to request data\n");
 			request->SetStatus(SCSI_CMD_TIMEOUT);
 			return B_TIMED_OUT;
 		}
 
-		if (fChannel->ExecutePIOTransfer(request) != B_OK) {
+		if (result == B_OK)
+			result = fChannel->ExecutePIOTransfer(request);
+
+		if (result != B_OK) {
+			uint8 status = fChannel->AltStatus();
+			if ((status & ATA_STATUS_BUSY) == 0 && (status
+					& (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0) {
+				// the device ended the command, let its registers tell why
+				result = fChannel->FinishRequest(request,
+					ATA_DEVICE_READY_REQUIRED | ATA_CHECK_DEVICE_FAULT,
+					ATA_ERROR_ALL);
+
+				if (!request->IsWrite()
+					&& (status & ATA_STATUS_DATA_REQUEST) != 0) {
+					// The device still offers the failed sector, and
+					// WaitForIdle() would fail for the next command. Discard
+					// the data, now that the registers have been read.
+					uint8 buffer[32];
+					for (uint32 left = fBlockSize; left > 0;) {
+						const uint32 size = min_c(left, sizeof(buffer));
+						fChannel->ReadPIO(buffer, size);
+						left -= size;
+					}
+				}
+				return result;
+			}
+
 			TRACE_ERROR("executing pio transfer failed\n");
 			request->SetStatus(SCSI_SEQUENCE_FAIL);
 		}

@@ -44,6 +44,7 @@
 #include <PopUpMenu.h>
 #include <Roster.h>
 #include <Screen.h>
+#include <Slider.h>
 #include <SpaceLayoutItem.h>
 #include <Spinner.h>
 #include <String.h>
@@ -76,6 +77,10 @@
 
 
 const char* kBackgroundsSignature = "application/x-vnd.Haiku-Backgrounds";
+
+// The scale slider counts in 5% steps: 20 = 100%, 60 = 300%
+static const int32 kScaleStep = 5;
+
 
 // list of officially supported colour spaces
 static const struct {
@@ -269,6 +274,21 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 		fBrightnessSlider->Hide();
 		fOriginalBrightness = -1;
 	}
+
+	// user interface scale, applied when the slider is let go, to the
+	// workspaces the menu at the top right names
+	fOriginalSystemScale = BPrivate::get_workspace_ui_scale(-1);
+	for (int32 i = 0; i < kMaxWorkspaces; i++)
+		fOriginalWorkspaceScales[i] = BPrivate::get_workspace_ui_scale(i);
+	fScaleChanged = false;
+	fScaleSlider = new BSlider("scale", NULL, new BMessage(SLIDER_SCALE_MSG),
+		100 / kScaleStep, 300 / kScaleStep, B_HORIZONTAL);
+	fScaleSlider->SetModificationMessage(
+		new BMessage(SLIDER_SCALE_MODIFIED_MSG));
+	fScaleSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
+	fScaleSlider->SetHashMarkCount(5);
+	fScaleSlider->SetLimitLabels("100%", "300%");
+	_UpdateScaleSlider();
 
 	// box on the left below the screen box with workspaces
 
@@ -614,14 +634,15 @@ ScreenWindow::ScreenWindow(ScreenSettings* settings)
 			.Add(fRefreshField->CreateMenuBarLayoutItem(), 1, 2)
 			.Add(fRotationField->CreateLabelLayoutItem(), 0, 3)
 			.Add(fRotationField->CreateMenuBarLayoutItem(), 1, 3)
-			.Add(fCombineField->CreateLabelLayoutItem(), 0, 4)
-			.Add(fCombineField->CreateMenuBarLayoutItem(), 1, 4)
-			.Add(fSwapDisplaysField->CreateLabelLayoutItem(), 0, 5)
-			.Add(fSwapDisplaysField->CreateMenuBarLayoutItem(), 1, 5)
-			.Add(fUseLaptopPanelField->CreateLabelLayoutItem(), 0, 6)
-			.Add(fUseLaptopPanelField->CreateMenuBarLayoutItem(), 1, 6)
-			.Add(fTVStandardField->CreateLabelLayoutItem(), 0, 7)
-			.Add(fTVStandardField->CreateMenuBarLayoutItem(), 1, 7)
+			.Add(fScaleSlider, 0, 4, 2)
+			.Add(fCombineField->CreateLabelLayoutItem(), 0, 5)
+			.Add(fCombineField->CreateMenuBarLayoutItem(), 1, 5)
+			.Add(fSwapDisplaysField->CreateLabelLayoutItem(), 0, 6)
+			.Add(fSwapDisplaysField->CreateMenuBarLayoutItem(), 1, 6)
+			.Add(fUseLaptopPanelField->CreateLabelLayoutItem(), 0, 7)
+			.Add(fUseLaptopPanelField->CreateMenuBarLayoutItem(), 1, 7)
+			.Add(fTVStandardField->CreateLabelLayoutItem(), 0, 8)
+			.Add(fTVStandardField->CreateMenuBarLayoutItem(), 1, 8)
 		.End();
 
 	// TODO: we don't support getting the screen's preferred settings
@@ -1194,6 +1215,9 @@ ScreenWindow::ScreenChanged(BRect frame, color_space mode)
 void
 ScreenWindow::WorkspaceActivated(int32 workspace, bool state)
 {
+	if (state)
+		_UpdateScaleSlider();
+
 	if (fScreenMode.GetOriginalMode(fOriginal, workspace) == B_OK) {
 		_UpdateActiveMode(workspace);
 
@@ -1208,6 +1232,7 @@ ScreenWindow::MessageReceived(BMessage* message)
 {
 	switch (message->what) {
 		case WORKSPACE_CHECK_MSG:
+			_UpdateScaleSlider();
 			_CheckApplyEnabled();
 			break;
 
@@ -1416,6 +1441,26 @@ ScreenWindow::MessageReceived(BMessage* message)
 			screen.SetBrightness(fOriginalBrightness);
 			fBrightnessSlider->SetValue(fOriginalBrightness * 255);
 
+			if (fScaleChanged) {
+				// The system's scale clears the workspaces' own, so it goes
+				// first, and only if it changed: each change re-lays out
+				// every application.
+				const bool system = BPrivate::get_workspace_ui_scale(-1)
+					!= fOriginalSystemScale;
+				if (system)
+					BPrivate::set_workspace_ui_scale(-1, fOriginalSystemScale);
+				for (int32 i = 0; i < kMaxWorkspaces; i++) {
+					if ((system && fOriginalWorkspaceScales[i] > 0.0f)
+						|| (!system && BPrivate::get_workspace_ui_scale(i)
+							!= fOriginalWorkspaceScales[i])) {
+						BPrivate::set_workspace_ui_scale(i,
+							fOriginalWorkspaceScales[i]);
+					}
+				}
+				fScaleChanged = false;
+			}
+			_UpdateScaleSlider();
+
 			_UpdateActiveMode();
 			break;
 		}
@@ -1453,6 +1498,24 @@ ScreenWindow::MessageReceived(BMessage* message)
 			_CheckApplyEnabled();
 			break;
 		}
+
+		case SLIDER_SCALE_MODIFIED_MSG:
+			_UpdateScaleLabel();
+			break;
+
+		case SLIDER_SCALE_MSG:
+			_UpdateScaleLabel();
+			BPrivate::set_workspace_ui_scale(_ScaleWorkspace(),
+				fScaleSlider->Value() * kScaleStep / 100.0f);
+			fScaleChanged = true;
+			_CheckApplyEnabled();
+			break;
+
+		case B_FONTS_UPDATED:
+			// the scale may have been changed elsewhere
+			_UpdateScaleSlider();
+			BWindow::MessageReceived(message);
+			break;
 
 		default:
 			BWindow::MessageReceived(message);
@@ -1540,7 +1603,46 @@ ScreenWindow::_CheckApplyEnabled()
 	fRevertButton->SetEnabled(columns != fOriginalWorkspacesColumns
 		|| rows != fOriginalWorkspacesRows
 		|| brightness != fOriginalBrightness
+		|| fScaleChanged
 		|| fSelected != fOriginal);
+}
+
+
+//!	The workspace the scale slider sets, or -1 for all of them.
+int32
+ScreenWindow::_ScaleWorkspace() const
+{
+	return fAllWorkspacesItem->IsMarked() ? -1 : current_workspace();
+}
+
+
+/*!	Shows the scale of the workspaces the menu names, as app_server has it:
+	a request made here has been handled before this one is answered.
+*/
+void
+ScreenWindow::_UpdateScaleSlider()
+{
+	const int32 workspace = _ScaleWorkspace();
+	float scale = BPrivate::get_workspace_ui_scale(workspace);
+	if (scale <= 0.0f)
+		scale = BPrivate::get_workspace_ui_scale(-1);
+
+	fScaleSlider->SetValue((int32)roundf(scale * 100 / kScaleStep));
+	_UpdateScaleLabel();
+	fScaleSlider->SetToolTip(workspace < 0
+		? B_TRANSLATE("Applies at once, to all workspaces")
+		: B_TRANSLATE("Applies at once, to this workspace only"));
+}
+
+
+void
+ScreenWindow::_UpdateScaleLabel()
+{
+	BString value;
+	value << fScaleSlider->Value() * kScaleStep;
+	BString label(B_TRANSLATE("Scale: %value%%"));
+	label.ReplaceFirst("%value%", value);
+	fScaleSlider->SetLabel(label);
 }
 
 

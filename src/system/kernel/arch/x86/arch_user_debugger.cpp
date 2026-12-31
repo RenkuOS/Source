@@ -1336,8 +1336,18 @@ x86_handle_debug_exception(iframe* frame)
 
 			if (watchpoint)
 				user_debug_watchpoint_hit();
-			else
-				user_debug_breakpoint_hit(false);
+			else if (user_debug_breakpoint_hit(false) != B_OK) {
+				// disable_debugger() prevents installing a debugger. Deliver
+				// SIGTRAP instead of returning to userland and hitting the
+				// breakpoint again.
+#ifdef __x86_64__
+				send_trap_signal(thread, frame, TRAP_BRKPT,
+					dr6 & X86_DR6_BREAKPOINT_MASK);
+#else
+				Signal signal(SIGTRAP, TRAP_BRKPT, B_OK, thread->team->id);
+				send_signal_to_thread_forced(thread, signal);
+#endif
+			}
 		} else {
 			panic("hit kernel %spoint: dr6: 0x%lx, dr7: 0x%lx",
 				watchpoint ? "watch" : "break", dr6, dr7);
@@ -1461,7 +1471,24 @@ x86_handle_breakpoint_exception(iframe* frame)
 
 	enable_interrupts();
 
-	user_debug_breakpoint_hit(true);
+	if (user_debug_breakpoint_hit(true) != B_OK) {
+		// No debugger could be installed, for example after
+		// disable_debugger(1). Linux delivers SIGTRAP with the default
+		// action (terminate) in that case. Returning here would resume
+		// at the int3 and hang.
+#ifdef __x86_64__
+		// The debugger path rewound IP; the signal reports the address
+		// after the int3, matching the handler path above.
+		frame->ip++;
+		send_trap_signal(thread_get_current_thread(), frame, TRAP_BRKPT, 0);
+#else
+		frame->ip++;
+		Thread* thread = thread_get_current_thread();
+		Signal signal(SIGTRAP, TRAP_BRKPT, B_OK, thread->team->id);
+		signal.SetAddress((void*)frame->ip);
+		send_signal_to_thread_forced(thread, signal);
+#endif
+	}
 }
 
 

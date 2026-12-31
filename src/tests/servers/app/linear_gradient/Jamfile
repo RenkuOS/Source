@@ -1,0 +1,12 @@
+SubDir HAIKU_TOP src tests servers app linear_gradient ;
+
+SubDirHdrs $(HAIKU_TOP) src servers app drawing Painter ;
+UseLibraryHeaders agg ;
+
+SimpleTest LinearGradientSpanTest :
+	LinearGradientSpanTest.cpp
+	: libagg.a [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
+
+SimpleTest GradientHashTest :
+	GradientHashTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;

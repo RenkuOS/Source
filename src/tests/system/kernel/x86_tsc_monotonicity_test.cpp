@@ -5,6 +5,8 @@
 
 // Checks that the TSC, system_time() and CLOCK_MONOTONIC don't go backwards
 // within a thread or when threads on different CPUs read them in turn.
+// Each thread is pinned to one CPU. Without an invariant TSC the kernel
+// resets the TSCs, so the check is skipped then.
 // Usage: x86_tsc_monotonicity_test [seconds] [threads]
 
 #include <errno.h>
@@ -13,6 +15,10 @@
 #include <time.h>
 
 #include <OS.h>
+
+
+extern "C" status_t _kern_set_thread_affinity(thread_id id, const void* mask,
+	size_t size);
 
 
 static const int32 kMaxThreads = 64;
@@ -36,21 +42,48 @@ static uint64 sMonotonicBackwards;
 
 struct Worker {
 	int32 index;
+	uint32 cpu;
 	uint64 reads;
 	uint64 backwards;
 };
 
 
-static uint64
-read_tsc(uint32* _cpu)
+static void
+cpuid(uint32 eax, uint32& _eax, uint32& _ebx, uint32& _ecx, uint32& _edx)
 {
-	uint32 low, high;
+#ifdef __i386__
+	// %ebx is the PIC register.
+	asm volatile("xchgl %%ebx, %%esi; cpuid; xchgl %%ebx, %%esi"
+		: "=a"(_eax), "=S"(_ebx), "=c"(_ecx), "=d"(_edx)
+		: "a"(eax), "c"(0));
+#else
+	asm volatile("cpuid" : "=a"(_eax), "=b"(_ebx), "=c"(_ecx), "=d"(_edx)
+		: "a"(eax), "c"(0));
+#endif
+}
+
+
+static bool
+has_invariant_tsc()
+{
+	uint32 a, b, c, d;
+	cpuid(0x80000000, a, b, c, d);
+	if (a < 0x80000007)
+		return false;
+	cpuid(0x80000007, a, b, c, d);
+	return (d & (1U << 8)) != 0;
+}
+
+
+static uint64
+read_tsc()
+{
+	uint32 low, high, aux;
 	if (sHasRDTSCP) {
-		asm volatile("rdtscp" : "=a"(low), "=d"(high), "=c"(*_cpu)
+		asm volatile("rdtscp" : "=a"(low), "=d"(high), "=c"(aux)
 			: : "memory");
 	} else {
-		*_cpu = 0xffffffff;
-		// x86_64 always supports SSE2.
+		// x86_64 always supports SSE2, and so do CPUs with an invariant TSC.
 		asm volatile("mfence; lfence; rdtsc" : "=a"(low), "=d"(high)
 			: : "memory");
 	}
@@ -83,10 +116,11 @@ worker(void* data)
 				return B_OK;
 			__asm__ __volatile__("pause");
 		}
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 
-		uint32 cpu;
-		uint64 tsc = read_tsc(&cpu);
+		// The thread is pinned to state->cpu. RDTSCP's TSC_AUX can't be used
+		// for this: the kernel writes the CPU number there only on x86_64.
+		uint32 cpu = state->cpu;
+		uint64 tsc = read_tsc();
 		bigtime_t now = system_time();
 		int64 monotonic = monotonic_time();
 
@@ -97,7 +131,7 @@ worker(void* data)
 				sTimeBackwards++;
 			if (monotonic < sPreviousMonotonic)
 				sMonotonicBackwards++;
-			if (sHasRDTSCP && cpu != sPreviousCPU)
+			if (cpu != sPreviousCPU)
 				sCrossCPU++;
 		}
 		sHavePrevious = true;
@@ -153,14 +187,15 @@ main(int argc, char** argv)
 		return 2;
 	}
 
-	uint32 a, b, c, d;
-	asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-		: "a"(0x80000000), "c"(0));
-	if (a >= 0x80000001) {
-		asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
-			: "a"(0x80000001), "c"(0));
-		sHasRDTSCP = (d & (1U << 27)) != 0;
+	if (!has_invariant_tsc()) {
+		printf("x86_tsc_monotonicity_test: SKIPPED: the CPU has no invariant "
+			"TSC, so the kernel resets the TSCs\n");
+		return 0;
 	}
+
+	uint32 a, b, c, d;
+	cpuid(0x80000001, a, b, c, d);
+	sHasRDTSCP = (d & (1U << 27)) != 0;
 
 	Worker states[kMaxThreads] = {};
 	sThreadCount = count;
@@ -169,10 +204,21 @@ main(int argc, char** argv)
 	bool failed = false;
 	for (; started < count; started++) {
 		states[started].index = started;
+		states[started].cpu = started % info.cpu_count;
 		threads[started] = spawn_thread(worker, "tsc test", B_NORMAL_PRIORITY,
 			&states[started]);
 		if (threads[started] < 0) {
 			fprintf(stderr, "Could not create test thread %d\n", started);
+			failed = true;
+			break;
+		}
+		uint32 mask[8] = {};
+		mask[states[started].cpu / 32] = 1U << (states[started].cpu % 32);
+		if (_kern_set_thread_affinity(threads[started], mask, sizeof(mask))
+				!= B_OK) {
+			fprintf(stderr, "Could not pin test thread %d to CPU %" B_PRIu32
+				"\n", started, states[started].cpu);
+			kill_thread(threads[started]);
 			failed = true;
 			break;
 		}
@@ -210,7 +256,7 @@ main(int argc, char** argv)
 		|| sMonotonicBackwards != 0 || threadBackwards != 0) {
 		failed = true;
 	}
-	if (sHasRDTSCP && info.cpu_count > 1 && count > 1 && sCrossCPU == 0) {
+	if (info.cpu_count > 1 && count > 1 && sCrossCPU == 0) {
 		fprintf(stderr, "No transitions between CPUs were observed\n");
 		failed = true;
 	}

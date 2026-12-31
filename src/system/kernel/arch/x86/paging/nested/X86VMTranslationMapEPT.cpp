@@ -39,7 +39,10 @@
 
 X86VMTranslationMapEPT::X86VMTranslationMapEPT()
 	:
-	fPagingStructures(NULL)
+	fPagingStructures(NULL),
+	fFlushCallback(NULL),
+	fFlushCallbackArg(NULL),
+	fHasADBits(false)
 {
 }
 
@@ -146,6 +149,18 @@ X86VMTranslationMapEPT::Init()
 
 	// Initialize the paging structures.
 	fPagingStructures->Init(virtualPMLTop, physicalPMLTop);
+
+	fHasADBits = false;
+	if (x86_check_feature(IA32_FEATURE_EXT_VMX, FEATURE_EXT)) {
+		uint64 procBasedCtls = x86_read_msr(0x0482);
+		if ((procBasedCtls & (1ULL << 63)) != 0) {
+			uint64 procBasedCtls2 = x86_read_msr(0x048b);
+			if ((procBasedCtls2 & (1ULL << 33)) != 0) {
+				uint64 eptVpidCap = x86_read_msr(0x048c);
+				fHasADBits = (eptVpidCap & (1ULL << 21)) != 0;
+			}
+		}
+	}
 
 	return B_OK;
 }
@@ -267,10 +282,13 @@ X86VMTranslationMapEPT::UnmapPage(VMArea* area, addr_t address,
 
 	fMapCount--;
 
-	if ((oldEntry & EPT_PTE_ACCESSED) != 0) {
+	bool accessed = !fHasADBits || (oldEntry & EPT_PTE_ACCESSED) != 0;
+	bool modified = !fHasADBits || (oldEntry & EPT_PTE_DIRTY) != 0;
+
+	if (accessed) {
 		// Note, that we only need to invalidate the address, if the
-		// accessed flags was set, since only then the entry could have been
-		// in any TLB.
+		// accessed flag was set (or if EPT A/D bits are unsupported), since
+		// otherwise the entry could not have been in any TLB.
 		if (!deletingAddressSpace)
 			InvalidatePage(address);
 
@@ -296,13 +314,12 @@ X86VMTranslationMapEPT::UnmapPage(VMArea* area, addr_t address,
 			// PageUnmapped() will unlock for us
 
 		PageUnmapped(area, (oldEntry & EPT_PTE_ADDRESS_MASK) / B_PAGE_SIZE,
-			(oldEntry & EPT_PTE_ACCESSED) != 0,
-			(oldEntry & EPT_PTE_DIRTY) != 0, updatePageQueue);
+			accessed, modified, updatePageQueue);
 	} else {
 		uint32 flags = PAGE_PRESENT;
-		if ((oldEntry & EPT_PTE_ACCESSED) != 0)
+		if (accessed)
 			flags |= PAGE_ACCESSED;
-		if ((oldEntry & EPT_PTE_DIRTY) != 0)
+		if (modified)
 			flags |= PAGE_MODIFIED;
 		*_flags = flags;
 	}
@@ -349,19 +366,20 @@ X86VMTranslationMapEPT::UnmapPages(VMArea* area, addr_t base, size_t size,
 
 			fMapCount--;
 
-			if ((oldEntry & EPT_PTE_ACCESSED) != 0) {
+			bool accessed = !fHasADBits || (oldEntry & EPT_PTE_ACCESSED) != 0;
+			bool modified = !fHasADBits || (oldEntry & EPT_PTE_DIRTY) != 0;
+
+			if (accessed) {
 				// Note, that we only need to invalidate the address, if the
-				// accessed flags was set, since only then the entry could have
-				// been in any TLB.
+				// accessed flag was set (or if EPT A/D bits are unsupported),
+				// since otherwise the entry could not have been in any TLB.
 				if (!deletingAddressSpace)
 					InvalidatePage(start);
 			}
 
 			if (area->cache_type != CACHE_TYPE_DEVICE) {
 				page_num_t page = (oldEntry & EPT_PTE_ADDRESS_MASK) / B_PAGE_SIZE;
-				PageUnmapped(area, page,
-					(oldEntry & EPT_PTE_ACCESSED) != 0,
-					(oldEntry & EPT_PTE_DIRTY) != 0,
+				PageUnmapped(area, page, accessed, modified,
 					updatePageQueue, &queue);
 			}
 		}
@@ -410,12 +428,17 @@ X86VMTranslationMapEPT::Query(addr_t virtualAddress,
 	entry = virtualPageTable[VADDR_TO_PTE(virtualAddress)];
 	*_physicalAddress = entry & EPT_PTE_ADDRESS_MASK;
 
+	bool accessed = (entry & EPT_PTE_ACCESSED) != 0
+		|| (!fHasADBits && (entry & EPT_PTE_PRESENT) != 0);
+	bool modified = (entry & EPT_PTE_DIRTY) != 0
+		|| (!fHasADBits && (entry & EPT_PTE_PRESENT) != 0);
+
 	// Translate the page state flags.
 	*_flags |= ((entry & EPT_PTE_WRITABLE) != 0 ? B_WRITE_AREA : 0)
 		| B_READ_AREA
 		| ((entry & EPT_PTE_EXECUTABLE) != 0 ? B_EXECUTE_AREA : 0)
-		| ((entry & EPT_PTE_DIRTY) != 0 ? PAGE_MODIFIED : 0)
-		| ((entry & EPT_PTE_ACCESSED) != 0 ? PAGE_ACCESSED : 0)
+		| (modified ? PAGE_MODIFIED : 0)
+		| (accessed ? PAGE_ACCESSED : 0)
 		| ((entry & EPT_PTE_PRESENT) != 0 ? PAGE_PRESENT : 0);
 
 	TRACE("X86VMTranslationMapEPT::Query(%#" B_PRIxADDR ") -> %#"
@@ -546,6 +569,8 @@ X86VMTranslationMapEPT::ClearAccessedAndModified(VMArea* area, addr_t address,
 	TRACE("X86VMTranslationMapEPT::ClearAccessedAndModified(%#" B_PRIxADDR
 		")\n", address);
 
+	_modified = false;
+
 	RecursiveLocker locker(fLock);
 	ThreadCPUPinner pinner(thread_get_current_thread());
 
@@ -565,14 +590,14 @@ X86VMTranslationMapEPT::ClearAccessedAndModified(VMArea* area, addr_t address,
 				return false;
 			}
 
-			if (oldEntry & EPT_PTE_ACCESSED) {
+			if (fHasADBits && (oldEntry & EPT_PTE_ACCESSED) != 0) {
 				// page was accessed -- just clear the flags
 				oldEntry = X86PagingMethodEPT::ClearTableEntryFlags(entry,
 					EPT_PTE_ACCESSED | EPT_PTE_DIRTY);
 				break;
 			}
 
-			// page hasn't been accessed -- unmap it
+			// page hasn't been accessed (or A/D bits unsupported) -- unmap it
 			if (X86PagingMethodEPT::TestAndSetTableEntry(entry, 0, oldEntry)
 					== oldEntry) {
 				break;
@@ -583,13 +608,15 @@ X86VMTranslationMapEPT::ClearAccessedAndModified(VMArea* area, addr_t address,
 	} else {
 		oldEntry = X86PagingMethodEPT::ClearTableEntryFlags(entry,
 			EPT_PTE_ACCESSED | EPT_PTE_DIRTY);
+		if ((oldEntry & EPT_PTE_PRESENT) == 0)
+			return false;
 	}
 
 	pinner.Unlock();
 
-	_modified = (oldEntry & EPT_PTE_DIRTY) != 0;
+	_modified = !fHasADBits || (oldEntry & EPT_PTE_DIRTY) != 0;
 
-	if ((oldEntry & EPT_PTE_ACCESSED) != 0) {
+	if (fHasADBits && (oldEntry & EPT_PTE_ACCESSED) != 0) {
 		// Note, that we only need to invalidate the address, if the
 		// accessed flags was set, since only then the entry could have been
 		// in any TLB.
@@ -601,6 +628,13 @@ X86VMTranslationMapEPT::ClearAccessedAndModified(VMArea* area, addr_t address,
 
 	if (!unmapIfUnaccessed)
 		return false;
+
+	if (!fHasADBits) {
+		// Without hardware EPT A/D bits, a present PTE may be cached in the
+		// TLB even with EPT_PTE_ACCESSED clear.
+		InvalidatePage(address);
+		Flush();
+	}
 
 	// We have unmapped the address. Do the "high level" stuff.
 

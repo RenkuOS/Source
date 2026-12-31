@@ -146,8 +146,11 @@ public:
 			// What the client is drawing again in an update right now. Until
 			// it is done, the compositor keeps what the screen showed there,
 			// rather than the background the update started with. Empty when
-			// there is no update, or it has taken too long.
-			void				GetUpdatingRegion(BRegion* region);
+			// there is no update, or it has taken too long, or, with maxHeld,
+			// the window was held that long in updates one after the other,
+			// in frames one after the other up to frame.
+			void				GetUpdatingRegion(BRegion* region,
+									bigtime_t maxHeld = 0, uint32 frame = 0);
 			// Called by the compositor after each frame.
 			void				FramePresented(uint32 frame);
 			// When compositing, clicks go through what is cut off at a corner,
@@ -545,6 +548,10 @@ private:
 			BLocker				fUpdatingLock;
 			BRegion				fUpdatingRegion;
 			bigtime_t			fUpdatingSince;
+			// since when it is held in one update after the other, or 0, and
+			// the frame it was last held in
+			bigtime_t			fHeldSince;
+			uint32				fHeldFrame;
 			// The background drawn to newly exposed parts, which has to
 			// reach the screen at once.
 			BRegion				fExposedRegion;

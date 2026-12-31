@@ -126,6 +126,17 @@ BLooper::~BLooper()
 
 	// In case the looper thread calls Quit() fLastMessage is not deleted.
 	if (fLastMessage) {
+		// If it was a synchronous B_QUIT_REQUESTED, the looper quit because
+		// of it, and Quit() never returned to _QuitRequested() to reply.
+		// Reply here, so that the sender learns that the looper quit, and
+		// only once it is (nearly) gone.
+		if (fLastMessage->what == B_QUIT_REQUESTED
+			&& fLastMessage->IsSourceWaiting()) {
+			BMessage reply(B_REPLY);
+			reply.AddBool("result", true);
+			reply.AddInt32("thread", fThread);
+			fLastMessage->SendReply(&reply);
+		}
 		delete fLastMessage;
 		fLastMessage = NULL;
 	}

@@ -366,6 +366,21 @@ static spinlock sToBeFreedVnodesLock;
 static int32 sFreeUnusedVnodes;
 static ConditionVariable sVnodeUndertakerCondition;
 
+// Work the low resource manager hands to the unused vnode freer
+static ConditionVariable sFreeVnodesRequestCondition;
+static ConditionVariable sFreeVnodesDoneCondition;
+static int32 sFreeVnodesLevel;
+static int32 sFreeVnodesRequests;
+	// only written by the low resource manager, after sFreeVnodesLevel
+static int32 sFreeVnodesDone;
+	// the last request that was finished
+static int32 sFreedVnodesCount;
+	// vnodes the freer has gone through
+
+// The low resource manager stops waiting for the freer when it has not gone
+// through a single vnode for that long, or up to twice as long.
+static const bigtime_t kFreeVnodeTimeout = 5000000;
+
 #define MOUNTS_HASH_TABLE_SIZE 16
 static MountTable* sMountsTable;
 static dev_t sNextMountID = 1;
@@ -1399,7 +1414,7 @@ put_vnode(struct vnode* vnode)
 
 
 static void
-free_unused_vnodes(int32 level)
+free_unused_vnodes(int32 level, int32* _count = NULL)
 {
 	unused_vnodes_check_started();
 
@@ -1478,6 +1493,8 @@ free_unused_vnodes(int32 level)
 
 		dec_vnode_ref_count(vnode, true, false);
 			// this should free the vnode when it's still unused
+		if (_count != NULL)
+			atomic_add(_count, 1);
 	}
 
 	unused_vnodes_check_done();
@@ -1625,12 +1642,75 @@ free_unused_vnodes()
 }
 
 
+/*!	Frees unused vnodes for the low resource manager. Freeing one calls into
+	its file system, which can wait for a thread that waits for memory itself.
+	The low resource manager must not get stuck there, as nothing would call
+	the other handlers and the OOM killer anymore.
+*/
+static status_t
+unused_vnode_freer(void* /*data*/)
+{
+	int32 done = 0;
+	while (true) {
+		{
+			ConditionVariableEntry entry;
+			sFreeVnodesRequestCondition.Add(&entry);
+			if (atomic_get(&sFreeVnodesRequests) == done)
+				entry.Wait();
+		}
+
+		const int32 request = atomic_get(&sFreeVnodesRequests);
+		if (request == done)
+			continue;
+
+		free_unused_vnodes(atomic_get(&sFreeVnodesLevel), &sFreedVnodesCount);
+
+		done = request;
+		atomic_set(&sFreeVnodesDone, done);
+		sFreeVnodesDoneCondition.NotifyAll();
+	}
+	return B_OK;
+}
+
+
+/*!	Has the unused vnode freer do the work, and waits for it as long as it
+	gets anywhere. Only the low resource manager calls this.
+*/
 static void
 vnode_low_resource_handler(void* /*data*/, uint32 resources, int32 level)
 {
 	TRACE(("vnode_low_resource_handler(level = %" B_PRId32 ")\n", level));
 
-	free_unused_vnodes(level);
+	static int32 sStuckCount = 0;
+
+	int32 count = atomic_get(&sFreedVnodesCount);
+	if (atomic_get(&sFreeVnodesDone) != sFreeVnodesRequests
+		&& count == sStuckCount) {
+		// still at the vnode we gave up on last time
+		return;
+	}
+
+	atomic_set(&sFreeVnodesLevel, level);
+	const int32 request = atomic_add(&sFreeVnodesRequests, 1) + 1;
+	sFreeVnodesRequestCondition.NotifyAll();
+
+	while (true) {
+		ConditionVariableEntry entry;
+		sFreeVnodesDoneCondition.Add(&entry);
+		if (atomic_get(&sFreeVnodesDone) == request)
+			return;
+		if (entry.Wait(B_RELATIVE_TIMEOUT, kFreeVnodeTimeout) == B_OK)
+			continue;
+
+		const int32 newCount = atomic_get(&sFreedVnodesCount);
+		if (newCount == count) {
+			sStuckCount = count;
+			// A request the freer has not started yet may be outdated by then.
+			atomic_set(&sFreeVnodesLevel, B_NO_LOW_RESOURCE);
+			return;
+		}
+		count = newCount;
+	}
 }
 
 
@@ -3689,6 +3769,47 @@ zero_iovecs(const iovec* vecs, size_t vecCount, size_t bytes)
 }
 
 
+/*!	Calls the read_pages() or write_pages() hook, or read() or write() if the
+	file system does not have it. That is the case for ramfs and udf, for
+	example.
+*/
+static status_t
+transfer_pages(struct vnode* vnode, void* cookie, off_t pos, const iovec* vecs,
+	size_t count, size_t* _numBytes, bool doWrite)
+{
+	if (doWrite && HAS_FS_CALL(vnode, write_pages)) {
+		return FS_CALL(vnode, write_pages, cookie, pos, vecs, count,
+			_numBytes);
+	}
+	if (!doWrite && HAS_FS_CALL(vnode, read_pages))
+		return FS_CALL(vnode, read_pages, cookie, pos, vecs, count, _numBytes);
+
+	size_t bytesLeft = *_numBytes;
+	*_numBytes = 0;
+
+	for (size_t i = 0; i < count && bytesLeft > 0; i++) {
+		const size_t length = min_c(vecs[i].iov_len, bytesLeft);
+		if (length == 0)
+			continue;
+
+		size_t bytes = length;
+		status_t status = doWrite
+			? FS_CALL(vnode, write, cookie, pos, vecs[i].iov_base, &bytes)
+			: FS_CALL(vnode, read, cookie, pos, vecs[i].iov_base, &bytes);
+		if (status != B_OK)
+			return status;
+
+		*_numBytes += bytes;
+		if (bytes != length)
+			break;
+		pos += bytes;
+		bytesLeft -= bytes;
+	}
+
+	return B_OK;
+}
+
+
 /*!	Does the dirty work of combining the file_io_vecs with the iovecs
 	and calls the file system hooks to read/write the request to disk.
 */
@@ -3722,8 +3843,8 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 			size = numBytes;
 
 		if (fileVecs[0].offset >= 0) {
-			status = FS_CALL(vnode, read_pages, cookie, fileVecs[0].offset,
-				&vecs[vecIndex], vecCount - vecIndex, &size);
+			status = transfer_pages(vnode, cookie, fileVecs[0].offset,
+				&vecs[vecIndex], vecCount - vecIndex, &size, false);
 		} else {
 			// sparse read
 			zero_iovecs(&vecs[vecIndex], vecCount - vecIndex, size);
@@ -3822,12 +3943,9 @@ common_file_io_vec_pages(struct vnode* vnode, void* cookie,
 					zero_iovecs(tempVecs, tempCount, bytes);
 					status = B_OK;
 				}
-			} else if (doWrite) {
-				status = FS_CALL(vnode, write_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
 			} else {
-				status = FS_CALL(vnode, read_pages, cookie, fileOffset,
-					tempVecs, tempCount, &bytes);
+				status = transfer_pages(vnode, cookie, fileOffset, tempVecs,
+					tempCount, &bytes, doWrite);
 			}
 			if (status != B_OK)
 				return status;
@@ -4928,10 +5046,7 @@ vfs_disconnect_vnode(dev_t mountID, ino_t vnodeID)
 extern "C" void
 vfs_free_unused_vnodes(int32 level)
 {
-	vnode_low_resource_handler(NULL,
-		B_KERNEL_RESOURCE_PAGES | B_KERNEL_RESOURCE_MEMORY
-			| B_KERNEL_RESOURCE_ADDRESS_SPACE,
-		level);
+	free_unused_vnodes(level);
 }
 
 
@@ -5634,6 +5749,8 @@ vfs_init(kernel_args* args)
 		panic("vfs_init: error creating vnode hash table\n");
 
 	sVnodeUndertakerCondition.Init(NULL, "vnode undertaker");
+	sFreeVnodesRequestCondition.Init(NULL, "unused vnode freer");
+	sFreeVnodesDoneCondition.Init(NULL, "unused vnodes freed");
 	thread_id vnodeUndertaker = spawn_kernel_thread(vnode_undertaker, "vnode undertaker",
 		B_NORMAL_PRIORITY, NULL);
 	if (vnodeUndertaker < 0)
@@ -5641,6 +5758,14 @@ vfs_init(kernel_args* args)
 	vnodeUndertaker = resume_thread(vnodeUndertaker);
 	if (vnodeUndertaker < 0)
 		panic("vfs_init: error creating vnode undertaker");
+
+	thread_id vnodeFreer = spawn_kernel_thread(unused_vnode_freer,
+		"unused vnode freer", B_NORMAL_PRIORITY, NULL);
+	if (vnodeFreer < 0)
+		panic("vfs_init: error spawning unused vnode freer");
+	vnodeFreer = resume_thread(vnodeFreer);
+	if (vnodeFreer < 0)
+		panic("vfs_init: error resuming unused vnode freer");
 
 	sMountsTable = new(std::nothrow) MountTable();
 	if (sMountsTable == NULL

@@ -52,7 +52,7 @@ static void
 set_fuse_error(int *err)
 {
 	if (!*err)
-		*err = errno;
+		*err = -errno;
 }
 
 static void
@@ -913,20 +913,79 @@ exit:
 }
 
 
+#ifdef __HAIKU__
+/*
+ * A file can have a long and a short (DOS) name in the same directory, and
+ * removing either of them removes both. If the name to be removed is one of
+ * such a pair, this returns both. The caller has to free them.
+ */
+static int ntfs_fuse_get_name_pair(ntfs_inode *ni, u64 parent,
+		const ntfschar *uname, int uname_len, char **long_name,
+		char **dos_name)
+{
+	ntfs_attr_search_ctx *actx;
+	FILE_NAME_ATTR *fn;
+	char *name;
+	char **out;
+	int found = 0;
+
+	*long_name = *dos_name = NULL;
+	actx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!actx)
+		return -errno;
+
+	while (!ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
+			0, NULL, 0, actx)) {
+		fn = (FILE_NAME_ATTR*)((u8*)actx->attr
+			+ le16_to_cpu(actx->attr->value_offset));
+		if (MREF_LE(fn->parent_directory) != parent)
+			continue;
+		if (fn->file_name_type == FILE_NAME_WIN32)
+			out = long_name;
+		else if (fn->file_name_type == FILE_NAME_DOS)
+			out = dos_name;
+		else
+			continue;
+
+		if (fn->file_name_length == uname_len
+			&& !memcmp(fn->file_name, uname,
+				uname_len * sizeof(ntfschar))) {
+			found = 1;
+		} else if (*out)
+			continue;
+
+		/* a name that can't be converted can't have been used, either */
+		name = NULL;
+		if (ntfs_ucstombs(fn->file_name, fn->file_name_length, &name, 0)
+				>= 0) {
+			free(*out);
+			*out = name;
+		}
+	}
+	ntfs_attr_put_search_ctx(actx);
+
+	if (!found || !*long_name || !*dos_name) {
+		free(*long_name);
+		free(*dos_name);
+		*long_name = *dos_name = NULL;
+	}
+	return 0;
+}
+#endif
+
+
 int
 ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 	enum RM_TYPES rm_type)
 {
 	ntfschar *uname = NULL;
-	ntfschar *ugname;
 	ntfs_inode *dir_ni = NULL, *ni = NULL;
 	int res = 0, uname_len;
-	int ugname_len;
 	u64 iref;
 	ino_t ino = 0;
 	int* close_state = NULL;
-	u64 close_ghost = (u64)-1;
 	int is_directory = 0;
+	char *long_name = NULL, *dos_name = NULL;
 	char ghostname[GHOSTLTH];
 #if !KERNELPERMS | (POSIXACLS & !KERNELACLS)
 	struct SECURITY_CONTEXT security;
@@ -942,6 +1001,25 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 		res = -EPERM;
 		goto exit;
 	}
+#ifdef __HAIKU__
+	if (!no_check_open) {
+		// If the vnode isn't in memory, this loads it, which opens the file and
+		// its parent directories. An inode must not be opened twice, so this
+		// has to be done before they are opened here.
+		u64 target = ntfs_fuse_inode_lookup(ctx, parent, name);
+		if (target == (u64)-1) {
+			res = -errno;
+			goto exit;
+		}
+		if (target >= FILE_first_user) {
+			close_state = ntfs_haiku_get_close_state(ctx, target);
+			if (close_state == NULL && errno == EBUSY) {
+				res = -errno;
+				goto exit;
+			}
+		}
+	}
+#endif
 	/* Open parent directory. */
 	dir_ni = ntfs_inode_open(ctx->vol, INODE(parent));
 	if (!dir_ni) {
@@ -974,6 +1052,14 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 		goto exit;
 	}
 	is_directory = (ni->mrec->flags & MFT_RECORD_IS_DIRECTORY) != 0;
+#ifdef __HAIKU__
+	if (close_state) {
+		res = ntfs_fuse_get_name_pair(ni, INODE(parent), uname, uname_len,
+			&long_name, &dos_name);
+		if (res)
+			goto exit;
+	}
+#endif
 
 #if defined(__sun) && defined (__SVR4)
 	/* on Solaris : deny unlinking directories */
@@ -1035,15 +1121,13 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 		if ((of->ino == ino) && !(of->state & CLOSE_GHOST)) {
 #else
 	if (!no_check_open) {
-		close_state = ntfs_haiku_get_close_state(ctx, ino);
 		if (close_state && (*close_state & CLOSE_GHOST) == 0) {
 			// Directories cannot use ghost hard links. Keep the vnode
 			// reference and mark it as unlinked after a successful delete.
 			if (!is_directory) {
 #endif
 			/* file was open, create a ghost in unlink parent */
-			ntfs_inode *gni;
-			u64 gref;
+			u64 ghost;
 
 			/* ni has to be closed for linking ghost */
 			if (ni) {
@@ -1053,34 +1137,21 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 				}
 				ni = (ntfs_inode*)NULL;
 			}
-			*close_state |= CLOSE_GHOST;
-			u64 ghost = ++ctx->latest_ghost;
-			close_ghost = ghost;
+			/*
+			 * Use a name that doesn't exist. After a crash there may be
+			 * old ghosts, and one can even be the file to be removed.
+			 */
+			do {
+				ghost = ++ctx->latest_ghost;
+				sprintf(ghostname, ghostformat, ghost);
+			} while (ntfs_inode_lookup_by_mbsname(dir_ni, ghostname)
+				!= (u64)-1);
 
-			sprintf(ghostname,ghostformat,ghost);
-				/* Generate unicode filename. */
-			ugname = (ntfschar*)NULL;
-			ugname_len = ntfs_mbstoucs(ghostname, &ugname);
-			if (ugname_len < 0) {
+			if (ntfs_inode_close(dir_ni)) {
 				res = -errno;
-				goto exit;
+				goto out;
 			}
-			/* sweep existing ghost if any, ignoring errors */
-			gref = ntfs_inode_lookup_by_mbsname(dir_ni, ghostname);
-			if (gref != (u64)-1) {
-				gni = ntfs_inode_open(ctx->vol, MREF(gref));
-				ntfs_delete(ctx->vol, (char*)NULL, gni, dir_ni,
-					 ugname, ugname_len);
-				/* ntfs_delete() always closes gni and dir_ni */
-				dir_ni = (ntfs_inode*)NULL;
-			} else {
-				if (ntfs_inode_close(dir_ni)) {
-					res = -errno;
-					goto out;
-				}
-				dir_ni = (ntfs_inode*)NULL;
-			}
-			free(ugname);
+			dir_ni = (ntfs_inode*)NULL;
 			res = ntfs_fuse_newlink(ctx, ino, parent, ghostname,
 					(struct fuse_entry_param*)NULL);
 			if (res)
@@ -1088,7 +1159,9 @@ ntfs_fuse_rm(struct lowntfs_context *ctx, ino_t parent, const char *name,
 
 #ifdef __HAIKU__
 			// We have to do this before the parent directory is reopened.
-			ntfs_haiku_put_close_state(ctx, ino, ghost);
+			*close_state |= CLOSE_GHOST;
+			ntfs_haiku_put_close_state(ctx, parent,
+				long_name ? long_name : name, dos_name, ghost, 1);
 			close_state = NULL;
 #endif
 
@@ -1138,9 +1211,12 @@ out :
 	if (close_state) {
 		if (res == 0 && is_directory)
 			*close_state |= CLOSE_UNLINKED;
-		ntfs_haiku_put_close_state(ctx, ino, close_ghost);
+		ntfs_haiku_put_close_state(ctx, parent,
+			long_name ? long_name : name, dos_name, (u64)-1, res == 0);
 	}
 #endif
+	free(long_name);
+	free(dos_name);
 	free(uname);
 	return res;
 }
@@ -1251,7 +1327,8 @@ static int ntfs_fuse_safe_rename(struct lowntfs_context *ctx, ino_t ino,
 
 		ret = ntfs_fuse_rm(ctx, parent, name, RM_ANY | RM_NO_CHECK_OPEN);
 		if (ret) {
-			if (ntfs_fuse_rm(ctx, newparent, newname, RM_ANY))
+			if (ntfs_fuse_rm(ctx, newparent, newname,
+					RM_ANY | RM_NO_CHECK_OPEN))
 				goto err;
 			goto restore;
 		}
@@ -1272,7 +1349,7 @@ cleanup:
 		 * fail (unless concurrent access to directories when fuse
 		 * is multithreaded)
 		 */
-		if (ntfs_fuse_rm(ctx, newparent, tmp, RM_ANY) < 0)
+		if (ntfs_fuse_rm(ctx, newparent, tmp, RM_ANY | RM_NO_CHECK_OPEN))
 			ntfs_log_perror("Rename failed. Existing file '%s' still present "
 				"as '%s'", newname, tmp);
 	}
@@ -1396,7 +1473,7 @@ int ntfs_fuse_rename(struct lowntfs_context *ctx, ino_t parent,
 
 		ret = ntfs_fuse_rm(ctx, parent, name, RM_ANY | RM_NO_CHECK_OPEN);
 		if (ret)
-			ntfs_fuse_rm(ctx, newparent, newname, RM_ANY);
+			ntfs_fuse_rm(ctx, newparent, newname, RM_ANY | RM_NO_CHECK_OPEN);
 	}
 out:
 #ifndef __HAIKU__
@@ -1404,6 +1481,11 @@ out:
 		fuse_reply_err(req, -ret);
 	else
 		fuse_reply_err(req, 0);
+#else
+	// The caller returns errno, which cleaning up may have changed. POSIX error
+	// codes are negative here.
+	if (ret > 0)
+		errno = -ret;
 #endif
 	return ret;
 }

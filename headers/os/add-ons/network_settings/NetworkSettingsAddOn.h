@@ -86,7 +86,7 @@ public:
 			const char*			Interface() const;
 
 private:
-			const char*			fInterface;
+			BString				fInterface;
 };
 
 
@@ -113,7 +113,7 @@ private:
 private:
 			BNetworkSettings&	fSettings;
 			int					fFamily;
-			const char*			fInterface;
+			BString				fInterface;
 			const char*			fLabel;
 			BString				fAddress;
 			bool				fDisabled;

@@ -8,6 +8,7 @@
 
 
 #include "ac_monitor.h"
+#include "battery_monitor.h"
 #include "lid_monitor.h"
 #include "power_button_monitor.h"
 
@@ -27,6 +28,7 @@ private:
 			thread_id			fEventThread;
 			PowerMonitor*		fPowerMonitors[3];
 			uint32				fMonitorCount;
+			BatteryMonitor*		fBatteryMonitor;
 
 			bool				fQuitRequested;
 };
@@ -45,9 +47,13 @@ main(void)
 PowerManagementDaemon::PowerManagementDaemon()
 	:
 	BServer("application/x-vnd.Haiku-powermanagement", false, NULL),
+	fEventThread(-1),
 	fMonitorCount(0),
+	fBatteryMonitor(NULL),
 	fQuitRequested(false)
 {
+	fBatteryMonitor = new BatteryMonitor;
+
 	PowerMonitor* powerButtonMonitor = new PowerButtonMonitor;
 	if (powerButtonMonitor->FDs().size() > 0)
 		fPowerMonitors[fMonitorCount++] = powerButtonMonitor;
@@ -60,11 +66,13 @@ PowerManagementDaemon::PowerManagementDaemon()
 	else
 		delete lidMonitor;
 
-	PowerMonitor* acMonitor = new ACMonitor;
+	PowerMonitor* acMonitor = new ACMonitor(fBatteryMonitor);
 	if (acMonitor->FDs().size() > 0)
 		fPowerMonitors[fMonitorCount++] = acMonitor;
 	else
 		delete acMonitor;
+
+	fBatteryMonitor->Start();
 
 	fEventThread = spawn_thread(_EventLooper, "_power_daemon_event_loop_",
 		B_NORMAL_PRIORITY, this);
@@ -83,8 +91,11 @@ PowerManagementDaemon::~PowerManagementDaemon()
 	fQuitRequested = true;
 	for (uint32 i = 0; i < fMonitorCount; i++)
 		delete fPowerMonitors[i];
-	status_t status;
-	wait_for_thread(fEventThread, &status);
+	if (fEventThread >= B_OK) {
+		status_t status;
+		wait_for_thread(fEventThread, &status);
+	}
+	delete fBatteryMonitor;
 }
 
 

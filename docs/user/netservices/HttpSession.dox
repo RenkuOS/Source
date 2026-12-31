@@ -200,6 +200,10 @@ namespace Network {
 	3. If the request was already finished, then nothing happens. The result will keep the value it
 		had assigned. The same if the request identifier is invalid.
 
+	Requests are taken from the queue in groups, and their connections are opened one after the
+	other. A cancelled request of such a group ends only when the connections ahead of it have been
+	opened or have failed, and its own connect or TLS handshake, if already in progress, has ended.
+
 	\param identifier The identifier for the request to cancel.
 
 	\exception std::bad_alloc Error in case memory cannot be allocated.

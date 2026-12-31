@@ -10,6 +10,9 @@
 #include <interrupts.h>
 #include <cpu.h>
 #include <thread.h>
+#include <ksignal.h>
+#include <signal.h>
+#include <team.h>
 #include <vm/vm_priv.h>
 #include <ksyscalls.h>
 #include <syscall_numbers.h>
@@ -262,7 +265,12 @@ STrap(iframe* frame)
 				// from trap entry panics, so any user ebreak (e.g. Chromium's
 				// IMMEDIATE_CRASH) took the whole system down.
 				enable_interrupts();
-				user_debug_breakpoint_hit(false);
+				if (user_debug_breakpoint_hit(false) != B_OK) {
+					Thread* thread = thread_get_current_thread();
+					Signal signal(SIGTRAP, TRAP_BRKPT, B_OK, thread->team->id);
+					signal.SetAddress((void*)frame->epc);
+					send_signal_to_thread_forced(thread, signal);
+				}
 			} else {
 				panic("hit kernel breakpoint");
 			}

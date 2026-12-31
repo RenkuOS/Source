@@ -9,6 +9,7 @@ AddResources DNSClientService : DNSClientService.rdef ;
 Addon DNSClientService :
 	DNSClientServiceAddOn.cpp
 	DNSSettingsView.cpp
+	ResolverFile.cpp
 
 	: be network bnetapi <nogrist>Network [ TargetLibsupc++ ]
 		[ TargetLibstdc++ ] localestub

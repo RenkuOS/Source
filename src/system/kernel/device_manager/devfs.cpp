@@ -26,6 +26,7 @@
 #include <debug.h>
 #include <elf.h>
 #include <FindDirectory.h>
+#include <file_systems/fs_ops_support.h>
 #include <fs/devfs.h>
 #include <fs/KPath.h>
 #include <fs/node_monitor.h>
@@ -171,7 +172,7 @@ static void get_device_name(struct devfs_vnode* vnode, char* buffer,
 static status_t unpublish_node(struct devfs* fs, devfs_vnode* node,
 	mode_t type);
 static status_t publish_device(struct devfs* fs, const char* path,
-	BaseDevice* device);
+	BaseDevice* device, mode_t mode);
 
 
 // The one and only allowed devfs instance
@@ -284,8 +285,8 @@ devfs_create_vnode(struct devfs* fs, devfs_vnode* parent, const char* name)
 	}
 
 	vnode->creation_time = vnode->modification_time = current_timespec();
-	vnode->uid = geteuid();
-	vnode->gid = parent ? parent->gid : getegid();
+	vnode->uid = 0;
+	vnode->gid = parent != NULL ? parent->gid : 0;
 		// inherit group from parent if possible
 
 	return vnode;
@@ -796,7 +797,7 @@ out:
 
 
 static status_t
-publish_device(struct devfs* fs, const char* path, BaseDevice* device)
+publish_device(struct devfs* fs, const char* path, BaseDevice* device, mode_t mode)
 {
 	TRACE(("publish_device(path = \"%s\", device = %p)\n", path, device));
 
@@ -829,7 +830,7 @@ publish_device(struct devfs* fs, const char* path, BaseDevice* device)
 		return status;
 
 	// all went fine, let's initialize the node
-	node->stream.type = S_IFCHR | 0644;
+	node->stream.type = S_IFCHR | mode;
 	node->stream.u.dev.device = device;
 	device->SetID(node->id);
 
@@ -1179,6 +1180,11 @@ devfs_open(fs_volume* _volume, fs_vnode* _vnode, int openMode,
 	if (S_ISDIR(vnode->stream.type) && (openMode & O_RWMASK) != O_RDONLY)
 		return B_IS_A_DIRECTORY;
 
+	status = check_access_permissions(open_mode_to_access(openMode),
+		vnode->stream.type, vnode->gid, vnode->uid);
+	if (status != B_OK)
+		return status;
+
 	cookie = (struct devfs_cookie*)malloc(sizeof(struct devfs_cookie));
 	if (cookie == NULL)
 		return B_NO_MEMORY;
@@ -1346,15 +1352,18 @@ devfs_create_dir(fs_volume* _volume, fs_vnode* _dir, const char* name,
 	struct devfs* fs = (struct devfs*)_volume->private_volume;
 	struct devfs_vnode* dir = (struct devfs_vnode*)_dir->private_node;
 
+	status_t status = check_access_permissions(W_OK,
+		dir->stream.type, dir->gid, dir->uid);
+	if (status != B_OK)
+		return status;
+
 	struct devfs_vnode* vnode = devfs_find_in_dir(dir, name);
-	if (vnode != NULL) {
+	if (vnode != NULL)
 		return EEXIST;
-	}
 
 	vnode = devfs_create_vnode(fs, dir, name);
-	if (vnode == NULL) {
+	if (vnode == NULL)
 		return B_NO_MEMORY;
-	}
 
 	// set up the new directory
 	init_directory_vnode(vnode, perms);
@@ -1375,6 +1384,11 @@ devfs_open_dir(fs_volume* _volume, fs_vnode* _vnode, void** _cookie)
 
 	if (!S_ISDIR(vnode->stream.type))
 		return B_BAD_VALUE;
+
+	status_t status = check_access_permissions(R_OK,
+		vnode->stream.type, vnode->gid, vnode->uid);
+	if (status != B_OK)
+		return status;
 
 	cookie = (devfs_dir_cookie*)malloc(sizeof(devfs_dir_cookie));
 	if (cookie == NULL)
@@ -1878,6 +1892,19 @@ devfs_io(fs_volume* volume, fs_vnode* _vnode, void* _cookie,
 
 
 static status_t
+devfs_access(fs_volume* _volume, fs_vnode* _vnode, int accessMode)
+{
+	struct devfs_vnode* vnode = (struct devfs_vnode*)_vnode->private_node;
+
+	TRACE(("devfs_access: vnode %p (%" B_PRIdINO ")\n",
+		vnode, vnode->id));
+
+	return check_access_permissions(accessMode,
+		vnode->stream.type, vnode->gid, vnode->uid);
+}
+
+
+static status_t
 devfs_read_stat(fs_volume* _volume, fs_vnode* _vnode, struct stat* stat)
 {
 	struct devfs_vnode* vnode = (struct devfs_vnode*)_vnode->private_node;
@@ -1929,15 +1956,9 @@ devfs_read_stat(fs_volume* _volume, fs_vnode* _vnode, struct stat* stat)
 
 
 static status_t
-devfs_write_stat(fs_volume* _volume, fs_vnode* _vnode, const struct stat* stat,
-	uint32 statMask)
+devfs_write_stat(struct devfs* fs, struct devfs_vnode* vnode,
+	const struct stat* stat, uint32 statMask)
 {
-	struct devfs* fs = (struct devfs*)_volume->private_volume;
-	struct devfs_vnode* vnode = (struct devfs_vnode*)_vnode->private_node;
-
-	TRACE(("devfs_write_stat: vnode %p (0x%" B_PRIdINO "), stat %p\n",
-		vnode, vnode->id, stat));
-
 	// we cannot change the size of anything
 	if (statMask & B_STAT_SIZE)
 		return B_BAD_VALUE;
@@ -1961,6 +1982,28 @@ devfs_write_stat(fs_volume* _volume, fs_vnode* _vnode, const struct stat* stat,
 
 	notify_stat_changed(fs->id, get_parent_id(vnode), vnode->id, statMask);
 	return B_OK;
+}
+
+
+static status_t
+devfs_write_stat(fs_volume* _volume, fs_vnode* _vnode, const struct stat* stat,
+	uint32 statMask)
+{
+	struct devfs* fs = (struct devfs*)_volume->private_volume;
+	struct devfs_vnode* vnode = (struct devfs_vnode*)_vnode->private_node;
+
+	TRACE(("devfs_write_stat: vnode %p (0x%" B_PRIdINO "), stat %p\n",
+		vnode, vnode->id, stat));
+
+	// The owner must not change between the check and the change.
+	RecursiveLocker locker(&fs->lock);
+
+	status_t status = check_write_stat_permissions(vnode->gid, vnode->uid,
+		vnode->stream.type, statMask, stat);
+	if (status != B_OK)
+		return status;
+
+	return devfs_write_stat(fs, vnode, stat, statMask);
 }
 
 
@@ -2035,7 +2078,7 @@ fs_vnode_ops kVnodeOps = {
 	NULL,	// unlink
 	NULL,	// rename
 
-	NULL,	// access
+	&devfs_access,
 	&devfs_read_stat,
 	&devfs_write_stat,
 	NULL,
@@ -2088,6 +2131,20 @@ file_system_module_info gDeviceFileSystem = {
 
 
 extern "C" status_t
+devfs_write_stat(const char* path, const struct stat* stat, uint32 statMask)
+{
+	devfs_vnode* node;
+	status_t status = get_node_for_path(sDeviceFileSystem, path, &node);
+	if (status != B_OK)
+		return status;
+
+	status = devfs_write_stat(sDeviceFileSystem, node, stat, statMask);
+	put_vnode(sDeviceFileSystem->volume, node->id);
+	return status;
+}
+
+
+extern "C" status_t
 devfs_unpublish_file_device(const char* path)
 {
 	// get the device node
@@ -2129,7 +2186,7 @@ devfs_publish_file_device(const char* path, const char* filePath)
 		return error;
 
 	// publish the device
-	error = publish_device(sDeviceFileSystem, path, device);
+	error = publish_device(sDeviceFileSystem, path, device, 0644);
 	if (error != B_OK)
 		return error;
 
@@ -2294,7 +2351,12 @@ devfs_unpublish_device(const char* path, bool disconnect)
 status_t
 devfs_publish_device(const char* path, BaseDevice* device)
 {
-	return publish_device(sDeviceFileSystem, path, device);
+	mode_t mode = 0666;
+	// disk devices can only be opened by root
+	if (strncmp(path, "disk/", 5) == 0)
+		mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP;
+
+	return publish_device(sDeviceFileSystem, path, device, mode);
 }
 
 

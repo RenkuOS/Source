@@ -64,8 +64,9 @@ struct scan_state {
 #define	ISCAN_DEFAULT_MAXDWELL	0x0040		/* caller used default maxdwell */
 #define	ISCAN_CACHE_REUSED	0x0080		/* fresh cache already reused once */
 #define	ISCAN_FULL		0x0100		/* last scan saw every channel */
+#define	ISCAN_PARTIAL		0x0200		/* last scan stopped on its pick */
 
-	int			ss_resulttime;	/* end of the FULL scan */
+	int			ss_resulttime;	/* end of the FULL/PARTIAL scan */
 #endif
 
 	unsigned long		ss_chanmindwell;  /* min dwell on curchan */
@@ -219,7 +220,8 @@ ieee80211_swscan_start_scan_locked(const struct ieee80211_scanner *scan,
 			ss->ss_mindwell = mindwell;
 			ss->ss_maxdwell = maxdwell;
 #ifdef __HAIKU__
-			SCAN_PRIVATE(ss)->ss_iflags &= ~(ISCAN_FULL | ISCAN_CACHE_REUSED);
+			SCAN_PRIVATE(ss)->ss_iflags &= ~(ISCAN_FULL | ISCAN_PARTIAL |
+			    ISCAN_CACHE_REUSED);
 			if (maxdwell == 0)
 				SCAN_PRIVATE(ss)->ss_iflags |= ISCAN_DEFAULT_MAXDWELL;
 			else
@@ -275,13 +277,18 @@ ieee80211_swscan_start_scan(const struct ieee80211_scanner *scan,
  * results of the scan that just ended instead of scanning again, as
  * wpa_supplicant asks for a scan right after the one that made net_server
  * start it.  This takes a scan that visited all its channels and was not
- * cancelled, at most once and for a short time.  Sets the time that scan
- * ended and how long it stays valid.
+ * cancelled, or one that stopped on the SSID it was told to look for (which
+ * is all its requester wanted to know); both at most once and for a short
+ * time.  Sets the time that scan ended and how long it stays valid.
  */
 static int
-scan_only_reuse(u_int iflags, int resulttime, int *lastscan, u_int *scanvalid)
+scan_only_reuse(u_int iflags, u_int nssid, int resulttime,
+    int *lastscan, u_int *scanvalid)
 {
-	if ((iflags & ISCAN_CACHE_REUSED) != 0 || (iflags & ISCAN_FULL) == 0)
+	if ((iflags & ISCAN_CACHE_REUSED) != 0)
+		return 0;
+	if ((iflags & ISCAN_FULL) == 0 &&
+	    ((iflags & ISCAN_PARTIAL) == 0 || nssid == 0))
 		return 0;
 	if (*scanvalid > (u_int)(5 * hz))
 		*scanvalid = (u_int)(5 * hz);
@@ -291,19 +298,56 @@ scan_only_reuse(u_int iflags, int resulttime, int *lastscan, u_int *scanvalid)
 
 /*
  * Note what the scan that is ending covered; scan_only_reuse() goes by it.
+ * A partial scan never counts as a complete one: it does not touch
+ * ic_lastscan, which the roaming and background scan code consult.
  */
 static void
 scan_note_result(struct ieee80211_scan_state *ss, struct scan_state *ss_priv)
 {
-	ss_priv->ss_iflags &= ~(ISCAN_FULL | ISCAN_CACHE_REUSED);
+	ss_priv->ss_iflags &= ~(ISCAN_FULL | ISCAN_PARTIAL | ISCAN_CACHE_REUSED);
 	if ((ss_priv->ss_iflags & ISCAN_PAUSE) != 0)
 		return;
-	/* directed probes only do not find the other networks */
-	if (ss->ss_next >= ss->ss_last &&
-	    (ss->ss_flags & IEEE80211_SCAN_NOBCAST) == 0) {
-		ss_priv->ss_iflags |= ISCAN_FULL;
-		ss_priv->ss_resulttime = ticks;
-	}
+	if (ss->ss_next >= ss->ss_last) {
+		/* directed probes only do not find the other networks */
+		if ((ss->ss_flags & IEEE80211_SCAN_NOBCAST) == 0)
+			ss_priv->ss_iflags |= ISCAN_FULL;
+	} else if ((ss->ss_flags & IEEE80211_SCAN_GOTPICK) != 0 &&
+	    (ss->ss_flags & IEEE80211_SCAN_NOJOIN) != 0)
+		ss_priv->ss_iflags |= ISCAN_PARTIAL;
+	ss_priv->ss_resulttime = ticks;
+}
+
+/*
+ * Apply the scanner's end of scan policy.  A scan narrowed by a scan hint
+ * (IEEE80211_IOC_HAIKU_SCAN_HINT) only looks for the hinted SSID and does
+ * not join.  When it ends without that SSID, take the hint back and apply
+ * the policy the scan had without it, so that a station nothing else drives
+ * still picks and joins a bss by itself.
+ */
+static int
+scan_end_policy(struct ieee80211_scan_state *ss, struct ieee80211vap *vap)
+{
+	int done = ss->ss_ops->scan_end(ss, vap);
+
+	if (done || (vap->iv_scan_hint_flags & IEEE80211_SCAN_HINT_ACTIVE) == 0)
+		return done;
+	/* the flags are about a scan the hint shaped, which this one is not */
+	if ((ss->ss_flags & (IEEE80211_SCAN_PICK1ST | IEEE80211_SCAN_NOJOIN)) !=
+	    (IEEE80211_SCAN_PICK1ST | IEEE80211_SCAN_NOJOIN))
+		return done;
+
+	ss->ss_flags &= ~IEEE80211_SCAN_PICK1ST;
+	if ((vap->iv_scan_hint_flags & IEEE80211_SCAN_HINT_NOJOIN) != 0
+	    && vap->iv_des_nssid > 0)
+		ss->ss_flags &= ~IEEE80211_SCAN_NOJOIN;
+	if ((vap->iv_scan_hint_flags & IEEE80211_SCAN_HINT_ONCE) != 0)
+		ss->ss_flags &= ~IEEE80211_SCAN_ONCE;
+	vap->iv_scan_hint_flags = 0;
+	vap->iv_scan_hint_freq = 0;
+	vap->iv_scan_hint_ssid_len = 0;
+	if (vap->iv_des_nssid > 0)
+		ieee80211_scan_copy_ssid(vap, ss, vap->iv_des_nssid, vap->iv_des_ssid);
+	return ss->ss_ops->scan_end(ss, vap);
 }
 #endif
 
@@ -353,7 +397,7 @@ ieee80211_swscan_check_scan(const struct ieee80211_scanner *scan,
 				 * request (e.g. after a failed join) always scans.
 				 */
 				havescan = scan_only_reuse(
-				    SCAN_PRIVATE(ss)->ss_iflags,
+				    SCAN_PRIVATE(ss)->ss_iflags, nssid,
 				    SCAN_PRIVATE(ss)->ss_resulttime,
 				    &lastscan, &scanvalid);
 			}
@@ -399,6 +443,15 @@ ieee80211_swscan_check_scan(const struct ieee80211_scanner *scan,
 				IEEE80211_DPRINTF(vap, IEEE80211_MSG_SCAN,
 				    "%s: scan_end returned %d\n", __func__, result);
 				if (result) {
+#ifdef __HAIKU__
+					/*
+					 * Cache check satisfied the caller without
+					 * launching a scan, so drop any hint.
+					 */
+					vap->iv_scan_hint_flags = 0;
+					vap->iv_scan_hint_freq = 0;
+					vap->iv_scan_hint_ssid_len = 0;
+#endif
 #ifdef __HAIKU__
 					if (nojoin_only) {
 						SCAN_PRIVATE(ss)->ss_iflags |=
@@ -1010,7 +1063,11 @@ scan_end(struct ieee80211_scan_state *ss, int scandone)
 	 * rx frames alter the scan candidate list.
 	 */
 	if ((ss_priv->ss_iflags & ISCAN_CANCEL) == 0 &&
+#ifdef __HAIKU__
+	    !scan_end_policy(ss, vap) &&
+#else
 	    !ss->ss_ops->scan_end(ss, vap) &&
+#endif
 	    (ss->ss_flags & IEEE80211_SCAN_ONCE) == 0 &&
 	    ieee80211_time_before(ticks + ss->ss_mindwell, ss_priv->ss_scanend)) {
 		IEEE80211_DPRINTF(vap, IEEE80211_MSG_SCAN,
@@ -1108,6 +1165,15 @@ scan_done(struct ieee80211_scan_state *ss, int scandone)
 #endif
 	ss_priv->ss_scanend = 0;
 	ss->ss_flags &= ~(IEEE80211_SCAN_ONCE | IEEE80211_SCAN_PICK1ST);
+#ifdef __HAIKU__
+	/* Preserve a hint freshly queued on IEEE80211_FEXT_SCANREQ in INIT. */
+	if (vap != NULL && !(vap->iv_state == IEEE80211_S_INIT
+	    && (vap->iv_flags_ext & IEEE80211_FEXT_SCANREQ) != 0)) {
+		vap->iv_scan_hint_freq = 0;
+		vap->iv_scan_hint_flags = 0;
+		vap->iv_scan_hint_ssid_len = 0;
+	}
+#endif
 	IEEE80211_UNLOCK(ic);
 #undef ISCAN_REP
 }

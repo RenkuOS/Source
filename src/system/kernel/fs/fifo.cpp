@@ -202,13 +202,13 @@ public:
 			void				NotifyBytesWritten(bool wasEmpty);
 			void				NotifyEndClosed(bool writer);
 
-			status_t			Open(int openMode);
+			status_t			Open(file_cookie* cookie);
 			void				Close(file_cookie* cookie);
 			int32				ReaderCount() const { return fReaderCount; }
 			int32				WriterCount() const { return fWriterCount; }
 
 			status_t			Select(uint8 event, selectsync* sync,
-									int openMode);
+									file_cookie* cookie);
 			status_t			Deselect(uint8 event, selectsync* sync,
 									int openMode);
 
@@ -233,6 +233,8 @@ private:
 
 			int32				fReaderCount;
 			int32				fWriterCount;
+			uint32				fWriterGeneration;
+				// counts the writer opens, see file_cookie::writer_generation
 			bool				fActive;
 
 			select_sync_pool*	fReadSelectSyncPool;
@@ -259,6 +261,10 @@ private:
 struct file_cookie {
 	int	open_mode;
 			// guarded by Inode::fChangeLock
+	uint32	writer_generation;
+			// Inode::fWriterGeneration as a reader sees it: one less if a
+			// writer was open when the reader opened, so that a reader only
+			// sees the FIFO disconnected once a writer has come and gone
 
 	void SetNonBlocking(bool nonBlocking)
 	{
@@ -486,6 +492,7 @@ Inode::Inode()
 	fWriteRequests(),
 	fReaderCount(0),
 	fWriterCount(0),
+	fWriterGeneration(0),
 	fActive(false),
 	fReadSelectSyncPool(NULL),
 	fWriteSelectSyncPool(NULL)
@@ -827,9 +834,15 @@ Inode::NotifyEndClosed(bool writer)
 
 
 status_t
-Inode::Open(int openMode)
+Inode::Open(file_cookie* cookie)
 {
+	const int openMode = cookie->open_mode;
 	WriteLocker locker(ChangeLock());
+
+	// Taken before waiting: a writer that comes and goes while a blocking
+	// reader waits must still count for that reader.
+	cookie->writer_generation = fWriterCount > 0
+		? fWriterGeneration - 1 : fWriterGeneration;
 
 	if ((openMode & O_ACCMODE) == O_WRONLY || (openMode & O_ACCMODE) == O_RDWR)
 		fWriterCount++;
@@ -861,6 +874,9 @@ Inode::Open(int openMode)
 			return status;
 		}
 	}
+
+	if ((openMode & O_ACCMODE) == O_WRONLY || (openMode & O_ACCMODE) == O_RDWR)
+		fWriterGeneration++;
 
 	if (fReaderCount > 0 && fWriterCount > 0) {
 		TRACE("Inode %p::Open(): fifo becomes active\n", this);
@@ -939,12 +955,13 @@ Inode::Close(file_cookie* cookie)
 
 
 status_t
-Inode::Select(uint8 event, selectsync* sync, int openMode)
+Inode::Select(uint8 event, selectsync* sync, file_cookie* cookie)
 {
 	if (event > B_SELECT_ERROR && event != B_SELECT_DISCONNECTED)
 		return B_NOT_SUPPORTED;
 
 	WriteLocker locker(ChangeLock());
+	const int openMode = cookie->open_mode;
 
 	bool writer = true;
 	select_sync_pool** pool;
@@ -969,7 +986,11 @@ Inode::Select(uint8 event, selectsync* sync, int openMode)
 		}
 	} else {
 		if ((event == B_SELECT_READ && fBuffer.Readable() > 0)
-			|| (event == B_SELECT_DISCONNECTED && fWriterCount == 0)) {
+			|| (event == B_SELECT_DISCONNECTED && fWriterCount == 0
+				&& cookie->writer_generation != fWriterGeneration)) {
+			// Like Linux and FreeBSD, a reader that opened while no writer
+			// had come yet does not see the FIFO disconnected: poll() would
+			// wake it for an end of file before any writer had a chance.
 			return notify_select_event(sync, event);
 		}
 	}
@@ -1141,7 +1162,7 @@ fifo_open(fs_volume* _volume, fs_vnode* _node, int openMode,
 
 	TRACE("  open cookie = %p\n", cookie);
 	cookie->open_mode = openMode;
-	status_t status = inode->Open(openMode);
+	status_t status = inode->Open(cookie);
 	if (status != B_OK) {
 		free(cookie);
 		return status;
@@ -1382,7 +1403,7 @@ fifo_select(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	if (!inode)
 		return B_ERROR;
 
-	return inode->Select(event, sync, cookie->open_mode);
+	return inode->Select(event, sync, cookie);
 }
 
 

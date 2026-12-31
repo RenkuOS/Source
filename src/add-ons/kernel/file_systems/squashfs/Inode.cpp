@@ -278,7 +278,7 @@ Inode::ReadAt(off_t pos, uint8* buffer, size_t* _length)
 	if (status != B_OK)
 		return status;
 
-	size_t length = min_c(*_length, (size_t)(fSize - pos));
+	size_t length = min_c((off_t)*_length, fSize - pos);
 	uint32 blockSize = fVolume->BlockSize();
 	size_t done = 0;
 

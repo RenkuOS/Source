@@ -320,7 +320,7 @@ is_only_display(Port* panelPort)
 
 
 //! Refresh live hot-plug state under accelerant_lock and assign pipes if needed
-static void
+void
 refresh_hotplug_ports_locked(bool allowTeardown)
 {
 	bool changed = false;

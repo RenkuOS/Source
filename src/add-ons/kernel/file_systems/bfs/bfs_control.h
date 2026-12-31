@@ -93,6 +93,11 @@ struct check_control {
 #define BFS_WRONG_TYPE			16
 #define BFS_NAMES_DONT_MATCH	32
 #define BFS_INVALID_BPLUSTREE	64
+#define BFS_USED_BLOCKS_TOO_LOW	128
+	/* The used block count of the volume was too low, even with the missing
+	 * blocks added. This is not about a single node, and only set by
+	 * BFS_IOCTL_STOP_CHECKING.
+	 */
 
 /* check control magic value */
 #define BFS_IOCTL_CHECK_MAGIC	'BChk'

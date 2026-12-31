@@ -19,7 +19,8 @@ public:
 									PhysicalMemoryAllocator(const char *name,
 										size_t minSize,
 										size_t maxSize,
-										uint32 minCountPerBlock);
+										uint32 minCountPerBlock,
+										phys_addr_t highAddress = 0);
 									~PhysicalMemoryAllocator();
 
 		status_t					InitCheck() { return fStatus; }

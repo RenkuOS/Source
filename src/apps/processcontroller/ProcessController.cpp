@@ -172,10 +172,14 @@ ProcessController::ProcessController(BRect frame, bool temp)
 	fTerminalIcon(kTerminalSig),
 	kCPUCount(sysconf(_SC_NPROCESSORS_CONF)),
 	fTemp(temp),
-	fLastBarHeight(new float[kCPUCount]),
+	fLastBarState(new BarDrawState[kCPUCount]),
 	fCPUTimes(new double[kCPUCount]),
 	fPrevActive(new bigtime_t[kCPUCount])
 {
+	for (int32 i = 0; i < kCPUCount; i++)
+		bar_draw_state_reset(&fLastBarState[i]);
+	bar_draw_state_reset(&fLastMemoryState);
+
 	if (!temp) {
 		Init();
 
@@ -196,7 +200,7 @@ ProcessController::ProcessController(BMessage *data)
 	fTerminalIcon(kTerminalSig),
 	kCPUCount(sysconf(_SC_NPROCESSORS_CONF)),
 	fTemp(false),
-	fLastBarHeight(new float[kCPUCount]),
+	fLastBarState(new BarDrawState[kCPUCount]),
 	fCPUTimes(new double[kCPUCount]),
 	fPrevActive(new bigtime_t[kCPUCount])
 {
@@ -215,7 +219,7 @@ ProcessController::ProcessController(BSize size)
 	fTerminalIcon(kTerminalSig),
 	kCPUCount(sysconf(_SC_NPROCESSORS_CONF)),
 	fTemp(false),
-	fLastBarHeight(new float[kCPUCount]),
+	fLastBarState(new BarDrawState[kCPUCount]),
 	fCPUTimes(new double[kCPUCount]),
 	fPrevActive(new bigtime_t[kCPUCount])
 {
@@ -239,20 +243,21 @@ ProcessController::~ProcessController()
 
 	delete[] fPrevActive;
 	delete[] fCPUTimes;
-	delete[] fLastBarHeight;
+	delete[] fLastBarState;
 }
 
 
 void
 ProcessController::Init()
 {
-	memset(fLastBarHeight, 0, sizeof(float) * kCPUCount);
+	for (int32 i = 0; i < kCPUCount; i++)
+		bar_draw_state_reset(&fLastBarState[i]);
 	memset(fCPUTimes, 0, sizeof(double) * kCPUCount);
 	memset(fPrevActive, 0, sizeof(bigtime_t) * kCPUCount);
 
 	gPCView = this;
 	fMessageRunner = NULL;
-	fLastMemoryHeight = 0;
+	bar_draw_state_reset(&fLastMemoryState);
 	fPrevTime = 0;
 
 	_LoadSettings();
@@ -681,37 +686,50 @@ ProcessController::DoDraw(bool force)
 	if (force)
 		StrokeRect(BRect(leftMem - 1, top - 1, leftMem + memWidth, bottom + 1));
 
+	uint32 activePacked = bar_color_pack(active_color.red, active_color.green,
+		active_color.blue, active_color.alpha);
 	for (unsigned int x = 0; x < gCPUcount; x++) {
 		right = left + barWidth - 1;
 		float rem = fCPUTimes[x] * (h + 1);
 		float barHeight = floorf (rem);
 		rem -= barHeight;
+		rgb_color fraction_color = active_color;
+		if (barHeight <= h)
+			mix_colors(fraction_color, idle_color, active_color, rem);
+		uint32 fractionPacked = bar_color_pack(fraction_color.red,
+			fraction_color.green, fraction_color.blue, fraction_color.alpha);
+
+		if (!force && !bar_draw_state_changed(&fLastBarState[x], barHeight,
+				activePacked, fractionPacked)) {
+			left += barWidth + barGap;
+			continue;
+		}
+
 		float limit = bottom - barHeight;	// horizontal line
-		float previousLimit = bottom - fLastBarHeight[x];
+		float previousLimit = bottom - fLastBarState[x].height;
 		float idleTop = top;
 
-		if (!force && previousLimit > top)
+		if (!force && fLastBarState[x].valid && previousLimit > top)
 			idleTop = previousLimit - 1;
 		if (limit > idleTop) {
 			SetHighColor(idle_color);
 			FillRect(BRect(left, idleTop, right, limit - 1));
 		}
 		if (barHeight <= h) {
-			rgb_color fraction_color;
-			mix_colors(fraction_color, idle_color, active_color, rem);
 			SetHighColor(fraction_color);
 			StrokeLine(BPoint(left, bottom - barHeight), BPoint(right,
 				bottom - barHeight));
 		}
 		float active_bottom = bottom;
-		if (!force && previousLimit < bottom)
+		if (!force && fLastBarState[x].valid && previousLimit < bottom)
 			active_bottom = previousLimit + 1;
 		if (limit < active_bottom) {
 			SetHighColor(active_color);
 			FillRect(BRect(left, limit + 1, right, active_bottom));
 		}
 		left += barWidth + barGap;
-		fLastBarHeight[x] = barHeight;
+		bar_draw_state_update(&fLastBarState[x], barHeight, activePacked,
+			fractionPacked);
 	}
 
 	float rightMem = bounds.Width() - 1;
@@ -725,19 +743,33 @@ ProcessController::DoDraw(bool force)
 	sq *= sq;
 	mix_colors(used_memory_color, memory_color, swap_color, sq);
 
+	rgb_color mem_fraction_color = used_memory_color;
+	if (barHeight <= h)
+		mix_colors(mem_fraction_color, idle_color, used_memory_color, rem);
+
+	uint32 usedPacked = bar_color_pack(used_memory_color.red,
+		used_memory_color.green, used_memory_color.blue,
+		used_memory_color.alpha);
+	uint32 memFractionPacked = bar_color_pack(mem_fraction_color.red,
+		mem_fraction_color.green, mem_fraction_color.blue,
+		mem_fraction_color.alpha);
+
+	if (!force && !bar_draw_state_changed(&fLastMemoryState, barHeight,
+			usedPacked, memFractionPacked)) {
+		return;
+	}
+
 	float limit = bottom - barHeight;	// horizontal line
-	float previousLimit = bottom - fLastMemoryHeight;
+	float previousLimit = bottom - fLastMemoryState.height;
 	float free_top = top;
-	if (!force && previousLimit > top)
+	if (!force && fLastMemoryState.valid && previousLimit > top)
 		free_top = previousLimit - 1;
 	if (limit > free_top) {
 		SetHighColor (idle_color);
 		FillRect(BRect(leftMem, free_top, rightMem, limit - 1));
 	}
 	if (barHeight <= h) {
-		rgb_color fraction_color;
-		mix_colors(fraction_color, idle_color, used_memory_color, rem);
-		SetHighColor(fraction_color);
+		SetHighColor(mem_fraction_color);
 		StrokeLine(BPoint(leftMem, bottom - barHeight), BPoint(rightMem,
 			bottom - barHeight));
 	}
@@ -748,7 +780,8 @@ ProcessController::DoDraw(bool force)
 		SetHighColor(used_memory_color);
 		FillRect(BRect(leftMem, limit + 1, rightMem, usedBottom));
 	}
-	fLastMemoryHeight = barHeight;
+	bar_draw_state_update(&fLastMemoryState, barHeight, usedPacked,
+		memFractionPacked);
 }
 
 

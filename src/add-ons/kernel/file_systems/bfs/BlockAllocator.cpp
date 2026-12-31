@@ -382,6 +382,9 @@ AllocationBlock::Free(uint16 start, uint16 numBlocks)
 */
 AllocationGroup::AllocationGroup()
 	:
+	fNumBits(0),
+	fNumBitmapBlocks(0),
+	fStart(0),
 	fFirstFree(-1),
 	fFreeBits(0),
 	fLargestValid(false),
@@ -662,8 +665,42 @@ BlockAllocator::Initialize(bool full)
 	if (fGroups == NULL)
 		return B_NO_MEMORY;
 
+	const uint32 blockShift = fVolume->BlockShift();
+	const uint32 bitsPerGroup = 8 * (fBlocksPerGroup << blockShift);
+	for (int32 i = 0; i < fNumGroups; i++) {
+		// the last allocation group may contain less blocks than the others
+		if (i == fNumGroups - 1) {
+			fGroups[i].fNumBits = fVolume->NumBlocks() - i * bitsPerGroup;
+			fGroups[i].fNumBitmapBlocks = 1 + ((fGroups[i].NumBits() - 1)
+				>> (blockShift + 3));
+		} else {
+			fGroups[i].fNumBits = bitsPerGroup;
+			fGroups[i].fNumBitmapBlocks = fBlocksPerGroup;
+		}
+		fGroups[i].fStart = 1 + i * fBlocksPerGroup;
+	}
+
 	if (!full)
 		return B_OK;
+
+	if (CheckBlocks(0, _ReservedBlocks()) != B_OK) {
+		if (fVolume->IsReadOnly()) {
+			FATAL(("Space for block bitmap or log area is not reserved "
+				"(volume is mounted read-only)!\n"));
+		} else {
+			// The repair needs a transaction, and the journal must be locked
+			// before the allocator. So don't leave this to the thread, which
+			// already has the allocator locked when others start writing.
+			Journal* journal = fVolume->GetJournal(0);
+			status_t status = journal->Lock(NULL, true);
+			if (status != B_OK)
+				return status;
+
+			status = _InitializeAndRepair();
+			journal->Unlock(NULL, true);
+			return status;
+		}
+	}
 
 	recursive_lock_lock(&fLock);
 		// the lock will be released by the _Initialize() method
@@ -707,16 +744,6 @@ BlockAllocator::InitializeAndClearBitmap(Transaction& transaction)
 			return B_ERROR;
 		}
 
-		// the last allocation group may contain less blocks than the others
-		if (i == fNumGroups - 1) {
-			fGroups[i].fNumBits = fVolume->NumBlocks() - i * numBits;
-			fGroups[i].fNumBitmapBlocks = 1 + ((fGroups[i].NumBits() - 1)
-				>> (blockShift + 3));
-		} else {
-			fGroups[i].fNumBits = numBits;
-			fGroups[i].fNumBitmapBlocks = fBlocksPerGroup;
-		}
-		fGroups[i].fStart = offset;
 		fGroups[i].fFirstFree = fGroups[i].fLargestStart = 0;
 		fGroups[i].fFreeBits = fGroups[i].fLargestLength = fGroups[i].fNumBits;
 		fGroups[i].fLargestValid = true;
@@ -726,7 +753,7 @@ BlockAllocator::InitializeAndClearBitmap(Transaction& transaction)
 	free(buffer);
 
 	// reserve the boot block, the log area, and the block bitmap itself
-	uint32 reservedBlocks = fVolume->ToBlock(fVolume->Log()) + fVolume->Log().Length();
+	uint32 reservedBlocks = _ReservedBlocks();
 	uint32 blocksToReserve = reservedBlocks;
 	for (int32 i = 0; i < fNumGroups; i++) {
 		int32 reservedBlocksInGroup = min_c(blocksToReserve, numBits);
@@ -754,16 +781,13 @@ BlockAllocator::Reinitialize()
 	if (status != B_OK)
 		return status;
 
-	recursive_lock_lock(&fLock);
-		// the lock will be unlocked by _Initialize()
+	// The journal stays locked until the end: _InitializeAndRepair() may start
+	// a transaction, and someone else doing so while we have the allocator
+	// locked would cause a deadlock.
+	RecursiveLocker locker(fLock);
 
 	TransactionStarted();
 		// the groups in the list are about to be deleted
-
-	fVolume->GetJournal(0)->Unlock(NULL, true);
-		// unlock the journal here: we only need to make sure that no one
-		// starts a transaction before we get the allocator lock, as that
-		// would cause a deadlock
 
 	// Initialize() would lock again before handing the lock to its thread,
 	// which a recursive lock can't do; scan the bitmap here instead, still
@@ -772,13 +796,14 @@ BlockAllocator::Reinitialize()
 	status = _GroupsAdded(fVolume->AllocationGroups());
 	if (status == B_OK)
 		status = Initialize(false);
-	if (status != B_OK) {
+	if (status == B_OK)
+		status = _InitializeAndRepair();
+	else
 		fGroups = NULL;
-		recursive_lock_unlock(&fLock);
-		return status;
-	}
 
-	return _Initialize(this);
+	locker.Unlock();
+	fVolume->GetJournal(0)->Unlock(NULL, true);
+	return status;
 }
 
 
@@ -837,24 +862,12 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 
 	AllocationGroup* groups = allocator->fGroups;
 	off_t offset = 1;
-	uint32 bitsPerGroup = 8 * (blocks << blockShift);
 	int32 numGroups = allocator->fNumGroups;
 
 	for (int32 i = 0; i < numGroups; i++) {
 		if (read_pos(volume->Device(), offset << blockShift, buffer,
 				blocks << blockShift) < B_OK)
 			break;
-
-		// the last allocation group may contain less blocks than the others
-		if (i == numGroups - 1) {
-			groups[i].fNumBits = volume->NumBlocks() - i * bitsPerGroup;
-			groups[i].fNumBitmapBlocks = 1 + ((groups[i].NumBits() - 1)
-				>> (blockShift + 3));
-		} else {
-			groups[i].fNumBits = bitsPerGroup;
-			groups[i].fNumBitmapBlocks = blocks;
-		}
-		groups[i].fStart = offset;
 
 		// finds all free ranges in this allocation group
 		int32 start = -1, range = 0;
@@ -884,65 +897,6 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 	}
 	free(buffer);
 
-	// check if block bitmap and log area are reserved
-	uint32 reservedBlocks = volume->ToBlock(volume->Log()) + volume->Log().Length();
-
-	if (allocator->CheckBlocks(0, reservedBlocks) != B_OK) {
-		if (volume->IsReadOnly()) {
-			FATAL(("Space for block bitmap or log area is not reserved "
-				"(volume is mounted read-only)!\n"));
-		} else {
-			Transaction transaction(volume, 0);
-
-			// Allocate only the blocks that are marked free: allocating a
-			// used one again would count it twice (and panics under KDEBUG).
-			uint32 groupShift = volume->AllocationGroupShift();
-			off_t block = 0;
-			status_t status = B_OK;
-			while (block < reservedBlocks) {
-				off_t freeStart = block;
-				status = allocator->CheckBlocks(block, reservedBlocks - block,
-					true, &freeStart);
-				if (status != B_BAD_DATA)
-					break;
-
-				off_t freeEnd = reservedBlocks;
-				status = allocator->CheckBlocks(freeStart,
-					reservedBlocks - freeStart, false, &freeEnd);
-				if (status != B_OK && status != B_BAD_DATA)
-					break;
-				status = B_OK;
-
-				// the run may span allocation groups
-				for (block = freeStart; block < freeEnd && status == B_OK;) {
-					int32 group = block >> groupShift;
-					off_t groupStart = block - ((off_t)group << groupShift);
-					int32 length = min_c(freeEnd - block,
-						((off_t)1 << groupShift) - groupStart);
-
-					status = groups[group].Allocate(transaction, groupStart,
-						length);
-					if (status == B_OK) {
-						freeBlocks -= length;
-						block += length;
-					}
-				}
-				if (status != B_OK)
-					break;
-			}
-
-			if (status != B_OK) {
-				FATAL(("Could not allocate reserved space for block "
-					"bitmap/log!\n"));
-				volume->Panic();
-			} else {
-				transaction.Done();
-				FATAL(("Space for block bitmap or log area was not "
-					"reserved!\n"));
-			}
-		}
-	}
-
 	off_t usedBlocks = volume->NumBlocks() - freeBlocks;
 	if (volume->UsedBlocks() != usedBlocks) {
 		// If the disk in a dirty state at mount time, it's
@@ -953,6 +907,88 @@ BlockAllocator::_Initialize(BlockAllocator* allocator)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Reads the block bitmap like _Initialize(), but in this thread, and then
+	reserves the space for the block bitmap and the log area, if needed.
+	The caller must have locked the journal, but not be in a transaction.
+*/
+status_t
+BlockAllocator::_InitializeAndRepair()
+{
+	RecursiveLocker locker(fLock);
+
+	recursive_lock_lock(&fLock);
+		// this one will be released by the _Initialize() method
+	status_t status = _Initialize(this);
+	if (status != B_OK)
+		return status;
+
+	const off_t reservedBlocks = _ReservedBlocks();
+	if (CheckBlocks(0, reservedBlocks) == B_OK)
+		return B_OK;
+	if (fVolume->IsReadOnly()) {
+		// an error made it read-only while it was being grown
+		FATAL(("Space for block bitmap or log area is not reserved "
+			"(volume is read-only)!\n"));
+		return B_OK;
+	}
+
+	Transaction transaction;
+	status = transaction.Start(fVolume, 0);
+
+	// Allocate only the blocks that are marked free: allocating a used one
+	// again would count it twice (and panics under KDEBUG).
+	const uint32 groupShift = fVolume->AllocationGroupShift();
+	off_t block = 0;
+	while (status == B_OK && block < reservedBlocks) {
+		off_t freeStart = block;
+		status = CheckBlocks(block, reservedBlocks - block, true, &freeStart);
+		if (status != B_BAD_DATA)
+			break;
+
+		off_t freeEnd = reservedBlocks;
+		status = CheckBlocks(freeStart, reservedBlocks - freeStart, false,
+			&freeEnd);
+		if (status != B_OK && status != B_BAD_DATA)
+			break;
+		status = B_OK;
+
+		// the run may span allocation groups
+		for (block = freeStart; block < freeEnd && status == B_OK;) {
+			int32 group = block >> groupShift;
+			off_t groupStart = block - ((off_t)group << groupShift);
+			int32 length = min_c(freeEnd - block,
+				((off_t)1 << groupShift) - groupStart);
+
+			status = fGroups[group].Allocate(transaction, groupStart, length);
+			if (status == B_OK) {
+				_SetUsedBlocks(fVolume->UsedBlocks() + length);
+				block += length;
+			}
+		}
+	}
+
+	if (status == B_OK)
+		status = transaction.Done();
+	if (status != B_OK) {
+		FATAL(("Could not allocate reserved space for block bitmap/log!\n"));
+		fVolume->Panic();
+	} else
+		FATAL(("Space for block bitmap or log area was not reserved!\n"));
+
+	return B_OK;
+}
+
+
+/*!	The number of blocks at the start of the volume that are always in use:
+	the boot block, the block bitmap, and the log area.
+*/
+off_t
+BlockAllocator::_ReservedBlocks() const
+{
+	return fVolume->ToBlock(fVolume->Log()) + fVolume->Log().Length();
 }
 
 
@@ -1342,6 +1378,65 @@ BlockAllocator::TransactionAborted()
 		fSavedGroups->RestoreState();
 		fSavedGroups = fSavedGroups->ForgetState();
 	}
+}
+
+
+/*!	Builds the info of all allocation groups, and the count of used blocks,
+	anew from the block bitmap, after it was changed without going through the
+	allocator: checkfs writes its own bitmap back when it repairs the volume,
+	and the groups would otherwise still hand out blocks that the repair has
+	just marked in use.
+	The caller must hold the allocator's lock.
+*/
+void
+BlockAllocator::RebuildGroups()
+{
+	ASSERT_LOCKED_RECURSIVE(&fLock);
+
+	AllocationBlock cached(fVolume);
+	off_t freeBlocks = 0;
+
+	for (int32 i = 0; i < fNumGroups; i++) {
+		AllocationGroup& group = fGroups[i];
+		group.fFirstFree = -1;
+		group.fFreeBits = 0;
+		group.fLargestValid = false;
+
+		int32 start = 0, range = 0, bit = 0;
+		uint32 blocks = min_c(group.NumBitmapBlocks(), (uint32)fBlocksPerGroup);
+
+		for (uint32 block = 0; block < blocks; block++) {
+			if (cached.SetTo(group, block) != B_OK) {
+				// Do not use the free blocks of this group until the next
+				// mount: what was known about them can be wrong now.
+				FATAL(("could not read the bitmap of allocation group %"
+					B_PRId32 ", its free blocks are not used\n", i));
+				group.fFirstFree = -1;
+				group.fFreeBits = 0;
+				group.fLargestValid = false;
+				range = 0;
+				break;
+			}
+
+			for (uint32 j = 0; j < cached.NumBlockBits(); j++, bit++) {
+				if (!cached.IsUsed(j)) {
+					if (range++ == 0)
+						start = bit;
+				} else if (range > 0) {
+					group.AddFreeRange(start, range);
+					range = 0;
+				}
+			}
+		}
+		if (range > 0)
+			group.AddFreeRange(start, range);
+
+		freeBlocks += group.fFreeBits;
+	}
+
+	// Free() no longer counts the pending blocks as used
+	fVolume->SuperBlock().used_blocks = HOST_ENDIAN_TO_BFS_INT64(
+		fVolume->NumBlocks() - freeBlocks - fPendingBlocks);
 }
 
 

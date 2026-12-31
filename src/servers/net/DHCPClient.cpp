@@ -169,7 +169,8 @@ struct socket_timeout {
 	bigtime_t timeout; // in micro secs
 	uint8 tries;
 
-	bool Shift(int socket, bigtime_t stateMaxTime, const char* device);
+	bool Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+		const char* device);
 	void UpdateSocket(int socket) const;
 };
 
@@ -536,7 +537,8 @@ socket_timeout::UpdateSocket(int socket) const
 
 
 bool
-socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
+socket_timeout::Shift(int socket, bigtime_t stateMaxTime, bool renewing,
+	const char* device)
 {
 	if (tries == UINT8_MAX)
 		return false;
@@ -547,8 +549,16 @@ socket_timeout::Shift(int socket, bigtime_t stateMaxTime, const char* device)
 		bigtime_t now = system_time();
 		if (stateMaxTime == -1 || stateMaxTime < now)
 			return false;
-		bigtime_t remaining = (stateMaxTime - now) / 2 + 1;
-		timeout = std::max(remaining, bigtime_t(AS_USECS(60)));
+		bigtime_t remaining = stateMaxTime - now;
+		if (renewing) {
+			// We still have an address: RFC 2131, section 4.4.5 asks for half
+			// of the remaining time, but at least 60 seconds.
+			timeout = std::max(remaining / 2 + 1, bigtime_t(AS_USECS(60)));
+		} else {
+			// Keep doubling (section 4.1), but start over when the time for
+			// this state is up.
+			timeout = std::min(timeout * 2, remaining + 1);
+		}
 	} else
 		timeout += timeout;
 
@@ -718,7 +728,18 @@ DHCPClient::_Negotiate()
 		return errno;
 	}
 
-	bigtime_t previousLeaseTime = fLeaseTime;
+	// The replies are usually sent to the address the server offers. The stack
+	// accepts them only while the interface has an unconfigured IPv4 address,
+	// which is gone when the last address was deleted. An interface that
+	// was removed must not come back, though.
+	BNetworkInterface interface(Device());
+	if (interface.Exists() && interface.FindFirstAddress(AF_INET) < 0) {
+		status_t status = interface.AddAddress(BNetworkInterfaceAddress());
+		if (status != B_OK) {
+			syslog(LOG_ERR, "%s: Could not add an empty address: %s\n",
+				Device(), strerror(status));
+		}
+	}
 
 	status_t status = B_OK;
 	while (state != BOUND && fNegotiateThread != -1) {
@@ -728,20 +749,6 @@ DHCPClient::_Negotiate()
 	}
 
 	close(socket);
-
-	if (fLeaseTime == 0)
-		fLeaseTime = previousLeaseTime;
-	if (fLeaseTime == 0)
-		fLeaseTime = 60 * 1000000LL;
-
-	if (fRenewalTime == 0)
-		fRenewalTime = fLeaseTime / 2;
-	if (fRebindingTime == 0)
-		fRebindingTime = fLeaseTime * 7 / 8;
-	fLeaseTime += fRequestTime;
-	fRenewalTime += fRequestTime;
-	fRebindingTime += fRequestTime;
-	_RestartLease(fRenewalTime);
 
 	fStatus = status;
 	if (status != B_OK) {
@@ -754,6 +761,9 @@ DHCPClient::_Negotiate()
 	// If we were asked to quit, the interface is being configured anew.
 	if (fNegotiateThread == -1)
 		return status;
+
+	dhcp_lease_times(fRequestTime, fLeaseTime, fRenewalTime, fRebindingTime);
+	_RestartLease(fRenewalTime);
 
 	// Do not wait for the replies: the server may be waiting for our looper
 	// to quit, and our looper waits for this thread.
@@ -1007,6 +1017,13 @@ DHCPClient::_ParseOptions(dhcp_message& message, BMessage& address,
 	message_option option;
 	const uint8* data;
 	size_t size;
+
+	// These still hold the times of the previous lease. _Negotiate() sets the
+	// ones that the server leaves out.
+	fLeaseTime = 0;
+	fRenewalTime = 0;
+	fRebindingTime = 0;
+
 	while (message.NextOption(cookie, option, data, size, receivedSize)) {
 		// iterate through all options
 		switch (option) {
@@ -1238,7 +1255,8 @@ DHCPClient::_TimeoutShift(int socket, dhcp_state& state,
 		return false;
 	}
 
-	return timeout.Shift(socket, stateMaxTime, Device());
+	return timeout.Shift(socket, stateMaxTime,
+		state == RENEWING || state == REBINDING, Device());
 }
 
 

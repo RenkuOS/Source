@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include <MediaTrack.h>
+#include <VideoOverlayIO.h>
 
 #include "ColorSpaceToString.h"
 
@@ -133,7 +134,8 @@ MediaTrackVideoSupplier::GetCodecInfo(media_codec_info* info) const
 
 status_t
 MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
-	const media_raw_video_format& format, bool& wasCached)
+	const media_raw_video_format& format, bool& wasCached,
+	renku_video_overlay_io* overlayInfo)
 {
 	if (!fVideoTrack)
 		return B_NO_INIT;
@@ -194,11 +196,25 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 		target = fFitBuffer;
 	}
 
+	const bool exactFit = fits
+		&& decoded.line_count == format.display.line_count;
 	// read a frame
 	int64 frameCount = 1;
 	// TODO: how does this work for interlaced video (field count > 1)?
 	media_header mediaHeader;
-	ret = fVideoTrack->ReadFrames(target, &frameCount, &mediaHeader);
+	if (overlayInfo != NULL && !singleFrame && exactFit) {
+		media_decode_info decodeInfo;
+		decodeInfo.codec_data = overlayInfo;
+		decodeInfo.codec_data_size = sizeof(*overlayInfo);
+		ret = fVideoTrack->ReadFrames(target, &frameCount, &mediaHeader,
+			&decodeInfo);
+	} else {
+		ret = fVideoTrack->ReadFrames(target, &frameCount, &mediaHeader);
+	}
+
+	bool skippedCpuCopy = overlayInfo != NULL && !singleFrame && exactFit
+		&& (overlayInfo->out_flags
+			& RENKU_VIDEO_OVERLAY_OUT_SKIPPED_CPU_COPY) != 0;
 
 	if (!fits && ret == B_OK) {
 		uint32 lines = min_c(decoded.line_count, format.display.line_count);
@@ -209,7 +225,7 @@ MediaTrackVideoSupplier::ReadFrame(void* buffer, bigtime_t* performanceTime,
 				fFitBuffer + line * decoded.bytes_per_row, rowBytes);
 		}
 	}
-	if (ret == B_OK)
+	if (ret == B_OK && !skippedCpuCopy)
 		clear_uncovered((uint8*)buffer, format.display, decoded);
 
 	if (ret < B_OK && ret != B_LAST_BUFFER_ERROR) {

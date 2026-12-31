@@ -337,7 +337,7 @@ DirectoryIterator::FindEntry(const char* name, ino_t* _id)
 	status_t status = B_OK;
 	size_t length = strlen(name);
 	while (status == B_OK) {
-		size_t nameLength = EXT2_NAME_LENGTH;
+		size_t nameLength = sizeof(buffer);
 		status = Get(buffer, &nameLength, &id);
 		if (status == B_OK) {
 			if (length == nameLength 
@@ -380,6 +380,7 @@ DirectoryIterator::RemoveEntry(Transaction& transaction)
 
 		if (fDisplacement == maxSize) {
 			previousEntry->SetInodeID(0);
+			fDirectory->SetDirEntryChecksum(block);
 			fDisplacement = 0;
 			return B_OK;
 		} else if (fDisplacement > maxSize) {

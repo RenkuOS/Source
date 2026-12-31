@@ -777,7 +777,8 @@ socket_spawn_pending(net_socket* _parent, net_socket** _socket)
 	// inherit parent's properties
 	socket->send = parent->send;
 	socket->receive = parent->receive;
-	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER | SO_OOBINLINE);
+	socket->options = parent->options & (SO_KEEPALIVE | SO_DONTROUTE | SO_LINGER
+		| SO_OOBINLINE | SO_REUSEADDR);
 	socket->linger = parent->linger;
 	socket->owner = parent->owner;
 	memcpy(&socket->address, &parent->address, parent->address.ss_len);
@@ -1429,9 +1430,19 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	const bool nosignal = ((flags & MSG_NOSIGNAL) != 0);
 	flags &= ~MSG_NOSIGNAL;
 
-	size_t bytesLeft = length;
 	if (length > SSIZE_MAX)
 		return B_BAD_VALUE;
+
+	// By convention, if a header is given, the (data, length) equals the first
+	// iovec.
+	size_t bytesLeft = length;
+	if (header != NULL) {
+		for (int i = 1; i < header->msg_iovlen; i++) {
+			if (header->msg_iov[i].iov_len > SSIZE_MAX - bytesLeft)
+				return B_BAD_VALUE;
+			bytesLeft += header->msg_iov[i].iov_len;
+		}
+	}
 
 	ancillary_data_container* ancillaryData = NULL;
 	CObjectDeleter<
@@ -1506,17 +1517,9 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		return written;
 	}
 
-	// By convention, if a header is given, the (data, length) equals the first
-	// iovec. So drop the header, if it is the only iovec. Otherwise compute
-	// the size of the remaining ones.
-	if (header != NULL) {
-		if (header->msg_iovlen <= 1) {
-			header = NULL;
-		} else {
-			for (int i = 1; i < header->msg_iovlen; i++)
-				bytesLeft += header->msg_iov[i].iov_len;
-		}
-	}
+	// Drop the header, if (data, length) is the only iovec.
+	if (header != NULL && header->msg_iovlen <= 1)
+		header = NULL;
 
 	ssize_t bytesSent = 0;
 	size_t vecOffset = 0;

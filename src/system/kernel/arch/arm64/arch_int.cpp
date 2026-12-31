@@ -8,6 +8,7 @@
 #include <boot/kernel_args.h>
 #include <device_manager.h>
 #include <kscheduler.h>
+#include <ksignal.h>
 #include <ksyscalls.h>
 #include <interrupt_controller.h>
 #include <smp.h>
@@ -216,9 +217,15 @@ class InterruptScope {
 public:
 	InterruptScope(struct iframe *iframe) {
 		fThread = thread_get_current_thread();
-		if (fThread)
+		if (fThread) {
 			arm64_push_iframe(&fThread->arch_info.iframes, iframe);
-		else
+
+			// Every exception from EL0 is a kernel entry, not only syscalls.
+			// The destructor does the matching kernel exit. Interrupts are
+			// still masked by the exception entry here.
+			if ((iframe->spsr & PSR_M_MASK) == PSR_M_EL0t)
+				thread_at_kernel_entry(system_time());
+		} else
 			arm64_push_iframe(&gBootFrameStack, iframe);
 	}
 
@@ -308,6 +315,13 @@ do_sync_handler(iframe * frame)
 				case ISS_DATA_DFSC_TF_L2:
 				case ISS_DATA_DFSC_TF_L3:
 					known = true;
+					// WnR is set for every fault of a cache maintenance
+					// instruction (CM). Mapping the page only needs read
+					// access; if the instruction needs write access (DC IVAC
+					// on a page whose dirty state is tracked in software),
+					// the retry takes a permission fault, handled as a write.
+					if ((frame->esr & ISS_DATA_CM) != 0)
+						write = false;
 				break;
 
 				case ISS_DATA_DFSC_AFF_L1:
@@ -397,7 +411,13 @@ do_sync_handler(iframe * frame)
 					->debug_info.flags) & B_TEAM_DEBUG_DEBUGGER_INSTALLED) != 0) {
 				// ELR still points at the BRK, as debuggers expect
 				enable_interrupts();
-				user_debug_breakpoint_hit(true);
+				if (user_debug_breakpoint_hit(true) != B_OK) {
+					Signal signal(SIGTRAP, TRAP_BRKPT, B_OK,
+						thread_get_current_thread()->team->id);
+					signal.SetAddress((void*)frame->elr);
+					send_signal_to_thread_forced(thread_get_current_thread(),
+						signal);
+				}
 				return;
 			}
 			exceptionType = B_GENERAL_PROTECTION_FAULT;
@@ -439,7 +459,6 @@ do_sync_handler(iframe * frame)
 				}
 			}
 
-			thread_at_kernel_entry(system_time());
 			thread_get_current_thread()->arch_info.old_x0 = frame->x[0];
 
 			enable_interrupts();

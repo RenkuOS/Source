@@ -10,7 +10,7 @@
 
 
 #include <NetworkSettingsAddOn.h>
-#include <StringList.h>
+#include <String.h>
 #include <View.h>
 
 
@@ -18,7 +18,9 @@ using namespace BNetworkKit;
 
 class BButton;
 class BListView;
+class BPopUpMenu;
 class BTextControl;
+class IPAddressControl;
 
 
 class DNSSettingsView : public BView {
@@ -33,15 +35,24 @@ public:
 	virtual	void				MessageReceived(BMessage* message);
 
 private:
-			status_t			_LoadDNSConfiguration();
-			status_t			_SaveDNSConfiguration();
+			void				_Load();
+			void				_Apply();
+			status_t			_Write(const BString& text);
+			status_t			_UpdateResolver();
+			void				_AddServer();
+			bool				_IsStatic() const;
+			void				_UpdateControls();
+			void				_ShowError(const char* text);
+			void				_ShowSaveError(status_t status);
 
 private:
 			BNetworkSettingsItem*
 								fItem;
+			BPopUpMenu*			fModePopUpMenu;
 			BListView*			fServerListView;
-			BStringList			fRevertList;
-			BTextControl*		fTextControl;
+			BString				fOriginalText;
+			bool				fApplied;
+			IPAddressControl*	fTextControl;
 			BTextControl*		fDomain;
 
 			BButton*			fAddButton;

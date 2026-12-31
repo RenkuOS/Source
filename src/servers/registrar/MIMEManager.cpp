@@ -126,6 +126,11 @@ MIMEManager::MessageReceived(BMessage *message)
 	}
 
 	switch (message->what) {
+		case B_PACKAGE_UPDATE:
+			// packages can contain MIME types
+			fDatabase.Invalidate();
+			break;
+
 		case B_REG_MIME_SET_PARAM:
 			HandleSetParam(message);
 			break;

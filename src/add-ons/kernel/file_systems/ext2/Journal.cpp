@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <fs_cache.h>
+#include <util/AutoLock.h>
 
 #include "CachedBlock.h"
 #include "CRCTable.h"
@@ -95,6 +96,7 @@ Journal::Journal(Volume* fsVolume, Volume* jVolume)
 	fFirstLogBlock(1),
 	fLogSize(0),
 	fVersion(0),
+	fMarkedClean(false),
 	fLogStart(0),
 	fLogEnd(0),
 	fFreeBlocks(0),
@@ -143,6 +145,7 @@ Journal::Journal()
 	fLogSize(0),
 	fVersion(0),
 	fIsStarted(false),
+	fMarkedClean(false),
 	fLogStart(0),
 	fLogEnd(0),
 	fFreeBlocks(0),
@@ -188,6 +191,19 @@ Journal::Uninit()
 		return B_OK;
 
 	status_t status = FlushLogAndBlocks();
+
+	recursive_lock_lock(&fLock);
+	if (fUnwrittenTransactions != 0) {
+		// The block cache cannot be deleted while the transaction is open.
+		if (status != B_OK)
+			ERROR("Journal::Uninit(): The last changes are lost!\n");
+		// Starting a sub transaction removes the listeners of the inodes, which
+		// are gone already. The abort still reverts the whole transaction.
+		cache_start_sub_transaction(fFilesystemBlockCache, fTransactionID);
+		cache_abort_transaction(fFilesystemBlockCache, fTransactionID);
+		fUnwrittenTransactions = 0;
+	}
+	recursive_lock_unlock(&fLock);
 
 	if (status == B_OK) {
 		// Mark journal as clean
@@ -266,6 +282,8 @@ Journal::Lock(Transaction* owner, bool separateSubTransactions)
 
 		cache_add_transaction_listener(fFilesystemBlockCache, fTransactionID,
 			TRANSACTION_IDLE, _TransactionIdle, this);
+
+		fFilesystemVolume->TransactionStarted();
 	}
 
 	return B_OK;
@@ -287,6 +305,8 @@ Journal::Unlock(Transaction* owner, bool success)
 				return status;
 
 			TRACE("Journal::Unlock(): Returned from _TransactionDone\n");
+			fFilesystemVolume->TransactionDone(success);
+
 			bool separateSubTransactions = fSeparateSubTransactions;
 			fSeparateSubTransactions = true;
 			TRACE("Journal::Unlock(): Notifying listeners for: %p\n", owner);
@@ -513,7 +533,6 @@ Journal::_WriteTransactionToLog()
 	TRACE("Journal::_WriteTransactionToLog(): finished managing space for "
 		"the transaction\n");
 
-	fHasSubTransaction = false;
 	if (!fIsStarted)
 		StartLog();
 
@@ -558,6 +577,7 @@ Journal::_WriteTransactionToLog()
 	if (status != B_OK) {
 		TRACE("Journal::_WriteTransactionToLog(): Transaction has no blocks to "
 			"write\n");
+		fHasSubTransaction = false;
 		return B_OK;
 	}
 
@@ -646,6 +666,9 @@ Journal::_WriteTransactionToLog()
 	fLogEntries.Add(logEntry);
 	mutex_unlock(&fLogEntriesLock);
 
+	// Only now: if writing the log fails, just the sub transaction is aborted.
+	fHasSubTransaction = false;
+
 	if (detached) {
 		fTransactionID = cache_detach_sub_transaction(fFilesystemBlockCache,
 			fTransactionID, _TransactionWritten, logEntry);
@@ -689,7 +712,7 @@ Journal::_SaveSuperBlock()
 	superblock.SetFirstCommitID(fFirstCommitID);
 	superblock.SetLogStart(fLogStart);
 
-	if (fChecksumEnabled)
+	if (fChecksumV3Enabled)
 		superblock.SetChecksum(_Checksum(&superblock));
 
 	TRACE("Journal::SaveSuperBlock(): Write to %" B_PRIdOFF "\n",
@@ -699,6 +722,8 @@ Journal::_SaveSuperBlock()
 
 	if (bytesWritten != sizeof(superblock))
 		return B_IO_ERROR;
+
+	fMarkedClean = fLogStart == 0;
 
 	TRACE("Journal::_SaveSuperBlock(): Done\n");
 
@@ -1184,8 +1209,14 @@ Journal::_FlushLog(bool canWait, bool flushBlocks)
 
 	if (fUnwrittenTransactions != 0 && _FullTransactionSize() != 0) {
 		status = _WriteTransactionToLog();
-		if (status < B_OK)
-			panic("Failed flushing transaction: %s\n", strerror(status));
+		if (status != B_OK) {
+			// The transaction is still open, so the log must not be marked as
+			// clean below.
+			ERROR("Journal::_FlushLog(): Failed to write the transaction: %s\n",
+				strerror(status));
+			recursive_lock_unlock(&fLock);
+			return status;
+		}
 	}
 
 	TRACE("Journal::_FlushLog(): Attempting to flush journal volume at %p\n",
@@ -1206,6 +1237,17 @@ Journal::_FlushLog(bool canWait, bool flushBlocks)
 		status = fFilesystemVolume->FlushDevice();
 		if (status == B_OK)
 			TRACE("Journal::_FlushLog(): Flushed file system volume\n");
+
+		MutexLocker entriesLocker(fLogEntriesLock);
+		if (status == B_OK && fIsStarted && !fMarkedClean
+			&& fLogEntries.IsEmpty()) {
+			// Everything was written, so the log on disk is clean until the
+			// next transaction is written to it.
+			uint32 logStart = fLogStart;
+			fLogStart = 0;
+			status = _SaveSuperBlock();
+			fLogStart = logStart;
+		}
 	}
 
 	TRACE("Journal::_FlushLog(): Finished. Releasing lock\n");

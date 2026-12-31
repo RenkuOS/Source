@@ -376,6 +376,14 @@ MediaAddonServer::MessageReceived(BMessage* message)
 			return;
 		}
 
+		case kMsgStopIdleMediaPlayer:
+		{
+			const char* name;
+			if (message->FindString(MEDIA_NAME_KEY, &name) == B_OK)
+				StopIdleMediaFile(name);
+			return;
+		}
+
 		case kMsgNodeInstantiated:
 		{
 			// Remember the node like the ones instantiated at startup, so

@@ -139,6 +139,16 @@ SnifferRules::~SnifferRules()
 	}
 }
 
+
+/*!	\brief Forgets what was read from the database, after it was changed by
+	something else than this object. It is read again when it is needed.
+*/
+void
+SnifferRules::Invalidate()
+{
+	fHaveDoneFullBuild = false;
+}
+
 // GuessMimeType
 /*!	\brief Guesses a MIME type for the supplied entry_ref.
 

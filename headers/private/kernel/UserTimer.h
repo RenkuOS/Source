@@ -135,6 +135,7 @@ private:
 			Team*				fTeam;
 			int32				fRunningThreads;
 			bool				fAbsolute;
+			bool				fActive;	// armed, in the team's list
 
 public:
 			// conceptually package private
@@ -158,6 +159,9 @@ struct TeamUserTimeUserTimer : public UserTimer {
 
 private:
 			Team*				fTeam;
+			bigtime_t			fCheckedUserTime;
+				// the team's user time at system time fCheckedAt (0: never)
+			bigtime_t			fCheckedAt;
 
 public:
 			// conceptually package private
@@ -188,6 +192,7 @@ protected:
 private:
 			Thread*				fThread;
 			bool				fAbsolute;
+			bool				fActive;	// armed, in the thread's list
 
 public:
 			// conceptually package private

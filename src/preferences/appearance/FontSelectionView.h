@@ -44,9 +44,6 @@ public:
 
 			void				UpdateFontsMenu();
 
-	static	void				SetRequestedScale(float scale);
-	static	float				RequestedScale();
-
 private:
 			void				_GetSystemFont(BFont& font) const;
 			void				_FollowSystemFont();

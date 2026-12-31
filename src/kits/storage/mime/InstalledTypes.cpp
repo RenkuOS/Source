@@ -58,6 +58,16 @@ InstalledTypes::~InstalledTypes()
 }
 
 
+/*!	\brief Forgets what was read from the database, after it was changed by
+	something else than this object. It is read again when it is needed.
+*/
+void
+InstalledTypes::Invalidate()
+{
+	fHaveDoneFullBuild = false;
+}
+
+
 /*! \brief Returns a list of all currently installed types in the
 	pre-allocated \c BMessage pointed to by \c types.
 

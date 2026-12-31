@@ -761,7 +761,12 @@ namespace Network {
 	If the request times out, then the response will hold the \ref BNetworkRequestError of the
 	\c NetworkError type. By default, the request does not time out.
 
-	\param timeout The timeout in milliseconds. 
+	The timeout also limits each step of opening the connection. When the host has both IPv6 and
+	IPv4 addresses, the first address gets at most five seconds, or the timeout if that is shorter.
+	The second address then gets the full timeout again, and so does each wait in the TLS handshake.
+	For a request without a timeout, 75 seconds are used instead.
+
+	\param timeout The timeout in microseconds.
 
 	\exception std::bad_alloc This exception may be raised if it is impossible to allocate memory.
 

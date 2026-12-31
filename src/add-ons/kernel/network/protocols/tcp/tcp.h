@@ -184,6 +184,10 @@ operator==(tcp_sequence a, tcp_sequence b)
 #define TCP_DELAYED_ACKNOWLEDGE_TIMEOUT	100000		// 100 msecs
 #define TCP_LOCAL_DELAYED_ACKNOWLEDGE_TIMEOUT	500	// 500 usecs
 #define TCP_DEFAULT_MAX_SEGMENT_SIZE	536
+// Smallest segment size we use for sending, whatever the peer or an ICMP error
+// asks for. It must be larger than the 40 bytes the options can take, or there
+// is no space left for data.
+#define TCP_MIN_SEND_SEGMENT_SIZE		48
 #define TCP_MAX_WINDOW					65535
 #define TCP_MAX_SEGMENT_LIFETIME		60000000	// 60 secs
 #define TCP_PERSIST_TIMEOUT				1000000		// 1 sec

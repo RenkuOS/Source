@@ -26,6 +26,7 @@
 #include <vm/vm.h>
 
 #include "xhci.h"
+#include "PhysicalMemoryAllocator.h"
 #ifdef __riscv
 #include "xhci_jh7110.h"
 #endif
@@ -130,6 +131,7 @@ typedef struct {
 
 	pci_info pciinfo;
 	bool trb_prefetch_quirk;
+	phys_addr_t dma_high_address;
 
 	device_node* node;
 	device_node* driver_node;
@@ -184,6 +186,100 @@ xhci_acpi_parse_crs(ACPI_RESOURCE* resource, void* context)
 }
 
 
+// The _DMA object of the controller's ACPI parent: the part of the CPU's
+// physical address space the controller can reach. On the Raspberry Pi 4
+// (SCB0) that is the first 3 GiB.
+struct xhci_acpi_dma {
+	uint32		count;
+	uint64		minimum;
+	uint64		translation;
+	uint64		length;
+};
+
+
+static acpi_status
+xhci_acpi_parse_dma(ACPI_RESOURCE* resource, void* context)
+{
+	xhci_acpi_dma* dma = (xhci_acpi_dma*)context;
+	switch (resource->Type) {
+		case ACPI_RESOURCE_TYPE_ADDRESS32:
+			if (resource->Data.Address32.ResourceType != ACPI_MEMORY_RANGE)
+				break;
+			dma->minimum = resource->Data.Address32.Address.Minimum;
+			dma->translation
+				= resource->Data.Address32.Address.TranslationOffset;
+			dma->length = resource->Data.Address32.Address.AddressLength;
+			dma->count++;
+			break;
+		case ACPI_RESOURCE_TYPE_ADDRESS64:
+			if (resource->Data.Address64.ResourceType != ACPI_MEMORY_RANGE)
+				break;
+			dma->minimum = resource->Data.Address64.Address.Minimum;
+			dma->translation
+				= resource->Data.Address64.Address.TranslationOffset;
+			dma->length = resource->Data.Address64.Address.AddressLength;
+			dma->count++;
+			break;
+	}
+	return B_OK;
+}
+
+
+/*!	Reads the DMA window of the controller from the _DMA object of its ACPI
+	parent. \a _highAddress is set to the exclusive end of the window, or to 0
+	if there is no _DMA or the window covers the 4 GiB this driver uses anyway.
+	The driver writes CPU physical addresses into the TRBs and contexts, so
+	only a single window starting at 0 without translation can be honoured;
+	for anything else it fails rather than risk DMA to the wrong memory.
+*/
+static status_t
+xhci_acpi_dma_high_address(device_node* acpiNode, phys_addr_t* _highAddress)
+{
+	*_highAddress = 0;
+
+	const char* path;
+	if (gDeviceManager->get_attr_string(acpiNode, ACPI_DEVICE_PATH_ITEM, &path,
+			false) != B_OK) {
+		return B_OK;
+	}
+	char parentPath[256];
+	strlcpy(parentPath, path, sizeof(parentPath));
+	char* last = strrchr(parentPath, '.');
+	if (last == NULL)
+		return B_OK;
+	*last = '\0';
+
+	acpi_module_info* acpi;
+	if (get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) != B_OK)
+		return B_OK;
+	xhci_acpi_dma dma = {};
+	acpi_handle parent;
+	if (acpi->get_handle(NULL, parentPath, &parent) != B_OK
+		|| acpi->walk_resources(parent, (char*)"_DMA", xhci_acpi_parse_dma,
+			&dma) != B_OK) {
+		dma.count = 0;
+	}
+	put_module(B_ACPI_MODULE_NAME);
+	if (dma.count == 0)
+		return B_OK;
+
+	if (dma.count > 1 || dma.minimum != 0 || dma.translation != 0
+		|| dma.length == 0) {
+		TRACE_MODULE_ERROR("ACPI: unsupported DMA window in %s._DMA (%"
+			B_PRIu32 " ranges, minimum %#" B_PRIx64 ", translation %#" B_PRIx64
+			", length %#" B_PRIx64 ")\n", parentPath, dma.count, dma.minimum,
+			dma.translation, dma.length);
+		return B_NOT_SUPPORTED;
+	}
+
+	dprintf("xhci: DMA window 0 - %#" B_PRIx64 " (%s._DMA)\n",
+		dma.length - 1, parentPath);
+	if (dma.length < ((uint64)1 << 32))
+		*_highAddress = dma.length;
+	return B_OK;
+}
+
+
 static status_t
 init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 {
@@ -192,7 +288,11 @@ init_device_acpi(device_node* node, xhci_pci_sim_info* bus)
 	device_node* acpiParent = gDeviceManager->get_parent_node(node);
 	gDeviceManager->get_driver(acpiParent, (driver_module_info**)&acpi,
 		(void**)&device);
+	status_t status = xhci_acpi_dma_high_address(acpiParent,
+		&bus->dma_high_address);
 	gDeviceManager->put_node(acpiParent);
+	if (status != B_OK)
+		return B_DEVICE_NOT_FOUND;
 
 	xhci_acpi_crs crs = {};
 	if (acpi->walk_resources(device, (ACPI_STRING)"_CRS", xhci_acpi_parse_crs,
@@ -304,7 +404,7 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_ERROR;
 
 	XHCI *xhci = new(std::nothrow) XHCI(&bus->pciinfo, bus->pci, bus->device,
-		stack, node, bus->trb_prefetch_quirk);
+		stack, node, bus->trb_prefetch_quirk, bus->dma_high_address);
 	if (xhci == NULL) {
 		return B_NO_MEMORY;
 	}
@@ -664,7 +764,7 @@ module_info* modules[] = {
 
 
 XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Stack *stack,
-	device_node* node, bool trbPrefetchQuirk)
+	device_node* node, bool trbPrefetchQuirk, phys_addr_t dmaHighAddress)
 	:	BusManager(stack, node),
 		fRegisterArea(-1),
 		fRegisters(NULL),
@@ -681,6 +781,8 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 				&& info->device_id == PCI_DEVICE_VIA_VL805_XHCI)
 			? XHCI_TRB_PREFETCH_PAD : 0),
 		fRingStride(XHCI_ENDPOINT_RING_SIZE + fTrbPad),
+		fDmaHighAddress(dmaHighAddress),
+		fAllocator(NULL),
 		fErstArea(-1),
 		fDcbaArea(-1),
 		fCmdCompSem(-1),
@@ -855,6 +957,18 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		return;
 	}
 
+	if (fDmaHighAddress != 0) {
+		// The stack's chunk allocator is shared by all controllers and was
+		// not created with this controller's DMA window in mind: use our own.
+		fAllocator = new(std::nothrow) PhysicalMemoryAllocator(
+			"XHCI DMA window allocator", 8, B_PAGE_SIZE * 32, 64,
+			fDmaHighAddress);
+		if (fAllocator == NULL || fAllocator->InitCheck() != B_OK) {
+			TRACE_ERROR("failed to create the DMA window allocator\n");
+			return;
+		}
+	}
+
 	fCmdCompSem = create_sem(0, "XHCI Command Complete");
 	fFinishTransfersSem = create_sem(0, "XHCI Finish Transfers");
 	fEventSem = create_sem(0, "XHCI Event");
@@ -965,6 +1079,8 @@ XHCI::~XHCI()
 		fPci->disable_msi(fDevice);
 		fPci->unconfigure_msi(fDevice);
 	}
+
+	delete fAllocator;
 }
 
 
@@ -1067,7 +1183,7 @@ XHCI::Start()
 	// allocate Device Context Base Address array
 	phys_addr_t dmaAddress;
 	fDcbaArea = fStack->AllocateArea((void **)&fDcba, &dmaAddress,
-		sizeof(*fDcba), "DCBA Area");
+		sizeof(*fDcba), "DCBA Area", fDmaHighAddress);
 	if (fDcbaArea < B_OK) {
 		TRACE_ERROR("unable to create the DCBA area\n");
 		return B_ERROR;
@@ -1084,7 +1200,8 @@ XHCI::Start()
 	for (uint32 i = 0; i < fScratchpadCount; i++) {
 		phys_addr_t scratchDmaAddress;
 		fScratchpadArea[i] = fStack->AllocateArea((void **)&fScratchpad[i],
-			&scratchDmaAddress, B_PAGE_SIZE, "Scratchpad Area");
+			&scratchDmaAddress, B_PAGE_SIZE, "Scratchpad Area",
+			fDmaHighAddress);
 		if (fScratchpadArea[i] < B_OK) {
 			TRACE_ERROR("unable to create the scratchpad area\n");
 			return B_ERROR;
@@ -1101,7 +1218,7 @@ XHCI::Start()
 	fErstArea = fStack->AllocateArea((void **)&addr, &dmaAddress,
 		(XHCI_MAX_COMMANDS + XHCI_MAX_EVENTS) * sizeof(xhci_trb)
 		+ sizeof(xhci_erst_element),
-		"USB XHCI ERST CMD_RING and EVENT_RING Area");
+		"USB XHCI ERST CMD_RING and EVENT_RING Area", fDmaHighAddress);
 
 	if (fErstArea < B_OK) {
 		TRACE_ERROR("unable to create the ERST AND RING area\n");
@@ -1382,6 +1499,8 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	if (transfer->IsPhysical()) {
 		trbSize = 0;
 		trbCount = 0;
+		const generic_addr_t dmaLimit
+			= fDmaHighAddress != 0 ? fDmaHighAddress : UINT32_MAX;
 
 		// Only this fragment goes into the TD (USB_MAX_FRAGMENT_SIZE caps
 		// it; FinishTransfers() submits the rest). Vectors already consumed
@@ -1390,8 +1509,10 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 		generic_size_t left = fragmentLength;
 		for (size_t i = 0; i < transfer->VectorCount() && left > 0; i++) {
 			// There's an XHCI context parameter to indicate if the controller is
-			// 64-bit capable, but for consistency we require 32-bit DMA.
-			if ((transferVec[i].base + transferVec[i].length) > UINT32_MAX)
+			// 64-bit capable, but for consistency we require 32-bit DMA, and
+			// the platform may restrict it further (_DMA). The caller has to
+			// bounce anything outside (usb_disk's DMAResource does).
+			if ((transferVec[i].base + transferVec[i].length) > dmaLimit)
 				return B_BAD_VALUE;
 
 			generic_size_t offset = 0;
@@ -1611,6 +1732,33 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 }
 
 
+/*!	Takes the transfers from the TDs of an endpoint, whose lock must be held.
+	The caller finishes them once it has released the lock.
+*/
+static void
+take_transfers(xhci_endpoint* endpoint, Transfer** transfers, int32& count)
+{
+	for (xhci_td* td = endpoint->td_list.Head(); td != NULL;
+			td = endpoint->td_list.GetNext(td)) {
+		if (td->transfer == NULL)
+			continue;
+
+		transfers[count++] = td->transfer;
+		td->transfer = NULL;
+	}
+}
+
+
+/*!	Empties the ring of a stopped endpoint, whose lock must be held. */
+static void
+clear_ring(xhci_endpoint* endpoint)
+{
+	memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
+	endpoint->used = 0;
+	endpoint->next = 0;
+}
+
+
 status_t
 XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 {
@@ -1629,23 +1777,22 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 			endpoint->used, pipe, pipe->EndpointAddress());
 	}
 
+	// The finisher thread may be recovering this endpoint from a halt.
+	MutexLocker resyncLocker(endpoint->resyncLock);
 	MutexLocker endpointLocker(endpoint->lock);
+
+	// A doorbell would start the endpoint again before its ring is reset.
+	endpoint->resyncing = true;
 
 	// Calling the callbacks while holding the endpoint lock could potentially
 	// cause deadlocks, so we instead store them in a pointer array. We need
 	// to do this separately from freeing the TDs, for in the case we fail
 	// to stop the endpoint, we cancel the transfers but do not free the TDs.
-	Transfer* transfers[XHCI_MAX_TRANSFERS];
+	// Twice as many as fit on the ring: it is emptied, and may be filled again
+	// before the dequeue pointer is set.
+	Transfer* transfers[XHCI_MAX_TRANSFERS * 2];
 	int32 transfersCount = 0;
-
-	for (xhci_td* td = endpoint->td_list.Head(); td != NULL; td = endpoint->td_list.GetNext(td)) {
-		if (td->transfer == NULL)
-			continue;
-
-		transfers[transfersCount] = td->transfer;
-		transfersCount++;
-		td->transfer = NULL;
-	}
+	take_transfers(endpoint, transfers, transfersCount);
 
 	// It is possible that while waiting for the stop-endpoint command to
 	// complete, one of the queued transfers posts a completion event, so in
@@ -1671,18 +1818,20 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	tdList.TakeFrom(&endpoint->td_list);
 
 	if (status == B_OK) {
-		// Clear the endpoint's TRBs.
-		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
-		endpoint->used = 0;
-		endpoint->next = 0;
+		clear_ring(endpoint);
 
-		// Set dequeue pointer location to the beginning of the ring.
-		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr,
-			endpointLocker);
-		if (status == B_OK && !endpoint->td_list.IsEmpty()) {
-			// Linked while _SetEndpointDequeue() had the lock dropped for a
-			// retry: its doorbell went to the old dequeue pointer.
-			Ring(endpoint->device->slot, endpoint->id + 1);
+		// Set dequeue pointer location to the beginning of the ring. The event
+		// thread takes the endpoint's lock for each transfer event, and could
+		// not get to the completion of the command if we held it here.
+		endpointLocker.Unlock();
+		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr);
+		endpointLocker.Lock();
+		if (status != B_OK) {
+			// The dequeue pointer may still be in one of the TDs freed below,
+			// so what was linked in the meantime cannot be started.
+			take_transfers(endpoint, transfers, transfersCount);
+			tdList.TakeFrom(&endpoint->td_list);
+			clear_ring(endpoint);
 		}
 
 		// We don't need to do anything else to restart the ring, as it will resume
@@ -1704,7 +1853,15 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 		endpoint->td_list.TakeFrom(&tdList);
 	}
 
+	endpoint->resyncing = false;
+	if (!endpoint->td_list.IsEmpty()
+		&& endpoint->td_list.Tail()->transfer != NULL) {
+		// linked while the lock was dropped for the commands
+		Ring(endpoint->device->slot, endpoint->id + 1);
+	}
+
 	endpointLocker.Unlock();
+	resyncLocker.Unlock();
 
 	for (int32 i = 0; i < transfersCount; i++) {
 		// If the transfer is canceled by force, the one causing the
@@ -1717,8 +1874,18 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	}
 
 	xhci_td* td;
-	while ((td = tdList.RemoveHead()) != NULL)
+	while ((td = tdList.RemoveHead()) != NULL) {
+		// A TD linked while the endpoint was being stopped still has its
+		// transfer (it isn't in transfers[]). Nothing else will finish it once
+		// its TD is gone, so cancel it like the others.
+		if (td->transfer != NULL) {
+			if (!force)
+				td->transfer->Finished(B_CANCELED, 0);
+			delete td->transfer;
+			td->transfer = NULL;
+		}
 		FreeDescriptor(td);
+	}
 
 	return B_OK;
 }
@@ -1735,6 +1902,11 @@ XHCI::StartDebugTransfer(Transfer *transfer)
 	// Check all locks that we are going to hit when running transfers.
 	if (mutex_trylock(&endpoint->lock) != B_OK)
 		return B_WOULD_BLOCK;
+	if (endpoint->resyncing) {
+		// The interrupted thread is the one that would start the transfer.
+		mutex_unlock(&endpoint->lock);
+		return B_WOULD_BLOCK;
+	}
 	if (mutex_trylock(&fFinishedLock) != B_OK) {
 		mutex_unlock(&endpoint->lock);
 		return B_WOULD_BLOCK;
@@ -1826,6 +1998,29 @@ XHCI::NotifyPipeChange(Pipe *pipe, usb_change change)
 }
 
 
+/*!	Chunks of memory shared with the controller: from our own allocator if
+	the controller's DMA window is restricted, otherwise from the stack's.
+*/
+status_t
+XHCI::_AllocateChunk(void** logicalAddress, phys_addr_t* physicalAddress,
+	size_t size)
+{
+	if (fAllocator != NULL)
+		return fAllocator->Allocate(size, logicalAddress, physicalAddress);
+	return fStack->AllocateChunk(logicalAddress, physicalAddress, size);
+}
+
+
+status_t
+XHCI::_FreeChunk(void* logicalAddress, phys_addr_t physicalAddress,
+	size_t size)
+{
+	if (fAllocator != NULL)
+		return fAllocator->Deallocate(size, logicalAddress, physicalAddress);
+	return fStack->FreeChunk(logicalAddress, physicalAddress, size);
+}
+
+
 xhci_td *
 XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 {
@@ -1838,7 +2033,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 		// Just use the physical memory allocator while in KDL; it's less
 		// secure than using the regular heap, but it's easier to deal with.
 		phys_addr_t dummy;
-		fStack->AllocateChunk((void **)&result, &dummy, sizeof(xhci_td));
+		_AllocateChunk((void **)&result, &dummy, sizeof(xhci_td));
 	}
 
 	if (result == NULL) {
@@ -1849,7 +2044,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 	// We always allocate 1 more TRB than requested, so that
 	// _LinkDescriptorForPipe() has room to insert a link TRB.
 	trbCount++;
-	if (fStack->AllocateChunk((void **)&result->trbs, &result->trb_addr,
+	if (_AllocateChunk((void **)&result->trbs, &result->trb_addr,
 			((trbCount + fTrbPad) * sizeof(xhci_trb))) < B_OK) {
 		TRACE_ERROR("failed to allocate TRBs\n");
 		FreeDescriptor(result);
@@ -1871,7 +2066,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 				(sizeof(void*) + sizeof(phys_addr_t)));
 		} else {
 			phys_addr_t dummy;
-			fStack->AllocateChunk((void **)&result->buffers, &dummy,
+			_AllocateChunk((void **)&result->buffers, &dummy,
 				bufferCount * (sizeof(void*) + sizeof(phys_addr_t)));
 		}
 		if (result->buffers == NULL) {
@@ -1888,7 +2083,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 		// allocator can handle), we allocate only one buffer and segment it.
 		size_t totalSize = bufferSize * bufferCount;
 		if (totalSize < (32 * B_PAGE_SIZE)) {
-			if (fStack->AllocateChunk(&result->buffers[0],
+			if (_AllocateChunk(&result->buffers[0],
 					&result->buffer_addrs[0], totalSize) < B_OK) {
 				TRACE_ERROR("unable to allocate space for large buffer (size %ld)\n",
 					totalSize);
@@ -1904,7 +2099,7 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 		} else {
 			// Otherwise, we allocate each buffer individually.
 			for (uint32 i = 0; i < bufferCount; i++) {
-				if (fStack->AllocateChunk(&result->buffers[i],
+				if (_AllocateChunk(&result->buffers[i],
 						&result->buffer_addrs[i], bufferSize) < B_OK) {
 					TRACE_ERROR("unable to allocate space for a buffer (size "
 						"%" B_PRIuSIZE ", count %" B_PRIu32 ")\n",
@@ -1940,7 +2135,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 	const bool inKDL = debug_debugger_running();
 
 	if (descriptor->trbs != NULL) {
-		fStack->FreeChunk(descriptor->trbs, descriptor->trb_addr,
+		_FreeChunk(descriptor->trbs, descriptor->trb_addr,
 			((descriptor->trb_count + fTrbPad)
 				* sizeof(xhci_trb)));
 	}
@@ -1948,13 +2143,13 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 		size_t totalSize = descriptor->buffer_size * descriptor->buffer_count;
 		if (totalSize < (32 * B_PAGE_SIZE)) {
 			// This was allocated as one contiguous buffer.
-			fStack->FreeChunk(descriptor->buffers[0], descriptor->buffer_addrs[0],
+			_FreeChunk(descriptor->buffers[0], descriptor->buffer_addrs[0],
 				totalSize);
 		} else {
 			for (uint32 i = 0; i < descriptor->buffer_count; i++) {
 				if (descriptor->buffers[i] == NULL)
 					continue;
-				fStack->FreeChunk(descriptor->buffers[i], descriptor->buffer_addrs[i],
+				_FreeChunk(descriptor->buffers[i], descriptor->buffer_addrs[i],
 					descriptor->buffer_size);
 			}
 		}
@@ -1962,7 +2157,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 		if (!inKDL) {
 			free(descriptor->buffers);
 		} else {
-			fStack->FreeChunk(descriptor->buffers, 0,
+			_FreeChunk(descriptor->buffers, 0,
 				descriptor->buffer_count * (sizeof(void*) + sizeof(phys_addr_t)));
 		}
 	}
@@ -1970,7 +2165,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 	if (!inKDL)
 		free(descriptor);
 	else
-		fStack->FreeChunk(descriptor, 0, sizeof(xhci_td));
+		_FreeChunk(descriptor, 0, sizeof(xhci_td));
 }
 
 
@@ -2085,7 +2280,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	device->input_ctx_area = fStack->AllocateArea((void **)&device->input_ctx,
 		&device->input_ctx_addr, sizeof(*device->input_ctx) << fContextSizeShift,
-		"XHCI input context");
+		"XHCI input context", fDmaHighAddress);
 	if (device->input_ctx_area < B_OK) {
 		TRACE_ERROR("unable to create a input context area\n");
 		CleanupDevice(device);
@@ -2186,7 +2381,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	device->device_ctx_area = fStack->AllocateArea((void **)&device->device_ctx,
 		&device->device_ctx_addr, sizeof(*device->device_ctx) << fContextSizeShift,
-		"XHCI device context");
+		"XHCI device context", fDmaHighAddress);
 	if (device->device_ctx_area < B_OK) {
 		TRACE_ERROR("unable to create a device context area\n");
 		CleanupDevice(device);
@@ -2196,7 +2391,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	device->trb_area = fStack->AllocateArea((void **)&device->trbs,
 		&device->trb_addr, sizeof(xhci_trb) * (XHCI_MAX_ENDPOINTS - 1)
-			* fRingStride, "XHCI endpoint trbs");
+			* fRingStride, "XHCI endpoint trbs", fDmaHighAddress);
 	if (device->trb_area < B_OK) {
 		TRACE_ERROR("unable to create a device trbs area\n");
 		CleanupDevice(device);
@@ -2222,6 +2417,7 @@ XHCI::AllocateDevice(Hub *parent, int8 hubAddress, uint8 hubPort,
 
 	xhci_endpoint* endpoint0 = &device->endpoints[0];
 	mutex_init(&endpoint0->lock, "xhci endpoint lock");
+	mutex_init(&endpoint0->resyncLock, "xhci endpoint resync");
 	endpoint0->device = device;
 	endpoint0->id = 0;
 	endpoint0->status = 0;
@@ -2480,11 +2676,16 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 			inputdwslot0 &= ~(SLOT_0_NUM_ENTRIES(0x1f));
 			inputdwslot0 |= SLOT_0_NUM_ENTRIES(XHCI_MAX_ENDPOINTS - 1);
 			_WriteContext(&device->input_ctx->slot.dwslot0, inputdwslot0);
+			// The flags are still those of the last command, and the controller
+			// refuses this one if any drop flag is set (XHCI 1.2 p127).
+			_WriteContext(&device->input_ctx->input.dropFlags, 0);
+			_WriteContext(&device->input_ctx->input.addFlags, (1 << 0));
 			EvaluateContext(device->input_ctx_addr, device->slot);
 		}
 
 		xhci_endpoint* endpoint = &device->endpoints[id];
 		mutex_init(&endpoint->lock, "xhci endpoint lock");
+		mutex_init(&endpoint->resyncLock, "xhci endpoint resync");
 		MutexLocker endpointLocker(endpoint->lock);
 
 		endpoint->device = device;
@@ -2539,6 +2740,7 @@ XHCI::_InsertEndpointForPipe(Pipe *pipe)
 				strerror(status));
 			endpointLocker.Unlock();
 			mutex_destroy(&endpoint->lock);
+			mutex_destroy(&endpoint->resyncLock);
 			memset((void*)endpoint, 0, sizeof(xhci_endpoint));
 			return status;
 		}
@@ -2592,6 +2794,7 @@ XHCI::_RemoveEndpointForPipe(Pipe *pipe)
 			FreeDescriptor(td);
 
 		mutex_destroy(&endpoint->lock);
+		mutex_destroy(&endpoint->resyncLock);
 		memset((void*)endpoint, 0, sizeof(xhci_endpoint));
 
 		_WriteContext(&device->input_ctx->input.dropFlags, (1 << epNumber));
@@ -2618,6 +2821,13 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 	// Checked under the lock: _QuarantineEndpoint() sets the flag with it held.
 	if (endpoint->quarantined)
 		return B_DEV_STALLED;
+
+	// The pipe's teardown marks it closing before CancelQueuedTransfers()
+	// takes this lock to collect the queued TDs: one linked after that would
+	// be left behind, holding a reference to the pipe.
+	if (descriptor->transfer != NULL
+		&& descriptor->transfer->TransferPipe()->IsClosing())
+		return B_DEV_NOT_READY;
 
 	// "used" refers to the number of currently linked TDs, not the number of
 	// used TRBs on the ring (we use 2 TRBs on the ring per transfer.)
@@ -2716,14 +2926,15 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 		B_LENDIAN_TO_HOST_INT32(endpoint->trbs[link].flags));
 
 	endpoint->next = next;
-	endpointLocker.Unlock();
 
 	TRACE("Endpoint status 0x%08" B_PRIx32 " 0x%08" B_PRIx32 " 0x%016" B_PRIx64 "\n",
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].dwendpoint0),
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].dwendpoint1),
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].qwendpoint2));
 
-	Ring(endpoint->device->slot, endpoint->id + 1);
+	// Under the lock, or it could undo the stop of a cancel.
+	if (!endpoint->resyncing)
+		Ring(endpoint->device->slot, endpoint->id + 1);
 
 	TRACE("Endpoint status 0x%08" B_PRIx32 " 0x%08" B_PRIx32 " 0x%016" B_PRIx64 "\n",
 		_ReadContext(&endpoint->device->device_ctx->endpoints[endpoint->id].dwendpoint0),
@@ -3694,9 +3905,6 @@ XHCI::QueueEndpointRecovery(xhci_endpoint* endpoint)
 void
 XHCI::PurgeEndpointRecovery(xhci_endpoint* endpoint)
 {
-	if (fRecoveryThread < 0)
-		return;
-
 	mutex_lock(&fRecoveryLock);
 	endpoint->tearingDown = true;
 
@@ -3724,6 +3932,9 @@ XHCI::PurgeEndpointRecovery(xhci_endpoint* endpoint)
 	// it checks tearingDown under this lock, so this waits out one in flight.
 	mutex_lock(&fRecoveryCommandLock);
 	mutex_unlock(&fRecoveryCommandLock);
+	// The same for a CancelQueuedTransfers() that is still running.
+	mutex_lock(&endpoint->resyncLock);
+	mutex_unlock(&endpoint->resyncLock);
 }
 
 
@@ -3749,10 +3960,12 @@ XHCI::ProcessRecoveryRequests()
 			if (endpoint == NULL)
 				break;
 
-			Transfer* transfers[XHCI_MAX_TRANSFERS];
+			// as many as in CancelQueuedTransfers()
+			Transfer* transfers[XHCI_MAX_TRANSFERS * 2];
 			int32 transfersCount = 0;
+			DoublyLinkedList<xhci_td> freedTDs;
 			status_t status = RecoverEndpoint(endpoint, transfers,
-				&transfersCount);
+				&transfersCount, freedTDs);
 
 			// Quarantine while the endpoint is still protected from pipe
 			// teardown; after clearing fRecoveryRunning it must not be touched.
@@ -3770,6 +3983,18 @@ XHCI::ProcessRecoveryRequests()
 				transfers[i]->Finished(B_CANCELED, 0);
 				delete transfers[i];
 			}
+
+			// TDs linked while RecoverEndpoint() was stopping the endpoint
+			// still have their transfers; cancel those as well.
+			xhci_td* td;
+			while ((td = freedTDs.RemoveHead()) != NULL) {
+				if (td->transfer != NULL) {
+					td->transfer->Finished(B_CANCELED, 0);
+					delete td->transfer;
+					td->transfer = NULL;
+				}
+				FreeDescriptor(td);
+			}
 		}
 	}
 }
@@ -3777,25 +4002,30 @@ XHCI::ProcessRecoveryRequests()
 
 /*! Like CancelQueuedTransfers(), but the transfer callbacks are left to the
 	caller, and failures of the dequeue command are reported.
+
+	\param transfers Receives the transfers queued when recovery started, and
+		those linked since then if a command fails; it must have room for
+		XHCI_MAX_TRANSFERS * 2.
+	\param freedTDs Receives the TDs taken off the endpoint, for the caller
+		to free. Those linked while the endpoint was being stopped still
+		have their transfers, which the caller must cancel.
 */
 status_t
 XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
-	int32* transfersCount)
+	int32* transfersCount, DoublyLinkedList<xhci_td>& freedTDs)
 {
 	if (endpoint->trbs == NULL || endpoint->device == NULL)
 		return B_NO_INIT;
 
 	MutexLocker recoveryLocker(fRecoveryCommandLock);
+	MutexLocker resyncLocker(endpoint->resyncLock);
 	MutexLocker endpointLocker(endpoint->lock);
 
+	// As in CancelQueuedTransfers().
+	endpoint->resyncing = true;
+
 	*transfersCount = 0;
-	for (xhci_td* td = endpoint->td_list.Head(); td != NULL;
-			td = endpoint->td_list.GetNext(td)) {
-		if (td->transfer == NULL)
-			continue;
-		transfers[(*transfersCount)++] = td->transfer;
-		td->transfer = NULL;
-	}
+	take_transfers(endpoint, transfers, *transfersCount);
 
 	endpointLocker.Unlock();
 
@@ -3807,26 +4037,32 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 
 	endpointLocker.Lock();
 
-	DoublyLinkedList<xhci_td> tdList;
-	tdList.TakeFrom(&endpoint->td_list);
+	freedTDs.TakeFrom(&endpoint->td_list);
 
 	if (status == B_OK) {
-		memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
-		endpoint->used = 0;
-		endpoint->next = 0;
+		clear_ring(endpoint);
 
-		status = SetTRDequeue(endpoint->trb_addr, 0, endpoint->id + 1,
-			endpoint->device->slot);
+		endpointLocker.Unlock();
+		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr);
+		endpointLocker.Lock();
+		if (status != B_OK) {
+			// as in CancelQueuedTransfers()
+			take_transfers(endpoint, transfers, *transfersCount);
+			freedTDs.TakeFrom(&endpoint->td_list);
+			clear_ring(endpoint);
+		}
 	} else {
 		// Hardware may still reference these TDs; keep them.
-		endpoint->td_list.TakeFrom(&tdList);
+		endpoint->td_list.TakeFrom(&freedTDs);
+		// Those linked meanwhile still have their transfers. Nothing would
+		// finish them, as the caller quarantines the endpoint.
+		take_transfers(endpoint, transfers, *transfersCount);
 	}
 
-	endpointLocker.Unlock();
-
-	xhci_td* td;
-	while ((td = tdList.RemoveHead()) != NULL)
-		FreeDescriptor(td);
+	// After a failure the caller quarantines the endpoint.
+	endpoint->resyncing = false;
+	if (status == B_OK && !endpoint->td_list.IsEmpty())
+		Ring(endpoint->device->slot, endpoint->id + 1);
 
 	return status;
 }
@@ -4092,10 +4328,13 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	// PurgeEndpointRecovery() takes this lock after it set tearingDown, so
 	// the endpoint and its device stay while the commands run.
 	MutexLocker recoveryLocker(fRecoveryCommandLock);
-	MutexLocker endpointLocker(endpoint->lock);
 	xhci_device* device = endpoint->device;
-	if (device == NULL || endpoint->tearingDown
-			|| _GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
+	if (device == NULL || endpoint->tearingDown)
+		return;
+
+	MutexLocker resyncLocker(endpoint->resyncLock);
+	MutexLocker endpointLocker(endpoint->lock);
+	if (_GetEndpointState(endpoint) != ENDPOINT_STATE_HALTED)
 		return;
 	// The Link TRB at the end of the halted TD returns to its Event Data TRB
 	// on the ring; _LinkDescriptorForPipe() put the next TD right after that.
@@ -4106,12 +4345,17 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	// Not held across the commands, as in CancelQueuedTransfers(). A halted
 	// endpoint posts no transfer events, but a submitter may link a new TD
 	// meanwhile; it goes at or after "resume", which is where the dequeue
-	// pointer is set below, and the doorbell afterwards starts it.
+	// pointer is set below. Its doorbell has to wait until then: after the
+	// reset it would start the endpoint in the halted TD again.
+	endpoint->resyncing = true;
 	endpointLocker.Unlock();
 
 	status_t status = ResetEndpoint(false, endpoint);
 	if (status == B_OK)
-		status = _SetEndpointDequeue(endpoint, resume, endpointLocker);
+		status = _SetEndpointDequeue(endpoint, resume);
+
+	endpointLocker.Lock();
+	endpoint->resyncing = false;
 	if (status != B_OK) {
 		// Leave it to the old path: the next transfer's timeout ends in
 		// CancelQueuedTransfers(), which resets the endpoint as well.
@@ -4129,7 +4373,6 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	// just moves the endpoint to Running, which the output context may not
 	// show yet when the driver's CancelQueuedTransfers() that usually follows
 	// a stall reads it (see _SetEndpointDequeue()).
-	endpointLocker.Lock();
 	if (!endpoint->td_list.IsEmpty())
 		Ring(slot, endpoint->id + 1);
 }
@@ -4144,12 +4387,11 @@ XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
 	about the ring position, and the next transfer would wait out its
 	timeout. So stop the endpoint for real and try again, for about 100 ms.
 
-	\a endpointLocker may be locked or not; if locked, it is unlocked around
-	the Stop Endpoint commands, as in CancelQueuedTransfers().
+	The caller must not hold the endpoint's lock, or the event thread could
+	not get past a transfer event to the completion of the command.
 */
 status_t
-XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
-	MutexLocker& endpointLocker)
+XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue)
 {
 	const uint8 slot = endpoint->device->slot;
 	uint8 completionCode;
@@ -4157,10 +4399,6 @@ XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
 		&completionCode);
 	for (int32 i = 0; status == B_IO_ERROR
 			&& completionCode == COMP_CONTEXT_STATE && i < 10; i++) {
-		const bool locked = endpointLocker.IsLocked();
-		if (locked)
-			endpointLocker.Unlock();
-
 		status_t stopStatus = StopEndpoint(false, endpoint, true);
 		if (stopStatus == B_DEV_STALLED)
 			stopStatus = ResetEndpoint(false, endpoint);
@@ -4170,8 +4408,6 @@ XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue,
 			snooze(10000);
 		}
 
-		if (locked)
-			endpointLocker.Lock();
 		status = SetTRDequeue(dequeue, 0, endpoint->id + 1, slot,
 			&completionCode);
 	}
@@ -4296,6 +4532,7 @@ XHCI::ProcessEvents()
 	uint16 i = fEventIdx;
 	uint8 j = fEventCcs;
 	uint8 t = 2;
+	uint16 handled = 0;
 
 	while (1) {
 		uint32 temp = B_LENDIAN_TO_HOST_INT32(fEventRing[i].flags);
@@ -4333,13 +4570,32 @@ XHCI::ProcessEvents()
 			if (!--t)
 				break;
 		}
+
+		// Under load new events can arrive as fast as they are handled. Give
+		// the handled ones back now and then, or the ring runs full: the
+		// controller stops working then, and QEMU drops the events. The busy
+		// flag stays set, this loop is not done yet.
+		if (++handled == XHCI_MAX_EVENTS / 4) {
+			handled = 0;
+			_SetEventDequeue(i, 0);
+		}
 	}
 
 	fEventIdx = i;
 	fEventCcs = j;
 
-	uint64 addr = fErst->rs_addr + i * sizeof(xhci_trb);
-	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)addr | ERDP_BUSY);
+	_SetEventDequeue(i, ERDP_BUSY);
+}
+
+
+/*!	Tells the controller which events have been handled. \a flags may be
+	ERDP_BUSY, which clears that flag.
+*/
+void
+XHCI::_SetEventDequeue(uint16 index, uint32 flags)
+{
+	const uint64 addr = fErst->rs_addr + index * sizeof(xhci_trb);
+	WriteRunReg32(XHCI_ERDP_LO(0), (uint32)addr | flags);
 	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(addr >> 32));
 }
 

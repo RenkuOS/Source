@@ -77,6 +77,26 @@ UVCDeframer::PacketsLost()
 }
 
 
+/*!	Drops the frames still queued from the previous stream and the partly
+	collected one, so that a new stream does not begin with an old picture.
+	Only to be called while no transfer is running.
+*/
+void
+UVCDeframer::Reset()
+{
+	BAutolock l(fLocker);
+	while (!fFrames.IsEmpty())
+		delete (CamFrame*)fFrames.RemoveItem((int32)0);
+	while (acquire_sem_etc(fFrameSem, 1, B_RELATIVE_TIMEOUT, 0) == B_OK)
+		;
+	fInputBuffer.SetSize(0);
+	fID = 0;
+	fSynced = false;
+	fFrameBroken = false;
+	uvc_sof_order_reset(&fSOFOrder);
+}
+
+
 void
 UVCDeframer::_FinishFrame()
 {

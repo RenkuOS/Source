@@ -15,7 +15,8 @@ Pipe::Pipe(Object *parent)
 		fMaxBurst(0),
 		fBytesPerInterval(0),
 		fDataToggle(false),
-		fControllerCookie(NULL)
+		fControllerCookie(NULL),
+		fClosing(0)
 {
 	// all other init is to be done in InitCommon()
 }
@@ -83,6 +84,8 @@ Pipe::SubmitTransfer(Transfer *transfer)
 {
 	if (USBID() == UINT32_MAX)
 		return B_NO_INIT;
+	if (IsClosing())
+		return B_DEV_NOT_READY;
 
 	// ToDo: keep track of all submited transfers to be able to cancel them
 	return GetBusManager()->SubmitTransfer(transfer);
@@ -92,6 +95,13 @@ Pipe::SubmitTransfer(Transfer *transfer)
 status_t
 Pipe::CancelQueuedTransfers(bool force)
 {
+	// Only the teardown cancels by force (the pipe's or its device's
+	// destructor, before WaitForIdle()). A transfer queued after this cancel
+	// would never complete on a device that is gone, and would keep a
+	// reference to the pipe.
+	if (force)
+		atomic_set(&fClosing, 1);
+
 	return GetBusManager()->CancelQueuedTransfers(this, force);
 }
 
@@ -176,7 +186,7 @@ InterruptPipe::QueueInterrupt(void *data, size_t dataLength,
 	transfer->SetData((uint8 *)data, dataLength);
 	transfer->SetCallback(callback, callbackCookie);
 
-	status_t result = GetBusManager()->SubmitTransfer(transfer);
+	status_t result = SubmitTransfer(transfer);
 	if (result < B_OK)
 		delete transfer;
 	return result;
@@ -232,7 +242,7 @@ BulkPipe::QueueBulk(void *data, size_t dataLength, usb_callback_func callback,
 	transfer->SetData((uint8 *)data, dataLength);
 	transfer->SetCallback(callback, callbackCookie);
 
-	status_t result = GetBusManager()->SubmitTransfer(transfer);
+	status_t result = SubmitTransfer(transfer);
 	if (result < B_OK)
 		delete transfer;
 	return result;
@@ -253,7 +263,7 @@ BulkPipe::QueueBulkV(iovec *vector, size_t vectorCount,
 	transfer->SetVector(vector, vectorCount);
 	transfer->SetCallback(callback, callbackCookie);
 
-	status_t result = GetBusManager()->SubmitTransfer(transfer);
+	status_t result = SubmitTransfer(transfer);
 	if (result < B_OK)
 		delete transfer;
 	return result;
@@ -274,7 +284,7 @@ BulkPipe::QueueBulkV(physical_entry *vector, size_t vectorCount,
 	transfer->SetVector(vector, vectorCount);
 	transfer->SetCallback(callback, callbackCookie);
 
-	status_t result = GetBusManager()->SubmitTransfer(transfer);
+	status_t result = SubmitTransfer(transfer);
 	if (result < B_OK)
 		delete transfer;
 	return result;
@@ -331,7 +341,7 @@ IsochronousPipe::QueueIsochronous(void *data, size_t dataLength,
 	transfer->SetCallback(callback, callbackCookie);
 	transfer->SetIsochronousData(isochronousData);
 
-	status_t result = GetBusManager()->SubmitTransfer(transfer);
+	status_t result = SubmitTransfer(transfer);
 	if (result < B_OK)
 		delete transfer;
 	return result;
@@ -520,7 +530,7 @@ ControlPipe::QueueRequest(uint8 requestType, uint8 request, uint16 value,
 	transfer->SetData((uint8 *)data, dataLength);
 	transfer->SetCallback(callback, callbackCookie);
 
-	status_t result = GetBusManager()->SubmitTransfer(transfer);
+	status_t result = SubmitTransfer(transfer);
 	if (result < B_OK)
 		delete transfer;
 	return result;

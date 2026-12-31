@@ -3,6 +3,8 @@ SubDir HAIKU_TOP src tests kits shared ;
 AddSubDirSupportedPlatforms libbe_test ;
 
 UsePrivateHeaders shared ;
+UsePrivateSystemHeaders ;
+	# for RWLockManager
 
 UnitTestLib libsharedtest.so :
 	SharedTestAddon.cpp
@@ -19,6 +21,7 @@ UnitTestLib libsharedtest.so :
 	LRUCacheTest.cpp
 	MemoryRingIOTest.cpp
 	NaturalCompareTest.cpp
+	RWLockManagerTest.cpp
 
 	: be shared bnetapi [ TargetLibstdc++ ] [ TargetLibsupc++ ]
 ;

@@ -2215,7 +2215,7 @@ thread_exit(void)
 		bigtime_t now = system_time();
 
 		InterruptsSpinLocker signalLocker(kernelTeam->signal_lock);
-		SpinLocker teamTimeLocker(kernelTeam->time_lock);
+		SpinLocker teamTimeLocker(team->time_lock);
 		SpinLocker threadTimeLocker(thread->time_lock);
 
 		thread->kernel_time += now - thread->last_time;
@@ -2236,8 +2236,11 @@ thread_exit(void)
 
 		threadTimeLocker.Unlock();
 
-		// put the thread into the kernel team until it dies
+		// Put the thread into the kernel team until it dies. Never hold the
+		// time locks of both teams: a timer hook that runs with the old team's
+		// lock can wait for a CPU that waits for the kernel team's.
 		remove_thread_from_team(team, thread);
+		teamTimeLocker.SetTo(kernelTeam->time_lock, false);
 		insert_thread_into_team(kernelTeam, thread);
 
 		teamTimeLocker.Unlock();

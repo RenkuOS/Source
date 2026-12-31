@@ -1,6 +1,8 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Felipe De Bene.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 
 
@@ -72,6 +74,7 @@ A2dpStream::A2dpStream(const bdaddr_t& address)
 	fPacket(NULL),
 	fFrameSamples(0),
 	fFilled(0),
+	fPacketLimit(sizeof(fBuffer)),
 	fUsed(kMediaHeader),
 	fFrames(0),
 	fSequence(0),
@@ -189,11 +192,21 @@ A2dpStream::Open(uint32 sampleRate)
 	else
 		return B_BAD_VALUE;
 
-	fSignaling = _Connect(kPsmAvdtp);
-	if (fSignaling < 0) {
+	int channel = _Connect(kPsmAvdtp);
+	if (channel < 0) {
 		status_t status = errno;
 		TRACE("signaling channel: %s\n", strerror(status));
 		return status;
+	}
+	{
+		// under the lock, or Abort() can miss the socket
+		BAutolock _(fSocketLock);
+		fSignaling = channel;
+	}
+	if (atomic_get(&fAborted) != 0) {
+		// aborted before the socket was seen: nobody shut it down
+		Close();
+		return B_CANCELED;
 	}
 
 	uint8 reply[512];
@@ -262,12 +275,21 @@ A2dpStream::Open(uint32 sampleRate)
 		return B_ERROR;
 	}
 
-	fMedia = _Connect(kPsmAvdtp);
-	if (fMedia < 0) {
+	channel = _Connect(kPsmAvdtp);
+	if (channel < 0) {
 		status = errno;
 		TRACE("media channel: %s\n", strerror(status));
 		Close();
 		return status;
+	}
+	{
+		// under the lock, or Abort() can miss the socket
+		BAutolock _(fSocketLock);
+		fMedia = channel;
+	}
+	if (atomic_get(&fAborted) != 0) {
+		Close();
+		return B_CANCELED;
 	}
 
 	if (_Request(kStart, &parameter, 1, reply, sizeof(reply)) < 0) {
@@ -316,6 +338,9 @@ A2dpStream::Write(const int16* samples, size_t frames)
 		return B_CANCELED;
 
 	while (frames > 0) {
+		// the encoder can still hold the last frame's buffer
+		if (fFilled == 0 && av_frame_make_writable(fFrame) < 0)
+			return B_NO_MEMORY;
 		size_t count = fFrameSamples - fFilled;
 		if (count > frames)
 			count = frames;

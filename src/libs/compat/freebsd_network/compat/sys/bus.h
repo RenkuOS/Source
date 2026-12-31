@@ -19,10 +19,10 @@
 #define	FILTER_SCHEDULE_THREAD	B_INVOKE_SCHEDULER
 
 /* Note that we reversed the original order, so whenever actual (negative)
-   numbers are used in a driver, we have to change it. */
+   numbers are used in a driver, we have to change it. The lowest wins. */
 #define BUS_PROBE_SPECIFIC		0
-#define BUS_PROBE_LOW_PRIORITY	10
 #define BUS_PROBE_DEFAULT		20
+#define BUS_PROBE_LOW_PRIORITY	40
 #define BUS_PROBE_GENERIC		100
 
 #define __BUS_ACCESSOR(varp, var, ivarp, ivar, type)						\
@@ -105,6 +105,7 @@ void device_set_softc(device_t dev, void *softc);
 int device_printf(device_t dev, const char *, ...) __printflike(2, 3);
 void device_set_desc(device_t dev, const char *desc);
 void device_set_desc_copy(device_t dev, const char *desc);
+void device_set_descf(device_t dev, const char *format, ...) __printflike(2, 3);
 const char *device_get_desc(device_t dev);
 device_t device_get_parent(device_t dev);
 u_int32_t device_get_flags(device_t dev);

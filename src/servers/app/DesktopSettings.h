@@ -71,6 +71,7 @@ public:
 			bool				ShowAllDraggers() const;
 
 			int32				WorkspacesCount() const;
+			float				SystemUIScale() const;
 			int32				WorkspacesColumns() const;
 			int32				WorkspacesRows() const;
 			const BMessage*		WorkspacesMessage(int32 index) const;
@@ -110,7 +111,8 @@ public:
 			void				SetDefaultPlainFont(const ServerFont& font);
 			void				SetDefaultBoldFont(const ServerFont& font);
 			void				SetDefaultFixedFont(const ServerFont& font);
-			bool				SetUIScale(float scale);
+			void				SetSystemUIScale(float scale);
+			bool				ApplyUIScale(float scale);
 
 			void				SetScrollBarInfo(const scroll_bar_info& info);
 			void				SetMenuInfo(const menu_info& info);

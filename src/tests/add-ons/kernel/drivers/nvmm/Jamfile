@@ -5,6 +5,7 @@ UseHeaders [ FDirName $(HAIKU_TOP) headers libs nvmm ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src libs nvmm driver include ] : true ;
 UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers nvmm ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel drivers nvmm x86 ] ;
 
 UsePrivateKernelHeaders ;
 
@@ -27,4 +28,8 @@ SimpleTest libnvmm_preempt_race :
 
 SimpleTest libnvmm_irqchip_test :
 	h_irqchip_test.c
+;
+
+SimpleTest libnvmm_x86_logic_test :
+	h_x86_logic_test.c
 ;

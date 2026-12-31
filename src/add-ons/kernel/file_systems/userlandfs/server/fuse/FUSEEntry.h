@@ -5,6 +5,8 @@
 #ifndef USERLAND_FS_FUSE_ENTRY_H
 #define USERLAND_FS_FUSE_ENTRY_H
 
+#include <pthread.h>
+
 #include <new>
 
 #include <RWLockManager.h>
@@ -77,6 +79,18 @@ struct FUSEEntry : DoublyLinkedListLinkImpl<FUSEEntry> {
 typedef DoublyLinkedList<FUSEEntry> FUSEEntryList;
 
 
+struct FUSEAppendLock {
+	FUSEAppendLock()	{ pthread_mutex_init(&fMutex, NULL); }
+	~FUSEAppendLock()	{ pthread_mutex_destroy(&fMutex); }
+
+	bool Lock()			{ return pthread_mutex_lock(&fMutex) == 0; }
+	void Unlock()		{ pthread_mutex_unlock(&fMutex); }
+
+private:
+	pthread_mutex_t	fMutex;
+};
+
+
 struct FUSENode : RWLockable {
 	ino_t			id;
 	FUSEEntryList	entries;
@@ -84,6 +98,7 @@ struct FUSENode : RWLockable {
 	int32			refCount;
 	int32			cacheCount;
 	bool			dirty;
+	FUSEAppendLock	appendLock;
 	FUSENode*		hashLink;
 
 	FUSENode(ino_t id, int type)

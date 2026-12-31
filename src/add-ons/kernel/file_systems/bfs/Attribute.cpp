@@ -164,6 +164,7 @@ Attribute::Open(const char* name, int openMode, attr_cookie** _cookie)
 
 	// initialize the cookie
 	strlcpy(cookie->name, fName, B_ATTR_NAME_LENGTH);
+	cookie->type = fSmall != NULL ? fSmall->Type() : fAttribute->Type();
 	cookie->open_mode = openMode;
 	cookie->create = false;
 
@@ -226,8 +227,9 @@ status_t
 Attribute::_Truncate()
 {
 	if (fSmall != NULL) {
-		// TODO: as long as Inode::_AddSmallData() works like it does,
-		// we've got nothing to do here
+		// TODO: this should remove the data. A write at position 0 replaces it
+		// anyway (see Inode::_AddSmallData()), but a write at any other
+		// position keeps the rest.
 		return B_OK;
 	}
 

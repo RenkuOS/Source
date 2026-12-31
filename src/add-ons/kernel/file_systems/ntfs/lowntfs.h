@@ -13,6 +13,7 @@
 struct lowntfs_context {
 	void* haiku_fs_volume;
 	void* current_close_state_vnode;
+	u64 busy_vnode;
 
 	ntfs_volume* vol;
 	char* abs_mnt_point;
@@ -25,7 +26,8 @@ struct lowntfs_context {
 };
 
 int* ntfs_haiku_get_close_state(struct lowntfs_context *ctx, u64 ino);
-void ntfs_haiku_put_close_state(struct lowntfs_context *ctx, u64 ino, u64 ghost);
+void ntfs_haiku_put_close_state(struct lowntfs_context *ctx, u64 parent,
+	const char* name, const char* dosName, u64 ghost, int removed);
 
 enum {
 	CLOSE_GHOST = 1,

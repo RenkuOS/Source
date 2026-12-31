@@ -69,7 +69,7 @@ DNSClientServiceItem::DNSClientServiceItem(BNetworkSettings& settings)
 
 DNSClientServiceItem::~DNSClientServiceItem()
 {
-	if (fView->Parent() == NULL)
+	if (fView != NULL && fView->Parent() == NULL)
 		delete fView;
 
 	delete fItem;
@@ -103,14 +103,14 @@ DNSClientServiceItem::View()
 status_t
 DNSClientServiceItem::Revert()
 {
-	return B_OK;
+	return fView != NULL ? fView->Revert() : B_OK;
 }
 
 
 bool
 DNSClientServiceItem::IsRevertable()
 {
-	return false;
+	return fView != NULL && fView->IsRevertable();
 }
 
 

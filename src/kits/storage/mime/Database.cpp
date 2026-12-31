@@ -92,6 +92,21 @@ Database::~Database()
 {
 }
 
+
+/*!	\brief Forgets everything that is remembered of the database's files.
+
+	To be called when they changed without this object, as they do when a package
+	that contains MIME types is activated or deactivated.
+*/
+void
+Database::Invalidate()
+{
+	fAssociatedTypes.Invalidate();
+	fInstalledTypes.Invalidate();
+	fSnifferRules.Invalidate();
+	fSupportingApps.Invalidate();
+}
+
 // InitCheck
 /*! \brief Returns the initialization status of the object.
 	\return

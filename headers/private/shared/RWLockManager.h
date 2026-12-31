@@ -48,6 +48,10 @@ private:
 };
 
 
+/*!	Locks and unlocks RWLockable objects.
+	A thread may write-lock an object it has write-locked already, but it must
+	not read-lock it: that would wait for itself.
+*/
 class RWLockManager {
 public:
 								RWLockManager();

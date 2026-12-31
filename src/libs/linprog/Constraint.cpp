@@ -104,8 +104,8 @@ Constraint::SetLeftSide(SummandList* summands, bool deleteOldSummands)
 			Summand* nextSummand = summands->ItemAt(a);
 			if (summand->Var() == nextSummand->Var()) {
 				summand->SetCoeff(summand->Coeff() + nextSummand->Coeff());
+				// the list owns its summands: RemoveItem() deletes nextSummand
 				summands->RemoveItem(nextSummand);
-				delete nextSummand;
 				a--;	
 			}
 		}
@@ -369,7 +369,9 @@ Constraint::PrintToStream()
 Constraint::Constraint(LinearSpec* ls, SummandList* summands, OperatorType op,
 	double rightSide, double penaltyNeg, double penaltyPos)
 	:
-	fLS(ls),
+	// LinearSpec::AddConstraint() sets fLS and counts the references to the
+	// variables; setting it here made SetLeftSide() count them a second time
+	fLS(NULL),
 	fLeftSide(NULL),
 	fOp(op),
 	fRightSide(rightSide),

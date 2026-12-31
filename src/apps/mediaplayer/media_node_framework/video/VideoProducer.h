@@ -33,6 +33,7 @@ public:
 	
 	virtual	status_t		InitCheck() const
 								{ return fInitStatus; }
+			void			RequestFrameRedraw();
 	
 	// BMediaNode interface
 public:
@@ -116,6 +117,8 @@ protected:
 
 		thread_id			fThread;
 		sem_id				fFrameSync;
+		BLocker				fFrameSyncLock;
+		int32				fRedrawRequested;
 
 		// The remaining variables should be declared volatile, but they
 		// are not here to improve the legibility of the sample code.

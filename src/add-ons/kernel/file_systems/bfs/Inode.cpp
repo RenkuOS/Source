@@ -560,11 +560,11 @@ Inode::SetFileCache(void* cache)
 	// have write locked inodes with modified pages: the file the attribute
 	// belongs to (when its attribute directory is created, or by a rename
 	// that moves an attribute out of the small_data section), a file the
-	// rename replaces, and the attribute itself when it is new. The page
-	// writer needs the read lock of an inode to write its pages (see
-	// bfs_io()), so the write must not wait for it to get the device under
-	// its modified page quota. A regular file's data is written before its
-	// inode is locked in the transaction (see WriteAt()).
+	// rename replaces. The page writer needs the read lock of an inode to
+	// write its pages (see bfs_io()), so the write must not wait for it to
+	// get the device under its modified page quota. A regular file's data is
+	// written before its inode is locked in the transaction, and the inode
+	// that is written is never locked by it meanwhile (see WriteAt()).
 	if (cache != NULL && IsAttribute())
 		file_cache_set_write_throttled(cache, false);
 }
@@ -879,6 +879,12 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 		while (!last->IsLast(node))
 			last = last->Next();
 
+		// A write at the start replaces the attribute, any other write only
+		// changes a part of it, and keeps what follows.
+		size_t newDataSize = pos + length;
+		if (pos > 0 && newDataSize < item->DataSize())
+			newDataSize = item->DataSize();
+
 		// try to change the attributes value
 		if (item->data_size > pos + length
 			|| force
@@ -916,7 +922,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 
 			// Normally, we can just overwrite the attribute data as the size
 			// is specified by the type and does not change that often
-			if (pos + length != item->DataSize()) {
+			if (newDataSize != item->DataSize()) {
 				// move the attributes after the current one
 				small_data* next = item->Next();
 				if (!next->IsLast(node)) {
@@ -933,7 +939,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 						- (uint8*)last);
 				}
 
-				item->data_size = HOST_ENDIAN_TO_BFS_INT16(pos + length);
+				item->data_size = HOST_ENDIAN_TO_BFS_INT16(newDataSize);
 			}
 
 			item->type = HOST_ENDIAN_TO_BFS_INT32(type);
@@ -944,7 +950,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 			}
 			if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 				return B_BAD_ADDRESS;
-			item->Data()[pos + length] = '\0';
+			item->Data()[newDataSize] = '\0';
 
 			return B_OK;
 		}
@@ -977,7 +983,7 @@ Inode::_AddSmallData(Transaction& transaction, NodeGetter& nodeGetter,
 	memset(item, 0, spaceNeeded);
 	item->type = HOST_ENDIAN_TO_BFS_INT32(type);
 	item->name_size = HOST_ENDIAN_TO_BFS_INT16(nameLength);
-	item->data_size = HOST_ENDIAN_TO_BFS_INT16(length);
+	item->data_size = HOST_ENDIAN_TO_BFS_INT16(pos + length);
 	strcpy(item->Name(), name);
 	if (user_memcpy(item->Data() + pos, data, length) < B_OK)
 		return B_BAD_ADDRESS;
@@ -1293,19 +1299,28 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 		status = _AddSmallData(transaction, node, name, type, pos, buffer,
 			*_length);
 		if (status == B_DEVICE_FULL) {
-			if (smallData != NULL) {
-				// remove the old attribute from the small data section - there
-				// is no space left for the new data
-				status = _RemoveSmallData(transaction, node, name);
-			} else
-				status = B_OK;
-
-			if (status == B_OK)
-				status = CreateAttribute(transaction, name, type, &attribute);
+			status = CreateAttribute(transaction, name, type, &attribute);
 			if (status != B_OK)
 				RETURN_ERROR(status);
 
-			created = true;
+			if (smallData != NULL) {
+				// There is no space left for the new data in the small data
+				// section: remove the old attribute from it. Unless this write
+				// replaces the attribute, its file gets the old data first.
+				// Only the owner of the journal changes the small data section,
+				// so smallData is still valid.
+				if (pos > 0) {
+					size_t keptLength = smallData->DataSize();
+					status = attribute->WriteAt(transaction, 0,
+						smallData->Data(), &keptLength);
+				}
+				if (status == B_OK)
+					status = _RemoveSmallData(transaction, node, name);
+				if (status != B_OK) {
+					ReleaseAttribute(attribute);
+					RETURN_ERROR(status);
+				}
+			}
 		} else if (status == B_OK) {
 			// Update status time on attribute write
 			Node().status_change_time = HOST_ENDIAN_TO_BFS_INT64(
@@ -1318,9 +1333,11 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 	if (attribute != NULL) {
 		WriteLocker writeLocker(attribute->fLock);
 
-		if (hasIndex || fVolume->CheckForLiveQuery(name)) {
+		if (pos == 0 && (hasIndex || fVolume->CheckForLiveQuery(name))) {
 			// Save the old attribute data (if this fails, oldLength will
-			// reflect it)
+			// reflect it). The index is only updated for a write at the
+			// start, see below. An attribute that was just created with the
+			// old data must not be read here: it is locked by the transaction.
 			while (attribute->Size() > 0) {
 				bigtime_t oldModified = attribute->LastModified();
 				writeLocker.Unlock();
@@ -1339,7 +1356,9 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 			}
 		}
 
-		// check if the data fits into the small_data section again
+		// Check if the data fits into the small_data section again. Only a
+		// write at the start may move the attribute back, as it replaces it:
+		// the rest of the file would be lost with any other write.
 		NodeGetter node(fVolume);
 		status = node.SetToWritable(transaction, this);
 		if (status != B_OK) {
@@ -1348,8 +1367,11 @@ Inode::WriteAttribute(Transaction& transaction, const char* name, int32 type,
 			return status;
 		}
 
-		status = _AddSmallData(transaction, node, name, type, pos, buffer,
-			*_length);
+		status = B_DEVICE_FULL;
+		if (pos == 0) {
+			status = _AddSmallData(transaction, node, name, type, pos, buffer,
+				*_length);
+		}
 
 		if (status == B_OK) {
 			// it does - remove its file
@@ -1843,6 +1865,17 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 	} else
 		writeLocker.Unlock();
 
+	// An inode that was created in this transaction is still locked by it, and
+	// must not be while its data is written: this thread may have to read a
+	// page it writes only a part of, or write pages back when memory is low.
+	// bfs_io() hands its read lock over to the thread that finishes the I/O,
+	// which cannot be done with a read lock that is nested in our write lock.
+	// As the transaction is started, no other thread can have set the flag.
+	const bool lockedInTransaction = transaction.IsStarted()
+		&& (Flags() & INODE_IN_TRANSACTION) != 0;
+	if (lockedInTransaction)
+		rw_lock_write_unlock(&fLock);
+
 	if (status == B_OK) {
 		if (oldSize < pos && gapLockedExclusively)
 			status = FillGapWithZeros(oldSize, pos);
@@ -1852,6 +1885,9 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 		if (status == B_OK && length != 0)
 			status = file_cache_write(FileCache(), NULL, pos, buffer, _length);
 	}
+
+	if (lockedInTransaction)
+		rw_lock_write_lock(&fLock);
 
 	// A growing write that did not get all its data into the file must not
 	// keep the new size: the part it did not write would read what its new

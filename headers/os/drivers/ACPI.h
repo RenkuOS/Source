@@ -297,6 +297,9 @@ struct acpi_module_info {
 	/* Register Access */
 	status_t	(*read_bit_register)(uint32 regid, uint32 *val);
 	status_t	(*write_bit_register)(uint32 regid, uint32 val);
+
+	/* Back from a sleep state that returns (S1 to S3) */
+	status_t	(*leave_sleep_state)(uint8 state);
 };
 
 

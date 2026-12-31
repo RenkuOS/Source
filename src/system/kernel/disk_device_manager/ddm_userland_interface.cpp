@@ -1461,6 +1461,10 @@ _user_delete_child_partition(partition_id partitionID, int32* _changeCounter,
 	if (child->Parent() != partition)
 		return B_BAD_VALUE;
 
+	// Deleting the child would forcibly unmount its volumes, even when in use.
+	if (child->IsMounted() || child->IsChildMounted())
+		return B_BUSY;
+
 	// mark the partition and child busy and unlock
 	if (partition->IsBusy() || !child->CheckAndMarkBusy(true))
 		return B_BUSY;

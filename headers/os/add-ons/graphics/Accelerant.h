@@ -88,6 +88,7 @@ enum {
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
 	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
 	B_ACCELERANT_RESUME,					/* optional */
+	B_ACCELERANT_SET_INTERNAL_PANEL_POWER = 0x10000202,	/* optional */
 	B_ACCELERANT_GET_LAYER_CAPABILITIES = 0x10000300,	/* optional */
 	B_ACCELERANT_VALIDATE_LAYER_BUFFER,					/* optional */
 	B_ACCELERANT_COMMIT_LAYERS,							/* optional */
@@ -358,6 +359,12 @@ typedef status_t (*accelerant_resume)(void);
 	   (for example on lid close and open). Resume must restore panel power or
 	   DPMS state so app_server can re-apply the active display mode. Both
 	   hooks must be provided together. */
+typedef status_t (*accelerant_set_internal_panel_power)(bool enabled);
+	/* Called by app_server for laptop clamshell mode (lid closed with an
+	   active external display). Turning the internal panel off succeeds only
+	   when an external display is connected and keeps the internal panel off
+	   across subsequent DPMS transitions (e.g. screen saver wake) until
+	   re-enabled. */
 
 typedef uint64 accelerant_buffer_handle;
 	/* Opaque handle issued by the driver's client library; 0 is invalid. */

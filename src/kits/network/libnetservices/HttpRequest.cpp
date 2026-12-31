@@ -518,6 +518,8 @@ BHttpRequest::_ProtocolLoop()
 		// Result reset
 		fHeaders.Clear();
 		_ResultHeaders().Clear();
+		_SetResultStatusCode(0);
+		_ResultStatusText().Truncate(0);
 
 		if (!is_safe_in_request(fUrl.Host()) || !is_safe_in_request(fUrl.Path())
 			|| !is_safe_in_request(fUrl.Request())
@@ -939,6 +941,7 @@ BHttpRequest::_MakeRequest()
 		if (fRequestStatus < kRequestStatusReceived) {
 			_ParseStatus();
 
+			// If the status line is still incomplete, the code is 0
 			if (fOptFollowLocation
 					&& IsRedirectionStatusCode(fResult.StatusCode()))
 				disableListener = true;

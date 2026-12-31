@@ -789,11 +789,11 @@ ATAChannel::ExecutePIOTransfer(ATARequest *request)
 
 		if (*bytesLeft > 0) {
 			// wait for next block to be ready
-			if (Wait(ATA_STATUS_DATA_REQUEST, ATA_STATUS_BUSY,
-				ATA_CHECK_ERROR_BIT | ATA_CHECK_DEVICE_FAULT,
-				timeout) != B_OK) {
-				TRACE_ERROR("timeout waiting for device to request data\n");
-				result = B_TIMED_OUT;
+			result = Wait(ATA_STATUS_DATA_REQUEST, ATA_STATUS_BUSY,
+				ATA_CHECK_ERROR_BIT | ATA_CHECK_DEVICE_FAULT, timeout);
+			if (result != B_OK) {
+				TRACE_ERROR("%s waiting for device to request data\n",
+					result == B_TIMED_OUT ? "timeout" : "error");
 				break;
 			}
 		}

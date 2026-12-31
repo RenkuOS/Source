@@ -75,6 +75,7 @@ public:
 			tcp_state	State() const { return fState; }
 			bool		IsBound() const;
 			bool		IsLocal() const;
+			bool		IsReusable() const;
 
 			status_t	DelayedAcknowledge();
 
@@ -110,6 +111,7 @@ private:
 			void		_NotifyReader();
 			bool		_ShouldReceive() const;
 			status_t	_ClosedSendStatus();
+			status_t	_ClosedReceiveStatus() const;
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 							net_buffer* buffer);
@@ -238,6 +240,7 @@ private:
 	net_timer		fPersistTimer;
 	net_timer		fDelayedAcknowledgeTimer;
 	net_timer		fTimeWaitTimer;
+	uint32			fTimeWaitStart;
 };
 
 #endif	// TCP_ENDPOINT_H

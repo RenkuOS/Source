@@ -1925,21 +1925,40 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			// gets:
 			//	1) float - scale, 1.0 = 100%
 			float scale;
-			if (link.Read<float>(&scale) != B_OK)
+			if (link.Read<float>(&scale) == B_OK)
+				fDesktop->SetUIScale(-1, scale);
+			break;
+		}
+
+		case AS_SET_WORKSPACE_UI_SCALE:
+		{
+			// gets:
+			//	1) int32 - workspace, -1 for the system's scale
+			//	2) float - scale, 1.0 = 100%, 0 for the system's
+			int32 workspace;
+			float scale;
+			if (link.Read<int32>(&workspace) == B_OK
+				&& link.Read<float>(&scale) == B_OK)
+				fDesktop->SetUIScale(workspace, scale);
+			break;
+		}
+
+		case AS_GET_WORKSPACE_UI_SCALE:
+		{
+			// gets:
+			//	1) int32 - workspace, -1 for the system's scale
+			// returns:
+			//	1) float - scale, 1.0 = 100%, 0 if it uses the system's
+			int32 workspace;
+			if (link.Read<int32>(&workspace) != B_OK) {
+				fLink.StartMessage(B_BAD_VALUE);
+				fLink.Flush();
 				break;
-
-			bool changed;
-			{
-				LockedDesktopSettings settings(fDesktop);
-				changed = settings.SetUIScale(scale);
 			}
 
-			// Applications get the new font sizes and scale through
-			// AS_GET_SYSTEM_FONTS.
-			if (changed) {
-				BMessage update(B_FONTS_UPDATED);
-				fDesktop->SendMessageToAllClients(&update);
-			}
+			fLink.StartMessage(B_OK);
+			fLink.Attach<float>(fDesktop->UIScale(workspace));
+			fLink.Flush();
 			break;
 		}
 
@@ -3573,6 +3592,25 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (get_team_info(fClientTeam, &teamInfo) == B_OK
 				&& teamInfo.uid == 0) {
 				status = fDesktop->SetDisplaySuspended(suspended);
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_SET_INTERNAL_PANEL_POWER:
+		{
+			STRACE(("ServerApp %s: AS_SET_INTERNAL_PANEL_POWER\n",
+				Signature()));
+			bool enabled = true;
+			link.Read<bool>(&enabled);
+
+			team_info teamInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_team_info(fClientTeam, &teamInfo) == B_OK
+				&& teamInfo.uid == 0) {
+				status = fDesktop->SetInternalPanelPower(enabled);
 			}
 
 			fLink.StartMessage(status);

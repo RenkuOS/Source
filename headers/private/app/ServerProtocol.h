@@ -121,6 +121,8 @@ enum {
 	AS_GET_SYSTEM_FONTS,
 	AS_GET_SYSTEM_DEFAULT_FONT,
 	AS_SET_UI_SCALE,
+	AS_SET_WORKSPACE_UI_SCALE,
+	AS_GET_WORKSPACE_UI_SCALE,
 	AS_SYSTEM_FONT_CHANGED,
 
 	AS_GET_FONT_LIST_REVISION,
@@ -193,6 +195,7 @@ enum {
 
 	AS_CURRENT_WORKSPACE,
 	AS_ACTIVATE_WORKSPACE,
+	AS_UPDATE_UI_SCALE,
 	AS_SET_WORKSPACE_LAYOUT,
 	AS_GET_WORKSPACE_LAYOUT,
 	AS_GET_SCROLLBAR_INFO,
@@ -422,10 +425,12 @@ enum {
 	AS_BEGIN_WINDOW_DRAG		= 'RSwd',
 };
 
-// RenkuOS: suspend or resume the display via optional accelerant power hooks.
-// Root-only; takes a bool (suspended) and replies with status_t.
+// RenkuOS: suspend or resume the display via optional accelerant power hooks,
+// or suppress/restore the internal laptop panel for clamshell mode.
+// Root-only; takes a bool and replies with status_t.
 enum {
 	AS_SET_DISPLAY_SUSPENDED	= 'RSds',
+	AS_SET_INTERNAL_PANEL_POWER	= 'RSip',
 };
 
 // RenkuOS: semantic appearance mode (Light / Dark / Auto), accent color, and

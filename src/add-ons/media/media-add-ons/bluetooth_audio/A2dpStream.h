@@ -1,6 +1,8 @@
 /*
- * Copyright 2026, Haiku, Inc. All rights reserved.
+ * Copyright 2026, Felipe De Bene.
  * Distributed under the terms of the MIT License.
+ *
+ * SPDX-License-Identifier: MIT
  */
 #ifndef A2DP_STREAM_H
 #define A2DP_STREAM_H

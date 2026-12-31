@@ -56,6 +56,7 @@ public:
 			void			SaveGroup(AllocationGroup& group);
 			void			TransactionStarted();
 			void			TransactionAborted();
+			void			RebuildGroups();
 
 			status_t		ApplyPendingFrees(Transaction& transaction,
 								bool forLog = false);
@@ -128,6 +129,8 @@ private:
 										? fBusyBits[group] : NULL; }
 
 	static	status_t		_Initialize(BlockAllocator* self);
+			status_t		_InitializeAndRepair();
+			off_t			_ReservedBlocks() const;
 
 private:
 			Volume*			fVolume;

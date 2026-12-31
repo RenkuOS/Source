@@ -128,7 +128,8 @@ private:
 
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
-			void				_WaitForFrame();
+			bool				_WaitForFrame(bigtime_t timeout);
+			bigtime_t			_RefreshInterval();
 			void				_CompositeDamage(BRegion* present = NULL);
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
@@ -230,6 +231,13 @@ private:
 			volatile bool		fQuit;
 			bigtime_t			fNextFrame;
 			bool				fUsesRetrace;
+			// With the retrace: when the last one was seen, the time between
+			// two as measured, what a build takes, and how long a window may
+			// be left as it was while it draws again
+			bigtime_t			fLastRetrace;
+			bigtime_t			fMeasuredInterval;
+			bigtime_t			fBuildTime;
+			bigtime_t			fMaxHeld;
 			bool				fReportedPacing;
 
 			std::vector<Layer*>	fLayers;

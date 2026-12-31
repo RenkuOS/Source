@@ -757,9 +757,22 @@ arch_thread_enter_userspace(Thread* thread, addr_t entry, void* args1,
 	// pending, and exec() stays on the same thread, so a program that
 	// unmasked an exception and left one pending would cause an #MF in the
 	// kernel. FNINIT sets the control word to 0x037f, clears pending
-	// exceptions and resets the x87 registers.
+	// exceptions and resets the x87 state, but it keeps the contents of the
+	// x87/MMX registers, which would pass the previous program's data to the
+	// new one, so clear them too.
 	const uint32 initialMxcsr = 0x1f80;
 	asm volatile("fninit");
+	asm volatile(
+		"pxor	%%mm0, %%mm0;"
+		"pxor	%%mm1, %%mm1;"
+		"pxor	%%mm2, %%mm2;"
+		"pxor	%%mm3, %%mm3;"
+		"pxor	%%mm4, %%mm4;"
+		"pxor	%%mm5, %%mm5;"
+		"pxor	%%mm6, %%mm6;"
+		"pxor	%%mm7, %%mm7;"
+		"emms;"
+		: : : "memory");
 	asm volatile("ldmxcsr %0" : : "m" (initialMxcsr));
 
 	// Return to userland. Never returns.

@@ -37,7 +37,7 @@ RWLockManager::ReadLock(RWLockable* lockable)
 {
 	AutoLocker<RWLockManager> locker(this);
 
-	if (lockable->fWaiters.IsEmpty()) {
+	if (lockable->fOwner < 0 && lockable->fWaiters.IsEmpty()) {
 		lockable->fReaderCount++;
 		return true;
 	}
@@ -51,7 +51,7 @@ RWLockManager::TryReadLock(RWLockable* lockable)
 {
 	AutoLocker<RWLockManager> locker(this);
 
-	if (lockable->fWaiters.IsEmpty()) {
+	if (lockable->fOwner < 0 && lockable->fWaiters.IsEmpty()) {
 		lockable->fReaderCount++;
 		return true;
 	}
@@ -65,7 +65,7 @@ RWLockManager::ReadLockWithTimeout(RWLockable* lockable, bigtime_t timeout)
 {
 	AutoLocker<RWLockManager> locker(this);
 
-	if (lockable->fWaiters.IsEmpty()) {
+	if (lockable->fOwner < 0 && lockable->fWaiters.IsEmpty()) {
 		lockable->fReaderCount++;
 		return B_OK;
 	}
@@ -101,7 +101,8 @@ RWLockManager::WriteLock(RWLockable* lockable)
 		return true;
 	}
 
-	if (lockable->fReaderCount == 0 && lockable->fWaiters.IsEmpty()) {
+	if (lockable->fOwner < 0 && lockable->fReaderCount == 0
+		&& lockable->fWaiters.IsEmpty()) {
 		lockable->fOwnerCount = 1;
 		lockable->fOwner = find_thread(NULL);
 		return true;
@@ -123,7 +124,8 @@ RWLockManager::TryWriteLock(RWLockable* lockable)
 		return true;
 	}
 
-	if (lockable->fReaderCount == 0 && lockable->fWaiters.IsEmpty()) {
+	if (lockable->fOwner < 0 && lockable->fReaderCount == 0
+		&& lockable->fWaiters.IsEmpty()) {
 		lockable->fOwnerCount++;
 		lockable->fOwner = thread;
 		return true;
@@ -145,7 +147,8 @@ RWLockManager::WriteLockWithTimeout(RWLockable* lockable, bigtime_t timeout)
 		return B_OK;
 	}
 
-	if (lockable->fReaderCount == 0 && lockable->fWaiters.IsEmpty()) {
+	if (lockable->fOwner < 0 && lockable->fReaderCount == 0
+		&& lockable->fWaiters.IsEmpty()) {
 		lockable->fOwnerCount++;
 		lockable->fOwner = thread;
 		return B_OK;

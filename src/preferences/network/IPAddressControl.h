@@ -21,6 +21,8 @@ public:
 			bool				AllowEmpty() const;
 			void				SetAllowEmpty(bool empty);
 
+	static	bool				IsValidAddress(int family, const char* text);
+
 	virtual	void				AttachedToWindow();
 	virtual	void				MessageReceived(BMessage* message);
 

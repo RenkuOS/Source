@@ -68,6 +68,16 @@ AssociatedTypes::~AssociatedTypes()
 {
 }
 
+
+/*!	\brief Forgets what was read from the database, after it was changed by
+	something else than this object. It is read again when it is needed.
+*/
+void
+AssociatedTypes::Invalidate()
+{
+	fHaveDoneFullBuild = false;
+}
+
 // GetAssociatedTypes
 /*! \brief Returns a list of mime types associated with the given file
 	extension in the pre-allocated \c BMessage pointed to by \c types.

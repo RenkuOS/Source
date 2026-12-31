@@ -156,6 +156,28 @@ device_set_desc_copy(device_t dev, const char *desc)
 }
 
 
+/*!	Sets a description formatted like printf() (FreeBSD 14 and later). */
+void
+device_set_descf(device_t dev, const char *format, ...)
+{
+	char buffer[128];
+	va_list args;
+
+	va_start(args, format);
+	vsnprintf(buffer, sizeof(buffer), format, args);
+	va_end(args);
+
+	char *description = strdup(buffer);
+	if (description == NULL)
+		return;
+
+	if ((dev->flags & DEVICE_DESC_ALLOCED) != 0)
+		free((char *)dev->description);
+	dev->description = description;
+	dev->flags |= DEVICE_DESC_ALLOCED;
+}
+
+
 const char *
 device_get_desc(device_t dev)
 {
@@ -563,7 +585,7 @@ __haiku_probe_drivers(device_t device, driver_t *drivers[])
 			= resolve_device_method(drivers[i], ID_device_probe);
 
 		int result = device->methods.device_probe(device);
-		if (result >= 0 && (selected == NULL || result > best)) {
+		if (result >= 0 && (selected == NULL || result < best)) {
 			selected = drivers[i];
 			best = result;
 		}

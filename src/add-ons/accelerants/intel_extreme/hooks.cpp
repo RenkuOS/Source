@@ -87,6 +87,8 @@ get_accelerant_hook(uint32 feature, void* data)
 			return (void*)intel_suspend;
 		case B_ACCELERANT_RESUME:
 			return (void*)intel_resume;
+		case B_ACCELERANT_SET_INTERNAL_PANEL_POWER:
+			return (void*)intel_set_internal_panel_power;
 
 		/* cursor managment */
 		case B_SET_CURSOR_SHAPE:

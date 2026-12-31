@@ -41,6 +41,7 @@
 #undef  __LITTLE_ENDIAN
 #else
 #undef  __BIG_ENDIAN
+#undef  __LITTLE_ENDIAN
 #define __LITTLE_ENDIAN 1
 #endif
 
@@ -6466,6 +6467,9 @@ struct bce_softc
 
 	/* Ticks until chip reset */
 	int			watchdog_timer;
+#ifdef __HAIKU__
+	u32			stop_count;
+#endif
 
 	/* Frame size and mbuf allocation size for RX frames. */
 	int			rx_bd_mbuf_alloc_size;

@@ -1,0 +1,28 @@
+SubDir HAIKU_TOP src add-ons kernel drivers network ether broadcom_bce ;
+
+UseHeaders [ FDirName $(HAIKU_TOP) src libs compat freebsd_network compat ]
+	: true ;
+UsePrivateHeaders net system ;
+UsePrivateKernelHeaders ;
+
+# if_bce.c and brgphy.c are kept as in FreeBSD 15.2, so their signedness
+# and unused-variable warnings are not fixed here.
+SubDirCcFlags [ FDefines _KERNEL=1 FBSD_DRIVER=1 _XOPEN_SOURCE ]
+	-Wno-pointer-sign -Wno-sign-compare -Wno-unused-but-set-variable ;
+
+UseHeaders [ FDirName $(SUBDIR) ] : true ;
+UseHeaders [ FDirName $(SUBDIR) .. broadcom570x ] : true ;
+
+SEARCH_SOURCE += [ FDirName $(SUBDIR) dev bce ] ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) .. broadcom570x dev mii ] ;
+
+KernelAddon broadcom_bce :
+	glue.c
+	brgphy.c
+	if_bce.c
+	: libfreebsd_network.a freebsd_mii.a
+	;
+
+ObjectHdrs [ FGristFiles brgphy$(SUFOBJ) if_bce$(SUFOBJ) ]
+	: [ FDirName $(HAIKU_COMMON_PLATFORM_OBJECT_DIR) libs compat freebsd_network ] ;
+Includes [ FGristFiles brgphy.c if_bce.c ] : <src!libs!compat!freebsd_network>miidevs.h ;

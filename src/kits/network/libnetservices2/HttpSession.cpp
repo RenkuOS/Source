@@ -9,9 +9,12 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <errno.h>
+#include <functional>
 #include <list>
 #include <map>
 #include <optional>
+#include <string.h>
 #include <vector>
 
 #include <AutoLocker.h>
@@ -26,6 +29,7 @@
 #include <NetBuffer.h>
 #include <NetServicesDefs.h>
 #include <NetworkAddress.h>
+#include <NetworkAddressResolver.h>
 #include <OS.h>
 #include <SecureSocket.h>
 #include <Socket.h>
@@ -50,6 +54,27 @@ using namespace BPrivate::Network;
 static constexpr ssize_t kMaxHeaderLineSize = 64 * 1024;
 
 
+/*!
+	\brief How long the TCP connect to the first address of a host may take when the host has an
+		address of the other family to try next.
+
+	IPv6 that is configured but does not reach the host usually does not fail: the connect hangs
+	until it times out. The price is that a host whose first address needs longer than this, and
+	whose other address does not work, cannot be reached. The same as in libnetservices.
+*/
+static constexpr bigtime_t kFallbackConnectTimeout = 5000000;
+
+
+/*!
+	\brief The timeout for opening the connection of a request that has no timeout.
+
+	All connections of a session are opened by its control thread, so a server that never answers
+	must not keep it forever. This is the limit the TCP stack has for a connect
+	(TCP_CONNECTION_TIMEOUT); here it also applies to each wait in the TLS handshake.
+*/
+static constexpr bigtime_t kDefaultConnectTimeout = 75000000;
+
+
 static int
 port_for(const BUrl& url)
 {
@@ -68,6 +93,44 @@ same_origin(const BUrl& a, const BUrl& b)
 	return a.Protocol() == b.Protocol() && a.Host().ICompare(b.Host()) == 0
 		&& port_for(a) == port_for(b);
 }
+
+
+/*!
+	\brief Whether a failed TCP connect is worth retrying with another address of the host.
+*/
+static bool
+is_unreachable_error(status_t error)
+{
+	switch (error) {
+		case B_TIMED_OUT:
+		case ECONNREFUSED:
+		case ECONNRESET:
+		case ENETUNREACH:
+		case ENETDOWN:
+		case EHOSTUNREACH:
+		case EHOSTDOWN:
+		case EADDRNOTAVAIL:
+			return true;
+		default:
+			return false;
+	}
+}
+
+
+/*!
+	\brief BSecureSocket that does the TLS handshake separately from the TCP connect.
+
+	Connect the socket with BSocket::Connect() first.
+*/
+class TlsSocket : public BSecureSocket {
+public:
+	status_t StartTls(const char* hostName)
+	{
+		if (auto status = InitCheck(); status != B_OK)
+			return status;
+		return _SetupConnect(hostName);
+	}
+};
 
 
 struct CounterDeleter {
@@ -96,7 +159,7 @@ public:
 
 	// Operational methods
 	void ResolveHostName();
-	void OpenConnection();
+	void OpenConnection(const std::function<bool()>& isCancelled);
 	void TransferRequest();
 	bool ReceiveResult();
 	void Disconnect() noexcept;
@@ -187,6 +250,9 @@ private:
 	std::list<BHttpSession::Request> fControlQueue;
 	std::deque<BHttpSession::Request> fDataQueue;
 	std::vector<int32> fCancelList;
+	std::map<int32, bool> fConnecting;
+		// the requests that the control thread took from its queue to connect
+		// them, and whether they were cancelled since
 	std::exception_ptr fFailure;
 		// set when one of the threads ended because of an internal error
 
@@ -284,6 +350,12 @@ BHttpSession::Impl::Cancel(int32 identifier)
 		}
 		return false;
 	});
+
+	// The control thread may be connecting it; the data thread does not know it then
+	if (auto it = fConnecting.find(identifier); it != fConnecting.end()) {
+		it->second = true;
+		return;
+	}
 
 	// Get it on the list for deletion in the data queue
 	fCancelList.push_back(identifier);
@@ -399,16 +471,37 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 			continue;
 
 		for (auto& request: requests) {
-			bool hasError = false;
+			auto isCancelled = [impl, id = request.Id()]() {
+				auto lock = AutoLocker<BLocker>(impl->fLock);
+				return impl->fQuitting.load() || impl->fConnecting[id];
+			};
+
+			std::exception_ptr error;
 			try {
-				request.ResolveHostName();
-				request.OpenConnection();
+				if (!isCancelled())
+					request.ResolveHostName();
+				if (!isCancelled())
+					request.OpenConnection(isCancelled);
 			} catch (...) {
-				request.SetError(std::current_exception());
-				hasError = true;
+				error = std::current_exception();
 			}
 
-			if (hasError) {
+			impl->fLock.Lock();
+			if (impl->fQuitting.load() || impl->fConnecting[request.Id()]) {
+				error = std::make_exception_ptr(BNetworkRequestError(
+					__PRETTY_FUNCTION__, BNetworkRequestError::Canceled));
+			} else if (!error && impl->fFailure) {
+				// The data thread is gone
+				error = impl->fFailure;
+			}
+			// From here on Cancel() leaves the request to the data thread
+			impl->fConnecting.erase(request.Id());
+			if (!error)
+				impl->fDataQueue.push_back(std::move(request));
+			impl->fLock.Unlock();
+
+			if (error) {
+				request.SetError(error);
 				// Do not add the request back to the queue; release the sem to do another round
 				// in case there is another item waiting because the limits of concurrent requests
 				// were reached
@@ -416,13 +509,6 @@ BHttpSession::Impl::ControlThreadFunc(void* arg)
 				continue;
 			}
 
-			impl->fLock.Lock();
-			if (impl->fFailure) {
-				// The data thread is gone
-				request.SetError(impl->fFailure);
-			} else
-				impl->fDataQueue.push_back(std::move(request));
-			impl->fLock.Unlock();
 			release_sem(impl->fDataQueueSem);
 		}
 	}
@@ -776,6 +862,7 @@ BHttpSession::Impl::GetRequestsForControlThread()
 			}
 			request.SetCounter(std::addressof(newIt->second));
 		}
+		fConnecting[request.Id()] = false;
 		requests.emplace_back(std::move(request));
 		return true;
 	});
@@ -959,26 +1046,82 @@ BHttpSession::Request::ResolveHostName()
 
 /*!
 	\brief Open the connection and make the socket non-blocking after opening it
+
+	BNetworkAddress prefers IPv6, which may be configured without working. When the host cannot be
+	reached at fRemoteAddress, this tries its first address of the other family, unless the request
+	was cancelled by then. Only a failed TCP connect does that: once the TCP connection is up, the
+	host can be reached, and TLS would only fail there again. A request that was cancelled during the
+	connect does not start the TLS handshake; the caller has to check for that.
+
+	This blocks the control thread, and with it all requests that are not connected yet, for at most
+	kFallbackConnectTimeout plus the timeout of the request (kDefaultConnectTimeout if it has none),
+	and for https also that timeout for each wait in the TLS handshake.
 */
 void
-BHttpSession::Request::OpenConnection()
+BHttpSession::Request::OpenConnection(const std::function<bool()>& isCancelled)
 {
-	// Set up the socket
-	if (fRequest.Url().Protocol() == "https") {
-		// To do: secure socket with callbacks to check certificates
-		fSocket = std::make_unique<BSecureSocket>();
-	} else {
-		fSocket = std::make_unique<BSocket>();
+	bigtime_t timeout = fRequest.Timeout();
+	if (timeout <= 0 || timeout == B_INFINITE_TIMEOUT)
+		timeout = kDefaultConnectTimeout;
+
+	// The host's first address of the other family, if it has one. This asks the cached resolver
+	// that ResolveHostName() used: a lookup for that family only would query DNS again.
+	const BString hostName = fRemoteAddress.HostName();
+	const int otherFamily = fRemoteAddress.Family() == AF_INET6 ? AF_INET : AF_INET6;
+	auto resolver = BNetworkAddressResolver::Resolve(hostName.String(), fRemoteAddress.Port());
+	BNetworkAddress other;
+	uint32 cookie = 0;
+	bool canFallBack = resolver.IsSet()
+		&& resolver->GetNextAddress(otherFamily, &cookie, other) == B_OK;
+
+	TlsSocket* tlsSocket = nullptr;
+	while (true) {
+		// Set up the socket
+		if (fRequest.Url().Protocol() == "https") {
+			// To do: secure socket with callbacks to check certificates
+			tlsSocket = new TlsSocket();
+			fSocket.reset(tlsSocket);
+		} else
+			fSocket = std::make_unique<BSocket>();
+
+		// Open the TCP connection only, also for https
+		auto status = fSocket->BSocket::Connect(fRemoteAddress,
+			canFallBack ? std::min(timeout, kFallbackConnectTimeout) : timeout);
+		if (status == B_OK)
+			break;
+
+		// The socket blocks, so B_WOULD_BLOCK means that the connect timed out
+		if (status == B_WOULD_BLOCK)
+			status = B_TIMED_OUT;
+
+		if (!canFallBack || !is_unreachable_error(status) || isCancelled()) {
+			// TODO: inform listeners that the connection failed
+			throw BNetworkRequestError(
+				"BSocket::Connect()", BNetworkRequestError::NetworkError, status);
+		}
+
+		SendMessage(UrlEvent::DebugMessage, [this, &other, status](BMessage& msg) {
+			BString text;
+			text.SetToFormat("Cannot connect to %s: %s. Trying %s instead.",
+				fRemoteAddress.ToString().String(), strerror(status), other.ToString().String());
+			msg.AddUInt32(UrlEventData::DebugType, UrlEventData::DebugWarning);
+			msg.AddString(UrlEventData::DebugMessage, text);
+		});
+		fRemoteAddress = other;
+		canFallBack = false;
 	}
 
-	// Set timeout
-	fSocket->SetTimeout(fRequest.Timeout());
+	if (tlsSocket != nullptr) {
+		// The control thread sets the error of a cancelled request
+		if (isCancelled())
+			return;
 
-	// Open connection
-	if (auto status = fSocket->Connect(fRemoteAddress); status != B_OK) {
-		// TODO: inform listeners that the connection failed
-		throw BNetworkRequestError(
-			"BSocket::Connect()", BNetworkRequestError::NetworkError, status);
+		// The handshake gets the whole timeout, not what was set for the connect
+		fSocket->SetTimeout(timeout);
+		if (auto status = tlsSocket->StartTls(hostName.String()); status != B_OK) {
+			throw BNetworkRequestError(
+				"BSecureSocket::Connect()", BNetworkRequestError::NetworkError, status);
+		}
 	}
 
 	// Make the rest of the interaction non-blocking

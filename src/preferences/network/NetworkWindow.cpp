@@ -234,6 +234,7 @@ NetworkWindow::MessageReceived(BMessage* message)
 			SettingsMap::const_iterator iterator = fSettingsMap.begin();
 			for (; iterator != fSettingsMap.end(); iterator++)
 				iterator->second->Revert();
+			_UpdateRevertButton();
 			break;
 		}
 

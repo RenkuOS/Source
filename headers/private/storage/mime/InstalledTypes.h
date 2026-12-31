@@ -34,6 +34,8 @@ class InstalledTypes {
 		InstalledTypes(DatabaseLocation* databaseLocation);
 		~InstalledTypes();
 
+		void Invalidate();
+
 		status_t GetInstalledTypes(BMessage *types);
 		status_t GetInstalledTypes(const char *supertype, BMessage *types);
 		status_t GetInstalledSupertypes(BMessage *types);

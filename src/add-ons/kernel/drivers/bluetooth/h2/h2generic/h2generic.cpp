@@ -95,9 +95,6 @@ usb_support_descriptor supported_devices[] = {
 	// Ericsson with non-standard id
 	{ 0, 0, 0, 0x0bdb, 0x1002 },
 
-	// Canyon CN-BTU1 with HID interfaces
-	{ 0, 0, 0, 0x0c10, 0x0000 },
-
 	// Broadcom BCM20702A0
 	{ 0, 0, 0, 0x413c, 0x8197 },
 

@@ -31,6 +31,9 @@
 #include "SLAACClient.h"
 
 
+extern bool wifi_scan_pending(const char* name);
+
+
 static const uint32 kMsgReadyToRun = 'rdyr';
 static const uint32 kMsgAutoJoinRescan = 'ajrs';
 
@@ -322,7 +325,8 @@ AutoconfigLooper::_ReadyToRun()
 				_RequestAutoJoin();
 			} else {
 				delete[] networks;
-				device.Scan(false);
+				if (!wifi_scan_pending(fDevice.String()))
+					device.Scan(false);
 				_ScheduleRescan();
 			}
 		}

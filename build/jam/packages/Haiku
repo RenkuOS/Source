@@ -87,6 +87,7 @@ AddFilesToPackage add-ons kernel busses random :
 	;
 AddFilesToPackage add-ons kernel busses scsi :
 	ahci
+	ciss@x86,x86_64
 	hyperv_scsi@x86,x86_64,arm64
 	virtio_scsi
 	;
@@ -121,6 +122,7 @@ AddFilesToPackage add-ons kernel generic :
 	dpc
 	dw_axi_dma@riscv64
 	jh7110_clock_reset@riscv64
+	meson_scpi@arm64
 	mpu401
 	scsi_periph
 	smbios@x86,x86_64
@@ -266,6 +268,7 @@ AddDriversToPackage power :
 	bcm2711_thermal@arm64
 	intel_cpu_thermal@x86,x86_64
 	intel_energy@x86,x86_64
+	meson_thermal@arm64
 	;
 AddDriversToPackage misc :
 	<driver>poke
@@ -407,6 +410,7 @@ AddFilesToPackage data Terminal Themes : $(terminalThemes) ;
 AddBootModuleSymlinksToPackage
 	acpi@x86,x86_64,arm64
 	ahci
+	ciss@x86,x86_64
 	ata
 	ata_adapter
 	baytrail_gpio@x86,x86_64

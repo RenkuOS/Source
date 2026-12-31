@@ -68,6 +68,11 @@ struct xhci_td : public DoublyLinkedListLinkImpl<xhci_td> {
 
 struct xhci_endpoint {
 	mutex 			lock;
+	mutex			resyncLock;
+		// Held across the commands that re-sync the ring with the controller,
+		// while "lock" is dropped. Taken before "lock".
+	bool			resyncing;
+		// guarded by lock: new TDs are linked, but not started
 
 	xhci_device*	device;
 	uint8			id;
@@ -129,7 +134,8 @@ public:
 	static	status_t			AddTo(Stack *stack);
 
 								XHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stack *stack,
-									device_node* node, bool trbPrefetchQuirk);
+									device_node* node, bool trbPrefetchQuirk,
+									phys_addr_t dmaHighAddress);
 								~XHCI();
 
 	virtual	const char *		TypeName() const { return "xhci"; }
@@ -186,8 +192,7 @@ private:
 			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
 									xhci_td* td);
 			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
-									phys_addr_t dequeue,
-									MutexLocker& endpointLocker);
+									phys_addr_t dequeue);
 
 			status_t			_InsertEndpointForPipe(Pipe *pipe);
 			status_t			_RemoveEndpointForPipe(Pipe *pipe);
@@ -196,6 +201,7 @@ private:
 	static	int32				EventThread(void *data);
 			void				CompleteEvents();
 			void				ProcessEvents();
+			void				_SetEventDequeue(uint16 index, uint32 flags);
 
 			// Bay Trail quirk: deferred endpoint recovery
 	static	int32				RecoveryThread(void *data);
@@ -203,7 +209,8 @@ private:
 			void				QueueEndpointRecovery(xhci_endpoint* endpoint);
 			void				PurgeEndpointRecovery(xhci_endpoint* endpoint);
 			status_t			RecoverEndpoint(xhci_endpoint* endpoint,
-									Transfer** transfers, int32* transfersCount);
+									Transfer** transfers, int32* transfersCount,
+									DoublyLinkedList<xhci_td>& freedTDs);
 			bool				_IsRecoveryPending(xhci_endpoint* endpoint);
 			void				_StartEndpointRecovery(xhci_endpoint* endpoint,
 									MutexLocker& locker, phys_addr_t source);
@@ -220,6 +227,10 @@ private:
 			void				FinishTransfers();
 
 			// Descriptor management
+			status_t			_AllocateChunk(void** logicalAddress,
+									phys_addr_t* physicalAddress, size_t size);
+			status_t			_FreeChunk(void* logicalAddress,
+									phys_addr_t physicalAddress, size_t size);
 			xhci_td *			CreateDescriptor(uint32 trbCount,
 									uint32 bufferCount, size_t bufferSize);
 			void				FreeDescriptor(xhci_td *descriptor);
@@ -308,6 +319,12 @@ private:
 			uint32				fTrbPad;
 			uint32				fRingStride;
 
+			// Exclusive end of the controller's DMA window, 0 if it is not
+			// restricted beyond 4 GiB; fAllocator is then NULL and the stack's
+			// chunk allocator is used.
+			phys_addr_t			fDmaHighAddress;
+			PhysicalMemoryAllocator* fAllocator;
+
 			area_id				fErstArea;
 			xhci_erst_element *	fErst;
 			xhci_trb *			fEventRing;
@@ -366,9 +383,11 @@ private:
 			sem_id				fRecoverySem;
 			thread_id			fRecoveryThread;
 			mutex				fRecoveryLock;
-			// Serialises the command sequences that re-sync an endpoint's ring
-			// (RecoverEndpoint() and _RecoverHaltedEndpoint()): each captures or
-			// rewrites endpoint->next around unlocked commands.
+			// Held by RecoverEndpoint() and _RecoverHaltedEndpoint(), so that
+			// PurgeEndpointRecovery() can wait for them. Taken before the
+			// endpoint's resyncLock. CancelQueuedTransfers() only takes that
+			// one: the commands to a device that is gone take long to time out,
+			// and the other devices should not wait for that.
 			mutex				fRecoveryCommandLock;
 			xhci_endpoint*		fRecoveryQueue[XHCI_MAX_RECOVERY_REQUESTS];
 			uint32				fRecoveryHead;

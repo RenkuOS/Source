@@ -75,6 +75,9 @@
 /* XXX tunable */
 #define	STA_RSSI_MIN	8		/* min acceptable rssi */
 #define	STA_RSSI_MAX	40		/* max rssi for comparison */
+#ifdef __HAIKU__
+#define	STA_HINT_RSSI_MIN	24	/* min rssi to stop hinted scan early */
+#endif
 
 struct sta_entry {
 	struct ieee80211_scan_entry base;
@@ -141,6 +144,9 @@ static void sta_flush_table(struct sta_table *);
 #define	MATCH_MESHID		0x20000	/* meshid mismatch */
 static int match_bss(struct ieee80211vap *,
 	const struct ieee80211_scan_state *, struct sta_entry *, int);
+static __inline int match_id(const uint8_t *, const uint8_t *, int);
+static int match_ssid(const uint8_t *, int,
+	const struct ieee80211_scan_ssid[]);
 static void adhoc_age(struct ieee80211_scan_state *);
 
 static __inline int
@@ -412,8 +418,32 @@ found:
 	 * If looking for a quick choice and nothing's
 	 * been found check here.
 	 */
-	if (PICK1ST(ss) && match_bss(vap, ss, se, IEEE80211_MSG_SCAN) == 0)
-		ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+	if (PICK1ST(ss)) {
+#ifdef __HAIKU__
+		/*
+		 * IEEE80211_IOC_HAIKU_SCAN_HINT narrows a running scan under
+		 * the com lock, which is not held here: it stores the hint
+		 * SSID, then iv_scan_hint_flags, then ss_flags (PICK1ST) with
+		 * write barriers between them.  Read in the opposite order.
+		 * Only stop early on 5 GHz so a 2.4 GHz hit never preempts
+		 * discovering a 5 GHz AP on a dual-band network.
+		 */
+		rmb();
+		if ((ss->ss_flags & IEEE80211_SCAN_NOJOIN) != 0 &&
+		    (vap->iv_scan_hint_flags & IEEE80211_SCAN_HINT_ACTIVE) != 0) {
+			rmb();
+			if ((ise->se_capinfo & IEEE80211_CAPINFO_ESS) != 0 &&
+			    curchan->ic_freq >= 4900 &&
+			    rssi >= STA_HINT_RSSI_MIN &&
+			    vap->iv_scan_hint_ssid_len > 0 &&
+			    match_id(ise->se_ssid, vap->iv_scan_hint_ssid,
+			        vap->iv_scan_hint_ssid_len))
+				ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+		} else
+#endif
+		if (match_bss(vap, ss, se, IEEE80211_MSG_SCAN) == 0)
+			ss->ss_flags |= IEEE80211_SCAN_GOTPICK;
+	}
 
 	return 1;
 #undef PICK1ST
@@ -715,15 +745,20 @@ makescanlist(struct ieee80211_scan_state *ss, struct ieee80211vap *vap,
 	ss->ss_last = 0;
 
 	/*
-	 * Group channels by band starting with the current/last BSS band so
-	 * dual-band radios perform at most one band switch per scan instead of
-	 * repeatedly toggling 2.4 GHz <-> 5 GHz.
+	 * Group channels by band starting with the current/last BSS band (or
+	 * persisted boot hint) so dual-band radios perform at most one band
+	 * switch per scan instead of repeatedly toggling 2.4 GHz <-> 5 GHz.
 	 */
 	prefchan = ic->ic_bsschan;
 	preffreq = 0;
 	if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
 		preffreq = prefchan->ic_freq;
 		prefer_5ghz = IEEE80211_IS_CHAN_5GHZ(prefchan) ? 1 : 0;
+#ifdef __HAIKU__
+	} else if (vap->iv_scan_hint_freq != 0) {
+		preffreq = vap->iv_scan_hint_freq;
+		prefer_5ghz = (preffreq >= 4900) ? 1 : 0;
+#endif
 	} else {
 		prefchan = ic->ic_curchan;
 		if (prefchan != NULL && prefchan != IEEE80211_CHAN_ANYC) {
@@ -1424,6 +1459,7 @@ select_bss(struct ieee80211_scan_state *ss, struct ieee80211vap *vap, int debug)
 static int
 sta_has_fresh_match(struct ieee80211_scan_state *ss)
 {
+	struct ieee80211vap *vap = ss->ss_vap;
 	struct sta_table *st = ss->ss_priv;
 	struct sta_entry *se;
 	int found = 0;
@@ -1433,6 +1469,18 @@ sta_has_fresh_match(struct ieee80211_scan_state *ss)
 		/* only what the last scan itself saw */
 		if (se->se_notseen != 0)
 			continue;
+		if ((ss->ss_flags & IEEE80211_SCAN_CHKCACHE) == 0 &&
+		    vap != NULL &&
+		    (vap->iv_scan_hint_flags & IEEE80211_SCAN_HINT_ACTIVE) != 0) {
+			if ((se->base.se_capinfo & IEEE80211_CAPINFO_ESS) != 0 &&
+			    vap->iv_scan_hint_ssid_len > 0 &&
+			    match_id(se->base.se_ssid, vap->iv_scan_hint_ssid,
+			        vap->iv_scan_hint_ssid_len)) {
+				found = 1;
+				break;
+			}
+			continue;
+		}
 		if (ss->ss_nssid == 0 ||
 		    match_ssid(se->base.se_ssid, ss->ss_nssid, ss->ss_ssid)) {
 			found = 1;
@@ -1507,6 +1555,11 @@ notfound:
 		st->st_newscan = 1;
 		return 0;			/* restart scan */
 	}
+#ifdef __HAIKU__
+	if ((ss->ss_flags & IEEE80211_SCAN_NOJOIN) != 0
+	    && (vap->iv_scan_hint_flags & IEEE80211_SCAN_HINT_ACTIVE) != 0)
+		return sta_has_fresh_match(ss);
+#endif
 	selbs = select_bss(ss, vap, IEEE80211_MSG_SCAN);
 	if (ss->ss_flags & IEEE80211_SCAN_NOJOIN)
 		return (selbs != NULL);

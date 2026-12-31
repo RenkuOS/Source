@@ -8,6 +8,9 @@ SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
+# the test checks the callers recorded through the frame pointer chain
+ObjectC++Flags profiler_stack_trace_test.cpp : -fno-omit-frame-pointer ;
+SimpleTest profiler_stack_trace_test : profiler_stack_trace_test.cpp ;
 SimpleTest scheduler_cpu_count_test : scheduler_cpu_count_test.cpp ;
 SimpleTest scheduler_latency_test : scheduler_latency_test.cpp
 	: [ TargetLibstdc++ ] ;
@@ -18,6 +21,7 @@ SimpleTest thread_affinity_smt_test : thread_affinity_smt_test.cpp ;
 if $(TARGET_ARCH) = arm64 {
 	SimpleTest arm64_debugger_test : arm64_debugger_test.cpp ;
 	SimpleTest arm64_system_time_test : arm64_system_time_test.cpp ;
+	SimpleTest arm64_syscall_fp_test : arm64_syscall_fp_test.cpp ;
 }
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
@@ -36,7 +40,10 @@ SimpleTest exec_from_thread_test : exec_from_thread_test.cpp ;
 SimpleTest fifo_poll_test : fifo_poll_test.cpp ;
 SimpleTest fifo_nonblocking_eof_test : fifo_nonblocking_eof_test.cpp ;
 
+SimpleTest cpu_time_accounting_test : cpu_time_accounting_test.cpp ;
 SimpleTest cpu_timer_disarmed_test : cpu_timer_disarmed_test.c ;
+SimpleTest cpu_timer_thread_exit_test : cpu_timer_thread_exit_test.c ;
+SimpleTest cpu_timer_resume_test : cpu_timer_resume_test.c ;
 SimpleTest oom_killer_test : oom_killer_test.cpp : be [ TargetLibstdc++ ] ;
 Addon oom_killer_test_deskbar : oom_killer_test_deskbar.cpp : be ;
 Depends oom_killer_test : oom_killer_test_deskbar ;
@@ -46,6 +53,9 @@ SimpleTest wait_for_thread_exit_test : wait_for_thread_exit_test.cpp ;
 
 SimpleTest ignored_signal_eintr_test : ignored_signal_eintr_test.cpp ;
 SimpleTest ignored_signal_discard_test : ignored_signal_discard_test.cpp ;
+if $(TARGET_ARCH) = x86 || $(TARGET_ARCH) = x86_64 {
+	SimpleTest int3_disable_debugger_test : int3_disable_debugger_test.c ;
+}
 
 SimpleTest signal_fpu_test : signal_fpu_test.cpp ;
 SimpleTest signal_suspend_resume_test : signal_suspend_resume_test.cpp ;
@@ -56,8 +66,11 @@ if $(TARGET_ARCH) = arm64 || $(TARGET_ARCH) = x86_64 {
 
 SimpleTest mlock_race_test : mlock_race_test.c ;
 
-if $(TARGET_ARCH) = x86_64 {
+if $(TARGET_ARCH) = x86 || $(TARGET_ARCH) = x86_64 {
 	SimpleTest x86_tsc_monotonicity_test : x86_tsc_monotonicity_test.cpp ;
+}
+
+if $(TARGET_ARCH) = x86_64 {
 
 	UsePrivateSystemHeaders ;
 	UsePrivateHeaders libroot ;
@@ -154,6 +167,8 @@ SimpleTest sigint_bug113_test : sigint_bug113_test.cpp ;
 SimpleTest sigsuspend_test : sigsuspend_test.cpp ;
 SimpleTest sig_fault_blocked_test : sig_fault_blocked_test.cpp ;
 SimpleTest sig_corrupt_frame_test : sig_corrupt_frame_test.cpp ;
+
+SimpleTest clear_caches_test : clear_caches_test.cpp ;
 
 SubInclude HAIKU_TOP src tests system kernel cache ;
 SubInclude HAIKU_TOP src tests system kernel fs ;

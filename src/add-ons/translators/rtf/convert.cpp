@@ -379,6 +379,9 @@ TextOutput::FlattenedRunArray(int32 &_size)
 
 	free(array);
 
+	if (flattenedRunArray == NULL)
+		throw (status_t)B_NO_MEMORY;
+
 	return flattenedRunArray;
 }
 
@@ -604,6 +607,10 @@ convert_to_stxt(RTF::Header &header, BDataIO &target)
 	}
 
 	BPrivate::MemoryDeleter _(flattenedRuns);
+
+	// The styles are optional, and Write() may refuse a NULL buffer.
+	if (flattenedRuns == NULL)
+		return B_OK;
 
 	// put out styles
 

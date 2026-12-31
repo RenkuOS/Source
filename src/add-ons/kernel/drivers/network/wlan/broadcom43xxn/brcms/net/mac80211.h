@@ -65,5 +65,8 @@ struct ieee80211_tx_queue_params {
 };
 struct ieee80211_rate { int unused; };
 
+bool ieee80211_queue_stopped(struct ieee80211_hw* hw, u16 queue);
+void ieee80211_stop_queue(struct ieee80211_hw* hw, u16 queue);
+
 
 #endif	// BRCMS_NET_MAC80211_H

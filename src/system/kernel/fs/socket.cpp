@@ -34,7 +34,9 @@
 // The RFC 3678 multicast group_req is 136 bytes and group_source_req is
 // 264 bytes, because sockaddr_storage is 128 bytes.
 #define MAX_SOCKET_OPTION_LENGTH	512
-#define MAX_ANCILLARY_DATA_LENGTH	1024
+// CMSG_SPACE(253 * sizeof(int)) is 1032 on this ABI, so 1024 was too small
+// for Linux's SCM_MAX_FD. 2048 leaves room for the header and alignment.
+#define MAX_ANCILLARY_DATA_LENGTH	2048
 
 #define GET_SOCKET_FD_OR_RETURN(fd, kernel, descriptor)	\
 	do {												\
@@ -127,12 +129,13 @@ prepare_userland_address_result(struct sockaddr*& userAddress,
 	// check parameters
 	if (_addressLength == NULL)
 		return B_BAD_VALUE;
+	// The length is copied back even if there is no address
+	if (!IS_USER_ADDRESS(_addressLength))
+		return B_BAD_ADDRESS;
 	if (userAddress == NULL) {
 		if (addressRequired)
 			return B_BAD_VALUE;
 	} else {
-		if (!IS_USER_ADDRESS(_addressLength))
-			return B_BAD_ADDRESS;
 		if (!IS_USER_ADDRESS(userAddress)) {
 			if (addressRequired)
 				return B_BAD_ADDRESS;
@@ -1014,6 +1017,8 @@ _user_accept(int socket, struct sockaddr *userAddress,
 	char address[MAX_SOCKET_ADDRESS_LENGTH] = {};
 	result = common_accept(socket,
 		userAddress != NULL ? (sockaddr*)address : NULL, &addressLength, flags, false);
+	if (result < 0)
+		return result;
 
 	// copy address size and address back to userland
 	if (copy_address_to_userland(address, addressLength, userAddress,
