@@ -81,9 +81,32 @@ fill_block(void* buffer, size_t size, uint32 pattern)
 	if (buffer == NULL)
 		return NULL;
 
-	size &= ~(sizeof(pattern) - 1);
-	for (size_t i = 0; i < size / sizeof(pattern); i++)
-		((uint32*)buffer)[i] = pattern;
+	// This runs for every allocation and every free, so write 64 bits at a
+	// time, and several of them per iteration.
+	uint32* words = (uint32*)buffer;
+	size_t count = size / sizeof(pattern);
+	if (count > 0 && ((addr_t)words & 7) != 0) {
+		*words++ = pattern;
+		count--;
+	}
+
+	const uint64 pattern64 = ((uint64)pattern << 32) | pattern;
+	uint64* longs = (uint64*)words;
+	for (; count >= 16; count -= 16) {
+		longs[0] = pattern64;
+		longs[1] = pattern64;
+		longs[2] = pattern64;
+		longs[3] = pattern64;
+		longs[4] = pattern64;
+		longs[5] = pattern64;
+		longs[6] = pattern64;
+		longs[7] = pattern64;
+		longs += 8;
+	}
+
+	words = (uint32*)longs;
+	for (; count > 0; count--)
+		*words++ = pattern;
 
 	return buffer;
 }
