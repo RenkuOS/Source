@@ -107,6 +107,7 @@ enum type_type {
 	TYPE_DFLOAT128,
 	TYPE_CHAR16_T,
 	TYPE_CHAR32_T,
+	TYPE_CHAR8_T,
 
 	TYPE_UNKNOWN,
 	TYPE_CONST_CHAR_POINTER,
@@ -142,6 +143,7 @@ const char* const kTypeNames[] = {
 	"__dfloat64",
 	"char16_t",
 	"char32_t",
+	"char8_t",
 
 	"?",
 	"char const*",
@@ -3024,6 +3026,7 @@ Demangler::_TryParseBuiltinType(Node*& _node)
 	//                       # (16 bits)
 	//                ::= Di # char32_t
 	//                ::= Ds # char16_t
+	//                ::= Du # char8_t
 	//                ::= u <source-name>	# vendor extended type
 
 	if (fInput.CharsRemaining() == 0)
@@ -3089,9 +3092,11 @@ Demangler::_TryParseBuiltinType(Node*& _node)
 				case 'h':
 					return _CreateTypeNodeAndSkip(TYPE_DFLOAT16, 2, _node);
 				case 'i':
-					return _CreateTypeNodeAndSkip(TYPE_CHAR16_T, 2, _node);
-				case 's':
 					return _CreateTypeNodeAndSkip(TYPE_CHAR32_T, 2, _node);
+				case 's':
+					return _CreateTypeNodeAndSkip(TYPE_CHAR16_T, 2, _node);
+				case 'u':
+					return _CreateTypeNodeAndSkip(TYPE_CHAR8_T, 2, _node);
 				default:
 					return false;
 			}
@@ -3946,7 +3951,12 @@ get_next_argument_gcc3(uint32* _cookie, const char* mangledName, char* name,
 
 		case TYPE_CHAR32_T:
 			*_type = B_UINT32_TYPE;
-			*_argumentLength = 2;
+			*_argumentLength = 4;
+			break;
+
+		case TYPE_CHAR8_T:
+			*_type = B_UINT8_TYPE;
+			*_argumentLength = 1;
 			break;
 
 		case TYPE_CONST_CHAR_POINTER:
