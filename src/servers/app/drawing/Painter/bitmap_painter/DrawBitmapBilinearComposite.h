@@ -6,6 +6,8 @@
 #ifndef DRAW_BITMAP_BILINEAR_COMPOSITE_H
 #define DRAW_BITMAP_BILINEAR_COMPOSITE_H
 
+#include <algorithm>
+
 #include <StackOrHeapArray.h>
 
 #include "CompositeRow.h"
