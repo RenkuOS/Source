@@ -68,7 +68,9 @@ TTimeWindow::MessageReceived(BMessage* message)
 {
 	switch(message->what) {
 		case H_USER_CHANGE:
-			if (!fBaseView->ChangeTime(message))
+			if (fBaseView->ChangeTime(message))
+				fDateTimeView->SetTimeChanged();
+			else
 				fDateTimeView->ResetDate();
 			// To make sure no old time message is in the queue
 			_SendTimeChangeFinished();
@@ -87,8 +89,10 @@ TTimeWindow::MessageReceived(BMessage* message)
 		}
 
 		case kMsgRevert:
-			fDateTimeView->MessageReceived(message);
+			// The time zone view has to be first: restoring its settings can
+			// make the kernel adjust the clock.
 			fTimeZoneView->MessageReceived(message);
+			fDateTimeView->MessageReceived(message);
 			fNetworkTimeView->MessageReceived(message);
 			fClockView->MessageReceived(message);
 			fRevertButton->SetEnabled(false);

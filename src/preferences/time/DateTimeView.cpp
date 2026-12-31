@@ -51,12 +51,11 @@ DateTimeView::DateTimeView(const char* name)
 	:
 	BGroupView(name, B_HORIZONTAL, 5),
 	fInitialized(false),
+	fTimeChanged(false),
+	fTimeAtStart(real_time_clock_usecs()),
 	fSystemTimeAtStart(system_time())
 {
 	_InitView();
-
-	// record the current time to enable revert.
-	time(&fTimeAtStart);
 }
 
 
@@ -132,12 +131,14 @@ DateTimeView::MessageReceived(BMessage* message)
 bool
 DateTimeView::CheckCanRevert()
 {
-	// check for changed time
-	time_t unchangedNow = fTimeAtStart + _PrefletUptime();
-	time_t changedNow;
-	time(&changedNow);
+	return fTimeChanged;
+}
 
-	return changedNow != unchangedNow;
+
+void
+DateTimeView::SetTimeChanged()
+{
+	fTimeChanged = true;
 }
 
 
@@ -156,31 +157,15 @@ DateTimeView::ResetDate()
 void
 DateTimeView::_Revert()
 {
-	// Set the clock and calendar as they were at launch time +
-	// time elapsed since application launch.
+	// Leave the clock alone if it was not set here. It may have been
+	// corrected from the network in the meantime.
+	if (!fTimeChanged)
+		return;
 
-	time_t timeNow = fTimeAtStart + _PrefletUptime();
-	struct tm result;
-	struct tm* timeInfo;
-	timeInfo = localtime_r(&timeNow, &result);
-
-	BDateTime dateTime = BDateTime::CurrentDateTime(B_LOCAL_TIME);
-	BTime time = dateTime.Time();
-	BDate date = dateTime.Date();
-	time.SetTime(timeInfo->tm_hour, timeInfo->tm_min, timeInfo->tm_sec % 60);
-	date.SetDate(timeInfo->tm_year + 1900, timeInfo->tm_mon + 1,
-		timeInfo->tm_mday);
-	dateTime.SetTime(time);
-	dateTime.SetDate(date);
-
-	set_real_time_clock(dateTime.Time_t());
-}
-
-
-time_t
-DateTimeView::_PrefletUptime() const
-{
-	return (time_t)((system_time() - fSystemTimeAtStart) / 1000000);
+	// Set the clock to the time at launch + the time elapsed since then.
+	set_real_time_clock_usecs(fTimeAtStart + system_time()
+		- fSystemTimeAtStart);
+	fTimeChanged = false;
 }
 
 
