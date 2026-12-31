@@ -665,7 +665,9 @@ Equation<QueryPolicy>::CompareTo(const uint8* value, size_t size)
 		// we have already validated the pattern, so we don't check for failing
 		// here - if something is broken, and matchString() returns an error,
 		// we just don't match
-		compare = matchString(fValue.String, (const char*)value) == MATCH_OK ? 0 : 1;
+		// The value does not need to be null-terminated.
+		compare = matchString(fValue.String, (const char*)value, size)
+			== MATCH_OK ? 0 : 1;
 	} else
 		compare = compareKeys(fType, value, size, Value(), fSize);
 

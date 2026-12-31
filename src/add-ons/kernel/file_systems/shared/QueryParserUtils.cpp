@@ -117,8 +117,11 @@ compareKeys(uint32 type, const void* key1, size_t length1, const void* key2,
 //	#pragma mark -
 
 
+/*!	Returns the first character of \a string, and moves \a string behind it.
+	If \a end is not \c NULL, nothing is read from there on.
+*/
 uint32
-utf8ToUnicode(const char** string)
+utf8ToUnicode(const char** string, const char* end)
 {
 	uint8* bytes = (uint8*)*string;
 	int32 length;
@@ -144,8 +147,10 @@ utf8ToUnicode(const char** string)
 	}
 	uint32 c = bytes[0] & mask;
 	int32 i = 1;
-	for (; i < length && (bytes[i] & 0x80) > 0; i++)
+	for (; i < length && (const char*)bytes + i != end
+			&& (bytes[i] & 0x80) > 0; i++) {
 		c = (c << 6) | (bytes[i] & 0x3f);
+	}
 
 	if (i < length) {
 		// invalid character
@@ -204,20 +209,12 @@ isValidPattern(const char* pattern)
 }
 
 
-/*!	Matches the string against the given wildcard pattern.
-	Returns either MATCH_OK, or NO_MATCH when everything went fine, or
-	values < 0 (see enum at the top of Query.cpp) if an error occurs.
-
-	The pattern matching is roughly based on code originally written
-	by J. Kercheval, and on code written by Kenneth Almquist, though
-	it shares no code.
-*/
-status_t
-matchString(const char* pattern, const char* string)
+static status_t
+match_string(const char* pattern, const char* string, const char* end)
 {
 	while (*pattern) {
 		// end of string == valid end of pattern?
-		if (!string[0]) {
+		if (string == end) {
 			while (pattern[0] == '*')
 				pattern++;
 			return !pattern[0] ? MATCH_OK : NO_MATCH;
@@ -228,7 +225,7 @@ matchString(const char* pattern, const char* string)
 			{
 				// match exactly one UTF-8 character; we are
 				// not interested in the result
-				utf8ToUnicode(&string);
+				utf8ToUnicode(&string, end);
 				break;
 			}
 
@@ -237,7 +234,7 @@ matchString(const char* pattern, const char* string)
 				// compact pattern
 				while (true) {
 					if (pattern[0] == '?') {
-						if (!*++string)
+						if (++string == end)
 							return NO_MATCH;
 					} else if (pattern[0] != '*')
 						break;
@@ -254,7 +251,8 @@ matchString(const char* pattern, const char* string)
 					if (pattern[0] == string[0]
 						|| pattern[0] == '['
 						|| pattern[0] == '\\') {
-						status_t status = matchString(pattern, string);
+						status_t status = match_string(pattern, string,
+							end);
 						if (status < B_OK || status == MATCH_OK)
 							return status;
 					}
@@ -263,7 +261,7 @@ matchString(const char* pattern, const char* string)
 					// UTF-8 character - but we wouldn't gain that much
 					// and it'd be slower (since we're checking for
 					// equality before entering the recursion)
-					if (!*++string)
+					if (++string == end)
 						return NO_MATCH;
 				}
 				break;
@@ -280,7 +278,7 @@ matchString(const char* pattern, const char* string)
 				if (!pattern[0] || pattern[0] == ']')
 					return MATCH_BAD_PATTERN;
 
-				uint32 c = utf8ToUnicode(&string);
+				uint32 c = utf8ToUnicode(&string, end);
 				bool matched = false;
 
 				while (pattern[0] != ']') {
@@ -341,10 +339,26 @@ matchString(const char* pattern, const char* string)
 		}
 	}
 
-	if (string[0])
+	if (string != end)
 		return NO_MATCH;
 
 	return MATCH_OK;
+}
+
+
+/*!	Matches the string against the given wildcard pattern.
+	The string ends after \a length bytes, or at the first null byte before that.
+	Returns either MATCH_OK, or NO_MATCH when everything went fine, or
+	values < 0 (see enum at the top of Query.cpp) if an error occurs.
+
+	The pattern matching is roughly based on code originally written
+	by J. Kercheval, and on code written by Kenneth Almquist, though
+	it shares no code.
+*/
+status_t
+matchString(const char* pattern, const char* string, size_t length)
+{
+	return match_string(pattern, string, string + strnlen(string, length));
 }
 
 

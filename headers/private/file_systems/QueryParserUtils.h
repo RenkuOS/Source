@@ -46,10 +46,11 @@ void		skipWhitespace(const char** expr, int32 skip = 0);
 void		skipWhitespaceReverse(const char** expr, const char* stop);
 int			compareKeys(uint32 type, const void* key1, size_t length1,
 				const void* key2, size_t length2);
-uint32		utf8ToUnicode(const char** string);
+uint32		utf8ToUnicode(const char** string, const char* end = NULL);
 int32		getFirstPatternSymbol(const char* string);
 status_t	isValidPattern(const char* pattern);
-status_t	matchString(const char* pattern, const char* string);
+status_t	matchString(const char* pattern, const char* string,
+				size_t length);
 
 
 __END_DECLS
