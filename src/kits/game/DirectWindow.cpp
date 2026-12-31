@@ -18,6 +18,7 @@
 #include <clipping.h>
 #include <AppServerLink.h>
 #include <ApplicationPrivate.h>
+#include <binary_compatibility/Global.h>
 #include <DirectWindowPrivate.h>
 #include <ServerProtocol.h>
 #include <ServerMemoryAllocator.h>
@@ -330,7 +331,35 @@ BDirectWindow::GetSupportedSuites(BMessage* data)
 status_t
 BDirectWindow::Perform(perform_code d, void* arg)
 {
-	return inherited::Perform(d, arg);
+	if (d != PERFORM_CODE_RECONNECT_DIRECT_WINDOW)
+		return inherited::Perform(d, arg);
+
+	// app_server was restarted, and knows the window again, but not that it is
+	// a direct window. It isn't shown yet.
+	while (fConnectionEnable) {
+		// The client hasn't returned from DirectConnected() with the
+		// B_DIRECT_STOP for the old app_server. It may wait for our lock.
+		Unlock();
+		snooze(10000);
+		Lock();
+	}
+
+	const bool wasFullScreen = fIsFullScreen;
+	_DisposeData();
+	_InitData();
+
+	if (wasFullScreen) {
+		// The window was created with the frame of the screen. The new
+		// app_server has to know the one to go back to.
+		MoveTo(fWindowFrame.LeftTop());
+		ResizeTo(fWindowFrame.Width(), fWindowFrame.Height());
+		if (SetFullScreen(true) != B_OK) {
+			// If app_server is gone again, we try that again the next time.
+			fIsFullScreen = Frame() != fWindowFrame;
+		}
+	}
+
+	return B_OK;
 }
 
 
@@ -418,12 +447,16 @@ BDirectWindow::SetFullScreen(bool enable)
 
 	status_t status = B_ERROR;
 	if (Lock()) {
+		const BRect frame = Frame();
+
 		fLink->StartMessage(AS_DIRECT_WINDOW_SET_FULLSCREEN);
 		fLink->Attach<bool>(enable);
 
 		if (fLink->FlushWithReply(status) == B_OK
 			&& status == B_OK) {
 			fIsFullScreen = enable;
+			if (enable)
+				fWindowFrame = frame;
 		}
 		Unlock();
 	}

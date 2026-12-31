@@ -159,7 +159,9 @@ private:
 			thread_id			fDirectDaemonId;
 			direct_buffer_info*	fBufferDesc;
 
-			uint32				_more_reserved_[17];
+			BRect				fWindowFrame;
+
+			uint32				_more_reserved_[13];
 };
 
 #endif

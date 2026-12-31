@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits game direct_window_reconnect_test ;
+
+UsePrivateHeaders app interface shared ;
+
+SimpleTest direct_window_reconnect_test
+	: direct_window_reconnect_test.cpp
+	: game be [ TargetLibsupc++ ]
+;

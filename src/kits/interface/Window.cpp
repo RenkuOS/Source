@@ -819,53 +819,57 @@ BWindow::MessageReceived(BMessage* message)
 		if (message->what == kMsgAppServerStarted
 			&& (fLink->SenderPort() < 0
 				|| get_team_info(fLink->TargetTeam(), &serverInfo) != B_OK)) {
-			BPrivate::AppServerLink lockLink;
-				// we're talking to the server application using our own
-				// communication channel (fLink) - we better make sure no one
-				// interferes by locking that channel (which AppServerLink does
-				// implicitly)
+			{
+				BPrivate::AppServerLink lockLink;
+					// we're talking to the server application using our own
+					// communication channel (fLink) - we better make sure no
+					// one interferes by locking that channel (which
+					// AppServerLink does implicitly)
 
-			fLink->SetSenderPort(lockLink.SenderPort());
-			fLink->SetTargetTeam(lockLink.TargetTeam());
+				fLink->SetSenderPort(lockLink.SenderPort());
+				fLink->SetTargetTeam(lockLink.TargetTeam());
 
-			fLink->StartMessage(AS_CREATE_WINDOW);
+				fLink->StartMessage(AS_CREATE_WINDOW);
 
-			fLink->Attach<BRect>(fFrame);
-			fLink->Attach<uint32>((uint32)fLook);
-			fLink->Attach<uint32>((uint32)fFeel);
-			fLink->Attach<uint32>(fFlags);
-			fLink->Attach<uint32>(0);
-			fLink->Attach<int32>(_get_object_token_(this));
-			fLink->Attach<port_id>(fLink->ReceiverPort());
-			fLink->Attach<port_id>(fMsgPort);
-			fLink->AttachString(fTitle);
+				fLink->Attach<BRect>(fFrame);
+				fLink->Attach<uint32>((uint32)fLook);
+				fLink->Attach<uint32>((uint32)fFeel);
+				fLink->Attach<uint32>(fFlags);
+				fLink->Attach<uint32>(0);
+				fLink->Attach<int32>(_get_object_token_(this));
+				fLink->Attach<port_id>(fLink->ReceiverPort());
+				fLink->Attach<port_id>(fMsgPort);
+				fLink->AttachString(fTitle);
 
-			port_id sendPort;
-			int32 code;
-			if (fLink->FlushWithReply(code) == B_OK
-				&& code == B_OK
-				&& fLink->Read<port_id>(&sendPort) == B_OK) {
-				// read the frame size and its limits that were really
-				// enforced on the server side
+				port_id sendPort;
+				int32 code;
+				if (fLink->FlushWithReply(code) == B_OK
+					&& code == B_OK
+					&& fLink->Read<port_id>(&sendPort) == B_OK) {
+					// read the frame size and its limits that were really
+					// enforced on the server side
 
-				fLink->Read<BRect>(&fFrame);
-				fLink->Read<float>(&fMinWidth);
-				fLink->Read<float>(&fMaxWidth);
-				fLink->Read<float>(&fMinHeight);
-				fLink->Read<float>(&fMaxHeight);
+					fLink->Read<BRect>(&fFrame);
+					fLink->Read<float>(&fMinWidth);
+					fLink->Read<float>(&fMaxWidth);
+					fLink->Read<float>(&fMinHeight);
+					fLink->Read<float>(&fMaxHeight);
 
-				fMaxZoomWidth = fMaxWidth;
-				fMaxZoomHeight = fMaxHeight;
-			} else
-				sendPort = -1;
+					fMaxZoomWidth = fMaxWidth;
+					fMaxZoomHeight = fMaxHeight;
+				} else
+					sendPort = -1;
 
-			// Redirect our link to the new window connection
-			fLink->SetSenderPort(sendPort);
+				// Redirect our link to the new window connection
+				fLink->SetSenderPort(sendPort);
+			}
 
 			// connect all views to the server again
 			fTopView->_CreateSelf();
 
 			EnableUpdates();
+			// app_server starts direct access when it shows the window
+			Perform(PERFORM_CODE_RECONNECT_DIRECT_WINDOW, NULL);
 			_SendShowOrHideMessage();
 		}
 
