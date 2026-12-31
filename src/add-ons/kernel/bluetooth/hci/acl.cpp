@@ -69,13 +69,15 @@ AclAssembly(net_buffer* nbuf, hci_id hid)
 
 	HciConnection* conn = btCoreData->ConnectionByHandle(con_handle, hid);
 	if (conn == NULL) {
-		ERROR("%s: expected handle=%#x does not exist!\n", __func__,
-			con_handle);
-		conn = btCoreData->AddConnection(con_handle, BT_ACL, BDADDR_NULL, hid);
-		if (conn == NULL) {
-			gBufferModule->free(nbuf);
-			return ENOMEM;
-		}
+		// Data on a handle we know nothing about: its connection complete
+		// event has not been seen (or the link is gone already). Making up
+		// a connection with no address here corrupted real links - an LE
+		// link whose handle it took over could never be told apart again -
+		// so drop the data instead.
+		ERROR("%s: dropping %d bytes on unknown handle=%#x\n", __func__,
+			length, con_handle);
+		gBufferModule->free(nbuf);
+		return EHOSTUNREACH;
 	}
 
 	// Verify connection state

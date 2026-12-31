@@ -329,7 +329,16 @@ l2cap_error_received(net_error error, net_error_data* errorData, net_buffer* dat
 	CALLED();
 
 	if (error == B_NET_ERROR_UNREACH_HOST) {
-		struct HciConnection* connection = connection_for(data);
+		// One device can have a classic and an LE link up at once, under the
+		// same address: only the handle (in "type") names the exact link this
+		// error is for, a lookup by address could find the other, still-live
+		// one and close its channels instead.
+		const sockaddr_dl* interfaceAddr
+			= (sockaddr_dl*)data->interface_address->local;
+		struct HciConnection* connection = btCoreData->ConnectionByHandle(
+			data->type, interfaceAddr->sdl_index);
+		data->interface_address = NULL;
+			// as in connection_for(): not a real interface_address
 		if (connection == NULL) {
 			ERROR("Couldn't find the connection to complete l2cap disconnection\n");
 			return ENOTCONN;
