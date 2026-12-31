@@ -192,7 +192,8 @@ FileSystem::NFSServer()
 inline const char**
 FileSystem::Path() const
 {
-	ASSERT(fPath != NULL);
+	// NULL when the server does not support FATTR4_FS_LOCATIONS;
+	// callers must handle that case
 	return fPath;
 }
 
