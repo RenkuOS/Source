@@ -47,6 +47,17 @@ enum {
 	VIRTIO_GPU_GET_PRIVATE_DATA = B_DEVICE_OP_CODES_END + 1,
 	VIRTIO_GPU_GET_DEVICE_NAME,
 	VIRTIO_GPU_SET_DISPLAY_MODE,
+
+	VIRTIO_GPU_WAIT_DISPLAY_CHANGE,	// virtio_gpu_display_change
+};
+
+// The size the host would like the display to have, usually that of its window.
+// Returns once "change" differs from the number of changes there were.
+struct virtio_gpu_display_change {
+	int32			change;			// in: from the last call, or -1; out
+	uint32			width;			// out, 0 if the host turned it off
+	uint32			height;			// out
+	bigtime_t		timeout;		// relative; 0: only look, < 0: forever
 };
 
 

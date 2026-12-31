@@ -9,6 +9,7 @@
 
 #include <graphic_driver.h>
 
+#include <condition_variable.h>
 #include <lock.h>
 #include <virtio.h>
 #include <virtio_info.h>
@@ -61,6 +62,9 @@ typedef struct {
 	mutex					openLock;
 	int32					openCount;
 	char					deviceName[64];	// as published, for clones
+
+	int32					displayChange;	// counts the host's changes
+	ConditionVariable		displayChangeCondition;
 } virtio_gpu_driver_info;
 
 
@@ -524,6 +528,66 @@ err1:
 }
 
 
+/*!	The interrupt for a change of the device's configuration: the host's window
+	may have a new size.
+*/
+static void
+virtio_gpu_config_changed(void* cookie)
+{
+	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)cookie;
+
+	atomic_add(&info->displayChange, 1);
+	info->displayChangeCondition.NotifyAll();
+}
+
+
+static status_t
+virtio_gpu_wait_display_change(virtio_gpu_driver_info* info,
+	virtio_gpu_display_change& change)
+{
+	const uint32 flags = B_CAN_INTERRUPT
+		| (change.timeout >= 0 ? B_ABSOLUTE_TIMEOUT : 0);
+	const bigtime_t deadline = change.timeout >= 0
+		? system_time() + min_c(change.timeout, B_INFINITE_TIMEOUT / 2) : 0;
+
+	int32 current;
+	while (true) {
+		ConditionVariableEntry entry;
+		info->displayChangeCondition.Add(&entry);
+		current = atomic_get(&info->displayChange);
+		if (current != change.change)
+			break;
+
+		status_t status = entry.Wait(flags, deadline);
+		if (status != B_OK)
+			return status;
+	}
+
+	MutexLocker commandLocker(&info->commandLock);
+
+	// tell the host that its event was seen
+	uint32 events = 0;
+	if (info->virtio->read_device_config(info->virtio_device,
+			offsetof(virtio_gpu_config, events_read), &events,
+			sizeof(events)) == B_OK
+		&& (B_LENDIAN_TO_HOST_INT32(events) & VIRTIO_GPU_EVENT_DISPLAY) != 0) {
+		events = B_HOST_TO_LENDIAN_INT32(VIRTIO_GPU_EVENT_DISPLAY);
+		info->virtio->write_device_config(info->virtio_device,
+			offsetof(virtio_gpu_config, events_clear), &events, sizeof(events));
+	}
+
+	bool enabled;
+	status_t status = virtio_gpu_get_display_info(info, change.width,
+		change.height, enabled);
+	if (status != B_OK)
+		return status;
+	if (!enabled)
+		change.width = change.height = 0;
+	change.change = current;
+	return B_OK;
+}
+
+
 //	#pragma mark - device module API
 
 
@@ -582,7 +646,9 @@ virtio_gpu_init_device(void* _info, void** _cookie)
 	}
 
 	// Setup interrupt
-	status = info->virtio->setup_interrupt(info->virtio_device, NULL, info);
+	info->displayChangeCondition.Init(info, "virtio_gpu display change");
+	status = info->virtio->setup_interrupt(info->virtio_device,
+		virtio_gpu_config_changed, info);
 	if (status != B_OK) {
 		ERROR("interrupt setup failed (%s)\n", strerror(status));
 		goto err4;
@@ -885,6 +951,21 @@ virtio_gpu_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 			return virtio_gpu_set_display_mode(info, &mode);
 		}
+
+		case VIRTIO_GPU_WAIT_DISPLAY_CHANGE:
+		{
+			virtio_gpu_display_change change;
+			if (length != sizeof(change))
+				return B_BAD_VALUE;
+			if (user_memcpy(&change, buffer, sizeof(change)) != B_OK)
+				return B_BAD_ADDRESS;
+
+			status_t status = virtio_gpu_wait_display_change(info, change);
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &change, sizeof(change));
+		}
+
 		default:
 			ERROR("ioctl: unknown message %" B_PRIx32 "\n", op);
 			break;
@@ -943,12 +1024,10 @@ virtio_gpu_init_driver(device_node* node, void** cookie)
 {
 	CALLED();
 
-	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)malloc(
-		sizeof(virtio_gpu_driver_info));
+	virtio_gpu_driver_info* info
+		= new(std::nothrow) virtio_gpu_driver_info();
 	if (info == NULL)
 		return B_NO_MEMORY;
-
-	memset(info, 0, sizeof(*info));
 
 	info->framebufferArea = -1;
 	info->sharedArea = -1;
@@ -970,7 +1049,7 @@ virtio_gpu_uninit_driver(void* _cookie)
 	CALLED();
 	virtio_gpu_driver_info* info = (virtio_gpu_driver_info*)_cookie;
 	mutex_destroy(&info->openLock);
-	free(info);
+	delete info;
 }
 
 
