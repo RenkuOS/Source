@@ -297,17 +297,43 @@ l2cap_receive_data(net_buffer* buffer)
 			break;
 		}
 
+		case L2CAP_LE_SIGNALING_CID:
+		{
+			struct HciConnection* connection = connection_for(buffer);
+			if (connection == NULL) {
+				ERROR("l2cap: no connection for a received LE command\n");
+				gBufferModule->free(buffer);
+				return ENOTCONN;
+			}
+
+			status = l2cap_le_handle_signaling(connection, buffer);
+			break;
+		}
+
 		default:
 		{
-			// channel IDs are global here: the channel must be open, and
-			// on the link the data came on
+			// Dynamic channel IDs are global here: the channel must be open,
+			// and on the link the data came on. The fixed channels (ATT, SMP)
+			// are the same on every link: theirs is the socket bound to the
+			// channel on that link, if any.
 			struct HciConnection* connection = connection_for(buffer);
 			L2capEndpoint* endpoint = NULL;
-			if (connection != NULL)
+			if (connection != NULL && dcid < L2CAP_FIRST_CID)
+				endpoint = gL2capEndpointManager.GetForFixedChannel(connection, dcid);
+			else if (connection != NULL)
 				endpoint = gL2capEndpointManager.GetForChannel(dcid);
 			if (endpoint == NULL) {
 				gBufferModule->free(buffer);
 				return ECONNRESET;
+			}
+
+			if (dcid < L2CAP_FIRST_CID && buffer->size == 0) {
+				// impossible on a fixed channel, and an empty frame would
+				// read as end-of-file on the socket
+				TRACE("l2cap: empty frame to fixed channel %#x dropped\n", dcid);
+				gSocketModule->release_socket(endpoint->socket);
+				gBufferModule->free(buffer);
+				return EMSGSIZE;
 			}
 
 			buffer->interface_address = NULL;
@@ -329,7 +355,16 @@ l2cap_error_received(net_error error, net_error_data* errorData, net_buffer* dat
 	CALLED();
 
 	if (error == B_NET_ERROR_UNREACH_HOST) {
-		struct HciConnection* connection = connection_for(data);
+		// One device can have a classic and an LE link up at once, under the
+		// same address: only the handle (in "type") names the exact link this
+		// error is for, a lookup by address could find the other, still-live
+		// one and close its channels instead.
+		const sockaddr_dl* interfaceAddr
+			= (sockaddr_dl*)data->interface_address->local;
+		struct HciConnection* connection = btCoreData->ConnectionByHandle(
+			data->type, interfaceAddr->sdl_index);
+		data->interface_address = NULL;
+			// as in connection_for(): not a real interface_address
 		if (connection == NULL) {
 			ERROR("Couldn't find the connection to complete l2cap disconnection\n");
 			return ENOTCONN;
@@ -379,6 +414,16 @@ l2cap_std_ops(int32 op, ...)
 
 			error = gStackModule->register_domain_protocols(AF_BLUETOOTH,
 				SOCK_SEQPACKET, BLUETOOTH_PROTO_L2CAP,
+				NET_BLUETOOTH_L2CAP_NAME,
+				NULL);
+			if (error != B_OK)
+				return error;
+
+			// as SOCK_STREAM too: the data stays message-oriented either
+			// way (one frame a send() and a recv()), fixed-channel users
+			// (ATT, SMP) ask for a stream socket
+			error = gStackModule->register_domain_protocols(AF_BLUETOOTH,
+				SOCK_STREAM, BLUETOOTH_PROTO_L2CAP,
 				NET_BLUETOOTH_L2CAP_NAME,
 				NULL);
 			if (error != B_OK)

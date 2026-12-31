@@ -15,7 +15,10 @@
 #define L2CAP_NULL_CID		0x0000
 #define L2CAP_SIGNALING_CID	0x0001
 #define L2CAP_CONNECTIONLESS_CID 0x0002
-	/* 0x0003-0x003f: reserved */
+	/* 0x0003-0x003f: fixed channels, the same on every link */
+#define L2CAP_ATT_CID		0x0004
+#define L2CAP_LE_SIGNALING_CID 0x0005
+#define L2CAP_SMP_CID		0x0006
 #define L2CAP_FIRST_CID		0x0040
 #define L2CAP_LAST_CID		0xffff
 
@@ -33,6 +36,8 @@
 #define L2CAP_MTU_MINIMUM		48
 #define L2CAP_MTU_DEFAULT		672
 #define L2CAP_MTU_MAXIMUM		0xffff
+#define L2CAP_LE_MTU_MINIMUM	23
+	/* every LE fixed channel takes frames of at least this size */
 
 
 /* Timeouts */
@@ -233,6 +238,25 @@ typedef union {
 
 /* extended features mask bits */
 #define L2CAP_FEATURE_FIXED_CHANNELS	0x00000080
+
+
+/* LE signaling commands (on L2CAP_LE_SIGNALING_CID) */
+#define L2CAP_LE_CONN_PARAM_UPDATE_REQ	0x12
+typedef struct {
+	uint16	interval_min;		/* 1.25 ms units */
+	uint16	interval_max;		/* 1.25 ms units */
+	uint16	peripheral_latency;	/* connection events */
+	uint16	timeout_multiplier;	/* 10 ms units */
+} _PACKED l2cap_le_conn_param_update_req;
+
+#define L2CAP_LE_CONN_PARAM_UPDATE_RSP	0x13
+typedef struct {
+	enum : uint16 {
+		RESULT_ACCEPTED	= 0x0000,
+		RESULT_REJECTED	= 0x0001,
+		/* 0x0002-0xffff: reserved */
+	}; uint16 result;
+} _PACKED l2cap_le_conn_param_update_rsp;
 
 #endif
 

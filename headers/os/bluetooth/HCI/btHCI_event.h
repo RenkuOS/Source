@@ -298,6 +298,7 @@ struct hci_ev_extended_inquiry_info {
 #define EIR_NAME_COMPLETE 0x09
 #define EIR_TX_POWER 0x0A
 #define EIR_CLASS_OF_DEVICE 0x0D
+#define EIR_APPEARANCE 0x19
 #define EIR_MANUFACTURER_DATA 0xFF
 
 #define HCI_EVENT_ENCRYPTION_KEY_REFRESH_COMPLETE	0x30
@@ -366,6 +367,55 @@ struct hci_ev_user_passkey_notification {
 
 #define HCI_EVENT_REMOTE_HOST_SUPPORTED_FEATURES_NOTIFICATION	0x3D
 
+#define HCI_EVENT_LE_META							0x3E
+/* Every LE Meta event shares the event code 0x3E; the first parameter
+ * byte, the subevent code, tells them apart (BT 4.0, Vol 2, Part E, 7.7.65).
+ */
+struct hci_ev_le_meta {
+	uint8		subevent;
+} __attribute__((packed));
+
+#define HCI_SUBEVENT_LE_CONNECTION_COMPLETE			0x01
+#define HCI_SUBEVENT_LE_ADVERTISING_REPORT			0x02
+#define HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE	0x03
+#define HCI_SUBEVENT_LE_READ_REMOTE_FEATURES_COMPLETE	0x04
+#define HCI_SUBEVENT_LE_LONG_TERM_KEY_REQUEST		0x05
+
+/* BT Core 4.0 Vol 2 Part E, §7.7.65.1 */
+struct hci_ev_le_connection_complete {
+	uint8		status;
+	uint16		handle;
+	uint8		role;					/* 0 master, 1 slave */
+	uint8		peer_address_type;		/* 0 public, 1 random */
+	bdaddr_t	peer_address;
+	uint16		conn_interval;			/* units of 1.25 ms */
+	uint16		conn_latency;			/* in connection events */
+	uint16		supervision_timeout;	/* units of 10 ms */
+	uint8		master_clock_accuracy;
+} __attribute__((packed));
+
+/* One report of an LE Advertising Report subevent (§7.7.65.2). The subevent
+ * carries num_reports (a byte before the first report) of these back to back,
+ * each followed by one int8 of RSSI after its data. The lengths come from the
+ * air: every step of reading them must be checked against the event length.
+ */
+#define HCI_MAX_ADVERTISING_DATA_LENGTH 31
+struct hci_le_advertising_info {
+	uint8		event_type;
+	uint8		address_type;	/* 0x00 public, 0x01 (static) random */
+	bdaddr_t	bdaddr;
+	uint8		data_length;
+	uint8		data[0];		/* data_length bytes, then int8 rssi */
+} __attribute__((packed));
+
+/* §7.7.65.3 */
+struct hci_ev_le_connection_update_complete {
+	uint8		status;
+	uint16		handle;
+	uint16		conn_interval;			/* units of 1.25 ms */
+	uint16		conn_latency;			/* in connection events */
+	uint16		supervision_timeout;	/* units of 10 ms */
+} __attribute__((packed));
 
 /* HAIKU Internal Events, not produced by the transport devices but
  * by some entity of the Haiku Bluetooth Stack.
