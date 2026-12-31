@@ -1752,7 +1752,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<size_t>(&size);
 			link.Read<size_t>(&offset);
 			link.Read<uint16>(&index);
-			link.Read<uint16>(&instance);
+			// Once a read fails, all others do, too.
+			if (link.Read<uint16>(&instance) != B_OK) {
+				fLink.StartMessage(B_BAD_VALUE);
+				fLink.Flush();
+				break;
+			}
 			fontAreaCloneID = clone_area("user font",
 				(void **)&area_addr,
 				B_ANY_ADDRESS,
