@@ -1057,7 +1057,10 @@ BWindowScreen::_AssertDisplayMode(display_mode* displayMode)
 			return status;
 		}
 
-		memcpy(fDisplayMode, displayMode, sizeof(display_mode));
+		// _Deactivate() restores the original mode only until we are
+		// connected again.
+		if (displayMode != fOriginalDisplayMode)
+			memcpy(fDisplayMode, displayMode, sizeof(display_mode));
 	}
 
 	status = _GetCardInfo();
