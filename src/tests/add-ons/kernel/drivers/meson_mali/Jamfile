@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers meson_mali ;
+
+UsePrivateHeaders graphics ;
+
+SimpleTest mali_probe :
+	mali_probe.cpp
+;
+
+SimpleTest mali_job_test :
+	mali_job_test.cpp
+;

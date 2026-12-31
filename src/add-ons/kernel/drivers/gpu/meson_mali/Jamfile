@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers gpu meson_mali ;
+
+SubDirC++Flags -fno-rtti ;
+
+UsePrivateHeaders drivers graphics ;
+UsePrivateKernelHeaders ;
+
+KernelAddon meson_mali :
+	buffers.cpp
+	hardware.cpp
+	jobs.cpp
+	meson_mali.cpp
+;
