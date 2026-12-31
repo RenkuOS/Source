@@ -13,7 +13,9 @@
 #include <util/DoublyLinkedList.h>
 
 
-#define MAX_ANCILLARY_DATA_SIZE	(32 * sizeof(void*))
+// Unix SCM_RIGHTS stores one pointer per descriptor. Linux allows 253
+// descriptors in one message (SCM_MAX_FD).
+#define MAX_ANCILLARY_DATA_SIZE	(253 * sizeof(void*))
 
 
 struct ancillary_data : DoublyLinkedListLinkImpl<ancillary_data> {

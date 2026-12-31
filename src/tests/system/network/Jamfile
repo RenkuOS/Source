@@ -57,6 +57,8 @@ SimpleTest unix_stream_send_test : unix_stream_send_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest unix_stream_rights_test : unix_stream_rights_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
+SimpleTest unix_scm_rights_max_fd_test : unix_scm_rights_max_fd_test.cpp
+	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_connection_test : tcp_connection_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;

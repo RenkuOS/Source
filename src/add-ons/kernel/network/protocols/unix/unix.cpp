@@ -4,6 +4,7 @@
  */
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <sys/un.h>
 
@@ -304,6 +305,10 @@ unix_error_reply(net_protocol *protocol, net_buffer *cause, net_error error,
 }
 
 
+// Linux's SCM_MAX_FD: descriptors allowed in one SCM_RIGHTS message.
+#define SCM_MAX_FD	253
+
+
 status_t
 unix_add_ancillary_data(net_protocol *self, ancillary_data_container *container,
 	const cmsghdr *header)
@@ -320,6 +325,20 @@ unix_add_ancillary_data(net_protocol *self, ancillary_data_container *container,
 	int count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
 	if (count == 0)
 		return B_BAD_VALUE;
+	// Linux allows at most SCM_MAX_FD (253) descriptors per message, counted
+	// over all SCM_RIGHTS headers, and rejects more with EINVAL.
+	int total = count;
+	ancillary_data_header existingHeader;
+	void* existing = NULL;
+	while ((existing = gStackModule->next_ancillary_data(container, existing,
+			&existingHeader)) != NULL) {
+		if (existingHeader.level == SOL_SOCKET
+			&& existingHeader.type == SCM_RIGHTS) {
+			total += existingHeader.len / sizeof(file_descriptor*);
+		}
+	}
+	if (total > SCM_MAX_FD)
+		return EINVAL;
 
 	BStackOrHeapArray<file_descriptor*, 8> descriptors(count);
 	if (!descriptors.IsValid())
