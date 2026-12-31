@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app gradient_focus ;
+
+# Tests the running app_server.
+SimpleTest gradient_focus_test :
+	gradient_focus_test.cpp
+	: be [ TargetLibsupc++ ]
+;
