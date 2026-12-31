@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers misc virtio_console ;
+
+UsePrivateKernelHeaders ;
+UsePrivateHeaders virtio ;
+SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
+
+KernelAddon virtio_console :
+	virtio_console.cpp
+	;

@@ -178,6 +178,7 @@ AddNewDriversToPackage gpio :
 	;
 AddNewDriversToPackage misc :
 	gpio_leds@arm
+	virtio_console
 	;
 AddNewDriversToPackage graphics :
 	hyperv_video@x86,x86_64,arm64
