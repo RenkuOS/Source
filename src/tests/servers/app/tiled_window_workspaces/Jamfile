@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app tiled_window_workspaces ;
+
+UsePrivateHeaders app interface ;
+
+# Tests the running app_server.
+SimpleTest tiled_window_workspaces_test :
+	tiled_window_workspaces_test.cpp
+	: be [ TargetLibsupc++ ]
+;
