@@ -1082,6 +1082,10 @@ object_cache_low_memory(void* dummy, uint32 resources, int32 level)
 		maintenanceLocker.Lock();
 
 		if (cache->maintenance_delete) {
+			// Like the maintainer, delete without sMaintenanceLock: freeing
+			// the slabs takes MemoryManager's lock, and MemoryManager holds
+			// that one when it requests maintenance.
+			maintenanceLocker.Unlock();
 			delete_object_cache_internal(cache);
 			continue;
 		}
@@ -1101,19 +1105,18 @@ static status_t
 object_cache_maintainer(void*)
 {
 	while (true) {
+		// Perform memory manager maintenance, if needed. Don't wait for an
+		// empty queue: with failing resizes it may never be empty.
+		if (MemoryManager::MaintenanceNeeded())
+			MemoryManager::PerformMaintenance();
+
 		MutexLocker locker(sMaintenanceLock);
 
 		// wait for the next request
-		while (sMaintenanceQueue.IsEmpty()) {
-			// perform memory manager maintenance, if needed
-			if (MemoryManager::MaintenanceNeeded()) {
-				locker.Unlock();
-				MemoryManager::PerformMaintenance();
-				locker.Lock();
-				continue;
-			}
-
-			sMaintenanceCondition.Wait(locker.Get());
+		if (sMaintenanceQueue.IsEmpty()) {
+			if (!MemoryManager::MaintenanceNeeded())
+				sMaintenanceCondition.Wait(locker.Get());
+			continue;
 		}
 
 		ObjectCache* cache = sMaintenanceQueue.RemoveHead();
@@ -1148,7 +1151,20 @@ object_cache_maintainer(void*)
 				if (error != B_OK) {
 					dprintf("object cache resizer: Failed to resize object "
 						"cache %p!\n", cache);
-					break;
+					// Memory is short. Each allocation from the slabs below
+					// the reserve requests a resize again, so wait a little,
+					// to not fail over and over.
+					cacheLocker.Unlock();
+					snooze(100000);
+					locker.Lock();
+					if (cache->maintenance_resize
+						&& !cache->maintenance_delete) {
+						// Let the other caches go first.
+						cache->maintenance_in_progress = false;
+						sMaintenanceQueue.Add(cache);
+						break;
+					}
+					continue;
 				}
 			}
 
