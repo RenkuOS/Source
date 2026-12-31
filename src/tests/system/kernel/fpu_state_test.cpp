@@ -34,6 +34,17 @@
 	even when the program that called exec() had changed them: the child of
 	fork() sets non-default values and exec()s this program with
 	--exec-check, which checks them.
+
+	On x86_64 the contents of the x87/MMX registers must not leak either.
+	FNINIT marks them empty but keeps their contents, and a return from a
+	syscall does not restore them. With --mmx-leak a donor process pinned to
+	CPU 0 keeps a pattern in MM0-MM7 while this process, also pinned to
+	CPU 0, clears its MMX registers and calls snooze(): when it returns from
+	that syscall, the registers must not hold the donor's pattern. The child
+	of fork() loads the pattern and exec()s this program with --mmx-exec,
+	which checks that the new program does not start with the pattern in
+	MM0-MM7, neither in a constructor nor in main(). Start it by a path, as
+	for --exec-check.
 */
 
 
@@ -542,6 +553,184 @@ check_exec()
 #endif
 
 
+#if defined(__x86_64__)
+
+extern "C" status_t _kern_set_thread_affinity(thread_id id, const void* mask,
+	size_t size);
+
+static const uint64 kMmxPattern[8] = {
+	0x1111111111111111ULL, 0x2222222222222222ULL, 0x3333333333333333ULL,
+	0x4444444444444444ULL, 0x5555555555555555ULL, 0x6666666666666666ULL,
+	0x7777777777777777ULL, 0x8888888888888888ULL
+};
+
+
+static void
+load_mmx(const uint64* values)
+{
+	for (int i = 0; i < 8; i++) {
+		switch (i) {
+			case 0: asm volatile("movq %0, %%mm0" : : "m"(values[0]) : "memory"); break;
+			case 1: asm volatile("movq %0, %%mm1" : : "m"(values[1]) : "memory"); break;
+			case 2: asm volatile("movq %0, %%mm2" : : "m"(values[2]) : "memory"); break;
+			case 3: asm volatile("movq %0, %%mm3" : : "m"(values[3]) : "memory"); break;
+			case 4: asm volatile("movq %0, %%mm4" : : "m"(values[4]) : "memory"); break;
+			case 5: asm volatile("movq %0, %%mm5" : : "m"(values[5]) : "memory"); break;
+			case 6: asm volatile("movq %0, %%mm6" : : "m"(values[6]) : "memory"); break;
+			case 7: asm volatile("movq %0, %%mm7" : : "m"(values[7]) : "memory"); break;
+		}
+	}
+}
+
+
+static void
+store_mmx(uint64* values)
+{
+	asm volatile("movq %%mm0, %0" : "=m"(values[0]) : : "memory");
+	asm volatile("movq %%mm1, %0" : "=m"(values[1]) : : "memory");
+	asm volatile("movq %%mm2, %0" : "=m"(values[2]) : : "memory");
+	asm volatile("movq %%mm3, %0" : "=m"(values[3]) : : "memory");
+	asm volatile("movq %%mm4, %0" : "=m"(values[4]) : : "memory");
+	asm volatile("movq %%mm5, %0" : "=m"(values[5]) : : "memory");
+	asm volatile("movq %%mm6, %0" : "=m"(values[6]) : : "memory");
+	asm volatile("movq %%mm7, %0" : "=m"(values[7]) : : "memory");
+	// Leave the x87 tag word empty again, as it was before the movq reads.
+	asm volatile("emms" : : : "memory");
+}
+
+
+static int
+mmx_pattern_hits(const uint64* values)
+{
+	int hits = 0;
+	for (int i = 0; i < 8; i++) {
+		for (int j = 0; j < 8; j++) {
+			if (values[i] == kMmxPattern[j])
+				hits++;
+		}
+	}
+	return hits;
+}
+
+
+static void
+pin_to_cpu0()
+{
+	uint32 mask[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+	if (_kern_set_thread_affinity(find_thread(NULL), mask, sizeof(mask)) != B_OK)
+		fail("mmx: could not pin a thread to CPU 0");
+}
+
+
+static uint64 sMmxAtStart[8];
+
+
+__attribute__((constructor)) static void
+save_mmx_at_start()
+{
+	store_mmx(sMmxAtStart);
+}
+
+
+/*!	The donor: keeps the pattern in MM0-MM7 on CPU 0 until killed. */
+static int
+mmx_donor()
+{
+	pin_to_cpu0();
+	bigtime_t end = system_time() + 60 * 1000000LL;
+	while (system_time() < end) {
+		load_mmx(kMmxPattern);
+		for (int i = 0; i < 20000; i++)
+			asm volatile("pause");
+	}
+	return 0;
+}
+
+
+/*!	The program started by exec(): it must not see the pattern that the
+	program calling exec() left in MM0-MM7.
+*/
+static int
+check_mmx_exec()
+{
+	uint64 values[8];
+	store_mmx(values);
+	int hits = mmx_pattern_hits(sMmxAtStart) + mmx_pattern_hits(values);
+	printf("mmx after exec: %d of 16 registers hold the previous pattern\n",
+		hits);
+	if (hits != 0) {
+		fail("mmx after exec: the previous program's MMX registers leaked");
+		return 1;
+	}
+	return 0;
+}
+
+
+static bool
+check_mmx_leak(const char* self)
+{
+	if (strchr(self, '/') == NULL) {
+		printf("mmx leak check skipped: start the test by a path\n");
+		return true;
+	}
+
+	pid_t donor = fork();
+	if (donor == 0) {
+		execl(self, self, "--mmx-donor", (char*)NULL);
+		_exit(127);
+	}
+	if (donor < 0) {
+		fail("mmx: fork: %s", strerror(errno));
+		return false;
+	}
+	snooze(200000);
+
+	pin_to_cpu0();
+	const uint64 zero[8] = {};
+	int leaks = 0;
+	const int rounds = 300;
+	for (int i = 0; i < rounds; i++) {
+		uint64 values[8];
+		load_mmx(zero);
+		snooze(1000);
+		store_mmx(values);
+		if (mmx_pattern_hits(values) > 0)
+			leaks++;
+	}
+
+	kill(donor, SIGKILL);
+	int status;
+	while (waitpid(donor, &status, 0) < 0 && errno == EINTR) {
+	}
+
+	printf("%-22s %8d of %d\n", "mmx syscall leak", leaks, rounds);
+	bool ok = true;
+	if (leaks != 0) {
+		fail("mmx: another team's MMX registers were seen after %d of %d "
+			"syscalls", leaks, rounds);
+		ok = false;
+	}
+
+	pid_t child = fork();
+	if (child == 0) {
+		load_mmx(kMmxPattern);
+		execl(self, self, "--mmx-exec", (char*)NULL);
+		_exit(127);
+	}
+	pid_t waited;
+	do {
+		waited = waitpid(child, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+	if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fail("mmx: the exec()ed child failed (status %#x)", status);
+		return false;
+	}
+	return ok;
+}
+
+#endif
+
+
 int
 main(int argc, char** argv)
 {
@@ -549,6 +738,16 @@ main(int argc, char** argv)
 	sSelf = argv[0];
 	if (argc > 1 && strcmp(argv[1], "--exec-check") == 0)
 		return check_exec_defaults();
+	if (argc > 1 && strcmp(argv[1], "--mmx-donor") == 0)
+		return mmx_donor();
+	if (argc > 1 && strcmp(argv[1], "--mmx-exec") == 0)
+		return check_mmx_exec();
+	if (argc > 1 && strcmp(argv[1], "--mmx-leak") == 0) {
+		sSelf = argv[0];
+		bool ok = check_mmx_leak(argv[0]);
+		printf("fpu_state_test: %s\n", ok && sFailed == 0 ? "PASSED" : "FAILED");
+		return ok && sFailed == 0 ? 0 : 1;
+	}
 #endif
 
 	int seconds = argc > 1 ? atoi(argv[1]) : 5;
