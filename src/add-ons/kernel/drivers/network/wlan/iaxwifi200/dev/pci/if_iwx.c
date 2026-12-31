@@ -301,6 +301,7 @@ int	iwx_force_power_gating(struct iwx_softc *);
 void	iwx_apm_config(struct iwx_softc *);
 int	iwx_apm_init(struct iwx_softc *);
 void	iwx_apm_stop(struct iwx_softc *);
+void	iwx_fw_reset_handshake(struct iwx_softc *);
 int	iwx_allow_mcast(struct iwx_softc *);
 void	iwx_init_msix_hw(struct iwx_softc *);
 void	iwx_conf_msix_hw(struct iwx_softc *, int);
@@ -2667,6 +2668,43 @@ iwx_start_hw(struct iwx_softc *sc)
 	return 0;
 }
 
+/*
+ * Tell the firmware that the device is about to be reset, and wait until it is
+ * ready. When running firmware is reset without this, it sometimes crashes the
+ * next time it is started.
+ */
+void
+iwx_fw_reset_handshake(struct iwx_softc *sc)
+{
+	if (!sc->sc_msix || !sc->sc_uc.uc_ok ||
+	    (sc->sc_flags & IWX_FLAG_HW_ERR) ||
+	    sc->sc_device_family != IWX_DEVICE_FAMILY_AX210 ||
+	    !isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_FW_RESET_HANDSHAKE))
+		return;
+
+	sc->sc_uc.uc_ok = 0;
+
+	if (!iwx_nic_lock(sc))
+		return;
+
+	IWX_WRITE(sc, IWX_CSR_MSIX_HW_INT_CAUSES_AD,
+	    IWX_MSIX_HW_INT_CAUSES_REG_RESET_DONE);
+	iwx_write_umac_prph(sc, IWX_UREG_DOORBELL_TO_ISR6,
+	    IWX_UREG_DOORBELL_TO_ISR6_RESET_HANDSHAKE);
+	iwx_nic_unlock(sc);
+
+	/* The interrupt is masked, so poll for the answer. */
+	if (!iwx_poll_bit(sc, IWX_CSR_MSIX_HW_INT_CAUSES_AD,
+	    IWX_MSIX_HW_INT_CAUSES_REG_RESET_DONE,
+	    IWX_MSIX_HW_INT_CAUSES_REG_RESET_DONE, 200000)) {
+		printf("%s: timeout waiting for firmware reset handshake\n",
+		    DEVNAME(sc));
+	}
+
+	IWX_WRITE(sc, IWX_CSR_MSIX_HW_INT_CAUSES_AD,
+	    IWX_MSIX_HW_INT_CAUSES_REG_RESET_DONE);
+}
+
 void
 iwx_stop_device(struct iwx_softc *sc)
 {
@@ -2675,6 +2713,7 @@ iwx_stop_device(struct iwx_softc *sc)
 	int i;
 
 	iwx_disable_interrupts(sc);
+	iwx_fw_reset_handshake(sc);
 	sc->sc_flags &= ~IWX_FLAG_USE_ICT;
 
 	iwx_disable_rx_dma(sc);
@@ -4004,6 +4043,8 @@ iwx_load_firmware(struct iwx_softc *sc)
 	err = tsleep_nsec(&sc->sc_uc, 0, "iwxuc", SEC_TO_NSEC(1));
 	if (err || !sc->sc_uc.uc_ok) {
 		printf("%s: could not load firmware, %d\n", DEVNAME(sc), err);
+		/* It may have answered just too late; it is reset without asking. */
+		sc->sc_uc.uc_ok = 0;
 		iwx_ctxt_info_free_paging(sc);
 	}
 
@@ -11014,6 +11055,7 @@ iwx_intr_msix(void *arg)
 			iwx_dump_driver_status(sc);
 		}
 		printf("%s: fatal firmware error\n", DEVNAME(sc));
+		sc->sc_uc.uc_ok = 0;
 		if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0)
 			task_add(systq, &sc->init_task);
 		return 1;
