@@ -1115,6 +1115,19 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_RESTORE_CURSOR_HIDE_LEVEL:
+		{
+			// Unlike AS_HIDE_CURSOR, this must not hide the cursor for other
+			// applications: Activate() applies the level when it's our turn.
+			int32 level;
+			if (link.Read<int32>(&level) == B_OK && level > 0) {
+				fCursorHideLevel = level;
+				if (fIsActive)
+					fDesktop->HWInterface()->SetCursorVisible(false);
+			}
+			break;
+		}
+
 		case AS_OBSCURE_CURSOR:
 		{
 			STRACE(("ServerApp %s: Obscure Cursor\n", Signature()));
