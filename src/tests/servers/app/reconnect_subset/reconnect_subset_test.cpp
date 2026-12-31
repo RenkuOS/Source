@@ -10,7 +10,8 @@
 
 	app_server is not restarted. Instead, the test makes libbe believe that its
 	app_server is gone. It then drops the connection and connects again, and so
-	do the windows, in the order the test wants them to.
+	do the windows, in the order the test wants them to. Last, the parent does so
+	while its thread waits for the dialog and only calls UpdateIfNeeded().
 
 	This tests libbe, not app_server. The windows are on the last of the 32
 	workspaces app_server knows, which normally doesn't exist, so they can't be
@@ -43,6 +44,8 @@
 
 static const uint32 kWorkspaces = 1UL << 31;
 
+static const uint32 kMsgWait = 'wait';
+
 static int sFailures;
 
 
@@ -72,6 +75,49 @@ report(const char* name, bool ok)
 	if (!ok)
 		sFailures++;
 }
+
+
+//!	A window that can wait like BAlert::Go() does.
+class WaitingWindow : public BWindow {
+public:
+	WaitingWindow()
+		:
+		BWindow(BRect(100, 100, 179, 159), "parent", B_TITLED_WINDOW,
+			B_AVOID_FOCUS | B_AVOID_FRONT, kWorkspaces),
+		fDisconnected(create_sem(0, "disconnected")),
+		fContinue(create_sem(0, "continue")),
+		fDone(0),
+		fSeenWorkspaces(0)
+	{
+		if (fDisconnected < 0 || fContinue < 0)
+			cannot_run("no semaphores");
+	}
+
+	virtual void MessageReceived(BMessage* message)
+	{
+		if (message->what != kMsgWait) {
+			BWindow::MessageReceived(message);
+			return;
+		}
+
+		// The window stays locked here, so no other thread can do this.
+		fLink->SetTargetTeam(-1);
+		release_sem(fDisconnected);
+		acquire_sem(fContinue);
+
+		for (int i = 0; i < 200 && atomic_get(&fDone) == 0; i++) {
+			UpdateIfNeeded();
+			if (fLink->TargetTeam() >= 0)
+				atomic_set(&fSeenWorkspaces, (int32)Workspaces());
+			snooze(50000);
+		}
+	}
+
+	sem_id	fDisconnected;
+	sem_id	fContinue;
+	int32	fDone;
+	int32	fSeenWorkspaces;
+};
 
 
 /*!	Waits until app_server has deleted the windows from before the reconnect.
@@ -160,6 +206,43 @@ create_dialog(BWindow* parent)
 }
 
 
+static void
+test_waiting_parent(WaitingWindow* parent, BWindow* dialog)
+{
+	if (dialog->AddToSubset(parent) != B_OK || !is_on(dialog, kWorkspaces))
+		cannot_run("cannot add to the subset again");
+
+	parent->PostMessage(kMsgWait);
+	if (acquire_sem_etc(parent->fDisconnected, 1, B_RELATIVE_TIMEOUT, 5000000)
+			!= B_OK)
+		cannot_run("the parent does not wait");
+	if (!dialog->Lock())
+		cannot_run("cannot lock the dialog");
+	dialog->fLink->SetTargetTeam(-1);
+
+	BPrivate::PortLink* link = BApplication::Private::ServerLink();
+	link->SetTargetTeam(-1);
+	BMessage message(kMsgAppServerStarted);
+	be_app->MessageReceived(&message);
+	if (link->TargetTeam() < 0)
+		cannot_run("cannot connect to app_server again");
+
+	wait_until_windows_are_gone();
+	release_sem(parent->fContinue);
+	dialog->Unlock();
+	wait_until_connected(dialog);
+
+	report("the dialog of a waiting parent", is_on(dialog, kWorkspaces));
+	report("a waiting parent",
+		(uint32)atomic_get(&parent->fSeenWorkspaces) == kWorkspaces);
+
+	atomic_set(&parent->fDone, 1);
+	wait_until_connected(parent);
+	report("both after waiting", is_on(parent, kWorkspaces)
+		&& is_on(dialog, kWorkspaces));
+}
+
+
 int
 main()
 {
@@ -172,8 +255,7 @@ main()
 	if (status != B_OK)
 		cannot_run("cannot connect to app_server");
 
-	BWindow* parent = new BWindow(BRect(100, 100, 179, 159), "parent",
-		B_TITLED_WINDOW, B_AVOID_FOCUS | B_AVOID_FRONT, kWorkspaces);
+	WaitingWindow* parent = new WaitingWindow;
 	parent->Show();
 	parent->Sync();
 	BWindow* dialog = create_dialog(parent);
@@ -200,6 +282,8 @@ main()
 		other->Quit();
 	reconnect(dialog, parent);
 	report("a dialog has quit", is_on(dialog, 0));
+
+	test_waiting_parent(parent, dialog);
 
 	if (dialog->Lock())
 		dialog->Quit();

@@ -2186,6 +2186,25 @@ BWindow::UpdateIfNeeded()
 
 	BMessageQueue* queue = MessageQueue();
 
+	// A window that waits for a dialog in a loop only calls us, and doesn't
+	// get to its other messages: it would never come back after app_server was
+	// restarted. In the middle of an update, it has to wait for the end of it.
+	while (!fInTransaction) {
+		queue->Lock();
+
+		BMessage* message = queue->FindMessage(kMsgAppServerStarted, 0);
+		queue->RemoveMessage(message);
+
+		queue->Unlock();
+
+		if (message == NULL)
+			break;
+
+		// Not the version of a subclass, which may be what is calling us
+		BWindow::MessageReceived(message);
+		delete message;
+	}
+
 	// First process and remove any _UPDATE_ message in the queue
 	// With the current design, there can only be one at a time
 
