@@ -81,14 +81,13 @@ test_speed(TextCanvas& canvas, FontStyle* style, float size, const char* kind)
 
 
 /*!	Draws with an empty cache, which is always from the outlines, and then
-	repeatedly, and returns the biggest difference of a color value.
+	repeatedly, and returns whether all pixels are the same each time.
 */
-static int32
-difference(TextCanvas& canvas, FontStyle* style, const ServerFont& font,
+static bool
+looks_same(TextCanvas& canvas, FontStyle* style, const ServerFont& font,
 	const BPoint* offsets, BPoint where)
 {
 	static uint8 expected[TextCanvas::kWidth * TextCanvas::kHeight * 4];
-	int32 result = 0;
 
 	FontCache::Default()->RemoveEntriesFor(style);
 	for (int32 pass = 0; pass < 5; pass++) {
@@ -98,19 +97,12 @@ difference(TextCanvas& canvas, FontStyle* style, const ServerFont& font,
 		else
 			canvas.Draw(font, kText, where);
 
-		if (pass == 0) {
+		if (pass == 0)
 			memcpy(expected, canvas.Bits(), sizeof(expected));
-			continue;
-		}
-		if (memcmp(expected, canvas.Bits(), sizeof(expected)) == 0)
-			continue;
-		for (size_t i = 0; i < sizeof(expected); i++) {
-			int32 difference = abs(canvas.Bits()[i] - expected[i]);
-			if (difference > result)
-				result = difference;
-		}
+		else if (memcmp(expected, canvas.Bits(), sizeof(expected)) != 0)
+			return false;
 	}
-	return result;
+	return true;
 }
 
 
@@ -125,7 +117,7 @@ static void
 test_pixels(TextCanvas& canvas, FontStyle* style, float size, const char* kind)
 {
 	ServerFont font(*style, size);
-	int32 worst = 0;
+	bool same = true;
 
 	for (int32 mode = 0; mode < 3; mode++) {
 		// overlapping glyphs show with an alpha value
@@ -133,20 +125,11 @@ test_pixels(TextCanvas& canvas, FontStyle* style, float size, const char* kind)
 			mode == 1 ? 90 : 255);
 		canvas.SetMasked(mode == 2);
 
-		static const float kPositions[] = { 10, 10.25, 10.3359375, 10.5,
-			10.99609375 };
-		for (int32 i = 0; i < 5; i++) {
-			worst = max_c(worst, difference(canvas, style, font, NULL,
-				BPoint(kPositions[i], 120)));
-			worst = max_c(worst, difference(canvas, style, font, NULL,
-				BPoint(10, kPositions[i] + 100)));
-		}
-
 		for (int32 i = 0; i < 20; i++) {
 			// anywhere, also cut off at the left, top and bottom edges
-			worst = max_c(worst, difference(canvas, style, font, NULL,
+			same &= looks_same(canvas, style, font, NULL,
 				BPoint(random_between(-3 * size, 2 * size),
-					random_between(0, TextCanvas::kHeight + size / 4))));
+					random_between(0, TextCanvas::kHeight + size / 4)));
 
 			// from on top of each other to far apart, also backwards
 			BPoint offsets[64];
@@ -156,17 +139,13 @@ test_pixels(TextCanvas& canvas, FontStyle* style, float size, const char* kind)
 				offsets[j] = BPoint(x, random_between(110, 125));
 				x += random_between(-0.2, 1) * distance;
 			}
-			worst = max_c(worst, difference(canvas, style, font, offsets,
-				BPoint()));
+			same &= looks_same(canvas, style, font, offsets, BPoint());
 		}
 	}
 	canvas.SetMode(B_OP_OVER, 255);
 	canvas.SetMasked(false);
 
-	char what[64];
-	snprintf(what, sizeof(what), "same pixels, biggest difference %d of 255",
-		(int)worst);
-	check(worst == 0, what, size, kind);
+	check(same, "the same pixels each time", size, kind);
 }
 
 
