@@ -1687,14 +1687,18 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 
 			uint16 familyID, styleID;
-			char* fontPath;
+			char* fontPath = NULL;
 			uint16 index, instance;
-			link.ReadString(&fontPath);
-			link.Read<uint16>(&index);
-			link.Read<uint16>(&instance);
-
-			status_t status = fAppFontManager->AddUserFontFromFile(fontPath, index, instance,
-				familyID, styleID);
+			status_t status = link.ReadString(&fontPath);
+			if (status == B_OK)
+				status = link.Read<uint16>(&index);
+			if (status == B_OK)
+				status = link.Read<uint16>(&instance);
+			if (status == B_OK) {
+				status = fAppFontManager->AddUserFontFromFile(fontPath, index,
+					instance, familyID, styleID);
+			}
+			free(fontPath);
 
 			if (status != B_OK) {
 				fLink.StartMessage(status);
