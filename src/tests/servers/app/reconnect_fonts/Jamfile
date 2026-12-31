@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app reconnect_fonts ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests libbe against the running app_server.
+SimpleTest reconnect_fonts_test :
+	reconnect_fonts_test.cpp
+	: be [ TargetLibsupc++ ]
+;

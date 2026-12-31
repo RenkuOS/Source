@@ -710,8 +710,16 @@ BApplication::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgAppServerStarted:
+		{
 			_ReconnectToServer();
+
+			// The new app_server is on the first workspace, which may have
+			// another scale. The windows get this after they were told to
+			// reconnect. (Posting it to ourselves could fail.)
+			BMessage update(B_FONTS_UPDATED);
+			DispatchMessage(&update, this);
 			break;
+		}
 
 		default:
 			BLooper::MessageReceived(message);
