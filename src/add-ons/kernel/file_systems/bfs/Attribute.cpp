@@ -164,6 +164,7 @@ Attribute::Open(const char* name, int openMode, attr_cookie** _cookie)
 
 	// initialize the cookie
 	strlcpy(cookie->name, fName, B_ATTR_NAME_LENGTH);
+	cookie->type = fSmall != NULL ? fSmall->Type() : fAttribute->Type();
 	cookie->open_mode = openMode;
 	cookie->create = false;
 
