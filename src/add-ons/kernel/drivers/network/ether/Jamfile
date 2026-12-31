@@ -5,6 +5,7 @@ HaikuSubInclude etherpci ;
 HaikuSubInclude dwmac ;
 HaikuSubInclude genet ;
 HaikuSubInclude hyperv_netvsc ;
+HaikuSubInclude meson_dwmac ;
 HaikuSubInclude virtio ;
 HaikuSubInclude usb_davicom ;
 HaikuSubInclude usb_ecm ;

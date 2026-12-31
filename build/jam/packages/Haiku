@@ -193,6 +193,7 @@ AddNewDriversToPackage network :
 	dwmac@riscv64
 	genet@arm64
 	hyperv_netvsc@x86,x86_64,arm64
+	meson_dwmac@arm64
 	usb_ecm
 	virtio_net
 	;
