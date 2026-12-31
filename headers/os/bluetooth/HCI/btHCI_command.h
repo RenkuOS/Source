@@ -510,6 +510,25 @@ struct hci_command_header {
 	#define OCF_LE_CREATE_CONN_CANCEL	0x000E
 	/* no parameters (§7.8.13) */
 
+	#define OCF_LE_START_ENCRYPTION		0x0019
+	struct hci_cp_le_start_encryption {
+		uint16		handle;
+		uint64		rand;
+		uint16		ediv;
+		uint8		ltk[16];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_LTK_REPLY			0x001A
+	struct hci_cp_le_ltk_reply {
+		uint16		handle;
+		uint8		ltk[16];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_LTK_NEGATIVE_REPLY	0x001B
+	struct hci_cp_le_ltk_negative_reply {
+		uint16		handle;
+	} __attribute__ ((packed));
+
 /* Vendor specific commands */
 #define OGF_VENDOR_CMD					0x3F
 

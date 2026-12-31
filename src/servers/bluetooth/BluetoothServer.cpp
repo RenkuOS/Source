@@ -528,9 +528,12 @@ void
 BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 {
 	// Steps are sent one at a time, a bit later each. Simple pairing is
-	// set up before the controller can be connected to.
+	// set up before the controller can be connected to; the local address
+	// makes the bond store and the SMP pairing, which the first LE
+	// connection already needs.
 	static const int32 kSetUpSteps[] = {
 		LocalDeviceImpl::kSetUpReadVersion,
+		LocalDeviceImpl::kSetUpLocalAddress,
 		LocalDeviceImpl::kSetUpEventMask,
 		LocalDeviceImpl::kSetUpSimplePairing,
 		LocalDeviceImpl::kSetUpClassOfDevice

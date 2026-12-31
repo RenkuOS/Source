@@ -23,6 +23,9 @@
 
 #include "PairingConfirmationWindow.h"
 
+#include "BondStore.h"
+
+#include <Directory.h>
 #include <Entry.h>
 #include <File.h>
 #include <FindDirectory.h>
@@ -82,6 +85,8 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	fDiscoverable(false),
 	fResetPending(0),
 	fLEScanActive(false),
+	fBondStore(NULL),
+	fSmpPairing(NULL),
 	fLEConnectAttempt(0),
 	fLEConnectPending(false)
 {
@@ -100,6 +105,9 @@ LocalDeviceImpl::~LocalDeviceImpl()
 	}
 
 	SaveRemoteDevices();
+
+	delete fSmpPairing;
+	BondStore::Release(fBondStore);
 }
 
 
@@ -934,6 +942,28 @@ LocalDeviceImpl::CommandComplete(struct hci_ev_cmd_complete* event,
 			if (readbdaddr->status == BT_OK) {
 				reply.AddData("bdaddr", B_ANY_TYPE, &readbdaddr->bdaddr,
 					sizeof(bdaddr_t));
+
+				// the address the bonds belong to is known now: take their
+				// store and make the LE pairing that fills it (once; the
+				// server reads the address of a controller only while
+				// setting up). The registry hands out the store already
+				// serving the address when the same controller came back
+				// on the bus before its old node was gone.
+				if (fSmpPairing == NULL) {
+					BPath path;
+					if (find_directory(B_USER_SETTINGS_DIRECTORY, &path)
+							== B_OK
+						&& path.Append("bluetooth") == B_OK) {
+						create_directory(path.Path(), 0700);
+						fBondStore = BondStore::Acquire(path,
+							readbdaddr->bdaddr);
+						if (fBondStore != NULL) {
+							fSmpPairing = new(std::nothrow) SmpPairing(
+								fBondStore, this, readbdaddr->bdaddr,
+								HCI_LE_ADDR_TYPE_PUBLIC);
+						}
+					}
+				}
 			}
 
 			TRACE_BT("LocalDeviceImpl: Read bdaddr status = %x\n", readbdaddr->status);
@@ -1700,6 +1730,21 @@ LocalDeviceImpl::LEMetaEvent(struct hci_event_header* event, BMessage* request)
 			}
 			break;
 
+		case HCI_SUBEVENT_LE_LONG_TERM_KEY_REQUEST:
+			if (fSmpPairing != NULL && event->elen
+					>= 1 + sizeof(struct hci_ev_le_long_term_key_request)) {
+				struct hci_ev_le_long_term_key_request* ltkRequest
+					= (struct hci_ev_le_long_term_key_request*)(subevent + 1);
+				ServerRemoteDevice* rd
+					= RemoteDeviceByHandle(ltkRequest->handle);
+				if (rd != NULL) {
+					fSmpPairing->HandleLongTermKeyRequest(rd->bdaddr,
+						ltkRequest->handle, ltkRequest->rand,
+						ltkRequest->ediv);
+				}
+			}
+			break;
+
 		default:
 			TRACE_BT("LocalDeviceImpl: unhandled LE subevent %#x\n",
 				*subevent);
@@ -2433,6 +2478,26 @@ LocalDeviceImpl::SetUpController(int32 step)
 		return;
 	}
 
+	if (step == kSetUpLocalAddress) {
+		// the Command Complete of Read BD_ADDR makes the bond store and the
+		// SMP pairing: they must not wait for an application to ask for the
+		// address, a mouse can be connected before any does
+		size_t size;
+		void* command = buildReadBdAddr(&size);
+		if (command == NULL)
+			return;
+
+		BMessage* request = new BMessage;
+		request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_BD_ADDR));
+		AddWantedEvent(request);
+		if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
+			ClearWantedEvent(request);
+		free(command);
+		return;
+	}
+
 	int8 lmpVersion;
 	if (fProperties->FindInt8("lmp_version", &lmpVersion) != B_OK
 		|| lmpVersion < 4) {
@@ -2762,7 +2827,8 @@ LocalDeviceImpl::HandleLEConnectionComplete(
 			// behind unless a key holds it, or the saved device list grows
 			// a ghost entry for every address once tried.
 			linkkey_t nullLinkKey = LinkKeyUtils::NullKey();
-			if (LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey))
+			if (LinkKeyUtils::Compare(&rd->link_key, &nullLinkKey)
+				&& (fBondStore == NULL || !fBondStore->IsBonded(rd->bdaddr)))
 				RemoveRemoteDevice(rd);
 		}
 
@@ -3159,18 +3225,33 @@ LocalDeviceImpl::AuthComplete(struct hci_ev_auth_complete* eventData, BMessage* 
 }
 
 
+status_t
+LocalDeviceImpl::IssueCommand(void* command, size_t size)
+{
+	return fHCIDelegate->IssueCommand(command, size);
+}
+
+
 void
 LocalDeviceImpl::EncryptChange(struct hci_ev_encrypt_change* event)
 {
 	TRACE_BT("LocalDeviceImpl: %s: Handle=%#x, encrypt=%x, status=%x\n",
 		__FUNCTION__, event->handle, event->encrypt, event->status);
 
+	// the pairing waits for the outcome of its LE Start Encryption
+	if (fSmpPairing != NULL) {
+		fSmpPairing->HandleEncryptionChange(event->handle, event->status,
+			event->encrypt);
+	}
+
 	ServerRemoteDevice* rd = RemoteDeviceByHandle(event->handle);
 	if (rd == NULL)
 		return;
 
 	rd->encryption_enabled = event->encrypt;
-	if (event->status == BT_OK && rd->encryption_enabled != 0) {
+	if (event->status == BT_OK && rd->encryption_enabled != 0 && !rd->is_le) {
+		// SDP service discovery speaks classic L2CAP; an LE link got
+		// encrypted by the SMP pairing, whose caller goes on by itself
 		if (rd->outgoing)
 			((BluetoothServer*)be_app)->StartServices(rd);
 		else {

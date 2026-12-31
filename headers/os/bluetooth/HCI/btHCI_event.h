@@ -417,6 +417,13 @@ struct hci_ev_le_connection_update_complete {
 	uint16		supervision_timeout;	/* units of 10 ms */
 } __attribute__((packed));
 
+/* §7.7.65.5 */
+struct hci_ev_le_long_term_key_request {
+	uint16		handle;
+	uint64		rand;
+	uint16		ediv;
+} __attribute__((packed));
+
 /* HAIKU Internal Events, not produced by the transport devices but
  * by some entity of the Haiku Bluetooth Stack.
  * The MSB 0xE is chosen for this purpose

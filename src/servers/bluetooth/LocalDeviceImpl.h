@@ -17,8 +17,12 @@
 #include "LocalDeviceHandler.h"
 
 #include "HCIDelegate.h"
+#include "SmpPairing.h"
 #include "HCIControllerAccessor.h"
 #include "HCITransportAccessor.h"
+
+
+class BondStore;
 
 
 // the IO capability of a device that has not told it yet
@@ -89,7 +93,7 @@ static const bigtime_t kLEConnectTimeout = 10000000;
 	// initiator state) pending forever
 
 
-class LocalDeviceImpl : public LocalDeviceHandler {
+class LocalDeviceImpl : public LocalDeviceHandler, public SmpDelegate {
 
 private:
 	LocalDeviceImpl(HCIDelegate* hd);
@@ -125,6 +129,7 @@ public:
 	// steps of the set-up of a controller, a while apart from each other
 	enum {
 		kSetUpReadVersion = 0,
+		kSetUpLocalAddress,
 		kSetUpEventMask,
 		kSetUpSimplePairing,
 		kSetUpClassOfDevice
@@ -132,6 +137,12 @@ public:
 	void		SetUpController(int32 step);
 	void SetConnEncryption(uint16 handle, bool encryption_enabled);
 	void		UserConfirmationReply(bdaddr_t address, bool accept);
+
+	// SmpDelegate: raw HCI commands and the LE link of a peer, for the
+	// pairing (its workers run in threads of their own)
+	virtual status_t	IssueCommand(void* command, size_t size);
+	virtual status_t	LeConnectionOf(const bdaddr_t& peer, uint16& _handle)
+							{ return LEConnectionOf(peer, _handle); }
 
 	ServerRemoteDevice*	RemoteDeviceByAddr(bdaddr_t bdaddr);
 	ServerRemoteDevice*	RemoteDeviceByHandle(uint16 handle);
@@ -149,6 +160,13 @@ private:
 	bool				fLEScanActive;
 	BObjectList<bdaddr_t, true>	fLEReportedDevices;
 		// addresses already replied during the running LE scan
+
+	BondStore*			fBondStore;
+		// acquired from the registry, shared with any other
+		// LocalDeviceImpl of the same adapter address
+	SmpPairing*			fSmpPairing;
+		// made when Read BD_ADDR tells the address the bonds belong to
+		// (the kSetUpLocalAddress step of the setup); NULL before that
 
 	bdaddr_t			fLEConnectPeer;
 	int32				fLEConnectAttempt;
