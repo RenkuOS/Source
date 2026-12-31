@@ -676,6 +676,7 @@ ATADevice::ExecuteReadWrite(ATARequest *request, uint64 address,
 		return result;
 	}
 
+	bool dmaFailed = false;
 	if (request->UseDMA()) {
 		fChannel->PrepareWaitingForInterrupt();
 		fChannel->StartDMA();
@@ -687,14 +688,10 @@ ATADevice::ExecuteReadWrite(ATARequest *request, uint64 address,
 			request->CCB()->data_resid = 0;
 		} else {
 			if (dmaResult != B_OK) {
+				// replaced below if the device reports an error itself
 				request->SetSense(SCSIS_KEY_HARDWARE_ERROR,
 					SCSIS_ASC_LUN_COM_FAILURE);
-				fDMAFailures++;
-				if (fDMAFailures >= ATA_MAX_DMA_FAILURES) {
-					TRACE_ALWAYS("disabling DMA after %u failures\n",
-						fDMAFailures);
-					fUseDMA = false;
-				}
+				dmaFailed = true;
 			} else {
 				// timeout
 				request->SetStatus(SCSI_CMD_TIMEOUT);
@@ -741,8 +738,24 @@ ATADevice::ExecuteReadWrite(ATARequest *request, uint64 address,
 		}
 	}
 
-	return fChannel->FinishRequest(request, ATA_WAIT_FINISH
+	result = fChannel->FinishRequest(request, ATA_WAIT_FINISH
 		| ATA_DEVICE_READY_REQUIRED, ATA_ERROR_ALL);
+
+	if (dmaFailed) {
+		// A bad sector ends the transfer early, but DMA itself works then.
+		// After other errors, like an aborted command, it may not.
+		const bool badSector = result == B_ERROR
+			&& (fTaskFile.read.status & ATA_STATUS_ERROR) != 0
+			&& (fTaskFile.read.error & ATA_ERROR_INTERFACE_CRC) == 0
+			&& (fTaskFile.read.error
+				& (ATA_ERROR_UNCORRECTABLE | ATA_ERROR_INVALID_ADDRESS)) != 0;
+		if (!badSector && ++fDMAFailures >= ATA_MAX_DMA_FAILURES) {
+			TRACE_ALWAYS("disabling DMA after %u failures\n", fDMAFailures);
+			fUseDMA = false;
+		}
+	}
+
+	return result;
 }
 
 
