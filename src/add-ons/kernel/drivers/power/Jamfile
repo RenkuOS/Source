@@ -16,6 +16,9 @@ if $(TARGET_ARCH) = arm64 {
 SubInclude HAIKU_TOP src add-ons kernel drivers power intel_energy ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power intel_cpu_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power jh7110_thermal ;
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel drivers power meson_thermal ;
+}
 SubInclude HAIKU_TOP src add-ons kernel drivers power pch_thermal ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power sony_snc ;
 SubInclude HAIKU_TOP src add-ons kernel drivers power thinkpad_hkey ;
