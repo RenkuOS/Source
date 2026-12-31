@@ -79,25 +79,34 @@ vn_vget_ino_gen(struct vnode* vp, vn_get_ino_t alloc, void* alloc_arg, int lkfla
 }
 
 
-/*! The driver uses this to free up memory if a low resource condition occurs after extending a
-	regular file. In FreeBSD, it does this by flushing dirty struct bufs associated with vp.
-	In the Haiku port, we remove all pages from this file's file cache.
+/*! The driver uses this to free up memory if a low resource condition occurs
+	after extending a file or a directory. In FreeBSD, it does this by flushing
+	dirty struct bufs associated with vp. In the Haiku port, we write this
+	file's modified pages back, so that they can be freed.
+
+	The caller holds the node lock. Removing the pages from the file cache
+	instead (file_cache_disable()) would wait for pages that are busy, and a
+	page writer that has made one of them busy can be waiting for the node lock
+	in dosfs_io(). file_cache_sync() skips busy pages.
+
+	A directory has no file cache: its blocks are in the block cache, which
+	writes and frees them itself under memory pressure.
 */
 int
 vn_fsync_buf(struct vnode* vp, int waitfor)
 {
 	status_t status = B_OK;
 
+	if (vp->v_cache == NULL)
+		return 0;
+
 	if (waitfor == MNT_WAIT) {
 		vp->v_sync = true;
-		status = file_cache_disable(vp->v_cache);
+		status = file_cache_sync(vp->v_cache);
 		vp->v_sync = false;
 	} else {
-		status = file_cache_disable(vp->v_cache);
+		status = file_cache_sync(vp->v_cache);
 	}
-
-	if (status == B_OK)
-		file_cache_enable(vp->v_cache);
 
 	return B_TO_POSIX_ERROR(status);
 }

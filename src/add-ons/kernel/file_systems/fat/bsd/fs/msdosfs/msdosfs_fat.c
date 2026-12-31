@@ -999,6 +999,7 @@ extendfile(struct denode *dep, u_long count, struct buf **bpp, u_long *ncp,
 	struct msdosfsmount *pmp = dep->de_pmp;
 	struct buf *bp;
 	daddr_t blkno;
+	int synced = 0;
 
 	/*
 	 * Don't try to extend the root directory
@@ -1111,9 +1112,16 @@ extendfile(struct denode *dep, u_long count, struct buf **bpp, u_long *ncp,
 				} else {
 					bdwrite(bp);
 				}
-				if (vm_page_count_severe() ||
-				    buf_dirty_count_severe())
+				/*
+				 * Once per call: vn_fsync_buf() goes through all of
+				 * the file's pages, and the new clusters do not add
+				 * modified pages to the file cache meanwhile.
+				 */
+				if (!synced && (vm_page_count_severe() ||
+				    buf_dirty_count_severe())) {
 					vn_fsync_buf(DETOV(dep), MNT_WAIT);
+					synced = 1;
+				}
 			}
 		}
 	}
