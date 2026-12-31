@@ -14,11 +14,14 @@ for architectureObject in [ MultiArchSubDirSetup arm64 ] {
 			memrchr.S
 			memset.S
 			stpcpy.S
+			strchr.S
+			strchrnul.S
 			strcmp.S
 			strcpy.S
 			strlen.S
 			strncmp.S
 			strnlen.S
+			strrchr.S
 			;
 	}
 }
