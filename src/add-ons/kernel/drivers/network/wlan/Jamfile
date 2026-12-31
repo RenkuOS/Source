@@ -20,6 +20,7 @@ SubInclude HAIKU_TOP src add-ons kernel drivers network wlan zydwifi1211 ;
 
 # Native drivers
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan brcmfmac ;
+SubInclude HAIKU_TOP src add-ons kernel drivers network wlan realtekwifi89 ;
 
 # OpenBSD drivers
 SubInclude HAIKU_TOP src add-ons kernel drivers network wlan iaxwifi200 ;
