@@ -16,6 +16,7 @@
 
 #include <new>
 #include <stdio.h>
+#include <string.h>
 
 #include <AutoDeleter.h>
 #include <utf8_functions.h>
@@ -804,6 +805,8 @@ ParagraphLayout::_AppendGlyphInfos(const TextSpan& span)
 	ArrayDeleter<float> escapementDeleter(escapementArray);
 
 	// Fetch glyph spacing information
+	// GetEscapements() leaves the array alone when it fails.
+	memset(escapementArray, 0, sizeof(float) * charCount);
 	font.GetEscapements(text, charCount, escapementArray);
 
 	// Append to glyph buffer and convert escapement scale
