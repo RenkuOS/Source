@@ -65,6 +65,7 @@ public:
 
 	virtual status_t			Suspend();
 	virtual status_t			Resume();
+	virtual status_t			SetInternalPanelPower(bool enabled);
 
 	virtual status_t			SetBrightness(float);
 	virtual status_t			GetBrightness(float*);
@@ -180,6 +181,8 @@ private:
 			// power hooks
 			accelerant_suspend	fAccSuspend;
 			accelerant_resume	fAccResume;
+			accelerant_set_internal_panel_power
+								fAccSetInternalPanelPower;
 			DisplayPowerState	fPowerState;
 
 			// brightness hooks
