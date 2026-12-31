@@ -454,6 +454,10 @@ struct hci_command_header {
 /* LE Controller commands (Bluetooth 4.0, Vol 2, Part E, 7.8) */
 #define OGF_LE_CONTROLLER				0x08
 
+	/* LE address types (BT Core 4.0 Vol 2 Part E, §7.8.12) */
+	#define HCI_LE_ADDR_TYPE_PUBLIC		0x00
+	#define HCI_LE_ADDR_TYPE_RANDOM		0x01
+
 	#define OCF_LE_SET_EVENT_MASK		0x0001
 	struct hci_cp_le_set_event_mask {
 		uint64		mask;
@@ -486,6 +490,25 @@ struct hci_command_header {
 		uint8		le_scan_enable;
 		uint8		filter_duplicates;
 	} __attribute__ ((packed));
+
+	#define OCF_LE_CREATE_CONN			0x000D
+	struct hci_cp_le_create_conn {
+		uint16		scan_interval;
+		uint16		scan_window;
+		uint8		filter_policy;			/* 0 = peer address given below */
+		uint8		peer_address_type;		/* HCI_LE_ADDR_TYPE_* */
+		bdaddr_t	peer_address;
+		uint8		own_address_type;		/* HCI_LE_ADDR_TYPE_* */
+		uint16		conn_interval_min;		/* units of 1.25 ms */
+		uint16		conn_interval_max;		/* units of 1.25 ms */
+		uint16		conn_latency;			/* in connection events */
+		uint16		supervision_timeout;	/* units of 10 ms */
+		uint16		min_ce_length;			/* units of 0.625 ms */
+		uint16		max_ce_length;			/* units of 0.625 ms */
+	} __attribute__ ((packed));
+
+	#define OCF_LE_CREATE_CONN_CANCEL	0x000E
+	/* no parameters (§7.8.13) */
 
 /* Vendor specific commands */
 #define OGF_VENDOR_CMD					0x3F

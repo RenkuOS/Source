@@ -69,6 +69,16 @@ struct HciConnection : DoublyLinkedListLinkImpl<HciConnection> {
 	uint8				encryptionRequests;
 		// asked for by L2CAP, as nobody else did
 
+	// LE connection — PR2 block; dedupe with PR1 on stacking
+	bool				isLE;
+		// made by an LE Connection Complete; its data still rides in ACL
+		// packets, so type stays BT_ACL
+	uint8				peerAddressType;
+		// of an LE peer: 0 public, 1 random (meaningless on classic links);
+		// the maps keyed on the bare bdaddr (ConnectionByDestination,
+		// RouteConnection) do not look at it
+	// end LE connection — PR2 block
+
 public:
 	mutex			fLock;
 	uint8			fNextIdent;

@@ -185,6 +185,45 @@ PostEvent(bluetooth_device* ndev, void* event, size_t size)
 			break;
 		}
 
+		case HCI_EVENT_LE_META:
+		{
+			// LE connection — PR2; only the connection subevent matters here
+			struct hci_ev_le_meta* meta
+				= (struct hci_ev_le_meta*)(outgoingEvent + 1);
+			if (outgoingEvent->elen < sizeof(*meta)
+				|| meta->subevent != HCI_SUBEVENT_LE_CONNECTION_COMPLETE)
+				break;
+
+			struct hci_ev_le_connection_complete* data
+				= (struct hci_ev_le_connection_complete*)(meta + 1);
+			if (outgoingEvent->elen < sizeof(*meta) + sizeof(*data))
+				break;
+			if (data->status != BT_OK)
+				break;
+
+			// LE data rides in ACL packets: the link is a BT_ACL one, routed
+			// by its handle like any other
+			HciConnection* conn = AddConnection(data->handle, BT_ACL,
+				data->peer_address, ndev->index);
+			if (conn == NULL) {
+				ERROR("%s: no memory for LE connection handle=%#x\n", __func__,
+					data->handle);
+				break;
+			}
+			conn->ndevice = ndev;
+			conn->isLE = true;
+			conn->peerAddressType = data->peer_address_type;
+			conn->encrypted = false;
+			conn->authenticated = false;
+			conn->securityFailed = false;
+			atomic_set64(&conn->authenticatingUntil, 0);
+			conn->securityRequests = 0;
+			conn->encryptionRequests = 0;
+			TRACE("%s: Registered LE connection handle=%#x\n", __func__,
+				data->handle);
+			break;
+		}
+
 		case HCI_EVENT_DISCONNECTION_COMPLETE:
 		{
 			struct hci_ev_disconnection_complete_reply* data;

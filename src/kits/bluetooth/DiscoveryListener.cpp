@@ -113,6 +113,15 @@ DiscoveryListener::MessageReceived(BMessage* message)
 
 				message->FindString("friendly_name", i, &friendlyName);
 
+				// The server attaches the LE address type ("address_type",
+				// 0 public, 1 random) to the devices its LE scan found;
+				// a classic inquiry result carries none.
+				uint8 addressType;
+				if (message->FindUInt8("address_type", i, &addressType)
+						!= B_OK) {
+					addressType = RemoteDevice::kNoAddressType;
+				}
+
 				// Skip duplicated replies
 				bool duplicatedFound = false;
 				for (int32 index = 0; index < fRemoteDevicesList.CountItems(); index++) {
@@ -125,6 +134,7 @@ DiscoveryListener::MessageReceived(BMessage* message)
 						existingDevice->fScanMode = scanMode;
 						existingDevice->fClockOffset = clockOffset;
 						existingDevice->fRSSI = rssi;
+						existingDevice->fAddressType = addressType;
 						if (!existingDevice->fFriendlyNameIsComplete && !friendlyName.IsEmpty()) {
 							existingDevice->fFriendlyNameIsComplete = friendlyNameIsComplete;
 							existingDevice->fFriendlyName = friendlyName;
@@ -144,6 +154,7 @@ DiscoveryListener::MessageReceived(BMessage* message)
 					rd->fScanMode = scanMode;
 					rd->fClockOffset = clockOffset;
 					rd->fRSSI = rssi;
+					rd->fAddressType = addressType;
 					rd->fFriendlyNameIsComplete = friendlyNameIsComplete;
 					rd->fFriendlyName = friendlyName;
 					DeviceDiscovered(rd, rd->GetDeviceClass());
