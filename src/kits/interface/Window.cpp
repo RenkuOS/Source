@@ -834,7 +834,7 @@ BWindow::MessageReceived(BMessage* message)
 			fLink->Attach<uint32>((uint32)fLook);
 			fLink->Attach<uint32>((uint32)fFeel);
 			fLink->Attach<uint32>(fFlags);
-			fLink->Attach<uint32>(0);
+			fLink->Attach<uint32>(fWorkspaces);
 			fLink->Attach<int32>(_get_object_token_(this));
 			fLink->Attach<port_id>(fLink->ReceiverPort());
 			fLink->Attach<port_id>(fMsgPort);
@@ -845,17 +845,9 @@ BWindow::MessageReceived(BMessage* message)
 			if (fLink->FlushWithReply(code) == B_OK
 				&& code == B_OK
 				&& fLink->Read<port_id>(&sendPort) == B_OK) {
-				// read the frame size and its limits that were really
-				// enforced on the server side
-
+				// The limits that follow are those of a new window: ours are
+				// sent below.
 				fLink->Read<BRect>(&fFrame);
-				fLink->Read<float>(&fMinWidth);
-				fLink->Read<float>(&fMaxWidth);
-				fLink->Read<float>(&fMinHeight);
-				fLink->Read<float>(&fMaxHeight);
-
-				fMaxZoomWidth = fMaxWidth;
-				fMaxZoomHeight = fMaxHeight;
 			} else
 				sendPort = -1;
 
@@ -864,6 +856,12 @@ BWindow::MessageReceived(BMessage* message)
 
 			// connect all views to the server again
 			fTopView->_CreateSelf();
+
+			SetSizeLimits(fMinWidth, fMaxWidth, fMinHeight, fMaxHeight);
+			if (fMinimized) {
+				fLink->StartMessage(AS_MINIMIZE_WINDOW);
+				fLink->Attach<bool>(true);
+			}
 
 			EnableUpdates();
 			_SendShowOrHideMessage();
@@ -1249,6 +1247,7 @@ FrameMoved(origin);
 				uint32 newWorkspace;
 				if (message->FindInt32("old", (int32*)&oldWorkspace) == B_OK
 					&& message->FindInt32("new", (int32*)&newWorkspace) == B_OK) {
+					fWorkspaces = newWorkspace;
 					_PropagateMessageToChildViews(message);
 					// call hook method
 					WorkspacesChanged(oldWorkspace, newWorkspace);
@@ -3048,6 +3047,7 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 	fMenuSem = -1;
 
 	fMinimized = false;
+	fWorkspaces = workspace;
 
 	fScaleAtMinWidth = false;
 	fScaleAtMinHeight = false;
@@ -3126,6 +3126,8 @@ BWindow::_InitData(BRect frame, const char* title, window_look look,
 			fLink->Read<float>(&fMaxWidth);
 			fLink->Read<float>(&fMinHeight);
 			fLink->Read<float>(&fMaxHeight);
+			fLink->Read<uint32>(&fWorkspaces);
+				// stays as it is if app_server is older and doesn't send it
 
 			fMaxZoomWidth = fMaxWidth;
 			fMaxZoomHeight = fMaxHeight;
