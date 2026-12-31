@@ -928,7 +928,7 @@ device_ioctl(void* cookie, uint32 msg, void* buf, size_t len)
 			 * them from the accelerant side) and bounded by wall-clock
 			 * time rather than a raw iteration count, so it costs the
 			 * same regardless of CPU speed. */
-			uint16 relIO = device->sharedInfo->ioBase;
+			uint16 relIO = device->ioBase;
 			uint16 pStat = (relIO != 0) ? (relIO + 0x5A) : 0x3DA;
 
 			bigtime_t deadline = system_time() + 50000;	/* 50ms: >1 frame
