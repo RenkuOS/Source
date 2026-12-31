@@ -27,6 +27,7 @@
 #include <Entry.h>
 #include <File.h>
 #include <Locker.h>
+#include <MessageQueue.h>
 #include <MessageRunner.h>
 #include <ObjectList.h>
 #include <Path.h>
@@ -37,6 +38,7 @@
 #include <Window.h>
 
 #include <AppMisc.h>
+#include <ApplicationPrivate.h>
 #include <AppServerLink.h>
 #include <AutoLocker.h>
 #include <BitmapPrivate.h>
@@ -1490,6 +1492,46 @@ BApplication::_ConnectToServer()
 	fServerReadOnlyMemory = base;
 
 	return B_OK;
+}
+
+
+/*!	To be called regularly while the application's thread waits for something
+	like an alert, and can't get to its messages: after a restart of app_server,
+	neither the alert nor any other window would come back.
+	All other messages are left for later, in their order.
+*/
+void
+BApplication::Private::ReconnectIfNeeded()
+{
+	// Only the thread that runs the application may read from its port. Before
+	// Run(), that's the one that created it, and still has it locked.
+	const bool running = be_app->Thread() >= 0;
+	if (running ? be_app->Thread() != find_thread(NULL) : !be_app->IsLocked())
+		return;
+
+	team_info info;
+	if (get_team_info(ServerLink()->TargetTeam(), &info) == B_OK)
+		return;
+
+	const port_id port = _get_looper_port_(be_app);
+	BMessageQueue* queue = be_app->MessageQueue();
+	for (int32 count = port_count(port); count > 0; count--)
+		queue->AddMessage(be_app->MessageFromPort(0));
+
+	// Run() only looks at the queue after it got something from the port.
+	if (!running)
+		write_port_etc(port, 0, NULL, 0, B_RELATIVE_TIMEOUT, 0);
+
+	queue->Lock();
+	BMessage* message = queue->FindMessage(kMsgAppServerStarted, 0);
+	queue->RemoveMessage(message);
+	queue->Unlock();
+
+	if (message != NULL) {
+		// Not the version of a subclass, which may be what is waiting
+		be_app->BApplication::MessageReceived(message);
+		delete message;
+	}
 }
 
 
