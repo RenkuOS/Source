@@ -12,6 +12,7 @@
 
 #include <cpu.h>
 #include <arch/cpu.h>
+#include <arch/generic/user_memory.h>
 #include <arch/system_info.h>
 
 #include <string.h>
@@ -423,7 +424,14 @@ cpu_wait(int32* variable, int32 test)
 void
 _user_clear_caches(void *address, size_t length, uint32 flags)
 {
-	clear_caches(address, length, flags);
+	// The maintenance runs on the caller's virtual addresses (arm64 cleans
+	// them line by line): the range must be user memory, and a fault on a
+	// page that isn't mapped must end the call instead of panicking. Bad
+	// ranges are ignored silently, as clear_caches() has no result.
+	if (length == 0 || !is_user_address_range(address, length))
+		return;
+
+	user_access([=] { clear_caches(address, length, flags); });
 }
 
 
