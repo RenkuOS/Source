@@ -29,6 +29,7 @@
 #include <Path.h>
 #include <Region.h>
 #include <Roster.h>
+#include <String.h>
 #include <SystemCatalog.h>
 #include <View.h>
 
@@ -98,6 +99,24 @@ struct _page_header_ {
 	off_t next_page;
 	int32 reserved[10];
 } _PACKED;
+
+
+/*!	Writes to the spool file, and remembers the first error in \a error: once
+	something is missing in the file, the job must not be printed.
+*/
+static void
+write_to_spool_file(BFile* file, const void* data, size_t size,
+	status_t& error)
+{
+	if (error != B_OK)
+		return;
+
+	ssize_t written = file->Write(data, size);
+	if (written < 0)
+		error = written;
+	else if ((size_t)written != size)
+		error = B_DEVICE_FULL;
+}
 
 
 static void
@@ -278,12 +297,15 @@ BPrintJob::BeginJob()
 	if (!fSetupMessage->HasString(PSRV_FIELD_CURRENT_PRINTER))
 		fSetupMessage->AddString(PSRV_FIELD_CURRENT_PRINTER, printer);
 
-	_AddSetupSpec();
-	_NewPage();
-
 	// state variables
 	fAbort = 0;
 	fError = B_OK;
+
+	_AddSetupSpec();
+	_NewPage();
+
+	if (fError != B_OK)
+		CancelJob();
 }
 
 
@@ -304,7 +326,17 @@ BPrintJob::CommitJob()
 
 	// write spool file header
 	fSpoolFile->Seek(0, SEEK_SET);
-	fSpoolFile->Write(&fSpoolFileHeader, sizeof(print_file_header));
+	write_to_spool_file(fSpoolFile, &fSpoolFileHeader,
+		sizeof(print_file_header), fError);
+
+	if (fError != B_OK) {
+		// Parts of the job are missing: printing it would waste paper.
+		BString text(B_TRANSLATE("The print job could not be saved:"));
+		text << "\n" << strerror(fError);
+		CancelJob();
+		ShowError(text);
+		return;
+	}
 
 	// set file attributes
 	app_info appInfo;
@@ -372,7 +404,8 @@ BPrintJob::SpoolPage()
 		// update last written page_header
 		fCurrentPageHeader->next_page = fSpoolFile->Position();
 		fSpoolFile->Seek(fCurrentPageHeaderOffset, SEEK_SET);
-		fSpoolFile->Write(fCurrentPageHeader, sizeof(_page_header_));
+		write_to_spool_file(fSpoolFile, fCurrentPageHeader,
+			sizeof(_page_header_), fError);
 		fSpoolFile->Seek(fCurrentPageHeader->next_page, SEEK_SET);
 	}
 
@@ -621,7 +654,8 @@ BPrintJob::_NewPage()
 	fCurrentPageHeader->next_page = 0;
 	fCurrentPageHeader->number_of_pictures = 0;
 	fCurrentPageHeaderOffset = fSpoolFile->Position();
-	fSpoolFile->Write(fCurrentPageHeader, sizeof(_page_header_));
+	write_to_spool_file(fSpoolFile, fCurrentPageHeader, sizeof(_page_header_),
+		fError);
 }
 
 
@@ -639,7 +673,8 @@ BPrintJob::_EndLastPage()
 	if (fCurrentPageHeaderOffset) {
 		fCurrentPageHeader->next_page = 0;
 		fSpoolFile->Seek(fCurrentPageHeaderOffset, SEEK_SET);
-		fSpoolFile->Write(fCurrentPageHeader, sizeof(_page_header_));
+		write_to_spool_file(fSpoolFile, fCurrentPageHeader,
+			sizeof(_page_header_), fError);
 		fSpoolFile->Seek(0, SEEK_END);
 	}
 }
@@ -648,7 +683,9 @@ BPrintJob::_EndLastPage()
 void
 BPrintJob::_AddSetupSpec()
 {
-	fSetupMessage->Flatten(fSpoolFile);
+	status_t status = fSetupMessage->Flatten(fSpoolFile);
+	if (fError == B_OK && status != B_OK)
+		fError = status;
 }
 
 
@@ -657,10 +694,17 @@ BPrintJob::_AddPicture(BPicture& picture, BRect& rect, BPoint& where)
 {
 	ASSERT(fSpoolFile != NULL);
 
+	// after an error, CommitJob() removes the job
+	if (fError != B_OK)
+		return;
+
 	fCurrentPageHeader->number_of_pictures++;
-	fSpoolFile->Write(&where, sizeof(BRect));
-	fSpoolFile->Write(&rect, sizeof(BPoint));
-	picture.Flatten(fSpoolFile);
+	write_to_spool_file(fSpoolFile, &where, sizeof(BPoint), fError);
+	write_to_spool_file(fSpoolFile, &rect, sizeof(BRect), fError);
+
+	status_t status = picture.Flatten(fSpoolFile);
+	if (fError == B_OK && status != B_OK)
+		fError = status;
 }
 
 
