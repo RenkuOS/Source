@@ -25,6 +25,13 @@ extern fs_volume_ops gNtfsVolumeOps;
 extern fs_vnode_ops gNtfsVnodeOps;
 
 
+struct vnode_waiter {
+	ino_t				id;
+	int32				loaded;
+	vnode_waiter*		next;
+};
+
+
 struct volume {
 	volume()
 	{
@@ -42,6 +49,7 @@ struct volume {
 
 	ntfs_volume*		ntfs;
 	lowntfs_context		lowntfs;
+	vnode_waiter*		waiters = NULL;
 };
 
 typedef struct vnode {
@@ -60,6 +68,7 @@ typedef struct vnode {
 
 	int			lowntfs_close_state = 0;
 	u64			lowntfs_ghost = 0;
+	u64			lowntfs_ghost_parent = 0;
 
 	char*		name = NULL;
 	void*		file_cache = NULL;

@@ -236,6 +236,7 @@ fs_mount(fs_volume* _volume, const char* device, uint32 flags,
 	// construct lowntfs_context
 	volume->lowntfs.haiku_fs_volume = _volume;
 	volume->lowntfs.current_close_state_vnode = NULL;
+	volume->lowntfs.busy_vnode = 0;
 
 	volume->lowntfs.vol = volume->ntfs;
 	volume->ntfs->abs_mnt_point = volume->lowntfs.abs_mnt_point = mountpoint;
@@ -392,6 +393,14 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 
 	vnodeDeleter.Detach();
 	*_vnode = node;
+
+	// tell those who are waiting for it
+	for (vnode_waiter* waiter = volume->waiters; waiter != NULL;
+			waiter = waiter->next) {
+		if (waiter->id == nid)
+			atomic_set(&waiter->loaded, 1);
+	}
+
 	return B_OK;
 }
 
@@ -440,8 +449,8 @@ fs_remove_vnode(fs_volume* _volume, fs_vnode* _node, bool reenter)
 	MutexLocker lock(reenter ? NULL : &volume->lock);
 	vnode* node = (vnode*)_node->private_node;
 
-	if (ntfs_fuse_release(&volume->lowntfs, node->parent_inode, node->inode,
-			node->lowntfs_close_state, node->lowntfs_ghost) != 0)
+	if (ntfs_fuse_release(&volume->lowntfs, node->lowntfs_ghost_parent,
+			node->inode, node->lowntfs_close_state, node->lowntfs_ghost) != 0)
 		return errno;
 
 	file_cache_delete(node->file_cache);
@@ -457,27 +466,51 @@ ntfs_haiku_get_close_state(struct lowntfs_context *ctx, u64 ino)
 		panic("NTFS current_close_state_vnode should be NULL!");
 
 	vnode* node = NULL;
-	if (get_vnode((fs_volume*)ctx->haiku_fs_volume, ino, (void**)&node) != B_OK)
+	status_t status = get_vnode((fs_volume*)ctx->haiku_fs_volume, ino,
+		(void**)&node);
+	if (status != B_OK) {
+		// If the vnode was removed, the caller can go on without it. Otherwise
+		// it is being evicted or loaded, see wait_for_busy_vnode().
+		if (status == B_BUSY) {
+			bool removed = false;
+			if (get_vnode_removed((fs_volume*)ctx->haiku_fs_volume, ino,
+					&removed) != B_OK || removed) {
+				status = B_ENTRY_NOT_FOUND;
+			} else
+				ctx->busy_vnode = ino;
+		}
+		errno = status;
 		return NULL;
+	}
 	ctx->current_close_state_vnode = node;
 	return &node->lowntfs_close_state;
 }
 
 
 void
-ntfs_haiku_put_close_state(struct lowntfs_context *ctx, u64 ino, u64 ghost)
+ntfs_haiku_put_close_state(struct lowntfs_context *ctx, u64 parent,
+	const char* name, const char* dosName, u64 ghost, int removed)
 {
 	vnode* node = (vnode*)ctx->current_close_state_vnode;
 	if (node == NULL)
 		return;
 
-	node->lowntfs_ghost = ghost;
-	if ((node->lowntfs_close_state & (CLOSE_GHOST | CLOSE_UNLINKED)) != 0) {
-		fs_volume* _volume = (fs_volume*)ctx->haiku_fs_volume;
-		entry_cache_remove(_volume->id, node->parent_inode, node->name);
+	if (ghost != (u64)-1) {
+		node->lowntfs_ghost = ghost;
+		node->lowntfs_ghost_parent = parent;
+	}
+
+	// A removal that failed may have been done in part, so look the names up
+	// again in any case.
+	fs_volume* _volume = (fs_volume*)ctx->haiku_fs_volume;
+	entry_cache_remove(_volume->id, parent, name);
+	if (dosName != NULL)
+		entry_cache_remove(_volume->id, parent, dosName);
+	if (removed
+		&& (node->lowntfs_close_state & (CLOSE_GHOST | CLOSE_UNLINKED)) != 0) {
 		if ((node->mode & S_IFDIR) != 0)
 			entry_cache_remove(_volume->id, node->inode, "..");
-		notify_entry_removed(_volume->id, node->parent_inode, node->name, node->inode);
+		notify_entry_removed(_volume->id, parent, name, node->inode);
 		remove_vnode(_volume, node->inode);
 	}
 
@@ -1051,11 +1084,47 @@ fs_free_cookie(fs_volume* _volume, fs_vnode* _node, void* _cookie)
 }
 
 
-static status_t
-fs_generic_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name, RM_TYPES type)
+/*!	The VFS needs the volume lock to evict a vnode (to write back its pages and
+	to free it), and to load one. A get_vnode() for that vnode with the lock
+	held can only time out. If that happened, this waits without the lock until
+	the vnode is gone or loaded. Writing back a large file can take long; the
+	limit of 10 minutes for each wait only prevents waiting forever.
+	Returns whether the operation shall be tried again.
+*/
+static bool
+wait_for_busy_vnode(fs_volume* _volume, MutexLocker& locker, int32& retries)
 {
 	volume* volume = (struct volume*)_volume->private_volume;
-	MutexLocker lock(volume->lock);
+	const ino_t id = volume->lowntfs.busy_vnode;
+	volume->lowntfs.busy_vnode = 0;
+	if (id == 0 || retries-- <= 0)
+		return false;
+
+	vnode_waiter waiter = {id, 0, volume->waiters};
+	volume->waiters = &waiter;
+	locker.Unlock();
+
+	const bigtime_t timeout = system_time() + 10 * 60 * 1000000LL;
+	while (get_vnode_removed(_volume, id, NULL) == B_OK
+		&& atomic_get(&waiter.loaded) == 0 && system_time() < timeout) {
+		snooze(5000);
+	}
+
+	locker.Lock();
+	vnode_waiter** link = &volume->waiters;
+	while (*link != &waiter)
+		link = &(*link)->next;
+	*link = waiter.next;
+	return true;
+}
+
+
+static status_t
+generic_unlink_locked(fs_volume* _volume, fs_vnode* _directory,
+	const char* name, RM_TYPES type)
+{
+	volume* volume = (struct volume*)_volume->private_volume;
+	ASSERT_LOCKED_MUTEX(&volume->lock);
 	vnode* directory = (vnode*)_directory->private_node;
 
 	status_t status = fs_access(_volume, _directory, W_OK);
@@ -1071,6 +1140,23 @@ fs_generic_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name, RM
 
 
 static status_t
+fs_generic_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name,
+	RM_TYPES type)
+{
+	volume* volume = (struct volume*)_volume->private_volume;
+	MutexLocker lock(volume->lock);
+
+	int32 retries = 2;
+	status_t status;
+	do {
+		status = generic_unlink_locked(_volume, _directory, name, type);
+	} while (status == B_BUSY && wait_for_busy_vnode(_volume, lock, retries));
+
+	return status;
+}
+
+
+static status_t
 fs_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 {
 	CALLED();
@@ -1079,12 +1165,11 @@ fs_unlink(fs_volume* _volume, fs_vnode* _directory, const char* name)
 
 
 static status_t
-fs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
+rename_locked(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	fs_vnode* _newDir, const char* newName)
 {
-	CALLED();
 	volume* volume = (struct volume*)_volume->private_volume;
-	MutexLocker lock(volume->lock);
+	ASSERT_LOCKED_MUTEX(&volume->lock);
 
 	vnode* old_directory = (vnode*)_oldDir->private_node;
 	vnode* new_directory = (vnode*)_newDir->private_node;
@@ -1098,42 +1183,57 @@ fs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	if (status != B_OK)
 		return status;
 
+	const u64 ino = ntfs_fuse_inode_lookup(&volume->lowntfs,
+		old_directory->inode, oldName);
+	if (ino == (u64)-1)
+		return errno;
+
+	// Two names of the same file: there is nothing to do.
+	if (ntfs_fuse_inode_lookup(&volume->lowntfs, new_directory->inode, newName)
+			== ino) {
+		return B_OK;
+	}
+
 	// Prevent moving a directory into one of its own children.
 	if (old_directory != new_directory) {
-		u64 oldIno = ntfs_fuse_inode_lookup(&volume->lowntfs, old_directory->inode, oldName);
-		if (oldIno == (u64)-1)
-			return B_ENTRY_NOT_FOUND;
-
 		ino_t parent = new_directory->inode;
 		const ino_t root = FILE_root;
 
 		while (true) {
-			if (parent == oldIno)
+			if (parent == ino)
 				return B_BAD_VALUE;
 			else if (parent == root || parent == old_directory->inode)
 				break;
 
 			vnode* parentNode;
-			if (get_vnode(_volume, parent, (void**)&parentNode) != B_OK)
-				return B_ERROR;
+			status = get_vnode(_volume, parent, (void**)&parentNode);
+			if (status != B_OK) {
+				if (status == B_BUSY)
+					volume->lowntfs.busy_vnode = parent;
+				return status;
+			}
 
 			parent = parentNode->parent_inode;
 			put_vnode(_volume, parentNode->inode);
 		}
 	}
 
-	if (ntfs_fuse_rename(&volume->lowntfs, old_directory->inode, oldName,
-			new_directory->inode, newName) != 0)
-		return errno;
-
-	u64 ino = ntfs_fuse_inode_lookup(&volume->lowntfs, new_directory->inode, newName);
-	if (ino == (u64)-1)
-		return B_ENTRY_NOT_FOUND;
-
+	// Get the vnode before anything is changed: if it is busy, the rename is
+	// tried again, see wait_for_busy_vnode().
 	vnode* node;
 	status = get_vnode(_volume, ino, (void**)&node);
-	if (status != B_OK)
+	if (status != B_OK) {
+		if (status == B_BUSY)
+			volume->lowntfs.busy_vnode = ino;
 		return status;
+	}
+
+	if (ntfs_fuse_rename(&volume->lowntfs, old_directory->inode, oldName,
+			new_directory->inode, newName) != 0) {
+		status = errno;
+		put_vnode(_volume, ino);
+		return status;
+	}
 
 	free(node->name);
 	node->name = strdup(newName);
@@ -1142,14 +1242,35 @@ fs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	if ((node->mode & S_IFDIR) != 0)
 		entry_cache_add(_volume->id, ino, "..", new_directory->inode);
 
-	put_vnode(_volume, ino);
-
 	entry_cache_remove(_volume->id, old_directory->inode, oldName);
 	entry_cache_add(_volume->id, new_directory->inode, newName, ino);
 	notify_entry_moved(_volume->id, old_directory->inode, oldName,
 		new_directory->inode, newName, ino);
 
+	// The node monitor gets the vnode as well. With the lock held, it must not
+	// have to load it again, so keep it until here.
+	put_vnode(_volume, ino);
+
 	return B_OK;
+}
+
+
+static status_t
+fs_rename(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
+	fs_vnode* _newDir, const char* newName)
+{
+	CALLED();
+	volume* volume = (struct volume*)_volume->private_volume;
+	MutexLocker lock(volume->lock);
+
+	// The source, the target, and parent directories may all be busy.
+	int32 retries = 4;
+	status_t status;
+	do {
+		status = rename_locked(_volume, _oldDir, oldName, _newDir, newName);
+	} while (status == B_BUSY && wait_for_busy_vnode(_volume, lock, retries));
+
+	return status;
 }
 
 
