@@ -12,3 +12,8 @@ SimpleTest date_parse_test :
 
 	: be mail
 ;
+SimpleTest rfc2047_encode_test :
+	rfc2047_encode_test.cpp
+
+	: be mail
+;
