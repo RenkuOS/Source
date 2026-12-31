@@ -30,6 +30,12 @@
 #endif
 
 
+/*!	The instance ends up in bits 16 to 30 of the index for FreeType. With a
+	negative index, that only checks the format, and returns an empty face.
+*/
+static const uint16 kMaxInstance = 0x7fff;
+
+
 //	#pragma mark -
 
 
@@ -62,6 +68,9 @@ AppFontManager::AddUserFontFromFile(const char* path, uint16 index, uint16 insta
 	if (status < B_OK)
 		return status;
 
+	if (instance > kMaxInstance)
+		return B_ERROR;
+
 	FT_Face face;
 	FT_Error error = OpenFace(path, index | (instance << 16), &face);
 	if (error != 0)
@@ -82,6 +91,9 @@ AppFontManager::AddUserFontFromMemory(const FT_Byte* fontAddress, size_t size, u
 
 	node_ref nodeRef;
 	status_t status;
+
+	if (instance > kMaxInstance)
+		return B_ERROR;
 
 	FT_Face face;
 	FT_Error error = OpenMemoryFace(fontAddress, size, index | (instance << 16),

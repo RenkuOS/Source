@@ -56,3 +56,13 @@ SimpleTest app_font_test :
 	app_font_test.cpp
 	: be [ TargetLibsupc++ ]
 ;
+
+Includes [ FGristFiles font_instance_test.cpp ]
+	: [ BuildFeatureAttribute freetype : headers ] ;
+
+SimpleTest font_instance_test :
+	font_instance_test.cpp
+	: libtestfont.a be libpainter.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	libtextencoding.so shared [ TargetLibstdc++ ]
+;
