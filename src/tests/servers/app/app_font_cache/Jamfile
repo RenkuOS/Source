@@ -9,6 +9,7 @@ local appServerDir = [ FDirName $(HAIKU_TOP) src servers app ] ;
 UseHeaders [ FDirName $(appServerDir) ] ;
 UseHeaders [ FDirName $(appServerDir) drawing ] ;
 UseHeaders [ FDirName $(appServerDir) drawing Painter ] ;
+UseHeaders [ FDirName $(appServerDir) drawing Painter drawing_modes ] ;
 UseHeaders [ FDirName $(appServerDir) font ] ;
 UseBuildFeatureHeaders freetype ;
 
@@ -29,7 +30,8 @@ local font_src =
 	ServerFont.cpp
 	;
 
-Includes [ FGristFiles font_cache_test.cpp font_threads_test.cpp $(font_src) ]
+Includes [ FGristFiles font_cache_test.cpp font_threads_test.cpp
+	glyph_pictures_test.cpp large_glyphs_test.cpp $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ] ;
 
 # The font code of app_server, for tests that don't need a running one.
@@ -47,6 +49,21 @@ SimpleTest font_cache_test :
 SimpleTest font_threads_test :
 	font_threads_test.cpp
 	: libtestfont.a be libpainter.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	libtextencoding.so shared [ TargetLibstdc++ ]
+;
+
+# The text renderer of app_server.
+SimpleTest glyph_pictures_test :
+	glyph_pictures_test.cpp IntRect.cpp
+	: libtestfont.a be libpainter.a libasdrawing.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	libtextencoding.so shared [ TargetLibstdc++ ]
+;
+
+SimpleTest large_glyphs_test :
+	large_glyphs_test.cpp IntRect.cpp
+	: libtestfont.a be libpainter.a libasdrawing.a libagg.a
 	[ BuildFeatureAttribute freetype : library ]
 	libtextencoding.so shared [ TargetLibstdc++ ]
 ;

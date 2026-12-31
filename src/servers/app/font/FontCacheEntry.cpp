@@ -42,6 +42,94 @@
 BLocker FontCacheEntry::sUsageUpdateLock("FontCacheEntry usage lock");
 
 
+int32 GlyphPictures::sTotalBytes = 0;
+
+
+GlyphPictures::GlyphPictures()
+	:
+	fNextPicture(0),
+	fNextMissedKey(0)
+{
+	memset(fPictures, 0, sizeof(fPictures));
+	memset(fMissedKeys, 0, sizeof(fMissedKeys));
+}
+
+
+GlyphPictures::~GlyphPictures()
+{
+	for (int32 i = 0; i < kCount; i++) {
+		if (fPictures[i] != NULL) {
+			atomic_add(&sTotalBytes, -_BytesOf(fPictures[i]));
+			delete fPictures[i];
+		}
+	}
+}
+
+
+const GlyphPicture*
+GlyphPictures::Find(int32 key) const
+{
+	for (int32 i = 0; i < kCount; i++) {
+		if (fPictures[i] != NULL && fPictures[i]->key == key)
+			return fPictures[i];
+	}
+	return NULL;
+}
+
+
+/*!	Returns whether the picture was missing for an earlier string, too. Only
+	then it is worth making: text that moves by parts of a pixel never needs the
+	same picture again, and making one takes longer than drawing the outline.
+*/
+bool
+GlyphPictures::WasMissed(int32 key) const
+{
+	for (int32 i = 0; i < kCount; i++) {
+		if (atomic_get((int32*)&fMissedKeys[i]) == key)
+			return true;
+	}
+	return false;
+}
+
+
+void
+GlyphPictures::SetMissed(int32 key)
+{
+	if (!WasMissed(key)) {
+		atomic_set(&fMissedKeys[(uint32)atomic_add(&fNextMissedKey, 1)
+			% kCount], key);
+	}
+}
+
+
+/*!	Takes over \a picture. It replaces the oldest one if there are too many of
+	this glyph, and is dropped if there are too many bytes of all glyphs.
+	shortcut: then there are no new pictures until a FontCacheEntry goes. Drop
+	the oldest ones instead if that turns out to be common.
+*/
+void
+GlyphPictures::Add(GlyphPicture* picture)
+{
+	const int32 bytes = _BytesOf(picture);
+	if (atomic_add(&sTotalBytes, bytes) + bytes > kMaxTotalBytes) {
+		atomic_add(&sTotalBytes, -bytes);
+		delete picture;
+		return;
+	}
+
+	GlyphPicture*& slot = fPictures[fNextPicture];
+	fNextPicture = (fNextPicture + 1) % kCount;
+	if (slot != NULL) {
+		atomic_add(&sTotalBytes, -_BytesOf(slot));
+		delete slot;
+	}
+	slot = picture;
+}
+
+
+// #pragma mark -
+
+
 class FontCacheEntry::GlyphCachePool {
 	// This class needs to be defined before any inline functions, as otherwise
 	// gcc2 will barf in debug mode.
