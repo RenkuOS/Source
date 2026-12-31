@@ -138,6 +138,8 @@ private:
 			status_t			_RestoreStaticRoutes(const char* name);
 
 			status_t			_AutoJoinNetwork(const BMessage& message);
+			void				_GetAutoJoinNetworks(const char* device,
+									std::vector<BMessage>& networks) const;
 			status_t			_JoinNetwork(const BMessage& message,
 									const BNetworkAddress* address = NULL,
 									const char* name = NULL);
@@ -1011,27 +1013,6 @@ NetServer::_ConfigureInterface(BMessage& message, bool fromSettings)
 		}
 	}
 
-	// Join the specified networks
-	BMessage networkMessage;
-	for (int32 index = 0; message.FindMessage("network", index,
-			&networkMessage) == B_OK; index++) {
-		const char* networkName = message.GetString("name", NULL);
-		const char* addressString = message.GetString("mac", NULL);
-
-		BNetworkAddress address;
-		status_t addressStatus = address.SetTo(AF_LINK, addressString);
-
-		BNetworkDevice device(name);
-		if (device.IsWireless() && !device.HasLink()) {
-			status_t status = _JoinNetwork(message,
-				addressStatus == B_OK ? &address : NULL, networkName);
-			if (status != B_OK) {
-				fprintf(stderr, "%s: joining network \"%s\" failed: %s\n",
-					interface.Name(), networkName, strerror(status));
-			}
-		}
-	}
-
 	BNetworkDevice networkDevice(name);
 	if (!autoConfigured && !message.HasMessage("network")
 		&& (interface.Flags() & IFF_UP) != 0
@@ -1765,10 +1746,12 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 
 	// Choose among configured networks
 
+	std::vector<BMessage> networks;
+	_GetAutoJoinNetworks(name, networks);
+
 	bool attemptedJoin = false;
-	uint32 cookie = 0;
-	BMessage networkMessage;
-	while (fSettings.GetNextNetwork(cookie, networkMessage) == B_OK) {
+	for (size_t i = 0; i < networks.size(); i++) {
+		const BMessage& networkMessage = networks[i];
 		status_t status = B_ERROR;
 		wireless_network network;
 		const char* networkName;
@@ -1778,8 +1761,23 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 		if (networkMessage.FindString("mac", &mac) == B_OK) {
 			link.SetTo(AF_LINK, mac);
 			status = device.GetNetwork(link, network);
+			if (status == B_OK
+				&& networkMessage.FindString("name", &networkName) == B_OK
+				&& strcmp(networkName, network.name) != 0) {
+				// The access point belongs to another network now
+				status = B_ENTRY_NOT_FOUND;
+			}
 		} else if (networkMessage.FindString("name", &networkName) == B_OK)
 			status = device.GetNetwork(networkName, network);
+
+		if (status == B_OK && networkMessage.HasBool("unsaved")
+			&& (network.flags & B_NETWORK_IS_ENCRYPTED) != 0) {
+			// There is no password for it. The authentication mode does not
+			// tell, as a scan reports a WEP network without one.
+			printf("auto join network \"%s\": skipped, not saved\n",
+				network.name);
+			continue;
+		}
 
 		if (status == B_OK
 			&& network.authentication_mode > B_NETWORK_AUTHENTICATION_NONE
@@ -1817,6 +1815,41 @@ NetServer::_AutoJoinNetwork(const BMessage& message)
 	}
 
 	return attemptedJoin ? B_NO_INIT : B_ENTRY_NOT_FOUND;
+}
+
+
+/*!	Collects the networks \a device may join automatically, in the order they
+	should be tried: first those listed in the settings of the interface, then
+	all saved networks.
+*/
+void
+NetServer::_GetAutoJoinNetworks(const char* device,
+	std::vector<BMessage>& networks) const
+{
+	BMessage interface;
+	if (fSettings.GetInterface(device, interface) == B_OK) {
+		BMessage listed;
+		for (int32 index = 0; interface.FindMessage("network", index, &listed)
+				== B_OK; index++) {
+			// The interface only lists the name and the MAC address, the
+			// authentication mode and password are in the saved network.
+			BMessage network;
+			if (fSettings.GetNetwork(listed.GetString("name", ""), network)
+					!= B_OK) {
+				network = listed;
+				network.AddBool("unsaved", true);
+			} else if (listed.HasString("mac")) {
+				network.RemoveName("mac");
+				network.AddString("mac", listed.GetString("mac", ""));
+			}
+			networks.push_back(network);
+		}
+	}
+
+	uint32 cookie = 0;
+	BMessage network;
+	while (fSettings.GetNextNetwork(cookie, network) == B_OK)
+		networks.push_back(network);
 }
 
 
@@ -1909,8 +1942,7 @@ NetServer::_JoinNetwork(const BMessage& message, const BNetworkAddress* address,
 	while (fSettings.GetNextNetwork(cookie, networkMessage) == B_OK) {
 		const char* networkName;
 		if (networkMessage.FindString("name", &networkName) == B_OK
-			&& name != NULL && address->Family() != AF_LINK
-			&& !strcmp(name, networkName)) {
+			&& name != NULL && !strcmp(name, networkName)) {
 			found = true;
 			break;
 		}
@@ -2098,6 +2130,13 @@ NetServer::_ApplyWifiScanHint(const char* device)
 	BString ssid;
 	if (!load_wifi_hint(device, freq, ssid))
 		return;
+
+	// The networks listed for the interface come before all saved ones.
+	BMessage interface;
+	if (fSettings.GetInterface(device, interface) == B_OK
+		&& interface.HasMessage("network")) {
+		return;
+	}
 
 	// Only apply the early-stop hint when the hinted network is still the
 	// highest-priority eligible saved network, so preference order is preserved.
