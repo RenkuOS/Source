@@ -124,6 +124,9 @@ private:
 	RemoteDevicesList	fRemoteDevicesList;
 	bool				fDiscoverable;
 	int32				fResetPending;
+	bool				fLEScanActive;
+	BObjectList<bdaddr_t, true>	fLEReportedDevices;
+		// addresses already replied during the running LE scan
 
 	void SaveRemoteDevices();
 	void _WriteClassOfDevice();
@@ -153,6 +156,13 @@ private:
 		BMessage* request);
 	void ParseEIR(const uint8* eir, BMessage& reply);
 	void InquiryComplete(uint8* status, BMessage* request);
+
+	// LE scan, ridden along with the inquiry
+	bool _IsLESupported();
+	void _StartLEScan();
+	void _StopLEScan();
+	void LEMetaEvent(struct hci_event_header* event, BMessage* request);
+	void LEAdvertisingReport(uint8* data, size_t length, BMessage* request);
 	void RemoteNameRequestComplete(struct hci_ev_remote_name_request_complete_reply*
 		remotename, BMessage* request);
 
