@@ -1,0 +1,8 @@
+SubDir HAIKU_TOP src tests kits interface read_only_colors ;
+
+UsePrivateHeaders app interface ;
+
+SimpleTest ReadOnlyColorsTest :
+	ReadOnlyColorsTest.cpp
+	: be [ TargetLibsupc++ ]
+;

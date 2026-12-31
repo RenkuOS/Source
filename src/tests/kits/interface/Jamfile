@@ -221,3 +221,4 @@ SubInclude HAIKU_TOP src tests kits interface look ;
 SubInclude HAIKU_TOP src tests kits interface menu menuworld ;
 SubInclude HAIKU_TOP src tests kits interface picture ;
 SubInclude HAIKU_TOP src tests kits interface pictureprint ;
+SubInclude HAIKU_TOP src tests kits interface read_only_colors ;

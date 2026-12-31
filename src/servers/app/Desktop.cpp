@@ -3892,8 +3892,7 @@ Desktop::_ApplyInitialAutoAppearance()
 
 	rgb_color bg = settings.UIColor(B_PANEL_BACKGROUND_COLOR);
 	rgb_color fg = settings.UIColor(B_PANEL_TEXT_COLOR);
-	bool valid = bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR;
-	if (!valid || (fg.Brightness() > bg.Brightness()) != dark) {
+	if ((fg.Brightness() > bg.Brightness()) != dark) {
 		BMessage colors;
 		ArrayDeleter<bool> unused;
 		_ApplyPaletteLocked(settings, dark, curAccent, colors, unused, false);

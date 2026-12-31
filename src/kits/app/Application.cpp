@@ -51,6 +51,7 @@
 #include <RosterPrivate.h>
 #include <ServerMemoryAllocator.h>
 #include <ServerProtocol.h>
+#include <ServerReadOnlyMemory.h>
 
 
 using namespace BPrivate;
@@ -1484,7 +1485,8 @@ BApplication::_ConnectToServer()
 
 	area_id area;
 	uint8* base;
-	status = fServerAllocator->AddArea(sharedReadOnlyArea, area, base, true);
+	status = fServerAllocator->AddArea(sharedReadOnlyArea, area, base,
+		sizeof(server_read_only_memory), true);
 	if (status < B_OK)
 		return status;
 

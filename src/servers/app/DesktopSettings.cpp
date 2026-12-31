@@ -442,10 +442,8 @@ DesktopSettingsPrivate::_Load()
 			} else {
 				const rgb_color bg = UIColor(B_PANEL_BACKGROUND_COLOR);
 				const rgb_color fg = UIColor(B_PANEL_TEXT_COLOR);
-				if (bg != B_TRANSPARENT_COLOR && fg != B_TRANSPARENT_COLOR
-					&& fg.Brightness() > bg.Brightness()) {
+				if (fg.Brightness() > bg.Brightness())
 					fAppearanceMode = B_APPEARANCE_DARK;
-				}
 			}
 
 			rgb_color accent;
@@ -997,6 +995,10 @@ DesktopSettingsPrivate::UIColor(color_which which) const
 	int32 index = color_which_to_index(which);
 	if (index < 0 || index >= kColorWhichCount)
 		return invalidColor;
+
+	// Unset colors stay unset in the shared memory, ui_color() does the same.
+	if (fShared.colors[index] == B_TRANSPARENT_COLOR)
+		return BPrivate::kDefaultColors[index];
 
 	return fShared.colors[index];
 }
