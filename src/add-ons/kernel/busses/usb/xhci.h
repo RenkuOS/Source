@@ -68,6 +68,11 @@ struct xhci_td : public DoublyLinkedListLinkImpl<xhci_td> {
 
 struct xhci_endpoint {
 	mutex 			lock;
+	mutex			resyncLock;
+		// Held across the commands that re-sync the ring with the controller,
+		// while "lock" is dropped. Taken before "lock".
+	bool			resyncing;
+		// guarded by lock: new TDs are linked, but not started
 
 	xhci_device*	device;
 	uint8			id;
@@ -186,8 +191,7 @@ private:
 			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
 									xhci_td* td);
 			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
-									phys_addr_t dequeue,
-									MutexLocker& endpointLocker);
+									phys_addr_t dequeue);
 
 			status_t			_InsertEndpointForPipe(Pipe *pipe);
 			status_t			_RemoveEndpointForPipe(Pipe *pipe);
@@ -196,6 +200,7 @@ private:
 	static	int32				EventThread(void *data);
 			void				CompleteEvents();
 			void				ProcessEvents();
+			void				_SetEventDequeue(uint16 index, uint32 flags);
 
 			// Bay Trail quirk: deferred endpoint recovery
 	static	int32				RecoveryThread(void *data);
@@ -367,9 +372,11 @@ private:
 			sem_id				fRecoverySem;
 			thread_id			fRecoveryThread;
 			mutex				fRecoveryLock;
-			// Serialises the command sequences that re-sync an endpoint's ring
-			// (RecoverEndpoint() and _RecoverHaltedEndpoint()): each captures or
-			// rewrites endpoint->next around unlocked commands.
+			// Held by RecoverEndpoint() and _RecoverHaltedEndpoint(), so that
+			// PurgeEndpointRecovery() can wait for them. Taken before the
+			// endpoint's resyncLock. CancelQueuedTransfers() only takes that
+			// one: the commands to a device that is gone take long to time out,
+			// and the other devices should not wait for that.
 			mutex				fRecoveryCommandLock;
 			xhci_endpoint*		fRecoveryQueue[XHCI_MAX_RECOVERY_REQUESTS];
 			uint32				fRecoveryHead;
