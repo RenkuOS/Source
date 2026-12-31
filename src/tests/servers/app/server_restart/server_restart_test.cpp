@@ -166,9 +166,7 @@ bitmap_thread(void* _slot)
 }
 
 
-/*!	Records a picture within another one and downloads both. A picture made from
-	an archive could not be downloaded, as it has deleted those within.
-*/
+//!	Records a picture within another one and downloads both.
 static bool
 record_and_download_picture()
 {

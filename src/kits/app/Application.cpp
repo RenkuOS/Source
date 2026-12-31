@@ -1507,6 +1507,8 @@ BApplication::_ReconnectToServer()
 	delete_port(fServerLink->SenderPort());
 	delete_port(fServerLink->ReceiverPort());
 
+	forget_picture_tokens();
+
 	{
 		// No other thread may use the link before it is complete.
 		BPrivate::AppServerLink lockLink;
