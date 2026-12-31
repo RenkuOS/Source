@@ -8,7 +8,7 @@ resource app_version {
 	internal = 10,
 
 	short_info = "",
-	long_info = "©2001-2026 Haiku Inc."
+	long_info = "©2001-2027 Haiku Inc."
 };
 
 resource app_signature "application/x-vnd.Haiku-libbe" ;
