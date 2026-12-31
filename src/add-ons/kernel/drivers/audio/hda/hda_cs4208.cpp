@@ -48,6 +48,7 @@
 #define CS4208_VID_TDM_CHANNELS			0x7f000
 
 #define CS4208_SPEAKER_CHANNELS			4
+#define CS4208_HEADPHONE_CHANNELS		2
 #define CS4208_DIGITAL_CONTROL1			0x11	// enabled, non-copyright
 #define CS4208_DIGITAL_CONTROL2			0x01	// category
 
@@ -62,12 +63,6 @@
 #define MB8_TDM_ENABLE					1
 #define MB8_COEF_CLOCK_STATUS			0x1f
 #define MB8_CLOCK_FAULT					0x400
-
-// 44.1 kHz, 16 bit, 4 channels
-#define MB8_FORMAT_SPEAKERS				0x4013
-// The analog converter plays nothing of a stream with 4 channels. As every
-// frame holds the same stereo sample twice, it reads as 88.2 kHz stereo, too.
-#define MB8_FORMAT_HEADPHONES			0x4811
 
 
 // The vendor coefficients as the firmware leaves them, clock running
@@ -118,6 +113,27 @@ set_amplifiers(hda_audio_group* audioGroup, bool on)
 }
 
 
+/*!	Returns the format for the converter \a node to read a playback stream of
+	the format \a streamFormat with.
+
+	The analog converter plays nothing of a stream with 4 channels. As every
+	frame holds the same stereo sample twice, it can read the stream as stereo
+	with twice the rate. The data on the link is the same in both cases, so the
+	stream itself keeps its format.
+*/
+static uint16
+converter_format(uint32 node, uint16 streamFormat)
+{
+	if (node != CS4208_NODE_HEADPHONES
+		|| (streamFormat & 0xf) != CS4208_SPEAKER_CHANNELS - 1) {
+		return streamFormat;
+	}
+
+	return (streamFormat & ~0xf) | (1 << FORMAT_MULTIPLY_RATE_SHIFT)
+		| (CS4208_HEADPHONE_CHANNELS - 1);
+}
+
+
 static uint32
 get_verb(hda_codec* codec, uint32 nodeID, uint32 verbID)
 {
@@ -157,9 +173,28 @@ report_clock(hda_codec* codec, const char* when)
 }
 
 
-/*!	Connects the playback stream to the speakers or the headphones of a
-	MacBook8,1. It must never be on both converters: the speakers would be
-	silent. Called with sLock held.
+static void
+enable_macbook10_speakers(hda_audio_group* audioGroup)
+{
+	hda_codec* codec = audioGroup->codec;
+
+	send_verb(codec, audioGroup->widget.node_id, VID_SET_POWER_STATE, 0);
+	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_POWER_STATE, 0);
+	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_CONVERTER_CHANNEL_COUNT,
+		CS4208_SPEAKER_CHANNELS - 1);
+	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_DIGITAL_CONVERTER_CONTROL2,
+		CS4208_DIGITAL_CONTROL2);
+	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_DIGITAL_CONVERTER_CONTROL1,
+		CS4208_DIGITAL_CONTROL1);
+	send_verb(codec, CS4208_NODE_VENDOR, VID_SET_PROCESSING_STATE, 1);
+	send_verb(codec, CS4208_NODE_SPEAKERS, CS4208_VID_TDM_CHANNELS,
+		CS4208_SPEAKER_CHANNELS - 1);
+}
+
+
+/*!	Connects the playback stream to the speakers or the headphones. It must
+	never be on both converters: the speakers would be silent. Called with
+	sLock held.
 */
 static void
 connect_playback(hda_audio_group* audioGroup)
@@ -171,9 +206,21 @@ connect_playback(hda_audio_group* audioGroup)
 	uint32 node = sHeadphones ? CS4208_NODE_HEADPHONES : CS4208_NODE_SPEAKERS;
 	uint32 otherNode
 		= sHeadphones ? CS4208_NODE_SPEAKERS : CS4208_NODE_HEADPHONES;
-	uint16 format = sHeadphones ? MB8_FORMAT_HEADPHONES : MB8_FORMAT_SPEAKERS;
+	uint16 format = converter_format(node,
+		stream->Read16(HDAC_STREAM_FORMAT));
 
 	send_verb(codec, otherNode, VID_SET_CONVERTER_STREAM_CHANNEL, 0);
+
+	if (!hda_cs4208_is_macbook8(codec)) {
+		send_verb(codec, node, VID_SET_CONVERTER_FORMAT, format);
+		send_verb(codec, node, VID_SET_CONVERTER_STREAM_CHANNEL,
+			stream->id << 4);
+		if (!sHeadphones)
+			enable_macbook10_speakers(audioGroup);
+		set_amplifiers(audioGroup, !sHeadphones);
+		return;
+	}
+
 	send_verb(codec, groupNode, VID_SET_GPIO_DATA,
 		sHeadphones ? 0 : CS4208_GPIO_SPEAKERS_ON);
 
@@ -187,7 +234,6 @@ connect_playback(hda_audio_group* audioGroup)
 		}
 	}
 
-	stream->Write16(HDAC_STREAM_FORMAT, format);
 	send_verb(codec, node, VID_SET_CONVERTER_STREAM_CHANNEL, stream->id << 4);
 	if (get_verb(codec, node, VID_GET_CONVERTER_FORMAT) != format)
 		send_verb(codec, node, VID_SET_CONVERTER_FORMAT, format);
@@ -289,8 +335,8 @@ hda_cs4208_init(hda_codec* codec, uint32 audioGroupNode)
 }
 
 
-/*!	Reads the headphone jack of a MacBook8,1, and moves a running playback
-	stream to the output to use.
+/*!	Reads the headphone jack, and moves a running playback stream to the output
+	to use.
 */
 void
 hda_cs4208_check_headphones(hda_audio_group* audioGroup)
@@ -310,8 +356,8 @@ hda_cs4208_check_headphones(hda_audio_group* audioGroup)
 }
 
 
-/*!	Called once the converters have their format and stream. Whether the
-	speaker pin is enabled is up to the headphone detection.
+/*!	Called before the playback stream starts. The converter in use gets its
+	format and stream here, not in hda_stream_setup_buffers().
 */
 void
 hda_cs4208_playback_start(hda_audio_group* audioGroup)
@@ -320,27 +366,11 @@ hda_cs4208_playback_start(hda_audio_group* audioGroup)
 	if (!hda_cs4208_has_digital_speakers(codec))
 		return;
 
-	if (hda_cs4208_is_macbook8(codec)) {
-		MutexLocker locker(sLock);
-		connect_playback(audioGroup);
-		sPlaying = true;
+	MutexLocker locker(sLock);
+	connect_playback(audioGroup);
+	sPlaying = true;
+	if (hda_cs4208_is_macbook8(codec))
 		report_clock(codec, "playing");
-		return;
-	}
-
-	send_verb(codec, audioGroup->widget.node_id, VID_SET_POWER_STATE, 0);
-	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_POWER_STATE, 0);
-	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_CONVERTER_CHANNEL_COUNT,
-		CS4208_SPEAKER_CHANNELS - 1);
-	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_DIGITAL_CONVERTER_CONTROL2,
-		CS4208_DIGITAL_CONTROL2);
-	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_DIGITAL_CONVERTER_CONTROL1,
-		CS4208_DIGITAL_CONTROL1);
-	send_verb(codec, CS4208_NODE_VENDOR, VID_SET_PROCESSING_STATE, 1);
-	send_verb(codec, CS4208_NODE_SPEAKERS, CS4208_VID_TDM_CHANNELS,
-		CS4208_SPEAKER_CHANNELS - 1);
-
-	set_amplifiers(audioGroup, true);
 }
 
 
@@ -348,16 +378,14 @@ void
 hda_cs4208_playback_stop(hda_audio_group* audioGroup)
 {
 	hda_codec* codec = audioGroup->codec;
-	if (hda_cs4208_is_macbook8(codec)) {
-		MutexLocker locker(sLock);
-		sPlaying = false;
-		send_verb(codec, CS4208_NODE_SPEAKERS,
-			VID_SET_CONVERTER_STREAM_CHANNEL, 0);
-		send_verb(codec, CS4208_NODE_HEADPHONES,
-			VID_SET_CONVERTER_STREAM_CHANNEL, 0);
+	if (!hda_cs4208_has_digital_speakers(codec))
 		return;
-	}
 
-	if (hda_cs4208_has_digital_speakers(codec))
+	MutexLocker locker(sLock);
+	sPlaying = false;
+	send_verb(codec, CS4208_NODE_SPEAKERS, VID_SET_CONVERTER_STREAM_CHANNEL, 0);
+	send_verb(codec, CS4208_NODE_HEADPHONES, VID_SET_CONVERTER_STREAM_CHANNEL,
+		0);
+	if (!hda_cs4208_is_macbook8(codec))
 		set_amplifiers(audioGroup, false);
 }

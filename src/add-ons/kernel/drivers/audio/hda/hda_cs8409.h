@@ -27,9 +27,6 @@ uint32		hda_cs8409_playback_channels(hda_codec* codec);
 bool		hda_cs8409_format_supported(hda_codec* codec, uint32 format,
 				uint32 rate);
 
-// Copies channels 0 and 1 of the playback buffers to channels 2 and 3.
-void		hda_copy_to_second_pair(hda_stream* stream);
-
 void		hda_cs8409_playback_start(hda_audio_group* audioGroup);
 // Called with every buffer exchange while playing.
 void		hda_cs8409_playback_running(hda_audio_group* audioGroup);

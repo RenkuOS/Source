@@ -397,6 +397,8 @@ hda_stream* hda_stream_new(hda_audio_group* audioGroup, int type);
 void hda_stream_delete(hda_stream* stream);
 status_t hda_stream_setup_buffers(hda_audio_group* audioGroup,
 	hda_stream* stream, const char* desc);
+// Copies channels 0 and 1 of the playback buffers to channels 2 and 3.
+void hda_copy_to_second_pair(hda_stream* stream);
 status_t hda_stream_start(hda_controller* controller, hda_stream* stream);
 status_t hda_stream_stop(hda_controller* controller, hda_stream* stream);
 

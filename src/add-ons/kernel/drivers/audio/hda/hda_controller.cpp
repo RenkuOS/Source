@@ -1205,7 +1205,8 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 	hda_codec* codec = audioGroup->codec;
 	uint32 channelNum = 0;
 	for (uint32 i = 0; i < stream->num_io_widgets; i++) {
-		if (hda_cs4208_is_macbook8(codec)) {
+		if (hda_cs4208_has_digital_speakers(codec)
+			&& stream->type == STREAM_PLAYBACK) {
 			// hda_cs4208_playback_start() sets up the converter in use
 			break;
 		}

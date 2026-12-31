@@ -1426,6 +1426,10 @@ hda_audio_group_check_sense(hda_audio_group* audioGroup, bool disable)
 			VID_SET_PIN_WIDGET_CONTROL, disable ? 0 : ctrl);
 		hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
 	}
+
+	// The pins are set; the playback stream has to follow them.
+	if (hda_cs4208_has_digital_speakers(audioGroup->codec))
+		hda_cs4208_check_headphones(audioGroup);
 }
 
 
