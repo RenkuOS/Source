@@ -49,8 +49,11 @@ NormalPulseView::NormalPulseView(BRect rect)
 	SetFont(&font);
 
 	float width = std::max(StringWidth(fProcessor), 48.0f);
-	fChipRect = BRect(10, (rect.Height() - width - 15) / 2, 25 + width,
-		(rect.Height() + width + 15) / 2);
+	// A long processor name makes the chip wider, but it must not become
+	// higher than the view
+	float chipHeight = std::min(width + 15, rect.Height() - 8);
+	fChipRect = BRect(10, (rect.Height() - chipHeight) / 2, 25 + width,
+		(rect.Height() + chipHeight) / 2);
 	float progressLeft = fChipRect.right + 29;
 	float cpuLeft = fChipRect.right + 5;
 

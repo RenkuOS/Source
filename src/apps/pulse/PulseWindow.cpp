@@ -27,7 +27,7 @@
 #define B_TRANSLATION_CONTEXT "PulseWindow"
 
 
-PulseWindow::PulseWindow(BRect rect)
+PulseWindow::PulseWindow(BRect rect, int mode)
 	:
 	BWindow(rect, B_TRANSLATE_SYSTEM_NAME("Pulse"), B_TITLED_WINDOW,
 		B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_QUIT_ON_WINDOW_CLOSE)
@@ -36,14 +36,16 @@ PulseWindow::PulseWindow(BRect rect)
 
 	PulseApp *pulseapp = (PulseApp *)be_app;
 	BRect bounds = Bounds();
-	fNormalPulseView = new NormalPulseView(bounds);
+	// The normal view needs its own size, also when starting in mini mode
+	fNormalPulseView = new NormalPulseView(
+		pulseapp->fPrefs->normal_window_rect.OffsetToCopy(B_ORIGIN));
 	AddChild(fNormalPulseView);
 
 	fMiniPulseView = new MiniPulseView(bounds, "MiniPulseView",
 		pulseapp->fPrefs);
 	AddChild(fMiniPulseView);
 
-	fMode = pulseapp->fPrefs->window_mode;
+	fMode = mode;
 	if (fMode == MINI_WINDOW_MODE) {
 		SetLook(B_MODAL_WINDOW_LOOK);
 		SetFeel(B_NORMAL_WINDOW_FEEL);
@@ -160,12 +162,17 @@ PulseWindow::SetMode(int newmode)
 			break;
 
 		case PV_DESKBAR_MODE:
+		{
 			// Do not set window's mode to DESKBAR_MODE because the
-			// destructor needs to save the correct BRect. ~PulseApp()
-			// will handle launching the replicant after our prefs are saved.
+			// destructor needs to save the correct BRect.
+			int previousMode = pulseapp->fPrefs->window_mode;
 			pulseapp->fPrefs->window_mode = DESKBAR_MODE;
-			LoadInDeskbar();
+			if (LoadInDeskbar())
+				be_app->PostMessage(B_QUIT_REQUESTED);
+			else
+				pulseapp->fPrefs->window_mode = previousMode;
 			break;
+		}
 	}
 }
 

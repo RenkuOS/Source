@@ -39,6 +39,7 @@ PulseApp::PulseApp(int argc, char **argv)
 	fPrefs(new Prefs()),
 	fRunFromReplicant(false),
 	fIsRunning(false),
+	fDeskbarRequested(false),
 	fPrefsWindow(NULL)
 {
 	int mini = false, deskbar = false, normal = false;
@@ -102,6 +103,7 @@ PulseApp::PulseApp(int argc, char **argv)
 	}
 
 	if (deskbar) {
+		fDeskbarRequested = true;
 		fPrefs->window_mode = DESKBAR_MODE;
 		if (activecolor != 0)
 			fPrefs->deskbar_active_color = activecolor;
@@ -137,15 +139,57 @@ PulseApp::ReadyToRun()
 void
 PulseApp::BuildPulse()
 {
+	int mode = fPrefs->window_mode;
+	if (mode == DESKBAR_MODE) {
+		// If the replicant is already there, starting the app opens a window,
+		// unless the replicant was asked for explicitly.
+		BDeskbar deskbar;
+		if ((fDeskbarRequested || !deskbar.HasItem("DeskbarPulseView"))
+			&& LoadInDeskbar()) {
+			PostMessage(B_QUIT_REQUESTED);
+			return;
+		}
+		// Only this window is in normal mode, the saved mode stays
+		mode = NORMAL_WINDOW_MODE;
+	}
+
 	PulseWindow *pulseWindow = NULL;
 
-	if (fPrefs->window_mode == MINI_WINDOW_MODE)
-		pulseWindow = new PulseWindow(fPrefs->mini_window_rect);
+	if (mode == MINI_WINDOW_MODE)
+		pulseWindow = new PulseWindow(fPrefs->mini_window_rect, mode);
 	else
-		pulseWindow = new PulseWindow(fPrefs->normal_window_rect);
+		pulseWindow = new PulseWindow(fPrefs->normal_window_rect, mode);
 
 	pulseWindow->MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 	pulseWindow->Show();
+}
+
+
+/*!	Opens the main window if Pulse was started again while only the settings or
+	the about box of the Deskbar replicant were open.
+*/
+void
+PulseApp::_Relaunched()
+{
+	// The replicant may have changed the mode in the meantime
+	Prefs current;
+	fPrefs->window_mode = current.window_mode;
+
+	for (int32 i = 0; BWindow* window = WindowAt(i); i++) {
+		if (dynamic_cast<PulseWindow*>(window) != NULL)
+			return;
+	}
+
+	// Closing the other windows must not quit the app anymore
+	for (int32 i = 0; BWindow* window = WindowAt(i); i++) {
+		if (window->Lock()) {
+			window->SetFlags(window->Flags() & ~B_QUIT_ON_WINDOW_CLOSE);
+			window->Unlock();
+		}
+	}
+	fRunFromReplicant = false;
+
+	BuildPulse();
 }
 
 
@@ -202,6 +246,12 @@ PulseApp::MessageReceived(BMessage* message)
 			if (!fIsRunning)
 				fRunFromReplicant = true;
 			PostMessage(B_ABOUT_REQUESTED);
+			break;
+
+		case B_SILENT_RELAUNCH:
+			if (fIsRunning)
+				_Relaunched();
+			BApplication::MessageReceived(message);
 			break;
 
 		case PRV_QUIT:
@@ -294,6 +344,10 @@ Usage()
 }
 
 
+/**	Add the replicant to the Deskbar. Returns true if it is there afterwards,
+ *	also if it was there before.
+ */
+
 bool
 LoadInDeskbar()
 {
@@ -302,7 +356,7 @@ LoadInDeskbar()
 	// Don't allow two copies in the Deskbar at once
 	if (deskbar->HasItem("DeskbarPulseView")) {
 		delete deskbar;
-		return false;
+		return true;
 	}
 
 	// Must be 16 pixels high, the width is retrieved from the Prefs class
@@ -312,6 +366,9 @@ LoadInDeskbar()
 		pulseapp->fPrefs->deskbar_icon_width = min_width;
 		width = min_width;
 	}
+
+	// The replicant reads the settings from the file
+	pulseapp->fPrefs->Save();
 
 	float height = deskbar->MaxItemHeight();
 	BRect rect(0, 0, width - 1, height - 1);

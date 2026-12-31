@@ -29,9 +29,9 @@ class Prefs {
 	private:
 		BFile *fFile;
 
-		bool GetInt(const char *name, int *value, int *defaultvalue);
-		bool GetBool(const char *name, bool *value, bool *defaultvalue);
-		bool GetRect(const char *name, BRect *value, BRect *defaultvalue);
+		void GetInt(const char *name, int *value, int *defaultvalue);
+		void GetBool(const char *name, bool *value, bool *defaultvalue);
+		void GetRect(const char *name, BRect *value, BRect *defaultvalue);
 		bool PutInt(const char *name, int *value);
 		bool PutBool(const char *name, bool *value);
 		bool PutRect(const char *name, BRect *value);

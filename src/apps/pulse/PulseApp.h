@@ -30,6 +30,7 @@ public:
 
 private:
 			void			BuildPulse();
+			void			_Relaunched();
 
 public:
 			Prefs*			fPrefs;
@@ -37,6 +38,7 @@ public:
 private:
 			bool			fRunFromReplicant;
 			bool			fIsRunning;
+			bool			fDeskbarRequested;
 			PrefsWindow*	fPrefsWindow;
 };
 

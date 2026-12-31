@@ -141,7 +141,9 @@ DeskbarPulseView::MessageReceived(BMessage *message)
 		}
 		case PV_ABOUT:
 		{
-			BMessage aboutRequest(B_ABOUT_REQUESTED);
+			// Not B_ABOUT_REQUESTED, with that one the app would open its
+			// main window as well
+			BMessage aboutRequest(PV_ABOUT);
 			be_roster->Launch(APP_SIGNATURE, &aboutRequest);
 			break;
 		}
@@ -212,9 +214,11 @@ DeskbarPulseView::Remove()
 void
 DeskbarPulseView::SetMode(bool normal)
 {
-	if (normal) prefs->window_mode = NORMAL_WINDOW_MODE;
-	else prefs->window_mode = MINI_WINDOW_MODE;
-	prefs->Save();
+	// The app may have changed the settings since we have read them, so only
+	// change the mode in the current ones
+	Prefs current;
+	current.window_mode = normal ? NORMAL_WINDOW_MODE : MINI_WINDOW_MODE;
+	current.Save();
 	be_roster->Launch(APP_SIGNATURE);
 }
 

@@ -32,98 +32,58 @@ Prefs::Prefs()
 	fFile = new BFile(path.Path(), B_READ_WRITE | B_CREATE_FILE);
 	if (fFile->InitCheck() != B_OK) {
 		// try to open read-only
-		if (fFile->SetTo(path.Path(), B_READ_ONLY) != B_OK) {
+		if (fFile->SetTo(path.Path(), B_READ_ONLY) != B_OK)
 			fFatalError = true;
-			return;
-		}
 	}
 
+	// Every setting that cannot be read gets its default value
 	int i = NORMAL_WINDOW_MODE;
-	if (!GetInt("window_mode", &window_mode, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("window_mode", &window_mode, &i);
 
 	// These three prefs require a connection to the app_server
 	BRect r = GetNormalWindowRect();
-	if (!GetRect("normal_window_rect", &normal_window_rect, &r)) {
-		fFatalError = true;
-		return;
-	}
+	GetRect("normal_window_rect", &normal_window_rect, &r);
 	// While normal window position is under user control, size is not.
 	// Width is fixed and height must be dynamically computed each time,
 	// as number of CPUs could change since boot.
 	ComputeNormalWindowSize();
 
 	r = GetMiniWindowRect();
-	if (!GetRect("mini_window_rect", &mini_window_rect, &r)) {
-		fFatalError = true;
-		return;
-	}
+	GetRect("mini_window_rect", &mini_window_rect, &r);
 
 	r.Set(100, 100, 415, 329);
-	if (!GetRect("prefs_window_rect", &prefs_window_rect, &r)) {
-		fFatalError = true;
-		return;
-	}
+	GetRect("prefs_window_rect", &prefs_window_rect, &r);
 
 	i = DEFAULT_NORMAL_BAR_COLOR;
-	if (!GetInt("normal_bar_color", &normal_bar_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("normal_bar_color", &normal_bar_color, &i);
 
 	i = DEFAULT_MINI_ACTIVE_COLOR;
-	if (!GetInt("mini_active_color", &mini_active_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("mini_active_color", &mini_active_color, &i);
 
 	i = DEFAULT_MINI_IDLE_COLOR;
-	if (!GetInt("mini_idle_color", &mini_idle_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("mini_idle_color", &mini_idle_color, &i);
 
 	i = DEFAULT_MINI_FRAME_COLOR;
-	if (!GetInt("mini_frame_color", &mini_frame_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("mini_frame_color", &mini_frame_color, &i);
 
 	i = DEFAULT_DESKBAR_ACTIVE_COLOR;
-	if (!GetInt("deskbar_active_color", &deskbar_active_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("deskbar_active_color", &deskbar_active_color, &i);
 
 	i = DEFAULT_DESKBAR_IDLE_COLOR;
-	if (!GetInt("deskbar_idle_color", &deskbar_idle_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("deskbar_idle_color", &deskbar_idle_color, &i);
 
 	i = DEFAULT_DESKBAR_FRAME_COLOR;
-	if (!GetInt("deskbar_frame_color", &deskbar_frame_color, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("deskbar_frame_color", &deskbar_frame_color, &i);
 
 	bool b = DEFAULT_NORMAL_FADE_COLORS;
-	if (!GetBool("normal_fade_colors", &normal_fade_colors, &b)) {
-		fFatalError = true;
-		return;
-	}
+	GetBool("normal_fade_colors", &normal_fade_colors, &b);
 
 	// Use the default size unless it would prevent having at least
 	// a one pixel wide display per CPU... this will only happen with > quad
 	i = DEFAULT_DESKBAR_ICON_WIDTH;
 	if (i < GetMinimumViewWidth())
 		i = GetMinimumViewWidth();
-	if (!GetInt("deskbar_icon_width", &deskbar_icon_width, &i)) {
-		fFatalError = true;
-		return;
-	}
+	GetInt("deskbar_icon_width", &deskbar_icon_width, &i);
 }
 
 
@@ -179,60 +139,66 @@ Prefs::GetMiniWindowRect()
 }
 
 
-bool
+void
 Prefs::GetInt(const char *name, int *value, int *defaultvalue)
 {
-	status_t err = fFile->ReadAttr(name, B_INT32_TYPE, 0, value, 4);
-	if (err == B_ENTRY_NOT_FOUND) {
-		*value = *defaultvalue;
+	ssize_t size = fFile->ReadAttr(name, B_INT32_TYPE, 0, value, 4);
+	if (size == 4)
+		return;
+
+	*value = *defaultvalue;
+	if (size == B_ENTRY_NOT_FOUND || size >= 0) {
+		// Missing or damaged, write the default value
 		if (fFile->WriteAttr(name, B_INT32_TYPE, 0, defaultvalue, 4) < 0) {
 			printf("WriteAttr on %s died\n", name);
 			fFatalError = true;
 		}
-	} else if  (err < 0) {
-		printf("Unknown error reading %s:\n%s\n", name, strerror(err));
+	} else {
+		printf("Unknown error reading %s:\n%s\n", name, strerror(size));
 		fFatalError = true;
-		return false;
 	}
-	return true;
 }
 
 
-bool
+void
 Prefs::GetBool(const char *name, bool *value, bool *defaultvalue)
 {
-	status_t err = fFile->ReadAttr(name, B_BOOL_TYPE, 0, value, 1);
-	if (err == B_ENTRY_NOT_FOUND) {
-		*value = *defaultvalue;
+	ssize_t size = fFile->ReadAttr(name, B_BOOL_TYPE, 0, value, 1);
+	if (size == 1)
+		return;
+
+	*value = *defaultvalue;
+	if (size == B_ENTRY_NOT_FOUND || size >= 0) {
+		// Missing or damaged, write the default value
 		if (fFile->WriteAttr(name, B_BOOL_TYPE, 0, defaultvalue, 1) < 0) {
 			printf("WriteAttr on %s died\n", name);
 			fFatalError = true;
 		}
-	} else if (err < 0) {
-		printf("Unknown error reading %s:\n%s\n", name, strerror(err));
+	} else {
+		printf("Unknown error reading %s:\n%s\n", name, strerror(size));
 		fFatalError = true;
-		return false;
 	}
-	return true;
 }
 
 
-bool
+void
 Prefs::GetRect(const char *name, BRect *value, BRect *defaultvalue)
 {
-	status_t err = fFile->ReadAttr(name, B_RECT_TYPE, 0, value, sizeof(BRect));
-	if (err == B_ENTRY_NOT_FOUND) {
-		*value = *defaultvalue;
+	ssize_t size = fFile->ReadAttr(name, B_RECT_TYPE, 0, value, sizeof(BRect));
+	if (size == (ssize_t)sizeof(BRect))
+		return;
+
+	*value = *defaultvalue;
+	if (size == B_ENTRY_NOT_FOUND || size >= 0) {
+		// Missing or damaged, write the default value
 		if (fFile->WriteAttr(name, B_RECT_TYPE, 0, defaultvalue, sizeof(BRect)) < 0) {
 			printf("WriteAttr on %s died\n", name);
 			fFatalError = true;
 		}
-	} else if (err < 0) {
-		printf("Unknown error reading %s:\n%s\n", name, strerror(err));
+	} else {
+		printf("Unknown error reading %s:\n%s\n", name, strerror(size));
 		fFatalError = true;
-		return false;
 	}
-	return true;
 }
 
 
