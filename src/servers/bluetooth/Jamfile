@@ -24,6 +24,7 @@ Application bluetooth_server
 	BondStore.cpp
 	DeskbarReplicant.cpp
 	DeviceManager.cpp
+	GattClient.cpp
 	HCIControllerAccessor.cpp
 	HCITransportAccessor.cpp
 	KeyVault.cpp
