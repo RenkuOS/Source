@@ -28,6 +28,7 @@
 
 #include <assert.h>
 #include <libioP.h>
+#include <limits.h>
 #include <wchar.h>
 #include <gconv.h>
 #include <stdlib.h>
@@ -80,18 +81,48 @@ _IO_wdo_write (fp, data, to_do)
 	  enum __codecvt_result result;
 	  const wchar_t *new_data;
 
-	  /* Now convert from the internal format into the external buffer.  */
-	  result = (*cc->__codecvt_do_out) (cc, &fp->_wide_data->_IO_state,
-					    data, data + to_do, &new_data,
-					    fp->_IO_write_ptr,
-					    fp->_IO_buf_end,
-					    &fp->_IO_write_ptr);
+	  if (fp->_IO_write_ptr == NULL
+	      || fp->_IO_buf_end - fp->_IO_write_ptr < MB_LEN_MAX)
+	    {
+	      /* The conversion wants room for MB_LEN_MAX bytes for each
+		 character: it converts nothing into a smaller buffer, like
+		 the one byte buffer of an unbuffered stream, and the
+		 output was lost (#13544).  Convert into a buffer of our own
+		 and write that out directly.  */
+	      char buffer[MB_LEN_MAX * 16];
+	      char *end;
 
-	  /* Write out what we produced so far.  */
-	  if (_IO_new_do_write (fp, fp->_IO_write_base,
-				fp->_IO_write_ptr - fp->_IO_write_base) == EOF)
-	    /* Something went wrong.  */
-	    return WEOF;
+	      if (fp->_IO_write_ptr > fp->_IO_write_base
+		  && _IO_new_do_write (fp, fp->_IO_write_base,
+				       fp->_IO_write_ptr - fp->_IO_write_base)
+		     == EOF)
+		return WEOF;
+
+	      result = (*cc->__codecvt_do_out) (cc, &fp->_wide_data->_IO_state,
+						data, data + to_do, &new_data,
+						buffer, buffer + sizeof (buffer),
+						&end);
+
+	      if (_IO_new_do_write (fp, buffer, end - buffer) == EOF)
+		return WEOF;
+	    }
+	  else
+	    {
+	      /* Now convert from the internal format into the external
+		 buffer.  */
+	      result = (*cc->__codecvt_do_out) (cc, &fp->_wide_data->_IO_state,
+						data, data + to_do, &new_data,
+						fp->_IO_write_ptr,
+						fp->_IO_buf_end,
+						&fp->_IO_write_ptr);
+
+	      /* Write out what we produced so far.  */
+	      if (_IO_new_do_write (fp, fp->_IO_write_base,
+				    fp->_IO_write_ptr - fp->_IO_write_base)
+		  == EOF)
+		/* Something went wrong.  */
+		return WEOF;
+	    }
 
 	  to_do -= new_data - data;
 
