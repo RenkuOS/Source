@@ -1981,10 +1981,23 @@ FUSEVolume::Write(void* _node, void* _cookie, off_t pos, const void* buffer,
 
 	*_bytesWritten = 0;
 
+	// Only one append to a file at a time, from asking for the size until the
+	// data is written. This lock is always taken before those of the nodes.
+	const bool append = (cookie->flags & O_APPEND) != 0;
+	AutoLocker<FUSEAppendLock> appendLocker(append ? &node->appendLock : NULL);
+
 	// lock the directory
 	NodeReadLocker nodeLocker(this, node, true);
 	if (nodeLocker.Status() != B_OK)
 		RETURN_ERROR(nodeLocker.Status());
+
+	if (append) {
+		// The kernel passes the position of the descriptor and leaves it to the
+		// file system to append.
+		status_t error = _GetFileSize(node, cookie, pos);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+	}
 
 	*_bytesWritten = bufferSize;
 	status_t error = B_OK;
@@ -3521,6 +3534,41 @@ FUSEVolume::_AddReadDirEntry(ReadDirBuffer* buffer, const char* name,
 	}
 
 	return 0;
+}
+
+
+/*!	Gets the size of an open file. It is asked for with the \a cookie if the file
+	system can do that: it may keep written data there for a while, and not know
+	about it when asked by path.
+	The caller must hold a lock on the node.
+*/
+status_t
+FUSEVolume::_GetFileSize(FUSENode* node, FileCookie* cookie, off_t& _size)
+{
+	struct stat st = {};
+	int fuseError;
+	if (fOps != NULL) {
+		fuseError = fuse_ll_getattr(fOps, node->id, &st);
+	} else {
+		AutoLocker<Locker> locker(fLock);
+
+		char path[B_PATH_NAME_LENGTH];
+		size_t pathLen;
+		status_t error = _BuildPath(node, path, pathLen);
+		if (error != B_OK)
+			RETURN_ERROR(error);
+
+		locker.Unlock();
+
+		fuseError = fuse_fs_fgetattr(fFS, path, &st, cookie);
+		if (fuseError == ENOSYS)
+			fuseError = fuse_fs_getattr(fFS, path, &st);
+	}
+	if (fuseError != 0)
+		return fuseError;
+
+	_size = st.st_size;
+	return B_OK;
 }
 
 
