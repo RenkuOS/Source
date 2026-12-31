@@ -829,8 +829,9 @@ private:
 
 			LayoutData*			fLayoutData;
 			BToolTip*			fToolTip;
+			BCursor*			fCursor;
 
-			uint32				_reserved[6];
+			uint32				_reserved[6 - sizeof(void*) / sizeof(uint32)];
 };
 
 

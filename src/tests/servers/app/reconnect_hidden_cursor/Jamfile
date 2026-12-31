@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app reconnect_hidden_cursor ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server, and libbe.
+SimpleTest reconnect_hidden_cursor_test :
+	reconnect_hidden_cursor_test.cpp
+	: be [ TargetLibsupc++ ]
+;

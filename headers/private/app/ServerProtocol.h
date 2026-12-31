@@ -440,6 +440,12 @@ enum {
 	AS_GET_APPEARANCE_SETTINGS	= 'RSag',
 	AS_SET_APPEARANCE_SETTINGS	= 'RSas',
 };
+
+// RenkuOS: sent after a restart of app_server; takes an int32, how often the
+// application has called HideCursor(). No reply.
+enum {
+	AS_RESTORE_CURSOR_HIDE_LEVEL	= 'RSch',
+};
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,
