@@ -1,0 +1,5 @@
+SubDir HAIKU_TOP src tests servers app linear_gradient ;
+
+SimpleTest GradientHashTest :
+	GradientHashTest.cpp
+	: be [ TargetLibstdc++ ] [ TargetLibsupc++ ] ;
