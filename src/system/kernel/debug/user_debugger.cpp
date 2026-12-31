@@ -1371,15 +1371,20 @@ user_debug_image_deleted(const image_info *imageInfo)
 }
 
 
-void
+status_t
 user_debug_breakpoint_hit(bool software)
 {
 	// prepare the message
 	debug_breakpoint_hit message;
 	arch_get_debug_cpu_state(&message.cpu_state);
 
-	thread_hit_serious_debug_event(B_DEBUGGER_MESSAGE_BREAKPOINT_HIT, &message,
-		sizeof(message));
+	status_t result = thread_hit_serious_debug_event(
+		B_DEBUGGER_MESSAGE_BREAKPOINT_HIT, &message, sizeof(message));
+
+	// Besides an error, this can return the debugger's handle_event, for
+	// example B_THREAD_DEBUG_IGNORE_EVENT. A debugger did handle the
+	// breakpoint then, so report success and return only errors.
+	return result < B_OK ? result : B_OK;
 }
 
 
