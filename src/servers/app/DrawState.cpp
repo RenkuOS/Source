@@ -255,6 +255,8 @@ DrawState::ReadFromLink(BPrivate::LinkReceiver& link)
 		fCombinedTransform = fTransform;
 	}
 
+	// the font was sent before the scale
+	fFont.SetSize(fUnscaledFontSize * fCombinedScale);
 
 	// read clipping
 	bool hasClippingRegion;
@@ -277,7 +279,7 @@ DrawState::WriteToLink(BPrivate::LinkSender& link) const
 	// Attach font state
 	ViewGetStateInfo info;
 	info.fontID = fFont.GetFamilyAndStyle();
-	info.fontSize = fFont.Size();
+	info.fontSize = fUnscaledFontSize;
 	info.fontShear = fFont.Shear();
 	info.fontRotation = fFont.Rotation();
 	info.fontFalseBoldWidth = fFont.FalseBoldWidth();

@@ -390,8 +390,9 @@ is_state_known(const BPrivate::ViewState* state)
 	if ((state->valid_flags & kNeeded) != kNeeded)
 		return false;
 
-	// app_server answers with the font size times the scale of all states, and
-	// AS_VIEW_SET_STATE relies on getting it back like that.
+	// A pushed state starts without the clipping region of the one below. An
+	// app_server from before an update answers with the scaled font size, and
+	// relies on getting it back like that.
 	if (state->scale != 1.0f || state->pushed_state != NULL)
 		return false;
 
