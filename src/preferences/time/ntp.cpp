@@ -122,7 +122,7 @@ status_t
 ntp_update_time(const char* hostname, const char** errorString,
 	int32* errorCode)
 {
-	BNetworkAddressResolver resolver(hostname, NTP_PORT);
+	BNetworkAddressResolver resolver(AF_INET, hostname, NTP_PORT);
 	BNetworkAddress address;
 	uint32 cookie = 0;
 	bool success = false;
