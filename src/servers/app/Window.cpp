@@ -1864,7 +1864,7 @@ Window::Frontmost(Window* first, int32 workspace)
 bool
 Window::AddToSubset(Window* window)
 {
-	return fSubsets.AddItem(window);
+	return fSubsets.HasItem(window) || fSubsets.AddItem(window);
 }
 
 

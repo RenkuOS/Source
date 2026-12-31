@@ -1695,6 +1695,7 @@ Desktop::ShowWindow(Window* window)
 		ActivateWindow(window);
 	} else {
 		// then we don't need to send the fake mouse event either
+		_UpdateSubsetWorkspaces(window);
 		_WindowChanged(window);
 		return;
 	}
@@ -2163,6 +2164,10 @@ Desktop::RemoveWindow(Window *window)
 	for (int32 i = 0; i < kMaxWorkspaces; i++) {
 		if (fLastWorkspaceFocus[i] == window)
 			fLastWorkspaceFocus[i] = NULL;
+	}
+	for (Window* subset = fAllWindows.FirstWindow(); subset != NULL;
+			subset = subset->NextWindow(kAllWindowList)) {
+		subset->RemoveFromSubset(window);
 	}
 
 	_ChangeWindowWorkspaces(window, window->Workspaces(), 0);
