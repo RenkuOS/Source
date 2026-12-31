@@ -78,7 +78,10 @@ public:
 	// This is the function you call after you've added all your test
 	// suites with calls to AddSuite(). It runs the test, or displays
 	// help, or lists installed tests, or whatever, depending on the
-	// command-line arguments passed in.
+	// command-line arguments passed in. Returns 0 if all tests passed (or
+	// none were meant to run), 1 if a test failed, an unknown test was asked
+	// for, there are no tests, or a test add-on could not be loaded while
+	// running all tests.
 	int Run(int argc, char *argv[]);
 
 	// Verbosity Level enumeration and accessor function
@@ -124,6 +127,7 @@ protected:
 	static BTestShell* fGlobalShell;
 	static const char indent[];
 	bool fListTestsAndExit;
+	int32 fLoadFailures;
 	BPath *fTestDir;
 	int32 fTLSDebuggerCall;
 

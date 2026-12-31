@@ -1,3 +1,5 @@
+#include <string.h>
+
 #include <iostream>
 #include <map>
 #include <set>
@@ -38,6 +40,7 @@ BTestShell::BTestShell(const string &description, SyncObject *syncObject)
 	, fTestResults(syncObject)
 	, fDescription(description)
 	, fListTestsAndExit(false)
+	, fLoadFailures(0)
 	, fTestDir(NULL)
 #ifndef NO_ELF_SYMBOL_PATCHING
 	, fPatchGroupLocker(new BLocker)
@@ -151,7 +154,13 @@ BTestShell::LoadSuitesFrom(BDirectory *libDir) {
 				continue;
 			}
 			addonImage = load_add_on(addonPath.Path());
-			addonStatus = (addonImage >= 0 ? B_OK : B_ERROR);
+			if (addonImage < 0) {
+				cout << ", load_add_on() failed: " << strerror(addonImage)
+					<< endl;
+				fLoadFailures++;
+				continue;
+			}
+			addonStatus = B_OK;
 		}
 		if (addonStatus == B_OK) {
 			err = get_image_symbol(addonImage, "getTestSuite",
@@ -209,15 +218,17 @@ BTestShell::Run(int argc, char *argv[]) {
 	// Add the proper tests to our suite (or exit if there
 	// are no tests installed).
 	CppUnit::TestSuite suite;
+	bool runAll = false;
 	if (fTests.empty()) {
 
 		// No installed tests whatsoever, so bail
 		cout << "ERROR: No installed tests to run!" << endl;
-		return 0;
+		return 1;
 
 	} else if (fSuitesToRun.empty() && fTestsToRun.empty()) {
 
 		// None specified, so run them all
+		runAll = true;
 		TestMap::iterator i;
 		for (i = fTests.begin(); i != fTests.end(); ++i)
 			suite.addTest( i->second );
@@ -260,7 +271,7 @@ BTestShell::Run(int argc, char *argv[]) {
 			} else {
 				cout << endl << "ERROR: Invalid argument \"" << *i << "\"" << endl;
 				PrintHelp();
-				return 0;
+				return 1;
 			}
 		}
 
@@ -273,7 +284,13 @@ BTestShell::Run(int argc, char *argv[]) {
 	UninstallPatches();
 	PrintResults();
 
-	return 0;
+	if (runAll && fLoadFailures > 0) {
+		cout << "ERROR: " << fLoadFailures << " test add-on"
+			<< (fLoadFailures == 1 ? "" : "s") << " failed to load" << endl;
+		return 1;
+	}
+
+	return fResultsCollector.wasSuccessful() ? 0 : 1;
 }
 
 _EXPORT
