@@ -63,6 +63,8 @@ public:
 	*/
 			bool				IsActive() const { return fIsActive; }
 			void				Activate(bool value);
+			bool				IsCursorHidden() const
+									{ return fCursorHideLevel > 0; }
 
 			void				SendMessageToClient(BMessage* message) const;
 
