@@ -47,6 +47,7 @@ int32 GlyphPictures::sTotalBytes = 0;
 
 GlyphPictures::GlyphPictures()
 	:
+	fOutlineBounds(0, 0, 0, 0),
 	fNextPicture(0),
 	fNextMissedKey(0)
 {
@@ -431,8 +432,11 @@ FontCacheEntry::CreateGlyph(uint32 glyphCode, FontCacheEntry* fallbackEntry)
 			engine->PreciseAdvanceX(), engine->PreciseAdvanceY(),
 			engine->InsetLeft(), engine->InsetRight());
 
-		if (glyph != NULL)
+		if (glyph != NULL) {
 			engine->WriteGlyphTo(glyph->data);
+			if (glyph->pictures != NULL)
+				glyph->pictures->SetOutlineBounds(engine->OutlineBounds());
+		}
 	}
 
 	return glyph;

@@ -6,7 +6,7 @@
 
 // Measures how long app_server's text renderer needs per glyph, and checks that
 // text above 30 pixels that is drawn again is at least twice as fast as from
-// its outlines, and looks the same.
+// its outlines, and has exactly the same pixels, wherever it is.
 
 
 #include <math.h>
@@ -18,7 +18,6 @@
 
 
 static const char* const kText = "Kerning AVATAR suunnittelu";
-static const int32 kMaxDifference = 3;
 
 static bool sPassed = true;
 
@@ -103,6 +102,8 @@ difference(TextCanvas& canvas, FontStyle* style, const ServerFont& font,
 			memcpy(expected, canvas.Bits(), sizeof(expected));
 			continue;
 		}
+		if (memcmp(expected, canvas.Bits(), sizeof(expected)) == 0)
+			continue;
 		for (size_t i = 0; i < sizeof(expected); i++) {
 			int32 difference = abs(canvas.Bits()[i] - expected[i]);
 			if (difference > result)
@@ -113,13 +114,10 @@ difference(TextCanvas& canvas, FontStyle* style, const ServerFont& font,
 }
 
 
-/*!	Rounds to 1/256 pixel: the pictures are made for such positions, and the
-	outlines are drawn for the exact one.
-*/
 static float
-on_grid(float position)
+random_between(float min, float max)
 {
-	return floorf(position * 256 + 0.5) / 256;
+	return min + (max - min) * (rand() / (float)RAND_MAX);
 }
 
 
@@ -144,16 +142,19 @@ test_pixels(TextCanvas& canvas, FontStyle* style, float size, const char* kind)
 				BPoint(10, kPositions[i] + 100)));
 		}
 
-		// cut off at the edges
-		worst = max_c(worst, difference(canvas, style, font, NULL,
-			BPoint(-size / 4 + 0.25, size / 2)));
+		for (int32 i = 0; i < 20; i++) {
+			// anywhere, also cut off at the left, top and bottom edges
+			worst = max_c(worst, difference(canvas, style, font, NULL,
+				BPoint(random_between(-3 * size, 2 * size),
+					random_between(0, TextCanvas::kHeight + size / 4))));
 
-		// from on top of each other to far apart
-		for (float distance = 0.1; distance < 1; distance += 0.17) {
+			// from on top of each other to far apart, also backwards
 			BPoint offsets[64];
-			for (int32 i = 0; i < 64; i++) {
-				offsets[i] = BPoint(on_grid(10 + i * size * distance / 1.5),
-					120);
+			const float distance = random_between(0.1, 1.2) * size;
+			float x = random_between(-size, size);
+			for (int32 j = 0; j < 64; j++) {
+				offsets[j] = BPoint(x, random_between(110, 125));
+				x += random_between(-0.2, 1) * distance;
 			}
 			worst = max_c(worst, difference(canvas, style, font, offsets,
 				BPoint()));
@@ -165,7 +166,7 @@ test_pixels(TextCanvas& canvas, FontStyle* style, float size, const char* kind)
 	char what[64];
 	snprintf(what, sizeof(what), "same pixels, biggest difference %d of 255",
 		(int)worst);
-	check(worst <= kMaxDifference, what, size, kind);
+	check(worst == 0, what, size, kind);
 }
 
 

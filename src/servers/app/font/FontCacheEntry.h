@@ -67,8 +67,6 @@ struct GlyphPicture {
 	int32			origin_x;
 	int32			origin_y;
 		// where the origin of the glyph is in the scanlines
-	agg::rect_i		bounds;
-		// the pixels that are covered, relative to the origin
 };
 
 
@@ -85,6 +83,12 @@ public:
 	static	int32				KeyFor(int32 x, int32 y, bool subpixel)
 									{ return 1 << 17 | (subpixel ? 1 : 0) << 16
 										| (y & 0xff) << 8 | (x & 0xff); }
+
+	//!	Not rounded to pixels like GlyphCache::bounds.
+			void				SetOutlineBounds(const agg::rect_d& bounds)
+									{ fOutlineBounds = bounds; }
+			const agg::rect_d&	OutlineBounds() const
+									{ return fOutlineBounds; }
 
 			const GlyphPicture*	Find(int32 key) const;
 			bool				WasMissed(int32 key) const;
@@ -107,6 +111,7 @@ private:
 
 	static	const int32			kCount = 8;
 
+			agg::rect_d			fOutlineBounds;
 			GlyphPicture*		fPictures[kCount];
 			int32				fNextPicture;
 			int32				fMissedKeys[kCount];

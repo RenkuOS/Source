@@ -89,6 +89,9 @@ private:
 		// NOTE: the object has it's own rasterizer object
 		// since it might be using a different gamma setting
 		// to support non-anti-aliased text rendering
+	rasterizer_type				fGlyphRasterizer;
+	rasterizer_subpix_type		fGlyphSubpixRasterizer;
+		// for single glyphs, not clipped
 
 	ServerFont					fFont;
 	bool						fHinted;
