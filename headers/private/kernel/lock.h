@@ -29,9 +29,6 @@ typedef struct mutex {
 #endif
 	uint8					flags;
 #if !KDEBUG
-	uint8					woken;
-		// waiters woken to compete that have not yet taken the mutex or
-		// queued up again; mutex_destroy() waits for them
 	uint16					holder_cpu;
 		// CPU the holder was running on when it took the lock
 	thread_id				holder;
@@ -79,6 +76,9 @@ typedef struct rw_lock {
 #define RW_LOCK_WRITER_COUNT_BASE	0x10000
 
 #define RW_LOCK_FLAG_CLONE_NAME	0x1
+#define RW_LOCK_SPINNER_COUNT_BASE	0x100
+	// the bits above count the writers that spin before they queue up
+#define RW_LOCK_SPINNER_MASK	0x7fffff00
 
 
 #if KDEBUG
