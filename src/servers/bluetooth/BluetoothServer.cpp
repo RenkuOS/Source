@@ -250,6 +250,14 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			return;
 		}
 
+		case kMsgHogpFailed:
+		{
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			if (lDeviceImpl != NULL)
+				lDeviceImpl->HogpFailed(message);
+			return;
+		}
+
 		case kMsgSetUpController:
 		{
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);

@@ -8,6 +8,7 @@
 
 #include <DataIO.h>
 #include <ObjectList.h>
+#include <OS.h>
 
 #include <bluetooth/bluetooth.h>
 
@@ -69,6 +70,14 @@ public:
 			status_t			Connect();
 			void				Disconnect();
 
+			void				SetAbortFlag(int32* flag)
+									{ fAbortFlag = flag; }
+									// polled (atomically) in the receive
+									// loops: once nonzero, everything fails
+									// with B_CANCELED, promptly - the way
+									// the owner of the flag takes a worker
+									// thread off this client
+
 			uint16				Mtu() const { return fMtu; }
 			uint8				LastAttError() const { return fLastAttError; }
 
@@ -110,6 +119,7 @@ private:
 			uint16				fMtu;
 			bool				fDead;
 			uint8				fLastAttError;
+			int32*				fAbortFlag;
 			BObjectList<Registration, true> fRegistrations;
 };
 

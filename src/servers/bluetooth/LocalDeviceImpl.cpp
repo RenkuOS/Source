@@ -24,7 +24,9 @@
 #include "PairingConfirmationWindow.h"
 
 #include "BondStore.h"
+#include "HogpDriver.h"
 
+#include <Autolock.h>
 #include <Directory.h>
 #include <Entry.h>
 #include <File.h>
@@ -82,13 +84,16 @@ LocalDeviceImpl::CreateTransportAccessor(BPath* path)
 LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
+	fRemoteDevicesLock("bluetooth remote devices"),
 	fDiscoverable(false),
 	fResetPending(0),
 	fLEScanActive(false),
 	fBondStore(NULL),
 	fSmpPairing(NULL),
 	fLEConnectAttempt(0),
-	fLEConnectPending(false)
+	fLEConnectPending(false),
+	fRunningWorkers(0),
+	fWorkersAborted(0)
 {
 	fLEConnectPeer = bdaddrUtils::NullAddress();
 	LoadRemoteDevices();
@@ -97,6 +102,16 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 
 LocalDeviceImpl::~LocalDeviceImpl()
 {
+	// The HOGP workers hold raw pointers to fSmpPairing and, through it, to
+	// this object: call them back out of their blocking waits and let them
+	// run out before anything they use goes away. They poll the flag
+	// between short receive slices, so this is a short wait.
+	atomic_set(&fWorkersAborted, 1);
+	if (fSmpPairing != NULL)
+		fSmpPairing->Abort();
+	while (atomic_get(&fRunningWorkers) > 0)
+		snooze(10000);
+
 	// the links of a controller that goes away are gone with it
 	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
 		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
@@ -129,22 +144,29 @@ void
 LocalDeviceImpl::SaveRemoteDevices()
 {
 	BMessage devices;
+	{
+		BAutolock locker(fRemoteDevicesLock);
+		for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
+			ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
+			BMessage device;
+			bdaddr_t bdaddr = rd->bdaddr;
+			linkkey_t link_key = rd->link_key;
+			device.AddData("bdaddr", B_ANY_TYPE, &bdaddr, sizeof(bdaddr_t));
+			device.AddString("name", rd->friendly_name);
+			device.AddUInt16("clock_offset", rd->clock_offset);
+			device.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
+			device.AddData("class_of_device", B_RAW_TYPE, rd->classOfDevice,
+				sizeof(rd->classOfDevice));
+			device.AddData("link key", B_ANY_TYPE, &link_key,
+				sizeof(linkkey_t));
+			device.AddUInt8("link type", rd->link_type);
+			// of an LE device only, like the messages that carry it: without
+			// it a reloaded LE device would be paged classic
+			if (rd->address_type != kNoAddressType)
+				device.AddUInt8("address_type", rd->address_type);
 
-	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
-		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
-		BMessage device;
-		bdaddr_t bdaddr = rd->bdaddr;
-		linkkey_t link_key = rd->link_key;
-		device.AddData("bdaddr", B_ANY_TYPE, &bdaddr, sizeof(bdaddr_t));
-		device.AddString("name", rd->friendly_name);
-		device.AddUInt16("clock_offset", rd->clock_offset);
-		device.AddUInt8("pscan_rep_mode", rd->pscan_rep_mode);
-		device.AddData("class_of_device", B_RAW_TYPE, rd->classOfDevice,
-			sizeof(rd->classOfDevice));
-		device.AddData("link key", B_ANY_TYPE, &link_key, sizeof(linkkey_t));
-		device.AddUInt8("link type", rd->link_type);
-
-		devices.AddMessage("remote", &device);
+			devices.AddMessage("remote", &device);
+		}
 	}
 
 	// written aside and then put in place: the keys survive a crash in the
@@ -203,8 +225,13 @@ LocalDeviceImpl::LoadRemoteDevices()
 			memcpy(&rd->link_key, data, sizeof(linkkey_t));
 		}
 		device.FindUInt8("link type", &rd->link_type);
+		// older files carry no address type; FindUInt8() zeroes its result
+		// when the field is absent, and 0 means "public"
+		if (device.FindUInt8("address_type", &rd->address_type) != B_OK)
+			rd->address_type = kNoAddressType;
 		rd->conn_state = RemoteDevice::DISCONNECTED;
 
+		BAutolock locker(fRemoteDevicesLock);
 		fRemoteDevicesList.AddItem(rd);
 	}
 }
@@ -213,6 +240,7 @@ LocalDeviceImpl::LoadRemoteDevices()
 ServerRemoteDevice*
 LocalDeviceImpl::RemoteDeviceByAddr(bdaddr_t bdaddr)
 {
+	BAutolock locker(fRemoteDevicesLock);
 	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
 		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
 		if (bdaddrUtils::Compare(rd->bdaddr, bdaddr))
@@ -225,6 +253,7 @@ LocalDeviceImpl::RemoteDeviceByAddr(bdaddr_t bdaddr)
 ServerRemoteDevice*
 LocalDeviceImpl::RemoteDeviceByHandle(uint16 handle)
 {
+	BAutolock locker(fRemoteDevicesLock);
 	for (int32 i = 0; i < fRemoteDevicesList.CountItems(); i++) {
 		ServerRemoteDevice* rd = fRemoteDevicesList.ItemAt(i);
 		// the controller hands the handle of a closed link to the next one
@@ -241,6 +270,7 @@ LocalDeviceImpl::RemoteDeviceByHandle(uint16 handle)
 status_t
 LocalDeviceImpl::LEConnectionOf(const bdaddr_t& peer, uint16& _handle)
 {
+	BAutolock locker(fRemoteDevicesLock);
 	ServerRemoteDevice* rd = RemoteDeviceByAddr(peer);
 	if (rd == NULL || !rd->is_le
 		|| rd->conn_state != RemoteDevice::CONNECTED)
@@ -254,6 +284,7 @@ LocalDeviceImpl::LEConnectionOf(const bdaddr_t& peer, uint16& _handle)
 void
 LocalDeviceImpl::AddRemoteDevice(ServerRemoteDevice* rd)
 {
+	BAutolock locker(fRemoteDevicesLock);
 	// a device that connects again is in the list already
 	if (!fRemoteDevicesList.HasItem(rd))
 		fRemoteDevicesList.AddItem(rd);
@@ -263,8 +294,11 @@ LocalDeviceImpl::AddRemoteDevice(ServerRemoteDevice* rd)
 void
 LocalDeviceImpl::RemoveRemoteDevice(ServerRemoteDevice* rd)
 {
-	while (fRemoteDevicesList.RemoveItem(rd))
-		;
+	{
+		BAutolock locker(fRemoteDevicesLock);
+		while (fRemoteDevicesList.RemoveItem(rd))
+			;
+	}
 	SaveRemoteDevices();
 }
 
@@ -2160,11 +2194,15 @@ LocalDeviceImpl::LECreateConnection(BMessage* message)
 
 	// An LE link to the device is up already: the controller would refuse a
 	// second one (ACL Connection Exists). The link is as good as a new one:
-	// answer as a completed connection.
+	// answer as a completed connection and drive the device over it.
 	if (rdConn != NULL && rdConn->conn_state == RemoteDevice::CONNECTED
 		&& rdConn->is_le) {
 		TRACE_BT("LocalDeviceImpl: %s: already connected, reusing the link\n",
 			__FUNCTION__);
+		if (rdConn->outgoing)
+			_SpawnHogpWorker(rdConn);
+				// at most one worker runs; an older one keeps the device
+
 		BMessage reply(BT_MSG_CONN_COMPLETED);
 		reply.AddUInt8("status", BT_OK);
 		reply.AddUInt8("address_type", rdConn->address_type);
@@ -2773,6 +2811,136 @@ LocalDeviceImpl::ConnectionComplete(struct hci_ev_conn_complete* event)
 }
 
 
+// What the HID-over-GATT worker gets: run_hogp_device() blocks for the
+// life of the device, so it runs on a thread of its own.
+struct hogp_worker_data {
+	bdaddr_t	peer;
+	uint8		addressType;
+	uint16		handle;
+	SmpPairing*	pairing;
+	hci_id		hciId;
+	int32*		running;
+	int32*		runningWorkers;
+	int32*		aborted;
+};
+
+
+static status_t
+hogp_worker(void* data)
+{
+	hogp_worker_data* workerData = (hogp_worker_data*)data;
+	status_t status = run_hogp_device(workerData->peer,
+		workerData->addressType, workerData->pairing, workerData->aborted);
+
+	if (status != B_OK && status != kHogpNotHidDevice
+		&& atomic_get(workerData->aborted) == 0) {
+		// The LE link was only there to drive the device: left up, it would
+		// make the controller refuse the next connection to the same peer
+		// (ACL Connection Exists). Asked of the app thread, like any client;
+		// HogpFailed() skips the disconnect when the handle serves a newer
+		// link by then, and only then lets a new worker take the device -
+		// clearing hogp_running here would let a replacement worker start
+		// on a link this stale disconnect still closes.
+		BMessage failed(kMsgHogpFailed);
+		failed.AddInt32("hci_id", workerData->hciId);
+		failed.AddData("bdaddr", B_ANY_TYPE, &workerData->peer,
+			sizeof(bdaddr_t));
+		failed.AddUInt16("handle", workerData->handle);
+		be_app_messenger.SendMessage(&failed);
+	} else {
+		// a device without the HID service keeps its link: it was not
+		// paired with, and the link belongs to whoever asked for it; after
+		// B_OK the device itself ended the connection; a called-back worker
+		// leaves everything as it is
+		atomic_set(workerData->running, 0);
+	}
+
+	// after the count drops the owner may be gone (its destructor waits on
+	// it): nothing of it may be touched from here on
+	int32* runningWorkers = workerData->runningWorkers;
+	delete workerData;
+	atomic_add(runningWorkers, -1);
+	return B_OK;
+}
+
+
+/*!	Hands the connected LE device of \a rd to the HID-over-GATT driver, on
+	a worker of its own (run_hogp_device() blocks for the life of the
+	device; a device without the HID service ends it at once). At most one
+	worker drives a device at a time.
+*/
+void
+LocalDeviceImpl::_SpawnHogpWorker(ServerRemoteDevice* rd)
+{
+	if (atomic_get(&fWorkersAborted) != 0)
+		return;
+	if (atomic_get_and_set(&rd->hogp_running, 1) != 0)
+		return;
+
+	if (fSmpPairing == NULL) {
+		// the kSetUpLocalAddress step has not come around (or failed): the
+		// worker then can only try the device in the clear
+		TRACE_BT("LocalDeviceImpl: %s: no SMP pairing yet\n", __FUNCTION__);
+	}
+
+	hogp_worker_data* data = new(std::nothrow) hogp_worker_data;
+	if (data == NULL) {
+		atomic_set(&rd->hogp_running, 0);
+		return;
+	}
+	data->peer = rd->bdaddr;
+	data->addressType = rd->address_type;
+	data->handle = rd->handle;
+	data->pairing = fSmpPairing;
+	data->hciId = fHCIDelegate->Id();
+	data->running = &rd->hogp_running;
+		// outlives the worker: remote devices are never deleted
+	data->runningWorkers = &fRunningWorkers;
+	data->aborted = &fWorkersAborted;
+
+	atomic_add(&fRunningWorkers, 1);
+	thread_id worker = spawn_thread(hogp_worker, "hogp device",
+		B_NORMAL_PRIORITY, data);
+	if (worker >= 0)
+		resume_thread(worker);
+	else {
+		atomic_add(&fRunningWorkers, -1);
+		atomic_set(&rd->hogp_running, 0);
+		delete data;
+	}
+}
+
+
+/*!	A HOGP worker gave up on its device, telling the handle of the link it
+	drove: take that link down - left up, it would make the controller
+	refuse the next connection to the same peer - unless the handle serves
+	a newer link by now, and only then let a new worker take the device.
+*/
+void
+LocalDeviceImpl::HogpFailed(BMessage* message)
+{
+	const bdaddr_t* bdaddr;
+	ssize_t size;
+	uint16 handle;
+	if (message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &size)
+			!= B_OK || size != (ssize_t)sizeof(bdaddr_t)
+		|| message->FindUInt16("handle", &handle) != B_OK)
+		return;
+
+	ServerRemoteDevice* rd = RemoteDeviceByAddr(*bdaddr);
+	if (rd == NULL)
+		return;
+
+	if (rd->conn_state == RemoteDevice::CONNECTED && rd->handle == handle) {
+		BMessage disconnect;
+		disconnect.AddData("bdaddr", B_ANY_TYPE, bdaddr, sizeof(bdaddr_t));
+		disconnect.AddUInt8("reason", BT_REMOTE_USER_ENDED_CONNECTION);
+		Disconnect(&disconnect);
+	}
+	atomic_set(&rd->hogp_running, 0);
+}
+
+
 /*!	LE Meta subevent 0x01: the end of an LE Create Connection, or of its
 	cancel. Wired into HandleLEMetaEvent's subevent switch on stacking.
 	Petitions are keyed on the event code alone and the LE Meta code is
@@ -2813,6 +2981,11 @@ LocalDeviceImpl::HandleLEConnectionComplete(
 			rd->is_le = true;
 			rd->address_type = event->peer_address_type;
 			_LinkUp(rd, event->handle);
+
+			// A connection we made as the central is there to drive the
+			// device: hand it to the HID-over-GATT driver.
+			if (rd->outgoing && event->role == 0)
+				_SpawnHogpWorker(rd);
 		}
 
 		reply.what = BT_MSG_CONN_COMPLETED;

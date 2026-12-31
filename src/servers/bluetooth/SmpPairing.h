@@ -50,6 +50,11 @@ public:
 									uint8 localAddressType);
 								~SmpPairing();
 
+			void				Abort();
+									// makes every running and future
+									// procedure fail with B_CANCELED,
+									// promptly; permanent - the owner calls
+									// it right before tearing down
 			status_t			PairAndEncrypt(const bdaddr_t& peer,
 									uint8 peerAddressType);
 									// over CID 0x0006 on the open LE link
@@ -105,6 +110,7 @@ private:
 			uint16				fWaitHandle;
 			uint8				fEncryptionStatus;
 			bool				fEncryptionEnabled;
+			int32				fAborted;
 };
 
 

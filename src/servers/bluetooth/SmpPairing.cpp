@@ -36,6 +36,8 @@
 
 static const uint16 kSmpChannel = 0x0006;
 static const bigtime_t kSmpTimeout = 30000000;	// one procedure, 3.4
+static const bigtime_t kAbortPollInterval = 250000;
+	// how long a receive blocks before Abort() is looked at again
 
 // Commands, 3.3
 enum {
@@ -221,7 +223,8 @@ SmpPairing::SmpPairing(BondStore* bonds, SmpDelegate* delegate,
 	fEventLock("smp events"),
 	fWaitHandle(kInvalidHandle),
 	fEncryptionStatus(BT_OK),
-	fEncryptionEnabled(false)
+	fEncryptionEnabled(false),
+	fAborted(0)
 {
 	fEncryptionSem = create_sem(0, "smp encryption change");
 }
@@ -233,10 +236,24 @@ SmpPairing::~SmpPairing()
 }
 
 
+/*!	Makes every running and future procedure fail with B_CANCELED: the
+	receive loops poll the flag, the encryption waiter is woken up into it.
+	There is no way back - the owner calls it right before tearing down.
+*/
+void
+SmpPairing::Abort()
+{
+	atomic_set(&fAborted, 1);
+	release_sem(fEncryptionSem);
+}
+
+
 status_t
 SmpPairing::PairAndEncrypt(const bdaddr_t& peer, uint8 peerAddressType)
 {
 	BAutolock procedure(fProcedureLock);
+	if (atomic_get(&fAborted) != 0)
+		return B_CANCELED;
 
 	uint16 handle;
 	status_t status = fDelegate->LeConnectionOf(peer, handle);
@@ -278,6 +295,8 @@ status_t
 SmpPairing::EncryptFromBond(const bdaddr_t& peer)
 {
 	BAutolock procedure(fProcedureLock);
+	if (atomic_get(&fAborted) != 0)
+		return B_CANCELED;
 
 	linkkey_t key;
 	uint16 ediv;
@@ -571,9 +590,14 @@ SmpPairing::_ReadPdu(int smpSocket, bigtime_t deadline, void* buffer,
 	size_t bufferSize, ssize_t& _size)
 {
 	while (true) {
+		if (atomic_get(&fAborted) != 0)
+			return B_CANCELED;
 		bigtime_t remaining = deadline - system_time();
 		if (remaining <= 0)
 			return B_TIMED_OUT;
+		// in short slices, so that Abort() does not wait out the timeout
+		if (remaining > kAbortPollInterval)
+			remaining = kAbortPollInterval;
 		timeval timeout;
 		timeout.tv_sec = remaining / 1000000;
 		timeout.tv_usec = remaining % 1000000;
@@ -582,8 +606,11 @@ SmpPairing::_ReadPdu(int smpSocket, bigtime_t deadline, void* buffer,
 
 		ssize_t size = recv(smpSocket, buffer, bufferSize, 0);
 		if (size < 0) {
-			return errno == EWOULDBLOCK || errno == EAGAIN
-				? B_TIMED_OUT : errno;
+			if (errno == EWOULDBLOCK || errno == EAGAIN
+				|| errno == ETIMEDOUT || errno == B_INTERRUPTED) {
+				continue;
+			}
+			return errno;
 		}
 		if (size == 0)
 			return ECONNRESET;
@@ -641,6 +668,10 @@ SmpPairing::_StartEncryption(uint16 handle, uint64 rand, uint16 ediv,
 		while (acquire_sem_etc(fEncryptionSem, 1, B_RELATIVE_TIMEOUT, 0)
 				== B_OK)
 			;	// a change nobody waited for anymore
+		// the drain can have eaten the one token Abort() releases: look at
+		// the flag before issuing anything (and again every slice below)
+		if (atomic_get(&fAborted) != 0)
+			return B_CANCELED;
 		fWaitHandle = handle;
 		fEncryptionStatus = BT_OK;
 		fEncryptionEnabled = false;
@@ -658,10 +689,29 @@ SmpPairing::_StartEncryption(uint16 handle, uint64 rand, uint16 ediv,
 	if (status != B_OK)
 		return status;
 
-	status = acquire_sem_etc(fEncryptionSem, 1, B_ABSOLUTE_TIMEOUT, deadline);
+	// in short slices, like the socket reads: an unbreakable wait here
+	// would hold the procedure lock against the teardown for the whole
+	// deadline when the Encryption Change never comes
+	do {
+		if (atomic_get(&fAborted) != 0) {
+			status = B_CANCELED;
+			break;
+		}
+		bigtime_t remaining = deadline - system_time();
+		if (remaining <= 0) {
+			status = B_TIMED_OUT;
+			break;
+		}
+		if (remaining > kAbortPollInterval)
+			remaining = kAbortPollInterval;
+		status = acquire_sem_etc(fEncryptionSem, 1, B_RELATIVE_TIMEOUT,
+			remaining);
+	} while (status == B_TIMED_OUT || status == B_INTERRUPTED);
 
 	BAutolock locker(fEventLock);
 	fWaitHandle = kInvalidHandle;
+	if (atomic_get(&fAborted) != 0)
+		return B_CANCELED;
 	if (status != B_OK)
 		return B_TIMED_OUT;
 	if (fEncryptionStatus != BT_OK || !fEncryptionEnabled) {

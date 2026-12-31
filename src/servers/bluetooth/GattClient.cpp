@@ -47,6 +47,8 @@ static const size_t kMaxLongValue = 8192;
 static const bigtime_t kAttTransactionTimeout = 30 * 1000000LL;
 	// Part F 3.3.3: a transaction times out after 30 seconds, and the
 	// bearer must not be used afterwards
+static const bigtime_t kAbortPollInterval = 250000;
+	// how long a receive blocks before the abort flag is looked at again
 
 
 struct GattClient::Registration {
@@ -100,6 +102,7 @@ GattClient::GattClient(const bdaddr_t& peer)
 	fMtu(kAttDefaultMtu),
 	fDead(false),
 	fLastAttError(0),
+	fAbortFlag(NULL),
 	fRegistrations(8)
 {
 }
@@ -526,13 +529,26 @@ GattClient::_ReadPdu(uint8* buffer, size_t* length, bigtime_t deadline)
 		return ENOTCONN;
 
 	while (true) {
-		timeval timeout = { 0, 0 };
+		if (fAbortFlag != NULL && atomic_get(fAbortFlag) != 0) {
+			fDead = true;
+			return B_CANCELED;
+		}
+		bigtime_t slice = 0;
 		if (deadline != 0) {
-			bigtime_t left = deadline - system_time();
-			if (left <= 0)
+			slice = deadline - system_time();
+			if (slice <= 0)
 				return B_TIMED_OUT;
-			timeout.tv_sec = left / 1000000;
-			timeout.tv_usec = left % 1000000;
+		}
+		// with an abort flag, in short slices, so that it is seen while
+		// blocked (also by ServeNotifications(), which has no deadline)
+		if (fAbortFlag != NULL
+			&& (slice == 0 || slice > kAbortPollInterval)) {
+			slice = kAbortPollInterval;
+		}
+		timeval timeout = { 0, 0 };
+		if (slice != 0) {
+			timeout.tv_sec = slice / 1000000;
+			timeout.tv_usec = slice % 1000000;
 		}
 		if (setsockopt(fSocket, SOL_SOCKET, SO_RCVTIMEO, &timeout,
 				sizeof(timeout)) < 0) {
@@ -546,13 +562,9 @@ GattClient::_ReadPdu(uint8* buffer, size_t* length, bigtime_t deadline)
 		}
 		if (received < 0) {
 			if (errno == B_WOULD_BLOCK || errno == EAGAIN
-				|| errno == ETIMEDOUT) {
-				if (deadline != 0)
-					return B_TIMED_OUT;
+				|| errno == ETIMEDOUT || errno == B_INTERRUPTED) {
 				continue;
 			}
-			if (errno == B_INTERRUPTED)
-				continue;
 			fDead = true;
 			return errno;
 		}

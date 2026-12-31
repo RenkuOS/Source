@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src servers bluetooth ;
 
-UsePrivateHeaders shared bluetooth net ;
+UsePrivateHeaders shared bluetooth drivers net ;
 
 AddResources bluetooth_server : bluetooth_server.rdef ;
 
@@ -27,6 +27,7 @@ Application bluetooth_server
 	GattClient.cpp
 	HCIControllerAccessor.cpp
 	HCITransportAccessor.cpp
+	HogpDriver.cpp
 	KeyVault.cpp
 	LocalDeviceHandler.cpp
 	LocalDeviceImpl.cpp

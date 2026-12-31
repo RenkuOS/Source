@@ -5,6 +5,7 @@
 #ifndef _LOCALDEVICE_IMPL_H_
 #define _LOCALDEVICE_IMPL_H_
 
+#include <Locker.h>
 #include <String.h>
 #include <string.h>
 
@@ -45,7 +46,8 @@ struct ServerRemoteDevice
 							conn_state(RemoteDevice::DISCONNECTED),
 							outgoing(false),
 							services_running(0),
-							peer_io_capability(kUnknownIOCapability)
+							peer_io_capability(kUnknownIOCapability),
+							hogp_running(0)
 						{
 							memset(&bdaddr, 0, sizeof(bdaddr));
 							memset(classOfDevice, 0, sizeof(classOfDevice));
@@ -76,6 +78,9 @@ struct ServerRemoteDevice
 		// a services thread reads the records of the device now
 	uint8				peer_io_capability;
 		// told in its IO capability response, while pairing
+	int32				hogp_running;
+		// a HID-over-GATT worker drives the device now (set and cleared
+		// atomically: the worker runs on a thread of its own)
 };
 
 // no link uses it: the handles go up to 0x0eff
@@ -84,6 +89,9 @@ static const uint16 kInvalidHandle = 0xffff;
 typedef BObjectList<ServerRemoteDevice> RemoteDevicesList;
 
 static const uint32 kMsgResetComplete = 'rsCm';
+
+// a HID-over-GATT worker gave up on its device
+static const uint32 kMsgHogpFailed = 'hgFl';
 
 // an LE Create Connection that got no LE Connection Complete in time
 static const uint32 kMsgLEConnectTimeout = 'leCt';
@@ -115,6 +123,7 @@ public:
 	void CreateConnection(BMessage* message);
 	void LECreateConnection(BMessage* message);
 	void LEConnectTimedOut(BMessage* message);
+	void HogpFailed(BMessage* message);
 	void CancelConnection(BMessage* message);
 	void Disconnect(BMessage* message);
 	void DisconnectAll();
@@ -155,6 +164,14 @@ public:
 private:
 
 	RemoteDevicesList	fRemoteDevicesList;
+	BLocker				fRemoteDevicesLock;
+		// guards the array of fRemoteDevicesList: the HOGP/SMP workers
+		// look devices up from threads of their own while the app looper
+		// and the event thread add and remove entries. Taken innermost -
+		// after BluetoothServer::fDevicesLock when both are held - and
+		// never across IssueCommand(), a socket operation or anything
+		// else that blocks. The ServerRemoteDevice objects are never
+		// freed, so a pointer found under the lock outlives it.
 	bool				fDiscoverable;
 	int32				fResetPending;
 	bool				fLEScanActive;
@@ -179,12 +196,20 @@ private:
 		// a timed-out attempt stays pending until its cancel's completion
 		// (status 0x02) arrives
 
+	int32				fRunningWorkers;
+	int32				fWorkersAborted;
+		// how many HOGP workers run on threads of their own, and the flag
+		// that calls them back: they hold raw pointers to fSmpPairing and,
+		// through it, to this object, so the destructor cancels them and
+		// waits for the count to drop before tearing anything down
+
 	void SaveRemoteDevices();
 	void _WriteClassOfDevice();
 	void LoadRemoteDevices();
 
 	void _LinkUp(ServerRemoteDevice* rd, uint16 handle);
 	void _LinkDown(ServerRemoteDevice* rd);
+	void _SpawnHogpWorker(ServerRemoteDevice* rd);
 
 	void HandleUnexpectedEvent(struct hci_event_header* event);
 	void HandleExpectedRequest(struct hci_event_header* event,
