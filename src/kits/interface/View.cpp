@@ -1940,6 +1940,7 @@ BView::PushState()
 	fState->scale = 1.0f;
 	fState->origin.Set(0, 0);
 	fState->transform.Reset();
+	fState->clipping_region_used = false;
 }
 
 
@@ -3152,6 +3153,14 @@ void
 BView::ConstrainClippingRegion(BRegion* region)
 {
 	if (_CheckOwnerLockAndSwitchCurrent()) {
+		// A new app_server needs it. While recording, it only goes into the
+		// picture.
+		if (fCurrentPicture == NULL) {
+			fState->clipping_region_used = region != NULL;
+			if (region != NULL)
+				fState->clipping_region = *region;
+		}
+
 		fOwner->fLink->StartMessage(AS_VIEW_SET_CLIP_REGION);
 
 		fOwner->fLink->Attach<bool>(region != NULL);
