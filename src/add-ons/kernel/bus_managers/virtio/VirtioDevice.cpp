@@ -192,6 +192,15 @@ VirtioDevice::WriteDeviceConfig(uint8 offset, const void* buffer,
 
 
 status_t
+VirtioDevice::GetSharedMemory(uint8 id, phys_addr_t* _address, uint64* _size)
+{
+	if (fController->get_shared_memory == NULL)
+		return B_UNSUPPORTED;
+	return fController->get_shared_memory(fCookie, id, _address, _size);
+}
+
+
+status_t
 VirtioDevice::AllocateQueues(size_t count, virtio_queue *queues,
 	uint16 *requestedSizes)
 {

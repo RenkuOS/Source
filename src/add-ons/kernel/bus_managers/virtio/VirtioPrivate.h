@@ -55,6 +55,8 @@ public:
 									size_t bufferSize);
 			status_t			WriteDeviceConfig(uint8 offset,
 									const void* buffer, size_t bufferSize);
+			status_t			GetSharedMemory(uint8 id,
+									phys_addr_t* _address, uint64* _size);
 
 			status_t			AllocateQueues(size_t count,
 									virtio_queue *queues,

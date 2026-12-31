@@ -99,6 +99,10 @@ typedef struct {
 	status_t (*setup_interrupt)(void* cookie, uint16 queueCount);
 	status_t (*free_interrupt)(void* cookie);
 	void	(*notify_queue)(void* cookie, uint16 queue);
+
+	// optional, may be NULL
+	status_t (*get_shared_memory)(void* cookie, uint8 id,
+		phys_addr_t* _address, uint64* _size);
 } virtio_sim_interface;
 
 
@@ -146,6 +150,10 @@ typedef struct {
 
 	bool (*queue_dequeue)(virtio_queue queue, void** _cookie,
 		uint32* _usedLength);
+
+	// finds the shared memory region with the given (device specific) ID
+	status_t (*get_shared_memory)(virtio_device cookie, uint8 id,
+		phys_addr_t* _address, uint64* _size);
 
 } virtio_device_interface;
 

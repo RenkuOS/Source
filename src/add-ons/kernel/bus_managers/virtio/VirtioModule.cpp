@@ -97,6 +97,16 @@ virtio_write_device_config(void* _device, uint8 offset,
 
 
 status_t
+virtio_get_shared_memory(virtio_device _device, uint8 id,
+	phys_addr_t* _address, uint64* _size)
+{
+	CALLED();
+	VirtioDevice *device = (VirtioDevice *)_device;
+	return device->GetSharedMemory(id, _address, _size);
+}
+
+
+status_t
 virtio_alloc_queues(virtio_device _device, size_t count, virtio_queue *queues,
 	uint16 *requestedSizes)
 {
@@ -300,7 +310,8 @@ virtio_device_interface virtio_device_module = {
 	virtio_queue_is_full,
 	virtio_queue_is_empty,
 	virtio_queue_size,
-	virtio_queue_dequeue
+	virtio_queue_dequeue,
+	virtio_get_shared_memory
 };
 
 virtio_for_controller_interface virtio_for_controller_module = {
