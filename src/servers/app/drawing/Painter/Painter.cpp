@@ -56,6 +56,7 @@
 #include "BitmapPainter.h"
 #include "DrawingMode.h"
 #include "GlobalSubpixelSettings.h"
+#include "LinearGradientSpan.h"
 #include "PatternHandler.h"
 #include "RenderingBuffer.h"
 #include "ServerBitmap.h"
@@ -1163,7 +1164,8 @@ void
 Painter::FillRectVerticalGradient(BRect r,
 	const BGradientLinear& gradient) const
 {
-	if (!fValidClipping)
+	// Without color stops, there is nothing to draw.
+	if (!fValidClipping || gradient.CountColorStops() == 0)
 		return;
 
 	// Make sure the color array is no larger than the screen height.
@@ -2156,12 +2158,34 @@ Painter::_FillPath(VertexSource& path, const BGradient& gradient)
 }
 
 
+/*!	The same as agg::gradient_radial_focus with its default values, which has
+	its focus at the center. There, all that remains of its equation is the
+	distance from the center.
+*/
+struct gradient_centered_focus {
+	int calculate(int x, int y, int d) const
+	{
+		const double square = (double)x * x + (double)y * y;
+		// Farther away, the result may differ by 1, and span_gradient overflows.
+		if (square < (double)(1LL << 46))
+			return agg::iround(sqrt(square));
+		return fFar.calculate(x, y, d);
+	}
+
+	agg::gradient_radial_focus	fFar;
+};
+
+
 // _FillPath
 template<class VertexSource>
 BRect
 Painter::_RasterizePath(VertexSource& path, const BGradient& gradient)
 {
 	GTRACE("Painter::_RasterizePath\n");
+
+	// Without color stops, there is nothing to draw.
+	if (gradient.CountColorStops() == 0)
+		return BRect(0, 0, -1, -1);
 
 	agg::trans_affine gradientTransform;
 
@@ -2194,7 +2218,7 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient)
 			GTRACE(("Painter::_FillPathGradient> type == TYPE_RADIAL_FOCUS\n"));
 			const BGradientRadialFocus& radialGradient
 				= (const BGradientRadialFocus&) gradient;
-			agg::gradient_radial_focus gradientFunction;
+			gradient_centered_focus gradientFunction;
 			_CalcRadialGradientTransform(radialGradient.Center(),
 				gradientTransform);
 			_RasterizePath(path, gradient, gradientFunction, gradientTransform,
@@ -2277,16 +2301,15 @@ Painter::_MakeGradient(const BGradient& gradient, int32 colorCount,
 		+ arrayOffset;
 	if (index > arraySize)
 		index = arraySize;
-	// Make sure we fill the entire array in case the gradient is outside.
-	if (index > 0) {
-		uint8* c = (uint8*)&colors[0];
-		for (int32 i = 0; i < index; i++) {
-			c[0] = from->color.blue;
-			c[1] = from->color.green;
-			c[2] = from->color.red;
-			c[3] = from->color.alpha;
-			c += 4;
-		}
+	// Make sure we fill the entire array in case the gradient is outside, or an
+	// offset is not a number.
+	uint8* c = (uint8*)&colors[0];
+	for (int32 i = 0; i < arraySize; i++) {
+		c[0] = from->color.blue;
+		c[1] = from->color.green;
+		c[2] = from->color.red;
+		c[3] = from->color.alpha;
+		c += 4;
 	}
 
 	// interpolate "from" to "to"
@@ -2362,7 +2385,8 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 	if (stopCount == 0)
 		return;
 
-	// The stops don't have to cover the whole array, make sure we fill it.
+	// The stops don't have to cover the whole array, make sure we fill it. If
+	// they are all at one offset, the last one is used from there on.
 	const BGradient::ColorStop* first = gradient.ColorStopAtFast(0);
 	const BGradient::ColorStop* last = gradient.ColorStopAtFast(stopCount - 1);
 	agg::rgba8 firstColor(first->color.red, first->color.green,
@@ -2371,12 +2395,10 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 		last->color.blue, last->color.alpha);
 	// The offsets come from the client and are not checked anywhere else.
 	const int arraySize = (int)array.size();
-	for (int j = 0; j < clamp_gradient_offset(first->offset, arraySize); j++)
-		array[j] = firstColor;
-	for (int j = clamp_gradient_offset(last->offset, arraySize) + 1;
-			j < arraySize; j++) {
-		array[j] = lastColor;
-	}
+	const int firstIndex = clamp_gradient_offset(first->offset, arraySize);
+	const int lastIndex = clamp_gradient_offset(last->offset, arraySize);
+	for (int j = 0; j < arraySize; j++)
+		array[j] = j < firstIndex && j <= lastIndex ? firstColor : lastColor;
 
 	for (int i = 0; i < stopCount - 1; i++) {
 		BGradient::ColorStop* from = gradient.ColorStopAtFast(i);
@@ -2404,7 +2426,25 @@ Painter::_MakeGradient(Array& array, const BGradient& gradient) const
 			}
 		}
 	}
+
+	// With several stops at the last offset, the segment before them ended
+	// with the color of the first one.
+	array[lastIndex] = lastColor;
 }
+
+
+//! The span generator of _RasterizePath() for a gradient function.
+template<typename GradientFunction, class ColorArray>
+struct gradient_span {
+	typedef agg::span_gradient<agg::rgba8, agg::span_interpolator_linear<>,
+		GradientFunction, ColorArray> type;
+};
+
+
+template<class ColorArray>
+struct gradient_span<agg::gradient_x, ColorArray> {
+	typedef LinearGradientSpan<agg::rgba8, ColorArray> type;
+};
 
 
 template<class VertexSource, typename GradientFunction>
@@ -2418,8 +2458,8 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient,
 	typedef agg::span_interpolator_linear<> interpolator_type;
 	typedef agg::pod_auto_array<agg::rgba8, 256> color_array_type;
 	typedef agg::span_allocator<agg::rgba8> span_allocator_type;
-	typedef agg::span_gradient<agg::rgba8, interpolator_type,
-				GradientFunction, color_array_type> span_gradient_type;
+	typedef typename gradient_span<GradientFunction, color_array_type>::type
+				span_gradient_type;
 	typedef agg::renderer_scanline_aa<renderer_base, span_allocator_type,
 				span_gradient_type> renderer_gradient_type;
 

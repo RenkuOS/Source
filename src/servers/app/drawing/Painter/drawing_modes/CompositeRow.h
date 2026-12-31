@@ -199,6 +199,50 @@ composite_row(uint8* dst, const uint8* src, int32 count)
 }
 
 
+//! The B_RGBA32 pixel of an agg::rgba8.
+static inline uint32
+composite_source_pixel(const agg::rgba8& color)
+{
+	const uint32 rgba = *(const uint32*)&color;
+	return (rgba & 0xff00ff00) | ((rgba & 0xff) << 16) | ((rgba >> 16) & 0xff);
+}
+
+
+/*!	Composites \a count colors over \a dst, with a cover for each. Runs of full
+	cover are done by composite_row().
+*/
+static inline void
+composite_color_row(uint8* dst, const agg::rgba8* colors, const uint8* covers,
+	int32 count)
+{
+	uint32 row[64];
+	while (count > 0) {
+		const int32 maxRun = min_c(count, 64);
+		int32 run = 0;
+		while (run + 8 <= maxRun
+			&& *(const uint64*)&covers[run] == ~(uint64)0) {
+			for (int32 i = 0; i < 8; i++)
+				row[run + i] = composite_source_pixel(colors[run + i]);
+			run += 8;
+		}
+		for (; run < maxRun && covers[run] == 255; run++)
+			row[run] = composite_source_pixel(colors[run]);
+		composite_row(dst, (const uint8*)row, run);
+
+		if (run == 0) {
+			const uint16 alpha = colors->a * *covers;
+			if (alpha != 0)
+				BLEND_COMPOSITE16(dst, colors->r, colors->g, colors->b, alpha);
+			run = 1;
+		}
+		dst += run * 4;
+		colors += run;
+		covers += run;
+		count -= run;
+	}
+}
+
+
 /*!	BLEND_COMPOSITE(dst, r, g, b, alpha) for \a count pixels, as
 	blend_hline_alpha_pc_solid() does at partial alpha.
 */
