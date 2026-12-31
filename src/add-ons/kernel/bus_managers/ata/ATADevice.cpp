@@ -17,6 +17,8 @@ ATADevice::ATADevice(ATAChannel *channel, uint8 index)
 	fUseDMA(channel->UseDMA()),
 	fDMAMode(0),
 	fDMAFailures(0),
+	fMediaStatusCommand(ATA_COMMAND_GET_MEDIA_STATUS),
+	fMediaStatusCommandKnown(false),
 	fTotalSectors(0),
 	fBlockSize(512),
 	fPhysicalBlockSize(512),
@@ -40,7 +42,7 @@ ATADevice::TestUnitReady(ATARequest *request)
 	TRACE_FUNCTION("%p\n", request);
 
 	fRegisterMask = 0;
-	fTaskFile.write.command = ATA_COMMAND_GET_MEDIA_STATUS;
+	fTaskFile.write.command = fMediaStatusCommand;
 
 	request->SetTimeout(15 * 1000 * 1000);
 	status_t result = fChannel->SendRequest(request, ATA_DEVICE_READY_REQUIRED);
@@ -49,9 +51,30 @@ ATADevice::TestUnitReady(ATARequest *request)
 		return result;
 	}
 
-	return fChannel->FinishRequest(request, ATA_WAIT_FINISH
+	result = fChannel->FinishRequest(request, ATA_WAIT_FINISH
 		| ATA_DEVICE_READY_REQUIRED, ATA_ERROR_NO_MEDIA | ATA_ERROR_ABORTED
 		| ATA_ERROR_MEDIA_CHANGE_REQUESTED | ATA_ERROR_MEDIUM_CHANGED);
+
+	if (fMediaStatusCommandKnown)
+		return result;
+
+	if (result == B_OK) {
+		fMediaStatusCommandKnown = true;
+		return B_OK;
+	}
+
+	// A CompactFlash card may not know the command, and is its own medium then:
+	// only check that it is there from now on.
+	if (fInfoBlock.compact_flash_assoc_supported && request->HasSense()
+		&& (fTaskFile.read.status & ATA_STATUS_DEVICE_FAULT) == 0
+		&& fTaskFile.read.error == ATA_ERROR_ABORTED) {
+		fMediaStatusCommand = ATA_COMMAND_CHECK_POWER_MODE;
+		fMediaStatusCommandKnown = true;
+		request->ClearSense();
+		return TestUnitReady(request);
+	}
+
+	return result;
 }
 
 
