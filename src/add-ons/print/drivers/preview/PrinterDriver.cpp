@@ -186,5 +186,6 @@ PrinterDriver::GetDefaultSettings()
 	msg->AddInt32("orientation", 0);
 	msg->AddInt32("xres", 300);
 	msg->AddInt32("yres", 300);
+	msg->AddFloat("scale", 100);
 	return msg;
 }
