@@ -344,13 +344,7 @@ Brcmf::Brcmf(SdioHost* host)
 	:
 	fHost(host),
 	fWindow(0xffffffff),
-	fChip(0),
-	fChipRev(0),
-	fCoreCount(0),
-	fRamBase(0),
-	fRamSize(0),
-	fCcCaps(0),
-	fCcCapsExt(0),
+	fChip(this),
 	fSdioCoreBase(0),
 	fBounce(NULL),
 	fTxBuffer(NULL),
@@ -658,8 +652,22 @@ Brcmf::_SdioInit()
 // #pragma mark - chip
 
 
+BrcmfChip::BrcmfChip(BrcmfBackplane* backplane)
+	:
+	fBackplane(backplane),
+	fChip(0),
+	fChipRev(0),
+	fCoreCount(0),
+	fRamBase(0),
+	fRamSize(0),
+	fCcCaps(0),
+	fCcCapsExt(0)
+{
+}
+
+
 brcmf_core*
-Brcmf::_Core(uint16 id, int index)
+BrcmfChip::Core(uint16 id, int index)
 {
 	for (int32 i = 0; i < fCoreCount; i++) {
 		if (fCores[i].id == id && index-- == 0)
@@ -670,11 +678,11 @@ Brcmf::_Core(uint16 id, int index)
 
 
 brcmf_core*
-Brcmf::_Pmu()
+BrcmfChip::Pmu()
 {
-	brcmf_core* cc = _Core(CORE_CHIPCOMMON);
+	brcmf_core* cc = Core(CORE_CHIPCOMMON);
 	if (cc != NULL && cc->rev >= 35 && (fCcCapsExt & CAPS_EXT_AOB) != 0) {
-		brcmf_core* pmu = _Core(CORE_PMU);
+		brcmf_core* pmu = Core(CORE_PMU);
 		if (pmu != NULL)
 			return pmu;
 	}
@@ -683,7 +691,7 @@ Brcmf::_Pmu()
 
 
 bool
-Brcmf::_CoreIsUp(brcmf_core* core)
+BrcmfChip::_CoreIsUp(brcmf_core* core)
 {
 	uint32 ioctl = _Read4(core->wrap + AGENT_IOCTL);
 	uint32 reset = _Read4(core->wrap + AGENT_RESET_CTL);
@@ -693,7 +701,7 @@ Brcmf::_CoreIsUp(brcmf_core* core)
 
 
 void
-Brcmf::_CoreDisable(brcmf_core* core, uint32 prereset, uint32 reset)
+BrcmfChip::_CoreDisable(brcmf_core* core, uint32 prereset, uint32 reset)
 {
 	uint32 value = _Read4(core->wrap + AGENT_RESET_CTL);
 	if ((value & RESET_CTL_RESET) == 0) {
@@ -718,7 +726,7 @@ Brcmf::_CoreDisable(brcmf_core* core, uint32 prereset, uint32 reset)
 
 
 void
-Brcmf::_CoreReset(brcmf_core* core, uint32 prereset, uint32 reset,
+BrcmfChip::_CoreReset(brcmf_core* core, uint32 prereset, uint32 reset,
 	uint32 postreset)
 {
 	_CoreDisable(core, prereset, reset);
@@ -739,7 +747,7 @@ Brcmf::_CoreReset(brcmf_core* core, uint32 prereset, uint32 reset,
 
 
 bool
-Brcmf::_EromGetRegAddress(uint32& erom, uint32& base, uint32& wrap)
+BrcmfChip::_EromGetRegAddress(uint32& erom, uint32& base, uint32& wrap)
 {
 	base = 0;
 	wrap = 0;
@@ -796,7 +804,7 @@ Brcmf::_EromGetRegAddress(uint32& erom, uint32& base, uint32& wrap)
 
 
 void
-Brcmf::_EromScan()
+BrcmfChip::_EromScan()
 {
 	uint32 erom = _Read4(CHIP_BASE + CHIP_REG_EROMPTR);
 	uint32 type = 0;
@@ -844,33 +852,33 @@ Brcmf::_EromScan()
 
 
 void
-Brcmf::_SetPassive()
+BrcmfChip::SetPassive()
 {
-	brcmf_core* core = _Core(CORE_ARM_CR4);
+	brcmf_core* core = Core(CORE_ARM_CR4);
 	if (core == NULL)
-		core = _Core(CORE_ARM_CA7);
+		core = Core(CORE_ARM_CA7);
 	if (core != NULL) {
 		uint32 value = _Read4(core->wrap + AGENT_IOCTL);
 		_CoreReset(core, value & IOCTL_CR4_CPUHALT, IOCTL_CR4_CPUHALT,
 			IOCTL_CR4_CPUHALT);
 
 		brcmf_core* d11;
-		for (int i = 0; (d11 = _Core(CORE_80211, i)) != NULL; i++) {
+		for (int i = 0; (d11 = Core(CORE_80211, i)) != NULL; i++) {
 			_CoreDisable(d11, IOCTL_D11_PHYRESET | IOCTL_D11_PHYCLOCKEN,
 				IOCTL_D11_PHYCLOCKEN);
 		}
 		return;
 	}
 
-	core = _Core(CORE_ARM_CM3);
+	core = Core(CORE_ARM_CM3);
 	if (core != NULL) {
 		_CoreDisable(core, 0, 0);
-		brcmf_core* d11 = _Core(CORE_80211);
+		brcmf_core* d11 = Core(CORE_80211);
 		if (d11 != NULL) {
 			_CoreReset(d11, IOCTL_D11_PHYRESET | IOCTL_D11_PHYCLOCKEN,
 				IOCTL_D11_PHYCLOCKEN, IOCTL_D11_PHYCLOCKEN);
 		}
-		brcmf_core* ram = _Core(CORE_INTERNAL_MEM);
+		brcmf_core* ram = Core(CORE_INTERNAL_MEM);
 		if (ram != NULL) {
 			_CoreReset(ram, 0, 0, 0);
 			if (fChip == 43430) {
@@ -883,28 +891,23 @@ Brcmf::_SetPassive()
 
 
 status_t
-Brcmf::_SetActive(uint32 resetVector)
+BrcmfChip::SetActive(uint32 resetVector)
 {
-	brcmf_core* core = _Core(CORE_ARM_CR4);
+	brcmf_core* core = Core(CORE_ARM_CR4);
 	if (core == NULL)
-		core = _Core(CORE_ARM_CA7);
+		core = Core(CORE_ARM_CA7);
 	if (core != NULL) {
-		_DevWrite(SD_INTSTATUS, 0xffffffff);
-		if (resetVector != 0) {
-			uint8 vector[4];
-			put32(vector, resetVector);
-			_RamReadWrite(0, vector, 4, true);
-		}
+		fBackplane->WriteResetVector(resetVector);
 		_CoreReset(core, IOCTL_CR4_CPUHALT, 0, 0);
 		return B_OK;
 	}
 
-	core = _Core(CORE_ARM_CM3);
+	core = Core(CORE_ARM_CM3);
 	if (core != NULL) {
-		brcmf_core* ram = _Core(CORE_INTERNAL_MEM);
+		brcmf_core* ram = Core(CORE_INTERNAL_MEM);
 		if (ram == NULL || !_CoreIsUp(ram))
 			return B_ERROR;
-		_DevWrite(SD_INTSTATUS, 0xffffffff);
+		fBackplane->WriteResetVector(0);
 		_CoreReset(core, 0, 0, 0);
 		return B_OK;
 	}
@@ -914,29 +917,8 @@ Brcmf::_SetActive(uint32 resetVector)
 
 
 status_t
-Brcmf::_ChipAttach()
+BrcmfChip::Attach()
 {
-	// Request the ALP clock, needed for backplane access.
-	uint8 clockSet = CLK_ALP_AVAIL_REQ | CLK_FORCE_HW_CLKREQ_OFF;
-	_Write1(F1_CHIPCLKCSR, clockSet);
-	uint8 clock = _Read1(F1_CHIPCLKCSR);
-	if ((clock & ~(CLK_ALP_AVAIL | CLK_HT_AVAIL)) != clockSet) {
-		ERROR("ChipClkCSR: wrote %#x, read %#x\n", clockSet, clock);
-		return B_ERROR;
-	}
-	bigtime_t timeout = system_time() + 100000;
-	while ((clock & (CLK_ALP_AVAIL | CLK_HT_AVAIL)) == 0) {
-		if (system_time() > timeout) {
-			ERROR("timeout waiting for the ALP clock (%#x)\n", clock);
-			return B_TIMED_OUT;
-		}
-		spin(100);
-		clock = _Read1(F1_CHIPCLKCSR);
-	}
-	_Write1(F1_CHIPCLKCSR, CLK_FORCE_HW_CLKREQ_OFF | CLK_FORCE_ALP);
-	spin(65);
-	_Write1(F1_SDIOPULLUP, 0);
-
 	uint32 id = _Read4(CHIP_BASE + CHIP_REG_CHIPID);
 	fChip = id & 0xffff;
 	fChipRev = (id >> 16) & 0xf;
@@ -968,19 +950,17 @@ Brcmf::_ChipAttach()
 		return B_ERROR;
 	}
 
-	brcmf_core* sdio = _Core(CORE_SDIO_DEV);
-	brcmf_core* cc = _Core(CORE_CHIPCOMMON);
-	if (sdio == NULL || cc == NULL) {
-		ERROR("SDIO or chipcommon core not found\n");
+	brcmf_core* cc = Core(CORE_CHIPCOMMON);
+	if (cc == NULL) {
+		ERROR("chipcommon core not found\n");
 		return B_ERROR;
 	}
-	fSdioCoreBase = sdio->base;
 
-	_SetPassive();
+	SetPassive();
 
 	// RAM size
 	brcmf_core* core;
-	if ((core = _Core(CORE_ARM_CR4)) != NULL) {
+	if ((core = Core(CORE_ARM_CR4)) != NULL) {
 		uint32 cap = _Read4(core->base + CR4_CAP);
 		uint32 banks = (cap & 0xf) + ((cap >> 4) & 0xf);
 		uint32 size = 0;
@@ -1006,7 +986,7 @@ Brcmf::_ChipAttach()
 				ERROR("unknown RAM base for chip %#x\n", fChip);
 				return B_NOT_SUPPORTED;
 		}
-	} else if ((core = _Core(CORE_INTERNAL_MEM)) != NULL) {
+	} else if ((core = Core(CORE_INTERNAL_MEM)) != NULL) {
 		if (!_CoreIsUp(core))
 			_CoreReset(core, 0, 0, 0);
 		uint32 info = _Read4(core->base + SOCRAM_COREINFO);
@@ -1037,6 +1017,74 @@ Brcmf::_ChipAttach()
 }
 
 
+// #pragma mark - SDIO backplane for BrcmfChip (bus lock must be held)
+
+
+uint32
+Brcmf::Read4(uint32 address)
+{
+	return _Read4(address);
+}
+
+
+void
+Brcmf::Write4(uint32 address, uint32 value)
+{
+	_Write4(address, value);
+}
+
+
+void
+Brcmf::WriteResetVector(uint32 vector)
+{
+	_DevWrite(SD_INTSTATUS, 0xffffffff);
+	if (vector != 0) {
+		uint8 data[4];
+		put32(data, vector);
+		_RamReadWrite(0, data, 4, true);
+	}
+}
+
+
+status_t
+Brcmf::_ChipAttach()
+{
+	// Request the ALP clock, needed for backplane access.
+	uint8 clockSet = CLK_ALP_AVAIL_REQ | CLK_FORCE_HW_CLKREQ_OFF;
+	_Write1(F1_CHIPCLKCSR, clockSet);
+	uint8 clock = _Read1(F1_CHIPCLKCSR);
+	if ((clock & ~(CLK_ALP_AVAIL | CLK_HT_AVAIL)) != clockSet) {
+		ERROR("ChipClkCSR: wrote %#x, read %#x\n", clockSet, clock);
+		return B_ERROR;
+	}
+	bigtime_t timeout = system_time() + 100000;
+	while ((clock & (CLK_ALP_AVAIL | CLK_HT_AVAIL)) == 0) {
+		if (system_time() > timeout) {
+			ERROR("timeout waiting for the ALP clock (%#x)\n", clock);
+			return B_TIMED_OUT;
+		}
+		spin(100);
+		clock = _Read1(F1_CHIPCLKCSR);
+	}
+	_Write1(F1_CHIPCLKCSR, CLK_FORCE_HW_CLKREQ_OFF | CLK_FORCE_ALP);
+	spin(65);
+	_Write1(F1_SDIOPULLUP, 0);
+
+	status_t status = fChip.Attach();
+	if (status != B_OK)
+		return status;
+
+	brcmf_core* sdio = fChip.Core(CORE_SDIO_DEV);
+	if (sdio == NULL) {
+		ERROR("SDIO core not found\n");
+		return B_ERROR;
+	}
+	fSdioCoreBase = sdio->base;
+
+	return B_OK;
+}
+
+
 // #pragma mark - probe / start
 
 
@@ -1061,7 +1109,7 @@ Brcmf::Probe()
 	if (status != B_OK)
 		return status;
 
-	brcmf_core* sdio = _Core(CORE_SDIO_DEV);
+	brcmf_core* sdio = fChip.Core(CORE_SDIO_DEV);
 	if (sdio->rev >= 12) {
 		uint8 value = _Read1(F1_SLEEPCSR);
 		if ((value & SLEEPCSR_KSO) == 0)
@@ -1071,7 +1119,7 @@ Brcmf::Probe()
 	_Write1(CCCR_BRCM_CARDCTRL,
 		_Read1(CCCR_BRCM_CARDCTRL) | CARDCTRL_WLANRESET);
 
-	brcmf_core* pmu = _Pmu();
+	brcmf_core* pmu = fChip.Pmu();
 	if (pmu != NULL) {
 		_Write4(pmu->base + CHIP_REG_PMUCONTROL,
 			_Read4(pmu->base + CHIP_REG_PMUCONTROL) | (0x2 << 13));
@@ -1221,17 +1269,19 @@ Brcmf::_ConvertNvram(uint8* data, size_t size, uint8** _nvram,
 status_t
 Brcmf::_LoadFirmware()
 {
-	switch (fChip) {
+	switch (fChip.Chip()) {
 		case 0x4345:
-			strlcpy(fFirmwareBase, fChipRev == 9 ? "brcmfmac43456-sdio"
-				: "brcmfmac43455-sdio", sizeof(fFirmwareBase));
+			strlcpy(fFirmwareBase, fChip.ChipRev() == 9
+				? "brcmfmac43456-sdio" : "brcmfmac43455-sdio",
+				sizeof(fFirmwareBase));
 			break;
 		case 43430:
-			strlcpy(fFirmwareBase, fChipRev == 2 ? "brcmfmac43436-sdio"
-				: "brcmfmac43430-sdio", sizeof(fFirmwareBase));
+			strlcpy(fFirmwareBase, fChip.ChipRev() == 2
+				? "brcmfmac43436-sdio" : "brcmfmac43430-sdio",
+				sizeof(fFirmwareBase));
 			break;
 		default:
-			ERROR("no firmware known for chip %#x\n", fChip);
+			ERROR("no firmware known for chip %#x\n", fChip.Chip());
 			return B_NOT_SUPPORTED;
 	}
 
@@ -1271,7 +1321,8 @@ Brcmf::_LoadFirmware()
 	uint8* verify = NULL;
 	bigtime_t start = system_time();
 	if (status == B_OK) {
-		status = _RamReadWrite(fRamBase, firmware, firmwareSize, true);
+		status = _RamReadWrite(fChip.RamBase(), firmware, firmwareSize,
+			true);
 		if (status != B_OK)
 			ERROR("firmware upload failed: %s\n", strerror(status));
 	}
@@ -1281,7 +1332,8 @@ Brcmf::_LoadFirmware()
 			status = B_NO_MEMORY;
 	}
 	if (status == B_OK) {
-		status = _RamReadWrite(fRamBase, verify, firmwareSize, false);
+		status = _RamReadWrite(fChip.RamBase(), verify, firmwareSize,
+			false);
 		if (status == B_OK && memcmp(verify, firmware, firmwareSize) != 0) {
 			size_t offset = 0;
 			while (offset < firmwareSize && verify[offset] == firmware[offset])
@@ -1292,7 +1344,8 @@ Brcmf::_LoadFirmware()
 		}
 	}
 	if (status == B_OK) {
-		uint32 address = fRamBase + fRamSize - nvramLength;
+		uint32 address = fChip.RamBase() + fChip.RamSize()
+			- nvramLength;
 		status = _RamReadWrite(address, nvram, nvramLength, true);
 		if (status == B_OK) {
 			status = _RamReadWrite(address, verify, nvramLength, false);
@@ -1305,7 +1358,7 @@ Brcmf::_LoadFirmware()
 	if (status == B_OK) {
 		INFO("firmware uploaded in %" B_PRId64 " ms\n",
 			(system_time() - start) / 1000);
-		status = _SetActive(get32(firmware));
+		status = fChip.SetActive(get32(firmware));
 	}
 
 	free(verify);
