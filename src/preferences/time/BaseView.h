@@ -22,7 +22,7 @@ public:
 	virtual	void			 	Pulse();
 	virtual	void				AttachedToWindow();
 
-			void				ChangeTime(BMessage* message);
+			bool				ChangeTime(BMessage* message);
 
 private:
 			void				_SendNotices();

@@ -68,7 +68,8 @@ TTimeWindow::MessageReceived(BMessage* message)
 {
 	switch(message->what) {
 		case H_USER_CHANGE:
-			fBaseView->ChangeTime(message);
+			if (!fBaseView->ChangeTime(message))
+				fDateTimeView->ResetDate();
 			// To make sure no old time message is in the queue
 			_SendTimeChangeFinished();
 			_SetRevertStatus();

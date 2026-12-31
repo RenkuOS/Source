@@ -660,8 +660,19 @@ DateEdit::_CheckRange()
 		}
 
 		case B_DATE_ELEMENT_YEAR:
-			fDate.SetDate(value, fDate.Month(), fDate.Day());
+		{
+			// the system clock can't be set to an earlier date
+			if (value < 1970)
+				value = 1970;
+
+			// February 29 only exists in leap years
+			int32 day = fDate.Day();
+			fDate.SetDate(value, fDate.Month(), 1);
+			if (day > fDate.DaysInMonth())
+				day = fDate.DaysInMonth();
+			fDate.SetDate(value, fDate.Month(), day);
 			break;
+		}
 
 		default:
 			return;

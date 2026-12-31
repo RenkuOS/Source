@@ -38,6 +38,7 @@ public:
 	virtual	void 				MessageReceived(BMessage* message);
 
 			bool				CheckCanRevert();
+			void				ResetDate();
 
 private:
 			void 				_InitView();

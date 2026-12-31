@@ -141,6 +141,18 @@ DateTimeView::CheckCanRevert()
 }
 
 
+/*!	Shows the current date again, after a date was entered that the clock
+	can't be set to.
+*/
+void
+DateTimeView::ResetDate()
+{
+	BDate date = BDate::CurrentDate(B_LOCAL_TIME);
+	fDateEdit->SetDate(date.Year(), date.Month(), date.Day());
+	fCalendarView->SetDate(date);
+}
+
+
 void
 DateTimeView::_Revert()
 {
