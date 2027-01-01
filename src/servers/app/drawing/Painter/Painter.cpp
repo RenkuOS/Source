@@ -54,6 +54,7 @@
 
 #include "AlphaMask.h"
 #include "BitmapPainter.h"
+#include "ConicGradient.h"
 #include "DrawingMode.h"
 #include "GlobalSubpixelSettings.h"
 #include "LinearGradientSpan.h"
@@ -2218,9 +2219,15 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient)
 			GTRACE(("Painter::_FillPathGradient> type == TYPE_CONIC\n"));
 			const BGradientConic& conicGradient
 				= (const BGradientConic&) gradient;
-			agg::gradient_conic gradientFunction;
+			ConicGradient gradientFunction;
 			_CalcRadialGradientTransform(conicGradient.Center(),
 				gradientTransform);
+			// Turn the start of the gradient to the x axis.
+			gradientTransform *= agg::trans_affine_rotation(
+				agg::deg2rad(conicGradient.Angle()));
+			// Only the direction matters. Use the scale of the screen, as the
+			// gradient function gets positions rounded to 1/16.
+			gradientTransform *= agg::trans_affine_scaling(fTransform.scale());
 			_RasterizePath(path, gradient, gradientFunction, gradientTransform);
 			break;
 		}
