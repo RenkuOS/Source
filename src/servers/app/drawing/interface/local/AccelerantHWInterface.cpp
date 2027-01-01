@@ -1482,7 +1482,8 @@ status_t
 AccelerantHWInterface::GetOverlayRestrictions(const Overlay* overlay,
 	overlay_restrictions* restrictions)
 {
-	if (overlay == NULL || restrictions == NULL)
+	if (overlay == NULL || overlay->OverlayBuffer() == NULL
+		|| restrictions == NULL)
 		return B_BAD_VALUE;
 	if (fAccGetOverlayConstraints == NULL)
 		return B_NOT_SUPPORTED;

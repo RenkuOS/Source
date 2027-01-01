@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app overlay ;
+
+UsePrivateHeaders graphics interface ;
+UseHeaders [ FDirName $(HAIKU_TOP) src servers app ] ;
+UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
+
+SimpleTest overlay_test :
+	overlay_test.cpp
+	: be [ TargetLibsupc++ ]
+;

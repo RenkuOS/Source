@@ -212,11 +212,12 @@ void
 Overlay::TakeOverToken(Overlay* other)
 {
 	overlay_token token = other->OverlayToken();
-	if (token == NULL)
+	if (token == NULL || other == this)
 		return;
 
 	fOverlayToken = token;
-	//other->fOverlayToken = NULL;
+	other->fOverlayToken = NULL;
+		// or both would release it
 }
 
 
@@ -287,6 +288,10 @@ Overlay::SetColorSpace(uint32 colorSpace)
 void
 Overlay::Configure(const BRect& source, const BRect& destination)
 {
+	// There is no buffer if there was no memory for it in a new display mode.
+	if (fOverlayBuffer == NULL)
+		return;
+
 	if (fOverlayToken == NULL) {
 		fOverlayToken = fHWInterface.AcquireOverlayChannel();
 		if (fOverlayToken == NULL)
