@@ -310,7 +310,7 @@ RemoteDrawingEngine::CopyRect(BRect rect, int32 xOffset, int32 yOffset) const
 void
 RemoteDrawingEngine::InvertRect(BRect rect)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -363,14 +363,17 @@ RemoteDrawingEngine::DrawBitmap(ServerBitmap* bitmap, const BRect& _bitmapRect,
 		bitmapRect.bottom = actualBitmapRect.bottom;
 	}
 
+	// With a transformation, the client has to clip.
+	const bool transformed = !fScreenTransform.IsIdentity();
 	BRegion clippedRegion(viewRect);
-	clippedRegion.IntersectWith(&fClippingRegion);
+	if (!transformed)
+		clippedRegion.IntersectWith(&fClippingRegion);
 
 	int32 rectCount = clippedRegion.CountRects();
 	if (rectCount == 0)
 		return;
 
-	if (!repeat && (rectCount > 1
+	if (!repeat && !transformed && (rectCount > 1
 			|| (rectCount == 1 && clippedRegion.RectAt(0) != viewRect)
 			|| viewRect.Width() < bitmapRect.Width()
 			|| viewRect.Height() < bitmapRect.Height())) {
@@ -417,7 +420,7 @@ RemoteDrawingEngine::DrawArc(BRect rect, const float& angle, const float& span,
 	if (!filled)
 		bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -432,7 +435,7 @@ void
 RemoteDrawingEngine::DrawArc(BRect rect, const float& angle, const float& span,
 	bool filled, const BGradient& gradient)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -452,7 +455,7 @@ RemoteDrawingEngine::DrawBezier(BPoint* points, bool filled)
 	if (!filled)
 		bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -466,7 +469,7 @@ void
 RemoteDrawingEngine::DrawBezier(BPoint* points, bool filled, const BGradient& gradient)
 {
 	BRect bounds = _BuildBounds(points, 4);
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -484,7 +487,7 @@ RemoteDrawingEngine::DrawEllipse(BRect rect, bool filled)
 	if (!filled)
 		bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -497,7 +500,7 @@ RemoteDrawingEngine::DrawEllipse(BRect rect, bool filled)
 void
 RemoteDrawingEngine::DrawEllipse(BRect rect, bool filled, const BGradient& gradient)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -516,7 +519,7 @@ RemoteDrawingEngine::DrawPolygon(BPoint* pointList, int32 numPoints,
 	if (!filled)
 		clipBounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(clipBounds))
+	if (!_IsVisible(clipBounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -534,7 +537,7 @@ void
 RemoteDrawingEngine::DrawPolygon(BPoint* pointList, int32 numPoints,
 	BRect bounds, bool filled, bool closed, const BGradient& gradient)
 {
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -558,7 +561,7 @@ RemoteDrawingEngine::StrokePoint(const BPoint& point, const rgb_color& color)
 	BRect bounds(point, point);
 	bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -576,7 +579,7 @@ RemoteDrawingEngine::StrokeLine(const BPoint& start, const BPoint& end,
 	BPoint points[2] = { start, end };
 	BRect bounds = _BuildBounds(points, 2);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -593,7 +596,7 @@ RemoteDrawingEngine::StrokeRect(BRect rect, const rgb_color &color)
 	BRect bounds = rect;
 	bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -607,7 +610,7 @@ RemoteDrawingEngine::StrokeRect(BRect rect, const rgb_color &color)
 void
 RemoteDrawingEngine::FillRect(BRect rect, const rgb_color& color)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -637,7 +640,7 @@ RemoteDrawingEngine::StrokeRect(BRect rect)
 	BRect bounds = rect;
 	bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -653,7 +656,7 @@ RemoteDrawingEngine::StrokeRect(BRect rect, const BGradient& gradient)
 	BRect bounds = rect;
 	bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -667,7 +670,7 @@ RemoteDrawingEngine::StrokeRect(BRect rect, const BGradient& gradient)
 void
 RemoteDrawingEngine::FillRect(BRect rect)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -680,7 +683,7 @@ RemoteDrawingEngine::FillRect(BRect rect)
 void
 RemoteDrawingEngine::FillRect(BRect rect, const BGradient& gradient)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -695,7 +698,8 @@ void
 RemoteDrawingEngine::FillRegion(BRegion& region)
 {
 	BRegion clippedRegion = region;
-	clippedRegion.IntersectWith(&fClippingRegion);
+	if (fScreenTransform.IsIdentity())
+		clippedRegion.IntersectWith(&fClippingRegion);
 	if (clippedRegion.CountRects() == 0)
 		return;
 
@@ -711,7 +715,8 @@ void
 RemoteDrawingEngine::FillRegion(BRegion& region, const BGradient& gradient)
 {
 	BRegion clippedRegion = region;
-	clippedRegion.IntersectWith(&fClippingRegion);
+	if (fScreenTransform.IsIdentity())
+		clippedRegion.IntersectWith(&fClippingRegion);
 	if (clippedRegion.CountRects() == 0)
 		return;
 
@@ -732,7 +737,7 @@ RemoteDrawingEngine::DrawRoundRect(BRect rect, float xRadius, float yRadius,
 	if (!filled)
 		bounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -748,7 +753,7 @@ void
 RemoteDrawingEngine::DrawRoundRect(BRect rect, float xRadius, float yRadius,
 	bool filled, const BGradient& gradient)
 {
-	if (!fClippingRegion.Intersects(rect))
+	if (!_IsVisible(rect))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -770,7 +775,7 @@ RemoteDrawingEngine::DrawShape(const BRect& bounds, int32 opCount,
 	if (!filled)
 		clipBounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(clipBounds))
+	if (!_IsVisible(clipBounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -792,7 +797,7 @@ RemoteDrawingEngine::DrawShape(const BRect& bounds, int32 opCount,
 	bool filled, const BGradient& gradient, const BPoint& viewToScreenOffset,
 	float viewScale)
 {
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -817,7 +822,7 @@ RemoteDrawingEngine::DrawTriangle(BPoint* points, const BRect& bounds,
 	if (!filled)
 		clipBounds.InsetBy(fExtendWidth, fExtendWidth);
 
-	if (!fClippingRegion.Intersects(clipBounds))
+	if (!_IsVisible(clipBounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -832,7 +837,7 @@ void
 RemoteDrawingEngine::DrawTriangle(BPoint* points, const BRect& bounds,
 	bool filled, const BGradient& gradient)
 {
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -850,7 +855,7 @@ RemoteDrawingEngine::StrokeLine(const BPoint &start, const BPoint &end)
 	BPoint points[2] = { start, end };
 	BRect bounds = _BuildBounds(points, 2);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -866,7 +871,7 @@ RemoteDrawingEngine::StrokeLine(const BPoint &start, const BPoint &end, const BG
 	BPoint points[2] = { start, end };
 	BRect bounds = _BuildBounds(points, 2);
 
-	if (!fClippingRegion.Intersects(bounds))
+	if (!_IsVisible(bounds))
 		return;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
@@ -1103,6 +1108,19 @@ RemoteDrawingEngine::_DrawingEngineResult(void* cookie, RemoteMessage& message)
 
 	release_sem(engine->fResultNotify);
 	return true;
+}
+
+
+/*!	Returns whether drawing within \a bounds may be visible. They don't include
+	the transformation: with one, drawing may end up anywhere, and the client clips.
+*/
+bool
+RemoteDrawingEngine::_IsVisible(const BRect& bounds) const
+{
+	if (!fScreenTransform.IsIdentity())
+		return fClippingRegion.CountRects() > 0;
+
+	return fClippingRegion.Intersects(bounds);
 }
 
 

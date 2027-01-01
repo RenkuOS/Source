@@ -28,10 +28,12 @@
 #include <Application.h>
 #include <Bitmap.h>
 #include <Font.h>
+#include <GradientLinear.h>
 #include <NetEndpoint.h>
 #include <OS.h>
 #include <Picture.h>
 #include <Region.h>
+#include <Shape.h>
 #include <View.h>
 #include <Window.h>
 
@@ -65,6 +67,10 @@ struct State {
 static State sStates[64];
 static uint32 sScreen[kHeight][kWidth];
 static BPoint sFilledAt;
+static BRect sDrawnRect;
+	// of the last bitmap or region, without the transformation
+static int32 sDrawn;
+	// the number of shapes, bitmaps and regions
 static const sem_id sWelcome = create_sem(0, "welcome");
 static const sem_id sMarker = create_sem(0, "marker");
 
@@ -154,6 +160,9 @@ handle_message(uint16 code, const uint8* data)
 	}
 
 	State& state = sStates[next<uint32>(data) % 64];
+	if ((code >= RP_INVERT_RECT && code < RP_DRAW_STRING)
+		|| code >= RP_STROKE_ARC_GRADIENT)
+		sDrawn++;
 	switch (code) {
 		case RP_CREATE_STATE:
 			state = State();
@@ -180,7 +189,7 @@ handle_message(uint16 code, const uint8* data)
 		case RP_DRAW_BITMAP:
 		{
 			const BRect source = next<BRect>(data);
-			const BRect rect = next<BRect>(data);
+			const BRect rect = sDrawnRect = next<BRect>(data);
 			const uint32 options = next<uint32>(data);
 			const int32 width = next<int32>(data);
 			const int32 height = next<int32>(data);
@@ -205,6 +214,15 @@ handle_message(uint16 code, const uint8* data)
 					BRect(0, 0, width - 1, height - 1), rect, options);
 				data += length;
 			}
+			break;
+		}
+		case RP_FILL_REGION:
+		case RP_FILL_REGION_GRADIENT:
+		{
+			BRegion region;
+			for (int32 count = next<int32>(data); count > 0; count--)
+				region.Include(next<BRect>(data));
+			sDrawnRect = region.Frame();
 			break;
 		}
 		case RP_STROKE_RECT:
@@ -300,6 +318,117 @@ check_transform(BView* view, const char* name)
 }
 
 
+//!	Draws all kinds of shapes outside of the window, and returns how many.
+static int32
+draw_shapes(BView* view)
+{
+	const BRect rect(300, 300, 339, 339);
+	const BPoint center(320, 320);
+	BPoint points[] = { BPoint(300, 300), BPoint(339, 300), BPoint(339, 339),
+		BPoint(300, 339) };
+	BShape shape;
+	shape.MoveTo(points[0]);
+	shape.LineTo(points[1]);
+	shape.LineTo(points[2]);
+	shape.Close();
+	BGradientLinear gradient(points[0], points[2]);
+	gradient.AddColor(make_color(255, 0, 0), 0);
+	gradient.AddColor(make_color(0, 0, 255), 255);
+
+	view->InvertRect(rect);
+	view->StrokeArc(center, 15, 15, 0, 90);
+	view->FillArc(center, 15, 15, 0, 90);
+	view->FillArc(center, 15, 15, 0, 90, gradient);
+	view->StrokeBezier(points);
+	view->FillBezier(points);
+	view->FillBezier(points, gradient);
+	view->StrokeEllipse(rect);
+	view->FillEllipse(rect);
+	view->FillEllipse(rect, gradient);
+	view->StrokePolygon(points, 4);
+	view->FillPolygon(points, 4);
+	view->FillPolygon(points, 4, gradient);
+	view->StrokeRoundRect(rect, 5, 5);
+	view->FillRoundRect(rect, 5, 5);
+	view->FillRoundRect(rect, 5, 5, gradient);
+	view->MovePenTo(0, 0);
+	view->StrokeShape(&shape);
+	view->FillShape(&shape);
+	view->FillShape(&shape, gradient);
+	view->StrokeTriangle(points[0], points[1], points[2]);
+	view->FillTriangle(points[0], points[1], points[2]);
+	view->FillTriangle(points[0], points[1], points[2], gradient);
+	view->StrokeLine(points[0], points[2]);
+	view->StrokeLine(points[0], points[2], gradient);
+	view->StrokeRect(rect, gradient);
+	view->FillRect(rect);
+	view->FillRect(rect, gradient);
+	return 27;
+}
+
+
+static void
+check_count(const char* name, int32 count, int32 expected)
+{
+	printf("%s: %s: %d of %d\n", count == expected ? "ok" : "WRONG", name,
+		(int)count, (int)expected);
+	sFailed |= count != expected;
+}
+
+
+//!	The bounds that app_server checks don't include the transformation.
+static void
+check_transformed_bounds(BView* view, const BBitmap* bitmap)
+{
+	wait_for_client(view);
+	sDrawn = 0;
+	draw_shapes(view);
+	wait_for_client(view);
+	check_count("shapes outside", sDrawn - 1, 0);
+		// the other one is from wait_for_client()
+
+	BAffineTransform transform;
+	transform.TranslateBy(-290, -290);
+	view->PushState();
+	view->SetTransform(transform);
+	sDrawn = 0;
+	const int32 count = draw_shapes(view);
+	view->PopState();
+	wait_for_client(view);
+	check_count("shapes moved into the view", sDrawn - 1, count);
+
+	// Partly outside without the transformation: all of it has to be sent.
+	const BRect rect(-40, 0, 39, 39);
+	const BRect expected = rect.OffsetByCopy(view->Window()->Frame().LeftTop()
+		+ kViewOffset);
+	BRegion region(BRect(-40, 0, -21, 39));
+	region.Include(BRect(0, 0, 39, 39));
+	BGradientLinear gradient(rect.LeftTop(), rect.RightBottom());
+	gradient.AddColor(make_color(255, 0, 0), 0);
+	gradient.AddColor(make_color(0, 0, 255), 255);
+	const char* const names[] = { "bitmap", "region", "region with a gradient" };
+	transform = BAffineTransform();
+	transform.TranslateBy(50, 0);
+	for (int32 i = 0; i < 3; i++) {
+		sDrawnRect = BRect();
+		view->PushState();
+		view->SetTransform(transform);
+		if (i == 0)
+			view->DrawBitmap(bitmap, rect);
+		else if (i == 1)
+			view->FillRegion(&region);
+		else
+			view->FillRegion(&region, gradient);
+		view->PopState();
+		wait_for_client(view);
+		printf("%s: transformed %s: x from %g to %g, expected %g to %g\n",
+			sDrawnRect == expected ? "ok" : "WRONG", names[i], sDrawnRect.left,
+			sDrawnRect.right, expected.left, expected.right);
+		sFailed |= sDrawnRect != expected;
+	}
+}
+
+
 static uint32
 tile_pixel(int32 x, int32 y)
 {
@@ -375,6 +504,8 @@ main()
 				= tile_pixel(x, y);
 		}
 	}
+	check_transformed_bounds(view, &bitmap);
+
 	BRegion clipping(BRect(10, 10, 49, 29));
 	clipping.Include(BRect(30, 30, 79, 69));
 	const BRect large(5, 5, 104, 74);
