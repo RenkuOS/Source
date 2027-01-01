@@ -1512,7 +1512,8 @@ add_interface(const char* name, net_domain_private* domain,
 	status_t status = add_interface_address(interface, domain, request);
 	if (status == B_OK)
 		notify_interface_added(interface);
-	else {
+	else if (interface->MarkRemoved()) {
+		// (if its device went away, remove_interface() does this)
 		locker.Lock();
 		sInterfaces.Remove(interface);
 		locker.Unlock();
