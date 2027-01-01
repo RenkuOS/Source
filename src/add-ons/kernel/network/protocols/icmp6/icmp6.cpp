@@ -418,6 +418,10 @@ icmp6_receive_data(net_buffer *buffer)
 
 			// There already is an ICMP header, and we'll reuse it
 			NetBufferHeaderReader<icmp6_hdr> header(reply);
+			if (header.Status() < B_OK) {
+				gBufferModule->free(reply);
+				return header.Status();
+			}
 
 			header->icmp6_type = ICMP6_ECHO_REPLY;
 			header->icmp6_code = 0;
