@@ -36,7 +36,8 @@ AddHaikuImageSystemPackages [ FFilterByBuildFeatures
 
 	regular_image @{
 		bzip2
-		ffmpeg6
+		ffmpeg9@ffmpeg9
+		ffmpeg6@!ffmpeg9
 		glu
 		gutenprint9
 		lame
@@ -84,7 +85,8 @@ AddHaikuImageSourcePackages [ FFilterByBuildFeatures
 	}@
 
 	regular_image @{
-		ffmpeg6
+		ffmpeg9@ffmpeg9
+		ffmpeg6@!ffmpeg9
 		findutils
 		grep
 		gutenprint9
@@ -119,7 +121,8 @@ if $(HAIKU_PACKAGING_ARCHS[2]) {
 				freetype icu zlib
 
 				regular_image @{
-					ffmpeg6 glu jasper jpeg libavif libicns libpng16 libwebp mesa
+					ffmpeg9@ffmpeg9 ffmpeg6@!ffmpeg9
+					glu jasper jpeg libavif libicns libpng16 libwebp mesa
 				}@
 			] ;
 			if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {

@@ -18,7 +18,13 @@ requires {
 	haiku >= R1~beta1
 
 #ifdef HAIKU_REGULAR_BUILD
-#ifdef HAIKU_BUILD_FEATURE_%HAIKU_PACKAGING_ARCH%_ffmpeg_ENABLED
+#ifdef HAIKU_BUILD_FEATURE_%HAIKU_PACKAGING_ARCH%_ffmpeg9_ENABLED
+	lib:libavcodec >= 63
+	lib:libavfilter >= 12
+	lib:libavformat >= 63
+	lib:libavutil >= 61
+	lib:libswresample >= 7
+#elif defined(HAIKU_BUILD_FEATURE_%HAIKU_PACKAGING_ARCH%_ffmpeg_ENABLED)
 	lib:libavcodec >= 60
 	lib:libavfilter >= 9
 	lib:libavformat >= 60
