@@ -1177,13 +1177,17 @@ XHCI::Start()
 		return B_ERROR;
 	}
 
+	// The controller may leave the bus at any point in here. Its registers then
+	// read as all ones, which must not be used as counts or offsets.
+
 	// read port count from capability register
 	uint32 capabilities = ReadCapReg32(XHCI_HCSPARAMS1);
-	fPortCount = HCS_MAX_PORTS(capabilities);
-	if (fPortCount == 0) {
-		TRACE_ERROR("invalid number of ports: %u\n", fPortCount);
+	uint8 portCount = HCS_MAX_PORTS(capabilities);
+	if (portCount == 0 || portCount > XHCI_MAX_PORTS) {
+		TRACE_ERROR("invalid number of ports: %u\n", portCount);
 		return B_ERROR;
 	}
+	fPortCount = portCount;
 
 	fSlotCount = HCS_MAX_SLOTS(capabilities);
 	if (fSlotCount > XHCI_MAX_DEVICES)
@@ -1193,11 +1197,15 @@ XHCI::Start()
 	// find out which protocol is used for each port
 	uint8 portFound = 0;
 	uint32 cparams = ReadCapReg32(XHCI_HCCPARAMS);
+	if (cparams == 0xffffffff)
+		return B_ERROR;
 	uint32 eec = 0xffffffff;
 	uint32 eecp = HCS0_XECP(cparams) << 2;
 	for (; eecp != 0 && XECP_NEXT(eec) && portFound < fPortCount;
 		eecp += XECP_NEXT(eec) << 2) {
 		eec = ReadCapReg32(eecp);
+		if (eec == 0xffffffff)
+			return B_ERROR;
 		if (XECP_ID(eec) != XHCI_SUPPORTED_PROTOCOLS_CAPID)
 			continue;
 		if (XHCI_SUPPORTED_PROTOCOLS_0_MAJOR(eec) > 3)
@@ -1208,6 +1216,8 @@ XHCI::Start()
 		if (offset == 0 || count == 0)
 			continue;
 		offset--;
+		if (offset + count > XHCI_MAX_PORTS)
+			continue;
 		for (uint32 i = offset; i < offset + count; i++) {
 			if (XHCI_SUPPORTED_PROTOCOLS_0_MAJOR(eec) == 0x3)
 				fPortSpeeds[i] = USB_SPEED_SUPERSPEED;
@@ -1221,10 +1231,10 @@ XHCI::Start()
 	}
 
 	uint32 params2 = ReadCapReg32(XHCI_HCSPARAMS2);
-	fScratchpadCount = HCS_MAX_SC_BUFFERS(params2);
-	if (fScratchpadCount > XHCI_MAX_SCRATCHPADS) {
+	uint32 scratchpadCount = HCS_MAX_SC_BUFFERS(params2);
+	if (scratchpadCount > XHCI_MAX_SCRATCHPADS) {
 		TRACE_ERROR("invalid number of scratchpads: %" B_PRIu32 "\n",
-			fScratchpadCount);
+			scratchpadCount);
 		return B_ERROR;
 	}
 
@@ -1247,6 +1257,8 @@ XHCI::Start()
 	memset(fDcba, 0, sizeof(*fDcba));
 	memset(fScratchpadArea, 0, sizeof(fScratchpadArea));
 	memset(fScratchpad, 0, sizeof(fScratchpad));
+	fScratchpadCount = scratchpadCount;
+		// the destructor deletes this many areas
 
 	// setting the first address to the scratchpad array address
 	fDcba->baseAddress[0] = dmaAddress
@@ -4814,6 +4826,10 @@ XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected, bigtime_t timeout)
 	bool reported = false;
 	uint32 value = ReadOpReg(reg);
 	while ((value & mask) != expected) {
+		if (value == 0xffffffff) {
+			TRACE_ERROR("no answer waiting on reg 0x%" B_PRIX32 "\n", reg);
+			return B_ERROR;
+		}
 		snooze(1000);
 		value = ReadOpReg(reg);
 		bigtime_t waited = system_time() - start;
