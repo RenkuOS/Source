@@ -8,6 +8,10 @@
 /*!	Tests the shared memory part of the bcm2711_vchiq module
 	(vchiq_protocol.h): the layout the firmware expects and the setup of slot
 	zero.
+	Also messages in both directions, with this test playing the firmware's
+	part (reading and recycling our slots, writing into its own), including
+	full slots, positions that wrap past 4 GB, and messages the firmware
+	could not have written.
 
 	Builds for RenkuOS (jam vchiq_protocol_test) and on any host:
 	  c++ -std=c++17 -g -fsanitize=address,undefined \
@@ -66,6 +70,116 @@ reset_slots()
 {
 	memset(sSlots, 0, VCHIQ_TOTAL_SLOTS * VCHIQ_SLOT_SIZE);
 	vchiq_init_slot_zero(sSlots, 0xc0041000, 64);
+}
+
+
+/*!	The firmware's side of its own state, as it sets it up. */
+static void
+init_master_queue(uint32 position)
+{
+	vchiq_shared_state* master = &zero()->master;
+	int32 queue = position / VCHIQ_SLOT_SIZE;
+	int32 count = 0;
+	for (int32 slot = master->slot_first; slot <= master->slot_last; slot++)
+		master->slot_queue[(queue + count++) & VCHIQ_SLOT_QUEUE_MASK] = slot;
+	master->slot_queue_recycle = queue + count;
+	master->tx_pos = position;
+}
+
+
+/*!	Sets our state up as if \a position bytes had been sent and read. */
+static void
+move_slave_to(uint32 position)
+{
+	vchiq_shared_state* slave = &zero()->slave;
+	int32 queue = position / VCHIQ_SLOT_SIZE;
+	int32 count = 0;
+	for (int32 slot = slave->slot_first; slot <= slave->slot_last; slot++)
+		slave->slot_queue[(queue + count++) & VCHIQ_SLOT_QUEUE_MASK] = slot;
+	slave->slot_queue_recycle = queue + count;
+	slave->tx_pos = position;
+}
+
+
+static uint32 sRandom = 12345;
+
+
+static uint32
+next_random()
+{
+	sRandom = sRandom * 1103515245 + 12345;
+	return sRandom >> 8;
+}
+
+
+static void
+fill(uint8* data, uint32 size, uint32 seed)
+{
+	for (uint32 i = 0; i < size; i++)
+		data[i] = (uint8)(seed * 31 + i);
+}
+
+
+static bool
+filled(const uint8* data, uint32 size, uint32 seed)
+{
+	for (uint32 i = 0; i < size; i++) {
+		if (data[i] != (uint8)(seed * 31 + i))
+			return false;
+	}
+	return true;
+}
+
+
+/*!	Writes a message with \a writer and publishes it. */
+static bool
+write_message(vchiq_tx* writer, uint32 size, uint32 seed)
+{
+	vchiq_header* header = vchiq_tx_reserve(writer, size);
+	if (header == NULL)
+		return false;
+	header->id = VCHIQ_MAKE_MSG(VCHIQ_MSG_DATA, seed & 0xfff, 7);
+	header->size = size;
+	fill(header->data, size, seed);
+	writer->state->tx_pos = writer->position;
+	return true;
+}
+
+
+/*!	Reads every published message with \a reader (and hands back the slots
+	it has read), checks them against the seeds written, and returns the
+	number of data messages, or -1 for a broken stream.
+*/
+static int
+read_messages(vchiq_rx* reader, uint32* nextSeed, int* _slotsRecycled)
+{
+	int count = 0;
+	bool broken;
+	vchiq_header* header;
+	while ((header = vchiq_rx_next(reader, &broken)) != NULL) {
+		uint32 size = header->size;
+		if (VCHIQ_MSG_TYPE(header->id) == VCHIQ_MSG_DATA) {
+			uint32 seed = *nextSeed;
+			bool ok = VCHIQ_MSG_SOURCE(header->id) == (seed & 0xfff)
+				&& VCHIQ_MSG_DESTINATION(header->id) == 7
+				&& filled(header->data, size, seed);
+			if (!ok) {
+				fprintf(stderr, "message %u is wrong\n", seed);
+				return -1;
+			}
+			(*nextSeed)++;
+			count++;
+		} else if (VCHIQ_MSG_TYPE(header->id) != VCHIQ_MSG_PADDING)
+			return -1;
+
+		int32 slot = vchiq_rx_advance(reader, size);
+		if (slot >= 0) {
+			vchiq_rx_recycle(reader, slot);
+			if (_slotsRecycled != NULL)
+				(*_slotsRecycled)++;
+		}
+	}
+	return broken ? -1 : count;
 }
 
 
@@ -135,6 +249,157 @@ test_slot_zero()
 }
 
 
+/*!	Our messages, read by the "firmware", starting at \a position. */
+static void
+test_sending(uint32 position)
+{
+	reset_slots();
+	move_slave_to(position);
+	vchiq_tx writer = { &zero()->slave, sSlots, position };
+	vchiq_rx firmware = { &zero()->slave, sSlots, zero()->slave.slot_first,
+		zero()->slave.slot_last, position };
+
+	uint32 written = 0;
+	uint32 read = 0;
+	int failures = 0;
+	for (int round = 0; round < 2000; round++) {
+		uint32 size = next_random() % (VCHIQ_MAX_MESSAGE + 1);
+		if (round % 7 == 0)
+			size = VCHIQ_MAX_MESSAGE;
+		if (!write_message(&writer, size, written)) {
+			failures++;
+			continue;
+		}
+		written++;
+		if (round % 3 == 0 && read_messages(&firmware, &read, NULL) < 0)
+			break;
+	}
+	CHECK(read_messages(&firmware, &read, NULL) >= 0);
+	CHECK(read == written);
+	CHECK(failures == 0);
+		// the reader keeps up: never more than 31 slots in use
+	CHECK(firmware.position == writer.position);
+	CHECK(writer.position - position > 2000u * 2000);
+}
+
+
+/*!	Without a reader the writer fills exactly its 31 slots, changes nothing
+	while it has to wait, and goes on once slots come back.
+*/
+static void
+test_full_slots(uint32 position)
+{
+	reset_slots();
+	move_slave_to(position);
+	vchiq_tx writer = { &zero()->slave, sSlots, position };
+	vchiq_rx firmware = { &zero()->slave, sSlots, zero()->slave.slot_first,
+		zero()->slave.slot_last, position };
+
+	// messages of 1000 bytes: four fit into a slot (4 x 1008 = 4032)
+	uint32 written = 0;
+	while (write_message(&writer, 1000, written))
+		written++;
+	CHECK(written == 31 * 4);
+	CHECK(writer.position == position + 30 * 4096 + 4032);
+
+	uint8 before[VCHIQ_SLOT_SIZE];
+	int32 lastSlot = zero()->slave.slot_queue[((position + 30 * 4096) / 4096)
+		& VCHIQ_SLOT_QUEUE_MASK];
+	memcpy(before, sSlots + lastSlot * 4096, sizeof(before));
+	uint32 stuck = writer.position;
+	CHECK(vchiq_tx_reserve(&writer, 1000) == NULL);
+	CHECK(vchiq_tx_reserve(&writer, 1000) == NULL);
+	CHECK(writer.position == stuck);
+	CHECK(memcmp(before, sSlots + lastSlot * 4096, sizeof(before)) == 0);
+		// no padding written yet
+
+	// a message that still fits in the slot is fine
+	CHECK(write_message(&writer, 56, written));
+	written++;
+	CHECK(vchiq_tx_reserve(&writer, 0) == NULL);
+
+	uint32 read = 0;
+	int recycled = 0;
+	CHECK(read_messages(&firmware, &read, &recycled) == (int)written);
+	CHECK(recycled == 31);
+	CHECK(zero()->slave.slot_queue_recycle - (int32)(position / 4096) == 62);
+
+	CHECK(write_message(&writer, 1000, written));
+	written++;
+	CHECK(read_messages(&firmware, &read, NULL) == 1);
+	CHECK(read == written);
+}
+
+
+/*!	The firmware's messages, read by us. */
+static void
+test_receiving(uint32 position)
+{
+	reset_slots();
+	init_master_queue(position);
+	vchiq_tx firmware = { &zero()->master, sSlots, position };
+	vchiq_rx reader = { &zero()->master, sSlots, zero()->master.slot_first,
+		zero()->master.slot_last, position };
+
+	uint32 written = 0;
+	uint32 read = 0;
+	int recycled = 0;
+	for (int round = 0; round < 3000; round++) {
+		uint32 size = next_random() % 600;
+		CHECK(write_message(&firmware, size, written));
+		written++;
+		if (round % 5 == 4)
+			CHECK(read_messages(&reader, &read, &recycled) == 5);
+	}
+	CHECK(read == written);
+	CHECK(recycled > 31);
+	// the slots went back into the firmware's own queue, never ours
+	CHECK(zero()->master.slot_queue_recycle - (int32)(position / 4096)
+		== 31 + recycled);
+	bool inRange = true;
+	for (int32 i = 0; i < VCHIQ_MAX_SLOTS_PER_SIDE; i++) {
+		int32 slot = zero()->master.slot_queue[i];
+		inRange &= slot >= 2 && slot <= 32;
+	}
+	CHECK(inRange);
+	CHECK(zero()->slave.slot_queue_recycle == 31);
+}
+
+
+static void
+test_broken_streams()
+{
+	bool broken;
+
+	// a message that would leave its slot
+	reset_slots();
+	init_master_queue(0);
+	vchiq_tx firmware = { &zero()->master, sSlots, 0 };
+	vchiq_rx reader = { &zero()->master, sSlots, 2, 32, 0 };
+	CHECK(write_message(&firmware, 4000, 1));
+	CHECK(write_message(&firmware, 16, 2));
+	vchiq_slot_header(sSlots, 2, 0)->size = 4089;
+	CHECK(vchiq_rx_next(&reader, &broken) == NULL && broken);
+	CHECK(reader.position == 0);
+
+	// a slot that is not the firmware's
+	reset_slots();
+	init_master_queue(0);
+	firmware.position = 0;
+	CHECK(write_message(&firmware, 16, 1));
+	zero()->master.slot_queue[0] = 40;
+	CHECK(vchiq_rx_next(&reader, &broken) == NULL && broken);
+	zero()->master.slot_queue[0] = 1;
+		// its sync slot is not a message slot either
+	CHECK(vchiq_rx_next(&reader, &broken) == NULL && broken);
+
+	// nothing published: no message, not broken
+	reset_slots();
+	init_master_queue(0);
+	CHECK(vchiq_rx_next(&reader, &broken) == NULL && !broken);
+}
+
+
 int
 main()
 {
@@ -144,6 +409,15 @@ main()
 
 	test_layout();
 	test_slot_zero();
+
+	// from the start, and across the end of the 32 bit positions
+	static const uint32 kStarts[] = { 0, 0xfffc0000, 0xffffe000 };
+	for (size_t i = 0; i < sizeof(kStarts) / sizeof(kStarts[0]); i++) {
+		test_sending(kStarts[i]);
+		test_full_slots(kStarts[i]);
+		test_receiving(kStarts[i]);
+	}
+	test_broken_streams();
 
 	free(sSlots);
 	printf("%d checks, %d failed\n", sChecks, sFailures);

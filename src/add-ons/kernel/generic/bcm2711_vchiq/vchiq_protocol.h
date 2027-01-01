@@ -196,4 +196,135 @@ vchiq_init_slot_zero(uint8* slots, uint32 fragments, int32 fragmentCount)
 }
 
 
+//	#pragma mark - writing
+
+
+/*!	The writing side of one end. \c position is the writer's copy of
+	state->tx_pos (only the writer changes it).
+*/
+struct vchiq_tx {
+	volatile vchiq_shared_state*	state;
+	uint8*							slots;
+	uint32							position;
+};
+
+
+/*!	Whether the slot that starts at \a position has come back from the
+	reader: slot_queue_recycle counts the slots handed out so far.
+*/
+static inline bool
+vchiq_tx_slot_free(const vchiq_tx* tx, uint32 position)
+{
+	VCHIQ_BARRIER();
+	uint32 end = (uint32)tx->state->slot_queue_recycle * VCHIQ_SLOT_SIZE;
+	return (int32)(end - position) > 0;
+}
+
+
+/*!	Room for a message of \a size bytes (at most VCHIQ_MAX_MESSAGE): returns
+	where its header goes and moves the position past it, or NULL if the next
+	slot is still with the reader (wait for it to recycle one, then try
+	again; nothing was changed). A message never crosses the end of a slot:
+	the rest of the slot becomes a padding message.
+*/
+static inline vchiq_header*
+vchiq_tx_reserve(vchiq_tx* tx, uint32 size)
+{
+	uint32 stride = vchiq_stride(size);
+	uint32 position = tx->position;
+	uint32 room = VCHIQ_SLOT_SIZE - (position & VCHIQ_SLOT_MASK);
+	uint32 start = stride > room ? position + room : position;
+
+	if ((start & VCHIQ_SLOT_MASK) == 0 && !vchiq_tx_slot_free(tx, start))
+		return NULL;
+
+	if (start != position) {
+		vchiq_header* padding = vchiq_slot_header(tx->slots,
+			tx->state->slot_queue[(position / VCHIQ_SLOT_SIZE)
+				& VCHIQ_SLOT_QUEUE_MASK], position);
+		padding->id = VCHIQ_MAKE_MSG(VCHIQ_MSG_PADDING, 0, 0);
+		padding->size = room - VCHIQ_HEADER_SIZE;
+	}
+
+	tx->position = start + stride;
+	return vchiq_slot_header(tx->slots,
+		tx->state->slot_queue[(start / VCHIQ_SLOT_SIZE) & VCHIQ_SLOT_QUEUE_MASK],
+		start);
+}
+
+
+//	#pragma mark - reading
+
+
+/*!	The reading side of one end: \c state is the writer's shared state,
+	\c first and \c last the slots it may write into (from our own setup, not
+	from the shared memory).
+*/
+struct vchiq_rx {
+	volatile vchiq_shared_state*	state;
+	uint8*							slots;
+	int32							first;
+	int32							last;
+	uint32							position;
+};
+
+
+/*!	The next message, or NULL if there is none. A message the writer could
+	not have written (a slot outside its range, a size that leaves the slot)
+	sets \a _broken: the stream cannot be followed after it.
+*/
+static inline vchiq_header*
+vchiq_rx_next(vchiq_rx* rx, bool* _broken)
+{
+	*_broken = false;
+	VCHIQ_BARRIER();
+	if (rx->position == rx->state->tx_pos)
+		return NULL;
+	VCHIQ_BARRIER();
+
+	int32 slot = rx->state->slot_queue[(rx->position / VCHIQ_SLOT_SIZE)
+		& VCHIQ_SLOT_QUEUE_MASK];
+	if (slot < rx->first || slot > rx->last) {
+		*_broken = true;
+		return NULL;
+	}
+
+	vchiq_header* header = vchiq_slot_header(rx->slots, slot, rx->position);
+	uint32 size = header->size;
+	if (size > VCHIQ_MAX_MESSAGE || (rx->position & VCHIQ_SLOT_MASK)
+			+ vchiq_stride(size) > VCHIQ_SLOT_SIZE) {
+		*_broken = true;
+		return NULL;
+	}
+	return header;
+}
+
+
+/*!	Moves past a message of \a size bytes that vchiq_rx_next() returned.
+	Returns the slot that has been read to its end, which goes back to the
+	writer with vchiq_rx_recycle(), or -1.
+*/
+static inline int32
+vchiq_rx_advance(vchiq_rx* rx, uint32 size)
+{
+	int32 slot = rx->state->slot_queue[(rx->position / VCHIQ_SLOT_SIZE)
+		& VCHIQ_SLOT_QUEUE_MASK];
+	rx->position += vchiq_stride(size);
+	return (rx->position & VCHIQ_SLOT_MASK) == 0 ? slot : -1;
+}
+
+
+/*!	Hands \a slot back to the writer; it is told with its recycle event. */
+static inline void
+vchiq_rx_recycle(vchiq_rx* rx, int32 slot)
+{
+	volatile vchiq_shared_state* state = rx->state;
+	int32 recycle = state->slot_queue_recycle;
+	state->slot_queue[recycle & VCHIQ_SLOT_QUEUE_MASK] = slot;
+	VCHIQ_BARRIER();
+	state->slot_queue_recycle = recycle + 1;
+	VCHIQ_BARRIER();
+}
+
+
 #endif	// VCHIQ_PROTOCOL_H
