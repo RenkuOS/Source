@@ -56,17 +56,17 @@ private:
 										DateFormat* format,
 									char* destination, int destinationSize);
 
-			char				fMon[12][24];
-			char				fMonth[12][64];
-			char				fWday[7][24];
-			char				fWeekday[7][64];
-			char				fTimeFormat[24];
-			char				fDateFormat[24];
-			char				fDateTimeFormat[32];
-			char				fAm[24];
-			char				fPm[24];
+			char				fMon[12][64];
+			char				fMonth[12][128];
+			char				fWday[7][64];
+			char				fWeekday[7][128];
+			char				fTimeFormat[64];
+			char				fDateFormat[64];
+			char				fDateTimeFormat[128];
+			char				fAm[64];
+			char				fPm[64];
 			char				fDateTimeZoneFormat[32];
-			char				fAltMonth[12][64];
+			char				fAltMonth[12][128];
 			char				fMonthDayOrder[4];
 			char				fAmPmFormat[32];
 
