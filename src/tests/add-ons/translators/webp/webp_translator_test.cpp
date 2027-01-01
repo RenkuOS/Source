@@ -6,7 +6,7 @@
 
 // Writes WebP images with the installed translator and reads them back: a
 // file shorter than 256 bytes is recognized, and the pixels are written at
-// once.
+// once. The colors must be right for every color space that can be saved.
 
 
 #include <stdio.h>
@@ -16,6 +16,7 @@
 #include <Application.h>
 #include <Bitmap.h>
 #include <BitmapStream.h>
+#include <ByteOrder.h>
 #include <DataIO.h>
 #include <TranslatorFormats.h>
 #include <TranslatorRoster.h>
@@ -106,6 +107,69 @@ test_size(int32 width, int32 height, bool isSmall)
 }
 
 
+static void
+test_color_space(const char* name, color_space space, int32 bytesPerPixel,
+	const uint8* color, bool supported)
+{
+	printf("%s\n", name);
+
+	// rows have padding with 3 bytes per pixel
+	const int32 kWidth = 33;
+	const int32 kHeight = 20;
+	int32 rowBytes = (kWidth * bytesPerPixel + 3) / 4 * 4;
+
+	TranslatorBitmap header;
+	header.magic = B_TRANSLATOR_BITMAP;
+	header.bounds.Set(0, 0, kWidth - 1, kHeight - 1);
+	header.rowBytes = rowBytes;
+	header.colors = space;
+	header.dataSize = rowBytes * kHeight;
+	swap_data(B_UINT32_TYPE, &header, sizeof(header), B_SWAP_HOST_TO_BENDIAN);
+
+	BMallocIO source;
+	source.Write(&header, sizeof(header));
+	for (int32 y = 0; y < kHeight; y++) {
+		uint8 row[kWidth * 4];
+		memset(row, 0, sizeof(row));
+		for (int32 x = 0; x < kWidth; x++)
+			memcpy(row + x * bytesPerPixel, color, bytesPerPixel);
+		source.Write(row, rowBytes);
+	}
+	source.Seek(0, SEEK_SET);
+
+	BTranslatorRoster* roster = BTranslatorRoster::Default();
+	BMallocIO file;
+	status_t status = roster->Translate(&source, NULL, NULL, &file,
+		kWebPFormat);
+	if (!supported) {
+		check(status != B_OK, "refused");
+		return;
+	}
+	check(status == B_OK, "write");
+	if (status != B_OK)
+		return;
+
+	file.Seek(0, SEEK_SET);
+	BMallocIO output;
+	status = roster->Translate(&file, NULL, NULL, &output,
+		B_TRANSLATOR_BITMAP);
+	size_t size = kWidth * kHeight * 4;
+	check(status == B_OK
+		&& output.BufferLength() == sizeof(TranslatorBitmap) + size, "read");
+	if (status != B_OK
+		|| output.BufferLength() != sizeof(TranslatorBitmap) + size)
+		return;
+
+	const uint8 kExpected[4] = {40, 120, 200, 255};
+	const uint8* pixels = (const uint8*)output.Buffer()
+		+ sizeof(TranslatorBitmap);
+	int32 worst = 0;
+	for (size_t i = 0; i < size; i++)
+		worst = max_c(worst, abs(pixels[i] - kExpected[i % 4]));
+	check(worst <= 8, "the colors are right, and nothing is transparent");
+}
+
+
 int
 main()
 {
@@ -113,6 +177,22 @@ main()
 
 	test_size(8, 8, true);
 	test_size(301, 200, false);
+
+	// always the same color
+	const uint8 kBGRA[4] = {40, 120, 200, 255};
+	const uint8 kBGRX[4] = {40, 120, 200, 0};
+	const uint8 kRGB[3] = {200, 120, 40};
+	const uint8 kXRGB[4] = {255, 200, 120, 40};
+	test_color_space("B_RGBA32", B_RGBA32, 4, kBGRA, true);
+	test_color_space("B_RGB32", B_RGB32, 4, kBGRX, true);
+	test_color_space("B_RGB24", B_RGB24, 3, kBGRA, true);
+	test_color_space("B_RGB24_BIG", B_RGB24_BIG, 3, kRGB, true);
+	test_color_space("B_RGB32_BIG", B_RGB32_BIG, 4, kXRGB, false);
+	test_color_space("B_RGBA32_BIG", B_RGBA32_BIG, 4, kXRGB, false);
+	test_color_space("B_CMY24", B_CMY24, 3, kRGB, false);
+	test_color_space("B_CMY32", B_CMY32, 4, kBGRX, false);
+	test_color_space("B_CMYA32", B_CMYA32, 4, kBGRA, false);
+	test_color_space("B_CMYK32", B_CMYK32, 4, kBGRX, false);
 
 	return sFailures == 0 ? 0 : 1;
 }

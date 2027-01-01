@@ -200,51 +200,25 @@ WebPTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 	if (status != B_OK)
 		return status;
 
-	if (bitsHeader.colors == B_CMAP8) {
-		// TODO: support whatever colospace by intermediate colorspace conversion
-		printf("Error! Colorspace not supported\n");
-		return B_NO_TRANSLATOR;
-	}
-
-	int32 bitsBytesPerPixel = 0;
+	// TODO: support more color spaces, by an intermediate conversion
+	int (*importPixels)(WebPPicture*, const uint8_t*, int);
 	switch (bitsHeader.colors) {
-		case B_RGB32:
-		case B_RGB32_BIG:
 		case B_RGBA32:
-		case B_RGBA32_BIG:
-		case B_CMY32:
-		case B_CMYA32:
-		case B_CMYK32:
-			bitsBytesPerPixel = 4;
+			importPixels = WebPPictureImportBGRA;
 			break;
-
+		case B_RGB32:
+			// the fourth byte is unused, and not the transparency
+			importPixels = WebPPictureImportBGRX;
+			break;
 		case B_RGB24:
+			importPixels = WebPPictureImportBGR;
+			break;
 		case B_RGB24_BIG:
-		case B_CMY24:
-			bitsBytesPerPixel = 3;
+			importPixels = WebPPictureImportRGB;
 			break;
-
-		case B_RGB16:
-		case B_RGB16_BIG:
-		case B_RGBA15:
-		case B_RGBA15_BIG:
-		case B_RGB15:
-		case B_RGB15_BIG:
-			bitsBytesPerPixel = 2;
-			break;
-
-		case B_CMAP8:
-		case B_GRAY8:
-			bitsBytesPerPixel = 1;
-			break;
-
 		default:
-			return B_ERROR;
-	}
-
-	if (bitsBytesPerPixel < 3) {
-		// TODO support
-		return B_NO_TRANSLATOR;
+			printf("Error! Colorspace not supported\n");
+			return B_NO_TRANSLATOR;
 	}
 
 	WebPPicture picture;
@@ -285,8 +259,8 @@ WebPTranslator::_TranslateFromBits(BPositionIO* stream, BMessage* ioExtension,
 		return B_IO_ERROR;
 	}
 
-	if (!WebPPictureImportBGRA(&picture, bits, stride)) {
-		printf("Error! WebPEncode() failed!\n");
+	if (!importPixels(&picture, bits, stride)) {
+		printf("Error! WebPPictureImport() failed!\n");
 		free(bits);
 		return B_ERROR;
 	}
