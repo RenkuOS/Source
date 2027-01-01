@@ -44,7 +44,14 @@ public:
 									media_encode_info* encodeInfo);
 
 private:
-	static	int					_Write(void* cookie, uint8* buffer,
+	// The buffer of the write hook is const since FFmpeg 7
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+	typedef const uint8			WriteBuffer;
+#else
+	typedef uint8				WriteBuffer;
+#endif
+
+	static	int					_Write(void* cookie, WriteBuffer* buffer,
 									int bufferSize);
 	static	off_t				_Seek(void* cookie, off_t offset, int whence);
 

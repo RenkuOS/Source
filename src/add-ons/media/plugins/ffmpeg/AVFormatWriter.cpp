@@ -168,12 +168,6 @@ AVFormatWriter::StreamCookie::Init(media_format* format,
 
 		fStream->codecpar->sample_aspect_ratio = fStream->sample_aspect_ratio;
 
-		// Use the last supported pixel format of the AVCodec, which we hope
-		// is the one with the best quality (true for all currently supported
-		// encoders).
-//		AVCodec* codec = fStream->codecpar->codec;
-//		for (int i = 0; codec->pix_fmts[i] != PIX_FMT_NONE; i++)
-//			fStream->codecpar->pix_fmt = codec->pix_fmts[i];
 		fStream->codecpar->format = AV_PIX_FMT_YUV420P;
 
 	} else if (format->type == B_MEDIA_RAW_AUDIO) {
@@ -631,7 +625,7 @@ AVFormatWriter::WriteChunk(void* _cookie, const void* chunkBuffer,
 
 
 /*static*/ int
-AVFormatWriter::_Write(void* cookie, uint8* buffer, int bufferSize)
+AVFormatWriter::_Write(void* cookie, WriteBuffer* buffer, int bufferSize)
 {
 	TRACE_IO("AVFormatWriter::_Write(%p, %p, %d)\n",
 		cookie, buffer, bufferSize);

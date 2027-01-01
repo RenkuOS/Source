@@ -96,10 +96,7 @@ AVCodecEncoder::~AVCodecEncoder()
 		av_frame_free(&fFrame);
 	}
 
-	if (fCodecContext != NULL) {
-		avcodec_close(fCodecContext);
-		avcodec_free_context(&fCodecContext);
-	}
+	avcodec_free_context(&fCodecContext);
 
 	delete[] fChunkBuffer;
 }
@@ -388,10 +385,7 @@ AVCodecEncoder::_Setup()
 
 	int rawBitRate;
 
-	if (fCodecContext != NULL) {
-		avcodec_close(fCodecContext);
-		avcodec_free_context(&fCodecContext);
-	}
+	avcodec_free_context(&fCodecContext);
 
 	if (fSwsContext != NULL) {
 		sws_freeContext(fSwsContext);
