@@ -14,6 +14,7 @@
 #include <net_protocol.h>
 #include <NetBufferUtilities.h>
 
+#include <condition_variable.h>
 #include <generic_syscall.h>
 #include <util/atomic.h>
 #include <util/AutoLock.h>
@@ -97,6 +98,7 @@ struct router_advertisement_header {
 
 struct ndp_entry {
 	ndp_entry*	next;
+	DoublyLinkedListLink<ndp_entry> lru_link;
 	in6_addr	protocol_address;
 	sockaddr_dl	hardware_address;
 	uint32		flags;
@@ -113,7 +115,8 @@ struct ndp_entry {
 
 	static ndp_entry* Lookup(const in6_addr& protocolAddress);
 	static ndp_entry* Add(const in6_addr& protocolAddress,
-		sockaddr_dl* hardwareAddress, uint32 flags);
+		sockaddr_dl* hardwareAddress, uint32 flags,
+		ndp_entry** _evicted = NULL);
 
 	~ndp_entry();
 
@@ -154,6 +157,13 @@ struct ndpHash {
 typedef BOpenHashTable<ndpHash> AddressCache;
 static AddressCache* sCache;
 
+typedef DoublyLinkedList<ndp_entry,
+	DoublyLinkedListMemberGetLink<ndp_entry, &ndp_entry::lru_link> >
+	LearnedEntryList;
+static LearnedEntryList sLearnedEntries;
+static LearnedEntryList sEvictedEntries;
+static ConditionVariable sEvictedCondition;
+
 
 #define NDP_FLAG_LOCAL		0x01
 #define NDP_FLAG_REJECT		0x02
@@ -162,6 +172,7 @@ static AddressCache* sCache;
 #define NDP_FLAG_VALID		0x10
 
 #define NDP_FLAG_REMOVED			0x00010000
+#define NDP_FLAG_IN_LRU				0x00020000
 #define NDP_PUBLIC_FLAG_MASK		0x0000ffff
 
 #define NDP_NO_STATE				0
@@ -174,6 +185,7 @@ static AddressCache* sCache;
 #define NDP_STALE_TIMEOUT	30 * 60000000LL		// 30 minutes
 #define NDP_REJECT_TIMEOUT	20000000LL			// 20 seconds
 #define NDP_REQUEST_TIMEOUT	1000000LL			// 1 second
+#define NDP_MAX_ENTRIES		4096
 
 
 //	#pragma mark -
@@ -279,6 +291,54 @@ delete_request_buffer(ndp_entry* entry)
 }
 
 
+static void
+ndp_lru_touch(ndp_entry* entry)
+{
+	ASSERT_LOCKED_MUTEX(&sCacheLock);
+
+	if ((entry->flags & NDP_FLAG_IN_LRU) != 0) {
+		sLearnedEntries.Remove(entry);
+		sLearnedEntries.Add(entry);
+	}
+}
+
+
+static void
+ndp_remove_from_cache(ndp_entry* entry)
+{
+	ASSERT_LOCKED_MUTEX(&sCacheLock);
+
+	sCache->Remove(entry);
+	if ((entry->flags & NDP_FLAG_IN_LRU) != 0) {
+		sLearnedEntries.Remove(entry);
+		entry->flags &= ~NDP_FLAG_IN_LRU;
+	}
+	entry->flags |= NDP_FLAG_REMOVED;
+}
+
+
+static void
+ndp_delete_evicted(ndp_entry* evicted)
+{
+	if (evicted == NULL)
+		return;
+
+	// Cancel and wait for any active ndp_timer() outside sCacheLock before
+	// removing from sEvictedEntries so ndp_remove_protocol_entries() waits
+	// for timers still using the protocol.
+	sStackModule->cancel_timer(&evicted->timer);
+	sStackModule->wait_for_timer(&evicted->timer);
+
+	{
+		MutexLocker locker(sCacheLock);
+		sEvictedEntries.Remove(evicted);
+		sEvictedCondition.NotifyAll();
+	}
+
+	delete evicted;
+}
+
+
 ndp_entry*
 ndp_entry::Lookup(const in6_addr& address)
 {
@@ -288,9 +348,20 @@ ndp_entry::Lookup(const in6_addr& address)
 
 ndp_entry*
 ndp_entry::Add(const in6_addr& protocolAddress, sockaddr_dl* hardwareAddress,
-	uint32 flags)
+	uint32 flags, ndp_entry** _evicted)
 {
 	ASSERT_LOCKED_MUTEX(&sCacheLock);
+
+	if (_evicted != NULL)
+		*_evicted = NULL;
+
+	const bool isLearned
+		= (flags & (NDP_FLAG_LOCAL | NDP_FLAG_PUBLISH | NDP_FLAG_PERMANENT))
+			== 0;
+	if (isLearned && sCache->CountElements() >= NDP_MAX_ENTRIES
+		&& (sLearnedEntries.Head() == NULL || _evicted == NULL)) {
+		return NULL;
+	}
 
 	ndp_entry* entry = new (std::nothrow) ndp_entry;
 	if (entry == NULL)
@@ -317,11 +388,25 @@ ndp_entry::Add(const in6_addr& protocolAddress, sockaddr_dl* hardwareAddress,
 		entry->hardware_address.sdl_len = sizeof(sockaddr_dl);
 	}
 
+	if (isLearned && sCache->CountElements() >= NDP_MAX_ENTRIES) {
+		ndp_entry* victim = sLearnedEntries.Head();
+		ndp_remove_from_cache(victim);
+		sEvictedEntries.Add(victim);
+		// Caller must delete *_evicted after releasing sCacheLock because
+		// ~ndp_entry() waits for ndp_timer, which acquires sCacheLock.
+		*_evicted = victim;
+	}
+
 	if (sCache->Insert(entry) != B_OK) {
 		// We can delete the entry here with the sCacheLock held, since it's
 		// guaranteed there are no timers pending.
 		delete entry;
 		return NULL;
+	}
+
+	if (isLearned) {
+		sLearnedEntries.Add(entry);
+		entry->flags |= NDP_FLAG_IN_LRU;
 	}
 
 	return entry;
@@ -415,6 +500,7 @@ ndp_init()
 		&value, sizeof(value));
 
 	mutex_init(&sCacheLock, "ndp cache");
+	sEvictedCondition.Init(&sEvictedEntries, "ndp evicted");
 
 	sCache = new(std::nothrow) AddressCache();
 	if (sCache == NULL || sCache->Init(64) != B_OK) {
@@ -450,9 +536,12 @@ ndp_uninit()
 */
 status_t
 ndp_update_entry(const in6_addr& protocolAddress, sockaddr_dl* hardwareAddress,
-	uint32 flags, ndp_entry** _entry = NULL)
+	uint32 flags, ndp_entry** _entry = NULL, ndp_entry** _evicted = NULL)
 {
 	ASSERT_LOCKED_MUTEX(&sCacheLock);
+
+	if (_evicted != NULL)
+		*_evicted = NULL;
 
 	ndp_entry* entry = ndp_entry::Lookup(protocolAddress);
 	if (entry != NULL) {
@@ -476,8 +565,10 @@ ndp_update_entry(const in6_addr& protocolAddress, sockaddr_dl* hardwareAddress,
 
 		entry->hardware_address = *hardwareAddress;
 		entry->timestamp = system_time();
+		ndp_lru_touch(entry);
 	} else {
-		entry = ndp_entry::Add(protocolAddress, hardwareAddress, flags);
+		entry = ndp_entry::Add(protocolAddress, hardwareAddress, flags,
+			_evicted);
 		if (entry == NULL)
 			return B_NO_MEMORY;
 	}
@@ -534,10 +625,8 @@ ndp_remove_local_entry(ipv6_datalink_protocol* protocol, const sockaddr* local,
 	MutexLocker locker(sCacheLock);
 
 	ndp_entry* entry = ndp_entry::Lookup(inetAddress);
-	if (entry != NULL) {
-		sCache->Remove(entry);
-		entry->flags |= NDP_FLAG_REMOVED;
-	}
+	if (entry != NULL)
+		ndp_remove_from_cache(entry);
 
 	if (updateLocalAddress && protocol->local_address == inetAddress) {
 		// find new local sender address
@@ -680,6 +769,7 @@ ndp_receive_solicitation(net_buffer* buffer, bool* reuseBuffer)
 
 	sockaddr_in6* source = (sockaddr_in6*)buffer->source;
 
+	ndp_entry* evicted = NULL;
 	{
 		MutexLocker locker(sCacheLock);
 
@@ -695,7 +785,8 @@ ndp_receive_solicitation(net_buffer* buffer, bool* reuseBuffer)
 		memcpy(LLADDR(&hardwareAddress), header.link_address,
 			ETHER_ADDRESS_LENGTH);
 
-		ndp_update_entry(source->sin6_addr, &hardwareAddress, 0);
+		ndp_update_entry(source->sin6_addr, &hardwareAddress, 0, NULL,
+			&evicted);
 
 		// check if this request is for us
 
@@ -706,6 +797,8 @@ ndp_receive_solicitation(net_buffer* buffer, bool* reuseBuffer)
 			// TODO: instead of letting the other's request time-out, can we
 			//	reply failure somehow?
 			TRACE(("  not for us\n"));
+			locker.Unlock();
+			ndp_delete_evicted(evicted);
 			return B_ERROR;
 		}
 
@@ -721,6 +814,7 @@ ndp_receive_solicitation(net_buffer* buffer, bool* reuseBuffer)
 			ETHER_ADDRESS_LENGTH);
 		bufferHeader.Sync();
 	}
+	ndp_delete_evicted(evicted);
 
 	// fix source and destination address
 	sockaddr_in6* destination = (sockaddr_in6*)buffer->destination;
@@ -768,9 +862,14 @@ ndp_receive_advertisement(net_buffer* buffer)
 	hardwareAddress.sdl_alen = ETHER_ADDRESS_LENGTH;
 	memcpy(LLADDR(&hardwareAddress), header.link_address, ETHER_ADDRESS_LENGTH);
 
-	MutexLocker locker(sCacheLock);
-	// TODO: take in account ND_NA_FLAGs
-	ndp_update_entry(header.target_address, &hardwareAddress, 0);
+	ndp_entry* evicted = NULL;
+	{
+		MutexLocker locker(sCacheLock);
+		// TODO: take in account ND_NA_FLAGs
+		ndp_update_entry(header.target_address, &hardwareAddress, 0, NULL,
+			&evicted);
+	}
+	ndp_delete_evicted(evicted);
 }
 
 
@@ -872,43 +971,50 @@ ndp_timer(struct net_timer* timer, void* data)
 			break;
 
 		case NDP_STATE_REQUEST_FAILED:
+		{
 			// Requesting the NDP entry failed, we keep it around for a while,
 			// though, so that we won't try to request the same address again
 			// too soon.
+			MutexLocker locker(sCacheLock);
+			if ((entry->flags & NDP_FLAG_REMOVED) != 0)
+				break;
+
 			TRACE(("  requesting NDP entry %p failed!\n", entry));
 			entry->timer_state = NDP_STATE_REMOVE_FAILED;
 			entry->MarkFailed();
 			sStackModule->set_timer(&entry->timer, NDP_REJECT_TIMEOUT);
 			break;
+		}
 
 		case NDP_STATE_REMOVE_FAILED:
 		case NDP_STATE_STALE:
+		{
 			// the entry has aged so much that we're going to remove it
 			TRACE(("  remove NDP entry %p!\n", entry));
 
-			mutex_lock(&sCacheLock);
+			MutexLocker locker(sCacheLock);
 			if ((entry->flags & NDP_FLAG_REMOVED) != 0) {
 				// The entry has already been removed, and is about to be deleted
-				mutex_unlock(&sCacheLock);
 				break;
 			}
 
-			sCache->Remove(entry);
-			mutex_unlock(&sCacheLock);
+			ndp_remove_from_cache(entry);
+			locker.Unlock();
 
 			delete entry;
 			break;
+		}
 
 		default:
 		{
-			// ndp_remove_protocol_entries() can clear entry->protocol while
-			// this runs without sCacheLock, so read it only once. ~ndp_entry()
-			// waits for this timer before the protocol is deleted, which keeps
-			// the local valid.
-			net_datalink_protocol* protocol
-				= atomic_pointer_get(&entry->protocol);
-			if (entry->timer_state > NDP_STATE_LAST_REQUEST || protocol == NULL)
+			MutexLocker locker(sCacheLock);
+			if ((entry->flags & NDP_FLAG_REMOVED) != 0
+				|| entry->timer_state > NDP_STATE_LAST_REQUEST
+				|| entry->protocol == NULL) {
 				break;
+			}
+
+			net_datalink_protocol* protocol = entry->protocol;
 
 			TRACE(("  send request for NDP entry %p!\n", entry));
 
@@ -930,11 +1036,19 @@ ndp_timer(struct net_timer* timer, void* data)
 				}
 			}
 
+			locker.Unlock();
+
 			// we're trying to resolve the address, so keep sending requests
 			status_t status = ndp_send_request(
 				(ipv6_datalink_protocol*)protocol, request);
 			if (status < B_OK)
 				gBufferModule->free(request);
+
+			locker.Lock();
+			if ((entry->flags & NDP_FLAG_REMOVED) != 0
+				|| entry->timer_state > NDP_STATE_LAST_REQUEST) {
+				break;
+			}
 
 			entry->timer_state++;
 			sStackModule->set_timer(&entry->timer, NDP_REQUEST_TIMEOUT);
@@ -946,12 +1060,12 @@ ndp_timer(struct net_timer* timer, void* data)
 
 static status_t
 ndp_start_resolve(ipv6_datalink_protocol* protocol, const in6_addr& address,
-	ndp_entry** _entry)
+	ndp_entry** _entry, ndp_entry** _evicted = NULL)
 {
 	ASSERT_LOCKED_MUTEX(&sCacheLock);
 
 	// create an unresolved entry as a placeholder
-	ndp_entry* entry = ndp_entry::Add(address, NULL, 0);
+	ndp_entry* entry = ndp_entry::Add(address, NULL, 0, _evicted);
 	if (entry == NULL)
 		return B_NO_MEMORY;
 
@@ -1065,8 +1179,7 @@ ndp_remove_protocol_entries(net_datalink_protocol* protocol)
 		if (entry->protocol != protocol)
 			continue;
 
-		sCache->Remove(entry);
-		entry->flags |= NDP_FLAG_REMOVED;
+		ndp_remove_from_cache(entry);
 		entry->protocol = NULL;
 
 		locker.Unlock();
@@ -1074,6 +1187,28 @@ ndp_remove_protocol_entries(net_datalink_protocol* protocol)
 		locker.Lock();
 
 		iterator.Rewind();
+	}
+
+	// Wait for any already-evicted entries belonging to this protocol whose
+	// teardown/timer may still be finishing outside sCacheLock.
+	while (true) {
+		bool pending = false;
+		LearnedEntryList::Iterator evictedIterator
+			= sEvictedEntries.GetIterator();
+		while (evictedIterator.HasNext()) {
+			if (evictedIterator.Next()->protocol == protocol) {
+				pending = true;
+				break;
+			}
+		}
+		if (!pending)
+			break;
+
+		ConditionVariableEntry waitEntry;
+		sEvictedCondition.Add(&waitEntry);
+		locker.Unlock();
+		waitEntry.Wait();
+		locker.Lock();
 	}
 }
 
@@ -1106,6 +1241,11 @@ ipv6_datalink_send_data(net_datalink_protocol* _protocol, net_buffer* buffer)
 		memcpy(buffer->destination, &multicastDestination,
 			sizeof(sockaddr_dl));
 	} else {
+		struct EvictedDeleter {
+			ndp_entry* entry;
+			EvictedDeleter() : entry(NULL) {}
+			~EvictedDeleter() { ndp_delete_evicted(entry); }
+		} evicted;
 		MutexLocker locker(sCacheLock);
 
 		// Lookup destination (we may need to wait for this)
@@ -1113,10 +1253,12 @@ ipv6_datalink_send_data(net_datalink_protocol* _protocol, net_buffer* buffer)
 			((struct sockaddr_in6*)buffer->destination)->sin6_addr);
 		if (entry == NULL) {
 			status_t status = ndp_start_resolve(protocol,
-				((struct sockaddr_in6*)buffer->destination)->sin6_addr, &entry);
+				((struct sockaddr_in6*)buffer->destination)->sin6_addr, &entry,
+				&evicted.entry);
 			if (status < B_OK)
 				return status;
-		}
+		} else
+			ndp_lru_touch(entry);
 
 		if ((entry->flags & NDP_FLAG_REJECT) != 0)
 			return EHOSTUNREACH;
