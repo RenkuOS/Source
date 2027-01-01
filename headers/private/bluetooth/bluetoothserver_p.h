@@ -38,6 +38,9 @@
 #define BT_REQ_REMOVE_DEVICE            'rdRD'
 
 #define BT_REQ_CONN_STATE               'rdCS'
+#define BT_MSG_CONNECT_PAIRED_DEVICE    'btCP'
+	// "bdaddr" (bdaddr_t): connects that paired device when it is not; for
+	// clients that need a link to it, as L2CAP does not set one up
 #define BT_MSG_GET_CONNECTED_DEVICES    'gtCD'
 	// replies with "name" (string), "class_of_device" (3 bytes), "address"
 	// (string) and "battery" (int32 percent, -1 unknown) for every connected

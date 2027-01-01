@@ -37,6 +37,14 @@ static const uint32 kMsgResetTimeout = 'rsTo';
 static const uint32 kMsgSetConnectable = 'stCn';
 static const uint32 kMsgAllowRoleSwitch = 'alRs';
 static const uint32 kMsgSetUpController = 'stUp';
+static const uint32 kMsgReadBufferSize = 'rdBs';
+static const int32 kBufferSizeTries = 5;
+// clear of the other commands sent at startup: asked first at +0.5 s,
+// retries land between the setup steps and after the reconnect
+static const bigtime_t kBufferSizeRetry = 1500000;
+static const uint32 kMsgReconnectAudio = 'rcAu';
+// longer than the page timeout of the controllers (5.12 s by default)
+static const bigtime_t kReconnectInterval = 6000000;
 #include "Debug.h"
 #include "DeskbarReplicant.h"
 #include "LocalDeviceImpl.h"
@@ -252,16 +260,89 @@ void BluetoothServer::MessageReceived(BMessage* message)
 			return;
 		}
 
+		case kMsgReadBufferSize:
 		case kMsgSetConnectable:
 		case kMsgAllowRoleSwitch:
 		{
+			// Internal setup messages: their BMessageRunners deliver them
+			// with the server itself as the reply target.
+			if (message->IsSourceRemote())
+				return;
 			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
 			if (lDeviceImpl == NULL)
 				return;
-			if (message->what == kMsgSetConnectable)
+			if (message->what == kMsgReadBufferSize) {
+				// commands sent soon after the controller is opened can get
+				// lost: asked again until it answers
+				int32 tries = message->GetInt32("tries", 0);
+				if (lDeviceImpl->ReadBufferSize()
+					&& tries < kBufferSizeTries) {
+					BMessage again(kMsgReadBufferSize);
+					again.AddInt32("hci_id", lDeviceImpl->GetID());
+					again.AddInt32("tries", tries + 1);
+					BMessageRunner::StartSending(be_app_messenger, &again,
+						kBufferSizeRetry, 1);
+				}
+			} else if (message->what == kMsgSetConnectable)
 				lDeviceImpl->SetConnectable();
 			else
 				lDeviceImpl->AllowRoleSwitch();
+			return;
+		}
+
+		case kMsgReconnectAudio:
+		{
+			// Internal: sent by the BMessageRunners of the setup, with the
+			// server itself as the reply target.
+			if (message->IsSourceRemote())
+				return;
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			int32 index;
+			if (lDeviceImpl == NULL
+				|| message->FindInt32("index", &index) != B_OK
+				|| !lDeviceImpl->ReconnectAudioDevice(index)) {
+				return;
+			}
+
+			// the next one once the controller gave up paging this one
+			BMessage next(kMsgReconnectAudio);
+			next.AddInt32("hci_id", lDeviceImpl->GetID());
+			next.AddInt32("index", index);
+			BMessageRunner::StartSending(be_app_messenger, &next,
+				kReconnectInterval, 1);
+			return;
+		}
+
+		case kMsgConnectTimeout:
+		{
+			// Internal, as kMsgReconnectAudio
+			if (message->IsSourceRemote())
+				return;
+			LocalDeviceImpl* lDeviceImpl = LocateDelegateFromMessage(message);
+			const bdaddr_t* address;
+			ssize_t size;
+			uint32 attempt;
+			if (lDeviceImpl != NULL && message->FindData("bdaddr", B_ANY_TYPE,
+					(const void**)&address, &size) == B_OK
+				&& size == sizeof(bdaddr_t)
+				&& message->FindUInt32("attempt", &attempt) == B_OK) {
+				lDeviceImpl->ConnectTimedOut(*address, attempt);
+			}
+			return;
+		}
+
+		case BT_MSG_CONNECT_PAIRED_DEVICE:
+		{
+			const bdaddr_t* address;
+			ssize_t size;
+			if (message->FindData("bdaddr", B_ANY_TYPE, (const void**)&address,
+					&size) != B_OK || size != sizeof(bdaddr_t)) {
+				return;
+			}
+			for (int32 i = 0; i < fLocalDevicesList.CountItems(); i++) {
+				if (fLocalDevicesList.ItemAt(i)->ConnectPairedDevice(*address))
+					break;
+			}
 			return;
 		}
 
@@ -504,8 +585,8 @@ BluetoothServer::_AddLocalDevice(const char* path)
 
 	// Commands sent right after the controller is opened, or right
 	// after another one, can get lost: send HCI_Reset after a short delay
-	// and start SetConnectable/AllowRoleSwitch from its Command Complete
-	// (or on reset timeout / failure).
+	// and start the setup from its Command Complete (or on reset timeout
+	// or failure).
 	BMessage reset(kMsgResetDevice);
 	reset.AddInt32("hci_id", lDeviceImpl->GetID());
 	BMessageRunner::StartSending(be_app_messenger, &reset, 200000, 1);
@@ -524,6 +605,10 @@ BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 		LocalDeviceImpl::kSetUpClassOfDevice
 	};
 	bigtime_t delay = 500000;
+	BMessage bufferSize(kMsgReadBufferSize);
+	bufferSize.AddInt32("hci_id", id);
+	BMessageRunner::StartSending(be_app_messenger, &bufferSize, delay, 1);
+	delay += 250000;
 	for (size_t i = 0; i < B_COUNT_OF(kSetUpSteps); i++) {
 		BMessage setUp(kMsgSetUpController);
 		setUp.AddInt32("hci_id", id);
@@ -539,6 +624,14 @@ BluetoothServer::_ScheduleDeviceSetup(hci_id id)
 	roleSwitch.AddInt32("hci_id", id);
 	BMessageRunner::StartSending(be_app_messenger, &roleSwitch,
 		delay + 1000000, 1);
+	// With the link policy in place, reconnect the paired speakers and
+	// headphones, as the last step. With a second controller, each one
+	// runs this: both would try the same paired speaker.
+	BMessage reconnect(kMsgReconnectAudio);
+	reconnect.AddInt32("hci_id", id);
+	reconnect.AddInt32("index", 0);
+	BMessageRunner::StartSending(be_app_messenger, &reconnect,
+		delay + 1500000, 1);
 }
 
 
