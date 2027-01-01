@@ -365,6 +365,7 @@ private:
 			cap_mode			fLineCapMode;
 			join_mode			fLineJoinMode;
 			float				fMiterLimit;
+			agg::filling_rule_e	fFillRule;
 
 			PatternHandler		fPatternHandler;
 
