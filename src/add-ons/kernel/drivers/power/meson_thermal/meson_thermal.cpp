@@ -19,7 +19,9 @@
 
 	A wrong reading must not do that. It takes kCriticalReadings in a row, and
 	the SoC must have been seen warming up: it can't get from below
-	kHotTemperature to the critical temperature between two readings.
+	kHotTemperature to the critical temperature between two readings. A wrong
+	low reading must not undo that either: the SoC counts as cooled down only
+	after kCoolReadings below kHotTemperature in a row.
 */
 
 
@@ -44,6 +46,7 @@ static const int32 kHotTemperature = 90;
 
 static const bigtime_t kReadInterval = 1000000;
 static const int32 kCriticalReadings = 3;
+static const int32 kCoolReadings = 3;
 static const bigtime_t kGracePeriod = 30000000;
 
 // as pch_thermal and acpi_thermal
@@ -92,6 +95,7 @@ critical_thread(void*)
 	bool warmedUp = false;
 	bool ignored = false;
 	int32 criticalReadings = 0;
+	int32 coolReadings = 0;
 	bigtime_t pressed = 0;
 
 	while (!sQuit) {
@@ -102,12 +106,18 @@ critical_thread(void*)
 			continue;
 
 		if (celsius < kCriticalTemperature) {
-			warmedUp = celsius >= kHotTemperature;
 			ignored = false;
 			criticalReadings = 0;
-			pressed = 0;
+			if (celsius >= kHotTemperature) {
+				warmedUp = true;
+				coolReadings = 0;
+			} else if (++coolReadings >= kCoolReadings) {
+				warmedUp = false;
+				pressed = 0;
+			}
 			continue;
 		}
+		coolReadings = 0;
 		if (!warmedUp) {
 			if (!ignored) {
 				dprintf("meson_thermal: ignoring a sudden %" B_PRId32 " C\n",
