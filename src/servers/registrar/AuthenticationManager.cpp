@@ -570,7 +570,17 @@ public:
 				"writing: %s\n", kPasswdFile, strerror(errno));
 		}
 
-		FileCloser shadowFile(fopen(kShadowPwdFile, "w"));
+		FileCloser shadowFile;
+		int shadowFD = open(kShadowPwdFile,
+			O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+		if (shadowFD >= 0) {
+			fchmod(shadowFD, 0600);
+			FILE* file = fdopen(shadowFD, "w");
+			if (file != NULL)
+				shadowFile.SetTo(file);
+			else
+				close(shadowFD);
+		}
 		if (!shadowFile.IsSet()) {
 			debug_printf("REG: Failed to open shadow passwd file \"%s\" for "
 				"writing: %s\n", kShadowPwdFile, strerror(errno));
@@ -580,8 +590,10 @@ public:
 		for (map<uid_t, User*>::const_iterator it = fUsersByID.begin();
 			 it != fUsersByID.end(); ++it) {
 			User* user = it->second;
-			user->WritePasswdLine(passwdFile.Get());
-			user->WriteShadowPwdLine(shadowFile.Get());
+			if (passwdFile.IsSet())
+				user->WritePasswdLine(passwdFile.Get());
+			if (shadowFile.IsSet())
+				user->WriteShadowPwdLine(shadowFile.Get());
 		}
 	}
 
@@ -692,6 +704,7 @@ public:
 		if (!groupFile.IsSet()) {
 			debug_printf("REG: Failed to open group file \"%s\" for "
 				"writing: %s\n", kGroupFile, strerror(errno));
+			return;
 		}
 
 		// write groups
