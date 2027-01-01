@@ -1467,7 +1467,7 @@ write_data(net_buffer* _buffer, size_t offset, const void* data, size_t size)
 
 	ParanoiaChecker _(buffer);
 
-	if (offset + size > buffer->size)
+	if (offset > buffer->size || size > buffer->size - offset)
 		return B_BAD_VALUE;
 	if (size == 0)
 		return B_OK;
@@ -1514,7 +1514,7 @@ read_data(net_buffer* _buffer, size_t offset, void* data, size_t size)
 
 	ParanoiaChecker _(buffer);
 
-	if (offset + size > buffer->size)
+	if (offset > buffer->size || size > buffer->size - offset)
 		return B_BAD_VALUE;
 	if (size == 0)
 		return B_OK;
@@ -1949,7 +1949,7 @@ append_cloned_data(net_buffer* _buffer, net_buffer* _source, uint32 offset,
 	ParanoiaChecker _(buffer);
 	ParanoiaChecker _2(source);
 
-	if (source->size < offset + bytes || source->size < offset)
+	if (offset > source->size || bytes > source->size - offset)
 		return B_BAD_VALUE;
 
 	// find data_node to start with from the source buffer
@@ -2126,8 +2126,10 @@ restore_header(net_buffer* _buffer, uint32 offset, void* data, size_t bytes)
 
 	if (offset < buffer->stored_header_length) {
 		data_node* node = buffer->buffers.First();
+		size_t headerRemaining = buffer->stored_header_length - offset;
 		if (node == NULL
-			|| offset + bytes > buffer->stored_header_length + buffer->size)
+			|| (bytes > headerRemaining
+				&& bytes - headerRemaining > buffer->size))
 			return B_BAD_VALUE;
 
 		// We have the data, so copy it out
@@ -2162,8 +2164,10 @@ append_restored_header(net_buffer* buffer, net_buffer* _source, uint32 offset,
 
 	if (offset < source->stored_header_length) {
 		data_node* node = source->buffers.First();
+		size_t headerRemaining = source->stored_header_length - offset;
 		if (node == NULL
-			|| offset + bytes > source->stored_header_length + source->size)
+			|| (bytes > headerRemaining
+				&& bytes - headerRemaining > source->size))
 			return B_BAD_VALUE;
 
 		// We have the data, so copy it out
@@ -2204,7 +2208,7 @@ direct_access(net_buffer* _buffer, uint32 offset, size_t size,
 	//TRACE(("direct_access(buffer %p, offset %ld, size %ld)\n", buffer, offset,
 	//	size));
 
-	if (offset + size > buffer->size)
+	if (offset > buffer->size || size > buffer->size - offset)
 		return B_BAD_VALUE;
 
 	// find node to access
@@ -2227,7 +2231,7 @@ checksum_data(net_buffer* _buffer, uint32 offset, size_t size, bool finalize)
 {
 	net_buffer_private* buffer = (net_buffer_private*)_buffer;
 
-	if (offset + size > buffer->size || size == 0)
+	if (size == 0 || offset > buffer->size || size > buffer->size - offset)
 		return B_BAD_VALUE;
 
 	// find first node to read from
