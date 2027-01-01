@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app thin_ellipses ;
+
+# Tests the running app_server.
+SimpleTest thin_ellipses_test :
+	thin_ellipses_test.cpp
+	: be [ TargetLibsupc++ ]
+;
