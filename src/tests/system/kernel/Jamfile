@@ -164,7 +164,8 @@ SimpleTest yield_test : yield_test.cpp ;
 
 SimpleTest sigint_bug113_test : sigint_bug113_test.cpp ;
 
-ObjectHdrs nvme_suspend_test.cpp : $(HAIKU_TOP) src add-ons kernel drivers disk nvme ;
+ObjectHdrs nvme_suspend_test.cpp
+	: [ FDirName $(HAIKU_TOP) src add-ons kernel drivers disk nvme ] ;
 SimpleTest nvme_suspend_test : nvme_suspend_test.cpp ;
 
 SimpleTest sigsuspend_test : sigsuspend_test.cpp ;
