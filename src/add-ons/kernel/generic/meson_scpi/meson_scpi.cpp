@@ -225,7 +225,10 @@ init()
 	volatile uint32* toSCP = sDoorbells + sLowPriority.toSCP / 4;
 	toSCP[kClear] = toSCP[kState];
 
-	// without it the machine works, but may not stay off
+	// Without this hook the machine works, but may not stay off. That is also so
+	// if nothing loads this module: today only meson_thermal does, when /dev/power
+	// is first scanned (by power_daemon). B_KEEP_LOADED keeps the hook from then
+	// on, also if meson_thermal finds no temperature and gives up.
 	if (register_kernel_shutdown_hook(&prepare_power_off, NULL, NULL) != B_OK)
 		ERROR("the power key will not be released before a power off\n");
 	return B_OK;
@@ -249,7 +252,7 @@ std_ops(int32 op, ...)
 static meson_scpi_module_info sModule = {
 	{
 		MESON_SCPI_MODULE_NAME,
-		0,
+		B_KEEP_LOADED,
 		std_ops
 	},
 	get_temperature
