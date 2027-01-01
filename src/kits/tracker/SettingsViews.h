@@ -119,6 +119,11 @@ private:
 	BCheckBox* fShowFullPathInTitleBarCheckBox;
 	BCheckBox* fSingleWindowBrowseCheckBox;
 	BCheckBox* fShowNavigatorCheckBox;
+	BCheckBox* fShowSidebarCheckBox;
+	BCheckBox* fShowBreadcrumbBarCheckBox;
+	BCheckBox* fShowTabsCheckBox;
+	BCheckBox* fShowToolbarCheckBox;
+	BCheckBox* fShowZebraStripesCheckBox;
 	BCheckBox* fOutlineSelectionCheckBox;
 	BCheckBox* fSortFolderNamesFirstCheckBox;
 	BCheckBox* fHideDotFilesCheckBox;
@@ -128,6 +133,11 @@ private:
 	bool fShowFullPathInTitleBar;
 	bool fSingleWindowBrowse;
 	bool fShowNavigator;
+	bool fShowSidebar;
+	bool fShowBreadcrumbBar;
+	bool fShowTabs;
+	bool fShowToolbar;
+	bool fShowZebraStripes;
 	bool fTransparentSelection;
 	bool fSortFolderNamesFirst;
 	bool fHideDotFiles;
