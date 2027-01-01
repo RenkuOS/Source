@@ -2650,9 +2650,16 @@ _vm_map_file(team_id team, const char* name, void** _address,
 	if (status != B_OK)
 		return status;
 
-	if ((offset % B_PAGE_SIZE) != 0)
+	if ((offset % B_PAGE_SIZE) != 0 || offset < 0)
+		return B_BAD_VALUE;
+	if (size == 0 || size > SIZE_MAX - B_PAGE_SIZE + 1)
 		return B_BAD_VALUE;
 	size = PAGE_ALIGN(size);
+	if (fd >= 0
+		&& (size > (uint64)INT64_MAX
+			|| (uint64)offset > (uint64)INT64_MAX - size)) {
+		return B_BAD_VALUE;
+	}
 
 	if (mapping == REGION_NO_PRIVATE_MAP)
 		protection |= B_SHARED_AREA;
