@@ -1026,17 +1026,14 @@ Painter::FillRect(const BRect& r) const
 	BRect deviceRect(a, b);
 	if (fDrawingMode == B_OP_ALPHA && fAlphaSrcMode == B_PIXEL_ALPHA
 		&& (fAlphaFncMode == B_ALPHA_COMPOSITE
-			|| (fAlphaFncMode == B_ALPHA_COMPOSITE_CLEAR
-				&& !gSubpixelAntialiasing))
+			|| fAlphaFncMode == B_ALPHA_COMPOSITE_CLEAR)
 		&& fMaskedUnpackedScanline == NULL && fPatternHandler.IsSolid()
 		&& _TranslateToWholePixels(deviceRect)) {
 		// The generic path covers a pixel aligned rect with whole pixel
 		// spans only, so it replaces with opaque colors and skips fully
 		// transparent ones. Partial alpha stays on the generic path.
 		// CLEAR zeroes all four channels (comp_op_rgba_clear at full
-		// cover). With subpixel anti-aliasing the generic path leaves the
-		// left column alone (AggCompOpAdapter::blend_solid_hspan_subpix()
-		// draws nothing), so that keeps the generic path.
+		// cover).
 		if (fAlphaFncMode == B_ALPHA_COMPOSITE_CLEAR) {
 			const rgb_color transparent = { 0, 0, 0, 0 };
 			FillRect(deviceRect, transparent);
