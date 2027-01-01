@@ -16,6 +16,10 @@
 #include "efi_platform.h"
 #include "mmu.h"
 
+#if defined(__i386__) || defined(__x86_64__)
+#	include "managed_pages.h"
+#endif
+
 
 //#define TRACE_MMU
 #ifdef TRACE_MMU
@@ -48,14 +52,31 @@ static addr_t sNextVirtualAddress = KERNEL_LOAD_BASE + kMaxKernelSize;
 static memory_region *allocated_regions = NULL;
 
 
+// Only allocate kernel-owned pages in the physical memory that the x86
+// kernel can manage and that the loader can address.
+static efi_status
+allocate_kernel_pages(size_t pages, efi_physical_addr* address)
+{
+#if defined(__i386__)
+	return allocate_managed_pages(kBootServices, pages,
+		kEfiManagedMemoryHigh32 - 1, address, true);
+#elif defined(__x86_64__)
+	return allocate_managed_pages(kBootServices, pages,
+		kEfiManagedMemoryHigh64 - 1, address, true);
+#else
+	return kBootServices->AllocatePages(AllocateAnyPages,
+		EfiLoaderData, pages, address);
+#endif
+}
+
+
 extern "C" phys_addr_t
 mmu_allocate_page()
 {
 	TRACE("%s: called\n", __func__);
 
 	efi_physical_addr addr;
-	efi_status s = kBootServices->AllocatePages(AllocateAnyPages,
-		EfiLoaderData, 1, &addr);
+	efi_status s = allocate_kernel_pages(1, &addr);
 
 	if (s != EFI_SUCCESS)
 		panic("Unabled to allocate memory: %li", s);
@@ -97,10 +118,9 @@ platform_allocate_region(void **_address, size_t size, uint8 protection)
 {
 	TRACE("%s: called\n", __func__);
 
-	size_t pages = ROUNDUP(size, B_PAGE_SIZE) / B_PAGE_SIZE;
+	size_t pages = size / B_PAGE_SIZE + (size % B_PAGE_SIZE != 0);
 	efi_physical_addr addr = 0;
-	efi_status status = kBootServices->AllocatePages(AllocateAnyPages,
-		EfiLoaderData, pages, &addr);
+	efi_status status = allocate_kernel_pages(pages, &addr);
 
 	if (status != EFI_SUCCESS)
 		return B_NO_MEMORY;
@@ -152,9 +172,16 @@ platform_allocate_region_below(void **_address, size_t size, phys_addr_t maxAddr
 	TRACE("%s: called\n", __func__);
 
 	efi_physical_addr addr = maxAddress;
-	size_t pages = ROUNDUP(size, B_PAGE_SIZE) / B_PAGE_SIZE;
+	size_t pages = size / B_PAGE_SIZE + (size % B_PAGE_SIZE != 0);
+#if defined(__i386__) || defined(__x86_64__)
+	const efi_physical_addr limit = sizeof(void*) == 4
+		? kEfiManagedMemoryHigh32 - 1 : kEfiManagedMemoryHigh64 - 1;
+	efi_status status = allocate_managed_pages(kBootServices, pages,
+		maxAddress < limit ? maxAddress : limit, &addr);
+#else
 	efi_status status = kBootServices->AllocatePages(AllocateMaxAddress,
 		EfiLoaderData, pages, &addr);
+#endif
 	if (status != EFI_SUCCESS)
 		return B_NO_MEMORY;
 
