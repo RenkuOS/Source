@@ -44,12 +44,15 @@ strcasecmp(const char *s1, const char *s2)
 	const u_char *us1 = (const u_char *)s1;
 	const u_char *us2 = (const u_char *)s2;
 
-	while (tolower(*us1) == tolower(*us2++)) {
+	// the table stays the same, don't look it up for each character
+	const int *lower = *__ctype_tolower_loc();
+
+	while (lower[*us1] == lower[*us2++]) {
 		if (*us1++ == '\0')
 			return 0;
 	}
 
-	return tolower(*us1) - tolower(*--us2);
+	return lower[*us1] - lower[*--us2];
 }
 
 
@@ -59,10 +62,11 @@ strncasecmp(const char *s1, const char *s2, size_t n)
 	if (n != 0) {
 		const u_char *us1 = (const u_char *)s1;
 		const u_char *us2 = (const u_char *)s2;
+		const int *lower = *__ctype_tolower_loc();
 
 		do {
-			if (tolower(*us1) != tolower(*us2++))
-				return tolower(*us1) - tolower(*--us2);
+			if (lower[*us1] != lower[*us2++])
+				return lower[*us1] - lower[*--us2];
 			if (*us1++ == '\0')
 				break;
 		} while (--n != 0);
