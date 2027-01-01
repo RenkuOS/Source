@@ -291,10 +291,10 @@ DataSource::FindSource(const char* internalName)
 /*static*/ int32
 DataSource::IndexOf(const DataSource* source)
 {
-	const char* name = source->Name();
+	const char* name = source->InternalName();
 
 	for (uint32 i = 0; i < kSourcesCount; i++) {
-		if (!strcmp(kSources[i]->Name(), name))
+		if (!strcmp(kSources[i]->InternalName(), name))
 			return i;
 	}
 

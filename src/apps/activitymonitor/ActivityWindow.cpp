@@ -276,14 +276,8 @@ ActivityWindow::_LoadSettings(BMessage& settings)
 status_t
 ActivityWindow::_SaveSettings()
 {
-	BFile file;
-	status_t status = _OpenSettings(file, B_WRITE_ONLY | B_CREATE_FILE
-		| B_ERASE_FILE);
-	if (status < B_OK)
-		return status;
-
 	BMessage settings('actm');
-	status = settings.AddRect("window frame", Frame());
+	status_t status = settings.AddRect("window frame", Frame());
 	if (status != B_OK)
 		return status;
 
@@ -307,13 +301,16 @@ ActivityWindow::_SaveSettings()
 		if (status == B_OK)
 			status = settings.AddMessage("activity view", &viewState);
 		if (status != B_OK)
-			break;
+			return status;
 	}
 
-	if (status == B_OK)
-		status = settings.Flatten(&file);
+	// Only replace the old settings once the new ones are complete
+	BFile file;
+	status = _OpenSettings(file, B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+	if (status != B_OK)
+		return status;
 
-	return status;
+	return settings.Flatten(&file);
 }
 
 

@@ -709,7 +709,7 @@ ActivityView::SaveState(BMessage& state) const
 		if (status != B_OK)
 			return status;
 
-		BString name = source->Name();
+		BString name = source->InternalName();
 		name << " color";
 		rgb_color color = source->Color();
 		state.AddData(name.String(), B_RGB_COLOR_TYPE, &color,
@@ -766,7 +766,7 @@ ActivityView::FindDataSource(const DataSource* search)
 
 	for (int32 i = fSources.CountItems(); i-- > 0;) {
 		DataSource* source = fSources.ItemAt(i);
-		if (!strcmp(source->Name(), search->Name()))
+		if (!strcmp(source->InternalName(), search->InternalName()))
 			return source;
 	}
 
@@ -819,9 +819,15 @@ ActivityView::AddDataSource(const DataSource* source, const BMessage* state)
 		if (sourceDeleter.Failed())
 			return B_NO_MEMORY;
 
-		BString colorName = source->Name();
-		colorName << " color";
 		if (state != NULL) {
+			BString colorName = source->InternalName();
+			colorName << " color";
+			if (!state->HasData(colorName.String(), B_RGB_COLOR_TYPE)) {
+				// older settings used the translated name
+				colorName = source->Name();
+				colorName << " color";
+			}
+
 			const rgb_color* color = NULL;
 			ssize_t colorLength;
 			if (state->FindData(colorName.String(), B_RGB_COLOR_TYPE, i,
