@@ -210,6 +210,9 @@ private:
 								uint8 device, uint8 function);
 			bool			_IsHotplugPort(PCIDev* dev, uint8* capability);
 			bool			_IsPortLinkUp(PCIDev* dev, uint8 capability);
+			bool			_IsSlotPowerOff(PCIDev* dev, uint8 capability);
+			bool			_IsPortOccupied(PCIDev* dev, uint8 capability);
+			void			_PowerOnSlot(PCIDev* dev, uint8 capability);
 			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
 								uint8& last, uint8 limit, int depth = 0);
 			void			_HotplugDiscoverBus(PCIBus* bus);
@@ -217,7 +220,7 @@ private:
 								struct bus_needs& needs);
 			status_t		_HotplugAssignBus(PCIBus* bus);
 			void			_HotplugInitWindows(PCIDev* port);
-			status_t		_HotplugAdd(PCIDev* port,
+			status_t		_HotplugAdd(PCIDev* port, uint8 capability,
 								struct pci_hotplug_changes& changes);
 			void			_HotplugRelease(PCIBus* bus);
 			void			_HotplugRemove(PCIDev* port,

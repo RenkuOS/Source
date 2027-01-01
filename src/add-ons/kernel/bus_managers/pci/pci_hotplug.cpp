@@ -29,6 +29,7 @@
 #define PCIE_LINK_CAPABILITIES	0x0c
 #define PCIE_LINK_STATUS		0x12
 #define PCIE_SLOT_CAPABILITIES	0x14
+#define PCIE_SLOT_CONTROL		0x18
 #define PCIE_SLOT_STATUS		0x1a
 
 #define PCIE_TYPE_ROOT_PORT		0x4
@@ -198,6 +199,46 @@ PCI::_IsPortLinkUp(PCIDev* dev, uint8 capability)
 	// presence detect
 	return (ReadConfig(dev, capability + PCIE_SLOT_STATUS, 2) & (1 << 6))
 		!= 0;
+}
+
+
+/*!	Whether the port has a power controller, and it is switched off. */
+bool
+PCI::_IsSlotPowerOff(PCIDev* dev, uint8 capability)
+{
+	return (ReadConfig(dev, capability + PCIE_SLOT_CAPABILITIES, 4)
+			& (1 << 1)) != 0
+		&& (ReadConfig(dev, capability + PCIE_SLOT_CONTROL, 2)
+			& (1 << 10)) != 0;
+}
+
+
+/*!	Whether a port with nothing behind it should be looked at: its link is up,
+	or a card sits in a slot without power, as empty slots usually have none.
+*/
+bool
+PCI::_IsPortOccupied(PCIDev* dev, uint8 capability)
+{
+	if (_IsPortLinkUp(dev, capability))
+		return true;
+	return _IsSlotPowerOff(dev, capability)
+		&& (ReadConfig(dev, capability + PCIE_SLOT_STATUS, 2) & (1 << 6)) != 0;
+}
+
+
+void
+PCI::_PowerOnSlot(PCIDev* dev, uint8 capability)
+{
+	uint16 control = ReadConfig(dev, capability + PCIE_SLOT_CONTROL, 2);
+	control &= ~(1 << 10);
+	if ((ReadConfig(dev, capability + PCIE_SLOT_CAPABILITIES, 4)
+			& (1 << 4)) != 0) {
+		// power indicator on
+		control = (control & ~(3 << 8)) | (1 << 8);
+	}
+	WriteConfig(dev, capability + PCIE_SLOT_CONTROL, 2, control);
+	dprintf("PCI: hot plug: switched on the slot at %02x:%02x.%x\n", dev->bus,
+		dev->device, dev->function);
 }
 
 
@@ -668,7 +709,8 @@ note_added_classes(PCIBus* bus, pci_hotplug_changes& changes)
 
 
 status_t
-PCI::_HotplugAdd(PCIDev* port, pci_hotplug_changes& changes)
+PCI::_HotplugAdd(PCIDev* port, uint8 capability,
+	pci_hotplug_changes& changes)
 {
 	PCIBus* bus = port->child;
 	uint8 secondary = ReadConfig(port, PCI_secondary_bus, 1);
@@ -679,8 +721,13 @@ PCI::_HotplugAdd(PCIDev* port, pci_hotplug_changes& changes)
 		return B_BAD_VALUE;
 	}
 
-	// the device may take a while to answer after the link came up
+	// the device may take a while to answer after the link came up, and the
+	// link to come up after the power
 	bigtime_t deadline = system_time() + 1000000;
+	if (_IsSlotPowerOff(port, capability)) {
+		_PowerOnSlot(port, capability);
+		deadline += 1000000;
+	}
 	while (true) {
 		uint16 vendor = ReadConfig(port->domain, secondary, 0, 0,
 			PCI_vendor_id, 2);
@@ -782,12 +829,12 @@ PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed,
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		uint8 capability;
 		if (_IsHotplugPort(dev, &capability)) {
-			bool up = _IsPortLinkUp(dev, capability);
-			bool populated = dev->child->child != NULL;
-			if (up && !populated) {
-				if (_HotplugAdd(dev, changes) == B_OK)
+			if (dev->child->child == NULL) {
+				if (_IsPortOccupied(dev, capability)
+					&& _HotplugAdd(dev, capability, changes) == B_OK) {
 					added++;
-			} else if (!up && populated
+				}
+			} else if (!_IsPortLinkUp(dev, capability)
 				&& ReadConfig(dev->child->child, PCI_vendor_id, 2) == 0xffff) {
 				// (a link that only retrains leaves the devices alone)
 				_HotplugRemove(dev, changes);
@@ -881,7 +928,7 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed)
 
 
 /*!	Looks for hot plug ports whose link does not match what is behind them:
-	a link that came up over an empty port, or one that went down while
+	a link or a card behind an empty port, or a link that went down while
 	nothing answers behind the port anymore (a link that drops for a moment,
 	while it retrains, leaves the devices alone).
 */
@@ -891,15 +938,15 @@ PCI::_HotplugCheck(PCIBus* bus, bool& populated, bool& changed)
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		uint8 capability;
 		if (_IsHotplugPort(dev, &capability)) {
-			bool up = _IsPortLinkUp(dev, capability);
 			PCIDev* behind = dev->child->child;
 			if (behind == NULL) {
-				if (up)
+				if (_IsPortOccupied(dev, capability))
 					changed = true;
 				continue;
 			}
 			populated = true;
-			if (!up && ReadConfig(behind, PCI_vendor_id, 2) == 0xffff) {
+			if (!_IsPortLinkUp(dev, capability)
+				&& ReadConfig(behind, PCI_vendor_id, 2) == 0xffff) {
 				changed = true;
 				continue;
 			}
