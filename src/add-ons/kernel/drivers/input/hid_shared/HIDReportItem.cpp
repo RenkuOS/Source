@@ -16,7 +16,8 @@
 
 HIDReportItem::HIDReportItem(HIDReport *report, uint32 bitOffset,
 	uint8 bitLength, bool hasData, bool isArray, bool isRelative,
-	uint32 minimum, uint32 maximum, uint32 usage)
+	uint32 minimum, uint32 maximum, uint32 usage, uint32 usageOffset,
+	uint32 usageCount)
 	:	fReport(report),
 		fByteOffset(bitOffset / 8),
 		fShift(bitOffset % 8),
@@ -34,6 +35,8 @@ HIDReportItem::HIDReportItem(HIDReport *report, uint32 bitOffset,
 		fUnitExponent(0),
 		fUnit(0),
 		fUsage(usage),
+		fUsageOffset(usageOffset),
+		fUsageCount(usageCount),
 		fData(0),
 		fValid(false)
 {
