@@ -2,20 +2,22 @@
 # First we set up a bunch of environment variables that we want everyone
 # to inherit
 #
+# This runs twice at every boot and in login shells. Every command that is
+# started here delays the desktop, so start as few as possible.
+#
 
 export HOME=/boot/home
 
 BUILDHOME=/boot/system/develop
 
-case `uname -m` in
+BE_HOST_CPU=`uname -m`
+case $BE_HOST_CPU in
 BePC|Intel|unknown)
 	BE_HOST_CPU=x86
 	;;
 BeMac|BeBox)
 	BE_HOST_CPU=ppc
 	;;
-*)
-	BE_HOST_CPU=`uname -m`
 esac
 
 # not used by Haiku, but by (legacy) applications (e.g. Pe)
@@ -37,9 +39,17 @@ else
 fi
 
 # Locale
-export LC_MESSAGES=`locale --message`
-export LC_NUMERIC=`locale --format`
-export LC_TIME=`locale --time`
+# (prints one line for each option, in this order)
+_locale=`locale --message --format --time`
+export LC_MESSAGES="${_locale%%
+*}"
+_locale="${_locale#*
+}"
+export LC_NUMERIC="${_locale%%
+*}"
+export LC_TIME="${_locale#*
+}"
+unset _locale
 export LC_COLLATE=$LC_MESSAGES
 export LC_CTYPE=$LC_MESSAGES
 export LC_MONETARY=$LC_NUMERIC
@@ -58,26 +68,33 @@ export GROUP=`id -gn`
 # XDG Base Directory Specification
 #
 # http://standards.freedesktop.org/basedir-spec/basedir-spec-latest.html
+#
+# These are the paths "finddir" prints for the constants in the comments.
 
 # defaults to ~/.config
-export XDG_CONFIG_HOME="`finddir B_USER_SETTINGS_DIRECTORY`"
+# B_USER_SETTINGS_DIRECTORY
+export XDG_CONFIG_HOME="$HOME/config/settings"
 
 # defaults to ~/.local/share
-export XDG_DATA_HOME="`finddir B_USER_NONPACKAGED_DATA_DIRECTORY`"
+# B_USER_NONPACKAGED_DATA_DIRECTORY
+export XDG_DATA_HOME="$HOME/config/non-packaged/data"
 
 # defaults to ~/.local/state
-export XDG_STATE_HOME="`finddir B_USER_VAR_DIRECTORY`"
+# B_USER_VAR_DIRECTORY
+export XDG_STATE_HOME="$HOME/config/var"
 
 # defaults to /etc/xdg
-export XDG_CONFIG_DIRS="`finddir B_SYSTEM_SETTINGS_DIRECTORY`"
+# B_SYSTEM_SETTINGS_DIRECTORY
+export XDG_CONFIG_DIRS="/boot/system/settings"
 # XXX: Should we add B_USER_ETC_DIRECTORY?
 
 # default to /usr/local/share/:/usr/share/
-export XDG_DATA_DIRS="`finddir B_SYSTEM_NONPACKAGED_DATA_DIRECTORY`:\
-`finddir B_SYSTEM_DATA_DIRECTORY`"
+# B_SYSTEM_NONPACKAGED_DATA_DIRECTORY:B_SYSTEM_DATA_DIRECTORY
+export XDG_DATA_DIRS="/boot/system/non-packaged/data:/boot/system/data"
 
 # defaults to ~/.cache
-export XDG_CACHE_HOME="`finddir B_USER_CACHE_DIRECTORY`"
+# B_USER_CACHE_DIRECTORY
+export XDG_CACHE_HOME="$HOME/config/cache"
 
 # TODO:
 # This one is used for session stuff (sockets, pipes...)
