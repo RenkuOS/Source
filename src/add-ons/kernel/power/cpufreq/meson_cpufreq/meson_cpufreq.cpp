@@ -149,9 +149,10 @@ cpufreq_thread(void*)
 
 		if (wanted != current) {
 			status_t status = sSCPI->set_point(wanted);
-			if (status == B_OK)
-				current = wanted;
-			else if (!failed) {
+			// After a timeout the firmware may still set the point: send the next
+			// one in any case.
+			current = status == B_OK ? wanted : -1;
+			if (status != B_OK && !failed) {
 				ERROR("could not set %" B_PRIu32 " MHz: %s\n",
 					megahertz(wanted), strerror(status));
 			}
