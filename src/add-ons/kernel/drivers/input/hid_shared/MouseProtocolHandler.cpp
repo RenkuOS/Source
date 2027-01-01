@@ -120,6 +120,8 @@ MouseProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 					return result;
 				if (result == B_BUSY)
 					continue;
+				if (result != B_OK)
+					return result;
 
 				if (!IS_USER_ADDRESS(buffer)
 					|| user_memcpy(buffer, &movement, sizeof(movement))
@@ -127,7 +129,7 @@ MouseProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 					return B_BAD_ADDRESS;
 				}
 
-				return result;
+				return B_OK;
 			}
 		}
 
