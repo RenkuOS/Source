@@ -102,6 +102,41 @@ static vchiq_tx sTx;
 static vchiq_rx sRx;
 	// only the receiving thread uses it
 
+// A service's local port is its index in the table.
+static const uint32 kMaxServices = 64;
+
+enum {
+	SERVICE_OPENING,
+	SERVICE_OPEN,
+	SERVICE_CLOSING,
+		// we sent CLOSE and wait for the firmware's
+	SERVICE_CLOSED
+};
+
+struct vchiq_service {
+	uint32				fourcc;
+	uint32				localPort;
+	uint32				remotePort;
+	int32				state;
+	int16				peerVersion;
+	vchiq_service_hook	hook;
+	void*				cookie;
+	sem_id				replySem;
+		// the firmware answered our OPEN or CLOSE
+};
+
+struct open_payload {
+	uint32	fourcc;
+	int32	client_id;
+	int16	version;
+	int16	version_min;
+};
+
+static mutex sServiceLock = MUTEX_INITIALIZER("vchiq services");
+	// the table and the services' states; held while a hook runs
+static vchiq_service* sServices[kMaxServices];
+static uint32 sNextPort;
+
 
 //	#pragma mark - remote events
 
@@ -210,6 +245,73 @@ send_message(int32 id, const void* data, size_t size)
 }
 
 
+/*!	A message for one of our services. */
+static void
+handle_service_message(const vchiq_header* header)
+{
+	int32 id = header->id;
+	uint32 type = VCHIQ_MSG_TYPE(id);
+	uint32 localPort = VCHIQ_MSG_DESTINATION(id);
+	uint32 remotePort = VCHIQ_MSG_SOURCE(id);
+	bool answerClose = false;
+
+	MutexLocker locker(sServiceLock);
+	vchiq_service* service = localPort < kMaxServices
+		? sServices[localPort] : NULL;
+	if (service == NULL) {
+		ERROR("message type %" B_PRIu32 " for port %" B_PRIu32
+			", which is not open\n", type, localPort);
+		return;
+	}
+
+	switch (type) {
+		case VCHIQ_MSG_OPENACK:
+			if (service->state != SERVICE_OPENING)
+				break;
+			if (header->size >= sizeof(int16))
+				service->peerVersion = *(const int16*)header->data;
+			service->remotePort = remotePort;
+			service->state = SERVICE_OPEN;
+			release_sem(service->replySem);
+			break;
+
+		case VCHIQ_MSG_CLOSE:
+			if (service->state == SERVICE_OPENING
+				|| service->state == SERVICE_CLOSING) {
+				// the firmware refused our OPEN, or answered our CLOSE
+				service->state = SERVICE_CLOSED;
+				release_sem(service->replySem);
+			} else if (service->state == SERVICE_OPEN
+				&& service->remotePort == remotePort) {
+				// the firmware's doing: answer, and tell the owner
+				service->state = SERVICE_CLOSED;
+				answerClose = true;
+				service->hook(service->cookie, VCHIQ_EVENT_CLOSED, NULL, 0);
+			}
+			break;
+
+		case VCHIQ_MSG_DATA:
+			if (service->state == SERVICE_OPEN
+				&& service->remotePort == remotePort) {
+				service->hook(service->cookie, VCHIQ_EVENT_MESSAGE,
+					header->data, header->size);
+			}
+			break;
+
+		default:
+			ERROR("unexpected message type %" B_PRIu32 " for port %" B_PRIu32
+				"\n", type, localPort);
+			break;
+	}
+	locker.Unlock();
+
+	if (answerClose) {
+		send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_CLOSE, localPort, remotePort),
+			NULL, 0);
+	}
+}
+
+
 static void
 handle_message(const vchiq_header* header)
 {
@@ -236,6 +338,17 @@ handle_message(const vchiq_header* header)
 				NULL, 0);
 			break;
 
+		case VCHIQ_MSG_OPEN:
+			// the firmware wants a service of ours: there are none
+			send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_CLOSE, 0,
+				VCHIQ_MSG_SOURCE(id)), NULL, 0);
+			break;
+
+		case VCHIQ_MSG_OPENACK:
+		case VCHIQ_MSG_CLOSE:
+		case VCHIQ_MSG_DATA:
+			handle_service_message(header);
+			break;
 
 		default:
 			ERROR("unexpected message type %" B_PRIu32 "\n", type);
@@ -480,6 +593,122 @@ start()
 }
 
 
+//	#pragma mark - module API
+
+
+static status_t
+vchiq_open_service(uint32 fourcc, int16 version, int16 minVersion,
+	vchiq_service_hook hook, void* cookie, vchiq_service** _service)
+{
+	if (hook == NULL || _service == NULL)
+		return B_BAD_VALUE;
+
+	status_t status = start();
+	if (status != B_OK)
+		return status;
+
+	vchiq_service* service = (vchiq_service*)calloc(1, sizeof(vchiq_service));
+	if (service == NULL)
+		return B_NO_MEMORY;
+	service->fourcc = fourcc;
+	service->state = SERVICE_OPENING;
+	service->hook = hook;
+	service->cookie = cookie;
+	service->replySem = create_sem(0, "vchiq service reply");
+	if (service->replySem < 0) {
+		free(service);
+		return B_NO_MORE_SEMS;
+	}
+
+	MutexLocker locker(sServiceLock);
+	status = B_NO_MORE_PORTS;
+	for (uint32 i = 0; i < kMaxServices; i++) {
+		// not the port closed last: late messages for it may follow
+		uint32 port = (sNextPort + i) % kMaxServices;
+		if (sServices[port] == NULL) {
+			service->localPort = port;
+			sServices[port] = service;
+			sNextPort = port + 1;
+			status = B_OK;
+			break;
+		}
+	}
+	locker.Unlock();
+
+	if (status == B_OK) {
+		open_payload payload = { fourcc, 0, version, minVersion };
+		status = send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_OPEN,
+			service->localPort, 0), &payload, sizeof(payload));
+		if (status == B_OK) {
+			status = acquire_sem_etc(service->replySem, 1, B_RELATIVE_TIMEOUT,
+				kReplyTimeout);
+		}
+		if (status == B_OK && service->state != SERVICE_OPEN) {
+			// the firmware has no such service, or not in these versions
+			status = B_ENTRY_NOT_FOUND;
+		}
+
+		if (status != B_OK) {
+			locker.Lock();
+			sServices[service->localPort] = NULL;
+			locker.Unlock();
+		}
+	}
+	if (status != B_OK) {
+		delete_sem(service->replySem);
+		free(service);
+		return status;
+	}
+
+	*_service = service;
+	return B_OK;
+}
+
+
+static void
+vchiq_close_service(vchiq_service* service)
+{
+	MutexLocker locker(sServiceLock);
+	bool open = service->state == SERVICE_OPEN;
+	if (open)
+		service->state = SERVICE_CLOSING;
+	locker.Unlock();
+
+	if (open && send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_CLOSE,
+				service->localPort, service->remotePort), NULL, 0) == B_OK
+		&& acquire_sem_etc(service->replySem, 1, B_RELATIVE_TIMEOUT,
+			kReplyTimeout) != B_OK) {
+		ERROR("the firmware did not answer the close of port %" B_PRIu32
+			"\n", service->localPort);
+	}
+
+	locker.Lock();
+	sServices[service->localPort] = NULL;
+	locker.Unlock();
+
+	delete_sem(service->replySem);
+	free(service);
+}
+
+
+static int16
+vchiq_peer_version(vchiq_service* service)
+{
+	return service->peerVersion;
+}
+
+
+static status_t
+vchiq_queue_message(vchiq_service* service, const void* data, size_t size)
+{
+	if (service->state != SERVICE_OPEN)
+		return B_DEV_NOT_READY;
+
+	return send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_DATA, service->localPort,
+		service->remotePort), data, size);
+}
+
+
 static status_t
 std_ops(int32 op, ...)
 {
@@ -509,6 +738,10 @@ static bcm2711_vchiq_module_info sModule = {
 		std_ops
 	},
 	start,
+	vchiq_open_service,
+	vchiq_close_service,
+	vchiq_peer_version,
+	vchiq_queue_message
 };
 
 
