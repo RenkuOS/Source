@@ -33,6 +33,7 @@
 #include <Application.h>
 #include <Bitmap.h>
 #include <Font.h>
+#include <GradientLinear.h>
 #include <OS.h>
 #include <Picture.h>
 #include <Shape.h>
@@ -128,7 +129,9 @@ watchdog(void*)
 
 
 enum {
-	kRect, kPartlyOutside, kInvertedRect, kCaps, kMiterJoin, kBezier,
+	kRect, kPartlyOutside, kInvertedRect, kInvertedEllipse, kInvertedArc,
+	kInvertedRoundRectGradient, kInvertedEllipseGradient, kInvertedArcGradient,
+	kCaps, kMiterJoin, kBezier,
 	kShapeAtPen, kShapeWithArcs, kTextAtLocations, kShapeAfterText,
 	kShearedText, kRotatedText, kUnderscoredText, kPicture, kRotatedView,
 	kEnlargedView, kEnlargedWithOrigin, kTransformInLayer, kOriginInLayer,
@@ -138,6 +141,8 @@ enum {
 
 static const char* const kNames[kCheckCount] = {
 	"rect", "rect partly outside the view", "stroked inverted rect",
+	"inverted ellipse", "inverted arc", "inverted round rect with a gradient",
+	"inverted ellipse with a gradient", "inverted arc with a gradient",
 	"diagonal line with square caps", "miter join", "bezier curve",
 	"shape at the pen location", "shape with arcs", "text at locations",
 	"shape after text", "sheared text", "rotated text", "underscored text",
@@ -150,6 +155,7 @@ static const char* const kNames[kCheckCount] = {
 };
 
 static const BRect kSquare(10, 10, 39, 39);
+static const BRect kInverted(110, 80, 50, 40);
 
 
 static void
@@ -213,6 +219,10 @@ prepare(int32 check)
 static void
 draw_contents(int32 check)
 {
+	BGradientLinear gradient(BPoint(50, 40), BPoint(110, 80));
+	gradient.AddColor(make_color(0, 0, 0), 0);
+	gradient.AddColor(make_color(40, 40, 40), 255);
+
 	switch (check) {
 		case kRect:
 		case kEnlargedWithOrigin:
@@ -225,7 +235,22 @@ draw_contents(int32 check)
 			break;
 		case kInvertedRect:
 			sView->SetPenSize(10);
-			sView->StrokeRect(BRect(110, 80, 50, 40));
+			sView->StrokeRect(kInverted);
+			break;
+		case kInvertedEllipse:
+			sView->FillEllipse(kInverted);
+			break;
+		case kInvertedArc:
+			sView->FillArc(kInverted, 30, 250);
+			break;
+		case kInvertedRoundRectGradient:
+			sView->FillRoundRect(kInverted, 10, 10, gradient);
+			break;
+		case kInvertedEllipseGradient:
+			sView->FillEllipse(kInverted, gradient);
+			break;
+		case kInvertedArcGradient:
+			sView->FillArc(kInverted, 30, 250, gradient);
 			break;
 		case kCaps:
 			sView->SetPenSize(40);

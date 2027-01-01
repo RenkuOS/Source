@@ -325,15 +325,22 @@ BoundingBoxCallbacks::StrokeLine(const BPoint& _start,
 }
 
 
+//!	Invalid rects are drawn, too, as in make_rect_valid() in DrawingEngine.
+static BRect
+valid_rect(const BRect& rect)
+{
+	return BRect(min_c(rect.left, rect.right), min_c(rect.top, rect.bottom),
+		max_c(rect.left, rect.right), max_c(rect.top, rect.bottom));
+}
+
+
 void
 BoundingBoxCallbacks::DrawRect(const BRect& _rect, bool fill)
 {
 	TRACE_BB("%p draw rect fill=%d %.2f %.2f %.2f %.2f\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	// invalid rects are drawn, too
-	BRect rect(min_c(_rect.left, _rect.right), min_c(_rect.top, _rect.bottom),
-		max_c(_rect.left, _rect.right), max_c(_rect.top, _rect.bottom));
+	BRect rect = valid_rect(_rect);
 	fState->PenToLocalTransform().Apply(&rect);
 	if (!fill)
 		expand_rect_for_pen_size(fState, rect);
@@ -391,10 +398,14 @@ BoundingBoxCallbacks::DrawEllipse(const BRect& _rect, bool fill)
 	TRACE_BB("%p draw ellipse fill=%d (%.2f %.2f) (%.2f %.2f)\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	fState->PenToLocalTransform().Apply(&rect);
 	if (!fill)
 		expand_rect_for_pen_size(fState, rect);
+	else {
+		// Arcs may reach a little beyond the rect.
+		rect.InsetBy(-1, -1);
+	}
 	fState->IncludeRect(rect);
 }
 
@@ -964,7 +975,7 @@ BoundingBoxCallbacks::DrawRectGradient(const BRect& _rect, BGradient& gradient, 
 	TRACE_BB("%p draw rect gradient fill=%d %.2f %.2f %.2f %.2f\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	const SimpleTransform transform = fState->PenToLocalTransform();
 	transform.Apply(&rect);
 	transform.Apply(&gradient);
@@ -1012,12 +1023,16 @@ BoundingBoxCallbacks::DrawEllipseGradient(const BRect& _rect, BGradient& gradien
 	TRACE_BB("%p draw ellipse gradient fill=%d (%.2f %.2f) (%.2f %.2f)\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	const SimpleTransform transform = fState->PenToLocalTransform();
 	transform.Apply(&rect);
 	transform.Apply(&gradient);
 	if (!fill)
 		expand_rect_for_pen_size(fState, rect);
+	else {
+		// Arcs may reach a little beyond the rect.
+		rect.InsetBy(-1, -1);
+	}
 	fState->IncludeRect(rect);
 }
 
