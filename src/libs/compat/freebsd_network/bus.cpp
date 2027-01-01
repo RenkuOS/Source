@@ -107,6 +107,10 @@ bus_alloc_mem_resource(device_t dev, struct resource *res, pci_info *info,
 		size |= (uint64)info->u.h0.base_register_sizes[bar_index + 1] << 32;
 	}
 
+	// a hot plugged device can be without an address
+	if (addr == 0)
+		return -1;
+
 	// enable this I/O resource
 	if (pci_enable_io(dev, SYS_RES_MEMORY) != 0)
 		return -1;
@@ -137,6 +141,10 @@ bus_alloc_ioport_resource(device_t dev, struct resource *res, pci_info *info,
 
 	// reject memory space
 	if ((flags & PCI_address_space) == 0)
+		return -1;
+
+	// a hot plugged device can be without an address
+	if (info->u.h0.base_registers[bar_index] == 0)
 		return -1;
 
 	// enable this I/O resource

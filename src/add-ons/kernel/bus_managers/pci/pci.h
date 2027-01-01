@@ -69,6 +69,10 @@ struct PCIDev {
 		// memory, prefetchable, I/O
 	uint64				window_size[3];
 
+	bool				no_address;
+		// hot plugged, and there was no room for its memory: its registers
+		// are nowhere, drivers must not get it
+
 	// config space saved by PCI::SaveState() for a suspend to RAM
 	uint32				saved_header[16];
 	uint8				saved_pcie_offset;
@@ -101,6 +105,8 @@ struct domain_data {
 	void *				controller_cookie;
 	device_node *		root_node;
 	PCIBus *			bus;
+	int32				hotplug_ready = 0;
+		// all devices are registered, the hot plug watcher may look at it
 
 	// All the rest is set in PCI::InitDomainData
 	int					max_bus_devices;
@@ -196,7 +202,7 @@ public:
 			void			RestoreState(PCIBus *bus);
 
 			status_t		RescanHotplug(uint32* added, uint32* removed);
-			void			StartHotplugWatch();
+			void			StartHotplugWatch(domain_data* domainData);
 			status_t		SuspendHotplugWatch();
 			void			ResumeHotplugWatch();
 

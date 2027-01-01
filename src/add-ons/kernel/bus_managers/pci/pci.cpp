@@ -910,11 +910,13 @@ PCI::_GetNthInfo(PCIBus *bus, long *currentIndex, long wantIndex,
 	// maps tree structure to linear indexed view
 	PCIDev *dev = bus->child;
 	while (dev) {
-		if (*currentIndex == wantIndex) {
-			*outInfo = dev->info;
-			return B_OK;
+		if (!dev->no_address) {
+			if (*currentIndex == wantIndex) {
+				*outInfo = dev->info;
+				return B_OK;
+			}
+			*currentIndex += 1;
 		}
-		*currentIndex += 1;
 		if (dev->child && B_OK == _GetNthInfo(dev->child, currentIndex,
 				wantIndex, outInfo))
 			return B_OK;

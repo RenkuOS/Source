@@ -73,7 +73,8 @@ static void
 pci_root_traverse(device_node* node, PCIBus* bus)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
-		pci_register_device(node, dev);
+		if (!dev->no_address)
+			pci_register_device(node, dev);
 
 		if (dev->child != NULL)
 			pci_root_traverse(node, dev->child);
@@ -161,7 +162,7 @@ pci_root_register_child_devices(void* cookie)
 	domain_data* domainData = (domain_data*)cookie;
 
 	pci_root_traverse(domainData->root_node, domainData->bus);
-	gPCI->StartHotplugWatch();
+	gPCI->StartHotplugWatch(domainData);
 
 	return B_OK;
 }

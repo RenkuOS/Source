@@ -72,7 +72,11 @@ static int32 sReservingDriverCount;
 	// when a network device comes
 static thread_id sWatchThread = -1;
 static sem_id sWatchSem = -1;
+static int32 sWatchStarted;
 static int32 sWatchSuspended;
+static int32 sRescans;
+	// how many RescanHotplug() calls are under way, with the driver calls
+	// they make after they let go of the lock
 static int64 sWatchResumeTime;
 
 
@@ -399,6 +403,17 @@ struct hotplug_item {
 
 
 static void
+mark_no_address(PCIBus* bus)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		dev->no_address = true;
+		if (dev->child != NULL)
+			mark_no_address(dev->child);
+	}
+}
+
+
+static void
 program_bridge_window(PCI* pci, PCIDev* dev, int index,
 	const pci_resource_range* range)
 {
@@ -467,8 +482,10 @@ PCI::_HotplugAssignBus(PCIBus* bus)
 
 	// on the heap: this function recurses
 	hotplug_item* items = new(std::nothrow) hotplug_item[maxCount];
-	if (items == NULL)
+	if (items == NULL) {
+		mark_no_address(bus);
 		return B_NO_MEMORY;
+	}
 	ArrayDeleter<hotplug_item> itemsDeleter(items);
 	int count = 0;
 
@@ -523,6 +540,10 @@ PCI::_HotplugAssignBus(PCIBus* bus)
 				B_PRIx64 " bytes)\n", item.window ? "window" : "BAR",
 				item.index, item.dev->bus, item.dev->device,
 				item.dev->function, item.size);
+			// Without I/O ports most devices work. Without their memory,
+			// drivers would use whatever is at the address in the BAR.
+			if (!item.window && !io)
+				item.dev->no_address = true;
 			result = B_NO_MEMORY;
 			continue;
 		}
@@ -695,7 +716,10 @@ static void
 note_added_classes(PCIBus* bus, pci_hotplug_changes& changes)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
-		if (dev->info.class_base == PCI_network) {
+		if (dev->no_address) {
+			dprintf("PCI: hot plug: %02x:%02x.%x cannot be used, it has no "
+				"address space\n", dev->bus, dev->device, dev->function);
+		} else if (dev->info.class_base == PCI_network) {
 			changes.network_added = true;
 			if (changes.network_device_count
 					< pci_hotplug_changes::MAX_NETWORK_DEVICES) {
@@ -875,11 +899,14 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed)
 	MutexLocker locker(sHotplugLock);
 	if (atomic_get(&sWatchSuspended) != 0)
 		return B_BUSY;
+	atomic_add(&sRescans, 1);
 
 	uint32 added = 0, removed = 0;
 	pci_hotplug_changes changes;
-	for (uint32 domain = 0; domain < fDomainCount; domain++)
-		_HotplugScan(fDomainData[domain].bus, added, removed, changes);
+	for (uint32 domain = 0; domain < fDomainCount; domain++) {
+		if (atomic_get(&fDomainData[domain].hotplug_ready) != 0)
+			_HotplugScan(fDomainData[domain].bus, added, removed, changes);
+	}
 
 	locker.Unlock();
 
@@ -918,6 +945,8 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed)
 			devfs_probe_new_hardware("net");
 		}
 	}
+
+	atomic_add(&sRescans, -1);
 
 	if (_added != NULL)
 		*_added = added;
@@ -969,7 +998,7 @@ PCI::_HotplugWatch()
 			bool populated = false, changed = false;
 			MutexLocker locker(sHotplugLock);
 			for (uint32 domain = 0; domain < fDomainCount; domain++) {
-				if (fDomainData[domain].bus != NULL) {
+				if (atomic_get(&fDomainData[domain].hotplug_ready) != 0) {
 					_HotplugCheck(fDomainData[domain].bus, populated,
 						changed);
 				}
@@ -1038,30 +1067,32 @@ PCI::_HasHotplugPort(PCIBus* bus)
 }
 
 
-/*!	Starts watching the hot plug ports, if there are any. */
+/*!	Starts watching the hot plug ports of a domain, if there are any. All of
+	its devices must be registered.
+	The caller holds the device manager's lock. The watcher takes that one
+	while it holds the hot plug lock, so this must not use the latter.
+*/
 void
-PCI::StartHotplugWatch()
+PCI::StartHotplugWatch(domain_data* domainData)
 {
-	MutexLocker locker(sHotplugLock);
-	if (sWatchThread >= 0)
+	if (!_HasHotplugPort(domainData->bus))
 		return;
 
-	bool found = false;
-	for (uint32 domain = 0; domain < fDomainCount && !found; domain++) {
-		if (fDomainData[domain].bus != NULL)
-			found = _HasHotplugPort(fDomainData[domain].bus);
-	}
-	if (!found)
+	atomic_set(&domainData->hotplug_ready, 1);
+	if (atomic_test_and_set(&sWatchStarted, 1, 0) != 0)
 		return;
 
 	sWatchSem = create_sem(0, "pci hotplug watch");
-	if (sWatchSem < 0)
+	if (sWatchSem < 0) {
+		atomic_set(&sWatchStarted, 0);
 		return;
+	}
 	sWatchThread = spawn_kernel_thread(&_HotplugWatchThread,
 		"pci hotplug watch", B_NORMAL_PRIORITY, this);
 	if (sWatchThread < 0) {
 		delete_sem(sWatchSem);
 		sWatchSem = -1;
+		atomic_set(&sWatchStarted, 0);
 		return;
 	}
 	resume_thread(sWatchThread);
@@ -1086,6 +1117,12 @@ PCI::SuspendHotplugWatch()
 		return B_BUSY;
 	}
 	mutex_unlock(&sHotplugLock);
+
+	// drivers may still be taking or leaving a device
+	if (atomic_get(&sRescans) != 0) {
+		ResumeHotplugWatch();
+		return B_BUSY;
+	}
 	return B_OK;
 }
 
