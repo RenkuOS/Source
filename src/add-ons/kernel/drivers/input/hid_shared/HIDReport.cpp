@@ -50,6 +50,9 @@ HIDReport::HIDReport(HIDParser *parser, uint8 type, uint8 id)
 
 HIDReport::~HIDReport()
 {
+	// Collections only keep pointers to the items.
+	for (int32 i = 0; i < fItems.Count(); i++)
+		delete fItems[i];
 }
 
 
