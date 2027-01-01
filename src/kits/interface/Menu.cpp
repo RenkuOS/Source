@@ -40,6 +40,7 @@
 #include <UnicodeChar.h>
 #include <Window.h>
 
+#include <ApplicationPrivate.h>
 #include <AppServerLink.h>
 #include <AutoDeleter.h>
 #include <binary_compatibility/Interface.h>
@@ -2120,6 +2121,7 @@ BMenu::_Track(int* action, long start)
 	BRect navAreaRectBelow;
 	bigtime_t selectedTime = system_time();
 	bigtime_t navigationAreaTime = 0;
+	const team_id server = BApplication::Private::ServerLink()->TargetTeam();
 
 	fState = MENU_STATE_TRACKING;
 	fChosenItem = NULL;
@@ -2254,6 +2256,8 @@ BMenu::_Track(int* action, long start)
 					break;
 				GetMouse(&newLocation, &newButtons, true);
 				UnlockLooper();
+				if (BPrivate::MenuPrivate::IsServerGone(server))
+					fState = MENU_STATE_CLOSED;
 			} while (newLocation == location && newButtons == buttons
 				&& !(item != NULL && item->Submenu() != NULL
 					&& item->Submenu()->Window() == NULL)
@@ -2274,10 +2278,12 @@ BMenu::_Track(int* action, long start)
 	if (action != NULL)
 		*action = fState;
 
-	// keyboard Enter will set this
-	if (fChosenItem != NULL)
+	if (BPrivate::MenuPrivate::IsServerGone(server)) {
+		item = NULL;
+	} else if (fChosenItem != NULL) {
+		// keyboard Enter will set this
 		item = fChosenItem;
-	else if (fSelected == NULL) {
+	} else if (fSelected == NULL) {
 		// needed to cover (rare) mouse/ESC combination
 		item = NULL;
 	}
