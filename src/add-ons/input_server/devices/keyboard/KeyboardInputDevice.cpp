@@ -468,13 +468,13 @@ KeyboardDevice::_ControlThread()
 				rawNumBytes = 1;
 				rawString = string;
 			}
-
-			if (isKeyDown && lastKeyCode == keycode) {
-				repeatCount++;
-				msg->AddInt32("be:key_repeat", repeatCount);
-			} else
-				repeatCount = 1;
 		}
+
+		if (isKeyDown && lastKeyCode == keycode) {
+			repeatCount++;
+			msg->AddInt32("be:key_repeat", repeatCount);
+		} else
+			repeatCount = 1;
 
 		if (rawNumBytes > 0)
 			msg->AddInt32("raw_char", (uint32)((uint8)rawString[0] & 0x7f));
