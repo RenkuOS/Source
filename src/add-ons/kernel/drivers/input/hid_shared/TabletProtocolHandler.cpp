@@ -305,6 +305,13 @@ TabletProtocolHandler::_ReadReport(void *buffer, uint32 *cookie)
 	if (fInRange != NULL && fInRange->Extract() == B_OK && fInRange->Valid())
 		inRange = ((fInRange->Data() & 1) != 0);
 
+	if (!inRange) {
+		// The pen left the tablet. Tip and barrel must not stay down, or
+		// the button sticks after the next report is ignored as out of range.
+		buttons = 0;
+		switches = 0;
+	}
+
 	fReport.DoneProcessing();
 	TRACE("got tablet report\n");
 
