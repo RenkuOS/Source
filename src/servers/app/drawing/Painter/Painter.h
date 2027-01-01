@@ -107,8 +107,8 @@ public:
 								// painting functions
 
 								// lines
-			void				StrokeLine(BPoint a, BPoint b);
-			void				StrokeLine(BPoint a, BPoint b, const BGradient& gradient);
+			BRect				StrokeLine(BPoint a, BPoint b);
+			BRect				StrokeLine(BPoint a, BPoint b, const BGradient& gradient);
 
 			// returns true if the line was either vertical or horizontal
 			// draws a solid one pixel wide line of color c, no blending
@@ -254,7 +254,9 @@ public:
 
 			BRect				InvertRect(const BRect& r) const;
 
-	inline	BRect				TransformAndClipRect(BRect rect) const;
+	inline	BRect				TransformAndClipRect(BRect rect,
+									bool stroked = false,
+									bool sharpJoins = true) const;
 	inline	BRect				ClipRect(BRect rect) const;
 	inline	BRect				TransformAlignAndClipRect(BRect rect) const;
 	inline	BRect				AlignAndClipRect(BRect rect) const;
@@ -273,6 +275,7 @@ private:
 			BPoint				_Align(const BPoint& point,
 									bool centerOffset = true) const;
 			BRect				_Clipped(const BRect& rect) const;
+			BRect				_TextArea(BRect bounds) const;
 
 			void				_UpdateFont() const;
 			void				_UpdateLineWidth();
@@ -377,16 +380,36 @@ private:
 };
 
 
+/*!	Returns the pixels that can change when drawing something that covers the
+	pixels in \a rect.
+
+	If \a stroked is true, this includes what the pen size, line caps, and joins
+	can need at most. The stroke functions return the area that it really was.
+	Pass false for \a sharpJoins if no join is sharper than a right angle.
+*/
 inline BRect
-Painter::TransformAndClipRect(BRect rect) const
+Painter::TransformAndClipRect(BRect rect, bool stroked, bool sharpJoins) const
 {
 	rect.left = floorf(rect.left);
 	rect.top = floorf(rect.top);
 	rect.right = ceilf(rect.right);
 	rect.bottom = ceilf(rect.bottom);
 
-	if (!fIdentityTransform)
+	if (stroked) {
+		// the corners of a square cap, or the tip of a miter join
+		float reach = M_SQRT2;
+		if (sharpJoins && fLineJoinMode == B_MITER_JOIN)
+			reach += min_c(fMiterLimit, 10000.0f);
+		reach *= fPenSize / 2;
+		rect.InsetBy(-reach, -reach);
+	}
+
+	if (!fIdentityTransform) {
+		// from the indices of the pixels to the area they cover
+		rect.right++;
+		rect.bottom++;
 		rect = fTransform.TransformBounds(rect);
+	}
 
 	return _Clipped(rect);
 }
@@ -413,10 +436,7 @@ Painter::AlignAndClipRect(BRect rect) const
 inline BRect
 Painter::TransformAlignAndClipRect(BRect rect) const
 {
-	rect = AlignRect(rect);
-	if (!fIdentityTransform)
-		rect = fTransform.TransformBounds(rect);
-	return _Clipped(rect);
+	return TransformAndClipRect(AlignRect(rect));
 }
 
 

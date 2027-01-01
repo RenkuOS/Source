@@ -150,6 +150,7 @@ public:
 		return fDirty.CountRects() > 0;
 	}
 
+	//!	Sets what really was drawn, if that is known better afterwards.
 	void SetDirty(const BRect &rect)
 	{
 		fDirty.Set(rect);
@@ -663,10 +664,8 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 	make_rect_valid(r);
 	fPainter->AlignEllipseRect(&r, filled);
 
-	BRect clipped(r);
-	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(r, !filled));
 	if (!transaction.IsDirty())
 		return;
 
@@ -678,7 +677,8 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 	if (filled)
 		fPainter->FillArc(center, xRadius, yRadius, angle, span);
 	else
-		fPainter->StrokeArc(center, xRadius, yRadius, angle, span);
+		transaction.SetDirty(
+			fPainter->StrokeArc(center, xRadius, yRadius, angle, span));
 }
 
 
@@ -690,7 +690,8 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 
 	make_rect_valid(r);
 	fPainter->AlignEllipseRect(&r, true);
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(r));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(r, !filled));
 	if (!transaction.IsDirty())
 		return;
 
@@ -702,7 +703,8 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 	if (filled)
 		fPainter->FillArc(center, xRadius, yRadius, angle, span, gradient);
 	else
-		fPainter->StrokeArc(center, xRadius, yRadius, angle, span, gradient);
+		transaction.SetDirty(fPainter->StrokeArc(center, xRadius, yRadius,
+			angle, span, gradient));
 }
 
 
@@ -739,19 +741,19 @@ DrawingEngine::DrawEllipse(BRect r, bool filled)
 	BRect clipped = r;
 	fPainter->AlignEllipseRect(&clipped, filled);
 
-	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-
 	clipped.left = floorf(clipped.left);
 	clipped.top = floorf(clipped.top);
 	clipped.right = ceilf(clipped.right);
 	clipped.bottom = ceilf(clipped.bottom);
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, !filled));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->DrawEllipse(r, filled);
+	BRect touched = fPainter->DrawEllipse(r, filled);
+	if (!filled)
+		transaction.SetDirty(touched);
 }
 
 
@@ -764,19 +766,19 @@ DrawingEngine::DrawEllipse(BRect r, bool filled, const BGradient& gradient)
 	BRect clipped = r;
 	fPainter->AlignEllipseRect(&clipped, filled);
 
-	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-
 	clipped.left = floorf(clipped.left);
 	clipped.top = floorf(clipped.top);
 	clipped.right = ceilf(clipped.right);
 	clipped.bottom = ceilf(clipped.bottom);
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(clipped, !filled));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->DrawEllipse(r, filled, gradient);
+	BRect touched = fPainter->DrawEllipse(r, filled, gradient);
+	if (!filled)
+		transaction.SetDirty(touched);
 }
 
 
@@ -787,13 +789,14 @@ DrawingEngine::DrawPolygon(BPoint* ptlist, int32 numpts, BRect bounds,
 	ASSERT_PARALLEL_LOCKED();
 
 	make_rect_valid(bounds);
-	if (!filled)
-		extend_by_stroke_width(bounds, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(bounds));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(bounds, !filled));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->DrawPolygon(ptlist, numpts, filled, closed);
+	BRect touched = fPainter->DrawPolygon(ptlist, numpts, filled, closed);
+	if (!filled)
+		transaction.SetDirty(touched);
 }
 
 
@@ -804,13 +807,15 @@ DrawingEngine::DrawPolygon(BPoint* ptlist, int32 numpts, BRect bounds,
 	ASSERT_PARALLEL_LOCKED();
 
 	make_rect_valid(bounds);
-	if (!filled)
-		extend_by_stroke_width(bounds, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(bounds));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(bounds, !filled));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->DrawPolygon(ptlist, numpts, filled, closed, gradient);
+	BRect touched = fPainter->DrawPolygon(ptlist, numpts, filled, closed,
+		gradient);
+	if (!filled)
+		transaction.SetDirty(touched);
 }
 
 
@@ -844,7 +849,7 @@ DrawingEngine::StrokeLine(const BPoint& start, const BPoint& end,
 
 		fPainter->SetHighColor(color);
 		fPainter->SetDrawingMode(B_OP_OVER);
-		fPainter->StrokeLine(start, end);
+		transaction.SetDirty(fPainter->StrokeLine(start, end));
 
 		fPainter->SetDrawingMode(previousMode);
 		fPainter->SetHighColor(previousColor);
@@ -922,13 +927,12 @@ DrawingEngine::StrokeRect(BRect r)
 
 	// support invalid rects
 	make_rect_valid(r);
-	BRect clipped(r);
-	extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(r, true, false));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->StrokeRect(r);
+	transaction.SetDirty(fPainter->StrokeRect(r));
 }
 
 
@@ -956,13 +960,12 @@ DrawingEngine::StrokeRect(BRect r, const BGradient& gradient)
 
 	// support invalid rects
 	make_rect_valid(r);
-	BRect clipped(r);
-	extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(r, true, false));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->StrokeRect(r, gradient);
+	transaction.SetDirty(fPainter->StrokeRect(r, gradient));
 }
 
 
@@ -1022,7 +1025,7 @@ DrawingEngine::DrawRoundRect(BRect r, float xrad, float yrad, bool filled)
 	make_rect_valid(r);
 	if (!filled)
 		extend_by_stroke_width(r, fPainter->PenSize());
-	BRect clipped = fPainter->TransformAndClipRect(r);
+	BRect clipped = fPainter->TransformAndClipRect(r, !filled);
 
 	clipped.left = floorf(clipped.left);
 	clipped.top = floorf(clipped.top);
@@ -1036,7 +1039,7 @@ DrawingEngine::DrawRoundRect(BRect r, float xrad, float yrad, bool filled)
 	if (filled)
 		fPainter->FillRoundRect(r, xrad, yrad);
 	else
-		fPainter->StrokeRoundRect(r, xrad, yrad);
+		transaction.SetDirty(fPainter->StrokeRoundRect(r, xrad, yrad));
 }
 
 
@@ -1049,7 +1052,7 @@ DrawingEngine::DrawRoundRect(BRect r, float xrad, float yrad,
 	make_rect_valid(r);
 	if (!filled)
 		extend_by_stroke_width(r, fPainter->PenSize());
-	BRect clipped = fPainter->TransformAndClipRect(r);
+	BRect clipped = fPainter->TransformAndClipRect(r, !filled);
 
 	clipped.left = floorf(clipped.left);
 	clipped.top = floorf(clipped.top);
@@ -1063,7 +1066,8 @@ DrawingEngine::DrawRoundRect(BRect r, float xrad, float yrad,
 	if (filled)
 		fPainter->FillRoundRect(r, xrad, yrad, gradient);
 	else
-		fPainter->StrokeRoundRect(r, xrad, yrad, gradient);
+		transaction.SetDirty(
+			fPainter->StrokeRoundRect(r, xrad, yrad, gradient));
 }
 
 
@@ -1126,17 +1130,15 @@ DrawingEngine::DrawTriangle(BPoint* pts, const BRect& bounds, bool filled)
 {
 	ASSERT_PARALLEL_LOCKED();
 
-	BRect clipped(bounds);
-	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(bounds, !filled));
 	if (!transaction.IsDirty())
 		return;
 
 	if (filled)
 		fPainter->FillTriangle(pts[0], pts[1], pts[2]);
 	else
-		fPainter->StrokeTriangle(pts[0], pts[1], pts[2]);
+		transaction.SetDirty(fPainter->StrokeTriangle(pts[0], pts[1], pts[2]));
 }
 
 
@@ -1146,17 +1148,16 @@ DrawingEngine::DrawTriangle(BPoint* pts, const BRect& bounds,
 {
 	ASSERT_PARALLEL_LOCKED();
 
-	BRect clipped(bounds);
-	if (!filled)
-		extend_by_stroke_width(clipped, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(clipped));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(bounds, !filled));
 	if (!transaction.IsDirty())
 		return;
 
 	if (filled)
 		fPainter->FillTriangle(pts[0], pts[1], pts[2], gradient);
 	else
-		fPainter->StrokeTriangle(pts[0], pts[1], pts[2], gradient);
+		transaction.SetDirty(
+			fPainter->StrokeTriangle(pts[0], pts[1], pts[2], gradient));
 }
 
 
@@ -1167,12 +1168,12 @@ DrawingEngine::StrokeLine(const BPoint& start, const BPoint& end)
 
 	BRect touched(start, end);
 	make_rect_valid(touched);
-	extend_by_stroke_width(touched, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(touched));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(touched, true, false));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->StrokeLine(start, end);
+	transaction.SetDirty(fPainter->StrokeLine(start, end));
 }
 
 
@@ -1183,12 +1184,12 @@ DrawingEngine::StrokeLine(const BPoint& start, const BPoint& end, const BGradien
 
 	BRect touched(start, end);
 	make_rect_valid(touched);
-	extend_by_stroke_width(touched, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(touched));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(touched, true, false));
 	if (!transaction.IsDirty())
 		return;
 
-	fPainter->StrokeLine(start, end, gradient);
+	transaction.SetDirty(fPainter->StrokeLine(start, end, gradient));
 }
 
 
@@ -1216,8 +1217,8 @@ DrawingEngine::StrokeLineArray(int32 numLines,
 			max_c(data->startPoint.y, data->endPoint.y));
 		touched = touched | box;
 	}
-	extend_by_stroke_width(touched, fPainter->PenSize());
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(touched));
+	DrawTransaction transaction(this,
+		fPainter->TransformAndClipRect(touched, true, false));
 	if (!transaction.IsDirty())
 		return;
 
@@ -1230,13 +1231,18 @@ DrawingEngine::StrokeLineArray(int32 numLines,
 
 	fPainter->SetHighColor(data->color);
 	fPainter->SetPattern(B_SOLID_HIGH);
-	fPainter->StrokeLine(data->startPoint, data->endPoint);
+	touched = fPainter->StrokeLine(data->startPoint, data->endPoint);
 
 	for (int32 i = 1; i < numLines; i++) {
 		data = (const ViewLineArrayInfo*)&(lineData[i]);
 		fPainter->SetHighColor(data->color);
-		fPainter->StrokeLine(data->startPoint, data->endPoint);
+		BRect line = fPainter->StrokeLine(data->startPoint, data->endPoint);
+		if (!touched.IsValid())
+			touched = line;
+		else if (line.IsValid())
+			touched = touched | line;
 	}
+	transaction.SetDirty(touched);
 
 	// restore correct drawing state highcolor and pattern
 	fPainter->SetHighColor(oldColor);
