@@ -291,16 +291,24 @@ FileDevice::Control(void* _cookie, int32 op, void* buffer, size_t length)
 
 		case B_GET_VECTOR_ICON:
 		{
-			if (length != sizeof(device_icon)) {
+			if (length != sizeof(device_icon))
 				return B_BAD_VALUE;
-			}
 
-			device_icon iconData;
-			if (user_memcpy(&iconData, buffer, sizeof(device_icon)) != B_OK) {
+			if (buffer == NULL
+				|| !is_user_address_range(buffer, sizeof(device_icon))) {
 				return B_BAD_ADDRESS;
 			}
 
+			device_icon iconData;
+			if (user_memcpy(&iconData, buffer, sizeof(device_icon)) != B_OK)
+				return B_BAD_ADDRESS;
+
 			if (iconData.icon_size >= (int32)sizeof(kDeviceIcon)) {
+				if (iconData.icon_data == NULL
+					|| !is_user_address_range(iconData.icon_data,
+						sizeof(kDeviceIcon))) {
+					return B_BAD_ADDRESS;
+				}
 				if (user_memcpy(iconData.icon_data, kDeviceIcon,
 						sizeof(kDeviceIcon)) != B_OK) {
 					return B_BAD_ADDRESS;
