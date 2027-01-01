@@ -31,8 +31,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 
 		# arm64 gets memchr, memcmp, memmove, stpcpy, strchr, strchrnul, strcmp,
 		# strcpy, strlen, strncmp, strnlen and strrchr from
-		# libruntime_loader_arm64.a instead, and x86_64 gets memmove from
-		# libruntime_loader_x86_64.a.
+		# libruntime_loader_arm64.a instead, and x86_64 gets memcmp,
+		# memmove, strcmp, strlen and strncmp from libruntime_loader_x86_64.a.
 		local muslString
 			= <src!system!libroot!posix!musl!string!$(architecture)> ;
 		local memchrObject = $(muslString)memchr.o ;
@@ -65,7 +65,11 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			strncmpObject = ;
 			strrchrObject = ;
 		} else if $(TARGET_ARCH) = x86_64 {
+			memcmpObject = ;
 			memmoveObject = ;
+			strcmpObject = ;
+			strlenObject = ;
+			strncmpObject = ;
 		}
 
 		AddResources [ MultiArchDefaultGristFiles runtime_loader ]
