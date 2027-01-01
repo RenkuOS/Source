@@ -62,6 +62,7 @@ ECAMPCIControllerACPI::ReadResourceInfo(device_node* parent)
 
 		fStartBusNumber = alloc->start_bus_number;
 		fEndBusNumber = alloc->end_bus_number;
+		fPhysicalAddress = alloc->address;
 
 		fRegsLen = (uint64(fEndBusNumber) - fStartBusNumber + 1) << 20;
 		fRegsArea.SetTo(map_physical_memory("PCI Config MMIO",

@@ -788,6 +788,78 @@ walk_namespace(acpi_handle busDeviceHandle, uint32 objectType,
 }
 
 
+static ACPI_STATUS
+enable_prw_wake_callback(ACPI_HANDLE handle, UINT32 /*level*/, void* context,
+	void** /*returnValue*/)
+{
+	uint8 targetState = *(const uint8*)context;
+	ACPI_BUFFER buf = { ACPI_ALLOCATE_BUFFER, NULL };
+	ACPI_STATUS status = AcpiEvaluateObject(handle, (ACPI_STRING)"_PRW", NULL,
+		&buf);
+	if (ACPI_SUCCESS(status) && buf.Pointer != NULL) {
+		ACPI_OBJECT* obj = (ACPI_OBJECT*)buf.Pointer;
+		if (obj->Type == ACPI_TYPE_PACKAGE && obj->Package.Count >= 2
+			&& obj->Package.Elements != NULL
+			&& obj->Package.Elements[0].Type == ACPI_TYPE_INTEGER
+			&& obj->Package.Elements[0].Integer.Value <= UINT32_MAX
+			&& obj->Package.Elements[1].Type == ACPI_TYPE_INTEGER
+			&& obj->Package.Elements[1].Integer.Value >= targetState) {
+			UINT32 gpeNumber = (UINT32)obj->Package.Elements[0].Integer.Value;
+			ACPI_STATUS setupStatus = AcpiSetupGpeForWake(handle, NULL,
+				gpeNumber);
+			if (ACPI_SUCCESS(setupStatus)
+				|| setupStatus == AE_ALREADY_EXISTS) {
+				ACPI_STATUS maskStatus = AcpiSetGpeWakeMask(NULL, gpeNumber,
+					ACPI_GPE_ENABLE);
+				dprintf("acpi: enabled S%u wake GPE 0x%" B_PRIx32
+					" (max S%" B_PRIu64 ", setup=0x%" B_PRIx32
+					", mask=0x%" B_PRIx32 ")\n",
+					targetState, gpeNumber,
+					(uint64)obj->Package.Elements[1].Integer.Value,
+					(uint32)setupStatus, (uint32)maskStatus);
+			} else {
+				dprintf("acpi: AcpiSetupGpeForWake(0x%" B_PRIx32
+					") failed: 0x%" B_PRIx32 "\n",
+					gpeNumber, (uint32)setupStatus);
+			}
+		}
+	}
+	if (buf.Pointer != NULL)
+		AcpiOsFree(buf.Pointer);
+	return AE_OK;
+}
+
+
+static void
+enable_s3_wake_sources(uint8 state)
+{
+	if (state != ACPI_POWER_STATE_SLEEP_S3)
+		return;
+
+	if ((AcpiGbl_FADT.Flags & ACPI_FADT_POWER_BUTTON) == 0) {
+		ACPI_STATUS clearStatus = AcpiClearEvent(ACPI_EVENT_POWER_BUTTON);
+		ACPI_STATUS enableStatus = AcpiEnableEvent(ACPI_EVENT_POWER_BUTTON, 0);
+		if (ACPI_SUCCESS(enableStatus)) {
+			dprintf("acpi: enabled fixed power button wake for S3 "
+				"(clear=0x%" B_PRIx32 ")\n", (uint32)clearStatus);
+		} else {
+			dprintf("acpi: failed to enable fixed power button wake for S3 "
+				"(clear=0x%" B_PRIx32 ", enable=0x%" B_PRIx32 ")\n",
+				(uint32)clearStatus, (uint32)enableStatus);
+		}
+	}
+
+	ACPI_STATUS status = AcpiGetDevices((ACPI_STRING)"PNP0C09",
+		enable_prw_wake_callback, &state, NULL);
+	if (ACPI_FAILURE(status) && status != AE_NOT_FOUND)
+		dprintf("acpi: PNP0C09 walk failed: 0x%" B_PRIx32 "\n", (uint32)status);
+	status = AcpiGetDevices((ACPI_STRING)"PNP0C0D",
+		enable_prw_wake_callback, &state, NULL);
+	if (ACPI_FAILURE(status) && status != AE_NOT_FOUND)
+		dprintf("acpi: PNP0C0D walk failed: 0x%" B_PRIx32 "\n", (uint32)status);
+}
+
+
 status_t
 prepare_sleep_state(uint8 state, void (*wakeFunc)(void), size_t size)
 {
@@ -810,8 +882,9 @@ prepare_sleep_state(uint8 state, void (*wakeFunc)(void), size_t size)
 				"vector, but we have a physical address >= 4 GB\n");
 		}
 #	endif
-		acpiStatus = AcpiSetFirmwareWakingVector(wakeVector.address,
-			wakeVector.address);
+		// Pass 0 for PhysicalAddress64 (X_FirmwareWakingVector) so UEFI
+		// firmware enters the x86 S3 wakeup trampoline in 16-bit real mode.
+		acpiStatus = AcpiSetFirmwareWakingVector(wakeVector.address, 0);
 		if (acpiStatus != AE_OK)
 			return B_ERROR;
 	}
@@ -820,6 +893,7 @@ prepare_sleep_state(uint8 state, void (*wakeFunc)(void), size_t size)
 	if (acpiStatus != AE_OK)
 		return B_ERROR;
 
+	enable_s3_wake_sources(state);
 	return B_OK;
 }
 
