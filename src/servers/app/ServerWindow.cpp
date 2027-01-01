@@ -3346,6 +3346,43 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 }
 
 
+/*!	Ends the current picture of the view if it is a layer that was begun in
+	another layer or in a picture, and adds it to that one.
+	Returns false if there is no such layer.
+*/
+bool
+ServerWindow::_EndNestedLayer(ServerPicture* picture)
+{
+	Layer* const layer = dynamic_cast<Layer*>(picture);
+	if (layer == NULL)
+		return false;
+
+	BReference<ServerPicture> previous(layer->PopPicture(), true);
+	if (previous == NULL)
+		return false;
+
+	// The previous picture keeps the ended layer alive. A client can find the
+	// layer by its token only if it has an owner, which it needs to flatten the
+	// picture. It could begin it again then, but must not nest it twice.
+	if (layer->Owner() == NULL && layer->SetOwner(App())) {
+		const int32 index = previous->NestPicture(layer);
+		if (index >= 0)
+			previous->WriteBlendLayer(index, layer->Opacity());
+		else
+			layer->SetOwner(NULL);
+	}
+
+	// What was changed in the layer stays in effect, but its drawing mode has to
+	// be set again.
+	const drawing_mode mode = fCurrentView->CurrentState()->GetDrawingMode();
+	if (mode != layer->BeginDrawingMode())
+		previous->WriteSetDrawingMode(mode);
+
+	fCurrentView->SetPicture(previous);
+	return true;
+}
+
+
 bool
 ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 {
@@ -4230,6 +4267,10 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_VIEW_END_PICTURE:
 		{
+			// The client might have forgotten to end layers in the picture
+			while (_EndNestedLayer(picture))
+				picture = fCurrentView->Picture();
+
 			BReference<ServerPicture> poppedPicture(picture->PopPicture(), true);
 
 			fLink.StartMessage(B_OK);
@@ -4245,10 +4286,6 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			uint8 opacity;
 			link.Read<uint8>(&opacity);
 
-			Layer* layer = dynamic_cast<Layer*>(picture);
-			if (layer == NULL)
-				break;
-
 			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity), true);
 			if (nextLayer == NULL)
 				break;
@@ -4256,7 +4293,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			nextLayer->SetBeginDrawingMode(
 				fCurrentView->CurrentState()->GetDrawingMode());
 
-			nextLayer->PushLayer(layer);
+			nextLayer->PushPicture(picture);
 			fCurrentView->SetPicture(nextLayer);
 			break;
 		}
@@ -4267,21 +4304,13 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (layer == NULL)
 				break;
 
+			if (_EndNestedLayer(layer))
+				break;
+
+			// End last layer
 			layer->SetEndDrawingMode(
 				fCurrentView->CurrentState()->GetDrawingMode());
-
-			BReference<Layer> previousLayer(layer->PopLayer(), true);
-			if (previousLayer == NULL) {
-				// End last layer
-				return false;
-			}
-
-			// The previous layer keeps the ended one alive
-			if (previousLayer->NestPicture(layer) >= 0)
-				previousLayer->WriteBlendLayer(layer);
-
-			fCurrentView->SetPicture(previousLayer);
-			break;
+			return false;
 		}
 
 // TODO: disabled without explanation in hrev19264. investigate problem and enable

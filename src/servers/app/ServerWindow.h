@@ -126,6 +126,7 @@ private:
 									BPrivate::LinkReceiver &link);
 			void				_DispatchViewDrawingMessage(int32 code,
 									BPrivate::LinkReceiver &link);
+			bool				_EndNestedLayer(ServerPicture* picture);
 			bool				_DispatchPictureMessage(int32 code,
 									BPrivate::LinkReceiver &link);
 			void				_MessageLooper();

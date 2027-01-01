@@ -192,7 +192,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 token, uint8 opacity);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -949,12 +949,12 @@ BoundingBoxCallbacks::RotateBy(double angleRadians)
 
 
 void
-BoundingBoxCallbacks::BlendLayer(Layer* layer)
+BoundingBoxCallbacks::BlendLayer(int32 token, uint8 opacity)
 {
-	// see CanvasCallbacks::BlendLayer()
 	if (fPictures == NULL)
 		return;
-	layer = dynamic_cast<Layer*>(fPictures->ItemAt(fPictures->IndexOf(layer)));
+
+	ServerPicture* const layer = fPictures->ItemAt(token);
 	if (layer == NULL)
 		return;
 

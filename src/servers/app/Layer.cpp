@@ -84,8 +84,9 @@ private:
 };
 
 
-Layer::Layer(uint8 opacity)
+Layer::Layer(uint8 opacity, ServerPicture* contents)
 	:
+	fContents(contents, false),
 	fOpacity(opacity),
 	fBeginDrawingMode(B_OP_COPY),
 	fEndDrawingMode(B_OP_COPY),
@@ -96,26 +97,14 @@ Layer::Layer(uint8 opacity)
 
 Layer::~Layer()
 {
-	// Release the layers this one was begun in, if it was never ended. A client
-	// that forgets EndLayer() can pile up any number of them, so this must not
-	// recurse.
-	BReference<Layer> layer(PopLayer(), true);
-	while (layer != NULL)
-		layer.SetTo(layer->PopLayer(), true);
-}
-
-
-void
-Layer::PushLayer(Layer* layer)
-{
-	PushPicture(layer);
-}
-
-
-Layer*
-Layer::PopLayer()
-{
-	return static_cast<Layer*>(PopPicture());
+	// Release the layers and pictures this one was begun in, if it was never
+	// ended. A client that forgets EndLayer() can pile up any number of them, so
+	// this must not recurse.
+	BReference<ServerPicture> picture(PopPicture(), true);
+	while (picture != NULL) {
+		picture->SetOwner(NULL);
+		picture.SetTo(picture->PopPicture(), true);
+	}
 }
 
 
@@ -215,7 +204,7 @@ Layer::_RenderToBitmap(Canvas* canvas)
 		layerCanvas.UpdateCurrentDrawingRegion();
 
 		// Draw recorded picture into bitmap
-		Play(&layerCanvas);
+		(fContents != NULL ? fContents.Get() : this)->Play(&layerCanvas);
 		layerEngine->UnlockParallelAccess();
 	}
 
@@ -262,7 +251,8 @@ BRect
 Layer::_DetermineBoundingBox(Canvas* canvas)
 {
 	BRect boundingBox;
-	PictureBoundingBoxPlayer::Play(this, canvas->CurrentState(), &boundingBox);
+	PictureBoundingBoxPlayer::Play(fContents != NULL ? fContents.Get() : this,
+		canvas->CurrentState(), &boundingBox);
 
 	if (!boundingBox.IsValid())
 		return boundingBox;

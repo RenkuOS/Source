@@ -6,12 +6,13 @@
 
 
 /*!	\file picture_blend_layer_test.cpp
-	\brief Tests that app_server doesn't trust layer pointers in picture data.
+	\brief Tests that app_server doesn't trust layers in picture data.
 
-	The test uploads pictures with such a pointer between two rects: NULL, or an
-	address that is never mapped. app_server must ignore it and draw both rects.
-	A bad one reads from there and crashes, which ends the test. To see each
-	check fail, pass its index in kChecks (2 to 7) to run no other.
+	Picture data once had pointers to layers. The test uploads pictures with
+	such a pointer between two rects: NULL, or an address that is never mapped.
+	app_server must ignore it and draw both rects. A bad one reads from there and
+	crashes, which ends the test. To see each check fail, pass its index in
+	kChecks (2 to 7) to run no other.
 
 	Exit code: 0 passed, 1 failed, 2 the test could not run.
 */
@@ -134,7 +135,7 @@ draw(BView* view, const layer_check& check)
 		view->FillRect(kSecondRect);
 		view->DrawPicture(view->EndPicture(), B_ORIGIN);
 	} else {
-		// app_server records a pointer to the inner layer into the outer one.
+		// app_server records the inner layer into the outer one.
 		view->BeginLayer(255);
 		view->FillRect(kFirstRect);
 		view->BeginLayer(128);

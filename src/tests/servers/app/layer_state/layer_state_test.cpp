@@ -315,9 +315,7 @@ check_all_modes()
 	check_modes("mode set in a layer nested in a transparent one",
 		"a(12[1c)g)3", ground, half, mix(ground, blendedInLayer, 128), kGlass);
 
-	// app_server ignores layers in a picture, but draws their contents.
-	check_modes("layer in a picture", "{c(1)3}", ground, kSolid, ground,
-		kGlass);
+	check_modes("layer in a picture", "{c(1)3}", ground, half, ground, kGlass);
 }
 
 

@@ -293,7 +293,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 token, uint8 opacity);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -1013,13 +1013,16 @@ CanvasCallbacks::RotateBy(double angleRadians)
 
 
 void
-CanvasCallbacks::BlendLayer(Layer* layer)
+CanvasCallbacks::BlendLayer(int32 token, uint8 opacity)
 {
-	// The data may come from a client: don't use the pointer unless it is that of
-	// a layer nested in this picture.
 	if (fPictures == NULL)
 		return;
-	layer = dynamic_cast<Layer*>(fPictures->ItemAt(fPictures->IndexOf(layer)));
+
+	ServerPicture* const contents = fPictures->ItemAt(token);
+	if (contents == NULL)
+		return;
+
+	BReference<Layer> layer(new(std::nothrow) Layer(opacity, contents), true);
 	if (layer != NULL)
 		fCanvas->BlendLayer(layer);
 }
