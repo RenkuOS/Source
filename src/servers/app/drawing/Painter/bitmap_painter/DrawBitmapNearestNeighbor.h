@@ -49,8 +49,10 @@ struct DrawBitmapNearestNeighborCopy {
 		double scaleX, double scaleY, BRect destinationRect)
 	{
 		//bigtime_t now = system_time();
-		uint32 dstWidth = destinationRect.IntegerWidth() + 1;
-		uint32 dstHeight = destinationRect.IntegerHeight() + 1;
+		// One more than there are pixels: the edges are rounded on their own below,
+		// that can move them apart by one more.
+		uint32 dstWidth = destinationRect.IntegerWidth() + 2;
+		uint32 dstHeight = destinationRect.IntegerHeight() + 2;
 		uint32 srcWidth = bitmap.width();
 		uint32 srcHeight = bitmap.height();
 
@@ -63,16 +65,17 @@ struct DrawBitmapNearestNeighborCopy {
 			dstHeight = clippingRegion.Frame().IntegerHeight() + 1;
 
 		// When calculating less filter weights than specified by
-		// destinationRect, we need to compensate the offset.
+		// destinationRect, we need to compensate the offset. It has to be rounded
+		// like the edges below, or the last index is past the end of the array.
 		uint32 filterWeightXIndexOffset = 0;
 		uint32 filterWeightYIndexOffset = 0;
 		if (clippingRegion.Frame().left > destinationRect.left) {
-			filterWeightXIndexOffset = (int32)(clippingRegion.Frame().left
-				- destinationRect.left);
+			filterWeightXIndexOffset = (int32)clippingRegion.Frame().left
+				- (int32)destinationRect.left;
 		}
 		if (clippingRegion.Frame().top > destinationRect.top) {
-			filterWeightYIndexOffset = (int32)(clippingRegion.Frame().top
-				- destinationRect.top);
+			filterWeightYIndexOffset = (int32)clippingRegion.Frame().top
+				- (int32)destinationRect.top;
 		}
 
 		// should not pose a problem with stack overflows
@@ -95,6 +98,8 @@ struct DrawBitmapNearestNeighborCopy {
 			xIndices[i] = index;
 			// handle cropped source bitmap
 			xIndices[i] += xBitmapShift;
+			// rounding may lead past the last pixel
+			xIndices[i] = min_c(xIndices[i], srcWidth - 1);
 		}
 
 		for (uint32 i = 0; i < dstHeight; i++) {
@@ -105,6 +110,8 @@ struct DrawBitmapNearestNeighborCopy {
 			yIndices[i] = index;
 			// handle cropped source bitmap
 			yIndices[i] += yBitmapShift;
+			// rounding may lead past the last pixel
+			yIndices[i] = min_c(yIndices[i], srcHeight - 1);
 		}
 		//printf("X: %d ... %d, %d (%ld or %f)\n",
 		//	xIndices[0], xIndices[dstWidth - 2], xIndices[dstWidth - 1],

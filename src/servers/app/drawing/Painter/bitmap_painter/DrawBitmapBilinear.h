@@ -532,8 +532,10 @@ struct DrawBitmapBilinear {
 		double scaleX, double scaleY, BRect destinationRect)
 	{
 		//bigtime_t now = system_time();
-		uint32 dstWidth = destinationRect.IntegerWidth() + 1;
-		uint32 dstHeight = destinationRect.IntegerHeight() + 1;
+		// One more than there are pixels: the edges are rounded on their own below,
+		// that can move them apart by one more.
+		uint32 dstWidth = destinationRect.IntegerWidth() + 2;
+		uint32 dstHeight = destinationRect.IntegerHeight() + 2;
 		uint32 srcWidth = bitmap.width();
 		uint32 srcHeight = bitmap.height();
 
@@ -546,17 +548,18 @@ struct DrawBitmapBilinear {
 			dstHeight = clippingRegion.Frame().IntegerHeight() + 1;
 
 		// When calculating less filter weights than specified by
-		// destinationRect, we need to compensate the offset.
+		// destinationRect, we need to compensate the offset. It has to be rounded
+		// like the edges below, or the last index is past the end of the array.
 		FilterData filterData;
 		filterData.fIndexOffsetX = 0;
 		filterData.fIndexOffsetY = 0;
 		if (clippingRegion.Frame().left > destinationRect.left) {
-			filterData.fIndexOffsetX = (int32)(clippingRegion.Frame().left
-				- destinationRect.left);
+			filterData.fIndexOffsetX = (int32)clippingRegion.Frame().left
+				- (int32)destinationRect.left;
 		}
 		if (clippingRegion.Frame().top > destinationRect.top) {
-			filterData.fIndexOffsetY = (int32)(clippingRegion.Frame().top
-				- destinationRect.top);
+			filterData.fIndexOffsetY = (int32)clippingRegion.Frame().top
+				- (int32)destinationRect.top;
 		}
 
 //#define FILTER_INFOS_ON_HEAP
