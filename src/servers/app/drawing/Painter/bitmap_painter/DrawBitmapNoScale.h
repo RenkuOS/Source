@@ -359,6 +359,18 @@ struct Bgr32AlphaCompositeMasked
 };
 
 
+//!	Draws nothing, but sets the alpha to 255.
+struct SetOpaque : public DrawBitmapNoScale<SetOpaque>
+{
+	void BlendRow(uint8* dst, const uint8*, int32 numPixels)
+	{
+		uint32* d = (uint32*)dst;
+		while (numPixels--)
+			*d++ |= 0xff000000;
+	}
+};
+
+
 struct Bgr32CopyMasked : public DrawBitmapNoScale<Bgr32CopyMasked>
 {
 	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)

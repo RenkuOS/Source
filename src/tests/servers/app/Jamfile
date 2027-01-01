@@ -277,6 +277,7 @@ SubInclude HAIKU_TOP src tests servers app lagging_get_mouse ;
 SubInclude HAIKU_TOP src tests servers app layer_begin_state ;
 SubInclude HAIKU_TOP src tests servers app layer_state ;
 SubInclude HAIKU_TOP src tests servers app layer_bounds ;
+SubInclude HAIKU_TOP src tests servers app layer_transparent_modes ;
 SubInclude HAIKU_TOP src tests servers app layers_test ;
 SubInclude HAIKU_TOP src tests servers app lock_focus ;
 SubInclude HAIKU_TOP src tests servers app look_and_feel ;

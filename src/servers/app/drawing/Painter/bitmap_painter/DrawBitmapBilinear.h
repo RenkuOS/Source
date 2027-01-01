@@ -8,6 +8,7 @@
 #ifndef DRAW_BITMAP_BILINEAR_H
 #define DRAW_BITMAP_BILINEAR_H
 
+#include "DrawingMode.h"
 #include "Painter.h"
 #include "ParallelRows.h"
 
@@ -259,6 +260,30 @@ struct DrawModeAlphaOverlay {
 			d[0] = ((t0 - d[0]) * t3 + (d[0] << 8)) >> 8;
 			d[1] = ((t1 - d[1]) * t3 + (d[1] << 8)) >> 8;
 			d[2] = ((t2 - d[2]) * t3 + (d[2] << 8)) >> 8;
+		}
+
+		d += 4;
+	}
+};
+
+
+//!	DrawModeAlphaOverlay for layers, whose pixels may be transparent.
+struct DrawModeAlphaComposite {
+	static void
+	Blend(uint8*& d, uint32* t)
+	{
+		const uint8 blue = t[0];
+		const uint8 green = t[1];
+		const uint8 red = t[2];
+		const uint8 alpha = t[3];
+
+		if (alpha == 255) {
+			d[0] = blue;
+			d[1] = green;
+			d[2] = red;
+			d[3] = 255;
+		} else if (alpha != 0) {
+			BLEND_COMPOSITE(d, red, green, blue, alpha);
 		}
 
 		d += 4;
@@ -656,6 +681,15 @@ struct DrawBitmapBilinear {
 		switch (codeSelect) {
 			case kUseDefaultVersion:
 			{
+				if (typeid(DrawMode) == typeid(DrawModeAlphaOverlay)
+					&& aggInterface.fPixelFormat.IsTransparentTarget()) {
+					BilinearDefault<ColorType, DrawModeAlphaComposite>
+						bilinearPainter;
+					bilinearPainter.Draw(aggInterface, destinationRect, &bitmap,
+						filterData);
+					break;
+				}
+
 				BilinearDefault<ColorType, DrawMode> bilinearPainter;
 				bilinearPainter.Draw(aggInterface, destinationRect, &bitmap,
 					filterData);

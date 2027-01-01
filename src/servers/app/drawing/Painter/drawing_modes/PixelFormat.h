@@ -105,6 +105,8 @@ class PixelFormat {
 			// other buffers. Takes effect with the next SetDrawingMode().
 			void				SetTransparentTarget(bool transparent)
 									{ fTransparentTarget = transparent; }
+			bool				IsTransparentTarget() const
+									{ return fTransparentTarget; }
 
 			// AGG "pixel format" interface
 	inline	unsigned			width() const
