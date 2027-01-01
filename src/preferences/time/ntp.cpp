@@ -120,9 +120,12 @@ enum ntp_modes {
 
 status_t
 ntp_update_time(const char* hostname, const char** errorString,
-	int32* errorCode)
+	int32* errorCode, int32* cancelled)
 {
 	*errorCode = 0;
+
+	if (cancelled != NULL && atomic_get(cancelled) != 0)
+		return B_CANCELED;
 
 	BNetworkAddressResolver resolver(hostname, NTP_PORT);
 	BNetworkAddress address;
@@ -221,6 +224,9 @@ ntp_update_time(const char* hostname, const char** errorString,
 	// offset computation from https://www.ntp.org/reflib/time/#5-on-wire-protocol-implications
 	bigtime_t offset = ((serverReceiveTime - clientTransmitTime)
 		+ (serverTransmitTime - clientReceiveTime)) / 2;
+
+	if (cancelled != NULL && atomic_get(cancelled) != 0)
+		return B_CANCELED;
 
 	set_real_time_clock_usecs(real_time_clock_usecs() + offset);
 	return B_OK;

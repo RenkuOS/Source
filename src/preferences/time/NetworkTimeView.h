@@ -12,15 +12,17 @@
 
 
 #include <LayoutBuilder.h>
+#include <Referenceable.h>
+#include <StringList.h>
 
 
 class BButton;
 class BCheckBox;
 class BListView;
 class BMessage;
-class BMessenger;
 class BPath;
 class BTextControl;
+class NetworkTimeUpdate;
 
 
 static const uint32 kMsgNetworkTimeSettings = 'ntst';
@@ -51,6 +53,7 @@ public:
 			bool			GetTryAllServers() const;
 			void			SetSynchronizeAtBoot(bool boolean);
 			bool			GetSynchronizeAtBoot() const;
+			void			GetServersToTry(BStringList& servers) const;
 
 			void			ResetServersToDefaults();
 			void			ResetToDefaults();
@@ -101,16 +104,10 @@ private:
 			rgb_color		fTextColor;
 			rgb_color		fInvalidColor;
 
+			BReference<NetworkTimeUpdate> fUpdate;
 			thread_id		fUpdateThread;
 };
 
-
-int32
-update_thread(void* params);
-
-status_t
-update_time(const Settings& settings, BMessenger* messenger,
-	thread_id* thread);
 
 status_t
 update_time(const Settings& settings, const char** errorString,
