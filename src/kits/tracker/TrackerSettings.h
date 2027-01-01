@@ -106,6 +106,10 @@ public:
 	void SetSingleWindowBrowse(bool);
 	bool ShowNavigator();
 	void SetShowNavigator(bool);
+	bool ShowSidebar();
+	void SetShowSidebar(bool);
+	bool ShowZebraStripes();
+	void SetShowZebraStripes(bool);
 
 	void RecentCounts(int32* applications, int32* documents,
 		int32* folders);
