@@ -173,6 +173,9 @@ private:
 
 const bigtime_t kInitialRefreshInterval = 250000LL;
 
+const int32 kMaxResolutionShift = 7;
+const int32 kMaxResolution = 1 << kMaxResolutionShift;
+
 const uint32 kMsgToggleDataSource = 'tgds';
 const uint32 kMsgToggleLegend = 'tglg';
 const uint32 kMsgUpdateResolution = 'ures';
@@ -266,12 +269,22 @@ ViewHistory::Update(DataHistory* history, int32 width, int32 resolution,
 
 		if (step > refresh) {
 			uint32 count = 1;
+			if (value == kNoValue) {
+				value = 0;
+				count = 0;
+			}
 			for (bigtime_t offset = refresh; offset < step; offset += refresh) {
 				// TODO: handle int64 overflow correctly!
-				value += history->ValueAt(fLastTime + offset);
+				int64 nextValue = history->ValueAt(fLastTime + offset);
+				if (nextValue == kNoValue)
+					continue;
+				value += nextValue;
 				count++;
 			}
-			value /= count;
+			if (count > 0)
+				value /= count;
+			else
+				value = kNoValue;
 		}
 
 		fValues.AddItem(value);
@@ -302,12 +315,14 @@ DataHistory::~DataHistory()
 void
 DataHistory::AddValue(bigtime_t time, int64 value)
 {
-	if (fBuffer.IsEmpty() || fMaximumValue < value)
-		fMaximumValue = value;
-	if (fBuffer.IsEmpty() || fMinimumValue > value)
-		fMinimumValue = value;
-	if (fScale != NULL)
-		fScale->Update(value);
+	if (value != kNoValue) {
+		if (fBuffer.IsEmpty() || fMaximumValue < value)
+			fMaximumValue = value;
+		if (fBuffer.IsEmpty() || fMinimumValue > value)
+			fMinimumValue = value;
+		if (fScale != NULL)
+			fScale->Update(value);
+	}
 
 	data_item item = {time, value};
 	fBuffer.AddItem(item);
@@ -335,6 +350,8 @@ DataHistory::ValueAt(bigtime_t time)
 			if (nextItem->time > time) {
 				// found item
 				int64 value = item->value;
+				if (value == kNoValue || nextItem->value == kNoValue)
+					return value;
 				value += int64(double(nextItem->value - value)
 					/ (nextItem->time - item->time) * (time - item->time));
 				return value;
@@ -783,16 +800,13 @@ ActivityView::AddDataSource(const DataSource* source, const BMessage* state)
 	BAutolock _(fSourcesLock);
 
 	// Search for the correct insert spot to maintain the order of the sources
-	int32 insert = DataSource::IndexOf(source);
-	for (int32 i = 0; i < fSources.CountItems() && i < insert; i++) {
-		DataSource* before = fSources.ItemAt(i);
-		if (DataSource::IndexOf(before) > insert) {
-			insert = i;
-			break;
-		}
+	// (there can be more than one item per source)
+	int32 sourceIndex = DataSource::IndexOf(source);
+	int32 insert = 0;
+	while (insert < fSources.CountItems()
+		&& DataSource::IndexOf(fSources.ItemAt(insert)) <= sourceIndex) {
+		insert++;
 	}
-	if (insert > fSources.CountItems())
-		insert = fSources.CountItems();
 
 	// Generate DataHistory and ViewHistory objects for the source
 	// (one might need one history per CPU or per sensor)
@@ -1052,6 +1066,8 @@ ActivityView::MouseMoved(BPoint where, uint32 transit,
 		return;
 
 	int32 shift = int32(where.x - fZoomPoint.x) / 25;
+	shift = max_c(-kMaxResolutionShift, min_c(shift, kMaxResolutionShift));
+
 	int32 resolution;
 	if (shift > 0)
 		resolution = fOriginalResolution << shift;
@@ -1312,6 +1328,10 @@ ActivityView::_PositionForValue(DataSource* source, DataHistory* values,
 			max = adaptiveMax;
 	}
 
+	// The range is empty as long as there were only zeros, for example.
+	if (max <= min)
+		max = min + 1;
+
 	if (value > max)
 		value = max;
 	if (value < min)
@@ -1410,8 +1430,14 @@ ActivityView::_DrawHistory()
 			BPoint prev;
 
 			for (uint32 j = viewValues->Start(); j < steps; x += step, j++) {
-				float y = _PositionForValue(source, values,
-					viewValues->ValueAt(j));
+				int64 value = viewValues->ValueAt(j);
+				if (value == kNoValue) {
+					// leave a gap
+					first = true;
+					continue;
+				}
+
+				float y = _PositionForValue(source, values, value);
 
 				if (first) {
 					first = false;
@@ -1444,8 +1470,8 @@ ActivityView::_UpdateResolution(int32 resolution, bool broadcast)
 {
 	if (resolution < 1)
 		resolution = 1;
-	if (resolution > 128)
-		resolution = 128;
+	if (resolution > kMaxResolution)
+		resolution = kMaxResolution;
 
 	if (resolution == fDrawResolution)
 		return;
@@ -1498,7 +1524,11 @@ ActivityView::Draw(BRect updateRect)
 		float y = frame.top + ceilf(fontHeight.ascent);
 		int64 value = values->ValueAt(values->End());
 		BString text;
-		source->Print(text, value);
+		if (value != kNoValue)
+			source->Print(text, value);
+		else
+			text = "\xE2\x80\x93";
+				// en dash
 		float width = StringWidth(text.String());
 
 		BString label = source->Label();
