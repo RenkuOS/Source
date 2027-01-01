@@ -2189,8 +2189,10 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 
 	if ((segment.flags & TCP_FLAG_RESET) != 0) {
 		// Is this a valid reset?
-		// We generally ignore resets in time wait state (see RFC 1337)
-		if (fState != TIME_WAIT) {
+		// We generally ignore resets in time wait state (see RFC 1337). A
+		// closed connection discards them: its acknowledgements are resets,
+		// too, and two such ends would never stop to answer each other.
+		if (fState != TIME_WAIT && fState != CLOSED) {
 			// Only the exact sequence number we expect next may reset the
 			// connection. Any other one in the window may be a guess, and is
 			// answered with an acknowledgement: a peer that did mean it
