@@ -28,6 +28,9 @@ typedef struct mutex {
 	int32					count;
 #endif
 	uint8					flags;
+	uint8					woken_at;
+		// When a waiter was last woken to compete, in units of 1024
+		// microseconds; only valid while MUTEX_FLAG_WOKEN is set.
 #if KDEBUG
 	uint16					contenders;
 		// Threads that spin for the mutex, or were woken to compete for it.

@@ -40,10 +40,21 @@ struct rw_lock_waiter {
 };
 
 #define MUTEX_FLAG_RELEASED		0x2
+#define MUTEX_FLAG_WOKEN		0x4
+	// A waiter was woken to compete for the mutex, and hasn't taken it, queued
+	// up again or given up yet. Until it has, unlocking doesn't wake another
+	// one, with the exceptions in mutex_skip_wake_up().
+#define MUTEX_FLAG_REAL_TIME	0x8
+	// A real-time thread has queued up since the queue was last empty.
 
 static const bigtime_t kMutexSpinTime = 25;
 	// microseconds; a sleep and wake-up costs about that much
 static const uint8 kMutexHandOffAfter = 2;
+static const uint8 kMutexMaxWakeUpTicks = 2;
+	// of 1024 microseconds. Then another waiter is woken anyway, as the one
+	// on its way may not get a CPU for long. This is checked when the mutex
+	// is unlocked: if nobody else uses it, the next waiter sleeps until the
+	// woken one has run or its own timeout expires.
 
 
 #if KDEBUG
@@ -999,6 +1010,7 @@ mutex_init_etc(mutex* lock, const char *name, uint32 flags)
 	lock->holder = 0;
 #endif
 	lock->flags = flags & MUTEX_FLAG_CLONE_NAME;
+	lock->woken_at = 0;
 
 	T_SCHEDULING_ANALYSIS(InitMutex(lock, name));
 	NotifyWaitObjectListeners(&WaitObjectListener::MutexInitialized, lock);
@@ -1032,6 +1044,51 @@ mutex_has_unqueued_threads(mutex* lock)
 	}
 	return unqueued > 0;
 #endif
+}
+
+
+/*!	The time in units of 1024 microseconds. It wraps around after a quarter of
+	a second. An unlock that comes about that long after the last wake-up can
+	then be taken for an early one, and skips one more wake-up.
+*/
+static inline uint8
+mutex_wake_up_ticks()
+{
+	return (uint8)(system_time() >> 10);
+}
+
+
+/*!	Updates MUTEX_FLAG_REAL_TIME for \a waiter, which is about to be queued. The
+	caller must hold the mutex's spinlock.
+*/
+static inline void
+mutex_update_real_time_flag(mutex* lock, mutex_waiter* waiter)
+{
+	if (lock->waiters == NULL)
+		lock->flags &= ~MUTEX_FLAG_REAL_TIME;
+	if (waiter->thread->priority >= B_FIRST_REAL_TIME_PRIORITY)
+		lock->flags |= MUTEX_FLAG_REAL_TIME;
+}
+
+
+/*!	Returns whether unlocking can leave \a waiter, the first one, asleep,
+	because one that was woken before is still on its way. Waking more threads
+	than can get the mutex only makes them lose, and sleep again. The caller
+	must hold the mutex's spinlock.
+*/
+static inline bool
+mutex_skip_wake_up(mutex* lock, mutex_waiter* waiter)
+{
+	if (waiter->hand_off || (lock->flags & MUTEX_FLAG_WOKEN) == 0)
+		return false;
+
+	// A real-time thread must not wait until another one gets a CPU. It may be
+	// behind the first waiter, which then has to be woken to make way for it.
+	if ((lock->flags & MUTEX_FLAG_REAL_TIME) != 0)
+		return false;
+
+	return (uint8)(mutex_wake_up_ticks() - lock->woken_at)
+		< kMutexMaxWakeUpTicks;
 }
 
 
@@ -1233,6 +1290,7 @@ mutex_wait(mutex* lock, InterruptsSpinLocker& locker, bool spin,
 		waiter.next = NULL;
 		waiter.acquired = false;
 		waiter.hand_off = waiter.lost >= kMutexHandOffAfter;
+		mutex_update_real_time_flag(lock, &waiter);
 		if (lock->waiters == NULL) {
 			lock->waiters = &waiter;
 			waiter.last = &waiter;
@@ -1270,6 +1328,11 @@ mutex_wait(mutex* lock, InterruptsSpinLocker& locker, bool spin,
 			// If the timeout occurred, we must remove our waiter structure
 			// from the queue.
 			if (mutex_dequeue_waiter(lock, &waiter)) {
+				if (lock->holder == -1) {
+					// The mutex is free, as the unlock left it to a thread
+					// woken before. We are here first.
+					break;
+				}
 				locker.Unlock();
 				return error;
 			}
@@ -1286,6 +1349,7 @@ mutex_wait(mutex* lock, InterruptsSpinLocker& locker, bool spin,
 		if (error == B_OK)
 			mutex_spin(lock, locker);
 		lock->contenders--;
+		lock->flags &= ~MUTEX_FLAG_WOKEN;
 
 		if (error != B_OK && lock->holder > 0) {
 			// Somebody else was faster, and we have no time left.
@@ -1354,6 +1418,11 @@ _mutex_unlock(mutex* lock)
 		return;
 	}
 
+	if (mutex_skip_wake_up(lock, waiter)) {
+		lock->holder = -1;
+		return;
+	}
+
 	// dequeue the first waiter
 	lock->waiters = waiter->next;
 	if (lock->waiters != NULL)
@@ -1366,6 +1435,8 @@ _mutex_unlock(mutex* lock)
 	} else {
 		lock->holder = -1;
 		lock->contenders++;
+		lock->flags |= MUTEX_FLAG_WOKEN;
+		lock->woken_at = mutex_wake_up_ticks();
 	}
 
 	// unblock thread
@@ -1441,7 +1512,8 @@ mutex_lock_with_timeout(mutex* lock, uint32 timeoutFlags, bigtime_t timeout)
 	it held first spins while the holder is running on another CPU, and only
 	then sleeps. Unlocking does not hand the mutex to the first sleeper: it
 	marks it released (MUTEX_FLAG_RELEASED) and wakes that sleeper, which
-	competes for it with threads that are running anyway. A sleeper that
+	competes for it with threads that are running anyway. While it is on its
+	way, usually no other sleeper is woken, see mutex_skip_wake_up(). One that
 	loses kMutexHandOffAfter times is handed the mutex directly the next time,
 	which bounds starvation.
 
@@ -1548,6 +1620,7 @@ mutex_wait(mutex* lock, InterruptsSpinLocker* locker, uint32 timeoutFlags,
 		waiter.next = NULL;
 		waiter.acquired = false;
 		waiter.hand_off = waiter.lost >= kMutexHandOffAfter;
+		mutex_update_real_time_flag(lock, &waiter);
 		if (lock->waiters == NULL) {
 			lock->waiters = &waiter;
 			waiter.last = &waiter;
@@ -1579,10 +1652,12 @@ mutex_wait(mutex* lock, InterruptsSpinLocker* locker, uint32 timeoutFlags,
 			// Woken to compete: the mutex is released, unless a running
 			// thread has taken it meanwhile. Then wait for that one as if
 			// we were new, but keep our place in the queue.
-			if (mutex_spin(lock))
-				return B_OK;
+			bool acquired = mutex_spin(lock);
 
 			locker->Lock();
+			lock->flags &= ~MUTEX_FLAG_WOKEN;
+			if (acquired)
+				return B_OK;
 			if ((lock->flags & MUTEX_FLAG_RELEASED) == 0
 				&& waiter.lost < 255) {
 				waiter.lost++;
@@ -1601,17 +1676,21 @@ mutex_wait(mutex* lock, InterruptsSpinLocker* locker, uint32 timeoutFlags,
 
 		if (!mutex_dequeue_waiter(lock, &waiter)) {
 			// We were dequeued and woken before the timeout took effect:
-			// either the mutex was handed to us, or it is released and we
-			// have been chosen to take it.
+			// either the mutex was handed to us, or we were woken to compete
+			// for it.
 			if (waiter.acquired) {
 				mutex_set_holder(lock);
 				return B_OK;
 			}
-			if ((lock->flags & MUTEX_FLAG_RELEASED) != 0) {
-				lock->flags &= ~MUTEX_FLAG_RELEASED;
-				mutex_set_holder(lock);
-				return B_OK;
-			}
+			lock->flags &= ~MUTEX_FLAG_WOKEN;
+		}
+
+		if ((lock->flags & MUTEX_FLAG_RELEASED) != 0) {
+			// The mutex is free. The unlock may have left it to a thread woken
+			// before, but we are here first.
+			lock->flags &= ~MUTEX_FLAG_RELEASED;
+			mutex_set_holder(lock);
+			return B_OK;
 		}
 
 		// We give up, and are out of the queue: our count goes back. Not
@@ -1721,6 +1800,11 @@ _mutex_unlock(mutex* lock)
 		return;
 	}
 
+	if (mutex_skip_wake_up(lock, waiter)) {
+		lock->flags |= MUTEX_FLAG_RELEASED;
+		return;
+	}
+
 	// dequeue the first waiter
 	lock->waiters = waiter->next;
 	if (lock->waiters != NULL)
@@ -1731,8 +1815,10 @@ _mutex_unlock(mutex* lock)
 		waiter->acquired = true;
 		lock->holder_cpu = kMutexHolderNotRunning;
 		lock->holder = waiter->thread->id;
-	} else
-		lock->flags |= MUTEX_FLAG_RELEASED;
+	} else {
+		lock->flags |= MUTEX_FLAG_RELEASED | MUTEX_FLAG_WOKEN;
+		lock->woken_at = mutex_wake_up_ticks();
+	}
 
 	thread_unblock(waiter->thread, B_OK);
 }
@@ -1846,6 +1932,7 @@ dump_mutex_info(int argc, char** argv)
 	kprintf("mutex %p:\n", lock);
 	kprintf("  name:            %s\n", lock->name);
 	kprintf("  flags:           0x%x\n", lock->flags);
+	kprintf("  woken at:        %u\n", lock->woken_at);
 #if KDEBUG
 	kprintf("  holder:          %" B_PRId32 "\n", lock->holder);
 	kprintf("  contenders:      %u\n", lock->contenders);
