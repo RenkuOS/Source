@@ -446,10 +446,7 @@ ElfFile::_LoadFile(const char* fileName)
 			Get(stringSectionHeader->sh_link));
 		if (sectionStringSection == NULL)
 			return B_NO_MEMORY;
-		if (!fSections.AddItem(sectionStringSection)) {
-			delete sectionStringSection;
-			return B_NO_MEMORY;
-		}
+		ObjectDeleter<ElfSection> sectionStringDeleter(sectionStringSection);
 
 		status_t error = sectionStringSection->Load();
 		if (error != B_OK)
@@ -457,16 +454,29 @@ ElfFile::_LoadFile(const char* fileName)
 
 		const char* sectionStrings = (const char*)sectionStringSection->Data();
 
-		// read the other sections
+		// Read the other sections. Sections refer to each other by index, so each
+		// one has to be at its index in the list, too.
 		for (int i = 0; i < sectionCount; i++) {
 			Shdr* sectionHeader = (Shdr*)(sectionHeaderTable + i
 				* sectionHeaderSize);
-			// skip invalid sections and the section header string section
+			if (i == Get(elfHeader.e_shstrndx)) {
+				if (!fSections.AddItem(sectionStringSection))
+					return B_NO_MEMORY;
+				sectionStringDeleter.Detach();
+				continue;
+			}
+
+			// replace invalid sections by an empty one
 			const char* name = sectionStrings + Get(sectionHeader->sh_name);
 			if (Get(sectionHeader->sh_name) >= sectionStringSize
 				|| !_CheckRange(Get(sectionHeader->sh_offset),
-					Get(sectionHeader->sh_size))
-				|| i == Get(elfHeader.e_shstrndx)) {
+					Get(sectionHeader->sh_size))) {
+				ElfSection* section = new(std::nothrow) ElfSection("", SHT_NULL,
+					fFD, 0, 0, 0, 0, 0);
+				if (section == NULL || !fSections.AddItem(section)) {
+					delete section;
+					return B_NO_MEMORY;
+				}
 				continue;
 			}
 
