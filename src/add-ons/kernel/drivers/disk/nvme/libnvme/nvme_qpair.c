@@ -778,6 +778,9 @@ static void _nvme_qpair_io_qpair_enable(struct nvme_qpair *qpair)
 	struct nvme_tracker *tr, *temp;
 	struct nvme_request *req;
 
+	if (qpair->enabled)
+		return;
+
 	qpair->enabled = true;
 
 	qpair->ctrlr->enabled_io_qpairs++;
@@ -809,6 +812,9 @@ static inline void _nvme_qpair_admin_qpair_disable(struct nvme_qpair *qpair)
 
 static inline void _nvme_qpair_io_qpair_disable(struct nvme_qpair *qpair)
 {
+	if (!qpair->enabled)
+		return;
+
 	qpair->enabled = false;
 
 	qpair->ctrlr->enabled_io_qpairs--;

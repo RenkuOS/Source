@@ -516,6 +516,7 @@ struct nvme_ctrlr {
 	 * Controller state.
 	 */
 	bool				resetting;
+	bool				suspending;
 	bool				failed;
 
 	/*

@@ -30,6 +30,8 @@ extern "C" {
 #include <libnvme/nvme_internal.h>
 }
 
+#include "nvme_suspend_state.h"
+
 
 //#define TRACE_NVME_DISK
 #ifdef TRACE_NVME_DISK
@@ -112,6 +114,7 @@ typedef struct {
 	struct nvme_ctrlr*		ctrlr;
 
 	struct nvme_ns*			ns;
+	uint32					ns_id;
 	char					model_number[NVME_MODEL_NUMBER_LENGTH];
 	char					serial_number[NVME_SERIAL_NUMBER_LENGTH];
 	char					firmware_revision[NVME_FIRMWARE_REVISION_LENGTH];
@@ -127,6 +130,11 @@ typedef struct {
 	mutex					request_owners_lock;
 
 	rw_lock					rounded_write_lock;
+	mutex					suspend_lock;
+	ConditionVariable		suspend_cv;
+	int32					active_io;
+	bool					suspending;
+	bool					suspended;
 
 	ConditionVariable		interrupt;
 	int32					polling;
@@ -248,6 +256,24 @@ disable_link_power_saving(pci_device_module_info* pci, pci_device* device)
 }
 
 
+static void
+close_controller_state(nvme_disk_driver_info* info)
+{
+	if (info->ns != NULL) {
+		nvme_ns_close(info->ns);
+		info->ns = NULL;
+	}
+	if (info->ctrlr != NULL) {
+		nvme_ctrlr_close(info->ctrlr);
+		info->ctrlr = NULL;
+	}
+	free(info->apst_table);
+	info->apst_table = NULL;
+	info->qpair_count = 0;
+	info->ns_id = 0;
+}
+
+
 static status_t
 nvme_disk_init_device(void* _info, void** _cookie)
 {
@@ -293,14 +319,16 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		disable_link_power_saving(pci, pcidev);
 
 	struct nvme_ctrlr_stat* cstat = (struct nvme_ctrlr_stat*)malloc(sizeof(struct nvme_ctrlr_stat));
-	if (cstat == NULL)
+	if (cstat == NULL) {
+		close_controller_state(info);
 		return B_NO_MEMORY;
+	}
 	MemoryDeleter cstatDeleter(cstat);
 
 	int err = nvme_ctrlr_stat(info->ctrlr, cstat);
 	if (err != 0) {
 		TRACE_ERROR("failed to get controller information!\n");
-		nvme_ctrlr_close(info->ctrlr);
+		close_controller_state(info);
 		return err;
 	}
 
@@ -317,10 +345,11 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		sizeof(info->firmware_revision));
 
 	// TODO: export more than just the first namespace!
-	info->ns = nvme_ns_open(info->ctrlr, cstat->ns_ids[0]);
+	info->ns_id = cstat->ns_ids[0];
+	info->ns = nvme_ns_open(info->ctrlr, info->ns_id);
 	if (info->ns == NULL) {
 		TRACE_ERROR("failed to open namespace!\n");
-		nvme_ctrlr_close(info->ctrlr);
+		close_controller_state(info);
 		return B_ERROR;
 	}
 	TRACE_ALWAYS("namespace 0\n");
@@ -329,7 +358,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	err = nvme_ns_stat(info->ns, &nsstat);
 	if (err != 0) {
 		TRACE_ERROR("failed to get namespace information!\n");
-		nvme_ctrlr_close(info->ctrlr);
+		close_controller_state(info);
 		return err;
 	}
 
@@ -476,7 +505,7 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	}
 	if (info->qpair_count == 0) {
 		TRACE_ERROR("failed to allocate qpairs!\n");
-		nvme_ctrlr_close(info->ctrlr);
+		close_controller_state(info);
 		return B_NO_MEMORY;
 	}
 	if (info->qpair_count != try_qpairs) {
@@ -498,19 +527,23 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	err = info->dma_resource.Init(restrictions, B_PAGE_SIZE, buffers, buffers);
 	if (err != 0) {
 		TRACE_ERROR("failed to initialize DMA resource!\n");
-		nvme_ctrlr_close(info->ctrlr);
+		close_controller_state(info);
 		return err;
 	}
 
 	info->dma_buffers_sem = create_sem(buffers, "nvme buffers sem");
 	if (info->dma_buffers_sem < 0) {
 		TRACE_ERROR("failed to create DMA buffers semaphore!\n");
-		nvme_ctrlr_close(info->ctrlr);
+		close_controller_state(info);
 		return info->dma_buffers_sem;
 	}
 
-	if (info->request_owners.Init(buffers) != B_OK)
+	if (info->request_owners.Init(buffers) != B_OK) {
+		delete_sem(info->dma_buffers_sem);
+		info->dma_buffers_sem = -1;
+		close_controller_state(info);
 		return B_ERROR;
+	}
 
 	mutex_init(&info->request_owners_lock, "nvme request owners");
 
@@ -534,9 +567,7 @@ nvme_disk_uninit_device(void* _cookie)
 	rw_lock_destroy(&info->rounded_write_lock);
 	mutex_destroy(&info->reset_lock);
 
-	nvme_ns_close(info->ns);
-	nvme_ctrlr_close(info->ctrlr);
-	free(info->apst_table);
+	close_controller_state(info);
 
 	// TODO: Deallocate MSI(-X).
 	// TODO: Deallocate PCI.
@@ -782,9 +813,39 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 }
 
 
+struct NvmeIoGate {
+	nvme_disk_driver_info* fInfo;
+
+	explicit NvmeIoGate(nvme_disk_driver_info* info)
+		:
+		fInfo(info)
+	{
+		MutexLocker locker(fInfo->suspend_lock);
+		while (fInfo->suspending || fInfo->suspended) {
+			ConditionVariableEntry entry;
+			fInfo->suspend_cv.Add(&entry);
+			locker.Unlock();
+			entry.Wait();
+			locker.Lock();
+		}
+		fInfo->active_io++;
+	}
+
+	~NvmeIoGate()
+	{
+		MutexLocker locker(fInfo->suspend_lock);
+		fInfo->active_io--;
+		if (fInfo->active_io == 0 && fInfo->suspending)
+			fInfo->suspend_cv.NotifyAll();
+	}
+};
+
+
 static status_t
 do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 {
+	NvmeIoGate ioGate(info);
+
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
 		request->status = EINPROGRESS;
@@ -1173,7 +1234,7 @@ nvme_disk_write(void* cookie, off_t pos, const void* buffer, size_t* length)
 
 
 static status_t
-nvme_disk_flush(nvme_disk_driver_info* info)
+nvme_disk_flush_locked(nvme_disk_driver_info* info)
 {
 	CALLED();
 
@@ -1199,9 +1260,18 @@ nvme_disk_flush(nvme_disk_driver_info* info)
 
 
 static status_t
+nvme_disk_flush(nvme_disk_driver_info* info)
+{
+	NvmeIoGate ioGate(info);
+	return nvme_disk_flush_locked(info);
+}
+
+
+static status_t
 nvme_disk_trim(nvme_disk_driver_info* info, fs_trim_data* trimData)
 {
 	CALLED();
+	NvmeIoGate ioGate(info);
 	trimData->trimmed_size = 0;
 
 	const off_t deviceSize = info->capacity * info->block_size; // in bytes
@@ -1403,7 +1473,7 @@ nvme_disk_init_driver(device_node* node, void** cookie)
 		return ret;
 	}
 
-	nvme_disk_driver_info* info = new nvme_disk_driver_info;
+	nvme_disk_driver_info* info = new nvme_disk_driver_info();
 	if (info == NULL)
 		return B_NO_MEMORY;
 
@@ -1411,6 +1481,14 @@ nvme_disk_init_driver(device_node* node, void** cookie)
 	info->node = node;
 
 	info->ctrlr = NULL;
+	info->ns = NULL;
+	info->ns_id = 0;
+	info->qpair_count = 0;
+	info->active_io = 0;
+	info->suspending = false;
+	info->suspended = false;
+	mutex_init(&info->suspend_lock, "nvme io suspend");
+	info->suspend_cv.Init(info, "nvme io suspend cv");
 
 	*cookie = info;
 	return B_OK;
@@ -1423,7 +1501,205 @@ nvme_disk_uninit_driver(void* _cookie)
 	CALLED();
 
 	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_cookie;
-	free(info);
+	mutex_destroy(&info->suspend_lock);
+	delete info;
+}
+
+
+static bool
+nvme_suspend_has_controller(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	return info->ctrlr != NULL && info->ns != NULL && info->qpair_count > 0;
+}
+
+
+static bool
+nvme_suspend_begin_suspend(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	MutexLocker locker(info->suspend_lock);
+	if (!nvme_suspend_has_controller(info) || info->suspended
+		|| info->suspending) {
+		return false;
+	}
+
+	info->suspending = true;
+	while (info->active_io > 0) {
+		ConditionVariableEntry entry;
+		info->suspend_cv.Add(&entry);
+		locker.Unlock();
+		entry.Wait();
+		locker.Lock();
+	}
+	return true;
+}
+
+
+static void
+nvme_suspend_abort_suspend(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	MutexLocker locker(info->suspend_lock);
+	info->suspending = false;
+	info->suspend_cv.NotifyAll();
+}
+
+
+static void
+nvme_suspend_commit_suspend(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	MutexLocker locker(info->suspend_lock);
+	info->suspending = false;
+	info->suspended = true;
+	info->suspend_cv.NotifyAll();
+}
+
+
+static bool
+nvme_suspend_begin_resume(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	MutexLocker locker(info->suspend_lock);
+	return info->suspended;
+}
+
+
+static void
+nvme_suspend_finish_resume(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	MutexLocker locker(info->suspend_lock);
+	info->suspended = false;
+	info->suspend_cv.NotifyAll();
+}
+
+
+static void
+restore_pci_state_on_resume(nvme_disk_driver_info* info)
+{
+	pci_device_module_info* pci = NULL;
+	pci_device* pcidev = NULL;
+	device_node* parent = sDeviceManager->get_parent_node(info->node);
+	if (parent == NULL)
+		return;
+
+	if (sDeviceManager->get_driver(parent, (driver_module_info**)&pci,
+			(void**)&pcidev) == B_OK && pci != NULL && pcidev != NULL) {
+		uint16 command = pci->read_pci_config(pcidev, PCI_command, 2);
+		command |= PCI_command_master | PCI_command_memory;
+		command &= ~PCI_command_int_disable;
+		pci->write_pci_config(pcidev, PCI_command, 2, command);
+
+		if (info->ctrlr != NULL
+			&& (info->ctrlr->quirks & NVME_QUIRK_NO_ASPM) != 0) {
+			disable_link_power_saving(pci, pcidev);
+		}
+	}
+	sDeviceManager->put_node(parent);
+}
+
+
+static status_t
+nvme_suspend_flush_cache(void* cookie)
+{
+	return nvme_disk_flush_locked((nvme_disk_driver_info*)cookie);
+}
+
+
+static int
+nvme_suspend_ctrlr_suspend(void* cookie)
+{
+	return nvme_ctrlr_suspend(((nvme_disk_driver_info*)cookie)->ctrlr);
+}
+
+
+static int
+nvme_suspend_ctrlr_resume(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	restore_pci_state_on_resume(info);
+
+	MutexLocker locker(info->reset_lock);
+	atomic_add(&info->reset_count, 1);
+	int ret = nvme_ctrlr_resume(info->ctrlr);
+	if (ret == 0 && info->ns_id != 0) {
+		struct nvme_ns* ns = nvme_ns_open(info->ctrlr, info->ns_id);
+		if (ns == NULL) {
+			TRACE_ERROR("failed to reopen namespace %" B_PRIu32
+				" after resume\n", info->ns_id);
+			ret = -1;
+		} else {
+			info->ns = ns;
+		}
+	}
+	atomic_add(&info->reset_count, 1);
+	return ret;
+}
+
+
+static void
+nvme_suspend_poll_qpairs(void* cookie)
+{
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)cookie;
+	for (uint32 i = 0; i < info->qpair_count; i++)
+		nvme_qpair_poll(info->qpairs[i].qpair, 0);
+}
+
+
+static void
+nvme_suspend_restore_features(void* cookie)
+{
+	if (set_controller_features((nvme_disk_driver_info*)cookie) != 0)
+		TRACE_ERROR("failed to restore controller features after resume\n");
+}
+
+
+static NvmeSuspendOps
+make_nvme_suspend_ops(nvme_disk_driver_info* info)
+{
+	NvmeSuspendOps ops = {
+		info,
+		nvme_suspend_has_controller,
+		nvme_suspend_begin_suspend,
+		nvme_suspend_abort_suspend,
+		nvme_suspend_commit_suspend,
+		nvme_suspend_begin_resume,
+		nvme_suspend_finish_resume,
+		nvme_suspend_flush_cache,
+		nvme_suspend_ctrlr_suspend,
+		nvme_suspend_ctrlr_resume,
+		nvme_suspend_poll_qpairs,
+		nvme_suspend_restore_features
+	};
+	return ops;
+}
+
+
+static status_t
+nvme_disk_suspend(void* _cookie, int32 /*state*/)
+{
+	CALLED();
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_cookie;
+	NvmeSuspendOps ops = make_nvme_suspend_ops(info);
+	status_t status = nvme_suspend_controller_sequence(&ops);
+	if (status != B_OK)
+		TRACE_ERROR("suspend failed: %s\n", strerror(status));
+	return status;
+}
+
+
+static status_t
+nvme_disk_resume(void* _cookie)
+{
+	CALLED();
+	nvme_disk_driver_info* info = (nvme_disk_driver_info*)_cookie;
+	NvmeSuspendOps ops = make_nvme_suspend_ops(info);
+	status_t status = nvme_resume_controller_sequence(&ops);
+	if (status != B_OK)
+		TRACE_ERROR("resume failed: %s\n", strerror(status));
+	return status;
 }
 
 
@@ -1495,6 +1771,8 @@ struct driver_module_info sNvmeDiskDriver = {
 	nvme_disk_register_child_devices,
 	NULL,	// rescan
 	NULL,	// removed
+	nvme_disk_suspend,
+	nvme_disk_resume,
 };
 
 module_info* modules[] = {

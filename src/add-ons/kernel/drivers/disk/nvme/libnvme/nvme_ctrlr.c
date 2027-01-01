@@ -281,7 +281,7 @@ static int nvme_ctrlr_init_io_qpairs(struct nvme_ctrlr *ctrlr)
 /*
  * Shutdown a controller.
  */
-static void nvme_ctrlr_shutdown(struct nvme_ctrlr *ctrlr)
+static int nvme_ctrlr_shutdown(struct nvme_ctrlr *ctrlr)
 {
 	union nvme_cc_register	cc;
 	union nvme_csts_register csts;
@@ -305,9 +305,12 @@ static void nvme_ctrlr_shutdown(struct nvme_ctrlr *ctrlr)
 			break;
 	}
 
-	if (csts.bits.shst != NVME_SHST_COMPLETE)
+	if (csts.bits.shst != NVME_SHST_COMPLETE) {
 		nvme_err("Controller did not shutdown within %d seconds\n",
 			 NVME_CTRLR_SHUTDOWN_TIMEOUT / 1000);
+		return -1;
+	}
+	return 0;
 }
 
 /*
@@ -614,6 +617,9 @@ static void nvme_ctrlr_async_event_cb(void *arg, const struct nvme_cpl *cpl)
 		nvme_notice("Asynchronous event request failed, giving up on it\n");
 		return;
 	}
+
+	if (ctrlr->suspending || ctrlr->failed)
+		return;
 
 	if (ctrlr->aer_cb_fn != NULL)
 		ctrlr->aer_cb_fn(ctrlr->aer_cb_arg, cpl);
@@ -1034,8 +1040,10 @@ static int nvme_ctrlr_reset(struct nvme_ctrlr *ctrlr)
 
 	/* Reinitialize qpairs */
 	TAILQ_FOREACH(qpair, &ctrlr->active_io_qpairs, tailq) {
-		if (nvme_ctrlr_create_qpair(ctrlr, qpair) != 0)
+		if (nvme_ctrlr_create_qpair(ctrlr, qpair) != 0) {
 			nvme_ctrlr_fail(ctrlr);
+			break;
+		}
 	}
 
 out:
@@ -1196,6 +1204,86 @@ int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr)
 		ret = -1;
 	} else {
 		nvme_crit("Resetting controller\n");
+		ret = nvme_ctrlr_reset(ctrlr);
+	}
+
+	pthread_mutex_unlock(&ctrlr->lock);
+
+	return ret;
+}
+
+/*
+ * Quiesce and shut down a controller for suspend to RAM.
+ */
+int nvme_ctrlr_suspend(struct nvme_ctrlr *ctrlr)
+{
+	struct nvme_qpair *qpair;
+	int ret = 0;
+
+	if (ctrlr == NULL)
+		return -1;
+
+	pthread_mutex_lock(&ctrlr->lock);
+
+	if (ctrlr->failed || ctrlr->resetting) {
+		ret = -1;
+		goto out;
+	}
+
+	ctrlr->suspending = true;
+
+	/*
+	 * Delete active I/O queues on the controller while keeping them on
+	 * active_io_qpairs so nvme_ctrlr_resume() recreates them. Stop on the
+	 * first delete failure and force CC.EN=0 below to halt DMA.
+	 */
+	TAILQ_FOREACH(qpair, &ctrlr->active_io_qpairs, tailq) {
+		if (nvme_ctrlr_delete_qpair(ctrlr, qpair) != 0) {
+			ret = -1;
+			break;
+		}
+		nvme_qpair_disable(qpair);
+	}
+
+	if (ret == 0) {
+		if (nvme_ctrlr_shutdown(ctrlr) != 0)
+			ret = -1;
+	}
+
+	if (ret != 0) {
+		/* Ensure hardware cannot continue DMA before S3 power loss. */
+		nvme_ctrlr_disable(ctrlr);
+	}
+
+	TAILQ_FOREACH(qpair, &ctrlr->active_io_qpairs, tailq)
+		nvme_qpair_disable(qpair);
+
+	nvme_qpair_disable(&ctrlr->adminq);
+	ctrlr->suspending = false;
+
+out:
+	pthread_mutex_unlock(&ctrlr->lock);
+
+	return ret;
+}
+
+/*
+ * Re-initialize a controller after suspend to RAM.
+ */
+int nvme_ctrlr_resume(struct nvme_ctrlr *ctrlr)
+{
+	int ret;
+
+	if (ctrlr == NULL)
+		return -1;
+
+	pthread_mutex_lock(&ctrlr->lock);
+
+	if (ctrlr->failed || ctrlr->resetting) {
+		if (ctrlr->failed)
+			nvme_ctrlr_fail(ctrlr);
+		ret = -1;
+	} else {
 		ret = nvme_ctrlr_reset(ctrlr);
 	}
 
