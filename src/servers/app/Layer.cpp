@@ -182,6 +182,7 @@ Layer::_RenderToBitmap(Canvas* canvas)
 		// transforms, even after the BAffineTransforms (which are processed in
 		// Painter), to prevent this origin from being further transformed by
 		// e.g. scaling.
+	layerEngine->SetTransparentTarget(true);
 
 	LayerCanvas layerCanvas(layerEngine.Get(), canvas->DetachDrawState(), boundingBox);
 

@@ -142,6 +142,68 @@ picture_in_layer(BView* view, bool picture)
 
 
 static void
+fill_triangle(BView* view)
+{
+	const BPoint points[] = { BPoint(10, 10), BPoint(85, 31), BPoint(37, 72) };
+	view->SetHighColor(200, 100, 40);
+	view->FillPolygon(points, 3);
+}
+
+
+/*!	A picture in an opaque layer, with or without a picture around it. The
+	picture sets its drawing mode, which must not turn the smooth edges black.
+*/
+static void
+smooth_edges(BView* view, bool picture, drawing_mode mode, bool outer)
+{
+	BPicture inner;
+	BPicture recorded;
+	if (!picture) {
+		// Compare with a layer: they don't have LCD smoothing.
+		view->BeginLayer(255);
+		fill_triangle(view);
+		view->EndLayer();
+		return;
+	}
+
+	view->SetDrawingMode(mode);
+	view->BeginPicture(&inner);
+	fill_triangle(view);
+	view->EndPicture();
+	if (outer)
+		view->BeginPicture(&recorded);
+	view->BeginLayer(255);
+	view->DrawPicture(&inner, B_ORIGIN);
+	view->EndLayer();
+	if (outer) {
+		view->EndPicture();
+		view->DrawPicture(&recorded, B_ORIGIN);
+	}
+}
+
+
+static void
+smooth_copy(BView* view, bool picture)
+{
+	smooth_edges(view, picture, B_OP_COPY, false);
+}
+
+
+static void
+smooth_copy_in_picture(BView* view, bool picture)
+{
+	smooth_edges(view, picture, B_OP_COPY, true);
+}
+
+
+static void
+smooth_over_in_picture(BView* view, bool picture)
+{
+	smooth_edges(view, picture, B_OP_OVER, true);
+}
+
+
+static void
 picture_in_picture(BView* view, bool picture)
 {
 	if (!picture) {
@@ -364,6 +426,9 @@ static const struct {
 	{ "picture drawn twice", &drawn_twice },
 	{ "layer in a layer", &layer_in_layer },
 	{ "picture in a layer", &picture_in_layer },
+	{ "smooth edges, B_OP_COPY in an opaque layer", &smooth_copy },
+	{ "the same in a picture", &smooth_copy_in_picture },
+	{ "the same with B_OP_OVER", &smooth_over_in_picture },
 	{ "picture in a picture", &picture_in_picture },
 	{ "copy of a picture", &cloned },
 	{ "flattened picture", &flattened },

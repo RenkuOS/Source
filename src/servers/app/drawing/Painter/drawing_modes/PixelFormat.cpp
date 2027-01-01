@@ -130,6 +130,37 @@ blend_color_vspan_empty(int x, int y, unsigned len,
 	printf("blend_color_vspan_empty()\n");
 }
 
+
+/*!	B_OP_COPY on a buffer whose alpha counts. As everywhere, the alpha of the
+	color is ignored, but the smooth edges must not become opaque, or they would
+	be mixed with the black of a transparent pixel.
+*/
+struct CopyToTransparent {
+	typedef agg::rgba8 color_type;
+
+	static void
+	blend_pix(uint8* p, uint8 r, uint8 g, uint8 b, uint8 alpha, uint8 cover)
+	{
+		if (cover == 255) {
+			ASSIGN_OVER(p, r, g, b);
+		} else if (cover != 0) {
+			BLEND_COMPOSITE(p, r, g, b, cover);
+		}
+	}
+};
+
+
+//!	B_OP_OVER on such a buffer, for bitmaps and gradients.
+struct OverToTransparent : CopyToTransparent {
+	static void
+	blend_pix(uint8* p, uint8 r, uint8 g, uint8 b, uint8 alpha, uint8 cover)
+	{
+		if (alpha != 0)
+			CopyToTransparent::blend_pix(p, r, g, b, alpha, cover);
+	}
+};
+
+
 // #pragma mark -
 
 // constructor
@@ -137,6 +168,7 @@ PixelFormat::PixelFormat(agg::rendering_buffer& rb,
 						 const PatternHandler* handler)
 	: fBuffer(&rb),
 	  fPatternHandler(handler),
+	  fTransparentTarget(false),
 
 	  fBlendPixel(blend_pixel_empty),
 	  fBlendHLine(blend_hline_empty),
@@ -159,6 +191,18 @@ void
 PixelFormat::SetDrawingMode(drawing_mode mode, source_alpha alphaSrcMode,
 							alpha_function alphaFncMode)
 {
+	// The edges of other patterns are mixed with the low color in B_OP_COPY.
+	if (fTransparentTarget && fPatternHandler->IsSolid()
+		&& (mode == B_OP_COPY
+			|| (mode == B_OP_OVER && !fPatternHandler->IsSolidLow()))) {
+		SetAggCompOpAdapter<AggCompOpAdapter<CopyToTransparent, agg_buffer> >();
+		if (mode == B_OP_OVER) {
+			fBlendColorHSpan = AggCompOpAdapter<OverToTransparent,
+				agg_buffer>::blend_color_hspan;
+		}
+		return;
+	}
+
 	switch (mode) {
 		// These drawing modes discard source pixels
 		// which have the current low color.

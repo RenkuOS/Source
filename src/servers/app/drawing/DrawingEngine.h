@@ -200,6 +200,7 @@ public:
 								int32 yOffset) const;
 
 			void			SetRendererOffset(int32 offsetX, int32 offsetY);
+			void			SetTransparentTarget(bool transparent);
 
 private:
 	friend class DrawTransaction;

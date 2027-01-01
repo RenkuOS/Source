@@ -1685,6 +1685,14 @@ Painter::SetRendererOffset(int32 offsetX, int32 offsetY)
 }
 
 
+void
+Painter::SetTransparentTarget(bool transparent)
+{
+	fPixelFormat.SetTransparentTarget(transparent);
+	_UpdateDrawingMode();
+}
+
+
 // #pragma mark - private
 
 
