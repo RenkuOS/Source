@@ -2929,11 +2929,16 @@ Desktop::WindowAction(int32 windowToken, int32 action)
 
 	::ServerWindow* serverWindow;
 	Window* window;
-	if (BPrivate::gDefaultTokens.GetToken(windowToken,
-			B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
-		|| (window = serverWindow->Window()) == NULL) {
-		UnlockAllWindows();
-		return;
+	{
+		// Keep ServerWindow alive across GetToken() -> Window(); offscreen
+		// windows are destroyed without holding fWindowLock.
+		PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
+		if (BPrivate::gDefaultTokens.GetToken(windowToken,
+				B_SERVER_TOKEN, (void**)&serverWindow) != B_OK
+			|| (window = serverWindow->Window()) == NULL) {
+			UnlockAllWindows();
+			return;
+		}
 	}
 
 	if (action == B_BRING_TO_FRONT && !window->IsMinimized()) {
@@ -3194,6 +3199,8 @@ Desktop::GetWindowPreview(int32 windowToken, ServerBitmap* bitmap,
 
 	::Window* window = NULL;
 	{
+		// Keep ServerWindow alive across GetToken() -> Window(); offscreen
+		// windows are destroyed without holding fWindowLock.
 		PthreadMutexLocker tokenLocker(BPrivate::gDefaultTokens.GetLock());
 		::ServerWindow* serverWindow;
 		if (BPrivate::gDefaultTokens.GetToken(windowToken, B_SERVER_TOKEN,
