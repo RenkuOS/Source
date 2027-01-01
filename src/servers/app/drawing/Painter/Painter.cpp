@@ -338,7 +338,14 @@ Painter::SetDrawState(const DrawState* state, int32 xOffset, int32 yOffset)
 	fAlphaSrcMode = state->AlphaSrcMode();
 	fAlphaFncMode = state->AlphaFncMode();
 	SetPattern(state->GetPattern().GetPattern());
-	fPatternHandler.SetOffsets(xOffset, yOffset);
+
+	// The pattern is looked up with the coordinates of the buffer, which may
+	// start at a renderer offset (layers, alpha masks).
+	int patternX = xOffset;
+	int patternY = yOffset;
+	fBaseRenderer.translate_to_base_ren(patternX, patternY);
+	fPatternHandler.SetOffsets(patternX, patternY);
+
 	fLineCapMode = state->LineCapMode();
 	fLineJoinMode = state->LineJoinMode();
 	fMiterLimit = state->MiterLimit();
