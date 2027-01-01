@@ -1577,7 +1577,7 @@ PCI::ClearDeviceStatus(PCIBus *bus, bool dumpStatus)
 }
 
 
-static bool
+bool
 bridge_memory_window_empty(const PCIDev* dev)
 {
 	uint32 base = (uint32)(dev->info.u.h1.memory_base & 0xfff0) << 16;
@@ -1586,7 +1586,7 @@ bridge_memory_window_empty(const PCIDev* dev)
 }
 
 
-static bool
+bool
 bridge_prefetchable_memory_window_empty(const PCIDev* dev)
 {
 	uint64 base = (((uint64)dev->info.u.h1.prefetchable_memory_base
@@ -1599,7 +1599,7 @@ bridge_prefetchable_memory_window_empty(const PCIDev* dev)
 }
 
 
-static bool
+bool
 bridge_io_window_empty(const PCIDev* dev)
 {
 	uint32 base = (((uint32)(dev->info.u.h1.io_base & 0xf0)) << 8)
@@ -1969,6 +1969,7 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 			(memoryRange.pci_address >> 16) & 0xfff0);
 		WriteConfig(dev, PCI_memory_limit, 2, (end >> 16) & 0xfff0);
 		dev->child->memory_window.FreeResource(memoryRange);
+		dev->window[0] = memoryRange;
 		dprintf("PCI: assigned memory window 0x%" B_PRIx64 "-0x%" B_PRIx64
 			" to bridge %02x:%02x.%u\n", memoryRange.pci_address, end,
 			dev->bus, dev->device, dev->function);
@@ -1993,6 +1994,7 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 			&& ReadConfig(dev, PCI_io_limit_upper16, 2) == limitUpperValue) {
 			ioWindowAssigned = true;
 			dev->child->io_window.FreeResource(ioRange);
+			dev->window[2] = ioRange;
 			dprintf("PCI: assigned I/O window 0x%" B_PRIx64 "-0x%" B_PRIx64
 				" to bridge %02x:%02x.%u\n", ioRange.pci_address, end,
 				dev->bus, dev->device, dev->function);

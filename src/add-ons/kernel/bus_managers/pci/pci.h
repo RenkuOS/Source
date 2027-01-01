@@ -65,7 +65,7 @@ struct PCIDev {
 
 	pci_resource_range	bar[6];
 	pci_resource_range	window[3];
-		// bridge windows (from the firmware, or assigned by hot plug):
+		// bridge windows, as they were taken from the parent bus:
 		// memory, prefetchable, I/O
 	uint64				window_size[3];
 
@@ -197,7 +197,7 @@ public:
 
 			status_t		RescanHotplug(uint32* added, uint32* removed);
 			void			StartHotplugWatch();
-			void			SuspendHotplugWatch();
+			status_t		SuspendHotplugWatch();
 			void			ResumeHotplugWatch();
 
 private:
@@ -211,7 +211,7 @@ private:
 			bool			_IsHotplugPort(PCIDev* dev, uint8* capability);
 			bool			_IsPortLinkUp(PCIDev* dev, uint8 capability);
 			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
-								uint8& last, uint8 limit);
+								uint8& last, uint8 limit, int depth = 0);
 			void			_HotplugDiscoverBus(PCIBus* bus);
 			void			_HotplugSizeBus(PCIBus* bus,
 								struct bus_needs& needs);
@@ -332,6 +332,10 @@ struct pci_hotplug_changes {
 
 void pci_note_reserving_driver(const char* name);
 bool pci_device_claimed(PCIDev* device);
+
+bool bridge_memory_window_empty(const PCIDev* dev);
+bool bridge_prefetchable_memory_window_empty(const PCIDev* dev);
+bool bridge_io_window_empty(const PCIDev* dev);
 
 void pci_register_devices(device_node* root, PCIBus* bus);
 void pci_unregister_devices(device_node* root, PCIBus* bus,

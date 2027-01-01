@@ -195,9 +195,11 @@ pci_root_suspend(void* cookie, int32 state)
 {
 	domain_data* domainData = (domain_data*)cookie;
 
-	gPCI->SuspendHotplugWatch();
+	status_t status = gPCI->SuspendHotplugWatch();
+	if (status != B_OK)
+		return status;
 
-	status_t status = gPCI->SaveState(domainData->bus);
+	status = gPCI->SaveState(domainData->bus);
 	if (status != B_OK)
 		gPCI->ResumeHotplugWatch();
 	return status;

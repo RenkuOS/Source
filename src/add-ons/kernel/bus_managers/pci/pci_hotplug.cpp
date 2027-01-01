@@ -10,8 +10,10 @@
  */
 
 
+#include <new>
 #include <string.h>
 
+#include <AutoDeleter.h>
 #include <lock.h>
 #include <util/AutoLock.h>
 #include <util/atomic.h>
@@ -36,6 +38,10 @@
 	// what a hot plug port below another one gets for its own devices
 
 #define MB						(1024 * 1024)
+
+static const int kMaxBridgeDepth = 16;
+	// Everything that walks the buses recurses. Six Thunderbolt devices in a
+	// chain, the most there can be, have twelve bridges in a row.
 
 
 static mutex sHotplugLock = MUTEX_INITIALIZER("pci hotplug");
@@ -66,7 +72,7 @@ static int32 sReservingDriverCount;
 static thread_id sWatchThread = -1;
 static sem_id sWatchSem = -1;
 static int32 sWatchSuspended;
-static bigtime_t sWatchResumeTime;
+static int64 sWatchResumeTime;
 
 
 static uint64
@@ -95,6 +101,60 @@ is_pci_bridge(PCIDev* dev)
 		&& dev->info.class_sub == PCI_pci
 		&& (dev->info.header_type & PCI_header_type_mask)
 			== PCI_header_type_PCI_to_PCI_bridge;
+}
+
+
+struct bar_info {
+	uint32	flags;
+	uint64	size;
+	int		next;
+		// the index of the BAR that follows
+};
+
+
+static int
+count_bars(const PCIDev* dev)
+{
+	switch (dev->info.header_type & PCI_header_type_mask) {
+		case PCI_header_type_generic:
+			return 6;
+		case PCI_header_type_PCI_to_PCI_bridge:
+			return 2;
+		default:
+			return 0;
+	}
+}
+
+
+/*!	Returns what the BAR at \a index asks for. A 64 bit BAR takes two
+	registers; one that claims to start in the last register is ignored.
+*/
+static bar_info
+get_bar_info(const PCIDev* dev, int index)
+{
+	bool bridge = (dev->info.header_type & PCI_header_type_mask)
+		== PCI_header_type_PCI_to_PCI_bridge;
+	const uint8* flags = bridge ? dev->info.u.h1.base_register_flags
+		: dev->info.u.h0.base_register_flags;
+	const uint32* sizes = bridge ? dev->info.u.h1.base_register_sizes
+		: dev->info.u.h0.base_register_sizes;
+
+	bar_info info = { flags[index], sizes[index], index + 1 };
+	if ((info.flags & PCI_address_space) != 0)
+		return info;
+
+	if ((info.flags & PCI_address_type) == PCI_address_type_64) {
+		info.next++;
+		if (index + 1 < count_bars(dev))
+			info.size |= (uint64)sizes[index + 1] << 32;
+		else
+			info.size = 0;
+	} else {
+		// A prefetchable bridge window can lie above 4 GB, where a 32 bit
+		// BAR cannot go.
+		info.flags &= ~PCI_address_prefetchable;
+	}
+	return info;
 }
 
 
@@ -145,7 +205,8 @@ PCI::_IsPortLinkUp(PCIDev* dev, uint8 capability)
 	\a limit, depth first like the firmware does.
 */
 void
-PCI::_HotplugNumberBuses(uint8 domain, uint8 bus, uint8& last, uint8 limit)
+PCI::_HotplugNumberBuses(uint8 domain, uint8 bus, uint8& last, uint8 limit,
+	int depth)
 {
 	int maxBusDevices = _GetDomainData(domain)->max_bus_devices;
 	for (int dev = 0; dev < maxBusDevices; dev++) {
@@ -173,7 +234,7 @@ PCI::_HotplugNumberBuses(uint8 domain, uint8 bus, uint8& last, uint8 limit)
 				command & ~(PCI_command_io | PCI_command_memory
 					| PCI_command_master));
 
-			if (last >= limit) {
+			if (last >= limit || depth >= kMaxBridgeDepth) {
 				dprintf("PCI: hot plug: no bus number left for the bridge at "
 					"%02x:%02x.%x\n", bus, dev, function);
 				WriteConfig(domain, bus, dev, function, PCI_primary_bus, 1,
@@ -192,7 +253,7 @@ PCI::_HotplugNumberBuses(uint8 domain, uint8 bus, uint8& last, uint8 limit)
 			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1,
 				limit);
 
-			_HotplugNumberBuses(domain, secondary, last, limit);
+			_HotplugNumberBuses(domain, secondary, last, limit, depth + 1);
 
 			WriteConfig(domain, bus, dev, function, PCI_subordinate_bus, 1,
 				last);
@@ -269,24 +330,18 @@ PCI::_HotplugSizeBus(PCIBus* bus, bus_needs& needs)
 			needs.memory += dev->window_size[0];
 			needs.prefetchable += dev->window_size[1];
 			needs.io += dev->window_size[2];
-			continue;
 		}
 
-		for (int i = 0, next = 1; i < 6; i = next, next++) {
-			uint32 flags = dev->info.u.h0.base_register_flags[i];
-			uint64 size = dev->info.u.h0.base_register_sizes[i];
-			if ((flags & PCI_address_type) == PCI_address_type_64) {
-				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
-				next++;
-			}
-			if (size == 0)
-				continue;
-			if ((flags & PCI_address_space) != 0)
-				needs.io += size;
-			else if ((flags & PCI_address_prefetchable) != 0)
-				needs.prefetchable += size;
+		// bridges can have BARs of their own, too
+		for (int i = 0; i < count_bars(dev);) {
+			bar_info bar = get_bar_info(dev, i);
+			i = bar.next;
+			if ((bar.flags & PCI_address_space) != 0)
+				needs.io += bar.size;
+			else if ((bar.flags & PCI_address_prefetchable) != 0)
+				needs.prefetchable += bar.size;
 			else
-				needs.memory += size;
+				needs.memory += bar.size;
 		}
 	}
 }
@@ -362,37 +417,41 @@ program_bridge_window(PCI* pci, PCIDev* dev, int index,
 status_t
 PCI::_HotplugAssignBus(PCIBus* bus)
 {
-	hotplug_item items[64];
+	// at most three windows and two BARs for a bridge, six BARs for the rest
+	int maxCount = 0;
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next)
+		maxCount += 6;
+	if (maxCount == 0)
+		return B_OK;
+
+	// on the heap: this function recurses
+	hotplug_item* items = new(std::nothrow) hotplug_item[maxCount];
+	if (items == NULL)
+		return B_NO_MEMORY;
+	ArrayDeleter<hotplug_item> itemsDeleter(items);
 	int count = 0;
 
-	for (PCIDev* dev = bus->child; dev != NULL && count < 64;
-			dev = dev->next) {
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		if (dev->child != NULL) {
 			static const uint32 kWindowFlags[3] = {
 				0,
 				PCI_address_prefetchable | PCI_address_type_64,
 				PCI_address_space
 			};
-			for (int i = 0; i < 3 && count < 64; i++) {
+			for (int i = 0; i < 3; i++) {
 				program_bridge_window(this, dev, i, NULL);
 				if (dev->window_size[i] == 0)
 					continue;
 				items[count++] = { dev, i, true, dev->window_size[i],
 					kWindowFlags[i] };
 			}
-			continue;
 		}
 
-		for (int i = 0, next = 1; i < 6 && count < 64; i = next, next++) {
-			uint32 flags = dev->info.u.h0.base_register_flags[i];
-			uint64 size = dev->info.u.h0.base_register_sizes[i];
-			if ((flags & PCI_address_type) == PCI_address_type_64) {
-				size |= (uint64)dev->info.u.h0.base_register_sizes[i + 1] << 32;
-				next++;
-			}
-			if (size == 0)
-				continue;
-			items[count++] = { dev, i, false, size, flags };
+		for (int i = 0; i < count_bars(dev);) {
+			bar_info bar = get_bar_info(dev, i);
+			if (bar.size != 0)
+				items[count++] = { dev, i, false, bar.size, bar.flags };
+			i = bar.next;
 		}
 	}
 
@@ -460,6 +519,7 @@ PCI::_HotplugAssignBus(PCIBus* bus)
 				item.size);
 		}
 	}
+	itemsDeleter.Delete();
 
 	// bridges decode their windows; the devices below wait for their
 	// drivers
@@ -495,7 +555,7 @@ PCI::_HotplugInitWindows(PCIDev* port)
 	uint32 memoryBase = ((uint32)info.u.h1.memory_base & 0xfff0) << 16;
 	uint32 memoryLimit = (((uint32)info.u.h1.memory_limit & 0xfff0) << 16)
 		+ 0xfffff;
-	if (memoryLimit > memoryBase) {
+	if (!bridge_memory_window_empty(port)) {
 		pci_resource_range range = {};
 		range.type = B_IO_MEMORY;
 		range.pci_address = memoryBase;
@@ -511,7 +571,7 @@ PCI::_HotplugInitWindows(PCIDev* port)
 			& 0xfff0) << 16)
 		| ((uint64)info.u.h1.prefetchable_memory_limit_upper32 << 32))
 		+ 0xfffff;
-	if (prefetchLimit > prefetchBase) {
+	if (!bridge_prefetchable_memory_window_empty(port)) {
 		pci_resource_range range = {};
 		range.type = B_IO_MEMORY;
 		range.address_type = PCI_address_prefetchable | PCI_address_type_64;
@@ -525,7 +585,7 @@ PCI::_HotplugInitWindows(PCIDev* port)
 		| ((uint32)info.u.h1.io_base_upper16 << 16);
 	uint32 ioLimit = ((((uint32)info.u.h1.io_limit & 0xf0) << 8)
 		| ((uint32)info.u.h1.io_limit_upper16 << 16)) + 0xfff;
-	if (ioLimit > ioBase) {
+	if (!bridge_io_window_empty(port)) {
 		pci_resource_range range = {};
 		range.type = B_IO_PORT;
 		range.pci_address = ioBase;
@@ -672,9 +732,8 @@ PCI::_HotplugRelease(PCIBus* bus)
 				PCIResourceWindow& window = i == 2 ? bus->io_window
 					: bus->memory_window;
 				window.FreeResource(dev->window[i]);
-				dev->window[i].size = 0;
+				dev->window[i] = {};
 			}
-			continue;
 		}
 		for (int i = 0; i < 6; i++) {
 			if (dev->bar[i].size == 0)
@@ -682,7 +741,7 @@ PCI::_HotplugRelease(PCIBus* bus)
 			PCIResourceWindow& window = dev->bar[i].type == B_IO_PORT
 				? bus->io_window : bus->memory_window;
 			window.FreeResource(dev->bar[i]);
-			dev->bar[i].size = 0;
+			dev->bar[i] = {};
 		}
 	}
 }
@@ -728,7 +787,9 @@ PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed,
 			if (up && !populated) {
 				if (_HotplugAdd(dev, changes) == B_OK)
 					added++;
-			} else if (!up && populated) {
+			} else if (!up && populated
+				&& ReadConfig(dev->child->child, PCI_vendor_id, 2) == 0xffff) {
+				// (a link that only retrains leaves the devices alone)
 				_HotplugRemove(dev, changes);
 				removed++;
 				continue;
@@ -765,6 +826,8 @@ status_t
 PCI::RescanHotplug(uint32* _added, uint32* _removed)
 {
 	MutexLocker locker(sHotplugLock);
+	if (atomic_get(&sWatchSuspended) != 0)
+		return B_BUSY;
 
 	uint32 added = 0, removed = 0;
 	pci_hotplug_changes changes;
@@ -855,7 +918,7 @@ PCI::_HotplugWatch()
 	while (true) {
 		bigtime_t interval = kWatchEmptyInterval;
 		if (atomic_get(&sWatchSuspended) == 0
-			&& system_time() >= sWatchResumeTime) {
+			&& system_time() >= atomic_get64(&sWatchResumeTime)) {
 			bool populated = false, changed = false;
 			MutexLocker locker(sHotplugLock);
 			for (uint32 domain = 0; domain < fDomainCount; domain++) {
@@ -869,7 +932,7 @@ PCI::_HotplugWatch()
 			// a change has to be seen twice
 			bool fruitless = false;
 			if (changed && ++confirmations >= 2) {
-				uint32 added, removed;
+				uint32 added = 0, removed = 0;
 				RescanHotplug(&added, &removed);
 				if (added != 0 || removed != 0) {
 					dprintf("PCI: hot plug: %" B_PRIu32 " port(s) gained "
@@ -894,7 +957,8 @@ PCI::_HotplugWatch()
 			else if (populated)
 				interval = kWatchPopulatedInterval;
 		} else if (atomic_get(&sWatchSuspended) == 0)
-			interval = sWatchResumeTime - system_time();
+			interval = max_c(1,
+				atomic_get64(&sWatchResumeTime) - system_time());
 		else
 			interval = B_INFINITE_TIMEOUT;
 
@@ -958,18 +1022,31 @@ PCI::StartHotplugWatch()
 }
 
 
-/*!	The system sleeps: the links go down with it, that is no unplug. */
-void
+/*!	The system sleeps: the links go down with it, that is no unplug.
+	Fails when a device is being added or removed right now: its state could
+	not be saved. A scan can need the device manager's lock, which our caller
+	holds, so this must not wait for the scan to end.
+*/
+status_t
 PCI::SuspendHotplugWatch()
 {
 	atomic_add(&sWatchSuspended, 1);
+
+	// the watcher holds the lock for a moment whenever it looks at the links
+	if (mutex_lock_with_timeout(&sHotplugLock, B_RELATIVE_TIMEOUT, 100000)
+			!= B_OK) {
+		ResumeHotplugWatch();
+		return B_BUSY;
+	}
+	mutex_unlock(&sHotplugLock);
+	return B_OK;
 }
 
 
 void
 PCI::ResumeHotplugWatch()
 {
-	sWatchResumeTime = system_time() + kWatchResumeDelay;
+	atomic_set64(&sWatchResumeTime, system_time() + kWatchResumeDelay);
 	if (atomic_add(&sWatchSuspended, -1) == 1 && sWatchSem >= 0)
 		release_sem_etc(sWatchSem, 1, B_DO_NOT_RESCHEDULE);
 }

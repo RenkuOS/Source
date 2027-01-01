@@ -162,20 +162,21 @@ report_probed_device(int bus, void* compat_device, driver_t* driver,
 /*!	Keeps the reservation of a PCI device that was plugged in later, to be
 	let go with the others when the driver is unloaded.
 */
-static void
+static bool
 remember_probed_pci_device(driver_t* driver, const pci_info* info)
 {
 	int p = 0;
 	while (p < MAX_DEVICES && sProbedDevices[p].bus != BUS_INVALID)
 		p++;
 	if (p >= MAX_DEVICES - 1)
-		return;
+		return false;
 
 	memset(&sProbedDevices[p], 0, sizeof(sProbedDevices[p]));
 	sProbedDevices[p].bus = BUS_pci;
 	sProbedDevices[p].driver = driver;
 	sProbedDevices[p].pci_info = *info;
 	sProbedDevices[p + 1].bus = BUS_INVALID;
+	return true;
 }
 
 
@@ -405,17 +406,20 @@ attach_pci_device(driver_t* driver, const pci_info* info)
 
 	device_t root, device = NULL;
 	bool attached = false;
-	if (init_root_device(&root, BUS_pci) == B_OK) {
+	if (!remember_probed_pci_device(driver, info)) {
+		dprintf("%s: too many devices\n", gDriverName);
+	} else if (init_root_device(&root, BUS_pci) == B_OK) {
 		if (add_child_device(driver, root, &device) == B_OK) {
 			*get_device_pci_info(root) = *info;
 			attached = device->methods.device_probe(device) >= 0
 				&& device_attach(device) == 0;
 		}
-		if (!attached)
+		if (!attached) {
 			device_delete_child(NULL, root);
-		else
-			remember_probed_pci_device(driver, info);
-	}
+			forget_probed_pci_device(info);
+		}
+	} else
+		forget_probed_pci_device(info);
 
 	mtx_unlock(&Giant);
 	mutex_unlock(&sHotplugLock);
