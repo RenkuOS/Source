@@ -4,8 +4,9 @@
 # Host test of the LE pairing cryptography of bluetooth_server (LE Secure
 # Connections f4, f5, f6, g2, P-256 ECDH and AES-CMAC; legacy c1, s1 and ah)
 # against the Bluetooth Core specification's sample data
-# (le_sc_crypto_test.cpp), and of the SMP initiator against a simulated
-# responder (smp_initiator_test.cpp), under ASan and UBSan. No Haiku needed.
+# (le_sc_crypto_test.cpp), of the SMP initiator against a simulated
+# responder (smp_initiator_test.cpp), and of the keys a device distributes
+# afterwards (smp_keys_test.cpp), under ASan and UBSan. No Haiku needed.
 # From air/OS (src/tests/kits/bluetooth/le_sc_crypto_test/run.sh).
 #
 # usage: run.sh
@@ -45,4 +46,12 @@ if [ -f "$here/smp_initiator_test.cpp" ]; then
 		-o "$work/smp_initiator_test" "$here/smp_initiator_test.cpp" \
 		"$le/LESMPInitiator.cpp" "$le/LESMPChannel.cpp" $crypto -lpthread
 	"$work/smp_initiator_test"
+fi
+
+if [ -f "$here/smp_keys_test.cpp" ]; then
+	$cxx -std=c++17 $flags -I"$here/stub" -I"$le" -I"$top/headers/os" \
+		-include "$here/stub/SupportDefs.h" \
+		-o "$work/smp_keys_test" "$here/smp_keys_test.cpp" \
+		"$le/LESMPKeys.cpp" "$le/LESMPChannel.cpp"
+	"$work/smp_keys_test"
 fi
