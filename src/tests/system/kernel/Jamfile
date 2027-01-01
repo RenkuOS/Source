@@ -1,7 +1,7 @@
 SubDir HAIKU_TOP src tests system kernel ;
 
 UsePrivateKernelHeaders ;
-UsePrivateHeaders shared ;
+UsePrivateHeaders app shared ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
@@ -25,6 +25,7 @@ if $(TARGET_ARCH) = arm64 {
 }
 
 SimpleTest pipe_fd_table_full_test : pipe_fd_table_full_test.cpp ;
+SimpleTest port_owner_test : port_owner_test.cpp : be ;
 SimpleTest exec_args_test : exec_args_test.c ;
 SimpleTest exec_under_memory_pressure_test : exec_under_memory_pressure_test.c ;
 

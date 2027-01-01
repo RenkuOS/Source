@@ -120,6 +120,7 @@ struct Port : public KernelReferenceable {
 	Port*				hash_link;
 	port_id				id;
 	team_id				owner;
+	team_id				previous_owner;
 	Port*				name_hash_link;
 	size_t				name_hash;
 	int32				capacity;
@@ -137,6 +138,7 @@ struct Port : public KernelReferenceable {
 	Port(team_id owner, int32 queueLength, const char* name)
 		:
 		owner(owner),
+		previous_owner(B_BAD_TEAM_ID),
 		name_hash(0),
 		capacity(queueLength),
 		state(kUnused),
@@ -1694,19 +1696,25 @@ error:
 }
 
 
-status_t
-set_port_owner(port_id id, team_id newTeamID)
+static status_t
+set_port_owner_internal(port_id id, team_id newTeamID, bool kernel)
 {
 	TRACE(("set_port_owner(id = %ld, team = %ld)\n", id, newTeamID));
 
 	if (id < 0)
 		return B_BAD_PORT_ID;
 
+	if (!kernel && newTeamID == team_get_kernel_team_id())
+		return B_NOT_ALLOWED;
+
 	// get the new team
 	Team* team = Team::Get(newTeamID);
 	if (team == NULL)
 		return B_BAD_TEAM_ID;
 	BReference<Team> teamReference(team, true);
+
+	if (!kernel && !team_is_visible(team))
+		return B_BAD_TEAM_ID;
 
 	// get the port
 	BReference<Port> portRef = get_locked_port(id);
@@ -1715,6 +1723,18 @@ set_port_owner(port_id id, team_id newTeamID)
 		return B_BAD_PORT_ID;
 	}
 	MutexLocker locker(portRef->lock, true);
+
+	team_id currentTeam = team_get_current_team_id();
+	if (!kernel) {
+		if (portRef->owner == team_get_kernel_team_id())
+			return B_NOT_ALLOWED;
+		bool reclaimingReplyPort = portRef->previous_owner == currentTeam
+			&& team->id == currentTeam;
+		if (portRef->owner != currentTeam && !reclaimingReplyPort
+			&& (geteuid() != 0 || team_current_is_jailed())) {
+			return B_NOT_ALLOWED;
+		}
+	}
 
 	// transfer ownership to other team
 	if (team->id != portRef->owner) {
@@ -1737,18 +1757,36 @@ set_port_owner(port_id id, team_id newTeamID)
 
 		// Now that we have locked the team port lists, check the state again
 		if (portRef->state == Port::kActive) {
+			team_id previousOwner = portRef->owner;
 			list_remove_link(&portRef->team_link);
 			list_add_item(&team->port_list, portRef.Get());
 			portRef->owner = team->id;
+			// Allow a sender that voluntarily transferred a synchronous reply
+			// port to reclaim it, and clear previous_owner when returning the
+			// port to that previous owner or on non-owner/kernel transfers.
+			if (!kernel && currentTeam == previousOwner
+				&& team->id != portRef->previous_owner) {
+				portRef->previous_owner = previousOwner;
+			} else
+				portRef->previous_owner = B_BAD_TEAM_ID;
 		} else {
 			// Port was already deleted. We haven't changed anything yet so
 			// we can cancel the operation.
 			return B_BAD_PORT_ID;
 		}
+	} else {
+		portRef->previous_owner = B_BAD_TEAM_ID;
 	}
 
 	T(OwnerChange(portRef, team->id, B_OK));
 	return B_OK;
+}
+
+
+status_t
+set_port_owner(port_id id, team_id newTeamID)
+{
+	return set_port_owner_internal(id, newTeamID, true);
 }
 
 
@@ -1870,7 +1908,7 @@ _user_port_count(port_id port)
 status_t
 _user_set_port_owner(port_id port, team_id team)
 {
-	return set_port_owner(port, team);
+	return set_port_owner_internal(port, team, false);
 }
 
 
