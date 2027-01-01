@@ -108,6 +108,8 @@ private:
 			bool			_IsPortReusable(uint16 port, bool localOnly);
 			status_t		_BindToEphemeral(TCPEndpoint* endpoint,
 								const sockaddr* address);
+			bool			_IsRecentPort(uint16 port) const;
+			void			_AddRecentPort(uint16 port);
 			status_t		_BindToFoundPort(TCPEndpoint* endpoint,
 								const sockaddr* address, uint16 port);
 
@@ -120,6 +122,11 @@ private:
 	EndpointTable			fEndpointHash;
 	sip_hash_key			fSequenceKey;
 	bool					fHasSequenceKey;
+
+	static	const uint32	kRecentPortCount = 4096;
+	uint16					fRecentPorts[kRecentPortCount];
+	uint32					fRecentPortMap[65536 / 32];
+	uint32					fNextRecentPort;
 };
 
 #endif	// ENDPOINT_MANAGER_H

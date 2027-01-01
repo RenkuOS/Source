@@ -227,8 +227,11 @@ EndpointManager::EndpointManager(net_domain* domain)
 	:
 	fDomain(domain),
 	fConnectionHash(this),
-	fHasSequenceKey(false)
+	fHasSequenceKey(false),
+	fNextRecentPort(0)
 {
+	memset(fRecentPorts, 0, sizeof(fRecentPorts));
+	memset(fRecentPortMap, 0, sizeof(fRecentPortMap));
 	rw_lock_init(&fLock, "TCP endpoint manager");
 }
 
@@ -553,6 +556,30 @@ EndpointManager::_IsPortReusable(uint16 port, bool localOnly)
 }
 
 
+/*!	Whether the port was among the last ones that were picked at random. The
+	peer may still have the connection that used it, even if we don't, and would
+	refuse another one from the same port.
+*/
+bool
+EndpointManager::_IsRecentPort(uint16 port) const
+{
+	return (fRecentPortMap[port / 32] & (1UL << (port % 32))) != 0;
+}
+
+
+void
+EndpointManager::_AddRecentPort(uint16 port)
+{
+	// forget the oldest one (0 is none, and never picked)
+	const uint16 oldest = fRecentPorts[fNextRecentPort];
+	fRecentPortMap[oldest / 32] &= ~(1UL << (oldest % 32));
+
+	fRecentPorts[fNextRecentPort] = port;
+	fRecentPortMap[port / 32] |= 1UL << (port % 32);
+	fNextRecentPort = (fNextRecentPort + 1) % kRecentPortCount;
+}
+
+
 /*!	Binds the endpoint to a port nobody uses. If those are hard to find, it
 	takes one that is only used by connections that have been closed: these keep
 	their port for minutes, and would use up all of them if many connections are
@@ -573,8 +600,11 @@ EndpointManager::_BindToEphemeral(TCPEndpoint* endpoint,
 	for (uint32 i = 0; i < kMaxRandomPorts; i++) {
 		uint16 port = htons(kFirstEphemeralPort
 			+ secure_get_random<uint32>() % portCount);
-		if (!fEndpointHash.Lookup(port).HasNext())
+		if (!fEndpointHash.Lookup(port).HasNext()
+			&& !_IsRecentPort(ntohs(port))) {
+			_AddRecentPort(ntohs(port));
 			return _BindToFoundPort(endpoint, address, port);
+		}
 	}
 
 	// Most of them are in use: look at every port, from a random one on
