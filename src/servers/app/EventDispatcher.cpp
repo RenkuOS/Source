@@ -549,6 +549,11 @@ EventDispatcher::_SendFakeMouseMoved(BMessage* message)
 	if (fDesktop == NULL)
 		return;
 
+	if (fDesktop->IsSessionLocked()
+		&& !fDesktop->AllowsTeamInput(target.Team())) {
+		return;
+	}
+
 	// Check if the target is still valid
 	::EventTarget* eventTarget = NULL;
 
@@ -647,6 +652,18 @@ void
 EventDispatcher::SetDesktop(Desktop* desktop)
 {
 	fDesktop = desktop;
+}
+
+
+void
+EventDispatcher::SyncSessionLockState()
+{
+	BAutolock _(this);
+	if (fDesktop != NULL && fDesktop->IsSessionLocked()) {
+		fFocus = NULL;
+		fPreviousMouseTarget = NULL;
+		fSuspendFocus = false;
+	}
 }
 
 
@@ -932,9 +949,11 @@ EventDispatcher::_EventLoop()
 				// TODO: the keyboard filter sets the focus - ie. no other
 				//	focus messages that go through the event dispatcher can
 				//	go through.
-				if (event->what == B_MOUSE_WHEEL_CHANGED)
+				if (event->what == B_MOUSE_WHEEL_CHANGED) {
+					if (fDesktop != NULL && fDesktop->IsSessionLocked())
+						break;
 					current = fPreviousMouseTarget;
-				else
+				} else
 					current = fFocus;
 
 				if (current != NULL && (!fSuspendFocus || addedTokens)) {
@@ -957,7 +976,12 @@ EventDispatcher::_EventLoop()
 				event->RemoveName("_view_token");
 			}
 
-			for (int32 i = fTargets.CountItems(); i-- > 0;) {
+			// Do not leak keyboard/pointer events to background listeners
+			// while the desktop session is locked.
+			bool sessionLocked = fDesktop != NULL
+				&& fDesktop->IsSessionLocked();
+			for (int32 i = sessionLocked ? 0 : fTargets.CountItems();
+					i-- > 0;) {
 				EventTarget* target = fTargets.ItemAt(i);
 
 				// We already sent the event to the all focus and last focus

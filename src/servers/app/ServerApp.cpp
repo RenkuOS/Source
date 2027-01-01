@@ -3628,6 +3628,49 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			break;
 		}
 
+		case AS_LOCK_SCREEN:
+		{
+			STRACE(("ServerApp %s: AS_LOCK_SCREEN\n", Signature()));
+			port_info portInfo;
+			team_info teamInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_port_info(fClientReplyPort, &portInfo) == B_OK
+				&& portInfo.team == fClientTeam
+				&& get_team_info(fClientTeam, &teamInfo) == B_OK) {
+				status = fDesktop->LockSession(fClientTeam, teamInfo.uid);
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_UNLOCK_SCREEN:
+		{
+			STRACE(("ServerApp %s: AS_UNLOCK_SCREEN\n", Signature()));
+			port_info portInfo;
+			status_t status = B_PERMISSION_DENIED;
+			if (get_port_info(fClientReplyPort, &portInfo) == B_OK
+				&& portInfo.team == fClientTeam) {
+				status = fDesktop->UnlockSession(fClientTeam);
+			}
+
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
+
+		case AS_GET_LOCK_STATE:
+		{
+			STRACE(("ServerApp %s: AS_GET_LOCK_STATE\n", Signature()));
+			bool locked = fDesktop->IsSessionLocked();
+
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(locked);
+			fLink.Flush();
+			break;
+		}
+
 		case AS_GET_DPMS_STATE:
 		{
 			STRACE(("ServerApp %s: AS_GET_DPMS_STATE\n", Signature()));
@@ -3729,6 +3772,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			BRect bounds;
 			link.Read<BRect>(&bounds);
 
+			if (fDesktop->IsSessionLocked()
+				&& !fDesktop->AllowsTeamInput(fClientTeam)) {
+				fLink.StartMessage(B_PERMISSION_DENIED);
+				fLink.Flush();
+				break;
+			}
+
 			bool success = false;
 
 			BReference<ServerBitmap> bitmap(GetBitmap(token), true);
@@ -3770,6 +3820,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 		{
 			// RenkuOS: start following changes to the screen. The first
 			// AS_SCREEN_OBSERVER_READ then copies the whole screen.
+			if (fDesktop->IsSessionLocked()
+				&& !fDesktop->AllowsTeamInput(fClientTeam)) {
+				fLink.StartMessage(B_PERMISSION_DENIED);
+				fLink.Flush();
+				break;
+			}
 			status_t status = B_OK;
 			if (fScreenObserver == NULL) {
 				fScreenObserver = new(std::nothrow) ScreenObserver;
@@ -3817,8 +3873,18 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			int32 bytesPerRow;
 			link.Read<area_id>(&area);
 			bool newArea = false;
-			if (link.Read<int32>(&bytesPerRow) != B_OK
-				|| fScreenObserver == NULL
+			if (link.Read<int32>(&bytesPerRow) != B_OK) {
+				fLink.StartMessage(B_BAD_VALUE);
+				fLink.Flush();
+				break;
+			}
+			if (fDesktop->IsSessionLocked()
+				&& !fDesktop->AllowsTeamInput(fClientTeam)) {
+				fLink.StartMessage(B_PERMISSION_DENIED);
+				fLink.Flush();
+				break;
+			}
+			if (fScreenObserver == NULL
 				|| _SetScreenObserverArea(area, newArea) != B_OK) {
 				fLink.StartMessage(B_BAD_VALUE);
 				fLink.Flush();
@@ -4163,6 +4229,13 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<int32>(&windowToken);
 			link.Read<int32>(&bitmapToken);
 			link.Read<uint32>(&flags);
+
+			if (fDesktop->IsSessionLocked()
+				&& !fDesktop->AllowsTeamInput(fClientTeam)) {
+				fLink.StartMessage(B_PERMISSION_DENIED);
+				fLink.Flush();
+				break;
+			}
 
 			status_t status = B_BAD_VALUE;
 			BRect used;

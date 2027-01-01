@@ -14,6 +14,7 @@
 #include <new>
 
 #include <InterfaceDefs.h>
+#include <InterfacePrivate.h>
 #include <Message.h>
 #include <OS.h>
 #include <Roster.h>
@@ -60,6 +61,9 @@ MinimizeAllInputFilter::Filter(BMessage* message, BList* _list)
 				minimize = false;
 			} else
 				break;
+
+			if (BPrivate::is_screen_session_locked())
+				return B_DISPATCH_MESSAGE;
 
 			int32 cookie = 0;
 			team_info teamInfo;

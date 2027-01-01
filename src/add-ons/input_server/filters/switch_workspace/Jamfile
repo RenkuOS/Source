@@ -1,6 +1,6 @@
 SubDir HAIKU_TOP src add-ons input_server filters switch_workspace ;
 
-UsePrivateHeaders app ;
+UsePrivateHeaders app interface ;
 
 Addon switch_workspace
 	: SwitchWorkspaceInputFilter.cpp
