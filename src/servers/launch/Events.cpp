@@ -45,6 +45,8 @@ public:
 	virtual	BaseJob*			Owner() const;
 	virtual	void				SetOwner(BaseJob* owner);
 
+	virtual	bool				Contains(const Event* event) const;
+
 protected:
 			void				AddEventsToString(BString& string) const;
 
@@ -248,6 +250,13 @@ Event::Parent() const
 }
 
 
+bool
+Event::Contains(const Event* event) const
+{
+	return event != NULL && this == event;
+}
+
+
 // #pragma mark -
 
 
@@ -364,6 +373,23 @@ EventContainer::SetOwner(BaseJob* owner)
 {
 	Event::SetOwner(owner);
 	fOwner = owner;
+}
+
+
+bool
+EventContainer::Contains(const Event* event) const
+{
+	if (event == NULL)
+		return false;
+	if (this == event)
+		return true;
+
+	int32 count = fEvents.CountItems();
+	for (int32 index = 0; index < count; index++) {
+		if (fEvents.ItemAt(index)->Contains(event))
+			return true;
+	}
+	return false;
 }
 
 

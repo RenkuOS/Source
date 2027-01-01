@@ -42,6 +42,7 @@ public:
 	virtual	void				SetOwner(BaseJob* owner);
 
 			Event*				Parent() const;
+	virtual	bool				Contains(const Event* event) const;
 
 	virtual	BString				ToString() const = 0;
 

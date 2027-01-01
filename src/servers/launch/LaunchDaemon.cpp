@@ -795,9 +795,13 @@ LaunchDaemon::MessageReceived(BMessage* message)
 				break;
 
 			Event* event = (Event*)message->GetPointer("event");
+			if (event == NULL)
+				break;
 
 			Job* job = FindJob(name);
 			if (job != NULL) {
+				if (job->Event() == NULL || !job->Event()->Contains(event))
+					break;
 				fLog.EventTriggered(job, event);
 				_LaunchJob(job);
 				break;
@@ -805,6 +809,9 @@ LaunchDaemon::MessageReceived(BMessage* message)
 
 			Target* target = FindTarget(name);
 			if (target != NULL) {
+				if (target->Event() == NULL
+					|| !target->Event()->Contains(event))
+					break;
 				fLog.EventTriggered(target, event);
 				_LaunchJobs(target);
 				break;
