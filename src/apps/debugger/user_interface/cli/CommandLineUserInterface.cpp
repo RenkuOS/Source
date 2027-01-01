@@ -203,6 +203,8 @@ void
 CommandLineUserInterface::NotifyUser(const char* title, const char* message,
 	user_notification_type type)
 {
+	if (type != USER_NOTIFICATION_INFO)
+		fprintf(stderr, "%s: %s\n", title, message);
 }
 
 

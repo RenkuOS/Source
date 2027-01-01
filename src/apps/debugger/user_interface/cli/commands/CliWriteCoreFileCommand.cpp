@@ -6,6 +6,9 @@
 
 #include "CliWriteCoreFileCommand.h"
 
+#include <stdio.h>
+#include <string.h>
+
 #include <Entry.h>
 #include <FindDirectory.h>
 #include <Path.h>
@@ -44,8 +47,13 @@ CliWriteCoreFileCommand::Execute(int argc, const char* const* argv, CliContext& 
 	}
 
 	entry_ref ref;
-	if (get_ref_for_path(path.Path(), &ref) == B_OK) {
-		printf("Writing core file to %s...\n", path.Path());
-		context.GetUserInterfaceListener()->WriteCoreFileRequested(&ref);
+	status_t error = get_ref_for_path(path.Path(), &ref);
+	if (error != B_OK) {
+		printf("Failed to write core file \"%s\": %s\n", path.Path(),
+			strerror(error));
+		return;
 	}
+
+	printf("Writing core file to %s...\n", path.Path());
+	context.GetUserInterfaceListener()->WriteCoreFileRequested(&ref);
 }

@@ -313,6 +313,9 @@ public:
 									const entry_ref& targetPath);
 	virtual						~WriteCoreFileJob();
 
+			const entry_ref&	TargetPath() const	{ return fTargetPath; }
+			status_t			Result() const		{ return fResult; }
+
 	virtual	const JobKey&		Key() const;
 	virtual	status_t			Do();
 
@@ -321,6 +324,7 @@ private:
 			Team*				fTeam;
 			DebuggerInterface*	fDebuggerInterface;
 			entry_ref			fTargetPath;
+			status_t			fResult;
 };
 
 
