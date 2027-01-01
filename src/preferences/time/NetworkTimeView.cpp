@@ -45,7 +45,8 @@ Settings::Settings()
 	fMessage(kMsgNetworkTimeSettings)
 {
 	ResetToDefaults();
-	Load();
+	if (Load() != B_OK)
+		fOldMessage = fMessage;
 }
 
 
@@ -66,9 +67,7 @@ Settings::AddServer(const char* server)
 const char*
 Settings::GetServer(int32 index) const
 {
-	const char* server;
-	fMessage.FindString("server", index, &server);
-	return server;
+	return fMessage.GetString("server", index, NULL);
 }
 
 
@@ -79,10 +78,10 @@ Settings::RemoveServer(const char* server)
 	if (index != B_ERROR) {
 		fMessage.RemoveData("server", index);
 
-		int32 count;
+		int32 count = 0;
 		fMessage.GetInfo("server", NULL, &count);
 		if (GetDefaultServer() >= count)
-			SetDefaultServer(count - 1);
+			SetDefaultServer(max_c(count - 1, 0));
 	}
 }
 
@@ -98,41 +97,36 @@ Settings::SetDefaultServer(int32 index)
 int32
 Settings::GetDefaultServer() const
 {
-	int32 index;
-	fMessage.FindInt32("default server", &index);
-	return index;
+	// Older versions stored -1 when the last server was removed.
+	return max_c(fMessage.GetInt32("default server", 0), 0);
 }
 
 
 void
 Settings::SetTryAllServers(bool boolean)
 {
-	fMessage.ReplaceBool("try all servers", boolean);
+	fMessage.SetBool("try all servers", boolean);
 }
 
 
 bool
 Settings::GetTryAllServers() const
 {
-	bool boolean;
-	fMessage.FindBool("try all servers", &boolean);
-	return boolean;
+	return fMessage.GetBool("try all servers", false);
 }
 
 
 void
 Settings::SetSynchronizeAtBoot(bool boolean)
 {
-	fMessage.ReplaceBool("synchronize at boot", boolean);
+	fMessage.SetBool("synchronize at boot", boolean);
 }
 
 
 bool
 Settings::GetSynchronizeAtBoot() const
 {
-	bool boolean;
-	fMessage.FindBool("synchronize at boot", &boolean);
-	return boolean;
+	return fMessage.GetBool("synchronize at boot", false);
 }
 
 
