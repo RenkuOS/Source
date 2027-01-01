@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <kdevice_manager.h>
+#include <util/AutoLock.h>
+
 #include "pci.h"
 #include "pci_private.h"
 
@@ -19,6 +22,20 @@ struct pci_device {
 	PCIDev*					device;
 	device_node*			node;
 };
+
+
+status_t
+pci_device_set_removal_hook(pci_device* device, void (*hook)(void* cookie),
+	void* cookie)
+{
+	RecursiveLocker locker(device_manager_get_lock());
+	if (hook != NULL && device->device->removed)
+		return B_DEV_NOT_READY;
+
+	device->device->removal_hook = hook;
+	device->device->removal_cookie = cookie;
+	return B_OK;
+}
 
 
 static status_t

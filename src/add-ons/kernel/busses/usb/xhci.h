@@ -141,6 +141,7 @@ public:
 	virtual	const char *		TypeName() const { return "xhci"; }
 
 			status_t			Start();
+			void				Removed();
 	virtual	status_t			SubmitTransfer(Transfer *transfer);
 			status_t			SubmitControlRequest(Transfer *transfer);
 			status_t			SubmitNormalRequest(Transfer *transfer);
@@ -172,6 +173,7 @@ private:
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
 			bool				_ControllerGone();
+			void				_SetControllerGone();
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);

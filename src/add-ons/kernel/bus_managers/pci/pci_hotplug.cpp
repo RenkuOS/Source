@@ -20,6 +20,7 @@
 
 #include <drivers/pci_hotplug.h>
 #include <fs/devfs.h>
+#include <kdevice_manager.h>
 
 #include "pci.h"
 #include "pci_private.h"
@@ -818,6 +819,28 @@ PCI::_HotplugRelease(PCIBus* bus)
 }
 
 
+/*!	Tells the drivers that asked for it that their devices are gone, while
+	the device nodes still exist. Called without the device manager's lock.
+*/
+static void
+call_removal_hooks(PCIBus* bus)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if (dev->child != NULL)
+			call_removal_hooks(dev->child);
+
+		RecursiveLocker locker(device_manager_get_lock());
+		dev->removed = true;
+		void (*hook)(void*) = dev->removal_hook;
+		dev->removal_hook = NULL;
+		locker.Unlock();
+
+		if (hook != NULL)
+			hook(dev->removal_cookie);
+	}
+}
+
+
 void
 PCI::_HotplugRemove(PCIDev* port, pci_hotplug_changes& changes)
 {
@@ -825,6 +848,7 @@ PCI::_HotplugRemove(PCIDev* port, pci_hotplug_changes& changes)
 	dprintf("PCI: hot plug: link down behind %02x:%02x.%x\n", port->bus,
 		port->device, port->function);
 
+	call_removal_hooks(bus);
 	pci_unregister_devices(_GetDomainData(port->domain)->root_node, bus,
 		&changes);
 	_HotplugRelease(bus);
@@ -1160,4 +1184,5 @@ pci_hotplug_module_info gPCIHotplugModule = {
 	.rescan = [](uint32* added, uint32* removed) {
 		return gPCI->RescanHotplug(added, removed);
 	},
+	.set_removal_hook = pci_device_set_removal_hook,
 };

@@ -6,6 +6,7 @@
 #define _PCI_HOTPLUG_H
 
 
+#include <bus/PCI.h>
 #include <module.h>
 
 
@@ -23,6 +24,15 @@ typedef struct pci_hotplug_module_info {
 	// the devices behind a port whose link came up, and removes those
 	// behind a port whose link went down.
 	status_t	(*rescan)(uint32* _added, uint32* _removed);
+
+	// Sets the function to call when the device has left the bus, before its
+	// device nodes go away; NULL clears it. For drivers that cannot give up
+	// what they published from their uninit_driver() hook: that one is called
+	// with the device manager's lock held, this one without it.
+	// Must be called from the driver's init_driver() or uninit_driver() hook.
+	// Fails with B_DEV_NOT_READY if the device has left already.
+	status_t	(*set_removal_hook)(pci_device* device,
+					void (*hook)(void* cookie), void* cookie);
 } pci_hotplug_module_info;
 
 

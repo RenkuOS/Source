@@ -14,6 +14,7 @@
 #include <bus/USB.h>
 
 #include "usbspec_private.h"
+#include <condition_variable.h>
 #include <lock.h>
 #include <Referenceable.h>
 #include <util/Vector.h>
@@ -147,8 +148,11 @@ public:
 		Object *						GetObjectNoLock(usb_id id) const;
 
 		void							AddBusManager(BusManager *bus);
-		int32							IndexOfBusManager(BusManager *bus) const;
-		BusManager *					BusManagerAt(int32 index) const;
+		// Removes all devices of the bus, its root hub included. Must not be
+		// called with the device manager's lock held.
+		void							RemoveBusManager(BusManager *bus);
+		int32							IndexOfBusManager(BusManager *bus);
+		status_t						GetRootHubID(int32 index, usb_id *_id);
 
 		status_t						AllocateChunk(void **logicalAddress,
 											phys_addr_t *physicalAddress,
@@ -198,8 +202,15 @@ public:
 
 private:
 static	int32							ExploreThread(void *data);
+		bool							_GetRootHub(int32 index,
+											Hub **_rootHub,
+											bool *_removed = NULL);
+		void							_ForgetRemovedBusManagers();
 
 		Vector<BusManager *>			fBusManagers;
+			// Protected by fStackLock. The index of a bus is part of the
+			// names of its devices, so a removed one leaves a NULL entry.
+		ConditionVariable				fBusRemovedCondition;
 		thread_id						fExploreThread;
 		sem_id							fExploreSem;
 
@@ -258,6 +269,10 @@ virtual	status_t						NotifyPipeChange(Pipe *pipe,
 		Hub *							GetRootHub() const { return fRootHub; }
 		void							SetRootHub(Hub *hub) { fRootHub = hub; }
 
+		// Protected by the stack's lock
+		void							SetRemoved() { fRemoved = true; }
+		bool							IsRemoved() const { return fRemoved; }
+
 virtual	const char *					TypeName() const = 0;
 
 		device_node *					Node() const
@@ -289,6 +304,7 @@ private:
 		Object *						fRootObject;
 
 		usb_id							fStackIndex;
+		bool							fRemoved;
 
 		device_node*					fNode;
 		phys_addr_t						fDMAHighAddress;

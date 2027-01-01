@@ -73,6 +73,12 @@ struct PCIDev {
 		// hot plugged, and there was no room for its memory: its registers
 		// are nowhere, drivers must not get it
 
+	// protected by the device manager's lock
+	bool				removed;
+		// it has left the bus
+	void				(*removal_hook)(void* cookie);
+	void*				removal_cookie;
+
 	// config space saved by PCI::SaveState() for a suspend to RAM
 	uint32				saved_header[16];
 	uint8				saved_pcie_offset;
@@ -347,6 +353,8 @@ bool bridge_prefetchable_memory_window_empty(const PCIDev* dev);
 bool bridge_io_window_empty(const PCIDev* dev);
 
 void pci_register_devices(device_node* root, PCIBus* bus);
+status_t pci_device_set_removal_hook(pci_device* device,
+	void (*hook)(void* cookie), void* cookie);
 void pci_unregister_devices(device_node* root, PCIBus* bus,
 	pci_hotplug_changes* changes = NULL);
 

@@ -17,6 +17,7 @@
 #include <bus/PCI.h>
 #include <ACPI.h>
 #include "acpi.h"
+#include <drivers/pci_hotplug.h>
 #include <USB3.h>
 #include <KernelExport.h>
 
@@ -395,6 +396,34 @@ init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
 //	#pragma mark -
 
 
+static void
+xhci_removed(void* cookie)
+{
+	((XHCI*)cookie)->Removed();
+}
+
+
+/*!	Has xhci->Removed() called when the controller leaves the bus. With NULL,
+	no longer.
+*/
+static status_t
+xhci_set_removal_hook(xhci_pci_sim_info* bus, XHCI* xhci)
+{
+	if (bus->pci == NULL)
+		return B_OK;
+
+	pci_hotplug_module_info* hotplug;
+	status_t status = get_module(B_PCI_HOTPLUG_MODULE_NAME,
+		(module_info**)&hotplug);
+	if (status != B_OK)
+		return status;
+	status = hotplug->set_removal_hook(bus->device,
+		xhci != NULL ? &xhci_removed : NULL, xhci);
+	put_module(B_PCI_HOTPLUG_MODULE_NAME);
+	return status;
+}
+
+
 static status_t
 init_bus(device_node* node, void** bus_cookie)
 {
@@ -422,7 +451,14 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_ERROR;
 	}
 
+	if (xhci_set_removal_hook(bus, xhci) != B_OK) {
+		// it is gone again
+		delete xhci;
+		return B_ERROR;
+	}
+
 	if (xhci->Start() != B_OK) {
+		xhci_set_removal_hook(bus, NULL);
 		delete xhci;
 		return B_ERROR;
 	}
@@ -438,6 +474,14 @@ uninit_bus(void* bus_cookie)
 {
 	CALLED();
 	XHCI* xhci = (XHCI*)bus_cookie;
+
+	driver_module_info* driver;
+	xhci_pci_sim_info* bus;
+	device_node* parent = gDeviceManager->get_parent_node(xhci->Node());
+	gDeviceManager->get_driver(parent, &driver, (void**)&bus);
+	gDeviceManager->put_node(parent);
+	xhci_set_removal_hook(bus, NULL);
+
 	delete xhci;
 }
 
@@ -3370,13 +3414,30 @@ XHCI::_ControllerGone()
 	if (ReadOpReg(XHCI_STS) != 0xffffffff)
 		return false;
 
+	_SetControllerGone();
+	return true;
+}
+
+
+void
+XHCI::_SetControllerGone()
+{
 	for (uint8 i = 0; i < fPortCount; i++)
 		fPortGoneChange[i] = true;
-	if (atomic_get_and_set(&fGone, 1) == 0) {
-		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
-			"its devices\n");
-	}
-	return true;
+	if (atomic_get_and_set(&fGone, 1) == 0)
+		TRACE_ALWAYS("controller is gone, removing its devices\n");
+}
+
+
+/*!	The controller has left the bus, and the driver is about to be
+	uninitialized. Called without the device manager's lock.
+*/
+void
+XHCI::Removed()
+{
+	_SetControllerGone();
+	fStack->RemoveBusManager(this);
+	fRootHub = NULL;
 }
 
 
