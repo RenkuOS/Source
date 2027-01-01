@@ -747,7 +747,7 @@ CanvasCallbacks::EnterFontState()
 void
 CanvasCallbacks::ExitFontState()
 {
-	fCanvas->GetDrawingEngine()->SetFont(fCanvas->CurrentState()->Font());
+	fCanvas->GetDrawingEngine()->SetFont(fCanvas->CurrentState());
 }
 
 
@@ -931,7 +931,13 @@ void
 CanvasCallbacks::SetBlendingMode(source_alpha alphaSrcMode,
 	alpha_function alphaFncMode)
 {
-	fCanvas->CurrentState()->SetBlendingMode(alphaSrcMode, alphaFncMode);
+	// B_ALPHA_OVERLAY makes what it draws to opaque. In a layer, that would turn
+	// transparent pixels black.
+	if (alphaFncMode == B_ALPHA_OVERLAY && fCanvas->IsTransparent())
+		alphaFncMode = B_ALPHA_COMPOSITE;
+
+	if (fCanvas->CurrentState()->SetBlendingMode(alphaSrcMode, alphaFncMode))
+		fCanvas->GetDrawingEngine()->SetBlendingMode(alphaSrcMode, alphaFncMode);
 }
 
 
@@ -1184,6 +1190,8 @@ ServerPicture::SyncState(Canvas* canvas)
 		canvas->CurrentState()->MiterLimit());
 	//WriteSetPattern(*canvas->CurrentState()->GetPattern().GetInt8());
 	WriteSetDrawingMode(canvas->CurrentState()->GetDrawingMode());
+	WriteSetBlendingMode(canvas->CurrentState()->AlphaSrcMode(),
+		canvas->CurrentState()->AlphaFncMode());
 
 	WriteSetHighColor(canvas->CurrentState()->HighColor());
 	WriteSetLowColor(canvas->CurrentState()->LowColor());
