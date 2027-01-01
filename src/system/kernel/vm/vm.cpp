@@ -4330,6 +4330,8 @@ struct PageFaultContext {
 	vm_page*				page;
 	bool					restart;
 	bool					pageAllocated;
+	vm_page*				copiedPage;
+		// the page of a lower cache that "page" is a copy of
 
 
 	PageFaultContext(VMAddressSpace* addressSpace, bool isWrite)
@@ -4353,6 +4355,7 @@ struct PageFaultContext {
 		page = NULL;
 		restart = false;
 		pageAllocated = false;
+		copiedPage = NULL;
 
 		cacheChainLocker.SetTo(topCache);
 	}
@@ -4517,11 +4520,61 @@ fault_get_page(PageFaultContext& context)
 		// insert the new page into our cache
 		context.topCache->InsertPage(page, context.cacheOffset);
 		context.pageAllocated = true;
+		context.copiedPage = sourcePage;
 	} else
 		DEBUG_PAGE_ACCESS_START(page);
 
 	context.page = page;
 	return B_OK;
+}
+
+
+/*!	Unmaps the page that was copied into the top cache from all other areas of
+	that cache. They would continue to show the old page otherwise.
+	The caches must be locked.
+
+	\param area The area the page fault was in. It is left alone.
+	\param waiter Used, if the page is wired in one of the areas.
+	\return \c true on success, \c false, if the caller has to undo the copy,
+		wait for \a waiter, and start over.
+*/
+static bool
+fault_unmap_copied_page(PageFaultContext& context, VMArea* area,
+	VMAreaUnwiredWaiter& waiter)
+{
+	for (VMArea* other = context.topCache->areas.First(); other != NULL;
+			other = context.topCache->areas.GetNext(other)) {
+		if (other == area || !is_page_in_area(other, context.page))
+			continue;
+
+		const addr_t address = virtual_page_address(other, context.page);
+		VMTranslationMap* map = other->address_space->TranslationMap();
+
+		map->Lock();
+		phys_addr_t physicalAddress;
+		uint32 flags;
+		const bool isMapped
+			= map->Query(address, &physicalAddress, &flags) == B_OK
+				&& (flags & PAGE_PRESENT) != 0
+				&& physicalAddress / B_PAGE_SIZE
+					== context.copiedPage->physical_page_number;
+		map->Unlock();
+		if (!isMapped)
+			continue;
+
+		// The page cannot be wired for writing, since it isn't in the top
+		// cache. See also vm_soft_fault().
+		if (other->AddWaiterIfWired(&waiter, address, B_PAGE_SIZE,
+				VMArea::IGNORE_WRITE_WIRED_RANGES)) {
+			return false;
+		}
+
+		DEBUG_PAGE_ACCESS_START(context.copiedPage);
+		unmap_page(other, address);
+		DEBUG_PAGE_ACCESS_END(context.copiedPage);
+	}
+
+	return true;
 }
 
 
@@ -4656,6 +4709,20 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 
 		if (context.restart)
 			continue;
+
+		if (context.copiedPage != NULL) {
+			VMAreaUnwiredWaiter waiter;
+			if (!fault_unmap_copied_page(context, area, waiter)) {
+				// Remove the copy again, unlock everything, and wait.
+				context.topCache->RemovePage(context.page);
+				vm_page_free_etc(context.topCache, context.page,
+					&context.reservation);
+
+				context.UnlockAll();
+				waiter.waitEntry.Wait();
+				continue;
+			}
+		}
 
 		// All went fine, all there is left to do is to map the page into the
 		// address space.
