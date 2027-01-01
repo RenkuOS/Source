@@ -1293,8 +1293,11 @@ _user_uninitialize_partition(partition_id partitionID, int32* _changeCounter,
 
 	// register parent
 	KPartition* parent = NULL;
-	if (haveParent)
+	if (haveParent) {
 		parent = manager->RegisterPartition(parentID);
+		if (parent == NULL)
+			return B_ENTRY_NOT_FOUND;
+	}
 
 	PartitionRegistrar registrar3(parent, true);
 
@@ -1308,12 +1311,12 @@ _user_uninitialize_partition(partition_id partitionID, int32* _changeCounter,
 	if (partition->DiskSystem() == NULL)
 		return B_BAD_VALUE;
 
+	if (partition->IsMounted() || partition->IsChildMounted())
+		return B_BAD_VALUE;
+
 	// check busy
 	if (!partition->CheckAndMarkBusy(true))
 		return B_BUSY;
-
-	if (partition->IsMounted() || partition->IsChildMounted())
-		return B_BAD_VALUE;
 
 	KDiskSystem* diskSystem = partition->DiskSystem();
 
