@@ -675,6 +675,24 @@ rule ArchitectureSetupWarnings architecture
 		}
 	}
 
+	rule EnableHardeningWarnings dirTokens : scope {
+		if $(architecture) = $(TARGET_KERNEL_ARCH)
+				&& $(HAIKU_PACKAGING_ARCH) = $(TARGET_KERNEL_ARCH)
+				&& $(HAIKU_CC_IS_LEGACY_GCC_$(architecture)) != 1
+				&& $(HAIKU_CC_IS_CLANG_$(architecture)) != 1 {
+			local flags = -Werror=vla -Wformat -Werror=format-security
+				-Werror=unused-result -Werror=maybe-uninitialized
+				-Werror=array-bounds ;
+			AppendToConfigVar CCFLAGS : HAIKU_TOP $(dirTokens) :
+				$(flags) : $(scope) ;
+			AppendToConfigVar C++FLAGS : HAIKU_TOP $(dirTokens) :
+				$(flags) : $(scope) ;
+		}
+	}
+
+	EnableHardeningWarnings src system kernel : global ;
+	EnableHardeningWarnings src add-ons kernel network : global ;
+
 	# Work-around for GCC 2 problem -- despite -Wno-multichar it reports
 	# multichar warnings in headers/private/kernel/debugger_keymaps.h included
 	# by src/system/kernel/arch/x86/arch_debug_console.cpp.

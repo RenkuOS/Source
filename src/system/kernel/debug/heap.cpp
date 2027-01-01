@@ -1730,15 +1730,18 @@ heap_free(heap_allocator *heap, void *address)
 	T(Free((addr_t)address));
 	areaReadLocker.Unlock();
 
-	if (heap->empty_areas > 1) {
+	while (heap->empty_areas > 1) {
 		WriteLocker areaWriteLocker(heap->area_lock);
 		MutexLocker pageLocker(heap->page_lock);
 
-		area_id areasToDelete[heap->empty_areas - 1];
+		area_id areasToDelete[16];
+		const int32 maxAreasToDelete
+			= (int32)(sizeof(areasToDelete) / sizeof(areasToDelete[0]));
 		int32 areasToDeleteIndex = 0;
 
 		area = heap->areas;
-		while (area != NULL && heap->empty_areas > 1) {
+		while (area != NULL && heap->empty_areas > 1
+			&& areasToDeleteIndex < maxAreasToDelete) {
 			heap_area *next = area->next;
 			if (area->area >= 0
 				&& area->free_page_count == area->page_count
@@ -1752,6 +1755,9 @@ heap_free(heap_allocator *heap, void *address)
 
 		pageLocker.Unlock();
 		areaWriteLocker.Unlock();
+
+		if (areasToDeleteIndex == 0)
+			break;
 
 		for (int32 i = 0; i < areasToDeleteIndex; i++)
 			delete_area(areasToDelete[i]);

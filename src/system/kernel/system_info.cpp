@@ -499,15 +499,31 @@ typedef struct {
 extern "C" status_t
 __get_cpu_info(uint32 firstCPU, uint32 cpuCount, beta2_cpu_info* beta2_info)
 {
-	cpu_info info[cpuCount];
-	status_t err = _get_cpu_info_etc(firstCPU, cpuCount, info, sizeof(cpu_info));
-	if (err == B_OK) {
-		for (uint32 i = 0; i < cpuCount; i++) {
-			beta2_info[i].active_time = info[i].active_time;
-			beta2_info[i].enabled = info[i].enabled;
+	if (cpuCount == 0)
+		return B_OK;
+
+	const uint32 totalCPUs = (uint32)smp_get_num_cpus();
+	if (firstCPU >= totalCPUs)
+		return B_BAD_VALUE;
+
+	const uint32 count = std::min(cpuCount, totalCPUs - firstCPU);
+	uint32 offset = 0;
+	while (offset < count) {
+		cpu_info info[16];
+		const uint32 batch = std::min(count - offset,
+			(uint32)(sizeof(info) / sizeof(info[0])));
+		status_t err = _get_cpu_info_etc(firstCPU + offset, batch, info,
+			sizeof(cpu_info));
+		if (err != B_OK)
+			return err;
+
+		for (uint32 i = 0; i < batch; i++) {
+			beta2_info[offset + i].active_time = info[i].active_time;
+			beta2_info[offset + i].enabled = info[i].enabled;
 		}
+		offset += batch;
 	}
-	return err;
+	return B_OK;
 }
 
 

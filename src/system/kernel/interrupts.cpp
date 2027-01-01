@@ -18,6 +18,7 @@
 #include <arch/debug_console.h>
 #include <arch/int.h>
 #include <boot/kernel_args.h>
+#include <cpu.h>
 #include <elf.h>
 #include <load_tracking.h>
 #include <util/AutoLock.h>
@@ -584,13 +585,16 @@ remove_io_interrupt_handler(int32 vector, interrupt_handler handler, void *data)
 			do {
 				locker.Unlock();
 
-				oldCPU = sVectors[vector].assigned_cpu->cpu;
+				do {
+					oldCPU = atomic_get(&sVectors[vector].assigned_cpu->cpu);
+					if (oldCPU < 0 || oldCPU >= smp_get_num_cpus())
+						cpu_pause();
+				} while (oldCPU < 0 || oldCPU >= smp_get_num_cpus());
 
-				ASSERT(oldCPU != -1);
 				cpu = &gCPU[oldCPU];
 
 				locker.SetTo(cpu->irqs_lock, false);
-			} while (sVectors[vector].assigned_cpu->cpu != oldCPU);
+			} while (atomic_get(&sVectors[vector].assigned_cpu->cpu) != oldCPU);
 
 			sVectors[vector].assigned_cpu->cpu = -1;
 			cpu->irqs.Remove(sVectors[vector].assigned_cpu);
