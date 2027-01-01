@@ -2047,6 +2047,16 @@ agg_line_join_mode_for(join_mode mode)
 }
 
 
+/*!	AGG draws round and bevel joins with a tiny angle as miter joins. They stick
+	out when they are above the miter limit, which isn't meant for them.
+*/
+static float
+agg_miter_limit_for(join_mode mode, float miterLimit)
+{
+	return mode == B_MITER_JOIN ? miterLimit : max_c(miterLimit, 2.0f);
+}
+
+
 template<class VertexSource>
 BRect
 Painter::_StrokePath(VertexSource& path) const
@@ -2064,7 +2074,7 @@ Painter::_StrokePath(VertexSource& path, cap_mode capMode, join_mode joinMode) c
 
 	stroke.line_cap(agg_line_cap_mode_for(capMode));
 	stroke.line_join(agg_line_join_mode_for(joinMode));
-	stroke.miter_limit(fMiterLimit);
+	stroke.miter_limit(agg_miter_limit_for(joinMode, fMiterLimit));
 
 	if (fIdentityTransform)
 		return _RasterizePath(stroke);
@@ -2095,7 +2105,7 @@ Painter::_StrokePath(VertexSource& path, cap_mode capMode, const BGradient& grad
 
 	stroke.line_cap(agg_line_cap_mode_for(capMode));
 	stroke.line_join(agg_line_join_mode_for(joinMode));
-	stroke.miter_limit(fMiterLimit);
+	stroke.miter_limit(agg_miter_limit_for(joinMode, fMiterLimit));
 
 	if (fIdentityTransform)
 		return _RasterizePath(stroke, gradient);
