@@ -20,7 +20,7 @@
 // kernel args
 typedef struct {
 	// architecture specific
-	uint32	_unused1; // previously: system_time_cv_factor
+	uint32	s3_trampoline_phys; // previously: system_time_cv_factor
 	uint64	_unused2; // previously: cpu_clock_speed
 	uint32	phys_pgdir;
 	uint64	vir_pgdir;
