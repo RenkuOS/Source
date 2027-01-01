@@ -28,7 +28,11 @@ typedef struct mutex {
 	int32					count;
 #endif
 	uint8					flags;
-#if !KDEBUG
+#if KDEBUG
+	uint16					contenders;
+		// Threads that spin for the mutex, or were woken to compete for it.
+		// Fills what used to be padding.
+#else
 	uint16					holder_cpu;
 		// CPU the holder was running on when it took the lock
 	thread_id				holder;
