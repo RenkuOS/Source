@@ -72,8 +72,9 @@ XModemSender::BytesReceived(const uint8_t* data, size_t length)
 					fStatus = B_TRANSLATE("CRC requested");
 					fUseCRC = true;
 					SendBlock();
-				} else
-					break;
+				}
+				break;
+
 			case kNAK:
 				if (fEotSent) {
 					fSink->Write(&kEOT, 1);

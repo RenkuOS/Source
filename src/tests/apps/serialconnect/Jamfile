@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests apps serialconnect ;
+
+SubDirHdrs $(HAIKU_TOP) src apps serialconnect ;
+
+UseHeaders [ FDirName $(HAIKU_TOP) headers compatibility bsd ] : true ;
+
+SimpleTest xmodem_sender_test :
+	xmodem_sender_test.cpp
+	FileSender.cpp
+	XModem.cpp
+	: be libbsd.so device localestub [ TargetLibsupc++ ]
+;
+
+SEARCH on [ FGristFiles FileSender.cpp XModem.cpp ]
+	= [ FDirName $(HAIKU_TOP) src apps serialconnect ] ;
