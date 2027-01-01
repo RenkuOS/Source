@@ -16,6 +16,20 @@
 U_NAMESPACE_USE
 
 
+// implemented in libroot, localtime_fallback.c
+extern "C" struct tm* __gmtime_r_fallback(const time_t* timep, struct tm* tmp);
+
+
+// ICU switches to the Julian calendar for dates before October 1582, and
+// __gmtime_r_fallback() does not. Both agree on the years 1600 to 9999, and a
+// 32 bit time_t only covers a part of them. The range is a day shorter at both
+// ends, since the offset of the time zone is added.
+static const int64 kFirstSimpleTime = (sizeof(time_t) == 4
+	? (int64)INT32_MIN : -11676096000LL) + 24 * 60 * 60;
+static const int64 kEndSimpleTime = (sizeof(time_t) == 4
+	? (int64)INT32_MAX : 253402300800LL) - 24 * 60 * 60;
+
+
 namespace BPrivate {
 namespace Libroot {
 
@@ -213,6 +227,29 @@ ICUTimeConversion::_FillTmValues(const TimeZone* icuTimeZone,
 	const time_t* inTime, struct tm* tmOut)
 {
 	UErrorCode icuStatus = U_ZERO_ERROR;
+
+	if (*inTime >= kFirstSimpleTime && *inTime < kEndSimpleTime) {
+		// Only the offset of the time zone is needed from ICU. Setting up a
+		// calendar costs many times more than the whole conversion.
+		int32_t rawOffset;
+		int32_t dstOffset;
+		icuTimeZone->getOffset(1000 * (UDate)*inTime, FALSE, rawOffset,
+			dstOffset, icuStatus);
+		if (!U_SUCCESS(icuStatus))
+			return B_ERROR;
+
+		const int32 offset = (rawOffset + dstOffset) / 1000;
+		const time_t localTime = *inTime + offset;
+		if (__gmtime_r_fallback(&localTime, tmOut) == NULL)
+			return B_ERROR;
+
+		// like GregorianCalendar::inDaylightTime()
+		tmOut->tm_isdst = dstOffset != 0 && icuTimeZone->useDaylightTime();
+		tmOut->tm_gmtoff = offset;
+		tmOut->tm_zone = fDataBridge->addrOfTZName[tmOut->tm_isdst ? 1 : 0];
+		return B_OK;
+	}
+
 	GregorianCalendar calendar(*icuTimeZone, fTimeData.ICULocale(), icuStatus);
 	if (!U_SUCCESS(icuStatus))
 		return B_ERROR;
