@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app bitmap_over_alpha ;
+
+# Tests the running app_server.
+SimpleTest bitmap_over_alpha_test :
+	bitmap_over_alpha_test.cpp
+	: be [ TargetLibsupc++ ]
+;

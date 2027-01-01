@@ -199,6 +199,13 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 		}
 	}
 
+	// B_OP_OVER blends with the alpha of the bitmap, as in the unscaled version
+	// above. Its own functions only leave out what is fully transparent.
+	PixelFormat& pixelFormat = fPainter->fInternal.fPixelFormat;
+	const bool over = fPainter->fDrawingMode == B_OP_OVER;
+	if (over)
+		pixelFormat.SetDrawingMode(B_OP_ALPHA, B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+
 	if ((fOptions & B_TILE_BITMAP) != 0) {
 		DrawBitmapGeneric<Tile>::Draw(fPainter, fPainter->fInternal, fBitmap,
 			fOffset, fScaleX, fScaleY, fDestinationRect, fOptions);
@@ -206,6 +213,11 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 		// for all other cases (non-optimized drawing mode or scaled drawing)
 		DrawBitmapGeneric<Fill>::Draw(fPainter, fPainter->fInternal, fBitmap,
 			fOffset, fScaleX, fScaleY, fDestinationRect, fOptions);
+	}
+
+	if (over) {
+		pixelFormat.SetDrawingMode(B_OP_OVER, fPainter->fAlphaSrcMode,
+			fPainter->fAlphaFncMode);
 	}
 }
 
