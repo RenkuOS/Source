@@ -81,6 +81,11 @@ static int32 sRescans;
 static int64 sWatchResumeTime;
 
 
+// More than any bus can have. Keeps the sums of what devices ask for, which
+// can be anything, from overflowing.
+static const uint64 kMaxAddressSpace = 1ULL << 52;
+
+
 static uint64
 round_up_power_of_two(uint64 value)
 {
@@ -349,19 +354,28 @@ struct bus_needs {
 };
 
 
+static void
+add_need(uint64& need, uint64 size)
+{
+	need = min_c(need + min_c(size, kMaxAddressSpace), kMaxAddressSpace);
+}
+
+
 /*!	What the devices on \a bus need of each kind of address space. Bridge
 	windows are sized to powers of two so that, allocated largest first, all
 	items of a bus pack without gaps.
+	With \a smallestWindows, prefetchable memory that has to go through the
+	other memory window of a bridge is not counted.
 */
 void
-PCI::_HotplugSizeBus(PCIBus* bus, bus_needs& needs)
+PCI::_HotplugSizeBus(PCIBus* bus, bool smallestWindows, bus_needs& needs)
 {
 	needs.memory = needs.prefetchable = needs.io = 0;
 
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		if (dev->child != NULL) {
 			bus_needs child;
-			_HotplugSizeBus(dev->child, child);
+			_HotplugSizeBus(dev->child, smallestWindows, child);
 			if (_IsHotplugPort(dev, NULL)) {
 				child.memory = max_c(child.memory, HOTPLUG_MEMORY_SLACK);
 				child.prefetchable = max_c(child.prefetchable,
@@ -371,10 +385,11 @@ PCI::_HotplugSizeBus(PCIBus* bus, bus_needs& needs)
 					!= 0x01) {
 				// The bridge has no prefetchable window, or only one below
 				// 4 GB. Everything goes through its other memory window,
-				// unless that could then not be placed below 4 GB: the
-				// other devices behind the bridge keep their addresses.
+				// which has to lie below 4 GB.
 				uint64 all = child.memory + child.prefetchable;
-				if (round_up_power_of_two(round_up(all, MB)) < 0x100000000ULL)
+				if (!smallestWindows
+					&& round_up_power_of_two(round_up(all, MB))
+						< 0x100000000ULL)
 					child.memory = all;
 				child.prefetchable = 0;
 			}
@@ -384,9 +399,9 @@ PCI::_HotplugSizeBus(PCIBus* bus, bus_needs& needs)
 				? round_up_power_of_two(round_up(child.prefetchable, MB)) : 0;
 			dev->window_size[2] = child.io != 0
 				? round_up_power_of_two(round_up(child.io, 4096)) : 0;
-			needs.memory += dev->window_size[0];
-			needs.prefetchable += dev->window_size[1];
-			needs.io += dev->window_size[2];
+			add_need(needs.memory, dev->window_size[0]);
+			add_need(needs.prefetchable, dev->window_size[1]);
+			add_need(needs.io, dev->window_size[2]);
 		}
 
 		// bridges can have BARs of their own, too
@@ -394,11 +409,11 @@ PCI::_HotplugSizeBus(PCIBus* bus, bus_needs& needs)
 			bar_info bar = get_bar_info(dev, i);
 			i = bar.next;
 			if ((bar.flags & PCI_address_space) != 0)
-				needs.io += bar.size;
+				add_need(needs.io, bar.size);
 			else if ((bar.flags & PCI_address_prefetchable) != 0)
-				needs.prefetchable += bar.size;
+				add_need(needs.prefetchable, bar.size);
 			else
-				needs.memory += bar.size;
+				add_need(needs.memory, bar.size);
 		}
 	}
 }
@@ -422,6 +437,25 @@ mark_no_address(PCIBus* bus)
 		if (dev->child != NULL)
 			mark_no_address(dev->child);
 	}
+}
+
+
+/*!	Returns how many devices were marked, and clears the marks if \a clear is
+	set. Bridges are not counted: what is behind them works without their BARs.
+*/
+static int32
+count_no_address(PCIBus* bus, bool clear)
+{
+	int32 count = 0;
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if (dev->no_address && !is_pci_bridge(dev))
+			count++;
+		if (clear)
+			dev->no_address = false;
+		if (dev->child != NULL)
+			count += count_no_address(dev->child, clear);
+	}
+	return count;
 }
 
 
@@ -482,21 +516,24 @@ program_bridge_window(PCI* pci, PCIDev* dev, int index,
 }
 
 
-status_t
-PCI::_HotplugAssignBus(PCIBus* bus)
+/*!	Hands out the address space of \a bus. With \a smallestWindows, memory
+	that is not prefetchable comes first, as the rest may not fit.
+*/
+void
+PCI::_HotplugAssignBus(PCIBus* bus, bool smallestWindows)
 {
 	// at most three windows and two BARs for a bridge, six BARs for the rest
 	int maxCount = 0;
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next)
 		maxCount += 6;
 	if (maxCount == 0)
-		return B_OK;
+		return;
 
 	// on the heap: this function recurses
 	hotplug_item* items = new(std::nothrow) hotplug_item[maxCount];
 	if (items == NULL) {
 		mark_no_address(bus);
-		return B_NO_MEMORY;
+		return;
 	}
 	ArrayDeleter<hotplug_item> itemsDeleter(items);
 	int count = 0;
@@ -525,18 +562,23 @@ PCI::_HotplugAssignBus(PCIBus* bus)
 		}
 	}
 
-	// largest first
+	// largest first, but what may not fit after everything else
 	for (int i = 1; i < count; i++) {
 		hotplug_item item = items[i];
+		bool last = smallestWindows
+			&& (item.flags & PCI_address_prefetchable) != 0;
 		int j = i - 1;
-		while (j >= 0 && items[j].size < item.size) {
+		while (j >= 0) {
+			bool otherLast = smallestWindows
+				&& (items[j].flags & PCI_address_prefetchable) != 0;
+			if (last != otherLast ? last : items[j].size >= item.size)
+				break;
 			items[j + 1] = items[j];
 			j--;
 		}
 		items[j + 1] = item;
 	}
 
-	status_t result = B_OK;
 	for (int i = 0; i < count; i++) {
 		hotplug_item& item = items[i];
 		bool io = (item.flags & PCI_address_space) != 0;
@@ -556,7 +598,16 @@ PCI::_HotplugAssignBus(PCIBus* bus)
 			// drivers would use whatever is at the address in the BAR.
 			if (!item.window && !io)
 				item.dev->no_address = true;
-			result = B_NO_MEMORY;
+			if (!item.window) {
+				// an earlier layout may have left an address there
+				WriteConfig(item.dev, PCI_base_registers + item.index * 4, 4,
+					0);
+				if (!io && (item.flags & PCI_address_type)
+						== PCI_address_type_64) {
+					WriteConfig(item.dev,
+						PCI_base_registers + (item.index + 1) * 4, 4, 0);
+				}
+			}
 			continue;
 		}
 
@@ -605,11 +656,28 @@ PCI::_HotplugAssignBus(PCIBus* bus)
 		if (dev->window_size[2] != 0)
 			command |= PCI_command_io;
 		WriteConfig(dev, PCI_command, 2, command);
-		if (_HotplugAssignBus(dev->child) != B_OK)
-			result = B_NO_MEMORY;
+		_HotplugAssignBus(dev->child, smallestWindows);
 	}
+}
 
-	return result;
+
+/*!	Gives the devices on \a bus and below their address space, after taking
+	back what an earlier call gave them. Returns how many devices cannot be
+	used because there was none for them.
+*/
+int32
+PCI::_HotplugLayOut(PCIBus* bus, bool smallestWindows)
+{
+	_HotplugRelease(bus);
+	count_no_address(bus, true);
+
+	bus_needs needs;
+	_HotplugSizeBus(bus, smallestWindows, needs);
+	dprintf("PCI: hot plug: devices need memory %#" B_PRIx64 ", prefetchable %#"
+		B_PRIx64 ", I/O %#" B_PRIx64 "\n", needs.memory, needs.prefetchable,
+		needs.io);
+	_HotplugAssignBus(bus, smallestWindows);
+	return count_no_address(bus, false);
 }
 
 
@@ -800,13 +868,15 @@ PCI::_HotplugAdd(PCIDev* port, uint8 capability,
 	_RefreshDeviceInfo(bus);
 
 	_HotplugInitWindows(port);
-	bus_needs needs;
-	_HotplugSizeBus(bus, needs);
-	dprintf("PCI: hot plug: devices need memory %#" B_PRIx64 ", prefetchable %#"
-		B_PRIx64 ", I/O %#" B_PRIx64 "\n", needs.memory, needs.prefetchable,
-		needs.io);
-	if (_HotplugAssignBus(bus) != B_OK)
-		dprintf("PCI: hot plug: some devices got no address space\n");
+	int32 unusable = _HotplugLayOut(bus, false);
+	if (unusable != 0) {
+		// Prefetchable memory may have been too much for the other window of
+		// a bridge. See if windows without it leave out fewer devices.
+		dprintf("PCI: hot plug: no address space for %" B_PRId32 " device(s), "
+			"trying smaller windows\n", unusable);
+		if (_HotplugLayOut(bus, true) > unusable)
+			_HotplugLayOut(bus, false);
+	}
 	_RefreshDeviceInfo(bus);
 
 	// make the devices known to the device manager
@@ -822,6 +892,8 @@ PCI::_HotplugRelease(PCIBus* bus)
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
 		if (dev->child != NULL) {
 			_HotplugRelease(dev->child);
+			dev->child->io_window.MakeEmpty();
+			dev->child->memory_window.MakeEmpty();
 			for (int i = 0; i < 3; i++) {
 				if (dev->window[i].size == 0)
 					continue;

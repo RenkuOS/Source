@@ -30,6 +30,7 @@ public:
 	void			FreeResource(pci_resource_range resource);
 	status_t		ReserveResource(uint64 start, uint64 size, pci_resource_range& out);
 	bool			IsEmpty() const { return fResources.Count() == 0; }
+	void			MakeEmpty() { fResources.MakeEmpty(); }
 
 private:
 	void			_MergeResourcesAt(int lower, int upper);
@@ -236,9 +237,11 @@ private:
 			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
 								uint8& last, uint8 limit, int depth = 0);
 			void			_HotplugDiscoverBus(PCIBus* bus);
-			void			_HotplugSizeBus(PCIBus* bus,
+			int32			_HotplugLayOut(PCIBus* bus, bool smallestWindows);
+			void			_HotplugSizeBus(PCIBus* bus, bool smallestWindows,
 								struct bus_needs& needs);
-			status_t		_HotplugAssignBus(PCIBus* bus);
+			void			_HotplugAssignBus(PCIBus* bus,
+								bool smallestWindows);
 			void			_HotplugInitWindows(PCIDev* port);
 			status_t		_HotplugAdd(PCIDev* port, uint8 capability,
 								struct pci_hotplug_changes& changes);
