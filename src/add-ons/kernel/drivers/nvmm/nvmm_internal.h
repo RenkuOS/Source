@@ -114,6 +114,10 @@ struct nvmm_machine {
 	/* Host Mappings */
 	struct nvmm_hmapping hmap[NVMM_MAX_HMAPPINGS];
 
+	/* S3 quiescing */
+	bool s3_quiesced;
+	uint32_t running_vcpus;
+
 	/* CPU */
 	volatile unsigned int ncpus;
 	struct nvmm_cpu cpus[NVMM_MAX_VCPUS];
@@ -150,6 +154,7 @@ struct nvmm_impl {
 
 	int (*vcpu_create)(struct nvmm_machine *, struct nvmm_cpu *);
 	void (*vcpu_destroy)(struct nvmm_machine *, struct nvmm_cpu *);
+	void (*vcpu_suspend)(struct nvmm_cpu *);
 	int (*vcpu_configure)(struct nvmm_cpu *, uint64_t, void *);
 	void (*vcpu_setstate)(struct nvmm_cpu *);
 	void (*vcpu_getstate)(struct nvmm_cpu *);
@@ -175,6 +180,14 @@ void nvmm_resume(void);
 int nvmm_ioctl(struct nvmm_owner *, unsigned long, void *);
 void nvmm_kill_machines(struct nvmm_owner *);
 void nvmm_shutdown_quiesce(void);
+bool nvmm_all_machines_s3_quiesced(void);
+bool nvmm_s3_begin_suspend(void);
+void nvmm_s3_end_suspend(void);
+int nvmm_pt_suspend_all(void);
+void nvmm_pt_resume_all(bool vtd_ok);
+#ifdef __HAIKU__
+extern bool haiku_is_privileged(void);
+#endif
 
 int nvmm_vcpu_get(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_cpu **);
 void nvmm_vcpu_put(struct nvmm_cpu *);

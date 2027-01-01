@@ -31,6 +31,7 @@
 #include "nvmm_ioctl.h"
 #include "nvmm_irqchip.h"
 #include "nvmm_pt.h"
+#include "nvmm_s3_logic.h"
 #ifdef __HAIKU__
 #include <unistd.h>
 #endif
@@ -277,6 +278,8 @@ nvmm_capability(struct nvmm_owner *owner, struct nvmm_ioc_capability *args)
 	return 0;
 }
 
+static bool sNvmmS3InProgress;
+
 static int
 nvmm_machine_create(struct nvmm_owner *owner,
     struct nvmm_ioc_machine_create *args)
@@ -284,12 +287,17 @@ nvmm_machine_create(struct nvmm_owner *owner,
 	struct nvmm_machine *mach;
 	int error;
 
+	if (__atomic_load_n(&sNvmmS3InProgress, __ATOMIC_ACQUIRE))
+		return EBUSY;
+
 	error = nvmm_machine_alloc(owner, &mach);
 	if (error)
 		return error;
 
 	/* Zero out the host mappings. */
 	memset(&mach->hmap, 0, sizeof(mach->hmap));
+	__atomic_store_n(&mach->s3_quiesced, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&mach->running_vcpus, 0U, __ATOMIC_RELEASE);
 
 	/* Create the machine vmspace. */
 	mach->gpa_begin = 0;
@@ -791,6 +799,38 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 }
 
 static int
+nvmm_machine_set_s3_state(struct nvmm_owner *owner,
+    const struct nvmm_ioc_machine_s3_state *args)
+{
+	struct nvmm_machine *mach;
+	bool want_quiesced;
+	int error;
+
+#ifdef __HAIKU__
+	if (!haiku_is_privileged())
+		return EPERM;
+#endif
+	if (__atomic_load_n(&sNvmmS3InProgress, __ATOMIC_ACQUIRE))
+		return EBUSY;
+	if (args->reserved != 0 || args->quiesced > 1U)
+		return EINVAL;
+
+	want_quiesced = (args->quiesced != 0);
+	error = nvmm_machine_get(owner, args->machid, &mach, true);
+	if (error)
+		return error;
+
+	error = nvmm_s3_can_quiesce(
+	    __atomic_load_n(&mach->running_vcpus, __ATOMIC_ACQUIRE),
+	    want_quiesced);
+	if (error == 0)
+		__atomic_store_n(&mach->s3_quiesced, want_quiesced, __ATOMIC_RELEASE);
+
+	nvmm_machine_put(mach);
+	return error;
+}
+
+static int
 nvmm_vcpu_run(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_run *args)
 {
 	struct nvmm_machine *mach;
@@ -801,12 +841,23 @@ nvmm_vcpu_run(struct nvmm_owner *owner, struct nvmm_ioc_vcpu_run *args)
 	if (error)
 		return error;
 
+	if (__atomic_load_n(&sNvmmS3InProgress, __ATOMIC_ACQUIRE)
+	    || !nvmm_s3_vcpu_run_allowed(
+	    __atomic_load_n(&mach->s3_quiesced, __ATOMIC_ACQUIRE))) {
+		nvmm_machine_put(mach);
+		return EBUSY;
+	}
+
+	__atomic_add_fetch(&mach->running_vcpus, 1U, __ATOMIC_ACQ_REL);
 	error = nvmm_vcpu_get(mach, args->cpuid, &vcpu);
-	if (error)
+	if (error) {
+		__atomic_sub_fetch(&mach->running_vcpus, 1U, __ATOMIC_ACQ_REL);
 		goto out;
+	}
 
 	error = nvmm_do_vcpu_run(mach, vcpu, &args->exit);
 	nvmm_vcpu_put(vcpu);
+	__atomic_sub_fetch(&mach->running_vcpus, 1U, __ATOMIC_ACQ_REL);
 
 out:
 	nvmm_machine_put(mach);
@@ -1277,6 +1328,30 @@ nvmm_fini(void)
 void
 nvmm_suspend(void)
 {
+	if (nvmm_impl != NULL && nvmm_impl->vcpu_suspend != NULL) {
+		size_t i, n;
+		for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+			struct nvmm_machine *mach = &machines[i];
+			if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+				continue;
+#ifdef __HAIKU__
+			if (rw_lock_read_lock_with_timeout(&mach->lock,
+			    B_RELATIVE_TIMEOUT, 200000) != B_OK) {
+				continue;
+			}
+#else
+			os_rwl_rlock(&mach->lock);
+#endif
+			if (mach->present) {
+				for (n = 0; n < NVMM_MAX_VCPUS; n++) {
+					struct nvmm_cpu *vcpu = &mach->cpus[n];
+					if (vcpu->present)
+						(*nvmm_impl->vcpu_suspend)(vcpu);
+				}
+			}
+			os_rwl_unlock(&mach->lock);
+		}
+	}
 	if (nvmm_impl != NULL && nvmm_impl->suspend != NULL)
 		(*nvmm_impl->suspend)();
 }
@@ -1432,6 +1507,8 @@ nvmm_iommu_info_ioctl(struct nvmm_ioc_iommu_info *args)
 	if (!haiku_is_privileged())
 		return EPERM;
 #endif
+	if (__atomic_load_n(&sNvmmS3InProgress, __ATOMIC_ACQUIRE))
+		return EBUSY;
 	nvmm_vtd_get_info(args);
 	return 0;
 }
@@ -1447,6 +1524,8 @@ nvmm_pt_dispatch_mach(struct nvmm_owner *owner, nvmm_machid_t machid,
 	if (!haiku_is_privileged())
 		return EPERM;
 #endif
+	if (__atomic_load_n(&sNvmmS3InProgress, __ATOMIC_ACQUIRE))
+		return EBUSY;
 
 	/* Operations that can quarantine a VM must run with all vCPUs out. */
 	bool writer = cmd == NVMM_IOC_PCI_ATTACH || cmd == NVMM_IOC_PCI_DETACH
@@ -1512,6 +1591,8 @@ nvmm_ioctl(struct nvmm_owner *owner, unsigned long cmd, void *data)
 		return nvmm_machine_destroy(owner, data);
 	case NVMM_IOC_MACHINE_CONFIGURE:
 		return nvmm_machine_configure(owner, data);
+	case NVMM_IOC_MACHINE_S3_STATE:
+		return nvmm_machine_set_s3_state(owner, data);
 	case NVMM_IOC_VCPU_CREATE:
 		return nvmm_vcpu_create(owner, data);
 	case NVMM_IOC_VCPU_DESTROY:
@@ -1625,6 +1706,105 @@ nvmm_kill_machines(struct nvmm_owner *owner)
 
 		os_rwl_unlock(&mach->lock);
 	}
+}
+
+bool
+nvmm_all_machines_s3_quiesced(void)
+{
+#ifdef __HAIKU__
+	size_t i;
+	uint64_t present[(NVMM_MAX_MACHINES + 63U) / 64U];
+	uint64_t quiesced[(NVMM_MAX_MACHINES + 63U) / 64U];
+	memset(present, 0, sizeof(present));
+	memset(quiesced, 0, sizeof(quiesced));
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		struct nvmm_machine *mach = &machines[i];
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			continue;
+		if (rw_lock_read_lock_with_timeout(&mach->lock,
+		    B_RELATIVE_TIMEOUT, 200000) != B_OK) {
+			return false;
+		}
+		if (mach->present) {
+			size_t word = i / 64U;
+			uint64_t bit = 1ULL << (i & 63U);
+			present[word] |= bit;
+			if (__atomic_load_n(&mach->s3_quiesced, __ATOMIC_ACQUIRE))
+				quiesced[word] |= bit;
+		}
+		rw_lock_read_unlock(&mach->lock);
+	}
+	return nvmm_s3_all_quiesced_words(present, quiesced,
+	    (NVMM_MAX_MACHINES + 63U) / 64U);
+#else
+	return nvmm_nmachines == 0;
+#endif
+}
+
+bool
+nvmm_s3_begin_suspend(void)
+{
+	__atomic_store_n(&sNvmmS3InProgress, true, __ATOMIC_RELEASE);
+	if (!nvmm_all_machines_s3_quiesced()) {
+		__atomic_store_n(&sNvmmS3InProgress, false, __ATOMIC_RELEASE);
+		return false;
+	}
+	return true;
+}
+
+void
+nvmm_s3_end_suspend(void)
+{
+	__atomic_store_n(&sNvmmS3InProgress, false, __ATOMIC_RELEASE);
+}
+
+int
+nvmm_pt_suspend_all(void)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		struct nvmm_machine *mach = &machines[i];
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			continue;
+		if (rw_lock_read_lock_with_timeout(&mach->lock,
+		    B_RELATIVE_TIMEOUT, 200000) != B_OK) {
+			return EBUSY;
+		}
+		int err = 0;
+		if (mach->present)
+			err = nvmm_pt_machine_suspend(mach);
+		rw_lock_read_unlock(&mach->lock);
+		if (err != 0)
+			return err;
+	}
+#endif
+	return 0;
+}
+
+void
+nvmm_pt_resume_all(bool vtd_ok)
+{
+#ifdef __HAIKU__
+	size_t i;
+
+	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+		struct nvmm_machine *mach = &machines[i];
+		if (!__atomic_load_n(&mach->present, __ATOMIC_ACQUIRE))
+			continue;
+		if (rw_lock_read_lock_with_timeout(&mach->lock,
+		    B_RELATIVE_TIMEOUT, 2000000) != B_OK) {
+			continue;
+		}
+		if (mach->present)
+			nvmm_pt_machine_resume(mach, vtd_ok);
+		rw_lock_read_unlock(&mach->lock);
+	}
+#else
+	(void)vtd_ok;
+#endif
 }
 
 void

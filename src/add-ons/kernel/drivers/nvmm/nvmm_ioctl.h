@@ -351,6 +351,12 @@ struct nvmm_ioc_pci_kdl_fb {
 	uint32_t depth;			/* 16, 24, 30, or 32 */
 };
 
+struct nvmm_ioc_machine_s3_state {
+	nvmm_machid_t machid;
+	uint32_t quiesced;
+	uint32_t reserved;
+};
+
 #define NVMM_IOC_IOMMU_INFO		_IOR ('N', 27, struct nvmm_ioc_iommu_info)
 #define NVMM_IOC_PCI_ATTACH		_IOWR('N', 28, struct nvmm_ioc_pci_attach)
 #define NVMM_IOC_PCI_DETACH		_IOW ('N', 29, struct nvmm_ioc_pci_detach)
@@ -365,5 +371,6 @@ struct nvmm_ioc_pci_kdl_fb {
 #define NVMM_IOC_IOMMU_CAPABILITY	_IOR ('N', 38, uint32_t)
 #define NVMM_IOC_PCI_CHECK		_IOW ('N', 39, struct nvmm_ioc_pci_check)
 #define NVMM_IOC_PCI_KDL_FB		_IOW ('N', 40, struct nvmm_ioc_pci_kdl_fb)
+#define NVMM_IOC_MACHINE_S3_STATE	_IOW ('N', 42, struct nvmm_ioc_machine_s3_state)
 
 #endif /* _NVMM_IOCTL_H_ */

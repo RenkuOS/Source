@@ -3982,6 +3982,29 @@ vmx_vcpu_intwin(struct nvmm_cpu *vcpu, uint32_t flags)
 }
 
 static void
+vmx_vcpu_suspend(struct nvmm_cpu *vcpu)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+
+	if (cpudata == NULL || cpudata->vmcs_cpu == NULL)
+		return;
+
+	os_preempt_disable();
+	if (cpudata->vmcs_cpu == os_curcpu()) {
+		vmx_vmclear(&cpudata->vmcs_pa);
+	} else {
+		vmx_vmclear_remote(cpudata->vmcs_cpu, cpudata->vmcs_pa);
+	}
+	os_preempt_enable();
+
+	cpudata->vmcs_cpu = NULL;
+	cpudata->vmcs_launched = false;
+	cpudata->gtlb_want_flush = true;
+	cpudata->gtsc_want_update = true;
+	__atomic_store_n(&vcpu->hcpu_last, -1, __ATOMIC_SEQ_CST);
+}
+
+static void
 vmx_suspend(void)
 {
 	os_ipi_broadcast(vmx_change_cpu, (void *)false);
@@ -4011,6 +4034,7 @@ const struct nvmm_impl nvmm_x86_vmx = {
 	.machine_configure = vmx_machine_configure,
 	.vcpu_create = vmx_vcpu_create,
 	.vcpu_destroy = vmx_vcpu_destroy,
+	.vcpu_suspend = vmx_vcpu_suspend,
 	.vcpu_configure = vmx_vcpu_configure,
 	.vcpu_setstate = vmx_vcpu_setstate,
 	.vcpu_getstate = vmx_vcpu_getstate,

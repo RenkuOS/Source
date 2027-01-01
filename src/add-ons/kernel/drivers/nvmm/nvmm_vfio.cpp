@@ -28,6 +28,7 @@ extern "C" {
 #include "nvmm_igd_display.h"
 #include "nvmm_kdl_fb.h"
 #include "nvmm_irqchip.h"
+#include "nvmm_s3_logic.h"
 #include "nvmm_vtd_logic.h"
 }
 
@@ -101,6 +102,10 @@ struct nvmm_pt_device {
 	bool msix_configured;
 	uint32_t msi_start_vector;
 	uint32_t msi_vector_count;
+	bool s3_saved;
+	uint32_t saved_pci_header[16];
+	bool saved_msi_valid;
+	struct nvmm_s3_msi_state saved_msi;
 	bool kdl_fb_active;
 	uint32_t kdl_fb_lru;
 	uint32_t kdl_last_width;
@@ -766,6 +771,159 @@ nvmm_pt_machine_destroy(struct nvmm_machine *mach)
 	if (driver_fd >= 0)
 		os_nvmm_release_driver(driver_fd);
 	return 0;
+}
+
+
+extern "C" int
+nvmm_pt_machine_suspend(struct nvmm_machine *mach)
+{
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL)
+		return 0;
+	pci_module_info *pci = NULL;
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) != B_OK)
+		return ENODEV;
+
+	if (mutex_lock_with_timeout(&pt->lock, B_RELATIVE_TIMEOUT, 2000000)
+		!= B_OK) {
+		put_module(B_PCI_MODULE_NAME);
+		return EBUSY;
+	}
+	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+		struct nvmm_pt_device *ptd = &pt->devices[i];
+		if (!ptd->present || ptd->s3_saved)
+			continue;
+		for (uint8_t d = 0; d < 16; d++) {
+			ptd->saved_pci_header[d] = pci->read_pci_config(
+				ptd->bus, ptd->dev, ptd->func, (uint8_t)(d * 4U), 4);
+		}
+		ptd->saved_msi_valid = false;
+		if (ptd->msi_configured) {
+			uint8_t off = 0;
+			if (pci->find_pci_capability(ptd->bus, ptd->dev, ptd->func,
+					PCI_cap_id_msi, &off) == B_OK
+				&& off >= NVMM_S3_PCI_CAP_MIN_OFF
+				&& (off & 3U) == 0 && off <= 0xF6U) {
+				uint16_t ctrl = (uint16_t)pci->read_pci_config(
+					ptd->bus, ptd->dev, ptd->func,
+					(uint8_t)(off + PCI_msi_control), 2);
+				bool is_64 = (ctrl & PCI_msi_control_64bit) != 0;
+				if (ctrl != UINT16_MAX && nvmm_s3_msi_cap_valid(off, is_64)) {
+					uint32_t addr_lo = pci->read_pci_config(
+						ptd->bus, ptd->dev, ptd->func,
+						(uint8_t)(off + PCI_msi_address), 4);
+					uint32_t addr_hi = 0;
+					uint16_t data = 0;
+					if (is_64) {
+						addr_hi = pci->read_pci_config(
+							ptd->bus, ptd->dev, ptd->func,
+							(uint8_t)(off + PCI_msi_address_high), 4);
+						data = (uint16_t)pci->read_pci_config(
+							ptd->bus, ptd->dev, ptd->func,
+							(uint8_t)(off + PCI_msi_data_64bit), 2);
+					} else {
+						data = (uint16_t)pci->read_pci_config(
+							ptd->bus, ptd->dev, ptd->func,
+							(uint8_t)(off + PCI_msi_data), 2);
+					}
+					ptd->saved_msi.cap_off = off;
+					ptd->saved_msi.ctrl = ctrl;
+					ptd->saved_msi.addr_lo = addr_lo;
+					ptd->saved_msi.addr_hi = addr_hi;
+					ptd->saved_msi.data = data;
+					ptd->saved_msi_valid = true;
+				}
+			}
+		}
+		uint16_t cmd = (uint16_t)pci->read_pci_config(
+			ptd->bus, ptd->dev, ptd->func, PCI_command, 2);
+		if (cmd != UINT16_MAX && (cmd & PCI_command_master) != 0) {
+			pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+				PCI_command, 2, (uint32_t)(cmd & ~PCI_command_master));
+			/* Read back to flush posted config write before VT-d TE=0. */
+			(void)pci->read_pci_config(ptd->bus, ptd->dev, ptd->func,
+				PCI_command, 2);
+		}
+		ptd->s3_saved = true;
+		dprintf("nvmm_vfio: saved S3 PCI state for %02x:%02x.%u (msi=%d)\n",
+			ptd->bus, ptd->dev, ptd->func, ptd->saved_msi_valid ? 1 : 0);
+	}
+	mutex_unlock(&pt->lock);
+	put_module(B_PCI_MODULE_NAME);
+	return 0;
+}
+
+
+extern "C" void
+nvmm_pt_machine_resume(struct nvmm_machine *mach, bool vtd_ok)
+{
+	struct nvmm_pt_state *pt = (struct nvmm_pt_state *)mach->pt;
+	if (pt == NULL)
+		return;
+	if (!vtd_ok) {
+		/* Fail closed: never re-enable Bus Master DMA when VT-d TE!=1. */
+		__atomic_store_n(&pt->quarantined, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&sDmaUncertain, true, __ATOMIC_RELEASE);
+		dprintf("nvmm_vfio: VT-d resume failed; quarantining VM & keeping BME off\n");
+		return;
+	}
+	pci_module_info *pci = NULL;
+	if (get_module(B_PCI_MODULE_NAME, (module_info **)&pci) != B_OK)
+		return;
+
+	if (mutex_lock_with_timeout(&pt->lock, B_RELATIVE_TIMEOUT, 2000000)
+		!= B_OK) {
+		put_module(B_PCI_MODULE_NAME);
+		return;
+	}
+	for (uint32_t i = 0; i < NVMM_PT_MAX_DEVICES; i++) {
+		struct nvmm_pt_device *ptd = &pt->devices[i];
+		if (!ptd->present || !ptd->s3_saved)
+			continue;
+		uint16_t cur_cmd = (uint16_t)pci->read_pci_config(
+			ptd->bus, ptd->dev, ptd->func, PCI_command, 2);
+		if (cur_cmd != UINT16_MAX
+			&& (cur_cmd & (PCI_command_io | PCI_command_memory
+				| PCI_command_master)) != 0) {
+			pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+				PCI_command, 2,
+				(uint32_t)(cur_cmd & ~(PCI_command_io | PCI_command_memory
+					| PCI_command_master)));
+		}
+		for (uint8_t d = 4; d <= 9; d++) {
+			if (ptd->saved_pci_header[d] != UINT32_MAX) {
+				pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+					(uint8_t)(d * 4U), 4, ptd->saved_pci_header[d]);
+			}
+		}
+		if (ptd->saved_pci_header[3] != UINT32_MAX) {
+			pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+				0x0C, 2, ptd->saved_pci_header[3] & 0xFFFFU);
+		}
+		if (ptd->saved_pci_header[15] != UINT32_MAX) {
+			pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+				0x3C, 1, ptd->saved_pci_header[15] & 0xFFU);
+		}
+		if (ptd->saved_msi_valid) {
+			struct nvmm_s3_msi_write ops[5];
+			size_t n = nvmm_s3_build_msi_restore_ops(&ptd->saved_msi, ops, 5);
+			for (size_t k = 0; k < n; k++) {
+				pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+					ops[k].offset, ops[k].size, ops[k].value);
+			}
+		}
+		uint16_t cmd = (uint16_t)(ptd->saved_pci_header[1] & 0xFFFFU);
+		if (cmd != UINT16_MAX) {
+			pci->write_pci_config(ptd->bus, ptd->dev, ptd->func,
+				PCI_command, 2, cmd);
+		}
+		ptd->s3_saved = false;
+		ptd->saved_msi_valid = false;
+		dprintf("nvmm_vfio: restored S3 PCI state for %02x:%02x.%u\n",
+			ptd->bus, ptd->dev, ptd->func);
+	}
+	mutex_unlock(&pt->lock);
+	put_module(B_PCI_MODULE_NAME);
 }
 
 

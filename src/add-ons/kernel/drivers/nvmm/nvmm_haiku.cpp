@@ -1428,13 +1428,26 @@ nvmm_sleep_suspend(void* cookie, int32 state)
 {
 	(void)cookie;
 	(void)state;
-	if (nvmm_nmachines > 0) {
-		dprintf("nvmm: refusing S3 suspend while %u VM(s) active\n",
+	if (!nvmm_s3_begin_suspend()) {
+		dprintf("nvmm: refusing S3 suspend while %u unquiesced VM(s) active\n",
 			nvmm_nmachines);
 		return B_BUSY;
 	}
+	if (nvmm_pt_suspend_all() != 0) {
+		dprintf("nvmm: failed to suspend passthrough PCI devices\n");
+		nvmm_pt_resume_all(true);
+		nvmm_s3_end_suspend();
+		return B_BUSY;
+	}
 	nvmm_suspend();
-	nvmm_vtd_suspend();
+	if (nvmm_vtd_suspend() != 0) {
+		dprintf("nvmm: VT-d suspend failed; aborting S3 and keeping BME off\n");
+		bool vtd_ok = (nvmm_vtd_resume() == 0);
+		nvmm_resume();
+		nvmm_pt_resume_all(vtd_ok);
+		nvmm_s3_end_suspend();
+		return B_ERROR;
+	}
 	return B_OK;
 }
 
@@ -1443,9 +1456,11 @@ static status_t
 nvmm_sleep_resume(void* cookie)
 {
 	(void)cookie;
-	nvmm_vtd_resume();
+	bool vtd_ok = (nvmm_vtd_resume() == 0);
 	nvmm_resume();
-	return B_OK;
+	nvmm_pt_resume_all(vtd_ok);
+	nvmm_s3_end_suspend();
+	return vtd_ok ? B_OK : B_ERROR;
 }
 
 

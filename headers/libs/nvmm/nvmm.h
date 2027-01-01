@@ -105,6 +105,7 @@ int nvmm_capability(struct nvmm_capability *);
 int nvmm_machine_create(struct nvmm_machine *);
 int nvmm_machine_destroy(struct nvmm_machine *);
 int nvmm_machine_configure(struct nvmm_machine *, uint64_t, void *);
+int nvmm_machine_set_s3_state(struct nvmm_machine *, bool);
 
 int nvmm_vcpu_create(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_vcpu *);
 int nvmm_vcpu_destroy(struct nvmm_machine *, struct nvmm_vcpu *);

@@ -37,6 +37,7 @@ struct vtd_page_pool {
 struct vtd_unit {
 	bool present;
 	bool translation_enabled;
+	bool suspended_translation;
 	bool faulted;
 	uint16_t segment;
 	uint8_t flags;
@@ -678,12 +679,13 @@ nvmm_vtd_init(void)
 }
 
 
-extern "C" void
+extern "C" int
 nvmm_vtd_suspend(void)
 {
-	mutex_lock(&gVtdLock);
+	int rc = 0;
+	mutex_lock(&sVtdLock);
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
-		struct vtd_unit *u = &gVtdUnits[i];
+		struct vtd_unit *u = &sUnits[i];
 		if (!u->present || !u->translation_enabled)
 			continue;
 		(void)vtd_write_buffer_flush(u);
@@ -698,18 +700,21 @@ nvmm_vtd_suspend(void)
 		} else {
 			dprintf("nvmm_vtd: failed to disable TE on DRHD pa=%#"
 				B_PRIxPHYSADDR " before suspend\n", u->reg_pa);
+			rc = EIO;
 		}
 	}
-	mutex_unlock(&gVtdLock);
+	mutex_unlock(&sVtdLock);
+	return rc;
 }
 
 
-extern "C" void
+extern "C" int
 nvmm_vtd_resume(void)
 {
-	mutex_lock(&gVtdLock);
+	int rc = 0;
+	mutex_lock(&sVtdLock);
 	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
-		struct vtd_unit *u = &gVtdUnits[i];
+		struct vtd_unit *u = &sUnits[i];
 		if (!u->present || !u->suspended_translation)
 			continue;
 		u->suspended_translation = false;
@@ -722,9 +727,11 @@ nvmm_vtd_resume(void)
 		} else {
 			dprintf("nvmm_vtd: failed to resume DRHD pa=%#"
 				B_PRIxPHYSADDR ": err=%d\n", u->reg_pa, err);
+			rc = EIO;
 		}
 	}
-	mutex_unlock(&gVtdLock);
+	mutex_unlock(&sVtdLock);
+	return rc;
 }
 
 

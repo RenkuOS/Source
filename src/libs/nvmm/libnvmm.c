@@ -300,6 +300,25 @@ nvmm_machine_configure(struct nvmm_machine *mach, uint64_t op, void *conf)
 }
 
 int
+nvmm_machine_set_s3_state(struct nvmm_machine *mach, bool quiesced)
+{
+	struct nvmm_ioc_machine_s3_state args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	args.machid = mach->machid;
+	args.quiesced = quiesced ? 1U : 0U;
+	args.reserved = 0;
+
+	if (ioctl(nvmm_fd, NVMM_IOC_MACHINE_S3_STATE, &args) == -1)
+		return -1;
+
+	return 0;
+}
+
+int
 nvmm_vcpu_create(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
     struct nvmm_vcpu *vcpu)
 {
