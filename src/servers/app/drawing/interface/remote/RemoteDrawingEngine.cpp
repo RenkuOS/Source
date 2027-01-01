@@ -252,6 +252,8 @@ RemoteDrawingEngine::SetFont(const ServerFont& font)
 		return;
 
 	fState.SetFont(font);
+	DrawingEngine::SetFont(font);
+		// DrawStringDry() uses it
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
 	message.Start(RP_SET_FONT);
@@ -271,17 +273,22 @@ void
 RemoteDrawingEngine::SetTransform(const BAffineTransform& transform,
 	int32 xOffset, int32 yOffset)
 {
-	// TODO: take offset into account
+	fState.SetTransform(transform);
 
-	if (fState.Transform() == transform)
+	// The client only knows screen coordinates, while the transformation is
+	// relative to the view's origin.
+	BAffineTransform screenTransform = transform;
+	screenTransform.PreTranslateBy(-xOffset, -yOffset);
+	screenTransform.TranslateBy(xOffset, yOffset);
+	if (fScreenTransform == screenTransform)
 		return;
 
-	fState.SetTransform(transform);
+	fScreenTransform = screenTransform;
 
 	RemoteMessage message(NULL, fHWInterface->SendBuffer());
 	message.Start(RP_SET_TRANSFORM);
 	message.Add(fToken);
-	message.AddTransform(transform);
+	message.AddTransform(screenTransform);
 }
 
 
@@ -319,12 +326,22 @@ RemoteDrawingEngine::DrawBitmap(ServerBitmap* bitmap, const BRect& _bitmapRect,
 {
 	BRect bitmapRect = _bitmapRect;
 	BRect viewRect = _viewRect;
+
+	// Tiles are not scaled. Where the bitmap has to be repeated, it is sent as a
+	// whole, and the client does that.
+	bool repeat = false;
+	if ((options & B_TILE_BITMAP) != 0) {
+		bitmapRect.right = bitmapRect.left + viewRect.Width();
+		bitmapRect.bottom = bitmapRect.top + viewRect.Height();
+		repeat = !bitmap->Bounds().Contains(bitmapRect);
+	}
+
 	double xScale = (bitmapRect.Width() + 1) / (viewRect.Width() + 1);
 	double yScale = (bitmapRect.Height() + 1) / (viewRect.Height() + 1);
 
 	// constrain rect to passed bitmap bounds
 	// and transfer the changes to the viewRect with the right scale
-	BRect actualBitmapRect = bitmap->Bounds();
+	BRect actualBitmapRect = repeat ? bitmapRect : bitmap->Bounds();
 	if (bitmapRect.left < actualBitmapRect.left) {
 		float diff = actualBitmapRect.left - bitmapRect.left;
 		viewRect.left += diff / xScale;
@@ -353,9 +370,10 @@ RemoteDrawingEngine::DrawBitmap(ServerBitmap* bitmap, const BRect& _bitmapRect,
 	if (rectCount == 0)
 		return;
 
-	if (rectCount > 1 || (rectCount == 1 && clippedRegion.RectAt(0) != viewRect)
-		|| viewRect.Width() < bitmapRect.Width()
-		|| viewRect.Height() < bitmapRect.Height()) {
+	if (!repeat && (rectCount > 1
+			|| (rectCount == 1 && clippedRegion.RectAt(0) != viewRect)
+			|| viewRect.Width() < bitmapRect.Width()
+			|| viewRect.Height() < bitmapRect.Height())) {
 		UtilityBitmap** bitmaps;
 		if (_ExtractBitmapRegions(*bitmap, options, bitmapRect, viewRect,
 				xScale, yScale, clippedRegion, bitmaps) != B_OK) {
