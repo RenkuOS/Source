@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel busses random ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel busses random bcm2711_rng ] ;
+
+SimpleTest rng200_test : rng200_test.cpp ;

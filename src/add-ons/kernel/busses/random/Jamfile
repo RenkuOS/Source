@@ -1,5 +1,8 @@
 SubDir HAIKU_TOP src add-ons kernel busses random ;
 
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel busses random bcm2711_rng ;
+}
 SubInclude HAIKU_TOP src add-ons kernel busses random ccp ;
 SubInclude HAIKU_TOP src add-ons kernel busses random jh7110_trng ;
 SubInclude HAIKU_TOP src add-ons kernel busses random virtio ;
