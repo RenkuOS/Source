@@ -262,56 +262,28 @@ namespace agg
 						cover2 = last_cover;
 					}
 					
-					alpha1 = area1 ? calculate_alpha((cover 
-						<< (poly_subpixel_shift + 1)) - area1) : 0;
-					alpha2 = area2 ? calculate_alpha((cover2 
-						<< (poly_subpixel_shift + 1)) - area2) : 0;
-					alpha3 = area3 ? calculate_alpha((cover3 
-						<< (poly_subpixel_shift + 1)) - area3) : 0;
-					if(alpha1 || alpha2 || alpha3)
-					{
-						x += 3 - (x % 3);
-						if (area1 && !area2 && area3)
-						{
-							alpha2 = calculate_alpha(cover
-								<< (poly_subpixel_shift + 1));
-						}
-						else if (num_cells && cur_cell->x >= x)
-						{
-							if (area1 && !area2)
-							{
-								alpha2 = calculate_alpha(cover
-									<< (poly_subpixel_shift + 1));
-								alpha3 = alpha2;
-							}
-							if (area2 && !area3)
-							{
-								alpha3 = calculate_alpha(cover2
-									<< (poly_subpixel_shift + 1));
-							}
-						}
-						if (!area1)
-						{
-							if (area2)
-							{
-								alpha1 = calculate_alpha(cover
-									<< (poly_subpixel_shift + 1));
-							}
-							else if (area3)
-							{
-								alpha2 = calculate_alpha(cover
-									<< (poly_subpixel_shift + 1));
-								alpha1 = alpha2;
-							}
-						}
+					// A third without any area isn't always an empty one: the
+					// edge may run along its left side, or there is none and the
+					// third is covered as a whole.
+					alpha1 = calculate_alpha((cover
+						<< (poly_subpixel_shift + 1)) - area1);
+					alpha2 = calculate_alpha((cover2
+						<< (poly_subpixel_shift + 1)) - area2);
+					alpha3 = calculate_alpha((cover3
+						<< (poly_subpixel_shift + 1)) - area3);
+					x += 3 - (x % 3);
+					// Evenly covered pixels don't need a cover for each third.
+					if (alpha1 != alpha2 || alpha2 != alpha3)
 						sl.add_cell(x / 3 - 1, alpha1, alpha2, alpha3);
-					}
+					else if (alpha1)
+						sl.add_span(x / 3 - 1, 1, alpha1);
 					
 					if (num_cells && cur_cell->x - x >= 3)
 					{
 						alpha1 = calculate_alpha(cover3
 							<< (poly_subpixel_shift + 1));
-						sl.add_span(x / 3, cur_cell->x / 3 - x / 3, alpha1);
+						if (alpha1)
+							sl.add_span(x / 3, cur_cell->x / 3 - x / 3, alpha1);
 					}
 				}
 		
