@@ -199,11 +199,23 @@ RemoteHWInterface::RemoveCallback(uint32 token)
 }
 
 
-callback_info*
+/*!	Returns NULL if the callback was removed. Otherwise, it isn't removed as long
+	as the caller holds the CallbackLocker().
+*/
+void*
+RemoteHWInterface::CallbackCookie(uint32 token)
+{
+	callback_info* info = fCallbacks.BinarySearchByKey(token, &_CallbackCompare);
+	return info != NULL ? info->cookie : NULL;
+}
+
+
+RemoteHWInterface::CallbackFunction
 RemoteHWInterface::_FindCallback(uint32 token)
 {
 	BAutolock lock(fCallbackLocker);
-	return fCallbacks.BinarySearchByKey(token, &_CallbackCompare);
+	callback_info* info = fCallbacks.BinarySearchByKey(token, &_CallbackCompare);
+	return info != NULL ? info->callback : NULL;
 }
 
 
@@ -317,8 +329,8 @@ RemoteHWInterface::_EventThread()
 			{
 				uint32 token;
 				if (message.Read(token) == B_OK) {
-					callback_info* info = _FindCallback(token);
-					if (info != NULL && info->callback(info->cookie, message))
+					CallbackFunction callback = _FindCallback(token);
+					if (callback != NULL && callback(this, token, message))
 						break;
 				}
 

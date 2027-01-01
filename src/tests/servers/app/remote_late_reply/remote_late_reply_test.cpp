@@ -14,6 +14,8 @@
 	client gives another one for each string, and is too late once. Without the
 	fix, all strings that follow get the position of the string before them.
 
+	A client may also stop in the middle of a reply, until the window is closed.
+
 	With --vm, the client also sends the wrong kind of reply when the screen is
 	read. Without the fix, app_server then uses a deleted bitmap: use this only
 	where it may crash.
@@ -58,6 +60,7 @@ static const sem_id sReplied = create_sem(0, "replied");
 static volatile bigtime_t sDelay;
 static volatile int32 sStrings;
 static volatile int32 sReads;
+static volatile bool sStall;
 static bool sFailed;
 
 
@@ -149,6 +152,7 @@ client(void*)
 		snooze(50000);
 	const uint8 init[] = { RP_INIT_CONNECTION, 0, kHeaderSize, 0, 0, 0 };
 	endpoint.Send(init, sizeof(init));
+	bool stalled = false;
 
 	while (true) {
 		uint16 code;
@@ -163,6 +167,25 @@ client(void*)
 
 		if (code == RP_DRAW_STRING) {
 			sStrings++;
+			if (stalled) {
+				// The rest of the reply to a window that is closed by now.
+				const BPoint position(kWindowPosition + BPoint(777, 20));
+				endpoint.Send(&position, sizeof(position));
+				snooze(100000);
+				stalled = false;
+			} else if (sStall) {
+				const uint16 resultCode = RP_DRAW_STRING_RESULT;
+				const uint32 resultSize = kHeaderSize + sizeof(uint32)
+					+ sizeof(BPoint);
+				endpoint.Send(&resultCode, sizeof(resultCode));
+				endpoint.Send(&resultSize, sizeof(resultSize));
+				endpoint.Send(data, sizeof(uint32));
+				stalled = true;
+				sStall = false;
+				free(data);
+				release_sem(sReplied);
+				continue;
+			}
 			snooze(sDelay);
 			reply_position(endpoint, data);
 			release_sem(sReplied);
@@ -186,6 +209,19 @@ draw()
 	const float x = sView->PenLocation().x;
 	sWindow->Unlock();
 	return x;
+}
+
+
+//!	Opens a window without a title, which would also be drawn as a string.
+static void
+open_window()
+{
+	sWindow = new BWindow(BRect(0, 0, 199, 39).OffsetByCopy(kWindowPosition),
+		"remote late reply", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
+		B_AVOID_FOCUS);
+	sView = new BView(sWindow->Bounds(), "canvas", B_FOLLOW_NONE, B_WILL_DRAW);
+	sWindow->AddChild(sView);
+	sWindow->Show();
 }
 
 
@@ -234,13 +270,7 @@ main(int argc, char** argv)
 		finish(kCannotRun, "cannot open a remote desktop");
 	sServer = BPrivate::AppServerLink().TargetTeam();
 
-	// A title would also be drawn as a string.
-	sWindow = new BWindow(BRect(0, 0, 199, 39).OffsetByCopy(kWindowPosition),
-		"remote late reply", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
-		B_AVOID_FOCUS);
-	sView = new BView(sWindow->Bounds(), "canvas", B_FOLLOW_NONE, B_WILL_DRAW);
-	sWindow->AddChild(sView);
-	sWindow->Show();
+	open_window();
 
 	// The window may not be visible at first.
 	for (int32 i = 0; i < 20 && sStrings == 0; i++) {
@@ -261,6 +291,18 @@ main(int argc, char** argv)
 
 	check_string("the next string");
 	check_string("the one after it");
+
+	for (int32 i = 0; i < 8; i++) {
+		sStall = true;
+		draw();
+		acquire_sem(sReplied);
+		sWindow->Lock();
+		sWindow->Quit();
+		open_window();
+		snooze(300000);
+			// until the window is drawn, and the old one is deleted
+		check_string("a new window, after half a reply to a closed one");
+	}
 
 	if (argc > 1 && strcmp(argv[1], "--vm") == 0) {
 		check_read("reading the screen");

@@ -155,9 +155,11 @@ private:
 			status_t			_AddCallback();
 			status_t			_SendRequest(RemoteMessage& message,
 									int32 resultCode, bigtime_t timeout);
-			bool				_AcceptResult(int32 code);
+	static	RemoteDrawingEngine* _AcceptResult(RemoteHWInterface* interface,
+									uint32 token, int32 code);
 
-	static	bool				_DrawingEngineResult(void* cookie,
+	static	bool				_DrawingEngineResult(
+									RemoteHWInterface* interface, uint32 token,
 									RemoteMessage& message);
 
 			BRect				_BuildBounds(BPoint* points, int32 pointCount);

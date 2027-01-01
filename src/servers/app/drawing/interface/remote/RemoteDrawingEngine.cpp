@@ -13,6 +13,7 @@
 #include "DrawState.h"
 #include "ServerTokenSpace.h"
 
+#include <Autolock.h>
 #include <Bitmap.h>
 #include <utf8_functions.h>
 
@@ -1038,20 +1039,30 @@ RemoteDrawingEngine::_SendRequest(RemoteMessage& message, int32 resultCode,
 }
 
 
-/*!	Returns whether a request waits for this kind of reply. The caller then has
-	to store the result, and to release the semaphore.
+/*!	Returns the engine if a request waits for this kind of reply. The caller then
+	has to store the result, and to release the semaphore. The engine waits for
+	that, so it isn't deleted before. Otherwise it may be deleted at any time.
 */
-bool
-RemoteDrawingEngine::_AcceptResult(int32 code)
+RemoteDrawingEngine*
+RemoteDrawingEngine::_AcceptResult(RemoteHWInterface* interface, uint32 token,
+	int32 code)
 {
-	return atomic_test_and_set(&fExpectedResult, 0, code) == code;
+	BAutolock locker(interface->CallbackLocker());
+	RemoteDrawingEngine* engine
+		= (RemoteDrawingEngine*)interface->CallbackCookie(token);
+	if (engine == NULL
+		|| atomic_test_and_set(&engine->fExpectedResult, 0, code) != code)
+		return NULL;
+
+	return engine;
 }
 
 
 bool
-RemoteDrawingEngine::_DrawingEngineResult(void* cookie, RemoteMessage& message)
+RemoteDrawingEngine::_DrawingEngineResult(RemoteHWInterface* interface,
+	uint32 token, RemoteMessage& message)
 {
-	RemoteDrawingEngine* engine = (RemoteDrawingEngine*)cookie;
+	RemoteDrawingEngine* engine;
 
 	switch (message.Code()) {
 		case RP_DRAW_STRING_RESULT:
@@ -1064,7 +1075,8 @@ RemoteDrawingEngine::_DrawingEngineResult(void* cookie, RemoteMessage& message)
 				return false;
 			}
 
-			if (!engine->_AcceptResult(message.Code()))
+			engine = _AcceptResult(interface, token, message.Code());
+			if (engine == NULL)
 				return true;
 
 			engine->fDrawStringResult = position;
@@ -1081,7 +1093,8 @@ RemoteDrawingEngine::_DrawingEngineResult(void* cookie, RemoteMessage& message)
 				return false;
 			}
 
-			if (!engine->_AcceptResult(message.Code()))
+			engine = _AcceptResult(interface, token, message.Code());
+			if (engine == NULL)
 				return true;
 
 			engine->fStringWidthResult = width;
@@ -1098,7 +1111,8 @@ RemoteDrawingEngine::_DrawingEngineResult(void* cookie, RemoteMessage& message)
 				return false;
 			}
 
-			if (!engine->_AcceptResult(message.Code())) {
+			engine = _AcceptResult(interface, token, message.Code());
+			if (engine == NULL) {
 				delete bitmap;
 				return true;
 			}
