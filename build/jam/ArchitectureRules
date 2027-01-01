@@ -26,6 +26,13 @@ rule ArchitectureSetup architecture
 		# applications. (Linux does the same.)
 		ccBaseFlags += -fno-delete-null-pointer-checks ;
 
+		if $(HAIKU_CC_SUPPORTS_TRIVIAL_AUTO_VAR_INIT_$(architecture)) = 1 {
+			# Zero-initialize automatic stack variables and struct padding to
+			# prevent uninitialized stack disclosures and uninitialized pointer
+			# dereferences across kernel and userspace.
+			ccBaseFlags += -ftrivial-auto-var-init=zero ;
+		}
+
 		if $(architecture) = x86 {
 			# disable some builtins that are incompatible with our definitions
 			ccBaseFlags += -fno-builtin-fork -fno-builtin-vfork ;
