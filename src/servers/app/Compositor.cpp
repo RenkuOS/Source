@@ -12,6 +12,8 @@
 
 #include <Autolock.h>
 #include <ByteOrder.h>
+#include <WindowPrivate.h>
+#include <WindowTransformSolver.h>
 
 #include "Desktop.h"
 #include "HWInterface.h"
@@ -122,6 +124,26 @@ struct Compositor::Wobble {
 };
 
 
+struct Compositor::Transform {
+	Window*		window;
+	team_id		ownerTeam;
+	BRect		startFrame, currentFrame, targetFrame;
+	uint8		startAlpha, currentAlpha, targetAlpha;
+	int32		zOrder;
+	bigtime_t	startTime, durationUs;
+	bool		clearing;
+	BRegion		area;
+};
+
+
+static inline BRegion
+_TransformBoundsRegion(const BRect& frame)
+{
+	return BRegion(BRect(floorf(frame.left), floorf(frame.top),
+		ceilf(frame.right), ceilf(frame.bottom)));
+}
+
+
 // Glass takes in what is behind it up to this many pixels away.
 static const int32 kBlurReach = GlassBlur::kReach;
 
@@ -201,6 +223,8 @@ Compositor::~Compositor()
 		delete fLayers[i];
 	for (size_t i = 0; i < fWobbles.size(); i++)
 		delete fWobbles[i];
+	for (size_t i = 0; i < fTransforms.size(); i++)
+		delete fTransforms[i];
 }
 
 
@@ -252,6 +276,10 @@ Compositor::ScreenTaken()
 	{
 		// _Composite() looks at the owner of the screen with this held.
 		BAutolock _(fLock);
+		BAutolock wobbleLocker(fWobbleLock);
+		for (size_t i = 0; i < fTransforms.size(); i++)
+			delete fTransforms[i];
+		fTransforms.clear();
 	}
 
 	// The application draws to the first page.
@@ -298,6 +326,8 @@ Compositor::_Run()
 			bool wobbling = false;
 			if (fDesktop->LockSingleWindow()) {
 				wobbling = _StepWobbles();
+				if (_StepTransforms())
+					wobbling = true;
 				_CompositeDamage();
 				fDesktop->UnlockSingleWindow();
 			}
@@ -329,6 +359,8 @@ Compositor::_Run()
 		bool wobbling = false;
 		if (fDesktop->LockSingleWindow()) {
 			wobbling = _StepWobbles();
+			if (_StepTransforms())
+				wobbling = true;
 			_CompositeDamage(&present);
 			fDesktop->UnlockSingleWindow();
 		}
@@ -556,12 +588,26 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	BAutolock wobbleLocker(fWobbleLock);
 
+	// Remap live window updates inside untransformed window bounds into their
+	// transformed screen regions so zoomed windows stay live at 60 FPS.
+	int32 workspace = fDesktop->CurrentWorkspace();
+	BRegion effectiveDamage(damage);
+	if (!fTransforms.empty()) {
+		for (size_t i = 0; i < fTransforms.size(); i++) {
+			Transform* tf = fTransforms[i];
+			if (tf->window != NULL && !tf->window->IsHidden()
+				&& tf->window->InWorkspace(workspace)
+				&& damage.Intersects(tf->window->Shape().Bounds()))
+				effectiveDamage.Include(&tf->area);
+		}
+	}
+
 	// Glass needs more of what is behind it to be drawn again than what
 	// changes. What doesn't change is put back afterwards.
 	BRegion changed;
 	BRegion remaining;
 	BRegion glassReach;
-	_GetGlassDamage(damage, changed, remaining, glassReach);
+	_GetGlassDamage(effectiveDamage, changed, remaining, glassReach);
 	BRegion bounds((BRect)target->Bounds());
 	changed.IntersectWith(&bounds);
 	remaining.IntersectWith(&bounds);
@@ -580,7 +626,6 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	// Going from the front to the back, find out which part of which window
 	// can be seen.
 	WindowList& windows = fDesktop->CurrentWindows();
-	int32 workspace = fDesktop->CurrentWorkspace();
 	size_t layerCount = 0;
 	size_t glassIndex = 0;
 
@@ -610,12 +655,45 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		layer->window = wobble->window;
 		layer->alpha = 255;
 		layer->wobble = wobble;
+		layer->transform = NULL;
 		layerCount++;
 	}
 
-	for (Window* window = windows.LastWindow();
+	// When transforms are active, traverse front-to-back as: floating/overlay
+	// windows, transformed windows sorted by zOrder descending, then rest.
+	std::vector<Window*> orderedWindows;
+	if (!fTransforms.empty()) {
+		std::vector<Transform*> tfList;
+		std::vector<Window*> below;
+		for (Window* w = windows.LastWindow(); w != NULL;
+				w = w->PreviousWindow(workspace)) {
+			if (w->IsHidden() || !w->IsBufferReady()
+				|| w->TopLayerStackWindow() != w)
+				continue;
+			if (Transform* tf = _TransformFor(w)) {
+				size_t p = tfList.size();
+				tfList.push_back(tf);
+				for (; p > 0 && tfList[p - 1]->zOrder < tf->zOrder; p--)
+					tfList[p] = tfList[p - 1];
+				tfList[p] = tf;
+			} else if (w->Feel() != B_NORMAL_WINDOW_FEEL
+				&& w->Feel() != kDesktopWindowFeel)
+				orderedWindows.push_back(w);
+			else
+				below.push_back(w);
+		}
+		for (size_t i = 0; i < tfList.size(); i++)
+			orderedWindows.push_back(tfList[i]->window);
+		orderedWindows.insert(orderedWindows.end(), below.begin(), below.end());
+	}
+
+	size_t orderedIndex = 0;
+	for (Window* window = fTransforms.empty() ? windows.LastWindow()
+			: (orderedWindows.empty() ? NULL : orderedWindows[0]);
 			window != NULL && remaining.CountRects() > 0;
-			window = window->PreviousWindow(workspace)) {
+			window = fTransforms.empty() ? window->PreviousWindow(workspace)
+				: (++orderedIndex < orderedWindows.size()
+					? orderedWindows[orderedIndex] : NULL)) {
 		if (window->IsHidden() || !window->IsBufferReady())
 			continue;
 
@@ -625,14 +703,16 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			continue;
 
 		const WindowShape& shape = window->Shape();
-		Wobble* wobble = _WobbleFor(window);
+		Transform* transform = _TransformFor(window);
+		Wobble* wobble = transform == NULL ? _WobbleFor(window) : NULL;
 		// A restored window is drawn once it pours out of the point.
 		if (wobble != NULL && wobble->isLamp && !wobble->ready)
 			continue;
 		if (wobble != NULL && (!wobble->ready || wobble->flat))
 			wobble = NULL;
 
-		BRect bounds = shape.Bounds();
+		BRect bounds = transform != NULL
+			? transform->area.Frame() : shape.Bounds();
 		if (wobble != NULL)
 			bounds = bounds | wobble->bounds;
 		if (!remaining.Intersects(bounds))
@@ -645,7 +725,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		// screen didn't show this window, and nothing is kept. A wobbling
 		// window isn't where its shape is, so what the screen shows there
 		// isn't kept either.
-		if (wobble == NULL && window->CompositeAlpha() == 255
+		if (wobble == NULL && transform == NULL
+			&& window->CompositeAlpha() == 255
 			&& !window->IsTransparent()) {
 			// Built for the retrace, a window drawing in step with it would
 			// be held in every frame; it is shown after a few.
@@ -675,14 +756,17 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		Layer* layer = fLayers[layerCount];
 		layer->region = remaining;
 		layer->shadow.MakeEmpty();
+		layer->transform = transform;
 
-		if (wobble != NULL) {
+		if (transform != NULL) {
+			layer->region.IntersectWith(&transform->area);
+		} else if (wobble != NULL) {
 			// It is drawn along the springs, with its shadow.
 			layer->region.IntersectWith(&wobble->area);
 		} else
 			layer->region.IntersectWith(&window->CompositeRegion());
 
-		if (wobble == NULL && shape.HasShadow()
+		if (wobble == NULL && transform == NULL && shape.HasShadow()
 			&& remaining.Intersects(shape.ShadowFrame())) {
 			layer->shadow = remaining;
 			BRegion shadowFrame(shape.ShadowFrame());
@@ -696,15 +780,18 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		}
 
 		layer->window = window;
-		layer->alpha = window->CompositeAlpha();
+		layer->alpha = transform != NULL
+			? transform->currentAlpha : window->CompositeAlpha();
 		layer->wobble = wobble;
 		layer->tintAlpha = (uint32)fGlassOpacity * 255 / 100
 			* layer->alpha / 255;
 		layer->glass.MakeEmpty();
 		layer->tinted.MakeEmpty();
-		// A wobbling window isn't where its outline is: it has no glass.
-		if (wobble == NULL) {
-			const GlassWindow* glass = _GlassFor(window, glassIndex);
+		if (transform == NULL && wobble == NULL) {
+			// A wobbling or transformed window isn't where its outline is.
+			size_t unorderedGlass = 0;
+			const GlassWindow* glass = _GlassFor(window,
+				fTransforms.empty() ? glassIndex : unorderedGlass);
 			if (glass != NULL) {
 				layer->glass = glass->glass;
 				layer->tinted = glass->tinted;
@@ -715,7 +802,7 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		// Only what hides everything behind it ends the search here. Within
 		// the reach of glass, what is behind is drawn all the same: the glass
 		// is blurred from it before the window covers it again.
-		if (layer->alpha == 255 && wobble == NULL) {
+		if (layer->alpha == 255 && wobble == NULL && transform == NULL) {
 			BRegion opaque(shape.OpaqueRegion());
 			if (window->IsTransparent())
 				opaque.Exclude(&window->TransparentRegion());
@@ -734,6 +821,23 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 		layer->edge.MakeEmpty();
 		if (layer->wobble != NULL)
 			continue;
+		if (layer->transform != NULL) {
+			const WindowShape& shape = layer->window->Shape();
+			layer->opaque = shape.OpaqueRegion();
+			if (layer->window->IsTransparent()) {
+				layer->clear = shape.OpaqueRegion();
+				layer->clear.IntersectWith(&layer->window->TransparentRegion());
+				layer->opaque.Exclude(&layer->clear);
+			}
+			layer->edge = shape.EdgeRegion();
+			const std::vector<WindowShape::Corner>& corners = shape.Corners();
+			for (size_t c = 0; c < corners.size(); c++)
+				WindowShape::CoverageFor(corners[c].radius);
+			BRegion full(shape.OpaqueRegion());
+			full.Include(&layer->edge);
+			layer->transformSrcBounds = full.Frame();
+			continue;
+		}
 
 		layer->glass.IntersectWith(&layer->region);
 		layer->tinted.IntersectWith(&layer->region);
@@ -899,6 +1003,12 @@ Compositor::_DrawBand(const BRect& band, std::vector<uint8>& shadowColumns)
 		Window* window = layer->window;
 
 		part = clip;
+		if (layer->transform != NULL) {
+			part.IntersectWith(&layer->region);
+			if (part.CountRects() > 0)
+				_DrawTransformed(target, layer, part);
+			continue;
+		}
 		if (layer->wobble != NULL) {
 			part.IntersectWith(&layer->region);
 			if (part.CountRects() > 0) {
@@ -1046,6 +1156,25 @@ Compositor::SceneChanged()
 		}
 	}
 
+	{
+		BAutolock _(fWobbleLock);
+		for (size_t i = 0; i < fTransforms.size(); i++) {
+			Window* w = fTransforms[i]->window;
+			bool dirty = w != NULL
+				&& (w->IsHidden() || !w->InWorkspace(workspace));
+			for (size_t k = 0; w != NULL && !dirty && k < fScene.size(); k++)
+				dirty = fScene[k].window == w && !stillThere[k];
+			for (size_t k = 0; w != NULL && !dirty && k < scene.size(); k++) {
+				dirty = scene[k].window == w && (previousIndex[k] < 0
+					|| fScene[previousIndex[k]].frame != scene[k].frame);
+			}
+			if (dirty) {
+				damage.Include(&fTransforms[i]->area);
+				moved.Include(&fTransforms[i]->area);
+			}
+		}
+	}
+
 	fScene.swap(scene);
 
 	{
@@ -1155,6 +1284,8 @@ Compositor::_GetGlassDamage(const BRegion& damage, BRegion& changed,
 		// A wobbling window has no glass, and hides nothing where its
 		// outline is. A restored window isn't drawn until it pours out of
 		// the point.
+		if (_TransformFor(window) != NULL)
+			continue;
 		const Wobble* wobble = _WobbleFor(window);
 		if (wobble != NULL && ((wobble->ready && !wobble->flat)
 				|| (wobble->isLamp && !wobble->ready))) {
@@ -2751,6 +2882,338 @@ Compositor::_FillTriangle(RenderingBuffer* target, const Wobble* wobble,
 				dst[0] = (srcBlue * cover + dst[0] * inverse + 127) / 255;
 				dst[1] = (srcGreen * cover + dst[1] * inverse + 127) / 255;
 				dst[2] = (srcRed * cover + dst[2] * inverse + 127) / 255;
+			}
+		}
+	}
+}
+
+
+static BRect
+native_transform_frame(Window* window)
+{
+	BRect frame = window->Shape().Bounds();
+	return frame.IsValid() ? frame : window->Frame();
+}
+
+
+void
+Compositor::_EraseTransform(size_t index, BRegion& damage, bool includeNative)
+{
+	Transform* tf = fTransforms[index];
+	damage.Include(&tf->area);
+	if (includeNative && tf->window != NULL)
+		damage.Include(native_transform_frame(tf->window));
+	delete tf;
+	fTransforms.erase(fTransforms.begin() + index);
+}
+
+
+void
+Compositor::_RetargetTransform(Transform* tf, const BRect& targetFrame,
+	uint8 targetAlpha, bigtime_t now, bigtime_t durationUs, bool clearing,
+	BRegion& damage)
+{
+	damage.Include(&tf->area);
+	tf->startFrame = tf->currentFrame;
+	tf->targetFrame = targetFrame;
+	tf->startAlpha = tf->currentAlpha;
+	tf->targetAlpha = targetAlpha;
+	tf->startTime = now;
+	tf->durationUs = durationUs;
+	tf->clearing = clearing;
+	if (durationUs <= 0) {
+		tf->currentFrame = targetFrame;
+		tf->currentAlpha = targetAlpha;
+		tf->area = _TransformBoundsRegion(targetFrame);
+		damage.Include(&tf->area);
+	}
+}
+
+
+void
+Compositor::_DamageMoved(const BRegion& damage)
+{
+	if (damage.CountRects() == 0)
+		return;
+	{
+		BAutolock _(fDamageLock);
+		fMoved.Include(&damage);
+	}
+	Composite(damage);
+}
+
+
+void
+Compositor::SetWindowTransforms(team_id ownerTeam,
+	const TransformInput* inputs, int32 count, uint32 durationMs)
+{
+	const bigtime_t now = system_time();
+	const bigtime_t durationUs = (bigtime_t)durationMs * 1000LL;
+	BRegion damage;
+
+	{
+		BAutolock _(fWobbleLock);
+
+		// Single active session owner: a non-empty update from a new team
+		// releases stale transforms from any previous team (anti-squatting).
+		for (size_t i = 0; i < fTransforms.size();) {
+			Transform* tf = fTransforms[i];
+			if (tf->ownerTeam != ownerTeam) {
+				if (count > 0)
+					_EraseTransform(i, damage, true);
+				else
+					i++;
+				continue;
+			}
+
+			const TransformInput* match = NULL;
+			for (int32 j = 0; j < count && match == NULL; j++) {
+				if (inputs[j].window == tf->window)
+					match = &inputs[j];
+			}
+
+			if (match != NULL) {
+				tf->zOrder = match->zOrder;
+				_RetargetTransform(tf, match->targetFrame, match->alpha, now,
+					durationUs, false, damage);
+				i++;
+			} else if (durationUs > 0 && tf->window != NULL
+				&& BPrivate::ValidateWindowTransformTarget(
+					native_transform_frame(tf->window))) {
+				_RetargetTransform(tf, native_transform_frame(tf->window),
+					tf->window->CompositeAlpha(), now, durationUs, true,
+					damage);
+				i++;
+			} else
+				_EraseTransform(i, damage, true);
+		}
+
+		for (int32 j = 0; j < count; j++) {
+			Window* window = inputs[j].window;
+			if (window == NULL || _TransformFor(window) != NULL)
+				continue;
+			if (fTransforms.size() >= (size_t)BPrivate::kMaxWindowTransforms) {
+				for (size_t k = 0; k < fTransforms.size(); k++) {
+					if (fTransforms[k]->clearing) {
+						_EraseTransform(k, damage, true);
+						break;
+					}
+				}
+				if (fTransforms.size()
+					>= (size_t)BPrivate::kMaxWindowTransforms)
+					break;
+			}
+			Transform* tf = new(std::nothrow) Transform;
+			if (tf == NULL)
+				break;
+			BRect nativeFrame = native_transform_frame(window);
+			bool valid = BPrivate::ValidateWindowTransformTarget(nativeFrame);
+			tf->window = window;
+			tf->ownerTeam = ownerTeam;
+			tf->zOrder = inputs[j].zOrder;
+			tf->currentFrame = valid ? nativeFrame : inputs[j].targetFrame;
+			tf->currentAlpha = window->CompositeAlpha();
+			tf->area = _TransformBoundsRegion(tf->currentFrame);
+			_RetargetTransform(tf, inputs[j].targetFrame, inputs[j].alpha, now,
+				valid ? durationUs : 0, false, damage);
+			if (valid)
+				damage.Include(nativeFrame);
+			fTransforms.push_back(tf);
+		}
+	}
+
+	_DamageMoved(damage);
+	if (durationUs > 0)
+		_ScheduleFrame();
+}
+
+
+void
+Compositor::ForgetWindowTransform(Window* window)
+{
+	BRegion damage;
+	{
+		BAutolock _(fWobbleLock);
+		for (size_t i = 0; i < fTransforms.size(); i++) {
+			if (fTransforms[i]->window == window) {
+				_EraseTransform(i, damage, true);
+				break;
+			}
+		}
+	}
+	_DamageMoved(damage);
+}
+
+
+Compositor::Transform*
+Compositor::_TransformFor(const Window* window) const
+{
+	for (size_t i = 0; i < fTransforms.size(); i++) {
+		if (fTransforms[i]->window == window)
+			return fTransforms[i];
+	}
+	return NULL;
+}
+
+
+bool
+Compositor::_StepTransforms()
+{
+	const bigtime_t now = system_time();
+	BRegion damage;
+	bool anyAnimating = false;
+
+	{
+		BAutolock _(fWobbleLock);
+		if (fTransforms.empty())
+			return false;
+
+		for (size_t i = 0; i < fTransforms.size();) {
+			Transform* tf = fTransforms[i];
+			float t = BPrivate::EaseOutCubicProgress(now, tf->startTime,
+				tf->durationUs);
+			BRect nextFrame = BPrivate::InterpolateTransformRect(tf->startFrame,
+				tf->targetFrame, t);
+			uint8 nextAlpha = BPrivate::InterpolateTransformAlpha(
+				tf->startAlpha, tf->targetAlpha, t);
+			if (nextFrame != tf->currentFrame
+				|| nextAlpha != tf->currentAlpha) {
+				damage.Include(&tf->area);
+				tf->currentFrame = nextFrame;
+				tf->currentAlpha = nextAlpha;
+				tf->area = _TransformBoundsRegion(tf->currentFrame);
+				damage.Include(&tf->area);
+			}
+			if (t >= 1.0f && tf->clearing) {
+				_EraseTransform(i, damage, true);
+				continue;
+			}
+			anyAnimating |= (t < 1.0f);
+			i++;
+		}
+	}
+
+	_DamageMoved(damage);
+	return anyAnimating;
+}
+
+
+void
+Compositor::_DrawTransformed(RenderingBuffer* target, const Layer* layer,
+	const BRegion& region) const
+{
+	Window* window = layer->window;
+	const Transform* tf = layer->transform;
+	if (window == NULL || tf == NULL || window->BufferInterface() == NULL)
+		return;
+
+	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
+	if (buffer.InitCheck() != B_OK)
+		return;
+
+	const BRect srcFull = layer->transformSrcBounds & buffer.Frame();
+	const BRect dstFrame = tf->currentFrame;
+	if (!BPrivate::ValidateWindowTransformTarget(srcFull)
+		|| !BPrivate::ValidateWindowTransformTarget(dstFrame)) {
+		return;
+	}
+
+	const int32 srcX0 = (int32)srcFull.left;
+	const int32 srcY0 = (int32)srcFull.top;
+	const int32 srcW = srcFull.IntegerWidth() + 1;
+	const int32 srcH = srcFull.IntegerHeight() + 1;
+	const int32 dstX0 = (int32)floorf(dstFrame.left + 0.5f);
+	const int32 dstY0 = (int32)floorf(dstFrame.top + 0.5f);
+	const int32 dstX1 = (int32)floorf(dstFrame.right + 0.5f);
+	const int32 dstY1 = (int32)floorf(dstFrame.bottom + 0.5f);
+	const int32 dstW = dstX1 - dstX0 + 1;
+	const int32 dstH = dstY1 - dstY0 + 1;
+	if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0)
+		return;
+
+	uint8* dstBits = (uint8*)target->Bits();
+	const size_t dstBpr = target->BytesPerRow();
+	const bool isTrans = window->IsTransparent();
+	const std::vector<WindowShape::Corner>& corners = window->Shape().Corners();
+	for (int32 c = 0; c < region.CountRects(); c++) {
+		clipping_rect clip = region.RectAtInt(c);
+		clip.left = max_c(clip.left, dstX0);
+		clip.top = max_c(clip.top, dstY0);
+		clip.right = min_c(clip.right, dstX1);
+		clip.bottom = min_c(clip.bottom, dstY1);
+		if (clip.left > clip.right || clip.top > clip.bottom)
+			continue;
+
+		for (int32 y = clip.top; y <= clip.bottom; y++) {
+			int32 y0 = 0;
+			int32 y1 = 0;
+			uint32 fy = 0;
+			BPrivate::ComputeScaledSourceRow(y, dstY0, dstH, srcH, y0, y1, fy);
+			const int32 srcAbsY = srcY0 + y0;
+			const int32 srcAbsY1 = srcY0 + y1;
+			const uint32* row0 = (const uint32*)buffer.PixelAt(srcX0, srcAbsY);
+			const uint32* row1 = (const uint32*)buffer.PixelAt(srcX0, srcAbsY1);
+			uint32* dstLine = (uint32*)(dstBits + (size_t)y * dstBpr);
+
+			for (int32 pass = 0; pass < 3; pass++) {
+				const BRegion& reg = pass == 0 ? layer->opaque
+					: (pass == 1 ? layer->clear : layer->edge);
+				for (int32 r = 0; r < reg.CountRects(); r++) {
+					clipping_rect sr = reg.RectAtInt(r);
+					if (srcAbsY < sr.top || srcAbsY > sr.bottom)
+						continue;
+					int32 srL = max_c(sr.left, srcX0);
+					int32 srR = min_c(sr.right, srcX0 + srcW - 1);
+					int32 spL = max_c(clip.left, dstX0
+						+ (int32)(((int64)(srL - srcX0) * dstW) / srcW));
+					int32 spR = min_c(clip.right, dstX0 - 1
+						+ (int32)(((int64)(srR - srcX0 + 1) * dstW) / srcW));
+					if (srL > srR || spL > spR)
+						continue;
+					if (pass < 2) {
+						bool y1Ok = srcAbsY1 <= sr.bottom;
+						BPrivate::ScaleWindowRowBgra32(dstLine + spL, spL, spR,
+							dstX0, dstW, row0, y1Ok ? row1 : row0, srcW,
+							y1Ok ? fy : 0, layer->alpha, pass == 1, srL - srcX0,
+							srR - srcX0);
+						continue;
+					}
+					for (size_t k = 0; k < corners.size(); k++) {
+						const WindowShape::Corner& cn = corners[k];
+						if (!cn.frame.Contains(BPoint(srL, srcAbsY)))
+							continue;
+						const uint8* cm = WindowShape::CoverageFor(cn.radius);
+						if (cm == NULL)
+							break;
+						int32 row = srcAbsY - (int32)cn.frame.top;
+						if (cn.kind == WindowShape::LEFT_BOTTOM
+							|| cn.kind == WindowShape::RIGHT_BOTTOM)
+							row = cn.radius - 1 - row;
+						row = max_c(0, min_c(row, cn.radius - 1));
+						for (int32 x = spL; x <= spR; x++) {
+							int32 sx = max_c(srL, min_c(srcX0
+								+ (int32)((((int64)(x - dstX0) * 2 + 1) * srcW)
+									/ (2 * (int64)dstW)), srR));
+							int32 col = sx - (int32)cn.frame.left;
+							if (cn.kind == WindowShape::RIGHT_TOP
+								|| cn.kind == WindowShape::RIGHT_BOTTOM)
+								col = cn.radius - 1 - col;
+							col = max_c(0, min_c(col, cn.radius - 1));
+							uint32 cov = cm[row * cn.radius + col]
+								* (uint32)layer->alpha / 255u;
+							uint32 s = row0[sx - srcX0];
+							if (isTrans && window->TransparentRegion()
+									.Contains(BPoint(sx, srcAbsY)))
+								cov = cov * ((s >> 24) & 0xFFu) / 255u;
+							if (cov != 0) {
+								dstLine[x] = (cov >= 255 ? s
+									: BPrivate::_LerpBgra32(dstLine[x], s,
+										cov + (cov >> 7))) | 0xFF000000u;
+							}
+						}
+						break;
+					}
+				}
 			}
 		}
 	}

@@ -96,6 +96,18 @@ public:
 			// The window is going away.
 			void				ForgetWobble(Window* window);
 
+			// Compositor-native per-window live zoom/reposition transforms.
+			struct TransformInput {
+				Window*			window;
+				BRect			targetFrame;
+				uint8			alpha;
+				int32			zOrder;
+			};
+			void				SetWindowTransforms(team_id ownerTeam,
+									const TransformInput* inputs, int32 count,
+									uint32 durationMs);
+			void				ForgetWindowTransform(Window* window);
+
 			// What the glass setting says: 0 for no glass, 1 for window
 			// borders, 2 for whole windows; and how opaque, in percent, what
 			// is turned to glass is laid over the blur.
@@ -103,6 +115,7 @@ public:
 
 private:
 			struct Wobble;
+			struct Transform;
 			struct SceneEntry {
 				const Window*	window;
 				BRect			frame;
@@ -114,6 +127,8 @@ private:
 				BRegion			shadow;
 				uint8			alpha;
 				Wobble*			wobble;
+				Transform*		transform;
+				BRect			transformSrcBounds;
 				// The parts drawn by themselves, for a window that isn't
 				// wobbling
 				BRegion			opaque;
@@ -161,10 +176,22 @@ private:
 									std::vector<uint8>& columns);
 
 			void				_ScheduleFrame();
+			void				_DamageMoved(const BRegion& damage);
+			void				_EraseTransform(size_t index, BRegion& damage,
+									bool includeNative);
+			void				_RetargetTransform(Transform* tf,
+									const BRect& targetFrame, uint8 targetAlpha,
+									bigtime_t now, bigtime_t durationUs,
+									bool clearing, BRegion& damage);
 			bool				_StepWobbles();
+			bool				_StepTransforms();
 			bool				_StepLamp(Wobble* wobble, bigtime_t now,
 									BRegion& damage);
 			Wobble*				_WobbleFor(const Window* window) const;
+			Transform*			_TransformFor(const Window* window) const;
+			void				_DrawTransformed(RenderingBuffer* target,
+									const Layer* layer,
+									const BRegion& region) const;
 			Wobble*				_NewWobble(Window* window);
 			void				_WobbleMesh(const Wobble* wobble,
 									BPoint* points, int32& columns,
@@ -262,6 +289,8 @@ private:
 			BLocker				fWobbleLock;
 			std::vector<Wobble*>
 								fWobbles;
+			std::vector<Transform*>
+								fTransforms;
 
 			uint8				fGlass;
 			uint8				fGlassOpacity;

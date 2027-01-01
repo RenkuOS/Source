@@ -207,8 +207,10 @@ Window::~Window()
 
 	gDecorManager.CleanupForWindow(this);
 
-	if (Compositor* compositor = fDesktop->GetCompositor())
+	if (Compositor* compositor = fDesktop->GetCompositor()) {
 		compositor->ForgetWobble(this);
+		compositor->ForgetWindowTransform(this);
+	}
 
 	if (fBufferInterface.IsSet())
 		fDrawingEngine->SetHWInterface(NULL);
