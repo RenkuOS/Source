@@ -195,6 +195,7 @@ SystemInfoHandler::StartWatching()
 	fRunningApps = 0;
 	fClipboardSize = 0;
 	fClipboardTextSize = 0;
+	fMediaNodeIDs.clear();
 	fMediaNodes = 0;
 	fMediaConnections = 0;
 	fMediaBuffers = 0;
@@ -270,10 +271,8 @@ SystemInfoHandler::MessageReceived(BMessage* message)
 			_UpdateClipboardData();
 			break;
 		case B_MEDIA_NODE_CREATED:
-			fMediaNodes++;
-			break;
 		case B_MEDIA_NODE_DELETED:
-			fMediaNodes--;
+			_UpdateMediaNodes(message);
 			break;
 		case B_MEDIA_CONNECTION_MADE:
 			fMediaConnections++;
@@ -288,9 +287,28 @@ SystemInfoHandler::MessageReceived(BMessage* message)
 			fMediaBuffers--;
 			break;
 		default:
-			message->PrintToStream();
 			BHandler::MessageReceived(message);
 	}
+}
+
+
+/*!	A message can contain several nodes, and the media server sends all
+	existing nodes again for every StartWatching() call. Each node must only
+	count once.
+*/
+void
+SystemInfoHandler::_UpdateMediaNodes(const BMessage* message)
+{
+	int32 id;
+	for (int32 i = 0; message->FindInt32("media_node_id", i, &id) == B_OK;
+			i++) {
+		if (message->what == B_MEDIA_NODE_CREATED)
+			fMediaNodeIDs.insert(id);
+		else
+			fMediaNodeIDs.erase(id);
+	}
+
+	fMediaNodes = fMediaNodeIDs.size();
 }
 
 
