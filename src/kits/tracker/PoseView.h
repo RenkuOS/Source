@@ -563,6 +563,7 @@ protected:
 		// does a CopyBits to scroll poses making room for a new pose,
 		// returns rectangle that needs invalidating
 	void CloseGapInList(BRect* invalidRect);
+	bool _ZebraStripingActive() const;
 	int32 FirstIndexAtOrBelow(int32 y, bool constrainIndex = true) const;
 	void AddToVSList(BPose*);
 	int32 RemoveFromVSList(const BPose*);
