@@ -9,6 +9,8 @@
 #include "ICUCategoryData.h"
 #include "LocaleBackend.h"
 
+#include <pthread.h>
+
 #include <unicode/datefmt.h>
 
 #include <timelocal.h>
@@ -36,11 +38,16 @@ public:
 									const char* posixLocaleName);
 	virtual	status_t			SetToPosix();
 
+			void				LoadStrings();
+
 			const char*			GetLanginfo(int index);
 
 			const U_NAMESPACE_QUALIFIER Locale&	ICULocaleForStrings() const;
 
 private:
+			status_t			_LoadStrings();
+			void				_SetPosixStrings();
+
 			status_t			_SetLCTimeEntries(const U_NAMESPACE_QUALIFIER
 										UnicodeString* strings,
 									char* destination, int entrySize,
@@ -68,6 +75,10 @@ private:
 			LocaleTimeDataBridge*	fDataBridge;
 
 			const ICUMessagesData&	fMessagesData;
+
+			U_NAMESPACE_QUALIFIER Locale	fStringsLocale;
+			pthread_mutex_t		fStringsLock;
+			int32				fStringsLoaded;
 };
 
 
