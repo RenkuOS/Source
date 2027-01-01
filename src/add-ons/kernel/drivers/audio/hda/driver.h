@@ -77,9 +77,18 @@ struct hda_controller {
 	uint32			corb_write_pos;
 	mutex			verb_lock;		// hda_send_verbs(), as the CORB is shared
 	area_id			corb_rirb_pos_area;
+	phys_addr_t		corb_rirb_pos_phys;
+	uint32			corb_rirb_pos_size;
 	corb_t*			corb;
 	rirb_t*			rirb;
 	uint32*			stream_positions;
+	uint32			quirks;
+	mutex			suspend_lock;
+	bool			hw_initialized;
+	bool			suspending;
+	bool			suspended;
+	int32			suspended_atomic;
+	bool			was_running[HDA_MAX_STREAMS];
 
 	bool			pio_commands;
 		// verbs go through the immediate command registers, not the CORB
@@ -183,6 +192,7 @@ struct hda_stream {
 	volatile int32		buffer_cycle;
 
 	uint32		rate, bps;			/* Samplerate & bits per sample */
+	uint16		hw_format;
 
 	area_id		buffer_area;
 	area_id		buffer_descriptors_area;
@@ -384,6 +394,8 @@ void get_settings_from_file();
 status_t hda_hw_init(hda_controller* controller);
 void hda_hw_stop(hda_controller* controller);
 void hda_hw_uninit(hda_controller* controller);
+status_t hda_hw_suspend(hda_controller* controller, int32 state);
+status_t hda_hw_resume(hda_controller* controller);
 status_t hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses,
 	uint32 count);
 status_t hda_verb_write(hda_codec* codec, uint32 nid, uint32 vid, uint16 payload);

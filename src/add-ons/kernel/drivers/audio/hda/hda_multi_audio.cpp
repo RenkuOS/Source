@@ -1428,6 +1428,9 @@ buffer_exchange(hda_audio_group* audioGroup, multi_buffer_info* data)
 	if (audioGroup->playback_stream == NULL)
 		return B_ERROR;
 
+	if (atomic_get(&audioGroup->codec->controller->suspended_atomic) != 0)
+		return B_DEV_NOT_READY;
+
 	if (!audioGroup->playback_stream->running) {
 		hda_cs8409_playback_start(audioGroup);
 		hda_stream_start(audioGroup->codec->controller,
