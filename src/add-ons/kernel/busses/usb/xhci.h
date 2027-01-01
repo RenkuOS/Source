@@ -162,7 +162,8 @@ public:
 			uint8				PortCount() const { return fPortCount; }
 			status_t			GetPortStatus(uint8 index,
 									usb_port_status *status);
-			status_t			SetPortFeature(uint8 index, uint16 feature);
+			status_t			SetPortFeature(uint8 index, uint16 feature,
+									uint8 value = 0);
 			status_t			ClearPortFeature(uint8 index, uint16 feature);
 
 			status_t			GetPortSpeed(uint8 index, usb_speed *speed);

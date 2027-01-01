@@ -9,8 +9,10 @@
 
 
 #include "usb_private.h"
+#include "usb3_lpm.h"
 
 #include <StackOrHeapArray.h>
+#include <util/AutoLock.h>
 
 
 Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
@@ -22,6 +24,7 @@ Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
 	fInitOK(false),
 	fAvailable(true),
 	fIsRootHub(isRootHub),
+	fLpmEnabled(false),
 	fConfigurations(NULL),
 	fCurrentConfiguration(NULL),
 	fSpeed(speed),
@@ -32,6 +35,7 @@ Device::Device(Object* parent, int8 hubAddress, uint8 hubPort,
 	fNode(NULL)
 {
 	TRACE("creating device\n");
+	mutex_init(&fLpmLock, "usb device lpm");
 
 	fDefaultPipe = new(std::nothrow) ControlPipe(this);
 	if (fDefaultPipe == NULL) {
@@ -467,6 +471,7 @@ Device::~Device()
 	// Ensure we are gone from the stack before deleting public structures.
 	PutUSBID(true);
 	delete fDefaultPipe;
+	mutex_destroy(&fLpmLock);
 
 	if (fConfigurations == NULL) {
 		// we didn't get far in device setup, so everything below is unneeded
@@ -607,6 +612,8 @@ Device::SetConfigurationAt(uint8 index)
 	// Wait some for the configuration being finished
 	if (!fIsRootHub)
 		snooze(USB_DELAY_SET_CONFIGURATION);
+
+	_ConfigureLinkPowerManagement(true);
 	return B_OK;
 }
 
@@ -697,6 +704,8 @@ Device::InitEndpoints(int32 interfaceIndex)
 status_t
 Device::Unconfigure(bool atDeviceLevel)
 {
+	_ConfigureLinkPowerManagement(false);
+
 	// If we only want to destroy our open pipes before setting
 	// another configuration unconfigure will be called with
 	// atDevice = false. otherwise we explicitly want to unconfigure
@@ -796,7 +805,181 @@ Device::SetAltInterface(const usb_interface_info* interface)
 
 	// Initialize the new endpoints
 	InitEndpoints(interfaceIndex);
+
+	_ConfigureLinkPowerManagement(true);
 	return result;
+}
+
+
+void
+Device::_DisableLinkPowerManagementLocked(Hub* parentHub)
+{
+	if (!fLpmEnabled)
+		return;
+
+	if (!fAvailable) {
+		// Device is already gone/disconnected; never write to the root hub
+		// port since a newly enumerated device may already own it.
+		fLpmEnabled = false;
+		return;
+	}
+
+	status_t u1Status = parentHub->DefaultPipe()->SendRequest(
+		USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+		USB_REQUEST_SET_FEATURE, PORT_U1_TIMEOUT, fHubPort, 0, NULL, 0, NULL);
+	status_t u2Status = parentHub->DefaultPipe()->SendRequest(
+		USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+		USB_REQUEST_SET_FEATURE, PORT_U2_TIMEOUT, fHubPort, 0, NULL, 0, NULL);
+	if (u1Status == B_OK && u2Status == B_OK)
+		fLpmEnabled = false;
+}
+
+
+void
+Device::_ConfigureLinkPowerManagement(bool enable)
+{
+	// Exclude root hubs, non-SuperSpeed devices, and downstream hubs
+	// (class 0x09) whose downstream children are not accounted for here.
+	if (fIsRootHub || fSpeed < USB_SPEED_SUPERSPEED || fHubPort == 0
+		|| fDeviceDescriptor.device_class == 0x09) {
+		return;
+	}
+
+	Object* parent = Parent();
+	if (parent == NULL || (parent->Type() & USB_OBJECT_HUB) == 0)
+		return;
+	Hub* parentHub = (Hub*)parent;
+	if (!parentHub->IsRootHub())
+		return;
+
+	MutexLocker locker(fLpmLock);
+
+	if (!enable) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	if (!fAvailable || fCurrentConfiguration == NULL)
+		return;
+
+	uint8 bosHeader[5];
+	size_t actualLength = 0;
+	status_t status = GetDescriptor(USB_DESCRIPTOR_BOS, 0, 0, bosHeader,
+		sizeof(bosHeader), &actualLength);
+	if (status != B_OK || actualLength < sizeof(bosHeader)
+		|| bosHeader[1] != USB_DESCRIPTOR_BOS) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	uint16 totalLength = (uint16)bosHeader[2] | ((uint16)bosHeader[3] << 8);
+	if (totalLength < sizeof(bosHeader) || totalLength > USB3_BOS_MAX_LENGTH) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	BStackOrHeapArray<uint8, 64> bosBuffer(totalLength);
+	if (!bosBuffer.IsValid()) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	status = GetDescriptor(USB_DESCRIPTOR_BOS, 0, 0, bosBuffer, totalLength,
+		&actualLength);
+	size_t parseLength = actualLength < totalLength ? actualLength : totalLength;
+	usb3_ss_cap cap;
+	if (status != B_OK || actualLength < totalLength
+		|| !usb3_parse_bos_ss_cap(bosBuffer, parseLength, &cap)) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	// Re-snapshot configuration after blocking BOS transfers in case a
+	// concurrent hot-unplug or Unconfigure() cleared fCurrentConfiguration.
+	const usb_configuration_info* config = fCurrentConfiguration;
+	if (!fAvailable || config == NULL || config->interface == NULL) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	bool hasPeriodicEndpoint = false;
+	for (size_t j = 0; j < config->interface_count; j++) {
+		usb_interface_info* interfaceInfo = config->interface[j].active;
+		if (interfaceInfo == NULL || interfaceInfo->endpoint == NULL)
+			continue;
+
+		for (size_t i = 0; i < interfaceInfo->endpoint_count; i++) {
+			usb_endpoint_descriptor* descr
+				= interfaceInfo->endpoint[i].descr;
+			if (descr == NULL)
+				continue;
+
+			uint8 epType = descr->attributes & 0x03;
+			if (epType == USB_ENDPOINT_ATTR_ISOCHRONOUS
+				|| epType == USB_ENDPOINT_ATTR_INTERRUPT) {
+				hasPeriodicEndpoint = true;
+				break;
+			}
+		}
+		if (hasPeriodicEndpoint)
+			break;
+	}
+
+	usb3_lpm_timeouts timeouts;
+	usb3_compute_lpm_timeouts(&cap, hasPeriodicEndpoint, &timeouts);
+	if (timeouts.u1_timeout == 0 && timeouts.u2_timeout == 0) {
+		_DisableLinkPowerManagementLocked(parentHub);
+		return;
+	}
+
+	// Clear any prior LPM state before re-programming so partial failure
+	// never leaves stale timeouts active.
+	if (fLpmEnabled)
+		_DisableLinkPowerManagementLocked(parentHub);
+
+	if (!fAvailable || fCurrentConfiguration != config)
+		return;
+
+	// USB 3.2 §9.4.12: send SET_SEL before enabling host-initiated LPM so the
+	// device knows the system exit latencies. Keep device-initiated
+	// U1_ENABLE/U2_ENABLE disabled so the host port inactivity timeout governs
+	// link entry without the device dropping the link mid-transfer.
+	uint8 selData[6];
+	usb3_build_set_sel_data(&cap, selData);
+	if (fDefaultPipe->SendRequest(
+			USB_REQTYPE_DEVICE_OUT | USB_REQTYPE_STANDARD,
+			USB_REQUEST_SET_SEL, 0, 0, sizeof(selData), selData,
+			sizeof(selData), NULL) != B_OK) {
+		return;
+	}
+
+	bool u1Applied = false;
+	if (timeouts.u1_timeout > 0
+		&& parentHub->DefaultPipe()->SendRequest(
+			USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+			USB_REQUEST_SET_FEATURE, PORT_U1_TIMEOUT,
+			((uint16)timeouts.u1_timeout << 8) | fHubPort, 0, NULL, 0, NULL)
+		== B_OK) {
+		u1Applied = true;
+	}
+
+	bool u2Applied = false;
+	if (timeouts.u2_timeout > 0
+		&& parentHub->DefaultPipe()->SendRequest(
+			USB_REQTYPE_CLASS | USB_REQTYPE_OTHER_OUT,
+			USB_REQUEST_SET_FEATURE, PORT_U2_TIMEOUT,
+			((uint16)timeouts.u2_timeout << 8) | fHubPort, 0, NULL, 0, NULL)
+		== B_OK) {
+		u2Applied = true;
+	}
+
+	fLpmEnabled = u1Applied || u2Applied;
+	if (fLpmEnabled) {
+		TRACE_ALWAYS("usb3 lpm: device %d port %u U1=%uus U2=%uus\n",
+			fDeviceAddress, fHubPort,
+			u1Applied ? (unsigned)timeouts.u1_timeout : 0U,
+			u2Applied ? (unsigned)timeouts.u2_timeout * 256U : 0U);
+	}
 }
 
 

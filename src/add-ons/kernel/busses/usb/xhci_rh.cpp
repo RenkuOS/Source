@@ -260,15 +260,26 @@ XHCIRootHub::ProcessTransfer(XHCI *xhci, Transfer *transfer)
 		}
 
 		case USB_REQUEST_SET_FEATURE: {
-			if (request->Index == 0) {
+			uint8 portIndex = request->Index & 0xff;
+			if (portIndex == 0) {
 				// we don't support any hub changes
 				TRACE_MODULE_ERROR("set feature: no hub changes\n");
 				break;
 			}
 
+			uint8 featureValue = 0;
+			if (request->Value == PORT_U1_TIMEOUT
+				|| request->Value == PORT_U2_TIMEOUT) {
+				featureValue = (request->Index >> 8) & 0xff;
+			} else if ((request->Index >> 8) != 0) {
+				break;
+			}
+
 			TRACE_MODULE("set feature: %d\n", request->Value);
-			if (xhci->SetPortFeature(request->Index - 1, request->Value) >= B_OK)
+			if (xhci->SetPortFeature(portIndex - 1, request->Value,
+					featureValue) >= B_OK) {
 				status = B_OK;
+			}
 			break;
 		}
 	}
