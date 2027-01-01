@@ -11,6 +11,8 @@ UseHeaders [ FDirName $(HAIKU_TOP) src add-ons kernel bus_managers usb ] ;
 local xhciArchSources ;
 if $(TARGET_ARCH) = riscv64 {
 	xhciArchSources = xhci_jh7110.cpp ;
+} else if $(TARGET_ARCH) = arm64 {
+	xhciArchSources = xhci_meson.cpp ;
 }
 
 KernelAddon <usb>uhci :
