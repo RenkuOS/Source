@@ -1748,11 +1748,23 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			size_t size, offset;
 			uint16 index, instance;
 
-			link.Read<int32>(&fontAreaID);
-			link.Read<size_t>(&size);
-			link.Read<size_t>(&offset);
-			link.Read<uint16>(&index);
-			link.Read<uint16>(&instance);
+			if (link.Read<int32>(&fontAreaID) != B_OK
+				|| link.Read<size_t>(&size) != B_OK
+				|| link.Read<size_t>(&offset) != B_OK
+				|| link.Read<uint16>(&index) != B_OK
+				|| link.Read<uint16>(&instance) != B_OK) {
+				break;
+			}
+
+			// The area must belong to the requesting client team, not another
+			// team or app_server itself.
+			if (get_area_info(fontAreaID, &fontAreaInfo) != B_OK
+				|| fontAreaInfo.team != fClientTeam) {
+				fLink.StartMessage(B_BAD_VALUE);
+				fLink.Flush();
+				break;
+			}
+
 			fontAreaCloneID = clone_area("user font",
 				(void **)&area_addr,
 				B_ANY_ADDRESS,
