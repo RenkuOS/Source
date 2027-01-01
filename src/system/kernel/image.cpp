@@ -510,13 +510,16 @@ _user_get_next_image_info(team_id team, int32 *_cookie, image_info *userInfo,
 		return B_BAD_ADDRESS;
 	}
 
+	memset(&info, 0, sizeof(info));
 	status = _get_next_image_info(team, &cookie, &info, sizeof(image_info));
+	if (status != B_OK)
+		return status;
 
 	if (user_memcpy(userInfo, &info, size) < B_OK
 		|| user_memcpy(_cookie, &cookie, sizeof(int32)) < B_OK) {
 		return B_BAD_ADDRESS;
 	}
 
-	return status;
+	return B_OK;
 }
 
