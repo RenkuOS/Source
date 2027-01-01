@@ -9,3 +9,11 @@ SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel generic bcm2711_vchiq ] ;
 SimpleTest vchiq_protocol_test :
 	vchiq_protocol_test.cpp
 ;
+
+# bcm2711_audio_tone: a tone through bcm2711_audio, on the Raspberry Pi 4
+# itself
+UsePrivateHeaders audio ;
+
+SimpleTest bcm2711_audio_tone :
+	bcm2711_audio_tone.cpp
+;

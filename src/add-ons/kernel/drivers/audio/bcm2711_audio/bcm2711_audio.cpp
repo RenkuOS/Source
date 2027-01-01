@@ -75,6 +75,32 @@ enum {
 #define AUDIO_COUNT_MASK	0x3fffffff
 	// the bits above flag an underrun
 
+// mixer controls
+enum {
+	CONTROL_GROUP = 1024,
+	CONTROL_VOLUME_LEFT,
+	CONTROL_VOLUME_RIGHT,
+	CONTROL_DESTINATION,
+	CONTROL_DESTINATION_FIRST
+};
+
+static const char* const kDestinations[] = {
+	"Automatic", "Headphone jack", "HDMI 0", "HDMI 1"
+};
+#define DESTINATION_COUNT	B_COUNT_OF(kDestinations)
+
+#define MIN_GAIN			-60.0f
+#define MAX_GAIN			0.0f
+
+static const struct {
+	uint32	bit;
+	uint32	rate;
+} kRates[] = {
+	// The media server takes the highest rate offered, so no 96 kHz: the
+	// firmware would only resample it down for the outputs.
+	{ B_SR_44100, 44100 },
+	{ B_SR_48000, 48000 }
+};
 
 struct audio_message {
 	int32	type;
@@ -466,7 +492,9 @@ get_description(multi_description* userData)
 	description.output_bus_channel_count = CHANNELS;
 	description.input_bus_channel_count = 0;
 	description.aux_bus_channel_count = 0;
-	description.output_rates = B_SR_48000;
+	description.output_rates = 0;
+	for (size_t i = 0; i < B_COUNT_OF(kRates); i++)
+		description.output_rates |= kRates[i].bit;
 	description.input_rates = 0;
 	description.max_cvsr_rate = 0;
 	description.min_cvsr_rate = 0;
@@ -522,7 +550,10 @@ get_global_format(audio_device* device, multi_format_info* userData)
 	data.input.rate = 0;
 	data.input.cvsr = 0;
 	data.input.format = 0;
-	data.output.rate = B_SR_48000;
+	for (size_t i = 0; i < B_COUNT_OF(kRates); i++) {
+		if (kRates[i].rate == device->rate)
+			data.output.rate = kRates[i].bit;
+	}
 	data.output.cvsr = 0;
 	data.output.format = B_FMT_16BIT;
 	return user_memcpy(userData, &data, sizeof(data));
@@ -536,8 +567,20 @@ set_global_format(audio_device* device, multi_format_info* userData)
 	if (user_memcpy(&data, userData, sizeof(data)) != B_OK)
 		return B_BAD_ADDRESS;
 
-	if (data.output.rate != B_SR_48000 || data.output.format != B_FMT_16BIT)
+	uint32 rate = 0;
+	for (size_t i = 0; i < B_COUNT_OF(kRates); i++) {
+		if (kRates[i].bit == data.output.rate)
+			rate = kRates[i].rate;
+	}
+	if (rate == 0 || data.output.format != B_FMT_16BIT)
 		return B_BAD_VALUE;
+
+	MutexLocker locker(device->lock);
+	if (rate != device->rate) {
+		stop_playback_locked(device);
+		device->rate = rate;
+		device->bufferFrames = rate / BUFFERS_PER_SECOND;
+	}
 	return B_OK;
 }
 
@@ -633,6 +676,132 @@ buffer_exchange(audio_device* device, multi_buffer_info* userData)
 }
 
 
+static status_t
+list_mix_controls(multi_mix_control_info* userData)
+{
+	multi_mix_control_info info;
+	if (user_memcpy(&info, userData, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+
+	multi_mix_control controls[4 + DESTINATION_COUNT];
+	memset(controls, 0, sizeof(controls));
+	uint32 count = 0;
+
+	multi_mix_control* control = &controls[count++];
+	control->id = CONTROL_GROUP;
+	control->flags = B_MULTI_MIX_GROUP;
+	control->string = S_OUTPUT;
+
+	control = &controls[count++];
+	control->id = CONTROL_VOLUME_LEFT;
+	control->parent = CONTROL_GROUP;
+	control->flags = B_MULTI_MIX_GAIN;
+	control->gain.min_gain = MIN_GAIN;
+	control->gain.max_gain = MAX_GAIN;
+	control->gain.granularity = 1.0f;
+	control->string = S_VOLUME;
+
+	// the firmware has one volume: the right channel follows the left
+	control = &controls[count++];
+	*control = controls[count - 2];
+	control->id = CONTROL_VOLUME_RIGHT;
+	control->master = CONTROL_VOLUME_LEFT;
+
+	control = &controls[count++];
+	control->id = CONTROL_DESTINATION;
+	control->parent = CONTROL_GROUP;
+	control->flags = B_MULTI_MIX_MUX;
+	strlcpy(control->name, "Output", sizeof(control->name));
+
+	for (uint32 i = 0; i < DESTINATION_COUNT; i++) {
+		control = &controls[count++];
+		control->id = CONTROL_DESTINATION_FIRST + i;
+		control->parent = CONTROL_DESTINATION;
+		control->flags = B_MULTI_MIX_MUX_VALUE;
+		strlcpy(control->name, kDestinations[i], sizeof(control->name));
+	}
+
+	if (info.control_count < 0)
+		return B_BAD_VALUE;
+	if ((uint32)info.control_count < count)
+		count = info.control_count;
+	if (count > 0 && (!IS_USER_ADDRESS(info.controls)
+			|| user_memcpy(info.controls, controls,
+				count * sizeof(multi_mix_control)) != B_OK)) {
+		return B_BAD_ADDRESS;
+	}
+	info.control_count = count;
+	return user_memcpy(userData, &info, sizeof(info));
+}
+
+
+static status_t
+get_or_set_mix(audio_device* device, multi_mix_value_info* userData, bool set)
+{
+	multi_mix_value_info info;
+	if (user_memcpy(&info, userData, sizeof(info)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (info.item_count < 0 || info.item_count > 32
+		|| !IS_USER_ADDRESS(info.values)) {
+		return B_BAD_VALUE;
+	}
+
+	MutexLocker locker(device->lock);
+	float gain = device->gain;
+	uint32 destination = device->destination;
+
+	for (int32 i = 0; i < info.item_count; i++) {
+		multi_mix_value value;
+		if (user_memcpy(&value, &info.values[i], sizeof(value)) != B_OK)
+			return B_BAD_ADDRESS;
+
+		switch (value.id) {
+			case CONTROL_VOLUME_LEFT:
+			case CONTROL_VOLUME_RIGHT:
+				if (set) {
+					if (!(value.gain >= MIN_GAIN))
+						gain = MIN_GAIN;
+					else if (value.gain > MAX_GAIN)
+						gain = MAX_GAIN;
+					else
+						gain = value.gain;
+				} else
+					value.gain = gain;
+				break;
+
+			case CONTROL_DESTINATION:
+				if (set) {
+					if (value.mux >= DESTINATION_COUNT)
+						return B_BAD_VALUE;
+					destination = value.mux;
+				} else
+					value.mux = destination;
+				break;
+
+			default:
+				continue;
+		}
+
+		if (!set && user_memcpy(&info.values[i], &value, sizeof(value))
+				!= B_OK) {
+			return B_BAD_ADDRESS;
+		}
+	}
+
+	if (!set || (gain == device->gain && destination == device->destination))
+		return B_OK;
+
+	device->gain = gain;
+	device->destination = destination;
+	if (device->service != NULL && !device->serviceClosed) {
+		status_t status = send_control(device);
+		if (status != B_OK)
+			ERROR("volume and output: %s\n", strerror(status));
+	}
+	return B_OK;
+}
+
+
 //	#pragma mark - device
 
 
@@ -700,15 +869,20 @@ audio_control(void* cookie, uint32 op, void* buffer, size_t length)
 		case B_MULTI_BUFFER_FORCE_STOP:
 			stop_playback(device);
 			return B_OK;
+		case B_MULTI_LIST_MIX_CONTROLS:
+			return list_mix_controls((multi_mix_control_info*)buffer);
+		case B_MULTI_GET_MIX:
+			return get_or_set_mix(device, (multi_mix_value_info*)buffer,
+				false);
+		case B_MULTI_SET_MIX:
+			return get_or_set_mix(device, (multi_mix_value_info*)buffer,
+				true);
 
 		case B_MULTI_GET_EVENT_INFO:
 		case B_MULTI_SET_EVENT_INFO:
 		case B_MULTI_GET_EVENT:
 		case B_MULTI_GET_CHANNEL_FORMATS:
 		case B_MULTI_SET_CHANNEL_FORMATS:
-		case B_MULTI_LIST_MIX_CONTROLS:
-		case B_MULTI_GET_MIX:
-		case B_MULTI_SET_MIX:
 		case B_MULTI_LIST_MIX_CHANNELS:
 		case B_MULTI_LIST_MIX_CONNECTIONS:
 		case B_MULTI_SET_BUFFERS:
