@@ -15,8 +15,11 @@
 #include <USB3.h>
 #include <KernelExport.h>
 #include <debug.h>
+#include <kdevice_manager.h>
+#include <util/AutoLock.h>
 
 #include "ehci.h"
+#include "usb_suspend_state.h"
 
 
 // How long the cleanup thread gathers unlinked queue heads before it asks the
@@ -333,6 +336,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		fEnabledInterrupts(0),
 		fThreshold(0),
 		fPeriodicFrameListArea(-1),
+		fPeriodicFrameListPhys(0),
 		fPeriodicFrameList(NULL),
 		fInterruptEntries(NULL),
 		fItdEntries(NULL),
@@ -362,7 +366,11 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 		fPortSuspendChange(0),
 		fInterruptPollThread(-1),
 		fIRQ(0),
-		fUseMSI(false)
+		fUseMSI(false),
+		fSuspending(false),
+		fSuspended(0),
+		fSleepRegistered(false),
+		fSavedCmd(0)
 {
 	// Initialized here rather than in the member list because
 	// B_SPINLOCK_INITIALIZER is a brace initializer whose shape changes
@@ -373,6 +381,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 
 	// Create a lock for the isochronous transfer list
 	mutex_init(&fIsochronousLock, "EHCI isochronous lock");
+	mutex_init(&fSuspendLock, "ehci suspend");
 
 	if (BusManager::InitCheck() != B_OK) {
 		TRACE_ERROR("bus manager failed to init\n");
@@ -707,6 +716,7 @@ EHCI::EHCI(pci_info *info, pci_device_module_info* pci, pci_device* device, Stac
 	}
 
 	// set the periodic frame list base on the controller
+	fPeriodicFrameListPhys = physicalAddress;
 	WriteOpReg(EHCI_PERIODICLISTBASE, (uint32)physicalAddress);
 
 	// create the interrupt entries to support different polling intervals
@@ -848,6 +858,12 @@ EHCI::~EHCI()
 {
 	TRACE("tear down EHCI host controller driver\n");
 
+	if (fSleepRegistered) {
+		device_manager_unregister_sleep_device(this);
+		fSleepRegistered = false;
+	}
+	mutex_destroy(&fSuspendLock);
+
 	WriteOpReg(EHCI_USBCMD, 0);
 	WriteOpReg(EHCI_CONFIGFLAG, 0);
 	CancelAllPendingTransfers();
@@ -966,7 +982,234 @@ EHCI::Start()
 	fRootHub->RegisterNode(Node());
 
 	TRACE_ALWAYS("successfully started the controller\n");
-	return BusManager::Start();
+	status_t status = BusManager::Start();
+	if (status == B_OK && !fSleepRegistered) {
+		if (device_manager_register_sleep_device("usb_ehci",
+				_SuspendCallback, _ResumeCallback, this) == B_OK) {
+			fSleepRegistered = true;
+		}
+	}
+	return status;
+}
+
+
+status_t
+EHCI::_SuspendCallback(void* cookie, int32 state)
+{
+	return static_cast<EHCI*>(cookie)->Suspend(state);
+}
+
+
+status_t
+EHCI::_ResumeCallback(void* cookie)
+{
+	return static_cast<EHCI*>(cookie)->Resume();
+}
+
+
+bool
+EHCI::_OpsHasController(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	return self->fOperationalRegisters != NULL
+		&& self->fAsyncQueueHead != NULL
+		&& self->fPeriodicFrameListPhys != 0;
+}
+
+
+bool
+EHCI::_OpsBeginSuspend(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	if (!_OpsHasController(self) || atomic_get(&self->fSuspended) != 0
+		|| self->fSuspending) {
+		return false;
+	}
+	self->fSuspending = true;
+	return true;
+}
+
+
+int
+EHCI::_OpsHalt(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	uint32 cmd = self->ReadOpReg(EHCI_USBCMD);
+	self->fSavedCmd = cmd;
+	cmd &= ~(EHCI_USBCMD_RUNSTOP | EHCI_USBCMD_ASENABLE
+		| EHCI_USBCMD_PSENABLE);
+	self->WriteOpReg(EHCI_USBCMD, cmd);
+
+	for (int32 i = 0; i < 100; i++) {
+		if ((self->ReadOpReg(EHCI_USBSTS) & EHCI_USBSTS_HCHALTED) != 0)
+			return 0;
+		snooze(1000);
+	}
+	dprintf("ehci: Suspend: controller did not halt\n");
+	return -1;
+}
+
+
+void
+EHCI::_OpsDisableInterrupts(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	cpu_status status = disable_interrupts();
+	acquire_spinlock(&self->fInterruptLock);
+	self->WriteOpReg(EHCI_USBINTR, 0);
+	self->WriteOpReg(EHCI_USBSTS, self->ReadOpReg(EHCI_USBSTS));
+	release_spinlock(&self->fInterruptLock);
+	restore_interrupts(status);
+	self->CancelAllPendingTransfers();
+}
+
+
+void
+EHCI::_OpsAbortSuspend(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	if (self->fSavedCmd != 0)
+		self->WriteOpReg(EHCI_USBCMD, self->fSavedCmd);
+	MutexLocker locker(self->fSuspendLock);
+	self->fSuspending = false;
+}
+
+
+void
+EHCI::_OpsCommitSuspend(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	self->fSuspending = false;
+	atomic_set(&self->fSuspended, 1);
+}
+
+
+bool
+EHCI::_OpsBeginResume(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	return atomic_get(&self->fSuspended) != 0;
+}
+
+
+int
+EHCI::_OpsResetAndReprogram(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	if (self->ReadOpReg(EHCI_USBCMD) == 0xffffffff) {
+		dprintf("ehci: Resume: controller vanished (0xffffffff)\n");
+		return -1;
+	}
+	if (self->ControllerReset() != B_OK) {
+		dprintf("ehci: Resume: ControllerReset() failed\n");
+		return -1;
+	}
+
+	bool hasPerPortChangeEvent = (self->ReadCapReg32(EHCI_HCCPARAMS)
+		& EHCI_HCCPARAMS_PPCEC) != 0;
+
+	self->WriteOpReg(EHCI_CTRDSSEGMENT, 0);
+	self->WriteOpReg(EHCI_PERIODICLISTBASE, (uint32)self->fPeriodicFrameListPhys);
+	self->WriteOpReg(EHCI_ASYNCLISTADDR, (uint32)self->fAsyncQueueHead->this_phy);
+
+	// Clear fSuspended under fInterruptLock before enabling hardware IRQs so
+	// level-triggered interrupts cannot storm while STS goes unacknowledged.
+	cpu_status irqs = disable_interrupts();
+	acquire_spinlock(&self->fInterruptLock);
+	atomic_set(&self->fSuspended, 0);
+	self->WriteOpReg(EHCI_USBSTS, self->ReadOpReg(EHCI_USBSTS));
+	self->WriteOpReg(EHCI_USBINTR, self->fEnabledInterrupts);
+	release_spinlock(&self->fInterruptLock);
+	restore_interrupts(irqs);
+
+	uint32 config = self->ReadOpReg(EHCI_USBCMD);
+	config &= ~((EHCI_USBCMD_ITC_MASK << EHCI_USBCMD_ITC_SHIFT)
+		| EHCI_USBCMD_PPCEE);
+	self->WriteOpReg(EHCI_USBCMD, config | EHCI_USBCMD_RUNSTOP
+		| (hasPerPortChangeEvent ? EHCI_USBCMD_PPCEE : 0)
+		| EHCI_USBCMD_ASENABLE | EHCI_USBCMD_PSENABLE
+		| (1 << EHCI_USBCMD_ITC_SHIFT));
+
+	bool running = false;
+	for (int32 i = 0; i < 100; i++) {
+		if ((self->ReadOpReg(EHCI_USBSTS) & EHCI_USBSTS_HCHALTED) == 0) {
+			running = true;
+			break;
+		}
+		snooze(1000);
+	}
+	if (!running) {
+		dprintf("ehci: Resume: controller failed to exit halted state\n");
+		irqs = disable_interrupts();
+		acquire_spinlock(&self->fInterruptLock);
+		self->WriteOpReg(EHCI_USBINTR, 0);
+		atomic_set(&self->fSuspended, 1);
+		release_spinlock(&self->fInterruptLock);
+		restore_interrupts(irqs);
+		return -1;
+	}
+	self->WriteOpReg(EHCI_CONFIGFLAG, EHCI_CONFIGFLAG_FLAG);
+	return 0;
+}
+
+
+void
+EHCI::_OpsNotifyPorts(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	if (self->fRootHub != NULL) {
+		for (uint8 i = 0; i < self->fPortCount; i++)
+			self->fRootHub->RequestReenumerate(i);
+		self->fStack->TriggerExplore();
+	}
+}
+
+
+void
+EHCI::_OpsFinishResume(void* cookie)
+{
+	EHCI* self = static_cast<EHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	atomic_set(&self->fSuspended, 0);
+}
+
+
+UsbHcSuspendOps
+EHCI::_MakeSuspendOps()
+{
+	UsbHcSuspendOps ops = {
+		this,
+		_OpsHasController,
+		_OpsBeginSuspend,
+		_OpsHalt,
+		_OpsDisableInterrupts,
+		_OpsAbortSuspend,
+		_OpsCommitSuspend,
+		_OpsBeginResume,
+		_OpsResetAndReprogram,
+		_OpsNotifyPorts,
+		_OpsFinishResume
+	};
+	return ops;
+}
+
+
+status_t
+EHCI::Suspend(int32 /*state*/)
+{
+	UsbHcSuspendOps ops = _MakeSuspendOps();
+	return usb_hc_suspend_sequence(&ops);
+}
+
+
+status_t
+EHCI::Resume()
+{
+	UsbHcSuspendOps ops = _MakeSuspendOps();
+	return usb_hc_resume_sequence(&ops);
 }
 
 
@@ -1161,6 +1404,9 @@ EHCI::SubmitTransfer(Transfer *transfer)
 	// short circuit the root hub
 	if (transfer->TransferPipe()->DeviceAddress() == fRootHubAddress)
 		return fRootHub->ProcessTransfer(this, transfer);
+
+	if (atomic_get(&fSuspended) != 0)
+		return B_DEV_NOT_READY;
 
 	Pipe *pipe = transfer->TransferPipe();
 	if ((pipe->Type() & USB_OBJECT_ISO_PIPE) != 0)
@@ -1620,6 +1866,8 @@ EHCI::GetPortStatus(uint8 index, usb_port_status *status)
 {
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fSuspended) != 0)
+		return B_DEV_NOT_READY;
 
 	status->status = status->change = 0;
 	uint32 portStatus = ReadOpReg(EHCI_PORTSC + index * sizeof(uint32));
@@ -1665,6 +1913,8 @@ EHCI::SetPortFeature(uint8 index, uint16 feature)
 {
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fSuspended) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = EHCI_PORTSC + index * sizeof(uint32);
 	uint32 portStatus = ReadOpReg(portRegister) & EHCI_PORTSC_DATAMASK;
@@ -1690,6 +1940,8 @@ EHCI::ClearPortFeature(uint8 index, uint16 feature)
 {
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
+	if (atomic_get(&fSuspended) != 0)
+		return B_DEV_NOT_READY;
 
 	uint32 portRegister = EHCI_PORTSC + index * sizeof(uint32);
 	uint32 portStatus = ReadOpReg(portRegister) & EHCI_PORTSC_DATAMASK;
@@ -1731,6 +1983,8 @@ EHCI::ClearPortFeature(uint8 index, uint16 feature)
 status_t
 EHCI::ResetPort(uint8 index)
 {
+	if (atomic_get(&fSuspended) != 0)
+		return B_DEV_NOT_READY;
 	TRACE("reset port %d\n", index);
 	uint32 portRegister = EHCI_PORTSC + index * sizeof(uint32);
 	uint32 portStatus = ReadOpReg(portRegister) & EHCI_PORTSC_DATAMASK;
@@ -1834,6 +2088,11 @@ int32
 EHCI::Interrupt()
 {
 	acquire_spinlock(&fInterruptLock);
+
+	if (atomic_get(&fSuspended) != 0) {
+		release_spinlock(&fInterruptLock);
+		return B_UNHANDLED_INTERRUPT;
+	}
 
 	// check if any interrupt was generated
 	uint32 status = ReadOpReg(EHCI_USBSTS) & EHCI_USBSTS_INTMASK;
@@ -2469,6 +2728,18 @@ EHCI::Cleanup()
 		}
 		if (freeList == NULL)
 			continue;
+
+		if (atomic_get(&fSuspended) != 0) {
+			ehci_qh *last = freeList;
+			while (last->next_log != NULL)
+				last = last->next_log;
+			if (Lock()) {
+				last->next_log = fFreeListHead;
+				fFreeListHead = freeList;
+				Unlock();
+			}
+			continue;
+		}
 
 		// set the doorbell and wait for the host controller to notify us
 		WriteOpReg(EHCI_USBCMD, ReadOpReg(EHCI_USBCMD) | EHCI_USBCMD_INTONAAD);

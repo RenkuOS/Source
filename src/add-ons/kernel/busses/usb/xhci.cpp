@@ -23,9 +23,11 @@
 #include <ByteOrder.h>
 #include <util/AutoLock.h>
 #include <debug.h>
+#include <kdevice_manager.h>
 #include <vm/vm.h>
 
 #include "xhci.h"
+#include "usb_suspend_state.h"
 #include "PhysicalMemoryAllocator.h"
 #ifdef __riscv
 #include "xhci_jh7110.h"
@@ -795,10 +797,17 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fDmaHighAddress(dmaHighAddress),
 		fAllocator(NULL),
 		fErstArea(-1),
+		fErstPhys(0),
+		fCmdRingPhys(0),
 		fDcbaArea(-1),
+		fDcbaPhys(0),
 		fCmdCompSem(-1),
 		fStopThreads(false),
 		fGone(0),
+		fSuspending(false),
+		fSuspended(0),
+		fSleepRegistered(false),
+		fSavedCmd(0),
 		fRootHub(NULL),
 		fPortCount(0),
 		fSlotCount(0),
@@ -826,6 +835,7 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 	mutex_init(&fEventLock, "XHCI event handler");
 	mutex_init(&fRecoveryLock, "XHCI endpoint recovery");
 	mutex_init(&fRecoveryCommandLock, "XHCI endpoint recovery commands");
+	mutex_init(&fSuspendLock, "xhci suspend");
 
 	if (BusManager::InitCheck() < B_OK) {
 		TRACE_ERROR("bus manager failed to init\n");
@@ -1060,6 +1070,11 @@ XHCI::~XHCI()
 {
 	TRACE("tear down XHCI host controller driver\n");
 
+	if (fSleepRegistered) {
+		device_manager_unregister_sleep_device(this);
+		fSleepRegistered = false;
+	}
+
 	WriteOpReg(XHCI_CMD, 0);
 
 	int32 result = 0;
@@ -1073,6 +1088,7 @@ XHCI::~XHCI()
 	wait_for_thread(fFinishThread, &result);
 	wait_for_thread(fEventThread, &result);
 
+	mutex_destroy(&fSuspendLock);
 	mutex_destroy(&fRecoveryCommandLock);
 	mutex_destroy(&fRecoveryLock);
 	mutex_destroy(&fFinishedLock);
@@ -1098,6 +1114,8 @@ XHCI::~XHCI()
 void
 XHCI::_SwitchIntelPorts()
 {
+	if (fPci == NULL)
+		return;
 	TRACE("Looking for EHCI owned ports\n");
 	uint32 ports = fPci->read_pci_config(fDevice, XHCI_INTEL_USB3PRM, 4);
 	TRACE("Superspeed Ports: 0x%" B_PRIx32 "\n", ports);
@@ -1221,6 +1239,7 @@ XHCI::Start()
 	}
 
 	TRACE("setting DCBAAP %" B_PRIxPHYSADDR "\n", dmaAddress);
+	fDcbaPhys = dmaAddress;
 	WriteOpReg(XHCI_DCBAAP_LO, (uint32)dmaAddress);
 	WriteOpReg(XHCI_DCBAAP_HI, (uint32)(dmaAddress >> 32));
 
@@ -1258,11 +1277,13 @@ XHCI::Start()
 	WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(fErst->rs_addr >> 32));
 
 	TRACE("setting ERST base addr = 0x%" B_PRIxPHYSADDR "\n", dmaAddress);
+	fErstPhys = dmaAddress;
 	WriteRunReg32(XHCI_ERSTBA_LO(0), (uint32)dmaAddress);
 	WriteRunReg32(XHCI_ERSTBA_HI(0), (uint32)(dmaAddress >> 32));
 
 	dmaAddress += sizeof(xhci_erst_element) + XHCI_MAX_EVENTS
 		* sizeof(xhci_trb);
+	fCmdRingPhys = dmaAddress;
 
 	// Make sure the Command Ring is stopped
 	if ((ReadOpReg(XHCI_CRCR_LO) & CRCR_CRR) != 0) {
@@ -1285,12 +1306,7 @@ XHCI::Start()
 	TRACE("setting interrupt rate\n");
 
 	// Setting IMOD below 0x3F8 on Intel Lynx Point can cause IRQ lockups
-	if (fPCIInfo->vendor_id == PCI_VENDOR_INTEL
-		&& (fPCIInfo->device_id == PCI_DEVICE_INTEL_PANTHER_POINT_XHCI
-			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_LYNX_POINT_XHCI
-			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_LYNX_POINT_LP_XHCI
-			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_BAYTRAIL_XHCI
-			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_WILDCAT_POINT_XHCI)) {
+	if (_IsIntelLynxPointOrSimilar()) {
 		WriteRunReg32(XHCI_IMOD(0), 0x000003f8); // 4000 irq/s
 	} else {
 		WriteRunReg32(XHCI_IMOD(0), 0x000001f4); // 8000 irq/s
@@ -1328,7 +1344,282 @@ XHCI::Start()
 	Noop();
 #endif
 
-	return BusManager::Start();
+	status_t status = BusManager::Start();
+	if (status == B_OK && !fSleepRegistered) {
+		if (device_manager_register_sleep_device("usb_xhci",
+				_SuspendCallback, _ResumeCallback, this) == B_OK) {
+			fSleepRegistered = true;
+		}
+	}
+	return status;
+}
+
+
+bool
+XHCI::_IsIntelPortSwitchController() const
+{
+	return _IsIntelLynxPointOrSimilar()
+		|| (fPCIInfo->vendor_id == PCI_VENDOR_INTEL
+			&& fPCIInfo->device_id == PCI_DEVICE_INTEL_WILDCAT_POINT_LP_XHCI);
+}
+
+
+bool
+XHCI::_IsIntelLynxPointOrSimilar() const
+{
+	return fPCIInfo->vendor_id == PCI_VENDOR_INTEL
+		&& (fPCIInfo->device_id == PCI_DEVICE_INTEL_PANTHER_POINT_XHCI
+			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_LYNX_POINT_XHCI
+			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_LYNX_POINT_LP_XHCI
+			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_BAYTRAIL_XHCI
+			|| fPCIInfo->device_id == PCI_DEVICE_INTEL_WILDCAT_POINT_XHCI);
+}
+
+
+status_t
+XHCI::_SuspendCallback(void* cookie, int32 state)
+{
+	return static_cast<XHCI*>(cookie)->Suspend(state);
+}
+
+
+status_t
+XHCI::_ResumeCallback(void* cookie)
+{
+	return static_cast<XHCI*>(cookie)->Resume();
+}
+
+
+bool
+XHCI::_OpsHasController(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	return self->fRegisters != NULL && self->fDcba != NULL
+		&& self->fErst != NULL && atomic_get(&self->fGone) == 0;
+}
+
+
+bool
+XHCI::_OpsBeginSuspend(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	if (!_OpsHasController(self) || atomic_get(&self->fSuspended) != 0
+		|| self->fSuspending) {
+		return false;
+	}
+	self->fSuspending = true;
+	return true;
+}
+
+
+int
+XHCI::_OpsHalt(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	uint32 cmd = self->ReadOpReg(XHCI_CMD);
+	self->fSavedCmd = cmd;
+	cmd &= ~(CMD_RUN | CMD_INTE);
+	self->WriteOpReg(XHCI_CMD, cmd);
+	if (self->WaitOpBits(XHCI_STS, STS_HCH, STS_HCH, 100000) != B_OK) {
+		dprintf("xhci: Suspend: controller did not halt\n");
+		return -1;
+	}
+	return 0;
+}
+
+
+void
+XHCI::_OpsDisableInterrupts(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	cpu_status status = disable_interrupts();
+	acquire_spinlock(&self->fSpinlock);
+	self->WriteRunReg32(XHCI_IMAN(0),
+		self->ReadRunReg32(XHCI_IMAN(0)) & ~IMAN_INTR_ENA);
+	self->WriteOpReg(XHCI_STS, self->ReadOpReg(XHCI_STS));
+	release_spinlock(&self->fSpinlock);
+	restore_interrupts(status);
+}
+
+
+void
+XHCI::_OpsAbortSuspend(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	if (self->fSavedCmd != 0)
+		self->WriteOpReg(XHCI_CMD, self->fSavedCmd);
+	MutexLocker locker(self->fSuspendLock);
+	self->fSuspending = false;
+}
+
+
+void
+XHCI::_OpsCommitSuspend(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	self->fSuspending = false;
+	atomic_set(&self->fSuspended, 1);
+}
+
+
+bool
+XHCI::_OpsBeginResume(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	return atomic_get(&self->fSuspended) != 0;
+}
+
+
+int
+XHCI::_OpsResetAndReprogram(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	if (self->ReadOpReg(XHCI_STS) == 0xffffffff) {
+		dprintf("xhci: Resume: controller vanished (0xffffffff)\n");
+		self->_ControllerGone();
+		return -1;
+	}
+
+	if (self->_IsIntelPortSwitchController())
+		self->_SwitchIntelPorts();
+
+	MutexLocker recoveryLocker(self->fRecoveryCommandLock);
+	MutexLocker eventLocker(self->fEventLock);
+	if (!self->Lock()) {
+		dprintf("xhci: Resume: unable to acquire bus lock\n");
+		return -1;
+	}
+
+	if (self->ControllerReset() != B_OK) {
+		dprintf("xhci: Resume: ControllerReset() failed\n");
+		self->Unlock();
+		return -1;
+	}
+
+	self->WriteOpReg(XHCI_STS, self->ReadOpReg(XHCI_STS));
+	self->WriteOpReg(XHCI_DNCTRL, 0);
+	self->WriteOpReg(XHCI_CONFIG, self->fSlotCount);
+
+	// Reset ring software state while keeping scratchpad pointers intact.
+	memset(self->fEventRing, 0, XHCI_MAX_EVENTS * sizeof(xhci_trb));
+	memset(self->fCmdRing, 0, XHCI_MAX_COMMANDS * sizeof(xhci_trb));
+	self->fCmdRing[XHCI_MAX_COMMANDS - 1].address = self->fCmdRingPhys;
+	for (uint32 i = 1; i <= self->fSlotCount && i < XHCI_MAX_DEVICES + 1; i++)
+		self->fDcba->baseAddress[i] = 0;
+
+	self->fEventIdx = 0;
+	self->fCmdIdx = 0;
+	self->fEventCcs = 1;
+	self->fCmdCcs = 1;
+	self->fCmdAddr = 0;
+
+	self->fErst->rs_addr = self->fErstPhys + sizeof(xhci_erst_element);
+	self->fErst->rs_size = XHCI_MAX_EVENTS;
+	self->fErst->rsvdz = 0;
+
+	// Ensure ring/DCBA/ERST zeroing reaches memory before DMA starts.
+	xhci_dma_write_barrier();
+
+	self->WriteOpReg(XHCI_DCBAAP_LO, (uint32)self->fDcbaPhys);
+	self->WriteOpReg(XHCI_DCBAAP_HI, (uint32)(self->fDcbaPhys >> 32));
+	self->WriteRunReg32(XHCI_ERSTSZ(0), XHCI_ERSTS_SET(1));
+	self->WriteRunReg32(XHCI_ERDP_LO(0), (uint32)self->fErst->rs_addr);
+	self->WriteRunReg32(XHCI_ERDP_HI(0), (uint32)(self->fErst->rs_addr >> 32));
+	self->WriteRunReg32(XHCI_ERSTBA_LO(0), (uint32)self->fErstPhys);
+	self->WriteRunReg32(XHCI_ERSTBA_HI(0), (uint32)(self->fErstPhys >> 32));
+	self->WriteOpReg(XHCI_CRCR_LO, (uint32)self->fCmdRingPhys | CRCR_RCS);
+	self->WriteOpReg(XHCI_CRCR_HI, (uint32)(self->fCmdRingPhys >> 32));
+
+	self->WriteRunReg32(XHCI_IMOD(0),
+		self->_IsIntelLynxPointOrSimilar() ? 0x000003f8 : 0x000001f4);
+
+	// Clear fSuspended under fSpinlock before enabling hardware IRQs so
+	// level-triggered interrupts cannot storm while STS goes unacknowledged.
+	cpu_status irqs = disable_interrupts();
+	acquire_spinlock(&self->fSpinlock);
+	atomic_set(&self->fSuspended, 0);
+	self->WriteOpReg(XHCI_STS, self->ReadOpReg(XHCI_STS));
+	self->WriteRunReg32(XHCI_IMAN(0),
+		self->ReadRunReg32(XHCI_IMAN(0)) | IMAN_INTR_ENA);
+	self->WriteOpReg(XHCI_CMD, CMD_RUN | CMD_INTE | CMD_HSEE);
+	release_spinlock(&self->fSpinlock);
+	restore_interrupts(irqs);
+
+	if (self->WaitOpBits(XHCI_STS, STS_HCH, 0, 100000) != B_OK) {
+		dprintf("xhci: Resume: HCH start up timeout\n");
+		irqs = disable_interrupts();
+		acquire_spinlock(&self->fSpinlock);
+		self->WriteRunReg32(XHCI_IMAN(0),
+			self->ReadRunReg32(XHCI_IMAN(0)) & ~IMAN_INTR_ENA);
+		atomic_set(&self->fSuspended, 1);
+		release_spinlock(&self->fSpinlock);
+		restore_interrupts(irqs);
+		self->Unlock();
+		return -1;
+	}
+
+	self->Unlock();
+	return 0;
+}
+
+
+void
+XHCI::_OpsNotifyPorts(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	if (self->fRootHub != NULL) {
+		for (uint8 i = 0; i < self->fPortCount; i++)
+			self->fRootHub->RequestReenumerate(i);
+		self->fStack->TriggerExplore();
+	}
+}
+
+
+void
+XHCI::_OpsFinishResume(void* cookie)
+{
+	XHCI* self = static_cast<XHCI*>(cookie);
+	MutexLocker locker(self->fSuspendLock);
+	atomic_set(&self->fSuspended, 0);
+}
+
+
+UsbHcSuspendOps
+XHCI::_MakeSuspendOps()
+{
+	UsbHcSuspendOps ops = {
+		this,
+		_OpsHasController,
+		_OpsBeginSuspend,
+		_OpsHalt,
+		_OpsDisableInterrupts,
+		_OpsAbortSuspend,
+		_OpsCommitSuspend,
+		_OpsBeginResume,
+		_OpsResetAndReprogram,
+		_OpsNotifyPorts,
+		_OpsFinishResume
+	};
+	return ops;
+}
+
+
+status_t
+XHCI::Suspend(int32 /*state*/)
+{
+	UsbHcSuspendOps ops = _MakeSuspendOps();
+	return usb_hc_suspend_sequence(&ops);
+}
+
+
+status_t
+XHCI::Resume()
+{
+	UsbHcSuspendOps ops = _MakeSuspendOps();
+	return usb_hc_resume_sequence(&ops);
 }
 
 
@@ -1339,7 +1630,7 @@ XHCI::SubmitTransfer(Transfer *transfer)
 	if (transfer->TransferPipe()->DeviceAddress() == 1)
 		return fRootHub->ProcessTransfer(this, transfer);
 
-	if (atomic_get(&fGone) != 0)
+	if (atomic_get(&fGone) != 0 || atomic_get(&fSuspended) != 0)
 		return B_DEV_NOT_READY;
 
 	TRACE("SubmitTransfer(%p)\n", transfer);
@@ -3149,6 +3440,9 @@ XHCI::GetPortStatus(uint8 index, usb_port_status* status)
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
 
+	if (atomic_get(&fSuspended) != 0)
+		return B_DEV_NOT_READY;
+
 	status->status = status->change = 0;
 	uint32 portStatus = ReadOpReg(XHCI_PORTSC(index));
 	TRACE("port %" B_PRId8 " status=0x%08" B_PRIx32 "\n", index, portStatus);
@@ -3221,7 +3515,7 @@ XHCI::SetPortFeature(uint8 index, uint16 feature)
 	TRACE("set port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
-	if (atomic_get(&fGone) != 0)
+	if (atomic_get(&fGone) != 0 || atomic_get(&fSuspended) != 0)
 		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
@@ -3259,7 +3553,7 @@ XHCI::ClearPortFeature(uint8 index, uint16 feature)
 	TRACE("clear port feature index %u feature %u\n", index, feature);
 	if (index >= fPortCount)
 		return B_BAD_INDEX;
-	if (atomic_get(&fGone) != 0)
+	if (atomic_get(&fGone) != 0 || atomic_get(&fSuspended) != 0)
 		return B_DEV_NOT_READY;
 
 	uint32 portRegister = XHCI_PORTSC(index);
@@ -3391,6 +3685,9 @@ XHCI::Interrupt()
 {
 	SpinLocker _(&fSpinlock);
 
+	if (atomic_get(&fSuspended) != 0)
+		return B_UNHANDLED_INTERRUPT;
+
 	uint32 status = ReadOpReg(XHCI_STS);
 	if (status == 0xffffffff) {
 		// The controller has left the bus: the interrupt is not ours.
@@ -3436,7 +3733,7 @@ XHCI::Ring(uint8 slot, uint8 endpoint)
 		panic("Ring() invalid slot/endpoint combination\n");
 	if (slot > fSlotCount || endpoint >= XHCI_MAX_ENDPOINTS)
 		panic("Ring() invalid slot or endpoint\n");
-	if (atomic_get(&fGone) != 0)
+	if (atomic_get(&fGone) != 0 || atomic_get(&fSuspended) != 0)
 		return;
 
 	// Make sure the controller sees the TRBs before the doorbell.
@@ -4101,12 +4398,16 @@ XHCI::DumpRing(xhci_trb *trbs, uint32 size)
 status_t
 XHCI::DoCommand(xhci_trb* trb)
 {
-	if (atomic_get(&fGone) != 0)
+	if (atomic_get(&fGone) != 0 || atomic_get(&fSuspended) != 0)
 		return B_DEV_NOT_READY;
 
 	if (!Lock()) {
 		TRACE("Unable to get lock!\n");
 		return B_ERROR;
+	}
+	if (atomic_get(&fGone) != 0 || atomic_get(&fSuspended) != 0) {
+		Unlock();
+		return B_DEV_NOT_READY;
 	}
 
 	QueueCommand(trb);
