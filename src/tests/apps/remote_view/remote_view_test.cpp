@@ -401,6 +401,27 @@ check_empty_line_array()
 }
 
 
+static void
+check_transform()
+{
+	start_client();
+	const BRect clipping(100, 100, 199, 199);
+	Message(RP_CONSTRAIN_CLIPPING_REGION).Add((int32)1).Add(clipping).Send();
+	// not the identity, sx, shy, shx, sy, tx, ty
+	Message(RP_SET_TRANSFORM).Add(false).Add(1.0).Add(0.0).Add(0.0).Add(1.0)
+		.Add(120.0).Add(120.0).Send();
+	check_updates("update of a transformation alone", BRect());
+
+	Message(RP_FILL_RECT).Add(BRect(0, 0, 19, 19)).Send();
+	check_updates("update of a transformed rect", clipping);
+	check("transformed rect", count_black(BRect(120, 120, 139, 139)) == 400);
+
+	Message(RP_SET_TRANSFORM).Add(true).Send();
+	Message(RP_FILL_RECT).Add(BRect(110, 110, 114, 114)).Send();
+	check_updates("update without the transformation", BRect(110, 110, 114, 114));
+}
+
+
 int
 main(int argc, char** argv)
 {
@@ -429,5 +450,6 @@ main(int argc, char** argv)
 	check_polygon("polygon with 40000 points", 40000, 40000);
 	check_polygon("polygon without its points", 100000000, 3);
 	check_empty_line_array();
+	check_transform();
 	finish(sFailed ? kFailed : kPassed, "all checks are done");
 }

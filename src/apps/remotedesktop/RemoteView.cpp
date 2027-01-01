@@ -51,6 +51,7 @@ typedef struct engine_state {
 	BRegion		clipping_region;
 	float		pen_size;
 	bool		sync_drawing;
+	bool		transformed;
 } engine_state;
 
 
@@ -411,6 +412,7 @@ RemoteView::_CreateState(uint32 token)
 	state->clipping_region.MakeEmpty();
 	state->pen_size = 0;
 	state->sync_drawing = true;
+	state->transformed = false;
 
 	fStates.AddItem(state, -index - 1);
 	return state;
@@ -718,6 +720,7 @@ RemoteView::_DrawThread()
 					continue;
 
 				offscreen->SetTransform(transform);
+				state->transformed = !transform.IsIdentity();
 				break;
 			}
 
@@ -1414,6 +1417,11 @@ RemoteView::_DrawThread()
 		}
 
 		if (syncDrawing) {
+			// The region doesn't include the transformation, but nothing is drawn
+			// outside of the clipping.
+			if (state->transformed && invalidRegion.CountRects() > 0)
+				invalidRegion = clippingRegion;
+
 			offscreen->Sync();
 			Invalidate(&invalidRegion);
 		}
