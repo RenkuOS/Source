@@ -46,6 +46,7 @@ using namespace BPrivate;
 
 static BObjectList<BBitmap> sBitmapList;
 static mutex sBitmapListLock = MUTEX_INITIALIZER("BBitmap list");
+static int32 sLastBitmapID = 0;
 
 
 void
@@ -65,6 +66,24 @@ BBitmap::Private::Private(BBitmap* bitmap)
 	:
 	fBitmap(bitmap)
 {
+}
+
+
+/*!	Returns the current server token of the bitmap that had \a id when it was
+	used, or -1 if that was deleted since.
+*/
+/*static*/ int32
+BBitmap::Private::ServerTokenForID(int32 id)
+{
+	// Bitmaps get new tokens while this is held
+	BPrivate::AppServerLink lockLink;
+	MutexLocker _(sBitmapListLock);
+	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
+		BBitmap* bitmap = sBitmapList.ItemAt(i);
+		if (bitmap->fID == id)
+			return bitmap->fServerToken;
+	}
+	return -1;
 }
 
 
@@ -1249,6 +1268,7 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 			} else {
 				MutexLocker _(sBitmapListLock);
 				sBitmapList.AddItem(this);
+				fID = ++sLastBitmapID;
 			}
 		}
 		fWindow = NULL;
