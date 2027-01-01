@@ -86,6 +86,7 @@ TimeZoneView::TimeZoneView(const char* name)
 	:
 	BGroupView(name, B_HORIZONTAL, B_USE_DEFAULT_SPACING),
 	fGmtTime(NULL),
+	fLastUpdateMinute(-1),
 	fUseGmtTime(false),
 	fCurrentZoneItem(NULL),
 	fOldZoneItem(NULL),
@@ -103,7 +104,7 @@ TimeZoneView::CheckCanRevert()
 	// check GMT vs Local setting
 	bool enable = fUseGmtTime != fOldUseGmtTime;
 
-	return enable || fCurrentZoneItem != fOldZoneItem;
+	return enable || fCurrentTimeZone.ID() != fOldTimeZone.ID();
 }
 
 
@@ -135,11 +136,9 @@ TimeZoneView::DoLayout()
 
 	// Show the current zone only once: later layouts must not take back what
 	// the user has selected since.
-	if (fCurrentZoneItem != NULL && !fSelectionShown) {
+	if (!fSelectionShown) {
 		fSelectionShown = true;
-		fZoneList->Select(fZoneList->IndexOf(fCurrentZoneItem));
-		fCurrent->SetText(fCurrentZoneItem->Text());
-		fZoneList->ScrollToSelection();
+		_SelectCurrentZone();
 	}
 }
 
@@ -171,6 +170,7 @@ TimeZoneView::MessageReceived(BMessage* message)
 		case H_SET_TIME_ZONE:
 		{
 			_SetSystemTimeZone();
+			Window()->PostMessage(kMsgChange);
 			break;
 		}
 
@@ -240,6 +240,7 @@ TimeZoneView::_InitView()
 	else
 		fLocalTime->SetValue(B_CONTROL_ON);
 	_ShowOrHidePreview();
+	_UpdateCurrent();
 	fOldUseGmtTime = fUseGmtTime;
 
 	BLayoutBuilder::Group<>(this)
@@ -267,8 +268,8 @@ TimeZoneView::_InitView()
 void
 TimeZoneView::_BuildZoneMenu()
 {
-	BTimeZone defaultTimeZone;
-	BLocaleRoster::Default()->GetDefaultTimeZone(&defaultTimeZone);
+	BLocaleRoster::Default()->GetDefaultTimeZone(&fCurrentTimeZone);
+	fOldTimeZone = fCurrentTimeZone;
 
 	BLanguage language;
 	BLocale::Default()->GetLanguage(&language);
@@ -409,7 +410,7 @@ TimeZoneView::_BuildZoneMenu()
 			}
 			zoneItemMap[fullZoneID] = zoneItem;
 
-			if (timeZone->ID() == defaultTimeZone.ID()) {
+			if (timeZone->ID() == fCurrentTimeZone.ID()) {
 				fCurrentZoneItem = zoneItem;
 				if (countryItem != NULL)
 					countryItem->SetExpanded(true);
@@ -468,26 +469,44 @@ TimeZoneView::_BuildZoneMenu()
 void
 TimeZoneView::_Revert()
 {
-	fCurrentZoneItem = fOldZoneItem;
-
-	if (fCurrentZoneItem != NULL) {
-		int32 currentZoneIndex = fZoneList->IndexOf(fCurrentZoneItem);
-		fZoneList->Select(currentZoneIndex);
-	} else
-		fZoneList->DeselectAll();
-	fZoneList->ScrollToSelection();
-
 	fUseGmtTime = fOldUseGmtTime;
 	if (fUseGmtTime)
 		fGmtTime->SetValue(B_CONTROL_ON);
 	else
 		fLocalTime->SetValue(B_CONTROL_ON);
-	_ShowOrHidePreview();
 
 	_UpdateGmtSettings();
-	_SetSystemTimeZone();
-	_UpdatePreview();
+
+	// The old zone might not be in the list, so this can't depend on the
+	// selection.
+	if (fCurrentTimeZone.ID() != fOldTimeZone.ID())
+		_SetSystemTimeZone(fOldTimeZone, fOldZoneItem);
+
+	_SelectCurrentZone();
 	_UpdateCurrent();
+	_UpdatePreview();
+}
+
+
+void
+TimeZoneView::_SelectCurrentZone()
+{
+	if (fCurrentZoneItem == NULL) {
+		fZoneList->DeselectAll();
+		return;
+	}
+
+	// Items in a collapsed region or country can't be selected
+	BListItem* country = fZoneList->Superitem(fCurrentZoneItem);
+	if (country != NULL) {
+		BListItem* region = fZoneList->Superitem(country);
+		if (region != NULL)
+			fZoneList->Expand(region);
+		fZoneList->Expand(country);
+	}
+
+	fZoneList->Select(fZoneList->IndexOf(fCurrentZoneItem));
+	fZoneList->ScrollToSelection();
 }
 
 
@@ -503,6 +522,7 @@ TimeZoneView::_UpdatePreview()
 	if (item == NULL || !item->HasTimeZone()) {
 		fPreview->SetText("");
 		fPreview->SetTime("");
+		fSetZone->SetEnabled(false);
 		return;
 	}
 
@@ -510,18 +530,16 @@ TimeZoneView::_UpdatePreview()
 	fPreview->SetText(item->Text());
 	fPreview->SetTime(timeString.String());
 
-	fSetZone->SetEnabled((strcmp(fCurrent->Text(), item->Text()) != 0));
+	fSetZone->SetEnabled(item->ID() != fCurrentTimeZone.ID());
 }
 
 
 void
 TimeZoneView::_UpdateCurrent()
 {
-	if (fCurrentZoneItem == NULL)
-		return;
-
-	BString timeString = _FormatTime(fCurrentZoneItem->TimeZone());
-	fCurrent->SetText(fCurrentZoneItem->Text());
+	BString timeString = _FormatTime(fCurrentTimeZone);
+	fCurrent->SetText(fCurrentZoneItem != NULL
+		? fCurrentZoneItem->Text() : fCurrentTimeZone.Name().String());
 	fCurrent->SetTime(timeString.String());
 }
 
@@ -529,11 +547,6 @@ TimeZoneView::_UpdateCurrent()
 void
 TimeZoneView::_SetSystemTimeZone()
 {
-	/*	Set system timezone for all different API levels. How to do this?
-	 *	1) tell locale-roster about new default timezone
-	 *	2) tell kernel about new timezone offset
-	 */
-
 	int32 selection = fZoneList->CurrentSelection();
 	if (selection < 0)
 		return;
@@ -543,17 +556,28 @@ TimeZoneView::_SetSystemTimeZone()
 	if (item == NULL || !item->HasTimeZone())
 		return;
 
+	_SetSystemTimeZone(item->TimeZone(), item);
+	_UpdateCurrent();
+	_UpdatePreview();
+}
+
+
+void
+TimeZoneView::_SetSystemTimeZone(const BTimeZone& timeZone,
+	TimeZoneListItem* item)
+{
+	/*	Set system timezone for all different API levels. How to do this?
+	 *	1) tell locale-roster about new default timezone
+	 *	2) tell kernel about new timezone offset
+	 */
+
+	fCurrentTimeZone = timeZone;
 	fCurrentZoneItem = item;
-	const BTimeZone& timeZone = item->TimeZone();
 
 	MutableLocaleRoster::Default()->SetDefaultTimeZone(timeZone);
 
 	_kern_set_timezone(timeZone.OffsetFromGMT(), timeZone.ID().String(),
 		timeZone.ID().Length());
-
-	fSetZone->SetEnabled(false);
-	fLastUpdateMinute = -1;
-		// just to trigger updating immediately
 }
 
 
@@ -565,13 +589,8 @@ TimeZoneView::_FormatTime(const BTimeZone& timeZone)
 	time_t now = time(NULL);
 	bool rtcIsGMT;
 	_kern_get_real_time_clock_is_gmt(&rtcIsGMT);
-	if (!rtcIsGMT) {
-		int32 currentOffset
-			= fCurrentZoneItem != NULL && fCurrentZoneItem->HasTimeZone()
-				? fCurrentZoneItem->OffsetFromGMT()
-				: 0;
-		now -= timeZone.OffsetFromGMT() - currentOffset;
-	}
+	if (!rtcIsGMT)
+		now -= timeZone.OffsetFromGMT() - fCurrentTimeZone.OffsetFromGMT();
 	fTimeFormat.Format(result, now, B_SHORT_TIME_FORMAT, &timeZone);
 
 	return result;
