@@ -1907,9 +1907,10 @@ TCPEndpoint::_ShouldReceive() const
 
 int32
 TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
-	net_buffer* buffer)
+	net_buffer* buffer, bool& _aborted)
 {
 	MutexLocker _(fLock);
+	_aborted = false;
 
 	TRACE("Spawn()");
 	// Reset local address, so we don't end up with an invalid address in case of failure
@@ -1917,6 +1918,7 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	if (ProtocolSocket::Open() != B_OK) {
 		T(Error(this, "opening failed", __LINE__));
+		_aborted = (fState == CLOSED);
 		return DROP;
 	}
 
@@ -1929,12 +1931,14 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 		T(Error(this, "binding failed", __LINE__));
 		fState = CLOSED;
 		T(State(this));
+		_aborted = true;
 		return DROP;
 	}
 	if (_PrepareSendPath(buffer->source) != B_OK) {
 		T(Error(this, "prepare send faild", __LINE__));
 		fState = CLOSED;
 		T(State(this));
+		_aborted = true;
 		return DROP;
 	}
 
@@ -1962,13 +1966,16 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	if (status != B_OK) {
 		T(Error(this, "sending failed", __LINE__));
+		_aborted = (fState == CLOSED);
 		return DROP;
 	}
 
 	segment.flags &= ~TCP_FLAG_SYNCHRONIZE;
 		// we handled this flag now, it must not be set for further processing
 
-	return _Receive(segment, buffer);
+	int32 action = _Receive(segment, buffer);
+	_aborted = (fState == CLOSED);
+	return action;
 }
 
 
@@ -2008,11 +2015,19 @@ TCPEndpoint::_ListenReceive(tcp_segment_header& segment, net_buffer* buffer)
 		return DROP;
 	}
 
+	// Hold our own reference to newSocket across _Spawn() so a concurrent
+	// incoming RST on another receive thread cannot free newSocket/child
+	// before _ListenReceive() finishes.
+	gSocketModule->acquire_socket(newSocket);
+
 	TCPEndpoint* child = (TCPEndpoint*)newSocket->first_protocol;
-	int32 action = child->_Spawn(this, segment, buffer);
+	bool aborted = false;
+	int32 action = child->_Spawn(this, segment, buffer, aborted);
 	// Defer set_aborted() until the child lock is released.
-	if (child->State() == CLOSED)
+	if (aborted)
 		gSocketModule->set_aborted(newSocket);
+
+	gSocketModule->release_socket(newSocket);
 	return action;
 }
 

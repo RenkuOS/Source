@@ -22,6 +22,8 @@ SimpleTest udp_sendto_any_test : udp_sendto_any_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;
 
 SimpleTest tcp_server : tcp_server.c : $(TARGET_NETWORK_LIBS) ;
+SimpleTest tcp_listen_rst_race_test : tcp_listen_rst_race_test.c
+	: $(TARGET_NETWORK_LIBS) ;
 SimpleTest tcp_client : tcp_client.c : $(TARGET_NETWORK_LIBS) ;
 SimpleTest sock_nonblock_test : sock_nonblock_test.cpp
 	: $(TARGET_NETWORK_LIBS) ;

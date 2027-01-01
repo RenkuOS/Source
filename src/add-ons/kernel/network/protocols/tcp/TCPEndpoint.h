@@ -114,7 +114,7 @@ private:
 			status_t	_ClosedReceiveStatus() const;
 			void		_HandleReset(status_t error);
 			int32		_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
-							net_buffer* buffer);
+							net_buffer* buffer, bool& _aborted);
 			int32		_ListenReceive(tcp_segment_header& segment,
 							net_buffer* buffer);
 			int32		_SynchronizeSentReceive(tcp_segment_header& segment,
