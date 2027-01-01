@@ -184,8 +184,10 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 		// NOTE: the client handles clearing to white in case the flags
 		// indicate this is needed
 	} else {
-		// Allocation failed for buffer or bitmap list
-		free(buffer);
+		// Allocation failed for buffer or bitmap list. Only free buffer if
+		// it was heap-allocated (not client-allocator or overlay memory).
+		if (bitmap->fMemory == NULL && bitmap->Overlay() == NULL)
+			free(buffer);
 		delete bitmap;
 		bitmap = NULL;
 	}
