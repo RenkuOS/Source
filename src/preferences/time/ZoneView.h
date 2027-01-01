@@ -72,6 +72,7 @@ private:
 			TimeZoneListItem*	fCurrentZoneItem;
 			TimeZoneListItem*	fOldZoneItem;
 			bool				fInitialized;
+			bool				fSelectionShown;
 
 			BTimeFormat			fTimeFormat;
 };

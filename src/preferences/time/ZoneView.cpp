@@ -89,7 +89,8 @@ TimeZoneView::TimeZoneView(const char* name)
 	fUseGmtTime(false),
 	fCurrentZoneItem(NULL),
 	fOldZoneItem(NULL),
-	fInitialized(false)
+	fInitialized(false),
+	fSelectionShown(false)
 {
 	_ReadRTCSettings();
 	_InitView();
@@ -131,7 +132,11 @@ void
 TimeZoneView::DoLayout()
 {
 	BView::DoLayout();
-	if (fCurrentZoneItem != NULL) {
+
+	// Show the current zone only once: later layouts must not take back what
+	// the user has selected since.
+	if (fCurrentZoneItem != NULL && !fSelectionShown) {
+		fSelectionShown = true;
 		fZoneList->Select(fZoneList->IndexOf(fCurrentZoneItem));
 		fCurrent->SetText(fCurrentZoneItem->Text());
 		fZoneList->ScrollToSelection();
