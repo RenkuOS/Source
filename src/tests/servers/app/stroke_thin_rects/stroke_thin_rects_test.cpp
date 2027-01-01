@@ -17,6 +17,7 @@
 */
 
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -139,6 +140,55 @@ check(const BBitmap& bitmap, BRect rect, int32 penSize)
 }
 
 
+/*!	Strokes a single pixel with round joins, much enlarged, and returns whether
+	that is a circle, as smooth as one drawn at that size.
+*/
+static bool
+check_round_joins(BView* view, const BBitmap& bitmap, bool withGradient)
+{
+	const float kScale = 16;
+	const float kPenSize = 4;
+	const float kRadius = kScale * kPenSize / 2;
+	const float kCenter = kSize / 2;
+
+	memset(bitmap.Bits(), 255, bitmap.BitsLength());
+	view->PushState();
+	view->SetHighColor(0, 0, 0);
+	view->SetPenSize(kPenSize);
+	view->SetLineMode(B_ROUND_CAP, B_ROUND_JOIN);
+	view->SetTransform(BAffineTransform(kScale, 0, 0, kScale, kCenter,
+		kCenter));
+	if (withGradient) {
+		BGradientLinear gradient(BPoint(0, 0), BPoint(kSize, 0));
+		gradient.AddColor((rgb_color){ 0, 0, 0, 255 }, 0);
+		gradient.AddColor((rgb_color){ 0, 0, 0, 255 }, 255);
+		view->StrokeRect(BRect(0, 0, 0, 0), gradient);
+	} else
+		view->StrokeRect(BRect(0, 0, 0, 0));
+	view->PopState();
+	view->Sync();
+
+	for (int32 y = 0; y < kSize; y++) {
+		for (int32 x = 0; x < kSize; x++) {
+			// Pixels on the edge can have any color.
+			const float distance = hypotf(x + 0.5 - kCenter, y + 0.5 - kCenter);
+			if (fabsf(distance - kRadius) <= 1.3)
+				continue;
+
+			const int expected = distance < kRadius ? 0 : 255;
+			const uint8* pixel = (const uint8*)bitmap.Bits()
+				+ y * bitmap.BytesPerRow() + x * 4;
+			if (abs(pixel[1] - expected) > kTolerance) {
+				printf("  pixel %d, %d is %d, expected %d\n", (int)x, (int)y,
+					pixel[1], expected);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+
 int
 main()
 {
@@ -173,6 +223,14 @@ main()
 					failures++;
 				}
 			}
+		}
+	}
+
+	for (int i = 0; i < 2; i++) {
+		count++;
+		if (!check_round_joins(view, bitmap, i == 1)) {
+			printf("WRONG: enlarged round joins%s\n", i == 1 ? ", gradient" : "");
+			failures++;
 		}
 	}
 

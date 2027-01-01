@@ -938,6 +938,7 @@ Painter::StrokeRect(const BRect& r) const
 		// special case rects with one pixel height or width
 		agg::rounded_rect outline = thin_rect_outline(a, b, fPenSize,
 			fLineJoinMode);
+		outline.approximation_scale(fTransform.scale());
 		return _FillPath(outline);
 	}
 
@@ -975,6 +976,7 @@ Painter::StrokeRect(const BRect& r, const BGradient& gradient)
 		// special case rects with one pixel height or width
 		agg::rounded_rect outline = thin_rect_outline(a, b, fPenSize,
 			fLineJoinMode);
+		outline.approximation_scale(fTransform.scale());
 		return _FillPath(outline, gradient);
 	}
 
