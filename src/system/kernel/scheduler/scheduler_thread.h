@@ -25,6 +25,7 @@ private:
 
 	inline	int32		_GetMinimalPriority() const;
 
+			CoreEntry*	_ChooseFreeCore() const;
 	inline	CoreEntry*	_ChooseCore() const;
 	inline	CPUEntry*	_ChooseCPU(CoreEntry* core,
 							bool& rescheduleNeeded) const;
@@ -206,6 +207,12 @@ ThreadData::Rebalance() const
 	SCHEDULER_ENTER_FUNCTION();
 
 	ASSERT(!gSingleCore);
+
+	if (gFastestCoreSpeed != gSlowestCoreSpeed && GetLoad() >= kLowLoad) {
+		CoreEntry* core = _ChooseFreeCore();
+		if (core != NULL)
+			return core;
+	}
 	return gCurrentMode->rebalance(this);
 }
 

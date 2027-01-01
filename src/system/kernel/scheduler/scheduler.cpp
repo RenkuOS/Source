@@ -830,12 +830,18 @@ init()
 
 	new(&gIdlePackageList) IdlePackageList;
 
+	gFastestCoreSpeed = gSlowestCoreSpeed = gCPU[0].core_speed;
+	for (int32 i = 1; i < cpuCount; i++) {
+		gFastestCoreSpeed = std::max(gFastestCoreSpeed, gCPU[i].core_speed);
+		gSlowestCoreSpeed = std::min(gSlowestCoreSpeed, gCPU[i].core_speed);
+	}
+
 	for (int32 i = 0; i < cpuCount; i++) {
 		CoreEntry* core = &gCoreEntries[sCPUToCore[i]];
 		PackageEntry* package = &gPackageEntries[sCPUToPackage[i]];
 
 		package->Init(sCPUToPackage[i]);
-		core->Init(sCPUToCore[i], package);
+		core->Init(sCPUToCore[i], package, gCPU[i].core_speed);
 		gCPUEntries[i].Init(i, core);
 
 		core->AddCPU(&gCPUEntries[i]);

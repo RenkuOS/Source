@@ -1424,6 +1424,8 @@ detect_cpu(int currentCPU, bool full = true)
 		detect_amd_patch_level(cpu);
 
 	cpu->arch.hybrid_type = get_hybrid_cpu_type();
+	cpu->core_speed = cpu->arch.hybrid_type == 0x40 ? 1 : 0;
+		// "Core" is faster than "Atom"
 
 #if DUMP_FEATURE_STRING
 	dump_feature_string(currentCPU, cpu);
