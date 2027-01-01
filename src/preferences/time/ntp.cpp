@@ -71,7 +71,7 @@ struct ufixed64 {
 	bigtime_t Usecs()
 	{
 		uint32 seconds = Integer() - kSecondsBetween1900And1970;
-		uint32 usecs = Fraction() * 1000000L / 0x100000000LL;
+		uint32 usecs = Fraction() * 1000000LL / 0x100000000LL;
 		return seconds * 1000000LL + usecs;
 	}
 };
@@ -122,6 +122,8 @@ status_t
 ntp_update_time(const char* hostname, const char** errorString,
 	int32* errorCode)
 {
+	*errorCode = 0;
+
 	BNetworkAddressResolver resolver(hostname, NTP_PORT);
 	BNetworkAddress address;
 	uint32 cookie = 0;
@@ -185,7 +187,7 @@ ntp_update_time(const char* hostname, const char** errorString,
 	} while (status == -1 && errno == EINTR);
 	if (status <= 0) {
 		*errorString = B_TRANSLATE("Waiting for answer failed");
-		*errorCode = errno;
+		*errorCode = status == 0 ? B_TIMED_OUT : errno;
 		close(connection);
 		return B_ERROR;
 	}
@@ -195,10 +197,12 @@ ntp_update_time(const char* hostname, const char** errorString,
 	message.transmit_timestamp.SetTo(0);
 
 	socklen_t addressSize = address.Length();
-	if (recvfrom(connection, reinterpret_cast<char*>(&message), sizeof(ntp_data), 0,
-			&address.SockAddr(), &addressSize) < (ssize_t)sizeof(ntp_data)) {
+	ssize_t received = recvfrom(connection, reinterpret_cast<char*>(&message),
+		sizeof(ntp_data), 0, &address.SockAddr(), &addressSize);
+	if (received < (ssize_t)sizeof(ntp_data)) {
 		*errorString = B_TRANSLATE("Message receiving failed");
-		*errorCode = errno;
+		if (received < 0)
+			*errorCode = errno;
 		close(connection);
 		return B_ERROR;
 	}
