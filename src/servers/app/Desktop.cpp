@@ -4400,7 +4400,8 @@ void
 Desktop::_SendFakeMouseMoved(Window* window)
 {
 	int32 viewToken = B_NULL_TOKEN;
-	EventTarget* target = NULL;
+	BMessenger target;
+	bool hasTarget = false;
 
 	LockAllWindows();
 
@@ -4412,8 +4413,10 @@ Desktop::_SendFakeMouseMoved(Window* window)
 		window->MouseMoved(&message, fLastMousePosition, &viewToken, true,
 			true);
 
-		if (viewToken != B_NULL_TOKEN)
-			target = &window->EventTarget();
+		if (viewToken != B_NULL_TOKEN) {
+			target = window->EventTarget().Messenger();
+			hasTarget = true;
+		}
 	}
 
 	if (viewToken != B_NULL_TOKEN)
@@ -4425,8 +4428,8 @@ Desktop::_SendFakeMouseMoved(Window* window)
 
 	UnlockAllWindows();
 
-	if (target != NULL)
-		EventDispatcher().SendFakeMouseMoved(*target, viewToken);
+	if (hasTarget)
+		EventDispatcher().SendFakeMouseMoved(target, viewToken);
 }
 
 

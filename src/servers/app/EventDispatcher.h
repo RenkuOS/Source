@@ -84,7 +84,7 @@ class EventDispatcher : public BLocker {
 		void SetKeyboardFilter(EventFilter* filter);
 
 		void GetMouse(BPoint& where, int32& buttons);
-		void SendFakeMouseMoved(EventTarget& target, int32 viewToken);
+		void SendFakeMouseMoved(const BMessenger& target, int32 viewToken);
 		bigtime_t IdleTime();
 
 		bool HasCursorThread();

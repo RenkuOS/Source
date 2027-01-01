@@ -498,7 +498,7 @@ EventDispatcher::GetMouse(BPoint& where, int32& buttons)
 
 
 void
-EventDispatcher::SendFakeMouseMoved(EventTarget& target, int32 viewToken)
+EventDispatcher::SendFakeMouseMoved(const BMessenger& target, int32 viewToken)
 {
 	if (fStream == NULL)
 		return;
@@ -507,7 +507,7 @@ EventDispatcher::SendFakeMouseMoved(EventTarget& target, int32 viewToken)
 	if (fakeMove == NULL)
 		return;
 
-	fakeMove->AddMessenger("target", target.Messenger());
+	fakeMove->AddMessenger("target", target);
 	fakeMove->AddInt32("view_token", viewToken);
 
 	fStream->InsertEvent(fakeMove);
