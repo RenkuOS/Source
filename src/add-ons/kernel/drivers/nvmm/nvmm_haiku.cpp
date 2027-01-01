@@ -1428,6 +1428,11 @@ nvmm_sleep_suspend(void* cookie, int32 state)
 {
 	(void)cookie;
 	(void)state;
+	if (nvmm_nmachines > 0) {
+		dprintf("nvmm: refusing S3 suspend while %u VM(s) active\n",
+			nvmm_nmachines);
+		return B_BUSY;
+	}
 	nvmm_suspend();
 	nvmm_vtd_suspend();
 	return B_OK;
