@@ -32,19 +32,26 @@ compat_open(const char *name, uint32 flags, void **cookie)
 	int i;
 	status_t status;
 
+	// An interface whose hardware went away is freed when it is not open.
+	mutex_lock(&gHotplugLock);
+
 	for (i = 0; i < MAX_DEVICES; i++) {
 		if (gDevices[i] != NULL && (gDevices[i]->flags & DEVICE_GONE) == 0
 			&& !strcmp(gDevices[i]->device_name, name))
 			break;
 	}
 
-	if (i == MAX_DEVICES)
+	if (i == MAX_DEVICES) {
+		mutex_unlock(&gHotplugLock);
 		return B_ERROR;
+	}
 
 	ifp = gDevices[i];
 	if_printf(ifp, "compat_open(0x%" B_PRIx32 ")\n", flags);
 
-	if (atomic_or(&ifp->open_count, 1))
+	bool busy = atomic_or(&ifp->open_count, 1) != 0;
+	mutex_unlock(&gHotplugLock);
+	if (busy)
 		return B_BUSY;
 
 	IFF_LOCKGIANT(ifp);
@@ -111,13 +118,7 @@ compat_free(void *cookie)
 
 	// TODO: empty out the send queue
 
-	atomic_and(&ifp->open_count, 0);
-
-	if ((ifp->flags & DEVICE_GONE) != 0) {
-		// the hardware went away: let the device go now that the stack is
-		// done with it (that frees the interface)
-		_fbsd_detach_gone_devices();
-	}
+	_fbsd_device_freed(ifp);
 	return B_OK;
 }
 

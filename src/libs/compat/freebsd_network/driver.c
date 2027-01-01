@@ -49,7 +49,7 @@ int32 gDeviceCount;
 
 static driver_t* sPCIDrivers[8];
 	// the driver's PCI drivers, for the devices that are plugged in later
-static mutex sHotplugLock = MUTEX_INITIALIZER("fbsd hot plug");
+mutex gHotplugLock = MUTEX_INITIALIZER("fbsd hot plug");
 	// serializes attaching and detaching after the driver was loaded
 
 
@@ -389,19 +389,24 @@ detach_gone_root_devices(void)
 }
 
 
+/*!	The stack is done with the interface. If its hardware went away, this frees
+	it; that can happen as soon as it does not count as open anymore.
+*/
 void
-_fbsd_detach_gone_devices(void)
+_fbsd_device_freed(struct ifnet* ifp)
 {
-	mutex_lock(&sHotplugLock);
-	detach_gone_root_devices();
-	mutex_unlock(&sHotplugLock);
+	mutex_lock(&gHotplugLock);
+	atomic_and(&ifp->open_count, 0);
+	if ((ifp->flags & DEVICE_GONE) != 0)
+		detach_gone_root_devices();
+	mutex_unlock(&gHotplugLock);
 }
 
 
 static void
 attach_pci_device(driver_t* driver, const pci_info* info)
 {
-	mutex_lock(&sHotplugLock);
+	mutex_lock(&gHotplugLock);
 	mtx_lock(&Giant);
 
 	device_t root, device = NULL;
@@ -422,7 +427,7 @@ attach_pci_device(driver_t* driver, const pci_info* info)
 		forget_probed_pci_device(info);
 
 	mtx_unlock(&Giant);
-	mutex_unlock(&sHotplugLock);
+	mutex_unlock(&gHotplugLock);
 
 	dprintf("%s: PCI %d:%d:%d was plugged in: %s\n", gDriverName, info->bus,
 		info->device, info->function, attached ? "attached" : "attach failed");
@@ -481,7 +486,7 @@ _fbsd_publish_devices(void)
 	if (gPci == NULL || sPCIDrivers[0] == NULL)
 		return gDeviceNameList;
 
-	mutex_lock(&sHotplugLock);
+	mutex_lock(&gHotplugLock);
 	device_t root = NULL;
 	while ((root = next_root_device(root)) != NULL) {
 		struct root_device_softc* softc
@@ -492,7 +497,7 @@ _fbsd_publish_devices(void)
 			root_device_gone(root);
 	}
 	detach_gone_root_devices();
-	mutex_unlock(&sHotplugLock);
+	mutex_unlock(&gHotplugLock);
 
 	attach_new_pci_devices();
 	return gDeviceNameList;

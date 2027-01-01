@@ -15,6 +15,7 @@
 #include <KernelExport.h>
 #include <drivers/PCI.h>
 
+#include <lock.h>
 #include <util/list.h>
 
 #include <compat/sys/kernel.h>
@@ -58,6 +59,7 @@ enum {
 
 extern struct net_buffer_module_info *gBufferModule;
 extern pci_module_info *gPci;
+extern mutex gHotplugLock;
 
 
 static inline void
@@ -97,7 +99,7 @@ status_t init_root_device(device_t *_root, int bus_type);
 device_t find_root_device(int unit);
 device_t next_root_device(device_t previous);
 void remove_from_device_name_list(struct ifnet* ifp);
-void _fbsd_detach_gone_devices(void);
+void _fbsd_device_freed(struct ifnet* ifp);
 pci_info* get_device_pci_info(device_t dev);
 
 device_method_signature_t resolve_device_method(driver_t *driver, int id);
