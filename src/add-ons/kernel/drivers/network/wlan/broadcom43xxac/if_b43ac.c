@@ -1168,8 +1168,9 @@ b43ac_bmiss(struct ieee80211vap *vap)
 		b43ac_core_get_rx_diag(sc->sc_core, &d);
 		device_printf(sc->sc_dev,
 			"bmiss (cnt=%d/%d scan=%d offch=%d freq=%u bw=%u filt=0x%x "
-			"missed=%d): rx=%llu bcn_bss=%llu bcn_all=%llu bcn_fcs=%llu "
-			"bcn_plcp=%llu other_err=%llu bcn_age=%ums bcn_rssi=%d "
+			"missed=%d): rx=%llu bcn_bss=%llu bcn_sib=%llu bcn_all=%llu "
+			"hw_badfcs=%llu crs=0x%02x drop(ft=%llu dec=%llu amsdu=%llu "
+			"und=%llu rate=%llu) bcn_age=%ums bcn_rssi=%d "
 			"rx_age=%ums rx_rssi=%d | n80211: rx_bcn=%u bad_bcn=%u "
 			"wrongbss=%u\n",
 			vap->iv_bmiss_count + 1, vap->iv_bmiss_max,
@@ -1179,10 +1180,15 @@ b43ac_bmiss(struct ieee80211vap *vap)
 			(unsigned int)d.filter_flags, missed,
 			(unsigned long long)d.rx_total,
 			(unsigned long long)d.rx_bcn_bss,
+			(unsigned long long)d.rx_bcn_sib,
 			(unsigned long long)d.rx_bcn_all,
-			(unsigned long long)d.rx_bcn_fcs_drop,
-			(unsigned long long)d.rx_bcn_plcp_drop,
-			(unsigned long long)d.rx_other_err_drop,
+			(unsigned long long)d.hw_rx_badfcs,
+			(unsigned int)d.hw_crs_low,
+			(unsigned long long)d.rx_drop_ftype,
+			(unsigned long long)d.rx_drop_dec,
+			(unsigned long long)d.rx_drop_amsdu,
+			(unsigned long long)d.rx_drop_underrun,
+			(unsigned long long)d.rx_drop_rate,
 			(unsigned int)d.last_bcn_age_ms, (int)d.last_bcn_rssi,
 			(unsigned int)d.last_rx_age_ms, (int)d.last_rx_rssi,
 			(unsigned int)vap->iv_stats.is_rx_beacon,

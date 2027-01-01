@@ -487,6 +487,22 @@ static inline bool b43ac_frame_bssid_eq(const uint8_t *frame, size_t len,
 		&& frame[20] == bssid[4] && frame[21] == bssid[5];
 }
 
+static inline bool b43ac_frame_is_sibling_bssid(const uint8_t *frame, size_t len,
+		const uint8_t bssid[6])
+{
+	if (!frame || !bssid || len < 22U)
+		return false;
+	if (b43ac_frame_bssid_eq(frame, len, bssid))
+		return false;
+	return frame[19] == bssid[3] && frame[20] == bssid[4]
+		&& frame[21] == bssid[5];
+}
+
+static inline uint16_t b43ac_u16_counter_delta(uint16_t cur, uint16_t prev)
+{
+	return (uint16_t)(cur - prev);
+}
+
 static inline uint32_t b43ac_rx_age_ms(int64_t now_us, int64_t last_us)
 {
 	if (last_us <= 0 || now_us < last_us)
@@ -499,9 +515,16 @@ struct b43ac_rx_diag {
 	uint64_t rx_total;
 	uint64_t rx_bcn_all;
 	uint64_t rx_bcn_bss;
+	uint64_t rx_bcn_sib;
 	uint64_t rx_bcn_fcs_drop;
 	uint64_t rx_bcn_plcp_drop;
 	uint64_t rx_other_err_drop;
+	uint64_t hw_rx_badfcs;
+	uint64_t rx_drop_ftype;
+	uint64_t rx_drop_dec;
+	uint64_t rx_drop_amsdu;
+	uint64_t rx_drop_underrun;
+	uint64_t rx_drop_rate;
 	int32_t  last_bcn_rssi;
 	int32_t  last_rx_rssi;
 	uint32_t last_bcn_age_ms;
@@ -509,6 +532,7 @@ struct b43ac_rx_diag {
 	uint32_t filter_flags;
 	uint16_t cur_freq;
 	uint16_t cur_bw;
+	uint8_t  hw_crs_low;
 	bool     offchannel;
 };
 

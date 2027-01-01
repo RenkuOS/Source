@@ -2109,8 +2109,10 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 	 * not seen to report it.
 	 */
 	if (b43_ht_core(dev) &&
-	    (phystat0 & B43_RX_PHYST0_FTYPE) == B43_RX_PHYST0_STD_N)
+	    (phystat0 & B43_RX_PHYST0_FTYPE) == B43_RX_PHYST0_STD_N) {
+		__atomic_add_fetch(&dev->wl->rx_drop_ftype, 1, __ATOMIC_RELAXED);
 		goto drop;
+	}
 	if (ht && !(phystat0 & B43_RX_PHYST0_PRE_N))
 		dev->rx_ht_valid = false;
 
@@ -2145,8 +2147,10 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 	 * notes/50). Those go up, for mac80211 to decrypt or take as they are.
 	 */
 	if ((macstat & B43_RX_MAC_DECERR) &&
-	    (dev->phy.type != B43_PHYTYPE_AC || (macstat & B43_RX_MAC_DEC)))
+	    (dev->phy.type != B43_PHYTYPE_AC || (macstat & B43_RX_MAC_DEC))) {
+		__atomic_add_fetch(&dev->wl->rx_drop_dec, 1, __ATOMIC_RELAXED);
 		goto drop;
+	}
 	/*
 	 * A piece of an A-MSDU on another core is not a complete MPDU: the one
 	 * seen had an intact 802.11 header and unrelated data from the QoS
@@ -2154,13 +2158,16 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 	 * every later frame of that TID as a replay. Drop it, as brcmsmac
 	 * does; the AC's and the BCM43227's are put together above.
 	 */
-	if (unlikely(macstat & B43_RX_MAC_AMSDU))
+	if (unlikely(macstat & B43_RX_MAC_AMSDU)) {
+		__atomic_add_fetch(&dev->wl->rx_drop_amsdu, 1, __ATOMIC_RELAXED);
 		goto drop;
+	}
 
 	/* Skip PLCP and padding */
 	padding = (macstat & B43_RX_MAC_PADDING) ? 2 : 0;
 	if (unlikely(skb->len < B43_DMA_RX_MIN_FRAME_LEN + padding)) {
 		b43dbg(dev->wl, "RX: Packet size underrun\n");
+		__atomic_add_fetch(&dev->wl->rx_drop_underrun, 1, __ATOMIC_RELAXED);
 		goto drop;
 	}
 	plcp = (struct b43_plcp_hdr6 *)(skb->data + padding);
@@ -2184,14 +2191,17 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 		 * header in the clear. Elsewhere such an index stays an error.
 		 */
 		if (B43_WARN_ON(keyidx >= ARRAY_SIZE(dev->key) &&
-				!dev->phy.nphy_ht))
+				!dev->phy.nphy_ht)) {
+			__atomic_add_fetch(&dev->wl->rx_drop_dec, 1, __ATOMIC_RELAXED);
 			goto drop;
+		}
 		if (keyidx >= ARRAY_SIZE(dev->key) ||
 		    dev->key[keyidx].algorithm != B43_SEC_ALGO_NONE) {
 			wlhdr_len = ieee80211_hdrlen(fctl);
 			if (unlikely(skb->len < (wlhdr_len + 3))) {
 				b43dbg(dev->wl,
 				       "RX: Packet size underrun (3)\n");
+				__atomic_add_fetch(&dev->wl->rx_drop_underrun, 1, __ATOMIC_RELAXED);
 				goto drop;
 			}
 			status.flag |= RX_FLAG_DECRYPTED;
@@ -2276,8 +2286,10 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 	} else if (ht && (phystat0 & B43_RX_PHYST0_PRE_N)) {
 		/* Type 2 is HT, not a legacy CCK rate code. A
 		 * failed HT-SIG cannot provide trustworthy MCS metadata. */
-		if (!ht_plcp)
+		if (!ht_plcp) {
+			__atomic_add_fetch(&dev->wl->rx_drop_rate, 1, __ATOMIC_RELAXED);
 			goto drop;
+		}
 		if (!(macstat & B43_RX_MAC_RXST_VALID))
 			status.flag |= RX_FLAG_NO_SIGNAL_VAL;
 		status.enc_flags &= ~RX_ENC_FLAG_SHORTPRE;
@@ -2291,8 +2303,10 @@ void b43_rx(struct b43_wldev *dev, struct sk_buff *skb, const void *_rxhdr)
 		/* PLCP seems to be corrupted.
 		 * Drop the frame, if we are not interested in corrupted frames. */
 		if (!(dev->wl->filter_flags & FIF_PLCPFAIL) ||
-		    !(status.flag & RX_FLAG_FAILED_PLCP_CRC))
+		    !(status.flag & RX_FLAG_FAILED_PLCP_CRC)) {
+			__atomic_add_fetch(&dev->wl->rx_drop_rate, 1, __ATOMIC_RELAXED);
 			goto drop;
+		}
 	}
 	status.rate_idx = rate_idx;
 	status.antenna = !!(phystat0 & B43_RX_PHYST0_ANT);

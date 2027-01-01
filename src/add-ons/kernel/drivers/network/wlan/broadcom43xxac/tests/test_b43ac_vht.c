@@ -414,6 +414,29 @@ test_beacon_diag_helpers(void)
 	assert(b43ac_frame_bssid_eq(frame, 24, bssid));
 	assert(!b43ac_frame_bssid_eq(frame, 24, other));
 
+	/* Sibling virtual SSIDs on the same AP share last 3 bytes (d3:f0:05) */
+	const uint8_t sib_guest[6] = { 0x96, 0x90, 0x2d, 0xd3, 0xf0, 0x05 };
+	const uint8_t sib_mlo[6] = { 0x9e, 0x90, 0x2d, 0xd3, 0xf0, 0x05 };
+	assert(!b43ac_frame_is_sibling_bssid(NULL, sizeof(frame), bssid));
+	assert(!b43ac_frame_is_sibling_bssid(frame, 21, bssid));
+	assert(!b43ac_frame_is_sibling_bssid(frame, sizeof(frame), NULL));
+	/* Exact same BSSID is not a sibling */
+	assert(!b43ac_frame_is_sibling_bssid(frame, 24, bssid));
+	/* Different AP radio (f0:04 vs f0:05) is not a sibling */
+	memcpy(frame + 16, other, 6);
+	assert(!b43ac_frame_is_sibling_bssid(frame, 24, bssid));
+	/* Virtual SSIDs on same radio (Guest / MLO) are siblings */
+	memcpy(frame + 16, sib_guest, 6);
+	assert(b43ac_frame_is_sibling_bssid(frame, 24, bssid));
+	memcpy(frame + 16, sib_mlo, 6);
+	assert(b43ac_frame_is_sibling_bssid(frame, 24, bssid));
+
+	/* 16-bit HW counter wraparound delta */
+	assert(b43ac_u16_counter_delta(100, 100) == 0U);
+	assert(b43ac_u16_counter_delta(125, 100) == 25U);
+	assert(b43ac_u16_counter_delta(5, 65530) == 11U);
+	assert(b43ac_u16_counter_delta(0, 65535) == 1U);
+
 	assert(b43ac_rx_age_ms(1000000, 0) == UINT32_MAX);
 	assert(b43ac_rx_age_ms(500, 1000) == UINT32_MAX);
 	assert(b43ac_rx_age_ms(1500000, 1000000) == 500U);

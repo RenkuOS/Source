@@ -1312,6 +1312,17 @@ struct b43_wl {
 	 */
 	u8 radar_region;
 
+	/* Lock-free RX drop & HW diagnostics (read on bmiss) */
+	u64 hw_rx_badfcs;
+	u64 rx_drop_ftype;
+	u64 rx_drop_dec;
+	u64 rx_drop_amsdu;
+	u64 rx_drop_underrun;
+	u64 rx_drop_rate;
+	u16 hw_badfcs_prev;
+	u8  hw_crs_low;
+	bool hw_badfcs_init;
+
 	/* Kmalloc'ed scratch space for PIO TX/RX. Protected by wl->mutex. */
 	u8 pio_scratchspace[128] __aligned(8);
 	u8 pio_tailspace[4] __aligned(8);

@@ -5688,6 +5688,7 @@ static void b43_phy_ac_crs_write(struct b43_wldev *dev, unsigned int idx,
 	u8 crs = b43_phy_ac_crs_min_pwr(dev, idx, cold);
 
 	b43_phy_ac_crs_regs_write(dev, crs);
+	__atomic_store_n(&dev->wl->hw_crs_low, crs, __ATOMIC_RELAXED);
 	if (bank) {
 		b43_phy_ac_prog_bank_0910(dev);
 		b43_phy_ac_crs_note_prog(dev, idx);

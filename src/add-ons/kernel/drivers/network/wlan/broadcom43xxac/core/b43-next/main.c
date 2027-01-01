@@ -4130,6 +4130,48 @@ static unsigned int b43_periodic_ticks_per_15sec(struct b43_wldev *dev)
 	return dev->phy.ops->pwork_1sec ? 15 : 1;
 }
 
+static void b43_ac_rx_diag_poll(struct b43_wldev *dev)
+{
+	struct b43_wl *wl = dev->wl;
+	u16 badfcs;
+
+	if (dev->phy.type != B43_PHYTYPE_AC)
+		return;
+
+	badfcs = b43_shm_read16(dev, B43_SHM_SHARED, B43_SHM_SH_RXBADFCS);
+	if (wl->hw_badfcs_init) {
+		u16 delta = (u16)(badfcs - wl->hw_badfcs_prev);
+		__atomic_add_fetch(&wl->hw_rx_badfcs, delta, __ATOMIC_RELAXED);
+	} else {
+		wl->hw_badfcs_init = true;
+	}
+	wl->hw_badfcs_prev = badfcs;
+}
+
+void b43_get_rx_hw_diag(struct ieee80211_hw *hw, uint64_t *hw_rx_badfcs,
+			uint64_t *drop_ftype, uint64_t *drop_dec,
+			uint64_t *drop_amsdu, uint64_t *drop_underrun,
+			uint64_t *drop_rate, uint8_t *hw_crs_low)
+{
+	struct b43_wl *wl = hw ? hw_to_b43_wl(hw) : NULL;
+	if (!wl)
+		return;
+	if (hw_rx_badfcs)
+		*hw_rx_badfcs = __atomic_load_n(&wl->hw_rx_badfcs, __ATOMIC_RELAXED);
+	if (drop_ftype)
+		*drop_ftype = __atomic_load_n(&wl->rx_drop_ftype, __ATOMIC_RELAXED);
+	if (drop_dec)
+		*drop_dec = __atomic_load_n(&wl->rx_drop_dec, __ATOMIC_RELAXED);
+	if (drop_amsdu)
+		*drop_amsdu = __atomic_load_n(&wl->rx_drop_amsdu, __ATOMIC_RELAXED);
+	if (drop_underrun)
+		*drop_underrun = __atomic_load_n(&wl->rx_drop_underrun, __ATOMIC_RELAXED);
+	if (drop_rate)
+		*drop_rate = __atomic_load_n(&wl->rx_drop_rate, __ATOMIC_RELAXED);
+	if (hw_crs_low)
+		*hw_crs_low = __atomic_load_n(&wl->hw_crs_low, __ATOMIC_RELAXED);
+}
+
 static void do_periodic_work(struct b43_wldev *dev)
 {
 	unsigned int ticks = b43_periodic_ticks_per_15sec(dev);
@@ -4137,6 +4179,7 @@ static void do_periodic_work(struct b43_wldev *dev)
 
 	if (dev->phy.ops->pwork_1sec)
 		dev->phy.ops->pwork_1sec(dev);
+	b43_ac_rx_diag_poll(dev);
 
 	if (dev->periodic_state % ticks)
 		return;

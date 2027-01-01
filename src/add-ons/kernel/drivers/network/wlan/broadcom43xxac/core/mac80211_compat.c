@@ -197,6 +197,10 @@ void ieee80211_rx_list(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 					__atomic_add_fetch(&ctx->rx_bcn_bss, 1, __ATOMIC_RELAXED);
 					__atomic_store_n(&ctx->last_bcn_us, now_us, __ATOMIC_RELAXED);
 					__atomic_store_n(&ctx->last_bcn_rssi, rssi, __ATOMIC_RELAXED);
+				} else if (ctx->vif && ctx->vif->cfg.assoc
+					&& b43ac_frame_is_sibling_bssid(skb->data, len,
+						ctx->vif->cfg.ap_addr)) {
+					__atomic_add_fetch(&ctx->rx_bcn_sib, 1, __ATOMIC_RELAXED);
 				}
 			}
 			ctx->info.on_rx_frame(ctx->info.fbsd_dev, skb->data, len,
@@ -1433,6 +1437,7 @@ void b43ac_core_set_assoc(void *handle, const struct b43ac_assoc_params *ap)
 		__atomic_store_n(&ctx->rx_total, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&ctx->rx_bcn_all, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&ctx->rx_bcn_bss, 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&ctx->rx_bcn_sib, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&ctx->rx_bcn_fcs_drop, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&ctx->rx_bcn_plcp_drop, 0, __ATOMIC_RELAXED);
 		__atomic_store_n(&ctx->rx_other_err_drop, 0, __ATOMIC_RELAXED);
@@ -1523,9 +1528,16 @@ void b43ac_core_get_rx_diag(void *handle, struct b43ac_rx_diag *out)
 	out->rx_total = __atomic_load_n(&ctx->rx_total, __ATOMIC_RELAXED);
 	out->rx_bcn_all = __atomic_load_n(&ctx->rx_bcn_all, __ATOMIC_RELAXED);
 	out->rx_bcn_bss = __atomic_load_n(&ctx->rx_bcn_bss, __ATOMIC_RELAXED);
+	out->rx_bcn_sib = __atomic_load_n(&ctx->rx_bcn_sib, __ATOMIC_RELAXED);
 	out->rx_bcn_fcs_drop = __atomic_load_n(&ctx->rx_bcn_fcs_drop, __ATOMIC_RELAXED);
 	out->rx_bcn_plcp_drop = __atomic_load_n(&ctx->rx_bcn_plcp_drop, __ATOMIC_RELAXED);
 	out->rx_other_err_drop = __atomic_load_n(&ctx->rx_other_err_drop, __ATOMIC_RELAXED);
+	if (ctx->hw) {
+		b43_get_rx_hw_diag(ctx->hw, &out->hw_rx_badfcs,
+			&out->rx_drop_ftype, &out->rx_drop_dec,
+			&out->rx_drop_amsdu, &out->rx_drop_underrun,
+			&out->rx_drop_rate, &out->hw_crs_low);
+	}
 	out->last_bcn_rssi = __atomic_load_n(&ctx->last_bcn_rssi, __ATOMIC_RELAXED);
 	out->last_rx_rssi = __atomic_load_n(&ctx->last_rx_rssi, __ATOMIC_RELAXED);
 	out->last_bcn_age_ms = b43ac_rx_age_ms(now_us,

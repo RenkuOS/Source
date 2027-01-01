@@ -65,6 +65,7 @@ struct b43ac_pci_ctx {
 	uint64_t rx_total;
 	uint64_t rx_bcn_all;
 	uint64_t rx_bcn_bss;
+	uint64_t rx_bcn_sib;
 	uint64_t rx_bcn_fcs_drop;
 	uint64_t rx_bcn_plcp_drop;
 	uint64_t rx_other_err_drop;
@@ -73,6 +74,10 @@ struct b43ac_pci_ctx {
 	int32_t  last_bcn_rssi;
 	int32_t  last_rx_rssi;
 };
+
+void b43_get_rx_hw_diag(struct ieee80211_hw *hw, uint64_t *hw_rx_badfcs,
+	uint64_t *drop_ftype, uint64_t *drop_dec, uint64_t *drop_amsdu,
+	uint64_t *drop_underrun, uint64_t *drop_rate, uint8_t *hw_crs_low);
 
 struct b43ac_pci_ctx *b43ac_find_pci_ctx_by_dev(struct device *dev);
 struct b43ac_pci_ctx *b43ac_get_active_pci_ctx(void);
