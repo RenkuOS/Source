@@ -47,8 +47,15 @@ tx_take(bt_usb_dev* bdev, int type)
 }
 
 
-/*!	The first ACL packet whose link is not being secured: one link pairing
-	does not stop the others. The packets of one link keep their order.
+static void update_acl_room(bt_usb_dev* bdev);
+
+
+/*!	The first ACL packet whose link is not being secured and has room in the
+	controller: one link pairing, or an LE link without room, does not stop
+	the others. The packets of one link keep their order: once one is passed
+	over for want of room, none of its link goes in this round, not even if
+	room comes back meanwhile. What is queued for a link that went away is
+	dropped on the way.
 */
 static net_buffer*
 tx_take_acl(bt_usb_dev* bdev)
@@ -56,7 +63,9 @@ tx_take_acl(bt_usb_dev* bdev)
 	// the handles passed over: their later packets wait too
 	uint16 held[ACL_FLOW_HANDLES];
 	int32 left[ACL_FLOW_HANDLES];
+	bool noRoom[ACL_FLOW_HANDLES];
 	int32 heldCount = 0;
+	bool dropped = false;
 
 	mutex_lock(&bdev->txLock);
 	net_buffer* nbuf = (net_buffer*)list_get_first_item(
@@ -66,32 +75,51 @@ tx_take_acl(bt_usb_dev* bdev)
 		uint16 handle = 0xffff;
 		if (nb->read(nbuf, 0, header, sizeof(header)) == B_OK)
 			handle = (header[0] | header[1] << 8) & 0x0fff;
+		net_buffer* next = (net_buffer*)list_get_next_item(
+			&bdev->nbuffersTx[BT_ACL], nbuf);
 
-		bool skip = false;
-		for (int32 i = 0; i < heldCount; i++) {
-			if (held[i] == handle)
-				skip = !acl_flow_overtakes(bdev, nbuf, &left[i]);
+		if (acl_flow_lost(bdev, nbuf, handle)) {
+			list_remove_item(&bdev->nbuffersTx[BT_ACL], nbuf);
+			nb_destroy(nbuf);
+			atomic_add(&bdev->aclQueued, -1);
+			dropped = true;
+			nbuf = next;
+			continue;
 		}
-		if (!skip && acl_flow_held(bdev, nbuf)) {
-			if (heldCount == ACL_FLOW_HANDLES) {
-				// more links held than counted: wait for the first
+
+		int32 index = 0;
+		while (index < heldCount && held[index] != handle)
+			index++;
+		if (index == heldCount || (!noRoom[index]
+				&& acl_flow_overtakes(bdev, nbuf, &left[index]))) {
+			const bool secured = !acl_flow_held(bdev, nbuf);
+			bool none = false;
+			// one that cannot be read goes out, as it always did
+			if (secured && (handle == 0xffff
+					|| !acl_flow_no_room(bdev, handle, &none)))
+				break;
+			if (none || index == ACL_FLOW_HANDLES) {
+				// no room for any link, or more links held than counted:
+				// wait for the first
 				nbuf = NULL;
 				break;
 			}
-			held[heldCount] = handle;
-			left[heldCount] = 0;
-			acl_flow_overtakes(bdev, nbuf, &left[heldCount]);
-			heldCount++;
-			skip = true;
+			if (index == heldCount) {
+				held[index] = handle;
+				left[index] = 0;
+				heldCount++;
+			}
+			noRoom[index] = secured;
+			if (!secured)
+				acl_flow_overtakes(bdev, nbuf, &left[index]);
 		}
-		if (!skip)
-			break;
-		nbuf = (net_buffer*)list_get_next_item(&bdev->nbuffersTx[BT_ACL],
-			nbuf);
+		nbuf = next;
 	}
 	if (nbuf != NULL)
 		list_remove_item(&bdev->nbuffersTx[BT_ACL], nbuf);
 	mutex_unlock(&bdev->txLock);
+	if (dropped)
+		update_acl_room(bdev);
 	return nbuf;
 }
 
