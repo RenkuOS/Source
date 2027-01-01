@@ -633,6 +633,10 @@ TimeZoneView::_UpdateGmtSettings()
 void
 TimeZoneView::_ShowOrHidePreview()
 {
+	// Hide() and Show() calls are counted, so only call them on a change
+	if (fUseGmtTime != fCurrent->IsHidden(fCurrent))
+		return;
+
 	if (fUseGmtTime) {
 		// Hardware clock uses GMT time, changing timezone will adjust the
 		// offset and we need to display a preview
