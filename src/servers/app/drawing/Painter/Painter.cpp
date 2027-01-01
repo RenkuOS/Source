@@ -742,8 +742,7 @@ Painter::DrawPolygon(BPoint* p, int32 numPts, bool filled, bool closed) const
 	if (numPts == 0)
 		return BRect(0.0, 0.0, -1.0, -1.0);
 
-	bool centerOffset = !filled && fIdentityTransform
-		&& fmodf(fPenSize, 2.0) != 0.0;
+	bool centerOffset = !filled && _CenterStroke();
 
 	fPath.remove_all();
 
@@ -775,8 +774,7 @@ Painter::DrawPolygon(BPoint* p, int32 numPts, bool filled, bool closed, const BG
 	if (numPts == 0)
 		return BRect(0.0, 0.0, -1.0, -1.0);
 
-	bool centerOffset = !filled && fIdentityTransform
-		&& fmodf(fPenSize, 2.0) != 0.0;
+	bool centerOffset = !filled && _CenterStroke();
 
 	fPath.remove_all();
 
@@ -912,7 +910,7 @@ Painter::StrokeRect(const BRect& r) const
 		}
 	}
 
-	if (fIdentityTransform && fmodf(fPenSize, 2.0) != 0.0) {
+	if (_CenterStroke()) {
 		// shift coords to center of pixels
 		a.x += 0.5;
 		a.y += 0.5;
@@ -947,7 +945,7 @@ Painter::StrokeRect(const BRect& r, const BGradient& gradient)
 	_Align(&a, false);
 	_Align(&b, false);
 
-	if (fIdentityTransform && fmodf(fPenSize, 2.0) != 0.0) {
+	if (_CenterStroke()) {
 		// shift coords to center of pixels
 		a.x += 0.5;
 		a.y += 0.5;
@@ -1730,6 +1728,20 @@ Painter::_Align(const BPoint& point, bool centerOffset) const
 	BPoint ret(point);
 	_Align(&ret, centerOffset);
 	return ret;
+}
+
+
+/*!	Whether rects and polygons are stroked along the centers of the pixels, as
+	StrokeLine() does it: an odd pen size covers halves of pixels otherwise.
+
+	In a transformed view that is B_SUBPIXEL_PRECISE, the client has to choose
+	the location.
+*/
+bool
+Painter::_CenterStroke() const
+{
+	return (fIdentityTransform || !fSubpixelPrecise)
+		&& fmodf(fPenSize, 2.0) != 0.0;
 }
 
 
