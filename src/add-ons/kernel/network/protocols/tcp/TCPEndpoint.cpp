@@ -716,6 +716,9 @@ TCPEndpoint::Connect(const sockaddr* address)
 
 	TRACE("  Connect(): starting 3-way handshake...");
 
+	// an earlier attempt that was refused leaves its SYN to be measured
+	fSendTime = 0;
+
 	fFlags |= FLAG_CAN_NOTIFY;
 	// forget the send-error state of any previous connection on this socket:
 	// a stale, unconsumed socket->error (e.g. from an earlier failed connect)
@@ -2063,7 +2066,8 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 			&& segment.timestamp_reply != 0) {
 			// The SYN was sent more than once (RFC 6298 section 3), only the
 			// timestamp tells which one this answers.
-			_UpdateRoundTripTime(tcp_diff_timestamp(segment.timestamp_reply), 1);
+			_UpdateRoundTripTime(
+				tcp_diff_timestamp(segment.timestamp_reply), 1);
 		}
 		fSendTime = 0;
 
