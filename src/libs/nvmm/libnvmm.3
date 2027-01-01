@@ -550,6 +550,7 @@ structure is used to handle VM exits:
 #define NVMM_VCPU_EXIT_NMI_READY	0x0000000000001002ULL
 #define NVMM_VCPU_EXIT_HALTED		0x0000000000001003ULL
 #define NVMM_VCPU_EXIT_TPR_CHANGED	0x0000000000001004ULL
+#define NVMM_VCPU_EXIT_TASK_SWITCH	0x0000000000001005ULL
 /* x86: instructions. */
 #define NVMM_VCPU_EXIT_RDMSR		0x0000000000002000ULL
 #define NVMM_VCPU_EXIT_WRMSR		0x0000000000002001ULL
@@ -582,6 +583,16 @@ kernel, and that emulator software should not be concerned with.
 In this case, the exit reason is set to
 .Dv NVMM_VCPU_EXIT_NONE .
 This gives a chance for emulator software to halt the VM in its tracks.
+.Pp
+Emulator software never sees
+.Dv NVMM_VCPU_EXIT_TASK_SWITCH .
+.Fn nvmm_vcpu_run
+performs the hardware task switch and returns
+.Dv NVMM_VCPU_EXIT_NONE ,
+or
+.Dv NVMM_VCPU_EXIT_SHUTDOWN
+if that fails: the guest set up the new task incorrectly, the memory needed
+for it is not mapped, or a TSS is a 16-bit one.
 .Pp
 Refer to functional examples to see precisely how to handle VM exits.
 .Ss Event Injection

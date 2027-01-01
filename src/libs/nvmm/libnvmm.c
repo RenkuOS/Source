@@ -447,6 +447,11 @@ nvmm_vcpu_run(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
 	/* No comm support yet, just copy. */
 	memcpy(vcpu->exit, &args.exit, sizeof(args.exit));
 
+#ifdef __x86_64__
+	if (vcpu->exit->reason == NVMM_VCPU_EXIT_TASK_SWITCH)
+		return x86_handle_task_switch(mach, vcpu);
+#endif
+
 	return 0;
 }
 
