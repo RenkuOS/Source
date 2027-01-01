@@ -73,7 +73,7 @@ compat_open(const char *name, uint32 flags, void **cookie)
 	}
 
 	ifp->if_flags |= IFF_UP;
-	ifp->flags &= ~DEVICE_CLOSED;
+	atomic_and(&ifp->flags, ~DEVICE_CLOSED);
 	ifp->if_ioctl(ifp, SIOCSIFFLAGS, NULL);
 
 	IFF_UNLOCKGIANT(ifp);
@@ -255,9 +255,9 @@ compat_control(void *cookie, uint32 op, void *arg, size_t length)
 			if (user_memcpy(&value, arg, sizeof(int32)) < B_OK)
 				return B_BAD_ADDRESS;
 			if (value)
-				ifp->flags |= DEVICE_NON_BLOCK;
+				atomic_or(&ifp->flags, DEVICE_NON_BLOCK);
 			else
-				ifp->flags &= ~DEVICE_NON_BLOCK;
+				atomic_and(&ifp->flags, ~DEVICE_NON_BLOCK);
 			return B_OK;
 		}
 
