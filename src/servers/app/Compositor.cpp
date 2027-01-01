@@ -1978,6 +1978,9 @@ Compositor::ForgetWobble(Window* window)
 
 	for (size_t i = 0; i < fWobbles.size(); i++) {
 		if (fWobbles[i]->window == window) {
+			// What it last drew has to go.
+			if (fWobbles[i]->ready)
+				Composite(fWobbles[i]->area);
 			delete fWobbles[i];
 			fWobbles.erase(fWobbles.begin() + i);
 			return;
@@ -2082,7 +2085,7 @@ Compositor::_StepWobbles()
 			// From now on, the window is drawn as it is.
 			if (wobble->ready) {
 				damage.Include(&wobble->area);
-				damage.Include(wobble->model.Frame());
+				damage.Include(wobble->window->Shape().Bounds());
 			}
 			delete wobble;
 			fWobbles.erase(fWobbles.begin() + i);
@@ -2122,8 +2125,10 @@ Compositor::_StepLamp(Wobble* wobble, bigtime_t now, BRegion& damage)
 	if (!wobble->ready) {
 		// A restored window pours out once it has been shown, and has drawn
 		// itself.
-		if (now >= wobble->lampDeadline)
+		if (now >= wobble->lampDeadline) {
+			damage.Include(window->Shape().Bounds());
 			return false;
+		}
 		if (window->IsHidden() || !window->IsBufferReady())
 			return true;
 		_InitWobble(wobble, now);
@@ -2135,15 +2140,26 @@ Compositor::_StepLamp(Wobble* wobble, bigtime_t now, BRegion& damage)
 	// poured out of it
 	if (window->IsHidden() != minimizing) {
 		damage.Include(&wobble->area);
-		damage.Include(wobble->lamp.Frame());
+		damage.Include(window->Shape().Bounds());
 		return false;
+	}
+
+	if (!minimizing && window->IsBufferReady()) {
+		// Its program may have moved it, or changed its size.
+		const BRect frame = window->Shape().Bounds();
+		wobble->lamp.SetFrame(frame);
+		if (frame.IntegerWidth() + 1 != wobble->width
+			|| frame.IntegerHeight() + 1 != wobble->height
+			|| _WobbleBufferMoved(wobble, window)) {
+			_InitWobbleMasks(wobble);
+		}
 	}
 
 	damage.Include(&wobble->area);
 	if (!wobble->lamp.Step(now)) {
 		// From now on, a restored window is drawn as it is.
 		if (!minimizing)
-			damage.Include(wobble->lamp.Frame());
+			damage.Include(window->Shape().Bounds());
 		return false;
 	}
 

@@ -27,6 +27,10 @@ public:
 			void				SetTo(const BRect& frame, BPoint point,
 									bool minimizing, bigtime_t time);
 
+			// The window has moved, or has a new size. Step() has to follow.
+			void				SetFrame(const BRect& frame)
+									{ SetTo(frame, fPoint, fMinimizing, fStart); }
+
 			// Moves on to the given time. Returns false once it is over.
 			bool				Step(bigtime_t time);
 			// Moves to the given share of the way into the point, from 0 (the
@@ -34,7 +38,6 @@ public:
 			void				SetProgress(float progress);
 
 			bool				IsMinimizing() const { return fMinimizing; }
-			const BRect&		Frame() const { return fFrame; }
 			// It is never drawn as it is: it ends where it is or isn't.
 			bool				IsFlat() const { return false; }
 
