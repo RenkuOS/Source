@@ -1275,6 +1275,20 @@ nvmm_fini(void)
 }
 
 void
+nvmm_suspend(void)
+{
+	if (nvmm_impl != NULL && nvmm_impl->suspend != NULL)
+		(*nvmm_impl->suspend)();
+}
+
+void
+nvmm_resume(void)
+{
+	if (nvmm_impl != NULL && nvmm_impl->resume != NULL)
+		(*nvmm_impl->resume)();
+}
+
+void
 nvmm_vcpu_kick_hcpu(int hcpu)
 {
 #ifdef __HAIKU__

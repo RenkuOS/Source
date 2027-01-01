@@ -22,6 +22,7 @@ extern "C" {
 
 #include <arch/x86/arch_system_info.h>
 #include <kernel/heap.h>
+#include <kernel/kdevice_manager.h>
 #include <kernel/smp.h>
 #include <kernel/team.h>
 #include <kernel/thread.h>
@@ -1409,6 +1410,8 @@ find_device(const char* name)
 
 
 static bool sShutdownHookRegistered = false;
+static bool sSleepHookRegistered = false;
+static int sNvmmSleepCookie = 0;
 
 
 static void
@@ -1417,6 +1420,27 @@ nvmm_kernel_shutdown_cb(bool reboot, void* cookie)
 	(void)reboot;
 	(void)cookie;
 	nvmm_shutdown_quiesce();
+}
+
+
+static status_t
+nvmm_sleep_suspend(void* cookie, int32 state)
+{
+	(void)cookie;
+	(void)state;
+	nvmm_suspend();
+	nvmm_vtd_suspend();
+	return B_OK;
+}
+
+
+static status_t
+nvmm_sleep_resume(void* cookie)
+{
+	(void)cookie;
+	nvmm_vtd_resume();
+	nvmm_resume();
+	return B_OK;
 }
 
 
@@ -1431,6 +1455,10 @@ init_driver(void)
 		== B_OK) {
 		sShutdownHookRegistered = true;
 	}
+	if (device_manager_register_sleep_device("nvmm", nvmm_sleep_suspend,
+		nvmm_sleep_resume, &sNvmmSleepCookie) == B_OK) {
+		sSleepHookRegistered = true;
+	}
 	TRACE_ALWAYS("nvmm: init_driver OK\n");
 	return B_OK;
 }
@@ -1440,6 +1468,10 @@ void
 uninit_driver(void)
 {
 	TRACE_ALWAYS("nvmm: uninit_driver\n");
+	if (sSleepHookRegistered) {
+		device_manager_unregister_sleep_device(&sNvmmSleepCookie);
+		sSleepHookRegistered = false;
+	}
 	if (sShutdownHookRegistered) {
 		unregister_kernel_shutdown_hook(nvmm_kernel_shutdown_cb, NULL);
 		sShutdownHookRegistered = false;

@@ -375,34 +375,8 @@ vtd_ensure_bus_context_table(struct vtd_unit *u, uint8_t bus)
 
 
 static int
-vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
+vtd_program_and_enable_unit(struct vtd_unit *u)
 {
-	if (u->faulted)
-		return EIO;
-	uint32_t status = vtd_mmio_read32(u, VTD_REG_GSTS);
-	if (status == UINT32_MAX)
-		return EIO;
-	if ((status & VTD_GCMD_QIE) != 0)
-		return ENOTSUP; // This driver uses register-based invalidations.
-	if (u->translation_enabled)
-		return 0;
-
-	if (!u->caps.passthrough && !dedicated_single_device) {
-		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
-			" lacks ECAP.PT pass-through; refusing to enable TE safely\n",
-			u->reg_pa);
-		return ENOTSUP;
-	}
-
-	/* Refuse to stomp an already-active firmware/pre-boot DMA remapping table */
-	if ((status & VTD_GCMD_TE) != 0) {
-		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
-			" already has GSTS.TE enabled by firmware; refusing takeover\n",
-			u->reg_pa);
-		return EBUSY;
-	}
-
-
 	/* Program Root Table Pointer & issue SRTP */
 	vtd_mmio_write64(u, VTD_REG_RTADDR, (uint64_t)u->root_pa);
 	uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS) & VTD_GSTS_PRESERVE_MASK;
@@ -430,6 +404,42 @@ vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
 	}
 
 	u->translation_enabled = true;
+	return 0;
+}
+
+
+static int
+vtd_enable_unit_translation(struct vtd_unit *u, bool dedicated_single_device)
+{
+	if (u->faulted)
+		return EIO;
+	uint32_t status = vtd_mmio_read32(u, VTD_REG_GSTS);
+	if (status == UINT32_MAX)
+		return EIO;
+	if ((status & VTD_GCMD_QIE) != 0)
+		return ENOTSUP; // This driver uses register-based invalidations.
+	if (u->translation_enabled)
+		return 0;
+
+	if (!u->caps.passthrough && !dedicated_single_device) {
+		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
+			" lacks ECAP.PT pass-through; refusing to enable TE safely\n",
+			u->reg_pa);
+		return ENOTSUP;
+	}
+
+	/* Refuse to stomp an already-active firmware/pre-boot DMA remapping table */
+	if ((status & VTD_GCMD_TE) != 0) {
+		dprintf("nvmm_vtd: unit pa=%#" B_PRIxPHYSADDR
+			" already has GSTS.TE enabled by firmware; refusing takeover\n",
+			u->reg_pa);
+		return EBUSY;
+	}
+
+	int err = vtd_program_and_enable_unit(u);
+	if (err != 0)
+		return err;
+
 	dprintf("nvmm_vtd: enabled DMA remapping on DRHD pa=%#" B_PRIxPHYSADDR
 		" (levels=%u, PT=%d, coherent=%d)\n",
 		u->reg_pa, u->caps.levels, u->caps.passthrough ? 1 : 0,
@@ -665,6 +675,56 @@ nvmm_vtd_init(void)
 	}
 	mutex_unlock(&sVtdInitLock);
 	return 0;
+}
+
+
+extern "C" void
+nvmm_vtd_suspend(void)
+{
+	mutex_lock(&gVtdLock);
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		if (!u->present || !u->translation_enabled)
+			continue;
+		(void)vtd_write_buffer_flush(u);
+		uint32_t gsts = vtd_mmio_read32(u, VTD_REG_GSTS)
+			& VTD_GSTS_PRESERVE_MASK;
+		vtd_mmio_write32(u, VTD_REG_GCMD, gsts & ~VTD_GCMD_TE);
+		if (vtd_wait_gsts(u, VTD_GCMD_TE, 0) == 0) {
+			u->translation_enabled = false;
+			u->suspended_translation = true;
+			dprintf("nvmm_vtd: suspended DMA remapping on DRHD pa=%#"
+				B_PRIxPHYSADDR "\n", u->reg_pa);
+		} else {
+			dprintf("nvmm_vtd: failed to disable TE on DRHD pa=%#"
+				B_PRIxPHYSADDR " before suspend\n", u->reg_pa);
+		}
+	}
+	mutex_unlock(&gVtdLock);
+}
+
+
+extern "C" void
+nvmm_vtd_resume(void)
+{
+	mutex_lock(&gVtdLock);
+	for (uint32_t i = 0; i < VTD_DMAR_MAX_DRHD; i++) {
+		struct vtd_unit *u = &gVtdUnits[i];
+		if (!u->present || !u->suspended_translation)
+			continue;
+		u->suspended_translation = false;
+		if (!u->caps.coherent && u->root_va != NULL)
+			vtd_clflush_range(u->root_va, B_PAGE_SIZE);
+		int err = vtd_program_and_enable_unit(u);
+		if (err == 0) {
+			dprintf("nvmm_vtd: resumed DMA remapping on DRHD pa=%#"
+				B_PRIxPHYSADDR "\n", u->reg_pa);
+		} else {
+			dprintf("nvmm_vtd: failed to resume DRHD pa=%#"
+				B_PRIxPHYSADDR ": err=%d\n", u->reg_pa, err);
+		}
+	}
+	mutex_unlock(&gVtdLock);
 }
 
 

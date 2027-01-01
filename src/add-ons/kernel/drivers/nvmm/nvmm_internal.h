@@ -132,6 +132,8 @@ struct nvmm_impl {
 	bool (*ident)(void);
 	void (*init)(void);
 	void (*fini)(void);
+	void (*suspend)(void);
+	void (*resume)(void);
 	void (*capability)(struct nvmm_capability *);
 
 	size_t mach_conf_max;
@@ -168,6 +170,8 @@ extern const struct nvmm_impl *nvmm_impl;
 const struct nvmm_impl *nvmm_ident(void);
 int nvmm_init(void);
 void nvmm_fini(void);
+void nvmm_suspend(void);
+void nvmm_resume(void);
 int nvmm_ioctl(struct nvmm_owner *, unsigned long, void *);
 void nvmm_kill_machines(struct nvmm_owner *);
 void nvmm_shutdown_quiesce(void);

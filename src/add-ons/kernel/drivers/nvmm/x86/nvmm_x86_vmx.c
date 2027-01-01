@@ -3798,7 +3798,10 @@ OS_IPI_FUNC(vmx_change_cpu)
 	bool enable = arg != NULL;
 	uint64_t msr, cr4;
 
+	cr4 = x86_get_cr4();
 	if (enable) {
+		if ((cr4 & CR4_VMXE) != 0)
+			return;
 		msr = rdmsr(MSR_IA32_FEATURE_CONTROL);
 		if ((msr & IA32_FEATURE_CONTROL_LOCK) == 0) {
 			/* Lock now, with VMX-outside-SMX enabled. */
@@ -3806,22 +3809,15 @@ OS_IPI_FUNC(vmx_change_cpu)
 			    IA32_FEATURE_CONTROL_LOCK |
 			    IA32_FEATURE_CONTROL_OUT_SMX);
 		}
-	}
-
-	if (!enable) {
-		vmx_vmxoff();
-	}
-
-	cr4 = x86_get_cr4();
-	if (enable) {
 		cr4 |= CR4_VMXE;
-	} else {
-		cr4 &= ~CR4_VMXE;
-	}
-	x86_set_cr4(cr4);
-
-	if (enable) {
+		x86_set_cr4(cr4);
 		vmx_vmxon(&vmxoncpu[os_curcpu_number()].pa);
+	} else {
+		if ((cr4 & CR4_VMXE) == 0)
+			return;
+		vmx_vmxoff();
+		cr4 &= ~CR4_VMXE;
+		x86_set_cr4(cr4);
 	}
 }
 
@@ -3985,11 +3981,25 @@ vmx_vcpu_intwin(struct nvmm_cpu *vcpu, uint32_t flags)
 	vmx_vmcs_leave(vcpu);
 }
 
+static void
+vmx_suspend(void)
+{
+	os_ipi_broadcast(vmx_change_cpu, (void *)false);
+}
+
+static void
+vmx_resume(void)
+{
+	os_ipi_broadcast(vmx_change_cpu, (void *)true);
+}
+
 const struct nvmm_impl nvmm_x86_vmx = {
 	.name = "x86-vmx",
 	.ident = vmx_ident,
 	.init = vmx_init,
 	.fini = vmx_fini,
+	.suspend = vmx_suspend,
+	.resume = vmx_resume,
 	.capability = vmx_capability,
 	.mach_conf_max = NVMM_X86_MACH_NCONF,
 	.mach_conf_sizes = vmx_mach_conf_sizes,

@@ -26,6 +26,8 @@ struct nvmm_pt_state;
 /* Intel VT-d / unified IOMMU subsystem hooks (nvmm_vtd.cpp) */
 int nvmm_vtd_init(void);
 void nvmm_vtd_fini(void);
+void nvmm_vtd_suspend(void);
+void nvmm_vtd_resume(void);
 void nvmm_vtd_quiesce_all(void);
 void nvmm_vtd_get_info(struct nvmm_ioc_iommu_info *info);
 uint32_t nvmm_vtd_get_kind(void);
