@@ -19,6 +19,7 @@ HIDDevice::HIDDevice(hyperv_device_interface* hyperv,
 	:
 	fStatus(B_NO_INIT),
 	fOpenCount(0),
+	fCookieCount(0),
 	fRemoved(false),
 	fParser(this),
 	fProtocolHandlerCount(0),

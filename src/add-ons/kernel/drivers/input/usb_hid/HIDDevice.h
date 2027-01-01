@@ -32,6 +32,10 @@ public:
 			status_t			Close(ProtocolHandler *handler);
 			int32				OpenCount() const { return fOpenCount; }
 
+			void				AddCookie() { fCookieCount++; }
+			bool				RemoveCookie() { return --fCookieCount == 0; }
+			bool				HasCookies() const { return fCookieCount > 0; }
+
 			void				Removed();
 			bool				IsRemoved() const { return fRemoved; }
 
@@ -71,6 +75,7 @@ private:
 
 			int32				fParentCookie;
 			int32				fOpenCount;
+			int32				fCookieCount;
 			bool				fRemoved;
 
 			HIDParser			fParser;

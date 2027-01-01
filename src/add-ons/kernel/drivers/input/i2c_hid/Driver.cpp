@@ -181,6 +181,7 @@ i2c_hid_open(void *initCookie, const char *path, int flags, void **_cookie)
 		return result;
 	}
 
+	handler->Device()->AddCookie();
 	*_cookie = cookie;
 
 	return B_OK;
@@ -239,11 +240,8 @@ i2c_hid_free(void *_cookie)
 	mutex_lock(&sDriverLock);
 
 	HIDDevice *device = cookie->handler->Device();
-	if (device->IsOpen()) {
-		// another handler of this device is still open so we can't free it
-	} else if (device->IsRemoved()) {
-		// the parent device is removed already and none of its handlers are
-		// open anymore so we can free it here
+	if (device->RemoveCookie() && device->IsRemoved()) {
+		// the parent device is removed already and this was the last cookie
 		delete device;
 	}
 

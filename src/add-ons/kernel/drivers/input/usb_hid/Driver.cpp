@@ -259,8 +259,9 @@ usb_hid_device_removed(void *cookie)
 		}
 
 		// this handler's device belongs to the one removed
-		if (device->IsOpen()) {
-			// the device and it's handlers will be deleted in the free hook
+		if (device->HasCookies()) {
+			// A closed cookie still counts: a thread can still be leaving
+			// the control hook. The last free deletes the device.
 			device->Removed();
 		} else
 			delete device;
@@ -300,6 +301,7 @@ usb_hid_open(const char *name, uint32 flags, void **_cookie)
 		return result;
 	}
 
+	handler->Device()->AddCookie();
 	*_cookie = cookie;
 
 	return B_OK;
@@ -359,11 +361,8 @@ usb_hid_free(void *_cookie)
 	mutex_lock(&sDriverLock);
 
 	HIDDevice *device = cookie->handler->Device();
-	if (device->IsOpen()) {
-		// another handler of this device is still open so we can't free it
-	} else if (device->IsRemoved()) {
-		// the parent device is removed already and none of its handlers are
-		// open anymore so we can free it here
+	if (device->RemoveCookie() && device->IsRemoved()) {
+		// the parent device is removed already and this was the last cookie
 		delete device;
 	}
 
