@@ -20,6 +20,7 @@
 #include "Transformable.h"
 
 #include "defines.h"
+#include "drawing_support.h"
 
 #include <agg_conv_curve.h>
 
@@ -433,10 +434,14 @@ Painter::AlignAndClipRect(BRect rect) const
 }
 
 
+//!	Returns the pixels that can change when drawing a bitmap to \a rect.
 inline BRect
 Painter::TransformAlignAndClipRect(BRect rect) const
 {
-	return TransformAndClipRect(AlignRect(rect));
+	// the same rounding as in BitmapPainter
+	if (!fSubpixelPrecise)
+		align_rect_to_pixels(&rect);
+	return TransformAndClipRect(rect);
 }
 
 

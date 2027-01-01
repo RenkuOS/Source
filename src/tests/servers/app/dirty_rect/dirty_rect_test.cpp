@@ -51,7 +51,8 @@ read_screen(BBitmap* bitmap, BRect frame)
 enum {
 	kRect, kLine, kHorizontalLine, kVerticalLine, kLineArray, kTriangle,
 	kPolygon, kOpenPolygon, kEllipse, kFlatEllipse, kArc, kRoundRect, kBezier,
-	kShape, kBoxShape, kRegion, kBitmap, kString, kBoldString,
+	kShape, kBoxShape, kRegion, kLongArc, kWideArc, kBitmap,
+	kBitmapBetweenPixels, kString, kBoldString,
 	kUnderlinedString, kBigUnderlinedString, kTurnedString, kStringOffsets,
 	kKindCount
 };
@@ -59,7 +60,8 @@ enum {
 static const char* const kKinds[] = { "rect", "line", "horizontal line",
 	"vertical line", "line array", "triangle", "polygon", "open polygon",
 	"ellipse", "flat ellipse", "arc", "round rect", "bezier", "shape",
-	"box as a shape", "region", "bitmap", "string", "bold string",
+	"box as a shape", "region", "long arc", "wide arc",
+	"bitmap", "bitmap between pixels", "string", "bold string",
 	"underlined string", "big underlined string",
 	"turned string with lines", "string with offsets" };
 
@@ -204,6 +206,14 @@ draw(BView* view, int kind, int mode, const BBitmap* bitmap)
 				view->FillRegion(&region);
 			return true;
 		}
+		case kLongArc:
+			DRAW(Arc, BRect(-3000 COMMA -99 COMMA 85.5 COMMA 0) COMMA -60
+				COMMA 120)
+			return true;
+		case kWideArc:
+			DRAW(Arc, BRect(-65 COMMA -35 COMMA 51 COMMA 39) COMMA 71
+				COMMA 241)
+			return true;
 	}
 
 	if (mode != kFill)
@@ -211,6 +221,12 @@ draw(BView* view, int kind, int mode, const BBitmap* bitmap)
 
 	if (kind == kBitmap) {
 		view->DrawBitmap(bitmap, bitmap->Bounds(), rect);
+		return true;
+	}
+	if (kind == kBitmapBetweenPixels) {
+		// The rounding moves its right and bottom edges by a pixel.
+		view->DrawBitmap(bitmap, bitmap->Bounds(),
+			BRect(-14.5, -9.5, 13, 11));
 		return true;
 	}
 
@@ -264,6 +280,24 @@ main()
 	snooze(500000);
 		// the windows are drawn by now
 	printf("composited: %s\n", is_composited_desktop() ? "yes" : "no");
+
+	// The screen saver or another window may cover it.
+	const int32 center = kSize * kSize / 2 + kSize / 2;
+	bool seen = false;
+	for (int i = 0; i < 20 && !seen; i++) {
+		window->Lock();
+		view->SetHighColor(0, 200, 0);
+		view->FillRect(view->Bounds());
+		view->Sync();
+		window->Unlock();
+		snooze(200000);
+		seen = read_screen(&first, frame)
+			&& (((uint32*)first.Bits())[center] & 0xffffff) == 0x00c800;
+	}
+	if (!seen) {
+		printf("CANNOT RUN: the window can't be seen\n");
+		return 2;
+	}
 
 	struct {
 		const char*			name;

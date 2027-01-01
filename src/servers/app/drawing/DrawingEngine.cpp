@@ -649,7 +649,8 @@ DrawingEngine::DrawBitmap(ServerBitmap* bitmap, const BRect& bitmapRect,
 {
 	ASSERT_PARALLEL_LOCKED();
 
-	DrawTransaction transaction(this, fPainter->TransformAndClipRect(viewRect));
+	DrawTransaction transaction(this,
+		fPainter->TransformAlignAndClipRect(viewRect));
 	if (transaction.IsDirty())
 		fPainter->DrawBitmap(bitmap, bitmapRect, viewRect, options);
 }
@@ -674,11 +675,10 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 	BPoint center(r.left + xRadius,
 				  r.top + yRadius);
 
-	if (filled)
-		fPainter->FillArc(center, xRadius, yRadius, angle, span);
-	else
-		transaction.SetDirty(
-			fPainter->StrokeArc(center, xRadius, yRadius, angle, span));
+	// Filled ones may reach a little beyond the rect, too.
+	transaction.SetDirty(filled
+		? fPainter->FillArc(center, xRadius, yRadius, angle, span)
+		: fPainter->StrokeArc(center, xRadius, yRadius, angle, span));
 }
 
 
@@ -700,11 +700,10 @@ DrawingEngine::DrawArc(BRect r, const float& angle, const float& span,
 	BPoint center(r.left + xRadius,
 				  r.top + yRadius);
 
-	if (filled)
-		fPainter->FillArc(center, xRadius, yRadius, angle, span, gradient);
-	else
-		transaction.SetDirty(fPainter->StrokeArc(center, xRadius, yRadius,
-			angle, span, gradient));
+	transaction.SetDirty(filled
+		? fPainter->FillArc(center, xRadius, yRadius, angle, span, gradient)
+		: fPainter->StrokeArc(center, xRadius, yRadius, angle, span,
+			gradient));
 }
 
 
