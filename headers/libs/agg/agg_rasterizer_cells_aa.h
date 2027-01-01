@@ -321,10 +321,12 @@ namespace agg
 
         if(dx >= dx_limit || dx <= -dx_limit)
         {
-            int cx = (x1 + x2) >> 1;
-            int cy = (y1 + y2) >> 1;
+            // The sum of two coordinates may not fit into an int.
+            int cx = x1 + (dx >> 1);
+            int cy = y1 + ((y2 - y1) >> 1);
             line(x1, y1, cx, cy);
             line(cx, cy, x2, y2);
+            return;
         }
 
         int dy = y2 - y1;

@@ -30,7 +30,7 @@ namespace agg
 	public:
 		typedef scanline_p8_subpix	self_type;
 		typedef int8u				cover_type;
-		typedef int16				coord_type;
+		typedef int32				coord_type;
 
 		//--------------------------------------------------------------------
 		struct span
@@ -81,7 +81,7 @@ namespace agg
 			{
 				m_cur_span++;
 				m_cur_span->covers = m_cover_ptr;
-				m_cur_span->x = (int16)x;
+				m_cur_span->x = (coord_type)x;
 				m_cur_span->len = 3;
 			}
 			m_last_x = x;
@@ -94,14 +94,14 @@ namespace agg
 			memcpy(m_cover_ptr, covers, 3 * len * sizeof(cover_type));
 			if(x == m_last_x+1 && m_cur_span->len > 0)
 			{
-				m_cur_span->len += 3 * (int16)len;
+				m_cur_span->len += 3 * (coord_type)len;
 			}
 			else
 			{
 				m_cur_span++;
 				m_cur_span->covers = m_cover_ptr;
-				m_cur_span->x = (int16)x;
-				m_cur_span->len = 3 * (int16)len;
+				m_cur_span->x = (coord_type)x;
+				m_cur_span->len = 3 * (coord_type)len;
 			}
 			m_cover_ptr += 3 * len;
 			m_last_x = x + len - 1;
@@ -114,7 +114,7 @@ namespace agg
 			   m_cur_span->len < 0 && 
 			   cover == *m_cur_span->covers)
 			{
-				m_cur_span->len -= 3 * (int16)len;
+				m_cur_span->len -= 3 * (coord_type)len;
 			}
 			else
 			{
@@ -122,8 +122,8 @@ namespace agg
 				m_cur_span++;
 				m_cur_span->covers = m_cover_ptr;
 				m_cover_ptr += 3;
-				m_cur_span->x	   = (int16)x;
-				m_cur_span->len	   = 3 * (int16)(-int(len));
+				m_cur_span->x	   = (coord_type)x;
+				m_cur_span->len	   = 3 * (coord_type)(-int(len));
 			}
 			m_last_x = x + len - 1;
 		}

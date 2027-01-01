@@ -26,7 +26,7 @@ namespace agg
 	public:
 		typedef scanline_u8_subpix_avrg_filtering self_type;
 		typedef int8u		cover_type;
-		typedef int16		coord_type;
+		typedef int32		coord_type;
 
 		//--------------------------------------------------------------------
 		struct span
