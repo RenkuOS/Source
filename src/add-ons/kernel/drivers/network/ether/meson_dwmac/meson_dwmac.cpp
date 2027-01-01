@@ -880,6 +880,8 @@ meson_dwmac_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 	switch (op) {
 		case ETHER_GETADDR:
+			if (length != sizeof(info->macAddress))
+				return B_BAD_VALUE;
 			return user_memcpy(buffer, &info->macAddress,
 				sizeof(info->macAddress));
 
@@ -887,6 +889,8 @@ meson_dwmac_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return B_OK;
 
 		case ETHER_GETFRAMESIZE:
+			if (length != sizeof(kMaxFrameSize))
+				return B_BAD_VALUE;
 			return user_memcpy(buffer, &kMaxFrameSize, sizeof(kMaxFrameSize));
 
 		case ETHER_SETPROMISC:
@@ -894,6 +898,8 @@ meson_dwmac_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (IS_USER_ADDRESS(buffer) && geteuid() != 0)
 				return B_NOT_ALLOWED;
 			int32 value;
+			if (length != sizeof(value))
+				return B_BAD_VALUE;
 			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
 				return B_BAD_ADDRESS;
 			write32(info, MAC_FILTER, MAC_FILTER_ALL_MULTICAST
@@ -906,6 +912,8 @@ meson_dwmac_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			if (IS_USER_ADDRESS(buffer) && geteuid() != 0)
 				return B_NOT_ALLOWED;
 			int32 value;
+			if (length != sizeof(value))
+				return B_BAD_VALUE;
 			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
 				return B_BAD_ADDRESS;
 			info->nonblocking = value != 0;
@@ -921,12 +929,16 @@ meson_dwmac_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			// only for the network stack: the driver releases the semaphore
 			if (!IS_KERNEL_ADDRESS(buffer))
 				return B_NOT_ALLOWED;
+			if (length != sizeof(sem_id))
+				return B_BAD_VALUE;
 			info->linkStateSem = *(sem_id*)buffer;
 			return B_OK;
 
 		case ETHER_GET_LINK_STATE:
 		{
 			ether_link_state_t state = {};
+			if (length != sizeof(state))
+				return B_BAD_VALUE;
 			state.media = IFM_ETHER;
 			if (info->linkUp) {
 				state.media |= IFM_ACTIVE
