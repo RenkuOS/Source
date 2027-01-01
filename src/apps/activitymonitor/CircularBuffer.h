@@ -39,6 +39,8 @@ public:
 		if (fSize == size)
 			return B_OK;
 
+		free(fBuffer);
+
 		fSize = size;
 		fBuffer = (Type*)malloc(fSize * sizeof(Type));
 		if (fBuffer == NULL) {
