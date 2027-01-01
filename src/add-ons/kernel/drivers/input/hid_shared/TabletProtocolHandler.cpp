@@ -16,6 +16,7 @@
 #include "HIDDevice.h"
 #include "HIDReport.h"
 #include "HIDReportItem.h"
+#include "TabletItemCollector.h"
 
 #include <new>
 #include <kernel.h>
@@ -48,28 +49,10 @@ TabletProtocolHandler::TabletProtocolHandler(HIDReport &report,
 	fClickSpeed(250000),
 	fReadErrors(0)
 {
-	uint32 buttonCount = 0;
-	uint32 switchCount = 0;
-
-	for (uint32 i = 0; i < report.CountItems(); i++) {
-		HIDReportItem *item = report.ItemAt(i);
-		if (!item->HasData())
-			continue;
-
-		if (item->UsagePage() == B_HID_USAGE_PAGE_BUTTON
-			&& item->UsageID() - 1 < B_MAX_MOUSE_BUTTONS) {
-			fButtons[buttonCount++] = item;
-		}
-
-		if (item->UsagePage() == B_HID_USAGE_PAGE_DIGITIZER
-			&& item->UsageID() >= B_HID_UID_DIG_TIP_SWITCH
-			&& item->UsageID() <= B_HID_UID_DIG_TABLET_PICK) {
-			fSwitches[switchCount++] = item;
-		}
-	}
-
-	fButtons[buttonCount] = NULL;
-	fSwitches[switchCount] = NULL;
+	tablet_item_lists lists;
+	collect_tablet_items(report, lists);
+	memcpy(fButtons, lists.buttons, sizeof(fButtons));
+	memcpy(fSwitches, lists.switches, sizeof(fSwitches));
 
 	fWheel = report.FindItem(B_HID_USAGE_PAGE_GENERIC_DESKTOP,
 		B_HID_UID_GD_WHEEL);
@@ -88,8 +71,8 @@ TabletProtocolHandler::TabletProtocolHandler(HIDReport &report,
 
 	TRACE("tablet device with %" B_PRIu32 " buttons, %" B_PRIu32 " switches,"
 		"%spressure, and %stilt\n",
-		buttonCount,
-		switchCount,
+		lists.buttonCount,
+		lists.switchCount,
 		fPressure == NULL ? "no " : "",
 		fXTilt == NULL && fYTilt == NULL ? "no " : "");
 
