@@ -107,7 +107,7 @@ public:
 	// Mouse and cursor methods
 
 			void				SetCursor(ServerCursor* cursor);
-			ServerCursorReference Cursor() const;
+			ServerCursorReference Cursor();
 			void				SetManagementCursor(ServerCursor* newCursor);
 
 			void				SetLastMouseState(const BPoint& position,
