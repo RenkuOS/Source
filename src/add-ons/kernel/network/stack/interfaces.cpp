@@ -512,7 +512,8 @@ InterfaceAddress::_Init(net_interface* netInterface, net_domain* netDomain)
 Interface::Interface(const char* interfaceName,
 	net_device_interface* deviceInterface)
 	:
-	fBusy(false)
+	fBusy(false),
+	fRemoved(0)
 {
 	TRACE("Interface %p: new \"%s\", device interface %p\n", this,
 		interfaceName, deviceInterface);
@@ -1520,10 +1521,18 @@ add_interface(const char* name, net_domain_private* domain,
 
 
 /*!	Removes the interface from the list, and puts the stack's reference to it.
+
+	When a device goes away, its reader thread removes the interface, and
+	net_server does the same once the entry of the device is gone. Only the
+	first one may do it. The other one must not wait for that: the first one
+	may be waiting for the reader thread to end.
 */
 void
 remove_interface(Interface* interface)
 {
+	if (!interface->MarkRemoved())
+		return;
+
 	interface->SetDown();
 	interface->RemoveAddresses();
 
