@@ -3686,16 +3686,15 @@ PCIResourceWindow::FreeResource(pci_resource_range resource)
 			break;
 	}
 
-	fResources.Insert(resource, i);
+	if (fResources.Insert(resource, i) != B_OK)
+		return;
 
 	// Try to merge the resource we just added with the
 	// previous and next resource, if possible.
-	if (i != 0) {
-		_MergeResourcesAt(i - 1, i);
-		i--;
-	}
 	if (i != fResources.Count() - 1)
 		_MergeResourcesAt(i, i + 1);
+	if (i != 0)
+		_MergeResourcesAt(i - 1, i);
 }
 
 
