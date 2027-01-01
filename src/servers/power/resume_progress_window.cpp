@@ -5,6 +5,7 @@
  */
 
 
+#include "lid_monitor.h"
 #include "resume_progress_window.h"
 #include "sleep_policy.h"
 
