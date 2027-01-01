@@ -15,7 +15,8 @@ BusManager::BusManager(Stack *stack, device_node* node)
 		fStack(stack),
 		fRootHub(NULL),
 		fStackIndex((uint32)-1),
-		fNode(node)
+		fNode(node),
+		fDMAHighAddress(0)
 {
 	mutex_init(&fLock, "usb busmanager lock");
 

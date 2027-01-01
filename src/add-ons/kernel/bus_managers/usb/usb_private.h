@@ -262,8 +262,15 @@ virtual	const char *					TypeName() const = 0;
 
 		device_node *					Node() const
 											{ return fNode; }
+
+		// Exclusive physical limit of the controller's DMA, 0 for none
+		// beyond 32-bit addresses (USB_IOCTL_GET_DMA_HIGH_ADDRESS).
+		phys_addr_t						DMAHighAddress() const
+											{ return fDMAHighAddress; }
 protected:
 		usb_id							USBID() const { return fStackIndex; }
+		void							SetDMAHighAddress(phys_addr_t address)
+											{ fDMAHighAddress = address; }
 
 protected:
 		bool							fInitOK;
@@ -284,6 +291,7 @@ private:
 		usb_id							fStackIndex;
 
 		device_node*					fNode;
+		phys_addr_t						fDMAHighAddress;
 };
 
 
