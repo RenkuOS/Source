@@ -129,6 +129,7 @@
 
 #	include <boot_item.h>
 #	include <kernel.h>
+#	include <util/atomic.h>
 #	include <vm/vm.h>
 #	if defined(__HAIKU_ARCH_ARM) || defined(__HAIKU_ARCH_ARM64)
 #		include <boot/addr_range.h>
@@ -190,6 +191,70 @@ FILE *AcpiGbl_OutputFile;
 
 static ACPI_PHYSICAL_ADDRESS sACPIRoot = 0;
 static void *sInterruptHandlerData[32];
+
+// release_sem_etc() does nothing while gKernelStartup is set, but the
+// firmware's _INI methods can run in that phase and may signal an event only
+// once. Those units are kept in this list until the first wait after the
+// startup. Only one thread runs during the startup, and ACPICA makes its first
+// call to wait with the interpreter locked, so the list needs no lock.
+struct early_signal {
+	early_signal*	next;
+	sem_id			semaphore;
+	uint32			units;
+};
+
+static early_signal *sEarlySignals = NULL;
+
+
+static ACPI_STATUS
+add_early_signal(sem_id semaphore, uint32 units)
+{
+	early_signal* signal = (early_signal*)malloc(sizeof(early_signal));
+	if (signal == NULL)
+		return AE_NO_MEMORY;
+
+	signal->semaphore = semaphore;
+	signal->units = units;
+	signal->next = sEarlySignals;
+	sEarlySignals = signal;
+	return AE_OK;
+}
+
+
+static void
+take_early_signals(sem_id semaphore, uint32 units)
+{
+	for (early_signal* signal = sEarlySignals; signal != NULL && units > 0;
+			signal = signal->next) {
+		if (signal->semaphore != semaphore)
+			continue;
+
+		uint32 taken = min_c(signal->units, units);
+		signal->units -= taken;
+		units -= taken;
+	}
+}
+
+
+static void
+release_early_signals()
+{
+	if (atomic_pointer_get(&sEarlySignals) == NULL)
+		return;
+
+	early_signal* signal
+		= atomic_pointer_get_and_set(&sEarlySignals, (early_signal*)NULL);
+	while (signal != NULL) {
+		early_signal* next = signal->next;
+		// This fails if the semaphore was deleted since, which is fine.
+		if (signal->units > 0) {
+			release_sem_etc(signal->semaphore, signal->units,
+				B_DO_NOT_RESCHEDULE);
+		}
+		free(signal);
+		signal = next;
+	}
+}
 
 
 /******************************************************************************
@@ -681,6 +746,13 @@ AcpiOsWaitSemaphore(ACPI_SEMAPHORE handle, UINT32 units, UINT16 timeout)
 	DEBUG_FUNCTION_VF("sem: %" PRId32 "; count: %" PRIu32 "; timeout: %u",
 		handle, (uint32)units, timeout);
 
+	if (gKernelStartup) {
+		// Waiting always succeeds now, nobody else could signal the semaphore.
+		take_early_signals(handle, units);
+		return AE_OK;
+	}
+	release_early_signals();
+
 	if (timeout == ACPI_WAIT_FOREVER) {
 		result = acquire_sem_etc(handle, units, 0, 0)
 			== B_OK ? AE_OK : AE_BAD_PARAMETER;
@@ -724,6 +796,10 @@ AcpiOsSignalSemaphore(ACPI_SEMAPHORE handle, UINT32 units)
 {
 	status_t result;
 	DEBUG_FUNCTION_VF("sem: %" PRId32 "; count: %" PRIu32, handle, (uint32)units);
+
+	if (gKernelStartup)
+		return add_early_signal(handle, units);
+
 	// We can be called from interrupt handler, so don't reschedule
 	result = release_sem_etc(handle, units, B_DO_NOT_RESCHEDULE);
 	return result == B_OK ? AE_OK : AE_BAD_PARAMETER;
