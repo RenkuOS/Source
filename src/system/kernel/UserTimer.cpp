@@ -1808,10 +1808,16 @@ _user_get_cpuclockid(thread_id id, int32 which, clockid_t* userclockID)
 		Team* team = Team::Get(id);
 		if (team == NULL)
 			return B_BAD_VALUE;
+		BReference<Team> teamReference(team, true);
+		if (!team_is_visible(team))
+			return B_BAD_VALUE;
 		clockID = id | CPUCLOCK_TEAM;
 	} else if (which == THREAD_ID) {
 		Thread* thread = Thread::Get(id);
 		if (thread == NULL)
+			return B_BAD_VALUE;
+		BReference<Thread> threadReference(thread, true);
+		if (!team_is_visible(thread->team))
 			return B_BAD_VALUE;
 		clockID = id | CPUCLOCK_THREAD;
 	}
