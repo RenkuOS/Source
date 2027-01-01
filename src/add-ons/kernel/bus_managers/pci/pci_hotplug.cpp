@@ -746,13 +746,24 @@ PCI::_HotplugAdd(PCIDev* port, uint8 capability,
 		return B_BAD_VALUE;
 	}
 
-	// the device may take a while to answer after the link came up, and the
-	// link to come up after the power
-	bigtime_t deadline = system_time() + 1000000;
-	if (_IsSlotPowerOff(port, capability)) {
+	if (_IsSlotPowerOff(port, capability))
 		_PowerOnSlot(port, capability);
-		deadline += 1000000;
+
+	// the link may take a while to come up after the power
+	bigtime_t deadline = system_time() + 1000000;
+	while (!_IsPortLinkUp(port, capability)) {
+		if (system_time() > deadline) {
+			dprintf("PCI: hot plug: no link behind %02x:%02x.%x\n",
+				port->bus, port->device, port->function);
+			return B_TIMED_OUT;
+		}
+		snooze(20000);
 	}
+
+	// The device must be left alone for 100 ms once the link is up (PCIe base
+	// specification, 6.6.1), and may take up to a second to answer.
+	snooze(100000);
+	deadline = system_time() + 1000000;
 	while (true) {
 		uint16 vendor = ReadConfig(port->domain, secondary, 0, 0,
 			PCI_vendor_id, 2);
