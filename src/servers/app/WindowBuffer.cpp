@@ -521,5 +521,5 @@ WindowBufferHWInterface::Invalidate(const BRect& frame)
 void
 WindowBufferHWInterface::_Damaged(const BRegion& region)
 {
-	fCompositor->Composite(region);
+	fCompositor->WindowDrawn(fWindow, region);
 }
