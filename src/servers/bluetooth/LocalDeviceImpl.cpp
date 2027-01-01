@@ -1633,9 +1633,13 @@ LocalDeviceImpl::ConnectionRequest(struct hci_ev_conn_request* event,
 void
 LocalDeviceImpl::CreateConnection(BMessage* message)
 {
-	const bdaddr_t* bdaddr;
-	ssize_t addr_size;
-	message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &addr_size);
+	const bdaddr_t* bdaddr = NULL;
+	ssize_t addr_size = 0;
+	if (message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr,
+			&addr_size) != B_OK || bdaddr == NULL
+		|| addr_size != sizeof(bdaddr_t)) {
+		return;
+	}
 
 	TRACE_BT("LocalDeviceImpl: Create Connection to %s...\n",
 		bdaddrUtils::ToString(*bdaddr).String());
@@ -1713,9 +1717,13 @@ LocalDeviceImpl::CreateConnection(BMessage* message)
 void
 LocalDeviceImpl::CancelConnection(BMessage* message)
 {
-	const bdaddr_t* bdaddr;
-	ssize_t addr_size;
-	message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &addr_size);
+	const bdaddr_t* bdaddr = NULL;
+	ssize_t addr_size = 0;
+	if (message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr,
+			&addr_size) != B_OK || bdaddr == NULL
+		|| addr_size != sizeof(bdaddr_t)) {
+		return;
+	}
 
 	TRACE_BT("LocalDeviceImpl: Cancel Connection to %s...\n",
 		bdaddrUtils::ToString(*bdaddr).String());
