@@ -28,6 +28,7 @@
 
 #include "ServerWindow.h"
 
+#include <math.h>
 #include <syslog.h>
 #include <new>
 
@@ -4664,7 +4665,9 @@ ServerWindow::_UpdateDrawState(View* view)
 			leftTop = BPoint(0, 0);
 		}
 		view->PenToScreenTransform().Apply(&leftTop);
-		drawingEngine->SetDrawState(view->CurrentState(), leftTop.x, leftTop.y);
+		// not truncated, a negative origin would be rounded up
+		drawingEngine->SetDrawState(view->CurrentState(), floorf(leftTop.x),
+			floorf(leftTop.y));
 	}
 }
 
