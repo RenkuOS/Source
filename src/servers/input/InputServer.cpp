@@ -21,6 +21,7 @@
 #include <RosterPrivate.h>
 
 #include <Autolock.h>
+#include <AutoDeleter.h>
 #include <Deskbar.h>
 #include <Directory.h>
 #include <Entry.h>
@@ -1643,6 +1644,8 @@ InputServer::_EventLooper(void* arg)
 void
 InputServer::_EventLoop()
 {
+	static const size_t kMaxEventMessageSize = 64 * 1024;
+
 	while (true) {
 		// Block until we find the size of the next message
 		ssize_t length = port_buffer_size(fEventLooperPort);
@@ -1653,8 +1656,26 @@ InputServer::_EventLoop()
 
 		PRINT(("[Event Looper] BMessage Size = %lu\n", length));
 
-		char buffer[length];
 		int32 code;
+		if ((size_t)length > kMaxEventMessageSize) {
+			PRINTERR(("InputServer: discarding oversized event message "
+				"(%ld bytes)\n", (long)length));
+			read_port(fEventLooperPort, &code, NULL, 0);
+			continue;
+		}
+
+		char stackBuffer[1024];
+		ArrayDeleter<char> heapBuffer;
+		char* buffer = stackBuffer;
+		if ((size_t)length > sizeof(stackBuffer)) {
+			heapBuffer.SetTo(new(nothrow) char[length]);
+			if (!heapBuffer.IsSet()) {
+				read_port(fEventLooperPort, &code, NULL, 0);
+				continue;
+			}
+			buffer = heapBuffer.Get();
+		}
+
 		status_t err = read_port(fEventLooperPort, &code, buffer, length);
 		if (err != length) {
 			if (err >= 0) {
@@ -1677,7 +1698,9 @@ InputServer::_EventLoop()
 		}
 
 		if (length > 0) {
-			BMessage* event = new BMessage;
+			BMessage* event = new(nothrow) BMessage;
+			if (event == NULL)
+				continue;
 
 			if ((err = event->Unflatten(buffer)) < 0) {
 				PRINTERR(("[InputServer] Unflatten() error: (0x%" B_PRIx32
