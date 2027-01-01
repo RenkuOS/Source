@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app masked_dots ;
+
+# Tests the running app_server.
+SimpleTest masked_dots_test :
+	masked_dots_test.cpp
+	: be [ TargetLibsupc++ ]
+;
