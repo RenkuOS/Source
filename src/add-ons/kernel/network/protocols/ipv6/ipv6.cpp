@@ -2026,10 +2026,6 @@ ipv6_receive_data(net_buffer* buffer)
 	fill_sockaddr_in6((struct sockaddr_in6*)buffer->source, header.Src());
 	memcpy(buffer->destination, &destination, sizeof(sockaddr_in6));
 
-	// get the transport protocol and transport header offset
-	uint16 transportHeaderOffset = header.GetHeaderOffset(buffer);
-	uint8 protocol = buffer->protocol;
-
 	// remove any trailing/padding data
 	status_t status = gBufferModule->trim(buffer, packetLength);
 	if (status != B_OK)
@@ -2054,11 +2050,25 @@ ipv6_receive_data(net_buffer* buffer)
 		}
 	}
 
+	// get the transport protocol and transport header offset (from the
+	// reassembled datagram if this packet was fragmented)
+	uint16 transportHeaderOffset;
+	if (fragmentHeaderOffset != 0) {
+		NetBufferHeaderReader<IPv6Header> reassembledHeader(buffer);
+		if (reassembledHeader.Status() < B_OK)
+			return reassembledHeader.Status();
+		transportHeaderOffset = reassembledHeader.Data().GetHeaderOffset(buffer);
+	} else
+		transportHeaderOffset = header.GetHeaderOffset(buffer);
+	uint8 protocol = buffer->protocol;
+
 	// tell the buffer to preserve removed ipv6 header - may need it later
 	gBufferModule->store_header(buffer);
 
 	// remove ipv6 headers for now
-	gBufferModule->remove_header(buffer, transportHeaderOffset);
+	status = gBufferModule->remove_header(buffer, transportHeaderOffset);
+	if (status != B_OK)
+		return status;
 
 	// deliver the data to raw sockets
 	raw_receive_data(buffer);
