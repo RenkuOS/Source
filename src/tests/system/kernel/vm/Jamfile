@@ -4,6 +4,7 @@ UsePrivateKernelHeaders ;
 
 SimpleTest cow_bug113_test : cow_bug113_test.cpp ;
 SimpleTest clone_area_cow_test : clone_area_cow_test.cpp ;
+SimpleTest debugger_clone_fork_test : debugger_clone_fork_test.cpp ;
 
 SimpleTest page_fault_cache_merge_test : page_fault_cache_merge_test.cpp ;
 

@@ -2909,10 +2909,14 @@ vm_area_put_locked_cache(VMCache* cache)
 }
 
 
-area_id
-vm_clone_area(team_id team, const char* name, void** address,
+/*!	\param shareSource If \c true, the source area is marked B_SHARED_AREA: a
+		team that is fork()ed from its team shares the area instead of getting
+		a copy.
+*/
+static area_id
+clone_area_etc(team_id team, const char* name, void** address,
 	uint32 addressSpec, uint32 protection, uint32 mapping, area_id sourceID,
-	bool kernel)
+	bool kernel, bool shareSource)
 {
 	status_t status = check_protection(team, &protection);
 	if (status != B_OK)
@@ -2930,7 +2934,8 @@ vm_clone_area(team_id team, const char* name, void** address,
 	// We set B_SHARED_AREA on the source area below, which needs a write lock.
 	// The flag has no effect on areas of the kernel, so don't lock out everyone
 	// else there.
-	const bool markSource = sourceAddressSpace != VMAddressSpace::Kernel();
+	const bool markSource = shareSource
+		&& sourceAddressSpace != VMAddressSpace::Kernel();
 	if (markSource) {
 		status = locker.AddTeam(sourceAddressSpace->ID(), true);
 		if (status != B_OK)
@@ -3093,6 +3098,30 @@ vm_clone_area(team_id team, const char* name, void** address,
 
 	newArea->cache_type = sourceArea->cache_type;
 	return newArea->id;
+}
+
+
+area_id
+vm_clone_area(team_id team, const char* name, void** address,
+	uint32 addressSpec, uint32 protection, uint32 mapping, area_id sourceID,
+	bool kernel)
+{
+	return clone_area_etc(team, name, address, addressSpec, protection, mapping,
+		sourceID, kernel, true);
+}
+
+
+/*!	Clones an area of a debugged team for its debugger. Unlike
+	vm_clone_area(), this doesn't change the source area, so that the team
+	continues to behave the same: fork() still copies the area. The clone
+	shows the memory of the team, not that of the child.
+*/
+area_id
+vm_clone_area_for_debugger(team_id team, const char* name, void** address,
+	uint32 addressSpec, uint32 protection, area_id sourceID)
+{
+	return clone_area_etc(team, name, address, addressSpec, protection,
+		REGION_NO_PRIVATE_MAP, sourceID, true, false);
 }
 
 
