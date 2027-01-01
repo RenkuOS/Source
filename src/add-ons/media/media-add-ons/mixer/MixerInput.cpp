@@ -336,6 +336,21 @@ MixerInput::BufferReceived(BBuffer* buffer)
 }
 
 
+/*!	Silences the frames the mixer has just played from \a framepos on. The
+	mix buffer is a ring: where no new data arrives in time, the mixer would
+	otherwise play what was there a round before.
+*/
+void
+MixerInput::ClearPlayedFrames(int64 framepos)
+{
+	if (fMixBuffer == NULL)
+		return;
+
+	memset(fMixBuffer + (framepos % fMixBufferFrameCount) * fInputChannelCount,
+		0, sizeof(float) * fInputChannelCount * fDebugMixBufferFrames);
+}
+
+
 void
 MixerInput::UpdateResamplingAlgorithm()
 {
