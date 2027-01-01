@@ -38,7 +38,9 @@ enum {
 	B_DEV_NOT_READY,
 	B_NOT_SUPPORTED,
 	B_CANCELED,
-	B_BUSY
+	B_BUSY,
+	B_NO_INIT,
+	B_ENTRY_NOT_FOUND
 };
 
 #endif

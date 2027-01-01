@@ -6,7 +6,8 @@
 # against the Bluetooth Core specification's sample data
 # (le_sc_crypto_test.cpp), of the SMP initiator against a simulated
 # responder (smp_initiator_test.cpp), and of the keys a device distributes
-# afterwards (smp_keys_test.cpp), under ASan and UBSan. No Haiku needed.
+# afterwards (smp_keys_test.cpp), and that input counts only on an encrypted
+# link (hid_encryption_test.cpp), under ASan and UBSan. No Haiku needed.
 # From air/OS (src/tests/kits/bluetooth/le_sc_crypto_test/run.sh).
 #
 # usage: run.sh
@@ -54,4 +55,12 @@ if [ -f "$here/smp_keys_test.cpp" ]; then
 		-o "$work/smp_keys_test" "$here/smp_keys_test.cpp" \
 		"$le/LESMPKeys.cpp" "$le/LESMPChannel.cpp"
 	"$work/smp_keys_test"
+fi
+
+if [ -f "$here/hid_encryption_test.cpp" ]; then
+	$cxx -std=c++17 $flags -I"$here/stub" -I"$le" -I"$top/headers/os" \
+		-include "$here/stub/SupportDefs.h" \
+		-o "$work/hid_encryption_test" "$here/hid_encryption_test.cpp" \
+		"$le/LEAttributeClient.cpp"
+	"$work/hid_encryption_test"
 fi
