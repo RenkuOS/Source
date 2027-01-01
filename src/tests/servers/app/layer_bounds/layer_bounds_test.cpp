@@ -132,7 +132,8 @@ enum {
 	kShapeAtPen, kShapeWithArcs, kTextAtLocations, kShapeAfterText,
 	kShearedText, kRotatedText, kUnderscoredText, kPicture, kRotatedView,
 	kEnlargedView, kEnlargedWithOrigin, kTransformInLayer, kOriginInLayer,
-	kNestedLayer, kHiddenLayer, kClipPicture, kClipPictureWithTransform,
+	kNestedLayer, kHiddenLayer, kNegativeOrigin, kClipPicture,
+	kClipPictureWithTransform, kClipPictureWithNegativeOrigin,
 	kCheckCount
 };
 
@@ -145,8 +146,10 @@ static const char* const kNames[kCheckCount] = {
 	"enlarged view with an origin", "transform set in the layer",
 	"origin set in the layer", "nested layer in a moved view",
 	"line after a hidden nested layer",
+	"enlarged view with a negative origin",
 	"clip picture with origin and scale",
-	"clip picture with origin and transform"
+	"clip picture with origin and transform",
+	"clip picture with negative origin and transform"
 };
 
 static const BRect kSquare(10, 10, 39, 39);
@@ -189,6 +192,16 @@ fill_square_shape()
 }
 
 
+/*!	The origin is then negative in the view, which is what counts in a layer, but
+	positive in the bitmap. Both must be rounded in the same direction.
+*/
+static bool
+is_scrolled(int32 check)
+{
+	return check == kNegativeOrigin || check == kClipPictureWithNegativeOrigin;
+}
+
+
 //!	Sets what is already in effect when the layer begins.
 static void
 prepare(int32 check)
@@ -206,6 +219,9 @@ prepare(int32 check)
 		|| check == kClipPictureWithTransform) {
 		sView->SetOrigin(30, 20);
 		set_transform(2, 0, 0, 0);
+	} else if (is_scrolled(check)) {
+		sView->SetOrigin(-10.5, -5.5);
+		set_transform(2, 0, 0, 0);
 	}
 }
 
@@ -218,6 +234,8 @@ draw_contents(int32 check)
 		case kEnlargedWithOrigin:
 		case kClipPicture:
 		case kClipPictureWithTransform:
+		case kNegativeOrigin:
+		case kClipPictureWithNegativeOrigin:
 			sView->FillRect(kSquare);
 			break;
 		case kPartlyOutside:
@@ -328,6 +346,8 @@ draw_contents(int32 check)
 static void
 draw(int32 check, bool inLayer, uint8* pixels)
 {
+	sView->ScrollTo(is_scrolled(check) ? BPoint(-40, -30) : B_ORIGIN);
+	sView->Sync();
 	memset(sBitmap->Bits(), 255, sBitmap->BitsLength());
 
 	sView->PushState();

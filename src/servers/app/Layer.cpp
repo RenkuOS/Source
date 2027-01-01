@@ -4,6 +4,8 @@
  */
 #include "Layer.h"
 
+#include <math.h>
+
 #include "AlphaMask.h"
 #include "BitmapHWInterface.h"
 #include "DrawingEngine.h"
@@ -45,8 +47,8 @@ public:
 		// Transforms are relative to the origin, as in a view.
 		BPoint origin(0, 0);
 		PenToScreenTransform().Apply(&origin);
-		fDrawingEngine->SetDrawState(fDrawState.Get(), (int32)origin.x,
-			(int32)origin.y);
+		fDrawingEngine->SetDrawState(fDrawState.Get(), floorf(origin.x),
+			floorf(origin.y));
 	}
 
 	virtual void UpdateCurrentDrawingRegion()
