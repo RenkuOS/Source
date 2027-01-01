@@ -73,6 +73,13 @@ struct PCIDev {
 		// hot plugged, and there was no room for its memory: its registers
 		// are nowhere, drivers must not get it
 
+	// for hot plug ports, protected by the hot plug lock
+	bool				windows_known;
+		// the bus behind it has all windows that the port decodes
+	bigtime_t			retry_interval;
+	bigtime_t			retry_time;
+		// what is behind it could not be used: leave it alone until then
+
 	// protected by the device manager's lock
 	bool				removed;
 		// it has left the bus
@@ -207,7 +214,8 @@ public:
 			status_t		SaveState(PCIBus *bus);
 			void			RestoreState(PCIBus *bus);
 
-			status_t		RescanHotplug(uint32* added, uint32* removed);
+			status_t		RescanHotplug(uint32* added, uint32* removed,
+								bool retryAll);
 			void			StartHotplugWatch(domain_data* domainData);
 			status_t		SuspendHotplugWatch();
 			void			ResumeHotplugWatch();
@@ -237,8 +245,8 @@ private:
 			void			_HotplugRelease(PCIBus* bus);
 			void			_HotplugRemove(PCIDev* port,
 								struct pci_hotplug_changes& changes);
-			void			_HotplugScan(PCIBus* bus, uint32& added,
-								uint32& removed,
+			void			_HotplugScan(PCIBus* bus, bool retryAll,
+								uint32& added, uint32& removed,
 								struct pci_hotplug_changes& changes);
 
 			void			_EnumerateBus(uint8 domain, uint8 bus,

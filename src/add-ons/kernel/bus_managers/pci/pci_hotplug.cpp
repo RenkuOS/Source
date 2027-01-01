@@ -367,6 +367,17 @@ PCI::_HotplugSizeBus(PCIBus* bus, bus_needs& needs)
 				child.prefetchable = max_c(child.prefetchable,
 					HOTPLUG_MEMORY_SLACK);
 			}
+			if ((ReadConfig(dev, PCI_prefetchable_memory_base, 1) & 0x0f)
+					!= 0x01) {
+				// The bridge has no prefetchable window, or only one below
+				// 4 GB. Everything goes through its other memory window,
+				// unless that could then not be placed below 4 GB: the
+				// other devices behind the bridge keep their addresses.
+				uint64 all = child.memory + child.prefetchable;
+				if (round_up_power_of_two(round_up(all, MB)) < 0x100000000ULL)
+					child.memory = all;
+				child.prefetchable = 0;
+			}
 			dev->window_size[0] = child.memory != 0
 				? round_up_power_of_two(round_up(child.memory, MB)) : 0;
 			dev->window_size[1] = child.prefetchable != 0
@@ -607,18 +618,19 @@ void
 PCI::_HotplugInitWindows(PCIDev* port)
 {
 	PCIBus* bus = port->child;
-	if (!bus->memory_window.IsEmpty() || !bus->io_window.IsEmpty())
+	if (port->windows_known)
 		return;
+	port->windows_known = true;
 
-	// the firmware programmed the port, but the windows were never
-	// reserved at boot: take them as they are
+	// The firmware programmed the port. The windows that could not be
+	// reserved at boot are taken as they are.
 	_ReadHeaderInfo(port);
 	pci_info& info = port->info;
 
 	uint32 memoryBase = ((uint32)info.u.h1.memory_base & 0xfff0) << 16;
 	uint32 memoryLimit = (((uint32)info.u.h1.memory_limit & 0xfff0) << 16)
 		+ 0xfffff;
-	if (!bridge_memory_window_empty(port)) {
+	if (port->window[0].size == 0 && !bridge_memory_window_empty(port)) {
 		pci_resource_range range = {};
 		range.type = B_IO_MEMORY;
 		range.pci_address = memoryBase;
@@ -634,7 +646,8 @@ PCI::_HotplugInitWindows(PCIDev* port)
 			& 0xfff0) << 16)
 		| ((uint64)info.u.h1.prefetchable_memory_limit_upper32 << 32))
 		+ 0xfffff;
-	if (!bridge_prefetchable_memory_window_empty(port)) {
+	if (port->window[1].size == 0
+		&& !bridge_prefetchable_memory_window_empty(port)) {
 		pci_resource_range range = {};
 		range.type = B_IO_MEMORY;
 		range.address_type = PCI_address_prefetchable | PCI_address_type_64;
@@ -648,7 +661,7 @@ PCI::_HotplugInitWindows(PCIDev* port)
 		| ((uint32)info.u.h1.io_base_upper16 << 16);
 	uint32 ioLimit = ((((uint32)info.u.h1.io_limit & 0xf0) << 8)
 		| ((uint32)info.u.h1.io_limit_upper16 << 16)) + 0xfff;
-	if (!bridge_io_window_empty(port)) {
+	if (port->window[2].size == 0 && !bridge_io_window_empty(port)) {
 		pci_resource_range range = {};
 		range.type = B_IO_PORT;
 		range.pci_address = ioBase;
@@ -843,11 +856,12 @@ call_removal_hooks(PCIBus* bus)
 		RecursiveLocker locker(device_manager_get_lock());
 		dev->removed = true;
 		void (*hook)(void*) = dev->removal_hook;
+		void* cookie = dev->removal_cookie;
 		dev->removal_hook = NULL;
 		locker.Unlock();
 
 		if (hook != NULL)
-			hook(dev->removal_cookie);
+			hook(cookie);
 	}
 }
 
@@ -881,8 +895,11 @@ PCI::_HotplugRemove(PCIDev* port, pci_hotplug_changes& changes)
 }
 
 
+/*!	Ports where the last attempt failed are left out until their time comes,
+	unless \a retryAll is set.
+*/
 void
-PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed,
+PCI::_HotplugScan(PCIBus* bus, bool retryAll, uint32& added, uint32& removed,
 	pci_hotplug_changes& changes)
 {
 	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
@@ -890,8 +907,20 @@ PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed,
 		if (_IsHotplugPort(dev, &capability)) {
 			if (dev->child->child == NULL) {
 				if (_IsPortOccupied(dev, capability)
-					&& _HotplugAdd(dev, capability, changes) == B_OK) {
-					added++;
+					&& (retryAll || system_time() >= dev->retry_time)) {
+					if (_HotplugAdd(dev, capability, changes) == B_OK
+						&& dev->child->child != NULL) {
+						added++;
+						dev->retry_interval = dev->retry_time = 0;
+					} else if (!retryAll) {
+						// a link without a device that answers: try again
+						// less and less often
+						dev->retry_interval = dev->retry_interval == 0
+							? kWatchRetryInterval
+							: min_c(dev->retry_interval * 2,
+								kWatchMaxRetryInterval);
+						dev->retry_time = system_time() + dev->retry_interval;
+					}
 				}
 			} else if (!_IsPortLinkUp(dev, capability)
 				&& ReadConfig(dev->child->child, PCI_vendor_id, 2) == 0xffff) {
@@ -902,7 +931,7 @@ PCI::_HotplugScan(PCIBus* bus, uint32& added, uint32& removed,
 			}
 		}
 		if (dev->child != NULL)
-			_HotplugScan(dev->child, added, removed, changes);
+			_HotplugScan(dev->child, retryAll, added, removed, changes);
 	}
 }
 
@@ -929,7 +958,7 @@ PCI::_FindOrphanDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
 
 
 status_t
-PCI::RescanHotplug(uint32* _added, uint32* _removed)
+PCI::RescanHotplug(uint32* _added, uint32* _removed, bool retryAll)
 {
 	MutexLocker locker(sHotplugLock);
 	if (atomic_get(&sWatchSuspended) != 0)
@@ -939,8 +968,10 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed)
 	uint32 added = 0, removed = 0;
 	pci_hotplug_changes changes;
 	for (uint32 domain = 0; domain < fDomainCount; domain++) {
-		if (atomic_get(&fDomainData[domain].hotplug_ready) != 0)
-			_HotplugScan(fDomainData[domain].bus, added, removed, changes);
+		if (atomic_get(&fDomainData[domain].hotplug_ready) != 0) {
+			_HotplugScan(fDomainData[domain].bus, retryAll, added, removed,
+				changes);
+		}
 	}
 
 	locker.Unlock();
@@ -1004,7 +1035,9 @@ PCI::_HotplugCheck(PCIBus* bus, bool& populated, bool& changed)
 		if (_IsHotplugPort(dev, &capability)) {
 			PCIDev* behind = dev->child->child;
 			if (behind == NULL) {
-				if (_IsPortOccupied(dev, capability))
+				if (!_IsPortOccupied(dev, capability))
+					dev->retry_interval = dev->retry_time = 0;
+				else if (system_time() >= dev->retry_time)
 					changed = true;
 				continue;
 			}
@@ -1025,7 +1058,6 @@ void
 PCI::_HotplugWatch()
 {
 	int32 confirmations = 0;
-	bigtime_t retryInterval = kWatchRetryInterval;
 	while (true) {
 		bigtime_t interval = kWatchEmptyInterval;
 		if (atomic_get(&sWatchSuspended) == 0
@@ -1041,29 +1073,18 @@ PCI::_HotplugWatch()
 			locker.Unlock();
 
 			// a change has to be seen twice
-			bool fruitless = false;
 			if (changed && ++confirmations >= 2) {
 				uint32 added = 0, removed = 0;
-				RescanHotplug(&added, &removed);
+				RescanHotplug(&added, &removed, false);
 				if (added != 0 || removed != 0) {
 					dprintf("PCI: hot plug: %" B_PRIu32 " port(s) gained "
 						"devices, %" B_PRIu32 " lost them\n", added, removed);
-					retryInterval = kWatchRetryInterval;
-				} else
-					fruitless = true;
+				}
 				confirmations = 0;
-			} else if (!changed) {
+			} else if (!changed)
 				confirmations = 0;
-				retryInterval = kWatchRetryInterval;
-			}
 
-			if (fruitless) {
-				// a link without a device that answers: try again less and
-				// less often
-				interval = retryInterval;
-				retryInterval = min_c(retryInterval * 2,
-					kWatchMaxRetryInterval);
-			} else if (confirmations > 0)
+			if (confirmations > 0)
 				interval = kWatchConfirmInterval;
 			else if (populated)
 				interval = kWatchPopulatedInterval;
@@ -1193,7 +1214,7 @@ pci_hotplug_std_ops(int32 op, ...)
 pci_hotplug_module_info gPCIHotplugModule = {
 	.info = { B_PCI_HOTPLUG_MODULE_NAME, 0, pci_hotplug_std_ops },
 	.rescan = [](uint32* added, uint32* removed) {
-		return gPCI->RescanHotplug(added, removed);
+		return gPCI->RescanHotplug(added, removed, true);
 	},
 	.set_removal_hook = pci_device_set_removal_hook,
 };
