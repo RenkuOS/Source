@@ -2697,6 +2697,11 @@ TCPEndpoint::ErrorReceived(net_error error, net_error_data* errorData,
 	MutexLocker locker(fLock);
 
 	if (error == B_NET_ERROR_MESSAGE_SIZE && errorData != NULL) {
+		// RFC 5927 7.1: the error must be about a segment that is still
+		// unacknowledged, or it may be forged by an off-path attacker.
+		if (sequence < fSendUnacknowledged || sequence >= fSendMax)
+			return B_ERROR;
+
 		// the MTU comes from the network, and may be smaller than our header
 		uint32 newMaxSegmentSize = TCP_MIN_SEND_SEGMENT_SIZE;
 		if (errorData->mtu > newMaxSegmentSize + sizeof(tcp_header))
