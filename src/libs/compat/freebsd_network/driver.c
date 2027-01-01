@@ -293,18 +293,23 @@ _fbsd_init_hardware()
 static bool
 pci_device_present(const pci_info* info)
 {
-	pci_info current;
-	for (int32 i = 0; gPci->get_nth_pci_info(i, &current) == B_OK; i++) {
-		if (current.bus == info->bus && current.device == info->device
-			&& current.function == info->function) {
-			return current.vendor_id == info->vendor_id
-				&& current.device_id == info->device_id;
+	// When another device leaves during the walk, the indexes of those behind
+	// it change, and this one can be skipped. Only believe a second look.
+	for (int32 tries = 0; tries < 2; tries++) {
+		pci_info current;
+		for (int32 i = 0; gPci->get_nth_pci_info(i, &current) == B_OK; i++) {
+			if (current.bus == info->bus && current.device == info->device
+				&& current.function == info->function) {
+				return current.vendor_id == info->vendor_id
+					&& current.device_id == info->device_id;
+			}
 		}
 	}
 	return false;
 }
 
 
+/*!	Called with the hot plug lock held. */
 static bool
 pci_device_attached(const pci_info* info, device_t except)
 {
@@ -359,6 +364,8 @@ root_device_gone(device_t root)
 		atomic_or(&ifp->flags, DEVICE_GONE);
 		remove_from_device_name_list(ifp);
 		release_sem_etc(ifp->receive_sem, 1, B_RELEASE_ALL);
+		release_sem_etc(ifp->receive_sem, 1, B_DO_NOT_RESCHEDULE);
+			// for a reader that is about to wait
 		if (ifp->link_state_sem >= 0)
 			release_sem_etc(ifp->link_state_sem, 1, B_DO_NOT_RESCHEDULE);
 	}
@@ -444,13 +451,21 @@ attach_pci_device(driver_t* driver, const pci_info* info)
 static void
 attach_new_pci_devices(void)
 {
+	// The lock guards the list of root devices: the stack can let go of a
+	// device that went away at any time (see _fbsd_device_freed()).
 	device_t probeRoot;
-	if (init_root_device(&probeRoot, BUS_pci) != B_OK)
+	mutex_lock(&gHotplugLock);
+	status_t status = init_root_device(&probeRoot, BUS_pci);
+	mutex_unlock(&gHotplugLock);
+	if (status != B_OK)
 		return;
 
 	pci_info* info = get_device_pci_info(probeRoot);
 	for (int32 i = 0; gPci->get_nth_pci_info(i, info) == B_OK; i++) {
-		if (pci_device_attached(info, probeRoot))
+		mutex_lock(&gHotplugLock);
+		bool known = pci_device_attached(info, probeRoot);
+		mutex_unlock(&gHotplugLock);
+		if (known)
 			continue;
 
 		struct device device = {};
@@ -471,7 +486,9 @@ attach_new_pci_devices(void)
 		attach_pci_device(driver, &found);
 	}
 
+	mutex_lock(&gHotplugLock);
 	device_delete_child(NULL, probeRoot);
+	mutex_unlock(&gHotplugLock);
 }
 
 
