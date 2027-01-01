@@ -10,6 +10,7 @@
 #include <boot/kernel_args.h>
 #include <cpu.h>
 #include <smp.h>
+#include <util/KMessage.h>
 
 
 static enum cpu_vendor
@@ -28,6 +29,7 @@ arm64_cpu_vendor(uint32 midr)
 }
 
 
+static bool sCanUsePMU;
 static uint64 sFrequency[SMP_MAX_CPUS];
 static bigtime_t sFrequencyTime[SMP_MAX_CPUS];
 
@@ -97,6 +99,12 @@ arch_fill_topology_node(cpu_topology_node_info* node, int32 cpu)
 status_t
 arch_system_info_init(struct kernel_args *args)
 {
+	// An older EFI loader, which a system update does not replace, leaves
+	// MDCR_EL2 as it is: the PMU could trap to EL2, where nothing handles it.
+	KMessage bootVolume;
+	bootVolume.SetTo(args->boot_volume, args->boot_volume_size);
+	sCanUsePMU = bootVolume.GetBool(BOOT_EFI_ARM64_PMU_ENABLED, false);
+
 	return B_OK;
 }
 
@@ -104,7 +112,7 @@ arch_system_info_init(struct kernel_args *args)
 status_t
 arch_get_frequency(uint64 *frequency, int32 cpu)
 {
-	if (gCPU[cpu].disabled) {
+	if (!sCanUsePMU || gCPU[cpu].disabled) {
 		*frequency = 0;
 		return B_OK;
 	}
