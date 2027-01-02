@@ -46,12 +46,15 @@ TTimeBaseView::AttachedToWindow()
 }
 
 
-void
+/*!	Sets the system clock as told by the message.
+	Returns whether the clock was set.
+*/
+bool
 TTimeBaseView::ChangeTime(BMessage* message)
 {
 	bool isTime;
 	if (message->FindBool("time", &isTime) != B_OK)
-		return;
+		return false;
 
 	BDateTime dateTime = BDateTime::CurrentDateTime(B_LOCAL_TIME);
 
@@ -89,7 +92,14 @@ TTimeBaseView::ChangeTime(BMessage* message)
 		dateTime.SetDate(date);
 	}
 
-	set_real_time_clock(dateTime.Time_t());
+	time_t newTime = dateTime.Time_t();
+	if (newTime < 0) {
+		// before 1970, or a date that time_t can't hold
+		return false;
+	}
+
+	set_real_time_clock(newTime);
+	return true;
 }
 
 

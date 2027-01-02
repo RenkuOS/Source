@@ -38,12 +38,13 @@ public:
 	virtual	void 				MessageReceived(BMessage* message);
 
 			bool				CheckCanRevert();
+			void				SetTimeChanged();
+			void				ResetDate();
 
 private:
 			void 				_InitView();
 			void 				_UpdateDateTime(BMessage* message);
 			void				_Revert();
-			time_t				_PrefletUptime() const;
 
 			DateEdit*			fDateEdit;
 			TimeEdit*			fTimeEdit;
@@ -52,7 +53,9 @@ private:
 
 			bool				fInitialized;
 
-			time_t				fTimeAtStart;
+			bool				fTimeChanged;
+
+			bigtime_t			fTimeAtStart;
 			bigtime_t			fSystemTimeAtStart;
 };
 

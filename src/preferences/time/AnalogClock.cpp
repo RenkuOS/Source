@@ -392,7 +392,8 @@ TAnalogClock::SetMinuteHand(BPoint point)
 
 	float pointPhi = _GetPhi(point);
 	float minutesExact = 30.0 * pointPhi / M_PI;
-	fMinutes = int32(ceilf(minutesExact));
+	fMinutes = int32(roundf(minutesExact)) % 60;
+		// just left of 12 is minute 0, too, not minute 60
 
 	SetTime(fHours, fMinutes, fSeconds);
 }
