@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app picture_pen_size ;
+
+# Tests the running app_server.
+SimpleTest picture_pen_size_test :
+	picture_pen_size_test.cpp
+	: be [ TargetLibsupc++ ]
+;
