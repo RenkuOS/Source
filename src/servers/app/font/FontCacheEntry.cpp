@@ -148,14 +148,15 @@ FontCacheEntry::~FontCacheEntry()
 
 
 bool
-FontCacheEntry::Init(const ServerFont& font, bool forceVector)
+FontCacheEntry::Init(const ServerFont& font, bool forceVector, bool forceGray)
 {
 	if (!fGlyphCache.IsSet())
 		return false;
 
 	fStyleUniqueID = font.StyleUniqueID();
 
-	glyph_rendering renderingType = _RenderTypeFor(font, forceVector);
+	glyph_rendering renderingType = _RenderTypeFor(font, forceVector,
+		forceGray);
 
 	// TODO: encoding from font
 	FT_Encoding charMap = FT_ENCODING_NONE;
@@ -393,9 +394,10 @@ FontCacheEntry::GetKerning(uint32 glyphCode1, uint32 glyphCode2,
 
 /*static*/ void
 FontCacheEntry::GenerateSignature(char* signature, size_t signatureSize,
-	const ServerFont& font, bool forceVector)
+	const ServerFont& font, bool forceVector, bool forceGray)
 {
-	glyph_rendering renderingType = _RenderTypeFor(font, forceVector);
+	glyph_rendering renderingType = _RenderTypeFor(font, forceVector,
+		forceGray);
 
 	// TODO: read more of these from the font
 	FT_Encoding charMap = FT_ENCODING_NONE;
@@ -428,9 +430,10 @@ FontCacheEntry::UpdateUsage()
 
 
 /*static*/ glyph_rendering
-FontCacheEntry::_RenderTypeFor(const ServerFont& font, bool forceVector)
+FontCacheEntry::_RenderTypeFor(const ServerFont& font, bool forceVector,
+	bool forceGray)
 {
-	glyph_rendering renderingType = gSubpixelAntialiasing ?
+	glyph_rendering renderingType = gSubpixelAntialiasing && !forceGray ?
 		glyph_ren_subpix : glyph_ren_native_gray8;
 
 	if (forceVector || font.Rotation() != 0.0 || font.Shear() != 90.0

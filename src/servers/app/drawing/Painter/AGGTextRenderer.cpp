@@ -146,8 +146,7 @@ public:
 
 	bool NeedsVector()
 	{
-		return !fTransform.IsTranslationOnly()
-			|| (fSubpixelAntiAliased && fRenderer.fMaskedScanline != NULL);
+		return !fTransform.IsTranslationOnly();
 	}
 
 	void Start()
@@ -317,8 +316,7 @@ public:
 						break;
 
 					case glyph_data_subpix:
-						// TODO: Handle alpha mask (fRenderer.fMaskedScanline)
-						//       and remove the grayscale workaround for that.
+						// not used with an alpha mask, see RenderString()
 						agg::render_scanlines(fRenderer.fGray8Adaptor,
 							fRenderer.fGray8Scanline,
 							fRenderer.fSubpixRenderer);
@@ -448,7 +446,8 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 		transform, transformOffset, nextCharPos, *this);
 
 	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length, INT32_MAX,
-		delta, fFont.Spacing(), NULL, cacheReference);
+		delta, fFont.Spacing(), NULL, cacheReference, fMaskedScanline != NULL);
+			// TODO: we can't do both alpha-masking and subpixel AA.
 
 	return transform.TransformBounds(renderer.Bounds());
 }
@@ -483,7 +482,9 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 		transform, transformOffset, nextCharPos, *this);
 
 	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length, INT32_MAX,
-		NULL, fFont.Spacing(), offsets, cacheReference);
+		NULL, fFont.Spacing(), offsets, cacheReference,
+		fMaskedScanline != NULL);
+			// TODO: we can't do both alpha-masking and subpixel AA.
 
 	return transform.TransformBounds(renderer.Bounds());
 }

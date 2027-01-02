@@ -117,7 +117,8 @@ test_entry_goes_with_font()
 
 	FontStyle* style = add_font(manager, 0);
 	FontCacheEntry* entry
-		= FontCache::Default()->FontCacheEntryFor(ServerFont(*style), false);
+		= FontCache::Default()->FontCacheEntryFor(ServerFont(*style), false,
+			false);
 	if (entry == NULL)
 		fail("get a cache entry");
 	check(entry->CountReferences() == 2, "the entry of a font is cached");
