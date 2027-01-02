@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app malformed_requests ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest malformed_requests_test :
+	malformed_requests_test.cpp
+	: be [ TargetLibsupc++ ]
+;

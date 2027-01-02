@@ -969,7 +969,8 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				link.Read<int32>(&subPicturesCount);
 				for (int32 i = 0; i < subPicturesCount; i++) {
 					int32 token = -1;
-					link.Read<int32>(&token);
+					if (link.Read<int32>(&token) != B_OK)
+						break;
 
 					BAutolock _(fMapLocker);
 					if (ServerPicture* subPicture = _FindPicture(token))
@@ -3139,7 +3140,12 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			link.Read<font_metric_mode>(&mode);
 
 			int32 numStrings;
-			link.Read<int32>(&numStrings);
+			if (link.Read<int32>(&numStrings) != B_OK || numStrings < 0
+				|| numStrings > (int32)(INT32_MAX / sizeof(BRect))) {
+				fLink.StartMessage(B_BAD_DATA);
+				fLink.Flush();
+				break;
+			}
 
 			BStackOrHeapArray<escapement_delta, 64> deltaArray(numStrings);
 			BStackOrHeapArray<char*, 64> stringArray(numStrings);
@@ -3152,17 +3158,25 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			}
 
-			for (int32 i = 0; i < numStrings; i++) {
+			status_t status = B_OK;
+			int32 stringsRead = 0;
+			while (stringsRead < numStrings) {
 				// This version of ReadString allocates the strings, we free
-				// them below
-				link.ReadString(&stringArray[i], &lengthArray[i]);
+				// them below. It leaves the string alone when it fails.
+				status = link.ReadString(&stringArray[stringsRead],
+					&lengthArray[stringsRead]);
+				if (status != B_OK)
+					break;
+				stringsRead++;
 			}
-			for (int32 i = 0; i < numStrings; i++)
-				link.Read<escapement_delta>(&deltaArray[i]);
+			for (int32 i = 0; status == B_OK && i < numStrings; i++)
+				status = link.Read<escapement_delta>(&deltaArray[i]);
 
 			ServerFont font;
-			status_t status = font.SetFamilyAndStyle(familyID, styleID,
-				fAppFontManager);
+			if (status == B_OK) {
+				status = font.SetFamilyAndStyle(familyID, styleID,
+					fAppFontManager);
+			}
 
 			if (status == B_OK) {
 				font.SetSize(ptsize);
@@ -3180,7 +3194,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				}
 			}
 
-			for (int32 i = 0; i < numStrings; i++)
+			for (int32 i = 0; i < stringsRead; i++)
 				free(stringArray[i]);
 
 			if (status != B_OK)
