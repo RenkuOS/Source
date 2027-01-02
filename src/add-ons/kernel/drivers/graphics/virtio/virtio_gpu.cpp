@@ -415,6 +415,28 @@ virtio_gpu_flush_resource(virtio_gpu_driver_info* info, int resourceId, uint32 w
 }
 
 
+/*!	How often the frame buffer is copied to the host: as often as the current
+	mode says, but at least 60 times a second, whatever rate a mode got that was
+	made up for the size of the host's window, and at most 120 times.
+*/
+static bigtime_t
+virtio_gpu_refresh_interval(display_timing& timing)
+{
+	const bigtime_t kMaxInterval = 1000000 / 60;
+	const bigtime_t kMinInterval = 1000000 / 120;
+
+	// Programs can write to the shared info, so read the divisor only once.
+	const uint32 pixelClock = atomic_get((int32*)&timing.pixel_clock);
+	if (pixelClock == 0)
+		return kMaxInterval;
+
+	// the pixel clock is in kHz
+	bigtime_t interval = (bigtime_t)timing.h_total * timing.v_total * 1000
+		/ pixelClock;
+	return max_c(kMinInterval, min_c(interval, kMaxInterval));
+}
+
+
 status_t
 virtio_update_thread(void *arg)
 {
@@ -422,11 +444,12 @@ virtio_update_thread(void *arg)
 	virtio_gpu_shared_info* shared = info->sharedInfo;
 	virtio_gpu_damage_state damage = { atomic_get(&shared->damage_sequence),
 		false };
-	const bigtime_t kRefreshInterval = 20000;
-	shared->refresh_interval = kRefreshInterval;
+	bigtime_t next = system_time();
 
 	while (info->updateThreadRunning) {
-		bigtime_t start = system_time();
+		bigtime_t interval
+			= virtio_gpu_refresh_interval(shared->current_mode.timing);
+		shared->refresh_interval = interval;
 		if (virtio_gpu_should_refresh(atomic_get(&shared->damage_reporting) != 0,
 				atomic_get(&shared->damage_sequence), &damage)) {
 			MutexLocker commandLocker(&info->commandLock);
@@ -441,9 +464,14 @@ virtio_update_thread(void *arg)
 				atomic_add(&shared->present_gen, 1);
 			}
 		}
-		bigtime_t delay = system_time() - start;
-		if (delay < kRefreshInterval)
-			snooze(kRefreshInterval - delay);
+
+		// Keep to the schedule, so that what a program draws at the rate of the
+		// display gets there at that rate. Start over after a delay.
+		next += interval;
+		bigtime_t now = system_time();
+		if (next < now)
+			next = now + interval / 4;
+		snooze_until(next, B_SYSTEM_TIMEBASE);
 	}
 	return B_OK;
 }
