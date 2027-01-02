@@ -611,6 +611,26 @@ extern int nvme_ctrlr_data(struct nvme_ctrlr *ctrlr,
 extern int nvme_ctrlr_reset_hung(struct nvme_ctrlr *ctrlr);
 
 /**
+ * @brief Quiesce and shut down a controller before suspend to RAM
+ *
+ * Deletes active I/O queue pairs (leaving them registered so resume
+ * recreates them), issues a normal shutdown notification (CC.SHN = 1),
+ * and disables the admin queue.
+ *
+ * @return 0 on success and -1 on failure.
+ */
+extern int nvme_ctrlr_suspend(struct nvme_ctrlr *ctrlr);
+
+/**
+ * @brief Re-initialize a controller after suspend to RAM
+ *
+ * Resets and re-enables the controller and recreates active I/O queue pairs.
+ *
+ * @return 0 on success and -1 on failure.
+ */
+extern int nvme_ctrlr_resume(struct nvme_ctrlr *ctrlr);
+
+/**
  * @brief Read a register, to get pending writes of the controller to memory
  *
  * @param ctrlr Controller handle

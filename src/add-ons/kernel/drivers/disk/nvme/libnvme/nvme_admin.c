@@ -64,10 +64,25 @@ static int nvme_admin_submit_cmd(struct nvme_ctrlr *ctrlr,
 static int nvme_admin_wait_cmd(struct nvme_ctrlr *ctrlr,
 			       struct nvme_completion_poll_status *status)
 {
+	/* Bounded wait prevents hanging suspend/resume if the controller wedges. */
+	const unsigned long long timeout_ms = 5000;
+	unsigned long long deadline = nvme_time_msec() + timeout_ms;
 
 	/* Wait for completion and check result */
-	while (status->done == false)
+	while (status->done == false) {
+		if (ctrlr->failed) {
+			nvme_notice("Admin command aborted: controller failed\n");
+			return EIO;
+		}
+		if (nvme_time_msec() > deadline) {
+			nvme_err("Admin command timed out after %llu ms\n",
+				 timeout_ms);
+			return ETIMEDOUT;
+		}
 		nvme_qpair_poll(&ctrlr->adminq, 0);
+		if (status->done == false)
+			nvme_usleep(100);
+	}
 
 	if (nvme_cpl_is_error(&status->cpl)) {
 		nvme_notice("Admin command failed\n");
