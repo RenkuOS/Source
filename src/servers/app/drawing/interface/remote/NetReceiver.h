@@ -31,6 +31,7 @@ public:
 private:
 static	int32					_NetworkReceiverEntry(void *data);
 		status_t				_Listen();
+		bool					_AcceptClient();
 		status_t				_Transfer();
 
 		BNetEndpoint *			fListener;

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app remote_reconnect ;
+
+UsePrivateHeaders app interface shared ;
+UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing interface remote ] ;
+
+# Tests the running app_server.
+SimpleTest remote_reconnect_test :
+	remote_reconnect_test.cpp
+	: be network bnetapi [ TargetLibsupc++ ]
+;

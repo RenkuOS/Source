@@ -126,6 +126,8 @@ RemoteHWInterface::~RemoteHWInterface()
 	fReceiver.Unset();
 	fReceiveBuffer.Unset();
 
+	if (fSender.IsSet())
+		fSender->Stop();
 	fSendBuffer.Unset();
 	fSender.Unset();
 
@@ -235,6 +237,10 @@ RemoteHWInterface::_EventThread()
 	while (true) {
 		uint16 code;
 		status_t result = message.NextMessage(code);
+		if (result == B_CANCELED || result == B_ERROR) {
+			// There is a new client, or this one has sent an invalid length.
+			continue;
+		}
 		if (result != B_OK) {
 			TRACE_ERROR("failed to read message from receiver: %s\n",
 				strerror(result));
@@ -340,21 +346,22 @@ RemoteHWInterface::_NewConnectionCallback(void *cookie, BNetEndpoint &endpoint)
 status_t
 RemoteHWInterface::_NewConnection(BNetEndpoint &endpoint)
 {
+	// The old sender must be gone before the buffer is emptied: it could take a
+	// part of the first message for the new client.
+	if (fSender.IsSet())
+		fSender->Stop();
 	fSender.Unset();
 
 	fSendBuffer->MakeEmpty();
+	fReceiveBuffer->MakeEmpty();
 
-	BNetEndpoint *sendEndpoint = new(std::nothrow) BNetEndpoint(endpoint);
-	if (sendEndpoint == NULL)
+	fSendEndpoint.SetTo(new(std::nothrow) BNetEndpoint(endpoint));
+	if (!fSendEndpoint.IsSet())
 		return B_NO_MEMORY;
 
-	fSender.SetTo(new(std::nothrow) NetSender(sendEndpoint, fSendBuffer.Get()));
-	if (!fSender.IsSet()) {
-		delete sendEndpoint;
-		return B_NO_MEMORY;
-	}
-
-	return B_OK;
+	fSender.SetTo(new(std::nothrow) NetSender(fSendEndpoint.Get(),
+		fSendBuffer.Get()));
+	return fSender.IsSet() ? B_OK : B_NO_MEMORY;
 }
 
 

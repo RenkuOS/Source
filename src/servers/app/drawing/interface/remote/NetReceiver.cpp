@@ -13,12 +13,18 @@
 
 #include <NetEndpoint.h>
 
+#include <errno.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define TRACE(x...)			/*debug_printf("NetReceiver: " x)*/
 #define TRACE_ERROR(x...)	debug_printf("NetReceiver: " x)
+
+
+// How long a new connection may take to introduce itself as a client.
+static const bigtime_t kInitTimeout = 2000000;
 
 
 NetReceiver::NetReceiver(BNetEndpoint *listener, StreamingRingBuffer *target,
@@ -69,26 +75,61 @@ NetReceiver::_Listen()
 	}
 
 	while (!fStopThread) {
-		fEndpoint.SetTo(fListener->Accept(5000));
-		if (!fEndpoint.IsSet()) {
-			TRACE("got NULL endpoint from accept\n");
-			continue;
-		}
-
-		TRACE("new endpoint connection: %p\n", fEndpoint);
-
-		if (fNewConnectionCallback != NULL
-			&& fNewConnectionCallback(
-				fNewConnectionCookie, *fEndpoint.Get()) != B_OK)
-		{
-			TRACE("connection callback rejected connection\n");
-			continue;
-		}
-
-		_Transfer();
+		if (_AcceptClient())
+			_Transfer();
 	}
 
 	return B_OK;
+}
+
+
+/*!	Waits for a connection, and replaces the current one with it if it starts
+	like every client does. Anything else that connects to the port, such as a
+	port scan or a browser, is closed and doesn't disturb the current client.
+*/
+bool
+NetReceiver::_AcceptClient()
+{
+	ObjectDeleter<BNetEndpoint> endpoint(fListener->Accept(5000));
+	if (!endpoint.IsSet()) {
+		TRACE("got NULL endpoint from accept\n");
+		return false;
+	}
+
+	uint16 code;
+	uint32 length;
+	uint8 header[sizeof(code) + sizeof(length)];
+	size_t size = 0;
+	const bigtime_t end = system_time() + kInitTimeout;
+	while (size < sizeof(header)) {
+		const bigtime_t left = end - system_time();
+		if (left <= 0 || !endpoint->IsDataPending(left))
+			return false;
+
+		int32 readSize = endpoint->Receive(header + size,
+			sizeof(header) - size);
+		if (readSize <= 0)
+			return false;
+		size += readSize;
+	}
+
+	memcpy(&code, header, sizeof(code));
+	memcpy(&length, header + sizeof(code), sizeof(length));
+	if (code != RP_INIT_CONNECTION || length != sizeof(header)) {
+		TRACE_ERROR("closing a connection that is not from a client\n");
+		return false;
+	}
+
+	fEndpoint.SetTo(endpoint.Detach());
+	TRACE("new endpoint connection: %p\n", fEndpoint.Get());
+
+	if (fNewConnectionCallback(fNewConnectionCookie, *fEndpoint.Get())
+			!= B_OK) {
+		TRACE("connection callback rejected connection\n");
+		return false;
+	}
+
+	return fTarget->Write(header, sizeof(header)) == B_OK;
 }
 
 
@@ -98,6 +139,28 @@ NetReceiver::_Transfer()
 	int32 errorCount = 0;
 
 	while (!fStopThread) {
+		if (fNewConnectionCallback != NULL) {
+			// If the client's machine has vanished, there is never an error.
+			// Therefore, watch for a client that wants to take over, too.
+			pollfd fds[2];
+			fds[0].fd = fListener->Socket();
+			fds[1].fd = fEndpoint->Socket();
+			fds[0].events = fds[1].events = POLLIN;
+			if (poll(fds, 2, -1) < 0) {
+				if (errno == EINTR)
+					continue;
+				return errno;
+			}
+
+			if ((fds[0].revents & POLLIN) != 0) {
+				if (_AcceptClient())
+					errorCount = 0;
+				continue;
+			}
+			if (fds[1].revents == 0)
+				continue;
+		}
+
 		uint8 buffer[4096];
 		int32 readSize = fEndpoint->Receive(buffer, sizeof(buffer));
 		if (readSize < 0) {

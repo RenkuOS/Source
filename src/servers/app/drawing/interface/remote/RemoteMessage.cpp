@@ -45,6 +45,7 @@ RemoteMessage::NextMessage(uint16& code)
 		// discard remainder of message
 		int32 readSize = fSource->Read(NULL, fDataLeft);
 		if (readSize < 0) {
+			fDataLeft = 0;
 			TRACE_ERROR("failed to read from source: %s\n", strerror(readSize));
 			return readSize;
 		}
@@ -66,9 +67,9 @@ RemoteMessage::NextMessage(uint16& code)
 		return result;
 	}
 
-	if (dataLeft < kHeaderSize) {
-		TRACE_ERROR("message claims %" B_PRIu32 " bytes, needed at least %"
-			B_PRIu32 " for the header\n", dataLeft, kHeaderSize);
+	if (dataLeft < kHeaderSize || dataLeft > INT32_MAX) {
+		TRACE_ERROR("message claims an invalid length of %" B_PRIu32
+			" bytes\n", dataLeft);
 		return B_ERROR;
 	}
 
@@ -311,6 +312,7 @@ RemoteMessage::ReadString(char** _string, size_t& _length)
 
 	int32 readSize = fSource->Read(string, length);
 	if (readSize < 0) {
+		fDataLeft = 0;
 		free(string);
 		return readSize;
 	}
@@ -372,6 +374,7 @@ RemoteMessage::ReadBitmap(BBitmap** _bitmap, bool minimal,
 
 	int32 readSize = fSource->Read(bitmap->Bits(), bitsLength);
 	if ((uint32)readSize != bitsLength) {
+		fDataLeft = 0;
 		delete bitmap;
 		return readSize < 0 ? readSize : B_ERROR;
 	}
