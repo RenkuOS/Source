@@ -128,6 +128,14 @@ typedef struct {
 #define B_PEN			0x08
 
 
+// In touchpad_movement.fingerWidth, 0x80 through 0x8f carry the usual
+// width in the low nibble and cancel tap recognition for this report.
+// A lost coordinate or physical release must not turn into a tap.
+// The report layout and the widths sent by older drivers stay unchanged.
+#define B_TOUCHPAD_CANCEL_TAP	0x80
+#define B_TOUCHPAD_WIDTH_MASK	0x0f
+
+
 #define B_EDGE_MOTION_DISABLED					0x00
 #define B_EDGE_MOTION_ON_MOVE					0x01
 #define B_EDGE_MOTION_ON_TAP_DRAG				0x02
