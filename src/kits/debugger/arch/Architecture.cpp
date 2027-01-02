@@ -6,6 +6,7 @@
 
 #include "Architecture.h"
 
+#include <algorithm>
 #include <new>
 
 #include <AutoDeleter.h>
@@ -93,6 +94,13 @@ Architecture::InitRegisterRules(CfaContext& context) const
 }
 
 
+bool
+Architecture::IsBehindSyscall(target_addr_t address)
+{
+	return false;
+}
+
+
 status_t
 Architecture::CreateStackTrace(Team* team,
 	ImageDebugInfoProvider* imageInfoProvider, CpuState* cpuState,
@@ -121,6 +129,12 @@ Architecture::CreateStackTrace(Team* team,
 		nextFrame = stackTrace->FrameAt(stackTrace->CountFrames() - 1);
 		cpuState = nextFrame->PreviousCpuState();
 	}
+
+	// A corrupted stack can contain a loop. To detect that, each new frame is
+	// compared with an earlier one, which is replaced whenever the number of
+	// frames has doubled.
+	StackFrame* loopCheckFrame = nextFrame;
+	int32 nextLoopCheckCount = std::max(stackTrace->CountFrames(), (int32)1) * 2;
 
 	while (cpuState != NULL) {
 		// get the instruction pointer
@@ -188,6 +202,18 @@ Architecture::CreateStackTrace(Team* team,
 		if (!stackTrace->AddFrame(frame)) {
 			delete frame;
 			return B_NO_MEMORY;
+		}
+
+		if (loopCheckFrame != NULL
+			&& frame->FrameAddress() == loopCheckFrame->FrameAddress()
+			&& frame->InstructionPointer()
+				== loopCheckFrame->InstructionPointer()) {
+			break;
+		}
+		if (loopCheckFrame == NULL
+			|| stackTrace->CountFrames() >= nextLoopCheckCount) {
+			loopCheckFrame = frame;
+			nextLoopCheckCount = stackTrace->CountFrames() * 2;
 		}
 
 		nextFrame = frame;

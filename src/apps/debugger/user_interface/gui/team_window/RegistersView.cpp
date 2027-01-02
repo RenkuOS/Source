@@ -23,6 +23,7 @@
 #include "CpuState.h"
 #include "GuiSettingsUtils.h"
 #include "Register.h"
+#include "StackTrace.h"
 #include "UiUtils.h"
 
 
@@ -53,6 +54,12 @@ GetLabelForSIMDFormat(int format)
 }
 
 
+struct RegistersView::RegisterValue {
+	BVariant	value;
+	bool		changed;
+};
+
+
 // #pragma mark - RegisterValueColumn
 
 
@@ -68,16 +75,33 @@ public:
 	}
 
 protected:
-	virtual BField* PrepareField(const BVariant& value) const
+	virtual void DrawValue(const BVariant& value, BRect rect, BView* targetView)
 	{
+		if (!_Changed(value)) {
+			StringTableColumn::DrawValue(value, rect, targetView);
+			return;
+		}
+
+		rgb_color color = targetView->HighColor();
+		targetView->SetHighColor(ui_color(B_FAILURE_COLOR));
+		StringTableColumn::DrawValue(value, rect, targetView);
+		targetView->SetHighColor(color);
+	}
+
+	virtual BField* PrepareField(const BVariant& _value) const
+	{
+		const BVariant& value = _Value(_value);
 		char buffer[64];
 		return StringTableColumn::PrepareField(
 			BVariant(UiUtils::VariantToString(value, buffer, sizeof(buffer)),
 				B_VARIANT_DONT_COPY_DATA));
 	}
 
-	virtual int CompareValues(const BVariant& a, const BVariant& b)
+	virtual int CompareValues(const BVariant& _a, const BVariant& _b)
 	{
+		const BVariant& a = _Value(_a);
+		const BVariant& b = _Value(_b);
+
 		// If neither value is a number, compare the strings. If only one value
 		// is a number, it is considered to be greater.
 		if (!a.IsNumber()) {
@@ -108,6 +132,19 @@ protected:
 		uint64 valueB = b.ToUInt64();
 		return valueA < valueB ? -1 : (valueA == valueB ? 0 : 1);
 	}
+
+private:
+	static const BVariant& _Value(const BVariant& value)
+	{
+		return value.Type() == B_POINTER_TYPE
+			? ((const RegisterValue*)value.ToPointer())->value : value;
+	}
+
+	static bool _Changed(const BVariant& value)
+	{
+		return value.Type() == B_POINTER_TYPE
+			&& ((const RegisterValue*)value.ToPointer())->changed;
+	}
 };
 
 
@@ -120,17 +157,33 @@ public:
 		:
 		fArchitecture(architecture),
 		fCpuState(NULL),
-		fSIMDFormat(SIMD_RENDER_FORMAT_INT16)
+		fSIMDFormat(SIMD_RENDER_FORMAT_INT16),
+		fValues(new RegisterValue[architecture->CountRegisters()]),
+		fMarkChanges(false)
 	{
+		for (int32 i = 0; i < architecture->CountRegisters(); i++)
+			fValues[i].changed = false;
 	}
 
 	~RegisterTableModel()
 	{
+		delete[] fValues;
 	}
 
-	void SetCpuState(CpuState* cpuState)
+	void SetCpuState(CpuState* cpuState, StackTrace* stackTrace)
 	{
 		fCpuState = cpuState;
+		fMarkChanges = cpuState != NULL && stackTrace != NULL;
+		if (fMarkChanges) {
+			// there's another stack trace each time the thread stops
+			if (stackTrace != fStackTrace.Get()) {
+				fPreviousState = fShownState;
+				fStackTrace.SetTo(stackTrace);
+			}
+			fShownState.SetTo(cpuState);
+		}
+		if (fCpuState != NULL)
+			_UpdateValues();
 
 		NotifyRowsChanged(0, CountRows());
 	}
@@ -164,32 +217,79 @@ public:
 			case 1:
 				if (fCpuState == NULL)
 					return false;
-				if (!fCpuState->GetRegisterValue(reg, value))
-					value.SetTo("?", B_VARIANT_DONT_COPY_DATA);
-				else if (reg->Format() == REGISTER_FORMAT_SIMD) {
-					BString output;
-					value.SetTo(UiUtils::FormatSIMDValue(value,
-						reg->BitSize(),fSIMDFormat, output));
-				}
+				value.SetTo((void*)&fValues[rowIndex]);
 				return true;
 			default:
 				return false;
 		}
 	}
 
+	//!	Returns the plain value of a register.
+	bool GetRegisterValue(int32 index, BVariant& _value) const
+	{
+		if (fCpuState == NULL)
+			return false;
+		_value = fValues[index].value;
+		return true;
+	}
+
 	void SetSIMDFormat(int32 format)
 	{
 		if (fSIMDFormat != format) {
 			fSIMDFormat = format;
+			if (fCpuState != NULL)
+				_UpdateValues();
 			NotifyRowsChanged(0, CountRows());
 		}
 	}
 
 private:
+	/*!	The changed ones are marked, if the same stack frame was shown when the
+		thread was stopped before.
+	*/
+	void _UpdateValues()
+	{
+		bool compare = fMarkChanges && fPreviousState.IsSet()
+			&& fCpuState->StackFramePointer() != 0
+			&& fPreviousState->StackFramePointer()
+				== fCpuState->StackFramePointer();
+
+		for (int32 i = 0; i < fArchitecture->CountRegisters(); i++) {
+			const Register* reg = fArchitecture->Registers() + i;
+			BVariant previous;
+			bool known = _GetValue(fCpuState, reg, fValues[i].value);
+			fValues[i].changed = known && compare
+				&& _GetValue(fPreviousState.Get(), reg, previous)
+				&& previous != fValues[i].value;
+		}
+	}
+
+	bool _GetValue(CpuState* state, const Register* reg, BVariant& _value) const
+	{
+		BVariant value;
+		if (!state->GetRegisterValue(reg, value)) {
+			_value.SetTo("?", B_VARIANT_DONT_COPY_DATA);
+			return false;
+		}
+
+		if (reg->Format() == REGISTER_FORMAT_SIMD) {
+			BString output;
+			value.SetTo(UiUtils::FormatSIMDValue(value, reg->BitSize(),
+				fSIMDFormat, output));
+		}
+		_value = value;
+		return true;
+	}
+
 private:
 	Architecture*	fArchitecture;
 	CpuState*		fCpuState;
 	int32			fSIMDFormat;
+	RegisterValue*	fValues;
+	bool			fMarkChanges;
+	BReference<StackTrace> fStackTrace;
+	BReference<CpuState> fShownState;
+	BReference<CpuState> fPreviousState;
 };
 
 
@@ -210,7 +310,7 @@ RegistersView::RegistersView(Architecture* architecture)
 
 RegistersView::~RegistersView()
 {
-	SetCpuState(NULL);
+	SetCpuState(NULL, NULL);
 	fRegisterTable->SetTableModel(NULL);
 	delete fRegisterTableModel;
 }
@@ -254,20 +354,17 @@ RegistersView::MessageReceived(BMessage* message)
 
 
 void
-RegistersView::SetCpuState(CpuState* cpuState)
+RegistersView::SetCpuState(CpuState* cpuState, StackTrace* stackTrace)
 {
-	if (cpuState == fCpuState)
-		return;
+	if (cpuState != NULL)
+		cpuState->AcquireReference();
+
+	fRegisterTableModel->SetCpuState(cpuState, stackTrace);
 
 	if (fCpuState != NULL)
 		fCpuState->ReleaseReference();
 
 	fCpuState = cpuState;
-
-	if (fCpuState != NULL)
-		fCpuState->AcquireReference();
-
-	fRegisterTableModel->SetCpuState(fCpuState);
 }
 
 
@@ -314,7 +411,7 @@ RegistersView::TableCellMouseDown(Table* table, int32 rowIndex,
 		return;
 
 	BVariant value;
-	if (!fRegisterTableModel->GetValueAt(rowIndex, 1, value))
+	if (!fRegisterTableModel->GetRegisterValue(rowIndex, value))
 		return;
 
 	const Register* reg = fArchitecture->Registers() + rowIndex;
@@ -394,10 +491,10 @@ RegistersView::_Init()
 	// columns
 	const float padding = be_control_look->DefaultLabelSpacing() * 2;
 	fRegisterTable->AddColumn(new StringTableColumn(0, "Register",
-		be_plain_font->StringWidth("Register") + padding, 40, 1000,
+		be_plain_font->StringWidth("Register") + padding * 2, 40, 1000,
 		B_TRUNCATE_END, B_ALIGN_LEFT));
 	fRegisterTable->AddColumn(new RegisterValueColumn(1, "Value",
-		be_fixed_font->StringWidth("0xffffffff00000000") + padding, 40, 1000,
+		be_fixed_font->StringWidth("0xffffffff00000000") + padding * 3, 40, 1000,
 		B_TRUNCATE_END, B_ALIGN_RIGHT));
 
 	fRegisterTableModel = new RegisterTableModel(fArchitecture);

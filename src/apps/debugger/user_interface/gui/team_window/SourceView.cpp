@@ -27,6 +27,7 @@
 #include <ScrollBar.h>
 #include <ScrollView.h>
 #include <ToolTip.h>
+#include <Window.h>
 
 #include <AutoLocker.h>
 #include <ObjectList.h>
@@ -37,6 +38,7 @@
 #include "DisassembledCode.h"
 #include "Function.h"
 #include "FileSourceCode.h"
+#include "KeyMenuItem.h"
 #include "LocatableFile.h"
 #include "MessageCodes.h"
 #include "SourceLanguage.h"
@@ -63,8 +65,11 @@ static const char* kDisableBreakpointMessage = "Click to disable breakpoint at "
 static const char* kEnableBreakpointMessage = "Click to enable breakpoint at "
 	"line %" B_PRId32 ".";
 
+static const float kNumbersMargin = 6;
+static const float kMarkersWidth = 22;
+	// for the arrow or breakpoint of a line
+
 static const uint32 MSG_OPEN_SOURCE_FILE = 'mosf';
-static const uint32 MSG_SWITCH_DISASSEMBLY_STATE = 'msds';
 
 static const char* kTrackerSignature = "application/x-vnd.Be-TRAK";
 
@@ -231,6 +236,7 @@ private:
 			StackFrame*			fStackFrame;
 			rgb_color			fBackgroundColor;
 			rgb_color			fBreakpointOptionMarker;
+			float				fNumbersWidth;
 };
 
 
@@ -330,6 +336,10 @@ public:
 									const BMessage* dragMessage);
 	virtual void				MouseUp(BPoint where);
 
+			int32				CursorLine() const
+									{ return fCursorLine; }
+			void				SetCursorLine(int32 line);
+
 private:
 			struct SelectionPoint
 			{
@@ -385,6 +395,8 @@ private:
 									int32 line);
 			bool				_AddFlowControlActions(BPopUpMenu* menu,
 									int32 line);
+			bool				_AddBreakpointActions(BPopUpMenu* menu,
+									int32 line);
 
 			bool				_AddGeneralActionItem(BPopUpMenu* menu,
 									const char* text, BMessage* message) const;
@@ -404,6 +416,7 @@ private:
 			SelectionPoint		fLastClickPoint;
 			bigtime_t			fLastClickTime;
 			int16				fClickCount;
+			int32				fCursorLine;
 			rgb_color			fTextColor;
 			bool				fSelectionMode;
 			TrackingState		fTrackState;
@@ -903,7 +916,8 @@ SourceView::MarkerView::MarkerView(SourceView* sourceView, Team* team,
 	fListener(listener),
 	fMarkerManager(manager),
 	fStackTrace(NULL),
-	fStackFrame(NULL)
+	fStackFrame(NULL),
+	fNumbersWidth(0)
 {
 	rgb_color background = ui_color(B_PANEL_BACKGROUND_COLOR);
 	fBreakpointOptionMarker = tint_color(background, B_DARKEN_1_TINT);
@@ -920,6 +934,13 @@ SourceView::MarkerView::~MarkerView()
 void
 SourceView::MarkerView::SetSourceCode(SourceCode* sourceCode)
 {
+	// Disassembled code has addresses instead of line numbers.
+	fNumbersWidth = 0;
+	if (sourceCode != NULL && sourceCode->GetSourceFile() != NULL) {
+		BString lastNumber;
+		lastNumber << sourceCode->CountLines();
+		fNumbersWidth = ceilf(fFontInfo->font.StringWidth(lastNumber));
+	}
 	BaseView::SetSourceCode(sourceCode);
 }
 
@@ -948,6 +969,9 @@ SourceView::MarkerView::UserBreakpointChanged(UserBreakpoint* breakpoint)
 BSize
 SourceView::MarkerView::MinSize()
 {
+	if (fNumbersWidth > 0)
+		return BSize(kNumbersMargin + fNumbersWidth + kMarkersWidth,
+			TotalHeight());
 	return BSize(40, TotalHeight());
 }
 
@@ -985,6 +1009,17 @@ SourceView::MarkerView::Draw(BRect updateRect)
 
 			SourceView::MarkerManager::Marker* marker;
 			FillRect(LineRect(line), B_SOLID_LOW);
+			if (fNumbersWidth > 0) {
+				BString number;
+				number << line + 1;
+				SetFont(&fFontInfo->font);
+				SetHighColor(mix_color(fBackgroundColor,
+					ui_color(B_PANEL_TEXT_COLOR), 120));
+				DrawString(number, BPoint(kNumbersMargin + fNumbersWidth
+						- fFontInfo->font.StringWidth(number),
+					line * fFontInfo->lineHeight
+						+ fFontInfo->fontHeight.ascent));
+			}
 			while ((marker = markers.ItemAt(markerIndex)) != NULL
 					&& marker->Line() == (uint32)line) {
 				marker->Draw(this, LineRect(line));
@@ -1130,6 +1165,7 @@ SourceView::TextView::TextView(SourceView* sourceView, MarkerManager* manager,
 	fLastClickPoint(-1, -1),
 	fLastClickTime(0),
 	fClickCount(0),
+	fCursorLine(-1),
 	fSelectionMode(false),
 	fTrackState(kNotTracking),
 	fScrollRunner(NULL),
@@ -1147,7 +1183,22 @@ SourceView::TextView::SetSourceCode(SourceCode* sourceCode)
 	fMaxLineWidth = -1;
 	fSelectionStart = fSelectionBase = fSelectionEnd = SelectionPoint(-1, -1);
 	fClickCount = 0;
+	fCursorLine = -1;
 	BaseView::SetSourceCode(sourceCode);
+}
+
+
+void
+SourceView::TextView::SetCursorLine(int32 line)
+{
+	if (line == fCursorLine)
+		return;
+
+	if (fCursorLine >= 0)
+		Invalidate(LineRect(fCursorLine));
+	fCursorLine = line;
+	if (fCursorLine >= 0)
+		Invalidate(LineRect(fCursorLine));
 }
 
 
@@ -1221,6 +1272,10 @@ SourceView::TextView::Draw(BRect updateRect)
 
 		FillRect(BRect(0.0, y, kLeftTextMargin, y + fFontInfo->lineHeight),
 			B_SOLID_LOW);
+		if (i == fCursorLine) {
+			SetLowColor(mix_color(ui_color(B_DOCUMENT_BACKGROUND_COLOR),
+				ui_color(B_DOCUMENT_TEXT_COLOR), 20));
+		}
 		for (int32 j = markerIndex; j < markers.CountItems(); j++) {
 			marker = markers.ItemAt(j);
 			if (marker->Line() < (uint32)i) {
@@ -1294,12 +1349,18 @@ SourceView::TextView::KeyDown(const char* bytes, int32 numBytes)
 {
 	switch(bytes[0]) {
 		case B_UP_ARROW:
-			_ScrollByLines(-1);
-			break;
-
 		case B_DOWN_ARROW:
-			_ScrollByLines(1);
+		{
+			int32 line = fCursorLine + (bytes[0] == B_UP_ARROW ? -1 : 1);
+			if (fCursorLine < 0)
+				_ScrollByLines(bytes[0] == B_UP_ARROW ? -1 : 1);
+			else if (fSourceCode != NULL && line >= 0
+				&& line < fSourceCode->CountLines()) {
+				SetCursorLine(line);
+				fSourceView->ScrollToLine(line);
+			}
 			break;
+		}
 
 		case B_PAGE_UP:
 			_ScrollByPages(-1);
@@ -1383,6 +1444,8 @@ SourceView::TextView::MouseDown(BPoint where)
 		bigtime_t clickTime = system_time();
 		SelectionPoint point = _SelectionPointAt(where);
 		fLastClickPoint = point;
+		if (point.line >= 0)
+			SetCursorLine(point.line);
 		bigtime_t clickSpeed = 0;
 		get_click_speed(&clickSpeed);
 		if (clickTime - fLastClickTime < clickSpeed
@@ -1420,20 +1483,25 @@ SourceView::TextView::MouseDown(BPoint where)
 		AutoLocker<Team> locker(team);
 		::Thread* activeThread = fSourceView->fActiveThread;
 
-		if (activeThread == NULL)
-			return;
-		else if (activeThread->State() != THREAD_STATE_STOPPED)
-			return;
+		bool stopped = activeThread != NULL
+			&& activeThread->State() == THREAD_STATE_STOPPED;
+		SetCursorLine(line);
 
 		BPopUpMenu* menu = new(std::nothrow) BPopUpMenu("");
 		if (menu == NULL)
 			return;
 		ObjectDeleter<BPopUpMenu> menuDeleter(menu);
 
+		if (!_AddBreakpointActions(menu, line))
+			return;
+
+		if (stopped && !_AddFlowControlActions(menu, line))
+			return;
+
 		if (!_AddGeneralActions(menu, line))
 			return;
 
-		if (!_AddFlowControlActions(menu, line))
+		if (menu->CountItems() == 0)
 			return;
 
 		menuDeleter.Detach();
@@ -1939,6 +2007,9 @@ SourceView::TextView::_AddGeneralActions(BPopUpMenu* menu, int32 line)
 	if (fSourceCode == NULL)
 		return true;
 
+	if (menu->CountItems() > 0)
+		menu->AddSeparatorItem();
+
 	BMessage* message = NULL;
 	if (fSourceCode->GetSourceFile() != NULL) {
 		message = new(std::nothrow) BMessage(MSG_OPEN_SOURCE_FILE);
@@ -1987,6 +2058,46 @@ SourceView::TextView::_AddGeneralActions(BPopUpMenu* menu, int32 line)
 
 
 bool
+SourceView::TextView::_AddBreakpointActions(BPopUpMenu* menu, int32 line)
+{
+	Statement* statement;
+	if (!fSourceView->GetStatementForLine(line, statement))
+		return true;
+
+	statement->ReleaseReference();
+
+	SourceView::MarkerManager::BreakpointMarker* marker
+		= fMarkerManager->BreakpointMarkerAtLine(line);
+	BMenuItem* item = new(std::nothrow) KeyMenuItem(marker != NULL
+		? "Remove breakpoint" : "Set breakpoint", MSG_TOGGLE_BREAKPOINT, "F9");
+	if (item == NULL || !menu->AddItem(item)) {
+		delete item;
+		return false;
+	}
+
+	if (marker == NULL)
+		return true;
+
+	item = new(std::nothrow) KeyMenuItem(marker->IsEnabled()
+			? "Disable breakpoint" : "Enable breakpoint",
+		MSG_SWITCH_BREAKPOINT_STATE, "Shift+F9");
+	if (item == NULL || !menu->AddItem(item)) {
+		delete item;
+		return false;
+	}
+
+	BMessage* message = new(std::nothrow) BMessage(
+		MSG_SHOW_BREAKPOINT_EDIT_WINDOW);
+	if (message == NULL)
+		return false;
+	message->AddPointer("breakpoint", marker->Breakpoint());
+
+	return _AddGeneralActionItem(menu, "Edit breakpoint" B_UTF8_ELLIPSIS,
+		message);
+}
+
+
+bool
 SourceView::TextView::_AddFlowControlActions(BPopUpMenu* menu, int32 line)
 {
 	Statement* statement;
@@ -1999,7 +2110,7 @@ SourceView::TextView::_AddFlowControlActions(BPopUpMenu* menu, int32 line)
 	if (menu->CountItems() > 0)
 		menu->AddSeparatorItem();
 
-	if (!_AddFlowControlActionItem(menu, "Run to cursor", MSG_THREAD_RUN,
+	if (!_AddFlowControlActionItem(menu, "Run to here", MSG_THREAD_RUN,
 		address)) {
 		return false;
 	}
@@ -2112,6 +2223,13 @@ void
 SourceView::MessageReceived(BMessage* message)
 {
 	switch(message->what) {
+		case MSG_TOGGLE_BREAKPOINT:
+		case MSG_SWITCH_BREAKPOINT_STATE:
+		case MSG_SHOW_BREAKPOINT_EDIT_WINDOW:
+			// the window does it
+			Window()->PostMessage(message);
+			break;
+
 		case MSG_THREAD_RUN:
 		case MSG_THREAD_SET_ADDRESS:
 		{
@@ -2302,7 +2420,8 @@ SourceView::SetSourceCode(SourceCode* sourceCode)
 	fMarkerManager->SetSourceCode(fSourceCode);
 	fTextView->SetSourceCode(fSourceCode);
 	fMarkerView->SetSourceCode(fSourceCode);
-	_UpdateScrollBars();
+	DoLayout();
+		// the line numbers can have another width
 
 	if (fStackFrame != NULL)
 		ScrollToAddress(fStackFrame->InstructionPointer());
@@ -2336,7 +2455,12 @@ SourceView::ScrollToAddress(target_addr_t address)
 	}
 	BReference<Statement> statementReference(statement, true);
 
-	return ScrollToLine(statement->StartSourceLocation().Line());
+	int32 line = statement->StartSourceLocation().Line();
+	if (!ScrollToLine(line))
+		return false;
+
+	fTextView->SetCursorLine(line);
+	return true;
 }
 
 
@@ -2368,6 +2492,46 @@ SourceView::ScrollToLine(uint32 line)
 	else if (bottom + fFontInfo.lineHeight > visible.bottom)
 		ScrollBy(0, bottom + fFontInfo.lineHeight - visible.bottom);
 
+	return true;
+}
+
+
+bool
+SourceView::GetAddressAtCursor(target_addr_t& _address)
+{
+	int32 line = fTextView->CursorLine();
+	if (fSourceCode == NULL || line < 0)
+		return false;
+
+	const int32 kMaxDistance = 10;
+	for (int32 i = 0; i < kMaxDistance && line + i < fSourceCode->CountLines();
+			i++) {
+		if (GetAddressAtLine(line + i, _address))
+			return true;
+	}
+	return false;
+}
+
+
+bool
+SourceView::GetAddressAtLine(int32 line, target_addr_t& _address)
+{
+	if (fSourceCode == NULL)
+		return false;
+
+	MarkerManager::BreakpointMarker* marker
+		= fMarkerManager->BreakpointMarkerAtLine(line);
+	if (marker != NULL) {
+		_address = marker->Address();
+		return true;
+	}
+
+	Statement* statement;
+	if (!GetStatementForLine(line, statement))
+		return false;
+
+	_address = statement->CoveringAddressRange().Start();
+	statement->ReleaseReference();
 	return true;
 }
 

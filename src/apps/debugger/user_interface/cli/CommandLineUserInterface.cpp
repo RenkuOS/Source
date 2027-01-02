@@ -17,19 +17,25 @@
 #include <Referenceable.h>
 
 #include "CliContext.h"
+#include "CliBreakpointCommand.h"
 #include "CliContinueCommand.h"
 #include "CliDebugReportCommand.h"
+#include "CliDisassembleCommand.h"
 #include "CliDumpMemoryCommand.h"
 #include "CliDumpStringCommand.h"
+#include "CliListCommand.h"
 #include "CliPrintVariableCommand.h"
 #include "CliQuitCommand.h"
+#include "CliRegistersCommand.h"
 #include "CliStackFrameCommand.h"
 #include "CliStackTraceCommand.h"
+#include "CliStepCommand.h"
 #include "CliStopCommand.h"
 #include "CliThreadCommand.h"
 #include "CliThreadsCommand.h"
 #include "CliVariablesCommand.h"
 #include "CliWriteCoreFileCommand.h"
+#include "MessageCodes.h"
 
 
 static const char* kDebuggerPrompt = "debugger> ";
@@ -300,6 +306,8 @@ status_t
 CommandLineUserInterface::_RegisterCommands()
 {
 	if (_RegisterCommand("bt sc", new(std::nothrow) CliStackTraceCommand)
+		&& _RegisterCommand("break",
+			new(std::nothrow) CliBreakpointCommand(false))
 		&& _RegisterCommand("continue", new(std::nothrow) CliContinueCommand)
 		&& _RegisterCommand("db", new(std::nothrow)
 			CliDumpMemoryCommand(1, "byte", 16))
@@ -309,12 +317,29 @@ CommandLineUserInterface::_RegisterCommands()
 			CliDumpMemoryCommand(4, "word", 4))
 		&& _RegisterCommand("dl", new(std::nothrow)
 			CliDumpMemoryCommand(8, "long", 2))
+		&& _RegisterCommand("delete",
+			new(std::nothrow) CliBreakpointCommand(true))
+		&& _RegisterCommand("disassemble",
+			new(std::nothrow) CliDisassembleCommand)
+		&& _RegisterCommand("finish", new(std::nothrow) CliStepCommand(
+			MSG_THREAD_STEP_OUT, "run until the current function returns",
+			"%s\nContinues the current thread until its function returns."))
 		&& _RegisterCommand("frame", new(std::nothrow) CliStackFrameCommand)
 		&& _RegisterCommand("help", new(std::nothrow) HelpCommand(this))
+		&& _RegisterCommand("list", new(std::nothrow) CliListCommand)
+		&& _RegisterCommand("next", new(std::nothrow) CliStepCommand(
+			MSG_THREAD_STEP_OVER, "step over calls to the next statement",
+			"%s\nContinues the current thread to the next statement of its "
+			"function."))
 		&& _RegisterCommand("print", new(std::nothrow) CliPrintVariableCommand)
 		&& _RegisterCommand("quit", new(std::nothrow) CliQuitCommand)
+		&& _RegisterCommand("registers", new(std::nothrow) CliRegistersCommand)
 		&& _RegisterCommand("save-report",
 			new(std::nothrow) CliDebugReportCommand)
+		&& _RegisterCommand("step", new(std::nothrow) CliStepCommand(
+			MSG_THREAD_STEP_INTO, "step to the next statement",
+			"%s\nContinues the current thread to the next statement, also "
+			"into calls."))
 		&& _RegisterCommand("stop", new(std::nothrow) CliStopCommand)
 		&& _RegisterCommand("string", new(std::nothrow)
 			CliDumpStringCommand())

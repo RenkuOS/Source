@@ -43,6 +43,7 @@ public:
 	virtual	void				NotifyUser(const char* title,
 									const char* message,
 									user_notification_type type);
+	virtual	void				NotifyBackgroundWorkDone();
 	virtual	void				NotifyBackgroundWorkStatus(
 									const char* message);
 	virtual	int32				SynchronouslyAskUser(const char* title,

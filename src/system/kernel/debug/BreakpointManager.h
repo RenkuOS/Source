@@ -36,7 +36,8 @@ public:
 			status_t			WriteMemory(void* _address, const void* _buffer,
 									size_t size, size_t& bytesWritten);
 
-			void				PrepareToContinue(void* address);
+			bool				PrepareToContinue(void* address);
+			void				FinishBreakpointStep(void* address);
 
 private:
 			struct InstalledBreakpoint;
@@ -46,8 +47,16 @@ private:
 				InstalledBreakpoint*	installedBreakpoint;
 				bool					used;
 				bool					software;
+				int32					steppingThreads;
+									// While > 0 the original instruction is in
+									// place of the software breakpoint.
 				uint8					softwareData[
 											DEBUG_SOFTWARE_BREAKPOINT_SIZE];
+
+				bool InMemory() const
+				{
+					return software && steppingThreads == 0;
+				}
 			};
 
 			typedef DoublyLinkedList<Breakpoint> BreakpointList;

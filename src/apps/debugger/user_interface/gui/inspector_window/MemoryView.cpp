@@ -647,10 +647,15 @@ MemoryView::ScrollToSelection()
 			lineNumber = offset / fTextCharsPerLine;
 
 		float y = lineNumber * fLineHeight;
-		if (y < Bounds().top)
-			ScrollTo(0.0, y);
-		else if (y + fLineHeight > Bounds().bottom)
-			ScrollTo(0.0, y + fLineHeight - Bounds().Height());
+		if (y < Bounds().top || y + fLineHeight > Bounds().bottom) {
+			// leave some of what's before it visible, but more of the rest
+			y -= floorf(Bounds().Height() / 4 / fLineHeight) * fLineHeight;
+			BScrollBar* scrollBar = ScrollBar(B_VERTICAL);
+			if (scrollBar != NULL)
+				scrollBar->SetValue(y);
+			else
+				ScrollTo(0.0, std::max(y, 0.0f));
+		}
 	}
 }
 

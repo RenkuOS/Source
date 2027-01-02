@@ -13,6 +13,11 @@
 #include "arm_registers.h"
 
 
+// brk #0
+const uint8 kARM64SoftwareBreakpoint[DEBUG_SOFTWARE_BREAKPOINT_SIZE]
+	= { 0x00, 0x00, 0x20, 0xd4 };
+
+
 void
 arch_clear_team_debug_info(struct arch_team_debug_info *info)
 {

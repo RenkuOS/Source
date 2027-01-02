@@ -9,6 +9,7 @@
 
 #include <AutoDeleter.h>
 
+#include <arch/cpu.h>
 #include <kernel.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
@@ -87,6 +88,7 @@ BreakpointManager::Init()
 		breakpoint->installedBreakpoint = NULL;
 		breakpoint->used = false;
 		breakpoint->software = false;
+		breakpoint->steppingThreads = 0;
 
 		fHardwareBreakpoints.Add(breakpoint);
 	}
@@ -302,7 +304,7 @@ BreakpointManager::ReadMemory(const void* _address, void* buffer, size_t size,
 		if (breakpoint->address >= address + size)
 			break;
 
-		if (breakpoint->software) {
+		if (breakpoint->InMemory()) {
 			// Software breakpoint intersects -- replace the read data with
 			// the data saved in the breakpoint object.
 			addr_t minAddress = std::max(breakpoint->address, address);
@@ -352,7 +354,7 @@ BreakpointManager::WriteMemory(void* _address, const void* _buffer, size_t size,
 		if (breakpoint->address >= address)
 			break;
 
-		if (breakpoint->software) {
+		if (breakpoint->InMemory()) {
 			// We've got a breakpoint that is partially intersecting with the
 			// beginning of the address range to write.
 			size_t toCopy = std::min(address + size,
@@ -376,7 +378,7 @@ BreakpointManager::WriteMemory(void* _address, const void* _buffer, size_t size,
 		if (breakpoint->address >= address + size)
 			break;
 
-		if (breakpoint->software) {
+		if (breakpoint->InMemory()) {
 			// write the data up to the breakpoint (if any)
 			size_t toCopy = breakpoint->address - address;
 			if (toCopy > 0) {
@@ -422,7 +424,14 @@ BreakpointManager::WriteMemory(void* _address, const void* _buffer, size_t size,
 }
 
 
-void
+/*!	Makes sure the current thread can continue at \a _address, although there
+	may be a software breakpoint.
+
+	\return \c true, if the software breakpoint had to be taken out. The thread
+		must execute a single instruction and call FinishBreakpointStep() then.
+		Until that other threads don't hit the breakpoint.
+*/
+bool
 BreakpointManager::PrepareToContinue(void* _address)
 {
 	const addr_t address = (addr_t)_address;
@@ -431,25 +440,71 @@ BreakpointManager::PrepareToContinue(void* _address)
 
 	// Check whether there's a software breakpoint at the continuation address.
 	InstalledBreakpoint* installed = fBreakpoints.Lookup(address);
+	if (installed == NULL || !installed->breakpoint->software
+		|| DEBUG_SOFTWARE_BREAKPOINT_SIZE == 0) {
+		return false;
+	}
+
+	// Replace the software breakpoint by a hardware one, if possible.
+	Breakpoint* breakpoint = _GetUnusedHardwareBreakpoint(true);
+	if (breakpoint != NULL
+		&& _InstallHardwareBreakpoint(breakpoint, address) == B_OK) {
+		_UninstallSoftwareBreakpoint(installed->breakpoint);
+
+		breakpoint->installedBreakpoint = installed;
+		installed->breakpoint = breakpoint;
+		return false;
+	}
+
+	// Restore the original instruction for the time of a single step.
+	breakpoint = installed->breakpoint;
+	if (breakpoint->steppingThreads == 0) {
+		size_t bytesWritten;
+		status_t error = _WriteMemory(address, breakpoint->softwareData,
+			DEBUG_SOFTWARE_BREAKPOINT_SIZE, bytesWritten);
+		if (error != B_OK || bytesWritten != DEBUG_SOFTWARE_BREAKPOINT_SIZE) {
+			dprintf("Failed to take out software breakpoint at %#lx.\n",
+				address);
+			return false;
+		}
+	}
+
+	breakpoint->steppingThreads++;
+	return true;
+}
+
+
+/*!	Puts the software breakpoint PrepareToContinue() has taken out back in
+	place, unless another thread is still stepping over it, or it has been
+	uninstalled in the meantime.
+*/
+void
+BreakpointManager::FinishBreakpointStep(void* _address)
+{
+	const addr_t address = (addr_t)_address;
+
+	WriteLocker locker(fLock);
+
+	InstalledBreakpoint* installed = fBreakpoints.Lookup(address);
 	if (installed == NULL || !installed->breakpoint->software)
 		return;
 
-	// We need to replace the software breakpoint by a hardware one, or
-	// we can't continue the thread.
-	Breakpoint* breakpoint = _GetUnusedHardwareBreakpoint(true);
-	if (breakpoint == NULL) {
-		dprintf("Failed to allocate a hardware breakpoint.\n");
+	Breakpoint* breakpoint = installed->breakpoint;
+	if (breakpoint->steppingThreads == 0 || --breakpoint->steppingThreads > 0)
 		return;
+
+	// The debugger may have changed the instruction.
+	size_t bytesTransferred;
+	status_t error = _ReadMemory(address, breakpoint->softwareData,
+		DEBUG_SOFTWARE_BREAKPOINT_SIZE, bytesTransferred);
+	if (error == B_OK && bytesTransferred == DEBUG_SOFTWARE_BREAKPOINT_SIZE) {
+		error = _WriteMemory(address, DEBUG_SOFTWARE_BREAKPOINT,
+			DEBUG_SOFTWARE_BREAKPOINT_SIZE, bytesTransferred);
 	}
-
-	status_t error = _InstallHardwareBreakpoint(breakpoint, address);
-	if (error != B_OK)
-		return;
-
-	_UninstallSoftwareBreakpoint(installed->breakpoint);
-
-	breakpoint->installedBreakpoint = installed;
-	installed->breakpoint = breakpoint;
+	if (error != B_OK || bytesTransferred != DEBUG_SOFTWARE_BREAKPOINT_SIZE) {
+		dprintf("Failed to reinstall software breakpoint at %#lx.\n",
+			address);
+	}
 }
 
 
@@ -498,6 +553,7 @@ BreakpointManager::_InstallSoftwareBreakpoint(InstalledBreakpoint* installed,
 	breakpoint->installedBreakpoint = installed;
 	breakpoint->used = true;
 	breakpoint->software = true;
+	breakpoint->steppingThreads = 0;
 
 	// save the memory where the software breakpoint shall be installed
 	size_t bytesTransferred;
@@ -536,9 +592,11 @@ BreakpointManager::_InstallSoftwareBreakpoint(InstalledBreakpoint* installed,
 status_t
 BreakpointManager::_UninstallSoftwareBreakpoint(Breakpoint* breakpoint)
 {
-	size_t bytesWritten;
-	_WriteMemory(breakpoint->address, breakpoint->softwareData,
-		DEBUG_SOFTWARE_BREAKPOINT_SIZE, bytesWritten);
+	if (breakpoint->InMemory()) {
+		size_t bytesWritten;
+		_WriteMemory(breakpoint->address, breakpoint->softwareData,
+			DEBUG_SOFTWARE_BREAKPOINT_SIZE, bytesWritten);
+	}
 
 	TRACE("uninstalled software breakpoint at %#lx\n", breakpoint->address);
 
@@ -748,6 +806,10 @@ BreakpointManager::_WriteMemory(addr_t _address, const void* _buffer,
 
 		// copy the memory
 		error = user_memcpy(address, buffer, toWrite);
+
+		// it may be code
+		if (error == B_OK)
+			arch_cpu_sync_icache(address, toWrite);
 
 		// reset the area protection
 		if (protectionChanged)

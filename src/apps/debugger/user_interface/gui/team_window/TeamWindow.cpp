@@ -10,7 +10,6 @@
 #include <stdio.h>
 
 #include <Alert.h>
-#include <Button.h>
 #include <FilePanel.h>
 #include <FindDirectory.h>
 #include <LayoutBuilder.h>
@@ -26,6 +25,7 @@
 #include <StringView.h>
 #include <TabView.h>
 #include <ScrollView.h>
+#include <SeparatorView.h>
 #include <SplitView.h>
 #include <TextView.h>
 #include <VolumeRoster.h>
@@ -49,12 +49,14 @@
 #include "Image.h"
 #include "ImageDebugInfo.h"
 #include "InspectorWindow.h"
+#include "KeyMenuItem.h"
 #include "LocatableFile.h"
 #include "MessageCodes.h"
 #include "RegistersView.h"
 #include "StackTrace.h"
 #include "StackTraceView.h"
 #include "TeamSettingsWindow.h"
+#include "ToolBarUtils.h"
 #include "Tracing.h"
 #include "TypeComponentPath.h"
 #include "UiUtils.h"
@@ -80,7 +82,8 @@ enum {
 	MSG_SOURCE_ENTRY_QUERY_COMPLETE		= 'seqc',
 	MSG_CLEAR_STACK_TRACE				= 'clst',
 	MSG_HANDLE_LOAD_SETTINGS			= 'hlst',
-	MSG_UPDATE_STATUS_BAR				= 'upsb'
+	MSG_UPDATE_STATUS_BAR				= 'upsb',
+	MSG_BACKGROUND_WORK_DONE			= 'bgwd'
 };
 
 
@@ -201,7 +204,7 @@ private:
 
 TeamWindow::TeamWindow(::Team* team, UserInterfaceListener* listener)
 	:
-	BWindow(BRect(100, 100, 899, 699), "Team", B_TITLED_WINDOW,
+	BWindow(BRect(60, 60, 1059, 759), "Team", B_TITLED_WINDOW,
 		B_ASYNCHRONOUS_CONTROLS | B_AUTO_UPDATE_SIZE_LIMITS),
 	fTeam(team),
 	fActiveThread(NULL),
@@ -225,11 +228,9 @@ TeamWindow::TeamWindow(::Team* team, UserInterfaceListener* listener)
 	fRegistersView(NULL),
 	fStackTraceView(NULL),
 	fSourceView(NULL),
-	fRunButton(NULL),
-	fStepOverButton(NULL),
-	fStepIntoButton(NULL),
-	fStepOutButton(NULL),
 	fMenuBar(NULL),
+	fToolBar(NULL),
+	fRunMenu(NULL),
 	fSourcePathView(NULL),
 	fStatusBarView(NULL),
 	fConsoleOutputView(NULL),
@@ -247,6 +248,7 @@ TeamWindow::TeamWindow(::Team* team, UserInterfaceListener* listener)
 	fActiveSourceWorker(-1)
 {
 	_UpdateTitle();
+	MoveOnScreen(B_MOVE_IF_PARTIALLY_OFFSCREEN);
 
 	fTeam->AddListener(this);
 }
@@ -323,36 +325,16 @@ TeamWindow::DispatchMessage(BMessage* message, BHandler* handler)
 	// Handle function key shortcuts for stepping
 	switch (message->what) {
 		case B_KEY_DOWN:
-			if (fActiveThread != NULL && fTraceUpdateRunner == NULL) {
-				int32 key;
-				uint32 modifiers;
-				if (message->FindInt32("key", &key) == B_OK
-					&& message->FindInt32("modifiers", (int32*)&modifiers)
-					== B_OK) {
-					switch (key) {
-						case B_F5_KEY:
-							fListener->ThreadActionRequested(
-								fActiveThread->ID(), MSG_THREAD_RUN);
-							break;
-						case B_F10_KEY:
-							fListener->ThreadActionRequested(
-								fActiveThread->ID(), MSG_THREAD_STEP_OVER);
-							break;
-						case B_F11_KEY:
-							if ((modifiers & B_SHIFT_KEY) != 0) {
-								fListener->ThreadActionRequested(
-									fActiveThread->ID(), MSG_THREAD_STEP_OUT);
-							} else {
-								fListener->ThreadActionRequested(
-									fActiveThread->ID(), MSG_THREAD_STEP_INTO);
-							}
-							break;
-						default:
-							break;
-					}
-				}
+		{
+			int32 key;
+			int32 modifiers;
+			if (message->FindInt32("key", &key) == B_OK
+				&& message->FindInt32("modifiers", &modifiers) == B_OK
+				&& _HandleKey(key, modifiers)) {
+				return;
 			}
 			break;
+		}
 
 		case B_COPY:
 		case B_SELECT_ALL:
@@ -472,8 +454,19 @@ TeamWindow::MessageReceived(BMessage* message)
 					fInspectorWindow = InspectorWindow::Create(fTeam,
 						fListener, this);
 					if (fInspectorWindow != NULL) {
+						// below the tool bar, if it has no place yet
+						fInspectorWindow->MoveTo(
+							Frame().LeftTop() + BPoint(60, 90));
 						fInspectorWindow->LoadSettings(fUiSettings);
 						fInspectorWindow->Show();
+
+						// start with the stack, if nothing else is wanted
+						CpuState* cpuState = fActiveStackFrame != NULL
+							? fActiveStackFrame->GetCpuState() : NULL;
+						if (cpuState != NULL && !message->HasUInt64("address")) {
+							message->AddUInt64("address",
+								cpuState->StackPointer());
+						}
 					}
 				} catch (...) {
 					// TODO: notify user
@@ -504,7 +497,7 @@ TeamWindow::MessageReceived(BMessage* message)
 			} else {
 				try {
 					fExpressionEvalWindow = ExpressionEvaluationWindow::Create(
-						this, fTeam, fListener);
+						this, fTeam, fListener, fActiveThread, fActiveStackFrame);
 					if (fExpressionEvalWindow != NULL)
 						fExpressionEvalWindow->Show();
 				} catch (...) {
@@ -643,6 +636,29 @@ TeamWindow::MessageReceived(BMessage* message)
 			fActiveSourceWorker = -1;
 			break;
 		}
+		case MSG_TOGGLE_BREAKPOINT:
+		case MSG_SWITCH_BREAKPOINT_STATE:
+		{
+			target_addr_t address;
+			if (_FindAddress(message, address)) {
+				_ToggleBreakpoint(address,
+					message->what == MSG_SWITCH_BREAKPOINT_STATE);
+			}
+			break;
+		}
+
+		case MSG_RUN_TO_CURSOR:
+		{
+			target_addr_t address;
+			if (_FindAddress(message, address))
+				_RunTo(address);
+			break;
+		}
+
+		case MSG_SWITCH_DISASSEMBLY_STATE:
+			PostMessage(message, fSourceView);
+			break;
+
 		case MSG_THREAD_RUN:
 		case MSG_THREAD_STOP:
 		case MSG_THREAD_STEP_OVER:
@@ -680,6 +696,10 @@ TeamWindow::MessageReceived(BMessage* message)
 				fStatusBarView->SetText(messageText);
 			break;
 		}
+		case MSG_BACKGROUND_WORK_DONE:
+			// The thread is of interest again.
+			_UpdateStatus();
+			break;
 		case MSG_TEAM_RENAMED:
 		{
 			_UpdateTitle();
@@ -877,6 +897,13 @@ TeamWindow::SaveSettings(GuiTeamUiSettings* settings)
 		return B_NO_MEMORY;
 
 	return B_OK;
+}
+
+
+void
+TeamWindow::BackgroundWorkDone()
+{
+	PostMessage(MSG_BACKGROUND_WORK_DONE);
 }
 
 
@@ -1149,20 +1176,15 @@ TeamWindow::_Init()
 
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0.0f)
 		.Add(fMenuBar = new BMenuBar("Menu"))
+		.Add(fToolBar = new BToolBar())
+		.Add(new BSeparatorView(B_HORIZONTAL, B_PLAIN_BORDER))
 		.AddSplit(B_VERTICAL, splitSpacing)
 			.GetSplitView(&fFunctionSplitView)
 			.SetInsets(B_USE_SMALL_INSETS)
-			.Add(fTabView = new BTabView("tab view"))
-			.AddSplit(B_HORIZONTAL, splitSpacing, 2)
+			.Add(fTabView = new BTabView("tab view"), 3.5f)
+			.AddSplit(B_HORIZONTAL, splitSpacing, 5.0f)
 				.GetSplitView(&fSourceSplitView)
 				.AddGroup(B_VERTICAL, B_USE_SMALL_SPACING, 6.0f)
-					.AddGroup(B_HORIZONTAL, B_USE_SMALL_SPACING)
-						.Add(fRunButton = new BButton("Run"))
-						.Add(fStepOverButton = new BButton("Step over"))
-						.Add(fStepIntoButton = new BButton("Step into"))
-						.Add(fStepOutButton = new BButton("Step out"))
-						.AddGlue()
-					.End()
 					.Add(fSourcePathView = new BStringView(
 						"source path",
 						"Source path unavailable."), 4.0f)
@@ -1171,13 +1193,17 @@ TeamWindow::_Init()
 				.End()
 				.Add(fLocalsTabView = new BTabView("locals view"), 4.0f)
 			.End()
-			.AddSplit(B_VERTICAL, splitSpacing, 0.5f)
+			.AddSplit(B_VERTICAL, splitSpacing, 1.25f)
 				.GetSplitView(&fConsoleSplitView)
 				.SetInsets(0.0)
 				.Add(fConsoleOutputView = ConsoleOutputView::Create())
 			.End()
 		.End()
-		.Add(fStatusBarView = new BStringView("status", "Ready."));
+		.Add(new BSeparatorView(B_HORIZONTAL, B_PLAIN_BORDER))
+		.AddGroup(B_HORIZONTAL, 0.0f)
+			.SetInsets(B_USE_SMALL_INSETS, 2.0f, B_USE_SMALL_INSETS, 2.0f)
+			.Add(fStatusBarView = new BStringView("status", "Ready."))
+		.End();
 
 	fStatusBarView->SetExplicitMinSize(BSize(50.0, B_SIZE_UNSET));
 	fStatusBarView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
@@ -1222,14 +1248,35 @@ TeamWindow::_Init()
 	tab = fRegistersView = RegistersView::Create(fTeam->GetArchitecture());
 	fLocalsTabView->AddTab(tab);
 
-	fRunButton->SetMessage(new BMessage(MSG_THREAD_RUN));
-	fStepOverButton->SetMessage(new BMessage(MSG_THREAD_STEP_OVER));
-	fStepIntoButton->SetMessage(new BMessage(MSG_THREAD_STEP_INTO));
-	fStepOutButton->SetMessage(new BMessage(MSG_THREAD_STEP_OUT));
-	fRunButton->SetTarget(this);
-	fStepOverButton->SetTarget(this);
-	fStepIntoButton->SetTarget(this);
-	fStepOutButton->SetTarget(this);
+	// add the tool bar's buttons
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_RUN, this, "run",
+		"Run (F5)");
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STOP, this, "pause",
+		"Pause the thread (F12)");
+	ToolBarUtils::AddAction(fToolBar, MSG_RUN_TO_CURSOR, this, "run to cursor",
+		"Run to cursor (F4)");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STEP_OVER, this, "step over",
+		"Step over (F10)");
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STEP_INTO, this, "step into",
+		"Step into (F11)");
+	ToolBarUtils::AddAction(fToolBar, MSG_THREAD_STEP_OUT, this, "step out",
+		"Step out (Shift+F11)");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_TOGGLE_BREAKPOINT, this,
+		"breakpoint", "Set or remove a breakpoint (F9)");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_TEAM_RESTART_REQUESTED, this,
+		"restart", "Restart the team");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_SHOW_INSPECTOR_WINDOW, this,
+		"memory", "Inspect memory");
+	ToolBarUtils::AddAction(fToolBar, MSG_SHOW_EXPRESSION_WINDOW, this,
+		"evaluate", "Evaluate expression");
+	fToolBar->AddSeparator();
+	ToolBarUtils::AddAction(fToolBar, MSG_CHOOSE_DEBUG_REPORT_LOCATION, this,
+		"save report", "Save debug report");
+	fToolBar->AddGlue();
 
 	fSourcePathView->SetExplicitMinSize(BSize(100.0, B_SIZE_UNSET));
 	fSourcePathView->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
@@ -1264,6 +1311,22 @@ TeamWindow::_Init()
 		MSG_SHOW_TEAM_SETTINGS_WINDOW));
 	menu->AddItem(item);
 	item->SetTarget(this);
+	menu = fRunMenu = new BMenu("Run");
+	fMenuBar->AddItem(menu);
+	_AddRunItem(menu, "Run", MSG_THREAD_RUN, "F5");
+	_AddRunItem(menu, "Pause", MSG_THREAD_STOP, "F12");
+	_AddRunItem(menu, "Run to cursor", MSG_RUN_TO_CURSOR, "F4");
+	menu->AddSeparatorItem();
+	_AddRunItem(menu, "Step over", MSG_THREAD_STEP_OVER, "F10");
+	_AddRunItem(menu, "Step into", MSG_THREAD_STEP_INTO, "F11");
+	_AddRunItem(menu, "Step out", MSG_THREAD_STEP_OUT, "Shift+F11");
+	menu->AddSeparatorItem();
+	_AddRunItem(menu, "Set or remove breakpoint", MSG_TOGGLE_BREAKPOINT, "F9");
+	_AddRunItem(menu, "Enable or disable breakpoint",
+		MSG_SWITCH_BREAKPOINT_STATE, "Shift+F9");
+	menu->AddSeparatorItem();
+	_AddRunItem(menu, "Switch between source and disassembly",
+		MSG_SWITCH_DISASSEMBLY_STATE, "F6");
 	menu = new BMenu("Edit");
 	fMenuBar->AddItem(menu);
 	item = new BMenuItem("Copy", new BMessage(B_COPY), 'C');
@@ -1454,9 +1517,24 @@ TeamWindow::_SetActiveStackTrace(StackTrace* stackTrace)
 	if (fActiveStackTrace != NULL) {
 		ThreadStackFrameSelectionEntry* entry
 			= fThreadSelectionInfoTable->Lookup(fActiveThread);
-		if (entry != NULL)
-			frame = entry->SelectedFrame();
-		else
+		// The selected frame can be from an older stack trace, if the thread
+		// stopped again before we noticed that it was running.
+		if (entry != NULL) {
+			for (int32 i = 0; i < fActiveStackTrace->CountFrames(); i++) {
+				if (fActiveStackTrace->FrameAt(i) == entry->SelectedFrame()) {
+					frame = entry->SelectedFrame();
+					break;
+				}
+			}
+		}
+		// A thread that is paused is usually in a system call, for which there is
+		// nothing to show, so prefer the function that has made it.
+		for (int32 i = 0; frame == NULL && i < fActiveStackTrace->CountFrames();
+				i++) {
+			if (fActiveStackTrace->FrameAt(i)->Function() != NULL)
+				frame = fActiveStackTrace->FrameAt(i);
+		}
+		if (frame == NULL)
 			frame = fActiveStackTrace->FrameAt(0);
 	}
 
@@ -1589,7 +1667,9 @@ TeamWindow::_SetActiveFunction(FunctionInstance* functionInstance,
 		fActiveFunction->GetFunction()->AddListener(this);
 
 		Function* function = fActiveFunction->GetFunction();
-		sourceCode = function->GetSourceCode();
+		// It still has its source code when the disassembled one is shown.
+		if (function->SourceCodeState() == FUNCTION_SOURCE_LOADED)
+			sourceCode = function->GetSourceCode();
 		if (sourceCode == NULL)
 			sourceCode = fActiveFunction->GetSourceCode();
 		sourceCodeReference.SetTo(sourceCode);
@@ -1672,7 +1752,7 @@ TeamWindow::_UpdateCpuState()
 			cpuState = fActiveStackFrame->GetCpuState();
 	}
 
-	fRegistersView->SetCpuState(cpuState);
+	fRegistersView->SetCpuState(cpuState, fActiveStackTrace);
 }
 
 
@@ -1682,31 +1762,172 @@ TeamWindow::_UpdateRunButtons()
 	uint32 threadState = fActiveThread != NULL
 		? fActiveThread->State() : THREAD_STATE_UNKNOWN;
 
-	switch (threadState) {
-		case THREAD_STATE_UNKNOWN:
-			fRunButton->SetEnabled(false);
-			fStepOverButton->SetEnabled(false);
-			fStepIntoButton->SetEnabled(false);
-			fStepOutButton->SetEnabled(false);
+	if (threadState == THREAD_STATE_RUNNING && fTraceUpdateRunner != NULL) {
+		// It is only stepping, so don't let the buttons flicker.
+		return;
+	}
+
+	bool stopped = threadState == THREAD_STATE_STOPPED;
+	_SetActionEnabled(MSG_THREAD_RUN, stopped);
+	_SetActionEnabled(MSG_THREAD_STOP, threadState == THREAD_STATE_RUNNING);
+	_SetActionEnabled(MSG_RUN_TO_CURSOR, stopped);
+	_SetActionEnabled(MSG_THREAD_STEP_OVER, stopped);
+	_SetActionEnabled(MSG_THREAD_STEP_INTO, stopped);
+	_SetActionEnabled(MSG_THREAD_STEP_OUT, stopped);
+
+	_UpdateStatus();
+}
+
+
+/*!	Shows what the selected thread does.
+*/
+void
+TeamWindow::_UpdateStatus()
+{
+	if (fActiveThread == NULL)
+		return;
+
+	AutoLocker< ::Team> locker(fTeam);
+	BString text;
+	text << fActiveThread->Name() << " (" << fActiveThread->ID() << "): ";
+	if (fActiveThread->State() == THREAD_STATE_RUNNING)
+		text << "running";
+	else if (fActiveThread->State() == THREAD_STATE_STOPPED) {
+		switch (fActiveThread->StoppedReason()) {
+			case THREAD_STOPPED_BREAKPOINT:
+				text << "stopped at a breakpoint";
+				break;
+			case THREAD_STOPPED_WATCHPOINT:
+				text << "stopped by a watchpoint";
+				break;
+			case THREAD_STOPPED_SINGLE_STEP:
+				text << "stopped after a step";
+				break;
+			case THREAD_STOPPED_DEBUGGER_CALL:
+				text << "called the debugger";
+				break;
+			case THREAD_STOPPED_EXCEPTION:
+				text << "stopped by an exception";
+				break;
+			default:
+				text << "paused";
+				break;
+		}
+		if (!fActiveThread->StoppedReasonInfo().IsEmpty())
+			text << ": " << fActiveThread->StoppedReasonInfo();
+	} else
+		return;
+	locker.Unlock();
+
+	fStatusBarView->SetText(text);
+}
+
+
+void
+TeamWindow::_AddRunItem(BMenu* menu, const char* label, uint32 what,
+	const char* key)
+{
+	BMenuItem* item = new KeyMenuItem(label, what, key);
+	menu->AddItem(item);
+	item->SetTarget(this);
+}
+
+
+void
+TeamWindow::_SetActionEnabled(uint32 what, bool enabled)
+{
+	fToolBar->SetActionEnabled(what, enabled);
+	BMenuItem* item = fRunMenu->FindItem(what);
+	if (item != NULL)
+		item->SetEnabled(enabled);
+}
+
+
+bool
+TeamWindow::_HandleKey(int32 key, uint32 modifiers)
+{
+	if ((modifiers & (B_COMMAND_KEY | B_CONTROL_KEY | B_OPTION_KEY)) != 0)
+		return false;
+
+	bool shift = (modifiers & B_SHIFT_KEY) != 0;
+	uint32 what;
+	switch (key) {
+		case B_F4_KEY:
+			what = MSG_RUN_TO_CURSOR;
 			break;
-		case THREAD_STATE_RUNNING:
-			if (fTraceUpdateRunner == NULL) {
-				fRunButton->SetLabel("Debug");
-				fRunButton->SetMessage(new BMessage(MSG_THREAD_STOP));
-				fRunButton->SetEnabled(true);
-				fStepOverButton->SetEnabled(false);
-				fStepIntoButton->SetEnabled(false);
-				fStepOutButton->SetEnabled(false);
+		case B_F5_KEY:
+			what = MSG_THREAD_RUN;
+			break;
+		case B_F6_KEY:
+			what = MSG_SWITCH_DISASSEMBLY_STATE;
+			break;
+		case B_F9_KEY:
+			what = shift ? MSG_SWITCH_BREAKPOINT_STATE : MSG_TOGGLE_BREAKPOINT;
+			break;
+		case B_F10_KEY:
+			what = MSG_THREAD_STEP_OVER;
+			break;
+		case B_F11_KEY:
+			what = shift ? MSG_THREAD_STEP_OUT : MSG_THREAD_STEP_INTO;
+			break;
+		case B_F12_KEY:
+			what = MSG_THREAD_STOP;
+			break;
+		default:
+			return false;
+	}
+
+	PostMessage(what);
+	return true;
+}
+
+
+bool
+TeamWindow::_FindAddress(const BMessage* message, target_addr_t& _address)
+{
+	return message->FindUInt64("address", &_address) == B_OK
+		|| fSourceView->GetAddressAtCursor(_address);
+}
+
+
+/*!	Sets or removes the breakpoint at the address, or enables or disables it, if
+	\a switchState is true.
+*/
+void
+TeamWindow::_ToggleBreakpoint(target_addr_t address, bool switchState)
+{
+	bool exists = false;
+	bool enabled = false;
+
+	AutoLocker< ::Team> locker(fTeam);
+	for (UserBreakpointList::ConstIterator it
+				= fTeam->UserBreakpoints().GetIterator();
+			UserBreakpoint* breakpoint = it.Next();) {
+		for (int32 i = 0; i < breakpoint->CountInstances(); i++) {
+			if (breakpoint->InstanceAt(i)->Address() == address) {
+				exists = true;
+				enabled = breakpoint->IsEnabled();
 			}
-			break;
-		case THREAD_STATE_STOPPED:
-			fRunButton->SetLabel("Run");
-			fRunButton->SetMessage(new BMessage(MSG_THREAD_RUN));
-			fRunButton->SetEnabled(true);
-			fStepOverButton->SetEnabled(true);
-			fStepIntoButton->SetEnabled(true);
-			fStepOutButton->SetEnabled(true);
-			break;
+		}
+	}
+	locker.Unlock();
+
+	if (switchState) {
+		if (exists)
+			fListener->SetBreakpointRequested(address, !enabled);
+	} else if (exists)
+		fListener->ClearBreakpointRequested(address);
+	else
+		fListener->SetBreakpointRequested(address, true);
+}
+
+
+void
+TeamWindow::_RunTo(target_addr_t address)
+{
+	if (fActiveThread != NULL && fTraceUpdateRunner == NULL) {
+		fListener->ThreadActionRequested(fActiveThread->ID(), MSG_THREAD_RUN,
+			address);
 	}
 }
 

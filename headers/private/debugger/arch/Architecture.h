@@ -113,6 +113,10 @@ public:
 	virtual	status_t			GetInstructionInfo(target_addr_t address,
 									InstructionInfo& _info,
 									CpuState* state) = 0;
+	virtual	bool				IsBehindSyscall(target_addr_t address);
+										// whether a thread there may just have
+										// returned from a syscall; only for
+										// architectures without syscall frames
 	virtual	status_t			ResolvePICFunctionAddress(target_addr_t
 									instructionAddress,
 									CpuState* state,

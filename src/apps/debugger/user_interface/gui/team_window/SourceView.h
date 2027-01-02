@@ -51,6 +51,13 @@ public:
 			bool				ScrollToAddress(target_addr_t address);
 			bool				ScrollToLine(uint32 line);
 
+	/*!	Returns the address of the code in the line of the cursor, or in the
+		next one that has any. If there's a breakpoint, it is that one's.
+	*/
+			bool				GetAddressAtCursor(target_addr_t& _address);
+			bool				GetAddressAtLine(int32 line,
+									target_addr_t& _address);
+
 			void				HighlightBorder(bool state);
 	virtual	void				TargetedByScrollView(BScrollView* scrollView);
 

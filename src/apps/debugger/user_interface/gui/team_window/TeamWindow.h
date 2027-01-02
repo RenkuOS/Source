@@ -25,14 +25,17 @@
 #include "VariablesView.h"
 
 
-class BButton;
 class BFilePanel;
+class BMenu;
 class BMenuBar;
 class BMessageRunner;
 class BSplitView;
 class BStringList;
 class BStringView;
 class BTabView;
+namespace BPrivate {
+	class BToolBar;
+}
 class ConsoleOutputView;
 class BreakpointEditWindow;
 class ExpressionEvaluationWindow;
@@ -74,6 +77,7 @@ public:
 			status_t			SaveSettings(
 									GuiTeamUiSettings* settings);
 
+			void				BackgroundWorkDone();
 			void				DisplayBackgroundStatus(const char* message);
 
 
@@ -188,6 +192,18 @@ private:
 			void				_SetActiveSourceCode(SourceCode* sourceCode);
 			void				_UpdateCpuState();
 			void				_UpdateRunButtons();
+			void				_AddRunItem(BMenu* menu, const char* label,
+									uint32 what, const char* key);
+			void				_UpdateStatus();
+			void				_SetActionEnabled(uint32 what,
+									bool enabled);
+			bool				_HandleKey(int32 key,
+									uint32 modifiers);
+			bool				_FindAddress(const BMessage* message,
+									target_addr_t& _address);
+			void				_ToggleBreakpoint(target_addr_t address,
+									bool switchState);
+			void				_RunTo(target_addr_t address);
 			void				_UpdateSourcePathState();
 			void				_ScrollToActiveFunction();
 
@@ -240,11 +256,9 @@ private:
 			RegistersView*		fRegistersView;
 			StackTraceView*		fStackTraceView;
 			SourceView*			fSourceView;
-			BButton*			fRunButton;
-			BButton*			fStepOverButton;
-			BButton*			fStepIntoButton;
-			BButton*			fStepOutButton;
 			BMenuBar*			fMenuBar;
+			BPrivate::BToolBar*	fToolBar;
+			BMenu*				fRunMenu;
 			BStringView*		fSourcePathView;
 			BStringView*		fStatusBarView;
 			ConsoleOutputView*	fConsoleOutputView;

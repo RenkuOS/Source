@@ -326,6 +326,8 @@ init_thread_debug_info(struct thread_debug_info *info)
 		info->debug_port = -1;
 		info->ignore_signals = 0;
 		info->ignore_signals_once = 0;
+		info->breakpoint_step_address = NULL;
+		info->breakpoint_step_only = false;
 		info->profile.sample_area = -1;
 		info->profile.interval = 0;
 		info->profile.samples = NULL;
@@ -355,6 +357,8 @@ clear_thread_debug_info(struct thread_debug_info *info, bool dying)
 		info->debug_port = -1;
 		info->ignore_signals = 0;
 		info->ignore_signals_once = 0;
+		info->breakpoint_step_address = NULL;
+		info->breakpoint_step_only = false;
 		info->profile.sample_area = -1;
 		info->profile.interval = 0;
 		info->profile.samples = NULL;
@@ -831,6 +835,9 @@ static status_t
 thread_hit_debug_event(debug_debugger_message event, const void *message,
 	int32 size, bool requireDebugger)
 {
+	// The thread won't execute the instruction it was to step over now.
+	user_debug_finish_breakpoint_step();
+
 	status_t result;
 	bool restart;
 	do {
@@ -842,7 +849,8 @@ thread_hit_debug_event(debug_debugger_message event, const void *message,
 	// Prepare to continue -- we install a debugger change condition, so no one
 	// will change the debugger while we're playing with the breakpoint manager.
 	// TODO: Maybe better use ref-counting and a flag in the breakpoint manager.
-	Team* team = thread_get_current_thread()->team;
+	Thread* thread = thread_get_current_thread();
+	Team* team = thread->team;
 	ConditionVariable debugChangeCondition;
 	debugChangeCondition.Init(team, "debug change condition");
 	prepare_debugger_change(team, debugChangeCondition);
@@ -850,8 +858,21 @@ thread_hit_debug_event(debug_debugger_message event, const void *message,
 	if (team->debug_info.breakpoint_manager != NULL) {
 		bool isSyscall;
 		void* pc = arch_debug_get_interrupt_pc(&isSyscall);
-		if (pc != NULL && !isSyscall)
-			team->debug_info.breakpoint_manager->PrepareToContinue(pc);
+		if (pc != NULL && !isSyscall
+			&& team->debug_info.breakpoint_manager->PrepareToContinue(pc)) {
+			// The original instruction is back in place. Execute it, then
+			// reinstall the breakpoint.
+			InterruptsSpinLocker locker(thread->debug_info.lock);
+			thread->debug_info.breakpoint_step_address = pc;
+			thread->debug_info.breakpoint_step_only
+				= (atomic_or(&thread->debug_info.flags,
+					B_THREAD_DEBUG_SINGLE_STEP)
+						& B_THREAD_DEBUG_SINGLE_STEP) == 0;
+			atomic_or(&thread->flags, THREAD_FLAGS_SINGLE_STEP);
+			locker.Unlock();
+
+			arch_update_thread_single_step();
+		}
 	}
 
 	finish_debugger_change(team);
@@ -1258,6 +1279,8 @@ user_debug_thread_deleted(team_id teamID, thread_id threadID, status_t status)
 void
 user_debug_thread_exiting(Thread* thread)
 {
+	user_debug_finish_breakpoint_step();
+
 	// thread is the current thread, so using team is safe
 	Team* team = thread->team;
 
@@ -1400,12 +1423,54 @@ user_debug_watchpoint_hit()
 }
 
 
+/*!	Reinstalls the software breakpoint the current thread is stepping over, if
+	any. Interrupts must be enabled.
+*/
+void
+user_debug_finish_breakpoint_step()
+{
+	Thread* thread = thread_get_current_thread();
+	void* address = thread->debug_info.breakpoint_step_address;
+	if (address == NULL)
+		return;
+
+	thread->debug_info.breakpoint_step_address = NULL;
+
+	Team* team = thread->team;
+	ConditionVariable debugChangeCondition;
+	debugChangeCondition.Init(team, "debug change condition");
+	prepare_debugger_change(team, debugChangeCondition);
+
+	if (team->debug_info.breakpoint_manager != NULL)
+		team->debug_info.breakpoint_manager->FinishBreakpointStep(address);
+
+	finish_debugger_change(team);
+}
+
+
 void
 user_debug_single_stepped()
 {
 	// clear the single-step thread flag
 	Thread* thread = thread_get_current_thread();
 	atomic_and(&thread->flags, ~(int32)THREAD_FLAGS_SINGLE_STEP);
+
+	user_debug_finish_breakpoint_step();
+
+	InterruptsSpinLocker locker(thread->debug_info.lock);
+	bool breakpointStepOnly = thread->debug_info.breakpoint_step_only;
+	thread->debug_info.breakpoint_step_only = false;
+	if (breakpointStepOnly) {
+		atomic_and(&thread->debug_info.flags,
+			~(int32)B_THREAD_DEBUG_SINGLE_STEP);
+	}
+	locker.Unlock();
+
+	if (breakpointStepOnly) {
+		// the debugger didn't ask for this step
+		arch_update_thread_single_step();
+		return;
+	}
 
 	// prepare the message
 	debug_single_step message;

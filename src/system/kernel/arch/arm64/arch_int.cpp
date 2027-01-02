@@ -462,6 +462,11 @@ do_sync_handler(iframe * frame)
 			thread_get_current_thread()->arch_info.old_x0 = frame->x[0];
 
 			enable_interrupts();
+
+			// A breakpoint on the svc has done its work; the syscall may block
+			// or not return.
+			user_debug_finish_breakpoint_step();
+
 			syscall_dispatcher(syscall, (void*)args, &frame->x[0]);
 			return;
 		}
