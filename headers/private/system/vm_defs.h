@@ -26,6 +26,9 @@
 #define B_KERNEL_AREA			(1 << 14)
 	// Usable from userland according to its protection flags, but the area
 	// itself is not deletable, resizable, etc from userland.
+#define B_NO_FORK_AREA			(1 << 15)
+	// fork() does not copy the area: the child has nothing at its address. For
+	// memory that a driver maps into a team and takes back later.
 
 #define B_USER_AREA_FLAGS		\
 	(B_USER_PROTECTION | B_OVERCOMMITTING_AREA | B_CLONEABLE_AREA)

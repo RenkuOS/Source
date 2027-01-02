@@ -91,7 +91,7 @@ struct Mapping : DoublyLinkedListLinkImpl<Mapping> {
 	uint64			deviceAddress;
 	uint64			offset;
 	uint64			size;
-	int32			pinCount;		// free lists in it: no unmapping
+	int32			pinCount;		// free lists, data sets: no unmapping
 };
 
 // a job of a render context: its queue and timeline value
@@ -132,6 +132,10 @@ struct FreeList : DoublyLinkedListLinkImpl<FreeList> {
 struct Dataset : DoublyLinkedListLinkImpl<Dataset> {
 	int32			handle;
 	pvr_hwrt_dataset set;
+	Mapping*		mlistMappings[2];	// hold the MLISTs
+	uint64			mlistOffsets[2];	// into the mapped buffers
+	uint64			mlistSize;
+	Mapping*		dataMappings[5];	// hold the other data, or NULL
 	bool			released;
 };
 
@@ -254,7 +258,9 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 {
 	if (size == 0 || size > 512 * 1024 * 1024
 		|| (flags & ~(POWERVR_BUFFER_SYNC_WHEN_MAPPED
-			| POWERVR_BUFFER_UNCACHED)) != 0) {
+			| POWERVR_BUFFER_UNCACHED | POWERVR_BUFFER_PM_FW_PROTECT)) != 0
+		|| ((flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0
+			&& flags != POWERVR_BUFFER_PM_FW_PROTECT)) {
 		return B_BAD_VALUE;
 	}
 	size = ROUNDUP(size, B_PAGE_SIZE);
@@ -299,7 +305,19 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 	sync_buffer(buffer);
 
 	buffer->team = team_get_current_team_id();
-	if ((flags & POWERVR_BUFFER_UNCACHED) != 0) {
+	// The team's mapping is B_KERNEL_AREA: the team can neither clone it
+	// (a clone of the uncached mapping, a physical one, would outlive the
+	// pages, and a clone of the other would stay there with them) nor
+	// import it (which would wire it), nor delete, resize or reprotect it.
+	// B_NO_FORK_AREA: a fork()ed child gets no copy, which would outlive
+	// the buffer.
+	const uint32 userProtection = B_READ_AREA | B_WRITE_AREA | B_KERNEL_AREA
+		| B_NO_FORK_AREA;
+	if ((flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0) {
+		// only the kernel's mapping
+		buffer->userArea = -1;
+		*_address = NULL;
+	} else if ((flags & POWERVR_BUFFER_UNCACHED) != 0) {
 		// the same pages through the uncached port
 		generic_io_vec* vecs = (generic_io_vec*)malloc(
 			runCount * sizeof(generic_io_vec));
@@ -315,14 +333,14 @@ create_buffer(Client* client, uint64 size, uint32 flags, Buffer** _buffer,
 		addr_t mappedSize = size;
 		buffer->userArea = vm_map_physical_memory_vecs(buffer->team,
 			"powervr buffer", _address, B_ANY_ADDRESS, &mappedSize,
-			B_READ_AREA | B_WRITE_AREA, vecs, runCount);
+			userProtection, vecs, runCount);
 		free(vecs);
 	} else {
 		buffer->userArea = vm_clone_area(buffer->team, "powervr buffer",
-			_address, B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA,
+			_address, B_ANY_ADDRESS, userProtection,
 			REGION_NO_PRIVATE_MAP, buffer->kernelArea, true);
 	}
-	if (buffer->userArea < 0) {
+	if (buffer->userArea < 0 && (flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0) {
 		status = buffer->userArea;
 		free(buffer->runs);
 		delete_area(buffer->kernelArea);
@@ -428,23 +446,35 @@ import_area(Client* client, area_id area, uint64 offset, uint64 size,
 }
 
 
+/*!	Moves the buffer from the client to \a deleted, for free_buffers() once
+	the device lock is released.
+*/
 static void
-delete_buffer(Client* client, Buffer* buffer)
+delete_buffer(Client* client, Buffer* buffer, BufferList& deleted)
 {
 	client->buffers.Remove(buffer);
-	if (buffer->imported) {
-		unlock_memory(buffer->kernelAddress, buffer->size, 0);
+	deleted.Add(buffer);
+}
+
+
+/*!	Frees deleted buffers. Called without the device lock: deleting the
+	team's area waits while the team has it wired (a thread blocked on a
+	shared mutex in it, for one), which must not stop the other clients.
+	Nobody else has a mapping of the pages: the team cannot clone its area,
+	and fork() does not copy it.
+*/
+static void
+free_buffers(BufferList& buffers)
+{
+	while (Buffer* buffer = buffers.RemoveHead()) {
+		if (buffer->imported)
+			unlock_memory(buffer->kernelAddress, buffer->size, 0);
+		else if (buffer->userArea >= 0)
+			vm_delete_area(buffer->team, buffer->userArea, true);
 		delete_area(buffer->kernelArea);
 		free(buffer->runs);
 		delete buffer;
-		return;
 	}
-	vm_change_clones_to_null_areas(buffer->kernelArea);
-	if (buffer->userArea >= 0)
-		vm_delete_area(buffer->team, buffer->userArea, true);
-	delete_area(buffer->kernelArea);
-	free(buffer->runs);
-	delete buffer;
 }
 
 
@@ -946,6 +976,44 @@ find_mapping_containing(Client* client, uint64 address, uint64 size)
 }
 
 
+static inline bool
+ranges_overlap(uint64 offsetA, uint64 sizeA, uint64 offsetB, uint64 sizeB)
+{
+	return offsetA < offsetB + sizeB && offsetB < offsetA + sizeA;
+}
+
+
+/*!	Whether a free list or an MLIST is in [offset, offset + size) of the
+	buffer. The parameter manager reads page numbers from a free list, and
+	may do so from an MLIST, so the lists must not overwrite each other. By
+	buffer and not by device address, as a buffer can be mapped more than
+	once.
+*/
+static bool
+overlaps_page_lists(Client* client, Buffer* buffer, uint64 offset, uint64 size)
+{
+	for (FreeListList::Iterator iterator = client->freeLists.GetIterator();
+			FreeList* freeList = iterator.Next();) {
+		if (freeList->mapping->buffer == buffer
+			&& ranges_overlap(offset, size, freeList->pageListOffset,
+				(uint64)freeList->list.max_pages * PVR_FREE_LIST_ENTRY_SIZE)) {
+			return true;
+		}
+	}
+	for (DatasetList::Iterator iterator = client->datasets.GetIterator();
+			Dataset* dataset = iterator.Next();) {
+		for (int i = 0; i < 2; i++) {
+			if (dataset->mlistMappings[i]->buffer == buffer
+				&& ranges_overlap(offset, size, dataset->mlistOffsets[i],
+					dataset->mlistSize)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+
 static status_t
 create_free_list(Client* client, const powervr_create_free_list& request,
 	FreeList** _freeList)
@@ -955,6 +1023,14 @@ create_free_list(Client* client, const powervr_create_free_list& request,
 		request.free_list_address, listSize);
 	if (mapping == NULL || listSize == 0)
 		return B_BAD_VALUE;
+	// The parameter manager writes to the pages the list names: neither the
+	// team nor its GPU jobs may change them.
+	if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0)
+		return B_NOT_ALLOWED;
+	if (overlaps_page_lists(client, mapping->buffer, mapping->offset
+			+ (request.free_list_address - mapping->deviceAddress), listSize)) {
+		return B_BUSY;
+	}
 
 	FreeList* freeList = new(std::nothrow) FreeList;
 	if (freeList == NULL)
@@ -1122,20 +1198,133 @@ find_dataset(Client* client, int32 handle)
 }
 
 
+static inline uint64
+div_round_up(uint64 value, uint64 divisor)
+{
+	return (value + divisor - 1) / divisor;
+}
+
+
+//!	The size of an MLIST for the pages of both free lists.
+static uint64
+mlist_size(const FreeList* local, const FreeList* global)
+{
+	uint64 pages = (uint64)local->list.max_pages + global->list.max_pages;
+	uint64 pageTables = div_round_up(pages, PVR_PM_PT_ENTRIES);
+	uint64 pageDirectories = div_round_up(pageTables, PVR_PM_PD_ENTRIES);
+	uint64 pageCatalogs = div_round_up(pageDirectories, PVR_PM_PC_ENTRIES);
+	return ROUNDUP((pageTables + pageDirectories + pageCatalogs)
+		* PVR_PM_ADDRESS_SPACES * PVR_MLIST_ENTRY_SIZE, B_PAGE_SIZE);
+}
+
+
+/*!	Finds the memory of the MLISTs. The parameter manager writes page numbers
+	there and may use them again, so the rules are those of a free list:
+	neither the team nor its GPU jobs may change them, they stay mapped, and
+	they share their memory with no other list.
+*/
+static status_t
+find_mlists(Client* client, const powervr_create_hwrt_dataset& request,
+	Dataset* dataset)
+{
+	uint64 size = dataset->mlistSize;
+	for (int i = 0; i < 2; i++) {
+		uint64 address = request.rt_data[i].pm_mlist_address;
+		Mapping* mapping = find_mapping_containing(client, address, size);
+		if (mapping == NULL)
+			return B_BAD_VALUE;
+		if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) == 0)
+			return B_NOT_ALLOWED;
+		uint64 offset = mapping->offset + (address - mapping->deviceAddress);
+		if (overlaps_page_lists(client, mapping->buffer, offset, size)
+			|| (i == 1 && dataset->mlistMappings[0]->buffer == mapping->buffer
+				&& ranges_overlap(offset, size, dataset->mlistOffsets[0],
+					size))) {
+			return B_BUSY;
+		}
+		dataset->mlistMappings[i] = mapping;
+		dataset->mlistOffsets[i] = offset;
+	}
+	return B_OK;
+}
+
+
+/*!	Finds the memory of everything else in the data set. None of it may be in
+	a protected buffer: the parameter manager can write there, so its virtual
+	heap table could land on a free list or an MLIST. The mappings stay, so
+	that no such buffer takes their place.
+*/
+static status_t
+find_dataset_memory(Client* client, const powervr_create_hwrt_dataset& request,
+	Dataset* dataset)
+{
+	// this core has none
+	if (request.rt_data[0].macrotile_array_address != 0
+		|| request.rt_data[1].macrotile_array_address != 0) {
+		return B_BAD_VALUE;
+	}
+	// as pvr_hwrt_dataset_create(), here to keep the sizes in range
+	if (request.layers > 0xFFFF)
+		return B_BAD_VALUE;
+
+	// region_header_size counts the headers of a layer
+	uint64 layers = max_c(request.layers, 1);
+	uint64 regionHeaderSize = layers * request.region_header_size
+		* PVR_REGION_HEADER_SIZE;
+	uint64 tpcSize = request.tpc_size;
+	if (layers > 1) {
+		uint64 layersSize = layers * request.tpc_stride * PVR_PM_PAGE_SIZE;
+		tpcSize = max_c(tpcSize, layersSize);
+	}
+	const struct {
+		uint64	address;
+		uint64	size;
+		bool	optional;
+	} ranges[] = {
+		{ request.vheap_table_address, PVR_VHEAP_TABLE_SIZE, false },
+		{ request.rtc_address, PVR_RTC_SIZE, true },
+			// only used with more than one layer
+		{ request.tpc_address, tpcSize, false },
+		{ request.rt_data[0].region_header_address, regionHeaderSize, false },
+		{ request.rt_data[1].region_header_address, regionHeaderSize, false }
+	};
+	for (size_t i = 0; i < B_COUNT_OF(ranges); i++) {
+		dataset->dataMappings[i] = NULL;
+		if (ranges[i].optional && ranges[i].address == 0)
+			continue;
+		Mapping* mapping = find_mapping_containing(client, ranges[i].address,
+			max_c(ranges[i].size, 1));
+		if (mapping == NULL)
+			return B_BAD_VALUE;
+		if ((mapping->buffer->flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0)
+			return B_NOT_ALLOWED;
+		dataset->dataMappings[i] = mapping;
+	}
+	return B_OK;
+}
+
+
+static void
+pin_dataset_mappings(Dataset* dataset, int32 count)
+{
+	for (size_t i = 0; i < B_COUNT_OF(dataset->mlistMappings); i++)
+		dataset->mlistMappings[i]->pinCount += count;
+	for (size_t i = 0; i < B_COUNT_OF(dataset->dataMappings); i++) {
+		if (dataset->dataMappings[i] != NULL)
+			dataset->dataMappings[i]->pinCount += count;
+	}
+}
+
+
 static status_t
 create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 	Dataset** _dataset)
 {
 	FreeList* local = find_free_list(client,
 		request.free_lists[POWERVR_HWRT_FREE_LIST_LOCAL]);
-	FreeList* global = NULL;
-	if (request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL] >= 0) {
-		global = find_free_list(client,
-			request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL]);
-		if (global == NULL)
-			return B_BAD_VALUE;
-	}
-	if (local == NULL)
+	FreeList* global = find_free_list(client,
+		request.free_lists[POWERVR_HWRT_FREE_LIST_GLOBAL]);
+	if (local == NULL || global == NULL)
 		return B_BAD_VALUE;
 
 	pvr_hwrt_create_args args;
@@ -1154,8 +1343,7 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 			= request.rt_data[i].region_header_address;
 	}
 	args.free_lists[ROGUE_FW_LOCAL_FREELIST] = &local->list;
-	args.free_lists[ROGUE_FW_GLOBAL_FREELIST]
-		= global != NULL ? &global->list : NULL;
+	args.free_lists[ROGUE_FW_GLOBAL_FREELIST] = &global->list;
 	args.width = request.width;
 	args.height = request.height;
 	args.samples = request.samples;
@@ -1172,9 +1360,17 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 	if (dataset == NULL)
 		return B_NO_MEMORY;
 	memset(&dataset->set, 0, sizeof(dataset->set));
+	dataset->mlistSize = mlist_size(local, global);
+	status_t status = find_mlists(client, request, dataset);
+	if (status == B_OK)
+		status = find_dataset_memory(client, request, dataset);
+	if (status != B_OK) {
+		delete dataset;
+		return status;
+	}
 
 	const pvr_ctx_env& env = sDevice->ContextEnvironment();
-	status_t status = pvr_hwrt_dataset_create(env, sDeviceDesc, args,
+	status = pvr_hwrt_dataset_create(env, sDeviceDesc, args,
 		&dataset->set);
 	if (status == B_OK) {
 		status = pvr_mmu_flush_exec(env, sDevice->Firmware(), client->mmu,
@@ -1187,6 +1383,7 @@ create_dataset(Client* client, const powervr_create_hwrt_dataset& request,
 		return status;
 	}
 
+	pin_dataset_mappings(dataset, 1);
 	dataset->handle = ++client->nextHandle;
 	dataset->released = false;
 	client->datasets.Add(dataset);
@@ -1215,6 +1412,7 @@ release_dataset(Client* client, Dataset* dataset)
 	}
 	dataset->released = true;
 	pvr_hwrt_dataset_destroy(env, &dataset->set);
+	pin_dataset_mappings(dataset, -1);
 	client->datasets.Remove(dataset);
 	delete dataset;
 	return true;
@@ -1438,10 +1636,11 @@ create_client(Client** _client)
 
 /*!	Frees a client, unless the firmware keeps one of its contexts: then
 	returns false and leaves everything (page tables, memory context,
-	buffers) to free_parked_clients().
+	buffers) to free_parked_clients(). The caller passes \a deleted to
+	free_buffers() after releasing the device lock.
 */
 static bool
-release_client(Client* client)
+release_client(Client* client, BufferList& deleted)
 {
 	const pvr_ctx_env& env = sDevice->ContextEnvironment();
 	// jobs reference their contexts and data sets, data sets their free
@@ -1469,7 +1668,7 @@ release_client(Client* client)
 	if (client->mmu != NULL)
 		pvr_mmu_context_destroy(client->mmu);
 	while (Buffer* buffer = client->buffers.Head())
-		delete_buffer(client, buffer);
+		delete_buffer(client, buffer, deleted);
 	delete client;
 	return true;
 }
@@ -1477,7 +1676,7 @@ release_client(Client* client)
 
 //!	With the firmware halted: nothing can use their memory any more.
 static void
-free_parked_clients()
+free_parked_clients(BufferList& deleted)
 {
 	while (Client* client = sParkedClients.RemoveHead()) {
 		for (ContextList::Iterator iterator = client->contexts.GetIterator();
@@ -1493,7 +1692,7 @@ free_parked_clients()
 				FreeList* freeList = iterator.Next();) {
 			freeList->released = true;
 		}
-		release_client(client);
+		release_client(client, deleted);
 	}
 }
 
@@ -1502,10 +1701,10 @@ free_parked_clients()
 
 
 static void
-stop_device()
+stop_device(BufferList& deleted)
 {
 	sDevice->Stop();
-	free_parked_clients();
+	free_parked_clients(deleted);
 	sDevice->ReleaseMemory();
 }
 
@@ -1524,8 +1723,11 @@ powervr_open(const char* name, uint32 flags, void** _cookie)
 	Client* client;
 	status = create_client(&client);
 	if (status != B_OK) {
-		if (sClients.IsEmpty() && sParkedClients.IsEmpty())
-			stop_device();
+		if (sClients.IsEmpty() && sParkedClients.IsEmpty()) {
+			BufferList deleted;
+			stop_device(deleted);
+				// no parked clients, so no buffers
+		}
 		return status;
 	}
 	sClients.Add(client);
@@ -1544,14 +1746,17 @@ powervr_close(void* cookie)
 static status_t
 powervr_free(void* cookie)
 {
+	BufferList deleted;
 	MutexLocker locker(sDevice->LockObject());
 	Client* client = (Client*)cookie;
 	sDevice->ProcessFirmwareEvents();
 	sClients.Remove(client);
-	if (!release_client(client))
+	if (!release_client(client, deleted))
 		sParkedClients.Add(client);
 	if (sClients.IsEmpty())
-		stop_device();
+		stop_device(deleted);
+	locker.Unlock();
+	free_buffers(deleted);
 	return B_OK;
 }
 
@@ -1662,7 +1867,10 @@ powervr_control(void* cookie, uint32 op, void* buffer, size_t length)
 				return B_BAD_VALUE;
 			if (found->mappingCount > 0)
 				return B_BUSY;
-			delete_buffer(client, found);
+			BufferList deleted;
+			delete_buffer(client, found, deleted);
+			locker.Unlock();
+			free_buffers(deleted);
 			return B_OK;
 		}
 
@@ -1723,10 +1931,12 @@ powervr_control(void* cookie, uint32 op, void* buffer, size_t length)
 			Mapping* mapping = new(std::nothrow) Mapping;
 			if (mapping == NULL)
 				return B_NO_MEMORY;
+			uint32 mapFlags = (request.flags & POWERVR_MAP_READ_ONLY) != 0
+				? PVR_MMU_MAP_READ_ONLY : 0;
+			if ((found->flags & POWERVR_BUFFER_PM_FW_PROTECT) != 0)
+				mapFlags |= PVR_MMU_MAP_PM_FW_PROTECT;
 			status = map_buffer(client, found, request.offset, size,
-				request.device_address,
-				(request.flags & POWERVR_MAP_READ_ONLY) != 0
-					? PVR_MMU_MAP_READ_ONLY : 0);
+				request.device_address, mapFlags);
 			if (status != B_OK) {
 				delete mapping;
 				return status;

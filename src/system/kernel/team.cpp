@@ -2358,7 +2358,7 @@ fork_team(void)
 				break;
 
 			thread->user_thread = team_allocate_user_thread(team);
-		} else {
+		} else if ((info.protection & B_NO_FORK_AREA) == 0) {
 			void* address;
 			area_id area = vm_copy_area(team->address_space->ID(), info.name,
 				&address, B_CLONE_ADDRESS, info.area);

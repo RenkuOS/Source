@@ -90,6 +90,32 @@
 		- 1)
 	/* page counts must be multiples of 4 */
 
+/*
+ * The MMU page list (MLIST) of a render target: the pages the parameter
+ * manager takes from the free lists for the page tables of the parameter
+ * buffer. The constants are Mesa's (rogue_hw_defs.h, pvr_arch_job_render.c).
+ * Its pvr_rt_get_mlist_size() takes the size of the free list for that of its
+ * pages and so gets less for free lists of about 1 GiB and more.
+ */
+#define PVR_PM_PT_ENTRIES						512
+#define PVR_PM_PD_ENTRIES						512
+#define PVR_PM_PC_ENTRIES						1024
+#define PVR_PM_ADDRESS_SPACES					2
+#define PVR_MLIST_ENTRY_SIZE					sizeof(uint32)
+
+/*
+ * Other memory of a render target (Mesa: cr.xml, rogue_hw_defs.h): the
+ * parameter manager's virtual heap table, and the render target cache, one
+ * entry each for TEAC, TE and VCE. A region header has 6 bytes on the
+ * BXE-4-32 (rogue_get_region_header_size()), which has no macrotile array
+ * (rogue_get_macrotile_array_size()). The stride of the tail pointer cache is
+ * in pages of the parameter manager.
+ */
+#define PVR_VHEAP_TABLE_SIZE					(0x180 * sizeof(uint32))
+#define PVR_RTC_SIZE							(3 * 256)
+#define PVR_REGION_HEADER_SIZE					6
+#define PVR_PM_PAGE_SIZE						4096
+
 
 //	#pragma mark - device derived sizes
 
