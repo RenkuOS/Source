@@ -79,16 +79,23 @@ typedef NetBufferField<uint16, offsetof(udp_header, udp_checksum)>
 
 class UdpDomainSupport;
 
+static const int kMaxBindRetries = 64;
+
 // constants for the fFlags field
 enum {
 	FLAG_NO_RECEIVE				= 0x01,
 	FLAG_NO_SEND				= 0x02,
+	FLAG_DUAL_STACK				= 0x04,
+		// an IPv6 socket that can use IPv4, too (no IPV6_V6ONLY)
+	FLAG_BOUND_TO_IPV4			= 0x08,
+		// the program bound such a socket to an IPv4 address
 };
 
 
 class UdpEndpoint : public net_protocol, public DatagramSocket<> {
 public:
 								UdpEndpoint(net_socket* socket);
+								~UdpEndpoint();
 
 			status_t			Bind(const sockaddr* newAddr);
 			status_t			Unbind(sockaddr* newAddr);
@@ -116,12 +123,28 @@ public:
 			bool				IsActive() const { return fActive; }
 			void				SetActive(bool newValue) { fActive = newValue; }
 
+			bool				IsDualStack() const
+									{ return (fFlags & FLAG_DUAL_STACK) != 0; }
+
 			UdpEndpoint*&		HashTableLink() { return fLink; }
 
 			void				Dump() const;
 
 private:
+			net_domain*			_DomainOf(const sockaddr* address) const;
+			bool				_SetFamily(int family);
+			status_t			_SwitchFamily(int family);
+			status_t			_Bind(const sockaddr* address);
+
+private:
+			mutex				fBindLock;
+									// serializes the changes of the address
+									// and the family; acquired before the
+									// lock of the domain support
 			UdpDomainSupport*	fManager;
+			UdpDomainSupport*	fDomains[2];
+									// the managers the socket can use: its
+									// own, and IPv4 for an IPv6 socket
 			bool				fActive;
 									// an active UdpEndpoint is part of the
 									// endpoint hash (and it is bound and
@@ -190,11 +213,13 @@ public:
 	bool Put() { fEndpointCount--; return fEndpointCount == 0; }
 
 	status_t DemuxIncomingBuffer(net_buffer* buffer);
+	status_t DemuxDualStack(net_buffer* buffer);
 	status_t DeliverError(status_t error, net_buffer* buffer);
 
 	status_t BindEndpoint(UdpEndpoint *endpoint, const sockaddr *address);
 	status_t ConnectEndpoint(UdpEndpoint *endpoint, const sockaddr *address);
 	status_t UnbindEndpoint(UdpEndpoint *endpoint);
+	bool IsPortShared(UdpEndpoint *endpoint);
 
 	void DumpEndpoints() const;
 
@@ -208,6 +233,7 @@ private:
 		const sockaddr *peerAddress, uint32 index = 0);
 	status_t _DemuxBroadcast(net_buffer *buffer);
 	status_t _DemuxUnicast(net_buffer *buffer);
+	status_t _Deliver(UdpEndpoint *endpoint, net_buffer *buffer);
 
 	uint16 _GetNextEphemeral();
 	UdpEndpoint *_EndpointWithPort(uint16 port) const;
@@ -245,8 +271,9 @@ public:
 									net_buffer* buffer);
 			status_t			Deframe(net_buffer* buffer);
 
-			UdpDomainSupport*	OpenEndpoint(UdpEndpoint* endpoint);
+			UdpDomainSupport*	OpenEndpoint(net_domain* domain);
 			status_t			FreeEndpoint(UdpDomainSupport* domain);
+			UdpDomainSupport*	GetSupport(int family);
 
 	static	int					DumpEndpoints(int argc, char *argv[]);
 
@@ -312,6 +339,44 @@ UdpDomainSupport::DemuxIncomingBuffer(net_buffer *buffer)
 		return B_ERROR;
 
 	return _DemuxUnicast(buffer);
+}
+
+
+/*!	Delivers an IPv4 buffer to the IPv6 endpoints that use IPv4 as well, and are
+	bound to any address.
+*/
+status_t
+UdpDomainSupport::DemuxDualStack(net_buffer* buffer)
+{
+	if ((buffer->msg_flags & MSG_MCAST) != 0)
+		return B_ERROR;
+
+	// for IPv4 and IPv6 the port is at the same offset
+	SocketAddressStorage local(AddressModule());
+	local.SetToEmpty();
+	local.SetPort(((sockaddr_in*)buffer->destination)->sin_port);
+
+	MutexLocker _(fLock);
+
+	if ((buffer->msg_flags & MSG_BCAST) == 0) {
+		UdpEndpoint* endpoint = _FindActiveEndpoint(*local, NULL,
+			buffer->index);
+		if (endpoint == NULL || !endpoint->IsDualStack())
+			return B_NAME_NOT_FOUND;
+		return _Deliver(endpoint, buffer);
+	}
+
+	EndpointTable::Iterator iterator = fActiveEndpoints.GetIterator();
+	while (UdpEndpoint* endpoint = iterator.Next()) {
+		if (endpoint->IsDualStack()
+			&& endpoint->LocalAddress().EqualTo(*local, true)
+			&& endpoint->PeerAddress().IsEmpty(true)
+			&& (endpoint->socket->bound_to_device == 0
+				|| endpoint->socket->bound_to_device == buffer->index)) {
+			endpoint->StoreData(buffer);
+		}
+	}
+	return B_OK;
 }
 
 
@@ -426,6 +491,50 @@ UdpDomainSupport::UnbindEndpoint(UdpEndpoint *endpoint)
 	endpoint->SetActive(false);
 
 	return B_OK;
+}
+
+
+/*!	Returns whether an endpoint of this domain is in the way of the \a endpoint
+	of the other family, which is already bound: one of the two is an IPv6
+	endpoint for any address that uses IPv4 as well.
+*/
+bool
+UdpDomainSupport::IsPortShared(UdpEndpoint *endpoint)
+{
+	const int options = endpoint->Socket()->options;
+
+	MutexLocker _(fLock);
+
+	EndpointTable::Iterator iterator = fActiveEndpoints.GetIterator();
+	while (UdpEndpoint* other = iterator.Next()) {
+		if (other->LocalAddress().Port() != endpoint->LocalAddress().Port())
+			continue;
+		if (fDomain->family == AF_INET6 && (!other->IsDualStack()
+				|| !other->LocalAddress().IsEmpty(false)))
+			continue;
+
+		// The same rules as in _Bind(): both need SO_REUSEADDR or
+		// SO_REUSEPORT, but not necessarily the same one of them.
+		const int otherOptions = other->Socket()->options;
+		if ((options & (SO_REUSEADDR | SO_REUSEPORT)) == 0
+			|| (otherOptions & (SO_REUSEADDR | SO_REUSEPORT)) == 0)
+			return true;
+
+		// If both are bound to any address, both need SO_REUSEPORT, unless the
+		// other endpoint is connected to another peer. The peers cannot be the
+		// same here: that of an endpoint in the IPv6 domain is an IPv6 address
+		// (connecting to a mapped address moves the endpoint to the IPv4
+		// domain, where _Bind() compares the peers).
+		const bool otherConnected = !other->PeerAddress().IsEmpty(true);
+		if (other->LocalAddress().IsEmpty(false)
+			&& endpoint->LocalAddress().IsEmpty(false)
+			&& !otherConnected
+			&& ((options & SO_REUSEPORT) == 0
+				|| (otherOptions & SO_REUSEPORT) == 0))
+			return true;
+	}
+
+	return false;
 }
 
 
@@ -657,6 +766,13 @@ UdpDomainSupport::_DemuxUnicast(net_buffer* buffer)
 		return B_NAME_NOT_FOUND;
 	}
 
+	return _Deliver(endpoint, buffer);
+}
+
+
+status_t
+UdpDomainSupport::_Deliver(UdpEndpoint* endpoint, net_buffer* buffer)
+{
 	if (sPolicyModule != NULL) {
 		net_socket* socket = endpoint->Socket();
 		if (sPolicyModule->check_inbound(socket,
@@ -766,7 +882,8 @@ struct DomainSupportDelete
 {
 	inline void operator()(UdpDomainSupport* object)
 	{
-		sUdpEndpointManager->FreeEndpoint(object);
+		if (object != NULL)
+			sUdpEndpointManager->FreeEndpoint(object);
 	}
 };
 
@@ -803,6 +920,14 @@ UdpEndpointManager::ReceiveData(net_buffer *buffer)
 	const bool broadcast = (buffer->msg_flags & MSG_BCAST) != 0;
 
 	status = domainSupport->DemuxIncomingBuffer(buffer);
+	if (domainSupport->Domain()->family == AF_INET
+		&& (status != B_OK || broadcast)) {
+		// IPv6 sockets may receive it, too
+		DomainSupportDeleter ipv6Support(GetSupport(AF_INET6));
+		if (ipv6Support.IsSet()
+			&& ipv6Support->DemuxDualStack(buffer) == B_OK)
+			status = B_OK;
+	}
 	if (status != B_OK) {
 		TRACE_EPM("  ReceiveData(): no endpoint.");
 		// Send port unreachable error
@@ -924,12 +1049,11 @@ UdpEndpointManager::Deframe(net_buffer* buffer)
 
 
 UdpDomainSupport *
-UdpEndpointManager::OpenEndpoint(UdpEndpoint *endpoint)
+UdpEndpointManager::OpenEndpoint(net_domain *domain)
 {
 	MutexLocker _(fLock);
 
-	UdpDomainSupport* domain = _GetDomainSupport(endpoint->Domain(), true);
-	return domain;
+	return _GetDomainSupport(domain, true);
 }
 
 
@@ -944,6 +1068,18 @@ UdpEndpointManager::FreeEndpoint(UdpDomainSupport *domain)
 	}
 
 	return B_OK;
+}
+
+
+/*!	Returns the domain support for the \a family with a reference to be released
+	with FreeEndpoint(), or NULL if there is none.
+*/
+UdpDomainSupport *
+UdpEndpointManager::GetSupport(int family)
+{
+	MutexLocker _(fLock);
+
+	return _GetDomainSupport(gStackModule->get_domain(family), false);
 }
 
 
@@ -1017,9 +1153,114 @@ UdpEndpointManager::_GetDomainSupport(net_buffer* buffer)
 UdpEndpoint::UdpEndpoint(net_socket *socket)
 	:
 	DatagramSocket<>("udp endpoint", socket),
+	fManager(NULL),
 	fActive(false),
 	fFlags(0)
 {
+	mutex_init(&fBindLock, "udp bind");
+	fDomains[0] = fDomains[1] = NULL;
+}
+
+
+UdpEndpoint::~UdpEndpoint()
+{
+	mutex_destroy(&fBindLock);
+}
+
+
+/*!	Returns the domain for the \a address, which is not the domain of the
+	endpoint if an IPv6 socket uses IPv4 without being bound to it.
+*/
+net_domain*
+UdpEndpoint::_DomainOf(const sockaddr* address) const
+{
+	if (address->sa_family == AF_INET && IsDualStack())
+		return gStackModule->get_domain(AF_INET);
+	return Domain();
+}
+
+
+/*!	Lets the endpoint use the domain of the given \a family. The endpoint must
+	not be active, and fBindLock must be held.
+*/
+bool
+UdpEndpoint::_SetFamily(int family)
+{
+	for (int i = 0; i < 2; i++) {
+		if (fDomains[i] != NULL && fDomains[i]->Domain()->family == family) {
+			fManager = fDomains[i];
+			fDomain = fManager->Domain();
+			return true;
+		}
+	}
+	return false;
+}
+
+
+/*!	Like _SetFamily(), but keeps the port the endpoint is bound to. */
+status_t
+UdpEndpoint::_SwitchFamily(int family)
+{
+	if (Domain()->family == family)
+		return B_OK;
+
+	// An address the program asked for cannot be used with the other family.
+	// (One that was filled in by a previous connect() doesn't matter.)
+	if ((fFlags & FLAG_BOUND_TO_IPV4) != 0
+		|| (!LocalAddress().IsEmpty(false) && PeerAddress().IsEmpty(true)))
+		return EADDRNOTAVAIL;
+
+	const uint16 port = LocalAddress().Port();
+	fManager->UnbindEndpoint(this);
+	if (!_SetFamily(family))
+		return EAFNOSUPPORT;
+
+	PeerAddress().SetToEmpty();
+	SocketAddressStorage address(AddressModule());
+	address.SetToEmpty();
+	address.SetPort(port);
+	return _Bind(*address);
+}
+
+
+status_t
+UdpEndpoint::_Bind(const sockaddr *address)
+{
+	const bool ephemeral = AddressModule()->get_port(address) == 0;
+	status_t status = B_OK;
+
+	for (int i = 0; i < kMaxBindRetries; i++) {
+		status = fManager->BindEndpoint(this, address);
+		if (status != B_OK)
+			break;
+
+		// An IPv6 endpoint that uses IPv4 as well also needs the IPv4 port.
+		// The domains are never locked at the same time. As the endpoint can
+		// be found in its own domain before we look at the other, at least
+		// one of two endpoints competing for the port notices.
+		UdpDomainSupport* other = NULL;
+		if (Domain()->family == AF_INET)
+			other = sUdpEndpointManager->GetSupport(AF_INET6);
+		else if (IsDualStack() && LocalAddress().IsEmpty(false))
+			other = sUdpEndpointManager->GetSupport(AF_INET);
+
+		bool shared = false;
+		if (other != NULL) {
+			shared = other->IsPortShared(this);
+			sUdpEndpointManager->FreeEndpoint(other);
+		}
+		if (!shared)
+			return B_OK;
+
+		fManager->UnbindEndpoint(this);
+		status = EADDRINUSE;
+		if (!ephemeral)
+			break;
+	}
+
+	// not bound anymore, in case this was called to switch the family
+	fSocket->address.ss_len = 0;
+	return status;
 }
 
 
@@ -1030,7 +1271,28 @@ status_t
 UdpEndpoint::Bind(const sockaddr *address)
 {
 	TRACE_EP("Bind(%s)", AddressString(Domain(), address, true).Data());
-	return fManager->BindEndpoint(this, address);
+	MutexLocker _(fBindLock);
+
+	if (IsActive())
+		return EINVAL;
+
+	if (fSocket->family == AF_INET6) {
+		// IPV6_V6ONLY cannot be changed anymore once the socket is bound
+		int v6Only = 1;
+		int length = sizeof(v6Only);
+		next->module->getsockopt(next, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only,
+			&length);
+		fFlags &= ~(FLAG_DUAL_STACK | FLAG_BOUND_TO_IPV4);
+		if (v6Only == 0) {
+			fFlags |= FLAG_DUAL_STACK;
+			if (address->sa_family == AF_INET)
+				fFlags |= FLAG_BOUND_TO_IPV4;
+		}
+		if (!_SetFamily(address->sa_family))
+			return EAFNOSUPPORT;
+	}
+
+	return _Bind(address);
 }
 
 
@@ -1038,6 +1300,7 @@ status_t
 UdpEndpoint::Unbind(sockaddr *address)
 {
 	TRACE_EP("Unbind()");
+	MutexLocker _(fBindLock);
 	return fManager->UnbindEndpoint(this);
 }
 
@@ -1046,7 +1309,29 @@ status_t
 UdpEndpoint::Connect(const sockaddr *address)
 {
 	TRACE_EP("Connect(%s)", AddressString(Domain(), address, true).Data());
-	return fManager->ConnectEndpoint(this, address);
+	MutexLocker _(fBindLock);
+
+	if (IsDualStack() && address->sa_family != AF_UNSPEC) {
+		status_t status = _SwitchFamily(address->sa_family);
+		if (status != B_OK)
+			return status;
+	}
+
+	status_t status = fManager->ConnectEndpoint(this, address);
+	if (status != B_OK || address->sa_family != AF_UNSPEC
+		|| !IsDualStack() || Domain()->family != AF_INET
+		|| (fFlags & FLAG_BOUND_TO_IPV4) != 0)
+		return status;
+
+	// disconnected: both families can be used again
+	const uint16 port = LocalAddress().Port();
+	fManager->UnbindEndpoint(this);
+	_SetFamily(AF_INET6);
+
+	SocketAddressStorage any(AddressModule());
+	any.SetToEmpty();
+	any.SetPort(port);
+	return _Bind(*any);
 }
 
 
@@ -1078,9 +1363,16 @@ UdpEndpoint::Open()
 	if (status < B_OK)
 		return status;
 
-	fManager = sUdpEndpointManager->OpenEndpoint(this);
+	fManager = sUdpEndpointManager->OpenEndpoint(Domain());
 	if (fManager == NULL)
 		return EAFNOSUPPORT;
+
+	fDomains[0] = fManager;
+	if (fSocket->family == AF_INET6) {
+		// may stay NULL without IPv4
+		fDomains[1] = sUdpEndpointManager->OpenEndpoint(
+			gStackModule->get_domain(AF_INET));
+	}
 
 	return B_OK;
 }
@@ -1101,8 +1393,14 @@ status_t
 UdpEndpoint::Free()
 {
 	TRACE_EP("Free()");
+	MutexLocker _(fBindLock);
 	fManager->UnbindEndpoint(this);
-	return sUdpEndpointManager->FreeEndpoint(fManager);
+
+	for (int i = 0; i < 2; i++) {
+		if (fDomains[i] != NULL)
+			sUdpEndpointManager->FreeEndpoint(fDomains[i]);
+	}
+	return B_OK;
 }
 
 
@@ -1151,15 +1449,17 @@ UdpEndpoint::SendRoutedData(net_buffer *buffer, net_route *route)
 	if (header.Status() < B_OK)
 		return header.Status();
 
-	header->source_port = AddressModule()->get_port(buffer->source);
-	header->destination_port = AddressModule()->get_port(buffer->destination);
+	net_address_module_info* addressModule
+		= _DomainOf(buffer->destination)->address_module;
+	header->source_port = addressModule->get_port(buffer->source);
+	header->destination_port = addressModule->get_port(buffer->destination);
 	header->udp_length = htons(buffer->size);
 		// the udp-header is already included in the buffer-size
 	header->udp_checksum = 0;
 
 	header.Sync();
 
-	uint16 calculatedChecksum = Checksum::PseudoHeader(AddressModule(),
+	uint16 calculatedChecksum = Checksum::PseudoHeader(addressModule,
 		gBufferModule, buffer, IPPROTO_UDP);
 	if (calculatedChecksum == 0)
 		calculatedChecksum = 0xffff;
@@ -1183,16 +1483,35 @@ UdpEndpoint::SendData(net_buffer *buffer)
 	if (status != B_OK)
 		return status;
 
+	net_domain* domain = Domain();
+	if (buffer->destination->sa_family != domain->family
+		&& fSocket->family == AF_INET6) {
+		if (!IsDualStack())
+			return EAFNOSUPPORT;
+
+		// Only a socket that isn't bound to an address can use both families
+		if (domain->family != AF_INET6)
+			return ENETUNREACH;
+		if (!domain->address_module->is_empty_address(buffer->source, false))
+			return EADDRNOTAVAIL;
+
+		domain = _DomainOf(buffer->destination);
+		const uint16 port = AddressModule()->get_port(buffer->source);
+		domain->address_module->set_to_empty_address(buffer->source);
+		domain->address_module->set_port(buffer->source, port);
+	}
+	net_address_module_info* addressModule = domain->address_module;
+
 	// As in Connect(), consider destination address INADDR_ANY as
 	// INADDR_LOOPBACK (Linux does the same).
-	const uint16 port = AddressModule()->get_port(buffer->destination);
+	const uint16 port = addressModule->get_port(buffer->destination);
 	if (port != 0
-		&& AddressModule()->is_empty_address(buffer->destination, false)) {
-		AddressModule()->get_loopback_address(buffer->destination);
-		AddressModule()->set_port(buffer->destination, port);
+		&& addressModule->is_empty_address(buffer->destination, false)) {
+		addressModule->get_loopback_address(buffer->destination);
+		addressModule->set_port(buffer->destination, port);
 	}
 
-	return gDatalinkModule->send_data(this, NULL, buffer);
+	return gDatalinkModule->send_data(this, domain, buffer);
 }
 
 
@@ -1266,7 +1585,9 @@ UdpEndpoint::DeliverData(net_buffer *_buffer)
 		if (!IsActive()
 			|| LocalAddress().Port() != bufferHeader.Data().destination_port
 			|| (!LocalAddress().IsEmpty(false)
-				&& !LocalAddress().EqualTo(_buffer->destination, false))) {
+				&& (_buffer->destination->sa_family != Domain()->family
+					|| !LocalAddress().EqualTo(_buffer->destination,
+						false)))) {
 			return B_OK;
 		}
 	}

@@ -25,6 +25,7 @@
 #include <ByteOrder.h>
 #include <KernelExport.h>
 #include <StackOrHeapArray.h>
+#include <util/atomic.h>
 #include <util/AutoLock.h>
 #include <util/list.h>
 #include <util/Vector.h>
@@ -207,6 +208,8 @@ struct ipv6_protocol : net_protocol {
 	ipv6_protocol()
 		:
 		raw(NULL),
+		v6_only(true),
+		ipv4(NULL),
 		multicast_filter(this)
 	{
 	}
@@ -214,6 +217,9 @@ struct ipv6_protocol : net_protocol {
 	~ipv6_protocol();
 
 	RawSocket	*raw;
+	bool		v6_only;
+	net_protocol* ipv4;
+		// for IPv4 on this socket, see get_ipv4_protocol()
 	uint8		service_type;
 	uint8		time_to_live;
 	uint8		multicast_time_to_live;
@@ -1342,6 +1348,49 @@ set_int_option(Type &target, const void* _value, size_t length)
 //	#pragma mark -
 
 
+/*!	Returns the IPv4 protocol that does the work when IPv4 is used on the IPv6
+	socket: for buffers and addresses of the family AF_INET. The stack
+	translates the mapped addresses (::ffff:a.b.c.d) the program uses.
+	It is created when it is needed first, and lives as long as \a protocol.
+	Returns NULL if the socket is restricted to IPv6.
+*/
+static net_protocol*
+get_ipv4_protocol(ipv6_protocol* protocol)
+{
+	if (protocol->v6_only)
+		return NULL;
+
+	net_protocol* ipv4 = atomic_pointer_get(&protocol->ipv4);
+	if (ipv4 != NULL)
+		return ipv4;
+
+	net_domain* domain = gStackModule->get_domain(AF_INET);
+	net_protocol_module_info* module;
+	if (domain == NULL || get_module(domain->module->info.name,
+			(module_info**)&module) != B_OK)
+		return NULL;
+
+	ipv4 = module->init_protocol(protocol->socket);
+	if (ipv4 != NULL) {
+		ipv4->module = module;
+		ipv4->socket = protocol->socket;
+		ipv4->next = NULL;
+
+		net_protocol* other = atomic_pointer_test_and_set(&protocol->ipv4,
+			ipv4, (net_protocol*)NULL);
+		if (other == NULL)
+			return ipv4;
+
+		// another thread was faster
+		module->uninit_protocol(ipv4);
+		ipv4 = other;
+	}
+
+	put_module(module->info.name);
+	return ipv4;
+}
+
+
 net_protocol*
 ipv6_init_protocol(net_socket* socket)
 {
@@ -1401,6 +1450,12 @@ ipv6_open(net_protocol* _protocol)
 
 ipv6_protocol::~ipv6_protocol()
 {
+	if (ipv4 != NULL) {
+		net_protocol_module_info* module = ipv4->module;
+		module->uninit_protocol(ipv4);
+		put_module(module->info.name);
+	}
+
 	delete raw;
 
 	MulticastGroupsLocker _;
@@ -1434,6 +1489,8 @@ status_t
 ipv6_free(net_protocol* _protocol)
 {
 	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+	if (protocol->ipv4 != NULL)
+		protocol->ipv4->module->free(protocol->ipv4);
 
 	// Leave the socket's multicast groups now. The protocols above this one
 	// are uninitialized first, and deliver_multicast() would reach them
@@ -1488,6 +1545,14 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 {
 	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
 
+	if (level == IPPROTO_IP) {
+		net_protocol* ipv4 = get_ipv4_protocol(protocol);
+		if (ipv4 != NULL) {
+			return ipv4->module->getsockopt(ipv4, level, option, value,
+				_length);
+		}
+	}
+
 	if (level == IPPROTO_IPV6) {
 		// TODO: support more of these options
 
@@ -1505,10 +1570,8 @@ ipv6_getsockopt(net_protocol* _protocol, int level, int option, void* value,
 		}
 		if (option == IPV6_UNICAST_HOPS)
 			return get_int_option(value, *_length, protocol->time_to_live);
-		if (option == IPV6_V6ONLY) {
-			int v6only = 1;
-			return get_int_option(value, *_length, v6only);
-		}
+		if (option == IPV6_V6ONLY)
+			return get_int_option(value, *_length, protocol->v6_only);
 		if (option == IPV6_RECVPKTINFO)
 			return get_int_option(value, *_length, protocol->receive_pktinfo);
 		if (option == IPV6_RECVHOPLIMIT)
@@ -1539,6 +1602,14 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 	const void* value, int length)
 {
 	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+
+	if (level == IPPROTO_IP) {
+		net_protocol* ipv4 = get_ipv4_protocol(protocol);
+		if (ipv4 != NULL) {
+			return ipv4->module->setsockopt(ipv4, level, option, value,
+				length);
+		}
+	}
 
 	if (level == IPPROTO_IPV6) {
 		// TODO: support more of these options
@@ -1581,11 +1652,21 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 		if (option == IPV6_UNICAST_HOPS)
 			return set_int_option(protocol->time_to_live, value, length);
 		if (option == IPV6_V6ONLY) {
-			int v6only;
-			status_t status = set_int_option(v6only, value, length);
-			if (status == B_OK && v6only == 0)
-				status = B_BAD_VALUE;
-			return status;
+			int v6Only;
+			status_t status = set_int_option(v6Only, value, length);
+			if (status != B_OK || (v6Only != 0) == protocol->v6_only)
+				return status;
+
+			// RFC 3493, section 5.3: restricts the socket to IPv6 or not.
+			// Binding depends on it, so it cannot be changed afterwards.
+			// TODO: support IPv4 on other types of sockets, too
+			if ((protocol->socket->type != SOCK_STREAM
+					&& protocol->socket->protocol != IPPROTO_UDP)
+				|| protocol->socket->address.ss_len != 0)
+				return B_BAD_VALUE;
+
+			protocol->v6_only = v6Only != 0;
+			return B_OK;
 		}
 		if (option == IPV6_RECVPKTINFO)
 			return set_int_option(protocol->receive_pktinfo, value, length);
@@ -1635,6 +1716,11 @@ ipv6_setsockopt(net_protocol* _protocol, int level, int option,
 status_t
 ipv6_bind(net_protocol* protocol, const sockaddr* _address)
 {
+	if (_address->sa_family == AF_INET) {
+		net_protocol* ipv4 = get_ipv4_protocol((ipv6_protocol*)protocol);
+		if (ipv4 != NULL)
+			return ipv4->module->bind(ipv4, _address);
+	}
 	if (_address->sa_family != AF_INET6)
 		return EAFNOSUPPORT;
 
@@ -1709,6 +1795,13 @@ ipv6_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		return B_BAD_VALUE;
 
 	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
+	if (protocol != NULL && buffer->destination->sa_family == AF_INET) {
+		net_protocol* ipv4 = get_ipv4_protocol(protocol);
+		if (ipv4 == NULL)
+			return ENETUNREACH;
+		return ipv4->module->send_routed_data(ipv4, route, buffer);
+	}
+
 	net_interface* interface = route->interface_address->interface;
 	uint8 protocolNumber;
 	if (protocol != NULL && protocol->socket != NULL)
@@ -1944,6 +2037,11 @@ ipv6_get_domain(net_protocol* protocol)
 size_t
 ipv6_get_mtu(net_protocol* protocol, const struct sockaddr* address)
 {
+	if (protocol != NULL && address->sa_family == AF_INET) {
+		net_protocol* ipv4 = get_ipv4_protocol((ipv6_protocol*)protocol);
+		return ipv4 != NULL ? ipv4->module->get_mtu(ipv4, address) : 0;
+	}
+
 	net_route* route = sDatalinkModule->get_route(sDomain, address);
 	if (route == NULL)
 		return 0;
@@ -2174,7 +2272,20 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 	ipv6_protocol* protocol = (ipv6_protocol*)_protocol;
 	ssize_t bytesWritten = 0;
 
-	if (protocol->receive_hoplimit != 0) {
+	const bool isIPv4 = buffer->destination->sa_family == AF_INET;
+	if (isIPv4) {
+		net_protocol* ipv4 = get_ipv4_protocol(protocol);
+		if (ipv4 == NULL)
+			return 0;
+
+		bytesWritten = ipv4->module->process_ancillary_data_no_container(ipv4,
+			buffer, msgControl, msgControlLen);
+		if (bytesWritten < 0)
+			return bytesWritten;
+		msgControlLen -= bytesWritten;
+	}
+
+	if (protocol->receive_hoplimit != 0 && !isIPv4) {
 		TRACE("receive_hoplimit");
 
 		if (msgControlLen < CMSG_SPACE(sizeof(int)))
@@ -2217,9 +2328,18 @@ ipv6_process_ancillary_data_no_container(net_protocol* _protocol,
 		messageHeader->cmsg_type = IPV6_PKTINFO;
 
 		struct in6_pktinfo pi;
-		memcpy(&pi.ipi6_addr,
-			&((struct sockaddr_in6*)buffer->destination)->sin6_addr,
-			sizeof(struct in6_addr));
+		if (isIPv4) {
+			// a mapped address (::ffff:a.b.c.d)
+			memset(&pi.ipi6_addr, 0, 10);
+			memset((uint8*)&pi.ipi6_addr + 10, 0xff, 2);
+			memcpy((uint8*)&pi.ipi6_addr + 12,
+				&((struct sockaddr_in*)buffer->destination)->sin_addr,
+				sizeof(struct in_addr));
+		} else {
+			memcpy(&pi.ipi6_addr,
+				&((struct sockaddr_in6*)buffer->destination)->sin6_addr,
+				sizeof(struct in6_addr));
+		}
 		if (buffer->interface_address != NULL
 			&& buffer->interface_address->interface != NULL)
 			pi.ipi6_ifindex = buffer->interface_address->interface->index;

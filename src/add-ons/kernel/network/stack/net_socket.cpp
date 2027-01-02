@@ -16,6 +16,7 @@
 #include <sys/sockio.h>
 #include <sys/time.h>
 
+#include <netinet/in.h>
 #include <new>
 
 #include <Drivers.h>
@@ -215,6 +216,92 @@ clamp_socket_buffer_size(int32 size)
 	if (size > kMaxSocketBufferSize)
 		return kMaxSocketBufferSize;
 	return size;
+}
+
+
+int socket_getsockopt(net_socket* socket, int level, int option, void* value,
+	int* _length);
+
+
+/*	An IPv6 socket without IPV6_V6ONLY can also use IPv4. Programs then see the
+	IPv4 addresses as mapped IPv6 addresses (::ffff:a.b.c.d, RFC 3493 section
+	3.7), while the protocols only get to see the IPv4 address itself. */
+
+
+static const uint8 kMappedPrefix[12]
+	= {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+
+
+static bool
+is_ipv4_on_ipv6(net_socket* socket, const sockaddr_storage& address)
+{
+	return socket->family == AF_INET6 && address.ss_len != 0
+		&& address.ss_family == AF_INET;
+}
+
+
+/*!	If the program may use IPv4 on the IPv6 \a socket, and \a address is a
+	mapped address, lets it point to \a ipv4Address with the actual address.
+*/
+static status_t
+translate_mapped_address(net_socket* socket, const sockaddr*& address,
+	socklen_t length, sockaddr_in& ipv4Address)
+{
+	if (socket->family != AF_INET6)
+		return B_OK;
+	if (address->sa_family == AF_INET)
+		return EAFNOSUPPORT;
+
+	const sockaddr_in6* mapped = (const sockaddr_in6*)address;
+	if (address->sa_family != AF_INET6 || length < sizeof(sockaddr_in6)
+		|| memcmp(&mapped->sin6_addr, kMappedPrefix, sizeof(kMappedPrefix))
+			!= 0) {
+		return B_OK;
+	}
+
+	int v6Only;
+	int optionLength = sizeof(v6Only);
+	if (socket_getsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only,
+			&optionLength) != B_OK || v6Only != 0) {
+		return B_OK;
+	}
+
+	memset(&ipv4Address, 0, sizeof(ipv4Address));
+	ipv4Address.sin_len = sizeof(ipv4Address);
+	ipv4Address.sin_family = AF_INET;
+	ipv4Address.sin_port = mapped->sin6_port;
+	memcpy(&ipv4Address.sin_addr,
+		(const uint8*)&mapped->sin6_addr + sizeof(kMappedPrefix),
+		sizeof(ipv4Address.sin_addr));
+	address = (const sockaddr*)&ipv4Address;
+	return B_OK;
+}
+
+
+/*!	Copies an address of the \a socket for the program, as much as fits. */
+static void
+copy_socket_address(net_socket* socket, const sockaddr_storage& from,
+	sockaddr* to, socklen_t* _length)
+{
+	sockaddr_in6 mapped;
+	const void* source = &from;
+	socklen_t length = min_c(from.ss_len, sizeof(sockaddr_storage));
+
+	if (is_ipv4_on_ipv6(socket, from)) {
+		const sockaddr_in& ipv4Address = (const sockaddr_in&)from;
+		memset(&mapped, 0, sizeof(mapped));
+		mapped.sin6_len = sizeof(mapped);
+		mapped.sin6_family = AF_INET6;
+		mapped.sin6_port = ipv4Address.sin_port;
+		memcpy(&mapped.sin6_addr, kMappedPrefix, sizeof(kMappedPrefix));
+		memcpy((uint8*)&mapped.sin6_addr + sizeof(kMappedPrefix),
+			&ipv4Address.sin_addr, sizeof(ipv4Address.sin_addr));
+		source = &mapped;
+		length = sizeof(mapped);
+	}
+
+	memcpy(to, source, min_c(*_length, length));
+	*_length = length;
 }
 
 
@@ -695,7 +782,8 @@ socket_get_next_stat(uint32* _cookie, int family, struct net_stat* stat)
 
 	*_cookie = count + 1;
 
-	stat->family = socket->family;
+	stat->family = is_ipv4_on_ipv6(socket, socket->address)
+		? AF_INET : socket->family;
 	stat->type = socket->type;
 	stat->protocol = socket->protocol;
 	stat->owner = socket->owner;
@@ -1082,9 +1170,8 @@ socket_accept(net_socket* socket, struct sockaddr* address,
 		return status;
 
 	if (address && *_addressLength > 0) {
-		memcpy(address, &accepted->peer, min_c(*_addressLength,
-			min_c(accepted->peer.ss_len, sizeof(sockaddr_storage))));
-		*_addressLength = accepted->peer.ss_len;
+		copy_socket_address(accepted, accepted->peer, address,
+			_addressLength);
 	}
 
 	*_acceptedSocket = accepted;
@@ -1096,7 +1183,7 @@ socket_accept(net_socket* socket, struct sockaddr* address,
 	bound.
 */
 static status_t
-bind_if_needed(net_socket* socket)
+bind_if_needed(net_socket* socket, int family)
 {
 	MutexLocker _(((net_socket_private*)socket)->bind_lock);
 
@@ -1106,7 +1193,7 @@ bind_if_needed(net_socket* socket)
 	sockaddr empty;
 	memset(&empty, 0, sizeof(sockaddr));
 	empty.sa_len = sizeof(sockaddr);
-	empty.sa_family = socket->family;
+	empty.sa_family = family;
 
 	return socket->first_info->bind(socket->first_protocol, &empty);
 }
@@ -1121,6 +1208,12 @@ socket_bind(net_socket* socket, const struct sockaddr* address,
 	if (socket->address.ss_len != 0)
 		return B_BAD_VALUE;
 
+	sockaddr_in ipv4Address;
+	status_t status = translate_mapped_address(socket, address, addressLength,
+		ipv4Address);
+	if (status != B_OK)
+		return status;
+
 	// The protocol sets the socket's address, and has it in its hash tables
 	// from then on. So the address must not be touched here.
 	return socket->first_info->bind(socket->first_protocol, address);
@@ -1134,7 +1227,16 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	if (address == NULL || addressLength == 0)
 		return ENETUNREACH;
 
-	status_t status = bind_if_needed(socket);
+	sockaddr_in ipv4Address;
+	status_t status = translate_mapped_address(socket, address, addressLength,
+		ipv4Address);
+	if (status != B_OK)
+		return status;
+
+	// a datagram socket can still switch to the other family later
+	const int family = address == (sockaddr*)&ipv4Address
+		&& socket->type == SOCK_STREAM ? AF_INET : socket->family;
+	status = bind_if_needed(socket, family);
 	if (status != B_OK)
 		return status;
 
@@ -1155,8 +1257,7 @@ socket_getpeername(net_socket* _socket, struct sockaddr* address,
 		return ENOTCONN;
 	}
 
-	memcpy(address, &socket->peer, min_c(*_addressLength, socket->peer.ss_len));
-	*_addressLength = socket->peer.ss_len;
+	copy_socket_address(socket, socket->peer, address, _addressLength);
 	return B_OK;
 }
 
@@ -1175,9 +1276,7 @@ socket_getsockname(net_socket* socket, struct sockaddr* address,
 		return B_OK;
 	}
 
-	memcpy(address, &socket->address, min_c(*_addressLength,
-		socket->address.ss_len));
-	*_addressLength = socket->address.ss_len;
+	copy_socket_address(socket, socket->address, address, _addressLength);
 	return B_OK;
 }
 
@@ -1404,8 +1503,10 @@ socket_receive(net_socket* socket, msghdr* header, void* data, size_t length,
 		}
 
 		if (header->msg_name != NULL) {
-			header->msg_namelen = min_c(nameLen, buffer->source->sa_len);
-			memcpy(header->msg_name, buffer->source, header->msg_namelen);
+			socklen_t length = nameLen;
+			copy_socket_address(socket, *(sockaddr_storage*)buffer->source,
+				(sockaddr*)header->msg_name, &length);
+			header->msg_namelen = min_c(nameLen, length);
 		}
 	}
 
@@ -1451,6 +1552,7 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 
 	const sockaddr* address = NULL;
 	socklen_t addressLength = 0;
+	sockaddr_in ipv4Address;
 	if (header != NULL) {
 		address = (const sockaddr*)header->msg_name;
 		addressLength = header->msg_namelen;
@@ -1483,6 +1585,13 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 		// socket is connected, we use that address
 		address = (struct sockaddr*)&socket->peer;
 		addressLength = socket->peer.ss_len;
+	} else if (address != NULL) {
+		status_t status = translate_mapped_address(socket, address,
+			addressLength, ipv4Address);
+		if (status != B_OK)
+			return status;
+		if (address == (sockaddr*)&ipv4Address)
+			addressLength = sizeof(ipv4Address);
 	}
 
 	if (address == NULL || addressLength == 0) {
@@ -1494,7 +1603,7 @@ socket_send(net_socket* socket, msghdr* header, const void* data, size_t length,
 	if (atomic && bytesLeft > socket->send.buffer_size)
 		return EMSGSIZE;
 
-	status_t status = bind_if_needed(socket);
+	status_t status = bind_if_needed(socket, socket->family);
 	if (status != B_OK)
 		return status;
 
@@ -1775,7 +1884,7 @@ socket_socketpair(int family, int type, int protocol, net_socket* sockets[2])
 
 	// bind one
 	if (error == B_OK)
-		error = bind_if_needed(sockets[0]);
+		error = bind_if_needed(sockets[0], sockets[0]->family);
 
 	// start listening
 	if (error == B_OK && (type == SOCK_STREAM || type == SOCK_SEQPACKET))
