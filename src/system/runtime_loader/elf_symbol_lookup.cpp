@@ -475,8 +475,9 @@ find_undefined_symbol_global(image_t* rootImage, image_t* image,
 	elf_sym* candidateSymbol = NULL;
 
 	// If the requesting image is linked symbolically, look up the symbol there
-	// first.
-	bool symbolic = (image->flags & RFLAG_SYMBOLIC) != 0;
+	// first. There is no image yet when a preloaded add-on calls dlsym() in a
+	// constructor, as the program is loaded later.
+	bool symbolic = image != NULL && (image->flags & RFLAG_SYMBOLIC) != 0;
 	if (symbolic) {
 		candidateSymbol = find_symbol(image, lookupInfo);
 		if (candidateSymbol != NULL) {
