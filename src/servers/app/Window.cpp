@@ -149,7 +149,8 @@ Window::Window(const BRect& frame, const char *name,
 	fHeldSince(0),
 	fHeldFrame(0),
 	fDeferredUpdate(kNoUpdateDeferred),
-	fUpdateFrame(0)
+	fUpdateFrame(0),
+	fUpdateUnsent(0)
 {
 	_InitWindowStack();
 
@@ -1077,7 +1078,7 @@ void
 Window::RedrawDirtyRegion()
 {
 	if (atomic_test_and_set(&fDeferredUpdate, kNoUpdateDeferred, kUpdateDue)
-			== kUpdateDue) {
+			== kUpdateDue || IsUpdateUnsent()) {
 		_SendUpdateMessage();
 	}
 
@@ -2214,19 +2215,30 @@ Window::_TransferToUpdateSession(BRegion* contentDirtyRegion)
 void
 Window::_SendUpdateMessage()
 {
-	if (!fUpdatesEnabled)
-		return;
+	// This is still set after an update that is followed by another one. If the
+	// message isn't sent now, nothing would ever send it otherwise.
+	fUpdateRequested = false;
+	fEffectiveDrawingRegionValid = false;
 
-	BMessage message(_UPDATE_);
-	if (ServerWindow()->SendMessageToClient(&message) != B_OK) {
-		// If sending the message failed, we'll just keep adding to the dirty
-		// region until sending was successful.
-		// TODO: we might want to automatically resend this message in this case
+	if (!fUpdatesEnabled) {
+		// EnableUpdateRequests() will send it
+		atomic_set(&fUpdateUnsent, 0);
 		return;
 	}
 
-	fUpdateRequested = true;
-	fEffectiveDrawingRegionValid = false;
+	BMessage message(_UPDATE_);
+	status_t status = ServerWindow()->SendMessageToClient(&message);
+	if (status == B_OK || status == B_BAD_PORT_ID) {
+		atomic_set(&fUpdateUnsent, 0);
+		fUpdateRequested = status == B_OK;
+		return;
+	}
+
+	// We'll just keep adding to the dirty region until sending was successful.
+	// The window thread tries again, but we may be in another one, and have to
+	// wake it up the first time.
+	if (atomic_get_and_set(&fUpdateUnsent, 1) == 0)
+		ServerWindow()->RequestRedraw();
 }
 
 
