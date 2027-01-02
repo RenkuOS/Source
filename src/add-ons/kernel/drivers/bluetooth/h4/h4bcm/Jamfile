@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers bluetooth h4 h4bcm ;
+
+UsePrivateHeaders net kernel bluetooth drivers ;
+UsePrivateKernelHeaders ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include
+	platform ;
+
+KernelAddon h4bcm :
+	mini_uart.cpp
+	;
