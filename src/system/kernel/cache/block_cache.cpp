@@ -16,6 +16,7 @@
 #include <fs_cache.h>
 
 #include <condition_variable.h>
+#include <heap.h>
 #include <lock.h>
 #include <low_resource_manager.h>
 #include <slab/Slab.h>
@@ -170,6 +171,24 @@ cache_notification::operator delete(void* block)
 }
 
 
+/*!	Allocates the hash tables without waiting for memory when they are resized,
+	which happens with the cache's lock write locked. The low memory handler can
+	shrink the block table, and must not wait for the memory it is there to free.
+	A failed resize only leaves the table at its old size.
+*/
+struct BlockCacheTableAllocator {
+	void* Allocate(size_t size) const
+	{
+		return malloc_etc(size, HEAP_DONT_WAIT_FOR_MEMORY);
+	}
+
+	void Free(void* memory) const
+	{
+		free(memory);
+	}
+};
+
+
 struct BlockHash {
 	typedef off_t			KeyType;
 	typedef	cached_block	ValueType;
@@ -195,7 +214,8 @@ struct BlockHash {
 	}
 };
 
-typedef BOpenHashTable<BlockHash> BlockTable;
+typedef BOpenHashTable<BlockHash, true, false, BlockCacheTableAllocator>
+	BlockTable;
 
 
 struct TransactionHash {
@@ -212,7 +232,8 @@ struct TransactionHash {
 	ValueType*& GetLink(ValueType* value) const;
 };
 
-typedef BOpenHashTable<TransactionHash> TransactionTable;
+typedef BOpenHashTable<TransactionHash, true, false, BlockCacheTableAllocator>
+	TransactionTable;
 
 
 struct block_cache : DoublyLinkedListLinkImpl<block_cache> {
@@ -1696,6 +1717,23 @@ block_cache::~block_cache()
 }
 
 
+/*!	Gives the empty \a table its first \a slotCount slots. Unlike a later
+	resize, this may wait for memory: nobody else uses the cache yet.
+*/
+template<typename Table>
+static status_t
+init_hash_table(Table& table, size_t slotCount)
+{
+	const size_t size = slotCount * sizeof(void*);
+	void* slots = malloc(size);
+	if (slots == NULL)
+		return B_NO_MEMORY;
+
+	table.Resize(slots, size, true);
+	return B_OK;
+}
+
+
 status_t
 block_cache::Init()
 {
@@ -1711,10 +1749,10 @@ block_cache::Init()
 	if (buffer_cache == NULL)
 		return B_NO_MEMORY;
 
-	if (hash.Init(1024) != B_OK)
+	if (init_hash_table(hash, 1024) != B_OK)
 		return B_NO_MEMORY;
 
-	if (transaction_hash.Init(16) != B_OK)
+	if (init_hash_table(transaction_hash, 16) != B_OK)
 		return B_NO_MEMORY;
 
 	return register_low_resource_handler(&_LowMemoryHandler, this,
