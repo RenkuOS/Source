@@ -101,6 +101,10 @@ struct window_transform_spec {
 status_t set_window_transforms(const window_transform_spec* specs,
 	int32 count, uint32 durationMs = 0);
 
+// RenkuOS: Mission Control & Window Snapping window actions by server token.
+status_t set_window_workspaces(int32 windowToken, uint32 workspaces);
+status_t snap_window(int32 windowToken, BRect outerFrame);
+
 }	// namespace BPrivate
 
 

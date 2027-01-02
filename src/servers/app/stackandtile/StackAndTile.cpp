@@ -522,6 +522,19 @@ StackAndTile::GetDecoratorSettings(Window* window, BMessage& settings)
 }
 
 
+bool
+StackAndTile::IsTiledWindow(Window* window)
+{
+	SATWindow* satWindow = GetSATWindow(window);
+	SATGroup* group = satWindow != NULL ? satWindow->GetGroup() : NULL;
+	if (group == NULL)
+		return false;
+	WindowStack* stack = window->GetWindowStack();
+	int32 stackCount = stack != NULL ? stack->CountWindows() : 1;
+	return group->CountItems() > stackCount;
+}
+
+
 SATWindow*
 StackAndTile::GetSATWindow(Window* window)
 {
