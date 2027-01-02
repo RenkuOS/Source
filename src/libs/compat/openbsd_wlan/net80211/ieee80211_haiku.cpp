@@ -90,7 +90,7 @@ uninit_wlan_stack(void)
 
 
 static void
-ieee80211_init()
+ieee80211_init(void*)
 {
 }
 
@@ -582,7 +582,7 @@ wlan_control(void* cookie, uint32 op, void* arg, size_t length)
 void
 ieee80211_rtm_80211info_task(void* arg)
 {
-	struct ieee80211com *ic = arg;
+	struct ieee80211com *ic = (struct ieee80211com *)arg;
 	struct ifnet *ifp = &ic->ic_if;
 
 	if (sNotificationModule != NULL) {

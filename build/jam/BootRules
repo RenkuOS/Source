@@ -229,12 +229,19 @@ rule BuildMBR binary : source
 	SEARCH on $(source) = $(SUBDIR) ;
 	MakeLocateDebug $(binary) ;
 	Depends $(binary) : $(source) ;
+
+	local arch = $(HAIKU_PACKAGING_ARCH) ;
+	if $(HAIKU_CC_IS_CLANG_$(arch)) = 1
+			&& ! [ Match "(lld)$" : $(HAIKU_LD_$(arch)) ] {
+		# unlike gcc, clang's driver does not pick GNU ld's 32-bit emulation
+		MBRFLAGS on $(binary) += -Wl,-m,elf_i386_haiku ;
+	}
 }
 
 actions BuildMBR
 {
 	$(RM) $(1)
-	$(HAIKU_CC_$(HAIKU_PACKAGING_ARCH)) $(HAIKU_LINKFLAGS_$(HAIKU_PACKAGING_ARCH)) \
+	$(HAIKU_LINK_$(HAIKU_PACKAGING_ARCH)) $(HAIKU_LINKFLAGS_$(HAIKU_PACKAGING_ARCH)) \
 		$(2) -o $(1) $(MBRFLAGS) -nostdlib -m32 -Wl,--oformat,binary -Wl,-z,notext \
 		-Xlinker -S -Xlinker -N -Xlinker --entry=start -Xlinker -Ttext=0x600
 }

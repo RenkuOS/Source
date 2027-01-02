@@ -341,10 +341,13 @@ rule CreateAsmStructOffsetsHeader header : source : architecture
 	CreateAsmStructOffsetsHeader1 $(header) : $(source) ;
 }
 
+# Clang's assembly printer rewrites the "#define" comment line to the
+# target's comment string ("//" on arm64), so accept that spelling too.
 actions CreateAsmStructOffsetsHeader1
 {
  	$(C++) -S "$(2)" $(C++FLAGS) $(CCDEFS) $(CCHDRS) -o - \
-		| $(SED) 's/@define/#define/g' | grep "#define" \
+		| $(SED) -e 's/@define/#define/g' -e 's,//define,#define,g' \
+		| grep "#define" \
 		| $(SED) -e 's/[\$\#]\([0-9]\)/\1/' > "$(1)"
 	grep -q "#define" "$(1)"
 }

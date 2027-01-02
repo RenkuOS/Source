@@ -71,7 +71,7 @@
 #	define ASSERT_UNREACHABLE()				__builtin_unreachable()
 #endif
 
-#if __GNUC__ >= 5 && !defined(__cplusplus)
+#if (__GNUC__ >= 5 || defined(__clang__)) && !defined(__cplusplus)
 #	define STATIC_ASSERT(x) _Static_assert(x, "static assert failed!")
 #elif defined(__cplusplus) && __cplusplus >= 201103L
 #	define STATIC_ASSERT(x) static_assert(x, "static assert failed!")
