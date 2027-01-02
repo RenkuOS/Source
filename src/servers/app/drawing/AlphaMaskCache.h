@@ -5,11 +5,13 @@
 #ifndef ALPHA_MASK_CACHE_H
 #define ALPHA_MASK_CACHE_H
 
+#include <map>
 #include <set>
 
 #include "ShapePrivate.h"
 #include <Locker.h>
 #include <kernel/OS.h>
+#include <util/DoublyLinkedList.h>
 
 
 class AlphaMask;
@@ -33,23 +35,28 @@ public:
 									AlphaMask* previousMask,
 									bool inverse);
 
+			void				Remove(AlphaMask* mask);
+
 			void				Clear();
 
 private:
-			size_t				_FindUncachedPreviousMasks(AlphaMask* mask,
+			void				_MarkUsed(ShapeAlphaMask* mask);
+			void				_RemoveMask(ShapeAlphaMask* mask);
+			void				_ReferencePreviousMasks(AlphaMask* mask,
 									bool reference);
+			void				_UpdateByteCount(AlphaMask* mask);
 			void				_PrintAndResetStatistics();
 
 private:
 	struct ShapeMaskElement {
 		ShapeMaskElement(const shape_data* shape,
-			ShapeAlphaMask* mask, AlphaMask* previousMask,
+			ShapeAlphaMask* mask, int64 previousContentNumber,
 			bool inverse)
 			:
 			fShape(shape),
 			fInverse(inverse),
 			fMask(mask),
-			fPreviousMask(previousMask)
+			fPreviousContentNumber(previousContentNumber)
 		{
 		}
 
@@ -57,8 +64,8 @@ private:
 		{
 			if (fInverse != other.fInverse)
 				return fInverse < other.fInverse;
-			if (fPreviousMask != other.fPreviousMask)
-				return fPreviousMask < other.fPreviousMask;
+			if (fPreviousContentNumber != other.fPreviousContentNumber)
+				return fPreviousContentNumber < other.fPreviousContentNumber;
 
 			// compare shapes
 			if (fShape->ptCount != other.fShape->ptCount)
@@ -81,18 +88,26 @@ private:
 		const shape_data*	fShape;
 		bool				fInverse;
 		ShapeAlphaMask*		fMask;
-		AlphaMask*			fPreviousMask;
+		int64				fPreviousContentNumber;
 	};
 
 private:
 	typedef std::set<ShapeMaskElement> ShapeMaskSet;
+	typedef DoublyLinkedList<ShapeAlphaMask> ShapeMaskList;
+	typedef std::map<int64, int32> ContentCountMap;
 
 	static	AlphaMaskCache		sDefaultInstance;
 
 			BLocker				fLock;
 
 			size_t				fCurrentCacheBytes;
+			ContentCountMap		fCountedContents;
+									// number of masks that are counted
+									// for each content, as they share it
 			ShapeMaskSet		fShapeMasks;
+			ShapeMaskList		fMasksByUse;
+									// the same masks, the one that was
+									// used longest ago is the first
 
 			// Statistics counters
 			uint32				fTooLargeMaskCount;
