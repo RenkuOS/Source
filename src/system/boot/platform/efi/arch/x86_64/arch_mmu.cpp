@@ -20,6 +20,7 @@
 
 #include "mmu.h"
 #include "efi_platform.h"
+#include "../../../../../kernel/arch/x86/64/s3_context.h"
 
 
 //#define TRACE_MMU
@@ -80,7 +81,45 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 	addr_t addr = (addr_t)memory_map;
 	gKernelArgs.num_physical_memory_ranges = 0;
 
-	// First scan: Add all usable ranges
+	// First scan: Add all usable ranges and select a verified low-memory S3
+	// trampoline region from the UEFI memory map.
+	const uint64_t kLowMemLimit = 0x100000ULL;
+	S3PhysRange lowUsable[32];
+	S3PhysRange lowReserved[64];
+	size_t lowUsableCount = 0;
+	size_t lowReservedCount = 0;
+	bool lowReservedOverflow = (descriptor_size < sizeof(efi_memory_descriptor));
+	if (!lowReservedOverflow) {
+		for (size_t i = 0; i < memory_map_size / descriptor_size; ++i) {
+			efi_memory_descriptor *entry
+				= (efi_memory_descriptor *)(addr + i * descriptor_size);
+			uint64_t rawBase = entry->PhysicalStart;
+			if (entry->NumberOfPages == 0)
+				continue;
+			bool sizeOverflow
+				= entry->NumberOfPages > (UINT64_MAX - rawBase) / 4096;
+			if (sizeOverflow && entry->Type != EfiConventionalMemory)
+				lowReservedOverflow = true;
+			if (rawBase >= kLowMemLimit)
+				continue;
+			uint64_t maxPages = (kLowMemLimit - rawBase + 4095) / 4096;
+			uint64_t clampedEnd = (sizeOverflow || entry->NumberOfPages >= maxPages)
+				? kLowMemLimit : rawBase + entry->NumberOfPages * 4096;
+			if (entry->Type == EfiConventionalMemory) {
+				if (lowUsableCount < 32) {
+					lowUsable[lowUsableCount].start = rawBase;
+					lowUsable[lowUsableCount].end = clampedEnd;
+					lowUsableCount++;
+				}
+			} else if (lowReservedCount < 64) {
+				lowReserved[lowReservedCount].start = rawBase;
+				lowReserved[lowReservedCount].end = clampedEnd;
+				lowReservedCount++;
+			} else {
+				lowReservedOverflow = true;
+			}
+		}
+	}
 	for (size_t i = 0; i < memory_map_size / descriptor_size; ++i) {
 		efi_memory_descriptor *entry
 			= (efi_memory_descriptor *)(addr + i * descriptor_size);
@@ -154,6 +193,18 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 		gKernelArgs.num_physical_allocated_ranges);
 	sort_address_ranges(gKernelArgs.virtual_allocated_range,
 		gKernelArgs.num_virtual_allocated_ranges);
+
+	// Record a verified < 1 MiB S3 trampoline address for the kernel.
+	// Use kS3NoSafeTrampolinePhys (non-zero sentinel) when probing failed
+	// so the kernel fails closed instead of falling back to 0x80000.
+	if (lowReservedOverflow) {
+		gKernelArgs.arch_args.s3_trampoline_phys = kS3NoSafeTrampolinePhys;
+	} else {
+		uint64_t selected = s3_select_low_trampoline_phys(lowUsable,
+			lowUsableCount, lowReserved, lowReservedCount);
+		gKernelArgs.arch_args.s3_trampoline_phys
+			= selected != 0 ? (uint32_t)selected : kS3NoSafeTrampolinePhys;
+	}
 
 	// Switch EFI to virtual mode, using the kernel pmap.
 	kRuntimeServices->SetVirtualAddressMap(memory_map_size, descriptor_size,
