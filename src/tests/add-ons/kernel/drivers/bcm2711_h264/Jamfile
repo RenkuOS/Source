@@ -10,3 +10,11 @@ SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel drivers video
 SimpleTest mmal_protocol_test :
 	mmal_protocol_test.cpp
 ;
+
+# bcm2711_h264_decode: checksums of the pictures of an H.264 stream, on the
+# Raspberry Pi 4 itself
+UsePrivateHeaders drivers ;
+
+SimpleTest bcm2711_h264_decode :
+	bcm2711_h264_decode.cpp
+;
