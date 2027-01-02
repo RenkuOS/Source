@@ -34,7 +34,7 @@ public:
 
 			status_t			AddArea(area_id serverArea, area_id& _localArea,
 									uint8*& _base, size_t size,
-									bool readOnly = false);
+									bool readOnly);
 			void				RemoveArea(area_id serverArea);
 
 private:
