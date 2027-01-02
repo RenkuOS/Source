@@ -125,7 +125,8 @@ mem_read(void* cookie, off_t position, void* buffer, size_t* numBytes)
 		return EPERM;
 	}
 
-	area = mem_map_target(position, *numBytes, B_READ_AREA, &virtualAddress);
+	area = mem_map_target(position, *numBytes, B_KERNEL_READ_AREA,
+		&virtualAddress);
 	if (area < 0) {
 		*numBytes = 0;
 		return area;
@@ -152,7 +153,8 @@ mem_write(void* cookie, off_t position, const void* buffer, size_t* numBytes)
 		return EPERM;
 	}
 
-	area = mem_map_target(position, *numBytes, B_WRITE_AREA, &virtualAddress);
+	area = mem_map_target(position, *numBytes,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &virtualAddress);
 	if (area < 0) {
 		*numBytes = 0;
 		return area;
