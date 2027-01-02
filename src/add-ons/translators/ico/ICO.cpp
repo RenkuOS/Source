@@ -400,6 +400,10 @@ convert_bits_to_data(TranslatorBitmap &bitsHeader, uint8 *bitsData, ico_dir_entr
 	if (andRowData == NULL)
 		return B_NO_MEMORY;
 
+	// the rows may end with unused bits
+	memset(xorRowData, 0, xorRowBytes);
+	memset(andRowData, 0, andRowBytes);
+
 	int32 numColors = 1 << bitsPerPixel;
 
 	// write XOR data (the actual image data)
@@ -459,12 +463,8 @@ convert_bits_to_data(TranslatorBitmap &bitsHeader, uint8 *bitsData, ico_dir_entr
 			return B_IO_ERROR;
 	}
 
-	if (bitsPerPixel == 32) {
-		// the alpha channel has already been written with the image data
-		return B_OK;
-	}
-
 	// write AND data (the transparency bit)
+	// (the format wants it with an alpha channel, too)
 
 	for (uint32 row = entry.height; row-- > 0;) {
 		for (uint32 x = 0; x < entry.width; x++) {
@@ -740,14 +740,10 @@ ICO::convert_bits_to_ico(BMessage *settings, BPositionIO &source,
 	if (bitsPerPixel <= 8)
 		entry.color_count = numColors;
 
-	// When bits_per_pixel == 32, the data already contains the alpha channel
-
 	int32 xorRowBytes = get_bytes_per_row(width, bitsPerPixel);
-	int32 andRowBytes = 0;
-	if (bitsPerPixel != 32)
-		andRowBytes = get_bytes_per_row(width, 1);
+	int32 andRowBytes = get_bytes_per_row(width, 1);
 
-	entry.size = sizeof(ico_bitmap_header) + width * (xorRowBytes + andRowBytes);
+	entry.size = sizeof(ico_bitmap_header) + height * (xorRowBytes + andRowBytes);
 	if (bitsPerPixel <= 8)
 		entry.size += numColors * sizeof(rgba32_color);
 	entry.offset = sizeof(ico_header) + sizeof(ico_dir_entry);
@@ -757,7 +753,8 @@ ICO::convert_bits_to_ico(BMessage *settings, BPositionIO &source,
 	memset(&bitmapHeader, 0, sizeof(ico_bitmap_header));
 	bitmapHeader.size = sizeof(ico_bitmap_header);
 	bitmapHeader.width = width;
-	bitmapHeader.height = height + (bitsPerPixel == 32 ? 0 : height);
+	bitmapHeader.height = 2 * height;
+		// the XOR and the AND data
 	bitmapHeader.bits_per_pixel = bitsPerPixel;
 	bitmapHeader.planes = 1;
 	bitmapHeader.image_size = 0;
