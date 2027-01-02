@@ -225,6 +225,9 @@ protected:
 		// of the font (again) when the scale changes
 		float				fUnscaledFontSize;
 
+		// whether any of the previous states has a clipping region
+		bool				fPreviousHasClipping;
+
 		ObjectDeleter<DrawState>
 							fPreviousState;
 };

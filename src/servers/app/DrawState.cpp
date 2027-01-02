@@ -62,7 +62,8 @@ DrawState::DrawState()
 	fLineCapMode(B_BUTT_CAP),
 	fLineJoinMode(B_MITER_JOIN),
 	fMiterLimit(B_DEFAULT_MITER_LIMIT),
-	fFillRule(B_NONZERO)
+	fFillRule(B_NONZERO),
+	fPreviousHasClipping(false)
 {
 	fUnscaledFontSize = fFont.Size();
 }
@@ -109,6 +110,7 @@ DrawState::DrawState(const DrawState& other)
 	// font size is the current size of the font
 	// (which is from->fUnscaledFontSize * from->fCombinedScale)
 	fUnscaledFontSize(other.fUnscaledFontSize),
+	fPreviousHasClipping(false),
 	fPreviousState(NULL)
 {
 }
@@ -116,6 +118,14 @@ DrawState::DrawState(const DrawState& other)
 
 DrawState::~DrawState()
 {
+	// A client that forgets PopState() can pile up any number of states, so
+	// deleting them must not recurse.
+	DrawState* state = PopState();
+	while (state != NULL) {
+		DrawState* previous = state->PopState();
+		delete state;
+		state = previous;
+	}
 }
 
 
@@ -130,6 +140,7 @@ DrawState::PushState()
 		next->fScale = 1.0;
 		next->fTransform.Reset();
 		next->fPreviousState.SetTo(this);
+		next->fPreviousHasClipping = HasClipping();
 		next->SetAlphaMask(fAlphaMask);
 	}
 
@@ -420,11 +431,9 @@ DrawState::SetClippingRegion(const BRegion* region)
 bool
 DrawState::HasClipping() const
 {
-	if (fClippingRegion.IsSet())
-		return true;
-	if (fPreviousState.IsSet())
-		return fPreviousState->HasClipping();
-	return false;
+	// NOTE: the clipping of earlier states is never expected to change, only
+	// the topmost state ever changes
+	return fClippingRegion.IsSet() || fPreviousHasClipping;
 }
 
 
@@ -438,22 +447,24 @@ DrawState::HasAdditionalClipping() const
 bool
 DrawState::GetCombinedClippingRegion(BRegion* region) const
 {
-	if (fClippingRegion.IsSet()) {
-		BRegion localTransformedClipping(*fClippingRegion.Get());
+	bool hasClipping = false;
+	for (const DrawState* state = this; state != NULL && state->HasClipping();
+			state = state->PreviousState()) {
+		if (!state->fClippingRegion.IsSet())
+			continue;
+
+		BRegion localTransformedClipping(*state->fClippingRegion.Get());
 		SimpleTransform penTransform;
-		Transform(penTransform);
+		state->Transform(penTransform);
 		penTransform.Apply(&localTransformedClipping);
-		if (fPreviousState.IsSet()
-			&& fPreviousState->GetCombinedClippingRegion(region)) {
-			localTransformedClipping.IntersectWith(region);
-		}
-		*region = localTransformedClipping;
-		return true;
-	} else {
-		if (fPreviousState.IsSet())
-			return fPreviousState->GetCombinedClippingRegion(region);
+
+		if (hasClipping)
+			region->IntersectWith(&localTransformedClipping);
+		else
+			*region = localTransformedClipping;
+		hasClipping = true;
 	}
-	return false;
+	return hasClipping;
 }
 
 
