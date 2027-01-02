@@ -13,7 +13,6 @@
 #include <string.h>
 
 #include <Catalog.h>
-#include <CheckBox.h>
 #include <LayoutBuilder.h>
 #include <MenuField.h>
 #include <MenuItem.h>
@@ -32,12 +31,9 @@
 #define B_TRANSLATION_CONTEXT "ConfigView"
 
 
-static const uint32 kMsgLossless = 'losl';
 static const uint32 kMsgPixelFormat = 'pfmt';
 static const uint32 kMsgQuality	= 'qlty';
 static const uint32 kMsgSpeed = 'sped';
-static const uint32 kMsgTilesHorizontal = 'tilh';
-static const uint32 kMsgTilesVertical = 'tilv';
 
 
 ConfigView::ConfigView(TranslatorSettings* settings)
@@ -76,13 +72,6 @@ ConfigView::ConfigView(TranslatorSettings* settings)
 
 	// output parameters
 
-	fLosslessCheckBox = new BCheckBox("lossless",
-		B_TRANSLATE("Lossless"), new BMessage(kMsgLossless));
-	bool lossless;
-	fSettings->SetGetBool(AVIF_SETTING_LOSSLESS, &lossless);
-	if (lossless)
-		fLosslessCheckBox->SetValue(B_CONTROL_ON);
-
 	fPixelFormatMenu = new BPopUpMenu(B_TRANSLATE("Pixel format"));
 
 	static const avifPixelFormat pixelFormats[4] = {
@@ -106,13 +95,12 @@ ConfigView::ConfigView(TranslatorSettings* settings)
 		fPixelFormatMenu);
 
 	fQualitySlider = new BSlider("quality", B_TRANSLATE("Output quality:"),
-		new BMessage(kMsgQuality), AVIF_QUANTIZER_BEST_QUALITY,
-		AVIF_QUANTIZER_WORST_QUALITY, B_HORIZONTAL, B_TRIANGLE_THUMB);
+		new BMessage(kMsgQuality), AVIF_QUALITY_WORST,
+		AVIF_QUALITY_BEST, B_HORIZONTAL, B_TRIANGLE_THUMB);
 	fQualitySlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
-	fQualitySlider->SetHashMarkCount(8);
-	fQualitySlider->SetLimitLabels(B_TRANSLATE("Best"), B_TRANSLATE("Worst"));
+	fQualitySlider->SetHashMarkCount(11);
+	fQualitySlider->SetLimitLabels(B_TRANSLATE("Low"), B_TRANSLATE("High"));
 	fQualitySlider->SetValue(fSettings->SetGetInt32(AVIF_SETTING_QUALITY));
-	fQualitySlider->SetEnabled(!lossless);
 
 	fSpeedSlider = new BSlider("speed", B_TRANSLATE("Compression speed:"),
 		new BMessage(kMsgSpeed), AVIF_SPEED_SLOWEST,
@@ -123,24 +111,6 @@ ConfigView::ConfigView(TranslatorSettings* settings)
 		B_TRANSLATE("Faster but worse quality"));
 	fSpeedSlider->SetValue(fSettings->SetGetInt32(AVIF_SETTING_SPEED));
 
-	fHTilesSlider = new BSlider("htiles", B_TRANSLATE("Horizontal tiles:"),
-		new BMessage(kMsgTilesHorizontal), 1, 6, B_HORIZONTAL, B_TRIANGLE_THUMB);
-	fHTilesSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
-	fHTilesSlider->SetHashMarkCount(6);
-	fHTilesSlider->SetLimitLabels(B_TRANSLATE("1"),
-		B_TRANSLATE("2⁶"));
-	fHTilesSlider->SetValue(
-		fSettings->SetGetInt32(AVIF_SETTING_TILES_HORIZONTAL));
-
-	fVTilesSlider = new BSlider("vtiles", B_TRANSLATE("Vertical tiles:"),
-		new BMessage(kMsgTilesVertical), 1, 6, B_HORIZONTAL, B_TRIANGLE_THUMB);
-	fVTilesSlider->SetHashMarks(B_HASH_MARKS_BOTTOM);
-	fVTilesSlider->SetHashMarkCount(6);
-	fVTilesSlider->SetLimitLabels(B_TRANSLATE("1"),
-		B_TRANSLATE("2⁶"));
-	fVTilesSlider->SetValue(
-		fSettings->SetGetInt32(AVIF_SETTING_TILES_VERTICAL));
-
 	// Build the layout
 	BLayoutBuilder::Group<>(this, B_VERTICAL, 0)
 		.SetInsets(B_USE_DEFAULT_SPACING)
@@ -148,7 +118,6 @@ ConfigView::ConfigView(TranslatorSettings* settings)
 		.Add(version)
 		.Add(copyrightView)
 		.AddGlue()
-		.Add(fLosslessCheckBox)
 		.AddGrid(B_USE_DEFAULT_SPACING, B_USE_SMALL_SPACING)
 		        .Add(pixelFormatField->CreateLabelLayoutItem(), 0, 0)
 			.AddGroup(B_HORIZONTAL, 0.0f, 1, 0)
@@ -158,8 +127,6 @@ ConfigView::ConfigView(TranslatorSettings* settings)
 			.End()
 		.Add(fQualitySlider)
 		.Add(fSpeedSlider)
-		.Add(fHTilesSlider)
-		.Add(fVTilesSlider)
 		.AddGlue()
 		.Add(copyright2View)
 		.Add(copyright3View);
@@ -177,10 +144,9 @@ ConfigView::AttachedToWindow()
 {
 	BGroupView::AttachedToWindow();
 
+	fPixelFormatMenu->SetTargetForItems(this);
 	fQualitySlider->SetTarget(this);
 	fSpeedSlider->SetTarget(this);
-	fHTilesSlider->SetTarget(this);
-	fVTilesSlider->SetTarget(this);
 
 	if (Parent() == NULL && Window()->GetLayout() == NULL) {
 		Window()->SetLayout(new BGroupLayout(B_VERTICAL));
@@ -193,50 +159,25 @@ ConfigView::AttachedToWindow()
 void
 ConfigView::MessageReceived(BMessage* message)
 {
-	struct {
-		const char*		name;
-		uint32			what;
-		TranSettingType	type;
-	} maps[] = {
-		{ AVIF_SETTING_LOSSLESS, kMsgLossless, TRAN_SETTING_BOOL },
-		{ AVIF_SETTING_PIXEL_FORMAT, kMsgPixelFormat,
-			TRAN_SETTING_INT32 },
-		{ AVIF_SETTING_QUALITY, kMsgQuality, TRAN_SETTING_INT32 },
-		{ AVIF_SETTING_SPEED, kMsgSpeed, TRAN_SETTING_INT32 },
-		{ AVIF_SETTING_TILES_HORIZONTAL, kMsgTilesHorizontal,
-			TRAN_SETTING_INT32 },
-		{ AVIF_SETTING_TILES_VERTICAL, kMsgTilesVertical,
-			TRAN_SETTING_INT32 },
-		{ NULL }
-	};
-
-	int i;
-	for (i = 0; maps[i].name != NULL; i++) {
-		if (maps[i].what == message->what)
+	const char* name = NULL;
+	switch (message->what) {
+		case kMsgPixelFormat:
+			name = AVIF_SETTING_PIXEL_FORMAT;
+			break;
+		case kMsgQuality:
+			name = AVIF_SETTING_QUALITY;
+			break;
+		case kMsgSpeed:
+			name = AVIF_SETTING_SPEED;
 			break;
 	}
 
-	if (maps[i].name == NULL) {
+	int32 value;
+	if (name == NULL || (message->FindInt32("value", &value) != B_OK
+			&& message->FindInt32("be:value", &value) != B_OK)) {
 		BGroupView::MessageReceived(message);
 		return;
 	}
-
-	int32 value;
-	if (message->FindInt32("value", &value) == B_OK
-		|| message->FindInt32("be:value", &value) == B_OK) {
-		switch(maps[i].type) {
-			case TRAN_SETTING_BOOL:
-			{
-				bool boolValue = value;
-				fSettings->SetGetBool(maps[i].name, &boolValue);
-				if (maps[i].what == kMsgLossless)
-					fSpeedSlider->SetEnabled(!boolValue);
-				break;
-			}
-			case TRAN_SETTING_INT32:
-				fSettings->SetGetInt32(maps[i].name, &value);
-				break;
-		}
-		fSettings->SaveSettings();
-	}
+	fSettings->SetGetInt32(name, &value);
+	fSettings->SaveSettings();
 }

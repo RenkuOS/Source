@@ -11,7 +11,6 @@
 
 #include <GroupView.h>
 
-class BCheckBox;
 class BPopUpMenu;
 class BSlider;
 class TranslatorSettings;
@@ -27,11 +26,8 @@ public:
 private:
 	TranslatorSettings*	fSettings;
 	BPopUpMenu*			fPixelFormatMenu;
-	BCheckBox*			fLosslessCheckBox;
 	BSlider*			fQualitySlider;
 	BSlider*			fSpeedSlider;
-	BSlider*			fHTilesSlider;
-	BSlider*			fVTilesSlider;
 };
 
 
