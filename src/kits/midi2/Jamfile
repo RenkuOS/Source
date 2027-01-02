@@ -5,6 +5,7 @@ UsePrivateHeaders midi ;
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libmidi2.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libmidi2.so ] :
 			MidiConsumer.cpp
 			MidiEndpoint.cpp

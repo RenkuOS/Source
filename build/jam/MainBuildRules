@@ -581,6 +581,26 @@ rule SetVersionScript target : versionScript
 	Depends $(target) : $(versionScript) ;
 }
 
+rule BindFunctionsLocally target
+{
+	# BindFunctionsLocally <target>
+	#
+	# Links the shared library <target> with -Bsymbolic-functions: references
+	# from inside the library to functions it defines itself (calls, function
+	# pointers, its own vtables' entries) are bound at link time instead of by
+	# a global symbol lookup in the runtime_loader at every program start. The
+	# library's functions can then no longer be interposed for its own calls
+	# (by the executable, LD_PRELOAD or a symbol patcher); data symbols,
+	# including vtables, stay interposable. Must be invoked in the
+	# architecture context of <target>.
+	# Not used with the legacy gcc2 toolchain.
+
+	if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) = 0 {
+		LINKFLAGS on $(target) = [ on $(target) return $(LINKFLAGS) ]
+			-Xlinker -Bsymbolic-functions ;
+	}
+}
+
 rule BuildPlatformObjects
 {
 	# Usage BuildPlatformObjects <sources> ;

@@ -18,6 +18,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		local libroot = [ MultiArchConditionalGristFiles libdebug.so
 			: : $(architecture) ] ;
 
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libdebug.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libdebug.so ] :
 			debug_support.cpp
 			DebugContext.cpp

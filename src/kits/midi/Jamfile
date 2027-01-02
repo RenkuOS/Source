@@ -20,6 +20,7 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 				[ BuildFeatureAttribute fluidlite : library ] ;
 		}
 
+		BindFunctionsLocally [ MultiArchDefaultGristFiles libmidi.so ] ;
 		SharedLibrary [ MultiArchDefaultGristFiles libmidi.so ] :
 			Midi.cpp
 			MidiGlue.cpp
