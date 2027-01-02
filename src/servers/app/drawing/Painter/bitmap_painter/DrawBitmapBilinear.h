@@ -320,10 +320,12 @@ struct BilinearDefault :
 				DrawMode::Blend(d, &t[0]);
 			}
 			// last column of pixels if necessary
-			if (xIndexMax < xIndexR && this->fSource->height() > 1) {
+			if (xIndexMax < xIndexR) {
 				const uint8* s = src
 					+ (size_t)this->fWeightsX[xIndexR].index * 4;
-				const uint8* sBottom = s + this->fSourceBytesPerRow;
+				const uint8* sBottom = s;
+				if (this->fSource->height() > 1)
+					sBottom += this->fSourceBytesPerRow;
 
 				uint32 t[4];
 				ColorType::InterpolateLastColumn(&t[0], s, sBottom, wTop,
@@ -526,9 +528,31 @@ struct BilinearSimd : DrawBitmapBilinearOptimized<BilinearSimd> {
 
 template<class ColorType, class DrawMode>
 struct DrawBitmapBilinear {
+	/*!	Keeps the weights of one axis from blending in the pixel behind
+		\a lastPixel, the last one of the source rect. There may be no such pixel.
+		Only the last pixel drawn (\a lastEntry) may have lastPixel at a weight of
+		255: the loops then don't access the next pixel, but for all others they
+		do. So those use lastPixel as the next pixel, at full weight.
+	*/
+	static void
+	ClampWeights(FilterInfo* weights, int32 count, int32 lastEntry,
+		int32 lastPixel)
+	{
+		for (int32 i = 0; i < count; i++) {
+			FilterInfo& info = weights[i];
+			if (info.index < lastPixel
+				|| (info.index == lastPixel && info.weight == 255
+					&& i == lastEntry)) {
+				continue;
+			}
+			info.index = lastPixel > 0 ? lastPixel - 1 : 0;
+			info.weight = lastPixel > 0 ? 0 : 255;
+		}
+	}
+
 	void
 	Draw(const Painter* painter, PainterAggInterface& aggInterface,
-		agg::rendering_buffer& bitmap, BPoint offset,
+		agg::rendering_buffer& bitmap, const BRect& sourceRect,
 		double scaleX, double scaleY, BRect destinationRect)
 	{
 		//bigtime_t now = system_time();
@@ -582,8 +606,8 @@ struct DrawBitmapBilinear {
 		// If only a part of the source bitmap is to be drawn with scale,
 		// the offset will be different from the destinationRect left top
 		// corner.
-		const int32 xBitmapShift = (int32)(destinationRect.left - offset.x);
-		const int32 yBitmapShift = (int32)(destinationRect.top - offset.y);
+		const int32 xBitmapShift = (int32)sourceRect.left;
+		const int32 yBitmapShift = (int32)sourceRect.top;
 
 		for (uint32 i = 0; i < dstWidth; i++) {
 			// fractional index into source
@@ -620,6 +644,18 @@ struct DrawBitmapBilinear {
 			// handle cropped source bitmap
 			filterData.fWeightsY[i].index += yBitmapShift;
 		}
+
+		// The index above is relative to the size of the whole bitmap. When
+		// scaling up only a part of it, it runs past the end of that part.
+		ClampWeights(filterData.fWeightsX, dstWidth,
+			(int32)destinationRect.right - (int32)destinationRect.left
+				- (int32)filterData.fIndexOffsetX,
+			(int32)ceilf(sourceRect.right));
+		ClampWeights(filterData.fWeightsY, dstHeight,
+			(int32)destinationRect.bottom - (int32)destinationRect.top
+				- (int32)filterData.fIndexOffsetY,
+			(int32)ceilf(sourceRect.bottom));
+
 		//printf("X: %d/%d ... %d/%d, %d/%d (%ld)\n",
 		//	xWeights[0].index, xWeights[0].weight,
 		//	xWeights[dstWidth - 2].index, xWeights[dstWidth - 2].weight,

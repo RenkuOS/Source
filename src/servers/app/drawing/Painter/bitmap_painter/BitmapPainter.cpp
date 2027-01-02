@@ -16,6 +16,7 @@
 #include <agg_span_image_filter_rgba.h>
 
 #include "DrawBitmapBilinear.h"
+#include "DrawBitmapBilinearComposite.h"
 #include "DrawBitmapGeneric.h"
 #include "DrawBitmapNearestNeighbor.h"
 #include "DrawBitmapNoScale.h"
@@ -179,7 +180,7 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 			if ((fOptions & B_FILTER_BITMAP_BILINEAR) != 0) {
 				DrawBitmapBilinear<ColorTypeRgb, DrawModeCopy> drawBilinear;
 				drawBilinear.Draw(fPainter, fPainter->fInternal,
-					fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect);
+					fBitmap, fSourceRect, fScaleX, fScaleY, fDestinationRect);
 			} else {
 				DrawBitmapNearestNeighborCopy::Draw(fPainter, fPainter->fInternal,
 					fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect);
@@ -194,7 +195,7 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 			&& (fOptions & B_FILTER_BITMAP_BILINEAR) != 0) {
 			DrawBitmapBilinear<ColorTypeRgba, DrawModeAlphaOverlay> drawBilinear;
 			drawBilinear.Draw(fPainter, fPainter->fInternal,
-				fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect);
+				fBitmap, fSourceRect, fScaleX, fScaleY, fDestinationRect);
 			return;
 		}
 	}
@@ -204,6 +205,24 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 			fOffset, fScaleX, fScaleY, fDestinationRect, fOptions);
 	} else {
 		// for all other cases (non-optimized drawing mode or scaled drawing)
+		// Attach only the source rect: the image accessor repeats the pixels at
+		// the edges of its buffer, so the filter can't blend in others.
+		const int32 left = (int32)fSourceRect.left;
+		const int32 top = (int32)fSourceRect.top;
+		fBitmap.attach(fBitmap.row_ptr(top) + left * 4,
+			(int32)ceilf(fSourceRect.right) - left + 1,
+			(int32)ceilf(fSourceRect.bottom) - top + 1, fBitmap.stride());
+		fOffset += BPoint(left, top);
+
+		if (fPainter->fDrawingMode == B_OP_ALPHA
+			&& fPainter->fAlphaSrcMode == B_PIXEL_ALPHA
+			&& fPainter->fAlphaFncMode == B_ALPHA_COMPOSITE
+			&& (fOptions & B_FILTER_BITMAP_BILINEAR) != 0
+			&& DrawBitmapBilinearComposite::Draw(fPainter, fPainter->fInternal,
+				fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect)) {
+			return;
+		}
+
 		DrawBitmapGeneric<Fill>::Draw(fPainter, fPainter->fInternal, fBitmap,
 			fOffset, fScaleX, fScaleY, fDestinationRect, fOptions);
 	}
@@ -263,6 +282,7 @@ Painter::BitmapPainter::_DetermineTransform(BRect sourceRect,
 		fScaleY = 1.0;
 	}
 
+	fSourceRect = sourceRect;
 	fOffset.x = fDestinationRect.left - sourceRect.left;
 	fOffset.y = fDestinationRect.top - sourceRect.top;
 
