@@ -2023,7 +2023,8 @@ Compositor::ReleaseWobble(Window* window)
 void
 Compositor::StartMinimizeLamp(Window* window, BPoint point)
 {
-	if (window->IsHidden() || !window->IsBufferReady())
+	// A window on another workspace may have kept its buffer for previews.
+	if (!window->IsVisible() || !window->IsBufferReady())
 		return;
 
 	const WindowBuffer& buffer = window->BufferInterface()->Buffer();
