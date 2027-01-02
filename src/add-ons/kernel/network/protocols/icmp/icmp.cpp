@@ -535,6 +535,10 @@ icmp_receive_data(net_buffer* buffer)
 
 			// There already is an ICMP header, and we'll reuse it
 			NetBufferHeaderReader<icmp_header> newHeader(reply);
+			if (newHeader.Status() < B_OK) {
+				gBufferModule->free(reply);
+				return newHeader.Status();
+			}
 
 			newHeader->type = ICMP_TYPE_ECHO_REPLY;
 			newHeader->code = 0;
@@ -675,6 +679,11 @@ icmp_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 	// Now prepare the ICMP header
 
 	NetBufferPrepend<icmp_header> icmpHeader(reply);
+	status_t status = icmpHeader.Status();
+	if (status != B_OK) {
+		gBufferModule->free(reply);
+		return status;
+	}
 	icmpHeader->type = icmpType;
 	icmpHeader->code = icmpCode;
 	icmpHeader->zero = 0;
@@ -703,7 +712,7 @@ icmp_error_reply(net_protocol* protocol, net_buffer* buffer, net_error error,
 	icmpHeader.Sync();
 
 	// Append IP header + 8 byte of the original datagram
-	status_t status = gBufferModule->append_restored_header(reply, buffer, 0,
+	status = gBufferModule->append_restored_header(reply, buffer, 0,
 		std::min(header.HeaderLength() + 8, (int)header.TotalLength()));
 	if (status == B_OK) {
 		net_domain* domain = get_domain(buffer);

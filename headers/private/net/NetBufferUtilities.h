@@ -69,6 +69,10 @@ public:
 
 protected:
 	NetBufferFieldReader()
+		:
+		fBuffer(NULL),
+		fStatus(B_NO_INIT),
+		fData(NULL)
 	{
 	}
 
