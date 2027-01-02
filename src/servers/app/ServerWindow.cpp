@@ -3819,13 +3819,6 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				break;
 			ObjectDeleter<BGradient> gradientDeleter(gradient);
 
-			// This might seem a bit weird, but under BeOS, the shapes
-			// are always offset by the current pen location
-			BPoint penLocation
-				= fCurrentView->CurrentState()->PenLocation();
-			for (int32 i = 0; i < ptCount; i++) {
-				ptList.Get()[i] += penLocation;
-			}
 			const bool fill = (code == AS_FILL_SHAPE_GRADIENT);
 			picture->WriteDrawShapeGradient(opCount, opList.Get(), ptCount, ptList.Get(), *gradient, fill);
 
@@ -4019,11 +4012,14 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
-			for (int32 i = 0; i < glyphCount; i++)
-				transform.Apply(&locations[i]);
 
+			// The picture gets view coordinates, only DrawStringDry() needs
+			// screen coordinates.
 			picture->WriteDrawString(string, stringLength, locations,
 				glyphCount);
+
+			for (int32 i = 0; i < glyphCount; i++)
+				transform.Apply(&locations[i]);
 
 			DrawingEngine* drawingEngine = fWindow->GetDrawingEngine();
 			if (drawingEngine->LockParallelAccess()) {
@@ -4107,22 +4103,22 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_VIEW_SET_CLIP_REGION:
 		{
-			int32 rectCount;
-			status_t status = link.Read<int32>(&rectCount);
-				// a negative count means no
-				// region for the current draw state,
-				// but an *empty* region is actually valid!
-				// even if it means no drawing is allowed
-
-			if (status < B_OK)
+			bool hasClipRegion;
+			if (link.Read<bool>(&hasClipRegion) != B_OK)
 				break;
 
-			if (rectCount >= 0) {
+			if (hasClipRegion) {
 				// we are supposed to set the clipping region
 				BRegion region;
-				if (rectCount > 0 && link.ReadRegion(&region) < B_OK)
+				if (link.ReadRegion(&region) < B_OK)
 					break;
-				picture->WriteSetClipping(region);
+
+				// An *empty* region is valid, no drawing is allowed then. But
+				// players take a clipping without rects for no clipping at all.
+				if (region.CountRects() > 0)
+					picture->WriteSetClipping(region);
+				else
+					picture->WriteClipToRect(BRect(), false);
 			} else {
 				// we are supposed to clear the clipping region
 				picture->WriteClearClipping();
