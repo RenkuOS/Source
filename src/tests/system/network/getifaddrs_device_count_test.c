@@ -166,6 +166,18 @@ main()
 	else
 		freeaddrinfo(info);
 
+	// A numeric IPv6 address must resolve even when the host has no
+	// off-link IPv6 connectivity: AI_ADDRCONFIG filters name resolution
+	// results, not addresses the user typed.
+	info = NULL;
+	error = getaddrinfo("::1", "9", &hints, &info);
+	errno = 0;
+	check(error == 0, "getaddrinfo(\"::1\", AI_ADDRCONFIG)");
+	if (error != 0)
+		printf("  %s\n", gai_strerror(error));
+	else
+		freeaddrinfo(info);
+
 	close(capture);
 
 	if (sFailures != 0) {
