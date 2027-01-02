@@ -126,7 +126,8 @@ public:
 			const Transformable& transform,
 			const BPoint& transformOffset,
 			BPoint* nextCharPos,
-			AGGTextRenderer& renderer)
+			AGGTextRenderer& renderer,
+			const Transformable* locationTransform = NULL)
 		:
 		fTransform(transform),
 		fTransformOffset(transformOffset),
@@ -135,6 +136,9 @@ public:
 		fVector(false),
 		fBounds(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN),
 		fNextCharPos(nextCharPos),
+		fLocationTransform(locationTransform),
+		fLocationOffsetX(0.0),
+		fLocationOffsetY(0.0),
 
 		fTransformedGlyph(transformedGlyph),
 		fTransformedContour(transformedContour),
@@ -158,6 +162,10 @@ public:
 
 	void Finish(double x, double y)
 	{
+		// this is the location of the last glyph plus its advance
+		x += fLocationOffsetX;
+		y += fLocationOffsetY;
+
 		if (fVector) {
 			if (fRenderer.fMaskedScanline != NULL) {
 				agg::render_scanlines(fRenderer.fRasterizer,
@@ -191,6 +199,8 @@ public:
 
 	void ConsumeEmptyGlyph(int32 index, uint32 charCode, double x, double y)
 	{
+		if (fLocationTransform != NULL)
+			_MapLocation(x, y);
 	}
 
 	void _RenderColorGlyph(const GlyphCache* glyph, double x, double y)
@@ -237,6 +247,11 @@ public:
 		FontCacheEntry* entry, double x, double y, double advanceX,
 			double advanceY)
 	{
+		const double locationX = x;
+		const double locationY = y;
+		if (fLocationTransform != NULL)
+			_MapLocation(x, y);
+
 		// "glyphBounds" is the bounds of the glyph transformed
 		// by the x y location of the glyph along the base line,
 		// it is therefore yet "untransformed" in case there is an
@@ -248,6 +263,10 @@ public:
 			int32(r.x2 + x + 1), int32(r.y2 + y + 1));
 			// NOTE: "-1"/"+1" converts the glyph bounding box from pixel
 			// indices to pixel area coordinates
+		if (fLocationTransform != NULL) {
+			// mapped locations are often negative, and int32() rounds up then
+			glyphBounds.left = int32(floor(r.x1 + x));
+		}
 
 		// track bounding box
 		fBounds = fBounds | glyphBounds;
@@ -271,14 +290,18 @@ public:
 			double transformedY = y;
 			if (glyph->data_type != glyph_data_outline) {
 				// we cannot use the transformation pipeline
-				transformedX = x + fTransformOffset.x;
-				transformedY = y + fTransformOffset.y;
+				transformedX = locationX + fTransformOffset.x;
+				transformedY = locationY + fTransformOffset.y;
 				entry->InitAdaptors(glyph, transformedX, transformedY,
 					fRenderer.fMonoAdaptor,
 					fRenderer.fGray8Adaptor,
 					fRenderer.fPathAdaptor);
 
 				glyphBounds.OffsetBy(fTransformOffset);
+				if (fLocationTransform != NULL) {
+					glyphBounds.OffsetBy(int32(locationX - x),
+						int32(locationY - y));
+				}
 			} else {
 				entry->InitAdaptors(glyph, x, y,
 					fRenderer.fMonoAdaptor,
@@ -374,6 +397,18 @@ public:
 	}
 
 private:
+	/*!	Maps a given glyph location to where fTransform puts it back in place,
+		so that the glyph is rotated and sheared around its own location.
+	*/
+	void _MapLocation(double& x, double& y)
+	{
+		const double locationX = x;
+		const double locationY = y;
+		fLocationTransform->InverseTransform(&x, &y);
+		fLocationOffsetX = x - locationX;
+		fLocationOffsetY = y - locationY;
+	}
+
 	void _DrawHorizontalLine(float y)
 	{
 		agg::path_storage path;
@@ -410,6 +445,10 @@ private:
 	bool				fVector;
 	IntRect				fBounds;
 	BPoint*				fNextCharPos;
+	const Transformable* fLocationTransform;
+		// the embedded transformation, if it applies to given locations
+	double				fLocationOffsetX;
+	double				fLocationOffsetY;
 
 	FontCacheEntry::TransformedOutline& fTransformedGlyph;
 	FontCacheEntry::TransformedContourOutline& fTransformedContour;
@@ -480,7 +519,8 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 	IntRect clippingIntFrame(clippingFrame);
 
 	StringRenderer renderer(clippingIntFrame, dryRun, transformedOutline, transformedContourOutline,
-		transform, transformOffset, nextCharPos, *this);
+		transform, transformOffset, nextCharPos, *this,
+		fEmbeddedTransformation.IsIdentity() ? NULL : &fEmbeddedTransformation);
 
 	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length, INT32_MAX,
 		NULL, fFont.Spacing(), offsets, cacheReference);
