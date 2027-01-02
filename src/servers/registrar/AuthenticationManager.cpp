@@ -362,8 +362,10 @@ public:
 		fPassword(password),
 		fMembers()
 	{
-		for (int i = 0; i < memberCount; i++)
+		for (int i = 0; i < memberCount
+				&& (int)fMembers.size() < MAX_GROUP_MEMBER_COUNT; i++) {
 			fMembers.insert(members[i]);
+		}
 	}
 
 	~Group()
@@ -387,28 +389,44 @@ public:
 		return fMembers.erase(name) > 0;
 	}
 
-	void UpdateFromMessage(const KMessage& message)
+	status_t UpdateFromMessage(const KMessage& message)
 	{
-		int32 intValue;
-		if (message.FindInt32("gid", &intValue) == B_OK)
-			fGID = intValue;
+		const char* name = NULL;
+		if (message.FindString("name", &name) != B_OK)
+			name = fName.c_str();
 
+		int32 gid = fGID;
+		if (message.FindInt32("gid", &gid) != B_OK)
+			gid = fGID;
+
+		const char* password = NULL;
+		if (message.FindString("password", &password) != B_OK)
+			password = fPassword.c_str();
+
+		StringSet members;
+		bool replaceMembers = false;
 		const char* stringValue;
-		if (message.FindString("name", &stringValue) == B_OK)
-			fName = stringValue;
-
-		if (message.FindString("password", &stringValue) == B_OK)
-			fPassword = stringValue;
-
 		if (message.FindString("members", &stringValue) == B_OK) {
-			fMembers.clear();
+			replaceMembers = true;
 			for (int32 i = 0;
 				(stringValue = message.GetString("members", i, NULL)) != NULL;
 				i++) {
-				if (stringValue != NULL && *stringValue != '\0')
-					fMembers.insert(stringValue);
+				if (stringValue != NULL && *stringValue != '\0') {
+					if (members.find(stringValue) == members.end()
+						&& (int32)members.size() >= MAX_GROUP_MEMBER_COUNT) {
+						return B_BAD_VALUE;
+					}
+					members.insert(stringValue);
+				}
 			}
 		}
+
+		fGID = gid;
+		fName = name;
+		fPassword = password;
+		if (replaceMembers)
+			fMembers.swap(members);
+		return B_OK;
 	}
 
 	group* WriteFlatGroup(FlatStore& store) const
@@ -418,7 +436,7 @@ public:
 		char* members[MAX_GROUP_MEMBER_COUNT + 1];
 		int32 count = 0;
 		for (StringSet::const_iterator it = fMembers.begin();
-			it != fMembers.end(); ++it) {
+			it != fMembers.end() && count < MAX_GROUP_MEMBER_COUNT; ++it) {
 			members[count++] = store.AppendString(it->c_str());
 		}
 		members[count] = (char*)-1;
@@ -1155,10 +1173,10 @@ AuthenticationManager::_RequestThread()
 					try {
 						group = (oldGroup != NULL ? new Group(*oldGroup)
 							: new Group);
-						group->UpdateFromMessage(message);
+						error = group->UpdateFromMessage(message);
 
 						// gid and name should remain the same
-						if (oldGroup != NULL) {
+						if (error == B_OK && oldGroup != NULL) {
 							if (oldGroup->GID() != group->GID()
 								|| oldGroup->Name() != group->Name()) {
 								error = B_BAD_VALUE;
