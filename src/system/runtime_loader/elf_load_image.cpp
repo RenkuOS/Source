@@ -640,10 +640,14 @@ load_image(char const* name, image_type type, const char* rpath, const char* run
 	analyze_image_haiku_version_and_abi(fd, image, eheader, sheaderSize,
 		pheaderBuffer, sizeof(pheaderBuffer));
 
-	// If sSearchPathSubDir is unset (meaning, this is the first image we're
-	// loading) we init the search path subdir if the compiler version doesn't
-	// match ours.
-	if (sSearchPathSubDir == NULL) {
+	// If sSearchPathSubDir is unset, an image loaded before the program (from
+	// LD_PRELOAD_ADDONS) or the program itself inits the search path subdir
+	// if its compiler version doesn't match ours. Once gProgramImage is set,
+	// the subdir stays: LD_PRELOAD images, the program's dependencies and
+	// later dlopen()s load after it. One of those with no ABI information (a
+	// library built for another system, say) would otherwise switch every
+	// later lookup of the team to the other ABI's directories.
+	if (sSearchPathSubDir == NULL && gProgramImage == NULL) {
 		#if __GNUC__ == 2 || (defined(_COMPAT_MODE) && !defined(__x86_64__))
 			if ((image->abi & B_HAIKU_ABI_MAJOR) == B_HAIKU_ABI_GCC_4)
 				sSearchPathSubDir = "x86";
