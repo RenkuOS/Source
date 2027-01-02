@@ -51,7 +51,8 @@ L2capEndpoint::L2capEndpoint(net_socket* socket)
 	fState(CLOSED),
 	fConnection(NULL),
 	fChannelID(L2CAP_NULL_CID),
-	fDestinationChannelID(L2CAP_NULL_CID)
+	fDestinationChannelID(L2CAP_NULL_CID),
+	fFixedChannel(0)
 {
 	CALLED();
 
@@ -147,6 +148,12 @@ L2capEndpoint::Shutdown()
 		}
 		return B_OK;
 	}
+	if (fFixedChannel != 0) {
+		// an LE fixed channel has no channel to close, only its binding
+		_MarkClosed();
+		locker.Unlock();
+		return Unbind();
+	}
 	if (fState == LISTEN) {
 		delete_sem(fAcceptSemaphore);
 		fAcceptSemaphore = -1;
@@ -235,6 +242,9 @@ L2capEndpoint::Bind(const struct sockaddr* _address)
 {
 	const sockaddr_l2cap* address
 		= reinterpret_cast<const sockaddr_l2cap*>(_address);
+	// an LE fixed channel: the address module does not know its address
+	if (_address != NULL && _address->sa_len == sizeof(sockaddr_l2cap_le))
+		return _BindFixed(_address);
 	if (AddressModule()->is_empty_address(_address, true))
 		return B_OK; // We don't need to bind to empty.
 	if (!AddressModule()->is_same_family(_address))
@@ -263,7 +273,8 @@ L2capEndpoint::Unbind()
 	CALLED();
 	MutexLocker _(fLock);
 
-	if (LocalAddress().IsEmpty(true))
+	// the address module takes the address of a fixed channel for empty
+	if (fFixedChannel == 0 && LocalAddress().IsEmpty(true))
 		return EINVAL;
 
 	status_t status = gL2capEndpointManager.Unbind(this);
@@ -282,7 +293,7 @@ L2capEndpoint::Listen(int backlog)
 	CALLED();
 	MutexLocker _(fLock);
 
-	if (fState != BOUND)
+	if (fState != BOUND || fFixedChannel != 0)
 		return B_BAD_VALUE;
 
 	fAcceptSemaphore = create_sem(0, "l2cap accept");
@@ -501,6 +512,10 @@ L2capEndpoint::SendData(net_buffer* buffer)
 
 	if (buffer == NULL)
 		return ENOBUFS;
+
+	// each PDU of a fixed channel goes to the link sendto() names
+	if (fFixedChannel != 0)
+		return _SendFixed(buffer);
 
 	if (fState != OPEN)
 		return ENOTCONN;
@@ -776,6 +791,10 @@ L2capEndpoint::Sendable()
 {
 	CALLED();
 	MutexLocker locker(fLock);
+
+	// a fixed channel is never connected, and can always send
+	if (fFixedChannel != 0 && fState == BOUND)
+		return socket->send.buffer_size;
 
 	if (fState != OPEN) {
 		if (_IsEstablishing())
