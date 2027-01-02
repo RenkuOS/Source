@@ -3,7 +3,7 @@ SubDir HAIKU_TOP src add-ons kernel busses mmc ;
 SubDirC++Flags -fno-rtti ;
 
 UsePrivateKernelHeaders ;
-UsePrivateHeaders drivers ;
+UsePrivateHeaders drivers gpio ;
 SubDirHdrs $(HAIKU_TOP) src system kernel device_manager ;
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ;
 SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include platform ;
@@ -11,6 +11,7 @@ SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include plat
 KernelAddon sdhci :
 	sdhci.cpp
 	sdhci_acpi.cpp
+	sdhci_fdt.cpp
 	sdhci_pci.cpp
 ;
 
