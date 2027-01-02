@@ -15,6 +15,7 @@ typedef int64_t int64; typedef uint64_t uint64;
 typedef int32_t status_t;
 typedef uint8_t uchar;
 typedef int32_t ssize32;
+typedef int64_t bigtime_t;
 #ifndef B_OK
 #define B_OK 0
 #define B_ERROR -1
@@ -24,6 +25,18 @@ typedef int32_t ssize32;
 #ifndef B_BAD_DATA
 #define B_BAD_DATA (-0x80000000 + 0x1000 + 16)
 #define B_BUFFER_OVERFLOW (-0x80000000 + 0x7000 + 3)
+#endif
+#ifndef B_INTERRUPTED
+#include <errno.h>
+#define B_INTERRUPTED EINTR
+#endif
+// the values mirror Haiku's Errors.h so host tests compare equal
+#ifndef B_ENTRY_NOT_FOUND
+#define B_PERMISSION_DENIED (-0x80000000 + 2)
+#define B_FILE_EXISTS (-0x80000000 + 0x7000 + 2)
+#define B_ENTRY_NOT_FOUND (-0x80000000 + 0x7000 + 3)
+#define B_NAME_TOO_LONG (-0x80000000 + 0x7000 + 4)
+#define B_IS_A_DIRECTORY (-0x80000000 + 0x7000 + 9)
 #endif
 #ifndef min_c
 #define min_c(a,b) ((a)<(b)?(a):(b))
