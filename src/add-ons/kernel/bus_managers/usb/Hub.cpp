@@ -493,6 +493,12 @@ Hub::Explore(change_item **changeList)
 					"again\n", i);
 				fChildren[i]->Changed(changeList, false);
 				fChildren[i] = NULL;
+				// Wait for Stack::Explore() to notify drivers and call
+				// FreeDevice() before allocating a replacement, otherwise a
+				// controller whose slot table was reset (e.g. XHCI after S3)
+				// may hand back a slot still owned by the queued removal.
+				GetStack()->TriggerExplore();
+				continue;
 			}
 		}
 

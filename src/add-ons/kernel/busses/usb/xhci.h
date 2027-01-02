@@ -141,6 +141,8 @@ public:
 	virtual	const char *		TypeName() const { return "xhci"; }
 
 			status_t			Start();
+			status_t			Suspend(int32 state);
+			status_t			Resume();
 	virtual	status_t			SubmitTransfer(Transfer *transfer);
 			status_t			SubmitControlRequest(Transfer *transfer);
 			status_t			SubmitNormalRequest(Transfer *transfer);
@@ -172,6 +174,23 @@ private:
 			status_t			ControllerReset();
 			status_t			ControllerHalt();
 			bool				_ControllerGone();
+			bool				_IsIntelPortSwitchController() const;
+			bool				_IsIntelLynxPointOrSimilar() const;
+
+			// Suspend to RAM
+			struct UsbHcSuspendOps _MakeSuspendOps();
+	static	status_t			_SuspendCallback(void* cookie, int32 state);
+	static	status_t			_ResumeCallback(void* cookie);
+	static	bool				_OpsHasController(void* cookie);
+	static	bool				_OpsBeginSuspend(void* cookie);
+	static	int					_OpsHalt(void* cookie);
+	static	void				_OpsDisableInterrupts(void* cookie);
+	static	void				_OpsAbortSuspend(void* cookie);
+	static	void				_OpsCommitSuspend(void* cookie);
+	static	bool				_OpsBeginResume(void* cookie);
+	static	int					_OpsResetAndReprogram(void* cookie);
+	static	void				_OpsNotifyPorts(void* cookie);
+	static	void				_OpsFinishResume(void* cookie);
 
 			// Interrupt functions
 	static	int32				InterruptHandler(void *data);
@@ -326,6 +345,8 @@ private:
 			PhysicalMemoryAllocator* fAllocator;
 
 			area_id				fErstArea;
+			phys_addr_t			fErstPhys;
+			phys_addr_t			fCmdRingPhys;
 			xhci_erst_element *	fErst;
 			xhci_trb *			fEventRing;
 			xhci_trb *			fCmdRing;
@@ -333,6 +354,7 @@ private:
 			uint32				fCmdResult[2];
 
 			area_id				fDcbaArea;
+			phys_addr_t			fDcbaPhys;
 			struct xhci_device_context_array * fDcba;
 
 			spinlock			fSpinlock;
@@ -341,6 +363,12 @@ private:
 			bool				fStopThreads;
 			int32				fGone;
 				// the controller has disappeared from the bus
+
+			mutex				fSuspendLock;
+			bool				fSuspending;
+			int32				fSuspended;
+			bool				fSleepRegistered;
+			uint32				fSavedCmd;
 
 			// Root Hub
 			XHCIRootHub *		fRootHub;

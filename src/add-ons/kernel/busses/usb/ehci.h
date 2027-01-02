@@ -56,6 +56,8 @@ public:
 									~EHCI();
 
 		status_t					Start();
+		status_t					Suspend(int32 state);
+		status_t					Resume();
 
 virtual	status_t					StartDebugTransfer(Transfer *transfer);
 virtual	status_t					CheckDebugTransfer(Transfer *transfer);
@@ -89,6 +91,21 @@ private:
 		// Controller resets
 		status_t					ControllerReset();
 		status_t					LightReset();
+
+		// Suspend to RAM
+		struct UsbHcSuspendOps		_MakeSuspendOps();
+static	status_t					_SuspendCallback(void* cookie, int32 state);
+static	status_t					_ResumeCallback(void* cookie);
+static	bool						_OpsHasController(void* cookie);
+static	bool						_OpsBeginSuspend(void* cookie);
+static	int							_OpsHalt(void* cookie);
+static	void						_OpsDisableInterrupts(void* cookie);
+static	void						_OpsAbortSuspend(void* cookie);
+static	void						_OpsCommitSuspend(void* cookie);
+static	bool						_OpsBeginResume(void* cookie);
+static	int							_OpsResetAndReprogram(void* cookie);
+static	void						_OpsNotifyPorts(void* cookie);
+static	void						_OpsFinishResume(void* cookie);
 
 		// Interrupt functions
 static	int32						InterruptHandler(void *data);
@@ -220,6 +237,7 @@ inline	uint32						ReadCapReg32(uint32 reg);
 
 		// Periodic transfer framelist and interrupt entries
 		area_id						fPeriodicFrameListArea;
+		phys_addr_t					fPeriodicFrameListPhys;
 		uint32 *					fPeriodicFrameList;
 		interrupt_entry *			fInterruptEntries;
 		ehci_itd **					fItdEntries;
@@ -280,6 +298,11 @@ inline	uint32						ReadCapReg32(uint32 reg);
 		uint32						fIRQ;
 		bool						fUseMSI;
 		spinlock					fInterruptLock;
+		mutex						fSuspendLock;
+		bool						fSuspending;
+		int32						fSuspended;
+		bool						fSleepRegistered;
+		uint32						fSavedCmd;
 };
 
 
