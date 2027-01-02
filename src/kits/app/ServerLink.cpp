@@ -19,6 +19,8 @@
 
 #include <ServerProtocol.h>
 
+#include "link_message.h"
+
 
 namespace BPrivate {
 
@@ -45,10 +47,26 @@ status_t
 ServerLink::FlushWithReply(int32& code)
 {
 	status_t status = Flush(B_INFINITE_TIMEOUT, true);
-	if (status < B_OK)
-		return status;
+	if (status >= B_OK) {
+		// The reply port belongs to us, so we are not woken up if the server
+		// dies before it replies.
+		do {
+			status = GetNextMessage(code, kLinkCheckInterval);
+		} while (status == B_TIMED_OUT
+			&& !is_link_target_gone(SenderPort(), TargetTeam()));
 
-	return GetNextMessage(code);
+		if (status == B_TIMED_OUT) {
+			// It may still have replied before it died.
+			status = GetNextMessage(code, 0);
+			if (status == B_WOULD_BLOCK)
+				status = B_BAD_PORT_ID;
+		}
+	}
+
+	// Many callers only look at the code.
+	if (status < B_OK)
+		code = status;
+	return status;
 }
 
 
