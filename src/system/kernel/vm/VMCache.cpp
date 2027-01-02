@@ -625,7 +625,9 @@ VMCache::~VMCache()
 {
 	ASSERT(fRefCount == 0 && page_count == 0 && fRemovedBusyPages.IsEmpty());
 
-	object_cache_delete(gCacheRefObjectCache, fCacheRef);
+	// The kernel address space may be read locked.
+	object_cache_delete(gCacheRefObjectCache, fCacheRef,
+		CACHE_DONT_LOCK_KERNEL_SPACE);
 }
 
 

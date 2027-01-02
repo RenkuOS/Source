@@ -65,8 +65,15 @@ public:
 									VMAreaPageProtections* second,
 									uint32 allocationFlags);
 
-			status_t			Clone(VMAreaPageProtections** _clone,
-									uint32 allocationFlags) const;
+	static	VMAreaPageProtections* CreateForCopy(size_t chunkCount,
+									uint32 allocationFlags);
+									// may only be used after CopyFrom()
+			size_t				CountChunks() const
+									{ return fCount; }
+			void				CopyFrom(const VMAreaPageProtections* other,
+									uint32 allocationFlags);
+									// must have at least as many chunks as
+									// the other one, does not allocate memory
 			void				Relocate(addr_t oldBase, addr_t newBase);
 									// for a copy of the area at another
 									// address

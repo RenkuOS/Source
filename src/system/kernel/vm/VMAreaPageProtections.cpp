@@ -322,35 +322,48 @@ VMAreaPageProtections::Split(addr_t firstAddress, size_t firstSize,
 }
 
 
-status_t
-VMAreaPageProtections::Clone(VMAreaPageProtections** _clone,
-	uint32 allocationFlags) const
+/*static*/ VMAreaPageProtections*
+VMAreaPageProtections::CreateForCopy(size_t chunkCount, uint32 allocationFlags)
 {
-	VMAreaPageProtections* clone = Create(fOrigin, fDefault, allocationFlags);
-	if (clone == NULL)
-		return B_NO_MEMORY;
+	VMAreaPageProtections* protections = Create(0, 0, allocationFlags);
+	if (protections == NULL || chunkCount == 0)
+		return protections;
 
-	if (fCount > 0) {
-		clone->fChunks = (Chunk**)malloc_etc(fCount * sizeof(Chunk*),
-			allocationFlags);
-		if (clone->fChunks == NULL) {
-			Delete(clone, allocationFlags);
-			return B_NO_MEMORY;
-		}
-
-		for (size_t i = 0; i < fCount; i++) {
-			Chunk* chunk = (Chunk*)malloc_etc(sizeof(Chunk), allocationFlags);
-			if (chunk == NULL) {
-				Delete(clone, allocationFlags);
-				return B_NO_MEMORY;
-			}
-			memcpy(chunk, fChunks[i], sizeof(Chunk));
-			clone->fChunks[clone->fCount++] = chunk;
-		}
+	protections->fChunks = (Chunk**)malloc_etc(chunkCount * sizeof(Chunk*),
+		allocationFlags);
+	if (protections->fChunks == NULL) {
+		Delete(protections, allocationFlags);
+		return NULL;
 	}
 
-	*_clone = clone;
-	return B_OK;
+	for (size_t i = 0; i < chunkCount; i++) {
+		Chunk* chunk = (Chunk*)malloc_etc(sizeof(Chunk), allocationFlags);
+		if (chunk == NULL) {
+			Delete(protections, allocationFlags);
+			return NULL;
+		}
+		protections->fChunks[protections->fCount++] = chunk;
+	}
+
+	return protections;
+}
+
+
+void
+VMAreaPageProtections::CopyFrom(const VMAreaPageProtections* other,
+	uint32 allocationFlags)
+{
+	ASSERT(fCount >= other->fCount);
+
+	fOrigin = other->fOrigin;
+	fDefault = other->fDefault;
+
+	for (size_t i = 0; i < other->fCount; i++)
+		memcpy(fChunks[i], other->fChunks[i], sizeof(Chunk));
+
+	// Free the chunks that are not needed.
+	while (fCount > other->fCount)
+		free_etc(fChunks[--fCount], allocationFlags);
 }
 
 

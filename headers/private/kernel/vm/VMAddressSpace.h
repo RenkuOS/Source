@@ -46,6 +46,7 @@ public:
 			status_t			WriteLock();
 			void				WriteUnlock();
 			bool				IsWriteLockedOnce() const;
+			bool				IsWriteLockedByCurrentThread() const;
 
 			int32				RefCount() const
 									{ return fRefCount; }

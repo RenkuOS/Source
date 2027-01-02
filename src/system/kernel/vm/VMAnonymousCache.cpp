@@ -1196,7 +1196,9 @@ VMAnonymousCache::AcquireUnreferencedStoreRef()
 void
 VMAnonymousCache::DeleteObject()
 {
-	object_cache_delete(gAnonymousCacheObjectCache, this);
+	// The kernel address space may be read locked.
+	object_cache_delete(gAnonymousCacheObjectCache, this,
+		CACHE_DONT_LOCK_KERNEL_SPACE);
 }
 
 

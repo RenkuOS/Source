@@ -1005,7 +1005,12 @@ MemoryManager::_AllocateChunks(size_t chunkSize, uint32 chunkCount,
 
 	// We need to allocate a new area. Wait, if someone else is trying to do
 	// the same.
-	while (true) {
+	//
+	// Not if we have locked the kernel address space ourselves: the other
+	// thread needs that lock to create its area. We create one as well then,
+	// without an entry others can wait on.
+	bool waitForOthers = !kernel_space_may_be_locked(flags);
+	while (waitForOthers) {
 		AllocationEntry* allocationEntry = NULL;
 		if (sAllocationEntryDontWait != NULL) {
 			allocationEntry = sAllocationEntryDontWait;
@@ -1029,15 +1034,18 @@ MemoryManager::_AllocateChunks(size_t chunkSize, uint32 chunkCount,
 			? sAllocationEntryDontWait : sAllocationEntryCanWait;
 
 	AllocationEntry myResizeEntry;
-	allocationEntry = &myResizeEntry;
-	allocationEntry->condition.Init(metaChunkList, "wait for slab area");
-	allocationEntry->thread = find_thread(NULL);
+	myResizeEntry.condition.Init(metaChunkList, "wait for slab area");
+	myResizeEntry.thread = find_thread(NULL);
+	if (waitForOthers)
+		allocationEntry = &myResizeEntry;
 
 	Area* area;
 	status_t error = _AllocateArea(flags, area);
 
-	allocationEntry->condition.NotifyAll();
-	allocationEntry = NULL;
+	if (waitForOthers) {
+		myResizeEntry.condition.NotifyAll();
+		allocationEntry = NULL;
+	}
 
 	if (error != B_OK)
 		return error;

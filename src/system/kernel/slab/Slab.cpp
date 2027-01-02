@@ -307,6 +307,8 @@ dump_cache_info(int argc, char* argv[])
 	kprintf("cookie:            %p\n", cache->cookie);
 	kprintf("resize entry don't wait: %p\n", cache->resize_entry_dont_wait);
 	kprintf("resize entry can wait:   %p\n", cache->resize_entry_can_wait);
+	kprintf("resize entries, no wait: %p\n",
+		cache->resize_entries_not_waited_for);
 
 	kprintf("  %-*s    %-*s      size   free offset  head\n",
 		B_PRINTF_POINTER_WIDTH, "slab", B_PRINTF_POINTER_WIDTH, "chunk");
@@ -943,6 +945,12 @@ object_cache_reserve_internal(ObjectCache* cache, size_t objectCount,
 {
 	// If someone else is already adding slabs, we wait for that to be finished
 	// first.
+	//
+	// Not if our caller may have locked the kernel address space, though: the
+	// other thread may need that lock to create a slab area. We add the slabs
+	// ourselves then, and nobody waits for us. The list only tells whether we
+	// have reentered the function.
+	bool dontWaitForOthers = kernel_space_may_be_locked(flags);
 	thread_id thread = find_thread(NULL);
 	while (true) {
 		if (objectCount <= cache->total_objects - cache->used_count)
@@ -967,26 +975,41 @@ object_cache_reserve_internal(ObjectCache* cache, size_t objectCount,
 		} else
 			break;
 
+		if (dontWaitForOthers)
+			break;
+
 		resizeEntry->condition.Wait(&cache->lock);
 	}
 
-	// prepare the resize entry others can wait on
-	ObjectCacheResizeEntry*& resizeEntry
-		= (flags & CACHE_DONT_WAIT_FOR_MEMORY) != 0
+	if (dontWaitForOthers) {
+		ObjectCacheResizeEntry* entry = cache->resize_entries_not_waited_for;
+		for (; entry != NULL; entry = entry->next) {
+			if (thread == entry->thread)
+				return B_WOULD_BLOCK;
+		}
+	}
+
+	// prepare the resize entry (others only wait on those not in the list)
+	ObjectCacheResizeEntry*& resizeEntry = dontWaitForOthers
+		? cache->resize_entries_not_waited_for
+		: (flags & CACHE_DONT_WAIT_FOR_MEMORY) != 0
 			? cache->resize_entry_dont_wait : cache->resize_entry_can_wait;
 
 	ObjectCacheResizeEntry myResizeEntry;
+	myResizeEntry.condition.Init(cache, "wait for slabs");
+	myResizeEntry.thread = thread;
+	myResizeEntry.next = resizeEntry;
 	resizeEntry = &myResizeEntry;
-	resizeEntry->condition.Init(cache, "wait for slabs");
-	resizeEntry->thread = thread;
 
 	// add new slabs until there are as many free ones as requested
+	status_t error = B_OK;
 	while (objectCount > cache->total_objects - cache->used_count) {
 		slab* newSlab = cache->CreateSlab(flags);
 		if (newSlab == NULL) {
-			resizeEntry->condition.NotifyAll();
-			resizeEntry = NULL;
-			return B_NO_MEMORY;
+			// Another thread may have added some in the meantime.
+			if (objectCount > cache->total_objects - cache->used_count)
+				error = B_NO_MEMORY;
+			break;
 		}
 
 		cache->usage += cache->slab_size;
@@ -996,10 +1019,15 @@ object_cache_reserve_internal(ObjectCache* cache, size_t objectCount,
 		cache->empty_count++;
 	}
 
-	resizeEntry->condition.NotifyAll();
-	resizeEntry = NULL;
+	myResizeEntry.condition.NotifyAll();
 
-	return B_OK;
+	// others may have been added before ours in the meantime
+	ObjectCacheResizeEntry** link = &resizeEntry;
+	while (*link != &myResizeEntry)
+		link = &(*link)->next;
+	*link = myResizeEntry.next;
+
+	return error;
 }
 
 

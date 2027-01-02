@@ -261,5 +261,7 @@ VMAnonymousNoSwapCache::Merge(VMCache* _source)
 void
 VMAnonymousNoSwapCache::DeleteObject()
 {
-	object_cache_delete(gAnonymousNoSwapCacheObjectCache, this);
+	// The kernel address space may be read locked.
+	object_cache_delete(gAnonymousNoSwapCacheObjectCache, this,
+		CACHE_DONT_LOCK_KERNEL_SPACE);
 }
