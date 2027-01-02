@@ -13,6 +13,7 @@
 
 class AlphaMask;
 class Canvas;
+class DrawState;
 class UtilityBitmap;
 
 
@@ -24,17 +25,33 @@ public:
 			void				PushLayer(Layer* layer);
 			Layer*				PopLayer();
 
+			// The state to draw the outermost layer from. Those nested in it are
+			// drawn in the state it has reached when they begin.
+			void				SetBeginState(const DrawState* state);
+
+			// The drawing mode the client has set when it begins and ends the
+			// layer. It stays in effect after the layer if it was changed.
+			void				SetBeginDrawingMode(drawing_mode mode)
+									{ fBeginDrawingMode = mode; }
+			void				SetEndDrawingMode(drawing_mode mode)
+									{ fEndDrawingMode = mode; }
+
 			UtilityBitmap*		RenderToBitmap(Canvas* canvas);
 
 			IntPoint			LeftTopOffset() const;
 			uint8				Opacity() const;
 
 private:
+			UtilityBitmap*		_RenderToBitmap(Canvas* canvas);
 			BRect				_DetermineBoundingBox(Canvas* canvas);
 			UtilityBitmap*		_AllocateBitmap(const BRect& bounds);
 
 private:
 			uint8				fOpacity;
+			ObjectDeleter<DrawState>
+								fBeginState;
+			drawing_mode		fBeginDrawingMode;
+			drawing_mode		fEndDrawingMode;
 			IntPoint			fLeftTopOffset;
 };
 
