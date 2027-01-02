@@ -89,12 +89,12 @@ PowerManagementDaemon::PowerManagementDaemon()
 PowerManagementDaemon::~PowerManagementDaemon()
 {
 	fQuitRequested = true;
-	for (uint32 i = 0; i < fMonitorCount; i++)
-		delete fPowerMonitors[i];
 	if (fEventThread >= B_OK) {
 		status_t status;
 		wait_for_thread(fEventThread, &status);
 	}
+	for (uint32 i = 0; i < fMonitorCount; i++)
+		delete fPowerMonitors[i];
 	delete fBatteryMonitor;
 }
 
