@@ -71,8 +71,18 @@ TimeSourceObjectManager::GetTimeSource(const media_node& node)
 		node.node);
 
 	NodeMap::iterator found = fMap.find(node.node);
-	if (found != fMap.end())
-		return dynamic_cast<BTimeSource*>(found->second->Acquire());
+	if (found != fMap.end()) {
+		// Every object in the map was created below.
+		TimeSourceObject* existing
+			= static_cast<TimeSourceObject*>(found->second);
+		if (existing->TryAcquire())
+			return existing;
+
+		// Its last reference is being released right now, and
+		// ObjectDeleted() has not run yet. Do not revive it: forget it
+		// and create a new object instead.
+		fMap.erase(found);
+	}
 
 	// time sources are not accounted in node reference counting
 	BTimeSource* timeSource = new(std::nothrow) TimeSourceObject(node);
@@ -95,7 +105,11 @@ TimeSourceObjectManager::ObjectDeleted(BTimeSource* timeSource)
 	PRINT(1, "TimeSourceObjectManager::ObjectDeleted, node id %ld\n",
 		timeSource->ID());
 
-	fMap.erase(timeSource->ID());
+	// The entry may already belong to a newer object for the same node, see
+	// GetTimeSource().
+	NodeMap::iterator found = fMap.find(timeSource->ID());
+	if (found != fMap.end() && found->second == timeSource)
+		fMap.erase(found);
 
 	status_t status = BMediaRoster::Roster()->ReleaseNode(timeSource->Node());
 	if (status != B_OK) {

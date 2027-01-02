@@ -40,6 +40,8 @@
 
 #include <string.h>
 
+#include <locks.h>
+
 #include "DataExchange.h"
 #include "MediaDebug.h"
 #include "MediaMisc.h"
@@ -62,6 +64,9 @@ using std::nothrow_t;
 
 // Don't rename this one, it's used and exported for binary compatibility
 int32 BMediaNode::_m_changeTag = 0;
+
+//! Guards publishing BMediaNode::fTimeSource; held only for the swap itself.
+static mutex sTimeSourceLock = MUTEX_INITIALIZER("media node time source");
 
 // media_node
 
@@ -254,21 +259,32 @@ BMediaNode::TimeSource() const
 	// can use GetSystemTimeSource
 
 	BMediaNode* self = const_cast<BMediaNode*>(this);
-	self->fTimeSource = MediaRosterEx(
+	BTimeSource* timeSource = MediaRosterEx(
 		BMediaRoster::Roster())->MakeTimeSourceObject(fTimeSourceID);
-
-	ASSERT(fTimeSource == self->fTimeSource);
-
-	if (fTimeSource == 0) {
+	if (timeSource == NULL) {
 		ERROR("BMediaNode::TimeSource: MakeTimeSourceFor failed\n");
-	} else {
-		ASSERT(fTimeSourceID == fTimeSource->ID());
-		fTimeSource->AddMe(self);
+		return NULL;
+	}
+	timeSource->AddMe(self);
+
+	// Several threads of a node may get here at once; publish only one
+	// object, so that none is leaked or released under another thread.
+	mutex_lock(&sTimeSourceLock);
+	BTimeSource* current = fTimeSource;
+	if (current == NULL)
+		self->fTimeSource = timeSource;
+	mutex_unlock(&sTimeSourceLock);
+
+	if (current != NULL) {
+		// Undo our AddMe(): the time source lists a node once per AddMe().
+		timeSource->RemoveMe(self);
+		timeSource->Release();
+		return current;
 	}
 
 	TRACE("BMediaNode::TimeSource node %" B_PRId32 " leave\n", ID());
 
-	return fTimeSource;
+	return timeSource;
 }
 
 
@@ -701,19 +717,29 @@ BMediaNode::HandleMessage(int32 message, const void* data, size_t size)
 
 			fTimeSourceID = command->timesource_id;
 
-			if (fTimeSource != NULL) {
-				// As this node already had a timesource, to remove this node
-				// from time source control
-				fTimeSource->RemoveMe(this);
-				// Release the time source
-				fTimeSource->Release();
-				// Force next call to TimeSource() to create a new object
-				fTimeSource = NULL;
+			// Set up the new time source object before publishing it, so
+			// that other threads of this node never see NULL in between,
+			// and only release the old one once it is no longer published.
+			BTimeSource* timeSource = MediaRosterEx(
+				BMediaRoster::Roster())->MakeTimeSourceObject(fTimeSourceID);
+			if (timeSource == NULL)
+				ERROR("BMediaNode::HandleMessage: MakeTimeSourceFor failed\n");
+			else
+				timeSource->AddMe(this);
+
+			mutex_lock(&sTimeSourceLock);
+			BTimeSource* oldTimeSource = fTimeSource;
+			fTimeSource = timeSource;
+			mutex_unlock(&sTimeSourceLock);
+
+			if (oldTimeSource != NULL) {
+				// Remove this node from the old time source's control
+				oldTimeSource->RemoveMe(this);
+				oldTimeSource->Release();
 			}
 
-			// Create new time source object and call the SetTimeSource
-			// hook function to notify any derived class
-			fTimeSource = TimeSource();
+			// Call the SetTimeSource hook function to notify any derived
+			// class
 			SetTimeSource(fTimeSource);
 
 			TRACE("BMediaNode::HandleMessage NODE_SET_TIMESOURCE, node %"

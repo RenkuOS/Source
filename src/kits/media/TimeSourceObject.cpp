@@ -64,6 +64,26 @@ TimeSourceObject::TimeSourceObject(const media_node& node)
 }
 
 
+/*!	Acquires a reference only if the object still has one.
+
+	Unlike Acquire(), this never takes the reference count from 0 to 1, so
+	it cannot revive an object whose last Release() is already deleting it.
+	\return \c true if a reference was acquired.
+*/
+bool
+TimeSourceObject::TryAcquire()
+{
+	int32 count = atomic_get(&fRefCount);
+	while (count > 0) {
+		int32 previous = atomic_test_and_set(&fRefCount, count + 1, count);
+		if (previous == count)
+			return true;
+		count = previous;
+	}
+	return false;
+}
+
+
 status_t
 TimeSourceObject::TimeSourceOp(const time_source_op_info& op, void* _reserved)
 {

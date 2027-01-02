@@ -38,5 +38,6 @@ SubInclude HAIKU_TOP src tests kits media playwav ;
 SubInclude HAIKU_TOP src tests kits media playsound ;
 SubInclude HAIKU_TOP src tests kits media soundplayer ;
 SubInclude HAIKU_TOP src tests kits media streamer_sniff_test ;
+SubInclude HAIKU_TOP src tests kits media timesource ;
 SubInclude HAIKU_TOP src tests kits media wav_reader_test ;
 

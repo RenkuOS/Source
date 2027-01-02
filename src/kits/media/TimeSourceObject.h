@@ -19,6 +19,8 @@ class TimeSourceObject : public BTimeSource {
 public:
 								TimeSourceObject(const media_node& node);
 
+			bool				TryAcquire();
+
 protected:
 	virtual	status_t			TimeSourceOp(const time_source_op_info& op,
 									void* _reserved);
