@@ -256,6 +256,19 @@ xgi_uninit_accelerant(void)
 		gInfo.sharedInfo->accelerantInUse = false;
 
 	release_common();
+
+	/* The owning instance's deviceFD belongs to whoever called
+	 * xgi_init_accelerant() (app_server passes its own fd in) - not ours
+	 * to close. A clone opened it itself in xgi_clone_accelerant(), so
+	 * it's ours to close here, same as radeon_hd/intel_extreme's
+	 * uninit_common(). Not done in release_common() itself: that helper
+	 * is also called from init_common()'s own failure path, where
+	 * xgi_clone_accelerant() already closes the fd on a non-B_OK return -
+	 * closing it twice there would be a double-close. */
+	if (gInfo.isClone) {
+		close(gInfo.deviceFD);
+		gInfo.deviceFD = -1;
+	}
 }
 
 status_t
