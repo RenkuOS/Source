@@ -22,6 +22,7 @@ class EventStream;
 class HWInterface;
 class ServerBitmap;
 
+struct deferred_event;
 struct event_listener;
 
 
@@ -107,6 +108,9 @@ class EventDispatcher : public BLocker {
 		void _UpdateCursorPosition(BMessage* event);
 		bool _SendMessage(BMessenger& messenger, BMessage* message,
 				float importance);
+		bool _DeferEvent(const BMessenger& target, const BMessage& event);
+		void _SendDeferredEvents();
+		int32 _CountDeferredEvents(const BMessenger& target, int32 end) const;
 
 		bool _AddTokens(BMessage* message, EventTarget* target,
 				uint32 eventMask, BMessage* nextMouseMoved = NULL,
@@ -145,6 +149,8 @@ class EventDispatcher : public BLocker {
 						fKeyboardFilter;
 
 		BObjectList<EventTarget> fTargets;
+		BObjectList<deferred_event, true> fDeferredEvents;
+			// only used by the event loop
 
 		BMessage*		fNextLatestMouseMoved;
 		BPoint			fLastCursorPosition;

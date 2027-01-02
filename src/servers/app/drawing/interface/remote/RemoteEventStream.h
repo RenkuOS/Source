@@ -25,7 +25,8 @@ virtual	void					SendQuit() {}
 
 virtual	void					UpdateScreenBounds(BRect bounds,
 										int32 rotation, bool internalPanelOn);
-virtual	bool					GetNextEvent(BMessage** _event);
+virtual	bool					GetNextEvent(BMessage** _event,
+										bigtime_t timeout);
 virtual	status_t				InsertEvent(BMessage* event);
 virtual	BMessage*				PeekLatestMouseMoved();
 

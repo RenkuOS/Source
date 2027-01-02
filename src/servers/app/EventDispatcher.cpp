@@ -72,6 +72,19 @@ struct event_listener {
 	uint32		EffectiveOptions() const { return options | temporary_options; }
 };
 
+// An event the target's port had no room for.
+struct deferred_event {
+	deferred_event(const BMessenger& target, const BMessage& message)
+		:
+		target(target),
+		message(message)
+	{
+	}
+
+	BMessenger	target;
+	BMessage	message;
+};
+
 static const char* kTokenName = "_token";
 
 static const uint32 kFakeMouseMoved = 'fake';
@@ -80,6 +93,10 @@ static const float kMouseMovedImportance = 0.1f;
 static const float kMouseTransitImportance = 1.0f;
 static const float kStandardImportance = 0.9f;
 static const float kListenerImportance = 0.8f;
+
+static const bigtime_t kDeferredEventDelay = 20000;
+static const int32 kMaxDeferredEvents = 128;
+	// per target
 
 
 EventTarget::EventTarget()
@@ -243,6 +260,7 @@ EventDispatcher::EventDispatcher()
 	fMouseFilter(NULL),
 	fKeyboardFilter(NULL),
 	fTargets(10),
+	fDeferredEvents(10),
 	fNextLatestMouseMoved(NULL),
 	fLastButtons(0),
 	fLastUpdate(system_time()),
@@ -656,10 +674,8 @@ EventDispatcher::SetDesktop(Desktop* desktop)
 /*!
 	\brief Sends \a message to the provided \a messenger.
 
-	TODO: the following feature is not yet implemented:
-	If the message could not be delivered immediately, it is included
-	in a waiting message queue with a fixed length - the least important
-	messages are removed first when that gets full.
+	If the port of the target is full, the message is sent later, unless it's
+	one of those that are dropped then, see _DeferEvent().
 
 	Returns "false" if the target port does not exist anymore, "true"
 	if it doesn't.
@@ -668,10 +684,14 @@ bool
 EventDispatcher::_SendMessage(BMessenger& messenger, BMessage* message,
 	float importance)
 {
-	// TODO: add failed messages to a queue, and start dropping them by importance
-	//	(and use the same mechanism in ServerWindow::SendMessageToClient())
+	// Nothing may overtake the events that are waiting already
+	status_t status = B_WOULD_BLOCK;
+	if (_CountDeferredEvents(messenger, fDeferredEvents.CountItems()) == 0)
+		status = messenger.SendMessage(message, (BHandler*)NULL, 0);
 
-	status_t status = messenger.SendMessage(message, (BHandler*)NULL, 0);
+	if (status == B_WOULD_BLOCK && _DeferEvent(messenger, *message))
+		return true;
+
 	if (status != B_OK) {
 		printf("EventDispatcher: failed to send message '%.4s' to target: %s\n",
 			(char*)&message->what, strerror(status));
@@ -683,6 +703,84 @@ EventDispatcher::_SendMessage(BMessenger& messenger, BMessage* message,
 	}
 
 	return true;
+}
+
+
+/*!	Keeps a copy of the \a event for _SendDeferredEvents(). Returns \c false
+	if it should be dropped instead.
+*/
+bool
+EventDispatcher::_DeferEvent(const BMessenger& target, const BMessage& event)
+{
+	int32 max = kMaxDeferredEvents;
+
+	switch (event.what) {
+		case B_MOUSE_MOVED:
+		case B_MOUSE_IDLE:
+		case B_MOUSE_WHEEL_CHANGED:
+			return false;
+
+		case B_MOUSE_DOWN:
+		case B_KEY_DOWN:
+		case B_UNMAPPED_KEY_DOWN:
+			// A key that repeats must not take the place of its release
+			max /= 2;
+			break;
+	}
+
+	if (_CountDeferredEvents(target, fDeferredEvents.CountItems()) >= max)
+		return false;
+
+	deferred_event* deferred
+		= new(std::nothrow) deferred_event(target, event);
+	if (deferred == NULL || !fDeferredEvents.AddItem(deferred)) {
+		delete deferred;
+		return false;
+	}
+
+	return true;
+}
+
+
+/*!	Sends the events that didn't fit into the ports of their targets before,
+	in order for each target. Those of a target that is gone are dropped.
+*/
+void
+EventDispatcher::_SendDeferredEvents()
+{
+	for (int32 i = 0; i < fDeferredEvents.CountItems();) {
+		deferred_event* event = fDeferredEvents.ItemAt(i);
+
+		// Look for room first: a large message is sent in an area, which stays
+		// in the target's team if the port turns out to be full.
+		port_info info;
+		if (_CountDeferredEvents(event->target, i) > 0
+			|| (get_port_info(BMessenger::Private(event->target).Port(), &info)
+					== B_OK && info.queue_count >= info.capacity)
+			|| event->target.SendMessage(&event->message, (BHandler*)NULL, 0)
+				== B_WOULD_BLOCK) {
+			i++;
+			continue;
+		}
+
+		delete fDeferredEvents.RemoveItemAt(i);
+	}
+}
+
+
+/*!	Counts the events waiting for \a target among the first \a end ones.
+*/
+int32
+EventDispatcher::_CountDeferredEvents(const BMessenger& target,
+	int32 end) const
+{
+	int32 count = 0;
+	for (int32 i = 0; i < end; i++) {
+		if (fDeferredEvents.ItemAt(i)->target == target)
+			count++;
+	}
+
+	return count;
 }
 
 
@@ -775,8 +873,14 @@ void
 EventDispatcher::_EventLoop()
 {
 	BMessage* event;
-	while (fStream->GetNextEvent(&event)) {
+	while (fStream->GetNextEvent(&event, fDeferredEvents.IsEmpty()
+			? B_INFINITE_TIMEOUT : kDeferredEventDelay)) {
 		BAutolock _(this);
+
+		_SendDeferredEvents();
+		if (event == NULL)
+			continue;
+
 		fLastUpdate = system_time();
 
 		EventTarget* current = NULL;

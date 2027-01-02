@@ -30,7 +30,8 @@ class EventStream {
 		virtual void UpdateScreenBounds(BRect bounds, int32 rotation,
 			bool internalPanelOn) = 0;
 
-		virtual bool GetNextEvent(BMessage** _event) = 0;
+		// Sets _event to NULL if there is none within the timeout.
+		virtual bool GetNextEvent(BMessage** _event, bigtime_t timeout) = 0;
 		virtual status_t GetNextCursorPosition(BPoint& where,
 				bigtime_t timeout = B_INFINITE_TIMEOUT);
 
@@ -57,7 +58,7 @@ class InputServerStream : public EventStream {
 		virtual void UpdateScreenBounds(BRect bounds, int32 rotation,
 			bool internalPanelOn);
 
-		virtual bool GetNextEvent(BMessage** _event);
+		virtual bool GetNextEvent(BMessage** _event, bigtime_t timeout);
 		virtual status_t GetNextCursorPosition(BPoint& where,
 				bigtime_t timeout = B_INFINITE_TIMEOUT);
 
