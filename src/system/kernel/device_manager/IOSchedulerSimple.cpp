@@ -8,6 +8,7 @@
 #include "IOSchedulerSimple.h"
 
 #include <unistd.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -259,6 +260,21 @@ IOSchedulerSimple::ScheduleRequest(IORequest* request)
 {
 	TRACE("%p->IOSchedulerSimple::ScheduleRequest(%p)\n", this, request);
 
+	// SetOffset() can change the range after Init(). Reject an invalid
+	// interval before acquiring memory or publishing the request. This
+	// also covers devices that do not translate requests through DMA.
+	if (request->Offset() < 0
+		|| request->Length() > (uint64)INT64_MAX - (uint64)request->Offset()) {
+		request->SetStatusAndNotify(B_BAD_VALUE);
+		return B_BAD_VALUE;
+	}
+
+	// There is no child to notify the finisher for an empty request.
+	if (request->Length() == 0) {
+		request->SetStatusAndNotify(B_OK);
+		return B_OK;
+	}
+
 	IOBuffer* buffer = request->Buffer();
 
 	// TODO: it would be nice to be able to lock the memory later, but we can't
@@ -353,15 +369,20 @@ IOSchedulerSimple::Dump() const
 
 /*!	Must not be called with the fLock held. */
 void
-IOSchedulerSimple::_Finisher()
+IOSchedulerSimple::_Finisher(IOOperation* failed)
 {
 	while (true) {
-		InterruptsSpinLocker locker(fFinisherLock);
-		IOOperation* operation = fCompletedOperations.RemoveHead();
-		if (operation == NULL)
-			return;
-
-		locker.Unlock();
+		// A preparation error never went to the driver. It needs the same
+		// child accounting, but no start or finish event for the profiler.
+		bool dispatched = failed == NULL;
+		IOOperation* operation = failed;
+		failed = NULL;
+		if (dispatched) {
+			InterruptsSpinLocker locker(fFinisherLock);
+			operation = fCompletedOperations.RemoveHead();
+			if (operation == NULL)
+				return;
+		}
 
 		TRACE("IOSchedulerSimple::_Finisher(): operation: %p\n", operation);
 
@@ -372,10 +393,12 @@ IOSchedulerSimple::_Finisher()
 			_RemoveWriteBlocksForOperation(operation);
 		}
 
-		IOSchedulerRoster::Default()->Notify(IO_SCHEDULER_OPERATION_FINISHED,
-			this, operation->Parent(), operation);
-			// Notify for every time the operation is passed to the I/O hook,
-			// not only when it is fully finished.
+		if (dispatched) {
+			// Each phase that reached the driver has its own start event.
+			IOSchedulerRoster::Default()->Notify(
+				IO_SCHEDULER_OPERATION_FINISHED,
+				this, operation->Parent(), operation);
+		}
 
 		if (!operationFinished) {
 			TRACE("  operation: %p not finished yet\n", operation);
@@ -447,6 +470,29 @@ IOSchedulerSimple::_FinisherWorkPending()
 }
 
 
+static void
+prepare_failed_operation(IORequest* request, IOOperation* operation,
+	status_t error)
+{
+	// Preparation has not attached this operation. Complete the remaining
+	// range through the finisher. Other children retain the request until
+	// they finish. Synchronous notification could destroy a live request.
+	operation->SetParent(NULL);
+	operation->SetBuffer(NULL);
+	operation->SetUsesBounceBuffer(false);
+	operation->SetPartial(false, false);
+	operation->SetOriginalRange(request->Offset()
+		+ (off_t)(request->Length() - request->RemainingBytes()),
+		request->RemainingBytes());
+	// With no bounce copy or partial phase, Prepare only attaches the child.
+	status_t status = operation->Prepare(request);
+	ASSERT(status == B_OK);
+	(void)status;
+	request->Advance(operation->OriginalLength());
+	operation->SetStatus(error, 0);
+}
+
+
 bool
 IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 	IOOperationList& operations, int32& operationsPrepared, off_t quantum,
@@ -465,16 +511,19 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 			status_t status = fDMAResource->TranslateNext(request, operation,
 				quantum);
 			if (status != B_OK) {
-				operation->SetParent(NULL);
-				fUnusedOperations.Add(operation);
-
 				// B_BUSY means some resource (DMABuffers or
 				// DMABounceBuffers) was temporarily unavailable. That's OK,
 				// we'll retry later.
-				if (status == B_BUSY)
+				if (status == B_BUSY) {
+					operation->SetParent(NULL);
+					fUnusedOperations.Add(operation);
 					return false;
+				}
 
-				AbortRequest(request, status);
+				prepare_failed_operation(request, operation, status);
+				usedBandwidth += _OperationBandwidth(operation);
+				operations.Add(operation);
+				operationsPrepared++;
 				return true;
 			}
 //dprintf("  prepared operation %p\n", operation);
@@ -500,9 +549,10 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 
 		status_t status = operation->Prepare(request);
 		if (status != B_OK) {
-			operation->SetParent(NULL);
-			fUnusedOperations.Add(operation);
-			AbortRequest(request, status);
+			prepare_failed_operation(request, operation, status);
+			usedBandwidth = _OperationBandwidth(operation);
+			operations.Add(operation);
+			operationsPrepared++;
 			return true;
 		}
 
@@ -514,9 +564,7 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 			return true;
 		}
 
-		off_t bandwidth = _OperationBandwidth(operation);
-		quantum -= bandwidth;
-		usedBandwidth += bandwidth;
+		usedBandwidth = _OperationBandwidth(operation);
 
 		operations.Add(operation);
 		operationsPrepared++;
@@ -537,7 +585,14 @@ IOSchedulerSimple::_PrepareRequestOperations(IORequest* request,
 off_t
 IOSchedulerSimple::_OperationBandwidth(IOOperation* operation) const
 {
-	return max_c((off_t)operation->Length(), fMinOwnerBandwidth / 8);
+	// A rejected operation still occupies a slot until the finisher runs.
+	// With one slot, an owner could otherwise keep its turn indefinitely
+	// by queuing requests that fail translation. B_BUSY takes no slot.
+	const off_t commandCost = fMinOwnerBandwidth / 8;
+	if (operation->Status() <= B_OK)
+		return commandCost;
+
+	return max_c((off_t)operation->Length(), commandCost);
 }
 
 
@@ -831,11 +886,18 @@ void
 IOSchedulerSimple::_SortOperations(IOOperationList& operations,
 	off_t& lastOffset)
 {
-// TODO: _Scheduler() could directly add the operations to the array.
-	// move operations to an array and sort it
+	// A failed preparation has no disk range. Leave it on the completion
+	// path without comparing its rejected offset or moving the elevator.
 	int32 count = 0;
-	while (IOOperation* operation = operations.RemoveHead())
-		fOperationArray[count++] = operation;
+	IOOperation* current = operations.Head();
+	while (current != NULL) {
+		IOOperation* next = operations.GetNext(current);
+		if (current->Status() > B_OK) {
+			operations.Remove(current);
+			fOperationArray[count++] = current;
+		}
+		current = next;
+	}
 
 	std::sort(fOperationArray, fOperationArray + count, OperationComparator());
 
@@ -1073,6 +1135,11 @@ IOSchedulerSimple::_Scheduler()
 		int32 i = 0;
 #endif
 		while (IOOperation* operation = operations.RemoveHead()) {
+			if (operation->Status() <= B_OK) {
+				_Finisher(operation);
+				continue;
+			}
+
 			TRACE("IOSchedulerSimple::_Scheduler(): calling callback for "
 				"operation %ld: %p\n", i++, operation);
 
