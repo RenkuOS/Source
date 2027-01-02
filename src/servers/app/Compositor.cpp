@@ -515,6 +515,13 @@ Compositor::_CompositeDamage(BRegion* present)
 			direct.Include(&window->CompositeContentRegion());
 		}
 	}
+	// Not where it can't be seen: without anything to present, no retrace would
+	// pace these frames. What brings it back on screen starts them again, by the
+	// damage from SceneChanged() or ScreenReleased().
+	BRegion visible;
+	if (!fDesktop->IsDirectScreenLocked())
+		visible.Set(BRect(0, 0, fSceneWidth - 1, fSceneHeight - 1));
+	direct.IntersectWith(&visible);
 	damage.Include(&direct);
 
 	_Composite(damage, moved, present);
