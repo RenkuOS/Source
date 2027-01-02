@@ -628,7 +628,8 @@ const char* bluetoothEvents[] = {
 	"Reserved",
 	"Reserved",
 	"Keypress Notification",
-	"Remote Host Supported Features Notification"
+	"Remote Host Supported Features Notification",
+	"LE Meta"
 };
 
 
@@ -722,43 +723,58 @@ const char*
 BluetoothCommandOpcode(uint16 opcode)
 {
 	CALLED();
-	// NOTE: BT implementations beyond 2.1
-	// could specify new commands with OCF numbers
-	// beyond the boundaries of the arrays and crash.
-	// But only our stack could issue them so its under
-	// our control.
+	// The opcode arrives in Command Complete/Status events emitted by the
+	// controller: an OCF of 0, or one beyond the named commands (BT
+	// implementations beyond 2.1 specify new ones), must not index outside
+	// the tables.
+	const char** commands = NULL;
+	size_t count = 0;
+	const char* unknown = "Unknown command";
+
 	switch (GET_OPCODE_OGF(opcode)) {
 		case OGF_LINK_CONTROL:
-			return linkControlCommands[GET_OPCODE_OCF(opcode) - 1];
+			commands = linkControlCommands;
+			count = sizeof(linkControlCommands) / sizeof(const char*);
 			break;
 
 		case OGF_LINK_POLICY:
-			return linkPolicyCommands[GET_OPCODE_OCF(opcode) - 1];
+			commands = linkPolicyCommands;
+			count = sizeof(linkPolicyCommands) / sizeof(const char*);
 			break;
 
 		case OGF_CONTROL_BASEBAND:
-			return controllerBasebandCommands[GET_OPCODE_OCF(opcode) - 1];
+			commands = controllerBasebandCommands;
+			count = sizeof(controllerBasebandCommands) / sizeof(const char*);
+			// Write LE Host Support (0x6D) lies beyond the named commands
+			unknown = "Baseband command beyond 2.1";
 			break;
 
 		case OGF_INFORMATIONAL_PARAM:
-			return informationalParametersCommands[GET_OPCODE_OCF(opcode) - 1];
+			commands = informationalParametersCommands;
+			count = sizeof(informationalParametersCommands)
+				/ sizeof(const char*);
 			break;
 
 		case OGF_STATUS_PARAM:
-			return statusParametersCommands[GET_OPCODE_OCF(opcode) - 1];
+			commands = statusParametersCommands;
+			count = sizeof(statusParametersCommands) / sizeof(const char*);
 			break;
 
 		case OGF_TESTING_CMD:
-			return testingCommands[GET_OPCODE_OCF(opcode) - 1];
+			commands = testingCommands;
+			count = sizeof(testingCommands) / sizeof(const char*);
 			break;
 		case OGF_VENDOR_CMD:
 			return "Vendor specific command";
-			break;
 		default:
 			return "Unknown command";
-			break;
 	}
 
+	uint16 ocf = GET_OPCODE_OCF(opcode);
+	if (ocf < 1 || ocf > count)
+		return unknown;
+
+	return commands[ocf - 1];
 }
 
 
@@ -766,7 +782,8 @@ const char*
 BluetoothEvent(uint8 event)
 {
 	CALLED();
-	if (event < sizeof(bluetoothEvents) / sizeof(const char*))
+	// the names start at event code 1
+	if (event >= 1 && event <= sizeof(bluetoothEvents) / sizeof(const char*))
 		return bluetoothEvents[event - 1];
 	else
 		return "Event out of Range!";
