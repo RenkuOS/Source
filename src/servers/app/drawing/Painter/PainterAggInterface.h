@@ -35,6 +35,13 @@ struct PainterAggInterface {
 	{
 	}
 
+	//! Strokes, fills and text share the rasterizers, each sets what it needs.
+	void SetFillingRule(agg::filling_rule_e rule)
+	{
+		fRasterizer.filling_rule(rule);
+		fSubpixRasterizer.filling_rule(rule);
+	}
+
 	agg::rendering_buffer	fBuffer;
 
 	// AGG rendering and rasterization classes
