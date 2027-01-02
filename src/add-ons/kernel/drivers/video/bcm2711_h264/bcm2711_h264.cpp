@@ -25,6 +25,8 @@
 	Locks: userLock makes the calls of one descriptor take turns. lock guards
 	the buffers' states against the hook, which runs in bcm2711_vchiq's
 	receiving thread; never wait for an answer of the firmware with it.
+	sListLock guards the list of the decoders in use. It is taken with a
+	userLock held; the other way round only by trying (see take_idle_decoder()).
 */
 
 
@@ -42,6 +44,7 @@
 #include <kernel.h>
 #include <lock.h>
 #include <util/AutoLock.h>
+#include <util/DoublyLinkedList.h>
 
 #include "mmal_protocol.h"
 
@@ -66,6 +69,10 @@ static const uint32 kMaxInputSize = 1024 * 1024;
 
 static const bigtime_t kReplyTimeout = 3000000;
 static const bigtime_t kReturnTimeout = 1000000;
+
+// A player calls for every picture: one that has not for this long is paused,
+// at its end, or forgotten.
+static const bigtime_t kIdleTime = 500000;
 
 enum {
 	OUTPUT_OURS,
@@ -101,9 +108,13 @@ struct port {
 	mmal_format			info;
 };
 
-struct decoder {
+struct decoder : DoublyLinkedListLinkImpl<decoder> {
 	mutex				userLock;
 	bool				isSetUp;
+		// it is in sDecoders
+	bool				taken;
+		// it was, until another program needed the firmware's decoder
+	bigtime_t			lastUse;
 	vchiq_service*		service;
 	uint32				component;
 	port				control;
@@ -145,6 +156,7 @@ static bcm2711_mailbox_module_info* sMailbox;
 static bcm2711_vchiq_module_info* sVchiq;
 
 static mutex sListLock = MUTEX_INITIALIZER("bcm2711 h264 decoders");
+static DoublyLinkedList<decoder> sDecoders;
 static uint32 sDecoderCount;
 	// with those being set up or closed, and lost ones
 static uint32 sNextContext;
@@ -755,6 +767,7 @@ static void
 init_decoder(decoder* device)
 {
 	device->isSetUp = false;
+	device->taken = false;
 	device->service = NULL;
 	device->component = 0;
 	memset(&device->control, 0, sizeof(port));
@@ -774,6 +787,45 @@ init_decoder(decoder* device)
 }
 
 
+/*!	Takes the firmware's decoder from the descriptor that has not used it for
+	the longest time, if that is at least kIdleTime, or that never used it.
+	Its next call fails, and its owner goes on in software.
+*/
+static bool
+take_idle_decoder()
+{
+	MutexLocker locker(sListLock);
+	decoder* idle = NULL;
+	DoublyLinkedList<decoder>::Iterator iterator = sDecoders.GetIterator();
+	while (decoder* device = iterator.Next()) {
+		// the lock is held during a call: that one is not idle
+		if (mutex_trylock(&device->userLock) != B_OK)
+			continue;
+		if (device->lastUse <= system_time() - kIdleTime
+			&& (idle == NULL || device->lastUse < idle->lastUse)) {
+			if (idle != NULL)
+				mutex_unlock(&idle->userLock);
+			idle = device;
+		} else
+			mutex_unlock(&device->userLock);
+	}
+	if (idle == NULL)
+		return false;
+	sDecoders.Remove(idle);
+	locker.Unlock();
+
+	// its userLock keeps h264_free() away
+	close_decoder(idle);
+	init_decoder(idle);
+	idle->taken = true;
+
+	// h264_free() takes sListLock, too, before it destroys the lock
+	locker.Lock();
+	mutex_unlock(&idle->userLock);
+	return true;
+}
+
+
 static status_t
 set_up(decoder* device, bcm2711_h264_setup& setup)
 {
@@ -786,8 +838,12 @@ set_up(decoder* device, bcm2711_h264_setup& setup)
 
 	uint32 limit = max_decoders();
 	MutexLocker locker(sListLock);
-	if (sDecoderCount >= limit)
-		return B_BUSY;
+	while (sDecoderCount >= limit) {
+		locker.Unlock();
+		if (!take_idle_decoder())
+			return B_BUSY;
+		locker.Lock();
+	}
 	sDecoderCount++;
 	locker.Unlock();
 
@@ -804,6 +860,10 @@ set_up(decoder* device, bcm2711_h264_setup& setup)
 		setup.height);
 	setup.input_size = device->inputSize;
 	device->isSetUp = true;
+	device->taken = false;
+	device->lastUse = 0;
+	locker.Lock();
+	sDecoders.Add(device);
 	return B_OK;
 }
 
@@ -1055,9 +1115,17 @@ h264_free(void* cookie)
 {
 	decoder* device = (decoder*)cookie;
 	mutex_lock(&device->userLock);
-	if (device->isSetUp)
+	if (device->isSetUp) {
+		MutexLocker locker(sListLock);
+		sDecoders.Remove(device);
+		locker.Unlock();
 		close_decoder(device);
+	}
 	mutex_unlock(&device->userLock);
+
+	// take_idle_decoder() may still be about to leave mutex_unlock()
+	mutex_lock(&sListLock);
+	mutex_unlock(&sListLock);
 	mutex_destroy(&device->lock);
 	mutex_destroy(&device->userLock);
 	delete device;
@@ -1118,9 +1186,11 @@ h264_control(void* cookie, uint32 op, void* buffer, size_t length)
 	if (op < BCM2711_H264_SEND || op > BCM2711_H264_FLUSH)
 		return B_DEV_INVALID_IOCTL;
 	if (!device->isSetUp)
-		return B_NO_INIT;
+		return device->taken ? B_CANCELED : B_NO_INIT;
 
-	return use_decoder(device, op, buffer);
+	status_t status = use_decoder(device, op, buffer);
+	device->lastUse = system_time();
+	return status;
 }
 
 

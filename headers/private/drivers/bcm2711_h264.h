@@ -17,7 +17,9 @@
 
 	There are only one or two decoders in the whole system, so be ready to
 	decode in software: BCM2711_H264_SETUP fails with B_BUSY if all are in
-	use.
+	use. One that had no call for half a second is taken away when another
+	program needs it. All its calls then fail with B_CANCELED; it can be set
+	up again, and starts at a key frame.
 */
 
 #define BCM2711_H264_DEVICE		"/dev/video/bcm2711_h264/0"
