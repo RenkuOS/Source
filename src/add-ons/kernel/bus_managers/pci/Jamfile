@@ -6,6 +6,7 @@ UsePrivateHeaders [ FDirName kernel util ] ;
 
 KernelAddon pci :
 	pci.cpp
+	pci_aspm_logic.cpp
 	pci_fixup.cpp
 	pci_info.cpp
 	pci_io.cpp
