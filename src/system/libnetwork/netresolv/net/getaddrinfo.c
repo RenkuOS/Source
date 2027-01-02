@@ -121,9 +121,51 @@ static const char in6_loopback[] = {
 };
 #endif
 
+#if defined(INET6) && defined(__HAIKU__)
+/*
+ * Haiku has no kernel address selection policy table (the BSD
+ * IPV6CTL_ADDRCTLPOLICY sysctl), so getaddrinfo() uses the default
+ * policy table of RFC 6724 section 2.1 instead. The layout follows the
+ * BSD struct in6_addrpolicy (netinet6/in6_var.h) so that the KAME
+ * destination address selection code below works unchanged.
+ */
+struct in6_addrpolicy {
+	struct sockaddr_in6 addr;	/* prefix address */
+	struct sockaddr_in6 addrmask;	/* prefix mask */
+	int preced;			/* precedence */
+	int label;			/* matching label */
+};
+
+static const struct {
+	uint8_t prefix[16];
+	int prefixlen;
+	int preced;
+	int label;
+} gai_default_policy[] = {
+	/* ::1/128 */
+	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }, 128, 50, 0 },
+	/* ::/0 */
+	{ { 0 }, 0, 40, 1 },
+	/* ::ffff:0:0/96 (IPv4 destinations and sources) */
+	{ { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff }, 96, 35, 4 },
+	/* 2002::/16 (6to4) */
+	{ { 0x20, 0x02 }, 16, 30, 2 },
+	/* 2001::/32 (Teredo) */
+	{ { 0x20, 0x01, 0, 0 }, 32, 5, 5 },
+	/* fc00::/7 (ULA) */
+	{ { 0xfc }, 7, 3, 13 },
+	/* ::/96 (IPv4-compatible, deprecated) */
+	{ { 0 }, 96, 1, 3 },
+	/* fec0::/10 (site-local, deprecated) */
+	{ { 0xfe, 0xc0 }, 10, 1, 11 },
+	/* 3ffe::/16 (6bone, returned) */
+	{ { 0x3f, 0xfe }, 16, 1, 12 },
+};
+#endif
+
 struct policyqueue {
 	TAILQ_ENTRY(policyqueue) pc_entry;
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	struct in6_addrpolicy pc_policy;
 #endif
 };
@@ -203,6 +245,7 @@ struct ai_order {
 	struct policyqueue *aio_dstpolicy;
 	struct addrinfo *aio_ai;
 	int aio_matchlen;
+	int aio_index;		/* position in the original list (rule 10) */
 };
 
 static const ns_src default_dns_files[] = {
@@ -764,6 +807,7 @@ reorder(struct addrinfo *sentinel, struct servent_data *svd)
 
 	for (i = 0, ai = sentinel->ai_next; i < n; ai = ai->ai_next, i++) {
 		aio[i].aio_ai = ai;
+		aio[i].aio_index = i;
 		aio[i].aio_dstscope = gai_addr2scopetype(ai->ai_addr);
 		aio[i].aio_dstpolicy = match_addrselectpolicy(ai->ai_addr,
 							      &policyhead);
@@ -822,6 +866,35 @@ get_addrselectpolicy(struct policyhead *head)
 
 	free(buf);
 	return 1;
+#elif defined(INET6)
+	size_t i;
+
+	for (i = 0; i < __arraycount(gai_default_policy); i++) {
+		struct policyqueue *new;
+		struct in6_addrpolicy *pol;
+		int bits = gai_default_policy[i].prefixlen;
+		int byte;
+
+		if ((new = malloc(sizeof(*new))) == NULL) {
+			free_addrselectpolicy(head); /* make the list empty */
+			return 0;
+		}
+		memset(new, 0, sizeof(*new));
+		pol = &new->pc_policy;
+		pol->addr.sin6_family = AF_INET6;
+		pol->addr.sin6_len = sizeof(pol->addr);
+		memcpy(&pol->addr.sin6_addr, gai_default_policy[i].prefix, 16);
+		pol->addrmask.sin6_family = AF_INET6;
+		pol->addrmask.sin6_len = sizeof(pol->addrmask);
+		for (byte = 0; bits > 0; byte++, bits -= 8) {
+			pol->addrmask.sin6_addr.s6_addr[byte]
+			    = bits >= 8 ? 0xff : (uint8_t)(0xff << (8 - bits));
+		}
+		pol->preced = gai_default_policy[i].preced;
+		pol->label = gai_default_policy[i].label;
+		TAILQ_INSERT_TAIL(head, new, pc_entry);
+	}
+	return 1;
 #else
 	return 0;
 #endif
@@ -842,7 +915,7 @@ free_addrselectpolicy(struct policyhead *head)
 static struct policyqueue *
 match_addrselectpolicy(struct sockaddr *addr, struct policyhead *head)
 {
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	struct policyqueue *ent, *bestent = NULL;
 	struct in6_addrpolicy *pol;
 	int curmatchlen, bestmatchlen = -1;
@@ -967,6 +1040,24 @@ set_source(struct ai_order *aio, struct policyhead *ph,
 		aio->aio_srcsa.sa_family = AF_UNSPEC;
 		goto cleanup;
 	}
+#ifdef __HAIKU__
+	/*
+	 * A stack that connects but leaves the socket without a source
+	 * address has no usable source for this destination (rule 1).
+	 */
+	if ((aio->aio_srcsa.sa_family == AF_INET
+		&& ((struct sockaddr_in *)(void *)&aio->aio_srcsa)->sin_addr.s_addr
+		    == INADDR_ANY)
+#ifdef INET6
+	    || (aio->aio_srcsa.sa_family == AF_INET6
+		&& IN6_IS_ADDR_UNSPECIFIED(
+		    &((struct sockaddr_in6 *)(void *)&aio->aio_srcsa)->sin6_addr))
+#endif
+	    ) {
+		aio->aio_srcsa.sa_family = AF_UNSPEC;
+		goto cleanup;
+	}
+#endif
 	aio->aio_srcscope = gai_addr2scopetype(&aio->aio_srcsa);
 	aio->aio_srcpolicy = match_addrselectpolicy(&aio->aio_srcsa, ph);
 	aio->aio_matchlen = matchlen(&aio->aio_srcsa, aio->aio_ai->ai_addr);
@@ -1074,7 +1165,7 @@ comp_dst(const void *arg1, const void *arg2)
 	/* XXX: not implemented yet */
 
 	/* Rule 5: Prefer matching label. */
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	if (dst1->aio_srcpolicy && dst1->aio_dstpolicy &&
 	    dst1->aio_srcpolicy->pc_policy.label ==
 	    dst1->aio_dstpolicy->pc_policy.label &&
@@ -1094,7 +1185,7 @@ comp_dst(const void *arg1, const void *arg2)
 #endif
 
 	/* Rule 6: Prefer higher precedence. */
-#if defined(INET6) && !defined(__HAIKU__)
+#if defined(INET6)
 	if (dst1->aio_dstpolicy &&
 	    (dst2->aio_dstpolicy == NULL ||
 	     dst1->aio_dstpolicy->pc_policy.preced >
@@ -1137,8 +1228,13 @@ comp_dst(const void *arg1, const void *arg2)
 		}
 	}
 
-	/* Rule 10: Otherwise, leave the order unchanged. */
-	return -1;
+	/*
+	 * Rule 10: Otherwise, leave the order unchanged.
+	 * qsort() is not stable: compare the original positions, so that
+	 * equal entries keep their order and the comparison stays
+	 * consistent (comparing an entry with itself gives 0).
+	 */
+	return dst1->aio_index - dst2->aio_index;
 }
 
 /*
