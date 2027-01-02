@@ -1,0 +1,74 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# check_kernel_fpu_state <objdump> <file or directory> ...
+#
+# The 32-bit x86 kernel does not save the x87, MMX and SSE registers when it
+# is entered: it swaps them when it switches threads. Until then they hold
+# what the thread that was interrupted, took a page fault or made a system
+# call put there, so kernel code must not use them. The kernel and its
+# add-ons are built with -mno-80387 -mno-mmx -mno-sse for that
+# (KernelArchitectureSetup in build/jam/ArchitectureRules), and what
+# floating point arithmetic they do is done in integer code
+# (src/system/kernel/lib/arch/x86/soft_float.c).
+#
+# This disassembles the given objects (the kernel, kernel add-ons, their .o
+# files; directories are searched for ELF files) and lists every x87
+# instruction and every instruction that names an MMX or SSE register. The
+# instructions that save, restore and initialize the state are allowed:
+# fxsave, fxrstor, fnsave, frstor, fninit, fnclex, fnstsw and fwait.
+#
+# The userland servers of userlandfs and netfs are built below
+# add-ons/kernel as well. They are not kernel code and may use the registers;
+# leave their directories out.
+#
+# Exits with 1 if anything was found, e.g.:
+#   check_kernel_fpu_state i586-pc-haiku-objdump \
+#     generated/objects/haiku/x86_gcc2/release/system/kernel/kernel_x86 \
+#     generated/objects/haiku/x86_gcc2/release/add-ons/kernel
+
+if [ $# -lt 2 ]; then
+	echo "usage: $0 <objdump> <file or directory> ..." >&2
+	exit 2
+fi
+
+objdump=$1
+shift
+
+files=0
+found=0
+
+for file in $(find "$@" -type f | sort); do
+	# ELF files only
+	[ "$(head -c 4 "$file" | od -An -c | tr -d ' ')" = "177ELF" ] || continue
+	files=$((files + 1))
+	hits=$("$objdump" -d --no-show-raw-insn "$file" 2>/dev/null | awk '
+		/^[0-9a-f]+ <.*>:$/ {
+			function_name = $2
+			next
+		}
+		{
+			# address, tab, instruction
+			if (split($0, columns, "\t") < 2)
+				next
+			instruction = columns[2]
+			split(instruction, words, " ")
+			mnemonic = words[1]
+			if (mnemonic ~ /^(fxsave|fxrstor|fnsave|frstor|fninit|fnclex|fnstsw|fwait)$/)
+				next
+			if ((mnemonic ~ /^f[a-z0-9]+$/ && mnemonic != "fs") ||
+				mnemonic == "emms" ||
+				instruction ~ /%[xyz]?mm[0-9]/) {
+				sub(/[ \t]+$/, "", instruction)
+				print function_name " " instruction
+			}
+		}')
+	if [ -n "$hits" ]; then
+		found=$((found + 1))
+		echo "$file: $(echo "$hits" | wc -l) instruction(s), the first:"
+		echo "$hits" | head -3
+	fi
+done
+
+echo "$files ELF file(s) checked, $found with x87, MMX or SSE instructions"
+[ $found -eq 0 ]
