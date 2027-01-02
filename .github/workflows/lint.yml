@@ -210,3 +210,40 @@ jobs:
               echo "::error::Formatting differs on changed lines. Run: git clang-format ${BASE}"
               exit 1 ;;
           esac
+
+      # ---------------------------------------------------- Security lint
+      # Diff-scoped and advisory (warning-only): legacy occurrences in the
+      # tree are grandfathered, and matched added/modified lines under
+      # src/system/kernel/, src/add-ons/kernel/, and src/servers/ emit CI
+      # warnings without failing PRs (suppressible via "security-lint: ignore").
+      - name: Security lint on added lines (advisory)
+        run: |
+          set -uo pipefail
+          added_code="$(git diff -U0 "${BASE}" HEAD -- \
+            'src/system/kernel/' 'src/add-ons/kernel/' 'src/servers/' \
+            | awk '
+              /^\+\+\+ b\// {
+                file = substr($0, 7)
+                keep = (file ~ /\.(c|cc|cpp|cxx|h|hh|hpp|hxx)$/)
+                next
+              }
+              keep && /^\+[^+]/ {
+                line = substr($0, 2)
+                if (line ~ /^[[:space:]]*(\/\/|\/\*|\*([[:space:]]|$|\/))/) next
+                if (line ~ /security-lint:[[:space:]]*ignore/) next
+                print file ": " line
+              }' || true)"
+
+          check_pattern() {
+            local label="$1" regex="$2"
+            local hits
+            hits="$(printf '%s\n' "${added_code}" | grep -E "${regex}" || true)"
+            if [ -n "${hits}" ]; then
+              echo "::warning::Security lint (${label}) matched added lines:"
+              printf '%s\n' "${hits}" | head -n 20
+            fi
+          }
+
+          check_pattern "unsafe C string/format API" '\b(strcpy|strcat|sprintf|vsprintf|gets)\s*\('
+          check_pattern "raw pointer IPC (FindPointer)" '(\.|->)FindPointer\s*\('
+          check_pattern "unauthenticated ReturnAddress().Team()" 'ReturnAddress\(\)\.Team\('
