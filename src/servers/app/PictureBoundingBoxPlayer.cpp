@@ -11,11 +11,13 @@
 
 #include "PictureBoundingBoxPlayer.h"
 
+#include <math.h>
 #include <new>
 #include <stdio.h>
 
 #include "DrawState.h"
 #include "GlobalFontManager.h"
+#include "GlyphLayoutEngine.h"
 #include "Layer.h"
 #include "ServerApp.h"
 #include "ServerBitmap.h"
@@ -33,6 +35,7 @@
 #include <PicturePlayer.h>
 #include <PictureProtocol.h>
 #include <Shape.h>
+#include <ShapePrivate.h>
 #include <StackOrHeapArray.h>
 
 
@@ -45,6 +48,10 @@
 
 
 typedef PictureBoundingBoxPlayer::State BoundingBoxState;
+
+
+static void get_polygon_frame(const BPoint* points, int32 numPoints,
+	BRect* frame);
 
 
 // #pragma mark - PictureBoundingBoxPlayer::State
@@ -92,46 +99,37 @@ public:
 		return transform;
 	}
 
-	void IncludeRect(BRect& rect)
+	void IncludeRect(BRect rect)
 	{
-		_AffineTransformRect(rect);
+		if (!fDrawState->CombinedTransform().IsIdentity()) {
+			// Painter rounds to whole pixels before it applies the transform,
+			// which might enlarge them.
+			rect.left--;
+			rect.top--;
+			rect.right += 2;
+			rect.bottom += 2;
+
+			BPoint corners[4] = { rect.LeftTop(), rect.RightTop(),
+				rect.LeftBottom(), rect.RightBottom() };
+			for (int32 i = 0; i < 4; i++)
+				ApplyAffineTransform(corners[i]);
+			get_polygon_frame(corners, 4, &rect);
+		}
+
 		*fBoundingBox = (*fBoundingBox) | rect;
 	}
 
-private:
-	void _AffineTransformRect(BRect& rect)
+	//!	Like Painter, this transforms around the current origin.
+	void ApplyAffineTransform(BPoint& point) const
 	{
-		BAffineTransform transform = fDrawState->CombinedTransform();
-		if (transform.IsIdentity())
-			return;
+		BPoint origin(0, 0);
+		PenToLocalTransform().Apply(&origin);
+		origin.Set((int32)origin.x, (int32)origin.y);
 
-		BPoint transformedShape[4];
-		transformedShape[0] = rect.LeftTop();
-		transformedShape[1] = rect.LeftBottom();
-		transformedShape[2] = rect.RightTop();
-		transformedShape[3] = rect.RightBottom();
-
-		transform.Apply(&transformedShape[0], 4);
-
-		float minX = INT_MAX;
-		float minY = INT_MAX;
-		float maxX = INT_MIN;
-		float maxY = INT_MIN;
-
-		for (uint32 i = 0; i < 4; i++) {
-			if (transformedShape[i].x < minX)
-				minX = transformedShape[i].x;
-			else if (transformedShape[i].x > maxX)
-				maxX = transformedShape[i].x;
-			if (transformedShape[i].y < minY)
-				minY = transformedShape[i].y;
-			else if (transformedShape[i].y > maxY)
-				maxY = transformedShape[i].y;
-		}
-
-		rect.Set(minX, minY, maxX, maxY);
+		point -= origin;
+		fDrawState->CombinedTransform().Apply(&point);
+		point += origin;
 	}
-
 
 private:
 	ObjectDeleter<DrawState>
@@ -145,7 +143,8 @@ private:
 
 class BoundingBoxCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	BoundingBoxCallbacks(BoundingBoxState* const state);
+	BoundingBoxCallbacks(BoundingBoxState* const state,
+		BObjectList<ServerPicture>* pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -213,13 +212,20 @@ public:
 	virtual void StrokeLineGradient(const BPoint& start, const BPoint& end, BGradient& gradient);
 
 private:
+	void _IncludeText(const char* string, size_t length, const escapement_delta* delta,
+		const BPoint locations[], size_t locationCount);
+
+private:
 	BoundingBoxState* const fState;
+	BObjectList<ServerPicture>* const fPictures;
 };
 
 
-BoundingBoxCallbacks::BoundingBoxCallbacks(BoundingBoxState* const state)
+BoundingBoxCallbacks::BoundingBoxCallbacks(BoundingBoxState* const state,
+	BObjectList<ServerPicture>* pictures)
 	:
-	fState(state)
+	fState(state),
+	fPictures(pictures)
 {
 }
 
@@ -253,12 +259,22 @@ get_polygon_frame(const BPoint* points, int32 numPoints, BRect* frame)
 }
 
 
-template<class RectType>
 static void
-expand_rect_for_pen_size(BoundingBoxState* state, RectType& rect)
+expand_rect_for_pen_size(BoundingBoxState* state, BRect& rect,
+	bool hasJoins = false)
 {
-	float penInset = -((state->GetDrawState()->PenSize() / 2.0f) + 1.0f);
-	rect.InsetBy(penInset, penInset);
+	const DrawState* drawState = state->GetDrawState();
+	float extent = drawState->PenSize() / 2.0f;
+	if (hasJoins && drawState->LineJoinMode() == B_MITER_JOIN) {
+		// A join that exceeds the limit is cut off a bit behind it, see
+		// agg::math_stroke::calc_miter().
+		extent *= max_c(drawState->MiterLimit(), 1.0f) + 1.0f;
+	} else {
+		// the corners of square caps
+		extent *= M_SQRT2;
+	}
+	extent += 1.0f;
+	rect.InsetBy(-extent, -extent);
 }
 
 
@@ -309,13 +325,22 @@ BoundingBoxCallbacks::StrokeLine(const BPoint& _start,
 }
 
 
+//!	Invalid rects are drawn, too, as in make_rect_valid() in DrawingEngine.
+static BRect
+valid_rect(const BRect& rect)
+{
+	return BRect(min_c(rect.left, rect.right), min_c(rect.top, rect.bottom),
+		max_c(rect.left, rect.right), max_c(rect.top, rect.bottom));
+}
+
+
 void
 BoundingBoxCallbacks::DrawRect(const BRect& _rect, bool fill)
 {
 	TRACE_BB("%p draw rect fill=%d %.2f %.2f %.2f %.2f\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	fState->PenToLocalTransform().Apply(&rect);
 	if (!fill)
 		expand_rect_for_pen_size(fState, rect);
@@ -343,16 +368,7 @@ determine_bounds_bezier(BoundingBoxState* state, const BPoint viewPoints[4],
 	// performance here.
 	BPoint points[4];
 	state->PenToLocalTransform().Apply(points, viewPoints, 4);
-	BPoint topLeft = points[0];
-	BPoint bottomRight = points[0];
-	for (uint32 index = 1; index < 4; index++) {
-		if (points[index].x < topLeft.x || points[index].y < topLeft.y)
-			topLeft = points[index];
-		if (points[index].x > topLeft.x || points[index].y > topLeft.y)
-			bottomRight = points[index];
-	}
-	outRect.SetLeftTop(topLeft);
-	outRect.SetRightBottom(bottomRight);
+	get_polygon_frame(points, 4, &outRect);
 }
 
 
@@ -371,7 +387,7 @@ BoundingBoxCallbacks::DrawBezier(const BPoint viewPoints[4], bool fill)
 	BRect rect;
 	determine_bounds_bezier(fState, viewPoints, rect);
 	if (!fill)
-		expand_rect_for_pen_size(fState, rect);
+		expand_rect_for_pen_size(fState, rect, true);
 	fState->IncludeRect(rect);
 }
 
@@ -382,10 +398,14 @@ BoundingBoxCallbacks::DrawEllipse(const BRect& _rect, bool fill)
 	TRACE_BB("%p draw ellipse fill=%d (%.2f %.2f) (%.2f %.2f)\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	fState->PenToLocalTransform().Apply(&rect);
 	if (!fill)
 		expand_rect_for_pen_size(fState, rect);
+	else {
+		// Arcs may reach a little beyond the rect.
+		rect.InsetBy(-1, -1);
+	}
 	fState->IncludeRect(rect);
 }
 
@@ -418,27 +438,212 @@ BoundingBoxCallbacks::DrawPolygon(size_t numPoints,
 	const BPoint viewPoints[], bool, bool fill)
 {
 	TRACE_BB("%p draw polygon fill=%d (%ld points)\n", fState, fill, numPoints);
+	if (numPoints == 0)
+		return;
 
 	BRect rect;
 	determine_bounds_polygon(fState, numPoints, viewPoints, rect);
 	if (!fill)
-		expand_rect_for_pen_size(fState, rect);
+		expand_rect_for_pen_size(fState, rect, true);
 	fState->IncludeRect(rect);
+}
+
+
+static BRect
+determine_bounds_shape(const BShape& shape)
+{
+	// This encloses all points, and with them everything but the arcs.
+	BRect bounds = shape.Bounds();
+
+	const shape_data* data
+		= BShape::Private(const_cast<BShape&>(shape)).PrivateData();
+	int32 index = 0;
+	for (int32 i = 0; i < data->opCount; i++) {
+		const uint32 op = data->opList[i] & 0xff000000;
+		const int32 count = data->opList[i] & 0x00ffffff;
+		if ((op & OP_MOVETO) != 0)
+			index++;
+		if (count > data->ptCount - index)
+			break;
+
+		if ((op & (OP_LARGE_ARC_TO_CW | OP_LARGE_ARC_TO_CCW
+				| OP_SMALL_ARC_TO_CW | OP_SMALL_ARC_TO_CCW)) != 0
+			&& index > 0) {
+			for (int32 arc = index; arc + 3 <= index + count; arc += 3) {
+				const BPoint start = data->ptList[arc - 1];
+				const BPoint radii = data->ptList[arc];
+				const BPoint end = data->ptList[arc + 2];
+				const float minRadius = min_c(fabsf(radii.x), fabsf(radii.y));
+				const float maxRadius = max_c(fabsf(radii.x), fabsf(radii.y));
+				if (minRadius == 0)
+					continue;
+
+				// No two points of an ellipse are further apart than this. AGG
+				// enlarges radii that are too small up to sqrt(10) times,
+				// beyond that it draws a line.
+				float scale = hypotf(end.x - start.x, end.y - start.y)
+					/ (2 * minRadius);
+				scale = min_c(max_c(scale, 1.0f), 3.2f);
+				const float extent = 2 * maxRadius * scale;
+				bounds = bounds | BRect(end.x - extent, end.y - extent,
+					end.x + extent, end.y + extent);
+			}
+		}
+		index += count;
+	}
+
+	return bounds;
 }
 
 
 void
 BoundingBoxCallbacks::DrawShape(const BShape& shape, bool fill)
 {
-	BRect rect = shape.Bounds();
+	BRect rect = determine_bounds_shape(shape);
 
 	TRACE_BB("%p stroke shape (bounds %.2f %.2f %.2f %.2f)\n", fState,
 		rect.left, rect.top, rect.right, rect.bottom);
 
-	fState->PenToLocalTransform().Apply(&rect);
+	// Shapes are offset by the pen location, see ShapePainter::Draw().
+	const DrawState* drawState = fState->GetDrawState();
+	BPoint offset = drawState->PenLocation();
+	fState->PenToLocalTransform().Apply(&offset);
+	const float scale = drawState->CombinedScale();
+	rect.Set(rect.left * scale + offset.x, rect.top * scale + offset.y,
+		rect.right * scale + offset.x, rect.bottom * scale + offset.y);
+
 	if (!fill)
-		expand_rect_for_pen_size(fState, rect);
+		expand_rect_for_pen_size(fState, rect, true);
 	fState->IncludeRect(rect);
+}
+
+
+/*!	Determines the bounds of a text and where it ends, before the rotation and
+	shear of the font are applied. Given locations are not subject to these, so
+	they are mapped to where the transform puts them back in place.
+*/
+class TextBoundsConsumer {
+public:
+	TextBoundsConsumer(const Transformable* locationTransform)
+		:
+		fBounds(INT_MAX, INT_MAX, INT_MIN, INT_MIN),
+		fEnd(0, 0),
+		fLocationTransform(locationTransform),
+		fOffsetX(0),
+		fOffsetY(0)
+	{
+	}
+
+	bool NeedsVector() { return false; }
+	void Start() {}
+
+	void Finish(double x, double y)
+	{
+		fEnd.Set(x + fOffsetX, y + fOffsetY);
+	}
+
+	void ConsumeEmptyGlyph(int32 index, uint32 charCode, double x, double y)
+	{
+		_MapLocation(x, y);
+	}
+
+	bool ConsumeGlyph(int32 index, uint32 charCode, const GlyphCache* glyph,
+		FontCacheEntry* entry, double x, double y, double advanceX,
+		double advanceY)
+	{
+		_MapLocation(x, y);
+
+		const agg::rect_i& r = glyph->bounds;
+		if (r.is_valid()) {
+			fBounds = fBounds | BRect(r.x1 + x, r.y1 + y, r.x2 + x + 1,
+				r.y2 + y + 1);
+		}
+		return true;
+	}
+
+	const BRect& Bounds() const { return fBounds; }
+	const BPoint& End() const { return fEnd; }
+
+private:
+	void _MapLocation(double& x, double& y)
+	{
+		if (fLocationTransform == NULL)
+			return;
+
+		const double locationX = x;
+		const double locationY = y;
+		fLocationTransform->InverseTransform(&x, &y);
+		fOffsetX = x - locationX;
+		fOffsetY = y - locationY;
+	}
+
+private:
+	BRect					fBounds;
+	BPoint					fEnd;
+	const Transformable*	fLocationTransform;
+	double					fOffsetX;
+	double					fOffsetY;
+};
+
+
+/*!	Includes a text at the pen location or, if given, at the \a locations, and
+	moves the pen to its end. See AGGTextRenderer for how it is drawn.
+*/
+void
+BoundingBoxCallbacks::_IncludeText(const char* string, size_t length,
+	const escapement_delta* delta, const BPoint locations[], size_t locationCount)
+{
+	DrawState* const drawState = fState->GetDrawState();
+	const ServerFont font = drawState->Font();
+	const Transformable transform(font.EmbeddedTransformation());
+
+	TextBoundsConsumer consumer(locations != NULL ? &transform : NULL);
+	if (!GlyphLayoutEngine::LayoutGlyphs(consumer, font, string, length,
+			locations != NULL ? (int32)locationCount : INT32_MAX, delta,
+			font.Spacing(), locations)) {
+		return;
+	}
+
+	BPoint offset(0, 0);
+	if (locations == NULL) {
+		offset = drawState->PenLocation();
+		fState->PenToLocalTransform().Apply(&offset);
+	}
+
+	BPoint end = consumer.End();
+	BRect bounds = consumer.Bounds();
+	if (bounds.IsValid()) {
+		const float halfLineWidth = font.Size() / 24;
+		if ((font.Face() & B_UNDERSCORE_FACE) != 0) {
+			const float y = end.y + 2;
+			bounds = bounds | BRect(bounds.left, y - halfLineWidth,
+				bounds.right, y + halfLineWidth);
+		}
+		if ((font.Face() & B_STRIKEOUT_FACE) != 0) {
+			font_height height;
+			font.GetHeight(height);
+			const float y = end.y - (height.ascent + height.descent) / 4;
+			bounds = bounds | BRect(bounds.left, y - halfLineWidth,
+				bounds.right, y + halfLineWidth);
+		}
+
+		// One pixel is for rounded locations. The outline for a false bold
+		// font has miter joins with AGG's default limit of 4.
+		const float inset = -1 - 4 * fabsf(font.FalseBoldWidth());
+		bounds.InsetBy(inset, inset);
+
+		bounds = transform.TransformBounds(bounds);
+		bounds.OffsetBy(offset);
+		fState->IncludeRect(bounds);
+	}
+
+	transform.Transform(&end);
+	end += offset;
+	fState->ApplyAffineTransform(end);
+	SimpleTransform localToPen;
+	drawState->InverseTransform(localToPen);
+	localToPen.Apply(&end);
+	drawState->SetPenLocation(end);
 }
 
 
@@ -448,20 +653,7 @@ BoundingBoxCallbacks::DrawString(const char* string, size_t length,
 {
 	TRACE_BB("%p string '%s'\n", fState, string);
 
-	ServerFont font = fState->GetDrawState()->Font();
-
-	BRect rect;
-	font.GetBoundingBoxesForStrings((char**)&string, &length, 1, &rect,
-		B_SCREEN_METRIC, &delta);
-
-	BPoint location = fState->GetDrawState()->PenLocation();
-
-	fState->PenToLocalTransform().Apply(&location);
-	rect.OffsetBy(location);
-	fState->IncludeRect(rect);
-
-	fState->PenToLocalTransform().Apply(&location);
-	fState->GetDrawState()->SetPenLocation(location);
+	_IncludeText(string, length, &delta, NULL, 0);
 }
 
 
@@ -481,11 +673,23 @@ BoundingBoxCallbacks::DrawPixels(const BRect&, const BRect& _dest,
 void
 BoundingBoxCallbacks::DrawPicture(const BPoint& where, int32 token)
 {
-	TRACE_BB("%p picture (unimplemented)\n", fState);
+	TRACE_BB("%p picture\n", fState);
 
-	// TODO
-	(void)where;
-	(void)token;
+	if (fPictures == NULL)
+		return;
+
+	BReference<ServerPicture> picture(fPictures->ItemAt(token), false);
+	if (picture == NULL)
+		return;
+
+	fState->PushDrawState();
+	fState->GetDrawState()->SetOrigin(where);
+
+	fState->PushDrawState();
+	PictureBoundingBoxPlayer::Play(picture, fState);
+	fState->PopDrawState();
+
+	fState->PopDrawState();
 }
 
 
@@ -697,7 +901,7 @@ void
 BoundingBoxCallbacks::SetFontShear(float shear)
 {
 	ServerFont font;
-	font.SetShear(shear);
+	font.SetShear(shear * (180 / M_PI) + 90);
 	fState->GetDrawState()->SetFont(font, B_FONT_SHEAR);
 }
 
@@ -760,10 +964,8 @@ BoundingBoxCallbacks::BlendLayer(Layer* layer)
 {
 	TRACE_BB("%p nested layer\n", fState);
 
-	BRect boundingBox;
-	PictureBoundingBoxPlayer::Play(layer, fState->GetDrawState(), &boundingBox);
-	if (boundingBox.IsValid())
-		fState->IncludeRect(boundingBox);
+	// What the nested layer changes stays in effect after it.
+	PictureBoundingBoxPlayer::Play(layer, fState);
 }
 
 
@@ -773,7 +975,7 @@ BoundingBoxCallbacks::DrawRectGradient(const BRect& _rect, BGradient& gradient, 
 	TRACE_BB("%p draw rect gradient fill=%d %.2f %.2f %.2f %.2f\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	const SimpleTransform transform = fState->PenToLocalTransform();
 	transform.Apply(&rect);
 	transform.Apply(&gradient);
@@ -810,7 +1012,7 @@ BoundingBoxCallbacks::DrawBezierGradient(const BPoint controlPoints[4], BGradien
 	determine_bounds_bezier(fState, controlPoints, rect);
 	fState->PenToLocalTransform().Apply(&gradient);
 	if (!fill)
-		expand_rect_for_pen_size(fState, rect);
+		expand_rect_for_pen_size(fState, rect, true);
 	fState->IncludeRect(rect);
 }
 
@@ -821,12 +1023,16 @@ BoundingBoxCallbacks::DrawEllipseGradient(const BRect& _rect, BGradient& gradien
 	TRACE_BB("%p draw ellipse gradient fill=%d (%.2f %.2f) (%.2f %.2f)\n", fState, fill,
 		_rect.left, _rect.top, _rect.right, _rect.bottom);
 
-	BRect rect = _rect;
+	BRect rect = valid_rect(_rect);
 	const SimpleTransform transform = fState->PenToLocalTransform();
 	transform.Apply(&rect);
 	transform.Apply(&gradient);
 	if (!fill)
 		expand_rect_for_pen_size(fState, rect);
+	else {
+		// Arcs may reach a little beyond the rect.
+		rect.InsetBy(-1, -1);
+	}
 	fState->IncludeRect(rect);
 }
 
@@ -853,7 +1059,7 @@ BoundingBoxCallbacks::DrawPolygonGradient(size_t numPoints, const BPoint points[
 	determine_bounds_polygon(fState, numPoints, points, rect);
 	fState->PenToLocalTransform().Apply(&gradient);
 	if (!fill)
-		expand_rect_for_pen_size(fState, rect);
+		expand_rect_for_pen_size(fState, rect, true);
 	fState->IncludeRect(rect);
 }
 
@@ -861,18 +1067,7 @@ BoundingBoxCallbacks::DrawPolygonGradient(size_t numPoints, const BPoint points[
 void
 BoundingBoxCallbacks::DrawShapeGradient(const BShape& shape, BGradient& gradient, bool fill)
 {
-	BRect rect = shape.Bounds();
-
-	// FIXME: this doesn't work - ShapePainter uses ScreenTransform unconditionally
-	TRACE_BB("%p stroke shape gradient (bounds %.2f %.2f %.2f %.2f)\n", fState,
-		rect.left, rect.top, rect.right, rect.bottom);
-
-	const SimpleTransform transform = fState->PenToLocalTransform();
-	transform.Apply(&rect);
-	transform.Apply(&gradient);
-	if (!fill)
-		expand_rect_for_pen_size(fState, rect);
-	fState->IncludeRect(rect);
+	DrawShape(shape, fill);
 }
 
 
@@ -895,7 +1090,15 @@ void
 BoundingBoxCallbacks::DrawStringLocations(const char* string, size_t length,
 	const BPoint locations[], size_t locationCount)
 {
-	// TODO
+	if (locationCount == 0)
+		return;
+
+	BStackOrHeapArray<BPoint, 200> localLocations(locationCount);
+	if (!localLocations.IsValid())
+		return;
+
+	fState->PenToLocalTransform().Apply(localLocations, locations, locationCount);
+	_IncludeText(string, length, NULL, localLocations, locationCount);
 }
 
 
@@ -918,17 +1121,26 @@ BoundingBoxCallbacks::StrokeLineGradient(const BPoint& start, const BPoint& end,
 }
 
 
+/*!	Plays the picture in a copy of \a drawState itself, as for a layer. If it is
+	drawn in a pushed state, the caller must pass one.
+*/
 /* static */ void
 PictureBoundingBoxPlayer::Play(ServerPicture* picture,
 	const DrawState* drawState, BRect* outBoundingBox)
 {
 	State state(drawState, outBoundingBox);
+	Play(picture, &state);
+}
 
+
+/* static */ void
+PictureBoundingBoxPlayer::Play(ServerPicture* picture, State* state)
+{
 	BMallocIO* mallocIO = dynamic_cast<BMallocIO*>(picture->fData.Get());
 	if (mallocIO == NULL)
 		return;
 
-	BoundingBoxCallbacks callbacks(&state);
+	BoundingBoxCallbacks callbacks(state, picture->fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), ServerPicture::PictureList::Private(

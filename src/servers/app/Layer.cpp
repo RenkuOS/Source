@@ -42,7 +42,11 @@ public:
 
 	virtual void ResyncDrawState()
 	{
-		fDrawingEngine->SetDrawState(fDrawState.Get());
+		// Transforms are relative to the origin, as in a view.
+		BPoint origin(0, 0);
+		PenToScreenTransform().Apply(&origin);
+		fDrawingEngine->SetDrawState(fDrawState.Get(), (int32)origin.x,
+			(int32)origin.y);
 	}
 
 	virtual void UpdateCurrentDrawingRegion()
@@ -208,8 +212,14 @@ Layer::_DetermineBoundingBox(Canvas* canvas)
 	boundingBox.top = floorf(boundingBox.top);
 	boundingBox.bottom = ceilf(boundingBox.bottom) + 2;
 
-	// TODO: for optimization, crop the bounding box to the underlying
-	// view bounds here
+	const BRect canvasBounds = canvas->Bounds();
+	boundingBox = boundingBox & canvasBounds;
+	if (!boundingBox.IsValid()) {
+		// Nothing of it shows, but it must still be played for its nested
+		// layers and the changes it makes to the state.
+		boundingBox.Set(canvasBounds.left, canvasBounds.top,
+			canvasBounds.left, canvasBounds.top);
+	}
 
 	return boundingBox;
 }
