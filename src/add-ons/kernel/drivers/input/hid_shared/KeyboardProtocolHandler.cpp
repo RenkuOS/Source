@@ -24,6 +24,9 @@
 #include "HIDDevice.h"
 #include "HIDReport.h"
 #include "HIDReportItem.h"
+#ifdef KEYBOARD_SUPPORTS_KDL
+#	include "kdl_keyboard_registry.h"
+#endif
 
 #include <keyboard_mouse_driver.h>
 
@@ -37,19 +40,143 @@
 
 
 #ifdef KEYBOARD_SUPPORTS_KDL
-static bool sDebugKeyboardFound = false;
-static size_t sDebugKeyboardReportSize = 0;
-static int32 sDebuggerCommandAdded = 0;
-
 #ifdef USB_KDL
-static usb_id sDebugKeyboardPipe = 0;
+static mutex sKdlRegistryLock = MUTEX_INITIALIZER("kdl keyboard registry");
+static KdlKeyboardRegistry sKdlRegistry;
+static uint32 sDebuggerCommandUsers = 0;
+
+// Lock-free double-buffered snapshot read inside KDL without taking
+// sKdlRegistryLock.
+static kdl_keyboard_config sActiveSnapshots[2];
+static int32 sActiveSnapshotIndex = -1;
+
+static void
+sync_active_debug_keyboard_locked()
+{
+	kdl_keyboard_config active;
+	if (sKdlRegistry.Active(active)) {
+		int32 current = atomic_get(&sActiveSnapshotIndex);
+		int32 next = (current == 0) ? 1 : 0;
+		sActiveSnapshots[next] = active;
+		memory_write_barrier();
+		atomic_set(&sActiveSnapshotIndex, next);
+	} else {
+		atomic_set(&sActiveSnapshotIndex, -1);
+	}
+}
 
 static int
 debug_get_keyboard_config(int argc, char **argv)
 {
-	set_debug_variable("_usbPipeID", (uint64)sDebugKeyboardPipe);
-	set_debug_variable("_usbReportSize", (uint64)sDebugKeyboardReportSize);
+	int32 index = atomic_get(&sActiveSnapshotIndex);
+	if (index < 0 || index > 1)
+		return 0;
+
+	memory_read_barrier();
+	const kdl_keyboard_config& active = sActiveSnapshots[index];
+
+	set_debug_variable("_usbPipeID", (uint64)active.pipe);
+	set_debug_variable("_usbReportSize", (uint64)active.reportSize);
+	set_debug_variable("_usbHasReportID", active.hasReportID ? 1 : 0);
+	set_debug_variable("_usbReportID", (uint64)active.reportID);
+	set_debug_variable("_usbModifierOffset", (uint64)active.modifierOffset);
+	set_debug_variable("_usbKeyOffset", (uint64)active.keyOffset);
+	set_debug_variable("_usbKeyCount", (uint64)active.keyCount);
 	return 0;
+}
+
+static bool
+build_kdl_keyboard_config(const KeyboardProtocolHandler* owner,
+	HIDReport& inputReport, HIDReport* outputReport,
+	HIDReportItem* const* modifiers, uint32 modifierCount,
+	HIDReportItem* const* keys, uint32 keyCount,
+	kdl_keyboard_config& outConfig)
+{
+	size_t maxReportSize = inputReport.Parser()->MaxReportSize(
+		HID_REPORT_TYPE_INPUT);
+	bool hasReportID = inputReport.Parser()->UsesReportIDs();
+	uint32 idPrefix = hasReportID ? 1 : 0;
+	if (hasReportID && inputReport.ID() == 0)
+		return false;
+	if (maxReportSize <= idPrefix || maxReportSize > 64)
+		return false;
+
+	size_t thisReportSize = inputReport.ReportSize();
+	if (thisReportSize == 0 || thisReportSize > maxReportSize - idPrefix)
+		return false;
+	size_t payloadLimit = thisReportSize;
+
+	// Locate standard 8-bit modifier bitfield byte (Left Ctrl .. Right GUI).
+	bool foundModByte = false;
+	uint32 modByte = 0;
+	uint8 modMask = 0;
+	for (uint32 i = 0; i < modifierCount; i++) {
+		HIDReportItem* item = modifiers[i];
+		if (item == NULL || item->UsagePage() != B_HID_USAGE_PAGE_KEYBOARD
+			|| item->BitCount() != 1) {
+			continue;
+		}
+		uint16 usageID = item->UsageID();
+		if (usageID < B_HID_UID_KB_LEFT_CONTROL
+			|| usageID > B_HID_UID_KB_RIGHT_GUI) {
+			continue;
+		}
+		uint32 expectedBit = usageID - B_HID_UID_KB_LEFT_CONTROL;
+		if (item->Shift() != expectedBit)
+			continue;
+		if (!foundModByte) {
+			modByte = item->ByteOffset();
+			foundModByte = true;
+		} else if (item->ByteOffset() != modByte) {
+			return false;
+		}
+		modMask |= (uint8)(1U << expectedBit);
+	}
+	if (!foundModByte || modMask == 0 || modByte >= payloadLimit)
+		return false;
+
+	// Locate contiguous 8-bit keyboard-page array keycode bytes.
+	bool foundKeyStart = false;
+	uint32 firstKeyByte = 0;
+	uint32 arrayKeyCount = 0;
+	for (uint32 i = 0; i < keyCount; i++) {
+		HIDReportItem* item = keys[i];
+		if (item == NULL || item->UsagePage() != B_HID_USAGE_PAGE_KEYBOARD
+			|| !item->Array() || item->BitCount() != 8 || item->Shift() != 0
+			|| item->Signed() || item->Minimum() != 0) {
+			continue;
+		}
+		uint32 byteOffset = item->ByteOffset();
+		if (byteOffset >= payloadLimit)
+			return false;
+		if (!foundKeyStart) {
+			firstKeyByte = byteOffset;
+			foundKeyStart = true;
+			arrayKeyCount = 1;
+		} else if (byteOffset >= firstKeyByte
+			&& byteOffset - firstKeyByte == arrayKeyCount) {
+			arrayKeyCount++;
+		} else {
+			break;
+		}
+	}
+	if (!foundKeyStart || arrayKeyCount == 0
+		|| arrayKeyCount > payloadLimit - firstKeyByte) {
+		return false;
+	}
+	if (modByte >= firstKeyByte && modByte - firstKeyByte < arrayKeyCount)
+		return false;
+
+	outConfig.owner = owner;
+	outConfig.pipe = inputReport.Device()->InterruptPipe();
+	outConfig.reportSize = maxReportSize;
+	outConfig.reportID = inputReport.ID();
+	outConfig.hasReportID = hasReportID;
+	outConfig.modifierOffset = (uint8)(idPrefix + modByte);
+	outConfig.keyOffset = (uint8)(idPrefix + firstKeyByte);
+	outConfig.keyCount = (uint8)arrayKeyCount;
+	outConfig.hasOutputReport = (outputReport != NULL);
+	return outConfig.pipe != 0;
 }
 #endif
 #endif
@@ -77,7 +204,8 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	fCurrentKeys(NULL),
 	fLastKeys(NULL),
 	fHasReader(0),
-	fHasDebugReader(false)
+	fHasDebugReader(false),
+	fRegisteredDebuggerCommand(false)
 {
 	mutex_init(&fLock, DEVICE_PATH_SUFFIX " keyboard");
 	memset(fRemappedKeys, 0, sizeof(fRemappedKeys));
@@ -99,8 +227,6 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	}
 
 	// find modifiers and keys
-	bool debugUsable = false;
-
 	for (uint32 i = 0; i < inputReport.CountItems(); i++) {
 		HIDReportItem *item = inputReport.ItemAt(i);
 		if (!item->HasData())
@@ -118,8 +244,6 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 			TRACE("keyboard item with usage %" B_PRIx32 "\n",
 				item->Usage());
 
-			debugUsable = true;
-
 			if (item->UsageID() >= B_HID_UID_KB_LEFT_CONTROL
 				&& item->UsageID() <= B_HID_UID_KB_RIGHT_GUI) {
 				if (fModifierCount < MAX_MODIFIERS)
@@ -128,22 +252,6 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 						fKeys[fKeyCount++] = item;
 		}
 	}
-
-#ifdef KEYBOARD_SUPPORTS_KDL
-	if (!sDebugKeyboardFound && debugUsable) {
-		// It's a keyboard, not just some additional buttons, set up the kernel
-		// debugger info here so that it is ready on panics or crashes that
-		// don't go through the emergency keys. If we also found LEDs we assume
-		// it is a full sized keyboard and discourage further setting the info.
-#ifdef USB_KDL
-		sDebugKeyboardPipe = fInputReport.Device()->InterruptPipe();
-#endif
-		sDebugKeyboardReportSize =
-			fInputReport.Parser()->MaxReportSize(HID_REPORT_TYPE_INPUT);
-		if (outputReport != NULL)
-			sDebugKeyboardFound = true;
-	}
-#endif
 
 	TRACE("keyboard device with %" B_PRIu32 " keys and %" B_PRIu32
 		" modifiers\n", fKeyCount, fModifierCount);
@@ -158,6 +266,18 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	}
 
 	memset(fLastKeys, 0, fKeyCount * 2 * sizeof(uint16));
+
+#ifdef KEYBOARD_SUPPORTS_KDL
+#ifdef USB_KDL
+	kdl_keyboard_config kdlConfig;
+	if (build_kdl_keyboard_config(this, fInputReport, outputReport,
+			fModifiers, fModifierCount, fKeys, fKeyCount, kdlConfig)) {
+		MutexLocker registryLocker(sKdlRegistryLock);
+		sKdlRegistry.Register(kdlConfig);
+		sync_active_debug_keyboard_locked();
+	}
+#endif
+#endif
 
 	// find leds if we have an output report
 	for (uint32 i = 0; i < MAX_LEDS; i++)
@@ -188,31 +308,53 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 	}
 
 #ifdef KEYBOARD_SUPPORTS_KDL
-	if (atomic_add(&sDebuggerCommandAdded, 1) == 0) {
 #ifdef USB_KDL
-		add_debugger_command("get_usb_keyboard_config",
-			&debug_get_keyboard_config,
-			"Gets the required config of the USB keyboard");
-#endif
+	{
+		MutexLocker registryLocker(sKdlRegistryLock);
+		if (sDebuggerCommandUsers++ == 0) {
+			add_debugger_command("get_usb_keyboard_config",
+				&debug_get_keyboard_config,
+				"Gets the required config of the USB keyboard");
+		}
+		fRegisteredDebuggerCommand = true;
 	}
+#endif
 #endif
 }
 
 
 KeyboardProtocolHandler::~KeyboardProtocolHandler()
 {
-	free(fLastKeys);
-
 #ifdef KEYBOARD_SUPPORTS_KDL
-	if (atomic_add(&sDebuggerCommandAdded, -1) == 1) {
 #ifdef USB_KDL
-		remove_debugger_command("get_usb_keyboard_config",
-			&debug_get_keyboard_config);
-#endif
+	{
+		MutexLocker registryLocker(sKdlRegistryLock);
+		sKdlRegistry.Unregister(this);
+		sync_active_debug_keyboard_locked();
+		if (fRegisteredDebuggerCommand && --sDebuggerCommandUsers == 0) {
+			remove_debugger_command("get_usb_keyboard_config",
+				&debug_get_keyboard_config);
+		}
 	}
 #endif
+#endif
+
+	free(fLastKeys);
 
 	mutex_destroy(&fLock);
+}
+
+
+void
+KeyboardProtocolHandler::Removed()
+{
+#ifdef KEYBOARD_SUPPORTS_KDL
+#ifdef USB_KDL
+	MutexLocker registryLocker(sKdlRegistryLock);
+	sKdlRegistry.Unregister(this);
+	sync_active_debug_keyboard_locked();
+#endif
+#endif
 }
 
 
@@ -860,11 +1002,12 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 					// Alt-SysReq+letter was pressed
 #ifdef KEYBOARD_SUPPORTS_KDL
 #ifdef USB_KDL
-					sDebugKeyboardPipe
-						= fInputReport.Device()->InterruptPipe();
+					{
+						MutexLocker registryLocker(sKdlRegistryLock);
+						sKdlRegistry.Promote(this);
+						sync_active_debug_keyboard_locked();
+					}
 #endif
-					sDebugKeyboardReportSize
-						= fInputReport.Parser()->MaxReportSize(HID_REPORT_TYPE_INPUT);
 #endif
 
 					char letter = current[i] - 4 + 'a';

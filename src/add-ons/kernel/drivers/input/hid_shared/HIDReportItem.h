@@ -23,6 +23,9 @@ public:
 		bool					Relative() { return fRelative; };
 		bool					Array() { return fArray; };
 		bool					Signed() { return fMinimum > fMaximum; };
+		uint32					ByteOffset() const { return fByteOffset; }
+		uint8					Shift() const { return fShift; }
+		uint8					BitCount() const { return fBitCount; }
 		uint32					Minimum() { return fMinimum; }
 		uint32					Maximum() { return fMaximum; }
 

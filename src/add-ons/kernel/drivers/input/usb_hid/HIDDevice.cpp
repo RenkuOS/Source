@@ -320,6 +320,10 @@ void
 HIDDevice::Removed()
 {
 	fRemoved = true;
+	for (ProtocolHandler *handler = fProtocolHandlerList; handler != NULL;
+			handler = handler->NextHandler()) {
+		handler->Removed();
+	}
 	gUSBModule->cancel_queued_transfers(fInterruptPipe);
 }
 
