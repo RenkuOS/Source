@@ -11,6 +11,7 @@ local sources =
 	HEICMain.cpp
 	HEICTranslator.cpp
 	HEICDecoder.cpp
+	HEICEncoder.cpp
 	HEIFReader.cpp
 	ConfigView.cpp
 	;
@@ -18,7 +19,7 @@ local sources =
 local architectureObject ;
 for architectureObject in [ MultiArchSubDirSetup ] {
 	on $(architectureObject) {
-		# the HEVC decoder (src/libs/hevc) is C++17, which gcc 2 cannot build
+		# the HEVC decoder and encoder (src/libs/hevc) are C++17, which gcc 2 cannot build
 		if $(TARGET_CC_IS_LEGACY_GCC_$(TARGET_PACKAGING_ARCH)) != 1 {
 			Translator [ MultiArchDefaultGristFiles HEICTranslator ] :
 				$(sources)
