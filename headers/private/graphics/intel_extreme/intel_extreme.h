@@ -578,6 +578,9 @@ struct intel_brightness_legacy {
 
 // PCI bridge memory management
 #define INTEL_GRAPHICS_MEMORY_CONTROL	0x52		// i830+
+#define INTEL_BASE_OF_STOLEN_MEMORY		0x5c
+	// BDSM, display device, generations 3 to 7
+#define INTEL_STOLEN_MEMORY_BASE_MASK	0xfff00000
 
 	// GGC - (G)MCH Graphics Control Register
 #define MEMORY_CONTROL_ENABLED			0x0004
