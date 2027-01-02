@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT
+SubDir HAIKU_TOP src tests add-ons kernel drivers video ;
+
+UsePrivateHeaders drivers ;
+
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers video facetimehd ;
+SubDirHdrs $(HAIKU_TOP) src add-ons media media-add-ons facetimehd ;
+
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers video
+	facetimehd ] ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers video
+	facetimehd tests ] ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons media media-add-ons
+	facetimehd ] ;
+
+SimpleTest FaceTimeHDUnitTest :
+	test_facetimehd.cpp
+	facetimehd_alloc.cpp
+	ColorConvert.cpp
+;
