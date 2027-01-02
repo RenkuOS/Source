@@ -463,6 +463,8 @@ ServerFont::GetGlyphShapes(const char charArray[], int32 numChars,
 	for (int i = 0; i < numChars; i++) {
 		shapeArray[i] = new (std::nothrow) BShape();
 		if (shapeArray[i] == NULL) {
+			while (i-- > 0)
+				delete shapeArray[i];
 			PutTransformedFace(face);
 			return B_NO_MEMORY;
 		}

@@ -29,7 +29,8 @@ local font_src =
 	ServerFont.cpp
 	;
 
-Includes [ FGristFiles font_cache_test.cpp font_threads_test.cpp $(font_src) ]
+Includes [ FGristFiles font_cache_test.cpp font_threads_test.cpp
+	glyph_shapes_memory_test.cpp $(font_src) ]
 	: [ BuildFeatureAttribute freetype : headers ] ;
 
 # The font code of app_server, for tests that don't need a running one.
@@ -49,6 +50,19 @@ SimpleTest font_threads_test :
 	: libtestfont.a be libpainter.a libagg.a
 	[ BuildFeatureAttribute freetype : library ]
 	libtextencoding.so shared [ TargetLibstdc++ ]
+;
+
+SimpleTest glyph_shapes_memory_test :
+	glyph_shapes_memory_test.cpp
+	: libtestfont.a be libpainter.a libagg.a
+	[ BuildFeatureAttribute freetype : library ]
+	libtextencoding.so shared [ TargetLibstdc++ ]
+;
+
+# Tests the running app_server.
+SimpleTest font_memory_request_test :
+	font_memory_request_test.cpp
+	: be [ TargetLibsupc++ ]
 ;
 
 # Tests the running app_server.
