@@ -68,7 +68,7 @@ BWindowStack::AddWindowAt(const BMessenger& window, int32 position)
 	fLink->Attach<int32>(position);
 
 	int32 code = B_ERROR;
-	if (fLink->FlushWithReply(code) != B_OK)
+	if (fLink->FlushWithReply(code) != B_OK || code != B_OK)
 		return code;
 
 	return B_OK;
@@ -103,7 +103,7 @@ BWindowStack::RemoveWindowAt(int32 position, BMessenger* window)
 	fLink->Attach<int32>(position);
 
 	int32 code = B_ERROR;
-	if (fLink->FlushWithReply(code) != B_OK)
+	if (fLink->FlushWithReply(code) != B_OK || code != B_OK)
 		return code;
 
 	if (window == NULL)
