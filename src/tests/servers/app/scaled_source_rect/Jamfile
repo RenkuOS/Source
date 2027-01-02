@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app scaled_source_rect ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest scaled_source_rect_test :
+	scaled_source_rect_test.cpp
+	: be [ TargetLibsupc++ ]
+;
