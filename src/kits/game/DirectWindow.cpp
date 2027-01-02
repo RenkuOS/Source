@@ -494,6 +494,7 @@ BDirectWindow::_DirectDaemon()
 				BPrivate::ServerMemoryAllocator* allocator
 					= BApplication::Private::ServerAllocator();
 				allocator->RemoveArea(fSourceBitsArea);
+				fSourceBitsArea = -1;
 				area_id localArea;
 				uint8* bits;
 				status_t status = allocator->AddArea(fBufferDesc->bits_area,
@@ -648,6 +649,13 @@ BDirectWindow::_DisposeData()
 		delete_sem(fDisableSem);
 		status_t retVal;
 		wait_for_thread(fDirectDaemonId, &retVal);
+
+		if (fSourceBitsArea >= 0) {
+			BPrivate::AppServerLink linkLocker;
+				// protects ServerAllocator
+			BApplication::Private::ServerAllocator()->RemoveArea(
+				fSourceBitsArea);
+		}
 	}
 
 #if DW_NEEDS_LOCKING
