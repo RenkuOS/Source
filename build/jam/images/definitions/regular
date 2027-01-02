@@ -284,6 +284,7 @@ SYSTEM_ADD_ONS_SCREENSAVERS += [ FFilterByBuildFeatures
 SYSTEM_ADD_ONS_DRIVERS_AUDIO +=
 	auich
 	auvia
+	bcm2711_audio@arm64
 	echo3g
 	emuxki
 	es1370
