@@ -52,6 +52,10 @@
 const uint32 kMsgTranslatorInfo = 'trin';
 const uint32 kMsgSelectedTranslator = 'trsl';
 
+// in multiples of the font size
+static const float kConfigViewWidth = 45;
+static const float kConfigViewHeight = 25;
+
 
 DataTranslationsWindow::DataTranslationsWindow()
 	:
@@ -64,6 +68,11 @@ DataTranslationsWindow::DataTranslationsWindow()
 	MoveTo(DataTranslationsSettings::Instance()->WindowCorner());
 
 	_SetupViews();
+
+	// The window isn't resizable: it has the minimum size of its layout,
+	// which follows the font size.
+	BSize size = GetLayout()->MinSize();
+	ResizeTo(size.width, size.height);
 
 	// Make sure that the window isn't positioned off screen
 	BScreen screen;
@@ -97,8 +106,6 @@ DataTranslationsWindow::_PopulateListView()
 	translator_id* translators = NULL;
 	roster->GetAllTranslators(&translators, &numTranslators);
 
-	float maxWidth = 0;
-
 	for (int32 i = 0; i < numTranslators; i++) {
 		// Getting the first three Infos: Name, Info & Version
 		int32 version;
@@ -106,12 +113,10 @@ DataTranslationsWindow::_PopulateListView()
 		const char* info;
 		roster->GetTranslatorInfo(translators[i], &name, &info, &version);
 		fTranslatorListView->AddItem(new TranslatorItem(translators[i], name));
-		maxWidth = std::max(maxWidth, fTranslatorListView->StringWidth(name));
 	}
 
 	fTranslatorListView->SortItems();
-
-	fTranslatorListView->SetExplicitSize(BSize(maxWidth + 20, B_SIZE_UNSET));
+	_UpdateListWidth();
 
 	delete[] translators;
 	return B_OK;
@@ -176,10 +181,19 @@ DataTranslationsWindow::_ShowConfigView(int32 id)
 		// force config views to all have the same color
 	fRightBox->AddChild(fConfigView);
 
-	// for default 12pt font size: 597 ≈ (0.85 * 12 * 49)
-	fConfigView->SetExplicitMinSize(
-		BSize(ceilf(be_control_look->DefaultItemSpacing() * 49)
-			- fTranslatorListView->Frame().Width(), B_SIZE_UNSET));
+	// What the view needs at the current font size: the size the translator
+	// made it, or the minimum of its layout. Taken before it is laid out, as
+	// a view like BTextView would otherwise report the size it was given.
+	fConfigViewExtent = rect.Size();
+	if (fConfigView->GetLayout() != NULL) {
+		BSize layoutSize = fConfigView->GetLayout()->MinSize();
+		fConfigViewExtent.width = std::max(fConfigViewExtent.width,
+			layoutSize.width);
+		fConfigViewExtent.height = std::max(fConfigViewExtent.height,
+			layoutSize.height);
+	}
+	fConfigViewFontSize = be_plain_font->Size();
+	_UpdateConfigViewMinSize();
 
 	// Make sure the translator's image doesn't get unloaded while we are still
 	// showing a config view whose code is in the image
@@ -220,10 +234,74 @@ DataTranslationsWindow::_ShowInfoView()
 	fRightBox->AddChild(group);
 	fConfigView = group;
 
-	fConfigView->SetExplicitMinSize(
-		BSize(ceilf(spacing * be_plain_font->Size() * 0.7)
-			- fTranslatorListView->Frame().Width(),
-			ceilf(spacing * be_plain_font->Size() * 0.4)));
+	fConfigViewExtent = BSize(0, 0);
+	fConfigViewFontSize = be_plain_font->Size();
+	_UpdateConfigViewMinSize();
+}
+
+
+/*!	Gives the icon view the size of its icon at the current scale, also
+	while it has none: a view without a size of its own keeps the one it had,
+	and the window couldn't get smaller again after a change of the scale.
+*/
+void
+DataTranslationsWindow::_UpdateIconViewSize()
+{
+	fIconView->SetExplicitSize(be_control_look->ComposeIconSize(B_LARGE_ICON));
+}
+
+
+/*!	Makes the layout's maximum its minimum, so that the window keeps that
+	size also when a change of the scale resizes it by the ratio: text
+	doesn't scale exactly, and the window would be a little larger or
+	smaller than one opened at the new scale.
+*/
+void
+DataTranslationsWindow::_UpdateMaxSize()
+{
+	GetLayout()->SetExplicitMaxSize(GetLayout()->MinSize());
+}
+
+
+/*!	Makes the list as wide as its widest name, in the current font.
+*/
+void
+DataTranslationsWindow::_UpdateListWidth()
+{
+	float maxWidth = 0;
+	for (int32 i = 0; i < fTranslatorListView->CountItems(); i++) {
+		TranslatorItem* item = fTranslatorListView->TranslatorAt(i);
+		if (item != NULL) {
+			maxWidth = std::max(maxWidth,
+				fTranslatorListView->StringWidth(item->Text()));
+		}
+	}
+
+	fTranslatorListView->SetExplicitSize(
+		BSize(maxWidth + roundf(20 * ui_scale()), B_SIZE_UNSET));
+}
+
+
+/*!	Gives the config or info view a minimum that holds what it shows, and
+	that makes the window about 597 x 368 at the default 12 point font. Both
+	follow the font size, and the window's size follows them.
+*/
+void
+DataTranslationsWindow::_UpdateConfigViewMinSize()
+{
+	if (fConfigView == NULL)
+		return;
+
+	float fontSize = be_plain_font->Size();
+	float ratio = fontSize / fConfigViewFontSize;
+	BSize size(ceilf(fConfigViewExtent.width * ratio),
+		ceilf(fConfigViewExtent.height * ratio));
+	size.width = std::max(size.width, ceilf(fontSize * kConfigViewWidth)
+		- fTranslatorListView->MinSize().width);
+	size.height = std::max(size.height, ceilf(fontSize * kConfigViewHeight));
+
+	fConfigView->SetExplicitMinSize(size);
+	_UpdateMaxSize();
 }
 
 
@@ -251,6 +329,7 @@ DataTranslationsWindow::_SetupViews()
 
 	// Add the translator icon view
 	fIconView = new IconView();
+	_UpdateIconViewSize();
 
 	// Add the translator info button
 	fButton = new BButton("info", B_TRANSLATE("Info"),
@@ -396,6 +475,13 @@ DataTranslationsWindow::MessageReceived(BMessage* message)
 			break;
 		}
 
+		case B_FONTS_UPDATED:
+			_UpdateIconViewSize();
+			_UpdateListWidth();
+			_UpdateConfigViewMinSize();
+			BWindow::MessageReceived(message);
+			break;
+
 		case B_COLORS_UPDATED:
 		{
 			if (fInfoText == NULL || fInfoText->Parent() == NULL)
@@ -423,6 +509,8 @@ DataTranslationsWindow::MessageReceived(BMessage* message)
 			}
 
 			fTranslatorListView->SortItems();
+			_UpdateListWidth();
+			_UpdateConfigViewMinSize();
 			break;
 		}
 

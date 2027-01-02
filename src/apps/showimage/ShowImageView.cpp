@@ -188,6 +188,7 @@ ShowImageView::ShowImageView(const char* name, uint32 flags)
 
 	fStretchToBounds(false),
 	fForceOriginalSize(false),
+	fFittedToBounds(false),
 	fHideCursor(false),
 	fScrollingBitmap(false),
 	fCreatingSelection(false),
@@ -1596,6 +1597,7 @@ ShowImageView::SetZoom(float zoom, BPoint where)
 
 	float oldZoom = fZoom;
 	fZoom = zoom;
+	fFittedToBounds = false;
 
 	FixupScrollBars();
 
@@ -1656,6 +1658,7 @@ ShowImageView::FitToBounds()
 		SetZoom(1.0f);
 	else
 		SetZoom(fitToBoundsZoom);
+	fFittedToBounds = true;
 
 	FixupScrollBars();
 }

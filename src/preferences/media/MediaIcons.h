@@ -28,7 +28,7 @@ struct MediaIcons {
 			IconSet				audioIcons;
 			IconSet				videoIcons;
 
-	static	BRect				IconRectAt(const BPoint& topLeft);
+	static	BSize				IconSize();
 
 	static	const BRect			sBounds;
 
