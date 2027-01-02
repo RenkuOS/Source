@@ -885,6 +885,20 @@ Painter::DrawShape(const int32& opCount, const uint32* opList,
 }
 
 
+/*!	Returns what stroking the rect from \a a to \a b covers if it has no width
+	or no height. AGG can't stroke it: it drops points that coincide, and needs
+	three for a closed path.
+*/
+static agg::rounded_rect
+thin_rect_outline(const BPoint& a, const BPoint& b, float penSize,
+	join_mode joinMode)
+{
+	const double extend = penSize / 2;
+	return agg::rounded_rect(a.x - extend, a.y - extend, b.x + extend,
+		b.y + extend, joinMode == B_ROUND_JOIN ? extend : 0);
+}
+
+
 // StrokeRect
 BRect
 Painter::StrokeRect(const BRect& r) const
@@ -920,16 +934,19 @@ Painter::StrokeRect(const BRect& r) const
 		b.y += 0.5;
 	}
 
-	fPath.remove_all();
-	fPath.move_to(a.x, a.y);
 	if (a.x == b.x || a.y == b.y) {
 		// special case rects with one pixel height or width
-		fPath.line_to(b.x, b.y);
-	} else {
-		fPath.line_to(b.x, a.y);
-		fPath.line_to(b.x, b.y);
-		fPath.line_to(a.x, b.y);
+		agg::rounded_rect outline = thin_rect_outline(a, b, fPenSize,
+			fLineJoinMode);
+		outline.approximation_scale(fTransform.scale());
+		return _FillPath(outline);
 	}
+
+	fPath.remove_all();
+	fPath.move_to(a.x, a.y);
+	fPath.line_to(b.x, a.y);
+	fPath.line_to(b.x, b.y);
+	fPath.line_to(a.x, b.y);
 	fPath.close_polygon();
 
 	return _StrokePath(fPath);
@@ -955,16 +972,19 @@ Painter::StrokeRect(const BRect& r, const BGradient& gradient)
 		b.y += 0.5;
 	}
 
-	fPath.remove_all();
-	fPath.move_to(a.x, a.y);
 	if (a.x == b.x || a.y == b.y) {
 		// special case rects with one pixel height or width
-		fPath.line_to(b.x, b.y);
-	} else {
-		fPath.line_to(b.x, a.y);
-		fPath.line_to(b.x, b.y);
-		fPath.line_to(a.x, b.y);
+		agg::rounded_rect outline = thin_rect_outline(a, b, fPenSize,
+			fLineJoinMode);
+		outline.approximation_scale(fTransform.scale());
+		return _FillPath(outline, gradient);
 	}
+
+	fPath.remove_all();
+	fPath.move_to(a.x, a.y);
+	fPath.line_to(b.x, a.y);
+	fPath.line_to(b.x, b.y);
+	fPath.line_to(a.x, b.y);
 	fPath.close_polygon();
 
 	return _StrokePath(fPath, gradient);
@@ -975,10 +995,11 @@ Painter::StrokeRect(const BRect& r, const BGradient& gradient)
 void
 Painter::StrokeRect(const BRect& r, const rgb_color& c) const
 {
-	StraightLine(BPoint(r.left, r.top), BPoint(r.right - 1, r.top), c);
-	StraightLine(BPoint(r.right, r.top), BPoint(r.right, r.bottom - 1), c);
-	StraightLine(BPoint(r.right, r.bottom), BPoint(r.left + 1, r.bottom), c);
-	StraightLine(BPoint(r.left, r.bottom), BPoint(r.left, r.top + 1), c);
+	// The color replaces what is there, so the lines may share the corners.
+	StraightLine(BPoint(r.left, r.top), BPoint(r.right, r.top), c);
+	StraightLine(BPoint(r.right, r.top), BPoint(r.right, r.bottom), c);
+	StraightLine(BPoint(r.right, r.bottom), BPoint(r.left, r.bottom), c);
+	StraightLine(BPoint(r.left, r.bottom), BPoint(r.left, r.top), c);
 }
 
 
