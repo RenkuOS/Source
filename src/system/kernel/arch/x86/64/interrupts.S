@@ -747,6 +747,7 @@ FUNCTION(x86_64_syscall_entry):
 	jmp		.Lperform_syscall
 
 .Lbad_syscall_args:
+	ASM_CLAC
 	movq	$0, THREAD_fault_handler(%r12)
 	movq	%rbp, %rsp
 	jmp		.Lsyscall_return
