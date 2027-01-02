@@ -3290,6 +3290,14 @@ cache_end_transaction(void* _cache, int32 id,
 	}
 
 	transaction->open = false;
+
+	if (transaction->num_blocks == 0) {
+		// There is nothing to write
+		notify_transaction_listeners(cache, transaction, TRANSACTION_WRITTEN);
+		cache->transaction_hash.Remove(transaction);
+		delete_transaction(cache, transaction);
+	}
+
 	return B_OK;
 }
 
@@ -3379,11 +3387,17 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 
 	notify_transaction_listeners(cache, transaction, TRANSACTION_ENDED);
 
-	if (add_transaction_listener(cache, transaction, TRANSACTION_WRITTEN, hook,
-			data) != B_OK) {
+	if (hook != NULL
+		&& add_transaction_listener(cache, transaction, TRANSACTION_WRITTEN,
+			hook, data) != B_OK) {
 		delete newTransaction;
 		return B_NO_MEMORY;
 	}
+
+	// Count the blocks here, since main_num_blocks and sub_num_blocks can also
+	// include discarded blocks, and blocks that were used again after that.
+	int32 mainBlocks = 0;
+	int32 subBlocks = 0;
 
 	cached_block* last = NULL;
 	cached_block* next;
@@ -3394,17 +3408,19 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 
 		if (block->discard) {
 			cache->DiscardBlock(block);
-			transaction->main_num_blocks--;
 			continue;
 		}
 
+		bool changedInSub = block->parent_data != block->current_data;
+
 		if (block->parent_data != NULL) {
 			// The block changed in the parent - free the original data, since
-			// they will be replaced by what is in current.
-			ASSERT(block->original_data != NULL);
-			cache->Free(block->original_data);
+			// they will be replaced by what is in current. There are none if
+			// the block was empty.
+			if (block->original_data != NULL)
+				cache->Free(block->original_data);
 
-			if (block->parent_data != block->current_data) {
+			if (changedInSub) {
 				// The block had been changed in both transactions
 				block->original_data = block->parent_data;
 			} else {
@@ -3416,12 +3432,14 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 			// move the block to the previous transaction list
 			transaction->blocks.Add(block);
 			block->previous_transaction = transaction;
+			mainBlocks++;
 		}
 
-		if (block->original_data != NULL) {
+		if (changedInSub) {
 			// This block had been changed in the current sub transaction,
 			// we need to move this block over to the new transaction.
 			ASSERT(block->parent_data == NULL);
+			subBlocks++;
 
 			if (last == NULL)
 				newTransaction->first_block = block;
@@ -3436,15 +3454,25 @@ cache_detach_sub_transaction(void* _cache, int32 id,
 		block->transaction_next = NULL;
 	}
 
-	newTransaction->num_blocks = transaction->sub_num_blocks;
+	newTransaction->num_blocks = subBlocks;
 
 	transaction->open = false;
 	transaction->has_sub_transaction = false;
-	transaction->num_blocks = transaction->main_num_blocks;
+	transaction->num_blocks = mainBlocks;
+	transaction->main_num_blocks = mainBlocks;
 	transaction->sub_num_blocks = 0;
 
 	cache->transaction_hash.Insert(newTransaction);
 	cache->last_transaction = newTransaction;
+
+	if (mainBlocks == 0) {
+		// All blocks have been discarded, there is nothing left to write.
+		// If the sub transaction discarded them, and the system crashes before
+		// it is in the log, all changes of this transaction are lost.
+		notify_transaction_listeners(cache, transaction, TRANSACTION_WRITTEN);
+		cache->transaction_hash.Remove(transaction);
+		delete_transaction(cache, transaction);
+	}
 
 	return newTransaction->id;
 }
@@ -3905,8 +3933,13 @@ block_cache_sync_etc(void* _cache, off_t blockNumber, size_t numBlocks)
 	You have to call this function when you no longer use a block, ie. when it
 	might be reclaimed by the file cache in order to make sure they won't
 	interfere.
+	Returns B_IO_ERROR if a block still belongs to a previous transaction, and
+	could not be written. Returns B_BAD_DATA if a block has been changed in the
+	current sub transaction and in its parent. This usually means that the block
+	is still in use, and the volume damaged.
+	In both cases, the caller must abort the transaction.
 */
-void
+status_t
 block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 {
 	// TODO: this could be a nice place to issue the ATA trim command
@@ -3914,18 +3947,31 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 	TransactionLocker locker(cache);
 
 	BlockWriter writer(cache);
+	bool check = false;
 
-	for (size_t i = 0; i < numBlocks; i++, blockNumber++) {
-		cached_block* block = cache->hash.Lookup(blockNumber);
-		if (block != NULL && block->previous_transaction != NULL)
+	for (size_t i = 0; i < numBlocks; i++) {
+		cached_block* block = cache->hash.Lookup(blockNumber + i);
+		if (block != NULL && block->previous_transaction != NULL) {
 			writer.Add(block);
+			check = true;
+		}
 	}
 
 	writer.Write();
-		// TODO: this can fail, too!
 
-	blockNumber -= numBlocks;
-		// reset blockNumber to its original value
+	// Make sure that all blocks have been written before changing any of them.
+	// If the transaction is aborted later, the previous contents are needed.
+	for (size_t i = 0; check && i < numBlocks; i++) {
+		cached_block* block = cache->hash.Lookup(blockNumber + i);
+		if (block != NULL && block->busy_writing) {
+			// The cache was unlocked during the write, and another thread is
+			// writing this block now. No block is busy when this returns.
+			wait_for_busy_writing_blocks(cache);
+			block = cache->hash.Lookup(blockNumber + i);
+		}
+		if (block != NULL && block->previous_transaction != NULL)
+			return B_IO_ERROR;
+	}
 
 	for (size_t i = 0; i < numBlocks; i++, blockNumber++) {
 		cached_block* block = cache->hash.Lookup(blockNumber);
@@ -3941,14 +3987,17 @@ block_cache_discard(void* _cache, off_t blockNumber, size_t numBlocks)
 		} else {
 			if (block->transaction != NULL && block->parent_data != NULL
 				&& block->parent_data != block->current_data) {
-				panic("Discarded block %" B_PRIdOFF " has already been changed in this "
-					"transaction!", blockNumber);
+				TRACE_ALWAYS("block_cache_discard(): block %" B_PRIdOFF " has "
+					"already been changed in this transaction!\n", blockNumber);
+				return B_BAD_DATA;
 			}
 
 			// mark it as discarded (in the current transaction only, if any)
 			block->discard = true;
 		}
 	}
+
+	return B_OK;
 }
 
 

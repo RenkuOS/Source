@@ -700,6 +700,15 @@ Volume::AllocateBlocks(Transaction& transaction, uint32 minimum, uint32 maximum,
 
 	fFreeBlocks -= length;
 
+	// Freed directory, indirect, and extent blocks can still be in the block
+	// cache. They must not be written over the data of a file that uses the
+	// blocks now.
+	// This can fail if the previous contents of a block cannot be written, or
+	// if the volume is damaged, and a block still in use.
+	status = block_cache_discard(fBlockCache, start, length);
+	if (status != B_OK)
+		return status;
+
 	return WriteSuperBlock(transaction);
 }
 

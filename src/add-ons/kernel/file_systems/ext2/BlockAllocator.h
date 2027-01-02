@@ -40,6 +40,8 @@ public:
 
 protected:
 	static	status_t	_Initialize(BlockAllocator* allocator);
+			status_t	_CheckMetadata();
+			bool		_CheckAllocated(fsblock_t start, uint32 length);
 
 
 			Volume*		fVolume;
