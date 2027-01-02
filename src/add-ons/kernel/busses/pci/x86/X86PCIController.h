@@ -43,6 +43,10 @@ public:
 
 	virtual status_t GetRange(uint32 index, pci_resource_range* range);
 
+	virtual status_t Suspend(int32 state);
+
+	virtual status_t Resume();
+
 	virtual status_t Finalize() final;
 
 	status_t ReadIrq(
@@ -121,9 +125,16 @@ public:
 
 	status_t GetRange(uint32 index, pci_resource_range* range) final;
 
+	status_t Suspend(int32 state) final;
+
+	status_t Resume() final;
+
 private:
 	ECAMPCIControllerACPI fECAMPCIController;
 	Vector<pci_resource_range> fResourceRanges;
+	uint32 fSavedPciexbarLow{};
+	uint32 fSavedPciexbarHigh{};
+	bool fHasSavedPciexbar{};
 };
 
 

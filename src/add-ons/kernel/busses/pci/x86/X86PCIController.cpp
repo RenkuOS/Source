@@ -17,6 +17,16 @@
 #include "PCI_x86.h"
 
 
+namespace {
+// Intel MCH / Q35 PCIEXBAR register (0:0.0, offset 0x60/0x64)
+const uint16 kMchPciexbarOffset = 0x60;
+const uint16 kMchPciexbarHighOffset = 0x64;
+const uint32 kMchPciexbarEnable = 0x1;
+const uint64 kMchPciexbarBaseMask = ~0x03ffffffULL;
+const uint32 kVendorIntel = 0x8086;
+}
+
+
 // #pragma mark - driver
 
 
@@ -162,6 +172,20 @@ status_t
 X86PCIController::GetRange(uint32 index, pci_resource_range* range)
 {
 	return B_BAD_INDEX;
+}
+
+
+status_t
+X86PCIController::Suspend(int32 state)
+{
+	return B_OK;
+}
+
+
+status_t
+X86PCIController::Resume()
+{
+	return B_OK;
 }
 
 
@@ -439,5 +463,76 @@ X86PCIControllerMethPcie::GetRange(uint32 index, pci_resource_range* range)
 		return B_BAD_INDEX;
 
 	*range = fResourceRanges[index];
+	return B_OK;
+}
+
+
+status_t
+X86PCIControllerMethPcie::Suspend(int32 state)
+{
+	fHasSavedPciexbar = false;
+
+	phys_addr_t ecamPhys = fECAMPCIController.PhysicalAddress();
+	if (ecamPhys == 0)
+		return B_OK;
+
+	uint32 vendor = 0;
+	uint32 low = 0;
+	uint32 high = 0;
+	if (X86PCIControllerMeth1::ReadConfig(0, 0, 0, PCI_vendor_id, 2, vendor) != B_OK
+		|| vendor != kVendorIntel
+		|| X86PCIControllerMeth1::ReadConfig(0, 0, 0, kMchPciexbarOffset, 4, low) != B_OK
+		|| X86PCIControllerMeth1::ReadConfig(0, 0, 0, kMchPciexbarHighOffset, 4, high) != B_OK) {
+		return B_OK;
+	}
+
+	uint64 base = ((uint64)high << 32) | (low & kMchPciexbarBaseMask);
+	if ((low & kMchPciexbarEnable) != 0 && base == (uint64)ecamPhys) {
+		fSavedPciexbarLow = low;
+		fSavedPciexbarHigh = high;
+		fHasSavedPciexbar = true;
+	}
+
+	return B_OK;
+}
+
+
+status_t
+X86PCIControllerMethPcie::Resume()
+{
+	if (!fHasSavedPciexbar)
+		return B_OK;
+
+	uint32 ecamVendor = 0;
+	status_t status = fECAMPCIController.ReadConfig(0, 0, 0, PCI_vendor_id, 2,
+		ecamVendor);
+	if (status == B_OK && ecamVendor != 0x0000 && ecamVendor != 0xffff)
+		return B_OK;
+
+	uint32 mech1Vendor = 0;
+	if (X86PCIControllerMeth1::ReadConfig(0, 0, 0, PCI_vendor_id, 2, mech1Vendor) != B_OK
+		|| mech1Vendor != kVendorIntel) {
+		dprintf("PCI: host bridge unreachable via mechanism 1 after wake "
+			"(ecam=%#" B_PRIx32 ", mech1=%#" B_PRIx32 ")\n",
+			ecamVendor, mech1Vendor);
+		return B_OK;
+	}
+
+	uint32 curLow = 0;
+	uint32 curHigh = 0;
+	X86PCIControllerMeth1::ReadConfig(0, 0, 0, kMchPciexbarOffset, 4, curLow);
+	X86PCIControllerMeth1::ReadConfig(0, 0, 0, kMchPciexbarHighOffset, 4, curHigh);
+
+	dprintf("PCI: restoring PCIEXBAR after wake (ecam=%#" B_PRIx32
+		", mech1=%#" B_PRIx32 ", 0x60: %#" B_PRIx32 "->%#" B_PRIx32
+		", 0x64: %#" B_PRIx32 "->%#" B_PRIx32 ")\n",
+		ecamVendor, mech1Vendor, curLow, fSavedPciexbarLow,
+		curHigh, fSavedPciexbarHigh);
+
+	// Write the high dword before enabling the window via the low dword.
+	X86PCIControllerMeth1::WriteConfig(0, 0, 0, kMchPciexbarHighOffset, 4,
+		fSavedPciexbarHigh);
+	X86PCIControllerMeth1::WriteConfig(0, 0, 0, kMchPciexbarOffset, 4,
+		fSavedPciexbarLow);
 	return B_OK;
 }

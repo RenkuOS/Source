@@ -114,6 +114,8 @@ public:
 
 	status_t GetRange(uint32 index, pci_resource_range* range);
 
+	phys_addr_t PhysicalAddress() const { return fPhysicalAddress; }
+
 	virtual status_t Finalize() = 0;
 
 private:
@@ -128,6 +130,7 @@ protected:
 	device_node* fNode{};
 
 	AreaDeleter fRegsArea;
+	phys_addr_t fPhysicalAddress{};
 	uint8 volatile* fRegs{};
 	uint64 fRegsLen{};
 	uint8 fStartBusNumber{};

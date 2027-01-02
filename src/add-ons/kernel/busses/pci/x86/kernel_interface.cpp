@@ -23,6 +23,12 @@ pci_controller_module_info gPciControllerDriver = {
 		.uninit_driver = [](void* driverCookie) {
 			return static_cast<X86PCIController*>(driverCookie)->UninitDriver();
 		},
+		.suspend = [](void* driverCookie, int32 state) {
+			return static_cast<X86PCIController*>(driverCookie)->Suspend(state);
+		},
+		.resume = [](void* driverCookie) {
+			return static_cast<X86PCIController*>(driverCookie)->Resume();
+		},
 	},
 	.read_pci_config = [](void* cookie,
 		uint8 bus, uint8 device, uint8 function,
