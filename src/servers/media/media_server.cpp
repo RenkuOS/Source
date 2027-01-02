@@ -474,26 +474,37 @@ ServerApp::_HandleMessage(int32 code, const void* data, size_t size)
 
 		case SERVER_PUBLISH_INPUTS:
 		{
+			if (size < sizeof(server_publish_inputs_request))
+				break;
 			const server_publish_inputs_request& request
 				= *static_cast<const server_publish_inputs_request*>(data);
 			server_publish_inputs_reply reply;
 			status_t status;
 
-			if (request.count <= MAX_INPUTS) {
+			if (request.count < 0) {
+				status = B_BAD_VALUE;
+			} else if (request.count <= MAX_INPUTS) {
 				status = gNodeManager->PublishInputs(request.node,
 					request.inputs, request.count);
 			} else {
 				media_input* inputs;
 				area_id clone;
 				clone = clone_area("media_inputs clone", (void**)&inputs,
-					B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, request.area);
+					B_ANY_ADDRESS, B_READ_AREA, request.area);
 				if (clone < B_OK) {
 					ERROR("SERVER_PUBLISH_INPUTS: failed to clone area, "
 						"error %#" B_PRIx32 "\n", clone);
 					status = clone;
 				} else {
-					status = gNodeManager->PublishInputs(request.node, inputs,
-						request.count);
+					area_info info;
+					if (get_area_info(clone, &info) != B_OK
+						|| (size_t)request.count
+							> info.size / sizeof(media_input)) {
+						status = B_BAD_VALUE;
+					} else {
+						status = gNodeManager->PublishInputs(request.node,
+							inputs, request.count);
+					}
 					delete_area(clone);
 				}
 			}
@@ -503,26 +514,37 @@ ServerApp::_HandleMessage(int32 code, const void* data, size_t size)
 
 		case SERVER_PUBLISH_OUTPUTS:
 		{
+			if (size < sizeof(server_publish_outputs_request))
+				break;
 			const server_publish_outputs_request& request
 				= *static_cast<const server_publish_outputs_request*>(data);
 			server_publish_outputs_reply reply;
 			status_t status;
 
-			if (request.count <= MAX_OUTPUTS) {
+			if (request.count < 0) {
+				status = B_BAD_VALUE;
+			} else if (request.count <= MAX_OUTPUTS) {
 				status = gNodeManager->PublishOutputs(request.node,
 					request.outputs, request.count);
 			} else {
 				media_output* outputs;
 				area_id clone;
 				clone = clone_area("media_outputs clone", (void**)&outputs,
-					B_ANY_ADDRESS, B_READ_AREA | B_WRITE_AREA, request.area);
+					B_ANY_ADDRESS, B_READ_AREA, request.area);
 				if (clone < B_OK) {
 					ERROR("SERVER_PUBLISH_OUTPUTS: failed to clone area, "
 						"error %#" B_PRIx32 "\n", clone);
 					status = clone;
 				} else {
-					status = gNodeManager->PublishOutputs(request.node, outputs,
-						request.count);
+					area_info info;
+					if (get_area_info(clone, &info) != B_OK
+						|| (size_t)request.count
+							> info.size / sizeof(media_output)) {
+						status = B_BAD_VALUE;
+					} else {
+						status = gNodeManager->PublishOutputs(request.node,
+							outputs, request.count);
+					}
 					delete_area(clone);
 				}
 			}
@@ -620,9 +642,19 @@ ServerApp::_HandleMessage(int32 code, const void* data, size_t size)
 
 		case SERVER_REGISTER_DORMANT_NODE:
 		{
+			if (size < sizeof(server_register_dormant_node_command))
+				break;
 			const server_register_dormant_node_command& command
 				= *static_cast<const server_register_dormant_node_command*>(
 					data);
+			const size_t headerSize
+				= (const uint8*)command.flattened_data - (const uint8*)&command;
+			if (command.flattened_size > size - headerSize) {
+				ERROR("SERVER_REGISTER_DORMANT_NODE: truncated payload "
+					"(%" B_PRIuSIZE " > %" B_PRIuSIZE ")\n",
+					command.flattened_size, size - headerSize);
+				break;
+			}
 			if (command.purge_id > 0)
 				gNodeManager->InvalidateDormantFlavorInfo(command.purge_id);
 
@@ -636,11 +668,19 @@ ServerApp::_HandleMessage(int32 code, const void* data, size_t size)
 
 		case SERVER_GET_DORMANT_NODES:
 		{
+			if (size < sizeof(server_get_dormant_nodes_request))
+				break;
 			const server_get_dormant_nodes_request& request
 				= *static_cast<const server_get_dormant_nodes_request*>(data);
 
 			server_get_dormant_nodes_reply reply;
-			reply.count = request.max_count;
+			if (request.max_count <= 0) {
+				reply.count = 0;
+				reply.result = B_BAD_VALUE;
+				request.SendReply(reply.result, &reply, sizeof(reply));
+				break;
+			}
+			reply.count = request.max_count > 4096 ? 4096 : request.max_count;
 
 			dormant_node_info* infos
 				= new(std::nothrow) dormant_node_info[reply.count];
