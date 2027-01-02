@@ -3914,6 +3914,8 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 
 			picture->WritePushState();
+			// the lines are solid, whatever the pattern of the view
+			picture->WriteSetPattern(B_SOLID_HIGH);
 
 			for (int32 i = 0; i < lineCount; i++) {
 				picture->WriteSetHighColor(lineData[i].color);
