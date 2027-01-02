@@ -105,6 +105,7 @@ public:
 									{ return fDirectWindowInfo.IsSet(); }
 			bool				IsDirectlyAccessing() const
 									{ return fIsDirectlyAccessing; }
+			bool				IsDirectFullScreen() const;
 
 			void				ResyncDrawState();
 

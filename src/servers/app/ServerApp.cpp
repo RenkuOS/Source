@@ -307,7 +307,6 @@ ServerApp::Activate(bool value)
 			// Set the cursor to the application cursor, if any
 			fDesktop->SetCursor(CurrentCursor());
 		}
-		fDesktop->HWInterface()->SetCursorVisible(fCursorHideLevel == 0);
 	}
 }
 

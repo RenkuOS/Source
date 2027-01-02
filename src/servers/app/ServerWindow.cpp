@@ -4591,8 +4591,11 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// The client application didn't release the semaphore
 		// within the given timeout. Or something else went wrong.
 		// Deleting this member should make it crash.
+		const bool wasFullScreen = IsDirectFullScreen();
 		fDirectWindowInfo.Unset();
 		_SetWritesFrontBuffer(false);
+		if (wasFullScreen)
+			fDesktop->UpdateCursorVisibility();
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
 		fIsDirectlyAccessing = true;
 		_SetWritesFrontBuffer(frontBuffer);
@@ -4722,6 +4725,13 @@ ServerWindow::_MessageNeedsAllWindowsLocked(uint32 code) const
 }
 
 
+bool
+ServerWindow::IsDirectFullScreen() const
+{
+	return fDirectWindowInfo.IsSet() && fDirectWindowInfo->IsFullScreen();
+}
+
+
 void
 ServerWindow::_ResizeToFullScreen()
 {
@@ -4783,15 +4793,18 @@ ServerWindow::_EnableDirectWindowMode()
 void
 ServerWindow::_DirectWindowSetFullScreen(bool enable)
 {
+	if (enable == fDirectWindowInfo->IsFullScreen())
+		return;
+
 	window_feel feel = kWindowScreenFeel;
 
 	if (enable) {
-		fDesktop->HWInterface()->SetCursorVisible(false);
-
 		fDirectWindowInfo->EnableFullScreen(fWindow->Frame(), fWindow->Feel());
+		fDesktop->UpdateCursorVisibility();
 		_ResizeToFullScreen();
 	} else {
 		const BRect& originalFrame = fDirectWindowInfo->OriginalFrame();
+		feel = fDirectWindowInfo->OriginalFeel();
 
 		fDirectWindowInfo->DisableFullScreen();
 
@@ -4803,7 +4816,7 @@ ServerWindow::_DirectWindowSetFullScreen(bool enable)
 			originalFrame.Width() - fWindow->Frame().Width(),
 			originalFrame.Height() - fWindow->Frame().Height());
 
-		fDesktop->HWInterface()->SetCursorVisible(true);
+		fDesktop->UpdateCursorVisibility();
 	}
 
 	fDesktop->SetWindowFeel(fWindow.Get(), feel);
