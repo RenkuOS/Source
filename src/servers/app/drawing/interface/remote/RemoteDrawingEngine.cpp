@@ -886,8 +886,11 @@ RemoteDrawingEngine::DrawString(const char* string, int32 length,
 	message.Add(point);
 	message.AddString(string, length);
 	message.Add(delta != NULL);
-	if (delta != NULL)
-		message.AddList(delta, length);
+	if (delta != NULL) {
+		// The client expects one for each byte, but there is only a single one.
+		for (int32 i = 0; i < length; i++)
+			message.Add(*delta);
+	}
 
 	status_t result = _AddCallback();
 	if (message.Flush() != B_OK)

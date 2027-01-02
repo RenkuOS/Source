@@ -1305,9 +1305,11 @@ RemoteView::_DrawThread()
 				}
 
 				if (hasDelta) {
-					escapement_delta delta[length];
-					message.ReadList(delta, length);
-					offscreen->DrawString(string, point, delta);
+					// The same one is sent for each byte; NextMessage() skips
+					// the others.
+					escapement_delta delta = { 0, 0 };
+					message.Read(delta);
+					offscreen->DrawString(string, point, &delta);
 				} else
 					offscreen->DrawString(string, point);
 
