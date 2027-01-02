@@ -35,6 +35,7 @@ AGGTextRenderer::AGGTextRenderer(renderer_base& baseRenderer,
 		scanline_unpacked_subpix_type& subpixScanline,
 		rasterizer_subpix_type& subpixRasterizer,
 		scanline_unpacked_masked_type*& maskedScanline,
+		agg::clipped_alpha_mask*& alphaMask,
 		agg::trans_affine& viewTransformation)
 	:
 	fPathAdaptor(),
@@ -54,6 +55,7 @@ AGGTextRenderer::AGGTextRenderer(renderer_base& baseRenderer,
 	fSubpixScanline(subpixScanline),
 	fSubpixRasterizer(subpixRasterizer),
 	fMaskedScanline(maskedScanline),
+	fAlphaMask(alphaMask),
 
 	fRasterizer(),
 
@@ -198,8 +200,7 @@ public:
 		// A colour bitmap (emoji) keeps its own colours: its alpha is the
 		// coverage, so it is drawn through the clipping region with the
 		// view's drawing mode, like antialiased text. It is not rotated or
-		// sheared, and an alpha mask (ClipToPicture()) does not apply.
-		// TODO: Apply the alpha mask (fRenderer.fMaskedScanline).
+		// sheared.
 		int32 dimensions[2];
 		if (glyph->data_size < sizeof(dimensions))
 			return;
@@ -226,6 +227,10 @@ public:
 				for (int32 i = 0; i < count; i++, p += 4) {
 					colors[i] = pixfmt::color_type(p[0], p[1], p[2], 255);
 					covers[i] = p[3];
+				}
+				if (fRenderer.fAlphaMask != NULL) {
+					fRenderer.fAlphaMask->combine_hspan(left + start,
+						top + row, covers, count);
 				}
 				base.blend_color_hspan(left + start, top + row, count,
 					colors, covers);

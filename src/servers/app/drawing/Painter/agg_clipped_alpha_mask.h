@@ -52,7 +52,8 @@ namespace agg
 				int count = num_pix;
 				cover_type* covers = dst;
 
-				bool has_inside = _set_outside(x, y, covers, count);
+				bool has_inside = _set_outside(x, y, covers, count,
+					true);
 				if (!has_inside)
 					return;
 
@@ -72,7 +73,8 @@ namespace agg
 				int count = num_pix;
 				cover_type* covers = dst;
 
-				bool has_inside = _set_outside(x, y, covers, count);
+				bool has_inside = _set_outside(x, y, covers, count,
+					false);
 				if (!has_inside)
 					return;
 
@@ -82,7 +84,7 @@ namespace agg
 
 		private:
 			bool _set_outside(int& x, int& y, cover_type*& covers,
-				int& count) const
+				int& count, bool combine) const
 			{
 				x -= m_xOffset;
 				y -= m_yOffset;
@@ -95,7 +97,7 @@ namespace agg
 
 				if(y < 0 || y > ymax)
 				{
-					memset(dst, m_outside, num_pix * sizeof(cover_type));
+					_fill_outside(dst, num_pix, combine);
 					return false;
 				}
 
@@ -104,10 +106,10 @@ namespace agg
 					count += x;
 					if(count <= 0)
 					{
-						memset(dst, m_outside, num_pix * sizeof(cover_type));
+						_fill_outside(dst, num_pix, combine);
 						return false;
 					}
-					memset(covers, m_outside, -x * sizeof(cover_type));
+					_fill_outside(covers, -x, combine);
 					covers -= x;
 					x = 0;
 				}
@@ -118,15 +120,31 @@ namespace agg
 					count -= rest;
 					if(count <= 0)
 					{
-						memset(dst, m_outside, num_pix * sizeof(cover_type));
+						_fill_outside(covers, count + rest, combine);
 						return false;
 					}
-					memset(covers + count, m_outside, rest * sizeof(cover_type));
+					_fill_outside(covers + count, rest, combine);
 				}
 
 				return true;
 			}
 
+			//! With "combine", the covers are scaled, not replaced.
+			void _fill_outside(cover_type* covers, int count,
+				bool combine) const
+			{
+				if (!combine || m_outside == 0) {
+					memset(covers, m_outside, count * sizeof(cover_type));
+					return;
+				}
+				if (m_outside == cover_full)
+					return;
+
+				for (int i = 0; i < count; i++) {
+					covers[i] = (cover_type)((cover_full
+						+ covers[i] * m_outside) >> cover_shift);
+				}
+			}
 
 		private:
 			int m_xOffset;

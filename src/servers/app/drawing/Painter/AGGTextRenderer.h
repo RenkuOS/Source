@@ -33,6 +33,7 @@ public:
 									rasterizer_subpix_type& subpixRasterizer,
 									scanline_unpacked_masked_type*&
 										maskedScanline,
+									agg::clipped_alpha_mask*& alphaMask,
 									agg::trans_affine& viewTransformation);
 	virtual						~AGGTextRenderer();
 
@@ -84,6 +85,7 @@ private:
 	scanline_unpacked_subpix_type& fSubpixScanline;
 	rasterizer_subpix_type&		fSubpixRasterizer;
 	scanline_unpacked_masked_type*& fMaskedScanline;
+	agg::clipped_alpha_mask*&	fAlphaMask;
 
 	rasterizer_type				fRasterizer;
 		// NOTE: the object has it's own rasterizer object
