@@ -715,16 +715,23 @@ FontEngine::_PrepareColorGlyph(uint32 glyphIndex)
 		return false;
 	}
 
+	static const int kMaxColorGlyphDimension = 4096;
 	int srcWidth = bitmap.width;
 	int srcHeight = bitmap.rows;
-	int width = (int)(srcWidth * fBitmapScale + 0.5);
-	int height = (int)(srcHeight * fBitmapScale + 0.5);
+	double scaledWidth = srcWidth * fBitmapScale + 0.5;
+	double scaledHeight = srcHeight * fBitmapScale + 0.5;
+	if (scaledWidth > kMaxColorGlyphDimension
+		|| scaledHeight > kMaxColorGlyphDimension) {
+		return false;
+	}
+	int width = (int)scaledWidth;
+	int height = (int)scaledHeight;
 	if (width < 1)
 		width = 1;
 	if (height < 1)
 		height = 1;
 
-	uint32 size = 2 * sizeof(int32) + (uint32)width * height * 4;
+	uint32 size = 2 * sizeof(int32) + (uint32)width * (uint32)height * 4;
 	if (size > fColorGlyphCapacity) {
 		uint8* glyph = (uint8*)realloc(fColorGlyph, size);
 		if (glyph == NULL)
