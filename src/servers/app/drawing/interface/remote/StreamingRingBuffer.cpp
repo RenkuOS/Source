@@ -31,6 +31,7 @@ StreamingRingBuffer::StreamingRingBuffer(size_t bufferSize)
 	fWriterWaiting(false),
 	fCancelRead(false),
 	fCancelWrite(false),
+	fWritable(true),
 	fReaderNotifier(-1),
 	fWriterNotifier(-1),
 	fReaderLocker("StreamingRingBuffer reader"),
@@ -86,6 +87,12 @@ StreamingRingBuffer::Read(void *buffer, size_t length, bool onlyBlockOnNoData)
 
 	int32 readSize = 0;
 	while (length > 0) {
+		if (fCancelRead) {
+			TRACE("read canceled\n");
+			fCancelRead = false;
+			return B_CANCELED;
+		}
+
 		size_t copyLength = min_c(length, fBufferSize - fReadPosition);
 		copyLength = min_c(copyLength, fReadable);
 
@@ -110,12 +117,6 @@ StreamingRingBuffer::Read(void *buffer, size_t length, bool onlyBlockOnNoData)
 			if (!dataLock.Lock()) {
 				TRACE_ERROR("failed to acquire data lock\n");
 				return B_ERROR;
-			}
-
-			if (fCancelRead) {
-				TRACE("read canceled\n");
-				fCancelRead = false;
-				return B_CANCELED;
 			}
 
 			continue;
@@ -152,6 +153,11 @@ StreamingRingBuffer::Write(const void *buffer, size_t length)
 	BAutolock dataLock(fDataLocker);
 	if (!dataLock.IsLocked())
 		return B_ERROR;
+
+	if (!fWritable)
+		return B_CANCELED;
+
+	fCancelWrite = false;
 
 	while (length > 0) {
 		size_t copyLength = min_c(length, fBufferSize - fWritePosition);
@@ -203,6 +209,11 @@ StreamingRingBuffer::Write(const void *buffer, size_t length)
 }
 
 
+/*!	Drops all data, and cancels the Write() that is in progress, if any, as the
+	beginning of what it writes is gone. The next Read() is canceled as well,
+	even if there is none yet: what follows doesn't belong to what was read
+	before.
+*/
 void
 StreamingRingBuffer::MakeEmpty()
 {
@@ -212,16 +223,38 @@ StreamingRingBuffer::MakeEmpty()
 
 	fReadPosition = fWritePosition = 0;
 	fReadable = 0;
+	fCancelWrite = true;
+	fCancelRead = true;
 
 	if (fWriterWaiting) {
 		release_sem_etc(fWriterNotifier, 1, 0);
 		fWriterWaiting = false;
-		fCancelWrite = true;
 	}
 
 	if (fReaderWaiting) {
 		release_sem_etc(fReaderNotifier, 1, 0);
 		fReaderWaiting = false;
-		fCancelRead = true;
+	}
+}
+
+
+/*!	While the buffer isn't writable, Write() returns an error at once. Also
+	cancels the Write() that is in progress, if any. For when nobody reads.
+*/
+void
+StreamingRingBuffer::SetWritable(bool writable)
+{
+	BAutolock dataLock(fDataLocker);
+	if (!dataLock.IsLocked())
+		return;
+
+	fWritable = writable;
+	if (writable)
+		return;
+
+	fCancelWrite = true;
+	if (fWriterWaiting) {
+		release_sem_etc(fWriterNotifier, 1, 0);
+		fWriterWaiting = false;
 	}
 }

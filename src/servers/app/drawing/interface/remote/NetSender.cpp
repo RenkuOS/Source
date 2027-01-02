@@ -42,6 +42,30 @@ NetSender::~NetSender()
 }
 
 
+/*!	Empties the source, and waits until the thread doesn't use it and the
+	endpoint anymore. The destructor can't do this, as the client deletes the
+	source first.
+*/
+void
+NetSender::Stop()
+{
+	fStopThread = true;
+
+	// The thread may be about to wait for data or for the network when it is
+	// interrupted, so once may not be enough.
+	status_t result;
+	do {
+		fSource->MakeEmpty();
+		suspend_thread(fSenderThread);
+		resume_thread(fSenderThread);
+		result = wait_for_thread_etc(fSenderThread, B_RELATIVE_TIMEOUT, 20000,
+			NULL);
+	} while (result == B_TIMED_OUT || result == B_INTERRUPTED);
+
+	fSenderThread = -1;
+}
+
+
 int32
 NetSender::_NetworkSenderEntry(void *data)
 {
@@ -55,6 +79,10 @@ NetSender::_NetworkSender()
 	while (!fStopThread) {
 		uint8 buffer[4096];
 		int32 readSize = fSource->Read(buffer, sizeof(buffer), true);
+		if (readSize == B_CANCELED) {
+			// The buffer was emptied, either for Stop() or before we started.
+			continue;
+		}
 		if (readSize < 0) {
 			TRACE_ERROR("read failed, stopping sender thread: %s\n",
 				strerror(readSize));
@@ -65,6 +93,11 @@ NetSender::_NetworkSender()
 			int32 sendSize = fEndpoint->Send(buffer, readSize);
 			if (sendSize < 0) {
 				TRACE_ERROR("sending data failed: %s\n", strerror(sendSize));
+#ifndef CLIENT_COMPILE
+				// Don't let programs wait until there is a new client. (The
+				// client may have deleted the source already.)
+				fSource->SetWritable(false);
+#endif
 				return sendSize;
 			}
 

@@ -82,6 +82,8 @@ virtual	status_t					CopyBackToFront(const BRect& frame);
 		StreamingRingBuffer*		ReceiveBuffer()
 										{ return fReceiveBuffer.Get(); }
 		StreamingRingBuffer*		SendBuffer() { return fSendBuffer.Get(); }
+		int32						ConnectionCount()
+										{ return atomic_get(&fConnections); }
 
 typedef bool (*CallbackFunction)(void* cookie, RemoteMessage& message);
 
@@ -109,6 +111,7 @@ static	status_t					_NewConnectionCallback(void *cookie,
 		const char*					fTarget;
 		status_t					fInitStatus;
 		bool						fIsConnected;
+		int32						fConnections;
 		uint32						fProtocolVersion;
 		uint32						fConnectionSpeed;
 		display_mode				fFallbackMode;
@@ -122,6 +125,7 @@ static	status_t					_NewConnectionCallback(void *cookie,
 		ObjectDeleter<StreamingRingBuffer>
 									fReceiveBuffer;
 
+		ObjectDeleter<BNetEndpoint>	fSendEndpoint;
 		ObjectDeleter<NetSender>	fSender;
 		ObjectDeleter<NetReceiver>	fReceiver;
 
