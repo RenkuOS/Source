@@ -80,6 +80,7 @@ struct net_interface_address {
 struct net_buffer {
 	sockaddr*				source;
 	net_interface_address*	interface_address;
+	int32					type;
 	uint32					size;
 
 	// the test's
@@ -184,9 +185,23 @@ static HciConnection sKeyboardLink = { false, 0x0b, { { 1, 1, 1, 1, 1, 1 } },
 	0 };
 static HciConnection sOtherLink = { false, 0x0c, { { 2, 2, 2, 2, 2, 2 } },
 	0 };
-static HciConnection* const kLinks[] = { &sKeyboardLink, &sOtherLink };
+// the LE link of a dual-mode device, with the address of the BR/EDR one
+static HciConnection sKeyboardLELink = { true, 0x40,
+	{ { 1, 1, 1, 1, 1, 1 } }, 0 };
+static HciConnection* const kLinks[] = { &sKeyboardLink, &sOtherLink,
+	&sKeyboardLELink };
 
 struct CoreData {
+	HciConnection* ConnectionByHandle(uint16 handle, hci_id hid)
+	{
+		for (HciConnection* link : kLinks) {
+			if (link->Hid == hid && link->handle == handle)
+				return link;
+		}
+		return NULL;
+	}
+
+	// for run.sh with an older revision, that looked links up by address
 	HciConnection* ConnectionByDestination(const bdaddr_t& destination,
 		hci_id hid)
 	{
@@ -361,6 +376,7 @@ make_frame(HciConnection* link, uint16 cid, size_t length,
 	source->l2cap_bdaddr = link->destination;
 	buffer->source = &buffer->sourceStorage;
 	buffer->interface_address = &sInterfaceAddress;
+	buffer->type = link->handle;
 	return buffer;
 }
 
@@ -409,6 +425,13 @@ main()
 			: "DELIVERED to the channel");
 	check(status != B_OK && sKeyboardEndpoint.received == 0 && nothing_lost(),
 		text);
+
+	// or from the same device, on its LE link
+	reset();
+	status = l2cap_receive_data(make_frame(&sKeyboardLELink, kKeyboardChannel,
+		9, 9));
+	check(status != B_OK && sKeyboardEndpoint.received == 0 && nothing_lost(),
+		"data for the channel from the LE link of the same device is dropped");
 
 	// and from a link that is gone
 	reset();

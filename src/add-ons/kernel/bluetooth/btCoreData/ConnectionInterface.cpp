@@ -45,6 +45,7 @@ HciConnection::HciConnection(hci_id hid)
 	authenticatingUntil = 0;
 	securityRequests = 0;
 	encryptionRequests = 0;
+	addressType = 0;
 }
 
 
@@ -201,6 +202,7 @@ DisconnectL2capEndpoints(HciConnection* conn)
 	source.l2cap_bdaddr = conn->destination;
 	error->source = (struct sockaddr*)&source;
 	error->interface_address = &conn->interface_address;
+	error->type = conn->handle;
 	status = L2cap->error_received(B_NET_ERROR_UNREACH_HOST, NULL, error);
 	if (status != B_OK) {
 		error->interface_address = NULL;
@@ -223,7 +225,8 @@ RouteConnection(const bdaddr_t& destination)
 	while (iterator.HasNext()) {
 
 		conn = iterator.Next();
-		if (bdaddrUtils::Compare(conn->destination, destination)) {
+		if (conn->type != BT_LE_LINK
+			&& bdaddrUtils::Compare(conn->destination, destination)) {
 			return conn->Hid;
 		}
 	}
@@ -252,6 +255,27 @@ ConnectionByHandle(uint16 handle, hci_id hid)
 }
 
 
+/*!	The type of the link of \a handle, read under the list lock: the HCI
+	layer picks the packet boundary flag by it, and must not read a
+	connection that goes away meanwhile.
+*/
+int
+LinkType(uint16 handle, hci_id hid)
+{
+	MutexLocker _(&sConnectionListLock);
+
+	DoublyLinkedList<HciConnection>::Iterator iterator
+		= sConnectionList.GetIterator();
+	while (iterator.HasNext()) {
+		HciConnection* conn = iterator.Next();
+		if (conn->Hid == hid && conn->handle == handle)
+			return conn->type;
+	}
+
+	return -1;
+}
+
+
 HciConnection*
 ConnectionByDestination(const bdaddr_t& destination, hci_id hid)
 {
@@ -262,7 +286,7 @@ ConnectionByDestination(const bdaddr_t& destination, hci_id hid)
 	while (iterator.HasNext()) {
 
 		HciConnection* conn = iterator.Next();
-		if (conn->Hid == hid
+		if (conn->Hid == hid && conn->type != BT_LE_LINK
 			&& bdaddrUtils::Compare(conn->destination, destination)) {
 			return conn;
 		}
