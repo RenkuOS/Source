@@ -281,7 +281,7 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 	BFile loaderDest;
 	BPath destPath;
 	BEntry existingEntry;
-	off_t size;
+	off_t size = 0;
 	BString errText;
 	status_t err = B_OK;
 
@@ -314,10 +314,20 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 		|| destDir.InitCheck() != B_OK))
 		errText.SetTo(B_TRANSLATE("Failed to create EFI loader directory!"));
 
-	if (errText.IsEmpty() && rename
-		&& (destDir.FindEntry(archLoader, &existingEntry) != B_OK
-		|| existingEntry.Rename(archLoaderBackup, true) != B_OK))
-		errText.SetTo(B_TRANSLATE("Failed to rename existing loader!"));
+	if (errText.IsEmpty() && rename) {
+		err = destDir.FindEntry(archLoader, &existingEntry);
+		if (err == B_OK)
+			err = existingEntry.Rename(archLoaderBackup);
+		// Keep earlier backups, one may be the only copy of another system's
+		// loader.
+		for (int32 i = 2; err == B_FILE_EXISTS; i++) {
+			archLoaderBackup = arch_efi_default_prefix();
+			archLoaderBackup << "_old" << i << ".EFI";
+			err = existingEntry.Rename(archLoaderBackup);
+		}
+		if (err != B_OK)
+			errText.SetTo(B_TRANSLATE("Failed to rename existing loader!"));
+	}
 
 	if (errText.IsEmpty()
 		&& (err = destDir.CreateFile(archLoader, &loaderDest, true)) == B_FILE_EXISTS) {
@@ -329,8 +339,19 @@ WorkerThread::InstallEFILoader(partition_id id, bool rename)
 			InstallEFILoader(id, true);
 		delete[] buffer;
 		return;
-	} else if (errText.IsEmpty() && (err != B_OK || loaderDest.Write(buffer, size) != size))
+	} else if (errText.IsEmpty() && (err != B_OK || loaderDest.Write(buffer, size) != size
+		|| loaderDest.Sync() != B_OK)) {
 		errText.SetTo(B_TRANSLATE("Failed to copy EFI loader to selected partition!"));
+		// Don't leave an incomplete loader, the computer could not boot with it.
+		loaderDest.Unset();
+		if (err == B_OK)
+			BEntry(&destDir, archLoader).Remove();
+		if (rename && existingEntry.Rename(archLoader) != B_OK) {
+			errText.SetTo(B_TRANSLATE("Failed to copy EFI loader to selected partition! The "
+				"computer may not start, as the existing loader is now named \"%name%\"."));
+			errText.ReplaceFirst("%name%", archLoaderBackup);
+		}
+	}
 
 	delete[] buffer;
 	BAlert* alert = new BAlert("", B_TRANSLATE("EFI loader successfully installed!"),
