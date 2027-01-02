@@ -157,6 +157,7 @@ private:
 	static	bool				_DrawingEngineResult(void* cookie,
 									RemoteMessage& message);
 
+			bool				_IsVisible(const BRect& bounds) const;
 			BRect				_BuildBounds(BPoint* points, int32 pointCount);
 			status_t			_ExtractBitmapRegions(ServerBitmap& bitmap,
 									uint32 options, const BRect& bitmapRect,
@@ -170,6 +171,8 @@ private:
 			DrawState			fState;
 			BRegion				fClippingRegion;
 			float				fExtendWidth;
+			BAffineTransform	fScreenTransform;
+									// as sent to the client
 
 			bool				fCallbackAdded;
 			sem_id				fResultNotify;
