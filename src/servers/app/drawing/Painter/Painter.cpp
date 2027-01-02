@@ -2157,6 +2157,64 @@ Painter::_FillPath(VertexSource& path, const BGradient& gradient)
 }
 
 
+/*!	Gradient function for agg::span_gradient: 0 at the focus, the radius at the
+	circle, and in between the ratio of the distances from the focus to the
+	point and to the circle in that direction. agg::gradient_radial_focus does
+	the same, but loses precision next to the focus, and is slower.
+
+	The unit is that of span_gradient, 1 / agg::gradient_subpixel_scale pixel,
+	and the origin is the center.
+*/
+class RadialFocusGradient {
+public:
+	/*!	\a focal comes from the client and may be anything; \a radius must not
+		be negative.
+	*/
+	RadialFocusGradient(const BPoint& center, const BPoint& focal, int radius)
+		:
+		fFocusX(((double)focal.x - center.x) * agg::gradient_subpixel_scale),
+		fFocusY(((double)focal.y - center.y) * agg::gradient_subpixel_scale)
+	{
+		// Without a radius, there is only the center.
+		const double r = max_c(radius, 1) * agg::gradient_subpixel_scale;
+		const double maxDistance = radius * agg::gradient_subpixel_scale * 0.99;
+		const double distance
+			= sqrt(fFocusX * fFocusX + fFocusY * fFocusY);
+		if (!(distance < HUGE_VAL)) {
+			// infinite or not a number
+			fFocusX = 0;
+			fFocusY = 0;
+		} else if (distance > maxDistance) {
+			fFocusX *= maxDistance / distance;
+			fFocusY *= maxDistance / distance;
+		}
+
+		fRadius2 = r * r;
+		fScale = r / (fRadius2 - fFocusX * fFocusX - fFocusY * fFocusY);
+	}
+
+	int calculate(int x, int y, int radius) const
+	{
+		const double dx = x - fFocusX;
+		const double dy = y - fFocusY;
+		const double cross = dx * fFocusY - dy * fFocusX;
+		const double result = fScale * (dx * fFocusX + dy * fFocusY
+			+ sqrt(fRadius2 * (dx * dx + dy * dy) - cross * cross));
+
+		// Everything beyond the circle has the last color. span_gradient
+		// multiplies by the number of colors (256), which must fit an int.
+		const int limit = min_c(max_c(radius, 1), (1 << 23) - 1);
+		return result < limit ? agg::iround(result) : limit;
+	}
+
+private:
+	double	fFocusX;
+	double	fFocusY;
+	double	fRadius2;
+	double	fScale;
+};
+
+
 // _FillPath
 template<class VertexSource>
 BRect
@@ -2195,11 +2253,16 @@ Painter::_RasterizePath(VertexSource& path, const BGradient& gradient)
 			GTRACE(("Painter::_FillPathGradient> type == TYPE_RADIAL_FOCUS\n"));
 			const BGradientRadialFocus& radialGradient
 				= (const BGradientRadialFocus&) gradient;
-			agg::gradient_radial_focus gradientFunction;
+			// The radius comes from the client, and may not fit an int.
+			const float radius = radialGradient.Radius();
+			const int intRadius
+				= radius >= 1 ? (int)min_c(radius, (float)(1 << 26)) : 0;
+			RadialFocusGradient gradientFunction(radialGradient.Center(),
+				radialGradient.Focal(), intRadius);
 			_CalcRadialGradientTransform(radialGradient.Center(),
 				gradientTransform);
 			_RasterizePath(path, gradient, gradientFunction, gradientTransform,
-				radialGradient.Radius());
+				intRadius);
 			break;
 		}
 		case BGradient::TYPE_DIAMOND:
