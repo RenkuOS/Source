@@ -89,6 +89,7 @@ AddFilesToPackage add-ons kernel busses scsi :
 	ahci
 	ciss@x86,x86_64
 	hyperv_scsi@x86,x86_64,arm64
+	mps@x86,x86_64
 	virtio_scsi
 	;
 AddFilesToPackage add-ons kernel busses usb :
@@ -431,6 +432,7 @@ AddBootModuleSymlinksToPackage
 	legacy_sata
 	mmc
 	mmc_disk
+	mps@x86,x86_64
 	nvme_disk
 	openpic@ppc
 	packagefs
