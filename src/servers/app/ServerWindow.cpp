@@ -2478,7 +2478,7 @@ fDesktop->LockSingleWindow();
 			uint8 opacity;
 			link.Read<uint8>(&opacity);
 
-			Layer* layer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> layer(new(std::nothrow) Layer(opacity), true);
 			if (layer == NULL)
 				break;
 
@@ -2522,7 +2522,8 @@ void
 ServerWindow::_DispatchViewDrawingMessage(int32 code,
 	BPrivate::LinkReceiver &link)
 {
-	if (!fCurrentView->IsVisible() || !fWindow->IsVisible()) {
+	const bool visible = fCurrentView->IsVisible() && fWindow->IsVisible();
+	if (!visible && code != AS_VIEW_END_LAYER) {
 		if (link.NeedsReply()) {
 			debug_printf("ServerWindow::DispatchViewDrawingMessage() got "
 				"message %" B_PRId32 " that needs a reply!\n", code);
@@ -2545,13 +2546,20 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		return;
 	}
 
-	_UpdateCurrentDrawingRegion();
+	if (visible)
+		_UpdateCurrentDrawingRegion();
+	else {
+		// Nothing of the layer may reach the window.
+		fCurrentDrawingRegion.MakeEmpty();
+		fCurrentDrawingRegionValid = false;
+	}
+
 	if (fCurrentDrawingRegion.CountRects() <= 0 && code != AS_VIEW_END_LAYER) {
 			// If the command is AS_VIEW_END_LAYER, then we continue even if
-			// the clipping region is empty. The layer itself might set a valid
-			// clipping while its contents are drawn, and even if it doesn't,
-			// we must still play back its picture so that we don't leak
-			// nested layer instances.
+			// the view is hidden or the clipping region is empty. The layer
+			// must be removed from the view, or it would record all further
+			// drawing. We must also play back its picture, since that applies
+			// the state changes it contains to the view.
 
 		DTRACE(("ServerWindow %s: _DispatchViewDrawingMessage(): View: %s, "
 			"INVALID CLIPPING!\n", Title(), fCurrentView->Name()));
@@ -4225,10 +4233,11 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		case AS_VIEW_END_PICTURE:
 		{
 			BReference<ServerPicture> poppedPicture(picture->PopPicture(), true);
-			fCurrentView->SetPicture(poppedPicture);
 
 			fLink.StartMessage(B_OK);
 			fLink.Attach<int32>(picture->Token());
+			fCurrentView->SetPicture(poppedPicture);
+				// deletes the picture if it is a layer
 			fLink.Flush();
 			return true;
 		}
@@ -4242,7 +4251,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (layer == NULL)
 				break;
 
-			Layer* nextLayer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity), true);
 			if (nextLayer == NULL)
 				break;
 
@@ -4269,9 +4278,12 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				// End last layer
 				return false;
 			}
-			fCurrentView->SetPicture(previousLayer);
 
-			previousLayer->WriteBlendLayer(layer);
+			// The previous layer keeps the ended one alive
+			if (previousLayer->NestPicture(layer) >= 0)
+				previousLayer->WriteBlendLayer(layer);
+
+			fCurrentView->SetPicture(previousLayer);
 			break;
 		}
 

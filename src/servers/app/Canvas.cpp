@@ -234,10 +234,8 @@ Canvas::ScreenToPenTransform() const GCC_2_NRV(transform)
 
 
 void
-Canvas::BlendLayer(Layer* layerPtr)
+Canvas::BlendLayer(Layer* layer)
 {
-	BReference<Layer> layer(layerPtr, true);
-
 	BReference <UtilityBitmap> layerBitmap(layer->RenderToBitmap(this), true);
 	if (layerBitmap == NULL)
 		return;
