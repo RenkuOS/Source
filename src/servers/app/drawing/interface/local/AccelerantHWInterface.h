@@ -70,6 +70,15 @@ public:
 	virtual status_t			SetBrightness(float);
 	virtual status_t			GetBrightness(float*);
 
+	virtual status_t			GetColorCapabilities(
+									accelerant_color_capabilities* caps);
+	virtual status_t			SetGammaLUT(const uint16* red,
+									const uint16* green, const uint16* blue,
+									uint32 entries);
+	virtual status_t			SetColorTransform(const float* matrix);
+	virtual status_t			SetHDRMetadata(
+									const accelerant_hdr_metadata* metadata);
+
 	virtual status_t			GetAccelerantPath(BString& path);
 	virtual status_t			GetDriverPath(BString& path);
 
@@ -195,6 +204,12 @@ private:
 			// brightness hooks
 			set_brightness		fAccSetBrightness;
 			get_brightness		fAccGetBrightness;
+
+			// colour management hooks
+			accelerant_get_color_capabilities fAccGetColorCapabilities;
+			accelerant_set_gamma_lut fAccSetGammaLUT;
+			accelerant_set_color_transform fAccSetColorTransform;
+			accelerant_set_hdr_metadata fAccSetHDRMetadata;
 
 			update_connected_displays fAccUpdateConnectedDisplays;
 

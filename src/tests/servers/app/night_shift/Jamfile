@@ -1,0 +1,11 @@
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app night_shift ;
+
+UsePrivateHeaders graphics [ FDirName graphics common ] interface ;
+
+SimpleTest NightShiftTest :
+	NightShiftTest.cpp
+	: be [ TargetLibsupc++ ]
+	;

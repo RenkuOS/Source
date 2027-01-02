@@ -140,6 +140,7 @@ public:
 			status_t			SetAppearanceSettings(uint32 mask,
 									appearance_mode mode, rgb_color accent,
 									const appearance_schedule& schedule);
+			status_t			SetNightShift(bool enabled, uint32 kelvin);
 
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
@@ -324,6 +325,10 @@ private:
 									ArrayDeleter<bool>& changed,
 									bool trackChanged);
 			void				_ApplyInitialAutoAppearance();
+			status_t			_ApplyNightShiftLUTLocked(::HWInterface* hw,
+									bool enabled, uint32 kelvin);
+			status_t			_ApplyNightShiftLUT(bool enabled,
+									uint32 kelvin);
 			void				_UpdateDamageReporting();
 
 			void				_LaunchInputServer();
@@ -376,7 +381,8 @@ private:
 			void				_SuspendDirectFrameBufferAccess();
 			void				_ResumeDirectFrameBufferAccess();
 
-			void				_ScreenChanged(Screen* screen);
+			void				_ScreenChanged(Screen* screen,
+									bool screenLocked = false);
 			uint32				_SetCurrentWorkspaceConfiguration();
 			void				_SetWorkspace(int32 index,
 									bool moveFocusWindow = false);

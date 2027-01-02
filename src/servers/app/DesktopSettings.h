@@ -81,6 +81,8 @@ public:
 			void				GetAppearanceSettings(appearance_mode* mode,
 									rgb_color* accent,
 									appearance_schedule* schedule) const;
+			void				GetNightShift(bool* enabled,
+									uint32* kelvin) const;
 
 			bool				SubpixelAntialiasing() const;
 			bool				CompositedDesktop() const;
@@ -131,6 +133,7 @@ public:
 									appearance_mode mode, rgb_color accent,
 									const appearance_schedule& schedule,
 									bool save = true);
+			void				SetNightShift(bool enabled, uint32 kelvin);
 
 			void				SetSubpixelAntialiasing(bool subpix);
 			void				SetCompositedDesktop(bool composited);
