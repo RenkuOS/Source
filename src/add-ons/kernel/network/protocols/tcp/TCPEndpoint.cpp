@@ -3324,7 +3324,7 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	if (status < B_OK)
 		return status;
 
-	fInitialSendSequence = system_time() >> 4;
+	fInitialSendSequence = fManager->InitialSendSequence(*LocalAddress(), peer);
 	fSendNext = fInitialSendSequence;
 	fSendUnacknowledged = fInitialSendSequence;
 	fSendMax = fInitialSendSequence;

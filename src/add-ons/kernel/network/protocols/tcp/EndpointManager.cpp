@@ -10,13 +10,16 @@
 
 #include "EndpointManager.h"
 
+#include <netinet/in.h>
 #include <new>
+#include <string.h>
 #include <unistd.h>
 
 #include <KernelExport.h>
 
 #include <NetUtilities.h>
 #include <tracing.h>
+#include <util/Random.h>
 
 #include "TCPEndpoint.h"
 
@@ -136,6 +139,9 @@ static const uint16 kFirstEphemeralPort = 40000;
 // Looking for a free port, take one of closed local connections after this many
 static const uint32 kMaxBusyPorts = 512;
 
+// Try this many random ports before looking at all of them in order
+static const uint32 kMaxRandomPorts = 32;
+
 
 ConnectionHashDefinition::ConnectionHashDefinition(EndpointManager* manager)
 	:
@@ -221,8 +227,11 @@ EndpointManager::EndpointManager(net_domain* domain)
 	:
 	fDomain(domain),
 	fConnectionHash(this),
-	fLastPort(kFirstEphemeralPort)
+	fHasSequenceKey(false),
+	fNextRecentPort(0)
 {
+	memset(fRecentPorts, 0, sizeof(fRecentPorts));
+	memset(fRecentPortMap, 0, sizeof(fRecentPortMap));
 	rw_lock_init(&fLock, "TCP endpoint manager");
 }
 
@@ -255,6 +264,45 @@ TCPEndpoint*
 EndpointManager::_LookupConnection(const sockaddr* local, const sockaddr* peer)
 {
 	return fConnectionHash.Lookup(std::make_pair(local, peer));
+}
+
+
+/*!	Returns the sequence number a connection between the two addresses starts
+	with (RFC 6528). It advances with the time, so that segments of an earlier
+	connection between them aren't mistaken for new ones, from an offset that
+	differs for each pair of addresses and cannot be guessed.
+*/
+uint32
+EndpointManager::InitialSendSequence(const sockaddr* local,
+	const sockaddr* peer)
+{
+	uint64 words[5] = {};
+	size_t count;
+	if (fDomain->family == AF_INET6) {
+		const sockaddr_in6* local6 = (const sockaddr_in6*)local;
+		const sockaddr_in6* peer6 = (const sockaddr_in6*)peer;
+		memcpy(&words[1], &local6->sin6_addr, sizeof(in6_addr));
+		memcpy(&words[3], &peer6->sin6_addr, sizeof(in6_addr));
+		count = 5;
+	} else {
+		words[1] = ((uint64)((const sockaddr_in*)local)->sin_addr.s_addr << 32)
+			| ((const sockaddr_in*)peer)->sin_addr.s_addr;
+		count = 2;
+	}
+	words[0] = ((uint64)AddressModule()->get_port(local) << 16)
+		| AddressModule()->get_port(peer);
+
+	WriteLocker locker(fLock);
+	if (!fHasSequenceKey) {
+		// Not in the constructor: the kernel has little entropy that early
+		fSequenceKey.k0 = secure_get_random<uint64>();
+		fSequenceKey.k1 = secure_get_random<uint64>();
+		fHasSequenceKey = true;
+	}
+	locker.Unlock();
+
+	return (uint32)sip_hash(fSequenceKey, words, count)
+		+ (uint32)(system_time() >> 2);
 }
 
 
@@ -508,6 +556,30 @@ EndpointManager::_IsPortReusable(uint16 port, bool localOnly)
 }
 
 
+/*!	Whether the port was among the last ones that were picked at random. The
+	peer may still have the connection that used it, even if we don't, and would
+	refuse another one from the same port.
+*/
+bool
+EndpointManager::_IsRecentPort(uint16 port) const
+{
+	return (fRecentPortMap[port / 32] & (1UL << (port % 32))) != 0;
+}
+
+
+void
+EndpointManager::_AddRecentPort(uint16 port)
+{
+	// forget the oldest one (0 is none, and never picked)
+	const uint16 oldest = fRecentPorts[fNextRecentPort];
+	fRecentPortMap[oldest / 32] &= ~(1UL << (oldest % 32));
+
+	fRecentPorts[fNextRecentPort] = port;
+	fRecentPortMap[port / 32] |= 1UL << (port % 32);
+	fNextRecentPort = (fNextRecentPort + 1) % kRecentPortCount;
+}
+
+
 /*!	Binds the endpoint to a port nobody uses. If those are hard to find, it
 	takes one that is only used by connections that have been closed: these keep
 	their port for minutes, and would use up all of them if many connections are
@@ -523,39 +595,41 @@ EndpointManager::_BindToEphemeral(TCPEndpoint* endpoint,
 {
 	TRACE(("EndpointManager::BindToEphemeral(%p)\n", endpoint));
 
-	uint32 max = fLastPort + 65536;
-	uint32 busyPorts = 0;
-	uint16 lastResort = 0;
-
-	for (int32 i = 1; i < 5; i++) {
-		// try to retrieve a more or less random port
-		uint32 step = i == 4 ? 1 : (system_time() & 0x1f) + 1;
-		uint32 counter = fLastPort + step;
-
-		while (counter < max) {
-			uint16 port = counter & 0xffff;
-			if (port <= kLastReservedPort)
-				port += kLastReservedPort;
-
-			fLastPort = port;
-			port = htons(port);
-
-			if (!fEndpointHash.Lookup(port).HasNext()
-				|| (++busyPorts > kMaxBusyPorts && _IsPortReusable(port, true)))
-				return _BindToFoundPort(endpoint, address, port);
-
-			// the last round looks at every port
-			if (i == 4 && lastResort == 0 && _IsPortReusable(port, false))
-				lastResort = port;
-
-			counter += step;
+	// The port must not be predictable (RFC 6056)
+	const uint32 portCount = 65536 - kFirstEphemeralPort;
+	for (uint32 i = 0; i < kMaxRandomPorts; i++) {
+		uint16 port = htons(kFirstEphemeralPort
+			+ secure_get_random<uint32>() % portCount);
+		if (!fEndpointHash.Lookup(port).HasNext()
+			&& !_IsRecentPort(ntohs(port))) {
+			_AddRecentPort(ntohs(port));
+			return _BindToFoundPort(endpoint, address, port);
 		}
 	}
 
-	if (lastResort != 0) {
-		fLastPort = ntohs(lastResort);
-		return _BindToFoundPort(endpoint, address, lastResort);
+	// Most of them are in use: look at every port, from a random one on
+	const uint32 first = kFirstEphemeralPort
+		+ secure_get_random<uint32>() % portCount;
+	uint32 busyPorts = 0;
+	uint16 lastResort = 0;
+
+	for (uint32 i = 0; i < 65536; i++) {
+		uint16 port = (first + i) & 0xffff;
+		if (port <= kLastReservedPort)
+			continue;
+
+		port = htons(port);
+
+		if (!fEndpointHash.Lookup(port).HasNext()
+			|| (++busyPorts > kMaxBusyPorts && _IsPortReusable(port, true)))
+			return _BindToFoundPort(endpoint, address, port);
+
+		if (lastResort == 0 && _IsPortReusable(port, false))
+			lastResort = port;
 	}
+
+	if (lastResort != 0)
+		return _BindToFoundPort(endpoint, address, lastResort);
 
 	// could not find a port!
 	return EADDRINUSE;

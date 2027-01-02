@@ -26,6 +26,8 @@
 #include <util/list.h>
 #include <util/DoublyLinkedList.h>
 #include <util/MultiHashTable.h>
+#include <util/Random.h>
+#include <util/SipHash.h>
 #include <util/Vector.h>
 
 #include <netinet/in.h>
@@ -225,7 +227,9 @@ net_buffer_module_info* gBufferModule;
 static struct net_domain* sDomain;
 static net_datalink_module_info* sDatalinkModule;
 static net_socket_module_info* sSocketModule;
-static int32 sPacketID;
+static const uint32 kPacketIDCount = 256;
+static int32 sPacketIDs[kPacketIDCount];
+static sip_hash_key sPacketIDKey;
 static RawSocketList sRawSockets;
 static mutex sRawSocketsLock;
 static mutex sFragmentLock;
@@ -1815,6 +1819,19 @@ ipv4_shutdown(net_protocol* protocol, int direction)
 }
 
 
+/*!	Returns the ID of the next packet between the two addresses. A counter for
+	all packets would tell every host how many we send to the others (RFC 7739).
+*/
+static uint16
+next_packet_id(in_addr_t source, in_addr_t destination)
+{
+	const uint64 addresses = ((uint64)source << 32) | destination;
+	const uint64 hash = sip_hash(sPacketIDKey, &addresses, 1);
+	return (uint16)(atomic_add(&sPacketIDs[hash % kPacketIDCount], 1)
+		+ (hash >> 32));
+}
+
+
 status_t
 ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 	net_buffer* buffer)
@@ -1864,7 +1881,8 @@ ipv4_send_routed_data(net_protocol* _protocol, struct net_route* route,
 		header->header_length = sizeof(ipv4_header) / 4;
 		header->service_type = protocol ? protocol->service_type : 0;
 		header->total_length = htons(buffer->size);
-		header->id = htons(atomic_add(&sPacketID, 1));
+		header->id = htons(next_packet_id(source.sin_addr.s_addr,
+			destination.sin_addr.s_addr));
 		header->fragment_offset = 0;
 		if (protocol != NULL) {
 			if ((protocol->flags & IP_FLAG_DONT_FRAGMENT) != 0)
@@ -2356,7 +2374,10 @@ ipv4_process_ancillary_data_no_container(net_protocol* protocol,
 status_t
 init_ipv4()
 {
-	sPacketID = (int32)system_time();
+	sPacketIDKey.k0 = secure_get_random<uint64>();
+	sPacketIDKey.k1 = secure_get_random<uint64>();
+	for (uint32 i = 0; i < kPacketIDCount; i++)
+		sPacketIDs[i] = secure_get_random<int32>();
 
 	mutex_init(&sRawSocketsLock, "raw sockets");
 	mutex_init(&sFragmentLock, "IPv4 Fragments");

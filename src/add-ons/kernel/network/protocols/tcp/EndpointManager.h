@@ -19,6 +19,7 @@
 #include <util/DoublyLinkedList.h>
 #include <util/MultiHashTable.h>
 #include <util/OpenHashTable.h>
+#include <util/SipHash.h>
 
 #include <utility>
 
@@ -75,6 +76,8 @@ public:
 
 			TCPEndpoint*	FindConnection(sockaddr* local, sockaddr* peer);
 
+			uint32			InitialSendSequence(const sockaddr* local,
+								const sockaddr* peer);
 			status_t		SetConnection(TCPEndpoint* endpoint,
 								const sockaddr* local, const sockaddr* peer,
 								const sockaddr* interfaceLocal);
@@ -105,6 +108,8 @@ private:
 			bool			_IsPortReusable(uint16 port, bool localOnly);
 			status_t		_BindToEphemeral(TCPEndpoint* endpoint,
 								const sockaddr* address);
+			bool			_IsRecentPort(uint16 port) const;
+			void			_AddRecentPort(uint16 port);
 			status_t		_BindToFoundPort(TCPEndpoint* endpoint,
 								const sockaddr* address, uint16 port);
 
@@ -115,7 +120,13 @@ private:
 	net_domain*				fDomain;
 	ConnectionTable			fConnectionHash;
 	EndpointTable			fEndpointHash;
-	uint16					fLastPort;
+	sip_hash_key			fSequenceKey;
+	bool					fHasSequenceKey;
+
+	static	const uint32	kRecentPortCount = 4096;
+	uint16					fRecentPorts[kRecentPortCount];
+	uint32					fRecentPortMap[65536 / 32];
+	uint32					fNextRecentPort;
 };
 
 #endif	// ENDPOINT_MANAGER_H
