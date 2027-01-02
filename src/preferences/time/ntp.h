@@ -10,7 +10,9 @@
 
 
 extern status_t ntp_update_time(const char *host, 
-	const char** errorString, int32* errorCode);
+	const char** errorString, int32* errorCode, int32* cancelled);
+	// cancelled may be NULL. If it is set before the answer is used,
+	// the clock is not changed.
 
 
 #endif	/* NTP_H */

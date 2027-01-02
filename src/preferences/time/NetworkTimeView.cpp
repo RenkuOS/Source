@@ -45,7 +45,8 @@ Settings::Settings()
 	fMessage(kMsgNetworkTimeSettings)
 {
 	ResetToDefaults();
-	Load();
+	if (Load() != B_OK)
+		fOldMessage = fMessage;
 }
 
 
@@ -66,9 +67,7 @@ Settings::AddServer(const char* server)
 const char*
 Settings::GetServer(int32 index) const
 {
-	const char* server;
-	fMessage.FindString("server", index, &server);
-	return server;
+	return fMessage.GetString("server", index, NULL);
 }
 
 
@@ -79,10 +78,10 @@ Settings::RemoveServer(const char* server)
 	if (index != B_ERROR) {
 		fMessage.RemoveData("server", index);
 
-		int32 count;
+		int32 count = 0;
 		fMessage.GetInfo("server", NULL, &count);
 		if (GetDefaultServer() >= count)
-			SetDefaultServer(count - 1);
+			SetDefaultServer(max_c(count - 1, 0));
 	}
 }
 
@@ -98,41 +97,54 @@ Settings::SetDefaultServer(int32 index)
 int32
 Settings::GetDefaultServer() const
 {
-	int32 index;
-	fMessage.FindInt32("default server", &index);
-	return index;
+	// Older versions stored -1 when the last server was removed.
+	return max_c(fMessage.GetInt32("default server", 0), 0);
 }
 
 
 void
 Settings::SetTryAllServers(bool boolean)
 {
-	fMessage.ReplaceBool("try all servers", boolean);
+	fMessage.SetBool("try all servers", boolean);
 }
 
 
 bool
 Settings::GetTryAllServers() const
 {
-	bool boolean;
-	fMessage.FindBool("try all servers", &boolean);
-	return boolean;
+	return fMessage.GetBool("try all servers", false);
 }
 
 
 void
 Settings::SetSynchronizeAtBoot(bool boolean)
 {
-	fMessage.ReplaceBool("synchronize at boot", boolean);
+	fMessage.SetBool("synchronize at boot", boolean);
 }
 
 
 bool
 Settings::GetSynchronizeAtBoot() const
 {
-	bool boolean;
-	fMessage.FindBool("synchronize at boot", &boolean);
-	return boolean;
+	return fMessage.GetBool("synchronize at boot", false);
+}
+
+
+void
+Settings::GetServersToTry(BStringList& servers) const
+{
+	int32 defaultServer = GetDefaultServer();
+	const char* server = GetServer(defaultServer);
+	if (server != NULL)
+		servers.Add(server);
+
+	if (!GetTryAllServers())
+		return;
+
+	for (int32 index = 0; (server = GetServer(index)) != NULL; index++) {
+		if (index != defaultServer)
+			servers.Add(server);
+	}
 }
 
 
@@ -270,6 +282,34 @@ Settings::_GetPath(BPath& path)
 }
 
 
+//	#pragma mark - NetworkTimeUpdate
+
+
+/*!	One synchronization. The view and the update thread both hold a reference,
+	so that the thread can finish by itself after it was cancelled.
+*/
+class NetworkTimeUpdate : public BReferenceable {
+public:
+	NetworkTimeUpdate(const Settings& settings, const BMessenger& messenger)
+		:
+		fMessenger(messenger),
+		fCancelled(0)
+	{
+		settings.GetServersToTry(fServers);
+	}
+
+	thread_id Start();
+	void Cancel() { atomic_set(&fCancelled, 1); }
+
+private:
+	static status_t _ThreadEntry(void* data);
+
+	BStringList		fServers;
+	BMessenger		fMessenger;
+	int32			fCancelled;
+};
+
+
 //	#pragma mark - NetworkTimeView
 
 
@@ -374,8 +414,8 @@ NetworkTimeView::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgStopSynchronization:
-			if (fUpdateThread >= B_OK)
-				kill_thread(fUpdateThread);
+			if (fUpdate.IsSet())
+				fUpdate->Cancel();
 
 			_DoneSynchronizing();
 			break;
@@ -385,8 +425,14 @@ NetworkTimeView::MessageReceived(BMessage* message)
 			if (fUpdateThread >= B_OK)
 				break;
 
-			BMessenger* messenger = new BMessenger(this);
-			update_time(fSettings, messenger, &fUpdateThread);
+			fUpdate.SetTo(new NetworkTimeUpdate(fSettings, BMessenger(this)),
+				true);
+			fUpdateThread = fUpdate->Start();
+			if (fUpdateThread < B_OK) {
+				fUpdate.Unset();
+				break;
+			}
+
 			fSynchronizeButton->SetLabel(B_TRANSLATE("Stop"));
 			fSynchronizeButton->Message()->what = kMsgStopSynchronization;
 			break;
@@ -394,6 +440,10 @@ NetworkTimeView::MessageReceived(BMessage* message)
 
 		case kMsgSynchronizationResult:
 		{
+			// Ignore the result of a synchronization that was stopped.
+			if (message->GetInt32("thread", -1) != fUpdateThread)
+				break;
+
 			_DoneSynchronizing();
 
 			status_t status;
@@ -555,6 +605,7 @@ NetworkTimeView::_UpdateServerList()
 void
 NetworkTimeView::_DoneSynchronizing()
 {
+	fUpdate.Unset();
 	fUpdateThread = -1;
 	fSynchronizeButton->SetLabel(B_TRANSLATE("Synchronize again"));
 	fSynchronizeButton->Message()->what = kMsgSynchronize;
@@ -581,40 +632,21 @@ NetworkTimeView::_IsValidServerName(const char* serverName)
 //	#pragma mark - update functions
 
 
-int32
-update_thread(void* params)
+static status_t
+update_time(const BStringList& servers, const char** errorString,
+	int32* errorCode, int32* cancelled)
 {
-	BList* list = (BList*)params;
-	BMessenger* messenger = (BMessenger*)list->ItemAt(1);
+	*errorString = B_TRANSLATE("No time server is selected");
+	status_t status = B_ENTRY_NOT_FOUND;
 
-	const char* errorString = NULL;
-	int32 errorCode = 0;
-	status_t status = update_time(*(Settings*)list->ItemAt(0),
-		&errorString, &errorCode);
+	for (int32 index = 0; index < servers.CountStrings(); index++) {
+		status = ntp_update_time(servers.StringAt(index).String(), errorString,
+			errorCode, cancelled);
+		if (status == B_OK || status == B_CANCELED)
+			break;
+	}
 
-	BMessage result(kMsgSynchronizationResult);
-	result.AddInt32("status", status);
-	result.AddString("error string", errorString);
-	if (errorCode != 0)
-		result.AddInt32("error code", errorCode);
-
-	messenger->SendMessage(&result);
-	delete messenger;
-
-	return B_OK;
-}
-
-
-status_t
-update_time(const Settings& settings, BMessenger* messenger,
-	thread_id* thread)
-{
-	BList* params = new BList(2);
-	params->AddItem((void*)&settings);
-	params->AddItem((void*)messenger);
-	*thread = spawn_thread(update_thread, "ntpUpdate", 64, params);
-
-	return resume_thread(*thread);
+	return status;
 }
 
 
@@ -622,28 +654,45 @@ status_t
 update_time(const Settings& settings, const char** errorString,
 	int32* errorCode)
 {
-	int32 defaultServer = settings.GetDefaultServer();
+	BStringList servers;
+	settings.GetServersToTry(servers);
+	return update_time(servers, errorString, errorCode, NULL);
+}
 
-	status_t status = B_ENTRY_NOT_FOUND;
-	const char* server = settings.GetServer(defaultServer);
 
-	if (server != NULL)
-		status = ntp_update_time(server, errorString, errorCode);
+thread_id
+NetworkTimeUpdate::Start()
+{
+	thread_id thread = spawn_thread(_ThreadEntry, "ntpUpdate", 64, this);
+	if (thread < B_OK)
+		return thread;
 
-	if (status != B_OK && settings.GetTryAllServers()) {
-		for (int32 index = 0; ; index++) {
-			if (index == defaultServer)
-				index++;
+	AcquireReference();
+		// released by the thread
+	resume_thread(thread);
+	return thread;
+}
 
-			server = settings.GetServer(index);
-			if (server == NULL)
-				break;
 
-			status = ntp_update_time(server, errorString, errorCode);
-			if (status == B_OK)
-				break;
-		}
-	}
+status_t
+NetworkTimeUpdate::_ThreadEntry(void* data)
+{
+	BReference<NetworkTimeUpdate> update((NetworkTimeUpdate*)data, true);
 
-	return status;
+	const char* errorString = NULL;
+	int32 errorCode = 0;
+	status_t status = update_time(update->fServers, &errorString, &errorCode,
+		&update->fCancelled);
+	if (status == B_CANCELED)
+		return B_OK;
+
+	BMessage result(kMsgSynchronizationResult);
+	result.AddInt32("thread", find_thread(NULL));
+	result.AddInt32("status", status);
+	result.AddString("error string", errorString);
+	if (errorCode != 0)
+		result.AddInt32("error code", errorCode);
+
+	update->fMessenger.SendMessage(&result);
+	return B_OK;
 }
