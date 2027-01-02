@@ -19,9 +19,9 @@ on:
   workflow_call:
     inputs:
       arches:
-        description: 'Space-separated list of arches to build: x86_64 x86_gcc2h arm64'
+        description: 'Space-separated list of arches to build: x86_64 arm64'
         type: string
-        default: 'x86_64 x86_gcc2h'
+        default: 'x86_64'
       build_prefix:
         description: 'Prefix of the build label, followed by the zero-padded run number'
         type: string
@@ -45,9 +45,9 @@ jobs:
           ARCHES: ${{ inputs.arches }}
         run: |
           set -euo pipefail
-          # INTERIM — 32-bit x86 is built as the x86_gcc2h hybrid, 2026-10-07.
-          # Pure x86 has no upstream package snapshot to build against; see the
-          # matrix comment in toolchain.yml and x86-ci-research.md 11.
+          # 32-bit x86 is not built: the x86_gcc2h hybrid was dropped, and pure
+          # x86 has no upstream package snapshot to build against (see the
+          # matrix comment in toolchain.yml).
           #
           #   arch       names the job, artifacts, ISO, and toolchain image tag
           #   packaging  the primary packaging architecture: object directories,
@@ -70,10 +70,6 @@ jobs:
              "secondary":"","secondary_triple":"",
              "target":"@nightly-anyboot","image":"*anyboot*.iso","ext":"iso","iso":"",
              "qemu":"qemu-system-x86_64","apt":"qemu-system-x86","banner":120,"settle":60},
-            {"arch":"x86_gcc2h","packaging":"x86_gcc2","triple":"i586-pc-haiku",
-             "secondary":"x86","secondary_triple":"i586-pc-haiku",
-             "target":"@nightly-anyboot","image":"*anyboot*.iso","ext":"iso","iso":"",
-             "qemu":"qemu-system-i386","apt":"qemu-system-x86","banner":120,"settle":60},
             {"arch":"arm64","packaging":"arm64","triple":"aarch64-unknown-haiku",
              "secondary":"","secondary_triple":"",
              "target":"@nightly-mmc","image":"haiku-mmc.image","ext":"img.zst",
@@ -85,7 +81,7 @@ jobs:
           unknown="$(jq -nc --argjson all "${all}" --argjson want "${want}" \
             '$want - [$all[].arch]')"
           if [ "${unknown}" != "[]" ] || [ "${want}" = "[]" ]; then
-            echo "::error::arches must be one or more of: x86_64 x86_gcc2h arm64 (got '${ARCHES}')"
+            echo "::error::arches must be one or more of: x86_64 arm64 (got '${ARCHES}')"
             exit 1
           fi
           sel="$(jq -c --argjson want "${want}" \
