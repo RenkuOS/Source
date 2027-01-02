@@ -500,6 +500,7 @@ InterfaceAddress::_Init(net_interface* netInterface, net_domain* netDomain)
 	destination = NULL;
 	mask = NULL;
 	flags = 0;
+	fBusy = false;
 
 	if (interface != NULL)
 		((Interface*)interface)->AcquireReference();
@@ -837,14 +838,21 @@ Interface::AddAddress(InterfaceAddress* address)
 }
 
 
-void
+/*!	Removes the \a address from the interface, but does not release the
+	reference that the interface had to it. Returns false if it isn't (any more)
+	one of the interface's addresses; that reference is gone then, too.
+*/
+bool
 Interface::RemoveAddress(InterfaceAddress* address)
 {
 	net_domain* domain = address->domain;
 	if (domain == NULL)
-		return;
+		return false;
 
 	RecursiveLocker locker(fLock);
+
+	if (IndexOfAddress(address) < 0)
+		return false;
 
 	fAddresses.Remove(address);
 	address->GetDoublyLinkedListLink()->next = NULL;
@@ -855,6 +863,7 @@ Interface::RemoveAddress(InterfaceAddress* address)
 		MutexLocker hashLocker(sHashLock);
 		sAddressTable.Remove(address);
 	}
+	return true;
 }
 
 
@@ -1397,6 +1406,13 @@ Interface::_ChangeAddress(RecursiveLocker& locker, InterfaceAddress* address,
 	int32 option, const sockaddr* originalAddress,
 	const sockaddr* requestedAddress)
 {
+	if (IndexOfAddress(address) < 0) {
+		// It has been removed while our caller had unlocked the interface.
+		return B_BAD_VALUE;
+	}
+	if (address->IsBusy())
+		return B_BUSY;
+
 	// Copy old address
 	sockaddr_storage oldAddress;
 	if (address->domain->address_module->set_to((sockaddr*)&oldAddress,
@@ -1424,8 +1440,8 @@ Interface::_ChangeAddress(RecursiveLocker& locker, InterfaceAddress* address,
 		return B_FILE_EXISTS;
 	}
 
-	// TODO: mark this address busy or call while holding the lock!
 	address->AcquireReference();
+	address->SetBusy(true);
 	locker.Unlock();
 
 	domain_datalink* datalink = DomainDatalink(address->domain);
@@ -1435,6 +1451,7 @@ Interface::_ChangeAddress(RecursiveLocker& locker, InterfaceAddress* address,
 		newAddress.ss_family != AF_UNSPEC ? (sockaddr*)&newAddress : NULL);
 
 	locker.Lock();
+	address->SetBusy(false);
 	address->ReleaseReference();
 	return status;
 }
@@ -1581,15 +1598,40 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 	if (status == B_OK)
 		status = interface->AddAddress(address);
 
+	const bool wasUp = (interface->flags & IFF_UP) != 0;
+
 	if (status == B_OK && address->local != NULL) {
 		// update the datalink protocols
 		domain_datalink* datalink = interface->DomainDatalink(domain->family);
 
+		// They must be called without the interface lock, as in
+		// _ChangeAddress(): IPv6 joins a multicast group there, and takes the
+		// locks of the groups and of the interface list. Others hold these
+		// when they lock the interface. Nobody can change or remove the address
+		// meanwhile, as it is busy.
+		address->AcquireReference();
+		address->SetBusy(true);
+		locker.Unlock();
+
 		status = datalink->first_protocol->module->change_address(
 			datalink->first_protocol, address, SIOCAIFADDR, NULL,
 			address->local);
-		if (status != B_OK)
+
+		locker.Lock();
+		address->SetBusy(false);
+		const bool listed = interface->IndexOfAddress(address) >= 0;
+		address->ReleaseReference();
+		if (!listed) {
+			// The whole interface is being removed: RemoveAddresses() has
+			// released the address.
+			return status;
+		}
+
+		if (status != B_OK) {
+			// If the interface came up meanwhile, the address has routes.
+			invalidate_routes(address);
 			interface->RemoveAddress(address);
+		}
 	}
 	if (status == B_OK) {
 		// The change address chain does not handle SIOCAIFADDR, so the
@@ -1598,11 +1640,13 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		// Interface::_SetUp() creates them instead; adding them here as well
 		// would leave routes to
 		// a down interface, and removing that interface would not clean them up.
-		if ((interface->flags & IFF_UP) != 0)
+		// If it came up since the address was added, _SetUp() has done it. If
+		// it is going down, WentDown() may have removed the routes already.
+		if (wasUp && (interface->flags & IFF_UP) != 0 && !interface->IsBusy())
 			address->AddDefaultRoutes(SIOCSIFADDR);
 		notify_interface_changed(interface);
 	} else
-		delete address;
+		address->ReleaseReference();
 
 	return status;
 }
@@ -1635,8 +1679,8 @@ update_interface_address(InterfaceAddress* interfaceAddress, int32 option,
 
 		invalidate_routes(interfaceAddress);
 
-		interface->RemoveAddress(interfaceAddress);
-		interfaceAddress->ReleaseReference();
+		if (interface->RemoveAddress(interfaceAddress))
+			interfaceAddress->ReleaseReference();
 		return B_OK;
 	}
 

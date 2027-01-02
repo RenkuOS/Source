@@ -53,6 +53,12 @@ struct InterfaceAddress : DoublyLinkedListLinkImpl<InterfaceAddress>,
 
 			bool				LocalIsDefined() const;
 
+			// While the datalink protocols work on a change of the address,
+			// nobody else may change or remove it. Guarded by the lock of the
+			// interface.
+			void				SetBusy(bool busy) { fBusy = busy; }
+			bool				IsBusy() const { return fBusy; }
+
 			InterfaceAddress*&	HashTableLink() { return fLink; }
 
 #if ENABLE_DEBUGGER_COMMANDS
@@ -69,6 +75,7 @@ private:
 
 private:
 			InterfaceAddress*	fLink;
+			bool				fBusy;
 };
 
 typedef DoublyLinkedList<InterfaceAddress> AddressList;
@@ -140,7 +147,7 @@ public:
 									const InterfaceAddress* except);
 
 			status_t			AddAddress(InterfaceAddress* address);
-			void				RemoveAddress(InterfaceAddress* address);
+			bool				RemoveAddress(InterfaceAddress* address);
 			bool				GetNextAddress(InterfaceAddress** _address);
 			InterfaceAddress*	AddressAt(size_t index);
 			int32				IndexOfAddress(InterfaceAddress* address);
