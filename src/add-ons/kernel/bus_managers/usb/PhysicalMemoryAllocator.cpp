@@ -136,9 +136,13 @@ PhysicalMemoryAllocator::Allocate(size_t size, void **logicalAddress,
 		}
 
 		for (size_t i = 0; i < sizeof(fDebugUseMap) * 8; i++) {
-			uint64 mask = 1LL << i;
-			if ((fDebugUseMap & mask) == 0) {
-				fDebugUseMap |= mask;
+			int64 mask = (int64)(1ULL << i);
+			int64 map = atomic_get64(&fDebugUseMap);
+			if ((map & mask) == 0) {
+				if (atomic_test_and_set64(&fDebugUseMap, map | mask, map)
+						!= map) {
+					continue;
+				}
 				*logicalAddress = (void *)((uint8 *)fLogicalBase + fDebugBase
 					+ i * fDebugChunkSize);
 				*physicalAddress = (phys_addr_t)(fPhysicalBase + fDebugBase
@@ -242,12 +246,38 @@ status_t
 PhysicalMemoryAllocator::Deallocate(size_t size, void *logicalAddress,
 	phys_addr_t physicalAddress)
 {
-	if (debug_debugger_running()) {
-		uint32 index = ((uint8 *)logicalAddress - (uint8 *)fLogicalBase
-			- fDebugBase) / fDebugChunkSize;
-		fDebugUseMap &= ~(1LL << index);
+	const size_t debugPoolSize = sizeof(fDebugUseMap) * 8 * fDebugChunkSize;
+	bool inDebugPool = false;
+	size_t debugOffset = 0;
+	if (logicalAddress != NULL) {
+		addr_t debugStart = (addr_t)fLogicalBase + fDebugBase;
+		addr_t address = (addr_t)logicalAddress;
+		if (address >= debugStart && address - debugStart < debugPoolSize) {
+			inDebugPool = true;
+			debugOffset = (size_t)(address - debugStart);
+		}
+	} else if (physicalAddress != 0) {
+		phys_addr_t debugStart = fPhysicalBase + fDebugBase;
+		if (physicalAddress >= debugStart
+			&& physicalAddress - debugStart < debugPoolSize) {
+			inDebugPool = true;
+			debugOffset = (size_t)(physicalAddress - debugStart);
+		}
+	}
+
+	if (inDebugPool) {
+		if ((debugOffset % fDebugChunkSize) != 0)
+			return B_BAD_VALUE;
+		uint32 index = (uint32)(debugOffset / fDebugChunkSize);
+		int64 mask = (int64)(1ULL << index);
+		int64 previous = atomic_and64(&fDebugUseMap, ~mask);
+		if ((previous & mask) == 0)
+			return B_BAD_VALUE;
 		return B_OK;
 	}
+
+	if (debug_debugger_running())
+		return B_BAD_VALUE;
 
 	if (size == 0 || size > fBlockSize[fArrayCount - 1]) {
 		TRACE_ERROR(("PMA: bad value for deallocate (%ld bytes)\n", size));
