@@ -182,6 +182,94 @@ os_ipi_unicast(os_cpu_t *cpu, void (*func)(void *, int), void *arg)
 }
 
 
+extern "C" void
+haiku_vcpu_kick(int hcpu)
+{
+	if (hcpu < 0 || hcpu >= smp_get_num_cpus())
+		return;
+
+	/*
+	 * Disable interrupts across the current-CPU check and smp_send_ici()
+	 * so this thread cannot migrate onto hcpu in between (which triggers
+	 * ASSERT(targetCPU != currentCPU) in smp_send_ici).
+	 */
+	cpu_status state = disable_interrupts();
+	if (hcpu != smp_get_current_cpu()) {
+		smp_send_ici((int32)hcpu, SMP_MSG_CALL_FUNCTION, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_ASYNC);
+	}
+	restore_interrupts(state);
+}
+
+
+extern "C" bool
+haiku_signal_pending(void)
+{
+	Thread* thread = thread_get_current_thread();
+	return (thread->flags & THREAD_FLAGS_SIGNALS_PENDING) != 0;
+}
+
+
+extern "C" void
+haiku_vcpu_wake_hlt(struct nvmm_cpu *vcpu)
+{
+	if (vcpu == NULL)
+		return;
+	sem_id sem = __atomic_load_n(&vcpu->hlt_sem, __ATOMIC_ACQUIRE);
+	if (sem < 0)
+		return;
+	if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL) != 0)
+		release_sem_etc(sem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+extern "C" int
+haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
+	bool (*has_work)(struct nvmm_cpu *, void *), void *arg)
+{
+	if (vcpu == NULL)
+		return 0;
+
+	sem_id sem = __atomic_load_n(&vcpu->hlt_sem, __ATOMIC_ACQUIRE);
+	if (sem < 0)
+		return 0;
+
+	for (;;) {
+		__atomic_store_n(&vcpu->hlt_waiting, 1, __ATOMIC_SEQ_CST);
+		bool wlock_pending = vcpu->mach != NULL
+			&& __atomic_load_n(&vcpu->mach->wlock_waiters, __ATOMIC_SEQ_CST) > 0;
+		if ((has_work != NULL && has_work(vcpu, arg))
+			|| wlock_pending || haiku_signal_pending()) {
+			if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL)
+				== 0) {
+				acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
+			}
+			if (haiku_signal_pending())
+				return EINTR;
+			if (wlock_pending)
+				return EAGAIN;
+			return 0;
+		}
+
+		status_t st = acquire_sem_etc(sem, 1,
+			B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, 250000);
+		if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL) == 0
+			&& st != B_OK) {
+			acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
+		}
+		if (st == B_INTERRUPTED || haiku_signal_pending())
+			return EINTR;
+		if (st == B_BAD_SEM_ID)
+			return EINTR;
+		if (vcpu->mach != NULL
+			&& __atomic_load_n(&vcpu->mach->wlock_waiters, __ATOMIC_SEQ_CST) > 0)
+			return EAGAIN;
+		if (has_work != NULL && has_work(vcpu, arg))
+			return 0;
+	}
+}
+
+
 extern "C" int
 haiku_thread_pin()
 {

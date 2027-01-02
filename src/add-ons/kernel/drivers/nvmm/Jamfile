@@ -18,6 +18,10 @@ UseHeaders [ FDirName $(HAIKU_TOP) src system kernel ] : true ;
 KernelAddon nvmm :
 	nvmm.c
 	nvmm_x86.c
+	nvmm_vlapic.c
+	nvmm_vioapic.c
+	nvmm_vpic.c
+	nvmm_vpit.c
 	nvmm_x86_vmx.c
 	nvmm_x86_vmxfunc.S
 	nvmm_x86_svm.c
