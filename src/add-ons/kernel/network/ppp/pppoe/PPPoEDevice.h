@@ -70,6 +70,7 @@ class PPPoEDevice : public KPPPDevice {
 		uint32 fAttempts;
 		bigtime_t fNextTimeout;
 		pppoe_state fState;
+		bool fHandlersRegistered;
 };
 
 

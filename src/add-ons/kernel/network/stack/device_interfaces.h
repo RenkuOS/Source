@@ -20,6 +20,8 @@ struct net_device_handler : DoublyLinkedListLinkImpl<net_device_handler> {
 	net_receive_func	func;
 	int32				type;
 	void*				cookie;
+	int32				ref_count;
+		// identical registrations share a single handler
 	bool				removed;
 		// unregistered while it was running, the consumer thread deletes it
 };

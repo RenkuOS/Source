@@ -67,7 +67,8 @@ PPPoEDevice::PPPoEDevice(KPPPInterface& interface, driver_parameter *settings)
 	fServiceName(NULL),
 	fAttempts(0),
 	fNextTimeout(0),
-	fState(INITIAL)
+	fState(INITIAL),
+	fHandlersRegistered(false)
 {
 #if DEBUG
 	TRACE("PPPoEDevice: Constructor\n");
@@ -199,15 +200,28 @@ PPPoEDevice::Up()
 	fState = PADI_SENT;
 		// needed before sending, otherwise we might not get all packets
 
-	status_t status = gStackModule->register_device_handler(fEthernetIfnet,
-		B_NET_FRAME_TYPE_PPPOE_DISCOVERY, &pppoe_input, NULL);
-	if (status != B_OK)
-		return false;
+	// Pulse() calls Up() again after every connection timeout without an
+	// intervening Down(), so the handlers may already be registered from the
+	// previous attempt. They must not be registered twice: registrations are
+	// reference-counted when identical, and Down() only drops one reference,
+	// so every retry would leak one - eventually leaving a function pointer
+	// into this module after it is unloaded.
+	if (!fHandlersRegistered) {
+		status_t status = gStackModule->register_device_handler(fEthernetIfnet,
+			B_NET_FRAME_TYPE_PPPOE_DISCOVERY, &pppoe_input, NULL);
+		if (status != B_OK)
+			return false;
 
-	status = gStackModule->register_device_handler(fEthernetIfnet,
-		B_NET_FRAME_TYPE_PPPOE, &pppoe_input, NULL);
-	if (status != B_OK)
-		return false;
+		status = gStackModule->register_device_handler(fEthernetIfnet,
+			B_NET_FRAME_TYPE_PPPOE, &pppoe_input, NULL);
+		if (status != B_OK) {
+			gStackModule->unregister_device_handler(fEthernetIfnet,
+				B_NET_FRAME_TYPE_PPPOE_DISCOVERY);
+			return false;
+		}
+
+		fHandlersRegistered = true;
+	}
 
 	if (EthernetIfnet()->module->send_data(EthernetIfnet(), packet) != B_OK) {
 		fState = INITIAL;
@@ -228,10 +242,13 @@ PPPoEDevice::Down()
 {
 	TRACE("PPPoEDevice: Down()\n");
 
-	gStackModule->unregister_device_handler(fEthernetIfnet,
-		B_NET_FRAME_TYPE_PPPOE_DISCOVERY);
-	gStackModule->unregister_device_handler(fEthernetIfnet,
-		B_NET_FRAME_TYPE_PPPOE);
+	if (fHandlersRegistered) {
+		gStackModule->unregister_device_handler(fEthernetIfnet,
+			B_NET_FRAME_TYPE_PPPOE_DISCOVERY);
+		gStackModule->unregister_device_handler(fEthernetIfnet,
+			B_NET_FRAME_TYPE_PPPOE);
+		fHandlersRegistered = false;
+	}
 
 	remove_device(this);
 
