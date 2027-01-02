@@ -367,11 +367,13 @@ ActivityWindow::_SetAlwaysOnTop(bool alwaysOnTop)
 {
 	SetFeel(alwaysOnTop ? B_FLOATING_ALL_WINDOW_FEEL : B_NORMAL_WINDOW_FEEL);
 	fAlwaysOnTop->SetMarked(alwaysOnTop);
-	if (fSettingsWindow.IsValid() && alwaysOnTop) {
-		// Change the settings window feel to modal (via scripting)
-		BMessage toFront(B_SET_PROPERTY);
-		toFront.AddSpecifier("Feel");
-		toFront.AddInt32("data", B_MODAL_ALL_WINDOW_FEEL);
-		fSettingsWindow.SendMessage(&toFront);
+	if (fSettingsWindow.IsValid()) {
+		// Keep the settings window in front of other applications, too (via
+		// scripting). With the same feel, this window can still cover it.
+		BMessage setFeel(B_SET_PROPERTY);
+		setFeel.AddSpecifier("Feel");
+		setFeel.AddInt32("data", alwaysOnTop
+			? B_FLOATING_ALL_WINDOW_FEEL : B_FLOATING_APP_WINDOW_FEEL);
+		fSettingsWindow.SendMessage(&setFeel);
 	}
 }

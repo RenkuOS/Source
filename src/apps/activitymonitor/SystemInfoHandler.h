@@ -6,6 +6,7 @@
 #define SYSTEM_INFO_HANDLER_H
 
 
+#include <set>
 #include <vector>
 
 #include <Handler.h>
@@ -43,6 +44,7 @@ private:
 	typedef std::vector<thermal_sensor> ThermalSensorList;
 
 			void		_UpdateClipboardData();
+			void		_UpdateMediaNodes(const BMessage* message);
 	static	const ThermalSensorList& _ThermalSensors();
 	static	void		_AddThermalSensors(const char* directory,
 							ThermalSensorList& sensors);
@@ -52,6 +54,7 @@ private:
 	uint32				fClipboardSize;
 	uint32				fClipboardTextSize;
 	uint32				fMediaNodes;
+	std::set<int32>		fMediaNodeIDs;
 	uint32				fMediaConnections;
 	uint32				fMediaBuffers;
 

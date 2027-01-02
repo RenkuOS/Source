@@ -955,7 +955,7 @@ CPUFrequencyDataSource::_SetCPU(int32 cpu)
 		fLabel.SetToFormat(B_TRANSLATE("CPU %d speed"), (int)cpu + 1);
 		fShortLabel.SetToFormat(B_TRANSLATE("CPU %d"), (int)cpu + 1);
 	} else {
-		fLabel = B_TRANSLATE("CPU usage");
+		fLabel = B_TRANSLATE("CPU speed");
 		fShortLabel = B_TRANSLATE("CPU");
 	}
 
