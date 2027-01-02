@@ -19,3 +19,4 @@ KernelAddon <driver>test :
 	test.c
 	;
 SubInclude HAIKU_TOP src add-ons kernel drivers misc gpio_leds ;
+SubInclude HAIKU_TOP src add-ons kernel drivers misc virtio_console ;

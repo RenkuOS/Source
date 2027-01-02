@@ -2097,6 +2097,10 @@ device_node::Probe(const char* devicePath, uint32 updateCycle)
 						|| subType == PCI_multimedia_other);
 			} else if (!strcmp(devicePath, "power")) {
 				matches = type == PCI_data_acquisition;
+			} else if (!strcmp(devicePath, "misc")) {
+				// a virtio console, for example
+				matches = type == PCI_simple_communications
+					&& subType == PCI_simple_communications_other;
 			} else if (!strcmp(devicePath, "input")) {
 				matches = type == PCI_input
 					|| (type == PCI_data_acquisition && subType == PCI_data_acquisition_other);
