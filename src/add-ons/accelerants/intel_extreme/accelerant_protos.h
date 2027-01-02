@@ -47,6 +47,9 @@ status_t intel_move_display(uint16 hDisplayStart, uint16 vDisplayStart);
 status_t intel_get_timing_constraints(display_timing_constraints* constraints);
 void intel_set_indexed_colors(uint count, uint8 first, uint8* colorData,
 	uint32 flags);
+status_t intel_get_color_capabilities(accelerant_color_capabilities* caps);
+status_t intel_set_gamma_lut(const uint16* red, const uint16* green,
+	const uint16* blue, uint32 entries);
 
 // DPMS
 uint32 intel_dpms_capabilities(void);

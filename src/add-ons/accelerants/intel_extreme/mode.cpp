@@ -18,6 +18,7 @@
 #include <Debug.h>
 
 #include <accelerant_ext.h>
+#include <color_management.h>
 #include <create_display_modes.h>
 #include <ddc.h>
 #include <edid.h>
@@ -1457,4 +1458,47 @@ intel_set_indexed_colors(uint count, uint8 first, uint8* colors, uint32 flags)
 		write32(INTEL_DISPLAY_A_PALETTE + first * sizeof(uint32), color);
 		write32(INTEL_DISPLAY_B_PALETTE + first * sizeof(uint32), color);
 	}
+}
+
+
+status_t
+intel_get_color_capabilities(accelerant_color_capabilities* caps)
+{
+	if (caps == NULL || caps->size < sizeof(accelerant_color_capabilities))
+		return B_BAD_VALUE;
+
+	caps->flags = B_ACCELERANT_COLOR_GAMMA_LUT;
+	caps->gamma_lut_entries = 256;
+	return B_OK;
+}
+
+
+status_t
+intel_set_gamma_lut(const uint16* red, const uint16* green, const uint16* blue,
+	uint32 entries)
+{
+	uint32_t palette[256];
+	if (!color_build_palette_256(red, green, blue, entries, palette))
+		return B_BAD_VALUE;
+
+	Autolock locker(gInfo->shared_info->accelerant_lock);
+
+	for (uint32 i = 0; i < 256; i++) {
+		write32(INTEL_DISPLAY_A_PALETTE + i * sizeof(uint32), palette[i]);
+		write32(INTEL_DISPLAY_B_PALETTE + i * sizeof(uint32), palette[i]);
+	}
+
+	const uint32 regs[2] = { INTEL_DISPLAY_A_CONTROL, INTEL_DISPLAY_B_CONTROL };
+	for (int i = 0; i < 2; i++) {
+		uint32 control = read32(regs[i]);
+		if ((control & DISPLAY_CONTROL_ENABLED) == 0)
+			continue;
+		if (entries == 0)
+			control &= ~DISPLAY_CONTROL_GAMMA;
+		else
+			control |= DISPLAY_CONTROL_GAMMA;
+		write32(regs[i], control);
+	}
+
+	return B_OK;
 }
