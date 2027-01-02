@@ -156,6 +156,106 @@ test_dismiss_mark_read_clear_and_dnd()
 }
 
 
+static void
+test_timed_dnd_and_per_app_muting()
+{
+	NotificationHistoryStore store(10);
+
+	// Indefinite DND stays active regardless of wall clock
+	store.SetDnd(true, 0);
+	CHECK(store.IsDnd() && store.DndUntil() == 0, "indefinite DND has dnd_until=0");
+	CHECK(store.IsDndAt(99999999), "indefinite DND active at future timestamp");
+	CHECK(!store.ExpireDndIfNeeded(99999999), "indefinite DND does not expire");
+
+	// Timed DND expires cleanly at/after deadline
+	store.SetDnd(true, 5000);
+	CHECK(store.DndUntil() == 5000, "timed DND records deadline");
+	CHECK(store.IsDndAt(4999), "timed DND active before deadline");
+	CHECK(!store.ExpireDndIfNeeded(4999), "timed DND does not expire early");
+	CHECK(!store.IsDndAt(5000), "timed DND inactive at deadline");
+	CHECK(store.ExpireDndIfNeeded(5000), "ExpireDndIfNeeded transitions state once");
+	CHECK(!store.IsDnd() && store.DndUntil() == 0, "expired DND resets state and deadline");
+	CHECK(!store.ExpireDndIfNeeded(6000), "second ExpireDndIfNeeded is a no-op");
+
+	// Turning DND off clears any pending deadline
+	store.SetDnd(true, 9000);
+	store.SetDnd(false, 9000);
+	CHECK(!store.IsDnd() && store.DndUntil() == 0, "SetDnd(false) clears deadline");
+
+	// Per-app muting matches either sourceSignature or normalized group,
+	// falling back to "System" when both are empty.
+	bool changed = false;
+	CHECK(!store.IsMuted("app/pkg", "Package daemon"), "unmuted by default");
+	CHECK(store.SetMuted("app/pkg", true, &changed) && changed,
+		"muting new app returns ok+changed");
+	CHECK(store.SetMuted("app/pkg", true, &changed) && !changed,
+		"muting already-muted app returns ok+unchanged");
+	CHECK(store.IsMuted("app/pkg", "Other"), "matches muted sourceSignature");
+	CHECK(store.ShouldSuppressDelivery(100, "app/pkg", "Other"),
+		"muted app suppresses popup/beep delivery even when DND is off");
+	CHECK(!store.ShouldSuppressDelivery(100, "app/other", "Other"),
+		"unmuted app delivers normally when DND is off");
+	CHECK(store.SetMuted("Package daemon", true, &changed) && changed,
+		"muting group returns ok+changed");
+	CHECK(store.IsMuted("", "Package daemon"), "matches muted group");
+	CHECK(store.MutedApps().size() == 2, "tracks both muted keys");
+
+	// Empty or overly long keys fail cleanly; capacity cap rejects extras
+	CHECK(!store.SetMuted("", true, &changed) && !changed,
+		"empty key rejected");
+	CHECK(!store.SetMuted(std::string(kMaxMutedAppKeyLength + 1, 'a'), true,
+		&changed) && !changed, "oversized key rejected");
+	CHECK(store.SetMuted("System", true, &changed) && changed,
+		"muting System succeeds");
+	CHECK(store.IsMuted("", ""), "anonymous notification matches System mute");
+	CHECK(store.SetMuted("System", false, &changed) && changed,
+		"unmuting System succeeds");
+
+	// Record() normalizes empty group onto outRecorded so delivery suppression
+	// and group-based muting agree on the resolved key.
+	NotificationHistoryEntry emptyGroupRaw;
+	emptyGroupRaw.timestamp = 101;
+	emptyGroupRaw.title = "Battery";
+	emptyGroupRaw.content = "Low";
+	emptyGroupRaw.sourceSignature = "app/powerstatus";
+	emptyGroupRaw.sourceName = "PowerStatus";
+	NotificationHistoryEntry emptyGroupRecorded;
+	store.Record(emptyGroupRaw, &emptyGroupRecorded);
+	CHECK(emptyGroupRecorded.group == "PowerStatus",
+		"Record fills outRecorded.group when source group is empty");
+	CHECK(store.SetMuted("PowerStatus", true, &changed) && changed,
+		"muting normalized group succeeds");
+	CHECK(store.ShouldSuppressDelivery(101, emptyGroupRecorded.sourceSignature,
+			emptyGroupRecorded.group),
+		"delivery checks match normalized group returned by Record()");
+	CHECK(store.SetMuted("PowerStatus", false, &changed) && changed,
+		"unmuting normalized group succeeds");
+
+	// Clear() preserves muted apps
+	store.Record(make_entry("Mail", "M1", "Body", "app/mail", "", 100));
+	store.Clear();
+	CHECK(store.MutedApps().size() == 2, "Clear preserves muted apps");
+
+	// Unmuting restores delivery
+	CHECK(store.SetMuted("app/pkg", false, &changed) && changed,
+		"unmuting returns ok+changed");
+	CHECK(!store.IsMuted("app/pkg", "Other"), "unmuted app allowed again");
+	CHECK(store.SetMuted("app/pkg", false, &changed) && !changed,
+		"double unmute returns ok+unchanged");
+	CHECK(store.SetMuted("Package daemon", false, &changed) && changed,
+		"unmuting group cleans store");
+
+	// Fill up to kMaxMutedNotificationApps and verify overflow fails cleanly
+	for (size_t i = 0; i < kMaxMutedNotificationApps; ++i) {
+		char buf[32];
+		snprintf(buf, sizeof(buf), "app/%u", (unsigned)i);
+		CHECK(store.SetMuted(buf, true, &changed), "fill muted cap");
+	}
+	CHECK(!store.SetMuted("app/overflow", true, &changed) && !changed,
+		"overflow above kMaxMutedNotificationApps fails cleanly");
+}
+
+
 #ifndef NOTIFICATION_HISTORY_HOST_TEST
 static void
 test_live_notification_server_ipc()
@@ -229,6 +329,54 @@ test_live_notification_server_ipc()
 	BMessage restoreDnd(kNotificationSetDnd);
 	restoreDnd.AddBool("dnd", origDnd);
 	server.SendMessage(&restoreDnd, &reply, 2000000, 2000000);
+
+	// Verify muted app notifications are recorded in history (visual delivery
+	// suppressed, not silently dropped) even when DND is off
+	if (origDnd) {
+		BMessage tempOff(kNotificationSetDnd);
+		tempOff.AddBool("dnd", false);
+		server.SendMessage(&tempOff, &reply, 2000000, 2000000);
+	}
+
+	BMessage muteMsg(kNotificationSetAppMuted);
+	muteMsg.AddString("app", "RenkuMutedLiveTest");
+	muteMsg.AddBool("muted", true);
+	CHECK(server.SendMessage(&muteMsg, &reply, 2000000, 2000000) == B_OK,
+		"live SetAppMuted(true) replies B_OK");
+
+	BNotification mutedNotif(B_INFORMATION_NOTIFICATION);
+	mutedNotif.SetGroup("RenkuMutedLiveTest");
+	mutedNotif.SetTitle("Muted History Test");
+	mutedNotif.SetContent("Recorded while app muted");
+	mutedNotif.SetMessageID("renku-muted-history-test-1");
+	CHECK(mutedNotif.Send() == B_OK, "BNotification::Send succeeds while muted");
+
+	BMessage mutedHistReply;
+	CHECK(server.SendMessage(&getHist, &mutedHistReply, 2000000, 2000000) == B_OK,
+		"live GetHistory after muted send replies B_OK");
+	int64 mutedID = -1;
+	for (int32 i = 0; mutedHistReply.FindMessage("entry", i, &entryMsg) == B_OK; ++i) {
+		const char* mid = NULL;
+		if (entryMsg.FindString("message_id", &mid) == B_OK
+			&& strcmp(mid, "renku-muted-history-test-1") == 0) {
+			entryMsg.FindInt64("id", &mutedID);
+			break;
+		}
+	}
+	CHECK(mutedID > 0, "muted-app notification recorded in persistent history");
+
+	if (mutedID > 0) {
+		BMessage dismissMuted(kNotificationDismissEntry);
+		dismissMuted.AddInt64("id", mutedID);
+		server.SendMessage(&dismissMuted, &reply, 2000000, 2000000);
+	}
+	BMessage unmuteMsg(kNotificationSetAppMuted);
+	unmuteMsg.AddString("app", "RenkuMutedLiveTest");
+	unmuteMsg.AddBool("muted", false);
+	server.SendMessage(&unmuteMsg, &reply, 2000000, 2000000);
+	if (origDnd) {
+		server.SendMessage(&restoreDnd, &reply, 2000000, 2000000);
+	}
 }
 #endif
 
@@ -239,6 +387,7 @@ main(int argc, char** argv)
 	test_ring_buffer_ordering_and_eviction();
 	test_message_id_deduplication_and_group_normalization();
 	test_dismiss_mark_read_clear_and_dnd();
+	test_timed_dnd_and_per_app_muting();
 
 #ifndef NOTIFICATION_HISTORY_HOST_TEST
 	if (argc > 1 && strcmp(argv[1], "--live") == 0)
