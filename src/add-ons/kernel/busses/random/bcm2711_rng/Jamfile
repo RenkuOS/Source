@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel busses random bcm2711_rng ;
+
+UsePrivateHeaders drivers ;
+UsePrivateKernelHeaders ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include ;
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel bus_managers acpi acpica include platform ;
+
+KernelAddon bcm2711_rng :
+	bcm2711_rng.cpp
+;

@@ -81,6 +81,7 @@ AddFilesToPackage add-ons kernel busses pci :
 	<pci>x86@x86,x86_64
 	;
 AddFilesToPackage add-ons kernel busses random :
+	bcm2711_rng@arm64
 	ccp_rng@x86,x86_64
 	jh7110_trng@riscv64
 	virtio_rng

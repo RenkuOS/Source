@@ -1,5 +1,6 @@
 SubDir HAIKU_TOP src tests add-ons kernel busses ;
 
 SubInclude HAIKU_TOP src tests add-ons kernel busses i2c ;
+SubInclude HAIKU_TOP src tests add-ons kernel busses random ;
 SubInclude HAIKU_TOP src tests add-ons kernel busses scsi ;
 SubInclude HAIKU_TOP src tests add-ons kernel busses usb ;
