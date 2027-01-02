@@ -141,6 +141,7 @@ MethodReplicant::AttachedToWindow()
 	CALLED();
 
 	SetViewColor(Parent()->ViewColor());
+	SetFlags(Flags() | B_FRAME_EVENTS);
 
 	BMessenger messenger(this);
 	BMessage msg(IS_METHOD_REGISTER);
@@ -204,6 +205,24 @@ MethodReplicant::Draw(BRect rect)
 	SetDrawingMode(B_OP_ALPHA);
 	SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 	DrawBitmap(fSegments);
+}
+
+
+void
+MethodReplicant::FrameResized(float width, float height)
+{
+	// Deskbar resizes its items when the user interface scale changes
+	delete fSegments;
+	fSegments = new BBitmap(Bounds(), B_RGBA32);
+
+	MethodMenuItem* item = dynamic_cast<MethodMenuItem*>(fMenu.FindMarked());
+	if (item != NULL)
+		item->GetIcon(fSegments);
+	else {
+		BIconUtils::ConvertFromCMAP8(kRemoteBits, kRemoteWidth, kRemoteHeight,
+			kRemoteWidth, fSegments);
+	}
+	Invalidate();
 }
 
 

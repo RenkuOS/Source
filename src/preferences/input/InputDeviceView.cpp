@@ -11,7 +11,9 @@
 
 
 #include <Catalog.h>
+#include <ControlLook.h>
 #include <Locale.h>
+#include <Mime.h>
 #include <String.h>
 
 #include "InputIcons.h"
@@ -67,24 +69,28 @@ struct DeviceListItemView::Renderer {
 			onto->FillRect(frame, B_SOLID_LOW);
 		}
 
+		// at the size of the font now, not the one the icons were made at
+		BRect iconFrame(BPoint(0, 0),
+			be_control_look->ComposeIconSize(B_MINI_ICON));
 		BPoint point(frame.left + 4.0f,
-			frame.top + (frame.Height() - InputIcons::sBounds.Height()) / 2.0f);
+			frame.top + (frame.Height() - iconFrame.Height()) / 2.0f);
+		iconFrame.OffsetTo(point + BPoint(1, 0));
 
-		BRect iconFrame(InputIcons::IconRectAt(point + BPoint(1, 0)));
-
-		onto->SetDrawingMode(B_OP_OVER);
+		onto->SetDrawingMode(B_OP_ALPHA);
+		onto->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 		if (fPrimaryIcon) {
-			onto->DrawBitmap(fPrimaryIcon, iconFrame);
+			onto->DrawBitmap(fPrimaryIcon, fPrimaryIcon->Bounds(), iconFrame,
+				B_FILTER_BITMAP_BILINEAR);
 			point.x = iconFrame.right + 1;
 		}
 
 		onto->SetDrawingMode(B_OP_COPY);
 
-		BFont font = be_plain_font;
 		font_height fontInfo;
-		font.GetHeight(&fontInfo);
+		be_plain_font->GetHeight(&fontInfo);
 
-		onto->SetFont(&font);
+		// passed as the system font, so that the list keeps following it
+		onto->SetFont(be_plain_font);
 		onto->MovePenTo(point.x + 8,
 			frame.top + fontInfo.ascent
 				+ (frame.Height() - ceilf(fontInfo.ascent + fontInfo.descent))
@@ -116,7 +122,8 @@ DeviceListItemView::Update(BView* owner, const BFont* font)
 {
 	BListItem::Update(owner, font);
 
-	float iconHeight = InputIcons::sBounds.Height() + 1;
+	float iconHeight
+		= be_control_look->ComposeIconSize(B_MINI_ICON).Height() + 1;
 	if ((Height() < iconHeight + kITEM_MARGIN * 2))
 		SetHeight(iconHeight + kITEM_MARGIN * 2);
 

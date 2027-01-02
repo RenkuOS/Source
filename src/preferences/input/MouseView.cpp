@@ -87,7 +87,7 @@ MouseView::MouseView(const MouseSettings& settings)
 	fOldButtons(0)
 {
 	SetEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
-	fScaling = std::max(1.0f, be_plain_font->Size() / 7.0f);
+	fScaling = _Scaling();
 }
 
 
@@ -123,10 +123,15 @@ MouseView::UpdateFromSettings()
 void
 MouseView::GetPreferredSize(float* _width, float* _height)
 {
+	// not fScaling, which only follows the font once the view is told
+	float scaling = _Scaling();
 	if (_width != NULL)
-		*_width = fScaling * (kMouseDownWidth + 2);
+		*_width = scaling * (kMouseDownWidth + 2);
 	if (_height != NULL)
-		*_height = fScaling * 104;
+		*_height = scaling * 104;
+
+	// so that the next change reaches the layout, even while hidden
+	ResetLayoutInvalidation();
 }
 
 
@@ -136,12 +141,20 @@ MouseView::AttachedToWindow()
 	AdoptParentColors();
 
 	UpdateFromSettings();
-	_CreateButtonsPicture();
+	_UpdateSizes();
+}
 
-	font_height fontHeight;
-	GetFontHeight(&fontHeight);
-	fDigitHeight = int32(ceilf(fontHeight.ascent) + ceilf(fontHeight.descent));
-	fDigitBaseline = int32(ceilf(fontHeight.ascent));
+
+void
+MouseView::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// the mouse is drawn at the size of the font
+		fScaling = _Scaling();
+		_UpdateSizes();
+	}
+
+	BView::MessageReceived(message);
 }
 
 
@@ -312,6 +325,25 @@ MouseView::Draw(BRect updateFrame)
 	}
 
 	ClipToPicture(NULL);
+}
+
+
+/*static*/ float
+MouseView::_Scaling()
+{
+	return std::max(1.0f, be_plain_font->Size() / 7.0f);
+}
+
+
+void
+MouseView::_UpdateSizes()
+{
+	_CreateButtonsPicture();
+
+	font_height fontHeight;
+	GetFontHeight(&fontHeight);
+	fDigitHeight = int32(ceilf(fontHeight.ascent) + ceilf(fontHeight.descent));
+	fDigitBaseline = int32(ceilf(fontHeight.ascent));
 }
 
 
