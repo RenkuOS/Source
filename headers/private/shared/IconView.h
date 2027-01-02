@@ -24,6 +24,7 @@ public:
 
 			status_t		InitCheck() const;
 	virtual	void			Draw(BRect area);
+	virtual	void			MessageReceived(BMessage* message);
 
 			void			DrawIcon(bool draw);
 			status_t		SetIcon(const BPath& path,
@@ -33,11 +34,15 @@ public:
 			status_t		SetIcon(const BBitmap* icon);
 
 private:
+			status_t		_AllocateBitmap(icon_size iconSize);
 			void			_SetSize();
 
 			icon_size		fIconSize;
 			BBitmap*		fIconBitmap;
 			bool			fDrawIcon;
+			BPath			fIconPath;
+			uint8*			fIconData;
+			size_t			fIconDataSize;
 };
 
 #endif // #ifndef ICONVIEW_H

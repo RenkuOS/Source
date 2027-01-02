@@ -55,6 +55,8 @@
 #include <UTF8.h>
 #include <Volume.h>
 
+#include <math.h>
+
 
 using namespace BPrivate;
 
@@ -416,7 +418,8 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			fTextView->GetFontAndColor(&font, &sameProperties);
 			//GetFont seems to return a constant size for font.Size(),
 			//thus not used here (maybe that is a bug)
-			int32 cur_size = (int32)font.Size();
+			int32 cur_size
+				= (int32)StyledEditView::DocumentSize(font.Size());
 
 			for (unsigned int a = 0;
 				a < sizeof(fontSizes)/sizeof(fontSizes[0]); a++) {
@@ -433,7 +436,8 @@ StyledEditWindow::MessageReceived(BMessage* message)
 			BFont font;
 
 			fTextView->GetFontAndColor(&font, &sameProperties);
-			int32 cur_size = (int32)font.Size();
+			int32 cur_size
+				= (int32)StyledEditView::DocumentSize(font.Size());
 
 			for (unsigned int a = 1;
 				a < sizeof(fontSizes)/sizeof(fontSizes[0]); a++) {
@@ -753,10 +757,11 @@ StyledEditWindow::MenusBeginning()
 	}
 
 	if (sameProperties & B_FONT_SIZE) {
-		if ((int)font.Size() == font.Size()) {
+		float size = StyledEditView::DocumentSize(font.Size());
+		if ((int)size == size) {
 			// select the current font size
 			char fontSizeStr[16];
-			snprintf(fontSizeStr, 15, "%i", (int)font.Size());
+			snprintf(fontSizeStr, 15, "%i", (int)size);
 			BMenuItem* item = fFontSizeMenu->FindItem(fontSizeStr);
 			if (item != NULL)
 				item->SetMarked(true);
@@ -1314,7 +1319,8 @@ StyledEditWindow::_InitWindow(uint32 encoding)
 		snprintf(label, sizeof(label), "%" B_PRId32, fontSizes[i]);
 		fFontSizeMenu->AddItem(menuItem = new BMenuItem(label, fontMessage));
 
-		if (fontSizes[i] == (int32)be_plain_font->Size())
+		if (fontSizes[i]
+				== (int32)StyledEditView::DocumentSize(be_plain_font->Size()))
 			menuItem->SetMarked(true);
 	}
 	fFontSizeMenu->AddSeparatorItem();
@@ -1526,6 +1532,12 @@ StyledEditWindow::_LoadAttrs()
 
 	swap_data(B_RECT_TYPE, &newFrame, sizeof(BRect), B_SWAP_BENDIAN_TO_HOST);
 
+	// the size is kept at 100%
+	newFrame.right = newFrame.left
+		+ roundf((newFrame.Width() + 1) * ui_scale()) - 1;
+	newFrame.bottom = newFrame.top
+		+ roundf((newFrame.Height() + 1) * ui_scale()) - 1;
+
 	// Check if the frame in on screen, otherwise, ignore it
 	BScreen screen(this);
 	if (newFrame.Width() > 32 && newFrame.Height() > 32
@@ -1555,7 +1567,10 @@ StyledEditWindow::_SaveAttrs()
 	if (documentNode.InitCheck() != B_OK)
 		return;
 
+	// the size at 100%, as it is shown at the scale
 	BRect frame(Frame());
+	frame.right = frame.left + roundf((frame.Width() + 1) / ui_scale()) - 1;
+	frame.bottom = frame.top + roundf((frame.Height() + 1) / ui_scale()) - 1;
 	swap_data(B_RECT_TYPE, &frame, sizeof(BRect), B_SWAP_HOST_TO_BENDIAN);
 
 	documentNode.WriteAttr(kInfoAttributeName, B_RECT_TYPE, 0, &frame,
@@ -1934,7 +1949,7 @@ StyledEditWindow::_SetFontSize(float fontSize)
 	BFont font;
 
 	fTextView->GetFontAndColor(&font, &sameProperties);
-	font.SetSize(fontSize);
+	font.SetSize(StyledEditView::ShownSize(fontSize));
 	fTextView->SetFontAndColor(&font, B_FONT_SIZE);
 
 	_UpdateCleanUndoRedoSaveRevert();

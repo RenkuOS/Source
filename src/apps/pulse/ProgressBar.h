@@ -27,6 +27,7 @@ class ProgressBar : public BView {
 		virtual void Draw(BRect rect);
 		void Set(int32 value);
 		void UpdateColors(int32 color, bool fade);
+		static float ScaledWidth();
 		virtual void AttachedToWindow();
 		virtual void MouseDown(BPoint point);
 

@@ -35,6 +35,7 @@ private:
 			status_t		_SaveSettings();
 
 			void			_SetFont(const char* family, const char* style);
+			void			_SetSizes();
 			BMenu*			_CreateFontMenu();
 			void			_UpdateFontMenu(BMenu* menu);
 			void 			MenusBeginning();

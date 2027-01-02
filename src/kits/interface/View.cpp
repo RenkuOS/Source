@@ -211,6 +211,7 @@ ViewState::ViewState()
 	font_family_source = kPlainSystemFont;
 	font_size_source = kPlainSystemFont;
 	font_own_face = false;
+	recent_font_count = 0;
 	font_aliasing = false;
 
 	parent_composite_transform.Reset();
@@ -227,6 +228,79 @@ ViewState::ViewState()
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
 
 	pushed_state = NULL;
+}
+
+
+/*!	Remembers the font as it is now, and which system font it follows, so
+	that setting it again later can follow that again.
+*/
+void
+ViewState::RememberFont()
+{
+	recent_font current;
+	current.family_and_style = font.FamilyAndStyle();
+	current.size = font.Size();
+	current.face = font.Face();
+	current.family_source = font_family_source;
+	current.size_source = font_size_source;
+	current.own_face = font_own_face;
+
+	if (recent_font_count > 0) {
+		const recent_font& last = recent_fonts[0];
+		if (last.family_and_style == current.family_and_style
+			&& last.size == current.size && last.face == current.face
+			&& last.family_source == current.family_source
+			&& last.size_source == current.size_source
+			&& last.own_face == current.own_face) {
+			return;
+		}
+	}
+
+	const int32 capacity = B_COUNT_OF(recent_fonts);
+	if (recent_font_count < capacity)
+		recent_font_count++;
+	for (int32 i = recent_font_count - 1; i > 0; i--)
+		recent_fonts[i] = recent_fonts[i - 1];
+	recent_fonts[0] = current;
+}
+
+
+/*!	Finds which system font the parts of  font in  mask followed when the
+	view last had them. Parts it didn't have recently follow none.
+*/
+void
+ViewState::FindRecentFont(const BFont& font, uint32 mask, uint8& familySource,
+	uint8& sizeSource, bool& ownFace) const
+{
+	familySource = kNoSystemFont;
+	sizeSource = kNoSystemFont;
+	ownFace = true;
+
+	bool familyFound = (mask & B_FONT_FAMILY_AND_STYLE) == 0;
+	bool sizeFound = (mask & B_FONT_SIZE) == 0;
+	bool faceFound = (mask & B_FONT_FACE) == 0;
+	for (int32 i = 0; i < recent_font_count; i++) {
+		// what followed a system font that has changed since doesn't count
+		const recent_font& recent = recent_fonts[i];
+		const BFont* family = system_font_from(recent.family_source);
+		const BFont* size = system_font_from(recent.size_source);
+		if (!familyFound
+			&& recent.family_and_style == font.FamilyAndStyle()
+			&& (family == NULL || family->FamilyAndStyle() >> 16
+				== recent.family_and_style >> 16)) {
+			familySource = recent.family_source;
+			familyFound = true;
+		}
+		if (!sizeFound && recent.size == font.Size()
+			&& (size == NULL || size->Size() == recent.size)) {
+			sizeSource = recent.size_source;
+			sizeFound = true;
+		}
+		if (!faceFound && recent.face == font.Face()) {
+			ownFace = recent.own_face;
+			faceFound = true;
+		}
+	}
 }
 
 
@@ -2987,13 +3061,27 @@ BView::SetFont(const BFont* font, uint32 mask)
 
 	// Only a system font passed as such is followed from now on. A copy of one
 	// could be a font the application chose, and only an application can know.
-	const uint8 source = system_font_source_of(font);
+	// But the parts of a font the view had a moment ago follow what they
+	// followed then: that is how a font saved with GetFont() is restored.
+	if (fOwner != NULL && !fState->IsValid(B_VIEW_FONT_BIT)) {
+		BFont current;
+		GetFont(&current);
+	}
+	fState->RememberFont();
+
+	uint8 familySource = system_font_source_of(font);
+	uint8 sizeSource = familySource;
+	bool ownFace = familySource == BPrivate::kNoSystemFont;
+	if (familySource == BPrivate::kNoSystemFont) {
+		fState->FindRecentFont(*font, mask, familySource, sizeSource,
+			ownFace);
+	}
 	if ((mask & B_FONT_FAMILY_AND_STYLE) != 0)
-		fState->font_family_source = source;
+		fState->font_family_source = familySource;
 	if ((mask & B_FONT_SIZE) != 0)
-		fState->font_size_source = source;
+		fState->font_size_source = sizeSource;
 	if ((mask & B_FONT_FACE) != 0)
-		fState->font_own_face = source == BPrivate::kNoSystemFont;
+		fState->font_own_face = ownFace;
 
 	if (mask == B_FONT_ALL) {
 		fState->font = *font;
@@ -6638,6 +6726,11 @@ BView::_ResizeBy(int32 deltaWidth, int32 deltaHeight)
 
 	// layout the children
 	if ((fFlags & B_SUPPORTS_LAYOUT) != 0) {
+		// The app_server has already moved the children by their resizing
+		// modes; follow it, or a layout placing a child where it was before
+		// would see nothing to change, and leave it where the server put it.
+		for (BView* child = fFirstChild; child; child = child->fNextSibling)
+			child->_ParentResizedBy(deltaWidth, deltaHeight);
 		Relayout();
 	} else {
 		for (BView* child = fFirstChild; child; child = child->fNextSibling)
@@ -6922,12 +7015,15 @@ snap_scaled(float size)
 
 
 /*!	A change of the user interface scale: the ratio between the new and the
-	old one, and the item spacing of the control look at both.
+	old one, the item spacing of the control look at both, and both scales
+	(0 where the message didn't say).
 */
 struct scale_change {
 	float	ratio;
 	float	oldItemSpacing;
 	float	itemSpacing;
+	float	oldScale;
+	float	scale;
 
 	float Scale(float spacing) const;
 };
@@ -6957,6 +7053,16 @@ scale_change::Scale(float spacing) const
 		return spacing;
 
 	if (spacing > 0 && oldItemSpacing > 0 && itemSpacing > 0) {
+		// Half or twice the item spacing, as layouts often take it
+		// (padding / 2, padding * 2), is half or twice the new one: at 125%
+		// half of it is 7, where 5.5 multiplied by the ratio would be 6.875.
+		// Unlike B_USE_HALF_ITEM_SPACING, half of it isn't rounded, so it
+		// can't be mistaken for the label spacing.
+		if (spacing == oldItemSpacing / 2)
+			return itemSpacing / 2;
+		if (spacing == oldItemSpacing * 2)
+			return itemSpacing * 2;
+
 		for (size_t i = 0; i < B_COUNT_OF(kSpacings); i++) {
 			if (spacing == BPrivate::compose_spacing(kSpacings[i],
 					oldItemSpacing)) {
@@ -6978,8 +7084,23 @@ scale_change::Scale(float spacing) const
 static float
 scale_strut_size(float size, const scale_change& change)
 {
-	return size > 0 && size < B_SIZE_UNLIMITED
-		? snap_scaled((size + 1) * change.ratio - 1) : size;
+	if (size <= 0 || size >= B_SIZE_UNLIMITED)
+		return size;
+
+	// A strut of the item spacing (or half or twice it), as layouts add
+	// them, becomes that of the new item spacing, as in a new window. The
+	// strut holds the extra pixel BSpaceLayoutItem adds, scaled.
+	if (change.oldItemSpacing > 0 && change.itemSpacing > 0
+		&& change.oldScale > 0 && change.scale > 0) {
+		static const float kFactors[] = { 0.5f, 1, 2 };
+		const float given = size - (change.oldScale - 1);
+		for (size_t i = 0; i < B_COUNT_OF(kFactors); i++) {
+			if (fabsf(given - change.oldItemSpacing * kFactors[i]) < 0.001f)
+				return change.itemSpacing * kFactors[i] + change.scale - 1;
+		}
+	}
+
+	return snap_scaled((size + 1) * change.ratio - 1);
 }
 
 
@@ -7009,6 +7130,15 @@ scale_layout(BLayout* layout, const scale_change& change)
 		split->SetInsets(change.Scale(left), change.Scale(top),
 			change.Scale(right), change.Scale(bottom));
 		split->SetSpacing(change.Scale(split->Spacing()));
+		// the default splitter size becomes the one at the new scale, as in
+		// a layout made at it; one the application set is multiplied
+		const float splitter = split->SplitterSize();
+		if (change.oldScale > 0 && change.scale > 0
+			&& splitter == BSplitLayout::DefaultSplitterSize(change.oldScale)) {
+			split->SetSplitterSize(
+				BSplitLayout::DefaultSplitterSize(change.scale));
+		} else
+			split->SetSplitterSize(snap_scaled(splitter * change.ratio));
 	}
 
 	if (BGroupLayout* group = dynamic_cast<BGroupLayout*>(layout))
@@ -7048,6 +7178,8 @@ BView::_FontsUpdated(BMessage* message)
 		&& message->FindFloat("be:ui scale ratio", &change.ratio) == B_OK) {
 		change.oldItemSpacing = message->GetFloat("be:old item spacing", 0);
 		change.itemSpacing = message->GetFloat("be:item spacing", 0);
+		change.oldScale = message->GetFloat("be:old ui scale", 0);
+		change.scale = message->GetFloat("be:ui scale", 0);
 		scale_layout(GetLayout(), change);
 	}
 
