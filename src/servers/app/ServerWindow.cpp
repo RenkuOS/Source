@@ -229,6 +229,11 @@ ServerWindow::~ServerWindow()
 		// EventTarget in the EventDispatcher.
 		fDesktop->EventDispatcher().RemoveTarget(EventTarget());
 	}
+	if (fDirectWindowInfo.IsSet() && fDirectWindowInfo->IsFullScreen()) {
+		fDesktop->LockSingleWindow();
+		_RestoreCursor();
+		fDesktop->UnlockSingleWindow();
+	}
 	fDesktop = NULL;
 
 	if (App() != NULL) {
@@ -4591,6 +4596,8 @@ ServerWindow::HandleDirectConnection(int32 bufferState, int32 driverState)
 		// The client application didn't release the semaphore
 		// within the given timeout. Or something else went wrong.
 		// Deleting this member should make it crash.
+		if (fDirectWindowInfo->IsFullScreen())
+			_RestoreCursor();
 		fDirectWindowInfo.Unset();
 		_SetWritesFrontBuffer(false);
 	} else if ((bufferState & B_DIRECT_MODE_MASK) == B_DIRECT_START) {
@@ -4783,6 +4790,9 @@ ServerWindow::_EnableDirectWindowMode()
 void
 ServerWindow::_DirectWindowSetFullScreen(bool enable)
 {
+	if (enable == fDirectWindowInfo->IsFullScreen())
+		return;
+
 	window_feel feel = kWindowScreenFeel;
 
 	if (enable) {
@@ -4792,6 +4802,7 @@ ServerWindow::_DirectWindowSetFullScreen(bool enable)
 		_ResizeToFullScreen();
 	} else {
 		const BRect& originalFrame = fDirectWindowInfo->OriginalFrame();
+		feel = fDirectWindowInfo->OriginalFeel();
 
 		fDirectWindowInfo->DisableFullScreen();
 
@@ -4803,8 +4814,21 @@ ServerWindow::_DirectWindowSetFullScreen(bool enable)
 			originalFrame.Width() - fWindow->Frame().Width(),
 			originalFrame.Height() - fWindow->Frame().Height());
 
-		fDesktop->HWInterface()->SetCursorVisible(true);
+		_RestoreCursor();
 	}
 
 	fDesktop->SetWindowFeel(fWindow.Get(), feel);
+}
+
+
+/*!	Shows the cursor again after a full screen window has hidden it, unless
+	the active application hides it, too.
+	The window lock must be held.
+*/
+void
+ServerWindow::_RestoreCursor()
+{
+	::Window* focus = fDesktop->FocusWindow();
+	fDesktop->HWInterface()->SetCursorVisible(focus == NULL
+		|| !focus->ServerWindow()->App()->IsCursorHidden());
 }
