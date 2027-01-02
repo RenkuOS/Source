@@ -9,6 +9,17 @@ SEARCH_SOURCE += [ FDirName $(SUBDIR) x86 ] ;
 
 DEFINES += _KERNEL=1 ;
 
+# NVMM loads the guest's live x87/MMX/SSE/AVX register file onto the physical
+# CPU across VMLAUNCH/VMRESUME/VMRUN, while ArchitectureRules only passes
+# -mno-avx (not -mno-sse). Without -mno-sse/-mno-sse2/-mno-80387/-mno-mmx,
+# GCC is free to emit SSE/x87 ops (such as pxor %xmm0, %xmm0 or struct
+# zeroing/copies, especially with auto-var-init) that clobber live guest state.
+# Verify with: build/scripts/check_kernel_vector_state --no-x87-sse <objdump> ...
+if $(TARGET_KERNEL_ARCH) = x86_64 || $(TARGET_KERNEL_ARCH) = x86 {
+	SubDirCcFlags -mno-80387 -mno-fp-ret-in-387 -mno-mmx -mno-sse -mno-sse2 -mno-3dnow -mno-avx ;
+	SubDirC++Flags -mno-80387 -mno-fp-ret-in-387 -mno-mmx -mno-sse -mno-sse2 -mno-3dnow -mno-avx ;
+}
+
 # TranslationMaps
 UseHeaders [ FDirName $(HAIKU_TOP) src system kernel arch x86 ] : true ;
 
