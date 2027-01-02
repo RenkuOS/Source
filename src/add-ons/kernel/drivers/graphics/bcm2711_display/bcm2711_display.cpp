@@ -7,20 +7,22 @@
  * HDMI0 of the Raspberry Pi 4 / 400 / CM4 under the Raspberry Pi UEFI
  * firmware, through the VideoCore firmware's "firmware KMS" property tags.
  *
- * The firmware keeps driving the display hardware and its video mode. The
- * driver owns a frame buffer of the output's size and has the firmware's
- * compositor (HVS) show it as a plane (SET_PLANE), above the frame buffer
- * the UEFI firmware booted with.
+ * The firmware keeps driving the display hardware. The driver owns a frame
+ * buffer, sets the monitor's preferred EDID timing (SET_TIMING) and has the
+ * firmware's compositor (HVS) show the buffer as a plane (SET_PLANE). After
+ * SET_TIMING the firmware no longer shows the frame buffer the UEFI firmware
+ * booted with, so the driver's plane must always be shown.
  *
- * The firmware never sets the response bit of SET_PLANE, so its answer says
- * nothing. The driver checks that its plane reached the compositor: the
- * display list of the HDMI0 channel changes. The compositor's registers are
- * only read, within the range the ACPI tables give for the GPU. If the check
- * fails (firmware KMS off, as with dtoverlay=upstream-pi4), the plane is
- * removed and the open fails, so app_server uses the framebuffer driver.
+ * The firmware never sets the response bit of SET_PLANE and SET_TIMING, so
+ * their answers say nothing. Before the first SET_TIMING the driver checks
+ * that its plane reached the compositor: the display list of the HDMI0
+ * channel changes. The compositor's registers are only read, within the
+ * range the ACPI tables give for the GPU. If the check fails (firmware KMS
+ * off, as with dtoverlay=upstream-pi4), nothing was changed for good and the
+ * open fails, so app_server uses the framebuffer driver.
  *
- * The driver implements the framebuffer driver's ioctls, so app_server uses
- * framebuffer.accelerant with it.
+ * The monitor's EDID timings HDMI0 can send are the display modes; a mode
+ * change is a SET_TIMING and the plane shown again at the new size.
  */
 
 
@@ -35,25 +37,32 @@
 #include <bcm2711_mailbox.h>
 #include <boot_item.h>
 #include <frame_buffer_console.h>
+#include <kernel.h>
 #include <lock.h>
+#include <team.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 
+#include <bcm2711_display_info.h>
 #include <vesa_info.h>
 
 #include "acpi.h"
+#include "edid_timing.h"
 #include "utility.h"
 
 
 #define DEVICE_NAME		"bcm2711_display"
-#define ACCELERANT_NAME	"framebuffer.accelerant"
 
 #define ERROR(x...)	dprintf(DEVICE_NAME ": " x)
 #define INFO(x...)	dprintf(DEVICE_NAME ": " x)
 
 
-// property tag
+// property tags
+static const uint32 kTagGetEdidBlockDisplay = 0x00030023;
+static const uint32 kTagGetDisplayConfig = 0x00040018;
 static const uint32 kTagSetPlane = 0x00048015;
+static const uint32 kTagSetTiming = 0x00048017;
+static const uint32 kTagSetDisplayPower = 0x00048019;
 
 // the firmware's display id of HDMI0, its first plane, above the firmware's
 // own frame buffer
@@ -61,6 +70,13 @@ static const uint8 kDisplay = 2;
 static const uint8 kPlane = 0;
 static const int8 kPlaneLayer = 1;
 static const uint8 kImageXrgb8888 = 44;
+
+// the cursor's plane, above the frame buffer's (as air/OS numbers them)
+static const uint8 kCursorPlane = 7;
+static const int8 kCursorLayer = 2;
+static const uint8 kImageArgb8888 = 43;
+static const uint32 kCursorBytes
+	= BCM2711_DISPLAY_CURSOR_SIZE * BCM2711_DISPLAY_CURSOR_SIZE * 4;
 
 // The VideoCore sees the ARM's first GB at this bus address.
 static const uint32 kVideoCoreBusAlias = 0xc0000000;
@@ -78,6 +94,12 @@ static const uint32 kHvsDispStat2 = 0x68;		// count 2: 19:14
 static const uint32 kHvsUsed = 0x6c;
 
 static const bigtime_t kPlaneTimeout = 150000;
+static const bigtime_t kTimingTimeout = 500000;
+
+// the retrace thread reads the frame count from this long before a frame
+// is due, this often
+static const bigtime_t kRetraceMargin = 1500;
+static const bigtime_t kRetracePoll = 250;
 
 
 struct firmware_plane {
@@ -107,24 +129,54 @@ struct firmware_plane {
 static_assert(sizeof(firmware_plane) == 60, "SET_PLANE ABI");
 
 
+struct frame_buffer {
+	area_id				area;
+	uint8*				address;
+	phys_addr_t			physical;
+	size_t				size;
+};
+
+struct cursor_info {
+	frame_buffer		buffer;
+		// two images: one is shown while the other one is written
+	uint32				image;			// the one shown
+	bool				defined;
+	bool				visible;
+	int32				x;				// the hot spot
+	int32				y;
+	uint16				hot_x;
+	uint16				hot_y;
+	firmware_plane		plane;			// as last sent
+};
+
 struct display_info {
 	bool				shown;			// the plane shows the buffer
 	area_id				shared_area;
-	vesa_shared_info*	shared_info;
-	area_id				buffer_area;
-	uint8*				buffer;
-	phys_addr_t			buffer_physical;
+	bcm2711_display_shared_info* shared_info;
+	frame_buffer		buffer;
+	firmware_timing		timings[BCM2711_DISPLAY_MAX_MODES];
+	uint32				mode_count;
+	uint32				current_mode;
+	uint32				virtual_height;
+	uint32				display_start;
+		// the shared info has copies for the accelerant: userland can map it
+		// writable, so the driver never reads anything back from it
+	cursor_info			cursor;
+	sem_id				retrace_sem;
+	thread_id			retrace_thread;
+	bool				retrace_quit;
 };
 
 
 int32 api_version = B_CUR_DRIVER_API_VERSION;
 
-static const char* sDeviceNames[] = { "graphics/" DEVICE_NAME, NULL };
+static const char* sDeviceNames[] = { BCM2711_DISPLAY_DEVICE_NAME, NULL };
 static bcm2711_mailbox_module_info* sMailbox;
 static area_id sHvsArea = -1;
 static volatile uint32* sHvs;
 static mutex sLock = MUTEX_INITIALIZER(DEVICE_NAME);
-static display_info sInfo = { false, -1, NULL, -1, NULL, 0 };
+static display_info sInfo = { false, -1, NULL, { -1, NULL, 0, 0 } };
+	// retrace_sem and retrace_thread start out as 0: not there
 
 
 //	#pragma mark - compositor (read only)
@@ -180,6 +232,10 @@ frame_count(int32 channel)
 static void
 wait_frames(int32 channel, int32 frames)
 {
+	if (channel < 0) {
+		snooze(frames * 20000);
+		return;
+	}
 	bigtime_t timeout = system_time() + frames * 50000;
 	uint32 count = frame_count(channel);
 	while (frames > 0 && system_time() < timeout) {
@@ -241,7 +297,7 @@ map_compositor()
 
 
 /*!	Sends a tag that the firmware never answers with the response bit set
-	(SET_PLANE): only the message's status counts.
+	(SET_PLANE, SET_TIMING): only the message's status counts.
 */
 static status_t
 call_unanswered(uint32 tag, const void* value, uint32 size)
@@ -298,52 +354,556 @@ remove_plane()
 }
 
 
+/*!	Reads the base EDID block and, if there is one, the first extension. */
+static size_t
+read_edid(uint8* edid)
+{
+	size_t length = 0;
+	for (uint32 block = 0; block < 2; block++) {
+		// block number, status (0: read), 128 bytes
+		uint32 values[2 + 32] = { block, kDisplay };
+		if (sMailbox->property(kTagGetEdidBlockDisplay, values,
+				B_COUNT_OF(values)) != B_OK || values[1] != 0
+			|| !valid_edid_block((uint8*)&values[2], block == 0)) {
+			break;
+		}
+		memcpy(edid + block * 128, &values[2], 128);
+		length += 128;
+		if (edid[126] == 0)
+			break;
+	}
+	return length;
+}
+
+
+/*!	The highest pixel clock (kHz) HDMI0 can send, as the firmware says. */
+static uint32
+max_pixel_clock()
+{
+	// the firmware answers four words: HDMI0, HDMI1 and two unused
+	uint32 limits[4] = {};
+	if (sMailbox->property(kTagGetDisplayConfig, limits, 4) == B_OK
+		&& limits[0] >= 25000000) {
+		return limits[0] / 1000;
+	}
+	return DEFAULT_MAX_PIXEL_CLOCK;
+}
+
+
 //	#pragma mark - frame buffer
 
 
 static status_t
-create_buffer(display_info& info, size_t size)
+create_buffer(frame_buffer& buffer, size_t size)
 {
+	size = ROUND_TO_PAGE_SIZE(size);
 	virtual_address_restrictions virtualRestrictions = {};
 	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
 	physical_address_restrictions physicalRestrictions = {};
 	physicalRestrictions.high_address = kVideoCoreLimit;
-	info.buffer_area = create_area_etc(B_SYSTEM_TEAM,
-		"bcm2711 display frame buffer", ROUND_TO_PAGE_SIZE(size),
-		B_CONTIGUOUS, B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0,
-		&virtualRestrictions, &physicalRestrictions, (void**)&info.buffer);
-	if (info.buffer_area < 0)
-		return info.buffer_area;
+	buffer.area = create_area_etc(B_SYSTEM_TEAM,
+		"bcm2711 display frame buffer", size, B_CONTIGUOUS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
+		&physicalRestrictions, (void**)&buffer.address);
+	if (buffer.area < 0)
+		return buffer.area;
 
 	physical_entry entry;
-	status_t status = get_memory_map(info.buffer, B_PAGE_SIZE, &entry, 1);
+	status_t status = get_memory_map(buffer.address, B_PAGE_SIZE, &entry, 1);
 	if (status == B_OK) {
 		// No dirty line of the cacheable alias may be written back over
 		// what the compositor reads later.
-		memset(info.buffer, 0, size);
+		memset(buffer.address, 0, size);
 		uint64 ctr;
 		asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
 		size_t line = 4 << ((ctr >> 16) & 0xf);
-		for (addr_t p = (addr_t)info.buffer; p < (addr_t)info.buffer + size;
-				p += line) {
+		for (addr_t p = (addr_t)buffer.address;
+				p < (addr_t)buffer.address + size; p += line) {
 			asm volatile("dc civac, %0" : : "r"(p) : "memory");
 		}
 		asm volatile("dsb sy" : : : "memory");
-		status = vm_set_area_memory_type(info.buffer_area, entry.address,
+		status = vm_set_area_memory_type(buffer.area, entry.address,
 			B_WRITE_COMBINING_MEMORY);
 	}
 	if (status != B_OK) {
-		delete_area(info.buffer_area);
-		info.buffer_area = -1;
+		delete_area(buffer.area);
+		buffer.area = -1;
 		return status;
 	}
-	info.buffer_physical = entry.address;
+	buffer.physical = entry.address;
+	buffer.size = size;
 	return B_OK;
 }
 
 
-/*!	Takes HDMI0 over: buffer, plane, console. Fails without a change if
-	the firmware does not show the plane.
+//	#pragma mark - cursor
+
+
+/*!	Puts the cursor's plane where its hot spot is, cut to what the mode
+	shows of it, or takes it away while it is hidden or off the screen. The
+	firmware only gets a plane that changed, unless \a force says the
+	display list was emptied.
+*/
+static void
+update_cursor(display_info& info, bool force)
+{
+	const cursor_info& cursor = info.cursor;
+	const firmware_timing& timing = info.timings[info.current_mode];
+	const int32 size = BCM2711_DISPLAY_CURSOR_SIZE;
+	int32 left = cursor.x - cursor.hot_x;
+	int32 top = cursor.y - cursor.hot_y;
+	int32 cutLeft = max_c(-left, 0);
+	int32 cutTop = max_c(-top, 0);
+	int32 width = min_c(size, (int32)timing.hdisplay - left) - cutLeft;
+	int32 height = min_c(size, (int32)timing.vdisplay - top) - cutTop;
+
+	firmware_plane plane = {};
+	plane.display = kDisplay;
+	plane.plane_id = kCursorPlane;
+	if (cursor.defined && cursor.visible && width > 0 && height > 0) {
+		// the firmware takes cursor planes as wide as their pitch, the
+		// part shown is the source rectangle
+		plane.image_type = kImageArgb8888;
+		plane.layer = kCursorLayer;
+		plane.width = size;
+		plane.height = size;
+		plane.pitch = size * 4;
+		plane.src_x = cutLeft << 16;
+		plane.src_y = cutTop << 16;
+		plane.src_w = width << 16;
+		plane.src_h = height << 16;
+		plane.dst_x = left + cutLeft;
+		plane.dst_y = top + cutTop;
+		plane.dst_w = width;
+		plane.dst_h = height;
+		plane.alpha = 0xff;
+		plane.num_planes = 1;
+		plane.planes[0] = (uint32)(cursor.buffer.physical
+			+ cursor.image * kCursorBytes) | kVideoCoreBusAlias;
+	}
+	if (!force && memcmp(&plane, &cursor.plane, sizeof(plane)) == 0)
+		return;
+	info.cursor.plane = plane;
+	call_unanswered(kTagSetPlane, &plane, sizeof(plane));
+}
+
+
+/*!	Copies the caller's cursor into the image that is not shown and shows
+	that one. The firmware blends ARGB planes as premultiplied, as
+	app_server keeps its cursors (checked against app_server's own cursor
+	on the Raspberry Pi 4).
+*/
+static status_t
+define_cursor(display_info& info,
+	const bcm2711_display_cursor_bitmap& bitmap)
+{
+	const uint32 size = BCM2711_DISPLAY_CURSOR_SIZE;
+	if (bitmap.width == 0 || bitmap.width > size || bitmap.height == 0
+		|| bitmap.height > size || bitmap.hot_x >= bitmap.width
+		|| bitmap.hot_y >= bitmap.height
+		|| bitmap.bytes_per_row < bitmap.width * 4u
+		|| bitmap.bytes_per_row > size * 64) {
+		return B_BAD_VALUE;
+	}
+	if (!is_user_address_range(bitmap.bits,
+			(bitmap.height - 1) * bitmap.bytes_per_row + bitmap.width * 4)) {
+		return B_BAD_ADDRESS;
+	}
+
+	cursor_info& cursor = info.cursor;
+	if (cursor.buffer.address == NULL) {
+		status_t status = create_buffer(cursor.buffer, 2 * kCursorBytes);
+		if (status != B_OK) {
+			cursor.buffer.address = NULL;
+			return status;
+		}
+	}
+	uint32 image = cursor.image ^ 1;
+	uint32* target = (uint32*)(cursor.buffer.address + image * kCursorBytes);
+	for (uint32 y = 0; y < size; y++) {
+		// B, G, R, A in memory: the firmware's ARGB8888
+		uint32 row[size] = {};
+		if (y < bitmap.height && user_memcpy(row,
+				(const uint8*)bitmap.bits + y * bitmap.bytes_per_row,
+				bitmap.width * 4) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		memcpy(target + y * size, row, sizeof(row));
+	}
+	cursor.image = image;
+	cursor.hot_x = bitmap.hot_x;
+	cursor.hot_y = bitmap.hot_y;
+	cursor.defined = true;
+	update_cursor(info, false);
+	return B_OK;
+}
+
+
+/*!	Sets \a timing on HDMI0 and shows \a buffer at its size: SET_TIMING
+	empties the channel's display list. Fails if the output did not get the
+	size or the plane is not shown; the plane is shown in any case, scaled
+	to what the output has. With \a clear, the buffer is cleared first if
+	the output got the size.
+*/
+static status_t
+set_timing(const firmware_timing& timing, const frame_buffer& buffer,
+	bool clear)
+{
+	uint32 width = timing.hdisplay;
+	uint32 height = timing.vdisplay;
+	bigtime_t start = system_time();
+	status_t status = call_unanswered(kTagSetTiming, &timing, sizeof(timing));
+	bigtime_t timingTime = system_time() - start;
+	uint32 power[2] = { kDisplay, 1 };
+	if (status == B_OK
+		&& sMailbox->property(kTagSetDisplayPower, power, 2) != B_OK) {
+		ERROR("SET_DISPLAY_POWER not answered\n");
+	}
+
+	// the channel may be off for a moment while the output changes
+	bigtime_t timeout = system_time() + kTimingTimeout;
+	int32 channel = -1;
+	uint32 outputWidth = 0, outputHeight = 0;
+	while (system_time() < timeout) {
+		channel = hdmi0_channel();
+		if (channel >= 0) {
+			channel_size(channel, outputWidth, outputHeight);
+			if (outputWidth == width && outputHeight == height)
+				break;
+		}
+		snooze(10000);
+	}
+	if (outputWidth != width || outputHeight != height) {
+		ERROR("SET_TIMING (%s) gave %" B_PRIu32 "x%" B_PRIu32 ", not %"
+			B_PRIu32 "x%" B_PRIu32 "\n", strerror(status), outputWidth,
+			outputHeight, width, height);
+		if (status == B_OK)
+			status = B_ERROR;
+	} else if (clear)
+		memset(buffer.address, 0, (size_t)width * height * 4);
+
+	// scaled if the output did not get the size asked for
+	if (outputWidth == 0 || outputHeight == 0) {
+		outputWidth = width;
+		outputHeight = height;
+	}
+	status_t planeStatus = show_plane(buffer.physical, width, height,
+		outputWidth, outputHeight);
+	timeout = system_time() + kPlaneTimeout;
+	while (planeStatus == B_OK && channel >= 0 && display_list(channel) == 0
+		&& system_time() < timeout) {
+		snooze(5000);
+	}
+	if (planeStatus != B_OK || channel < 0 || display_list(channel) == 0) {
+		ERROR("the plane is not shown after SET_TIMING: %s\n",
+			strerror(planeStatus));
+		if (status == B_OK)
+			status = planeStatus != B_OK ? planeStatus : B_ERROR;
+	}
+
+	INFO("HDMI0 %" B_PRIu32 "x%" B_PRIu32 " at %u Hz (%" B_PRIu32
+		" kHz, code %u, flags %#" B_PRIx32 "), SET_TIMING %" B_PRId64
+		" µs, channel %" B_PRId32 "\n", width, height, timing.vrefresh,
+		timing.clock, timing.video_id_code, timing.flags, timingTime,
+		channel);
+	return status;
+}
+
+
+static status_t move_display(display_info& info, uint32 column, uint32 row);
+
+
+/*!	The frame buffer a mode needs, with a second page and a row to flip
+	to or without.
+*/
+static size_t
+mode_buffer_size(const firmware_timing& timing, bool flipping)
+{
+	return (size_t)timing.hdisplay
+		* (flipping ? 2u * timing.vdisplay + 1 : timing.vdisplay) * 4;
+}
+
+
+/*!	Makes the frame buffer once, at the takeover, for the largest mode, so
+	that a mode change needs no other one: memory below 1 GB gets
+	fragmented, and a large contiguous buffer may not be there later.
+	With less memory it is smaller, down to the smallest mode's, so that
+	HDMI0 shows a picture (also after a driver that showed one is gone,
+	when the firmware no longer shows the boot frame buffer).
+	A mode's size: two pages and a row.
+	Returns the first mode that fits.
+*/
+static status_t
+create_mode_buffer(display_info& info, uint32& _first)
+{
+	size_t largest = 0, smallest = ~(size_t)0;
+	for (uint32 i = 0; i < info.mode_count; i++) {
+		largest = max_c(largest, mode_buffer_size(info.timings[i], true));
+		smallest = min_c(smallest, mode_buffer_size(info.timings[i], false));
+	}
+	size_t preferred = mode_buffer_size(info.timings[0], true);
+	size_t single = mode_buffer_size(info.timings[0], false);
+	const size_t sizes[] = { largest, preferred, single, smallest };
+	status_t status = B_NO_MEMORY;
+	for (size_t i = 0; i < B_COUNT_OF(sizes) && status != B_OK; i++) {
+		if (i == 0 || sizes[i] < sizes[i - 1])
+			status = create_buffer(info.buffer, sizes[i]);
+	}
+	if (status != B_OK)
+		return status;
+	_first = 0;
+	while (mode_buffer_size(info.timings[_first], false) > info.buffer.size)
+		_first++;
+	INFO("frame buffer of %" B_PRIuSIZE " bytes, starting at %ux%u\n",
+		info.buffer.size, info.timings[_first].hdisplay,
+		info.timings[_first].vdisplay);
+	return B_OK;
+}
+
+
+/*!	Has the kernel's console, and with it the kernel debugger, draw to the
+	page that is shown.
+*/
+static void
+update_console(const display_info& info)
+{
+	const firmware_timing& timing = info.timings[info.current_mode];
+	uint32 pitch = timing.hdisplay * 4;
+	frame_buffer_update((addr_t)info.buffer.address
+			+ (size_t)info.display_start * pitch, timing.hdisplay,
+		timing.vdisplay, 32, pitch);
+}
+
+
+/*!	The current mode as the accelerant and the console see it; set_timing()
+	turned HDMI0 on.
+*/
+static void
+update_mode(display_info& info, uint32 index, uint32 virtualHeight)
+{
+	const firmware_timing& timing = info.timings[index];
+	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	sharedInfo.dpms_mode = B_DPMS_ON;
+	info.current_mode = index;
+	sharedInfo.current_mode = index;
+	info.virtual_height = sharedInfo.virtual_height = virtualHeight;
+	info.display_start = sharedInfo.display_start = 0;
+	sharedInfo.bytes_per_row = timing.hdisplay * 4;
+	sharedInfo.frame_buffer_size = info.buffer.size;
+	update_console(info);
+}
+
+
+/*!	Shows the page of the frame buffer that starts at the display start. */
+static status_t
+show_page(display_info& info)
+{
+	const firmware_timing& timing = info.timings[info.current_mode];
+	return show_plane(info.buffer.physical
+			+ (phys_addr_t)info.display_start * timing.hdisplay * 4,
+		timing.hdisplay, timing.vdisplay, timing.hdisplay, timing.vdisplay);
+}
+
+
+/*!	Switches HDMI0 to the mode \a index with \a virtualHeight rows of frame
+	buffer: up to two pages and a row, to flip between. The buffer is
+	replaced by a larger one if the mode needs it; if the mode does not
+	come up, the previous one is set again. Only the rows changing needs no
+	new timing: the page shown is kept, moved to the top.
+*/
+static status_t
+change_mode(display_info& info, uint32 index, uint32 virtualHeight)
+{
+	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	if (index >= info.mode_count)
+		return B_BAD_VALUE;
+	const firmware_timing& timing = info.timings[index];
+	if (virtualHeight < timing.vdisplay
+		|| virtualHeight > 2u * timing.vdisplay + 1) {
+		return B_BAD_VALUE;
+	}
+	bool sameTiming = index == info.current_mode;
+	if (sameTiming && virtualHeight == info.virtual_height)
+		return move_display(info, 0, 0);
+
+	size_t pageSize = (size_t)timing.hdisplay * timing.vdisplay * 4;
+	size_t size = (size_t)timing.hdisplay * virtualHeight * 4;
+	frame_buffer buffer = info.buffer;
+	if (size > info.buffer.size) {
+		status_t status = create_buffer(buffer, size);
+		if (status != B_OK) {
+			ERROR("no frame buffer for %ux%u: %s\n", timing.hdisplay,
+				virtualHeight, strerror(status));
+			return status;
+		}
+	}
+
+	status_t status;
+	if (sameTiming) {
+		uint8* shown = info.buffer.address + pageSize / timing.vdisplay
+			* info.display_start;
+		if (buffer.address != shown)
+			memmove(buffer.address, shown, pageSize);
+		status = show_plane(buffer.physical, timing.hdisplay,
+			timing.vdisplay, timing.hdisplay, timing.vdisplay);
+	} else {
+		status = set_timing(timing, buffer, buffer.area == info.buffer.area);
+		if (status != B_OK) {
+			set_timing(info.timings[info.current_mode], info.buffer, false);
+			show_page(info);
+			update_cursor(info, true);
+		}
+	}
+	if (status != B_OK) {
+		if (buffer.area != info.buffer.area) {
+			wait_frames(hdmi0_channel(), 2);
+			delete_area(buffer.area);
+		}
+		return status;
+	}
+
+	if (buffer.area != info.buffer.area) {
+		// The console moves first; the compositor may still read the old
+		// buffer for a frame. A clone in a team keeps its pages.
+		frame_buffer old = info.buffer;
+		info.buffer = buffer;
+		update_mode(info, index, virtualHeight);
+		sharedInfo.frame_buffer_generation++;
+		wait_frames(hdmi0_channel(), 2);
+		delete_area(old.area);
+	} else
+		update_mode(info, index, virtualHeight);
+	update_cursor(info, true);
+	return B_OK;
+}
+
+
+/*!	Flips: the firmware shows the page from the next frame on. */
+static status_t
+move_display(display_info& info, uint32 column, uint32 row)
+{
+	const firmware_timing& timing = info.timings[info.current_mode];
+	if (column != 0 || row > info.virtual_height - timing.vdisplay)
+		return B_BAD_VALUE;
+	if (row == info.display_start)
+		return B_OK;
+	uint32 previous = info.display_start;
+	info.display_start = row;
+	status_t status = show_page(info);
+	if (status != B_OK) {
+		info.display_start = previous;
+		return status;
+	}
+	info.shared_info->display_start = row;
+	update_console(info);
+	return B_OK;
+}
+
+
+//	#pragma mark - retrace
+
+
+/*!	Releases the threads waiting on the retrace semaphore at the end of
+	every frame of HDMI0. The firmware has the compositor's interrupt, but
+	the compositor counts the frames of a channel, and the count goes up at
+	the end of a frame: it is read from shortly before a frame is due until
+	it changes. Without a frame (output off, mode change) the waiting
+	threads are released on time anyway.
+*/
+static int32
+retrace_thread(void* data)
+{
+	display_info& info = *(display_info*)data;
+	bigtime_t due = 0;
+		// when the next frame ends; 0 while that is not known
+	while (!info.retrace_quit) {
+		const firmware_timing& timing = info.timings[info.current_mode];
+		bigtime_t period = (bigtime_t)timing.htotal * timing.vtotal * 1000
+			/ timing.clock;
+		if (due != 0)
+			snooze_until(due - kRetraceMargin, B_SYSTEM_TIMEBASE);
+
+		// around the time it is due, or for a frame to find it again
+		bigtime_t limit = (due != 0 ? due : system_time() + period)
+			+ kRetraceMargin;
+		bigtime_t poll = due != 0 ? kRetracePoll : 4 * kRetracePoll;
+		int32 channel = hdmi0_channel();
+		bool seen = false;
+		if (channel >= 0) {
+			uint32 count = frame_count(channel);
+			while (!seen && system_time() < limit) {
+				snooze(poll);
+				seen = frame_count(channel) != count;
+			}
+		} else
+			snooze(period);
+		due = seen ? system_time() + period : 0;
+
+		int32 waiting;
+		sem_id sem = info.retrace_sem;
+		if (get_sem_count(sem, &waiting) == B_OK && waiting < 0)
+			release_sem_etc(sem, -waiting, B_DO_NOT_RESCHEDULE);
+	}
+	return 0;
+}
+
+
+/*!	The retrace semaphore, owned by the caller's team (app_server's, which
+	asks first): a team cannot acquire the kernel's semaphores. It is made
+	again if its team is gone.
+*/
+static status_t
+retrace_semaphore(display_info& info, sem_id& _sem)
+{
+	sem_info semInfo;
+	if (info.retrace_sem <= 0
+		|| get_sem_info(info.retrace_sem, &semInfo) != B_OK) {
+		sem_id sem = create_sem(0, "bcm2711 display retrace");
+		if (sem < 0)
+			return sem;
+		set_sem_owner(sem, team_get_current_team_id());
+		info.retrace_sem = sem;
+	}
+	if (info.retrace_thread <= 0) {
+		info.retrace_thread = spawn_kernel_thread(retrace_thread,
+			"bcm2711 display retrace", B_REAL_TIME_DISPLAY_PRIORITY, &info);
+		if (info.retrace_thread < 0) {
+			status_t status = info.retrace_thread;
+			info.retrace_thread = 0;
+			return status;
+		}
+		resume_thread(info.retrace_thread);
+	}
+	_sem = info.retrace_sem;
+	return B_OK;
+}
+
+
+/*!	Anything but B_DPMS_ON turns HDMI0 off; on again, the plane is shown
+	once more.
+*/
+static status_t
+change_power(display_info& info, uint32 mode)
+{
+	if (mode != B_DPMS_ON && mode != B_DPMS_STAND_BY && mode != B_DPMS_SUSPEND
+		&& mode != B_DPMS_OFF) {
+		return B_BAD_VALUE;
+	}
+	uint32 power[2] = { kDisplay, mode == B_DPMS_ON ? 1u : 0u };
+	status_t status = sMailbox->property(kTagSetDisplayPower, power, 2);
+	if (status != B_OK)
+		return status;
+	if (mode == B_DPMS_ON) {
+		show_page(info);
+		update_cursor(info, true);
+	}
+	info.shared_info->dpms_mode = mode == B_DPMS_ON ? B_DPMS_ON : B_DPMS_OFF;
+	return B_OK;
+}
+
+
+/*!	Takes HDMI0 over: buffer, plane, the monitor's timing, the console.
+	Fails without a lasting change unless the firmware showed the plane.
 */
 static status_t
 take_over(display_info& info)
@@ -354,27 +914,64 @@ take_over(display_info& info)
 		return B_DEVICE_NOT_FOUND;
 	}
 
-	// the output's current mode
-	uint32 width, height;
-	channel_size(channel, width, height);
-
-	status_t status = create_buffer(info, (size_t)width * height * 4);
+	uint8 edid[256];
+	size_t edidLength = read_edid(edid);
+	bcm2711_display_shared_info& sharedInfo = *info.shared_info;
+	memcpy(sharedInfo.edid, edid, edidLength);
+	sharedInfo.edid_length = edidLength;
+	uint32 maxClock = max_pixel_clock();
+	info.mode_count = edid_timings(edid, edidLength, maxClock, info.timings,
+		B_COUNT_OF(info.timings));
+	sharedInfo.mode_count = info.mode_count;
+	if (info.mode_count == 0) {
+		ERROR("no EDID timing for HDMI0 up to %" B_PRIu32 " kHz\n", maxClock);
+		return B_DEV_NOT_READY;
+	}
+	for (uint32 i = 0; i < info.mode_count; i++) {
+		firmware_timing& timing = info.timings[i];
+		timing.display = kDisplay;
+		display_mode& mode = sharedInfo.modes[i];
+		mode.timing.pixel_clock = timing.clock;
+		mode.timing.h_display = timing.hdisplay;
+		mode.timing.h_sync_start = timing.hsync_start;
+		mode.timing.h_sync_end = timing.hsync_end;
+		mode.timing.h_total = timing.htotal;
+		mode.timing.v_display = timing.vdisplay;
+		mode.timing.v_sync_start = timing.vsync_start;
+		mode.timing.v_sync_end = timing.vsync_end;
+		mode.timing.v_total = timing.vtotal;
+		mode.timing.flags = ((timing.flags & 1) != 0 ? B_POSITIVE_HSYNC : 0)
+			| ((timing.flags & 2) != 0 ? B_POSITIVE_VSYNC : 0);
+		mode.space = B_RGB32;
+		mode.virtual_width = timing.hdisplay;
+		mode.virtual_height = timing.vdisplay;
+		mode.flags = B_8_BIT_DAC | B_PARALLEL_ACCESS | B_DPMS
+			| B_HARDWARE_CURSOR | B_SCROLL;
+	}
+	uint32 first;
+	status_t status = create_mode_buffer(info, first);
 	if (status != B_OK) {
-		ERROR("no frame buffer for %" B_PRIu32 "x%" B_PRIu32 ": %s\n", width,
-			height, strerror(status));
+		ERROR("no frame buffer for any mode: %s\n", strerror(status));
 		return status;
 	}
+	const firmware_timing& timing = info.timings[first];
+	uint32 width = timing.hdisplay;
+	uint32 height = timing.vdisplay;
 
-	// The display list has to change, or firmware KMS is off.
+	// Show the plane over the current mode first: its display list has to
+	// change, or firmware KMS is off and the boot frame buffer stays.
+	uint32 outputWidth, outputHeight;
+	channel_size(channel, outputWidth, outputHeight);
 	uint32 list = display_list(channel);
 	wait_frames(channel, 2);
 	if (display_list(channel) != list) {
 		ERROR("the display list changes by itself, cannot check planes\n");
-		delete_area(info.buffer_area);
-		info.buffer_area = -1;
+		delete_area(info.buffer.area);
+		info.buffer.area = -1;
 		return B_NOT_SUPPORTED;
 	}
-	status = show_plane(info.buffer_physical, width, height, width, height);
+	status = show_plane(info.buffer.physical, width, height, outputWidth,
+		outputHeight);
 	bigtime_t timeout = system_time() + kPlaneTimeout;
 	while (status == B_OK && display_list(channel) == list
 		&& system_time() < timeout) {
@@ -385,23 +982,16 @@ take_over(display_info& info)
 			status != B_OK ? strerror(status) : "display list unchanged");
 		remove_plane();
 		wait_frames(channel, 2);
-		delete_area(info.buffer_area);
-		info.buffer_area = -1;
+		delete_area(info.buffer.area);
+		info.buffer.area = -1;
 		return B_NOT_SUPPORTED;
 	}
 
+	// From here on the firmware no longer shows the boot frame buffer: the
+	// plane is all there is, so the driver stays even if a check fails.
+	set_timing(timing, info.buffer, false);
 	info.shown = true;
-	INFO("HDMI0 shows a %" B_PRIu32 "x%" B_PRIu32 " plane, channel %" B_PRId32
-		"\n", width, height, channel);
-
-	frame_buffer_update((addr_t)info.buffer, width, height, 32, width * 4);
-
-	vesa_shared_info& sharedInfo = *info.shared_info;
-	display_mode& mode = sharedInfo.current_mode;
-	mode.space = B_RGB32;
-	mode.virtual_width = width;
-	mode.virtual_height = height;
-	sharedInfo.bytes_per_row = width * 4;
+	update_mode(info, first, timing.vdisplay);
 	return B_OK;
 }
 
@@ -419,11 +1009,12 @@ device_open(const char* name, uint32 flags, void** _cookie)
 	if (!sInfo.shown) {
 		sInfo.shared_area = create_area("bcm2711 display shared info",
 			(void**)&sInfo.shared_info, B_ANY_KERNEL_ADDRESS,
-			ROUND_TO_PAGE_SIZE(sizeof(vesa_shared_info)), B_FULL_LOCK,
+			ROUND_TO_PAGE_SIZE(sizeof(bcm2711_display_shared_info)),
+			B_FULL_LOCK,
 			B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA);
 		if (sInfo.shared_area < 0)
 			return sInfo.shared_area;
-		memset(sInfo.shared_info, 0, sizeof(vesa_shared_info));
+		memset(sInfo.shared_info, 0, sizeof(bcm2711_display_shared_info));
 
 		status_t status = take_over(sInfo);
 		if (status != B_OK) {
@@ -460,32 +1051,106 @@ device_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 
 	switch (op) {
 		case B_GET_ACCELERANT_SIGNATURE:
-			if (user_strlcpy((char*)buffer, ACCELERANT_NAME,
+			if (user_strlcpy((char*)buffer, BCM2711_DISPLAY_ACCELERANT_NAME,
 					B_FILE_NAME_LENGTH) < B_OK) {
 				return B_BAD_ADDRESS;
 			}
 			return B_OK;
 
-		case VESA_CLONE_FRAME_BUFFER:
+		case BCM2711_DISPLAY_GET_PRIVATE_DATA:
+			return user_memcpy(buffer, &info->shared_area, sizeof(area_id));
+
+		case BCM2711_DISPLAY_CLONE_FRAME_BUFFER:
 		{
+			MutexLocker locker(sLock);
 			void* address;
 			area_id area = vm_clone_area(B_CURRENT_TEAM,
 				"cloned frame buffer", &address, B_ANY_ADDRESS,
-				B_READ_AREA | B_WRITE_AREA, 0, info->buffer_area, true);
+				B_READ_AREA | B_WRITE_AREA, 0, info->buffer.area, true);
 			if (area < 0)
 				return area;
+			// A clone of a RAM area is mapped cacheable: what app_server
+			// draws would reach the compositor only when the CPU's cache
+			// writes it back, as torn or stale pieces on the screen.
+			status_t status = vm_set_area_memory_type(area,
+				info->buffer.physical, B_WRITE_COMBINING_MEMORY);
+			if (status != B_OK) {
+				_user_delete_area(area);
+				return status;
+			}
 			return _user_get_area_info(area, (area_info*)buffer);
 		}
 
-		case VESA_GET_PRIVATE_DATA:
-			return user_memcpy(buffer, &info->shared_area, sizeof(area_id));
-
-		case VESA_GET_DEVICE_NAME:
-			if (user_strlcpy((char*)buffer, sDeviceNames[0],
-					B_PATH_NAME_LENGTH) < B_OK) {
+		case BCM2711_DISPLAY_SET_DISPLAY_MODE:
+		{
+			bcm2711_display_set_mode mode;
+			if (user_memcpy(&mode, buffer, sizeof(mode)) != B_OK)
 				return B_BAD_ADDRESS;
-			}
+			MutexLocker locker(sLock);
+			return change_mode(*info, mode.index, mode.virtual_height);
+		}
+
+		case BCM2711_DISPLAY_SET_DPMS_MODE:
+		{
+			uint32 value;
+			if (user_memcpy(&value, buffer, sizeof(value)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			return change_power(*info, value);
+		}
+
+		case BCM2711_DISPLAY_MOVE_DISPLAY:
+		{
+			uint16 start[2];
+			if (user_memcpy(start, buffer, sizeof(start)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			return move_display(*info, start[0], start[1]);
+		}
+
+		case BCM2711_DISPLAY_GET_RETRACE_SEMAPHORE:
+		{
+			MutexLocker locker(sLock);
+			sem_id sem;
+			status_t status = retrace_semaphore(*info, sem);
+			if (status != B_OK)
+				return status;
+			return user_memcpy(buffer, &sem, sizeof(sem));
+		}
+
+		case BCM2711_DISPLAY_SET_CURSOR_BITMAP:
+		{
+			bcm2711_display_cursor_bitmap bitmap;
+			if (user_memcpy(&bitmap, buffer, sizeof(bitmap)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			return define_cursor(*info, bitmap);
+		}
+
+		case BCM2711_DISPLAY_MOVE_CURSOR:
+		{
+			uint16 position[2];
+			if (user_memcpy(position, buffer, sizeof(position)) != B_OK)
+				return B_BAD_ADDRESS;
+			MutexLocker locker(sLock);
+			info->cursor.x = position[0];
+			info->cursor.y = position[1];
+			update_cursor(*info, false);
 			return B_OK;
+		}
+
+		case BCM2711_DISPLAY_SHOW_CURSOR:
+		{
+			uint32 visible;
+			if (user_memcpy(&visible, buffer, sizeof(visible)) != B_OK)
+				return B_BAD_ADDRESS;
+			if (visible > 1)
+				return B_BAD_VALUE;
+			MutexLocker locker(sLock);
+			info->cursor.visible = visible != 0;
+			update_cursor(*info, false);
+			return B_OK;
+		}
 	}
 
 	return B_DEV_INVALID_IOCTL;
@@ -547,19 +1212,28 @@ init_driver(void)
 extern "C" void
 uninit_driver(void)
 {
+	if (sInfo.retrace_thread > 0) {
+		sInfo.retrace_quit = true;
+		status_t result;
+		wait_for_thread(sInfo.retrace_thread, &result);
+	}
+	if (sInfo.retrace_sem > 0)
+		delete_sem(sInfo.retrace_sem);
 	if (sInfo.shown) {
-		// back to the UEFI frame buffer, which is still shown below
-		frame_buffer_boot_info* bootInfo = (frame_buffer_boot_info*)
-			get_boot_item(FRAME_BUFFER_BOOT_INFO, NULL);
-		frame_buffer_update(bootInfo->frame_buffer, bootInfo->width,
-			bootInfo->height, bootInfo->depth, bootInfo->bytes_per_row);
+		// The firmware has nothing else to show; the screen stays black
+		// until the next driver or reboot.
+		frame_buffer_update(0, 0, 0, 0, 0);
+		sInfo.cursor.visible = false;
+		update_cursor(sInfo, true);
 		remove_plane();
 		int32 channel = hdmi0_channel();
 		if (channel >= 0)
 			wait_frames(channel, 2);
 		else
 			snooze(100000);
-		delete_area(sInfo.buffer_area);
+		if (sInfo.cursor.buffer.address != NULL)
+			delete_area(sInfo.cursor.buffer.area);
+		delete_area(sInfo.buffer.area);
 		delete_area(sInfo.shared_area);
 		sInfo.shown = false;
 	}
