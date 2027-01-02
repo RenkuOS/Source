@@ -129,8 +129,11 @@ BTitleView::BTitleView(BPoseView* view)
 void
 BTitleView::_UpdateFont()
 {
-	float fontSize = std::max(kMinFontSize,
-		floorf(be_plain_font->Size() * 0.75f));
+	// the size at 100%, scaled
+	const float scale = ui_scale();
+	const float fontSize100 = std::max(kMinFontSize,
+		floorf(be_plain_font->Size() / scale * 0.75f));
+	const float fontSize = fontSize100 * scale;
 
 	BFont font(be_plain_font);
 	font.SetSize(fontSize);
@@ -138,13 +141,22 @@ BTitleView::_UpdateFont()
 
 	fPreferredHeight = std::max(kMinTitleHeight,
 		ceilf(fontSize * kTitleSpacing));
+
+	if (scale != 1.0f) {
+		// at least as high as at 100%, scaled to the pixel
+		const float height100 = std::max(kMinTitleHeight,
+			ceilf(fontSize100 * kTitleSpacing));
+		fPreferredHeight = std::max(fPreferredHeight,
+			roundf((height100 + 1) * scale) - 1);
+	}
 }
 
 
 void
 BTitleView::MessageReceived(BMessage* message)
 {
-	if (message->what == B_FONTS_UPDATED) {
+	if (message->what == B_FONTS_UPDATED
+		|| message->what == B_CONTROL_LOOK_UPDATED) {
 		_UpdateFont();
 		InvalidateLayout();
 		Invalidate();
@@ -484,9 +496,9 @@ BColumnTitle::InColumnResizeArea(BPoint where) const
 BRect
 BColumnTitle::Bounds() const
 {
-	BRect bounds(fColumn->Offset() - kTitleColumnLeftExtraMargin, 0, 0,
+	BRect bounds(fColumn->Offset() - TitleColumnLeftMargin(), 0, 0,
 		fParent->Bounds().Height());
-	bounds.right = bounds.left + fColumn->Width() + kTitleColumnExtraMargin;
+	bounds.right = bounds.left + fColumn->Width() + TitleColumnMargin();
 
 	return bounds;
 }
@@ -518,13 +530,13 @@ BColumnTitle::Draw(BView* view, bool pressed)
 
 	BString titleString(fColumn->Title());
 	view->TruncateString(&titleString, B_TRUNCATE_END,
-		bounds.Width() - kTitleColumnExtraMargin);
+		bounds.Width() - TitleColumnMargin());
 	float resultingWidth = view->StringWidth(titleString.String());
 
 	switch (fColumn->Alignment()) {
 		case B_ALIGN_LEFT:
 		default:
-			titleLocation.x = bounds.left + 1 + kTitleColumnLeftExtraMargin;
+			titleLocation.x = bounds.left + 1 + TitleColumnLeftMargin();
 			break;
 
 		case B_ALIGN_CENTER:
@@ -534,7 +546,7 @@ BColumnTitle::Draw(BView* view, bool pressed)
 
 		case B_ALIGN_RIGHT:
 			titleLocation.x = bounds.right - resultingWidth
-				- kTitleColumnRightExtraMargin;
+				- TitleColumnRightMargin();
 			break;
 	}
 

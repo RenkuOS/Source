@@ -36,25 +36,38 @@ BControlLook::ComposeSpacing(float spacing)
 
 
 /*!	What a B_USE_*_SPACING constant stands for with the given item spacing,
-	other values are returned as they are.
+	other values are returned as they are. The spacings derived from the item
+	spacing are those at 100% scaled, unrounded as they are after a scale
+	change. The control look's item spacing is that at the current scale;
+	another one is taken as the item spacing at 100% scaled, which is exact
+	at whole scales.
 */
 float
 compose_spacing(float spacing, float itemSpacing)
 {
+	float scale = 1;
+	float itemSpacingAt100 = itemSpacing;
+	if (be_control_look != NULL && ui_scale() > 0) {
+		const float current = be_control_look->DefaultItemSpacing();
+		itemSpacingAt100 = std::max(1.0f, roundf(current / ui_scale()));
+		scale = itemSpacing == current
+			? ui_scale() : itemSpacing / itemSpacingAt100;
+	}
+
 	switch ((int)spacing) {
 		case B_USE_DEFAULT_SPACING:
 		case B_USE_ITEM_SPACING:
 			return itemSpacing;
 		case B_USE_HALF_ITEM_SPACING:
-			return ceilf(itemSpacing * 0.5f);
+			return ceilf(itemSpacingAt100 * 0.5f) * scale;
 		case B_USE_WINDOW_SPACING:
 			return itemSpacing;
 		case B_USE_SMALL_SPACING:
-			return ceilf(itemSpacing * 0.7f);
+			return ceilf(itemSpacingAt100 * 0.7f) * scale;
 		case B_USE_CORNER_SPACING:
-			return ceilf(itemSpacing * 1.272f);
+			return ceilf(itemSpacingAt100 * 1.272f) * scale;
 		case B_USE_BIG_SPACING:
-			return ceilf(itemSpacing * 1.8f);
+			return ceilf(itemSpacingAt100 * 1.8f) * scale;
 
 		case B_USE_BORDER_SPACING:
 			return std::max(1.0f, floorf(itemSpacing / 11.0f));
@@ -77,6 +90,12 @@ BControlLook::ShouldDraw(BView* view, const BRect& rect, const BRect& updateRect
 {
 	if (!rect.IsValid())
 		return false;
+
+	// What meets the update rect untransformed is drawn without asking for
+	// the transform, which costs four server round trips after PopState();
+	// if the transform moves it out, the update clips it away anyway.
+	if (rect.Intersects(updateRect))
+		return true;
 
 	BPoint points[4];
 	points[0] = rect.LeftTop();
@@ -133,7 +152,9 @@ BControlLook::GetInsets(frame_type frameType, background_type backgroundType,
 float
 BControlLook::GetScrollBarWidth(orientation orientation)
 {
-	return std::max(ComposeSpacing(B_USE_CORNER_SPACING), 14.0f);
+	// at least the 100% width scaled, which covers a pixel more
+	return std::max(ceilf(ComposeSpacing(B_USE_CORNER_SPACING)),
+		roundf(15.0f * std::max(1.0f, ui_scale())) - 1);
 }
 
 
