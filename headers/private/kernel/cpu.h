@@ -58,6 +58,9 @@ typedef struct CACHE_LINE_ALIGN cpu_ent {
 	uint8			reschedule_disabled;
 		// > 0 while interrupt handlers run (io_interrupt_handler()); the
 		// preemption count of NVMM is Thread::preemption_disabled (#148)
+	uint8			core_speed;
+		// relative speed of the CPU's core, higher is faster; 0 on every CPU
+		// if all cores are alike
 	timer			quantum_timer;
 
 	// keeping track of CPU activity

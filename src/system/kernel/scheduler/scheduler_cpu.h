@@ -126,10 +126,12 @@ class CoreEntry : public MinMaxHeapLinkImpl<CoreEntry, int32>,
 public:
 										CoreEntry();
 
-						void			Init(int32 id, PackageEntry* package);
+						void			Init(int32 id, PackageEntry* package,
+											uint8 speed);
 
 	inline				int32			ID() const	{ return fCoreID; }
 	inline				PackageEntry*	Package() const	{ return fPackage; }
+	inline				uint8			Speed() const	{ return fSpeed; }
 	inline				int32			CPUCount() const
 											{ return fCPUCount; }
 	inline				const CPUSet&	CPUMask() const
@@ -185,6 +187,7 @@ private:
 
 						int32			fCoreID;
 						PackageEntry*	fPackage;
+						uint8			fSpeed;
 
 						int32			fCPUCount;
 						CPUSet			fCPUSet;
@@ -262,6 +265,9 @@ extern CoreLoadHeap gCoreLoadHeap;
 extern CoreLoadHeap gCoreHighLoadHeap;
 extern rw_spinlock gCoreHeapsLock;
 extern int32 gCoreCount;
+extern uint8 gFastestCoreSpeed;
+extern uint8 gSlowestCoreSpeed;
+	// (the same if all cores are alike)
 
 extern PackageEntry* gPackageEntries;
 extern IdlePackageList gIdlePackageList;

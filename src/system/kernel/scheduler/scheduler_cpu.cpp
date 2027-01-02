@@ -23,6 +23,8 @@ CoreLoadHeap gCoreLoadHeap;
 CoreLoadHeap gCoreHighLoadHeap;
 rw_spinlock gCoreHeapsLock = B_RW_SPINLOCK_INITIALIZER;
 int32 gCoreCount;
+uint8 gFastestCoreSpeed;
+uint8 gSlowestCoreSpeed;
 
 PackageEntry* gPackageEntries;
 IdlePackageList gIdlePackageList;
@@ -448,10 +450,11 @@ CoreEntry::CoreEntry()
 
 
 void
-CoreEntry::Init(int32 id, PackageEntry* package)
+CoreEntry::Init(int32 id, PackageEntry* package, uint8 speed)
 {
 	fCoreID = id;
 	fPackage = package;
+	fSpeed = speed;
 }
 
 

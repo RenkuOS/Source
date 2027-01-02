@@ -45,12 +45,57 @@ ThreadData::_InitBase()
 }
 
 
+/*!	For cores of different speeds: returns the best core that has an idle CPU
+	and may run the thread, or \c NULL if there is none. A core without any
+	thread is better than the second CPU of a busy one, then the faster core is
+	better, then the one the thread is on.
+	(Counts the threads, as a core given one stays in the list of idle cores
+	until its CPU has switched to it.)
+*/
+CoreEntry*
+ThreadData::_ChooseFreeCore() const
+{
+	SCHEDULER_ENTER_FUNCTION();
+
+	CPUSet mask = GetCPUMask();
+	const bool useMask = !mask.IsEmpty();
+
+	CoreEntry* best = NULL;
+	int32 bestRank = -1;
+	for (int32 i = 0; i < gCoreCount; i++) {
+		CoreEntry* core = &gCoreEntries[i];
+		int32 threadCount = core->ThreadCount();
+		if (threadCount >= core->CPUCount()
+			|| (useMask && !core->CPUMask().Matches(mask))) {
+			continue;
+		}
+
+		int32 rank = ((threadCount == 0) << 9) | (core->Speed() << 1)
+			| (core == fCore);
+		if (rank > bestRank) {
+			best = core;
+			bestRank = rank;
+		}
+	}
+	return best;
+}
+
+
 inline CoreEntry*
 ThreadData::_ChooseCore() const
 {
 	SCHEDULER_ENTER_FUNCTION();
 
 	ASSERT(!gSingleCore);
+
+	// (power saving packs the threads that need little CPU time)
+	if (gFastestCoreSpeed != gSlowestCoreSpeed
+		&& (GetLoad() >= kLowLoad
+			|| gCurrentMode == &gSchedulerLowLatencyMode)) {
+		CoreEntry* core = _ChooseFreeCore();
+		if (core != NULL)
+			return core;
+	}
 	return gCurrentMode->choose_core(this);
 }
 
