@@ -60,17 +60,33 @@ extern struct bluetooth_core_data_module_info* btCoreData;
 typedef struct acl_flow_slot {
 	uint16		handle;
 	int32		pending;	// sent, not yet completed
+	bool		le;			// they were taken from the LE room
 } acl_flow_slot;
+
+// the room for ACL packets in the controller: the BR/EDR one and, when the
+// controller has it, one of the LE links
+typedef struct acl_pool {
+	int32		credits;	// room left, what is sent counted off also while
+							// the size is not known; below 0: a new size is
+							// smaller than what is in flight
+	int32		maxPackets;	// its size, 0: not known (BR/EDR, no limit then)
+							// or none (LE)
+	bigtime_t	noCreditsSince;
+	bool		starvedTold;	// no credits for long, told
+} acl_pool;
 
 // a link of the controller, for holding its data while it is secured
 typedef struct acl_link {
 	bool		used;
+	uint32		id;				// another for each link, never 0: the next
+								// link can get the same handle
 	uint16		handle;
 	uint8		bdaddr[6];
 	bigtime_t	holdUntil;
 	int32		signalingLeft;	// bytes of an L2CAP signaling packet still
 								// to go in its fragments
 	bool		dropping;		// the L2CAP packet being queued is dropped
+	bool		le;				// an LE link, counted in the LE buffers
 } acl_link;
 
 typedef struct bt_usb_dev bt_usb_dev;
@@ -143,7 +159,10 @@ struct bt_usb_dev {
 	thread_id		txThread;
 	int32			txQuit;
 	spinlock		aclFlowLock;
-	int32			aclCredits;		// room left in the controller, -1: unknown
+	acl_pool		aclPool;
+	acl_pool		lePool;			// one packet until LE Read Buffer Size
+									// answers; size 0: LE links use aclPool
+	uint32			lastLinkId;
 	int32			aclInFlight;	// an ACL transfer queued to the USB stack
 	int32			helperThreads;	// resend and recovery threads still running
 	bigtime_t		aclHoldUntil;	// a link being secured, not known which
@@ -156,13 +175,10 @@ struct bt_usb_dev {
 	size_t			eventPartLength;	// waiting for the rest
 	int32			eventRxErrors;		// failed receives in a row
 	int32			aclRxErrors;
-	bigtime_t		aclNoCreditsSince;
-	bool			aclStarvedTold;		// no credits for long, told
 	int32			aclSent;		// for the syslog: ACL packets sent,
 	int32			aclCompleted;	// completed by the controller,
 	int32			aclQueued;		// waiting in the driver
 	bigtime_t		aclToldAt;
-	int32			aclMaxPackets;
 	uint16			aclMtu;
 	bool			aclReported;		// to be told in the syslog
 	acl_flow_slot	aclFlow[ACL_FLOW_HANDLES];
