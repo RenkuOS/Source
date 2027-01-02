@@ -14,6 +14,7 @@ local sources =
 	DemuxerTable.cpp
 	EncoderTable.cpp
 	FFmpegPlugin.cpp
+	HwVideoDecoderLoader.cpp
 	MuxerTable.cpp
 	CpuCapabilities.cpp
 
