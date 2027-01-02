@@ -155,7 +155,7 @@ private:
 
 			area_id				fSourceDirectArea;
 			area_id				fClonedDirectArea;
-			area_id				fSourceBitsArea;
+			area_id				fClonedBitsArea;
 			thread_id			fDirectDaemonId;
 			direct_buffer_info*	fBufferDesc;
 
