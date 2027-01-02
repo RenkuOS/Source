@@ -168,7 +168,7 @@ main(int argc, char *argv[])
 			char portNumber[10];
 			sprintf(portNumber, "%" B_PRIu16, sshPort);
 
-			int result = execl("ssh", "-C", "-L", localRedirect,
+			int result = execlp("ssh", "ssh", "-C", "-L", localRedirect,
 				"-p", portNumber, "-o", "ExitOnForwardFailure=yes", host,
 				shellCommand, NULL);
 
