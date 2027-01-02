@@ -1495,6 +1495,61 @@ legacy_driver_rescan(const char* driverName)
 }
 
 
+/*!	New hardware may have come (PCI hot plug): the known drivers of the
+	drivers/dev/\a subPath directory look for devices again. Those that found
+	none before are loaded once more (that runs their init_hardware()), the
+	loaded ones publish anew (the FreeBSD compatibility layer attaches the
+	devices that came then).
+*/
+extern "C" status_t
+legacy_driver_probe_hardware(const char* subPath)
+{
+	char directory[B_PATH_NAME_LENGTH];
+	snprintf(directory, sizeof(directory), "/drivers/dev/%s/", subPath);
+
+	// Loading a driver can take a while (a USB driver waits for the USB
+	// stack): the lock is held for one driver at a time, so that a device
+	// that was just published can be opened in between.
+	char (*names)[B_OS_NAME_LENGTH] = NULL;
+	int32 count = 0;
+	{
+		RecursiveLocker locker(sLock);
+		int32 total = 0;
+		DriverTable::Iterator iterator(sDriverHash);
+		while (iterator.HasNext()) {
+			iterator.Next();
+			total++;
+		}
+		names = (char (*)[B_OS_NAME_LENGTH])malloc(
+			(total + 1) * B_OS_NAME_LENGTH);
+		if (names == NULL)
+			return B_NO_MEMORY;
+
+		iterator = DriverTable::Iterator(sDriverHash);
+		while (iterator.HasNext() && count < total) {
+			legacy_driver* driver = iterator.Next();
+			if (strstr(driver->path, directory) != NULL)
+				strlcpy(names[count++], driver->name, B_OS_NAME_LENGTH);
+		}
+	}
+
+	for (int32 i = 0; i < count; i++) {
+		RecursiveLocker locker(sLock);
+		legacy_driver* driver = sDriverHash->Lookup(names[i]);
+		if (driver == NULL)
+			continue;
+
+		bool wasEmpty = driver->devices.IsEmpty();
+		status_t status = republish_driver(driver);
+		if (wasEmpty && status == B_OK && !driver->devices.IsEmpty())
+			dprintf("devfs: %s found new hardware\n", driver->name);
+	}
+
+	free(names);
+	return B_OK;
+}
+
+
 extern "C" status_t
 legacy_driver_probe(const char* subPath)
 {

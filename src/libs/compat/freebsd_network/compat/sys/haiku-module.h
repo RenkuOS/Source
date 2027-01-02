@@ -85,6 +85,7 @@ status_t _fbsd_init_hardware_uhub(driver_t* drivers[]);
 status_t _fbsd_init_hardware_sdio(driver_t* drivers[]);
 status_t _fbsd_init_drivers();
 status_t _fbsd_uninit_drivers();
+const char** _fbsd_publish_devices();
 
 extern const char *gDriverName;
 driver_t *__haiku_select_miibus_driver(device_t dev);
@@ -120,7 +121,7 @@ status_t wlan_close(void*);
 		_fbsd_uninit_drivers();											\
 	}																	\
 	const char **publish_devices()										\
-		{ return gDeviceNameList; }										\
+		{ return _fbsd_publish_devices(); }								\
 	device_hooks *find_device(const char *name)							\
 		{ return &gDeviceHooks; }
 

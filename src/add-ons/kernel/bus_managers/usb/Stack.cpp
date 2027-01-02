@@ -34,6 +34,7 @@ Stack::Stack()
 
 	mutex_init(&fStackLock, "usb stack lock");
 	mutex_init(&fExploreLock, "usb explore lock");
+	fBusRemovedCondition.Init(this, "usb bus removed");
 	fExploreSem = create_sem(0, "usb explore sem");
 	if (fExploreSem < B_OK) {
 		TRACE_ERROR("failed to create semaphore\n");
@@ -260,18 +261,30 @@ Stack::Explore()
 
 	rescan_item *rescanList = NULL;
 	change_item *changeItem = NULL;
-	for (int32 i = 0; i < fBusManagers.Count(); i++) {
-		Hub *rootHub = fBusManagers.ElementAt(i)->GetRootHub();
-		if (rootHub)
+	Hub *rootHub;
+	bool removed;
+	for (int32 i = 0; _GetRootHub(i, &rootHub, &removed); i++) {
+		if (rootHub == NULL)
+			continue;
+		if (removed)
+			rootHub->Changed(&changeItem, false);
+		else
 			rootHub->Explore(&changeItem);
 	}
 
 	while (changeItem) {
-		NotifyDeviceChange(changeItem->device, &rescanList, changeItem->added);
+		Device *device = changeItem->device;
+		NotifyDeviceChange(device, &rescanList, changeItem->added);
 		if (!changeItem->added) {
 			// everyone possibly holding a reference is now notified so we
 			// can delete the device
-			changeItem->device->GetBusManager()->FreeDevice(changeItem->device);
+			BusManager *busManager = device->GetBusManager();
+			if (device == busManager->GetRootHub()) {
+				// not one of the devices the bus manager allocated
+				busManager->SetRootHub(NULL);
+				delete device;
+			} else
+				busManager->FreeDevice(device);
 		}
 
 		change_item *next = changeItem->link;
@@ -279,29 +292,102 @@ Stack::Explore()
 		changeItem = next;
 	}
 
+	_ForgetRemovedBusManagers();
+
 	mutex_unlock(&fExploreLock);
 	RescanDrivers(rescanList);
 }
 
+
+/*!	Lets RemoveBusManager() return for the buses that have no devices anymore.
+*/
+void
+Stack::_ForgetRemovedBusManagers()
+{
+	MutexLocker _(fStackLock);
+	for (int32 i = 0; i < fBusManagers.Count(); i++) {
+		BusManager *busManager = fBusManagers.ElementAt(i);
+		if (busManager != NULL && busManager->IsRemoved()
+			&& busManager->GetRootHub() == NULL) {
+			fBusManagers[i] = NULL;
+			fBusRemovedCondition.NotifyAll();
+		}
+	}
+}
+
+
+/*!	Returns false if there is no bus with this or a higher index. The root hub
+	is NULL if the bus was removed. It stays valid while fExploreLock is held.
+*/
+bool
+Stack::_GetRootHub(int32 index, Hub **_rootHub, bool *_removed)
+{
+	MutexLocker _(fStackLock);
+	if (index >= fBusManagers.Count())
+		return false;
+
+	BusManager *busManager = fBusManagers.ElementAt(index);
+	*_rootHub = busManager != NULL ? busManager->GetRootHub() : NULL;
+	if (_removed != NULL)
+		*_removed = busManager != NULL && busManager->IsRemoved();
+	return true;
+}
+
+
 void
 Stack::AddBusManager(BusManager *busManager)
 {
-	MutexLocker _(fExploreLock);
-	fBusManagers.PushBack(busManager);
+	// Our caller can hold the device manager's lock, which the explore thread
+	// takes while it holds fExploreLock. So this must not use the latter.
+	MutexLocker _(fStackLock);
+	int32 index = fBusManagers.IndexOf(NULL);
+	if (index >= 0)
+		fBusManagers[index] = busManager;
+	else
+		fBusManagers.PushBack(busManager);
+}
+
+
+void
+Stack::RemoveBusManager(BusManager *busManager)
+{
+	// The explore thread has to remove the devices: it waits for fExploreLock
+	// with the device manager's lock held, so no other thread may wait for
+	// these in the opposite order, as unregistering the devices' nodes does.
+	ASSERT(find_thread(NULL) != fExploreThread);
+	ASSERT(recursive_lock_get_recursion(device_manager_get_lock()) <= 0);
+
+	MutexLocker locker(fStackLock);
+	busManager->SetRemoved();
+	TriggerExplore();
+	while (fBusManagers.IndexOf(busManager) >= 0)
+		fBusRemovedCondition.Wait(&fStackLock);
 }
 
 
 int32
-Stack::IndexOfBusManager(BusManager *busManager) const
+Stack::IndexOfBusManager(BusManager *busManager)
 {
+	MutexLocker _(fStackLock);
 	return fBusManagers.IndexOf(busManager);
 }
 
 
-BusManager *
-Stack::BusManagerAt(int32 index) const
+status_t
+Stack::GetRootHubID(int32 index, usb_id *_id)
 {
-	return fBusManagers.ElementAt(index);
+	MutexLocker _(fStackLock);
+	if (index < 0 || index >= fBusManagers.Count()
+		|| fBusManagers.ElementAt(index) == NULL) {
+		return B_ENTRY_NOT_FOUND;
+	}
+
+	Hub *rootHub = fBusManagers.ElementAt(index)->GetRootHub();
+	if (rootHub == NULL)
+		return B_NO_INIT;
+
+	*_id = rootHub->USBID();
+	return B_OK;
 }
 
 
@@ -502,8 +588,8 @@ Stack::InstallNotify(const char *driverName, const usb_notify_hooks *hooks)
 				return B_ERROR;
 
 			// inform driver about any already present devices
-			for (int32 i = 0; i < fBusManagers.Count(); i++) {
-				Hub *rootHub = fBusManagers.ElementAt(i)->GetRootHub();
+			Hub *rootHub;
+			for (int32 i = 0; _GetRootHub(i, &rootHub); i++) {
 				if (rootHub) {
 					// Report device will recurse down the whole tree
 					rootHub->ReportDevice(element->support_descriptors,
@@ -537,8 +623,8 @@ Stack::UninstallNotify(const char *driverName)
 				return B_ERROR;
 
 			// trigger the device removed hook
-			for (int32 i = 0; i < fBusManagers.Count(); i++) {
-				Hub *rootHub = fBusManagers.ElementAt(i)->GetRootHub();
+			Hub *rootHub;
+			for (int32 i = 0; _GetRootHub(i, &rootHub); i++) {
 				if (rootHub)
 					rootHub->ReportDevice(element->support_descriptors,
 						element->support_descriptor_count,

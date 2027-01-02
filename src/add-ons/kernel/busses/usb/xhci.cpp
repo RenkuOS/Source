@@ -17,6 +17,7 @@
 #include <bus/PCI.h>
 #include <ACPI.h>
 #include "acpi.h"
+#include <drivers/pci_hotplug.h>
 #include <USB3.h>
 #include <KernelExport.h>
 
@@ -395,6 +396,34 @@ init_device_fdt(device_node* node, xhci_pci_sim_info* bus)
 //	#pragma mark -
 
 
+static void
+xhci_removed(void* cookie)
+{
+	((XHCI*)cookie)->Removed();
+}
+
+
+/*!	Has xhci->Removed() called when the controller leaves the bus. With NULL,
+	no longer.
+*/
+static status_t
+xhci_set_removal_hook(xhci_pci_sim_info* bus, XHCI* xhci)
+{
+	if (bus->pci == NULL)
+		return B_OK;
+
+	pci_hotplug_module_info* hotplug;
+	status_t status = get_module(B_PCI_HOTPLUG_MODULE_NAME,
+		(module_info**)&hotplug);
+	if (status != B_OK)
+		return status;
+	status = hotplug->set_removal_hook(bus->device,
+		xhci != NULL ? &xhci_removed : NULL, xhci);
+	put_module(B_PCI_HOTPLUG_MODULE_NAME);
+	return status;
+}
+
+
 static status_t
 init_bus(device_node* node, void** bus_cookie)
 {
@@ -422,7 +451,14 @@ init_bus(device_node* node, void** bus_cookie)
 		return B_ERROR;
 	}
 
+	if (xhci_set_removal_hook(bus, xhci) != B_OK) {
+		// it is gone again
+		delete xhci;
+		return B_ERROR;
+	}
+
 	if (xhci->Start() != B_OK) {
+		xhci_set_removal_hook(bus, NULL);
 		delete xhci;
 		return B_ERROR;
 	}
@@ -438,6 +474,14 @@ uninit_bus(void* bus_cookie)
 {
 	CALLED();
 	XHCI* xhci = (XHCI*)bus_cookie;
+
+	driver_module_info* driver;
+	xhci_pci_sim_info* bus;
+	device_node* parent = gDeviceManager->get_parent_node(xhci->Node());
+	gDeviceManager->get_driver(parent, &driver, (void**)&bus);
+	gDeviceManager->put_node(parent);
+	xhci_set_removal_hook(bus, NULL);
+
 	delete xhci;
 }
 
@@ -1133,13 +1177,17 @@ XHCI::Start()
 		return B_ERROR;
 	}
 
+	// The controller may leave the bus at any point in here. Its registers then
+	// read as all ones, which must not be used as counts or offsets.
+
 	// read port count from capability register
 	uint32 capabilities = ReadCapReg32(XHCI_HCSPARAMS1);
-	fPortCount = HCS_MAX_PORTS(capabilities);
-	if (fPortCount == 0) {
-		TRACE_ERROR("invalid number of ports: %u\n", fPortCount);
+	uint8 portCount = HCS_MAX_PORTS(capabilities);
+	if (portCount == 0 || portCount > XHCI_MAX_PORTS) {
+		TRACE_ERROR("invalid number of ports: %u\n", portCount);
 		return B_ERROR;
 	}
+	fPortCount = portCount;
 
 	fSlotCount = HCS_MAX_SLOTS(capabilities);
 	if (fSlotCount > XHCI_MAX_DEVICES)
@@ -1149,11 +1197,15 @@ XHCI::Start()
 	// find out which protocol is used for each port
 	uint8 portFound = 0;
 	uint32 cparams = ReadCapReg32(XHCI_HCCPARAMS);
+	if (cparams == 0xffffffff)
+		return B_ERROR;
 	uint32 eec = 0xffffffff;
 	uint32 eecp = HCS0_XECP(cparams) << 2;
 	for (; eecp != 0 && XECP_NEXT(eec) && portFound < fPortCount;
 		eecp += XECP_NEXT(eec) << 2) {
 		eec = ReadCapReg32(eecp);
+		if (eec == 0xffffffff)
+			return B_ERROR;
 		if (XECP_ID(eec) != XHCI_SUPPORTED_PROTOCOLS_CAPID)
 			continue;
 		if (XHCI_SUPPORTED_PROTOCOLS_0_MAJOR(eec) > 3)
@@ -1164,6 +1216,8 @@ XHCI::Start()
 		if (offset == 0 || count == 0)
 			continue;
 		offset--;
+		if (offset + count > XHCI_MAX_PORTS)
+			continue;
 		for (uint32 i = offset; i < offset + count; i++) {
 			if (XHCI_SUPPORTED_PROTOCOLS_0_MAJOR(eec) == 0x3)
 				fPortSpeeds[i] = USB_SPEED_SUPERSPEED;
@@ -1177,10 +1231,10 @@ XHCI::Start()
 	}
 
 	uint32 params2 = ReadCapReg32(XHCI_HCSPARAMS2);
-	fScratchpadCount = HCS_MAX_SC_BUFFERS(params2);
-	if (fScratchpadCount > XHCI_MAX_SCRATCHPADS) {
+	uint32 scratchpadCount = HCS_MAX_SC_BUFFERS(params2);
+	if (scratchpadCount > XHCI_MAX_SCRATCHPADS) {
 		TRACE_ERROR("invalid number of scratchpads: %" B_PRIu32 "\n",
-			fScratchpadCount);
+			scratchpadCount);
 		return B_ERROR;
 	}
 
@@ -1203,6 +1257,8 @@ XHCI::Start()
 	memset(fDcba, 0, sizeof(*fDcba));
 	memset(fScratchpadArea, 0, sizeof(fScratchpadArea));
 	memset(fScratchpad, 0, sizeof(fScratchpad));
+	fScratchpadCount = scratchpadCount;
+		// the destructor deletes this many areas
 
 	// setting the first address to the scratchpad array address
 	fDcba->baseAddress[0] = dmaAddress
@@ -3370,13 +3426,30 @@ XHCI::_ControllerGone()
 	if (ReadOpReg(XHCI_STS) != 0xffffffff)
 		return false;
 
+	_SetControllerGone();
+	return true;
+}
+
+
+void
+XHCI::_SetControllerGone()
+{
 	for (uint8 i = 0; i < fPortCount; i++)
 		fPortGoneChange[i] = true;
-	if (atomic_get_and_set(&fGone, 1) == 0) {
-		TRACE_ALWAYS("controller is gone (registers read all ones), removing "
-			"its devices\n");
-	}
-	return true;
+	if (atomic_get_and_set(&fGone, 1) == 0)
+		TRACE_ALWAYS("controller is gone, removing its devices\n");
+}
+
+
+/*!	The controller has left the bus, and the driver is about to be
+	uninitialized. Called without the device manager's lock.
+*/
+void
+XHCI::Removed()
+{
+	_SetControllerGone();
+	fStack->RemoveBusManager(this);
+	fRootHub = NULL;
 }
 
 
@@ -4732,9 +4805,15 @@ XHCI::FinishTransfers()
 }
 
 
+// Once the controller is gone, another one may have its addresses: leave them
+// alone. Reading gives what a missing device gives.
+
+
 inline void
 XHCI::WriteOpReg(uint32 reg, uint32 value)
 {
+	if (atomic_get(&fGone) != 0)
+		return;
 	*(volatile uint32 *)(fRegisters + fOperationalRegisterOffset + reg) = value;
 }
 
@@ -4742,6 +4821,8 @@ XHCI::WriteOpReg(uint32 reg, uint32 value)
 inline uint32
 XHCI::ReadOpReg(uint32 reg)
 {
+	if (atomic_get(&fGone) != 0)
+		return 0xffffffff;
 	return *(volatile uint32 *)(fRegisters + fOperationalRegisterOffset + reg);
 }
 
@@ -4753,6 +4834,10 @@ XHCI::WaitOpBits(uint32 reg, uint32 mask, uint32 expected, bigtime_t timeout)
 	bool reported = false;
 	uint32 value = ReadOpReg(reg);
 	while ((value & mask) != expected) {
+		if (value == 0xffffffff) {
+			TRACE_ERROR("no answer waiting on reg 0x%" B_PRIX32 "\n", reg);
+			return B_ERROR;
+		}
 		snooze(1000);
 		value = ReadOpReg(reg);
 		bigtime_t waited = system_time() - start;
@@ -4789,6 +4874,8 @@ XHCI::WriteCapReg32(uint32 reg, uint32 value)
 inline uint32
 XHCI::ReadRunReg32(uint32 reg)
 {
+	if (atomic_get(&fGone) != 0)
+		return 0xffffffff;
 	return *(volatile uint32 *)(fRegisters + fRuntimeRegisterOffset + reg);
 }
 
@@ -4796,6 +4883,8 @@ XHCI::ReadRunReg32(uint32 reg)
 inline void
 XHCI::WriteRunReg32(uint32 reg, uint32 value)
 {
+	if (atomic_get(&fGone) != 0)
+		return;
 	*(volatile uint32 *)(fRegisters + fRuntimeRegisterOffset + reg) = value;
 }
 
@@ -4810,6 +4899,8 @@ XHCI::ReadDoorReg32(uint32 reg)
 inline void
 XHCI::WriteDoorReg32(uint32 reg, uint32 value)
 {
+	if (atomic_get(&fGone) != 0)
+		return;
 	*(volatile uint32 *)(fRegisters + fDoorbellRegisterOffset + reg) = value;
 }
 

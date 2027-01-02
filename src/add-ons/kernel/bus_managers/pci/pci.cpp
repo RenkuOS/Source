@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <KernelExport.h>
+#include <kdevice_manager.h>
 #include <util/kernel_cpp.h>
 #include <util/AutoLock.h>
 
@@ -254,6 +255,9 @@ pci_reserve_device(uchar virtualBus, uchar device, uchar function,
 	};
 	device_node *node, *legacy;
 
+	// the device must not leave between its reservation and the note of it
+	RecursiveLocker locker(device_manager_get_lock());
+
 	status = B_DEVICE_NOT_FOUND;
 	device_node *root_pci_node = gPCI->_GetDomainData(domain)->root_node;
 
@@ -278,6 +282,14 @@ pci_reserve_device(uchar virtualBus, uchar device, uchar function,
 
 	gDeviceManager->put_node(node);
 
+	{
+		PCIDev* dev = gPCI->FindDevice(domain, bus, device, function);
+		if (dev != NULL) {
+			atomic_set(&dev->reserved, 1);
+			if (dev->info.class_base == PCI_network)
+				pci_note_reserving_driver(driverName);
+		}
+	}
 	return B_OK;
 
 err3:
@@ -333,6 +345,9 @@ pci_unreserve_device(uchar virtualBus, uchar device, uchar function,
 	};
 	device_node *pci, *node, *legacy, *drv;
 
+	// the next device must not take its place in between
+	RecursiveLocker locker(device_manager_get_lock());
+
 	status = B_DEVICE_NOT_FOUND;
 
 	pci = gPCI->_GetDomainData(domain)->root_node;
@@ -362,6 +377,12 @@ pci_unreserve_device(uchar virtualBus, uchar device, uchar function,
 	// we'll get EBUSY here anyway...
 
 	gDeviceManager->put_node(node);
+
+	{
+		PCIDev* dev = gPCI->FindDevice(domain, bus, device, function);
+		if (dev != NULL)
+			atomic_set(&dev->reserved, 0);
+	}
 	return B_OK;
 
 err3:
@@ -369,6 +390,10 @@ err3:
 err2:
 	gDeviceManager->put_node(node);
 err1:
+	// the reservation of a device that went away left with its node
+	if (pci_unreserve_removed_device(virtualBus, device, function) == B_OK)
+		return B_OK;
+
 	TRACE(("pci_unreserve_device for driver %s failed: %s\n", driverName,
 		strerror(status)));
 	return status;
@@ -875,7 +900,7 @@ PCI::_GetDomainData(uint8 domain)
 }
 
 
-inline int
+int
 PCI::_NumFunctions(uint8 domain, uint8 bus, uint8 device)
 {
 	uint8 type = ReadConfig(domain, bus, device,
@@ -905,11 +930,13 @@ PCI::_GetNthInfo(PCIBus *bus, long *currentIndex, long wantIndex,
 	// maps tree structure to linear indexed view
 	PCIDev *dev = bus->child;
 	while (dev) {
-		if (*currentIndex == wantIndex) {
-			*outInfo = dev->info;
-			return B_OK;
+		if (!dev->no_address) {
+			if (*currentIndex == wantIndex) {
+				*outInfo = dev->info;
+				return B_OK;
+			}
+			*currentIndex += 1;
 		}
-		*currentIndex += 1;
 		if (dev->child && B_OK == _GetNthInfo(dev->child, currentIndex,
 				wantIndex, outInfo))
 			return B_OK;
@@ -1572,7 +1599,7 @@ PCI::ClearDeviceStatus(PCIBus *bus, bool dumpStatus)
 }
 
 
-static bool
+bool
 bridge_memory_window_empty(const PCIDev* dev)
 {
 	uint32 base = (uint32)(dev->info.u.h1.memory_base & 0xfff0) << 16;
@@ -1581,7 +1608,7 @@ bridge_memory_window_empty(const PCIDev* dev)
 }
 
 
-static bool
+bool
 bridge_prefetchable_memory_window_empty(const PCIDev* dev)
 {
 	uint64 base = (((uint64)dev->info.u.h1.prefetchable_memory_base
@@ -1594,7 +1621,7 @@ bridge_prefetchable_memory_window_empty(const PCIDev* dev)
 }
 
 
-static bool
+bool
 bridge_io_window_empty(const PCIDev* dev)
 {
 	uint32 base = (((uint32)(dev->info.u.h1.io_base & 0xf0)) << 8)
@@ -1670,8 +1697,12 @@ PCI::_ReserveBARs(PCIBus *bus)
 			// a zeroed window is not both reserved here and replaced later.
 			if (!bridge_io_window_empty(dev)) {
 				pci_resource_range range = {};
-				if (dev->parent->io_window.ReserveResource(ioBase, ioSize, range) == B_OK)
+				if (dev->parent->io_window.ReserveResource(ioBase, ioSize, range)
+						== B_OK) {
 					dev->child->io_window.FreeResource(range);
+					dev->window[2] = range;
+						// given back when a hot plug port loses the bridge
+				}
 			}
 
 			uint32 memBase = (((uint32)(dev->info.u.h1.memory_base & 0xfff0)) << 16);
@@ -1682,6 +1713,7 @@ PCI::_ReserveBARs(PCIBus *bus)
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
 						memBase, memSize, range) == B_OK) {
+					dev->window[0] = range;
 					range.address_type &= ~PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
 				}
@@ -1699,6 +1731,7 @@ PCI::_ReserveBARs(PCIBus *bus)
 				pci_resource_range range = {};
 				if (dev->parent->memory_window.ReserveResource(
 						prefetchBase, prefetchSize, range) == B_OK) {
+					dev->window[1] = range;
 					range.address_type |= PCI_address_prefetchable;
 					dev->child->memory_window.FreeResource(range);
 				}
@@ -1958,6 +1991,7 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 			(memoryRange.pci_address >> 16) & 0xfff0);
 		WriteConfig(dev, PCI_memory_limit, 2, (end >> 16) & 0xfff0);
 		dev->child->memory_window.FreeResource(memoryRange);
+		dev->window[0] = memoryRange;
 		dprintf("PCI: assigned memory window 0x%" B_PRIx64 "-0x%" B_PRIx64
 			" to bridge %02x:%02x.%u\n", memoryRange.pci_address, end,
 			dev->bus, dev->device, dev->function);
@@ -1982,6 +2016,7 @@ PCI::_AssignBridgeWindows(PCIDev *dev)
 			&& ReadConfig(dev, PCI_io_limit_upper16, 2) == limitUpperValue) {
 			ioWindowAssigned = true;
 			dev->child->io_window.FreeResource(ioRange);
+			dev->window[2] = ioRange;
 			dprintf("PCI: assigned I/O window 0x%" B_PRIx64 "-0x%" B_PRIx64
 				" to bridge %02x:%02x.%u\n", ioRange.pci_address, end,
 				dev->bus, dev->device, dev->function);
@@ -2592,6 +2627,10 @@ PCI::ReadConfig(uint8 domain, uint8 bus, uint8 device, uint8 function,
 uint32
 PCI::ReadConfig(PCIDev *device, uint16 offset, uint8 size)
 {
+	// another device may be in its place already
+	if (device->removed)
+		return 0xffffffff;
+
 	uint32 value;
 	if (ReadConfig(device->domain, device->bus, device->device,
 			device->function, offset, size, &value) != B_OK)
@@ -2648,6 +2687,9 @@ PCI::WriteConfig(uint8 domain, uint8 bus, uint8 device, uint8 function,
 status_t
 PCI::WriteConfig(PCIDev *device, uint16 offset, uint8 size, uint32 value)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return WriteConfig(device->domain, device->bus, device->device,
 		device->function, offset, size, value);
 }
@@ -2713,6 +2755,9 @@ PCI::FindCapability(uint8 domain, uint8 bus, uint8 device, uint8 function,
 status_t
 PCI::FindCapability(PCIDev *device, uint8 capID, uint8 *offset)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return FindCapability(device->domain, device->bus, device->device,
 		device->function, capID, offset);
 }
@@ -2758,6 +2803,9 @@ PCI::FindExtendedCapability(uint8 domain, uint8 bus, uint8 device,
 status_t
 PCI::FindExtendedCapability(PCIDev *device, uint16 capID, uint16 *offset)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return FindExtendedCapability(device->domain, device->bus, device->device,
 		device->function, capID, offset);
 }
@@ -2812,6 +2860,9 @@ PCI::FindHTCapability(uint8 domain, uint8 bus, uint8 device,
 status_t
 PCI::FindHTCapability(PCIDev *device, uint16 capID, uint8 *offset)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return FindHTCapability(device->domain, device->bus, device->device,
 		device->function, capID, offset);
 }
@@ -2823,7 +2874,11 @@ PCI::FindDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
 	if (domain >= fDomainCount)
 		return NULL;
 
-	return _FindDevice(fDomainData[domain].bus, domain, bus, device, function);
+	PCIDev* found = _FindDevice(fDomainData[domain].bus, domain, bus, device,
+		function);
+	if (found == NULL)
+		found = _FindOrphanDevice(domain, bus, device, function);
+	return found;
 }
 
 
@@ -3577,7 +3632,8 @@ PCI::_UnconfigureMSIX(PCIDev *device)
 		info->control_value);
 
 	msi_free_vectors(info->configured_count, info->start_vector);
-	for (uint8 index = 0; index < info->configured_count; index++) {
+	for (uint8 index = 0; !device->removed && index < info->configured_count;
+			index++) {
 		volatile uint32 *entry = (uint32*)(info->table_address + 16 * index);
 		if ((*(entry + 3) & PCI_msix_vctrl_mask) == 0)
 			*(entry + 3) |= PCI_msix_vctrl_mask;
@@ -3667,16 +3723,15 @@ PCIResourceWindow::FreeResource(pci_resource_range resource)
 			break;
 	}
 
-	fResources.Insert(resource, i);
+	if (fResources.Insert(resource, i) != B_OK)
+		return;
 
 	// Try to merge the resource we just added with the
 	// previous and next resource, if possible.
-	if (i != 0) {
-		_MergeResourcesAt(i - 1, i);
-		i--;
-	}
 	if (i != fResources.Count() - 1)
 		_MergeResourcesAt(i, i + 1);
+	if (i != 0)
+		_MergeResourcesAt(i - 1, i);
 }
 
 

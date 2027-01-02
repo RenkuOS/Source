@@ -554,16 +554,7 @@ get_nth_roothub(uint32 index, usb_device *rootHub)
 	if (!rootHub)
 		return B_BAD_VALUE;
 
-	BusManager *busManager = gUSBStack->BusManagerAt(index);
-	if (!busManager)
-		return B_ENTRY_NOT_FOUND;
-
-	Hub *hub = busManager->GetRootHub();
-	if (!hub)
-		return B_NO_INIT;
-
-	*rootHub = hub->USBID();
-	return B_OK;
+	return gUSBStack->GetRootHubID(index, rootHub);
 }
 
 

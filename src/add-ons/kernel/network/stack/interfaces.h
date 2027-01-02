@@ -167,6 +167,14 @@ public:
 	inline	void				SetBusy(bool busy) { atomic_set(&fBusy, busy ? 1 : 0); }
 	inline	bool				IsBusy() const { return atomic_get((int32*)&fBusy) == 1 ; }
 
+	// Returns true only for the first caller.
+	inline	bool				MarkRemoved()
+									{ return atomic_or(&fRemoved, 1) == 0; }
+	inline	bool				IsRemoved() const
+								{ return atomic_get((int32*)&fRemoved) != 0; }
+	inline	bool				IsAvailable() const
+									{ return !IsBusy() && !IsRemoved(); }
+
 #if ENABLE_DEBUGGER_COMMANDS
 			void				Dump() const;
 #endif
@@ -182,6 +190,7 @@ private:
 private:
 			recursive_lock		fLock;
 			int32				fBusy;
+			int32				fRemoved;
 			net_device_interface* fDeviceInterface;
 			AddressList			fAddresses;
 			DatalinkTable		fDatalinkTable;

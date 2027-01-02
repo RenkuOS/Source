@@ -421,7 +421,7 @@ rge_attach(struct device *parent, struct device *self, void *aux)
 #endif
 
 #ifdef __FreeBSD_version
-	if_initname(ifp, device_get_name(dev), 0);
+	if_initname(ifp, device_get_name(dev), device_get_unit(dev));
 	return 0;
 
 fail:

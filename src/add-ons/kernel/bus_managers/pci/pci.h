@@ -29,6 +29,8 @@ public:
 	status_t		AllocateResource(uint64 size, uint64 alignment, pci_resource_range& out, uint8 flags);
 	void			FreeResource(pci_resource_range resource);
 	status_t		ReserveResource(uint64 start, uint64 size, pci_resource_range& out);
+	bool			IsEmpty() const { return fResources.Count() == 0; }
+	void			MakeEmpty() { fResources.MakeEmpty(); }
 
 private:
 	void			_MergeResourcesAt(int lower, int upper);
@@ -63,6 +65,47 @@ struct PCIDev {
 	ht_mapping_info		ht_mapping;
 
 	pci_resource_range	bar[6];
+	pci_resource_range	window[3];
+		// bridge windows, as they were taken from the parent bus:
+		// memory, prefetchable, I/O
+	uint64				window_size[3];
+
+	bool				no_address;
+		// hot plugged, and there was no room for its memory: its registers
+		// are nowhere, drivers must not get it
+
+	// for hot plug ports, protected by the hot plug lock
+	bool				windows_known;
+		// the bus behind it has all windows that the port decodes
+	bigtime_t			retry_interval;
+	bigtime_t			retry_time;
+		// what is behind it could not be used: leave it alone until then
+	uint8				firmware_restarts;
+	bigtime_t			firmware_restart_time;
+		// how often it was set up again since the last unplug that was not
+		// shortly after that, or in the last minutes, and when last
+		// (kNoFirmwareRestart: it cannot be)
+	bigtime_t			bus_reset_time;
+		// when the bus behind it was reset for that, until it is set up again
+
+	// protected by the device manager's lock
+	bool				removed;
+		// it has left the bus
+	void				(*removal_hook)(void* cookie);
+	void*				removal_cookie;
+	bool				has_users;
+		// a driver uses it through its device node
+	bool				left_alone;
+		// its driver was told that it is gone, and does not touch it anymore
+	int32				reserved;
+		// a legacy driver reserved it, and uses it until it lets go of it;
+		// atomic, as it is also cleared without the lock
+
+	// protected by the hot plug lock
+	PCIDev*				held;
+		// for hot plug ports: devices that went away, but whose addresses a
+		// driver still uses, linked through next_held
+	PCIDev*				next_held;
 
 	// config space saved by PCI::SaveState() for a suspend to RAM
 	uint32				saved_header[16];
@@ -96,6 +139,8 @@ struct domain_data {
 	void *				controller_cookie;
 	device_node *		root_node;
 	PCIBus *			bus;
+	int32				hotplug_ready = 0;
+		// all devices are registered, the hot plug watcher may look at it
 
 	// All the rest is set in PCI::InitDomainData
 	int					max_bus_devices;
@@ -162,6 +207,8 @@ public:
 
 			PCIDev *		FindDevice(uint8 domain, uint8 bus, uint8 device,
 								uint8 function);
+			PCIDev *		FindReservedOrphan(uint8 domain, uint8 bus,
+								uint8 device, uint8 function);
 
 			void			ClearDeviceStatus(PCIBus *bus, bool dumpStatus);
 
@@ -190,7 +237,56 @@ public:
 			status_t		SaveState(PCIBus *bus);
 			void			RestoreState(PCIBus *bus);
 
+			status_t		RescanHotplug(uint32* added, uint32* removed,
+								bool retryAll);
+			void			StartHotplugWatch(domain_data* domainData);
+			status_t		SuspendHotplugWatch();
+			void			ResumeHotplugWatch();
+
 private:
+	static	status_t		_HotplugWatchThread(void* data);
+			void			_HotplugWatch();
+			void			_HotplugCheck(PCIBus* bus, bool& populated,
+								bool& changed);
+			bool			_HasHotplugPort(PCIBus* bus);
+			PCIDev*			_FindOrphanDevice(uint8 domain, uint8 bus,
+								uint8 device, uint8 function,
+								bool reserved = false);
+			bool			_IsHotplugPort(PCIDev* dev, uint8* capability);
+			bool			_IsPortLinkUp(PCIDev* dev, uint8 capability);
+			bool			_IsSlotPowerOff(PCIDev* dev, uint8 capability);
+			bool			_IsPortOccupied(PCIDev* dev, uint8 capability);
+			void			_PowerOnSlot(PCIDev* dev, uint8 capability);
+			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
+								uint8& last, uint8 limit, int depth = 0);
+			void			_HotplugReadBridges(uint8 domain, uint8 bus,
+								uint8 limit, uint32& state, int depth = 0);
+			bool			_HotplugWaitForFirmware(uint8 domain, uint8 bus,
+								bigtime_t resetTime);
+			bool			_HotplugIsBridgeUnchanged(PCIDev* dev);
+			bool			_HotplugWasReconfigured(PCIBus* bus);
+			void			_HotplugDiscoverBus(PCIBus* bus);
+			int32			_HotplugLayOut(PCIBus* bus, bool smallestWindows);
+			void			_HotplugSizeBus(PCIBus* bus, bool smallestWindows,
+								struct bus_needs& needs);
+			void			_HotplugAssignBus(PCIBus* bus,
+								bool smallestWindows);
+			void			_HotplugInitWindows(PCIDev* port);
+			status_t		_HotplugAdd(PCIDev* port, uint8 capability,
+								struct pci_hotplug_changes& changes);
+			void			_HotplugReleaseDevice(PCIBus* bus, PCIDev* dev);
+			void			_HotplugRelease(PCIBus* bus);
+			void			_HotplugReleaseHeld(PCIDev* port);
+			void			_HotplugRemove(PCIDev* port,
+								struct pci_hotplug_changes& changes);
+			bool			_HotplugStopDevices(uint8 domain, uint8 bus,
+								uint8 limit, int32& count, int depth = 0);
+			void			_HotplugRestart(PCIDev* port,
+								struct pci_hotplug_changes& changes);
+			void			_HotplugScan(PCIBus* bus, bool retryAll,
+								uint32& added, uint32& removed,
+								struct pci_hotplug_changes& changes);
+
 			void			_EnumerateBus(uint8 domain, uint8 bus,
 								uint8 *subordinateBus = NULL, uint8 depth = 0,
 								uint8 maxBus = 0xff);
@@ -270,6 +366,45 @@ private:
 };
 
 extern PCI *gPCI;
+
+/*!	What a hot plug rescan changed, for what has to follow outside of the
+	hot plug lock: the legacy drivers that held a device that went away, and
+	whether network devices came.
+*/
+struct pci_hotplug_changes {
+	enum { MAX_LEGACY_DRIVERS = 8, MAX_NETWORK_DEVICES = 8 };
+
+	char	legacy_drivers[MAX_LEGACY_DRIVERS][B_OS_NAME_LENGTH];
+	int32	legacy_driver_count;
+	bool	network_added;
+	PCIDev*	network_devices[MAX_NETWORK_DEVICES];
+	int32	network_device_count;
+
+	pci_hotplug_changes()
+		:
+		legacy_driver_count(0),
+		network_added(false),
+		network_device_count(0)
+	{
+	}
+
+	void AddLegacyDriver(const char* name);
+};
+
+void pci_note_reserving_driver(const char* name);
+status_t pci_unreserve_removed_device(uint8 virtualBus, uint8 device,
+	uint8 function);
+bool pci_device_claimed(PCIDev* device);
+
+bool bridge_memory_window_empty(const PCIDev* dev);
+bool bridge_prefetchable_memory_window_empty(const PCIDev* dev);
+bool bridge_io_window_empty(const PCIDev* dev);
+
+void pci_register_devices(device_node* root, PCIBus* bus);
+status_t pci_device_set_removal_hook(pci_device* device,
+	void (*hook)(void* cookie), void* cookie);
+void pci_unregister_devices(device_node* root, PCIBus* bus,
+	pci_hotplug_changes* changes = NULL);
 
 
 

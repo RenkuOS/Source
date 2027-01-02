@@ -16,6 +16,7 @@ extern "C" {
 status_t legacy_driver_add(const char* path);
 status_t legacy_driver_publish(const char* path, device_hooks* hooks);
 status_t legacy_driver_rescan(const char* driverName);
+status_t legacy_driver_probe_hardware(const char* subPath);
 status_t legacy_driver_probe(const char* path);
 status_t legacy_driver_init(void);
 

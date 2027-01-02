@@ -15,6 +15,7 @@
 #include <KernelExport.h>
 #include <drivers/PCI.h>
 
+#include <lock.h>
 #include <util/list.h>
 
 #include <compat/sys/kernel.h>
@@ -39,6 +40,11 @@ struct root_device_softc {
 	bool			is_msix;
 
 	struct freebsd_usb_device* usb_dev;
+
+	bool			gone;
+		// the hardware went away (PCI hot plug)
+	void*			removed_device;
+		// what the PCI bus manager knows it as since then, or NULL
 };
 
 enum {
@@ -47,12 +53,15 @@ enum {
 	DEVICE_NON_BLOCK	= 1 << 2,
 	DEVICE_DESC_ALLOCED	= 1 << 3,
 	DEVICE_ATTACHED		= 1 << 4,
-	DEVICE_SOFTC_SET	= 1 << 5  // Set through device_set_softc().
+	DEVICE_SOFTC_SET	= 1 << 5,  // Set through device_set_softc().
+	DEVICE_GONE			= 1 << 6
+		// on an interface whose hardware went away (PCI hot plug)
 };
 
 
 extern struct net_buffer_module_info *gBufferModule;
 extern pci_module_info *gPci;
+extern mutex gHotplugLock;
 
 
 static inline void
@@ -82,6 +91,8 @@ void uninit_callout(void);
 
 status_t init_pci();
 void uninit_pci();
+void* get_removed_pci_device(const pci_info* info);
+void release_removed_pci_device(void* removedDevice);
 
 void uninit_usb() __attribute__((weak));
 void uninit_sdio() __attribute__((weak));
@@ -90,6 +101,9 @@ void report_probed_device(int bus, void* compat_device, driver_t* driver,
 	void (*prepare_attach)(void*, device_t), void (*free_compat_device)(void*));
 status_t init_root_device(device_t *_root, int bus_type);
 device_t find_root_device(int unit);
+device_t next_root_device(device_t previous);
+void remove_from_device_name_list(struct ifnet* ifp);
+void _fbsd_device_freed(struct ifnet* ifp);
 pci_info* get_device_pci_info(device_t dev);
 
 device_method_signature_t resolve_device_method(driver_t *driver, int id);

@@ -512,7 +512,8 @@ InterfaceAddress::_Init(net_interface* netInterface, net_domain* netDomain)
 Interface::Interface(const char* interfaceName,
 	net_device_interface* deviceInterface)
 	:
-	fBusy(false)
+	fBusy(false),
+	fRemoved(0)
 {
 	TRACE("Interface %p: new \"%s\", device interface %p\n", this,
 		interfaceName, deviceInterface);
@@ -1491,6 +1492,11 @@ add_interface(const char* name, net_domain_private* domain,
 	if (find_interface(name) != NULL)
 		return B_NAME_IN_USE;
 
+	// The device may have gone away since the caller looked it up. If it goes
+	// from here on, interface_removed_device_interface() finds the interface.
+	if (is_device_interface_removed(deviceInterface))
+		return B_DEVICE_NOT_FOUND;
+
 	Interface* interface
 		= new(std::nothrow) Interface(name, deviceInterface);
 	if (interface == NULL)
@@ -1506,7 +1512,8 @@ add_interface(const char* name, net_domain_private* domain,
 	status_t status = add_interface_address(interface, domain, request);
 	if (status == B_OK)
 		notify_interface_added(interface);
-	else {
+	else if (interface->MarkRemoved()) {
+		// (if its device went away, remove_interface() does this)
 		locker.Lock();
 		sInterfaces.Remove(interface);
 		locker.Unlock();
@@ -1520,10 +1527,18 @@ add_interface(const char* name, net_domain_private* domain,
 
 
 /*!	Removes the interface from the list, and puts the stack's reference to it.
+
+	When a device goes away, its reader thread removes the interface, and
+	net_server does the same once the entry of the device is gone. Only the
+	first one may do it. The other one must not wait for that: the first one
+	may be waiting for the reader thread to end.
 */
 void
 remove_interface(Interface* interface)
 {
+	if (!interface->MarkRemoved())
+		return;
+
 	interface->SetDown();
 	interface->RemoveAddresses();
 
@@ -1538,16 +1553,24 @@ remove_interface(Interface* interface)
 
 
 /*!	This is called whenever a device interface is being removed. We will get
-	the corresponding Interface, and remove it.
+	the interfaces that use it, and remove them. They are not looked up by
+	name: a replacement of the device can have the same one.
 */
 void
 interface_removed_device_interface(net_device_interface* deviceInterface)
 {
 	RecursiveLocker locker(sLock);
 
-	Interface* interface = find_interface(deviceInterface->device->name);
-	if (interface != NULL)
+	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
+	while (Interface* interface = iterator.Next()) {
+		if (interface->DeviceInterface() != deviceInterface
+			|| interface->IsRemoved())
+			continue;
+
+		// the list may look different afterwards
 		remove_interface(interface);
+		iterator = sInterfaces.GetIterator();
+	}
 }
 
 
@@ -1565,6 +1588,10 @@ add_interface_address(Interface* interface, net_domain_private* domain,
 		return B_BAD_VALUE;
 
 	RecursiveLocker locker(interface->Lock());
+
+	// its addresses are being removed, or already are
+	if (interface->IsRemoved())
+		return B_DEVICE_NOT_FOUND;
 
 	InterfaceAddress* address
 		= new(std::nothrow) InterfaceAddress(interface, domain);
@@ -1693,7 +1720,7 @@ get_interface(net_domain* domain, uint32 index)
 		interface = sInterfaces.First();
 	else
 		interface = find_interface(index);
-	if (interface == NULL || interface->IsBusy())
+	if (interface == NULL || !interface->IsAvailable())
 		return NULL;
 
 	// We must unlock before invoking CreateDomainDatalinkIfNeeded, because
@@ -1715,7 +1742,7 @@ get_interface(net_domain* domain, const char* name)
 	RecursiveLocker locker(sLock);
 
 	Interface* interface = find_interface(name);
-	if (interface == NULL || interface->IsBusy())
+	if (interface == NULL || !interface->IsAvailable())
 		return NULL;
 
 	// See comment in get_interface.
@@ -1737,7 +1764,7 @@ get_interface_for_device(net_domain* domain, uint32 index)
 	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
 	while (Interface* interface = iterator.Next()) {
 		if (interface->device->index == index) {
-			if (interface->IsBusy())
+			if (!interface->IsAvailable())
 				return NULL;
 
 			// See comment in get_interface.
@@ -1768,7 +1795,7 @@ get_interface_for_link(net_domain* domain, const sockaddr* _linkAddress)
 
 	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
 	while (Interface* interface = iterator.Next()) {
-		if (interface->IsBusy())
+		if (!interface->IsAvailable())
 			continue;
 		// Test if the hardware address matches, or if the given interface
 		// matches, or if at least the index matches.
@@ -1779,7 +1806,7 @@ get_interface_for_link(net_domain* domain, const sockaddr* _linkAddress)
 				&& !strcmp(interface->name, (const char*)linkAddress.sdl_data))
 			|| (linkAddress.sdl_nlen == 0 && linkAddress.sdl_alen == 0
 				&& linkAddress.sdl_index == interface->index)) {
-			if (interface->IsBusy())
+			if (!interface->IsAvailable())
 				return NULL;
 
 			// See comment in get_interface.
@@ -1822,7 +1849,7 @@ get_interface_address_for_destination(net_domain* domain,
 
 	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
 	while (Interface* interface = iterator.Next()) {
-		if (interface->IsBusy())
+		if (!interface->IsAvailable())
 			continue;
 
 		InterfaceAddress* address
@@ -1852,7 +1879,7 @@ get_interface_address_for_link(net_domain* domain, const sockaddr* address,
 
 	InterfaceList::Iterator iterator = sInterfaces.GetIterator();
 	while (Interface* interface = iterator.Next()) {
-		if (interface->IsBusy())
+		if (!interface->IsAvailable())
 			continue;
 		// Test if the hardware address matches, or if the given interface
 		// matches, or if at least the index matches.
@@ -2011,4 +2038,3 @@ uninit_interfaces()
 	mutex_destroy(&sHashLock);
 	return B_OK;
 }
-

@@ -705,8 +705,11 @@ get_next_child_node(device_node* parent, const device_attr* attributes,
 	while (iterator.HasNext()) {
 		device_node* node = iterator.Next();
 
-		if (!node->IsRegistered())
+		// ignore nodes that are pending to be removed
+		if (!node->IsRegistered()
+			|| (node->Flags() & NODE_FLAG_DEVICE_REMOVED) != 0) {
 			continue;
+		}
 
 		if (!node->CompareTo(attributes)) {
 			if (last != NULL)

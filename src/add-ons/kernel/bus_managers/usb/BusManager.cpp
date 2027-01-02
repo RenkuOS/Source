@@ -15,6 +15,7 @@ BusManager::BusManager(Stack *stack, device_node* node)
 		fStack(stack),
 		fRootHub(NULL),
 		fStackIndex((uint32)-1),
+		fRemoved(false),
 		fNode(node),
 		fDMAHighAddress(0)
 {
