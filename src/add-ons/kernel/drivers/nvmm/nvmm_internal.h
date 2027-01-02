@@ -74,8 +74,10 @@ struct nvmm_cpu {
 
 struct nvmm_hmapping {
 	bool present;
+	bool attached;
 	uintptr_t hva;
 	size_t size;
+	voff_t cache_offset;
 	os_vmobj_t *vmobj;
 };
 
