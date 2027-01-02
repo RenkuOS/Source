@@ -20,7 +20,8 @@ WriteCoreFileJob::WriteCoreFileJob(Team* team,
 	fKey(&path, JOB_TYPE_WRITE_CORE_FILE),
 	fTeam(team),
 	fDebuggerInterface(interface),
-	fTargetPath(path)
+	fTargetPath(path),
+	fResult(B_OK)
 {
 	fDebuggerInterface->AcquireReference();
 }
@@ -28,7 +29,7 @@ WriteCoreFileJob::WriteCoreFileJob(Team* team,
 
 WriteCoreFileJob::~WriteCoreFileJob()
 {
-	fDebuggerInterface->AcquireReference();
+	fDebuggerInterface->ReleaseReference();
 }
 
 
@@ -43,13 +44,11 @@ status_t
 WriteCoreFileJob::Do()
 {
 	BPath path(&fTargetPath);
-	status_t error = path.InitCheck();
-	if (error != B_OK)
-		return error;
-
-	error = fDebuggerInterface->WriteCoreFile(path.Path());
-	if (error != B_OK)
-		return error;
+	fResult = path.InitCheck();
+	if (fResult == B_OK)
+		fResult = fDebuggerInterface->WriteCoreFile(path.Path());
+	if (fResult != B_OK)
+		return fResult;
 
 	AutoLocker< ::Team> teamLocker(fTeam);
 	fTeam->NotifyCoreFileChanged(path.Path());

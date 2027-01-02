@@ -15,6 +15,7 @@
 #include <Entry.h>
 #include <InterfaceDefs.h>
 #include <Message.h>
+#include <Path.h>
 #include <StringList.h>
 
 #include <AutoDeleter.h>
@@ -1442,7 +1443,12 @@ void
 TeamDebugger::JobFailed(Job* job)
 {
 	TRACE_JOBS("TeamDebugger::JobFailed(%p)\n", job);
-	// TODO: notify user
+	// TODO: notify user of the others, too
+	if (WriteCoreFileJob* writeJob = dynamic_cast<WriteCoreFileJob*>(job)) {
+		BPath path(&writeJob->TargetPath());
+		_NotifyUser("Write Core File", "Failed to write core file \"%s\": %s",
+			path.Path(), strerror(writeJob->Result()));
+	}
 	_ResetUserBackgroundStatusIfNeeded();
 }
 
@@ -2346,7 +2352,7 @@ TeamDebugger::_HandleWriteCoreFile(const entry_ref& targetPath)
 {
 	status_t result = fWorker->ScheduleJob(
 		new(std::nothrow) WriteCoreFileJob(fTeam, fDebuggerInterface,
-			targetPath));
+			targetPath), this);
 	if (result != B_OK) {
 		_NotifyUser("Write Core File", "Failed to write core file: %s",
 			strerror(result));

@@ -1,12 +1,29 @@
 # SPDX-License-Identifier: MIT
 SubDir HAIKU_TOP src tests kits debugger ;
 
-UsePrivateHeaders shared ;
+UsePrivateHeaders debug debugger shared ;
+UsePrivateHeaders [ FDirName debugger arch ] ;
+UsePrivateHeaders [ FDirName debugger debug_info ] ;
+UsePrivateHeaders [ FDirName debugger model ] ;
+UsePrivateHeaders [ FDirName debugger types ] ;
 UsePrivateHeaders [ FDirName debugger util ] ;
 UsePrivateSystemHeaders ;
+
+SubDirHdrs [ FDirName $(HAIKU_TOP) src kits debugger debug_info ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src kits debugger debugger_interface ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src kits debugger jobs ] ;
 
 SimpleTest DebuggerWorkerTwoDependenciesTest :
 	WorkerTwoDependenciesTest.cpp
 	:
 	libdebugger.so be [ TargetLibstdc++ ]
 ;
+
+# GCC 2 can't compile the headers this needs
+if $(TARGET_PACKAGING_ARCH) != x86_gcc2 {
+	SimpleTest DebuggerWriteCoreFileTest :
+		WriteCoreFileTest.cpp
+		:
+		libdebugger.so be [ TargetLibstdc++ ]
+	;
+}
