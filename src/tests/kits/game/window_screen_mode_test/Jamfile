@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits game window_screen_mode_test ;
+
+SimpleTest window_screen_mode_test
+	: window_screen_mode_test.cpp
+	: game be [ TargetLibsupc++ ]
+;
