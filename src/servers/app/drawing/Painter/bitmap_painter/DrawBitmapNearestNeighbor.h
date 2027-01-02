@@ -8,6 +8,8 @@
 #ifndef DRAW_BITMAP_NEAREST_NEIGHBOR_H
 #define DRAW_BITMAP_NEAREST_NEIGHBOR_H
 
+#include <StackOrHeapArray.h>
+
 #include "Painter.h"
 #include "ParallelRows.h"
 
@@ -56,11 +58,18 @@ struct DrawBitmapNearestNeighborCopy {
 
 		// Do not calculate more filter weights than necessary and also
 		// keep the stack based allocations reasonably sized
+		// NOTE: The rects are compared as float, since the size of
+		// destinationRect may not fit an int32, or not even be a number.
 		const BRegion& clippingRegion = *painter->ClippingRegion();
-		if (clippingRegion.Frame().IntegerWidth() + 1 < (int32)dstWidth)
+		if (!(destinationRect.Width() <= clippingRegion.Frame().Width()))
 			dstWidth = clippingRegion.Frame().IntegerWidth() + 1;
-		if (clippingRegion.Frame().IntegerHeight() + 1 < (int32)dstHeight)
+		if (!(destinationRect.Height() <= clippingRegion.Frame().Height()))
 			dstHeight = clippingRegion.Frame().IntegerHeight() + 1;
+
+		if ((int32)dstWidth <= 0 || (int32)dstHeight <= 0) {
+			// cropping to the source bitmap left nothing to draw
+			return;
+		}
 
 		// When calculating less filter weights than specified by
 		// destinationRect, we need to compensate the offset.
@@ -75,10 +84,10 @@ struct DrawBitmapNearestNeighborCopy {
 				- destinationRect.top);
 		}
 
-		// should not pose a problem with stack overflows
-		// (needs around 6Kb for 1920x1200)
-		uint16 xIndices[dstWidth];
-		uint16 yIndices[dstHeight];
+		BStackOrHeapArray<uint16, 4096> xIndices(dstWidth);
+		BStackOrHeapArray<uint16, 4096> yIndices(dstHeight);
+		if (!xIndices.IsValid() || !yIndices.IsValid())
+			return;
 
 		// Extract the cropping information for the source bitmap,
 		// If only a part of the source bitmap is to be drawn with scale,
@@ -149,8 +158,8 @@ struct DrawBitmapNearestNeighborCopy {
 		//printf("y: %ld - %ld\n", y1, y2);
 
 			// large areas (video frames) on several cores
-			Rows rows = { &bitmap, xIndices, yIndices, dst, dstBPR, xIndexL,
-				xIndexR, y1 };
+			Rows rows = { &bitmap, &xIndices[0], &yIndices[0], dst, dstBPR,
+				xIndexL, xIndexR, y1 };
 			int32 count = y2 - y1 + 1;
 			if (!parallel_rows(count,
 					(size_t)(xIndexR - xIndexL + 1) * 4 * count, DrawRows,

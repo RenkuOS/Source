@@ -8,6 +8,8 @@
 #ifndef DRAW_BITMAP_NO_SCALE_H
 #define DRAW_BITMAP_NO_SCALE_H
 
+#include <StackOrHeapArray.h>
+
 #include "CompositeRow.h"
 #include "DrawingMode.h"
 #include "IntPoint.h"
@@ -303,7 +305,9 @@ struct Bgr32Alpha : public DrawBitmapNoScale<Bgr32Alpha>
 	{
 		uint32* d = (uint32*)dst;
 		int32 bytes = numPixels * 4;
-		uint8 buffer[bytes];
+		BStackOrHeapArray<uint8, 8192 * 4> buffer(bytes);
+		if (!buffer.IsValid())
+			return;
 		uint8* b = buffer;
 		while (numPixels--) {
 			if (src[3] == 255) {
@@ -343,7 +347,9 @@ struct Bgr32AlphaCompositeMasked
 	{
 		// the covers the generic path's masked scanline has: full cover
 		// combined with the mask
-		uint8 covers[numPixels];
+		BStackOrHeapArray<uint8, 8192> covers(numPixels);
+		if (!covers.IsValid())
+			return;
 		memset(covers, 255, numPixels);
 		fAlphaMask->combine_hspan(fRect.left, fRect.top, covers, numPixels);
 
@@ -363,7 +369,9 @@ struct Bgr32CopyMasked : public DrawBitmapNoScale<Bgr32CopyMasked>
 {
 	void BlendRow(uint8* dst, const uint8* src, int32 numPixels)
 	{
-		uint8 covers[numPixels];
+		BStackOrHeapArray<uint8, 8192> covers(numPixels);
+		if (!covers.IsValid())
+			return;
 		fAlphaMask->get_hspan(fRect.left, fRect.top, covers, numPixels);
 
 		uint32* destination = (uint32*)dst;

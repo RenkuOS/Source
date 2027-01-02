@@ -22,6 +22,7 @@
 #include <Bitmap.h>
 #include <GraphicsDefs.h>
 #include <Region.h>
+#include <StackOrHeapArray.h>
 #include <String.h>
 #include <GradientLinear.h>
 #include <GradientRadial.h>
@@ -1171,7 +1172,15 @@ Painter::FillRectVerticalGradient(BRect r,
 	r = r & fClippingRegion->Frame();
 
 	int32 gradientArraySize = r.IntegerHeight() + 1;
-	uint32 gradientArray[gradientArraySize];
+	if (gradientArraySize <= 0) {
+		// The rect is above or below the clipping region.
+		return;
+	}
+
+	BStackOrHeapArray<uint32, 4096> gradientArray(gradientArraySize);
+	if (!gradientArray.IsValid())
+		return;
+
 	int32 gradientTop = (int32)gradient.Start().y;
 	int32 gradientBottom = (int32)gradient.End().y;
 	int32 colorCount = gradientBottom - gradientTop + 1;
