@@ -51,6 +51,8 @@ static mutex sBitmapListLock = MUTEX_INITIALIZER("BBitmap list");
 void
 reconnect_bitmaps_to_app_server()
 {
+	// BBitmap locks the list while it holds the AppServerLink
+	BPrivate::AppServerLink lockLink;
 	MutexLocker _(sBitmapListLock);
 	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
 		BBitmap::Private bitmap(sBitmapList.ItemAt(i));

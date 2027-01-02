@@ -1003,6 +1003,8 @@ BFont::GetTruncatedStrings(const char* stringArray[], int32 numStrings,
 
 			// get the escapement of each glyph in font units
 			float* escapementArray = new float[numChars];
+			// GetEscapements() leaves it alone when it fails
+			memset(escapementArray, 0, sizeof(float) * numChars);
 			GetEscapements(stringArray[i], numChars, NULL, escapementArray);
 
 			truncate_string(resultArray[i], mode, width, escapementArray,
@@ -1222,8 +1224,11 @@ BFont::GetHeight(font_height* _height) const
 		link.Attach<float>(fSize);
 
 		int32 code;
-		if (link.FlushWithReply(code) != B_OK || code != B_OK)
+		if (link.FlushWithReply(code) != B_OK || code != B_OK) {
+			// do not leave the caller's height unset
+			memset(_height, 0, sizeof(font_height));
 			return;
+		}
 
 		// Who put that "const" to this method? :-)
 		// We made fHeight mutable for this, but we should drop the "const"
