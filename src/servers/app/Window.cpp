@@ -212,7 +212,7 @@ Window::~Window()
 		compositor->ForgetWindowTransform(this);
 	}
 
-	if (fBufferInterface.IsSet())
+	if (fBufferInterface.IsSet() && fDrawingEngine.IsSet())
 		fDrawingEngine->SetHWInterface(NULL);
 }
 
