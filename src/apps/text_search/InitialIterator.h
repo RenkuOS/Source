@@ -46,6 +46,10 @@ private:
 	// Looks for the next entry in a subdir.
 			bool				_GetSubEntry(BEntry& entry);
 
+	// Reads the next entry of the current directory, skipping broken
+	// links when following links.
+			bool				_GetNextDirEntry(BEntry& entry);
+
 	// Determines whether we can add a subdir.
 			void				_ExamineSubdir(BEntry& entry);
 
