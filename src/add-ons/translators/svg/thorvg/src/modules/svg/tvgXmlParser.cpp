@@ -101,6 +101,30 @@ static unsigned _xmlDecodeEntities(const char* itr, const char* itrEnd, char* de
     auto dst = decoded;
     while (itr < itrEnd) {
         auto entity = (*itr == '&') ? _xmlFindEntity(itr, itrEnd) : nullptr;
+        //Local change: a character by its number, as UTF-8, which is never longer
+        if (!entity && itrEnd - itr > 3 && itr[0] == '&' && itr[1] == '#') {
+            auto hex = itr[2] == 'x' || itr[2] == 'X';
+            char* end = nullptr;
+            auto code = strtoul(itr + (hex ? 3 : 2), &end, hex ? 16 : 10);
+            if (end < itrEnd && *end == ';' && code > 0 && code < 0x110000 && isalnum((unsigned char)itr[hex ? 3 : 2])) {
+                if (code < 0x80) *dst++ = code;
+                else if (code < 0x800) {
+                    *dst++ = 0xc0 | code >> 6;
+                    *dst++ = 0x80 | (code & 0x3f);
+                } else if (code < 0x10000) {
+                    *dst++ = 0xe0 | code >> 12;
+                    *dst++ = 0x80 | (code >> 6 & 0x3f);
+                    *dst++ = 0x80 | (code & 0x3f);
+                } else {
+                    *dst++ = 0xf0 | code >> 18;
+                    *dst++ = 0x80 | (code >> 12 & 0x3f);
+                    *dst++ = 0x80 | (code >> 6 & 0x3f);
+                    *dst++ = 0x80 | (code & 0x3f);
+                }
+                itr = end + 1;
+                continue;
+            }
+        }
         if (!entity) *dst++ = *itr++;
         else {
             *dst++ = entity->decoded;

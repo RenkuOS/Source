@@ -173,6 +173,20 @@ static void _copyStyle(SvgStyleProperty* to, const SvgStyleProperty* from, bool 
         to->fontWeight = from->fontWeight;
         _markCopied(to, from, SvgStyleFlags::FontWeight);
     }
+    //Local change
+    if (((from->flags & SvgStyleFlags::FontSize) && !(keep & SvgStyleFlags::FontSize)) || _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::FontSize)) {
+        to->fontSize = from->fontSize;
+        to->fontSizeRelative = from->fontSizeRelative;
+        _markCopied(to, from, SvgStyleFlags::FontSize);
+    }
+    if (((from->flags & SvgStyleFlags::FontFamily) && !(keep & SvgStyleFlags::FontFamily)) || _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::FontFamily)) {
+        svgUtilReplace(&to->fontFamily, from->fontFamily);
+        _markCopied(to, from, SvgStyleFlags::FontFamily);
+    }
+    if (((from->flags & SvgStyleFlags::FontStyle) && !(keep & SvgStyleFlags::FontStyle)) || _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::FontStyle)) {
+        to->italic = from->italic;
+        _markCopied(to, from, SvgStyleFlags::FontStyle);
+    }
     if (((from->flags & SvgStyleFlags::LetterSpacing) && !(keep & SvgStyleFlags::LetterSpacing)) || _isImportanceApplicable(to->flagsImportance, from->flagsImportance, SvgStyleFlags::LetterSpacing)) {
         to->letterSpacing = from->letterSpacing;
         to->letterSpacingRelative = from->letterSpacingRelative;

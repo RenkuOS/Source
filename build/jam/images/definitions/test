@@ -83,6 +83,7 @@ SYSTEM_ADD_ONS_TRANSLATORS += [ FFilterByBuildFeatures
 	RAWTranslator
 	RTFTranslator
 	SGITranslator
+	SVGTranslator@!gcc2
 	TGATranslator
 	TIFFTranslator@tiff
 	WebPTranslator@libwebp
