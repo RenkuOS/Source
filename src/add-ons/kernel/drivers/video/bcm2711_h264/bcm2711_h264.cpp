@@ -57,13 +57,59 @@
 
 static const uint32 kTagGetVideoCoreMemory = 0x00010006;
 
+// As many transfers as bcm2711_vchiq takes in one direction.
+static const uint32 kInputBuffers = 4;
+static const uint32 kOutputBuffers = 4;
+// The firmware says that an input buffer is free a little before it is.
+static const uint32 kInputSpare = 4;
+static const uint32 kMaxInputSize = 1024 * 1024;
+
 static const bigtime_t kReplyTimeout = 3000000;
+static const bigtime_t kReturnTimeout = 1000000;
+
+enum {
+	OUTPUT_OURS,
+	OUTPUT_SENT,
+		// the firmware has it, empty
+	OUTPUT_RECEIVING,
+		// a picture is being copied into it
+	OUTPUT_READY
+};
+
+struct input_buffer {
+	vchiq_bulk_buffer*	bulk;
+	uint8*				data;
+	bool				decoding;
+		// the firmware has not returned it
+	bool				sending;
+		// its bulk transfer is not done
+};
+
+struct output_buffer {
+	vchiq_bulk_buffer*	bulk;
+	uint8*				data;
+	int32				state;
+	uint32				length;
+	bool				endOfStream;
+	int64				time;
+};
+
+struct port {
+	uint32				type;
+	uint32				handle;
+	bool				enabled;
+	mmal_format			info;
+};
 
 struct decoder {
 	mutex				userLock;
 	bool				isSetUp;
 	vchiq_service*		service;
 	uint32				component;
+	port				control;
+	port				input;
+	port				output;
+	uint32				inputSize;
 
 	mutex				lock;
 	ConditionVariable	condition;
@@ -76,6 +122,15 @@ struct decoder {
 		// what we wait for, or 0
 	mmal_message		reply;
 	size_t				replySize;
+	input_buffer		inputs[kInputBuffers];
+	output_buffer		outputs[kOutputBuffers];
+	uint32				outputSize;
+	uint32				ready[kOutputBuffers];
+		// the pictures, oldest first
+	uint32				readyCount;
+	bool				formatChanged;
+	mmal_event_format_changed newFormat;
+	bool				ended;
 };
 
 
@@ -108,6 +163,35 @@ fail(decoder* device, const char* reason, uint32 detail = 0)
 
 
 static void
+handle_output(decoder* device, const mmal_incoming& incoming)
+{
+	output_buffer& output = device->outputs[incoming.index];
+	if (output.state != OUTPUT_SENT) {
+		fail(device, "the firmware returned a buffer it did not have",
+			incoming.index);
+		return;
+	}
+
+	output.length = incoming.length;
+	output.endOfStream = incoming.end_of_stream;
+	output.time = incoming.time;
+	output.state = OUTPUT_OURS;
+	if (incoming.transfer_size == 0) {
+		device->ended |= incoming.end_of_stream;
+		return;
+	}
+
+	status_t status = sVchiq->queue_bulk(device->service, output.bulk,
+		incoming.transfer_size, true);
+	if (status != B_OK) {
+		fail(device, "cannot receive a picture", status);
+		return;
+	}
+	output.state = OUTPUT_RECEIVING;
+}
+
+
+static void
 handle_message(decoder* device, const void* data, size_t size)
 {
 	mmal_message message;
@@ -115,16 +199,13 @@ handle_message(decoder* device, const void* data, size_t size)
 	memcpy(&message, data, min_c(size, sizeof(message)));
 
 	mmal_incoming incoming;
-	switch (mmal_parse(message, size, 0, 0, 0, &incoming)) {
+	switch (mmal_parse(message, size, kInputBuffers, kOutputBuffers,
+			device->outputSize, &incoming)) {
 		case MMAL_INCOMING_BROKEN:
 			fail(device, "a message of the firmware makes no sense",
 				message.header.type);
 			break;
 
-		case MMAL_INCOMING_INPUT_RETURNED:
-		case MMAL_INCOMING_OUTPUT:
-		case MMAL_INCOMING_FORMAT_CHANGED:
-			// there are no buffers yet
 		case MMAL_INCOMING_IGNORED:
 			break;
 
@@ -137,10 +218,48 @@ handle_message(decoder* device, const void* data, size_t size)
 			}
 			break;
 
+		case MMAL_INCOMING_INPUT_RETURNED:
+			device->inputs[incoming.index].decoding = false;
+			break;
+
+		case MMAL_INCOMING_OUTPUT:
+			handle_output(device, incoming);
+			break;
+
+		case MMAL_INCOMING_FORMAT_CHANGED:
+			device->newFormat = incoming.format;
+			device->formatChanged = true;
+			break;
+
 		case MMAL_INCOMING_ERROR:
 			fail(device, "the firmware's decoder reports an error",
 				incoming.status);
 			break;
+	}
+}
+
+
+static void
+handle_transfer_end(decoder* device, const void* data, bool done)
+{
+	for (uint32 i = 0; i < kInputBuffers; i++) {
+		if (device->inputs[i].data == data)
+			device->inputs[i].sending = false;
+	}
+
+	for (uint32 i = 0; i < kOutputBuffers; i++) {
+		output_buffer& output = device->outputs[i];
+		if (output.data != data || output.state != OUTPUT_RECEIVING)
+			continue;
+
+		output.state = OUTPUT_OURS;
+		if (!done) {
+			fail(device, "the firmware gave up sending a picture");
+		} else if (output.length > 0) {
+			output.state = OUTPUT_READY;
+			device->ready[device->readyCount++] = i;
+		} else
+			device->ended |= output.endOfStream;
 	}
 }
 
@@ -154,6 +273,12 @@ decoder_hook(void* cookie, uint32 event, const void* data, size_t size)
 	switch (event) {
 		case VCHIQ_EVENT_MESSAGE:
 			handle_message(device, data, size);
+			break;
+		case VCHIQ_EVENT_BULK_DONE:
+			handle_transfer_end(device, data, true);
+			break;
+		case VCHIQ_EVENT_BULK_ABORTED:
+			handle_transfer_end(device, data, false);
 			break;
 		case VCHIQ_EVENT_CLOSED:
 			device->answering = false;
@@ -227,6 +352,225 @@ component_request(decoder* device, uint32 type)
 }
 
 
+static status_t
+get_port(decoder* device, port& port)
+{
+	mmal_message message = {};
+	message.port_info_get.component_handle = device->component;
+	message.port_info_get.port_type = port.type;
+	status_t status = request(device, message, MMAL_MSG_PORT_INFO_GET,
+		sizeof(mmal_port_info_get), sizeof(mmal_port_info_reply));
+	if (status == B_OK) {
+		port.handle = message.port_info_reply.port_handle;
+		port.info = message.port_info_reply.info;
+	}
+	return status;
+}
+
+
+/*!	Sets the port's format and reads back what the firmware made of it. */
+static status_t
+set_port(decoder* device, port& port)
+{
+	mmal_message message = {};
+	message.port_info_set.component_handle = device->component;
+	message.port_info_set.port_type = port.type;
+	message.port_info_set.info = port.info;
+	message.port_info_set.info.format.extradata_size = 0;
+	status_t status = request(device, message, MMAL_MSG_PORT_INFO_SET,
+		sizeof(mmal_port_info_set), sizeof(mmal_port_info_reply));
+	return status == B_OK ? get_port(device, port) : status;
+}
+
+
+static status_t
+port_action(decoder* device, port& port, uint32 action)
+{
+	mmal_message message = {};
+	message.port_action.component_handle = device->component;
+	message.port_action.port_handle = port.handle;
+	message.port_action.action = action;
+	message.port_action.port = port.info.port;
+	status_t status = request(device, message, MMAL_MSG_PORT_ACTION,
+		sizeof(mmal_port_action));
+	if (status == B_OK && action != MMAL_PORT_ACTION_FLUSH)
+		port.enabled = action == MMAL_PORT_ACTION_ENABLE;
+	return status;
+}
+
+
+//	#pragma mark - buffers
+
+
+static void
+init_buffer_message(decoder* device, mmal_message& message, uint32 type,
+	const port& port, uint32 context)
+{
+	memset(&message, 0, sizeof(message));
+	message.header.magic = MMAL_MAGIC;
+	message.header.type = type;
+	message.buffer.driver.magic = MMAL_MAGIC;
+	message.buffer.driver.component_handle = device->component;
+	message.buffer.driver.port_handle = port.handle;
+	message.buffer.driver.client_context = context;
+	message.buffer.alloc_size = port.info.port.buffer_size;
+	message.buffer.pts = MMAL_TIME_UNKNOWN;
+	message.buffer.dts = MMAL_TIME_UNKNOWN;
+}
+
+
+/*!	Gives the firmware all output buffers that are ours. */
+static status_t
+send_outputs(decoder* device)
+{
+	for (uint32 i = 0; i < kOutputBuffers; i++) {
+		MutexLocker locker(device->lock);
+		if (device->outputs[i].state != OUTPUT_OURS)
+			continue;
+		device->outputs[i].state = OUTPUT_SENT;
+		locker.Unlock();
+
+		mmal_message message;
+		init_buffer_message(device, message, MMAL_MSG_BUFFER_FROM_HOST,
+			device->output, MMAL_CONTEXT_OUTPUT | i);
+		status_t status = sVchiq->queue_message(device->service, &message,
+			sizeof(mmal_header) + sizeof(mmal_buffer));
+		if (status != B_OK) {
+			locker.Lock();
+			device->outputs[i].state = OUTPUT_OURS;
+			fail(device, "cannot send an output buffer", status);
+			return status;
+		}
+	}
+	return B_OK;
+}
+
+
+/*!	Waits until the firmware has returned all output buffers, and the input
+	buffers if \a inputs is set, and drops the pictures in them.
+*/
+static status_t
+take_buffers_back(decoder* device, bool inputs)
+{
+	bigtime_t deadline = system_time() + kReturnTimeout;
+	MutexLocker locker(device->lock);
+	while (device->status == B_OK) {
+		bool waiting = false;
+		for (uint32 i = 0; i < kOutputBuffers; i++) {
+			waiting |= device->outputs[i].state == OUTPUT_SENT
+				|| device->outputs[i].state == OUTPUT_RECEIVING;
+		}
+		for (uint32 i = 0; inputs && i < kInputBuffers; i++) {
+			waiting |= device->inputs[i].decoding
+				|| device->inputs[i].sending;
+		}
+		if (!waiting) {
+			for (uint32 i = 0; i < kOutputBuffers; i++)
+				device->outputs[i].state = OUTPUT_OURS;
+			device->readyCount = 0;
+			return B_OK;
+		}
+		if (device->condition.Wait(&device->lock, B_ABSOLUTE_TIMEOUT, deadline)
+				!= B_OK) {
+			fail(device, "the firmware keeps our buffers");
+		}
+	}
+	return device->status;
+}
+
+
+/*!	Makes the output buffers \a size bytes large; all of them are ours. */
+static status_t
+allocate_outputs(decoder* device, uint32 size)
+{
+	if (size <= device->outputSize)
+		return B_OK;
+
+	for (uint32 i = 0; i < kOutputBuffers; i++) {
+		vchiq_bulk_buffer* bulk;
+		void* data;
+		status_t status = sVchiq->create_bulk_buffer(size, &bulk, &data);
+		if (status != B_OK)
+			return status;
+
+		MutexLocker locker(device->lock);
+		vchiq_bulk_buffer* old = device->outputs[i].bulk;
+		device->outputs[i].bulk = bulk;
+		device->outputs[i].data = (uint8*)data;
+		locker.Unlock();
+		if (old != NULL)
+			sVchiq->delete_bulk_buffer(old);
+	}
+
+	MutexLocker _(device->lock);
+	device->outputSize = size;
+	return B_OK;
+}
+
+
+/*!	Sets the output port up for the pictures the firmware has announced, or
+	at first for what the input port was told.
+*/
+static status_t
+configure_output(decoder* device)
+{
+	port& output = device->output;
+
+	if (output.enabled) {
+		status_t status = port_action(device, output,
+			MMAL_PORT_ACTION_DISABLE);
+		if (status == B_OK)
+			status = take_buffers_back(device, false);
+		if (status != B_OK)
+			return status;
+	}
+
+	MutexLocker locker(device->lock);
+	uint32 count = 0;
+	uint32 size = 0;
+	if (device->formatChanged) {
+		device->formatChanged = false;
+		const mmal_event_format_changed& format = device->newFormat;
+		output.info.format = format.format;
+		output.info.video = format.video;
+		count = format.buffer_num_min;
+		size = max_c(format.buffer_size_min, format.buffer_size_recommended);
+	} else {
+		output.info.format.type = MMAL_ES_TYPE_VIDEO;
+		output.info.video = device->input.info.video;
+	}
+	locker.Unlock();
+
+	output.info.format.encoding = MMAL_ENCODING_I420;
+	output.info.format.encoding_variant = 0;
+	status_t status = set_port(device, output);
+	if (status != B_OK)
+		return status;
+
+	mmal_port& port = output.info.port;
+	count = max_c(count, port.buffer_num_min);
+	size = max_c(size, max_c(port.buffer_size_min,
+		port.buffer_size_recommended));
+	if (output.info.format.encoding != MMAL_ENCODING_I420
+		|| count > kOutputBuffers
+		|| !mmal_check_picture(&output.info.video, size)) {
+		ERROR("the firmware wants %" B_PRIu32 " buffers of %" B_PRIu32
+			" bytes for %" B_PRIu32 "x%" B_PRIu32 "\n", count, size,
+			output.info.video.width, output.info.video.height);
+		return B_NOT_SUPPORTED;
+	}
+	port.buffer_num = kOutputBuffers;
+	port.buffer_size = size;
+
+	status = allocate_outputs(device, size);
+	if (status == B_OK)
+		status = port_action(device, output, MMAL_PORT_ACTION_ENABLE);
+	if (status == B_OK)
+		status = send_outputs(device);
+	return status;
+}
+
+
 //	#pragma mark - set up and close
 
 
@@ -253,11 +597,26 @@ close_decoder(decoder* device)
 		// The firmware would free a dead client's component by itself, but
 		// some time later; the next decoder needs the memory now. A request
 		// fails at once if an earlier one got no answer.
+		port* ports[] = { &device->output, &device->input, &device->control };
+		for (size_t i = 0; i < B_COUNT_OF(ports); i++) {
+			if (ports[i]->enabled)
+				port_action(device, *ports[i], MMAL_PORT_ACTION_DISABLE);
+		}
+		component_request(device, MMAL_MSG_COMPONENT_DISABLE);
 		lost = component_request(device, MMAL_MSG_COMPONENT_DESTROY) != B_OK;
 	}
 	if (device->service != NULL) {
 		lost |= !device->answering;
 		sVchiq->close_service(device->service);
+	}
+
+	for (uint32 i = 0; i < kInputBuffers; i++) {
+		if (device->inputs[i].bulk != NULL)
+			sVchiq->delete_bulk_buffer(device->inputs[i].bulk);
+	}
+	for (uint32 i = 0; i < kOutputBuffers; i++) {
+		if (device->outputs[i].bulk != NULL)
+			sVchiq->delete_bulk_buffer(device->outputs[i].bulk);
 	}
 
 	if (lost) {
@@ -292,6 +651,57 @@ create_component(decoder* device)
 		return status;
 	device->component = message.create_reply.component_handle;
 
+	device->control.type = MMAL_PORT_TYPE_CONTROL;
+	device->input.type = MMAL_PORT_TYPE_INPUT;
+	device->output.type = MMAL_PORT_TYPE_OUTPUT;
+	status = get_port(device, device->control);
+	if (status == B_OK)
+		status = get_port(device, device->input);
+	if (status == B_OK)
+		status = get_port(device, device->output);
+	return status;
+}
+
+
+static status_t
+configure_input(decoder* device, uint32 width, uint32 height)
+{
+	port& input = device->input;
+	memset(&input.info.format, 0, sizeof(input.info.format));
+	input.info.format.type = MMAL_ES_TYPE_VIDEO;
+	input.info.format.encoding = MMAL_ENCODING_H264;
+	input.info.format.flags = MMAL_ES_FORMAT_FLAG_FRAMED;
+	memset(&input.info.video, 0, sizeof(input.info.video));
+	input.info.video.width = ROUNDUP(width, 32);
+	input.info.video.height = ROUNDUP(height, 16);
+	input.info.video.crop_width = width;
+	input.info.video.crop_height = height;
+	input.info.video.frame_rate_denominator = 1;
+	input.info.video.aspect_numerator = 1;
+	input.info.video.aspect_denominator = 1;
+	// for the output, whatever the firmware answers here
+	mmal_video_format video = input.info.video;
+	status_t status = set_port(device, input);
+	if (status != B_OK)
+		return status;
+	input.info.video = video;
+
+	mmal_port& port = input.info.port;
+	port.buffer_num = max_c(port.buffer_num_min, kInputBuffers + kInputSpare);
+	port.buffer_size = max_c(port.buffer_size_min,
+		port.buffer_size_recommended);
+	if (port.buffer_size < 4096 || port.buffer_size > kMaxInputSize)
+		return B_NOT_SUPPORTED;
+	device->inputSize = port.buffer_size;
+
+	void* data;
+	for (uint32 i = 0; i < kInputBuffers && status == B_OK; i++) {
+		status = sVchiq->create_bulk_buffer(ROUNDUP(device->inputSize, 4),
+			&device->inputs[i].bulk, &data);
+		if (status == B_OK)
+			device->inputs[i].data = (uint8*)data;
+	}
+
 	return status;
 }
 
@@ -299,7 +709,32 @@ create_component(decoder* device)
 static status_t
 start_decoder(decoder* device, uint32 width, uint32 height)
 {
-	return create_component(device);
+	status_t status = create_component(device);
+	if (status == B_OK)
+		status = configure_input(device, width, height);
+	if (status != B_OK)
+		return status;
+
+	// time stamps as they went in, or none
+	mmal_message message = {};
+	message.parameter_set.component_handle = device->component;
+	message.parameter_set.port_handle = device->output.handle;
+	message.parameter_set.id = MMAL_PARAMETER_VIDEO_INTERPOLATE_TIMESTAMPS;
+	message.parameter_set.size = 3 * sizeof(uint32);
+	status = request(device, message, MMAL_MSG_PORT_PARAMETER_SET,
+		sizeof(mmal_port_parameter_set));
+	if (status == B_NOT_SUPPORTED)
+		status = B_OK;
+
+	if (status == B_OK)
+		status = port_action(device, device->control, MMAL_PORT_ACTION_ENABLE);
+	if (status == B_OK)
+		status = port_action(device, device->input, MMAL_PORT_ACTION_ENABLE);
+	if (status == B_OK)
+		status = configure_output(device);
+	if (status == B_OK)
+		status = component_request(device, MMAL_MSG_COMPONENT_ENABLE);
+	return status;
 }
 
 
@@ -309,9 +744,18 @@ init_decoder(decoder* device)
 	device->isSetUp = false;
 	device->service = NULL;
 	device->component = 0;
+	memset(&device->control, 0, sizeof(port));
+	memset(&device->input, 0, sizeof(port));
+	memset(&device->output, 0, sizeof(port));
 	device->status = B_OK;
 	device->answering = false;
 	device->requestContext = 0;
+	memset(device->inputs, 0, sizeof(device->inputs));
+	memset(device->outputs, 0, sizeof(device->outputs));
+	device->outputSize = 0;
+	device->readyCount = 0;
+	device->formatChanged = false;
+	device->ended = false;
 }
 
 
@@ -343,6 +787,7 @@ set_up(decoder* device, bcm2711_h264_setup& setup)
 
 	TRACE("decoder for %" B_PRIu32 "x%" B_PRIu32 "\n", setup.width,
 		setup.height);
+	setup.input_size = device->inputSize;
 	device->isSetUp = true;
 	return B_OK;
 }

@@ -32,6 +32,7 @@ enum {
 typedef struct bcm2711_h264_setup {
 	uint32		width;
 	uint32		height;
+	uint32		input_size;		// out: the most one call can send
 } bcm2711_h264_setup;
 
 
