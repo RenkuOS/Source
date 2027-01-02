@@ -14,8 +14,10 @@
 // ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~
 #include "MediaListItem.h"
 
+#include <math.h>
 #include <string.h>
 
+#include <InterfaceDefs.h>
 #include <MediaAddOn.h>
 #include <View.h>
 
@@ -83,35 +85,37 @@ struct MediaListItem::Renderer {
 			onto->FillRect(frame, B_SOLID_LOW);
 		}
 
-		BPoint point(frame.left + 4.0f,
-			frame.top + (frame.Height() - MediaIcons::sBounds.Height()) / 2.0f);
+		// the icons and spacings at 100%, scaled
+		BRect iconFrame(BPoint(0, 0), MediaIcons::IconSize());
+		BPoint point(frame.left + _Scaled(4),
+			frame.top + (frame.Height() - iconFrame.Height()) / 2.0f);
+		iconFrame.OffsetTo(point + BPoint(_Scaled(1), 0));
 
-		BRect iconFrame(MediaIcons::IconRectAt(point + BPoint(1, 0)));
-
-		onto->SetDrawingMode(B_OP_OVER);
+		onto->SetDrawingMode(B_OP_ALPHA);
+		onto->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
 		if (fPrimaryIcon && !fDoubleInsets) {
-			onto->DrawBitmap(fPrimaryIcon, iconFrame);
+			_DrawIcon(onto, fPrimaryIcon, iconFrame);
 			point.x = iconFrame.right + 1;
 		} else if (fSecondaryIcon) {
-			onto->DrawBitmap(fSecondaryIcon, iconFrame);
+			_DrawIcon(onto, fSecondaryIcon, iconFrame);
 		}
 
-		iconFrame = MediaIcons::IconRectAt(iconFrame.RightTop() + BPoint(1, 0));
+		iconFrame.OffsetBy(iconFrame.Width() + 1, 0);
 
 		if (fDoubleInsets) {
 			if (fPrimaryIcon != NULL)
-				onto->DrawBitmap(fPrimaryIcon, iconFrame);
+				_DrawIcon(onto, fPrimaryIcon, iconFrame);
 			point.x = iconFrame.right + 1;
 		}
 
 		onto->SetDrawingMode(B_OP_COPY);
 
-		BFont font = be_plain_font;
 		font_height	fontInfo;
-		font.GetHeight(&fontInfo);
+		be_plain_font->GetHeight(&fontInfo);
 
-		onto->SetFont(&font);
-		onto->MovePenTo(point.x + 8, frame.top
+		// passed as the system font, so that the list keeps following it
+		onto->SetFont(be_plain_font);
+		onto->MovePenTo(point.x + _Scaled(8), frame.top
 			+ fontInfo.ascent + (frame.Height()
 			- ceilf(fontInfo.ascent + fontInfo.descent)) / 2.0f);
 		onto->DrawString(fTitle);
@@ -122,21 +126,32 @@ struct MediaListItem::Renderer {
 
 	float ItemWidth()
 	{
-		float width = 4.0f;
+		float width = _Scaled(4);
 			// left margin
 
-		float iconSpace = MediaIcons::sBounds.Width() + 1.0f;
+		float iconSpace = MediaIcons::IconSize().Width() + 1;
 		if (fDoubleInsets)
 			iconSpace *= 2.0f;
 		width += iconSpace;
-		width += 8.0f;
+		width += _Scaled(8);
 			// space between icons and text
 
-		width += be_plain_font->StringWidth(fTitle) + 16.0f;
+		width += be_plain_font->StringWidth(fTitle) + _Scaled(16);
 		return width;
 	}
 
 private:
+	static float _Scaled(float size)
+	{
+		return roundf(size * ui_scale());
+	}
+
+	static void _DrawIcon(BView* onto, const BBitmap* icon, BRect frame)
+	{
+		onto->DrawBitmap(icon, icon->Bounds(), frame,
+			B_FILTER_BITMAP_BILINEAR);
+	}
+
 
 	const char*	fTitle;
 	BBitmap*	fPrimaryIcon;
@@ -160,7 +175,7 @@ MediaListItem::Update(BView* owner, const BFont* font)
 	// list item size doesn't change
 	BListItem::Update(owner, font);
 
-	float iconHeight = MediaIcons::sBounds.Height() + 1;
+	float iconHeight = MediaIcons::IconSize().Height() + 1;
 	if ((Height() < iconHeight + kITEM_MARGIN * 2)) {
 		SetHeight(iconHeight + kITEM_MARGIN * 2);
 	}

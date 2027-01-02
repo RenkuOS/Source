@@ -58,6 +58,7 @@ private:
 			void				_BroadcastConfigurationUpdate(
 									const BMessage& message);
 			void				_UpdateRevertButton();
+			void				_UpdateListSize();
 
 			bool				_IsReplicantInstalled();
 			void				_ShowReplicant(bool show);
