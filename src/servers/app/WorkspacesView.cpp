@@ -239,7 +239,7 @@ WorkspacesView::_DrawWindow(DrawingEngine* drawingEngine,
 		if (decorator != NULL && tabFrame.IsValid()) {
 			drawingEngine->FillRect(tabFrame, tabColor);
 			backgroundRegion.Exclude(tabFrame);
-			drawingEngine->ClippingRegionChanged();
+			drawingEngine->ClippingRegionChanged(&backgroundRegion);
 		}
 	}
 
@@ -283,7 +283,7 @@ WorkspacesView::_DrawWindow(DrawingEngine* drawingEngine,
 
 	// prevent the next window down from drawing over this window
 	backgroundRegion.Exclude(frame);
-	drawingEngine->ClippingRegionChanged();
+	drawingEngine->ClippingRegionChanged(&backgroundRegion);
 }
 
 

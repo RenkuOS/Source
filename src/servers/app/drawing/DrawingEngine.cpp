@@ -305,12 +305,12 @@ DrawingEngine::ConstrainClippingRegion(const BRegion* region)
 }
 
 
-/*!	Call this after changing the region passed to ConstrainClippingRegion()
+/*!	Call this after changing the \a region passed to ConstrainClippingRegion()
 	in place, so that drawing uses the changed region.
 	The DrawingEngine needs to be locked!
 */
 void
-DrawingEngine::ClippingRegionChanged()
+DrawingEngine::ClippingRegionChanged(const BRegion* region)
 {
 	ASSERT_PARALLEL_LOCKED();
 

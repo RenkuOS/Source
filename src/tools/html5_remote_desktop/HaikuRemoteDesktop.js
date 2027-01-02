@@ -2016,7 +2016,8 @@ RemoteDesktopSession.prototype.applyClipping = function(clipRects)
 {
 	this.removeClipping();
 
-	if (!clipRects || clipRects.length == 0)
+	// Without any rects, nothing may be drawn.
+	if (!clipRects)
 		return;
 
 	this.context.save();
