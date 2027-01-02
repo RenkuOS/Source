@@ -4805,9 +4805,15 @@ XHCI::FinishTransfers()
 }
 
 
+// Once the controller is gone, another one may have its addresses: leave them
+// alone. Reading gives what a missing device gives.
+
+
 inline void
 XHCI::WriteOpReg(uint32 reg, uint32 value)
 {
+	if (atomic_get(&fGone) != 0)
+		return;
 	*(volatile uint32 *)(fRegisters + fOperationalRegisterOffset + reg) = value;
 }
 
@@ -4815,6 +4821,8 @@ XHCI::WriteOpReg(uint32 reg, uint32 value)
 inline uint32
 XHCI::ReadOpReg(uint32 reg)
 {
+	if (atomic_get(&fGone) != 0)
+		return 0xffffffff;
 	return *(volatile uint32 *)(fRegisters + fOperationalRegisterOffset + reg);
 }
 
@@ -4866,6 +4874,8 @@ XHCI::WriteCapReg32(uint32 reg, uint32 value)
 inline uint32
 XHCI::ReadRunReg32(uint32 reg)
 {
+	if (atomic_get(&fGone) != 0)
+		return 0xffffffff;
 	return *(volatile uint32 *)(fRegisters + fRuntimeRegisterOffset + reg);
 }
 
@@ -4873,6 +4883,8 @@ XHCI::ReadRunReg32(uint32 reg)
 inline void
 XHCI::WriteRunReg32(uint32 reg, uint32 value)
 {
+	if (atomic_get(&fGone) != 0)
+		return;
 	*(volatile uint32 *)(fRegisters + fRuntimeRegisterOffset + reg) = value;
 }
 
@@ -4887,6 +4899,8 @@ XHCI::ReadDoorReg32(uint32 reg)
 inline void
 XHCI::WriteDoorReg32(uint32 reg, uint32 value)
 {
+	if (atomic_get(&fGone) != 0)
+		return;
 	*(volatile uint32 *)(fRegisters + fDoorbellRegisterOffset + reg) = value;
 }
 

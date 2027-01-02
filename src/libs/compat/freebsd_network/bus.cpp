@@ -511,7 +511,7 @@ bus_teardown_intr(device_t dev, struct resource *res, void *arg)
 
 	struct root_device_softc *root = (struct root_device_softc *)dev->root->softc;
 
-	if (root->is_msi || root->is_msix) {
+	if ((root->is_msi || root->is_msix) && !root->gone) {
 		// disable msi generation
 		pci_info *info = &root->pci_info;
 		gPci->disable_msi(info->bus, info->device, info->function);

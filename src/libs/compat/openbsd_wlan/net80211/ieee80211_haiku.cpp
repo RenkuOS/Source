@@ -109,7 +109,7 @@ start_wlan(device_t device)
 		ifp->if_init = ieee80211_init;
 	ifp->if_flags |= IFF_NEEDSGIANT;
 
-	if_initname(ifp, device_get_name(device), i);
+	if_initname(ifp, device_get_name(device), device_get_unit(device));
 
 	TRACE("%s: wlan started.\n", __func__);
 	return B_OK;

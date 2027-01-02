@@ -43,6 +43,8 @@ struct root_device_softc {
 
 	bool			gone;
 		// the hardware went away (PCI hot plug)
+	void*			removed_device;
+		// what the PCI bus manager knows it as since then, or NULL
 };
 
 enum {
@@ -89,6 +91,8 @@ void uninit_callout(void);
 
 status_t init_pci();
 void uninit_pci();
+void* get_removed_pci_device(const pci_info* info);
+void release_removed_pci_device(void* removedDevice);
 
 void uninit_usb() __attribute__((weak));
 void uninit_sdio() __attribute__((weak));

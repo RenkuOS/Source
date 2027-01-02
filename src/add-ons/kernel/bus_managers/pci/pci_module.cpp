@@ -65,6 +65,27 @@ ResolveBDF(uint8 virtualBus, uint8 device, uint8 function, PCIDev*& dev)
 }
 
 
+/*!	Like ResolveBDF(), for a driver that tears down its interrupts: it may not
+	mean the device that is there now, but the one it had before that went away.
+*/
+static status_t
+ResolveConfiguredBDF(uint8 virtualBus, uint8 device, uint8 function,
+	PCIDev*& dev)
+{
+	CHECK_RET(ResolveBDF(virtualBus, device, function, dev));
+	if (atomic_get(&dev->reserved) != 0)
+		return B_OK;
+
+	PCIDev* orphan = gPCI->FindReservedOrphan(dev->domain, dev->bus,
+		dev->device, dev->function);
+	if (orphan != NULL && (orphan->msi.configured_count != 0
+			|| orphan->msix.configured_count != 0)) {
+		dev = orphan;
+	}
+	return B_OK;
+}
+
+
 static struct pci_module_info sOldPCIModule = {
 	{
 		{
@@ -106,7 +127,7 @@ static struct pci_module_info sOldPCIModule = {
 	},
 	.unconfigure_msi = [](uint8 bus, uint8 device, uint8 function) {
 		PCIDev* dev;
-		CHECK_RET(ResolveBDF(bus, device, function, dev));
+		CHECK_RET(ResolveConfiguredBDF(bus, device, function, dev));
 		return gPCI->UnconfigureMSI(dev);
 	},
 	.enable_msi = [](uint8 bus, uint8 device, uint8 function) {
@@ -116,7 +137,7 @@ static struct pci_module_info sOldPCIModule = {
 	},
 	.disable_msi = [](uint8 bus, uint8 device, uint8 function) {
 		PCIDev* dev;
-		CHECK_RET(ResolveBDF(bus, device, function, dev));
+		CHECK_RET(ResolveConfiguredBDF(bus, device, function, dev));
 		return gPCI->DisableMSI(dev);
 	},
 	.get_msix_count = [](uint8 bus, uint8 device, uint8 function) {

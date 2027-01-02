@@ -93,6 +93,19 @@ struct PCIDev {
 		// it has left the bus
 	void				(*removal_hook)(void* cookie);
 	void*				removal_cookie;
+	bool				has_users;
+		// a driver uses it through its device node
+	bool				left_alone;
+		// its driver was told that it is gone, and does not touch it anymore
+	int32				reserved;
+		// a legacy driver reserved it, and uses it until it lets go of it;
+		// atomic, as it is also cleared without the lock
+
+	// protected by the hot plug lock
+	PCIDev*				held;
+		// for hot plug ports: devices that went away, but whose addresses a
+		// driver still uses, linked through next_held
+	PCIDev*				next_held;
 
 	// config space saved by PCI::SaveState() for a suspend to RAM
 	uint32				saved_header[16];
@@ -194,6 +207,8 @@ public:
 
 			PCIDev *		FindDevice(uint8 domain, uint8 bus, uint8 device,
 								uint8 function);
+			PCIDev *		FindReservedOrphan(uint8 domain, uint8 bus,
+								uint8 device, uint8 function);
 
 			void			ClearDeviceStatus(PCIBus *bus, bool dumpStatus);
 
@@ -235,7 +250,8 @@ private:
 								bool& changed);
 			bool			_HasHotplugPort(PCIBus* bus);
 			PCIDev*			_FindOrphanDevice(uint8 domain, uint8 bus,
-								uint8 device, uint8 function);
+								uint8 device, uint8 function,
+								bool reserved = false);
 			bool			_IsHotplugPort(PCIDev* dev, uint8* capability);
 			bool			_IsPortLinkUp(PCIDev* dev, uint8 capability);
 			bool			_IsSlotPowerOff(PCIDev* dev, uint8 capability);
@@ -258,7 +274,9 @@ private:
 			void			_HotplugInitWindows(PCIDev* port);
 			status_t		_HotplugAdd(PCIDev* port, uint8 capability,
 								struct pci_hotplug_changes& changes);
+			void			_HotplugReleaseDevice(PCIBus* bus, PCIDev* dev);
 			void			_HotplugRelease(PCIBus* bus);
+			void			_HotplugReleaseHeld(PCIDev* port);
 			void			_HotplugRemove(PCIDev* port,
 								struct pci_hotplug_changes& changes);
 			bool			_HotplugStopDevices(uint8 domain, uint8 bus,
@@ -374,6 +392,8 @@ struct pci_hotplug_changes {
 };
 
 void pci_note_reserving_driver(const char* name);
+status_t pci_unreserve_removed_device(uint8 virtualBus, uint8 device,
+	uint8 function);
 bool pci_device_claimed(PCIDev* device);
 
 bool bridge_memory_window_empty(const PCIDev* dev);

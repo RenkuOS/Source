@@ -12,6 +12,7 @@ extern "C" {
 }
 
 #include <PCI.h>
+#include <drivers/pci_hotplug.h>
 
 
 //#define DEBUG_PCI
@@ -23,6 +24,7 @@ extern "C" {
 
 
 pci_module_info *gPci;
+static pci_hotplug_module_info *sPciHotplug;
 
 
 status_t
@@ -35,6 +37,10 @@ init_pci()
 	if (status != B_OK)
 		return status;
 
+	if (get_module(B_PCI_HOTPLUG_MODULE_NAME, (module_info **)&sPciHotplug)
+			!= B_OK) {
+		sPciHotplug = NULL;
+	}
 	return B_OK;
 }
 
@@ -42,8 +48,47 @@ init_pci()
 void
 uninit_pci()
 {
+	if (sPciHotplug != NULL) {
+		put_module(B_PCI_HOTPLUG_MODULE_NAME);
+		sPciHotplug = NULL;
+	}
 	if (gPci != NULL)
 		put_module(B_PCI_MODULE_NAME);
+}
+
+
+/*!	Finds the device that just left the bus. Its place on the bus does not
+	tell it from the next ones there, which may be pulled as well.
+*/
+void*
+get_removed_pci_device(const pci_info* info)
+{
+	void* removedDevice;
+	if (sPciHotplug == NULL
+		|| sPciHotplug->get_removed_device(info->bus, info->device,
+			info->function, &removedDevice) != B_OK) {
+		return NULL;
+	}
+	return removedDevice;
+}
+
+
+/*!	The driver let go of a device that had left the bus. */
+void
+release_removed_pci_device(void* removedDevice)
+{
+	if (sPciHotplug != NULL && removedDevice != NULL)
+		sPciHotplug->release_removed_device(removedDevice);
+}
+
+
+/*!	Whether the device has left the bus. The next one may be at its place, and
+	what names it by that place would reach that one.
+*/
+static bool
+is_device_gone(device_t dev)
+{
+	return ((struct root_device_softc*)dev->root->softc)->gone;
 }
 
 
@@ -60,6 +105,9 @@ get_device_pci_info(device_t device)
 uint32_t
 pci_read_config(device_t dev, int offset, int size)
 {
+	if (is_device_gone(dev))
+		return 0xffffffff >> (32 - size * 8);
+
 	pci_info* info = get_device_pci_info(dev);
 
 	uint32_t value = gPci->read_pci_config(info->bus, info->device,
@@ -72,6 +120,9 @@ pci_read_config(device_t dev, int offset, int size)
 void
 pci_write_config(device_t dev, int offset, uint32_t value, int size)
 {
+	if (is_device_gone(dev))
+		return;
+
 	pci_info* info = get_device_pci_info(dev);
 
 	TRACE_PCI(dev, "pci_write_config(%i, 0x%x, %i)\n", offset, value, size);
@@ -283,6 +334,9 @@ pci_find_cap(device_t dev, int capability, int *capreg)
 	uint8 offset;
 	status_t status;
 
+	if (is_device_gone(dev))
+		return ENXIO;
+
 	status = gPci->find_pci_capability(info->bus, info->device, info->function,
 		capability, &offset);
 	*capreg = offset;
@@ -296,6 +350,9 @@ pci_find_extcap(device_t dev, int capability, int *capreg)
 	pci_info* info = get_device_pci_info(dev);
 	uint16 offset;
 	status_t status;
+
+	if (is_device_gone(dev))
+		return ENXIO;
 
 	status = gPci->find_pci_extended_capability(info->bus, info->device, info->function,
 		capability, &offset);
@@ -332,9 +389,14 @@ int
 pci_release_msi(device_t dev)
 {
 	pci_info* info = get_device_pci_info(dev);
-	gPci->unconfigure_msi(info->bus, info->device, info->function);
-	((struct root_device_softc *)dev->root->softc)->is_msi = false;
-	((struct root_device_softc *)dev->root->softc)->is_msix = false;
+	struct root_device_softc* root
+		= (struct root_device_softc*)dev->root->softc;
+	if (!root->gone)
+		gPci->unconfigure_msi(info->bus, info->device, info->function);
+	else if (sPciHotplug != NULL && root->removed_device != NULL)
+		sPciHotplug->unconfigure_removed_msi(root->removed_device);
+	root->is_msi = false;
+	root->is_msix = false;
 	return EOK;
 }
 
@@ -342,6 +404,9 @@ pci_release_msi(device_t dev)
 int
 pci_msix_table_bar(device_t dev)
 {
+	if (is_device_gone(dev))
+		return -1;
+
 	pci_info* info = get_device_pci_info(dev);
 
 	uint8 capability_offset;

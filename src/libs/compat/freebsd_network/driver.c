@@ -343,16 +343,39 @@ root_device_open(device_t root)
 }
 
 
+/*!	Whether the driver of the device below \a root can let go of it. Some
+	drivers have no detach method: their interface, timers and interrupt
+	handler would go on using what was freed.
+*/
+static bool
+root_device_can_detach(device_t root)
+{
+	device_t child = NULL;
+	while ((child = list_get_next_item(&root->children, child)) != NULL) {
+		if ((child->flags & DEVICE_ATTACHED) != 0
+			&& child->methods.device_detach == NULL) {
+			return false;
+		}
+	}
+	return true;
+}
+
+
 /*!	The hardware below \a root went away: its interfaces leave the stack.
 	Their reads fail as those of a removed device do, so the stack lets the
 	interfaces go at once, and their routes with them: another interface
-	(Wi-Fi) carries the traffic then. Their names are no longer published.
+	(Wi-Fi) carries the traffic then. Their names are no longer published,
+	unless the driver cannot detach: devfs would unload a driver without any
+	names, while its interrupt handler is still installed. They cannot be
+	opened anymore.
 */
 static void
 root_device_gone(device_t root)
 {
 	struct root_device_softc* softc = (struct root_device_softc*)root->softc;
 	softc->gone = true;
+	softc->removed_device = get_removed_pci_device(&softc->pci_info);
+	bool canDetach = root_device_can_detach(root);
 	dprintf("%s: PCI %d:%d:%d is gone\n", gDriverName, softc->pci_info.bus,
 		softc->pci_info.device, softc->pci_info.function);
 
@@ -362,7 +385,8 @@ root_device_gone(device_t root)
 			continue;
 
 		atomic_or(&ifp->flags, DEVICE_GONE);
-		remove_from_device_name_list(ifp);
+		if (canDetach)
+			remove_from_device_name_list(ifp);
 		release_sem_etc(ifp->receive_sem, 1, B_RELEASE_ALL);
 		release_sem_etc(ifp->receive_sem, 1, B_DO_NOT_RESCHEDULE);
 			// for a reader that is about to wait
@@ -372,8 +396,23 @@ root_device_gone(device_t root)
 }
 
 
+/*!	Frees a device whose hardware went away. Another device may be at its
+	place by now, so its reservation is given back with what was remembered.
+*/
+static void
+delete_gone_root_device(device_t root)
+{
+	struct root_device_softc* softc = (struct root_device_softc*)root->softc;
+	void* removedDevice = softc->removed_device;
+	forget_probed_pci_device(&softc->pci_info);
+	device_delete_child(NULL, root);
+	release_removed_pci_device(removedDevice);
+}
+
+
 /*!	Detaches the devices whose hardware went away, once the stack has closed
-	them. Called with the hot plug lock held.
+	them. Those whose driver cannot detach stay until the driver is unloaded,
+	and so do their addresses. Called with the hot plug lock held.
 */
 static void
 detach_gone_root_devices(void)
@@ -382,14 +421,15 @@ detach_gone_root_devices(void)
 	while ((root = next_root_device(root)) != NULL) {
 		struct root_device_softc* softc
 			= (struct root_device_softc*)root->softc;
-		if (softc == NULL || !softc->gone || root_device_open(root))
+		if (softc == NULL || !softc->gone || root_device_open(root)
+			|| !root_device_can_detach(root)) {
 			continue;
+		}
 
 		dprintf("%s: detaching PCI %d:%d:%d\n", gDriverName,
 			softc->pci_info.bus, softc->pci_info.device,
 			softc->pci_info.function);
-		forget_probed_pci_device(&softc->pci_info);
-		device_delete_child(NULL, root);
+		delete_gone_root_device(root);
 		root = NULL;
 			// the list changed: look at it from the start again
 	}
@@ -617,8 +657,14 @@ _fbsd_uninit_drivers()
 	// every root device, also those whose hardware is gone, and once for
 	// several interfaces of one device
 	device_t root;
-	while ((root = next_root_device(NULL)) != NULL)
-		device_delete_child(NULL, root);
+	while ((root = next_root_device(NULL)) != NULL) {
+		struct root_device_softc* softc
+			= (struct root_device_softc*)root->softc;
+		if (softc != NULL && softc->gone)
+			delete_gone_root_device(root);
+		else
+			device_delete_child(NULL, root);
+	}
 
 	uninit_wlan_stack();
 	uninit_sysinit();

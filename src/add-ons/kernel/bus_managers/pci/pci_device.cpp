@@ -65,6 +65,7 @@ pci_device_init_driver(device_node* node, void** _cookie)
 
 	device->device = dev;
 	device->node = node;
+	dev->has_users = true;
 
 	*_cookie = device;
 	return B_OK;
@@ -75,6 +76,7 @@ static void
 pci_device_uninit_driver(void* cookie)
 {
 	pci_device* device = (pci_device*)cookie;
+	device->device->has_users = false;
 	free(device);
 }
 

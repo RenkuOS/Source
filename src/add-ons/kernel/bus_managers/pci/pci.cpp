@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <KernelExport.h>
+#include <kdevice_manager.h>
 #include <util/kernel_cpp.h>
 #include <util/AutoLock.h>
 
@@ -254,6 +255,9 @@ pci_reserve_device(uchar virtualBus, uchar device, uchar function,
 	};
 	device_node *node, *legacy;
 
+	// the device must not leave between its reservation and the note of it
+	RecursiveLocker locker(device_manager_get_lock());
+
 	status = B_DEVICE_NOT_FOUND;
 	device_node *root_pci_node = gPCI->_GetDomainData(domain)->root_node;
 
@@ -280,8 +284,11 @@ pci_reserve_device(uchar virtualBus, uchar device, uchar function,
 
 	{
 		PCIDev* dev = gPCI->FindDevice(domain, bus, device, function);
-		if (dev != NULL && dev->info.class_base == PCI_network)
-			pci_note_reserving_driver(driverName);
+		if (dev != NULL) {
+			atomic_set(&dev->reserved, 1);
+			if (dev->info.class_base == PCI_network)
+				pci_note_reserving_driver(driverName);
+		}
 	}
 	return B_OK;
 
@@ -338,6 +345,9 @@ pci_unreserve_device(uchar virtualBus, uchar device, uchar function,
 	};
 	device_node *pci, *node, *legacy, *drv;
 
+	// the next device must not take its place in between
+	RecursiveLocker locker(device_manager_get_lock());
+
 	status = B_DEVICE_NOT_FOUND;
 
 	pci = gPCI->_GetDomainData(domain)->root_node;
@@ -367,6 +377,12 @@ pci_unreserve_device(uchar virtualBus, uchar device, uchar function,
 	// we'll get EBUSY here anyway...
 
 	gDeviceManager->put_node(node);
+
+	{
+		PCIDev* dev = gPCI->FindDevice(domain, bus, device, function);
+		if (dev != NULL)
+			atomic_set(&dev->reserved, 0);
+	}
 	return B_OK;
 
 err3:
@@ -374,6 +390,10 @@ err3:
 err2:
 	gDeviceManager->put_node(node);
 err1:
+	// the reservation of a device that went away left with its node
+	if (pci_unreserve_removed_device(virtualBus, device, function) == B_OK)
+		return B_OK;
+
 	TRACE(("pci_unreserve_device for driver %s failed: %s\n", driverName,
 		strerror(status)));
 	return status;
@@ -2607,6 +2627,10 @@ PCI::ReadConfig(uint8 domain, uint8 bus, uint8 device, uint8 function,
 uint32
 PCI::ReadConfig(PCIDev *device, uint16 offset, uint8 size)
 {
+	// another device may be in its place already
+	if (device->removed)
+		return 0xffffffff;
+
 	uint32 value;
 	if (ReadConfig(device->domain, device->bus, device->device,
 			device->function, offset, size, &value) != B_OK)
@@ -2663,6 +2687,9 @@ PCI::WriteConfig(uint8 domain, uint8 bus, uint8 device, uint8 function,
 status_t
 PCI::WriteConfig(PCIDev *device, uint16 offset, uint8 size, uint32 value)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return WriteConfig(device->domain, device->bus, device->device,
 		device->function, offset, size, value);
 }
@@ -2728,6 +2755,9 @@ PCI::FindCapability(uint8 domain, uint8 bus, uint8 device, uint8 function,
 status_t
 PCI::FindCapability(PCIDev *device, uint8 capID, uint8 *offset)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return FindCapability(device->domain, device->bus, device->device,
 		device->function, capID, offset);
 }
@@ -2773,6 +2803,9 @@ PCI::FindExtendedCapability(uint8 domain, uint8 bus, uint8 device,
 status_t
 PCI::FindExtendedCapability(PCIDev *device, uint16 capID, uint16 *offset)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return FindExtendedCapability(device->domain, device->bus, device->device,
 		device->function, capID, offset);
 }
@@ -2827,6 +2860,9 @@ PCI::FindHTCapability(uint8 domain, uint8 bus, uint8 device,
 status_t
 PCI::FindHTCapability(PCIDev *device, uint16 capID, uint8 *offset)
 {
+	if (device->removed)
+		return B_DEV_NOT_READY;
+
 	return FindHTCapability(device->domain, device->bus, device->device,
 		device->function, capID, offset);
 }
@@ -3596,7 +3632,8 @@ PCI::_UnconfigureMSIX(PCIDev *device)
 		info->control_value);
 
 	msi_free_vectors(info->configured_count, info->start_vector);
-	for (uint8 index = 0; index < info->configured_count; index++) {
+	for (uint8 index = 0; !device->removed && index < info->configured_count;
+			index++) {
 		volatile uint32 *entry = (uint32*)(info->table_address + 16 * index);
 		if ((*(entry + 3) & PCI_msix_vctrl_mask) == 0)
 			*(entry + 3) |= PCI_msix_vctrl_mask;

@@ -471,6 +471,10 @@ is_restart_due(PCIDev* port)
 		4);
 	bigtime_t interval = min_c(kWatchRetryInterval << doublings,
 		kWatchMaxRetryInterval);
+	if (port->held != NULL) {
+		// each time may cost a driver that keeps its devices another one
+		interval = kWatchMaxRetryInterval;
+	}
 	return system_time() - port->firmware_restart_time >= interval;
 }
 
@@ -1250,6 +1254,7 @@ PCI::_HotplugAdd(PCIDev* port, uint8 capability,
 	_RefreshDeviceInfo(bus);
 
 	_HotplugInitWindows(port);
+	_HotplugReleaseHeld(port);
 	int32 unusable = _HotplugLayOut(bus, false);
 	if (unusable != 0) {
 		// Prefetchable memory may have been too much for the other window of
@@ -1268,31 +1273,87 @@ PCI::_HotplugAdd(PCIDev* port, uint8 capability,
 }
 
 
+//!	Gives the address space of \a dev and of what is below it back to \a bus.
+void
+PCI::_HotplugReleaseDevice(PCIBus* bus, PCIDev* dev)
+{
+	if (dev->child != NULL) {
+		_HotplugRelease(dev->child);
+		dev->child->io_window.MakeEmpty();
+		dev->child->memory_window.MakeEmpty();
+		for (int i = 0; i < 3; i++) {
+			if (dev->window[i].size == 0)
+				continue;
+			PCIResourceWindow& window = i == 2 ? bus->io_window
+				: bus->memory_window;
+			window.FreeResource(dev->window[i]);
+			dev->window[i] = {};
+		}
+	}
+	for (int i = 0; i < 6; i++) {
+		if (dev->bar[i].size == 0)
+			continue;
+		PCIResourceWindow& window = dev->bar[i].type == B_IO_PORT
+			? bus->io_window : bus->memory_window;
+		window.FreeResource(dev->bar[i]);
+		dev->bar[i] = {};
+	}
+}
+
+
 void
 PCI::_HotplugRelease(PCIBus* bus)
 {
-	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
-		if (dev->child != NULL) {
-			_HotplugRelease(dev->child);
-			dev->child->io_window.MakeEmpty();
-			dev->child->memory_window.MakeEmpty();
-			for (int i = 0; i < 3; i++) {
-				if (dev->window[i].size == 0)
-					continue;
-				PCIResourceWindow& window = i == 2 ? bus->io_window
-					: bus->memory_window;
-				window.FreeResource(dev->window[i]);
-				dev->window[i] = {};
-			}
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next)
+		_HotplugReleaseDevice(bus, dev);
+}
+
+
+/*!	Whether a driver may still use the addresses of \a dev, which went away, or
+	of a device that is or was below it. Called with the device manager's lock.
+*/
+static bool
+is_still_used(PCIDev* dev)
+{
+	if (dev->has_users && !dev->left_alone)
+		return true;
+	if (atomic_get(&dev->reserved) != 0)
+		return true;
+	for (PCIDev* held = dev->held; held != NULL; held = held->next_held) {
+		if (is_still_used(held))
+			return true;
+	}
+	if (dev->child == NULL)
+		return false;
+	for (PCIDev* child = dev->child->child; child != NULL;
+			child = child->next) {
+		if (is_still_used(child))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Gives back the address space of the devices that were behind \a port and
+	whose drivers let go of them in the meantime.
+*/
+void
+PCI::_HotplugReleaseHeld(PCIDev* port)
+{
+	RecursiveLocker locker(device_manager_get_lock());
+	PCIDev** link = &port->held;
+	while (*link != NULL) {
+		PCIDev* dev = *link;
+		if (is_still_used(dev)) {
+			dprintf("PCI: hot plug: a driver still uses %02x:%02x.%x, which "
+				"went away, or a device behind it: its addresses stay "
+				"taken\n", dev->bus, dev->device, dev->function);
+			link = &dev->next_held;
+			continue;
 		}
-		for (int i = 0; i < 6; i++) {
-			if (dev->bar[i].size == 0)
-				continue;
-			PCIResourceWindow& window = dev->bar[i].type == B_IO_PORT
-				? bus->io_window : bus->memory_window;
-			window.FreeResource(dev->bar[i]);
-			dev->bar[i] = {};
-		}
+		*link = dev->next_held;
+		dev->next_held = NULL;
+		_HotplugReleaseDevice(port->child, dev);
 	}
 }
 
@@ -1312,6 +1373,7 @@ call_removal_hooks(PCIBus* bus)
 		void (*hook)(void*) = dev->removal_hook;
 		void* cookie = dev->removal_cookie;
 		dev->removal_hook = NULL;
+		dev->left_alone = hook != NULL;
 		locker.Unlock();
 
 		if (hook != NULL)
@@ -1325,10 +1387,26 @@ PCI::_HotplugRemove(PCIDev* port, pci_hotplug_changes& changes)
 {
 	PCIBus* bus = port->child;
 
+	if (!port->windows_known
+		&& ReadConfig(port, PCI_vendor_id, 2) != 0xffff) {
+		// What could not be reserved at boot, as the window was not known, is
+		// taken now: otherwise it would look free while a driver still uses it.
+		_HotplugInitWindows(port);
+		_ReserveBARs(bus);
+	}
+
 	call_removal_hooks(bus);
 	pci_unregister_devices(_GetDomainData(port->domain)->root_node, bus,
 		&changes);
-	_HotplugRelease(bus);
+
+	// A driver that is still in use, like that of a disk with a mounted volume,
+	// goes on writing to the registers. They must not become those of the next
+	// device.
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		dev->next_held = port->held;
+		port->held = dev;
+	}
+	_HotplugReleaseHeld(port);
 
 	PCIBus* orphan = new(std::nothrow) PCIBus;
 	if (orphan != NULL) {
@@ -1422,9 +1500,11 @@ PCI::_HotplugScan(PCIBus* bus, bool retryAll, uint32& added, uint32& removed,
 /*!	Finds a device that went away behind a hot plug port. Without the hot
 	plug lock, which callers of FindDevice() may hold: the entries are only
 	ever set, and what they point to is never freed.
+	With \a reserved, only finds one that a legacy driver still holds.
 */
 PCIDev*
-PCI::_FindOrphanDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
+PCI::_FindOrphanDevice(uint8 domain, uint8 bus, uint8 device, uint8 function,
+	bool reserved)
 {
 	int32 next = atomic_get(&sNextOrphan);
 	for (int32 i = 0; i < kMaxOrphans; i++) {
@@ -1433,10 +1513,64 @@ PCI::_FindOrphanDevice(uint8 domain, uint8 bus, uint8 device, uint8 function)
 		if (orphan == NULL)
 			continue;
 		PCIDev* found = _FindDevice(orphan, domain, bus, device, function);
-		if (found != NULL)
+		if (found != NULL && (!reserved || atomic_get(&found->reserved) != 0))
 			return found;
 	}
 	return NULL;
+}
+
+
+PCIDev*
+PCI::FindReservedOrphan(uint8 domain, uint8 bus, uint8 device, uint8 function)
+{
+	return _FindOrphanDevice(domain, bus, device, function, true);
+}
+
+
+/*!	Finds the last device that left from there and that a legacy driver still
+	holds. Takes no locks: the FreeBSD layer calls this with its own held.
+*/
+static status_t
+pci_get_removed_device(uint8 virtualBus, uint8 device, uint8 function,
+	void** _removedDevice)
+{
+	uint8 domain, bus;
+	status_t status = gPCI->ResolveVirtualBus(virtualBus, &domain, &bus);
+	if (status != B_OK)
+		return status;
+
+	PCIDev* dev = gPCI->FindReservedOrphan(domain, bus, device, function);
+	if (dev == NULL)
+		return B_ENTRY_NOT_FOUND;
+	*_removedDevice = dev;
+	return B_OK;
+}
+
+
+static void
+pci_release_removed_device(void* removedDevice)
+{
+	atomic_set(&((PCIDev*)removedDevice)->reserved, 0);
+}
+
+
+static status_t
+pci_unconfigure_removed_msi(void* removedDevice)
+{
+	return gPCI->UnconfigureMSI((PCIDev*)removedDevice);
+}
+
+
+/*!	A legacy driver gave a device back that has left the bus. */
+status_t
+pci_unreserve_removed_device(uint8 virtualBus, uint8 device, uint8 function)
+{
+	void* removedDevice;
+	status_t status = pci_get_removed_device(virtualBus, device, function,
+		&removedDevice);
+	if (status == B_OK)
+		pci_release_removed_device(removedDevice);
+	return status;
 }
 
 
@@ -1709,4 +1843,7 @@ pci_hotplug_module_info gPCIHotplugModule = {
 		return gPCI->RescanHotplug(added, removed, true);
 	},
 	.set_removal_hook = pci_device_set_removal_hook,
+	.get_removed_device = pci_get_removed_device,
+	.release_removed_device = pci_release_removed_device,
+	.unconfigure_removed_msi = pci_unconfigure_removed_msi,
 };
