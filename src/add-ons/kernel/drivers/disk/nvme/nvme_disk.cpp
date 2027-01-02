@@ -140,6 +140,8 @@ typedef struct {
 
 	mutex					reset_lock;
 	int32					reset_count;
+	int64					last_completion;
+		// only kept for controllers that take one command at a time
 
 	// features set at init, and again after a controller reset
 	bool					interrupt_coalescing_set;
@@ -698,11 +700,26 @@ was_reset_since(nvme_disk_driver_info* info, int32 resetCount)
 }
 
 
+/*!	Completes the finished commands of \a qpair. If the controller takes only
+	one command at a time, remembers when it last completed one.
+*/
+static void
+poll_qpair(nvme_disk_driver_info* info, struct nvme_qpair* qpair)
+{
+	if (nvme_qpair_poll(qpair, 0) > 0
+		&& (info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) != 0) {
+		atomic_set64(&info->last_completion, system_time());
+	}
+}
+
+
 /*!	Waits for the command that sets \a status. \a resetCount is the
 	controller's reset count from before the command was submitted.
 	If the command does not complete within NVME_COMMAND_TIMEOUT, the
 	controller is reset, which completes the command with an error; the
 	caller can tell from the changed reset count that it may resubmit it.
+	If the controller takes only one command at a time, the others wait in
+	line, so the time then counts from the last command it completed.
 */
 static void
 await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
@@ -718,7 +735,7 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 	while (status == EINPROGRESS) {
 		info->interrupt.Add(&entry);
 
-		nvme_qpair_poll(qpair, 0);
+		poll_qpair(info, qpair);
 
 		if (status != EINPROGRESS)
 			return;
@@ -749,10 +766,21 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			}
 		}
 
-		nvme_qpair_poll(qpair, 0);
+		poll_qpair(info, qpair);
 
 		if (status != EINPROGRESS || system_time() < deadline)
 			continue;
+
+		if ((info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) != 0) {
+			// This command may only have waited for its turn. A lost command
+			// would hold up all others, so as long as some complete, the
+			// controller works.
+			bigtime_t extended = atomic_get64(&info->last_completion) + timeout;
+			if (extended > system_time()) {
+				deadline = extended;
+				continue;
+			}
+		}
 
 		// The controller has not completed the command in time; it has
 		// probably stopped processing commands altogether.
