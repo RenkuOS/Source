@@ -14,6 +14,7 @@
 #include <asm_defs.h>
 
 #include <arch/x86/arch_altcodepatch.h>
+#include <arch/x86/arch_cpu.h>
 
 #include "asm_offsets.h"
 #include "syscall_numbers.h"
@@ -124,3 +125,57 @@ FUNCTION(arch_debug_call_with_fault_handler):
 	movq	$1, %rsi
 	call	longjmp
 FUNCTION_END(arch_debug_call_with_fault_handler)
+
+
+/*!	Load a user segment register in kernel mode. The selector is one userland
+	held, which may name an entry of the team's LDT that another thread has
+	rewritten since into one the register cannot hold. The "movw" then raises
+	#GP, and x86_64_general_protection_fault() sets RDI to 0 and returns to
+	it, so the register gets the null selector instead. No other instruction
+	between x86_64_user_segment_loads and x86_64_user_segment_loads_end may
+	fault.
+*/
+SYMBOL(x86_64_user_segment_loads):
+
+/* void x86_64_load_user_ds(uint16 selector); */
+FUNCTION(x86_64_load_user_ds):
+	movw	%di, %ds
+	ret
+FUNCTION_END(x86_64_load_user_ds)
+
+/* void x86_64_load_user_es(uint16 selector); */
+FUNCTION(x86_64_load_user_es):
+	movw	%di, %es
+	ret
+FUNCTION_END(x86_64_load_user_es)
+
+/* void x86_64_load_user_fs(uint16 selector); */
+FUNCTION(x86_64_load_user_fs):
+	movw	%di, %fs
+	ret
+FUNCTION_END(x86_64_load_user_fs)
+
+/*!	uint64 x86_64_load_user_gs(uint16 selector);
+	Loads a user GS selector in kernel mode. That replaces the GS base, which
+	in kernel mode is the kernel's: this puts the kernel's back and returns the
+	base the load gave, for the caller to install as the user GS base.
+	Interrupts must be disabled.
+*/
+FUNCTION(x86_64_load_user_gs):
+	movl	$IA32_MSR_GS_BASE, %ecx
+	rdmsr
+	movl	%eax, %esi
+	movl	%edx, %r8d
+	movw	%di, %gs
+	rdmsr
+	shlq	$32, %rdx
+	orq		%rax, %rdx
+	movq	%rdx, %r9
+	movl	%esi, %eax
+	movl	%r8d, %edx
+	wrmsr
+	movq	%r9, %rax
+	ret
+FUNCTION_END(x86_64_load_user_gs)
+
+SYMBOL(x86_64_user_segment_loads_end):

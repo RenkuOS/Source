@@ -11,6 +11,8 @@
 
 #define THREAD_SYSCALLS			"thread"
 #define THREAD_SET_GS_BASE		1
+	// buffer: uint64, the GS base for 64-bit code; also sets the GS selector
+	// to 0
 #define THREAD_SET_LDT_ENTRY	2
 	// buffer: struct thread_ldt_entry, for the calling thread's team
 #define THREAD_SET_FS_BASE		3
@@ -32,9 +34,16 @@
 struct thread_ldt_entry {
 	uint32	index;
 	uint32	descriptor[2];
-		// The raw segment descriptor, as the CPU reads it from the table. Only
-		// present, writable 32-bit data segments of DPL 3 are accepted; all
-		// zeros clears the entry.
+		// The raw segment descriptor, as the CPU reads it from the table: a
+		// present segment of DPL 3, either code (16- or 32-bit, readable or
+		// execute-only, not conforming, not 64-bit) or data (read-only or
+		// writable, expanding up or down; 16-bit only when read-only). Any
+		// base and limit. All zeros clears the entry, which then is all
+		// zeros, as one never set: loading its selector faults, and LSL,
+		// LAR, VERR and VERW fail on it. An entry may be set again or
+		// cleared while threads hold its selector: the kernel loads the null
+		// selector instead of one that no longer fits a register, and an
+		// IRET that faults on CS or SS becomes the thread's #GP.
 };
 
 struct thread_debug_registers {

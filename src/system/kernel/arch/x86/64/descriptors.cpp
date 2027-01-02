@@ -415,6 +415,15 @@ x86_64_general_protection_fault(iframe* frame)
 		}
 	}
 
+	// A user segment register the kernel loads again may name an LDT entry
+	// that no longer fits it: load the null selector instead (see arch.S).
+	if (!IFRAME_IS_USER(frame)
+		&& frame->ip >= (addr_t)x86_64_user_segment_loads
+		&& frame->ip < (addr_t)x86_64_user_segment_loads_end) {
+		frame->di = 0;
+		return;
+	}
+
 	x86_unexpected_exception(frame);
 }
 
