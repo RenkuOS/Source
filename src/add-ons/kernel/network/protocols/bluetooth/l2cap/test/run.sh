@@ -27,8 +27,23 @@ next=$(grep -n '^l2cap_error_received(' "$source" | cut -d: -f1)
 sed -n "$((first - 1)),$((next - 2))p" "$source" > "$work/receive_data.inc"
 grep -q '^l2cap_receive_data(' "$work/receive_data.inc"
 
+# L2capEndpoint::_SendFixed(), if the revision has it
+fixed=$here/../l2cap_le.cpp
+if [ -n "$1" ]; then
+	fixed=$work/l2cap_le.cpp
+	(cd "$top" && git show \
+		"$1:src/add-ons/kernel/network/protocols/bluetooth/l2cap/l2cap_le.cpp") \
+		> "$fixed" 2> /dev/null || true
+fi
+send=
+if grep -q '^L2capEndpoint::_SendFixed(' "$fixed"; then
+	first=$(grep -n '^L2capEndpoint::_SendFixed(' "$fixed" | cut -d: -f1)
+	sed -n "$((first - 1)),/^}/p" "$fixed" > "$work/send_fixed.inc"
+	send="-DSEND_FIXED_SOURCE=\"$work/send_fixed.inc\""
+fi
+
 c++ -std=c++17 -g -O0 -Wall -Wno-unused-function -Wno-unused-variable \
 	-fsanitize=address,undefined \
-	-DRECEIVE_DATA_SOURCE="\"$work/receive_data.inc\"" \
+	-DRECEIVE_DATA_SOURCE="\"$work/receive_data.inc\"" $send \
 	-o "$work/test" "$here/receive_data_test.cpp"
 ASAN_OPTIONS=detect_leaks=0 "$work/test"
