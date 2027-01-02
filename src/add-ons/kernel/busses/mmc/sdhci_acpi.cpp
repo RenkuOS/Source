@@ -46,15 +46,14 @@ sdhci_acpi_scan_parse_callback(ACPI_RESOURCE *res, void *context)
 		crs->addr_bas = res->Data.FixedMemory32.Address;
 		crs->addr_len = res->Data.FixedMemory32.AddressLength;
 	} else if (res->Type == ACPI_RESOURCE_TYPE_IRQ) {
-		crs->irq = res->Data.Irq.Interrupt;
-		//crs->irq_triggering = res->Data.Irq.Triggering;
-		//crs->irq_polarity = res->Data.Irq.Polarity;
-		//crs->irq_shareable = res->Data.Irq.Shareable;
+		if (res->Data.Irq.InterruptCount > 0)
+			crs->irq = res->Data.Irq.Interrupts[0];
 	} else if (res->Type == ACPI_RESOURCE_TYPE_EXTENDED_IRQ) {
-		crs->irq = res->Data.ExtendedIrq.Interrupt;
-		//crs->irq_triggering = res->Data.ExtendedIrq.Triggering;
-		//crs->irq_polarity = res->Data.ExtendedIrq.Polarity;
-		//crs->irq_shareable = res->Data.ExtendedIrq.Shareable;
+		// Leave unrepresentable lines to the ACPI polling path.
+		if (res->Data.ExtendedIrq.InterruptCount > 0
+			&& res->Data.ExtendedIrq.Interrupts[0] < 255) {
+			crs->irq = (uint8)res->Data.ExtendedIrq.Interrupts[0];
+		}
 	}
 
 	return B_OK;
@@ -66,15 +65,26 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 	CALLED();
 
 	// Get the ACPI driver and device
-	acpi_device_module_info* acpi;
-	acpi_device device;
+	driver_module_info* driver;
+	void* cookie;
 
 	device_node* parent = gDeviceManager->get_parent_node(node);
+	if (parent == NULL)
+		return B_NO_INIT;
 	device_node* acpiParent = gDeviceManager->get_parent_node(parent);
-	gDeviceManager->get_driver(acpiParent, (driver_module_info**)&acpi,
-			(void**)&device);
-	gDeviceManager->put_node(acpiParent);
 	gDeviceManager->put_node(parent);
+	if (acpiParent == NULL)
+		return B_NO_INIT;
+	status_t result = gDeviceManager->get_driver(acpiParent, &driver, &cookie);
+	gDeviceManager->put_node(acpiParent);
+	if (result != B_OK)
+		return result;
+
+	if (driver == NULL || cookie == NULL)
+		return B_BAD_DATA;
+	acpi_device_module_info* acpi
+		= reinterpret_cast<acpi_device_module_info*>(driver);
+	acpi_device device = static_cast<acpi_device>(cookie);
 
 	// Put the controller into D0. On Intel Bay Trail tablets, _PS0 of the
 	// SDIO controller also switches on the power of the Wi-Fi module behind
@@ -87,7 +97,7 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 	// Ignore invalid bars
 	TRACE("Register SD bus\n");
 
-	struct sdhci_crs crs;
+	struct sdhci_crs crs = {};
 	if(acpi->walk_resources(device, (ACPI_STRING)"_CRS",
 			sdhci_acpi_scan_parse_callback, &crs) != B_OK) {
 		ERROR("Couldn't scan ACPI register set\n");
@@ -96,31 +106,28 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 
 	TRACE("addr: %" B_PRIx32 " len: %" B_PRIx32 "\n", crs.addr_bas, crs.addr_len);
 
-	if (crs.addr_bas == 0 || crs.addr_len == 0) {
+	if (crs.addr_bas == 0 || (crs.addr_bas & 3) != 0
+		|| crs.addr_len < sizeof(registers)
+		|| crs.addr_len - 1 > UINT32_MAX - crs.addr_bas) {
 		ERROR("No registers to map\n");
 		return B_IO_ERROR;
 	}
 
-	// map the slot registers
-	area_id	regs_area;
-	struct registers* _regs;
-	regs_area = map_physical_memory("sdhc_regs_map",
-		crs.addr_bas, crs.addr_len, B_ANY_KERNEL_BLOCK_ADDRESS,
-		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, (void**)&_regs);
-
-	if (regs_area < B_OK) {
+	void* mapped;
+	area_id regsArea = map_physical_memory("sdhc_regs_map",
+		crs.addr_bas, sizeof(registers), B_ANY_KERNEL_BLOCK_ADDRESS,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, &mapped);
+	if (regsArea < B_OK) {
 		ERROR("Could not map registers\n");
-		return B_BAD_VALUE;
+		return regsArea;
 	}
 
-	// the interrupt is shared between all busses in an SDHC controller, but
-	// they each register an handler. Not a problem, we will just test the
-	// interrupt registers for all busses one after the other and find no
-	// interrupts on the idle busses.
+	// Slots share the interrupt. Each handler checks its own status.
+	registers* regs = static_cast<registers*>(mapped);
 	uint8_t irq = crs.irq;
 	TRACE("irq interrupt line: %d\n", irq);
 
-	SdhciBus* bus = new(std::nothrow) SdhciBus(_regs, irq, true);
+	SdhciBus* bus = new(std::nothrow) SdhciBus(regs, irq, true);
 
 	status_t status = B_NO_MEMORY;
 	if (bus != NULL)
@@ -130,7 +137,7 @@ init_bus_acpi(device_node* node, void** bus_cookie)
 		if (bus != NULL)
 			delete bus;
 		else
-			delete_area(regs_area);
+			delete_area(regsArea);
 		return status;
 	}
 
@@ -146,13 +153,6 @@ register_child_devices_acpi(void* cookie)
 {
 	CALLED();
 	SdhciDevice* context = (SdhciDevice*)cookie;
-	device_node* parent = gDeviceManager->get_parent_node(context->fNode);
-	acpi_device_module_info* acpi;
-	acpi_device* device;
-
-	gDeviceManager->get_driver(parent, (driver_module_info**)&acpi,
-		(void**)&device);
-
 	TRACE("register_child_devices\n");
 
 	char prettyName[25];
@@ -178,12 +178,8 @@ register_child_devices_acpi(void* cookie)
 		// private data to identify device
 		{ NULL }
 	};
-	device_node* node;
-	if (gDeviceManager->register_node(context->fNode,
-			SDHCI_ACPI_MMC_BUS_MODULE_NAME, attrs, NULL,
-			&node) != B_OK)
-		return B_BAD_VALUE;
-	return B_OK;
+	return gDeviceManager->register_node(context->fNode,
+		SDHCI_ACPI_MMC_BUS_MODULE_NAME, attrs, NULL, NULL);
 }
 
 float
