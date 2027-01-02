@@ -17,6 +17,7 @@
 
 #include <arch/smp.h>
 #include <boot/kernel_args.h>
+#include <cpu.h>
 #include <util/AutoLock.h>
 #include <vm/vm.h>
 #include <vm/vm_page.h>
@@ -174,6 +175,11 @@ struct X86PagingMethodPAE::ToPAESwitcher {
 private:
 	static void _EnablePAE(void* physicalPDPT, int cpu)
 	{
+		// The double fault task gate loads cr3 from its TSS. The page directory
+		// set there earlier can't be used once PAE is enabled. The PDPT works
+		// in both modes, see Switch().
+		gCPU[cpu].arch.double_fault_tss.cr3 = (addr_t)physicalPDPT;
+
 		x86_write_cr3((addr_t)physicalPDPT);
 		x86_write_cr4(x86_read_cr4() | IA32_CR4_PAE);
 	}
