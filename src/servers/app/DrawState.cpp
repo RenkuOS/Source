@@ -19,7 +19,10 @@
 #include <new>
 #include <stdio.h>
 
+#include <agg_path_storage.h>
+
 #include <Region.h>
+#include <Shape.h>
 #include <ShapePrivate.h>
 
 #include "AlphaMask.h"
@@ -29,6 +32,130 @@
 
 
 using std::nothrow;
+
+
+static const uint32 kArcOps = OP_LARGE_ARC_TO_CW | OP_LARGE_ARC_TO_CCW
+	| OP_SMALL_ARC_TO_CW | OP_SMALL_ARC_TO_CCW;
+
+
+//!	Builds the same path as Painter::_IterateShapeData().
+class ShapePathBuilder : public BShapeIterator {
+public:
+	ShapePathBuilder(agg::path_storage& path)
+		:
+		fPath(path)
+	{
+	}
+
+	virtual status_t IterateMoveTo(BPoint* point)
+	{
+		fPath.move_to(point->x, point->y);
+		return B_OK;
+	}
+
+	virtual status_t IterateLineTo(int32 lineCount, BPoint* points)
+	{
+		for (; lineCount > 0; lineCount--, points++)
+			fPath.line_to(points->x, points->y);
+		return B_OK;
+	}
+
+	virtual status_t IterateBezierTo(int32 bezierCount, BPoint* points)
+	{
+		for (; bezierCount > 0; bezierCount--, points += 3) {
+			fPath.curve4(points[0].x, points[0].y, points[1].x, points[1].y,
+				points[2].x, points[2].y);
+		}
+		return B_OK;
+	}
+
+	virtual status_t IterateArcTo(float& rx, float& ry, float& angle,
+		bool largeArc, bool counterClockWise, BPoint& point)
+	{
+		fPath.arc_to(rx, ry, angle, largeArc, !counterClockWise, point.x,
+			point.y);
+		return B_OK;
+	}
+
+	virtual status_t IterateClose()
+	{
+		fPath.close_polygon();
+		return B_OK;
+	}
+
+private:
+	agg::path_storage&	fPath;
+};
+
+
+/*!	Copies \a shape to \a converted with Bezier curves instead of arcs, as
+	Painter would draw them. Unlike the radii and angle of an arc, all of their
+	points can be transformed, and together they enclose the shape.
+	Returns \c false if there are no arcs, or if it cannot be converted.
+*/
+static bool
+convert_arcs(const shape_data& shape, shape_data& converted)
+{
+	int32 i = 0;
+	while (i < shape.opCount && (shape.opList[i] & kArcOps) == 0)
+		i++;
+	if (i >= shape.opCount)
+		return false;
+
+	// The iterator doesn't read past the points if the counts don't match.
+	BShape source;
+	BShape::Private(source).SetData(shape.opCount, shape.ptCount, shape.opList,
+		shape.ptList);
+	agg::path_storage path;
+	ShapePathBuilder(path).Iterate(&source);
+
+	// Neither needs more entries than there are vertices.
+	const int32 vertexCount = path.total_vertices();
+	if (vertexCount == 0)
+		return false;
+	uint32* ops = new(nothrow) uint32[vertexCount];
+	BPoint* points = new(nothrow) BPoint[vertexCount];
+	if (ops == NULL || points == NULL) {
+		delete[] ops;
+		delete[] points;
+		return false;
+	}
+
+	int32 opCount = 0;
+	int32 pointCount = 0;
+	for (int32 vertex = 0; vertex < vertexCount;) {
+		double x;
+		double y;
+		const unsigned command = path.vertex(vertex, &x, &y);
+		int32 count = 1;
+		if (agg::is_move_to(command))
+			ops[opCount++] = OP_MOVETO;
+		else if (agg::is_line_to(command))
+			ops[opCount++] = OP_LINETO | 1;
+		else if (agg::is_curve4(command)) {
+			ops[opCount++] = OP_BEZIERTO | 3;
+			count = 3;
+		} else {
+			ops[opCount++] = OP_CLOSE;
+			vertex++;
+			continue;
+		}
+
+		for (; count > 0; count--) {
+			path.vertex(vertex++, &x, &y);
+			points[pointCount++].Set(x, y);
+		}
+	}
+
+	converted.opList = ops;
+	converted.opCount = opCount;
+	converted.opSize = opCount * sizeof(uint32);
+	converted.ptList = points;
+	converted.ptCount = pointCount;
+	converted.ptSize = pointCount * sizeof(BPoint);
+	converted.fOwnsMemory = true;
+	return true;
+}
 
 
 DrawState::DrawState()
@@ -525,6 +652,10 @@ DrawState::ClipToShape(shape_data* shape, bool inverse)
 {
 	if (shape->ptCount == 0)
 		return;
+
+	shape_data converted;
+	if (convert_arcs(*shape, converted))
+		shape = &converted;
 
 	if (!fCombinedTransform.IsIdentity())
 		fCombinedTransform.Apply(shape->ptList, shape->ptCount);
