@@ -84,7 +84,8 @@ typedef struct rw_lock {
 
 #define RW_LOCK_FLAG_CLONE_NAME	0x1
 #define RW_LOCK_SPINNER_COUNT_BASE	0x100
-	// the bits above count the writers that spin before they queue up
+	// the bits above count the threads that spin before they queue up, and the
+	// waiting writers that were woken to compete for the lock
 #define RW_LOCK_SPINNER_MASK	0x7fffff00
 
 
