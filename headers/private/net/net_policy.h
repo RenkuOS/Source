@@ -39,13 +39,14 @@
 // The version of this interface. The haiku package provides it as the
 // resolvable net_policy (src/data/package_infos/generic/haiku), so that a
 // firewall's package can require it; change both together.
-#define NET_POLICY_VERSION			1
+#define NET_POLICY_VERSION			2
 
 // generic syscall functions
 #define NET_POLICY_ATTACH			1	// port_id: become the decider
 #define NET_POLICY_DETACH			2	// no argument: stop deciding cleanly
 #define NET_POLICY_VERDICTS			3	// net_policy_verdict_info[]
 #define NET_POLICY_FLUSH			4	// no argument: forget every verdict
+#define NET_POLICY_SHUTDOWN			5	// net_policy_shutdown (version 2)
 
 // message codes written to the decider's port
 #define NET_POLICY_QUESTION			'npQu'	// net_policy_question
@@ -90,6 +91,25 @@ typedef struct net_policy_verdict_info {
 	struct sockaddr_storage	local;
 	struct sockaddr_storage	peer;
 } net_policy_verdict_info;
+
+/*!	Cuts established connections that the decider now denies: shuts down
+	(SHUT_RDWR) the connected TCP and UDP sockets of \a team (-1: of every
+	team) whose peer matches \a peer. An empty address in \a peer matches
+	any address, port 0 any port. Returns how many in \a count.
+	Connections waiting for accept() are cut too, and a connection still
+	being made is given up. It's an orderly shutdown: what is already
+	queued to send still goes out. \a team is the team the decider was
+	asked about: the one that called connect(), or for an accepted
+	connection the team of the listening socket. This holds for UDP too,
+	although UDP asks the decider about the team that sends, which can
+	differ from the one that connected. A connection that failed or is
+	over isn't counted.
+*/
+typedef struct net_policy_shutdown {
+	team_id					team;
+	int32					count;		// out
+	struct sockaddr_storage	peer;
+} net_policy_shutdown;
 
 /*!	A DNS answer a program received over UDP, for naming the addresses it
 	connects to next. The DNS message follows this header in the port

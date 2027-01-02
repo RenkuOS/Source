@@ -10,6 +10,7 @@
 #include "device_interfaces.h"
 #include "stack_private.h"
 
+#include <netinet/in.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -75,6 +76,12 @@ struct net_socket_private : net_socket,
 
 	bool						is_connected;
 	bool						is_in_socket_list;
+	bool						is_closed;
+		// set under sSocketLock: the program closed it, though the
+		// protocol may keep it a while (TIME_WAIT)
+	team_id						connect_team;
+		// set under sSocketLock: the team that called connect(), which the
+		// policy is asked about; -1 if none did
 };
 
 
@@ -102,7 +109,9 @@ net_socket_private::net_socket_private()
 	child_count(0),
 	select_pool(NULL),
 	is_connected(false),
-	is_in_socket_list(false)
+	is_in_socket_list(false),
+	is_closed(false),
+	connect_team(-1)
 {
 	first_protocol = NULL;
 	first_info = NULL;
@@ -523,6 +532,10 @@ status_t
 socket_close(net_socket* _socket)
 {
 	net_socket_private* socket = (net_socket_private*)_socket;
+	{
+		MutexLocker _(sSocketLock);
+		socket->is_closed = true;
+	}
 	return socket->first_info->close(socket->first_protocol);
 }
 
@@ -1137,6 +1150,12 @@ socket_connect(net_socket* socket, const struct sockaddr* address,
 	status_t status = bind_if_needed(socket);
 	if (status != B_OK)
 		return status;
+
+	{
+		MutexLocker _(sSocketLock);
+		((net_socket_private*)socket)->connect_team
+			= team_get_current_team_id();
+	}
 
 	LocalDelivery delivery;
 	return socket->first_info->connect(socket->first_protocol, address);
@@ -1760,6 +1779,165 @@ socket_shutdown(net_socket* socket, int direction)
 }
 
 
+/*!	Whether \a socket is a connected IP socket of \a team (-1: any) to a
+	peer matching \a pattern (see socket_shutdown_connections()). Its team
+	is the one the policy was asked about: the team that connected it, or
+	the one that opened it (for an accepted one, its listener's).
+	sSocketLock must be held, or for a child waiting for accept(), its
+	parent's lock: its program can't close it before accepting it.
+*/
+static bool
+is_connection_to(net_socket_private* socket, team_id team,
+	const sockaddr* pattern)
+{
+	const sockaddr_storage& peer = socket->peer;
+	const team_id socketTeam = socket->connect_team >= 0
+		? socket->connect_team : socket->owner;
+	if ((socket->family != AF_INET && socket->family != AF_INET6)
+		|| (team != -1 && socketTeam != team)
+		|| socket->is_closed || (socket->options & SO_ACCEPTCONN) != 0
+		|| peer.ss_len == 0 || peer.ss_family != pattern->sa_family) {
+		return false;
+	}
+
+	if (pattern->sa_family == AF_INET) {
+		const sockaddr_in& to = (const sockaddr_in&)peer;
+		const sockaddr_in& match = *(const sockaddr_in*)pattern;
+		return (match.sin_addr.s_addr == INADDR_ANY
+				|| match.sin_addr.s_addr == to.sin_addr.s_addr)
+			&& (match.sin_port == 0 || match.sin_port == to.sin_port);
+	}
+	if (pattern->sa_family == AF_INET6) {
+		const sockaddr_in6& to = (const sockaddr_in6&)peer;
+		const sockaddr_in6& match = *(const sockaddr_in6*)pattern;
+		static const in6_addr kAny = {};
+		return (memcmp(&match.sin6_addr, &kAny, sizeof(kAny)) == 0
+				|| memcmp(&match.sin6_addr, &to.sin6_addr,
+					sizeof(in6_addr)) == 0)
+			&& (match.sin6_port == 0 || match.sin6_port == to.sin6_port);
+	}
+	return false;
+}
+
+
+/*!	Whether \a socket is a listening IP socket of \a team (-1: any), whose
+	children waiting for accept() socket_shutdown_connections() looks at.
+	sSocketLock must be held.
+*/
+static bool
+is_listener_of(net_socket_private* socket, team_id team)
+{
+	return (socket->family == AF_INET || socket->family == AF_INET6)
+		&& (team == -1 || socket->owner == team) && !socket->is_closed
+		&& (socket->options & SO_ACCEPTCONN) != 0;
+}
+
+
+/*!	References to sockets, released when it goes away: with no lock held,
+	as releasing the last one takes sSocketLock.
+*/
+struct SocketReferences {
+	SocketReferences()
+		:
+		sockets(NULL),
+		count(0),
+		capacity(0)
+	{
+	}
+
+	~SocketReferences()
+	{
+		for (int32 i = 0; i < count; i++)
+			socket_release(sockets[i]);
+		free(sockets);
+	}
+
+	//! Returns false when out of memory; a socket being destroyed is skipped.
+	bool Add(net_socket_private* socket)
+	{
+		if (count == capacity) {
+			int32 newCapacity = capacity == 0 ? 16 : capacity * 2;
+			net_socket_private** newSockets = (net_socket_private**)realloc(
+				sockets, newCapacity * sizeof(net_socket_private*));
+			if (newSockets == NULL)
+				return false;
+			sockets = newSockets;
+			capacity = newCapacity;
+		}
+		if (socket_acquire(socket))
+			sockets[count++] = socket;
+		return true;
+	}
+
+	net_socket_private**	sockets;
+	int32					count;
+	int32					capacity;
+};
+
+
+/*!	Shuts down (SHUT_RDWR) the connected IP sockets of \a team (-1: of any
+	team) whose peer matches \a peer: an empty address matches any address,
+	port 0 any port. A firewall uses this to cut connections that a changed
+	rule now denies. Connections waiting for accept() are cut too, and so is
+	a connection still being made. A connection that failed or is over isn't
+	counted. Returns how many sockets were shut down.
+*/
+int32
+socket_shutdown_connections(team_id team, const sockaddr* peer)
+{
+	if (peer == NULL || team < -1
+		|| (peer->sa_family != AF_INET && peer->sa_family != AF_INET6)) {
+		return B_BAD_VALUE;
+	}
+
+	// The references are taken under sSocketLock, and the protocols asked
+	// outside it, as their locks come first (TCPEndpoint::fLock ->
+	// sSocketLock). A reference keeps the protocols until it is released.
+	SocketReferences connections;
+	SocketReferences listeners;
+	{
+		MutexLocker locker(sSocketLock);
+		SocketList::Iterator iterator = sSocketList.GetIterator();
+		while (net_socket_private* socket = iterator.Next()) {
+			if ((is_connection_to(socket, team, peer)
+					&& !connections.Add(socket))
+				|| (is_listener_of(socket, team) && !listeners.Add(socket))) {
+				return B_NO_MEMORY;
+			}
+		}
+	}
+
+	// A listener's children waiting for accept() aren't in sSocketList.
+	// They are looked at under the listener's lock, which comes before
+	// sSocketLock (see RemoveFromParent()).
+	for (int32 i = 0; i < listeners.count; i++) {
+		net_socket_private* listener = listeners.sockets[i];
+		MutexLocker locker(listener->lock);
+		SocketList* lists[] = {
+			&listener->pending_children, &listener->connected_children };
+		for (size_t j = 0; j < B_COUNT_OF(lists); j++) {
+			SocketList::Iterator iterator = lists[j]->GetIterator();
+			while (net_socket_private* child = iterator.Next()) {
+				if (is_connection_to(child, team, peer)
+					&& !connections.Add(child)) {
+					return B_NO_MEMORY;
+				}
+			}
+		}
+	}
+
+	int32 shutDown = 0;
+	for (int32 i = 0; i < connections.count; i++) {
+		net_socket_private* socket = connections.sockets[i];
+		if (socket->first_info->shutdown(socket->first_protocol, SHUT_RDWR)
+				== B_OK) {
+			shutDown++;
+		}
+	}
+	return shutDown;
+}
+
+
 status_t
 socket_socketpair(int family, int type, int protocol, net_socket* sockets[2])
 {
@@ -1916,5 +2094,6 @@ net_socket_module_info gNetSocketModule = {
 	socket_shutdown,
 	socket_socketpair,
 
-	socket_get_owner
+	socket_get_owner,
+	socket_shutdown_connections
 };

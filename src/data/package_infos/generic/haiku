@@ -25,8 +25,9 @@ provides {
 	haiku=%HAIKU_VERSION% compat>=R1~beta1
 #endif
 	// The network/policy kernel module (a firewall asks it to hold
-	// connections): its interface, net_policy.h, version 1.
-	net_policy=1
+	// connections): its interface, net_policy.h, version 2 (which adds
+	// NET_POLICY_SHUTDOWN to version 1).
+	net_policy=2 compat>=1
 	cmd:arp
 	cmd:chop
 	cmd:clear
