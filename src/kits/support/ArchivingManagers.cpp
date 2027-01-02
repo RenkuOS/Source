@@ -12,6 +12,7 @@
 #include <syslog.h>
 #include <typeinfo>
 
+#include <Layout.h>
 #include <StackOrHeapArray.h>
 #include <UnarchivingPrivate.h>
 
@@ -264,6 +265,7 @@ BUnarchiveManager::BUnarchiveManager(BMessage* archive)
 	:
 	BManagerBase(archive, BManagerBase::UNARCHIVE_MANAGER),
 	fObjects(NULL),
+	fTopLevelObject(NULL),
 	fObjectCount(0),
 	fTokenInProgress(0),
 	fRefCount(0),
@@ -392,8 +394,20 @@ BUnarchiveManager::UnarchiverLeaving(const BUnarchiver* unarchiver,
 		syslog(LOG_ERR, "An error occured during unarchival, cleaning up.");
 		for (int32 i = 1; i < fObjectCount; i++) {
 			if (!fObjects[i].adopted)
+				_ReleaseLayoutItems(fObjects[i].archivable);
+		}
+		if (fTopLevelObject != NULL && !fObjects[0].adopted)
+			_ReleaseLayoutItems(fTopLevelObject);
+
+		for (int32 i = 1; i < fObjectCount; i++) {
+			if (!fObjects[i].adopted)
 				delete fObjects[i].archivable;
 		}
+
+		// If another object of the session adopted the top-level object, it
+		// was deleted with that one.
+		if (fTopLevelObject != NULL && !fObjects[0].adopted)
+			delete fTopLevelObject;
 	}
 
 	status_t result = fError;
@@ -417,6 +431,17 @@ BUnarchiveManager::AssumeOwnership(BArchivable* archivable)
 	int32 token = _IndexOf(archivable);
 	if (token != NULL_TOKEN)
 		fObjects[token].adopted = true;
+}
+
+
+/*!	The session was started by BUnarchiver::InstantiateObject(), which hands
+	out \a object only when the session succeeds. When it fails, delete
+	\a object with the other objects nobody took ownership of.
+*/
+void
+BUnarchiveManager::DeleteTopLevelOnError(BArchivable* object)
+{
+	fTopLevelObject = object;
 }
 
 
@@ -449,6 +474,30 @@ BUnarchiveManager::_IndexOf(const BArchivable* archivable)
 	}
 
 	return NULL_TOKEN;
+}
+
+
+/*!	A layout without a target view keeps its items when it is deleted, and
+	calls debugger() if it still has any. Remove them, also from the layouts
+	among them, and give up the layout's ownership of them, so that they are
+	deleted with the other objects nobody owns.
+*/
+void
+BUnarchiveManager::_ReleaseLayoutItems(BArchivable* archivable)
+{
+	BLayout* layout = dynamic_cast<BLayout*>(archivable);
+	if (layout == NULL || layout->TargetView() != NULL)
+		return;
+
+	for (int32 i = layout->CountItems() - 1; i >= 0; i--) {
+		BLayoutItem* item = layout->RemoveItem(i);
+		_ReleaseLayoutItems(item);
+
+		if (_IndexOf(item) != NULL_TOKEN)
+			RelinquishOwnership(item);
+		else
+			delete item;
+	}
 }
 
 

@@ -11,9 +11,12 @@
 #include <Archivable.h>
 #include <Debug.h>
 #include <Entry.h>
+#include <GroupLayout.h>
 #include <Message.h>
 #include <Path.h>
 #include <Roster.h>
+#include <SpaceLayoutItem.h>
+#include <View.h>
 
 #include <TestSuiteAddon.h>
 #include <TestUtils.h>
@@ -98,6 +101,253 @@ private:
 };
 
 
+// An object whose managed unarchiving always fails in AllUnarchived().
+class TFailingUnarchive : public BArchivable {
+public:
+	TFailingUnarchive(BMessage* archive)
+		:
+		BArchivable(archive)
+	{
+		sAlive++;
+	}
+
+	~TFailingUnarchive()
+	{
+		sAlive--;
+	}
+
+	status_t AllUnarchived(const BMessage* archive)
+	{
+		return B_ERROR;
+	}
+
+	static BArchivable* Instantiate(BMessage* archive);
+
+	static int32 sAlive;
+};
+
+
+int32 TFailingUnarchive::sAlive = 0;
+
+
+BArchivable*
+TFailingUnarchive::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TFailingUnarchive"))
+		return new TFailingUnarchive(archive);
+
+	return NULL;
+}
+
+
+class TAdoptingChild;
+
+
+// The top-level object of an archive, with a child that adopts it again
+// when it is unarchived.
+class TAdoptedParent : public BArchivable {
+public:
+	TAdoptedParent()
+		:
+		fChild(NULL)
+	{
+		sAlive++;
+	}
+
+	TAdoptedParent(BMessage* archive)
+		:
+		BArchivable(BUnarchiver::PrepareArchive(archive)),
+		fChild(NULL)
+	{
+		sAlive++;
+		BUnarchiver unarchiver(archive);
+		unarchiver.EnsureUnarchived("child");
+	}
+
+	~TAdoptedParent()
+	{
+		sAlive--;
+	}
+
+	status_t Archive(BMessage* into, bool deep = true) const;
+
+	static BArchivable* Instantiate(BMessage* archive);
+
+	TAdoptingChild* fChild;
+
+	static int32 sAlive;
+};
+
+
+// Takes ownership of its parent in AllUnarchived(), and then fails.
+class TAdoptingChild : public BArchivable {
+public:
+	TAdoptingChild(TAdoptedParent* parent)
+		:
+		fParent(parent),
+		fOwnsParent(false)
+	{
+		sAlive++;
+	}
+
+	TAdoptingChild(BMessage* archive)
+		:
+		BArchivable(archive),
+		fParent(NULL),
+		fOwnsParent(false)
+	{
+		sAlive++;
+	}
+
+	~TAdoptingChild()
+	{
+		if (fOwnsParent)
+			delete fParent;
+		sAlive--;
+	}
+
+	status_t Archive(BMessage* into, bool deep = true) const
+	{
+		BArchiver archiver(into);
+		status_t status = BArchivable::Archive(into, deep);
+		if (status == B_OK)
+			status = archiver.AddArchivable("parent", fParent, deep);
+		return archiver.Finish(status);
+	}
+
+	status_t AllUnarchived(const BMessage* archive)
+	{
+		BUnarchiver unarchiver(archive);
+		if (unarchiver.FindObject("parent", BUnarchiver::B_ASSUME_OWNERSHIP,
+				fParent) == B_OK) {
+			fOwnsParent = true;
+		}
+		return B_ERROR;
+	}
+
+	static BArchivable* Instantiate(BMessage* archive);
+
+	static int32 sAlive;
+
+private:
+	TAdoptedParent* fParent;
+	bool fOwnsParent;
+};
+
+
+int32 TAdoptedParent::sAlive = 0;
+int32 TAdoptingChild::sAlive = 0;
+
+
+status_t
+TAdoptedParent::Archive(BMessage* into, bool deep) const
+{
+	BArchiver archiver(into);
+	status_t status = BArchivable::Archive(into, deep);
+	if (status == B_OK)
+		status = archiver.AddArchivable("child", fChild, deep);
+	return archiver.Finish(status);
+}
+
+
+BArchivable*
+TAdoptedParent::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TAdoptedParent"))
+		return new TAdoptedParent(archive);
+
+	return NULL;
+}
+
+
+BArchivable*
+TAdoptingChild::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TAdoptingChild"))
+		return new TAdoptingChild(archive);
+
+	return NULL;
+}
+
+
+// A layout item that counts its instances.
+class TCountedItem : public BSpaceLayoutItem {
+public:
+	TCountedItem()
+		:
+		BSpaceLayoutItem(BSize(), BSize(), BSize(), BAlignment())
+	{
+		sAlive++;
+	}
+
+	TCountedItem(BMessage* archive)
+		:
+		BSpaceLayoutItem(archive)
+	{
+		sAlive++;
+	}
+
+	~TCountedItem()
+	{
+		sAlive--;
+	}
+
+	static BArchivable* Instantiate(BMessage* archive);
+
+	static int32 sAlive;
+};
+
+
+int32 TCountedItem::sAlive = 0;
+
+
+BArchivable*
+TCountedItem::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TCountedItem"))
+		return new TCountedItem(archive);
+
+	return NULL;
+}
+
+
+// A layout item whose AllUnarchived() fails.
+class TFailingItem : public TCountedItem {
+public:
+	TFailingItem()
+	{
+	}
+
+	TFailingItem(BMessage* archive)
+		:
+		TCountedItem(archive)
+	{
+	}
+
+	status_t AllUnarchived(const BMessage* archive)
+	{
+		return B_ERROR;
+	}
+
+	static BArchivable* Instantiate(BMessage* archive);
+};
+
+
+BArchivable*
+TFailingItem::Instantiate(BMessage* archive)
+{
+	if (validate_instantiation(archive, "TFailingItem"))
+		return new TFailingItem(archive);
+
+	return NULL;
+}
+
+
+// A layout item that has no Instantiate(), so it can't be unarchived.
+class TUnknownItem : public TCountedItem {
+};
+
+
 class ArchivableTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST_SUITE(ArchivableTest);
 	//CPPUNIT_TEST(Perform_ZeroCodeNullArg_ReturnsError);
@@ -105,6 +355,10 @@ class ArchivableTest : public CppUnit::TestFixture {
 	CPPUNIT_TEST(Archive_ValidArchiveShallow_ReturnsOk);
 	CPPUNIT_TEST(Archive_NullArchiveDeep_ReturnsBadValue);
 	CPPUNIT_TEST(Archive_ValidArchiveDeep_ReturnsOk);
+	CPPUNIT_TEST(InstantiateObject_FailedSession_DeletesObject);
+	CPPUNIT_TEST(InstantiateObject_FailedSessionAdopted_DeletesObjectOnce);
+	CPPUNIT_TEST(InstantiateObject_FailedLayout_DeletesItems);
+	CPPUNIT_TEST(InstantiateObject_FailedLayoutItem_DeletesItems);
 	CPPUNIT_TEST(Instantiate_PlainArchivable_ReturnsNull);
 	CPPUNIT_TEST_SUITE_END();
 
@@ -147,6 +401,51 @@ public:
 		CPPUNIT_ASSERT_EQUAL(0, strcmp(name, "BArchivable"));
 	}
 
+	void InstantiateObject_FailedSession_DeletesObject()
+	{
+		BMessage archive;
+		archive.AddString("class", "TFailingUnarchive");
+		archive.AddBool("_managed_archive", true);
+
+		TFailingUnarchive* object = NULL;
+		CPPUNIT_ASSERT_EQUAL(B_ERROR,
+			BUnarchiver::InstantiateObject(&archive, object));
+		CPPUNIT_ASSERT(object == NULL);
+		CPPUNIT_ASSERT_EQUAL(0, TFailingUnarchive::sAlive);
+	}
+
+	void InstantiateObject_FailedSessionAdopted_DeletesObjectOnce()
+	{
+		BMessage archive;
+		{
+			TAdoptedParent parent;
+			TAdoptingChild child(&parent);
+			parent.fChild = &child;
+			CPPUNIT_ASSERT_EQUAL(B_OK, parent.Archive(&archive, true));
+		}
+
+		// the child owns the parent when the session fails: deleting the
+		// child deletes the parent
+		TAdoptedParent* object = NULL;
+		CPPUNIT_ASSERT_EQUAL(B_ERROR,
+			BUnarchiver::InstantiateObject(&archive, object));
+		CPPUNIT_ASSERT(object == NULL);
+		CPPUNIT_ASSERT_EQUAL(0, TAdoptingChild::sAlive);
+		CPPUNIT_ASSERT_EQUAL(0, TAdoptedParent::sAlive);
+	}
+
+	void InstantiateObject_FailedLayout_DeletesItems()
+	{
+		// The layout adds the first item and fails at the second.
+		_CheckFailedLayout(new TUnknownItem);
+	}
+
+	void InstantiateObject_FailedLayoutItem_DeletesItems()
+	{
+		// The layout takes both items, then the second one fails.
+		_CheckFailedLayout(new TFailingItem);
+	}
+
 	void Instantiate_PlainArchivable_ReturnsNull()
 	{
 		// Any team can send such an archive to a BShelf; it must fail
@@ -155,6 +454,30 @@ public:
 		archive.AddString("class", "BArchivable");
 		CPPUNIT_ASSERT(BArchivable::Instantiate(&archive) == NULL);
 		CPPUNIT_ASSERT(instantiate_object(&archive) == NULL);
+	}
+
+private:
+	void _CheckFailedLayout(BLayoutItem* secondItem)
+	{
+		BMessage archive;
+		{
+			// A layout only takes items when it has a target view. The
+			// explicit spacing avoids be_control_look, which needs an app.
+			BView view("target", 0, NULL);
+			BGroupLayout* layout = new BGroupLayout(B_HORIZONTAL, 0);
+			view.SetLayout(layout);
+			CPPUNIT_ASSERT(layout->AddItem(new TCountedItem));
+			CPPUNIT_ASSERT(layout->AddItem(secondItem));
+			CPPUNIT_ASSERT_EQUAL(B_OK, layout->Archive(&archive, true));
+		}
+		CPPUNIT_ASSERT_EQUAL(0, TCountedItem::sAlive);
+
+		// Deleting a layout that still has items calls debugger().
+		BGroupLayout* layout = NULL;
+		CPPUNIT_ASSERT(BUnarchiver::InstantiateObject(&archive, layout)
+			!= B_OK);
+		CPPUNIT_ASSERT(layout == NULL);
+		CPPUNIT_ASSERT_EQUAL(0, TCountedItem::sAlive);
 	}
 };
 

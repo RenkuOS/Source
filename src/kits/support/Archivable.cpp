@@ -597,9 +597,23 @@ status_t
 BUnarchiver::InstantiateObject<BArchivable>(BMessage* from,
 	BArchivable* &object)
 {
+	// Without a manager yet, this call starts (and ends) the session.
+	bool startsSession = BManagerBase::UnarchiveManager(from) == NULL;
+
 	BUnarchiver unarchiver(BUnarchiver::PrepareArchive(from));
 	object = instantiate_object(from);
-	return unarchiver.Finish();
+
+	// When the session fails, the manager deletes the objects nobody took
+	// ownership of. The top-level object is only handed out on success, so
+	// it goes with them, unless another object of the session adopted it.
+	BUnarchiveManager* manager = BManagerBase::UnarchiveManager(from);
+	if (startsSession && manager != NULL)
+		manager->DeleteTopLevelOnError(object);
+
+	status_t status = unarchiver.Finish();
+	if (status != B_OK && startsSession)
+		object = NULL;
+	return status;
 }
 
 
