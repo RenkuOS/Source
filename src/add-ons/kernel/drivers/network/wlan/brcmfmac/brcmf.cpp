@@ -2059,6 +2059,27 @@ Brcmf::_SetLink(bool up)
 }
 
 
+/*!	Remembers the access point the firmware has associated with.
+	When a host supplicant moves us to another access point, the link stays
+	up, so _SetLink() has nothing to report. The supplicant still has to hear
+	of the new association, or it never answers the key handshake, and the
+	access point throws us out again.
+*/
+void
+Brcmf::_SetAssociated(const uint8* bssid)
+{
+	MutexLocker locker(fStateLock);
+	bool moved = fLinkUp && !fUsingSupplicant
+		&& memcmp(fBssid, bssid, sizeof(fBssid)) != 0;
+	memcpy(fBssid, bssid, sizeof(fBssid));
+	fAssociated = true;
+	locker.Unlock();
+
+	if (moved)
+		_Notify(B_NETWORK_WLAN_JOINED);
+}
+
+
 void
 Brcmf::_HandleEvent(uint8* data, size_t length)
 {
@@ -2089,13 +2110,10 @@ Brcmf::_HandleEvent(uint8* data, size_t length)
 
 		case E_SET_SSID:
 			if (status == E_STATUS_SUCCESS) {
-				MutexLocker locker(fStateLock);
-				memcpy(fBssid, address, 6);
-				fAssociated = true;
+				_SetAssociated(address);
 				INFO("associated with %02x:%02x:%02x:%02x:%02x:%02x\n",
 					address[0], address[1], address[2], address[3],
 					address[4], address[5]);
-				locker.Unlock();
 				if (!fUsingSupplicant)
 					_SetLink(true);
 			} else {
@@ -2106,10 +2124,7 @@ Brcmf::_HandleEvent(uint8* data, size_t length)
 
 		case E_LINK:
 			if ((flags & 1) != 0) {
-				MutexLocker locker(fStateLock);
-				memcpy(fBssid, address, 6);
-				fAssociated = true;
-				locker.Unlock();
+				_SetAssociated(address);
 				if (!fUsingSupplicant || fKeyed)
 					_SetLink(true);
 			} else {
@@ -2517,6 +2532,9 @@ Brcmf::JoinWithIE(const uint8* ssid, size_t ssidLength, const uint8* bssid,
 		fSsidLength = ssidLength;
 		fUsingSupplicant = false;
 		fKeyed = false;
+		// makes _SetAssociated() report a new association with the same
+		// access point, too
+		memset(fBssid, 0, sizeof(fBssid));
 	}
 
 	_SetVarInt("sup_wpa", 0);
