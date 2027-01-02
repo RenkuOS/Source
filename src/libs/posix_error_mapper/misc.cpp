@@ -9,11 +9,13 @@
 #include "posix_error_mapper.h"
 
 
+REAL_FUNCTION(int*, _errnop, (void))
+
+
 static int*
 real_errnop()
 {
-	GET_REAL_FUNCTION(int*, _errnop, (void));
-	return sReal__errnop();
+	return get_real__errnop()();
 }
 
 
