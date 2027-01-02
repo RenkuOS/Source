@@ -92,6 +92,8 @@ NetworkWatcher::AddListener(NetworkListener* listener)
 
 	if (fListeners.CountItems() == 1)
 		UpdateAvailability();
+	else if (fAvailable)
+		listener->NetworkAvailabilityChanged(true);
 }
 
 

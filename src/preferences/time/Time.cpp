@@ -111,7 +111,10 @@ main(int argc, char** argv)
 		int32 errorCode = 0;
 		if (update_time(settings, &errorString, &errorCode) == B_OK) {
 			printf("Synchronization successful\n");
-		} else if (errorCode != 0) {
+			return 0;
+		}
+
+		if (errorCode != 0) {
 			printf("The following error occured "
 					"while synchronizing:\n%s: %s\n",
 				errorString, strerror(errorCode));
@@ -119,6 +122,7 @@ main(int argc, char** argv)
 			printf("The following error occured while synchronizing:\n%s\n",
 				errorString);
 		}
+		return 1;
 	} else {
 		setlocale(LC_ALL, "");
 
