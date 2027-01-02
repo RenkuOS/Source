@@ -1,7 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel drivers audio hda ;
 
 UsePrivateKernelHeaders ;
-UsePrivateHeaders audio ;
+UsePrivateHeaders audio drivers ;
 
 KernelAddon hda :
 	driver.cpp
@@ -9,5 +9,6 @@ KernelAddon hda :
 	hda_multi_audio.cpp
 	hda_controller.cpp
 	hda_codec.cpp
+	hda_cs4208.cpp
 	hda_cs8409.cpp
 ;

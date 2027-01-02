@@ -83,6 +83,9 @@ struct hda_controller {
 
 	bool			pio_commands;
 		// verbs go through the immediate command registers, not the CORB
+	bool			keep_link;
+		// the firmware's link and codec setup cannot be redone: never reset
+		// the link
 	mutex			pio_lock;
 		// serializes immediate commands; initialized in init_driver()
 
@@ -394,6 +397,8 @@ hda_stream* hda_stream_new(hda_audio_group* audioGroup, int type);
 void hda_stream_delete(hda_stream* stream);
 status_t hda_stream_setup_buffers(hda_audio_group* audioGroup,
 	hda_stream* stream, const char* desc);
+// Copies channels 0 and 1 of the playback buffers to channels 2 and 3.
+void hda_copy_to_second_pair(hda_stream* stream);
 status_t hda_stream_start(hda_controller* controller, hda_stream* stream);
 status_t hda_stream_stop(hda_controller* controller, hda_stream* stream);
 

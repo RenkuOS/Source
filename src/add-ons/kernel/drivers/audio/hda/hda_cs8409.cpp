@@ -691,28 +691,32 @@ sync_converters(hda_codec* codec, bool start)
 	time; the buffers are mapped into it, so they are only accessed through
 	user_memcpy().
 */
-static void
-copy_to_second_pair(hda_stream* stream)
+void
+hda_copy_to_second_pair(hda_stream* stream)
 {
-	if (stream->sample_size != 4 || stream->num_channels != 4)
+	if (stream->num_channels != 4
+		|| (stream->sample_size != 2 && stream->sample_size != 4)) {
 		return;
+	}
 
-	int32 chunk[256];
-	uint32 framesPerChunk = B_COUNT_OF(chunk) / 4;
+	uint8 chunk[1024];
+	const uint32 pairSize = 2 * stream->sample_size;
+	const uint32 frameSize = 2 * pairSize;
+	const uint32 framesPerChunk = sizeof(chunk) / frameSize;
 	for (uint32 i = 0; i < stream->num_buffers; i++) {
-		int32* buffer = (int32*)stream->buffers[i];
+		uint8* buffer = (uint8*)stream->buffers[i];
 		for (uint32 frame = 0; frame < stream->buffer_length;
 				frame += framesPerChunk) {
 			uint32 frames = min_c(framesPerChunk,
 				stream->buffer_length - frame);
-			size_t size = frames * 4 * sizeof(int32);
-			if (user_memcpy(chunk, buffer + frame * 4, size) != B_OK)
+			size_t size = frames * frameSize;
+			if (user_memcpy(chunk, buffer + frame * frameSize, size) != B_OK)
 				return;
 			for (uint32 j = 0; j < frames; j++) {
-				chunk[j * 4 + 2] = chunk[j * 4];
-				chunk[j * 4 + 3] = chunk[j * 4 + 1];
+				uint8* first = chunk + j * frameSize;
+				memcpy(first + pairSize, first, pairSize);
 			}
-			if (user_memcpy(buffer + frame * 4, chunk, size) != B_OK)
+			if (user_memcpy(buffer + frame * frameSize, chunk, size) != B_OK)
 				return;
 		}
 	}
@@ -1313,7 +1317,7 @@ hda_cs8409_playback_running(hda_audio_group* audioGroup)
 		return;
 
 	if (sOutput == OUTPUT_SPEAKERS && !sTestTone)
-		copy_to_second_pair(audioGroup->playback_stream);
+		hda_copy_to_second_pair(audioGroup->playback_stream);
 
 	// Follow the jack, once two checks in a row agree.
 	if (sHeadphoneCodec && ++sJackExchanges >= kJackCheckEveryExchanges) {
