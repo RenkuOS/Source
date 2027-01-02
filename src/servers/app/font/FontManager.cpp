@@ -17,6 +17,7 @@
 
 #include <Autolock.h>
 #include <Debug.h>
+#include <String.h>
 
 #include "FontFamily.h"
 
@@ -336,24 +337,48 @@ FontManager::CloseFace(FT_Face face)
 }
 
 
+/*!	\brief Adds a style for the \a face, and takes over ownership of it.
+
+	\param renameDuplicate What to do if there already is a style with the same
+		family and style name: put the new one into a family of its own, called
+		"<family> (2)" or higher, or else fail with \c B_NAME_IN_USE.
+*/
 status_t
 FontManager::_AddFont(FT_Face face, node_ref nodeRef, const char* path,
-	uint16& familyID, uint16& styleID)
+	uint16& familyID, uint16& styleID, bool renameDuplicate)
 {
 	ASSERT(IsLocked());
 
-	BReference<FontFamily> family(_FindFamily(face->family_name));
-	bool isNewFontFamily = !family.IsSet();
+	BString familyName(face->family_name);
+	BString styleName(face->style_name);
+	styleName.Truncate(B_FONT_STYLE_LENGTH);
+		// as FontStyle does
 
-	if (family.IsSet() && family->HasStyle(face->style_name)) {
-		// prevent adding the same style twice
-		// (this indicates a problem with the installed fonts maybe?)
-		CloseFace(face);
-		return B_NAME_IN_USE;
+	BReference<FontFamily> family(_FindFamily(face->family_name));
+
+	if (family.IsSet() && family->HasStyle(styleName)) {
+		if (!renameDuplicate) {
+			// prevent adding the same style twice
+			// (this indicates a problem with the installed fonts maybe?)
+			CloseFace(face);
+			return B_NAME_IN_USE;
+		}
+
+		// The name has to be unique: fonts are also looked up by the name we
+		// report for them, for example by WebKit, and in pictures.
+		for (int32 i = 2; family.IsSet(); i++) {
+			BString suffix;
+			suffix.SetToFormat(" (%" B_PRId32 ")", i);
+			familyName.SetTo(face->family_name,
+				B_FONT_FAMILY_LENGTH - suffix.Length());
+			familyName << suffix;
+			family.SetTo(_FindFamily(familyName));
+		}
 	}
 
-	if (!family.IsSet()) {
-		family.SetTo(new (std::nothrow) FontFamily(face->family_name, _NextID()), true);
+	bool isNewFontFamily = !family.IsSet();
+	if (isNewFontFamily) {
+		family.SetTo(new (std::nothrow) FontFamily(familyName, _NextID()), true);
 
 		if (!family.IsSet() || !fFamilies.BinaryInsert(family, compare_font_families)) {
 			CloseFace(face);
@@ -361,7 +386,7 @@ FontManager::_AddFont(FT_Face face, node_ref nodeRef, const char* path,
 		}
 	}
 
-	FTRACE(("\tadd style: %s, %s\n", face->family_name, face->style_name));
+	FTRACE(("\tadd style: %s, %s\n", familyName.String(), face->style_name));
 
 	// the FontStyle takes over ownership of the FT_Face object
 	FontStyle* style = new (std::nothrow) FontStyle(nodeRef, path, face, this);

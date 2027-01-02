@@ -67,7 +67,7 @@ AppFontManager::AddUserFontFromFile(const char* path, uint16 index, uint16 insta
 	if (error != 0)
 		return B_ERROR;
 
-	status = _AddFont(face, nodeRef, path, familyID, styleID);
+	status = _AddFont(face, nodeRef, path, familyID, styleID, true);
 	return status;
 }
 
@@ -89,7 +89,7 @@ AppFontManager::AddUserFontFromMemory(const FT_Byte* fontAddress, size_t size, u
 	if (error != 0)
 		return B_ERROR;
 
-	status = _AddFont(face, nodeRef, "", familyID, styleID);
+	status = _AddFont(face, nodeRef, "", familyID, styleID, true);
 
 	return status;
 }
