@@ -1,3 +1,7 @@
 SubDir HAIKU_TOP src add-ons kernel drivers gpu ;
 
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons kernel drivers gpu bcm2711_v3d ;
+}
+
 SubInclude HAIKU_TOP src add-ons kernel drivers gpu powervr_jh7110 ;
