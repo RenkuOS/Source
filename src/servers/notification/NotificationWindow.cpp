@@ -233,15 +233,23 @@ NotificationWindow::MessageReceived(BMessage* message)
 			if (message->FindPointer("view", (void**)&view) != B_OK)
 				return;
 
+			// Validate that the pointer refers to a live group view owned
+			// by this window before dereferencing it.
+			appview_t::iterator it = fAppViews.begin();
+			for (; it != fAppViews.end(); ++it) {
+				if (it->second == view)
+					break;
+			}
+			if (it == fAppViews.end())
+				break;
+
 			// It's possible that between sending this message, and us receiving
 			// it, the view has become used again, in which case we shouldn't
 			// delete it.
 			if (view->HasChildren())
 				return;
 
-			// this shouldn't happen
-			if (fAppViews.erase(view->Group()) < 1)
-				break;
+			fAppViews.erase(it);
 
 			view->RemoveSelf();
 			delete view;
