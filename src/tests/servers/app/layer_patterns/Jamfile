@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app layer_patterns ;
+
+# Tests the running app_server.
+SimpleTest layer_patterns_test :
+	layer_patterns_test.cpp
+	: be [ TargetLibsupc++ ]
+;
