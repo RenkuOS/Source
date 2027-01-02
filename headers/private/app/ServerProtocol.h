@@ -405,6 +405,8 @@ enum {
 	AS_GET_COMPOSITED_GLASS,
 	AS_SET_COMPOSITED_GLASS_OPACITY,
 	AS_GET_COMPOSITED_GLASS_OPACITY,
+	AS_SET_COMPOSITED_WORKSPACE_SLIDE,
+	AS_GET_COMPOSITED_WORKSPACE_SLIDE,
 
 	AS_LAST_CODE
 };
@@ -445,6 +447,13 @@ enum {
 // Fixed FourCC outside sequential range so older app_server replies B_ERROR.
 enum {
 	AS_SET_WINDOW_TRANSFORMS	= 'RSzt',
+};
+
+// RenkuOS: macOS-style elastic rubber-band bounce at workspace boundary.
+// Fixed FourCC outside the sequential range so older app_server instances
+// reply B_ERROR safely.
+enum {
+	AS_BOUNCE_WORKSPACE_EDGE	= 'RSbw',
 };
 
 // bitmap allocation flags

@@ -113,6 +113,13 @@ public:
 			// is turned to glass is laid over the blur.
 			void				SetGlass(uint8 glass, uint8 opacity);
 
+			// Fluid macOS-style workspace slide and elastic boundary bounce.
+			bool				CaptureWorkspaceSnapshot();
+			void				DiscardWorkspaceSnapshot();
+			void				StartWorkspaceTransition(int32 fromIndex,
+									int32 toIndex, int32 columns, int32 rows);
+			void				StartWorkspaceBounce(int32 dirX, int32 dirY);
+			void				CancelWorkspaceTransition();
 private:
 			struct Wobble;
 			struct Transform;
@@ -141,6 +148,30 @@ private:
 				uint8			tintAlpha;
 			};
 
+			struct WorkspaceTransition {
+				bool				active;
+				bool				bouncing;
+				bigtime_t			startTime;
+				int32				dirX;
+				int32				dirY;
+				int32				fromWidth;
+				int32				fromHeight;
+				uint8*				fromPixels;
+				size_t				fromSize;
+				uint8*				scratchPixels;
+				size_t				scratchSize;
+				int32				preparedWidth;
+				int32				preparedHeight;
+				uint8*				preparedPixels;
+				size_t				preparedSize;
+
+				WorkspaceTransition()
+					: active(false), bouncing(false), startTime(0), dirX(0),
+					  dirY(0), fromWidth(0), fromHeight(0), fromPixels(NULL),
+					  fromSize(0), scratchPixels(NULL), scratchSize(0),
+					  preparedWidth(0), preparedHeight(0), preparedPixels(NULL),
+					  preparedSize(0) {}
+			};
 	static	status_t			_ThreadEntry(void* data);
 			void				_Run();
 			bool				_WaitForFrame(bigtime_t timeout);
@@ -185,6 +216,14 @@ private:
 									bool clearing, BRegion& damage);
 			bool				_StepWobbles();
 			bool				_StepTransforms();
+			bool				_StepWorkspaceTransition(bigtime_t now,
+									BRegion& damage);
+			void				_BlitWorkspaceTransition(
+									RenderingBuffer* target);
+			void				_ScaleWorkspaceSnapshot(int32 targetWidth,
+									int32 targetHeight);
+			void				_ClearWorkspaceTransition();
+			void				_InvalidateFullScreen();
 			bool				_StepLamp(Wobble* wobble, bigtime_t now,
 									BRegion& damage);
 			Wobble*				_WobbleFor(const Window* window) const;
@@ -291,6 +330,7 @@ private:
 								fWobbles;
 			std::vector<Transform*>
 								fTransforms;
+			WorkspaceTransition	fWorkspaceTransition;
 
 			uint8				fGlass;
 			uint8				fGlassOpacity;

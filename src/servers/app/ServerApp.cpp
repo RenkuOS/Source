@@ -4229,6 +4229,15 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			}
 			break;
 		}
+		case AS_SET_COMPOSITED_WORKSPACE_SLIDE:
+		{
+			bool slide;
+			if (link.Read<bool>(&slide) == B_OK) {
+				LockedDesktopSettings settings(fDesktop);
+				settings.SetCompositedWorkspaceSlide(slide);
+			}
+			break;
+		}
 		case AS_GET_APPEARANCE_SETTINGS:
 		{
 			DesktopSettings settings(fDesktop);
@@ -4267,11 +4276,32 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			fLink.Flush();
 			break;
 		}
+		case AS_BOUNCE_WORKSPACE_EDGE:
+		{
+			int32 deltaX = 0;
+			int32 deltaY = 0;
+			status_t status = B_BAD_VALUE;
+			if (link.Read<int32>(&deltaX) == B_OK
+				&& link.Read<int32>(&deltaY) == B_OK) {
+				status = fDesktop->BounceWorkspaceEdge(deltaX, deltaY);
+			}
+			fLink.StartMessage(status);
+			fLink.Flush();
+			break;
+		}
 		case AS_GET_COMPOSITED_LAMP_EFFECT:
 		{
 			DesktopSettings settings(fDesktop);
 			fLink.StartMessage(B_OK);
 			fLink.Attach<bool>(settings.CompositedLampEffect());
+			fLink.Flush();
+			break;
+		}
+		case AS_GET_COMPOSITED_WORKSPACE_SLIDE:
+		{
+			DesktopSettings settings(fDesktop);
+			fLink.StartMessage(B_OK);
+			fLink.Attach<bool>(settings.CompositedWorkspaceSlide());
 			fLink.Flush();
 			break;
 		}

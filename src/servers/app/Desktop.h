@@ -182,6 +182,13 @@ public:
 									bool moveFocusWindow = false);
 			void				SetWorkspace(int32 index,
 									bool moveFocusWindow = false);
+			void				BounceWorkspaceEdgeAsync(int32 deltaX,
+									int32 deltaY);
+			status_t			BounceWorkspaceEdge(int32 deltaX,
+									int32 deltaY);
+			bool				ComputeNextWorkspace(int32 deltaX,
+									int32 deltaY, int32& outNext);
+			bool				IsMissionControlFocused();
 			int32				CurrentWorkspace()
 									{ return fCurrentWorkspace; }
 			Workspace::Private&	WorkspaceAt(int32 index)
@@ -380,6 +387,8 @@ private:
 			uint32				_SetCurrentWorkspaceConfiguration();
 			void				_SetWorkspace(int32 index,
 									bool moveFocusWindow = false);
+			bool				_HasVisibleMissionControlWindow(
+									int32 workspace);
 
 private:
 	friend class DesktopSettings;

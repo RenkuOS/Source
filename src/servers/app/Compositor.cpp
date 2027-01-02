@@ -14,6 +14,7 @@
 #include <ByteOrder.h>
 #include <WindowPrivate.h>
 #include <WindowTransformSolver.h>
+#include <WorkspaceSlideSolver.h>
 
 #include "Desktop.h"
 #include "HWInterface.h"
@@ -225,6 +226,8 @@ Compositor::~Compositor()
 		delete fWobbles[i];
 	for (size_t i = 0; i < fTransforms.size(); i++)
 		delete fTransforms[i];
+	DiscardWorkspaceSnapshot();
+	_ClearWorkspaceTransition();
 }
 
 
@@ -264,6 +267,17 @@ void
 Compositor::Flush()
 {
 	if (fDesktop->LockSingleWindow()) {
+		bool reset = false;
+		{
+			BAutolock _(fLock);
+			BAutolock wobbleLocker(fWobbleLock);
+			if (fWorkspaceTransition.active) {
+				_ClearWorkspaceTransition();
+				reset = true;
+			}
+		}
+		if (reset)
+			_InvalidateFullScreen();
 		_CompositeDamage();
 		fDesktop->UnlockSingleWindow();
 	}
@@ -280,6 +294,7 @@ Compositor::ScreenTaken()
 		for (size_t i = 0; i < fTransforms.size(); i++)
 			delete fTransforms[i];
 		fTransforms.clear();
+		_ClearWorkspaceTransition();
 	}
 
 	// The application draws to the first page.
@@ -588,11 +603,19 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 
 	BAutolock wobbleLocker(fWobbleLock);
 
-	// Remap live window updates inside untransformed window bounds into their
-	// transformed screen regions so zoomed windows stay live at 60 FPS.
 	int32 workspace = fDesktop->CurrentWorkspace();
+	const bool workspaceTransition = fWorkspaceTransition.active;
 	BRegion effectiveDamage(damage);
-	if (!fTransforms.empty()) {
+	BRegion effectiveMoved(moved);
+	if (workspaceTransition) {
+		// Always render a clean, full unshifted incoming/current workspace
+		// before _BlitWorkspaceTransition() shifts it onto target.
+		BRect fullBounds((BRect)target->Bounds());
+		effectiveDamage.Set(fullBounds);
+		effectiveMoved.Set(fullBounds);
+	} else if (!fTransforms.empty()) {
+		// Remap live window updates inside untransformed window bounds into their
+		// transformed screen regions so zoomed windows stay live at 60 FPS.
 		for (size_t i = 0; i < fTransforms.size(); i++) {
 			Transform* tf = fTransforms[i];
 			if (tf->window != NULL && !tf->window->IsHidden()
@@ -733,7 +756,7 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 			window->GetUpdatingRegion(&updating,
 				present != NULL ? fMaxHeld : 0, fFrame);
 			if (updating.CountRects() > 0) {
-				updating.Exclude(&moved);
+				updating.Exclude(&effectiveMoved);
 				updating.IntersectWith(&remaining);
 				updating.IntersectWith(&window->CompositeRegion());
 				for (size_t i = 0; i < layerCount; i++)
@@ -887,6 +910,8 @@ Compositor::_Composite(const BRegion& damage, const BRegion& moved,
 	if (keep.CountRects() > 0)
 		_RestorePixels(target, keep, fSavedPixels);
 
+	if (workspaceTransition)
+		_BlitWorkspaceTransition(target);
 	if (present != NULL) {
 		present->Include(&changed);
 		if (changed.CountRects() > 0)
@@ -2117,6 +2142,462 @@ Compositor::ForgetWobble(Window* window)
 }
 
 
+bool
+Compositor::CaptureWorkspaceSnapshot()
+{
+	uint8* captured = NULL;
+	size_t capturedSize = 0;
+	int32 width = 0;
+	int32 height = 0;
+	{
+		BAutolock _(fLock);
+		// Skip cosmetic slide capture silently on direct screen, lock
+		// contention, or unsupported pixel formats.
+		if (fDesktop->IsDirectScreenLocked())
+			return false;
+
+		::HWInterface* interface = fDesktop->HWInterface();
+		if (!interface->LockParallelAccess())
+			return false;
+
+		RenderingBuffer* target = interface->DrawingBuffer();
+		if (target == NULL || target->Bits() == NULL
+			|| (target->ColorSpace() != B_RGB32
+				&& target->ColorSpace() != B_RGBA32)) {
+			interface->UnlockParallelAccess();
+			return false;
+		}
+
+		width = (int32)target->Width();
+		height = (int32)target->Height();
+		const uint32 rowBytes = (uint32)width * 4;
+		if (width <= 0 || height <= 0 || width > 16384 || height > 16384
+			|| target->BytesPerRow() < rowBytes) {
+			interface->UnlockParallelAccess();
+			return false;
+		}
+
+		capturedSize = (size_t)rowBytes * (size_t)height;
+		captured = new(std::nothrow) uint8[capturedSize];
+		if (captured == NULL) {
+			interface->UnlockParallelAccess();
+			return false;
+		}
+
+		const uint8* srcBits = (const uint8*)target->Bits();
+		const uint32 srcBpr = target->BytesPerRow();
+		for (int32 y = 0; y < height; y++)
+			memcpy(captured + (size_t)y * rowBytes, srcBits + (size_t)y * srcBpr, rowBytes);
+		interface->UnlockParallelAccess();
+	}
+
+	BAutolock wobbleLocker(fWobbleLock);
+	delete[] fWorkspaceTransition.preparedPixels;
+	fWorkspaceTransition.preparedWidth = width;
+	fWorkspaceTransition.preparedHeight = height;
+	fWorkspaceTransition.preparedPixels = captured;
+	fWorkspaceTransition.preparedSize = capturedSize;
+	return true;
+}
+
+
+void
+Compositor::DiscardWorkspaceSnapshot()
+{
+	BAutolock wobbleLocker(fWobbleLock);
+	delete[] fWorkspaceTransition.preparedPixels;
+	fWorkspaceTransition.preparedPixels = NULL;
+	fWorkspaceTransition.preparedSize = 0;
+	fWorkspaceTransition.preparedWidth = 0;
+	fWorkspaceTransition.preparedHeight = 0;
+}
+
+
+void
+Compositor::StartWorkspaceTransition(int32 fromIndex, int32 toIndex,
+	int32 columns, int32 rows)
+{
+	if (fromIndex == toIndex) {
+		CancelWorkspaceTransition();
+		return;
+	}
+
+	BPrivate::WorkspaceSlideDirection dir
+		= BPrivate::WorkspaceSlideSolver::ComputeSlideDirection(
+			columns, rows, fromIndex, toIndex);
+	bool clearDamage = false;
+	bool scheduleFrame = false;
+	{
+		BAutolock wobbleLocker(fWobbleLock);
+		if (fWorkspaceTransition.preparedPixels == NULL
+			|| fWorkspaceTransition.preparedWidth <= 0
+			|| fWorkspaceTransition.preparedHeight <= 0) {
+			clearDamage = fWorkspaceTransition.active;
+			scheduleFrame = clearDamage;
+			_ClearWorkspaceTransition();
+		} else {
+			delete[] fWorkspaceTransition.fromPixels;
+			fWorkspaceTransition.active = true;
+			fWorkspaceTransition.bouncing = false;
+			// Anchored on first rendered frame so mode switches do not eat duration.
+			fWorkspaceTransition.startTime = 0;
+			fWorkspaceTransition.dirX = dir.dirX;
+			fWorkspaceTransition.dirY = dir.dirY;
+			fWorkspaceTransition.fromWidth = fWorkspaceTransition.preparedWidth;
+			fWorkspaceTransition.fromHeight = fWorkspaceTransition.preparedHeight;
+			fWorkspaceTransition.fromPixels = fWorkspaceTransition.preparedPixels;
+			fWorkspaceTransition.fromSize = fWorkspaceTransition.preparedSize;
+			fWorkspaceTransition.preparedPixels = NULL;
+			fWorkspaceTransition.preparedSize = 0;
+			fWorkspaceTransition.preparedWidth = 0;
+			fWorkspaceTransition.preparedHeight = 0;
+			scheduleFrame = true;
+		}
+	}
+
+	if (clearDamage)
+		_InvalidateFullScreen();
+	if (scheduleFrame)
+		_ScheduleFrame();
+}
+
+
+void
+Compositor::CancelWorkspaceTransition()
+{
+	bool wasActive = false;
+	{
+		BAutolock wobbleLocker(fWobbleLock);
+		wasActive = fWorkspaceTransition.active;
+		_ClearWorkspaceTransition();
+		delete[] fWorkspaceTransition.preparedPixels;
+		fWorkspaceTransition.preparedPixels = NULL;
+		fWorkspaceTransition.preparedSize = 0;
+		fWorkspaceTransition.preparedWidth = 0;
+		fWorkspaceTransition.preparedHeight = 0;
+	}
+	if (wasActive) {
+		_InvalidateFullScreen();
+		_ScheduleFrame();
+	}
+}
+
+
+void
+Compositor::_InvalidateFullScreen()
+{
+	BRegion all((BRect)fDesktop->VirtualScreen().Frame());
+	BAutolock _(fDamageLock);
+	fDamage.Include(&all);
+	fMoved.Include(&all);
+}
+
+
+void
+Compositor::StartWorkspaceBounce(int32 dirX, int32 dirY)
+{
+	int32 normX = dirX > 0 ? 1 : (dirX < 0 ? -1 : 0);
+	int32 normY = (normX == 0) ? (dirY > 0 ? 1 : (dirY < 0 ? -1 : 0)) : 0;
+	if (normX == 0 && normY == 0)
+		return;
+
+	{
+		BAutolock _(fWobbleLock);
+		if (fWorkspaceTransition.active && !fWorkspaceTransition.bouncing)
+			return;
+
+		fWorkspaceTransition.active = true;
+		fWorkspaceTransition.bouncing = true;
+		fWorkspaceTransition.startTime = 0;
+		fWorkspaceTransition.dirX = normX;
+		fWorkspaceTransition.dirY = normY;
+		fWorkspaceTransition.fromWidth = 0;
+		fWorkspaceTransition.fromHeight = 0;
+		delete[] fWorkspaceTransition.fromPixels;
+		fWorkspaceTransition.fromPixels = NULL;
+		fWorkspaceTransition.fromSize = 0;
+	}
+
+	_ScheduleFrame();
+}
+
+
+void
+Compositor::_ClearWorkspaceTransition()
+{
+	fWorkspaceTransition.active = false;
+	fWorkspaceTransition.bouncing = false;
+	fWorkspaceTransition.startTime = 0;
+	fWorkspaceTransition.fromWidth = 0;
+	fWorkspaceTransition.fromHeight = 0;
+	delete[] fWorkspaceTransition.fromPixels;
+	fWorkspaceTransition.fromPixels = NULL;
+	fWorkspaceTransition.fromSize = 0;
+	delete[] fWorkspaceTransition.scratchPixels;
+	fWorkspaceTransition.scratchPixels = NULL;
+	fWorkspaceTransition.scratchSize = 0;
+}
+
+
+bool
+Compositor::_StepWorkspaceTransition(bigtime_t now, BRegion& damage)
+{
+	if (!fWorkspaceTransition.active)
+		return false;
+
+	damage.Include(fDesktop->VirtualScreen().Frame());
+
+	bigtime_t duration = fWorkspaceTransition.bouncing
+		? BPrivate::WorkspaceSlideSolver::kBounceDurationUs
+		: BPrivate::WorkspaceSlideSolver::kSlideDurationUs;
+	if (fWorkspaceTransition.startTime != 0
+		&& now - fWorkspaceTransition.startTime >= duration) {
+		_ClearWorkspaceTransition();
+		return false;
+	}
+	return true;
+}
+
+
+void
+Compositor::_ScaleWorkspaceSnapshot(int32 targetWidth, int32 targetHeight)
+{
+	const int32 fromW = fWorkspaceTransition.fromWidth;
+	const int32 fromH = fWorkspaceTransition.fromHeight;
+	if (fromW <= 0 || fromH <= 0 || targetWidth <= 0 || targetHeight <= 0
+		|| targetWidth > 16384 || targetHeight > 16384) {
+		return;
+	}
+	if (fWorkspaceTransition.fromPixels == NULL
+		|| fWorkspaceTransition.fromSize
+			!= (size_t)fromW * (size_t)fromH * 4) {
+		return;
+	}
+
+	int32* srcXMap = new(std::nothrow) int32[(size_t)targetWidth];
+	const size_t scaledSize = (size_t)targetWidth * (size_t)targetHeight * 4;
+	uint8* scaled = new(std::nothrow) uint8[scaledSize];
+	if (srcXMap == NULL || scaled == NULL) {
+		delete[] srcXMap;
+		delete[] scaled;
+		delete[] fWorkspaceTransition.fromPixels;
+		fWorkspaceTransition.fromPixels = NULL;
+		fWorkspaceTransition.fromSize = 0;
+		return;
+	}
+
+	for (int32 x = 0; x < targetWidth; x++) {
+		int32 sx = (int32)(((int64)x * fromW) / targetWidth);
+		if (sx >= fromW)
+			sx = fromW - 1;
+		srcXMap[x] = sx;
+	}
+
+	const uint32* srcBase = (const uint32*)fWorkspaceTransition.fromPixels;
+	uint32* dstBase = (uint32*)scaled;
+	for (int32 y = 0; y < targetHeight; y++) {
+		int32 sy = (int32)(((int64)y * fromH) / targetHeight);
+		if (sy >= fromH)
+			sy = fromH - 1;
+		const uint32* srcRow = srcBase + (size_t)sy * (size_t)fromW;
+		uint32* dstRow = dstBase + (size_t)y * (size_t)targetWidth;
+		for (int32 x = 0; x < targetWidth; x++)
+			dstRow[x] = srcRow[srcXMap[x]];
+	}
+
+	delete[] srcXMap;
+	delete[] fWorkspaceTransition.fromPixels;
+	fWorkspaceTransition.fromPixels = scaled;
+	fWorkspaceTransition.fromSize = scaledSize;
+	fWorkspaceTransition.fromWidth = targetWidth;
+	fWorkspaceTransition.fromHeight = targetHeight;
+}
+
+
+static void
+darken_edge_span(uint32* dstRow, int32 width, int32 edgeX, bool fadeRight)
+{
+	static const int32 kShadowWidth = 8;
+	int32 x0 = fadeRight ? edgeX : max_c((int32)0, edgeX - kShadowWidth);
+	int32 x1 = fadeRight ? min_c(width, edgeX + kShadowWidth) : edgeX;
+	for (int32 x = x0; x < x1; x++) {
+		uint32 dist = fadeRight ? (uint32)(x - edgeX) : (uint32)(edgeX - 1 - x);
+		uint32 keep = 180 + (dist * 75) / kShadowWidth;
+		uint8* pixel = (uint8*)(dstRow + x);
+		pixel[0] = (uint8)((pixel[0] * keep) >> 8);
+		pixel[1] = (uint8)((pixel[1] * keep) >> 8);
+		pixel[2] = (uint8)((pixel[2] * keep) >> 8);
+	}
+}
+
+
+void
+Compositor::_BlitWorkspaceTransition(RenderingBuffer* target)
+{
+	const int32 width = (int32)target->Width();
+	const int32 height = (int32)target->Height();
+	const uint32 dstBpr = target->BytesPerRow();
+	const uint32 rowBytes = (uint32)width * 4;
+	if (width <= 0 || height <= 0 || target->Bits() == NULL
+		|| dstBpr < rowBytes) {
+		return;
+	}
+
+	if (fWorkspaceTransition.startTime == 0)
+		fWorkspaceTransition.startTime = system_time();
+
+	bigtime_t elapsed = system_time() - fWorkspaceTransition.startTime;
+	BPrivate::WorkspaceSlideFrame frame = fWorkspaceTransition.bouncing
+		? BPrivate::WorkspaceSlideSolver::EvaluateBounce(elapsed,
+			fWorkspaceTransition.dirX, fWorkspaceTransition.dirY)
+		: BPrivate::WorkspaceSlideSolver::EvaluateSlide(elapsed,
+			width, height, fWorkspaceTransition.dirX,
+			fWorkspaceTransition.dirY);
+	if (frame.finished)
+		return;
+
+	// Snapshot the live-rendered incoming workspace each animation frame so live
+	// windows keep updating while sliding in; buffers are freed on landing.
+	const size_t totalBytes = (size_t)rowBytes * (size_t)height;
+	if (fWorkspaceTransition.scratchSize != totalBytes
+		|| fWorkspaceTransition.scratchPixels == NULL) {
+		delete[] fWorkspaceTransition.scratchPixels;
+		fWorkspaceTransition.scratchPixels = new(std::nothrow) uint8[totalBytes];
+		if (fWorkspaceTransition.scratchPixels == NULL) {
+			fWorkspaceTransition.scratchSize = 0;
+			return;
+		}
+		fWorkspaceTransition.scratchSize = totalBytes;
+	}
+
+	uint8* dstBits = (uint8*)target->Bits();
+	uint8* liveBits = fWorkspaceTransition.scratchPixels;
+	for (int32 y = 0; y < height; y++) {
+		memcpy(liveBits + (size_t)y * rowBytes,
+			dstBits + (size_t)y * dstBpr, rowBytes);
+	}
+
+	// #0B0E14 in little-endian B_RGBA32 (B=0x14, G=0x0E, R=0x0B, A=0xFF)
+	static const uint32 kGutterPixel = 0xFF0B0E14U;
+	if (fWorkspaceTransition.bouncing) {
+		BPrivate::WorkspaceSpan spanX
+			= BPrivate::WorkspaceSlideSolver::ClipSpan(
+				width, width, frame.fromOffsetX);
+		BPrivate::WorkspaceSpan spanY
+			= BPrivate::WorkspaceSlideSolver::ClipSpan(
+				height, height, frame.fromOffsetY);
+
+		for (int32 y = 0; y < height; y++) {
+			uint32* dstRow = (uint32*)(dstBits + (size_t)y * dstBpr);
+			if (y < spanY.dstStart || y >= spanY.dstStart + spanY.count) {
+				for (int32 x = 0; x < width; x++)
+					dstRow[x] = kGutterPixel;
+				continue;
+			}
+
+			for (int32 x = 0; x < spanX.dstStart; x++)
+				dstRow[x] = kGutterPixel;
+
+			if (spanX.count > 0) {
+				const uint32* srcRow = (const uint32*)(liveBits
+					+ (size_t)(spanY.srcStart + (y - spanY.dstStart))
+						* rowBytes);
+				memcpy(dstRow + spanX.dstStart, srcRow + spanX.srcStart,
+					(size_t)spanX.count * 4);
+			}
+
+			int32 rightStart = spanX.dstStart + spanX.count;
+			for (int32 x = rightStart; x < width; x++)
+				dstRow[x] = kGutterPixel;
+
+			if (spanX.dstStart > 0 && spanX.count > 0)
+				darken_edge_span(dstRow, width, spanX.dstStart, true);
+			if (rightStart < width && spanX.count > 0)
+				darken_edge_span(dstRow, width, rightStart, false);
+		}
+		return;
+	}
+
+	if (fWorkspaceTransition.fromWidth != width
+		|| fWorkspaceTransition.fromHeight != height) {
+		_ScaleWorkspaceSnapshot(width, height);
+	}
+	if (fWorkspaceTransition.fromPixels == NULL
+		|| fWorkspaceTransition.fromSize != totalBytes) {
+		return;
+	}
+
+	const uint8* fromBits = fWorkspaceTransition.fromPixels;
+
+	if (frame.fromOffsetY == 0 && frame.toOffsetY == 0) {
+		BPrivate::WorkspaceSpan fromX
+			= BPrivate::WorkspaceSlideSolver::ClipSpan(
+				width, width, frame.fromOffsetX);
+		BPrivate::WorkspaceSpan toX
+			= BPrivate::WorkspaceSlideSolver::ClipSpan(
+				width, width, frame.toOffsetX);
+
+		for (int32 y = 0; y < height; y++) {
+			uint32* dstRow = (uint32*)(dstBits + (size_t)y * dstBpr);
+			int32 leftEnd = 0;
+			int32 rightStart = width;
+
+			if (fromX.count > 0) {
+				const uint32* srcRow = (const uint32*)(fromBits
+					+ (size_t)y * rowBytes);
+				memcpy(dstRow + fromX.dstStart, srcRow + fromX.srcStart,
+					(size_t)fromX.count * 4);
+				if (fromX.dstStart == 0)
+					leftEnd = fromX.count;
+				else
+					rightStart = fromX.dstStart;
+			}
+			if (toX.count > 0) {
+				const uint32* srcRow = (const uint32*)(liveBits
+					+ (size_t)y * rowBytes);
+				memcpy(dstRow + toX.dstStart, srcRow + toX.srcStart,
+					(size_t)toX.count * 4);
+				if (toX.dstStart == 0)
+					leftEnd = toX.count;
+				else
+					rightStart = toX.dstStart;
+			}
+			for (int32 x = leftEnd; x < rightStart; x++)
+				dstRow[x] = kGutterPixel;
+
+			if (leftEnd > 0 && leftEnd < width)
+				darken_edge_span(dstRow, width, leftEnd, false);
+			if (rightStart > 0 && rightStart < width)
+				darken_edge_span(dstRow, width, rightStart, true);
+		}
+		return;
+	}
+
+	BPrivate::WorkspaceSpan fromY
+		= BPrivate::WorkspaceSlideSolver::ClipSpan(
+			height, height, frame.fromOffsetY);
+	BPrivate::WorkspaceSpan toY
+		= BPrivate::WorkspaceSlideSolver::ClipSpan(
+			height, height, frame.toOffsetY);
+
+	for (int32 y = 0; y < height; y++) {
+		uint32* dstRow = (uint32*)(dstBits + (size_t)y * dstBpr);
+		if (y >= fromY.dstStart && y < fromY.dstStart + fromY.count) {
+			memcpy(dstRow, fromBits
+				+ (size_t)(fromY.srcStart + (y - fromY.dstStart)) * rowBytes,
+				rowBytes);
+		} else if (y >= toY.dstStart && y < toY.dstStart + toY.count) {
+			memcpy(dstRow, liveBits
+				+ (size_t)(toY.srcStart + (y - toY.dstStart)) * rowBytes,
+				rowBytes);
+		} else {
+			for (int32 x = 0; x < width; x++)
+				dstRow[x] = kGutterPixel;
+		}
+	}
+}
+
+
 void
 Compositor::_ScheduleFrame()
 {
@@ -2136,11 +2617,13 @@ bool
 Compositor::_StepWobbles()
 {
 	BAutolock _(fWobbleLock);
-	if (fWobbles.empty())
+	if (fWobbles.empty() && !fWorkspaceTransition.active)
 		return false;
 
 	bigtime_t now = system_time();
 	BRegion damage;
+
+	bool transitionActive = _StepWorkspaceTransition(now, damage);
 
 	WindowList& windows = fDesktop->CurrentWindows();
 	int32 workspace = fDesktop->CurrentWorkspace();
@@ -2236,7 +2719,7 @@ Compositor::_StepWobbles()
 		fMoved.Include(&damage);
 	}
 	Composite(damage);
-	return !fWobbles.empty();
+	return !fWobbles.empty() || transitionActive;
 }
 
 
