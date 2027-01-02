@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <map>
 #include <set>
 #include <stdio.h>
@@ -1207,6 +1208,20 @@ resolver_write_entry_less(const ResolverWriteEntry& left,
 }
 
 
+static bool
+is_valid_resolver_token(const std::string& token)
+{
+	if (token.empty())
+		return false;
+	for (size_t i = 0; i < token.size(); i++) {
+		unsigned char c = (unsigned char)token[i];
+		if (c <= 0x20 || c >= 0x7f || c == '#' || c == ';')
+			return false;
+	}
+	return true;
+}
+
+
 status_t
 NetServer::_WriteResolverConfiguration()
 {
@@ -1221,9 +1236,16 @@ NetServer::_WriteResolverConfiguration()
 
 	char temporary[B_PATH_NAME_LENGTH + 8];
 	snprintf(temporary, sizeof(temporary), "%s.new", path.Path());
-	FILE* file = fopen(temporary, "w");
-	if (file == NULL)
+	int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+	if (fd < 0)
 		return errno;
+	FILE* file = fdopen(fd, "w");
+	if (file == NULL) {
+		status_t error = errno;
+		close(fd);
+		unlink(temporary);
+		return error;
+	}
 
 	fprintf(file, "# Added automatically by net_server\n");
 	fprintf(file, "# Per-interface resolver state; do not edit while dynamic\n");
@@ -1261,6 +1283,8 @@ NetServer::_WriteResolverConfiguration()
 			for (size_t serverIndex = 0; serverIndex < state.servers.size()
 					&& written < 8; serverIndex++) {
 				const std::string& server = state.servers[serverIndex];
+				if (!is_valid_resolver_token(server))
+					continue;
 				if (!writtenServers.insert(server).second)
 					continue;
 				if (!opened) {
@@ -1271,7 +1295,7 @@ NetServer::_WriteResolverConfiguration()
 				fprintf(file, "nameserver %s\n", server.c_str());
 				written++;
 			}
-			if (domain.empty() && !state.domain.empty())
+			if (domain.empty() && is_valid_resolver_token(state.domain))
 				domain = state.domain;
 		}
 	}
