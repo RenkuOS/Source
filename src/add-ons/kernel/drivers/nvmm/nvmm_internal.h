@@ -35,6 +35,11 @@
 
 #include "nvmm_os.h"
 
+struct nvmm_vlapic;
+struct nvmm_vioapic;
+struct nvmm_vpic;
+struct nvmm_vpit;
+
 #define NVMM_MAX_MACHINES	128
 #define NVMM_MAX_VCPUS		128
 #define NVMM_MAX_HMAPPINGS	32
@@ -60,6 +65,7 @@ struct nvmm_cpu {
 	/* Shared. */
 	bool present;
 	nvmm_cpuid_t cpuid;
+	struct nvmm_machine *mach;
 	os_mtx_t lock;
 
 	/* Comm page. */
@@ -68,8 +74,14 @@ struct nvmm_cpu {
 	/* Last host CPU on which the VCPU ran. */
 	int hcpu_last;
 
+#ifdef __HAIKU__
+	sem_id hlt_sem;
+	volatile int32_t hlt_waiting;
+#endif
+
 	/* Implementation-specific. */
 	void *cpudata;
+	struct nvmm_vlapic *vlapic;
 };
 
 struct nvmm_hmapping {
@@ -87,6 +99,9 @@ struct nvmm_machine {
 	time_t time;
 	struct nvmm_owner *owner;
 	os_rwl_t lock;
+#ifdef __HAIKU__
+	volatile int32_t wlock_waiters;
+#endif
 
 	/* Comm */
 	os_vmobj_t *commvmobj;
@@ -105,6 +120,11 @@ struct nvmm_machine {
 
 	/* Implementation-specific */
 	void *machdata;
+	os_spinlock_t irq_lock;
+	struct nvmm_vioapic *vioapic;
+	struct nvmm_vpic *vpic;
+	struct nvmm_vpit *vpit;
+	void *pt;
 };
 
 struct nvmm_impl {
@@ -131,6 +151,7 @@ struct nvmm_impl {
 	int (*vcpu_configure)(struct nvmm_cpu *, uint64_t, void *);
 	void (*vcpu_setstate)(struct nvmm_cpu *);
 	void (*vcpu_getstate)(struct nvmm_cpu *);
+	void (*vcpu_intwin)(struct nvmm_cpu *, uint32_t);
 	int (*vcpu_run)(struct nvmm_machine *, struct nvmm_cpu *,
 	    struct nvmm_vcpu_exit *);
 };
@@ -149,5 +170,23 @@ int nvmm_init(void);
 void nvmm_fini(void);
 int nvmm_ioctl(struct nvmm_owner *, unsigned long, void *);
 void nvmm_kill_machines(struct nvmm_owner *);
+void nvmm_shutdown_quiesce(void);
 
+int nvmm_vcpu_get(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_cpu **);
+void nvmm_vcpu_put(struct nvmm_cpu *);
+void nvmm_vcpu_kick(struct nvmm_cpu *);
+void nvmm_vcpu_kick_hcpu(int);
+void nvmm_vcpu_wake_hlt(struct nvmm_cpu *);
+
+#ifdef __HAIKU__
+void haiku_vcpu_kick(int hcpu);
+void haiku_vcpu_wake_hlt(struct nvmm_cpu *vcpu);
+int haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
+    bool (*has_work)(struct nvmm_cpu *, void *), void *arg);
+bool haiku_signal_pending(void);
+#endif
+
+#ifdef __HAIKU__
+bool haiku_is_privileged(void);
+#endif
 #endif /* _NVMM_INTERNAL_H_ */

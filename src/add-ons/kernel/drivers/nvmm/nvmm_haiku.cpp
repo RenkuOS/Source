@@ -12,6 +12,7 @@ extern "C" {
 #include "nvmm.h"
 #include "nvmm_internal.h"
 #include "nvmm_os.h"
+#include "nvmm_pt.h"
 #include "x86/nvmm_x86_internal.h"
 }
 
@@ -25,7 +26,9 @@ extern "C" {
 #include <kernel/team.h>
 #include <kernel/thread.h>
 
+#include <fcntl.h>
 #include <sys/ioccom.h>
+#include <syscalls.h>
 
 #include <vm/VMCache.h>
 #include <vm/VMAddressSpace.h>
@@ -182,6 +185,101 @@ os_ipi_unicast(os_cpu_t *cpu, void (*func)(void *, int), void *arg)
 }
 
 
+extern "C" void
+haiku_vcpu_kick(int hcpu)
+{
+	if (hcpu < 0 || hcpu >= smp_get_num_cpus())
+		return;
+
+	/*
+	 * Disable interrupts across the current-CPU check and smp_send_ici()
+	 * so this thread cannot migrate onto hcpu in between (which triggers
+	 * ASSERT(targetCPU != currentCPU) in smp_send_ici).
+	 */
+	cpu_status state = disable_interrupts();
+	if (hcpu != smp_get_current_cpu()) {
+		smp_send_ici((int32)hcpu, SMP_MSG_CALL_FUNCTION, 0, 0, 0, NULL,
+			SMP_MSG_FLAG_ASYNC);
+	}
+	restore_interrupts(state);
+}
+
+
+extern "C" bool
+haiku_signal_pending(void)
+{
+	Thread* thread = thread_get_current_thread();
+	return (thread->flags & THREAD_FLAGS_SIGNALS_PENDING) != 0;
+}
+
+
+extern "C" void
+haiku_vcpu_wake_hlt(struct nvmm_cpu *vcpu)
+{
+	if (vcpu == NULL)
+		return;
+	sem_id sem = __atomic_load_n(&vcpu->hlt_sem, __ATOMIC_ACQUIRE);
+	if (sem < 0)
+		return;
+	if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL) != 0)
+		release_sem_etc(sem, 1, B_DO_NOT_RESCHEDULE);
+}
+
+
+extern "C" int
+haiku_vcpu_wait_hlt(struct nvmm_cpu *vcpu,
+	bool (*has_work)(struct nvmm_cpu *, void *), void *arg)
+{
+	if (vcpu == NULL)
+		return 0;
+
+	sem_id sem = __atomic_load_n(&vcpu->hlt_sem, __ATOMIC_ACQUIRE);
+	if (sem < 0)
+		return 0;
+
+	for (;;) {
+		__atomic_store_n(&vcpu->hlt_waiting, 1, __ATOMIC_SEQ_CST);
+		bool wlock_pending = vcpu->mach != NULL
+			&& __atomic_load_n(&vcpu->mach->wlock_waiters, __ATOMIC_SEQ_CST) > 0;
+		if ((has_work != NULL && has_work(vcpu, arg))
+			|| wlock_pending || haiku_signal_pending()) {
+			if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL)
+				== 0) {
+				acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
+			}
+			if (haiku_signal_pending())
+				return EINTR;
+			if (wlock_pending)
+				return EAGAIN;
+			return 0;
+		}
+
+		status_t st = acquire_sem_etc(sem, 1,
+			B_CAN_INTERRUPT | B_RELATIVE_TIMEOUT, 250000);
+		if (__atomic_exchange_n(&vcpu->hlt_waiting, 0, __ATOMIC_ACQ_REL) == 0
+			&& st != B_OK) {
+			acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, 0);
+		}
+		if (st == B_INTERRUPTED || haiku_signal_pending())
+			return EINTR;
+		if (st == B_BAD_SEM_ID)
+			return EINTR;
+		if (vcpu->mach != NULL
+			&& __atomic_load_n(&vcpu->mach->wlock_waiters, __ATOMIC_SEQ_CST) > 0)
+			return EAGAIN;
+		if (has_work != NULL && has_work(vcpu, arg))
+			return 0;
+	}
+}
+
+extern "C" bool
+haiku_is_privileged(void)
+{
+	return geteuid() == 0 && !team_current_is_jailed();
+}
+
+
+
 extern "C" int
 haiku_thread_pin()
 {
@@ -235,7 +333,8 @@ extern "C" bool
 os_return_needed()
 {
 	Thread* thread = thread_get_current_thread();
-	return thread->cpu->invoke_scheduler
+	return gKernelShutdown
+		|| thread->cpu->invoke_scheduler
 		|| (thread->flags & THREAD_FLAGS_SIGNALS_PENDING) != 0;
 }
 
@@ -932,6 +1031,207 @@ os_vmobj_unmap(os_vmmap_t *map, vaddr_t start, vaddr_t end, bool wired __unused)
 }
 
 
+extern "C" int
+os_vmspace_map_mmio(os_vmspace_t *vm, gpaddr_t gpa, paddr_t hpa,
+	size_t size, uint32_t memtype)
+{
+	if (vm == NULL || vm->address_space == NULL || size == 0 ||
+	    size > (8ULL << 30) ||
+	    gpa + size < gpa || hpa + size < hpa ||
+	    (gpa % PAGE_SIZE) != 0 || (hpa % PAGE_SIZE) != 0 ||
+	    (size % PAGE_SIZE) != 0)
+		return EINVAL;
+
+	uint32 haikuMemType = (memtype == NVMM_MMIO_WC)
+		? B_WRITE_COMBINING_MEMORY : B_UNCACHED_MEMORY;
+
+	VMCache *cache = NULL;
+	status_t status = VMCacheFactory::CreateDeviceCache(cache, hpa);
+	if (status != B_OK)
+		return ENOMEM;
+
+	cache->virtual_base = 0;
+	cache->virtual_end = size;
+
+	VMAddressSpace *addressSpace = vm->address_space;
+	status = addressSpace->WriteLock();
+	if (status != B_OK) {
+		cache->ReleaseRef();
+		return EINVAL;
+	}
+
+	cache->Lock();
+	virtual_address_restrictions restrictions = {};
+	restrictions.address = (void *)gpa;
+	restrictions.address_specification = B_EXACT_ADDRESS;
+	restrictions.alignment = B_PAGE_SIZE;
+
+	VMArea *area = NULL;
+	void *mappedAddr = (void *)gpa;
+	status = vm_map_cache(addressSpace, cache, 0, "nvmm_pt_mmio",
+		size, B_FULL_LOCK, B_READ_AREA | B_WRITE_AREA,
+		B_READ_AREA | B_WRITE_AREA, REGION_NO_PRIVATE_MAP,
+		CREATE_AREA_DONT_COMMIT_MEMORY,
+		&restrictions, false, &area, &mappedAddr);
+	if (status != B_OK) {
+		cache->ReleaseRefLocked();
+		cache->Unlock();
+		addressSpace->WriteUnlock();
+		return ENOMEM;
+	}
+
+	area->cache_type = CACHE_TYPE_DEVICE;
+	area->SetMemoryType(haikuMemType);
+	cache->Unlock();
+
+	/* Pre-populate EPT/RVI entries directly in 64 MiB chunks with UC/WC memory type */
+	VMTranslationMap *map = addressSpace->TranslationMap();
+	const size_t kChunkSize = 64ULL << 20;
+	status_t mapStatus = B_OK;
+	for (size_t chunkOff = 0; chunkOff < size && mapStatus == B_OK;
+	    chunkOff += kChunkSize) {
+		if (haiku_signal_pending()) {
+			mapStatus = B_INTERRUPTED;
+			break;
+		}
+		size_t chunkLen = size - chunkOff;
+		if (chunkLen > kChunkSize)
+			chunkLen = kChunkSize;
+		size_t reservePages = map->MaxPagesNeededToMap(
+			gpa + chunkOff, gpa + chunkOff + chunkLen - 1);
+		vm_page_reservation reservation;
+		vm_page_reserve_pages(&reservation, reservePages, VM_PRIORITY_SYSTEM);
+
+		map->Lock();
+		for (size_t off = 0; off < chunkLen; off += B_PAGE_SIZE) {
+			mapStatus = map->Map(gpa + chunkOff + off, hpa + chunkOff + off,
+				B_READ_AREA | B_WRITE_AREA, haikuMemType, &reservation);
+			if (mapStatus != B_OK)
+				break;
+		}
+		map->Unlock();
+		vm_page_unreserve_pages(&reservation);
+	}
+
+	if (mapStatus != B_OK) {
+		vm_unmap_address_range(addressSpace, gpa, size, true);
+		addressSpace->WriteUnlock();
+		os_ipi_kick(vm);
+		return ENOMEM;
+	}
+
+	addressSpace->WriteUnlock();
+	os_ipi_kick(vm);
+	return 0;
+}
+
+
+extern "C" void
+os_vmspace_unmap_mmio(os_vmspace_t *vm, gpaddr_t gpa, size_t size)
+{
+	if (vm == NULL || vm->address_space == NULL || size == 0)
+		return;
+	VMAddressSpace *addressSpace = vm->address_space;
+	addressSpace->WriteLock();
+	vm_unmap_address_range(addressSpace, gpa, size, true);
+	addressSpace->WriteUnlock();
+	os_ipi_kick(vm);
+}
+
+
+extern "C" void
+os_vmspace_unpin_pages(void **pages, size_t page_count)
+{
+	if (pages == NULL)
+		return;
+
+	for (size_t i = 0; i < page_count; i++) {
+		vm_page *page = (vm_page *)pages[i];
+		if (page == NULL)
+			continue;
+		VMCache *cache = page->Cache();
+		if (cache != NULL) {
+			cache->Lock();
+			page->DecrementWiredCount();
+			cache->Unlock();
+		}
+	}
+	free(pages);
+}
+
+
+extern "C" bool
+os_vmspace_verify_gpa_backing(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
+	os_vmobj_t *vmobj, size_t expected_off)
+{
+	if (vm == NULL || vm->address_space == NULL || vmobj == NULL
+		|| vmobj->cache == NULL || size == 0 || gpa + size < gpa)
+		return false;
+
+	VMAddressSpace *space = vm->address_space;
+	space->ReadLock();
+	VMArea *area = space->LookupArea(gpa);
+	bool ok = false;
+	if (area != NULL
+		&& area->cache == vmobj->cache
+		&& area->cache_type != CACHE_TYPE_DEVICE
+		&& gpa >= area->Base()
+		&& (gpa - area->Base()) <= area->Size()
+		&& size <= area->Size() - (gpa - area->Base())
+		&& (uint64)area->cache_offset + (gpa - area->Base())
+			== (uint64)vmobj->cache->virtual_base + expected_off) {
+		ok = true;
+	}
+	space->ReadUnlock();
+	return ok;
+}
+
+
+extern "C" int
+os_vmspace_pin_pages(os_vmspace_t *vm, gpaddr_t gpa, size_t size,
+	bool write_ok, void ***pages_out, paddr_t **hpas_out, size_t *count_out)
+{
+	if (vm == NULL || vm->address_space == NULL || size == 0 ||
+	    gpa + size < gpa ||
+	    (gpa % B_PAGE_SIZE) != 0 || (size % B_PAGE_SIZE) != 0)
+		return EINVAL;
+
+	size_t count = size / B_PAGE_SIZE;
+	void **pages = (void **)calloc(count, sizeof(void *));
+	if (pages == NULL)
+		return ENOMEM;
+
+	paddr_t *hpas = (paddr_t *)calloc(count, sizeof(paddr_t));
+	if (hpas == NULL) {
+		free(pages);
+		return ENOMEM;
+	}
+
+	/*
+	 * Fault and wire each page directly in the VM's isolated VMAddressSpace
+	 * (never attaching a VMAreaWiredRange to the caller's user VMArea, which
+	 * would panic team_delete_team() if the VMM exits/crashes before unpin).
+	 */
+	for (size_t i = 0; i < count; i++) {
+		vm_page *page = NULL;
+		status_t st = vm_soft_fault(vm->address_space,
+			(addr_t)(gpa + i * B_PAGE_SIZE), write_ok, false, true, &page);
+		if (st != B_OK || page == NULL) {
+			os_vmspace_unpin_pages(pages, i);
+			free(hpas);
+			return EFAULT;
+		}
+		pages[i] = page;
+		hpas[i] = (paddr_t)page->physical_page_number * B_PAGE_SIZE;
+	}
+
+	*pages_out = pages;
+	*hpas_out = hpas;
+	*count_out = count;
+	return 0;
+}
+
+
 extern "C" status_t
 os_cpuset_init(os_cpuset_t **cpuset)
 {
@@ -978,10 +1278,19 @@ int32 api_version = B_CUR_DRIVER_API_VERSION;
 static const char *sDevices[] = { "misc/nvmm", NULL };
 
 
-static bool
-haiku_is_privileged(void)
+extern "C" int
+os_nvmm_hold_driver(void)
 {
-	return geteuid() == 0 && !team_current_is_jailed();
+	// _kern_open uses the kernel IO context. Hold the legacy device open so
+	// the driver and its IOMMU tables cannot unload on last user close.
+	return _kern_open(-1, "/dev/misc/nvmm", O_RDONLY | O_CLOEXEC, 0);
+}
+
+
+extern "C" void
+os_nvmm_release_driver(int fd)
+{
+	(void)_kern_close(fd);
 }
 
 
@@ -1024,8 +1333,11 @@ nvmm_free_hook(void* cookie)
 	if (cookie == NULL)
 		return B_NO_INIT;
 
-	if (cookie != &nvmm_root_owner)
+	if (cookie != &nvmm_root_owner) {
+		// A final in-flight ioctl may have published a VM after close().
+		nvmm_kill_machines((struct nvmm_owner *)cookie);
 		os_mem_free(cookie, sizeof(struct nvmm_owner));
+	}
 
 	return B_OK;
 }
@@ -1096,12 +1408,29 @@ find_device(const char* name)
 }
 
 
+static bool sShutdownHookRegistered = false;
+
+
+static void
+nvmm_kernel_shutdown_cb(bool reboot, void* cookie)
+{
+	(void)reboot;
+	(void)cookie;
+	nvmm_shutdown_quiesce();
+}
+
+
 status_t
 init_driver(void)
 {
 	if (nvmm_init())
 		return B_ERROR;
 
+	(void)nvmm_vtd_init();
+	if (register_kernel_shutdown_hook(nvmm_kernel_shutdown_cb, NULL, NULL)
+		== B_OK) {
+		sShutdownHookRegistered = true;
+	}
 	TRACE_ALWAYS("nvmm: init_driver OK\n");
 	return B_OK;
 }
@@ -1111,5 +1440,10 @@ void
 uninit_driver(void)
 {
 	TRACE_ALWAYS("nvmm: uninit_driver\n");
+	if (sShutdownHookRegistered) {
+		unregister_kernel_shutdown_hook(nvmm_kernel_shutdown_cb, NULL);
+		sShutdownHookRegistered = false;
+	}
+	nvmm_vtd_fini();
 	nvmm_fini();
 }

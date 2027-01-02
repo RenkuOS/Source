@@ -113,6 +113,10 @@ int nvmm_vcpu_configure(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t,
 int nvmm_vcpu_setstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_getstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_inject(struct nvmm_machine *, struct nvmm_vcpu *);
+#define NVMM_INTWIN_INT		0x01U
+#define NVMM_INTWIN_NMI		0x02U
+
+int nvmm_vcpu_intwin(struct nvmm_machine *, struct nvmm_vcpu *, uint32_t);
 int nvmm_vcpu_run(struct nvmm_machine *, struct nvmm_vcpu *);
 
 /* Aborts on kernel mapping failure (e.g. if the attached backing area was
@@ -136,5 +140,45 @@ int nvmm_assist_mem(struct nvmm_machine *, struct nvmm_vcpu *);
 int nvmm_ctl(int, void *, size_t);
 
 int nvmm_vcpu_dump(struct nvmm_machine *, struct nvmm_vcpu *);
+
+int nvmm_vlapic_read(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t *val);
+int nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t val);
+int nvmm_vlapic_msi(struct nvmm_machine *mach, uint64_t addr, uint32_t data);
+int nvmm_vioapic_read(struct nvmm_machine *mach, uint32_t reg, uint64_t *val);
+int nvmm_vioapic_write(struct nvmm_machine *mach, uint32_t reg, uint64_t val);
+int nvmm_vpic_read(struct nvmm_machine *mach, uint32_t port, uint8_t *val);
+int nvmm_vpic_write(struct nvmm_machine *mach, uint32_t port, uint8_t val);
+int nvmm_vioapic_set_irq(struct nvmm_machine *mach, int irq, bool level);
+int nvmm_vpic_set_irq(struct nvmm_machine *mach, int irq, bool level);
+/* Intel VT-d IOMMU & VFIO-lite PCIe Passthrough */
+int nvmm_iommu_info(struct nvmm_ioc_iommu_info *info);
+/* Report the IOMMU kind without reading or acknowledging fault records. */
+int nvmm_iommu_capability(uint32_t *kind);
+/* Advisory eligibility check; does not reserve or program the endpoint. */
+int nvmm_pci_check(uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func);
+int nvmm_pci_attach(struct nvmm_machine *mach, uint16_t segment,
+    uint8_t bus, uint8_t dev, uint8_t func,
+    struct nvmm_ioc_pci_attach *out_info);
+int nvmm_pci_detach(struct nvmm_machine *mach, uint32_t pt_handle);
+int nvmm_pci_config_read(struct nvmm_machine *mach, uint32_t pt_handle,
+    uint16_t offset, uint8_t size, uint32_t *val);
+int nvmm_pci_config_write(struct nvmm_machine *mach, uint32_t pt_handle,
+    uint16_t offset, uint8_t size, uint32_t val);
+int nvmm_pci_reset(struct nvmm_machine *mach, uint32_t pt_handle);
+int nvmm_pci_msi_map(struct nvmm_machine *mach, uint32_t pt_handle,
+    uint32_t vector_index, bool use_msix, uint64_t guest_msi_addr,
+    uint32_t guest_msi_data);
+int nvmm_pci_msi_unmap(struct nvmm_machine *mach, uint32_t pt_handle);
+int nvmm_pci_set_kdl_fb(struct nvmm_machine *mach, uint32_t pt_handle,
+    bool enable, uint32_t bar_index, uint64_t bar_offset,
+    uint32_t width, uint32_t height, uint32_t stride, uint32_t depth);
+int nvmm_gpa_map_mmio(struct nvmm_machine *mach, uint32_t pt_handle,
+    gpaddr_t gpa, uint64_t hpa, uint64_t size, uint32_t memtype);
+int nvmm_gpa_unmap_mmio(struct nvmm_machine *mach, gpaddr_t gpa, uint64_t size);
+int nvmm_iommu_map(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
+    size_t size, uint32_t flags);
+int nvmm_iommu_unmap(struct nvmm_machine *mach, gpaddr_t gpa, size_t size);
 
 #endif /* _LIBNVMM_H_ */

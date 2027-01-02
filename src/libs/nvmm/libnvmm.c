@@ -431,6 +431,30 @@ nvmm_vcpu_inject(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
 }
 
 int
+nvmm_vcpu_intwin(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint32_t flags)
+{
+	struct nvmm_ioc_vcpu_intwin args;
+	int ret;
+
+	if (mach == NULL || vcpu == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.cpuid = vcpu->cpuid;
+	args.flags = flags;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_VCPU_INTWIN, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
 nvmm_vcpu_run(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
 {
 	struct nvmm_ioc_vcpu_run args;
@@ -602,4 +626,488 @@ nvmm_ctl(int op, void *data, size_t size)
 		return -1;
 
 	return 0;
+}
+
+int
+nvmm_vlapic_read(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t *val)
+{
+	struct nvmm_ioc_lapic_ctrl args;
+	int ret;
+
+	if (mach == NULL || vcpu == NULL || val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.cpuid = vcpu->cpuid;
+	args.reg = reg;
+	args.val = 0;
+	args.write = false;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_LAPIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	*val = args.val;
+	return 0;
+}
+
+int
+nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t val)
+{
+	struct nvmm_ioc_lapic_ctrl args;
+	int ret;
+
+	if (mach == NULL || vcpu == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.cpuid = vcpu->cpuid;
+	args.reg = reg;
+	args.val = val;
+	args.write = true;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_LAPIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
+nvmm_vlapic_msi(struct nvmm_machine *mach, uint64_t addr, uint32_t data)
+{
+	struct nvmm_ioc_vlapic_msi args;
+	int ret;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.addr = addr;
+	args.data = data;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_VLAPIC_MSI, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
+nvmm_vioapic_read(struct nvmm_machine *mach, uint32_t reg, uint64_t *val)
+{
+	struct nvmm_ioc_ioapic_ctrl args;
+	int ret;
+
+	if (mach == NULL || val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.reg = reg;
+	args.val = 0;
+	args.write = false;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_IOAPIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	*val = args.val;
+	return 0;
+}
+
+int
+nvmm_vioapic_write(struct nvmm_machine *mach, uint32_t reg, uint64_t val)
+{
+	struct nvmm_ioc_ioapic_ctrl args;
+	int ret;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.reg = reg;
+	args.val = val;
+	args.write = true;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_IOAPIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
+nvmm_vioapic_set_irq(struct nvmm_machine *mach, int irq, bool level)
+{
+	struct nvmm_ioc_irq_line args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.irq = irq;
+	args.level = level ? 1 : 0;
+
+	return ioctl(nvmm_fd, NVMM_IOC_IOAPIC_SET_IRQ, &args);
+}
+
+int
+nvmm_vpic_read(struct nvmm_machine *mach, uint32_t port, uint8_t *val)
+{
+	struct nvmm_ioc_pic_ctrl args;
+	int ret;
+
+	if (mach == NULL || val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.port = port;
+	args.val = 0;
+	args.write = false;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_PIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	*val = args.val;
+	return 0;
+}
+
+int
+nvmm_vpic_write(struct nvmm_machine *mach, uint32_t port, uint8_t val)
+{
+	struct nvmm_ioc_pic_ctrl args;
+	int ret;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.port = port;
+	args.val = val;
+	args.write = true;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_PIC_CTRL, &args);
+	if (ret == -1)
+		return -1;
+
+	return 0;
+}
+
+int
+nvmm_vpic_set_irq(struct nvmm_machine *mach, int irq, bool level)
+{
+	struct nvmm_ioc_irq_line args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.irq = irq;
+	args.level = level ? 1 : 0;
+
+	return ioctl(nvmm_fd, NVMM_IOC_PIC_SET_IRQ, &args);
+}
+
+
+int
+nvmm_iommu_info(struct nvmm_ioc_iommu_info *info)
+{
+	if (info == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(info, 0, sizeof(*info));
+	return ioctl(nvmm_fd, NVMM_IOC_IOMMU_INFO, info);
+}
+
+int
+nvmm_iommu_capability(uint32_t *kind)
+{
+	if (kind == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	return ioctl(nvmm_fd, NVMM_IOC_IOMMU_CAPABILITY, kind);
+}
+
+int
+nvmm_pci_check(uint16_t segment, uint8_t bus, uint8_t dev, uint8_t func)
+{
+	struct nvmm_ioc_pci_check args;
+	memset(&args, 0, sizeof(args));
+	args.segment = segment;
+	args.bus = bus;
+	args.dev = dev;
+	args.func = func;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_CHECK, &args);
+}
+
+int
+nvmm_pci_attach(struct nvmm_machine *mach, uint16_t segment,
+    uint8_t bus, uint8_t dev, uint8_t func,
+    struct nvmm_ioc_pci_attach *out_info)
+{
+	struct nvmm_ioc_pci_attach args;
+	int ret;
+
+	if (mach == NULL || out_info == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.segment = segment;
+	args.bus = bus;
+	args.dev = dev;
+	args.func = func;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_PCI_ATTACH, &args);
+	if (ret == -1)
+		return -1;
+
+	*out_info = args;
+	return 0;
+}
+
+int
+nvmm_pci_detach(struct nvmm_machine *mach, uint32_t pt_handle)
+{
+	struct nvmm_ioc_pci_detach args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_DETACH, &args);
+}
+
+int
+nvmm_pci_config_read(struct nvmm_machine *mach, uint32_t pt_handle,
+    uint16_t offset, uint8_t size, uint32_t *val)
+{
+	struct nvmm_ioc_pci_config args;
+	int ret;
+
+	if (mach == NULL || val == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	args.offset = offset;
+	args.size = size;
+	args.write = 0;
+
+	ret = ioctl(nvmm_fd, NVMM_IOC_PCI_CONFIG, &args);
+	if (ret == -1)
+		return -1;
+
+	*val = args.val;
+	return 0;
+}
+
+int
+nvmm_pci_config_write(struct nvmm_machine *mach, uint32_t pt_handle,
+    uint16_t offset, uint8_t size, uint32_t val)
+{
+	struct nvmm_ioc_pci_config args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	args.offset = offset;
+	args.size = size;
+	args.write = 1;
+	args.val = val;
+
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_CONFIG, &args);
+}
+
+int
+nvmm_pci_reset(struct nvmm_machine *mach, uint32_t pt_handle)
+{
+	struct nvmm_ioc_pci_reset args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_RESET, &args);
+}
+
+int
+nvmm_pci_msi_map(struct nvmm_machine *mach, uint32_t pt_handle,
+    uint32_t vector_index, bool use_msix, uint64_t guest_msi_addr,
+    uint32_t guest_msi_data)
+{
+	struct nvmm_ioc_pci_msi_map args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	args.vector_index = vector_index;
+	args.use_msix = use_msix ? 1U : 0U;
+	args.guest_msi_addr = guest_msi_addr;
+	args.guest_msi_data = guest_msi_data;
+
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_MSI_MAP, &args);
+}
+
+int
+nvmm_pci_msi_unmap(struct nvmm_machine *mach, uint32_t pt_handle)
+{
+	struct nvmm_ioc_pci_msi_unmap args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_MSI_UNMAP, &args);
+}
+
+int
+nvmm_pci_set_kdl_fb(struct nvmm_machine *mach, uint32_t pt_handle,
+    bool enable, uint32_t bar_index, uint64_t bar_offset,
+    uint32_t width, uint32_t height, uint32_t stride, uint32_t depth)
+{
+	struct nvmm_ioc_pci_kdl_fb args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	args.enable = enable ? 1U : 0U;
+	args.bar_index = bar_index;
+	args.bar_offset = bar_offset;
+	args.width = width;
+	args.height = height;
+	args.stride = stride;
+	args.depth = depth;
+	return ioctl(nvmm_fd, NVMM_IOC_PCI_KDL_FB, &args);
+}
+
+int
+nvmm_gpa_map_mmio(struct nvmm_machine *mach, uint32_t pt_handle,
+    gpaddr_t gpa, uint64_t hpa, uint64_t size, uint32_t memtype)
+{
+	struct nvmm_ioc_gpa_map_mmio args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.pt_handle = pt_handle;
+	args.gpa = gpa;
+	args.hpa = hpa;
+	args.size = size;
+	args.memtype = memtype;
+
+	return ioctl(nvmm_fd, NVMM_IOC_GPA_MAP_MMIO, &args);
+}
+
+int
+nvmm_gpa_unmap_mmio(struct nvmm_machine *mach, gpaddr_t gpa, uint64_t size)
+{
+	struct nvmm_ioc_gpa_unmap_mmio args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.gpa = gpa;
+	args.size = size;
+
+	return ioctl(nvmm_fd, NVMM_IOC_GPA_UNMAP_MMIO, &args);
+}
+
+int
+nvmm_iommu_map(struct nvmm_machine *mach, uintptr_t hva, gpaddr_t gpa,
+    size_t size, uint32_t flags)
+{
+	struct nvmm_ioc_iommu_map args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.hva = hva;
+	args.gpa = gpa;
+	args.size = size;
+	args.flags = flags;
+
+	return ioctl(nvmm_fd, NVMM_IOC_IOMMU_MAP, &args);
+}
+
+int
+nvmm_iommu_unmap(struct nvmm_machine *mach, gpaddr_t gpa, size_t size)
+{
+	struct nvmm_ioc_iommu_unmap args;
+
+	if (mach == NULL) {
+		errno = EINVAL;
+		return -1;
+	}
+	memset(&args, 0, sizeof(args));
+	args.machid = mach->machid;
+	args.gpa = gpa;
+	args.size = size;
+
+	return ioctl(nvmm_fd, NVMM_IOC_IOMMU_UNMAP, &args);
 }
