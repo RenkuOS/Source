@@ -60,6 +60,7 @@ const uint32 kAddTeam = 'AdTm';
 const uint32 kRemoveTeam = 'RmTm';
 const uint32 kUpdateTeamIcon = 'UpIc';
 const uint32 kRestart = 'Rtrt';
+const uint32 kScaleChanged = 'Scch';
 const uint32 kShutDown = 'ShDn';
 
 // from roster_private.h
@@ -159,7 +160,6 @@ public:
 
 			int32					TeamIconSize();
 
-			BBitmap*				FetchTeamIcon(team_id team, int32 size);
 			BBitmap*				CopyTeamIcon(team_id team, int32 size);
 			BBitmap*				FetchWindowIcon(bool local = true,
 										bool minimized = false);
@@ -172,6 +172,7 @@ private:
 										BBitmap* customIcon);
 
 			void					InitSettings();
+			float					_InitMetrics();
 			void					SaveSettings();
 
 			void					ShowPreferencesWindow();
@@ -191,6 +192,9 @@ private:
 			BFile*					fClockSettingsFile;
 			desk_settings			fSettings;
 			desk_settings			fDefaultSettings;
+			float					fBaseWidth;
+			float					fBaseMinimumWidth;
+			float					fScaledWidth;
 			clock_settings			fClockSettings;
 			PreferencesWindow*		fPreferencesWindow;
 

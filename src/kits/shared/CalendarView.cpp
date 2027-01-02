@@ -9,6 +9,8 @@
 
 #include "CalendarView.h"
 
+#include <algorithm>
+
 #include <stdlib.h>
 
 #include <DateFormat.h>
@@ -509,8 +511,14 @@ BCalendarView::MaxSize()
 BSize
 BCalendarView::MinSize()
 {
+	// Use the narrowest day names: FrameResized() picks the names that fit
+	// the current width without invalidating the layout, so the minimum
+	// must not depend on them.
+	BString dayNames[7];
+	_PopulateDayNames(B_SHORT_DATE_FORMAT, dayNames);
+
 	float width, height;
-	_GetPreferredSize(&width, &height);
+	_GetPreferredSize(&width, &height, dayNames);
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(), BSize(width, height));
 }
 
@@ -810,25 +818,33 @@ BCalendarView::_GetYearMonthForSelection(const Selection& selection,
 
 
 void
-BCalendarView::_GetPreferredSize(float* _width, float* _height)
+BCalendarView::_GetPreferredSize(float* _width, float* _height,
+	const BString* dayNames)
 {
+	if (dayNames == NULL)
+		dayNames = fDayNames;
+
 	BFont font;
 	GetFont(&font);
 	font_height fontHeight;
 	font.GetHeight(&fontHeight);
 
-	const float height = FontHeight(this) + 4.0;
+	// Round the font height and add the padding at 100%, then scale, so the
+	// rows are as high as the 100% rows scaled.
+	const float scale = ui_scale();
+	const float height = (ceilf((fontHeight.ascent + fontHeight.descent
+		+ fontHeight.leading) / scale) + 4.0) * scale;
 
 	int32 rows = 7;
 	if (!fDayNameHeaderVisible)
 		rows = 6;
 
 	// height = font height * rows + 8 px border
-	*_height = height * rows + 8.0;
+	*_height = ceilf(height * rows + 8.0 * scale);
 
 	float width = 0.0;
 	for (int32 column = 0; column < 7; ++column) {
-		float tmp = StringWidth(fDayNames[column].String()) + 2.0;
+		float tmp = StringWidth(dayNames[column].String()) + 2.0 * scale;
 		width = tmp > width ? tmp : width;
 	}
 
@@ -837,32 +853,56 @@ BCalendarView::_GetPreferredSize(float* _width, float* _height)
 		columns = 7;
 
 	// width = max width day name * 8 column + 8 px border
-	*_width = width * columns + 8.0;
+	*_width = width * columns + 8.0 * scale;
 }
 
 
 void
 BCalendarView::_SetupDayNames()
 {
+	// With the user interface scale above 1, the names are picked as at
+	// 100% for the width at 100%: the scaled names can be a little wider
+	// than the 100% ones scaled, and the same names should be shown.
+	const float scale = ui_scale();
+	BFont font;
+	GetFont(&font);
+	font.SetSize(font.Size() / scale);
+	const float available = (Bounds().Width() + 1) / scale - 1;
+
 	BDateFormatStyle style = B_LONG_DATE_FORMAT;
 	float width, height;
 	while (style !=  B_DATE_FORMAT_STYLE_COUNT) {
 		_PopulateDayNames(style);
-		GetPreferredSize(&width, &height);
-		if (width < Bounds().Width())
-			return;
+		if (scale == 1.0f) {
+			GetPreferredSize(&width, &height);
+			if (width < Bounds().Width())
+				return;
+		} else {
+			// as in _GetPreferredSize(), at 100%
+			width = 0;
+			for (int32 column = 0; column < 7; column++) {
+				width = std::max(width,
+					font.StringWidth(fDayNames[column].String()) + 2.0f);
+			}
+			width = width * (fWeekNumberHeaderVisible ? 8 : 7) + 8.0f;
+			if (width < available)
+				return;
+		}
 		style = static_cast<BDateFormatStyle>(static_cast<int>(style) + 1);
 	}
 }
 
 
 void
-BCalendarView::_PopulateDayNames(BDateFormatStyle style)
+BCalendarView::_PopulateDayNames(BDateFormatStyle style, BString* dayNames)
 {
+	if (dayNames == NULL)
+		dayNames = fDayNames;
+
 	for (int32 i = 0; i <= 6; ++i) {
-		fDayNames[i] = "";
+		dayNames[i] = "";
 		BDateFormat().GetDayName(1 + (fStartOfWeek - 1 + i) % 7,
-			fDayNames[i], style);
+			dayNames[i], style);
 	}
 }
 
