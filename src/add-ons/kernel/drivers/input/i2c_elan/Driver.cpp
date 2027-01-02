@@ -96,7 +96,6 @@ static const char* elan_iic_devs[] = {
 };
 
 static device_manager_info *sDeviceManager;
-static acpi_module_info *sACPI;
 
 DeviceList *gDeviceList = NULL;
 static mutex sDriverLock;
@@ -302,15 +301,18 @@ i2c_elan_init_driver(device_node *node, void **driverCookie)
 	// touchpad at a fixed rate.
 	InputReadyLine* inputReady = NULL;
 	uint64 handlePointer;
+	acpi_module_info* acpi;
 	if (sDeviceManager->get_attr_uint64(parent, ACPI_DEVICE_HANDLE_ITEM,
-			&handlePointer, false) == B_OK) {
+			&handlePointer, false) == B_OK
+		&& get_module(B_ACPI_MODULE_NAME, (module_info**)&acpi) == B_OK) {
 		inputReady = new(std::nothrow) InputReadyLine;
 		if (inputReady != NULL
-			&& inputReady->Init(sACPI, (acpi_handle)handlePointer, true)
+			&& inputReady->Init(acpi, (acpi_handle)handlePointer, true)
 				!= B_OK) {
 			delete inputReady;
 			inputReady = NULL;
 		}
+		put_module(B_ACPI_MODULE_NAME);
 	}
 	sDeviceManager->put_node(parent);
 
@@ -448,7 +450,6 @@ struct device_module_info i2c_elan_device_module = {
 
 module_dependency module_dependencies[] = {
 	{ B_DEVICE_MANAGER_MODULE_NAME, (module_info **)&sDeviceManager },
-	{ B_ACPI_MODULE_NAME, (module_info **)&sACPI },
 	{}
 };
 
