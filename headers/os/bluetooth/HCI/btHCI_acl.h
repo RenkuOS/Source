@@ -22,7 +22,10 @@ struct hci_acl_header {
 #define get_acl_bc_flag(h)					(((h) & 0xc000) >> 14)
 
 /* PB flag values */
-/* 00 - reserved for future use */
+/* 00 - first packet of a non-automatically-flushable PDU, host to
+ * controller; the only start an LE link takes (Core 5.4, Vol 4, Part E,
+ * 5.4.2) */
+#define	HCI_ACL_PACKET_START_NO_FLUSH	0x0
 #define	HCI_ACL_PACKET_FRAGMENT		0x1 
 #define	HCI_ACL_PACKET_START		0x2
 /* 11 - reserved for future use */
