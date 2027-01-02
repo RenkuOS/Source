@@ -120,6 +120,8 @@ public:
 			uint8				CompositedGlassOpacity() const;
 			void				SetCompositedLampEffect(bool lamp);
 			bool				CompositedLampEffect() const;
+			void				SetCompositedWorkspaceSlide(bool slide);
+			bool				CompositedWorkspaceSlide() const;
 			void				SetHinting(uint8 hinting);
 			uint8				Hinting() const;
 			void				SetSubpixelAverageWeight(uint8 averageWeight);
@@ -169,6 +171,7 @@ private:
 			uint8				fCompositedGlass;
 			uint8				fCompositedGlassOpacity;
 			bool				fCompositedLampEffect;
+			bool				fCompositedWorkspaceSlide;
 			appearance_mode		fAppearanceMode;
 			rgb_color			fAccentColor;
 			appearance_schedule	fAppearanceSchedule;

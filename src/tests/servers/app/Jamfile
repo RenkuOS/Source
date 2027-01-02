@@ -11,6 +11,9 @@ UseHeaders [ FDirName $(HAIKU_TOP) src servers app drawing ] ;
 SimpleTest DisplayPowerStateTest :
 	DisplayPowerStateTest.cpp
 ;
+SimpleTest WorkspaceSlideSolverTest :
+	WorkspaceSlideSolverTest.cpp
+;
 
 SimpleTest WindowTransformSolverTest :
 	WindowTransformSolverTest.cpp

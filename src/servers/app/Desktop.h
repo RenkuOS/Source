@@ -380,6 +380,8 @@ private:
 			uint32				_SetCurrentWorkspaceConfiguration();
 			void				_SetWorkspace(int32 index,
 									bool moveFocusWindow = false);
+			bool				_HasVisibleMissionControlWindow(
+									int32 workspace);
 
 private:
 	friend class DesktopSettings;
