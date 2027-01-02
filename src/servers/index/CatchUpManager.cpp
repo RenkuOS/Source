@@ -154,10 +154,11 @@ CatchUpManager::MessageReceived(BMessage *message)
 	CatchUpAnalyser* analyser;
 	switch (message->what) {
 		case kCatchUpDone:
-			message->GetPointer("Analyser", &analyser);
-			fCatchUpAnalyserList.RemoveItem(analyser);
-			analyser->PostMessage(B_QUIT_REQUESTED);
-		break;
+			if (message->FindPointer("Analyser", (void**)&analyser) == B_OK
+				&& fCatchUpAnalyserList.RemoveItem(analyser)) {
+				analyser->PostMessage(B_QUIT_REQUESTED);
+			}
+			break;
 
 		default:
 			BHandler::MessageReceived(message);

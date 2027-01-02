@@ -294,22 +294,22 @@ VolumeWorker::_Work()
 		return;
 
 	_SetBusy(true);
-	for (unsigned int i = 0; i < collection.createdList->size() || Stopped();
+	for (unsigned int i = 0; i < collection.createdList->size() && !Stopped();
 		i++)
 		AnalyseEntry((*collection.createdList)[i]);
 	collection.createdList->clear();
 
-	for (unsigned int i = 0; i < collection.deletedList->size() || Stopped();
+	for (unsigned int i = 0; i < collection.deletedList->size() && !Stopped();
 		i++)
 		DeleteEntry((*collection.deletedList)[i]);
 	collection.deletedList->clear();
 
-	for (unsigned int i = 0; i < collection.modifiedList->size() || Stopped();
+	for (unsigned int i = 0; i < collection.modifiedList->size() && !Stopped();
 		i++)
 		AnalyseEntry((*collection.modifiedList)[i]);
 	collection.modifiedList->clear();
 
-	for (unsigned int i = 0; i < collection.movedList->size() || Stopped();
+	for (unsigned int i = 0; i < collection.movedList->size() && !Stopped();
 		i++)
 		MoveEntry((*collection.movedFromList)[i], (*collection.movedList)[i]);
 	collection.movedList->clear();
