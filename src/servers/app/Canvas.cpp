@@ -252,13 +252,14 @@ Canvas::BlendLayer(Layer* layerPtr)
 	fDrawState->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_COMPOSITE);
 	fDrawState->SetTransformEnabled(false);
 
+	// What is in the layer was already clipped when it was drawn.
+	BReference<AlphaMask> mask;
 	if (layer->Opacity() < 255) {
-		BReference<AlphaMask> mask(new(std::nothrow) UniformAlphaMask(layer->Opacity()), true);
+		mask.SetTo(new(std::nothrow) UniformAlphaMask(layer->Opacity()), true);
 		if (mask == NULL)
 			return;
-
-		SetAlphaMask(mask);
 	}
+	SetAlphaMask(mask);
 	ResyncDrawState();
 
 	GetDrawingEngine()->DrawBitmap(layerBitmap, layerBitmap->Bounds(),
