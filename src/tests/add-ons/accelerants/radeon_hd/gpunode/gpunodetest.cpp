@@ -13,15 +13,17 @@
 // --irq, it checks the engine's interrupts: fences waited for by interrupt,
 // their latency, no interrupt storm when idle, and two waiters at once.
 // With --info, it prints and checks what RADEON_GPU_QUERY_INFO reports
-// (registers as programmed, firmware versions, CUs and RBs).
+// (registers as programmed, firmware versions, CUs and RBs), and that the
+// GPU clock counter of RADEON_GPU_TIMESTAMP runs at the reported rate.
 // With --vm, it runs the kernel's GPU virtual memory self-test: writes
 // through a page table in VMID 1, and a fault that must not stall the GPU,
 // repeated with interrupt fences in between. With --bo, it tests buffer
 // objects and the client's own GPU address space: creating, CPU mapping
 // and GPU mapping BOs, the kernel's GPU copy between them, a second
 // client's isolation, how fast the CPU reads and writes VRAM and GTT BOs,
-// that GTT is coherent with the GPU's writes, and that a dead team's BOs
-// and address space are freed. With --cs, it submits its own IBs: writes
+// that GTT is coherent with the GPU's writes, that a dead team's BOs
+// and address space are freed, and a GTT BO of all of a client's GTT.
+// With --cs, it submits its own IBs: writes
 // checked by the CPU, user fences (in VRAM and GTT), many submissions in
 // flight, two clients, waiting and timeouts, freeing and closing while
 // the GPU is busy, refused input, and last a privileged register write
@@ -1228,6 +1230,70 @@ log_fw(const char* name, const radeon_gpu_fw_version& fw)
 }
 
 
+static status_t
+read_timestamp(int fd, radeon_gpu_timestamp& timestamp)
+{
+	memset(&timestamp, 0, sizeof(timestamp));
+	return gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, &timestamp, sizeof(timestamp));
+}
+
+
+// RADEON_GPU_TIMESTAMP: the counter advances, and at the frequency
+// QUERY_INFO reports (measured against system_time() over 200 ms, within
+// 2 %); the system times bracket the capture closely.
+static void
+test_timestamp(int fd, uint32 frequency)
+{
+	Step("TIMESTAMP");
+	radeon_gpu_timestamp first;
+	status_t status = read_timestamp(fd, first);
+	if (!Check(status == B_OK, true, "timestamp: TIMESTAMP: %s, counter %"
+			B_PRIu64 ", captured within %" B_PRId64 " us", strerror(status),
+			first.gpu_counter,
+			first.system_time_after - first.system_time_before))
+		return;
+	Check(first.system_time_before <= first.system_time_after
+			&& first.system_time_after - first.system_time_before < 1000,
+		true, "timestamp: system times bracket the capture within 1 ms");
+
+	radeon_gpu_timestamp second;
+	status = read_timestamp(fd, second);
+	Check(status == B_OK && second.gpu_counter > first.gpu_counter, true,
+		"timestamp: a second read is later: %" B_PRIu64 " ticks after",
+		second.gpu_counter - first.gpu_counter);
+
+	snooze(200000);
+	radeon_gpu_timestamp last;
+	status = read_timestamp(fd, last);
+	if (status == B_OK && frequency != 0) {
+		bigtime_t elapsed = (last.system_time_before + last.system_time_after
+			- first.system_time_before - first.system_time_after) / 2;
+		double measured = elapsed > 0
+			? (double)(last.gpu_counter - first.gpu_counter) * 1000.0
+				/ elapsed : 0;
+		Check(fabs(measured - frequency) < frequency * 0.02, true,
+			"timestamp: counter measured at %.0f kHz over %" B_PRId64 " us, "
+			"%" B_PRIu32 " kHz reported", measured, elapsed, frequency);
+	} else {
+		Check(false, true, "timestamp: third TIMESTAMP: %s, frequency %"
+			B_PRIu32 " kHz", strerror(status), frequency);
+	}
+
+	radeon_gpu_timestamp bad;
+	memset(&bad, 0, sizeof(bad));
+	bad.flags = 1;
+	status = gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, &bad, sizeof(bad));
+	Check(status == B_BAD_VALUE, true, "timestamp: unknown flags: %s",
+		strerror(status));
+	status = gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, &bad, sizeof(bad) - 8);
+	Check(status == B_BAD_VALUE, true, "timestamp: a short length: %s",
+		strerror(status));
+	status = gpu_ioctl(fd, RADEON_GPU_TIMESTAMP, kKernelPointer, sizeof(bad));
+	Check(status == B_BAD_ADDRESS, true, "timestamp: to a kernel address: %s",
+		strerror(status));
+}
+
+
 // RADEON_GPU_QUERY_INFO: prints what the kernel reports and checks it
 // against what it must be on Stoney.
 static void
@@ -1312,8 +1378,10 @@ test_query_info(int fd)
 		info.chip_external_rev);
 	Check(info.gtt_size == RADEON_GPU_GTT_MAX_BYTES
 			&& info.max_bo_size == RADEON_GPU_BO_MAX_SIZE
+			&& info.max_gtt_bo_size == RADEON_GPU_GTT_BO_MAX_SIZE
 			&& info.va_alignment == kPageSize, true,
-		"info: GTT limit, max BO size and VA alignment as the header says");
+		"info: GTT limit, max VRAM and GTT BO sizes and VA alignment as the "
+		"header says");
 
 	Check(info.gb_tile_mode[8] == 0x4, true, "info: GB_TILE_MODE8 (linear "
 		"aligned) %#" B_PRIx32 ", expected 0x4", info.gb_tile_mode[8]);
@@ -1386,6 +1454,11 @@ test_query_info(int fd)
 		sizeof(info));
 	Check(status == B_BAD_ADDRESS, true, "info: QUERY_INFO to a kernel "
 		"address: %s", strerror(status));
+
+	Check(info.gpu_counter_freq == 100000, true, "info: GPU counter "
+		"frequency %" B_PRIu32 " kHz (Linux's 100000 for Stoney)",
+		info.gpu_counter_freq);
+	test_timestamp(fd, info.gpu_counter_freq);
 }
 
 
@@ -2070,8 +2143,8 @@ test_bo_create(int fd, const radeon_gpu_debug_stats& base)
 		const char*	what;
 	} kBad[] = {
 		{ 0, 0, RADEON_GPU_DOMAIN_VRAM, 0, "of size 0" },
-		{ RADEON_GPU_BO_MAX_SIZE + 1, 0, RADEON_GPU_DOMAIN_GTT, 0,
-			"of 64 MB + 1 byte" },
+		{ RADEON_GPU_GTT_BO_MAX_SIZE + 1, 0, RADEON_GPU_DOMAIN_GTT, 0,
+			"of 256 MB + 1 byte in GTT" },
 		{ RADEON_GPU_BO_MAX_SIZE + kPageSize, 0, RADEON_GPU_DOMAIN_VRAM, 0,
 			"of 64 MB + 4 KB in VRAM" },
 		{ ~0ULL - 100, 0, RADEON_GPU_DOMAIN_GTT, 0, "of 2^64 - 101 bytes" },
@@ -2093,6 +2166,18 @@ test_bo_create(int fd, const radeon_gpu_debug_stats& base)
 			kBad[i].domain, kBad[i].flags, request);
 		Check(status != B_OK, true, "BO_CREATE %s fails (%s)", kBad[i].what,
 			strerror(status));
+		if (status == B_OK)
+			bo_free_raw(fd, request.handle);
+	}
+
+	// The per-client GTT limit would refuse it with B_NO_MEMORY anyway: this
+	// is the BO size check itself.
+	{
+		radeon_gpu_bo_create request;
+		status_t status = bo_create_raw(fd, RADEON_GPU_GTT_BO_MAX_SIZE + 1, 0,
+			RADEON_GPU_DOMAIN_GTT, 0, request);
+		Check(status == B_BAD_VALUE, true, "BO_CREATE of 256 MB + 1 byte in "
+			"GTT is refused as too large: %s", strerror(status));
 		if (status == B_OK)
 			bo_free_raw(fd, request.handle);
 	}
@@ -2926,6 +3011,77 @@ test_bo_team_death(int fd, const char* path)
 }
 
 
+// A GTT BO of all of a client's GTT (over the VRAM BO limit), on a
+// descriptor of its own: created, written by the CPU at both ends, mapped
+// in the GPU's address space, copied by the GPU from its last page to its
+// first, and then no more GTT is left for the client.
+static void
+test_bo_large_gtt(const char* path)
+{
+	Step("a GTT BO of %d MB", RADEON_GPU_GTT_BO_MAX_SIZE / (int)kMegabyte);
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	if (!Check(fd >= 0, true, "large GTT BO: open %s (%s)", path,
+			fd >= 0 ? "ok" : strerror(errno)))
+		return;
+
+	Bo bo;
+	if (!bo_create(fd, RADEON_GPU_GTT_BO_MAX_SIZE, 0, RADEON_GPU_DOMAIN_GTT,
+			bo, "large GTT BO")) {
+		close(fd);
+		return;
+	}
+	Check(true, true, "large GTT BO: BO_CREATE of %" B_PRIu64 " MB in GTT",
+		bo.size / kMegabyte);
+
+	radeon_gpu_bo_create request;
+	status_t status = bo_create_raw(fd, kPageSize, 0, RADEON_GPU_DOMAIN_GTT,
+		0, request);
+	Check(status == B_NO_MEMORY, true, "large GTT BO: one more GTT page for "
+		"the same client is refused: %s", strerror(status));
+	if (status == B_OK)
+		bo_free_raw(fd, request.handle);
+
+	uint64 lastPage = bo.size - kPageSize;
+	if (bo_map_cpu(fd, bo, "large GTT BO")) {
+		uint32 dwords = kPageSize / 4;
+		for (uint32 i = 0; i < dwords; i++) {
+			bo.cpu[i] = 0;
+			bo.cpu[lastPage / 4 + i] = pattern(0x1a76e, i);
+		}
+		uint64 va = sVaBase;
+		status = va_map(fd, bo.handle, kVaReadWrite, va, 0, bo.size);
+		if (Check(status == B_OK, true, "large GTT BO: VA_MAP of all %"
+				B_PRIu64 " MB at %#" B_PRIx64 ": %s", bo.size / kMegabyte, va,
+				strerror(status))) {
+			radeon_gpu_debug_copy_test copy;
+			status = copy_test(fd, va + lastPage, va, kPageSize, copy);
+			uint32 wrong = 0;
+			for (uint32 i = 0; status == B_OK && i < dwords; i++) {
+				if (bo.cpu[i] != pattern(0x1a76e, i))
+					wrong++;
+			}
+			Check(status == B_OK && wrong == 0, true, "large GTT BO: GPU copy "
+				"of its last page to its first: %s, %" B_PRIu32 " of %"
+				B_PRIu32 " dwords wrong", strerror(status), wrong, dwords);
+			status = va_unmap(fd, va, bo.size);
+			Check(status == B_OK, true, "large GTT BO: VA_UNMAP: %s",
+				strerror(status));
+		}
+	}
+	bo_free(fd, bo, "large GTT BO");
+
+	// Its GTT is free again for the client.
+	radeon_gpu_bo_create again;
+	status = bo_create_raw(fd, RADEON_GPU_GTT_BO_MAX_SIZE, 0,
+		RADEON_GPU_DOMAIN_GTT, 0, again);
+	Check(status == B_OK, true, "large GTT BO: after BO_FREE, the same size "
+		"can be created again: %s", strerror(status));
+	if (status == B_OK)
+		bo_free_raw(fd, again.handle);
+	close(fd);
+}
+
+
 static int
 test_bo()
 {
@@ -2971,6 +3127,7 @@ test_bo()
 	test_bo_speed(fd);
 	test_bo_fork(fd);
 	test_bo_team_death(fd, path);
+	test_bo_large_gtt(path);
 
 	Step("IRQ_TEST count 0 (IH statistics)");
 	radeon_gpu_debug_irq_test irqEnd;

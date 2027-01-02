@@ -246,6 +246,18 @@ public:
 			uint32				ResetCount() const;
 			bool				IsDead() const { return fDead; }
 
+	// Without the caller's lock. Captures and reads the GPU clock counter
+	// (RLC_GPU_CLOCK_COUNT, as Linux's gfx_v8_0_get_gpu_clock_counter()),
+	// with system_time() read just before and after, interrupts off.
+	// B_DEV_NOT_READY unless the engine is running and alive (the caller
+	// brings it up first, e.g. with QueryConfig()).
+			status_t			ReadGpuClock(uint64& counter,
+									bigtime_t& before, bigtime_t& after);
+
+	// The frequency of that counter in kHz: Linux's vi_get_xclk() * 10 for
+	// Stoney (100 MHz, although the VBIOS says 48 MHz).
+	static const uint32			kGpuCounterFrequency = 100000;
+
 	// How long the ring may make no progress with work outstanding.
 	static const bigtime_t		kHangTimeout = 5000000;
 
@@ -322,6 +334,8 @@ private:
 			pci_info*			fPci;
 			pci_module_info*	fPciModule;
 			recursive_lock		fLock;
+			spinlock			fClockLock;
+				// ReadGpuClock()'s capture and reads
 			Submission			fSubmissions[kSubmissionLogSize];
 			uint32				fSubmissionNext;
 			int64				fProgressSequence;	// atomic

@@ -62,6 +62,10 @@
 // The same layout for 32- and 64-bit clients, with no padding to leak.
 static_assert(sizeof(radeon_gpu_device_info) == 520,
 	"radeon_gpu_device_info changed size");
+static_assert(offsetof(radeon_gpu_device_info, max_gtt_bo_size) == 512,
+	"radeon_gpu_device_info::max_gtt_bo_size moved");
+static_assert(sizeof(radeon_gpu_timestamp) == 32,
+	"radeon_gpu_timestamp changed size");
 
 
 struct radeon_allocation {
@@ -1309,9 +1313,11 @@ query_info(radeon_client* client, void* buffer, size_t length)
 	out.vram_visible_size = out.vram_size;
 	out.gtt_size = RADEON_GPU_GTT_MAX_BYTES;
 	out.max_bo_size = RADEON_GPU_BO_MAX_SIZE;
+	out.max_gtt_bo_size = RADEON_GPU_GTT_BO_MAX_SIZE;
 	out.va_start = gfx8::Engine::kClientVaStart;
 	out.va_end = gfx8::Engine::kClientVaEnd;
 	out.va_alignment = B_PAGE_SIZE;
+	out.gpu_counter_freq = gfx8::Engine::kGpuCounterFrequency;
 
 	out.num_shader_engines = config.numShaderEngines;
 	out.num_shader_arrays_per_engine = config.numShaderArraysPerEngine;
@@ -1345,6 +1351,58 @@ query_info(radeon_client* client, void* buffer, size_t length)
 	out.smc_version = firmware->smuVersion;
 
 	if (user_memcpy(buffer, &out, sizeof(out)) != B_OK)
+		return B_BAD_ADDRESS;
+	return B_OK;
+}
+
+
+static status_t
+gpu_timestamp(radeon_client* client, void* buffer, size_t length)
+{
+	status_t status = check_user_buffer(buffer, length,
+		sizeof(radeon_gpu_timestamp));
+	if (status != B_OK)
+		return status;
+
+	radeon_gpu_timestamp request;
+	if (user_memcpy(&request, buffer, sizeof(request)) != B_OK)
+		return B_BAD_ADDRESS;
+	if (request.flags != 0 || request._reserved != 0)
+		return B_BAD_VALUE;
+
+	// Lock-free once the engine runs, so that a timestamp doesn't wait
+	// behind a CS_SUBMIT that holds the engine lock while the ring is full.
+	radeon_engine* engine = existing_engine(client);
+	if (engine == NULL || !engine->engine->IsRunning()) {
+		gfx8::GfxConfig config;
+		const gfx8::SmuMemory* firmware;
+		status = lock_engine(client, engine);
+		if (status != B_OK)
+			return status;
+		if (engine->engine->IsDead()) {
+			// QueryConfig() would log this on every call, a frame's worth
+			// of syslog lines per second.
+			mutex_unlock(&engine->lock);
+			return B_DEV_NOT_READY;
+		}
+		status = engine->engine->QueryConfig(config, firmware);
+		mutex_unlock(&engine->lock);
+		if (status != B_OK)
+			return status;
+	}
+
+	uint64 counter;
+	bigtime_t before;
+	bigtime_t after;
+	status = engine->engine->ReadGpuClock(counter, before, after);
+	if (status != B_OK)
+		return status;
+
+	request._reserved = 0;
+	request.gpu_counter = counter;
+	request.system_time_before = before;
+	request.system_time_after = after;
+	if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
 		return B_BAD_ADDRESS;
 	return B_OK;
 }
@@ -1397,7 +1455,9 @@ bo_create(radeon_client* client, void* buffer, size_t length)
 	if (request.flags != 0
 		|| (request.domain != RADEON_GPU_DOMAIN_VRAM
 			&& request.domain != RADEON_GPU_DOMAIN_GTT)
-		|| request.size == 0 || request.size > RADEON_GPU_BO_MAX_SIZE)
+		|| request.size == 0
+		|| request.size > (request.domain == RADEON_GPU_DOMAIN_GTT
+			? RADEON_GPU_GTT_BO_MAX_SIZE : RADEON_GPU_BO_MAX_SIZE))
 		return B_BAD_VALUE;
 	if (request.alignment != 0
 		&& ((request.alignment & (request.alignment - 1)) != 0
@@ -2516,10 +2576,11 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 	// if the lock is free: another thread of the client may hold it for
 	// long (a CS_SUBMIT waiting for ring space), and RADEON_GPU_WAIT must
 	// not wait behind it; a later ioctl reaps then.
-	// Not for RADEON_GPU_WAIT: releasing ranges takes the engine lock,
-	// which another client's CS_SUBMIT may hold while it waits for ring
-	// space.
-	if (op != RADEON_GPU_WAIT && mutex_trylock(&client->lock) == B_OK) {
+	// Not for RADEON_GPU_WAIT or RADEON_GPU_TIMESTAMP: releasing ranges takes
+	// the engine lock, which another client's CS_SUBMIT may hold while it
+	// waits for ring space.
+	if (op != RADEON_GPU_WAIT && op != RADEON_GPU_TIMESTAMP
+		&& mutex_trylock(&client->lock) == B_OK) {
 		reap_zombies(client);
 		mutex_unlock(&client->lock);
 	}
@@ -2543,6 +2604,8 @@ render_ioctl(void* cookie, uint32 op, void* buffer, size_t length)
 			return gpu_wait(client, buffer, length);
 		case RADEON_GPU_QUERY_INFO:
 			return query_info(client, buffer, length);
+		case RADEON_GPU_TIMESTAMP:
+			return gpu_timestamp(client, buffer, length);
 
 #ifdef RADEON_GPU_DEBUG_IOCTLS
 		case RADEON_GPU_DEBUG_ALLOC:
