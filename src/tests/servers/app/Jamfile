@@ -301,6 +301,7 @@ SubInclude HAIKU_TOP src tests servers app transformation ;
 SubInclude HAIKU_TOP src tests servers app unit_tests ;
 SubInclude HAIKU_TOP src tests servers app view_state ;
 SubInclude HAIKU_TOP src tests servers app view_transit ;
+SubInclude HAIKU_TOP src tests servers app wide_spans ;
 SubInclude HAIKU_TOP src tests servers app window_creation ;
 SubInclude HAIKU_TOP src tests servers app window_invalidation ;
 SubInclude HAIKU_TOP src tests servers app window_preview ;
