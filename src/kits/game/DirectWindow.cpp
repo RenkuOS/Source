@@ -475,7 +475,7 @@ BDirectWindow::_DirectDaemon()
 		if (status != B_OK) {
 			//fprintf(stderr, "DirectDaemon: failed to acquire direct sem: %s\n",
 				// strerror(status));
-			return -1;
+			break;
 		}
 
 #if DEBUG
@@ -483,10 +483,6 @@ BDirectWindow::_DirectDaemon()
 #endif
 
 		if (_LockDirect()) {
-			if ((fBufferDesc->buffer_state & B_DIRECT_MODE_MASK)
-					== B_DIRECT_START)
-				fConnectionEnable = true;
-
 			if (fBufferDesc->bits == NULL) {
 				// (re-)clone the bits area
 				BPrivate::AppServerLink linkLocker;
@@ -500,12 +496,16 @@ BDirectWindow::_DirectDaemon()
 					localArea, bits, (size_t)-1);
 				if (status != B_OK) {
 					_UnlockDirect();
-					return -1;
+					break;
 				}
 
 				fBufferDesc->bits = (void*)bits;
 				fSourceBitsArea = fBufferDesc->bits_area;
 			}
+
+			if ((fBufferDesc->buffer_state & B_DIRECT_MODE_MASK)
+					== B_DIRECT_START)
+				fConnectionEnable = true;
 
 			fInDirectConnected = true;
 			DirectConnected(fBufferDesc);
@@ -524,8 +524,22 @@ BDirectWindow::_DirectDaemon()
 		if ((status = release_sem(fDisableSemAck)) != B_OK) {
 			//fprintf(stderr, "DirectDaemon: failed to release sem: %s\n",
 				//strerror(status));
-			return -1;
+			break;
 		}
+	}
+
+	if (!fDaemonKiller && fConnectionEnable && _LockDirect()) {
+		// The app_server is gone, or has given up on us: it won't stop the
+		// client anymore, and _DisposeData() waits for that. Our clone of the
+		// buffer info stays valid without the app_server's area.
+		fBufferDesc->buffer_state = B_DIRECT_STOP;
+
+		fInDirectConnected = true;
+		DirectConnected(fBufferDesc);
+		fInDirectConnected = false;
+
+		fConnectionEnable = false;
+		_UnlockDirect();
 	}
 
 	return 0;
