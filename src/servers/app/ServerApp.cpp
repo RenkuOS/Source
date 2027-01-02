@@ -2650,14 +2650,21 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 				if (status == B_OK) {
 					fLink.StartMessage(B_OK);
 					for (int32 i = 0; i < numChars; i++) {
-						fLink.AttachShape(*shapes[i]);
+						if (status == B_OK)
+							status = fLink.AttachShape(*shapes[i]);
 						delete shapes[i];
 					}
 				}
 			}
 
-			if (status != B_OK)
+			if (status != B_OK) {
+				// The font is unknown, its shapes could not be made, or
+				// they did not fit in the reply (the link buffer is capped
+				// at 64 KB). Drop a partial reply and send the error, so
+				// the client does not wait for a reply forever.
+				fLink.CancelMessage();
 				fLink.StartMessage(status);
+			}
 
 			fLink.Flush();
 			break;
