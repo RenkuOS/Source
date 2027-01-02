@@ -22,7 +22,8 @@ ATADevice::ATADevice(ATAChannel *channel, uint8 index)
 	fPhysicalBlockSize(512),
 	fBlockOffset(0),
 	fIndex(index),
-	fUse48Bits(false)
+	fUse48Bits(false),
+	fNeedsRestore(false)
 {
 	memset(&fInfoBlock, 0, sizeof(fInfoBlock));
 	memset(&fTaskFile, 0, sizeof(fTaskFile));
@@ -424,7 +425,7 @@ ATADevice::Select()
 
 
 status_t
-ATADevice::SetFeature(int feature)
+ATADevice::SetFeature(int feature, uint8 sectorCount)
 {
 	TRACE("device_set_feature: feature %d\n", feature);
 
@@ -433,19 +434,27 @@ ATADevice::SetFeature(int feature)
 	request.SetTimeout(1 * 1000 * 1000);
 
 	fTaskFile.write.features = feature;
+	fTaskFile.lba.sector_count = sectorCount;
 	fTaskFile.write.command = ATA_COMMAND_SET_FEATURES;
-	fRegisterMask = ATA_MASK_FEATURES;
+	fRegisterMask = ATA_MASK_FEATURES | ATA_MASK_SECTOR_COUNT;
 
-	status_t result = fChannel->SendRequest(&request, ATA_DEVICE_READY_REQUIRED);
+	// packet devices may not be ready after a reset
+	uint32 readyFlag = IsATAPI() ? 0 : ATA_DEVICE_READY_REQUIRED;
+	status_t result = fChannel->SendRequest(&request, readyFlag);
 	if (result != B_OK) {
 		TRACE_ERROR("sending set feature request failed\n");
 		return result;
 	}
 
 	result = fChannel->FinishRequest(&request,
-		ATA_WAIT_FINISH | ATA_DEVICE_READY_REQUIRED, ATA_ERROR_ABORTED);
+		ATA_WAIT_FINISH | readyFlag, ATA_ERROR_ABORTED);
 	if (result != B_OK) {
 		TRACE_ERROR("set feature request failed\n");
+		if (request.SenseKey() == SCSIS_KEY_ABORTED_COMMAND
+			&& (fTaskFile.read.status & ATA_STATUS_DEVICE_FAULT) == 0) {
+			// the device refused it, trying again would not help
+			return B_NOT_SUPPORTED;
+		}
 		return result;
 	}
 
@@ -524,6 +533,43 @@ ATADevice::ConfigureDMA()
 	}
 
 	TRACE_ALWAYS("using DMA mode 0x%02x\n", fDMAMode);
+	return B_OK;
+}
+
+
+/*!	Sets everything up again that a device may forget because of a reset.
+	If this fails, it has to be tried again before its next use.
+*/
+status_t
+ATADevice::RestoreSettings()
+{
+	if (!IsATAPI() && (fChannel->AltStatus() & ATA_STATUS_DEVICE_READY) == 0)
+		return B_BUSY;
+
+	// other errors don't matter, queued commands are never used
+	status_t result = DisableCommandQueueing();
+	if (result == B_TIMED_OUT)
+		return result;
+
+	if (fUseDMA) {
+		// the mode was chosen by the firmware, see ConfigureDMA()
+		result = SetFeature(ATA_COMMAND_SET_FEATURES_SET_TRANSFER_MODE,
+			(fDMAMode & 0x10) != 0 ? 0x40 | (fDMAMode & 0xf) : 0x20 | fDMAMode);
+		if (result == B_TIMED_OUT)
+			return result;
+		if (result != B_OK) {
+			// The error may not last, but the device can't be used until this
+			// worked. Give up DMA instead if the error doesn't go away.
+			if (result != B_NOT_SUPPORTED
+				&& ++fDMAFailures < ATA_MAX_DMA_FAILURES) {
+				return result;
+			}
+			TRACE_ALWAYS("setting the DMA mode failed, disabling DMA\n");
+			fUseDMA = false;
+		}
+	}
+
+	fNeedsRestore = false;
 	return B_OK;
 }
 
