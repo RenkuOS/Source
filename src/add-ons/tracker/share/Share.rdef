@@ -1,0 +1,11 @@
+resource app_signature "application/x-vnd.RenkuOS-ShareAddOn";
+
+resource app_version {
+	major  = 1,
+	middle = 0,
+	minor  = 0,
+	variety = 0,
+	internal = 1,
+	short_info = "Share folders on the network",
+	long_info = "Tracker add-on to share folders on the local network."
+};

@@ -1,0 +1,6 @@
+SubDir HAIKU_TOP src tests kits sharing ;
+
+UsePrivateHeaders sharing ;
+
+SimpleTest ShareRegistryTest : ShareRegistryTest.cpp
+	: libshareregistry.a be [ TargetLibstdc++ ] ;

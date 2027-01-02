@@ -125,6 +125,7 @@ SubInclude HAIKU_TOP src kits package ;
 SubInclude HAIKU_TOP src kits print ;
 SubInclude HAIKU_TOP src kits screensaver ;
 SubInclude HAIKU_TOP src kits shared ;
+SubInclude HAIKU_TOP src kits sharing ;
 SubInclude HAIKU_TOP src kits storage ;
 SubInclude HAIKU_TOP src kits support ;
 SubInclude HAIKU_TOP src kits textencoding ;

@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src add-ons tracker share ;
+
+UsePrivateHeaders sharing ;
+
+AddResources Share : Share.rdef ;
+
+Addon Share :
+	ShareAddOn.cpp
+	ShareDialog.cpp
+	: be tracker libshareregistry.a [ TargetLibstdc++ ]
+;

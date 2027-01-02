@@ -7,4 +7,5 @@ SubInclude HAIKU_TOP src add-ons tracker opentargetfolder ;
 SubInclude HAIKU_TOP src add-ons tracker mark_as ;
 SubInclude HAIKU_TOP src add-ons tracker openterminal ;
 SubInclude HAIKU_TOP src add-ons tracker zipomatic ;
+SubInclude HAIKU_TOP src add-ons tracker share ;
 
