@@ -60,6 +60,7 @@ struct screen_info {
 	console_state state;
 	int32	arg_count;
 	int32	args[MAX_ARGS];
+	int32	countdown_width;
 } sScreen;
 
 console_module_info *sModule = NULL;
@@ -637,6 +638,7 @@ blue_screen_enter(bool debugOutput)
 
 	sScreen.x = sScreen.y = 0;
 	sScreen.state = CONSOLE_STATE_NORMAL;
+	sScreen.countdown_width = 0;
 
 	if (sModule == NULL)
 		return B_NO_INIT;
@@ -668,8 +670,55 @@ blue_screen_set_paging(bool enabled)
 void
 blue_screen_clear_screen(void)
 {
+	sScreen.countdown_width = 0;
 	sModule->clear(sScreen.attr);
 	move_cursor(0, 0);
+}
+
+
+void
+blue_screen_draw_countdown(int64 remainingSeconds)
+{
+	if (sModule == NULL || sScreen.columns <= 0 || sScreen.rows <= 0)
+		return;
+
+	if (remainingSeconds < 0) {
+		if (sScreen.countdown_width > 0) {
+			int32 startX = sScreen.columns - sScreen.countdown_width;
+			if (startX >= 0 && (sScreen.y != 0 || sScreen.x < startX)) {
+				sModule->fill_glyph(startX, 0, sScreen.countdown_width, 1,
+					' ', sScreen.attr);
+			}
+			sScreen.countdown_width = 0;
+		}
+		return;
+	}
+
+	char text[32];
+	int32 length = snprintf(text, sizeof(text), " Reboot in %" B_PRId64 "s ",
+		remainingSeconds);
+	if (length <= 0 || length >= (int32)sizeof(text)
+		|| length > sScreen.columns) {
+		return;
+	}
+
+	int32 startX = sScreen.columns - length;
+	if (sScreen.y == 0 && sScreen.x >= startX)
+		return;
+
+	if (sScreen.countdown_width > length) {
+		int32 clearWidth = sScreen.countdown_width - length;
+		int32 clearX = sScreen.columns - sScreen.countdown_width;
+		if (clearX >= 0 && (sScreen.y != 0 || sScreen.x < clearX))
+			sModule->fill_glyph(clearX, 0, clearWidth, 1, ' ', sScreen.attr);
+	}
+
+	// White on red (0x40) for the final 10 seconds, white on blue (0x10) before
+	uint8 attr = remainingSeconds <= 10 ? 0x40 : 0x10;
+	for (int32 i = 0; i < length; i++)
+		sModule->put_glyph(startX + i, 0, text[i], attr);
+
+	sScreen.countdown_width = length;
 }
 
 
