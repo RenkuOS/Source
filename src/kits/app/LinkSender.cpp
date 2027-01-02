@@ -76,6 +76,11 @@ void
 LinkSender::SetPort(port_id port)
 {
 	fPort = port;
+
+	// What could not be sent to the old port is not meant for the new one.
+	fCurrentEnd = 0;
+	fCurrentStart = 0;
+	fCurrentStatus = B_OK;
 }
 
 
@@ -441,8 +446,11 @@ LinkSender::Flush(bigtime_t timeout, bool needsReply)
 		} while (err == B_INTERRUPTED);
 	} else {
 		do {
-			err = write_port(fPort, kLinkCode, fBuffer, fCurrentEnd);
-		} while (err == B_INTERRUPTED);
+			err = write_port_etc(fPort, kLinkCode, fBuffer, fCurrentEnd,
+				B_RELATIVE_TIMEOUT, kLinkCheckInterval);
+			if (err == B_TIMED_OUT && is_link_target_gone(fPort, fTargetTeam))
+				err = B_BAD_PORT_ID;
+		} while (err == B_INTERRUPTED || err == B_TIMED_OUT);
 	}
 
 	if (err < B_OK) {
