@@ -155,7 +155,11 @@ public:
 		// VMSAv8TranslationMap::Map(). Protected by the cache lock, like the
 		// other bits of this byte.
 
-	uint8					usage_count;
+	uint8					usage_count : 7;
+		// at most kPageUsageMax (64), so a bit is left for:
+	bool					swap_refused : 1;
+		// a swap device refused to store it, see VMAnonymousCache::WriteAsync();
+		// cleared when it is written, or found modified again
 
 	inline vm_page(page_num_t pageNumber);
 
@@ -214,7 +218,7 @@ vm_page::vm_page(page_num_t pageNumber)
 	InitState(PAGE_STATE_FREE);
 	busy = busy_io = false;
 	accessed = modified = false;
-	icache_synced = false;
+	icache_synced = swap_refused = false;
 	usage_count = 0;
 
 	fWiredCount = 0;
