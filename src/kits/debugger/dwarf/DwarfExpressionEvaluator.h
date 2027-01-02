@@ -39,6 +39,10 @@ public:
 	virtual	bool				GetTLSAddress(target_addr_t localAddress,
 									target_addr_t& _address) = 0;
 
+	virtual	bool				GetIndirectAddress(uint64 index,
+									target_addr_t& _address);
+									// entry "index" of the unit's part of
+									// .debug_addr (DW_OP_addrx, DW_OP_constx)
 	virtual	status_t			GetCallTarget(uint64 offset,
 									uint8 refType, const void*& _block,
 									off_t& _size) = 0;

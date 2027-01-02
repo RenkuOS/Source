@@ -135,6 +135,16 @@ private:
 									uint64 index, const char*& value) const;
 			status_t			_ReadAddressIndirect(BaseUnit* unit,
 									uint64 index, uint64& value) const;
+			status_t			_ReadListOffsetIndirect(BaseUnit* unit,
+									ElfSection* section, off_t base,
+									uint64 index, uint64& _offset) const;
+			TargetAddressRangeList* _ResolveRangeList5(CompilationUnit* unit,
+									uint64 offset) const;
+			status_t			_FindLocationExpression5(
+									CompilationUnit* unit, uint64 offset,
+									target_addr_t address,
+									const void*& _expression,
+									off_t& _length) const;
 			status_t			_ParseEntryAttributes(DataReader& dataReader,
 									BaseUnit* unit,
 									DebugInfoEntry* entry,
@@ -223,11 +233,13 @@ private:
 			ElfSection*			fDebugStringSection;
 			ElfSection*			fDebugStrOffsetsSection;
 			ElfSection*			fDebugRangesSection;
+			ElfSection*			fDebugRangeListsSection;
 			ElfSection*			fDebugLineSection;
 			ElfSection*			fDebugLineStrSection;
 			ElfSection*			fDebugFrameSection;
 			ElfSection*			fEHFrameSection;
 			ElfSection*			fDebugLocationSection;
+			ElfSection*			fDebugLocationListsSection;
 			ElfSection*			fDebugPublicTypesSection;
 			ElfSection*			fDebugTypesSection;
 			AbbreviationTableList fAbbreviationTables;

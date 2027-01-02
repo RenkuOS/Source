@@ -813,7 +813,7 @@ DwarfImageDebugInfo::GetStatement(FunctionDebugInfo* _function,
 	int32 statementColumn = -1;
 	while (program.GetNextRow(state)) {
 		// skip statements of other files
-		if (state.file != fileIndex)
+		if (unit->CanonicalFileNumber(state.file) != fileIndex)
 			continue;
 
 		if (statementAddress != 0
@@ -892,7 +892,8 @@ DwarfImageDebugInfo::GetStatementAtSourceLocation(FunctionDebugInfo* _function,
 	int32 statementLine = -1;
 	int32 statementColumn = -1;
 	while (program.GetNextRow(state)) {
-		bool isOurFile = state.file == fileIndex;
+		bool isOurFile
+			= unit->CanonicalFileNumber(state.file) == fileIndex;
 
 		if (statementAddress != 0
 			&& (!isOurFile || state.isStatement || state.isSequenceEnd)) {
@@ -1030,7 +1031,8 @@ DwarfImageDebugInfo::_AddSourceCodeInfo(CompilationUnit* unit,
 			B_PRId32 ")  %d\n", state.address, state.file, state.line,
 			state.column, state.isStatement);
 
-		bool isOurFile = state.file == fileIndex;
+		bool isOurFile
+			= unit->CanonicalFileNumber(state.file) == fileIndex;
 
 		if (statementAddress != 0
 			&& (!isOurFile || state.isStatement || state.isSequenceEnd)) {
@@ -1080,8 +1082,8 @@ DwarfImageDebugInfo::_GetSourceFileIndex(CompilationUnit* unit,
 		if (file != NULL) {
 			BReference<LocatableFile> fileReference(file, true);
 			if (file == sourceFile) {
-				return i + 1;
-					// indices are one-based
+				// the number the line number program uses for the file
+				return unit->FileNumberAt(i);
 			}
 		}
 	}
