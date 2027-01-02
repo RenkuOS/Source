@@ -4,7 +4,12 @@ SubDir HAIKU_TOP src bin power ;
 
 UsePrivateHeaders device ;
 
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel drivers power intel_energy ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel drivers power
+	intel_energy ] ;
+
 Application power :
 	power.cpp
+	intel_energy_logic.cpp
 	: be [ TargetLibsupc++ ]
 ;
