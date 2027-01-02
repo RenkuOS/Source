@@ -1496,8 +1496,7 @@ View::_ScreenClipping(const BRegion* windowContentClipping, bool force) const
 		// the parent, the local clipping does not account for this
 		IntRect clippedBounds = Bounds();
 		ConvertToVisibleInTopView(&clippedBounds);
-		if (clippedBounds.Width() < fScreenClipping.Frame().Width()
-			|| clippedBounds.Height() < fScreenClipping.Frame().Height()) {
+		if (!clippedBounds.Contains(IntRect(fScreenClipping.Frame()))) {
 			BRegion temp;
 			temp.Set((clipping_rect)clippedBounds);
 			fScreenClipping.IntersectWith(&temp);
