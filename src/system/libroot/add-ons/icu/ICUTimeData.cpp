@@ -32,8 +32,11 @@ ICUTimeData::ICUTimeData(pthread_key_t tlsKey, struct lc_time_t& lcTimeInfo,
 	inherited(tlsKey),
 	fLCTimeInfo(lcTimeInfo),
 	fDataBridge(NULL),
-	fMessagesData(messagesData)
+	fMessagesData(messagesData),
+	fStringsLoaded(1)
 {
+	pthread_mutex_init(&fStringsLock, NULL);
+
 	for (int i = 0; i < 12; ++i) {
 		fLCTimeInfo.mon[i] = fMon[i];
 		fLCTimeInfo.month[i] = fMonth[i];
@@ -56,6 +59,7 @@ ICUTimeData::ICUTimeData(pthread_key_t tlsKey, struct lc_time_t& lcTimeInfo,
 
 ICUTimeData::~ICUTimeData()
 {
+	pthread_mutex_destroy(&fStringsLock);
 }
 
 
@@ -73,8 +77,45 @@ ICUTimeData::SetTo(const Locale& locale, const char* posixLocaleName)
 	if (result != B_OK)
 		return result;
 
+	// Most programs call setlocale(LC_ALL, "") when they start, but never ask
+	// for the name of a month or a date format. Getting them from ICU takes
+	// longer than everything else setlocale() does, so wait until somebody
+	// needs them.
+	fStringsLocale = ICULocaleForStrings();
+	atomic_set(&fStringsLoaded, 0);
+
+	return B_OK;
+}
+
+
+/*!	Makes sure that the strings of the current locale are there. Several
+	threads may get here at the same time.
+*/
+void
+ICUTimeData::LoadStrings()
+{
+	if (atomic_get(&fStringsLoaded) != 0)
+		return;
+
+	pthread_mutex_lock(&fStringsLock);
+
+	if (fStringsLoaded == 0) {
+		if (_LoadStrings() != B_OK)
+			_SetPosixStrings();
+		atomic_set(&fStringsLoaded, 1);
+	}
+
+	pthread_mutex_unlock(&fStringsLock);
+}
+
+
+status_t
+ICUTimeData::_LoadStrings()
+{
+	status_t result = B_OK;
+
 	UErrorCode icuStatus = U_ZERO_ERROR;
-	DateFormatSymbols formatSymbols(ICULocaleForStrings(), icuStatus);
+	DateFormatSymbols formatSymbols(fStringsLocale, icuStatus);
 	if (!U_SUCCESS(icuStatus))
 		return B_UNSUPPORTED;
 
@@ -171,32 +212,42 @@ ICUTimeData::SetToPosix()
 	status_t result = inherited::SetToPosix();
 
 	if (result == B_OK) {
-		for (int i = 0; i < 12; ++i) {
-			strcpy(fMon[i], fDataBridge->posixLCTimeInfo->mon[i]);
-			strcpy(fMonth[i], fDataBridge->posixLCTimeInfo->month[i]);
-			strcpy(fAltMonth[i], fDataBridge->posixLCTimeInfo->alt_month[i]);
-		}
-		for (int i = 0; i < 7; ++i) {
-			strcpy(fWday[i], fDataBridge->posixLCTimeInfo->wday[i]);
-			strcpy(fWeekday[i], fDataBridge->posixLCTimeInfo->weekday[i]);
-		}
-		strcpy(fTimeFormat, fDataBridge->posixLCTimeInfo->X_fmt);
-		strcpy(fDateFormat, fDataBridge->posixLCTimeInfo->x_fmt);
-		strcpy(fDateTimeFormat, fDataBridge->posixLCTimeInfo->c_fmt);
-		strcpy(fAm, fDataBridge->posixLCTimeInfo->am);
-		strcpy(fPm, fDataBridge->posixLCTimeInfo->pm);
-		strcpy(fDateTimeZoneFormat, fDataBridge->posixLCTimeInfo->date_fmt);
-		strcpy(fMonthDayOrder, fDataBridge->posixLCTimeInfo->md_order);
-		strcpy(fAmPmFormat, fDataBridge->posixLCTimeInfo->ampm_fmt);
+		_SetPosixStrings();
+		atomic_set(&fStringsLoaded, 1);
 	}
 
 	return result;
 }
 
 
+void
+ICUTimeData::_SetPosixStrings()
+{
+	for (int i = 0; i < 12; ++i) {
+		strcpy(fMon[i], fDataBridge->posixLCTimeInfo->mon[i]);
+		strcpy(fMonth[i], fDataBridge->posixLCTimeInfo->month[i]);
+		strcpy(fAltMonth[i], fDataBridge->posixLCTimeInfo->alt_month[i]);
+	}
+	for (int i = 0; i < 7; ++i) {
+		strcpy(fWday[i], fDataBridge->posixLCTimeInfo->wday[i]);
+		strcpy(fWeekday[i], fDataBridge->posixLCTimeInfo->weekday[i]);
+	}
+	strcpy(fTimeFormat, fDataBridge->posixLCTimeInfo->X_fmt);
+	strcpy(fDateFormat, fDataBridge->posixLCTimeInfo->x_fmt);
+	strcpy(fDateTimeFormat, fDataBridge->posixLCTimeInfo->c_fmt);
+	strcpy(fAm, fDataBridge->posixLCTimeInfo->am);
+	strcpy(fPm, fDataBridge->posixLCTimeInfo->pm);
+	strcpy(fDateTimeZoneFormat, fDataBridge->posixLCTimeInfo->date_fmt);
+	strcpy(fMonthDayOrder, fDataBridge->posixLCTimeInfo->md_order);
+	strcpy(fAmPmFormat, fDataBridge->posixLCTimeInfo->ampm_fmt);
+}
+
+
 const char*
 ICUTimeData::GetLanginfo(int index)
 {
+	LoadStrings();
+
 	switch(index) {
 		case D_T_FMT:
 			return fDateTimeFormat;

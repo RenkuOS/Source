@@ -148,6 +148,9 @@ ICULocaleBackend::LocaleConv()
 const struct lc_time_t*
 ICULocaleBackend::LCTimeInfo()
 {
+	ErrnoMaintainer errnoMaintainer;
+
+	fTimeData.LoadStrings();
 	return &fLCTimeInfo;
 }
 

@@ -9,6 +9,8 @@
 #include "ICUCategoryData.h"
 #include "LocaleBackend.h"
 
+#include <pthread.h>
+
 #include <unicode/datefmt.h>
 
 #include <timelocal.h>
@@ -36,11 +38,16 @@ public:
 									const char* posixLocaleName);
 	virtual	status_t			SetToPosix();
 
+			void				LoadStrings();
+
 			const char*			GetLanginfo(int index);
 
 			const U_NAMESPACE_QUALIFIER Locale&	ICULocaleForStrings() const;
 
 private:
+			status_t			_LoadStrings();
+			void				_SetPosixStrings();
+
 			status_t			_SetLCTimeEntries(const U_NAMESPACE_QUALIFIER
 										UnicodeString* strings,
 									char* destination, int entrySize,
@@ -49,17 +56,17 @@ private:
 										DateFormat* format,
 									char* destination, int destinationSize);
 
-			char				fMon[12][24];
-			char				fMonth[12][64];
-			char				fWday[7][24];
-			char				fWeekday[7][64];
-			char				fTimeFormat[24];
-			char				fDateFormat[24];
-			char				fDateTimeFormat[32];
-			char				fAm[24];
-			char				fPm[24];
+			char				fMon[12][64];
+			char				fMonth[12][128];
+			char				fWday[7][64];
+			char				fWeekday[7][128];
+			char				fTimeFormat[64];
+			char				fDateFormat[64];
+			char				fDateTimeFormat[128];
+			char				fAm[64];
+			char				fPm[64];
 			char				fDateTimeZoneFormat[32];
-			char				fAltMonth[12][64];
+			char				fAltMonth[12][128];
 			char				fMonthDayOrder[4];
 			char				fAmPmFormat[32];
 
@@ -68,6 +75,10 @@ private:
 			LocaleTimeDataBridge*	fDataBridge;
 
 			const ICUMessagesData&	fMessagesData;
+
+			U_NAMESPACE_QUALIFIER Locale	fStringsLocale;
+			pthread_mutex_t		fStringsLock;
+			int32				fStringsLoaded;
 };
 
 
