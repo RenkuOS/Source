@@ -178,6 +178,9 @@ AddNewDriversToPackage gpio :
 	baytrail_gpio@x86,x86_64
 	mars_status_led@riscv64
 	;
+AddNewDriversToPackage gpu :
+	meson_mali@arm64
+	;
 AddNewDriversToPackage misc :
 	gpio_leds@arm
 	;
