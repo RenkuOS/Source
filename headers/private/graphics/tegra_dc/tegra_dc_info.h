@@ -61,6 +61,25 @@ enum {
 		// uint16[2], x and y of the hot spot
 	TEGRA_DC_SHOW_CURSOR,
 		// uint32, 0 hides
+	TEGRA_DC_ALLOCATE_BACK_BUFFER,
+		// tegra_dc_back_buffer, for TEGRA_DC_PRESENT
+	TEGRA_DC_PRESENT,
+		// tegra_dc_present, copies from the back buffer to the screen
+};
+
+
+struct tegra_dc_back_buffer {
+	uint32			height;			// in
+	uint32			bytes_per_row;	// in
+	area_id			area;			// out, belongs to the caller
+};
+
+
+#define TEGRA_DC_MAX_PRESENT_RECTS	64
+
+struct tegra_dc_present {
+	uint32			count;
+	const fill_rect_params*	rects;	// both corners belong to them
 };
 
 

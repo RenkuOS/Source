@@ -7,6 +7,7 @@ UsePrivateKernelHeaders ;
 UseLibraryHeaders [ FDirName libfdt ] ;
 
 KernelAddon tegra_dc :
+	gr2d.cpp
 	tegra_dc.cpp
 	:
 	kernel_fdt.a

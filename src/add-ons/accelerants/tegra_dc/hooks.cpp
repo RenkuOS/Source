@@ -9,15 +9,15 @@
 #include <driver_settings.h>
 
 
-/*!	"hardware_cursor false" in the tegra_dc driver settings leaves the
-	cursor to app_server.
+/*!	Both are on unless the tegra_dc driver settings say otherwise:
+	"hardware_cursor false" leaves the cursor to app_server, "2d_engine false"
+	leaves copying to the screen to the CPU.
 */
 static bool
-hardware_cursor_enabled()
+setting_enabled(const char* name)
 {
 	void* settings = load_driver_settings("tegra_dc");
-	bool enabled = get_driver_boolean_parameter(settings, "hardware_cursor",
-		true, true);
+	bool enabled = get_driver_boolean_parameter(settings, name, true, true);
 	unload_driver_settings(settings);
 	return enabled;
 }
@@ -65,14 +65,22 @@ get_accelerant_hook(uint32 feature, void* data)
 
 		// cursor
 		case B_SET_CURSOR_BITMAP:
-			return hardware_cursor_enabled()
+			return setting_enabled("hardware_cursor")
 				? (void*)tegra_dc_set_cursor_bitmap : NULL;
 		case B_MOVE_CURSOR:
-			return hardware_cursor_enabled()
+			return setting_enabled("hardware_cursor")
 				? (void*)tegra_dc_move_cursor : NULL;
 		case B_SHOW_CURSOR:
-			return hardware_cursor_enabled()
+			return setting_enabled("hardware_cursor")
 				? (void*)tegra_dc_show_cursor : NULL;
+
+		// copying to the screen
+		case B_ACCELERANT_ALLOCATE_BACK_BUFFER:
+			return setting_enabled("2d_engine")
+				? (void*)tegra_dc_allocate_back_buffer : NULL;
+		case B_ACCELERANT_PRESENT_BACK_BUFFER:
+			return setting_enabled("2d_engine")
+				? (void*)tegra_dc_present_back_buffer : NULL;
 
 		// brightness and display power
 		case B_SET_BRIGHTNESS:

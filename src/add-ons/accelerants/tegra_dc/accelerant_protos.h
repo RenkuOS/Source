@@ -43,6 +43,12 @@ status_t tegra_dc_set_cursor_bitmap(uint16 width, uint16 height, uint16 hotX,
 void tegra_dc_move_cursor(uint16 x, uint16 y);
 void tegra_dc_show_cursor(bool isVisible);
 
+// copying to the screen
+status_t tegra_dc_allocate_back_buffer(uint32 width, uint32 height,
+	accelerant_back_buffer* buffer);
+status_t tegra_dc_present_back_buffer(const fill_rect_params* rects,
+	uint32 count);
+
 // brightness and display power
 status_t tegra_dc_set_brightness(float brightness);
 status_t tegra_dc_get_brightness(float* brightness);
