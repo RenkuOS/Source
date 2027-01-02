@@ -10,6 +10,7 @@
 
 #include "ModifierKeysWindow.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 #include <Catalog.h>
 #include <ControlLook.h>
 #include <FindDirectory.h>
+#include <InterfaceDefs.h>
 #include <LayoutBuilder.h>
 #include <Locale.h>
 #include <MenuField.h>
@@ -71,7 +73,8 @@ static const int32 kDisabled = -1;
 
 ModifierKeysWindow::ModifierKeysWindow()
 	:
-	BWindow(BRect(0, 0, 360, 220), B_TRANSLATE("Modifier keys"),
+	BWindow(BRect(0, 0, roundf(361 * ui_scale()) - 1,
+			roundf(221 * ui_scale()) - 1), B_TRANSLATE("Modifier keys"),
 		B_FLOATING_WINDOW, B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AUTO_UPDATE_SIZE_LIMITS)
 {
 	get_key_map(&fCurrentMap, &fCurrentBuffer);
