@@ -32,6 +32,7 @@
 #include <vm/VMAddressSpace.h>
 
 #include <arch_system_info.h>
+#include <arch/system_suspend.h>
 #include <arch/x86/apic.h>
 #include <arch/x86/arch_acpi_processor.h>
 #include <arch/x86/timer.h>
@@ -1800,6 +1801,8 @@ arch_cpu_init(kernel_args* args)
 
 	// Initialize descriptor tables.
 	x86_descriptors_init(args);
+
+	arch_s3_init(args);
 
 	x86_init_tsc(args);
 

@@ -30,6 +30,8 @@ enum {
 		// char buffer: the trace of the last suspend and resume
 	SYSTEM_SUSPEND_GET_INFO		= 3,
 		// struct system_suspend_info
+	SYSTEM_SUSPEND_ENTER_S3		= 4,
+		// struct system_suspend_s2idle_args (timeout_ms -> RTC alarm)
 };
 
 struct system_suspend_s2idle_args {
@@ -60,6 +62,12 @@ enum {
 	SYSTEM_SUSPEND_NO_POLL				= 0x02,
 		// test: the platform's wake sources are looked at only after an
 		// interrupt, never by the clock
+	SYSTEM_SUSPEND_S3_TEST_DEVICES		= 0x04,
+		// test: run S3 device suspend/resume without entering ACPI S3
+	SYSTEM_SUSPEND_S3_TEST_PLATFORM		= 0x08,
+		// test: run S3 platform/ACPI-prep/AP-park+wake trampoline without entering ACPI S3
+	SYSTEM_SUSPEND_S3_FORCE				= 0x10,
+		// override firmware S3 quirk blocklist for explicit testing
 };
 
 // wake_reason
