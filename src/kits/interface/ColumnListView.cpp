@@ -135,9 +135,7 @@ static const float kRowSpacing = 1.4;
 static const float kLatchWidth = 15.0;
 
 static const int32 kMaxDepth = 1024;
-static const float kLeftMargin = kLatchWidth;
 static const float kRightMargin = 8;
-static const float kOutlineLevelIndent = kLatchWidth;
 static const float kColumnResizeAreaWidth = 10.0;
 static const float kRowDragSensitivity = 5.0;
 static const float kDoubleClickMoveSensitivity = 4.0;
@@ -305,6 +303,7 @@ public:
 			list_view_type		SelectionMode() const;
 			void				SetMouseTrackingEnabled(bool);
 			void				FixScrollBar(bool scrollToFit);
+			void				ScaleRows(float ratio);
 			void				SetEditMode(bool state)
 									{ fEditMode = state; }
 
@@ -704,6 +703,43 @@ BRow::ValidateField(const BField* field, int32 logicalFieldIndex) const
 }
 
 
+// the latch's width at 100%, scaled
+static float
+DefaultLatchWidth()
+{
+	return roundf(kLatchWidth * ui_scale());
+}
+
+
+// the margin left of the columns, at least the latch's width
+static float
+LeftMargin()
+{
+	return DefaultLatchWidth();
+}
+
+
+// how far each outline level is indented
+static float
+OutlineLevelIndent()
+{
+	return DefaultLatchWidth();
+}
+
+
+/*!	A column width changed by a ratio of the user interface scale. What is
+	within float precision of a whole pixel is that pixel, so that widths
+	don't drift over many changes.
+*/
+static float
+scaled_width(float width, float ratio)
+{
+	width *= ratio;
+	float rounded = roundf(width);
+	return fabsf(width - rounded) < 0.01f ? rounded : width;
+}
+
+
 // #pragma mark -
 
 
@@ -869,7 +905,7 @@ BColumnListView::BColumnListView(BRect rect, const char* name,
 	fStatusView(NULL),
 	fSelectionMessage(NULL),
 	fSortingEnabled(true),
-	fLatchWidth(kLatchWidth),
+	fLatchWidth(DefaultLatchWidth()),
 	fBorderStyle(border),
 	fShowingHorizontalScrollBar(showHorizontalScrollbar)
 {
@@ -884,7 +920,7 @@ BColumnListView::BColumnListView(const char* name, uint32 flags,
 	fStatusView(NULL),
 	fSelectionMessage(NULL),
 	fSortingEnabled(true),
-	fLatchWidth(kLatchWidth),
+	fLatchWidth(DefaultLatchWidth()),
 	fBorderStyle(border),
 	fShowingHorizontalScrollBar(showHorizontalScrollbar)
 {
@@ -1219,7 +1255,7 @@ BColumnListView::ColumnAt(int32 field) const
 BColumn*
 BColumnListView::ColumnAt(BPoint point) const
 {
-	float left = MAX(kLeftMargin, LatchWidth());
+	float left = MAX(LeftMargin(), LatchWidth());
 
 	for (int i = 0; BColumn* column = (BColumn*)fColumns.ItemAt(i); i++) {
 		if (column == NULL || !column->IsVisible())
@@ -1520,6 +1556,9 @@ BColumnListView::InvalidateRow(BRow* row)
 void
 BColumnListView::SetFont(const BFont* font, uint32 mask)
 {
+	// The view's own font too, so that it follows the system font, which
+	// BView sets through this method.
+	BView::SetFont(font, mask);
 	fOutlineView->SetFont(font, mask);
 	fTitleView->SetFont(font, mask);
 }
@@ -1686,7 +1725,7 @@ BColumnListView::GetFieldRect(const BRow* row, const BColumn* inColumn) const
 	BRect rect;
 	GetRowRect(row, &rect);
 	if (inColumn != NULL) {
-		float leftEdge = MAX(kLeftMargin, LatchWidth());
+		float leftEdge = MAX(LeftMargin(), LatchWidth());
 		for (int index = 0; index < fColumns.CountItems(); index++) {
 			BColumn* column = (BColumn*) fColumns.ItemAt(index);
 			if (column == NULL || !column->IsVisible())
@@ -1836,6 +1875,31 @@ BColumnListView::MessageReceived(BMessage* message)
 	} else if (message->what == B_COLORS_UPDATED) {
 		// Todo: Is it worthwhile to optimize this?
 		_UpdateColors();
+	} else if (message->what == B_FONTS_UPDATED) {
+		// The title's height and the scroll bars' width follow the font;
+		// without layout, nothing else places them again.
+		if ((Flags() & B_SUPPORTS_LAYOUT) == 0)
+			_LayoutChildren();
+
+		// With the user interface scale, the columns keep their widths in
+		// scaled units, as the window does. They aren't rounded, so that
+		// they come back exactly.
+		float ratio;
+		if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+			for (int32 i = 0; BColumn* column = ColumnAt(i); i++) {
+				column->fWidth = scaled_width(column->fWidth, ratio);
+				column->fMinWidth = scaled_width(column->fMinWidth, ratio);
+				column->fMaxWidth = scaled_width(column->fMaxWidth, ratio);
+			}
+			// The latch is scaled; the default one takes the new scale's,
+			// which isn't rounded from the old one (ui_scale() may already
+			// be a later change's, so it can't tell which was the default).
+			fLatchWidth = scaled_width(fLatchWidth, ratio);
+			if (fabsf(fLatchWidth - DefaultLatchWidth()) <= 0.5f)
+				fLatchWidth = DefaultLatchWidth();
+			fTitleView->Invalidate();
+			fOutlineView->ScaleRows(ratio);
+		}
 	}
 
 	BView::MessageReceived(message);
@@ -2032,11 +2096,14 @@ BColumnListView::SaveState(BMessage* message)
 {
 	message->MakeEmpty();
 
+	// the widths at 100%, so that they come back at another scale
+	const float scale = ui_scale();
 	for (int32 i = 0; BColumn* column = (BColumn*)fColumns.ItemAt(i); i++) {
 		message->AddInt32("ID", column->fFieldID);
-		message->AddFloat("width", column->fWidth);
+		message->AddFloat("width", scaled_width(column->fWidth, 1 / scale));
 		message->AddBool("visible", column->fVisible);
 	}
+	message->AddBool("widths at 100%", true);
 
 	message->AddBool("sortingenabled", fSortingEnabled);
 
@@ -2053,6 +2120,9 @@ BColumnListView::SaveState(BMessage* message)
 void
 BColumnListView::LoadState(BMessage* message)
 {
+	// older states have the widths in pixels
+	const float scale = message->GetBool("widths at 100%") ? ui_scale() : 1;
+
 	int32 id;
 	for (int i = 0; message->FindInt32("ID", i, &id) == B_OK; i++) {
 		for (int j = 0; BColumn* column = (BColumn*)fColumns.ItemAt(j); j++) {
@@ -2061,7 +2131,7 @@ BColumnListView::LoadState(BMessage* message)
 				MoveColumn(column, i);
 				float width;
 				if (message->FindFloat("width", i, &width) == B_OK)
-					column->SetWidth(width);
+					column->SetWidth(scaled_width(width, scale));
 				bool visible;
 				if (message->FindBool("visible", i, &visible) == B_OK)
 					column->SetVisible(visible);
@@ -2110,11 +2180,13 @@ BColumnListView::Refresh()
 BSize
 BColumnListView::MinSize()
 {
+	// sizes at 100%, scaled as BSpaceLayoutItem scales struts
+	const float scale = ui_scale();
 	BSize size;
-	size.width = 100;
+	size.width = roundf(101 * scale) - 1;
 	size.height = std::max(kMinTitleHeight,
 		ceilf(be_plain_font->Size() * kTitleSpacing))
-		+ 4 * B_H_SCROLL_BAR_HEIGHT;
+		+ roundf((4 * B_H_SCROLL_BAR_HEIGHT + 1) * scale) - 1;
 	if (!fHorizontalScrollBar->IsHidden())
 		size.height += fHorizontalScrollBar->Frame().Height() + 1;
 	// TODO: Take border size into account
@@ -2177,6 +2249,13 @@ BColumnListView::DoLayout()
 	if ((Flags() & B_SUPPORTS_LAYOUT) == 0)
 		return;
 
+	_LayoutChildren();
+}
+
+
+void
+BColumnListView::_LayoutChildren()
+{
 	BRect titleRect;
 	BRect outlineRect;
 	BRect vScrollBarRect;
@@ -2471,7 +2550,7 @@ TitleView::SetColumnVisible(BColumn* column, bool visible)
 void
 TitleView::GetTitleRect(BColumn* findColumn, BRect* _rect)
 {
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	int32 numColumns = fColumns->CountItems();
 	for (int index = 0; index < numColumns; index++) {
 		BColumn* column = (BColumn*) fColumns->ItemAt(index);
@@ -2494,7 +2573,7 @@ TitleView::GetTitleRect(BColumn* findColumn, BRect* _rect)
 int32
 TitleView::FindColumn(BPoint position, float* _leftEdge)
 {
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	int32 numColumns = fColumns->CountItems();
 	for (int index = 0; index < numColumns; index++) {
 		BColumn* column = (BColumn*) fColumns->ItemAt(index);
@@ -2595,7 +2674,7 @@ TitleView::SetColumnFlags(column_flags flags)
 float
 TitleView::MarginWidth() const
 {
-	return MAX(kLeftMargin, fMasterView->LatchWidth()) + kRightMargin;
+	return MAX(LeftMargin(), fMasterView->LatchWidth()) + kRightMargin;
 }
 
 
@@ -2676,7 +2755,7 @@ TitleView::ComputeDragBoundries(BColumn* findColumn, BPoint)
 	float nextColumnRightEdge = 1000000.0;
 
 	bool foundColumn = false;
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	int32 numColumns = fColumns->CountItems();
 	for (int index = 0; index < numColumns; index++) {
 		BColumn* column = (BColumn*) fColumns->ItemAt(index);
@@ -2823,7 +2902,7 @@ TitleView::_VirtualWidth() const
 void
 TitleView::Draw(BRect invalidRect)
 {
-	float columnLeftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float columnLeftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	for (int32 columnIndex = 0; columnIndex < fColumns->CountItems();
 		columnIndex++) {
 
@@ -2854,8 +2933,8 @@ TitleView::Draw(BRect invalidRect)
 	}
 
 	// bevels for left title margin
-	if (invalidRect.left < MAX(kLeftMargin, fMasterView->LatchWidth())) {
-		BRect titleRect(0, 0, MAX(kLeftMargin, fMasterView->LatchWidth()) - 1,
+	if (invalidRect.left < MAX(LeftMargin(), fMasterView->LatchWidth())) {
+		BRect titleRect(0, 0, MAX(LeftMargin(), fMasterView->LatchWidth()) - 1,
 			fVisibleRect.Height());
 		DrawTitle(this, titleRect, NULL, false);
 	}
@@ -2955,7 +3034,7 @@ TitleView::MouseDown(BPoint position)
 	}
 
 	fResizingFirstColumn = true;
-	float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+	float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 	for (int index = 0; index < fColumns->CountItems(); index++) {
 		BColumn* column = (BColumn*)fColumns->ItemAt(index);
 		if (column == NULL || !column->IsVisible())
@@ -3124,7 +3203,7 @@ TitleView::MouseMoved(BPoint position, uint32 transit,
 			// Check for cursor changes if we are over the resize area for
 			// a column.
 			BColumn* resizeColumn = 0;
-			float leftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+			float leftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 			for (int index = 0; index < fColumns->CountItems(); index++) {
 				BColumn* column = (BColumn*) fColumns->ItemAt(index);
 				if (!column->IsVisible())
@@ -3225,6 +3304,10 @@ TitleView::MouseUp(BPoint position)
 void
 TitleView::FrameResized(float width, float height)
 {
+	// the titles are drawn as high as the view
+	if (height != fVisibleRect.Height())
+		Invalidate();
+
 	fVisibleRect.right = fVisibleRect.left + width;
 	fVisibleRect.bottom = fVisibleRect.top + height;
 	FixScrollBar(true);
@@ -3438,9 +3521,9 @@ OutlineView::RedrawColumn(BColumn* column, float leftEdge, bool isFirstColumn)
 			if (isFirstColumn) {
 				// If this is the first column, double buffer drawing the latch
 				// too.
-				destRect.left += iterator.CurrentLevel() * kOutlineLevelIndent
+				destRect.left += iterator.CurrentLevel() * OutlineLevelIndent()
 					- fMasterView->LatchWidth();
-				sourceRect.left += iterator.CurrentLevel() * kOutlineLevelIndent
+				sourceRect.left += iterator.CurrentLevel() * OutlineLevelIndent()
 					- fMasterView->LatchWidth();
 
 				LatchType pos = B_NO_LATCH;
@@ -3550,7 +3633,7 @@ OutlineView::Draw(BRect invalidBounds)
 
 		if (line >= invalidBounds.top - rowHeight) {
 			bool isFirstColumn = true;
-			float fieldLeftEdge = MAX(kLeftMargin, fMasterView->LatchWidth());
+			float fieldLeftEdge = MAX(LeftMargin(), fMasterView->LatchWidth());
 
 			// setup background color
 			rgb_color lowColor;
@@ -3594,7 +3677,7 @@ OutlineView::Draw(BRect invalidBounds)
 					if (isFirstColumn) {
 						fullRect.left -= fMasterView->LatchWidth();
 						destRect.left += iterator.CurrentLevel()
-							* kOutlineLevelIndent;
+							* OutlineLevelIndent();
 						if (destRect.left >= destRect.right) {
 							// clipped
 							FillRect(BRect(0, line, fieldLeftEdge
@@ -3602,7 +3685,7 @@ OutlineView::Draw(BRect invalidBounds)
 							clippedFirstColumn = true;
 						}
 
-						FillRect(BRect(0, line, MAX(kLeftMargin,
+						FillRect(BRect(0, line, MAX(LeftMargin(),
 							fMasterView->LatchWidth()), line + row->Height()));
 					}
 
@@ -3781,13 +3864,13 @@ OutlineView::MouseDown(BPoint position)
 					new_column = fMasterView->ColumnAt(c);
 					if (!new_column->IsVisible())
 						continue;
-					if ((MAX(kLeftMargin, fMasterView->LatchWidth()) + x)
+					if ((MAX(LeftMargin(), fMasterView->LatchWidth()) + x)
 						+ new_column->Width() >= position.x) {
 						if (new_column->WantsEvents()) {
 							new_field = row->GetField(c);
 							new_row = row;
 							FindRect(new_row,&new_rect);
-							new_rect.left = MAX(kLeftMargin,
+							new_rect.left = MAX(LeftMargin(),
 								fMasterView->LatchWidth()) + x;
 							new_rect.right = new_rect.left
 								+ new_column->Width() - 1;
@@ -3821,8 +3904,8 @@ OutlineView::MouseDown(BPoint position)
 			fTargetRowTop = rowTop;
 			FindVisibleRect(fFocusRow, &fFocusRowRect);
 
-			float leftWidgetBoundry = indent * kOutlineLevelIndent
-				+ MAX(kLeftMargin, fMasterView->LatchWidth())
+			float leftWidgetBoundry = indent * OutlineLevelIndent()
+				+ MAX(LeftMargin(), fMasterView->LatchWidth())
 				- fMasterView->LatchWidth();
 			fLatchRect.Set(leftWidgetBoundry, rowTop, leftWidgetBoundry
 				+ fMasterView->LatchWidth(), rowTop + row->Height());
@@ -3936,7 +4019,7 @@ OutlineView::MouseMoved(BPoint position, uint32 /*transit*/,
 					new_column = fMasterView->ColumnAt(c);
 					if (!new_column->IsVisible())
 						continue;
-					if ((MAX(kLeftMargin,
+					if ((MAX(LeftMargin(),
 						fMasterView->LatchWidth()) + x) + new_column->Width()
 						> position.x) {
 
@@ -3944,7 +4027,7 @@ OutlineView::MouseMoved(BPoint position, uint32 /*transit*/,
 							new_field = row->GetField(c);
 							new_row = row;
 							FindRect(new_row,&new_rect);
-							new_rect.left = MAX(kLeftMargin,
+							new_rect.left = MAX(LeftMargin(),
 								fMasterView->LatchWidth()) + x;
 							new_rect.right = new_rect.left
 								+ new_column->Width() - 1;
@@ -4892,6 +4975,45 @@ OutlineView::AddRow(BRow* row, int32 Index, BRow* parentRow)
 }
 
 
+/*!	Changes the rows' heights by the \a ratio of a change of the user
+	interface scale. Rows of the default height take the default height of
+	the new font, as new rows do; others cover the pixels they covered,
+	scaled.
+*/
+void
+OutlineView::ScaleRows(float ratio)
+{
+	const float oldDefault = std::max(kMinRowHeight,
+		ceilf(be_plain_font->Size() / ratio * kRowSpacing));
+	const float newDefault = std::max(kMinRowHeight,
+		ceilf(be_plain_font->Size() * kRowSpacing));
+
+	float maxHeight = 0;
+	for (RecursiveOutlineIterator iterator(&fRows, false);
+			BRow* row = iterator.CurrentRow(); iterator.GoToNext()) {
+		row->fHeight = row->fHeight == oldDefault ? newDefault
+			: roundf((row->fHeight + 1) * ratio) - 1;
+		maxHeight = std::max(maxHeight, row->fHeight);
+	}
+
+	fItemsHeight = 0;
+	for (RecursiveOutlineIterator iterator(&fRows);
+			BRow* row = iterator.CurrentRow(); iterator.GoToNext()) {
+		fItemsHeight += row->Height() + 1;
+	}
+
+#ifdef DOUBLE_BUFFERED_COLUMN_RESIZE
+	ResizeBufferView()->UpdateMaxHeight(maxHeight);
+#endif
+
+	if (fFocusRow != NULL)
+		FindRect(fFocusRow, &fFocusRowRect);
+
+	FixScrollBar(false);
+	Invalidate();
+}
+
+
 void
 OutlineView::FixScrollBar(bool scrollToFit)
 {
@@ -5390,7 +5512,7 @@ OutlineView::GetColumnPreferredWidth(BColumn* column)
 		BField* field = row->GetField(column->fFieldID);
 		if (field) {
 			float width = column->GetPreferredWidth(field, this)
-				+ iterator.CurrentLevel() * kOutlineLevelIndent;
+				+ iterator.CurrentLevel() * OutlineLevelIndent();
 			preferred = max_c(preferred, width);
 		}
 	}
