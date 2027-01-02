@@ -2909,10 +2909,14 @@ vm_area_put_locked_cache(VMCache* cache)
 }
 
 
-area_id
-vm_clone_area(team_id team, const char* name, void** address,
+/*!	\param shareSource If \c true, the source area is marked B_SHARED_AREA: a
+		team that is fork()ed from its team shares the area instead of getting
+		a copy.
+*/
+static area_id
+clone_area_etc(team_id team, const char* name, void** address,
 	uint32 addressSpec, uint32 protection, uint32 mapping, area_id sourceID,
-	bool kernel)
+	bool kernel, bool shareSource)
 {
 	status_t status = check_protection(team, &protection);
 	if (status != B_OK)
@@ -2930,7 +2934,8 @@ vm_clone_area(team_id team, const char* name, void** address,
 	// We set B_SHARED_AREA on the source area below, which needs a write lock.
 	// The flag has no effect on areas of the kernel, so don't lock out everyone
 	// else there.
-	const bool markSource = sourceAddressSpace != VMAddressSpace::Kernel();
+	const bool markSource = shareSource
+		&& sourceAddressSpace != VMAddressSpace::Kernel();
 	if (markSource) {
 		status = locker.AddTeam(sourceAddressSpace->ID(), true);
 		if (status != B_OK)
@@ -3093,6 +3098,30 @@ vm_clone_area(team_id team, const char* name, void** address,
 
 	newArea->cache_type = sourceArea->cache_type;
 	return newArea->id;
+}
+
+
+area_id
+vm_clone_area(team_id team, const char* name, void** address,
+	uint32 addressSpec, uint32 protection, uint32 mapping, area_id sourceID,
+	bool kernel)
+{
+	return clone_area_etc(team, name, address, addressSpec, protection, mapping,
+		sourceID, kernel, true);
+}
+
+
+/*!	Clones an area of a debugged team for its debugger. Unlike
+	vm_clone_area(), this doesn't change the source area, so that the team
+	continues to behave the same: fork() still copies the area. The clone
+	shows the memory of the team, not that of the child.
+*/
+area_id
+vm_clone_area_for_debugger(team_id team, const char* name, void** address,
+	uint32 addressSpec, uint32 protection, area_id sourceID)
+{
+	return clone_area_etc(team, name, address, addressSpec, protection,
+		REGION_NO_PRIVATE_MAP, sourceID, true, false);
 }
 
 
@@ -4330,6 +4359,8 @@ struct PageFaultContext {
 	vm_page*				page;
 	bool					restart;
 	bool					pageAllocated;
+	vm_page*				copiedPage;
+		// the page of a lower cache that "page" is a copy of
 
 
 	PageFaultContext(VMAddressSpace* addressSpace, bool isWrite)
@@ -4353,6 +4384,7 @@ struct PageFaultContext {
 		page = NULL;
 		restart = false;
 		pageAllocated = false;
+		copiedPage = NULL;
 
 		cacheChainLocker.SetTo(topCache);
 	}
@@ -4517,11 +4549,61 @@ fault_get_page(PageFaultContext& context)
 		// insert the new page into our cache
 		context.topCache->InsertPage(page, context.cacheOffset);
 		context.pageAllocated = true;
+		context.copiedPage = sourcePage;
 	} else
 		DEBUG_PAGE_ACCESS_START(page);
 
 	context.page = page;
 	return B_OK;
+}
+
+
+/*!	Unmaps the page that was copied into the top cache from all other areas of
+	that cache. They would continue to show the old page otherwise.
+	The caches must be locked.
+
+	\param area The area the page fault was in. It is left alone.
+	\param waiter Used, if the page is wired in one of the areas.
+	\return \c true on success, \c false, if the caller has to undo the copy,
+		wait for \a waiter, and start over.
+*/
+static bool
+fault_unmap_copied_page(PageFaultContext& context, VMArea* area,
+	VMAreaUnwiredWaiter& waiter)
+{
+	for (VMArea* other = context.topCache->areas.First(); other != NULL;
+			other = context.topCache->areas.GetNext(other)) {
+		if (other == area || !is_page_in_area(other, context.page))
+			continue;
+
+		const addr_t address = virtual_page_address(other, context.page);
+		VMTranslationMap* map = other->address_space->TranslationMap();
+
+		map->Lock();
+		phys_addr_t physicalAddress;
+		uint32 flags;
+		const bool isMapped
+			= map->Query(address, &physicalAddress, &flags) == B_OK
+				&& (flags & PAGE_PRESENT) != 0
+				&& physicalAddress / B_PAGE_SIZE
+					== context.copiedPage->physical_page_number;
+		map->Unlock();
+		if (!isMapped)
+			continue;
+
+		// The page cannot be wired for writing, since it isn't in the top
+		// cache. See also vm_soft_fault().
+		if (other->AddWaiterIfWired(&waiter, address, B_PAGE_SIZE,
+				VMArea::IGNORE_WRITE_WIRED_RANGES)) {
+			return false;
+		}
+
+		DEBUG_PAGE_ACCESS_START(context.copiedPage);
+		unmap_page(other, address);
+		DEBUG_PAGE_ACCESS_END(context.copiedPage);
+	}
+
+	return true;
 }
 
 
@@ -4656,6 +4738,20 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 
 		if (context.restart)
 			continue;
+
+		if (context.copiedPage != NULL) {
+			VMAreaUnwiredWaiter waiter;
+			if (!fault_unmap_copied_page(context, area, waiter)) {
+				// Remove the copy again, unlock everything, and wait.
+				context.topCache->RemovePage(context.page);
+				vm_page_free_etc(context.topCache, context.page,
+					&context.reservation);
+
+				context.UnlockAll();
+				waiter.waitEntry.Wait();
+				continue;
+			}
+		}
 
 		// All went fine, all there is left to do is to map the page into the
 		// address space.

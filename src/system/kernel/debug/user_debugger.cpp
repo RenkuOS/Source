@@ -2027,9 +2027,10 @@ debug_nub_thread(void *)
 				// clone it
 				if (result == B_OK) {
 					void* newAddress = NULL;
-					result = vm_clone_area(nubThread->team->debug_info.debugger_team,
-						"debugger-cloned area", &newAddress, B_ANY_ADDRESS, B_READ_AREA,
-						REGION_NO_PRIVATE_MAP, sourceArea, true);
+					result = vm_clone_area_for_debugger(
+						nubThread->team->debug_info.debugger_team,
+						"debugger-cloned area", &newAddress, B_ANY_ADDRESS,
+						B_READ_AREA, sourceArea);
 					reply.clone_area.address = (void*)((addr_t)newAddress + addressOffset);
 				}
 
