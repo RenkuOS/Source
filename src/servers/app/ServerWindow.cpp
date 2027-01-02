@@ -2907,8 +2907,9 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 				fCurrentView->PenToScreenTransform();
 			transform.Apply(&rect);
 			transform.Apply(gradient);
-			drawingEngine->DrawRoundRect(rect, xrad, yrad, code == AS_FILL_ROUNDRECT_GRADIENT,
-				*gradient);
+			float scale = fCurrentView->CurrentState()->CombinedScale();
+			drawingEngine->DrawRoundRect(rect, xrad * scale, yrad * scale,
+				code == AS_FILL_ROUNDRECT_GRADIENT, *gradient);
 			delete gradient;
 			break;
 		}
@@ -3217,6 +3218,8 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			escapement_delta* delta = NULL;
 			if (code == AS_DRAW_STRING_WITH_DELTA) {
 				// In this case, info.delta will contain valid values.
+				info.delta
+					= fCurrentView->CurrentState()->ScaledDelta(info.delta);
 				delta = &info.delta;
 			}
 
@@ -3972,6 +3975,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				info.delta);
 
 			// We need to update the pen location
+			info.delta = fCurrentView->CurrentState()->ScaledDelta(info.delta);
 			fCurrentView->PenToScreenTransform().Apply(&info.location);
 			DrawingEngine* drawingEngine = fWindow->GetDrawingEngine();
 			if (drawingEngine->LockParallelAccess()) {

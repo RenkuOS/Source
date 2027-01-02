@@ -450,9 +450,10 @@ BoundingBoxCallbacks::DrawString(const char* string, size_t length,
 
 	ServerFont font = fState->GetDrawState()->Font();
 
+	escapement_delta scaledDelta = fState->GetDrawState()->ScaledDelta(delta);
 	BRect rect;
 	font.GetBoundingBoxesForStrings((char**)&string, &length, 1, &rect,
-		B_SCREEN_METRIC, &delta);
+		B_SCREEN_METRIC, &scaledDelta);
 
 	BPoint location = fState->GetDrawState()->PenLocation();
 

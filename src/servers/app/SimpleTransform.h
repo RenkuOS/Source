@@ -43,6 +43,14 @@ public:
 		fScale = scale;
 	}
 
+	//! Scales the result of this transform, including its offset.
+	void ScaleBy(float scale)
+	{
+		fOffset.x *= scale;
+		fOffset.y *= scale;
+		fScale *= scale;
+	}
+
 	void Apply(BPoint* point) const
 	{
 		_Apply(point->x, point->y);
@@ -126,6 +134,7 @@ public:
 				BPoint center = radial->Center();
 				Apply(&center);
 				radial->SetCenter(center);
+				radial->SetRadius(radial->Radius() * fScale);
 				break;
 			}
 
@@ -139,6 +148,7 @@ public:
 				Apply(&focal);
 				radialFocus->SetCenter(center);
 				radialFocus->SetFocal(focal);
+				radialFocus->SetRadius(radialFocus->Radius() * fScale);
 				break;
 			}
 

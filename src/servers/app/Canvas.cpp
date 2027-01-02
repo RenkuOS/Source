@@ -129,10 +129,11 @@ Canvas::SetScale(float scale)
 }
 
 
+//!	Returns the scale things are drawn with, including that of earlier states.
 float
 Canvas::Scale() const
 {
-	return fDrawState->Scale();
+	return fDrawState->CombinedScale();
 }
 
 

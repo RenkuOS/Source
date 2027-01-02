@@ -597,8 +597,9 @@ CanvasCallbacks::DrawString(const char* string, size_t length, const escapement_
 	BPoint location = fCanvas->CurrentState()->PenLocation();
 
 	fCanvas->PenToScreenTransform().Apply(&location);
+	escapement_delta scaledDelta = fCanvas->CurrentState()->ScaledDelta(delta);
 	location = fCanvas->GetDrawingEngine()->DrawString(string, length,
-		location, const_cast<escapement_delta*>(&delta));
+		location, &scaledDelta);
 
 	fCanvas->PenToScreenTransform().Apply(&location);
 	fCanvas->CurrentState()->SetPenLocation(location);
