@@ -9,6 +9,8 @@
 
 #include "driver.h"
 
+#include <kdevice_manager.h>
+
 
 int32 api_version = B_CUR_DRIVER_API_VERSION;
 
@@ -78,6 +80,20 @@ init_hardware(void)
 }
 
 
+static status_t
+hda_suspend_callback(void* cookie, int32 state)
+{
+	return hda_hw_suspend(static_cast<hda_controller*>(cookie), state);
+}
+
+
+static status_t
+hda_resume_callback(void* cookie)
+{
+	return hda_hw_resume(static_cast<hda_controller*>(cookie));
+}
+
+
 extern "C" status_t
 init_driver(void)
 {
@@ -108,8 +124,19 @@ init_driver(void)
 			gCards[gNumCards].pci_info = info;
 			gCards[gNumCards].opened = 0;
 			mutex_init(&gCards[gNumCards].verb_lock, "hda verbs");
+			mutex_init(&gCards[gNumCards].suspend_lock, "hda suspend");
+			gCards[gNumCards].corb_rirb_pos_area = B_ERROR;
+			gCards[gNumCards].regs_area = B_ERROR;
+			gCards[gNumCards].buffer_ready_sem = B_ERROR;
 			sprintf(path, DEVFS_PATH_FORMAT, gNumCards);
-			gCards[gNumCards++].devfs_path = strdup(path);
+			gCards[gNumCards].devfs_path = strdup(path);
+			status_t regStatus = device_manager_register_sleep_device("hda",
+				hda_suspend_callback, hda_resume_callback, &gCards[gNumCards]);
+			if (regStatus != B_OK) {
+				dprintf("HDA: failed to register sleep callbacks: %s\n",
+					strerror(regStatus));
+			}
+			gNumCards++;
 
 			dprintf("HDA: Detected controller @ PCI:%d:%d:%d, IRQ:%d, "
 				"type %04x/%04x (%04x/%04x)\n",
@@ -132,11 +159,13 @@ extern "C" void
 uninit_driver(void)
 {
 	for (uint32 i = 0; i < gNumCards; i++) {
+		device_manager_unregister_sleep_device(&gCards[i]);
 #ifdef __HAIKU__
 		(*gPci->unreserve_device)(gCards[i].pci_info.bus,
 			gCards[i].pci_info.device, gCards[i].pci_info.function, "hda",
 			&gCards[i]);
 #endif
+		mutex_destroy(&gCards[i].suspend_lock);
 		mutex_destroy(&gCards[i].pio_lock);
 		free((void*)gCards[i].devfs_path);
 		gCards[i].devfs_path = NULL;

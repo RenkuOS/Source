@@ -18,6 +18,7 @@
 #include "driver.h"
 #include "hda_codec_defs.h"
 #include "hda_cs8409.h"
+#include "hda_suspend_state.h"
 
 
 //#define TRACE_HDA_VERBS
@@ -364,9 +365,12 @@ hda_interrupt_handler(hda_controller* controller)
 {
 	int32 handled = B_HANDLED_INTERRUPT;
 
+	if (atomic_get(&controller->suspended_atomic) != 0)
+		return B_UNHANDLED_INTERRUPT;
+
 	// Check if this interrupt is ours
 	uint32 intrStatus = controller->Read32(HDAC_INTR_STATUS);
-	if ((intrStatus & INTR_STATUS_GLOBAL) == 0)
+	if (intrStatus == 0xffffffff || (intrStatus & INTR_STATUS_GLOBAL) == 0)
 		return B_UNHANDLED_INTERRUPT;
 
 	// Controller or stream related?
@@ -550,45 +554,143 @@ reset_controller(hda_controller* controller)
 	positioning is actually enabled in hda_stream_setup_buffers()).
 */
 static status_t
-init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
+program_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 {
+	if (controller->corb == NULL || controller->corb_rirb_pos_phys == 0)
+		return B_NO_INIT;
+	if (controller->Read16(HDAC_GLOBAL_CAP) == 0xffff)
+		return ENODEV;
+
 	// Determine and set size of CORB
 	uint8 corbSize = controller->Read8(HDAC_CORB_SIZE);
+	if (corbSize == 0xff)
+		return ENODEV;
 	if ((corbSize & CORB_SIZE_CAP_256_ENTRIES) != 0) {
 		controller->corb_length = 256;
-		controller->ReadModifyWrite8(
-			HDAC_CORB_SIZE, HDAC_CORB_SIZE_MASK,
+		controller->ReadModifyWrite8(HDAC_CORB_SIZE, HDAC_CORB_SIZE_MASK,
 			CORB_SIZE_256_ENTRIES);
 	} else if (corbSize & CORB_SIZE_CAP_16_ENTRIES) {
 		controller->corb_length = 16;
-		controller->ReadModifyWrite8(
-			HDAC_CORB_SIZE, HDAC_CORB_SIZE_MASK,
+		controller->ReadModifyWrite8(HDAC_CORB_SIZE, HDAC_CORB_SIZE_MASK,
 			CORB_SIZE_16_ENTRIES);
 	} else if (corbSize & CORB_SIZE_CAP_2_ENTRIES) {
 		controller->corb_length = 2;
-		controller->ReadModifyWrite8(
-			HDAC_CORB_SIZE, HDAC_CORB_SIZE_MASK,
+		controller->ReadModifyWrite8(HDAC_CORB_SIZE, HDAC_CORB_SIZE_MASK,
 			CORB_SIZE_2_ENTRIES);
 	}
 
 	// Determine and set size of RIRB
 	uint8 rirbSize = controller->Read8(HDAC_RIRB_SIZE);
-	if (rirbSize & RIRB_SIZE_CAP_256_ENTRIES) {
+	if (rirbSize == 0xff)
+		return ENODEV;
+	if ((rirbSize & RIRB_SIZE_CAP_256_ENTRIES) != 0) {
 		controller->rirb_length = 256;
-		controller->ReadModifyWrite8(
-			HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
+		controller->ReadModifyWrite8(HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
 			RIRB_SIZE_256_ENTRIES);
 	} else if (rirbSize & RIRB_SIZE_CAP_16_ENTRIES) {
 		controller->rirb_length = 16;
-		controller->ReadModifyWrite8(
-			HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
+		controller->ReadModifyWrite8(HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
 			RIRB_SIZE_16_ENTRIES);
 	} else if (rirbSize & RIRB_SIZE_CAP_2_ENTRIES) {
 		controller->rirb_length = 2;
-		controller->ReadModifyWrite8(
-			HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
+		controller->ReadModifyWrite8(HDAC_RIRB_SIZE, HDAC_RIRB_SIZE_MASK,
 			RIRB_SIZE_2_ENTRIES);
 	}
+
+	uint32 rirbOffset = ALIGN(controller->corb_length * sizeof(corb_t), 128);
+	uint32 posOffset = ALIGN(rirbOffset
+		+ controller->rirb_length * sizeof(rirb_t), 128);
+	uint32 posSize = 8 * (controller->num_input_streams
+		+ controller->num_output_streams + controller->num_bidir_streams);
+	if (controller->corb_rirb_pos_size != 0
+		&& posOffset + posSize > controller->corb_rirb_pos_size) {
+		dprintf("hda: CORB/RIRB size grew past allocated buffer\n");
+		return B_BUFFER_OVERFLOW;
+	}
+	phys_addr_t physBase = controller->corb_rirb_pos_phys;
+
+	controller->Write32(HDAC_CORB_BASE_LOWER, (uint32)physBase);
+	if (controller->is_64_bit) {
+		controller->Write32(HDAC_CORB_BASE_UPPER,
+			(uint32)((uint64)physBase >> 32));
+	}
+
+	controller->Write32(HDAC_RIRB_BASE_LOWER, (uint32)physBase + rirbOffset);
+	if (controller->is_64_bit) {
+		controller->Write32(HDAC_RIRB_BASE_UPPER,
+			(uint32)(((uint64)physBase + rirbOffset) >> 32));
+	}
+
+	controller->Write32(HDAC_DMA_POSITION_BASE_LOWER,
+		(uint32)physBase + posOffset);
+	if (controller->is_64_bit) {
+		controller->Write32(HDAC_DMA_POSITION_BASE_UPPER,
+			(uint32)(((uint64)physBase + posOffset) >> 32));
+	}
+
+	controller->ReadModifyWrite16(HDAC_CORB_WRITE_POS,
+		HDAC_CORB_WRITE_POS_MASK, 0);
+
+	uint16 corbReadPointer = controller->Read16(HDAC_CORB_READ_POS);
+	corbReadPointer |= CORB_READ_POS_RESET;
+	controller->Write16(HDAC_CORB_READ_POS, corbReadPointer);
+	if (!wait_for_bits<16>(controller, HDAC_CORB_READ_POS, CORB_READ_POS_RESET,
+			true)) {
+		dprintf("hda: CORB read pointer reset not acknowledged\n");
+		if ((quirks & HDA_QUIRK_NO_CORBRP_RESET_ACK) == 0)
+			return B_BUSY;
+	}
+
+	corbReadPointer &= ~CORB_READ_POS_RESET;
+	controller->Write16(HDAC_CORB_READ_POS, corbReadPointer);
+	if (!wait_for_bits<16>(controller, HDAC_CORB_READ_POS, CORB_READ_POS_RESET,
+			false)) {
+		dprintf("hda: CORB read pointer reset failed\n");
+		return B_BUSY;
+	}
+
+	controller->ReadModifyWrite16(HDAC_RIRB_WRITE_POS,
+		RIRB_WRITE_POS_RESET, RIRB_WRITE_POS_RESET);
+	controller->ReadModifyWrite16(HDAC_RESPONSE_INTR_COUNT,
+		HDAC_RESPONSE_INTR_COUNT_MASK, 1);
+
+	controller->rirb_read_pos = 1;
+	controller->corb_write_pos = 0;
+
+	if (!controller->pio_commands) {
+		controller->ReadModifyWrite8(HDAC_CORB_CONTROL,
+			HDAC_CORB_CONTROL_MASK,
+			CORB_CONTROL_RUN | CORB_CONTROL_MEMORY_ERROR_INTR);
+	}
+	controller->ReadModifyWrite8(HDAC_RIRB_CONTROL,
+		HDAC_RIRB_CONTROL_MASK,
+		RIRB_CONTROL_DMA_ENABLE | RIRB_CONTROL_OVERRUN_INTR
+		| RIRB_CONTROL_RESPONSE_INTR);
+
+	return B_OK;
+}
+
+
+static status_t
+init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
+{
+	// Determine and set size of CORB
+	uint8 corbSize = controller->Read8(HDAC_CORB_SIZE);
+	if ((corbSize & CORB_SIZE_CAP_256_ENTRIES) != 0)
+		controller->corb_length = 256;
+	else if (corbSize & CORB_SIZE_CAP_16_ENTRIES)
+		controller->corb_length = 16;
+	else if (corbSize & CORB_SIZE_CAP_2_ENTRIES)
+		controller->corb_length = 2;
+
+	// Determine and set size of RIRB
+	uint8 rirbSize = controller->Read8(HDAC_RIRB_SIZE);
+	if (rirbSize & RIRB_SIZE_CAP_256_ENTRIES)
+		controller->rirb_length = 256;
+	else if (rirbSize & RIRB_SIZE_CAP_16_ENTRIES)
+		controller->rirb_length = 16;
+	else if (rirbSize & RIRB_SIZE_CAP_2_ENTRIES)
+		controller->rirb_length = 2;
 
 	// Determine rirb offset in memory and total size of corb+alignment+rirb
 	uint32 rirbOffset = ALIGN(controller->corb_length * sizeof(corb_t), 128);
@@ -614,6 +716,8 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 	status_t status = get_memory_map(controller->corb, memSize, &pe, 1);
 	if (status != B_OK) {
 		delete_area(controller->corb_rirb_pos_area);
+		controller->corb_rirb_pos_area = B_ERROR;
+		controller->corb = NULL;
 		return status;
 	}
 
@@ -622,85 +726,12 @@ init_corb_rirb_pos(hda_controller* controller, uint32 quirks)
 			pe.address, B_UNCACHED_MEMORY);
 	}
 
-	// Program CORB/RIRB for these locations
-	controller->Write32(HDAC_CORB_BASE_LOWER, (uint32)pe.address);
-	if (controller->is_64_bit) {
-		controller->Write32(HDAC_CORB_BASE_UPPER,
-			(uint32)((uint64)pe.address >> 32));
-	}
-
-	controller->Write32(HDAC_RIRB_BASE_LOWER, (uint32)pe.address + rirbOffset);
-	if (controller->is_64_bit) {
-		controller->Write32(HDAC_RIRB_BASE_UPPER,
-			(uint32)(((uint64)pe.address + rirbOffset) >> 32));
-	}
-
-	// Program DMA position update
-	controller->Write32(HDAC_DMA_POSITION_BASE_LOWER,
-		(uint32)pe.address + posOffset);
-	if (controller->is_64_bit) {
-		controller->Write32(HDAC_DMA_POSITION_BASE_UPPER,
-			(uint32)(((uint64)pe.address + posOffset) >> 32));
-	}
-
+	controller->corb_rirb_pos_phys = pe.address;
+	controller->corb_rirb_pos_size = memSize;
 	controller->stream_positions = (uint32*)
 		((uint8*)controller->corb + posOffset);
 
-	controller->ReadModifyWrite16(HDAC_CORB_WRITE_POS,
-		HDAC_CORB_WRITE_POS_MASK, 0);
-
-	// Reset CORB read pointer. Preseve bits marked as RsvdP.
-	// After setting the reset bit, we must wait for the hardware
-	// to acknowledge it, then manually unset it and wait for that
-	// to be acknowledged as well.
-	uint16 corbReadPointer = controller->Read16(HDAC_CORB_READ_POS);
-
-	corbReadPointer |= CORB_READ_POS_RESET;
-	controller->Write16(HDAC_CORB_READ_POS, corbReadPointer);
-	if (!wait_for_bits<16>(controller, HDAC_CORB_READ_POS, CORB_READ_POS_RESET,
-			true)) {
-		dprintf("hda: CORB read pointer reset not acknowledged\n");
-
-		// According to HDA spec v1.0a ch3.3.21, software must read the
-		// bit as 1 to verify that the reset completed, but not all HDA
-		// controllers follow that...
-		if ((quirks & HDA_QUIRK_NO_CORBRP_RESET_ACK) == 0)
-			return B_BUSY;
-	}
-
-	corbReadPointer &= ~CORB_READ_POS_RESET;
-	controller->Write16(HDAC_CORB_READ_POS, corbReadPointer);
-	if (!wait_for_bits<16>(controller, HDAC_CORB_READ_POS, CORB_READ_POS_RESET,
-			false)) {
-		dprintf("hda: CORB read pointer reset failed\n");
-		return B_BUSY;
-	}
-
-	// Reset RIRB write pointer
-	controller->ReadModifyWrite16(HDAC_RIRB_WRITE_POS,
-		RIRB_WRITE_POS_RESET, RIRB_WRITE_POS_RESET);
-
-	// Generate interrupt for every response
-	controller->ReadModifyWrite16(HDAC_RESPONSE_INTR_COUNT,
-		HDAC_RESPONSE_INTR_COUNT_MASK, 1);
-
-	// Setup cached read/write indices
-	controller->rirb_read_pos = 1;
-	controller->corb_write_pos = 0;
-
-	// Gentlemen, start your engines... In immediate command mode, the CORB
-	// stays stopped; the RIRB still receives unsolicited responses.
-	if (!controller->pio_commands) {
-		controller->ReadModifyWrite8(HDAC_CORB_CONTROL,
-			HDAC_CORB_CONTROL_MASK,
-			CORB_CONTROL_RUN | CORB_CONTROL_MEMORY_ERROR_INTR);
-	}
-	controller->ReadModifyWrite8(HDAC_RIRB_CONTROL,
-		HDAC_RIRB_CONTROL_MASK,
-		RIRB_CONTROL_DMA_ENABLE | RIRB_CONTROL_OVERRUN_INTR
-		| RIRB_CONTROL_RESPONSE_INTR);
-
-	return B_OK;
+	return program_corb_rirb_pos(controller, quirks);
 }
 
 
@@ -1153,6 +1184,7 @@ hda_stream_setup_buffers(hda_audio_group* audioGroup, hda_stream* stream,
 	}
 
 	// Configure stream registers
+	stream->hw_format = format;
 	stream->Write16(HDAC_STREAM_FORMAT, format);
 	stream->Write32(HDAC_STREAM_BUFFERS_BASE_LOWER,
 		(uint32)stream->physical_buffer_descriptors);
@@ -1222,6 +1254,9 @@ hda_send_verbs(hda_codec* codec, corb_t* verbs, uint32* responses, uint32 count)
 {
 	hda_controller* controller = codec->controller;
 	uint32 sent = 0;
+
+	if (atomic_get(&controller->suspended_atomic) != 0)
+		return B_DEV_NOT_READY;
 
 	if (controller->pio_commands) {
 		status_t status = B_OK;
@@ -1302,6 +1337,66 @@ hda_verb_read(hda_codec* codec, uint32 nid, uint32 vid, uint32* response)
 }
 
 
+static void
+apply_pci_quirks(hda_controller* controller, uint32 quirks, bool isResume)
+{
+	const pci_info& pciInfo = controller->pci_info;
+	uint16 cmd = gPci->read_pci_config(pciInfo.bus, pciInfo.device,
+		pciInfo.function, PCI_command, 2);
+	cmd |= PCI_command_master | PCI_command_memory;
+	if (controller->msi != ((cmd & PCI_command_int_disable) != 0)) {
+		if ((cmd & PCI_command_int_disable) != 0)
+			cmd &= ~PCI_command_int_disable;
+		else
+			cmd |= PCI_command_int_disable;
+	}
+	gPci->write_pci_config(pciInfo.bus, pciInfo.device, pciInfo.function,
+		PCI_command, 2, cmd);
+
+	// TCSEL is reset to TC0 (clear 0-2 bits)
+	if ((quirks & HDA_QUIRK_NOTCSEL) == 0) {
+		update_pci_register(controller, PCI_HDA_TCSEL, PCI_HDA_TCSEL_MASK, 0,
+			1);
+	}
+
+	bool snooping = false;
+	if ((quirks & HDA_QUIRK_SNOOP) != 0) {
+		switch (pciInfo.vendor_id) {
+			case PCI_VENDOR_NVIDIA:
+				snooping = update_pci_register(controller,
+					NVIDIA_HDA_TRANSREG, NVIDIA_HDA_TRANSREG_MASK,
+					NVIDIA_HDA_ENABLE_COHBITS, 1, true);
+				if (!snooping)
+					break;
+				snooping = update_pci_register(controller,
+					NVIDIA_HDA_ISTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
+					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
+				if (!snooping)
+					break;
+				snooping = update_pci_register(controller,
+					NVIDIA_HDA_OSTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
+					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
+				break;
+			case PCI_VENDOR_AMD:
+			case PCI_VENDOR_ATI:
+				snooping = update_pci_register(controller,
+					ATI_HDA_MISC_CNTR2, ATI_HDA_MISC_CNTR2_MASK,
+					ATI_HDA_ENABLE_SNOOP, 1, true);
+				break;
+			case PCI_VENDOR_INTEL:
+				snooping = update_pci_register(controller,
+					INTEL_SCH_HDA_DEVC, ~INTEL_SCH_HDA_DEVC_SNOOP, 0, 2, true);
+				break;
+		}
+	}
+	if (!isResume) {
+		controller->dma_snooping = snooping;
+	} else if (controller->dma_snooping && !snooping) {
+		dprintf("hda: WARNING: DMA snooping failed to re-enable on resume\n");
+	}
+}
+
+
 /*! Setup hardware for use; detect codecs; etc */
 status_t
 hda_hw_init(hda_controller* controller)
@@ -1312,6 +1407,7 @@ hda_hw_init(hda_controller* controller)
 	status_t status;
 	const pci_info& pciInfo = controller->pci_info;
 	uint32 quirks = get_controller_quirks(pciInfo);
+	controller->quirks = quirks;
 
 	// enable power
 	gPci->set_powerstate(pciInfo.bus, pciInfo.device, pciInfo.function,
@@ -1390,67 +1486,7 @@ hda_hw_init(hda_controller* controller)
 	if (status != B_OK)
 		goto no_irq_handler;
 
-	cmd = gPci->read_pci_config(pciInfo.bus, pciInfo.device, pciInfo.function,
-		PCI_command, 2);
-	if (controller->msi != ((cmd & PCI_command_int_disable) != 0)) {
-		if ((cmd & PCI_command_int_disable) != 0) {
-			dprintf("hda: enabling PCI interrupts\n");
-			cmd &= ~PCI_command_int_disable;
-		} else {
-			dprintf("hda: disabling PCI interrupts for MSI use\n");
-			cmd |= PCI_command_int_disable;
-		}
-
-		gPci->write_pci_config(pciInfo.bus, pciInfo.device, pciInfo.function,
-			PCI_command, 2, cmd);
-	}
-
-	// TCSEL is reset to TC0 (clear 0-2 bits)
-	if ((quirks & HDA_QUIRK_NOTCSEL) == 0) {
-		update_pci_register(controller, PCI_HDA_TCSEL, PCI_HDA_TCSEL_MASK, 0,
-			1);
-	}
-
-	controller->dma_snooping = false;
-
-	if ((quirks & HDA_QUIRK_SNOOP) != 0) {
-		switch (pciInfo.vendor_id) {
-			case PCI_VENDOR_NVIDIA:
-			{
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_TRANSREG, NVIDIA_HDA_TRANSREG_MASK,
-					NVIDIA_HDA_ENABLE_COHBITS, 1, true);
-				if (!controller->dma_snooping)
-					break;
-
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_ISTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
-					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
-				if (!controller->dma_snooping)
-					break;
-
-				controller->dma_snooping = update_pci_register(controller,
-					NVIDIA_HDA_OSTRM_COH, ~NVIDIA_HDA_ENABLE_COHBIT,
-					NVIDIA_HDA_ENABLE_COHBIT, 1, true);
-
-				break;
-			}
-
-			case PCI_VENDOR_AMD:
-			case PCI_VENDOR_ATI:
-			{
-				controller->dma_snooping = update_pci_register(controller,
-					ATI_HDA_MISC_CNTR2, ATI_HDA_MISC_CNTR2_MASK,
-					ATI_HDA_ENABLE_SNOOP, 1, true);
-				break;
-			}
-
-			case PCI_VENDOR_INTEL:
-				controller->dma_snooping = update_pci_register(controller,
-					INTEL_SCH_HDA_DEVC, ~INTEL_SCH_HDA_DEVC_SNOOP, 0, 2, true);
-				break;
-		}
-	}
+	apply_pci_quirks(controller, quirks, false);
 
 	dprintf("hda: DMA snooping: %s\n",
 		controller->dma_snooping ? "yes" : "no");
@@ -1569,8 +1605,11 @@ hda_hw_init(hda_controller* controller)
 		goto corb_rirb_failed;
 	}
 
-	if (controller->active_codec != NULL)
+	if (controller->active_codec != NULL) {
+		MutexLocker locker(controller->suspend_lock);
+		controller->hw_initialized = true;
 		return B_OK;
+	}
 
 	dprintf("hda: no active codec\n");
 	status = ENODEV;
@@ -1614,14 +1653,309 @@ hda_hw_stop(hda_controller* controller)
 	}
 
 	// Power off the audio functions
-	for (uint32 index = 0; index < controller->active_codec->num_audio_groups; index++) {
-		hda_audio_group* audioGroup = controller->active_codec->audio_groups[index];
-		// A client may close the device without stopping first.
-		hda_cs8409_playback_stop(audioGroup);
-		corb_t verb = MAKE_VERB(audioGroup->codec->addr, audioGroup->widget.node_id,
-			VID_SET_POWER_STATE, 3);
-		hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
+	if (controller->active_codec != NULL) {
+		for (uint32 index = 0; index < controller->active_codec->num_audio_groups; index++) {
+			hda_audio_group* audioGroup = controller->active_codec->audio_groups[index];
+			// A client may close the device without stopping first.
+			hda_cs8409_playback_stop(audioGroup);
+			corb_t verb = MAKE_VERB(audioGroup->codec->addr, audioGroup->widget.node_id,
+				VID_SET_POWER_STATE, 3);
+			hda_send_verbs(audioGroup->codec, &verb, NULL, 1);
+		}
 	}
+}
+
+
+static bool
+hda_ops_has_hw(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	return controller->hw_initialized && controller->regs != NULL
+		&& controller->corb != NULL;
+}
+
+
+static bool
+hda_ops_begin_suspend(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	MutexLocker locker(controller->suspend_lock);
+	if (!hda_ops_has_hw(controller) || controller->suspended
+		|| controller->suspending) {
+		return false;
+	}
+	controller->suspending = true;
+	return true;
+}
+
+
+static void
+hda_ops_stop_streams_and_codecs(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	for (uint32 index = 0; index < HDA_MAX_STREAMS; index++) {
+		controller->was_running[index] = controller->streams[index] != NULL
+			&& controller->streams[index]->running;
+	}
+	hda_hw_stop(controller);
+}
+
+
+static void
+hda_ops_quiesce_controller(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	atomic_set(&controller->suspended_atomic, 1);
+
+	MutexLocker verbLocker(controller->verb_lock);
+	MutexLocker pioLocker(controller->pio_lock);
+	controller->Write32(HDAC_INTR_CONTROL, 0);
+	controller->ReadModifyWrite8(HDAC_CORB_CONTROL, CORB_CONTROL_RUN, 0);
+	wait_for_bits<8>(controller, HDAC_CORB_CONTROL, CORB_CONTROL_RUN, false);
+	controller->ReadModifyWrite8(HDAC_RIRB_CONTROL, RIRB_CONTROL_DMA_ENABLE, 0);
+	wait_for_bits<8>(controller, HDAC_RIRB_CONTROL, RIRB_CONTROL_DMA_ENABLE,
+		false);
+	controller->Write32(HDAC_GLOBAL_CONTROL, 0);
+}
+
+
+static void
+hda_ops_commit_suspend(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	MutexLocker locker(controller->suspend_lock);
+	controller->suspending = false;
+	controller->suspended = true;
+}
+
+
+static bool
+hda_ops_begin_resume(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	MutexLocker locker(controller->suspend_lock);
+	return controller->suspended;
+}
+
+
+static int
+hda_ops_restore_pci_and_reset(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	const pci_info& pciInfo = controller->pci_info;
+	gPci->set_powerstate(pciInfo.bus, pciInfo.device, pciInfo.function,
+		PCI_pm_state_d0);
+
+	if ((controller->quirks & HDA_QUIRK_NOINIT_MISCBDCGE) != 0) {
+		update_pci_register(controller,
+			INTEL_SCH_HDA_CGCTL, ~INTEL_SCH_HDA_CGCTL_MISCBDCGE, 0, 1);
+	}
+
+	controller->Write32(HDAC_INTR_CONTROL, 0);
+	apply_pci_quirks(controller, controller->quirks, true);
+
+	if (reset_controller(controller) != B_OK) {
+		dprintf("hda: resume reset_controller failed\n");
+		return -1;
+	}
+
+	if ((controller->quirks & HDA_QUIRK_INTEL_LINK) != 0)
+		init_intel_link(controller);
+
+	return 0;
+}
+
+
+static int
+hda_ops_program_corb_rirb(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	if (program_corb_rirb_pos(controller, controller->quirks) != B_OK) {
+		dprintf("hda: resume program_corb_rirb_pos failed\n");
+		return -1;
+	}
+
+	controller->ReadModifyWrite16(HDAC_WAKE_ENABLE, HDAC_WAKE_ENABLE_MASK, 0);
+	// Clear suspended_atomic before re-enabling controller interrupts so
+	// codec resume verbs receive RIRB completions and shared IRQs cannot storm.
+	atomic_set(&controller->suspended_atomic, 0);
+	controller->Write32(HDAC_INTR_CONTROL, INTR_CONTROL_GLOBAL_ENABLE
+		| INTR_CONTROL_CONTROLLER_ENABLE);
+
+	if ((controller->quirks & HDA_QUIRK_NOINIT_MISCBDCGE) != 0) {
+		update_pci_register(controller,
+			INTEL_SCH_HDA_CGCTL, ~INTEL_SCH_HDA_CGCTL_MISCBDCGE,
+			INTEL_SCH_HDA_CGCTL_MISCBDCGE, 1);
+	}
+	snooze(1000);
+	return 0;
+}
+
+
+static void
+hda_ops_restore_codecs(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	for (int32 tries = 0; tries < 20; tries++) {
+		uint16 stateStatus = controller->Read16(HDAC_STATE_STATUS);
+		if (stateStatus != 0) {
+			controller->Write16(HDAC_STATE_STATUS, stateStatus);
+			break;
+		}
+		snooze(500);
+	}
+
+	for (uint32 i = 0; i < HDA_MAX_CODECS; i++) {
+		hda_codec* codec = controller->codecs[i];
+		if (codec == NULL)
+			continue;
+
+		mutex_lock(&controller->verb_lock);
+		codec->response_count = 0;
+		codec->verb_timeout = false;
+		mutex_unlock(&controller->verb_lock);
+
+		for (uint32 g = 0; g < codec->num_audio_groups; g++) {
+			hda_audio_group* audioGroup = codec->audio_groups[g];
+			corb_t verb = MAKE_VERB(codec->addr, audioGroup->widget.node_id,
+				VID_SET_POWER_STATE, 0);
+			hda_send_verbs(codec, &verb, NULL, 1);
+			snooze(1000);
+
+			for (uint32 w = 0; w < audioGroup->widget_count; w++) {
+				hda_widget& widget = audioGroup->widgets[w];
+				if (widget.type == WT_PIN_COMPLEX) {
+					corb_t pinVerb = MAKE_VERB(codec->addr, widget.node_id,
+						VID_SET_POWER_STATE, 0);
+					hda_send_verbs(codec, &pinVerb, NULL, 1);
+				}
+			}
+		}
+
+		if (hda_cs8409_is_apple(codec))
+			hda_cs8409_init(codec);
+	}
+}
+
+
+static void
+hda_ops_restart_streams(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	hda_codec* codec = controller->active_codec;
+	for (uint32 index = 0; index < HDA_MAX_STREAMS; index++) {
+		if (!controller->was_running[index])
+			continue;
+		hda_stream* stream = controller->streams[index];
+		if (stream == NULL || stream->physical_buffer_descriptors == 0
+			|| stream->num_buffers == 0) {
+			controller->was_running[index] = false;
+			continue;
+		}
+
+		stream->Write16(HDAC_STREAM_FORMAT, stream->hw_format);
+		stream->Write32(HDAC_STREAM_BUFFERS_BASE_LOWER,
+			(uint32)stream->physical_buffer_descriptors);
+		if (controller->is_64_bit) {
+			stream->Write32(HDAC_STREAM_BUFFERS_BASE_UPPER,
+				(uint32)((uint64)stream->physical_buffer_descriptors >> 32));
+		}
+		stream->Write16(HDAC_STREAM_LAST_VALID, stream->num_buffers - 1);
+		stream->Write32(HDAC_STREAM_BUFFER_SIZE,
+			stream->buffer_size * stream->num_buffers);
+		stream->Write8(HDAC_STREAM_CONTROL2,
+			stream->id << CONTROL2_STREAM_SHIFT);
+		controller->Write32(HDAC_DMA_POSITION_BASE_LOWER,
+			controller->Read32(HDAC_DMA_POSITION_BASE_LOWER)
+			| DMA_POSITION_ENABLED);
+
+		if (codec != NULL) {
+			for (uint32 i = 0; i < stream->num_io_widgets; i++) {
+				corb_t verbs[2] = {
+					MAKE_VERB(codec->addr, stream->io_widgets[i],
+						VID_SET_CONVERTER_FORMAT, stream->hw_format),
+					MAKE_VERB(codec->addr, stream->io_widgets[i],
+						VID_SET_CONVERTER_STREAM_CHANNEL, stream->id << 4),
+				};
+				hda_send_verbs(codec, verbs, NULL, 2);
+
+				for (uint32 g = 0; g < codec->num_audio_groups; g++) {
+					hda_widget* widget = hda_audio_group_get_widget(
+						codec->audio_groups[g], stream->io_widgets[i]);
+					if (widget != NULL
+						&& (widget->capabilities.audio & AUDIO_CAP_DIGITAL) != 0) {
+						corb_t digVerb = MAKE_VERB(codec->addr,
+							stream->io_widgets[i],
+							VID_SET_DIGITAL_CONVERTER_CONTROL1,
+							DIGITAL_CONVERTER_ENABLE);
+						hda_send_verbs(codec, &digVerb, NULL, 1);
+						break;
+					}
+				}
+			}
+
+			if (hda_cs8409_is_apple(codec)) {
+				for (uint32 g = 0; g < codec->num_audio_groups; g++) {
+					if (codec->audio_groups[g]->playback_stream == stream)
+						hda_cs8409_playback_start(codec->audio_groups[g]);
+				}
+			}
+		}
+
+		if (hda_stream_start(controller, stream) == B_OK)
+			controller->was_running[index] = false;
+	}
+}
+
+
+static void
+hda_ops_finish_resume(void* cookie)
+{
+	hda_controller* controller = static_cast<hda_controller*>(cookie);
+	MutexLocker locker(controller->suspend_lock);
+	controller->suspended = false;
+	atomic_set(&controller->suspended_atomic, 0);
+}
+
+
+static HdaSuspendOps
+make_hda_suspend_ops(hda_controller* controller)
+{
+	HdaSuspendOps ops = {
+		controller,
+		hda_ops_has_hw,
+		hda_ops_begin_suspend,
+		hda_ops_stop_streams_and_codecs,
+		hda_ops_quiesce_controller,
+		hda_ops_commit_suspend,
+		hda_ops_begin_resume,
+		hda_ops_restore_pci_and_reset,
+		hda_ops_program_corb_rirb,
+		hda_ops_restore_codecs,
+		hda_ops_restart_streams,
+		hda_ops_finish_resume
+	};
+	return ops;
+}
+
+
+status_t
+hda_hw_suspend(hda_controller* controller, int32 /*state*/)
+{
+	if (controller == NULL)
+		return B_OK;
+	HdaSuspendOps ops = make_hda_suspend_ops(controller);
+	return hda_suspend_sequence(&ops);
+}
+
+
+status_t
+hda_hw_resume(hda_controller* controller)
+{
+	if (controller == NULL)
+		return B_OK;
+	HdaSuspendOps ops = make_hda_suspend_ops(controller);
+	return hda_resume_sequence(&ops);
 }
 
 
@@ -1631,6 +1965,10 @@ hda_hw_uninit(hda_controller* controller)
 {
 	if (controller == NULL)
 		return;
+
+	mutex_lock(&controller->suspend_lock);
+	controller->hw_initialized = false;
+	mutex_unlock(&controller->suspend_lock);
 
 	// Stop all audio streams
 	hda_hw_stop(controller);
@@ -1660,6 +1998,8 @@ hda_hw_uninit(hda_controller* controller)
 	if (controller->corb_rirb_pos_area >= 0) {
 		delete_area(controller->corb_rirb_pos_area);
 		controller->corb_rirb_pos_area = B_ERROR;
+		controller->corb_rirb_pos_phys = 0;
+		controller->corb_rirb_pos_size = 0;
 		controller->corb = NULL;
 		controller->rirb = NULL;
 		controller->stream_positions = NULL;
