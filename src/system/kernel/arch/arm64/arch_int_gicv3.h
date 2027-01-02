@@ -19,6 +19,7 @@ public:
 
 	void EnableInterrupt(int32 irq) override;
 	void DisableInterrupt(int32 irq) override;
+	void SetEdgeTriggered(int32 irq, bool edge) override;
 	void HandleInterrupt() override;
 	void SendMulticastIci(CPUSet& cpuSet) override;
 	void SendUnicastIci(int32 target_cpu) override;

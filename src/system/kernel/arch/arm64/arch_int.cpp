@@ -60,6 +60,26 @@ arch_int_disable_io_interrupt(int32 irq)
 }
 
 
+/*!	The interrupt has to be disabled. SPIs are active high or triggered by a
+	rising edge, there is no other polarity to choose.
+*/
+void
+arch_int_configure_io_interrupt(int32 irq, interrupt_trigger_mode mode,
+	interrupt_trigger_polarity polarity)
+{
+	static spinlock sLock = B_SPINLOCK_INITIALIZER;
+
+	// SGIs and PPIs belong to the CPUs
+	InterruptController* ic = InterruptController::Get();
+	if (ic == NULL || irq < 32)
+		return;
+
+	// the mode of 16 interrupts is in the same register
+	InterruptsSpinLocker locker(sLock);
+	ic->SetEdgeTriggered(irq, mode == B_EDGE_TRIGGERED);
+}
+
+
 int32
 arch_int_assign_to_cpu(int32 irq, int32 cpu)
 {

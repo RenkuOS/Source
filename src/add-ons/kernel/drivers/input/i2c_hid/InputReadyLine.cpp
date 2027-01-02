@@ -470,7 +470,7 @@ InputReadyLine::_InitInterrupt(acpi_module_info* acpi, acpi_handle device)
 		fLevelTriggered ? "level" : "edge", fIrq);
 	return B_OK;
 #else
-	// arch_int_configure_io_interrupt() is only implemented on x86.
+	// Only x86 can program the polarity that _CRS describes.
 	TRACE_ALWAYS("IRQ %" B_PRId32 " as input ready line is not supported on "
 		"this architecture\n", irq.irq);
 	return B_NOT_SUPPORTED;
