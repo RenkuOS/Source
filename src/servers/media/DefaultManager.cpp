@@ -326,8 +326,9 @@ DefaultManager::Set(media_node_id node_id, const char *input_name,
 			fAudioOutPluggedIn = -1;
 			fAudioOutBefore = -1;
 			fPhysicalAudioOutInputID = input_id;
-			strcpy(fPhysicalAudioOutInputName,
-				input_name ? input_name : "<null>");
+			strlcpy(fPhysicalAudioOutInputName,
+				input_name ? input_name : "<null>",
+				sizeof(fPhysicalAudioOutInputName));
 
 			fMixerConnected = false;
 			Rescan();
