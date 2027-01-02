@@ -28,8 +28,9 @@ struct xhci_endpoint;
 class XHCIRootHub;
 
 
-/* The endpoint ring needs space for 2 TRBs per transfer
- * (one for the link TRB, and one for the Event Data TRB). */
+/* The endpoint ring needs space for 2 TRBs per transfer (one for the Link TRB,
+ * or the TRB of the transfer if it has only one, and one for the Event Data
+ * TRB). */
 #define XHCI_ENDPOINT_RING_SIZE	(XHCI_MAX_TRANSFERS * 2)
 // Some controllers (e.g. the VIA VL805 on the Raspberry Pi 4) prefetch and
 // cache TRBs past the end of a ring or TD, including past Link TRBs. For
@@ -73,6 +74,8 @@ struct xhci_endpoint {
 		// while "lock" is dropped. Taken before "lock".
 	bool			resyncing;
 		// guarded by lock: new TDs are linked, but not started
+	bool			ring_emptied;
+		// guarded by lock: new TDs are not linked either, see _ResetRing()
 
 	xhci_device*	device;
 	uint8			id;
@@ -191,6 +194,7 @@ private:
 									xhci_endpoint* endpoint);
 			void				_RecoverHaltedEndpoint(xhci_endpoint* ep,
 									xhci_td* td);
+			status_t			_ResetRing(xhci_endpoint* endpoint);
 			status_t			_SetEndpointDequeue(xhci_endpoint* endpoint,
 									phys_addr_t dequeue);
 

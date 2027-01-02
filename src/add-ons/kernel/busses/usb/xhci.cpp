@@ -1717,6 +1717,9 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	// Note that we *do not* unset the CHAIN bit in this TRB, thus including
 	// the Link TRB in this TD formally, which is required when using the
 	// ENT bit. (XHCI 1.2 § 4.12.3 p250.)
+	//
+	// If _LinkDescriptorForPipe() puts this TRB on the ring itself, the Event
+	// Data TRB comes right after it, and the same applies to that.
 	td->trbs[td->trb_used - 1].flags |= TRB_3_ENT_BIT;
 
 	if (!directionIn && !transfer->IsPhysical()) {
@@ -1765,9 +1768,15 @@ take_transfers(xhci_endpoint* endpoint, Transfer** transfers, int32& count)
 static void
 clear_ring(xhci_endpoint* endpoint)
 {
+	// The cycle bits first, in case the endpoint is not really stopped yet.
+	for (uint32 i = 0; i < XHCI_ENDPOINT_RING_SIZE; i++)
+		endpoint->trbs[i].flags = 0;
+	xhci_dma_write_barrier();
+
 	memset(endpoint->trbs, 0, sizeof(xhci_trb) * XHCI_ENDPOINT_RING_SIZE);
 	endpoint->used = 0;
 	endpoint->next = 0;
+	endpoint->ring_emptied = false;
 }
 
 
@@ -1800,9 +1809,7 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 	// cause deadlocks, so we instead store them in a pointer array. We need
 	// to do this separately from freeing the TDs, for in the case we fail
 	// to stop the endpoint, we cancel the transfers but do not free the TDs.
-	// Twice as many as fit on the ring: it is emptied, and may be filled again
-	// before the dequeue pointer is set.
-	Transfer* transfers[XHCI_MAX_TRANSFERS * 2];
+	Transfer* transfers[XHCI_MAX_TRANSFERS];
 	int32 transfersCount = 0;
 	take_transfers(endpoint, transfers, transfersCount);
 
@@ -1823,28 +1830,21 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 		TRACE_ERROR("cancel queued transfers: halted endpoint, reset!\n");
 		status = ResetEndpoint(false, endpoint);
 	}
+	const bool stopped = status == B_OK;
+	if (stopped) {
+		// Set dequeue pointer location to the beginning of the ring. The event
+		// thread takes the endpoint's lock for each transfer event, and could
+		// not get to the completion of the command if we held it here.
+		_ResetRing(endpoint);
+	}
 	endpointLocker.Lock();
 
 	// Remove all TDs from the endpoint.
 	DoublyLinkedList<xhci_td> tdList;
 	tdList.TakeFrom(&endpoint->td_list);
 
-	if (status == B_OK) {
+	if (stopped) {
 		clear_ring(endpoint);
-
-		// Set dequeue pointer location to the beginning of the ring. The event
-		// thread takes the endpoint's lock for each transfer event, and could
-		// not get to the completion of the command if we held it here.
-		endpointLocker.Unlock();
-		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr);
-		endpointLocker.Lock();
-		if (status != B_OK) {
-			// The dequeue pointer may still be in one of the TDs freed below,
-			// so what was linked in the meantime cannot be started.
-			take_transfers(endpoint, transfers, transfersCount);
-			tdList.TakeFrom(&endpoint->td_list);
-			clear_ring(endpoint);
-		}
 
 		// We don't need to do anything else to restart the ring, as it will resume
 		// operation as normal upon the next doorbell. (XHCI 1.2 § 4.6.9 p136.)
@@ -1887,8 +1887,8 @@ XHCI::CancelQueuedTransfers(Pipe *pipe, bool force)
 
 	xhci_td* td;
 	while ((td = tdList.RemoveHead()) != NULL) {
-		// A TD linked while the endpoint was being stopped still has its
-		// transfer (it isn't in transfers[]). Nothing else will finish it once
+		// A TD linked since the cancel started still has its transfer
+		// (it isn't in transfers[]). Nothing else will finish it once
 		// its TD is gone, so cancel it like the others.
 		if (td->transfer != NULL) {
 			if (!force)
@@ -2859,6 +2859,11 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 	endpoint->used++;
 	endpoint->td_list.Add(descriptor);
 
+	if (endpoint->ring_emptied) {
+		// It will be cancelled with the others, see _ResetRing().
+		return B_OK;
+	}
+
 	uint32 link = endpoint->next, eventdata = link + 1, next = eventdata + 1;
 	if (eventdata == XHCI_ENDPOINT_RING_SIZE || next == XHCI_ENDPOINT_RING_SIZE) {
 		// If it's "next" not "eventdata" that got us here, we will be leaving
@@ -2869,7 +2874,9 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 
 	TRACE("link descriptor for pipe: link %d, next %d\n", link, next);
 
-	// Add a Link TRB to the end of the descriptor.
+	// Add a Link TRB to the end of the descriptor. The controller does not
+	// follow it if the only TRB is put on the ring below, but its address is
+	// also used by _RecoverHaltedEndpoint() and _UnlinkDescriptorForPipe().
 	phys_addr_t addr = endpoint->trb_addr + (eventdata * sizeof(xhci_trb));
 	descriptor->trbs[descriptor->trb_used].address = addr;
 	descriptor->trbs[descriptor->trb_used].status = TRB_2_IRQ(0);
@@ -2893,13 +2900,29 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 	}
 #endif
 
-	// Link the descriptor.
-	endpoint->trbs[link].address =
-		B_HOST_TO_LENDIAN_INT64(descriptor->trb_addr);
-	endpoint->trbs[link].status =
-		B_HOST_TO_LENDIAN_INT32(TRB_2_IRQ(0));
-	endpoint->trbs[link].flags =
-		B_HOST_TO_LENDIAN_INT32(TRB_3_TYPE(TRB_TYPE_LINK));
+	// Not for controllers known to use or report stale TRBs: those on the
+	// ring are rewritten for one transfer after another.
+	if (descriptor->trb_used == 1 && eventdata == link + 1
+		&& !fBayTrail && fTrbPad == 0
+		&& TRB_3_TYPE_GET(B_LENDIAN_TO_HOST_INT32(descriptor->trbs[0].flags))
+			== TRB_TYPE_NORMAL) {
+		// Put the only TRB of the descriptor on the ring itself. Following a
+		// Link TRB to it and another one back costs the controller extra
+		// fetches. They limited a gigabit network adapter to about a third of
+		// its speed on a controller behind a Thunderbolt chip.
+		endpoint->trbs[link].address = descriptor->trbs[0].address;
+		endpoint->trbs[link].status = descriptor->trbs[0].status;
+		endpoint->trbs[link].flags = descriptor->trbs[0].flags
+			& ~B_HOST_TO_LENDIAN_INT32(TRB_3_CYCLE_BIT);
+	} else {
+		// Link the descriptor.
+		endpoint->trbs[link].address =
+			B_HOST_TO_LENDIAN_INT64(descriptor->trb_addr);
+		endpoint->trbs[link].status =
+			B_HOST_TO_LENDIAN_INT32(TRB_2_IRQ(0));
+		endpoint->trbs[link].flags =
+			B_HOST_TO_LENDIAN_INT32(TRB_3_TYPE(TRB_TYPE_LINK));
+	}
 
 	// Set up the Event Data TRB (XHCI 1.2 § 4.11.5.2 p230.)
 	//
@@ -2965,6 +2988,42 @@ XHCI::_UnlinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 
 	endpoint->td_list.Remove(descriptor);
 	endpoint->used--;
+
+	// Clear the TRBs of a bulk or interrupt transfer. The cycle bits on the
+	// ring are always 1, so a controller that reads ahead while the next
+	// transfer is linked here could otherwise use an old TRB after a new one.
+	// The TRBs of isochronous transfers must stay, as their last packet can
+	// complete them before the controller gets to the Event Data TRB. So must
+	// those of a transfer with a data buffer error: the endpoint may not halt,
+	// and the controller then still has to get past the Event Data TRB.
+	//
+	// Those of a stopped transfer are cleared as well: its buffer goes back to
+	// the driver now, so the controller must not continue it. If the ring is not
+	// reset after the stop (the command failed), later transfers wait for the
+	// next cancel instead.
+	const phys_addr_t eventAddress = B_LENDIAN_TO_HOST_INT64(
+		descriptor->trbs[descriptor->trb_used].address);
+	const uint32 eventdata = (eventAddress - endpoint->trb_addr)
+		/ sizeof(xhci_trb);
+	if (!fBayTrail && fTrbPad == 0 && eventdata < XHCI_ENDPOINT_RING_SIZE
+		&& TRB_3_TYPE_GET(B_LENDIAN_TO_HOST_INT32(descriptor->trbs[0].flags))
+			== TRB_TYPE_NORMAL
+		&& descriptor->trb_completion_code != COMP_DATA_BUFFER) {
+		if (eventdata > 0) {
+			endpoint->trbs[eventdata - 1].flags = 0;
+		} else {
+			// The ring wrapped after the Link TRB. That is in the last slot, or
+			// in the one before if the last was left unused.
+			const uint32 last = XHCI_ENDPOINT_RING_SIZE - 1;
+			endpoint->trbs[last].flags = 0;
+			if (TRB_3_TYPE_GET(B_LENDIAN_TO_HOST_INT32(
+					endpoint->trbs[last - 1].flags)) == TRB_TYPE_LINK) {
+				endpoint->trbs[last - 1].flags = 0;
+			}
+		}
+		endpoint->trbs[eventdata].flags = 0;
+	}
+
 	return B_OK;
 }
 
@@ -3540,6 +3599,11 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		return;
 	}
 
+	if (endpoint->ring_emptied) {
+		// For a TD that is being cancelled, see _ResetRing().
+		return;
+	}
+
 	TRACE("HandleTransferComplete: ed %" B_PRIu32 ", status %" B_PRId32 "\n",
 		  (flags & TRB_3_EVENT_DATA_BIT), trb->status);
 
@@ -3599,9 +3663,17 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		// The "source" address points to a TRB on the ring.
 		// See if we can figure out what it really corresponds to.
 		const int64 offset = (source - endpoint->trb_addr) / sizeof(xhci_trb);
-		const int32 type = TRB_3_TYPE_GET(endpoint->trbs[offset].flags);
-		if (type == TRB_TYPE_EVENT_DATA || type == TRB_TYPE_LINK)
+		const int32 type = TRB_3_TYPE_GET(
+			B_LENDIAN_TO_HOST_INT32(endpoint->trbs[offset].flags));
+		if (type == TRB_TYPE_EVENT_DATA || type == TRB_TYPE_LINK) {
 			source = B_LENDIAN_TO_HOST_INT64(endpoint->trbs[offset].address);
+		} else if (type == TRB_TYPE_NORMAL) {
+			// The only TRB of a descriptor, put here by
+			// _LinkDescriptorForPipe(). Its address is that of the data; the
+			// Event Data TRB after it tells which descriptor it is.
+			source = B_LENDIAN_TO_HOST_INT64(
+				endpoint->trbs[offset + 1].address);
+		}
 	}
 
 	for (xhci_td *td = endpoint->td_list.Head(); td != NULL; td = endpoint->td_list.GetNext(td)) {
@@ -3667,10 +3739,10 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 				_NoteTransferResult(endpoint, eventCompletionCode == COMP_SUCCESS
 					|| eventCompletionCode == COMP_SHORT_PACKET);
 			}
+			td->trb_completion_code = completionCode;
 			_UnlinkDescriptorForPipe(td, endpoint);
 			endpointLocker.Unlock();
 
-			td->trb_completion_code = completionCode;
 			td->td_transferred = transferred;
 			td->trb_left = remainder;
 
@@ -3972,7 +4044,8 @@ XHCI::ProcessRecoveryRequests()
 			if (endpoint == NULL)
 				break;
 
-			// as many as in CancelQueuedTransfers()
+			// Twice as many as fit on the ring: the TDs of those taken first
+			// may finish, and the ring be filled again, before the stop fails.
 			Transfer* transfers[XHCI_MAX_TRANSFERS * 2];
 			int32 transfersCount = 0;
 			DoublyLinkedList<xhci_td> freedTDs;
@@ -3996,8 +4069,8 @@ XHCI::ProcessRecoveryRequests()
 				delete transfers[i];
 			}
 
-			// TDs linked while RecoverEndpoint() was stopping the endpoint
-			// still have their transfers; cancel those as well.
+			// TDs linked since RecoverEndpoint() started still have their
+			// transfers; cancel those as well.
 			xhci_td* td;
 			while ((td = freedTDs.RemoveHead()) != NULL) {
 				if (td->transfer != NULL) {
@@ -4016,11 +4089,11 @@ XHCI::ProcessRecoveryRequests()
 	caller, and failures of the dequeue command are reported.
 
 	\param transfers Receives the transfers queued when recovery started, and
-		those linked since then if a command fails; it must have room for
-		XHCI_MAX_TRANSFERS * 2.
+		those linked since then if the endpoint cannot be stopped; it must
+		have room for XHCI_MAX_TRANSFERS * 2.
 	\param freedTDs Receives the TDs taken off the endpoint, for the caller
-		to free. Those linked while the endpoint was being stopped still
-		have their transfers, which the caller must cancel.
+		to free. Those linked since recovery started still have their
+		transfers, which the caller must cancel.
 */
 status_t
 XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
@@ -4046,24 +4119,17 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 		status = StopEndpoint(false, endpoint);
 	if (status == B_DEV_STALLED)
 		status = ResetEndpoint(false, endpoint);
+	const bool stopped = status == B_OK;
+	if (stopped)
+		status = _ResetRing(endpoint);
 
 	endpointLocker.Lock();
 
 	freedTDs.TakeFrom(&endpoint->td_list);
 
-	if (status == B_OK) {
+	if (stopped)
 		clear_ring(endpoint);
-
-		endpointLocker.Unlock();
-		status = _SetEndpointDequeue(endpoint, endpoint->trb_addr);
-		endpointLocker.Lock();
-		if (status != B_OK) {
-			// as in CancelQueuedTransfers()
-			take_transfers(endpoint, transfers, *transfersCount);
-			freedTDs.TakeFrom(&endpoint->td_list);
-			clear_ring(endpoint);
-		}
-	} else {
+	else {
 		// Hardware may still reference these TDs; keep them.
 		endpoint->td_list.TakeFrom(&freedTDs);
 		// Those linked meanwhile still have their transfers. Nothing would
@@ -4073,8 +4139,6 @@ XHCI::RecoverEndpoint(xhci_endpoint* endpoint, Transfer** transfers,
 
 	// After a failure the caller quarantines the endpoint.
 	endpoint->resyncing = false;
-	if (status == B_OK && !endpoint->td_list.IsEmpty())
-		Ring(endpoint->device->slot, endpoint->id + 1);
 
 	return status;
 }
@@ -4332,7 +4396,8 @@ XHCI::_MayRecoverHaltedEndpoint(xhci_endpoint* endpoint)
 
 	The ring is not cleared. The dequeue pointer is moved past the halted TD
 	\a td, to where the next TD is (or will be) linked: after the reset it
-	still points into the halted TD, whose TRBs are freed after this returns.
+	still points into the halted TD, whose TRBs are freed after this returns, or
+	to its TRB on the ring, which is normally cleared already.
 */
 void
 XHCI::_RecoverHaltedEndpoint(xhci_endpoint* endpoint, xhci_td* td)
@@ -4430,6 +4495,29 @@ XHCI::_SetEndpointDequeue(xhci_endpoint* endpoint, phys_addr_t dequeue)
 			strerror(status));
 	}
 	return status;
+}
+
+
+/*!	Empties the ring of an endpoint that has just been stopped or reset, and
+	moves the dequeue pointer to its start. The caller must have set
+	"resyncing", and must not hold the endpoint's lock. When this returns, it
+	must take all TDs from the list and call clear_ring() with the lock held.
+
+	The endpoint may only really stop during the command (see
+	_SetEndpointDequeue()), and QEMU starts a stopped endpoint again when the
+	device has data. So there must be nothing on the ring that it could run,
+	and an event may still come for what was there before. Until clear_ring()
+	is called, new TDs are only put in the list, and events are ignored.
+*/
+status_t
+XHCI::_ResetRing(xhci_endpoint* endpoint)
+{
+	MutexLocker endpointLocker(endpoint->lock);
+	clear_ring(endpoint);
+	endpoint->ring_emptied = true;
+	endpointLocker.Unlock();
+
+	return _SetEndpointDequeue(endpoint, endpoint->trb_addr);
 }
 
 
