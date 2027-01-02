@@ -16,8 +16,8 @@
 struct DepotMagazine;
 
 typedef struct object_depot {
-	rw_lock					outer_lock;
 	spinlock				inner_lock;
+								// protects the queues and their counts
 	slab_queue				full;
 	slab_queue				empty;
 	size_t					full_count;
@@ -25,6 +25,8 @@ typedef struct object_depot {
 	size_t					max_count;
 	size_t					magazine_capacity;
 	struct depot_cpu_store*	stores;
+								// one per CPU, in stores_buffer
+	void*					stores_buffer;
 	void*					cookie;
 
 	void (*return_object)(struct object_depot* depot, void* cookie,
