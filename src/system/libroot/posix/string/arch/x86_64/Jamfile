@@ -11,8 +11,12 @@ for architectureObject in [ MultiArchSubDirSetup x86_64 ] {
 		UsePrivateSystemHeaders ;
 
 		MergeObject <$(architecture)>posix_string_arch_$(TARGET_ARCH).o :
+			memcmp.cpp
 			memcpy.cpp
+			memmove.cpp
 			memset.cpp
+			strcmp.cpp
+			strlen.cpp
 			;
 	}
 }

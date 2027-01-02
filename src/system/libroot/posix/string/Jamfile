@@ -17,7 +17,8 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 		local architecture = $(TARGET_PACKAGING_ARCH) ;
 
 		# arm64 has its own memcmp, strcmp, strncmp, strrchr and rindex in
-		# posix/string/arch/arm64.
+		# posix/string/arch/arm64, and x86_64 has its own memcmp, strcmp and
+		# strncmp in posix/string/arch/x86_64.
 		local memcmpSource = memcmp.c ;
 		local strcmpSource = strcmp.c ;
 		local strncmpSource = strncmp.c ;
@@ -27,6 +28,10 @@ for architectureObject in [ MultiArchSubDirSetup ] {
 			strcmpSource = ;
 			strncmpSource = ;
 			strrchrSource = ;
+		} else if $(TARGET_ARCH) = x86_64 {
+			memcmpSource = ;
+			strcmpSource = ;
+			strncmpSource = ;
 		}
 
 		MergeObject <$(architecture)>posix_string.o :
