@@ -1240,6 +1240,26 @@ Painter::FillRectNoClipping(const clipping_rect& r, const rgb_color& c) const
 }
 
 
+/*!	Returns the round rect from \a a to \a b. If the radii don't fit, both get
+	smaller by the same factor: the corners keep their shape, and meet in the
+	middle of the side. Radii that are not positive numbers give square corners.
+*/
+static agg::rounded_rect
+round_rect_path(const BPoint& a, const BPoint& b, float xRadius, float yRadius)
+{
+	// the steps of an arc become too small with larger ones, it never ends
+	const float kMaxRadius = 1e7;
+
+	agg::rounded_rect rect;
+	rect.rect(a.x, a.y, b.x, b.y);
+	// the comparison is false for NaN
+	rect.radius(xRadius > 0 ? min_c(xRadius, kMaxRadius) : 0,
+		yRadius > 0 ? min_c(yRadius, kMaxRadius) : 0);
+	rect.normalize_radius();
+	return rect;
+}
+
+
 // StrokeRoundRect
 BRect
 Painter::StrokeRoundRect(const BRect& r, float xRadius, float yRadius) const
@@ -1252,10 +1272,11 @@ Painter::StrokeRoundRect(const BRect& r, float xRadius, float yRadius) const
 	_Align(&lt, centerOffset);
 	_Align(&rb, centerOffset);
 
-	agg::rounded_rect rect;
-	rect.rect(lt.x, lt.y, rb.x, rb.y);
-	rect.radius(xRadius, yRadius);
+	// there is no room for corners, and AGG doesn't stroke such a path
+	if (lt.x == rb.x || lt.y == rb.y)
+		return StrokeRect(r);
 
+	agg::rounded_rect rect = round_rect_path(lt, rb, xRadius, yRadius);
 	return _StrokePath(rect);
 }
 
@@ -1273,10 +1294,11 @@ Painter::StrokeRoundRect(const BRect& r, float xRadius, float yRadius,
 	_Align(&lt, centerOffset);
 	_Align(&rb, centerOffset);
 
-	agg::rounded_rect rect;
-	rect.rect(lt.x, lt.y, rb.x, rb.y);
-	rect.radius(xRadius, yRadius);
+	// there is no room for corners, and AGG doesn't stroke such a path
+	if (lt.x == rb.x || lt.y == rb.y)
+		return StrokeRect(r, gradient);
 
+	agg::rounded_rect rect = round_rect_path(lt, rb, xRadius, yRadius);
 	return _StrokePath(rect, gradient);
 }
 
@@ -1298,10 +1320,7 @@ Painter::FillRoundRect(const BRect& r, float xRadius, float yRadius) const
 	rb.x += 1.0;
 	rb.y += 1.0;
 
-	agg::rounded_rect rect;
-	rect.rect(lt.x, lt.y, rb.x, rb.y);
-	rect.radius(xRadius, yRadius);
-
+	agg::rounded_rect rect = round_rect_path(lt, rb, xRadius, yRadius);
 	return _FillPath(rect);
 }
 
@@ -1324,10 +1343,7 @@ Painter::FillRoundRect(const BRect& r, float xRadius, float yRadius,
 	rb.x += 1.0;
 	rb.y += 1.0;
 
-	agg::rounded_rect rect;
-	rect.rect(lt.x, lt.y, rb.x, rb.y);
-	rect.radius(xRadius, yRadius);
-
+	agg::rounded_rect rect = round_rect_path(lt, rb, xRadius, yRadius);
 	return _FillPath(rect, gradient);
 }
 
