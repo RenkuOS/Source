@@ -78,3 +78,8 @@ load_symbols true
 	# off the time it used. Threads that mostly wait for I/O then preempt busy
 	# threads of a lower priority when they wake up. Defaults to true (the
 	# penalty is applied).
+
+#ps2_polling true
+	# Poll for keyboard bytes if IRQ1 is missing. Enabled by default on
+	# Google Terra. Set false to disable it. Polling wakes the CPU every
+	# millisecond. Give IRQ12 one tick to pick up a mouse byte.

@@ -11,7 +11,10 @@
 /*! PS/2 bus manager */
 
 
+#include <driver_settings.h>
+#include <drivers/smbios.h>
 #include <string.h>
+#include <util/AutoLock.h>
 
 #include "ps2_common.h"
 #include "ps2_service.h"
@@ -31,9 +34,28 @@
 isa_module_info *gIsa = NULL;
 bool gActiveMultiplexingEnabled = false;
 bool gSetupComplete = false;
+// Set once before starting the service thread or enabling either interrupt.
+bool gPS2Polling = false;
 mutex gControllerLock;
+spinlock gPS2Lock = B_SPINLOCK_INITIALIZER;
 
-static int32 sIgnoreInterrupts = 0;
+static bool sIgnoreInterrupts = false;
+static bool sAuxPending = false;
+	// Protected by gPS2Lock. An IRQ or a command poll can drain it first.
+static timer sKeyboardTimer;
+static bool sKeyboardTimerInstalled = false;
+
+
+static void
+ps2_ignore_interrupts(bool ignore)
+{
+	// The caller owns gControllerLock. Taking the receive lock also waits for
+	// a handler which passed the old ignore flag on another CPU to finish.
+	// Release the spinlock before controller waits, which may sleep.
+	InterruptsSpinLocker locker(gPS2Lock);
+	sIgnoreInterrupts = ignore;
+	sAuxPending = false;
+}
 
 
 uint8
@@ -103,7 +125,7 @@ ps2_flush(void)
 	int i;
 
 	mutex_lock(&gControllerLock);
-	atomic_add(&sIgnoreInterrupts, 1);
+	ps2_ignore_interrupts(true);
 
 	for (i = 0; i < 64; i++) {
 		uint8 ctrl;
@@ -116,7 +138,7 @@ ps2_flush(void)
 		snooze(100);
 	}
 
-	atomic_add(&sIgnoreInterrupts, -1);
+	ps2_ignore_interrupts(false);
 	mutex_unlock(&gControllerLock);
 }
 
@@ -215,7 +237,7 @@ ps2_setup_active_multiplexing(bool *enabled)
 	// The flow is similar to a ps2_command, but we need to check this specific bit in the middle
 	// of the operation (before reading the data byte).
 	mutex_lock(&gControllerLock);
-	atomic_add(&sIgnoreInterrupts, 1);
+	ps2_ignore_interrupts(true);
 
 	res = ps2_wait_write();
 	if (res != B_OK) {
@@ -252,13 +274,13 @@ ps2_setup_active_multiplexing(bool *enabled)
 		goto no_support_unlock;
 	}
 
-	atomic_add(&sIgnoreInterrupts, -1);
+	ps2_ignore_interrupts(false);
 	mutex_unlock(&gControllerLock);
 	*enabled = true;
 	goto done;
 
 no_support_unlock:
-	atomic_add(&sIgnoreInterrupts, -1);
+	ps2_ignore_interrupts(false);
 	mutex_unlock(&gControllerLock);
 no_support:
 	TRACE("ps2: active multiplexing not supported\n");
@@ -292,7 +314,7 @@ ps2_command(uint8 cmd, const uint8 *out, int outCount, uint8 *in, int inCount)
 	int i;
 
 	mutex_lock(&gControllerLock);
-	atomic_add(&sIgnoreInterrupts, 1);
+	ps2_ignore_interrupts(true);
 
 #ifdef TRACE_PS2_COMMON
 	TRACE("ps2: ps2_command cmd 0x%02x, out %d, in %d\n", cmd, outCount, inCount);
@@ -326,7 +348,7 @@ ps2_command(uint8 cmd, const uint8 *out, int outCount, uint8 *in, int inCount)
 	TRACE("ps2: ps2_command result 0x%08" B_PRIx32 "\n", res);
 #endif
 
-	atomic_add(&sIgnoreInterrupts, -1);
+	ps2_ignore_interrupts(false);
 	mutex_unlock(&gControllerLock);
 
 	return res;
@@ -337,8 +359,11 @@ ps2_command(uint8 cmd, const uint8 *out, int outCount, uint8 *in, int inCount)
 
 
 static int32
-ps2_interrupt(void* cookie)
+ps2_receive_byte(bool deferAux)
 {
+	// IRQ1, IRQ12 and timer callbacks share both the status/data read and
+	// dispatch. Device history and packet producers must not overlap.
+	InterruptsSpinLocker locker(gPS2Lock);
 	uint8 ctrl;
 	uint8 data;
 	bool error;
@@ -346,17 +371,27 @@ ps2_interrupt(void* cookie)
 
 	ctrl = ps2_read_ctrl();
 	if (!(ctrl & PS2_STATUS_OUTPUT_BUFFER_FULL)) {
+		sAuxPending = false;
 		TRACE("ps2: ps2_interrupt unhandled, OBF bit unset, ctrl 0x%02x (%s)\n",
 				ctrl, (ctrl & PS2_STATUS_AUX_DATA) ? "aux" : "keyb");
 		return B_UNHANDLED_INTERRUPT;
 	}
 
-	if (atomic_get(&sIgnoreInterrupts)) {
+	if (sIgnoreInterrupts) {
 		TRACE("ps2: ps2_interrupt ignoring, ctrl 0x%02x (%s)\n", ctrl,
 			(ctrl & PS2_STATUS_AUX_DATA) ? "aux" : "keyb");
 		return B_HANDLED_INTERRUPT;
 	}
 
+	// The keyboard and mouse share one output buffer. Even a byte for
+	// a closed keyboard has to come out. Give IRQ12 one tick to take an
+	// AUX byte, then handle it here if the interrupt never arrived.
+	if (deferAux && (ctrl & PS2_STATUS_AUX_DATA) != 0 && !sAuxPending) {
+		sAuxPending = true;
+		return B_HANDLED_INTERRUPT;
+	}
+
+	sAuxPending = false;
 	data = ps2_read_data();
 
 	if ((ctrl & PS2_STATUS_AUX_DATA) != 0) {
@@ -390,7 +425,71 @@ ps2_interrupt(void* cookie)
 }
 
 
+static int32
+ps2_interrupt(void*)
+{
+	return ps2_receive_byte(false);
+}
+
+
+int32
+ps2_command_timer(timer*)
+{
+	// Poll one byte per tick in interrupt context. An empty controller
+	// means an unclaimed PS/2 IRQ, but the timer interrupt was handled.
+	int32 result = ps2_receive_byte(false);
+	return result == B_UNHANDLED_INTERRUPT ? B_HANDLED_INTERRUPT : result;
+}
+
+
 //	#pragma mark - driver interface
+
+
+static int32
+ps2_keyboard_timer(timer*)
+{
+	// The Terra can leave keyboard bytes in OBF without delivering IRQ1.
+	int32 result = ps2_receive_byte(true);
+	return result == B_UNHANDLED_INTERRUPT ? B_HANDLED_INTERRUPT : result;
+}
+
+
+static void
+ps2_stop_keyboard_timer()
+{
+	if (sKeyboardTimerInstalled) {
+		// Do not hold gPS2Lock: cancel_timer waits for a running callback.
+		cancel_timer(&sKeyboardTimer);
+		sKeyboardTimerInstalled = false;
+	}
+}
+
+
+static bool
+ps2_should_poll()
+{
+	// Terra can miss IRQ1 during discovery as well as normal input. Decide
+	// before starting the service thread. Other boards stay interrupt driven.
+	bool poll = false;
+	module_info* module;
+	if (get_module(SMBIOS_MODULE_NAME, &module) == B_OK) {
+		smbios_module_info* smbios
+			= reinterpret_cast<smbios_module_info*>(module);
+		// SMBIOS comparisons are case-sensitive. The C202SA reports GOOGLE.
+		poll = smbios->match_vendor_product("GOOGLE", "Terra")
+			|| smbios->match_vendor_product("Google", "Terra");
+		put_module(SMBIOS_MODULE_NAME);
+	}
+
+	// An explicit setting overrides the board default in either direction.
+	void* settings = load_driver_settings("kernel");
+	if (settings != NULL) {
+		poll = get_driver_boolean_parameter(settings, "ps2_polling", poll,
+			true);
+		unload_driver_settings(settings);
+	}
+	return poll;
+}
 
 
 status_t
@@ -403,6 +502,8 @@ ps2_init(void)
 	status = get_module(B_ISA_MODULE_NAME, (module_info **)&gIsa);
 	if (status < B_OK)
 		return status;
+
+	gPS2Polling = ps2_should_poll();
 
 	mutex_init(&gControllerLock, "ps/2 keyb ctrl");
 
@@ -453,6 +554,15 @@ ps2_init(void)
 		goto err5;
 	}
 
+	if (gPS2Polling) {
+		status = add_timer(&sKeyboardTimer, ps2_keyboard_timer, 1000,
+			B_PERIODIC_TIMER);
+		if (status != B_OK)
+			goto err5;
+		sKeyboardTimerInstalled = true;
+		INFO("ps2: keyboard polling fallback started\n");
+	}
+
 	if (gActiveMultiplexingEnabled) {
 		// The multiplexing spec recommends to leave device 0 unconnected because it saves some
 		// confusion with the use of the D3 command which appears as if the replied data was
@@ -474,12 +584,16 @@ ps2_init(void)
 		ps2_service_notify_device_added(&ps2_device[PS2_DEVICE_KEYB]);
 	}
 
-	gSetupComplete = true;
+	{
+		InterruptsSpinLocker locker(gPS2Lock);
+		gSetupComplete = true;
+	}
 
 	TRACE("ps2: init done!\n");
 	return B_OK;
 
 err5:
+	ps2_stop_keyboard_timer();
 	remove_io_interrupt_handler(INT_PS2_MOUSE, &ps2_interrupt, NULL);
 err4:
 	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
@@ -499,10 +613,12 @@ void
 ps2_uninit(void)
 {
 	TRACE("ps2: uninit\n");
+	ps2_stop_keyboard_timer();
 	remove_io_interrupt_handler(INT_PS2_MOUSE,    &ps2_interrupt, NULL);
 	remove_io_interrupt_handler(INT_PS2_KEYBOARD, &ps2_interrupt, NULL);
 	ps2_service_exit();
 	ps2_dev_exit();
+	gSetupComplete = false;
 	mutex_destroy(&gControllerLock);
 	put_module(B_ISA_MODULE_NAME);
 }
