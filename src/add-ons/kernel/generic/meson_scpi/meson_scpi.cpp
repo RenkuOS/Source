@@ -60,12 +60,17 @@ struct scpi_channel {
 };
 
 static scpi_channel sLowPriority = { 0x410, 0x434, 0x000, 0x200 };
+static scpi_channel sHighPriority = { 0x41c, 0x440, 0x400, 0x600 };
 
 // The firmware expects each command on its own channel.
+static const uint32 kGetDVFSInfo = 0x0d;	// low priority
+static const uint32 kSetDVFS = 0x0e;		// high priority
+static const uint32 kGetDVFS = 0x0f;		// high priority
 static const uint32 kGetSensorValue = 0x1c;	// low priority
 
 static const uint32 kCommandSizeShift = 20;
 
+static const uint32 kCPUDomain = 0;
 static const uint32 kSoCTemperatureSensor = 0;
 
 static const bigtime_t kTimeout = 100000;
@@ -136,6 +141,50 @@ send_command(scpi_channel& channel, uint32 command, uint32 request,
 
 
 static status_t
+get_points(meson_scpi_point points[MESON_SCPI_MAX_POINTS], uint32* _count)
+{
+	// domain, number of points and latency (16 bits), then the points
+	uint32 reply[1 + 2 * MESON_SCPI_MAX_POINTS];
+	status_t status = send_command(sLowPriority, kGetDVFSInfo, kCPUDomain, 1,
+		reply, B_COUNT_OF(reply));
+	if (status != B_OK)
+		return status;
+
+	uint32 count = (reply[0] >> 8) & 0xff;
+	if (count == 0 || count > MESON_SCPI_MAX_POINTS)
+		return B_BAD_DATA;
+	for (uint32 i = 0; i < count; i++) {
+		points[i].hertz = reply[1 + 2 * i];
+		points[i].millivolts = reply[2 + 2 * i];
+		if (points[i].hertz <= (i > 0 ? points[i - 1].hertz : 0))
+			return B_BAD_DATA;
+	}
+	*_count = count;
+	return B_OK;
+}
+
+
+static status_t
+get_point(uint32* _index)
+{
+	uint32 reply;
+	status_t status = send_command(sHighPriority, kGetDVFS, kCPUDomain, 1,
+		&reply, 1);
+	if (status == B_OK)
+		*_index = reply & 0xff;
+	return status;
+}
+
+
+static status_t
+set_point(uint32 index)
+{
+	return send_command(sHighPriority, kSetDVFS, kCPUDomain | (index << 8), 2,
+		NULL, 0);
+}
+
+
+static status_t
 get_temperature(int32* _celsius)
 {
 	uint32 reply;
@@ -189,8 +238,11 @@ init()
 	}
 
 	// whatever the boot loader left behind
-	volatile uint32* toSCP = sDoorbells + sLowPriority.toSCP / 4;
-	toSCP[kClear] = toSCP[kState];
+	const scpi_channel* channels[] = { &sLowPriority, &sHighPriority };
+	for (size_t i = 0; i < B_COUNT_OF(channels); i++) {
+		volatile uint32* toSCP = sDoorbells + channels[i]->toSCP / 4;
+		toSCP[kClear] = toSCP[kState];
+	}
 	return B_OK;
 }
 
@@ -215,6 +267,9 @@ static meson_scpi_module_info sModule = {
 		0,
 		std_ops
 	},
+	get_points,
+	get_point,
+	set_point,
 	get_temperature
 };
 
