@@ -36,6 +36,22 @@ static BObjectList<BPicture> sPictureList;
 static recursive_lock sPictureListLock = RECURSIVE_LOCK_INITIALIZER("BPicture list");
 
 
+/*!	To be called when app_server is gone, before connecting to a new one: that
+	one may use the same tokens for other pictures.
+*/
+void
+forget_picture_tokens()
+{
+	RecursiveLocker _(sPictureListLock);
+	// Wait for a thread that still reads a token from the old app_server.
+	BPrivate::AppServerLink link;
+	for (int32 i = 0; i < sPictureList.CountItems(); i++) {
+		BPicture::Private picture(sPictureList.ItemAt(i));
+		picture.ForgetToken();
+	}
+}
+
+
 void
 reconnect_pictures_to_app_server()
 {
@@ -55,9 +71,18 @@ BPicture::Private::Private(BPicture* picture)
 
 
 void
+BPicture::Private::ForgetToken()
+{
+	fPicture->SetToken(-1);
+}
+
+
+void
 BPicture::Private::ReconnectToAppServer()
 {
-	fPicture->_Upload();
+	// also uploads the sub pictures first, as their tokens are needed
+	if (fPicture->fExtent != NULL)
+		fPicture->_AssertServerCopy();
 }
 
 
@@ -76,9 +101,6 @@ struct _BPictureExtent_ {
 
 			bool			AddPicture(BPicture* picture)
 								{ return fPictures.AddItem(picture); }
-			void			DeletePicture(int32 index)
-								{ delete static_cast<BPicture*>
-									(fPictures.RemoveItem(index)); }
 
 			BList*			Pictures() { return &fPictures; }
 			BPicture*		PictureAt(int32 index)
@@ -189,13 +211,7 @@ BPicture::BPicture(BMessage* data)
 			_AssertServerCopy();
 	}
 
-	// Do we just free the data now?
-	if (fExtent->Size() > 0)
-		fExtent->SetSize(0);
-
-	// What with the sub pictures?
-	for (i = fExtent->CountPictures() - 1; i >= 0; i--)
-		fExtent->DeletePicture(i);
+	// The data and the sub pictures are kept for a restart of app_server.
 }
 
 
@@ -336,8 +352,6 @@ BPicture::Flatten(BDataIO* stream)
 status_t
 BPicture::Unflatten(BDataIO* stream)
 {
-	// TODO: clear current picture data?
-
 	picture_header header;
 	ssize_t bytesRead = stream->Read(&header, sizeof(header));
 	if (bytesRead < B_OK)
@@ -346,6 +360,11 @@ BPicture::Unflatten(BDataIO* stream)
 	if (bytesRead != (ssize_t)sizeof(header)
 		|| header.magic1 != 2 || header.magic2 != 0)
 		return B_BAD_TYPE;
+
+	// Drop the current picture, also in app_server
+	Usurp(fUsurped);
+	if (fExtent == NULL)
+		return B_NO_MEMORY;
 
 	status_t status = fExtent->Unflatten(stream);
 	if (status < B_OK)
@@ -356,10 +375,7 @@ BPicture::Unflatten(BDataIO* stream)
 	if (!_AssertServerCopy())
 		return B_ERROR;
 
-	// Data is now kept server side, remove the local copy
-	if (fExtent->Data() != NULL)
-		fExtent->SetSize(0);
-
+	// The local copy is kept for a restart of app_server.
 	return status;
 }
 
@@ -462,6 +478,9 @@ BPicture::_Download()
 	ASSERT(fExtent->Data() == NULL);
 	ASSERT(fToken != -1);
 
+	// The sub pictures are added to the list below, and ~BPicture() locks the
+	// list before the AppServerLink.
+	RecursiveLocker _(sPictureListLock);
 	BPrivate::AppServerLink link;
 
 	link.StartMessage(AS_DOWNLOAD_PICTURE);
@@ -484,6 +503,11 @@ BPicture::_Download()
 		status = fExtent->SetSize(size);
 		if (status == B_OK)
 			link.Read(const_cast<void*>(fExtent->Data()), size);
+
+		// Without the data of all sub pictures, this one could not be uploaded
+		// to a new app_server.
+		for (int32 i = 0; i < fExtent->CountPictures(); i++)
+			fExtent->PictureAt(i)->_Download();
 	}
 
 	return status;
@@ -515,8 +539,8 @@ BPicture::Usurp(BPicture* lameDuck)
 {
 	_DisposeData();
 
-	// Reinitializes the BPicture
-	_InitData();
+	// Reinitializes the BPicture, which is in the picture list already
+	fExtent = new(std::nothrow) _BPictureExtent_;
 
 	// Do the Usurping
 	fUsurped = lameDuck;

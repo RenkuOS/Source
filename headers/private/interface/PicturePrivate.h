@@ -10,12 +10,14 @@
 #include <OS.h>
 
 
+void forget_picture_tokens();
 void reconnect_pictures_to_app_server();
 
 
 class BPicture::Private {
 public:
 								Private(BPicture* picture);
+			void				ForgetToken();
 			void				ReconnectToAppServer();
 private:
 			BPicture*			fPicture;
