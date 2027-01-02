@@ -4269,9 +4269,12 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				// End last layer
 				return false;
 			}
-			fCurrentView->SetPicture(previousLayer);
 
-			previousLayer->WriteBlendLayer(layer);
+			// The previous layer keeps the ended one alive
+			if (previousLayer->NestPicture(layer) >= 0)
+				previousLayer->WriteBlendLayer(layer);
+
+			fCurrentView->SetPicture(previousLayer);
 			break;
 		}
 

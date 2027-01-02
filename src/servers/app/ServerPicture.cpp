@@ -240,7 +240,7 @@ ShapePainter::Draw(BRect frame, bool filled)
 
 class CanvasCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures);
+	CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>* pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -309,11 +309,11 @@ public:
 
 private:
 	Canvas* const fCanvas;
-	BObjectList<ServerPicture>& fPictures;
+	BObjectList<ServerPicture>* const fPictures;
 };
 
 
-CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>& pictures)
+CanvasCallbacks::CanvasCallbacks(Canvas* const canvas, BObjectList<ServerPicture>* pictures)
 	:
 	fCanvas(canvas),
 	fPictures(pictures)
@@ -657,7 +657,10 @@ CanvasCallbacks::DrawPixels(const BRect& src, const BRect& _dest, uint32 width,
 void
 CanvasCallbacks::DrawPicture(const BPoint& where, int32 token)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(token), false);
+	if (fPictures == NULL)
+		return;
+
+	BReference<ServerPicture> picture(fPictures->ItemAt(token), false);
 	if (picture != NULL) {
 		fCanvas->PushState();
 		fCanvas->SetDrawingOrigin(where);
@@ -692,7 +695,10 @@ void
 CanvasCallbacks::ClipToPicture(int32 pictureToken, const BPoint& where,
 	bool clipToInverse)
 {
-	BReference<ServerPicture> picture(fPictures.ItemAt(pictureToken), false);
+	if (fPictures == NULL)
+		return;
+
+	BReference<ServerPicture> picture(fPictures->ItemAt(pictureToken), false);
 	if (picture == NULL)
 		return;
 	BReference<AlphaMask> mask(new(std::nothrow) PictureAlphaMask(fCanvas->GetAlphaMask(),
@@ -1000,7 +1006,13 @@ CanvasCallbacks::RotateBy(double angleRadians)
 void
 CanvasCallbacks::BlendLayer(Layer* layer)
 {
-	fCanvas->BlendLayer(layer);
+	// The data may come from a client: don't use the pointer unless it is that of
+	// a layer nested in this picture.
+	if (fPictures == NULL)
+		return;
+	layer = dynamic_cast<Layer*>(fPictures->ItemAt(fPictures->IndexOf(layer)));
+	if (layer != NULL)
+		fCanvas->BlendLayer(layer);
 }
 
 
@@ -1248,7 +1260,7 @@ ServerPicture::Play(Canvas* target)
 	if (mallocIO == NULL)
 		return;
 
-	CanvasCallbacks callbacks(target, *fPictures.Get());
+	CanvasCallbacks callbacks(target, fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), PictureList::Private(fPictures.Get()).AsBList());

@@ -145,7 +145,8 @@ private:
 
 class BoundingBoxCallbacks: public BPrivate::PicturePlayerCallbacks {
 public:
-	BoundingBoxCallbacks(BoundingBoxState* const state);
+	BoundingBoxCallbacks(BoundingBoxState* const state,
+		BObjectList<ServerPicture>* pictures);
 
 	virtual void MovePenBy(const BPoint& where);
 	virtual void StrokeLine(const BPoint& start, const BPoint& end);
@@ -214,12 +215,15 @@ public:
 
 private:
 	BoundingBoxState* const fState;
+	BObjectList<ServerPicture>* const fPictures;
 };
 
 
-BoundingBoxCallbacks::BoundingBoxCallbacks(BoundingBoxState* const state)
+BoundingBoxCallbacks::BoundingBoxCallbacks(BoundingBoxState* const state,
+	BObjectList<ServerPicture>* pictures)
 	:
-	fState(state)
+	fState(state),
+	fPictures(pictures)
 {
 }
 
@@ -758,6 +762,13 @@ BoundingBoxCallbacks::RotateBy(double angleRadians)
 void
 BoundingBoxCallbacks::BlendLayer(Layer* layer)
 {
+	// see CanvasCallbacks::BlendLayer()
+	if (fPictures == NULL)
+		return;
+	layer = dynamic_cast<Layer*>(fPictures->ItemAt(fPictures->IndexOf(layer)));
+	if (layer == NULL)
+		return;
+
 	TRACE_BB("%p nested layer\n", fState);
 
 	BRect boundingBox;
@@ -928,7 +939,7 @@ PictureBoundingBoxPlayer::Play(ServerPicture* picture,
 	if (mallocIO == NULL)
 		return;
 
-	BoundingBoxCallbacks callbacks(&state);
+	BoundingBoxCallbacks callbacks(&state, picture->fPictures.Get());
 
 	BPrivate::PicturePlayer player(mallocIO->Buffer(),
 		mallocIO->BufferLength(), ServerPicture::PictureList::Private(
