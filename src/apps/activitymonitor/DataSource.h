@@ -18,6 +18,10 @@ enum scale_type {
 	kBytePerSecondScale,
 };
 
+// returned by DataSource::NextValue() if there is currently no value
+const int64 kNoValue = INT64_MIN;
+
+
 class DataSource {
 public:
 						DataSource(int64 initialMin, int64 initialMax);

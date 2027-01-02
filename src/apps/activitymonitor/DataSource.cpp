@@ -888,12 +888,14 @@ CPUFrequencyDataSource::Print(BString& text, int64 value) const
 int64
 CPUFrequencyDataSource::NextValue(SystemInfo& info)
 {
-	int64 value = info.CPUCurrentFrequency(fCPU);
+	// All CPUs must use the same scale, or their graphs cannot be compared.
+	for (uint32 i = 0; i < info.CPUCount(); i++) {
+		int64 frequency = info.CPUCurrentFrequency(i);
+		if (frequency > fMaximum)
+			SetLimits(0, frequency);
+	}
 
-	if (value > fMaximum)
-		SetLimits(0, value);
-
-	return value;
+	return info.CPUCurrentFrequency(fCPU);
 }
 
 
@@ -1069,7 +1071,7 @@ ThermalDataSource::NextValue(SystemInfo& info)
 {
 	float temperature = info.Temperature(fSensor);
 	if (isnan(temperature))
-		return 0;
+		return kNoValue;
 
 	int64 value = (int64)ceilf(temperature * 1000000);
 
