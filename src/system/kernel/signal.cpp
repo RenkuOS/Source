@@ -1294,9 +1294,17 @@ handle_signals(Thread* thread)
 		// save the old block mask -- we may need to adjust it for the handler
 		locker.Lock();
 
-		sigset_t oldBlockMask = thread->sigsuspend_original_unblocked_mask != 0
-			? ~thread->sigsuspend_original_unblocked_mask
-			: thread->sig_block_mask;
+		sigset_t oldBlockMask;
+		if (thread->sigsuspend_original_unblocked_mask != 0) {
+			oldBlockMask = ~thread->sigsuspend_original_unblocked_mask;
+		} else if ((atomic_and(&thread->flags, ~THREAD_FLAGS_OLD_SIGMASK)
+				& THREAD_FLAGS_OLD_SIGMASK) != 0) {
+			// We come from a ppoll() or pselect() that has replaced the mask.
+			// Returning from the handler restores the original one, so
+			// update_thread_sigmask_on_exit() must not do that now.
+			oldBlockMask = thread->old_sig_block_mask;
+		} else
+			oldBlockMask = thread->sig_block_mask;
 
 		// Update the block mask while the signal handler is running -- it
 		// will be automatically restored when the signal frame is left.
