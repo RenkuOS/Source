@@ -149,7 +149,7 @@ modern_write_64(addr_t address, uint64 value)
 
 static status_t
 virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
-	void* buffer, size_t size)
+	void* buffer, size_t size, int32 id = -1)
 {
 	uint8 capabilityOffset;
 	if (bus->pci->find_pci_capability(bus->device, PCI_cap_id_vendspec,
@@ -188,6 +188,7 @@ virtio_pci_find_capability(virtio_pci_sim_info* bus, uint8 cfgType,
 		}
 
 		if (data.capability.cfg_type == cfgType
+			&& (id < 0 || data.capability.id == id)
 			&& data.capability.cap_len >= size) {
 			for (size_t i = sizeof(struct virtio_pci_cap) / sizeof(uint32);
 				i < size / sizeof(uint32); i++) {
@@ -793,6 +794,40 @@ virtio_pci_unmap_registers(virtio_pci_sim_info* bus)
 
 
 static status_t
+get_shared_memory(void* cookie, uint8 id, phys_addr_t* _address, uint64* _size)
+{
+	CALLED();
+	virtio_pci_sim_info* bus = (virtio_pci_sim_info*)cookie;
+	if (!bus->virtio1)
+		return B_UNSUPPORTED;
+
+	struct virtio_pci_cap64 region;
+	status_t status = virtio_pci_find_capability(bus,
+		VIRTIO_PCI_CAP_SHARED_MEMORY_CFG, &region, sizeof(region), id);
+	if (status != B_OK)
+		return status;
+
+	phys_addr_t barAddress;
+	uint64 barSize;
+	if (!virtio_pci_bar_info(bus->info, region.cap.bar, &barAddress, &barSize))
+		return B_BAD_DATA;
+
+	const uint64 offset = ((uint64)region.offset_hi << 32) | region.cap.offset;
+	const uint64 length = ((uint64)region.length_hi << 32) | region.cap.length;
+	if (length == 0 || offset > barSize || length > barSize - offset) {
+		ERROR("invalid shared memory %u: bar %u offset %#" B_PRIx64 " length %#"
+			B_PRIx64 " (BAR size %#" B_PRIx64 ")\n", id, region.cap.bar, offset,
+			length, barSize);
+		return B_BAD_DATA;
+	}
+
+	*_address = barAddress + offset;
+	*_size = length;
+	return B_OK;
+}
+
+
+static status_t
 init_bus(device_node* node, void** bus_cookie)
 {
 	CALLED();
@@ -1175,7 +1210,8 @@ static virtio_sim_interface gVirtioPCIDeviceModule = {
 	setup_queue,
 	setup_interrupt,
 	free_interrupt,
-	notify_queue
+	notify_queue,
+	get_shared_memory
 };
 
 
