@@ -1418,9 +1418,11 @@ PageFaultsDataSource::Print(BString& text, int64 value) const
 int64
 PageFaultsDataSource::NextValue(SystemInfo& info)
 {
-	uint64 faults = info.PageFaults();
+	// The counter has only 32 bits, the difference is right even if it wrapped.
+	uint32 faults = info.PageFaults();
+	uint32 newFaults = faults - fPreviousFaults;
 
-	int64 faultsPerSecond = uint64(1024 * double(faults - fPreviousFaults)
+	int64 faultsPerSecond = uint64(1024 * double(newFaults)
 		/ (info.Time() - fPreviousTime) * 1000000.0);
 
 	fPreviousFaults = faults;
@@ -1528,8 +1530,13 @@ NetworkUsageDataSource::NextValue(SystemInfo& info)
 {
 	uint64 transferred = fIn ? info.NetworkReceived() : info.NetworkSent();
 
-	int64 bytesPerSecond = uint64(double(transferred - fPreviousBytes)
-		/ (info.Time() - fPreviousTime) * 1000000.0);
+	// The total gets smaller when an interface is removed, or its counters are
+	// reset. There is no way to tell the rate for this interval then.
+	int64 bytesPerSecond = 0;
+	if (transferred > fPreviousBytes) {
+		bytesPerSecond = uint64(double(transferred - fPreviousBytes)
+			/ (info.Time() - fPreviousTime) * 1000000.0);
+	}
 
 	fPreviousBytes = transferred;
 	fPreviousTime = info.Time();
