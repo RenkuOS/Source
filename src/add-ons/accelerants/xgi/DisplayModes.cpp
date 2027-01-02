@@ -436,7 +436,7 @@ is_mode_usable(display_mode* mode)
 	 * starting at cursorOffset. A mode using the full nominal
 	 * frameBufferSize would silently overlap that block - same boundary
 	 * Overlay.cpp already uses for its own allocations. */
-	uint32 size = mode->virtual_width * mode->virtual_height * bpp;
+	uint64 size = (uint64)mode->virtual_width * mode->virtual_height * bpp;
 	if (size > gInfo.sharedInfo->cursorOffset)
 		return false;
 
@@ -572,8 +572,12 @@ xgi_set_display_mode(display_mode* modeToSet)
 	pitch = (pitch + 63) & ~63;
 
 	/* See is_mode_usable() above: cursorOffset, not frameBufferSize, is the
-	 * real top boundary of the area available to the mode's framebuffer. */
-	uint32 totalSize = pitch * proposed.virtual_height;
+	 * real top boundary of the area available to the mode's framebuffer.
+	 * uint64: pitch (up to ~262KB after 64-byte alignment) times a
+	 * virtual_height up to 65535 already exceeds UINT32_MAX, which would
+	 * wrap this bounds check into passing for a mode far too large for
+	 * the actual framebuffer. */
+	uint64 totalSize = (uint64)pitch * proposed.virtual_height;
 	if (totalSize > gInfo.sharedInfo->cursorOffset)
 		return B_NO_MEMORY;
 
