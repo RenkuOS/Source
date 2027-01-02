@@ -80,6 +80,13 @@ struct PCIDev {
 	bigtime_t			retry_interval;
 	bigtime_t			retry_time;
 		// what is behind it could not be used: leave it alone until then
+	uint8				firmware_restarts;
+	bigtime_t			firmware_restart_time;
+		// how often it was set up again since the last unplug that was not
+		// shortly after that, or in the last minutes, and when last
+		// (kNoFirmwareRestart: it cannot be)
+	bigtime_t			bus_reset_time;
+		// when the bus behind it was reset for that, until it is set up again
 
 	// protected by the device manager's lock
 	bool				removed;
@@ -236,6 +243,12 @@ private:
 			void			_PowerOnSlot(PCIDev* dev, uint8 capability);
 			void			_HotplugNumberBuses(uint8 domain, uint8 bus,
 								uint8& last, uint8 limit, int depth = 0);
+			void			_HotplugReadBridges(uint8 domain, uint8 bus,
+								uint8 limit, uint32& state, int depth = 0);
+			bool			_HotplugWaitForFirmware(uint8 domain, uint8 bus,
+								bigtime_t resetTime);
+			bool			_HotplugIsBridgeUnchanged(PCIDev* dev);
+			bool			_HotplugWasReconfigured(PCIBus* bus);
 			void			_HotplugDiscoverBus(PCIBus* bus);
 			int32			_HotplugLayOut(PCIBus* bus, bool smallestWindows);
 			void			_HotplugSizeBus(PCIBus* bus, bool smallestWindows,
@@ -247,6 +260,10 @@ private:
 								struct pci_hotplug_changes& changes);
 			void			_HotplugRelease(PCIBus* bus);
 			void			_HotplugRemove(PCIDev* port,
+								struct pci_hotplug_changes& changes);
+			bool			_HotplugStopDevices(uint8 domain, uint8 bus,
+								uint8 limit, int32& count, int depth = 0);
+			void			_HotplugRestart(PCIDev* port,
 								struct pci_hotplug_changes& changes);
 			void			_HotplugScan(PCIBus* bus, bool retryAll,
 								uint32& added, uint32& removed,

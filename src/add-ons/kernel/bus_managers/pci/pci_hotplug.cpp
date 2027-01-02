@@ -27,11 +27,20 @@
 
 
 #define PCIE_CAPABILITIES		0x02
+#define PCIE_DEVICE_CAPABILITIES	0x04
+#define PCIE_DEVICE_CONTROL		0x08
 #define PCIE_LINK_CAPABILITIES	0x0c
 #define PCIE_LINK_STATUS		0x12
 #define PCIE_SLOT_CAPABILITIES	0x14
 #define PCIE_SLOT_CONTROL		0x18
 #define PCIE_SLOT_STATUS		0x1a
+
+#define PCIE_FUNCTION_LEVEL_RESET	(1 << 28)
+	// in the device capabilities
+#define PCIE_START_FUNCTION_RESET	(1 << 15)
+	// in the device control
+#define PM_NO_SOFT_RESET		(1 << 3)
+	// in the power management status: keeps its state from D3 to D0
 
 #define PCIE_TYPE_ROOT_PORT		0x4
 #define PCIE_TYPE_DOWNSTREAM	0x6
@@ -44,6 +53,30 @@
 static const int kMaxBridgeDepth = 16;
 	// Everything that walks the buses recurses. Six Thunderbolt devices in a
 	// chain, the most there can be, have twelve bridges in a row.
+
+static const bigtime_t kFirmwareStartTimeout = 2000000;
+static const bigtime_t kFirmwareQuietTime = 300000;
+static const bigtime_t kFirmwareTimeout = 5000000;
+	// how long the firmware gets to start numbering the bridges behind a port,
+	// to leave them alone again, and in all (on a Dell XPS 15 9560, the last
+	// change came up to one second after the device answered)
+static const bigtime_t kFirmwareResetTimeout = 12000000;
+	// how long it gets to start after the bus was reset (the same machine took
+	// up to 10.5 seconds then)
+static const uint8 kQuickFirmwareRestarts = 3;
+	// how often what is behind a port is set up again at once because the
+	// firmware changed it, until the next unplug (one within
+	// kRestartSettleTime of a restart does not count); after that, less and
+	// less often, in case the restarts are what makes the firmware do it
+static const uint8 kMaxFirmwareRestarts = 254;
+static const uint8 kNoFirmwareRestart = 255;
+	// it cannot be set up again
+static const bigtime_t kRestartSettleTime = 20000000;
+	// how long after such a restart a lost link may be due to it: the firmware
+	// may still start over within kFirmwareResetTimeout, and the link come back
+	// late
+static const bigtime_t kRestartForgetTime = 600000000;
+	// how long after the last one the restarts no longer count
 
 
 static mutex sHotplugLock = MUTEX_INITIALIZER("pci hotplug");
@@ -252,6 +285,337 @@ PCI::_PowerOnSlot(PCIDev* dev, uint8 capability)
 }
 
 
+/*!	Mixes the bus numbers and the memory windows of the bridges on \a bus and
+	below into \a state. Looks at each bus once, whatever the numbers are.
+*/
+void
+PCI::_HotplugReadBridges(uint8 domain, uint8 bus, uint8 limit, uint32& state,
+	int depth)
+{
+	if (depth >= kMaxBridgeDepth)
+		return;
+
+	uint8 last = bus;
+	int maxBusDevices = _GetDomainData(domain)->max_bus_devices;
+	for (int dev = 0; dev < maxBusDevices; dev++) {
+		if (ReadConfig(domain, bus, dev, 0, PCI_vendor_id, 2) == 0xffff
+			|| (ReadConfig(domain, bus, dev, 0, PCI_header_type, 1)
+				& PCI_header_type_mask) != PCI_header_type_PCI_to_PCI_bridge)
+			continue;
+
+		uint32 numbers = ReadConfig(domain, bus, dev, 0, PCI_primary_bus, 4)
+			& 0xffffff;
+		state = state * 31 + numbers;
+		state = state * 31 + ReadConfig(domain, bus, dev, 0, PCI_memory_base,
+			4);
+		state = state * 31 + ReadConfig(domain, bus, dev, 0,
+			PCI_prefetchable_memory_base, 4);
+
+		uint8 secondary = numbers >> 8;
+		uint8 subordinate = numbers >> 16;
+		if (secondary > last && subordinate >= secondary
+			&& subordinate <= limit) {
+			_HotplugReadBridges(domain, secondary, subordinate, state,
+				depth + 1);
+			last = subordinate;
+		}
+	}
+}
+
+
+/*!	Some firmware configures what is plugged in on its own, in system management
+	mode, and only then tells the system about it (Thunderbolt on Intel). It
+	overwrites what it finds: wait for it to finish. It is not known whether
+	it does so at all. New bridges have no bus numbers, so wait for some to
+	show up, and for these and the memory windows to stay as they are.
+	After a reset of the bus, at \a resetTime, the firmware may start late.
+	Returns false when the system wants to sleep: it may not be done then.
+*/
+bool
+PCI::_HotplugWaitForFirmware(uint8 domain, uint8 bus, bigtime_t resetTime)
+{
+	if (ReadConfig(domain, bus, 0, 0, PCI_class_base, 1) != PCI_bridge
+		|| ReadConfig(domain, bus, 0, 0, PCI_class_sub, 1) != PCI_pci)
+		return true;
+
+	bigtime_t start = system_time();
+	bigtime_t startTimeout = kFirmwareStartTimeout;
+	if (resetTime != 0) {
+		startTimeout = max_c(startTimeout,
+			resetTime + kFirmwareResetTimeout - start);
+	}
+	bigtime_t timeout = max_c(kFirmwareTimeout,
+		startTimeout + kFirmwareQuietTime);
+	bigtime_t lastChange = start;
+	uint32 last = 0;
+	while (true) {
+		// primary, secondary and subordinate bus of the first bridge
+		uint32 first = ReadConfig(domain, bus, 0, 0, PCI_primary_bus, 4)
+			& 0xffffff;
+		uint32 current = 0;
+		_HotplugReadBridges(domain, bus, 0xff, current);
+
+		bigtime_t now = system_time();
+		if (current != last) {
+			last = current;
+			lastChange = now;
+		}
+		if (now - lastChange >= (first != 0 ? kFirmwareQuietTime
+				: startTimeout)
+			|| now - start >= timeout) {
+			dprintf("PCI: hot plug: waited %" B_PRId64 " ms for the firmware, "
+				"the bridge at %02x:00.0 %s bus numbers\n",
+				(now - start) / 1000, bus, first != 0 ? "has" : "has no");
+			return true;
+		}
+		if (atomic_get(&sWatchSuspended) != 0)
+			return false;
+		snooze(20000);
+	}
+}
+
+
+/*!	Whether \a dev, a bridge, still has the bus number and the memory windows
+	that it was given.
+*/
+bool
+PCI::_HotplugIsBridgeUnchanged(PCIDev* dev)
+{
+	if (ReadConfig(dev, PCI_secondary_bus, 1) != dev->child->bus)
+		return false;
+
+	for (int i = 0; i < 2; i++) {
+		const pci_resource_range& range = dev->window[i];
+		if (range.size == 0)
+			continue;
+		uint16 offset = i == 0 ? PCI_memory_base : PCI_prefetchable_memory_base;
+		uint64 end = range.pci_address + range.size - 1;
+		if ((ReadConfig(dev, offset, 2) & 0xfff0)
+				!= ((range.pci_address >> 16) & 0xfff0)
+			|| (ReadConfig(dev, offset + 2, 2) & 0xfff0)
+				!= ((end >> 16) & 0xfff0))
+			return false;
+		if (i == 1
+			&& (ReadConfig(dev, PCI_prefetchable_memory_base_upper32, 4)
+					!= (uint32)(range.pci_address >> 32)
+				|| ReadConfig(dev, PCI_prefetchable_memory_limit_upper32, 4)
+					!= (uint32)(end >> 32)))
+			return false;
+	}
+	return true;
+}
+
+
+/*!	Whether a bridge on \a bus or below lost the bus number or a memory window
+	that it had: the firmware changed them, or the bridge was reset.
+	What is behind another hot plug port is left to the check of that port.
+*/
+bool
+PCI::_HotplugWasReconfigured(PCIBus* bus)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if (dev->child == NULL)
+			continue;
+		if (ReadConfig(dev, PCI_vendor_id, 2) == 0xffff)
+			continue;
+		if (!_HotplugIsBridgeUnchanged(dev)) {
+			// it may have stopped answering in between
+			if (ReadConfig(dev, PCI_vendor_id, 2) == 0xffff)
+				continue;
+			return true;
+		}
+		if (!_IsHotplugPort(dev, NULL) && _HotplugWasReconfigured(dev->child))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	How many devices there are on \a bus and below, without the bridges. */
+static int32
+count_endpoints(PCIBus* bus)
+{
+	int32 count = 0;
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if ((dev->info.header_type & PCI_header_type_mask)
+				!= PCI_header_type_PCI_to_PCI_bridge)
+			count++;
+		if (dev->child != NULL)
+			count += count_endpoints(dev->child);
+	}
+	return count;
+}
+
+
+/*!	Forgets the restarts of \a port if the last one is longer ago than
+	\a time.
+*/
+static void
+forget_restarts(PCIDev* port, bigtime_t time)
+{
+	if (system_time() - port->firmware_restart_time > time)
+		port->firmware_restarts = 0;
+}
+
+
+/*!	Whether what is behind \a port may be set up again now, or has to wait
+	because that was done too often.
+*/
+static bool
+is_restart_due(PCIDev* port)
+{
+	if (port->firmware_restarts < kQuickFirmwareRestarts)
+		return true;
+
+	int32 doublings = min_c(port->firmware_restarts - kQuickFirmwareRestarts,
+		4);
+	bigtime_t interval = min_c(kWatchRetryInterval << doublings,
+		kWatchMaxRetryInterval);
+	return system_time() - port->firmware_restart_time >= interval;
+}
+
+
+/*!	Whether there is a USB controller on \a bus or below whose driver cannot
+	let go of it.
+*/
+static bool
+has_unremovable_controller(PCIBus* bus)
+{
+	for (PCIDev* dev = bus->child; dev != NULL; dev = dev->next) {
+		if (dev->info.class_base == PCI_serial_bus
+			&& dev->info.class_sub == PCI_usb
+			&& (dev->info.class_api == PCI_usb_uhci
+				|| dev->info.class_api == PCI_usb_ohci
+				|| dev->info.class_api == PCI_usb_ehci))
+			return true;
+		if (dev->child != NULL && has_unremovable_controller(dev->child))
+			return true;
+	}
+	return false;
+}
+
+
+/*!	Stops the devices on \a bus and below: turns off their bus mastering and
+	resets them one by one. Goes by the numbers that the bridges have now, not
+	by ours, but never beyond \a limit: those belong to other ports. Adds how
+	many it found to \a count. Returns false if there is a device that it could
+	not reach or reset.
+*/
+bool
+PCI::_HotplugStopDevices(uint8 domain, uint8 bus, uint8 limit, int32& count,
+	int depth)
+{
+	if (depth >= kMaxBridgeDepth)
+		return false;
+
+	bool stopped = true;
+	int maxBusDevices = _GetDomainData(domain)->max_bus_devices;
+	for (int dev = 0; dev < maxBusDevices; dev++) {
+		if (ReadConfig(domain, bus, dev, 0, PCI_vendor_id, 2) == 0xffff)
+			continue;
+
+		int functions = _NumFunctions(domain, bus, dev);
+		for (int function = 0; function < functions; function++) {
+			if (ReadConfig(domain, bus, dev, function, PCI_vendor_id, 2)
+					== 0xffff)
+				continue;
+			if ((ReadConfig(domain, bus, dev, function, PCI_header_type, 1)
+					& PCI_header_type_mask)
+						== PCI_header_type_PCI_to_PCI_bridge) {
+				uint8 secondary = ReadConfig(domain, bus, dev, function,
+					PCI_secondary_bus, 1);
+				uint8 subordinate = ReadConfig(domain, bus, dev, function,
+					PCI_subordinate_bus, 1);
+				if (secondary <= bus || subordinate < secondary
+					|| subordinate > limit
+					|| !_HotplugStopDevices(domain, secondary, subordinate,
+						count, depth + 1))
+					stopped = false;
+				continue;
+			}
+
+			count++;
+			uint16 command = ReadConfig(domain, bus, dev, function,
+				PCI_command, 2);
+			WriteConfig(domain, bus, dev, function, PCI_command, 2,
+				command & ~PCI_command_master);
+
+			uint8 offset;
+			if (FindCapability(domain, bus, dev, function, PCI_cap_id_pcie,
+					&offset) == B_OK
+				&& (ReadConfig(domain, bus, dev, function,
+					offset + PCIE_DEVICE_CAPABILITIES, 4)
+						& PCIE_FUNCTION_LEVEL_RESET) != 0) {
+				uint16 control = ReadConfig(domain, bus, dev, function,
+					offset + PCIE_DEVICE_CONTROL, 2);
+				WriteConfig(domain, bus, dev, function,
+					offset + PCIE_DEVICE_CONTROL, 2,
+					control | PCIE_START_FUNCTION_RESET);
+				snooze(100000);
+				continue;
+			}
+
+			uint16 status = PM_NO_SOFT_RESET;
+			if (FindCapability(domain, bus, dev, function, PCI_cap_id_pm,
+					&offset) == B_OK) {
+				offset += PCI_pm_status;
+				status = ReadConfig(domain, bus, dev, function, offset, 2);
+			}
+			if ((status & PM_NO_SOFT_RESET) != 0) {
+				stopped = false;
+				continue;
+			}
+			// going to D3 and back resets it; either way takes 10 ms
+			status &= ~PCI_pm_mask;
+			WriteConfig(domain, bus, dev, function, offset, 2,
+				status | PCI_pm_state_d3);
+			snooze(10000);
+			WriteConfig(domain, bus, dev, function, offset, 2,
+				status | PCI_pm_state_d0);
+			snooze(10000);
+		}
+	}
+	return stopped;
+}
+
+
+/*!	Lets go of everything behind \a port, for the next scan to set it up
+	again. The devices are still there and may be running, but their drivers
+	cannot reach them anymore to stop them. Stop them before the drivers free
+	the memory that they write to; for the drivers, that is like an unplug.
+*/
+void
+PCI::_HotplugRestart(PCIDev* port, pci_hotplug_changes& changes)
+{
+	// Nothing behind the port gets to memory without this. It is turned on
+	// again with the bus mastering of the first device.
+	uint16 command = ReadConfig(port, PCI_command, 2);
+	WriteConfig(port, PCI_command, 2, command & ~PCI_command_master);
+
+	// The devices must not go on writing then. Resetting the bus is the last
+	// resort: the firmware of a Dell XPS 15 9560 takes any link that goes down
+	// as an unplug, and configures the bridges again up to five seconds later.
+	uint8 secondary = ReadConfig(port, PCI_secondary_bus, 1);
+	int32 found = 0;
+	if (secondary != port->child->bus
+		|| !_HotplugStopDevices(port->domain, secondary,
+			ReadConfig(port, PCI_subordinate_bus, 1), found)
+		|| found < count_endpoints(port->child)) {
+		dprintf("PCI: hot plug: resetting the bus behind %02x:%02x.%x\n",
+			port->bus, port->device, port->function);
+		uint16 control = ReadConfig(port, PCI_bridge_control, 2);
+		WriteConfig(port, PCI_bridge_control, 2,
+			control | PCI_bridge_secondary_bus_reset);
+		snooze(2000);
+			// the specification asks for at least 1 ms
+		WriteConfig(port, PCI_bridge_control, 2, control);
+		port->bus_reset_time = system_time();
+	}
+
+	_HotplugRemove(port, changes);
+}
+
+
 /*!	Gives every bridge below \a bus numbers out of what is left up to
 	\a limit, depth first like the firmware does.
 */
@@ -275,8 +639,16 @@ PCI::_HotplugNumberBuses(uint8 domain, uint8 bus, uint8& last, uint8 limit,
 					!= PCI_pci
 				|| (ReadConfig(domain, bus, dev, function, PCI_header_type, 1)
 					& PCI_header_type_mask)
-						!= PCI_header_type_PCI_to_PCI_bridge)
+						!= PCI_header_type_PCI_to_PCI_bridge) {
+				// Nothing may write to memory before its driver asks for it.
+				uint16 command = ReadConfig(domain, bus, dev, function,
+					PCI_command, 2);
+				if ((command & PCI_command_master) != 0) {
+					WriteConfig(domain, bus, dev, function, PCI_command, 2,
+						command & ~PCI_command_master);
+				}
 				continue;
+			}
 
 			// no decoding while the numbers change
 			uint16 command = ReadConfig(domain, bus, dev, function,
@@ -858,6 +1230,16 @@ PCI::_HotplugAdd(PCIDev* port, uint8 capability,
 		snooze(20000);
 	}
 
+	if (!_HotplugWaitForFirmware(port->domain, secondary,
+			port->bus_reset_time))
+		return B_BUSY;
+	port->bus_reset_time = 0;
+	if (ReadConfig(port->domain, secondary, 0, 0, PCI_vendor_id, 2) == 0xffff) {
+		dprintf("PCI: hot plug: the device behind %02x:%02x.%x went away\n",
+			port->bus, port->device, port->function);
+		return B_TIMED_OUT;
+	}
+
 	dprintf("PCI: hot plug: link up behind %02x:%02x.%x, buses %u-%u\n",
 		port->bus, port->device, port->function, secondary, subordinate);
 
@@ -942,8 +1324,6 @@ void
 PCI::_HotplugRemove(PCIDev* port, pci_hotplug_changes& changes)
 {
 	PCIBus* bus = port->child;
-	dprintf("PCI: hot plug: link down behind %02x:%02x.%x\n", port->bus,
-		port->device, port->function);
 
 	call_removal_hooks(bus);
 	pci_unregister_devices(_GetDomainData(port->domain)->root_node, bus,
@@ -980,11 +1360,11 @@ PCI::_HotplugScan(PCIBus* bus, bool retryAll, uint32& added, uint32& removed,
 			if (dev->child->child == NULL) {
 				if (_IsPortOccupied(dev, capability)
 					&& (retryAll || system_time() >= dev->retry_time)) {
-					if (_HotplugAdd(dev, capability, changes) == B_OK
-						&& dev->child->child != NULL) {
+					status_t status = _HotplugAdd(dev, capability, changes);
+					if (status == B_OK && dev->child->child != NULL) {
 						added++;
 						dev->retry_interval = dev->retry_time = 0;
-					} else if (!retryAll) {
+					} else if (!retryAll && status != B_BUSY) {
 						// a link without a device that answers: try again
 						// less and less often
 						dev->retry_interval = dev->retry_interval == 0
@@ -997,7 +1377,38 @@ PCI::_HotplugScan(PCIBus* bus, bool retryAll, uint32& added, uint32& removed,
 			} else if (!_IsPortLinkUp(dev, capability)
 				&& ReadConfig(dev->child->child, PCI_vendor_id, 2) == 0xffff) {
 				// (a link that only retrains leaves the devices alone)
+				dprintf("PCI: hot plug: link down behind %02x:%02x.%x\n",
+					dev->bus, dev->device, dev->function);
+				if (dev->firmware_restarts == kNoFirmwareRestart)
+					dev->firmware_restarts = 0;
+				forget_restarts(dev, kRestartSettleTime);
 				_HotplugRemove(dev, changes);
+				removed++;
+				continue;
+			} else if (dev->firmware_restarts != kNoFirmwareRestart
+				&& _HotplugWasReconfigured(dev->child)) {
+				// While it has to wait, leave the ports further down alone:
+				// they may not be where we look for them anymore.
+				if (!is_restart_due(dev))
+					continue;
+				if (has_unremovable_controller(dev->child)) {
+					dprintf("PCI: hot plug: the bridges behind %02x:%02x.%x "
+						"changed, but a USB controller there cannot be "
+						"removed\n", dev->bus, dev->device, dev->function);
+					dev->firmware_restarts = kNoFirmwareRestart;
+					dev->firmware_restart_time = system_time();
+					continue;
+				}
+				// the devices can only be reached once the bridges have numbers
+				if (!_HotplugWaitForFirmware(dev->domain, dev->child->bus, 0))
+					continue;
+				if (dev->firmware_restarts < kMaxFirmwareRestarts)
+					dev->firmware_restarts++;
+				dprintf("PCI: hot plug: the bridges behind %02x:%02x.%x "
+					"changed, starting over (%u)\n", dev->bus, dev->device,
+					dev->function, dev->firmware_restarts);
+				_HotplugRestart(dev, changes);
+				dev->firmware_restart_time = system_time();
 				removed++;
 				continue;
 			}
@@ -1097,7 +1508,8 @@ PCI::RescanHotplug(uint32* _added, uint32* _removed, bool retryAll)
 /*!	Looks for hot plug ports whose link does not match what is behind them:
 	a link or a card behind an empty port, or a link that went down while
 	nothing answers behind the port anymore (a link that drops for a moment,
-	while it retrains, leaves the devices alone).
+	while it retrains, leaves the devices alone). Also finds ports where the
+	bridges behind were changed by the firmware.
 */
 void
 PCI::_HotplugCheck(PCIBus* bus, bool& populated, bool& changed)
@@ -1107,16 +1519,24 @@ PCI::_HotplugCheck(PCIBus* bus, bool& populated, bool& changed)
 		if (_IsHotplugPort(dev, &capability)) {
 			PCIDev* behind = dev->child->child;
 			if (behind == NULL) {
-				if (!_IsPortOccupied(dev, capability))
+				if (!_IsPortOccupied(dev, capability)) {
 					dev->retry_interval = dev->retry_time = 0;
-				else if (system_time() >= dev->retry_time)
+					forget_restarts(dev, kRestartSettleTime);
+				} else if (system_time() >= dev->retry_time)
 					changed = true;
 				continue;
 			}
 			populated = true;
+			forget_restarts(dev, kRestartForgetTime);
 			if (!_IsPortLinkUp(dev, capability)
 				&& ReadConfig(behind, PCI_vendor_id, 2) == 0xffff) {
 				changed = true;
+				continue;
+			}
+			if (dev->firmware_restarts != kNoFirmwareRestart
+				&& _HotplugWasReconfigured(dev->child)) {
+				if (is_restart_due(dev))
+					changed = true;
 				continue;
 			}
 		}
