@@ -65,16 +65,14 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 		"/", 512),
 	fInputReport(inputReport),
 	fOutputReport(outputReport),
+	fDecoder(inputReport),
 	fAppleFn(NULL),
 	fAppleFnMode(2),
 	fRepeatDelay(300000),
 	fRepeatRate(35000),
 	fCurrentRepeatDelay(B_INFINITE_TIMEOUT),
 	fCurrentRepeatKey(0),
-	fKeyCount(0),
-	fModifierCount(0),
 	fLastModifiers(0),
-	fCurrentKeys(NULL),
 	fLastKeys(NULL),
 	fHasReader(0),
 	fHasDebugReader(false)
@@ -119,13 +117,6 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 				item->Usage());
 
 			debugUsable = true;
-
-			if (item->UsageID() >= B_HID_UID_KB_LEFT_CONTROL
-				&& item->UsageID() <= B_HID_UID_KB_RIGHT_GUI) {
-				if (fModifierCount < MAX_MODIFIERS)
-					fModifiers[fModifierCount++] = item;
-			} else if (fKeyCount < MAX_KEYS)
-						fKeys[fKeyCount++] = item;
 		}
 	}
 
@@ -146,18 +137,17 @@ KeyboardProtocolHandler::KeyboardProtocolHandler(HIDReport &inputReport,
 #endif
 
 	TRACE("keyboard device with %" B_PRIu32 " keys and %" B_PRIu32
-		" modifiers\n", fKeyCount, fModifierCount);
+		" modifiers\n", fDecoder.KeyCount(), fDecoder.ModifierCount());
 	TRACE("input report: %u; output report: %u\n", inputReport.ID(),
 		outputReport != NULL ? outputReport->ID() : 255);
 
-	fLastKeys = (uint16 *)malloc(fKeyCount * 2 * sizeof(uint16));
-	fCurrentKeys = &fLastKeys[fKeyCount];
+	fLastKeys = (uint32 *)malloc(fDecoder.KeyCount() * sizeof(uint32));
 	if (fLastKeys == NULL) {
 		fStatus = B_NO_MEMORY;
 		return;
 	}
 
-	memset(fLastKeys, 0, fKeyCount * 2 * sizeof(uint16));
+	memset(fLastKeys, 0, fDecoder.KeyCount() * sizeof(uint32));
 
 	// find leds if we have an output report
 	for (uint32 i = 0; i < MAX_LEDS; i++)
@@ -278,13 +268,12 @@ KeyboardProtocolHandler::AddHandlers(HIDDevice &device,
 			if (!item->HasData())
 				continue;
 
-			if (item->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD
-				|| (item->UsagePage() == B_HID_USAGE_PAGE_CONSUMER
-					&& item->Array())
-				|| (item->UsagePage() == B_HID_USAGE_PAGE_BUTTON
-					&& item->Array())) {
+			if (KeyboardReportDecoder::IsKeyItem(*item)
+				|| KeyboardReportDecoder::IsModifier(*item)) {
 				// found at least one item with a keyboard usage or with
-				// a consumer/button usage that is handled like a key
+				// a consumer/button usage that is handled like a key.
+				// Consumer usages come as an array of usage codes or as
+				// a bitmap with one bit per usage.
 //				mayHaveOutput = item->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD;
 				foundKeyboardUsage = true;
 				break;
@@ -565,37 +554,8 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 
 	TRACE("got keyboard input report\n");
 
-	uint8 modifiers = 0;
-	for (uint32 i = 0; i < fModifierCount; i++) {
-		HIDReportItem *modifier = fModifiers[i];
-		if (modifier == NULL)
-			break;
-
-		if (modifier->Extract() == B_OK && modifier->Valid()) {
-			modifiers |= (modifier->Data() & 1)
-				<< (modifier->UsageID() - B_HID_UID_KB_LEFT_CONTROL);
-		}
-	}
-
-	for (uint32 i = 0; i < fKeyCount; i++) {
-		HIDReportItem *key = fKeys[i];
-		if (key == NULL)
-			break;
-
-		if (key->Extract() == B_OK && key->Valid()) {
-			// handle both array and bitmap based keyboard reports
-			if (key->Array()) {
-				fCurrentKeys[i] = key->Data() - key->Minimum();
-			} else {
-				if (key->Data() == 1)
-					fCurrentKeys[i] = key->UsageID();
-				else
-					fCurrentKeys[i] = 0;
-			}
-		}
-		else
-			fCurrentKeys[i] = 0;
-	}
+	fDecoder.DecodeReport();
+	uint8 modifiers = fDecoder.Modifiers();
 
 	bool appleFnPressed = false;
 	if (fAppleFn != NULL && fAppleFn->Extract() == B_OK && fAppleFn->Valid())
@@ -623,167 +583,7 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 
 	fLastModifiers = modifiers;
 
-	static const uint32 kKeyTable[] = {
-		0x00,	// ERROR
-		0x00,	// ERROR
-		0x00,	// ERROR
-		0x00,	// ERROR
-		0x3c,	// A
-		0x50,	// B
-		0x4e,	// C
-		0x3e,	// D
-		0x29,	// E
-		0x3f,	// F
-		0x40,	// G
-		0x41,	// H
-		0x2e,	// I
-		0x42,	// J
-		0x43,	// K
-		0x44,	// L
-		0x52,	// M
-		0x51,	// N
-		0x2f,	// O
-		0x30,	// P
-		0x27,	// Q
-		0x2a,	// R
-		0x3d,	// S
-		0x2b,	// T
-		0x2d,	// U
-		0x4f,	// V
-		0x28,	// W
-		0x4d,	// X
-		0x2c,	// Y
-		0x4c,	// Z
-		0x12,	// 1
-		0x13,	// 2
-		0x14,	// 3
-		0x15,	// 4
-		0x16,	// 5
-		0x17,	// 6
-		0x18,	// 7
-		0x19,	// 8
-		0x1a,	// 9
-		0x1b,	// 0
-		0x47,	// enter
-		0x01,	// Esc
-		0x1e,	// Backspace
-		0x26,	// Tab
-		0x5e,	// Space
-		0x1c,	// -
-		0x1d,	// =
-		0x31,	// [
-		0x32,	// ]
-		0x33,	// backslash
-		0x33,	// backslash
-		0x45,	// ;
-		0x46,	// '
-		0x11,	// `
-		0x53,	// ,
-		0x54,	// .
-		0x55,	// /
-		B_CAPS_LOCK_KEY,	// Caps
-		0x02,	// F1
-		0x03,	// F2
-		0x04,	// F3
-		0x05,	// F4
-		0x06,	// F5
-		0x07,	// F6
-		0x08,	// F7
-		0x09,	// F8
-		0x0a,	// F9
-		0x0b,	// F10
-		0x0c,	// F11
-		0x0d,	// F12
-		0x0e,	// PrintScreen
-		B_SCROLL_KEY,	// Scroll Lock
-		B_PAUSE_KEY,	// Pause (0x7f with Ctrl)
-		0x1f,	// Insert
-		0x20,	// Home
-		0x21,	// Page up
-		0x34,	// Delete
-		0x35,	// End
-		0x36,	// Page down
-		0x63,	// Right arrow
-		0x61,	// Left arrow
-		0x62,	// Down arrow
-		0x57,	// Up arrow
-		0x22,	// Num Lock
-		0x23,	// Pad /
-		0x24,	// Pad *
-		0x25,	// Pad -
-		0x3a,	// Pad +
-		0x5b,	// Pad Enter
-		0x58,	// Pad 1
-		0x59,	// Pad 2
-		0x5a,	// Pad 3
-		0x48,	// Pad 4
-		0x49,	// Pad 5
-		0x4a,	// Pad 6
-		0x37,	// Pad 7
-		0x38,	// Pad 8
-		0x39,	// Pad 9
-		0x64,	// Pad 0
-		0x65,	// Pad .
-		0x69,	// <
-		KEY_Menu,	// Menu
-		0x00,	// Power unmapped
-		B_NUMPAD_EQUAL_KEY,	// Pad =
-		0x00,	// F13 unmapped
-		0x00,	// F14 unmapped
-		0x00,	// F15 unmapped
-		0x00,	// F16 unmapped
-		0x00,	// F17 unmapped
-		0x00,	// F18 unmapped
-		0x00,	// F19 unmapped
-		0x00,	// F20 unmapped
-		0x00,	// F21 unmapped
-		0x00,	// F22 unmapped
-		0x00,	// F23 unmapped
-		0x00,	// F24 unmapped
-		0x00,	// Execute unmapped
-		0x00,	// Help unmapped
-		0x00,	// Menu unmapped
-		0x00,	// Select unmapped
-		0x00,	// Stop unmapped
-		0x00,	// Again unmapped
-		0x00,	// Undo unmapped
-		0x00,	// Cut unmapped
-		0x00,	// Copy unmapped
-		0x00,	// Paste unmapped
-		0x00,	// Find unmapped
-		0x00,	// Mute unmapped
-		0x00,	// Volume up unmapped
-		0x00,	// Volume down unmapped
-		0x00,	// CapsLock unmapped
-		0x00,	// NumLock unmapped
-		0x00,	// Scroll lock unmapped
-		0x70,	// Keypad . on Brazilian ABNT2
-		0x00,	// = sign
-		0x6b,	// Ro (\\ key, japanese)
-		0x6e,	// Katakana/Hiragana, second key right to spacebar, japanese
-		0x6a,	// Yen (macron key, japanese)
-		0x6d,	// Henkan, first key right to spacebar, japanese
-		0x6c,	// Muhenkan, key left to spacebar, japanese
-		0x00,	// Keyboard International6 unmapped
-		0x00,	// Keyboard International7 unmapped
-		0x00,	// Keyboard International8 unmapped
-		0x00,	// Keyboard International9 unmapped
-		0xf0,	// Hangul, korean, Kana, Mac japanese USB
-		0xf1,	// Hangul_Hanja, korean, Eisu, Mac japanese USB
-	};
-
-	static const size_t kKeyTableSize = B_COUNT_OF(kKeyTable);
-
-	bool phantomState = true;
-	for (size_t i = 0; i < fKeyCount; i++) {
-		if (fCurrentKeys[i] != 1
-			|| fKeys[i]->UsagePage() != B_HID_USAGE_PAGE_KEYBOARD) {
-			phantomState = false;
-			break;
-		}
-	}
-
-	if (phantomState) {
+	if (fDecoder.PhantomState()) {
 		// no valid key information is present in this state and we don't
 		// want to overwrite our last buffer as otherwise we generate
 		// spurious key ups now and spurious key downs when leaving the
@@ -794,17 +594,25 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 	static bool sysReqPressed = false;
 
 	bool keyDown = false;
-	uint16 *current = fLastKeys;
-	uint16 *compare = fCurrentKeys;
+	uint32 current[MAX_KEYS];
+	uint32 keyCount = fDecoder.KeyCount();
+	if (keyCount > MAX_KEYS)
+		keyCount = MAX_KEYS;
+	memcpy(current, fLastKeys, keyCount * sizeof(uint32));
 	for (int32 twice = 0; twice < 2; twice++) {
-		for (size_t i = 0; i < fKeyCount; i++) {
-			if (current[i] == 0 || (current[i] == 1
-				&& fKeys[i]->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD))
+		for (size_t i = 0; i < keyCount; i++) {
+			uint32 usage = current[i];
+			uint16 usageID = KeyboardReportDecoder::UsageID(usage);
+			HIDReportItem *item = fDecoder.KeyItem(i);
+			if (usage == 0 || (usageID == 1 && item != NULL
+				&& item->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD))
 				continue;
 
 			bool found = false;
-			for (size_t j = 0; j < fKeyCount; j++) {
-				if (compare[j] == current[i]) {
+			for (size_t j = 0; j < keyCount; j++) {
+				uint32 other = (twice == 0)
+					? fDecoder.KeyUsage(j) : fLastKeys[j];
+				if (other == usage) {
 					found = true;
 					break;
 				}
@@ -815,12 +623,13 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 
 			// a change occured
 			uint32 key = 0;
-			if (fKeys[i]->UsagePage() == B_HID_USAGE_PAGE_KEYBOARD) {
+			if (KeyboardReportDecoder::UsagePage(usage)
+					== B_HID_USAGE_PAGE_KEYBOARD) {
 				bool remapped = false;
 				if (fAppleFn != NULL && fAppleFnMode != 0) {
 					if (!keyDown) {
 						for (uint32 r = 0; r < MAX_REMAPPED; r++) {
-							if (fRemappedKeys[r].hidCode == current[i]) {
+							if (fRemappedKeys[r].hidCode == usageID) {
 								key = fRemappedKeys[r].emittedKey;
 								fRemappedKeys[r].hidCode = 0;
 								fRemappedKeys[r].emittedKey = 0;
@@ -829,13 +638,13 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 							}
 						}
 					} else {
-						uint32 mapped = _MapAppleKey(current[i],
+						uint32 mapped = _MapAppleKey(usageID,
 							appleFnPressed, fAppleFnMode);
 						if (mapped != 0) {
 							for (uint32 r = 0; r < MAX_REMAPPED; r++) {
 								if (fRemappedKeys[r].hidCode == 0
-									|| fRemappedKeys[r].hidCode == current[i]) {
-									fRemappedKeys[r].hidCode = current[i];
+									|| fRemappedKeys[r].hidCode == usageID) {
+									fRemappedKeys[r].hidCode = usageID;
 									fRemappedKeys[r].emittedKey = mapped;
 									key = mapped;
 									remapped = true;
@@ -846,8 +655,8 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 					}
 				}
 
-				if (!remapped && current[i] < kKeyTableSize)
-					key = kKeyTable[current[i]];
+				if (!remapped)
+					key = KeyboardReportDecoder::HaikuKeyCode(usage);
 
 				if (key == B_PAUSE_KEY && (modifiers & ALT_KEYS) != 0)
 					key = KEY_Break;
@@ -855,7 +664,7 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 					key = KEY_SysRq;
 					sysReqPressed = keyDown;
 				} else if (sysReqPressed && keyDown
-					&& current[i] >= 4 && current[i] <= 29
+					&& usageID >= 4 && usageID <= 29
 					&& (fLastModifiers & ALT_KEYS) != 0) {
 					// Alt-SysReq+letter was pressed
 #ifdef KEYBOARD_SUPPORTS_KDL
@@ -867,7 +676,7 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 						= fInputReport.Parser()->MaxReportSize(HID_REPORT_TYPE_INPUT);
 #endif
 
-					char letter = current[i] - 4 + 'a';
+					char letter = usageID - 4 + 'a';
 
 					if (debug_emergency_key_pressed(letter)) {
 						// we probably have lost some keys, so reset our key
@@ -880,7 +689,7 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 
 			if (key == 0) {
 				// unmapped normal key or consumer/button key
-				key = fInputReport.Usages()[0] + current[i];
+				key = KeyboardReportDecoder::HaikuKeyCode(usage);
 			}
 
 			_WriteKey(key, keyDown);
@@ -898,12 +707,12 @@ KeyboardProtocolHandler::_ReadReport(bigtime_t timeout, uint32 *cookie)
 			}
 		}
 
-		current = fCurrentKeys;
-		compare = fLastKeys;
+		for (size_t i = 0; i < keyCount; i++)
+			current[i] = fDecoder.KeyUsage(i);
 		keyDown = true;
 	}
 
-	memcpy(fLastKeys, fCurrentKeys, fKeyCount * sizeof(uint16));
+	memcpy(fLastKeys, current, keyCount * sizeof(uint32));
 	return B_OK;
 }
 

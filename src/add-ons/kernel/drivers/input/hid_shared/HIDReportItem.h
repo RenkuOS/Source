@@ -15,7 +15,8 @@ public:
 									uint32 bitOffset, uint8 bitLength,
 									bool hasData, bool isArray, bool isRelative,
 									uint32 minimum, uint32 maximum,
-									uint32 usage);
+									uint32 usage, uint32 usageOffset,
+									uint32 usageCount);
 
 		HIDReport *				Report() { return fReport; };
 
@@ -37,6 +38,8 @@ public:
 		uint16					UsageID();
 
 		uint32					Usage() { return fUsage; };
+		uint32					UsageOffset() { return fUsageOffset; };
+		uint32					UsageCount() { return fUsageCount; };
 
 		status_t				Extract();
 		status_t				Insert();
@@ -68,6 +71,8 @@ private:
 		uint8					fUnitExponent;
 		uint32					fUnit;
 		uint32					fUsage;
+		uint32					fUsageOffset;
+		uint32					fUsageCount;
 
 		uint32					fData;
 		bool					fValid;

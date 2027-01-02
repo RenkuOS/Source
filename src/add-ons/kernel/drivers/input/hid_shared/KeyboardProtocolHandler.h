@@ -6,6 +6,7 @@
 #define USB_KEYBOARD_PROTOCOL_HANDLER_H
 
 
+#include "KeyboardReportDecoder.h"
 #include "ProtocolHandler.h"
 
 #include <lock.h>
@@ -15,8 +16,6 @@ class HIDReportItem;
 class HIDCollection;
 
 
-#define MAX_MODIFIERS	16
-#define MAX_KEYS		128
 #define MAX_LEDS		3
 #define MAX_REMAPPED	8
 
@@ -54,9 +53,8 @@ private:
 
 			HIDReport &			fInputReport;
 			HIDReport *			fOutputReport;
+			KeyboardReportDecoder	fDecoder;
 
-			HIDReportItem *		fModifiers[MAX_MODIFIERS];
-			HIDReportItem *		fKeys[MAX_KEYS];
 			HIDReportItem *		fLEDs[MAX_LEDS];
 			HIDReportItem *		fAppleFn;
 			uint8				fAppleFnMode;
@@ -67,12 +65,8 @@ private:
 			bigtime_t			fCurrentRepeatDelay;
 			uint32				fCurrentRepeatKey;
 
-			uint32				fKeyCount;
-			uint32				fModifierCount;
-
 			uint8				fLastModifiers;
-			uint16 *			fCurrentKeys;
-			uint16 *			fLastKeys;
+			uint32 *			fLastKeys;
 
 			int32				fHasReader;
 			bool				fHasDebugReader;

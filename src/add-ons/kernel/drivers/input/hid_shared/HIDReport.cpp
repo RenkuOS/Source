@@ -136,12 +136,14 @@ HIDReport::AddMainItem(global_item_state &globalState,
 		return B_OK;
 	}
 
+	uint32 usageOffset = fUsages.Count();
 	for (uint32 n = 0; n <localState.usage_stack_used; n++) {
 		if (fUsages.PushBack(localState.usage_stack[n].u.extended) != B_OK) {
 			TRACE_ALWAYS("no memory allocating usages\n");
 			break;
 		}
 	}
+	uint32 usageCount = fUsages.Count() - usageOffset;
 
 	usage_value page;
 
@@ -161,7 +163,7 @@ HIDReport::AddMainItem(global_item_state &globalState,
 		HIDReportItem *item = new(std::nothrow) HIDReportItem(this,
 			fReportSize, globalState.report_size, mainData.data_constant == 0,
 			mainData.array_variable == 0, mainData.relative != 0,
-			logicalMinimum, logicalMaximum, usage);
+			logicalMinimum, logicalMaximum, usage, usageOffset, usageCount);
 		if (item == NULL) {
 			// users of the item lists don't all expect NULL entries
 			TRACE_ALWAYS("no memory when creating report item\n");

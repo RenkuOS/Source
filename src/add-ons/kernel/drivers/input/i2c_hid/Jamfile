@@ -32,6 +32,7 @@ KernelAddon i2c_hid :
 
 	JoystickProtocolHandler.cpp
 	KeyboardProtocolHandler.cpp
+	KeyboardReportDecoder.cpp
 	MouseProtocolHandler.cpp
 	MouseReportDecoder.cpp
 	TabletProtocolHandler.cpp
