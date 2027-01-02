@@ -66,7 +66,7 @@ copy_from_user_value(Type& value, const Type* userValue)
 	if (userValue == NULL)
 		return B_BAD_VALUE;
 
-	if (!IS_USER_ADDRESS(userValue))
+	if (!is_user_address_range(userValue, sizeof(Type)))
 		return B_BAD_ADDRESS;
 
 	return user_memcpy(&value, userValue, sizeof(Type));
@@ -80,7 +80,7 @@ copy_to_user_value(Type* userValue, const Type& value)
 	if (userValue == NULL)
 		return B_BAD_VALUE;
 
-	if (!IS_USER_ADDRESS(userValue))
+	if (!is_user_address_range(userValue, sizeof(Type)))
 		return B_BAD_ADDRESS;
 
 	return user_memcpy(userValue, &value, sizeof(Type));
@@ -380,7 +380,7 @@ _user_get_disk_device_data(partition_id id, bool deviceOnly,
 		device->WriteUserData(writer);
 		size_t neededSize = writer.AllocatedSize();
 		if (_neededSize != NULL) {
-			status_t error = copy_ref_var_to_user(neededSize, _neededSize);
+			status_t error = copy_to_user_value(_neededSize, neededSize);
 			if (error != B_OK)
 				return error;
 		}
@@ -388,7 +388,7 @@ _user_get_disk_device_data(partition_id id, bool deviceOnly,
 		// then we're done
 		if (buffer == NULL || bufferSize < neededSize)
 			return B_BUFFER_OVERFLOW;
-		if (!IS_USER_ADDRESS(buffer))
+		if (!is_user_address_range(buffer, neededSize))
 			return B_BAD_ADDRESS;
 		// otherwise allocate a kernel buffer
 		user_disk_device_data *kernelBuffer
