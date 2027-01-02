@@ -6,6 +6,8 @@
 
 #include <NetworkSettingsAddOn.h>
 
+#include <algorithm>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -192,10 +194,23 @@ BNetworkInterfaceListItem::Update(BView* owner, const BFont* font)
 	float lineHeight = ceilf(height.ascent) + ceilf(height.descent)
 		+ ceilf(height.leading);
 	fLineOffset = 2 + ceilf(height.ascent + height.leading / 2);
+	float itemHeight = lineHeight + 4;
+
+	const float scale = ui_scale();
+	if (scale != 1.0f) {
+		// as at 100%, scaled
+		BFont font100(*font);
+		font100.SetSize(font->Size() / scale);
+		font100.GetHeight(&height);
+		fLineOffset = roundf((2 + ceilf(height.ascent + height.leading / 2))
+			* scale);
+		itemHeight = std::max(itemHeight, roundf((ceilf(height.ascent)
+			+ ceilf(height.descent) + ceilf(height.leading) + 4) * scale));
+	}
 
 	SetWidth(owner->StringWidth(fLabel) + 2 * fSpacing
 		+ _AddressFont().StringWidth(fAddress.String()));
-	SetHeight(lineHeight + 4);
+	SetHeight(itemHeight);
 }
 
 

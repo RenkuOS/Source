@@ -35,6 +35,39 @@
 #endif
 
 
+/*!	Fills the pixels of the cells \a left, \a top to \a right, \a bottom of
+	a drawing made at 100% from \a origin, at the current scale. A cell is a
+	pixel at 100%.
+*/
+static void
+fill_cells(DrawingEngine* engine, BPoint origin, float left, float top,
+	float right, float bottom, const rgb_color& color)
+{
+	engine->FillRect(BRect(origin.x + roundf(left * gUIScale),
+		origin.y + roundf(top * gUIScale),
+		origin.x + roundf((right + 1) * gUIScale) - 1,
+		origin.y + roundf((bottom + 1) * gUIScale) - 1), color);
+}
+
+
+/*!	Returns how many cells \a size pixels (a width or height) cover.
+*/
+static float
+cells(float size)
+{
+	return roundf((size + 1) / gUIScale) - 1;
+}
+
+
+/*!	Returns \a size pixels at 100% at the current scale.
+*/
+static float
+scaled(float size)
+{
+	return roundf(size * gUIScale);
+}
+
+
 MacDecorAddOn::MacDecorAddOn(image_id id, const char* name)
 	:
 	DecorAddOn(id, name)
@@ -215,12 +248,10 @@ MacDecorator::_DoLayout()
 	if (hasTab) {
 		fBorderRect.top += 3;
 
-		font_height fontHeight;
-		fDrawState.Font().GetHeight(fontHeight);
-
-		// TODO the tab is drawn in a fixed height for now
+		// TODO the tab is drawn in a fixed height for now, 20 pixels at
+		// 100%, scaled
 		fTitleBarRect.Set(fFrame.left - fBorderWidth,
-			fFrame.top - 22,
+			fFrame.top - 2 - scaled(20),
 			((fFrame.right - fFrame.left) < 32.0 ?
 				fFrame.left + 32.0 : fFrame.right) + fBorderWidth,
 			fFrame.top - 3);
@@ -231,18 +262,23 @@ MacDecorator::_DoLayout()
 			tab->tabRect = fTitleBarRect;
 				// TODO actually handle multiple tabs
 
+			// the buttons cover 13 pixels at 100%
+			const float buttonSize = scaled(13) - 1;
+			const float buttonOffset = scaled(4);
 			tab->zoomRect = fTitleBarRect;
-			tab->zoomRect.left = tab->zoomRect.right - 12;
-			tab->zoomRect.bottom = tab->zoomRect.top + 12;
-			tab->zoomRect.OffsetBy(-4, 4);
+			tab->zoomRect.left = tab->zoomRect.right - buttonSize;
+			tab->zoomRect.bottom = tab->zoomRect.top + buttonSize;
+			tab->zoomRect.OffsetBy(-buttonOffset, buttonOffset);
 
 			tab->closeRect = tab->zoomRect;
 			tab->minimizeRect = tab->zoomRect;
 
-			tab->closeRect.OffsetTo(fTitleBarRect.left + 4,
-				fTitleBarRect.top + 4);
+			tab->closeRect.OffsetTo(fTitleBarRect.left + buttonOffset,
+				fTitleBarRect.top + buttonOffset);
 
-			tab->zoomRect.OffsetBy(0 - (tab->zoomRect.Width() + 4), 0);
+			// 3 pixels between the buttons at 100%
+			tab->zoomRect.OffsetBy(0 - (tab->zoomRect.Width() + scaled(3) + 1),
+				0);
 			if (Title(tab) != NULL && fDrawingEngine != NULL) {
 				tab->truncatedTitle = Title(tab);
 				fDrawingEngine->SetFont(fDrawState.Font());
@@ -250,18 +286,19 @@ MacDecorator::_DoLayout()
 					= (int32)fDrawingEngine->StringWidth(Title(tab),
 						strlen(Title(tab)));
 
+				const float textInset = scaled(5);
 				if (tab->truncatedTitleLength < (tab->zoomRect.left
-						- tab->closeRect.right - 10)) {
+						- tab->closeRect.right - 2 * textInset)) {
 					// start with offset from closerect.right
-					tab->textOffset = int(((tab->zoomRect.left - 5)
-						- (tab->closeRect.right + 5)) / 2);
+					tab->textOffset = int(((tab->zoomRect.left - textInset)
+						- (tab->closeRect.right + textInset)) / 2);
 					tab->textOffset -= int(tab->truncatedTitleLength / 2);
 
 					// now make it the offset from fTabRect.left
-					tab->textOffset += int(tab->closeRect.right + 5
+					tab->textOffset += int(tab->closeRect.right + textInset
 						- fTitleBarRect.left);
 				} else
-					tab->textOffset = int(tab->closeRect.right) + 5;
+					tab->textOffset = int(tab->closeRect.right) + textInset;
 			} else
 				tab->textOffset = 0;
 		}
@@ -533,60 +570,36 @@ MacDecorator::_DrawTab(Decorator::Tab* tab, BRect invalid)
 		else
 			right = tab->tabRect.right;
 
-		if (tab->tabRect.left + tab->textOffset > left + 5) {
-			RGBColor dark(115, 115, 115);
+		// at 100% scaled; the lines are a cell high
+		if (tab->tabRect.left + tab->textOffset > left + scaled(5)) {
+			const rgb_color light = fFrameHighColor;
+			const rgb_color dark = RGBColor(115, 115, 115);
+			const float textLeft = tab->tabRect.left + tab->textOffset;
 
 			// Left side
 
-			BPoint offset(left + 5, tab->closeRect.top);
-			BPoint pt2(tab->tabRect.left + tab->textOffset - 5,
-				tab->closeRect.top);
-
-			fDrawState.SetHighColor(RGBColor(fFrameHighColor));
+			BPoint origin(0, tab->closeRect.top);
 			for (int32 i = 0; i < 6; i++) {
-				fDrawingEngine->StrokeLine(offset, pt2,
-					fDrawState.HighColor());
-				offset.y += 2;
-				pt2.y += 2;
-			}
-
-			offset.Set(left + 6, tab->closeRect.top + 1);
-			pt2.Set(tab->tabRect.left + tab->textOffset - 4,
-				tab->closeRect.top + 1);
-
-			fDrawState.SetHighColor(dark);
-			for (int32 i = 0; i < 6; i++) {
-				fDrawingEngine->StrokeLine(offset, pt2,
-					fDrawState.HighColor());
-				offset.y += 2;
-				pt2.y += 2;
+				fDrawingEngine->FillRect(BRect(left + scaled(5),
+					origin.y + scaled(2 * i), textLeft - scaled(4) - 1,
+					origin.y + scaled(2 * i + 1) - 1), light);
+				fDrawingEngine->FillRect(BRect(left + scaled(6),
+					origin.y + scaled(2 * i + 1), textLeft - scaled(3) - 1,
+					origin.y + scaled(2 * i + 2) - 1), dark);
 			}
 
 			// Right side
 
-			offset.Set(tab->tabRect.left + tab->textOffset
-				+ tab->truncatedTitleLength + 3, tab->zoomRect.top);
-			pt2.Set(right - 8, tab->zoomRect.top);
-
-			if (offset.x < pt2.x) {
-				fDrawState.SetHighColor(RGBColor(fFrameHighColor));
+			const float textRight = textLeft + tab->truncatedTitleLength;
+			origin.y = tab->zoomRect.top;
+			if (textRight + scaled(3) < right - scaled(7) - 1) {
 				for (int32 i = 0; i < 6; i++) {
-					fDrawingEngine->StrokeLine(offset, pt2,
-						fDrawState.HighColor());
-					offset.y += 2;
-					pt2.y += 2;
-				}
-
-				offset.Set(tab->tabRect.left + tab->textOffset
-					+ tab->truncatedTitleLength + 4, tab->zoomRect.top + 1);
-				pt2.Set(right - 7, tab->zoomRect.top + 1);
-
-				fDrawState.SetHighColor(dark);
-				for(int32 i = 0; i < 6; i++) {
-					fDrawingEngine->StrokeLine(offset, pt2,
-						fDrawState.HighColor());
-					offset.y += 2;
-					pt2.y += 2;
+					fDrawingEngine->FillRect(BRect(textRight + scaled(3),
+						origin.y + scaled(2 * i), right - scaled(7) - 1,
+						origin.y + scaled(2 * i + 1) - 1), light);
+					fDrawingEngine->FillRect(BRect(textRight + scaled(4),
+						origin.y + scaled(2 * i + 1), right - scaled(6) - 1,
+						origin.y + scaled(2 * i + 2) - 1), dark);
 				}
 			}
 		}
@@ -636,12 +649,13 @@ MacDecorator::_DrawTitle(Decorator::Tab* tab, BRect rect)
 
 	tab->truncatedTitle = Title(tab);
 	fDrawState.Font().TruncateString(&tab->truncatedTitle, B_TRUNCATE_END,
-		(tab->zoomRect.left - 5) - (tab->closeRect.right + 5));
+		(tab->zoomRect.left - scaled(5)) - (tab->closeRect.right + scaled(5)));
 	fDrawingEngine->SetFont(fDrawState.Font());
 
+	// the baseline is 15 pixels below the top at 100%
 	fDrawingEngine->DrawString(tab->truncatedTitle, tab->truncatedTitle.Length(),
 		BPoint(fTitleBarRect.left + tab->textOffset,
-			tab->closeRect.bottom - 1));
+			fTitleBarRect.top + scaled(15)));
 }
 
 
@@ -657,13 +671,13 @@ MacDecorator::_DrawZoom(Decorator::Tab* tab, bool direct, BRect rect)
 {
 	_DrawButton(tab, direct, rect, tab->zoomPressed);
 
-	rect.top++;
-	rect.left++;
-	rect.bottom = rect.top + 6;
-	rect.right = rect.left + 6;
-
-	fDrawState.SetHighColor(RGBColor(33, 33, 33));
-	fDrawingEngine->StrokeRect(rect, fDrawState.HighColor());
+	// a box from cell 1 to 7
+	const rgb_color color = RGBColor(33, 33, 33);
+	const BPoint origin = rect.LeftTop();
+	fill_cells(fDrawingEngine, origin, 1, 1, 7, 1, color);
+	fill_cells(fDrawingEngine, origin, 1, 7, 7, 7, color);
+	fill_cells(fDrawingEngine, origin, 1, 1, 1, 7, color);
+	fill_cells(fDrawingEngine, origin, 7, 1, 7, 7, color);
 }
 
 
@@ -672,10 +686,15 @@ MacDecorator::_DrawMinimize(Decorator::Tab* tab, bool direct, BRect rect)
 {
 	_DrawButton(tab, direct, rect, tab->minimizePressed);
 
-	rect.InsetBy(1, 5);
-
-	fDrawState.SetHighColor(RGBColor(33, 33, 33));
-	fDrawingEngine->StrokeRect(rect, fDrawState.HighColor());
+	// a box inset by 1 and 5 cells
+	const rgb_color color = RGBColor(33, 33, 33);
+	const BPoint origin = rect.LeftTop();
+	const float right = cells(rect.Width()) - 1;
+	const float bottom = cells(rect.Height()) - 5;
+	fill_cells(fDrawingEngine, origin, 1, 5, right, 5, color);
+	fill_cells(fDrawingEngine, origin, 1, bottom, right, bottom, color);
+	fill_cells(fDrawingEngine, origin, 1, 5, 1, bottom, color);
+	fill_cells(fDrawingEngine, origin, right, 5, right, bottom, color);
 }
 
 
@@ -866,47 +885,43 @@ void
 MacDecorator::_DrawButton(Decorator::Tab* tab, bool direct, BRect r,
 	bool down)
 {
-	BRect rect(r);
-
-	BPoint offset(r.LeftTop()), pt2(r.RightTop());
+	// in cells, so that it is exactly twice as large at 200%
+	const BPoint origin = r.LeftTop();
+	const float right = cells(r.Width());
+	const float bottom = cells(r.Height());
 
 	// Topleft dark grey border
-	pt2.x--;
-	fDrawingEngine->SetHighColor(RGBColor(136, 136, 136));
-	fDrawingEngine->StrokeLine(offset, pt2);
-
-	pt2 = r.LeftBottom();
-	pt2.y--;
-	fDrawingEngine->StrokeLine(offset, pt2);
+	const rgb_color darkGrey = RGBColor(136, 136, 136);
+	fill_cells(fDrawingEngine, origin, 0, 0, right - 1, 0, darkGrey);
+	fill_cells(fDrawingEngine, origin, 0, 0, 0, bottom - 1, darkGrey);
 
 	// Bottomright white border
-	offset = r.RightBottom();
-	pt2 = r.RightTop();
-	pt2.y++;
-	fDrawingEngine->SetHighColor(RGBColor(255, 255, 255));
-	fDrawingEngine->StrokeLine(offset, pt2);
-
-	pt2 = r.LeftBottom();
-	pt2.x++;
-	fDrawingEngine->StrokeLine(offset, pt2);
+	const rgb_color white = RGBColor(255, 255, 255);
+	fill_cells(fDrawingEngine, origin, right, 1, right, bottom, white);
+	fill_cells(fDrawingEngine, origin, 1, bottom, right, bottom, white);
 
 	// Black outline
-	rect.InsetBy(1, 1);
-	fDrawingEngine->SetHighColor(RGBColor(33, 33, 33));
-	fDrawingEngine->StrokeRect(rect);
+	const rgb_color black = RGBColor(33, 33, 33);
+	fill_cells(fDrawingEngine, origin, 1, 1, right - 1, 1, black);
+	fill_cells(fDrawingEngine, origin, 1, bottom - 1, right - 1, bottom - 1,
+		black);
+	fill_cells(fDrawingEngine, origin, 1, 1, 1, bottom - 1, black);
+	fill_cells(fDrawingEngine, origin, right - 1, 1, right - 1, bottom - 1,
+		black);
 
 	// Double-shaded button
-	rect.InsetBy(1, 1);
-	fDrawingEngine->SetHighColor(RGBColor(140, 140, 140));
-	fDrawingEngine->StrokeLine(rect.RightBottom(), rect.RightTop());
-	fDrawingEngine->StrokeLine(rect.RightBottom(), rect.LeftBottom());
-	fDrawingEngine->SetHighColor(RGBColor(206, 206, 206));
-	fDrawingEngine->StrokeLine(rect.LeftBottom(), rect.LeftTop());
-	fDrawingEngine->StrokeLine(rect.LeftTop(), rect.RightTop());
-	fDrawingEngine->SetHighColor(RGBColor(255, 255, 255));
-	fDrawingEngine->StrokeLine(rect.LeftTop(), rect.LeftTop());
+	const rgb_color shadow = RGBColor(140, 140, 140);
+	fill_cells(fDrawingEngine, origin, right - 2, 2, right - 2, bottom - 2,
+		shadow);
+	fill_cells(fDrawingEngine, origin, 2, bottom - 2, right - 2, bottom - 2,
+		shadow);
+	const rgb_color light = RGBColor(206, 206, 206);
+	fill_cells(fDrawingEngine, origin, 2, 2, 2, bottom - 2, light);
+	fill_cells(fDrawingEngine, origin, 2, 2, right - 2, 2, light);
+	fill_cells(fDrawingEngine, origin, 2, 2, 2, 2, white);
 
-	rect.InsetBy(1, 1);
+	BRect rect(r.left + scaled(3), r.top + scaled(3),
+		r.left + scaled(right - 2) - 1, r.top + scaled(bottom - 2) - 1);
 	_DrawBlendedRect(fDrawingEngine, rect, !down);
 }
 

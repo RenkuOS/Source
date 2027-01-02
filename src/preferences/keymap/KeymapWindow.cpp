@@ -13,6 +13,7 @@
 
 #include "KeymapWindow.h"
 
+#include <math.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -104,7 +105,8 @@ KeymapWindow::KeymapWindow()
 
 	fKeyboardLayoutView = new KeyboardLayoutView("layout");
 	fKeyboardLayoutView->SetKeymap(&fCurrentMap);
-	fKeyboardLayoutView->SetExplicitMinSize(BSize(B_SIZE_UNSET, 192));
+	fKeyboardLayoutView->SetExplicitMinSize(
+		BSize(B_SIZE_UNSET, 192 * ui_scale()));
 
 	fTextControl = new BTextControl(B_TRANSLATE("Sample and clipboard:"),
 		"", NULL);
@@ -277,6 +279,13 @@ KeymapWindow::MessageReceived(BMessage* message)
 
 		case kMsgSwitchShortcuts:
 			_SwitchShortcutKeys();
+			break;
+
+		case B_FONTS_UPDATED:
+			fKeyboardLayoutView->SetExplicitMinSize(
+				BSize(B_SIZE_UNSET, 192 * ui_scale()));
+			_SetListViewSize(fSystemListView);
+			_SetListViewSize(fUserListView);
 			break;
 
 		case kMsgMenuFontChanged:
@@ -504,7 +513,7 @@ KeymapWindow::MessageReceived(BMessage* message)
 BMenuBar*
 KeymapWindow::_CreateMenu()
 {
-	BMenuBar* menuBar = new BMenuBar(Bounds(), "menubar");
+	BMenuBar* menuBar = new BMenuBar("menubar");
 
 	// Create the File menu
 	BMenu* menu = new BMenu(B_TRANSLATE("File"));
@@ -993,7 +1002,8 @@ KeymapWindow::_SetListViewSize(BListView* listView)
 			minWidth = width;
 	}
 
-	listView->SetExplicitMinSize(BSize(minWidth + 8, 32));
+	listView->SetExplicitMinSize(
+		BSize(minWidth + 8 * ui_scale(), 32 * ui_scale()));
 }
 
 
@@ -1085,7 +1095,7 @@ KeymapWindow::_LoadSettings(BRect& windowFrame)
 		windowFrame.right = 899;
 		windowFrame.bottom = 349;
 	}
-	float scaling = be_plain_font->Size() / 12.0f;
+	float scaling = ui_scale();
 	windowFrame.right *= scaling;
 	windowFrame.bottom *= scaling;
 
@@ -1097,8 +1107,17 @@ KeymapWindow::_LoadSettings(BRect& windowFrame)
 		if (status == B_OK) {
 			BRect frame;
 			status = settings.FindRect("window frame", &frame);
-			if (status == B_OK)
+			if (status == B_OK) {
 				windowFrame = frame;
+				if (settings.GetBool("window size at 100%")) {
+					// sized as BWindow sizes a window on a change of the
+					// scale; older settings have it in pixels
+					windowFrame.right = roundf(windowFrame.left
+						+ (frame.Width() + 1) * scaling - 1);
+					windowFrame.bottom = roundf(windowFrame.top
+						+ (frame.Height() + 1) * scaling - 1);
+				}
+			}
 
 			const char* layoutPath;
 			if (settings.FindString("keyboard layout", &layoutPath) == B_OK)
@@ -1119,8 +1138,15 @@ KeymapWindow::_SaveSettings()
 	if (status != B_OK)
 		return status;
 
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
 	BMessage settings('keym');
-	settings.AddRect("window frame", Frame());
+	settings.AddRect("window frame", frame);
+	settings.AddBool("window size at 100%", true);
 
 	BPath path = _GetMarkedKeyboardLayoutPath(fLayoutMenu);
 	if (path.InitCheck() == B_OK)

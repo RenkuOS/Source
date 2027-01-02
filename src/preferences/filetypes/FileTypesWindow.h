@@ -46,6 +46,7 @@ public:
 private:
 			BRect				_Frame(const BMessage& settings) const;
 			void				_ShowSnifferRule(bool show);
+			void				_UpdateTypeListMinSize();
 			void				_UpdateExtensions(BMimeType* type);
 			void				_AdoptPreferredApplication(BMessage* message,
 									bool sameAs);

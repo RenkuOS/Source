@@ -35,6 +35,7 @@
 #define SETTINGS_FILE		"Backgrounds_settings"
 
 
+class BSpaceLayoutItem;
 class ImageFilePanel;
 
 
@@ -68,9 +69,16 @@ public:
 								FramePart(int32 part);
 
 	virtual	void				Draw(BRect rect);
+	virtual	void				MessageReceived(BMessage* message);
 			void				SetDesktop(bool isDesktop);
 
 private:
+			float				_Scaled(float size) const;
+			BRect				_Scaled(BRect rect) const;
+			void				_Line(BPoint start, BPoint end);
+			void				_Fill(BRect rect);
+			void				_FillRoundRect(BRect rect, float radius);
+			void				_StrokeRoundRect(BRect rect, float radius);
 			void				_SetSizeAndAlignment();
 
 			int32				fFramePart;
@@ -91,6 +99,9 @@ protected:
 	virtual	void				MouseMoved(BPoint point, uint32 transit,
 									const BMessage* message);
 	virtual	void				AttachedToWindow();
+	virtual	void				MessageReceived(BMessage* message);
+
+			void				_SetSize();
 
 			BPoint				fOldPoint;
 			float				fXRatio;
@@ -130,6 +141,7 @@ protected:
 			void				_UpdatePreview();
 			void				_UpdateButtons();
 			void				_SetDesktop(bool isDesktop);
+			float				_PreviewStrutHeight();
 			void				_AddRecentFolder(BPath path,
 									bool notifyApp = false);
 
@@ -142,6 +154,9 @@ protected:
 			BackgroundImage::Mode	_FindPlacementMode();
 
 			BColorControl*		fPicker;
+			BBox*				fPreviewBox;
+			BBox*				fRightBox;
+			BSpaceLayoutItem*	fPreviewStrut;
 			BButton*			fApply;
 			BButton*			fRevert;
 			BCheckBox*			fIconLabelOutline;
