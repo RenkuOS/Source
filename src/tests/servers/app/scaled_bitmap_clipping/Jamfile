@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app scaled_bitmap_clipping ;
+
+# Tests the running app_server.
+SimpleTest scaled_bitmap_clipping_test :
+	scaled_bitmap_clipping_test.cpp
+	: be [ TargetLibsupc++ ]
+;
