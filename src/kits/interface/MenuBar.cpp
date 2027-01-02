@@ -21,8 +21,10 @@
 #include <Window.h>
 
 #include <AppMisc.h>
+#include <ApplicationPrivate.h>
 #include <binary_compatibility/Interface.h>
 #include <MenuPrivate.h>
+#include <PortLink.h>
 #include <TokenSpace.h>
 #include <InterfaceDefs.h>
 
@@ -550,6 +552,7 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 {
 	// TODO: Cleanup, merge some "if" blocks if possible
 	BMenuItem* item = NULL;
+	const team_id server = BApplication::Private::ServerLink()->TargetTeam();
 	fState = MENU_STATE_TRACKING;
 	fChosenItem = NULL;
 		// we will use this for keyboard selection
@@ -647,6 +650,8 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 
 				GetMouse(&newWhere, &newButtons);
 				UnlockLooper();
+				if (BPrivate::MenuPrivate::IsServerGone(server))
+					fState = MENU_STATE_CLOSED;
 			} while (newWhere == where && newButtons == buttons
 				&& fState == MENU_STATE_TRACKING);
 
@@ -677,6 +682,8 @@ BMenuBar::_Track(int32* action, int32 startIndex, bool showMenu)
 		if (fSelected != NULL)
 			_SelectItem(NULL);
 
+		if (BPrivate::MenuPrivate::IsServerGone(server))
+			fChosenItem = NULL;
 		if (fChosenItem != NULL)
 			fChosenItem->Invoke();
 

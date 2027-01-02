@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app reconnect_menu ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests libbe against the running app_server.
+SimpleTest reconnect_menu_test :
+	reconnect_menu_test.cpp
+	: be [ TargetLibsupc++ ]
+;

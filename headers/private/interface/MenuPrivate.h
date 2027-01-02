@@ -62,6 +62,8 @@ public:
 			void				QuitTracking(bool thisMenuOnly = true);
 			bool				HasSubmenus() { return fMenu->fHasSubmenus; }
 
+	static	bool				IsServerGone(team_id server);
+
 	static	status_t			CreateBitmaps();
 	static	void				DeleteBitmaps();
 

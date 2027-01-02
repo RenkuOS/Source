@@ -217,6 +217,20 @@ MenuPrivate::QuitTracking(bool thisMenuOnly)
 }
 
 
+/*!	Returns whether the app_server that ran as team \a server when tracking
+	began no longer exists. BView::GetMouse() then reports a released button,
+	but nobody knows where, or whether, the user released it: the menu has to
+	close without choosing an item.
+*/
+/* static */
+bool
+MenuPrivate::IsServerGone(team_id server)
+{
+	team_info info;
+	return get_team_info(server, &info) != B_OK;
+}
+
+
 /* static */
 status_t
 MenuPrivate::CreateBitmaps()
