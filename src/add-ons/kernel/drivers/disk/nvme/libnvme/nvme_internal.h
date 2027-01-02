@@ -103,6 +103,24 @@
 #define NVME_QUIRK_NO_ASPM		0x20
 
 /*
+ * Some controllers reset themselves and lose data when more than one I/O
+ * command is outstanding: use a single I/O queue holding a single command.
+ */
+#define NVME_QUIRK_QDEPTH_ONE		0x40
+
+/*
+ * Writing to these controllers has not been tested enough: they are read-only
+ * unless the user allows more.
+ */
+#define NVME_QUIRK_READ_ONLY		0x80
+
+/*
+ * Some controllers answer a 64 bit read of a register with all ones: access
+ * their 64 bit registers in two halves.
+ */
+#define NVME_QUIRK_SPLIT_REGISTERS	0x100
+
+/*
  * Queues may consist of a contiguous block of physical
  * memory or optionally a non-contiguous set of physical
  * memory pages (defined by a Physical Region Pages List)
@@ -755,12 +773,40 @@ extern int nvme_ns_construct(struct nvme_ctrlr *ctrlr,
 	nvme_mmio_read_4((__u32 *)&(sc)->regs->reg)
 
 #define nvme_reg_mmio_read_8(sc, reg)		\
-	nvme_mmio_read_8((__u64 *)&(sc)->regs->reg)
+	nvme_ctrlr_mmio_read_8(sc, (__u64 *)&(sc)->regs->reg)
 
 #define nvme_reg_mmio_write_4(sc, reg, val)	\
 	nvme_mmio_write_4((__u32 *)&(sc)->regs->reg, val)
 
 #define nvme_reg_mmio_write_8(sc, reg, val)	\
-	nvme_mmio_write_8((__u64 *)&(sc)->regs->reg, val)
+	nvme_ctrlr_mmio_write_8(sc, (__u64 *)&(sc)->regs->reg, val)
+
+static inline __u64 nvme_ctrlr_mmio_read_8(struct nvme_ctrlr *ctrlr,
+					   volatile __u64 *addr)
+{
+	volatile __u32 *addr32 = (volatile __u32 *)addr;
+	__u64 val;
+
+	if ((ctrlr->quirks & NVME_QUIRK_SPLIT_REGISTERS) == 0)
+		return nvme_mmio_read_8(addr);
+
+	val = nvme_mmio_read_4(&addr32[0]);
+	val |= (__u64)nvme_mmio_read_4(&addr32[1]) << 32;
+	return val;
+}
+
+static inline void nvme_ctrlr_mmio_write_8(struct nvme_ctrlr *ctrlr,
+					   volatile __u64 *addr, __u64 val)
+{
+	volatile __u32 *addr32 = (volatile __u32 *)addr;
+
+	if ((ctrlr->quirks & NVME_QUIRK_SPLIT_REGISTERS) == 0) {
+		nvme_mmio_write_8(addr, val);
+		return;
+	}
+
+	nvme_mmio_write_4(&addr32[0], (__u32)val);
+	nvme_mmio_write_4(&addr32[1], (__u32)(val >> 32));
+}
 
 #endif /* __NVME_INTERNAL_H__ */

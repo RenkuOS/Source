@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <condition_variable.h>
+#include <driver_settings.h>
 #include <AutoDeleter.h>
 #include <kernel.h>
 #include <smp.h>
@@ -44,6 +45,10 @@ extern "C" {
 // A command that has not completed after this time is considered lost, and
 // the controller is reset (Linux uses the same default I/O timeout).
 #define NVME_COMMAND_TIMEOUT	(30 * 1000 * 1000)
+
+// The same for a controller that is not known to work with this driver. It is
+// given up after it had to be reset once, so that it does not hold up booting.
+#define NVME_UNTESTED_COMMAND_TIMEOUT	(5 * 1000 * 1000)
 
 
 static const uint8 kDriveIcon[] = {
@@ -119,6 +124,8 @@ typedef struct {
 	uint32					block_size;
 	uint32					max_io_blocks;
 	status_t				media_status;
+	bool					untested;
+	bool					read_only;
 
 	DMAResource				dma_resource;
 	sem_id					dma_buffers_sem;
@@ -133,6 +140,8 @@ typedef struct {
 
 	mutex					reset_lock;
 	int32					reset_count;
+	int64					last_completion;
+		// only kept for controllers that take one command at a time
 
 	// features set at init, and again after a controller reset
 	bool					interrupt_coalescing_set;
@@ -164,7 +173,7 @@ get_geometry(nvme_disk_handle* handle, device_geometry* geometry)
 	geometry->device_type = B_DISK;
 	geometry->removable = false;
 
-	geometry->read_only = false;
+	geometry->read_only = info->read_only;
 	geometry->write_once = false;
 
 	TRACE("get_geometry(): %" B_PRId32 ", %" B_PRId32 ", %" B_PRId32 ", %" B_PRId32 ", %d, %d, %d, %d\n",
@@ -192,6 +201,29 @@ nvme_disk_set_capacity(nvme_disk_driver_info* info, uint64 capacity,
 
 
 static int32 nvme_interrupt_handler(void* _info);
+
+
+/*!	Returns whether the controller must not be written to: it is one that is
+	not trusted with it yet, and the driver settings file "nvme_disk" does not
+	contain "allow_untested_writes true".
+*/
+static bool
+is_read_only(nvme_disk_driver_info* info)
+{
+	if ((info->ctrlr->quirks & NVME_QUIRK_READ_ONLY) == 0)
+		return false;
+
+	bool allowWrites = false;
+	void* settings = load_driver_settings("nvme_disk");
+	if (settings != NULL) {
+		allowWrites = get_driver_boolean_parameter(settings,
+			"allow_untested_writes", false, false);
+		unload_driver_settings(settings);
+	}
+	TRACE_ALWAYS("\twriting to this controller is untested: %s\n",
+		allowWrites ? "allowed by the settings" : "read-only");
+	return !allowWrites;
+}
 
 
 /*!	Sets the controller features the driver uses: once at init, and again
@@ -289,6 +321,9 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		return B_ERROR;
 	}
 
+	info->untested = (info->ctrlr->quirks & NVME_QUIRK_READ_ONLY) != 0;
+	info->read_only = is_read_only(info);
+
 	if ((info->ctrlr->quirks & NVME_QUIRK_NO_ASPM) != 0)
 		disable_link_power_saving(pci, pcidev);
 
@@ -378,7 +413,9 @@ nvme_disk_init_device(void* _info, void** _cookie)
 	info->apst_table = NULL;
 	info->apst_enable = false;
 
-	if (info->ctrlr->feature_supported[NVME_FEAT_INTERRUPT_COALESCING]) {
+	// With one command at a time, there is nothing to coalesce.
+	if (info->ctrlr->feature_supported[NVME_FEAT_INTERRUPT_COALESCING]
+		&& (info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) == 0) {
 		uint32 microseconds = 16, threshold = 32;
 		info->interrupt_coalescing = ((microseconds / 100) << 8) | threshold;
 		info->interrupt_coalescing_set = true;
@@ -464,6 +501,10 @@ nvme_disk_init_device(void* _info, void** _cookie)
 		// Find the highest number of qpairs that evenly divides the number of CPUs.
 		while ((smp_get_num_cpus() % try_qpairs) != 0)
 			try_qpairs--;
+	}
+	if ((info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) != 0) {
+		TRACE_ALWAYS("\tone command at a time for this controller (quirk)\n");
+		try_qpairs = 1;
 	}
 	info->qpair_count = 0;
 	for (uint32 i = 0; i < try_qpairs; i++) {
@@ -659,11 +700,26 @@ was_reset_since(nvme_disk_driver_info* info, int32 resetCount)
 }
 
 
+/*!	Completes the finished commands of \a qpair. If the controller takes only
+	one command at a time, remembers when it last completed one.
+*/
+static void
+poll_qpair(nvme_disk_driver_info* info, struct nvme_qpair* qpair)
+{
+	if (nvme_qpair_poll(qpair, 0) > 0
+		&& (info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) != 0) {
+		atomic_set64(&info->last_completion, system_time());
+	}
+}
+
+
 /*!	Waits for the command that sets \a status. \a resetCount is the
 	controller's reset count from before the command was submitted.
 	If the command does not complete within NVME_COMMAND_TIMEOUT, the
 	controller is reset, which completes the command with an error; the
 	caller can tell from the changed reset count that it may resubmit it.
+	If the controller takes only one command at a time, the others wait in
+	line, so the time then counts from the last command it completed.
 */
 static void
 await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
@@ -673,11 +729,13 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 
 	ConditionVariableEntry entry;
 	int timeouts = 0;
-	bigtime_t deadline = system_time() + NVME_COMMAND_TIMEOUT;
+	const bigtime_t timeout = info->untested
+		? NVME_UNTESTED_COMMAND_TIMEOUT : NVME_COMMAND_TIMEOUT;
+	bigtime_t deadline = system_time() + timeout;
 	while (status == EINPROGRESS) {
 		info->interrupt.Add(&entry);
 
-		nvme_qpair_poll(qpair, 0);
+		poll_qpair(info, qpair);
 
 		if (status != EINPROGRESS)
 			return;
@@ -708,10 +766,21 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 			}
 		}
 
-		nvme_qpair_poll(qpair, 0);
+		poll_qpair(info, qpair);
 
 		if (status != EINPROGRESS || system_time() < deadline)
 			continue;
+
+		if ((info->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE) != 0) {
+			// This command may only have waited for its turn. A lost command
+			// would hold up all others, so as long as some complete, the
+			// controller works.
+			bigtime_t extended = atomic_get64(&info->last_completion) + timeout;
+			if (extended > system_time()) {
+				deadline = extended;
+				continue;
+			}
+		}
 
 		// The controller has not completed the command in time; it has
 		// probably stopped processing commands altogether.
@@ -727,7 +796,7 @@ await_status(nvme_disk_driver_info* info, struct nvme_qpair* qpair,
 		// submitted (it would have completed otherwise): give the command
 		// the full time on the reset controller.
 		resetCount = atomic_get(&info->reset_count);
-		deadline = system_time() + NVME_COMMAND_TIMEOUT;
+		deadline = system_time() + timeout;
 	}
 }
 
@@ -785,6 +854,17 @@ ior_next_sge(nvme_io_request* request, uint64_t* address, uint32_t* length)
 static status_t
 do_nvme_io_request(nvme_disk_driver_info* info, nvme_io_request* request)
 {
+	if (request->write && info->read_only) {
+		request->status = B_READ_ONLY_DEVICE;
+		request->lba_count = 0;
+		return B_READ_ONLY_DEVICE;
+	}
+	if (info->untested && atomic_get(&info->reset_count) > 2) {
+		request->status = B_DEV_NOT_READY;
+		request->lba_count = 0;
+		return B_DEV_NOT_READY;
+	}
+
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
 		request->status = EINPROGRESS;
@@ -921,6 +1001,11 @@ static void
 do_io(nvme_disk_handle* handle, io_request* request)
 {
 	CALLED();
+
+	if (request->IsWrite() && handle->info->read_only) {
+		request->SetStatusAndNotify(B_READ_ONLY_DEVICE);
+		return;
+	}
 
 	const off_t ns_end = (handle->info->capacity * handle->info->block_size);
 	if ((request->Offset() + (off_t)request->Length()) > ns_end) {
@@ -1155,6 +1240,9 @@ nvme_disk_write(void* cookie, off_t pos, const void* buffer, size_t* length)
 	CALLED();
 	nvme_disk_handle* handle = (nvme_disk_handle*)cookie;
 
+	if (handle->info->read_only)
+		return B_READ_ONLY_DEVICE;
+
 	const off_t ns_end = (handle->info->capacity * handle->info->block_size);
 	if (pos >= ns_end)
 		return B_BAD_VALUE;
@@ -1176,6 +1264,9 @@ static status_t
 nvme_disk_flush(nvme_disk_driver_info* info)
 {
 	CALLED();
+
+	if (info->read_only)
+		return B_OK;
 
 	for (int attempt = 0; ; attempt++) {
 		int32 resetCount = atomic_get(&info->reset_count);
@@ -1203,6 +1294,9 @@ nvme_disk_trim(nvme_disk_driver_info* info, fs_trim_data* trimData)
 {
 	CALLED();
 	trimData->trimmed_size = 0;
+
+	if (info->read_only)
+		return B_READ_ONLY_DEVICE;
 
 	const off_t deviceSize = info->capacity * info->block_size; // in bytes
 	if (deviceSize < 0)
@@ -1369,8 +1463,18 @@ nvme_disk_supports_device(device_node *parent)
 	if (strcmp(bus, "pci") != 0 || baseClass != PCI_mass_storage)
 		return 0.0f;
 
-	if (subClass != PCI_nvm)
-		return 0.0f;
+	if (subClass != PCI_nvm) {
+		// Apple's own controllers are NVMe ones, but don't say so.
+		uint16 vendorID, deviceID;
+		if (sDeviceManager->get_attr_uint16(parent, B_DEVICE_VENDOR_ID,
+				&vendorID, false) != B_OK
+			|| sDeviceManager->get_attr_uint16(parent, B_DEVICE_ID,
+				&deviceID, false) != B_OK) {
+			return 0.0f;
+		}
+		if (vendorID != 0x106b || (deviceID != 0x2001 && deviceID != 0x2003))
+			return 0.0f;
+	}
 
 	TRACE("NVMe device found!\n");
 	return 1.0f;

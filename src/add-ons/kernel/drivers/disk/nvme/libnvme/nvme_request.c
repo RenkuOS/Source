@@ -85,6 +85,13 @@ int nvme_request_pool_construct(struct nvme_qpair *qpair)
 	unsigned int i;
 
 	qpair->num_reqs = qpair->trackers * NVME_IO_ENTRIES_VS_TRACKERS_RATIO;
+
+	/*
+	 * Requests wait in the queue pair until a tracker is free. Allow as many
+	 * to wait on a short queue as on any other, or I/O would fail under load.
+	 */
+	if (qpair->ctrlr->quirks & NVME_QUIRK_QDEPTH_ONE)
+		qpair->num_reqs = NVME_IO_ENTRIES;
 	qpair->reqs = calloc(qpair->num_reqs, sizeof(struct nvme_request));
 	if (!qpair->reqs) {
 		nvme_err("QPair %d: allocate %u requests failed\n",
