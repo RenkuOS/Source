@@ -31,6 +31,9 @@ public:
 
 			status_t			Encode(const char* input, size_t& inputLength,
 									char* output, size_t& outputLength);
+			// Decode() can be called with a stream in chunks. Text that does
+			// not fit into the output buffer stays pending: at the end of the
+			// input, call Flush() until it returns 0 bytes.
 			status_t			Decode(const char* input, size_t& inputLength,
 									char* output, size_t& outputLength);
 			status_t			Flush(char* output, size_t& outputLength);
