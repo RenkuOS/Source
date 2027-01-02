@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Copyright 2026 R5 Operating System Contributors
+# Modifications Copyright 2026 Akakor
+#
+# Ported-from: https://github.com/r5-operating-system/r5os, commit d3bf0a1c9ea8,
+#	distro/pdfium/gn/gclient_args.gni
+# Ported-from-license: MIT
+#
+# gclient writes this file in a normal PDFium checkout.
+
+build_with_chromium = false
+checkout_android = false
+checkout_android_prebuilts_build_tools = false
+checkout_android_native_support = false
+checkout_ios_webkit = false
+checkout_nacl = false
+checkout_openxr = false
+checkout_rust = false
+checkout_src_internal = false
+checkout_skia = false
+generate_location_tags = false
