@@ -430,9 +430,13 @@ void BluetoothServer::MessageReceived(BMessage* message)
 
 			lDeviceImpl->Disconnect(message);
 
-			const bdaddr_t* bdaddr;
-			ssize_t addr_size;
-			message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr, &addr_size);
+			const bdaddr_t* bdaddr = NULL;
+			ssize_t addr_size = 0;
+			if (message->FindData("bdaddr", B_ANY_TYPE, (const void**)&bdaddr,
+					&addr_size) != B_OK || bdaddr == NULL
+				|| addr_size != sizeof(bdaddr_t)) {
+				break;
+			}
 
 			ServerRemoteDevice* rd = lDeviceImpl->RemoteDeviceByAddr(*bdaddr);
 			lDeviceImpl->RemoveRemoteDevice(rd);
@@ -812,8 +816,8 @@ status_t
 BluetoothServer::HandleAcquireLocalDevice(BMessage* message, BMessage* reply)
 {
 	hci_id hid;
-	ssize_t size;
-	bdaddr_t bdaddr;
+	ssize_t size = 0;
+	const bdaddr_t* bdaddr = NULL;
 	LocalDeviceImpl* lDeviceImpl = NULL;
 	static int32 lastIndex = 0;
 
@@ -822,7 +826,8 @@ BluetoothServer::HandleAcquireLocalDevice(BMessage* message, BMessage* reply)
 		lDeviceImpl = LocateDelegateFromMessage(message);
 
 	} else if (message->FindData("bdaddr", B_ANY_TYPE,
-		(const void**)&bdaddr, &size) == B_OK) {
+			(const void**)&bdaddr, &size) == B_OK
+		&& bdaddr != NULL && size == sizeof(bdaddr_t)) {
 
 		// Try to find out when the user specified the address
 		TRACE_BT("BluetoothServer: GetLocalDevice requested with bdaddr\n");
