@@ -18,7 +18,7 @@
 #include <string.h>
 
 /* =========================================================================
- * APIC destination matching & vLAPIC / MSI pure logic
+ * vIOAPIC pure logic
  * ========================================================================= */
 
 /*
@@ -30,6 +30,17 @@
  * layout Linux uses in flat mode). Guests that program a custom LDR or use
  * cluster mode are not modeled here and would need LDR/DFR passed in.
  */
+
+#define NVMM_VIOAPIC_RTE_VECTOR_MASK	0x00000000000000FFULL
+#define NVMM_VIOAPIC_RTE_DELMODE_SHIFT	8
+#define NVMM_VIOAPIC_RTE_DELMODE_MASK	0x0000000000000700ULL
+#define NVMM_VIOAPIC_RTE_DESTMODE	(1ULL << 11)
+#define NVMM_VIOAPIC_RTE_DELIVS		(1ULL << 12)
+#define NVMM_VIOAPIC_RTE_POLARITY	(1ULL << 13)
+#define NVMM_VIOAPIC_RTE_REMOTE_IRR	(1ULL << 14)
+#define NVMM_VIOAPIC_RTE_TRIGMODE	(1ULL << 15)
+#define NVMM_VIOAPIC_RTE_MASK		(1ULL << 16)
+#define NVMM_VIOAPIC_RTE_DEST_SHIFT	56
 static inline bool
 nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 {
@@ -46,6 +57,117 @@ nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 	return ((uint32_t)dest & (1U << apic_id)) != 0;
 }
 
+static inline bool
+nvmm_vioapic_rte_delmode_supported(uint64_t rte)
+{
+	uint64_t delmode = (rte & NVMM_VIOAPIC_RTE_DELMODE_MASK)
+	    >> NVMM_VIOAPIC_RTE_DELMODE_SHIFT;
+	/* Only Fixed (0) and Lowest Priority (1) deliver vectors via IRR/EOI */
+	return delmode == 0ULL || delmode == 1ULL;
+}
+
+static inline uint64_t
+nvmm_vioapic_rte_write_lo(uint64_t old_rte, uint32_t new_lo,
+    bool pin_asserted, bool *should_inject)
+{
+	const uint64_t ro_mask = NVMM_VIOAPIC_RTE_DELIVS |
+	    NVMM_VIOAPIC_RTE_REMOTE_IRR;
+	uint64_t rte = (old_rte & 0xFFFFFFFF00000000ULL) |
+	    ((uint64_t)new_lo & ~ro_mask) | (old_rte & ro_mask);
+
+	if ((rte & NVMM_VIOAPIC_RTE_TRIGMODE) == 0) {
+		/* Edge-triggered pins never hold Remote-IRR */
+		rte &= ~NVMM_VIOAPIC_RTE_REMOTE_IRR;
+	}
+
+	bool inject = false;
+	if ((rte & NVMM_VIOAPIC_RTE_TRIGMODE) != 0 &&
+	    (rte & NVMM_VIOAPIC_RTE_MASK) == 0 &&
+	    (rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) == 0 &&
+	    nvmm_vioapic_rte_delmode_supported(rte) &&
+	    pin_asserted) {
+		uint8_t vec = (uint8_t)(rte & NVMM_VIOAPIC_RTE_VECTOR_MASK);
+		if (vec >= 16U) {
+			rte |= NVMM_VIOAPIC_RTE_REMOTE_IRR;
+			inject = true;
+		}
+	}
+
+	if (should_inject != NULL)
+		*should_inject = inject;
+	return rte;
+}
+
+static inline bool
+nvmm_vioapic_set_irq_eval(uint64_t *rte, uint32_t *irr_mask,
+    uint8_t pin, bool level_high)
+{
+	if (pin >= 32U)
+		return false;
+
+	uint32_t bit = 1U << pin;
+	bool prev_high = (*irr_mask & bit) != 0;
+
+	if (level_high)
+		*irr_mask |= bit;
+	else
+		*irr_mask &= ~bit;
+
+	if (!level_high)
+		return false;
+
+	if ((*rte & NVMM_VIOAPIC_RTE_MASK) != 0)
+		return false;
+
+	if (!nvmm_vioapic_rte_delmode_supported(*rte))
+		return false;
+
+	uint8_t vec = (uint8_t)(*rte & NVMM_VIOAPIC_RTE_VECTOR_MASK);
+	if (vec < 16U)
+		return false;
+
+	if ((*rte & NVMM_VIOAPIC_RTE_TRIGMODE) != 0) {
+		/* Level-triggered: inject once until EOI clears Remote-IRR */
+		if ((*rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) != 0)
+			return false;
+		*rte |= NVMM_VIOAPIC_RTE_REMOTE_IRR;
+		return true;
+	}
+
+	/* Edge-triggered: inject only on 0 -> 1 rising edge */
+	return !prev_high;
+}
+
+static inline bool
+nvmm_vioapic_eoi_eval(uint64_t *rte, uint32_t irr_mask,
+    uint8_t pin, uint8_t vector)
+{
+	if (pin >= 32U)
+		return false;
+
+	if ((*rte & NVMM_VIOAPIC_RTE_TRIGMODE) == 0)
+		return false;
+	if ((uint8_t)(*rte & NVMM_VIOAPIC_RTE_VECTOR_MASK) != vector)
+		return false;
+	if ((*rte & NVMM_VIOAPIC_RTE_REMOTE_IRR) == 0)
+		return false;
+
+	*rte &= ~NVMM_VIOAPIC_RTE_REMOTE_IRR;
+
+	if ((irr_mask & (1U << pin)) != 0 &&
+	    (*rte & NVMM_VIOAPIC_RTE_MASK) == 0 &&
+	    vector >= 16U) {
+		*rte |= NVMM_VIOAPIC_RTE_REMOTE_IRR;
+		return true;
+	}
+
+	return false;
+}
+
+/* =========================================================================
+ * vLAPIC & MSI pure logic
+ * ========================================================================= */
+
 #define NVMM_VLAPIC_REG_ID		0x0020U
 #define NVMM_VLAPIC_REG_VER		0x0030U
 #define NVMM_VLAPIC_REG_DFR		0x00E0U
@@ -56,6 +178,9 @@ nvmm_vioapic_dest_matches(uint8_t dest, uint8_t dest_mode, uint32_t apic_id)
 #define NVMM_VLAPIC_REG_LVT_LINT0	0x0350U
 #define NVMM_VLAPIC_REG_LVT_LINT1	0x0360U
 #define NVMM_VLAPIC_REG_LVT_ERROR	0x0370U
+
+/* Floor host LAPIC timer period at 300 us (~3.3 kHz) to prevent timer storms. */
+#define NVMM_VLAPIC_MIN_PERIOD_US	300U
 
 #define NVMM_VLAPIC_VER_RESET		0x00050014U
 #define NVMM_VLAPIC_DFR_RESET		0xFFFFFFFFU
@@ -167,6 +292,28 @@ nvmm_vlapic_find_highest_vector(const uint32_t words[8], bool skip_below_16)
 	return 0;
 }
 
+/* Processor Priority Register (Intel SDM Vol 3 10.8.3.1). */
+static inline uint32_t
+nvmm_vlapic_ppr(uint32_t tpr, const uint32_t isr[8])
+{
+	uint8_t isrv = nvmm_vlapic_find_highest_vector(isr, false);
+	uint8_t tpr_cls = (uint8_t)(tpr & 0xF0U);
+	uint8_t isr_cls = (uint8_t)(isrv & 0xF0U);
+	return (tpr_cls >= isr_cls) ? (tpr & 0xFFU) : (uint32_t)isr_cls;
+}
+
+/* Highest IRR vector deliverable above PPR, or 0 if masked by TPR/ISR. */
+static inline uint8_t
+nvmm_vlapic_deliverable_vector(const uint32_t irr[8], uint32_t tpr,
+    const uint32_t isr[8])
+{
+	uint8_t vec = nvmm_vlapic_find_highest_vector(irr, true);
+	if (vec == 0U)
+		return 0;
+	uint32_t ppr = nvmm_vlapic_ppr(tpr, isr);
+	return ((vec & 0xF0U) > (ppr & 0xF0U)) ? vec : 0;
+}
+
 static inline uint32_t
 nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
     bool periodic, uint64_t elapsed_us)
@@ -197,6 +344,72 @@ nvmm_vlapic_tmcct_remaining(uint32_t tmict, uint32_t divisor,
 	uint64_t rem_r = ((r * 1000ULL) / div) % tmict;
 	uint64_t mod_ticks = (rem_q + rem_r) % tmict;
 	return (uint32_t)((uint64_t)tmict - mod_ticks);
+}
+
+/* True if an xAPIC register offset is read-only or beyond 0x3FF. */
+static inline bool
+nvmm_vlapic_reg_is_readonly(uint32_t offset)
+{
+	if (offset == NVMM_VLAPIC_REG_ID || offset == NVMM_VLAPIC_REG_VER
+	    || offset == 0x0090U /* APR */ || offset == 0x00A0U /* PPR */
+	    || offset == 0x00C0U /* RRD */ || offset == 0x0390U /* TMCCT */) {
+		return true;
+	}
+	/* ISR (0x100..0x17F), TMR (0x180..0x1FF), IRR (0x200..0x27F) */
+	if (offset >= 0x0100U && offset < 0x0280U)
+		return true;
+	return offset >= 0x0400U;
+}
+
+/* Clamped host timer period (us) for a 1 GHz APIC bus clock. */
+static inline uint64_t
+nvmm_vlapic_timer_period_us(uint32_t tmict, uint32_t divisor)
+{
+	uint64_t div = (divisor == 0U) ? 1U : (uint64_t)divisor;
+	uint64_t period_us = ((uint64_t)tmict * div) / 1000ULL;
+	return (period_us < NVMM_VLAPIC_MIN_PERIOD_US)
+	    ? NVMM_VLAPIC_MIN_PERIOD_US : period_us;
+}
+
+/* Remaining one-shot delay (us) after elapsed_us; returns false if expired. */
+static inline bool
+nvmm_vlapic_oneshot_delay_us(uint64_t full_us, uint64_t elapsed_us,
+    uint64_t *delay_out)
+{
+	if (elapsed_us >= full_us) {
+		*delay_out = 0ULL;
+		return false;
+	}
+	uint64_t rem = full_us - elapsed_us;
+	*delay_out = (rem < NVMM_VLAPIC_MIN_PERIOD_US)
+	    ? NVMM_VLAPIC_MIN_PERIOD_US : rem;
+	return true;
+}
+
+/* Rebase count_load_time across TDCR divisor changes while preserving ticks. */
+static inline bool
+nvmm_vlapic_rebased_load_time(uint64_t elapsed_us, uint32_t old_div,
+    uint32_t new_div, uint32_t tmict, bool periodic, int64_t now,
+    int64_t *load_out)
+{
+	uint64_t od = (old_div == 0U) ? 1U : (uint64_t)old_div;
+	uint64_t nd = (new_div == 0U) ? 1U : (uint64_t)new_div;
+	uint64_t elapsed_ticks = (elapsed_us * 1000ULL) / od;
+	uint64_t full_new_us = nvmm_vlapic_timer_period_us(tmict, (uint32_t)nd);
+	if (!periodic && elapsed_ticks >= (uint64_t)tmict) {
+		uint64_t expired_us = ((uint64_t)tmict * nd + 999ULL) / 1000ULL;
+		if (expired_us < full_new_us)
+			expired_us = full_new_us;
+		*load_out = now - (int64_t)expired_us;
+		return false;
+	}
+	if (periodic && tmict != 0U)
+		elapsed_ticks %= (uint64_t)tmict;
+	uint64_t new_elapsed_us = (elapsed_ticks * nd) / 1000ULL;
+	if (!periodic && new_elapsed_us >= full_new_us)
+		new_elapsed_us = full_new_us - 1ULL;
+	*load_out = now - (int64_t)new_elapsed_us;
+	return true;
 }
 
 /* =========================================================================

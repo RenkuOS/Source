@@ -113,6 +113,10 @@ int nvmm_vcpu_configure(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t,
 int nvmm_vcpu_setstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_getstate(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t);
 int nvmm_vcpu_inject(struct nvmm_machine *, struct nvmm_vcpu *);
+#define NVMM_INTWIN_INT		0x01U
+#define NVMM_INTWIN_NMI		0x02U
+
+int nvmm_vcpu_intwin(struct nvmm_machine *, struct nvmm_vcpu *, uint32_t);
 int nvmm_vcpu_run(struct nvmm_machine *, struct nvmm_vcpu *);
 
 /* Aborts on kernel mapping failure (e.g. if the attached backing area was
@@ -136,5 +140,14 @@ int nvmm_assist_mem(struct nvmm_machine *, struct nvmm_vcpu *);
 int nvmm_ctl(int, void *, size_t);
 
 int nvmm_vcpu_dump(struct nvmm_machine *, struct nvmm_vcpu *);
+
+int nvmm_vlapic_read(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t *val);
+int nvmm_vlapic_write(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t reg, uint64_t val);
+int nvmm_vlapic_msi(struct nvmm_machine *mach, uint64_t addr, uint32_t data);
+int nvmm_vioapic_read(struct nvmm_machine *mach, uint32_t reg, uint64_t *val);
+int nvmm_vioapic_write(struct nvmm_machine *mach, uint32_t reg, uint64_t val);
+int nvmm_vioapic_set_irq(struct nvmm_machine *mach, int irq, bool level);
 
 #endif /* _LIBNVMM_H_ */
