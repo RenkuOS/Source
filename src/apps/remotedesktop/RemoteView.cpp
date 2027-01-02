@@ -19,8 +19,8 @@
 #include <NetEndpoint.h>
 #include <Region.h>
 #include <Shape.h>
+#include <StackOrHeapArray.h>
 #include <Window.h>
-#include <utf8_functions.h>
 
 #include <new>
 #include <stdio.h>
@@ -51,7 +51,21 @@ typedef struct engine_state {
 	BRegion		clipping_region;
 	float		pen_size;
 	bool		sync_drawing;
+	bool		transformed;
 } engine_state;
+
+
+/*!	Reads how many items of \a itemSize bytes follow. Fails if the message is too
+	short for them, so \a count can be trusted afterwards.
+*/
+static status_t
+read_count(RemoteMessage& message, size_t itemSize, int32& count)
+{
+	status_t result = message.Read(count);
+	if (result == B_OK && (count < 0 || (uint32)count > message.DataLeft() / itemSize))
+		return B_BAD_DATA;
+	return result;
+}
 
 
 RemoteView::RemoteView(BRect frame, const char *remoteHost, uint16 remotePort)
@@ -398,6 +412,7 @@ RemoteView::_CreateState(uint32 token)
 	state->clipping_region.MakeEmpty();
 	state->pen_size = 0;
 	state->sync_drawing = true;
+	state->transformed = false;
 
 	fStates.AddItem(state, -index - 1);
 	return state;
@@ -513,10 +528,8 @@ RemoteView::_DrawThread()
 				Invalidate(fCursorFrame);
 
 				BRect bounds = fCursorBitmap->Bounds();
-				fCursorFrame.right = fCursorFrame.left
-					+ bounds.IntegerWidth() + 1;
-				fCursorFrame.bottom = fCursorFrame.bottom
-					+ bounds.IntegerHeight() + 1;
+				fCursorFrame.right = fCursorFrame.left + bounds.IntegerWidth();
+				fCursorFrame.bottom = fCursorFrame.top + bounds.IntegerHeight();
 
 				fCursorFrame.OffsetBy(oldHotSpot - cursorHotSpot);
 
@@ -707,6 +720,7 @@ RemoteView::_DrawThread()
 					continue;
 
 				offscreen->SetTransform(transform);
+				state->transformed = !transform.IsIdentity();
 				break;
 			}
 
@@ -784,7 +798,9 @@ RemoteView::_DrawThread()
 				message.Read(options);
 				message.Read(colorSpace);
 				message.Read(flags);
-				message.Read(rectCount);
+				if (read_count(message, sizeof(BRect), rectCount) != B_OK)
+					continue;
+
 				for (int32 i = 0; i < rectCount; i++) {
 					BBitmap *bitmap;
 					BRect viewRect;
@@ -928,10 +944,13 @@ RemoteView::_DrawThread()
 
 				message.Read(bounds);
 				message.Read(closed);
-				if (message.Read(numPoints) != B_OK)
+				if (read_count(message, sizeof(BPoint), numPoints) != B_OK)
 					continue;
 
-				BPoint points[numPoints];
+				BStackOrHeapArray<BPoint, 64> points(numPoints);
+				if (!points.IsValid())
+					continue;
+
 				for (int32 i = 0; i < numPoints; i++)
 					message.Read(points[i]);
 
@@ -1043,7 +1062,7 @@ RemoteView::_DrawThread()
 				int32 opCount, pointCount;
 
 				message.Read(bounds);
-				if (message.Read(opCount) != B_OK)
+				if (read_count(message, sizeof(int32), opCount) != B_OK)
 					continue;
 
 				BMessage archive;
@@ -1053,7 +1072,7 @@ RemoteView::_DrawThread()
 					archive.AddInt32("ops", op);
 				}
 
-				if (message.Read(pointCount) != B_OK)
+				if (read_count(message, sizeof(BPoint), pointCount) != B_OK)
 					continue;
 
 				for (int32 i = 0; i < pointCount; i++) {
@@ -1175,25 +1194,24 @@ RemoteView::_DrawThread()
 			case RP_STROKE_LINE_ARRAY:
 			{
 				int32 numLines;
-				if (message.Read(numLines) != B_OK)
+				const size_t lineSize = 2 * sizeof(BPoint) + sizeof(rgb_color);
+				if (read_count(message, lineSize, numLines) != B_OK || numLines == 0)
 					continue;
 
 				BRect bounds;
 				offscreen->BeginLineArray(numLines);
 				for (int32 i = 0; i < numLines; i++) {
 					rgb_color color;
-					BPoint start, end;
-					message.ReadArrayLine(start, end, color);
-					offscreen->AddLine(start, end, color);
+					BPoint points[2];
+					message.ReadArrayLine(points[0], points[1], color);
+					offscreen->AddLine(points[0], points[1], color);
 
-					bounds.left = min_c(bounds.left, min_c(start.x, end.x));
-					bounds.top = min_c(bounds.top, min_c(start.y, end.y));
-					bounds.right = max_c(bounds.right, max_c(start.x, end.x));
-					bounds.bottom = max_c(bounds.bottom, max_c(start.y, end.y));
+					BRect lineBounds = _BuildInvalidateRect(points, 2);
+					bounds = i == 0 ? lineBounds : bounds | lineBounds;
 				}
 
 				offscreen->EndLineArray();
-				invalidRegion.Include(bounds);
+				invalidRegion.Include(bounds.InsetBySelf(-penSize, -penSize));
 				break;
 			}
 
@@ -1278,7 +1296,7 @@ RemoteView::_DrawThread()
 				offscreen->SetHighColor(color);
 
 				if (code == RP_STROKE_RECT_1PX_COLOR) {
-					float oldSize = PenSize();
+					float oldSize = offscreen->PenSize();
 					offscreen->SetPenSize(1);
 					offscreen->StrokeRect(rect);
 					offscreen->SetPenSize(oldSize);
@@ -1298,7 +1316,8 @@ RemoteView::_DrawThread()
 				bool hasDelta;
 
 				message.Read(point);
-				message.ReadString(&string, length);
+				if (message.ReadString(&string, length) != B_OK)
+					continue;
 				if (message.Read(hasDelta) != B_OK) {
 					free(string);
 					continue;
@@ -1331,11 +1350,16 @@ RemoteView::_DrawThread()
 			{
 				size_t length;
 				char *string;
-				message.ReadString(&string, length);
-				int32 count = UTF8CountChars(string, length);
+				if (message.ReadString(&string, length) != B_OK)
+					continue;
 
-				BPoint offsets[count];
-				if (message.ReadList(offsets, count) != B_OK) {
+				// The rest are the offsets. For invalid UTF-8, app_server may
+				// send more of them than UTF8CountChars() returns.
+				const int32 count = message.DataLeft() / sizeof(BPoint);
+				BStackOrHeapArray<BPoint, 64> offsets(count);
+				BStackOrHeapArray<BRect, 64> boxes(count);
+				if (!offsets.IsValid() || !boxes.IsValid()
+					|| message.ReadList((BPoint*)offsets, count) != B_OK) {
 					free(string);
 					continue;
 				}
@@ -1350,7 +1374,6 @@ RemoteView::_DrawThread()
 				BFont font;
 				offscreen->GetFont(&font);
 
-				BRect boxes[count];
 				font.GetBoundingBoxesAsGlyphs(string, count, B_SCREEN_METRIC,
 					boxes);
 				free(string);
@@ -1394,6 +1417,11 @@ RemoteView::_DrawThread()
 		}
 
 		if (syncDrawing) {
+			// The region doesn't include the transformation, but nothing is drawn
+			// outside of the clipping.
+			if (state->transformed && invalidRegion.CountRects() > 0)
+				invalidRegion = clippingRegion;
+
 			offscreen->Sync();
 			Invalidate(&invalidRegion);
 		}
