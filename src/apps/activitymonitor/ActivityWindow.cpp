@@ -328,22 +328,22 @@ ActivityWindow::_AddDefaultView()
 	switch (ActivityViewCount()) {
 		case 0:
 			// The first view defaults to memory usage
-			view->AddDataSource(new UsedMemoryDataSource());
-			view->AddDataSource(new CachedMemoryDataSource());
-			view->AddDataSource(new SwapSpaceDataSource());
+			view->AddDataSource(DataSource::FindSource("Used memory"));
+			view->AddDataSource(DataSource::FindSource("Cached memory"));
+			view->AddDataSource(DataSource::FindSource("Swap space"));
 			break;
 		case 2:
 			// The third view defaults to network in/out
-			view->AddDataSource(new NetworkUsageDataSource(true));
-			view->AddDataSource(new NetworkUsageDataSource(false));
+			view->AddDataSource(DataSource::FindSource("Network receive"));
+			view->AddDataSource(DataSource::FindSource("Network send"));
 			break;
 		case 3:
-			view->AddDataSource(new CPUFrequencyDataSource());
+			view->AddDataSource(DataSource::FindSource("CPU speed"));
 			break;
 		case 1:
 		default:
 			// Everything beyond that defaults to a CPU usage view
-			view->AddDataSource(new CPUUsageDataSource());
+			view->AddDataSource(DataSource::FindSource("CPU usage"));
 			break;
 	}
 

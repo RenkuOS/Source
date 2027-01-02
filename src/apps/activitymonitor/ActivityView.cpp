@@ -605,6 +605,12 @@ ActivityView::ActivityView(BMessage* archive)
 
 ActivityView::~ActivityView()
 {
+	RemoveAllDataSources();
+
+	std::map<scale_type, ::Scale*>::iterator iterator = fScales.begin();
+	for (; iterator != fScales.end(); iterator++)
+		delete iterator->second;
+
 	delete fOffscreen;
 	delete fSystemInfoHandler;
 }
@@ -866,6 +872,8 @@ ActivityView::RemoveDataSource(const DataSource* remove)
 		delete source;
 		DataHistory* values = fValues.RemoveItemAt(index);
 		delete values;
+		ViewHistory* viewValues = fViewValues.RemoveItemAt(index);
+		delete viewValues;
 		removed = true;
 	}
 
@@ -881,8 +889,11 @@ ActivityView::RemoveAllDataSources()
 {
 	BAutolock _(fSourcesLock);
 
-	fSources.MakeEmpty();
-	fValues.MakeEmpty();
+	for (int32 i = fSources.CountItems(); i-- > 0;) {
+		delete fSources.RemoveItemAt(i);
+		delete fValues.RemoveItemAt(i);
+		delete fViewValues.RemoveItemAt(i);
+	}
 }
 
 
@@ -1033,6 +1044,7 @@ ActivityView::MouseDown(BPoint where)
 	}
 
 	ConvertToScreen(&where);
+	menu->SetAsyncAutoDestruct(true);
 	menu->Go(where, true, false, true);
 }
 
