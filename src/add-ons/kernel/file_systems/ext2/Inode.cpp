@@ -204,8 +204,8 @@ Inode::UpdateNodeFromDisk()
 		}
 	}
 
-	uint32 numLinks = fNode.NumLinks();
-	fUnlinked = numLinks == 0 || (IsDirectory() && numLinks == 1);
+	// A directory with too many subdirectories to count has a link count of 1.
+	fUnlinked = fNode.NumLinks() == 0;
 
 	return B_OK;
 }
@@ -461,6 +461,39 @@ Inode::InitDirectory(Transaction& transaction, Inode* parent)
 }
 
 
+/*!	Returns B_OK if the directory has no entries besides "." and "..", and
+	B_DIRECTORY_NOT_EMPTY if it has. The inode must be locked.
+*/
+status_t
+Inode::CheckEmpty()
+{
+	DirectoryIterator iterator(this);
+	status_t status = iterator.InitCheck();
+
+	while (status == B_OK) {
+		char name[EXT2_NAME_LENGTH + 1];
+		size_t length = sizeof(name);
+		ino_t id;
+
+		status = iterator.GetNext(name, &length, &id);
+		if (status != B_OK)
+			break;
+
+		bool isDot = length == 1 && name[0] == '.';
+		bool isDotDot = length == 2 && name[0] == '.' && name[1] == '.';
+		if (!isDot && !isDotDot)
+			return B_DIRECTORY_NOT_EMPTY;
+
+		status = iterator.Next();
+	}
+
+	return status == B_ENTRY_NOT_FOUND ? B_OK : status;
+}
+
+
+/*!	Should be the last change of a transaction: if the transaction fails after
+	this, the caller has to call unremove_vnode().
+*/
 status_t
 Inode::Unlink(Transaction& transaction)
 {
@@ -472,17 +505,20 @@ Inode::Unlink(Transaction& transaction)
 		return B_BAD_VALUE;
 	}
 
-	if ((IsDirectory() && numLinks == 2) || (numLinks == 1))  {
+	// A directory only has one entry, the other links are "." and the ".." of
+	// its subdirectories.
+	if (IsDirectory() || numLinks == 1) {
 		fUnlinked = true;
-
 		fNode.num_links = 0;
 
-		status_t status = remove_vnode(fVolume->FSVolume(), fID);
+		status_t status = WriteBack(transaction);
 		if (status != B_OK)
 			return status;
-	} else if (!IsDirectory() || numLinks > 2)
-		fNode.SetNumLinks(--numLinks);
 
+		return remove_vnode(fVolume->FSVolume(), fID);
+	}
+
+	fNode.SetNumLinks(--numLinks);
 	return WriteBack(transaction);
 }
 
@@ -957,6 +993,19 @@ Inode::IncrementNumLinks(Transaction& transaction)
 		fNode.SetNumLinks(1);
 		fVolume->ActivateDirNLink(transaction);
 	}
+}
+
+
+/*!	To be called when a subdirectory was removed or moved away. A link count of
+	1 means that there were too many to count, it stays like that.
+*/
+status_t
+Inode::DecrementNumLinks(Transaction& transaction)
+{
+	if (fNode.NumLinks() > 2)
+		fNode.SetNumLinks(fNode.NumLinks() - 1);
+
+	return WriteBack(transaction);
 }
 
 
