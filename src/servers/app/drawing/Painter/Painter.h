@@ -304,12 +304,14 @@ private:
 			BRect				_StrokePath(VertexSource& path) const;
 			template<class VertexSource>
 			BRect				_StrokePath(VertexSource& path,
-									cap_mode capMode) const;
+									cap_mode capMode,
+									join_mode joinMode) const;
 			template<class VertexSource>
 			BRect				_StrokePath(VertexSource& path, const BGradient& gradient);
 			template<class VertexSource>
 			BRect				_StrokePath(VertexSource& path,
-									cap_mode capMode, const BGradient& gradient);
+									cap_mode capMode, const BGradient& gradient,
+									join_mode joinMode);
 			template<class VertexSource>
 			BRect				_FillPath(VertexSource& path) const;
 			template<class VertexSource>
