@@ -2860,7 +2860,8 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	PROBE(buffer, sendWindow);
 
-	status_t status = add_tcp_header(AddressModule(), segment, buffer);
+	status_t status = add_tcp_header(AddressModule(), segment, buffer,
+		(fRoute->flags & RTF_LOCAL) != 0);
 	if (status != B_OK) {
 		gBufferModule->free(buffer);
 		return status;
