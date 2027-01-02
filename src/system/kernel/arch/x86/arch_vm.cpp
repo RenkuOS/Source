@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <new>
 
+#include <AutoDeleter.h>
 #include <KernelExport.h>
 
 #include <boot/kernel_args.h>
@@ -106,7 +107,7 @@ static uint32 sMemoryTypeRegistersUsed;
 static memory_type_range* sTemporaryRanges = NULL;
 static memory_type_range_point* sTemporaryRangePoints = NULL;
 static int32 sTemporaryRangeCount = 0;
-static int32 sTemporaryRangePointCount = 0;
+	// size of both arrays
 
 
 static void
@@ -287,52 +288,61 @@ optimize_memory_ranges(MemoryTypeRangeList& ranges, uint32 type,
 }
 
 
+/*!	Locks sMemoryTypeLock, with enough space in the temporary points/ranges
+	arrays to add one more range. Not locked, if this fails.
+	The arrays are allocated and freed without the lock: that may need to lock
+	the kernel address space, and a thread that has it locked may be waiting
+	for sMemoryTypeLock.
+*/
 static bool
-ensure_temporary_ranges_space(int32 count)
+lock_with_temporary_ranges_space(MutexLocker& locker)
 {
-	if (sTemporaryRangeCount >= count && sTemporaryRangePointCount >= count)
-		return true;
+	while (true) {
+		locker.Lock();
 
-	// round count to power of 2
-	int32 unalignedCount = count;
-	count = 8;
-	while (count < unalignedCount)
-		count <<= 1;
+		int32 needed = (sMemoryTypeRangeCount + 1) * 2;
+		if (sMemoryTypeRegisterCount == 0 || sTemporaryRangeCount >= needed)
+			return true;
 
-	// resize ranges array
-	if (sTemporaryRangeCount < count) {
-		memory_type_range* ranges = new(std::nothrow) memory_type_range[count];
-		if (ranges == NULL)
+		locker.Unlock();
+
+		// round count to power of 2
+		int32 count = 8;
+		while (count < needed)
+			count <<= 1;
+
+		ArrayDeleter<memory_type_range> ranges(
+			new(std::nothrow) memory_type_range[count]);
+		ArrayDeleter<memory_type_range_point> points(
+			new(std::nothrow) memory_type_range_point[count]);
+		if (!ranges.IsSet() || !points.IsSet())
 			return false;
 
-		delete[] sTemporaryRanges;
+		locker.Lock();
 
-		sTemporaryRanges = ranges;
-		sTemporaryRangeCount = count;
+		if (sTemporaryRangeCount < count) {
+			memory_type_range* oldRanges = sTemporaryRanges;
+			memory_type_range_point* oldPoints = sTemporaryRangePoints;
+
+			sTemporaryRanges = ranges.Detach();
+			sTemporaryRangePoints = points.Detach();
+			sTemporaryRangeCount = count;
+
+			ranges.SetTo(oldRanges);
+			points.SetTo(oldPoints);
+		}
+
+		locker.Unlock();
 	}
-
-	// resize points array
-	if (sTemporaryRangePointCount < count) {
-		memory_type_range_point* points
-			= new(std::nothrow) memory_type_range_point[count];
-		if (points == NULL)
-			return false;
-
-		delete[] sTemporaryRangePoints;
-
-		sTemporaryRangePoints = points;
-		sTemporaryRangePointCount = count;
-	}
-
-	return true;
 }
 
 
 static status_t
 update_mtrrs(update_mtrr_info& updateInfo)
 {
-	// resize the temporary points/ranges arrays, if necessary
-	if (!ensure_temporary_ranges_space(sMemoryTypeRangeCount * 2))
+	// add_memory_type_range() has made space. There may be too little only if
+	// no range could be added since the MTRRs were detected.
+	if (sTemporaryRangeCount < sMemoryTypeRangeCount * 2)
 		return B_NO_MEMORY;
 
 	// get the range points and sort them
@@ -562,7 +572,16 @@ add_memory_type_range(area_id areaID, uint64 base, uint64 size, uint32 type,
 	TRACE_MTRR2("add_memory_type_range(%" B_PRId32 ", %#" B_PRIx64 ", %#"
 		B_PRIx64 ", %" B_PRIu32 ")\n", areaID, base, size, type);
 
-	MutexLocker locker(sMemoryTypeLock);
+	// Allocate the range before locking, and free it, if it isn't needed, only
+	// after unlocking.
+	memory_type_range* newRange = new(std::nothrow) memory_type_range;
+	if (newRange == NULL)
+		return B_NO_MEMORY;
+	ObjectDeleter<memory_type_range> newRangeDeleter(newRange);
+
+	MutexLocker locker(sMemoryTypeLock, false, false);
+	if (!lock_with_temporary_ranges_space(locker))
+		return B_NO_MEMORY;
 
 	for (MemoryTypeRangeList::Iterator it = sMemoryTypeRanges.GetIterator();
 			memory_type_range* range = it.Next(); ) {
@@ -608,10 +627,7 @@ add_memory_type_range(area_id areaID, uint64 base, uint64 size, uint32 type,
 		oldRangeType = range->type;
 		range->type = type;
 	} else {
-		range = new(std::nothrow) memory_type_range;
-		if (range == NULL)
-			return B_NO_MEMORY;
-
+		range = newRange;
 		range->area = areaID;
 		range->base = base;
 		range->size = size;
@@ -626,13 +642,15 @@ add_memory_type_range(area_id areaID, uint64 base, uint64 size, uint32 type,
 		if (oldRangeType < 0) {
 			sMemoryTypeRanges.Remove(range);
 			sMemoryTypeRangeCount--;
-			delete range;
 		} else
 			range->type = oldRangeType;
 
 		update_mtrrs();
 		return error;
 	}
+
+	if (range == newRange)
+		newRangeDeleter.Detach();
 
 	return B_OK;
 }
@@ -651,9 +669,12 @@ remove_memory_type_range(area_id areaID)
 
 		sMemoryTypeRanges.Remove(range);
 		sMemoryTypeRangeCount--;
-		delete range;
 
 		update_mtrrs();
+
+		// free it only now, for the same reason as when adding a range
+		locker.Unlock();
+		delete range;
 	} else {
 		dprintf("remove_memory_type_range(): no range known for area %" B_PRId32
 			"\n", areaID);
@@ -763,13 +784,20 @@ arch_vm_init_post_modules(kernel_args *args)
 {
 	// the x86 CPU modules are now accessible
 
-	sMemoryTypeRegisterCount = x86_count_mtrrs();
-	if (sMemoryTypeRegisterCount == 0)
+	uint32 registerCount = x86_count_mtrrs();
+	if (registerCount == 0)
 		return B_OK;
 
 	// not very likely, but play safe here
-	if (sMemoryTypeRegisterCount > kMaxMemoryTypeRegisters)
-		sMemoryTypeRegisterCount = kMaxMemoryTypeRegisters;
+	if (registerCount > kMaxMemoryTypeRegisters)
+		registerCount = kMaxMemoryTypeRegisters;
+
+	// Set with the lock held on purpose, although nothing else should run this
+	// early: lock_with_temporary_ranges_space() reads the count with the lock
+	// held, and must not see it change midway.
+	MutexLocker locker(sMemoryTypeLock);
+	sMemoryTypeRegisterCount = registerCount;
+	locker.Unlock();
 
 	// set the physical memory ranges to write-back mode
 	for (uint32 i = 0; i < args->num_physical_memory_ranges; i++) {
