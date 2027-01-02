@@ -60,6 +60,7 @@ All rights reserved.
 #include <fs_attr.h>
 #include <fs_info.h>
 #include <List.h>
+#include <Message.h>
 #include <Locale.h>
 #include <LongAndDragTrackingFilter.h>
 #include <MenuItem.h>
@@ -772,8 +773,6 @@ BPoseView::StringWidth(const char* str, int32 len) const
 void
 BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 {
-	PoseInfo poseInfo;
-
 	if (!fSavePoseLocations)
 		return;
 
@@ -799,97 +798,109 @@ BPoseView::SavePoseLocations(BRect* frameIfDesktop)
 	int32 poseCount = fPoseList->CountItems();
 	for (int32 index = 0; index < poseCount; index++) {
 		BPose* pose = fPoseList->ItemAt(index);
-		if (pose->NeedsSaveLocation() && pose->HasLocation()) {
-			Model* model = pose->TargetModel();
-			poseInfo.fInvisible = false;
+		if (pose->NeedsSaveLocation() && pose->HasLocation())
+			SaveOnePoseLocation(pose, targetModel, isDesktop, frameIfDesktop);
+	}
+}
 
-			// Root and Trash pose are on the Desktop
-			if (model->IsRoot() || (model->IsTrash() && isDesktop))
-				poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
-			else
-				poseInfo.fInitedDirectory = model->EntryRef()->directory;
 
-			// Trash pose should be invisible except on the Desktop
-			if (model->IsTrash() && !IsVolumesRoot())
-				poseInfo.fInvisible = true;
+// writes the position attributes of a single pose; extracted from
+// SavePoseLocations(), whose loop body mixed desktop special-casing,
+// extended pose info management and attribute serialization in one
+// deeply nested block
+void
+BPoseView::SaveOnePoseLocation(BPose* pose, Model* targetModel, bool isDesktop,
+	BRect* frameIfDesktop)
+{
+	PoseInfo poseInfo;
+	Model* model = pose->TargetModel();
+	poseInfo.fInvisible = false;
 
-			poseInfo.fLocation = pose->Location(this);
+	// Root and Trash pose are on the Desktop
+	if (model->IsRoot() || (model->IsTrash() && isDesktop))
+		poseInfo.fInitedDirectory = targetModel->NodeRef()->node;
+	else
+		poseInfo.fInitedDirectory = model->EntryRef()->directory;
 
-			ExtendedPoseInfo* extendedPoseInfo = NULL;
-			size_t extendedPoseInfoSize = 0;
-			ModelNodeLazyOpener opener(model, true);
+	// Trash pose should be invisible except on the Desktop
+	if (model->IsTrash() && !IsVolumesRoot())
+		poseInfo.fInvisible = true;
 
-			if (isDesktop) {
-				opener.OpenNode(true);
-				// if saving desktop icons, save an extended pose info too
-				extendedPoseInfo = ReadExtendedPoseInfo(model);
-					// read the pre-existing one
+	poseInfo.fLocation = pose->Location(this);
 
-				if (!extendedPoseInfo) {
-					// don't have one yet, allocate one
-					size_t size = ExtendedPoseInfo::Size(1);
-					extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
+	ExtendedPoseInfo* extendedPoseInfo = NULL;
+	size_t extendedPoseInfoSize = 0;
+	ModelNodeLazyOpener opener(model, true);
 
-					memset((void*)extendedPoseInfo, 0, size);
-					extendedPoseInfo->fWorkspaces = 0xffffffff;
-					extendedPoseInfo->fInvisible = false;
-					extendedPoseInfo->fShowFromBootOnly = false;
-					extendedPoseInfo->fNumFrames = 0;
-				}
-				ASSERT(extendedPoseInfo != NULL);
+	if (isDesktop) {
+		opener.OpenNode(true);
+		// if saving desktop icons, save an extended pose info too
+		extendedPoseInfo = ReadExtendedPoseInfo(model);
+			// read the pre-existing one
 
-				extendedPoseInfo->SetLocationForFrame(pose->Location(this),
-					*frameIfDesktop);
-				extendedPoseInfoSize = extendedPoseInfo->Size();
+		if (!extendedPoseInfo) {
+			// don't have one yet, allocate one
+			size_t size = ExtendedPoseInfo::Size(1);
+			extendedPoseInfo = (ExtendedPoseInfo*) new char[size];
+
+			memset((void*)extendedPoseInfo, 0, size);
+			extendedPoseInfo->fWorkspaces = 0xffffffff;
+			extendedPoseInfo->fInvisible = false;
+			extendedPoseInfo->fShowFromBootOnly = false;
+			extendedPoseInfo->fNumFrames = 0;
+		}
+		ASSERT(extendedPoseInfo != NULL);
+
+		extendedPoseInfo->SetLocationForFrame(pose->Location(this),
+			*frameIfDesktop);
+		extendedPoseInfoSize = extendedPoseInfo->Size();
+	}
+
+	if (model->InitCheck() != B_OK) {
+		delete[] (char*)extendedPoseInfo;
+		return;
+	}
+
+	ASSERT(model != NULL);
+	ASSERT(model->InitCheck() == B_OK);
+	// special handling for "root" disks icon
+	// and Trash pose on Desktop directory
+	if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
+		BDirectory deskDir;
+		if (FSGetDeskDir(&deskDir) == B_OK) {
+			const char* poseInfoAttr = model->IsTrash()
+				? kAttrTrashPoseInfo : kAttrDisksPoseInfo;
+			const char* poseInfoAttrForeign = model->IsTrash()
+				? kAttrTrashPoseInfoForeign : kAttrDisksPoseInfoForeign;
+			if (deskDir.WriteAttr(poseInfoAttr, B_RAW_TYPE, 0,
+				&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
+				// nuke opposite endianness
+				deskDir.RemoveAttr(poseInfoAttrForeign);
 			}
 
-			if (model->InitCheck() != B_OK) {
-				delete[] (char*)extendedPoseInfo;
-				continue;
+			if (isDesktop && !model->IsTrash()
+				&& deskDir.WriteAttr(kAttrExtendedDisksPoseInfo, B_RAW_TYPE, 0,
+						extendedPoseInfo, extendedPoseInfoSize)
+					== (ssize_t)extendedPoseInfoSize) {
+				// nuke opposite endianness
+				deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
 			}
+		}
+	} else {
+		model->WriteAttrKillForeign(kAttrPoseInfo,
+			kAttrPoseInfoForeign, B_RAW_TYPE, 0, &poseInfo,
+			sizeof(poseInfo));
 
-			ASSERT(model != NULL);
-			ASSERT(model->InitCheck() == B_OK);
-			// special handling for "root" disks icon
-			// and Trash pose on Desktop directory
-			if (model->IsRoot() || (model->IsTrash() && isDesktop)) {
-				BDirectory deskDir;
-				if (FSGetDeskDir(&deskDir) == B_OK) {
-					const char* poseInfoAttr = model->IsTrash()
-						? kAttrTrashPoseInfo : kAttrDisksPoseInfo;
-					const char* poseInfoAttrForeign = model->IsTrash()
-						? kAttrTrashPoseInfoForeign : kAttrDisksPoseInfoForeign;
-					if (deskDir.WriteAttr(poseInfoAttr, B_RAW_TYPE, 0,
-						&poseInfo, sizeof(poseInfo)) == sizeof(poseInfo)) {
-						// nuke opposite endianness
-						deskDir.RemoveAttr(poseInfoAttrForeign);
-					}
-
-					if (isDesktop && !model->IsTrash()
-						&& deskDir.WriteAttr(kAttrExtendedDisksPoseInfo, B_RAW_TYPE, 0,
-								extendedPoseInfo, extendedPoseInfoSize)
-							== (ssize_t)extendedPoseInfoSize) {
-						// nuke opposite endianness
-						deskDir.RemoveAttr(kAttrExtendedDisksPoseInfoForeign);
-					}
-				}
-			} else {
-				model->WriteAttrKillForeign(kAttrPoseInfo,
-					kAttrPoseInfoForeign, B_RAW_TYPE, 0, &poseInfo,
-					sizeof(poseInfo));
-
-				if (isDesktop) {
-					model->WriteAttrKillForeign(kAttrExtendedPoseInfo,
-						kAttrExtendedPoseInfoForeign,
-						B_RAW_TYPE, 0, extendedPoseInfo,
-						extendedPoseInfoSize);
-				}
-			}
-
-			delete[] (char*)extendedPoseInfo;
-				// TODO: fix up this mess
+		if (isDesktop) {
+			model->WriteAttrKillForeign(kAttrExtendedPoseInfo,
+				kAttrExtendedPoseInfoForeign,
+				B_RAW_TYPE, 0, extendedPoseInfo,
+				extendedPoseInfoSize);
 		}
 	}
+
+	delete[] (char*)extendedPoseInfo;
+		// TODO: fix up this mess
 }
 
 
@@ -928,6 +939,7 @@ BPoseView::DetachedFromWindow()
 		tracker->StopWatching(this, kSortFolderNamesFirstChanged);
 		tracker->StopWatching(this, kHideDotFilesChanged);
 		tracker->StopWatching(this, kTypeAheadFilteringChanged);
+		tracker->StopWatching(this, kShowZebraStripesChanged);
 		tracker->Unlock();
 	}
 
@@ -1027,6 +1039,7 @@ BPoseView::AttachedToWindow()
 		tracker->StartWatching(this, kSortFolderNamesFirstChanged);
 		tracker->StartWatching(this, kHideDotFilesChanged);
 		tracker->StartWatching(this, kTypeAheadFilteringChanged);
+		tracker->StartWatching(this, kShowZebraStripesChanged);
 		tracker->Unlock();
 	}
 
@@ -1156,8 +1169,8 @@ BPoseView::GetLayoutInfo(uint32 mode, BPoint* grid, BPoint* offset) const
 
 		case kIconMode:
 		{
-			const float gridOffset = ceilf(IconSizeInt() * 0.875f),
-				offsetValue = ceilf(IconSizeInt() * 0.625f);
+			const float gridOffset = ceilf(IconSizeInt() * 0.875f);
+			const float offsetValue = ceilf(IconSizeInt() * 0.625f);
 			// (under small icons the cells grow to hold a wrapped name)
 			const float labelWidth = std::max(IconSizeInt() + gridOffset - 16,
 				ceilf(be_plain_font->Size() * 7));
@@ -1187,7 +1200,8 @@ BPoseView::ScrollView(int32 type)
 	if (fVScrollBar == NULL)
 		return;
 
-	float max, min;
+	float max;
+	float min;
 	fVScrollBar->GetSteps(&min, &max);
 
 	switch (type) {
@@ -1942,6 +1956,14 @@ BPoseView::FinishPendingScroll(float &listViewScrollBy, BRect srcRect)
 	if (listViewScrollBy == 0.0)
 		return;
 
+	if (_ZebraStripingActive()) {
+		// copying bits would carry the stripes of the wrong rows along:
+		// a row's stripe is a function of its index, not its pixels
+		listViewScrollBy = 0;
+		SynchronousUpdate(srcRect);
+		return;
+	}
+
 	// copy top contents to bottom and
 	// redraw from top to top of part that could be copied
 
@@ -2039,13 +2061,24 @@ BPoseView::AddPoseToList(PoseList* list, bool visibleList, bool insertionSort,
 
 						fMimeTypeListIsDirty = true;
 						addedItem = true;
-						if (srcRect.IsValid()) {
+						if (srcRect.IsValid() && !_ZebraStripingActive()) {
 							// Slide the already drawn bits down.
+							// (not with zebra striping: the shift is one row
+							// high, so every copied row would show the wrong
+							// stripe)
 							CopyBits(srcRect, destRect);
 							// Shrink the srcRect down to the just the part that
 							// needs to be redrawn.
 							srcRect.bottom = destRect.top;
 							SynchronousUpdate(srcRect);
+						} else if (srcRect.IsValid()) {
+							// repaint everything below the insertion, across
+							// the full width so the stripes past the columns
+							// go too
+							BRect repaint(srcRect);
+							repaint.bottom = destRect.bottom;
+							repaint.right = Bounds().right;
+							SynchronousUpdate(repaint);
 						} else {
 							// This is probably the bottom of the view or just
 							// got scrolled into view.
@@ -2281,6 +2314,15 @@ BPoseView::InsertPoseAfter(BPose* pose, int32* index, int32 orientation, BRect* 
 	BRect destRect(srcRect);
 	destRect.OffsetBy(0, fListElemHeight);
 
+	if (_ZebraStripingActive()) {
+		// copying would shift rows by exactly one row height, flipping
+		// the stripe parity of everything below: repaint it instead,
+		// full width so the stripes past the columns keep in step
+		srcRect.right = bounds.right;
+		*invalidRect = srcRect;
+		return;
+	}
+
 	if (srcRect.Intersects(bounds) || destRect.Intersects(bounds))
 		CopyBits(srcRect, destRect);
 
@@ -2329,6 +2371,252 @@ BPoseView::UpdateCount()
 
 
 void
+BPoseView::HandleAddNewPoses(BMessage* message)
+{
+	AddPosesResult* currentPoses;
+	entry_ref ref;
+	if (message->FindPointer("currentPoses",
+			reinterpret_cast<void**>(&currentPoses)) == B_OK
+		&& message->FindRef("ref", &ref) == B_OK) {
+		// check if CreatePoses should be called
+		// (abort if dir has been switched under normal
+		// circumstances, ignore in several special cases)
+		if (AddPosesThreadValid(&ref)) {
+			CreatePoses(currentPoses->fModels, currentPoses->fPoseInfos,
+				currentPoses->fCount, NULL, true, 0, 0, true);
+			currentPoses->ReleaseModels();
+		}
+		delete currentPoses;
+	}
+}
+
+
+void
+BPoseView::CopyAttributesToClipboard()
+{
+	if (!be_clipboard->Lock())
+		return;
+
+	be_clipboard->Clear();
+	BMessage* data = be_clipboard->Data();
+	if (data != NULL) {
+		// copy attributes to the clipboard
+		BMessage state;
+		SaveState(state);
+
+		BMallocIO stream;
+		ssize_t size;
+		if (state.Flatten(&stream, &size) == B_OK) {
+			data->AddData("application/tracker-columns",
+				B_MIME_TYPE, stream.Buffer(), size);
+			be_clipboard->Commit();
+		}
+	}
+	be_clipboard->Unlock();
+}
+
+
+void
+BPoseView::AddSelectionToClipboard(uint32 mode, bool clearClipboard)
+{
+	Model* targetModel = TargetModel();
+	if (targetModel != NULL) {
+		FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList, mode,
+			clearClipboard);
+	}
+}
+
+
+void
+BPoseView::PasteAttributesFromClipboard()
+{
+	if (!be_clipboard->Lock())
+		return;
+
+	BMessage* data = be_clipboard->Data();
+	if (data != NULL) {
+		// find the attributes in the clipboard
+		const void* buffer;
+		ssize_t size;
+		if (data->FindData("application/tracker-columns",
+				B_MIME_TYPE, &buffer, &size) == B_OK) {
+			BMessage state;
+			if (state.Unflatten((const char*)buffer) == B_OK) {
+				// remove all current columns (one always stays)
+				BColumn* old;
+				while ((old = ColumnAt(0)) != NULL) {
+					if (!RemoveColumn(old, false))
+						break;
+				}
+
+				// add new columns
+				for (int32 index = 0; ; index++) {
+					BColumn* column
+						= BColumn::InstantiateFromMessage(state, index);
+					if (column == NULL)
+						break;
+
+					AddColumn(column);
+				}
+
+				// remove the last old one
+				RemoveColumn(old, false);
+
+				// set sorting mode
+				BViewState* viewState
+					= BViewState::InstantiateFromMessage(state);
+				if (viewState != NULL) {
+					SetPrimarySort(viewState->PrimarySort());
+					SetSecondarySort(viewState->SecondarySort());
+					SetReverseSort(viewState->ReverseSort());
+
+					SortPoses();
+					Invalidate();
+				}
+			}
+		}
+	}
+	be_clipboard->Unlock();
+}
+
+
+void
+BPoseView::HandleIconModeMessage(BMessage* message)
+{
+	int32 size = -1;
+	int32 scale;
+	if (message->FindInt32("size", &size) == B_OK) {
+		// Nothing else to do in this case.
+	} else if (message->FindInt32("scale", &scale) == B_OK
+		&& fViewState->ViewMode() == kIconMode) {
+		if (scale == 0 && (int32)UnscaledIconSizeInt() != 32) {
+			switch ((int32)UnscaledIconSizeInt()) {
+				case 40: size = 32; break;
+				case 48: size = 40; break;
+				case 64: size = 48; break;
+				case 96: size = 64; break;
+				case 128: size = 96; break;
+			}
+		} else if (scale == 1 && (int32)UnscaledIconSizeInt() != 128) {
+			switch ((int32)UnscaledIconSizeInt()) {
+				case 32: size = 40; break;
+				case 40: size = 48; break;
+				case 48: size = 64; break;
+				case 64: size = 96; break;
+				case 96: size = 128; break;
+			}
+		}
+	} else {
+		int32 iconSize = fViewState->LastIconSize();
+		if (iconSize < 32 || iconSize > 128) {
+			// uninitialized last icon size?
+			iconSize = 32;
+		}
+		size = iconSize;
+	}
+	if (size <= 0)
+		return;
+	if (size != (int32)UnscaledIconSizeInt())
+		fViewState->SetIconSize(size);
+	SetViewMode(message->what);
+}
+
+
+void
+BPoseView::HandleObserverNoticeChange(BMessage* message)
+{
+	int32 observerWhat;
+	if (message->FindInt32("be:observe_change_what", &observerWhat)
+			== B_OK) {
+		switch (observerWhat) {
+			case kDateFormatChanged:
+				UpdateDateColumns(message);
+				break;
+
+			case kVolumesOnDesktopChanged:
+				AdaptToVolumeChange(message);
+				break;
+
+			case kDesktopIntegrationChanged:
+				AdaptToDesktopIntegrationChange(message);
+				break;
+
+			case kShowSelectionWhenInactiveChanged:
+			{
+				// Updating the settings here will propagate
+				// setting changed from Tracker to all open
+				// file panels as well
+				bool showSelection;
+				if (message->FindBool("ShowSelectionWhenInactive",
+						&showSelection) == B_OK) {
+					fShowSelectionWhenInactive = showSelection;
+					TrackerSettings().SetShowSelectionWhenInactive(
+						fShowSelectionWhenInactive);
+				}
+				Invalidate();
+				break;
+			}
+
+			case kShowZebraStripesChanged:
+				Invalidate();
+				break;
+
+			case kTransparentSelectionChanged:
+			{
+				bool transparentSelection;
+				if (message->FindBool("TransparentSelection",
+						&transparentSelection) == B_OK) {
+					fTransparentSelection = transparentSelection;
+					TrackerSettings().SetTransparentSelection(fTransparentSelection);
+				}
+				break;
+			}
+
+			case kSortFolderNamesFirstChanged:
+				if (ViewMode() == kListMode) {
+					TrackerSettings settings;
+					bool sortFolderNamesFirst;
+					if (message->FindBool("SortFolderNamesFirst",
+						&sortFolderNamesFirst) == B_OK) {
+						settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
+					}
+					NameAttributeText::SetSortFolderNamesFirst(
+						settings.SortFolderNamesFirst());
+					RealNameAttributeText::SetSortFolderNamesFirst(
+						settings.SortFolderNamesFirst());
+					SortPoses();
+					Invalidate();
+				}
+				break;
+
+			case kHideDotFilesChanged:
+			{
+				TrackerSettings settings;
+				bool hideDotFiles;
+				if (message->FindBool("HideDotFiles", &hideDotFiles) == B_OK)
+					settings.SetHideDotFiles(hideDotFiles);
+
+				Refresh();
+				break;
+			}
+
+			case kTypeAheadFilteringChanged:
+			{
+				TrackerSettings settings;
+				bool typeAheadFilter;
+				if (message->FindBool("TypeAheadFiltering", &typeAheadFilter) == B_OK) {
+					settings.SetTypeAheadFiltering(typeAheadFilter);
+					if (IsTypeAheadFiltering() && !typeAheadFilter)
+						StopTypeAheadFiltering();
+				}
+				break;
+			}
+		}
+	}
+}
+
+
+void
 BPoseView::MessageReceived(BMessage* message)
 {
 	if (message->WasDropped() && HandleMessageDropped(message))
@@ -2339,25 +2627,8 @@ BPoseView::MessageReceived(BMessage* message)
 
 	switch (message->what) {
 		case kAddNewPoses:
-		{
-			AddPosesResult* currentPoses;
-			entry_ref ref;
-			if (message->FindPointer("currentPoses",
-					reinterpret_cast<void**>(&currentPoses)) == B_OK
-				&& message->FindRef("ref", &ref) == B_OK) {
-				// check if CreatePoses should be called
-				// (abort if dir has been switched under normal
-				// circumstances, ignore in several special cases)
-				if (AddPosesThreadValid(&ref)) {
-					CreatePoses(currentPoses->fModels,
-						currentPoses->fPoseInfos,
-						currentPoses->fCount, NULL, true, 0, 0, true);
-					currentPoses->ReleaseModels();
-				}
-				delete currentPoses;
-			}
+			HandleAddNewPoses(message);
 			break;
-		}
 
 		case kAddPosesCompleted:
 			AddPosesCompleted();
@@ -2380,46 +2651,9 @@ BPoseView::MessageReceived(BMessage* message)
 				pendingNodeMonitorCache.Add(message);
 			break;
 
-		case kIconMode: {
-			int32 size = -1;
-			int32 scale;
-			if (message->FindInt32("size", &size) == B_OK) {
-				// Nothing else to do in this case.
-			} else if (message->FindInt32("scale", &scale) == B_OK
-				&& fViewState->ViewMode() == kIconMode) {
-				if (scale == 0 && (int32)UnscaledIconSizeInt() != 32) {
-					switch ((int32)UnscaledIconSizeInt()) {
-						case 40: size = 32; break;
-						case 48: size = 40; break;
-						case 64: size = 48; break;
-						case 96: size = 64; break;
-						case 128: size = 96; break;
-					}
-				} else if (scale == 1 && (int32)UnscaledIconSizeInt() != 128) {
-					switch ((int32)UnscaledIconSizeInt()) {
-						case 32: size = 40; break;
-						case 40: size = 48; break;
-						case 48: size = 64; break;
-						case 64: size = 96; break;
-						case 96: size = 128; break;
-					}
-				}
-			} else {
-				int32 iconSize = fViewState->LastIconSize();
-				if (iconSize < 32 || iconSize > 128) {
-					// uninitialized last icon size?
-					iconSize = 32;
-				}
-				size = iconSize;
-			}
-			if (size <= 0)
-				break;
-			if (size != (int32)UnscaledIconSizeInt())
-				fViewState->SetIconSize(size);
-			SetViewMode(message->what);
+		case kIconMode:
+			HandleIconModeMessage(message);
 			break;
-		}
-
 		case kListMode:
 		case kMiniIconMode:
 			SetViewMode(message->what);
@@ -2449,44 +2683,20 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_CUT:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kMoveSelectionTo, true);
-			}
+			AddSelectionToClipboard(kMoveSelectionTo, true);
 			break;
-		}
 
 		case kCutMoreSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kMoveSelectionTo, false);
-			}
+			AddSelectionToClipboard(kMoveSelectionTo, false);
 			break;
-		}
 
 		case B_COPY:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kCopySelectionTo, true);
-			}
+			AddSelectionToClipboard(kCopySelectionTo, true);
 			break;
-		}
 
 		case kCopyMoreSelectionToClipboard:
-		{
-			Model* targetModel = TargetModel();
-			if (targetModel != NULL) {
-				FSClipboardAddPoses(targetModel->NodeRef(), fSelectionList,
-					kCopySelectionTo, false);
-			}
+			AddSelectionToClipboard(kCopySelectionTo, false);
 			break;
-		}
 
 		case B_PASTE:
 			FSClipboardPaste(TargetModel());
@@ -2640,74 +2850,11 @@ BPoseView::MessageReceived(BMessage* message)
 			break;
 
 		case kCopyAttributes:
-			if (be_clipboard->Lock()) {
-				be_clipboard->Clear();
-				BMessage* data = be_clipboard->Data();
-				if (data != NULL) {
-					// copy attributes to the clipboard
-					BMessage state;
-					SaveState(state);
-
-					BMallocIO stream;
-					ssize_t size;
-					if (state.Flatten(&stream, &size) == B_OK) {
-						data->AddData("application/tracker-columns",
-							B_MIME_TYPE, stream.Buffer(), size);
-						be_clipboard->Commit();
-					}
-				}
-				be_clipboard->Unlock();
-			}
+			CopyAttributesToClipboard();
 			break;
 
 		case kPasteAttributes:
-			if (be_clipboard->Lock()) {
-				BMessage* data = be_clipboard->Data();
-				if (data != NULL) {
-					// find the attributes in the clipboard
-					const void* buffer;
-					ssize_t size;
-					if (data->FindData("application/tracker-columns",
-							B_MIME_TYPE, &buffer, &size) == B_OK) {
-						BMessage state;
-						if (state.Unflatten((const char*)buffer) == B_OK) {
-							// remove all current columns (one always stays)
-							BColumn* old;
-							while ((old = ColumnAt(0)) != NULL) {
-								if (!RemoveColumn(old, false))
-									break;
-							}
-
-							// add new columns
-							for (int32 index = 0; ; index++) {
-								BColumn* column
-									= BColumn::InstantiateFromMessage(state,
-										index);
-								if (column == NULL)
-									break;
-
-								AddColumn(column);
-							}
-
-							// remove the last old one
-							RemoveColumn(old, false);
-
-							// set sorting mode
-							BViewState* viewState
-								= BViewState::InstantiateFromMessage(state);
-							if (viewState != NULL) {
-								SetPrimarySort(viewState->PrimarySort());
-								SetSecondarySort(viewState->SecondarySort());
-								SetReverseSort(viewState->ReverseSort());
-
-								SortPoses();
-								Invalidate();
-							}
-						}
-					}
-				}
-				be_clipboard->Unlock();
-			}
+			PasteAttributesFromClipboard();
 			break;
 
 		case kArrangeBy:
@@ -2781,93 +2928,8 @@ BPoseView::MessageReceived(BMessage* message)
 		}
 
 		case B_OBSERVER_NOTICE_CHANGE:
-		{
-			int32 observerWhat;
-			if (message->FindInt32("be:observe_change_what", &observerWhat)
-					== B_OK) {
-				switch (observerWhat) {
-					case kDateFormatChanged:
-						UpdateDateColumns(message);
-						break;
-
-					case kVolumesOnDesktopChanged:
-						AdaptToVolumeChange(message);
-						break;
-
-					case kDesktopIntegrationChanged:
-						AdaptToDesktopIntegrationChange(message);
-						break;
-
-					case kShowSelectionWhenInactiveChanged:
-					{
-						// Updating the settings here will propagate
-						// setting changed from Tracker to all open
-						// file panels as well
-						bool showSelection;
-						if (message->FindBool("ShowSelectionWhenInactive",
-								&showSelection) == B_OK) {
-							fShowSelectionWhenInactive = showSelection;
-							TrackerSettings().SetShowSelectionWhenInactive(
-								fShowSelectionWhenInactive);
-						}
-						Invalidate();
-						break;
-					}
-
-					case kTransparentSelectionChanged:
-					{
-						bool transparentSelection;
-						if (message->FindBool("TransparentSelection",
-								&transparentSelection) == B_OK) {
-							fTransparentSelection = transparentSelection;
-							TrackerSettings().SetTransparentSelection(fTransparentSelection);
-						}
-						break;
-					}
-
-					case kSortFolderNamesFirstChanged:
-						if (ViewMode() == kListMode) {
-							TrackerSettings settings;
-							bool sortFolderNamesFirst;
-							if (message->FindBool("SortFolderNamesFirst",
-								&sortFolderNamesFirst) == B_OK) {
-								settings.SetSortFolderNamesFirst(sortFolderNamesFirst);
-							}
-							NameAttributeText::SetSortFolderNamesFirst(
-								settings.SortFolderNamesFirst());
-							RealNameAttributeText::SetSortFolderNamesFirst(
-								settings.SortFolderNamesFirst());
-							SortPoses();
-							Invalidate();
-						}
-						break;
-
-					case kHideDotFilesChanged:
-					{
-						TrackerSettings settings;
-						bool hideDotFiles;
-						if (message->FindBool("HideDotFiles", &hideDotFiles) == B_OK)
-							settings.SetHideDotFiles(hideDotFiles);
-
-						Refresh();
-						break;
-					}
-
-					case kTypeAheadFilteringChanged:
-					{
-						TrackerSettings settings;
-						bool typeAheadFilter;
-						if (message->FindBool("TypeAheadFiltering", &typeAheadFilter) == B_OK) {
-							settings.SetTypeAheadFiltering(typeAheadFilter);
-							if (IsTypeAheadFiltering() && !typeAheadFilter)
-								StopTypeAheadFiltering();
-						}
-						break;
-					}
-				}
-			}
+			HandleObserverNoticeChange(message);
 			break;
-		}
 
 		default:
 			_inherited::MessageReceived(message);
@@ -3398,7 +3460,7 @@ BPoseView::SetPosesClipboardMode(uint32 clipboardMode)
 			BPose* pose = poseList->ItemAt(index);
 			if (pose->ClipboardMode() != clipboardMode) {
 				pose->SetClipboardMode(clipboardMode);
-				Invalidate(pose->CalcRect(loc, this, false));
+				_InvalidatePoseRow(pose->CalcRect(loc, this, false));
 			}
 			loc.y += fListElemHeight;
 		}
@@ -3463,7 +3525,7 @@ BPoseView::UpdatePosesClipboardModeFromClipboard(BMessage* clipboardReport)
 					if (pose != NULL) {
 						loc.y = foundNodeIndex * fListElemHeight;
 						if (loc.y <= bounds.bottom && loc.y >= bounds.top)
-							Invalidate(pose->CalcRect(loc, this, false));
+							_InvalidatePoseRow(pose->CalcRect(loc, this, false));
 					}
 				} else {
 					BRect poseRect(pose->CalcRect(this));
@@ -3526,7 +3588,8 @@ BPoseView::NewFileFromTemplate(const BMessage* message)
 	Model* targetModel = TargetModel();
 	ThrowOnAssert(targetModel != NULL);
 
-	entry_ref fileRef, templateRef;
+	entry_ref fileRef;
+	entry_ref templateRef;
 	node_ref destNodeRef;
 
 	BDirectory destDir(targetModel->NodeRef());
@@ -3556,7 +3619,8 @@ BPoseView::NewFileFromTemplate(const BMessage* message)
 
 		// copy the data from the template file
 		char buffer[1024];
-		ssize_t readResult, writeResult;
+		ssize_t readResult;
+		ssize_t writeResult;
 		do {
 			readResult = templateFile.Read(buffer, 1024);
 			if (readResult > 0) {
@@ -4185,7 +4249,8 @@ BPoseView::ScrollIntoView(BRect poseRect)
 	if (IsDesktopView())
 		return;
 
-	BPoint oldPos = Bounds().LeftTop(), newPos = oldPos;
+	BPoint oldPos = Bounds().LeftTop();
+	BPoint newPos = oldPos;
 
 	// In list mode, only scroll vertically
 	if (ViewMode() != kListMode) {
@@ -8085,19 +8150,23 @@ BPoseView::MakeDragBitmap(BRect dragRect, BPoint where, int32 poseIndex, BPoint&
 	bool fade = false;
 	if (inner.left > dragRect.left) {
 		inner.left = std::max(inner.left - fadeWidth, dragRect.left);
-		fade = fadeLeft = true;
+		fadeLeft = true;
+		fade = true;
 	}
 	if (inner.right < dragRect.right) {
 		inner.right = std::min(inner.right + fadeWidth, dragRect.right);
-		fade = fadeRight = true;
+		fadeRight = true;
+		fade = true;
 	}
 	if (inner.top > dragRect.top) {
 		inner.top = std::max(inner.top - fadeWidth, dragRect.top);
-		fade = fadeTop = true;
+		fadeTop = true;
+		fade = true;
 	}
 	if (inner.bottom < dragRect.bottom) {
 		inner.bottom = std::min(inner.bottom + fadeWidth, dragRect.bottom);
-		fade = fadeBottom = true;
+		fadeBottom = true;
+		fade = true;
 	}
 
 	// set the offset for the dragged bitmap (for the BView::DragMessage() call)
@@ -9136,7 +9205,7 @@ BPoseView::ClearSelection()
 				BPose* pose = poseList->ItemAt(index);
 				if (pose->IsSelected()) {
 					pose->Select(false);
-					Invalidate(pose->CalcRect(loc, this, false));
+					_InvalidatePoseRow(pose->CalcRect(loc, this, false));
 				}
 
 				loc.y += fListElemHeight;
@@ -9204,7 +9273,7 @@ BPoseView::ShowSelection(bool show)
 					if (!fShowSelectionWhenInactive)
 						pose->Select(show);
 
-					Invalidate(pose->CalcRect(loc, this, false));
+					_InvalidatePoseRow(pose->CalcRect(loc, this, false));
 				}
 			}
 
@@ -9629,6 +9698,28 @@ BPoseView::SynchronousUpdate(BRect updateRect, bool clip)
 
 
 void
+BPoseView::_InvalidatePoseRow(const BRect& poseRect)
+{
+	// a pose's selection state decides whether its row carries a stripe
+	// or a highlight, and both span the full width of the view, past the
+	// end of the columns. when striping is off the pose rectangle is all
+	// that can change
+	BRect rect(poseRect);
+	if (_ZebraStripingActive() && ViewMode() == kListMode)
+		rect.right = Bounds().right;
+	Invalidate(rect);
+}
+
+
+bool
+BPoseView::_ZebraStripingActive() const
+{
+	return TrackerSettings().ShowZebraStripes() && !IsDesktopView()
+		&& ViewMode() == kListMode;
+}
+
+
+void
 BPoseView::DrawViewCommon(const BRect& updateRect)
 {
 	const PoseList* poseList = CurrentPoseList();
@@ -9641,6 +9732,8 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 		if (startIndex < 0)
 			startIndex = 0;
 
+		// zebra striping: rows alternate between the normal background
+		// and a slightly tinted variant, like the macOS Finder list view
 		BPoint location(0, startIndex * fListElemHeight);
 		for (int32 index = startIndex; index < poseCount; index++) {
 			pose = poseList->ItemAt(index);
@@ -9648,8 +9741,38 @@ BPoseView::DrawViewCommon(const BRect& updateRect)
 				break;
 
 			poseRect = pose->CalcRect(location, this, false);
-			if (updateRect.Intersects(poseRect))
-				pose->Draw(poseRect, updateRect, this, true);
+			if (updateRect.Intersects(poseRect)) {
+				// the stripe is skipped only where the selection
+				// highlight is actually drawn over it: an inactive
+				// window without show-selection-when-inactive draws no
+				// highlight, and dropping the stripe there too would
+				// break the alternating pattern
+				bool highlightVisible = pose->IsSelected()
+					&& ((Window() != NULL && Window()->IsActive())
+						|| fShowSelectionWhenInactive);
+				if (TrackerSettings().ShowZebraStripes() && !IsDesktopView()
+					&& (index % 2 != 0) && !highlightVisible) {
+					// paint the zebra stripe under the row; the pose draws
+					// its text with the low color over most of the row,
+					// so the stripe is applied after drawing instead.
+					// selected rows are excepted: darkening the selection
+					// highlight would misread as a different state
+					pose->Draw(poseRect, updateRect, this, true);
+					BRect rowRect(poseRect);
+					rowRect.right = Bounds().right;
+					PushState();
+					SetDrawingMode(B_OP_ALPHA);
+					SetBlendingMode(B_CONSTANT_ALPHA, B_ALPHA_COMPOSITE);
+					// translucent black: imperceptible over dark text,
+					// subtly darkens the light row background
+					rgb_color stripe = make_color(0, 0, 0, 18);
+					SetHighColor(stripe);
+					FillRect(rowRect & updateRect, B_SOLID_HIGH);
+					PopState();
+				} else {
+					pose->Draw(poseRect, updateRect, this, true);
+				}
+			}
 
 			location.y += fListElemHeight;
 			if (location.y >= updateRect.bottom)
@@ -9747,6 +9870,14 @@ BPoseView::CloseGapInList(BRect* invalidRect)
 {
 	(*invalidRect).bottom = Extent().bottom + fListElemHeight;
 	BRect bounds(Bounds());
+
+	if (_ZebraStripingActive()) {
+		// copying rows up by one row height would flip the stripe
+		// parity of every copied row; repaint the tail instead, full
+		// width so the stripes past the columns keep in step
+		(*invalidRect).right = bounds.right;
+		return;
+	}
 
 	if (bounds.Intersects(*invalidRect)) {
 		BRect destRect(*invalidRect);

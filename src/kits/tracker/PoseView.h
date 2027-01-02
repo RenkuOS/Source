@@ -122,6 +122,14 @@ public:
 	void AddColumnList(BObjectList<BColumn>*list);
 	virtual void SaveColumnState(AttributeStreamNode*);
 	virtual void SavePoseLocations(BRect* frameIfDesktop = NULL);
+	void SaveOnePoseLocation(BPose* pose, Model* targetModel,
+		bool isDesktop, BRect* frameIfDesktop);
+	void HandleAddNewPoses(BMessage* message);
+	void CopyAttributesToClipboard();
+	void AddSelectionToClipboard(uint32 mode, bool clearClipboard);
+	void PasteAttributesFromClipboard();
+	void HandleIconModeMessage(BMessage* message);
+	void HandleObserverNoticeChange(BMessage* message);
 	void DisableSaveLocation();
 
 	virtual void SaveState(BMessage&) const;
@@ -563,6 +571,8 @@ protected:
 		// does a CopyBits to scroll poses making room for a new pose,
 		// returns rectangle that needs invalidating
 	void CloseGapInList(BRect* invalidRect);
+			void			_InvalidatePoseRow(const BRect& poseRect);
+	bool _ZebraStripingActive() const;
 	int32 FirstIndexAtOrBelow(int32 y, bool constrainIndex = true) const;
 	void AddToVSList(BPose*);
 	int32 RemoveFromVSList(const BPose*);
