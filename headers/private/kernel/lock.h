@@ -28,6 +28,22 @@ typedef struct mutex {
 	int32					count;
 #endif
 	uint8					flags;
+	uint8					woken_at;
+		// When a waiter was last woken to compete, in units of 1024
+		// microseconds; only valid while MUTEX_FLAG_WOKEN is set.
+#if KDEBUG
+	uint16					contenders;
+		// Threads that spin for the mutex, or were woken to compete for it.
+		// Fills what used to be padding.
+#else
+	uint16					holder_cpu;
+		// CPU the holder was running on when it took the lock
+	thread_id				holder;
+		// 0 when not known. Both are hints for contending threads, which
+		// spin instead of sleeping while the holder is running (#96).
+		// They fill what used to be padding on 64 bit; on 32 bit they make
+		// struct mutex 4 bytes larger.
+#endif
 } mutex;
 
 #define MUTEX_FLAG_CLONE_NAME	0x1
@@ -67,6 +83,10 @@ typedef struct rw_lock {
 #define RW_LOCK_WRITER_COUNT_BASE	0x10000
 
 #define RW_LOCK_FLAG_CLONE_NAME	0x1
+#define RW_LOCK_SPINNER_COUNT_BASE	0x100
+	// the bits above count the threads that spin before they queue up, and the
+	// waiting writers that were woken to compete for the lock
+#define RW_LOCK_SPINNER_MASK	0x7fffff00
 
 
 #if KDEBUG
@@ -222,47 +242,6 @@ rw_lock_write_unlock(rw_lock* lock)
 {
 	_rw_lock_write_unlock(lock);
 }
-
-
-#if !KDEBUG
-static inline status_t
-mutex_lock_inline(mutex* lock)
-{
-	if (atomic_add(&lock->count, -1) < 0)
-		return _mutex_lock(lock, NULL);
-	return B_OK;
-}
-#define mutex_lock		mutex_lock_inline
-
-
-static inline status_t
-mutex_trylock_inline(mutex* lock)
-{
-	if (atomic_test_and_set(&lock->count, -1, 0) != 0)
-		return B_WOULD_BLOCK;
-	return B_OK;
-}
-#define mutex_trylock	mutex_trylock_inline
-
-
-static inline status_t
-mutex_lock_with_timeout_inline(mutex* lock, uint32 timeoutFlags, bigtime_t timeout)
-{
-	if (atomic_add(&lock->count, -1) < 0)
-		return _mutex_lock_with_timeout(lock, timeoutFlags, timeout);
-	return B_OK;
-}
-#define mutex_lock_with_timeout	mutex_lock_with_timeout_inline
-
-
-static inline void
-mutex_unlock_inline(mutex* lock)
-{
-	if (atomic_add(&lock->count, 1) < -1)
-		_mutex_unlock(lock);
-}
-#define mutex_unlock	mutex_unlock_inline
-#endif
 
 
 extern void lock_debug_init();
