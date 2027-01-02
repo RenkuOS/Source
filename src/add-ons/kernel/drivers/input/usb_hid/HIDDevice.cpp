@@ -39,6 +39,7 @@ HIDDevice::HIDDevice(usb_device device, const usb_configuration_info *config,
 		fTransferBuffer(NULL),
 		fParentCookie(-1),
 		fOpenCount(0),
+		fCookieCount(0),
 		fRemoved(false),
 		fParser(this),
 		fProtocolHandlerCount(0),
@@ -362,6 +363,7 @@ HIDDevice::MaybeScheduleTransfer(HIDReport*)
 	status_t result = gUSBModule->queue_interrupt(fInterruptPipe,
 		fTransferBuffer, fTransferBufferSize, _TransferCallback, this);
 	if (result != B_OK) {
+		atomic_set(&fTransferScheduled, 0);
 		TRACE_ALWAYS("failed to schedule interrupt transfer 0x%08" B_PRIx32
 			"\n", result);
 		return result;
@@ -418,12 +420,16 @@ HIDDevice::_TransferCallback(void *cookie, status_t status, void *data,
 {
 	HIDDevice *device = (HIDDevice *)cookie;
 	if (status == B_DEV_STALLED && !device->fRemoved) {
-		// try clearing stalls right away, the report listeners will resubmit
-		gUSBModule->queue_request(device->fDevice,
-			USB_REQTYPE_STANDARD | USB_REQTYPE_ENDPOINT_OUT,
-			USB_REQUEST_CLEAR_FEATURE, USB_FEATURE_ENDPOINT_HALT,
-			device->fEndpointAddress, 0, NULL, _UnstallCallback, device);
-		return;
+		// try clearing stalls right away, the report listeners will resubmit.
+		// If the request cannot be queued, no callback comes and the
+		// scheduled flag would stay set.
+		if (gUSBModule->queue_request(device->fDevice,
+				USB_REQTYPE_STANDARD | USB_REQTYPE_ENDPOINT_OUT,
+				USB_REQUEST_CLEAR_FEATURE, USB_FEATURE_ENDPOINT_HALT,
+				device->fEndpointAddress, 0, NULL, _UnstallCallback, device)
+					== B_OK) {
+			return;
+		}
 	}
 
 	if (status == B_OK) {

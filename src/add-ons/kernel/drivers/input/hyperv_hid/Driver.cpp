@@ -77,6 +77,7 @@ hyperv_hid_open(void* deviceCookie, const char* path, int openMode, void** _cook
 		return status;
 	}
 
+	handler->Device()->AddCookie();
 	*_cookie = cookie;
 	return B_OK;
 }
@@ -101,11 +102,8 @@ hyperv_hid_free(void* cookie)
 	mutex_lock(&sDriverLock);
 
 	HIDDevice* device = deviceCookie->handler->Device();
-	if (device->IsOpen()) {
-		// Another handler of this device is still open so we can't free it
-	} else if (device->IsRemoved()) {
-		// The parent device is removed already and none of its handlers are
-		// open anymore so we can free it here
+	if (device->RemoveCookie() && device->IsRemoved()) {
+		// The parent device is removed already and this was the last cookie
 		delete device;
 	}
 

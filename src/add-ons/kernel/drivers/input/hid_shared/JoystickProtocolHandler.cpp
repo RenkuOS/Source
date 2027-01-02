@@ -291,15 +291,18 @@ JoystickProtocolHandler::Control(uint32 *cookie, uint32 op, void *buffer,
 			if (length < sizeof(joystick_module_info))
 				return B_BAD_VALUE;
 
+			joystick_module_info moduleInfo;
+			if (!IS_USER_ADDRESS(buffer)
+				|| user_memcpy(&moduleInfo, buffer, sizeof(moduleInfo))
+					!= B_OK) {
+				return B_BAD_ADDRESS;
+			}
+
 			status_t result = mutex_lock(&fUpdateLock);
 			if (result != B_OK)
 				return result;
 
-			if (!IS_USER_ADDRESS(buffer)
-				|| user_memcpy(&fJoystickModuleInfo, buffer,
-					sizeof(joystick_module_info)) != B_OK) {
-				return B_BAD_ADDRESS;
-			}
+			fJoystickModuleInfo = moduleInfo;
 
 			bool supportsVariable = (fJoystickModuleInfo.flags
 				& js_flag_variable_size_reads) != 0;

@@ -294,6 +294,16 @@ TabletDevice::_ControlThread()
 			movements.pressure, movements.wheel_xdelta, movements.wheel_ydelta,
 			movements.eraser ? 'y' : 'n', movements.tilt_x, movements.tilt_y);
 
+		// Out of range is lifted too: some pens say only that, and the
+		// button stayed down.
+		if (!movements.has_contact && lastButtons != 0) {
+			BMessage* up = _BuildMouseMessage(B_MOUSE_UP, movements.timestamp,
+				0, lastXPosition, lastYPosition);
+			if (up != NULL && fTarget.EnqueueMessage(up) != B_OK)
+				delete up;
+			lastButtons = 0;
+		}
+
 		// Only send messages when pen is in range
 
 		if (movements.has_contact) {

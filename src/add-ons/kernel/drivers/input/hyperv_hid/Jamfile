@@ -24,5 +24,6 @@ KernelAddon hyperv_hid :
 	KeyboardProtocolHandler.cpp
 	MouseProtocolHandler.cpp
 	MouseReportDecoder.cpp
+	TabletItemCollector.cpp
 	TabletProtocolHandler.cpp
 ;
