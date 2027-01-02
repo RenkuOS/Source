@@ -4,6 +4,7 @@ UsePrivateKernelHeaders ;
 UsePrivateHeaders shared ;
 
 SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
+SimpleTest device_io_stats_test : device_io_stats_test.cpp ;
 
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;
