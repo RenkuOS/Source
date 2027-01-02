@@ -74,6 +74,10 @@ struct arch_thread {
 	struct farcall	interrupt_stack;
 #endif
 
+	// CR2 of the thread's last page fault in userland. CR2 itself may hold
+	// another fault's address by the time a signal frame is built.
+	addr_t			user_fault_address;
+
 #ifndef __x86_64__
 	// 512 byte floating point save point - this must be 16 byte aligned
 	uint8			fpu_state[512] _ALIGNED(16);
