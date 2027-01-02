@@ -183,12 +183,16 @@ FUNCTION(x86_64_sysenter32_entry):
 	movq	%rax, %r14
 	movq	%gs:0, %r12
 
+	testl	$THREAD_FLAGS_SYSCALL_DISPATCH, THREAD_flags(%r12)
+	jnz		.Lsyscall_dispatch
+
 	STOP_USER_DEBUGGING()
 	UPDATE_THREAD_USER_TIME()
 
 	// No longer need interrupts disabled.
 	sti
 
+.Lsyscall_dispatch_done:
 	// Check whether the syscall number is valid.
 	cmpq	$SYSCALL_COUNT, %r14
 	jae		.Lsyscall_return
@@ -339,6 +343,21 @@ FUNCTION(x86_64_sysenter32_entry):
 	shrq	$32, %rdx
 	movq	%rdx, IFRAME_dx(%rbp)
 	jmp		.Lsyscall_return
+
+.Lsyscall_dispatch:
+	// Syscall user dispatch, as in x86_64_syscall_entry. A thread of a
+	// 64-bit team gets here with SYSENTER from 32-bit code.
+	call	x86_64_save_user_fpu_state
+	STOP_USER_DEBUGGING()
+	UPDATE_THREAD_USER_TIME()
+	sti
+	movq	%rbp, %rdi
+	xorl	%esi, %esi				// the address is not known
+	call	x86_syscall_user_dispatch
+	testb	%al, %al
+	jnz		x86_64_syscall_dispatched
+	movq	$0, IFRAME_fpu(%rbp)
+	jmp		.Lsyscall_dispatch_done
 
 .Lpre_syscall_debug:
 	// preserve registers

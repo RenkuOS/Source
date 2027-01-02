@@ -398,6 +398,7 @@ STATIC_FUNCTION(intr_bottom_user):
 	movq	IFRAME_vector(%rbp), %rax
 	call	*gInterruptHandlerTable(, %rax, 8)
 
+.Lintr_user_exit:
 	// If there are no signals pending or we're not debugging, we can avoid
 	// most of the work here, just need to update the kernel time.
 	testl	$(THREAD_FLAGS_DEBUGGER_INSTALLED | THREAD_FLAGS_SIGNALS_PENDING \
@@ -507,12 +508,16 @@ FUNCTION(x86_64_syscall_entry):
 	movq	%rax, %r14
 	movq	%gs:0, %r12
 
+	testl	$THREAD_FLAGS_SYSCALL_DISPATCH, THREAD_flags(%r12)
+	jnz		.Lsyscall_dispatch
+
 	STOP_USER_DEBUGGING()
 	UPDATE_THREAD_USER_TIME()
 
 	// No longer need interrupts disabled.
 	sti
 
+.Lsyscall_dispatch_done:
 	// Check whether the syscall number is valid.
 	cmpq	$SYSCALL_COUNT, %r14
 	jae		.Lsyscall_return
@@ -624,6 +629,22 @@ FUNCTION(x86_64_syscall_entry):
 	jz		.Lsyscall_filter_done
 	movq	%rdx, IFRAME_ax(%rbp)
 	jmp		.Lsyscall_return
+
+.Lsyscall_dispatch:
+	// The thread has turned on syscall user dispatch. The syscall may become
+	// a SIGSYS whose handler gets the FPU state, which C code may change: it
+	// is saved before any.
+	call	x86_64_save_user_fpu_state
+	STOP_USER_DEBUGGING()
+	UPDATE_THREAD_USER_TIME()
+	sti
+	movq	%rbp, %rdi
+	movl	$1, %esi				// the address is known
+	call	x86_syscall_user_dispatch
+	testb	%al, %al
+	jnz		x86_64_syscall_dispatched
+	movq	$0, IFRAME_fpu(%rbp)
+	jmp		.Lsyscall_dispatch_done
 
 .Lpre_syscall_debug:
 	// user_debug_pre_syscall expects a pointer to a block of arguments, need
@@ -751,6 +772,40 @@ FUNCTION(x86_64_syscall_entry):
 	movq	%rbp, %rsp
 	jmp		.Lsyscall_return
 FUNCTION_END(x86_64_syscall_entry)
+
+
+/*!	Saves the user FPU state at a syscall entry in
+	Thread::arch_info.user_fpu_state, as intr_bottom_user does, and points
+	the iframe at it. RBP = the iframe, R12 = the thread. Clobbers RAX, RDX
+	and RDI.
+*/
+FUNCTION(x86_64_save_user_fpu_state):
+	movl	(gXsaveMask), %eax
+	movl	(gXsaveMask+4), %edx
+	leaq	THREAD_user_fpu_state(%r12), %rdi
+	CODEPATCH_START
+	fxsaveq	(%rdi)
+	CODEPATCH_END(ALTCODEPATCH_TAG_XSAVE)
+	movq	%rdi, IFRAME_fpu(%rbp)
+	ret
+FUNCTION_END(x86_64_save_user_fpu_state)
+
+
+/*!	Returns to userland from a syscall entry for a syscall that
+	x86_syscall_user_dispatch() did not let run. RBP = the iframe, R12 = the
+	thread, the user FPU state saved by x86_64_save_user_fpu_state, interrupts
+	enabled. It leaves the way an interrupt from userland does: nothing ran,
+	so nothing is to be restarted, and the signal handler gets the registers
+	as they were after the syscall instruction, FPU state included.
+*/
+FUNCTION(x86_64_syscall_dispatched):
+	movq	%rbp, %rsp
+	andq	$~15, %rsp
+	lock
+	andl	$~(THREAD_FLAGS_SYSCALL_RESTARTED \
+			| THREAD_FLAGS_64_BIT_SYSCALL_RETURN), THREAD_flags(%r12)
+	jmp		.Lintr_user_exit
+FUNCTION_END(x86_64_syscall_dispatched)
 
 
 /*!	SYSCALL from 32-bit code in a kernel without ia32 support (CSTAR, see

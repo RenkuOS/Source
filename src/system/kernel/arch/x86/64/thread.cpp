@@ -432,6 +432,10 @@ arch_team_reset_for_exec(Team* team)
 
 	// Breakpoints in the old image must not fire in the new one.
 	x86_reset_thread_breakpoints();
+
+	// Nor syscall user dispatch, whose addresses mean nothing there.
+	atomic_and(&thread_get_current_thread()->flags,
+		~THREAD_FLAGS_SYSCALL_DISPATCH);
 }
 
 
@@ -468,6 +472,127 @@ get_signal_stack(Thread* thread, iframe* frame, struct sigaction* action,
 	// by signal handlers).
 	return (uint8*)((frame->user_sp - 128 - spaceNeeded) & ~addr_t(0xf)) - 8;
 		// align stack pointer (cf. arch_randomize_stack_pointer())
+}
+
+
+static status_t
+set_syscall_dispatch(const thread_syscall_dispatch& dispatch)
+{
+	Thread* thread = thread_get_current_thread();
+	if (dispatch.reserved != 0)
+		return B_BAD_VALUE;
+
+	if (dispatch.mode == THREAD_SYSCALL_DISPATCH_OFF) {
+		if (dispatch.allowed_start != 0 || dispatch.allowed_length != 0
+			|| dispatch.selector != 0) {
+			return B_BAD_VALUE;
+		}
+		atomic_and(&thread->flags, ~THREAD_FLAGS_SYSCALL_DISPATCH);
+		return B_OK;
+	}
+
+	if (dispatch.mode != THREAD_SYSCALL_DISPATCH_ON)
+		return B_BAD_VALUE;
+	if (dispatch.allowed_start != 0
+		&& dispatch.allowed_start + dispatch.allowed_length
+			<= dispatch.allowed_start) {
+		return B_BAD_VALUE;
+	}
+	// The selector is read with user_memcpy(), which reads kernel addresses
+	// too.
+	if (dispatch.selector != 0
+		&& !is_user_address_range((void*)dispatch.selector, 1)) {
+		return B_BAD_ADDRESS;
+	}
+	// 32-bit teams make their syscalls with SYSENTER, whose address the
+	// kernel does not know, from the commpage, which also returns from a
+	// signal handler with it: nothing could be allowed by address.
+#ifdef _COMPAT_MODE
+	if ((thread->flags & THREAD_FLAGS_COMPAT_MODE) != 0)
+		return B_NOT_SUPPORTED;
+#endif
+
+	// Only this thread reads them, in its syscalls.
+	thread->arch_info.syscall_dispatch_start = dispatch.allowed_start;
+	thread->arch_info.syscall_dispatch_length = dispatch.allowed_length;
+	thread->arch_info.syscall_dispatch_selector = dispatch.selector;
+	atomic_or(&thread->flags, THREAD_FLAGS_SYSCALL_DISPATCH);
+	return B_OK;
+}
+
+
+static void
+kill_team_with(Thread* thread, const Signal& signal)
+{
+	{
+		InterruptsWriteSpinLocker teamLocker(thread->team_lock);
+		SpinLocker signalLocker(thread->team->signal_lock);
+		thread->team->SignalActionFor(signal.Number()).sa_handler = SIG_DFL;
+	}
+	send_signal_to_thread_forced(thread, signal);
+}
+
+
+/*!	Called by the syscall entries for a thread with
+	THREAD_FLAGS_SYSCALL_DISPATCH, before anything else is done for the
+	syscall, with interrupts enabled. Decides as Linux's
+	syscall_user_dispatch() does. Returns \c true if the syscall shall not
+	run: then SIGSYS (or a signal that kills the team) is pending, and the
+	entry returns to userland like an interrupt, with the registers as they
+	were after the syscall instruction (RAX still the syscall number), so
+	that the handler can emulate the syscall and return to the next
+	instruction. \a addressKnown is \c false for SYSENTER, after which the
+	kernel does not know where the instruction was: the selector alone
+	decides then.
+*/
+extern "C" bool
+x86_syscall_user_dispatch(iframe* frame, bool addressKnown)
+{
+	Thread* thread = thread_get_current_thread();
+	const arch_thread& info = thread->arch_info;
+
+	if (addressKnown) {
+		if (frame->ip - info.syscall_dispatch_start
+				< info.syscall_dispatch_length) {
+			return false;
+		}
+		// The signal handler wrapper in the commpage returns from the
+		// handler with a syscall, which must not raise SIGSYS again (as the
+		// vDSO's sigreturn on Linux). The only other syscall there is the
+		// thread exit stub's, and a thread must always be able to exit.
+		if (frame->ip - (addr_t)thread->team->commpage_address
+				< COMMPAGE_SIZE) {
+			return false;
+		}
+	}
+
+	if (info.syscall_dispatch_selector != 0) {
+		uint8 state;
+		if (user_memcpy(&state, (void*)info.syscall_dispatch_selector, 1)
+				!= B_OK) {
+			Signal signal(SIGSEGV, SEGV_MAPERR, B_BAD_ADDRESS,
+				thread->team->id);
+			signal.SetAddress((void*)info.syscall_dispatch_selector);
+			kill_team_with(thread, signal);
+			return true;
+		}
+		if (state == THREAD_SYSCALL_DISPATCH_ALLOW)
+			return false;
+		if (state != THREAD_SYSCALL_DISPATCH_BLOCK) {
+			Signal signal(SIGSYS, SYS_USER_DISPATCH, B_BAD_VALUE,
+				thread->team->id);
+			signal.SetAddress((void*)frame->ip);
+			kill_team_with(thread, signal);
+			return true;
+		}
+	}
+
+	// Like the signal of a fault: delivered even if blocked or ignored, then
+	// with the default action, which kills the team.
+	Signal signal(SIGSYS, SYS_USER_DISPATCH, B_OK, thread->team->id);
+	signal.SetAddress((void*)frame->ip);
+	send_signal_to_thread_forced(thread, signal);
+	return true;
 }
 
 
@@ -568,6 +693,20 @@ arch_thread_control(const char* subsystem, uint32 function, void* buffer,
 
 			return x86_set_thread_breakpoints(registers.address,
 				registers.dr7);
+		}
+
+		case THREAD_SET_SYSCALL_DISPATCH:
+		{
+			thread_syscall_dispatch dispatch;
+			if (bufferSize != sizeof(dispatch))
+				return B_BAD_VALUE;
+
+			if (!is_user_address_range(buffer, sizeof(dispatch))
+				|| user_memcpy(&dispatch, buffer, sizeof(dispatch)) < B_OK) {
+				return B_BAD_ADDRESS;
+			}
+
+			return set_syscall_dispatch(dispatch);
 		}
 	}
 	return B_BAD_HANDLER;

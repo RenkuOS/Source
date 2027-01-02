@@ -212,6 +212,8 @@ typedef struct stack_t {
 #define POLL_ERR		73	/* I/O error */
 #define POLL_PRI		74	/* high priority input available */
 #define POLL_HUP		75	/* device disconnected */
+/* SIGSYS */
+#define SYS_USER_DISPATCH	80	/* syscall blocked by syscall user dispatch */
 
 
 /* the global table of text strings containing descriptions for each signal */
