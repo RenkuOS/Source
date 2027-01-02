@@ -335,6 +335,21 @@ ext2_read_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 }
 
 
+static void
+skip_iovecs(const iovec* vecs, uint32& index, size_t& offset, size_t length)
+{
+	while (length > 0) {
+		size_t bytes = min_c(vecs[index].iov_len - offset, length);
+		offset += bytes;
+		length -= bytes;
+		if (offset == vecs[index].iov_len) {
+			index++;
+			offset = 0;
+		}
+	}
+}
+
+
 static status_t
 ext2_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 	off_t pos, const iovec* vecs, size_t count, size_t* _numBytes)
@@ -365,15 +380,40 @@ ext2_write_pages(fs_volume* _volume, fs_vnode* _node, void* _cookie,
 			break;
 
 		bool bufferOverflow = status == B_BUFFER_OVERFLOW;
+		status = fileVecCount == 0 ? B_BAD_VALUE : B_OK;
 
-		size_t bytes = bytesLeft;
-		status = write_file_io_vec_pages(volume->Device(), fileVecs,
-			fileVecCount, vecs, count, &vecIndex, &vecOffset, &bytes);
+		// We cannot fill holes, but a mapped file can still have changes there.
+		// Drop them: after an error the pages would stay modified forever, and
+		// finally block all writes to the device. With a cookie, this is not
+		// our file cache, but swap or a volume in a mounted image file. These
+		// must get the error.
+		for (size_t i = 0; i < fileVecCount && status == B_OK; i++) {
+			size_t length = min_c(fileVecs[i].length, (off_t)bytesLeft);
+			if (fileVecs[i].offset == -1) {
+				if (_cookie != NULL) {
+					status = B_NOT_SUPPORTED;
+					break;
+				}
+				if (inode->SetChangesLost()) {
+					ERROR("ext2_write_pages: inode %" B_PRIdINO ": changes in "
+						"a hole at %" B_PRIdOFF " are lost\n", inode->ID(),
+						pos);
+				}
+				skip_iovecs(vecs, vecIndex, vecOffset, length);
+			} else {
+				size_t bytes = length;
+				status = write_file_io_vec_pages(volume->Device(),
+					&fileVecs[i], 1, vecs, count, &vecIndex, &vecOffset,
+					&bytes);
+				if (status == B_OK && bytes != length)
+					status = B_IO_ERROR;
+			}
+
+			pos += length;
+			bytesLeft -= length;
+		}
 		if (status != B_OK || !bufferOverflow)
 			break;
-
-		pos += bytes;
-		bytesLeft -= bytes;
 	}
 
 	rw_lock_read_unlock(inode->Lock());
@@ -642,7 +682,12 @@ ext2_write_stat(fs_volume* _volume, fs_vnode* _node, const struct stat* stat,
 
 		off_t oldSize = inode->Size();
 
-		status_t status = inode->Resize(transaction, stat->st_size);
+		// The rest of the last block or page will be filled with zeros
+		status_t status = B_OK;
+		if (stat->st_size > oldSize)
+			status = inode->CheckForHoles(oldSize, oldSize);
+		if (status == B_OK)
+			status = inode->Resize(transaction, stat->st_size);
 		if (status != B_OK)
 			return status;
 

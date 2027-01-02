@@ -43,6 +43,7 @@ Inode::Inode(Volume* volume, ino_t id)
 	fCache(NULL),
 	fMap(NULL),
 	fUnlinked(false),
+	fChangesLost(0),
 	fHasExtraAttributes(false)
 {
 	rw_lock_init(&fLock, "ext2 inode");
@@ -77,6 +78,7 @@ Inode::Inode(Volume* volume)
 	fCache(NULL),
 	fMap(NULL),
 	fUnlinked(false),
+	fChangesLost(0),
 	fInitStatus(B_NO_INIT)
 {
 	rw_lock_init(&fLock, "ext2 inode");
@@ -278,6 +280,13 @@ Inode::WriteAt(Transaction& transaction, off_t pos, const uint8* buffer,
 
 	off_t end = pos + (off_t)length;
 	off_t oldSize = Size();
+
+	status_t holeStatus = CheckForHoles(min_c(pos, oldSize), end);
+	if (holeStatus != B_OK) {
+		*_length = 0;
+		WriteLockInTransaction(transaction);
+		return holeStatus;
+	}
 
 	TRACE("Inode::WriteAt(): Old size: %" B_PRIdOFF ":%" B_PRIdOFF
 		", new size: %" B_PRIdOFF ":%" B_PRIdOFF "\n",
@@ -788,10 +797,14 @@ Inode::DisableFileCache()
 status_t
 Inode::Sync()
 {
+	status_t status = B_OK;
 	if (HasFileCache())
-		return file_cache_sync(fCache);
+		status = file_cache_sync(fCache);
 
-	return B_OK;
+	if (atomic_get_and_set(&fChangesLost, 0) != 0 && status == B_OK)
+		status = B_NOT_SUPPORTED;
+
+	return status;
 }
 
 
@@ -813,6 +826,40 @@ Inode::RemovedFromTransaction()
 	rw_lock_write_unlock(&fLock);
 
 	put_vnode(fVolume->FSVolume(), ID());
+}
+
+
+/*!	Returns an error if the file has a hole in the given range, as a write
+	cannot allocate the blocks for it. This includes the rest of the first and
+	last block, or page, as the file cache writes whole pages.
+*/
+status_t
+Inode::CheckForHoles(off_t start, off_t end)
+{
+	off_t alignment = file_cache_is_enabled(FileCache())
+		? B_PAGE_SIZE : fVolume->BlockSize();
+	start = ROUNDDOWN(start, alignment);
+	end = min_c(ROUNDUP(end, alignment), Size());
+
+	while (start < end) {
+		file_io_vec vecs[8];
+		size_t count = 8;
+		status_t status = file_map_translate(Map(), start, end - start, vecs,
+			&count, 0);
+		if (status != B_OK && status != B_BUFFER_OVERFLOW)
+			return status;
+
+		for (size_t i = 0; i < count; i++) {
+			if (vecs[i].offset == -1)
+				return B_NOT_SUPPORTED;
+			start += vecs[i].length;
+		}
+
+		if (status == B_OK || count == 0)
+			break;
+	}
+
+	return B_OK;
 }
 
 

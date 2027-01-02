@@ -91,6 +91,10 @@ public:
 			status_t	WriteAt(Transaction& transaction, off_t pos,
 							const uint8* buffer, size_t* length);
 			status_t	FillGapWithZeros(off_t start, off_t end);
+			status_t	CheckForHoles(off_t start, off_t end);
+			bool		SetChangesLost()
+							{ return atomic_get_and_set(&fChangesLost, 1)
+								== 0; }
 
 			status_t	Resize(Transaction& transaction, off_t size);
 
@@ -160,6 +164,8 @@ private:
 			void*		fCache;
 			void*		fMap;
 			bool		fUnlinked;
+			int32		fChangesLost;
+				// changes in a hole, not reported by Sync() yet
 			bool		fHasExtraAttributes;
 			ext2_inode	fNode;
 			uint32		fNodeSize;
