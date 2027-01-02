@@ -6450,6 +6450,23 @@ file_deselect(struct file_descriptor* descriptor, uint8 event,
 }
 
 
+/*!	Removes the slashes at the end of the given path, but leaves the root
+	directory alone.
+	\return Whether there were any.
+*/
+static bool
+remove_trailing_slashes(char* path)
+{
+	size_t length = strlen(path);
+	size_t newLength = length;
+	while (newLength > 1 && path[newLength - 1] == '/')
+		newLength--;
+
+	path[newLength] = '\0';
+	return newLength != length;
+}
+
+
 static status_t
 dir_create_vnode(struct vnode* vnode, const char* name, int perms)
 {
@@ -6503,16 +6520,7 @@ dir_create(int fd, char* path, int perms, bool kernel)
 	FUNCTION(("dir_create: path '%s', perms %d, kernel %d\n", path, perms,
 		kernel));
 
-	char* p = strrchr(path, '/');
-	if (p != NULL) {
-		p++;
-		if (p[0] == '\0') {
-			// special case: the path ends in one or more '/' - remove them
-			while (*--p == '/' && p != path)
-				;
-			p[1] = '\0';
-		}
-	}
+	remove_trailing_slashes(path);
 
 	VnodePutter vnode;
 	status = fd_and_path_to_dir_vnode(fd, path, vnode, filename, kernel);
@@ -7181,6 +7189,13 @@ common_rename(int fd, char* path, int newFD, char* newPath, bool kernel)
 	FUNCTION(("common_rename(fd = %d, path = %s, newFD = %d, newPath = %s, "
 		"kernel = %d)\n", fd, path, newFD, newPath, kernel));
 
+	// Either path may end in slashes, if it is a directory that is renamed
+	bool needsDirectory = false;
+	if (path != NULL && remove_trailing_slashes(path))
+		needsDirectory = true;
+	if (newPath != NULL && remove_trailing_slashes(newPath))
+		needsDirectory = true;
+
 	VnodePutter fromVnode;
 	char fromName[B_FILE_NAME_LENGTH];
 	status = fd_and_path_to_dir_vnode(fd, path, fromVnode, fromName, kernel);
@@ -7195,6 +7210,20 @@ common_rename(int fd, char* path, int newFD, char* newPath, bool kernel)
 
 	if (fromVnode->device != toVnode->device)
 		return B_CROSS_DEVICE_LINK;
+
+	if (needsDirectory) {
+		// The entry could still be replaced before the file system renames it;
+		// there is no flag to let that check it, too.
+		struct vnode* vnode;
+		status = lookup_dir_entry(fromVnode.Get(), fromName, &vnode);
+		if (status != B_OK)
+			return status;
+
+		const bool isDirectory = S_ISDIR(vnode->Type());
+		put_vnode(vnode);
+		if (!isDirectory)
+			return B_NOT_A_DIRECTORY;
+	}
 
 	if (fromVnode.Get() == toVnode.Get() && !strcmp(fromName, toName))
 		return B_OK;
