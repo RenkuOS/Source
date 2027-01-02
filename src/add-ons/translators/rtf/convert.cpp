@@ -889,22 +889,30 @@ status_t convert_styled_text_to_rtf(
 status_t convert_plain_text_to_rtf(
 	BPositionIO& source, BPositionIO& target)
 {
-	BString rtfFile = 
+	BString rtfFile =
 		"{\\rtf1\\ansi{\\fonttbl\\f0\\fswiss Helvetica;}\\f0\\pard ";
-		
-	BFile* fileSource = (BFile*)&source;
-	off_t size;
-	fileSource->GetSize(&size);
-	char* sourceBuf = (char*)malloc(size);
-	fileSource->Read((void*)sourceBuf, size);
-	
-	BString sourceTxt = sourceBuf;
+
+	BString sourceTxt;
+	char buffer[READ_BUFFER_SIZE];
+	ssize_t bytesRead;
+	while ((bytesRead = source.Read(buffer, sizeof(buffer))) > 0) {
+		// BString would end at a null byte, and RTF can't have any.
+		char* end = std::remove(buffer, buffer + bytesRead, '\0');
+		sourceTxt.Append(buffer, end - buffer);
+	}
+	if (bytesRead < 0)
+		return bytesRead;
+
 	sourceTxt.CharacterEscape("\\{}", '\\');
-	sourceTxt.ReplaceAll("\n", " \\par ");
-	rtfFile << sourceTxt << " }";
-	
-	BFile* fileTarget = (BFile*)&target;
-	fileTarget->Write((const void*)rtfFile, rtfFile.Length());
-	
+	// The space ends the control word, and is not part of the text.
+	sourceTxt.ReplaceAll("\n", "\\par ");
+	rtfFile << sourceTxt << "}";
+
+	ssize_t written = target.Write(rtfFile.String(), rtfFile.Length());
+	if (written < 0)
+		return written;
+	if (written != rtfFile.Length())
+		return B_IO_ERROR;
+
 	return B_OK;
 }
