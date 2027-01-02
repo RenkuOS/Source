@@ -1019,15 +1019,13 @@ BFont::GetTruncatedStrings(const char* stringArray[], int32 numStrings,
 	uint32 mode, float width, char* resultArray[]) const
 {
 	if (stringArray != NULL && numStrings > 0) {
-		for (int32 i = 0; i < numStrings; i++) {
-			BString* strings = new BString[numStrings];
-			GetTruncatedStrings(stringArray, numStrings, mode, width, strings);
+		BString* strings = new BString[numStrings];
+		GetTruncatedStrings(stringArray, numStrings, mode, width, strings);
 
-			for (int32 i = 0; i < numStrings; i++)
-				strcpy(resultArray[i], strings[i].String());
+		for (int32 i = 0; i < numStrings; i++)
+			strcpy(resultArray[i], strings[i].String());
 
-			delete[] strings;
-		}
+		delete[] strings;
 	}
 }
 
