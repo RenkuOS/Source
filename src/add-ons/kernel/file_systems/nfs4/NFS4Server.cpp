@@ -14,6 +14,7 @@
 #include "FileSystem.h"
 #include "Inode.h"
 #include "Request.h"
+#include "VnodeToInode.h"
 #include "WorkQueue.h"
 
 
@@ -59,11 +60,78 @@ NFS4Server::ServerRebooted(uint64 clientId)
 	fClientId = ClientId(clientId, true);
 
 	// reclaim all opened files and held locks from all filesystems
-	MutexLocker _(fFSLock);
-	FileSystem* fs = fFileSystems.Head();
-	while (fs != NULL) {
+	//
+	// the close path acquires fOpenLock first and then fFSLock (through
+	// RemoveOpenFile() -> DecUsage()), so this walk must not hold fFSLock
+	// while locking fOpenLock: that inversion deadlocks against any
+	// concurrent close, the reclaim never completes, and every later
+	// open or close wedges behind the locks the renewal thread then
+	// holds forever. collect the filesystems under fFSLock alone, then
+	// validate each pointer - by comparison only, never dereferenced -
+	// before locking it; reclaims are idempotent per OpenState since
+	// they early-out once fClientID matches, so any filesystem added or
+	// skipped meanwhile is simply covered by the next reboot pass.
+	int32 count = 0;
+	{
+		MutexLocker _(fFSLock);
+		for (FileSystem* fs = fFileSystems.Head(); fs != NULL;
+				fs = fFileSystems.GetNext(fs))
+			count++;
+	}
+	if (count == 0)
+		return fClientId;
+
+	FileSystem** list = new(std::nothrow) FileSystem*[count];
+	if (list == NULL)
+		return fClientId;
+	{
+		MutexLocker _(fFSLock);
+		int32 i = 0;
+		for (FileSystem* fs = fFileSystems.Head(); fs != NULL && i < count;
+				fs = fFileSystems.GetNext(fs))
+			list[i++] = fs;
+		count = i;
+	}
+
+	for (int32 i = 0; i < count; i++) {
+		FileSystem* fs = list[i];
+
+		// the count check alone does not pin the object: the last file
+		// can close right after it, and the volume's destruction then
+		// frees the FileSystem before fOpenLock is even taken. Removal
+		// from the list runs under fFSLock, so membership validated and
+		// the open-files lock acquired inside one fFSLock critical
+		// section is what actually keeps the object alive. The lock is
+		// only trylocked because the close path acquires fFSLock while
+		// holding it (RemoveOpenFile() -> DecUsage()), which makes any
+		// blocking acquisition here the same ABBA deadlock this walk
+		// exists to avoid. Contention only comes from list updates that
+		// take microseconds, so brief retries suffice; if they somehow
+		// do not, the filesystem is skipped and its opens error out,
+		// which is still better than deadlocking the renewer.
+		bool locked = false;
+		for (int32 attempt = 0; attempt < 100 && !locked; attempt++) {
+			{
+				MutexLocker _(fFSLock);
+				for (FileSystem* f = fFileSystems.Head(); f != NULL;
+						f = fFileSystems.GetNext(f)) {
+					if (f == fs) {
+						if (fs->OpenFilesCount() > 0
+							&& mutex_trylock(&fs->OpenFilesMutex())
+								== B_OK)
+							locked = true;
+						break;
+					}
+				}
+			}
+			if (!locked)
+				snooze(1000);
+		}
+		if (!locked)
+			continue;
+
 		DoublyLinkedList<OpenState>::Iterator iterator
-			= fs->OpenFilesLock().GetIterator();
+			= fs->OpenFiles().GetIterator();
 		OpenState* current = iterator.Next();
 		while (current != NULL) {
 			current->Reclaim(fClientId);
@@ -71,9 +139,9 @@ NFS4Server::ServerRebooted(uint64 clientId)
 			current = iterator.Next();
 		}
 		fs->OpenFilesUnlock();
-
-		fs = fFileSystems.GetNext(fs);
 	}
+
+	delete[] list;
 
 	return fClientId;
 }
@@ -327,33 +395,83 @@ NFS4Server::CallbackRecall(RequestInterpreter* request, ReplyBuilder* reply)
 	if (result != B_OK)
 		return result;
 
-	MutexLocker locker(fFSLock);
+	// The lookup result is not usable beyond the lookup: once the locks
+	// are dropped a concurrent local recall or eviction can delete the
+	// delegation and free the inode before this thread pins anything.
+	// What survives is what is copied out here -- the volume and the
+	// inode id -- and the vnode is then re-resolved by id.
+	fs_volume* volume = NULL;
+	ino_t inodeID = 0;
+	{
+		MutexLocker locker(fFSLock);
 
-	Delegation* delegation = NULL;
-	FileSystem* current = fFileSystems.Head();
-	while (current != NULL) {
-		delegation = current->GetDelegation(handle);
-		if (delegation != NULL)
-			break;
+		Delegation* delegation = NULL;
+		FileSystem* current = fFileSystems.Head();
+		while (current != NULL) {
+			delegation = current->GetDelegation(handle);
+			if (delegation != NULL) {
+				Inode* lookupInode = delegation->GetInode();
+				volume = current->Volume();
+				inodeID = lookupInode->ID();
+				break;
+			}
 
-		current = fFileSystems.GetNext(current);
+			current = fFileSystems.GetNext(current);
+		}
 	}
-	locker.Unlock();
 
-	if (delegation == NULL) {
+	if (volume == NULL) {
 		reply->Recall(B_ENTRY_NOT_FOUND);
 		return B_ENTRY_NOT_FOUND;
 	}
 
-	DelegationRecallArgs* args = new(std::nothrow) DelegationRecallArgs;
-	args->fDelegation = delegation;
-	args->fTruncate = truncate;
+	// The vnode reference is taken before anything else: eviction during
+	// the lockless flush would otherwise free the inode under this
+	// thread. On a successful enqueue the reference becomes the job's;
+	// on every other path it is dropped here.
+	void* privateNode = NULL;
+	if (get_vnode(volume, inodeID, &privateNode) != B_OK) {
+		// The vnode is already being evicted, and eviction returns the
+		// delegation on its own - the server gets it back either way.
+		reply->Recall(B_OK);
+		return B_OK;
+	}
 
-	// If an IORequest job is needed, we should enqueue it before enqueueing
-	// the DelegationRecall job.
-	delegation->GetInode()->PrepareDelegationRecall(truncate);
+	// The pinned vnode's node is the inode to work with. Whether its
+	// delegation still exists does not matter: PrepareDelegationRecall()
+	// simply finds nothing to do when a local return beat this recall,
+	// which is correct -- the delegation is back with the server either
+	// way.
+	Inode* inode = ((VnodeToInode*)privateNode)->Get();
+	if (inode == NULL) {
+		put_vnode(volume, inodeID);
+		reply->Recall(B_OK);
+		return B_OK;
+	}
 
-	gWorkQueue->EnqueueJob(DelegationRecall, args);
+	// The job is only enqueued when this recall actually initiated the
+	// return. It carries the Inode* with the vnode reference rather than
+	// the Delegation*: a local open upgrade can legally return and delete
+	// the delegation while the job is still queued, and the job would
+	// otherwise dereference freed memory. RecallDelegationAsync() then
+	// simply finds nothing left to do, which is correct -- the delegation
+	// is back with the server either way.
+	bool referenceWithJob = false;
+	if (inode->PrepareDelegationRecall(truncate)) {
+		if (gWorkQueue->EnqueueDelegationRecall(inode, truncate) == B_OK) {
+			referenceWithJob = true;
+		} else {
+			// The recall is already marked, so a retry of it would be
+			// answered without ever returning the delegation. Rare as an
+			// allocation failure is, finish the return synchronously here:
+			// the flush already happened in PrepareDelegationRecall().
+			inode->RecallDelegationAsync(truncate);
+		}
+	}
+	// when PrepareDelegationRecall() returns false another recall is
+	// already running, and that recall owns the return: nothing to do.
+	if (!referenceWithJob)
+		put_vnode(volume, inode->ID());
 
 	reply->Recall(B_OK);
 
@@ -405,29 +523,73 @@ NFS4Server::CallbackGetAttr(RequestInterpreter* request, ReplyBuilder* reply)
 }
 
 
+struct RecallTarget {
+	fs_volume*	volume;
+	ino_t		id;
+};
+
+
 status_t
 NFS4Server::RecallAll()
 {
-	MutexLocker _(fFSLock);
-	FileSystem* fs = fFileSystems.Head();
-	while (fs != NULL) {
-		DoublyLinkedList<Delegation>& list = fs->DelegationsLock();
-		DoublyLinkedList<Delegation>::Iterator iterator = list.GetIterator();
+	// get_vnode() retries a busy vnode for seconds at a time, and the
+	// eviction it waits for needs the very delegation mutex this walk
+	// holds -- collecting first and resolving after the locks are
+	// dropped is what keeps this from stalling (or deadlocking) the
+	// delegations it is trying to return
+	RecallTarget* targets = NULL;
+	size_t count = 0;
 
-		Delegation* current = iterator.Next();
-		while (current != NULL) {
-			DelegationRecallArgs* args = new(std::nothrow) DelegationRecallArgs;
-			args->fDelegation = current;
-			args->fTruncate = false;
-			gWorkQueue->EnqueueJob(DelegationRecall, args);
+	{
+		MutexLocker _(fFSLock);
+		size_t capacity = 0;
+		FileSystem* fs = fFileSystems.Head();
+		while (fs != NULL) {
+			DoublyLinkedList<Delegation>& list = fs->DelegationsLock();
+			DoublyLinkedList<Delegation>::Iterator iterator
+				= list.GetIterator();
 
-			current = iterator.Next();
-		}	
-		fs->DelegationsUnlock();
+			Delegation* current = iterator.Next();
+			while (current != NULL) {
+				if (count == capacity) {
+					size_t newCapacity = capacity == 0 ? 16 : capacity * 2;
+					RecallTarget* resized = (RecallTarget*)realloc(targets,
+						newCapacity * sizeof(RecallTarget));
+					if (resized == NULL) {
+						// out of memory: return what was collected so far
+						// rather than nothing at all
+						fs->DelegationsUnlock();
+						goto collect;
+					}
+					targets = resized;
+					capacity = newCapacity;
+				}
+				targets[count].volume = fs->Volume();
+				targets[count].id = current->GetInode()->ID();
+				count++;
 
-		fs = fFileSystems.GetNext(fs);
+				current = iterator.Next();
+			}
+			fs->DelegationsUnlock();
+
+			fs = fFileSystems.GetNext(fs);
+		}
 	}
 
+collect:
+	for (size_t i = 0; i < count; i++) {
+		// the enqueue consumes a caller-held vnode reference; a vnode
+		// already being evicted returns its delegations itself
+		void* privateNode = NULL;
+		if (get_vnode(targets[i].volume, targets[i].id, &privateNode) != B_OK)
+			continue;
+		Inode* inode = ((VnodeToInode*)privateNode)->Get();
+		if (inode == NULL
+			|| gWorkQueue->EnqueueDelegationRecall(inode, false) != B_OK)
+			put_vnode(targets[i].volume, targets[i].id);
+	}
+
+	free(targets);
 	return B_OK;
 }
 

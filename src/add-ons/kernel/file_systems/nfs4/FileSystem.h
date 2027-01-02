@@ -48,7 +48,9 @@ public:
 			status_t			Migrate(const RPC::Server* serv);
 
 			DoublyLinkedList<OpenState>&	OpenFilesLock();
+	inline	DoublyLinkedList<OpenState>&	OpenFiles();
 			void				OpenFilesUnlock();
+	inline	mutex&				OpenFilesMutex();
 	inline	uint32				OpenFilesCount();
 			void				AddOpenFile(OpenState* state);
 			void				RemoveOpenFile(OpenState* state);
@@ -63,6 +65,7 @@ public:
 	inline	uint32				ExpireType() const;
 
 	inline	RPC::Server*		Server();
+	inline	fs_volume*			Volume();
 	inline	NFS4Server*			NFSServer();
 
 	inline	const char**		Path() const;
@@ -151,6 +154,22 @@ FileSystem::OpenFilesCount()
 }
 
 
+inline DoublyLinkedList<OpenState>&
+FileSystem::OpenFiles()
+{
+	// the caller must hold fOpenLock, whether it came from
+	// OpenFilesLock() or a validated trylock as in ServerRebooted()
+	return fOpenFiles;
+}
+
+
+inline mutex&
+FileSystem::OpenFilesMutex()
+{
+	return fOpenLock;
+}
+
+
 inline bool
 FileSystem::IsAttrSupported(Attribute attr) const
 {
@@ -172,6 +191,13 @@ FileSystem::Server()
 	return fServer;
 }
 
+inline fs_volume*
+FileSystem::Volume()
+{
+	return fFsVolume;
+}
+
+
 
 inline NFS4Server*
 FileSystem::NFSServer()
@@ -184,7 +210,8 @@ FileSystem::NFSServer()
 inline const char**
 FileSystem::Path() const
 {
-	ASSERT(fPath != NULL);
+	// NULL when the server does not support FATTR4_FS_LOCATIONS;
+	// callers must handle that case
 	return fPath;
 }
 
