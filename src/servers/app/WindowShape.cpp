@@ -29,6 +29,26 @@ static uint8* sCoverage[kMaxCornerRadius + 1];
 static pthread_once_t sCoverageOnce = PTHREAD_ONCE_INIT;
 static uint8 sShadowProfile[2 * kShadowMargin + 1];
 static bool sShadowProfileValid = false;
+static uint8* sShadowCurve[kMaxCornerRadius + 1];
+static pthread_once_t sShadowCurveOnce = PTHREAD_ONCE_INIT;
+
+
+static inline uint32
+shadow_edge(const uint8* profile, int32 distance)
+{
+	if (distance < -kShadowMargin)
+		return 0;
+	if (distance > kShadowMargin)
+		return 255;
+	return profile[distance + kShadowMargin];
+}
+
+
+static inline int32
+shadow_curve_size(int32 radius)
+{
+	return radius + kShadowMargin + 2;
+}
 
 
 WindowShape::WindowShape()
@@ -219,6 +239,58 @@ WindowShape::ShadowProfile()
 		sShadowProfileValid = true;
 	}
 	return sShadowProfile;
+}
+
+
+/*!	Builds the shadow along a corner of the given radius, by the distance from
+	the centre of the corner.
+*/
+static uint8*
+build_shadow_curve(int32 radius)
+{
+	const uint8* profile = WindowShape::ShadowProfile();
+	const int32 size = shadow_curve_size(radius);
+	uint8* curve = (uint8*)malloc(size * size);
+	if (curve == NULL)
+		return NULL;
+
+	for (int32 y = 0; y < size; y++) {
+		for (int32 x = 0; x < size; x++) {
+			// Between two steps of the profile, or the curve would come out
+			// in steps.
+			float distance = radius - sqrtf((float)(x * x + y * y));
+			int32 below = (int32)floorf(distance);
+			uint32 fraction = (uint32)((distance - below) * 256);
+			curve[y * size + x] = (shadow_edge(profile, below)
+					* (256 - fraction)
+				+ shadow_edge(profile, below + 1) * fraction) >> 8;
+		}
+	}
+
+	return curve;
+}
+
+
+static void
+build_all_shadow_curves()
+{
+	for (int32 radius = 1; radius <= kMaxCornerRadius; radius++)
+		sShadowCurve[radius] = build_shadow_curve(radius);
+}
+
+
+/*static*/ const uint8*
+WindowShape::ShadowCurveFor(int32 radius, int32& size)
+{
+	size = 0;
+	if (radius <= 0 || radius > kMaxCornerRadius)
+		return NULL;
+
+	// as in CoverageFor()
+	pthread_once(&sShadowCurveOnce, &build_all_shadow_curves);
+	if (sShadowCurve[radius] != NULL)
+		size = shadow_curve_size(radius);
+	return sShadowCurve[radius];
 }
 
 
