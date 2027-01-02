@@ -159,7 +159,7 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 		}
 	} else {
 		// server side only bitmaps
-		buffer = (uint8*)malloc(bitmap->BitsLength());
+		buffer = new(std::nothrow) uint8[bitmap->BitsLength()];
 		if (buffer != NULL) {
 			bitmap->fMemory = NULL;
 
@@ -185,7 +185,7 @@ BitmapManager::CreateBitmap(ClientMemoryAllocator* allocator,
 		// indicate this is needed
 	} else {
 		// Allocation failed for buffer or bitmap list
-		free(buffer);
+		delete[] buffer;
 		delete bitmap;
 		bitmap = NULL;
 	}
