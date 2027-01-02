@@ -387,6 +387,12 @@ StackAndTile::WindowSentBehind(Window* window, Window* behindOf)
 void
 StackAndTile::WindowWorkspacesChanged(Window* window, uint32 workspaces)
 {
+	// It is a floating window without its application in front, or it was
+	// minimized when its application crashed. The others stay: for them, 0
+	// would be the current workspace.
+	if (workspaces == 0)
+		return;
+
 	SATWindow* satWindow = GetSATWindow(window);
 	if (satWindow == NULL)
 		return;
