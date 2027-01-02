@@ -25,6 +25,13 @@ arch_debug_remove_interrupt_handler(uint32 line)
 }
 
 
+bool
+arch_debug_early_input_available(void)
+{
+	return true;
+}
+
+
 int
 arch_debug_blue_screen_try_getchar(void)
 {

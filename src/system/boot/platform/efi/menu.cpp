@@ -150,7 +150,9 @@ platform_update_menu_item(Menu *menu, MenuItem *item)
 void
 platform_run_menu(Menu *menu)
 {
+	gInBootMenu = true;
 	platform_generic_run_text_menu(menu);
+	gInBootMenu = false;
 }
 
 

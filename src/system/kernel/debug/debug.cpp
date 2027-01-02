@@ -1764,8 +1764,19 @@ debug_init(kernel_args* args)
 	debug_paranoia_init();
 	arch_debug_console_init(args);
 
-	if (frame_buffer_console_init(args) == B_OK && blue_screen_init_early() == B_OK)
+	bool earlyScreen = frame_buffer_console_init(args) == B_OK
+		&& blue_screen_init_early() == B_OK;
+	if (earlyScreen)
 		sBlueScreenOutput = true;
+
+	// Show the output on screen from here on if that was asked for, rather
+	// than only once the settings are read, so that a hang early in the boot
+	// can be seen on machines without a serial port.
+	if (earlyScreen && args->frame_buffer.enabled
+		&& get_safemode_boolean_early(args, "debug_screen", false)
+		&& blue_screen_enter(true) == B_OK) {
+		sDebugScreenEnabled = true;
+	}
 }
 
 
@@ -1809,13 +1820,15 @@ debug_init_post_settings(struct kernel_args* args)
 	sBlueScreenOutput = get_safemode_boolean("bluescreen", true);
 	sEmergencyKeysEnabled = get_safemode_boolean("emergency_keys",
 		sEmergencyKeysEnabled);
+	bool debugScreenWasEnabled = sDebugScreenEnabled;
 	sDebugScreenEnabled = get_safemode_boolean("debug_screen", false);
 
 	if ((sBlueScreenOutput || sDebugScreenEnabled)
 			&& blue_screen_init() != B_OK)
 		sBlueScreenOutput = sDebugScreenEnabled = false;
 
-	if (sDebugScreenEnabled)
+	// Already showing since debug_init(): keep what is on screen.
+	if (sDebugScreenEnabled && !debugScreenWasEnabled)
 		blue_screen_enter(true);
 
 	arch_debug_console_init_settings(args);
