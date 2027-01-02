@@ -38,3 +38,9 @@ SimpleTest libnvmm_hva_attach :
 	h_hva_attach.c
 	: libnvmm.so libbsd.so
 ;
+
+SimpleTest libnvmm_fpu_preserve :
+	h_fpu_preserve.c
+	h_fpu_preserve_asm.S
+	: libnvmm.so libbsd.so
+;

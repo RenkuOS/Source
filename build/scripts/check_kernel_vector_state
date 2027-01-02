@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# check_kernel_vector_state <objdump> <file or directory> ...
+# check_kernel_vector_state [--no-x87-sse] <objdump> <file or directory> ...
 #
 # On x86_64 an interrupt or exception in kernel mode saves only the x87 and
 # SSE state on the kernel stack (intr_bottom in
@@ -12,35 +12,99 @@
 # or is a VEX/EVEX encoded one on an xmm register. vzeroall and vzeroupper
 # are allowed: the kernel clears userland's registers with them.
 #
-# Exits with 1 if anything was found, e.g.:
+# With --no-x87-sse, also forbid x87, MMX, SSE, and scalar FPU/vector
+# state-mutating instructions (for hypervisor modules like nvmm whose vcpu
+# run path holds live guest FPU/vector registers across VM-entry/exit).
+#
+# Exits with 1 if anything was found, or 2 on usage/tool errors, e.g.:
 #   check_kernel_vector_state x86_64-unknown-haiku-objdump \
 #     generated/objects/haiku/x86_64/release/system/kernel \
 #     generated/objects/haiku/x86_64/release/add-ons/kernel
 
+set -f
+
+mode=avx
+if [ "${1:-}" = "--no-x87-sse" ]; then
+	mode=no-x87-sse
+	shift
+fi
+
 if [ $# -lt 2 ]; then
-	echo "usage: $0 <objdump> <file or directory> ..." >&2
+	echo "usage: $0 [--no-x87-sse] <objdump> <file or directory> ..." >&2
 	exit 2
 fi
 
 objdump=$1
 shift
 
-pattern='%[yz]mm[0-9]|%k[0-7]\b|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm[0-9]'
-files=0
-found=0
+if ! command -v -- "$objdump" >/dev/null 2>&1; then
+	echo "$0: objdump not found: $objdump" >&2
+	exit 2
+fi
 
-for file in $(find "$@" -type f | sort); do
-	# ELF files only
-	[ "$(head -c 4 "$file" | od -An -c | tr -d ' ')" = "177ELF" ] || continue
-	files=$((files + 1))
-	hits=$("$objdump" -d --no-show-raw-insn "$file" 2>/dev/null \
-		| grep -E "$pattern")
-	if [ -n "$hits" ]; then
-		found=$((found + 1))
-		echo "$file: $(echo "$hits" | wc -l) instruction(s), the first:"
-		echo "$hits" | head -3
+for arg in "$@"; do
+	case "$arg" in
+		-* | '!' | '(' | ')' | ',')
+			echo "$0: invalid path argument: $arg" >&2
+			exit 2
+			;;
+	esac
+	if [ ! -e "$arg" ]; then
+		echo "$0: path does not exist: $arg" >&2
+		exit 2
 	fi
 done
 
-echo "$files ELF file(s) checked, $found with YMM, ZMM or opmask instructions"
-[ $found -eq 0 ]
+listfile=$(mktemp) || exit 2
+trap 'rm -f -- "$listfile"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if ! find "$@" -type f > "$listfile" || ! sort -o "$listfile" -- "$listfile"; then
+	echo "$0: failed to enumerate files" >&2
+	exit 2
+fi
+
+if [ "$mode" = "no-x87-sse" ]; then
+	pattern='^[[:space:]]*[0-9a-f]+:[[:space:]].*(%[xyz]mm[0-9]|%mm[0-7]([^[:alnum:]_]|$)|%k[0-7]([^[:alnum:]_]|$)|%st(\([0-7]\))?([^[:alnum:]_]|$)|[[:space:]](f(ld|st|ild|ist|add|sub|mul|div|com|ucom|iadd|isub|imul|idiv|icom|init|ninit|clex|nclex|nst|xch|chs|abs|sqrt|scale|prem|rndint|xtract|tst|xam|decstp|incstp|wait|bld|bstp|sin|cos|ptan|patan|2xm1|yl2x)[a-z0-9]*|emms|femms|v?ldmxcsr|v?stmxcsr|vzeroall)([[:space:]]|$))'
+	label='x87/MMX/SSE/AVX/opmask'
+else
+	pattern='%[yz]mm[0-9]|%k[0-7]\b|[[:space:]]v[a-z0-9]+[[:space:]].*%xmm[0-9]'
+	label='YMM, ZMM or opmask'
+fi
+
+files=0
+found=0
+
+while IFS= read -r file; do
+	[ -n "$file" ] || continue
+	# ELF files only
+	raw_magic=$(od -An -N 4 -tx1 -- "$file") || {
+		echo "$0: failed to read $file" >&2
+		exit 2
+	}
+	magic=$(printf '%s' "$raw_magic" | tr -d ' \t\n')
+	[ "$magic" = "7f454c46" ] || continue
+	files=$((files + 1))
+
+	disasm=$("$objdump" -d --no-show-raw-insn -- "$file") || {
+		echo "$0: failed to disassemble $file" >&2
+		exit 2
+	}
+	rc=0
+	hits=$(printf '%s\n' "$disasm" | grep -E "$pattern") || rc=$?
+	if [ "$rc" -gt 1 ]; then
+		echo "$0: grep failed (exit $rc) on $file" >&2
+		exit 2
+	fi
+	if [ -n "$hits" ]; then
+		found=$((found + 1))
+		count=$(printf '%s\n' "$hits" | wc -l | tr -d ' ')
+		printf '%s: %s instruction(s), the first:\n' "$file" "$count"
+		printf '%s\n' "$hits" | head -5
+	fi
+done < "$listfile"
+
+echo "$files ELF file(s) checked, $found with $label instructions"
+[ "$found" -eq 0 ]

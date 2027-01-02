@@ -2372,8 +2372,8 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		vmx_cli();
 		os_vmspace_guest_enter(mach->vm, hcpu);
-		vmx_vcpu_guest_fpu_enter(vcpu);
 		machgen = vmx_htlb_flush(mach, cpudata);
+		vmx_vcpu_guest_fpu_enter(vcpu);
 		x86_set_cr2(cpudata->gcr2);
 		if (launched) {
 			ret = vmx_vmresume(cpudata->gprs);
@@ -2381,8 +2381,8 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			ret = vmx_vmlaunch(cpudata->gprs);
 		}
 		cpudata->gcr2 = x86_get_cr2();
-		vmx_htlb_flush_ack(cpudata, machgen);
 		vmx_vcpu_guest_fpu_leave(vcpu);
+		vmx_htlb_flush_ack(cpudata, machgen);
 		os_vmspace_guest_leave(mach->vm, hcpu);
 		vmx_sti();
 

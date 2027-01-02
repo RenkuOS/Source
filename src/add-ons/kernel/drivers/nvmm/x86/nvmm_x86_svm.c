@@ -1727,11 +1727,11 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 		svm_clgi();
 		os_vmspace_guest_enter(mach->vm, hcpu);
-		svm_vcpu_guest_fpu_enter(vcpu);
 		machgen = svm_htlb_flush(mach, cpudata);
+		svm_vcpu_guest_fpu_enter(vcpu);
 		svm_vmrun(cpudata->vmcb_pa, cpudata->gprs, hgdt);
-		svm_htlb_flush_ack(cpudata, machgen);
 		svm_vcpu_guest_fpu_leave(vcpu);
+		svm_htlb_flush_ack(cpudata, machgen);
 		os_vmspace_guest_leave(mach->vm, hcpu);
 		svm_stgi();
 
