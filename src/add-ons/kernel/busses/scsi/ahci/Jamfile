@@ -9,6 +9,7 @@ UseHeaders
 
 KernelAddon ahci :
 	ahci.c
+	ahci_alpm_logic.cpp
 	ahci_controller.cpp
 	ahci_port.cpp
 	ahci_sim.cpp

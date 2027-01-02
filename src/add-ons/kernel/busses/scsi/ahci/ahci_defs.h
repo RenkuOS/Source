@@ -88,6 +88,7 @@ enum {
 #define SCTL_PORT_IPM_NORES		0x00000000	// no power restrictions
 #define SCTL_PORT_IPM_NOPART	0x00000100	// no transitions to partial
 #define SCTL_PORT_IPM_NOSLUM	0x00000200	// no transitions to slumber
+#define SCTL_PORT_IPM_NODEVSLP	0x00000400	// no transitions to devsleep
 
 #define HBA_PORT_SPD_MASK		0x000000f0	// Interface speed
 
@@ -135,7 +136,14 @@ enum {
 	PORT_CMD_ICC_ACTIVE		= (1 << 28),	// Interface Communication control
 	PORT_CMD_ICC_SLUMBER	= (6 << 28),	// Interface Communication control
 	PORT_CMD_ICC_MASK		= (0xf<<28),	// Interface Communication control
+	PORT_CMD_ASP	= (1 << 27),	// Aggressive Slumber / Partial
+	PORT_CMD_ALPE	= (1 << 26),	// Aggressive Link Power Management Enable
 	PORT_CMD_ATAPI	= (1 << 24),	// Device is ATAPI
+	PORT_CMD_ESP	= (1 << 21),	// External SATA Port
+	PORT_CMD_CPD	= (1 << 20),	// Cold Presence Detection
+	PORT_CMD_MPSP	= (1 << 19),	// Mechanical Presence Switch Attached
+	PORT_CMD_HPCP	= (1 << 18),	// Hot Plug Capable Port
+	PORT_CMD_PMA	= (1 << 17),	// Port Multiplier Attached
 	PORT_CMD_CR		= (1 << 15),	// Command List Running (DMA active)
 	PORT_CMD_FR		= (1 << 14),	// FIS Receive Running
 	PORT_CMD_FRE	= (1 << 4),		// FIS Receive Enable

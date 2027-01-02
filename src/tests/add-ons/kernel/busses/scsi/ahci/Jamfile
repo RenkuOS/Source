@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel busses scsi ahci ;
+
+SubDirHdrs $(HAIKU_TOP) src add-ons kernel busses scsi ahci ;
+SEARCH_SOURCE += [ FDirName $(HAIKU_TOP) src add-ons kernel busses scsi
+	ahci ] ;
+
+SimpleTest AhciAlpmTest : AhciAlpmTest.cpp ahci_alpm_logic.cpp ;

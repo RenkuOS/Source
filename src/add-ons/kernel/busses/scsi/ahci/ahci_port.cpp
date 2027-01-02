@@ -13,6 +13,8 @@
 
 #include "ahci_port.h"
 
+#include "ahci_alpm_logic.h"
+
 #include <new>
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +25,8 @@
 #include <ATACommands.h>
 #include <ATAInfoBlock.h>
 #include <AutoDeleter.h>
+#include <safemode.h>
+#include <safemode_defs.h>
 
 #include "ahci_controller.h"
 #include "ahci_tracing.h"
@@ -80,6 +84,8 @@ AHCIPort::AHCIPort(AHCIController* controller, int index)
 	fError(false),
 	fTrimSupported(false),
 	fTrimReturnsZeros(false),
+	fAlpmConfigured(0),
+	fAlpmActive(0),
 	fMaxTrimRangeBlocks(0)
 {
 	B_INITIALIZE_SPINLOCK(&fSpinlock);
@@ -153,6 +159,8 @@ AHCIPort::InitRegisters()
 	fRegs->fbu  = HI32(physAddr);
 
 	// disable transitions to partial or slumber state
+	atomic_set(&fAlpmActive, 0);
+	atomic_set(&fAlpmConfigured, 0);
 	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
 
 	// clear IRQ status bits
@@ -216,6 +224,13 @@ AHCIPort::Uninit()
 			__func__, fIndex);
 		return;
 	}
+
+	// Clear ALPM and restore link PM restrictions on teardown
+	atomic_set(&fAlpmActive, 0);
+	fRegs->cmd = (fRegs->cmd & ~(PORT_CMD_ICC_MASK | PORT_CMD_ALPE
+		| PORT_CMD_ASP));
+	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
+	FlushPostedWrites();
 
 	// Clear FRE and wait for completion
 	fRegs->cmd &= ~PORT_CMD_FRE;
@@ -345,6 +360,19 @@ AHCIPort::PortReset()
 		return B_ERROR;
 	}
 
+	// Clear ALPM before COMRESET so link power transitions cannot interfere
+	// with reset recovery; restore normal error-interrupt and IPM state.
+	// ALPM intentionally stays off after a PortReset() unless a later
+	// ScsiInquiry() re-evaluates the drive, so a link that failed and needed
+	// reset recovery under ALPM is not automatically re-entered into ALPM.
+	atomic_set(&fAlpmActive, 0);
+	fRegs->cmd = (fRegs->cmd & ~(PORT_CMD_ICC_MASK | PORT_CMD_ALPE
+		| PORT_CMD_ASP));
+	fRegs->sctl |= (SCTL_PORT_IPM_NOPART | SCTL_PORT_IPM_NOSLUM);
+	fRegs->ie |= (PORT_INT_PRC | PORT_INT_PC);
+	atomic_set(&fAlpmConfigured, 0);
+	FlushPostedWrites();
+
 	_ClearErrorRegister();
 
 	// Wait for BSY and DRQ to clear (idle port)
@@ -367,6 +395,13 @@ AHCIPort::PortReset()
 	}
 
 	Enable();
+
+	// Wake a sleeping link (Partial/Slumber) before polling PxSSTS.DET == 3;
+	// AHCI 1.3.1 §7.3 allows a sleeping port to report DET=1 until returned to
+	// Active, which otherwise makes the check below falsely clear
+	// fDevicePresent after a timeout recovery.
+	fRegs->cmd = (fRegs->cmd & ~PORT_CMD_ICC_MASK) | PORT_CMD_ICC_ACTIVE;
+	FlushPostedWrites();
 
 	if (wait_until_set(&fRegs->ssts, SSTS_PORT_DET_PRESENT, 500000) < B_OK) {
 		TRACE("%s: port %d: no device detected\n", __func__, fIndex);
@@ -464,7 +499,13 @@ AHCIPort::Interrupt()
 	uint32 is = fRegs->is;
 	fRegs->is = is; // clear interrupts
 
-	if (is & PORT_INT_ERROR) {
+	bool alpmActive = atomic_get(&fAlpmActive) != 0;
+	if (alpmActive && (is & (PORT_INT_PRC | PORT_INT_PC)) != 0)
+		_ClearErrorRegister();
+
+	uint32 errorMask = ahci_interrupt_error_mask(alpmActive, PORT_INT_ERROR,
+		PORT_INT_PRC | PORT_INT_PC);
+	if ((is & errorMask) != 0) {
 		InterruptErrorHandler(is);
 		return;
 	}
@@ -894,6 +935,9 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 						? ", zero" : ", undefined") : "");
 			#endif
 		}
+
+		if (atomic_get(&fAlpmConfigured) == 0)
+			_ConfigureLinkPowerManagement(ataData);
 	}
 
 #if 0
@@ -973,6 +1017,106 @@ AHCIPort::ScsiSynchronizeCache(scsi_ccb* request)
 	sreq->SetATACommand(fUse48BitCommands
 		? ATA_COMMAND_FLUSH_CACHE_EXT : ATA_COMMAND_FLUSH_CACHE);
 	ExecuteSataRequest(sreq);
+}
+
+
+void
+AHCIPort::_ConfigureLinkPowerManagement(const ata_device_infoblock& ataData)
+{
+	STATIC_ASSERT((uint32)AHCI_CAP_PSC_BIT == (uint32)CAP_PSC);
+	STATIC_ASSERT((uint32)AHCI_CAP_SSC_BIT == (uint32)CAP_SSC);
+	STATIC_ASSERT((uint32)AHCI_CAP_SALP_BIT == (uint32)CAP_SALP);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_PMA_BIT == (uint32)PORT_CMD_PMA);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_HPCP_BIT == (uint32)PORT_CMD_HPCP);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_MPSP_BIT == (uint32)PORT_CMD_MPSP);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_CPD_BIT == (uint32)PORT_CMD_CPD);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_ESP_BIT == (uint32)PORT_CMD_ESP);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_ALPE_BIT == (uint32)PORT_CMD_ALPE);
+	STATIC_ASSERT((uint32)AHCI_PORT_CMD_ASP_BIT == (uint32)PORT_CMD_ASP);
+	STATIC_ASSERT((uint32)AHCI_SCTL_IPM_NOPART_BIT == (uint32)SCTL_PORT_IPM_NOPART);
+	STATIC_ASSERT((uint32)AHCI_SCTL_IPM_NOSLUM_BIT == (uint32)SCTL_PORT_IPM_NOSLUM);
+	STATIC_ASSERT((uint32)AHCI_SCTL_IPM_NODEVSLP_BIT == (uint32)SCTL_PORT_IPM_NODEVSLP);
+
+	if (atomic_test_and_set(&fAlpmConfigured, 1, 0) != 0)
+		return;
+
+	if (get_safemode_boolean(B_SAFEMODE_SAFE_MODE, false)
+		|| get_safemode_boolean(B_SAFEMODE_DISABLE_ALPM, false)) {
+		TRACE("ahci: port %d: ALPM disabled via safemode\n", fIndex);
+		return;
+	}
+
+	bool allowDipm = get_safemode_boolean(B_SAFEMODE_ENABLE_AHCI_DIPM, false);
+	bool allowAlpe = get_safemode_boolean(B_SAFEMODE_ENABLE_AHCI_ALPE, false);
+	if (!allowDipm && !allowAlpe)
+		return;
+
+	uint32 hbaCap = fController->fRegs->cap;
+	bool supportsDevSlp = fController->fRegs->vs >= 0x00010301
+		&& (fController->fRegs->cap2 & CAP2_SDS) != 0;
+	uint32 portCmd = fRegs->cmd;
+	uint16 word76 = B_LENDIAN_TO_HOST_INT16(ataData.word_76_79_reserved[0]);
+	uint16 word78 = B_LENDIAN_TO_HOST_INT16(ataData.word_76_79_reserved[2]);
+
+	ahci_alpm_config cfg;
+	if (!ahci_compute_alpm_config(hbaCap, supportsDevSlp, portCmd, fIsATAPI,
+			word76, word78, allowDipm, allowAlpe, &cfg)) {
+		TRACE("ahci: port %d: ALPM skipped (cap=0x%08" B_PRIx32
+			" cmd=0x%08" B_PRIx32 " atapi=%d w76=0x%04x w78=0x%04x)\n",
+			fIndex, hbaCap, portCmd, fIsATAPI ? 1 : 0, word76, word78);
+		return;
+	}
+
+	// Enable Device-Initiated Interface Power Management (DIPM) via
+	// ATA SET FEATURES (0xEF), subcommand 0x10 (Enable SATA feature),
+	// count 0x03 (DIPM). Issue before touching PxSCTL/PxCMD so a rejected
+	// command triggering PortReset() cannot leave inconsistent ALPM state.
+	bool dipmActive = false;
+	if (cfg.enable_dipm) {
+		sata_request dipmReq;
+		dipmReq.SetATA28Command(ATA_COMMAND_SET_FEATURES, 0, 0x03);
+		dipmReq.SetFeature(0x10);
+		ExecuteSataRequest(&dipmReq);
+		dipmReq.WaitForCompletion();
+		dipmActive = (dipmReq.CompletionStatus()
+			& (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) == 0;
+		if (!dipmActive) {
+			TRACE("ahci: port %d: DIPM SET FEATURES rejected (status=0x%02x), "
+				"skipping ALPM\n", fIndex, dipmReq.CompletionStatus());
+			atomic_set(&fAlpmConfigured, 1);
+			return;
+		}
+	}
+
+	// Serialize MMIO register updates against concurrent commands/resets.
+	StartTransfer();
+
+	// Mark ALPM active before enabling link transitions so AHCIPort::Interrupt()
+	// ignores benign PhyRdy/Port Change status bits raised on Partial/Slumber
+	// wakeups (even when PxIE masks them, hardware still latches them in PxIS).
+	atomic_set(&fAlpmActive, 1);
+
+	// Mask PhyRdy/Port Change interrupts while ALPM is active.
+	fRegs->ie &= ~(PORT_INT_PRC | PORT_INT_PC);
+
+	// Allow Partial/Slumber transitions in SControl IPM field.
+	fRegs->sctl = (fRegs->sctl & ~HBA_PORT_IPM_MASK)
+		| cfg.sctl_ipm_restrictions;
+
+	if (cfg.enable_alpe) {
+		// Enable HBA Aggressive Link PM with Partial (ASP=0, med_power_with_dipm).
+		uint32 cmd = (fRegs->cmd & ~(PORT_CMD_ICC_MASK | PORT_CMD_ASP))
+			| PORT_CMD_ALPE;
+		fRegs->cmd = cmd;
+	}
+	FlushPostedWrites();
+
+	uint32 sctlAfter = fRegs->sctl;
+	FinishTransfer();
+
+	dprintf("ahci: port %d: enabled ALPM (DIPM=%d, ALPE=%d, sctl=0x%"
+		B_PRIx32 ")\n", fIndex, dipmActive ? 1 : 0, cfg.enable_alpe ? 1 : 0,
+		sctlAfter);
 }
 
 
