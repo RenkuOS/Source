@@ -2514,6 +2514,21 @@ fDesktop->LockSingleWindow();
 }
 
 
+/*!	Moves the pen for a line that isn't drawn. The client relies on it, and
+	doesn't ask for the pen location after drawing a line.
+*/
+static void
+move_pen(View* view, int32 code, BPrivate::LinkReceiver& link)
+{
+	if (code != AS_STROKE_LINE && code != AS_STROKE_LINE_GRADIENT)
+		return;
+
+	ViewStrokeLineInfo info;
+	if (link.Read<ViewStrokeLineInfo>(&info) == B_OK)
+		view->CurrentState()->SetPenLocation(info.endPoint);
+}
+
+
 /*!	Dispatches all view drawing messages.
 	The desktop clipping must be read locked when entering this method.
 	Requires a valid fCurrentView.
@@ -2530,12 +2545,14 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			fLink.StartMessage(B_ERROR);
 			fLink.Flush();
 		}
+		move_pen(fCurrentView, code, link);
 		return;
 	}
 
 	DrawingEngine* drawingEngine = fWindow->GetDrawingEngine();
 	if (!drawingEngine) {
 		// ?!?
+		move_pen(fCurrentView, code, link);
 		debug_printf("ServerWindow %s: no drawing engine!!\n", Title());
 		if (link.NeedsReply()) {
 			// the client is now blocking and waiting for a reply!
@@ -2555,6 +2572,7 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 		DTRACE(("ServerWindow %s: _DispatchViewDrawingMessage(): View: %s, "
 			"INVALID CLIPPING!\n", Title(), fCurrentView->Name()));
+		move_pen(fCurrentView, code, link);
 		if (link.NeedsReply()) {
 			// the client is now blocking and waiting for a reply!
 			fLink.StartMessage(B_ERROR);
@@ -2576,27 +2594,23 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			if (link.Read<ViewStrokeLineInfo>(&info) != B_OK)
 				break;
 
+			// We update the pen here because many DrawingEngine calls which
+			// do not update the pen position actually call StrokeLine. This
+			// comes first, since the client relies on it even if we run out
+			// of memory.
+			fCurrentView->CurrentState()->SetPenLocation(info.endPoint);
+
 			DTRACE(("ServerWindow %s: Message AS_STROKE_LINE: View: %s -> "
 				"BPoint(%.1f, %.1f) - BPoint(%.1f, %.1f)\n", Title(),
 					fCurrentView->Name(),
 					info.startPoint.x, info.startPoint.y,
 					info.endPoint.x, info.endPoint.y));
 
-			BPoint penPos = info.endPoint;
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
 			transform.Apply(&info.startPoint);
 			transform.Apply(&info.endPoint);
 			drawingEngine->StrokeLine(info.startPoint, info.endPoint);
-
-			// We update the pen here because many DrawingEngine calls which
-			// do not update the pen position actually call StrokeLine
-
-			// TODO: Decide where to put this, for example, it cannot be done
-			// for DrawString(), also there needs to be a decision, if the pen
-			// location is in View coordinates (I think it should be) or in
-			// screen coordinates.
-			fCurrentView->CurrentState()->SetPenLocation(penPos);
 			break;
 		}
 		case AS_STROKE_LINE_GRADIENT:
@@ -2604,6 +2618,9 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			ViewStrokeLineInfo info;
 			if (link.Read<ViewStrokeLineInfo>(&info) != B_OK)
 				break;
+
+			// see AS_STROKE_LINE
+			fCurrentView->CurrentState()->SetPenLocation(info.endPoint);
 
 			BGradient* gradient;
 			if (link.ReadGradient(&gradient) != B_OK)
@@ -2617,21 +2634,11 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 					info.startPoint.x, info.startPoint.y,
 					info.endPoint.x, info.endPoint.y));
 
-			BPoint penPos = info.endPoint;
 			const SimpleTransform transform =
 				fCurrentView->PenToScreenTransform();
 			transform.Apply(&info.startPoint);
 			transform.Apply(&info.endPoint);
 			drawingEngine->StrokeLine(info.startPoint, info.endPoint, *gradient);
-
-			// We update the pen here because many DrawingEngine calls which
-			// do not update the pen position actually call StrokeLine
-
-			// TODO: Decide where to put this, for example, it cannot be done
-			// for DrawString(), also there needs to be a decision, if the pen
-			// location is in View coordinates (I think it should be) or in
-			// screen coordinates.
-			fCurrentView->CurrentState()->SetPenLocation(penPos);
 			break;
 		}
 		case AS_VIEW_INVERT_RECT:
@@ -3316,7 +3323,14 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 			DTRACE(("ServerWindow %s: Message AS_VIEW_END_LAYER\n",
 				Title()));
 
+			// This plays the layer in the state of the view, which applies its
+			// relative changes of the transform once more.
+			const BAffineTransform transform
+				= fCurrentView->CurrentState()->Transform();
 			fCurrentView->BlendAllLayers();
+			fCurrentView->CurrentState()->SetTransform(transform);
+			_UpdateDrawState(fCurrentView);
+
 			fCurrentView->SetPicture(NULL);
 			fCurrentView->CurrentState()->SetDrawingModeLocked(false);
 			break;
@@ -3869,6 +3883,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 		{
 			ViewStrokeLineInfo info;
 			link.Read<ViewStrokeLineInfo>(&info);
+			fCurrentView->CurrentState()->SetPenLocation(info.endPoint);
 
 			BGradient* gradient;
 			if (link.ReadGradient(&gradient) != B_OK)
@@ -3876,12 +3891,6 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			ObjectDeleter<BGradient> gradientDeleter(gradient);
 
 			picture->WriteStrokeLineGradient(info.startPoint, info.endPoint, *gradient);
-
-			BPoint penPos = info.endPoint;
-			const SimpleTransform transform =
-				fCurrentView->PenToScreenTransform();
-			transform.Apply(&info.endPoint);
-			fCurrentView->CurrentState()->SetPenLocation(penPos);
 			break;
 		}
 

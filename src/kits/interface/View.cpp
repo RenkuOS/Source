@@ -1901,6 +1901,19 @@ BView::SetMouseEventMask(uint32 mask, uint32 options)
 //	#pragma mark - Graphic State Functions
 
 
+/*!	Does what app_server does when the transform is changed relatively, so that
+	it needn't be asked for the result. If the transform isn't known, it still
+	isn't afterwards.
+*/
+static void
+update_transform(BPrivate::ViewState* state, const BAffineTransform& transform)
+{
+	// This comparison isn't exact, and app_server ignores such small changes.
+	if (transform != state->transform)
+		state->transform = transform;
+}
+
+
 void
 BView::PushState()
 {
@@ -2187,10 +2200,11 @@ BView::TranslateBy(double x, double y)
 		fOwner->fLink->StartMessage(AS_VIEW_AFFINE_TRANSLATE);
 		fOwner->fLink->Attach<double>(x);
 		fOwner->fLink->Attach<double>(y);
-
-		fState->valid_flags &= ~B_VIEW_TRANSFORM_BIT;
 	}
 
+	BAffineTransform transform = fState->transform;
+	transform.PreTranslateBy(x, y);
+	update_transform(fState, transform);
 	fState->archiving_flags |= B_VIEW_TRANSFORM_BIT;
 }
 
@@ -2204,10 +2218,11 @@ BView::ScaleBy(double x, double y)
 		fOwner->fLink->StartMessage(AS_VIEW_AFFINE_SCALE);
 		fOwner->fLink->Attach<double>(x);
 		fOwner->fLink->Attach<double>(y);
-
-		fState->valid_flags &= ~B_VIEW_TRANSFORM_BIT;
 	}
 
+	BAffineTransform transform = fState->transform;
+	transform.PreScaleBy(x, y);
+	update_transform(fState, transform);
 	fState->archiving_flags |= B_VIEW_TRANSFORM_BIT;
 }
 
@@ -2220,10 +2235,11 @@ BView::RotateBy(double angleRadians)
 
 		fOwner->fLink->StartMessage(AS_VIEW_AFFINE_ROTATE);
 		fOwner->fLink->Attach<double>(angleRadians);
-
-		fState->valid_flags &= ~B_VIEW_TRANSFORM_BIT;
 	}
 
+	BAffineTransform transform = fState->transform;
+	transform.PreRotateBy(angleRadians);
+	update_transform(fState, transform);
 	fState->archiving_flags |= B_VIEW_TRANSFORM_BIT;
 }
 
@@ -4463,8 +4479,9 @@ BView::StrokeLine(BPoint start, BPoint end, ::pattern pattern)
 
 	_FlushIfNotInTransaction();
 
-	// this modifies our pen location, so we invalidate the flag.
-	fState->valid_flags &= ~B_VIEW_PEN_LOCATION_BIT;
+	// app_server moves the pen to the end, even if it doesn't draw the line.
+	fState->pen_location = end;
+	fState->valid_flags |= B_VIEW_PEN_LOCATION_BIT;
 }
 
 
@@ -4489,12 +4506,17 @@ BView::StrokeLine(BPoint start, BPoint end, const BGradient& gradient)
 
 	fOwner->fLink->StartMessage(AS_STROKE_LINE_GRADIENT);
 	fOwner->fLink->Attach<ViewStrokeLineInfo>(info);
-	fOwner->fLink->AttachGradient(gradient);
+	status_t status = fOwner->fLink->AttachGradient(gradient);
 
 	_FlushIfNotInTransaction();
 
-	// this modifies our pen location, so we invalidate the flag.
-	fState->valid_flags &= ~B_VIEW_PEN_LOCATION_BIT;
+	// app_server moves the pen to the end, even if it doesn't draw the line,
+	// but it doesn't get a gradient that is too large to be sent.
+	if (status == B_OK) {
+		fState->pen_location = end;
+		fState->valid_flags |= B_VIEW_PEN_LOCATION_BIT;
+	} else
+		fState->valid_flags &= ~B_VIEW_PEN_LOCATION_BIT;
 }
 
 

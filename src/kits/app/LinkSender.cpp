@@ -351,7 +351,7 @@ LinkSender::AttachGradient(const BGradient& gradient)
 			break;
 		}
 	}
-	return B_OK;
+	return fCurrentStatus;
 }
 
 
