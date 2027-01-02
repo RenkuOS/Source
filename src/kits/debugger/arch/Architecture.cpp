@@ -24,6 +24,21 @@
 #include "Team.h"
 
 
+/*!	Whether the frame is the system's code that calls a signal handler. Its
+	return address is the instruction that was interrupted.
+*/
+static bool
+is_signal_frame(StackFrame* frame)
+{
+	FunctionInstance* function = frame->Function();
+	return function != NULL
+		&& function->Name().StartsWith("commpage_signal_handler");
+}
+
+
+//	#pragma mark -
+
+
 Architecture::Architecture(TeamMemory* teamMemory, uint8 addressSize,
 	size_t debugCpuStateSize, bool bigEndian)
 	:
@@ -126,9 +141,20 @@ Architecture::CreateStackTrace(Team* team,
 		// get the instruction pointer
 		target_addr_t instructionPointer = cpuState->InstructionPointer();
 
+		// A return address is the address after the call. If the call was the
+		// last instruction of its function, since it doesn't return, that is
+		// where the next function starts. So look for the call itself.
+		bool isReturnAddress = nextFrame != NULL && instructionPointer != 0
+			&& nextFrame->ReturnAddress() == instructionPointer;
+		bool isAfterCall = isReturnAddress && !is_signal_frame(nextFrame);
+
 		// get the image for the instruction pointer
 		AutoLocker<Team> teamLocker(team);
-		Image* image = team->ImageByAddress(instructionPointer);
+		Image* image = NULL;
+		if (isAfterCall)
+			image = team->ImageByAddress(instructionPointer - 1);
+		if (image == NULL)
+			image = team->ImageByAddress(instructionPointer);
 		BReference<Image> imageReference(image);
 		teamLocker.Unlock();
 
@@ -144,7 +170,14 @@ Architecture::CreateStackTrace(Team* team,
 		FunctionInstance* function = NULL;
 		FunctionDebugInfo* functionDebugInfo = NULL;
 		if (imageDebugInfo != NULL) {
-			function = imageDebugInfo->FunctionAtAddress(instructionPointer);
+			if (isAfterCall) {
+				function = imageDebugInfo->FunctionAtAddress(
+					instructionPointer - 1);
+			}
+			if (function == NULL) {
+				function = imageDebugInfo->FunctionAtAddress(
+					instructionPointer);
+			}
 			if (function != NULL)
 				functionDebugInfo = function->GetFunctionDebugInfo();
 		}
@@ -153,8 +186,7 @@ Architecture::CreateStackTrace(Team* team,
 
 		// If the CPU state's instruction pointer is actually the return address
 		// of the next frame, we let the architecture fix that.
-		if (nextFrame != NULL
-			&& nextFrame->ReturnAddress() == cpuState->InstructionPointer()) {
+		if (isReturnAddress) {
 			UpdateStackFrameCpuState(nextFrame, image,
 				functionDebugInfo, cpuState);
 		}
