@@ -2,6 +2,16 @@ SubDir HAIKU_TOP src servers bluetooth ;
 
 UsePrivateHeaders shared bluetooth net ;
 
+# Bluetooth Low Energy (le/): pairing, GATT, HID over GATT; P-256 from the
+# vendored micro-ecc, AES-128 from the OpenBSD crypto the Wi-Fi drivers use
+SubDirHdrs [ FDirName $(SUBDIR) le ] ;
+SubDirHdrs [ FDirName $(HAIKU_TOP) src libs microecc ] ;
+SEARCH_SOURCE += [ FDirName $(SUBDIR) le ] ;
+# aes.c includes "aes.h" from its own directory, which gcc2's -I- does
+# not search
+ObjectSysHdrs LEAes.c : [ FDirName $(SUBDIR) le compat ]
+	[ FDirName $(HAIKU_TOP) src libs compat openbsd_wlan crypto ] ;
+
 AddResources bluetooth_server : bluetooth_server.rdef ;
 
 Application bluetooth_server
@@ -17,6 +27,12 @@ Application bluetooth_server
 	PairingConfirmationWindow.cpp
 	SDPServer.cpp
 	SDPClient.cpp
+
+	# le/
+	LEAes.c
+	LELegacyPairingCrypto.cpp
+	LEP256.c
+	LESecureConnectionsCrypto.cpp
 	: be network libbluetooth.so localestub
 	[ TargetLibstdc++ ]
 ;
