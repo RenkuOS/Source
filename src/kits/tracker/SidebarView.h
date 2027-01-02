@@ -76,6 +76,7 @@ private:
 			bool				fNavigating;
 			int32				fMouseDownIndex;
 			int32				fMouseDownButtons;
+			bool				fMouseInFlight;
 };
 
 } // namespace BPrivate

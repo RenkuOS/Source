@@ -149,7 +149,8 @@ BSidebarView::BSidebarView()
 	fInitStatus(B_OK),
 	fNavigating(false),
 	fMouseDownIndex(-1),
-	fMouseDownButtons(0)
+	fMouseDownButtons(0),
+	fMouseInFlight(false)
 {
 	SetViewColor(ui_color(B_PANEL_BACKGROUND_COLOR));
 	SetLowColor(ui_color(B_LIST_BACKGROUND_COLOR));
@@ -222,6 +223,11 @@ BSidebarView::MouseDown(BPoint where)
 	// a completed primary-button click may navigate in MouseUp()
 	fMouseDownIndex = IndexOf(where);
 	fMouseDownButtons = buttons;
+	// every press is in flight until MouseUp, even one that lands on
+	// empty space below the last item: BListView still tracks it, and
+	// releasing over an item then selects that item without a click
+	// that started on it
+	fMouseInFlight = true;
 	BListView::MouseDown(where);
 }
 
@@ -252,6 +258,7 @@ BSidebarView::MouseUp(BPoint where)
 	BListView::MouseUp(where);
 	fMouseDownIndex = -1;
 	fMouseDownButtons = 0;
+	fMouseInFlight = false;
 }
 
 
@@ -267,7 +274,7 @@ BSidebarView::SelectionChanged()
 	// beginning of a click, a drag, or a menu invocation -- none of
 	// them a decision to navigate. keyboard-driven selection has no
 	// button down and still navigates immediately.
-	if (fMouseDownIndex >= 0)
+	if (fMouseInFlight)
 		return;
 
 	int32 index = CurrentSelection();
