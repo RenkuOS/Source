@@ -198,6 +198,7 @@ AddNewDriversToPackage network :
 	virtio_net
 	;
 AddNewDriversToPackage input :
+	apple_spi@x86,x86_64
 	goodix_touch@arm64
 	hyperv_hid@x86,x86_64,arm64
 	hyperv_kbd@x86,x86_64,arm64
