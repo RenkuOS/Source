@@ -59,6 +59,9 @@ private:
 			void				_CancelRescan();
 			void				_RescanIfDisconnected();
 			void				_ReadyToRun();
+			void				_StartConfiguration();
+			void				_InterfaceWentUp();
+			void				_InterfaceWentDown();
 			void				_NetworkMonitorNotification(BMessage* message);
 
 			BMessenger			fTarget;
@@ -70,6 +73,7 @@ private:
 			int32				fLastMediaStatus;
 			AutoJoinState		fAutoJoin;
 			bool				fIsWireless;
+			bool				fInterfaceDown;
 			bool				fAutoIPv4;
 			bool				fAutoIPv6;
 			std::set<int>		fConfiguringFamilies;

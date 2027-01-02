@@ -139,6 +139,17 @@ public:
 		fConfigured = false;
 	}
 
+	void OnInterfaceDown()
+	{
+		// Unlike a lost link, this also ends a join that is in progress.
+		// Keep fSequence, so that a late OnAutoJoinNotStarted() of that join
+		// does not match the next one.
+		fJoiningNetwork = false;
+		fConfigured = false;
+		fJoinTimeout = kAutoJoinMinTimeout;
+		fPreviousJoinTimeout = kAutoJoinMinTimeout;
+	}
+
 	int64_t Timeout() const
 	{
 		return fJoinTimeout;

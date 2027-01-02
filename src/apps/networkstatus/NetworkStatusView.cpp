@@ -519,7 +519,7 @@ NetworkStatusView::_DetermineInterfaceStatus(
 
 	if ((flags & IFF_LINK) == 0)
 		return kStatusNoLink;
-	if ((flags & (IFF_UP | IFF_LINK | IFF_CONFIGURING)) == IFF_LINK)
+	if ((flags & IFF_UP) == 0)
 		return kStatusLinkNoConfig;
 	if ((flags & IFF_CONFIGURING) == IFF_CONFIGURING)
 		return kStatusConnecting;
