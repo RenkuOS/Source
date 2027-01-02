@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app gradient_stops ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest gradient_stops_test :
+	gradient_stops_test.cpp
+	: be [ TargetLibsupc++ ]
+;
