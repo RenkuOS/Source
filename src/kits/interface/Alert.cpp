@@ -36,6 +36,8 @@
 #include <String.h>
 #include <Window.h>
 
+#include <ApplicationPrivate.h>
+
 #include <binary_compatibility/Interface.h>
 
 
@@ -284,25 +286,22 @@ BAlert::Go()
 	Show();
 	_PlaySound();
 
-	if (window != NULL) {
-		status_t status;
-		for (;;) {
-			do {
-				status = acquire_sem_etc(fAlertSem, 1, B_RELATIVE_TIMEOUT,
-					kSemTimeOut);
-				// We've (probably) had our time slice taken away from us
-			} while (status == B_INTERRUPTED);
+	status_t status;
+	for (;;) {
+		do {
+			status = acquire_sem_etc(fAlertSem, 1, B_RELATIVE_TIMEOUT,
+				kSemTimeOut);
+			// We've (probably) had our time slice taken away from us
+		} while (status == B_INTERRUPTED);
 
-			if (status == B_BAD_SEM_ID) {
-				// Semaphore was finally nuked in MessageReceived
-				break;
-			}
+		if (status == B_BAD_SEM_ID) {
+			// Semaphore was finally nuked in MessageReceived
+			break;
+		}
+		if (window != NULL)
 			window->UpdateIfNeeded();
-		}
-	} else {
-		// No window to update, so just hang out until we're done.
-		while (acquire_sem(fAlertSem) == B_INTERRUPTED) {
-		}
+		else
+			BApplication::Private::ReconnectIfNeeded();
 	}
 
 	// Have to cache the value since we delete on Quit()

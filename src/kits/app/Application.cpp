@@ -27,6 +27,7 @@
 #include <Entry.h>
 #include <File.h>
 #include <Locker.h>
+#include <MessageQueue.h>
 #include <MessageRunner.h>
 #include <ObjectList.h>
 #include <Path.h>
@@ -37,6 +38,7 @@
 #include <Window.h>
 
 #include <AppMisc.h>
+#include <ApplicationPrivate.h>
 #include <AppServerLink.h>
 #include <AutoLocker.h>
 #include <BitmapPrivate.h>
@@ -1472,7 +1474,6 @@ BApplication::_ConnectToServer()
 		fServerLink->Read<team_id>(&serverTeam);
 	} else {
 		fServerLink->SetSenderPort(-1);
-		debugger("BApplication: couldn't obtain new app_server comm port");
 		return B_ERROR;
 	}
 	fServerLink->SetTargetTeam(serverTeam);
@@ -1494,6 +1495,46 @@ BApplication::_ConnectToServer()
 }
 
 
+/*!	To be called regularly while the application's thread waits for something
+	like an alert, and can't get to its messages: after a restart of app_server,
+	neither the alert nor any other window would come back.
+	All other messages are left for later, in their order.
+*/
+void
+BApplication::Private::ReconnectIfNeeded()
+{
+	// Only the thread that runs the application may read from its port. Before
+	// Run(), that's the one that created it, and still has it locked.
+	const bool running = be_app->Thread() >= 0;
+	if (running ? be_app->Thread() != find_thread(NULL) : !be_app->IsLocked())
+		return;
+
+	team_info info;
+	if (get_team_info(ServerLink()->TargetTeam(), &info) == B_OK)
+		return;
+
+	const port_id port = _get_looper_port_(be_app);
+	BMessageQueue* queue = be_app->MessageQueue();
+	for (int32 count = port_count(port); count > 0; count--)
+		queue->AddMessage(be_app->MessageFromPort(0));
+
+	// Run() only looks at the queue after it got something from the port.
+	if (!running)
+		write_port_etc(port, 0, NULL, 0, B_RELATIVE_TIMEOUT, 0);
+
+	queue->Lock();
+	BMessage* message = queue->FindMessage(kMsgAppServerStarted, 0);
+	queue->RemoveMessage(message);
+	queue->Unlock();
+
+	if (message != NULL) {
+		// Not the version of a subclass, which may be what is waiting
+		be_app->BApplication::MessageReceived(message);
+		delete message;
+	}
+}
+
+
 void
 BApplication::_ReconnectToServer()
 {
@@ -1503,22 +1544,40 @@ BApplication::_ReconnectToServer()
 		return;
 	}
 
-	// the sender port belongs to the app_server
+	// Wake up the threads that still wait for the old app_server. It made us
+	// the owner of the sender port, too.
+	delete_port(fServerLink->SenderPort());
 	delete_port(fServerLink->ReceiverPort());
 
-	if (_ConnectToServer() != B_OK)
-		debugger("Can't reconnect to app server!");
+	{
+		// No other thread may use the link before it is complete.
+		BPrivate::AppServerLink lockLink;
 
-	AutoLocker<BLooperList> listLock(gLooperList);
-	if (!listLock.IsLocked())
-		return;
+		fServerLink->SetTargetTeam(-1);
+		if (_ConnectToServer() != B_OK) {
+			// The new app_server is gone already, or we ran out of memory. Drop
+			// what is connected, so that the next message makes us try again.
+			delete_port(fServerLink->SenderPort());
+			fServerLink->SetSenderPort(-1);
+			fServerLink->SetTargetTeam(-1);
+			fprintf(stderr, "%s: could not reconnect to the app_server\n",
+				Name());
+			return;
+		}
+	}
 
-	uint32 count = gLooperList.CountLoopers();
-	for (uint32 i = 0; i < count ; i++) {
-		BWindow* window = dynamic_cast<BWindow*>(gLooperList.LooperAt(i));
-		if (window == NULL)
-			continue;
-		BMessenger windowMessenger(window);
+	int32 count = gLooperList.CountLoopers();
+	for (int32 i = 0; i < count; i++) {
+		BMessenger windowMessenger;
+		{
+			// The windows need this lock to handle their messages, so it must
+			// not be held while we wait for a window or for AppServerLink.
+			AutoLocker<BLooperList> listLock(gLooperList);
+			BWindow* window = dynamic_cast<BWindow*>(gLooperList.LooperAt(i));
+			if (window == NULL)
+				continue;
+			windowMessenger = BMessenger(window);
+		}
 		windowMessenger.SendMessage(kMsgAppServerStarted);
 	}
 
