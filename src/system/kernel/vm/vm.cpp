@@ -2653,6 +2653,10 @@ _vm_map_file(team_id team, const char* name, void** _address,
 	if ((offset % B_PAGE_SIZE) != 0)
 		return B_BAD_VALUE;
 	size = PAGE_ALIGN(size);
+	if (size == 0) {
+		// 0, or so close to the top of the address space that it wrapped
+		return B_BAD_VALUE;
+	}
 
 	if (mapping == REGION_NO_PRIVATE_MAP)
 		protection |= B_SHARED_AREA;
