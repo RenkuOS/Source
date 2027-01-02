@@ -591,11 +591,25 @@ FragmentPacket::Reassemble(net_buffer* to)
 			status_t status;
 			if (to == fragment) {
 				status = gBufferModule->merge(fragment, buffer, false);
-				buffer = fragment;
+				if (status == B_OK)
+					buffer = fragment;
 			} else
 				status = gBufferModule->merge(buffer, fragment, true);
-			if (status != B_OK)
+
+			if (status != B_OK) {
+				// merge() frees neither buffer on failure. Put the ones we
+				// took back on the list, so that deleting the packet frees
+				// them, except for "to", which the caller frees. If "to"
+				// has not been taken yet, take it off the list for the
+				// same reason.
+				if (buffer != to)
+					fFragments.Add(buffer);
+				if (fragment != to)
+					fFragments.Add(fragment);
+				if (buffer != to && fragment != to)
+					fFragments.Remove(to);
 				return status;
+			}
 		} else
 			buffer = fragment;
 	}
