@@ -1,0 +1,11 @@
+SubDir HAIKU_TOP src add-ons accelerants intel_xe ;
+
+UsePrivateHeaders graphics ;
+UsePrivateHeaders [ FDirName graphics intel_xe ] ;
+UsePrivateHeaders shared ;
+
+Addon intel_xe.accelerant :
+	accelerant.cpp
+	hooks.cpp
+	mode.cpp
+	;

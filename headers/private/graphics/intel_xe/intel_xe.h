@@ -1,0 +1,92 @@
+/*
+ * Copyright 2026, RenkuOS contributors.
+ * Distributed under the terms of the MIT License.
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef INTEL_XE_H
+#define INTEL_XE_H
+
+
+/*!	Interface between the intel_xe kernel driver and intel_xe.accelerant,
+	which keep the mode and the scanout the firmware left running instead of
+	setting a mode.
+
+	The kernel driver owns all hardware access. The accelerant never maps
+	registers; it reads the state the driver captured into the shared info
+	area and asks the driver to take over the scanout or set the backlight.
+*/
+
+
+#include <Accelerant.h>
+#include <Drivers.h>
+
+
+#define INTEL_XE_ACCELERANT_NAME	"intel_xe.accelerant"
+#define INTEL_XE_ABI_VERSION		2
+
+//! One-shot arm file: without it the driver publishes no device.
+#define INTEL_XE_ARM_FILE			"/boot/home/config/settings/intel_xe_arm"
+//! The arm file is renamed to this on the first open of a boot.
+#define INTEL_XE_ARM_FILE_USED		"/boot/home/config/settings/intel_xe_arm.used"
+//! Arm file contents (first word) selecting the scanout mode: "takeover",
+//! or "auto" (take over if a free GGTT range can be identified, adopt
+//! otherwise). Anything else, including an empty file, means "adopt", so
+//! takeover only runs when it is asked for.
+#define INTEL_XE_ARM_ADOPT			"adopt"
+#define INTEL_XE_ARM_TAKEOVER		"takeover"
+#define INTEL_XE_ARM_AUTO			"auto"
+
+//! How the frame buffer is provided.
+enum {
+	//! Our own buffer in stolen memory; PLANE_SURF re-pointed to it.
+	INTEL_XE_SCANOUT_TAKEOVER = 0,
+	//! The firmware's buffer as is; no PLANE_SURF or GGTT write at all.
+	INTEL_XE_SCANOUT_ADOPT = 1,
+};
+
+//! Backlight duty never goes below this share of the PWM period.
+#define INTEL_XE_MIN_BRIGHTNESS_PERMILLE	50
+
+
+enum {
+	//! out: area_id of the intel_xe_shared_info area
+	INTEL_XE_GET_PRIVATE_DATA = B_DEVICE_OP_CODES_END + 0x7f00,
+	//! out: device name below /dev, B_PATH_NAME_LENGTH bytes
+	INTEL_XE_GET_DEVICE_NAME,
+	//! out: area_info of a clone of our frame buffer in the calling team
+	INTEL_XE_CLONE_FRAME_BUFFER,
+	//! Takeover mode: copies the firmware image and re-points plane 1 of
+	//! pipe A to our buffer; fails without having changed the display if
+	//! anything does not match. Adopt mode: does nothing. No argument.
+	INTEL_XE_TAKEOVER,
+	//! in: uint32 brightness in per mille (clamped to the safe minimum)
+	INTEL_XE_SET_BRIGHTNESS,
+	//! out: uint32 brightness in per mille
+	INTEL_XE_GET_BRIGHTNESS,
+};
+
+
+typedef struct {
+	uint32			abi_version;
+
+	area_id			mode_list_area;		//!< created by the primary accelerant
+	uint32			mode_count;
+	display_mode	current_mode;		//!< from the running hardware timings
+	uint32			bytes_per_row;
+
+	uint32			scanout_mode;		//!< INTEL_XE_SCANOUT_*
+	bool			taken_over;
+	bool			has_backlight;
+	uint16			_reserved;
+
+	uint32			pwm_frequency;		//!< BLC_PWM_FREQ1 at open
+	uint32			gop_ggtt_offset;	//!< firmware surface
+	uint32			ggtt_offset;		//!< scanned-out surface
+	uint32			stolen_offset;		//!< scanned-out buffer, GSM-relative
+	uint64			free_pte;			//!< value of unused GGTT entries
+	uint32			frame_buffer_size;
+	uint64			frame_buffer_physical;	//!< CPU address (BAR2 window)
+} intel_xe_shared_info;
+
+
+#endif	/* INTEL_XE_H */
