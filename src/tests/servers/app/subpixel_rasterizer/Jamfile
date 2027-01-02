@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app subpixel_rasterizer ;
+
+SubDirHdrs $(HAIKU_TOP) src servers app drawing Painter ;
+UseLibraryHeaders agg ;
+
+SimpleTest subpixel_rasterizer_test :
+	subpixel_rasterizer_test.cpp
+	: libagg.a [ TargetLibstdc++ ] [ TargetLibsupc++ ]
+;
