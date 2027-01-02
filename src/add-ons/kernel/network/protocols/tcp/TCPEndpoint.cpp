@@ -343,8 +343,17 @@ enum {
 		// the send buffer grows with the connection (no SO_SNDBUF set)
 	FLAG_RTO_RECOVERY			= 0x10000,
 		// retransmission-timeout recovery is still waiting for its recovery point
-	FLAG_NO_READER				= 0x20000
+	FLAG_NO_READER				= 0x20000,
 		// Close() was called, so nobody can read what is received from now on
+	FLAG_ECN_ENABLED			= 0x80000,
+		// negotiate ECN on connect(); cleared when a SYN retransmission
+		// suggests the path cannot cope with the ECN-setup flags
+	FLAG_ECN_NEGOTIATED			= 0x100000,
+		// the handshake established an ECN-capable connection (RFC 3168)
+	FLAG_ECN_ECHO				= 0x200000,
+		// congestion was signalled to us; echo ECE until the peer sends CWR
+	FLAG_ECN_CWR				= 0x400000
+		// we reacted to congestion; owe the peer a CWR on new data
 };
 
 static const size_t kMaxAutoSendBufferSize = 4 * 1024 * 1024;
@@ -478,11 +487,15 @@ TCPEndpoint::TCPEndpoint(net_socket* socket)
 	fSendSizingTimestamp(0),
 	fCongestionWindow(0),
 	fSlowStartThreshold(0),
+	fEcnReactionSequence(0),
 	fFRTOState(FRTO_NONE),
 	fFRTOPipePrevious(0),
+	fFRTOEcnReactionPrevious(0),
+	fFRTOEcnCwrPrevious(false),
 	fFRTORetransmitEnd(0),
 	fState(CLOSED),
 	fFlags(FLAG_OPTION_WINDOW_SCALE | FLAG_OPTION_TIMESTAMP
+		| (gEcnEnabled ? FLAG_ECN_ENABLED : 0)
 		| FLAG_OPTION_SACK_PERMITTED | FLAG_AUTO_RECEIVE_BUFFER_SIZE
 		| FLAG_AUTO_SEND_BUFFER_SIZE)
 {
@@ -1628,6 +1641,11 @@ TCPEndpoint::_DuplicateAcknowledge(tcp_segment_header &segment)
 			fRecover = fSendMax.Number() - 1;
 			fSlowStartThreshold = max_c(fPreviousFlightSize / 2, 2 * fSendMaxSegmentSize);
 			fCongestionWindow = fSlowStartThreshold + 3 * fSendMaxSegmentSize;
+			fEcnReactionSequence = fSendMax;
+			fFlags |= FLAG_ECN_CWR;
+				// a loss-driven reduction is a congestion response like
+				// the ECN one (RFC 3168 6.1.2): the peer is owed a CWR so
+				// it stops echoing the marks this response answers
 			fSendNext = segment.acknowledge;
 			_SendQueued();
 			TRACE("_DuplicateAcknowledge(): packet sent under fast restransmit on the receipt of 3rd dup ack");
@@ -1946,6 +1964,24 @@ TCPEndpoint::_Spawn(TCPEndpoint* parent, tcp_segment_header& segment,
 
 	_PrepareReceivePath(segment);
 
+	if ((fFlags & FLAG_ECN_ENABLED) != 0
+		&& (segment.flags & (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+				| TCP_FLAG_CONGESTION_WINDOW_REDUCED))
+			== (TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+				| TCP_FLAG_CONGESTION_WINDOW_REDUCED)) {
+		// the peer requests an ECN-capable connection, and the ecn
+		// setting allows us to accept (RFC 3168 6.1.1). Without the
+		// first condition, ecn=false would still answer every incoming
+		// SYN with ECE and send the data ECT(0) - the setting exists for
+		// networks that break ECN, and a server behind one of those can
+		// not opt out of what its peers request
+		fFlags |= FLAG_ECN_NEGOTIATED;
+	}
+	segment.flags &= ~(TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+		| TCP_FLAG_CONGESTION_WINDOW_REDUCED);
+		// these bits negotiate ECN on a SYN; they are not a congestion
+		// indication or response for the connection that is being created
+
 	// send SYN+ACK
 	status_t status = _SendAcknowledge();
 
@@ -2053,6 +2089,18 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 		fSendUnacknowledged = segment.acknowledge;
 	_PrepareReceivePath(segment);
 
+	if ((fFlags & FLAG_ECN_ENABLED) != 0
+		&& (segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
+		&& (segment.flags & TCP_FLAG_CONGESTION_NOTIFICATION_ECHO) != 0
+		&& (segment.flags & TCP_FLAG_CONGESTION_WINDOW_REDUCED) == 0) {
+		// the SYN-ACK agrees to an ECN-capable connection (RFC 3168 6.1.1)
+		fFlags |= FLAG_ECN_NEGOTIATED;
+	}
+	segment.flags &= ~(TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+		| TCP_FLAG_CONGESTION_WINDOW_REDUCED);
+		// as on the passive side, these are negotiation bits on a SYN-ACK,
+		// not congestion signals for the connection that is being created
+
 	if (segment.flags & TCP_FLAG_ACKNOWLEDGE) {
 		_MarkEstablished();
 	} else {
@@ -2071,6 +2119,51 @@ TCPEndpoint::_SynchronizeSentReceive(tcp_segment_header &segment,
 		// we handled this flag now, it must not be set for further processing
 
 	return _Receive(segment, buffer) | IMMEDIATE_ACKNOWLEDGE;
+}
+
+
+/*!	Processes ECN state for a segment whose sequence number has been
+	accepted. ECE is a congestion signal only when carried by a valid ACK;
+	CE and CWR belong to the receive direction and are valid on any accepted
+	segment.
+*/
+void
+TCPEndpoint::_ProcessECN(tcp_segment_header& segment, net_buffer* buffer,
+	bool validAcknowledge)
+{
+	if ((fFlags & FLAG_ECN_NEGOTIATED) == 0)
+		return;
+
+	// the peer acknowledges our congestion response: stop echoing
+	if ((segment.flags & TCP_FLAG_CONGESTION_WINDOW_REDUCED) != 0)
+		fFlags &= ~FLAG_ECN_ECHO;
+
+	if ((buffer->buffer_flags & NET_BUFFER_CONGESTION_EXPERIENCED) != 0) {
+		// data we received was marked by a congested router: echo the
+		// indication back to the sender until it answers with CWR
+		fFlags |= FLAG_ECN_ECHO;
+	}
+
+	if (!validAcknowledge
+		|| (segment.flags & TCP_FLAG_CONGESTION_NOTIFICATION_ECHO) == 0
+		|| (fFlags & FLAG_RECOVERY) != 0
+		|| (fFlags & FLAG_ECN_CWR) != 0
+		|| fSendUnacknowledged < fEcnReactionSequence) {
+		return;
+	}
+
+	// the peer echoes congestion on data we sent: react like for a loss
+	// indication, but at most once per window of data -- the echo persists
+	// until our CWR, so the sequence and pending-CWR guards prevent one mark
+	// from halving the window repeatedly while no new data is available
+	uint32 flightSize = (fSendMax - fSendUnacknowledged).Number();
+	fSlowStartThreshold = max_c(flightSize / 2, 2 * fSendMaxSegmentSize);
+	if (fCongestionWindow > fSlowStartThreshold)
+		fCongestionWindow = fSlowStartThreshold;
+	fEcnReactionSequence = fSendMax;
+	fFlags |= FLAG_ECN_CWR;
+	TRACE("Receive(): ECN congestion echo, window reduced to %"
+		B_PRIu32, fCongestionWindow);
 }
 
 
@@ -2112,6 +2205,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			// this is a pure acknowledge segment - we're on the sending end
 			if (fSendUnacknowledged < segment.acknowledge
 				&& fSendMax >= segment.acknowledge) {
+				_ProcessECN(segment, buffer, true);
 				_Acknowledged(segment);
 				return DROP;
 			}
@@ -2121,6 +2215,7 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 			&& (fFlags & FLAG_NO_RECEIVE) == 0) {
 			fSendWl1 = segment.sequence;
 			fSendWl2 = segment.acknowledge;
+			_ProcessECN(segment, buffer, true);
 			if (_AddData(segment, buffer))
 				_NotifyReader();
 
@@ -2228,6 +2323,15 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 		// received a SYN within the data stream
 		return DROP | RESET;
 	}
+
+	const bool validAcknowledge
+		= (segment.flags & TCP_FLAG_ACKNOWLEDGE) != 0
+			&& segment.acknowledge >= fSendUnacknowledged
+			&& fSendMax >= segment.acknowledge;
+	// CE and CWR are receive-direction state and must be observed on every
+	// sequence-accepted segment, even when a reordered acknowledgement is
+	// stale. validAcknowledge only gates the ECE congestion reaction.
+	_ProcessECN(segment, buffer, validAcknowledge);
 
 	// TODO: Check this! Why do we advertize a window outside of what we should
 	// buffer?
@@ -2384,23 +2488,52 @@ TCPEndpoint::_Receive(tcp_segment_header& segment, net_buffer* buffer)
 					fSendNext = fSendMax;
 					sendFRTONewData = true;
 				} else if (frtoAction == FRTO_ACTION_SPURIOUS) {
-					// The timeout was spurious. Follow the RFC 4015 response:
-					// the window may cover what remains in flight after this
-					// acknowledgment plus the burst a connection is allowed to
-					// send into an unprobed network. RFC 5682 sets recover to
-					// SND.UNA here so that a later loss can enter fast retransmit.
-					uint32 bytesAcknowledged = segment.acknowledge
-						- fSendUnacknowledged.Number();
-					uint32 initialWindow
-						= initial_congestion_window(fSendMaxSegmentSize);
-					fCongestionWindow = flightSizeAfterAcknowledge
-						+ min_c(bytesAcknowledged, initialWindow);
-					fSlowStartThreshold = fFRTOPipePrevious;
-					fRecover = segment.acknowledge - 1;
-					fFlags &= ~FLAG_RTO_RECOVERY;
-					fSendNext = fSendMax;
-					spuriousRTO = true;
-					TRACE("Receive(): spurious retransmission timeout detected");
+					if ((segment.flags & TCP_FLAG_CONGESTION_NOTIFICATION_ECHO)
+							!= 0) {
+						// The loss was spurious, but the network is signalling
+						// congestion right now. _ProcessECN() already skipped
+						// this echo: the retransmission pushed
+						// fEcnReactionSequence ahead of SND.UNA. Restoring the
+						// window here would leave that congestion unanswered --
+						// the timeout backoff is kept instead, which is the one
+						// response per window RFC 3168 6.1.2 asks for.
+						fFlags &= ~FLAG_RTO_RECOVERY;
+						fSendNext = fSendMax;
+						spuriousRTO = true;
+						TRACE("Receive(): spurious RTO with congestion echo, "
+							"window stays reduced");
+					} else {
+						// The timeout was spurious. Follow the RFC 4015 response:
+						// the window may cover what remains in flight after this
+						// acknowledgment plus the burst a connection is allowed to
+						// send into an unprobed network. RFC 5682 sets recover to
+						// SND.UNA here so that a later loss can enter fast retransmit.
+						uint32 bytesAcknowledged = segment.acknowledge
+							- fSendUnacknowledged.Number();
+						uint32 initialWindow
+							= initial_congestion_window(fSendMaxSegmentSize);
+						fCongestionWindow = flightSizeAfterAcknowledge
+							+ min_c(bytesAcknowledged, initialWindow);
+						fSlowStartThreshold = fFRTOPipePrevious;
+						fRecover = segment.acknowledge - 1;
+						fFlags &= ~FLAG_RTO_RECOVERY;
+						fSendNext = fSendMax;
+						// the timeout's congestion response is undone, so its
+						// ECN bookkeeping is undone with it: echoes must again
+						// be judged against the pre-timeout sequence, not the
+						// stale post-retransmission one
+						fEcnReactionSequence = fFRTOEcnReactionPrevious;
+						// the CWR is restored with it: it is the signal for
+						// the very reduction this revert undoes, so keeping it
+						// would tell the peer we reduced when we did not, and
+						// it would stop echoing marks nobody answered
+						if (fFRTOEcnCwrPrevious)
+							fFlags |= FLAG_ECN_CWR;
+						else
+							fFlags &= ~FLAG_ECN_CWR;
+						spuriousRTO = true;
+						TRACE("Receive(): spurious retransmission timeout detected");
+					}
 				}
 			}
 
@@ -2761,10 +2894,17 @@ TCPEndpoint::_PrepareSendSegment()
 
 		case SYNCHRONIZE_SENT:
 			flags = TCP_FLAG_SYNCHRONIZE;
+			if ((fFlags & FLAG_ECN_ENABLED) != 0) {
+				// request an ECN-capable connection (RFC 3168 6.1.1)
+				flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO
+					| TCP_FLAG_CONGESTION_WINDOW_REDUCED;
+			}
 			break;
 
 		case SYNCHRONIZE_RECEIVED:
 			flags = TCP_FLAG_SYNCHRONIZE | TCP_FLAG_ACKNOWLEDGE;
+			if ((fFlags & FLAG_ECN_NEGOTIATED) != 0)
+				flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO;
 			break;
 
 		case ESTABLISHED:
@@ -2779,6 +2919,12 @@ TCPEndpoint::_PrepareSendSegment()
 		default:
 			break;
 	}
+
+	// echo congestion indications back to the sender until it acknowledges
+	// the reduction with CWR -- but never on a SYN, where the bit is part of
+	// the ECN negotiation instead of the echo
+	if ((fFlags & FLAG_ECN_ECHO) != 0 && (flags & TCP_FLAG_SYNCHRONIZE) == 0)
+		flags |= TCP_FLAG_CONGESTION_NOTIFICATION_ECHO;
 
 	tcp_segment_header segment(flags);
 
@@ -2860,6 +3006,19 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 
 	PROBE(buffer, sendWindow);
 
+	bool sendCongestionWindowReduced = false;
+	if ((fFlags & FLAG_ECN_NEGOTIATED) != 0 && buffer->size > 0 && !isRetransmit) {
+		// RFC 3168: only data packets are marked ECT(0), and retransmissions
+		// never are -- a forged congestion indication on a retransmission
+		// would be an attack vector with no robustness benefit
+		buffer->buffer_flags |= NET_BUFFER_MARK_ECT;
+		if ((fFlags & FLAG_ECN_CWR) != 0) {
+			// the first new data segment after the reduction carries CWR
+			segment.flags |= TCP_FLAG_CONGESTION_WINDOW_REDUCED;
+			sendCongestionWindowReduced = true;
+		}
+	}
+
 	status_t status = add_tcp_header(AddressModule(), segment, buffer);
 	if (status != B_OK) {
 		gBufferModule->free(buffer);
@@ -2880,6 +3039,9 @@ TCPEndpoint::_PrepareAndSend(tcp_segment_header& segment, net_buffer* buffer,
 		gBufferModule->free(buffer);
 		return status;
 	}
+
+	if (sendCongestionWindowReduced)
+		fFlags &= ~FLAG_ECN_CWR;
 
 	fSendNext += size;
 	if (fSendMax < fSendNext)
@@ -3282,7 +3444,7 @@ TCPEndpoint::_SendQueued(bool force)
 
 		length -= segmentLength;
 		segment.flags &= ~(TCP_FLAG_SYNCHRONIZE | TCP_FLAG_RESET
-			| TCP_FLAG_FINISH);
+			| TCP_FLAG_FINISH | TCP_FLAG_CONGESTION_WINDOW_REDUCED);
 
 		if (retransmit)
 			break;
@@ -3330,6 +3492,7 @@ TCPEndpoint::_PrepareSendPath(const sockaddr* peer)
 	fSendMax = fInitialSendSequence;
 	fSendUrgentOffset = fInitialSendSequence;
 	fRecover = fInitialSendSequence.Number();
+	fEcnReactionSequence = fInitialSendSequence;
 
 	// we are counting the SYN here
 	fSendQueue.SetInitialSequence(fSendNext + 1);
@@ -3481,6 +3644,8 @@ TCPEndpoint::_Retransmit()
 {
 	TRACE("Retransmit()");
 
+	bool firstSynAfterPolicy = false;
+
 	if ((fFlags & FLAG_POLICY_PENDING) != 0) {
 		if (fState != SYNCHRONIZE_SENT) {
 			// a simultaneous open got here first: nothing to hold back
@@ -3507,6 +3672,7 @@ TCPEndpoint::_Retransmit()
 					// Allowed: the SYN goes out now, as a first one.
 					fFlags &= ~FLAG_POLICY_PENDING;
 					fRetransmitInitialCount = 0;
+					firstSynAfterPolicy = true;
 					break;
 			}
 		}
@@ -3534,12 +3700,19 @@ TCPEndpoint::_Retransmit()
 				uint32 flightSize
 					= (fSendMax - fSendUnacknowledged).Number();
 				fFRTOPipePrevious = max_c(flightSize, fSlowStartThreshold);
+				fFRTOEcnReactionPrevious = fEcnReactionSequence;
+				fFRTOEcnCwrPrevious = (fFlags & FLAG_ECN_CWR) != 0;
 			}
 			fFRTOState = FRTO_FIRST_ACK;
 		} else
 			fFRTOState = FRTO_NONE;
 
 		_ResetSlowStart();
+		fEcnReactionSequence = fSendMax;
+		fFlags |= FLAG_ECN_CWR;
+			// as in fast retransmit: the timeout backoff answers whatever
+			// congestion the peer is echoing, so it is owed the CWR that
+			// ends the echo (RFC 3168 6.1.2)
 		fDuplicateAcknowledgeCount = 0;
 		// Do exponential back off of the retransmit timeout
 		fRetransmitTimeout *= 2;
@@ -3586,6 +3759,14 @@ TCPEndpoint::_Retransmit()
 
 	fSendNext = fSendUnacknowledged;
 	if (fState == SYNCHRONIZE_SENT) {
+		if (!firstSynAfterPolicy)
+			fFlags &= ~FLAG_ECN_ENABLED;
+			// the only first transmission that passes through this path is
+			// one a pending connection policy held back; it must keep
+			// offering ECN. Everything else here is a retransmission: the
+			// first SYN stayed unanswered, possibly because a middlebox
+			// cannot cope with the ECN-setup flags -- the retry goes out
+			// without
 		if (_SendAcknowledge() == B_OK)
 			fRetransmitInitialCount++;
 		gStackModule->set_timer(&fRetransmitTimer, fRetransmitTimeout);
