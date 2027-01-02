@@ -2901,6 +2901,13 @@ BView::SetViewUIColor(color_which which, float tint)
 		&& fState->which_view_color_tint == tint)
 		return;
 
+	// Constructors set both colors to the same UI color. Whoever then changes
+	// only the view color, before the view is attached, means both.
+	const bool lowFollows = !fAttached && which != B_NO_COLOR
+		&& fState->which_view_color != B_NO_COLOR
+		&& fState->which_low_color == fState->which_view_color
+		&& fState->which_low_color_tint == fState->which_view_color_tint;
+
 	if (fOwner != NULL) {
 		_CheckLockAndSwitchCurrent();
 
@@ -2925,7 +2932,7 @@ BView::SetViewUIColor(color_which which, float tint)
 		fState->archiving_flags &= ~B_VIEW_WHICH_VIEW_COLOR_BIT;
 	}
 
-	if (!fState->IsValid(B_VIEW_WHICH_LOW_COLOR_BIT))
+	if (lowFollows || !fState->IsValid(B_VIEW_WHICH_LOW_COLOR_BIT))
 		SetLowUIColor(which, tint);
 }
 
@@ -6721,6 +6728,12 @@ BView::_Attach()
 		fState->valid_flags &= ~(B_VIEW_WHICH_VIEW_COLOR_BIT
 			| B_VIEW_WHICH_LOW_COLOR_BIT | B_VIEW_WHICH_HIGH_COLOR_BIT);
 
+		// before the view color, which is also used for a low color that is
+		// not a UI color
+		if (fState->which_low_color != B_NO_COLOR)
+			SetLowUIColor(fState->which_low_color,
+				fState->which_low_color_tint);
+
 		if (fState->which_view_color != B_NO_COLOR)
 			SetViewUIColor(fState->which_view_color,
 				fState->which_view_color_tint);
@@ -6729,17 +6742,13 @@ BView::_Attach()
 			SetHighUIColor(fState->which_high_color,
 				fState->which_high_color_tint);
 
-		if (fState->which_low_color != B_NO_COLOR)
-			SetLowUIColor(fState->which_low_color,
-				fState->which_low_color_tint);
-
 		// The system fonts may have changed since this view was last attached.
 		_UpdateSystemFont();
 	}
 
-	AttachedToWindow();
-
 	fAttached = true;
+
+	AttachedToWindow();
 
 	// after giving the view a chance to do this itself,
 	// check for the B_PULSE_NEEDED flag and make sure the
