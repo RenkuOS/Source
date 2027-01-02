@@ -86,6 +86,7 @@ enum {
 	B_ACCELERANT_FLUSH_REGION = 0x10000000,	/* optional */
 	B_ACCELERANT_SET_DAMAGE_REPORTING,		/* optional */
 	B_ACCELERANT_GET_PRESENT_FEEDBACK = 0x10000002,	/* optional */
+	B_ACCELERANT_HOTPLUG_SEMAPHORE = 0x10000100,	/* optional */
 	B_ACCELERANT_SUSPEND = 0x10000200,		/* optional */
 	B_ACCELERANT_RESUME,					/* optional */
 	B_ACCELERANT_SET_INTERNAL_PANEL_POWER = 0x10000202,	/* optional */
@@ -332,6 +333,7 @@ typedef bool (*update_connected_displays)(bool* internalPanelOn);
 	   (its touch screen is ignored when it does not). */
 
 typedef sem_id (*accelerant_retrace_semaphore)(void);
+typedef sem_id (*accelerant_hotplug_semaphore)(void);
 
 typedef void (*accelerant_flush_region)(const fill_rect_params* rects,
 	uint32 count);

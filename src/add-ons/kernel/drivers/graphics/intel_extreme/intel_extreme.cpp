@@ -24,6 +24,7 @@
 #include <vesa_info.h>
 
 #include "driver.h"
+#include "haswell_hpd.h"
 #include "power.h"
 #include "utility.h"
 
@@ -77,6 +78,53 @@ release_vblank_sem(intel_info &info)
 		&& count < 0) {
 		release_sem_etc(info.vblank_sem, -count,
 			B_DO_NOT_RESCHEDULE);
+		return B_INVOKE_SCHEDULER;
+	}
+
+	return B_HANDLED_INTERRUPT;
+}
+
+
+static bool
+intel_haswell_hpd_supported(const intel_info& info)
+{
+	return info.device_type.InGroup(INTEL_GROUP_HAS)
+		&& info.pch_info == INTEL_PCH_LPT;
+}
+
+
+static uint32
+hsw_hpd_read32(void* ctx, uint32 reg)
+{
+	return read32(*(intel_info*)ctx, reg);
+}
+
+
+static void
+hsw_hpd_write32(void* ctx, uint32 reg, uint32 value)
+{
+	write32(*(intel_info*)ctx, reg, value);
+}
+
+
+static void
+init_hsw_hpd_ops(intel_info& info, hsw_hpd_reg_ops& ops)
+{
+	ops.read32 = hsw_hpd_read32;
+	ops.write32 = hsw_hpd_write32;
+	ops.ctx = &info;
+}
+
+
+static int32
+release_hotplug_sem(intel_info& info)
+{
+	if (info.hpd_sem < B_OK)
+		return B_HANDLED_INTERRUPT;
+
+	int32 count;
+	if (get_sem_count(info.hpd_sem, &count) == B_OK && count < 1) {
+		release_sem_etc(info.hpd_sem, 1, B_DO_NOT_RESCHEDULE);
 		return B_INVOKE_SCHEDULER;
 	}
 
@@ -271,22 +319,25 @@ intel_enable_interrupts(intel_info& info, pipes which, bool enable)
 		finalMask |= pipeAMask;
 	if (which.HasPipe(INTEL_PIPE_B))
 		finalMask |= pipeBMask;
+	if (enable && intel_haswell_hpd_supported(info) && info.hpd_sem >= B_OK)
+		finalMask |= HSW_DE_PCH_EVENT_BIT;
 
 	const uint32 value = enable ? finalMask : 0;
 
 	// Clear all the interrupts
 	write32(info, find_reg(info, INTEL_INTERRUPT_IDENTITY), ~0);
 
-	// enable interrupts - we only want VBLANK interrupts
+	// enable interrupts
 	write32(info, find_reg(info, INTEL_INTERRUPT_ENABLED), value);
 	write32(info, find_reg(info, INTEL_INTERRUPT_MASK), ~value);
 }
 
 
 static bool
-intel_check_interrupt(intel_info& info, pipes& which)
+intel_check_interrupt(intel_info& info, pipes& which, bool& southPending)
 {
 	which.ClearPipe(INTEL_PIPE_ANY);
+	southPending = false;
 	const uint32 pipeAMask = intel_get_interrupt_mask(info, INTEL_PIPE_A, false);
 	const uint32 pipeBMask = intel_get_interrupt_mask(info, INTEL_PIPE_B, false);
 	const uint32 regIdentity = find_reg(info, INTEL_INTERRUPT_IDENTITY);
@@ -295,7 +346,11 @@ intel_check_interrupt(intel_info& info, pipes& which)
 		which.SetPipe(INTEL_PIPE_A);
 	if ((interrupt & pipeBMask) != 0)
 		which.SetPipe(INTEL_PIPE_B);
-	return which.HasPipe(INTEL_PIPE_ANY);
+	if (intel_haswell_hpd_supported(info)
+		&& (interrupt & HSW_DE_PCH_EVENT_BIT) != 0) {
+		southPending = true;
+	}
+	return which.HasPipe(INTEL_PIPE_ANY) || southPending;
 }
 
 
@@ -329,8 +384,12 @@ intel_clear_pipe_interrupt(intel_info& info, pipe_index pipe)
 
 	const uint32 regIdentity = find_reg(info, INTEL_INTERRUPT_IDENTITY);
 	const uint32 bit = intel_get_interrupt_mask(info, pipe, false);
-	const uint32 identity = read32(info, regIdentity);
-	write32(info, regIdentity, identity | bit);
+	if (info.pch_info != INTEL_PCH_NONE) {
+		write32(info, regIdentity, bit);
+	} else {
+		const uint32 identity = read32(info, regIdentity);
+		write32(info, regIdentity, identity | bit);
+	}
 }
 
 
@@ -387,24 +446,36 @@ intel_interrupt_handler(void* data)
 	intel_info &info = *(intel_info*)data;
 
 	pipes which;
-	bool shouldHandle = intel_check_interrupt(info, which);
+	bool southPending = false;
+	bool shouldHandle = intel_check_interrupt(info, which, southPending);
 
 	if (!shouldHandle)
 		return B_UNHANDLED_INTERRUPT;
 
 	int32 handled = B_HANDLED_INTERRUPT;
 
-	while (shouldHandle) {
+	for (uint32 iter = 0; shouldHandle && iter < 8; iter++) {
 		if (which.HasPipe(INTEL_PIPE_A)) {
-			handled = release_vblank_sem(info);
+			if (release_vblank_sem(info) == B_INVOKE_SCHEDULER)
+				handled = B_INVOKE_SCHEDULER;
 
 			intel_clear_pipe_interrupt(info, INTEL_PIPE_A);
 		}
 
 		if (which.HasPipe(INTEL_PIPE_B)) {
-			handled = release_vblank_sem(info);
+			if (release_vblank_sem(info) == B_INVOKE_SCHEDULER)
+				handled = B_INVOKE_SCHEDULER;
 
 			intel_clear_pipe_interrupt(info, INTEL_PIPE_B);
+		}
+
+		if (southPending) {
+			hsw_hpd_reg_ops hpdOps;
+			init_hsw_hpd_ops(info, hpdOps);
+			if (hsw_hpd_irq_handle(&hpdOps)
+				&& release_hotplug_sem(info) == B_INVOKE_SCHEDULER) {
+				handled = B_INVOKE_SCHEDULER;
+			}
 		}
 
 #if 0
@@ -416,7 +487,7 @@ intel_interrupt_handler(void* data)
 		}
 #endif
 
-		shouldHandle = intel_check_interrupt(info, which);
+		shouldHandle = intel_check_interrupt(info, which, southPending);
 	}
 
 	return handled;
@@ -426,6 +497,9 @@ intel_interrupt_handler(void* data)
 static void
 init_interrupt_handler(intel_info &info)
 {
+	info.hpd_sem = -1;
+	info.shared_info->hotplug_sem = -1;
+
 	info.vblank_sem = create_sem(0, "intel extreme vblank");
 	info.shared_info->vblank_sem = info.vblank_sem;
 	if (info.vblank_sem < B_OK)
@@ -547,11 +621,29 @@ init_interrupt_handler(intel_info &info)
 				}
 			}
 		} else {
+			if (intel_haswell_hpd_supported(info)) {
+				info.hpd_sem = create_sem(0, "intel extreme hotplug");
+				if (info.hpd_sem >= B_OK
+					&& set_sem_owner(info.hpd_sem, threadInfo.team) == B_OK) {
+					info.shared_info->hotplug_sem = info.hpd_sem;
+				} else if (info.hpd_sem >= B_OK) {
+					delete_sem(info.hpd_sem);
+					info.hpd_sem = -1;
+				}
+			}
+
 			status = install_io_interrupt_handler(info.irq,
 				&intel_interrupt_handler, (void*)&info, 0);
 			if (status == B_OK) {
 				g35_clear_interrupt_status(info, INTEL_PIPE_A);
 				g35_clear_interrupt_status(info, INTEL_PIPE_B);
+
+				if (intel_haswell_hpd_supported(info)
+					&& info.hpd_sem >= B_OK) {
+					hsw_hpd_reg_ops hpdOps;
+					init_hsw_hpd_ops(info, hpdOps);
+					hsw_hpd_irq_enable(&hpdOps);
+				}
 
 				pipes which;
 				which.SetPipe(INTEL_PIPE_A);
@@ -575,6 +667,11 @@ init_interrupt_handler(intel_info &info)
 		delete_sem(info.vblank_sem);
 		info.vblank_sem = B_ERROR;
 		info.shared_info->vblank_sem = B_ERROR;
+		if (info.hpd_sem >= B_OK) {
+			delete_sem(info.hpd_sem);
+			info.hpd_sem = -1;
+			info.shared_info->hotplug_sem = -1;
+		}
 	}
 }
 
@@ -1019,9 +1116,20 @@ intel_extreme_uninit(intel_info &info)
 				handler = &gen11_interrupt_handler;
 			remove_io_interrupt_handler(info.irq, handler, &info);
 		} else {
+			if (intel_haswell_hpd_supported(info)) {
+				hsw_hpd_reg_ops hpdOps;
+				init_hsw_hpd_ops(info, hpdOps);
+				hsw_hpd_irq_disable(&hpdOps);
+			}
 			write32(info, find_reg(info, INTEL_INTERRUPT_ENABLED), 0);
 			write32(info, find_reg(info, INTEL_INTERRUPT_MASK), ~0);
 			remove_io_interrupt_handler(info.irq, intel_interrupt_handler, &info);
+		}
+
+		if (info.hpd_sem >= B_OK) {
+			delete_sem(info.hpd_sem);
+			info.hpd_sem = -1;
+			info.shared_info->hotplug_sem = -1;
 		}
 
 		if (info.use_msi) {

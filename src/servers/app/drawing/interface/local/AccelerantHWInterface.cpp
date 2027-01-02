@@ -188,6 +188,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fKDLDepth(32),
 
 	fRetraceSemaphore(-1),
+	fHotplugSemaphore(-1),
+	fHotplugThread(-1),
+	fStopHotplugWatcher(0),
 
 	fRectParams(new (nothrow) fill_rect_params[kDefaultParamsCount]),
 	fRectParamsCount(kDefaultParamsCount),
@@ -208,6 +211,8 @@ AccelerantHWInterface::AccelerantHWInterface()
 
 AccelerantHWInterface::~AccelerantHWInterface()
 {
+	_StopHotplugWatcher();
+
 	delete[] fRectParams;
 	delete[] fBlitParams;
 
@@ -564,6 +569,8 @@ AccelerantHWInterface::Shutdown()
 		fDisplayThread = -1;
 	}
 
+	_StopHotplugWatcher();
+
 	if (fAccelerantHook != NULL) {
 		fAccGetLayerCapabilities = NULL;
 		fAccValidateLayerBuffer = NULL;
@@ -656,6 +663,14 @@ AccelerantHWInterface::_SetFallbackMode(display_mode& newMode) const
 	// supported modes - if that fails, we just take one
 
 	if (_FindBestMode(newMode, 0, newMode) == B_OK
+		&& fAccSetDisplayMode(&newMode) == B_OK) {
+		return B_OK;
+	}
+
+	// Try the driver's preferred display mode before falling back to
+	// the first mode in the list (which may be a low legacy resolution).
+	if (fAccGetPreferredDisplayMode != NULL
+		&& fAccGetPreferredDisplayMode(&newMode) == B_OK
 		&& fAccSetDisplayMode(&newMode) == B_OK) {
 		return B_OK;
 	}
@@ -771,6 +786,7 @@ AccelerantHWInterface::SetMode(const display_mode& mode)
 
 	fDisplayMode = newMode;
 	fInitialModeSwitch = false;
+	_StartHotplugWatcher();
 
 	// update frontbuffer
 	fFrontBuffer->SetDisplayMode(fDisplayMode);
@@ -1289,6 +1305,93 @@ AccelerantHWInterface::WaitForRetrace(bigtime_t timeout)
 		return sem;
 
 	return acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, timeout);
+}
+
+
+void
+AccelerantHWInterface::_StartHotplugWatcher()
+{
+	if (fHotplugThread >= 0 || fDisplayThread >= 0 || fAccelerantHook == NULL)
+		return;
+
+	accelerant_hotplug_semaphore hotplugHook
+		= (accelerant_hotplug_semaphore)fAccelerantHook(
+			B_ACCELERANT_HOTPLUG_SEMAPHORE, NULL);
+	if (hotplugHook == NULL)
+		return;
+
+	fHotplugSemaphore = hotplugHook();
+	if (fHotplugSemaphore < 0)
+		return;
+
+	atomic_set(&fStopHotplugWatcher, 0);
+	fHotplugThread = spawn_thread(_HotplugWatcherEntry,
+		"display hotplug watcher", B_NORMAL_PRIORITY, this);
+	if (fHotplugThread < 0 || resume_thread(fHotplugThread) != B_OK) {
+		if (fHotplugThread >= 0) {
+			kill_thread(fHotplugThread);
+			fHotplugThread = -1;
+		}
+		fHotplugSemaphore = -1;
+	}
+}
+
+
+void
+AccelerantHWInterface::_StopHotplugWatcher()
+{
+	if (fHotplugThread < 0)
+		return;
+
+	atomic_set(&fStopHotplugWatcher, 1);
+	if (fHotplugSemaphore >= 0)
+		release_sem(fHotplugSemaphore);
+
+	status_t exitValue;
+	wait_for_thread(fHotplugThread, &exitValue);
+	fHotplugThread = -1;
+	fHotplugSemaphore = -1;
+}
+
+
+/*static*/ status_t
+AccelerantHWInterface::_HotplugWatcherEntry(void* data)
+{
+	return static_cast<AccelerantHWInterface*>(data)->_HotplugWatcher();
+}
+
+
+status_t
+AccelerantHWInterface::_HotplugWatcher()
+{
+	// Drain any edge latched during boot before the initial mode was set.
+	while (acquire_sem_etc(fHotplugSemaphore, 1, B_RELATIVE_TIMEOUT, 0) == B_OK)
+		;
+
+	while (atomic_get(&fStopHotplugWatcher) == 0) {
+		status_t status = acquire_sem(fHotplugSemaphore);
+		if (status == B_INTERRUPTED)
+			continue;
+		if (status != B_OK || atomic_get(&fStopHotplugWatcher) != 0)
+			break;
+
+		// Debounce mechanical HPD bounce and allow monitor EDID to stabilize.
+		snooze(150000);
+		if (atomic_get(&fStopHotplugWatcher) != 0)
+			break;
+
+		while (acquire_sem_etc(fHotplugSemaphore, 1, B_RELATIVE_TIMEOUT, 0)
+				== B_OK) {
+		}
+
+		{
+			AutoWriteLocker _(this);
+			fModeSetPending = true;
+		}
+		_NotifyDisplaysChanged();
+	}
+
+	return B_OK;
 }
 
 
