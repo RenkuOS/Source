@@ -378,6 +378,8 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 	if (utils_inode_get_name(ni, path, sizeof(path)) == 0)
 		return B_NO_MEMORY;
 	node->name = strdup(strrchr(path, '/') + 1);
+	if (node->name == NULL)
+		return B_NO_MEMORY;
 
 	if (publish) {
 		status_t status = publish_vnode(_volume, node->inode, node, &gNtfsVnodeOps, node->mode, 0);
@@ -387,8 +389,15 @@ fs_init_vnode(fs_volume* _volume, ino_t parent, ino_t nid, vnode** _vnode, bool 
 
 	if ((node->mode & S_IFDIR) == 0) {
 		node->file_cache = file_cache_create(_volume->id, nid, node->size);
-		if (node->file_cache == NULL)
-			return B_NO_INIT;
+		if (node->file_cache == NULL) {
+			if (publish) {
+				// The VFS knows the node already, so it has to free it.
+				vnodeDeleter.Detach();
+				remove_vnode(_volume, nid);
+				put_vnode(_volume, nid);
+			}
+			return B_NO_MEMORY;
+		}
 	}
 
 	vnodeDeleter.Detach();
@@ -680,10 +689,6 @@ fs_lookup(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		*_vnodeID = inode;
 	}
 
-	result = entry_cache_add(_volume->id, directory->inode, name, *_vnodeID);
-	if (result != B_OK)
-		return result;
-
 	vnode* node = NULL;
 	result = get_vnode(_volume, *_vnodeID, (void**)&node);
 	if (result != B_OK)
@@ -691,6 +696,10 @@ fs_lookup(fs_volume* _volume, fs_vnode* _directory, const char* name,
 
 	if (node->parent_inode == (u64)-1)
 		node->parent_inode = directory->inode;
+
+	// Only now that the parent is set: who finds the entry in the cache doesn't
+	// come through here. (Without memory for it, the next lookup does again.)
+	entry_cache_add(_volume->id, directory->inode, name, *_vnodeID);
 
 	TRACE("fs_lookup: ID %" B_PRIdINO "\n", *_vnodeID);
 	return B_OK;
@@ -864,8 +873,14 @@ fs_generic_create(fs_volume* _volume, vnode* directory, const char* name, int mo
 
 	vnode* node;
 	status_t status = fs_init_vnode(_volume, directory->inode, inode, &node, true);
-	if (status != B_OK)
+	if (status != B_OK) {
+		// The caller gets an error, so do not leave the new file on the disk.
+		if (ntfs_fuse_rm(&volume->lowntfs, directory->inode, name,
+				(RM_TYPES)(RM_ANY | RM_NO_CHECK_OPEN)) != 0) {
+			ERROR("create: could not remove \"%s\" again\n", name);
+		}
 		return status;
+	}
 
 	entry_cache_add(_volume->id, directory->inode, name, inode);
 	notify_entry_created(_volume->id, directory->inode, name, inode);
@@ -895,14 +910,15 @@ fs_create(fs_volume* _volume, fs_vnode* _directory, const char* name,
 		return B_UNSUPPORTED;
 #endif
 
-	status = fs_generic_create(_volume, directory, name, S_IFREG | (mode & 07777), _vnodeID);
-	if (status != B_OK)
-		return status;
-
 	file_cookie* cookie = new file_cookie;
 	if (cookie == NULL)
 		return B_NO_MEMORY;
 	ObjectDeleter<file_cookie> cookieDeleter(cookie);
+
+	status = fs_generic_create(_volume, directory, name,
+		S_IFREG | (mode & 07777), _vnodeID);
+	if (status != B_OK)
+		return status;
 
 	cookie->open_mode = openMode;
 
@@ -1218,6 +1234,12 @@ rename_locked(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 		}
 	}
 
+	// Once the entry was renamed on disk, there is no way back.
+	char* name = strdup(newName);
+	if (name == NULL)
+		return B_NO_MEMORY;
+	MemoryDeleter nameDeleter(name);
+
 	// Get the vnode before anything is changed: if it is busy, the rename is
 	// tried again, see wait_for_busy_vnode().
 	vnode* node;
@@ -1236,7 +1258,8 @@ rename_locked(fs_volume* _volume, fs_vnode* _oldDir, const char* oldName,
 	}
 
 	free(node->name);
-	node->name = strdup(newName);
+	node->name = name;
+	nameDeleter.Detach();
 	node->parent_inode = new_directory->inode;
 
 	if ((node->mode & S_IFDIR) != 0)
