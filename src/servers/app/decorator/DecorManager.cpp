@@ -62,15 +62,49 @@ user_add_ons_disabled()
 
 //!	Whether \a path is in the system's add-ons folder.
 static bool
+is_under_directory(const char* path, const char* directory)
+{
+	if (path == NULL || directory == NULL)
+		return false;
+
+	const size_t length = strlen(directory);
+	return strncmp(path, directory, length) == 0 && path[length] == '/';
+}
+
+
+static bool
 is_system_add_on(const char* path)
 {
 	BPath systemPath;
 	if (find_directory(B_SYSTEM_ADDONS_DIRECTORY, &systemPath) != B_OK)
 		return false;
 
-	const size_t length = strlen(systemPath.Path());
-	return strncmp(path, systemPath.Path(), length) == 0
-		&& path[length] == '/';
+	return is_under_directory(path, systemPath.Path());
+}
+
+
+static bool
+is_allowed_decorator_path(const char* path)
+{
+	static const directory_which kDecoratorRoots[] = {
+		B_SYSTEM_ADDONS_DIRECTORY,
+		B_SYSTEM_NONPACKAGED_ADDONS_DIRECTORY,
+		B_USER_ADDONS_DIRECTORY,
+		B_USER_NONPACKAGED_ADDONS_DIRECTORY,
+	};
+
+	for (size_t i = 0;
+			i < sizeof(kDecoratorRoots) / sizeof(kDecoratorRoots[0]); i++) {
+		BPath dirPath;
+		if (find_directory(kDecoratorRoots[i], &dirPath) != B_OK)
+			continue;
+		if (dirPath.Append("decorators") != B_OK)
+			continue;
+		if (is_under_directory(path, dirPath.Path()))
+			return true;
+	}
+
+	return false;
 }
 
 
@@ -370,6 +404,14 @@ DecorManager::_LoadDecor(BString _path, status_t& error )
 	}
 
 	BPath path(&entry);
+	if (path.InitCheck() != B_OK || !is_allowed_decorator_path(path.Path())) {
+		syslog(LOG_WARNING, "app_server: rejecting decorator outside "
+			"decorators add-on directory: \"%s\"\n",
+			path.InitCheck() == B_OK ? path.Path() : _path.String());
+		error = B_NOT_ALLOWED;
+		return NULL;
+	}
+
 	if (user_add_ons_disabled() && !is_system_add_on(path.Path())) {
 		// a decorator can keep app_server from starting
 		syslog(LOG_NOTICE, "app_server: safe mode: not loading decorator "
