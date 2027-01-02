@@ -20,6 +20,7 @@ disagree, the documents win.
 | `skills/renkuos-pr-review/` | For reviewers: reviews one pull request by number against the governance documents, which it fetches on every run. Read-only; it drafts a comment for a human to check and post. See its `README.md`. |
 | `agents/renkuos-code-reviewer.md` | A read-only reviewer subagent for a diff, branch, or commit range, for tools that support subagents. |
 | `skills/cpp-tdd/` | Test-first workflow for C/C++ changes with the tree's test harnesses. |
+| `skills/renku-pr-submit/` | End-to-end PR submission workflow: runs `strict-code-reviewer` and `security-reviewer`, fixes findings upfront, verifies builds/tests/`pr-preflight.sh`, and uploads the PR to `RenkuOS/Source`. |
 | `rules/` | Two short always-on rules: a preference for test-first work with hypothesis-driven debugging, and DRY/KISS/SOLID. |
 
 ## Using them
