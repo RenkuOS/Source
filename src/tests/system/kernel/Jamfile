@@ -7,6 +7,7 @@ SimpleTest advisory_locking_test : advisory_locking_test.cpp ;
 
 SimpleTest exec_coherency_test : exec_coherency_test.cpp ;
 SimpleTest icache_synced_test : icache_synced_test.cpp ;
+SimpleTest usb_keyboard_report_test : usb_keyboard_report_test.cpp ;
 SimpleTest profiler_detach_test : profiler_detach_test.cpp ;
 # the test checks the callers recorded through the frame pointer chain
 ObjectC++Flags profiler_stack_trace_test.cpp : -fno-omit-frame-pointer ;
