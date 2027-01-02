@@ -6587,7 +6587,9 @@ BView::_CreateSelf()
 
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
-		child->_CreateSelf();
+		// it has no owner yet, or no longer, while it is added or removed
+		if (child->fOwner != NULL)
+			child->_CreateSelf();
 	}
 
 	fOwner->fLink->Flush();
