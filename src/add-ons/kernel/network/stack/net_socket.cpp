@@ -10,6 +10,8 @@
 #include "device_interfaces.h"
 #include "stack_private.h"
 
+#include <netinet/in.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -1757,6 +1759,145 @@ int
 socket_shutdown(net_socket* socket, int direction)
 {
 	return socket->first_info->shutdown(socket->first_protocol, direction);
+}
+
+
+static bool
+is_tcp_socket(const net_socket* socket)
+{
+	return (socket->family == AF_INET || socket->family == AF_INET6)
+		&& socket->type == SOCK_STREAM
+		&& (socket->protocol == 0 || socket->protocol == IPPROTO_TCP);
+}
+
+
+static bool
+is_tcp_shutdown_candidate(const net_socket_private* socket)
+{
+	return is_tcp_socket(socket)
+		&& (socket->is_connected || socket->child_count > 0);
+}
+
+
+static void
+snapshot_tcp_sockets(SocketList& list, net_socket_private** stackBuffer,
+	size_t stackCapacity, net_socket_private*** _sockets, size_t* _count,
+	bool* _heapAllocated)
+{
+	size_t total = 0;
+	SocketList::Iterator countIterator = list.GetIterator();
+	while (net_socket_private* socket = countIterator.Next()) {
+		if (is_tcp_shutdown_candidate(socket))
+			total++;
+	}
+
+	if (total == 0) {
+		*_sockets = NULL;
+		*_count = 0;
+		*_heapAllocated = false;
+		return;
+	}
+
+	// Cap dynamic snapshots at 4096 sockets and fall back to the 16-entry
+	// stack batch under OOM so shutdown teardown never exhausts kernel heap.
+	const size_t kMaxSnapshotSockets = 4096;
+	if (total > kMaxSnapshotSockets)
+		total = kMaxSnapshotSockets;
+
+	net_socket_private** sockets = stackBuffer;
+	size_t capacity = stackCapacity;
+	bool heapAllocated = false;
+
+	if (total > stackCapacity) {
+		net_socket_private** allocated = (net_socket_private**)malloc(
+			total * sizeof(net_socket_private*));
+		if (allocated != NULL) {
+			sockets = allocated;
+			capacity = total;
+			heapAllocated = true;
+		}
+	}
+
+	size_t count = 0;
+	SocketList::Iterator iterator = list.GetIterator();
+	while (net_socket_private* socket = iterator.Next()) {
+		if (count == capacity)
+			break;
+		if (!is_tcp_shutdown_candidate(socket))
+			continue;
+		if (socket_acquire(socket))
+			sockets[count++] = socket;
+	}
+
+	*_sockets = sockets;
+	*_count = count;
+	*_heapAllocated = heapAllocated;
+}
+
+
+static bool
+shutdown_tcp_socket(net_socket_private* socket)
+{
+	if (socket->first_info == NULL || socket->first_protocol == NULL
+		|| socket->first_info->shutdown == NULL) {
+		return false;
+	}
+
+	socket->first_info->shutdown(socket->first_protocol, SHUT_RDWR);
+	return true;
+}
+
+
+size_t
+socket_shutdown_tcp_connections()
+{
+	const size_t kStackBatchSize = 16;
+	net_socket_private* stackBatch[kStackBatchSize];
+	net_socket_private** sockets = NULL;
+	size_t count = 0;
+	bool heapAllocated = false;
+
+	// Snapshot references under sSocketLock and invoke protocol shutdown()
+	// outside the lock to preserve the lock order
+	// (TCPEndpoint::fLock -> parent->lock -> sSocketLock).
+	{
+		MutexLocker locker(sSocketLock);
+		snapshot_tcp_sockets(sSocketList, stackBatch, kStackBatchSize,
+			&sockets, &count, &heapAllocated);
+	}
+
+	size_t closedCount = 0;
+	for (size_t i = 0; i < count; i++) {
+		net_socket_private* socket = sockets[i];
+
+		if (socket->is_connected && shutdown_tcp_socket(socket))
+			closedCount++;
+
+		net_socket_private* childStackBatch[kStackBatchSize];
+		net_socket_private** children = NULL;
+		size_t childCount = 0;
+		bool childHeapAllocated = false;
+		{
+			MutexLocker parentLocker(socket->lock);
+			snapshot_tcp_sockets(socket->connected_children, childStackBatch,
+				kStackBatchSize, &children, &childCount, &childHeapAllocated);
+		}
+
+		for (size_t j = 0; j < childCount; j++) {
+			if (shutdown_tcp_socket(children[j]))
+				closedCount++;
+			socket_release(children[j]);
+		}
+		if (childHeapAllocated)
+			free(children);
+
+		socket_release(socket);
+	}
+
+	if (heapAllocated)
+		free(sockets);
+
+	return closedCount;
 }
 
 

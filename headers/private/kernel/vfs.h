@@ -264,6 +264,7 @@ status_t	_user_preallocate(int fd, off_t offset, off_t length);
 status_t	_user_close_range(u_int minFd, u_int maxFd, int flags);
 
 /* socket user prototypes (implementation in socket.cpp) */
+size_t		socket_shutdown_connections(void);
 int			_user_socket(int family, int type, int protocol);
 status_t	_user_bind(int socket, const struct sockaddr *address,
 				socklen_t addressLength);
