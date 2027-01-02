@@ -428,6 +428,34 @@ wait_for_objects_sync::Notify(select_info* info, uint16 events)
 }
 
 
+/*!	Waits for the first event of a select() or poll().
+	\a timeout is absolute, 0 means not to wait at all, and a negative one to
+	wait forever.
+*/
+static status_t
+wait_for_first_event(wait_for_objects_sync* sync, bigtime_t timeout)
+{
+	if (timeout < 0)
+		return acquire_sem_etc(sync->sem, 1, B_CAN_INTERRUPT, 0);
+	if (timeout > 0) {
+		return acquire_sem_etc(sync->sem, 1,
+			B_CAN_INTERRUPT | B_ABSOLUTE_TIMEOUT, timeout);
+	}
+
+	// An absolute timeout that is over already would still set up a timer, and
+	// put the thread to sleep until it fires.
+	status_t status = acquire_sem_etc(sync->sem, 1, B_RELATIVE_TIMEOUT, 0);
+	if (status != B_WOULD_BLOCK)
+		return status;
+
+	// A pending signal interrupts the call, even though it doesn't wait.
+	Thread* thread = thread_get_current_thread();
+	InterruptsSpinLocker schedulerLocker(thread->scheduler_lock);
+	return thread_is_interrupted(thread, B_CAN_INTERRUPT)
+		? B_INTERRUPTED : B_WOULD_BLOCK;
+}
+
+
 static int
 common_select(int numFDs, fd_set *readSet, fd_set *writeSet, fd_set *errorSet,
 	bigtime_t timeout, const sigset_t *sigMask, bool kernel)
@@ -492,8 +520,7 @@ common_select(int numFDs, fd_set *readSet, fd_set *writeSet, fd_set *errorSet,
 	}
 
 	// wait for something to happen
-	status = acquire_sem_etc(sync->sem, 1,
-		B_CAN_INTERRUPT | (timeout >= 0 ? B_ABSOLUTE_TIMEOUT : 0), timeout);
+	status = wait_for_first_event(sync, timeout);
 
 	// restore the old signal mask
 	if (sigMask != NULL && kernel)
@@ -604,10 +631,8 @@ common_poll(struct pollfd *fds, nfds_t numFDs, bigtime_t timeout,
 		}
 	}
 
-	if (!invalid) {
-		status = acquire_sem_etc(sync->sem, 1,
-			B_CAN_INTERRUPT | (timeout >= 0 ? B_ABSOLUTE_TIMEOUT : 0), timeout);
-	}
+	if (!invalid)
+		status = wait_for_first_event(sync, timeout);
 
 	// restore the old signal mask
 	if (sigMask != NULL && kernel)
@@ -904,7 +929,7 @@ ssize_t
 _kern_select(int numFDs, fd_set *readSet, fd_set *writeSet, fd_set *errorSet,
 	bigtime_t timeout, const sigset_t *sigMask)
 {
-	if (timeout >= 0)
+	if (timeout > 0)
 		timeout += system_time();
 
 	return common_select(numFDs, readSet, writeSet, errorSet, timeout,
@@ -916,7 +941,7 @@ ssize_t
 _kern_poll(struct pollfd *fds, int numFDs, bigtime_t timeout,
 	const sigset_t *sigMask)
 {
-	if (timeout >= 0)
+	if (timeout > 0)
 		timeout += system_time();
 
 	return common_poll(fds, numFDs, timeout, sigMask, true);
@@ -953,7 +978,7 @@ _user_select(int numFDs, fd_set *userReadSet, fd_set *userWriteSet,
 	uint32 bytes = HOWMANY(numFDs, NFDBITS) * sizeof(fd_mask);
 	int result;
 
-	if (timeout >= 0) {
+	if (timeout > 0) {
 		timeout += system_time();
 		// deal with overflow
 		if (timeout < 0)
@@ -1033,7 +1058,7 @@ ssize_t
 _user_poll(struct pollfd *userfds, int numFDs, bigtime_t timeout,
 	const sigset_t *userSigMask)
 {
-	if (timeout >= 0) {
+	if (timeout > 0) {
 		timeout += system_time();
 		// deal with overflow
 		if (timeout < 0)
