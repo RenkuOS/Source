@@ -15,7 +15,7 @@ resource app_version {
 	internal = 0,
 
 	short_info = "DriveSetup",
-	long_info  = "DriveSetup ©2002-2026 Haiku, Inc. All rights reserved."
+	long_info  = "DriveSetup ©2002-2027 Haiku, Inc. All rights reserved."
 };
 
 resource app_flags B_SINGLE_LAUNCH;
