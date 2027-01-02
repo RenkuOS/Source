@@ -1172,8 +1172,8 @@ Painter::FillRectVerticalGradient(BRect r,
 
 	int32 gradientArraySize = r.IntegerHeight() + 1;
 	uint32 gradientArray[gradientArraySize];
-	int32 gradientTop = (int32)gradient.Start().y;
-	int32 gradientBottom = (int32)gradient.End().y;
+	int32 gradientTop = (int32)floorf(gradient.Start().y);
+	int32 gradientBottom = (int32)floorf(gradient.End().y);
 	int32 colorCount = gradientBottom - gradientTop + 1;
 	if (colorCount < 0) {
 		// Gradient is upside down. That's currently not supported by this
@@ -1531,8 +1531,8 @@ Painter::DrawString(const char* utf8String, uint32 length, BPoint baseLine,
 	CHECK_CLIPPING
 
 	if (!fSubpixelPrecise) {
-		baseLine.x = roundf(baseLine.x);
-		baseLine.y = roundf(baseLine.y);
+		baseLine.x = round_to_pixel(baseLine.x);
+		baseLine.y = round_to_pixel(baseLine.y);
 	}
 
 	BRect bounds;
@@ -1575,8 +1575,8 @@ Painter::BoundingBox(const char* utf8String, uint32 length, BPoint baseLine,
 	FontCacheReference* cacheReference) const
 {
 	if (!fSubpixelPrecise) {
-		baseLine.x = roundf(baseLine.x);
-		baseLine.y = roundf(baseLine.y);
+		baseLine.x = round_to_pixel(baseLine.x);
+		baseLine.y = round_to_pixel(baseLine.y);
 	}
 
 	static BRect dummy;
@@ -1696,8 +1696,11 @@ inline float
 Painter::_Align(float coord, bool round, bool centerOffset) const
 {
 	// rounding
-	if (round)
-		coord = (int32)coord;
+	if (round) {
+		// Same as floorf(), but doesn't need a function call.
+		const float truncated = (int32)coord;
+		coord = truncated > coord ? truncated - 1 : truncated;
+	}
 
 	// This code is supposed to move coordinates to the center of pixels,
 	// as AGG considers (0,0) to be the "upper left corner" of a pixel,

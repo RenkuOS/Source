@@ -6,8 +6,8 @@ void
 align_rect_to_pixels(BRect* rect)
 {
 	// round the rect with the least amount of distortion
-	rect->OffsetTo(roundf(rect->left), roundf(rect->top));
-	rect->right = roundf(rect->right);
-	rect->bottom = roundf(rect->bottom);
+	rect->OffsetTo(round_to_pixel(rect->left), round_to_pixel(rect->top));
+	rect->right = round_to_pixel(rect->right);
+	rect->bottom = round_to_pixel(rect->bottom);
 }
 

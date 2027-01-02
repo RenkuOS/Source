@@ -10,6 +10,7 @@
 
 
 #include <SupportDefs.h>
+#include <math.h>
 #include <string.h>
 
 #if defined(__aarch64__)
@@ -84,6 +85,16 @@ blend_line32(uint8* buffer, int32 pixels, uint8 r, uint8 g, uint8 b, uint8 a)
 		buffer[3] = 255;
 		buffer += 4;
 	}
+}
+
+/*!	Rounds to the nearest integer, halves always up. roundf() rounds negative
+	halves down, which moves things by a pixel when they are partly above or
+	left of the screen.
+*/
+static inline float
+round_to_pixel(float value)
+{
+	return value < 0 ? floorf(value + 0.5f) : roundf(value);
 }
 
 void align_rect_to_pixels(BRect* rect);
