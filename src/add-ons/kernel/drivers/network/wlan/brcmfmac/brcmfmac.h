@@ -280,6 +280,7 @@ private:
 			void				_HandleScanResult(uint8* data, size_t length,
 									uint32 status);
 			void				_SetLink(bool up);
+			void				_SetAssociated(const uint8* bssid);
 			void				_Notify(int32 opcode);
 
 			status_t			_Dcmd(uint32 command, bool set, void* data,
