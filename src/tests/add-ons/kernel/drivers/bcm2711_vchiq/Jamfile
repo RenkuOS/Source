@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers bcm2711_vchiq ;
+
+# The shared memory part of the bcm2711_vchiq module; it also builds and
+# runs on any host (see the file).
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel generic bcm2711_vchiq ] ;
+
+SimpleTest vchiq_protocol_test :
+	vchiq_protocol_test.cpp
+;
