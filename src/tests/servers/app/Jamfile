@@ -274,6 +274,7 @@ SubInclude HAIKU_TOP src tests servers app glyph_shapes ;
 SubInclude HAIKU_TOP src tests servers app gradients ;
 SubInclude HAIKU_TOP src tests servers app hide_and_show ;
 SubInclude HAIKU_TOP src tests servers app idle_test ;
+SubInclude HAIKU_TOP src tests servers app install_fonts ;
 SubInclude HAIKU_TOP src tests servers app inverse_clipping ;
 SubInclude HAIKU_TOP src tests servers app lagging_get_mouse ;
 SubInclude HAIKU_TOP src tests servers app layers_test ;

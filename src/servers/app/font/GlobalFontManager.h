@@ -70,6 +70,7 @@ public:
 private:
 			struct font_directory;
 			struct font_mapping;
+			struct pending_font;
 
 			void				_AddDefaultMapping(const char* family,
 									const char* style, const char* path);
@@ -88,9 +89,15 @@ private:
 
 			void				_ScanFontsIfNecessary();
 			void				_ScanFonts();
-			status_t			_ScanFontDirectory(font_directory& directory);
+			status_t			_ScanFontDirectory(font_directory& directory,
+									bool queue = false);
 			status_t			_AddFont(font_directory& directory,
 									BEntry& entry);
+			void				_QueueFont(BEntry& entry);
+			pending_font*		_FindPendingFont(dev_t device,
+									ino_t node) const;
+			void				_HandlePendingFonts();
+			void				_CheckPendingFont();
 			void 				_RemoveStyle(font_directory& directory,
 									FontStyle* style);
 			void 				_RemoveStyle(dev_t device, uint64 directory,
@@ -107,9 +114,11 @@ private:
 
 			typedef BObjectList<font_directory, true>	DirectoryList;
 			typedef BObjectList<font_mapping, true>		MappingList;
+			typedef BObjectList<pending_font, true>		PendingList;
 
 			DirectoryList		fDirectories;
 			MappingList			fMappings;
+			PendingList			fPendingFonts;
 
 			ObjectDeleter<ServerFont>
 								fDefaultPlainFont;

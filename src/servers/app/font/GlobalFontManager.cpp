@@ -22,6 +22,7 @@
 #include <File.h>
 #include <FindDirectory.h>
 #include <Message.h>
+#include <MessageQueue.h>
 #include <NodeMonitor.h>
 #include <Path.h>
 #include <String.h>
@@ -47,6 +48,12 @@
 GlobalFontManager* gFontManager = NULL;
 extern FT_Library gFreeTypeLibrary;
 
+// A new font file is opened once it hasn't changed for this long.
+static const bigtime_t kFontCheckInterval = 300000;
+// A file that cannot be opened may be incomplete. It gets another chance when
+// it changes, unless that takes longer than this.
+static const bigtime_t kFontGiveUpTime = 60 * 1000000LL;
+
 
 struct GlobalFontManager::font_directory {
 	node_ref	directory;
@@ -63,6 +70,18 @@ struct GlobalFontManager::font_mapping {
 	BString		family;
 	BString		style;
 	entry_ref	ref;
+};
+
+
+//!	A new file in one of our directories that may still be being written.
+struct GlobalFontManager::pending_font {
+	entry_ref	ref;
+	ino_t		node;
+	off_t		size;
+	timespec	modified;
+	bigtime_t	changeTime;
+	bigtime_t	checkTime;
+	bool		failed;
 };
 
 
@@ -151,7 +170,7 @@ GlobalFontManager::MessageReceived(BMessage* message)
 		{
 			int32 opcode;
 			if (message->FindInt32("opcode", &opcode) != B_OK)
-				return;
+				break;
 
 			switch (opcode) {
 				case B_ENTRY_CREATED:
@@ -163,26 +182,20 @@ GlobalFontManager::MessageReceived(BMessage* message)
 						|| message->FindString("name", &name) != B_OK)
 						break;
 
-					// TODO: make this better (possible under Haiku)
-					snooze(100000);
-						// let the font be written completely before trying to open it
-
 					BEntry entry;
 					if (set_entry(nodeRef, name, entry) != B_OK)
 						break;
 
 					if (entry.IsDirectory()) {
-						// a new directory to watch for us
-						_AddPath(entry);
+						// a new directory to watch for us, there may already
+						// be files in it
+						font_directory* directory;
+						if (_AddPath(entry, &directory) == B_OK)
+							_ScanFontDirectory(*directory, true);
 					} else {
-						// a new font
-						font_directory* directory = _FindDirectory(nodeRef);
-						if (directory == NULL) {
-							// unknown directory? how come?
-							break;
-						}
-
-						_AddFont(*directory, entry);
+						// a new font, let it be written completely before
+						// trying to open it
+						_QueueFont(entry);
 					}
 					break;
 				}
@@ -201,6 +214,13 @@ GlobalFontManager::MessageReceived(BMessage* message)
 						|| message->FindInt64("node", (int64 *)&node) != B_OK
 						|| message->FindString("name", &name) != B_OK)
 						break;
+
+					pending_font* pending
+						= _FindPendingFont(nodeRef.device, node);
+					if (pending != NULL) {
+						pending->ref.directory = nodeRef.node;
+						pending->ref.set_name(name);
+					}
 
 					font_directory* directory = _FindDirectory(nodeRef);
 
@@ -295,6 +315,8 @@ GlobalFontManager::MessageReceived(BMessage* message)
 
 	// Scan fonts here if we need to, preventing other threads from having to do so.
 	_ScanFontsIfNecessary();
+
+	_HandlePendingFonts();
 }
 
 
@@ -755,6 +777,128 @@ GlobalFontManager::_AddFont(font_directory& directory, BEntry& entry)
 }
 
 
+/*!	\brief Remembers a new file, to add its fonts when it is complete.
+*/
+void
+GlobalFontManager::_QueueFont(BEntry& entry)
+{
+	entry_ref ref;
+	struct stat stat;
+	if (entry.GetRef(&ref) != B_OK || entry.GetStat(&stat) != B_OK)
+		return;
+
+	pending_font* font = _FindPendingFont(stat.st_dev, stat.st_ino);
+	if (font != NULL) {
+		font->ref = ref;
+		return;
+	}
+
+	font = new (std::nothrow) pending_font;
+	if (font == NULL)
+		return;
+
+	font->ref = ref;
+	font->node = stat.st_ino;
+	font->size = stat.st_size;
+	font->modified = stat.st_mtim;
+	font->changeTime = system_time();
+	font->checkTime = font->changeTime + kFontCheckInterval;
+	font->failed = false;
+
+	if (!fPendingFonts.AddItem(font))
+		delete font;
+}
+
+
+GlobalFontManager::pending_font*
+GlobalFontManager::_FindPendingFont(dev_t device, ino_t node) const
+{
+	for (int32 i = fPendingFonts.CountItems(); i-- > 0;) {
+		pending_font* font = fPendingFonts.ItemAt(i);
+
+		if (font->ref.device == device && font->node == node)
+			return font;
+	}
+
+	return NULL;
+}
+
+
+/*!	\brief Waits for the pending fonts without holding the lock, until there
+		is another message.
+
+	The message is left to the looper, which gets us back here afterwards.
+	Since messages are still read, the port doesn't run full when there are
+	many new files.
+*/
+void
+GlobalFontManager::_HandlePendingFonts()
+{
+	while (!fPendingFonts.IsEmpty() && MessageQueue()->IsEmpty()) {
+		// They are all checked in the same interval, so the first is next.
+		bigtime_t timeout = fPendingFonts.ItemAt(0)->checkTime - system_time();
+
+		Unlock();
+		BMessage* message = MessageFromPort(max_c(timeout, 0));
+		Lock();
+
+		if (message != NULL)
+			MessageQueue()->AddMessage(message);
+		else
+			_CheckPendingFont();
+	}
+}
+
+
+/*!	\brief Adds the first pending font, if its file is complete.
+
+	This is only done for a single file, so that others get the lock in between.
+*/
+void
+GlobalFontManager::_CheckPendingFont()
+{
+	bigtime_t now = system_time();
+	pending_font* font = fPendingFonts.ItemAt(0);
+	if (font == NULL || font->checkTime > now)
+		return;
+
+	fPendingFonts.RemoveItemAt(0);
+	ObjectDeleter<pending_font> fontDeleter(font);
+
+	node_ref nodeRef;
+	nodeRef.device = font->ref.device;
+	nodeRef.node = font->ref.directory;
+	font_directory* directory = _FindDirectory(nodeRef);
+
+	BEntry entry;
+	struct stat stat;
+	if (directory == NULL || entry.SetTo(&font->ref) != B_OK
+		|| entry.GetStat(&stat) != B_OK || stat.st_ino != font->node) {
+		// It has been removed or replaced - or renamed, and we just didn't get
+		// the message yet, so look again before giving up.
+		if (font->size < 0)
+			return;
+		font->size = -1;
+	} else if (stat.st_size != font->size
+		|| stat.st_mtim.tv_sec != font->modified.tv_sec
+		|| stat.st_mtim.tv_nsec != font->modified.tv_nsec) {
+		font->size = stat.st_size;
+		font->modified = stat.st_mtim;
+		font->changeTime = now;
+		font->failed = false;
+	} else if (!font->failed) {
+		if (_AddFont(*directory, entry) == B_OK)
+			return;
+		font->failed = true;
+	} else if (now - font->changeTime > kFontGiveUpTime)
+		return;
+
+	font->checkTime = system_time() + kFontCheckInterval;
+	if (fPendingFonts.AddItem(font))
+		fontDeleter.Detach();
+}
+
+
 GlobalFontManager::font_directory*
 GlobalFontManager::_FindDirectory(node_ref& nodeRef)
 {
@@ -907,9 +1051,11 @@ GlobalFontManager::_CreateDirectories(const char* path)
 
 /*!	\brief Scan a folder for all valid fonts
 	\param directoryPath Path of the folder to scan.
+	\param queue Whether the files may still be being written. They are added
+		later, then.
 */
 status_t
-GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory)
+GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory, bool queue)
 {
 	// This bad boy does all the real work. It loads each entry in the
 	// directory. If a valid font file, it adds both the family and the style.
@@ -929,9 +1075,14 @@ GlobalFontManager::_ScanFontDirectory(font_directory& fontDirectory)
 			font_directory* newDirectory;
 			if (_AddPath(entry, &newDirectory) == B_OK && newDirectory != NULL
 				&& !newDirectory->scanned) {
-				_ScanFontDirectory(*newDirectory);
+				_ScanFontDirectory(*newDirectory, queue);
 			}
 
+			continue;
+		}
+
+		if (queue) {
+			_QueueFont(entry);
 			continue;
 		}
 
