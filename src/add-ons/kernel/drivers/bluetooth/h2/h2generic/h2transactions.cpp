@@ -252,7 +252,8 @@ acl_rx_complete(void* cookie, status_t status, void* data, size_t actual_len)
 		static int32 sDumped = 0;
 		if (atomic_add(&sDumped, 1) < 200) {
 			char line[80];
-			dump_bytes(line, sizeof(line), (const uint8*)data, actual_len);
+			dump_bytes(line, sizeof(line), (const uint8*)data,
+				acl_flow_shown(bdev, (const uint8*)data, actual_len));
 			dprintf("h2generic: ACL in %" B_PRIuSIZE ":%s\n", actual_len, line);
 		}
 	}
@@ -502,7 +503,7 @@ acl_tx_lost(bt_usb_dev* bdev, acl_tx_transfer* transfer, status_t status,
 			B_PRId32 "/%" B_PRId32 "\n", __func__, system_time() / 1000,
 			transfer->nbuf->size, sent,
 			strerror(status), lost, header[0], header[1], header[2], header[3],
-			atomic_get(&bdev->aclCredits), bdev->aclMaxPackets);
+			atomic_get(&bdev->aclPool.credits), bdev->aclPool.maxPackets);
 	}
 }
 
@@ -704,7 +705,8 @@ submit_tx_acl(bt_usb_dev* bdev, net_buffer* nbuf)
 		static int32 sDumped = 0;
 		if (atomic_add(&sDumped, 1) < 200) {
 			char line[80];
-			dump_bytes(line, sizeof(line), (const uint8*)data, nbuf->size);
+			dump_bytes(line, sizeof(line), (const uint8*)data,
+				acl_flow_shown(bdev, (const uint8*)data, nbuf->size));
 			dprintf("h2generic: ACL out %" B_PRIu32 ":%s\n", nbuf->size, line);
 		}
 	}
