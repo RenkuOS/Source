@@ -234,6 +234,8 @@ PackageDaemon::_PutRoot(Root* root)
 {
 	if (root->ReleaseReference() == 1) {
 		INFORM("root at \"%s\" unregistered\n", root->Path().String());
+		if (root == fSystemRoot)
+			fSystemRoot = NULL;
 		fRoots.RemoveItem(root, true);
 			// deletes the object
 	}
