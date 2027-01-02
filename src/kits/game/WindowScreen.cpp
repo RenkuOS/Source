@@ -390,6 +390,9 @@ status_t
 BWindowScreen::SetFrameBuffer(int32 width, int32 height)
 {
 	CALLED();
+	if (fDisplayMode == NULL)
+		return B_NO_INIT;
+
 	display_mode highMode = *fDisplayMode;
 	highMode.flags |= B_SCROLL;
 
@@ -412,6 +415,9 @@ status_t
 BWindowScreen::MoveDisplayArea(int32 x, int32 y)
 {
 	CALLED();
+	if (fLockState == 0)
+		return B_ERROR;
+
 	move_display_area moveDisplayArea
 		= (move_display_area)fGetAccelerantHook(B_MOVE_DISPLAY, NULL);
 	if (moveDisplayArea && moveDisplayArea((int16)x, (int16)y) == B_OK) {
@@ -593,6 +599,10 @@ BWindowScreen::_InitData(uint32 space, uint32 attributes)
 	fDebugSem = -1;
 	fActivateState = false;
 	fWorkState = false;
+	fGetAccelerantHook = NULL;
+	fWaitEngineIdle = NULL;
+	memset(&fCardInfo, 0, sizeof(fCardInfo));
+	memset(&fFrameBufferInfo, 0, sizeof(fFrameBufferInfo));
 
 	status_t status = B_ERROR;
 	try {
@@ -688,6 +698,9 @@ status_t
 BWindowScreen::_Activate()
 {
 	CALLED();
+
+	if (fDisplayMode == NULL)
+		return B_NO_INIT;
 
 	status_t status = _SetupAccelerantHooks();
 	if (status < B_OK)
@@ -856,6 +869,10 @@ BWindowScreen::_GetCardInfo()
 	if (mode.flags & B_PARALLEL_ACCESS)
 		fCardInfo.flags |= B_PARALLEL_BUFFER_ACCESS;
 
+	// Another BWindowScreen of this team may have reset the hooks.
+	if (sGetFrameBufferConfigHook == NULL)
+		return B_ERROR;
+
 	frame_buffer_config config;
 	sGetFrameBufferConfigHook(&config);
 
@@ -1008,6 +1025,19 @@ status_t
 BWindowScreen::_AssertDisplayMode(display_mode* displayMode)
 {
 	CALLED();
+
+	if (fLockState == 0) {
+		// We aren't connected: _Activate() sets the mode when we are. It runs
+		// in the window's thread, and may have done so while we waited.
+		if (!Lock())
+			return B_ERROR;
+		const bool connected = fLockState != 0;
+		if (!connected)
+			memcpy(fDisplayMode, displayMode, sizeof(display_mode));
+		Unlock();
+		if (!connected)
+			return B_OK;
+	}
 
 	BScreen screen(this);
 
