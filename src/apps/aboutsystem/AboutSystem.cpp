@@ -2170,6 +2170,13 @@ AboutView::_CreateCreditsView()
 		.SetLicense(kBSDTwoClause)
 		.SetURL("https://www.tarsnap.com/scrypt.html"));
 
+	// micro-ecc (in bluetooth_server)
+	_AddPackageCredit(PackageCredit("micro-ecc")
+		.SetCopyright(B_TRANSLATE(COPYRIGHT_STRING "2014 Kenneth MacKay. "
+			"All rights reserved."))
+		.SetLicense(kBSDTwoClause)
+		.SetURL("https://github.com/kmackay/micro-ecc"));
+
 	_AddCopyrightsFromAttribute();
 	_AddPackageCreditEntries();
 
