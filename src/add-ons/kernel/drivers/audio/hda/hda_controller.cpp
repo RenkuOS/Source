@@ -43,6 +43,8 @@
 
 #define ALIGN(size, align)	(((size) + align - 1) & ~(align - 1))
 
+#define MAX_INTERRUPT_PASSES	32
+
 
 #define PCI_VENDOR_ATI			0x1002
 #define PCI_VENDOR_AMD			0x1022
@@ -270,20 +272,26 @@ next_corb(hda_controller* controller)
 
 
 /*! Called with interrupts off.
+	Sets \a _acknowledged to \c true, if the stream had an interrupt pending.
 	Returns \c true, if the scheduler shall be invoked.
 */
 static bool
 stream_handle_interrupt(hda_controller* controller, hda_stream* stream,
-	uint32 index)
+	uint32 index, bool& _acknowledged)
 {
-	if (!stream->running)
-		return false;
-
 	uint8 status = stream->Read8(HDAC_STREAM_STATUS);
 	if (status == 0)
 		return false;
 
 	stream->Write8(HDAC_STREAM_STATUS, status);
+	if ((status & STATUS_INTERRUPT_MASK) != 0)
+		_acknowledged = true;
+
+	// A stream that is being started or stopped has nobody to notify, but
+	// its interrupt has to be acknowledged all the same: left pending, it
+	// would keep the controller's interrupt asserted.
+	if (!stream->running)
+		return false;
 
 	if ((status & STATUS_BUFFER_COMPLETED) == 0) {
 		dprintf("hda: stream buffer not completed (id: %" B_PRIu32 ", "
@@ -359,15 +367,14 @@ stream_handle_interrupt(hda_controller* controller, hda_stream* stream,
 }
 
 
-static int32
-hda_interrupt_handler(hda_controller* controller)
+/*!	Handles and acknowledges the interrupts in \a intrStatus.
+	Returns \c true, if there was anything to acknowledge.
+*/
+static bool
+handle_pending_interrupts(hda_controller* controller, uint32 intrStatus,
+	int32& handled)
 {
-	int32 handled = B_HANDLED_INTERRUPT;
-
-	// Check if this interrupt is ours
-	uint32 intrStatus = controller->Read32(HDAC_INTR_STATUS);
-	if ((intrStatus & INTR_STATUS_GLOBAL) == 0)
-		return B_UNHANDLED_INTERRUPT;
+	bool acknowledged = false;
 
 	// Controller or stream related?
 	if (intrStatus & INTR_STATUS_CONTROLLER) {
@@ -377,6 +384,7 @@ hda_interrupt_handler(hda_controller* controller)
 		// Check for incoming responses
 		if (rirbStatus) {
 			controller->Write8(HDAC_RIRB_STATUS, rirbStatus);
+			acknowledged = true;
 
 			if ((rirbStatus & RIRB_STATUS_RESPONSE) != 0) {
 				uint16 writePos = (controller->Read16(HDAC_RIRB_WRITE_POS) + 1)
@@ -433,6 +441,7 @@ hda_interrupt_handler(hda_controller* controller)
 		// Check for sending errors
 		if (corbStatus) {
 			controller->Write8(HDAC_CORB_STATUS, corbStatus);
+			acknowledged = true;
 
 			if ((corbStatus & CORB_STATUS_MEMORY_ERROR) != 0)
 				dprintf("hda: CORB Memory Error!\n");
@@ -444,7 +453,7 @@ hda_interrupt_handler(hda_controller* controller)
 			if ((intrStatus & (1 << index)) != 0) {
 				if (controller->streams[index]) {
 					if (stream_handle_interrupt(controller,
-							controller->streams[index], index)) {
+							controller->streams[index], index, acknowledged)) {
 						handled = B_INVOKE_SCHEDULER;
 					}
 				} else {
@@ -456,6 +465,36 @@ hda_interrupt_handler(hda_controller* controller)
 	}
 
 	// NOTE: See HDA001 => CIS/GIS cannot be cleared!
+
+	return acknowledged;
+}
+
+
+static int32
+hda_interrupt_handler(hda_controller* controller)
+{
+	int32 handled = B_UNHANDLED_INTERRUPT;
+
+	// The controller may only send an MSI when its global interrupt status,
+	// an OR of all sources, changes from 0 to 1. If a source becomes active
+	// after the status was read, but before the sources found there are
+	// acknowledged, the status never drops to 0, and no interrupt would
+	// arrive ever again. So look again until nothing is pending.
+	// Stop when there was nothing to acknowledge, as some controllers cannot
+	// clear the global status; the limit is only a safeguard.
+	for (int32 i = 0; i < MAX_INTERRUPT_PASSES; i++) {
+		uint32 intrStatus = controller->Read32(HDAC_INTR_STATUS);
+		if ((intrStatus & INTR_STATUS_GLOBAL) == 0
+			|| intrStatus == 0xffffffff) {
+			// not ours, all done, or the controller is gone
+			break;
+		}
+
+		if (handled == B_UNHANDLED_INTERRUPT)
+			handled = B_HANDLED_INTERRUPT;
+		if (!handle_pending_interrupts(controller, intrStatus, handled))
+			break;
+	}
 
 	return handled;
 }
