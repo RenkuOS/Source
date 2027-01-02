@@ -45,9 +45,6 @@
 #define RWTRACE(a...)
 
 
-#define INQUIRY_BASE_LENGTH 36
-
-
 // DATA SET MANAGEMENT command limits
 
 #define DSM_MAX_COUNT_48			UINT16_MAX
@@ -807,11 +804,6 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 		// TODO: Sense ILLEGAL REQUEST + INVALID FIELD IN CDB?
 		gSCSI->finished(request, 1);
 		return;
-	} else if (request->data_length < INQUIRY_BASE_LENGTH) {
-		ERROR("invalid request %" B_PRIu32 "\n", request->data_length);
-		request->subsys_status = SCSI_REQ_ABORTED;
-		gSCSI->finished(request, 1);
-		return;
 	}
 
 	memset(&ataData, 0, sizeof(ataData));
@@ -946,12 +938,19 @@ AHCIPort::ScsiInquiry(scsi_ccb* request)
 	size_t serialOff = sizeof(serialNumber) - serialLen;
 	memcpy(scsiData.product_rev, serialNumber + serialOff, serialLen);
 
+	// A shorter allocation length or buffer is no error, the data is cut off.
+	// Since SPC-3, byte 3 is the high byte of the allocation length.
+	size_t allocationLength = ((size_t)cmd->_res3 << 8)
+		| cmd->allocation_length;
+	size_t copySize = min_c(allocationLength, sizeof(scsiData));
+	copySize = min_c(copySize, request->data_length);
+
 	if (sg_memcpy(request->sg_list, request->sg_count, &scsiData,
-			sizeof(scsiData)) < B_OK) {
+			copySize) < B_OK) {
 		request->subsys_status = SCSI_DATA_RUN_ERR;
 	} else {
 		request->subsys_status = SCSI_REQ_CMP;
-		request->data_resid = request->data_length - sizeof(scsiData);
+		request->data_resid = request->data_length - copySize;
 	}
 	gSCSI->finished(request, 1);
 }
