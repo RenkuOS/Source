@@ -109,6 +109,7 @@ const char* BluetoothError(uint8 error);
 #define LMP_EV5         0x02
 #define LMP_AFH_CAP_SLV 0x08
 #define LMP_AFH_CLS_SLV 0x10
+#define LMP_LE          0x40	/* LE Supported (Controller) */
 #define LMP_EDR_3SLOT   0x80
 
 #define LMP_EDR_5SLOT   0x01

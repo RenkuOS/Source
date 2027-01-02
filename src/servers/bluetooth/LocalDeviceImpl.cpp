@@ -80,7 +80,8 @@ LocalDeviceImpl::LocalDeviceImpl(HCIDelegate* hd)
 	:
 	LocalDeviceHandler(hd),
 	fDiscoverable(false),
-	fResetPending(0)
+	fResetPending(0),
+	fLEScanActive(false)
 {
 	LoadRemoteDevices();
 }
@@ -678,6 +679,17 @@ LocalDeviceImpl::HandleEvent(struct hci_event_header* event)
 
 			break;
 		}
+		case HCI_EVENT_LE_META:
+		{
+			// Every LE Meta event comes with the same event code: the
+			// subevent code picks the handler. Advertising reports answer
+			// the petition of the running inquiry, so an LE device turns
+			// up in the same search as the classic ones; without an
+			// inquiry they are dropped.
+			LEMetaEvent(event, FindPetition(HCI_EVENT_INQUIRY_RESULT));
+			return;
+		}
+
 		default:
 			TRACE_BT("LocalDeviceImpl: Incoming %s event\n", BluetoothEvent(event->ecode));
 
@@ -1142,6 +1154,11 @@ LocalDeviceImpl::CommandStatus(struct hci_ev_cmd_status* event,
 
 			TRACE_BT("LocalDeviceImpl: Inquiry status %x\n", event->status);
 
+			// a refused inquiry gets no Inquiry Complete: the LE scan
+			// that rode along with it must not keep running
+			if (event->status != BT_OK)
+				_StopLEScan();
+
 			reply.AddUInt8("status", event->status);
 			request->SendReply(&reply);
 			//printf("Sending reply... %ld\n", status);
@@ -1466,6 +1483,16 @@ LocalDeviceImpl::ParseEIR(const uint8* eir, BMessage& reply)
 						data[0], data[1], data[2]);
 				}
 				break;
+			case EIR_APPEARANCE:
+				// an advertising data type: an LE device tells what it is
+				if (dataLen >= 2) {
+					uint16 appearance
+						= B_LENDIAN_TO_HOST_INT16(*(const uint16*)data);
+					reply.AddUInt16("appearance", appearance);
+					TRACE_BT("LocalDeviceImpl: Parsed AD Appearance: 0x%04X\n",
+						appearance);
+				}
+				break;
 			case EIR_MANUFACTURER_DATA:
 				if (dataLen >= 2) {
 					reply.AddData("manufacturer_data", B_ANY_TYPE, data, dataLen);
@@ -1496,6 +1523,8 @@ LocalDeviceImpl::ParseEIR(const uint8* eir, BMessage& reply)
 void
 LocalDeviceImpl::InquiryComplete(uint8* status, BMessage* request)
 {
+	_StopLEScan();
+
 	BMessage reply(BT_MSG_INQUIRY_COMPLETED);
 
 	reply.AddUInt8("status", *status);
@@ -1506,6 +1535,197 @@ LocalDeviceImpl::InquiryComplete(uint8* status, BMessage* request)
 		printf("%s: Error sending reply!\n", __func__);
 
 	ClearWantedEvent(request);
+}
+
+
+/*!	Tells whether the controller supports Bluetooth Low Energy, from the
+	local features read when it was set up (byte 4 bit 6, LE Supported
+	(Controller)).
+*/
+bool
+LocalDeviceImpl::_IsLESupported()
+{
+	const uint8* features;
+	ssize_t size;
+	if (fProperties->FindData("features", B_ANY_TYPE,
+			(const void**)&features, &size) != B_OK || size < 5)
+		return false;
+
+	return (features[4] & LMP_LE) != 0;
+}
+
+
+/*!	Starts a passive LE scan next to the inquiry that just started: an
+	inquiry finds only classic devices, and a device that is LE-only (most
+	mice and keyboards of today) never answers one. The advertising
+	reports go out through the petition of the inquiry. Both commands are
+	fire and forget: a controller that refuses them leaves the classic
+	inquiry untouched.
+*/
+void
+LocalDeviceImpl::_StartLEScan()
+{
+	if (!_IsLESupported() || fLEScanActive)
+		return;
+
+	fLEReportedDevices.MakeEmpty();
+
+	BluetoothCommand<typed_command(hci_cp_le_set_scan_parameters)>
+		parameters(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_PARAMETERS);
+	parameters->le_scan_type = 0x00;	// passive
+	parameters->le_scan_interval = B_HOST_TO_LENDIAN_INT16(0x0060);	// 60 ms
+	parameters->le_scan_window = B_HOST_TO_LENDIAN_INT16(0x0030);	// 30 ms
+	parameters->own_address_type = 0x00;	// public
+	parameters->scanning_filter_policy = 0x00;	// accept all
+	if (fHCIDelegate->IssueCommand(parameters.Data(), parameters.Size())
+			== B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for LE scan "
+			"parameters\n");
+		return;
+	}
+
+	BluetoothCommand<typed_command(hci_cp_le_set_scan_enable)>
+		enable(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_ENABLE);
+	enable->le_scan_enable = 0x01;
+	enable->filter_duplicates = 0x01;
+	if (fHCIDelegate->IssueCommand(enable.Data(), enable.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for LE scan enable\n");
+		return;
+	}
+
+	fLEScanActive = true;
+	TRACE_BT("LocalDeviceImpl: LE scan started\n");
+}
+
+
+void
+LocalDeviceImpl::_StopLEScan()
+{
+	if (!fLEScanActive)
+		return;
+	fLEScanActive = false;
+
+	BluetoothCommand<typed_command(hci_cp_le_set_scan_enable)>
+		enable(OGF_LE_CONTROLLER, OCF_LE_SET_SCAN_ENABLE);
+	enable->le_scan_enable = 0x00;
+	enable->filter_duplicates = 0x00;
+	if (fHCIDelegate->IssueCommand(enable.Data(), enable.Size()) == B_ERROR) {
+		TRACE_BT("LocalDeviceImpl: Command issued error for LE scan "
+			"disable\n");
+	} else
+		TRACE_BT("LocalDeviceImpl: LE scan stopped\n");
+}
+
+
+void
+LocalDeviceImpl::LEMetaEvent(struct hci_event_header* event, BMessage* request)
+{
+	if (event->elen < 1)
+		return;
+
+	uint8* subevent = JumpEventHeader<uint8>(event);
+	switch (*subevent) {
+		case HCI_SUBEVENT_LE_ADVERTISING_REPORT:
+			LEAdvertisingReport(subevent + 1, event->elen - 1, request);
+			break;
+
+		default:
+			TRACE_BT("LocalDeviceImpl: unhandled LE subevent %#x\n",
+				*subevent);
+			break;
+	}
+}
+
+
+/*!	Answers each report of an LE Advertising Report subevent through the
+	petition of the running inquiry, as a BT_MSG_INQUIRY_DEVICE like a
+	classic inquiry result. All the lengths come from the air and are
+	checked before use; a malformed batch is dropped from the bad report
+	on.
+*/
+void
+LocalDeviceImpl::LEAdvertisingReport(uint8* data, size_t length,
+	BMessage* request)
+{
+	if (request == NULL || length < 1)
+		return;
+
+	uint8 numReports = data[0];
+	size_t offset = 1;
+
+	for (uint8 i = 0; i < numReports; i++) {
+		if (offset + sizeof(struct hci_le_advertising_info) > length) {
+			TRACE_BT("LocalDeviceImpl: truncated LE advertising report\n");
+			return;
+		}
+		struct hci_le_advertising_info* info
+			= (struct hci_le_advertising_info*)(data + offset);
+		// the data, and the byte of RSSI after it, must fit in the event
+		if (offset + sizeof(*info) + info->data_length + 1 > length) {
+			TRACE_BT("LocalDeviceImpl: truncated LE advertising report\n");
+			return;
+		}
+		int8 rssi = (int8)info->data[info->data_length];
+		offset += sizeof(*info) + info->data_length + 1;
+
+		// Only undirected connectable advertising (ADV_IND) is a device to
+		// offer: directed advertising names a former peer (the old address
+		// of a re-paired device came back as a phantom entry), and a beacon
+		// cannot be connected to.
+		if (info->event_type != 0x00)
+			continue;
+
+		// one answer per device per scan; the controller filters
+		// duplicates too, but does not have to
+		bool known = false;
+		for (int32 j = 0; j < fLEReportedDevices.CountItems(); j++) {
+			if (bdaddrUtils::Compare(*fLEReportedDevices.ItemAt(j),
+					info->bdaddr)) {
+				known = true;
+				break;
+			}
+		}
+		if (known)
+			continue;
+		fLEReportedDevices.AddItem(new bdaddr_t(info->bdaddr));
+
+		BMessage reply(BT_MSG_INQUIRY_DEVICE);
+		reply.AddUInt8("count", 1);
+		reply.AddData("bdaddr", B_ANY_TYPE, &info->bdaddr, sizeof(bdaddr_t));
+		// a (static) random address is not a public bdaddr: connecting to
+		// the device must know which kind it saw
+		reply.AddUInt8("address_type", info->address_type);
+		reply.AddInt8("rssi", rssi);
+
+		// the advertising data uses the format of the EIR, only shorter:
+		// zero-padded it parses the same (name, appearance, UUIDs)
+		uint8 eir[HCI_MAX_EIR_LENGTH];
+		memset(eir, 0, sizeof(eir));
+		memcpy(eir, info->data,
+			min_c((size_t)info->data_length, sizeof(eir)));
+		ParseEIR(eir, reply);
+
+		// An LE advertiser carries no class of device, and the kit drops
+		// a result without one. Peripheral/pointing unless the appearance
+		// says keyboard: the scan is there for the input devices, for now.
+		uint32 record = 0x000580;
+		uint16 appearance;
+		if (reply.FindUInt16("appearance", &appearance) == B_OK
+			&& appearance == 0x03c1) {
+			record = 0x000540;	// peripheral/keyboard
+		}
+		uint8 devClass[3] = { (uint8)(record & 0xff),
+			(uint8)((record >> 8) & 0xff), (uint8)((record >> 16) & 0xff) };
+		reply.AddData("dev_class", B_ANY_TYPE, devClass, 3);
+
+		TRACE_BT("LocalDeviceImpl: LE advertiser %s event_type=%d "
+			"addr_type=%d rssi=%d\n",
+			bdaddrUtils::ToString(info->bdaddr).String(), info->event_type,
+			info->address_type, rssi);
+
+		if (request->SendReply(&reply) < B_OK)
+			TRACE_BT("LocalDeviceImpl: error replying an LE report\n");
+	}
 }
 
 
@@ -1813,6 +2033,8 @@ LocalDeviceImpl::Reset()
 	// Reset the controller into clean HCI state (required by Bluetooth Core
 	// Spec and exits Apple EFI HID-proxy mode on Broadcom Mac controllers).
 	BluetoothCommand<> reset(OGF_CONTROL_BASEBAND, OCF_RESET);
+	fLEScanActive = false;
+		// the reset turns any scan off with everything else
 	atomic_set(&fResetPending, 1);
 	status_t status = fHCIDelegate->IssueCommand(reset.Data(), reset.Size());
 	if (status != B_OK) {
@@ -1882,6 +2104,20 @@ LocalDeviceImpl::SetUpController(int32 step)
 		if (fHCIDelegate->IssueCommand(command, size) == B_ERROR)
 			ClearWantedEvent(request);
 		free(command);
+
+		// the features say whether the controller does Low Energy, which
+		// the event mask step must know; only the kit asked for them before
+		BluetoothCommand<> features(OGF_INFORMATIONAL_PARAM,
+			OCF_READ_LOCAL_FEATURES);
+		request = new BMessage;
+		request->AddInt16("eventExpected", HCI_EVENT_CMD_COMPLETE);
+		request->AddInt16("opcodeExpected",
+			PACK_OPCODE(OGF_INFORMATIONAL_PARAM, OCF_READ_LOCAL_FEATURES));
+		AddWantedEvent(request);
+		if (fHCIDelegate->IssueCommand(features.Data(), features.Size())
+				== B_ERROR) {
+			ClearWantedEvent(request);
+		}
 		return;
 	}
 
@@ -1903,11 +2139,43 @@ LocalDeviceImpl::SetUpController(int32 step)
 		// keypress notification and remote host features events
 		BluetoothCommand<typed_command(hci_cp_set_event_mask)>
 			command(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK);
-		command->mask = B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL);
+		uint64 mask = 0x1c7f1fffffffffffULL;
+		// and bit 61, the LE Meta event, on a controller that does LE
+		if (_IsLESupported())
+			mask |= 0x2000000000000000ULL;
+		command->mask = B_HOST_TO_LENDIAN_INT64(mask);
 		request->AddInt16("opcodeExpected",
 			PACK_OPCODE(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK));
 		AddWantedEvent(request);
 		status = fHCIDelegate->IssueCommand(command.Data(), command.Size());
+
+		if (_IsLESupported()) {
+			// the default LE event mask: the LE advertising report
+			// subevent, among others. Nothing waits for the answer; a
+			// controller that refuses it costs nothing classic.
+			BluetoothCommand<typed_command(hci_cp_le_set_event_mask)>
+				leMask(OGF_LE_CONTROLLER, OCF_LE_SET_EVENT_MASK);
+			leMask->mask = B_HOST_TO_LENDIAN_INT64(0x000000000000001fULL);
+			if (fHCIDelegate->IssueCommand(leMask.Data(), leMask.Size())
+					== B_ERROR) {
+				TRACE_BT("LocalDeviceImpl: Command issued error for LE "
+					"event mask\n");
+			}
+
+			// tell the peers that the host does LE too: the extended
+			// features of the controller say LE Supported (Host) = 0
+			// otherwise, and a dual-mode peer refuses LE connections to
+			// such a host
+			BluetoothCommand<typed_command(hci_cp_write_le_host_support)>
+				leHost(OGF_CONTROL_BASEBAND, OCF_WRITE_LE_HOST_SUPPORT);
+			leHost->le_supported_host = 1;
+			leHost->simultaneous_le_host = 0;
+			if (fHCIDelegate->IssueCommand(leHost.Data(), leHost.Size())
+					== B_ERROR) {
+				TRACE_BT("LocalDeviceImpl: Command issued error for LE "
+					"host support\n");
+			}
+		}
 	} else {
 		BluetoothCommand<typed_command(hci_cp_write_simple_pairing_mode)>
 			command(OGF_CONTROL_BASEBAND, OCF_WRITE_SIMPLE_PAIRING_MODE);
@@ -2736,6 +3004,18 @@ LocalDeviceImpl::ProcessSimpleRequest(BMessage* request)
 			ClearWantedEvent(request);
 
 		} else {
+			// an inquiry finds classic devices only: scan for the LE ones
+			// alongside, into the same petition
+			if (size >= (ssize_t)sizeof(struct hci_command_header)) {
+				uint16 opcode = B_LENDIAN_TO_HOST_INT16(
+					((struct hci_command_header*)command)->opcode);
+				if (opcode == PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY))
+					_StartLEScan();
+				else if (opcode
+						== PACK_OPCODE(OGF_LINK_CONTROL, OCF_INQUIRY_CANCEL)) {
+					_StopLEScan();
+				}
+			}
 			return B_OK;
 		}
 	} else {

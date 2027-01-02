@@ -141,6 +141,12 @@ struct hci_command_header {
 		uint8		mode;
 	} __attribute__ ((packed));
 
+	#define OCF_WRITE_LE_HOST_SUPPORT	0x006D
+	struct hci_cp_write_le_host_support {
+		uint8		le_supported_host;
+		uint8		simultaneous_le_host;	/* shall be 0 since 4.1 */
+	} __attribute__ ((packed));
+
 	#define OCF_READ_SCAN_ENABLE		0x0019
 	struct hci_read_scan_enable {
 		uint8		status;
@@ -444,6 +450,42 @@ struct hci_command_header {
 
 /* Testing commands */
 #define OGF_TESTING_CMD					0x06
+
+/* LE Controller commands (Bluetooth 4.0, Vol 2, Part E, 7.8) */
+#define OGF_LE_CONTROLLER				0x08
+
+	#define OCF_LE_SET_EVENT_MASK		0x0001
+	struct hci_cp_le_set_event_mask {
+		uint64		mask;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_BUFFER_SIZE		0x0002
+	struct hci_rp_le_read_buffer_size {
+		uint8		status;
+		uint16		le_data_packet_length;
+		uint8		total_num_le_data_packets;
+	} __attribute__ ((packed));
+
+	#define OCF_LE_READ_LOCAL_SUPPORTED_FEATURES	0x0003
+	struct hci_rp_le_read_local_supported_features {
+		uint8		status;
+		uint8		le_features[8];
+	} __attribute__ ((packed));
+
+	#define OCF_LE_SET_SCAN_PARAMETERS	0x000B
+	struct hci_cp_le_set_scan_parameters {
+		uint8		le_scan_type;		/* 0x00 passive, 0x01 active */
+		uint16		le_scan_interval;	/* 0.625 ms units */
+		uint16		le_scan_window;		/* 0.625 ms units */
+		uint8		own_address_type;	/* 0x00 public, 0x01 random */
+		uint8		scanning_filter_policy;	/* 0x00 accept all */
+	} __attribute__ ((packed));
+
+	#define OCF_LE_SET_SCAN_ENABLE		0x000C
+	struct hci_cp_le_set_scan_enable {
+		uint8		le_scan_enable;
+		uint8		filter_duplicates;
+	} __attribute__ ((packed));
 
 /* Vendor specific commands */
 #define OGF_VENDOR_CMD					0x3F

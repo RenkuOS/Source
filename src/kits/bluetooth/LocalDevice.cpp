@@ -578,9 +578,15 @@ LocalDevice::_EnableSimplePairing()
 	// confirmation, passkey request, remote OOB data, pairing complete,
 	// extended inquiry result, passkey notification, keypress notification,
 	// remote host features) to the default of the version 2.0.
+	uint64 mask = 0x1c7f1fffffffffffULL;
+	// and the LE Meta event (bit 61, Bluetooth 4.0, LMP version 6): the
+	// server turned it on for the LE scan, and this mask, sent again with
+	// every client, must not turn it back off
+	if (lmpVersion >= 6)
+		mask |= 0x2000000000000000ULL;
 	SingleParameterCommandRequest<struct eventMask_t, uint64>
 		(OGF_CONTROL_BASEBAND, OCF_SET_EVENT_MASK,
-		B_HOST_TO_LENDIAN_INT64(0x1c7f1fffffffffffULL), NULL, fHid,
+		B_HOST_TO_LENDIAN_INT64(mask), NULL, fHid,
 		fMessenger);
 
 	status_t status
