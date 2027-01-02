@@ -223,6 +223,9 @@ public:
 			uint8				fDMAMode;
 			uint8				fDMAFailures;
 
+			uint8				fMediaStatusCommand;
+			bool				fMediaStatusCommandKnown;
+
 	private:
 			status_t			_FillTaskFile(ATARequest *request,
 									uint64 address);

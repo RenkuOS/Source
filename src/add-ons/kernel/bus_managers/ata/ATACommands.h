@@ -39,6 +39,7 @@
 
 
 #define ATA_COMMAND_GET_MEDIA_STATUS					0xda
+#define ATA_COMMAND_CHECK_POWER_MODE					0xe5
 
 #define ATA_COMMAND_FLUSH_CACHE							0xe7
 #define ATA_COMMAND_FLUSH_CACHE_EXT						0xea
