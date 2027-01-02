@@ -1,0 +1,40 @@
+SPDX-License-Identifier: BSD-2-Clause
+
+micro-ecc, a small ECDH and ECDSA implementation by Kenneth MacKay.
+
+Source:   https://github.com/kmackay/micro-ecc
+Version:  v1.2 plus the one change after it
+          (commit 76fda53af41aed0a5b372227be65f69fcb502400)
+Licence:  BSD 2-clause, see LICENSE.txt
+
+Only the C sources are kept (uECC.c, uECC.h, uECC_vli.h, types.h,
+curve-specific.inc, platform-specific.inc); the assembly files are for
+32-bit ARM and AVR. The only change: a first line
+"/* SPDX-License-Identifier: BSD-2-Clause */" in uECC.c, uECC.h,
+uECC_vli.h and types.h, which the RenkuOS licence check requires of every
+source file. It does not look at .inc files; those two are left as they
+are, each names the BSD 2-clause license in its first line. Otherwise all
+files are byte-identical to the upstream commit above.
+
+The change after v1.2 (select_ptr() in uECC.c) keeps the compiler from
+turning the selection by a bit of the private key into a branch. The
+addresses that are read still depend on that bit, so this is not protection
+against an attacker who can observe the cache.
+
+For whoever updates this: v1.2 is old, upstream's v2.0 and later are a
+large rewrite.
+
+For whoever uses this:
+- Check the peer's public key with uECC_valid_public_key() before
+  uECC_shared_secret(), which does not check it. The comment in uECC.h that
+  this is not required only holds for keys that are already trusted.
+- micro-ecc does not clear its local variables: copies of the private key
+  stay on the stack after a call.
+
+Used by bluetooth_server for LE Secure Connections pairing (P-256 ECDH):
+src/servers/bluetooth/le/LEP256.c includes uECC.c with only secp256r1
+enabled and its symbols hidden, and uses getentropy() as the random number
+source. micro-ecc's ECDH does not check the peer's point; LEP256.c refuses a
+point that is not on the curve (CVE-2018-5383). The results are checked
+against the Bluetooth Core specification's sample data by
+src/tests/servers/bluetooth/le_pairing_test.
