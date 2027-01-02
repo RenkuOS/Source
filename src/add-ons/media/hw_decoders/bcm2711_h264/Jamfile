@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons media hw_decoders bcm2711_h264 ;
+
+UsePrivateHeaders drivers media ;
+
+UseBuildFeatureHeaders ffmpeg ;
+Includes [ FGristFiles Bcm2711H264Decoder.cpp ]
+	: [ BuildFeatureAttribute ffmpeg : headers ] ;
+
+# loaded by the ffmpeg add-on, see HwVideoDecoderPlugin.h
+Addon bcm2711_h264.so :
+	Bcm2711H264Decoder.cpp
+	:
+	[ BuildFeatureAttribute ffmpeg : libraries ]
+	be
+	[ TargetLibsupc++ ]
+	[ TargetLibstdc++ ]
+;

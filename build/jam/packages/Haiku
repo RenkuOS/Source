@@ -118,6 +118,7 @@ AddFilesToPackage add-ons kernel file_systems
 AddFilesToPackage add-ons kernel generic :
 	ata_adapter
 	bcm2711_mailbox@arm64
+	bcm2711_vchiq@arm64
 	bios@x86,x86_64
 	dpc
 	dw_axi_dma@riscv64
@@ -281,6 +282,9 @@ AddDriversToPackage sensor :
 	;
 AddDriversToPackage net
 	: $(SYSTEM_ADD_ONS_DRIVERS_NET) ;
+AddDriversToPackage video :
+	bcm2711_h264@arm64
+	;
 AddDriversToPackage ports :
 	pc_serial
 	usb_serial
@@ -492,6 +496,7 @@ AddFilesToPackage add-ons mail_daemon outbound_filters :
 	;
 
 AddFilesToPackage add-ons media : $(SYSTEM_ADD_ONS_MEDIA) ;
+AddFilesToPackage add-ons media hw_decoders : bcm2711_h264.so@arm64 ;
 
 AddFilesToPackage add-ons Network\ Settings :
 	IPv4Interface

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons media hw_decoders ;
+
+# what the Raspberry Pi 4's decoder reads of a stream; it also builds and runs
+# on any host (see the file)
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons media hw_decoders
+	bcm2711_h264 ] ;
+
+SimpleTest h264_headers_test :
+	h264_headers_test.cpp
+	: [ TargetLibstdc++ ]
+;
