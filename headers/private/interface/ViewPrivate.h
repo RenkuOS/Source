@@ -52,7 +52,10 @@ enum {
 	// these used for archiving only
 	B_VIEW_RESIZE_BIT			= 0x00001000,
 	B_VIEW_FLAGS_BIT			= 0x00002000,
-	B_VIEW_EVENT_MASK_BIT		= 0x00004000
+	B_VIEW_EVENT_MASK_BIT		= 0x00004000,
+
+	// app_server is known to have created the view
+	B_VIEW_SERVER_CREATED_BIT	= 0x02000000
 };
 
 
