@@ -717,8 +717,14 @@ FontEngine::_PrepareColorGlyph(uint32 glyphIndex)
 
 	int srcWidth = bitmap.width;
 	int srcHeight = bitmap.rows;
-	int width = (int)(srcWidth * fBitmapScale + 0.5);
-	int height = (int)(srcHeight * fBitmapScale + 0.5);
+
+	// The size comes from a client: limit the bitmap (to 4 MB), but not the
+	// advance. Written so that NaN gets the limit, too.
+	const double maxScale = 1024.0 / max_c(srcWidth, srcHeight);
+	const double scale = fBitmapScale < maxScale ? fBitmapScale : maxScale;
+
+	int width = (int)(srcWidth * scale + 0.5);
+	int height = (int)(srcHeight * scale + 0.5);
 	if (width < 1)
 		width = 1;
 	if (height < 1)
@@ -771,8 +777,8 @@ FontEngine::_PrepareColorGlyph(uint32 glyphIndex)
 		}
 	}
 
-	int left = (int)floor(slot->bitmap_left * fBitmapScale + 0.5);
-	int top = (int)floor(slot->bitmap_top * fBitmapScale + 0.5);
+	int left = (int)floor(slot->bitmap_left * scale + 0.5);
+	int top = (int)floor(slot->bitmap_top * scale + 0.5);
 	if (kFlipY)
 		top = -top;
 	fBounds.x1 = left;
