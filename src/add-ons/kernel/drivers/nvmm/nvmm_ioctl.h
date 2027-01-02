@@ -87,6 +87,15 @@ struct nvmm_ioc_vcpu_getstate {
 	nvmm_cpuid_t cpuid;
 };
 
+/* Lightweight interrupt window enable - avoids full get/set state cycle */
+struct nvmm_ioc_vcpu_intwin {
+	nvmm_machid_t machid;
+	nvmm_cpuid_t cpuid;
+	uint32_t flags;
+#define NVMM_INTWIN_INT		0x01	/* Enable INT window exiting */
+#define NVMM_INTWIN_NMI		0x02	/* Enable NMI window exiting */
+};
+
 struct nvmm_ioc_vcpu_run {
 	/* input */
 	nvmm_machid_t machid;
@@ -156,7 +165,49 @@ struct nvmm_ioc_ctl {
 #define NVMM_IOC_GPA_UNMAP		_IOW ('N', 12, struct nvmm_ioc_gpa_unmap)
 #define NVMM_IOC_HVA_MAP		_IOW ('N', 13, struct nvmm_ioc_hva_map)
 #define NVMM_IOC_HVA_UNMAP		_IOW ('N', 14, struct nvmm_ioc_hva_unmap)
+#define NVMM_IOC_VCPU_INTWIN		_IOW ('N', 15, struct nvmm_ioc_vcpu_intwin)
 #define NVMM_IOC_CTL			_IOW ('N', 20, struct nvmm_ioc_ctl)
 #define NVMM_IOC_HVA_ATTACH		_IOW ('N', 41, struct nvmm_ioc_hva_map)
+
+struct nvmm_ioc_ioapic_ctrl {
+	nvmm_machid_t machid;
+	uint32_t reg;
+	uint64_t val;
+	bool write;
+};
+
+struct nvmm_ioc_lapic_ctrl {
+	nvmm_machid_t machid;
+	nvmm_cpuid_t cpuid;
+	uint32_t reg;
+	uint64_t val;
+	bool write;
+};
+
+struct nvmm_ioc_pic_ctrl {
+	nvmm_machid_t machid;
+	uint32_t port;
+	uint8_t val;
+	bool write;
+};
+
+struct nvmm_ioc_irq_line {
+	nvmm_machid_t machid;
+	int irq;
+	int level;
+};
+
+struct nvmm_ioc_vlapic_msi {
+	nvmm_machid_t machid;
+	uint64_t addr;
+	uint32_t data;
+};
+
+#define NVMM_IOC_IOAPIC_CTRL		_IOWR('N', 21, struct nvmm_ioc_ioapic_ctrl)
+#define NVMM_IOC_LAPIC_CTRL		_IOWR('N', 22, struct nvmm_ioc_lapic_ctrl)
+#define NVMM_IOC_PIC_CTRL		_IOWR('N', 23, struct nvmm_ioc_pic_ctrl)
+#define NVMM_IOC_IOAPIC_SET_IRQ		_IOW ('N', 24, struct nvmm_ioc_irq_line)
+#define NVMM_IOC_PIC_SET_IRQ		_IOW ('N', 25, struct nvmm_ioc_irq_line)
+#define NVMM_IOC_VLAPIC_MSI		_IOW ('N', 26, struct nvmm_ioc_vlapic_msi)
 
 #endif /* _NVMM_IOCTL_H_ */
