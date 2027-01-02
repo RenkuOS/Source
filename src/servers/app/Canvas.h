@@ -63,6 +63,8 @@ public:
 			AlphaMask*		GetAlphaMask() const;
 
 	virtual	IntRect			Bounds() const = 0;
+	virtual	bool			IsTransparent() const { return false; }
+				// whether it is drawn over something else later
 
 			SimpleTransform LocalToScreenTransform() const;
 			SimpleTransform ScreenToLocalTransform() const;
