@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons kernel drivers audio bcm2711_audio ;
+
+UsePrivateHeaders audio drivers ;
+UsePrivateKernelHeaders ;
+
+KernelAddon bcm2711_audio :
+	bcm2711_audio.cpp
+;
