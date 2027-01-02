@@ -723,6 +723,8 @@ TCPEndpoint::Connect(const sockaddr* address)
 	fFlags &= ~(FLAG_SEND_ERROR_REPORTED | FLAG_WAS_ESTABLISHED
 		| FLAG_WAS_RESET);
 	socket->error = B_OK;
+	// an earlier attempt may have backed off to up to a minute
+	fRetransmitTimeout = TCP_SYN_RETRANSMIT_TIMEOUT;
 	fState = SYNCHRONIZE_SENT;
 	T(State(this));
 
@@ -743,10 +745,13 @@ TCPEndpoint::Connect(const sockaddr* address)
 		default:
 			// send SYN
 			status = _SendAcknowledge();
-			if (status != B_OK) {
+			if (status != B_OK && status != ENOBUFS && status != B_NO_MEMORY
+				&& status != B_WOULD_BLOCK) {
 				_Close();
 				return status;
 			}
+			// A full send queue or a lack of memory usually passes: treat the
+			// SYN as lost, the retransmit timer sends it again.
 
 			// If we are running over Loopback, after _SendQueued() returns we
 			// may be in ESTABLISHED already.
