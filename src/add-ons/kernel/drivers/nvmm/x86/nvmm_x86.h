@@ -66,6 +66,19 @@ struct nvmm_x86_exit_insn {
 	uint64_t npc;
 };
 
+/* Hardware task switch. libnvmm handles this one in nvmm_vcpu_run(). */
+struct nvmm_x86_exit_task {
+	uint16_t selector;	/* of the new TSS */
+	uint8_t source;
+#define NVMM_X86_TASK_CALL		0
+#define NVMM_X86_TASK_IRET		1
+#define NVMM_X86_TASK_JMP		2
+#define NVMM_X86_TASK_GATE		3	/* task gate in the IDT */
+	bool has_error;		/* GATE only */
+	uint32_t error;
+	uint64_t npc;		/* RIP to save in the old TSS */
+};
+
 struct nvmm_x86_exit_invalid {
 	uint64_t hwcode;
 };
@@ -82,6 +95,7 @@ struct nvmm_x86_exit_invalid {
 #define NVMM_VCPU_EXIT_NMI_READY	0x0000000000001002ULL
 #define NVMM_VCPU_EXIT_HALTED		0x0000000000001003ULL
 #define NVMM_VCPU_EXIT_TPR_CHANGED	0x0000000000001004ULL
+#define NVMM_VCPU_EXIT_TASK_SWITCH	0x0000000000001005ULL
 /* x86: instructions. */
 #define NVMM_VCPU_EXIT_RDMSR		0x0000000000002000ULL
 #define NVMM_VCPU_EXIT_WRMSR		0x0000000000002001ULL
@@ -97,6 +111,7 @@ struct nvmm_x86_exit {
 		struct nvmm_x86_exit_rdmsr rdmsr;
 		struct nvmm_x86_exit_wrmsr wrmsr;
 		struct nvmm_x86_exit_insn insn;
+		struct nvmm_x86_exit_task task;
 		struct nvmm_x86_exit_invalid inv;
 	} u;
 	struct {

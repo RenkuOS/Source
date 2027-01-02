@@ -107,6 +107,14 @@ struct nvmm_comm_page {
 	/* Event. */
 	bool event_commit;
 	struct nvmm_vcpu_event event;
+
+	/*
+	 * 32-bit PAE: the page directory pointers that belong to the CR3 in the
+	 * state. libnvmm fills them in when it changes CR3 itself, because Intel
+	 * CPUs don't read them from guest memory on a VM entry.
+	 */
+	bool pdptes_commit;
+	uint64_t pdptes[4];
 };
 
 #endif

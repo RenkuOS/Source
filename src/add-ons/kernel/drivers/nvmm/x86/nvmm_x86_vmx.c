@@ -2306,6 +2306,68 @@ vmx_exit_evt(struct vmx_cpudata *cpudata)
 	cpudata->evt_pending = true;
 }
 
+#define VMX_QUAL_TASK_SELECTOR		__BITS(15,0)
+#define VMX_QUAL_TASK_SOURCE		__BITS(31,30)
+
+/*
+ * VMX can't switch tasks in the guest, so every attempt exits. libnvmm does the
+ * switch, it has access to the guest memory. Called after vmx_exit_evt().
+ */
+static void
+vmx_exit_task(struct vmx_cpudata *cpudata, struct nvmm_vcpu_exit *exit)
+{
+	struct nvmm_x86_exit_task *task = &exit->u.task;
+	uint64_t qual, info, intstate;
+	bool is_insn = true;
+
+	task->has_error = false;
+	task->error = 0;
+
+	qual = vmx_vmread(VMCS_EXIT_QUALIFICATION);
+	task->selector = __SHIFTOUT(qual, VMX_QUAL_TASK_SELECTOR);
+	task->source = __SHIFTOUT(qual, VMX_QUAL_TASK_SOURCE);
+
+	intstate = vmx_vmread(VMCS_GUEST_INTERRUPTIBILITY);
+	intstate &= ~(INT_STATE_STI|INT_STATE_MOVSS);
+
+	info = vmx_vmread(VMCS_IDT_VECTORING_INFO);
+	if (task->source == NVMM_X86_TASK_GATE &&
+	    (info & INTR_INFO_VALID) != 0) {
+		switch (__SHIFTOUT(info, INTR_INFO_TYPE)) {
+		case INTR_TYPE_SW_INT:
+		case INTR_TYPE_SW_EXC:
+		case INTR_TYPE_PRIV_SW_EXC:
+			break;
+		case INTR_TYPE_NMI:
+			intstate |= INT_STATE_NMI;
+			/* FALLTHROUGH */
+		default:
+			is_insn = false;
+			break;
+		}
+
+		if (info & INTR_INFO_ERROR) {
+			task->has_error = true;
+			task->error = vmx_vmread(VMCS_IDT_VECTORING_ERROR);
+		}
+
+		/* The task switch delivers the event, don't re-inject it. */
+		vmx_vmwrite(VMCS_ENTRY_INTR_INFO, 0);
+		cpudata->evt_pending = false;
+	} else if (task->source == NVMM_X86_TASK_IRET) {
+		intstate &= ~INT_STATE_NMI;
+	}
+
+	vmx_vmwrite(VMCS_GUEST_INTERRUPTIBILITY, intstate);
+
+	task->npc = vmx_vmread(VMCS_GUEST_RIP);
+	if (is_insn) {
+		task->npc += vmx_vmread(VMCS_EXIT_INSTRUCTION_LENGTH);
+	}
+
+	exit->reason = NVMM_VCPU_EXIT_TASK_SWITCH;
+}
+
 #define VMX_SEG_ATTRIB_TYPE		__BITS(3,0)
 #define VMX_SEG_ATTRIB_S		__BIT(4)
 #define VMX_SEG_ATTRIB_DPL		__BITS(6,5)
@@ -2403,6 +2465,9 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		case VMCS_EXITCODE_EXT_INT:
 			exit->reason = NVMM_VCPU_EXIT_NONE;
+			break;
+		case VMCS_EXITCODE_TASK_SWITCH:
+			vmx_exit_task(cpudata, exit);
 			break;
 		case VMCS_EXITCODE_CPUID:
 			vmx_exit_cpuid(mach, vcpu, exit);
@@ -2677,8 +2742,15 @@ vmx_vcpu_setstate(struct nvmm_cpu *vcpu)
 
 		cpudata->gcr2 = state->crs[NVMM_X64_CR_CR2];
 
-		/* XXX We are not handling PDPTE here. */
+		/* XXX PDPTEs are only handled if libnvmm changed CR3. */
 		vmx_vmwrite(VMCS_GUEST_CR3, state->crs[NVMM_X64_CR_CR3]);
+		if (comm->pdptes_commit) {
+			comm->pdptes_commit = false;
+			vmx_vmwrite(VMCS_GUEST_PDPTE0, comm->pdptes[0]);
+			vmx_vmwrite(VMCS_GUEST_PDPTE1, comm->pdptes[1]);
+			vmx_vmwrite(VMCS_GUEST_PDPTE2, comm->pdptes[2]);
+			vmx_vmwrite(VMCS_GUEST_PDPTE3, comm->pdptes[3]);
+		}
 
 		/* CR4_VMXE is mandatory. */
 		vmx_vmwrite(VMCS_GUEST_CR4,

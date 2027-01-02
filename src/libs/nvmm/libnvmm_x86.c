@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <stddef.h>
 
 #include <machine/psl.h>
 
@@ -3804,4 +3805,421 @@ out:
 error:
 	errno = ENODEV;
 	return -1;
+}
+
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Hardware task switching. Intel CPUs can't do this in a guest, the kernel
+ * hands every attempt to us. 32-bit TSSes only. The debug trap flag of the TSS
+ * is ignored.
+ */
+
+#define CR0_TS		__BIT(3)
+
+#define DR7_LOCAL	0x155	/* L0-L3 and LE */
+
+#define SEL_RPL(sel)	((sel) & 3)
+#define SEL_IS_LDT(sel)	(((sel) & 4) != 0)
+#define SEL_OFFSET(sel)	((sel) & ~7U)
+#define SEL_IS_NULL(sel)	(((sel) & ~3U) == 0)
+
+/* System descriptor types. */
+#define SDT_LDT		2
+#define SDT_TSS32_AVAIL	9
+#define SDT_TSS32_BUSY	11
+#define SDT_TSS_BUSY	2	/* the bit that differs */
+
+/* Code and data descriptor type bits. */
+#define SDT_ACCESSED	1
+#define SDT_RW		2	/* data: writable, code: readable */
+#define SDT_CONFORM	4	/* code only */
+#define SDT_CODE	8
+
+#define DESC_TYPE_OFFSET	5	/* of the byte with type, S, DPL, P */
+#define DESC_DPL(desc)		((int)((desc) >> 45) & 3)
+
+#define PDPTE_RESERVED	0xFFF00000000001E6ULL	/* 63-52, 8-5, 2-1 */
+
+struct x86_tss32 {
+	uint32_t link;
+	uint32_t stacks[6];
+	uint32_t cr3;
+	/* The CPU saves eip to segs on a task switch. */
+	uint32_t eip;
+	uint32_t eflags;
+	uint32_t gprs[8];	/* same order as NVMM_X64_GPR_* */
+	uint32_t segs[6];	/* same order as NVMM_X64_SEG_* */
+	uint32_t ldt;
+	uint16_t trap;
+	uint16_t iomap;
+};
+CTASSERT(sizeof(struct x86_tss32) == 104);
+
+#define TSS32_SAVE_START	offsetof(struct x86_tss32, eip)
+#define TSS32_SAVE_SIZE		\
+	(offsetof(struct x86_tss32, ldt) - TSS32_SAVE_START)
+
+/*
+ * Access guest memory the way the CPU does for descriptor tables and TSSes. The
+ * caller makes sure that the state says ring 0. Doesn't inject page faults.
+ */
+static bool
+task_mem(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu, uint64_t gva,
+    void *data, size_t size, bool write)
+{
+	nvmm_prot_t want = write ? NVMM_PROT_WRITE : NVMM_PROT_READ;
+	uint8_t *buf = data;
+	nvmm_prot_t prot;
+	gpaddr_t gpa;
+	uintptr_t hva;
+	size_t chunk;
+
+	while (size > 0) {
+		gva &= 0xFFFFFFFF;
+		chunk = MIN(size, PAGE_SIZE - (gva & PAGE_MASK));
+
+		if (x86_gva_to_gpa(mach, vcpu, gva, &gpa, want, &prot,
+		    false) != EMUL_SUCCESS)
+			return false;
+		if (nvmm_gpa_to_hva(mach, gpa, &hva, &prot) != 0 ||
+		    (prot & want) == 0)
+			return false;
+
+		if (write)
+			memcpy_to_guest((void *)hva, buf, chunk);
+		else
+			memcpy_from_guest(buf, (void *)hva, chunk);
+
+		gva += chunk;
+		buf += chunk;
+		size -= chunk;
+	}
+
+	return true;
+}
+
+static void
+task_parse_desc(struct nvmm_x64_state_seg *seg, uint16_t sel, uint64_t desc)
+{
+	memset(seg, 0, sizeof(*seg));
+	seg->selector = sel;
+	seg->base = ((desc >> 16) & 0xFFFFFF) | ((desc >> 56) << 24);
+	seg->limit = (desc & 0xFFFF) | (((desc >> 48) & 0xF) << 16);
+	seg->attrib.type = (desc >> 40) & 0xF;
+	seg->attrib.s = (desc >> 44) & 1;
+	seg->attrib.dpl = DESC_DPL(desc);
+	seg->attrib.p = (desc >> 47) & 1;
+	seg->attrib.avl = (desc >> 52) & 1;
+	seg->attrib.def = (desc >> 54) & 1;
+	seg->attrib.g = (desc >> 55) & 1;
+	if (seg->attrib.g)
+		seg->limit = (seg->limit << 12) | 0xFFF;
+}
+
+static bool
+task_read_desc(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu, uint16_t sel,
+    struct nvmm_x64_state_seg *seg, uint64_t *gva)
+{
+	struct nvmm_x64_state *state = vcpu->state;
+	struct nvmm_x64_state_seg *table;
+	uint64_t desc;
+
+	table = &state->segs[SEL_IS_LDT(sel) ?
+	    NVMM_X64_SEG_LDT : NVMM_X64_SEG_GDT];
+	if (SEL_IS_LDT(sel) && !table->attrib.p)
+		return false;
+	if (SEL_OFFSET(sel) + sizeof(desc) - 1 > table->limit)
+		return false;
+
+	*gva = table->base + SEL_OFFSET(sel);
+	if (!task_mem(mach, vcpu, *gva, &desc, sizeof(desc), false))
+		return false;
+
+	task_parse_desc(seg, sel, desc);
+	return true;
+}
+
+/* Set or clear bits in the type of a descriptor in guest memory. */
+static bool
+task_update_desc(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    uint64_t gva, uint8_t set, uint8_t clear)
+{
+	uint8_t type, new_type;
+
+	gva += DESC_TYPE_OFFSET;
+	if (!task_mem(mach, vcpu, gva, &type, sizeof(type), false))
+		return false;
+	new_type = (type | set) & ~clear;
+	if (new_type == type)
+		return true;
+	return task_mem(mach, vcpu, gva, &new_type, sizeof(new_type), true);
+}
+
+/* Load the segment register idx of the new task. */
+static bool
+task_load_seg(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu, int idx,
+    uint16_t sel, int cpl)
+{
+	struct nvmm_x64_state_seg *seg = &((struct nvmm_x64_state *)
+	    vcpu->state)->segs[idx];
+	struct nvmm_x64_state_seg new_seg;
+	bool is_code, is_conform;
+	uint64_t gva;
+	int type, dpl;
+
+	if (SEL_IS_NULL(sel)) {
+		if (idx == NVMM_X64_SEG_CS || idx == NVMM_X64_SEG_SS)
+			return false;
+		memset(seg, 0, sizeof(*seg));
+		seg->selector = sel;
+		return true;
+	}
+
+	if (!task_read_desc(mach, vcpu, sel, &new_seg, &gva))
+		return false;
+	if (!new_seg.attrib.s || !new_seg.attrib.p)
+		return false;
+
+	type = new_seg.attrib.type;
+	dpl = new_seg.attrib.dpl;
+	is_code = (type & SDT_CODE) != 0;
+	is_conform = is_code && (type & SDT_CONFORM) != 0;
+
+	switch (idx) {
+	case NVMM_X64_SEG_CS:
+		if (!is_code || (is_conform ? dpl > cpl : dpl != cpl))
+			return false;
+		break;
+	case NVMM_X64_SEG_SS:
+		if (is_code || (type & SDT_RW) == 0 || dpl != cpl ||
+		    SEL_RPL(sel) != cpl)
+			return false;
+		break;
+	default:
+		if (is_code && (type & SDT_RW) == 0)
+			return false;
+		if (!is_conform && (dpl < cpl || dpl < SEL_RPL(sel)))
+			return false;
+		break;
+	}
+
+	if (!task_update_desc(mach, vcpu, gva, SDT_ACCESSED, 0))
+		return false;
+	new_seg.attrib.type |= SDT_ACCESSED;
+	*seg = new_seg;
+	return true;
+}
+
+static void
+task_load_seg_vm86(struct nvmm_x64_state_seg *seg, uint16_t sel)
+{
+	memset(seg, 0, sizeof(*seg));
+	seg->selector = sel;
+	seg->base = (uint64_t)sel << 4;
+	seg->limit = 0xFFFF;
+	seg->attrib.type = SDT_RW | SDT_ACCESSED;
+	seg->attrib.s = 1;
+	seg->attrib.dpl = 3;
+	seg->attrib.p = 1;
+}
+
+/* With PAE the CPU loads the four page directory pointers together with CR3. */
+static bool
+task_load_pdptes(struct nvmm_machine *mach, uint64_t cr3, uint64_t *pdptes)
+{
+	nvmm_prot_t prot;
+	uintptr_t hva;
+	size_t i;
+
+	if (nvmm_gpa_to_hva(mach, cr3 & CR3_FRAME_32BIT_PAE, &hva, &prot) != 0)
+		return false;
+	memcpy_from_guest(pdptes, (void *)hva, 4 * sizeof(uint64_t));
+
+	for (i = 0; i < 4; i++) {
+		if ((pdptes[i] & PTE_P) == 0)
+			continue;
+		/* A VM entry fails if a reserved bit is set. */
+		if ((pdptes[i] & PDPTE_RESERVED) != 0)
+			return false;
+		if (nvmm_gpa_to_hva(mach, pdptes[i] & PTE_FRAME, &hva,
+		    &prot) != 0)
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * Returns false if the guest can't continue. The state in the comm page may be
+ * half changed then, but nothing of it is committed.
+ */
+static bool
+task_switch(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
+    const struct nvmm_x86_exit_task *task)
+{
+	struct nvmm_x64_state *state = vcpu->state;
+	struct nvmm_comm_page *comm = mach->pages[vcpu->cpuid];
+	struct nvmm_x64_state_seg *segs = state->segs;
+	struct nvmm_x64_state_seg new_tr, *ss = &segs[NVMM_X64_SEG_SS];
+	struct x86_tss32 old_tss, new_tss;
+	uint64_t new_gva, old_gva, pdptes[4], sp_mask;
+	bool nested, use_pdptes = false;
+	uint32_t link, error, sp;
+	int cpl, i;
+
+	/* x86_gva_to_gpa() takes the privilege level from here. */
+	ss->attrib.dpl = 0;
+
+	/*
+	 * The CPU checked the privileges and the new TSS before the exit, and
+	 * raised the faults. This is for 16-bit TSSes, which are not supported,
+	 * and for guests that changed the new TSS since.
+	 */
+	if (segs[NVMM_X64_SEG_TR].attrib.type != SDT_TSS32_BUSY)
+		return false;
+	if (SEL_IS_NULL(task->selector) || SEL_IS_LDT(task->selector) ||
+	    !task_read_desc(mach, vcpu, task->selector, &new_tr, &new_gva) ||
+	    new_tr.attrib.s || new_tr.attrib.type !=
+	    (task->source == NVMM_X86_TASK_IRET ?
+	    SDT_TSS32_BUSY : SDT_TSS32_AVAIL) ||
+	    !new_tr.attrib.p || new_tr.limit < sizeof(new_tss) - 1)
+		return false;
+	if (!task_mem(mach, vcpu, new_tr.base, &new_tss, sizeof(new_tss),
+	    false))
+		return false;
+
+	/* Save the old task. */
+	memset(&old_tss, 0, sizeof(old_tss));
+	old_tss.eip = task->npc;
+	old_tss.eflags = state->gprs[NVMM_X64_GPR_RFLAGS];
+	if (task->source == NVMM_X86_TASK_IRET)
+		old_tss.eflags &= ~PSL_NT;
+	for (i = 0; i < 8; i++)
+		old_tss.gprs[i] = state->gprs[i];
+	for (i = 0; i < 6; i++)
+		old_tss.segs[i] = segs[i].selector;
+	if (!task_mem(mach, vcpu, segs[NVMM_X64_SEG_TR].base + TSS32_SAVE_START,
+	    &old_tss.eip, TSS32_SAVE_SIZE, true))
+		return false;
+
+	/* Update the busy bits and the link to the old task. */
+	nested = task->source == NVMM_X86_TASK_CALL ||
+	    task->source == NVMM_X86_TASK_GATE;
+	if (!nested) {
+		old_gva = segs[NVMM_X64_SEG_GDT].base +
+		    SEL_OFFSET(segs[NVMM_X64_SEG_TR].selector);
+		if (!task_update_desc(mach, vcpu, old_gva, 0, SDT_TSS_BUSY))
+			return false;
+	}
+	if (!task_update_desc(mach, vcpu, new_gva, SDT_TSS_BUSY, 0))
+		return false;
+	if (nested) {
+		link = segs[NVMM_X64_SEG_TR].selector;
+		if (!task_mem(mach, vcpu, new_tr.base, &link, sizeof(link),
+		    true))
+			return false;
+		new_tss.eflags |= PSL_NT;
+	}
+
+	/* Load the new task. */
+	new_tr.attrib.type = SDT_TSS32_BUSY;
+	segs[NVMM_X64_SEG_TR] = new_tr;
+
+	if ((state->crs[NVMM_X64_CR_CR0] & CR0_PG) != 0 &&
+	    state->crs[NVMM_X64_CR_CR3] != new_tss.cr3) {
+		state->crs[NVMM_X64_CR_CR3] = new_tss.cr3;
+		if (state->crs[NVMM_X64_CR_CR4] & CR4_PAE) {
+			if (!task_load_pdptes(mach, new_tss.cr3, pdptes))
+				return false;
+			use_pdptes = true;
+		}
+	}
+	state->crs[NVMM_X64_CR_CR0] |= CR0_TS;
+	state->drs[NVMM_X64_DR_DR7] &= ~(uint64_t)DR7_LOCAL;
+
+	state->gprs[NVMM_X64_GPR_RIP] = new_tss.eip;
+	state->gprs[NVMM_X64_GPR_RFLAGS] =
+	    (new_tss.eflags & ~PSL_MBZ) | PSL_MBO;
+	for (i = 0; i < 8; i++)
+		state->gprs[i] = new_tss.gprs[i];
+
+	memset(&segs[NVMM_X64_SEG_LDT], 0, sizeof(segs[NVMM_X64_SEG_LDT]));
+	if (!SEL_IS_NULL(new_tss.ldt & 0xFFFF)) {
+		struct nvmm_x64_state_seg ldt;
+		uint64_t gva;
+
+		if (SEL_IS_LDT(new_tss.ldt) ||
+		    !task_read_desc(mach, vcpu, new_tss.ldt, &ldt, &gva) ||
+		    ldt.attrib.s || ldt.attrib.type != SDT_LDT ||
+		    !ldt.attrib.p)
+			return false;
+		segs[NVMM_X64_SEG_LDT] = ldt;
+	}
+
+	if (new_tss.eflags & PSL_VM) {
+		cpl = 3;
+		for (i = 0; i < 6; i++)
+			task_load_seg_vm86(&segs[i], new_tss.segs[i]);
+	} else {
+		cpl = SEL_RPL(new_tss.segs[NVMM_X64_SEG_CS]);
+		for (i = 0; i < 6; i++) {
+			if (!task_load_seg(mach, vcpu, i, new_tss.segs[i],
+			    cpl))
+				return false;
+			ss->attrib.dpl = 0;
+		}
+	}
+	ss->attrib.dpl = cpl;
+
+	if (task->has_error) {
+		sp_mask = ss->attrib.def ? 0xFFFFFFFF : 0xFFFF;
+		sp = state->gprs[NVMM_X64_GPR_RSP];
+		sp = (sp & ~sp_mask) | ((sp - sizeof(error)) & sp_mask);
+		error = task->error;
+		if (!task_mem(mach, vcpu, ss->base + (sp & sp_mask), &error,
+		    sizeof(error), true))
+			return false;
+		state->gprs[NVMM_X64_GPR_RSP] = sp;
+	}
+
+	if (use_pdptes) {
+		memcpy(comm->pdptes, pdptes, sizeof(pdptes));
+		comm->pdptes_commit = true;
+	}
+	nvmm_vcpu_setstate(mach, vcpu, NVMM_X64_STATE_SEGS |
+	    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_CRS | NVMM_X64_STATE_DRS);
+	return true;
+}
+
+/*
+ * Called for NVMM_VCPU_EXIT_TASK_SWITCH, hides it from the emulator. If the
+ * switch isn't possible the emulator sees a shutdown, as after a triple fault.
+ */
+static int
+x86_handle_task_switch(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
+{
+	struct nvmm_x64_state *state = vcpu->state;
+	struct nvmm_comm_page *comm = mach->pages[vcpu->cpuid];
+	struct nvmm_vcpu_exit *exit = vcpu->exit;
+	struct nvmm_x86_exit_task task = exit->u.task;
+	int ret;
+
+	ret = nvmm_vcpu_getstate(mach, vcpu,
+	    NVMM_X64_STATE_SEGS | NVMM_X64_STATE_GPRS | NVMM_X64_STATE_CRS |
+	    NVMM_X64_STATE_DRS | NVMM_X64_STATE_MSRS);
+	if (ret == -1)
+		return -1;
+
+	memset(&exit->u, 0, sizeof(exit->u));
+	if (task_switch(mach, vcpu, &task)) {
+		exit->reason = NVMM_VCPU_EXIT_NONE;
+		exit->exitstate.rflags = state->gprs[NVMM_X64_GPR_RFLAGS];
+	} else {
+		exit->reason = NVMM_VCPU_EXIT_SHUTDOWN;
+		/* Drop what task_switch() changed. */
+		comm->state_cached = 0;
+	}
+
+	return 0;
 }
