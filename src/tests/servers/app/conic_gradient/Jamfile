@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app conic_gradient ;
+
+# Tests the running app_server.
+SimpleTest conic_gradient_test :
+	conic_gradient_test.cpp
+	: be [ TargetLibsupc++ ]
+;

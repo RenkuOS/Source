@@ -27,7 +27,11 @@
 	\class BGradientConic
 	\ingroup interface
 	\ingroup libbe
-	\brief Undocumented class.
+	\brief A gradient whose colors make one full turn around a center.
+
+	The first color starts at Angle(), and the others follow counterclockwise.
+	Like those of arcs, the angle is in degrees, counterclockwise from the
+	positive x axis.
 
 	\since Haiku R1
 */
