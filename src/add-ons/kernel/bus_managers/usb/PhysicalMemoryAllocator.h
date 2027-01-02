@@ -62,7 +62,7 @@ private:
 
 		uint32						fDebugBase;
 		uint32						fDebugChunkSize;
-		uint64						fDebugUseMap;
+		int64						fDebugUseMap;
 };
 
 #endif // !_PHYSICAL_MEMORY_ALLOCATOR_H_

@@ -797,6 +797,8 @@ XHCI::XHCI(pci_info *info, 	pci_device_module_info* pci, pci_device* device, Sta
 		fErstArea(-1),
 		fDcbaArea(-1),
 		fCmdCompSem(-1),
+		fKdlFinishedPending(0),
+		fKdlCmdPending(0),
 		fStopThreads(false),
 		fGone(0),
 		fRootHub(NULL),
@@ -1550,10 +1552,13 @@ XHCI::SubmitNormalRequest(Transfer *transfer)
 	// give an isochronous transfer one contiguous buffer instead, and point
 	// each packet's TRB into it at its cumulative offset.
 	xhci_td* td;
-	if (isochronousData != NULL)
+	if (isochronousData != NULL) {
 		td = CreateDescriptor(trbCount, 1, fragmentLength);
-	else
-		td = CreateDescriptor(trbCount, trbCount, trbSize);
+	} else {
+		size_t bufferSize = trbCount == 1
+			? min_c((size_t)fragmentLength, trbSize) : trbSize;
+		td = CreateDescriptor(trbCount, trbCount, bufferSize);
+	}
 	if (td == NULL)
 		return B_NO_MEMORY;
 
@@ -1928,9 +1933,40 @@ XHCI::StartDebugTransfer(Transfer *transfer)
 		mutex_unlock(&fFinishedLock);
 		return B_WOULD_BLOCK;
 	}
+
+	// If the endpoint already has an interrupt IN TD at the head of its ring
+	// (either a pre-KDL driver TD or a detached KDL TD from a prior session),
+	// reuse/observe it instead of queueing another TD behind it and losing the
+	// first keypress.
+	xhci_td *existingTD = NULL;
+	if ((pipe->Type() & USB_OBJECT_INTERRUPT_PIPE) != 0
+		&& pipe->Direction() == Pipe::In && !transfer->IsPhysical()) {
+		xhci_td *head = endpoint->td_list.Head();
+		if (head != NULL) {
+			if (head->transfer == NULL && head->kdl_allocated
+				&& head->buffers != NULL
+				&& head->buffer_size * head->buffer_count
+					>= transfer->FragmentLength()) {
+				head->transfer = transfer;
+				existingTD = head;
+			} else if (head->transfer != NULL
+				&& head->transfer != transfer
+				&& !head->transfer->IsPhysical()
+				&& head->transfer->FragmentLength()
+					>= transfer->FragmentLength()) {
+				existingTD = head;
+			}
+		}
+	}
+
 	mutex_unlock(&endpoint->lock);
 	mutex_unlock(&fFinishedLock);
 	mutex_unlock(&fEventLock);
+
+	if (existingTD != NULL) {
+		transfer->SetCallback(NULL, existingTD);
+		return B_OK;
+	}
 
 	status_t status = SubmitTransfer(transfer);
 	if (status != B_OK)
@@ -1953,26 +1989,87 @@ XHCI::CheckDebugTransfer(Transfer *transfer)
 
 	// Process events once, and then look for it in the finished list.
 	ProcessEvents();
-	for (xhci_td *td = fFinishedList.Head(); td != NULL; td = fFinishedList.GetNext(td)) {
-		if (td != transfer_td)
+	if (mutex_trylock(&fFinishedLock) != B_OK)
+		return B_DEV_PENDING;
+
+	xhci_td *td = fFinishedList.Head();
+	while (td != NULL) {
+		xhci_td *next = fFinishedList.GetNext(td);
+		if (td != transfer_td) {
+			if (td->transfer == NULL && td->kdl_allocated) {
+				fFinishedList.Remove(td);
+				mutex_unlock(&fFinishedLock);
+				FreeDescriptor(td);
+				if (mutex_trylock(&fFinishedLock) != B_OK)
+					return B_DEV_PENDING;
+				td = fFinishedList.Head();
+				continue;
+			}
+			td = next;
 			continue;
-
-		// We've found it!
-		fFinishedList.Remove(td);
-
-		bool directionIn = (transfer->TransferPipe()->Direction() != Pipe::Out);
-		status_t status = (td->trb_completion_code == COMP_SUCCESS
-			|| td->trb_completion_code == COMP_SHORT_PACKET) ? B_OK : B_ERROR;
-
-		if (status == B_OK && directionIn && !transfer->IsPhysical()) {
-			ReadDescriptor(td, transfer->Vector(), transfer->VectorCount(),
-				transfer->IsPhysical());
 		}
 
-		FreeDescriptor(td);
+		// Only remove and free TDs allocated by this KDL transfer. A borrowed
+		// pre-KDL driver TD stays on fFinishedList for FinishTransfers() if
+		// KDL exits, and is marked COMP_STOPPED so KDL keystrokes are not
+		// replayed to userspace while usb_hid cleanly re-arms its transfer.
+		const bool ownedByDebug = (td->transfer == transfer);
+		const uint8 completionCode = td->trb_completion_code;
+		const int32 tdTransferred = td->td_transferred;
+		const int32 trbLeft = td->trb_left;
+		if (ownedByDebug)
+			fFinishedList.Remove(td);
+		else
+			td->trb_completion_code = COMP_STOPPED;
+		mutex_unlock(&fFinishedLock);
+
+		bool directionIn = (transfer->TransferPipe()->Direction() != Pipe::Out);
+		status_t status = (completionCode == COMP_SUCCESS
+			|| completionCode == COMP_SHORT_PACKET) ? B_OK : B_ERROR;
+
+		size_t fragmentLength = transfer->FragmentLength();
+		size_t actualLength = fragmentLength;
+		if (completionCode != COMP_SUCCESS) {
+			if (tdTransferred >= 0)
+				actualLength = (size_t)tdTransferred;
+			else if (trbLeft >= 0 && (size_t)trbLeft <= fragmentLength)
+				actualLength = fragmentLength - (size_t)trbLeft;
+			else
+				actualLength = 0;
+			if (actualLength > fragmentLength)
+				actualLength = fragmentLength;
+		}
+
+		if (status == B_OK && directionIn && !transfer->IsPhysical()) {
+			generic_io_vec *vector = transfer->Vector();
+			size_t vectorCount = transfer->VectorCount();
+			for (size_t i = 0; i < vectorCount; i++)
+				memset((void *)(addr_t)vector[i].base, 0, vector[i].length);
+
+			if (actualLength > 0) {
+				ReadDescriptor(td, vector, vectorCount, transfer->IsPhysical());
+				// Zero any trailing bytes past actualLength on short packets.
+				size_t offset = 0;
+				for (size_t i = 0; i < vectorCount; i++) {
+					if (offset + vector[i].length > actualLength) {
+						size_t keep = offset < actualLength
+							? actualLength - offset : 0;
+						memset((uint8 *)(addr_t)vector[i].base + keep, 0,
+							vector[i].length - keep);
+					}
+					offset += vector[i].length;
+				}
+			}
+		}
+
+		set_debug_variable("_usbTransferActualLength", (uint64)actualLength);
+
+		if (ownedByDebug)
+			FreeDescriptor(td);
 		transfer->SetCallback(NULL, NULL);
 		return status;
 	}
+	mutex_unlock(&fFinishedLock);
 
 	// We didn't find it.
 	spin(75);
@@ -1983,8 +2080,24 @@ XHCI::CheckDebugTransfer(Transfer *transfer)
 void
 XHCI::CancelDebugTransfer(Transfer *transfer)
 {
-	while (CheckDebugTransfer(transfer) == B_DEV_PENDING)
-		spin(100);
+	xhci_td *transfer_td = (xhci_td *)transfer->CallbackCookie();
+	if (transfer_td == NULL)
+		return;
+
+	// Borrowed pre-KDL driver TD: simply stop observing it.
+	if (transfer_td->transfer != transfer) {
+		transfer->SetCallback(NULL, NULL);
+		return;
+	}
+
+	// Reap immediately if it already completed; otherwise detach the static
+	// KDL Transfer so exiting KDL does not hang waiting for a keypress. When
+	// the TD later completes, FinishTransfers() sees transfer == NULL and
+	// frees it back to the PMA debug pool via FreeDescriptor().
+	if (CheckDebugTransfer(transfer) == B_DEV_PENDING) {
+		transfer_td->transfer = NULL;
+		transfer->SetCallback(NULL, NULL);
+	}
 }
 
 
@@ -2038,20 +2151,24 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 {
 	const bool inKDL = debug_debugger_running();
 
-	xhci_td *result;
+	xhci_td *result = NULL;
 	if (!inKDL) {
 		result = (xhci_td*)calloc(1, sizeof(xhci_td));
 	} else {
 		// Just use the physical memory allocator while in KDL; it's less
 		// secure than using the regular heap, but it's easier to deal with.
 		phys_addr_t dummy;
-		_AllocateChunk((void **)&result, &dummy, sizeof(xhci_td));
+		if (_AllocateChunk((void **)&result, &dummy, sizeof(xhci_td)) != B_OK)
+			result = NULL;
+		else
+			memset(result, 0, sizeof(xhci_td));
 	}
 
 	if (result == NULL) {
 		TRACE_ERROR("failed to allocate a transfer descriptor\n");
 		return NULL;
 	}
+	result->kdl_allocated = inKDL;
 
 	// We always allocate 1 more TRB than requested, so that
 	// _LinkDescriptorForPipe() has room to insert a link TRB.
@@ -2067,19 +2184,25 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 	result->trb_count = trbCount;
 	result->trb_used = 0;
 
-	if (bufferSize > 0) {
+	if (bufferSize > 0 && bufferCount > 0) {
 		// Due to how the USB stack allocates physical memory, we can't just
 		// request one large chunk the size of the transfer, and so instead we
 		// create a series of buffers as requested by our caller.
 
 		// We store the buffer pointers and addresses in one memory block.
+		size_t buffersInfoSize = bufferCount
+			* (sizeof(void*) + sizeof(phys_addr_t));
 		if (!inKDL) {
 			result->buffers = (void**)calloc(bufferCount,
 				(sizeof(void*) + sizeof(phys_addr_t)));
 		} else {
 			phys_addr_t dummy;
-			_AllocateChunk((void **)&result->buffers, &dummy,
-				bufferCount * (sizeof(void*) + sizeof(phys_addr_t)));
+			if (_AllocateChunk((void **)&result->buffers, &dummy,
+					buffersInfoSize) != B_OK) {
+				result->buffers = NULL;
+			} else {
+				memset(result->buffers, 0, buffersInfoSize);
+			}
 		}
 		if (result->buffers == NULL) {
 			TRACE_ERROR("unable to allocate space for buffer infos\n");
@@ -2102,6 +2225,8 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 				FreeDescriptor(result);
 				return NULL;
 			}
+			if (inKDL)
+				memset(result->buffers[0], 0, totalSize);
 			for (uint32 i = 1; i < bufferCount; i++) {
 				result->buffers[i] = (void*)((addr_t)(result->buffers[i - 1])
 					+ bufferSize);
@@ -2119,6 +2244,8 @@ XHCI::CreateDescriptor(uint32 trbCount, uint32 bufferCount, size_t bufferSize)
 					FreeDescriptor(result);
 					return NULL;
 				}
+				if (inKDL)
+					memset(result->buffers[i], 0, bufferSize);
 			}
 		}
 	} else {
@@ -2144,7 +2271,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 	if (descriptor == NULL)
 		return;
 
-	const bool inKDL = debug_debugger_running();
+	const bool kdlAllocated = descriptor->kdl_allocated;
 
 	if (descriptor->trbs != NULL) {
 		_FreeChunk(descriptor->trbs, descriptor->trb_addr,
@@ -2155,8 +2282,10 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 		size_t totalSize = descriptor->buffer_size * descriptor->buffer_count;
 		if (totalSize < (32 * B_PAGE_SIZE)) {
 			// This was allocated as one contiguous buffer.
-			_FreeChunk(descriptor->buffers[0], descriptor->buffer_addrs[0],
-				totalSize);
+			if (descriptor->buffers[0] != NULL) {
+				_FreeChunk(descriptor->buffers[0], descriptor->buffer_addrs[0],
+					totalSize);
+			}
 		} else {
 			for (uint32 i = 0; i < descriptor->buffer_count; i++) {
 				if (descriptor->buffers[i] == NULL)
@@ -2166,7 +2295,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 			}
 		}
 
-		if (!inKDL) {
+		if (!kdlAllocated) {
 			free(descriptor->buffers);
 		} else {
 			_FreeChunk(descriptor->buffers, 0,
@@ -2174,7 +2303,7 @@ XHCI::FreeDescriptor(xhci_td *descriptor)
 		}
 	}
 
-	if (!inKDL)
+	if (!kdlAllocated)
 		free(descriptor);
 	else
 		_FreeChunk(descriptor, 0, sizeof(xhci_td));
@@ -2827,8 +2956,12 @@ XHCI::_LinkDescriptorForPipe(xhci_td *descriptor, xhci_endpoint *endpoint)
 {
 	TRACE("link descriptor for pipe\n");
 
-	// Use mutex_trylock first, in case we are in KDL.
-	MutexLocker endpointLocker(&endpoint->lock, mutex_trylock(&endpoint->lock) == B_OK);
+	// Never block on a held mutex while in KDL.
+	const bool inKDL = debug_debugger_running();
+	bool locked = mutex_trylock(&endpoint->lock) == B_OK;
+	if (!locked && inKDL)
+		return B_WOULD_BLOCK;
+	MutexLocker endpointLocker(&endpoint->lock, locked);
 
 	// Checked under the lock: _QuarantineEndpoint() sets the flag with it held.
 	if (endpoint->quarantined)
@@ -3502,7 +3635,10 @@ XHCI::HandleCmdComplete(xhci_trb* trb)
 		TRACE("Received command event\n");
 		fCmdResult[0] = trb->status;
 		fCmdResult[1] = B_LENDIAN_TO_HOST_INT32(trb->flags);
-		release_sem_etc(fCmdCompSem, 1, B_DO_NOT_RESCHEDULE);
+		if (debug_debugger_running())
+			atomic_set(&fKdlCmdPending, 1);
+		else
+			release_sem_etc(fCmdCompSem, 1, B_DO_NOT_RESCHEDULE);
 	} else
 		TRACE_ERROR("received command event for unknown command!\n")
 }
@@ -3532,8 +3668,14 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		return;
 	}
 
-	// Use mutex_trylock first, in case we are in KDL.
-	MutexLocker endpointLocker(endpoint->lock, mutex_trylock(&endpoint->lock) == B_OK);
+	// Never block on a held endpoint lock while in KDL. (If another endpoint's
+	// lock was held by a halted CPU on KDL entry, its event is skipped rather
+	// than deadlocking the debugger.)
+	const bool inKDL = debug_debugger_running();
+	bool locked = mutex_trylock(&endpoint->lock) == B_OK;
+	if (!locked && inKDL)
+		return;
+	MutexLocker endpointLocker(endpoint->lock, locked);
 	if (!endpointLocker.IsLocked()) {
 		// We failed to get the lock. Most likely it was destroyed
 		// while we were waiting for it.
@@ -3662,6 +3804,14 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		// But if we have an unsuccessful completion code, the transfer
 		// likely failed midway; so just accept it anyway.
 		if (offset == (td->trb_used - 1) || completionCode != COMP_SUCCESS) {
+			if (inKDL) {
+				// Verify fFinishedLock is available before unlinking so we
+				// never orphan a TD if the lock is held.
+				if (mutex_trylock(&fFinishedLock) != B_OK)
+					return;
+				mutex_unlock(&fFinishedLock);
+			}
+
 			if (fBayTrail) {
 				// Only genuine successes count as proof of recovery.
 				_NoteTransferResult(endpoint, eventCompletionCode == COMP_SUCCESS
@@ -3675,12 +3825,18 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 			td->trb_left = remainder;
 
 			// add descriptor to finished list
-			if (mutex_trylock(&fFinishedLock) != B_OK)
+			if (mutex_trylock(&fFinishedLock) != B_OK) {
+				if (inKDL)
+					return;
 				mutex_lock(&fFinishedLock);
+			}
 			fFinishedList.Add(td);
 			mutex_unlock(&fFinishedLock);
 
-			release_sem_etc(fFinishTransfersSem, 1, B_DO_NOT_RESCHEDULE);
+			if (inKDL)
+				atomic_set(&fKdlFinishedPending, 1);
+			else
+				release_sem_etc(fFinishTransfersSem, 1, B_DO_NOT_RESCHEDULE);
 			TRACE("HandleTransferComplete td %p done\n", td);
 		} else {
 			TRACE_ERROR("successful TRB 0x%" B_PRIxPHYSADDR " was found, but it wasn't "
@@ -3688,7 +3844,7 @@ XHCI::HandleTransferComplete(xhci_trb* trb)
 		}
 		return;
 	}
-	if (fBayTrail && fRecoveryThread >= 0) {
+	if (!inKDL && fBayTrail && fRecoveryThread >= 0) {
 		_HandleUnmatchedTransfer(endpoint, endpointLocker, eventCompletionCode,
 			source);
 		return;
@@ -4533,12 +4689,22 @@ XHCI::CompleteEvents()
 void
 XHCI::ProcessEvents()
 {
-	// Use mutex_trylock first, in case we are in KDL.
-	MutexLocker locker(fEventLock, mutex_trylock(&fEventLock) == B_OK);
+	// Never block on a held event lock while in KDL.
+	const bool inKDL = debug_debugger_running();
+	bool locked = mutex_trylock(&fEventLock) == B_OK;
+	if (!locked && inKDL)
+		return;
+	MutexLocker locker(fEventLock, locked);
 	if (!locker.IsLocked()) {
 		// We failed to get the lock. This really should not happen.
 		TRACE_ERROR("failed to acquire event lock!\n");
 		return;
+	}
+	if (inKDL) {
+		// Do not drain the shared event ring if fFinishedLock is held.
+		if (mutex_trylock(&fFinishedLock) != B_OK)
+			return;
+		mutex_unlock(&fFinishedLock);
 	}
 
 	uint16 i = fEventIdx;
@@ -4597,6 +4763,13 @@ XHCI::ProcessEvents()
 	fEventCcs = j;
 
 	_SetEventDequeue(i, ERDP_BUSY);
+
+	if (!inKDL) {
+		if (atomic_get_and_set(&fKdlFinishedPending, 0) != 0)
+			release_sem_etc(fFinishTransfersSem, 1, B_DO_NOT_RESCHEDULE);
+		if (atomic_get_and_set(&fKdlCmdPending, 0) != 0)
+			release_sem_etc(fCmdCompSem, 1, B_DO_NOT_RESCHEDULE);
+	}
 }
 
 

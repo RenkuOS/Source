@@ -63,6 +63,7 @@ struct xhci_td : public DoublyLinkedListLinkImpl<xhci_td> {
 	uint8		trb_completion_code;
 	int32		td_transferred;
 	int32		trb_left;
+	bool		kdl_allocated;
 };
 
 
@@ -338,6 +339,8 @@ private:
 			spinlock			fSpinlock;
 
 			sem_id				fCmdCompSem;
+			int32				fKdlFinishedPending;
+			int32				fKdlCmdPending;
 			bool				fStopThreads;
 			int32				fGone;
 				// the controller has disappeared from the bus
