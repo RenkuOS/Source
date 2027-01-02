@@ -4270,7 +4270,8 @@ copy_user_exec_args(const char* userPath, const char* const* userFlatArgs,
 		return B_BAD_ADDRESS;
 
 	// copy and relocate the flat arguments
-	char** flatArgs;
+	char** flatArgs = NULL;
+		// not set if copying fails, and freed below in any case
 	status_t error = copy_user_process_args(userFlatArgs, flatArgsSize,
 		argCount, envCount, flatArgs);
 
