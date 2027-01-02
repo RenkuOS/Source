@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers bcm2711_h264 ;
+
+# The messages between bcm2711_h264 and the firmware; it also builds and runs
+# on any host (see the file).
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel drivers video
+	bcm2711_h264 ] ;
+
+SimpleTest mmal_protocol_test :
+	mmal_protocol_test.cpp
+;
