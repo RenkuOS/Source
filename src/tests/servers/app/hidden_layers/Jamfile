@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app hidden_layers ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest hidden_layers_test :
+	hidden_layers_test.cpp
+	: be [ TargetLibsupc++ ]
+;

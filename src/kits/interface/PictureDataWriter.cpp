@@ -912,11 +912,12 @@ PictureDataWriter::WritePopState()
 
 
 status_t
-PictureDataWriter::WriteBlendLayer(Layer* layer)
+PictureDataWriter::WriteBlendLayer(int32 token, uint8 opacity)
 {
 	try {
 		BeginOp(B_PIC_BLEND_LAYER);
-		Write<Layer*>(layer);
+		Write<int32>(token);
+		Write<uint8>(opacity);
 		EndOp();
 	} catch (status_t& status) {
 		return status;

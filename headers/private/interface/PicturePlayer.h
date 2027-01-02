@@ -102,7 +102,7 @@ struct picture_player_callbacks_compat {
 	/* 49 */ void (*translate_by)(void* user, double x, double y);
 	/* 50 */ void (*scale_by)(void* user, double x, double y);
 	/* 51 */ void (*rotate_by)(void* user, double angleRadians);
-	// Broken when saved to file
+	// Not called, draw_picture gets the contents of the layer instead
 	/* 52 */ void (*blend_layer)(void* user, class Layer* layer);
 	/* 53 */ void (*clip_to_rect)(void* user, const BRect& rect, bool inverse);
 	// Why not BShape?
@@ -191,7 +191,7 @@ public:
 	virtual void TranslateBy(double x, double y) {}
 	virtual void ScaleBy(double x, double y) {}
 	virtual void RotateBy(double angleRadians) {}
-	virtual void BlendLayer(Layer* layer) {}
+	virtual void BlendLayer(int32 token, uint8 opacity) {}
 	virtual void ClipToRect(const BRect& rect, bool inverse) {}
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse) {}

@@ -485,9 +485,11 @@ ServerPicture*
 ServerApp::CreatePicture(const ServerPicture* original)
 {
 	BReference<ServerPicture> picture;
-	if (original != NULL)
+	if (original != NULL) {
 		picture.SetTo(new(std::nothrow) ServerPicture(*original), true);
-	else
+		if (picture != NULL && !picture->NestCopies(*original, this))
+			return NULL;
+	} else
 		picture.SetTo(new(std::nothrow) ServerPicture(), true);
 
 	if (picture != NULL && !picture->SetOwner(this))
@@ -963,8 +965,9 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			STRACE(("ServerApp %s: Create Picture\n", Signature()));
 			status_t status = B_NO_MEMORY;
 
-			BReference<ServerPicture> picture(CreatePicture());
+			BReference<ServerPicture> picture(CreatePicture(), true);
 			if (picture != NULL) {
+				bool nested = true;
 				int32 subPicturesCount = 0;
 				link.Read<int32>(&subPicturesCount);
 				for (int32 i = 0; i < subPicturesCount; i++) {
@@ -972,10 +975,16 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 					link.Read<int32>(&token);
 
 					BAutolock _(fMapLocker);
-					if (ServerPicture* subPicture = _FindPicture(token))
-						picture->NestPicture(subPicture);
+					if (ServerPicture* subPicture = _FindPicture(token)) {
+						if (picture->NestPicture(subPicture) < 0)
+							nested = false;
+					}
 				}
 				status = picture->ImportData(link);
+				if (status == B_OK && !nested)
+					status = B_ERROR;
+				if (status != B_OK)
+					picture->SetOwner(NULL);
 			}
 			if (status == B_OK) {
 				fLink.StartMessage(B_OK);

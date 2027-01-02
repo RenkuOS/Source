@@ -126,7 +126,7 @@ public:
 			status_t			WriteDrawPicture(const BPoint& where,
 									const int32& token);
 
-			status_t			WriteBlendLayer(Layer* layer);
+			status_t			WriteBlendLayer(int32 token, uint8 opacity);
 			status_t			WriteClipToRect(const BRect& rect,
 									bool inverse);
 			status_t			WriteClipToShape(int32 opCount,

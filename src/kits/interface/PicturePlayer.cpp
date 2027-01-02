@@ -85,7 +85,7 @@ public:
 	virtual void TranslateBy(double x, double y);
 	virtual void ScaleBy(double x, double y);
 	virtual void RotateBy(double angleRadians);
-	virtual void BlendLayer(Layer* layer);
+	virtual void BlendLayer(int32 token, uint8 opacity);
 	virtual void ClipToRect(const BRect& rect, bool inverse);
 	virtual void ClipToShape(int32 opCount, const uint32 opList[], int32 ptCount,
 		const BPoint ptList[], bool inverse);
@@ -499,9 +499,10 @@ CallbackAdapterPlayer::RotateBy(double angleRadians)
 
 
 void
-CallbackAdapterPlayer::BlendLayer(Layer* layer)
+CallbackAdapterPlayer::BlendLayer(int32 token, uint8 opacity)
 {
-	fCallbacks->blend_layer(fUserData, layer);
+	// The functions of an application know nothing of layers.
+	fCallbacks->draw_picture(fUserData, BPoint(0, 0), token);
 }
 
 
@@ -792,7 +793,7 @@ public:
 		bool
 		Get(const T*& typed, size_t count = 1)
 		{
-			if (fRemaining < sizeof(T) * count)
+			if (count > fRemaining / sizeof(T))
 				return false;
 
 			typed = reinterpret_cast<const T *>(fBuffer);
@@ -1599,11 +1600,12 @@ PicturePlayer::_Play(PicturePlayerCallbacks& callbacks,
 
 			case B_PIC_BLEND_LAYER:
 			{
-				Layer* const* layer;
-				if (!reader.Get<Layer*>(layer))
+				const int32* token;
+				const uint8* opacity;
+				if (!reader.Get(token) || !reader.Get(opacity))
 					break;
 
-				callbacks.BlendLayer(*layer);
+				callbacks.BlendLayer(*token, *opacity);
 				break;
 			}
 

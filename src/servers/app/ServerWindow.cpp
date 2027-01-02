@@ -1851,6 +1851,8 @@ fDesktop->LockSingleWindow();
 
 				fCurrentView->CurrentState()->SetHighColor(color);
 				fWindow->GetDrawingEngine()->SetHighColor(color);
+				if (fCurrentView->Picture() != NULL)
+					fCurrentView->Picture()->WriteSetHighColor(color);
 			}
 			break;
 		}
@@ -1872,6 +1874,8 @@ fDesktop->LockSingleWindow();
 
 				fCurrentView->CurrentState()->SetLowColor(color);
 				fWindow->GetDrawingEngine()->SetLowColor(color);
+				if (fCurrentView->Picture() != NULL)
+					fCurrentView->Picture()->WriteSetLowColor(color);
 			}
 			break;
 		}
@@ -2478,16 +2482,13 @@ fDesktop->LockSingleWindow();
 			uint8 opacity;
 			link.Read<uint8>(&opacity);
 
-			Layer* layer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> layer(new(std::nothrow) Layer(opacity), true);
 			if (layer == NULL)
 				break;
 
-			if (opacity != 255) {
-				fCurrentView->CurrentState()->SetDrawingMode(B_OP_ALPHA);
-				fCurrentView->CurrentState()->SetBlendingMode(B_PIXEL_ALPHA,
-					B_ALPHA_COMPOSITE);
-				fCurrentView->CurrentState()->SetDrawingModeLocked(true);
-			}
+			layer->SetBeginDrawingMode(
+				fCurrentView->CurrentState()->GetDrawingMode());
+			layer->SetBeginState(fCurrentView->CurrentState());
 
 			fCurrentView->SetPicture(layer);
 			break;
@@ -2522,7 +2523,8 @@ void
 ServerWindow::_DispatchViewDrawingMessage(int32 code,
 	BPrivate::LinkReceiver &link)
 {
-	if (!fCurrentView->IsVisible() || !fWindow->IsVisible()) {
+	const bool visible = fCurrentView->IsVisible() && fWindow->IsVisible();
+	if (!visible && code != AS_VIEW_END_LAYER) {
 		if (link.NeedsReply()) {
 			debug_printf("ServerWindow::DispatchViewDrawingMessage() got "
 				"message %" B_PRId32 " that needs a reply!\n", code);
@@ -2545,13 +2547,20 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 		return;
 	}
 
-	_UpdateCurrentDrawingRegion();
+	if (visible)
+		_UpdateCurrentDrawingRegion();
+	else {
+		// Nothing of the layer may reach the window.
+		fCurrentDrawingRegion.MakeEmpty();
+		fCurrentDrawingRegionValid = false;
+	}
+
 	if (fCurrentDrawingRegion.CountRects() <= 0 && code != AS_VIEW_END_LAYER) {
 			// If the command is AS_VIEW_END_LAYER, then we continue even if
-			// the clipping region is empty. The layer itself might set a valid
-			// clipping while its contents are drawn, and even if it doesn't,
-			// we must still play back its picture so that we don't leak
-			// nested layer instances.
+			// the view is hidden or the clipping region is empty. The layer
+			// must be removed from the view, or it would record all further
+			// drawing. We must also play back its picture, since that applies
+			// the state changes it contains to the view.
 
 		DTRACE(("ServerWindow %s: _DispatchViewDrawingMessage(): View: %s, "
 			"INVALID CLIPPING!\n", Title(), fCurrentView->Name()));
@@ -3318,7 +3327,6 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 
 			fCurrentView->BlendAllLayers();
 			fCurrentView->SetPicture(NULL);
-			fCurrentView->CurrentState()->SetDrawingModeLocked(false);
 			break;
 		}
 
@@ -3335,6 +3343,43 @@ ServerWindow::_DispatchViewDrawingMessage(int32 code,
 	}
 
 	drawingEngine->UnlockParallelAccess();
+}
+
+
+/*!	Ends the current picture of the view if it is a layer that was begun in
+	another layer or in a picture, and adds it to that one.
+	Returns false if there is no such layer.
+*/
+bool
+ServerWindow::_EndNestedLayer(ServerPicture* picture)
+{
+	Layer* const layer = dynamic_cast<Layer*>(picture);
+	if (layer == NULL)
+		return false;
+
+	BReference<ServerPicture> previous(layer->PopPicture(), true);
+	if (previous == NULL)
+		return false;
+
+	// The previous picture keeps the ended layer alive. A client can find the
+	// layer by its token only if it has an owner, which it needs to flatten the
+	// picture. It could begin it again then, but must not nest it twice.
+	if (layer->Owner() == NULL && layer->SetOwner(App())) {
+		const int32 index = previous->NestPicture(layer);
+		if (index >= 0)
+			previous->WriteBlendLayer(index, layer->Opacity());
+		else
+			layer->SetOwner(NULL);
+	}
+
+	// What was changed in the layer stays in effect, but its drawing mode has to
+	// be set again.
+	const drawing_mode mode = fCurrentView->CurrentState()->GetDrawingMode();
+	if (mode != layer->BeginDrawingMode())
+		previous->WriteSetDrawingMode(mode);
+
+	fCurrentView->SetPicture(previous);
+	return true;
 }
 
 
@@ -4096,8 +4141,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 				if (pictureToDraw != NULL) {
 					// We need to make a copy of the picture, since it can
 					// change after it has been drawn
-					BReference<ServerPicture> copy(App()->CreatePicture(pictureToDraw), true);
-					int32 subPictureIndex = picture->NestPicture(copy);
+					int32 subPictureIndex = picture->NestCopy(pictureToDraw, App());
 					if (subPictureIndex >= 0)
 						picture->WriteDrawPicture(where, subPictureIndex);
 				}
@@ -4148,8 +4192,7 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (pictureToClip != NULL) {
 				// We need to make a copy of the picture, since it can
 				// change after it has been drawn
-				BReference<ServerPicture> copy(App()->CreatePicture(pictureToClip), true);
-				int32 subPictureIndex = picture->NestPicture(copy);
+				int32 subPictureIndex = picture->NestCopy(pictureToClip, App());
 				if (subPictureIndex >= 0)
 					picture->WriteClipToPicture(subPictureIndex, where, inverse);
 			}
@@ -4224,11 +4267,16 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 
 		case AS_VIEW_END_PICTURE:
 		{
+			// The client might have forgotten to end layers in the picture
+			while (_EndNestedLayer(picture))
+				picture = fCurrentView->Picture();
+
 			BReference<ServerPicture> poppedPicture(picture->PopPicture(), true);
-			fCurrentView->SetPicture(poppedPicture);
 
 			fLink.StartMessage(B_OK);
 			fLink.Attach<int32>(picture->Token());
+			fCurrentView->SetPicture(poppedPicture);
+				// deletes the picture if it is a layer
 			fLink.Flush();
 			return true;
 		}
@@ -4238,22 +4286,14 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			uint8 opacity;
 			link.Read<uint8>(&opacity);
 
-			Layer* layer = dynamic_cast<Layer*>(picture);
-			if (layer == NULL)
-				break;
-
-			Layer* nextLayer = new(std::nothrow) Layer(opacity);
+			BReference<Layer> nextLayer(new(std::nothrow) Layer(opacity), true);
 			if (nextLayer == NULL)
 				break;
 
-			if (opacity != 255) {
-				fCurrentView->CurrentState()->SetDrawingMode(B_OP_ALPHA);
-				fCurrentView->CurrentState()->SetBlendingMode(B_PIXEL_ALPHA,
-					B_ALPHA_COMPOSITE);
-				fCurrentView->CurrentState()->SetDrawingModeLocked(true);
-			}
+			nextLayer->SetBeginDrawingMode(
+				fCurrentView->CurrentState()->GetDrawingMode());
 
-			nextLayer->PushLayer(layer);
+			nextLayer->PushPicture(picture);
 			fCurrentView->SetPicture(nextLayer);
 			break;
 		}
@@ -4264,15 +4304,13 @@ ServerWindow::_DispatchPictureMessage(int32 code, BPrivate::LinkReceiver& link)
 			if (layer == NULL)
 				break;
 
-			BReference<Layer> previousLayer(layer->PopLayer(), true);
-			if (previousLayer == NULL) {
-				// End last layer
-				return false;
-			}
-			fCurrentView->SetPicture(previousLayer);
+			if (_EndNestedLayer(layer))
+				break;
 
-			previousLayer->WriteBlendLayer(layer);
-			break;
+			// End last layer
+			layer->SetEndDrawingMode(
+				fCurrentView->CurrentState()->GetDrawingMode());
+			return false;
 		}
 
 // TODO: disabled without explanation in hrev19264. investigate problem and enable

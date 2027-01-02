@@ -61,6 +61,10 @@ public:
 
 			void				AppendPicture(ServerPicture* picture);
 			int32				NestPicture(ServerPicture* picture);
+			int32				NestCopy(const ServerPicture* original,
+									ServerApp* owner);
+			bool				NestCopies(const ServerPicture& other,
+									ServerApp* owner);
 
 			off_t				DataLength() const;
 
@@ -79,6 +83,7 @@ private:
 								fData;
 			ObjectDeleter<PictureList>
 								fPictures;
+			int32				fNestingDepth;
 			BReference<ServerPicture>
 								fPushed;
 			ServerApp*			fOwner;

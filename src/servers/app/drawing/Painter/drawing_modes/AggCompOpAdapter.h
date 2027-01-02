@@ -8,8 +8,6 @@
 #ifndef AGG_COMP_OP_ADAPTER_H
 #define AGG_COMP_OP_ADAPTER_H
 
-#include <stdio.h>
-
 #include <agg_pixfmt_rgba.h>
 
 #include "PatternHandler.h"
@@ -74,8 +72,19 @@ struct AggCompOpAdapter {
 							 const uint8* covers, RenBuf* buffer,
 							 const PatternHandler* pattern)
 	{
-		fprintf(stderr,
-			"B_ALPHA_COMPOSITE_* subpixel drawing not implemented\n");
+		// The operators also change alpha, which has no subpixels, so they get
+		// the average of the three covers. len counts subpixels.
+		value_type* p = buffer->row_ptr(y) + x * sizeof(color_type);
+		do {
+			rgb_color color = pattern->ColorAt(x, y);
+			CompOp::blend_pix(p,
+				color.red, color.green, color.blue, color.alpha,
+				(covers[0] + covers[1] + covers[2] + 2) / 3);
+			covers += 3;
+			p += sizeof(color_type) / sizeof(value_type);
+			x++;
+			len -= 3;
+		} while (len);
 	}
 
 	static void
