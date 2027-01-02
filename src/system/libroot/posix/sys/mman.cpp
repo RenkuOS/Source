@@ -85,6 +85,21 @@ shm_name_to_path(const char* name, char* path, size_t pathSize)
 }
 
 
+static bool
+range_has_area(void* address, size_t length)
+{
+	addr_t start = (addr_t)address;
+	ssize_t cookie = 0;
+	area_info info;
+	while (get_next_area_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+		addr_t base = (addr_t)info.address;
+		if (base < start + length && start < base + info.size)
+			return true;
+	}
+	return false;
+}
+
+
 // #pragma mark -
 
 
@@ -117,7 +132,15 @@ mmap(void* address, size_t length, int protection, int flags, int fd,
 		? REGION_NO_PRIVATE_MAP : REGION_PRIVATE_MAP;
 
 	uint32 addressSpec;
-	if ((flags & MAP_FIXED) != 0)
+	bool replace = true;
+	if ((flags & MAP_FIXED_NOREPLACE) != 0) {
+		if ((addr_t)address % B_PAGE_SIZE != 0) {
+			__set_errno(B_BAD_VALUE);
+			return MAP_FAILED;
+		}
+		addressSpec = B_EXACT_ADDRESS;
+		replace = false;
+	} else if ((flags & MAP_FIXED) != 0)
 		addressSpec = B_EXACT_ADDRESS;
 	else if (address != NULL)
 		addressSpec = B_BASE_ADDRESS;
@@ -148,8 +171,14 @@ mmap(void* address, size_t length, int protection, int flags, int fd,
 
 	// ask the kernel to map
 	area_id area = _kern_map_file(areaName, &address, addressSpec,
-		length, areaProtection, mapping, true, fd, offset);
+		length, areaProtection, mapping, replace, fd, offset);
 	if (area < 0) {
+		// The kernel refuses an exact address in use with B_BAD_VALUE, but
+		// returns it for other errors too: EEXIST only if an area is there.
+		if (!replace && area == B_BAD_VALUE
+			&& range_has_area(address, length)) {
+			area = EEXIST;
+		}
 		__set_errno(area);
 		return MAP_FAILED;
 	}

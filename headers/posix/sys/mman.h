@@ -25,6 +25,8 @@
 #define MAP_ANONYMOUS	0x08			/* no underlying object */
 #define MAP_ANON		MAP_ANONYMOUS
 #define MAP_NORESERVE	0x10			/* don't commit memory */
+#define MAP_FIXED_NOREPLACE	0x20		/* like MAP_FIXED, but fail with EEXIST
+										   rather than replace a mapping */
 
 /* mmap() error return code */
 #define MAP_FAILED		((void*)-1)
