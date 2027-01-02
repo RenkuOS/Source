@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src add-ons media hw_decoders ;
+
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons media hw_decoders bcm2711_h264 ;
+}

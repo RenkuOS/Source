@@ -495,6 +495,7 @@ AddFilesToPackage add-ons mail_daemon outbound_filters :
 	;
 
 AddFilesToPackage add-ons media : $(SYSTEM_ADD_ONS_MEDIA) ;
+AddFilesToPackage add-ons media hw_decoders : bcm2711_h264.so@arm64 ;
 
 AddFilesToPackage add-ons Network\ Settings :
 	IPv4Interface
