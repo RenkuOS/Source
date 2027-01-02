@@ -4409,15 +4409,23 @@ fault_get_page(PageFaultContext& context)
 
 		// see if the backing store has it
 		if (cache->StoreHasPage(context.cacheOffset)) {
-			// insert a fresh page and mark it busy -- we're going to read it in
+			// Insert a fresh page and mark it busy -- we're going to read it in.
+			// Whoever truncates a file usually holds the file system lock that
+			// reading the page needs, so VMCache::Resize() must not wait for
+			// the page. With busy_io set it removes the page from the cache
+			// instead, and we free it after the read.
 			page = vm_page_allocate_page(&context.reservation,
 				PAGE_STATE_ACTIVE | VM_PAGE_ALLOC_BUSY);
+			page->busy_io = cache->type == CACHE_TYPE_VNODE;
 			cache->InsertPage(page, context.cacheOffset);
 			DEBUG_PAGE_ACCESS_END(page);
 
 			// We need to unlock all caches and the address space while reading
-			// the page in. Keep a reference to the cache around.
+			// the page in. Keep a reference to the cache around, and one to its
+			// store: freeing the vnode of an unlinked file doesn't wait for a
+			// busy_io page, so the vnode could be gone before the read is done.
 			cache->AcquireRefLocked();
+			cache->AcquireStoreRef();
 			context.UnlockAll();
 
 			// read the page in
@@ -4428,21 +4436,28 @@ fault_get_page(PageFaultContext& context)
 			status_t status = cache->Read(context.cacheOffset, &vec, 1,
 				B_PHYSICAL_IO_REQUEST, &bytesRead);
 
+			// This might discard the pages of the cache, so don't lock it yet.
+			cache->ReleaseStoreRef();
+
 			cache->Lock();
 			DEBUG_PAGE_ACCESS_START(page);
 
 			if (page->CacheRef() == NULL) {
-				// The area was cut meanwhile and VMCache::Adopt() removed the
-				// page from the cache instead of moving it with the others.
-				// Free it and retry: the data is in another cache now. The
-				// page goes back to our reservation, as we might need to
-				// allocate it again.
+				// The page was removed from the cache meanwhile. Either the
+				// area was cut, and VMCache::Adopt() did not move the page with
+				// the others: the data is in another cache now. Or the file was
+				// truncated: it may not have the page anymore, and an error of
+				// the read may mean just that. Free the page and retry. It goes
+				// back to our reservation, as we might need to allocate it
+				// again.
 				page->busy = false;
 				cache->FreeRemovedPage(page, &context.reservation);
 				cache->ReleaseRefAndUnlock();
 				context.restart = true;
 				return B_OK;
 			}
+
+			page->busy_io = false;
 
 			if (status < B_OK) {
 				// on error remove and free the page
@@ -4556,10 +4571,10 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 	// page daemon/thief can do their job without problems.
 	size_t reservePages = 2 + context.map->MaxPagesNeededToMap(originalAddress,
 		originalAddress);
+	const int reservePriority = addressSpace == VMAddressSpace::Kernel()
+		? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER;
 	context.addressSpaceLocker.Unlock();
-	vm_page_reserve_pages(&context.reservation, reservePages,
-		addressSpace == VMAddressSpace::Kernel()
-			? VM_PRIORITY_SYSTEM : VM_PRIORITY_USER);
+	vm_page_reserve_pages(&context.reservation, reservePages, reservePriority);
 
 #ifdef TRACE_FAULTS
 	const bool logFaults = true;
@@ -4654,8 +4669,17 @@ vm_soft_fault(VMAddressSpace* addressSpace, addr_t originalAddress,
 			break;
 		}
 
-		if (context.restart)
+		if (context.restart) {
+			// A page that was read took one of the reserved ones. There is one
+			// for that, but the page may be gone again before we get to map it,
+			// any number of times. Nothing is locked, so we may wait for more.
+			if (context.reservation.count + 1 < reservePages) {
+				vm_page_unreserve_pages(&context.reservation);
+				vm_page_reserve_pages(&context.reservation, reservePages,
+					reservePriority);
+			}
 			continue;
+		}
 
 		// All went fine, all there is left to do is to map the page into the
 		// address space.
