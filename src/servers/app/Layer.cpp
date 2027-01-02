@@ -138,7 +138,7 @@ Layer::RenderToBitmap(Canvas* canvas)
 
 	LayerCanvas layerCanvas(layerEngine.Get(), canvas->DetachDrawState(), boundingBox);
 
-	AlphaMask* const mask = layerCanvas.GetAlphaMask();
+	const BReference<AlphaMask> mask(layerCanvas.GetAlphaMask());
 	IntPoint oldOffset;
 	if (mask != NULL) {
 		// Move alpha mask to bitmap origin

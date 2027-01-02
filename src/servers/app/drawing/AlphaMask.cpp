@@ -28,6 +28,21 @@
 // #pragma mark - AlphaMask
 
 
+static int64 sLastContentNumber = 0;
+
+// Every clip that is set without PushState()/PopState() adds a mask to those
+// before, so a client decides how many there are. This limits both the memory
+// they need and the depth of the recursions over them.
+static const int32 kMaxChainLength = 32;
+
+
+static int64
+next_content_number()
+{
+	return atomic_add64(&sLastContentNumber, 1) + 1;
+}
+
+
 AlphaMask::AlphaMask(AlphaMask* previousMask, bool inverse)
 	:
 	fPreviousMask(previousMask),
@@ -37,9 +52,13 @@ AlphaMask::AlphaMask(AlphaMask* previousMask, bool inverse)
 	fCanvasBounds(),
 	fInverse(inverse),
 	fBackgroundOpacity(0),
+	fContentNumber(next_content_number()),
+	fPreviousContentNumber(0),
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCountedContentNumber(0),
+	fCachedByteCount(0),
 	fBits(NULL),
 	fBuffer(),
 	fMask(),
@@ -63,9 +82,13 @@ AlphaMask::AlphaMask(AlphaMask* previousMask, AlphaMask* other)
 	fCanvasBounds(other->fCanvasBounds),
 	fInverse(other->fInverse),
 	fBackgroundOpacity(other->fBackgroundOpacity),
+	fContentNumber(other->fContentNumber),
+	fPreviousContentNumber(other->fPreviousContentNumber),
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCountedContentNumber(0),
+	fCachedByteCount(0),
 	fBits(other->fBits),
 	fBuffer(other->fBuffer),
 	fMask(other->fMask),
@@ -91,9 +114,13 @@ AlphaMask::AlphaMask(uint8 backgroundOpacity)
 	fCanvasBounds(),
 	fInverse(false),
 	fBackgroundOpacity(backgroundOpacity),
+	fContentNumber(next_content_number()),
+	fPreviousContentNumber(0),
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCountedContentNumber(0),
+	fCachedByteCount(0),
 	fBits(NULL),
 	fBuffer(),
 	fMask(),
@@ -119,8 +146,10 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 {
 	RecursiveLocker locker(fLock);
 
+	const bool dropPreviousMask = _IsChainFull();
 	if (origin == fCanvasOrigin && bounds.Width() == fCanvasBounds.Width()
-		&& bounds.Height() == fCanvasBounds.Height())
+		&& bounds.Height() == fCanvasBounds.Height()
+		&& !_PreviousMaskChanged() && !dropPreviousMask)
 		return fCanvasOrigin;
 
 	IntPoint oldOrigin = fCanvasOrigin;
@@ -131,14 +160,19 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 	if (fPreviousMask != NULL)
 		fPreviousMask->SetCanvasGeometry(origin, bounds);
 
-	if (fClippedToCanvas && (fCanvasBounds.Width() > oldBounds.Width()
-		|| fCanvasBounds.Height() > oldBounds.Height())) {
+	if (dropPreviousMask || _PreviousMaskChanged()
+		|| (fClippedToCanvas && (fCanvasBounds.Width() > oldBounds.Width()
+			|| fCanvasBounds.Height() > oldBounds.Height()))) {
 		// The canvas is now larger than before and we previously
 		// drew the alpha mask clipped to the (old) bounds of the
 		// canvas. So we now have to redraw the alpha mask with the
-		// new size.
+		// new size. The same goes if that happened to the previous mask,
+		// which is part of this one.
 		_Generate();
 	}
+
+	if (dropPreviousMask)
+		_DropPreviousMask();
 
 	_AttachMaskToBuffer();
 
@@ -149,7 +183,23 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 size_t
 AlphaMask::BitmapSize() const
 {
-	return fBits->BitsLength();
+	return fBits.IsSet() ? fBits->BitsLength() : 0;
+}
+
+
+/*!	Returns whether this mask already clips to \a shape, itself or through one
+	of its previous masks. Doing so again would not change the intersection.
+*/
+bool
+AlphaMask::HasShape(const shape_data& shape, int32 fillRule,
+	bool inverse) const
+{
+	for (const AlphaMask* mask = this; mask != NULL;
+		mask = mask->fPreviousMask.Get()) {
+		if (mask->fInverse == inverse && mask->_IsShape(shape, fillRule))
+			return true;
+	}
+	return false;
 }
 
 
@@ -178,6 +228,13 @@ AlphaMask::_Generate()
 	if (fPreviousMask != NULL)
 		previousLocker.SetTo(fPreviousMask->fLock, false);
 
+	// The cache must neither hand out the new content for the old key, nor
+	// lose the key.
+	AlphaMaskCache::Default()->Remove(this);
+	fContentNumber = next_content_number();
+	fPreviousContentNumber = fPreviousMask != NULL
+		? fPreviousMask->fContentNumber : 0;
+
 	ServerBitmap* const bitmap = _RenderSource(fCanvasBounds);
 	BReference<ServerBitmap> bitmapRef(bitmap, true);
 	if (bitmap == NULL) {
@@ -186,8 +243,10 @@ AlphaMask::_Generate()
 	}
 
 	fBits.SetTo(new(std::nothrow) UtilityBitmap(fBounds, B_GRAY8, 0), true);
-	if (fBits == NULL)
+	if (fBits == NULL) {
+		_SetNoClipping();
 		return;
+	}
 
 	const int32 width = fBits->Width();
 	const int32 height = fBits->Height();
@@ -268,7 +327,9 @@ AlphaMask::_Generate()
 	fBuffer.attach(fBits->Bits(), width, height, width);
 	_AttachMaskToBuffer();
 
-	_AddToCache();
+	// Without its previous masks, it only suits the canvas it was made for.
+	if (!_IsChainFull())
+		_AddToCache();
 }
 
 
@@ -284,6 +345,14 @@ const IntRect&
 AlphaMask::_PreviousMaskBounds() const
 {
 	return fPreviousMask->fBounds;
+}
+
+
+bool
+AlphaMask::_PreviousMaskChanged() const
+{
+	return fPreviousMask != NULL
+		&& fPreviousMask->fContentNumber != fPreviousContentNumber;
 }
 
 
@@ -308,6 +377,44 @@ AlphaMask::_SetOutsideOpacity()
 		fOutsideOpacity = fOutsideOpacity * fPreviousMask->OutsideOpacity()
 			/ 255;
 	}
+}
+
+
+bool
+AlphaMask::_IsChainFull() const
+{
+	int32 length = 1;
+	for (const AlphaMask* mask = fPreviousMask.Get(); mask != NULL;
+		mask = mask->fPreviousMask.Get()) {
+		length++;
+	}
+	return length >= kMaxChainLength;
+}
+
+
+/*!	Starts a new chain with this mask, whose bitmap contains the previous ones.
+	It cannot be made again without them. If it is cut to the canvas, what is
+	outside of that stays clipped when it becomes visible later (the view is
+	scrolled or enlarged), until the client removes the clip: showing too little
+	is better than drawing outside of the clip.
+*/
+void
+AlphaMask::_DropPreviousMask()
+{
+	if (fClippedToCanvas) {
+		fOutsideOpacity = 0;
+		fClippedToCanvas = false;
+	}
+
+	atomic_add(&fPreviousMask->fNextMaskCount, -1);
+	fPreviousMask.Unset();
+}
+
+
+bool
+AlphaMask::_IsShape(const shape_data& shape, int32 fillRule) const
+{
+	return false;
 }
 
 
@@ -390,6 +497,14 @@ VectorAlphaMask<VectorMaskType>::_RenderSource(const IntRect& canvasBounds)
 			fClippedToCanvas = fClippedToCanvas || fPreviousMask->IsClipped();
 		} else if (fPreviousMask->OutsideOpacity() == 0)
 			fBounds = fBounds & _PreviousMaskBounds();
+	}
+
+	if (fClippedToCanvas && OutsideOpacity() != 0 && _IsChainFull()) {
+		// Everything outside of the bitmap is going to be clipped, see
+		// _DropPreviousMask(), so it has to cover the canvas.
+		const IntPoint offset = _Offset();
+		fBounds = canvasBounds;
+		fBounds.OffsetBy(-offset.x, -offset.y);
 	}
 	if (!fBounds.IsValid())
 		return NULL;
@@ -507,10 +622,11 @@ DrawState* ShapeAlphaMask::fDrawState = NULL;
 
 
 ShapeAlphaMask::ShapeAlphaMask(AlphaMask* previousMask,
-	const shape_data& shape, BPoint where, bool inverse)
+	const shape_data& shape, BPoint where, int32 fillRule, bool inverse)
 	:
 	VectorAlphaMask<ShapeAlphaMask>(previousMask, where, inverse),
-	fShape(new(std::nothrow) shape_data(shape), true)
+	fShape(new(std::nothrow) shape_data(shape), true),
+	fFillRule(fillRule)
 {
 	if (fDrawState == NULL)
 		fDrawState = new(std::nothrow) DrawState();
@@ -524,7 +640,8 @@ ShapeAlphaMask::ShapeAlphaMask(AlphaMask* previousMask,
 	:
 	VectorAlphaMask<ShapeAlphaMask>(previousMask, other),
 	fShape(other->fShape),
-	fShapeBounds(other->fShapeBounds)
+	fShapeBounds(other->fShapeBounds),
+	fFillRule(other->fFillRule)
 {
 }
 
@@ -536,22 +653,24 @@ ShapeAlphaMask::~ShapeAlphaMask()
 
 /* static */ ShapeAlphaMask*
 ShapeAlphaMask::Create(AlphaMask* previousMask, const shape_data& shape,
-	BPoint where, bool inverse)
+	BPoint where, int32 fillRule, bool inverse)
 {
 	// Look if we have a suitable cached mask
 	BReference<ShapeAlphaMask> mask(AlphaMaskCache::Default()->Get(shape,
-		previousMask, inverse), true);
+		previousMask, fillRule, inverse), true);
 
 	if (mask == NULL) {
 		// No cached mask, create new one
 		mask.SetTo(new(std::nothrow) ShapeAlphaMask(previousMask, shape,
-			BPoint(0, 0), inverse), true);
+			BPoint(0, 0), fillRule, inverse), true);
 	} else {
 		// Create new mask which reuses the parameters and the mask bitmap
 		// of the cache entry
 		// TODO: don't make a new mask if the cache entry has no drawstate
 		// using it anymore, because then we ca just immediately reuse it
-		RecursiveLocker locker(mask->fLock);
+		BReference<ShapeAlphaMask> cachedMask(mask);
+			// the cache may drop it while we still hold its lock
+		RecursiveLocker locker(cachedMask->fLock);
 		mask.SetTo(new(std::nothrow) ShapeAlphaMask(previousMask, mask), true);
 	}
 
@@ -562,6 +681,8 @@ ShapeAlphaMask::Create(AlphaMask* previousMask, const shape_data& shape,
 void
 ShapeAlphaMask::DrawVectors(Canvas* canvas)
 {
+	// The draw state is shared by all masks, so it cannot have the rule.
+	canvas->GetDrawingEngine()->SetFillRule(fFillRule);
 	canvas->GetDrawingEngine()->DrawShape(fBounds,
 		fShape->opCount, fShape->opList,
 		fShape->ptCount, fShape->ptList,
@@ -587,4 +708,14 @@ void
 ShapeAlphaMask::_AddToCache()
 {
 	AlphaMaskCache::Default()->Put(this);
+}
+
+
+bool
+ShapeAlphaMask::_IsShape(const shape_data& shape, int32 fillRule) const
+{
+	return fFillRule == fillRule
+		&& fShape->opCount == shape.opCount && fShape->ptCount == shape.ptCount
+		&& memcmp(fShape->opList, shape.opList, shape.opSize) == 0
+		&& memcmp(fShape->ptList, shape.ptList, shape.ptSize) == 0;
 }
