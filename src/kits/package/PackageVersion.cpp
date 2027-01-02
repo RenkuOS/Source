@@ -6,13 +6,9 @@
 
 #include <package/PackageVersion.h>
 
-#include <NaturalCompare.h>
-
 #include <package/PackageInfo.h>
+#include <package/VersionCompare.h>
 #include <package/hpkg/PackageInfoAttributeValue.h>
-
-
-using BPrivate::NaturalCompare;
 
 
 namespace BPackageKit {
@@ -90,36 +86,13 @@ BPackageVersion::Revision() const
 int
 BPackageVersion::Compare(const BPackageVersion& other) const
 {
-	int diff = NaturalCompare(fMajor.String(), other.fMajor.String());
-	if (diff != 0)
-		return diff;
-
-	diff = NaturalCompare(fMinor.String(), other.fMinor.String());
-	if (diff != 0)
-		return diff;
-
-	diff = NaturalCompare(fMicro.String(), other.fMicro.String());
-	if (diff != 0)
-		return diff;
-
-	// The pre-version works differently: The empty string is greater than any
-	// non-empty string (e.g. "R1" is newer than "R1-rc2"). So we catch the
-	// empty string cases first.
-	if (fPreRelease.IsEmpty()) {
-		if (!other.fPreRelease.IsEmpty())
-			return 1;
-	} else if (other.fPreRelease.IsEmpty()) {
-		return -1;
-	} else {
-		// both are non-null -- compare normally
-		diff = NaturalCompare(fPreRelease.String(), other.fPreRelease.String());
-		if (diff != 0)
-			return diff;
-	}
-
-	if (fRevision != other.fRevision)
-		return fRevision < other.fRevision ? -1 : 1;
-	return 0;
+	// compare like the solver, so that pkgman and the solver agree on which
+	// version is the newest
+	BPrivate::VersionParts a = { fMajor.String(), fMinor.String(),
+		fMicro.String(), fPreRelease.String(), fRevision };
+	BPrivate::VersionParts b = { other.fMajor.String(), other.fMinor.String(),
+		other.fMicro.String(), other.fPreRelease.String(), other.fRevision };
+	return BPrivate::compare_versions(a, b);
 }
 
 

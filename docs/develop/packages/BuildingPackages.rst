@@ -227,6 +227,11 @@ R1.0~alpha1 is considered to be older than version R1.0. When both version
 strings have a pre-release part, that part is compared naturally after the micro
 part (R1.0.1~alpha1 > R1.0 > R1.0~beta1 > R1.0~alpha2).
 
+Versions are compared in lower case. Runs of digits are compared as numbers,
+other characters by their ASCII value, and where one version has a digit and
+the other a non-digit, the non-digit is greater. So "." sorts before "_" and
+both sort after a digit (1.0~rc_1 > 1.0~rc.1 > 1.0~rc10).
+
 The revision part of the version string is assigned by the packager (not by the
 vendor). It allows to uniquely identify updated packages of the same vendor
 version of a software.
