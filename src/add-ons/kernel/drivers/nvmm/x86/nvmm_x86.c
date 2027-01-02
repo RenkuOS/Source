@@ -224,7 +224,7 @@ const struct nvmm_x86_cpuid_mask nvmm_cpuid_00000001 = {
 	    CPUID_0_01_ECX_SSSE3 |
 	    /* CPUID_0_01_ECX_CNXTID excluded */
 	    /* CPUID_0_01_ECX_SDBG excluded */
-	    /* CPUID_0_01_ECX_FMA excluded */
+	    CPUID_0_01_ECX_FMA |
 	    CPUID_0_01_ECX_CX16 |
 	    /* CPUID_0_01_ECX_XTPR excluded */
 	    /* CPUID_0_01_ECX_PDCM excluded */
@@ -239,8 +239,8 @@ const struct nvmm_x86_cpuid_mask nvmm_cpuid_00000001 = {
 	    CPUID_0_01_ECX_AESNI |
 	    CPUID_0_01_ECX_XSAVE |
 	    CPUID_0_01_ECX_OSXSAVE |
-	    /* CPUID_0_01_ECX_AVX excluded */
-	    /* CPUID_0_01_ECX_F16C excluded */
+	    CPUID_0_01_ECX_AVX |
+	    CPUID_0_01_ECX_F16C |
 	    CPUID_0_01_ECX_RDRAND,
 	    /* CPUID_0_01_ECX_RAZ excluded */
 	.edx =
@@ -283,7 +283,7 @@ const struct nvmm_x86_cpuid_mask nvmm_cpuid_00000007 = {
 	    /* CPUID_0_07_EBX_SGX excluded */
 	    CPUID_0_07_EBX_BMI1 |
 	    /* CPUID_0_07_EBX_HLE excluded */
-	    /* CPUID_0_07_EBX_AVX2 excluded */
+	    CPUID_0_07_EBX_AVX2 |
 	    CPUID_0_07_EBX_FDPEXONLY |
 	    CPUID_0_07_EBX_SMEP |
 	    CPUID_0_07_EBX_BMI2 |
@@ -492,7 +492,7 @@ nvmm_x86_pat_validate(uint64_t val)
 }
 
 uint32_t
-nvmm_x86_xsave_size(uint64_t xcr0 __unused)
+nvmm_x86_xsave_size(uint64_t xcr0)
 {
 	uint32_t size;
 
@@ -503,6 +503,8 @@ nvmm_x86_xsave_size(uint64_t xcr0 __unused)
 
 	size = 512; /* x87 + SSE */
 	size += 64; /* XSAVE header */
+	if (xcr0 & XCR0_AVX)
+		size += 256; /* YMM_Hi128 */
 
 	return size;
 }
