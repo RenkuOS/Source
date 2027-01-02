@@ -11,7 +11,7 @@
 	Also messages in both directions, with this test playing the firmware's
 	part (reading and recycling our slots, writing into its own), including
 	full slots, positions that wrap past 4 GB, and messages the firmware
-	could not have written.
+	could not have written. And the page lists of bulk transfers.
 
 	Builds for RenkuOS (jam vchiq_protocol_test) and on any host:
 	  c++ -std=c++17 -g -fsanitize=address,undefined \
@@ -33,6 +33,7 @@ typedef short int16;
 typedef unsigned short uint16;
 typedef int int32;
 typedef unsigned int uint32;
+typedef unsigned long long uint64;
 #else
 #	include <SupportDefs.h>
 #endif
@@ -400,6 +401,120 @@ test_broken_streams()
 }
 
 
+//	#pragma mark - bulk transfers
+
+
+/*!	Reads \a list as the firmware does and compares it with \a pages. */
+static bool
+list_covers(const vchiq_pagelist* list, uint32 runs, const uint64* pages,
+	uint32 pageCount)
+{
+	uint32 page = 0;
+	for (uint32 i = 0; i < runs; i++) {
+		uint64 address = (uint64)(list->runs[i] & ~0xffu) << 4;
+		for (uint32 k = 0; k <= (list->runs[i] & 0xff); k++) {
+			if (page == pageCount || pages[page++] != address + k * 4096ull)
+				return false;
+		}
+	}
+	return page == pageCount;
+}
+
+
+static void
+test_page_lists()
+{
+	// on the heap, exactly as large as the real ones
+	vchiq_pagelist* list = (vchiq_pagelist*)malloc(VCHIQ_PAGE_SIZE);
+	uint64* pages = (uint64*)malloc(VCHIQ_MAX_RUNS * sizeof(uint64));
+
+	CHECK(sizeof(vchiq_pagelist) == 8 && offsetof(vchiq_pagelist, type) == 4);
+	CHECK(VCHIQ_MAX_BULK == 1022 * 4096);
+
+	// no two pages next to each other, all above 4 GB: the longest list
+	for (uint32 i = 0; i < VCHIQ_MAX_RUNS; i++)
+		pages[i] = 0xfffffe000ull - i * 0x2000;
+	CHECK(vchiq_build_pagelist(list, pages, VCHIQ_MAX_BULK, true, 0) == 1022);
+	CHECK(list_covers(list, 1022, pages, 1022));
+	CHECK(list->runs[0] == 0xfffffe00);
+	CHECK(list->length == VCHIQ_MAX_BULK && list->offset == 0);
+	CHECK(vchiq_build_pagelist(list, pages, VCHIQ_MAX_BULK + 1, true, 0) == 0);
+	CHECK(vchiq_build_pagelist(list, pages, 0, true, 0) == 0);
+	CHECK(vchiq_build_pagelist(list, pages, 64, true, 64) == 0);
+
+	// all in one piece: 256 pages in a run at most
+	for (uint32 i = 0; i < VCHIQ_MAX_RUNS; i++)
+		pages[i] = 0x40000000ull + i * 4096ull;
+	CHECK(vchiq_build_pagelist(list, pages, 600 * 4096, false, 0) == 3);
+	CHECK(list->runs[0] == 0x040000ff && list->runs[2] == (0x04020000 | 87));
+	CHECK(list_covers(list, 3, pages, 600));
+
+	// only the pages the size needs
+	CHECK(vchiq_build_pagelist(list, pages, 4096, true, 0) == 1);
+	CHECK(list->runs[0] == 0x04000000);
+	CHECK(vchiq_build_pagelist(list, pages, 4097, true, 0) == 1);
+	CHECK(list->runs[0] == 0x04000001);
+
+	// addresses the list cannot hold
+	pages[1] = 1ull << 36;
+	CHECK(vchiq_build_pagelist(list, pages, 8192, true, 0) == 0);
+	CHECK(vchiq_build_pagelist(list, pages, 4096, true, 0) == 1);
+	pages[0] = 0x1234;
+	CHECK(vchiq_build_pagelist(list, pages, 4096, true, 0) == 0);
+
+	for (int round = 0; round < 500; round++) {
+		uint32 count = 1 + next_random() % VCHIQ_MAX_RUNS;
+		uint64 address = (uint64)(next_random() % 0x100000) * 4096;
+		for (uint32 i = 0; i < count; i++) {
+			pages[i] = address;
+			address += next_random() % 8 == 0 ? 3 * 4096 : 4096;
+		}
+		uint32 size = (count - 1) * 4096 + 1 + next_random() % 4096;
+		uint32 runs = vchiq_build_pagelist(list, pages, size, true, 5);
+		CHECK(runs > 0 && list_covers(list, runs, pages, count));
+	}
+
+	free(pages);
+	free(list);
+}
+
+
+/*!	The firmware's part of a transfer to us of \a actual bytes: whole cache
+	lines go to the memory, the rest into the fragment.
+*/
+static void
+test_fragment(uint32 size, uint32 actual, uint32 number)
+{
+	uint64 page = 0x1000;
+	uint8 listMemory[16];
+	vchiq_pagelist* list = (vchiq_pagelist*)listMemory;
+	uint8* data = (uint8*)calloc(1, size);
+	uint8* fragments
+		= (uint8*)calloc(VCHIQ_FRAGMENT_COUNT, VCHIQ_FRAGMENT_SIZE);
+	uint8 source[4096];
+	fill(source, sizeof(source), number);
+
+	CHECK(vchiq_build_pagelist(list, &page, size, true, number) == 1);
+	CHECK(list->type == (size % 64 == 0 ? 1 : 2 + number));
+	uint32 tail = list->type >= 2 ? actual % 64 : 0;
+	memcpy(data, source, actual - tail);
+	memcpy(fragments + number * 128 + 64, source + actual - tail, tail);
+
+	vchiq_finish_receive(list, data, actual, fragments);
+	CHECK(memcmp(data, source, actual) == 0);
+	bool untouched = true;
+	for (uint32 i = actual; i < size; i++)
+		untouched &= data[i] == 0;
+	CHECK(untouched);
+
+	CHECK(vchiq_build_pagelist(list, &page, size, false, number) == 1);
+	CHECK(list->type == 0);
+
+	free(fragments);
+	free(data);
+}
+
+
 int
 main()
 {
@@ -418,6 +533,17 @@ main()
 		test_receiving(kStarts[i]);
 	}
 	test_broken_streams();
+	test_page_lists();
+	test_fragment(64, 64, 0);
+	test_fragment(100, 100, 0);
+	test_fragment(100, 100, 63);
+	test_fragment(8, 8, 7);
+	test_fragment(96, 96, 7);
+	test_fragment(4092, 4092, 63);
+	test_fragment(4092, 130, 1);
+	test_fragment(4092, 0, 1);
+	test_fragment(4092, 128, 1);
+	test_fragment(4096, 70, 1);
 
 	free(sSlots);
 	printf("%d checks, %d failed\n", sChecks, sFailures);

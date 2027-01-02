@@ -21,10 +21,11 @@
 
 	One thread reads the firmware's messages and hands those of a service to
 	its hook. Senders take the slot lock and write directly into our slots.
+	For larger data a message only names memory of ours, and the firmware
+	copies from or to it (a bulk transfer).
 
-	Left out, as nothing here needs it yet: bulk transfers, services opened
-	by the firmware, synchronous services, suspend and resume, and message
-	quotas per service.
+	Left out, as nothing here needs it yet: services opened by the firmware,
+	synchronous services, suspend and resume, and message quotas per service.
 */
 
 
@@ -68,11 +69,6 @@ static const size_t kBellRangeSize = (kBell2 + 1) * 4;
 static const uint32 kVideoCoreBusAlias = 0xc0000000;
 static const phys_addr_t kVideoCoreLimit = 0x40000000;
 
-// Buffers for the partial cache lines of bulk reads; the firmware is told
-// where they are when the channel starts.
-static const uint32 kFragmentSize = 128;
-static const uint32 kFragmentCount = 64;
-
 static const bigtime_t kReplyTimeout = 2000000;
 static const bigtime_t kSlotTimeout = 2000000;
 
@@ -113,6 +109,27 @@ enum {
 	SERVICE_CLOSED
 };
 
+struct vchiq_bulk_buffer {
+	area_id				area;
+	uint8*				data;
+	size_t				size;
+	uint64*				pages;
+	area_id				listArea;
+	vchiq_pagelist*		list;
+	uint32				listAddress;
+		// on the VideoCore's bus
+	uint32				fragment;
+	size_t				transferSize;
+	bool				busy;
+		// the firmware may use the memory
+};
+
+// The transfers of one direction the firmware has, oldest first.
+struct bulk_queue {
+	vchiq_bulk_buffer*	buffers[VCHIQ_MAX_BULKS];
+	uint32				count;
+};
+
 struct vchiq_service {
 	uint32				fourcc;
 	uint32				localPort;
@@ -123,6 +140,8 @@ struct vchiq_service {
 	void*				cookie;
 	sem_id				replySem;
 		// the firmware answered our OPEN or CLOSE
+	bulk_queue			bulks[2];
+		// to send, to receive
 };
 
 struct open_payload {
@@ -136,6 +155,11 @@ static mutex sServiceLock = MUTEX_INITIALIZER("vchiq services");
 	// the table and the services' states; held while a hook runs
 static vchiq_service* sServices[kMaxServices];
 static uint32 sNextPort;
+
+static mutex sBulkLock = MUTEX_INITIALIZER("vchiq bulk");
+	// the bulk queues, in the order of their messages, and what follows
+static uint64 sUsedFragments;
+static uint8* sFragments;
 
 
 //	#pragma mark - remote events
@@ -245,6 +269,73 @@ send_message(int32 id, const void* data, size_t size)
 }
 
 
+/*!	Writes the CPU cache's lines of the range back and drops them. */
+static void
+clean_invalidate_dcache(const void* address, size_t size)
+{
+	uint64 ctr;
+	asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	size_t line = 4 << ((ctr >> 16) & 0xf);
+	addr_t end = (addr_t)address + size;
+	for (addr_t p = (addr_t)address & ~(line - 1); p < end; p += line)
+		asm volatile("dc civac, %0" : : "r"(p) : "memory");
+	asm volatile("dsb sy" : : : "memory");
+}
+
+
+/*!	The firmware is through with the oldest transfer of \a service in this
+	direction: \a actual bytes, or it gave up (-1). Returns false if there is
+	none. Called by the receiving thread with the service lock held; \a notify
+	is false if the owner is closing the service.
+*/
+static bool
+finish_bulk(vchiq_service* service, bool receive, int32 actual, bool notify)
+{
+	MutexLocker locker(sBulkLock);
+	bulk_queue& queue = service->bulks[receive];
+	if (queue.count == 0)
+		return false;
+
+	vchiq_bulk_buffer* buffer = queue.buffers[0];
+	queue.count--;
+	memmove(&queue.buffers[0], &queue.buffers[1],
+		queue.count * sizeof(queue.buffers[0]));
+
+	bool done = actual >= 0 && (size_t)actual <= buffer->transferSize;
+	if (done && receive) {
+		// Again, after the one before the transfer: the CPU may have loaded
+		// old contents in between.
+		clean_invalidate_dcache(buffer->data, buffer->transferSize);
+		vchiq_finish_receive(buffer->list, buffer->data, actual, sFragments);
+	}
+	uint8* data = buffer->data;
+	buffer->busy = false;
+	locker.Unlock();
+
+	if (notify) {
+		service->hook(service->cookie,
+			done ? VCHIQ_EVENT_BULK_DONE : VCHIQ_EVENT_BULK_ABORTED, data,
+			done ? actual : 0);
+	}
+	return true;
+}
+
+
+/*!	The firmware closed \a service: it does not use our memory any more. */
+static void
+set_closed(vchiq_service* service, bool notify)
+{
+	// with the lock, so that no transfer is queued after the last one ended
+	MutexLocker locker(sBulkLock);
+	service->state = SERVICE_CLOSED;
+	locker.Unlock();
+
+	while (finish_bulk(service, false, -1, notify)
+		|| finish_bulk(service, true, -1, notify)) {
+	}
+}
+
+
 /*!	A message for one of our services. */
 static void
 handle_service_message(const vchiq_header* header)
@@ -279,12 +370,12 @@ handle_service_message(const vchiq_header* header)
 			if (service->state == SERVICE_OPENING
 				|| service->state == SERVICE_CLOSING) {
 				// the firmware refused our OPEN, or answered our CLOSE
-				service->state = SERVICE_CLOSED;
+				set_closed(service, false);
 				release_sem(service->replySem);
 			} else if (service->state == SERVICE_OPEN
 				&& service->remotePort == remotePort) {
 				// the firmware's doing: answer, and tell the owner
-				service->state = SERVICE_CLOSED;
+				set_closed(service, true);
 				answerClose = true;
 				service->hook(service->cookie, VCHIQ_EVENT_CLOSED, NULL, 0);
 			}
@@ -295,6 +386,18 @@ handle_service_message(const vchiq_header* header)
 				&& service->remotePort == remotePort) {
 				service->hook(service->cookie, VCHIQ_EVENT_MESSAGE,
 					header->data, header->size);
+			}
+			break;
+
+		case VCHIQ_MSG_BULK_RX_DONE:
+		case VCHIQ_MSG_BULK_TX_DONE:
+			if (service->remotePort != remotePort
+				|| header->size < sizeof(int32)
+				|| !finish_bulk(service, type == VCHIQ_MSG_BULK_RX_DONE,
+					*(const int32*)header->data,
+					service->state == SERVICE_OPEN)) {
+				ERROR("unexpected end of a bulk transfer for port %" B_PRIu32
+					"\n", localPort);
 			}
 			break;
 
@@ -347,6 +450,8 @@ handle_message(const vchiq_header* header)
 		case VCHIQ_MSG_OPENACK:
 		case VCHIQ_MSG_CLOSE:
 		case VCHIQ_MSG_DATA:
+		case VCHIQ_MSG_BULK_RX_DONE:
+		case VCHIQ_MSG_BULK_TX_DONE:
 			handle_service_message(header);
 			break;
 
@@ -439,20 +544,6 @@ find_doorbell()
 }
 
 
-/*!	Writes the CPU cache's lines of the range back and drops them. */
-static void
-clean_invalidate_dcache(const void* address, size_t size)
-{
-	uint64 ctr;
-	asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
-	size_t line = 4 << ((ctr >> 16) & 0xf);
-	addr_t end = (addr_t)address + size;
-	for (addr_t p = (addr_t)address & ~(line - 1); p < end; p += line)
-		asm volatile("dc civac, %0" : : "r"(p) : "memory");
-	asm volatile("dsb sy" : : : "memory");
-}
-
-
 /*!	Gives the firmware the slots and connects. If that fails before the
 	firmware knew about the memory, everything is freed again; after that
 	(sMemoryGiven) the memory stays, as the firmware may still write to it.
@@ -473,7 +564,7 @@ start_channel()
 	// the slots, then the fragments, where the VideoCore reaches them
 	size_t slotsSize = VCHIQ_TOTAL_SLOTS * VCHIQ_SLOT_SIZE;
 	size_t size = slotsSize
-		+ ROUNDUP(kFragmentCount * kFragmentSize, B_PAGE_SIZE);
+		+ ROUNDUP(VCHIQ_FRAGMENT_COUNT * VCHIQ_FRAGMENT_SIZE, B_PAGE_SIZE);
 	virtual_address_restrictions virtualRestrictions = {};
 	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
 	physical_address_restrictions physicalRestrictions = {};
@@ -510,7 +601,8 @@ start_channel()
 
 	uint32 busAddress = (uint32)entry.address | kVideoCoreBusAlias;
 	if (status == B_OK) {
-		vchiq_init_slot_zero(sSlots, busAddress + slotsSize, kFragmentCount);
+		vchiq_init_slot_zero(sSlots, busAddress + slotsSize, VCHIQ_FRAGMENT_COUNT);
+		sFragments = sSlots + slotsSize;
 		vchiq_slot_zero* zero = (vchiq_slot_zero*)sSlots;
 		sLocal = &zero->slave;
 		sRemote = &zero->master;
@@ -674,12 +766,16 @@ vchiq_close_service(vchiq_service* service)
 		service->state = SERVICE_CLOSING;
 	locker.Unlock();
 
-	if (open && send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_CLOSE,
-				service->localPort, service->remotePort), NULL, 0) == B_OK
-		&& acquire_sem_etc(service->replySem, 1, B_RELATIVE_TIMEOUT,
-			kReplyTimeout) != B_OK) {
+	if (open && (send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_CLOSE,
+				service->localPort, service->remotePort), NULL, 0) != B_OK
+			|| acquire_sem_etc(service->replySem, 1, B_RELATIVE_TIMEOUT,
+				kReplyTimeout) != B_OK)) {
+		// The firmware may still have bulk transfers of this service and
+		// answer later: nobody else gets the port, and the hook is not called
+		// in this state.
 		ERROR("the firmware did not answer the close of port %" B_PRIu32
-			"\n", service->localPort);
+			", which stays taken\n", service->localPort);
+		return;
 	}
 
 	locker.Lock();
@@ -706,6 +802,166 @@ vchiq_queue_message(vchiq_service* service, const void* data, size_t size)
 
 	return send_message(VCHIQ_MAKE_MSG(VCHIQ_MSG_DATA, service->localPort,
 		service->remotePort), data, size);
+}
+
+
+/*!	Kernel memory below \a limit (0: anywhere) that stays where it is. */
+static area_id
+create_locked_area(const char* name, size_t size, phys_addr_t limit,
+	void** _address)
+{
+	virtual_address_restrictions virtualRestrictions = {};
+	virtualRestrictions.address_specification = B_ANY_KERNEL_ADDRESS;
+	physical_address_restrictions physicalRestrictions = {};
+	physicalRestrictions.high_address = limit;
+	return create_area_etc(B_SYSTEM_TEAM, name, size,
+		limit != 0 ? B_CONTIGUOUS : B_FULL_LOCK,
+		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA, 0, 0, &virtualRestrictions,
+		&physicalRestrictions, _address);
+}
+
+
+static void
+free_bulk_buffer(vchiq_bulk_buffer* buffer)
+{
+	if (buffer->fragment < VCHIQ_FRAGMENT_COUNT) {
+		MutexLocker _(sBulkLock);
+		sUsedFragments &= ~((uint64)1 << buffer->fragment);
+	}
+	if (buffer->area >= 0)
+		delete_area(buffer->area);
+	if (buffer->listArea >= 0)
+		delete_area(buffer->listArea);
+	free(buffer->pages);
+	free(buffer);
+}
+
+
+static status_t
+vchiq_create_bulk_buffer(size_t size, vchiq_bulk_buffer** _buffer,
+	void** _address)
+{
+	if (size == 0 || size > VCHIQ_MAX_BULK)
+		return B_BAD_VALUE;
+	size = ROUNDUP(size, B_PAGE_SIZE);
+	size_t pageCount = size / B_PAGE_SIZE;
+
+	vchiq_bulk_buffer* buffer
+		= (vchiq_bulk_buffer*)calloc(1, sizeof(vchiq_bulk_buffer));
+	if (buffer == NULL)
+		return B_NO_MEMORY;
+	buffer->size = size;
+	buffer->fragment = VCHIQ_FRAGMENT_COUNT;
+	buffer->listArea = -1;
+	buffer->area = create_locked_area("vchiq bulk", size, 0,
+		(void**)&buffer->data);
+	status_t status = buffer->area < 0 ? buffer->area : B_OK;
+	if (status == B_OK) {
+		// the firmware gets the list's address in 32 bits
+		buffer->listArea = create_locked_area("vchiq page list", B_PAGE_SIZE,
+			kVideoCoreLimit, (void**)&buffer->list);
+		status = buffer->listArea < 0 ? buffer->listArea : B_OK;
+	}
+
+	physical_entry entry;
+	if (status == B_OK)
+		status = get_memory_map(buffer->list, B_PAGE_SIZE, &entry, 1);
+	if (status == B_OK) {
+		buffer->listAddress = (uint32)entry.address | kVideoCoreBusAlias;
+		buffer->pages = (uint64*)malloc(pageCount * sizeof(uint64));
+		if (buffer->pages == NULL)
+			status = B_NO_MEMORY;
+	}
+	for (size_t i = 0; i < pageCount && status == B_OK; i++) {
+		status = get_memory_map(buffer->data + i * B_PAGE_SIZE, B_PAGE_SIZE,
+			&entry, 1);
+		buffer->pages[i] = entry.address;
+	}
+
+	if (status == B_OK) {
+		MutexLocker _(sBulkLock);
+		uint32 fragment = 0;
+		while (fragment < VCHIQ_FRAGMENT_COUNT
+			&& (sUsedFragments & ((uint64)1 << fragment)) != 0) {
+			fragment++;
+		}
+		if (fragment < VCHIQ_FRAGMENT_COUNT) {
+			sUsedFragments |= (uint64)1 << fragment;
+			buffer->fragment = fragment;
+		} else
+			status = B_BUSY;
+	}
+	if (status != B_OK) {
+		free_bulk_buffer(buffer);
+		return status;
+	}
+
+	memset(buffer->data, 0, size);
+	*_buffer = buffer;
+	*_address = buffer->data;
+	return B_OK;
+}
+
+
+static void
+vchiq_delete_bulk_buffer(vchiq_bulk_buffer* buffer)
+{
+	MutexLocker locker(sBulkLock);
+	bool busy = buffer->busy;
+	locker.Unlock();
+
+	if (busy) {
+		ERROR("%" B_PRIuSIZE " bytes stay allocated: the firmware did not end"
+			" a bulk transfer\n", buffer->size);
+		return;
+	}
+	free_bulk_buffer(buffer);
+}
+
+
+static status_t
+vchiq_queue_bulk(vchiq_service* service, vchiq_bulk_buffer* buffer,
+	size_t size, bool receive)
+{
+	if (size == 0 || size > buffer->size)
+		return B_BAD_VALUE;
+
+	MutexLocker _(sBulkLock);
+	if (service->state != SERVICE_OPEN)
+		return B_DEV_NOT_READY;
+	if (buffer->busy)
+		return B_BUSY;
+	bulk_queue& queue = service->bulks[receive];
+	if (queue.count == VCHIQ_MAX_BULKS)
+		return B_WOULD_BLOCK;
+
+	uint32 runs = vchiq_build_pagelist(buffer->list, buffer->pages, size,
+		receive, buffer->fragment);
+	if (runs == 0)
+		return B_BAD_ADDRESS;
+
+	// The firmware has to find what the CPU wrote; and when it writes, no
+	// line of the cache may be written back over that later.
+	clean_invalidate_dcache(buffer->list,
+		sizeof(vchiq_pagelist) + runs * sizeof(uint32));
+	clean_invalidate_dcache(buffer->data, size);
+
+	// before the message: its answer may be faster than we are
+	buffer->transferSize = size;
+	buffer->busy = true;
+	queue.buffers[queue.count++] = buffer;
+
+	uint32 payload[2] = { buffer->listAddress, (uint32)size };
+	status_t status = send_message(VCHIQ_MAKE_MSG(
+			receive ? VCHIQ_MSG_BULK_RX : VCHIQ_MSG_BULK_TX,
+			service->localPort, service->remotePort), payload,
+		sizeof(payload));
+	if (status != B_OK) {
+		// nothing was sent
+		queue.count--;
+		buffer->busy = false;
+	}
+	return status;
 }
 
 
@@ -741,7 +997,10 @@ static bcm2711_vchiq_module_info sModule = {
 	vchiq_open_service,
 	vchiq_close_service,
 	vchiq_peer_version,
-	vchiq_queue_message
+	vchiq_queue_message,
+	vchiq_create_bulk_buffer,
+	vchiq_delete_bulk_buffer,
+	vchiq_queue_bulk
 };
 
 

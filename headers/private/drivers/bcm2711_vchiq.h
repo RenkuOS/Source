@@ -33,17 +33,24 @@
 
 
 struct vchiq_service;
+struct vchiq_bulk_buffer;
 
 enum {
 	VCHIQ_EVENT_MESSAGE,
 		// data and size are the message; they are gone when the hook returns
-	VCHIQ_EVENT_CLOSED
+	VCHIQ_EVENT_CLOSED,
 		// the firmware closed the service
+	VCHIQ_EVENT_BULK_DONE,
+		// a bulk transfer is complete: data is the memory of its buffer,
+		// size what was transferred
+	VCHIQ_EVENT_BULK_ABORTED
+		// the firmware gave up a bulk transfer, or closed the service before
+		// it was done
 };
 
 /*!	Called in the module's receiving thread for each message of a service:
 	be short, do not wait for another message, and do not close the service
-	in here.
+	in here. Sending and queue_bulk() are fine.
 */
 typedef void (*vchiq_service_hook)(void* cookie, uint32 event,
 	const void* data, size_t size);
@@ -74,6 +81,26 @@ typedef struct bcm2711_vchiq_module_info {
 	/*!	Sends one message of at most VCHIQ_MAX_MESSAGE_SIZE bytes. */
 	status_t	(*queue_message)(struct vchiq_service* service,
 					const void* data, size_t size);
+
+	/*!	Memory for bulk transfers of up to \a size bytes, in which the
+		firmware copies from or to our memory itself.
+	*/
+	status_t	(*create_bulk_buffer)(size_t size,
+					struct vchiq_bulk_buffer** _buffer, void** _address);
+
+	/*!	Call it after close_service(). If the firmware never said that it is
+		through with the memory, the memory is not freed.
+	*/
+	void		(*delete_bulk_buffer)(struct vchiq_bulk_buffer* buffer);
+
+	/*!	Lets the firmware write (\a receive) or read the first \a size bytes
+		of \a buffer. Returns at once; the hook gets VCHIQ_EVENT_BULK_DONE
+		or _ABORTED, and until then the memory is the firmware's. Fails with
+		B_WOULD_BLOCK if four transfers in this direction are under way.
+	*/
+	status_t	(*queue_bulk)(struct vchiq_service* service,
+					struct vchiq_bulk_buffer* buffer, size_t size,
+					bool receive);
 } bcm2711_vchiq_module_info;
 
 

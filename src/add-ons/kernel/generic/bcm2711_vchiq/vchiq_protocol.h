@@ -32,6 +32,7 @@
 
 
 #include <stddef.h>
+#include <string.h>
 
 
 #define VCHIQ_MAGIC					(('V' << 24) | ('C' << 16) | ('H' << 8) | 'I')
@@ -324,6 +325,105 @@ vchiq_rx_recycle(vchiq_rx* rx, int32 slot)
 	VCHIQ_BARRIER();
 	state->slot_queue_recycle = recycle + 1;
 	VCHIQ_BARRIER();
+}
+
+
+//	#pragma mark - bulk transfers
+
+
+/*!	In a bulk transfer the firmware copies from or to our memory itself. Our
+	message only has the bus address of a page list and the size. Transfers
+	of a service in one direction are done in the order of their messages;
+	the firmware keeps at most VCHIQ_MAX_BULKS of them.
+*/
+#define VCHIQ_MAX_BULKS				4
+
+#define VCHIQ_PAGE_SIZE				4096
+#define VCHIQ_CACHE_LINE_SIZE		64
+#define VCHIQ_FRAGMENT_SIZE			(2 * VCHIQ_CACHE_LINE_SIZE)
+#define VCHIQ_FRAGMENT_COUNT		64
+
+enum {
+	VCHIQ_PAGELIST_WRITE				= 0,
+	VCHIQ_PAGELIST_READ					= 1,
+	VCHIQ_PAGELIST_READ_WITH_FRAGMENTS	= 2
+		// plus the number of the fragment buffer
+};
+
+struct vchiq_pagelist {
+	uint32	length;
+	uint16	type;
+	uint16	offset;
+	uint32	runs[0];
+};
+
+// A list is one page, which also limits the size of a transfer.
+#define VCHIQ_MAX_RUNS \
+	((VCHIQ_PAGE_SIZE - sizeof(vchiq_pagelist)) / sizeof(uint32))
+#define VCHIQ_MAX_BULK				(VCHIQ_MAX_RUNS * VCHIQ_PAGE_SIZE)
+
+// A run on the BCM2711: bits 8 to 31 are bits 12 to 35 of the physical
+// address, the low bits the number of pages that follow the first one.
+#define VCHIQ_MAX_RUN_PAGES			256
+
+
+/*!	Fills in \a list for a transfer of the first \a size bytes of the memory
+	made of \a pages. When the firmware writes (\a receive) and the last
+	cache line is not full, it puts that part into the fragment buffer
+	\a fragment, see vchiq_finish_receive().
+	Returns the number of runs, or 0 if the transfer is impossible.
+*/
+static inline uint32
+vchiq_build_pagelist(vchiq_pagelist* list, const uint64* pages, size_t size,
+	bool receive, uint32 fragment)
+{
+	if (size == 0 || size > VCHIQ_MAX_BULK || fragment >= VCHIQ_FRAGMENT_COUNT)
+		return 0;
+
+	list->length = size;
+	list->offset = 0;
+	if (!receive)
+		list->type = VCHIQ_PAGELIST_WRITE;
+	else if (size % VCHIQ_CACHE_LINE_SIZE == 0)
+		list->type = VCHIQ_PAGELIST_READ;
+	else
+		list->type = VCHIQ_PAGELIST_READ_WITH_FRAGMENTS + fragment;
+
+	uint32 pageCount = (size + VCHIQ_PAGE_SIZE - 1) / VCHIQ_PAGE_SIZE;
+	uint32 runs = 0;
+	for (uint32 i = 0; i < pageCount;) {
+		uint64 address = pages[i];
+		if (address % VCHIQ_PAGE_SIZE != 0 || (address >> 36) != 0)
+			return 0;
+
+		uint32 count = 1;
+		while (i + count < pageCount && count < VCHIQ_MAX_RUN_PAGES
+			&& pages[i + count] == address + (uint64)count * VCHIQ_PAGE_SIZE) {
+			count++;
+		}
+		list->runs[runs++] = (uint32)(address >> 4) | (count - 1);
+		i += count;
+	}
+	return runs;
+}
+
+
+/*!	Completes \a data after the firmware wrote \a actual bytes to it as
+	\a list says: the last, partial cache line comes from the second half of
+	the fragment buffer (the first half is for a partial first line, which
+	our page aligned memory never has).
+*/
+static inline void
+vchiq_finish_receive(const vchiq_pagelist* list, uint8* data, uint32 actual,
+	const uint8* fragments)
+{
+	uint32 tail = actual % VCHIQ_CACHE_LINE_SIZE;
+	if (list->type < VCHIQ_PAGELIST_READ_WITH_FRAGMENTS || tail == 0)
+		return;
+
+	memcpy(data + actual - tail, fragments + VCHIQ_CACHE_LINE_SIZE
+			+ (list->type - VCHIQ_PAGELIST_READ_WITH_FRAGMENTS)
+				* VCHIQ_FRAGMENT_SIZE, tail);
 }
 
 
