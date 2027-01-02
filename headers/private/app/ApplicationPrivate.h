@@ -24,6 +24,8 @@ class BApplication::Private {
 		
 		static inline server_read_only_memory* ServerReadOnlyMemory()
 			{ return (server_read_only_memory*)be_app->fServerReadOnlyMemory; }
+
+		static void ReconnectIfNeeded();
 };
 
 #endif	// _APPLICATION_PRIVATE_H

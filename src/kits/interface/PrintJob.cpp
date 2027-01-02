@@ -33,6 +33,7 @@
 #include <SystemCatalog.h>
 #include <View.h>
 
+#include <ApplicationPrivate.h>
 #include <AutoDeleter.h>
 #include <pr_server.h>
 #include <ViewPrivate.h>
@@ -834,23 +835,21 @@ PrintServerMessenger::SendRequest()
 	// Get the originating window, if it exists
 	BWindow* window = dynamic_cast<BWindow*>(
 		BLooper::LooperForThread(find_thread(NULL)));
-	if (window != NULL) {
+	while (true) {
 		status_t err;
-		while (true) {
-			do {
-				err = acquire_sem_etc(fThreadCompleted, 1, B_RELATIVE_TIMEOUT,
-					50000);
-			// We've (probably) had our time slice taken away from us
-			} while (err == B_INTERRUPTED);
+		do {
+			err = acquire_sem_etc(fThreadCompleted, 1, B_RELATIVE_TIMEOUT,
+				50000);
+		// We've (probably) had our time slice taken away from us
+		} while (err == B_INTERRUPTED);
 
-			// Semaphore was finally nuked in SetResult(BMessage *)
-			if (err == B_BAD_SEM_ID)
-				break;
+		// Semaphore was finally nuked in SetResult(BMessage *)
+		if (err == B_BAD_SEM_ID)
+			break;
+		if (window != NULL)
 			window->UpdateIfNeeded();
-		}
-	} else {
-		// No window to update, so just hang out until we're done.
-		while (acquire_sem(fThreadCompleted) == B_INTERRUPTED);
+		else
+			BApplication::Private::ReconnectIfNeeded();
 	}
 
 	status_t status;
