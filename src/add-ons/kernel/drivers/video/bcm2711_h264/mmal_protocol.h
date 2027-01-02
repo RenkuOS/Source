@@ -9,7 +9,8 @@
 
 
 /*!	The messages of the VideoCore firmware's "mmal" service (multimedia
-	components, here the H.264 decoder).
+	components, here the H.264 decoder), and the checks of what the firmware
+	sends. No kernel calls, so that a host test can run them.
 
 	The firmware is a 32 bit program: pointers in its structures are 32 bit
 	words, and only zero is ever put into them here. Names and layout follow
@@ -284,6 +285,144 @@ static_assert(offsetof(mmal_buffer, short_data) == 140, "firmware layout");
 static_assert(sizeof(mmal_event) == 280, "firmware layout");
 static_assert(offsetof(mmal_event, data) == 20, "firmware layout");
 static_assert(sizeof(mmal_message) == 512, "firmware layout");
+
+
+//	#pragma mark - what the firmware sends
+
+
+// What we call our buffers in the messages: the port in the high half, the
+// index in the low half.
+#define MMAL_CONTEXT_INPUT			0x10000
+#define MMAL_CONTEXT_OUTPUT			0x20000
+
+enum mmal_incoming_type {
+	MMAL_INCOMING_BROKEN,
+		// the firmware cannot have meant this
+	MMAL_INCOMING_IGNORED,
+	MMAL_INCOMING_REPLY,
+	MMAL_INCOMING_INPUT_RETURNED,
+	MMAL_INCOMING_OUTPUT,
+		// a picture, or a buffer given back (length 0)
+	MMAL_INCOMING_FORMAT_CHANGED,
+	MMAL_INCOMING_ERROR
+};
+
+struct mmal_incoming {
+	uint32	context;
+	uint32	status;
+	uint32	index;
+		// of the buffer
+	uint32	length;
+	uint32	transfer_size;
+		// of the bulk transfer the firmware waits with, or 0
+	bool	end_of_stream;
+	int64	time;
+	mmal_event_format_changed format;
+};
+
+
+/*!	Checks a message of the firmware of \a size bytes. \a message is a copy,
+	as the firmware could still change its own, with zeros after the end.
+	\a inputCount and \a outputCount are the numbers of our buffers,
+	\a outputSize the size of an output buffer.
+*/
+static inline mmal_incoming_type
+mmal_parse(const mmal_message& message, size_t size, uint32 inputCount,
+	uint32 outputCount, uint32 outputSize, mmal_incoming* incoming)
+{
+	memset(incoming, 0, sizeof(*incoming));
+	if (size < sizeof(mmal_header) || size > sizeof(mmal_message)
+		|| message.header.magic != MMAL_MAGIC) {
+		return MMAL_INCOMING_BROKEN;
+	}
+	size -= sizeof(mmal_header);
+
+	switch (message.header.type) {
+		case MMAL_MSG_BUFFER_TO_HOST:
+		{
+			const mmal_buffer& buffer = message.buffer;
+			if (size < offsetof(mmal_buffer, short_data))
+				return MMAL_INCOMING_BROKEN;
+
+			incoming->index = buffer.driver.client_context & 0xffff;
+			incoming->time = buffer.pts;
+			uint32 port = buffer.driver.client_context & ~(uint32)0xffff;
+			if (port == MMAL_CONTEXT_INPUT && incoming->index < inputCount)
+				return MMAL_INCOMING_INPUT_RETURNED;
+			if (port != MMAL_CONTEXT_OUTPUT || incoming->index >= outputCount
+				|| buffer.length > outputSize || buffer.is_zero_copy != 0
+				// no picture is that small
+				|| (buffer.length > 0 && buffer.payload_in_message > 0)) {
+				return MMAL_INCOMING_BROKEN;
+			}
+
+			incoming->length = buffer.length;
+			incoming->end_of_stream
+				= (buffer.flags & MMAL_BUFFER_FLAG_EOS) != 0;
+			if (buffer.length > 0)
+				incoming->transfer_size = (buffer.length + 3) & ~(uint32)3;
+			else if (incoming->end_of_stream && buffer.payload_in_message == 0)
+				incoming->transfer_size = MMAL_DUMMY_SIZE;
+			return MMAL_INCOMING_OUTPUT;
+		}
+
+		case MMAL_MSG_EVENT_TO_HOST:
+		{
+			const mmal_event& event = message.event;
+			if (size < offsetof(mmal_event, data)
+				// a longer one comes with a transfer we don't expect
+				|| event.length > sizeof(event.data)
+				|| event.length > size - offsetof(mmal_event, data)) {
+				return MMAL_INCOMING_BROKEN;
+			}
+			if (event.command == MMAL_EVENT_FORMAT_CHANGED) {
+				if (event.length < sizeof(incoming->format))
+					return MMAL_INCOMING_BROKEN;
+				memcpy(&incoming->format, event.data,
+					sizeof(incoming->format));
+				return MMAL_INCOMING_FORMAT_CHANGED;
+			}
+			if (event.command == MMAL_EVENT_ERROR) {
+				if (event.length >= sizeof(uint32))
+					memcpy(&incoming->status, event.data, sizeof(uint32));
+				return MMAL_INCOMING_ERROR;
+			}
+			return MMAL_INCOMING_IGNORED;
+		}
+
+		default:
+			if (size < sizeof(uint32))
+				return MMAL_INCOMING_BROKEN;
+			incoming->context = message.header.context;
+			incoming->status = message.handle_or_status;
+			return MMAL_INCOMING_REPLY;
+	}
+}
+
+
+/*!	Whether I420 pictures of \a video fit into buffers of \a bufferSize bytes
+	and the visible part lies inside them. Without one, all is visible.
+*/
+static inline bool
+mmal_check_picture(mmal_video_format* video, uint32 bufferSize)
+{
+	if (video->crop_width == 0 && video->crop_height == 0) {
+		video->crop_x = 0;
+		video->crop_y = 0;
+		video->crop_width = video->width;
+		video->crop_height = video->height;
+	}
+	return video->width > 0 && video->width <= 4096 && video->width % 2 == 0
+		&& video->height > 0 && video->height <= 4096
+		&& video->height % 2 == 0
+		&& video->width * video->height / 2 * 3 <= bufferSize
+		&& video->crop_x >= 0 && video->crop_y >= 0
+		&& video->crop_width > 0 && video->crop_height > 0
+		&& video->crop_x <= 4096 && video->crop_width <= 4096
+		&& video->crop_y <= 4096 && video->crop_height <= 4096
+		&& (uint32)(video->crop_x + video->crop_width) <= video->width
+		&& (uint32)(video->crop_y + video->crop_height) <= video->height;
+}
 
 
 #endif	// MMAL_PROTOCOL_H
