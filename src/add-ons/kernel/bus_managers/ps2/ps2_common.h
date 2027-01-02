@@ -71,6 +71,7 @@ status_t		ps2_wait_read(void);
 status_t		ps2_wait_write(void);
 
 void			ps2_flush(void);
+status_t		ps2_read_command_byte(uint8 *cmdbyte);
 
 extern status_t ps2_command(uint8 cmd, const uint8 *out, int out_count,
 	uint8 *in, int in_count);

@@ -136,15 +136,47 @@ ps2_selftest()
 }
 
 
+/*!	Reads the controller's command byte.
+	The devices share the output buffer with the controller, so a byte from
+	the keyboard or mouse (a scancode, or its answer to a reset or a command)
+	may arrive before the controller's reply and be taken for it. Therefore
+	the buffer is flushed before each read, and the value is only trusted when
+	two reads in a row agree. Four reads are enough for that if one such byte
+	arrives, whichever read it disturbs.
+*/
+status_t
+ps2_read_command_byte(uint8 *cmdbyte)
+{
+	uint8 previous = 0;
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		status_t res;
+
+		ps2_flush();
+		res = ps2_command(PS2_CTRL_READ_CMD, NULL, 0, cmdbyte, 1);
+		TRACE("ps2: get command byte: res 0x%08" B_PRIx32 ", cmdbyte 0x%02x\n",
+			res, *cmdbyte);
+		if (res != B_OK)
+			return res;
+		if (i > 0 && *cmdbyte == previous)
+			return B_OK;
+
+		previous = *cmdbyte;
+	}
+
+	INFO("ps2: no stable command byte, last read 0x%02x\n", previous);
+	return B_ERROR;
+}
+
+
 static status_t
 ps2_setup_command_byte(bool interruptsEnabled)
 {
 	status_t res;
-	uint8 cmdbyte;
+	uint8 cmdbyte = 0;
 
-	res = ps2_command(PS2_CTRL_READ_CMD, NULL, 0, &cmdbyte, 1);
-	TRACE("ps2: get command byte: res 0x%08" B_PRIx32 ", cmdbyte 0x%02x\n",
-		res, cmdbyte);
+	res = ps2_read_command_byte(&cmdbyte);
 	if (res != B_OK)
 		cmdbyte = 0x47;
 
@@ -452,6 +484,10 @@ ps2_init(void)
 		INFO("ps2: setting up command byte with enabled interrupts failed\n");
 		goto err5;
 	}
+
+	// The interrupts are edge triggered: a byte that was already pending when
+	// they got enabled would never be read and would block all further input.
+	ps2_flush();
 
 	if (gActiveMultiplexingEnabled) {
 		// The multiplexing spec recommends to leave device 0 unconnected because it saves some
