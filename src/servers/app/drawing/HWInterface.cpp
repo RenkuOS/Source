@@ -1231,21 +1231,28 @@ HWInterface::_AdoptDragBitmap()
 	_RestoreCursorArea();
 	BRect oldCursorFrame = _CursorFrame();
 
-	if (fDragBitmap != NULL && fDragBitmap->Bounds().Width() > 0 && fDragBitmap->Bounds().Height() > 0) {
-		BRect bitmapFrame = fDragBitmap->Bounds();
+	// The offset comes from the client, and can be anything, even NaN. Within
+	// this limit, the positions below cannot overflow.
+	const float kMaxOffset = 1 << 24;
+
+	if (fDragBitmap != NULL && fDragBitmap->Bounds().Width() > 0 && fDragBitmap->Bounds().Height() > 0
+		&& fabsf(fDragBitmapOffset.x) <= kMaxOffset
+		&& fabsf(fDragBitmapOffset.y) <= kMaxOffset) {
+		IntRect bitmapFrame(0, 0, fDragBitmap->Width() - 1,
+			fDragBitmap->Height() - 1);
 		if (fCursor) {
 			// put bitmap frame and cursor frame into the same
 			// coordinate space (the cursor location is the origin)
 			bitmapFrame.OffsetTo(BPoint(-fDragBitmapOffset.x, -fDragBitmapOffset.y));
 
-			BRect cursorFrame(fCursor->Bounds());
-			BPoint hotspot(fCursor->GetHotSpot());
+			IntRect cursorFrame(fCursor->Bounds());
+			IntPoint hotspot(fCursor->GetHotSpot());
 				// the hotspot is at the origin
 			cursorFrame.OffsetTo(-hotspot.x, -hotspot.y);
 
-			BRect combindedBounds = bitmapFrame | cursorFrame;
+			IntRect combindedBounds = bitmapFrame | cursorFrame;
 
-			BPoint shift;
+			IntPoint shift;
 			shift.x = -combindedBounds.left;
 			shift.y = -combindedBounds.top;
 
@@ -1257,8 +1264,13 @@ HWInterface::_AdoptDragBitmap()
 				fDragBitmap->ColorSpace(), 0, shift), true);
 
 			uint8* dst = fCursorAndDragBitmap ? (uint8*)fCursorAndDragBitmap->Bits() : NULL;
-			if (dst == NULL) {
-				// Oops, we could not allocate memory for the drag bitmap.
+			if (dst == NULL
+				|| fCursorAndDragBitmap->Width()
+					!= combindedBounds.IntegerWidth() + 1
+				|| fCursorAndDragBitmap->Height()
+					!= combindedBounds.IntegerHeight() + 1) {
+				// Oops, we could not allocate memory for the drag bitmap, or
+				// it is so large that its size was rounded in the BRect.
 				// Let's show the cursor only.
 				fCursorAndDragBitmap = fCursor;
 			} else {
@@ -1278,7 +1290,7 @@ HWInterface::_AdoptDragBitmap()
 				uint32 height = bitmapFrame.IntegerHeight() + 1;
 
 				for (uint32 y = 0; y < height; y++) {
-					memcpy(dst, src, srcBPR);
+					memcpy(dst, src, width * 4);
 					dst += dstBPR;
 					src += srcBPR;
 				}

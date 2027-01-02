@@ -50,7 +50,8 @@ ServerCursor::ServerCursor(BRect r, color_space format, int32 flags,
 	fManager(NULL)
 {
 	fHotSpot.ConstrainTo(Bounds());
-	AllocateBuffer();
+	if (HasValidSize())
+		AllocateBuffer();
 }
 
 

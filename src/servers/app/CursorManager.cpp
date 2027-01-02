@@ -171,12 +171,13 @@ CursorManager::CreateCursor(team_id clientTeam, BRect r, color_space format,
 
 /*!	\brief Registers a cursor with the manager.
 	\param cursor ServerCursor object to register
-	\return The token assigned to the cursor or B_ERROR if cursor is NULL
+	\return The token assigned to the cursor or an error if cursor is NULL or
+		has no bits
 */
 int32
 CursorManager::AddCursor(ServerCursor* cursor, int32 token)
 {
-	if (cursor == NULL)
+	if (cursor == NULL || !cursor->IsValid())
 		return B_BAD_VALUE;
 	if (!Lock())
 		return B_ERROR;
