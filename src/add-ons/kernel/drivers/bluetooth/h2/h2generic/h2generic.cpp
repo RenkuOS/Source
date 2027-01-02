@@ -326,7 +326,11 @@ device_added(usb_device dev, void** cookie)
 	TRACE("%s: Found %" B_PRIuSIZE " interfaces. Expected 3\n", __func__,
 		config->interface_count);
 
-	// Find endpoints that we need
+	// Find endpoints that we need. The HCI endpoints are the first ones:
+	// interrupt and bulk on interface 0, isochronous on interface 1. Some
+	// controllers have more interfaces with bulk endpoints of their own (a
+	// vendor interface in the Broadcom ones of Macs): the ACL data sent
+	// there never left, and the ACL data of the controller was never read.
 	for (size_t i = 0; i < config->interface_count; i++) {
 		uif = config->interface[i].active;
 		if (uif == NULL)
@@ -336,34 +340,36 @@ device_added(usb_device dev, void** cookie)
 		for (size_t e = 0; e < uif->endpoint_count; e++) {
 
 			ep = &uif->endpoint[e];
+			bool in = (ep->descr->endpoint_address
+				& USB_ENDPOINT_ADDR_DIR_IN) != 0;
 			switch (ep->descr->attributes & USB_ENDPOINT_ATTR_MASK) {
 				case USB_ENDPOINT_ATTR_INTERRUPT:
-					if (ep->descr->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) {
+					if (in && new_bt_dev->intr_in_ep == NULL) {
 						new_bt_dev->intr_in_ep = ep;
 						new_bt_dev->max_packet_size_intr_in = ep->descr->max_packet_size;
 						TRACE("%s: INT in\n", __func__);
-					} else {
+					} else if (!in) {
 						TRACE("%s: INT out\n", __func__);
 					}
 					break;
 
 				case USB_ENDPOINT_ATTR_BULK:
-					if (ep->descr->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) {
+					if (in && new_bt_dev->bulk_in_ep == NULL) {
 						new_bt_dev->bulk_in_ep = ep;
 						new_bt_dev->max_packet_size_bulk_in = ep->descr->max_packet_size;
 						TRACE("%s: BULK in\n", __func__);
-					} else {
+					} else if (!in && new_bt_dev->bulk_out_ep == NULL) {
 						new_bt_dev->bulk_out_ep = ep;
 						new_bt_dev->max_packet_size_bulk_out = ep->descr->max_packet_size;
 						TRACE("%s: BULK out\n", __func__);
 					}
 					break;
 				case USB_ENDPOINT_ATTR_ISOCHRONOUS:
-					if (ep->descr->endpoint_address & USB_ENDPOINT_ADDR_DIR_IN) {
+					if (in && new_bt_dev->iso_in_ep == NULL) {
 						new_bt_dev->iso_in_ep = ep;
 						new_bt_dev->max_packet_size_iso_in = ep->descr->max_packet_size;
 						TRACE("%s: ISO in found\n", __func__);
-					} else {
+					} else if (!in && new_bt_dev->iso_out_ep == NULL) {
 						new_bt_dev->iso_out_ep = ep;
 						new_bt_dev->max_packet_size_iso_out = ep->descr->max_packet_size;
 						TRACE("%s: ISO out found\n", __func__);
