@@ -21,6 +21,7 @@
 #include <tracing.h>
 #include <util/Random.h>
 
+#include "tcp.h"
 #include "TCPEndpoint.h"
 
 
@@ -135,6 +136,7 @@ protected:
 
 static const uint16 kLastReservedPort = 1023;
 static const uint16 kFirstEphemeralPort = 40000;
+static const int32 kMaxBindRetries = 64;
 
 // Looking for a free port, take one of closed local connections after this many
 static const uint32 kMaxBusyPorts = 512;
@@ -367,17 +369,17 @@ EndpointManager::SetConnection(TCPEndpoint* endpoint, const sockaddr* _local,
 status_t
 EndpointManager::SetPassive(TCPEndpoint* endpoint)
 {
-	WriteLocker _(fLock);
-
 	if (!endpoint->IsBound()) {
 		// if the socket is unbound first bind it to ephemeral
 		SocketAddressStorage local(AddressModule());
 		local.SetToEmpty();
 
-		status_t status = _BindToEphemeral(endpoint, *local);
+		status_t status = Bind(endpoint, *local);
 		if (status < B_OK)
 			return status;
 	}
+
+	WriteLocker locker(fLock);
 
 	SocketAddressStorage passive(AddressModule());
 	passive.SetToEmpty();
@@ -391,6 +393,14 @@ EndpointManager::SetPassive(TCPEndpoint* endpoint)
 
 	endpoint->PeerAddress().SetTo(*passive);
 	fConnectionHash.Insert(endpoint);
+
+	locker.Unlock();
+	if (_IsPortShared(endpoint, true)) {
+		locker.Lock();
+		fConnectionHash.Remove(endpoint);
+		return EADDRINUSE;
+	}
+
 	return B_OK;
 }
 
@@ -440,6 +450,39 @@ EndpointManager::FindConnection(sockaddr* local, sockaddr* peer)
 }
 
 
+/*!	Returns the endpoint that listens on any address.
+	You must hold the manager's lock when calling this method (either read or
+	write).
+*/
+TCPEndpoint*
+EndpointManager::_LookupListener(uint16 port)
+{
+	SocketAddressStorage local(AddressModule());
+	local.SetToEmpty();
+	local.SetPort(port);
+
+	SocketAddressStorage passive(AddressModule());
+	passive.SetToEmpty();
+
+	return _LookupConnection(*local, *passive);
+}
+
+
+/*!	Returns the IPv6 endpoint that also accepts IPv4 connections to \a port. */
+TCPEndpoint*
+EndpointManager::FindDualStackListener(uint16 port)
+{
+	ReadLocker _(fLock);
+
+	TCPEndpoint* endpoint = _LookupListener(port);
+	if (endpoint != NULL && endpoint->IsDualStack()
+		&& gSocketModule->acquire_socket(endpoint->socket))
+		return endpoint;
+
+	return NULL;
+}
+
+
 //	#pragma mark - endpoints
 
 
@@ -450,12 +493,75 @@ EndpointManager::Bind(TCPEndpoint* endpoint, const sockaddr* address)
 	if (!AddressModule()->is_same_family(address))
 		return EAFNOSUPPORT;
 
-	WriteLocker locker(fLock);
+	const bool ephemeral = AddressModule()->get_port(address) == 0;
 
-	if (AddressModule()->get_port(address) == 0)
-		return _BindToEphemeral(endpoint, address);
+	for (int32 i = 0; i < kMaxBindRetries; i++) {
+		WriteLocker locker(fLock);
 
-	return _BindToAddress(locker, endpoint, address);
+		status_t status = ephemeral ? _BindToEphemeral(endpoint, address)
+			: _BindToAddress(locker, endpoint, address);
+		if (status != B_OK)
+			return status;
+
+		// The managers of both families are never locked at the same time. As
+		// the endpoint can be found here before we look at the other family,
+		// at least one of two endpoints competing for the port notices.
+		locker.Unlock();
+		if (!_IsPortShared(endpoint, false))
+			return B_OK;
+
+		Unbind(endpoint);
+		if (!ephemeral)
+			break;
+	}
+
+	return EADDRINUSE;
+}
+
+
+/*!	Returns whether an endpoint of the other family is in the way of the
+	\a endpoint, which is bound to a port here. This concerns IPv6 endpoints
+	bound to any address that use IPv4 as well, and IPv4 endpoints.
+	If \a listening is true, only another listening endpoint is in the way,
+	as for endpoints of the same family.
+*/
+bool
+EndpointManager::_IsPortShared(TCPEndpoint* endpoint, bool listening)
+{
+	const bool isIPv6 = Domain()->family == AF_INET6;
+	if (isIPv6 && (!endpoint->IsDualStack()
+			|| !endpoint->LocalAddress().IsEmpty(false)))
+		return false;
+
+	EndpointManager* other = endpoint_manager_for(isIPv6 ? AF_INET : AF_INET6);
+	if (other == NULL)
+		return false;
+
+	const uint16 port = endpoint->LocalAddress().Port();
+	ReadLocker _(other->fLock);
+
+	if (listening) {
+		TCPEndpoint* listener = other->_LookupListener(port);
+		return listener != NULL && (isIPv6 || listener->IsDualStack());
+	}
+
+	EndpointTable::ValueIterator users = other->fEndpointHash.Lookup(port);
+	while (users.HasNext()) {
+		TCPEndpoint* user = users.Next();
+		if (!user->LocalAddress().IsEmpty(false)
+			|| (!isIPv6 && !user->IsDualStack()))
+			continue;
+
+		// the same rules as in _BindToAddress()
+		if ((endpoint->socket->options & SO_REUSEADDR) == 0)
+			return true;
+		const tcp_state state = user->State();
+		if (state == LISTEN || (state != TIME_WAIT && state != CLOSED
+				&& (user->socket->options & SO_REUSEADDR) == 0))
+			return true;
+	}
+
+	return false;
 }
 
 

@@ -96,6 +96,9 @@ SimpleTest tcp_parallel_upload_test : tcp_parallel_upload_test.c
 SimpleTest tcp_port_reuse_test : tcp_port_reuse_test.c
 	: $(TARGET_NETWORK_LIBS) ;
 
+SimpleTest tcp_dual_stack_test : tcp_dual_stack_test.c
+	: $(TARGET_NETWORK_LIBS) ;
+
 SimpleTest test4 : test4.c
 	: $(TARGET_NETWORK_LIBS) ;
 
