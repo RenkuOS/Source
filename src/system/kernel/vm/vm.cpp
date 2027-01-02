@@ -5227,8 +5227,8 @@ fill_area_info(struct VMArea* area, area_info* info, size_t size)
 static status_t
 vm_resize_area(area_id areaID, size_t newSize, bool kernel)
 {
-	// is newSize a multiple of B_PAGE_SIZE?
-	if ((newSize & (B_PAGE_SIZE - 1)) != 0)
+	// is newSize non-zero and a multiple of B_PAGE_SIZE?
+	if (newSize == 0 || (newSize & (B_PAGE_SIZE - 1)) != 0)
 		return B_BAD_VALUE;
 
 	// lock all affected address spaces and the cache
