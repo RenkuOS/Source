@@ -1,0 +1,7 @@
+SubDir HAIKU_TOP src bin xe_dump ;
+
+UsePrivateHeaders [ FDirName graphics intel_xe ] ;
+
+Application xe_dump :
+	xe_dump.cpp
+	;
