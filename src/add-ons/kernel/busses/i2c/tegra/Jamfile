@@ -4,7 +4,10 @@ SubDirC++Flags -fno-rtti ;
 
 UsePrivateHeaders i2c ;
 UsePrivateKernelHeaders ;
+UseLibraryHeaders [ FDirName libfdt ] ;
 
 KernelAddon tegra_i2c :
 	tegra_i2c.cpp
+	:
+	kernel_fdt.a
 ;

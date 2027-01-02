@@ -26,10 +26,14 @@
 #include <i2c.h>
 #include <lock.h>
 
+#include <libfdt.h>
+
 
 #define TEGRA_I2C_DRIVER_MODULE_NAME	"busses/i2c/tegra_i2c/driver_v1"
 
 #define TRACE_ALWAYS(x...)	dprintf("tegra_i2c: " x)
+
+extern void* gFDT;
 
 // controller registers
 #define I2C_CNFG					0x000
@@ -400,6 +404,25 @@ tegra_i2c_release_bus(i2c_bus_cookie cookie)
 //	#pragma mark - driver
 
 
+/*!	The HDMI output's bus to the screen belongs to the display driver
+	(tegra_dc), which resets the controller at each hot plug.
+*/
+static bool
+is_hdmi_ddc_bus(fdt_device_module_info* fdt, fdt_device* device)
+{
+	int length;
+	const void* phandle = fdt->get_prop(device, "phandle", &length);
+	if (phandle == NULL || length != 4 || gFDT == NULL)
+		return false;
+
+	int hdmi = fdt_node_offset_by_compatible(gFDT, -1, "nvidia,tegra20-hdmi");
+	if (hdmi < 0)
+		return false;
+	const void* bus = fdt_getprop(gFDT, hdmi, "nvidia,ddc-i2c-bus", &length);
+	return bus != NULL && length == 4 && memcmp(bus, phandle, 4) == 0;
+}
+
+
 static float
 tegra_i2c_supports_device(device_node* parent)
 {
@@ -457,6 +480,12 @@ tegra_i2c_init_driver(device_node* node, void** _cookie)
 	uint64 registers, size;
 	if (!fdt->get_reg(fdtDevice, 0, &registers, &size))
 		return B_ERROR;
+
+	if (is_hdmi_ddc_bus(fdt, fdtDevice)) {
+		TRACE_ALWAYS("controller %#" B_PRIx64 " is left to the HDMI output\n",
+			registers);
+		return B_NOT_ALLOWED;
+	}
 
 	// clocks = <&car id ...>: the first is the controller's
 	int length;
