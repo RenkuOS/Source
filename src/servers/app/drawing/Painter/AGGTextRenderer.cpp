@@ -118,6 +118,52 @@ typedef agg::conv_transform<FontCacheEntry::ContourConverter, Transformable>
 
 
 
+// Bigger glyphs are always drawn from their outlines, as their pictures would
+// need too much memory.
+static const float kMaxPictureFontSize = 96;
+
+
+/*!	Makes the picture of what is in \a rasterizer: an outline whose origin is in
+	the pixel \a originX, \a originY. Returns NULL if there is not enough memory
+	or nothing to see.
+*/
+template<class Rasterizer, class Scanline, class Storage>
+static GlyphPicture*
+make_glyph_picture(Rasterizer& rasterizer, Scanline& scanline, Storage& storage,
+	int32 key, int32 originX, int32 originY)
+{
+	agg::render_scanlines(rasterizer, scanline, storage);
+	if (storage.min_x() > storage.max_x())
+		return NULL;
+
+	GlyphPicture* picture
+		= new(std::nothrow) GlyphPicture(key, storage.byte_size());
+	if (picture == NULL || picture->data == NULL) {
+		delete picture;
+		return NULL;
+	}
+
+	storage.serialize(picture->data);
+	picture->origin_x = originX;
+	picture->origin_y = originY;
+	return picture;
+}
+
+
+/*!	Draws a string glyph by glyph.
+
+	The outlines of glyphs that touch each other go through the rasterizer
+	together, so that they are blended as one shape. A glyph that touches no
+	other one is drawn alone. As the next glyph may touch it, this happens one
+	glyph later (fPending).
+
+	A glyph that is drawn alone looks exactly the same from its GlyphPicture and
+	from its outline, so text doesn't change when it is drawn again. Therefore,
+	it must not depend on the pictures which glyphs are drawn alone, and the
+	outline is drawn at the position the picture is for, in 1/256 pixel.
+	Moving it by whole pixels then changes nothing, as neither the curves nor
+	the rasterizer round anything differently, except for negative coordinates.
+*/
 class AGGTextRenderer::StringRenderer {
 public:
 	StringRenderer(const IntRect& clippingFrame, bool dryRun,
@@ -126,7 +172,8 @@ public:
 			const Transformable& transform,
 			const BPoint& transformOffset,
 			BPoint* nextCharPos,
-			AGGTextRenderer& renderer)
+			AGGTextRenderer& renderer,
+			FontCacheReference& cacheReference)
 		:
 		fTransform(transform),
 		fTransformOffset(transformOffset),
@@ -135,13 +182,20 @@ public:
 		fVector(false),
 		fBounds(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN),
 		fNextCharPos(nextCharPos),
+		fPlacedBounds(INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN),
+		fMissingCount(0),
 
 		fTransformedGlyph(transformedGlyph),
 		fTransformedContour(transformedContour),
 
-		fRenderer(renderer)
+		fRenderer(renderer),
+		fCacheReference(cacheReference)
 	{
 		fSubpixelAntiAliased = gSubpixelAntialiasing && fRenderer.Antialiasing();
+		fUsePictures = fTransform.IsTranslationOnly()
+			&& fRenderer.Antialiasing() && fRenderer.fContour.width() == 0.0
+			&& fRenderer.fFont.Size() <= kMaxPictureFontSize;
+		fPending.glyph = NULL;
 	}
 
 	bool NeedsVector()
@@ -158,6 +212,8 @@ public:
 
 	void Finish(double x, double y)
 	{
+		_DrawPending();
+
 		if (fVector) {
 			if (fRenderer.fMaskedScanline != NULL) {
 				agg::render_scanlines(fRenderer.fRasterizer,
@@ -187,6 +243,8 @@ public:
 			fNextCharPos->y = y;
 			fTransform.Transform(fNextCharPos);
 		}
+
+		_MakeMissingPictures();
 	}
 
 	void ConsumeEmptyGlyph(int32 index, uint32 charCode, double x, double y)
@@ -325,24 +383,10 @@ public:
 						break;
 
 					case glyph_data_outline: {
-						fVector = true;
-						if (fSubpixelAntiAliased && fRenderer.fMaskedScanline == NULL) {
-							if (fRenderer.fContour.width() == 0.0) {
-								fRenderer.fSubpixRasterizer.add_path(
-									fTransformedGlyph);
-							} else {
-								fRenderer.fSubpixRasterizer.add_path(
-									fTransformedContour);
-							}
-						} else {
-							if (fRenderer.fContour.width() == 0.0) {
-								fRenderer.fRasterizer.add_path(
-									fTransformedGlyph);
-							} else {
-								fRenderer.fRasterizer.add_path(
-									fTransformedContour);
-							}
-						}
+						if (fUsePictures)
+							_PlaceGlyph(glyph, x, y);
+						else
+							_AddOutline(glyph, x, y);
 #if SHOW_GLYPH_BOUNDS
 	agg::path_storage p;
 	p.move_to(glyphBounds.left + 0.5, glyphBounds.top + 0.5);
@@ -374,6 +418,228 @@ public:
 	}
 
 private:
+	struct PlacedGlyph {
+		const GlyphCache*	glyph;
+		int32				key;
+		int32				left;
+		int32				top;
+		IntRect				bounds;
+	};
+
+	struct MissingPicture {
+		const GlyphCache*	glyph;
+		int32				key;
+		bool				again;
+	};
+
+	bool _UsesSubpixels() const
+	{
+		return fSubpixelAntiAliased && fRenderer.fMaskedScanline == NULL;
+	}
+
+	void _AddOutline(const GlyphCache* glyph, double x, double y)
+	{
+		fVector = true;
+		fRenderer.fPathAdaptor.init(glyph->data, glyph->data_size, x, y);
+		if (_UsesSubpixels()) {
+			if (fRenderer.fContour.width() == 0.0)
+				fRenderer.fSubpixRasterizer.add_path(fTransformedGlyph);
+			else
+				fRenderer.fSubpixRasterizer.add_path(fTransformedContour);
+		} else {
+			if (fRenderer.fContour.width() == 0.0)
+				fRenderer.fRasterizer.add_path(fTransformedGlyph);
+			else
+				fRenderer.fRasterizer.add_path(fTransformedContour);
+		}
+	}
+
+	/*!	Adds the outline with its origin in the pixel \a left, \a top, at the
+		position within it that is in \a key.
+	*/
+	template<class Rasterizer>
+	void _AddOutline(Rasterizer& rasterizer, const GlyphCache* glyph, int32 key,
+		int32 left, int32 top)
+	{
+		fRenderer.fPathAdaptor.init(glyph->data, glyph->data_size,
+			left + (key & 0xff) / 256.0, top + ((key >> 8) & 0xff) / 256.0);
+		rasterizer.add_path(fRenderer.fCurves);
+	}
+
+	void _AddOutline(const PlacedGlyph& placed)
+	{
+		fVector = true;
+		if (_UsesSubpixels()) {
+			_AddOutline(fRenderer.fSubpixRasterizer, placed.glyph, placed.key,
+				placed.left, placed.top);
+		} else {
+			_AddOutline(fRenderer.fRasterizer, placed.glyph, placed.key,
+				placed.left, placed.top);
+		}
+	}
+
+	//!	Decides whether the glyph, and the one before it, are drawn alone.
+	void _PlaceGlyph(const GlyphCache* glyph, double x, double y)
+	{
+		double deviceX = x;
+		double deviceY = y;
+		fTransform.Transform(&deviceX, &deviceY);
+		const int32 fixedX = (int32)floor(deviceX * 256 + 0.5);
+		const int32 fixedY = (int32)floor(deviceY * 256 + 0.5);
+
+		PlacedGlyph placed;
+		placed.glyph = glyph;
+		placed.key = GlyphPictures::KeyFor(fixedX, fixedY, _UsesSubpixels());
+		placed.left = fixedX >> 8;
+		placed.top = fixedY >> 8;
+
+		// the pixels that are covered
+		agg::rect_d r(glyph->bounds.x1, glyph->bounds.y1, glyph->bounds.x2,
+			glyph->bounds.y2);
+		if (glyph->pictures != NULL)
+			r = glyph->pictures->OutlineBounds();
+		placed.bounds = IntRect((int32)floor(fixedX / 256.0 + r.x1),
+			(int32)floor(fixedY / 256.0 + r.y1),
+			(int32)ceil(fixedX / 256.0 + r.x2) - 1,
+			(int32)ceil(fixedY / 256.0 + r.y2) - 1);
+
+		const bool touches = fPlacedBounds.Intersects(placed.bounds);
+		if (touches && fPending.glyph != NULL
+			&& fPending.bounds.Intersects(placed.bounds)) {
+			_AddOutline(fPending);
+			fPending.glyph = NULL;
+		}
+		_DrawPending();
+
+		fPlacedBounds = fPlacedBounds | placed.bounds;
+		if (touches)
+			_AddOutline(placed);
+		else
+			fPending = placed;
+	}
+
+	void _DrawPending()
+	{
+		if (fPending.glyph == NULL)
+			return;
+
+		const PlacedGlyph placed = fPending;
+		fPending.glyph = NULL;
+
+		GlyphPictures* pictures = placed.glyph->pictures;
+		if (pictures != NULL) {
+			const GlyphPicture* picture = pictures->Find(placed.key);
+			if (picture != NULL) {
+				_DrawPicture(picture, placed);
+				return;
+			}
+			if (fMissingCount < kMaxMissing) {
+				MissingPicture& missing = fMissing[fMissingCount++];
+				missing.glyph = placed.glyph;
+				missing.key = placed.key;
+				missing.again = pictures->WasMissed(placed.key);
+			}
+		}
+
+		if (placed.bounds.left < 0 || placed.bounds.top < 0) {
+			// Only a picture looks the same as one here.
+			GlyphPicture* picture = _MakePicture(placed.glyph, placed.key);
+			if (picture != NULL)
+				_DrawPicture(picture, placed);
+			delete picture;
+		} else if (_UsesSubpixels()) {
+			fRenderer.fGlyphSubpixRasterizer.reset();
+			_AddOutline(fRenderer.fGlyphSubpixRasterizer, placed.glyph,
+				placed.key, placed.left, placed.top);
+			agg::render_scanlines(fRenderer.fGlyphSubpixRasterizer,
+				fRenderer.fSubpixScanline, fRenderer.fSubpixRenderer);
+		} else {
+			fRenderer.fGlyphRasterizer.reset();
+			_AddOutline(fRenderer.fGlyphRasterizer, placed.glyph, placed.key,
+				placed.left, placed.top);
+			if (fRenderer.fMaskedScanline != NULL) {
+				agg::render_scanlines(fRenderer.fGlyphRasterizer,
+					*fRenderer.fMaskedScanline, fRenderer.fSolidRenderer);
+			} else {
+				agg::render_scanlines(fRenderer.fGlyphRasterizer,
+					fRenderer.fScanline, fRenderer.fSolidRenderer);
+			}
+		}
+	}
+
+	void _DrawPicture(const GlyphPicture* picture, const PlacedGlyph& placed)
+	{
+		fRenderer.fGray8Adaptor.init(picture->data, picture->data_size,
+			placed.left - picture->origin_x, placed.top - picture->origin_y);
+		if (fRenderer.fMaskedScanline != NULL) {
+			agg::render_scanlines(fRenderer.fGray8Adaptor,
+				*fRenderer.fMaskedScanline, fRenderer.fSolidRenderer);
+		} else if (fSubpixelAntiAliased) {
+			agg::render_scanlines(fRenderer.fGray8Adaptor,
+				fRenderer.fGray8Scanline, fRenderer.fSubpixRenderer);
+		} else {
+			agg::render_scanlines(fRenderer.fGray8Adaptor,
+				fRenderer.fGray8Scanline, fRenderer.fSolidRenderer);
+		}
+	}
+
+	/*!	Returns NULL if there is not enough memory or nothing to see. */
+	GlyphPicture* _MakePicture(const GlyphCache* glyph, int32 key)
+	{
+		// The subpixel rasterizer can't handle negative coordinates, and
+		// they are rounded differently.
+		const int32 originX = 2 - glyph->bounds.x1;
+		const int32 originY = 2 - glyph->bounds.y1;
+
+		if (_UsesSubpixels()) {
+			fRenderer.fGlyphSubpixRasterizer.reset();
+			_AddOutline(fRenderer.fGlyphSubpixRasterizer, glyph, key, originX,
+				originY);
+			FontEngine::ScanlineStorageSubpix storage;
+			return make_glyph_picture(fRenderer.fGlyphSubpixRasterizer,
+				fRenderer.fSubpixScanline, storage, key, originX, originY);
+		}
+
+		fRenderer.fGlyphRasterizer.reset();
+		_AddOutline(fRenderer.fGlyphRasterizer, glyph, key, originX, originY);
+		FontEngine::ScanlineStorageAA storage;
+		return make_glyph_picture(fRenderer.fGlyphRasterizer,
+			fRenderer.fScanline, storage, key, originX, originY);
+	}
+
+	/*!	Makes the pictures that were missing not only this time, for the next
+		time. This comes last, as it needs the write lock.
+	*/
+	void _MakeMissingPictures()
+	{
+		// The margin is there to not make pictures that Add() has to drop.
+		if (GlyphPictures::TotalBytes()
+				> GlyphPictures::kMaxTotalBytes - 128 * 1024) {
+			return;
+		}
+
+		bool makeAny = false;
+		for (int32 i = 0; i < fMissingCount; i++) {
+			if (fMissing[i].again)
+				makeAny = true;
+			else
+				fMissing[i].glyph->pictures->SetMissed(fMissing[i].key);
+		}
+		if (!makeAny || !fCacheReference.WriteLock())
+			return;
+
+		for (int32 i = 0; i < fMissingCount; i++) {
+			const GlyphCache* glyph = fMissing[i].glyph;
+			const int32 key = fMissing[i].key;
+			if (!fMissing[i].again || glyph->pictures->Find(key) != NULL)
+				continue;
+
+			GlyphPicture* picture = _MakePicture(glyph, key);
+			if (picture != NULL)
+				glyph->pictures->Add(picture);
+		}
+	}
+
 	void _DrawHorizontalLine(float y)
 	{
 		agg::path_storage path;
@@ -411,9 +677,19 @@ private:
 	IntRect				fBounds;
 	BPoint*				fNextCharPos;
 
+	enum { kMaxMissing = 32 };
+
+	bool				fUsePictures;
+	PlacedGlyph			fPending;
+	IntRect				fPlacedBounds;
+		// of all glyphs so far
+	MissingPicture		fMissing[kMaxMissing];
+	int32				fMissingCount;
+
 	FontCacheEntry::TransformedOutline& fTransformedGlyph;
 	FontCacheEntry::TransformedContourOutline& fTransformedContour;
 	AGGTextRenderer&	fRenderer;
+	FontCacheReference&	fCacheReference;
 };
 
 
@@ -444,8 +720,12 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 	transform.Transform(&transformOffset);
 	IntRect clippingIntFrame(clippingFrame);
 
+	FontCacheReference localReference;
+	if (cacheReference == NULL)
+		cacheReference = &localReference;
+
 	StringRenderer renderer(clippingIntFrame, dryRun, transformedOutline, transformedContourOutline,
-		transform, transformOffset, nextCharPos, *this);
+		transform, transformOffset, nextCharPos, *this, *cacheReference);
 
 	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length, INT32_MAX,
 		delta, fFont.Spacing(), NULL, cacheReference);
@@ -479,8 +759,12 @@ AGGTextRenderer::RenderString(const char* string, uint32 length,
 	transform.Transform(&transformOffset);
 	IntRect clippingIntFrame(clippingFrame);
 
+	FontCacheReference localReference;
+	if (cacheReference == NULL)
+		cacheReference = &localReference;
+
 	StringRenderer renderer(clippingIntFrame, dryRun, transformedOutline, transformedContourOutline,
-		transform, transformOffset, nextCharPos, *this);
+		transform, transformOffset, nextCharPos, *this, *cacheReference);
 
 	GlyphLayoutEngine::LayoutGlyphs(renderer, fFont, string, length, INT32_MAX,
 		NULL, fFont.Spacing(), offsets, cacheReference);

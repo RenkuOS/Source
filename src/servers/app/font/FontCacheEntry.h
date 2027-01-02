@@ -27,6 +27,8 @@
 #define FONT_CACHE_ENTRY_H
 
 
+#include <new>
+
 #include <AutoDeleter.h>
 #include <Locker.h>
 
@@ -39,6 +41,84 @@
 #include "MultiLocker.h"
 #include "Referenceable.h"
 #include "Transformable.h"
+
+
+/*!	What AGG's rasterizer makes of the outline of a glyph at one position within
+	a pixel, so that it can be drawn again without the rasterizer.
+*/
+struct GlyphPicture {
+	GlyphPicture(int32 key, uint32 dataSize)
+		:
+		key(key),
+		data((uint8*)malloc(dataSize)),
+		data_size(dataSize)
+	{
+	}
+
+	~GlyphPicture()
+	{
+		free(data);
+	}
+
+	int32			key;
+	uint8*			data;
+		// serialized scanlines, like glyph_data_gray8 or glyph_data_subpix
+	uint32			data_size;
+	int32			origin_x;
+	int32			origin_y;
+		// where the origin of the glyph is in the scanlines
+};
+
+
+/*!	The pictures of one glyph. Add() needs the write lock of the
+	FontCacheEntry, the others its read lock, and a picture may be gone once
+	that is released.
+*/
+class GlyphPictures {
+public:
+								GlyphPictures();
+								~GlyphPictures();
+
+	/*!	\a x and \a y are in 1/256 pixel, the resolution of the rasterizer. */
+	static	int32				KeyFor(int32 x, int32 y, bool subpixel)
+									{ return 1 << 17 | (subpixel ? 1 : 0) << 16
+										| (y & 0xff) << 8 | (x & 0xff); }
+
+	//!	Not rounded to pixels like GlyphCache::bounds.
+			void				SetOutlineBounds(const agg::rect_d& bounds)
+									{ fOutlineBounds = bounds; }
+			const agg::rect_d&	OutlineBounds() const
+									{ return fOutlineBounds; }
+
+			const GlyphPicture*	Find(int32 key) const;
+			bool				WasMissed(int32 key) const;
+			void				SetMissed(int32 key);
+			void				Add(GlyphPicture* picture);
+
+	static	int32				TotalBytes()
+									{ return atomic_get(&sTotalBytes); }
+
+	static	const int32			kMaxTotalBytes
+									= (sizeof(void*) > 4 ? 16 : 4) << 20;
+
+private:
+								GlyphPictures(const GlyphPictures&);
+			GlyphPictures&		operator=(const GlyphPictures&);
+
+	static	int32				_BytesOf(const GlyphPicture* picture)
+									{ return sizeof(GlyphPicture)
+										+ picture->data_size; }
+
+	static	const int32			kCount = 8;
+
+			agg::rect_d			fOutlineBounds;
+			GlyphPicture*		fPictures[kCount];
+			int32				fNextPicture;
+			int32				fMissedKeys[kCount];
+			int32				fNextMissedKey;
+
+	static	int32				sTotalBytes;
+};
 
 
 struct GlyphCache {
@@ -58,12 +138,15 @@ struct GlyphCache {
 		precise_advance_y(preciseAdvanceY),
 		inset_left(insetLeft),
 		inset_right(insetRight),
+		pictures(dataType == glyph_data_outline
+			? new(std::nothrow) GlyphPictures() : NULL),
 		hash_link(NULL)
 	{
 	}
 
 	~GlyphCache()
 	{
+		delete pictures;
 		free(data);
 	}
 
@@ -78,6 +161,8 @@ struct GlyphCache {
 	float			precise_advance_y;
 	float			inset_left;
 	float			inset_right;
+	GlyphPictures*	pictures;
+		// only for an outline, and may be NULL even then
 
 	GlyphCache*		hash_link;
 };

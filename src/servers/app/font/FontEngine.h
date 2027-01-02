@@ -105,6 +105,9 @@ class FontEngine {
 									{ return fDataType; }
 			const agg::rect_i&	Bounds() const
 									{ return fBounds; }
+	//!	Not rounded to pixels. Only for glyph_data_outline.
+			agg::rect_d			OutlineBounds() const
+									{ return fPath.bounding_rect(); }
 			double				AdvanceX() const
 									{ return fAdvanceX; }
 			double				AdvanceY() const
