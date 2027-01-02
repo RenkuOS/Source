@@ -63,7 +63,8 @@ PulseView::PulseView(BMessage *message)
 
 void PulseView::Init() {
 	memset(cpu_times, 0, sizeof(double) * kCPUCount);
-	memset(prev_active, 0, sizeof(double) * kCPUCount);
+	memset(prev_active, 0, sizeof(bigtime_t) * kCPUCount);
+	prev_time = 0;
 
 	popupmenu = new BPopUpMenu("PopUpMenu", false, false, B_ITEMS_IN_COLUMN);
 	popupmenu->SetFont(be_plain_font);
@@ -120,7 +121,11 @@ void PulseView::Update() {
 	bigtime_t now = system_time();
 
 	cpu_info* cpuInfos = new cpu_info[sys_info.cpu_count];
-	get_cpu_info(0, sys_info.cpu_count, cpuInfos);
+	if (get_cpu_info(0, sys_info.cpu_count, cpuInfos) != B_OK) {
+		// Keep the previous values
+		delete[] cpuInfos;
+		return;
+	}
 
 	// Calculate work done since last call to Update() for each CPU
 	for (unsigned int x = 0; x < sys_info.cpu_count; x++) {

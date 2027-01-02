@@ -39,9 +39,11 @@ ProgressBar::UpdateColors(int32 color, bool fade)
 	unsigned char blue = (color & 0x0000ff00) >> 8;
 
 	if (fade) {
-		unsigned char red_base = red / 3;
-		unsigned char green_base = green / 3;
-		unsigned char blue_base = blue / 3;
+		// Start at half brightness, darker segments are hard to tell from
+		// the gray ones that are off
+		unsigned char red_base = red / 2;
+		unsigned char green_base = green / 2;
+		unsigned char blue_base = blue / 2;
 
 		for (int x = 0; x < 20; x++) {
 			segments[x].color.red = (uint8)(red_base + ((red - red_base)
@@ -85,6 +87,9 @@ ProgressBar::Set(int32 value)
 {
 	// How many segments to light up
 	current_value = (int32)(value / 4.9);
+	// Show that a CPU is in use even if it is less than a whole segment
+	if (current_value == 0 && value > 0)
+		current_value = 1;
 	if (current_value > 20)
 		current_value = 20;
 

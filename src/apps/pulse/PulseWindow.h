@@ -20,7 +20,7 @@
 
 class PulseWindow : public BWindow {
 	public:
-		PulseWindow(BRect rect);
+		PulseWindow(BRect rect, int mode);
 		virtual ~PulseWindow();
 
 		virtual bool QuitRequested();
