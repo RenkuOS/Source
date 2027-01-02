@@ -40,6 +40,7 @@ AlphaMask::AlphaMask(AlphaMask* previousMask, bool inverse)
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCachedByteCount(0),
 	fBits(NULL),
 	fBuffer(),
 	fMask(),
@@ -66,6 +67,7 @@ AlphaMask::AlphaMask(AlphaMask* previousMask, AlphaMask* other)
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCachedByteCount(0),
 	fBits(other->fBits),
 	fBuffer(other->fBuffer),
 	fMask(other->fMask),
@@ -94,6 +96,7 @@ AlphaMask::AlphaMask(uint8 backgroundOpacity)
 	fNextMaskCount(0),
 	fInCache(false),
 	fIndirectCacheReferences(0),
+	fCachedByteCount(0),
 	fBits(NULL),
 	fBuffer(),
 	fMask(),
@@ -149,7 +152,7 @@ AlphaMask::SetCanvasGeometry(IntPoint origin, IntRect bounds)
 size_t
 AlphaMask::BitmapSize() const
 {
-	return fBits->BitsLength();
+	return fBits.IsSet() ? fBits->BitsLength() : 0;
 }
 
 
@@ -551,7 +554,9 @@ ShapeAlphaMask::Create(AlphaMask* previousMask, const shape_data& shape,
 		// of the cache entry
 		// TODO: don't make a new mask if the cache entry has no drawstate
 		// using it anymore, because then we ca just immediately reuse it
-		RecursiveLocker locker(mask->fLock);
+		BReference<ShapeAlphaMask> cachedMask(mask);
+			// the cache may drop it while we still hold its lock
+		RecursiveLocker locker(cachedMask->fLock);
 		mask.SetTo(new(std::nothrow) ShapeAlphaMask(previousMask, mask), true);
 	}
 

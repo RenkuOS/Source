@@ -36,8 +36,9 @@ public:
 			void				Clear();
 
 private:
-			size_t				_FindUncachedPreviousMasks(AlphaMask* mask,
+			void				_ReferencePreviousMasks(AlphaMask* mask,
 									bool reference);
+			void				_UpdateByteCount(AlphaMask* mask);
 			void				_PrintAndResetStatistics();
 
 private:
@@ -86,6 +87,8 @@ private:
 
 private:
 	typedef std::set<ShapeMaskElement> ShapeMaskSet;
+
+			void				_RemoveElement(ShapeMaskSet::iterator it);
 
 	static	AlphaMaskCache		sDefaultInstance;
 
