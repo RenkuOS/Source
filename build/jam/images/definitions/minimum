@@ -449,6 +449,13 @@ AddFilesToHaikuImage system settings network : $(networkSettingsFiles) ;
 # repository config and cache files
 local repository ;
 for repository in $(HAIKU_REPOSITORIES) {
+	# For arm64, both HaikuPorts and RenkuPorts are the RenkuOSPorts repository,
+	# at two addresses. The build needs both, but the system only the complete
+	# one, RenkuPorts.
+	if $(repository:G=) = HaikuPorts && $(HAIKU_PACKAGING_ARCH) = arm64 {
+		continue ;
+	}
+
 	local config = [ on $(repository) return $(HAIKU_REPOSITORY_CONFIG_FILE) ] ;
 	local cache = [ on $(repository) return $(HAIKU_REPOSITORY_CACHE_FILE) ] ;
 	if $(HAIKU_UPDATE_ALL_PACKAGES) {
