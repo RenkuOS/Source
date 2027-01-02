@@ -16,6 +16,7 @@ UnitTestLib liblaunch_daemontest.so :
 
 	SettingsParserTest.cpp
 	ConditionsTest.cpp
+	NetworkWatcherTest.cpp
 	UtilityTest.cpp
 
 	# from the launch_daemon
