@@ -85,7 +85,6 @@ using std::nothrow;
 
 
 #define CHECK_CLIPPING	if (!fValidClipping) return BRect(0, 0, -1, -1);
-#define CHECK_CLIPPING_NO_RETURN	if (!fValidClipping) return;
 
 
 // Shortcuts for accessing internal data
@@ -518,10 +517,10 @@ Painter::SetFont(const DrawState* state)
 
 
 // StrokeLine
-void
+BRect
 Painter::StrokeLine(BPoint a, BPoint b)
 {
-	CHECK_CLIPPING_NO_RETURN
+	CHECK_CLIPPING
 
 	// "false" means not to do the pixel center offset,
 	// because it would mess up our optimized versions
@@ -533,12 +532,14 @@ Painter::StrokeLine(BPoint a, BPoint b)
 		&& (fDrawingMode == B_OP_COPY || fDrawingMode == B_OP_OVER)
 		&& fMaskedUnpackedScanline == NULL) {
 		pattern pat = *fPatternHandler.GetR5Pattern();
+		const BRect touched(min_c(a.x, b.x), min_c(a.y, b.y), max_c(a.x, b.x),
+			max_c(a.y, b.y));
 		if (pat == B_SOLID_HIGH
 			&& StraightLine(a, b, fPatternHandler.HighColor())) {
-			return;
+			return _Clipped(touched);
 		} else if (pat == B_SOLID_LOW
 			&& StraightLine(a, b, fPatternHandler.LowColor())) {
-			return;
+			return _Clipped(touched);
 		}
 	}
 
@@ -554,14 +555,15 @@ Painter::StrokeLine(BPoint a, BPoint b)
 				fPixelFormat.blend_pixel(dotX, dotY, fRenderer.color(),
 					255);
 			}
-		} else {
-			fPath.move_to(a.x, a.y);
-			fPath.line_to(a.x + 1, a.y);
-			fPath.line_to(a.x + 1, a.y + 1);
-			fPath.line_to(a.x, a.y + 1);
-
-			_FillPath(fPath);
+			return _Clipped(BRect(a, a));
 		}
+
+		fPath.move_to(a.x, a.y);
+		fPath.line_to(a.x + 1, a.y);
+		fPath.line_to(a.x + 1, a.y + 1);
+		fPath.line_to(a.x, a.y + 1);
+
+		return _FillPath(fPath);
 	} else {
 		// Do the pixel center offset here
 		if (!fSubpixelPrecise && fmodf(fPenSize, 2.0) != 0.0) {
@@ -576,18 +578,18 @@ Painter::StrokeLine(BPoint a, BPoint b)
 			// Tweak ends to "include" the pixel at the index,
 			// we need to do this in order to produce results like R5,
 			// where coordinates were inclusive
-			_StrokePath(fPath, B_SQUARE_CAP);
-		} else
-			_StrokePath(fPath);
+			return _StrokePath(fPath, B_SQUARE_CAP);
+		}
+		return _StrokePath(fPath);
 	}
 }
 
 
 // StrokeLine
-void
+BRect
 Painter::StrokeLine(BPoint a, BPoint b, const BGradient& gradient)
 {
-	CHECK_CLIPPING_NO_RETURN
+	CHECK_CLIPPING
 
 	// "false" means not to do the pixel center offset,
 	// because it would mess up our optimized versions
@@ -603,7 +605,7 @@ Painter::StrokeLine(BPoint a, BPoint b, const BGradient& gradient)
 		fPath.line_to(a.x + 1, a.y + 1);
 		fPath.line_to(a.x, a.y + 1);
 
-		_FillPath(fPath, gradient);
+		return _FillPath(fPath, gradient);
 	} else {
 		// Do the pixel center offset here
 		if (!fSubpixelPrecise && fmodf(fPenSize, 2.0) != 0.0) {
@@ -618,9 +620,9 @@ Painter::StrokeLine(BPoint a, BPoint b, const BGradient& gradient)
 			// Tweak ends to "include" the pixel at the index,
 			// we need to do this in order to produce results like R5,
 			// where coordinates were inclusive
-			_StrokePath(fPath, B_SQUARE_CAP, gradient);
-		} else
-			_StrokePath(fPath, gradient);
+			return _StrokePath(fPath, B_SQUARE_CAP, gradient);
+		}
+		return _StrokePath(fPath, gradient);
 	}
 }
 
@@ -1580,8 +1582,8 @@ Painter::BoundingBox(const char* utf8String, uint32 length, BPoint baseLine,
 	}
 
 	static BRect dummy;
-	return fTextRenderer.RenderString(utf8String, length,
-		baseLine, dummy, true, penLocation, delta, cacheReference);
+	return _TextArea(fTextRenderer.RenderString(utf8String, length,
+		baseLine, dummy, true, penLocation, delta, cacheReference));
 }
 
 
@@ -1594,8 +1596,8 @@ Painter::BoundingBox(const char* utf8String, uint32 length,
 	// TODO: Round offsets to device pixel grid if !fSubpixelPrecise?
 
 	static BRect dummy;
-	return fTextRenderer.RenderString(utf8String, length,
-		offsets, dummy, true, penLocation, cacheReference);
+	return _TextArea(fTextRenderer.RenderString(utf8String, length,
+		offsets, dummy, true, penLocation, cacheReference));
 }
 
 
@@ -1773,6 +1775,33 @@ Painter::_Clipped(const BRect& rect) const
 		return BRect(rect & fClippingRegion->Frame());
 
 	return BRect(rect);
+}
+
+
+/*!	Returns the area that text with the given \a bounds can change. The bounds
+	lack the outline of false bold glyphs, and what a transform adds.
+*/
+BRect
+Painter::_TextArea(BRect bounds) const
+{
+	const ServerFont& font = fTextRenderer.Font();
+	if (!bounds.IsValid()
+		|| (fIdentityTransform && font.FalseBoldWidth() == 0)) {
+		return bounds;
+	}
+
+	// The outline of bold glyphs has miter joins, with a limit of 4.
+	float reach = font.FalseBoldWidth() * 4;
+	if (font.Shear() != 90)
+		reach *= 2;
+	BRect around = fTransform.TransformBounds(BRect(-reach, -reach, reach,
+		reach));
+
+	// The width of an underline isn't transformed.
+	const float lineWidth = font.Size() / 12;
+	bounds.InsetBy(-around.Width() / 2 - lineWidth - 1,
+		-around.Height() / 2 - lineWidth - 1);
+	return bounds;
 }
 
 
@@ -2007,7 +2036,9 @@ Painter::_BoundingBox(VertexSource& path) const
 	uint32 pathID[1];
 	pathID[0] = 0;
 	agg::bounding_rect(path, pathID, 0, 1, &left, &top, &right, &bottom);
-	return BRect(left, top, right, bottom);
+
+	// from the area to the indices of the pixels in it
+	return BRect(floor(left), floor(top), ceil(right) - 1, ceil(bottom) - 1);
 }
 
 
