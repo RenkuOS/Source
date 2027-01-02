@@ -2883,13 +2883,9 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 
 				if (status == B_OK) {
 					fLink.StartMessage(B_OK);
-					for (int32 i = 0; i < numChars; i++)
-						fLink.Attach<BPoint>(escapements[i]);
-
-					if (wantsOffsets) {
-						for (int32 i = 0; i < numChars; i++)
-							fLink.Attach<BPoint>(offsets[i]);
-					}
+					fLink.Attach(escapements, numChars * sizeof(BPoint));
+					if (wantsOffsets)
+						fLink.Attach(offsets, numChars * sizeof(BPoint));
 				}
 			}
 
@@ -3088,8 +3084,7 @@ ServerApp::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 					code == AS_GET_BOUNDINGBOXES_STRING);
 				if (status == B_OK) {
 					fLink.StartMessage(B_OK);
-					for (int32 i = 0; i < numChars; i++)
-						fLink.Attach<BRect>(rectArray[i]);
+					fLink.Attach(rectArray, numChars * sizeof(BRect));
 				}
 			}
 

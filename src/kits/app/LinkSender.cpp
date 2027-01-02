@@ -206,6 +206,18 @@ LinkSender::Attach(const void *passedData, size_t passedSize)
 			delete_area(areaID);
 			return senderArea;
 		}
+
+		// Tell the receiver about the area, in case it doesn't read it
+		message_header* header = (message_header*)(fBuffer + fCurrentStart);
+		uint32 count = (header->flags >> kAreaCountShift) & kAreaCountMask;
+		uint32 offset = header->flags >> kAreaOffsetShift;
+		if (count == 0) {
+			header->flags |= (CurrentMessageSize() << kAreaOffsetShift)
+				| (1 << kAreaCountShift);
+		} else if (count < kAreaCountMask
+			&& CurrentMessageSize() == offset + count * sizeof(area_id)) {
+			header->flags += 1 << kAreaCountShift;
+		}
 	}
 
 	memcpy(fBuffer + fCurrentEnd, data, size);
@@ -361,7 +373,7 @@ LinkSender::AdjustBuffer(size_t newSize, char **_oldBuffer)
 	// make sure the new size is within bounds
 	if (newSize <= kInitialBufferSize)
 		newSize = kInitialBufferSize;
-	else if (newSize > kMaxBufferSize)
+	else if (newSize > kMaxMessageSize)
 		return B_BUFFER_OVERFLOW;
 	else if (newSize > kInitialBufferSize)
 		newSize = (newSize + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);

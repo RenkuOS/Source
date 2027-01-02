@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app link_large_messages ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest link_large_messages :
+	link_large_messages.cpp
+	: be [ TargetLibsupc++ ]
+;
+
+# For link_message.h
+SourceHdrs link_large_messages.cpp : [ FDirName $(HAIKU_TOP) src kits app ] ;

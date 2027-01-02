@@ -80,6 +80,8 @@ LinkReceiver::SetPort(port_id port)
 status_t
 LinkReceiver::GetNextMessage(int32 &code, bigtime_t timeout)
 {
+	DeleteUnreadAreas();
+
 	fReadError = B_OK;
 
 	int32 remaining = fDataSize - (fRecvStart + fReplySize);
@@ -154,6 +156,41 @@ LinkReceiver::Code() const
 }
 
 
+/*!	Deletes the areas of the current message that were not read, as they would
+	stay in this team forever otherwise.
+*/
+void
+LinkReceiver::DeleteUnreadAreas()
+{
+	if (fReplySize == 0)
+		return;
+
+	message_header* header = (message_header*)(fRecvBuffer + fRecvStart);
+	uint32 count = (header->flags >> kAreaCountShift) & kAreaCountMask;
+	int32 offset = header->flags >> kAreaOffsetShift;
+
+	for (; count > 0; count--, offset += sizeof(area_id)) {
+		if (offset + (int32)sizeof(area_id) > fReplySize)
+			break;
+		if (fRecvStart + offset < fRecvPosition) {
+			// Read() has already deleted this one
+			continue;
+		}
+
+		area_id area;
+		memcpy(&area, fRecvBuffer + fRecvStart + offset, sizeof(area_id));
+
+		// The sender can't be trusted, see Read()
+		area_info info;
+		if (get_area_info(area, &info) == B_OK
+			&& info.team == BPrivate::current_team()
+			&& strcmp(info.name, "LinkSenderArea") == 0) {
+			delete_area(area);
+		}
+	}
+}
+
+
 void
 LinkReceiver::ResetBuffer()
 {
@@ -168,7 +205,7 @@ status_t
 LinkReceiver::AdjustReplyBuffer(bigtime_t timeout)
 {
 	// Here we take advantage of the compiler's dead-code elimination
-	if (kInitialBufferSize == kMaxBufferSize) {
+	if (kInitialBufferSize == kMaxMessageSize) {
 		// fixed buffer size
 
 		if (fRecvBuffer != NULL)
@@ -201,7 +238,7 @@ LinkReceiver::AdjustReplyBuffer(bigtime_t timeout)
 			else
 				bufferSize = (bufferSize + B_PAGE_SIZE - 1) & ~(B_PAGE_SIZE - 1);
 
-			if (bufferSize > (ssize_t)kMaxBufferSize)
+			if (bufferSize > (ssize_t)kMaxMessageSize)
 				return B_ERROR;	// we can't continue
 
 			STRACE(("info: LinkReceiver setting receive buffersize to %ld.\n", bufferSize));

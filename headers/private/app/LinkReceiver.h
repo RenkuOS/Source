@@ -52,6 +52,7 @@ class LinkReceiver {
 	protected:
 		virtual status_t ReadFromPort(bigtime_t timeout);
 		virtual status_t AdjustReplyBuffer(bigtime_t timeout);
+		void DeleteUnreadAreas();
 		void ResetBuffer();
 
 		port_id fReceivePort;
