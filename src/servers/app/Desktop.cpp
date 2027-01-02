@@ -913,13 +913,19 @@ Desktop::SetScreenMode(int32 workspace, int32 id, const display_mode& mode,
 	monitor_info info;
 	bool hasInfo = screen->GetMonitorInfo(info) == B_OK;
 
-	fWorkspaces[workspace].CurrentScreenConfiguration().Set(id,
-		hasInfo ? &info : NULL, screen->Frame(), mode);
-	if (makeDefault) {
-		fWorkspaces[workspace].StoredScreenConfiguration().Set(id,
+	{
+		// GetScreenMode() and GetScreenFrame() only have this lock
+		AutoWriteLocker locker(fScreenLock);
+
+		fWorkspaces[workspace].CurrentScreenConfiguration().Set(id,
 			hasInfo ? &info : NULL, screen->Frame(), mode);
-		StoreWorkspaceConfiguration(workspace);
+		if (makeDefault) {
+			fWorkspaces[workspace].StoredScreenConfiguration().Set(id,
+				hasInfo ? &info : NULL, screen->Frame(), mode);
+		}
 	}
+	if (makeDefault)
+		StoreWorkspaceConfiguration(workspace);
 
 	_ScreenChanged(screen);
 	if (workspace == fCurrentWorkspace)
@@ -1045,8 +1051,11 @@ Desktop::RevertScreenModes(uint32 workspaces)
 				continue;
 
 			if (stored == NULL) {
-				fWorkspaces[workspace].CurrentScreenConfiguration()
-					.Remove(current);
+				{
+					AutoWriteLocker locker(fScreenLock);
+					fWorkspaces[workspace].CurrentScreenConfiguration()
+						.Remove(current);
+				}
 
 				if (workspace == fCurrentWorkspace) {
 					_SuspendDirectFrameBufferAccess();
@@ -1066,14 +1075,20 @@ Desktop::SetBrightness(int32 id, float brightness)
 	status_t result = HWInterface()->SetBrightness(brightness);
 
 	if (result == B_OK) {
+		AutoWriteLocker _(fWindowLock);
+
 		screen_configuration* current = fWorkspaces[0].CurrentScreenConfiguration().GetByID(id);
 		if (current != NULL) {
 			HWInterface()->GetBrightness(&brightness);
+
+			AutoWriteLocker screenLocker(fScreenLock);
 			current->brightness = brightness;
 
 			// Save brightness for next boot
 			fWorkspaces[0].StoredScreenConfiguration().Set(id,
 				current->has_info ? &current->info : NULL, current->frame, current->mode, brightness);
+			screenLocker.Unlock();
+
 			StoreWorkspaceConfiguration(0);
 		}
 	}
@@ -1126,6 +1141,9 @@ Desktop::SetScreenRotation(int32 id, int32 degrees)
 		}
 	}
 
+	// GetScreenMode() and GetScreenFrame() only have this lock
+	AutoWriteLocker screenLocker(fScreenLock);
+
 	// The screen's frame turns with it, whatever the mode in each workspace
 	for (int32 workspace = 0; workspace < kMaxWorkspaces; workspace++) {
 		screen_configuration* current = fWorkspaces[workspace]
@@ -1157,8 +1175,11 @@ Desktop::SetScreenRotation(int32 id, int32 degrees)
 			hasInfo ? &info : NULL);
 		if (configuration != NULL)
 			configuration->rotation = degrees;
+		screenLocker.Unlock();
+
 		StoreWorkspaceConfiguration(0);
 	}
+	screenLocker.Unlock();
 
 	_ScreenChanged(screen);
 	_ResumeDirectFrameBufferAccess();
@@ -2149,6 +2170,10 @@ Desktop::RemoveWindow(Window *window)
 	fAllWindows.RemoveWindow(window);
 	if (!window->IsNormal())
 		fSubsetWindows.RemoveWindow(window);
+
+	// A hidden window can still lock the focus, see SetFocusLocked()
+	if (fLockedFocusWindow == window)
+		fLockedFocusWindow = NULL;
 
 	// The Window object is about to be destroyed. Drop every Desktop pointer
 	// that still names it so SetFocusWindow() cannot dereference a stale
