@@ -499,10 +499,7 @@ VMAnonymousCache::Init(bool canOvercommit, int32 numPrecommittedPages,
 		")\n", this, canOvercommit ? "yes" : "no", numPrecommittedPages,
 		numGuardPages);
 
-	status_t error = VMCache::Init("VMAnonymousCache", CACHE_TYPE_RAM, allocationFlags);
-	if (error != B_OK)
-		return error;
-
+	// The destructor uses these, and it also runs when VMCache::Init() fails.
 	fCommittedSize = 0;
 	fCanOvercommit = canOvercommit;
 	fHasPrecommitted = false;
@@ -512,7 +509,8 @@ VMAnonymousCache::Init(bool canOvercommit, int32 numPrecommittedPages,
 	fReservedSwapSize = 0;
 	fAllocatedSwapSize = 0;
 
-	return B_OK;
+	return VMCache::Init("VMAnonymousCache", CACHE_TYPE_RAM,
+		allocationFlags);
 }
 
 

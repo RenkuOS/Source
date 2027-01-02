@@ -654,8 +654,12 @@ VMCache::Init(const char* name, uint32 cacheType, uint32 allocationFlags)
 #endif
 
 	fCacheRef = new(gCacheRefObjectCache, allocationFlags) VMCacheRef(this);
-	if (fCacheRef == NULL)
+	if (fCacheRef == NULL) {
+		// The caller deletes the cache, and its destructor expects that no
+		// references are left.
+		fRefCount = 0;
 		return B_NO_MEMORY;
+	}
 
 #if DEBUG_CACHE_LIST
 	rw_lock_write_lock(&sCacheListLock);

@@ -45,17 +45,15 @@ VMAnonymousNoSwapCache::Init(bool canOvercommit, int32 numPrecommittedPages,
 	TRACE(("VMAnonymousNoSwapCache::Init(canOvercommit = %s, numGuardPages = %ld) "
 		"at %p\n", canOvercommit ? "yes" : "no", numGuardPages, store));
 
-	status_t error = VMCache::Init("VMAnonymousNoSwapCache", CACHE_TYPE_RAM, allocationFlags);
-	if (error != B_OK)
-		return error;
-
+	// The destructor uses these, and it also runs when VMCache::Init() fails.
 	committed_size = 0;
 	fCanOvercommit = canOvercommit;
 	fHasPrecommitted = false;
 	fPrecommittedPages = min_c(numPrecommittedPages, 255);
 	fGuardedSize = numGuardPages * B_PAGE_SIZE;
 
-	return B_OK;
+	return VMCache::Init("VMAnonymousNoSwapCache", CACHE_TYPE_RAM,
+		allocationFlags);
 }
 
 
