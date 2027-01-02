@@ -7,9 +7,15 @@ UsePrivateHeaders shared ;
 
 SubDirHdrs [ FDirName $(SUBDIR) $(DOTDOT) device_manager ] ;
 
+# Only arm64 has a boot loader clock that matches system_time().
+local bootTimelineSources ;
+if $(TARGET_ARCH) = arm64 {
+	bootTimelineSources = boot_timeline.cpp ;
+}
 
 KernelMergeObject kernel_debug.o :
 	blue_screen.cpp
+	$(bootTimelineSources)
 	BreakpointManager.cpp
 	core_dump.cpp
 	debug.cpp

@@ -39,10 +39,18 @@ for platform in [ MultiBootSubDirSetup efi ] {
 			generic_mmu.cpp
 			;
 
+		local debug_src =
+			boot_timeline.cpp
+			;
+
 		BootMergeObject boot_platform_efi_arm64.o :
 			$(arch_src)
 			$(generic_src)
+			$(debug_src)
 			;
+
+		SEARCH on [ FGristFiles $(debug_src) ]
+			= [ FDirName $(HAIKU_TOP) src system kernel debug ] ;
 
 		SEARCH on [ FGristFiles $(generic_src) ]
 			= [ FDirName $(SUBDIR) $(DOTDOT) generic ] ;

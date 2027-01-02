@@ -15,6 +15,7 @@
 #include <arch_cpu_defs.h>
 #include <kernel.h>
 
+#include <boot/boot_timeline.h>
 #include <boot/kernel_args.h>
 #include <boot/platform.h>
 #include <boot/stage2.h>
@@ -260,6 +261,8 @@ platform_exit(void)
 extern "C" efi_status
 efi_main(efi_handle image, efi_system_table *systemTable)
 {
+	boot_timeline_mark("loader_entry");
+
 	stage2_args args;
 	memset(&args, 0, sizeof(stage2_args));
 	// The default heap of 1.5 MB holds the packagefs tree of one system
@@ -313,6 +316,7 @@ efi_main(efi_handle image, efi_system_table *systemTable)
 #endif
 	timer_init();
 	smp_init();
+	boot_timeline_mark("loader_platform_init");
 
 	main(&args);
 

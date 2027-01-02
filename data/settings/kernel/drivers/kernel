@@ -61,6 +61,10 @@ load_symbols true
 #syslog_max_size 20MB
 	# Sets the maximum syslog file size, default is 512kB.
 
+#boot_timeline true
+	# Prints the times of a few boot loader and kernel milestones to the syslog
+	# (arm64 only), disabled by default.
+
 #bochs_debug_output true
 	# Activates Bochs debug output if enabled in the kernel (available on x86
 	# as a build option only)
