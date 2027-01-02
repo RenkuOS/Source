@@ -901,7 +901,7 @@ list_mix_channels(hda_audio_group* audioGroup, multi_mix_channel_info *data)
 }
 
 
-static void
+static status_t
 get_control_gain_mute(hda_audio_group* audioGroup,
 	hda_multi_mixer_control *control, uint32 *resp)
 {
@@ -916,7 +916,7 @@ get_control_gain_mute(hda_audio_group* audioGroup,
 		VID_GET_AMPLIFIER_GAIN_MUTE,
 		(control->input ? AMP_GET_INPUT : AMP_GET_OUTPUT)
 		| AMP_GET_RIGHT_CHANNEL | AMP_GET_INPUT_INDEX(control->index));
-	hda_send_verbs(audioGroup->codec, verb, resp, 2);
+	return hda_send_verbs(audioGroup->codec, verb, resp, 2);
 }
 
 
@@ -982,7 +982,9 @@ get_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 		if ((control->mix_control.flags
 				& (B_MULTI_MIX_GAIN | B_MULTI_MIX_ENABLE)) != 0) {
 			uint32 resp[2];
-			get_control_gain_mute(audioGroup, control, resp);
+			status_t status = get_control_gain_mute(audioGroup, control, resp);
+			if (status != B_OK)
+				return status;
 			if ((control->mix_control.flags & B_MULTI_MIX_ENABLE) != 0) {
 				mmvi->values[i].enable = (resp[0] & AMP_MUTE) != 0;
 				TRACE("get_mix: %" B_PRId32 " mute: %d\n", control->nid,
@@ -1008,18 +1010,20 @@ get_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 					control->nid, VID_GET_AMPLIFIER_GAIN_MUTE, AMP_GET_INPUT
 					| AMP_GET_LEFT_CHANNEL | AMP_GET_INPUT_INDEX(j));
 				uint32 resp;
-				if (hda_send_verbs(audioGroup->codec, &verb, &resp, 1) == B_OK) {
-					TRACE("get_mix: %" B_PRId32 " mixer %" B_PRIu32
-						" is %smute\n", control->nid,
-						j, (resp & AMP_MUTE) != 0 ? "" : "un");
-					int32 item = mux_connection_to_menu(audioGroup,
-						control->nid, j);
-					if ((resp & AMP_MUTE) == 0 && item >= 0) {
-						mmvi->values[i].mux = item;
+				status_t status = hda_send_verbs(audioGroup->codec, &verb,
+					&resp, 1);
+				if (status != B_OK)
+					return status;
+				TRACE("get_mix: %" B_PRId32 " mixer %" B_PRIu32
+					" is %smute\n", control->nid,
+					j, (resp & AMP_MUTE) != 0 ? "" : "un");
+				int32 item = mux_connection_to_menu(audioGroup,
+					control->nid, j);
+				if ((resp & AMP_MUTE) == 0 && item >= 0) {
+					mmvi->values[i].mux = item;
 #ifndef TRACE_MULTI_AUDIO
-						break;
+					break;
 #endif
-					}
 				}
 			}
 			TRACE("get_mix: %" B_PRId32 " mixer: %" B_PRIu32 "\n",
@@ -1028,11 +1032,13 @@ get_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 			uint32 verb = MAKE_VERB(audioGroup->codec->addr, control->nid,
 				VID_GET_CONNECTION_SELECT, 0);
 			uint32 resp;
-			if (hda_send_verbs(audioGroup->codec, &verb, &resp, 1) == B_OK) {
-				int32 item = mux_connection_to_menu(audioGroup, control->nid,
-					resp & 0xff);
-				mmvi->values[i].mux = item >= 0 ? item : 0;
-			}
+			status_t status = hda_send_verbs(audioGroup->codec, &verb, &resp,
+				1);
+			if (status != B_OK)
+				return status;
+			int32 item = mux_connection_to_menu(audioGroup, control->nid,
+				resp & 0xff);
+			mmvi->values[i].mux = item >= 0 ? item : 0;
 			TRACE("get_mix: %" B_PRId32 " selector: %" B_PRIu32 "\n",
 				control->nid, mmvi->values[i].mux);
 		}
@@ -1041,9 +1047,13 @@ get_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 }
 
 
+/*!	Applies as many of the values as possible; if the codec did not answer
+	for some of them, the last error is returned.
+*/
 static status_t
 set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 {
+	status_t result = B_OK;
 	int32 id;
 	hda_multi_mixer_control *control = NULL;
 	for (int32 i = 0; i < mmvi->item_count; i++) {
@@ -1060,7 +1070,11 @@ set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 			TRACE("set_mix: %" B_PRId32 " mute: %" B_PRIx32 "\n", control->nid,
 				control->mute);
 			uint32 resp[2];
-			get_control_gain_mute(audioGroup, control, resp);
+			status_t status = get_control_gain_mute(audioGroup, control, resp);
+			if (status != B_OK) {
+				result = status;
+				continue;
+			}
 
 			uint32 verb[2];
 			verb[0] = MAKE_VERB(audioGroup->codec->addr,
@@ -1090,7 +1104,9 @@ set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 			TRACE("set_mix: ctrl2 sending verb to %" B_PRId32 ": %" B_PRIx32
 				" %" B_PRIx32 " %x\n", control->nid, control->mute,
 				resp[1] & AMP_GAIN_MASK, control->input);
-			hda_send_verbs(audioGroup->codec, verb, NULL, 2);
+			status = hda_send_verbs(audioGroup->codec, verb, NULL, 2);
+			if (status != B_OK)
+				result = status;
 		} else if ((control->mix_control.flags & B_MULTI_MIX_GAIN) != 0) {
 			hda_multi_mixer_control *control2 = NULL;
 			if (i+1<mmvi->item_count) {
@@ -1121,7 +1137,13 @@ set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 				" gain: %" B_PRIx32 "\n", control->nid, control->gain,
 				control2->nid, control2->gain);
 			uint32 resp[2];
-			get_control_gain_mute(audioGroup, control, resp);
+			status_t status = get_control_gain_mute(audioGroup, control, resp);
+			if (status != B_OK) {
+				result = status;
+				if (control2)
+					i++;
+				continue;
+			}
 			control->mute = resp[0] & AMP_MUTE;
 			if (control2)
 				control2->mute = resp[1] & AMP_MUTE;
@@ -1156,7 +1178,10 @@ set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 					B_PRIx32 " %" B_PRIx32 " %x\n", control2->nid,
 					control2->mute, control2->gain, control2->input);
 			}
-			hda_send_verbs(audioGroup->codec, verb, NULL, control2 ? 2 : 1);
+			status = hda_send_verbs(audioGroup->codec, verb, NULL,
+				control2 ? 2 : 1);
+			if (status != B_OK)
+				result = status;
 
 			if (control2)
 				i++;
@@ -1183,10 +1208,13 @@ set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 					B_PRIu32 ")\n", control->nid,
 					((uint32)connection == j) ? "un" : "", j, verb[j]);
 			}
-			if (hda_send_verbs(audioGroup->codec, verb, NULL, mixer->num_inputs)
-				!= B_OK)
+			status_t status = hda_send_verbs(audioGroup->codec, verb, NULL,
+				mixer->num_inputs);
+			if (status != B_OK) {
 				dprintf("hda: Setting mixer %" B_PRId32 " failed on widget %"
 					B_PRIu32 "!\n", mmvi->values[i].mux, control->nid);
+				result = status;
+			}
 		} else if (control->type == B_MIX_MUX_SELECTOR) {
 			// A value outside the menu would end up in other bits of the
 			// verb; the codec then does not answer at all.
@@ -1200,16 +1228,19 @@ set_mix(hda_audio_group* audioGroup, multi_mix_value_info * mmvi)
 			}
 			uint32 verb = MAKE_VERB(audioGroup->codec->addr, control->nid,
 				VID_SET_CONNECTION_SELECT, connection);
-			if (hda_send_verbs(audioGroup->codec, &verb, NULL, 1) != B_OK) {
+			status_t status = hda_send_verbs(audioGroup->codec, &verb, NULL,
+				1);
+			if (status != B_OK) {
 				dprintf("hda: Setting output selector %" B_PRId32 " failed on "
 					"widget %" B_PRIu32 "!\n", mmvi->values[i].mux,
 					control->nid);
+				result = status;
 			}
 			TRACE("set_mix: %" B_PRId32 " selector: %" B_PRIu32 "\n",
 				control->nid, mmvi->values[i].mux);
 		}
 	}
-	return B_OK;
+	return result;
 }
 
 
