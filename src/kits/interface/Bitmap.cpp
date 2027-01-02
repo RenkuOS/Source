@@ -51,6 +51,8 @@ static mutex sBitmapListLock = MUTEX_INITIALIZER("BBitmap list");
 void
 reconnect_bitmaps_to_app_server()
 {
+	// BBitmap locks the list while it holds the AppServerLink
+	BPrivate::AppServerLink lockLink;
 	MutexLocker _(sBitmapListLock);
 	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
 		BBitmap::Private bitmap(sBitmapList.ItemAt(i));
@@ -77,6 +79,22 @@ int32
 BBitmap::Private::ServerToken() const
 {
 	return fBitmap->_ServerToken();
+}
+
+
+/*!	Returns the server token of the bitmap that the off-screen \a window belongs
+	to, or -1. It is valid as long as the caller holds the AppServerLink.
+*/
+/*static*/ int32
+BBitmap::Private::ServerTokenFor(const BWindow* window)
+{
+	MutexLocker _(sBitmapListLock);
+	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
+		BBitmap* bitmap = sBitmapList.ItemAt(i);
+		if (bitmap->fWindow == window)
+			return bitmap->fServerToken;
+	}
+	return -1;
 }
 
 
@@ -1350,6 +1368,10 @@ void
 BBitmap::_ReconnectToAppServer()
 {
 	BPrivate::AppServerLink link;
+
+	// If this fails, another bitmap may have the old token now. Not -1, as we
+	// are still in the list, see _CleanUp().
+	fServerToken = 0;
 
 	link.StartMessage(AS_RECONNECT_BITMAP);
 	link.Attach<BRect>(fBounds);

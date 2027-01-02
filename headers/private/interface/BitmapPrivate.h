@@ -37,6 +37,7 @@ public:
 								Private(BBitmap* bitmap);
 			void				ReconnectToAppServer();
 			int32				ServerToken() const;
+	static	int32				ServerTokenFor(const BWindow* window);
 private:
 			BBitmap*			fBitmap;
 };

@@ -310,7 +310,28 @@ ViewState::UpdateServerState(BPrivate::PortLink &link)
 	// BView::GetClippingRegion() we ask for the 'global' one and it
 	// is kept on server, so we must invalidate B_VIEW_CLIP_REGION_BIT flag
 
-	valid_flags = ~B_VIEW_CLIP_REGION_BIT;
+	valid_flags = ~(B_VIEW_CLIP_REGION_BIT | B_VIEW_PARENT_COMPOSITE_BIT)
+		| (valid_flags & B_VIEW_PARENT_COMPOSITE_BIT);
+}
+
+
+/*!	Sends the pushed states as well, for a view that a restarted app_server has
+	just created. Otherwise PopState() would go back to a state that only the
+	client knows.
+*/
+void
+ViewState::RestoreServerStates(BPrivate::PortLink &link)
+{
+	if (pushed_state != NULL) {
+		pushed_state->RestoreServerStates(link);
+		link.StartMessage(AS_VIEW_PUSH_STATE);
+	}
+	UpdateServerState(link);
+
+	// AS_VIEW_SET_STATE does not apply the scale of the state below to it
+	link.StartMessage(AS_VIEW_SET_ORIGIN);
+	link.Attach<float>(origin.x);
+	link.Attach<float>(origin.y);
 }
 
 
@@ -6580,14 +6601,21 @@ BView::_CreateSelf()
 		fOwner->fLink->Attach<int32>(_get_object_token_(fParent));
 	fOwner->fLink->Flush();
 
-	_CheckOwnerLockAndSwitchCurrent();
-	fState->UpdateServerState(*fOwner->fLink);
+	// Not _CheckLockAndSwitchCurrent(), as that may call us to reconnect
+	_SwitchServerCurrentView();
+	if (fAttached) {
+		// app_server was restarted
+		fState->RestoreServerStates(*fOwner->fLink);
+	} else
+		fState->UpdateServerState(*fOwner->fLink);
 
 	// we create all its children, too
 
 	for (BView* child = fFirstChild; child != NULL;
 			child = child->fNextSibling) {
-		child->_CreateSelf();
+		// it has no owner yet, or no longer, while it is added or removed
+		if (child->fOwner != NULL)
+			child->_CreateSelf();
 	}
 
 	fOwner->fLink->Flush();
@@ -7277,6 +7305,9 @@ BView::_CheckLockAndSwitchCurrent() const
 		return;
 
 	fOwner->check_lock();
+
+	if (fOwner->fOffscreen)
+		fOwner->_ReconnectOffscreenWindow();
 
 	_SwitchServerCurrentView();
 }
