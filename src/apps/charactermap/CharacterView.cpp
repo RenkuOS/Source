@@ -6,8 +6,11 @@
 
 #include "CharacterView.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#include <algorithm>
 
 #include <Bitmap.h>
 #include <Catalog.h>
@@ -32,6 +35,8 @@ CharacterView::CharacterView(const char* name)
 	fTargetCommand(0),
 	fClickPoint(-1, 0),
 	fHasCharacter(false),
+	fHasTopCharacter(false),
+	fTop(0),
 	fShowPrivateBlocks(false),
 	fShowContainedBlocksOnly(false)
 {
@@ -269,23 +274,6 @@ CharacterView::MinSize()
 {
 	return BLayoutUtils::ComposeSize(ExplicitMinSize(),
 		BSize(fCharacterWidth, fCharacterHeight + fTitleHeight));
-}
-
-
-void
-CharacterView::FrameResized(float width, float height)
-{
-	// Scroll to character
-
-	if (!fHasTopCharacter)
-		return;
-
-	BRect frame = _FrameFor(fTopCharacter);
-	if (!frame.IsValid())
-		return;
-
-	BView::ScrollTo(0, frame.top - fTopOffset);
-	fHasTopCharacter = false;
 }
 
 
@@ -585,8 +573,21 @@ CharacterView::Draw(BRect updateRect)
 void
 CharacterView::DoLayout()
 {
-	fHasTopCharacter = _GetTopmostCharacter(fTopCharacter, fTopOffset);
+	// Keep the same row, or block title, at the top, as far into it as it
+	// was: the width, the fonts and with them the rows and titles may change.
+	// Until the view is scrolled, it stays the row of the same character, so
+	// that going back to the size before comes back to the same rows.
+	if (Window() != NULL && (!fHasTopCharacter || Bounds().top != fTop)) {
+		fHasTopCharacter = _GetTopmostCharacter(fTopCharacter, fTopInTitle,
+			fTopFraction);
+	}
+
 	_UpdateSize();
+
+	if (Window() != NULL && fHasTopCharacter) {
+		_ScrollToTopmostCharacter(fTopCharacter, fTopInTitle, fTopFraction);
+		fTop = Bounds().top;
+	}
 }
 
 
@@ -739,7 +740,8 @@ CharacterView::_UpdateSize()
 
 
 bool
-CharacterView::_GetTopmostCharacter(uint32& character, int32& offset) const
+CharacterView::_GetTopmostCharacter(uint32& character, bool& inTitle,
+	float& fraction) const
 {
 	int32 top = (int32)Bounds().top;
 
@@ -749,17 +751,53 @@ CharacterView::_GetTopmostCharacter(uint32& character, int32& offset) const
 
 	int32 characterTop = fTitleTops[i] + fTitleHeight;
 	if (characterTop > top) {
+		// in the title of the block
 		character = kUnicodeBlocks[i].start;
-		offset = characterTop - top;
+		inTitle = true;
+		fraction = float(top - fTitleTops[i]) / fTitleHeight;
 		return true;
 	}
 
-	int32 lines = (top - characterTop + fCharacterHeight - 1)
+	// the first row that is shown whole, or the last row of the block when
+	// the top is in that or in the gap after it
+	int32 line = (top - characterTop + fCharacterHeight - 1)
 		/ fCharacterHeight;
+	int32 lines = (kUnicodeBlocks[i].Count() + fCharactersPerLine - 1)
+		/ fCharactersPerLine;
+	if (line >= lines)
+		line = lines - 1;
 
-	character = kUnicodeBlocks[i].start + lines * fCharactersPerLine;
-	offset = top - characterTop - lines * fCharacterHeight;
+	character = kUnicodeBlocks[i].start + line * fCharactersPerLine;
+	inTitle = false;
+	fraction = float(top - characterTop - line * fCharacterHeight)
+		/ fCharacterHeight;
 	return true;
+}
+
+
+/*!	Scrolls \a character's row, or its block's title, to the top, \a fraction
+	of its height into it (above it when negative), as _GetTopmostCharacter()
+	returned them.
+*/
+void
+CharacterView::_ScrollToTopmostCharacter(uint32 character, bool inTitle,
+	float fraction)
+{
+	float top;
+	if (inTitle) {
+		int32 block = BlockForCharacter(character);
+		if (block < 0)
+			return;
+		top = fTitleTops[block] + roundf(fraction * fTitleHeight);
+	} else {
+		BRect frame = _FrameFor(character);
+		if (!frame.IsValid())
+			return;
+		top = frame.top + roundf(fraction * fCharacterHeight);
+	}
+
+	float maxTop = std::max(0.0f, fDataRect.Height() - Bounds().Height() - 1);
+	BView::ScrollTo(0, std::max(0.0f, std::min(top, maxTop)));
 }
 
 

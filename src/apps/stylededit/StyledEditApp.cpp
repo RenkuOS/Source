@@ -35,10 +35,32 @@ using namespace BPrivate;
 static BRect sWindowRect(7, 26, 507, 426);
 static float sCascadeOffset = 15;
 static BPoint sTopLeft = BPoint(7, 26);
+static float sFontFactor = 1.0f;
 
 
 namespace
 {
+	//!	Sizes the next window for the font, which may have changed since.
+	void
+	fit_to_font()
+	{
+		float factor = be_plain_font->Size() / 12.0f;
+		if (factor == sFontFactor)
+			return;
+
+		float ratio = factor / sFontFactor;
+		sFontFactor = factor;
+
+		sCascadeOffset *= ratio;
+		sTopLeft.x *= ratio;
+		sTopLeft.y *= ratio;
+		sWindowRect.left *= ratio;
+		sWindowRect.top *= ratio;
+		sWindowRect.right *= ratio;
+		sWindowRect.bottom *= ratio;
+	}
+
+
 	void
 	cascade()
 	{
@@ -132,14 +154,7 @@ StyledEditApp::StyledEditApp()
 	fWindowCount = 0;
 	fBadArguments = false;
 
-	float factor = be_plain_font->Size() / 12.0f;
-	sCascadeOffset *= factor;
-	sTopLeft.x *= factor;
-	sTopLeft.y *= factor;
-	sWindowRect.left *= factor;
-	sWindowRect.top *= factor;
-	sWindowRect.right *= factor;
-	sWindowRect.bottom *= factor;
+	fit_to_font();
 }
 
 
@@ -202,6 +217,7 @@ GetNextUntitled()
 void
 StyledEditApp::OpenDocument()
 {
+	fit_to_font();
 	new StyledEditWindow(sWindowRect, GetNextUntitled(), fOpenAsEncoding);
 	cascade();
 	fWindowCount++;
@@ -255,6 +271,7 @@ StyledEditApp::OpenDocument(entry_ref* ref, BMessage* message)
 		}
 	}
 
+	fit_to_font();
 	document = new StyledEditWindow(sWindowRect, ref, fOpenAsEncoding);
 	cascade();
 

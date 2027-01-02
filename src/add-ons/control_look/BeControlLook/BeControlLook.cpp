@@ -82,7 +82,9 @@ BeControlLook::DefaultLabelSpacing() const
 float
 BeControlLook::DefaultItemSpacing() const
 {
-	return ceilf(10.2f * ui_scale());
+	// the spacing at 100%, scaled, as HaikuControlLook's: the smaller
+	// spacings are derived from it
+	return roundf(ceilf(10.2f) * ui_scale());
 }
 
 

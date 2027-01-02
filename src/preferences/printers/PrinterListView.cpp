@@ -119,6 +119,26 @@ PrinterListView::AttachedToWindow()
 }
 
 
+void
+PrinterListView::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case B_FONTS_UPDATED:
+			// the icons and the columns follow the scale and the font, as
+			// in a new window
+			PrinterItem::UpdateIcons();
+			fLayoutData.fLeftColumnMaximumWidth = 100;
+			fLayoutData.fRightColumnMaximumWidth = 100;
+			_LayoutPrinterItems();
+			Inherited::MessageReceived(message);
+			break;
+
+		default:
+			Inherited::MessageReceived(message);
+	}
+}
+
+
 bool
 PrinterListView::QuitRequested()
 {
@@ -261,12 +281,21 @@ BBitmap* PrinterItem::sIcon = NULL;
 BBitmap* PrinterItem::sSelectedIcon = NULL;
 
 
-PrinterItem::PrinterItem(PrintersWindow* window, const BDirectory& node,
-		PrinterListLayoutData& layoutData)
-	: BListItem(0, false),
-	fFolder(NULL),
-	fNode(node),
-	fLayoutData(layoutData)
+/*!	Makes the icons again at the icon size there is now. */
+void
+PrinterItem::UpdateIcons()
+{
+	delete sIcon;
+	sIcon = NULL;
+	delete sSelectedIcon;
+	sSelectedIcon = NULL;
+
+	_InitIcons();
+}
+
+
+void
+PrinterItem::_InitIcons()
 {
 	BRect rect(BPoint(0, 0), be_control_look->ComposeIconSize(B_LARGE_ICON));
 	if (sIcon == NULL) {
@@ -299,6 +328,17 @@ PrinterItem::PrinterItem(PrintersWindow* window, const BDirectory& node,
 		}
 		delete checkMark;
 	}
+}
+
+
+PrinterItem::PrinterItem(PrintersWindow* window, const BDirectory& node,
+		PrinterListLayoutData& layoutData)
+	: BListItem(0, false),
+	fFolder(NULL),
+	fNode(node),
+	fLayoutData(layoutData)
+{
+	_InitIcons();
 
 	// Get Name of printer
 	_GetStringProperty(PSRV_PRINTER_ATTR_PRT_NAME, fName);

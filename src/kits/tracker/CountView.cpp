@@ -95,7 +95,8 @@ BCountView::_UpdateFont()
 void
 BCountView::MessageReceived(BMessage* message)
 {
-	if (message->what == B_FONTS_UPDATED) {
+	if (message->what == B_FONTS_UPDATED
+		|| message->what == B_CONTROL_LOOK_UPDATED) {
 		_UpdateFont();
 		Invalidate();
 	}
