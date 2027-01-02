@@ -1857,6 +1857,10 @@ arch_cpu_init_post_vm(kernel_args* args)
 	if (stacks < B_OK)
 		panic("failed to create double fault stacks area: %" B_PRId32, stacks);
 
+#ifdef __x86_64__
+	x86_64_espfix_init();
+#endif
+
 	X86PagingStructures* kernelPagingStructures
 		= static_cast<X86VMTranslationMap*>(
 			VMAddressSpace::Kernel()->TranslationMap())->PagingStructures();

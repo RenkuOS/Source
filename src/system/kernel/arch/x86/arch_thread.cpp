@@ -205,8 +205,8 @@ arch_thread_context_switch(Thread* from, Thread* to)
 	x86_set_syscall_stack(to->kernel_stack_top);
 
 #ifdef __x86_64__
-	// Userland threads keep their own FS, DS and ES selectors. Kernel threads
-	// never use them.
+	// Userland threads keep their own FS, DS, ES and GS selectors. Kernel
+	// threads never use them.
 	if (from->user_local_storage != 0)
 		x86_save_tls_context(from);
 #endif

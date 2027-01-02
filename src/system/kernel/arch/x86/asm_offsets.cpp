@@ -33,12 +33,16 @@ dummy()
 	// struct cpu_ent
 	DEFINE_OFFSET_MACRO(CPU_ENT, cpu_ent, fault_handler);
 	DEFINE_OFFSET_MACRO(CPU_ENT, cpu_ent, fault_handler_stack_pointer);
+#ifdef __x86_64__
+	DEFINE_MACRO(CPU_ENT_espfix_stack, offsetof(cpu_ent, arch.espfix_stack));
+#endif
 
 	// struct Team
 	DEFINE_OFFSET_MACRO(TEAM, Team, commpage_address);
 
 	// struct Thread
 	DEFINE_OFFSET_MACRO(THREAD, Thread, team);
+	DEFINE_OFFSET_MACRO(THREAD, Thread, cpu);
 	DEFINE_OFFSET_MACRO(THREAD, Thread, time_lock);
 	DEFINE_OFFSET_MACRO(THREAD, Thread, kernel_time);
 	DEFINE_OFFSET_MACRO(THREAD, Thread, user_time);

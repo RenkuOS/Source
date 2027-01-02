@@ -608,7 +608,11 @@ typedef struct arch_cpu_info {
 
 	// local TSS for this cpu
 	struct tss			tss;
-#ifndef __x86_64__
+#ifdef __x86_64__
+	// Where x86_64_espfix_iret() puts an IRET frame, for a user stack pointer
+	// whose bits 16-31 are 0 (see espfix.cpp)
+	addr_t				espfix_stack;
+#else
 	struct tss			double_fault_tss;
 	void*				kernel_tls;
 #endif

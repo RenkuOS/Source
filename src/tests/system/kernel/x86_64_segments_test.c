@@ -119,6 +119,15 @@ read_es(void)
 }
 
 
+static inline uint16
+read_gs(void)
+{
+	uint16 selector;
+	__asm__ volatile("movw %%gs, %0" : "=r" (selector));
+	return selector;
+}
+
+
 static inline void
 load_fs(uint16 selector)
 {
@@ -436,6 +445,20 @@ fs_handler(int signal, siginfo_t* info, void* _context)
 }
 
 
+/*!	Loads DS and ES and sets DS, ES and GS to 0 in the context, as Wine may
+	when it copies a whole context in: sigreturn keeps the handler's.
+*/
+static void
+zero_selectors_handler(int signal, siginfo_t* info, void* _context)
+{
+	struct fpu_state* state
+		= &((ucontext_t*)_context)->uc_mcontext.fpu.fp_fxsave;
+	load_ds_es(USER_DATA_SELECTOR);
+	state->ds = state->es = state->gs = 0;
+	sHandled++;
+}
+
+
 struct signal_args {
 	uint16		fs;
 	uint16		fsAfter;
@@ -537,6 +560,17 @@ test_signals(void)
 	CHECK(sHandled == 1, "the handler did not run");
 	CHECK(!args.returned, "a kernel FS selector from the signal context was"
 		" accepted");
+
+	printf("sigreturn: DS, ES and GS 0 in the context keep the handler's\n");
+	action.sa_sigaction = zero_selectors_handler;
+	sigaction(SIGUSR1, &action, NULL);
+	load_ds_es(0);
+	sHandled = 0;
+	raise(SIGUSR1);
+	uint16 ds = read_ds(), es = read_es(), gs = read_gs();
+	load_ds_es(0);
+	CHECK(sHandled == 1 && ds == USER_DATA_SELECTOR && ds == es && gs == 0,
+		"after the handler DS %#x, ES %#x, GS %#x", ds, es, gs);
 
 	signal(SIGUSR1, SIG_DFL);
 }
@@ -847,11 +881,9 @@ test_ldt_calls(void)
 		const char*	what;
 		int			type, s, dpl, present, longMode, big;
 	} kRefused[] = {
-		{ "a code segment", 0xa, 1, 3, 1, 0, 1 },
-		{ "a read-only data segment", 0, 1, 3, 1, 0, 1 },
+		{ "a conforming code segment", 0xe, 1, 3, 1, 0, 1 },
 		{ "a DPL 0 segment", 2, 1, 0, 1, 0, 1 },
 		{ "a segment not present", 2, 1, 3, 0, 0, 1 },
-		{ "a 16-bit segment", 2, 1, 3, 1, 0, 0 },
 		{ "a system segment", 2, 0, 3, 1, 0, 1 },
 		{ "a 64-bit segment", 2, 1, 3, 1, 1, 0 },
 	};
@@ -879,11 +911,10 @@ test_ldt_calls(void)
 	CHECK(try_fs(LDT_SELECTOR(LDT_LAST), &value) && value == *marker(1),
 		"the last entry read %#" B_PRIx32, value);
 
-	// A cleared entry stays loadable, but no longer reaches the old memory.
+	// A cleared entry is all zeros again, as on Linux: it no longer loads.
 	CHECK(set_ldt(LDT_CLEARED, data_descriptor((uint32)(addr_t)marker(1), 63))
 		== B_OK && set_ldt(LDT_CLEARED, 0) == B_OK, "clearing an entry");
-	CHECK(try_fs(LDT_SELECTOR(LDT_CLEARED), NULL), "a cleared entry cannot be"
-		" loaded");
+	CHECK(!try_fs(LDT_SELECTOR(LDT_CLEARED), NULL), "a cleared entry loads");
 }
 
 
@@ -991,12 +1022,13 @@ test_ldt_signals(void)
 		"FS set by the handler became %#x, %%fs:0 %#" B_PRIx64, args.fsAfter,
 		args.valueAfter);
 
-	// An entry never set: the thread is killed.
+	// An entry never set: the kernel's load of it fails, and FS becomes 0,
+	// as for an entry cleared or rewritten while the thread held it.
 	args = (struct signal_args){ 0, 0, 1, B_OK, false, false, 0 };
 	run_signal_worker(&args, LDT_SELECTOR(LDT_UNSET));
 	CHECK(sHandled == 1, "the handler did not run");
-	CHECK(!args.returned, "an FS of an unset LDT entry from the signal context"
-		" was accepted");
+	CHECK(args.returned && args.fsAfter == 0, "an FS of an unset LDT entry"
+		" from the signal context became %#x", args.fsAfter);
 
 	signal(SIGUSR1, SIG_DFL);
 }

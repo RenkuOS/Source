@@ -28,6 +28,7 @@ if $(TARGET_ARCH) = x86_64 {
 		cpuid.cpp
 		descriptors.cpp
 		errata.cpp
+		espfix.cpp
 		interrupts.S
 		signals.cpp
 		stubs.S
