@@ -54,4 +54,9 @@ platform_load_ucode(BootVolume& volume)
 	arch_ucode_load(volume);
 
 	get_smbios_tables();
+
+#ifdef __aarch64__
+	// done in arm64_common_cpu_startup()
+	gBootParams.SetBool(BOOT_EFI_ARM64_PMU_ENABLED, true);
+#endif
 }

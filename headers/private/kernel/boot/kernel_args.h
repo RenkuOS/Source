@@ -27,6 +27,8 @@
 // names of efi boot_volume fields
 #define BOOT_EFI_SMBIOS_V2_ROOT		"_boot_efi smbiosv2root"
 #define BOOT_EFI_SMBIOS_V3_ROOT		"_boot_efi smbiosv3root"
+#define BOOT_EFI_ARM64_PMU_ENABLED	"_boot_efi arm64 pmu enabled"
+	// the loader sets MDCR_EL2, so that the kernel can use the PMU
 
 // names of common boot_volume fields
 #define BOOT_METHOD						"boot method"
