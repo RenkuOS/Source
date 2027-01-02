@@ -18,6 +18,7 @@
 #include "efi_platform.h"
 #include "generic_mmu.h"
 #include "mmu.h"
+#include "managed_pages.h"
 
 
 //#define TRACE_MMU
@@ -38,7 +39,7 @@
 //#define TRACE_PAGE_DIRECTORY
 
 // Ignore memory below 1M and above 64GB (maximum amount of physical memory on x86 with PAE)
-#define PHYSICAL_MEMORY_LOW		0x00100000
+#define PHYSICAL_MEMORY_LOW		kEfiManagedMemoryLow
 #define PHYSICAL_MEMORY_HIGH	0x1000000000ull
 
 #define VADDR_TO_PDENT(va)		(((va) / B_PAGE_SIZE) / 1024)

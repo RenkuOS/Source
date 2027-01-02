@@ -19,6 +19,7 @@
 #include <efi/boot-services.h>
 
 #include "mmu.h"
+#include "managed_pages.h"
 #include "efi_platform.h"
 
 
@@ -95,10 +96,10 @@ arch_mmu_post_efi_setup(size_t memory_map_size,
 			uint64_t base = entry->PhysicalStart;
 			uint64_t end = entry->PhysicalStart + entry->NumberOfPages * 4096;
 			uint64_t originalSize = end - base;
-			if (base < 0x100000)
-				base = 0x100000;
-			if (end > (512ull * 1024 * 1024 * 1024))
-				end = 512ull * 1024 * 1024 * 1024;
+			if (base < kEfiManagedMemoryLow)
+				base = kEfiManagedMemoryLow;
+			if (end > kEfiManagedMemoryHigh64)
+				end = kEfiManagedMemoryHigh64;
 
 			gKernelArgs.ignored_physical_memory
 				+= originalSize - (max_c(end, base) - base);

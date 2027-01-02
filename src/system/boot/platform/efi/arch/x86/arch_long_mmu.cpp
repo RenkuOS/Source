@@ -26,6 +26,7 @@
 #include "efi_platform.h"
 #include "generic_mmu.h"
 #include "mmu.h"
+#include "managed_pages.h"
 
 
 //#define TRACE_LONG_MMU
@@ -37,8 +38,8 @@
 
 
 // Ignore memory below 1M and above 512GB (a single PDPT is used).
-#define PHYSICAL_MEMORY_LOW		0x00100000
-#define PHYSICAL_MEMORY_HIGH	0x8000000000ull
+#define PHYSICAL_MEMORY_LOW		kEfiManagedMemoryLow
+#define PHYSICAL_MEMORY_HIGH	kEfiManagedMemoryHigh64
 
 
 struct gdt_idt_descr {
