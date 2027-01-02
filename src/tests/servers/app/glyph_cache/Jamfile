@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app glyph_cache ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests and measures the running app_server.
+SimpleTest glyph_cache_test :
+	glyph_cache_test.cpp
+	: be [ TargetLibsupc++ ]
+;

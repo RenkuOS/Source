@@ -66,28 +66,32 @@ FontCache::FontCacheEntryFor(const ServerFont& font, bool forceVector)
 
 	readLocker.Unlock();
 
+	// Load the font before taking the write lock: that can take milliseconds,
+	// and nobody could look up any other entry in the meantime. The font keeps
+	// its style, so RemoveEntriesFor() can't have been called for it before we
+	// insert the entry.
+	entry.SetTo(new (nothrow) FontCacheEntry(), true);
+	if (!entry || !entry->Init(font, forceVector)) {
+		fprintf(stderr, "FontCache::FontCacheEntryFor() - "
+			"out of memory or no font file\n");
+		return NULL;
+	}
+
 	AutoWriteLocker locker(this);
 	if (!locker.IsLocked())
 		return NULL;
 
-	// prevent getting screwed by a race condition:
-	// when we released the readlock above, another thread might have
-	// gotten the writelock before we have, and might have already
-	// inserted a cache entry for this font. So we look again if there
-	// is an entry now, and only then create it if it's still not there,
-	// all while holding the writelock
-	entry = fFontCacheEntries.Get(signature);
+	// Another thread might have inserted an entry for this font since we
+	// released the read lock. Use that one, it may already have glyphs.
+	BReference<FontCacheEntry> otherEntry = fFontCacheEntries.Get(signature);
+	if (otherEntry)
+		return otherEntry.Detach();
 
-	if (!entry) {
-		// remove old entries, keep entries below certain count
-		_ConstrainEntryCount();
-		entry.SetTo(new (nothrow) FontCacheEntry(), true);
-		if (!entry || !entry->Init(font, forceVector)
-			|| fFontCacheEntries.Put(signature, entry) < B_OK) {
-			fprintf(stderr, "FontCache::FontCacheEntryFor() - "
-				"out of memory or no font file\n");
-			return NULL;
-		}
+	// remove old entries, keep entries below certain count
+	_ConstrainEntryCount();
+	if (fFontCacheEntries.Put(signature, entry) < B_OK) {
+		fprintf(stderr, "FontCache::FontCacheEntryFor() - out of memory\n");
+		return NULL;
 	}
 //printf("FontCacheEntryFor(%ld): %p (insert)\n", font.GetFamilyAndStyle(), entry);
 
@@ -120,13 +124,10 @@ FontCache::RemoveEntriesFor(const FontStyle* style)
 	}
 }
 
-static const int32 kMaxEntryCount = 30;
-
-static inline double
-usage_index(uint64 useCount, bigtime_t age)
-{
-	return 100.0 * useCount / age;
-}
+// An entry takes about 100 KB, plus its glyphs. It also maps the font file. That
+// costs only address space, but 30 MB of it for a CJK font, and a 32 bit
+// app_server has just 2 GB.
+static const int32 kMaxEntryCount = sizeof(void*) > 4 ? 128 : 30;
 
 // _ConstrainEntryCount
 void
@@ -137,34 +138,18 @@ FontCache::_ConstrainEntryCount()
 		return;
 //printf("FontCache::_ConstrainEntryCount()\n");
 
+	// Remove the least recently used entry. Whoever still uses it has a
+	// reference to it.
 	FontMap::Iterator iterator = fFontCacheEntries.GetIterator();
-
-	// NOTE: if kMaxEntryCount has a sane value, there has got to be
-	// some entries, so using the iterator like that should be ok
-	FontCacheEntry* leastUsedEntry = iterator.Next().value;
-	bigtime_t now = system_time();
-	bigtime_t age = now - leastUsedEntry->LastUsed();
-	uint64 useCount = leastUsedEntry->UsedCount();
-	double leastUsageIndex = usage_index(useCount, age);
-//printf("  leastUsageIndex: %f\n", leastUsageIndex);
-
+	FontMap::Iterator oldest = iterator;
+	bigtime_t oldestTime = B_INFINITE_TIMEOUT;
 	while (iterator.HasNext()) {
-		FontCacheEntry* entry = iterator.Next().value;
-		age = now - entry->LastUsed();
-		useCount = entry->UsedCount();
-		double usageIndex = usage_index(useCount, age);
-//printf("  usageIndex: %f\n", usageIndex);
-		if (usageIndex < leastUsageIndex) {
-			leastUsedEntry = entry;
-			leastUsageIndex = usageIndex;
+		const bigtime_t lastUsed = iterator.Next().value->LastUsed();
+		if (lastUsed < oldestTime) {
+			oldest = iterator;
+			oldestTime = lastUsed;
 		}
 	}
 
-	iterator = fFontCacheEntries.GetIterator();
-	while (iterator.HasNext()) {
-		if (iterator.Next().value.Get() == leastUsedEntry) {
-			fFontCacheEntries.Remove(iterator);
-			break;
-		}
-	}
+	fFontCacheEntries.Remove(oldest);
 }

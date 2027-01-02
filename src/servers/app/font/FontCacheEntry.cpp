@@ -30,16 +30,11 @@
 
 #include <new>
 
-#include <Autolock.h>
-
 #include <agg_array.h>
 #include <utf8_functions.h>
 #include <util/OpenHashTable.h>
 
 #include "GlobalSubpixelSettings.h"
-
-
-BLocker FontCacheEntry::sUsageUpdateLock("FontCacheEntry usage lock");
 
 
 class FontCacheEntry::GlyphCachePool {
@@ -135,8 +130,7 @@ FontCacheEntry::FontCacheEntry()
 	fGlyphCache(new(std::nothrow) GlyphCachePool()),
 	fEngine(),
 	fStyleUniqueID(-1),
-	fLastUsedTime(LONGLONG_MIN),
-	fUseCounter(0)
+	fLastUsedTime(system_time())
 {
 }
 
@@ -406,24 +400,18 @@ FontCacheEntry::GenerateSignature(char* signature, size_t signatureSize,
 	// each application.
 	// The whole size: sizes that round alike can still differ in the
 	// pixel size and the advances the engine takes from them.
-	snprintf(signature, signatureSize, "%" B_PRId64 ",%u,%d,%d,%.9g,%d,%d",
-		font.StyleUniqueID(), charMap,
-		font.Face(), int(renderingType), font.Size(), hinting, averageWeight);
+	// Not the face: what the style doesn't have of it (underscore, strikeout)
+	// is drawn over the glyphs, and doesn't change them.
+	snprintf(signature, signatureSize, "%" B_PRId64 ",%u,%d,%.9g,%d,%d",
+		font.StyleUniqueID(), charMap, int(renderingType), font.Size(), hinting,
+		averageWeight);
 }
 
 
 void
 FontCacheEntry::UpdateUsage()
 {
-	// this is a static lock to prevent usage of too many semaphores,
-	// but on the other hand, it is not so nice to be using a lock
-	// here at all
-	// the hope is that the time is so short to hold this lock, that
-	// there is not much contention
-	BAutolock _(sUsageUpdateLock);
-
-	fLastUsedTime = system_time();
-	fUseCounter++;
+	atomic_set64(&fLastUsedTime, system_time());
 }
 
 
