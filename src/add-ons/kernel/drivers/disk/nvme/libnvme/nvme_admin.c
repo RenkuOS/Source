@@ -58,8 +58,9 @@ static int nvme_admin_submit_cmd(struct nvme_ctrlr *ctrlr,
 }
 
 /*
- * How long a command of the driver itself may take. A controller that does not
- * answer must not hold up the system, which waits for it when booting.
+ * How long a command of the driver itself may take on a controller that is not
+ * known to work with it (NVME_QUIRK_READ_ONLY). If that one does not answer, it
+ * must not hold up the system, which waits for it when booting.
  */
 #define NVME_ADMIN_TIMEOUT_US		(10 * 1000 * 1000)
 
@@ -104,12 +105,14 @@ static int nvme_admin_wait_cmd(struct nvme_ctrlr *ctrlr,
 			       struct nvme_completion_poll_status *status)
 {
 
+	const bool untested = (ctrlr->quirks & NVME_QUIRK_READ_ONLY) != 0;
 	const bigtime_t deadline = system_time() + NVME_ADMIN_TIMEOUT_US;
 
 	/* Wait for completion and check result */
 	while (status->done == false) {
 		nvme_qpair_poll(&ctrlr->adminq, 0);
-		if (status->done == false && system_time() > deadline) {
+		if (untested && status->done == false
+		    && system_time() > deadline) {
 			nvme_admin_give_up(ctrlr);
 			return ETIMEDOUT;
 		}
