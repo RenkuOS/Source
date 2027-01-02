@@ -203,6 +203,12 @@ PixelFormat::SetDrawingMode(drawing_mode mode, source_alpha alphaSrcMode,
 			fBlendColorHSpan = blend_color_hspan_select;
 			break;
 
+		default:
+			// The mode comes from the client.
+			fprintf(stderr, "PixelFormat::SetDrawingMode() - drawing_mode not "
+				"implemented\n");
+			// fall through
+
 		// In these drawing modes, the current high
 		// and low color are treated equally.
 		case B_OP_COPY:
@@ -272,6 +278,17 @@ PixelFormat::SetDrawingMode(drawing_mode mode, source_alpha alphaSrcMode,
 		// DrawingMode classes are used to cover the
 		// four possible combinations of alpha enabled drawing.
 		case B_OP_ALPHA:
+			// Every combination has to set the functions, or those of the
+			// previous mode would stay. The values come from the client.
+			if ((uint32)alphaFncMode > B_ALPHA_COMPOSITE_DARKEN)
+				alphaFncMode = B_ALPHA_COMPOSITE;
+			// The other functions only work with B_PIXEL_ALPHA, as documented.
+			// The high color has the same alpha either way.
+			if (alphaFncMode != B_ALPHA_OVERLAY
+				&& alphaFncMode != B_ALPHA_COMPOSITE) {
+				alphaSrcMode = B_PIXEL_ALPHA;
+			}
+
 			if (alphaSrcMode == B_CONSTANT_ALPHA) {
 				if (alphaFncMode == B_ALPHA_OVERLAY) {
 					if (fPatternHandler->IsSolid()) {
@@ -296,7 +313,7 @@ PixelFormat::SetDrawingMode(drawing_mode mode, source_alpha alphaSrcMode,
 					fBlendSolidVSpan = blend_solid_vspan_alpha_cc;
 					fBlendColorHSpan = blend_color_hspan_alpha_cc;
 				}
-			} else if (alphaSrcMode == B_PIXEL_ALPHA){
+			} else {
 				if (alphaFncMode == B_ALPHA_OVERLAY) {
 					if (fPatternHandler->IsSolid()) {
 						fBlendPixel = blend_pixel_alpha_po_solid;
@@ -354,11 +371,6 @@ PixelFormat::SetDrawingMode(drawing_mode mode, source_alpha alphaSrcMode,
 					SetAggCompOpAdapter<alpha_darken>();
 				}
 			}
-			break;
-
-		default:
-fprintf(stderr, "PixelFormat::SetDrawingMode() - drawing_mode not implemented\n");
-//			return fDrawingModeBGRA32Copy;
 			break;
 	}
 }
