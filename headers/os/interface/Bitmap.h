@@ -146,6 +146,7 @@ private:
 			void				_AssertPointer();
 
 			void				_ReconnectToAppServer();
+			void				_ReconnectWindow();
 
 private:
 			uint8*				fBasePointer;
@@ -160,7 +161,8 @@ private:
 			uint32				fFlags;
 			BWindow*			fWindow;
 			status_t			fInitError;
-			uint32				_reserved[1];
+			int32				fID;
+				// unlike fServerToken, the same after app_server was restarted
 };
 
 #endif	// _BITMAP_H

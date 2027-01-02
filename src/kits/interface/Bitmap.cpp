@@ -46,11 +46,14 @@ using namespace BPrivate;
 
 static BObjectList<BBitmap> sBitmapList;
 static mutex sBitmapListLock = MUTEX_INITIALIZER("BBitmap list");
+static int32 sLastBitmapID = 0;
 
 
 void
 reconnect_bitmaps_to_app_server()
 {
+	// BBitmap locks the list while it holds the AppServerLink
+	BPrivate::AppServerLink lockLink;
 	MutexLocker _(sBitmapListLock);
 	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
 		BBitmap::Private bitmap(sBitmapList.ItemAt(i));
@@ -63,6 +66,24 @@ BBitmap::Private::Private(BBitmap* bitmap)
 	:
 	fBitmap(bitmap)
 {
+}
+
+
+/*!	Returns the current server token of the bitmap that had \a id when it was
+	used, or -1 if that was deleted since.
+*/
+/*static*/ int32
+BBitmap::Private::ServerTokenForID(int32 id)
+{
+	// Bitmaps get new tokens while this is held
+	BPrivate::AppServerLink lockLink;
+	MutexLocker _(sBitmapListLock);
+	for (int32 i = 0; i < sBitmapList.CountItems(); i++) {
+		BBitmap* bitmap = sBitmapList.ItemAt(i);
+		if (bitmap->fID == id)
+			return bitmap->fServerToken;
+	}
+	return -1;
 }
 
 
@@ -991,7 +1012,11 @@ BBitmap::FindView(BPoint point) const
 bool
 BBitmap::Lock()
 {
-	return fWindow != NULL ? fWindow->Lock() : false;
+	if (fWindow == NULL || !fWindow->Lock())
+		return false;
+
+	_ReconnectWindow();
+	return true;
 }
 
 
@@ -1243,6 +1268,7 @@ BBitmap::_InitObject(BRect bounds, color_space colorSpace, uint32 flags,
 			} else {
 				MutexLocker _(sBitmapListLock);
 				sBitmapList.AddItem(this);
+				fID = ++sLastBitmapID;
 			}
 		}
 		fWindow = NULL;
@@ -1351,6 +1377,10 @@ BBitmap::_ReconnectToAppServer()
 {
 	BPrivate::AppServerLink link;
 
+	// If this fails, another bitmap may have the old token now. Not -1, as we
+	// are still in the list, see _CleanUp().
+	fServerToken = 0;
+
 	link.StartMessage(AS_RECONNECT_BITMAP);
 	link.Attach<BRect>(fBounds);
 	link.Attach<color_space>(fColorSpace);
@@ -1368,4 +1398,34 @@ BBitmap::_ReconnectToAppServer()
 
 		link.Read<area_id>(&fServerArea);
 	}
+}
+
+
+/*!	Creates the off-screen window again if app_server was restarted. Nobody
+	reads the messages of that window, so it is not told like others are, and
+	the application cannot wait for its lock, as that may be held forever.
+	The window must be locked. If this fails, the next Lock() tries again.
+*/
+void
+BBitmap::_ReconnectWindow()
+{
+	if (be_app == NULL)
+		return;
+
+	// To keep Lock() cheap, this is read without holding the AppServerLink. At
+	// worst we miss a reconnect that happens just now, like one after Lock().
+	BPrivate::PortLink* link = fWindow->fLink;
+	if (link->SenderPort() >= 0 && link->TargetTeam()
+			== BApplication::Private::ServerLink()->TargetTeam()) {
+		return;
+	}
+
+	{
+		// The token must be the one that belongs to this connection.
+		BPrivate::AppServerLink lockLink;
+		fWindow->_CreateServerWindow(0, fServerToken);
+	}
+
+	if (link->SenderPort() >= 0)
+		fWindow->fTopView->_CreateSelf();
 }

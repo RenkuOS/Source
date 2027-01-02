@@ -54,6 +54,7 @@
 
 #include <AppMisc.h>
 #include <AppServerLink.h>
+#include <BitmapPrivate.h>
 #include <binary_compatibility/Interface.h>
 #include <binary_compatibility/Support.h>
 #include <InterfacePrivate.h>
@@ -226,6 +227,8 @@ ViewState::ViewState()
 
 	archiving_flags = B_VIEW_FRAME_BIT | B_VIEW_RESIZE_BIT;
 
+	view_bitmap.id = 0;
+
 	pushed_state = NULL;
 }
 
@@ -375,6 +378,41 @@ ViewState::UpdateFrom(BPrivate::PortLink &link)
 
 	valid_flags = ~(B_VIEW_CLIP_REGION_BIT | B_VIEW_PARENT_COMPOSITE_BIT)
 		| (valid_flags & B_VIEW_PARENT_COMPOSITE_BIT);
+}
+
+
+/*!	Sets the view bitmap in a new app_server, unless the program has deleted it.
+	The view must be the current one of \a link, have no children there yet, and
+	have the size of \a bounds.
+*/
+void
+ViewState::RestoreViewBitmap(BPrivate::PortLink &link, BRect bounds)
+{
+	if (view_bitmap.id == 0)
+		return;
+
+	const int32 token = BBitmap::Private::ServerTokenForID(view_bitmap.id);
+	if (token <= 0)
+		return;
+
+	// Give the view the size back it had when the bitmap was set, and then
+	// resize it, so that app_server resizes the destination as it did before.
+	link.StartMessage(AS_VIEW_RESIZE_TO);
+	link.Attach<float>(view_bitmap.view_bounds.Width());
+	link.Attach<float>(view_bitmap.view_bounds.Height());
+
+	link.StartMessage(AS_VIEW_SET_VIEW_BITMAP);
+	link.Attach<int32>(token);
+	link.Attach<BRect>(view_bitmap.source);
+	link.Attach<BRect>(view_bitmap.destination);
+	link.Attach<int32>(view_bitmap.follow_flags);
+	link.Attach<int32>(view_bitmap.options);
+	int32 status;
+	link.FlushWithReply(status);
+
+	link.StartMessage(AS_VIEW_RESIZE_TO);
+	link.Attach<float>(bounds.Width());
+	link.Attach<float>(bounds.Height());
 }
 
 }	// namespace BPrivate
@@ -1968,6 +2006,7 @@ BView::PopState()
 		| (fState->valid_flags & B_VIEW_WHICH_VIEW_COLOR_BIT);
 	uint32 archivingFlags = fState->archiving_flags;
 	BRect printRect = fState->print_rect;
+	BPrivate::ViewState::view_bitmap_info viewBitmap = fState->view_bitmap;
 
 	*fState = *below;
 		// also takes below->pushed_state, the rest of the stack
@@ -1980,6 +2019,7 @@ BView::PopState()
 		| B_VIEW_VIEW_COLOR_BIT | B_VIEW_WHICH_VIEW_COLOR_BIT)) | keptFlags;
 	fState->archiving_flags = archivingFlags;
 	fState->print_rect = printRect;
+	fState->view_bitmap = viewBitmap;
 }
 
 
@@ -6583,6 +6623,12 @@ BView::_CreateSelf()
 	_CheckOwnerLockAndSwitchCurrent();
 	fState->UpdateServerState(*fOwner->fLink);
 
+	if (fAttached) {
+		// app_server was restarted
+		fState->RestoreViewBitmap(*fOwner->fLink, fBounds);
+	} else
+		fState->view_bitmap.id = 0;
+
 	// we create all its children, too
 
 	for (BView* child = fFirstChild; child != NULL;
@@ -7224,6 +7270,16 @@ BView::_SetViewBitmap(const BBitmap* bitmap, BRect srcRect, BRect dstRect,
 		return B_ERROR;
 
 	int32 serverToken = bitmap ? bitmap->_ServerToken() : -1;
+
+	// Overlays are not restored, as their bitmaps can't be reconnected.
+	BPrivate::ViewState::view_bitmap_info& info = fState->view_bitmap;
+	info.id = serverToken >= 0 && (bitmap->fFlags & B_BITMAP_WILL_OVERLAY) == 0
+		? bitmap->fID : 0;
+	info.source = srcRect;
+	info.destination = dstRect;
+	info.follow_flags = followFlags;
+	info.options = options;
+	info.view_bounds = fBounds;
 
 	fOwner->fLink->StartMessage(AS_VIEW_SET_VIEW_BITMAP);
 	fOwner->fLink->Attach<int32>(serverToken);

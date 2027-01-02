@@ -35,6 +35,7 @@ void reconnect_bitmaps_to_app_server();
 class BBitmap::Private {
 public:
 								Private(BBitmap* bitmap);
+	static	int32				ServerTokenForID(int32 id);
 			void				ReconnectToAppServer();
 			int32				ServerToken() const;
 private:
