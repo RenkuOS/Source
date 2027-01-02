@@ -1017,6 +1017,16 @@ SATGroup::RestoreGroup(const BMessage& archive, StackAndTile* sat)
 	if (status != B_OK)
 		return status;
 
+	// A tab only exists as an edge of an area, and an area has two of each
+	// orientation. The counts come from a client: check them before use.
+	BMessage areaArchive;
+	int32 areaCount = 0;
+	while (archive.FindMessage("area", areaCount, &areaArchive) == B_OK)
+		areaCount++;
+	if (nHTabs < 0 || nHTabs > 2 * areaCount
+		|| nVTabs < 0 || nVTabs > 2 * areaCount)
+		return B_BAD_VALUE;
+
 	vector<BReference<Tab> > tempHTabs;
 	for (int i = 0; i < nHTabs; i++) {
 		BReference<Tab> tab = group->_AddHorizontalTab();
@@ -1032,7 +1042,6 @@ SATGroup::RestoreGroup(const BMessage& archive, StackAndTile* sat)
 		tempVTabs.push_back(tab);
 	}
 
-	BMessage areaArchive;
 	for (int32 i = 0; archive.FindMessage("area", i, &areaArchive) == B_OK;
 		i++) {
 		uint32 leftTab, rightTab, topTab, bottomTab;
@@ -1058,7 +1067,8 @@ SATGroup::RestoreGroup(const BMessage& archive, StackAndTile* sat)
 		for (int32 i = 0; areaArchive.FindInt64("window", i,
 			(int64*)&windowId) == B_OK; i++) {
 			SATWindow* window = sat->FindSATWindow(windowId);
-			if (!window)
+			// A window can only be in one place of the group.
+			if (!window || group->fSATWindowList.HasItem(window))
 				continue;
 
 			if (prevWindow == NULL) {

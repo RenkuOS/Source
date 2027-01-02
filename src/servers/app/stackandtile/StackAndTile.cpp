@@ -685,9 +685,10 @@ StackAndTile::_HandleMessage(BPrivate::LinkReceiver& link,
 					status_t status = SATGroup::RestoreGroup(group, this);
 					reply.StartMessage(status);
 					reply.Flush();
+					return true;
 				}
 			}
-			break;
+			return false;
 		}
 
 		default:

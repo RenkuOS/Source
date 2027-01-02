@@ -98,12 +98,11 @@ StackingEventHandler::HandleMessage(SATWindow* sender,
 			if (!group)
 				return false;
 
+			// The sender doesn't wait for a reply: it would take one for that
+			// of its next message.
 			Window* window = desktop->WindowForClientLooperPort(port);
-			if (!window) {
-				reply.StartMessage(B_BAD_VALUE);
-				reply.Flush();
-				break;
-			}
+			if (!window)
+				return false;
 			SATWindow* candidate = stackAndTile->GetSATWindow(window);
 			if (!candidate)
 				return false;
