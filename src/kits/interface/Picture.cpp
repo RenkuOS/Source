@@ -462,6 +462,9 @@ BPicture::_Download()
 	ASSERT(fExtent->Data() == NULL);
 	ASSERT(fToken != -1);
 
+	// The sub pictures are added to the list below, and ~BPicture() locks the
+	// list before the AppServerLink.
+	RecursiveLocker _(sPictureListLock);
 	BPrivate::AppServerLink link;
 
 	link.StartMessage(AS_DOWNLOAD_PICTURE);

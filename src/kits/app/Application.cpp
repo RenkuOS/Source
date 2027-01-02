@@ -710,8 +710,16 @@ BApplication::MessageReceived(BMessage* message)
 			break;
 
 		case kMsgAppServerStarted:
+		{
 			_ReconnectToServer();
+
+			// The new app_server is on the first workspace, which may have
+			// another scale. The windows get this after they were told to
+			// reconnect. (Posting it to ourselves could fail.)
+			BMessage update(B_FONTS_UPDATED);
+			DispatchMessage(&update, this);
 			break;
+		}
 
 		default:
 			BLooper::MessageReceived(message);
@@ -1472,7 +1480,6 @@ BApplication::_ConnectToServer()
 		fServerLink->Read<team_id>(&serverTeam);
 	} else {
 		fServerLink->SetSenderPort(-1);
-		debugger("BApplication: couldn't obtain new app_server comm port");
 		return B_ERROR;
 	}
 	fServerLink->SetTargetTeam(serverTeam);
@@ -1503,22 +1510,40 @@ BApplication::_ReconnectToServer()
 		return;
 	}
 
-	// the sender port belongs to the app_server
+	// Wake up the threads that still wait for the old app_server. It made us
+	// the owner of the sender port, too.
+	delete_port(fServerLink->SenderPort());
 	delete_port(fServerLink->ReceiverPort());
 
-	if (_ConnectToServer() != B_OK)
-		debugger("Can't reconnect to app server!");
+	{
+		// No other thread may use the link before it is complete.
+		BPrivate::AppServerLink lockLink;
 
-	AutoLocker<BLooperList> listLock(gLooperList);
-	if (!listLock.IsLocked())
-		return;
+		fServerLink->SetTargetTeam(-1);
+		if (_ConnectToServer() != B_OK) {
+			// The new app_server is gone already, or we ran out of memory. Drop
+			// what is connected, so that the next message makes us try again.
+			delete_port(fServerLink->SenderPort());
+			fServerLink->SetSenderPort(-1);
+			fServerLink->SetTargetTeam(-1);
+			fprintf(stderr, "%s: could not reconnect to the app_server\n",
+				Name());
+			return;
+		}
+	}
 
-	uint32 count = gLooperList.CountLoopers();
-	for (uint32 i = 0; i < count ; i++) {
-		BWindow* window = dynamic_cast<BWindow*>(gLooperList.LooperAt(i));
-		if (window == NULL)
-			continue;
-		BMessenger windowMessenger(window);
+	int32 count = gLooperList.CountLoopers();
+	for (int32 i = 0; i < count; i++) {
+		BMessenger windowMessenger;
+		{
+			// The windows need this lock to handle their messages, so it must
+			// not be held while we wait for a window or for AppServerLink.
+			AutoLocker<BLooperList> listLock(gLooperList);
+			BWindow* window = dynamic_cast<BWindow*>(gLooperList.LooperAt(i));
+			if (window == NULL)
+				continue;
+			windowMessenger = BMessenger(window);
+		}
 		windowMessenger.SendMessage(kMsgAppServerStarted);
 	}
 
