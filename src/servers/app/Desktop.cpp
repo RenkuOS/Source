@@ -3466,6 +3466,11 @@ void
 Desktop::_LaunchInputServer()
 {
 	BRoster roster;
+	// Launch() sends a running input_server a message, and would wait forever if
+	// that hangs and its port is full.
+	if (roster.IsRunning("application/x-vnd.Be-input_server"))
+		return;
+
 	status_t status = roster.Launch("application/x-vnd.Be-input_server");
 	if (status == B_OK || status == B_ALREADY_RUNNING)
 		return;
