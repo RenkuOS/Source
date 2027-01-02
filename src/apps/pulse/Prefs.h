@@ -26,6 +26,8 @@ class Prefs {
 			deskbar_active_color, deskbar_idle_color, deskbar_frame_color;
 		bool normal_fade_colors;
 
+		void ComputeNormalWindowSize();
+
 	private:
 		BFile *fFile;
 
@@ -37,7 +39,6 @@ class Prefs {
 		bool PutRect(const char *name, BRect *value);
 
 		float GetNormalWindowHeight();
-		void ComputeNormalWindowSize();
 		BRect GetNormalWindowRect();
 		BRect GetMiniWindowRect();
 

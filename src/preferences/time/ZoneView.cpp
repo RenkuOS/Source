@@ -180,6 +180,13 @@ TimeZoneView::MessageReceived(BMessage* message)
 			_UpdatePreview();
 			break;
 
+		case B_FONTS_UPDATED:
+			// the list's width follows the font size
+			fZoneList->Parent()->SetExplicitMinSize(
+				BSize(200 * be_plain_font->Size() / 12.0f, 0));
+			BGroupView::MessageReceived(message);
+			break;
+
 		default:
 			BGroupView::MessageReceived(message);
 			break;

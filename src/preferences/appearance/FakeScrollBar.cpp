@@ -35,10 +35,7 @@ FakeScrollBar::FakeScrollBar(bool drawArrows, bool doubleArrows,
 	fDrawArrows(drawArrows),
 	fDoubleArrows(doubleArrows)
 {
-	float height = be_control_look->GetScrollBarWidth(B_HORIZONTAL);
-	height += be_control_look->ComposeSpacing(B_USE_HALF_ITEM_SPACING);
-		// add some height to draw the ring around the scroll bar
-	SetExplicitSize(BSize(B_SIZE_UNSET, height));
+	_UpdateSize();
 }
 
 
@@ -123,6 +120,18 @@ FakeScrollBar::Draw(BRect updateRect)
 		rightOfThumb, updateRect, base, flags, B_HORIZONTAL);
 	be_control_look->DrawScrollBarThumb(this, thumbRect, updateRect,
 		ui_color(B_SCROLL_BAR_THUMB_COLOR), flags, B_HORIZONTAL, fKnobStyle);
+}
+
+
+void
+FakeScrollBar::MessageReceived(BMessage* message)
+{
+	if (message->what == B_FONTS_UPDATED) {
+		// the scroll bar's size follows the scale
+		_UpdateSize();
+	}
+
+	BControl::MessageReceived(message);
 }
 
 
@@ -240,6 +249,20 @@ FakeScrollBar::SetFromScrollBarInfo(const scroll_bar_info &info)
 
 
 //	#pragma mark -
+
+
+void
+FakeScrollBar::_UpdateSize()
+{
+	float size = be_control_look->GetScrollBarWidth(B_HORIZONTAL);
+	float ring = be_control_look->ComposeSpacing(B_USE_HALF_ITEM_SPACING);
+		// add some height to draw the ring around the scroll bar
+	SetExplicitSize(BSize(B_SIZE_UNSET, size + ring));
+
+	// Without it, the smallest width would be the current one, and the
+	// window couldn't get narrower again: room for double arrows and a knob.
+	SetExplicitMinSize(BSize(size * 5 + ring, size + ring));
+}
 
 
 void

@@ -15,6 +15,7 @@
 #include <map>
 #include <vector>
 
+#include <math.h>
 #include <stdio.h>
 
 #include <Alert.h>
@@ -796,9 +797,16 @@ main_window_str_to_package_list_view_mode(const BString& str)
 void
 MainWindow::StoreSettings(BMessage& settings)
 {
-	settings.AddRect(_WindowFrameName(), Frame());
+	// the size at 100%, the position on screen
+	BRect frame = Frame();
+	const float scaling = ui_scale();
+	frame.right = frame.left + (frame.Width() + 1) / scaling - 1;
+	frame.bottom = frame.top + (frame.Height() + 1) / scaling - 1;
+
+	settings.AddRect(_WindowFrameName(), frame);
+	settings.AddBool(_WindowSizeAt100PercentName().String(), true);
 	if (!fSinglePackageMode) {
-		settings.AddRect(kKeyWindowFrame, Frame());
+		settings.AddRect(kKeyWindowFrame, frame);
 
 		BMessage columnSettings;
 		if (fPackageListView != NULL)
@@ -1071,6 +1079,16 @@ MainWindow::_RestoreNickname(const BMessage& settings)
 }
 
 
+/*!	The name of the flag that says the window frame has its size at 100%.
+*/
+BString
+MainWindow::_WindowSizeAt100PercentName() const
+{
+	BString name(_WindowFrameName());
+	return name << " size at 100%";
+}
+
+
 const char*
 MainWindow::_WindowFrameName() const
 {
@@ -1089,6 +1107,14 @@ MainWindow::_RestoreWindowFrame(const BMessage& settings)
 	BRect windowFrame;
 	bool fromSettings = false;
 	if (settings.FindRect(_WindowFrameName(), &windowFrame) == B_OK) {
+		if (settings.GetBool(_WindowSizeAt100PercentName().String())) {
+			// the size is saved at 100%, older settings have it in pixels
+			const float scaling = ui_scale();
+			windowFrame.right = roundf(windowFrame.left
+				+ (windowFrame.Width() + 1) * scaling - 1);
+			windowFrame.bottom = roundf(windowFrame.top
+				+ (windowFrame.Height() + 1) * scaling - 1);
+		}
 		frame = windowFrame;
 		fromSettings = true;
 	} else if (!fSinglePackageMode) {

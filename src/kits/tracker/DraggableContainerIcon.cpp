@@ -58,8 +58,30 @@ DraggableContainerIcon::DraggableContainerIcon(BSize iconSize)
 	fDragButton(0),
 	fDragStarted(false)
 {
-	SetExplicitMinSize(BSize(iconSize.Width() + 5, iconSize.Height()));
-	SetExplicitMaxSize(BSize(iconSize.Width() + 5, B_SIZE_UNSET));
+	_SetIconSize(iconSize);
+}
+
+
+void
+DraggableContainerIcon::MessageReceived(BMessage* message)
+{
+	switch (message->what) {
+		case B_FONTS_UPDATED:
+		{
+			// take the size a new window gets at the current scale
+			float ratio;
+			if (message->FindFloat("be:ui scale ratio", &ratio) == B_OK) {
+				const float size = be_control_look->ComposeIconSize(16)
+					.Height();
+				_SetIconSize(BSize(size, size));
+			}
+			break;
+		}
+
+		default:
+			BView::MessageReceived(message);
+			break;
+	}
 }
 
 
@@ -188,6 +210,16 @@ DraggableContainerIcon::MouseMoved(BPoint where, uint32, const BMessage*)
 
 	DragMessage(&message, dragBitmap, B_OP_ALPHA,
 		BPoint(fClickPoint.x + hIconOffset, fClickPoint.y), this);
+}
+
+
+void
+DraggableContainerIcon::_SetIconSize(BSize iconSize)
+{
+	fIconSize = iconSize;
+	SetExplicitMinSize(BSize(iconSize.Width() + 5, iconSize.Height()));
+	SetExplicitMaxSize(BSize(iconSize.Width() + 5, B_SIZE_UNSET));
+	Invalidate();
 }
 
 

@@ -35,6 +35,30 @@
 #endif
 
 
+/*!	Fills the pixels of the cells \a left, \a top to \a right, \a bottom of
+	a drawing made at 100% from \a origin, at the current scale. A cell is a
+	pixel at 100%.
+*/
+static void
+fill_cells(DrawingEngine* engine, BPoint origin, float left, float top,
+	float right, float bottom, const rgb_color& color)
+{
+	engine->FillRect(BRect(origin.x + roundf(left * gUIScale),
+		origin.y + roundf(top * gUIScale),
+		origin.x + roundf((right + 1) * gUIScale) - 1,
+		origin.y + roundf((bottom + 1) * gUIScale) - 1), color);
+}
+
+
+/*!	Returns how many cells \a size pixels (a width or height) cover.
+*/
+static float
+cells(float size)
+{
+	return roundf((size + 1) / gUIScale) - 1;
+}
+
+
 WinDecorAddOn::WinDecorAddOn(image_id id, const char* name)
 	:
 	DecorAddOn(id, name)
@@ -221,13 +245,19 @@ WinDecorator::_DoLayout()
 	fBorderRect.InsetBy(-fBorderWidth, -fBorderWidth);
 
 	if (hasTab) {
+		// worked out at 100% and scaled, so that the tab and the buttons
+		// are exactly twice as large at 200%
+		ServerFont font(fDrawState.Font());
+		font.SetSize(font.Size() / gUIScale);
 		font_height fontHeight;
-		fDrawState.Font().GetHeight(fontHeight);
+		font.GetHeight(fontHeight);
 
 		float tabSize = ceilf(fontHeight.ascent + fontHeight.descent + 4.0);
 
 		if (tabSize < 20)
 			tabSize = 20;
+		const float buttonWidth = roundf((tabSize - 2) * gUIScale) - 1;
+		tabSize = roundf(tabSize * gUIScale);
 		fBorderRect.top -= tabSize;
 
 		fTitleBarRect.Set(fFrame.left - 1,
@@ -241,16 +271,18 @@ WinDecorator::_DoLayout()
 
 			tab->tabRect = fTitleBarRect;
 
-			const float buttonsInset = 3;
+			const float buttonsInset = roundf(3 * gUIScale);
 
 			tab->zoomRect = tab->tabRect;
 			tab->zoomRect.top += buttonsInset;
 			tab->zoomRect.right -= buttonsInset;
 			tab->zoomRect.bottom -= buttonsInset;
-			tab->zoomRect.left = tab->zoomRect.right - tabSize + buttonsInset;
+			tab->zoomRect.left = tab->zoomRect.right - buttonWidth;
 
+			// 2 pixels between close and zoom at 100%
 			tab->closeRect = tab->zoomRect;
-			tab->zoomRect.OffsetBy(0 - tab->zoomRect.Width() - 3, 0);
+			tab->zoomRect.OffsetBy(0 - tab->zoomRect.Width()
+				- roundf(2 * gUIScale) - 1, 0);
 
 			tab->minimizeRect = tab->zoomRect;
 			tab->minimizeRect.OffsetBy(0 - tab->zoomRect.Width() - 1, 0);
@@ -366,23 +398,19 @@ WinDecorator::_DrawTitle(Decorator::Tab* tab, BRect rect)
 	fDrawingEngine->SetLowColor(IsFocus(tab)
 		? fFocusTabColor : fNonFocusTabColor);
 
+	const float inset = roundf(5 * gUIScale);
 	tab->truncatedTitle = Title(tab);
 	fDrawState.Font().TruncateString(&tab->truncatedTitle, B_TRUNCATE_END,
 		((minimizeRect.IsValid() ? minimizeRect.left :
 			zoomRect.IsValid() ? zoomRect.left :
-			closeRect.IsValid() ? closeRect.left : tabRect.right) - 5)
-		- (tabRect.left + 5));
+			closeRect.IsValid() ? closeRect.left : tabRect.right) - inset)
+		- (tabRect.left + inset));
 	tab->truncatedTitleLength = tab->truncatedTitle.Length();
 	fDrawingEngine->SetFont(fDrawState.Font());
 
-	font_height fontHeight;
-	fDrawState.Font().GetHeight(fontHeight);
-
 	BPoint titlePos;
-	titlePos.x = tabRect.left + 5;
-	titlePos.y = floorf(((tabRect.top + 2.0) + tabRect.bottom
-			+ fontHeight.ascent + fontHeight.descent) / 2.0
-			- fontHeight.descent + 0.5);
+	titlePos.x = tabRect.left + inset;
+	titlePos.y = _TitleBaseline(tabRect.top, tabRect.bottom);
 
 	fDrawingEngine->DrawString(tab->truncatedTitle, tab->truncatedTitleLength,
 		titlePos);
@@ -423,14 +451,11 @@ WinDecorator::_DrawMinimize(Decorator::Tab* tab, bool direct, BRect rect)
 	// Just like DrawZoom, but for a Minimize button
 	_DrawBeveledRect(rect, tab->minimizePressed);
 
-	fDrawingEngine->SetHighColor(fTextColor);
-	BRect minimizeBox(rect.left + 5, rect.bottom - 4, rect.right - 5,
-		rect.bottom - 3);
-	if (true)
-		minimizeBox.OffsetBy(1, 1);
-
-	fDrawingEngine->SetHighColor(RGBColor(0, 0, 0));
-	fDrawingEngine->StrokeRect(minimizeBox);
+	// the box, in cells, offset by one
+	const float width = cells(rect.Width());
+	const float height = cells(rect.Height());
+	fill_cells(fDrawingEngine, rect.LeftTop(), 6, height - 3, width - 4,
+		height - 2, RGBColor(0, 0, 0));
 }
 
 
@@ -448,21 +473,16 @@ WinDecorator::_DrawZoom(Decorator::Tab* tab, bool direct, BRect rect)
 {
 	_DrawBeveledRect(rect, tab->zoomPressed);
 
-	// Draw the Zoom box
+	// Draw the Zoom box, in cells, offset by one
 
-	BRect zoomBox(rect);
-	zoomBox.InsetBy(2, 2);
-	zoomBox.InsetBy(1, 0);
-	zoomBox.bottom--;
-	zoomBox.right--;
-
-	if (true)
-		zoomBox.OffsetBy(1, 1);
-
-	fDrawingEngine->SetHighColor(RGBColor(0,0,0));
-	fDrawingEngine->StrokeRect(zoomBox);
-	zoomBox.InsetBy(1, 1);
-	fDrawingEngine->StrokeLine(zoomBox.LeftTop(), zoomBox.RightTop());
+	const BPoint origin = rect.LeftTop();
+	const float right = cells(rect.Width()) - 3;
+	const float bottom = cells(rect.Height()) - 2;
+	const rgb_color black = RGBColor(0, 0, 0);
+	fill_cells(fDrawingEngine, origin, 4, 3, right, 4, black);
+	fill_cells(fDrawingEngine, origin, 4, bottom, right, bottom, black);
+	fill_cells(fDrawingEngine, origin, 4, 3, 4, bottom, black);
+	fill_cells(fDrawingEngine, origin, right, 3, right, bottom, black);
 }
 
 
@@ -486,20 +506,22 @@ WinDecorator::_DrawClose(Decorator::Tab* tab, bool direct, BRect rect)
 
 	// Draw the X
 
-	BRect closeBox(rect);
-	closeBox.InsetBy(4, 4);
-	closeBox.right--;
-	closeBox.top--;
-
-	if (true)
-		closeBox.OffsetBy(1, 1);
+	// The box is worked out in cells, offset by one, and the lines go
+	// through the middle of the cells, as thick as one.
+	BRect closeBox(5, 4, cells(rect.Width()) - 4, cells(rect.Height()) - 3);
+	closeBox.left = rect.left + (closeBox.left + 0.5f) * gUIScale - 0.5f;
+	closeBox.top = rect.top + (closeBox.top + 0.5f) * gUIScale - 0.5f;
+	closeBox.right = rect.left + (closeBox.right + 0.5f) * gUIScale - 0.5f;
+	closeBox.bottom = rect.top + (closeBox.bottom + 0.5f) * gUIScale - 0.5f;
 
 	fDrawingEngine->SetHighColor(RGBColor(0, 0, 0));
+	fDrawingEngine->SetPenSize(roundf(gUIScale));
 	fDrawingEngine->StrokeLine(closeBox.LeftTop(), closeBox.RightBottom());
 	fDrawingEngine->StrokeLine(closeBox.RightTop(), closeBox.LeftBottom());
-	closeBox.OffsetBy(1, 0);
+	closeBox.OffsetBy(roundf(gUIScale), 0);
 	fDrawingEngine->StrokeLine(closeBox.LeftTop(), closeBox.RightBottom());
 	fDrawingEngine->StrokeLine(closeBox.RightTop(), closeBox.LeftBottom());
+	fDrawingEngine->SetPenSize(fDrawState.PenSize());
 }
 
 
@@ -707,47 +729,30 @@ WinDecorator::_DrawBeveledRect(BRect r, bool down)
 		lower.SetColor(0,0,0);
 	}
 
-	BRect rect(r);
-	BPoint point;
+	// in cells, so that it is exactly twice as large at 200%
+	const BPoint origin = r.LeftTop();
+	const float right = cells(r.Width());
+	const float bottom = cells(r.Height());
 
-	// Top highlight
-	fDrawingEngine->SetHighColor(higher);
-	fDrawingEngine->StrokeLine(rect.LeftTop(), rect.RightTop());
+	// Top and left highlight
+	fill_cells(fDrawingEngine, origin, 0, 0, right, 0, higher);
+	fill_cells(fDrawingEngine, origin, 0, 0, 0, bottom, higher);
 
-	// Left highlight
-	fDrawingEngine->StrokeLine(rect.LeftTop(), rect.LeftBottom());
+	// Right and bottom shading
+	fill_cells(fDrawingEngine, origin, right, 1, right, bottom, lower);
+	fill_cells(fDrawingEngine, origin, 1, bottom, right, bottom, lower);
 
-	// Right shading
-	point = rect.RightTop();
-	point.y++;
-	fDrawingEngine->StrokeLine(point, rect.RightBottom(), lower);
+	// Top and left inside highlight
+	fill_cells(fDrawingEngine, origin, 1, 1, right - 1, 1, high);
+	fill_cells(fDrawingEngine, origin, 1, 1, 1, bottom - 1, high);
 
-	// Bottom shading
-	point = rect.LeftBottom();
-	point.x++;
-	fDrawingEngine->StrokeLine(point, rect.RightBottom(), lower);
+	// Right and bottom inside shading
+	fill_cells(fDrawingEngine, origin, right - 1, 2, right - 1, bottom - 1,
+		low);
+	fill_cells(fDrawingEngine, origin, 2, bottom - 1, right - 1, bottom - 1,
+		low);
 
-	rect.InsetBy(1,1);
-	fDrawingEngine->SetHighColor(high);
-	// Top inside highlight
-	fDrawingEngine->StrokeLine(rect.LeftTop(), rect.RightTop());
-
-	// Left inside highlight
-	fDrawingEngine->StrokeLine(rect.LeftTop(), rect.LeftBottom());
-
-	// Right inside shading
-	point = rect.RightTop();
-	point.y++;
-	fDrawingEngine->StrokeLine(point, rect.RightBottom(), low);
-
-	// Bottom inside shading
-	point = rect.LeftBottom();
-	point.x++;
-	fDrawingEngine->StrokeLine(point, rect.RightBottom(), low);
-
-	rect.InsetBy(1,1);
-
-	fDrawingEngine->FillRect(rect, mid);
+	fill_cells(fDrawingEngine, origin, 2, 2, right - 2, bottom - 2, mid);
 }
 
 
