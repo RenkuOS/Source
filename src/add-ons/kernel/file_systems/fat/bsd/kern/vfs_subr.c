@@ -109,6 +109,7 @@ getnewvnode(const char* tag, struct mount* mp, struct vop_vector* vops, struct v
 	newBsdNode->v_vflag = 0;
 	newBsdNode->v_vnlock = &newBsdNode->v_lock;
 	rw_lock_init(&newBsdNode->v_vnlock->haikuRW, "fat vnode");
+	rw_lock_init(&newBsdNode->v_size_lock.haikuRW, "fat vnode size");
 	newBsdNode->v_bufobj.bo_flag = 0;
 	newBsdNode->v_parent = 0;
 	newBsdNode->v_cache = NULL;

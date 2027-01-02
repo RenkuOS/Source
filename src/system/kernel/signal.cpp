@@ -1392,6 +1392,56 @@ is_stop_signal_pending(Thread* thread)
 }
 
 
+/*!	Checks whether a signal is pending for the current thread that will end
+	it, and usually its team: a kill signal, or a signal it doesn't block whose
+	action is the default one and whose default action ends the team (what
+	handle_signals() does with it).
+	If a debugger wants to see the signals of the team, only a kill signal
+	counts, since the debugger may drop any other.
+	The team can still survive the signal if another thread fetches it with
+	sigwait() first.
+	Interrupts must be enabled.
+*/
+bool
+is_fatal_signal_pending()
+{
+	// The signals whose default action does not end the team.
+	const sigset_t kNotFatalByDefault = DEFAULT_IGNORE_SIGNALS
+		| SIGNAL_TO_MASK(SIGURG) | STOP_SIGNALS
+		| SIGNAL_TO_MASK(SIGNAL_DEBUG_THREAD)
+		| SIGNAL_TO_MASK(SIGNAL_CONTINUE_THREAD)
+		| SIGNAL_TO_MASK(SIGNAL_CANCEL_THREAD);
+
+	Thread* thread = thread_get_current_thread();
+	InterruptsSpinLocker locker(thread->team->signal_lock);
+
+	const sigset_t pending = thread->AllPendingSignals();
+	if ((pending & KILL_SIGNALS) != 0)
+		return true;
+
+	const sigset_t candidates = pending & ~thread->sig_block_mask
+		& ~kNotFatalByDefault;
+	if (candidates == 0)
+		return false;
+
+	const int32 kDebugSignals
+		= B_TEAM_DEBUG_DEBUGGER_INSTALLED | B_TEAM_DEBUG_SIGNALS;
+	if ((atomic_get(&thread->team->debug_info.flags) & kDebugSignals)
+			== kDebugSignals) {
+		return false;
+	}
+
+	for (int32 number = 1; number <= MAX_SIGNAL_NUMBER; number++) {
+		if ((candidates & SIGNAL_TO_MASK(number)) != 0
+			&& thread->team->SignalActionFor(number).sa_handler == SIG_DFL) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+
 /*!	Gets (guesses) the current thread's currently used stack from the given
 	stack pointer.
 	Fills in \a stack with either the signal stack or the thread's user stack.

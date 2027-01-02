@@ -799,6 +799,7 @@ _dosfs_read_vnode(mount* bsdVolume, const ino_t id, vnode** newNode, bool create
 		file_map_delete(bsdNode->v_file_map);
 		free(fatNode);
 		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 		free(bsdNode);
 		return status;
 	}
@@ -902,6 +903,7 @@ dosfs_release_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter)
 	free(fatNode);
 
 	rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+	rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 
 	free(bsdNode);
 
@@ -962,6 +964,7 @@ dosfs_remove_vnode(fs_volume* volume, fs_vnode* vnode, bool reenter)
 
 	locker.Detach();
 	rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+	rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 
 	free(bsdNode);
 
@@ -1393,8 +1396,11 @@ _dosfs_fsync(struct vnode* bsdNode)
 /*! Shrink a file back to \a size after its growth to \a grownSize could
 	not be completed, for example because filling the new part with zeros
 	was interrupted by a signal: the new clusters still hold whatever the
-	disk had there before. Does nothing if the size changed meanwhile.
-	The caller must not hold the node lock.
+	disk had there before.
+	The caller must have held v_size_lock since before the growth, so that
+	nobody else can have changed the size meanwhile: the new part could not
+	be removed then. It must not hold the node lock, which comes after
+	v_size_lock.
 */
 static void
 _dosfs_undo_grow(vnode* bsdNode, off_t size, off_t grownSize)
@@ -1404,9 +1410,10 @@ _dosfs_undo_grow(vnode* bsdNode, off_t size, off_t grownSize)
 	int truncFlag
 		= (bsdNode->v_mount->mnt_flag & MNT_SYNCHRONOUS) != 0 ? IO_SYNC : 0;
 
+	ASSERT_WRITE_LOCKED_RW_LOCK(&bsdNode->v_size_lock.haikuRW);
+
 	WriteLocker locker(bsdNode->v_vnlock->haikuRW);
-	if (static_cast<off_t>(fatNode->de_FileSize) != grownSize)
-		return;
+	ASSERT(static_cast<off_t>(fatNode->de_FileSize) == grownSize);
 
 	// As in dosfs_wstat(): detrunc() must not zero the end of the last
 	// cluster through the file cache while the node is locked.
@@ -2014,6 +2021,9 @@ dosfs_wstat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat, uint32 
 
 	FUNCTION_START("inode %" B_PRIu64 ", @ %p\n", fatNode->de_inode, bsdNode);
 
+	WriteLocker sizeLocker;
+	if ((statMask & B_STAT_SIZE) != 0)
+		sizeLocker.SetTo(bsdNode->v_size_lock.haikuRW, false);
 	WriteLocker locker(bsdNode->v_vnlock->haikuRW);
 
 	if (bsdVolume->mnt_integrity_error != 0)
@@ -2084,6 +2094,7 @@ dosfs_wstat(fs_volume* volume, fs_vnode* vnode, const struct stat* stat, uint32 
 				RETURN_ERROR(status);
 			}
 		}
+		sizeLocker.Unlock();
 		locker.Lock();
 
 		if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
@@ -2227,12 +2238,20 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 		status = assign_inode_and_get(bsdVolume, cluster, offset, &existingBsdNode);
 		if (status != B_OK)
 			RETURN_ERROR(status);
-		WriteLocker existingLocker(existingBsdNode->v_vnlock->haikuRW);
 		NodePutter existingPutter(existingBsdNode);
-		denode* existingFatNode = reinterpret_cast<denode*>(existingBsdNode->v_data);
+			// before the lockers: it must put the node after they unlocked it
 
 		if ((openMode & O_EXCL) != 0)
 			RETURN_ERROR(B_FILE_EXISTS);
+
+		WriteLocker existingSizeLocker;
+		if ((openMode & O_TRUNC) != 0)
+			existingSizeLocker.SetTo(existingBsdNode->v_size_lock.haikuRW,
+				false);
+		WriteLocker existingLocker(existingBsdNode->v_vnlock->haikuRW);
+		denode* existingFatNode
+			= reinterpret_cast<denode*>(existingBsdNode->v_data);
+
 		if (existingBsdNode->v_type == VDIR)
 			RETURN_ERROR(B_NOT_ALLOWED);
 		if ((openMode & O_TRUNC) != 0) {
@@ -2251,6 +2270,7 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 			existingLocker.Unlock();
 				// avoid deadlock that can happen when reducing cache size
 			file_cache_set_size(existingBsdNode->v_cache, 0);
+			existingSizeLocker.Unlock();
 
 			if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0)
 				_dosfs_fsync(existingBsdNode);
@@ -2369,6 +2389,7 @@ dosfs_create(fs_volume* volume, fs_vnode* dir, const char* name, int openMode, i
 		remove_from_vcache(bsdVolume, inode);
 		free(fatNode);
 		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 		free(bsdNode);
 		fatDir->de_fndoffset = fndoffset;
 		removede(fatDir, &newDirentry);
@@ -2426,10 +2447,12 @@ dosfs_open(fs_volume* volume, fs_vnode* vnode, int openMode, void** _cookie)
 	}
 
 	ReadLocker readLocker;
+	WriteLocker sizeLocker;
 	WriteLocker writeLocker;
-	if ((openMode & O_TRUNC) != 0)
+	if ((openMode & O_TRUNC) != 0) {
+		sizeLocker.SetTo(bsdNode->v_size_lock.haikuRW, false);
 		writeLocker.SetTo(bsdNode->v_vnlock->haikuRW, false);
-	else
+	} else
 		readLocker.SetTo(bsdNode->v_vnlock->haikuRW, false);
 
 	// Opening a directory read-only is allowed, although you can't read
@@ -2605,7 +2628,25 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 	if ((fatCookie->fMode & O_RWMASK) == O_RDONLY)
 		RETURN_ERROR(B_NOT_ALLOWED);
 
+	// A write that may grow the file keeps other size changes and writes out
+	// until the new part is filled, or removed again. Other writes share the
+	// lock: a fill, or its undoing, must not overwrite or drop their data.
+	const bool append = (fatCookie->fMode & O_APPEND) != 0;
+	ReadLocker sharedSizeLocker;
+	WriteLocker sizeLocker;
+	if (append)
+		sizeLocker.SetTo(bsdNode->v_size_lock.haikuRW, false);
+	else
+		sharedSizeLocker.SetTo(bsdNode->v_size_lock.haikuRW, false);
+
 	WriteLocker locker(bsdNode->v_vnlock->haikuRW);
+	if (!append && (pos >= static_cast<off_t>(fatNode->de_FileSize)
+			|| *length > fatNode->de_FileSize - static_cast<u_long>(pos))) {
+		locker.Unlock();
+		sharedSizeLocker.Unlock();
+		sizeLocker.SetTo(bsdNode->v_size_lock.haikuRW, false);
+		locker.Lock();
+	}
 
 	FUNCTION_START("%" B_PRIuSIZE " bytes at %" B_PRIdOFF " from buffer at %p (vnode id %" B_PRIu64
 		")\n", *length, pos, buffer, fatNode->de_inode);
@@ -2618,7 +2659,7 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 
 	switch (bsdNode->v_type) {
 		case VREG:
-			if ((fatCookie->fMode & O_APPEND) != 0)
+			if (append)
 				pos = fatNode->de_FileSize;
 			break;
 		case VDIR:
@@ -2694,6 +2735,8 @@ dosfs_write(fs_volume* volume, fs_vnode* vnode, void* cookie, off_t pos, const v
 			_dosfs_undo_grow(bsdNode, origSize, grownSize);
 		RETURN_ERROR(status);
 	}
+	sizeLocker.Unlock();
+	sharedSizeLocker.Unlock();
 
 	if ((bsdVolume->mnt_flag & MNT_SYNCHRONOUS) != 0) {
 		status = _dosfs_fsync(bsdNode);
@@ -2896,6 +2939,7 @@ dosfs_mkdir(fs_volume* volume, fs_vnode* parent, const char* name, int perms)
 		remove_from_vcache(bsdVolume, inode);
 		free(bsdNode->v_data);
 		rw_lock_destroy(&bsdNode->v_vnlock->haikuRW);
+		rw_lock_destroy(&bsdNode->v_size_lock.haikuRW);
 		free(bsdNode);
 		fatParent->de_fndoffset = createdOffset;
 		if (removede(fatParent, &newEntry) == 0)

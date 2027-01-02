@@ -111,6 +111,7 @@ struct vnode {
 	ino_t v_parent; /* v inode of parent directory */
 	void* v_cache; /* v file cache for VREG nodes, otherwise NULL */
 	void* v_file_map; /* v file map for VREG nodes, otherwise NULL */
+	struct lock v_size_lock; /* u serializes size changes; before v_vnlock */
 	bool v_resizing; /* v disable IO (see comment in dosfs_wstat) */
 	bool v_sync; /* v use synchronous IO */
 };
