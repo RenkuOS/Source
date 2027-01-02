@@ -546,7 +546,8 @@ Painter::StrokeLine(BPoint a, BPoint b)
 
 	if (a == b) {
 		// special case dots
-		if (fPenSize == 1.0 && !fSubpixelPrecise && fIdentityTransform) {
+		if (fPenSize == 1.0 && !fSubpixelPrecise && fIdentityTransform
+			&& fMaskedUnpackedScanline == NULL) {
 			if (fClippingRegion->Contains(a)) {
 				int dotX = (int)a.x;
 				int dotY = (int)a.y;
