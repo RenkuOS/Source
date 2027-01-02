@@ -130,6 +130,152 @@ blend_color_vspan_empty(int x, int y, unsigned len,
 	printf("blend_color_vspan_empty()\n");
 }
 
+
+/*!	Draws on a buffer whose alpha counts, as in a layer. The smooth edges must not
+	become opaque there, or they would be mixed with the black of a transparent
+	pixel. As everywhere, the alpha of the high and low color is ignored.
+	\a Mode knows what color to draw at a pixel, if any.
+*/
+template<class Mode>
+struct TransparentTarget {
+	typedef PixelFormat::color_type color_type;
+	typedef PixelFormat::agg_buffer agg_buffer;
+
+	static void
+	Blend(uint8* p, const rgb_color& color, uint8 cover)
+	{
+		cover = Mode::Cover(cover);
+		if (cover == 255) {
+			ASSIGN_OVER(p, color.red, color.green, color.blue);
+		} else if (cover != 0) {
+			BLEND_COMPOSITE(p, color.red, color.green, color.blue, cover);
+		}
+	}
+
+	static void
+	blend_pixel(int x, int y, const color_type& c, uint8 cover,
+		agg_buffer* buffer, const PatternHandler* pattern)
+	{
+		rgb_color color;
+		if (Mode::GetColor(pattern, pattern->IsHighColor(x, y), color))
+			Blend(buffer->row_ptr(y) + (x << 2), color, cover);
+	}
+
+	static void
+	blend_hline(int x, int y, unsigned len, const color_type& c, uint8 cover,
+		agg_buffer* buffer, const PatternHandler* pattern)
+	{
+		for (; len > 0; len--)
+			blend_pixel(x++, y, c, cover, buffer, pattern);
+	}
+
+	static void
+	blend_solid_hspan(int x, int y, unsigned len, const color_type& c,
+		const uint8* covers, agg_buffer* buffer, const PatternHandler* pattern)
+	{
+		for (; len > 0; len--)
+			blend_pixel(x++, y, c, *covers++, buffer, pattern);
+	}
+
+	static void
+	blend_solid_hspan_subpix(int x, int y, unsigned len, const color_type& c,
+		const uint8* covers, agg_buffer* buffer, const PatternHandler* pattern)
+	{
+		// as in AggCompOpAdapter: alpha has no subpixels
+		for (; len > 0; len -= 3, covers += 3) {
+			blend_pixel(x++, y, c, (covers[0] + covers[1] + covers[2] + 2) / 3,
+				buffer, pattern);
+		}
+	}
+
+	static void
+	blend_solid_vspan(int x, int y, unsigned len, const color_type& c,
+		const uint8* covers, agg_buffer* buffer, const PatternHandler* pattern)
+	{
+		for (; len > 0; len--)
+			blend_pixel(x, y++, c, *covers++, buffer, pattern);
+	}
+
+	static void
+	blend_color_hspan(int x, int y, unsigned len, const color_type* colors,
+		const uint8* covers, uint8 cover, agg_buffer* buffer,
+		const PatternHandler* pattern)
+	{
+		uint8* p = buffer->row_ptr(y) + (x << 2);
+		for (; len > 0; len--, colors++, p += 4) {
+			rgb_color color = make_color(colors->r, colors->g, colors->b);
+			if (Mode::GetSpanColor(pattern, colors->a, color))
+				Blend(p, color, covers != NULL ? *covers : cover);
+			if (covers != NULL)
+				covers++;
+		}
+	}
+};
+
+
+struct CopyMode {
+	static uint8 Cover(uint8 cover) { return cover; }
+
+	static bool
+	GetColor(const PatternHandler* pattern, bool high, rgb_color& color)
+	{
+		color = high ? pattern->HighColor() : pattern->LowColor();
+		return true;
+	}
+
+	static bool
+	GetSpanColor(const PatternHandler* pattern, uint8 alpha, rgb_color& color)
+	{
+		return true;
+	}
+};
+
+
+struct OverMode : CopyMode {
+	static bool
+	GetColor(const PatternHandler* pattern, bool high, rgb_color& color)
+	{
+		color = pattern->HighColor();
+		return high;
+	}
+
+	static bool
+	GetSpanColor(const PatternHandler* pattern, uint8 alpha, rgb_color& color)
+	{
+		return alpha != 0;
+	}
+};
+
+
+struct EraseMode : CopyMode {
+	static bool
+	GetColor(const PatternHandler* pattern, bool high, rgb_color& color)
+	{
+		color = pattern->LowColor();
+		return high;
+	}
+
+	static bool
+	GetSpanColor(const PatternHandler* pattern, uint8 alpha, rgb_color& color)
+	{
+		color = pattern->LowColor();
+		return alpha != 0;
+	}
+};
+
+
+//!	The average with what is below is the same as half of the opacity.
+struct BlendMode : CopyMode {
+	static uint8 Cover(uint8 cover) { return (cover + 1) / 2; }
+
+	static bool
+	GetSpanColor(const PatternHandler* pattern, uint8 alpha, rgb_color& color)
+	{
+		return alpha != 0;
+	}
+};
+
+
 // #pragma mark -
 
 // constructor
@@ -137,6 +283,7 @@ PixelFormat::PixelFormat(agg::rendering_buffer& rb,
 						 const PatternHandler* handler)
 	: fBuffer(&rb),
 	  fPatternHandler(handler),
+	  fTransparentTarget(false),
 
 	  fBlendPixel(blend_pixel_empty),
 	  fBlendHLine(blend_hline_empty),
@@ -159,6 +306,33 @@ void
 PixelFormat::SetDrawingMode(drawing_mode mode, source_alpha alphaSrcMode,
 							alpha_function alphaFncMode)
 {
+	if (fTransparentTarget) {
+		// The result of the other modes depends on what is below the layer, which
+		// can't be expressed by a color and its alpha.
+		switch (mode) {
+			case B_OP_COPY:
+				// The edges of other patterns are mixed with the low color.
+				if (!fPatternHandler->IsSolid())
+					break;
+				SetAggCompOpAdapter<TransparentTarget<CopyMode> >();
+				return;
+			case B_OP_OVER:
+				SetAggCompOpAdapter<TransparentTarget<OverMode> >();
+				return;
+			case B_OP_ERASE:
+				SetAggCompOpAdapter<TransparentTarget<EraseMode> >();
+				return;
+			case B_OP_BLEND:
+				SetAggCompOpAdapter<TransparentTarget<BlendMode> >();
+				return;
+			default:
+				break;
+		}
+		// B_ALPHA_OVERLAY makes every pixel opaque.
+		if (alphaFncMode == B_ALPHA_OVERLAY)
+			alphaFncMode = B_ALPHA_COMPOSITE;
+	}
+
 	switch (mode) {
 		// These drawing modes discard source pixels
 		// which have the current low color.

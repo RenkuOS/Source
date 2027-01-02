@@ -35,6 +35,7 @@ private:
 			bool				_IsWholePixel(IntPoint& offset,
 									BRect& destination);
 
+			bool				_HasAlpha() const;
 			void				_ConvertColorSpace(ObjectDeleter<BBitmap>&
 									convertedBitmapDeleter);
 

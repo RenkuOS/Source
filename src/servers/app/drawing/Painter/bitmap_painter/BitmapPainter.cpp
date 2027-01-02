@@ -80,11 +80,15 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 	if (!success)
 		return;
 
+	// In a layer, alpha counts: nothing may be mixed with transparent pixels as
+	// if they were black.
+	const bool layer = fPainter->fInternal.fPixelFormat.IsTransparentTarget();
+
 	if ((fOptions & B_TILE_BITMAP) == 0) {
 		// optimized version for no scale in CMAP8 or RGB32 OP_OVER
 		if (!_HasScale() && !_HasAffineTransform() && !_HasAlphaMask()) {
 			if (fColorSpace == B_CMAP8) {
-				if (fPainter->fDrawingMode == B_OP_COPY) {
+				if (fPainter->fDrawingMode == B_OP_COPY && !layer) {
 					DrawBitmapNoScale<CMap8Copy> drawNoScale;
 					drawNoScale.Draw(fPainter->fInternal, fBitmap, 1, fOffset,
 						fDestinationRect);
@@ -96,7 +100,7 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 						fDestinationRect);
 					return;
 				}
-			} else if (fColorSpace == B_RGB32) {
+			} else if (fColorSpace == B_RGB32 && !layer) {
 				if (fPainter->fDrawingMode == B_OP_OVER) {
 					DrawBitmapNoScale<Bgr32Over> drawNoScale;
 					drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
@@ -157,18 +161,30 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 				|| (fPainter->fDrawingMode == B_OP_ALPHA
 					 && fPainter->fAlphaSrcMode == B_PIXEL_ALPHA
 					 && fPainter->fAlphaFncMode == B_ALPHA_OVERLAY)) {
-				DrawBitmapNoScale<Bgr32Alpha> drawNoScale;
-				drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
-					fDestinationRect);
+				if (layer) {
+					DrawBitmapNoScale<Bgr32AlphaComposite> drawNoScale;
+					drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
+						fDestinationRect);
+				} else {
+					DrawBitmapNoScale<Bgr32Alpha> drawNoScale;
+					drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
+						fDestinationRect);
+				}
 				return;
 			}
 		}
 
 		if (!_HasScale() && !_HasAffineTransform() && _HasAlphaMask()) {
 			if (fPainter->fDrawingMode == B_OP_COPY) {
-				DrawBitmapNoScale<Bgr32CopyMasked> drawNoScale;
-				drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
-					fDestinationRect);
+				if (layer && !_HasAlpha()) {
+					DrawBitmapNoScale<Bgr32AlphaCompositeMasked> drawNoScale;
+					drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
+						fDestinationRect);
+				} else {
+					DrawBitmapNoScale<Bgr32CopyMasked> drawNoScale;
+					drawNoScale.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
+						fDestinationRect);
+				}
 				return;
 			}
 		}
@@ -183,6 +199,12 @@ Painter::BitmapPainter::Draw(const BRect& sourceRect,
 			} else {
 				DrawBitmapNearestNeighborCopy::Draw(fPainter, fPainter->fInternal,
 					fBitmap, fOffset, fScaleX, fScaleY, fDestinationRect);
+			}
+			if (layer && (fOptions & B_FILTER_BITMAP_BILINEAR) != 0) {
+				// The bilinear versions don't write the alpha.
+				DrawBitmapNoScale<SetOpaque> setOpaque;
+				setOpaque.Draw(fPainter->fInternal, fBitmap, 4, fOffset,
+					fDestinationRect);
 			}
 			return;
 		}
@@ -327,6 +349,13 @@ Painter::BitmapPainter::_HasAlphaMask()
 }
 
 
+bool
+Painter::BitmapPainter::_HasAlpha() const
+{
+	return fColorSpace == B_RGBA32 || fColorSpace == B_RGBA15;
+}
+
+
 void
 Painter::BitmapPainter::_ConvertColorSpace(
 	ObjectDeleter<BBitmap>& convertedBitmapDeleter)
@@ -334,7 +363,11 @@ Painter::BitmapPainter::_ConvertColorSpace(
 	if (fColorSpace == B_RGBA32)
 		return;
 
-	if (fColorSpace == B_RGB32
+	// B_OP_COPY also copies the alpha, which only matters in a layer.
+	const bool setAlpha = fPainter->fDrawingMode == B_OP_COPY && !_HasAlpha()
+		&& fPainter->fInternal.fPixelFormat.IsTransparentTarget();
+
+	if (fColorSpace == B_RGB32 && !setAlpha
 		&& (fPainter->fDrawingMode == B_OP_COPY
 #if 1
 // Enabling this would make the behavior compatible to BeOS, which
@@ -392,6 +425,12 @@ Painter::BitmapPainter::_ConvertColorSpace(
 
 		default:
 			break;
+	}
+
+	if (setAlpha) {
+		uint32* bits = (uint32*)conversionBitmap->Bits();
+		for (int32 i = conversionBitmap->BitsLength() / 4; i > 0; i--)
+			*bits++ |= 0xff000000;
 	}
 
 	fBitmap.attach((uint8*)conversionBitmap->Bits(),

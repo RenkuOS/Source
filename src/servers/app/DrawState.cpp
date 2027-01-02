@@ -399,7 +399,64 @@ DrawState*
 DrawState::Squash() const
 {
 	DrawState* const squashedState = new(nothrow) DrawState(*this);
-	return squashedState->PushState();
+	if (squashedState != NULL && fPreviousState.IsSet()) {
+		// The origin, scale and transform are relative to those of the previous
+		// state, and might be set again.
+		squashedState->fPreviousState.SetTo(
+			new(nothrow) DrawState(*fPreviousState.Get()));
+	}
+	return squashedState;
+}
+
+
+/*!	Returns a copy of this state with its clipping and all earlier states, or
+	\c NULL if there is not enough memory.
+*/
+DrawState*
+DrawState::CloneStack() const
+{
+	ObjectDeleter<DrawState> clone(new(nothrow) DrawState(*this));
+	DrawState* copy = clone.Get();
+	const DrawState* state = this;
+	while (copy != NULL) {
+		copy->_CopyClipping(*state);
+
+		state = state->PreviousState();
+		if (state == NULL)
+			return clone.Detach();
+
+		copy->fPreviousState.SetTo(new(nothrow) DrawState(*state));
+		copy = copy->PreviousState();
+	}
+	return NULL;
+}
+
+
+/*!	Takes over what a view only records, but doesn't apply to its own state:
+	the pattern and the clipping. \a played is the state after playing that.
+	It has the same number of earlier states, as pushing and popping is done to
+	both. Returns whether there is or was a clipping region.
+*/
+bool
+DrawState::TakeOverPlayed(const DrawState* played)
+{
+	bool hasClipping = false;
+	for (DrawState* state = this; state != NULL && played != NULL;
+			state = state->PreviousState(), played = played->PreviousState()) {
+		hasClipping |= state->HasAdditionalClipping()
+			|| played->HasAdditionalClipping();
+		state->fPattern = played->fPattern;
+		state->_CopyClipping(*played);
+	}
+	return hasClipping;
+}
+
+
+void
+DrawState::_CopyClipping(const DrawState& other)
+{
+	SetClippingRegion(other.fClippingRegion.Get());
+	SetAlphaMask(other.GetAlphaMask());
 }
 
 
@@ -734,6 +791,9 @@ DrawState::SetFont(const ServerFont& font, uint32 flags)
 		// rotation
 		if ((flags & B_FONT_ROTATION) != 0)
 			fFont.SetRotation(font.Rotation());
+		// false bold width
+		if ((flags & B_FONT_FALSE_BOLD_WIDTH) != 0)
+			fFont.SetFalseBoldWidth(font.FalseBoldWidth());
 		// spacing
 		if ((flags & B_FONT_SPACING) != 0)
 			fFont.SetSpacing(font.Spacing());

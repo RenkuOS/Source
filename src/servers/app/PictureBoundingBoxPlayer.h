@@ -22,6 +22,7 @@ public:
 	static	void				Play(ServerPicture* picture,
 									const DrawState* drawState,
 									BRect* outBoundingBox);
+	static	void				Play(ServerPicture* picture, State* state);
 };
 
 

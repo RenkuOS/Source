@@ -234,10 +234,8 @@ Canvas::ScreenToPenTransform() const GCC_2_NRV(transform)
 
 
 void
-Canvas::BlendLayer(Layer* layerPtr)
+Canvas::BlendLayer(Layer* layer)
 {
-	BReference<Layer> layer(layerPtr, true);
-
 	BReference <UtilityBitmap> layerBitmap(layer->RenderToBitmap(this), true);
 	if (layerBitmap == NULL)
 		return;
@@ -293,17 +291,25 @@ OffscreenCanvas::~OffscreenCanvas()
 void
 OffscreenCanvas::ResyncDrawState()
 {
-	fDrawingEngine->SetDrawState(fDrawState.Get());
+	// Transforms are relative to the origin, as in a view.
+	BPoint origin(0, 0);
+	PenToScreenTransform().Apply(&origin);
+	fDrawingEngine->SetDrawState(fDrawState.Get(), (int32)origin.x,
+		(int32)origin.y);
 }
 
 
 void
 OffscreenCanvas::UpdateCurrentDrawingRegion()
 {
-	if (fDrawState->HasClipping()) {
-		fDrawState->GetCombinedClippingRegion(&fCurrentDrawingRegion);
-		fDrawingEngine->ConstrainClippingRegion(&fCurrentDrawingRegion);
-	}
+	// The Painter relies on this region to stay within the bitmap.
+	fCurrentDrawingRegion.Set((clipping_rect)fBounds);
+
+	BRegion clipping;
+	if (fDrawState->GetCombinedClippingRegion(&clipping))
+		fCurrentDrawingRegion.IntersectWith(&clipping);
+
+	fDrawingEngine->ConstrainClippingRegion(&fCurrentDrawingRegion);
 }
 
 

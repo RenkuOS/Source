@@ -101,6 +101,13 @@ class PixelFormat {
 											   source_alpha alphaSrcMode,
 											   alpha_function alphaFncMode);
 
+			// Whether the alpha in the buffer counts. It is meaningless in most
+			// other buffers. Takes effect with the next SetDrawingMode().
+			void				SetTransparentTarget(bool transparent)
+									{ fTransparentTarget = transparent; }
+			bool				IsTransparentTarget() const
+									{ return fTransparentTarget; }
+
 			// AGG "pixel format" interface
 	inline	unsigned			width() const
 									{ return fBuffer->width(); }
@@ -167,6 +174,7 @@ class PixelFormat {
  private:
 	agg::rendering_buffer*		fBuffer;
 	const PatternHandler*		fPatternHandler;
+	bool						fTransparentTarget;
 
 	blend_pixel_f				fBlendPixel;
 	blend_line					fBlendHLine;
