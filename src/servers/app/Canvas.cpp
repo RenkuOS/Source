@@ -15,6 +15,7 @@
 
 #include "Canvas.h"
 
+#include <math.h>
 #include <new>
 
 #include <Region.h>
@@ -293,7 +294,11 @@ OffscreenCanvas::~OffscreenCanvas()
 void
 OffscreenCanvas::ResyncDrawState()
 {
-	fDrawingEngine->SetDrawState(fDrawState.Get());
+	// Transforms are relative to the origin, as in a view.
+	BPoint origin(0, 0);
+	PenToScreenTransform().Apply(&origin);
+	fDrawingEngine->SetDrawState(fDrawState.Get(), floorf(origin.x),
+		floorf(origin.y));
 }
 
 
