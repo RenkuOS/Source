@@ -10,6 +10,10 @@
 #include "ATAPrivate.h"
 
 
+// how long to wait for the interrupt of a command that is already finished
+static const bigtime_t kFinishedInterruptTimeout = 100 * 1000;
+
+
 ATAChannel::ATAChannel(device_node *node)
 	:
 	fNode(node),
@@ -541,14 +545,52 @@ status_t
 ATAChannel::WaitForInterrupt(bigtime_t timeout)
 {
 	TRACE_FUNCTION("timeout: %lld\n", timeout);
-	status_t result = fInterruptConditionEntry.Wait(B_RELATIVE_TIMEOUT,
-		timeout);
+
+	bigtime_t endTime = system_time() + timeout;
+	bool failed;
+	status_t result;
+
+	while (true) {
+		// The device may have finished the command before the DMA transfer was
+		// started, if it rejected the command or had nothing to transfer. Its
+		// interrupt was ignored then, and there won't be another one.
+		_FlushAndWait(1);
+		uint8 status = AltStatus();
+		bool finished
+			= (status & (ATA_STATUS_BUSY | ATA_STATUS_DATA_REQUEST)) == 0;
+		failed = finished
+			&& (status & (ATA_STATUS_ERROR | ATA_STATUS_DEVICE_FAULT)) != 0;
+
+		bigtime_t waitTime = endTime - system_time();
+		if (failed)
+			waitTime = 0;
+		else if (finished) {
+			// The interrupt of a good transfer also tells that the controller
+			// has written all data, so give it some time to arrive.
+			waitTime = min_c(waitTime, kFinishedInterruptTimeout);
+		}
+
+		result = fInterruptConditionEntry.Wait(B_RELATIVE_TIMEOUT, waitTime);
+		if (result == B_OK || failed || system_time() >= endTime)
+			break;
+
+		if ((AltStatus() & (ATA_STATUS_BUSY | ATA_STATUS_DATA_REQUEST)) == 0)
+			break;
+
+		// The device is working on the command after all
+		InterruptsSpinLocker locker(fInterruptLock);
+		fInterruptCondition.Add(&fInterruptConditionEntry);
+	}
 
 	InterruptsSpinLocker locker(fInterruptLock);
 	fExpectsInterrupt = false;
 	locker.Unlock();
 
-	if (result != B_OK) {
+	if (failed) {
+		// FinishRequest() gets the error from the device registers
+		TRACE("command already failed\n");
+		result = B_OK;
+	} else if (result != B_OK) {
 		TRACE_ERROR("timeout waiting for interrupt\n");
 		result = RecoverLostInterrupt();
 	}
