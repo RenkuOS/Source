@@ -110,6 +110,7 @@ struct decoder {
 	port				input;
 	port				output;
 	uint32				inputSize;
+	vchiq_bulk_buffer*	dummy;
 
 	mutex				lock;
 	ConditionVariable	condition;
@@ -130,6 +131,8 @@ struct decoder {
 	uint32				readyCount;
 	bool				formatChanged;
 	mmal_event_format_changed newFormat;
+	bool				ending;
+		// the end of the stream was sent
 	bool				ended;
 };
 
@@ -293,11 +296,12 @@ decoder_hook(void* cookie, uint32 event, const void* data, size_t size)
 
 
 /*!	Sends \a message, whose contents are \a size bytes, and replaces it with
-	the firmware's answer of at least \a replySize bytes.
+	the firmware's answer of at least \a replySize bytes. With \a dummy, a
+	bulk transfer keeps it behind the data sent before.
 */
 static status_t
 request(decoder* device, mmal_message& message, uint32 type, size_t size,
-	size_t replySize = sizeof(uint32))
+	size_t replySize = sizeof(uint32), bool dummy = false)
 {
 	message.header.magic = MMAL_MAGIC;
 	message.header.type = type;
@@ -312,6 +316,10 @@ request(decoder* device, mmal_message& message, uint32 type, size_t size,
 
 	status_t status = sVchiq->queue_message(device->service, &message,
 		sizeof(mmal_header) + size);
+	if (status == B_OK && dummy) {
+		status = sVchiq->queue_bulk(device->service, device->dummy,
+			MMAL_DUMMY_SIZE, false);
+	}
 
 	locker.Lock();
 	bigtime_t deadline = system_time() + kReplyTimeout;
@@ -618,6 +626,8 @@ close_decoder(decoder* device)
 		if (device->outputs[i].bulk != NULL)
 			sVchiq->delete_bulk_buffer(device->outputs[i].bulk);
 	}
+	if (device->dummy != NULL)
+		sVchiq->delete_bulk_buffer(device->dummy);
 
 	if (lost) {
 		ERROR("the firmware did not free the decoder: it counts as in use"
@@ -701,7 +711,10 @@ configure_input(decoder* device, uint32 width, uint32 height)
 		if (status == B_OK)
 			device->inputs[i].data = (uint8*)data;
 	}
-
+	if (status == B_OK) {
+		status = sVchiq->create_bulk_buffer(MMAL_DUMMY_SIZE, &device->dummy,
+			&data);
+	}
 	return status;
 }
 
@@ -747,6 +760,7 @@ init_decoder(decoder* device)
 	memset(&device->control, 0, sizeof(port));
 	memset(&device->input, 0, sizeof(port));
 	memset(&device->output, 0, sizeof(port));
+	device->dummy = NULL;
 	device->status = B_OK;
 	device->answering = false;
 	device->requestContext = 0;
@@ -755,6 +769,7 @@ init_decoder(decoder* device)
 	device->outputSize = 0;
 	device->readyCount = 0;
 	device->formatChanged = false;
+	device->ending = false;
 	device->ended = false;
 }
 
@@ -790,6 +805,216 @@ set_up(decoder* device, bcm2711_h264_setup& setup)
 	setup.input_size = device->inputSize;
 	device->isSetUp = true;
 	return B_OK;
+}
+
+
+//	#pragma mark - decoding
+
+
+/*!	One round of waiting for the firmware, with the lock held: sets the
+	output up again if it announced other pictures and those before are
+	fetched, and waits for a change otherwise.
+*/
+static status_t
+wait_for_change(decoder* device, MutexLocker& locker, bigtime_t deadline)
+{
+	bool receiving = false;
+	for (uint32 i = 0; i < kOutputBuffers; i++)
+		receiving |= device->outputs[i].state == OUTPUT_RECEIVING;
+
+	if (device->formatChanged && device->readyCount == 0 && !receiving) {
+		locker.Unlock();
+		status_t status = configure_output(device);
+		locker.Lock();
+		if (status != B_OK)
+			fail(device, "cannot set up the output", status);
+		return device->status;
+	}
+
+	return device->condition.Wait(&device->lock,
+		B_CAN_INTERRUPT | B_ABSOLUTE_TIMEOUT, deadline);
+}
+
+
+static status_t
+send_input(decoder* device, const bcm2711_h264_input& input)
+{
+	bool end = (input.flags & BCM2711_H264_END_OF_STREAM) != 0;
+	if (end ? input.size != 0
+			: input.size == 0 || input.size > device->inputSize
+				|| !is_user_address_range(input.data, input.size)) {
+		return B_BAD_VALUE;
+	}
+
+	bigtime_t deadline = system_time() + input.timeout;
+	MutexLocker locker(device->lock);
+	uint32 index;
+	while (true) {
+		if (device->status != B_OK)
+			return device->status;
+		if (device->ending)
+			return B_NOT_ALLOWED;
+
+		for (index = 0; index < kInputBuffers; index++) {
+			if (!device->inputs[index].decoding
+				&& !device->inputs[index].sending) {
+				break;
+			}
+		}
+		if (index < kInputBuffers)
+			break;
+		if (device->readyCount > 0)
+			return B_WOULD_BLOCK;
+
+		status_t status = wait_for_change(device, locker, deadline);
+		if (status != B_OK)
+			return status;
+	}
+	locker.Unlock();
+
+	// free, and only we send: nobody else touches it
+	input_buffer& buffer = device->inputs[index];
+	uint32 transferSize = MMAL_DUMMY_SIZE;
+	if (!end) {
+		if (user_memcpy(buffer.data, input.data, input.size) != B_OK)
+			return B_BAD_ADDRESS;
+		// the firmware cancels transfers of other sizes
+		transferSize = ROUNDUP(input.size, 4);
+		memset(buffer.data + input.size, 0, transferSize - input.size);
+	}
+
+	mmal_message message;
+	init_buffer_message(device, message,
+		end ? MMAL_MSG_BUFFER_FROM_HOST_EMPTY : MMAL_MSG_BUFFER_FROM_HOST,
+		device->input, MMAL_CONTEXT_INPUT | index);
+	message.buffer.length = input.size;
+	message.buffer.pts = end ? MMAL_TIME_UNKNOWN : input.time;
+	if (end)
+		message.buffer.flags |= MMAL_BUFFER_FLAG_EOS;
+	if ((input.flags & BCM2711_H264_UNIT_START) != 0)
+		message.buffer.flags |= MMAL_BUFFER_FLAG_FRAME_START;
+	if ((input.flags & BCM2711_H264_UNIT_END) != 0)
+		message.buffer.flags |= MMAL_BUFFER_FLAG_FRAME_END;
+
+	locker.Lock();
+	buffer.decoding = true;
+	buffer.sending = true;
+	device->ending = end;
+	locker.Unlock();
+
+	status_t status = sVchiq->queue_message(device->service, &message,
+		sizeof(mmal_header) + sizeof(mmal_buffer));
+	if (status == B_OK) {
+		status = sVchiq->queue_bulk(device->service, buffer.bulk, transferSize,
+			false);
+	}
+	if (status != B_OK) {
+		locker.Lock();
+		fail(device, "cannot send the stream", status);
+	}
+	return status;
+}
+
+
+static status_t
+get_frame(decoder* device, bcm2711_h264_frame& frame)
+{
+	bigtime_t deadline = system_time() + frame.timeout;
+	MutexLocker locker(device->lock);
+	while (device->readyCount == 0) {
+		if (device->status != B_OK)
+			return device->status;
+		if (device->ended)
+			return B_LAST_BUFFER_ERROR;
+
+		bool working = device->ending || device->formatChanged;
+		for (uint32 i = 0; i < kInputBuffers; i++)
+			working |= device->inputs[i].decoding;
+		for (uint32 i = 0; i < kOutputBuffers; i++)
+			working |= device->outputs[i].state == OUTPUT_RECEIVING;
+		if (!working)
+			return B_WOULD_BLOCK;
+
+		status_t status = wait_for_change(device, locker, deadline);
+		if (status != B_OK)
+			return status;
+	}
+	// ready: the hook leaves it alone
+	output_buffer& output = device->outputs[device->ready[0]];
+	locker.Unlock();
+
+	// what comes later has another format only after a configure_output(),
+	// which waits for this picture to be fetched
+	const mmal_video_format& video = device->output.info.video;
+	uint32 size = frame.size;
+	frame.size = video.width * video.height / 2 * 3;
+	frame.stride = video.width;
+	frame.slice_height = video.height;
+	frame.x = video.crop_x;
+	frame.y = video.crop_y;
+	frame.width = video.crop_width;
+	frame.height = video.crop_height;
+	frame.time = output.time;
+	if (size < frame.size)
+		return B_BUFFER_OVERFLOW;
+	if (!is_user_address_range(frame.data, frame.size)
+		|| user_memcpy(frame.data, output.data, frame.size) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+
+	locker.Lock();
+	device->ended |= output.endOfStream;
+	output.state = OUTPUT_OURS;
+	device->readyCount--;
+	memmove(&device->ready[0], &device->ready[1],
+		device->readyCount * sizeof(device->ready[0]));
+	locker.Unlock();
+
+	// An error here ends the decoder, but this picture is fine.
+	send_outputs(device);
+	return B_OK;
+}
+
+
+static status_t
+flush(decoder* device)
+{
+	// The input first, behind all the data sent before. Its transfers have
+	// to be done, or there is no room for another one.
+	bigtime_t deadline = system_time() + kReturnTimeout;
+	MutexLocker locker(device->lock);
+	for (uint32 i = 0; i < kInputBuffers; i++) {
+		while (device->status == B_OK && device->inputs[i].sending) {
+			if (device->condition.Wait(&device->lock, B_ABSOLUTE_TIMEOUT,
+					deadline) != B_OK) {
+				fail(device, "the firmware does not take the stream");
+			}
+		}
+	}
+	if (device->status != B_OK)
+		return device->status;
+	locker.Unlock();
+
+	mmal_message message;
+	init_buffer_message(device, message, MMAL_MSG_PORT_FLUSH, device->input, 0);
+	status_t status = request(device, message, MMAL_MSG_PORT_FLUSH,
+		sizeof(mmal_buffer), sizeof(uint32), true);
+	if (status == B_OK)
+		status = port_action(device, device->output, MMAL_PORT_ACTION_FLUSH);
+	if (status == B_OK)
+		status = take_buffers_back(device, true);
+	if (status == B_OK) {
+		locker.Lock();
+		device->ending = false;
+		device->ended = false;
+		locker.Unlock();
+		status = send_outputs(device);
+	}
+	if (status != B_OK) {
+		locker.Lock();
+		fail(device, "cannot flush", status);
+	}
+	return status;
 }
 
 
@@ -841,6 +1066,39 @@ h264_free(void* cookie)
 
 
 static status_t
+use_decoder(decoder* device, uint32 op, void* buffer)
+{
+	if (op == BCM2711_H264_FLUSH)
+		return flush(device);
+
+	if (op == BCM2711_H264_SEND) {
+		bcm2711_h264_input input;
+		if (!is_user_address_range(buffer, sizeof(input))
+			|| user_memcpy(&input, buffer, sizeof(input)) != B_OK) {
+			return B_BAD_ADDRESS;
+		}
+		if (input.timeout < 0 || input.timeout > BCM2711_H264_MAX_TIMEOUT)
+			return B_BAD_VALUE;
+		return send_input(device, input);
+	}
+
+	bcm2711_h264_frame frame;
+	if (!is_user_address_range(buffer, sizeof(frame))
+		|| user_memcpy(&frame, buffer, sizeof(frame)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+	if (frame.timeout < 0 || frame.timeout > BCM2711_H264_MAX_TIMEOUT)
+		return B_BAD_VALUE;
+	status_t status = get_frame(device, frame);
+	if ((status == B_OK || status == B_BUFFER_OVERFLOW)
+		&& user_memcpy(buffer, &frame, sizeof(frame)) != B_OK) {
+		return B_BAD_ADDRESS;
+	}
+	return status;
+}
+
+
+static status_t
 h264_control(void* cookie, uint32 op, void* buffer, size_t length)
 {
 	decoder* device = (decoder*)cookie;
@@ -857,7 +1115,12 @@ h264_control(void* cookie, uint32 op, void* buffer, size_t length)
 			? user_memcpy(buffer, &setup, sizeof(setup)) : status;
 	}
 
-	return B_DEV_INVALID_IOCTL;
+	if (op < BCM2711_H264_SEND || op > BCM2711_H264_FLUSH)
+		return B_DEV_INVALID_IOCTL;
+	if (!device->isSetUp)
+		return B_NO_INIT;
+
+	return use_decoder(device, op, buffer);
 }
 
 
