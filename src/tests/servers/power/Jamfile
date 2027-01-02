@@ -7,3 +7,7 @@ UseHeaders [ FDirName $(HAIKU_TOP) src servers power ] ;
 SimpleTest BatteryAlertPolicyTest :
 	BatteryAlertPolicyTest.cpp
 ;
+
+SimpleTest SchedulerPolicyTest :
+	SchedulerPolicyTest.cpp
+;

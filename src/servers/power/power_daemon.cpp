@@ -60,17 +60,22 @@ PowerManagementDaemon::PowerManagementDaemon()
 	else
 		delete powerButtonMonitor;
 
-	PowerMonitor* lidMonitor = new LidMonitor;
-	if (lidMonitor->FDs().size() > 0)
+	LidMonitor* lidMonitor = new LidMonitor;
+	if (lidMonitor->FDs().size() > 0) {
 		fPowerMonitors[fMonitorCount++] = lidMonitor;
-	else
+	} else {
 		delete lidMonitor;
+		lidMonitor = NULL;
+	}
 
-	PowerMonitor* acMonitor = new ACMonitor(fBatteryMonitor);
-	if (acMonitor->FDs().size() > 0)
+	ACMonitor* acMonitor = new ACMonitor(fBatteryMonitor, lidMonitor);
+	if (acMonitor->FDs().size() > 0) {
 		fPowerMonitors[fMonitorCount++] = acMonitor;
-	else
+		if (lidMonitor != NULL)
+			lidMonitor->SetACMonitor(acMonitor);
+	} else {
 		delete acMonitor;
+	}
 
 	fBatteryMonitor->Start();
 

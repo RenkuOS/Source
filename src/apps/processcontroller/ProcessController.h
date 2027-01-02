@@ -49,7 +49,7 @@ class ProcessController : public BView {
 		void			Init();
 		void			_HandleDebugRequest(team_id team, thread_id thread);
 		void			_LoadSettings();
-		void			_SaveSettings();
+		void			_SaveSettings(bool manual);
 
 		const int32		kCPUCount;
 		bool			fTemp;
