@@ -44,6 +44,11 @@ enum BCursorID {
 };
 
 
+namespace BPrivate {
+	struct SharedCursor;
+}
+
+
 class BCursor : BArchivable {
 public:
 								BCursor(const void* cursorData);
@@ -73,17 +78,24 @@ private:
 	virtual	void				_ReservedCursor4();
 
 			void				_FreeCursorData();
+			void				_CreateShared(
+									BPrivate::SharedCursor* shared);
+			int32				_ServerToken() const;
+	static	void				_ReconnectToAppServer();
 
 private:
 	friend class BApplication;
 	friend class BView;
 
 			int32				fServerToken;
-			bool				fNeedToFree;
+				// of a system cursor, or an error code; else see fShared
 
+			bool				_reservedWasNeedToFree;
 			bool				_reservedWasPendingViewCursor;
 				// Probably bogus because of padding.
-			uint32				_reserved[6];
+
+			BPrivate::SharedCursor* fShared;
+			uint32				_reserved[6 - sizeof(void*) / sizeof(uint32)];
 };
 
 #endif	// _CURSOR_H
