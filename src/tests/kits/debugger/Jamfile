@@ -2,11 +2,22 @@
 SubDir HAIKU_TOP src tests kits debugger ;
 
 UsePrivateHeaders shared ;
+UsePrivateHeaders [ FDirName debugger elf ] ;
+UsePrivateHeaders [ FDirName debugger model ] ;
+UsePrivateHeaders [ FDirName debugger types ] ;
 UsePrivateHeaders [ FDirName debugger util ] ;
 UsePrivateSystemHeaders ;
 
+SubDirHdrs [ FDirName $(HAIKU_TOP) src kits debugger elf ] ;
+
 SimpleTest DebuggerWorkerTwoDependenciesTest :
 	WorkerTwoDependenciesTest.cpp
+	:
+	libdebugger.so be [ TargetLibstdc++ ]
+;
+
+SimpleTest DebuggerElfFileSymbolsTest :
+	ElfFileSymbolsTest.cpp
 	:
 	libdebugger.so be [ TargetLibstdc++ ]
 ;
