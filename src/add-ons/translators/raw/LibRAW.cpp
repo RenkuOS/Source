@@ -1,5 +1,6 @@
 /*
  * Copyright 2021, Jérôme Duval, jerome.duval@gmail.com.
+ * Modifications Copyright 2026 Akakor.
  * Distributed under the terms of the MIT License.
  */
 
@@ -10,6 +11,7 @@
 #include <TranslationErrors.h>
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,10 @@
 
 static const uint32 kImageBufferCount = 10;
 static const uint32 kDecodeBufferCount = 2048;
+
+// Large enough for medium format cameras (151 megapixels). LibRaw needs eight
+// bytes per pixel, the bitmap four more.
+static const uint64 kMaxPixels = 160 * 1024 * 1024;
 
 
 #define P1 fRaw->imgdata.idata
@@ -70,7 +76,8 @@ LibRaw_haiku_datastream::LibRaw_haiku_datastream(BPositionIO* stream)
 	iseof = 0;
 	buffer = new StreamBuffer(stream, 2048);
 	fStream = stream;
-	fStream->GetSize(&fSize);
+	if (fStream->GetSize(&fSize) != B_OK || fSize < 0)
+		fSize = 0;
 }
 
 LibRaw_haiku_datastream::~LibRaw_haiku_datastream()
@@ -84,12 +91,15 @@ LibRaw_haiku_datastream::read(void *ptr, size_t sz, size_t nmemb)
 {
 	CALLED();
 	TRACE("read %ld %ld\n", sz, nmemb);
-	size_t to_read = sz * nmemb;
+	if (sz == 0 || nmemb == 0 || nmemb > (size_t)INT_MAX / sz)
+		return 0;
 
-	to_read = buffer->Read(ptr, to_read);
-	if (to_read < B_OK)
-		RETURN("ERROR2", to_read);
-	return int((to_read + sz - 1) / (sz > 0 ? sz : 1));
+	// the number of items, with one that is only partly read, as LibRaw's own
+	// streams count them; none after an error
+	ssize_t bytesRead = buffer->Read(ptr, sz * nmemb);
+	if (bytesRead < 0)
+		RETURN("ERROR2", 0);
+	return int((bytesRead + sz - 1) / sz);
 }
 
 
@@ -98,7 +108,37 @@ LibRaw_haiku_datastream::seek(INT64 o, int whence)
 {
 	CALLED();
 	TRACE("seek %lld %d\n", o, whence);
-	return buffer->Seek(o, whence) < 0;
+
+	// The offsets come from the file, which may be damaged or no RAW file at
+	// all: keep the position within the stream, as LibRaw's own data streams
+	// do.
+	off_t current = buffer->Position();
+	off_t target;
+	switch (whence) {
+		case SEEK_SET:
+			target = o;
+			break;
+		case SEEK_CUR:
+			if (o > 0 && current > fSize - o)
+				target = fSize;
+			else
+				target = current + o;
+			break;
+		case SEEK_END:
+			target = o > 0 ? fSize : fSize + o;
+			break;
+		default:
+			return -1;
+	}
+
+	if (target < 0)
+		target = 0;
+	else if (target > fSize)
+		target = fSize;
+
+	iseof = 0;
+	// relative, so that a seek within the buffered data stays cheap
+	return buffer->Seek(target - current, SEEK_CUR) < 0 ? -1 : 0;
 }
 
 
@@ -129,7 +169,7 @@ LibRaw_haiku_datastream::get_char()
 	ssize_t error;
 	iseof = 0;
 	error = buffer->Read((void*)&value, sizeof(unsigned char));
-	if (error >= 0)
+	if (error == 1)
 		return value;
 	iseof = EOF;
 	return EOF;
@@ -215,8 +255,8 @@ LibRaw_haiku_datastream::make_jas_stream()
 LibRAW::LibRAW(BPositionIO& stream)
 	:
 	fProgressMonitor(NULL),
-	fRaw(new LibRaw()),
-	fDatastream(new LibRaw_haiku_datastream(&stream))
+	fDatastream(new LibRaw_haiku_datastream(&stream)),
+	fRaw(new LibRaw())
 {
 	CALLED();
 }
@@ -224,10 +264,7 @@ LibRAW::LibRAW(BPositionIO& stream)
 
 LibRAW::~LibRAW()
 {
-	delete fRaw;
-	delete fDatastream;
 }
-
 
 
 //	#pragma mark -
@@ -240,10 +277,17 @@ LibRAW::Identify()
 	fDatastream->fStream->Seek(0, SEEK_SET);
 
 	status_t status = B_NO_TRANSLATOR;
-	int ret = fRaw->open_datastream(fDatastream);
+	int ret = fRaw->open_datastream(fDatastream.Get());
 	if (ret != LIBRAW_SUCCESS) {
 		TRACE("LibRAW::Identify() open_datastream returned %s\n",
 			libraw_strerror(ret));
+		return status;
+	}
+
+	// no images: LibRaw knows the camera, but can't decode this file
+	if (P1.raw_count == 0
+		|| (uint64)S.raw_width * S.raw_height > kMaxPixels
+		|| (uint64)S.width * S.height > kMaxPixels) {
 		return status;
 	}
 
@@ -264,24 +308,56 @@ LibRAW::ReadImageAt(uint32 index, uint8*& outputBuffer, size_t& bufferSize)
 	OUT.use_auto_wb = 1;
 	OUT.user_qual = 3;
 
-	if (fRaw->unpack() != LIBRAW_SUCCESS)
+	// LibRaw is content when it can't make sense of the data, as with formats
+	// that are newer than it is, and delivers noise.
+	bool damaged = false;
+	// the offset's type depends on the version of LibRaw
+	fRaw->set_dataerror_handler([](void* data, const char*, auto) {
+		*(bool*)data = true;
+	}, &damaged);
+	int result = fRaw->unpack();
+	fRaw->set_dataerror_handler(NULL, NULL);
+	if (result != LIBRAW_SUCCESS || damaged)
 		return B_BAD_DATA;
 	if (fRaw->dcraw_process() != LIBRAW_SUCCESS)
 		return B_BAD_DATA;
 
-	libraw_processed_image_t* img = fRaw->dcraw_make_mem_image();
-	if (img == NULL)
+	int width;
+	int height;
+	int colors;
+	int bitsPerSample;
+	fRaw->get_mem_image_format(&width, &height, &colors, &bitsPerSample);
+	if (width <= 0 || height <= 0 || (uint64)width * height > kMaxPixels
+		|| (colors != 1 && colors != 3)) {
 		return B_BAD_DATA;
-	bufferSize = img->data_size;
-	outputBuffer = (uint8*)malloc(bufferSize);
-	if (outputBuffer == NULL) {
-		fRaw->dcraw_clear_mem(img);
-		throw (status_t)B_NO_MEMORY;
 	}
 
-	memcpy(outputBuffer, img->data, bufferSize);
+	size_t bytesPerRow = (size_t)width * 4;
+	bufferSize = bytesPerRow * height;
+	outputBuffer = (uint8*)malloc(bufferSize);
+	if (outputBuffer == NULL)
+		throw (status_t)B_NO_MEMORY;
 
-	fRaw->dcraw_clear_mem(img);
+	if (fRaw->copy_mem_image(outputBuffer, bytesPerRow, 1) != LIBRAW_SUCCESS)
+		return B_BAD_DATA;
+
+	// The rows now start with packed gray or BGR pixels: spread them out to
+	// B_RGB32, from the end so that none is overwritten before it is read.
+	for (int y = 0; y < height; y++) {
+		uint8* row = outputBuffer + y * bytesPerRow;
+		for (int x = width - 1; x >= 0; x--) {
+			const uint8* from = row + x * colors;
+			uint8 blue = from[0];
+			uint8 green = from[colors / 2];
+			uint8 red = from[colors - 1];
+			uint8* to = row + x * 4;
+			to[0] = blue;
+			to[1] = green;
+			to[2] = red;
+			to[3] = 255;
+		}
+	}
+
 	return B_OK;
 }
 
@@ -308,10 +384,26 @@ LibRAW::ImageAt(uint32 index, image_data_info& info) const
 	if (index >= fRaw->imgdata.idata.raw_count)
 		return B_BAD_VALUE;
 
+	// what ReadImageAt() delivers, rotated if needed; also known before it
+	int width;
+	int height;
+	if ((fRaw->imgdata.progress_flags & LIBRAW_PROGRESS_LOAD_RAW) != 0) {
+		int colors;
+		int bitsPerSample;
+		fRaw->get_mem_image_format(&width, &height, &colors, &bitsPerSample);
+	} else {
+		// This one knows about the half size before the image is decoded. It
+		// changes the state of LibRaw: call it only once, and don't decode
+		// after it.
+		fRaw->adjust_sizes_info_only();
+		width = S.iwidth;
+		height = S.iheight;
+	}
+
 	info.width = S.width;
 	info.height = S.height;
-	info.output_width = S.flip > 4 ? S.iheight : S.iwidth;
-	info.output_height = S.flip > 4 ? S.iwidth : S.iheight;
+	info.output_width = width;
+	info.output_height = height;
 	info.flip = S.flip;
 	info.bytes = S.raw_pitch;
 	info.is_raw = 1;

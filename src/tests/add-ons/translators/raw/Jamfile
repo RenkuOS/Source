@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators raw ;
+
+# Tests the RAW translator of the running system with small DNG files it makes
+# itself, and with the RAW files given as arguments. The dcraw backend, which is
+# used without LibRaw (x86_gcc2), does not know the files that the test makes.
+if [ FIsBuildFeatureEnabled libraw ] {
+	SimpleTest raw_translator_test :
+		raw_translator_test.cpp
+		: be translation [ TargetLibsupc++ ]
+	;
+}
