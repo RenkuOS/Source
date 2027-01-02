@@ -19,4 +19,5 @@ KernelAddon bcm2711_emmc2 :
 ;
 
 SubInclude HAIKU_TOP src add-ons kernel busses mmc designware ;
+SubInclude HAIKU_TOP src add-ons kernel busses mmc meson_gx_mmc ;
 SubInclude HAIKU_TOP src add-ons kernel busses mmc sunxi_mmc ;
