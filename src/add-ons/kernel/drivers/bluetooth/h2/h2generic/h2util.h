@@ -18,6 +18,10 @@
 #define GET_DEVICE(nbuf) fetch_device(NULL, (nbuf->DEVICEFIELD&0xFF))
 
 
+// the link a queued ACL packet is for (acl_link::id), 0: not known, as when
+// the data comes before the event of the connection
+#define LINKFIELD msg_flags
+
 #define COOKIEFIELD flags
 void* nb_get_whole_buffer(net_buffer* nbuf); 
 void nb_destroy(net_buffer* nbuf);
