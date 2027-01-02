@@ -327,10 +327,89 @@ testCompareKeys()
 }
 
 
+static void
+checkMatch(const char* pattern, const char* string, size_t length,
+	bool expected)
+{
+	// The copy ends with the string, so that AddressSanitizer notices when more
+	// than that is read.
+	char* copy = (char*)malloc(length);
+	memcpy(copy, string, length);
+	bool matched = QueryParser::matchString(pattern, copy, length)
+		== QueryParser::MATCH_OK;
+	free(copy);
+
+	if (matched != expected) {
+		printf("FAIL: pattern \"%s\", string \"%.*s\" (%d bytes): %s\n", pattern,
+			(int)length, string, (int)length,
+			matched ? "matches" : "doesn't match");
+		gTestFailures++;
+	}
+}
+
+
+/*!	Tests that a pattern is only compared with the given length of a string:
+	attribute values don't need to be null-terminated.
+*/
+static void
+testMatchString()
+{
+	static const struct {
+		const char*	pattern;
+		const char*	string;
+		size_t		length;
+		bool		matches;
+	} kTests[] = {
+		{"*foo*", "a foo b", 7, true},
+		{"*foo", "a foo", 5, true},
+		{"*foo", "a foo", 4, false},
+		{"foo*", "foo", 3, true},
+		{"foo*", "foo", 2, false},
+		{"fo?", "foo", 3, true},
+		{"fo?", "foo", 2, false},
+		{"foo", "foobar", 3, true},
+		{"foo", "foobar", 4, false},
+		{"*?", "f", 1, false},
+			// "*" wants a character of its own if a "?" follows
+		{"*?", "fo", 2, true},
+		{"*bar", "foobar", 5, false},
+		{"fo[a-z]", "foo", 3, true},
+		{"fo[a-z]", "foo", 2, false},
+		{"fo[!a-z]", "foo", 3, false},
+		// a null byte still ends the string
+		{"foo", "foo\0bar", 7, true},
+		{"*bar", "foo\0bar", 7, false},
+		{"foo", "foo", 4, true},
+		// UTF-8 characters, also cut off ones
+		{"a?", "a\xc3\xa4", 3, true},
+		{"a?", "a\xc3\xa4", 2, true},
+		{"a?", "a\xe2\x82\xac", 3, false},
+		{"a[\xc3\xa4]", "a\xc3\xa4", 3, true},
+		{"a[\xc3\xa4]", "a\xc3\xa4", 2, false},
+		{"a?", "a\xf0", 2, true},
+		// nothing at all
+		{"*", "", 0, true},
+		{"?", "", 0, false},
+		{"*?", "", 0, false},
+		{"[a]", "", 0, false}
+	};
+
+	int failures = gTestFailures;
+	for (size_t i = 0; i < sizeof(kTests) / sizeof(kTests[0]); i++) {
+		checkMatch(kTests[i].pattern, kTests[i].string, kTests[i].length,
+			kTests[i].matches);
+	}
+
+	if (gTestFailures == failures)
+		printf("matchString tests passed\n");
+}
+
+
 int
 main(int argc, char* argv[])
 {
 	testCompareKeys();
+	testMatchString();
 
 	for (int i = 1; i < argc; i++) {
 		Query* query;

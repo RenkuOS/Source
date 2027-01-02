@@ -5,8 +5,9 @@
 # Damages the small_data section of inodes, and checks on the build host with
 # bfs_shell that BFS refuses to mount a volume whose root directory has an item
 # that ends beyond the inode, and that checkfs restores a file name that is not
-# terminated. Without AddressSanitizer, reading beyond the inode may go
-# unnoticed in the latter case.
+# terminated. It also checks that the byte after the data of the last item may be
+# missing, as BeOS leaves it out if the item fills the inode. Without
+# AddressSanitizer, accesses beyond the inode may go unnoticed.
 #
 # usage: small_data_test.sh <bfs_shell> [<directory>]
 # It works in, and then removes, a new directory in <directory> (default:
@@ -103,6 +104,89 @@ size=$((BS - ITEM - 13))
 	head -c $((size + 2)) /dev/zero | tr '\000' A
 } | poke $((victim + ITEM)) || die "dd"
 repaired "name up to the end of the inode"
+
+# the same, but without room for a null byte
+restore
+size=$((size + 1))
+{
+	printf 'RTSC\001\000'
+	printf "\\$(printf %03o $((size % 256)))\\$(printf %03o $((size / 256)))"
+	printf '\023\000\000'
+	head -c $((size + 1)) /dev/zero | tr '\000' A
+} | poke $((victim + ITEM)) || die "dd"
+repaired "name that fills the inode"
+
+# An item takes 11 bytes, its name, and its data. The inode is full if the last
+# one ends without the null byte after its data.
+ROOM=$((BS - ITEM))
+item() { # item <name> <data size> [<data>]: the data is filled with "x"
+	printf 'RTSC'
+	printf "\\$(printf %03o ${#1})\\000"
+	printf "\\$(printf %03o $(($2 % 256)))\\$(printf %03o $(($2 / 256)))"
+	printf '%s\000\000\000%s' "$1" "${3-}"
+	left=$(($2 - $(printf %s "${3-}" | wc -c)))
+	[ $left -le 0 ] || head -c $left /dev/zero | tr '\000' x
+}
+null() { printf '\000'; }
+NAME=$(printf '\023')
+fill() { # fill: replaces the items of the directory with stdin
+	{ cat; head -c $ROOM /dev/zero; } | head -c $ROOM \
+		| poke $((victim + ITEM)) || die "dd"
+}
+renamed() { # renamed <what> <length>: renames it to a name of that length
+	new=$(head -c "$2" /dev/zero | tr '\000' n)
+	shell "mv /myfs/victim /myfs/$new" "ls /myfs" "checkfs -c"
+	check "$1: can be renamed" has " $new\$"
+	check "$1: has no errors after that" \
+		hasnot "could not be opened|don't match|differ"
+}
+
+last=$((ROOM - 19 - 12))
+restore
+{ item "$NAME" 6 victim; null; item a $last; } | fill || exit 1
+shell "checkfs" "ls /myfs" "listattr /myfs/victim"
+check "attribute that fills the inode is accepted" \
+	hasnot "could not be opened|don't match"
+check "attribute that fills the inode survives checkfs" has " $last +\"?a"
+# A query with a pattern must not read on after the last byte of the inode. The
+# second query must always find the file, so that a failure is noticed.
+found() { # found <pattern> <count>: 2 if it matches the attribute, 1 if not
+	shell "query name==\"victim\"&&a==\"$1\"" 'query name=="victim"'
+	matches=$(grep -c '/victim$' "$W/out")
+	hasnot 'Error:|AddressSanitizer' && [ "$matches" = "$2" ]
+}
+for pattern in 'x*x' 'x*x?'; do
+	check "attribute that fills the inode is found by $pattern" \
+		found "$pattern" 2
+done
+for pattern in '*[!x]' '*[!x]*'; do
+	check "nothing behind an attribute that fills the inode matches $pattern" \
+		found "$pattern" 1
+done
+renamed "attribute that fills the inode" 7
+
+restore
+{ item "$NAME" 6 victim; null; item a $((last + 1)); } | fill || exit 1
+shell "checkfs -c"
+check "attribute that ends beyond the inode is refused" \
+	has "could not be opened"
+
+# The new name takes just as much as is freed by moving out one attribute, or
+# one byte less or more.
+for length in 160 161 162; do
+	restore
+	{
+		item "$NAME" 6 victim; null
+		for name in aaaa bbbb cccc dddd; do item $name 139; null; done
+		item eeee $((ROOM - 19 - 4 * 155 - 15))
+	} | fill || exit 1
+	renamed "full inode, and a name of $length bytes" $length
+done
+
+# the name itself fills the inode
+restore
+{ item a $last; null; item "$NAME" 6 victim; } | fill || exit 1
+repaired "right name that fills the inode"
 
 echo "== result: $fails failure(s)"
 exit $((fails != 0))
