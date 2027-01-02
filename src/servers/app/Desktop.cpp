@@ -4755,8 +4755,12 @@ Desktop::_ScreenChanged(Screen* screen)
 
 	// update our cached screen region
 	fScreenRegion.Set(screen->Frame());
-	gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation(),
-		screen->HWInterface()->InternalPanelOn());
+	if (fTargetScreen == NULL) {
+		// The input_server's devices belong to the local screen; a remote
+		// desktop gets its input from the client.
+		gInputManager->UpdateScreenBounds(screen->Frame(), screen->Rotation(),
+			screen->HWInterface()->InternalPanelOn());
+	}
 
 	BRegion background;
 	_RebuildClippingForAllWindows(background);
