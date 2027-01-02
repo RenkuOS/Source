@@ -2,6 +2,9 @@ SubDir HAIKU_TOP src add-ons accelerants ;
 
 SubInclude HAIKU_TOP src add-ons accelerants 3dfx ;
 SubInclude HAIKU_TOP src add-ons accelerants ati ;
+if $(TARGET_ARCH) = arm64 {
+	SubInclude HAIKU_TOP src add-ons accelerants bcm2711_display ;
+}
 SubInclude HAIKU_TOP src add-ons accelerants common ;
 SubInclude HAIKU_TOP src add-ons accelerants et6x00 ;
 SubInclude HAIKU_TOP src add-ons accelerants framebuffer ;
