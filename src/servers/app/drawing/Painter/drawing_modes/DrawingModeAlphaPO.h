@@ -52,7 +52,7 @@ blend_hline_alpha_po(int x, int y, unsigned len,
 		rgb_color color = pattern->ColorAt(x, y);
 		uint16 alpha = color.alpha * cover;
 		if (alpha) {
-			if (alpha == 255) {
+			if (alpha == 255 * 255) {
 				ASSIGN_ALPHA_PO(p, color.red, color.green, color.blue);
 			} else {
 				BLEND_ALPHA_PO(p, color.red, color.green, color.blue, alpha);
