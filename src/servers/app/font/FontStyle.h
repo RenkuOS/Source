@@ -127,7 +127,8 @@ class FontStyle : public BReferenceable {
 		uint16			PreservedFace(uint16) const;
 
 		const char*		Path() const;
-		void			UpdatePath(const node_ref& parentNodeRef);
+		void			UpdatePath(const node_ref& parentNodeRef,
+							const char* leaf = NULL);
 
 		void			GetHeight(float size, font_height &height) const;
 		font_direction	Direction() const
