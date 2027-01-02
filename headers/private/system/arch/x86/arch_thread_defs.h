@@ -24,6 +24,18 @@
 	// buffer: struct thread_debug_registers, the calling thread's own
 	// hardware breakpoints. One that is hit raises SIGTRAP, and the signal
 	// context then holds DR6.
+#define THREAD_SET_TSC_TRAP			8
+	// buffer: uint32, 1 makes RDTSC and RDTSCP of the calling thread fault
+	// in userland (a general protection fault, trap 13, with the instruction
+	// pointer at the instruction), 0 lets them run again. exec() resets it,
+	// fork() keeps it, a new thread starts without it. libroot's
+	// system_time() reads the TSC, so the thread must not call it (nor
+	// anything that does) while this is set.
+#define THREAD_SET_CPUID_FAULTING	9
+	// buffer: uint32, 1 makes CPUID of the calling thread fault in userland
+	// in the same way, 0 lets it run again; B_NOT_SUPPORTED if the CPU
+	// cannot. Inherited and reset like THREAD_SET_TSC_TRAP. libroot's
+	// get_cpuid() executes CPUID, so the same holds for it.
 
 // The local descriptor table of a team has this many entries.
 #define THREAD_LDT_ENTRY_COUNT	8192

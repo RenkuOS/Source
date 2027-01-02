@@ -35,6 +35,8 @@ bool x86_64_is_user_ip(uint64 cs, uint64 ip);
 void x86_64_sanitize_user_fpu_state(void* state);
 void x86_save_tls_context(Thread* thread);
 void x86_64_reset_user_segments(Thread* thread);
+void x86_64_set_user_cpu_traps(Thread* thread);
+void x86_64_init_cpuid_faulting(int cpu);
 
 // override empty macros
 #undef arch_team_delete_team_struct

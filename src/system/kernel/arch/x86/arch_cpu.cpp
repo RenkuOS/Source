@@ -1766,6 +1766,8 @@ arch_cpu_init_percpu(kernel_args* args, int cpu)
 		x86_write_msr(IA32_MSR_TSC_AUX, cpu);
 	}
 
+	x86_64_init_cpuid_faulting(cpu);
+
 	// make LFENCE a dispatch serializing instruction on AMD 64bit
 	if (cpuEnt->arch.vendor == VENDOR_AMD) {
 		uint32 family = cpuEnt->arch.family + cpuEnt->arch.extended_family;
