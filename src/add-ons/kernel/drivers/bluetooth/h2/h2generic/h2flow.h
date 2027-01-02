@@ -22,13 +22,21 @@ bool	acl_flow_take(bt_usb_dev* bdev, net_buffer* nbuf);
 			// false: no room in the controller, keep it queued
 bool	acl_flow_held(bt_usb_dev* bdev, net_buffer* nbuf);
 			// its link is being secured: it waits, the others may go
+bool	acl_flow_no_room(bt_usb_dev* bdev, uint16 handle, bool* _none);
+			// no room for the packets of this link; _none: for no other link
+			// either
+bool	acl_flow_lost(bt_usb_dev* bdev, net_buffer* nbuf, uint16 handle);
+			// its link went away since it was queued: it is to be dropped
 bool	acl_flow_overtakes(bt_usb_dev* bdev, net_buffer* nbuf, int32* _left);
 			// L2CAP signaling, that may pass the held data of its link; _left
 			// follows how much of the held packet is still to come
 bool	acl_flow_drops(bt_usb_dev* bdev, net_buffer* nbuf, bool full);
-			// an L2CAP packet is dropped or queued as a whole
+			// an L2CAP packet is dropped or queued as a whole; one to queue
+			// is marked with its link, for acl_flow_lost()
 void	acl_flow_give_back(bt_usb_dev* bdev, net_buffer* nbuf);
 			// taken, but not sent after all
+size_t	acl_flow_shown(bt_usb_dev* bdev, const uint8* packet, size_t length);
+			// how much of an ACL packet the diagnostics may print
 void	acl_flow_transfer_done(bt_usb_dev* bdev);
 			// the ACL transfer in flight is over: the next one may go
 
