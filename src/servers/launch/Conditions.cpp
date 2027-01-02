@@ -16,6 +16,9 @@
 #include <Path.h>
 #include <StringList.h>
 
+#include <strings.h>
+#include <syscalls.h>
+
 #include "NetworkWatcher.h"
 #include "Utility.h"
 
@@ -71,10 +74,16 @@ public:
 
 class SafeModeCondition : public Condition {
 public:
+								SafeModeCondition();
+								SafeModeCondition(const BMessage& args);
+
 	virtual	bool				Test(ConditionContext& context) const;
 	virtual	bool				IsConstant(ConditionContext& context) const;
 
 	virtual	BString				ToString() const;
+
+private:
+			BString				fOption;
 };
 
 
@@ -141,7 +150,7 @@ create_condition(const char* name, const BMessage& args)
 		return new NotCondition(args);
 
 	if (strcmp(name, "safemode") == 0)
-		return new SafeModeCondition();
+		return new SafeModeCondition(args);
 	if (strcmp(name, "read_only") == 0)
 		return new ReadOnlyCondition(args);
 	if (strcmp(name, "file_exists") == 0)
@@ -372,10 +381,35 @@ NotCondition::ToString() const
 // #pragma mark - safemode
 
 
+SafeModeCondition::SafeModeCondition()
+{
+}
+
+
+SafeModeCondition::SafeModeCondition(const BMessage& args)
+	:
+	fOption(args.GetString("args"))
+{
+}
+
+
 bool
 SafeModeCondition::Test(ConditionContext& context) const
 {
-	return context.IsSafeMode();
+	if (fOption.IsEmpty())
+		return context.IsSafeMode();
+
+	char buffer[32];
+	size_t size = sizeof(buffer);
+	status_t status = _kern_get_safemode_option(fOption.String(), buffer,
+		&size);
+	if (status != B_OK)
+		return false;
+
+	return !strncasecmp(buffer, "true", size)
+		|| !strncasecmp(buffer, "yes", size)
+		|| !strncasecmp(buffer, "on", size)
+		|| !strncasecmp(buffer, "enabled", size);
 }
 
 
@@ -389,7 +423,12 @@ SafeModeCondition::IsConstant(ConditionContext& context) const
 BString
 SafeModeCondition::ToString() const
 {
-	return "safemode";
+	if (fOption.IsEmpty())
+		return "safemode";
+
+	BString string = "safemode ";
+	string << fOption;
+	return string;
 }
 
 
