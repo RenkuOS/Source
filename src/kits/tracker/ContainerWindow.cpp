@@ -419,6 +419,7 @@ BContainerWindow::BContainerWindow(LockingList<BWindow>* list, uint32 openFlags,
 	fAttrMenu(NULL),
 	fWindowMenu(NULL),
 	fFileMenu(NULL),
+	fGoMenu(NULL),
 	fArrangeByItem(NULL),
 	fSelectionWindow(NULL),
 	fTaskLoop(NULL),
@@ -736,6 +737,11 @@ BContainerWindow::RepopulateMenus()
 		if (fAttrMenu != NULL) {
 			fMenuBar->RemoveItem(fAttrMenu);
 			delete fAttrMenu;
+		}
+
+		if (fGoMenu != NULL) {
+			fMenuBar->RemoveItem(fGoMenu);
+			delete fGoMenu;
 		}
 
 		if (ShouldAddMenus()) {
@@ -1738,6 +1744,18 @@ BContainerWindow::AddMenus()
 	fWindowMenu = new TLiveWindowMenu(B_TRANSLATE("Window"), this);
 	fMenuBar->AddItem(fWindowMenu, 1);
 	AddWindowMenu(fWindowMenu);
+
+	fGoMenu = new BMenu(B_TRANSLATE("Go"));
+	BMenuItem* connectItem = new BMenuItem(
+		B_TRANSLATE("Connect to server" B_UTF8_ELLIPSIS),
+		new BMessage(kConnectToServer));
+	connectItem->SetTarget(be_app);
+	fGoMenu->AddItem(connectItem);
+	// pinned right after the Window menu rather than appended: the bar
+	// can already hold add-on menus when this runs again from
+	// RepopulateMenus(), and an appended Go menu would land behind them
+	// -- with the add-on rebuild then deleting it as a supposed add-on
+	fMenuBar->AddItem(fGoMenu, 2);
 
 	// create Attributes menu, add it later
 	fAttrMenu = new BMenu(B_TRANSLATE("Attributes"));
@@ -2784,7 +2802,9 @@ BContainerWindow::RebuildAddOnMenus(BMenuBar* parent)
 	if (parent == NULL || !ShouldHaveAddOnMenus())
 		return;
 
-	int32 addOnsIndex = (PoseView()->ViewMode() == kListMode) ? 3 : 2;
+	// the permanent menus come first: File, Window, the Attributes menu
+	// in list mode, and Go -- the add-on menus live only behind those
+	int32 addOnsIndex = (PoseView()->ViewMode() == kListMode) ? 4 : 3;
 	if (parent->CountItems() >= addOnsIndex) {
 		BMenuItem* addOnsItem;
 		while ((addOnsItem = parent->ItemAt(addOnsIndex)) != NULL) {
