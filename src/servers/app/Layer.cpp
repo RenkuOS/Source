@@ -17,11 +17,12 @@
 class LayerCanvas : public Canvas {
 public:
 	LayerCanvas(DrawingEngine* drawingEngine, DrawState* drawState,
-		BRect bitmapBounds)
+		BRect bitmapBounds, IntRect visibleBounds)
 		:
 		Canvas(),
 		fDrawingEngine(drawingEngine),
-		fBitmapBounds(bitmapBounds)
+		fBitmapBounds(bitmapBounds),
+		fVisibleBounds(visibleBounds)
 	{
 		fDrawState.SetTo(drawState);
 	}
@@ -61,7 +62,7 @@ public:
 
 	virtual	IntRect Bounds() const
 	{
-		return fBitmapBounds;
+		return fVisibleBounds;
 	}
 
 protected:
@@ -77,6 +78,8 @@ private:
 	DrawingEngine*	fDrawingEngine;
 	BRegion			fCurrentDrawingRegion;
 	BRect			fBitmapBounds;
+	IntRect			fVisibleBounds;
+						// the part that shows in the underlying canvas
 };
 
 
@@ -136,13 +139,14 @@ Layer::RenderToBitmap(Canvas* canvas)
 		// Painter), to prevent this origin from being further transformed by
 		// e.g. scaling.
 
-	LayerCanvas layerCanvas(layerEngine.Get(), canvas->DetachDrawState(), boundingBox);
+	const IntRect visibleBounds = canvas->Bounds() & IntRect(boundingBox);
+	LayerCanvas layerCanvas(layerEngine.Get(), canvas->DetachDrawState(), boundingBox,
+		visibleBounds);
 
-	AlphaMask* const mask = layerCanvas.GetAlphaMask();
-	IntPoint oldOffset;
+	const BReference<AlphaMask> mask(layerCanvas.GetAlphaMask());
 	if (mask != NULL) {
 		// Move alpha mask to bitmap origin
-		oldOffset = mask->SetCanvasGeometry(IntPoint(0, 0), boundingBox);
+		mask->SetCanvasGeometry(IntPoint(0, 0), visibleBounds);
 	}
 
 	layerCanvas.CurrentState()->SetDrawingMode(B_OP_ALPHA);
@@ -159,15 +163,16 @@ Layer::RenderToBitmap(Canvas* canvas)
 		layerEngine->UnlockParallelAccess();
 	}
 
-	if (mask != NULL) {
-		// Move alpha mask back to its old position
-		// Note: this needs to be adapted if setting alpha masks is
-		// implemented as BPicture command (the mask now might be a different
-		// one than before).
-		layerCanvas.CurrentState()->CombinedTransform().Apply(oldOffset);
-		mask->SetCanvasGeometry(oldOffset, boundingBox);
-		layerCanvas.ResyncDrawState();
-	}
+	// Move the alpha mask back to the underlying canvas, and make it good for
+	// all of that again. The picture might have set another one, which stays
+	// in effect; the old one is still used by earlier states then.
+	BPoint origin(0, 0);
+	canvas->LocalToScreenTransform().Apply(&origin);
+	if (mask != NULL)
+		mask->SetCanvasGeometry(origin, canvas->Bounds());
+	AlphaMask* const newMask = layerCanvas.GetAlphaMask();
+	if (newMask != NULL && newMask != mask.Get())
+		newMask->SetCanvasGeometry(origin, canvas->Bounds());
 
 	canvas->SetDrawState(layerCanvas.DetachDrawState());
 		// Update state in canvas (the top-of-stack state could be a different

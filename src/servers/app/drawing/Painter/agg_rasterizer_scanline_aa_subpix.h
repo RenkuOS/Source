@@ -123,9 +123,9 @@ namespace agg
 		}
 		
 		//--------------------------------------------------------------------
-		int min_x() const { return m_outline.min_x() / 3; }
+		int min_x() const { return pixel_of(m_outline.min_x()); }
 		int min_y() const { return m_outline.min_y(); }
-		int max_x() const { return m_outline.max_x() / 3; }
+		int max_x() const { return pixel_of(m_outline.max_x()); }
 		int max_y() const { return m_outline.max_y(); }
 
 		//--------------------------------------------------------------------
@@ -174,6 +174,7 @@ namespace agg
 					unsigned alpha1;
 					unsigned alpha2;
 					unsigned alpha3;
+					const int subpixel = x - pixel_of(x) * 3;
 
 					int last_cover = cover3;
 					cover = cover3;
@@ -187,7 +188,7 @@ namespace agg
 						cover += cur_cell->cover;
 					}
 					
-					if (x % 3 == 0)
+					if (subpixel == 0)
 					{
 						if (cur_cell->x == x + 1)
 						{
@@ -227,7 +228,7 @@ namespace agg
 							cover3 = cover2;
 						}
 					}
-					else if (x % 3 == 1)
+					else if (subpixel == 1)
 					{
 						area2 = area1;
 						area1 = 0;
@@ -252,7 +253,7 @@ namespace agg
 							cover3 = cover2;
 						}
 					}
-					else // if (x % 3 == 2)
+					else // if (subpixel == 2)
 					{
 						area3 = area1;
 						area2 = 0;
@@ -270,7 +271,7 @@ namespace agg
 						<< (poly_subpixel_shift + 1)) - area3) : 0;
 					if(alpha1 || alpha2 || alpha3)
 					{
-						x += 3 - (x % 3);
+						x += 3 - subpixel;
 						if (area1 && !area2 && area3)
 						{
 							alpha2 = calculate_alpha(cover
@@ -311,7 +312,8 @@ namespace agg
 					{
 						alpha1 = calculate_alpha(cover3
 							<< (poly_subpixel_shift + 1));
-						sl.add_span(x / 3, cur_cell->x / 3 - x / 3, alpha1);
+						sl.add_span(pixel_of(x),
+							pixel_of(cur_cell->x) - pixel_of(x), alpha1);
 					}
 				}
 		
@@ -329,6 +331,13 @@ namespace agg
 
 
 	private:
+		//--------------------------------------------------------------------
+		// Rounds down: x is negative in the mask of a view scrolled that way.
+		static int pixel_of(int x)
+		{
+			return (x >= 0 ? x : x - 2) / 3;
+		}
+
 		//--------------------------------------------------------------------
 		// Disable copying
 		rasterizer_scanline_aa_subpix(const rasterizer_scanline_aa_subpix<Clip>&);
@@ -379,7 +388,7 @@ namespace agg
 												double x2, double y2)
 	{
 		reset();
-		m_clipper.clip_box(3 * conv_type::downscale(x1), conv_type::upscale(y1), 
+		m_clipper.clip_box(conv_type::upscale(3 * x1), conv_type::upscale(y1),
 						   conv_type::upscale(3 * x2), conv_type::upscale(y2));
 	}
 
