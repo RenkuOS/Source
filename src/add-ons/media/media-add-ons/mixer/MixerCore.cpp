@@ -803,6 +803,9 @@ MixerCore::_MixThread()
 				bufferIndex);
 		}
 
+		for (int i = 0; MixerInput* input = Input(i); i++)
+			input->ClearPlayedFrames(currentFramePos);
+
 		// make all lists empty
 		for (int i = 0; i < MAX_CHANNEL_TYPES; i++)
 			inputChanInfos[i].MakeEmpty();

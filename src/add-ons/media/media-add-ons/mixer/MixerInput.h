@@ -68,6 +68,7 @@ public:
 									const float** _buffer,
 									uint32* _sampleOffset, int* _type,
 									float* _gain);
+			void				ClearPlayedFrames(int64 framepos);
 
 protected:
 	friend class MixerCore;
