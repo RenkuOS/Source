@@ -53,6 +53,7 @@
 #include "debug_commands.h"
 #include "debug_output_filter.h"
 #include "debug_variables.h"
+#include "kdl_inactivity_timer.h"
 
 
 #if __GNUC__ == 2
@@ -95,6 +96,9 @@ static bool sBlueScreenEnabled = false;
 static bool sDebugScreenEnabled = false;
 static bool sBlueScreenOutput = true;
 static bool sEmergencyKeysEnabled = true;
+static bigtime_t sInactivityRebootTimeout = kDefaultKDLRebootTimeout;
+static bool sSessionInactivityArmed = false;
+static bool sRebootingOnInactivity = false;
 static spinlock sSpinlock = B_SPINLOCK_INITIALIZER;
 static int32 sDebuggerOnCPU = -1;
 
@@ -695,25 +699,60 @@ read_line(char* buffer, int32 maxLength,
 char
 kgetc(void)
 {
+	const bool trackInactivity = debug_debugger_running()
+		&& sSessionInactivityArmed && sInactivityRebootTimeout > 0
+		&& !sRebootingOnInactivity;
+	KdlInactivityTimer inactivityTimer(
+		trackInactivity ? sInactivityRebootTimeout : 0,
+		trackInactivity ? system_time() : 0);
+	int64 lastDisplayedSeconds = -1;
+
 	while (true) {
 		// check serial input
 		int c = arch_debug_serial_try_getchar();
-		if (c >= 0)
-			return (char)c;
 
 		// check blue screen input
-		if (sBlueScreenOutput) {
+		if (c < 0 && sBlueScreenOutput)
 			c = blue_screen_try_getchar();
-			if (c >= 0)
-				return (char)c;
-		}
 
 		// give the kernel debugger modules a chance
-		for (uint32 i = 0; i < kMaxDebuggerModules; i++) {
-			if (sDebuggerModules[i] && sDebuggerModules[i]->debugger_getchar) {
-				int getChar = sDebuggerModules[i]->debugger_getchar();
-				if (getChar >= 0)
-					return (char)getChar;
+		for (uint32 i = 0; c < 0 && i < kMaxDebuggerModules; i++) {
+			if (sDebuggerModules[i] && sDebuggerModules[i]->debugger_getchar)
+				c = sDebuggerModules[i]->debugger_getchar();
+		}
+
+		if (c >= 0) {
+			if (lastDisplayedSeconds >= 0 && sBlueScreenEnabled)
+				blue_screen_draw_countdown(-1);
+			sSessionInactivityArmed = false;
+			return (char)c;
+		}
+
+		if (inactivityTimer.IsEnabled()) {
+			if (inactivityTimer.AdvanceAndCheckExpired(system_time())) {
+				if (lastDisplayedSeconds >= 0 && sBlueScreenEnabled)
+					blue_screen_draw_countdown(-1);
+				sRebootingOnInactivity = true;
+				bool pagingEnabled = blue_screen_paging_enabled();
+				blue_screen_set_paging(false);
+				char message[96];
+				snprintf(message, sizeof(message),
+					"\nNo input for %" B_PRId64 " seconds, rebooting...\n",
+					inactivityTimer.Timeout() / 1000000);
+				kputs_unfiltered(message);
+				arch_cpu_shutdown(true);
+				// If arch_cpu_shutdown() unexpectedly returns, restore paging
+				// state and fall back to waiting for input without repeating
+				// the reboot attempt during this kgetc() wait.
+				blue_screen_set_paging(pagingEnabled);
+				sRebootingOnInactivity = false;
+				inactivityTimer = KdlInactivityTimer(0, 0);
+			} else if (sBlueScreenEnabled) {
+				int64 remaining = inactivityTimer.RemainingSeconds();
+				if (remaining != lastDisplayedSeconds) {
+					blue_screen_draw_countdown(remaining);
+					lastDisplayedSeconds = remaining;
+				}
 			}
 		}
 
@@ -953,6 +992,18 @@ kernel_debugger_loop(const char* messagePrefix, const char* message,
 		// Index of the previous command line, if the command returned
 		// B_KDEBUG_CONT, i.e. asked to be repeatable, -1 otherwise.
 
+	if (!quit && sSessionInactivityArmed && sInactivityRebootTimeout > 0
+		&& !sRebootingOnInactivity) {
+		if (has_debugger_command("kdl_timeout")) {
+			kprintf("Will automatically reboot after %" B_PRId64 " seconds of "
+				"inactivity (use \"kdl_timeout 0\" to disable).\n",
+				sInactivityRebootTimeout / 1000000);
+		} else {
+			kprintf("Will automatically reboot after %" B_PRId64 " seconds of "
+				"inactivity.\n", sInactivityRebootTimeout / 1000000);
+		}
+	}
+
 	while (!quit) {
 		CommandLineEditingHelper editingHelper;
 		kprintf(kKDLPrompt);
@@ -1078,6 +1129,8 @@ exit_kernel_debugger()
 	sDebugOutputFilter = NULL;
 
 	sBlueScreenEnabled = false;
+	sSessionInactivityArmed = false;
+	sRebootingOnInactivity = false;
 	if (sDebugScreenEnabled)
 		blue_screen_enter(true);
 
@@ -1113,8 +1166,13 @@ kernel_debugger_internal(const char* messagePrefix, const char* message,
 
 			previousCPU = sDebuggerOnCPU;
 			sDebuggerOnCPU = cpu;
-		} else
+		} else {
 			enter_kernel_debugger(cpu, previousCPU);
+			if (previousCPU == -1) {
+				sSessionInactivityArmed = sInactivityRebootTimeout > 0
+					&& kdl_is_panic_debugger_entry(messagePrefix);
+			}
+		}
 
 		kernel_debugger_loop(messagePrefix, message, args, cpu);
 
@@ -1234,6 +1292,37 @@ cmd_dump_syslog(int argc, char** argv)
 
 	if (buffer != stackBuffer)
 		debug_free(buffer);
+
+	return 0;
+}
+
+
+static int
+cmd_kdl_timeout(int argc, char** argv)
+{
+	if (argc > 2) {
+		print_debugger_command_usage(argv[0]);
+		return 0;
+	}
+
+	if (argc == 2) {
+		bigtime_t parsed = parse_kdl_reboot_timeout(argv[1], -1);
+		if (parsed < 0) {
+			kprintf("invalid timeout \"%s\"\n", argv[1]);
+			return 0;
+		}
+		sInactivityRebootTimeout = parsed;
+		sSessionInactivityArmed = parsed > 0;
+	}
+
+	if (sInactivityRebootTimeout <= 0)
+		kprintf("KDL inactivity reboot timeout is disabled.\n");
+	else {
+		kprintf("KDL inactivity reboot timeout: %" B_PRId64 " seconds (%s).\n",
+			sInactivityRebootTimeout / 1000000,
+			sSessionInactivityArmed
+				? "active until first key" : "panic only");
+	}
 
 	return 0;
 }
@@ -1754,6 +1843,21 @@ debug_early_boot_message(const char* string)
 }
 
 
+static void
+load_kdl_reboot_timeout(kernel_args* args)
+{
+	char value[64];
+	size_t size = sizeof(value);
+	status_t status = args != NULL
+		? get_safemode_option_early(args, "kdl_reboot_timeout", value, &size)
+		: get_safemode_option("kdl_reboot_timeout", value, &size);
+	if (status == B_OK && size < sizeof(value)) {
+		sInactivityRebootTimeout = parse_kdl_reboot_timeout(value,
+			sInactivityRebootTimeout);
+	}
+}
+
+
 void
 debug_init(kernel_args* args)
 {
@@ -1763,6 +1867,8 @@ debug_init(kernel_args* args)
 
 	debug_paranoia_init();
 	arch_debug_console_init(args);
+
+	load_kdl_reboot_timeout(args);
 
 	if (frame_buffer_console_init(args) == B_OK && blue_screen_init_early() == B_OK)
 		sBlueScreenOutput = true;
@@ -1786,6 +1892,11 @@ debug_init_post_vm(kernel_args* args)
 		"\n"
 		"Executes the commands associated with the panic() that caused "
 			"entering KDL.\n", 0);
+	add_debugger_command_etc("kdl_timeout", &cmd_kdl_timeout,
+		"Get or set KDL inactivity auto-reboot timeout in seconds",
+		"[ <seconds> ]\n"
+		"Prints or sets the KDL inactivity reboot timeout in seconds.\n"
+		"Pass 0 to disable automatic reboot.\n", 0);
 
 	debug_builtin_commands_init();
 	arch_debug_init(args);
@@ -1809,6 +1920,7 @@ debug_init_post_settings(struct kernel_args* args)
 	sBlueScreenOutput = get_safemode_boolean("bluescreen", true);
 	sEmergencyKeysEnabled = get_safemode_boolean("emergency_keys",
 		sEmergencyKeysEnabled);
+	load_kdl_reboot_timeout(NULL);
 	sDebugScreenEnabled = get_safemode_boolean("debug_screen", false);
 
 	if ((sBlueScreenOutput || sDebugScreenEnabled)

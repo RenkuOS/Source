@@ -28,6 +28,11 @@ load_symbols true
 #emergency_keys false
 	# Disables emergency keys (ie. Alt-SysReq+*), enabled by default.
 
+#kdl_reboot_timeout 60
+	# Automatically reboot after this many seconds of inactivity in KDL
+	# after a panic or double fault (stops at the first keypress for the rest
+	# of the session). Defaults to 0 (disabled).
+
 #serial_debug_output false
 	# Disables serial debug output, which is enabled by default
 

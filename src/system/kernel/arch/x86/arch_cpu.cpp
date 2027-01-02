@@ -2074,6 +2074,18 @@ arch_cpu_shutdown(bool rebootSystem)
 	// interrupts are off, and this also runs in the kernel debugger.
 	spin(500000);
 
+	// Try the PCI Reset Control Register (0xCF9) for modern x86 chipsets
+	// and UEFI platforms without an 8042 keyboard controller (and where
+	// acpi_shutdown() cannot run from KDL). Try hard/warm reset (0x06)
+	// first to preserve RAM where supported, then full reset (0x0e).
+	uint8 cf9 = in8(0xcf9) & ~0x0e;
+	out8(cf9 | 0x02, 0xcf9);
+	spin(50);
+	out8(cf9 | 0x06, 0xcf9);
+	spin(500000);
+	out8(cf9 | 0x0e, 0xcf9);
+	spin(500000);
+
 	// if that didn't help, try it this way
 	x86_reboot();
 
