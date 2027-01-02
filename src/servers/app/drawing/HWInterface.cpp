@@ -251,22 +251,16 @@ HWInterface::SetCursor(ServerCursor* cursor)
 ServerCursorReference
 HWInterface::Cursor() const
 {
-	if (!fFloatingOverlaysLock.Lock())
-		return ServerCursorReference(NULL);
-
-	fFloatingOverlaysLock.Unlock();
-	return fCursor;
+	BAutolock locker(fFloatingOverlaysLock);
+	return locker.IsLocked() ? fCursor : ServerCursorReference();
 }
 
 
 ServerCursorReference
 HWInterface::CursorAndDragBitmap() const
 {
-	if (!fFloatingOverlaysLock.Lock())
-		return ServerCursorReference(NULL);
-
-	fFloatingOverlaysLock.Unlock();
-	return fCursorAndDragBitmap;
+	BAutolock locker(fFloatingOverlaysLock);
+	return locker.IsLocked() ? fCursorAndDragBitmap : ServerCursorReference();
 }
 
 
