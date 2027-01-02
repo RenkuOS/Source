@@ -7,12 +7,14 @@
 #include <KFileDiskDevice.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
 #include <devfs.h>
 #include <Drivers.h>
+#include <fs_interface.h>
 #include <KernelExport.h>
 
 #include <KDiskDeviceUtils.h>
@@ -25,7 +27,11 @@ static const char* kFileDevicesDir = "/dev/disk/virtual/files";
 KFileDiskDevice::KFileDiskDevice(partition_id id)
 	:
 	KDiskDevice(id),
-	fFilePath(NULL)
+	fFilePath(NULL),
+	fFile(-1),
+	fFileVolume(-1),
+	fFileNode(-1),
+	fFileWasRemoved(false)
 {
 	SetDeviceFlags(DeviceFlags() | B_DISK_DEVICE_IS_FILE);
 }
@@ -60,6 +66,18 @@ KFileDiskDevice::SetTo(const char* filePath, const char* devicePath)
 	if (!S_ISREG(st.st_mode))
 		return B_BAD_VALUE;
 
+	// Keep the file open, so that its node can't be used for another one.
+	if (fFile >= 0)
+		close(fFile);
+	fFile = open(filePath, O_RDONLY | O_NOTRAVERSE);
+	if (fFile < 0)
+		return errno;
+	if (fstat(fFile, &st) != 0)
+		return errno;
+	fFileVolume = st.st_dev;
+	fFileNode = st.st_ino;
+	fFileWasRemoved = false;
+
 	// create the device, if requested
 	KPath tmpDevicePath;
 	if (devicePath == NULL) {
@@ -82,6 +100,16 @@ KFileDiskDevice::SetTo(const char* filePath, const char* devicePath)
 		error = _RegisterDevice(filePath, devicePath);
 		if (error != B_OK)
 			return error;
+
+		// The devfs has looked up the path again. Make sure that it did not get
+		// another file.
+		error = stat(filePath, &st) == 0 ? B_OK : errno;
+		if (error == B_OK && !IsForFile(st.st_dev, st.st_ino))
+			error = B_ENTRY_NOT_FOUND;
+		if (error != B_OK) {
+			_UnregisterDevice(devicePath);
+			return error;
+		}
 	}
 	error = set_string(fFilePath, filePath);
 	if (error != B_OK)
@@ -113,6 +141,11 @@ KFileDiskDevice::Unset()
 	free(fFilePath);
 	fFilePath = NULL;
 
+	if (fFile >= 0) {
+		close(fFile);
+		fFile = -1;
+	}
+
 	KDiskDevice::Unset();
 }
 
@@ -124,15 +157,42 @@ KFileDiskDevice::FilePath() const
 }
 
 
+/*!	Returns whether the device was made for this node. Unlike the path, that
+	stays true when the file is renamed.
+*/
+bool
+KFileDiskDevice::IsForFile(dev_t volume, ino_t node) const
+{
+	return fFile >= 0 && fFileVolume == volume && fFileNode == node;
+}
+
+
+/*!	Returns whether the file was deleted, or its volume unmounted.
+	Needs neither memory nor disk access.
+*/
+bool
+KFileDiskDevice::IsFileRemoved() const
+{
+	// (only the ID of the volume is used)
+	fs_volume volume = {};
+	volume.id = fFileVolume;
+
+	bool removed;
+	return get_vnode_removed(&volume, fFileNode, &removed) != B_OK || removed;
+}
+
+
 status_t
 KFileDiskDevice::GetMediaStatus(status_t* mediaStatus)
 {
-	// check the file
-	struct stat st;
-	if (stat(fFilePath, &st) == 0 && S_ISREG(st.st_mode))
-		*mediaStatus = B_OK;
-	else
-		*mediaStatus = B_DEV_NO_MEDIA;
+	// Don't look up the path for this: that can fail although the file is still
+	// there, for example when there is no memory, and the volume would be
+	// unmounted by force.
+	// A file system may mark a node as removed first, and take that back when
+	// it can't remove the entry. So it only counts when seen twice in a row.
+	const bool removed = IsFileRemoved();
+	*mediaStatus = removed && fFileWasRemoved ? B_DEV_NO_MEDIA : B_OK;
+	fFileWasRemoved = removed;
 	return B_OK;
 }
 
@@ -142,7 +202,7 @@ KFileDiskDevice::GetGeometry(device_geometry* geometry)
 {
 	// check the file
 	struct stat st;
-	if (stat(fFilePath, &st) != 0 || !S_ISREG(st.st_mode))
+	if (fstat(fFile, &st) != 0 || !S_ISREG(st.st_mode))
 		return B_BAD_VALUE;
 
 	// fill in the geometry

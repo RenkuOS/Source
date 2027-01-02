@@ -15,6 +15,7 @@
 #include <ddm_userland_interface.h>
 
 #include <stdlib.h>
+#include <sys/stat.h>
 
 #include <AutoDeleter.h>
 #include <fs/KPath.h>
@@ -429,14 +430,7 @@ _user_register_file_device(const char *_filename)
 
 	KPath path(filename, KPath::NORMALIZE);
 
-	KDiskDeviceManager *manager = KDiskDeviceManager::Default();
-	if (ManagerLocker locker = manager) {
-		KFileDiskDevice *device = manager->FindFileDevice(path.Path());
-		if (device != NULL)
-			return device->ID();
-		return manager->CreateFileDevice(path.Path());
-	}
-	return B_ERROR;
+	return KDiskDeviceManager::Default()->CreateFileDevice(path.Path());
 }
 
 
@@ -457,6 +451,17 @@ _user_unregister_file_device(partition_id deviceID, const char *_filename)
 	if (error != B_OK)
 		return error;
 
+	// The directory of a deleted image may be gone as well. The path can't be
+	// normalized then, but if it was given in full, it is still the one the
+	// device was registered with. (InitCheck() doesn't tell whether that
+	// worked.) A relative one would be looked up from the kernel's current
+	// directory, not from the caller's.
+	KPath path;
+	error = path.SetTo(filename, KPath::NORMALIZE);
+	if (error == B_OK)
+		return manager->DeleteFileDevice(path.Path());
+	if (filename.value[0] != '/')
+		return error;
 	return manager->DeleteFileDevice(filename);
 }
 
@@ -477,12 +482,20 @@ _user_get_file_disk_device_path(partition_id id, char* buffer,
 	KDiskDevice *device = manager->RegisterDevice(id, true);
 	if (device != NULL) {
 		PartitionRegistrar _(device, true);
-		if (DeviceReadLocker locker = device) {
-			KFileDiskDevice* fileDevice
-				= dynamic_cast<KFileDiskDevice*>(device);
-			if (fileDevice == NULL)
-				return B_BAD_VALUE;
+		KFileDiskDevice* fileDevice = dynamic_cast<KFileDiskDevice*>(device);
+		if (fileDevice == NULL)
+			return B_BAD_VALUE;
 
+		// The file may have been renamed. Don't return its old path if that
+		// belongs to another file now. (The path and the file of a device don't
+		// change, so don't keep it locked while looking up the path.)
+		struct stat st;
+		if (stat(fileDevice->FilePath(), &st) == 0
+			&& !fileDevice->IsForFile(st.st_dev, st.st_ino)) {
+			return B_ENTRY_NOT_FOUND;
+		}
+
+		if (DeviceReadLocker locker = device) {
 			ssize_t copied = user_strlcpy(buffer, fileDevice->FilePath(),
 				bufferSize);
 			if (copied < 0)
