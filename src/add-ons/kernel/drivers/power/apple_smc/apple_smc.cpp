@@ -9,6 +9,7 @@
  * - /dev/misc/kbd_backlight: keyboard backlight control (SMC key "LKSB")
  * - /dev/power/apple_smc_thermal/0: SMC temperature sensors ("T***", sp78)
  * - /dev/power/apple_smc_fans/0: SMC fan speeds and limits ("FNum", "F%d*")
+ * - /dev/power/apple_smc_power/0: SMC power rail sensors ("P***")
  *
  * The LPC I/O port protocol, status flag handshaking, and key formats were
  * checked against Linux's drivers/hwmon/applesmc.c; no code was taken from
@@ -26,6 +27,7 @@
 #include <device_manager.h>
 #include <kernel.h>
 #include <lock.h>
+#include <thread.h>
 #include <util/AutoLock.h>
 
 #include <stdio.h>
@@ -41,11 +43,15 @@ extern "C" {
 #define APPLE_SMC_DEVICE_MODULE_NAME	"drivers/power/apple_smc/device_v1"
 #define APPLE_SMC_THERMAL_MODULE_NAME	"drivers/power/apple_smc/thermal_v1"
 #define APPLE_SMC_FANS_MODULE_NAME		"drivers/power/apple_smc/fans_v1"
+#define APPLE_SMC_POWER_MODULE_NAME		"drivers/power/apple_smc/power_v1"
 #define KBD_BACKLIGHT_PATH				"misc/kbd_backlight"
 #define THERMAL_DEVICE_PATH				"power/apple_smc_thermal/0"
 #define FANS_DEVICE_PATH				"power/apple_smc_fans/0"
+#define POWER_DEVICE_PATH				"power/apple_smc_power/0"
 
 #define SMC_REPORT_BUFFER_SIZE			4096
+#define SMC_POWER_CACHE_DURATION_US		250000
+#define SMC_POWER_MAX_TIMEOUTS			3
 
 #define SMC_ACPI_HID					"APP0001"
 
@@ -104,17 +110,29 @@ typedef struct smc_fan_info {
 } smc_fan_info;
 
 
+typedef struct smc_power_key_info {
+	char			key[5];
+	char			type[4];
+	uint8			length;
+} smc_power_key_info;
+
+
 typedef struct apple_smc_device {
-	device_node*	node;
-	uint32			io_base;
-	uint32			io_length;
-	bool			has_kbd_backlight;
-	uint8			kbd_backlight;
-	uint8			fan_count;
-	smc_fan_info	fans[SMC_MAX_FANS];
-	uint32			temp_sensor_count;
-	char			temp_keys[SMC_MAX_TEMP_SENSORS][5];
-	mutex			lock;
+	device_node*		node;
+	uint32				io_base;
+	uint32				io_length;
+	bool				has_kbd_backlight;
+	uint8				kbd_backlight;
+	uint8				fan_count;
+	smc_fan_info		fans[SMC_MAX_FANS];
+	uint32				temp_sensor_count;
+	char				temp_keys[SMC_MAX_TEMP_SENSORS][5];
+	uint32				power_sensor_count;
+	smc_power_key_info	power_keys[SMC_MAX_POWER_SENSORS];
+	bigtime_t			power_cache_time;
+	size_t				power_cache_length;
+	char*				power_cache;
+	mutex				lock;
 } apple_smc_device;
 
 
@@ -444,12 +462,15 @@ smc_probe_fans_locked(apple_smc_device* device)
 
 
 static void
-smc_probe_temp_sensors_locked(apple_smc_device* device, uint32 keyCount)
+smc_probe_sensors_locked(apple_smc_device* device, uint32 keyCount)
 {
 	uint32 scanLimit = min_c(keyCount, (uint32)SMC_MAX_KEYS_SCAN);
-	for (uint32 i = 0;
-			i < scanLimit && device->temp_sensor_count < SMC_MAX_TEMP_SENSORS;
-			i++) {
+	for (uint32 i = 0; i < scanLimit; i++) {
+		if (device->temp_sensor_count >= SMC_MAX_TEMP_SENSORS
+			&& device->power_sensor_count >= SMC_MAX_POWER_SENSORS) {
+			break;
+		}
+
 		char indexKey[4];
 		indexKey[0] = (char)((i >> 24) & 0xFF);
 		indexKey[1] = (char)((i >> 16) & 0xFF);
@@ -461,8 +482,16 @@ smc_probe_temp_sensors_locked(apple_smc_device* device, uint32 keyCount)
 				sizeof(keyBytes)) != B_OK) {
 			continue;
 		}
-		if (keyBytes[0] != 'T')
+		if (keyBytes[0] != 'T' && keyBytes[0] != 'P')
 			continue;
+		if (keyBytes[0] == 'T'
+			&& device->temp_sensor_count >= SMC_MAX_TEMP_SENSORS) {
+			continue;
+		}
+		if (keyBytes[0] == 'P'
+			&& device->power_sensor_count >= SMC_MAX_POWER_SENSORS) {
+			continue;
+		}
 
 		uint8 keyInfo[6];
 		memset(keyInfo, 0, sizeof(keyInfo));
@@ -471,14 +500,24 @@ smc_probe_temp_sensors_locked(apple_smc_device* device, uint32 keyCount)
 			continue;
 		}
 
-		if (!smc_is_temp_key((const char*)keyBytes, (const char*)&keyInfo[1],
+		if (keyBytes[0] == 'T'
+			&& device->temp_sensor_count < SMC_MAX_TEMP_SENSORS
+			&& smc_is_temp_key((const char*)keyBytes, (const char*)&keyInfo[1],
 				keyInfo[0])) {
-			continue;
+			char* slot = device->temp_keys[device->temp_sensor_count++];
+			memcpy(slot, keyBytes, 4);
+			slot[4] = '\0';
+		} else if (keyBytes[0] == 'P'
+			&& device->power_sensor_count < SMC_MAX_POWER_SENSORS
+			&& smc_is_power_key((const char*)keyBytes, (const char*)&keyInfo[1],
+				keyInfo[0])) {
+			smc_power_key_info* slot
+				= &device->power_keys[device->power_sensor_count++];
+			memcpy(slot->key, keyBytes, 4);
+			slot->key[4] = '\0';
+			memcpy(slot->type, &keyInfo[1], 4);
+			slot->length = keyInfo[0];
 		}
-
-		char* slot = device->temp_keys[device->temp_sensor_count++];
-		memcpy(slot, keyBytes, 4);
-		slot[4] = '\0';
 	}
 }
 
@@ -779,6 +818,137 @@ apple_smc_fans_read(void* cookie, off_t position, void* buffer,
 }
 
 
+static status_t
+apple_smc_power_read(void* cookie, off_t position, void* buffer,
+	size_t* _length)
+{
+	apple_smc_device* device = (apple_smc_device*)cookie;
+	if (position > 0 || *_length == 0) {
+		*_length = 0;
+		return B_OK;
+	}
+	if (!IS_USER_ADDRESS(buffer)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	uint32 count = device->power_sensor_count;
+	if (count == 0) {
+		*_length = 0;
+		return B_OK;
+	}
+
+	char* report = (char*)malloc(SMC_REPORT_BUFFER_SIZE);
+	if (report == NULL) {
+		*_length = 0;
+		return B_NO_MEMORY;
+	}
+	MemoryDeleter reportDeleter(report);
+
+	size_t reportLength = 0;
+	bool usedCache = false;
+	{
+		MutexLocker locker(device->lock);
+		bigtime_t now = system_time();
+		if (device->power_cache != NULL && device->power_cache_time > 0
+			&& now >= device->power_cache_time
+			&& (now - device->power_cache_time) < SMC_POWER_CACHE_DURATION_US) {
+			reportLength = min_c(device->power_cache_length,
+				(size_t)(SMC_REPORT_BUFFER_SIZE - 1));
+			memcpy(report, device->power_cache, reportLength);
+			report[reportLength] = '\0';
+			usedCache = true;
+		}
+	}
+
+	if (!usedCache) {
+		smc_power_reading* readings = (smc_power_reading*)calloc(count,
+			sizeof(smc_power_reading));
+		if (readings == NULL) {
+			*_length = 0;
+			return B_NO_MEMORY;
+		}
+		MemoryDeleter readingsDeleter(readings);
+
+		bool interrupted = false;
+		{
+			MutexLocker locker(device->lock);
+			bigtime_t now = system_time();
+			if (device->power_cache != NULL && device->power_cache_time > 0
+				&& now >= device->power_cache_time
+				&& (now - device->power_cache_time)
+					< SMC_POWER_CACHE_DURATION_US) {
+				reportLength = min_c(device->power_cache_length,
+					(size_t)(SMC_REPORT_BUFFER_SIZE - 1));
+				memcpy(report, device->power_cache, reportLength);
+				report[reportLength] = '\0';
+			} else {
+				uint32 consecutiveTimeouts = 0;
+				for (uint32 i = 0; i < count; i++) {
+					if (thread_is_interrupted(thread_get_current_thread(),
+							B_CAN_INTERRUPT)) {
+						interrupted = true;
+						break;
+					}
+					const smc_power_key_info* info = &device->power_keys[i];
+					memcpy(readings[i].key, info->key, 5);
+					uint8 raw[4] = {};
+					if (info->length == 0 || info->length > sizeof(raw))
+						continue;
+					status_t status = smc_read_key(device, SMC_CMD_READ_KEY,
+						info->key, raw, info->length);
+					if (status != B_OK) {
+						if (status == B_TIMED_OUT
+							&& ++consecutiveTimeouts
+								>= SMC_POWER_MAX_TIMEOUTS) {
+							break;
+						}
+						continue;
+					}
+					consecutiveTimeouts = 0;
+					uint32_t mw = 0;
+					if (smc_decode_power_mw(info->type, raw, info->length,
+							&mw)) {
+						readings[i].milli_watts = mw;
+						readings[i].valid = true;
+					}
+				}
+
+				if (!interrupted) {
+					reportLength = smc_format_power_report(readings, count,
+						report, SMC_REPORT_BUFFER_SIZE);
+
+					if (device->power_cache == NULL) {
+						device->power_cache
+							= (char*)malloc(SMC_REPORT_BUFFER_SIZE);
+					}
+					if (device->power_cache != NULL) {
+						memcpy(device->power_cache, report, reportLength + 1);
+						device->power_cache_length = reportLength;
+						device->power_cache_time = system_time();
+					}
+				}
+			}
+		}
+
+		if (interrupted) {
+			*_length = 0;
+			return B_INTERRUPTED;
+		}
+	}
+
+	size_t toCopy = min_c(reportLength, *_length);
+	if (toCopy > 0 && (!is_user_address_range(buffer, toCopy)
+			|| user_memcpy(buffer, report, toCopy) != B_OK)) {
+		*_length = 0;
+		return B_BAD_ADDRESS;
+	}
+
+	*_length = toCopy;
+	return B_OK;
+}
+
+
 //	#pragma mark - driver module API
 
 
@@ -889,13 +1059,14 @@ apple_smc_init_driver(device_node* node, void** _driverCookie)
 	}
 
 	smc_probe_fans_locked(device);
-	smc_probe_temp_sensors_locked(device, keyCount);
+	smc_probe_sensors_locked(device, keyCount);
 
 	dprintf("apple_smc: SMC at %#" B_PRIx32 ", %" B_PRIu32 " keys%s, "
-		"%u fans, %" B_PRIu32 " temp sensors\n",
+		"%u fans, %" B_PRIu32 " temp sensors, %" B_PRIu32 " power sensors\n",
 		device->io_base, keyCount,
 		device->has_kbd_backlight ? ", keyboard backlight supported" : "",
-		(unsigned)device->fan_count, device->temp_sensor_count);
+		(unsigned)device->fan_count, device->temp_sensor_count,
+		device->power_sensor_count);
 
 	*_driverCookie = device;
 	return B_OK;
@@ -906,6 +1077,7 @@ static void
 apple_smc_uninit_driver(void* driverCookie)
 {
 	apple_smc_device* device = (apple_smc_device*)driverCookie;
+	free(device->power_cache);
 	mutex_destroy(&device->lock);
 	free(device);
 }
@@ -946,6 +1118,17 @@ apple_smc_register_child_devices(void* driverCookie)
 				strerror(fansStatus));
 			if (status == B_OK)
 				status = fansStatus;
+		}
+	}
+
+	if (device->power_sensor_count > 0) {
+		status_t powerStatus = sDeviceManager->publish_device(device->node,
+			POWER_DEVICE_PATH, APPLE_SMC_POWER_MODULE_NAME);
+		if (powerStatus != B_OK) {
+			ERROR("failed to publish %s: %s\n", POWER_DEVICE_PATH,
+				strerror(powerStatus));
+			if (status == B_OK)
+				status = powerStatus;
 		}
 	}
 
@@ -1046,10 +1229,34 @@ struct device_module_info apple_smc_fans_device_module = {
 };
 
 
+struct device_module_info apple_smc_power_device_module = {
+	{
+		APPLE_SMC_POWER_MODULE_NAME,
+		0,
+		NULL
+	},
+
+	apple_smc_init_device,
+	apple_smc_uninit_device,
+	NULL,	// removed
+
+	apple_smc_open,
+	apple_smc_close,
+	apple_smc_free,
+	apple_smc_power_read,
+	apple_smc_readonly_write,
+	NULL,	// io
+	apple_smc_control,
+	NULL,	// select
+	NULL	// deselect
+};
+
+
 module_info* modules[] = {
 	(module_info*)&apple_smc_driver_module,
 	(module_info*)&apple_smc_device_module,
 	(module_info*)&apple_smc_thermal_device_module,
 	(module_info*)&apple_smc_fans_device_module,
+	(module_info*)&apple_smc_power_device_module,
 	NULL
 };

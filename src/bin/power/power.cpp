@@ -38,6 +38,7 @@
 // node per instance, e.g. /dev/power/acpi_battery/0.
 static const char* const kBatteryDirectory = "/dev/power/acpi_battery";
 static const char* const kACDirectory = "/dev/power/acpi_ac";
+static const char* const kSmcPowerDevice = "/dev/power/apple_smc_power/0";
 
 // Every thermal driver publishes its own directory, e.g.
 // /dev/power/acpi_thermal or /dev/power/pch_thermal, with the text interface
@@ -60,6 +61,7 @@ static BString sThermalDrivers[kMaxThermalZones];
 static int sThermalCount = 0;
 static int sACFDs[kMaxACAdapters];
 static int sACCount = 0;
+static int sSmcPowerFD = -1;
 
 static volatile sig_atomic_t sInterrupted = 0;
 
@@ -227,6 +229,7 @@ open_devices()
 		sBatteryCount);
 	open_thermal_devices();
 	open_devices_in(kACDirectory, sACFDs, kMaxACAdapters, sACCount);
+	sSmcPowerFD = open(kSmcPowerDevice, O_RDONLY);
 }
 
 
@@ -239,6 +242,69 @@ close_devices()
 		close(sThermalFDs[index]);
 	for (int index = 0; index < sACCount; index++)
 		close(sACFDs[index]);
+	if (sSmcPowerFD >= 0) {
+		close(sSmcPowerFD);
+		sSmcPowerFD = -1;
+	}
+}
+
+
+static ssize_t
+read_smc_power_report(char* buffer, size_t bufferSize)
+{
+	if (sSmcPowerFD < 0 || buffer == NULL || bufferSize < 2)
+		return -1;
+
+	ssize_t bytesRead = pread(sSmcPowerFD, buffer, bufferSize - 1, 0);
+	if (bytesRead <= 0)
+		return -1;
+
+	buffer[bytesRead] = '\0';
+	return bytesRead;
+}
+
+
+static bool
+read_smc_total_power_mw(double& totalMw)
+{
+	char report[4096];
+	if (read_smc_power_report(report, sizeof(report)) <= 0)
+		return false;
+
+	// Prefer PSTR (System Total), fall back to PB0R/PPBR (Battery)
+	const char* keys[] = { "PSTR", "PB0R", "PPBR" };
+	for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+		const char* line = report;
+		while (*line != '\0') {
+			const char* lineEnd = strchr(line, '\n');
+			if (lineEnd == NULL)
+				lineEnd = line + strlen(line);
+
+			const char* p = line;
+			while (p < lineEnd && (*p == ' ' || *p == '\t'))
+				p++;
+
+			if ((size_t)(lineEnd - p) > 4 && memcmp(p, keys[k], 4) == 0
+				&& (p[4] == ' ' || p[4] == ':')) {
+				const char* colon = (const char*)memchr(p + 4, ':',
+					(size_t)(lineEnd - (p + 4)));
+				if (colon != NULL) {
+					double watts = 0.0;
+					if (sscanf(colon + 1, "%lf", &watts) == 1
+						&& watts >= 0.0) {
+						totalMw = watts * 1000.0;
+						return true;
+					}
+				}
+			}
+
+			if (*lineEnd == '\0')
+				break;
+			line = lineEnd + 1;
+		}
+	}
+
+	return false;
 }
 
 
@@ -635,6 +701,12 @@ print_status()
 		delete[] before;
 	}
 
+	if (sSmcPowerFD >= 0) {
+		char report[4096];
+		if (read_smc_power_report(report, sizeof(report)) > 0)
+			printf("  SMC Power:\n%s", report);
+	}
+
 	int32 mode = get_scheduler_mode();
 	const char* modeName = "unknown";
 	if (mode == SCHEDULER_MODE_LOW_LATENCY)
@@ -657,9 +729,11 @@ print_monitor(int interval, int count, bool csv)
 		return;
 	}
 
+	bool hasSmcPower = sSmcPowerFD >= 0;
+
 	if (csv) {
 		printf("time,ac,battery,percent,rate_mw,thermal_c,idle_percent,"
-			"avg_mhz\n");
+			"avg_mhz%s\n", hasSmcPower ? ",smc_total_mw" : "");
 		fflush(stdout);
 	}
 
@@ -675,6 +749,9 @@ print_monitor(int interval, int count, bool csv)
 		bigtime_t currentTime = 0;
 		if (read_cpus(current, currentCount, currentTime) != B_OK)
 			break;
+
+		double smcTotalMw = 0.0;
+		bool hasSmcTotal = hasSmcPower && read_smc_total_power_mw(smcTotalMw);
 
 		double idleAverage = 0.0;
 		uint32 idleCount = currentCount < cpuCount ? currentCount : cpuCount;
@@ -708,8 +785,14 @@ print_monitor(int interval, int count, bool csv)
 				printf(",");
 				if (hasTemperature)
 					printf("%.1f", temperature);
-				printf(",%.1f,%.0f\n", idleAverage,
+				printf(",%.1f,%.0f", idleAverage,
 					average_frequency(current, currentCount));
+				if (hasSmcPower) {
+					printf(",");
+					if (hasSmcTotal)
+						printf("%.0f", smcTotalMw);
+				}
+				printf("\n");
 				printed = true;
 			}
 			if (!printed) {
@@ -718,8 +801,14 @@ print_monitor(int interval, int count, bool csv)
 				printf("%.1f,%d,,,,", elapsed, online);
 				if (hasTemperature)
 					printf("%.1f", temperature);
-				printf(",%.1f,%.0f\n", idleAverage,
+				printf(",%.1f,%.0f", idleAverage,
 					average_frequency(current, currentCount));
+				if (hasSmcPower) {
+					printf(",");
+					if (hasSmcTotal)
+						printf("%.0f", smcTotalMw);
+				}
+				printf("\n");
 			}
 			fflush(stdout);
 		} else {
@@ -740,6 +829,9 @@ print_monitor(int interval, int count, bool csv)
 					printf("?W");
 				printf(" %s", battery_state_name(battery.info.state));
 			}
+
+			if (hasSmcTotal)
+				printf("  smc=%.2fW", smcTotalMw / 1000.0);
 
 			if (hasTemperature)
 				printf("  %.1fC", temperature);
