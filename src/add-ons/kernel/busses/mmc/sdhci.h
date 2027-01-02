@@ -19,6 +19,9 @@
 #include "mmc.h"
 
 
+struct generic_io_vec;
+
+
 // A single entry of the ADMA2 descriptor table, in the 32-bit address format.
 // See SD Host Controller Simplified Specification, section 1.13.
 struct adma2_descriptor {
@@ -104,17 +107,24 @@ class SdhciBus {
 			status_t			_SendDataCommand(uint8 command,
 									uint32 argument, uint16 transferMode,
 									uint32* _response);
+	static	bool				_FitsDescriptorTable(
+									const generic_io_vec* vecs,
+									uint32 vecCount);
 			status_t			_TransferChunk(uint8 command,
 									uint32 argument, uint32 blockCount,
 									uint32 blockSize, bool isWrite,
 									int dataMode, int stopMode,
 									phys_addr_t physical, uint8* buffer,
-									bigtime_t timeout);
+									bigtime_t timeout,
+									const generic_io_vec* vecs = NULL,
+									uint32 vecCount = 0);
 			status_t			_TransferBlocks(bool isWrite,
 									uint32 argument, uint32 argumentStep,
 									uint32 blockCount, int dataMode,
 									int stopMode, phys_addr_t physical,
-									uint8* buffer, bigtime_t timeout);
+									uint8* buffer, bigtime_t timeout,
+									const generic_io_vec* vecs = NULL,
+									uint32 vecCount = 0);
 			void				_AbortTransfer(const char* reason);
 			void				_LogCardStatus(const char* when,
 									uint32 status);
