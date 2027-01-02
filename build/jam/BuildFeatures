@@ -225,7 +225,15 @@ if $(HAIKU_EXTERNAL_GL_DIR) && ! [ IsPackageAvailable mesa_devel ] {
 
 
 # FFmpeg
-if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! [ IsPackageAvailable ffmpeg6_devel ] {
+# Version 9 where the repositories have it, otherwise version 6.
+local ffmpegPackage ;
+if [ IsPackageAvailable ffmpeg9_devel ] {
+	ffmpegPackage = ffmpeg9 ;
+} else if [ IsPackageAvailable ffmpeg6_devel ] {
+	ffmpegPackage = ffmpeg6 ;
+}
+
+if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! $(ffmpegPackage) {
 	# An FFmpeg built elsewhere for the target (extracted package), when the
 	# repositories have none for it.
 	local ffmpegDir = $(HAIKU_EXTERNAL_FFMPEG_DIR) ;
@@ -239,20 +247,24 @@ if $(HAIKU_EXTERNAL_FFMPEG_DIR) && ! [ IsPackageAvailable ffmpeg6_devel ] {
 	}
 	SetBuildFeatureAttribute ffmpeg : libraries : $(ffmpegLibraries) ;
 	EnableBuildFeatures ffmpeg ;
-} else if [ IsPackageAvailable ffmpeg6_devel ] {
+} else if $(ffmpegPackage) {
 	local ffmpegLibs = libavformat.so libavcodec.so libavfilter.so libswscale.so
 		libavutil.so libswresample.so ;
 
 	ExtractBuildFeatureArchives ffmpeg :
-		file: base ffmpeg6
+		file: base $(ffmpegPackage)
 			runtime: lib
-		file: devel ffmpeg6_devel
+		file: devel $(ffmpegPackage)_devel
 			depends: base
 			libraries: $(developLibDir)/$(ffmpegLibs)
 			headers: $(developHeadersDir)
 		;
 
 	EnableBuildFeatures ffmpeg ;
+	if $(ffmpegPackage) = ffmpeg9 {
+		# selects the package and the library versions to depend on
+		EnableBuildFeatures ffmpeg9 ;
+	}
 
 } else {
 	unavailableBuildFeatures += ffmpeg ;

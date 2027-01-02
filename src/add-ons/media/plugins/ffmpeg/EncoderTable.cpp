@@ -292,12 +292,27 @@ raw_audio_codec_id_for(const media_format& format)
 AVSampleFormat
 encoder_sample_format(const AVCodec* codec, AVSampleFormat input)
 {
-	if (codec == NULL || codec->sample_fmts == NULL)
+	if (codec == NULL)
+		return input;
+
+	const AVSampleFormat* formats = NULL;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+	// AVCodec::sample_fmts is deprecated from FFmpeg 7.1
+	int count = 0;
+	if (avcodec_get_supported_config(NULL, codec,
+			AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, (const void**)&formats,
+			&count) < 0 || count == 0) {
+		formats = NULL;
+	}
+#else
+	formats = codec->sample_fmts;
+#endif
+	if (formats == NULL)
 		return input;
 
 	AVSampleFormat planar = av_get_planar_sample_fmt(input);
 	bool takesPlanar = false;
-	for (const AVSampleFormat* format = codec->sample_fmts;
+	for (const AVSampleFormat* format = formats;
 			*format != AV_SAMPLE_FMT_NONE; format++) {
 		if (*format == input)
 			return input;
@@ -305,5 +320,5 @@ encoder_sample_format(const AVCodec* codec, AVSampleFormat input)
 			takesPlanar = true;
 	}
 
-	return takesPlanar ? planar : codec->sample_fmts[0];
+	return takesPlanar ? planar : formats[0];
 }
