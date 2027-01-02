@@ -142,6 +142,8 @@ public:
 								uint32 flags = B_FONT_ALL);
 		const ServerFont&	Font() const
 								{ return fFont; }
+		float				UnscaledFontSize() const
+								{ return fUnscaledFontSize; }
 
 		// overrides aliasing flag contained in SeverFont::Flags())
 		void				SetForceFontAliasing(bool aliasing);

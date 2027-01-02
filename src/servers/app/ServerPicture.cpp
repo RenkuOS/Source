@@ -1192,8 +1192,12 @@ ServerPicture::SyncState(Canvas* canvas)
 }
 
 
+/*!	Writes the parts of \a font given by \a mask. The size is \a unscaledSize:
+	the scale is applied when the picture is played.
+*/
 void
-ServerPicture::WriteFontState(const ServerFont& font, uint16 mask)
+ServerPicture::WriteFontState(const ServerFont& font, float unscaledSize,
+	uint16 mask)
 {
 	BeginOp(B_PIC_ENTER_FONT_STATE);
 
@@ -1203,7 +1207,7 @@ ServerPicture::WriteFontState(const ServerFont& font, uint16 mask)
 	}
 
 	if (mask & B_FONT_SIZE) {
-		WriteSetFontSize(font.Size());
+		WriteSetFontSize(unscaledSize);
 	}
 
 	if (mask & B_FONT_SHEAR) {
