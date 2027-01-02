@@ -447,6 +447,14 @@ enum {
 	AS_SET_WINDOW_TRANSFORMS	= 'RSzt',
 };
 
+// RenkuOS: desktop session lock boundary (root-only lock, owner-only unlock).
+// Fixed FourCC values outside sequential range so older app_server replies B_ERROR.
+enum {
+	AS_LOCK_SCREEN				= 'RSls',
+	AS_UNLOCK_SCREEN			= 'RSlu',
+	AS_GET_LOCK_STATE			= 'RSlg',
+};
+
 // bitmap allocation flags
 enum {
 	kAllocator			= 0x1,

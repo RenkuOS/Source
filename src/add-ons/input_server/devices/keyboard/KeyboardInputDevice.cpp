@@ -25,6 +25,7 @@
 #include <String.h>
 
 #include <keyboard_mouse_driver.h>
+#include <InterfacePrivate.h>
 
 
 #undef TRACE
@@ -342,7 +343,7 @@ KeyboardDevice::_ControlThread()
 				}
 			}
 
-			if (noOtherKeyPressed) {
+			if (noOtherKeyPressed && !BPrivate::is_screen_session_locked()) {
 				BMessenger deskbar("application/x-vnd.Be-TSKB");
 				if (deskbar.IsValid())
 					deskbar.SendMessage('BeMn');
@@ -360,7 +361,8 @@ KeyboardDevice::_ControlThread()
 
 		if (isKeyDown && keycode == 0x34 // DELETE KEY
 			&& (states[fCommandKey >> 3] & (1 << (7 - (fCommandKey & 0x7))))
-			&& (states[fControlKey >> 3] & (1 << (7 - (fControlKey & 0x7))))) {
+			&& (states[fControlKey >> 3] & (1 << (7 - (fControlKey & 0x7))))
+			&& !BPrivate::is_screen_session_locked()) {
 			LOG_EVENT("TeamMonitor called\n");
 
 			// show the team monitor

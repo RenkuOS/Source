@@ -42,7 +42,17 @@ float		compose_spacing(float spacing, float itemSpacing);
 const BFont*	menu_font();
 bool		update_system_fonts();
 
+status_t	lock_screen_session();
+status_t	unlock_screen_session();
+bool		is_screen_session_locked();
+
 }	// namespace BPrivate
+
+extern "C" {
+status_t	renku_lock_screen_session(void);
+status_t	renku_unlock_screen_session(void);
+bool		renku_is_screen_session_locked(void);
+}
 
 
 #endif	// _INTERFACE_PRIVATE_H

@@ -2281,3 +2281,81 @@ truncate_string(BString& string, uint32 mode, float width,
 
 	// we've run through without the need to truncate, leave the string as it is
 }
+
+
+namespace BPrivate {
+
+status_t
+lock_screen_session()
+{
+	if (be_app == NULL)
+		return B_NO_INIT;
+
+	AppServerLink link;
+	link.StartMessage(AS_LOCK_SCREEN);
+
+	status_t status = B_ERROR;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+	return status;
+}
+
+
+status_t
+unlock_screen_session()
+{
+	if (be_app == NULL)
+		return B_NO_INIT;
+
+	AppServerLink link;
+	link.StartMessage(AS_UNLOCK_SCREEN);
+
+	status_t status = B_ERROR;
+	if (link.FlushWithReply(status) != B_OK)
+		return B_ERROR;
+	return status;
+}
+
+
+bool
+is_screen_session_locked()
+{
+	if (be_app == NULL)
+		return false;
+
+	AppServerLink link;
+	link.StartMessage(AS_GET_LOCK_STATE);
+
+	status_t status = B_ERROR;
+	if (link.FlushWithReply(status) != B_OK || status != B_OK)
+		return false;
+
+	bool locked = false;
+	if (link.Read<bool>(&locked) != B_OK)
+		return false;
+
+	return locked;
+}
+
+}	// namespace BPrivate
+
+
+extern "C" status_t
+renku_lock_screen_session(void)
+{
+	return BPrivate::lock_screen_session();
+}
+
+
+extern "C" status_t
+renku_unlock_screen_session(void)
+{
+	return BPrivate::unlock_screen_session();
+}
+
+
+extern "C" bool
+renku_is_screen_session_locked(void)
+{
+	return BPrivate::is_screen_session_locked();
+}

@@ -1100,9 +1100,12 @@ ServerWindow::_DispatchMessage(int32 code, BPrivate::LinkReceiver& link)
 			// 1) BPoint mouse location
 			// 2) int32 button state
 
-			BPoint where;
-			int32 buttons;
-			fDesktop->GetLastMouseState(&where, &buttons);
+			BPoint where = B_ORIGIN;
+			int32 buttons = 0;
+			if (!fDesktop->IsSessionLocked()
+				|| fDesktop->AllowsTeamInput(ClientTeam())) {
+				fDesktop->GetLastMouseState(&where, &buttons);
+			}
 
 			fLink.StartMessage(B_OK);
 			fLink.Attach<BPoint>(where);

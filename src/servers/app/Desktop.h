@@ -34,6 +34,7 @@
 #include "DesktopListener.h"
 #include "DesktopSettings.h"
 #include "EventDispatcher.h"
+#include "LockSessionPolicy.h"
 #include "MessageLooper.h"
 #include "MultiLocker.h"
 #include "Screen.h"
@@ -141,6 +142,17 @@ public:
 									appearance_mode mode, rgb_color accent,
 									const appearance_schedule& schedule);
 
+			status_t			LockSession(team_id callerTeam,
+									uid_t callerUid);
+			status_t			UnlockSession(team_id callerTeam);
+			bool				IsSessionLocked() const;
+			bool				GetLockSessionState(
+									team_id* _ownerTeam) const;
+			bool				AllowsTeamInput(team_id team) const;
+			bool				AllowsWindowActivation(team_id team) const;
+			bool				AllowsWorkspaceSwitch() const;
+			bool				AllowsGlobalShortcut() const;
+
 			MultiLocker&		ScreenLocker() { return fScreenLock; }
 
 			status_t			LockDirectScreen(team_id team);
@@ -247,6 +259,8 @@ public:
 			Window*				BackWindow() const { return fBack; }
 
 			Window*				WindowAt(BPoint where);
+			Window*				LockedWindowAt(BPoint where,
+									team_id ownerTeam);
 
 			Window*				MouseEventWindow() const
 									{ return fMouseEventWindow; }
@@ -397,6 +411,8 @@ private:
 
 			BLocker				fApplicationsLock;
 			BObjectList<ServerApp> fApplications;
+			mutable BLocker		fLockSessionLock;
+			LockSessionState	fLockSession;
 
 			sem_id				fShutdownSemaphore;
 			int32				fShutdownCount;

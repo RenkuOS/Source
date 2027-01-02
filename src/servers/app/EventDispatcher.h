@@ -98,6 +98,7 @@ class EventDispatcher : public BLocker {
 			// be delivered to the "current" target right away.
 
 		void SetDesktop(Desktop* desktop);
+		void SyncSessionLockState();
 
 	private:
 		status_t _Run();

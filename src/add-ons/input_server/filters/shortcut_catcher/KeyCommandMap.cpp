@@ -17,6 +17,7 @@
 #include <Entry.h>
 #include <File.h>
 #include <FindDirectory.h>
+#include <InterfacePrivate.h>
 #include <MessageFilter.h>
 #include <NodeMonitor.h>
 #include <OS.h>
@@ -140,6 +141,9 @@ KeyCommandMap::KeyEvent(const BMessage* keyMessage, BList* outList,
 			hks* next = (hks*)fSpecs->ItemAt(i);
 
 			if (key == next->GetKey() && next->DoModifiersMatch(modifiers)) {
+				if (BPrivate::is_screen_session_locked())
+					break;
+
 				void* asyncData = NULL;
 				result = next->GetActuator()->KeyEvent(keyMessage, outList,
 					&asyncData, &fLastMouseMessage);

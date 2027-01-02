@@ -16,6 +16,7 @@
 
 #include <AppServerLink.h>
 #include <InterfaceDefs.h>
+#include <InterfacePrivate.h>
 #include <Message.h>
 #include <ServerProtocol.h>
 
@@ -72,6 +73,9 @@ SwitchWorkspaceInputFilter::Filter(BMessage* message, BList* _list)
 				deltaY = 1;
 			else
 				break;
+
+			if (BPrivate::is_screen_session_locked())
+				return B_DISPATCH_MESSAGE;
 
 			BPrivate::AppServerLink link;
 			link.StartMessage(AS_GET_WORKSPACE_LAYOUT);
