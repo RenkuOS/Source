@@ -226,13 +226,23 @@ Translator::Translate()
 		return status;
 	}
 
+	// The type the file name stands for is a hint for the translators: the
+	// registrar gives text files text/plain whatever their name, so a .md
+	// file is only known as Markdown by its extension.
+	BMimeType hintType;
+	const char* hint = NULL;
+	if (BMimeType::GuessMimeType(fInputPath.Leaf(), &hintType) == B_OK
+		&& strcasecmp(hintType.Type(), B_FILE_MIME_TYPE) != 0)
+		hint = hintType.Type();
+
 	// find a direct translator
 	bool direct = true;
 	translator_info translator;
-	status = fRoster->Identify(&input, NULL, &translator, 0, NULL, fOutputFormat);
+	status = fRoster->Identify(&input, NULL, &translator, 0, hint,
+		fOutputFormat);
 	if (status < B_OK) {
 		// no direct translator found - let's try with something else
-		status = fRoster->Identify(&input, NULL, &translator);
+		status = fRoster->Identify(&input, NULL, &translator, 0, hint);
 		if (status < B_OK) {
 			fprintf(stderr, "%s: identifying \"%s\" failed: %s\n",
 				gProgramName, fInputPath.Path(), strerror(status));
