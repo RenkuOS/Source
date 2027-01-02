@@ -85,7 +85,11 @@ PanelFitter::Enable(const display_timing& timing)
 {
 	_Enable(true);
 
-	// TODO: program the window position based on the mode, setup/select filter
+	// The window covers the whole active area. The firmware leaves another
+	// position behind if it showed a scaled and centered picture.
+	write32(fRegisterBase + PCH_PANEL_FITTER_WINDOW_POS, 0);
+
+	// TODO: setup/select filter
 	// Note: for now assuming fitter was setup by BIOS and pipeA has fitterA, etc.
 	TRACE("%s: PCH_PANEL_FITTER_CONTROL, 0x%" B_PRIx32 "\n", __func__, read32(fRegisterBase + PCH_PANEL_FITTER_CONTROL));
 	TRACE("%s: PCH_PANEL_FITTER_WINDOW_POS, 0x%" B_PRIx32 "\n", __func__, read32(fRegisterBase + PCH_PANEL_FITTER_WINDOW_POS));
