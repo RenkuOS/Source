@@ -474,7 +474,10 @@ CanvasCallbacks::DrawRectGradient(const BRect& _rect, BGradient& gradient, bool 
 	transform.Apply(&rect);
 	transform.Apply(&gradient);
 
-	fCanvas->GetDrawingEngine()->FillRect(rect, gradient);
+	if (fill)
+		fCanvas->GetDrawingEngine()->FillRect(rect, gradient);
+	else
+		fCanvas->GetDrawingEngine()->StrokeRect(rect, gradient);
 }
 
 
@@ -555,13 +558,14 @@ CanvasCallbacks::DrawPolygonGradient(size_t numPoints, const BPoint viewPoints[]
 	get_polygon_frame(points, numPoints, &polyFrame);
 
 	fCanvas->GetDrawingEngine()->DrawPolygon(points, numPoints, polyFrame,
-		isClosed && numPoints > 2, fill, gradient);
+		fill, isClosed && numPoints > 2, gradient);
 }
 
 
 void
 CanvasCallbacks::DrawShapeGradient(const BShape& shape, BGradient& gradient, bool fill)
 {
+	fCanvas->PenToScreenTransform().Apply(&gradient);
 	ShapePainter drawShape(fCanvas, &gradient);
 
 	drawShape.Iterate(&shape);
@@ -579,6 +583,7 @@ CanvasCallbacks::StrokeLineGradient(const BPoint& _start, const BPoint& _end,
 	const SimpleTransform transform = fCanvas->PenToScreenTransform();
 	transform.Apply(&start);
 	transform.Apply(&end);
+	transform.Apply(&gradient);
 	fCanvas->GetDrawingEngine()->StrokeLine(start, end, gradient);
 
 	fCanvas->CurrentState()->SetPenLocation(_end);

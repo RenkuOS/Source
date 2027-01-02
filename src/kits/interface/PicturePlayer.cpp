@@ -1187,6 +1187,7 @@ PicturePlayer::_Play(PicturePlayerCallbacks& callbacks,
 					|| !reader.Get(end) || !reader.GetGradient(gradient)) {
 					break;
 				}
+				ObjectDeleter<BGradient> gradientDeleter(gradient);
 
 				callbacks.StrokeLineGradient(*start, *end, *gradient);
 				break;
