@@ -311,8 +311,8 @@ MessageRunnerManager::HandleRegisterRunner(BMessage *request)
 		if (info) {
 			_RemoveInfo(info);
 			delete info;
-		}
-		delete message;
+		} else
+			delete message;
 	}
 
 	// reply to the request
