@@ -3177,6 +3177,50 @@ DigitalDisplayInterface::_SetPortLinkGen8(const display_timing& timing, uint32 p
 }
 
 
+/*!	The eDP transcoder keeps the timing the firmware gave it, we never program
+	it. That is not always the panel's native one: the 12" MacBook's EDID says
+	2304x1440, but its firmware sends 2560x1600. If the size differs, replace
+	\a panel, as the picture has to fill what is really sent.
+*/
+static void
+use_live_edp_timing(display_timing& panel)
+{
+	const uint32 generation = gInfo->shared_info->device_type.Generation();
+	if (generation < 8 || generation >= 12
+		|| (read32(PIPE_DDI_FUNC_CTL_EDP) & PIPE_DDI_FUNC_CTL_ENABLE) == 0) {
+		return;
+	}
+
+	const uint32 hTotal = read32(INTEL_TRANSCODER_EDP_HTOTAL);
+	const uint32 vTotal = read32(INTEL_TRANSCODER_EDP_VTOTAL);
+	const uint32 hSync = read32(INTEL_TRANSCODER_EDP_HSYNC);
+	const uint32 vSync = read32(INTEL_TRANSCODER_EDP_VSYNC);
+
+	display_timing live = panel;
+	live.h_display = (hTotal & 0xffff) + 1;
+	live.h_total = (hTotal >> 16) + 1;
+	live.h_sync_start = (hSync & 0xffff) + 1;
+	live.h_sync_end = (hSync >> 16) + 1;
+	live.v_display = (vTotal & 0xffff) + 1;
+	live.v_total = (vTotal >> 16) + 1;
+	live.v_sync_start = (vSync & 0xffff) + 1;
+	live.v_sync_end = (vSync >> 16) + 1;
+
+	if ((live.h_display == panel.h_display && live.v_display == panel.v_display)
+		|| live.h_display < 640 || live.v_display < 480
+		|| live.h_total <= live.h_display || live.v_total <= live.v_display) {
+		return;
+	}
+
+	// The clock is only used to tell the refresh rate: assume the panel's.
+	const uint64 panelTotal = (uint64)panel.h_total * panel.v_total;
+	const uint64 liveTotal = (uint64)live.h_total * live.v_total;
+	live.pixel_clock = panelTotal != 0
+		? panel.pixel_clock * liveTotal / panelTotal : liveTotal * 60 / 1000;
+	panel = live;
+}
+
+
 bool
 DigitalDisplayInterface::ScaledTiming(const display_mode& mode,
 	display_timing& hardware, bool quiet)
@@ -3231,6 +3275,14 @@ DigitalDisplayInterface::ScaledTiming(const display_mode& mode,
 			if (timing.interlaced)
 				panel.flags |= B_TIMING_INTERLACED;
 		}
+	}
+
+	// The eDP transcoder only ever feeds port A.
+	if (PortIndex() == INTEL_PORT_A)
+		use_live_edp_timing(panel);
+	if (!quiet) {
+		TRACE("%s: the internal panel is driven at %dx%d\n", __func__,
+			panel.h_display, panel.v_display);
 	}
 
 	// At the native size, the requested timing (and refresh) is used.
