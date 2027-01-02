@@ -330,18 +330,6 @@ jh7110_usb_init(device_node* glue, phys_addr_t* _address, uint64* _length,
 		return B_ERROR;
 	}
 
-	// the controller node and the translation of its addresses
-	int length;
-	const uint32* ranges = (const uint32*)fdt->get_prop(device, "ranges",
-		&length);
-	if (ranges == NULL || length != 16) {
-		TRACE_JH7110("unexpected \"ranges\"\n");
-		return B_BAD_VALUE;
-	}
-	uint64 childBase = B_BENDIAN_TO_HOST_INT32(ranges[0]);
-	uint64 parentBase = ((uint64)B_BENDIAN_TO_HOST_INT32(ranges[1]) << 32)
-		| B_BENDIAN_TO_HOST_INT32(ranges[2]);
-
 	device_node* controller = find_child(glue, "cdns,usb3");
 	if (controller == NULL) {
 		TRACE_JH7110("no \"cdns,usb3\" node\n");
@@ -367,10 +355,9 @@ jh7110_usb_init(device_node* glue, phys_addr_t* _address, uint64* _length,
 		TRACE_JH7110("controller registers or interrupt missing\n");
 		return B_BAD_VALUE;
 	}
-	otgAddress = otgAddress - childBase + parentBase;
-	xhciAddress = xhciAddress - childBase + parentBase;
 
 	// the STG syscon register for the controller mode
+	int length;
 	const uint32* syscon = (const uint32*)fdt->get_prop(device,
 		"starfive,stg-syscon", &length);
 	if (syscon == NULL || length != 8) {

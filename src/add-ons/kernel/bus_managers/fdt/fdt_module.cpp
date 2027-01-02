@@ -431,6 +431,75 @@ fdt_get_size_cells(const void* fdt, int node)
 }
 
 
+// fdt_read_cells() and fdt_translate_address()
+// Ported-from: air/OS (github.com/airos-works/haiku), commits
+//	1d7f0d2ce690 and 9fe2fdf4cd97 (three-cell PCI addresses),
+//	src/add-ons/kernel/bus_managers/fdt/fdt_module.cpp
+//	Changed: starts at the node, uses the cell count functions above, and
+//	stops when no range covers the address.
+// Ported-from-license: MIT
+static uint64
+fdt_read_cells(const uint32*& cells, uint32 count)
+{
+	uint64 value = 0;
+	for (uint32 i = 0; i < count; i++)
+		value = (value << 32) | fdt32_to_cpu(*cells++);
+		// a PCI address (three cells) loses its space flags this way
+	return value;
+}
+
+
+/*!	Translates the \a address of \a node into a CPU address: through the
+	"ranges" of every bus above it. An empty "ranges" is the identity. A bus
+	without the property has an address space of its own (I2C and the like).
+	There, or when no range covers the address, it is returned as it is, as
+	in dtb_get_reg() of the boot loader.
+	A PCI bus' three-cell addresses count by their 64-bit address alone: the
+	Raspberry Pi 5's RP1 is a device tree bus behind a PCIe controller, its
+	"ranges" lead to PCI memory addresses, the controller's to CPU ones.
+*/
+static uint64
+fdt_translate_address(int node, uint64 address)
+{
+	while (true) {
+		int bus = fdt_parent_offset(gFDT, node);
+		if (bus < 0)
+			return address;
+
+		int length;
+		const uint32* ranges = (const uint32*)fdt_getprop(gFDT, bus, "ranges",
+			&length);
+		if (ranges == NULL)
+			return address;
+
+		if (length > 0) {
+			uint32 childCells = fdt_get_address_cells(gFDT, node);
+			uint32 parentCells = fdt_get_address_cells(gFDT, bus);
+			uint32 sizeCells = fdt_get_size_cells(gFDT, node);
+			if (childCells > 3 || parentCells > 3 || sizeCells > 2)
+				return address;
+
+			bool found = false;
+			const uint32* end = ranges + length / 4;
+			while (!found
+				&& ranges + childCells + parentCells + sizeCells <= end) {
+				uint64 childBase = fdt_read_cells(ranges, childCells);
+				uint64 parentBase = fdt_read_cells(ranges, parentCells);
+				uint64 size = fdt_read_cells(ranges, sizeCells);
+				if (address >= childBase && address - childBase < size) {
+					address = address - childBase + parentBase;
+					found = true;
+				}
+			}
+			if (!found)
+				return address;
+		}
+
+		node = bus;
+	}
+}
+
+
 static bool
 fdt_device_get_reg(fdt_device* dev, uint32 ord, uint64* regs, uint64* len)
 {
@@ -476,6 +545,7 @@ fdt_device_get_reg(fdt_device* dev, uint32 ord, uint64* regs, uint64* len)
 			return false;
 	}
 
+	*regs = fdt_translate_address(fdtNode, *regs);
 	return true;
 }
 
