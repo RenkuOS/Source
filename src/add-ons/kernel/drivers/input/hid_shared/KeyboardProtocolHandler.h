@@ -33,6 +33,7 @@ public:
 
 	virtual	status_t			Open(uint32 flags, uint32 *cookie);
 	virtual	status_t			Close(uint32 *cookie);
+	virtual	void				Removed();
 
 	virtual	status_t			Control(uint32 *cookie, uint32 op, void *buffer,
 									size_t length);
@@ -76,6 +77,7 @@ private:
 
 			int32				fHasReader;
 			bool				fHasDebugReader;
+			bool				fRegisteredDebuggerCommand;
 };
 
 
