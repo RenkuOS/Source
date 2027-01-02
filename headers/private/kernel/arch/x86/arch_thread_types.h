@@ -51,13 +51,15 @@ struct arch_thread {
 
 	uint64			user_gs_base;
 
-	// The user FS, DS and ES selectors, and the FS base used while the FS
-	// selector is 0 (0: the thread's TLS). Only 32-bit code needs anything
-	// but 0 in them, and then they must survive context switches.
+	// The user FS, DS, ES and GS selectors, and the FS base used while the
+	// FS selector is 0 (0: the thread's TLS); user_gs_base is used while the
+	// GS selector is 0. Only 32-bit code needs anything but 0 in them, and
+	// then they must survive context switches.
 	uint64			user_fs_base;
 	uint16			user_fs_selector;
 	uint16			user_ds_selector;
 	uint16			user_es_selector;
+	uint16			user_gs_selector;
 
 	// The hardware breakpoints the thread set for itself
 	// (THREAD_SET_DEBUG_REGISTERS). They are loaded on the way to userland
