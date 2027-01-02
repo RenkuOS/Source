@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests kits game direct_window_lost_server_test ;
+
+UsePrivateHeaders app shared ;
+
+SimpleTest direct_window_lost_server_test
+	: direct_window_lost_server_test.cpp
+	: game be [ TargetLibsupc++ ]
+;
