@@ -106,10 +106,27 @@ uint16
 compute_checksum(uint8* _buffer, size_t length)
 {
 	uint16* buffer = (uint16*)_buffer;
-	uint32 sum = 0;
+	uint64 sum = 0;
 
-	// TODO: unfold loop for speed
-	// TODO: write processor dependent version for speed
+	// The sum of 16 bit words modulo 0xffff is the same when they are added
+	// 32 bits at a time and folded at the end, in either byte order. 64 bits
+	// cannot overflow for any length that fits in memory.
+	if (length >= 64 && ((addr_t)buffer & 1) == 0) {
+		if (((addr_t)buffer & 2) != 0) {
+			sum += *buffer++;
+			length -= 2;
+		}
+
+		const uint32* words = (const uint32*)buffer;
+		while (length >= 32) {
+			sum += (uint64)words[0] + words[1] + words[2] + words[3]
+				+ words[4] + words[5] + words[6] + words[7];
+			words += 8;
+			length -= 32;
+		}
+		buffer = (uint16*)words;
+	}
+
 	while (length >= 2) {
 		sum += *buffer++;
 		length -= 2;
