@@ -38,3 +38,7 @@ SimpleTest libnvmm_hva_attach :
 	h_hva_attach.c
 	: libnvmm.so libbsd.so
 ;
+
+SimpleTest libnvmm_vtd_dmar_test :
+	h_vtd_dmar_test.c
+;
