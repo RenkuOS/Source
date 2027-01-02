@@ -158,6 +158,7 @@ Compositor::Compositor(Desktop* desktop)
 	fWakeSem(create_sem(0, "compositor wake")),
 	fThread(-1),
 	fQuit(false),
+	fSuspended(false),
 	fNextFrame(0),
 	fUsesRetrace(false),
 	fLastRetrace(0),
@@ -297,6 +298,28 @@ Compositor::ScreenReleased()
 	{
 		BAutolock _(fDamageLock);
 		fMoved.Include(&all);
+		// It may have set a mode, which turns a suspended display on.
+		fSuspended = false;
+	}
+	Composite(all);
+}
+
+
+void
+Compositor::SetSuspended(bool suspended)
+{
+	BRegion all;
+	if (!suspended && fDesktop->HWInterface()->LockParallelAccess()) {
+		all.Set((BRect)fDesktop->HWInterface()->DrawingBuffer()->Bounds());
+		fDesktop->HWInterface()->UnlockParallelAccess();
+	}
+
+	{
+		BAutolock _(fDamageLock);
+		if (fSuspended == suspended)
+			return;
+		fSuspended = suspended;
+		fMoved.Include(&all);
 	}
 	Composite(all);
 }
@@ -319,6 +342,8 @@ Compositor::_Run()
 			continue;
 		if (status != B_OK)
 			break;
+		if (fSuspended && _SkipFrame())
+			continue;
 
 		if (!fUsesRetrace) {
 			_WaitForFrame(present_retrace_timeout(0, kFrameInterval));
@@ -527,6 +552,48 @@ Compositor::_CompositeDamage(BRegion* present)
 
 	// and again in the next one
 	Composite(direct);
+}
+
+
+/*!	Takes the place of a frame while the display is suspended. The damage is
+	kept, for Flush() and for when the display is back. The windows hear about
+	a frame at the usual rate all the same: some wait for it to draw again.
+	Returns false when the display is back, and the frame has to be drawn.
+*/
+bool
+Compositor::_SkipFrame()
+{
+	snooze(kFrameInterval);
+
+	if (!fDesktop->LockSingleWindow())
+		return false;
+
+	bool skip;
+	uint32 frame;
+	{
+		// Together, or the wake-up of SetSuspended() could get lost
+		BAutolock _(fDamageLock);
+		skip = fSuspended;
+		if (skip) {
+			fWakePending = false;
+			fFrame++;
+		}
+		frame = fFrame;
+	}
+
+	if (skip) {
+		if (_StepWobbles())
+			_ScheduleFrame();
+
+		WindowList& all = fDesktop->AllWindows();
+		for (Window* window = all.FirstWindow(); window != NULL;
+				window = window->NextWindow(kAllWindowList)) {
+			window->FramePresented(frame);
+		}
+	}
+
+	fDesktop->UnlockSingleWindow();
+	return skip;
 }
 
 

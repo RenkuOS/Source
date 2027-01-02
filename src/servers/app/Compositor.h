@@ -69,6 +69,13 @@ public:
 			void				ScreenTaken();
 			void				ScreenReleased();
 
+			// While the display is suspended, nothing is drawn for it, except
+			// by Flush(). Everything is drawn again when it is back. When in
+			// doubt, it is not suspended: that only costs time, while a
+			// display that is on would not change anymore.
+			void				SetSuspended(bool suspended);
+			bool				IsSuspended() const { return fSuspended; }
+
 			// To be called with the window lock held for writing, when the
 			// clipping of the windows has been rebuilt: finds out what has
 			// changed since the last time, and composites these parts.
@@ -149,6 +156,7 @@ private:
 			void				_Composite(const BRegion& damage,
 									const BRegion& moved,
 									BRegion* present = NULL);
+			bool				_SkipFrame();
 			void				_Present(const BRegion& region);
 
 	static	status_t			_HelperEntry(void* data);
@@ -256,6 +264,7 @@ private:
 			sem_id				fWakeSem;
 			thread_id			fThread;
 			volatile bool		fQuit;
+			volatile bool		fSuspended;
 			bigtime_t			fNextFrame;
 			bool				fUsesRetrace;
 			// With the retrace: when the last one was seen, the time between
