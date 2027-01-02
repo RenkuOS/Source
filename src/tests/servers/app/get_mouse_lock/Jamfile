@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app get_mouse_lock ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest get_mouse_lock_test :
+	get_mouse_lock_test.cpp
+	: be [ TargetLibsupc++ ]
+;
