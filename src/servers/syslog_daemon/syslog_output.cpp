@@ -144,20 +144,35 @@ syslog_output(syslog_message &message)
 	int facility = SYSLOG_FACILITY_INDEX(message.priority);
 	if (facility >= kNumFacilities)
 		facility = SYSLOG_FACILITY_INDEX(LOG_USER);
-	pos += snprintf(header + pos, sizeof(header) - pos, "%s",
+	int written = snprintf(header + pos, sizeof(header) - pos, "%s",
 		kFacilities[facility]);
+	if (written > 0) {
+		pos += written;
+		if ((size_t)pos >= sizeof(header))
+			pos = sizeof(header) - 1;
+	}
 
 	// add ident/thread ID
 	if (message.ident[0] == '\0') {
 		// ToDo: find out team name?
 	} else {
-		pos += snprintf(header + pos, sizeof(header) - pos, " '%s'",
+		written = snprintf(header + pos, sizeof(header) - pos, " '%s'",
 			message.ident);
+		if (written > 0) {
+			pos += written;
+			if ((size_t)pos >= sizeof(header))
+				pos = sizeof(header) - 1;
+		}
 	}
 
 	if ((message.options & LOG_PID) != 0) {
-		pos += snprintf(header + pos, sizeof(header) - pos, "[%" B_PRId32 "]",
+		written = snprintf(header + pos, sizeof(header) - pos, "[%" B_PRId32 "]",
 			message.from);
+		if (written > 0) {
+			pos += written;
+			if ((size_t)pos >= sizeof(header))
+				pos = sizeof(header) - 1;
+		}
 	}
 
 	headerLength = pos + strlcpy(header + pos, ": ", sizeof(header) - pos);
@@ -170,13 +185,17 @@ syslog_output(syslog_message &message)
 	pos = 0;
 
 	while (true) {
-		strcpy(buffer, header);
+		strlcpy(buffer, header, sizeof(buffer));
 		int32 length;
 
 		const char *newLine = strchr(message.message + pos, '\n');
 		if (newLine != NULL) {
 			length = newLine - message.message + 1 - pos;
-			strlcpy(buffer + headerLength, message.message + pos, length + 1);
+			size_t maxCopy = sizeof(buffer) - headerLength;
+			size_t copySize = (size_t)length + 1;
+			if (copySize > maxCopy)
+				copySize = maxCopy;
+			strlcpy(buffer + headerLength, message.message + pos, copySize);
 			pos += length;
 		} else {
 			length = strlcpy(buffer + headerLength, message.message + pos,

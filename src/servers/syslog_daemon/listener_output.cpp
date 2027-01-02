@@ -6,6 +6,7 @@
 
 #include "listener_output.h"
 
+#include <new>
 #include <stdio.h>
 
 
@@ -35,7 +36,8 @@ listener_output(syslog_message& message)
 		status_t status = target->SendMessage(&output);
 		if (status < B_OK) {
 			// remove targets once they can't be reached anymore
-			sListeners.RemoveItem(target);
+			sListeners.RemoveItem(i);
+			delete target;
 		}
 	}
 
@@ -46,8 +48,17 @@ listener_output(syslog_message& message)
 void
 remove_listener(BMessenger* messenger)
 {
+	if (messenger == NULL)
+		return;
+
 	if (sLocker.Lock()) {
-		sListeners.RemoveItem(messenger);
+		for (int32 i = sListeners.CountItems(); i-- > 0;) {
+			BMessenger* target = (BMessenger*)sListeners.ItemAt(i);
+			if (*target == *messenger) {
+				sListeners.RemoveItem(i);
+				delete target;
+			}
+		}
 
 		sLocker.Unlock();
 	}
@@ -57,8 +68,24 @@ remove_listener(BMessenger* messenger)
 void
 add_listener(BMessenger* messenger)
 {
+	if (messenger == NULL)
+		return;
+
 	if (sLocker.Lock()) {
-		sListeners.AddItem(messenger);
+		bool exists = false;
+		for (int32 i = sListeners.CountItems(); i-- > 0;) {
+			BMessenger* target = (BMessenger*)sListeners.ItemAt(i);
+			if (*target == *messenger) {
+				exists = true;
+				break;
+			}
+		}
+
+		if (!exists) {
+			BMessenger* copy = new(std::nothrow) BMessenger(*messenger);
+			if (copy != NULL && !sListeners.AddItem(copy))
+				delete copy;
+		}
 
 		sLocker.Unlock();
 	}
