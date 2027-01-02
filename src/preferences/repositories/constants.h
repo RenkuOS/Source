@@ -37,6 +37,7 @@ typedef struct {
 
 // Message keys
 #define key_frame "frame"
+#define key_size_at_100_percent "size_at_100_percent"
 #define key_name "repo_name"
 #define key_url "repo_url"
 #define key_text "text"

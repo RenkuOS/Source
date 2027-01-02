@@ -56,12 +56,14 @@ PropertyList::PropertyList(const char* name)
 	: BColumnListView(BRect(0.0, 0.0, 1.0, 1.0), name, B_FOLLOW_ALL, 0,
 		B_NO_BORDER, true)
 {
+	// the widths are at 100%
+	const float scaling = ui_scale();
 	BStringColumn* nameColumn;
-	AddColumn(nameColumn = new BStringColumn(B_TRANSLATE("Name"), 150, 50, 500,
-			B_TRUNCATE_MIDDLE),
+	AddColumn(nameColumn = new BStringColumn(B_TRANSLATE("Name"),
+			150 * scaling, 50 * scaling, 500 * scaling, B_TRUNCATE_MIDDLE),
 		kNameColumn);
-	AddColumn(new BStringColumn(B_TRANSLATE("Value"), 400, 100, 1000,
-		B_TRUNCATE_END), kValueColumn);
+	AddColumn(new BStringColumn(B_TRANSLATE("Value"), 400 * scaling,
+		100 * scaling, 1000 * scaling, B_TRUNCATE_END), kValueColumn);
 }
 
 

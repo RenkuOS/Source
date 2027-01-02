@@ -736,11 +736,20 @@ BMenuBar::_RestoreFocus()
 
 
 void
-BMenuBar::_InitData(menu_layout layout)
+BMenuBar::_InitItemMargins()
 {
+	// Unlike SetItemMargins(), this keeps them the default ones, which BMenu
+	// sets again through this when the plain font or the scale changes.
 	const float fontSize = be_plain_font->Size();
 	float lr = fontSize * 2.0f / 3.0f, tb = fontSize / 6.0f;
-	SetItemMargins(lr, tb, lr, tb);
+	fPad.Set(lr, tb, lr, tb);
+}
+
+
+void
+BMenuBar::_InitData(menu_layout layout)
+{
+	_InitItemMargins();
 
 	fBorders = BControlLook::B_ALL_BORDERS;
 	fLastBounds = new BRect(Bounds());

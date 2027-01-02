@@ -17,6 +17,14 @@
 
 
 static const float kVMargin = 2.0f;
+	// the room around a menu field's menu bar for its frame at 100%
+
+
+namespace BPrivate {
+
+float menu_field_margin();
+
+}	// namespace BPrivate
 
 
 class _BMCFilter_ : public BMessageFilter {
@@ -64,6 +72,9 @@ private:
 								_BMCMenuBar_&operator=(const _BMCMenuBar_&);
 
 			void				_Init();
+			void				_SetItemMargins();
+	static	float				_RowHeight(const BFont& font, float top,
+									float bottom);
 
 			BMenuField*			fMenuField;
 			bool				fFixedSize;
