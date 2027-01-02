@@ -24,6 +24,7 @@
 #include <NodeMonitor.h>
 
 #include <boot_device.h>
+#include <fs_volume.h>
 #include <kmodule.h>
 #include <node_monitor.h>
 #include <Notifications.h>
@@ -1183,14 +1184,82 @@ KDiskDeviceManager::_AddDevice(KDiskDevice* device)
 bool
 KDiskDeviceManager::_RemoveDevice(KDiskDevice* device)
 {
-	if (device != NULL && fDevices->Remove(device->ID())
-		&& PartitionRemoved(device)) {
-		_NotifyDeviceEvent(device, B_DEVICE_REMOVED,
-			B_DEVICE_REQUEST_DEVICE_LIST);
-		return true;
-	}
+	// Remove it from the list before _UnmountVolumes() drops the lock, so that
+	// a new device with the same path isn't taken for this one, and only one
+	// thread removes it. It stays marked busy: nothing may mount it anymore.
+	if (device == NULL || !fDevices->Remove(device->ID()))
+		return false;
 
-	return false;
+	_UnmountVolumes(device);
+
+	if (!PartitionRemoved(device))
+		return false;
+
+	_NotifyDeviceEvent(device, B_DEVICE_REMOVED,
+		B_DEVICE_REQUEST_DEVICE_LIST);
+	return true;
+}
+
+
+/*!	Unmounts the volumes of all partitions of \a device, so that uninitializing
+	or removing them does not have to.
+
+	The device must be write locked, and is again on return. The lock is
+	dropped while unmounting: fs_unmount() takes the VFS's mount operation lock
+	and then the device lock, the order fs_mount() uses, so unmounting with the
+	device locked can deadlock against a mount.
+	The device is marked busy, so that no volume is mounted on it meanwhile
+	(fs_mount() refuses busy partitions), and is still marked on return. Since
+	others can clear the flag while the device is not locked (a rescan of the
+	disk systems, or the end of a job or media check that had marked it too),
+	it is set again and the volumes are looked up again after each round.
+*/
+void
+KDiskDeviceManager::_UnmountVolumes(KDiskDevice* device)
+{
+	struct VolumeCollector : KPartitionVisitor {
+		VolumeCollector()
+			:
+			count(0)
+		{
+		}
+
+		virtual bool VisitPre(KPartition* partition)
+		{
+			if (partition->VolumeID() >= 0 && count < kMaxVolumes)
+				volumes[count++] = partition->VolumeID();
+			return false;
+		}
+
+		enum { kMaxVolumes = 16 };
+		dev_t volumes[kMaxVolumes];
+		int32 count;
+	};
+
+	for (int32 tries = 0;; tries++) {
+		device->MarkBusy(true);
+
+		VolumeCollector collector;
+		device->VisitEachDescendant(&collector);
+		if (collector.count == 0)
+			break;
+		if (tries == 3) {
+			// Uninitializing or removing the device will unmount them with
+			// the device locked, which can deadlock against a mount.
+			dprintf("%s: %" B_PRId32 " volume(s) still mounted after trying "
+				"to unmount them\n", device->Path(), collector.count);
+			break;
+		}
+
+		device->WriteUnlock();
+		for (int32 i = 0; i < collector.count; i++) {
+			// A failure is reported, and the unmount tried again, when the
+			// partition is uninitialized.
+			vfs_unmount(collector.volumes[i],
+				B_FORCE_UNMOUNT | B_UNMOUNT_BUSY_PARTITION);
+		}
+		device->WriteLock();
+	}
 }
 
 
@@ -1548,7 +1617,12 @@ KDiskDeviceManager::_CheckMediaStatus()
 					|| changedMedia != device->MediaChanged()))
 				continue;
 
-			device->MarkBusy(true);
+			_UnmountVolumes(device);
+				// also marks the device busy
+			if (device->IsObsolete()) {
+				// It was removed while it was not locked.
+				continue;
+			}
 			device->UninitializeMedia();
 
 			if (device->MediaChanged()) {

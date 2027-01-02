@@ -8333,37 +8333,42 @@ fs_unmount(char* path, dev_t mountID, uint32 flags, bool kernel)
 	FUNCTION(("fs_unmount(path '%s', dev %" B_PRId32 ", kernel %d\n", path,
 		mountID, kernel));
 
-	VnodePutter pathVnode;
 	if (path != NULL) {
+		VnodePutter pathVnode;
 		err = path_to_vnode(path, true, pathVnode, NULL, kernel);
 		if (err != B_OK)
 			return B_ENTRY_NOT_FOUND;
+
+		mountID = pathVnode->device;
+
+		ReadLocker mountLocker(sMountLock);
+		mount = find_mount(mountID);
+		if (mount == NULL || mount->root_vnode != pathVnode.Get()) {
+			// not mountpoint
+			return B_BAD_VALUE;
+		}
+
+		// Only the ID is used from here on: another forced unmount can hold
+		// sMountOpLock while it waits for all references to the volume's
+		// vnodes to go away, so we must not wait for the lock with one.
 	}
 
 	// sync() first, so there's less to write during teardown
-	err = fs_sync(path != NULL ? pathVnode->device : mountID);
+	err = fs_sync(mountID);
 	if (err != B_OK)
 		return err;
 
 	RecursiveLocker mountOpLocker(sMountOpLock);
 	ReadLocker mountLocker(sMountLock);
 
-	mount = find_mount(path != NULL ? pathVnode->device : mountID);
+	mount = find_mount(mountID);
 	if (mount == NULL) {
-		panic("fs_unmount: find_mount() failed on root vnode @%p of mount\n",
-			pathVnode.Get());
+		// Someone else has unmounted the volume meanwhile. (IDs are not
+		// reused, so this can't be another volume.)
+		return B_BAD_VALUE;
 	}
 
 	mountLocker.Unlock();
-
-	if (path != NULL) {
-		if (mount->root_vnode != pathVnode.Get()) {
-			// not mountpoint
-			return B_BAD_VALUE;
-		}
-
-		pathVnode.Unset();
-	}
 
 	// if the volume is associated with a partition, lock the device of the
 	// partition as long as we are unmounting
