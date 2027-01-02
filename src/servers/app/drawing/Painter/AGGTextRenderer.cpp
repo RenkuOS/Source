@@ -171,15 +171,13 @@ public:
 			}
 		}
 
-		if (!fDryRun) {
-			if ((fRenderer.fFont.Face() & B_UNDERSCORE_FACE) != 0)
-				_DrawHorizontalLine(y + 2);
+		if ((fRenderer.fFont.Face() & B_UNDERSCORE_FACE) != 0)
+			_DrawHorizontalLine(y + 2);
 
-			if ((fRenderer.fFont.Face() & B_STRIKEOUT_FACE) != 0) {
-				font_height fontHeight;
-				fRenderer.fFont.GetHeight(fontHeight);
-				_DrawHorizontalLine(y - (fontHeight.ascent + fontHeight.descent) / 4);
-			}
+		if ((fRenderer.fFont.Face() & B_STRIKEOUT_FACE) != 0) {
+			font_height fontHeight;
+			fRenderer.fFont.GetHeight(fontHeight);
+			_DrawHorizontalLine(y - (fontHeight.ascent + fontHeight.descent) / 4);
 		}
 
 		if (fNextCharPos) {
@@ -376,8 +374,19 @@ public:
 private:
 	void _DrawHorizontalLine(float y)
 	{
-		agg::path_storage path;
+		if (!fBounds.IsValid())
+			return;
+
+		// The line belongs to the bounds, also in a dry run.
+		const float lineWidth = fRenderer.fFont.Size() / 12.0f;
 		IntRect bounds = fBounds;
+		fBounds = fBounds | IntRect(bounds.left,
+			(int32)floorf(y + 0.5f - lineWidth / 2), bounds.right + 1,
+			(int32)ceilf(y + 0.5f + lineWidth / 2));
+		if (fDryRun)
+			return;
+
+		agg::path_storage path;
 		BPoint left(bounds.left, y);
 		BPoint right(bounds.right, y);
 		fTransform.Transform(&left);
@@ -385,7 +394,7 @@ private:
 		path.move_to(left.x + 0.5, left.y + 0.5);
 		path.line_to(right.x + 0.5, right.y + 0.5);
 		agg::conv_stroke<agg::path_storage> pathStorage(path);
-		pathStorage.width(fRenderer.fFont.Size() / 12.0f);
+		pathStorage.width(lineWidth);
 		if (fRenderer.fMaskedScanline != NULL) {
 			fRenderer.fRasterizer.add_path(pathStorage);
 			agg::render_scanlines(fRenderer.fRasterizer,
