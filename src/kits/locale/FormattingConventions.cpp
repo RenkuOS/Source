@@ -214,8 +214,9 @@ BFormattingConventions::BFormattingConventions(
 		fExplicitDateFormats[s] = other.fExplicitDateFormats[s];
 
 		for (int t = 0; t < B_TIME_FORMAT_STYLE_COUNT; ++t) {
-			fCachedDateTimeFormats[s][t] = other.fCachedDateFormats[s][t];
-			fExplicitDateTimeFormats[s][t] = other.fExplicitDateFormats[s][t];
+			fCachedDateTimeFormats[s][t] = other.fCachedDateTimeFormats[s][t];
+			fExplicitDateTimeFormats[s][t]
+				= other.fExplicitDateTimeFormats[s][t];
 		}
 	}
 	for (int s = 0; s < B_TIME_FORMAT_STYLE_COUNT; ++s) {
@@ -564,6 +565,19 @@ BFormattingConventions::SetExplicitTimeFormat(BTimeFormatStyle style,
 	const BString& format)
 {
 	fExplicitTimeFormats[style] = format;
+
+	if (style != B_MEDIUM_TIME_FORMAT)
+		return;
+
+	// Use24HourClock() gets its answer from the medium format, and the cached
+	// formats were adjusted to that answer.
+	fCachedUse24HourClock = CLOCK_HOURS_UNSET;
+	for (int s = 0; s < B_TIME_FORMAT_STYLE_COUNT; ++s)
+		fCachedTimeFormats[s].Truncate(0);
+	for (int s = 0; s < B_DATE_FORMAT_STYLE_COUNT; ++s) {
+		for (int t = 0; t < B_TIME_FORMAT_STYLE_COUNT; ++t)
+			fCachedDateTimeFormats[s][t].Truncate(0);
+	}
 }
 
 
@@ -617,7 +631,7 @@ BFormattingConventions::Use24HourClock() const
 		return fCachedUse24HourClock == CLOCK_HOURS_24;
 	}
 
-	return fExplicitUse24HourClock == CLOCK_HOURS_24;
+	return use24HourClock == CLOCK_HOURS_24;
 }
 
 
@@ -632,6 +646,10 @@ BFormattingConventions::SetExplicitUse24HourClock(bool value)
 
 	for (int s = 0; s < B_TIME_FORMAT_STYLE_COUNT; ++s)
 		fCachedTimeFormats[s].Truncate(0);
+	for (int s = 0; s < B_DATE_FORMAT_STYLE_COUNT; ++s) {
+		for (int t = 0; t < B_TIME_FORMAT_STYLE_COUNT; ++t)
+			fCachedDateTimeFormats[s][t].Truncate(0);
+	}
 }
 
 
@@ -642,6 +660,10 @@ BFormattingConventions::UnsetExplicitUse24HourClock()
 
 	for (int s = 0; s < B_TIME_FORMAT_STYLE_COUNT; ++s)
 		fCachedTimeFormats[s].Truncate(0);
+	for (int s = 0; s < B_DATE_FORMAT_STYLE_COUNT; ++s) {
+		for (int t = 0; t < B_TIME_FORMAT_STYLE_COUNT; ++t)
+			fCachedDateTimeFormats[s][t].Truncate(0);
+	}
 }
 
 

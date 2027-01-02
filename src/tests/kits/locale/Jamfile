@@ -30,6 +30,7 @@ UnitTestLib liblocaletest.so :
 	DefaultCatalogTest.cpp
 	DurationFormatTest.cpp
 	FormatBufferTest.cpp
+	FormattingConventionsTest.cpp
 	LanguageIconTest.cpp
 	LanguageTest.cpp
 	LocaleTest.cpp
