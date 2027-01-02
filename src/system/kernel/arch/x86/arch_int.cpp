@@ -107,6 +107,22 @@ x86_fatal_exception(iframe* frame)
 }
 
 
+extern "C" char _x86_read_msr_safe_ip[];
+extern "C" char _x86_read_msr_safe_fault[];
+
+
+bool
+x86_handle_safe_msr_fault(iframe* frame)
+{
+	if (frame->vector == 13 && !IFRAME_IS_USER(frame)
+		&& frame->ip == (addr_t)_x86_read_msr_safe_ip) {
+		frame->ip = (addr_t)_x86_read_msr_safe_fault;
+		return true;
+	}
+	return false;
+}
+
+
 void
 x86_unexpected_exception(iframe* frame)
 {
@@ -152,6 +168,8 @@ x86_unexpected_exception(iframe* frame)
 			break;
 
 		case 13: 	// General Protection Exception (#GP)
+			if (x86_handle_safe_msr_fault(frame))
+				return;
 			type = B_GENERAL_PROTECTION_FAULT;
 			signalNumber = SIGILL;
 			signalCode = ILL_PRVOPC;	// or ILL_PRVREG

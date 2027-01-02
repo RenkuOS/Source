@@ -326,3 +326,19 @@ FUNCTION(arch_debug_call_with_fault_handler):
 	pushl	%eax
 	call	longjmp
 FUNCTION_END(arch_debug_call_with_fault_handler)
+
+
+/* bool _x86_read_msr_safe(uint32 msr, uint64* value); */
+FUNCTION(_x86_read_msr_safe):
+	movl	4(%esp), %ecx
+SYMBOL(_x86_read_msr_safe_ip):
+	rdmsr
+	movl	8(%esp), %ecx
+	movl	%eax, (%ecx)
+	movl	%edx, 4(%ecx)
+	movl	$1, %eax
+	ret
+SYMBOL(_x86_read_msr_safe_fault):
+	xorl	%eax, %eax
+	ret
+FUNCTION_END(_x86_read_msr_safe)

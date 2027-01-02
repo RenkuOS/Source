@@ -1454,6 +1454,25 @@ x86_check_feature(uint32 feature, enum x86_feature_type type)
 }
 
 
+extern "C" bool _x86_read_msr_safe(uint32 msr, uint64* _value);
+
+
+status_t
+x86_read_msr_safe(uint32 msr, uint64* _value)
+{
+	if (_value == NULL)
+		return B_BAD_VALUE;
+
+	if (!x86_check_feature(IA32_FEATURE_MSR, FEATURE_COMMON))
+		return B_NOT_SUPPORTED;
+
+	if (!_x86_read_msr_safe(msr, _value))
+		return B_NOT_SUPPORTED;
+
+	return B_OK;
+}
+
+
 bool
 x86_use_pat()
 {
