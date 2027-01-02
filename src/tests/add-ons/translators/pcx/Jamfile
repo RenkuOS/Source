@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons translators pcx ;
+
+SimpleTest pcx_translator_test :
+	pcx_translator_test.cpp
+	: be translation [ TargetLibsupc++ ]
+;
