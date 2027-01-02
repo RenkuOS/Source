@@ -151,6 +151,13 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 	bool unlinkDest = destExists;
 	bool createDest = true;
 	if (destExists) {
+		if (sourceStat.st_dev == destStat.st_dev
+			&& sourceStat.st_ino == destStat.st_ino) {
+			return _HandleEntryError(sourcePath, B_BAD_VALUE,
+				"Can't copy \"%s\" to \"%s\", since they are the same "
+				"entry.\n", sourcePath, destPath);
+		}
+
 		if (S_ISDIR(destStat.st_mode)) {
 			if (!S_ISDIR(sourceStat.st_mode)
 				|| (fFlags & MERGE_EXISTING_DIRECTORIES) == 0) {
@@ -159,23 +166,13 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 					"way.\n", sourcePath, destPath);
 			}
 
-			if (S_ISDIR(sourceStat.st_mode)) {
-				// both are dirs; nothing to do
-				unlinkDest = false;
-				destExists = false;
-			}
+			// both are dirs; just copy the contents into the existing one
+			unlinkDest = false;
+			createDest = false;
 		} else if ((fFlags & UNLINK_DESTINATION) == 0) {
 			return _HandleEntryError(sourcePath, B_FILE_EXISTS,
 				"Can't copy \"%s\", since entry \"%s\" is in the way.\n",
 				sourcePath, destPath);
-		}
-	}
-
-	// unlink the destination
-	if (unlinkDest) {
-		if (unlink(destPath) < 0) {
-			return _HandleEntryError(sourcePath, errno,
-				"Failed to unlink \"%s\": %s\n", destPath, strerror(errno));
 		}
 	}
 
@@ -200,6 +197,14 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 	if (error != B_OK) {
 		return _HandleEntryError(sourcePath, error,
 			"Failed to open \"%s\": %s\n", sourcePath, strerror(error));
+	}
+
+	// unlink the destination, only now that the source is open
+	if (unlinkDest) {
+		if (unlink(destPath) < 0) {
+			return _HandleEntryError(sourcePath, errno,
+				"Failed to unlink \"%s\": %s\n", destPath, strerror(errno));
+		}
 	}
 
 	// create the destination
@@ -304,7 +309,8 @@ BCopyEngine::_CopyEntry(const char* sourcePath, const char* destPath)
 	}
 
 	// the destination node is no longer needed
-	destNode->Unset();
+	if (destNode != NULL)
+		destNode->Unset();
 
 	// recurse
 	if ((fFlags & COPY_RECURSIVELY) != 0 && S_ISDIR(sourceStat.st_mode)) {
