@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app server_restart ;
+
+UsePrivateHeaders app ;
+
+# Kills and restarts the running app_server.
+SimpleTest server_restart_test :
+	server_restart_test.cpp
+	: be [ TargetLibsupc++ ]
+;

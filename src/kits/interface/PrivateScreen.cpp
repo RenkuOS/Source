@@ -32,7 +32,6 @@
 #include <AppServerLink.h>
 #include <ApplicationPrivate.h>
 #include <ServerProtocol.h>
-#include <ServerReadOnlyMemory.h>
 
 
 using namespace BPrivate;
@@ -327,10 +326,10 @@ BPrivateScreen::InvertIndex(uint8 index)
 const color_map*
 BPrivateScreen::ColorMap()
 {
-	if (be_app == NULL || BApplication::Private::ServerReadOnlyMemory() == NULL)
+	if (be_app == NULL)
 		return NULL;
 
-	return &BApplication::Private::ServerReadOnlyMemory()->colormap;
+	return BApplication::Private::ServerColorMap();
 }
 
 
