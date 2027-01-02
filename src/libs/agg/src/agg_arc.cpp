@@ -88,6 +88,8 @@ namespace agg
     {
         double ra = (fabs(m_rx) + fabs(m_ry)) / 2;
         m_da = acos(ra / (ra + 0.125 / m_scale)) * 2;
+        // It is 0 for a huge radius: vertex() would never reach the end.
+        if(!(m_da > 1e-3)) m_da = 1e-3;
         if(ccw)
         {
             while(a2 < a1) a2 += pi * 2.0;

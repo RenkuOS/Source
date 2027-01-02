@@ -15,6 +15,7 @@
 #include "View.h"
 
 #include <new>
+#include <math.h>
 #include <stdio.h>
 
 #include "AlphaMask.h"
@@ -75,6 +76,20 @@ resize_frame(IntRect& frame, uint32 resizingMode, int32 x, int32 y)
 		frame.bottom += y;
 	else if ((resizingMode & 0x00F0U) == _VIEW_CENTER_ << 4)
 		frame.bottom += y / 2;
+}
+
+
+/*!	Returns where the last tile that starts at or before \a visible starts, if
+	one of them starts at \a start and each is \a size wide. Not a number, if
+	that is impossible.
+*/
+static float
+first_tile(float start, float size, float visible)
+{
+	double distance = fmod((double)start - visible, size);
+	if (distance > 0)
+		distance -= size;
+	return visible + distance;
 }
 
 
@@ -1089,14 +1104,14 @@ View::Draw(DrawingEngine* drawingEngine, const BRegion* effectiveClipping,
 			align_rect_to_pixels(&rect);
 
 			if (fBitmapOptions & B_TILE_BITMAP_Y) {
-				// move rect up as much as needed
-				while (rect.top > redraw->Frame().top)
-					rect.OffsetBy(0.0, -(rect.Height() + 1));
+				// move rect to the first visible row of tiles
+				rect.OffsetTo(rect.left, first_tile(rect.top,
+					rect.Height() + 1, redraw->Frame().top));
 			}
 			if (fBitmapOptions & B_TILE_BITMAP_X) {
-				// move rect left as much as needed
-				while (rect.left > redraw->Frame().left)
-					rect.OffsetBy(-(rect.Width() + 1), 0.0);
+				// move rect to the first visible column of tiles
+				rect.OffsetTo(first_tile(rect.left, rect.Width() + 1,
+					redraw->Frame().left), rect.top);
 			}
 
 // XXX: locking removed because the Window keeps the engine locked

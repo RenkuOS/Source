@@ -93,6 +93,14 @@ namespace agg
                        double len2);
 
     private:
+        // The angle between two points of a round join or cap. The limit keeps
+        // the number of points small for a huge width, where it would be 0.
+        double arc_step() const
+        {
+            double da = acos(m_width_abs / (m_width_abs + 0.125 / m_approx_scale)) * 2;
+            return da > 1e-3 ? da : 1e-3;
+        }
+
         void calc_arc(VertexConsumer& out_vertices,
                       double x,   double y,
                       double dx1, double dy1,
@@ -163,7 +171,7 @@ namespace agg
     {
         double a1 = atan2(dy1 * m_width_sign, dx1 * m_width_sign);
         double a2 = atan2(dy2 * m_width_sign, dx2 * m_width_sign);
-        double da = acos(m_width_abs / (m_width_abs + 0.125 / m_approx_scale)) * 2;
+        double da = arc_step();
         int i, n;
 
 
@@ -314,7 +322,7 @@ namespace agg
         }
         else
         {
-            double da = acos(m_width_abs / (m_width_abs + 0.125 / m_approx_scale)) * 2;
+            double da = arc_step();
             double a1;
             int i;
             int n = int(pi / da);
