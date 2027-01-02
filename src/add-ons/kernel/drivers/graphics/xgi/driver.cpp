@@ -151,6 +151,15 @@ struct DeviceInfo {
 	 * never against device->sharedInfo->ioBase/ioSize. */
 	uint16		ioBase;
 	uint16		ioSize;
+	/* Kernel-private copies of the area/semaphore IDs this driver itself
+	 * created, for the kernel's own teardown (unmap_device(),
+	 * uninit_device()) - same reasoning as ioBase/ioSize above: the
+	 * same-named fields in SharedInfo live in a clone-writable area, so
+	 * a program could overwrite them and make the kernel delete_area()/
+	 * delete_sem() an id it doesn't own instead of its own resources. */
+	area_id		regsArea;
+	area_id		frameBufferArea;
+	sem_id		engineLockSem;
 };
 
 static DeviceInfo		gDeviceInfo[MAX_DEVICES];
@@ -423,17 +432,21 @@ map_device(DeviceInfo& device)
 		" BAR1 regs=0x%" B_PRIxPHYSADDR " size=%" B_PRIu32 "\n",
 		fbBase, (uint32)vramSize, regsBase, (uint32)regsSize);
 
-	/* MMIO registers must be uncached: without B_UNCACHED_MEMORY this
-	 * defaults to the same cacheable (write-back) type as normal RAM,
-	 * so reads can return a stale CPU-cached snapshot instead of the
-	 * live register value (writes still eventually reach the device via
-	 * cache flush, which is why writes "worked" but reads never did). */
+	/* MMIO registers must be uncached, explicitly: B_ANY_KERNEL_ADDRESS
+	 * alone already defaults to this, but relying on that silently meant
+	 * a reader couldn't tell from this call alone why it's safe - without
+	 * it (e.g. the default for B_ANY_KERNEL_BLOCK_ADDRESS below), this
+	 * would map the same cacheable (write-back) type as normal RAM, so
+	 * reads could return a stale CPU-cached snapshot instead of the live
+	 * register value (writes still eventually reach the device via cache
+	 * flush, which is why writes "worked" but reads never did). */
 	shared.regsArea = map_physical("xgi regs", regsBase, regsSize,
-		B_ANY_KERNEL_ADDRESS,
+		B_ANY_KERNEL_ADDRESS | B_UNCACHED_MEMORY,
 		B_KERNEL_READ_AREA | B_KERNEL_WRITE_AREA | B_CLONEABLE_AREA,
 		(void**)&device.regs);
 	if (shared.regsArea < B_OK)
 		return shared.regsArea;
+	device.regsArea = shared.regsArea;
 
 	shared.regsPCI = regsBase;
 	shared.regsSize = regsSize;
@@ -451,9 +464,11 @@ map_device(DeviceInfo& device)
 	if (shared.frameBufferArea < B_OK) {
 		delete_area(shared.regsArea);
 		shared.regsArea = -1;
+		device.regsArea = -1;
 		device.regs = NULL;
 		return shared.frameBufferArea;
 	}
+	device.frameBufferArea = shared.frameBufferArea;
 
 	shared.frameBufferPCI = fbBase;
 	shared.frameBufferSize = vramSize;
@@ -511,11 +526,18 @@ unmap_device(DeviceInfo& device)
 	SharedInfo& shared = *device.sharedInfo;
 	XGI_TRACE("unmap_device %s\n", device.name);
 
-	if (shared.regsArea >= B_OK)
-		delete_area(shared.regsArea);
-	if (shared.frameBufferArea >= B_OK)
-		delete_area(shared.frameBufferArea);
+	/* Delete by the kernel-private copies (device.regsArea/
+	 * frameBufferArea), not the same-named SharedInfo fields: SharedInfo
+	 * lives in an area the accelerant clones R/W, so a program could have
+	 * overwritten those with an arbitrary area_id and made delete_area()
+	 * tear down something this driver doesn't own. */
+	if (device.regsArea >= B_OK)
+		delete_area(device.regsArea);
+	if (device.frameBufferArea >= B_OK)
+		delete_area(device.frameBufferArea);
 
+	device.regsArea = -1;
+	device.frameBufferArea = -1;
 	shared.regsArea = -1;
 	shared.frameBufferArea = -1;
 	shared.frameBuffer = NULL;
@@ -605,6 +627,7 @@ init_device(DeviceInfo& device)
 	/* Initialize 2D engine synchronization lock */
 	device.sharedInfo->engine.lock.Init("xgi engine lock");
 	device.sharedInfo->engine.count = 0;
+	device.engineLockSem = device.sharedInfo->engine.lock.sem;
 
 	status_t status = map_device(device);
 	if (status != B_OK) {
@@ -633,9 +656,16 @@ static void
 uninit_device(DeviceInfo& device)
 {
 	XGI_TRACE("uninit_device %s\n", device.name);
-	if (device.sharedInfo != NULL) {
-		device.sharedInfo->engine.lock.Destroy();
+	/* Delete by the kernel-private copy (device.engineLockSem), not
+	 * device.sharedInfo->engine.lock.sem: that field lives in the same
+	 * accelerant-clonable SharedInfo area as regsArea/frameBufferArea
+	 * above, so it's subject to the same tampering. */
+	if (device.engineLockSem >= B_OK) {
+		delete_sem(device.engineLockSem);
+		device.engineLockSem = -1;
 	}
+	if (device.sharedInfo != NULL)
+		device.sharedInfo->engine.lock.sem = -1;
 	unmap_device(device);
 	if (device.sharedArea >= B_OK)
 		delete_area(device.sharedArea);
