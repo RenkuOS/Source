@@ -78,8 +78,18 @@ test_palettes_and_wcag_contrast()
 			rgb_color pal[kColorWhichCount];
 			BuildPalette(d == 1, accent, pal);
 			if (d == 0) {
-				CHECK(color_at(pal, B_WINDOW_TAB_COLOR) == gold
-					&& color_at(pal, B_CONTROL_HIGHLIGHT_COLOR) == accent, "light gold tab + accent");
+				CHECK(color_at(pal, B_WINDOW_TAB_COLOR) == gold,
+					"light gold tab");
+				if (p == 0) {
+					for (int32 i = 0; i < kColorWhichCount - 1; ++i) {
+						CHECK(pal[i] == kCuratedLightColors[i],
+							"default light idempotent with kCuratedLightColors");
+					}
+				} else {
+					CHECK(color_at(pal, B_CONTROL_HIGHLIGHT_COLOR) == accent
+						&& color_at(pal, B_STATUS_BAR_COLOR) == accent,
+						"light non-default accent");
+				}
 			} else {
 				CHECK(color_at(pal, B_PANEL_BACKGROUND_COLOR) == dPanel
 					&& color_at(pal, B_DOCUMENT_BACKGROUND_COLOR) == dDoc
@@ -113,6 +123,28 @@ test_schedule_and_modes()
 		&& ResolveEffectiveDark(B_APPEARANCE_DARK, overnight, 12)
 		&& ResolveEffectiveDark(B_APPEARANCE_AUTO, overnight, 22)
 		&& !ResolveEffectiveDark(B_APPEARANCE_AUTO, overnight, 12), "effective dark");
+
+	// Preset lookup, schedule equality, and HH:00 formatting for Appearance UI
+	for (int32 p = 0; p < kAccentPresetCount; ++p) {
+		rgb_color noAlpha = kAccentPresets[p].color;
+		noAlpha.alpha = 0;
+		CHECK(FindAccentPresetIndex(kAccentPresets[p].color) == p
+			&& FindAccentPresetIndex(noAlpha) == p, "preset lookup");
+	}
+	const rgb_color customAccent = { 12, 34, 56, 255 };
+	appearance_schedule sameAsDefault = { 19, 7 };
+	CHECK(FindAccentPresetIndex(customAccent) == -1
+		&& SchedulesEqual(overnight, sameAsDefault)
+		&& !SchedulesEqual(overnight, daytime), "custom preset & schedule eq");
+
+	static const struct { uint8 h; const char* s; } kHours[] = {
+		{ 0, "00:00" }, { 7, "07:00" }, { 19, "19:00" }, { 23, "23:00" }
+	};
+	for (size_t i = 0; i < sizeof(kHours) / sizeof(kHours[0]); ++i) {
+		char buf[8];
+		FormatScheduleHour(kHours[i].h, buf, sizeof(buf));
+		CHECK(strcmp(buf, kHours[i].s) == 0, "format schedule hour");
+	}
 }
 
 #ifndef APPEARANCE_THEME_HOST_TEST
@@ -165,7 +197,29 @@ int main(int argc, char** argv)
 	test_schedule_and_modes();
 #ifndef APPEARANCE_THEME_HOST_TEST
 	test_no_app_safety();
-	if (argc > 1 && strcmp(argv[1], "--live") == 0) test_live_app_server_roundtrip();
+	if (argc > 1 && strcmp(argv[1], "--live") == 0)
+		test_live_app_server_roundtrip();
+	else if (argc >= 3 && strcmp(argv[1], "--apply") == 0) {
+		BApplication app("application/x-vnd.Renku-AppearanceThemeTest");
+		appearance_mode mode = B_APPEARANCE_LIGHT;
+		if (strcmp(argv[2], "dark") == 0)
+			mode = B_APPEARANCE_DARK;
+		else if (strcmp(argv[2], "auto") == 0)
+			mode = B_APPEARANCE_AUTO;
+		if (argc >= 4) {
+			int idx = atoi(argv[3]);
+			if (idx >= 0
+				&& idx < BPrivate::AppearanceTheme::kAccentPresetCount) {
+				set_ui_accent_color(
+					BPrivate::AppearanceTheme::kAccentPresets[idx].color);
+			}
+		}
+		if (set_ui_appearance_mode(mode) != B_OK) {
+			fprintf(stderr, "set_ui_appearance_mode failed\n");
+			return 1;
+		}
+		return 0;
+	}
 #else
 	(void)argc; (void)argv;
 #endif
