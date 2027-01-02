@@ -99,9 +99,17 @@ public:
 									uint64* _sequence = NULL);
 	virtual bool				SupportsCompositionLayers() const;
 	virtual bool				SupportsUnderlayLayers() const;
+	virtual bool				SupportsDeferredLayerPresent() const;
+	virtual bool				SupportsLayerCapture() const;
 	virtual bool				HasActiveCompositionLayers() const;
 	virtual status_t			CaptureFrame(void* buffer, uint32 bytesPerRow,
 									const fill_rect_params& source,
+									uint32 width, uint32 height,
+									color_space space);
+	virtual status_t			CaptureLayerBuffer(
+									accelerant_buffer_handle buffer,
+									team_id ownerTeam, uint32 flags,
+									void* dst, uint32 bytesPerRow,
 									uint32 width, uint32 height,
 									color_space space);
 
@@ -119,6 +127,8 @@ public:
 	virtual	status_t			PresentRegion(const BRegion& region);
 	virtual	void				SetPageFlipping(bool enable);
 	virtual	void				SetDamageReporting(bool complete);
+	virtual	void				BeginFrontBufferBatch();
+	virtual	bool				EndFrontBufferBatch();
 
 protected:
 	virtual	void				_CopyBackToFront(/*const*/ BRegion& region);
@@ -205,6 +215,11 @@ private:
 			bool				fDamageReportingRequested;
 			bool				fHasBackBuffer;
 			accelerant_get_present_feedback fAccGetPresentFeedback;
+			enum { kMaxFrontBatchRects = 64 };
+	mutable	BLocker				fFrontBatchLock;
+	mutable	int32				fFrontBatchDepth;
+	mutable	uint32				fFrontBatchCount;
+	mutable	fill_rect_params	fFrontBatchRects[kMaxFrontBatchRects];
 			thread_id			fDisplayThread;
 			sem_id				fDisplayQuitSem;
 			bool				fInternalPanelOn;

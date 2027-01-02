@@ -148,6 +148,9 @@ AccelerantHWInterface::AccelerantHWInterface()
 	fDamageReportingRequested(false),
 	fHasBackBuffer(false),
 	fAccGetPresentFeedback(NULL),
+	fFrontBatchLock("front buffer batch"),
+	fFrontBatchDepth(0),
+	fFrontBatchCount(0),
 	fDisplayThread(-1),
 	fDisplayQuitSem(-1),
 	fInternalPanelOn(true),
@@ -1863,6 +1866,22 @@ AccelerantHWInterface::SupportsUnderlayLayers() const
 
 
 bool
+AccelerantHWInterface::SupportsDeferredLayerPresent() const
+{
+	return SupportsCompositionLayers()
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_DEFER_PRESENT) != 0;
+}
+
+
+bool
+AccelerantHWInterface::SupportsLayerCapture() const
+{
+	return SupportsCompositionLayers() && fAccCaptureFrame != NULL
+		&& (fLayerCaps.flags & B_ACCELERANT_LAYER_CAP_CAPTURE) != 0;
+}
+
+
+bool
 AccelerantHWInterface::HasActiveCompositionLayers() const
 {
 	return atomic_get(&fCommittedLayerCount) > 0;
@@ -1903,6 +1922,44 @@ AccelerantHWInterface::CaptureFrame(void* buffer, uint32 bytesPerRow,
 	request.height = height;
 	request.space = space;
 	request.source = source;
+	return fAccCaptureFrame(&request);
+}
+
+
+status_t
+AccelerantHWInterface::CaptureLayerBuffer(accelerant_buffer_handle buffer,
+	team_id ownerTeam, uint32 flags, void* dst, uint32 bytesPerRow,
+	uint32 width, uint32 height, color_space space)
+{
+	AutoReadLocker _(this);
+
+	if (!SupportsLayerCapture())
+		return B_NOT_SUPPORTED;
+	if (ownerTeam < 0)
+		return B_BAD_VALUE;
+
+	bool supportedSpace = (space == B_RGB32 || space == B_RGBA32);
+	if (!composition_layer_capture_request_valid(
+			sizeof(accelerant_capture_request),
+			sizeof(accelerant_capture_request), buffer, dst, bytesPerRow,
+			width, height, supportedSpace)) {
+		return B_BAD_VALUE;
+	}
+
+	status_t status = fAccValidateLayerBuffer(buffer, ownerTeam);
+	if (status != B_OK)
+		return status;
+
+	accelerant_capture_request request;
+	memset(&request, 0, sizeof(request));
+	request.size = sizeof(request);
+	request.buffer = dst;
+	request.bytes_per_row = bytesPerRow;
+	request.width = width;
+	request.height = height;
+	request.space = space;
+	request.layer_buffer = buffer;
+	request.layer_flags = flags;
 	return fAccCaptureFrame(&request);
 }
 
@@ -2220,6 +2277,44 @@ AccelerantHWInterface::_ApplyDamageReportingLocked()
 
 
 void
+AccelerantHWInterface::BeginFrontBufferBatch()
+{
+	BAutolock _(fFrontBatchLock);
+	fFrontBatchDepth++;
+}
+
+
+bool
+AccelerantHWInterface::EndFrontBufferBatch()
+{
+	fill_rect_params localRects[kMaxFrontBatchRects];
+	uint32 count = 0;
+	{
+		BAutolock _(fFrontBatchLock);
+		if (fFrontBatchDepth <= 0)
+			return false;
+		fFrontBatchDepth--;
+		if (fFrontBatchDepth > 0)
+			return false;
+		count = fFrontBatchCount;
+		if (count > 0) {
+			memcpy(localRects, fFrontBatchRects,
+				count * sizeof(fill_rect_params));
+			fFrontBatchCount = 0;
+		}
+	}
+	if (count > 0) {
+		AutoReadLocker _(this);
+		if (fAccFlushRegion != NULL) {
+			fAccFlushRegion(localRects, count);
+			return true;
+		}
+	}
+	return false;
+}
+
+
+void
 AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
 	int32 right, int32 bottom) const
 {
@@ -2239,6 +2334,33 @@ AccelerantHWInterface::_FrontBufferChanged(int32 left, int32 top,
 
 	fill_rect_params rect = { (uint16)left, (uint16)top, (uint16)right,
 		(uint16)bottom };
+	{
+		BAutolock _(fFrontBatchLock);
+		if (fFrontBatchDepth > 0) {
+			if (fFrontBatchCount < kMaxFrontBatchRects) {
+				fFrontBatchRects[fFrontBatchCount++] = rect;
+			} else {
+				// Coalesce into bounding box when exceeding 64 rects.
+				fill_rect_params& merged = fFrontBatchRects[0];
+				for (uint32 i = 1; i < fFrontBatchCount; i++) {
+					merged.left = std::min(merged.left,
+						fFrontBatchRects[i].left);
+					merged.top = std::min(merged.top,
+						fFrontBatchRects[i].top);
+					merged.right = std::max(merged.right,
+						fFrontBatchRects[i].right);
+					merged.bottom = std::max(merged.bottom,
+						fFrontBatchRects[i].bottom);
+				}
+				merged.left = std::min(merged.left, rect.left);
+				merged.top = std::min(merged.top, rect.top);
+				merged.right = std::max(merged.right, rect.right);
+				merged.bottom = std::max(merged.bottom, rect.bottom);
+				fFrontBatchCount = 1;
+			}
+			return;
+		}
+	}
 	fAccFlushRegion(&rect, 1);
 }
 
