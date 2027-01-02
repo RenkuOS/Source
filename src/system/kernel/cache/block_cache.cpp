@@ -31,6 +31,10 @@
 #endif // !BUILDING_USERLAND_FS_SERVER
 #include "kernel_debug_config.h"
 
+#ifdef __SSE2__
+#	include <emmintrin.h>
+#endif
+
 
 // TODO: this is a naive but growing implementation to test the API:
 //	block reading/writing is not at all optimized for speed, it will
@@ -813,6 +817,34 @@ static thread_id sNotifierWriterThread;
 static DoublyLinkedListLink<block_cache> sMarkCache;
 	// TODO: this only works if the link is the first entry of block_cache
 static object_cache* sBlockCache;
+
+
+#if BLOCK_CACHE_DEBUG_CHANGED
+/*!	Like memcmp() == 0, but faster: this runs every time a block is put. */
+static inline bool
+blocks_equal(const void* _a, const void* _b, size_t size)
+{
+#ifdef __SSE2__
+	const __m128i* a = (const __m128i*)_a;
+	const __m128i* b = (const __m128i*)_b;
+	for (; size >= 64; size -= 64) {
+		__m128i equal = _mm_cmpeq_epi8(_mm_loadu_si128(a),
+			_mm_loadu_si128(b));
+		for (int i = 1; i < 4; i++) {
+			equal = _mm_and_si128(equal, _mm_cmpeq_epi8(
+				_mm_loadu_si128(a + i), _mm_loadu_si128(b + i)));
+		}
+		if (_mm_movemask_epi8(equal) != 0xffff)
+			return false;
+		a += 4;
+		b += 4;
+	}
+	_a = a;
+	_b = b;
+#endif
+	return memcmp(_a, _b, size) == 0;
+}
+#endif
 
 
 static void mark_block_busy_reading(block_cache* cache, cached_block* block);
@@ -2141,7 +2173,8 @@ put_cached_block(block_cache* cache, cached_block* block,
 {
 #if BLOCK_CACHE_DEBUG_CHANGED
 	if (block->compare != NULL
-			&& memcmp(block->current_data, block->compare, cache->block_size) != 0) {
+			&& !blocks_equal(block->current_data, block->compare,
+				cache->block_size)) {
 		if (writeLocker != NULL && !writeLocker->IsLocked()) {
 			rw_lock_read_unlock(&cache->lock);
 			writeLocker->Lock();
@@ -4063,7 +4096,9 @@ block_cache_get_etc(void* _cache, off_t blockNumber, const void** _block)
 	}
 
 #if BLOCK_CACHE_DEBUG_CHANGED
-	if (block->compare == NULL) {
+	// A dirty block never has a copy to compare with. The check here is only to
+	// avoid the lock, it is repeated below.
+	if (block->compare == NULL && !block->is_dirty) {
 		if (!writeLocker.IsLocked())
 			writeLocker.Lock();
 
