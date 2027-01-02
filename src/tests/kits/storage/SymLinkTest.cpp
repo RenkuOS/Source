@@ -18,6 +18,7 @@
 #include <cppunit/TestFixture.h>
 #include <cppunit/extensions/HelperMacros.h>
 
+#include "LongSymLinkVolume.h"
 #include "NodeTest.h"
 
 
@@ -113,6 +114,7 @@ class SymLinkTest : public NodeTest {
 	CPPUNIT_TEST(NullPath_MakeLinkedPathDirPath_ReturnsBadValue);
 	CPPUNIT_TEST(NullDirPath_MakeLinkedPathDirPath_ReturnsBadValue);
 	CPPUNIT_TEST(NullDirAndPath_MakeLinkedPathDirPath_ReturnsBadValue);
+	CPPUNIT_TEST(LongLink_MakeLinkedPathDirPath_ReturnsNameTooLong);
 
 	CPPUNIT_TEST(Uninitialized_MakeLinkedPathDirPtr_ReturnsError);
 	CPPUNIT_TEST(ExistingAbsDirLink_MakeLinkedPathDirPtr_ReturnsOk);
@@ -834,6 +836,26 @@ public:
 					   == (ssize_t)strlen(entryPath.Path()));
 		CPPUNIT_ASSERT_EQUAL(B_OK, path.InitCheck());
 		CPPUNIT_ASSERT(entryPath == path);
+	}
+
+	void LongLink_MakeLinkedPathDirPath_ReturnsNameTooLong()
+	{
+		LongSymLinkVolume volume;
+		CPPUNIT_ASSERT(volume.IsMounted());
+
+		BSymLink link(volume.LinkPath());
+		CPPUNIT_ASSERT_EQUAL(B_OK, link.InitCheck());
+
+		// ReadLink() returns the full length and a truncated string ...
+		char buffer[B_PATH_NAME_LENGTH];
+		CPPUNIT_ASSERT_EQUAL((ssize_t)4095,
+			link.ReadLink(buffer, sizeof(buffer)));
+		CPPUNIT_ASSERT_EQUAL(sizeof(buffer) - 1, strlen(buffer));
+
+		// ... which MakeLinkedPath() must not turn into a path.
+		BPath path;
+		CPPUNIT_ASSERT_EQUAL((ssize_t)B_NAME_TOO_LONG,
+			link.MakeLinkedPath("/tmp", &path));
 	}
 
 	void NullPath_MakeLinkedPathDirPath_ReturnsBadValue()
