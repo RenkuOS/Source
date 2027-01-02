@@ -574,8 +574,18 @@ Window::MoveBy(int32 x, int32 y, bool moveStack)
 	if (x == 0 && y == 0)
 		return;
 
+	const BPoint oldLeftTop = fFrame.LeftTop();
 	fFrame.OffsetBy(x, y);
 	_PropagatePosition();
+
+	if (fCurrentWorkspace < 0) {
+		// The window will be shown where its anchor is. It can have another
+		// place on each of its workspaces; only the one it had is moved.
+		for (int32 i = 0; i < kMaxWorkspaces; i++) {
+			if (fAnchor[i].position == oldLeftTop || fWorkspaces == 1UL << i)
+				fAnchor[i].position = fFrame.LeftTop();
+		}
+	}
 
 	// take along the dirty region which is not
 	// processed yet

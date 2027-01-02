@@ -1883,8 +1883,10 @@ Desktop::MoveWindowBy(Window* window, float x, float y, int32 workspace)
 					_WindowChanged(stackWindow);
 				}
 			}
-		} else
+		} else {
 			window->MoveBy((int32)x, (int32)y);
+			_WindowChanged(window);
+		}
 
 		NotifyWindowMoved(window);
 		return;
