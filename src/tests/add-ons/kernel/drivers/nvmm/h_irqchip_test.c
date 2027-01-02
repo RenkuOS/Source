@@ -34,14 +34,12 @@ static void
 test_vlapic_logic(void)
 {
 	/* TDCR divisor decoding */
-	assert(nvmm_vlapic_tdcr_divisor(0x0) == 2);
-	assert(nvmm_vlapic_tdcr_divisor(0x1) == 4);
-	assert(nvmm_vlapic_tdcr_divisor(0x2) == 8);
-	assert(nvmm_vlapic_tdcr_divisor(0x3) == 16);
-	assert(nvmm_vlapic_tdcr_divisor(0x8) == 32);
-	assert(nvmm_vlapic_tdcr_divisor(0x9) == 64);
-	assert(nvmm_vlapic_tdcr_divisor(0xA) == 128);
-	assert(nvmm_vlapic_tdcr_divisor(0xB) == 1);
+	static const struct { uint32_t val, div; } tdcr[] = {
+		{0x0, 2}, {0x1, 4}, {0x2, 8}, {0x3, 16},
+		{0x8, 32}, {0x9, 64}, {0xA, 128}, {0xB, 1}
+	};
+	for (size_t i = 0; i < sizeof(tdcr) / sizeof(tdcr[0]); i++)
+		assert(nvmm_vlapic_tdcr_divisor(tdcr[i].val) == tdcr[i].div);
 
 	/* Highest bit scan including bit 31 (vectors 31, 63, 255) without UB */
 	uint32_t words[8];
@@ -158,6 +156,19 @@ test_vlapic_reset_and_msi_logic(void)
 	assert(nvmm_msi_decode(0xFEE00000ULL, 0x10U, &msi, &bad_addr));
 	assert(!bad_addr && msi.vector == 0x10U);
 
+	/* PPR and TPR/ISR priority masking */
+	uint32_t irr[8], isr[8];
+	memset(irr, 0, sizeof(irr));
+	memset(isr, 0, sizeof(isr));
+	irr[0x31 / 32U] |= (1U << (0x31 % 32U));
+	assert(nvmm_vlapic_deliverable_vector(irr, 0x00U, isr) == 0x31U);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0x30U, isr) == 0U);
+	isr[0xEC / 32U] |= (1U << (0xEC % 32U));
+	assert(nvmm_vlapic_ppr(0x00U, isr) == 0xE0U);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0x00U, isr) == 0U);
+	irr[0xF0 / 32U] |= (1U << (0xF0 % 32U));
+	assert(nvmm_vlapic_deliverable_vector(irr, 0x00U, isr) == 0xF0U);
+
 	/* Delivery mode filtering: only Fixed (0) and Lowest Priority (1) deliverable */
 	for (uint32_t dm = 0; dm < 8U; dm++) {
 		uint32_t data = (dm << 8) | 0x60U;
@@ -168,12 +179,144 @@ test_vlapic_reset_and_msi_logic(void)
 }
 
 
+static void
+test_vlapic_security_hardening(void)
+{
+	/* SEC-19: host LAPIC timer period floor (>= 250 us; set to 300 us) */
+	assert(NVMM_VLAPIC_MIN_PERIOD_US >= 250U);
+	assert(nvmm_vlapic_timer_period_us(0U, 1U) == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(nvmm_vlapic_timer_period_us(1U, 1U) == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(nvmm_vlapic_timer_period_us(299999U, 1U) == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(nvmm_vlapic_timer_period_us(300000U, 1U) == 300ULL);
+	assert(nvmm_vlapic_timer_period_us(1000000U, 16U) == 16000ULL);
+	assert(nvmm_vlapic_timer_period_us(1000000U, 0U) == 1000ULL);
+	uint64_t rem = 0ULL;
+	assert(nvmm_vlapic_oneshot_delay_us(10000ULL, 8000ULL, &rem) && rem == 2000ULL);
+	assert(nvmm_vlapic_oneshot_delay_us(10000ULL, 9950ULL, &rem) && rem == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(!nvmm_vlapic_oneshot_delay_us(10000ULL, 20000ULL, &rem) && rem == 0ULL);
+
+	/* Rebase TDCR mid-countdown: 1M ticks at div 16, switch to div 1 after 8ms keeps 500k ticks */
+	int64_t rebased = 0;
+	assert(nvmm_vlapic_rebased_load_time(8000ULL, 16U, 1U, 1000000U, false, 50000, &rebased));
+	assert(rebased == 50000 - 500);
+	assert(nvmm_vlapic_oneshot_delay_us(nvmm_vlapic_timer_period_us(1000000U, 1U),
+	    (uint64_t)(50000 - rebased), &rem) && rem == 500ULL);
+	/* 1 tick left at div 16 -> div 1 clamps < 1ms elapsed so interrupt still fires */
+	assert(nvmm_vlapic_rebased_load_time(15999ULL, 16U, 1U, 1000000U, false, 50000, &rebased));
+	assert(nvmm_vlapic_oneshot_delay_us(1000ULL, (uint64_t)(50000 - rebased), &rem)
+	    && rem == NVMM_VLAPIC_MIN_PERIOD_US);
+	assert(!nvmm_vlapic_rebased_load_time(16000ULL, 16U, 1U, 1000000U, false, 50000, &rebased));
+	/* Expired 100us@div1 at 150us -> div128: keeps elapsed >= full_new_us and TMCCT == 0 */
+	assert(!nvmm_vlapic_rebased_load_time(150ULL, 1U, 128U, 100000U, false, 50000, &rebased));
+	assert(rebased == 50000 - 12800);
+	assert(nvmm_vlapic_tmcct_remaining(100000U, 128U, false, (uint64_t)(50000 - rebased)) == 0U);
+	assert(!nvmm_vlapic_oneshot_delay_us(nvmm_vlapic_timer_period_us(100000U, 128U),
+	    (uint64_t)(50000 - rebased), &rem));
+
+	/* SEC-57: architectural read-only APIC registers & OOB offsets blocked */
+	static const uint32_t ro[] = {
+		0x0020U, 0x0030U, 0x0090U, 0x00A0U, 0x00C0U, 0x0390U, 0x0400U, 0x0FFCU
+	};
+	for (size_t i = 0; i < sizeof(ro) / sizeof(ro[0]); i++)
+		assert(nvmm_vlapic_reg_is_readonly(ro[i]));
+	for (uint32_t off = 0x0100U; off < 0x0280U; off += 4U)
+		assert(nvmm_vlapic_reg_is_readonly(off));
+
+	/* Writable APIC registers remain permitted */
+	static const uint32_t rw[] = {
+		0x0080U, 0x00B0U, 0x00D0U, 0x00E0U, 0x00F0U, 0x0280U, 0x0300U, 0x0310U,
+		0x0320U, 0x0330U, 0x0340U, 0x0350U, 0x0360U, 0x0370U, 0x0380U, 0x03E0U
+	};
+	for (size_t i = 0; i < sizeof(rw) / sizeof(rw[0]); i++)
+		assert(!nvmm_vlapic_reg_is_readonly(rw[i]));
+}
+
+
+static void
+test_vlapic_ppr_masked_irr_no_livelock(void)
+{
+	uint32_t irr[8] = {0};
+	uint32_t isr[8] = {0};
+
+	/* Timer vector 0xec in-service (PPR class 0xe0); lower MSI 0x30 in IRR */
+	isr[0xec / 32] = 1U << (0xec % 32);
+	irr[0x30 / 32] = 1U << (0x30 % 32);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0U);
+
+	/* Same-class vector 0xef in IRR is still masked by 0xec in ISR */
+	irr[0xef / 32] |= 1U << (0xef % 32);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0U);
+
+	/* Higher-class IPI 0xfd in IRR preempts 0xec in ISR */
+	irr[0xfd / 32] |= 1U << (0xfd % 32);
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0xfdU);
+
+	/* After EOI clears 0xec and 0xfd is cleared, 0x30 becomes deliverable */
+	irr[0xfd / 32] &= ~(1U << (0xfd % 32));
+	irr[0xef / 32] &= ~(1U << (0xef % 32));
+	isr[0xec / 32] = 0;
+	assert(nvmm_vlapic_deliverable_vector(irr, 0, isr) == 0x30U);
+
+	/* TPR class 0x30 masks 0x30 in IRR */
+	assert(nvmm_vlapic_deliverable_vector(irr, 0x30U, isr) == 0U);
+}
+
+
+static void
+test_vlapic_tsc_deadline_logic(void)
+{
+	bool expired = false;
+	const uint64_t min_us = 300ULL;
+	const uint64_t max_us = 3600000000ULL;
+
+	assert(nvmm_vlapic_lvt_timer_mode(0U << 17) == NVMM_VLAPIC_TIMER_MODE_ONESHOT);
+	assert(nvmm_vlapic_lvt_timer_mode(1U << 17) == NVMM_VLAPIC_TIMER_MODE_PERIODIC);
+	assert(nvmm_vlapic_lvt_timer_mode(2U << 17) == NVMM_VLAPIC_TIMER_MODE_TSCDEADLINE);
+
+	/* Disarmed (deadline == 0) */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(0ULL, 100000ULL, 2500000ULL,
+	    min_us, max_us, &expired) == 0ULL);
+	assert(!expired);
+
+	/* Immediate expiry (deadline <= now_tsc) */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(100000ULL, 100000ULL, 2500000ULL,
+	    min_us, max_us, &expired) == 0ULL);
+	assert(expired);
+	assert(nvmm_vlapic_tsc_deadline_delay_us(99999ULL, 100000ULL, 2500000ULL,
+	    min_us, max_us, &expired) == 0ULL);
+	assert(expired);
+
+	/* Exact 1 ms at 2.5 GHz (2,500,000 kHz -> 2,500,000 ticks = 1000 us) */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(1000000ULL + 2500000ULL, 1000000ULL,
+	    2500000ULL, min_us, max_us, &expired) == 1000ULL);
+	assert(!expired);
+
+	/* Sub-minimum delta clamped to min_us */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(1000000ULL + 100ULL, 1000000ULL,
+	    2500000ULL, min_us, max_us, &expired) == min_us);
+	assert(!expired);
+
+	/* Huge delta clamped to max_us without uint64 overflow */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(UINT64_MAX, 0ULL,
+	    2500000ULL, min_us, max_us, &expired) == max_us);
+	assert(!expired);
+
+	/* Zero tsc_khz safely falls back to 2 GHz */
+	assert(nvmm_vlapic_tsc_deadline_delay_us(2000000ULL, 0ULL,
+	    0ULL, min_us, max_us, &expired) == 1000ULL);
+	assert(!expired);
+}
+
+
 int
 main(void)
 {
 	test_vlapic_logic();
 	test_vmx_irq_state_logic();
 	test_vlapic_reset_and_msi_logic();
+	test_vlapic_security_hardening();
+	test_vlapic_ppr_masked_irr_no_livelock();
+	test_vlapic_tsc_deadline_logic();
 	printf("h_irqchip_test: all tests passed\n");
 	return 0;
 }
