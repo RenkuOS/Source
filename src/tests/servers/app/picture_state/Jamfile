@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app picture_state ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest picture_state_test :
+	picture_state_test.cpp
+	: be [ TargetLibsupc++ ]
+;
