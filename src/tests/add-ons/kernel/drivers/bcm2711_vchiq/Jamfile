@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests add-ons kernel drivers bcm2711_vchiq ;
+
+# The shared memory part of the bcm2711_vchiq module; it also builds and
+# runs on any host (see the file).
+SubDirHdrs [ FDirName $(HAIKU_TOP) src add-ons kernel generic bcm2711_vchiq ] ;
+
+SimpleTest vchiq_protocol_test :
+	vchiq_protocol_test.cpp
+;
+
+# bcm2711_audio_tone: a tone through bcm2711_audio, on the Raspberry Pi 4
+# itself
+UsePrivateHeaders audio ;
+
+SimpleTest bcm2711_audio_tone :
+	bcm2711_audio_tone.cpp
+;
