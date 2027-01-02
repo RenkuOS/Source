@@ -1609,7 +1609,7 @@ fssh_block_cache_sync_etc(void* _cache, fssh_off_t blockNumber,
 }
 
 
-void
+fssh_status_t
 fssh_block_cache_discard(void* _cache, fssh_off_t blockNumber,
 	fssh_size_t numBlocks)
 {
@@ -1622,8 +1622,11 @@ fssh_block_cache_discard(void* _cache, fssh_off_t blockNumber,
 		if (block == NULL)
 			continue;
 
-		if (block->previous_transaction != NULL)
-			write_cached_block(cache, block);
+		if (block->previous_transaction != NULL) {
+			fssh_status_t status = write_cached_block(cache, block);
+			if (status != FSSH_B_OK)
+				return status;
+		}
 
 		if (block->unused) {
 			cache->unused_blocks.Remove(block);
@@ -1631,14 +1634,18 @@ fssh_block_cache_discard(void* _cache, fssh_off_t blockNumber,
 		} else {
 			if (block->transaction != NULL && block->parent_data != NULL
 				&& block->parent_data != block->current_data) {
-				fssh_panic("Discarded block %" FSSH_B_PRIdOFF " has already "
-					"been changed in this transaction!", blockNumber);
+				fssh_dprintf("block_cache_discard(): block %" FSSH_B_PRIdOFF
+					" has already been changed in this transaction!\n",
+					blockNumber);
+				return FSSH_B_BAD_DATA;
 			}
 
 			// mark it as discarded (in the current transaction only, if any)
 			block->discard = true;
 		}
 	}
+
+	return FSSH_B_OK;
 }
 
 

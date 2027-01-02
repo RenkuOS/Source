@@ -63,7 +63,7 @@ extern status_t block_cache_set_num_blocks(void *cache, off_t numBlocks);
 extern status_t block_cache_sync(void *cache);
 extern status_t block_cache_sync_etc(void *cache, off_t blockNumber,
 					size_t numBlocks);
-extern void block_cache_discard(void *cache, off_t blockNumber,
+extern status_t block_cache_discard(void *cache, off_t blockNumber,
 					size_t numBlocks);
 extern status_t block_cache_make_writable(void *cache, off_t blockNumber,
 					int32 transaction);
