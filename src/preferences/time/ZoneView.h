@@ -21,7 +21,6 @@ class BMessage;
 class BOutlineListView;
 class BPopUpMenu;
 class BRadioButton;
-class BTimeZone;
 class TimeZoneListItem;
 class TimeZoneListView;
 class TTZDisplay;
@@ -43,6 +42,9 @@ private:
 			void				_UpdateDateTime(BMessage* message);
 
 			void				_SetSystemTimeZone();
+			void				_SetSystemTimeZone(const BTimeZone& timeZone,
+									TimeZoneListItem* item);
+			void				_SelectCurrentZone();
 
 			void				_UpdatePreview();
 			void				_UpdateCurrent();
@@ -69,9 +71,13 @@ private:
 			bool				fUseGmtTime;
 			bool				fOldUseGmtTime;
 
+			BTimeZone			fCurrentTimeZone;
+			BTimeZone			fOldTimeZone;
 			TimeZoneListItem*	fCurrentZoneItem;
+				// NULL if the time zone is not in the list
 			TimeZoneListItem*	fOldZoneItem;
 			bool				fInitialized;
+			bool				fSelectionShown;
 
 			BTimeFormat			fTimeFormat;
 };
