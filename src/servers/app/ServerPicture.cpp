@@ -13,6 +13,7 @@
 #include "ServerPicture.h"
 
 #include <new>
+#include <math.h>
 #include <stdio.h>
 #include <syslog.h>
 #include <stack>
@@ -718,6 +719,7 @@ CanvasCallbacks::PopState()
 
 	BPoint p(0, 0);
 	fCanvas->PenToScreenTransform().Apply(&p);
+	p.Set(floorf(p.x), floorf(p.y));
 	fCanvas->GetDrawingEngine()->SetDrawState(fCanvas->CurrentState(),
 		(int32)p.x, (int32)p.y);
 }
@@ -951,7 +953,8 @@ CanvasCallbacks::SetTransform(const BAffineTransform& transform)
 
 	fCanvas->CurrentState()->SetTransform(transform);
 	fCanvas->GetDrawingEngine()->SetTransform(
-		fCanvas->CurrentState()->CombinedTransform(), leftTop.x, leftTop.y);
+		fCanvas->CurrentState()->CombinedTransform(), floorf(leftTop.x),
+		floorf(leftTop.y));
 }
 
 
@@ -965,7 +968,8 @@ CanvasCallbacks::TranslateBy(double x, double y)
 	transform.PreTranslateBy(x, y);
 	fCanvas->CurrentState()->SetTransform(transform);
 	fCanvas->GetDrawingEngine()->SetTransform(
-		fCanvas->CurrentState()->CombinedTransform(), leftTop.x, leftTop.y);
+		fCanvas->CurrentState()->CombinedTransform(), floorf(leftTop.x),
+		floorf(leftTop.y));
 }
 
 
@@ -979,7 +983,8 @@ CanvasCallbacks::ScaleBy(double x, double y)
 	transform.PreScaleBy(x, y);
 	fCanvas->CurrentState()->SetTransform(transform);
 	fCanvas->GetDrawingEngine()->SetTransform(
-		fCanvas->CurrentState()->CombinedTransform(), leftTop.x, leftTop.y);
+		fCanvas->CurrentState()->CombinedTransform(), floorf(leftTop.x),
+		floorf(leftTop.y));
 }
 
 
@@ -993,7 +998,8 @@ CanvasCallbacks::RotateBy(double angleRadians)
 	transform.PreRotateBy(angleRadians);
 	fCanvas->CurrentState()->SetTransform(transform);
 	fCanvas->GetDrawingEngine()->SetTransform(
-		fCanvas->CurrentState()->CombinedTransform(), leftTop.x, leftTop.y);
+		fCanvas->CurrentState()->CombinedTransform(), floorf(leftTop.x),
+		floorf(leftTop.y));
 }
 
 
