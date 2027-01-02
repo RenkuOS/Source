@@ -1686,6 +1686,12 @@ Desktop::ShowWindow(Window* window)
 	window->SetHidden(false);
 	fFocusList.AddWindow(window);
 
+	if (window->HasWorkspacesViews()) {
+		// find workspaces views in view hierarchy
+		BAutolock _(fWorkspacesLock);
+		window->FindWorkspacesViews(fWorkspacesViews);
+	}
+
 	// If the window is on the current workspace, we'll show it. Special
 	// handling for floating windows, as they can only be shown if their
 	// subset is.
@@ -1698,12 +1704,6 @@ Desktop::ShowWindow(Window* window)
 		// then we don't need to send the fake mouse event either
 		_WindowChanged(window);
 		return;
-	}
-
-	if (window->HasWorkspacesViews()) {
-		// find workspaces views in view hierarchy
-		BAutolock _(fWorkspacesLock);
-		window->FindWorkspacesViews(fWorkspacesViews);
 	}
 
 	// If the mouse cursor is directly over the newly visible window,

@@ -306,3 +306,4 @@ SubInclude HAIKU_TOP src tests servers app window_invalidation ;
 SubInclude HAIKU_TOP src tests servers app window_preview ;
 SubInclude HAIKU_TOP src tests servers app workspace_activated ;
 SubInclude HAIKU_TOP src tests servers app workspace_switcher ;
+SubInclude HAIKU_TOP src tests servers app workspaces_view ;
