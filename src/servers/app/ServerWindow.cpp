@@ -4324,6 +4324,7 @@ ServerWindow::_MessageLooper()
 	fLink.Attach<float>((float)maxWidth);
 	fLink.Attach<float>((float)minHeight);
 	fLink.Attach<float>((float)maxHeight);
+	fLink.Attach<uint32>(fWindow->Workspaces());
 	fLink.Flush();
 
 	BPrivate::LinkReceiver& receiver = fLink.Receiver();

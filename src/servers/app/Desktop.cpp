@@ -1801,6 +1801,10 @@ Desktop::MinimizeWindow(Window* window, bool minimize)
 		ActivateWindow(window);
 			// this will unminimize the window for us
 		NotifyWindowMinimized(window, minimize);
+	} else if (minimize) {
+		// It was minimized before app_server was restarted, and is not to be
+		// shown.
+		window->SetMinimized(true);
 	}
 
 	UnlockAllWindows();
