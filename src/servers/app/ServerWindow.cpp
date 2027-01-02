@@ -610,6 +610,7 @@ fDesktop->LockAllWindows();
 	// hold old values. So this needs to be an update initiated by the
 	// client application.
 	newView->CurrentState()->SetFont(App()->PlainFont());
+	newView->CurrentState()->SetFontManager(App()->FontManager());
 
 	if (_parent) {
 		View *parent;
@@ -1338,8 +1339,7 @@ fDesktop->LockSingleWindow();
 			DTRACE(("ServerWindow %s: Message AS_VIEW_SET_FONT_STATE: "
 				"View name: %s\n", fTitle, fCurrentView->Name()));
 
-			fCurrentView->CurrentState()->ReadFontFromLink(link,
-				fServerApp->FontManager());
+			fCurrentView->CurrentState()->ReadFontFromLink(link);
 			fWindow->GetDrawingEngine()->SetFont(
 				fCurrentView->CurrentState());
 			break;

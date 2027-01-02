@@ -57,6 +57,7 @@ DrawState::DrawState()
 	fPenLocation(0.0f, 0.0f),
 	fPenSize(1.0f),
 
+	fFontManager(NULL),
 	fFontAliasing(false),
 	fSubPixelPrecise(false),
 	fLineCapMode(B_BUTT_CAP),
@@ -96,6 +97,7 @@ DrawState::DrawState(const DrawState& other)
 	fPenSize(other.fPenSize),
 
 	fFont(other.fFont),
+	fFontManager(other.fFontManager),
 	fFontAliasing(other.fFontAliasing),
 
 	fSubPixelPrecise(other.fSubPixelPrecise),
@@ -145,8 +147,7 @@ DrawState::PopState()
 
 
 uint16
-DrawState::ReadFontFromLink(BPrivate::LinkReceiver& link,
-	AppFontManager* fontManager)
+DrawState::ReadFontFromLink(BPrivate::LinkReceiver& link)
 {
 	uint16 mask;
 	link.Read<uint16>(&mask);
@@ -154,7 +155,7 @@ DrawState::ReadFontFromLink(BPrivate::LinkReceiver& link,
 	if ((mask & B_FONT_FAMILY_AND_STYLE) != 0) {
 		uint32 fontID;
 		link.Read<uint32>(&fontID);
-		fFont.SetFamilyAndStyle(fontID, fontManager);
+		fFont.SetFamilyAndStyle(fontID, fFontManager);
 	}
 
 	if ((mask & B_FONT_SIZE) != 0) {
@@ -722,7 +723,7 @@ DrawState::SetFont(const ServerFont& font, uint32 flags)
 	} else {
 		// family & style
 		if ((flags & B_FONT_FAMILY_AND_STYLE) != 0)
-			fFont.SetFamilyAndStyle(font.GetFamilyAndStyle());
+			fFont.SetFamilyAndStyle(font.GetFamilyAndStyle(), fFontManager);
 		// size
 		if ((flags & B_FONT_SIZE) != 0) {
 			fUnscaledFontSize = font.Size();

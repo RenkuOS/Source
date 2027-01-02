@@ -72,6 +72,9 @@ class ServerFont {
 									{ return fStyle->FreeTypeFace()->face_index; }
 
 			void				SetStyle(FontStyle* style);
+			void				SetStyle(const char* family,
+									const char* style,
+									AppFontManager* fontManager);
 			status_t			SetFamilyAndStyle(uint16 familyID,
 									uint16 styleID,
 									AppFontManager* fontManager = NULL);

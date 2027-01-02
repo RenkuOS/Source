@@ -272,6 +272,36 @@ ServerFont::SetStyle(FontStyle* style)
 
 
 /*!
+	\brief Sets the style with the given names, if there is one
+	If both font managers have it, the system font is used, as ServerApp does.
+	The managers are never locked together: ServerApp locks them in the
+	opposite order when it loads a font.
+
+	\param family Name of the family
+	\param style Name of the style, or NULL for the first one of the family
+	\param fontManager The fonts of an application, may be NULL
+*/
+void
+ServerFont::SetStyle(const char* family, const char* style,
+	AppFontManager* fontManager)
+{
+	FontManager* const managers[] = { gFontManager, fontManager };
+	BReference<FontStyle> fontStyle;
+
+	for (int32 i = 0; i < 2 && fontStyle == NULL; i++) {
+		if (managers[i] == NULL || !managers[i]->Lock())
+			continue;
+
+		fontStyle.SetTo(style != NULL ? managers[i]->GetStyle(family, style)
+			: managers[i]->GetStyleByIndex(family, 0), false);
+		managers[i]->Unlock();
+	}
+
+	SetStyle(fontStyle);
+}
+
+
+/*!
 	\brief Sets the ServerFont instance to whatever font is specified
 	This method will lock the font manager.
 
