@@ -139,7 +139,7 @@ class BIOSDrive : public Node {
 
 		virtual off_t Size() const;
 
-		uint32 BlockSize() const { return fBlockSize; }
+		virtual uint32 BlockSize() const { return fBlockSize; }
 
 		status_t FillIdentifier();
 

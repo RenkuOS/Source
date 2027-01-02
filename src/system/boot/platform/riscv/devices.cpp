@@ -46,7 +46,7 @@ class VirtioBlockDevice : public Node
 				)*kVirtioBlockSectorSize;
 		}
 
-		uint32 BlockSize() const { return kVirtioBlockSectorSize; }
+		virtual uint32 BlockSize() const { return kVirtioBlockSectorSize; }
 		bool ReadOnly() const { return false; }
 	private:
 		ObjectDeleter<VirtioDevice> fBlockIo;

@@ -452,8 +452,15 @@ add_partitions_for(int fd, bool mountFileSystems, bool isBootDevice)
 	partition->block_size = 512;
 
 	struct stat stat;
-	if (fstat(fd, &stat) == B_OK)
+	if (fstat(fd, &stat) == B_OK) {
 		partition->size = stat.st_size;
+
+		// The partition maps of a disk with 4096 byte blocks count in those.
+		// Not so with the 2048 byte blocks of a CD: the maps of an anyboot
+		// image are made for blocks of 512 bytes.
+		if (stat.st_blksize >= 4096)
+			partition->block_size = stat.st_blksize;
+	}
 
 	// add this partition to the list of partitions
 	// temporarily for Lookup() to work

@@ -122,7 +122,7 @@ class BlockHandle : public Handle {
 
 		virtual off_t Size() const { return fSize; };
 
-		uint32 BlockSize() const { return fBlockSize; }
+		virtual uint32 BlockSize() const { return fBlockSize; }
 
 		bool HasParameters() const { return fHasParameters; }
 		const drive_parameters &Parameters() const { return fParameters; }
