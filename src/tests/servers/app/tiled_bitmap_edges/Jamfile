@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+
+SubDir HAIKU_TOP src tests servers app tiled_bitmap_edges ;
+
+UsePrivateHeaders app interface shared ;
+
+# Tests the running app_server.
+SimpleTest tiled_bitmap_edges_test :
+	tiled_bitmap_edges_test.cpp
+	: be [ TargetLibsupc++ ]
+;
