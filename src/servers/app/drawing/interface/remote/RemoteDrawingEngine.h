@@ -153,8 +153,13 @@ public:
 
 private:
 			status_t			_AddCallback();
+			status_t			_SendRequest(RemoteMessage& message,
+									int32 resultCode, bigtime_t timeout);
+	static	RemoteDrawingEngine* _AcceptResult(RemoteHWInterface* interface,
+									uint32 token, int32 code);
 
-	static	bool				_DrawingEngineResult(void* cookie,
+	static	bool				_DrawingEngineResult(
+									RemoteHWInterface* interface, uint32 token,
 									RemoteMessage& message);
 
 			BRect				_BuildBounds(BPoint* points, int32 pointCount);
@@ -173,6 +178,8 @@ private:
 
 			bool				fCallbackAdded;
 			sem_id				fResultNotify;
+			int32				fExpectedResult;
+									// 0 when nobody waits for one
 			BPoint				fDrawStringResult;
 			float				fStringWidthResult;
 			BBitmap*			fReadBitmapResult;

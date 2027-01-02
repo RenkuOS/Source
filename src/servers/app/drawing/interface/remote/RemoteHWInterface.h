@@ -83,15 +83,21 @@ virtual	status_t					CopyBackToFront(const BRect& frame);
 										{ return fReceiveBuffer.Get(); }
 		StreamingRingBuffer*		SendBuffer() { return fSendBuffer.Get(); }
 
-typedef bool (*CallbackFunction)(void* cookie, RemoteMessage& message);
+// Reading the message may block until after RemoveCallback(). Therefore, the
+// callback has to get its cookie afterwards, and use it only under this lock.
+typedef bool (*CallbackFunction)(RemoteHWInterface* interface, uint32 token,
+										RemoteMessage& message);
 
 		status_t					AddCallback(uint32 token,
 										CallbackFunction callback,
 										void* cookie);
 		bool						RemoveCallback(uint32 token);
 
+		BLocker&					CallbackLocker() { return fCallbackLocker; }
+		void*						CallbackCookie(uint32 token);
+
 private:
-		callback_info*				_FindCallback(uint32 token);
+		CallbackFunction			_FindCallback(uint32 token);
 static	int							_CallbackCompare(const uint32* key,
 										const callback_info* info);
 

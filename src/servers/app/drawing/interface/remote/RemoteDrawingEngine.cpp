@@ -13,6 +13,7 @@
 #include "DrawState.h"
 #include "ServerTokenSpace.h"
 
+#include <Autolock.h>
 #include <Bitmap.h>
 #include <utf8_functions.h>
 
@@ -32,6 +33,7 @@ RemoteDrawingEngine::RemoteDrawingEngine(RemoteHWInterface* interface)
 	fExtendWidth(0),
 	fCallbackAdded(false),
 	fResultNotify(-1),
+	fExpectedResult(0),
 	fStringWidthResult(0.0f),
 	fReadBitmapResult(NULL),
 	fBitmapDrawingEngine(NULL)
@@ -889,19 +891,7 @@ RemoteDrawingEngine::DrawString(const char* string, int32 length,
 	if (delta != NULL)
 		message.AddList(delta, length);
 
-	status_t result = _AddCallback();
-	if (message.Flush() != B_OK)
-		return point;
-
-	if (result != B_OK)
-		return point;
-
-	do {
-		result = acquire_sem_etc(fResultNotify, 1, B_RELATIVE_TIMEOUT,
-			1 * 1000 * 1000);
-	} while (result == B_INTERRUPTED);
-
-	if (result != B_OK)
+	if (_SendRequest(message, RP_DRAW_STRING_RESULT, 1 * 1000 * 1000) != B_OK)
 		return point;
 
 	return fDrawStringResult;
@@ -920,19 +910,7 @@ RemoteDrawingEngine::DrawString(const char* string, int32 length,
 	message.AddString(string, length);
 	message.AddList(offsets, UTF8CountChars(string, length));
 
-	status_t result = _AddCallback();
-	if (message.Flush() != B_OK)
-		return offsets[0];
-
-	if (result != B_OK)
-		return offsets[0];
-
-	do {
-		result = acquire_sem_etc(fResultNotify, 1, B_RELATIVE_TIMEOUT,
-			1 * 1000 * 1000);
-	} while (result == B_INTERRUPTED);
-
-	if (result != B_OK)
+	if (_SendRequest(message, RP_DRAW_STRING_RESULT, 1 * 1000 * 1000) != B_OK)
 		return offsets[0];
 
 	return fDrawStringResult;
@@ -956,17 +934,10 @@ RemoteDrawingEngine::StringWidth(const char* string, int32 length,
 		message.AddString(string, length);
 			// TODO: Support escapement delta.
 
-		if (message.Flush() != B_OK)
+		if (_SendRequest(message, RP_STRING_WIDTH_RESULT, 1 * 1000 * 1000)
+				!= B_OK) {
 			break;
-
-		status_t result;
-		do {
-			result = acquire_sem_etc(fResultNotify, 1, B_RELATIVE_TIMEOUT,
-				1 * 1000 * 1000);
-		} while (result == B_INTERRUPTED);
-
-		if (result != B_OK)
-			break;
+		}
 
 		return fStringWidthResult;
 	}
@@ -992,21 +963,13 @@ RemoteDrawingEngine::ReadBitmap(ServerBitmap* bitmap, bool drawCursor,
 	message.Add(fToken);
 	message.Add(bounds);
 	message.Add(drawCursor);
-	if (message.Flush() != B_OK)
-		return B_UNSUPPORTED;
 
-	status_t result;
-	do {
-		result = acquire_sem_etc(fResultNotify, 1, B_RELATIVE_TIMEOUT,
-			10 * 1000 * 1000);
-	} while (result == B_INTERRUPTED);
-
+	status_t result = _SendRequest(message, RP_READ_BITMAP_RESULT,
+		10 * 1000 * 1000);
 	if (result != B_OK)
 		return result;
 
 	BBitmap* read = fReadBitmapResult;
-	if (read == NULL)
-		return B_UNSUPPORTED;
 
 	result = bitmap->ImportBits(read->Bits(), read->BitsLength(),
 		read->BytesPerRow(), read->ColorSpace());
@@ -1037,45 +1000,124 @@ RemoteDrawingEngine::_AddCallback()
 }
 
 
-bool
-RemoteDrawingEngine::_DrawingEngineResult(void* cookie, RemoteMessage& message)
+/*!	Sends the request in \a message, and waits until the client has replied to
+	it with \a resultCode.
+
+	A reply that comes after the timeout is dropped. Only if the next request
+	expects the same kind of reply, and is already sent, it is taken for the
+	reply to that one, as the protocol has nothing to tell them apart.
+*/
+status_t
+RemoteDrawingEngine::_SendRequest(RemoteMessage& message, int32 resultCode,
+	bigtime_t timeout)
 {
-	RemoteDrawingEngine* engine = (RemoteDrawingEngine*)cookie;
+	status_t result = _AddCallback();
+	if (result == B_OK)
+		atomic_set(&fExpectedResult, resultCode);
+
+	const status_t flushResult = message.Flush();
+	if (result != B_OK)
+		return result;
+
+	result = flushResult;
+	if (result == B_OK) {
+		do {
+			result = acquire_sem_etc(fResultNotify, 1, B_RELATIVE_TIMEOUT,
+				timeout);
+		} while (result == B_INTERRUPTED);
+	}
+
+	if (result != B_OK
+		&& atomic_test_and_set(&fExpectedResult, 0, resultCode) != resultCode) {
+		// A reply was accepted just now, so the semaphore will be released.
+		do {
+			result = acquire_sem(fResultNotify);
+		} while (result == B_INTERRUPTED);
+	}
+
+	return result;
+}
+
+
+/*!	Returns the engine if a request waits for this kind of reply. The caller then
+	has to store the result, and to release the semaphore. The engine waits for
+	that, so it isn't deleted before. Otherwise it may be deleted at any time.
+*/
+RemoteDrawingEngine*
+RemoteDrawingEngine::_AcceptResult(RemoteHWInterface* interface, uint32 token,
+	int32 code)
+{
+	BAutolock locker(interface->CallbackLocker());
+	RemoteDrawingEngine* engine
+		= (RemoteDrawingEngine*)interface->CallbackCookie(token);
+	if (engine == NULL
+		|| atomic_test_and_set(&engine->fExpectedResult, 0, code) != code)
+		return NULL;
+
+	return engine;
+}
+
+
+bool
+RemoteDrawingEngine::_DrawingEngineResult(RemoteHWInterface* interface,
+	uint32 token, RemoteMessage& message)
+{
+	RemoteDrawingEngine* engine;
 
 	switch (message.Code()) {
 		case RP_DRAW_STRING_RESULT:
 		{
-			status_t result = message.Read(engine->fDrawStringResult);
+			BPoint position;
+			status_t result = message.Read(position);
 			if (result != B_OK) {
 				TRACE_ERROR("failed to read draw string result: %s\n",
 					strerror(result));
 				return false;
 			}
 
+			engine = _AcceptResult(interface, token, message.Code());
+			if (engine == NULL)
+				return true;
+
+			engine->fDrawStringResult = position;
 			break;
 		}
 
 		case RP_STRING_WIDTH_RESULT:
 		{
-			status_t result = message.Read(engine->fStringWidthResult);
+			float width;
+			status_t result = message.Read(width);
 			if (result != B_OK) {
 				TRACE_ERROR("failed to read string width result: %s\n",
 					strerror(result));
 				return false;
 			}
 
+			engine = _AcceptResult(interface, token, message.Code());
+			if (engine == NULL)
+				return true;
+
+			engine->fStringWidthResult = width;
 			break;
 		}
 
 		case RP_READ_BITMAP_RESULT:
 		{
-			status_t result = message.ReadBitmap(&engine->fReadBitmapResult);
+			BBitmap* bitmap;
+			status_t result = message.ReadBitmap(&bitmap);
 			if (result != B_OK) {
 				TRACE_ERROR("failed to read bitmap of read bitmap result: %s\n",
 					strerror(result));
 				return false;
 			}
 
+			engine = _AcceptResult(interface, token, message.Code());
+			if (engine == NULL) {
+				delete bitmap;
+				return true;
+			}
+
+			engine->fReadBitmapResult = bitmap;
 			break;
 		}
 
