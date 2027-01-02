@@ -635,13 +635,23 @@ FontEngine::WriteGlyphTo(uint8* data) const
 }
 
 
-// GetKerning
+/*!	Adds the kerning between two characters to \a x and \a y, in pixels. */
 bool
 FontEngine::GetKerning(uint32 first, uint32 second, double* x, double* y)
 {
 	if (fFace && first && second && FT_HAS_KERNING(fFace)) {
+		FT_UInt firstIndex = FT_Get_Char_Index(fFace, first);
+		FT_UInt secondIndex = FT_Get_Char_Index(fFace, second);
+		if (firstIndex == 0 || secondIndex == 0) {
+			// The glyph comes from a fallback font.
+			return false;
+		}
+
 		FT_Vector delta;
-		FT_Get_Kerning(fFace, first, second, FT_KERNING_DEFAULT, &delta);
+		if (FT_Get_Kerning(fFace, firstIndex, secondIndex, FT_KERNING_DEFAULT,
+				&delta) != 0) {
+			return false;
+		}
 
 		double dx = int26p6_to_dbl(delta.x);
 		double dy = int26p6_to_dbl(delta.y);
